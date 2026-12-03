@@ -252,6 +252,16 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
 
     /// 删除指定 Version ID 的包版本 (同步移除关联的 Tag)
     pub async fn delete_package_version(&self, version_id: u64) -> Result<(), OciError> {
+        self.delete_package_version_status(version_id)
+            .await
+            .map(|_| ())
+    }
+
+    /// 保留 404，区分本次删除请求成功与此前或并发删除导致的已不存在。
+    pub(crate) async fn delete_package_version_status(
+        &self,
+        version_id: u64,
+    ) -> Result<StatusCode, OciError> {
         let url_suffix = format!("/versions/{}", version_id);
         let cached_type = self.owner_type.load(Ordering::Relaxed);
         let is_org = cached_type != 2;
@@ -272,7 +282,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
                 "Successfully deleted GHCR package version {} for {}",
                 version_id, self.package_name
             );
-            Ok(())
+            Ok(status)
         } else if status == StatusCode::NOT_FOUND && cached_type == 0 && is_org {
             // 尝试用户路由
             let user_url = self.format_url(false, &url_suffix);
@@ -284,13 +294,13 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
                 || user_status == StatusCode::NOT_FOUND
             {
                 self.owner_type.store(2, Ordering::Relaxed);
-                Ok(())
+                Ok(user_status)
             } else {
                 Err(self.handle_status_error("delete package version", user_status, b""))
             }
         } else if status == StatusCode::NOT_FOUND {
-            // 404 视为已删除幂等成功
-            Ok(())
+            // 404 仍为幂等成功，但不能把它计为本次实际删除。
+            Ok(status)
         } else {
             Err(self.handle_status_error("delete package version", status, b""))
         }

@@ -6,11 +6,12 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
+use http::StatusCode;
 use nixcache_core::{NarArtifact, NarDigest, UploadLedger};
 use nixcache_utils::ZstdCodec;
 use serde_json::Value;
 
-use super::{OciClient, endpoint};
+use super::{OciClient, deletion::ManifestDeletionOutcome, endpoint};
 use crate::{
     backend::{GitHubPackagesClient, RegistryKind},
     error::OciError,
@@ -303,11 +304,16 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
                 if !deleted_ids.is_empty() {
                     self.client.transport().sleep(Duration::from_secs(1)).await;
                 }
-                api.delete_package_version(version.id).await?;
+                let status = api.delete_package_version_status(version.id).await?;
                 deleted_ids.insert(version.id);
                 report.removed.insert(digest.clone());
-                report.deleted.insert(digest.clone());
-                observe(digest, NarReclaimStatus::Deleted);
+                if status == StatusCode::NOT_FOUND {
+                    report.already_absent.insert(digest.clone());
+                    observe(digest, NarReclaimStatus::AlreadyAbsent);
+                } else {
+                    report.deleted.insert(digest.clone());
+                    observe(digest, NarReclaimStatus::Deleted);
+                }
             }
             if !deleted_ids.is_empty()
                 && api
@@ -320,16 +326,21 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
             }
         } else {
             for (digest, artifact) in candidates.into_iter().take(max_deletions) {
-                let existed =
+                let deleted =
                     if let Some((manifest, _)) = self.manifest(&artifact.manifest_digest).await? {
                         validate_nar(&manifest, digest, artifact.compressed_size)?;
-                        self.client
+                        let outcome = self
+                            .client
                             .deletion()
                             .delete_manifest(&artifact.manifest_digest)
                             .await?;
                         // 先记录已接受的删除请求，后续验证出错也不能丢失本次结果。
-                        observe(digest, NarReclaimStatus::Deleted);
-                        true
+                        if outcome == ManifestDeletionOutcome::Deleted {
+                            observe(digest, NarReclaimStatus::Deleted);
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     };
@@ -340,7 +351,7 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
                     ));
                 }
                 report.removed.insert(digest.clone());
-                if existed {
+                if deleted {
                     report.deleted.insert(digest.clone());
                 } else {
                     report.already_absent.insert(digest.clone());

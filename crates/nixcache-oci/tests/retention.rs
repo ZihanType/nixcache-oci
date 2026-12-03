@@ -354,3 +354,106 @@ async fn a_retry_does_not_count_a_previously_deleted_version_again() {
     assert_eq!(retry.already_absent, HashSet::from([digest]));
     assert!(retry.deleted.is_empty());
 }
+
+#[tokio::test]
+async fn a_version_removed_after_enumeration_is_not_counted_as_this_run_deleting_it() {
+    let transport = MockRouterTransport::default();
+    transport.add_token_response(MockResponse {
+        status: StatusCode::OK,
+        headers: HeaderMap::new(),
+        body: Bytes::from_static(br#"{"token":"test-token","expires_in":3600}"#),
+    });
+    let oci = OciClient::new(
+        "ghcr.io",
+        "test/cache",
+        "fake-token",
+        true,
+        GhcrDriver,
+        transport.clone(),
+        Default::default(),
+    )
+    .unwrap();
+    let digest = NarDigest::new_sha256(&"4".repeat(64)).unwrap();
+    let artifact = oci
+        .retention()
+        .ensure_nar(&digest, 42, false)
+        .await
+        .unwrap();
+    let route = "/orgs/test/packages/container/cache%2Fnix-cache/versions";
+    transport.add_route("GET",route,MockResponse {status:StatusCode::OK,headers:HeaderMap::new(),body:Bytes::from(to_vec(&json!([{"id":12,"name":artifact.manifest_digest,"metadata":{"container":{"tags":[]}}}])).unwrap())});
+    transport.add_route(
+        "DELETE",
+        "/versions/12",
+        MockResponse {
+            status: StatusCode::NOT_FOUND,
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+        },
+    );
+    let mut events = Vec::new();
+    let report = oci
+        .retention()
+        .reclaim_nars_with_observer(
+            &BTreeMap::from([(digest.clone(), artifact)]),
+            &HashSet::new(),
+            100,
+            |digest, status| {
+                events.push((digest.clone(), status));
+                transport.add_route(
+                    "GET",
+                    route,
+                    MockResponse {
+                        status: StatusCode::OK,
+                        headers: HeaderMap::new(),
+                        body: Bytes::from_static(b"[]"),
+                    },
+                );
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        events,
+        vec![(digest.clone(), NarReclaimStatus::AlreadyAbsent)]
+    );
+    assert!(report.deleted.is_empty());
+    assert_eq!(report.already_absent, HashSet::from([digest]));
+}
+
+#[tokio::test]
+async fn a_generic_registry_404_does_not_count_as_a_new_deletion() {
+    let transport = MockRouterTransport::default();
+    let oci = client(transport.clone());
+    let digest = NarDigest::new_sha256(&"5".repeat(64)).unwrap();
+    let artifact = oci
+        .retention()
+        .ensure_nar(&digest, 42, false)
+        .await
+        .unwrap();
+    transport.add_route(
+        "DELETE",
+        &format!("/manifests/{}", artifact.manifest_digest),
+        MockResponse {
+            status: StatusCode::NOT_FOUND,
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+        },
+    );
+    let mut events = Vec::new();
+    let report = oci
+        .retention()
+        .reclaim_nars_with_observer(
+            &BTreeMap::from([(digest.clone(), artifact)]),
+            &HashSet::new(),
+            100,
+            |digest, status| events.push((digest.clone(), status)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        events,
+        vec![(digest.clone(), NarReclaimStatus::AlreadyAbsent)]
+    );
+    assert!(report.deleted.is_empty());
+    assert_eq!(report.already_absent, HashSet::from([digest]));
+}
