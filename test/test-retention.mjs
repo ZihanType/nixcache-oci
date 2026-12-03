@@ -21,7 +21,7 @@ const temp = mkdtempSync(join(tmpdir(), 'nixcache-retention-'));
 const bin = env.BUILDER_BIN;
 const proxyBin = env.PROXY_BIN;
 assert.ok(bin && proxyBin);
-const childEnv = { ...env, NIXCACHE_REPO: repo, NIXCACHE_REGISTRY: 'ghcr.io', NIXCACHE_OUT_LINK: join(temp, 'absent-*'), NIXCACHE_UPLOAD_JOURNAL: join(temp, 'uploads.jsonl') };
+const childEnv = { ...env, NIXCACHE_REPO: repo, NIXCACHE_REGISTRY: 'ghcr.io', RUST_LOG: 'off', NIXCACHE_OUT_LINK: join(temp, 'absent-*'), NIXCACHE_UPLOAD_JOURNAL: join(temp, 'uploads.jsonl') };
 let token, tokenTime = 0, proxy;
 const hash = bytes => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 const storeHash = path => path.split('/').at(-1).slice(0, 32);
@@ -33,7 +33,8 @@ function command(file, args, extra = {}) {
 function builder(args, targetRepo = repo) { console.log(`builder ${args.join(' ')}`); const output = command(bin, [...args, '--repo', targetRepo]); console.log(output); return output; }
 function gc(args = []) {
   const output = builder(['gc', '--policy', 'last-uploaded', '--retention-days', '7', ...args]);
-  const rows = output.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line));
+  // GC 仍然只有 JSON 机器输出，不能混入共享索引操作的发布进度。
+  const rows = output.split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
   return rows;
 }
 async function bearer() {
@@ -144,7 +145,13 @@ async function capture(label, system, paths) {
 }
 
 // GitHub Action 的默认 repository 含大写 owner；验证规范化后仍能连续发布。
-function promote(...captures) { builder(['promote', '--track-uploads', ...captures.flatMap(item => ['--receipt', item.path])], repo.toUpperCase()); }
+function promote(...captures) {
+  const output = builder(['promote', '--track-uploads', ...captures.flatMap(item => ['--receipt', item.path])], repo.toUpperCase());
+  // 关闭 tracing 时仍必须默认显示数量和阶段，不能只依赖 RUST_LOG=info。
+  assert.match(output, /\[发布进度\].*校验并准备 NAR 受控清单/);
+  assert.match(output, /\[发布进度\].*原子提交生产索引和账本指针.*完成/);
+  assert.match(output, /\[发布进度\] 发布完成：/);
+}
 
 try {
   command('nix-store', ['--generate-binary-cache-key', 'retention-test-1', join(temp, 'secret'), join(temp, 'public')]);

@@ -6,7 +6,7 @@ use std::{
 };
 
 use chrono::{Duration, Utc};
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{StreamExt, stream};
 use nixcache_core::{
     BuildReceipt, CoreError, IndexEntry, ShardDataPayload, ShardDescriptor,
     ShardedArchCacheIndexData, StoreHash, SystemArch, UploadLedger, partition_entries_by_shard,
@@ -16,11 +16,11 @@ use nixcache_oci::{
     OciPlatform, OciTransport, RegistryCredentials, UPLOAD_LEDGER_ANNOTATION, build_image_index,
 };
 use nixcache_oci_backend::create_tokio_reqwest_client;
-use serde_json::json;
+use serde_json::{from_slice, json};
 use tokio::fs;
 use tracing::info;
 
-use crate::{cli::GcArgs, error::BuilderError, promote::collect_receipt_files};
+use crate::{cli::GcArgs, error::BuilderError, progress::Progress, promote::collect_receipt_files};
 
 // 小批并发元数据操作；不复制已有 NAR 字节，也不并发修改顶层索引。
 const METADATA_CONCURRENCY: usize = 8;
@@ -42,8 +42,12 @@ impl Snapshot {
     async fn load<T: OciTransport + Clone>(
         oci: &OciClient<T>,
         tag: &str,
+        progress: &Progress,
     ) -> Result<Self, BuilderError> {
-        let index = match oci.manifests().fetch_artifact(tag).await? {
+        let index = match progress
+            .wait("读取已发布的顶层索引", oci.manifests().fetch_artifact(tag))
+            .await?
+        {
             None => build_image_index(Vec::new(), "NixCache Multi-Architecture Global Index"),
             Some(artifact) => match artifact.manifest {
                 OciArtifactManifest::Index(index) => index,
@@ -65,15 +69,26 @@ impl Snapshot {
                 return Err(invalid("unknown or duplicate index platform"));
             }
             // 从已提交的顶层摘要读取，不能把失败发布留下的可变架构 tag 当作基线。
-            let root = oci
-                .indexes()
-                .get_sharded_root_by_descriptor(descriptor, &system)
+            let root = progress
+                .wait(
+                    &format!("读取平台根索引 {system}"),
+                    oci.indexes()
+                        .get_sharded_root_by_descriptor(descriptor, &system),
+                )
                 .await?;
-            let payloads = stream::iter(root.shards.iter().filter(|shard| !shard.is_empty()))
-                .map(|shard| async move { oci.indexes().get_shard_data(shard, &system).await })
-                .buffer_unordered(METADATA_CONCURRENCY)
-                .try_collect::<Vec<_>>()
-                .await?;
+            let total = root.shards.iter().filter(|shard| !shard.is_empty()).count();
+            let payloads =
+                progress
+                    .collect(
+                        &format!("读取索引分片 {system}"),
+                        total,
+                        stream::iter(root.shards.iter().filter(|shard| !shard.is_empty()))
+                            .map(|shard| async move {
+                                oci.indexes().get_shard_data(shard, &system).await
+                            })
+                            .buffer_unordered(METADATA_CONCURRENCY),
+                    )
+                    .await?;
             let entries = payloads
                 .into_iter()
                 .flat_map(|payload| payload.entries)
@@ -108,6 +123,7 @@ impl Snapshot {
         tag: &str,
         ledger: &mut UploadLedger,
         observed: Option<&HashSet<StoreHash>>,
+        progress: &Progress,
     ) -> Result<(), BuilderError> {
         let mut descriptors = Vec::new();
         for (system, arch) in &mut self.arches {
@@ -119,31 +135,35 @@ impl Snapshot {
                 .copied()
                 .collect::<HashSet<_>>();
             let mut changed = arch.descriptor.is_none() || !arch.root.gc_roots.is_empty();
-            let updates = stream::iter(
-                changes
-                    .into_iter()
-                    .filter(|sid| desired.get(sid) != old.get(sid)),
-            )
-            .map(|sid| {
-                let entries = desired.get(&sid).cloned().unwrap_or_default();
-                async move {
-                    let mut descriptor = ShardDescriptor::empty(sid)?;
-                    if !entries.is_empty() {
-                        let payload = ShardDataPayload::with_entries(sid, entries)?;
-                        let (digest, compressed, uncompressed) =
-                            oci.indexes().push_shard_data(&payload).await?;
-                        descriptor.blob_digest = digest;
-                        descriptor.compressed_size = compressed;
-                        descriptor.uncompressed_size = uncompressed;
-                        descriptor.entry_count = payload.len();
-                        descriptor.merkle_hash = payload.compute_merkle_hash()?;
-                    }
-                    Ok::<_, BuilderError>(descriptor)
-                }
-            })
-            .buffer_unordered(METADATA_CONCURRENCY)
-            .try_collect::<Vec<_>>()
-            .await?;
+            let changes = changes
+                .into_iter()
+                .filter(|sid| desired.get(sid) != old.get(sid))
+                .collect::<Vec<_>>();
+            let updates = progress
+                .collect(
+                    &format!("写入索引分片 {system}"),
+                    changes.len(),
+                    stream::iter(changes)
+                        .map(|sid| {
+                            let entries = desired.get(&sid).cloned().unwrap_or_default();
+                            async move {
+                                let mut descriptor = ShardDescriptor::empty(sid)?;
+                                if !entries.is_empty() {
+                                    let payload = ShardDataPayload::with_entries(sid, entries)?;
+                                    let (digest, compressed, uncompressed) =
+                                        oci.indexes().push_shard_data(&payload).await?;
+                                    descriptor.blob_digest = digest;
+                                    descriptor.compressed_size = compressed;
+                                    descriptor.uncompressed_size = uncompressed;
+                                    descriptor.entry_count = payload.len();
+                                    descriptor.merkle_hash = payload.compute_merkle_hash()?;
+                                }
+                                Ok::<_, BuilderError>(descriptor)
+                            }
+                        })
+                        .buffer_unordered(METADATA_CONCURRENCY),
+                )
+                .await?;
             for descriptor in updates {
                 changed = true;
                 let shard_id = descriptor.shard_id as usize;
@@ -157,9 +177,14 @@ impl Snapshot {
                 arch.root.last_promoted_run = env::var("GITHUB_RUN_ID")
                     .ok()
                     .and_then(|value| value.parse().ok());
-                let digest = oci
-                    .indexes()
-                    .push_sharded_root(&format!("nixcache-staging-{tag}-{system}"), &arch.root)
+                let digest = progress
+                    .wait(
+                        &format!("写入暂存平台索引 {system}"),
+                        oci.indexes().push_sharded_root(
+                            &format!("nixcache-staging-{tag}-{system}"),
+                            &arch.root,
+                        ),
+                    )
                     .await?;
                 arch.descriptor = Some(OciDescriptor {
                     media_type: OCI_IMAGE_MANIFEST_MEDIA_TYPE.into(),
@@ -184,14 +209,18 @@ impl Snapshot {
         if let Some(observed) = observed {
             ledger.refresh_closure(&self.all_entries(), observed, Utc::now())?;
         }
-        let ledger_digest = oci.retention().write_ledger(ledger).await?;
+        let ledger_digest = progress
+            .wait("写入上传时间账本", oci.retention().write_ledger(ledger))
+            .await?;
         let mut next = self.index.clone();
         next.manifests = descriptors;
         next.annotations
             .get_or_insert_default()
             .insert(UPLOAD_LEDGER_ANNOTATION.into(), ledger_digest);
         // 调用者必须串行化 promote/GC。此处一次写入使内容索引与账本指针一起生效。
-        oci.indexes().put(tag, &next).await?;
+        progress
+            .wait("原子提交生产索引和账本指针", oci.indexes().put(tag, &next))
+            .await?;
         self.index = next;
         // 兼容按架构 tag 读取的既有客户端：提交成功后才移动入口，全部同步后才允许回收 NAR。
         // 若中途失败，NAR 尚未删除；下次发布也会校正入口，即使内容分片没有变化。
@@ -201,14 +230,20 @@ impl Snapshot {
                 .as_ref()
                 .ok_or_else(|| invalid("missing committed architecture"))?;
             let arch_tag = format!("{tag}-{system}");
-            if oci.manifests().head(&arch_tag).await?.as_deref() != Some(&descriptor.digest) {
-                let (json, _) = oci
-                    .manifests()
-                    .get_with_digest(&descriptor.digest)
-                    .await?
-                    .ok_or_else(|| invalid("committed architecture manifest is missing"))?;
-                oci.manifests().put(&arch_tag, &json).await?;
-            }
+            progress
+                .wait(&format!("同步平台读取入口 {system}"), async {
+                    if oci.manifests().head(&arch_tag).await?.as_deref() != Some(&descriptor.digest)
+                    {
+                        let (json, _) = oci
+                            .manifests()
+                            .get_with_digest(&descriptor.digest)
+                            .await?
+                            .ok_or_else(|| invalid("committed architecture manifest is missing"))?;
+                        oci.manifests().put(&arch_tag, &json).await?;
+                    }
+                    Ok::<_, BuilderError>(())
+                })
+                .await?;
         }
         for arch in self.arches.values_mut() {
             arch.baseline.clone_from(&arch.entries);
@@ -225,17 +260,36 @@ pub async fn run_retained_promote(
     credentials: impl Into<RegistryCredentials>,
 ) -> Result<(), BuilderError> {
     let oci = create_tokio_reqwest_client(registry, repo, credentials, true, Default::default())?;
-    let mut snapshot = Snapshot::load(&oci, tag).await?;
-    let mut ledger = oci.retention().read_ledger(&snapshot.index).await?;
+    let progress = Progress::stdout();
+    let mut snapshot = Snapshot::load(&oci, tag, &progress).await?;
+    let mut ledger = progress
+        .wait(
+            "读取上传时间账本",
+            oci.retention().read_ledger(&snapshot.index),
+        )
+        .await?;
     let bootstrap = ledger.is_none();
+    if bootstrap {
+        progress.message("首次初始化上传时间账本，将为已有条目建立受控 NAR 清单");
+    }
     let mut observed = HashSet::new();
     let mut incoming_nars = HashSet::new();
     let files = collect_receipt_files(paths).await;
     if files.is_empty() {
         return Err(invalid("tracked promotion requires receipts"));
     }
-    for path in files {
-        let receipt: BuildReceipt = serde_json::from_slice(&fs::read(path).await?)?;
+    let receipts_total = files.len();
+    let receipts = progress
+        .collect(
+            "读取上传回执",
+            receipts_total,
+            stream::iter(files).then(|path| async {
+                let receipt = from_slice(&fs::read(path).await?)?;
+                Ok::<BuildReceipt, BuilderError>(receipt)
+            }),
+        )
+        .await?;
+    for receipt in receipts {
         receipt.validate_structure()?;
         if receipt.upload_complete != Some(true) {
             return Err(invalid(
@@ -278,6 +332,9 @@ pub async fn run_retained_promote(
         }
         arch.entries.extend(receipt.new_entries);
     }
+    progress.message(&format!(
+        "回执合并：{receipts_total}/{receipts_total}，完成"
+    ));
     let entries = snapshot.all_entries();
     let mut ledger = ledger.take().unwrap_or_else(|| {
         UploadLedger::new(oci.repo().into(), oci.authority().into(), Utc::now())
@@ -296,19 +353,29 @@ pub async fn run_retained_promote(
             return Err(invalid("shared NAR has conflicting sizes"));
         }
     }
+    let nar_total = sizes.len();
     let ensure = sizes
         .into_iter()
-        .filter(|(digest, _)| !ledger.nars.contains_key(digest) || incoming_nars.contains(digest));
-    let anchors = stream::iter(ensure)
-        .map(|(digest, size)| {
-            let oci = &oci;
-            async move {
-                let artifact = oci.retention().ensure_nar(&digest, size, true).await?;
-                Ok::<_, BuilderError>((digest, artifact))
-            }
-        })
-        .buffer_unordered(METADATA_CONCURRENCY)
-        .try_collect::<Vec<_>>()
+        .filter(|(digest, _)| !ledger.nars.contains_key(digest) || incoming_nars.contains(digest))
+        .collect::<Vec<_>>();
+    progress.message(&format!(
+        "NAR 清单：共 {nar_total} 个，本轮需校验 {} 个",
+        ensure.len()
+    ));
+    let anchors = progress
+        .collect(
+            "校验并准备 NAR 受控清单",
+            ensure.len(),
+            stream::iter(ensure)
+                .map(|(digest, size)| {
+                    let oci = &oci;
+                    async move {
+                        let artifact = oci.retention().ensure_nar(&digest, size, true).await?;
+                        Ok::<_, BuilderError>((digest, artifact))
+                    }
+                })
+                .buffer_unordered(METADATA_CONCURRENCY),
+        )
         .await?;
     ledger.nars.extend(anchors);
     if bootstrap {
@@ -317,8 +384,14 @@ pub async fn run_retained_promote(
     }
     ledger.refresh_closure(&entries, &observed, Utc::now())?;
     snapshot
-        .publish(&oci, tag, &mut ledger, Some(&observed))
+        .publish(&oci, tag, &mut ledger, Some(&observed), &progress)
         .await?;
+    progress.message(&format!(
+        "发布完成：{} 个平台，{} 条索引记录，{} 条路径已确认续期，首次初始化={bootstrap}",
+        snapshot.arches.len(),
+        entries.len(),
+        observed.len()
+    ));
     info!(
         bootstrap,
         observed_paths = observed.len(),
@@ -353,7 +426,7 @@ pub async fn run_retained_gc(
     if args.max_deletions == 0 {
         return Err(invalid("max-deletions must be positive"));
     }
-    let mut snapshot = Snapshot::load(&oci, BASELINE_TAG).await?;
+    let mut snapshot = Snapshot::load(&oci, BASELINE_TAG, &Progress::default()).await?;
     let mut ledger = oci
         .retention()
         .read_ledger(&snapshot.index)
@@ -394,7 +467,7 @@ pub async fn run_retained_gc(
     ledger.updated = Utc::now().to_rfc3339();
     // 先持久化待删除清单，随后物理删除；中途失败不会丢失重试所需的摘要。
     snapshot
-        .publish(&oci, BASELINE_TAG, &mut ledger, None)
+        .publish(&oci, BASELINE_TAG, &mut ledger, None, &Progress::default())
         .await?;
     let report = oci
         .retention()
@@ -406,7 +479,7 @@ pub async fn run_retained_gc(
             .retain(|digest, _| !report.removed.contains(digest));
         ledger.updated = Utc::now().to_rfc3339();
         snapshot
-            .publish(&oci, BASELINE_TAG, &mut ledger, None)
+            .publish(&oci, BASELINE_TAG, &mut ledger, None, &Progress::default())
             .await?;
     }
     println!(
@@ -428,6 +501,7 @@ mod tests {
     use std::collections::HashMap;
 
     use nixcache_core::BuildStats;
+    use serde_json::to_vec;
     use tempfile::tempdir;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
@@ -455,9 +529,7 @@ mod tests {
         .unwrap();
         receipt.observed_paths = Some(vec![]);
         receipt.upload_complete = Some(false);
-        fs::write(&path, serde_json::to_vec(&receipt).unwrap())
-            .await
-            .unwrap();
+        fs::write(&path, to_vec(&receipt).unwrap()).await.unwrap();
         let error = run_retained_promote(&[path], "test/cache", &server.uri(), "cache-index", "")
             .await
             .unwrap_err();
@@ -516,7 +588,7 @@ mod tests {
         let mut ledger = UploadLedger::new("test/cache".into(), "example.com".into(), Utc::now());
         assert!(
             snapshot
-                .publish(&oci, "cache-index", &mut ledger, None)
+                .publish(&oci, "cache-index", &mut ledger, None, &Progress::default())
                 .await
                 .is_err()
         );
@@ -552,13 +624,19 @@ mod tests {
         let mut snapshot = empty_snapshot();
         let mut ledger = UploadLedger::new("test/cache".into(), "example.com".into(), Utc::now());
         snapshot
-            .publish(&oci, "cache-index", &mut ledger, None)
+            .publish(&oci, "cache-index", &mut ledger, None, &Progress::default())
             .await
             .unwrap();
         let original = snapshot.index.manifests.clone();
         while transport.put_requests.pop().is_some() {}
         snapshot
-            .publish(&oci, "cache-index", &mut ledger, Some(&HashSet::new()))
+            .publish(
+                &oci,
+                "cache-index",
+                &mut ledger,
+                Some(&HashSet::new()),
+                &Progress::default(),
+            )
             .await
             .unwrap();
         assert_eq!(snapshot.index.manifests, original);

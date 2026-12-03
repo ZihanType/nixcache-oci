@@ -4,6 +4,7 @@ pub mod error;
 pub mod gc;
 pub mod list;
 pub mod nix;
+mod progress;
 pub mod promote;
 pub mod purge;
 pub mod retention;
