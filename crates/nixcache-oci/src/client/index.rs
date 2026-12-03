@@ -126,6 +126,29 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         }
     }
 
+    pub async fn get_sharded_root_by_descriptor(
+        &self,
+        descriptor: &OciDescriptor,
+        system: &SystemArch,
+    ) -> Result<ShardedArchCacheIndexData, OciError> {
+        let artifact = self
+            .client
+            .manifests()
+            .fetch_artifact(&descriptor.digest)
+            .await?
+            .ok_or_else(|| OciError::SubManifestMissing {
+                digest: descriptor.digest.clone(),
+            })?;
+        let OciArtifactManifest::Manifest(manifest) = artifact.manifest else {
+            return Err(OciError::InvalidDescriptor {
+                target: descriptor.digest.clone(),
+                details: "expected an architecture manifest".into(),
+            });
+        };
+        self.decode_root_manifest(&manifest, system, &descriptor.digest)
+            .await
+    }
+
     async fn decode_root_manifest(
         &self,
         manifest: &OciImageManifest,

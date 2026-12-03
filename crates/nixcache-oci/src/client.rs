@@ -4,6 +4,7 @@ mod endpoint;
 mod index;
 mod manifest;
 mod request;
+mod retention;
 mod upload;
 
 use std::{convert::TryFrom, sync::Arc};
@@ -16,6 +17,9 @@ pub use deletion::{
 };
 pub use index::IndexClient;
 pub use manifest::{FetchedOciArtifact, ManifestCasCondition, ManifestClient, TagList};
+pub use retention::{
+    NarReclaimReport, RetentionClient, UPLOAD_LEDGER_ANNOTATION, UPLOAD_LEDGER_TAG,
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
@@ -164,6 +168,10 @@ impl<T: OciTransport + Clone> OciClient<T> {
 
     pub(crate) fn token_manager(&self) -> &TokenManager {
         &self.token_manager
+    }
+
+    pub fn retention(&self) -> RetentionClient<'_, T> {
+        RetentionClient::new(self)
     }
 
     pub fn blobs(&self) -> BlobClient<'_, T> {

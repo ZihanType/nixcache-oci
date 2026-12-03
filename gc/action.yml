@@ -1,8 +1,20 @@
 name: 'NixCache OCI Garbage Collector'
 description: 'Perform cross-architecture graph reachability garbage collection on cache-index'
 inputs:
+  policy:
+    description: 最近成功发布使用 last-uploaded；reachable 保留旧可达性策略
+    required: false
+    default: reachable
+  max-deletions:
+    description: 每次最多删除的受控 NAR 包版本数
+    required: false
+    default: '100'
+  check-permissions:
+    description: 仅使用空产物验证 GHCR 删除权限
+    required: false
+    default: 'false'
   retention-days:
-    description: 'Delete entries older than N days not in current closure'
+    description: '保留最近 N 天成功发布的条目（last-uploaded），或旧策略的孤立条目期限'
     required: false
     default: '30'
   dry-run:
@@ -53,6 +65,9 @@ runs:
     - name: Run Garbage Collection
       shell: bash
       env:
+        NIXCACHE_GC_POLICY: ${{ inputs.policy }}
+        NIXCACHE_MAX_DELETIONS: ${{ inputs.max-deletions }}
+        NIXCACHE_CHECK_PERMISSIONS: ${{ inputs.check-permissions }}
         NIXCACHE_RETENTION_DAYS: ${{ inputs.retention-days }}
         NIXCACHE_DELETE_BLOBS: ${{ inputs.delete-blobs }}
         NIXCACHE_STRICT: ${{ inputs.strict }}
@@ -62,6 +77,9 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         EXTRA_ARGS=()
+        if [[ "$NIXCACHE_CHECK_PERMISSIONS" == "true" ]]; then
+          EXTRA_ARGS+=(--check-permissions)
+        fi
         if [[ "${{ inputs.dry-run }}" == "true" ]]; then
           EXTRA_ARGS+=(--dry-run)
         fi
@@ -72,4 +90,4 @@ runs:
           EXTRA_ARGS+=(--no-strict)
         fi
         
-        nixcache-builder gc --retention-days "$NIXCACHE_RETENTION_DAYS" "${EXTRA_ARGS[@]}"
+        nixcache-builder gc --policy "$NIXCACHE_GC_POLICY" --max-deletions "$NIXCACHE_MAX_DELETIONS" --retention-days "$NIXCACHE_RETENTION_DAYS" "${EXTRA_ARGS[@]}"

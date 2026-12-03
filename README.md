@@ -666,9 +666,29 @@ nixcache-builder promote \
 | `--registry-kind <KIND>` | `NIXCACHE_REGISTRY_KIND` | （自动探测，默认 `ghcr`） | OCI 注册表后端种类 (`ghcr`, `docker_hub`, `aws_ecr`, `gcp_artifact_registry`, `azure_acr`, `generic_oci`) |
 | `--github-token <TOKEN>` | `GITHUB_TOKEN` / `GH_TOKEN` | （无） | GitHub 认证 Token |
 
+#### 上传时间账本与按 NAR 安全回收
+
+启用时先升级所有发布端，再在单写锁内运行 `promote --track-uploads`。回执要求 `upload_complete: true`，`observed_paths` 包含新上传及复用的私有路径；工具直接拒绝不完整或旧版未验证回执，成功提交顶层索引时刷新这些路径及其完整私有引用闭包。时间保存在独立压缩账本中，顶层索引的摘要指针决定哪个账本生效；未提交的账本不会续期。纯续期复用内容分片与架构清单，不重新上传 NAR。
+
+首次启用会为现存 NAR 建立受控单层清单，并从本次成功发布统一计算保留期，不复制 NAR 字节。所有 GC 与 promote 必须共用外部锁；旧版本写入端无法识别账本，启用后禁止继续混用。新版本漏传 `--track-uploads` 会拒绝覆盖已有账本；启用账本后旧 reachable GC 和部分 purge 也会拒绝执行。
+
+`gc` Action 的 `policy: last-uploaded`、`retention-days: '7'` 对应以下命令：
+
+```bash
+nixcache-builder promote --track-uploads --repo owner/repo --receipts-dir receipts
+nixcache-builder gc --repo owner/repo --policy last-uploaded --retention-days 7 --dry-run
+nixcache-builder gc --repo owner/repo --policy last-uploaded --retention-days 7
+```
+
+N 必须为正整数。恰好 N 天的边界仍保留，超过后才到期；所有 configuration 都遵循同一规则，没有永久根。构建依赖需要由调用者显式提供给 capture；客户端读取不刷新时间。账本缺失、元数据损坏、保留条目的私有依赖将被删除时，清理直接失败。
+
+架构清单先写入暂存 tag，顶层索引提交后才移动客户端入口；入口全部同步后，才允许删除所有平台均无引用的受控 NAR 包版本。同一 NAR 的 GHCR 清单仅由内容决定，两个上传者同时发现 tag 缺失时也只会创建同一个版本；孤立版本年龄读取 GHCR 的 `created_at`。跨平台共享内容、带额外 tag 的版本都受到保护；失败或达到批次上限后，下次 GC 继续处理待删除记录，即使已经没有过期逻辑条目。失败发布留下的受控孤立 NAR 也须超过 N 天才可回收。
+
+`gc` Action 的 `max-deletions` 默认 100，CLI 使用 `--max-deletions`；GHCR 删除请求间隔 1 秒。`check-permissions: 'true'` / `--check-permissions` 仅创建并删除不引用 NAR 的空探测产物，提前验证包管理权限。`--dry-run` 完全只读，不能与权限探测同时使用。GHCR 需要此工作流对目标包具备删除版本的管理权限。删除版本成功不代表底层空间即时释放，也无法枚举和回收从未建立受控清单的服务端原始孤立 blob。
+
 #### 4. `gc` (跨平台垃圾回收阶段)
 
-聚合保留所有平台的活性根（GC Roots），底层统一复用 `purge` 引擎并启用 GC Roots 闭包保护，清理失效孤立包：
+默认 `--policy reachable` 保持旧行为：聚合保留所有平台的活性根（GC Roots），底层统一复用 `purge` 引擎并启用 GC Roots 闭包保护，清理失效孤立包：
 
 ```bash
 nixcache-builder gc \

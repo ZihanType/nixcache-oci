@@ -13,7 +13,7 @@ use crate::{
         self, CaptureMode, ClosureEngine, TargetResolver,
         driver::get_own_public_key,
         exporter::{ParallelExportConfig, ParallelExporter},
-        filter::{NixArtifactFilter, NixArtifactFilterContext},
+        filter::{ArtifactClassification, NixArtifactFilter, NixArtifactFilterContext},
     },
     session::init::StoreSnapshotLoader,
     summary::write_session_capture_summary,
@@ -152,6 +152,7 @@ pub async fn run_session_capture(opts: &SessionCaptureOptions<'_>) -> Result<(),
     let mut new_entries: HashMap<StoreHash, IndexEntry> = HashMap::new();
     let mut uploaded_count = 0;
     let mut total_bytes_uploaded = 0u64;
+    let mut upload_complete = true;
     let origin = Some(OriginMetadata {
         run_id: Some(opts.run_id),
         job_id: Some(opts.job_id.to_string()),
@@ -186,6 +187,7 @@ pub async fn run_session_capture(opts: &SessionCaptureOptions<'_>) -> Result<(),
             total_bytes_uploaded += exported.file_size;
         }
 
+        upload_complete = report.failed.is_empty();
         if !report.failed.is_empty() {
             for (path, err) in &report.failed {
                 error!("Failed to export & upload {}: {}", path, err);
@@ -234,7 +236,18 @@ pub async fn run_session_capture(opts: &SessionCaptureOptions<'_>) -> Result<(),
         substituted_paths: decision_report.substituted_count,
     };
 
-    let receipt = BuildReceipt::new(
+    let mut observed_paths: Vec<_> = decision_report
+        .decisions
+        .values()
+        .filter_map(|decision| match decision {
+            ArtifactClassification::AlreadyCached { store_hash } => Some(store_hash.clone()),
+            _ => None,
+        })
+        .chain(new_entries.keys().cloned())
+        .collect();
+    observed_paths.sort_unstable();
+    observed_paths.dedup();
+    let mut receipt = BuildReceipt::new(
         system,
         opts.repo.to_string(),
         Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -244,6 +257,8 @@ pub async fn run_session_capture(opts: &SessionCaptureOptions<'_>) -> Result<(),
         stats,
         origin,
     )?;
+    receipt.observed_paths = Some(observed_paths);
+    receipt.upload_complete = Some(upload_complete);
 
     if let Some(parent) = receipt_path.parent()
         && !parent.as_os_str().is_empty()

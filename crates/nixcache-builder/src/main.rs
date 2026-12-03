@@ -10,6 +10,7 @@ use nixcache_builder::{
     nix::BuildConfig,
     promote::run_promote,
     purge::run_purge,
+    retention::run_retained_promote,
     session::{
         SessionCaptureOptions, SessionInitOptions, run_session_capture, run_session_clean,
         run_session_init,
@@ -165,7 +166,12 @@ async fn main() -> Result<(), BuilderError> {
             let target_tag = args.resolve_target_tag();
             let paths = args.resolve_receipt_paths();
 
-            if let Err(e) = run_promote(&paths, &repo, &registry, &target_tag, credentials).await {
+            let result = if args.track_uploads {
+                run_retained_promote(&paths, &repo, &registry, &target_tag, credentials).await
+            } else {
+                run_promote(&paths, &repo, &registry, &target_tag, credentials).await
+            };
+            if let Err(e) = result {
                 eprintln!("Promote failed: {}", e);
                 process::exit(1);
             }

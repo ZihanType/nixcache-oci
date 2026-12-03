@@ -1,0 +1,213 @@
+// 真实 GHCR 生命周期回归；只允许操作本次运行的隔离合成包，绝不使用生产内容。
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
+
+const env = process.env;
+assert.equal(env.GITHUB_ACTIONS, 'true');
+assert.match(env.GITHUB_RUN_ID ?? '', /^\d+$/);
+assert.match(env.GITHUB_RUN_ATTEMPT ?? '', /^\d+$/);
+assert.ok(env.GITHUB_TOKEN);
+const owner = env.GITHUB_REPOSITORY_OWNER.toLowerCase();
+const name = `nixcache-oci-retention-test-${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}`;
+const repo = `${owner}/${name}`;
+const full = `${repo}/nix-cache`;
+const api = `https://api.github.com/users/${owner}/packages/container/${encodeURIComponent(`${name}/nix-cache`)}`;
+const temp = mkdtempSync(join(tmpdir(), 'nixcache-retention-'));
+const bin = env.BUILDER_BIN;
+const proxyBin = env.PROXY_BIN;
+assert.ok(bin && proxyBin);
+const childEnv = { ...env, NIXCACHE_REPO: repo, NIXCACHE_REGISTRY: 'ghcr.io', NIXCACHE_OUT_LINK: join(temp, 'absent-*') };
+let token, tokenTime = 0, proxy;
+const hash = bytes => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+const storeHash = path => path.split('/').at(-1).slice(0, 32);
+const narTag = digest => `nixcache-nar-${digest.slice(7)}`;
+
+function command(file, args, extra = {}) {
+  return execFileSync(file, args, { env: childEnv, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'inherit'], ...extra }).trim();
+}
+function builder(args, targetRepo = repo) { console.log(`builder ${args.join(' ')}`); const output = command(bin, [...args, '--repo', targetRepo]); console.log(output); return output; }
+function gc(args = []) {
+  const output = builder(['gc', '--policy', 'last-uploaded', '--retention-days', '7', ...args]);
+  const rows = output.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line));
+  return rows;
+}
+async function bearer() {
+  if (!token || Date.now() - tokenTime > 180000) {
+    const url = new URL('https://ghcr.io/token');
+    url.searchParams.set('service', 'ghcr.io');
+    url.searchParams.set('scope', `repository:${full}:pull,push`);
+    const response = await fetch(url, { headers: { Authorization: `Basic ${Buffer.from(`${env.GITHUB_ACTOR}:${env.GITHUB_TOKEN}`).toString('base64')}` } });
+    assert.equal(response.status, 200, 'GHCR token exchange');
+    token = (await response.json()).token;
+    tokenTime = Date.now();
+  }
+  return token;
+}
+async function registry(path, options = {}) {
+  const url = new URL(path, `https://ghcr.io/v2/${full}/`);
+  assert.equal(url.origin, 'https://ghcr.io');
+  const response = await fetch(url, { ...options, redirect: 'manual', headers: { Authorization: `Bearer ${await bearer()}`, Accept: 'application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json', ...options.headers } });
+  if ([301, 302, 303, 307, 308].includes(response.status)) {
+    const location = new URL(response.headers.get('location'), url);
+    assert.equal(location.protocol, 'https:');
+    // CDN 只接收签名 URL，不转发 GHCR 认证。
+    return fetch(location, { redirect: 'error' });
+  }
+  return response;
+}
+async function bytes(path) { const response = await registry(path); assert.equal(response.status, 200, path); return Buffer.from(await response.arrayBuffer()); }
+async function json(path) { return JSON.parse(await bytes(path)); }
+async function github(path = '', method = 'GET') {
+  const response = await fetch(`${api}${path}`, { method, headers: { Authorization: `Bearer ${env.GITHUB_TOKEN}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' } });
+  assert.ok(response.ok, `GitHub ${method}: ${response.status}`);
+  return response.status === 204 ? undefined : response.json();
+}
+async function versions() {
+  const all = [];
+  for (let page = 1; ; page++) {
+    const items = await github(`/versions?per_page=100&page=${page}`);
+    all.push(...items);
+    if (items.length < 100) return all;
+    assert.ok(page < 10);
+  }
+}
+async function putBlob(data) {
+  const digest = hash(data);
+  const response = await registry('blobs/uploads/', { method: 'POST' });
+  assert.equal(response.status, 202);
+  const location = new URL(response.headers.get('location'), `https://ghcr.io/v2/${full}/`);
+  assert.equal(location.origin, 'https://ghcr.io');
+  location.searchParams.set('digest', digest);
+  const uploaded = await registry(location.href, { method: 'PUT', body: data, headers: { 'Content-Type': 'application/octet-stream' } });
+  assert.equal(uploaded.status, 201);
+  return digest;
+}
+async function putManifest(tag, value) {
+  const body = Buffer.from(JSON.stringify(value));
+  const response = await registry(`manifests/${tag}`, { method: 'PUT', body, headers: { 'Content-Type': value.mediaType } });
+  assert.equal(response.status, 201);
+  return hash(body);
+}
+async function state() {
+  const index = await json('manifests/cache-index');
+  const digest = index.annotations['org.nixos.nixcache.upload-ledger.v1'];
+  const manifest = await json(`manifests/${digest}`);
+  const layer = await bytes(`blobs/${manifest.layers[0].digest}`);
+  assert.equal(hash(layer), manifest.layers[0].digest);
+  const ledger = JSON.parse(zstdDecompressSync(layer));
+  assert.equal(ledger.repo, repo);
+  return { index, manifest, ledger };
+}
+async function ageLedger() {
+  // 仅测试夹具回拨隔离包的账本；生产 CLI 不提供绕过时钟的参数。
+  assert.equal(repo, `${owner}/nixcache-oci-retention-test-${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}`);
+  const { index, manifest, ledger } = await state();
+  const old = new Date(Date.now() - 8 * 86400000).toISOString();
+  for (const key of Object.keys(ledger.uploads)) ledger.uploads[key] = old;
+  ledger.updated = old;
+  const body = zstdCompressSync(Buffer.from(JSON.stringify(ledger)));
+  manifest.layers[0].digest = await putBlob(body);
+  manifest.layers[0].size = body.length;
+  index.annotations['org.nixos.nixcache.upload-ledger.v1'] = await putManifest('nixcache-upload-ledger', manifest);
+  await putManifest('cache-index', index);
+}
+function add(name, content) {
+  const path = join(temp, name);
+  writeFileSync(path, content);
+  return command('nix-store', ['--add', path]);
+}
+function root(name, dependency) {
+  const shell = `printf '%s:%s' '${name}' "$dependency" > "$out"`;
+  // 显式声明输入上下文，Nix 才会把共享路径登记为输出的引用。
+  const expr = `derivation { name = ${JSON.stringify(name)}; system = builtins.currentSystem; builder = "/bin/sh"; dependency = builtins.storePath ${JSON.stringify(dependency)}; args = [ "-c" ${JSON.stringify(shell)} ]; }`;
+  return command('nix-build', ['--no-out-link', '--option', 'sandbox', 'false', '--option', 'builders', '', '--expr', expr]);
+}
+async function capture(label, system, paths) {
+  const output = join(temp, label + '.json');
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    builder(['session', 'capture', '--system', system, '--capture-mode', 'roots-only', '--signing-key-file', join(temp, 'secret'), '--output-receipt', output, '--run-id', env.GITHUB_RUN_ID, '--job-id', label, ...paths]);
+    const receipt = JSON.parse(readFileSync(output));
+    console.log(JSON.stringify({ capture: label, attempt, system: receipt.system, stats: receipt.stats, complete: receipt.upload_complete, entries: Object.keys(receipt.new_entries), observed: receipt.observed_paths }));
+    if (receipt.upload_complete === true) return { path: output, receipt };
+    if (attempt < 3) await new Promise(resolve => setTimeout(resolve, 2000 * attempt));
+  }
+  throw Error('合成捕获的三次上传均未完成');
+}
+
+// GitHub Action 的默认 repository 含大写 owner；验证规范化后仍能连续发布。
+function promote(...captures) { builder(['promote', '--track-uploads', ...captures.flatMap(item => ['--receipt', item.path])], repo.toUpperCase()); }
+
+try {
+  command('nix-store', ['--generate-binary-cache-key', 'retention-test-1', join(temp, 'secret'), join(temp, 'public')]);
+  const shared = add('shared', `shared-${env.GITHUB_RUN_ID}`);
+  const buildOnly = add('build-only', `builder-${env.GITHUB_RUN_ID}`);
+  const oldRoot = root('old-root', shared), otherRoot = root('darwin-root', shared), newRoot = root('new-root', shared);
+  assert.ok(command('nix-store', ['--query', '--references', oldRoot]).split('\n').includes(shared));
+  const linux = await capture('first-linux', 'x86_64-linux', [oldRoot, shared, buildOnly]);
+  const darwin = await capture('first-darwin', 'aarch64-darwin', [otherRoot, shared]);
+  promote(linux, darwin);
+  // 临时包只含本脚本生成的样本，可见性由账户策略决定；生产私有包的权限另行验收。
+  assert.ok(['public', 'private'].includes((await github()).visibility));
+  const first = await state();
+  assert.equal(Object.keys(first.ledger.uploads).length, 4);
+  assert.equal(Object.keys(first.ledger.nars).length, 4);
+  await ageLedger();
+  const again = await capture('refresh-linux', 'x86_64-linux', [newRoot, shared, buildOnly]);
+  assert.equal(again.receipt.stats.uploaded_blobs, 1, '复用 NAR 不得重新上传');
+  promote(again);
+  const refreshed = await state();
+  const threshold = Date.now() - 60000;
+  for (const path of [newRoot, shared, buildOnly]) assert.ok(Date.parse(refreshed.ledger.uploads[storeHash(path)]) > threshold);
+  for (const path of [oldRoot, otherRoot]) assert.ok(Date.parse(refreshed.ledger.uploads[storeHash(path)]) < threshold);
+  // 纯刷新只更新账本，两个内容架构的清单摘要均复用。
+  const pure = await capture('refresh-only', 'x86_64-linux', [newRoot, shared, buildOnly]);
+  assert.equal(pure.receipt.stats.uploaded_blobs, 0);
+  promote(pure);
+  assert.deepEqual((await state()).index.manifests, refreshed.index.manifests);
+  const before = await bytes('manifests/cache-index');
+  const plan = gc(['--dry-run'])[0];
+  assert.equal(plan.expiredEntries, 2);
+  assert.equal(plan.candidateNarVersions, 2);
+  assert.deepEqual(await bytes('manifests/cache-index'), before, 'dry-run 必须完全只读');
+  const oldDigests = [oldRoot, otherRoot].map(path => first.ledger.nars[linux.receipt.new_entries[storeHash(path)]?.nar_digest ?? darwin.receipt.new_entries[storeHash(path)].nar_digest].manifest_digest);
+  const oldVersions = (await versions()).filter(item => oldDigests.includes(item.name)).map(item => item.id);
+  assert.equal(oldVersions.length, 2);
+  const firstGc = gc(['--max-deletions', '1']).at(-1);
+  assert.equal(firstGc.deletedNarVersions, 1);
+  assert.equal(firstGc.pendingNarVersions, 1);
+  const secondGc = gc(['--max-deletions', '1']);
+  assert.equal(secondGc[0].expiredEntries, 0, '逻辑条目已删除后仍需处理待回收记录');
+  assert.equal(secondGc.at(-1).deletedNarVersions, 1);
+  assert.equal(secondGc.at(-1).pendingNarVersions, 0);
+  const remaining = await versions();
+  assert.ok(remaining.every(item => !oldVersions.includes(item.id)));
+  const kept = await state();
+  assert.equal(Object.keys(kept.ledger.nars).length, 3);
+  for (const digest of Object.keys(kept.ledger.nars)) {
+    assert.equal((await registry(`manifests/${narTag(digest)}`)).status, 200);
+    assert.equal((await registry(`blobs/${digest}`, { method: 'HEAD' })).status, 200);
+  }
+  proxy = spawn(proxyBin, ['--repo', repo, '--system', 'x86_64-linux', '--port', '37515'], { env: childEnv, stdio: ['ignore', 'inherit', 'inherit'] });
+  let ready = false;
+  for (let i = 0; i < 60; i++) {
+    try { if ((await fetch('http://127.0.0.1:37515/nix-cache-info')).ok) { ready = true; break; } } catch { /* 等待进程监听 */ }
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
+  assert.ok(ready, '本地读取代理必须就绪');
+  const destination = `file://${join(temp, 'verified')}?compression=zstd`;
+  const key = readFileSync(join(temp, 'public'), 'utf8').trim();
+  command('nix', ['copy', '--from', 'http://127.0.0.1:37515', '--to', destination, '--extra-trusted-public-keys', key, newRoot, buildOnly]);
+  command('nix', ['store', 'verify', '--store', destination, '--sigs-needed', '1', '--extra-trusted-public-keys', key, newRoot, shared, buildOnly]);
+  console.log('真实隔离 GHCR：上传续期、纯刷新复用、跨平台共享 NAR、dry-run、批次重试和保留内容下载均通过。');
+} finally {
+  proxy?.kill('SIGTERM');
+  // 精确删除本次测试包；绝不接受外部传入的生产仓库名。
+  const response = await fetch(api, { method: 'DELETE', headers: { Authorization: `Bearer ${env.GITHUB_TOKEN}`, Accept: 'application/vnd.github+json' } });
+  assert.ok([204, 404].includes(response.status), `测试包清理失败：${response.status}`);
+  rmSync(temp, { recursive: true, force: true });
+}

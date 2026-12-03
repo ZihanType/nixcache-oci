@@ -1,0 +1,238 @@
+use std::collections::{BTreeMap, HashSet};
+
+use bytes::Bytes;
+use chrono::Utc;
+use http::{HeaderMap, StatusCode};
+use nixcache_core::{NarArtifact, UploadLedger};
+use nixcache_oci::{
+    GhcrDriver, MockResponse, MockRouterTransport, NarDigest, OciClient, UPLOAD_LEDGER_ANNOTATION,
+    build_image_index,
+};
+
+fn client(transport: MockRouterTransport) -> OciClient<MockRouterTransport> {
+    OciClient::with_transport(
+        "example.com",
+        "test/cache",
+        "",
+        true,
+        transport,
+        Default::default(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn committed_pointer_ignores_a_newer_uncommitted_ledger_tag() {
+    let oci = client(MockRouterTransport::default());
+    let first = UploadLedger::new("test/cache".into(), "example.com".into(), Utc::now());
+    let digest = oci.retention().write_ledger(&first).await.unwrap();
+    let mut index = build_image_index(Vec::new(), "test");
+    index
+        .annotations
+        .get_or_insert_default()
+        .insert(UPLOAD_LEDGER_ANNOTATION.into(), digest);
+    let mut uncommitted = first.clone();
+    uncommitted.updated = "2020-01-01T00:00:00Z".into();
+    oci.retention().write_ledger(&uncommitted).await.unwrap();
+    assert_eq!(
+        oci.retention().read_ledger(&index).await.unwrap().unwrap(),
+        first
+    );
+}
+
+#[tokio::test]
+async fn nar_anchor_is_reused_and_live_payload_is_never_deleted() {
+    let transport = MockRouterTransport::default();
+    let oci = client(transport.clone());
+    let digest = NarDigest::new_sha256(&"a".repeat(64)).unwrap();
+    let first = oci
+        .retention()
+        .ensure_nar(&digest, 42, false)
+        .await
+        .unwrap();
+    let puts = transport.put_requests.len();
+    let second = oci
+        .retention()
+        .ensure_nar(&digest, 42, false)
+        .await
+        .unwrap();
+    assert_eq!(first, second);
+    assert_eq!(
+        transport.put_requests.len(),
+        puts,
+        "续期不能创建另一个 NAR 版本"
+    );
+    let artifacts = BTreeMap::from([(digest.clone(), first)]);
+    let live = HashSet::from([digest.clone()]);
+    let report = oci
+        .retention()
+        .reclaim_nars(&artifacts, &live, 100)
+        .await
+        .unwrap();
+    assert!(report.removed.is_empty());
+    assert!(transport.delete_requests.is_empty());
+    assert!(
+        oci.retention()
+            .ensure_nar(&digest, 99, false)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn missing_payload_cannot_be_published_during_bootstrap_or_revival() {
+    let oci = client(MockRouterTransport::default());
+    let digest = NarDigest::new_sha256(&"b".repeat(64)).unwrap();
+    assert!(oci.retention().ensure_nar(&digest, 42, true).await.is_err());
+}
+
+#[tokio::test]
+async fn ghcr_extra_tags_protect_a_version_from_deletion() {
+    let transport = MockRouterTransport::default();
+    let digest = NarDigest::new_sha256(&"c".repeat(64)).unwrap();
+    let manifest = format!("sha256:{}", "d".repeat(64));
+    transport.add_route("GET", "/orgs/test/packages/container/cache%2Fnix-cache/versions", MockResponse {
+        status: StatusCode::OK, headers: HeaderMap::new(),
+        body: Bytes::from(serde_json::to_vec(&serde_json::json!([{
+            "id": 12, "name": manifest, "metadata":{"container":{"tags":[format!("nixcache-nar-{}", "c".repeat(64)), "manual-protection"]}}
+        }])).unwrap()),
+    });
+    let oci = OciClient::new(
+        "ghcr.io",
+        "test/cache",
+        "fake-token",
+        true,
+        GhcrDriver,
+        transport.clone(),
+        Default::default(),
+    )
+    .unwrap();
+    let report = oci
+        .retention()
+        .reclaim_nars(
+            &BTreeMap::from([(
+                digest,
+                NarArtifact {
+                    manifest_digest: manifest,
+                    compressed_size: 42,
+                },
+            )]),
+            &HashSet::new(),
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.protected, 1);
+    assert_eq!(report.remaining, 1);
+    assert!(transport.delete_requests.is_empty());
+}
+
+#[tokio::test]
+async fn ghcr_already_deleted_version_is_idempotently_checkpointed() {
+    let transport = MockRouterTransport::default();
+    transport.add_route(
+        "GET",
+        "/token",
+        MockResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(br#"{"token":"test-token","expires_in":3600}"#),
+        },
+    );
+    transport.add_route(
+        "GET",
+        "/orgs/test/packages/container/cache%2Fnix-cache/versions",
+        MockResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(b"[]"),
+        },
+    );
+    let oci = OciClient::new(
+        "ghcr.io",
+        "test/cache",
+        "fake-token",
+        true,
+        GhcrDriver,
+        transport.clone(),
+        Default::default(),
+    )
+    .unwrap();
+    let digest = NarDigest::new_sha256(&"e".repeat(64)).unwrap();
+    let report = oci
+        .retention()
+        .reclaim_nars(
+            &BTreeMap::from([(
+                digest.clone(),
+                NarArtifact {
+                    manifest_digest: format!("sha256:{}", "f".repeat(64)),
+                    compressed_size: 42,
+                },
+            )]),
+            &HashSet::new(),
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.removed, HashSet::from([digest]));
+    assert_eq!(report.remaining, 0);
+    assert!(transport.delete_requests.is_empty());
+}
+
+#[tokio::test]
+async fn ledger_namespace_mismatch_is_rejected_before_any_write() {
+    let transport = MockRouterTransport::default();
+    let oci = client(transport.clone());
+    let ledger = UploadLedger::new("other/cache".into(), "example.com".into(), Utc::now());
+    assert!(oci.retention().write_ledger(&ledger).await.is_err());
+    assert!(transport.put_requests.is_empty());
+    assert!(transport.posted_bodies.is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_missing_tag_observations_create_the_same_ghcr_version() {
+    let transport = MockRouterTransport::default();
+    transport.add_route(
+        "GET",
+        "/token",
+        MockResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(br#"{"token":"test-token","expires_in":3600}"#),
+        },
+    );
+    let oci = OciClient::new(
+        "ghcr.io",
+        "test/cache",
+        "fake-token",
+        true,
+        GhcrDriver,
+        transport.clone(),
+        Default::default(),
+    )
+    .unwrap();
+    let digest = NarDigest::new_sha256(&"1".repeat(64)).unwrap();
+    // 先预热认证，再模拟两个上传者各自观察到 tag 不存在。
+    oci.blobs().head(digest.as_str()).await.unwrap();
+    for _ in 0..2 {
+        transport.get_responses.push(MockResponse {
+            status: StatusCode::NOT_FOUND,
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+        });
+    }
+    let first = oci
+        .retention()
+        .ensure_nar(&digest, 42, false)
+        .await
+        .unwrap();
+    let second = oci
+        .retention()
+        .ensure_nar(&digest, 42, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        first.manifest_digest, second.manifest_digest,
+        "并发不能为同一 NAR 留下不同历史版本"
+    );
+}

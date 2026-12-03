@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use nixcache_cli::{
     AuthTokenArgs, CachePolicyArgs, CacheSelectorArgs, ListArgs, OciTargetArgs, PurgeArgs,
     ServerBindArgs, SessionContextArgs, SigningKeyArgs,
@@ -393,6 +393,10 @@ impl BuildArgs {
 
 #[derive(Parser, Debug, Clone, Default)]
 pub struct PromoteArgs {
+    /// 启用成功发布的上传时间账本；要求当前版本 capture 生成的回执。
+    #[arg(long)]
+    pub track_uploads: bool,
+
     #[command(flatten)]
     pub oci: OciTargetArgs,
 
@@ -448,8 +452,26 @@ impl PromoteArgs {
     }
 }
 
-#[derive(Parser, Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum GcPolicy {
+    #[default]
+    Reachable,
+    LastUploaded,
+}
+
+#[derive(Parser, Debug, Clone)]
 pub struct GcArgs {
+    #[arg(long, value_enum, default_value = "reachable")]
+    pub policy: GcPolicy,
+
+    /// 每次最多删除 100 个 NAR 包版本，为 GitHub REST 配额预留余量。
+    #[arg(long, default_value_t = 100)]
+    pub max_deletions: usize,
+
+    /// 只创建并删除空的权限探测产物，不修改缓存与时间账本。
+    #[arg(long)]
+    pub check_permissions: bool,
+
     #[command(flatten)]
     pub oci: OciTargetArgs,
 
@@ -481,6 +503,23 @@ pub struct GcArgs {
 
     #[arg(long, help = "Dry run mode for garbage collection")]
     pub dry_run: bool,
+}
+
+impl Default for GcArgs {
+    fn default() -> Self {
+        Self {
+            policy: GcPolicy::Reachable,
+            max_deletions: 100,
+            check_permissions: false,
+            oci: OciTargetArgs::default(),
+            auth: AuthTokenArgs::default(),
+            retention_days: None,
+            delete_blobs: false,
+            strict: None,
+            no_strict: false,
+            dry_run: false,
+        }
+    }
 }
 
 impl GcArgs {

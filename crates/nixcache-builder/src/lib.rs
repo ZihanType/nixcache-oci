@@ -6,6 +6,7 @@ pub mod list;
 pub mod nix;
 pub mod promote;
 pub mod purge;
+pub mod retention;
 pub mod session;
 pub mod summary;
 pub mod worker;

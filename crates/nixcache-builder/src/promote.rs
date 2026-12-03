@@ -7,12 +7,12 @@ use std::{
 use chrono::Utc;
 use futures_util::future::try_join_all;
 use nixcache_core::{
-    BuildReceipt, IndexEntry, NUM_SHARDS, SCHEMA_VERSION_V8, ShardDataPayload, ShardDescriptor,
-    ShardedArchCacheIndexData, StoreHash, SystemArch, partition_entries_by_shard,
+    BuildReceipt, CoreError, IndexEntry, NUM_SHARDS, SCHEMA_VERSION_V8, ShardDataPayload,
+    ShardDescriptor, ShardedArchCacheIndexData, StoreHash, SystemArch, partition_entries_by_shard,
 };
 use nixcache_oci::{
     OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciArtifactManifest, OciDescriptor, OciPlatform,
-    RegistryCredentials, build_image_index,
+    RegistryCredentials, UPLOAD_LEDGER_ANNOTATION, build_image_index,
 };
 use nixcache_oci_backend::create_tokio_reqwest_client;
 use tokio::fs;
@@ -20,7 +20,7 @@ use tracing::{info, warn};
 
 use crate::{error::BuilderError, summary::write_promote_step_summary};
 
-async fn collect_receipt_files(paths: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) async fn collect_receipt_files(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut dirs_to_visit = Vec::new();
 
@@ -68,6 +68,19 @@ pub async fn run_promote(
     );
 
     let oci = create_tokio_reqwest_client(registry, repo, credentials, true, Default::default())?;
+
+    if let Some(artifact) = oci.manifests().fetch_artifact(target_tag).await?
+        && let OciArtifactManifest::Index(index) = artifact.manifest
+        && index
+            .annotations
+            .as_ref()
+            .is_some_and(|values| values.contains_key(UPLOAD_LEDGER_ANNOTATION))
+    {
+        return Err(CoreError::InvalidIndex {
+            details: "upload ledger is active; promote requires --track-uploads".into(),
+        }
+        .into());
+    }
 
     // 1. 准备待合并的数据集 (按系统架构分桶)
     let mut incoming_entries_by_sys: HashMap<SystemArch, HashMap<StoreHash, IndexEntry>> =

@@ -5,6 +5,7 @@ pub mod gc;
 pub mod lookup;
 pub mod narinfo;
 pub mod purge;
+pub mod retention;
 pub mod sharding;
 pub mod types;
 
@@ -24,6 +25,7 @@ pub use purge::{
     PurgeEvaluationResult, PurgedBlob, evaluate_arch_cache_purge, evaluate_cache_purge,
     prune_broken_gc_roots,
 };
+pub use retention::{NarArtifact, UploadLedger};
 pub use sharding::{
     NIX_BASE32_ALPHABET, calculate_shard_id, calculate_shard_id_from_str, compute_merkle_root,
     compute_shard_merkle_hash, diff_shard_descriptors, nix_base32_char, nix_base32_val,

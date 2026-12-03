@@ -1,6 +1,10 @@
 name: 'NixCache OCI Promote Coordinator'
 description: 'Promote workflow run session and build receipts into the production baseline cache-index on GHCR'
 inputs:
+  track-uploads:
+    description: 成功发布时刷新独立上传时间账本；启用前升级所有写入端
+    required: false
+    default: 'false'
   registry:
     description: 'OCI Registry'
     required: false
@@ -53,6 +57,7 @@ runs:
     - name: Promote Receipts to Baseline
       shell: bash
       env:
+        NIXCACHE_TRACK_UPLOADS: ${{ inputs.track-uploads }}
         NIXCACHE_RECEIPTS_DIR: ${{ inputs.receipts-dir != '' && inputs.receipts-dir || format('{0}/receipts', runner.temp) }}
         NIXCACHE_TARGET_TAG: ${{ inputs.target-tag }}
         NIXCACHE_REPO: ${{ inputs.repo }}
@@ -60,4 +65,8 @@ runs:
         NIXCACHE_REGISTRY_KIND: ${{ inputs.registry-kind }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
-        nixcache-builder promote
+        args=()
+        if [[ "$NIXCACHE_TRACK_UPLOADS" == "true" ]]; then
+          args+=(--track-uploads)
+        fi
+        nixcache-builder promote "${args[@]}"

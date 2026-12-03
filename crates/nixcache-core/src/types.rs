@@ -1535,6 +1535,12 @@ pub struct BuildReceipt {
     pub timestamp: String,
     pub public_key: Option<String>,
     pub new_entries: HashMap<StoreHash, IndexEntry>,
+    /// 本次成功上传或复用的私有条目，供独立时间账本刷新。旧回执保持兼容。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_paths: Option<Vec<StoreHash>>,
+    /// 所有待上传候选均成功；旧回执缺少此保证，不能用于按时间续期。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload_complete: Option<bool>,
     pub active_gc_roots: Vec<StoreHash>,
     pub stats: BuildStats,
 }
@@ -1559,6 +1565,8 @@ impl BuildReceipt {
             timestamp,
             public_key,
             new_entries,
+            observed_paths: None,
+            upload_complete: None,
             active_gc_roots,
             stats,
         };
@@ -1637,6 +1645,19 @@ impl BuildReceipt {
                 details: "cannot merge receipts with different origins".to_string(),
             });
         }
+        self.upload_complete = match (self.upload_complete, other.upload_complete) {
+            (Some(left), Some(right)) => Some(left && right),
+            _ => None,
+        };
+        self.observed_paths = match (self.observed_paths.take(), other.observed_paths) {
+            (Some(mut left), Some(right)) => {
+                left.extend(right);
+                left.sort_unstable();
+                left.dedup();
+                Some(left)
+            }
+            _ => None,
+        };
         self.new_entries.extend(other.new_entries);
         self.active_gc_roots.extend(other.active_gc_roots);
         self.active_gc_roots.sort_unstable();
@@ -1662,6 +1683,10 @@ struct BuildReceiptWire {
     timestamp: String,
     public_key: Option<String>,
     new_entries: HashMap<StoreHash, IndexEntry>,
+    #[serde(default)]
+    observed_paths: Option<Vec<StoreHash>>,
+    #[serde(default)]
+    upload_complete: Option<bool>,
     active_gc_roots: Vec<StoreHash>,
     stats: BuildStats,
 }
@@ -1680,6 +1705,8 @@ impl<'de> Deserialize<'de> for BuildReceipt {
             timestamp: wire.timestamp,
             public_key: wire.public_key,
             new_entries: wire.new_entries,
+            observed_paths: wire.observed_paths,
+            upload_complete: wire.upload_complete,
             active_gc_roots: wire.active_gc_roots,
             stats: wire.stats,
         };

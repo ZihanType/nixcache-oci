@@ -10,7 +10,7 @@ use async_compression::tokio::write::ZstdEncoder;
 use chrono::Utc;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{IndexEntry, NarDigest, NarInfoMeta, OriginMetadata, StoreHash, SystemArch};
-use nixcache_oci::{OciClient, TransportError, UploadConfig};
+use nixcache_oci::{OciClient, TransportError, UploadConfig, backend::RegistryKind};
 use nixcache_oci_backend::ReqwestTransport;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -387,6 +387,13 @@ impl ParallelExporter {
             origin,
         };
         index_entry.validate_structure()?;
+        // GHCR 原始 blob 没有可删除的包版本；为每个 NAR 建立受控单层清单。
+        if oci_client.kind() == RegistryKind::Ghcr {
+            oci_client
+                .retention()
+                .ensure_nar(&index_entry.nar_digest, nar_size, false)
+                .await?;
+        }
 
         Ok(ExportedStorePath {
             store_hash,

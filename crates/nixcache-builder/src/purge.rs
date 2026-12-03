@@ -4,14 +4,14 @@ use chrono::Utc;
 use futures_util::future::try_join_all;
 use nixcache_cli::PurgeArgs;
 use nixcache_core::{
-    IndexEntry, NUM_SHARDS, PurgedBlob, SCHEMA_VERSION_V8, ShardDataPayload, ShardDescriptor,
-    ShardedArchCacheIndexData, StoreHash, SystemArch, evaluate_cache_purge,
+    CoreError, IndexEntry, NUM_SHARDS, PurgedBlob, SCHEMA_VERSION_V8, ShardDataPayload,
+    ShardDescriptor, ShardedArchCacheIndexData, StoreHash, SystemArch, evaluate_cache_purge,
     partition_entries_by_shard,
 };
 use nixcache_oci::{
     BlobDeletionTarget, DeletionBatchResult, ManifestCasSupport, OCI_IMAGE_MANIFEST_MEDIA_TYPE,
     OciArtifactManifest, OciDescriptor, OciError, OciPlatform, PackageDeletionSupport,
-    RegistryCredentials, build_image_index,
+    RegistryCredentials, UPLOAD_LEDGER_ANNOTATION, build_image_index,
 };
 use nixcache_oci_backend::create_tokio_reqwest_client;
 use tracing::info;
@@ -47,6 +47,20 @@ pub async fn run_purge(
     );
 
     let oci = create_tokio_reqwest_client(registry, repo, credentials, true, Default::default())?;
+
+    if !is_all
+        && let Some(artifact) = oci.manifests().fetch_artifact("cache-index").await?
+        && let OciArtifactManifest::Index(index) = artifact.manifest
+        && index
+            .annotations
+            .as_ref()
+            .is_some_and(|values| values.contains_key(UPLOAD_LEDGER_ANNOTATION))
+    {
+        return Err(CoreError::InvalidIndex {
+            details: "upload ledger is active; use gc --policy last-uploaded or purge --all".into(),
+        }
+        .into());
+    }
 
     // 1. --all 必须显式遵守后端能够证明的删除范围。
     if is_all {

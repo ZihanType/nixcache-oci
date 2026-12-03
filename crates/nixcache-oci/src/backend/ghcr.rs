@@ -29,6 +29,8 @@ pub struct GitHubPackageVersion {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
     pub metadata: Option<GitHubPackageVersionMetadata>,
 }
 

@@ -16,7 +16,7 @@ use tracing::{error, info, warn};
 use crate::{
     env_injector::NixEnvInjector,
     error::{BuilderError, ProxyDaemonError},
-    nix::{self, BuildConfig, driver::get_own_public_key},
+    nix::{self, BuildConfig, CaptureMode, ClosureEngine, driver::get_own_public_key},
     session::init::find_proxy_binary,
     summary::write_worker_step_summary,
 };
@@ -257,7 +257,7 @@ pub async fn run_build_worker(opts: &BuildWorkerOptions<'_>) -> Result<(), Build
         system,
     );
 
-    let own_hashes_vec: Vec<String> = own_hashes.into_iter().map(|h| h.into_inner()).collect();
+    let own_hashes_vec: Vec<String> = own_hashes.iter().map(ToString::to_string).collect();
 
     // 5. 查找本地新构建的路径并执行端到端无盘流式并行 Export
     let upload_list = nix::find_locally_built_paths(&output_paths, &own_hashes_vec).await?;
@@ -265,6 +265,7 @@ pub async fn run_build_worker(opts: &BuildWorkerOptions<'_>) -> Result<(), Build
     let mut new_entries: HashMap<StoreHash, IndexEntry> = HashMap::new();
     let mut uploaded_count = 0;
     let mut total_bytes_uploaded = 0u64;
+    let mut upload_complete = true;
 
     if !upload_list.is_empty() {
         info!(
@@ -291,6 +292,7 @@ pub async fn run_build_worker(opts: &BuildWorkerOptions<'_>) -> Result<(), Build
             total_bytes_uploaded += exported.file_size;
         }
 
+        upload_complete = report.failed.is_empty();
         if !report.failed.is_empty() {
             for (path, err) in &report.failed {
                 error!("Failed to export & upload {}: {}", path, err);
@@ -355,7 +357,23 @@ pub async fn run_build_worker(opts: &BuildWorkerOptions<'_>) -> Result<(), Build
         substituted_paths: 0,
     };
 
-    let receipt = BuildReceipt::new(
+    // 构建入口也要记录已复用的私有运行依赖，重复构建才能续期。
+    let closure = ClosureEngine::compute_candidate_closure(
+        &output_paths,
+        None,
+        CaptureMode::RuntimeClosure,
+        true,
+    )
+    .await?;
+    let mut observed_paths: Vec<_> = closure
+        .items
+        .iter()
+        .filter_map(|item| item.store_hash())
+        .filter(|hash| own_hashes.contains(hash) || new_entries.contains_key(hash))
+        .collect();
+    observed_paths.sort_unstable();
+    observed_paths.dedup();
+    let mut receipt = BuildReceipt::new(
         system,
         opts.repo.to_string(),
         Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -365,6 +383,8 @@ pub async fn run_build_worker(opts: &BuildWorkerOptions<'_>) -> Result<(), Build
         stats,
         origin,
     )?;
+    receipt.observed_paths = Some(observed_paths);
+    receipt.upload_complete = Some(upload_complete);
 
     if let Some(parent) = opts.output_receipt_path.parent()
         && !parent.as_os_str().is_empty()

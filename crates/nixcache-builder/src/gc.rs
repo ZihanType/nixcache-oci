@@ -1,7 +1,12 @@
 use nixcache_oci::RegistryCredentials;
 use tracing::info;
 
-use crate::{cli::GcArgs, error::BuilderError, purge::run_purge};
+use crate::{
+    cli::{GcArgs, GcPolicy},
+    error::BuilderError,
+    purge::run_purge,
+    retention::run_retained_gc,
+};
 
 /// 阶段 3: 跨平台垃圾回收阶段 (统一复用 purge 执行引擎)
 pub async fn run_gc(
@@ -10,6 +15,9 @@ pub async fn run_gc(
     registry: &str,
     credentials: impl Into<RegistryCredentials>,
 ) -> Result<(), BuilderError> {
+    if args.policy == GcPolicy::LastUploaded {
+        return run_retained_gc(args, repo, registry, credentials).await;
+    }
     let purge_args = args.to_purge_args();
     info!(
         "Running multi-arch garbage collection via purge engine for {}/{} (retention: {} days, dry_run: {}, delete_blobs: {})",

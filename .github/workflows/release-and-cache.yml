@@ -66,8 +66,48 @@ jobs:
         with:
           name: release-binary-aarch64-darwin
           path: dist/*
+  retention-ghcr:
+    name: 验证 GHCR 的上传续期和 NAR 安全回收
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+      - uses: cachix/install-nix-action@v32
+      - name: 等待本次源码的测试工具产物
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in {1..120}; do
+            available=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq 'any(.artifacts[]; .name == "binary-x86_64-unknown-linux-musl")')
+            if [[ "$available" == true ]]; then
+              exit 0
+            fi
+            echo "等待本次工具产物（$attempt/120）"
+            sleep 10
+          done
+          echo '::error::本次源码工具产物等待超时。'
+          exit 1
+      - uses: actions/download-artifact@v8
+        with:
+          name: binary-x86_64-unknown-linux-musl
+          path: ${{ runner.temp }}/retention-bin
+      - name: 验证真实 NAR 版本删除和保留内容下载
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BUILDER_BIN: ${{ runner.temp }}/retention-bin/nixcache-builder-x86_64-linux
+          PROXY_BIN: ${{ runner.temp }}/retention-bin/nixcache-proxy-x86_64-linux
+        run: |
+          chmod +x "$BUILDER_BIN" "$PROXY_BIN"
+          node test/test-retention.mjs
   publish:
-    needs: [quality, build-linux-arm, build-darwin]
+    needs: [quality, build-linux-arm, build-darwin, retention-ghcr]
     runs-on: ubuntu-latest
     permissions:
       contents: write
