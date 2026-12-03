@@ -23,7 +23,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 # Concurrency & Synchronization
-arc-swap = { workspace = true }
 crossbeam-queue = { workspace = true }
 loom = { workspace = true, optional = true }
 scc = { workspace = true }

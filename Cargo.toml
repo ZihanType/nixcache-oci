@@ -21,7 +21,6 @@ nixcache-oci-backend = { path = "crates/nixcache-oci-backend", default-features 
 nixcache-utils = { path = "crates/nixcache-utils" }
 
 # Async runtime & networking
-async-trait = "0.1"
 axum = { version = "0.8", features = ["http2"] }
 bytes = "1"
 futures-util = "0.3"

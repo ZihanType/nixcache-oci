@@ -36,8 +36,8 @@ clap = { workspace = true }
 mimalloc = { workspace = true }
 num_cpus = { workspace = true }
 sha2 = { workspace = true }
-tempfile = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 wiremock = { workspace = true }

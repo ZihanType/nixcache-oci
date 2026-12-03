@@ -1237,7 +1237,6 @@ dependencies = [
 name = "nixcache-oci"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
  "base64 0.23.1",
  "bytes",
  "chrono",
@@ -1975,8 +1974,6 @@ dependencies = [
  "chrono",
  "clap",
  "nixcache-core",
- "nixcache-oci",
- "nixcache-utils",
  "scc",
  "serde",
  "serde_json",

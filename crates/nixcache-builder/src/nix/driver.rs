@@ -729,11 +729,21 @@ mod tests {
         let mut paths = Vec::new();
         NixCli::extract_outputs_from_json(json_str, &mut paths).unwrap();
         assert_eq!(paths.len(), 3);
-        assert!(paths.contains(&"/nix/store/11111111111111111111111111111111-pkg-a".to_string()));
         assert!(
-            paths.contains(&"/nix/store/22222222222222222222222222222222-pkg-a-dev".to_string())
+            paths
+                .iter()
+                .any(|i: &String| i == "/nix/store/11111111111111111111111111111111-pkg-a")
         );
-        assert!(paths.contains(&"/nix/store/33333333333333333333333333333333-pkg-b".to_string()));
+        assert!(
+            paths
+                .iter()
+                .any(|i: &String| i == "/nix/store/22222222222222222222222222222222-pkg-a-dev")
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|i: &String| i == "/nix/store/33333333333333333333333333333333-pkg-b")
+        );
     }
 
     #[test]

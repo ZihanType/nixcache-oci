@@ -96,7 +96,7 @@ where
 {
     let capacity = usize::try_from(max_bytes).unwrap_or(usize::MAX);
     let mut body = Vec::with_capacity(capacity.min(1024 * 1024));
-    let mut stream = Box::pin(stream);
+    let mut stream = std::pin::pin!(stream);
     while let Some(chunk) = stream.as_mut().next().await {
         let chunk = chunk?;
         let current = body.len() as u64;

@@ -5,8 +5,6 @@ edition = "2024"
 
 [dependencies]
 nixcache-core = { path = "../../crates/nixcache-core" }
-nixcache-oci = { path = "../../crates/nixcache-oci" }
-nixcache-utils = { path = "../../crates/nixcache-utils" }
 chrono = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 scc = { workspace = true }
