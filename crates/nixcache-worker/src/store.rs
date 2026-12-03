@@ -19,6 +19,18 @@ pub type WorkerOciClient = OciClient<WorkerFetchTransport>;
 
 pub const DEFAULT_KV_BINDING: &str = "NIXCACHE_KV";
 
+// 默认禁用 KV 读写，避免过期大索引跨 Wasm 反序列化消耗免费 CPU。
+fn kv_reads_enabled(env: &Env) -> bool {
+    env.var("NIXCACHE_KV_READ")
+        .is_ok_and(|value| value.to_string() == "true")
+}
+
+// 免费套餐默认不写 KV；当前部署也不读取已停止更新的 KV。
+fn kv_writes_enabled(env: &Env) -> bool {
+    env.var("NIXCACHE_KV_WRITE")
+        .is_ok_and(|value| value.to_string() == "true")
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct RefreshResult {
     pub total_entries: usize,
@@ -120,13 +132,18 @@ impl CacheStore {
     fn validate_shard(
         &self,
         shard: &ShardDataPayload,
-        shard_id: u16,
+        descriptor: &ShardDescriptor,
     ) -> Result<(), WorkerStoreError> {
         shard.validate_for(
-            shard_id,
+            descriptor.shard_id,
             &self.config.target_system,
             self.oci_client.limits(),
         )?;
+        // KV 内容必须与 GHCR 描述符一致，旧的空 Map 缓存不能作为有效命中。
+        if shard.len() != descriptor.entry_count {
+            return Err(WorkerStoreError::Core("KV 分片条目数量不匹配".to_string()));
+        }
+        shard.validate_merkle_hash(&descriptor.merkle_hash)?;
         Ok(())
     }
 
@@ -298,14 +315,15 @@ impl CacheStore {
         // 2. L2 Cloudflare KV (Content-Addressable: shard_v8_{blob_digest})
         let kv_key = format!("shard_v8_{}", blob_digest);
 
-        if let Ok(kv) = env.kv(&self.config.kv_binding)
+        if kv_reads_enabled(env)
+            && let Ok(kv) = env.kv(&self.config.kv_binding)
             && let Ok(Some(wrapper)) = kv
                 .get(&kv_key)
                 .json::<KVCacheWrapper<ShardDataPayload>>()
                 .await
         {
             let payload = wrapper.data;
-            if self.validate_shard(&payload, shard_id).is_ok() {
+            if self.validate_shard(&payload, shard_desc).is_ok() {
                 let nar_lookup = build_nar_lookup_map(&payload.entries);
 
                 let _ = WorkerState::global().mem_shard_cache.upsert_sync(
@@ -332,7 +350,9 @@ impl CacheStore {
                 self.set_remote_status(true, None);
                 let nar_lookup = build_nar_lookup_map(&payload.entries);
 
-                if let Ok(kv) = env.kv(&self.config.kv_binding) {
+                if kv_writes_enabled(env)
+                    && let Ok(kv) = env.kv(&self.config.kv_binding)
+                {
                     let wrapper = KVCacheWrapper {
                         data: payload.clone(),
                         last_refresh: now,
@@ -362,14 +382,15 @@ impl CacheStore {
             }
             Err(e) => {
                 self.set_remote_status(false, Some(format!("GHCR shard {}: {}", blob_digest, e)));
-                if let Ok(kv) = env.kv(&self.config.kv_binding)
+                if kv_reads_enabled(env)
+                    && let Ok(kv) = env.kv(&self.config.kv_binding)
                     && let Ok(Some(wrapper)) = kv
                         .get(&kv_key)
                         .json::<KVCacheWrapper<ShardDataPayload>>()
                         .await
                 {
                     let payload = wrapper.data;
-                    if self.validate_shard(&payload, shard_id).is_ok() {
+                    if self.validate_shard(&payload, shard_desc).is_ok() {
                         let nar_lookup = build_nar_lookup_map(&payload.entries);
                         return Ok((payload, nar_lookup));
                     }
@@ -391,6 +412,11 @@ impl CacheStore {
             && now < cached.expires_at
         {
             return Ok((cached.root.clone(), cached.manifest_digest.clone()));
+        }
+
+        // 禁用 KV 时直接回源，避免先反序列化已经过期的根索引。
+        if !kv_reads_enabled(env) {
+            return self.refresh_baseline_from_ghcr(env).await;
         }
 
         // 2. L2 Cloudflare KV (单原子 baseline_v8_{system})
@@ -486,27 +512,29 @@ impl CacheStore {
             }
         }
 
-        let kv = env
-            .kv(&self.config.kv_binding)
-            .map_err(|e| WorkerStoreError::KvGetFailed {
-                key: self.config.kv_binding.clone(),
-                message: e.to_string(),
-            })?;
-        let baseline_key = format!("baseline_v8_{}", self.config.target_system.as_str());
+        if kv_writes_enabled(env) {
+            let kv =
+                env.kv(&self.config.kv_binding)
+                    .map_err(|e| WorkerStoreError::KvGetFailed {
+                        key: self.config.kv_binding.clone(),
+                        message: e.to_string(),
+                    })?;
+            let baseline_key = format!("baseline_v8_{}", self.config.target_system.as_str());
 
-        let wrapper = KVCacheWrapper {
-            data: root_data.clone(),
-            last_refresh: now,
-            manifest_digest: manifest_digest.clone(),
-        };
-        let _ = kv
-            .put(&baseline_key, &wrapper)
-            .map_err(|e| WorkerStoreError::KvPutFailed {
-                key: baseline_key.clone(),
-                message: e.to_string(),
-            })?
-            .execute()
-            .await;
+            let wrapper = KVCacheWrapper {
+                data: root_data.clone(),
+                last_refresh: now,
+                manifest_digest: manifest_digest.clone(),
+            };
+            let _ = kv
+                .put(&baseline_key, &wrapper)
+                .map_err(|e| WorkerStoreError::KvPutFailed {
+                    key: baseline_key.clone(),
+                    message: e.to_string(),
+                })?
+                .execute()
+                .await;
+        }
 
         WorkerState::global()
             .mem_baseline_cache
@@ -527,7 +555,9 @@ impl CacheStore {
         let old_shards = if let Some(cached) = WorkerState::global().mem_baseline_cache.load_full()
         {
             cached.root.shards.clone()
-        } else if let Ok(kv) = env.kv(&self.config.kv_binding) {
+        } else if kv_reads_enabled(env)
+            && let Ok(kv) = env.kv(&self.config.kv_binding)
+        {
             let baseline_key = format!("baseline_v8_{}", self.config.target_system.as_str());
             if let Ok(Some(wrapper)) = kv
                 .get(&baseline_key)
@@ -607,14 +637,14 @@ impl CacheStore {
             Ok((ref b, ref digest)) => (b.total_entries(), digest.clone(), b.generated.clone()),
             Err(_) => {
                 let baseline_key = format!("baseline_v8_{}", self.config.target_system.as_str());
-                let kv_data = match env.kv(&self.config.kv_binding) {
-                    Ok(kv) => kv
+                let kv_data = match kv_reads_enabled(env).then(|| env.kv(&self.config.kv_binding)) {
+                    Some(Ok(kv)) => kv
                         .get(&baseline_key)
                         .json::<KVCacheWrapper<ShardedArchCacheIndexData>>()
                         .await
                         .ok()
                         .flatten(),
-                    Err(_) => None,
+                    _ => None,
                 };
                 match kv_data {
                     Some(w) if self.validate_root(&w.data).is_ok() => {
