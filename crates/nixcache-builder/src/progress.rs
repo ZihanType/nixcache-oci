@@ -15,6 +15,7 @@ const HEARTBEAT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub(crate) struct Progress {
+    prefix: &'static str,
     output: Option<Mutex<Box<dyn Write + Send>>>,
 }
 
@@ -23,8 +24,16 @@ impl Progress {
         Self::with_writer(stdout())
     }
 
+    pub(crate) fn gc_stdout() -> Self {
+        Self {
+            prefix: "回收进度",
+            ..Self::stdout()
+        }
+    }
+
     fn with_writer(output: impl Write + Send + 'static) -> Self {
         Self {
+            prefix: "发布进度",
             output: Some(Mutex::new(Box::new(output))),
         }
     }
@@ -37,7 +46,7 @@ impl Progress {
         let Some(output) = &self.output else { return };
         if let Ok(mut output) = output.lock() {
             // 日志写入失败不能中断生产索引提交，也不应覆盖原始发布错误。
-            let _ = writeln!(output, "[发布进度] {message}");
+            let _ = writeln!(output, "[{}] {message}", self.prefix);
             let _ = output.flush();
         }
     }

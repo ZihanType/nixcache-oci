@@ -12,15 +12,22 @@ use nixcache_core::{
     ShardedArchCacheIndexData, StoreHash, SystemArch, UploadLedger, partition_entries_by_shard,
 };
 use nixcache_oci::{
-    OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciArtifactManifest, OciClient, OciDescriptor, OciImageIndex,
-    OciPlatform, OciTransport, RegistryCredentials, UPLOAD_LEDGER_ANNOTATION, build_image_index,
+    NarReclaimStatus, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciArtifactManifest, OciClient, OciDescriptor,
+    OciImageIndex, OciPlatform, OciTransport, RegistryCredentials, UPLOAD_LEDGER_ANNOTATION,
+    build_image_index,
 };
 use nixcache_oci_backend::create_tokio_reqwest_client;
 use serde_json::{from_slice, json};
 use tokio::fs;
 use tracing::info;
 
-use crate::{cli::GcArgs, error::BuilderError, progress::Progress, promote::collect_receipt_files};
+use crate::{
+    cli::{GcArgs, GcReportFormat},
+    error::BuilderError,
+    gc_report::GcReport,
+    progress::Progress,
+    promote::collect_receipt_files,
+};
 
 // 小批并发元数据操作；不复制已有 NAR 字节，也不并发修改顶层索引。
 const METADATA_CONCURRENCY: usize = 8;
@@ -353,6 +360,9 @@ pub async fn run_retained_promote(
             return Err(invalid("shared NAR has conflicting sizes"));
         }
     }
+    ledger
+        .retired_paths
+        .retain(|digest, _| !sizes.contains_key(digest));
     let nar_total = sizes.len();
     let ensure = sizes
         .into_iter()
@@ -406,6 +416,22 @@ pub async fn run_retained_gc(
     registry: &str,
     credentials: impl Into<RegistryCredentials>,
 ) -> Result<(), BuilderError> {
+    let mut report = GcReport::new(args.report_format, args.report_file.as_deref())?;
+    if args.report_format == GcReportFormat::Human {
+        report.emit(json!({"event":"started", "retentionDays":args.resolve_retention_days(), "dryRun":args.dry_run}));
+    }
+    let result = retained_gc(args, repo, registry, credentials.into(), &mut report).await;
+    report.finish(result.is_ok());
+    result
+}
+
+async fn retained_gc(
+    args: &GcArgs,
+    repo: &str,
+    registry: &str,
+    credentials: RegistryCredentials,
+    output: &mut GcReport,
+) -> Result<(), BuilderError> {
     let days = i64::try_from(args.resolve_retention_days())
         .map_err(|_| invalid("retention days overflow"))?;
     let duration = Duration::try_days(days)
@@ -426,17 +452,19 @@ pub async fn run_retained_gc(
     if args.max_deletions == 0 {
         return Err(invalid("max-deletions must be positive"));
     }
-    let mut snapshot = Snapshot::load(&oci, BASELINE_TAG, &Progress::default()).await?;
+    let progress = if args.report_format == GcReportFormat::Human {
+        Progress::gc_stdout()
+    } else {
+        Progress::default()
+    };
+    let mut snapshot = Snapshot::load(&oci, BASELINE_TAG, &progress).await?;
     let mut ledger = oci
         .retention()
         .read_ledger(&snapshot.index)
         .await?
         .ok_or_else(|| invalid("no committed upload ledger; run promote --track-uploads first"))?;
-    let expired = ledger.expired_hashes(
-        &snapshot.all_entries(),
-        args.resolve_retention_days(),
-        Utc::now(),
-    )?;
+    let entries = snapshot.all_entries();
+    let expired = ledger.expired_hashes(&entries, args.resolve_retention_days(), Utc::now())?;
     for arch in snapshot.arches.values_mut() {
         arch.entries.retain(|hash, _| !expired.contains(hash));
     }
@@ -449,15 +477,37 @@ pub async fn run_retained_gc(
     oci.retention()
         .discover_orphan_nars(&live, &mut ledger.nars, cutoff)
         .await?;
+    ledger
+        .retired_paths
+        .retain(|digest, _| !live.contains(digest) && ledger.nars.contains_key(digest));
+    let mut expired_paths = BTreeMap::new();
+    for (hash, entry) in &entries {
+        if !expired.contains(hash) {
+            continue;
+        }
+        let shared = live.contains(&entry.nar_digest);
+        if !shared && ledger.nars.contains_key(&entry.nar_digest) {
+            ledger
+                .retired_paths
+                .entry(entry.nar_digest.clone())
+                .or_default()
+                .insert(entry.narinfo_meta.store_path.clone());
+        }
+        let stored = ledger
+            .nars
+            .get(&entry.nar_digest)
+            .map(|artifact| artifact.compressed_size)
+            .or(entry.narinfo_meta.file_size.filter(|size| *size > 0));
+        expired_paths.insert(hash.clone(), json!({"storePath":entry.narinfo_meta.store_path, "narDigest":entry.nar_digest, "storedBytes":stored, "shared":shared}));
+    }
     let candidates = ledger
         .nars
         .iter()
         .filter(|(digest, _)| !live.contains(*digest))
-        .collect::<Vec<_>>();
-    println!(
-        "{}",
-        json!({"policy":"last-uploaded", "retentionDays":days, "expiredEntries":expired.len(), "candidateNarVersions":candidates.len(), "eligibleCompressedBytes":candidates.iter().map(|(_, artifact)| artifact.compressed_size).sum::<u64>(), "maxDeletions":args.max_deletions, "dryRun":args.dry_run})
-    );
+        .map(|(digest, artifact)| (digest.clone(), artifact.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let candidate_rows = candidates.iter().map(|(digest, artifact)| json!({"narDigest":digest,"manifestDigest":artifact.manifest_digest,"storedBytes":artifact.compressed_size,"storePaths":ledger.retired_paths.get(digest).cloned().unwrap_or_default()})).collect::<Vec<_>>();
+    output.emit(json!({"policy":"last-uploaded", "retentionDays":days, "expiredEntries":expired.len(), "expiredPaths":expired_paths.into_values().collect::<Vec<_>>(), "candidateNarVersions":candidates.len(), "candidateNars":candidate_rows, "eligibleCompressedBytes":candidates.values().map(|artifact|artifact.compressed_size).sum::<u64>(), "maxDeletions":args.max_deletions,"dryRun":args.dry_run}));
     if args.dry_run {
         return Ok(());
     }
@@ -465,27 +515,36 @@ pub async fn run_retained_gc(
         oci.retention().check_delete_permission().await?;
     }
     ledger.updated = Utc::now().to_rfc3339();
-    // 先持久化待删除清单，随后物理删除；中途失败不会丢失重试所需的摘要。
+    // 先提交逻辑移除和待删除路径关联；删除失败时，下轮仍能恢复路径明细。
     snapshot
-        .publish(&oci, BASELINE_TAG, &mut ledger, None, &Progress::default())
+        .publish(&oci, BASELINE_TAG, &mut ledger, None, &progress)
         .await?;
-    let report = oci
-        .retention()
-        .reclaim_nars(&ledger.nars, &live, args.max_deletions)
-        .await?;
+    output.emit(json!({"event":"indexCommitted","expiredEntries":expired.len()}));
+    let report = oci.retention().reclaim_nars_with_observer(&ledger.nars, &live, args.max_deletions, |digest, status| {
+        if let Some(artifact) = candidates.get(digest) {
+            let status = match status { NarReclaimStatus::Deleted=>"deleted", NarReclaimStatus::AlreadyAbsent=>"already-absent", NarReclaimStatus::Protected=>"protected" };
+            output.emit(json!({"event":"narResult","status":status,"narDigest":digest,"manifestDigest":artifact.manifest_digest,"storedBytes":artifact.compressed_size,"storePaths":ledger.retired_paths.get(digest).cloned().unwrap_or_default()}));
+        }
+    }).await?;
+    let deleted_size = report
+        .deleted
+        .iter()
+        .filter_map(|digest| candidates.get(digest))
+        .map(|artifact| artifact.compressed_size)
+        .sum::<u64>();
     if !report.removed.is_empty() {
         ledger
             .nars
             .retain(|digest, _| !report.removed.contains(digest));
+        ledger
+            .retired_paths
+            .retain(|digest, _| !report.removed.contains(digest));
         ledger.updated = Utc::now().to_rfc3339();
         snapshot
-            .publish(&oci, BASELINE_TAG, &mut ledger, None, &Progress::default())
+            .publish(&oci, BASELINE_TAG, &mut ledger, None, &progress)
             .await?;
     }
-    println!(
-        "{}",
-        json!({"deletedNarVersions":report.removed.len(), "protectedVersions":report.protected, "pendingNarVersions":report.remaining, "physicalSpaceReclamation":"registry-controlled"})
-    );
+    output.emit(json!({"deletedNarVersions":report.deleted.len(),"alreadyAbsentNarVersions":report.already_absent.len(),"confirmedAbsentNarVersions":report.removed.len(),"deletedStoredBytes":deleted_size,"protectedVersions":report.protected,"pendingNarVersions":report.remaining,"physicalSpaceReclamation":"registry-controlled"}));
     Ok(())
 }
 

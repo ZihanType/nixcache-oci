@@ -18,7 +18,8 @@ pub use deletion::{
 pub use index::IndexClient;
 pub use manifest::{FetchedOciArtifact, ManifestCasCondition, ManifestClient, TagList};
 pub use retention::{
-    NarReclaimReport, RetentionClient, UPLOAD_LEDGER_ANNOTATION, UPLOAD_LEDGER_TAG,
+    NarReclaimReport, NarReclaimStatus, RetentionClient, UPLOAD_LEDGER_ANNOTATION,
+    UPLOAD_LEDGER_TAG,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 

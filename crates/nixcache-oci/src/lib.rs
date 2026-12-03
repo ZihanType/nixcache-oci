@@ -26,8 +26,8 @@ pub use client::{
     BlobClient, BlobDeletionOutcome, BlobDeletionTarget, DeletionBatchResult, DeletionClient,
     DeletionFailure, DeletionFailureKind, DeletionObjectType, DeletionSummary, FetchedOciArtifact,
     IndexClient, ManifestCasCondition, ManifestClient, ManifestDeletionOutcome, NarReclaimReport,
-    OciClient, PackageDeletionScope, PackageDeletionSummary, RetentionClient, TagList,
-    UPLOAD_LEDGER_ANNOTATION, UPLOAD_LEDGER_TAG,
+    NarReclaimStatus, OciClient, PackageDeletionScope, PackageDeletionSummary, RetentionClient,
+    TagList, UPLOAD_LEDGER_ANNOTATION, UPLOAD_LEDGER_TAG,
 };
 pub use codec::{DEFAULT_ZSTD_COMPRESSION_LEVEL, DecodedIndex, IndexCodec};
 pub use error::{OciError, TokenError, TransportError};

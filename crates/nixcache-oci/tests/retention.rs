@@ -5,8 +5,8 @@ use chrono::Utc;
 use http::{HeaderMap, StatusCode};
 use nixcache_core::{NarArtifact, UploadLedger};
 use nixcache_oci::{
-    GhcrDriver, MockResponse, MockRouterTransport, NarDigest, OciClient, UPLOAD_LEDGER_ANNOTATION,
-    build_image_index,
+    GhcrDriver, MockResponse, MockRouterTransport, NarDigest, NarReclaimStatus, OciClient,
+    UPLOAD_LEDGER_ANNOTATION, build_image_index,
 };
 
 fn client(transport: MockRouterTransport) -> OciClient<MockRouterTransport> {
@@ -174,7 +174,9 @@ async fn ghcr_already_deleted_version_is_idempotently_checkpointed() {
         )
         .await
         .unwrap();
-    assert_eq!(report.removed, HashSet::from([digest]));
+    assert_eq!(report.removed, HashSet::from([digest.clone()]));
+    assert_eq!(report.already_absent, HashSet::from([digest]));
+    assert!(report.deleted.is_empty());
     assert_eq!(report.remaining, 0);
     assert!(transport.delete_requests.is_empty());
 }
@@ -235,4 +237,73 @@ async fn concurrent_missing_tag_observations_create_the_same_ghcr_version() {
         first.manifest_digest, second.manifest_digest,
         "并发不能为同一 NAR 留下不同历史版本"
     );
+}
+
+#[tokio::test]
+async fn completed_deletions_are_observed_even_if_a_later_archive_fails() {
+    let transport = MockRouterTransport::default();
+    let oci = client(transport.clone());
+    let first = NarDigest::new_sha256(&"1".repeat(64)).unwrap();
+    let second = NarDigest::new_sha256(&"2".repeat(64)).unwrap();
+    let one = oci.retention().ensure_nar(&first, 42, false).await.unwrap();
+    let two = oci
+        .retention()
+        .ensure_nar(&second, 43, false)
+        .await
+        .unwrap();
+    transport.add_route(
+        "DELETE",
+        &format!("/manifests/{}", two.manifest_digest),
+        MockResponse {
+            status: StatusCode::FORBIDDEN,
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+        },
+    );
+    let mut events = Vec::new();
+    assert!(
+        oci.retention()
+            .reclaim_nars_with_observer(
+                &BTreeMap::from([(first.clone(), one), (second, two)]),
+                &HashSet::new(),
+                100,
+                |digest, status| events.push((digest.clone(), status)),
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(events, vec![(first, NarReclaimStatus::Deleted)]);
+}
+
+#[tokio::test]
+async fn a_retry_does_not_count_a_previously_deleted_version_again() {
+    let transport = MockRouterTransport::default();
+    let oci = client(transport);
+    let digest = NarDigest::new_sha256(&"3".repeat(64)).unwrap();
+    let artifact = oci
+        .retention()
+        .ensure_nar(&digest, 42, false)
+        .await
+        .unwrap();
+    let artifacts = BTreeMap::from([(digest.clone(), artifact)]);
+    let first = oci
+        .retention()
+        .reclaim_nars(&artifacts, &HashSet::new(), 100)
+        .await
+        .unwrap();
+    assert_eq!(first.deleted, HashSet::from([digest.clone()]));
+    let mut events = Vec::new();
+    let retry = oci
+        .retention()
+        .reclaim_nars_with_observer(&artifacts, &HashSet::new(), 100, |digest, status| {
+            events.push((digest.clone(), status))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        events,
+        vec![(digest.clone(), NarReclaimStatus::AlreadyAbsent)]
+    );
+    assert_eq!(retry.already_absent, HashSet::from([digest]));
+    assert!(retry.deleted.is_empty());
 }

@@ -2,6 +2,7 @@ pub mod cli;
 pub mod env_injector;
 pub mod error;
 pub mod gc;
+mod gc_report;
 pub mod list;
 pub mod nix;
 mod progress;

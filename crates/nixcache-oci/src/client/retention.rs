@@ -39,8 +39,18 @@ pub struct RetentionClient<'a, T: OciTransport> {
 #[derive(Debug, Default)]
 pub struct NarReclaimReport {
     pub removed: HashSet<NarDigest>,
+    pub deleted: HashSet<NarDigest>,
+    pub already_absent: HashSet<NarDigest>,
     pub protected: usize,
     pub remaining: usize,
+}
+
+/// 删除请求成功与此前已不存在必须分开，避免重试重复计算本次删除量。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NarReclaimStatus {
+    Deleted,
+    AlreadyAbsent,
+    Protected,
 }
 
 pub fn nar_tag(digest: &NarDigest) -> String {
@@ -234,6 +244,18 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         live: &HashSet<NarDigest>,
         max_deletions: usize,
     ) -> Result<NarReclaimReport, OciError> {
+        self.reclaim_nars_with_observer(artifacts, live, max_deletions, |_, _| {})
+            .await
+    }
+
+    /// 逐项通知已发生的结果；即使后续请求失败，调用方仍可记录此前已接受的删除请求。
+    pub async fn reclaim_nars_with_observer(
+        &self,
+        artifacts: &BTreeMap<NarDigest, NarArtifact>,
+        live: &HashSet<NarDigest>,
+        max_deletions: usize,
+        mut observe: impl FnMut(&NarDigest, NarReclaimStatus),
+    ) -> Result<NarReclaimReport, OciError> {
         let mut report = NarReclaimReport::default();
         let candidates: Vec<_> = artifacts
             .iter()
@@ -269,6 +291,8 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
                         ));
                     }
                     report.removed.insert(digest.clone());
+                    report.already_absent.insert(digest.clone());
+                    observe(digest, NarReclaimStatus::AlreadyAbsent);
                     continue;
                 };
                 let tags = version
@@ -278,6 +302,7 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
                     .ok_or_else(|| invalid(&tag, "package version metadata is incomplete"))?;
                 if tags.tags.iter().any(|value| value != &tag) {
                     report.protected += 1;
+                    observe(digest, NarReclaimStatus::Protected);
                     continue;
                 }
                 let (manifest, _) = self
@@ -292,6 +317,8 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
                 api.delete_package_version(version.id).await?;
                 deleted_ids.insert(version.id);
                 report.removed.insert(digest.clone());
+                report.deleted.insert(digest.clone());
+                observe(digest, NarReclaimStatus::Deleted);
             }
             if !deleted_ids.is_empty()
                 && api
@@ -304,13 +331,19 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
             }
         } else {
             for (digest, artifact) in candidates.into_iter().take(max_deletions) {
-                if let Some((manifest, _)) = self.manifest(&artifact.manifest_digest).await? {
-                    validate_nar(&manifest, digest, artifact.compressed_size)?;
-                    self.client
-                        .deletion()
-                        .delete_manifest(&artifact.manifest_digest)
-                        .await?;
-                }
+                let existed =
+                    if let Some((manifest, _)) = self.manifest(&artifact.manifest_digest).await? {
+                        validate_nar(&manifest, digest, artifact.compressed_size)?;
+                        self.client
+                            .deletion()
+                            .delete_manifest(&artifact.manifest_digest)
+                            .await?;
+                        // 先记录已接受的删除请求，后续验证出错也不能丢失本次结果。
+                        observe(digest, NarReclaimStatus::Deleted);
+                        true
+                    } else {
+                        false
+                    };
                 if self.manifest(&artifact.manifest_digest).await?.is_some() {
                     return Err(invalid(
                         digest.as_str(),
@@ -318,6 +351,12 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
                     ));
                 }
                 report.removed.insert(digest.clone());
+                if existed {
+                    report.deleted.insert(digest.clone());
+                } else {
+                    report.already_absent.insert(digest.clone());
+                    observe(digest, NarReclaimStatus::AlreadyAbsent);
+                }
             }
         }
         report.remaining = artifacts

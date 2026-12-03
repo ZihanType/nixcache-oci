@@ -45,6 +45,10 @@ inputs:
     description: 'GitHub token with package write permissions'
     required: false
     default: ${{ github.token }}
+outputs:
+  report-file:
+    description: 最近上传策略的完整 GC JSONL 报告；可由调用方保存为 Actions 附件
+    value: ${{ steps.collect.outputs.report-file }}
 runs:
   using: 'composite'
   steps:
@@ -63,6 +67,7 @@ runs:
         "${{ github.action_path }}/../install/install.sh"
 
     - name: Run Garbage Collection
+      id: collect
       shell: bash
       env:
         NIXCACHE_GC_POLICY: ${{ inputs.policy }}
@@ -77,6 +82,11 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         EXTRA_ARGS=()
+        if [[ "$NIXCACHE_GC_POLICY" == "last-uploaded" && "$NIXCACHE_CHECK_PERMISSIONS" != "true" ]]; then
+          report=$(mktemp "$RUNNER_TEMP/nixcache-gc-report.XXXXXX")
+          printf 'report-file=%s\n' "$report" >> "$GITHUB_OUTPUT"
+          EXTRA_ARGS+=(--report-format human --report-file "$report")
+        fi
         if [[ "$NIXCACHE_CHECK_PERMISSIONS" == "true" ]]; then
           EXTRA_ARGS+=(--check-permissions)
         fi

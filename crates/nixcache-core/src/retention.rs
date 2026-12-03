@@ -1,5 +1,5 @@
 // 上传时间与内容分片分开记录；仅成功发布刷新，GC 不依赖永久保留根。
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,9 @@ pub struct UploadLedger {
     pub uploads: BTreeMap<StoreHash, String>,
     // 已退出索引但尚未确认删除的 NAR 仍保留记录，便于故障后重试。
     pub nars: BTreeMap<NarDigest, NarArtifact>,
+    // 只保留已退出索引、待确认删除归档的路径，供后续批次和失败重试追溯。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retired_paths: BTreeMap<NarDigest, BTreeSet<String>>,
 }
 
 impl UploadLedger {
@@ -34,6 +37,7 @@ impl UploadLedger {
             updated: now.to_rfc3339(),
             uploads: BTreeMap::new(),
             nars: BTreeMap::new(),
+            retired_paths: BTreeMap::new(),
         }
     }
 
@@ -54,6 +58,25 @@ impl UploadLedger {
                 .map_err(|_| invalid("invalid NAR manifest digest"))?;
             if artifact.compressed_size == 0 {
                 return Err(invalid("NAR artifact has no compressed size"));
+            }
+        }
+        for (digest, paths) in &self.retired_paths {
+            if !self.nars.contains_key(digest) {
+                return Err(invalid("retired paths reference an unknown NAR"));
+            }
+            for path in paths {
+                let valid = path
+                    .strip_prefix("/nix/store/")
+                    .and_then(|name| name.split_once('-'))
+                    .is_some_and(|(hash, name)| {
+                        StoreHash::parse(hash).is_ok()
+                            && !name.is_empty()
+                            && !name.contains('/')
+                            && !name.chars().any(char::is_control)
+                    });
+                if !valid {
+                    return Err(invalid("invalid retired store path"));
+                }
             }
         }
         Ok(())
@@ -162,6 +185,8 @@ fn invalid(details: &str) -> CoreError {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{from_value, to_value};
+
     use super::*;
     use crate::{NarInfoMeta, SystemArch};
 
@@ -260,5 +285,47 @@ mod tests {
                 .refresh_closure(&entries, &HashSet::from([hash(3)]), time(9))
                 .is_err()
         );
+    }
+    #[test]
+    fn old_ledgers_remain_readable_and_pending_paths_survive_roundtrip() {
+        let entries = vec![entry(1, &[])];
+        let original = ledger(&entries);
+        let mut raw = to_value(&original).unwrap();
+        raw.as_object_mut().unwrap().remove("retired_paths");
+        let restored: UploadLedger = from_value(raw).unwrap();
+        assert_eq!(restored, original);
+        let mut pending = original;
+        pending.retired_paths.insert(
+            entries[0].1.nar_digest.clone(),
+            BTreeSet::from([entries[0].1.narinfo_meta.store_path.clone()]),
+        );
+        pending.validate().unwrap();
+        assert_eq!(
+            from_value::<UploadLedger>(to_value(&pending).unwrap()).unwrap(),
+            pending
+        );
+    }
+
+    #[test]
+    fn pending_paths_cannot_reference_unknown_archives_or_inject_log_lines() {
+        let entries = vec![entry(1, &[])];
+        let mut pending = ledger(&entries);
+        for path in [
+            "/nix/store/invalid",
+            "/tmp/not-store",
+            &format!("/nix/store/{}-bad\nname", hash(1)),
+        ] {
+            pending.retired_paths.insert(
+                entries[0].1.nar_digest.clone(),
+                BTreeSet::from([path.into()]),
+            );
+            assert!(pending.validate().is_err());
+        }
+        pending.retired_paths.insert(
+            entries[0].1.nar_digest.clone(),
+            BTreeSet::from([entries[0].1.narinfo_meta.store_path.clone()]),
+        );
+        pending.nars.clear();
+        assert!(pending.validate().is_err());
     }
 }

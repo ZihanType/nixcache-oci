@@ -459,8 +459,23 @@ pub enum GcPolicy {
     LastUploaded,
 }
 
+/// JSON 供自动化读取；Action 使用 human 显示路径、归档大小和回收结果。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum GcReportFormat {
+    #[default]
+    Json,
+    Human,
+}
+
 #[derive(Parser, Debug, Clone)]
 pub struct GcArgs {
+    #[arg(long, value_enum, default_value = "json")]
+    pub report_format: GcReportFormat,
+
+    /// 完整 GC 事件的 JSONL 审计文件，不受人类显示格式影响。
+    #[arg(long, env = "NIXCACHE_GC_REPORT_FILE")]
+    pub report_file: Option<PathBuf>,
+
     #[arg(long, value_enum, default_value = "reachable")]
     pub policy: GcPolicy,
 
@@ -509,6 +524,8 @@ impl Default for GcArgs {
     fn default() -> Self {
         Self {
             policy: GcPolicy::Reachable,
+            report_format: GcReportFormat::Json,
+            report_file: None,
             max_deletions: 100,
             check_permissions: false,
             oci: OciTargetArgs::default(),
