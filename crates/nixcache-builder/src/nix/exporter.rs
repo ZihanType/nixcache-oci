@@ -381,7 +381,8 @@ impl ParallelExporter {
             system: Some(system),
             narinfo_meta,
             nar_digest: nar_digest_obj,
-            nar_size: nar_size.max(item.nar_size),
+            // Nix 签名覆盖未压缩大小；不可用更大的压缩文件大小替代它。
+            nar_size: item.nar_size,
             added: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             origin,
         };

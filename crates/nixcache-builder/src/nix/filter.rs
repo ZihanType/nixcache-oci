@@ -192,9 +192,8 @@ impl NixArtifactFilter {
             }
 
             // 3. 上游外部签名过滤检查 (Upstream Substituter Filtering)
-            if item.has_upstream_signature(ctx.trusted_upstream_prefixes)
-                || item.has_external_signature(ctx.own_public_key)
-            {
+            // 仅跳过官方上游，其他缓存的运行时依赖也必须签名并导出。
+            if item.has_upstream_signature(ctx.trusted_upstream_prefixes) {
                 report.substituted_count += 1;
                 report.decisions.insert(
                     path_str,
@@ -347,5 +346,31 @@ mod tests {
         let report = NixArtifactFilter::classify_and_filter(items, &ctx);
         assert_eq!(report.to_export.len(), 0);
         assert_eq!(report.ignored_count, 4);
+    }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+
+    #[test]
+    fn export_nonofficial_cache_signatures() {
+        let cached = HashSet::new();
+        let ctx = NixArtifactFilterContext {
+            own_public_key: Some("zihan-oci-1:public"),
+            remote_cached_hashes: &cached,
+            trusted_upstream_prefixes: &["cache.nixos.org-1".to_string()],
+        };
+        let items = ["other-cache-1", "nix-community.cachix.org-1"]
+            .into_iter()
+            .map(|prefix| NixPathInfoItem {
+                path: "/nix/store/33333333333333333333333333333333-dependency".to_string(),
+                signatures: vec![format!("{prefix}:signature")],
+                ..Default::default()
+            })
+            .collect();
+        let report = NixArtifactFilter::classify_and_filter(items, &ctx);
+        assert_eq!(report.to_export.len(), 2);
+        assert_eq!(report.substituted_count, 0);
     }
 }
