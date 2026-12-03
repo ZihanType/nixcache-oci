@@ -150,7 +150,8 @@ function promote(...captures) {
   // 关闭 tracing 时仍必须默认显示数量和阶段，不能只依赖 RUST_LOG=info。
   assert.match(output, /\[发布进度\].*校验并准备 NAR 受控清单/);
   assert.match(output, /\[发布进度\].*原子提交生产索引和账本指针.*完成/);
-  assert.match(output, /\[发布进度\] 发布完成：/);
+  assert.match(output, /\[发布进度\] 发布完成：.*总用时 [0-9.]+ 秒/);
+  assert.match(output, /原子提交生产索引和账本指针.*调用 GET \d+ \/ HEAD \d+ \/ 写入 [1-9]\d* \/ DELETE \d+/);
 }
 
 try {
@@ -212,6 +213,10 @@ try {
   if (previousSummary === undefined) delete childEnv.GITHUB_STEP_SUMMARY;
   else childEnv.GITHUB_STEP_SUMMARY = previousSummary;
   assert.match(human,/无引用 NAR/);
+  assert.match(human,/读取索引分片.*完成.*缓存命中 [1-9]\d*，未命中 0/);
+  assert.match(human,/读取上传时间账本.*完成.*无效 1/);
+  assert.match(human,/扫描未登记的孤立 NAR.*完成.*调用 GET/);
+  assert.match(human,/回收结束：总用时 [0-9.]+ 秒/);
   for (const path of [oldRoot,otherRoot]) assert.ok(human.includes(path));
   assert.ok(readFileSync(summaryFile,'utf8').includes('试运行，未执行删除'));
   assert.ok(readFileSync(summaryFile,'utf8').includes(oldRoot));

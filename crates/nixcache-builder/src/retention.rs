@@ -3,6 +3,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     env,
     path::PathBuf,
+    time::Instant,
 };
 
 use chrono::{Duration, Utc};
@@ -267,7 +268,8 @@ pub async fn run_retained_promote(
     credentials: impl Into<RegistryCredentials>,
 ) -> Result<(), BuilderError> {
     let oci = create_tokio_reqwest_client(registry, repo, credentials, true, Default::default())?;
-    let progress = Progress::stdout();
+    let started = Instant::now();
+    let progress = Progress::stdout().with_transport(oci.transport().clone());
     let mut snapshot = Snapshot::load(&oci, tag, &progress).await?;
     let mut ledger = progress
         .wait(
@@ -296,52 +298,58 @@ pub async fn run_retained_promote(
             }),
         )
         .await?;
-    for receipt in receipts {
-        receipt.validate_structure()?;
-        if receipt.upload_complete != Some(true) {
-            return Err(invalid(
-                "receipt reports incomplete or unverified uploads; capture again",
-            ));
-        }
-        if oci.driver().canonicalize_repository(&receipt.repo) != oci.repo() {
-            return Err(invalid("receipt belongs to another repository"));
-        }
-        let seen = receipt
-            .observed_paths
-            .ok_or_else(|| invalid("receipt lacks observed_paths; recapture with current tools"))?;
-        let seen = seen.into_iter().collect::<HashSet<_>>();
-        if receipt.new_entries.keys().any(|hash| !seen.contains(hash)) {
-            return Err(invalid(
-                "receipt omitted an uploaded path from observed_paths",
-            ));
-        }
-        observed.extend(seen);
-        let arch = snapshot
-            .arches
-            .entry(receipt.system)
-            .or_insert_with(|| ArchSnapshot {
-                root: ShardedArchCacheIndexData::new(receipt.system, oci.repo(), oci.authority()),
-                descriptor: None,
-                baseline: HashMap::new(),
-                entries: HashMap::new(),
-            });
-        if let Some(key) = receipt.public_key.filter(|key| !key.is_empty()) {
-            if !arch.root.public_key.is_empty() && arch.root.public_key != key {
-                return Err(invalid("receipt public key conflicts with baseline"));
+    progress
+        .wait("校验并合并上传回执", async {
+            for receipt in receipts {
+                receipt.validate_structure()?;
+                if receipt.upload_complete != Some(true) {
+                    return Err(invalid(
+                        "receipt reports incomplete or unverified uploads; capture again",
+                    ));
+                }
+                if oci.driver().canonicalize_repository(&receipt.repo) != oci.repo() {
+                    return Err(invalid("receipt belongs to another repository"));
+                }
+                let seen = receipt.observed_paths.ok_or_else(|| {
+                    invalid("receipt lacks observed_paths; recapture with current tools")
+                })?;
+                let seen = seen.into_iter().collect::<HashSet<_>>();
+                if receipt.new_entries.keys().any(|hash| !seen.contains(hash)) {
+                    return Err(invalid(
+                        "receipt omitted an uploaded path from observed_paths",
+                    ));
+                }
+                observed.extend(seen);
+                let arch = snapshot
+                    .arches
+                    .entry(receipt.system)
+                    .or_insert_with(|| ArchSnapshot {
+                        root: ShardedArchCacheIndexData::new(
+                            receipt.system,
+                            oci.repo(),
+                            oci.authority(),
+                        ),
+                        descriptor: None,
+                        baseline: HashMap::new(),
+                        entries: HashMap::new(),
+                    });
+                if let Some(key) = receipt.public_key.filter(|key| !key.is_empty()) {
+                    if !arch.root.public_key.is_empty() && arch.root.public_key != key {
+                        return Err(invalid("receipt public key conflicts with baseline"));
+                    }
+                    if arch.root.public_key != key {
+                        arch.root.public_key = key;
+                        arch.descriptor = None;
+                    }
+                }
+                for entry in receipt.new_entries.values() {
+                    incoming_nars.insert(entry.nar_digest.clone());
+                }
+                arch.entries.extend(receipt.new_entries);
             }
-            if arch.root.public_key != key {
-                arch.root.public_key = key;
-                arch.descriptor = None;
-            }
-        }
-        for entry in receipt.new_entries.values() {
-            incoming_nars.insert(entry.nar_digest.clone());
-        }
-        arch.entries.extend(receipt.new_entries);
-    }
-    progress.message(&format!(
-        "回执合并：{receipts_total}/{receipts_total}，完成"
-    ));
+            Ok::<_, BuilderError>(())
+        })
+        .await?;
     let entries = snapshot.all_entries();
     let mut ledger = ledger.take().unwrap_or_else(|| {
         UploadLedger::new(oci.repo().into(), oci.authority().into(), Utc::now())
@@ -392,15 +400,21 @@ pub async fn run_retained_promote(
         // 旧缓存没有可靠的重复上传时间：首次接入时统一获得完整保留期。
         observed.extend(entries.iter().map(|(hash, _)| hash.clone()));
     }
-    ledger.refresh_closure(&entries, &observed, Utc::now())?;
+    progress
+        .wait("刷新上传时间及依赖闭包", async {
+            ledger.refresh_closure(&entries, &observed, Utc::now())?;
+            Ok::<_, BuilderError>(())
+        })
+        .await?;
     snapshot
         .publish(&oci, tag, &mut ledger, Some(&observed), &progress)
         .await?;
     progress.message(&format!(
-        "发布完成：{} 个平台，{} 条索引记录，{} 条路径已确认续期，首次初始化={bootstrap}",
+        "发布完成：{} 个平台，{} 条索引记录，{} 条路径已确认续期，首次初始化={bootstrap}，总用时 {:.3} 秒",
         snapshot.arches.len(),
         entries.len(),
-        observed.len()
+        observed.len(),
+        started.elapsed().as_secs_f64()
     ));
     info!(
         bootstrap,
@@ -416,11 +430,19 @@ pub async fn run_retained_gc(
     registry: &str,
     credentials: impl Into<RegistryCredentials>,
 ) -> Result<(), BuilderError> {
+    let started = Instant::now();
     let mut report = GcReport::new(args.report_format, args.report_file.as_deref())?;
     if args.report_format == GcReportFormat::Human {
         report.emit(json!({"event":"started", "retentionDays":args.resolve_retention_days(), "dryRun":args.dry_run}));
     }
     let result = retained_gc(args, repo, registry, credentials.into(), &mut report).await;
+    if args.report_format == GcReportFormat::Human {
+        Progress::gc_stdout().message(&format!(
+            "回收{}：总用时 {:.3} 秒",
+            if result.is_ok() { "结束" } else { "失败" },
+            started.elapsed().as_secs_f64()
+        ));
+    }
     report.finish(result.is_ok());
     result
 }
@@ -441,41 +463,58 @@ async fn retained_gc(
         .checked_sub_signed(duration)
         .ok_or_else(|| invalid("retention cutoff overflow"))?;
     let oci = create_tokio_reqwest_client(registry, repo, credentials, true, Default::default())?;
+    let progress = if args.report_format == GcReportFormat::Human {
+        Progress::gc_stdout().with_transport(oci.transport().clone())
+    } else {
+        Progress::default()
+    };
     if args.check_permissions {
         if args.dry_run {
             return Err(invalid("check-permissions cannot be combined with dry-run"));
         }
-        oci.retention().check_delete_permission().await?;
+        progress
+            .wait(
+                "检查包版本删除权限",
+                oci.retention().check_delete_permission(),
+            )
+            .await?;
         info!("NAR package-version deletion permission verified using an empty probe");
         return Ok(());
     }
     if args.max_deletions == 0 {
         return Err(invalid("max-deletions must be positive"));
     }
-    let progress = if args.report_format == GcReportFormat::Human {
-        Progress::gc_stdout()
-    } else {
-        Progress::default()
-    };
     let mut snapshot = Snapshot::load(&oci, BASELINE_TAG, &progress).await?;
-    let mut ledger = oci
-        .retention()
-        .read_ledger(&snapshot.index)
+    let mut ledger = progress
+        .wait(
+            "读取上传时间账本",
+            oci.retention().read_ledger(&snapshot.index),
+        )
         .await?
         .ok_or_else(|| invalid("no committed upload ledger; run promote --track-uploads first"))?;
-    let entries = snapshot.all_entries();
-    let expired = ledger.expired_hashes(&entries, args.resolve_retention_days(), Utc::now())?;
-    for arch in snapshot.arches.values_mut() {
-        arch.entries.retain(|hash, _| !expired.contains(hash));
-    }
-    ledger.uploads.retain(|hash, _| !expired.contains(hash));
-    let live = snapshot
-        .all_entries()
-        .into_iter()
-        .map(|(_, entry)| entry.nar_digest)
-        .collect::<HashSet<_>>();
-    oci.retention()
-        .discover_orphan_nars(&live, &mut ledger.nars, cutoff)
+    let (entries, expired, live) = progress
+        .wait("计算过期路径及存活引用", async {
+            let entries = snapshot.all_entries();
+            let expired =
+                ledger.expired_hashes(&entries, args.resolve_retention_days(), Utc::now())?;
+            for arch in snapshot.arches.values_mut() {
+                arch.entries.retain(|hash, _| !expired.contains(hash));
+            }
+            ledger.uploads.retain(|hash, _| !expired.contains(hash));
+            let live = snapshot
+                .all_entries()
+                .into_iter()
+                .map(|(_, entry)| entry.nar_digest)
+                .collect::<HashSet<_>>();
+            Ok::<_, BuilderError>((entries, expired, live))
+        })
+        .await?;
+    progress
+        .wait(
+            "扫描未登记的孤立 NAR",
+            oci.retention()
+                .discover_orphan_nars(&live, &mut ledger.nars, cutoff),
+        )
         .await?;
     ledger
         .retired_paths
@@ -512,7 +551,14 @@ async fn retained_gc(
         return Ok(());
     }
     if !candidates.is_empty() {
-        oci.retention().check_delete_permission().await?;
+        progress
+            .wait(
+                "检查包版本删除权限",
+                oci.retention().check_delete_permission(),
+            )
+            .await?;
+    } else {
+        progress.message("无候选 NAR，跳过删除权限探测和版本删除");
     }
     ledger.updated = Utc::now().to_rfc3339();
     // 先提交逻辑移除和待删除路径关联；删除失败时，下轮仍能恢复路径明细。
@@ -520,12 +566,12 @@ async fn retained_gc(
         .publish(&oci, BASELINE_TAG, &mut ledger, None, &progress)
         .await?;
     output.emit(json!({"event":"indexCommitted","expiredEntries":expired.len()}));
-    let report = oci.retention().reclaim_nars_with_observer(&ledger.nars, &live, args.max_deletions, |digest, status| {
+    let report = progress.wait("删除 NAR 版本并确认结果", oci.retention().reclaim_nars_with_observer(&ledger.nars, &live, args.max_deletions, |digest, status| {
         if let Some(artifact) = candidates.get(digest) {
             let status = match status { NarReclaimStatus::Deleted=>"deleted", NarReclaimStatus::AlreadyAbsent=>"already-absent" };
             output.emit(json!({"event":"narResult","status":status,"narDigest":digest,"manifestDigest":artifact.manifest_digest,"storedBytes":artifact.compressed_size,"storePaths":ledger.retired_paths.get(digest).cloned().unwrap_or_default()}));
         }
-    }).await?;
+    })).await?;
     let deleted_size = report
         .deleted
         .iter()

@@ -208,13 +208,12 @@ async fn mutable_entry_is_fresh_and_digest_reads_can_reuse_cached_manifests() {
     Mock::given(method("GET"))
         .and(path_regex(".*/manifests/cache-index"))
         .respond_with(move |_: &Request| {
-            ResponseTemplate::new(200).set_body_bytes(
-                if selected.load(Ordering::SeqCst) {
-                    new.clone()
-                } else {
-                    old.clone()
-                },
-            )
+            let body = if selected.load(Ordering::SeqCst) {
+                new.clone()
+            } else {
+                old.clone()
+            };
+            ResponseTemplate::new(200).set_body_bytes(body)
         })
         .mount(&server)
         .await;
@@ -415,13 +414,12 @@ async fn reclamation_checks_remote_absence_even_when_manifest_is_cached() {
     let observed = deleted.clone();
     Mock::given(method("HEAD"))
         .respond_with(move |_: &Request| {
-            ResponseTemplate::new(
-                if observed.load(Ordering::Relaxed) {
-                    404
-                } else {
-                    200
-                },
-            )
+            let status = if observed.load(Ordering::Relaxed) {
+                404
+            } else {
+                200
+            };
+            ResponseTemplate::new(status)
         })
         .mount(&server)
         .await;

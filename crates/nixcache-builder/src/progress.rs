@@ -7,6 +7,7 @@ use std::{
 };
 
 use futures_util::{Stream, StreamExt, TryStreamExt};
+use nixcache_oci::{MetadataCacheStats, OciTransport};
 use tokio::time::{MissedTickBehavior, interval};
 
 // 每百项报告一次，并每 15 秒报告当前数量，兼顾日志体积和慢请求时的可见性。
@@ -17,6 +18,7 @@ const HEARTBEAT: Duration = Duration::from_secs(15);
 pub(crate) struct Progress {
     prefix: &'static str,
     output: Option<Mutex<Box<dyn Write + Send>>>,
+    sample: Option<Box<dyn Fn() -> Option<MetadataCacheStats> + Send + Sync>>,
 }
 
 impl Progress {
@@ -35,11 +37,34 @@ impl Progress {
         Self {
             prefix: "发布进度",
             output: Some(Mutex::new(Box::new(output))),
+            sample: None,
         }
     }
 
+    pub(crate) fn with_transport<T: OciTransport + Send + Sync>(mut self, transport: T) -> Self {
+        self.sample = Some(Box::new(move || transport.metadata_cache_stats()));
+        self
+    }
+
+    fn stats(&self) -> Option<MetadataCacheStats> {
+        self.sample.as_ref().and_then(|sample| sample())
+    }
+
     fn report(&self, stage: &Stage<'_>, status: &str) {
-        self.message(&stage.line(status));
+        let mut line = stage.line(status);
+        if matches!(status, "完成" | "失败")
+            && let Some((before, after)) = stage.baseline.zip(self.stats())
+        {
+            let delta = after.since(before);
+            line.push_str(&format!(
+                " | 缓存命中 {}，未命中 {}（无效 {}），写入 {}，写入失败 {} | 调用 GET {} / HEAD {} / 写入 {} / DELETE {} | 重试 {} 次，退避 {:.3} 秒，其他显式等待 {:.3} 秒",
+                delta.hits, delta.misses, delta.invalid, delta.stored, delta.write_errors,
+                delta.get_requests, delta.head_requests, delta.write_requests, delta.delete_requests,
+                delta.retries, delta.retry_wait_millis as f64 / 1000.0,
+                delta.requested_wait_millis.saturating_sub(delta.retry_wait_millis) as f64 / 1000.0
+            ));
+        }
+        self.message(&line);
     }
 
     pub(crate) fn message(&self, message: &str) {
@@ -59,7 +84,7 @@ impl Progress {
         if self.output.is_none() {
             return operation.await;
         }
-        let mut stage = Stage::new(label, 1);
+        let mut stage = Stage::new(label, 1, self.stats());
         self.report(&stage, "开始");
         let mut heartbeat = interval(HEARTBEAT);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -100,7 +125,7 @@ impl Progress {
         if self.output.is_none() {
             return items.try_collect().await;
         }
-        let mut stage = Stage::new(label, total);
+        let mut stage = Stage::new(label, total, self.stats());
         self.report(&stage, "开始");
         let mut heartbeat = interval(period);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -137,15 +162,17 @@ struct Stage<'a> {
     total: usize,
     completed: usize,
     started: Instant,
+    baseline: Option<MetadataCacheStats>,
 }
 
 impl<'a> Stage<'a> {
-    fn new(label: &'a str, total: usize) -> Self {
+    fn new(label: &'a str, total: usize, baseline: Option<MetadataCacheStats>) -> Self {
         Self {
             label,
             total,
             completed: 0,
             started: Instant::now(),
+            baseline,
         }
     }
 
@@ -156,13 +183,13 @@ impl<'a> Stage<'a> {
             format!("{:.1}%", self.completed as f64 * 100.0 / self.total as f64)
         };
         format!(
-            "{}：{}/{}（{}），{}，已用时 {} 秒",
+            "{}：{}/{}（{}），{}，已用时 {:.3} 秒",
             self.label,
             self.completed,
             self.total,
             ratio,
             status,
-            self.started.elapsed().as_secs()
+            self.started.elapsed().as_secs_f64()
         )
     }
 }
@@ -180,6 +207,7 @@ mod tests {
     };
 
     use futures_util::{future::poll_fn, stream};
+    use nixcache_oci::MetadataCacheStats;
 
     use super::Progress;
 
@@ -296,5 +324,43 @@ mod tests {
         let text = output.text();
         assert!(text.contains("0/1（0.0%），进行中"));
         assert!(text.contains("1/1（100.0%），完成"));
+    }
+    #[tokio::test]
+    async fn stage_statistics_exclude_previous_work_and_preserve_failures() {
+        let output = Output::default();
+        let counters = Arc::new(Mutex::new(MetadataCacheStats {
+            hits: 20,
+            get_requests: 10,
+            ..Default::default()
+        }));
+        let sampled = counters.clone();
+        let mut progress = Progress::with_writer(output.clone());
+        progress.sample = Some(Box::new(move || Some(*sampled.lock().unwrap())));
+        let result = progress
+            .wait("读取索引", async {
+                let mut counters = counters.lock().unwrap();
+                counters.hits += 3;
+                counters.misses += 1;
+                counters.invalid += 1;
+                counters.get_requests += 2;
+                counters.retries += 1;
+                counters.retry_wait_millis += 250;
+                counters.requested_wait_millis += 1250;
+                Err::<(), _>("原始请求错误")
+            })
+            .await;
+        assert_eq!(result, Err("原始请求错误"));
+        let text = output.text();
+        assert!(text.contains("失败"));
+        assert!(text.contains("缓存命中 3，未命中 1（无效 1）"));
+        assert!(text.contains("调用 GET 2 / HEAD 0 / 写入 0 / DELETE 0"));
+        assert!(text.contains("重试 1 次，退避 0.250 秒，其他显式等待 1.000 秒"));
+        assert!(!text.contains("缓存命中 23"));
+        assert!(!text.contains("完成"));
+        progress
+            .collect("后续空阶段", 0, stream::empty::<Result<(), ()>>())
+            .await
+            .unwrap();
+        assert!(output.text().contains("缓存命中 0，未命中 0"));
     }
 }
