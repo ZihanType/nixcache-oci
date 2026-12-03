@@ -210,7 +210,7 @@ for m in manifests:
     # Decompress zstd blob (ShardedArchCacheIndexData)
     decompressed = subprocess.check_output(['zstd', '-dc'], input=blob_bytes)
     arch_data = json.loads(decompressed)
-    assert arch_data['version'] == 8, f'Expected version 8, got {arch_data["version"]}'
+    assert arch_data['version'] == 8, 'Expected version 8, got {}'.format(arch_data['version'])
     
     sys_name = arch_data['system']
     gc_roots[sys_name] = arch_data['gc_roots']

@@ -1,5 +1,9 @@
 # nixcache-oci
 
+本 fork 基于 [shaogme/nixcache-oci](https://github.com/shaogme/nixcache-oci) 维护。工具发行版负责发布跨平台 builder、proxy 及通用 Worker 核心；消费者直接安装经过校验的发行产物，私有认证与生产部署由消费者维护。
+
+版本策略与首次发布流程见 [发行说明](docs/releases.md)，领域术语见 [GLOSSARY.md](GLOSSARY.md)。
+
 将任何 GitHub 仓库或企业私有 OCI 镜像仓库转变为高性能 Nix 二进制缓存（Binary Cache）。推送你的 Flake，即可自动获得专属的二进制缓存。对公开仓库完全免费。
 
 本项目以 OCI 镜像分发协议为基础 —— NAR 包将作为 OCI blob 存储，并结合 1024 阶分片梅克尔基数索引清单（Sharded Merkle-Radix Index Manifest, Schema v8）实现极速的路径查找与纳秒级分片定位。无需维护专用的外部二进制缓存服务、CDN 或复杂数据库。
@@ -62,16 +66,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout Code
-        uses: actions/checkout@main
+        uses: actions/checkout@v7
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
+        uses: DeterminateSystems/nix-installer-action@v23
         with:
           extra-conf: |
             experimental-features = nix-command flakes
 
       - name: Build & Push Blobs
-        uses: shaogme/nixcache-oci/build@main
+        uses: ZihanType/nixcache-oci/build@v1.0.0
         with:
           system: ${{ matrix.system }}
           mode: 'flake'
@@ -93,7 +97,7 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Promote Receipts & Finalize Index
-        uses: shaogme/nixcache-oci/promote@main
+        uses: ZihanType/nixcache-oci/promote@v1.0.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
@@ -119,13 +123,13 @@ jobs:
     publish:
       runs-on: ubuntu-latest
       steps:
-        - uses: actions/checkout@main
+        - uses: actions/checkout@v7
 
         - name: Install Nix
-          uses: DeterminateSystems/nix-installer-action@main
+          uses: DeterminateSystems/nix-installer-action@v23
 
         - name: Publish to GHCR
-          uses: shaogme/nixcache-oci@main
+          uses: ZihanType/nixcache-oci@v1.0.0
           with:
             mode: 'flake'
             flake-path: '.' # 你的 flake.nix 所在的目录路径，默认为当前目录
@@ -150,13 +154,13 @@ jobs:
     publish:
       runs-on: ubuntu-latest
       steps:
-        - uses: actions/checkout@main
+        - uses: actions/checkout@v7
 
         - name: Install Nix
-          uses: DeterminateSystems/nix-installer-action@main
+          uses: DeterminateSystems/nix-installer-action@v23
 
         - name: Publish to GHCR
-          uses: shaogme/nixcache-oci@main
+          uses: ZihanType/nixcache-oci@v1.0.0
           with:
             mode: 'non-flake'
             file: 'default.nix'
@@ -181,14 +185,14 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@main
+      - uses: actions/checkout@v7
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
+        uses: DeterminateSystems/nix-installer-action@v23
 
       # 初始化 NixCache 会话与本地 Proxy 守护进程，自动安全注入 NIX_CONFIG substituters 并记录 Store 快照
       - name: Setup NixCache Session
-        uses: shaogme/nixcache-oci/setup@main
+        uses: ZihanType/nixcache-oci/setup@v1.0.0
         with:
           signing-key: ${{ secrets.NIX_SIGNING_KEY }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -200,7 +204,7 @@ jobs:
       # 构建完成后，基于运行时闭包图论精确捕获目标产物（自动 100% 剔除编译期工具与中间派生产物）
       - name: Capture & Upload Cache
         if: success() && github.ref == 'refs/heads/main'
-        uses: shaogme/nixcache-oci/capture@main
+        uses: ZihanType/nixcache-oci/capture@v1.0.0
         with:
           out-link: './result*'    # 可选，产物软链接 Glob 匹配模式（默认 './result*'）
           targets: ''              # 可选，显式 Flake 目标（如 '.#my-app'，适用于 nix build --no-link）
@@ -216,7 +220,7 @@ jobs:
 
 ```yaml
       - name: Build & Push to Custom Harbor Registry
-        uses: shaogme/nixcache-oci/build@main
+        uses: ZihanType/nixcache-oci/build@v1.0.0
         with:
           system: x86_64-linux
           registry: 'harbor.mycompany.internal' # 自建 Harbor 或其它 OCI Registry
@@ -235,7 +239,7 @@ jobs:
 ```yaml
       # 主动清理指定匹配模式的缓存，并级联失效下游依赖 (支持 dry-run 预览)
       - name: Purge Broken Cache Entries
-        uses: shaogme/nixcache-oci/purge@main
+        uses: ZihanType/nixcache-oci/purge@v1.0.0
         with:
           patterns: '*broken-pkg*'
           cascade: 'dependents'
@@ -256,7 +260,7 @@ jobs:
 ```yaml
       # 查询当前缓存中体积大于 500M 的 Linux 产物并输出 Markdown 统计摘要
       - name: Inspect Large Cache Entries
-        uses: shaogme/nixcache-oci/list@main
+        uses: ZihanType/nixcache-oci/list@v1.0.0
         with:
           system: 'x86_64-linux'
           min-size: '500M'
@@ -272,11 +276,11 @@ jobs:
 ```yaml
       # 统一安装 nixcache 工具链（默认 binary 预编译包）
       - name: Install NixCache Tools
-        uses: shaogme/nixcache-oci/install@main
+        uses: ZihanType/nixcache-oci/install@v1.0.0
         with:
           source: 'binary' # 可选，'binary' (默认) 或 'source' (从源码编译)
           force: 'false'   # 可选，若为 'true' 则强制重新安装覆盖现有工具
-          version: ''      # 可选，显式指定版本/commit/tag（留空则自动读取 .nixcache-version 或回退 action 版本）
+          version: ''      # 可选，显式指定版本/commit/tag（留空则使用当前 Action 自带的发行清单）
 ```
 
 ###### `install` Action 参数说明
@@ -285,12 +289,13 @@ jobs:
 | --- | --- | --- | --- |
 | `source` | string | `binary` | 安装方式：`binary`（推荐，免编译预编译包）或 `source`（从源码编译） |
 | `force` | string / boolean | `false` | 若为 `true`，即使环境中已存在 `nixcache-builder` 和 `nixcache-proxy` 也强制重新安装并覆盖 |
-| `version` | string | （自动探测） | 指定要安装的版本/Git Commit SHA/Tag（默认读取 `.nixcache-version` 或回退 Action 自身版本） |
+| `version` | string | 当前 Action 的发行清单 | 显式选择其他工具版本、Git Commit SHA 或 Tag |
+| `repository` | string | 当前 Action 所属仓库 | 显式版本所属的源码与发行仓库 |
 
 ##### 8. 版本控制与配置
 
-- **版本控制（可选）**：如果你想锁定并使用特定版本的 `nixcache-oci` 工具，只需在你仓库根目录下创建一个 `.nixcache-version` 文件，在其中写入要锁定的 commit hash 或 tag（例如 `842ad0d1952768890c96edf77f7c8b9d104e5969`）。如果该文件不存在，Action 会默认回退使用 Action 自身的 Ref 或最新 `main` 实现。
-  - **自动升级**：如果你希望工具能够保持最新，同时又能显式锁定和审计版本，我们提供了一个自动更新 `.nixcache-version` 文件的 Action 示例。你可以将 [update-nixcache-version.yml](examples/update-nixcache-version.yml) 放入你的项目仓库工作流中，以实现每天自动检测最新 commit 并提交。
+- **版本控制**：将 Action 固定到完整发行标签，例如 `ZihanType/nixcache-oci/install@v1.0.0`。工具默认读取该标签自带的清单；通用 `VERSION` 和 `.nixcache-version` 不再覆盖它。
+- **自动检查更新**：使用 [Dependabot 的 GitHub Actions 配置](.github/dependabot.yml) 检查标签更新，审阅通过后升级。发行约定及 Worker 核心消费方式见[工具发行文档](docs/releases.md)。
 
 - 参见下文的[签名配置](#签名配置)生成并配置 `NIX_SIGNING_KEY` 密钥。
 
@@ -375,7 +380,7 @@ extra-trusted-public-keys = my-cache-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 #### 方法一 —— 手动运行本地代理
 
 ```bash
-nix run github:shaogme/nixcache-oci#cache-proxy -- --repo my-org/my-cache &
+nix run github:ZihanType/nixcache-oci/v1.0.0#cache-proxy -- --repo my-org/my-cache &
 ```
 
 然后配置 Nix 客户端（详见上面的[签名配置](#签名配置)）。
@@ -384,7 +389,7 @@ nix run github:shaogme/nixcache-oci#cache-proxy -- --repo my-org/my-cache &
 
 ```nix
 {
-  inputs.nixcache.url = "github:shaogme/nixcache-oci";
+  inputs.nixcache.url = "github:ZihanType/nixcache-oci/v1.0.0";
   outputs = { nixcache, ... }: {
     nixosConfigurations.myhost = nixpkgs.lib.nixosSystem {
       modules = [
@@ -466,7 +471,7 @@ nix.settings.substituters = [
 - **命令行即时运行**：
 
   ```bash
-  nix run github:shaogme/nixcache-oci#cache-proxy-bin -- --repo my-org/my-cache &
+  nix run github:ZihanType/nixcache-oci/v1.0.0#cache-proxy-bin -- --repo my-org/my-cache &
   ```
 
 - **NixOS 模块引用**：
@@ -921,7 +926,7 @@ curl -X POST http://localhost:37515/_refresh
   2. **Tier 1（生产全局基线 `cache-index`）**：生产主干基线的 1024 阶分片索引。
   3. **Upstream**：当未命中任何本地或基线 Tier 时，透明回退并流式代理上游公共缓存（如 `cache.nixos.org`）。
 - **边缘代理 (`nixcache-worker`) 纯无状态网关与自愈穿透**：
-  - **单原子 KV 存储协议 (`baseline_v8_{system}`)**：Worker 剥离本地单机内存热表，基线数据以单 Key 原子写入 Cloudflare KV，杜绝跨 Key 最终一致性复制延迟造成的时序死锁。
+  - **单原子 KV 存储协议 (`baseline_v8_{system}`)**：KV 读写默认关闭；显式启用时，基线数据以单 Key 原子写入 Cloudflare KV，杜绝跨 Key 最终一致性复制延迟造成的时序死锁。
   - **Read-Through SWR 自愈穿透机制**：当边缘节点遇到 Cache Miss 时，在防抖冷却（> 2 秒）后，主动对远程 OCI Registry 发起超轻量 `HEAD` 请求校验 Manifest Digest。若检测到远端已有新基线发布，立即原子拉取最新根索引与目标分片自愈刷新，消除分布式 Anycast 节点同步时间差导致的 404 假阴性。
   - **全链路直通式流传输与内存优化**：从 OCI Registry 或上游拉取的 NAR Blob 以 64 KB 分块流式透传给 Nix 客户端，代理与 Worker 均不落盘；全库集成 `mimalloc` 消除高并发锁争用与内存碎片。
 
@@ -1031,7 +1036,7 @@ flowchart TD
 - **`crates/nixcache-oci-backend`**：多后端提供者驱动实现（`GhcrDriver`、`DockerHubDriver`、`AwsEcrDriver`、`GcpArtifactRegistryDriver`、`AzureAcrDriver`、`GenericOciDriver`）与 `tokio-reqwest` 运行时实现，支持异步 OCI Registry 客户端封装、压缩索引分片读写与高并发确定性流式传输。
 - **`crates/nixcache-proxy`**：本地反向代理服务，基于 Axum 与 `nixcache-cli` 实现 Tier 0 (Hot) -> Tier 1 (Baseline) 2 级精炼级联解析与上游回退，全链路 $O(1)$ 内存哈希映射，直通式流传输。
 - **`crates/nixcache-builder`**：CI 构建与多架构流水线协调器，基于 `nixcache-cli` 驱动 `NixCli` 导出与压缩产物，通过驱动特性矩阵执行确定性无降级上传，导出标准构建回执 `BuildReceipt`，并通过单写压实聚合模式发布多架构全局基线索引。
-- **`crates/nixcache-worker`**：基于 Cloudflare Worker 的边缘无服务器无状态代理，共享 `nixcache-core` 与 `nixcache-utils`，采用单原子 KV 存储模型（`baseline_v8_{system}`）与 Read-Through SWR 自愈穿透机制，通过 L1 内存 -> L2 KV -> L3 OCI 3 级穿透提供低延迟、高确定性边缘加速。
+- **`crates/nixcache-worker`**：基于 Cloudflare Worker 的边缘无服务器无状态代理，共享 `nixcache-core` 与 `nixcache-utils`，采用单原子 KV 存储模型（`baseline_v8_{system}`）与 Read-Through SWR 自愈穿透机制，默认通过内存和 OCI 回源；显式启用 KV 时采用 L1 内存 -> L2 KV -> L3 OCI 3 级穿透提供低延迟、高确定性边缘加速。
 
 ## 测试与质量保障（Testing & QA）
 

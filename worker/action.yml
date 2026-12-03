@@ -1,0 +1,21 @@
+name: NixCache OCI Worker Core
+description: 获取经过校验的通用 Worker 核心，供消费者组装认证和部署入口
+inputs:
+  path:
+    description: Worker 核心的输出目录
+    default: worker-package
+outputs:
+  digest:
+    description: 核心压缩包的 SHA-256，供最终产物缓存使用
+    value: ${{ steps.install.outputs.digest }}
+  revision:
+    description: 核心对应的源码提交
+    value: ${{ steps.install.outputs.revision }}
+runs:
+  using: composite
+  steps:
+    - id: install
+      shell: bash
+      env:
+        NIXCACHE_WORKER_OUTPUT: ${{ inputs.path }}
+      run: node "${{ github.action_path }}/../install/install-worker.mjs"

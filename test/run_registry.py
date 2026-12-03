@@ -120,6 +120,8 @@ def run_server(port, storage_dir=None):
         "--name", container_name,
         "--net=host",
         "-e", f"REGISTRY_HTTP_ADDR=0.0.0.0:{port}",
+        # Registry 3 默认调试端口为 5001；使用自动端口，避免与测试 API 冲突。
+        "-e", "REGISTRY_HTTP_DEBUG_ADDR=127.0.0.1:0",
         "-e", "REGISTRY_STORAGE_DELETE_ENABLED=true",
         "-v", f"{storage_dir}:/var/lib/registry",
     ]

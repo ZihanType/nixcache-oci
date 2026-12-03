@@ -103,7 +103,7 @@ runs:
         nixcache-builder session capture
 
     - name: Upload Build Receipt Artifact
-      uses: actions/upload-artifact@main
+      uses: actions/upload-artifact@v7
       with:
         name: ${{ inputs.system != '' && format('nixcache-receipt-{0}', inputs.system) || format('nixcache-receipt-{0}', runner.os) }}
         path: ${{ inputs.output-receipt != '' && inputs.output-receipt || format('{0}/receipt-{1}.json', runner.temp, inputs.system != '' && inputs.system || runner.os) }}

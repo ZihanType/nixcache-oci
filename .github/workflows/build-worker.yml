@@ -1,0 +1,52 @@
+name: 构建通用 Worker 核心
+on:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NPM_CONFIG_USERCONFIG: ${{ github.workspace }}/scripts/wrangler.npmrc
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/worker-build
+            target
+          key: worker-core-${{ runner.os }}-0.9.0-${{ hashFiles('Cargo.lock') }}
+          restore-keys: worker-core-${{ runner.os }}-0.9.0-
+      - name: 安装匹配 SDK 的构建工具
+        run: |
+          if ! command -v worker-build >/dev/null || [[ "$(worker-build --version)" != '0.9.0' ]]; then
+            cargo install --locked worker-build --version 0.9.0
+          fi
+      - name: 编译核心
+        working-directory: crates/nixcache-worker
+        run: worker-build --release
+      - name: 验证真实本地运行时
+        run: |
+          printf '{"name":"nixcache-core-smoke","main":"./crates/nixcache-worker/build/worker/shim.mjs","compatibility_date":"2026-12-01"}\n' > worker-smoke.json
+          npx --yes wrangler@4.170.0 dev --local --port 8787 --config worker-smoke.json > "$RUNNER_TEMP/worker.log" 2>&1 &
+          worker_pid=$!
+          trap 'kill "$worker_pid" 2>/dev/null || true' EXIT
+          node scripts/smoke-worker.mjs || { cat "$RUNNER_TEMP/worker.log"; exit 1; }
+      - name: 生成可复用核心压缩包
+        run: |
+          mkdir -p dist
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C crates/nixcache-worker -cf - build | gzip -n > dist/nixcache-worker.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nixcache-worker-package
+          path: dist/nixcache-worker.tar.gz
+          retention-days: 7

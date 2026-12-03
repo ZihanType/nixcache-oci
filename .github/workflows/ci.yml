@@ -1,6 +1,7 @@
 name: CI Quality & Test Gate
 
 on:
+  workflow_call:
   pull_request:
     branches: [main]
     paths-ignore:
@@ -23,15 +24,15 @@ jobs:
     name: 0. Static Quality & Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@main
+      - uses: actions/checkout@v7
 
       - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@nightly
         with:
           components: clippy, rustfmt
 
       - name: Cargo Cache
-        uses: actions/cache@main
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/bin/
@@ -46,28 +47,36 @@ jobs:
         run: cargo fmt --check
 
       - name: Clippy Linter Check
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Run ShellCheck
-        uses: ludeeus/action-shellcheck@master
-        with:
-          scandir: "./test ./install"
+      - name: 验证安装器版本解析
+        run: bash test/test-installer-resolution.sh
+
+      - uses: cachix/install-nix-action@v32
+      - name: 运行 ShellCheck
+        run: |
+          checker=$(nix-build --no-out-link --expr 'let pkgs = import (import ./npins).nixpkgs {}; in pkgs.shellcheck')
+          "$checker/bin/shellcheck" test/*.sh install/*.sh
 
       - name: Run ActionLint
         uses: raven-actions/actionlint@v2
+
+  worker-package:
+    needs: [static-and-lint, wasm-quality-and-tests]
+    uses: ./.github/workflows/build-worker.yml
 
   cargo-unit-tests:
     name: 0. Cargo Workspace Unit Tests
     runs-on: ubuntu-latest
     needs: static-and-lint
     steps:
-      - uses: actions/checkout@main
+      - uses: actions/checkout@v7
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cargo Cache
-        uses: actions/cache@main
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/bin/
@@ -86,7 +95,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: static-and-lint
     steps:
-      - uses: actions/checkout@main
+      - uses: actions/checkout@v7
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -102,16 +111,16 @@ jobs:
     runs-on: ubuntu-latest
     needs: static-and-lint
     steps:
-      - uses: actions/checkout@main
+      - uses: actions/checkout@v7
 
       - name: Install Rust Toolchain (with wasm32 target)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@nightly
         with:
           targets: wasm32-unknown-unknown
           components: clippy
 
       - name: Cargo Cache
-        uses: actions/cache@main
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/bin/
@@ -123,14 +132,18 @@ jobs:
           restore-keys: ${{ runner.os }}-cargo-wasm-
 
       - name: Install Node.js (for wasm-bindgen-test-runner)
-        uses: actions/setup-node@main
+        uses: actions/setup-node@v7
         with:
           node-version: 26
+
+      - name: 读取绑定生成器版本
+        id: wasm-version
+        run: node scripts/wasm-version.mjs
 
       - name: Install wasm-bindgen-cli
         uses: taiki-e/install-action@v2
         with:
-          tool: wasm-bindgen-cli@0.2.130
+          tool: wasm-bindgen-cli@${{ steps.wasm-version.outputs.version }}
 
       - name: Cargo Check (wasm32-unknown-unknown)
         run: cargo check --target wasm32-unknown-unknown -p nixcache-core -p nixcache-worker
@@ -151,7 +164,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: static-and-lint
     steps:
-      - uses: actions/checkout@main
+      - uses: actions/checkout@v7
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -176,85 +189,12 @@ jobs:
           cp target/x86_64-unknown-linux-musl/release/nixcache-builder dist/nixcache-builder-x86_64-linux
 
       - name: Upload Host Binary Artifact
-        uses: actions/upload-artifact@main
+        uses: actions/upload-artifact@v7
         with:
           name: binary-x86_64-unknown-linux-musl
           path: dist/*
           retention-days: 1
           overwrite: true
-
-  deploy-worker:
-    name: 1. Deploy Cloudflare E2E Worker
-    runs-on: ubuntu-latest
-    needs: [static-and-lint, wasm-quality-and-tests]
-    if: github.repository == 'shaogme/nixcache-oci'
-    concurrency:
-      group: nixcache-worker-e2e-${{ github.repository }}
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@main
-
-      - name: Install Rust Toolchain (with wasm32 target)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - name: Cargo Cache
-        uses: actions/cache@main
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-worker-deploy-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-worker-deploy-
-
-      - name: Install Node.js
-        uses: actions/setup-node@main
-        with:
-          node-version: 26
-
-      - name: Install worker-build
-        run: |
-          if ! command -v worker-build &>/dev/null; then
-            cargo install --locked worker-build --version 0.9.0
-          fi
-
-      - name: Configure wrangler.toml
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_E2E_KV_ID: ${{ secrets.CLOUDFLARE_E2E_KV_ID }}
-          NIXCACHE_REPO: ${{ vars.NIXCACHE_REPO || github.repository }}
-          NIXCACHE_REGISTRY: ${{ vars.NIXCACHE_REGISTRY || 'ghcr.io' }}
-          NIXCACHE_UPSTREAM: ${{ vars.NIXCACHE_UPSTREAM || 'https://cache.nixos.org' }}
-          NIXCACHE_INDEX_TTL: ${{ vars.NIXCACHE_INDEX_TTL || '300' }}
-          NIXCACHE_KV_BINDING: ${{ vars.NIXCACHE_KV_BINDING || 'NIXCACHE_KV_E2E' }}
-        run: |
-          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
-            echo "::error::Missing required secret: CLOUDFLARE_API_TOKEN is not set."
-            exit 1
-          fi
-          if [ -z "$CLOUDFLARE_E2E_KV_ID" ]; then
-            echo "::error::Missing required secret: CLOUDFLARE_E2E_KV_ID is not set."
-            exit 1
-          fi
-          if [ -z "$NIXCACHE_REPO" ]; then
-            echo "::error::Missing required variable: NIXCACHE_REPO is not set."
-            exit 1
-          fi
-          sed -e "s|YOUR_GITHUB_USERNAME_OR_ORG/YOUR_REPO_NAME|${NIXCACHE_REPO}|g" \
-              -e "s|NIXCACHE_KV_E2E|${NIXCACHE_KV_BINDING}|g" \
-              -e "s|nixcache_kv_placeholder|${CLOUDFLARE_E2E_KV_ID}|g" \
-              crates/nixcache-worker/wrangler.e2e.toml.example > crates/nixcache-worker/wrangler.toml
-
-      - name: Deploy Worker to Cloudflare
-        uses: cloudflare/wrangler-action@v4
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          workingDirectory: "crates/nixcache-worker"
 
   # =========================================================================
   # 阶段 2: 全套集成与端到端测试 (完全自闭环)
@@ -264,10 +204,10 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build-ci-binaries]
     steps:
-      - uses: actions/checkout@main
+      - uses: actions/checkout@v7
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
+        uses: DeterminateSystems/nix-installer-action@v23
         with:
           extra-conf: |
             experimental-features = nix-command flakes
@@ -281,14 +221,17 @@ jobs:
     runs-on: ubuntu-latest
     needs: [nix-static-checks]
     steps:
-      - uses: actions/checkout@main
+      - uses: actions/checkout@v7
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
+        uses: DeterminateSystems/nix-installer-action@v23
         with:
           extra-conf: |
             experimental-features = nix-command flakes
             trusted-users = root runner
+
+      - name: 准备 KVM
+        run: if test -e /dev/kvm; then sudo chmod a+rw /dev/kvm; fi
 
       - name: Run NixOS VM Test
         run: nix-build default.nix -A tests.vmtest --no-out-link
@@ -300,20 +243,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build_mode: [nix-bin]
+        # cargo 模式优先使用本次构建的 PRECOMPILED_BIN_DIR，避免测试到旧发行清单。
+        build_mode: [cargo]
         test_mode: [flake, legacy]
     steps:
-      - uses: actions/checkout@main
+      - uses: actions/checkout@v7
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
+        uses: DeterminateSystems/nix-installer-action@v23
         with:
           extra-conf: |
             experimental-features = nix-command flakes
             trusted-users = root runner
 
       - name: Download Pre-compiled Binaries
-        uses: actions/download-artifact@main
+        uses: actions/download-artifact@v8
         with:
           name: binary-x86_64-unknown-linux-musl
           path: ${{ runner.temp }}/bin
@@ -336,17 +280,17 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build-ci-binaries]
     steps:
-      - uses: actions/checkout@main
+      - uses: actions/checkout@v7
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
+        uses: DeterminateSystems/nix-installer-action@v23
         with:
           extra-conf: |
             experimental-features = nix-command flakes
             trusted-users = root runner
 
       - name: Download Pre-compiled Binaries
-        uses: actions/download-artifact@main
+        uses: actions/download-artifact@v8
         with:
           name: binary-x86_64-unknown-linux-musl
           path: ${{ runner.temp }}/bin
@@ -372,17 +316,17 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build-ci-binaries]
     steps:
-      - uses: actions/checkout@main
+      - uses: actions/checkout@v7
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
+        uses: DeterminateSystems/nix-installer-action@v23
         with:
           extra-conf: |
             experimental-features = nix-command flakes
             trusted-users = root runner
 
       - name: Download Pre-compiled Binaries
-        uses: actions/download-artifact@main
+        uses: actions/download-artifact@v8
         with:
           name: binary-x86_64-unknown-linux-musl
           path: ${{ runner.temp }}/bin
@@ -448,50 +392,6 @@ jobs:
           chmod +x test/test-install-action.sh
           ./test/test-install-action.sh
 
-  test-worker:
-    name: 2. Cloudflare Worker E2E Test
-    runs-on: ubuntu-latest
-    needs: [build-ci-binaries, deploy-worker]
-    if: github.repository == 'shaogme/nixcache-oci'
-    concurrency:
-      group: nixcache-worker-e2e-${{ github.repository }}
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@main
-
-      - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
-        with:
-          extra-conf: |
-            experimental-features = nix-command flakes
-            trusted-users = root runner
-
-      - name: Download Pre-compiled Binaries
-        uses: actions/download-artifact@main
-        with:
-          name: binary-x86_64-unknown-linux-musl
-          path: ${{ runner.temp }}/bin
-
-      - name: Setup Binaries
-        run: |
-          chmod +x ${{ runner.temp }}/bin/*
-          cp "${{ runner.temp }}/bin/nixcache-builder-x86_64-linux" "${{ runner.temp }}/bin/nixcache-builder"
-          cp "${{ runner.temp }}/bin/nixcache-proxy-x86_64-linux" "${{ runner.temp }}/bin/nixcache-proxy"
-          echo "${{ runner.temp }}/bin" >> "$GITHUB_PATH"
-
-      - name: Run Worker E2E Test
-        env:
-          PRECOMPILED_BIN_DIR: ${{ runner.temp }}/bin
-          TEST_WORKER_URL: ${{ secrets.TEST_WORKER_URL }}
-          TEST_WORKER_BASELINE_TAG: cache-index-e2e
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          chmod +x test/test-worker.sh
-          ./test/test-worker.sh
-
   # =========================================================================
   # 阶段 3: 最终门禁 (Final CI Success Gate)
   # =========================================================================
@@ -502,15 +402,14 @@ jobs:
       - static-and-lint
       - cargo-unit-tests
       - wasm-quality-and-tests
+      - worker-package
       - loom-concurrency
       - build-ci-binaries
-      - deploy-worker
       - nix-static-checks
       - nixos-vm-tests
       - single-runner-e2e
       - multiarch-e2e
       - resilience-e2e
-      - test-worker
     if: always()
     steps:
       - name: Verify All Preceding CI Jobs Succeeded
@@ -520,11 +419,11 @@ jobs:
           echo "Checking status of all pipeline jobs..."
           echo "$NEEDS_CONTEXT" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
 
-          failed_jobs=$(echo "$NEEDS_CONTEXT" | jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "skipped") | .key')
+          failed_jobs=$(echo "$NEEDS_CONTEXT" | jq -r 'to_entries[] | select(.value.result != "success") | .key')
 
           if [ -n "$failed_jobs" ]; then
             echo "::error::The following required jobs did not succeed: $failed_jobs"
             exit 1
           fi
 
-          echo "All required CI jobs succeeded or were legitimately skipped."
+          echo "All required CI jobs succeeded."

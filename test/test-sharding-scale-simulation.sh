@@ -240,7 +240,7 @@ sub_raw = subprocess.check_output([
 ])
 sub_manifest = json.loads(sub_raw)
 
-assert len(sub_manifest['layers']) == 1, f'Expected 1 layer (Root Index V7), got {len(sub_manifest["layers"])}'
+assert len(sub_manifest['layers']) == 1, 'Expected 1 layer (Root Index V7), got {}'.format(len(sub_manifest['layers']))
 root_layer = sub_manifest['layers'][0]
 
 assert root_layer['mediaType'] == 'application/vnd.nix.cache.root.v8+zstd'

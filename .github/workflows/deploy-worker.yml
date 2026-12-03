@@ -15,7 +15,7 @@ jobs:
     name: Deploy Production Worker
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@main
+      - uses: actions/checkout@v7
 
       - name: Install Rust Toolchain (with wasm32 target)
         uses: dtolnay/rust-toolchain@stable
@@ -23,7 +23,7 @@ jobs:
           targets: wasm32-unknown-unknown
 
       - name: Cargo Cache
-        uses: actions/cache@main
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/bin/
@@ -35,7 +35,7 @@ jobs:
           restore-keys: ${{ runner.os }}-cargo-worker-production-
 
       - name: Install Node.js
-        uses: actions/setup-node@main
+        uses: actions/setup-node@v7
         with:
           node-version: 26
 

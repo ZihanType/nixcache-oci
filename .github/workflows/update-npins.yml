@@ -1,75 +1,30 @@
-name: Daily npins Update & PR
-
+name: 检查 Nix 锁文件更新
 on:
   schedule:
-    # 每天 18:00 UTC (北京时间凌晨 02:00) 自动执行
     - cron: '0 18 * * *'
   workflow_dispatch:
-
 permissions:
-  contents: write
-  pull-requests: write
-
+  contents: read
 jobs:
-  update-npins:
-    name: Update npins & Open PR
+  update:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@main
-        with:
-          token: ${{ secrets.GH_PAT || secrets.PAT }}
-          fetch-depth: 0
-
-      - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
-        with:
-          extra-conf: |
-            experimental-features = nix-command flakes
-            trusted-users = root runner
-
-
-      - name: Install npins CLI
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - name: 更新锁文件
         run: |
-          nix profile install nixpkgs#npins
-
-      - name: Update npins Dependencies
-        id: npins-update
-        run: |
-          echo ">>> Updating npins dependencies..."
-          npins update
-          
-          if git diff --quiet npins/sources.json; then
-            echo "updated=false" >> "$GITHUB_OUTPUT"
-            echo ">>> npins dependencies are already up-to-date."
+          npins_bin=$(nix-build --no-out-link --expr 'let pkgs = import (import ./npins).nixpkgs {}; in pkgs.npins')/bin/npins
+          "$npins_bin" update
+          "$npins_bin" -d examples/legacy/npins update
+          nix flake update --flake path:./examples/flake
+          mkdir -p updates
+          git diff -- npins/sources.json examples/legacy/npins/sources.json examples/flake/flake.lock > updates/nix-dependencies.patch
+          if test -s updates/nix-dependencies.patch; then
+            echo '发现 Nix 依赖更新，请审阅本次运行的差异产物。' >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "updated=true" >> "$GITHUB_OUTPUT"
-            echo ">>> npins dependencies have been updated."
+            echo 'Nix 依赖已是最新版本。' >> "$GITHUB_STEP_SUMMARY"
           fi
-
-      - name: Create Branch, PR and Enable Auto-Merge via PAT
-        if: steps.npins-update.outputs.updated == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GH_PAT || secrets.PAT }}
-        run: |
-          BRANCH="update-npins-dependencies"
-          git checkout -B "$BRANCH"
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add npins/sources.json
-          git commit -m "chore(deps): daily npins update"
-          git push -u origin "$BRANCH" --force
-          
-          EXISTING_PR=$(gh pr list --head "$BRANCH" --base main --json number -q '.[0].number')
-          if [ -z "$EXISTING_PR" ]; then
-            PR_URL=$(gh pr create \
-              --title "chore(deps): daily npins update" \
-              --body "Daily automated npins update for mise and nixpkgs upstream tracking." \
-              --base main \
-              --head "$BRANCH")
-            echo "Created PR: $PR_URL"
-            gh pr merge "$PR_URL" --auto --squash || true
-          else
-            echo "PR #$EXISTING_PR already exists, enabling auto-merge."
-            gh pr merge "$EXISTING_PR" --auto --squash || true
-          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nix-dependency-updates
+          path: updates/
