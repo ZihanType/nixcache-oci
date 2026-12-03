@@ -15,7 +15,7 @@ nixcache-oci = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true }
 http = { workspace = true }
-worker = { version = "0.8.5", features = ["http"] }
+worker = { version = "0.9.0", features = ["http"] }
 
 # Serialization
 serde = { workspace = true }

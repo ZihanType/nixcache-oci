@@ -13,6 +13,9 @@ let
       preBuild = ''
         export HOME=$(mktemp -d)
       '';
+      # TLS 与压缩依赖使用 Nix 声明的系统库，满足构建脚本的 pkg-config 查询。
+      nativeBuildInputs = [ pkgs.pkg-config ];
+      buildInputs = [ pkgs.aws-lc pkgs.zstd ];
       nativeCheckInputs = [ pkgs.cacert ];
       SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
     };
@@ -28,6 +31,9 @@ let
       preBuild = ''
         export HOME=$(mktemp -d)
       '';
+      # TLS 与压缩依赖使用 Nix 声明的系统库，满足构建脚本的 pkg-config 查询。
+      nativeBuildInputs = [ pkgs.pkg-config ];
+      buildInputs = [ pkgs.aws-lc pkgs.zstd ];
       nativeCheckInputs = [ pkgs.cacert ];
       SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
       postInstall = ''

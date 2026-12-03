@@ -15,8 +15,8 @@ import urllib.request
 
 DEFAULT_PORT = 5002
 DEFAULT_STORAGE_DIR = "/tmp/nixcache-test-registry"
-IMAGE_NAME = "registry:2"
-PULL_IMAGE_NAME = "docker.io/library/registry:2"
+IMAGE_NAME = "registry:3"
+PULL_IMAGE_NAME = "docker.io/library/registry:3"
 
 
 def find_engine():
@@ -46,7 +46,7 @@ def find_engine():
 
 
 def ensure_image(engine):
-    """Ensure the registry:2 image is available locally."""
+    """Ensure the registry:3 image is available locally."""
     try:
         res = subprocess.run(
             [engine, "images", "-q", IMAGE_NAME],

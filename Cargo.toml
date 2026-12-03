@@ -21,51 +21,51 @@ nixcache-oci-backend = { path = "crates/nixcache-oci-backend", default-features 
 nixcache-utils = { path = "crates/nixcache-utils" }
 
 # Async runtime & networking
-axum = { version = "0.8", features = ["http2"] }
-bytes = "1"
-futures-util = "0.3"
-http = "1"
-http-body-util = "0.1"
-reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
-tokio = { version = "1" }
-tokio-util = { version = "0.7" }
-tower = { version = "0.5", features = ["util"] }
+axum = { version = "0.8.9", features = ["http2"] }
+bytes = "1.12.2"
+futures-util = "0.3.34"
+http = "1.6.0"
+http-body-util = "0.1.5"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls"] }
+tokio = { version = "1.54.1" }
+tokio-util = { version = "0.7.20" }
+tower = { version = "0.5.3", features = ["util"] }
 
 # Serialization
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 
 # Concurrency & Synchronization
-arc-swap = "1.9"
-crossbeam-queue = "0.3"
-loom = "0.7"
-scc = "3.8"
+arc-swap = "1.9.5"
+crossbeam-queue = "0.3.14"
+loom = "0.7.3"
+scc = "3.9.3"
 
 # Compression
-async-compression = { version = "0.4", features = ["tokio", "zstd"] }
-ruzstd = "0.9"
-zstd = "0.13"
+async-compression = { version = "0.4.54", features = ["tokio", "zstd"] }
+ruzstd = "0.9.1"
+zstd = "0.14.5"
 
 # Observability
-tracing = "0.1"
-tracing-subscriber = "0.3"
+tracing = "0.1.44"
+tracing-subscriber = "0.3.23"
 
 # Utilities & Error handling
-base64 = "0.23"
-chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4.6", features = ["derive", "env"] }
-mimalloc = { version = "0.1", default-features = false }
-num_cpus = "1.17"
-sha2 = "0.11"
-strum = { version = "0.27", features = ["derive"] }
-tempfile = "3"
-thiserror = "2.0"
-web-time = "1.1"
+base64 = "0.23.1"
+chrono = { version = "0.4.45", features = ["serde"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+mimalloc = { version = "0.1.52", default-features = false }
+num_cpus = "1.17.0"
+sha2 = "0.11.3"
+strum = { version = "0.28.0", features = ["derive"] }
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+web-time = "1.1.0"
 
 # Testing
-wasm-bindgen-test = "0.3"
-wiremock = "0.6"
-trybuild = "1"
+wasm-bindgen-test = "0.3.80"
+wiremock = "0.6.5"
+trybuild = "1.0.126"
 
 [profile.test]
 opt-level = 2

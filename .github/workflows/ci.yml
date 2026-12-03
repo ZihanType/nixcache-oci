@@ -125,12 +125,12 @@ jobs:
       - name: Install Node.js (for wasm-bindgen-test-runner)
         uses: actions/setup-node@main
         with:
-          node-version: 22
+          node-version: 26
 
       - name: Install wasm-bindgen-cli
         uses: taiki-e/install-action@v2
         with:
-          tool: wasm-bindgen-cli@0.2.128
+          tool: wasm-bindgen-cli@0.2.130
 
       - name: Cargo Check (wasm32-unknown-unknown)
         run: cargo check --target wasm32-unknown-unknown -p nixcache-core -p nixcache-worker
@@ -162,7 +162,7 @@ jobs:
         uses: mlugg/setup-zig@v2
 
       - name: Install cargo-zigbuild
-        run: pip install cargo-zigbuild
+        run: pip install cargo-zigbuild==0.24.1
 
       - name: Build Binaries
         run: |
@@ -214,12 +214,12 @@ jobs:
       - name: Install Node.js
         uses: actions/setup-node@main
         with:
-          node-version: 22
+          node-version: 26
 
       - name: Install worker-build
         run: |
           if ! command -v worker-build &>/dev/null; then
-            cargo install -q worker-build
+            cargo install --locked worker-build --version 0.9.0
           fi
 
       - name: Configure wrangler.toml

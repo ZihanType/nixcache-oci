@@ -43,7 +43,7 @@ jobs:
         uses: mlugg/setup-zig@v2
 
       - name: Install cargo-zigbuild
-        run: pip install cargo-zigbuild
+        run: pip install cargo-zigbuild==0.24.1
 
       - name: Build Binaries
         run: |
@@ -89,7 +89,7 @@ jobs:
         uses: mlugg/setup-zig@v2
 
       - name: Install cargo-zigbuild
-        run: pip install cargo-zigbuild
+        run: pip install cargo-zigbuild==0.24.1
 
       - name: Build Binaries
         run: |

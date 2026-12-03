@@ -37,12 +37,12 @@ jobs:
       - name: Install Node.js
         uses: actions/setup-node@main
         with:
-          node-version: 22
+          node-version: 26
 
       - name: Install worker-build
         run: |
           if ! command -v worker-build &>/dev/null; then
-            cargo install -q worker-build
+            cargo install --locked worker-build --version 0.9.0
           fi
 
       - name: Configure production wrangler.toml
