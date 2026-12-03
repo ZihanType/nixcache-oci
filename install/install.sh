@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
-unset CARGO_TARGET_DIR || true
 
 # 统一安装 nixcache 工具链 (nixcache-builder & nixcache-proxy)
 # 支持通过二进制安装 (binary) 或从源码安装 (source)
@@ -16,9 +15,10 @@ verify_nix() {
 install_nixcache() {
     verify_nix
 
-    local force="${FORCE:-${INPUT_FORCE:-false}}"
-    local source_type="${SOURCE:-${INPUT_SOURCE:-binary}}"
-    local version="${VERSION:-${INPUT_VERSION:-}}"
+    local force="${INPUT_FORCE:-${FORCE:-false}}"
+    local source_type="${INPUT_SOURCE:-${SOURCE:-binary}}"
+    local version="${INPUT_VERSION:-${NIXCACHE_TOOL_VERSION:-}}"
+    local tool_repository="${INPUT_REPOSITORY:-${GITHUB_ACTION_REPOSITORY:-ZihanType/nixcache-oci}}"
     local script_dir
     script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     local project_dir
@@ -50,36 +50,28 @@ install_nixcache() {
         echo ">>> Mode: Install from pre-compiled binary ($pkg)"
     fi
 
-    # 3. 确定版本 (显式参数 > .nixcache-version > 本地源码/Flake > GITHUB_ACTION_REF > main)
+    # 显式版本优先；默认使用当前 Action 的源码和发行清单。
     local ref="$version"
-    if [[ -z "$ref" && -f .nixcache-version ]]; then
-        ref=$(cat .nixcache-version | tr -d '[:space:]')
-        if [[ -n "$ref" ]]; then
-            echo ">>> Found .nixcache-version file, using version: $ref"
-        fi
-    fi
 
     local target=""
     if [[ -n "$ref" ]]; then
-        target="github:shaogme/nixcache-oci/$ref#$pkg"
+        target="github:$tool_repository/$ref#$pkg"
     elif [[ -f "$project_dir/flake.nix" && -f "$project_dir/nix/binary.nix" ]]; then
-        target="$project_dir#$pkg"
+        target="path:$project_dir#$pkg"
     elif [[ -n "${GITHUB_WORKSPACE:-}" && -f "$GITHUB_WORKSPACE/flake.nix" && -f "$GITHUB_WORKSPACE/nix/binary.nix" ]]; then
-        target="$GITHUB_WORKSPACE#$pkg"
+        target="path:$GITHUB_WORKSPACE#$pkg"
     else
         local fallback_ref="${GITHUB_ACTION_REF:-main}"
         if [[ -z "$fallback_ref" ]]; then
             fallback_ref="main"
         fi
-        target="github:shaogme/nixcache-oci/$fallback_ref#$pkg"
+        target="github:$tool_repository/$fallback_ref#$pkg"
     fi
 
     echo ">>> Building nixcache target: $target"
     local out_dir="${RUNNER_TEMP:-/tmp}/nixcache-bin-install"
     mkdir -p "$out_dir"
-    rm -rf /homeless-shelter 2>/dev/null || true
     nix build --accept-flake-config "$target" --out-link "$out_dir/result"
-    rm -rf /homeless-shelter 2>/dev/null || true
 
     local bin_dir="$out_dir/result/bin"
     if [[ ! -d "$bin_dir" ]]; then

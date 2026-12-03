@@ -43,7 +43,7 @@ pkgs.stdenv.mkDerivation {
 
   meta = with pkgs.lib; {
     description = "Pre-compiled ${pname} binary";
-    homepage = "https://github.com/shaogme/nixcache-oci";
+    homepage = "https://github.com/ZihanType/nixcache-oci";
     license = licenses.mit;
     platforms = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
     mainProgram = pname;

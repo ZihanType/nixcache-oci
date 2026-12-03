@@ -1,6 +1,9 @@
 name: 'NixCache OCI Tools Installer'
 description: 'Install nixcache-builder and nixcache-proxy tools via pre-compiled binary or source compilation'
 inputs:
+  repository:
+    description: '工具源码与发行产物所属仓库'
+    default: ${{ github.action_repository }}
   source:
     description: 'Installation source/mode: "binary" (default, fast pre-compiled binary) or "source" (compile from Rust source)'
     required: false
@@ -10,7 +13,7 @@ inputs:
     required: false
     default: 'false'
   version:
-    description: 'Git commit/tag or Flake reference version override (defaults to .nixcache-version file, action ref, or main)'
+    description: '工具提交或版本标签；默认使用当前 Action 自带的发行清单'
     required: false
     default: ''
 outputs:
@@ -27,6 +30,7 @@ runs:
       id: install-tools
       shell: bash
       env:
+        INPUT_REPOSITORY: ${{ inputs.repository }}
         INPUT_SOURCE: ${{ inputs.source }}
         INPUT_FORCE: ${{ inputs.force }}
         INPUT_VERSION: ${{ inputs.version }}
