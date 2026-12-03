@@ -522,7 +522,7 @@ async fn retained_gc(
     output.emit(json!({"event":"indexCommitted","expiredEntries":expired.len()}));
     let report = oci.retention().reclaim_nars_with_observer(&ledger.nars, &live, args.max_deletions, |digest, status| {
         if let Some(artifact) = candidates.get(digest) {
-            let status = match status { NarReclaimStatus::Deleted=>"deleted", NarReclaimStatus::AlreadyAbsent=>"already-absent", NarReclaimStatus::Protected=>"protected" };
+            let status = match status { NarReclaimStatus::Deleted=>"deleted", NarReclaimStatus::AlreadyAbsent=>"already-absent" };
             output.emit(json!({"event":"narResult","status":status,"narDigest":digest,"manifestDigest":artifact.manifest_digest,"storedBytes":artifact.compressed_size,"storePaths":ledger.retired_paths.get(digest).cloned().unwrap_or_default()}));
         }
     }).await?;
@@ -544,7 +544,7 @@ async fn retained_gc(
             .publish(&oci, BASELINE_TAG, &mut ledger, None, &progress)
             .await?;
     }
-    output.emit(json!({"deletedNarVersions":report.deleted.len(),"alreadyAbsentNarVersions":report.already_absent.len(),"confirmedAbsentNarVersions":report.removed.len(),"deletedStoredBytes":deleted_size,"protectedVersions":report.protected,"pendingNarVersions":report.remaining,"physicalSpaceReclamation":"registry-controlled"}));
+    output.emit(json!({"deletedNarVersions":report.deleted.len(),"alreadyAbsentNarVersions":report.already_absent.len(),"confirmedAbsentNarVersions":report.removed.len(),"deletedStoredBytes":deleted_size,"pendingNarVersions":report.remaining,"physicalSpaceReclamation":"registry-controlled"}));
     Ok(())
 }
 

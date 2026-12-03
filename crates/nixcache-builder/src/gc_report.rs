@@ -181,7 +181,6 @@ fn human_lines(event: &Value) -> Vec<String> {
             let status = match text(event, "status") {
                 "deleted" => "版本删除请求成功",
                 "already-absent" => "版本此前已不存在，本次不重复计算删除量",
-                "protected" => "有额外标签保护，保留",
                 _ => "结果未知",
             };
             lines.push(format!(
@@ -206,9 +205,8 @@ fn human_lines(event: &Value) -> Vec<String> {
                 size(event, "deletedStoredBytes")
             ));
             lines.push(format!(
-                "[GC] 此前已不存在：{} 个；额外标签保护：{} 个；待后续处理：{} 个",
+                "[GC] 此前已不存在：{} 个；待后续处理：{} 个",
                 count(event, "alreadyAbsentNarVersions"),
-                count(event, "protectedVersions"),
                 count(event, "pendingNarVersions")
             ));
             lines.push("[GC] 归档按 GHCR 保存形式计量并去重；版本删除成功不等于物理空间立即释放，不含清单及服务端后台保留。".into());
@@ -253,7 +251,7 @@ fn render_summary(events: &[Value], success: bool) -> String {
     out.push_str("|项目|结果|\n|---|---:|\n");
     out.push_str(&format!("|保留期限|{} 天|\n|{}路径|{} 条|\n|这些路径涉及的去重归档|{}|\n|其中仍被共享引用的归档|{}|\n", count(plan,"retentionDays"), if committed {"已退出索引的"} else {"计划退出索引的"}, count(plan,"expiredEntries"), unique_size(rows(plan,"expiredPaths")), unique_size(shared.into_iter())));
     if let Some(result) = result {
-        out.push_str(&format!("|已确认删除 NAR 版本|{} 个|\n|对应归档存储大小|{}|\n|此前已不存在，本次不重复计算|{} 个|\n|额外标签保护|{} 个|\n|待后续批次处理|{} 个|\n", count(result,"deletedNarVersions"), size(result,"deletedStoredBytes"), count(result,"alreadyAbsentNarVersions"), count(result,"protectedVersions"), count(result,"pendingNarVersions")));
+        out.push_str(&format!("|已确认删除 NAR 版本|{} 个|\n|对应归档存储大小|{}|\n|此前已不存在，本次不重复计算|{} 个|\n|待后续批次处理|{} 个|\n", count(result,"deletedNarVersions"), size(result,"deletedStoredBytes"), count(result,"alreadyAbsentNarVersions"), count(result,"pendingNarVersions")));
     } else if dry {
         out.push_str("|实际删除 NAR 版本|0 个|\n|本次归档删除量|0 KB|\n");
     } else {
@@ -285,7 +283,6 @@ fn render_summary(events: &[Value], success: bool) -> String {
         let status = match text(event, "status") {
             "deleted" => "删除请求成功",
             "already-absent" => "此前已不存在",
-            "protected" => "标签保护",
             _ => "未知",
         };
         let paths: Vec<_> = rows(event, "storePaths")

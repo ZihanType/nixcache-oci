@@ -8,6 +8,7 @@ use nixcache_oci::{
     GhcrDriver, MockResponse, MockRouterTransport, NarDigest, NarReclaimStatus, OciClient,
     UPLOAD_LEDGER_ANNOTATION, build_image_index,
 };
+use serde_json::{json, to_vec};
 
 fn client(transport: MockRouterTransport) -> OciClient<MockRouterTransport> {
     OciClient::with_transport(
@@ -87,15 +88,12 @@ async fn missing_payload_cannot_be_published_during_bootstrap_or_revival() {
 }
 
 #[tokio::test]
-async fn ghcr_extra_tags_protect_a_version_from_deletion() {
+async fn extra_tags_do_not_extend_retention_but_managed_content_is_still_verified() {
     let transport = MockRouterTransport::default();
-    let digest = NarDigest::new_sha256(&"c".repeat(64)).unwrap();
-    let manifest = format!("sha256:{}", "d".repeat(64));
-    transport.add_route("GET", "/orgs/test/packages/container/cache%2Fnix-cache/versions", MockResponse {
-        status: StatusCode::OK, headers: HeaderMap::new(),
-        body: Bytes::from(serde_json::to_vec(&serde_json::json!([{
-            "id": 12, "name": manifest, "metadata":{"container":{"tags":[format!("nixcache-nar-{}", "c".repeat(64)), "manual-protection"]}}
-        }])).unwrap()),
+    transport.add_token_response(MockResponse {
+        status: StatusCode::OK,
+        headers: HeaderMap::new(),
+        body: Bytes::from_static(br#"{"token":"test-token","expires_in":3600}"#),
     });
     let oci = OciClient::new(
         "ghcr.io",
@@ -107,24 +105,73 @@ async fn ghcr_extra_tags_protect_a_version_from_deletion() {
         Default::default(),
     )
     .unwrap();
-    let report = oci
+    let digest = NarDigest::new_sha256(&"c".repeat(64)).unwrap();
+    let artifact = oci
         .retention()
-        .reclaim_nars(
-            &BTreeMap::from([(
-                digest,
-                NarArtifact {
-                    manifest_digest: manifest,
-                    compressed_size: 42,
-                },
-            )]),
-            &HashSet::new(),
-            100,
-        )
+        .ensure_nar(&digest, 42, false)
         .await
         .unwrap();
-    assert_eq!(report.protected, 1);
-    assert_eq!(report.remaining, 1);
-    assert!(transport.delete_requests.is_empty());
+    let route = "/orgs/test/packages/container/cache%2Fnix-cache/versions";
+    transport.add_route("GET",route,MockResponse {
+        status:StatusCode::OK, headers:HeaderMap::new(),
+        body:Bytes::from(to_vec(&json!([{"id":12,"name":artifact.manifest_digest,"metadata":{"container":{"tags":[format!("nixcache-nar-{}","c".repeat(64)),"manual-alias"]}}}])).unwrap()),
+    });
+    let mut invalid = artifact.clone();
+    invalid.compressed_size = 99;
+    assert!(
+        oci.retention()
+            .reclaim_nars(
+                &BTreeMap::from([(digest.clone(), invalid)]),
+                &HashSet::new(),
+                100
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        transport.delete_requests.is_empty(),
+        "额外标签不能绕过受控内容校验"
+    );
+    let artifacts = BTreeMap::from([(digest.clone(), artifact)]);
+    let live = oci
+        .retention()
+        .reclaim_nars(&artifacts, &HashSet::from([digest.clone()]), 100)
+        .await
+        .unwrap();
+    assert!(live.removed.is_empty());
+    assert!(
+        transport.delete_requests.is_empty(),
+        "跨平台仍有引用时不得删除"
+    );
+    let mut events = Vec::new();
+    let report = oci
+        .retention()
+        .reclaim_nars_with_observer(&artifacts, &HashSet::new(), 100, |digest, status| {
+            events.push((digest.clone(), status));
+            // 模拟 REST 删除成功后该版本从列表消失。
+            transport.add_route(
+                "GET",
+                route,
+                MockResponse {
+                    status: StatusCode::OK,
+                    headers: HeaderMap::new(),
+                    body: Bytes::from_static(b"[]"),
+                },
+            );
+        })
+        .await
+        .unwrap();
+    assert_eq!(events, vec![(digest.clone(), NarReclaimStatus::Deleted)]);
+    assert_eq!(report.deleted, HashSet::from([digest]));
+    assert_eq!(report.remaining, 0);
+    assert_eq!(transport.delete_requests.len(), 1);
+    assert!(
+        transport
+            .delete_requests
+            .pop()
+            .unwrap()
+            .ends_with("/versions/12")
+    );
 }
 
 #[tokio::test]

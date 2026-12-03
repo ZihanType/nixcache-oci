@@ -41,7 +41,6 @@ pub struct NarReclaimReport {
     pub removed: HashSet<NarDigest>,
     pub deleted: HashSet<NarDigest>,
     pub already_absent: HashSet<NarDigest>,
-    pub protected: usize,
     pub remaining: usize,
 }
 
@@ -50,7 +49,6 @@ pub struct NarReclaimReport {
 pub enum NarReclaimStatus {
     Deleted,
     AlreadyAbsent,
-    Protected,
 }
 
 pub fn nar_tag(digest: &NarDigest) -> String {
@@ -295,16 +293,7 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
                     observe(digest, NarReclaimStatus::AlreadyAbsent);
                     continue;
                 };
-                let tags = version
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.container.as_ref())
-                    .ok_or_else(|| invalid(&tag, "package version metadata is incomplete"))?;
-                if tags.tags.iter().any(|value| value != &tag) {
-                    report.protected += 1;
-                    observe(digest, NarReclaimStatus::Protected);
-                    continue;
-                }
+                // 额外标签不延长保留期限；仍验证受控清单及内容，再删除整个版本。
                 let (manifest, _) = self
                     .manifest(&artifact.manifest_digest)
                     .await?

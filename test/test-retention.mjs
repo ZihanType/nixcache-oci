@@ -184,6 +184,10 @@ try {
   assert.equal(reuseEvents.filter(event => event.event === 'end').reduce((sum, event) => sum + event.body_bytes, 0), 0, '已有内容不能计为实际上传');
   promote(pure);
   assert.deepEqual((await state()).index.manifests, refreshed.index.manifests);
+  // 同一 NAR 版本额外增加标签，不得使过期内容获得无限保留。
+  const aliasedDigest = linux.receipt.new_entries[storeHash(oldRoot)].nar_digest;
+  await putManifest('retention-test-extra-alias',await json(`manifests/${narTag(aliasedDigest)}`));
+  assert.ok((await versions()).some(version=>version.metadata?.container?.tags?.includes('retention-test-extra-alias')));
   const before = await bytes('manifests/cache-index');
   const plan = gc(['--dry-run'])[0];
   assert.equal(plan.expiredEntries, 2);
@@ -225,6 +229,7 @@ try {
   assert.ok(!Object.keys((await state()).ledger.retired_paths ?? {}).length);
   const remaining = await versions();
   assert.ok(remaining.every(item => !oldVersions.includes(item.id)));
+  assert.equal((await registry('manifests/retention-test-extra-alias')).status,404,'额外标签应随已过期版本一起删除');
   const kept = await state();
   assert.equal(Object.keys(kept.ledger.nars).length, 3);
   for (const digest of Object.keys(kept.ledger.nars)) {
