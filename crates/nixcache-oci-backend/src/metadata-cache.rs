@@ -2,6 +2,7 @@
 use std::{
     io::{Error, ErrorKind},
     path::{Path, PathBuf},
+    process,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -140,7 +141,7 @@ impl MetadataDiskCache {
         fs::create_dir_all(parent).await?;
         let temporary = path.with_extension(format!(
             "tmp-{}-{}",
-            std::process::id(),
+            process::id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
         ));
         let mut options = OpenOptions::new();

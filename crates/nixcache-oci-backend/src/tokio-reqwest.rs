@@ -1,4 +1,4 @@
-use std::{io::Error as IoError, path::Path, sync::Arc, time::Duration};
+use std::{env, io::Error as IoError, path::Path, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::BoxStream};
@@ -92,12 +92,12 @@ impl ReqwestTransport {
         let mut transport = Self::default();
         if write_access
             && let Some(path) =
-                std::env::var_os("NIXCACHE_UPLOAD_JOURNAL").filter(|path| !path.is_empty())
+                env::var_os("NIXCACHE_UPLOAD_JOURNAL").filter(|path| !path.is_empty())
         {
             transport = transport.with_upload_journal(Path::new(&path))?;
         }
         if let Some(path) =
-            std::env::var_os("NIXCACHE_METADATA_CACHE_DIR").filter(|path| !path.is_empty())
+            env::var_os("NIXCACHE_METADATA_CACHE_DIR").filter(|path| !path.is_empty())
         {
             transport = transport.with_metadata_cache(Path::new(&path));
         }
