@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { cpSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
@@ -21,7 +21,7 @@ const temp = mkdtempSync(join(tmpdir(), 'nixcache-retention-'));
 const bin = env.BUILDER_BIN;
 const proxyBin = env.PROXY_BIN;
 assert.ok(bin && proxyBin);
-const childEnv = { ...env, NIXCACHE_REPO: repo, NIXCACHE_REGISTRY: 'ghcr.io', RUST_LOG: 'off', NIXCACHE_OUT_LINK: join(temp, 'absent-*'), NIXCACHE_UPLOAD_JOURNAL: join(temp, 'uploads.jsonl') };
+const childEnv = { ...env, NIXCACHE_REPO: repo, NIXCACHE_REGISTRY: 'ghcr.io', RUST_LOG: 'off', NIXCACHE_OUT_LINK: join(temp, 'absent-*'), NIXCACHE_UPLOAD_JOURNAL: join(temp, 'uploads.jsonl'), NIXCACHE_METADATA_CACHE_DIR: join(temp, 'metadata-cache') };
 let token, tokenTime = 0, proxy;
 const hash = bytes => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 const storeHash = path => path.split('/').at(-1).slice(0, 32);
@@ -194,6 +194,17 @@ try {
   assert.equal(plan.candidateNarVersions, 2);
   assert.deepEqual(new Set(plan.expiredPaths.map(row=>row.storePath)),new Set([oldRoot,otherRoot]));
   for (const row of plan.expiredPaths) assert.equal(row.storedBytes,first.ledger.nars[row.narDigest].compressed_size);
+  // 模拟 artifact 传递后从新目录启动 GC，并损坏当前账本副本，验证校验失败时回源。
+  const transferred = join(temp,'metadata-transferred');
+  cpSync(childEnv.NIXCACHE_METADATA_CACHE_DIR,transferred,{recursive:true});
+  childEnv.NIXCACHE_METADATA_CACHE_DIR = transferred;
+  const currentLedgerDigest = (await state()).manifest.layers[0].digest;
+  function metadataFiles(directory) {
+    return readdirSync(directory,{withFileTypes:true}).flatMap(entry=>entry.isDirectory() ? metadataFiles(join(directory,entry.name)) : [join(directory,entry.name)]);
+  }
+  const ledgerFiles = metadataFiles(transferred).filter(path=>path.endsWith('-'+currentLedgerDigest.slice(7)));
+  assert.equal(ledgerFiles.length,1,'原生命令应已预热可复用的账本元数据');
+  writeFileSync(ledgerFiles[0],'corrupted fixture metadata');
   const humanFile = join(temp,'gc-human.jsonl'), summaryFile = join(temp,'gc-summary.md');
   const previousSummary = childEnv.GITHUB_STEP_SUMMARY;
   childEnv.GITHUB_STEP_SUMMARY = summaryFile;

@@ -86,6 +86,24 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         }
         let _permit = self.client.acquire_index_read().await;
         let url = endpoint::manifest_url(self.client.endpoint(), self.client.repo(), tag);
+        let request_digest = tag
+            .starts_with("sha256:")
+            .then(|| ContentDigest::parse(tag))
+            .transpose()?;
+        // 可变 tag 必须实时读取；仅已知摘要的清单可以从缓存返回。
+        if let Some(digest) = &request_digest
+            && let Some(bytes) = self
+                .client
+                .cached_metadata(
+                    &url,
+                    digest.as_str(),
+                    expected_size,
+                    self.client.limits().max_manifest_bytes(),
+                )
+                .await
+        {
+            return Ok(Some((from_utf8(&bytes)?.to_string(), digest.to_string())));
+        }
         let (status, response_headers, bytes) = self
             .client
             .request_get_with_auth_retry(
@@ -96,10 +114,6 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             .await?;
 
         if status == StatusCode::OK {
-            let request_digest = tag
-                .starts_with("sha256:")
-                .then(|| ContentDigest::parse(tag))
-                .transpose()?;
             let content_length =
                 parse_content_length(&response_headers).map_err(OciError::Transport)?;
             let digest = verify_buffered_body(
@@ -111,6 +125,11 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                 &bytes,
             )?;
             let body = from_utf8(&bytes)?;
+            let cache_key =
+                endpoint::manifest_url(self.client.endpoint(), self.client.repo(), digest.as_str());
+            self.client
+                .cache_metadata(&cache_key, digest.as_str(), bytes.clone())
+                .await;
             Ok(Some((body.to_string(), digest.to_string())))
         } else if status == StatusCode::NOT_FOUND {
             Ok(None)
@@ -300,6 +319,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             status,
             StatusCode::OK | StatusCode::CREATED | StatusCode::ACCEPTED
         ) {
+            self.remember_manifest(manifest).await;
             info!("Successfully pushed manifest for tag {}", tag);
             Ok(())
         } else {
@@ -347,11 +367,25 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             status,
             StatusCode::OK | StatusCode::CREATED | StatusCode::ACCEPTED
         ) {
+            self.remember_manifest(manifest).await;
             info!("Successfully pushed manifest for tag {}", tag);
             Ok(())
         } else {
             Err(OciError::ManifestPushFailed(status))
         }
+    }
+
+    async fn remember_manifest(&self, manifest: &str) {
+        if self.client.transport().metadata_cache_stats().is_none() {
+            return;
+        }
+        let bytes = Bytes::copy_from_slice(manifest.as_bytes());
+        let digest = ContentDigest::from_bytes(&bytes);
+        let key =
+            endpoint::manifest_url(self.client.endpoint(), self.client.repo(), digest.as_str());
+        self.client
+            .cache_metadata(&key, digest.as_str(), bytes)
+            .await;
     }
 
     fn ensure_cas_supported(&self, tag: &str) -> Result<(), OciError> {

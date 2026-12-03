@@ -8,6 +8,10 @@ pub use nixcache_oci::{
 };
 
 #[cfg(feature = "tokio-reqwest")]
+#[path = "metadata-cache.rs"]
+mod metadata_cache;
+
+#[cfg(feature = "tokio-reqwest")]
 #[path = "upload-journal.rs"]
 mod upload_journal;
 

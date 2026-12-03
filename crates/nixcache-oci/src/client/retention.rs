@@ -29,7 +29,7 @@ pub const UPLOAD_LEDGER_TAG: &str = "nixcache-upload-ledger";
 pub const MANAGED_KIND: &str = "org.nixos.nixcache.managed";
 const LEDGER_KIND: &str = "upload-ledger-v1";
 const NAR_KIND: &str = "nar-v1";
-const LEDGER_MEDIA_TYPE: &str = "application/vnd.nixcache.upload-ledger.v1+json+zstd";
+pub(super) const LEDGER_MEDIA_TYPE: &str = "application/vnd.nixcache.upload-ledger.v1+json+zstd";
 const NAR_MEDIA_TYPE: &str = "application/vnd.nixcache.nar.v1";
 const CHECK_TAG: &str = "nixcache-retention-permission-check";
 
@@ -103,7 +103,7 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         if layer.media_type != LEDGER_MEDIA_TYPE {
             return Err(invalid(digest, "unexpected ledger layer media type"));
         }
-        let bytes = self.client.blobs().get_descriptor(layer).await?;
+        let bytes = self.client.blobs().get_metadata_descriptor(layer).await?;
         let raw = ZstdCodec::decompress_limited(
             &bytes,
             self.client.limits().max_index_uncompressed_bytes(),
@@ -125,7 +125,7 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
             ));
         }
         self.client.blobs().ensure_empty_config().await?;
-        let (digest, size, _) = self.client.blobs().push_zstd(ledger).await?;
+        let (digest, size, _) = self.client.blobs().push_zstd_metadata(ledger).await?;
         let manifest = artifact_manifest(LEDGER_KIND, LEDGER_MEDIA_TYPE, digest.as_str(), size);
         let json = canonical_json(&serde_json::to_value(&manifest)?);
         self.client
@@ -344,7 +344,14 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
                     } else {
                         false
                     };
-                if self.manifest(&artifact.manifest_digest).await?.is_some() {
+                // 不可变清单的本地副本只证明内容，不能证明删除后的远端存在性。
+                if self
+                    .client
+                    .manifests()
+                    .head(&artifact.manifest_digest)
+                    .await?
+                    .is_some()
+                {
                     return Err(invalid(
                         digest.as_str(),
                         "NAR manifest still exists after deletion",

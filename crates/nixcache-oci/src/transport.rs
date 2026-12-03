@@ -384,9 +384,69 @@ pub fn parse_range_header(header_val: &str) -> Option<(u64, u64)> {
     Some((start, end))
 }
 
+/// 不可变元数据缓存及传输调用计数；只记录数量，不记录地址或凭据。
+/// HTTP 库在一次调用中处理的重定向跳数不单独展开。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MetadataCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub invalid: u64,
+    pub stored: u64,
+    pub write_errors: u64,
+    pub get_requests: u64,
+    pub head_requests: u64,
+    pub write_requests: u64,
+    pub delete_requests: u64,
+    pub retries: u64,
+    pub retry_wait_millis: u64,
+    pub requested_wait_millis: u64,
+}
+
+impl MetadataCacheStats {
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            hits: self.hits.saturating_sub(earlier.hits),
+            misses: self.misses.saturating_sub(earlier.misses),
+            invalid: self.invalid.saturating_sub(earlier.invalid),
+            stored: self.stored.saturating_sub(earlier.stored),
+            write_errors: self.write_errors.saturating_sub(earlier.write_errors),
+            get_requests: self.get_requests.saturating_sub(earlier.get_requests),
+            head_requests: self.head_requests.saturating_sub(earlier.head_requests),
+            write_requests: self.write_requests.saturating_sub(earlier.write_requests),
+            delete_requests: self.delete_requests.saturating_sub(earlier.delete_requests),
+            retries: self.retries.saturating_sub(earlier.retries),
+            retry_wait_millis: self
+                .retry_wait_millis
+                .saturating_sub(earlier.retry_wait_millis),
+            requested_wait_millis: self
+                .requested_wait_millis
+                .saturating_sub(earlier.requested_wait_millis),
+        }
+    }
+}
+
 #[allow(async_fn_in_trait)]
 pub trait OciTransport: 'static {
     type BodyStream: Stream<Item = Result<Bytes, TransportError>> + Unpin + 'static;
+
+    /// 可选的本地不可变元数据读写；调用者仍须校验摘要和描述符，平台默认不缓存。
+    async fn cached_metadata(
+        &self,
+        _key: &str,
+        _digest: &str,
+        _size: Option<u64>,
+        _limit: u64,
+    ) -> Option<Bytes> {
+        None
+    }
+
+    async fn cache_metadata(&self, _key: &str, _digest: &str, _bytes: Bytes) {}
+
+    fn metadata_cache_stats(&self) -> Option<MetadataCacheStats> {
+        None
+    }
+
+    fn metadata_retry(&self, _delay: Duration) {}
 
     async fn head(&self, url: &str, headers: HeaderMap) -> Result<StatusCode, TransportError>;
 

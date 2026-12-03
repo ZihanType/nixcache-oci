@@ -97,9 +97,9 @@ impl<T: OciTransport + Clone> OciClient<T> {
                 return Ok(response);
             }
             // 平台等待不消耗 Worker CPU，分别退避 250ms 和 500ms。
-            self.transport
-                .sleep(Duration::from_millis(250 * (attempt + 1)))
-                .await;
+            let delay = Duration::from_millis(250 * (attempt + 1));
+            self.transport.metadata_retry(delay);
+            self.transport.sleep(delay).await;
             attempt += 1;
         }
     }

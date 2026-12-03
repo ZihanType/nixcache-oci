@@ -1,0 +1,216 @@
+// 仅保存按内容摘要校验过的元数据原始表示；目录可复制为 artifact，丢失或损坏均回源。
+use std::{
+    io::{Error, ErrorKind},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+use bytes::Bytes;
+use nixcache_oci::{ContentDigest, MetadataCacheStats};
+use tokio::{
+    fs::{self, File, OpenOptions},
+    io::{AsyncReadExt, AsyncWriteExt},
+};
+
+// 单个缓存对象最多 64 MiB，与索引元数据有界读取一致；不会缓存 NAR 数据流。
+const CACHE_OBJECT_LIMIT: u64 = 64 * 1024 * 1024;
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum RequestKind {
+    Get,
+    Head,
+    Write,
+    Delete,
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    invalid: AtomicU64,
+    stored: AtomicU64,
+    write_errors: AtomicU64,
+    get_requests: AtomicU64,
+    head_requests: AtomicU64,
+    write_requests: AtomicU64,
+    delete_requests: AtomicU64,
+    retries: AtomicU64,
+    retry_wait_millis: AtomicU64,
+    requested_wait_millis: AtomicU64,
+}
+
+#[derive(Debug)]
+pub(super) struct MetadataDiskCache {
+    root: PathBuf,
+    counts: Counters,
+}
+
+impl MetadataDiskCache {
+    pub(super) fn new(path: &Path) -> Self {
+        Self {
+            root: path.join("v1"),
+            counts: Counters::default(),
+        }
+    }
+
+    fn entry_path(&self, key: &str, digest: &str) -> Result<PathBuf, Error> {
+        let digest = ContentDigest::parse(digest)
+            .map_err(|_| Error::new(ErrorKind::InvalidInput, "invalid cache digest"))?;
+        let namespace = ContentDigest::from_bytes(key.as_bytes());
+        let hash = &namespace.as_str()[7..];
+        Ok(self
+            .root
+            .join(&hash[..2])
+            .join(format!("{hash}-{}", &digest.as_str()[7..])))
+    }
+
+    async fn read_checked(
+        &self,
+        key: &str,
+        digest: &str,
+        size: Option<u64>,
+        limit: u64,
+    ) -> Result<Option<Bytes>, Error> {
+        let path = self.entry_path(key, digest)?;
+        let file = match File::open(path).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let limit = limit.min(CACHE_OBJECT_LIMIT);
+        let metadata = file.metadata().await?;
+        if !metadata.is_file()
+            || metadata.len() > limit
+            || size.is_some_and(|size| size != metadata.len())
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "cache object size mismatch",
+            ));
+        }
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.take(limit + 1).read_to_end(&mut bytes).await?;
+        if bytes.len() as u64 > limit
+            || size.is_some_and(|size| size != bytes.len() as u64)
+            || ContentDigest::from_bytes(&bytes).as_str() != digest
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "cache object integrity mismatch",
+            ));
+        }
+        Ok(Some(Bytes::from(bytes)))
+    }
+
+    pub(super) async fn read(
+        &self,
+        key: &str,
+        digest: &str,
+        size: Option<u64>,
+        limit: u64,
+    ) -> Option<Bytes> {
+        match self.read_checked(key, digest, size, limit).await {
+            Ok(Some(bytes)) => {
+                self.counts.hits.fetch_add(1, Ordering::Relaxed);
+                Some(bytes)
+            }
+            outcome => {
+                self.counts.misses.fetch_add(1, Ordering::Relaxed);
+                if outcome.is_err() {
+                    self.counts.invalid.fetch_add(1, Ordering::Relaxed);
+                }
+                None
+            }
+        }
+    }
+
+    async fn write_checked(&self, key: &str, digest: &str, bytes: &[u8]) -> Result<(), Error> {
+        let path = self.entry_path(key, digest)?;
+        if ContentDigest::from_bytes(bytes).as_str() != digest {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "cache write digest mismatch",
+            ));
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid cache directory"))?;
+        fs::create_dir_all(parent).await?;
+        let temporary = path.with_extension(format!(
+            "tmp-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&temporary).await?;
+        let result = async {
+            file.write_all(bytes).await?;
+            file.flush().await?;
+            drop(file);
+            fs::rename(&temporary, &path).await
+        }
+        .await;
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary).await;
+        }
+        result
+    }
+
+    pub(super) async fn write(&self, key: &str, digest: &str, bytes: Bytes) {
+        if bytes.len() as u64 > CACHE_OBJECT_LIMIT {
+            return;
+        }
+        if self.write_checked(key, digest, &bytes).await.is_ok() {
+            self.counts.stored.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.counts.write_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn request(&self, kind: RequestKind) {
+        let count = match kind {
+            RequestKind::Get => &self.counts.get_requests,
+            RequestKind::Head => &self.counts.head_requests,
+            RequestKind::Write => &self.counts.write_requests,
+            RequestKind::Delete => &self.counts.delete_requests,
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn wait(&self, delay: Duration) {
+        self.counts.requested_wait_millis.fetch_add(
+            delay.as_millis().try_into().unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(super) fn retry(&self, delay: Duration) {
+        self.counts.retries.fetch_add(1, Ordering::Relaxed);
+        self.counts.retry_wait_millis.fetch_add(
+            delay.as_millis().try_into().unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(super) fn stats(&self) -> MetadataCacheStats {
+        MetadataCacheStats {
+            hits: self.counts.hits.load(Ordering::Relaxed),
+            misses: self.counts.misses.load(Ordering::Relaxed),
+            invalid: self.counts.invalid.load(Ordering::Relaxed),
+            stored: self.counts.stored.load(Ordering::Relaxed),
+            write_errors: self.counts.write_errors.load(Ordering::Relaxed),
+            get_requests: self.counts.get_requests.load(Ordering::Relaxed),
+            head_requests: self.counts.head_requests.load(Ordering::Relaxed),
+            write_requests: self.counts.write_requests.load(Ordering::Relaxed),
+            delete_requests: self.counts.delete_requests.load(Ordering::Relaxed),
+            retries: self.counts.retries.load(Ordering::Relaxed),
+            retry_wait_millis: self.counts.retry_wait_millis.load(Ordering::Relaxed),
+            requested_wait_millis: self.counts.requested_wait_millis.load(Ordering::Relaxed),
+        }
+    }
+}

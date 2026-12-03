@@ -165,7 +165,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
             })?;
         let layer =
             manifest.validate_schema_v8_root(system, merkle_root, self.client.limits(), target)?;
-        let blob_bytes = self.client.blobs().get_descriptor(layer).await?;
+        let blob_bytes = self.client.blobs().get_metadata_descriptor(layer).await?;
         let decoded = IndexCodec::decode_zstd(
             &blob_bytes,
             &layer.media_type,
@@ -206,7 +206,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
     ) -> Result<String, OciError> {
         root_data.validate_structure()?;
         let (root_blob_digest, root_compressed_size, _) =
-            self.client.blobs().push_zstd(root_data).await?;
+            self.client.blobs().push_zstd_metadata(root_data).await?;
         let manifest = build_sharded_arch_index_manifest(ShardedArchIndexManifestParams {
             root_blob_digest: root_blob_digest.as_str(),
             root_blob_size: root_compressed_size,
@@ -234,7 +234,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         }
         root_data.validate_structure()?;
         let (root_blob_digest, root_compressed_size, _) =
-            self.client.blobs().push_zstd(root_data).await?;
+            self.client.blobs().push_zstd_metadata(root_data).await?;
         let manifest = build_sharded_arch_index_manifest(ShardedArchIndexManifestParams {
             root_blob_digest: root_blob_digest.as_str(),
             root_blob_size: root_compressed_size,
@@ -279,7 +279,11 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
             platform: None,
             annotations: None,
         };
-        let blob_bytes = self.client.blobs().get_descriptor(&blob_descriptor).await?;
+        let blob_bytes = self
+            .client
+            .blobs()
+            .get_metadata_descriptor(&blob_descriptor)
+            .await?;
         let decoded = IndexCodec::decode_zstd(
             &blob_bytes,
             CacheLayerMediaTypeV8::SHARD_DATA_V8_ZSTD,
@@ -310,13 +314,9 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         payload: &ShardDataPayload,
     ) -> Result<(String, u64, u64), OciError> {
         payload.validate_structure()?;
-        self.client
-            .blobs()
-            .push_zstd(payload)
-            .await
-            .map(|(digest, compressed, uncompressed)| {
-                (digest.to_string(), compressed, uncompressed)
-            })
+        self.client.blobs().push_zstd_metadata(payload).await.map(
+            |(digest, compressed, uncompressed)| (digest.to_string(), compressed, uncompressed),
+        )
     }
 
     pub async fn put(&self, tag: &str, index: &OciImageIndex) -> Result<(), OciError> {

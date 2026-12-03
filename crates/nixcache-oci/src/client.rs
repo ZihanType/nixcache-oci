@@ -3,6 +3,7 @@ mod deletion;
 mod endpoint;
 mod index;
 mod manifest;
+mod metadata;
 mod request;
 mod retention;
 mod upload;

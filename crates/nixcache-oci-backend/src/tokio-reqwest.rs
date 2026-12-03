@@ -1,4 +1,4 @@
-use std::{io::Error as IoError, path::Path, time::Duration};
+use std::{io::Error as IoError, path::Path, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::BoxStream};
@@ -7,13 +7,17 @@ use http::{
     header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE},
 };
 use nixcache_oci::{
-    OciClient, OciDriver, OciError, OciReadLimits, OciTransport, RegistryCredentials, RegistryKind,
-    TransportError, UploadChunkResponse, check_content_length, collect_limited, parse_range_header,
+    MetadataCacheStats, OciClient, OciDriver, OciError, OciReadLimits, OciTransport,
+    RegistryCredentials, RegistryKind, TransportError, UploadChunkResponse, check_content_length,
+    collect_limited, parse_range_header,
 };
 use reqwest::{Body, Client};
 use tokio::time::sleep;
 
-use crate::upload_journal::UploadJournal;
+use crate::{
+    metadata_cache::{MetadataDiskCache, RequestKind},
+    upload_journal::UploadJournal,
+};
 
 fn map_reqwest_error(err: reqwest::Error) -> TransportError {
     if err.is_timeout() {
@@ -46,6 +50,7 @@ fn map_reqwest_error(err: reqwest::Error) -> TransportError {
 pub struct ReqwestTransport {
     client: Client,
     journal: Option<UploadJournal>,
+    metadata_cache: Option<Arc<MetadataDiskCache>>,
 }
 
 impl Default for ReqwestTransport {
@@ -57,6 +62,7 @@ impl Default for ReqwestTransport {
         Self {
             client,
             journal: None,
+            metadata_cache: None,
         }
     }
 }
@@ -66,6 +72,7 @@ impl ReqwestTransport {
         Self {
             client,
             journal: None,
+            metadata_cache: None,
         }
     }
 
@@ -75,15 +82,32 @@ impl ReqwestTransport {
         Ok(self)
     }
 
+    /// 缓存是可丢弃的性能优化，目录不可用时读取回源，写入失败只记录统计。
+    pub fn with_metadata_cache(mut self, path: &Path) -> Self {
+        self.metadata_cache = Some(Arc::new(MetadataDiskCache::new(path)));
+        self
+    }
+
     fn for_access(write_access: bool) -> Result<Self, TransportError> {
-        let transport = Self::default();
+        let mut transport = Self::default();
         if write_access
             && let Some(path) =
                 std::env::var_os("NIXCACHE_UPLOAD_JOURNAL").filter(|path| !path.is_empty())
         {
-            return transport.with_upload_journal(Path::new(&path));
+            transport = transport.with_upload_journal(Path::new(&path))?;
+        }
+        if let Some(path) =
+            std::env::var_os("NIXCACHE_METADATA_CACHE_DIR").filter(|path| !path.is_empty())
+        {
+            transport = transport.with_metadata_cache(Path::new(&path));
         }
         Ok(transport)
+    }
+
+    fn observe_request(&self, kind: RequestKind) {
+        if let Some(cache) = &self.metadata_cache {
+            cache.request(kind);
+        }
     }
 
     fn bytes_body(&self, bytes: Bytes) -> Result<Body, TransportError> {
@@ -111,6 +135,35 @@ impl ReqwestTransport {
 impl OciTransport for ReqwestTransport {
     type BodyStream = BoxStream<'static, Result<Bytes, TransportError>>;
 
+    async fn cached_metadata(
+        &self,
+        key: &str,
+        digest: &str,
+        size: Option<u64>,
+        limit: u64,
+    ) -> Option<Bytes> {
+        match &self.metadata_cache {
+            Some(cache) => cache.read(key, digest, size, limit).await,
+            None => None,
+        }
+    }
+
+    async fn cache_metadata(&self, key: &str, digest: &str, bytes: Bytes) {
+        if let Some(cache) = &self.metadata_cache {
+            cache.write(key, digest, bytes).await;
+        }
+    }
+
+    fn metadata_cache_stats(&self) -> Option<MetadataCacheStats> {
+        self.metadata_cache.as_ref().map(|cache| cache.stats())
+    }
+
+    fn metadata_retry(&self, delay: Duration) {
+        if let Some(cache) = &self.metadata_cache {
+            cache.retry(delay);
+        }
+    }
+
     async fn head(&self, url: &str, headers: HeaderMap) -> Result<StatusCode, TransportError> {
         self.head_with_headers(url, headers).await.map(|(s, _)| s)
     }
@@ -120,6 +173,7 @@ impl OciTransport for ReqwestTransport {
         url: &str,
         headers: HeaderMap,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
+        self.observe_request(RequestKind::Head);
         let resp = self
             .client
             .head(url)
@@ -136,6 +190,7 @@ impl OciTransport for ReqwestTransport {
         headers: HeaderMap,
         max_bytes: u64,
     ) -> Result<(StatusCode, HeaderMap, Bytes), TransportError> {
+        self.observe_request(RequestKind::Get);
         let resp = self
             .client
             .get(url)
@@ -159,6 +214,7 @@ impl OciTransport for ReqwestTransport {
         headers: HeaderMap,
         max_bytes: u64,
     ) -> Result<(StatusCode, HeaderMap, Self::BodyStream), TransportError> {
+        self.observe_request(RequestKind::Get);
         let resp = self
             .client
             .get(url)
@@ -181,6 +237,7 @@ impl OciTransport for ReqwestTransport {
         url: &str,
         headers: HeaderMap,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
+        self.observe_request(RequestKind::Write);
         let resp = self
             .client
             .post(url)
@@ -197,6 +254,7 @@ impl OciTransport for ReqwestTransport {
         mut headers: HeaderMap,
         body: Bytes,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
+        self.observe_request(RequestKind::Write);
         headers.insert(CONTENT_LENGTH, HeaderValue::from(body.len() as u64));
         if !headers.contains_key(CONTENT_TYPE) {
             headers.insert(
@@ -222,6 +280,7 @@ impl OciTransport for ReqwestTransport {
         stream: Self::BodyStream,
         content_len: u64,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
+        self.observe_request(RequestKind::Write);
         headers.insert(CONTENT_LENGTH, HeaderValue::from(content_len));
         if !headers.contains_key(CONTENT_TYPE) {
             headers.insert(
@@ -248,6 +307,7 @@ impl OciTransport for ReqwestTransport {
         chunk: Bytes,
         byte_range: (u64, u64),
     ) -> Result<UploadChunkResponse, TransportError> {
+        self.observe_request(RequestKind::Write);
         headers.insert(CONTENT_LENGTH, HeaderValue::from(chunk.len() as u64));
         let range_str = format!("{}-{}", byte_range.0, byte_range.1);
         if let Ok(val) = HeaderValue::from_str(&range_str) {
@@ -370,6 +430,7 @@ impl OciTransport for ReqwestTransport {
         mut headers: HeaderMap,
         final_chunk: Option<(Bytes, (u64, u64))>,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
+        self.observe_request(RequestKind::Write);
         if let Some((bytes, byte_range)) = final_chunk {
             headers.insert(CONTENT_LENGTH, HeaderValue::from(bytes.len() as u64));
             let range_str = format!("{}-{}", byte_range.0, byte_range.1);
@@ -410,6 +471,7 @@ impl OciTransport for ReqwestTransport {
         mut headers: HeaderMap,
         body: Bytes,
     ) -> Result<StatusCode, TransportError> {
+        self.observe_request(RequestKind::Write);
         headers.insert(CONTENT_LENGTH, HeaderValue::from(body.len() as u64));
         let resp = self
             .client
@@ -428,6 +490,7 @@ impl OciTransport for ReqwestTransport {
         mut headers: HeaderMap,
         body: Bytes,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
+        self.observe_request(RequestKind::Write);
         headers.insert(CONTENT_LENGTH, HeaderValue::from(body.len() as u64));
         let resp = self
             .client
@@ -459,6 +522,7 @@ impl OciTransport for ReqwestTransport {
         stream: Self::BodyStream,
         content_len: u64,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
+        self.observe_request(RequestKind::Write);
         headers.insert(CONTENT_LENGTH, HeaderValue::from(content_len));
         let body = self.stream_body(stream)?;
         let resp = self
@@ -473,6 +537,7 @@ impl OciTransport for ReqwestTransport {
     }
 
     async fn delete(&self, url: &str, headers: HeaderMap) -> Result<StatusCode, TransportError> {
+        self.observe_request(RequestKind::Delete);
         let resp = self
             .client
             .delete(url)
@@ -488,6 +553,7 @@ impl OciTransport for ReqwestTransport {
         url: &str,
         headers: HeaderMap,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
+        self.observe_request(RequestKind::Delete);
         let resp = self
             .client
             .delete(url)
@@ -499,6 +565,9 @@ impl OciTransport for ReqwestTransport {
     }
 
     async fn sleep(&self, duration: Duration) {
+        if let Some(cache) = &self.metadata_cache {
+            cache.wait(duration);
+        }
         sleep(duration).await;
     }
 }

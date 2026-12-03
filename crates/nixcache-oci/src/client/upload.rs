@@ -489,11 +489,37 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         &self,
         data: &S,
     ) -> Result<(ContentDigest, u64, u64), OciError> {
+        self.push_zstd_inner(data, false).await
+    }
+
+    /// 元数据发布成功后同时预热本地副本，供下一个进程按内容摘要复用。
+    pub async fn push_zstd_metadata<S: Serialize>(
+        &self,
+        data: &S,
+    ) -> Result<(ContentDigest, u64, u64), OciError> {
+        self.push_zstd_inner(data, true).await
+    }
+
+    async fn push_zstd_inner<S: Serialize>(
+        &self,
+        data: &S,
+        metadata: bool,
+    ) -> Result<(ContentDigest, u64, u64), OciError> {
         let raw_json = serde_json::to_vec(data)?;
         let uncompressed_size = raw_json.len() as u64;
         let compressed_bytes = IndexCodec::encode_zstd(data, DEFAULT_ZSTD_COMPRESSION_LEVEL)?;
         let compressed_size = compressed_bytes.len() as u64;
-        let pushed_digest = self.push_bytes(compressed_bytes).await?;
+        let pushed_digest = self.push_bytes(compressed_bytes.clone()).await?;
+        if metadata {
+            let url = endpoint::blob_url(
+                self.client.endpoint(),
+                self.client.repo(),
+                pushed_digest.as_str(),
+            );
+            self.client
+                .cache_metadata(&url, pushed_digest.as_str(), compressed_bytes)
+                .await;
+        }
         Ok((pushed_digest, compressed_size, uncompressed_size))
     }
 }
