@@ -57,7 +57,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
     }
 
     pub async fn get_with_digest(&self, tag: &str) -> Result<Option<(String, String)>, OciError> {
-        self.get_with_expected_size(tag, None).await
+        self.get_with_expected_size(tag, None, true).await
     }
 
     /// descriptor-aware manifest GET，用于校验 image index 中声明的 manifest size。
@@ -66,14 +66,23 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         reference: &str,
         expected_size: u64,
     ) -> Result<Option<(String, String)>, OciError> {
-        self.get_with_expected_size(reference, Some(expected_size))
+        self.get_with_expected_size(reference, Some(expected_size), true)
             .await
+    }
+
+    // 删除确认只接受实时 GET；本地副本和缺少摘要的 HEAD 均不能证明远端已不存在。
+    pub(super) async fn get_remote_with_digest(
+        &self,
+        reference: &str,
+    ) -> Result<Option<(String, String)>, OciError> {
+        self.get_with_expected_size(reference, None, false).await
     }
 
     async fn get_with_expected_size(
         &self,
         tag: &str,
         expected_size: Option<u64>,
+        allow_cache: bool,
     ) -> Result<Option<(String, String)>, OciError> {
         if let Some(expected_size) = expected_size
             && expected_size > self.client.limits().max_manifest_bytes()
@@ -91,7 +100,8 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             .then(|| ContentDigest::parse(tag))
             .transpose()?;
         // 可变 tag 必须实时读取；仅已知摘要的清单可以从缓存返回。
-        if let Some(digest) = &request_digest
+        if allow_cache
+            && let Some(digest) = &request_digest
             && let Some(bytes) = self
                 .client
                 .cached_metadata(

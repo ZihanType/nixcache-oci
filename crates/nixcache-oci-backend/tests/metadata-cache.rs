@@ -384,6 +384,7 @@ async fn reclamation_checks_remote_absence_even_when_manifest_is_cached() {
     let server = MockServer::start().await;
     let directory = tempdir().unwrap();
     let deleted = Arc::new(AtomicBool::new(false));
+    let stays_present = Arc::new(AtomicBool::new(false));
     let nar = NarDigest::new_sha256(&"a".repeat(64)).unwrap();
     let body = to_vec(&json!({
         "schemaVersion":2,
@@ -398,9 +399,17 @@ async fn reclamation_checks_remote_absence_even_when_manifest_is_cached() {
     }))
     .unwrap();
     let manifest_digest = ContentDigest::from_bytes(&body).to_string();
+    let observed = deleted.clone();
+    let retained = stays_present.clone();
     Mock::given(method("GET"))
         .and(path_regex(".*/manifests/.*"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+        .respond_with(move |_: &Request| {
+            if observed.load(Ordering::Relaxed) && !retained.load(Ordering::Relaxed) {
+                ResponseTemplate::new(404)
+            } else {
+                ResponseTemplate::new(200).set_body_bytes(body.clone())
+            }
+        })
         .mount(&server)
         .await;
     let observed = deleted.clone();
@@ -435,7 +444,7 @@ async fn reclamation_checks_remote_absence_even_when_manifest_is_cached() {
             &BTreeMap::from([(
                 nar.clone(),
                 NarArtifact {
-                    manifest_digest,
+                    manifest_digest: manifest_digest.clone(),
                     compressed_size: 42,
                 },
             )]),
@@ -453,7 +462,25 @@ async fn reclamation_checks_remote_absence_even_when_manifest_is_cached() {
             .iter()
             .filter(|r| r.method.as_str() == "GET")
             .count(),
-        1
+        2
     );
-    assert_eq!(requests.last().unwrap().method.as_str(), "HEAD");
+    assert_eq!(requests.last().unwrap().method.as_str(), "GET");
+    // 即使 DELETE 被接受，只要实时 GET 仍返回清单，就必须报错而非确认删除。
+    stays_present.store(true, Ordering::Relaxed);
+    let error = oci
+        .retention()
+        .reclaim_nars(
+            &BTreeMap::from([(
+                nar,
+                NarArtifact {
+                    manifest_digest,
+                    compressed_size: 42,
+                },
+            )]),
+            &HashSet::new(),
+            1,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("still exists after deletion"));
 }

@@ -348,7 +348,7 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
                 if self
                     .client
                     .manifests()
-                    .head(&artifact.manifest_digest)
+                    .get_remote_with_digest(&artifact.manifest_digest)
                     .await?
                     .is_some()
                 {
