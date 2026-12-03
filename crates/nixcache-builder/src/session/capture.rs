@@ -1,3 +1,12 @@
+use std::{collections::HashMap, path::Path, time::Duration};
+
+use chrono::Utc;
+use nixcache_core::{BuildReceipt, BuildStats, IndexEntry, OriginMetadata, StoreHash, SystemArch};
+use nixcache_oci::{RegistryCredentials, UploadConfig};
+use nixcache_oci_backend::create_tokio_reqwest_client;
+use tokio::fs;
+use tracing::{error, info};
+
 use crate::{
     error::BuilderError,
     nix::{
@@ -10,13 +19,6 @@ use crate::{
     summary::write_session_capture_summary,
     worker,
 };
-use chrono::Utc;
-use nixcache_core::{BuildReceipt, BuildStats, IndexEntry, OriginMetadata, StoreHash, SystemArch};
-use nixcache_oci::{RegistryCredentials, UploadConfig};
-use nixcache_oci_backend::create_tokio_reqwest_client;
-use std::{collections::HashMap, path::Path, time::Duration};
-use tokio::fs;
-use tracing::{error, info};
 
 #[derive(Debug, Clone)]
 pub struct SessionCaptureOptions<'a> {

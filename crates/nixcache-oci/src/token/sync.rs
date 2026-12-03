@@ -3,17 +3,14 @@
 //! 该模块只传播 flight 的完成状态。token 永远只从带有当前 generation
 //! 且未过期的 cache 读取，通知本身不保存也不携带 token。
 
+#[cfg(not(loom))]
+use std::sync::{Arc as SharedArc, Mutex as StateMutex, MutexGuard};
 use std::{collections::HashMap, sync::Arc as TokenArc};
 
 #[cfg(loom)]
 use loom::sync::{Arc as SharedArc, Condvar, Mutex as StateMutex, MutexGuard};
-
-#[cfg(not(loom))]
-use std::sync::{Arc as SharedArc, Mutex as StateMutex, MutexGuard};
-
 #[cfg(not(loom))]
 use tokio::sync::Notify;
-
 use web_time::Instant;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -426,9 +423,11 @@ impl LoomTestLeader {
 
 #[cfg(test)]
 mod tests {
-    use super::{Acquire, CachedToken, ChallengeKey, FlightOutcome, FlightRegistry};
     use std::{sync::Arc, time::Duration};
+
     use web_time::Instant;
+
+    use super::{Acquire, CachedToken, ChallengeKey, FlightOutcome, FlightRegistry};
 
     fn key(scope: &str) -> ChallengeKey {
         ChallengeKey {

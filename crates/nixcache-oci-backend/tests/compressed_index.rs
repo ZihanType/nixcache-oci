@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use nixcache_core::{
     IndexEntry, NUM_SHARDS, NarDigest, NarInfoMeta, OriginMetadata, ShardDataPayload,
     ShardedArchCacheIndexData, StoreHash, SystemArch,
@@ -10,7 +12,6 @@ use nixcache_oci::{
 };
 use nixcache_oci_backend::{create_tokio_reqwest_client, create_tokio_reqwest_client_with_driver};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},

@@ -1,21 +1,22 @@
-use crate::{
-    error::BuilderError, nix::resolve_flake_output_hashes, summary::write_list_step_summary,
+use std::{
+    collections::{HashMap, HashSet},
+    env,
 };
+
 use futures_util::future::try_join_all;
 use nixcache_cli::{ListArgs, OutputFormat};
 use nixcache_core::{
     CacheQueryResult, IndexEntry, SortBy, SortOrder, StoreHash, SystemArch, evaluate_cache_query,
 };
-use nixcache_oci::OciArtifactManifest;
-use nixcache_oci::RegistryCredentials;
+use nixcache_oci::{OciArtifactManifest, RegistryCredentials};
 use nixcache_oci_backend::create_tokio_reqwest_client;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{HashMap, HashSet},
-    env,
-};
 use tokio::fs;
 use tracing::{info, warn};
+
+use crate::{
+    error::BuilderError, nix::resolve_flake_output_hashes, summary::write_list_step_summary,
+};
 
 pub fn format_bytes(bytes: u64) -> String {
     const KB: u64 = 1024;
@@ -460,8 +461,9 @@ pub async fn run_list(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use nixcache_core::StoreHash;
+
+    use super::*;
 
     #[test]
     fn test_format_bytes() {

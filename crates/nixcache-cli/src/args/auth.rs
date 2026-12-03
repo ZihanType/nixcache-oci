@@ -1,7 +1,8 @@
+use std::fmt;
+
 use clap::Args;
 use nixcache_oci::RegistryCredentials;
 use nixcache_utils::Env;
-use std::fmt;
 use tokio::process::Command;
 
 /// 认证令牌参数组与解析器
@@ -94,8 +95,9 @@ impl AuthTokenArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::AuthTokenArgs;
     use std::env;
+
+    use super::AuthTokenArgs;
 
     #[tokio::test]
     async fn test_auth_token_resolution() {

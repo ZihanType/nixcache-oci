@@ -1,6 +1,7 @@
+use std::path::PathBuf;
+
 use clap::Args;
 use nixcache_utils::Env;
-use std::path::PathBuf;
 
 /// 签名密钥文件参数组
 #[derive(Args, Debug, Clone, Default)]
@@ -31,8 +32,9 @@ impl SigningKeyArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::SigningKeyArgs;
     use std::{env, path::PathBuf};
+
+    use super::SigningKeyArgs;
 
     #[test]
     fn test_signing_key_resolution() {

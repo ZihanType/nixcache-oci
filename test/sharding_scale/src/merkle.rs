@@ -1,10 +1,11 @@
+use std::collections::HashMap;
+
 use nixcache_core::{
     IndexEntry, NUM_SHARDS, ShardDataPayload, ShardDescriptor, ShardedArchCacheIndexData,
     StoreHash, SystemArch, compute_merkle_root, compute_shard_merkle_hash, diff_shard_descriptors,
     partition_entries_by_shard,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 /// 增量 Diff 与 Merkle 状态校验报告
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

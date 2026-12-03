@@ -1,10 +1,12 @@
-use crate::backend::{RegistryEndpointError, RegistryKind};
+use std::{io::Error as IoError, str::Utf8Error, time::Duration};
+
 use http::StatusCode;
 use nixcache_core::CoreError;
 use nixcache_utils::CompressionError;
 use serde_json::Error as JsonError;
-use std::{io::Error as IoError, str::Utf8Error, time::Duration};
 use thiserror::Error;
+
+use crate::backend::{RegistryEndpointError, RegistryKind};
 
 #[derive(Error, Debug)]
 pub enum TransportError {

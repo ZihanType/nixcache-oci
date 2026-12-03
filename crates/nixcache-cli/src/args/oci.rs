@@ -85,9 +85,11 @@ impl OciTargetArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_NIXCACHE_REGISTRY, DEFAULT_NIXCACHE_REPO, OciTargetArgs};
-    use nixcache_oci::RegistryKind;
     use std::env;
+
+    use nixcache_oci::RegistryKind;
+
+    use super::{DEFAULT_NIXCACHE_REGISTRY, DEFAULT_NIXCACHE_REPO, OciTargetArgs};
 
     #[test]
     fn test_oci_args_resolution() {

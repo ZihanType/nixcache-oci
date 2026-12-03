@@ -1,5 +1,6 @@
-use nixcache_core::IndexValidationLimits;
 use std::convert::TryFrom;
+
+use nixcache_core::IndexValidationLimits;
 use thiserror::Error;
 
 /// OCI 远端读取的资源上限。

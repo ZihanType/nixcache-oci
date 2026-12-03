@@ -1,4 +1,5 @@
-use crate::error::CliError;
+use std::collections::HashSet;
+
 use chrono::{DateTime, Duration, Utc};
 use clap::Args;
 use nixcache_core::{
@@ -6,7 +7,8 @@ use nixcache_core::{
     SystemArch, TimeFilter,
 };
 use nixcache_utils::Env;
-use std::collections::HashSet;
+
+use crate::error::CliError;
 
 /// 未指定具体过滤条件时的默认回退策略
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

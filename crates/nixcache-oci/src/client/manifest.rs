@@ -1,3 +1,10 @@
+use std::str::from_utf8;
+
+use bytes::Bytes;
+use http::{HeaderMap, HeaderValue, StatusCode, header::IF_MATCH};
+use serde::{Deserialize, Deserializer};
+use tracing::info;
+
 use super::{OciClient, endpoint};
 use crate::{
     backend::ManifestCasSupport,
@@ -6,11 +13,6 @@ use crate::{
     manifest::{EMPTY_CONFIG_DIGEST, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciArtifactManifest},
     transport::{OciTransport, parse_content_length},
 };
-use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, StatusCode, header::IF_MATCH};
-use serde::{Deserialize, Deserializer};
-use std::str::from_utf8;
-use tracing::info;
 
 /// Manifest 发布时使用的 CAS 前置条件。
 #[derive(Debug, Clone, PartialEq, Eq)]

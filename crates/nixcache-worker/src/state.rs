@@ -1,6 +1,3 @@
-use arc_swap::{ArcSwap, ArcSwapOption};
-use nixcache_core::{NarDigest, ShardDataPayload, ShardedArchCacheIndexData};
-use scc::HashMap as SccHashMap;
 use std::{
     collections::HashMap,
     sync::{
@@ -8,6 +5,10 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+
+use arc_swap::{ArcSwap, ArcSwapOption};
+use nixcache_core::{NarDigest, ShardDataPayload, ShardedArchCacheIndexData};
+use scc::HashMap as SccHashMap;
 use worker::js_sys::Date;
 
 pub const L1_MEM_TTL_MS: f64 = 30_000.0;

@@ -1,7 +1,9 @@
-use crate::list::{CacheListSummaryReport, ListItemDto, format_bytes};
-use nixcache_oci::PackageDeletionSummary;
 use std::env;
+
+use nixcache_oci::PackageDeletionSummary;
 use tokio::fs;
+
+use crate::list::{CacheListSummaryReport, ListItemDto, format_bytes};
 
 #[derive(Debug, Clone, Copy)]
 pub struct BlobDeletionReport {
@@ -361,15 +363,17 @@ pub async fn write_list_step_summary_to(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use tempfile::NamedTempFile;
+    use tokio::fs;
+
     use super::{
         write_list_step_summary_to, write_promote_step_summary_to, write_purge_step_summary_to,
         write_session_capture_summary_to, write_session_init_summary_to,
         write_worker_step_summary_to,
     };
     use crate::list::{ArchStat, CacheListSummaryReport, ListItemDto};
-    use std::collections::HashMap;
-    use tempfile::NamedTempFile;
-    use tokio::fs;
 
     #[tokio::test]
     async fn test_summaries_generation() {

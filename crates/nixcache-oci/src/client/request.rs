@@ -1,14 +1,16 @@
 //! Authenticated request primitives shared by all domain clients.
 
+use std::sync::Arc;
+
+use bytes::Bytes;
+use http::{HeaderMap, HeaderValue, StatusCode};
+
 use super::OciClient;
 use crate::{
     auth::{BearerChallenge, parse_www_authenticate},
     error::OciError,
     transport::{OciTransport, UploadChunkResponse},
 };
-use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, StatusCode};
-use std::sync::Arc;
 
 impl<T: OciTransport + Clone> OciClient<T> {
     pub async fn get_token(&self, challenge: &BearerChallenge) -> Result<Arc<str>, OciError> {

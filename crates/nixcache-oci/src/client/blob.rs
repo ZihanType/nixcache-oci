@@ -1,3 +1,5 @@
+use bytes::Bytes;
+
 use super::{OciClient, endpoint};
 use crate::{
     error::OciError,
@@ -5,7 +7,6 @@ use crate::{
     manifest::OciDescriptor,
     transport::{OciBlobStream, OciTransport, VerifiedBlobStream, parse_content_length},
 };
-use bytes::Bytes;
 
 /// Blob 读取和上传领域客户端。
 pub struct BlobClient<'a, T: OciTransport> {

@@ -1,6 +1,7 @@
-use crate::{cli::GcArgs, error::BuilderError, purge::run_purge};
 use nixcache_oci::RegistryCredentials;
 use tracing::info;
+
+use crate::{cli::GcArgs, error::BuilderError, purge::run_purge};
 
 /// 阶段 3: 跨平台垃圾回收阶段 (统一复用 purge 执行引擎)
 pub async fn run_gc(
@@ -24,10 +25,11 @@ pub async fn run_gc(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use nixcache_core::{
         IndexEntry, NarDigest, NarInfoMeta, StoreHash, SystemArch, evaluate_multi_arch_gc,
     };
-    use std::collections::HashMap;
 
     #[test]
     fn test_gc_multi_arch_aggregation() {

@@ -1,7 +1,8 @@
-use crate::args::{auth::AuthTokenArgs, oci::OciTargetArgs, selector::CacheSelectorArgs};
 use clap::Args;
 use nixcache_core::{CacheSelector, StoreHash};
 use nixcache_utils::Env;
+
+use crate::args::{auth::AuthTokenArgs, oci::OciTargetArgs, selector::CacheSelectorArgs};
 
 /// 构建缓存主动清理与失效参数组
 #[derive(Args, Debug, Clone, Default)]
@@ -75,8 +76,9 @@ impl PurgeArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use nixcache_core::{CascadeMode, SelectionScope, SizeFilter, SystemArch};
+
+    use super::*;
 
     #[test]
     fn test_purge_args_resolution_and_parsing() {

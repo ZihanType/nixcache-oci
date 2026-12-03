@@ -6,6 +6,8 @@ mod manifest;
 mod request;
 mod upload;
 
+use std::{convert::TryFrom, sync::Arc};
+
 pub use blob::BlobClient;
 pub use deletion::{
     BlobDeletionOutcome, BlobDeletionTarget, DeletionBatchResult, DeletionClient, DeletionFailure,
@@ -14,6 +16,7 @@ pub use deletion::{
 };
 pub use index::IndexClient;
 pub use manifest::{FetchedOciArtifact, ManifestCasCondition, ManifestClient, TagList};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     auth::RegistryCredentials,
@@ -26,8 +29,6 @@ use crate::{
     token::TokenManager,
     transport::OciTransport,
 };
-use std::{convert::TryFrom, sync::Arc};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Shared OCI registry context. Domain operations are exposed through the borrowed clients.
 #[derive(Clone)]

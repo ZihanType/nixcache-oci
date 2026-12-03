@@ -1,15 +1,3 @@
-use crate::error::ProxyIndexError;
-use arc_swap::ArcSwap;
-use nixcache_core::{
-    IndexEntry, NarDigest, ShardDataPayload, ShardDescriptor, ShardedArchCacheIndexData, StoreHash,
-    SystemArch, build_nar_lookup_map, calculate_shard_id, diff_shard_descriptors,
-    extract_nar_basename, extract_store_hash,
-};
-use nixcache_oci::{
-    CacheLayerMediaType, DEFAULT_ZSTD_COMPRESSION_LEVEL, IndexCodec, OciClient, RegistryCredentials,
-};
-use nixcache_oci_backend::{ReqwestTransport, create_tokio_reqwest_client};
-use scc::HashMap as SccHashMap;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -19,11 +7,24 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+use arc_swap::ArcSwap;
+use nixcache_core::{
+    IndexEntry, NarDigest, ShardDataPayload, ShardDescriptor, ShardedArchCacheIndexData, StoreHash,
+    SystemArch, build_nar_lookup_map, calculate_shard_id, diff_shard_descriptors,
+    extract_nar_basename, extract_store_hash,
+};
+#[cfg(test)]
+use nixcache_oci::ContentDigest;
+use nixcache_oci::{
+    CacheLayerMediaType, DEFAULT_ZSTD_COMPRESSION_LEVEL, IndexCodec, OciClient, RegistryCredentials,
+};
+use nixcache_oci_backend::{ReqwestTransport, create_tokio_reqwest_client};
+use scc::HashMap as SccHashMap;
 use tokio::fs;
 use tracing::{error, info};
 
-#[cfg(test)]
-use nixcache_oci::ContentDigest;
+use crate::error::ProxyIndexError;
 
 pub fn detect_current_system() -> SystemArch {
     SystemArch::detect_current()
@@ -584,12 +585,14 @@ impl CacheIndex {
 
 #[cfg(test)]
 mod tests {
-    use super::{CacheIndex, CascadingProxyConfig, DEFAULT_ZSTD_COMPRESSION_LEVEL, IndexCodec};
+    use std::{collections::HashMap, time::Duration};
+
     use nixcache_core::{
         IndexEntry, NarDigest, NarInfoMeta, ShardDataPayload, ShardedArchCacheIndexData, StoreHash,
         SystemArch, calculate_shard_id,
     };
-    use std::{collections::HashMap, time::Duration};
+
+    use super::{CacheIndex, CascadingProxyConfig, DEFAULT_ZSTD_COMPRESSION_LEVEL, IndexCodec};
 
     #[tokio::test]
     async fn test_cascading_lookup_tiers() {
@@ -725,7 +728,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let config = CascadingProxyConfig {
             repo: "test/repo".to_string(),
-            registry: "127.0.0.1:9".to_string(), // Unreachable port to force fallback to local backup
+            registry: "127.0.0.1:9".to_string(), /* Unreachable port to force fallback to local backup */
             baseline_tag: "cache-index".to_string(),
             upstream_caches: vec![],
             baseline_ttl: Duration::from_secs(60),

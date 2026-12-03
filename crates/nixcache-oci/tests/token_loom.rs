@@ -5,6 +5,14 @@
 
 #![cfg(loom)]
 
+use std::{
+    future::Future,
+    pin::pin,
+    ptr,
+    sync::Arc,
+    task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+};
+
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use loom::{model::Builder, sync::atomic::Ordering, thread};
@@ -12,13 +20,6 @@ use nixcache_oci::{
     BearerChallenge, GenericOciDriver, MockResponse, MockRouterTransport, RegistryEndpoint,
     TokenManager,
     token::sync::{LoomTestAcquire, LoomTestRegistry},
-};
-use std::{
-    future::Future,
-    pin::pin,
-    ptr,
-    sync::Arc,
-    task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
 
 fn challenge(scope: &str) -> BearerChallenge {

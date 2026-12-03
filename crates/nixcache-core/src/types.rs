@@ -1,18 +1,20 @@
+use std::{
+    borrow::Borrow, collections::HashMap, convert::Infallible, env, fmt, marker::PhantomData,
+    ops::Deref, str::FromStr,
+};
+
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{Error as DeError, MapAccess, Visitor, value::MapAccessDeserializer},
+};
+use strum::{EnumIter, IntoEnumIterator, VariantArray};
+
 use crate::{
     error::{CoreError, TypeError},
     sharding::{
         calculate_shard_id, compute_merkle_root, compute_shard_merkle_hash, shard_id_to_prefix,
     },
 };
-use serde::{
-    Deserialize, Deserializer, Serialize, Serializer,
-    de::{Error as DeError, MapAccess, Visitor, value::MapAccessDeserializer},
-};
-use std::{
-    borrow::Borrow, collections::HashMap, convert::Infallible, env, fmt, marker::PhantomData,
-    ops::Deref, str::FromStr,
-};
-use strum::{EnumIter, IntoEnumIterator, VariantArray};
 
 pub const SCHEMA_VERSION_V8: u32 = 8;
 pub const CACHE_INDEX_VERSION: u32 = SCHEMA_VERSION_V8;

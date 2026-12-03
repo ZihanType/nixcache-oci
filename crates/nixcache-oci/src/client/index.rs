@@ -1,5 +1,12 @@
 mod update;
 
+use bytes::Bytes;
+use http::{HeaderValue, StatusCode};
+use nixcache_core::{
+    NUM_SHARDS, ShardDataPayload, ShardDescriptor, ShardedArchCacheIndexData, SystemArch,
+};
+use tracing::info;
+
 use super::{ManifestCasCondition, OciClient, endpoint};
 use crate::{
     backend::ManifestCasSupport,
@@ -12,12 +19,6 @@ use crate::{
     },
     transport::OciTransport,
 };
-use bytes::Bytes;
-use http::{HeaderValue, StatusCode};
-use nixcache_core::{
-    NUM_SHARDS, ShardDataPayload, ShardDescriptor, ShardedArchCacheIndexData, SystemArch,
-};
-use tracing::info;
 
 /// Image Index 和分片索引领域客户端。
 pub struct IndexClient<'a, T: OciTransport> {

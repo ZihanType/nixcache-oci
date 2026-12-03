@@ -1,3 +1,7 @@
+use futures_util::StreamExt;
+use http::StatusCode;
+use tracing::warn;
+
 use super::{
     BlobDeletionOutcome, BlobDeletionTarget, DeletionBatchResult, DeletionClient, DeletionFailure,
     DeletionFailureKind, DeletionObjectType, DeletionSummary, ManifestDeletionOutcome,
@@ -10,9 +14,6 @@ use crate::{
     integrity::verify_buffered_body,
     transport::{OciTransport, parse_content_length},
 };
-use futures_util::StreamExt;
-use http::StatusCode;
-use tracing::warn;
 
 impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
     pub(super) async fn delete_tag_strict(&self, tag: &str) -> Result<(), OciError> {

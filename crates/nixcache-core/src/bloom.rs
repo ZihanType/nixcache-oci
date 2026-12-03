@@ -362,16 +362,18 @@ fn allocate_zeroed_words(word_len: usize) -> Result<Vec<u64>, BloomError> {
 }
 
 impl FastBlockedBloomFilter {
+    pub const BLOCK_BITS: usize = 512;
+    pub const DEFAULT_BITS_PER_ENTRY: f64 = 10.0;
     /// 默认假阳性率 p = 0.01 (1%)，单条目占用 10 bits，num_hashes = 7
     pub const DEFAULT_FALSE_POSITIVE_RATE: f64 = 0.01;
-    pub const DEFAULT_BITS_PER_ENTRY: f64 = 10.0;
     pub const DEFAULT_NUM_HASHES: u8 = 7;
-    pub const MIN_FALSE_POSITIVE_RATE: f64 = 0.00001;
-    pub const MAX_FALSE_POSITIVE_RATE: f64 = 0.5;
     pub const MAX_BLOCKS: u32 = 1_048_576;
+    pub const MAX_FALSE_POSITIVE_RATE: f64 = 0.5;
     pub const MAX_HASHES: u8 = 30;
-    pub const BLOCK_BITS: usize = 512;
-    pub const WORDS_PER_BLOCK: usize = 8; // 512 / 64 = 8
+    pub const MIN_FALSE_POSITIVE_RATE: f64 = 0.00001;
+    pub const WORDS_PER_BLOCK: usize = 8;
+
+    // 512 / 64 = 8
 
     /// 计算 h1 对应的块偏移量（以 u64 精度取模，跨平台确定性核心）
     ///
@@ -661,11 +663,11 @@ impl FastBlockedBloomFilter {
 
 #[cfg(test)]
 mod tests {
-    use super::{FastBlockedBloomFilter, murmur3_x64_128};
-    use crate::error::BloomError;
-
     #[cfg(target_arch = "wasm32")]
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    use super::{FastBlockedBloomFilter, murmur3_x64_128};
+    use crate::error::BloomError;
 
     /// 黄金向量测试 — 验证 CI Worker 真实故障哈希的确定性块定位
     ///

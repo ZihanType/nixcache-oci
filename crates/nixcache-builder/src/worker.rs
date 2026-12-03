@@ -1,14 +1,3 @@
-use crate::{
-    env_injector::NixEnvInjector,
-    error::{BuilderError, ProxyDaemonError},
-    nix::{self, BuildConfig, driver::get_own_public_key},
-    session::init::find_proxy_binary,
-    summary::write_worker_step_summary,
-};
-use chrono::Utc;
-use nixcache_core::{BuildReceipt, BuildStats, IndexEntry, OriginMetadata, StoreHash, SystemArch};
-use nixcache_oci::{OciClient, OciTransport, RegistryCredentials};
-use nixcache_oci_backend::create_tokio_reqwest_client;
 use std::{
     collections::{HashMap, HashSet},
     env,
@@ -16,8 +5,21 @@ use std::{
     process::Stdio,
     time::Duration,
 };
+
+use chrono::Utc;
+use nixcache_core::{BuildReceipt, BuildStats, IndexEntry, OriginMetadata, StoreHash, SystemArch};
+use nixcache_oci::{OciClient, OciTransport, RegistryCredentials};
+use nixcache_oci_backend::create_tokio_reqwest_client;
 use tokio::{fs, process::Child, time::sleep};
 use tracing::{error, info, warn};
+
+use crate::{
+    env_injector::NixEnvInjector,
+    error::{BuilderError, ProxyDaemonError},
+    nix::{self, BuildConfig, driver::get_own_public_key},
+    session::init::find_proxy_binary,
+    summary::write_worker_step_summary,
+};
 
 pub struct ProxyGuard {
     child: Option<Child>,
@@ -391,11 +393,12 @@ pub async fn run_build_worker(opts: &BuildWorkerOptions<'_>) -> Result<(), Build
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use nixcache_core::{
         IndexEntry, ShardDataPayload, ShardedArchCacheIndexData, StoreHash, SystemArch,
     };
     use nixcache_oci::MockRouterTransport;
+
+    use super::*;
 
     #[tokio::test]
     async fn test_fetch_remote_arch_hashes_empty() {

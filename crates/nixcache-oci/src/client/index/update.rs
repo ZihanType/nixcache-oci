@@ -1,12 +1,14 @@
+use std::time::Duration;
+
+use nixcache_core::{ShardedArchCacheIndexData, SystemArch};
+use nixcache_utils::get_process_id;
+use tracing::warn;
+
 use super::IndexClient;
 use crate::{
     backend::ManifestCasSupport, client::ManifestCasCondition, error::OciError,
     manifest::OciImageIndex, transport::OciTransport,
 };
-use nixcache_core::{ShardedArchCacheIndexData, SystemArch};
-use nixcache_utils::get_process_id;
-use std::time::Duration;
-use tracing::warn;
 
 impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
     pub async fn update_cas<F>(

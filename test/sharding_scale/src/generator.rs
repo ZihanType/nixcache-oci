@@ -1,7 +1,8 @@
+use std::{collections::HashMap, str};
+
 use nixcache_core::{
     IndexEntry, NIX_BASE32_ALPHABET, NarDigest, NarInfoMeta, OriginMetadata, StoreHash, SystemArch,
 };
-use std::{collections::HashMap, str};
 
 /// 高性能轻量级伪随机数生成器 (XorShift64，零外部依赖，极高吞吐)
 #[derive(Clone, Debug)]

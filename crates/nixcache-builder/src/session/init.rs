@@ -1,10 +1,3 @@
-use crate::{
-    env_injector::NixEnvInjector,
-    error::{BuilderError, ProxyDaemonError},
-    nix::driver::get_own_public_key,
-    summary::write_session_init_summary,
-};
-use nixcache_utils::env::Env;
 use std::{
     collections::HashSet,
     env, fs as std_fs,
@@ -12,6 +5,8 @@ use std::{
     process::Stdio,
     time::Duration,
 };
+
+use nixcache_utils::env::Env;
 use tokio::{
     fs,
     io::{AsyncWriteExt, BufWriter},
@@ -20,6 +15,13 @@ use tokio::{
     time::{Instant, sleep},
 };
 use tracing::info;
+
+use crate::{
+    env_injector::NixEnvInjector,
+    error::{BuilderError, ProxyDaemonError},
+    nix::driver::get_own_public_key,
+    summary::write_session_init_summary,
+};
 
 /// 零磁盘扫描快照加载器
 pub struct StoreSnapshotLoader;
@@ -257,8 +259,9 @@ pub async fn run_session_init(opts: &SessionInitOptions<'_>) -> Result<(), Build
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use tempfile::tempdir;
+
+    use super::*;
 
     #[tokio::test]
     async fn test_record_store_snapshot_from_dir() {

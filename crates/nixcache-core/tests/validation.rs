@@ -1,9 +1,10 @@
+use std::collections::HashMap;
+
 use nixcache_core::{
     CoreError, IndexEntry, NarDigest, NarInfo, NarInfoMeta, ShardDataPayload, ShardDescriptor,
     ShardedArchCacheIndexData, StoreHash, SystemArch,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
 
 const NIX_HASH: &str = "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0";
 const OCI_HEX: &str = "0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0";

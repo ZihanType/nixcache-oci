@@ -1,4 +1,5 @@
 use std::{env, io};
+
 use tokio::{fs::OpenOptions, io::AsyncWriteExt, process::Command};
 use tracing::info;
 
@@ -66,9 +67,10 @@ impl NixEnvInjector {
 
 #[cfg(test)]
 mod tests {
-    use super::NixEnvInjector;
     use tempfile::tempdir;
     use tokio::fs;
+
+    use super::NixEnvInjector;
 
     #[test]
     fn test_generate_nix_config() {

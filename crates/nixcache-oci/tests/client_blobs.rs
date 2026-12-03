@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http::{HeaderMap, HeaderValue, StatusCode};
@@ -6,7 +8,6 @@ use nixcache_oci::{
     MockPatchRequest, MockResponse, MockRouterTransport, OciClient, OciError, OciReadLimits,
     StreamHashStatus, TransportError, UploadConfig, parse_range_header,
 };
-use std::time::Duration;
 
 #[test]
 fn parse_range_header_accepts_registry_formats() {

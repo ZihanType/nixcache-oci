@@ -1,3 +1,5 @@
+use std::{path::Path, process};
+
 use clap::Parser;
 use mimalloc::MiMalloc;
 use nixcache_builder::{
@@ -17,7 +19,6 @@ use nixcache_builder::{
 use nixcache_cli::{
     CachePolicyArgs, DEFAULT_NIXCACHE_REPO, DEFAULT_SERVER_LISTEN, DEFAULT_SERVER_PORT,
 };
-use std::{path::Path, process};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;

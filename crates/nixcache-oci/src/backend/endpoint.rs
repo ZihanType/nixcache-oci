@@ -1,9 +1,10 @@
-use http::Uri;
 use std::{
     fmt,
     net::{IpAddr, Ipv6Addr},
     str::FromStr,
 };
+
+use http::Uri;
 use thiserror::Error;
 
 /// Registry endpoint 使用的传输协议。

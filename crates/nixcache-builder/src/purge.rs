@@ -1,11 +1,5 @@
-use crate::{
-    error::BuilderError,
-    nix::resolve_flake_output_hashes,
-    summary::{
-        BlobDeletionReport, write_package_deletion_summary, write_purge_step_summary,
-        write_purge_step_summary_with_report,
-    },
-};
+use std::collections::{HashMap, HashSet};
+
 use chrono::Utc;
 use futures_util::future::try_join_all;
 use nixcache_cli::PurgeArgs;
@@ -20,8 +14,16 @@ use nixcache_oci::{
     RegistryCredentials, build_image_index,
 };
 use nixcache_oci_backend::create_tokio_reqwest_client;
-use std::collections::{HashMap, HashSet};
 use tracing::info;
+
+use crate::{
+    error::BuilderError,
+    nix::resolve_flake_output_hashes,
+    summary::{
+        BlobDeletionReport, write_package_deletion_summary, write_purge_step_summary,
+        write_purge_step_summary_with_report,
+    },
+};
 
 /// 执行缓存主动清理与失效工作流 (Schema v8 分层 Merkle 索引)
 pub async fn run_purge(
@@ -454,9 +456,10 @@ pub async fn run_purge(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use nixcache_cli::CacheSelectorArgs;
     use nixcache_core::{IndexEntry, NarDigest, NarInfoMeta, StoreHash, SystemArch};
+
+    use super::*;
 
     #[test]
     fn test_purge_filter_integration_with_builder() {

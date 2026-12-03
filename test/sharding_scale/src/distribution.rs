@@ -1,9 +1,10 @@
+use std::collections::HashMap;
+
 use nixcache_core::{
     IndexEntry, NUM_SHARDS, StoreHash, calculate_shard_id, partition_entries_by_shard,
     partition_hashes_by_shard, shard_id_to_prefix,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 /// 分片离散均匀度与统计学特征检验报告
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -160,9 +161,10 @@ pub fn verify_entry_sharding_invariance(
 
 #[cfg(test)]
 mod tests {
+    use nixcache_core::SystemArch;
+
     use super::*;
     use crate::generator::{generate_index_entries, generate_store_hashes};
-    use nixcache_core::SystemArch;
 
     #[test]
     fn test_distribution_at_10k_and_100k() {

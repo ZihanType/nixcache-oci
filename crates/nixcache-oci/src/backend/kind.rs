@@ -1,6 +1,8 @@
-use super::endpoint::RegistryEndpoint;
-use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
+
+use serde::{Deserialize, Serialize};
+
+use super::endpoint::RegistryEndpoint;
 
 /// 强类型 OCI 注册表后端种类
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]

@@ -1,11 +1,13 @@
-use crate::nix::{BuildMode, CaptureMode};
+use std::path::PathBuf;
+
 use clap::{Parser, Subcommand};
 use nixcache_cli::{
     AuthTokenArgs, CachePolicyArgs, CacheSelectorArgs, ListArgs, OciTargetArgs, PurgeArgs,
     ServerBindArgs, SessionContextArgs, SigningKeyArgs,
 };
 use nixcache_utils::Env;
-use std::path::PathBuf;
+
+use crate::nix::{BuildMode, CaptureMode};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -525,8 +527,9 @@ impl GcArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use clap::CommandFactory;
+
+    use super::*;
 
     #[test]
     fn test_cli_clap_debug_assert() {

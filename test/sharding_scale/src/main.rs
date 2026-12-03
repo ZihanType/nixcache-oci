@@ -1,7 +1,8 @@
+use std::process::ExitCode;
+
 use clap::Parser;
 use nixcache_core::SystemArch;
 use sharding_scale_sim::{FullScaleReport, run_full_scale_simulation};
-use std::process::ExitCode;
 use tracing_subscriber::{EnvFilter, fmt};
 
 #[derive(Parser, Debug)]

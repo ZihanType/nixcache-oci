@@ -4,19 +4,21 @@ pub mod sync;
 #[cfg(not(loom))]
 mod sync;
 
+use std::{sync::Arc, time::Duration};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use chrono::{DateTime, Utc};
+use http::{HeaderMap, HeaderValue};
+use serde::Deserialize;
+use sync::{ChallengeKey, FlightOutcome, FlightRegistry, Leader, Waiter};
+use web_time::Instant;
+
 use crate::{
     auth::{BearerChallenge, RegistryCredentials},
     backend::{RegistryEndpoint, driver::OciDriver},
     error::{OciError, TokenError},
     transport::OciTransport,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{DateTime, Utc};
-use http::{HeaderMap, HeaderValue};
-use serde::Deserialize;
-use std::{sync::Arc, time::Duration};
-use sync::{ChallengeKey, FlightOutcome, FlightRegistry, Leader, Waiter};
-use web_time::Instant;
 
 const MAX_TOKEN_RESPONSE_BYTES: u64 = 1024 * 1024;
 
@@ -291,20 +293,24 @@ impl TokenManager {
 
 #[cfg(test)]
 mod tests {
-    use super::TokenManager;
-    use crate::{
-        auth::BearerChallenge,
-        backend::RegistryEndpoint,
-        backend::driver::{GhcrDriver, detect_driver},
-        mock::{MockResponse, MockRouterTransport, MockTokenGate},
-    };
-    use bytes::Bytes;
-    use http::{HeaderMap, StatusCode};
     use std::{
         sync::{Arc, Mutex, atomic::Ordering},
         time::Duration,
     };
+
+    use bytes::Bytes;
+    use http::{HeaderMap, StatusCode};
     use web_time::Instant;
+
+    use super::TokenManager;
+    use crate::{
+        auth::BearerChallenge,
+        backend::{
+            RegistryEndpoint,
+            driver::{GhcrDriver, detect_driver},
+        },
+        mock::{MockResponse, MockRouterTransport, MockTokenGate},
+    };
 
     #[derive(Clone)]
     struct FakeClock {

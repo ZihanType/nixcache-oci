@@ -1,11 +1,13 @@
+use std::path::Path;
+
+use serde::Deserialize;
+use tokio::{fs, process::Command};
+use tracing::info;
+
 use crate::{
     error::{BuilderError, NixExecError},
     nix::driver::{BuildConfig, BuildMode, BuildTarget, NixCli},
 };
-use serde::Deserialize;
-use std::path::Path;
-use tokio::{fs, process::Command};
-use tracing::info;
 
 #[derive(Deserialize, Debug, Default)]
 struct DiscoveredFlakeOutputs {

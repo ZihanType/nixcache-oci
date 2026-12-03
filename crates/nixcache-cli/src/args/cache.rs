@@ -1,6 +1,7 @@
+use std::path::PathBuf;
+
 use clap::Args;
 use nixcache_utils::Env;
-use std::path::PathBuf;
 
 pub const DEFAULT_UPSTREAM_CACHE: &str = "https://cache.nixos.org";
 pub const DEFAULT_BASELINE_TTL: u64 = 300;
@@ -100,11 +101,12 @@ impl CachePolicyArgs {
 
 #[cfg(test)]
 mod tests {
+    use std::{env, path::PathBuf};
+
     use super::{
         CachePolicyArgs, DEFAULT_BASELINE_TAG, DEFAULT_BASELINE_TTL, DEFAULT_SNAPSHOT_PATH,
         DEFAULT_UPSTREAM_CACHE,
     };
-    use std::{env, path::PathBuf};
 
     #[test]
     fn test_cache_policy_defaults_and_env() {

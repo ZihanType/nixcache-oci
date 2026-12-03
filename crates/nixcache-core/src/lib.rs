@@ -39,6 +39,11 @@ pub use types::{
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, HashSet};
+
+    use chrono::{DateTime, Duration, Utc};
+    use sha2::{Digest, Sha256};
+
     use super::{
         BloomError, BloomFilter, BuildReceipt, BuildStats, CACHE_INDEX_VERSION, CacheQueryResult,
         CacheSelector, CascadeMode, CoreError, FastBlockedBloomFilter, FilterPredicates,
@@ -52,9 +57,6 @@ mod tests {
         extract_nar_basename, extract_store_hash, extract_store_hash_str, matches_pattern,
         nix_base32_char, nix_base32_val, partition_entries_by_shard, shard_id_to_prefix,
     };
-    use chrono::{DateTime, Duration, Utc};
-    use sha2::{Digest, Sha256};
-    use std::collections::{HashMap, HashSet};
 
     fn test_digest(label: &str) -> NarDigest {
         let digest = Sha256::digest(label.as_bytes());

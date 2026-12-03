@@ -1,5 +1,6 @@
-use crate::types::{IndexEntry, NarDigest, StoreHash};
 use std::{collections::HashMap, path::Path};
+
+use crate::types::{IndexEntry, NarDigest, StoreHash};
 
 /// 从 store 路径字符串中提取 32 字符 Nix 散列值 (强类型)
 pub fn extract_store_hash(store_path: &str) -> Option<StoreHash> {

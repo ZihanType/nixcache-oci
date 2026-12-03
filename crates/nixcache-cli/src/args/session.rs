@@ -58,8 +58,9 @@ impl SessionContextArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::SessionContextArgs;
     use std::env;
+
+    use super::SessionContextArgs;
 
     struct EnvGuard {
         saved: Vec<(&'static str, Option<String>)>,

@@ -1,6 +1,7 @@
+use std::{io, net::AddrParseError};
+
 use nixcache_core::TypeError;
 use nixcache_oci::OciError;
-use std::{io, net::AddrParseError};
 use thiserror::Error;
 
 #[derive(Error, Debug)]

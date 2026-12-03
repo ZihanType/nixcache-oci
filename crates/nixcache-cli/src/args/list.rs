@@ -1,8 +1,9 @@
-use crate::args::{auth::AuthTokenArgs, oci::OciTargetArgs, selector::CacheSelectorArgs};
 use clap::{Args, ValueEnum};
 use nixcache_core::{SortBy, SortOrder};
 use nixcache_utils::Env;
 use serde::{Deserialize, Serialize};
+
+use crate::args::{auth::AuthTokenArgs, oci::OciTargetArgs, selector::CacheSelectorArgs};
 
 /// 输出格式枚举
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]

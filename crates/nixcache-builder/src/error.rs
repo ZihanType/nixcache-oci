@@ -1,7 +1,8 @@
+use std::{io, num::ParseIntError, process::ExitStatus};
+
 use nixcache_cli::CliError;
 use nixcache_core::{CoreError, TypeError};
 use nixcache_oci::OciError;
-use std::{io, num::ParseIntError, process::ExitStatus};
 use thiserror::Error;
 
 #[derive(Error, Debug)]

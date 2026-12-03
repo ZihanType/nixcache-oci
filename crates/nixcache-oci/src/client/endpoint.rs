@@ -1,11 +1,11 @@
 //! Registry endpoint construction shared by all domain clients.
 
+use http::{HeaderMap, header::LOCATION};
+
 use crate::{
     backend::RegistryEndpoint,
     error::{OciError, TransportError},
 };
-use http::HeaderMap;
-use http::header::LOCATION;
 
 pub(super) fn manifest_url(endpoint: &RegistryEndpoint, repo: &str, reference: &str) -> String {
     endpoint.api_url(&format!("/v2/{repo}/nix-cache/manifests/{reference}"))

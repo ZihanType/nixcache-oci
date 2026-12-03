@@ -1,12 +1,14 @@
-use crate::{error::BuilderError, nix::driver::NixCli};
-use nixcache_core::matches_pattern;
 use std::{
     collections::HashSet,
     io::{self, ErrorKind},
     path::Path,
 };
+
+use nixcache_core::matches_pattern;
 use tokio::fs;
 use tracing::warn;
+
+use crate::{error::BuilderError, nix::driver::NixCli};
 
 /// 确定性顶层目标根节点解析器
 pub struct TargetResolver;
@@ -151,8 +153,9 @@ impl TargetResolver {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use tempfile::tempdir;
+
+    use super::*;
 
     #[tokio::test]
     #[cfg(unix)]

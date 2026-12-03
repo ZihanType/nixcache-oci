@@ -1,12 +1,12 @@
-use crate::error::CompressionError;
-use bytes::Bytes;
 use std::io::Read;
-
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Write;
 
+use bytes::Bytes;
 #[cfg(target_arch = "wasm32")]
 use ruzstd::decoding::StreamingDecoder;
+
+use crate::error::CompressionError;
 
 /// Zstd 压缩默认等级
 pub const DEFAULT_ZSTD_COMPRESSION_LEVEL: i32 = 3;
@@ -193,8 +193,9 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn test_dual_engine_libzstd_and_ruzstd_compatibility() {
-        use ruzstd::decoding::StreamingDecoder;
         use std::io::Read;
+
+        use ruzstd::decoding::StreamingDecoder;
 
         let sample_payload =
             b"Testing cross-platform compatibility between native libzstd and Wasm ruzstd with 8MB window log.";

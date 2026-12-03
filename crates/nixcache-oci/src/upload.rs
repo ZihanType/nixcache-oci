@@ -1,5 +1,6 @@
-use bytes::Bytes;
 use std::path::PathBuf;
+
+use bytes::Bytes;
 
 /// 确定性 Blob 上传载荷
 #[derive(Debug, Clone)]

@@ -3,15 +3,16 @@ mod state;
 mod store;
 mod transport;
 
-use crate::{
-    store::{CacheStore, DEFAULT_KV_BINDING, WorkerOciClient, WorkerProxyConfig},
-    transport::WorkerFetchTransport,
-};
 pub use error::WorkerStoreError;
 use futures_util::TryStreamExt;
 use nixcache_core::SystemArch;
 use nixcache_oci::{OciReadLimits, RegistryCredentials};
 use worker::{Env, Fetch, Headers, Request, Response, Result, Router, event};
+
+use crate::{
+    store::{CacheStore, DEFAULT_KV_BINDING, WorkerOciClient, WorkerProxyConfig},
+    transport::WorkerFetchTransport,
+};
 
 pub fn parse_upstream_list(upstream_str: &str) -> Vec<String> {
     upstream_str

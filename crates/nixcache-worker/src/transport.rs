@@ -1,3 +1,5 @@
+use std::{fmt::Display, io::Error as IoError, time::Duration};
+
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream::LocalBoxStream};
 use http::{
@@ -5,12 +7,10 @@ use http::{
     header::{HeaderName, HeaderValue},
 };
 use nixcache_oci::{
-    OciTransport, TransportError, UploadChunkResponse, check_content_length, parse_range_header,
+    OciTransport, TransportError, UploadChunkResponse, check_content_length, collect_limited,
+    parse_range_header,
 };
-use std::{fmt::Display, io::Error as IoError, time::Duration};
 use worker::{Delay, Fetch, Headers, Method, Request, RequestInit, wasm_bindgen::JsValue};
-
-use nixcache_oci::collect_limited;
 
 #[derive(Clone, Default)]
 pub struct WorkerFetchTransport;

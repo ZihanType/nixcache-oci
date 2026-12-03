@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use nixcache_core::{
@@ -9,7 +11,6 @@ use nixcache_oci::{
     MockResponse, MockRouterTransport, OciClient, OciError,
 };
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 
 fn digest(body: &str) -> String {
     digest_bytes(body.as_bytes())

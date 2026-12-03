@@ -1,9 +1,10 @@
 mod discovery;
 mod operations;
 
+use nixcache_core::NarDigest;
+
 use super::OciClient;
 use crate::{error::OciError, transport::OciTransport};
-use nixcache_core::NarDigest;
 
 /// 带有已知大小的 Blob 删除目标。大小来自发现阶段或本地索引，仅用于审计统计。
 #[derive(Debug, Clone, PartialEq, Eq)]

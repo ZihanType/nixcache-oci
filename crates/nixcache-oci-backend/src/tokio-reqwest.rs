@@ -1,3 +1,5 @@
+use std::{io::Error as IoError, time::Duration};
+
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::BoxStream};
 use http::{
@@ -9,7 +11,6 @@ use nixcache_oci::{
     TransportError, UploadChunkResponse, check_content_length, collect_limited, parse_range_header,
 };
 use reqwest::Client;
-use std::{io::Error as IoError, time::Duration};
 use tokio::time::sleep;
 
 fn map_reqwest_error(err: reqwest::Error) -> TransportError {
@@ -513,7 +514,8 @@ pub fn create_tokio_reqwest_client_from_kind(
 
 #[cfg(test)]
 mod tests {
-    use super::create_tokio_reqwest_client;
+    use std::time::Duration;
+
     use bytes::Bytes;
     use futures_util::stream::BoxStream;
     use nixcache_oci::{
@@ -521,11 +523,12 @@ mod tests {
         UploadConfig,
     };
     use serde_json::json;
-    use std::time::Duration;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{header, method, path, query_param},
     };
+
+    use super::create_tokio_reqwest_client;
 
     fn stream_for(data: Bytes) -> BoxStream<'static, Result<Bytes, TransportError>> {
         Box::pin(futures_util::stream::iter(vec![Ok(data)]))

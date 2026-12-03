@@ -1,9 +1,10 @@
-use nixcache_core::StoreHash;
-use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
 };
+
+use nixcache_core::StoreHash;
+use serde::{Deserialize, Serialize};
 
 /// 强类型单个 Nix Store Path 的元数据解析结构 (零动态 DOM 分配)
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]

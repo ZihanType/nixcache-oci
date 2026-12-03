@@ -1,3 +1,8 @@
+use std::{
+    collections::HashSet,
+    ops::{Deref, DerefMut},
+};
+
 use crate::{
     error::NarInfoParseError,
     lookup::extract_nar_basename,
@@ -6,8 +11,6 @@ use crate::{
         validate_nix_hash, validate_store_path,
     },
 };
-use std::collections::HashSet;
-use std::ops::{Deref, DerefMut};
 
 /// 强类型 NARInfo 描述结构体
 #[derive(Clone, Debug, PartialEq, Eq, Default)]

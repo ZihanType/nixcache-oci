@@ -1,18 +1,3 @@
-use crate::{
-    error::TransportError,
-    transport::{
-        OciTransport, UploadChunkResponse, check_content_length, collect_limited,
-        parse_range_header,
-    },
-};
-use bytes::Bytes;
-use crossbeam_queue::SegQueue;
-use http::{
-    HeaderMap, HeaderValue, StatusCode,
-    header::{CONTENT_LENGTH, CONTENT_RANGE, IF_MATCH, IF_NONE_MATCH, LOCATION, RANGE},
-};
-use scc::HashMap as SccHashMap;
-use sha2::{Digest, Sha256};
 use std::{
     sync::{
         Arc,
@@ -21,14 +6,28 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
+use crossbeam_queue::SegQueue;
+#[cfg(not(target_arch = "wasm32"))]
+use futures_util::stream::BoxStream;
+#[cfg(target_arch = "wasm32")]
+use futures_util::stream::LocalBoxStream;
+use http::{
+    HeaderMap, HeaderValue, StatusCode,
+    header::{CONTENT_LENGTH, CONTENT_RANGE, IF_MATCH, IF_NONE_MATCH, LOCATION, RANGE},
+};
+use scc::HashMap as SccHashMap;
+use sha2::{Digest, Sha256};
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::sync::Notify;
 
-#[cfg(not(target_arch = "wasm32"))]
-use futures_util::stream::BoxStream;
-
-#[cfg(target_arch = "wasm32")]
-use futures_util::stream::LocalBoxStream;
+use crate::{
+    error::TransportError,
+    transport::{
+        OciTransport, UploadChunkResponse, check_content_length, collect_limited,
+        parse_range_header,
+    },
+};
 
 fn mock_sha256(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -216,7 +215,6 @@ impl MockRouterTransport {
 impl OciTransport for MockRouterTransport {
     #[cfg(not(target_arch = "wasm32"))]
     type BodyStream = BoxStream<'static, Result<Bytes, TransportError>>;
-
     #[cfg(target_arch = "wasm32")]
     type BodyStream = LocalBoxStream<'static, Result<Bytes, TransportError>>;
 

@@ -1,10 +1,3 @@
-use nixcache_core::{
-    BuildReceipt, BuildStats, FastBlockedBloomFilter, IndexEntry, NUM_SHARDS, OriginMetadata,
-    ShardDataPayload, StoreHash, SystemArch, calculate_shard_id, compute_shard_merkle_hash,
-    partition_entries_by_shard,
-};
-use scc::HashMap as SccHashMap;
-use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     sync::{
@@ -13,6 +6,14 @@ use std::{
     },
     time::Instant,
 };
+
+use nixcache_core::{
+    BuildReceipt, BuildStats, FastBlockedBloomFilter, IndexEntry, NUM_SHARDS, OriginMetadata,
+    ShardDataPayload, StoreHash, SystemArch, calculate_shard_id, compute_shard_merkle_hash,
+    partition_entries_by_shard,
+};
+use scc::HashMap as SccHashMap;
+use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
 /// 高并发只读查询压测仿真报告

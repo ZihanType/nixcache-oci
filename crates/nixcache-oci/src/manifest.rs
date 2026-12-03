@@ -1,8 +1,10 @@
-use crate::{error::OciError, integrity::ContentDigest, limits::OciReadLimits};
+use std::collections::{HashMap, HashSet};
+
 use chrono::Utc;
 use nixcache_core::SystemArch;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+
+use crate::{error::OciError, integrity::ContentDigest, limits::OciReadLimits};
 
 pub const OCI_IMAGE_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 pub const OCI_IMAGE_INDEX_MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1+json";

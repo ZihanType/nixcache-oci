@@ -1,16 +1,3 @@
-use crate::{
-    error::{BuilderError, CompressionError, NarInfoParseError, NixExecError, SigningError},
-    nix::{
-        driver::{NixCli, parse_path_info_items_typed},
-        filter::NixPathInfoItem,
-    },
-};
-use async_compression::tokio::write::ZstdEncoder;
-use chrono::Utc;
-use futures_util::{StreamExt, TryStreamExt, stream};
-use nixcache_core::{IndexEntry, NarDigest, NarInfoMeta, OriginMetadata, StoreHash, SystemArch};
-use nixcache_oci::{OciClient, TransportError, UploadConfig};
-use nixcache_oci_backend::ReqwestTransport;
 use std::{
     collections::HashMap,
     io,
@@ -18,12 +5,27 @@ use std::{
     process::Stdio,
     time::{Duration, Instant},
 };
+
+use async_compression::tokio::write::ZstdEncoder;
+use chrono::Utc;
+use futures_util::{StreamExt, TryStreamExt, stream};
+use nixcache_core::{IndexEntry, NarDigest, NarInfoMeta, OriginMetadata, StoreHash, SystemArch};
+use nixcache_oci::{OciClient, TransportError, UploadConfig};
+use nixcache_oci_backend::ReqwestTransport;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::Command,
 };
 use tokio_util::io::ReaderStream;
 use tracing::{error, info, warn};
+
+use crate::{
+    error::{BuilderError, CompressionError, NarInfoParseError, NixExecError, SigningError},
+    nix::{
+        driver::{NixCli, parse_path_info_items_typed},
+        filter::NixPathInfoItem,
+    },
+};
 
 /// 导出管道环形缓冲区大小 (256KB)
 pub const DUPLEX_BUFFER_SIZE: usize = 256 * 1024;
@@ -448,17 +450,19 @@ impl ParallelExporter {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ExportedStorePath, ParallelExporter, copy_nar_stream, parse_path_info_items_typed,
-    };
-    use async_compression::tokio::{bufread::ZstdDecoder, write::ZstdEncoder};
-    use nixcache_core::{IndexEntry, NarDigest, StoreHash, SystemArch};
     use std::{
         io::{self},
         pin::Pin,
         task::{Context, Poll},
     };
+
+    use async_compression::tokio::{bufread::ZstdDecoder, write::ZstdEncoder};
+    use nixcache_core::{IndexEntry, NarDigest, StoreHash, SystemArch};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
+
+    use super::{
+        ExportedStorePath, ParallelExporter, copy_nar_stream, parse_path_info_items_typed,
+    };
 
     #[test]
     fn test_parse_path_info_json_array_and_object() {

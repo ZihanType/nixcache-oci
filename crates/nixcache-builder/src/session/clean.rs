@@ -1,7 +1,9 @@
-use crate::error::BuilderError;
 use std::path::Path;
+
 use tokio::fs;
 use tracing::info;
+
+use crate::error::BuilderError;
 
 /// Session Clean: 清理本地快照文件与临时会话资源
 pub async fn run_session_clean(snapshot_path: Option<&Path>) -> Result<(), BuilderError> {
@@ -16,9 +18,10 @@ pub async fn run_session_clean(snapshot_path: Option<&Path>) -> Result<(), Build
 
 #[cfg(test)]
 mod tests {
-    use super::run_session_clean;
     use tempfile::tempdir;
     use tokio::fs;
+
+    use super::run_session_clean;
 
     #[tokio::test]
     async fn test_session_clean_logic() {

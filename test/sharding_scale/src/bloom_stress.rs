@@ -1,6 +1,7 @@
+use std::time::Instant;
+
 use nixcache_core::{FastBlockedBloomFilter, StoreHash};
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
 
 /// 全局布隆过滤器大规模压测与假阳性率检验报告
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

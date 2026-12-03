@@ -1,8 +1,9 @@
-use crate::{error::OciError, manifest::CacheLayerMediaType};
 use bytes::Bytes;
 pub use nixcache_utils::DEFAULT_ZSTD_COMPRESSION_LEVEL;
 use nixcache_utils::ZstdCodec;
 use serde::{Serialize, de::DeserializeOwned};
+
+use crate::{error::OciError, manifest::CacheLayerMediaType};
 
 /// 强类型索引与清单编解码器 (Schema v8)
 pub struct IndexCodec;
@@ -52,10 +53,11 @@ impl IndexCodec {
 
 #[cfg(test)]
 mod tests {
-    use super::IndexCodec;
-    use crate::{error::OciError, manifest::CacheLayerMediaType};
     use nixcache_utils::CompressionError;
     use serde::{Deserialize, Serialize};
+
+    use super::IndexCodec;
+    use crate::{error::OciError, manifest::CacheLayerMediaType};
 
     #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
     struct SampleData {

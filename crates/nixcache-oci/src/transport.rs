@@ -1,11 +1,3 @@
-use crate::{
-    error::{OciError, TransportError},
-    integrity::{ContentDigest, verify_size, verify_stream_digest},
-};
-use bytes::Bytes;
-use futures_util::{Stream, StreamExt, ready};
-use http::{HeaderMap, HeaderValue, StatusCode};
-use sha2::{Digest, Sha256};
 use std::{
     fmt,
     pin::Pin,
@@ -15,6 +7,16 @@ use std::{
     },
     task::{Context, Poll},
     time::Duration,
+};
+
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt, ready};
+use http::{HeaderMap, HeaderValue, StatusCode};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    error::{OciError, TransportError},
+    integrity::{ContentDigest, verify_size, verify_stream_digest},
 };
 
 pub struct OciBlobStream<S> {
@@ -527,11 +529,12 @@ pub trait OciTransport: 'static {
 
 #[cfg(test)]
 mod tests {
-    use super::{VerifiedBlobStream, check_content_length, collect_limited, parse_content_length};
-    use crate::{ContentDigest, OciError, TransportError};
     use bytes::Bytes;
     use futures_util::{StreamExt, stream};
     use http::{HeaderMap, HeaderValue};
+
+    use super::{VerifiedBlobStream, check_content_length, collect_limited, parse_content_length};
+    use crate::{ContentDigest, OciError, TransportError};
 
     #[tokio::test]
     async fn collect_limited_rejects_chunked_body_before_append() {

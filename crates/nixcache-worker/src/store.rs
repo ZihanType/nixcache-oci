@@ -1,8 +1,5 @@
-use crate::{
-    error::WorkerStoreError,
-    state::{CachedBaselineEntry, CachedShardEntry, L1_MEM_TTL_MS, WorkerState},
-    transport::WorkerFetchTransport,
-};
+use std::{collections::HashMap, sync::Arc};
+
 use nixcache_core::{
     NarDigest, ShardDataPayload, ShardDescriptor, ShardedArchCacheIndexData, StoreHash, SystemArch,
     build_nar_lookup_map, calculate_shard_id, diff_shard_descriptors, extract_nar_basename,
@@ -10,8 +7,13 @@ use nixcache_core::{
 };
 use nixcache_oci::OciClient;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::Arc};
 use worker::{Env, js_sys::Date};
+
+use crate::{
+    error::WorkerStoreError,
+    state::{CachedBaselineEntry, CachedShardEntry, L1_MEM_TTL_MS, WorkerState},
+    transport::WorkerFetchTransport,
+};
 
 pub type WorkerOciClient = OciClient<WorkerFetchTransport>;
 
@@ -651,13 +653,15 @@ impl CacheStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{RemoteStatus, WorkerProxyConfig};
+    use std::collections::HashMap;
+
     use nixcache_core::{
         IndexEntry, NarDigest, NarInfoMeta, SCHEMA_VERSION_V8, ShardDataPayload,
         ShardedArchCacheIndexData, StoreHash, SystemArch, build_nar_lookup_map,
         diff_shard_descriptors,
     };
-    use std::collections::HashMap;
+
+    use super::{RemoteStatus, WorkerProxyConfig};
 
     #[test]
     fn test_build_nar_lookup_map() {

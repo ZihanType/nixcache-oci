@@ -1,13 +1,15 @@
+use std::{collections::HashSet, fmt, path::Path, str::FromStr};
+
+use clap::ValueEnum;
+use nixcache_core::StoreHash;
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
 use crate::{
     error::{BuilderError, NixExecError},
     nix::{driver::NixCli, filter::NixPathInfoItem},
     session::init::FastStoreScanner,
 };
-use clap::ValueEnum;
-use nixcache_core::StoreHash;
-use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fmt, path::Path, str::FromStr};
-use tracing::warn;
 
 #[derive(Serialize, Deserialize, ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CaptureMode {
@@ -181,8 +183,9 @@ impl ClosureEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::time::Instant;
+
+    use super::*;
 
     #[test]
     fn test_capture_mode_parsing_and_display() {

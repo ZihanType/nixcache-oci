@@ -134,11 +134,12 @@ impl<'a, K: AsRef<OsStr>> EnvKeys<'a, K> {
 
 #[cfg(test)]
 mod tests {
-    use super::Env;
     use std::{
         env,
         path::{Path, PathBuf},
     };
+
+    use super::Env;
 
     #[test]
     fn test_non_empty_str_and_path() {

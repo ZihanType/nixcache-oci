@@ -1,12 +1,3 @@
-use crate::{
-    env_injector::NixEnvInjector,
-    error::{BuilderError, NixExecError},
-    nix::filter::{NixArtifactFilter, NixArtifactFilterContext, NixPathInfoItem},
-};
-use clap::ValueEnum;
-use nixcache_core::StoreHash;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     env, fmt,
@@ -14,8 +5,19 @@ use std::{
     process::Stdio,
     str::FromStr,
 };
+
+use clap::ValueEnum;
+use nixcache_core::StoreHash;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::{fs, io::AsyncWriteExt, process::Command};
 use tracing::{error, info};
+
+use crate::{
+    env_injector::NixEnvInjector,
+    error::{BuilderError, NixExecError},
+    nix::filter::{NixArtifactFilter, NixArtifactFilterContext, NixPathInfoItem},
+};
 
 #[derive(Serialize, Deserialize, ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildMode {
@@ -682,8 +684,9 @@ pub async fn get_own_public_key(signing_key_file: Option<&str>) -> Option<String
 
 #[cfg(test)]
 mod tests {
-    use super::{BuildMode, BuildTarget, NixCli, parse_path_info_items_typed};
     use std::str::FromStr;
+
+    use super::{BuildMode, BuildTarget, NixCli, parse_path_info_items_typed};
 
     #[test]
     fn test_build_mode_parsing() {

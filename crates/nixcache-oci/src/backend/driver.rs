@@ -1,9 +1,10 @@
+use std::{fmt::Debug, sync::Arc};
+
 use super::{RegistryEndpoint, RegistryEndpointError};
 use crate::backend::kind::{
     BlobUploadStrategy, ManifestCasSupport, PackageDeletionSupport, RegistryCapabilities,
     RegistryDeletionStrategy, RegistryKind,
 };
-use std::{fmt::Debug, sync::Arc};
 
 /// OCI 后端抽象驱动 (Rust 2024 原生 Trait)
 pub trait OciBackendDriver: Send + Sync + Debug + 'static {

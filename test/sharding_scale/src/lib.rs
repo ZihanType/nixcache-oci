@@ -4,6 +4,15 @@ pub mod distribution;
 pub mod generator;
 pub mod merkle;
 
+use std::sync::Arc;
+
+use nixcache_core::{
+    FastBlockedBloomFilter, ShardDataPayload, SystemArch, partition_entries_by_shard,
+};
+use scc::HashMap as SccHashMap;
+use serde::{Deserialize, Serialize};
+use tracing::info;
+
 use crate::{
     bloom_stress::{BloomFilterReport, verify_bloom_filter_scale},
     concurrency::{
@@ -19,13 +28,6 @@ use crate::{
         verify_merkle_tamper_detection,
     },
 };
-use nixcache_core::{
-    FastBlockedBloomFilter, ShardDataPayload, SystemArch, partition_entries_by_shard,
-};
-use scc::HashMap as SccHashMap;
-use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use tracing::info;
 
 /// 综合大规模分片压测与一致性检验全量报告
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

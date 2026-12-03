@@ -1,3 +1,7 @@
+#[cfg(not(unix))]
+use std::future;
+use std::{net::SocketAddr, time::Duration};
+
 use clap::Parser;
 use mimalloc::MiMalloc;
 use nixcache_cli::{
@@ -7,12 +11,8 @@ use nixcache_cli::{
 use nixcache_core::SystemArch;
 use nixcache_oci_backend::create_tokio_reqwest_client;
 use nixcache_utils::Env;
-use std::{net::SocketAddr, time::Duration};
 use tokio::net::TcpListener;
 use tracing::info;
-
-#[cfg(not(unix))]
-use std::future;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -161,8 +161,9 @@ async fn main() -> Result<(), ProxyError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use clap::CommandFactory;
+
+    use super::*;
 
     #[test]
     fn test_args_clap_debug_assert() {

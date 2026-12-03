@@ -1,6 +1,8 @@
-use crate::error::OciError;
-use http::{HeaderMap, header::WWW_AUTHENTICATE};
 use std::{fmt, str::Chars};
+
+use http::{HeaderMap, header::WWW_AUTHENTICATE};
+
+use crate::error::OciError;
 
 /// 不允许凭据通过 `Debug`、`Display` 或序列化路径泄漏的秘密值。
 #[derive(Clone)]
@@ -475,8 +477,9 @@ fn is_token_char(value: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{BearerChallenge, RegistryCredentials, parse_www_authenticate_value};
     use http::{HeaderMap, HeaderValue};
+
+    use super::{BearerChallenge, RegistryCredentials, parse_www_authenticate_value};
 
     #[test]
     fn parses_bearer_parameters_with_quoted_commas_and_query_realm() {

@@ -1,3 +1,8 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use nixcache_core::{ShardDataPayload, ShardedArchCacheIndexData, SystemArch};
+use serde_json::Value;
+
 use super::{DeletionClient, PackageDeletionSummary};
 use crate::{
     backend::{GitHubPackagesClient, RegistryDeletionStrategy},
@@ -10,9 +15,6 @@ use crate::{
     },
     transport::OciTransport,
 };
-use nixcache_core::{ShardDataPayload, ShardedArchCacheIndexData, SystemArch};
-use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
 
 pub(super) const MAX_DELETION_MANIFESTS: usize = 100_000;
 pub(super) const MAX_DELETION_BLOBS: usize = 2_000_000;

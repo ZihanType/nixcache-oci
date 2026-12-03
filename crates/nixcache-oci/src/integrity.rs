@@ -1,7 +1,9 @@
-use crate::error::OciError;
+use std::fmt;
+
 use http::HeaderValue;
 use sha2::{Digest, Sha256};
-use std::fmt;
+
+use crate::error::OciError;
 
 /// 严格的 OCI SHA-256 content digest。它与 Nix 的 `NarDigest` 有意分开。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -157,10 +159,11 @@ pub fn verify_size(target: &str, expected: u64, actual: u64) -> Result<(), OciEr
 
 #[cfg(test)]
 mod tests {
-    use super::{ContentDigest, verify_buffered_body};
-    use crate::error::OciError;
     use bytes::Bytes;
     use http::{HeaderMap, HeaderValue};
+
+    use super::{ContentDigest, verify_buffered_body};
+    use crate::error::OciError;
 
     #[test]
     fn buffered_body_requires_matching_body_and_header_digests() {

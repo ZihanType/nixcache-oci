@@ -1,4 +1,5 @@
-use crate::index::CacheIndex;
+use std::collections::HashMap;
+
 use axum::{
     Json, Router,
     body::Body,
@@ -15,8 +16,9 @@ use nixcache_oci::OciClient;
 use nixcache_oci_backend::ReqwestTransport;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
 use tracing::error;
+
+use crate::index::CacheIndex;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -267,8 +269,8 @@ async fn serve_nar(State(state): State<AppState>, Path(nar_name): Path<String>) 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::index::{CacheIndex, CascadingProxyConfig};
+    use std::{collections::HashMap, time::Duration};
+
     use axum::http::Request;
     use http_body_util::BodyExt;
     use nixcache_core::{
@@ -276,12 +278,14 @@ mod tests {
         calculate_shard_id,
     };
     use nixcache_oci_backend::create_tokio_reqwest_client;
-    use std::{collections::HashMap, time::Duration};
     use tower::ServiceExt;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{method, path},
     };
+
+    use super::*;
+    use crate::index::{CacheIndex, CascadingProxyConfig};
 
     #[tokio::test]
     async fn test_cache_info_endpoint() {

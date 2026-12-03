@@ -1,9 +1,11 @@
+use std::collections::HashMap;
+
+use sha2::{Digest, Sha256};
+
 use crate::{
     error::{CoreError, TypeError},
     types::{IndexEntry, NUM_SHARDS, NarDigest, ShardDescriptor, StoreHash},
 };
-use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 
 /// Nix RFC 4648 变体 Base32 编码字符集 (长度 32)
 pub const NIX_BASE32_ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
@@ -462,6 +464,8 @@ impl CanonicalEncoder {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::{
         CanonicalEncoder, ENTRY_LEAF_DOMAIN, NUM_SHARDS, descriptor_leaf_hash, format_digest,
         layered_root,
@@ -471,7 +475,6 @@ mod tests {
         ShardedArchCacheIndexData, StoreHash, SystemArch, compute_merkle_root,
         compute_shard_merkle_hash, diff_shard_descriptors,
     };
-    use std::collections::HashMap;
 
     #[test]
     fn canonical_encoder_distinguishes_length_boundaries() {

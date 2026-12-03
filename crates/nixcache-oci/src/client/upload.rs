@@ -2,7 +2,16 @@
 
 mod state;
 
-use super::endpoint;
+use std::{pin::pin, time::Duration};
+
+use bytes::{Bytes, BytesMut};
+use futures_util::StreamExt;
+use http::{HeaderValue, StatusCode, header::LOCATION};
+use serde::Serialize;
+use state::{invalid_upload_range, probe_next_offset, response_next_offset, retryable_error};
+use tracing::{info, warn};
+
+use super::{blob::BlobClient, endpoint};
 use crate::{
     backend::BlobUploadStrategy,
     codec::{DEFAULT_ZSTD_COMPRESSION_LEVEL, IndexCodec},
@@ -12,16 +21,6 @@ use crate::{
     transport::{HashingStream, OciTransport, parse_range_header},
     upload::UploadConfig,
 };
-use bytes::{Bytes, BytesMut};
-use futures_util::StreamExt;
-use http::{HeaderValue, StatusCode, header::LOCATION};
-use serde::Serialize;
-use std::{pin::pin, time::Duration};
-use tracing::{info, warn};
-
-use state::{invalid_upload_range, probe_next_offset, response_next_offset, retryable_error};
-
-use super::blob::BlobClient;
 
 impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
     async fn abort_upload_session(&self, session_url: &str) {

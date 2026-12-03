@@ -1,9 +1,10 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+
 use crate::{
     error::CoreError,
     filter::{CacheQueryResult, CacheSelector, evaluate_cache_query},
     types::{IndexEntry, NarDigest, StoreHash, SystemArch},
 };
-use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PurgedBlob {

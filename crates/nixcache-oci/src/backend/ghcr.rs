@@ -1,10 +1,12 @@
-use crate::{error::OciError, token::SecretToken, transport::OciTransport};
-use http::{HeaderMap, HeaderValue, StatusCode};
-use serde::{Deserialize, Serialize};
 use std::{
     str::from_utf8,
     sync::atomic::{AtomicU8, Ordering},
 };
+
+use http::{HeaderMap, HeaderValue, StatusCode};
+use serde::{Deserialize, Serialize};
+
+use crate::{error::OciError, token::SecretToken, transport::OciTransport};
 
 const MAX_GITHUB_API_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 use tracing::{debug, info};

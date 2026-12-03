@@ -1,5 +1,6 @@
-use crate::error::{OciError, TransportError};
 use http::StatusCode;
+
+use crate::error::{OciError, TransportError};
 
 pub(super) fn invalid_upload_range(details: impl Into<String>) -> OciError {
     OciError::UploadRangeInvalid {

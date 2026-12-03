@@ -1,4 +1,5 @@
 use std::num::ParseIntError;
+
 use thiserror::Error;
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]

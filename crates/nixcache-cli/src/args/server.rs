@@ -1,6 +1,7 @@
+use std::net::{AddrParseError, SocketAddr};
+
 use clap::Args;
 use nixcache_utils::Env;
-use std::net::{AddrParseError, SocketAddr};
 
 pub const DEFAULT_SERVER_LISTEN: &str = "127.0.0.1";
 pub const DEFAULT_SERVER_PORT: u16 = 37515;
@@ -60,8 +61,9 @@ impl ServerBindArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_SERVER_LISTEN, DEFAULT_SERVER_PORT, ServerBindArgs};
     use std::env;
+
+    use super::{DEFAULT_SERVER_LISTEN, DEFAULT_SERVER_PORT, ServerBindArgs};
 
     #[test]
     fn test_server_bind_resolution() {

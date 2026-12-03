@@ -1,4 +1,9 @@
-use crate::{error::BuilderError, summary::write_promote_step_summary};
+use std::{
+    collections::{HashMap, HashSet},
+    env,
+    path::PathBuf,
+};
+
 use chrono::Utc;
 use futures_util::future::try_join_all;
 use nixcache_core::{
@@ -10,13 +15,10 @@ use nixcache_oci::{
     RegistryCredentials, build_image_index,
 };
 use nixcache_oci_backend::create_tokio_reqwest_client;
-use std::{
-    collections::{HashMap, HashSet},
-    env,
-    path::PathBuf,
-};
 use tokio::fs;
 use tracing::{info, warn};
+
+use crate::{error::BuilderError, summary::write_promote_step_summary};
 
 async fn collect_receipt_files(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -294,11 +296,13 @@ pub async fn run_promote(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use nixcache_core::{BuildReceipt, BuildStats, StoreHash, SystemArch};
     use std::collections::{HashMap, HashSet};
+
+    use nixcache_core::{BuildReceipt, BuildStats, StoreHash, SystemArch};
     use tempfile::tempdir;
     use tokio::fs;
+
+    use super::*;
 
     #[test]
     fn test_promote_gc_roots_in_place_merge() {
