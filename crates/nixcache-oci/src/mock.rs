@@ -133,6 +133,7 @@ pub struct MockRouterTransport {
     pub put_requests: Arc<SegQueue<MockPutRequest>>,
     pub delete_requests: Arc<SegQueue<String>>,
     pub sleep_durations: Arc<SegQueue<Duration>>,
+    pub get_responses: Arc<SegQueue<MockResponse>>,
     pub stored_blobs: Arc<SccHashMap<String, Bytes>>,
     pub stored_manifests: Arc<SccHashMap<String, (Bytes, String)>>,
     token_responses: Arc<SegQueue<MockResponse>>,
@@ -273,6 +274,9 @@ impl OciTransport for MockRouterTransport {
     ) -> Result<(StatusCode, HeaderMap, Bytes), TransportError> {
         self.call_count.fetch_add(1, Ordering::SeqCst);
         self.record_request("GET", url);
+        if let Some(response) = self.get_responses.pop() {
+            return Ok((response.status, response.headers, response.body));
+        }
         let path = url.split_once('?').map(|(p, _)| p).unwrap_or(url);
 
         if path.ends_with("/token") {

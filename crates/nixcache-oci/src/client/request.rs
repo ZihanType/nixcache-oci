@@ -1,6 +1,6 @@
 //! Authenticated request primitives shared by all domain clients.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode};
@@ -83,6 +83,27 @@ impl<T: OciTransport + Clone> OciClient<T> {
         Ok((challenge, request_headers))
     }
 
+    // 元数据 GET 是幂等读取；恢复 GHCR 临时错误，最多额外重试两次。
+    async fn request_get_with_transient_retry(
+        &self,
+        url: &str,
+        headers: HeaderMap,
+        max_bytes: u64,
+    ) -> Result<(StatusCode, HeaderMap, Bytes), OciError> {
+        let mut attempt = 0;
+        loop {
+            let response = self.transport.get(url, headers.clone(), max_bytes).await?;
+            if !matches!(response.0.as_u16(), 502 | 503 | 504 | 522 | 524) || attempt == 2 {
+                return Ok(response);
+            }
+            // 平台等待不消耗 Worker CPU，分别退避 250ms 和 500ms。
+            self.transport
+                .sleep(Duration::from_millis(250 * (attempt + 1)))
+                .await;
+            attempt += 1;
+        }
+    }
+
     pub(super) async fn request_get_with_auth_retry(
         &self,
         url: &str,
@@ -90,14 +111,18 @@ impl<T: OciTransport + Clone> OciClient<T> {
         max_bytes: u64,
     ) -> Result<(StatusCode, HeaderMap, Bytes), OciError> {
         let headers = self.get_auth_headers().await?;
-        let first = self.transport.get(url, headers, max_bytes).await?;
+        let first = self
+            .request_get_with_transient_retry(url, headers, max_bytes)
+            .await?;
         if first.0 != StatusCode::UNAUTHORIZED {
             return Ok(first);
         }
         let (_, retry_headers) = self
             .request_challenge_for_response(operation, first.0, &first.1)
             .await?;
-        let second = self.transport.get(url, retry_headers, max_bytes).await?;
+        let second = self
+            .request_get_with_transient_retry(url, retry_headers, max_bytes)
+            .await?;
         if second.0 == StatusCode::UNAUTHORIZED {
             return Err(Self::request_auth_error(
                 operation,
