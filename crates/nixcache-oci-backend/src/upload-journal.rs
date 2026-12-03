@@ -1,0 +1,231 @@
+//! 按 HTTP 客户端实际消费的请求体计量；复用已有 blob 不产生记录，重试分别计量。
+use std::{
+    fmt,
+    fs::OpenOptions,
+    io::{self, Write},
+    path::Path,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::{Context, Poll},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt, stream::BoxStream};
+use nixcache_oci::TransportError;
+
+#[derive(Clone)]
+pub(super) struct UploadJournal(Arc<Inner>);
+struct Inner {
+    output: Mutex<Box<dyn Write + Send>>,
+    prefix: String,
+    sequence: AtomicU64,
+}
+impl fmt::Debug for UploadJournal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UploadJournal").finish_non_exhaustive()
+    }
+}
+impl UploadJournal {
+    pub(super) fn open(path: &Path) -> io::Result<Self> {
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        Self::from_writer(Box::new(options.open(path)?))
+    }
+
+    fn from_writer(output: Box<dyn Write + Send>) -> io::Result<Self> {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
+        let journal = Self(Arc::new(Inner {
+            output: Mutex::new(output),
+            prefix: format!("{}-{nonce}", std::process::id()),
+            sequence: AtomicU64::new(0),
+        }));
+        journal.write("{\"event\":\"journal\",\"version\":1}\n")?;
+        Ok(journal)
+    }
+
+    fn write(&self, line: &str) -> io::Result<()> {
+        let mut output = self
+            .0
+            .output
+            .lock()
+            .map_err(|_| io::Error::other("上传计量文件锁损坏"))?;
+        output.write_all(line.as_bytes())?;
+        output.flush()
+    }
+
+    pub(super) fn wrap(
+        &self,
+        inner: BoxStream<'static, Result<Bytes, TransportError>>,
+    ) -> io::Result<BoxStream<'static, Result<Bytes, TransportError>>> {
+        let id = format!(
+            "{}-{}",
+            self.0.prefix,
+            self.0.sequence.fetch_add(1, Ordering::Relaxed)
+        );
+        self.write(&format!("{{\"event\":\"begin\",\"id\":\"{id}\"}}\n"))?;
+        Ok(CountingStream {
+            inner,
+            journal: self.clone(),
+            id,
+            bytes: 0,
+            finished: false,
+        }
+        .boxed())
+    }
+
+    pub(super) fn bytes(
+        &self,
+        bytes: Bytes,
+    ) -> io::Result<BoxStream<'static, Result<Bytes, TransportError>>> {
+        // 以 64 KB 切片，避免连接失败时把整块尚未消费的 NAR 误算为已交给 HTTP 客户端。
+        let chunks = futures_util::stream::unfold((bytes, 0), |(bytes, offset)| async move {
+            if offset == bytes.len() {
+                return None;
+            }
+            let end = (offset + 64 * 1024).min(bytes.len());
+            Some((Ok(bytes.slice(offset..end)), (bytes, end)))
+        });
+        self.wrap(chunks.boxed())
+    }
+}
+struct CountingStream {
+    inner: BoxStream<'static, Result<Bytes, TransportError>>,
+    journal: UploadJournal,
+    id: String,
+    bytes: u64,
+    finished: bool,
+}
+impl CountingStream {
+    fn finish(&mut self) -> io::Result<()> {
+        if !self.finished {
+            self.finished = true;
+            self.journal.write(&format!(
+                "{{\"event\":\"end\",\"id\":\"{}\",\"body_bytes\":{}}}\n",
+                self.id, self.bytes
+            ))?;
+        }
+        Ok(())
+    }
+}
+impl Stream for CountingStream {
+    type Item = Result<Bytes, TransportError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(bytes))) => {
+                self.bytes += bytes.len() as u64;
+                Poll::Ready(Some(Ok(bytes)))
+            }
+            Poll::Ready(None) => match self.finish() {
+                Ok(()) => Poll::Ready(None),
+                Err(error) => Poll::Ready(Some(Err(error.into()))),
+            },
+            other => other,
+        }
+    }
+}
+impl Drop for CountingStream {
+    fn drop(&mut self) {
+        // 强制终止或写入失败会缺少 end；报告端必须显示计量不完整，不能当作零上传。
+        let _ = self.finish();
+    }
+}
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{self, Write},
+        sync::{Arc, Mutex},
+    };
+
+    use bytes::Bytes;
+    use futures_util::StreamExt;
+    use serde_json::Value;
+
+    use super::UploadJournal;
+    #[derive(Clone, Default)]
+    struct Output(Arc<Mutex<Vec<u8>>>);
+    impl Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Output {
+        fn events(&self) -> Vec<Value> {
+            String::from_utf8(self.0.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+    }
+    #[tokio::test]
+    async fn counts_consumed_chunks_and_retries_without_content() {
+        let output = Output::default();
+        let journal = UploadJournal::from_writer(Box::new(output.clone())).unwrap();
+        for _ in 0..2 {
+            let mut body = journal.bytes(Bytes::from(vec![42; 100_000])).unwrap();
+            assert_eq!(body.next().await.unwrap().unwrap().len(), 65_536);
+            drop(body);
+        }
+        let events = output.events();
+        let ends: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "end")
+            .collect();
+        assert_eq!(ends.len(), 2);
+        assert_eq!(
+            ends.iter()
+                .map(|event| event["body_bytes"].as_u64().unwrap())
+                .sum::<u64>(),
+            131_072
+        );
+        assert_ne!(ends[0]["id"], ends[1]["id"]);
+    }
+    #[tokio::test]
+    async fn empty_journal_is_valid_zero_and_stream_counts_only_successful_chunks() {
+        let output = Output::default();
+        let journal = UploadJournal::from_writer(Box::new(output.clone())).unwrap();
+        assert_eq!(output.events().len(), 1);
+        let stream = futures_util::stream::iter(vec![
+            Ok(Bytes::from_static(b"abc")),
+            Err(io::Error::other("断流").into()),
+        ])
+        .boxed();
+        let mut stream = journal.wrap(stream).unwrap();
+        assert!(stream.next().await.unwrap().is_ok());
+        assert!(stream.next().await.unwrap().is_err());
+        drop(stream);
+        assert_eq!(output.events().last().unwrap()["body_bytes"], 3);
+    }
+    #[test]
+    fn rejects_unwritable_journal_before_upload() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("只读"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(UploadJournal::from_writer(Box::new(Broken)).is_err());
+    }
+}

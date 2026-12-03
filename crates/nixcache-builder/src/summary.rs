@@ -76,12 +76,12 @@ pub async fn write_session_capture_summary_to(
     system: &str,
     candidate_paths: usize,
     uploaded_blobs: usize,
-    total_bytes: u64,
+    _total_bytes: u64,
     file_opt: Option<&str>,
 ) {
     let content = format!(
-        "### 📦 NixCache Session Captured\n\n- **Job:** `{}`\n- **System:** `{}`\n- **Candidate Paths:** `{}`\n- **Uploaded Blobs:** `{}`\n- **Uploaded Bytes:** `{}` bytes\n",
-        job_id, system, candidate_paths, uploaded_blobs, total_bytes
+        "### 📦 NixCache Session Captured\n\n- **Job:** `{}`\n- **System:** `{}`\n- **Candidate Paths:** `{}`\n- **Uploaded Blobs:** `{}`\n",
+        job_id, system, candidate_paths, uploaded_blobs
     );
     append_summary(content, file_opt).await;
 }
@@ -389,7 +389,7 @@ mod tests {
             .await;
         let content2 = fs::read_to_string(&path_str).await.unwrap();
         assert!(content2.contains("NixCache Session Captured"));
-        assert!(content2.contains("10240"));
+        assert!(!content2.contains("Uploaded Bytes"));
 
         write_worker_step_summary_to("x86_64-linux", 10, 8, 4, 4, Some(&path_str)).await;
         let content3 = fs::read_to_string(&path_str).await.unwrap();

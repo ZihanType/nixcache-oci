@@ -8,6 +8,10 @@ pub use nixcache_oci::{
 };
 
 #[cfg(feature = "tokio-reqwest")]
+#[path = "upload-journal.rs"]
+mod upload_journal;
+
+#[cfg(feature = "tokio-reqwest")]
 #[path = "tokio-reqwest.rs"]
 pub mod tokio_reqwest;
 

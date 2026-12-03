@@ -107,6 +107,8 @@ jobs:
           chmod +x "$BUILDER_BIN" "$PROXY_BIN"
           node test/test-retention.mjs
   publish:
+    # 验证分支也可跑完整门禁，但只有 main 能发布产物并写入发行清单。
+    if: github.ref == 'refs/heads/main'
     needs: [quality, build-linux-arm, build-darwin, retention-ghcr]
     runs-on: ubuntu-latest
     permissions:

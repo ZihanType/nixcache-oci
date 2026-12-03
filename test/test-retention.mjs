@@ -21,7 +21,7 @@ const temp = mkdtempSync(join(tmpdir(), 'nixcache-retention-'));
 const bin = env.BUILDER_BIN;
 const proxyBin = env.PROXY_BIN;
 assert.ok(bin && proxyBin);
-const childEnv = { ...env, NIXCACHE_REPO: repo, NIXCACHE_REGISTRY: 'ghcr.io', NIXCACHE_OUT_LINK: join(temp, 'absent-*') };
+const childEnv = { ...env, NIXCACHE_REPO: repo, NIXCACHE_REGISTRY: 'ghcr.io', NIXCACHE_OUT_LINK: join(temp, 'absent-*'), NIXCACHE_UPLOAD_JOURNAL: join(temp, 'uploads.jsonl') };
 let token, tokenTime = 0, proxy;
 const hash = bytes => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 const storeHash = path => path.split('/').at(-1).slice(0, 32);
@@ -56,7 +56,11 @@ async function registry(path, options = {}) {
     const location = new URL(response.headers.get('location'), url);
     assert.equal(location.protocol, 'https:');
     // CDN 只接收签名 URL，不转发 GHCR 认证。
-    return fetch(location, { redirect: 'error' });
+    const headers = { ...options.headers };
+    if (location.origin === url.origin) headers.Authorization = `Bearer ${await bearer()}`;
+    // 307/308 须保留 PUT 方法和请求体；改成 GET 会把上传跳转误判为权限失败。
+    const method = response.status === 303 ? 'GET' : options.method;
+    return fetch(location, { ...options, method, headers, redirect: 'error' });
   }
   return response;
 }
@@ -165,8 +169,12 @@ try {
   for (const path of [newRoot, shared, buildOnly]) assert.ok(Date.parse(refreshed.ledger.uploads[storeHash(path)]) > threshold);
   for (const path of [oldRoot, otherRoot]) assert.ok(Date.parse(refreshed.ledger.uploads[storeHash(path)]) < threshold);
   // 纯刷新只更新账本，两个内容架构的清单摘要均复用。
+  const beforeReuse = readFileSync(childEnv.NIXCACHE_UPLOAD_JOURNAL, 'utf8');
   const pure = await capture('refresh-only', 'x86_64-linux', [newRoot, shared, buildOnly]);
   assert.equal(pure.receipt.stats.uploaded_blobs, 0);
+  const reuseEvents = readFileSync(childEnv.NIXCACHE_UPLOAD_JOURNAL, 'utf8').slice(beforeReuse.length).trim().split('\n').map(line => JSON.parse(line));
+  assert.ok(reuseEvents.some(event => event.event === 'journal'), '复用阶段仍初始化零上传计量');
+  assert.equal(reuseEvents.filter(event => event.event === 'end').reduce((sum, event) => sum + event.body_bytes, 0), 0, '已有内容不能计为实际上传');
   promote(pure);
   assert.deepEqual((await state()).index.manifests, refreshed.index.manifests);
   const before = await bytes('manifests/cache-index');

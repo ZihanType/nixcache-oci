@@ -34,3 +34,9 @@ KV 读取和写入默认关闭，可分别用 `NIXCACHE_KV_READ=true`、`NIXCACH
 ## 依赖更新
 
 Dependabot 检查 Cargo 和 GitHub Actions 更新；Nix 锁文件更新工作流生成可下载审阅的差异。Wasm 测试运行器版本从 Cargo.lock 读取，避免绑定生成器和测试 CLI 版本不一致。Worker SDK 升级时同时核对 worker-build、Wrangler 及真实本地运行时验证。
+
+## 上传计量
+
+原生写入客户端设置 `NIXCACHE_UPLOAD_JOURNAL=/绝对路径/uploads.jsonl` 后，以 JSONL 记录每个上传请求的开始和结束；父目录须预先创建。只记录匿名请求编号和 HTTP 客户端实际消费的请求体大小，不保存凭据、地址或内容。HEAD 命中已有 blob 时为零；重试、重复清单 PUT 和发布账本均分别计量，不等于存储净增量。未启用时保持原有行为；只读代理不打开计量文件。
+
+计量文件先追加 `journal/version=1`，再为非空请求追加 `begin/id` 和 `end/id/body_bytes`。正常失败或取消按已消费部分结算；进程被强制终止或写文件失败可能缺少结束记录，消费方必须显示统计不完整，不得把缺失量当作零。文件只做逐请求追加，不为每个流分片写入磁盘。原有回执 `stats.total_bytes_uploaded` 是逻辑内容大小，不能用作实际上传量；捕获 Summary 因此不再展示该旧计数。

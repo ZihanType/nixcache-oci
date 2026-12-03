@@ -1,4 +1,4 @@
-use std::{io::Error as IoError, time::Duration};
+use std::{io::Error as IoError, path::Path, time::Duration};
 
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::BoxStream};
@@ -10,8 +10,10 @@ use nixcache_oci::{
     OciClient, OciDriver, OciError, OciReadLimits, OciTransport, RegistryCredentials, RegistryKind,
     TransportError, UploadChunkResponse, check_content_length, collect_limited, parse_range_header,
 };
-use reqwest::Client;
+use reqwest::{Body, Client};
 use tokio::time::sleep;
+
+use crate::upload_journal::UploadJournal;
 
 fn map_reqwest_error(err: reqwest::Error) -> TransportError {
     if err.is_timeout() {
@@ -43,6 +45,7 @@ fn map_reqwest_error(err: reqwest::Error) -> TransportError {
 #[derive(Clone, Debug)]
 pub struct ReqwestTransport {
     client: Client,
+    journal: Option<UploadJournal>,
 }
 
 impl Default for ReqwestTransport {
@@ -51,13 +54,53 @@ impl Default for ReqwestTransport {
             .timeout(Duration::from_secs(120))
             .build()
             .unwrap_or_else(|_| Client::new());
-        Self { client }
+        Self {
+            client,
+            journal: None,
+        }
     }
 }
 
 impl ReqwestTransport {
     pub fn new(client: Client) -> Self {
-        Self { client }
+        Self {
+            client,
+            journal: None,
+        }
+    }
+
+    /// 可选请求体计量文件，只记录请求编号和大小，不记录凭据、地址或内容。
+    pub fn with_upload_journal(mut self, path: &Path) -> Result<Self, TransportError> {
+        self.journal = Some(UploadJournal::open(path)?);
+        Ok(self)
+    }
+
+    fn for_access(write_access: bool) -> Result<Self, TransportError> {
+        let transport = Self::default();
+        if write_access
+            && let Some(path) =
+                std::env::var_os("NIXCACHE_UPLOAD_JOURNAL").filter(|path| !path.is_empty())
+        {
+            return transport.with_upload_journal(Path::new(&path));
+        }
+        Ok(transport)
+    }
+
+    fn bytes_body(&self, bytes: Bytes) -> Result<Body, TransportError> {
+        match &self.journal {
+            Some(journal) if !bytes.is_empty() => Ok(Body::wrap_stream(journal.bytes(bytes)?)),
+            _ => Ok(Body::from(bytes)),
+        }
+    }
+
+    fn stream_body(
+        &self,
+        stream: BoxStream<'static, Result<Bytes, TransportError>>,
+    ) -> Result<Body, TransportError> {
+        Ok(Body::wrap_stream(match &self.journal {
+            Some(journal) => journal.wrap(stream)?,
+            None => stream,
+        }))
     }
 
     pub fn client(&self) -> &Client {
@@ -165,7 +208,7 @@ impl OciTransport for ReqwestTransport {
             .client
             .post(url)
             .headers(headers)
-            .body(body)
+            .body(self.bytes_body(body)?)
             .send()
             .await
             .map_err(map_reqwest_error)?;
@@ -186,7 +229,7 @@ impl OciTransport for ReqwestTransport {
                 HeaderValue::from_static("application/octet-stream"),
             );
         }
-        let body = reqwest::Body::wrap_stream(stream);
+        let body = self.stream_body(stream)?;
         let resp = self
             .client
             .post(url)
@@ -221,7 +264,7 @@ impl OciTransport for ReqwestTransport {
             .client
             .patch(url)
             .headers(headers)
-            .body(chunk)
+            .body(self.bytes_body(chunk)?)
             .send()
             .await
             .map_err(map_reqwest_error)?;
@@ -273,7 +316,7 @@ impl OciTransport for ReqwestTransport {
             );
         }
 
-        let body = reqwest::Body::wrap_stream(stream);
+        let body = self.stream_body(stream)?;
         let resp = self
             .client
             .patch(url)
@@ -343,7 +386,7 @@ impl OciTransport for ReqwestTransport {
                 .client
                 .put(url)
                 .headers(headers)
-                .body(bytes)
+                .body(self.bytes_body(bytes)?)
                 .send()
                 .await
                 .map_err(map_reqwest_error)?;
@@ -364,14 +407,15 @@ impl OciTransport for ReqwestTransport {
     async fn put_bytes(
         &self,
         url: &str,
-        headers: HeaderMap,
+        mut headers: HeaderMap,
         body: Bytes,
     ) -> Result<StatusCode, TransportError> {
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(body.len() as u64));
         let resp = self
             .client
             .put(url)
             .headers(headers)
-            .body(body)
+            .body(self.bytes_body(body)?)
             .send()
             .await
             .map_err(map_reqwest_error)?;
@@ -381,14 +425,15 @@ impl OciTransport for ReqwestTransport {
     async fn put_bytes_with_headers(
         &self,
         url: &str,
-        headers: HeaderMap,
+        mut headers: HeaderMap,
         body: Bytes,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(body.len() as u64));
         let resp = self
             .client
             .put(url)
             .headers(headers)
-            .body(body)
+            .body(self.bytes_body(body)?)
             .send()
             .await
             .map_err(map_reqwest_error)?;
@@ -415,7 +460,7 @@ impl OciTransport for ReqwestTransport {
         content_len: u64,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
         headers.insert(CONTENT_LENGTH, HeaderValue::from(content_len));
-        let body = reqwest::Body::wrap_stream(stream);
+        let body = self.stream_body(stream)?;
         let resp = self
             .client
             .put(url)
@@ -466,7 +511,7 @@ pub fn create_tokio_reqwest_client(
     write_access: bool,
     limits: OciReadLimits,
 ) -> Result<OciClient<ReqwestTransport>, OciError> {
-    let transport = ReqwestTransport::default();
+    let transport = ReqwestTransport::for_access(write_access)?;
     OciClient::with_transport(registry, repo, credentials, write_access, transport, limits)
 }
 
@@ -479,7 +524,7 @@ pub fn create_tokio_reqwest_client_with_driver(
     driver: impl Into<OciDriver>,
     limits: OciReadLimits,
 ) -> Result<OciClient<ReqwestTransport>, OciError> {
-    let transport = ReqwestTransport::default();
+    let transport = ReqwestTransport::for_access(write_access)?;
     OciClient::new(
         registry,
         repo,
@@ -500,7 +545,7 @@ pub fn create_tokio_reqwest_client_from_kind(
     write_access: bool,
     limits: OciReadLimits,
 ) -> Result<OciClient<ReqwestTransport>, OciError> {
-    let transport = ReqwestTransport::default();
+    let transport = ReqwestTransport::for_access(write_access)?;
     OciClient::from_kind(
         kind,
         registry,
@@ -529,6 +574,79 @@ mod tests {
     };
 
     use super::create_tokio_reqwest_client;
+
+    #[tokio::test]
+    async fn journal_matches_sent_http_bodies_including_retry() {
+        use std::{
+            env::temp_dir,
+            fs,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+
+        use http::{HeaderMap, StatusCode};
+        use nixcache_oci::OciTransport;
+
+        use super::ReqwestTransport;
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/upload"))
+            .respond_with(ResponseTemplate::new(401))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/upload"))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = temp_dir().join(format!("nixcache-journal-{nonce}.jsonl"));
+        let transport = ReqwestTransport::default()
+            .with_upload_journal(&path)
+            .unwrap();
+        let url = format!("{}/upload", server.uri());
+        let body = Bytes::from(vec![42; 100_000]);
+        assert_eq!(
+            transport
+                .put_bytes(&url, HeaderMap::new(), body.clone())
+                .await
+                .unwrap(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            transport
+                .put_bytes(&url, HeaderMap::new(), body)
+                .await
+                .unwrap(),
+            StatusCode::CREATED
+        );
+        let requests = server.received_requests().await.unwrap();
+        let on_wire: usize = requests.iter().map(|request| request.body.len()).sum();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let events: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let measured: u64 = events
+            .iter()
+            .filter_map(|event| event["body_bytes"].as_u64())
+            .sum();
+        assert_eq!(on_wire, 200_000);
+        assert_eq!(measured, on_wire as u64);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["event"] == "begin")
+                .count(),
+            2
+        );
+        assert!(!text.contains("/upload"));
+    }
 
     fn stream_for(data: Bytes) -> BoxStream<'static, Result<Bytes, TransportError>> {
         Box::pin(futures_util::stream::iter(vec![Ok(data)]))
