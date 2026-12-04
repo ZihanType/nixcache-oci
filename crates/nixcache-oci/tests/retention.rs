@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use http::{HeaderMap, StatusCode};
 use nixcache_core::{NarArtifact, UploadLedger};
 use nixcache_oci::{
@@ -78,6 +78,67 @@ async fn nar_anchor_is_reused_and_live_payload_is_never_deleted() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn large_nar_anchor_can_be_reused_without_buffering_the_payload() {
+    let transport = MockRouterTransport::default();
+    let oci = client(transport.clone());
+    let digest = NarDigest::new_sha256(&"a".repeat(64)).unwrap();
+    // 失败生产运行中 rustc-1.99.1 的压缩 NAR 大小；仅创建小型描述符，不分配 NAR。
+    let compressed_size = 333_151_513;
+    let first = oci
+        .retention()
+        .ensure_nar(&digest, compressed_size, false)
+        .await
+        .unwrap();
+    let puts = transport.put_requests.len();
+    let second = oci
+        .retention()
+        .ensure_nar(&digest, compressed_size, false)
+        .await
+        .unwrap();
+    assert_eq!(first, second);
+    assert_eq!(transport.put_requests.len(), puts);
+    while let Some((method, url)) = transport.request_urls.pop() {
+        assert!(
+            method != "GET" || !url.contains("/blobs/"),
+            "复用 NAR 清单不能下载归档内容"
+        );
+    }
+}
+
+#[tokio::test]
+async fn large_orphan_nar_can_be_discovered_and_reclaimed_without_downloading_it() {
+    let transport = MockRouterTransport::default();
+    let oci = client(transport.clone());
+    let digest = NarDigest::new_sha256(&"b".repeat(64)).unwrap();
+    // 与上传复现使用同一生产样本大小；GC 只读取清单和时间，不读取 NAR。
+    let compressed_size = 333_151_513;
+    let artifact = oci
+        .retention()
+        .ensure_nar(&digest, compressed_size, false)
+        .await
+        .unwrap();
+    let mut known = BTreeMap::new();
+    oci.retention()
+        .discover_orphan_nars(&HashSet::new(), &mut known, Utc::now() + Duration::days(1))
+        .await
+        .unwrap();
+    assert_eq!(known, BTreeMap::from([(digest.clone(), artifact)]));
+    let report = oci
+        .retention()
+        .reclaim_nars(&known, &HashSet::new(), 1)
+        .await
+        .unwrap();
+    assert_eq!(report.deleted, HashSet::from([digest]));
+    assert_eq!(report.remaining, 0);
+    while let Some((method, url)) = transport.request_urls.pop() {
+        assert!(
+            method != "GET" || !url.contains("/blobs/"),
+            "孤立 NAR 的发现和回收不能下载归档内容"
+        );
+    }
 }
 
 #[tokio::test]

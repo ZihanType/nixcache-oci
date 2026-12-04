@@ -35,6 +35,10 @@ KV 读取和写入默认关闭，可分别用 `NIXCACHE_KV_READ=true`、`NIXCACH
 
 Dependabot 检查 Cargo 和 GitHub Actions 更新；Nix 锁文件更新工作流生成可下载审阅的差异。Wasm 测试运行器版本从 Cargo.lock 读取，避免绑定生成器和测试 CLI 版本不一致。Worker SDK 升级时同时核对 worker-build、Wrangler 及真实本地运行时验证。
 
+## NAR 清单的大小校验
+
+受控 NAR 清单中的归档描述符按 `OciReadLimits.max_streamed_blob_bytes` 校验，默认上限为 16 GiB；读取清单不会读取或分配归档内容。配置、索引、分片及上传时间账本仍使用 64 MiB 的缓冲上限。这样超过 64 MiB 的 NAR 可以正常复用、发现和回收，同时仍拒绝超过流式预算的描述符。
+
 ## 上传计量
 
 原生写入客户端设置 `NIXCACHE_UPLOAD_JOURNAL=/绝对路径/uploads.jsonl` 后，以 JSONL 记录每个上传请求的开始和结束；父目录须预先创建。只记录匿名请求编号和 HTTP 客户端实际消费的请求体大小，不保存凭据、地址或内容。HEAD 命中已有 blob 时为零；重试、重复清单 PUT 和发布账本均分别计量，不等于存储净增量。未启用时保持原有行为；只读代理不打开计量文件。

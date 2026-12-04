@@ -5,8 +5,71 @@ use http::{
 };
 use nixcache_oci::{
     DockerHubDriver, EMPTY_CONFIG_DIGEST, ManifestCasCondition, MockResponse, MockRouterTransport,
-    OciClient, OciError,
+    OciClient, OciError, OciImageManifest, OciReadLimits,
 };
+
+#[test]
+fn nar_descriptors_use_stream_limits_while_metadata_and_configs_remain_bounded() {
+    let limits = OciReadLimits::default();
+    let buffered = limits.max_buffered_blob_bytes();
+    let streamed = limits.max_streamed_blob_bytes();
+    let nar_media_type = "application/vnd.nixcache.nar.v1";
+    // 描述符不分配内容；恰好等于各自上限可用，超出上限仍拒绝。
+    for (media_type, layer_size, config_size, expected_limit) in [
+        (nar_media_type, streamed, 2, None),
+        (nar_media_type, streamed + 1, 2, Some(streamed)),
+        (nar_media_type, 1, buffered + 1, Some(buffered)),
+        (
+            "application/vnd.nixcache.upload-ledger.v1+json+zstd",
+            buffered,
+            2,
+            None,
+        ),
+        (
+            "application/vnd.nixcache.upload-ledger.v1+json+zstd",
+            buffered + 1,
+            2,
+            Some(buffered),
+        ),
+        (
+            "application/vnd.nix.cache.root.v8+zstd",
+            buffered + 1,
+            2,
+            Some(buffered),
+        ),
+        (
+            "application/vnd.nix.cache.shard.v8+zstd",
+            buffered + 1,
+            2,
+            Some(buffered),
+        ),
+        ("application/octet-stream", buffered + 1, 2, Some(buffered)),
+    ] {
+        let manifest: OciImageManifest = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": EMPTY_CONFIG_DIGEST,
+                "size": config_size,
+            },
+            "layers": [{
+                "mediaType": media_type,
+                "digest": format!("sha256:{}", "a".repeat(64)),
+                "size": layer_size,
+            }],
+        }))
+        .unwrap();
+        let result = manifest.validate_for(&limits, "test-manifest");
+        match expected_limit {
+            None => result.unwrap(),
+            Some(expected) => assert!(
+                matches!(result, Err(OciError::SizeLimitExceeded { limit, .. }) if limit == expected),
+                "{media_type}: {result:?}"
+            ),
+        }
+    }
+}
 
 fn tags_response(tags: &[String]) -> MockResponse {
     MockResponse {

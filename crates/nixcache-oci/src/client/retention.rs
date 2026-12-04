@@ -17,7 +17,7 @@ use crate::{
     error::OciError,
     integrity::ContentDigest,
     manifest::{
-        EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, OCI_IMAGE_CONFIG_MEDIA_TYPE,
+        EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, NAR_MEDIA_TYPE, OCI_IMAGE_CONFIG_MEDIA_TYPE,
         OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciArtifactManifest, OciDescriptor, OciImageIndex,
         OciImageManifest,
     },
@@ -30,7 +30,6 @@ pub const MANAGED_KIND: &str = "org.nixos.nixcache.managed";
 const LEDGER_KIND: &str = "upload-ledger-v1";
 const NAR_KIND: &str = "nar-v1";
 pub(super) const LEDGER_MEDIA_TYPE: &str = "application/vnd.nixcache.upload-ledger.v1+json+zstd";
-const NAR_MEDIA_TYPE: &str = "application/vnd.nixcache.nar.v1";
 const CHECK_TAG: &str = "nixcache-retention-permission-check";
 
 pub struct RetentionClient<'a, T: OciTransport> {

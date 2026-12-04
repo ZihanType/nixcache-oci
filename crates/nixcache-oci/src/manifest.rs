@@ -9,6 +9,7 @@ use crate::{error::OciError, integrity::ContentDigest, limits::OciReadLimits};
 pub const OCI_IMAGE_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 pub const OCI_IMAGE_INDEX_MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1+json";
 pub const OCI_IMAGE_CONFIG_MEDIA_TYPE: &str = "application/vnd.oci.image.config.v1+json";
+pub(crate) const NAR_MEDIA_TYPE: &str = "application/vnd.nixcache.nar.v1";
 
 /// OCI 空配置 Blob Sha256 散列常量 ("{}" 的 sha256 结果)
 pub const EMPTY_CONFIG_DIGEST: &str =
@@ -306,7 +307,13 @@ impl OciImageManifest {
             });
         }
         for layer in &self.layers {
-            layer.validate_for(target, limits.max_buffered_blob_bytes())?;
+            // NAR 清单只描述流式归档；其声明大小不能套用内存元数据的上限。
+            let max_size = if layer.media_type == NAR_MEDIA_TYPE {
+                limits.max_streamed_blob_bytes()
+            } else {
+                limits.max_buffered_blob_bytes()
+            };
+            layer.validate_for(target, max_size)?;
         }
         Ok(())
     }
