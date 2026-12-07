@@ -271,14 +271,13 @@ jobs:
 
 ##### 7. 统一工具安装与独立环境准备（install Action）
 
-如果您需要在工作流中直接使用 `nixcache-builder` 或 `nixcache-proxy` 命令行工具，可使用官方统一的 `install` Action。默认通过预编译二进制（免编译）极速安装并加入 PATH，同时支持从 Rust 源码编译安装。若环境中已存在工具则自动跳过，支持配置强制覆盖：
+如果您需要在工作流中直接使用 `nixcache-builder` 或 `nixcache-proxy` 命令行工具，可使用统一的 `install` Action。从 `v2.0.0` 起仅通过 Node.js 20+ 直接下载并校验发行二进制，再加入 PATH，安装过程无需 Nix。`source` 输入和源码安装入口已经移除，升级时删除 `with.source`。若环境中已存在工具则自动跳过，支持配置强制覆盖：
 
 ```yaml
-      # 统一安装 nixcache 工具链（默认 binary 预编译包）
+      # 直接下载并校验 nixcache 工具链，无需 Nix 打包。
       - name: Install NixCache Tools
-        uses: ZihanType/nixcache-oci/install@v1.0.0
+        uses: ZihanType/nixcache-oci/install@v2.0.0
         with:
-          source: 'binary' # 可选，'binary' (默认) 或 'source' (从源码编译)
           force: 'false'   # 可选，若为 'true' 则强制重新安装覆盖现有工具
           version: ''      # 可选，显式指定版本/commit/tag（留空则使用当前 Action 自带的发行清单）
 ```
@@ -287,14 +286,13 @@ jobs:
 
 | 参数名 | 类型 | 默认值 | 描述 |
 | --- | --- | --- | --- |
-| `source` | string | `binary` | 安装方式：`binary`（推荐，免编译预编译包）或 `source`（从源码编译） |
 | `force` | string / boolean | `false` | 若为 `true`，即使环境中已存在 `nixcache-builder` 和 `nixcache-proxy` 也强制重新安装并覆盖 |
 | `version` | string | 当前 Action 的发行清单 | 显式选择其他工具版本、Git Commit SHA 或 Tag |
 | `repository` | string | 当前 Action 所属仓库 | 显式版本所属的源码与发行仓库 |
 
 ##### 8. 版本控制与配置
 
-- **版本控制**：将 Action 固定到完整发行标签，例如 `ZihanType/nixcache-oci/install@v1.0.0`。工具默认读取该标签自带的清单；通用 `VERSION` 和 `.nixcache-version` 不再覆盖它。
+- **版本控制**：将 Action 固定到完整发行标签，例如 `ZihanType/nixcache-oci/install@v2.0.0`。工具默认读取该标签自带的清单；通用 `VERSION` 和 `.nixcache-version` 不再覆盖它。
 - **自动检查更新**：使用 [Dependabot 的 GitHub Actions 配置](.github/dependabot.yml) 检查标签更新，审阅通过后升级。发行约定及 Worker 核心消费方式见[工具发行文档](docs/releases.md)。
 
 - 参见下文的[签名配置](#签名配置)生成并配置 `NIX_SIGNING_KEY` 密钥。

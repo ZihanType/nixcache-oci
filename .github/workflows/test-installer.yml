@@ -1,0 +1,51 @@
+name: 验证发行二进制直接安装
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: 直接安装 ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-26]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+      - name: 验证版本解析、内容校验及失败清理
+        run: bash test/test-installer-resolution.sh
+      - name: 禁止安装流程调用 Nix
+        run: |
+          mkdir -p "$RUNNER_TEMP/no-build"
+          cat > "$RUNNER_TEMP/no-build/nix" <<'SCRIPT'
+          #!/usr/bin/env bash
+          echo '::error::直接安装发行二进制时不应调用 Nix。' >&2
+          exit 1
+          SCRIPT
+          chmod +x "$RUNNER_TEMP/no-build/nix"
+          echo "$RUNNER_TEMP/no-build" >> "$GITHUB_PATH"
+      - name: 下载并校验真实发行工具
+        id: tools
+        uses: ./install
+        with:
+          force: 'true'
+      - name: 执行当前平台的真实发行工具
+        env:
+          INSTALLED: ${{ steps.tools.outputs.installed }}
+          BIN_PATH: ${{ steps.tools.outputs.bin-path }}
+        run: |
+          test "$INSTALLED" = true
+          test "$(command -v nixcache-builder)" = "$BIN_PATH/nixcache-builder"
+          test "$(command -v nixcache-proxy)" = "$BIN_PATH/nixcache-proxy"
+          nixcache-builder --version
+          nixcache-proxy --version
+          nixcache-builder --help >/dev/null
+          nixcache-proxy --help >/dev/null

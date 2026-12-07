@@ -11,10 +11,8 @@ echo "=== Testing NixCache Install Action & Script ==="
 TMP_DIR=$(mktemp -d /tmp/nixcache-install-test-XXXXXX)
 cleanup() {
     rm -rf "$TMP_DIR"
-    rm -rf /homeless-shelter 2>/dev/null || true
 }
 trap cleanup EXIT
-rm -rf /homeless-shelter 2>/dev/null || true
 
 # 1. 测试默认安装 (binary)
 echo ">>> Test 1: Default Binary Installation..."
@@ -80,23 +78,5 @@ if ! grep -q "installed=true" "$GITHUB_OUTPUT"; then
     exit 1
 fi
 echo ">>> Test 3 Passed."
-
-# 4. 测试从源码安装 (SOURCE=source)
-echo ">>> Test 4: Source installation..."
-rm -rf /homeless-shelter 2>/dev/null || true
-export RUNNER_TEMP="$TMP_DIR/run4"
-: > "$GITHUB_OUTPUT"
-SOURCE=source FORCE=true PATH="$CLEAN_PATH" "$PROJECT_DIR/install/install.sh"
-
-if ! grep -q "installed=true" "$GITHUB_OUTPUT"; then
-    echo "!!! Test 4 Failed: Expected installed=true for source installation"
-    exit 1
-fi
-SRC_BIN_DIR=$(grep "bin-path=" "$GITHUB_OUTPUT" | cut -d'=' -f2)
-if [[ ! -x "$SRC_BIN_DIR/nixcache-builder" || ! -x "$SRC_BIN_DIR/nixcache-proxy" ]]; then
-    echo "!!! Test 4 Failed: Source installed binaries not found or not executable"
-    exit 1
-fi
-echo ">>> Test 4 Passed."
 
 echo "=== ALL INSTALL ACTION TESTS PASSED SUCCESSFULLY ==="

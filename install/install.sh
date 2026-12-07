@@ -2,27 +2,15 @@
 set -euo pipefail
 
 # 统一安装 nixcache 工具链 (nixcache-builder & nixcache-proxy)
-# 支持通过二进制安装 (binary) 或从源码安装 (source)
-# 默认通过二进制安装，若已存在则不重复安装 (支持通过 FORCE=true 强制覆盖安装)
-
-verify_nix() {
-    if ! command -v nix &> /dev/null; then
-        echo "::error::Nix is not installed. Please use DeterminateSystems/nix-installer-action before calling this action."
-        exit 1
-    fi
-}
+# 仅直接下载并校验发行二进制，不提供源码安装入口，也不依赖 Nix。
+# 若已存在则不重复安装 (支持通过 FORCE=true 强制覆盖安装)。
 
 install_nixcache() {
-    verify_nix
-
     local force="${INPUT_FORCE:-${FORCE:-false}}"
-    local source_type="${INPUT_SOURCE:-${SOURCE:-binary}}"
     local version="${INPUT_VERSION:-${NIXCACHE_TOOL_VERSION:-}}"
     local tool_repository="${INPUT_REPOSITORY:-${GITHUB_ACTION_REPOSITORY:-ZihanType/nixcache-oci}}"
     local script_dir
     script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    local project_dir
-    project_dir="$(dirname "$script_dir")"
 
     # 1. 检查已存在安装 (若未启用 force 且工具已在 PATH 中)
     if [[ "$force" != "true" ]]; then
@@ -41,45 +29,16 @@ install_nixcache() {
         fi
     fi
 
-    # 2. 确定包名 (binary 默认使用 cache-builder-bin，source 使用 cache-builder)
-    local pkg="cache-builder-bin"
-    if [[ "$source_type" == "source" || "$source_type" == "src" ]]; then
-        pkg="cache-builder"
-        echo ">>> Mode: Install from source ($pkg)"
-    else
-        echo ">>> Mode: Install from pre-compiled binary ($pkg)"
-    fi
-
-    # 显式版本优先；默认使用当前 Action 的源码和发行清单。
-    local ref="$version"
-
-    local target=""
-    if [[ -n "$ref" ]]; then
-        target="github:$tool_repository/$ref#$pkg"
-    elif [[ -f "$project_dir/flake.nix" && -f "$project_dir/nix/binary.nix" ]]; then
-        target="path:$project_dir#$pkg"
-    elif [[ -n "${GITHUB_WORKSPACE:-}" && -f "$GITHUB_WORKSPACE/flake.nix" && -f "$GITHUB_WORKSPACE/nix/binary.nix" ]]; then
-        target="path:$GITHUB_WORKSPACE#$pkg"
-    else
-        local fallback_ref="${GITHUB_ACTION_REF:-main}"
-        if [[ -z "$fallback_ref" ]]; then
-            fallback_ref="main"
-        fi
-        target="github:$tool_repository/$fallback_ref#$pkg"
-    fi
-
-    echo ">>> Building nixcache target: $target"
     local out_dir="${RUNNER_TEMP:-/tmp}/nixcache-bin-install"
-    mkdir -p "$out_dir"
-    nix build --accept-flake-config "$target" --out-link "$out_dir/result"
-
-    local bin_dir="$out_dir/result/bin"
-    if [[ ! -d "$bin_dir" ]]; then
-        echo "::error::Build finished but binary directory $bin_dir was not found."
+    local bin_dir
+    if ! command -v node &> /dev/null; then
+        echo '::error::发行工具安装需要 Node.js 20+，请先准备 Node.js。'
         exit 1
     fi
+    echo '>>> Install from verified release binaries (direct download)'
+    bin_dir=$(node "$script_dir/install-binaries.mjs" "$tool_repository" "$version" "$out_dir")
 
-    # 4. 将安装路径写入 GITHUB_PATH 并注入当前进程 PATH
+    # 将完整安装的工具目录交给后续步骤。
     if [[ -n "${GITHUB_PATH:-}" ]]; then
         echo "$bin_dir" >> "$GITHUB_PATH"
     fi

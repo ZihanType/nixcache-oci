@@ -49,9 +49,6 @@ jobs:
       - name: Clippy Linter Check
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: 验证安装器版本解析
-        run: bash test/test-installer-resolution.sh
-
       - uses: cachix/install-nix-action@v32
       - name: 运行 ShellCheck
         run: |
@@ -60,6 +57,9 @@ jobs:
 
       - name: Run ActionLint
         uses: raven-actions/actionlint@v2
+
+  installer-download:
+    uses: ./.github/workflows/test-installer.yml
 
   worker-package:
     needs: [static-and-lint, wasm-quality-and-tests]
@@ -400,6 +400,7 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       - static-and-lint
+      - installer-download
       - cargo-unit-tests
       - wasm-quality-and-tests
       - worker-package

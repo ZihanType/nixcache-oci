@@ -4,9 +4,19 @@
 
 ## 版本一致性
 
-使用完整的发行版本标签，例如 `ZihanType/nixcache-oci/install@v1.0.0`。Action 默认读取同一标签内的 `nix/binaries.json`，清单包含产物地址、内容散列和实际构建源码提交。
+使用完整的发行版本标签，例如 `ZihanType/nixcache-oci/install@v2.0.0`。Action 默认读取同一标签内的 `nix/binaries.json`，清单包含产物地址、内容散列和实际构建源码提交。
 
 `version` 输入只用于显式选择其他工具版本；工作目录中的通用 `VERSION` 环境变量和 `.nixcache-version` 不再静默覆盖 Action 的发行版。其他第三方 Action 使用维护中的大版本标签；Rust 工具链的 `stable`、`nightly` 是工具链渠道。
+
+## 直接安装发行工具
+
+从 `v2.0.0` 起，`install` Action 仅使用 Node.js 20+ 直接下载当前平台的 builder 和 proxy，按清单逐一校验 SHA-256，然后将完整工具目录加入 `GITHUB_PATH`。安装过程无需 Nix，不求值 nixpkgs、不构建安装包装，也不拉取 stdenv、编译器或 Apple SDK。GitHub 托管 Runner 自带 Node.js；自托管环境需先准备 Node.js。
+
+默认清单来自当前 Action 目录，显式 `version` 则读取 `repository` 中对应版本的清单。下载或校验失败会清理本次工具目录并停止，不启用半套工具。`source` 输入和源码安装入口已经移除，升级时删除 `with.source`；`SOURCE` 和 `INPUT_SOURCE` 环境变量不再影响安装。`force`、`installed` 和 `bin-path` 保持原有接口。
+
+`test-installer.yml` 在 Linux x86_64、Linux ARM64 和 macOS ARM64 上禁止调用 Nix，安装真实发行产物并执行两个工具，同时验证版本优先级、内容校验失败及清理行为。
+
+[三平台安装验收](https://github.com/ZihanType/nixcache-oci/actions/runs/47752294617)通过：各平台均通过 14 项安装回归，并在禁止调用 Nix 的条件下直接下载和执行两个真实工具，包含旧源码模式环境变量不能触发构建的验证。
 
 ## 验证与发布顺序
 
