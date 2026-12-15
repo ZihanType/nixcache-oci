@@ -75,3 +75,17 @@
    - 仔细核对待替换片段的首尾换行，避免因末尾多出 `\n` 与原文件保留的换行拼接而意外产生空行。
 3. **严格禁止无意义的空行增删**：
    - 严禁随意在 `import`/`use` 语句、结构体字段、函数大括号前后增删空行。
+
+## Agent skills
+
+### Issue tracker
+
+规格和工单以本地 Markdown 文件保存在 `.scratch/<feature>/`，详见 `docs/agents/issue-tracker.md`。
+
+### Triage labels
+
+普通工单的 `Status` 使用五个默认分诊标签，详见 `docs/agents/triage-labels.md`。
+
+### Domain docs
+
+Nix 二进制缓存采用单一上下文（single-context），共用根目录的 `GLOSSARY.md` 和 `docs/adr/`，详见 `docs/agents/domain.md`。
