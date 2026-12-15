@@ -1,12 +1,9 @@
 // 统计路径独立于索引写入。兼容历史元数据，始终通过 HEAD 核实归档，不下载 NAR。
-use crate::{
-    BuilderError,
-    cli::ReadArgs,
-    nix::filter::NixPathInfoItem,
-    progress::Progress,
-    receipt::{check_entry, content, trust},
-    retention::{Snapshot, invalid},
+use std::{
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    num::NonZeroUsize,
 };
+
 use chrono::Utc;
 use futures_util::{StreamExt, stream};
 use nixcache_cli::DEFAULT_NIXCACHE_REPO;
@@ -18,12 +15,19 @@ use nixcache_oci::{
 use nixcache_oci_backend::{ReqwestTransport, create_tokio_reqwest_client};
 use nixcache_utils::ZstdCodec;
 use serde_json::{Value, from_slice, json, to_vec_pretty};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use tokio::fs;
 
-// 与原统计任务相同的读取预算。每页 100 项，限制历史数量和同时在途的请求。
+use crate::{
+    BuilderError,
+    cli::ReadArgs,
+    nix::filter::NixPathInfoItem,
+    progress::Progress,
+    receipt::{check_entry, content, trust},
+    retention::{Snapshot, invalid},
+};
+
+// 每页 100 项，沿用历史枚举和同时在途的请求上限。
 const PAGE_LIMIT: usize = 200;
-const BUDGET: usize = 30_000;
 const CONCURRENCY: usize = 8;
 type Client = OciClient<ReqwestTransport>;
 
@@ -99,8 +103,7 @@ struct Scan {
     issues: BTreeSet<&'static str>,
     failures: Vec<Value>,
     current_incomplete: bool,
-    exhausted: bool,
-    requests: usize,
+    processed: usize,
     versions: usize,
 }
 
@@ -111,6 +114,28 @@ fn digest(value: &Value) -> Result<&str, BuilderError> {
 }
 
 impl Scan {
+    // 只有成功读到的内容不同才能认定发生变化；读不到时保留真正的失败原因。
+    fn check_snapshot<T: Eq>(
+        &mut self,
+        initial: &T,
+        result: Result<Option<T>, BuilderError>,
+        reference: &str,
+    ) {
+        match result {
+            Ok(Some(value)) if &value == initial => {}
+            Ok(Some(_)) => {
+                self.failure("扫描期间索引或包版本变化", "consistency", reference, false)
+            }
+            other => self.log_failure(
+                "无法复核生产索引或包版本首页",
+                "consistency",
+                reference,
+                false,
+                other.err().as_ref(),
+            ),
+        }
+    }
+
     fn failure(&mut self, message: &'static str, operation: &str, id: &str, current: bool) {
         self.log_failure(message, operation, id, current, None);
     }
@@ -125,14 +150,26 @@ impl Scan {
     ) {
         // 仅记录固定分类、已校验摘要或页号。包含凭据、签名 URL 和响应体的底层错误不出现在日志中。
         self.current_incomplete |= current;
-        self.issues.insert(message);
+        let (message, operation) = if matches!(
+            error,
+            Some(BuilderError::Oci(OciError::Transport(
+                TransportError::RequestBudgetExhausted
+            )))
+        ) {
+            ("已达到统计读取预算", "budget")
+        } else {
+            (message, operation)
+        };
+        if !self.issues.insert(message) && operation == "budget" {
+            return;
+        }
         let (stage, status, attempts) = match error {
             Some(BuilderError::Oci(OciError::Transport(TransportError::HttpStatus {
                 status,
                 ..
             }))) => ("response", Some(status.as_u16()), Some(3)),
             Some(BuilderError::Oci(OciError::Transport(TransportError::InvalidUri { .. }))) => {
-                ("redirect-or-budget", None, None)
+                ("redirect", None, None)
             }
             Some(BuilderError::Oci(OciError::Transport(_))) => ("transport", None, None),
             Some(BuilderError::Oci(
@@ -153,17 +190,6 @@ impl Scan {
             }
             _ => ("validation", None, None),
         };
-        if matches!(
-            error,
-            Some(BuilderError::Oci(OciError::Transport(
-                TransportError::InvalidUri {
-                    reason: "request budget exhausted",
-                    ..
-                }
-            )))
-        ) {
-            self.exhausted = true;
-        }
         let phase = if current { "production" } else { "history" };
         let failure = json!({"phase":phase,"reason":message,"operation":operation,"reference":id,"current":current,"stage":stage,"status":status,"attempts":attempts});
         if self.failures.len() < 10 {
@@ -171,6 +197,7 @@ impl Scan {
         }
         self.failures.push(failure);
     }
+
     fn remember(&mut self, id: &str, size: u64, current: bool, nar: bool, exact: bool) {
         let object = self.objects.entry(id.into()).or_default();
         let conflict = object.size.is_some_and(|s| s != size);
@@ -184,6 +211,7 @@ impl Scan {
             self.failure("同一摘要的大小声明不一致", "size", id, current)
         }
     }
+
     fn enqueue(&mut self, kind: Kind, id: &str, required: bool) {
         if required && kind == Kind::Manifest {
             self.required.insert(id.into());
@@ -193,6 +221,7 @@ impl Scan {
             self.pending.push_back(task);
         }
     }
+
     fn manifest(&mut self, data: &Value, current: bool) -> Result<(), BuilderError> {
         if let Some(items) = data["manifests"].as_array() {
             for item in items {
@@ -241,6 +270,7 @@ impl Scan {
         }
         Ok(())
     }
+
     fn metadata(&mut self, data: &Value, current: bool) -> Result<(), BuilderError> {
         if let Some(items) = data["shards"].as_array() {
             for item in items {
@@ -273,6 +303,7 @@ impl Scan {
         }
         Ok(())
     }
+
     fn accept(
         &mut self,
         (kind, id): Task,
@@ -322,6 +353,7 @@ impl Scan {
             )
         }
     }
+
     async fn drain(&mut self, oci: &Client, current: bool) {
         for head in [false, true] {
             if head {
@@ -336,19 +368,17 @@ impl Scan {
                 }
             }
             while !self.pending.is_empty() {
-                let n = self
-                    .pending
-                    .len()
-                    .min(CONCURRENCY)
-                    .min(BUDGET.saturating_sub(self.requests));
-                if n == 0 || self.exhausted {
+                // 一个对象可能多次访问 HTTP。仅按传输层共享的剩余额度调度。
+                let remaining = oci.transport().remaining_requests().unwrap_or(CONCURRENCY);
+                if remaining == 0 {
                     self.failure("已达到统计读取预算", "budget", "", current);
                     self.pending.clear();
                     return;
                 }
-                self.requests += n;
-                if self.requests % 1000 < n {
-                    println!("已处理 {} 个对象", self.requests)
+                let n = self.pending.len().min(CONCURRENCY).min(remaining);
+                self.processed += n;
+                if self.processed % 1000 < n {
+                    println!("已处理 {} 个对象", self.processed)
                 }
                 let batch = self.pending.drain(..n).collect::<Vec<_>>();
                 let mut results = stream::iter(batch)
@@ -363,6 +393,7 @@ impl Scan {
             }
         }
     }
+
     fn report(&self) -> Value {
         let mut categories = [
             ("A", "当前生产索引引用的 NAR", 0u64, 0usize),
@@ -413,10 +444,10 @@ async fn read(oci: &Client, (kind, id): &Task) -> Result<Option<(u64, Value)>, B
     }
 }
 
-pub async fn run(args: ReadArgs) -> Result<(), BuilderError> {
+pub async fn run(args: ReadArgs, request_budget: NonZeroUsize) -> Result<(), BuilderError> {
     let (repo, registry) = args.oci.resolve(DEFAULT_NIXCACHE_REPO);
     let token = args.auth.resolve_token().await;
-    let transport = ReqwestTransport::inventory(BUDGET).map_err(OciError::from)?;
+    let transport = ReqwestTransport::inventory(request_budget.get()).map_err(OciError::from)?;
     let oci = OciClient::with_transport(
         &registry,
         &repo,
@@ -462,9 +493,18 @@ pub async fn run(args: ReadArgs) -> Result<(), BuilderError> {
     };
     let mut first = None;
     for number in 1..=PAGE_LIMIT {
-        let Ok(items) = page(number).await else {
-            scan.failure("包版本未完整枚举", "versions", &number.to_string(), false);
-            break;
+        let items = match page(number).await {
+            Ok(items) => items,
+            Err(error) => {
+                scan.log_failure(
+                    "包版本未完整枚举",
+                    "versions",
+                    &number.to_string(),
+                    false,
+                    Some(&error),
+                );
+                break;
+            }
         };
         if number == 1 {
             first = Some(items.clone())
@@ -494,19 +534,22 @@ pub async fn run(args: ReadArgs) -> Result<(), BuilderError> {
             current_manifests.contains(&id),
         )
     }
-    if initial.is_none()
-        || baseline().await.ok().flatten().map(|(_, id)| id) != initial
-        || first.is_none()
-        || page(1).await.ok() != first
-    {
-        scan.failure(
-            "扫描期间索引或包版本变化，无法核对一致性",
-            "consistency",
-            "",
-            false,
-        )
+    if let Some(id) = initial {
+        let end = baseline()
+            .await
+            .map(|v| v.map(|(_, id)| id))
+            .map_err(BuilderError::from);
+        scan.check_snapshot(&id, end, "cache-index");
     }
-    let report = json!({"repository":repo,"startedAt":started,"measuredAt":Utc::now(),"inventory":scan.report()});
+    if let Some(items) = first {
+        scan.check_snapshot(&items, page(1).await.map(Some), "1");
+    }
+    let mut inventory = scan.report();
+    if let Some(remaining) = oci.transport().remaining_requests() {
+        inventory["requestBudget"] = json!(request_budget);
+        inventory["requests"] = json!(request_budget.get() - remaining);
+    }
+    let report = json!({"repository":repo,"startedAt":started,"measuredAt":Utc::now(),"inventory":inventory});
     fs::write(args.output, to_vec_pretty(&report)?).await?;
     if !scan.issues.is_empty() {
         return Err(invalid("incomplete inventory; partial report saved"));
@@ -516,7 +559,93 @@ pub async fn run(args: ReadArgs) -> Result<(), BuilderError> {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
     use super::*;
+    use crate::cli::{Cli, Commands};
+
+    #[tokio::test]
+    async fn history_heads_and_final_check_share_the_configured_budget() {
+        // 复现生产上同一批 HEAD 只有前三次请求能发出的情形，服务端索引始终不变。
+        let server = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .respond_with(ResponseTemplate::new(200).insert_header("Content-Length", "1"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"layers":[]}"#))
+            .mount(&server)
+            .await;
+        // 九个对象跨两批。仅当足够再读一次索引时，报告才完整。
+        for limit in [3, 9, 10] {
+            let cli = Cli::try_parse_from([
+                "builder",
+                "inventory",
+                "--output",
+                "unused",
+                "--request-budget",
+                &limit.to_string(),
+            ])
+            .unwrap();
+            let Commands::Inventory { request_budget, .. } = cli.command else {
+                unreachable!()
+            };
+            let transport = ReqwestTransport::inventory(request_budget.get()).unwrap();
+            let client = Client::with_transport(
+                &server.address().to_string(),
+                "test/cache",
+                "",
+                false,
+                transport,
+                Default::default(),
+            )
+            .unwrap();
+            let mut scan = Scan {
+                // 逻辑对象数不能触发旧版三万次上限。
+                processed: 30_000,
+                ..Default::default()
+            };
+            for i in 0..9 {
+                scan.objects.insert(
+                    format!("sha256:{i:064x}"),
+                    Object {
+                        nar: true,
+                        ..Default::default()
+                    },
+                );
+            }
+            scan.drain(&client, false).await;
+            let result = client
+                .manifests()
+                .get_with_digest("cache-index")
+                .await
+                .map(|v| v.map(|(text, _)| text))
+                .map_err(BuilderError::from);
+            scan.check_snapshot(&r#"{"layers":[]}"#.to_owned(), result, "cache-index");
+            let report = scan.report();
+            assert_eq!(report["complete"], limit == 10);
+            assert_eq!(report["categories"][1]["objects"], limit.min(9));
+            if limit < 10 {
+                assert_eq!(report["issues"], json!(["已达到统计读取预算"]));
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_change_is_distinct_from_a_failed_read() {
+        let mut scan = Scan::default();
+        scan.check_snapshot(&"initial", Ok(Some("changed")), "cache-index");
+        scan.check_snapshot(&"initial", Err(invalid("unavailable")), "1");
+        let report = scan.report();
+        assert_eq!(report["complete"], false);
+        assert_eq!(report["failures"][0]["reason"], "扫描期间索引或包版本变化");
+        assert_eq!(
+            report["failures"][1]["reason"],
+            "无法复核生产索引或包版本首页"
+        );
+    }
+
     #[test]
     fn production_wins_and_history_cannot_resurrect_deleted_blobs() {
         let id = format!("sha256:{}", "a".repeat(64));

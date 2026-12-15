@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{num::NonZeroUsize, path::PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use nixcache_cli::{
@@ -23,7 +23,13 @@ pub struct Cli {
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     /// 枚举 GHCR 可读版本并按内容摘要统计实际保存大小
-    Inventory(ReadArgs),
+    Inventory {
+        #[command(flatten)]
+        read: ReadArgs,
+        /// 单次统计的 HTTP 请求上限，沿用原预算，包含认证、分页、重试与重定向
+        #[arg(long, default_value = "30000")]
+        request_budget: NonZeroUsize,
+    },
     /// 在已提交平台索引中选择一个无引用的小型探针
     Probe {
         #[command(flatten)]
@@ -628,6 +634,17 @@ mod tests {
     use clap::CommandFactory;
 
     use super::*;
+
+    #[test]
+    fn inventory_request_budget_is_positive_and_defaults_to_the_original_limit() {
+        let args = ["builder", "inventory", "--output", "report.json"];
+        let Commands::Inventory { request_budget, .. } = Cli::try_parse_from(args).unwrap().command
+        else {
+            unreachable!()
+        };
+        assert_eq!(request_budget.get(), 30_000);
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--request-budget", "0"])).is_err());
+    }
 
     #[test]
     fn test_cli_clap_debug_assert() {

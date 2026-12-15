@@ -326,9 +326,13 @@ try {
   command(bin, ['verify', '--receipt', again.path, '--to', `file://${join(temp, 'verified-build')}?compression=zstd`]);
   command(bin, ['verify', '--receipt', runtime.path, '--probe-only', '--to', `file://${join(temp, 'verified-probe')}`]);
   const inventory=join(temp,'inventory.json');
-  builder(['inventory','--output',inventory]);
+  // 使用非默认预算，确认真实 CLI 和报告记录的是同一份 HTTP 请求额度。
+  const requestBudget = 60000;
+  builder(['inventory','--request-budget',String(requestBudget),'--output',inventory]);
   const totals=JSON.parse(readFileSync(inventory)).inventory;
   assert.equal(totals.complete,true);
+  assert.equal(totals.requestBudget, requestBudget);
+  assert.ok(totals.requests > 0 && totals.requests <= requestBudget);
   assert.equal(totals.categories[0].objects,5);
   console.log('真实隔离 GHCR：上传续期、纯刷新复用、跨平台共享 NAR、dry-run、批次重试和保留内容下载均通过。');
 } finally {

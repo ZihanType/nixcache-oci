@@ -1,5 +1,6 @@
 use std::{
     env,
+    error::Error,
     io::Error as IoError,
     path::Path,
     sync::{
@@ -38,6 +39,12 @@ fn map_reqwest_error(err: reqwest::Error) -> TransportError {
             status,
             message: Some(err.to_string()),
         }
+    } else if matches!(
+        err.source()
+            .and_then(|e| e.downcast_ref::<TransportError>()),
+        Some(TransportError::RequestBudgetExhausted)
+    ) {
+        TransportError::RequestBudgetExhausted
     } else if err.is_builder() || err.is_redirect() {
         TransportError::InvalidUri {
             url: err.url().map(|u| u.to_string()).unwrap_or_default(),
@@ -104,6 +111,13 @@ impl ReqwestTransport {
         }
     }
 
+    /// 统计任务可按剩余额度缩小下一批请求，实际扣减仍由传输层原子执行。
+    pub fn remaining_requests(&self) -> Option<usize> {
+        self.budget
+            .as_ref()
+            .map(|budget| budget.load(Ordering::Relaxed))
+    }
+
     /// 只读统计专用。令牌、分页、HEAD、重试及重定向共用请求预算。
     pub fn inventory(limit: usize) -> Result<Self, TransportError> {
         let budget = Arc::new(AtomicUsize::new(limit));
@@ -112,11 +126,10 @@ impl ReqwestTransport {
             // 每次尝试包括重定向和读取整个元数据正文。
             .timeout(Duration::from_secs(90))
             .redirect(Policy::custom(move |attempt| {
-                if attempt.url().scheme() != "https"
-                    || attempt.previous().len() > 5
-                    || !reserve(&redirects)
-                {
-                    attempt.error("redirect rejected or request budget exhausted")
+                if attempt.url().scheme() != "https" || attempt.previous().len() > 5 {
+                    attempt.error("redirect rejected")
+                } else if !reserve(&redirects) {
+                    attempt.error(TransportError::RequestBudgetExhausted)
                 } else {
                     attempt.follow()
                 }
@@ -139,10 +152,7 @@ impl ReqwestTransport {
             if let Some(budget) = &self.budget
                 && !reserve(budget)
             {
-                return Err(TransportError::InvalidUri {
-                    url: "inventory".into(),
-                    reason: "request budget exhausted",
-                });
+                return Err(TransportError::RequestBudgetExhausted);
             }
             attempt += 1;
             let result = self.read_once(url, headers.clone(), limit).await;
@@ -755,6 +765,38 @@ mod tests {
     use super::{ReqwestTransport, create_tokio_reqwest_client};
 
     #[tokio::test]
+    async fn inventory_distinguishes_denied_redirect_from_exhausted_budget() {
+        use http::HeaderMap;
+        use nixcache_oci::OciTransport;
+        let server = MockServer::start().await;
+        // 用完唯一一次请求。HTTPS 跳转受预算限制，HTTP 跳转仍按原策略拒绝。
+        for scheme in ["https", "http"] {
+            Mock::given(method("HEAD"))
+                .and(path(format!("/{scheme}")))
+                .respond_with(
+                    ResponseTemplate::new(307)
+                        .insert_header("Location", format!("{scheme}://example.invalid/")),
+                )
+                .mount(&server)
+                .await;
+            let transport = ReqwestTransport::inventory(1).unwrap();
+            let url = format!("{}/{scheme}", server.uri());
+            let error = transport.head(&url, HeaderMap::new()).await.unwrap_err();
+            if scheme == "https" {
+                assert!(
+                    matches!(error, TransportError::RequestBudgetExhausted),
+                    "{error:?}"
+                );
+            } else {
+                assert!(
+                    matches!(error, TransportError::InvalidUri { .. }),
+                    "{error:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn inventory_retries_transient_errors_and_shares_the_request_limit() {
         use http::{HeaderMap, StatusCode};
         use nixcache_oci::OciTransport;
@@ -776,12 +818,14 @@ mod tests {
             .mount(&server)
             .await;
         let transport = ReqwestTransport::inventory(3).unwrap();
+        assert_eq!(transport.remaining_requests(), Some(3));
         let (status, _, body) = transport
             .get(&server.uri(), HeaderMap::new(), 1024)
             .await
             .unwrap();
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, "ok");
+        assert_eq!(transport.remaining_requests(), Some(1));
         assert_eq!(
             transport
                 .head(&server.uri(), HeaderMap::new())
@@ -789,6 +833,7 @@ mod tests {
                 .unwrap(),
             StatusCode::FORBIDDEN
         );
+        assert_eq!(transport.remaining_requests(), Some(0));
         assert!(
             transport
                 .clone()

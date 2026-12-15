@@ -4,6 +4,9 @@ inputs:
   kind:
     description: metrics 或 inventory
     required: true
+  request-budget:
+    description: 仅 inventory 使用的 HTTP 请求上限，留空沿用工具默认的 30000 次
+    default: ''
   repo:
     description: GHCR 命名空间，统计存储时使用
     default: ${{ github.repository }}
@@ -48,9 +51,15 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         NIXCACHE_REPO: ${{ inputs.repo }}
         KIND: ${{ inputs.kind }}
+        REQUEST_BUDGET: ${{ inputs.request-budget }}
       run: |
         case "$KIND" in
-          inventory) nixcache-builder inventory --output "$RUNNER_TEMP/ghcr-storage-report.json" ;;
+          inventory)
+            args=()
+            if [[ -n "$REQUEST_BUDGET" ]]; then
+              args+=(--request-budget "$REQUEST_BUDGET")
+            fi
+            nixcache-builder inventory "${args[@]}" --output "$RUNNER_TEMP/ghcr-storage-report.json" ;;
           metrics) nixcache-builder metrics --directory "$RUNNER_TEMP/upload-metrics" \
             --expected "$RUNNER_TEMP/expected.json" --output "$RUNNER_TEMP/upload-report.json" ;;
           *) exit 1 ;;

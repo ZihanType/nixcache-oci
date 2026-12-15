@@ -34,7 +34,10 @@ async fn main() -> Result<(), BuilderError> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Inventory(args) => inventory::run(args).await?,
+        Commands::Inventory {
+            read,
+            request_budget,
+        } => inventory::run(read, request_budget).await?,
         Commands::Probe {
             read,
             system,

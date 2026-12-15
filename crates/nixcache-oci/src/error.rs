@@ -10,6 +10,9 @@ use crate::backend::{RegistryEndpointError, RegistryKind};
 
 #[derive(Error, Debug)]
 pub enum TransportError {
+    #[error("HTTP request budget exhausted")]
+    RequestBudgetExhausted,
+
     #[error("I/O transport failure: {0}")]
     Io(#[from] IoError),
 
