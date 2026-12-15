@@ -36,7 +36,7 @@ pub use types::{
     BuildReceipt, BuildStats, CACHE_INDEX_VERSION, IndexEntry, IndexValidationLimits,
     JobSummaryMetadata, NUM_SHARDS, NarDigest, NarInfoMeta, OriginMetadata, RECEIPT_VERSION,
     RUN_SESSION_VERSION, SCHEMA_VERSION_V8, ShardDataPayload, ShardDescriptor,
-    ShardedArchCacheIndexData, StoreHash, SystemArch,
+    ShardedArchCacheIndexData, StoreHash, SystemArch, validate_store_path,
 };
 
 #[cfg(test)]

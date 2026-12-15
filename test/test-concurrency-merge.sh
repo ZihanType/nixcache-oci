@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export NIXCACHE_UNSIGNED=true
 # test-concurrency-merge.sh — Test concurrency merge, idempotency & multi-arch GC aggregation
 
 set -euo pipefail
@@ -87,7 +88,7 @@ for worker_id in {1..12}; do
     RECEIPT_FILE="$RECEIPTS_DIR/receipt-worker-${worker_id}-${SYS}.json"
     
     python3 - "$worker_id" "$SYS" "$RECEIPT_FILE" << 'PYEOF' &
-import json, sys
+import os, json, sys
 
 worker_id = int(sys.argv[1])
 sys_name = sys.argv[2]
@@ -141,7 +142,13 @@ active_roots = [
 ]
 
 receipt = {
-    'version': 7,
+    'version': 8,
+        'upload_complete': True,
+        'observed_paths': list(entries),
+        'capture': {'attempt': int(os.environ['GITHUB_RUN_ATTEMPT']) if 'GITHUB_RUN_ATTEMPT' in os.environ else None, 'roots': [], 'runtime': [], 'paths': [
+            {'path': item['narinfo_meta']['store_path'], 'narHash': item['narinfo_meta']['nar_hash'], 'narSize': item['nar_size']}
+            for item in entries.values()
+        ]},
     'system': sys_name,
     'repo': 'concurrency-test/cache',
     'origin': {
@@ -149,7 +156,7 @@ receipt = {
         'job_id': f'worker-{worker_id}'
     },
     'timestamp': '2026-08-28T00:00:00Z',
-    'public_key': 'test-concurrency-key:AAAA=',
+    'public_key': None,
     'new_entries': entries,
     'active_gc_roots': active_roots,
     'stats': {

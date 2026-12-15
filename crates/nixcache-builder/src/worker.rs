@@ -1,24 +1,16 @@
-use std::{
-    collections::{HashMap, HashSet},
-    env,
-    path::Path,
-    process::Stdio,
-    time::Duration,
-};
+use std::{collections::HashMap, env, path::Path, process::Stdio, time::Duration};
 
-use chrono::Utc;
-use nixcache_core::{BuildReceipt, BuildStats, IndexEntry, OriginMetadata, StoreHash, SystemArch};
+use futures_util::{StreamExt, TryStreamExt, stream};
+use nixcache_core::{IndexEntry, StoreHash, SystemArch};
 use nixcache_oci::{OciClient, OciTransport, RegistryCredentials};
-use nixcache_oci_backend::create_tokio_reqwest_client;
-use tokio::{fs, process::Child, time::sleep};
-use tracing::{error, info, warn};
+use tokio::{process::Child, time::sleep};
+use tracing::{info, warn};
 
 use crate::{
     env_injector::NixEnvInjector,
     error::{BuilderError, ProxyDaemonError},
-    nix::{self, BuildConfig, CaptureMode, ClosureEngine, driver::get_own_public_key},
-    session::init::find_proxy_binary,
-    summary::write_worker_step_summary,
+    nix::{self, BuildConfig, CaptureMode, driver::get_own_public_key},
+    session::{SessionCaptureOptions, init::find_proxy_binary, run_session_capture},
 };
 
 pub struct ProxyGuard {
@@ -142,45 +134,23 @@ pub async fn setup_self_substituter(
     Ok(ProxyGuard { child: proxy_child })
 }
 
-pub async fn fetch_remote_arch_hashes<T: OciTransport + Clone>(
+pub async fn fetch_baseline<T: OciTransport + Clone>(
     oci: &OciClient<T>,
     system: &SystemArch,
-    baseline_tag: &str,
-) -> HashSet<StoreHash> {
-    let mut own_hashes = HashSet::new();
-
-    if let Ok(Some((root_data, _))) = oci.indexes().get_sharded_root(baseline_tag, system).await {
-        let non_empty_shards: Vec<_> = root_data
-            .shards
-            .iter()
-            .filter(|s| s.entry_count > 0 && !s.blob_digest.is_empty())
-            .cloned()
-            .collect();
-
-        let futures = non_empty_shards.into_iter().map(|descriptor| {
-            let oci = oci.clone();
-            async move { oci.indexes().get_shard_data(&descriptor, system).await.ok() }
-        });
-        let payloads = futures_util::future::join_all(futures).await;
-        for payload in payloads.into_iter().flatten() {
-            own_hashes.extend(payload.entries.into_keys());
-        }
+    tag: &str,
+) -> Result<HashMap<StoreHash, IndexEntry>, BuilderError> {
+    let Some((root, _)) = oci.indexes().get_committed_root(tag, system).await? else {
+        return Ok(HashMap::new());
+    };
+    // 不把分片读取失败解释为空缓存，否则会重复上传已有 NAR。
+    let mut entries = HashMap::new();
+    let mut reads = stream::iter(root.shards.iter().filter(|s| !s.is_empty()))
+        .map(|shard| async move { oci.indexes().get_shard_data(shard, system).await })
+        .buffer_unordered(oci.limits().max_parallel_index_reads() as usize);
+    while let Some(shard) = reads.try_next().await? {
+        entries.extend(shard.entries);
     }
-
-    own_hashes
-}
-
-#[cfg(test)]
-pub async fn fetch_remote_cache_hashes<T: OciTransport + Clone>(
-    oci: &OciClient<T>,
-    baseline_tag: &str,
-) -> HashSet<StoreHash> {
-    let mut own_hashes = HashSet::new();
-    for sys in SystemArch::all() {
-        let hashes = fetch_remote_arch_hashes(oci, &sys, baseline_tag).await;
-        own_hashes.extend(hashes);
-    }
-    own_hashes
+    Ok(entries)
 }
 
 #[derive(Clone)]
@@ -208,19 +178,6 @@ pub async fn run_build_worker(opts: &BuildWorkerOptions<'_>) -> Result<(), Build
         "Starting worker build for system: {} | Repo: {}/{}",
         system, opts.registry, opts.repo
     );
-    let origin = {
-        let run_id = env::var("GITHUB_RUN_ID")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok());
-        let job_id = env::var("GITHUB_JOB")
-            .ok()
-            .filter(|value| !value.trim().is_empty());
-        match (run_id, job_id) {
-            (None, None) => None,
-            (run_id, job_id) => Some(OriginMetadata { run_id, job_id }),
-        }
-    };
-
     // 1. 启动自替代代理并注入 NIX_CONFIG
     let mut proxy_guard = setup_self_substituter(
         opts.repo,
@@ -241,174 +198,35 @@ pub async fn run_build_worker(opts: &BuildWorkerOptions<'_>) -> Result<(), Build
     let output_paths = nix::build_outputs(&discovered).await?;
     info!("Built {} top-level output path(s)", output_paths.len());
 
-    // 4. 获取已有远端 hashes
-    let oci = create_tokio_reqwest_client(
-        opts.registry,
-        opts.repo,
-        opts.credentials.clone(),
-        true,
-        Default::default(),
-    )?;
-    let own_hashes = fetch_remote_arch_hashes(&oci, &system, opts.baseline_tag).await;
-    info!(
-        "Remote index '{}' contains {} previously-cached entries for {}",
-        opts.baseline_tag,
-        own_hashes.len(),
-        system,
-    );
-
-    let own_hashes_vec: Vec<String> = own_hashes.iter().map(ToString::to_string).collect();
-
-    // 5. 查找本地新构建的路径并执行端到端无盘流式并行 Export
-    let upload_list = nix::find_locally_built_paths(&output_paths, &own_hashes_vec).await?;
-
-    let mut new_entries: HashMap<StoreHash, IndexEntry> = HashMap::new();
-    let mut uploaded_count = 0;
-    let mut total_bytes_uploaded = 0u64;
-    let mut upload_complete = true;
-
-    if !upload_list.is_empty() {
-        info!(
-            "Locally-built paths to export & upload in parallel: {} (concurrency: {})",
-            upload_list.len(),
-            opts.export_concurrency
-        );
-        let export_config = nix::ParallelExportConfig {
-            concurrency: opts.export_concurrency,
-            signing_key_file: opts.signing_key_file.map(|s| s.to_string()),
-            strict: opts.strict,
-            upload_config: nixcache_oci::UploadConfig::default(),
-            system,
-            origin: origin.clone(),
-        };
-
-        let report =
-            nix::ParallelExporter::export_and_upload_paths(&upload_list, &oci, &export_config)
-                .await?;
-
-        for exported in report.successful {
-            new_entries.insert(exported.store_hash, exported.index_entry);
-            uploaded_count += 1;
-            total_bytes_uploaded += exported.file_size;
-        }
-
-        upload_complete = report.failed.is_empty();
-        if !report.failed.is_empty() {
-            for (path, err) in &report.failed {
-                error!("Failed to export & upload {}: {}", path, err);
-            }
-            if opts.strict {
-                return Err(BuilderError::ParallelExportFailed {
-                    failed_count: report.failed.len(),
-                });
-            }
-        }
-    } else {
-        info!("Nothing to upload — every path has an external or existing signature");
-    }
-
-    // 6. 本地 Proxy 热注册 (Tier 0)
-    if !new_entries.is_empty()
-        && let Ok(client) = reqwest::Client::builder()
-            .timeout(Duration::from_millis(500))
-            .connect_timeout(Duration::from_millis(200))
-            .build()
-        && let Ok(resp) = client
-            .get("http://127.0.0.1:37515/nix-cache-info")
-            .send()
-            .await
-        && resp.status().is_success()
-        && let Ok(reg_resp) = client
-            .post("http://127.0.0.1:37515/_session/register")
-            .json(&new_entries)
-            .send()
-            .await
-        && reg_resp.status().is_success()
-    {
-        info!(
-            "Successfully hot-registered {} entries to local proxy at http://127.0.0.1:37515",
-            new_entries.len()
-        );
-    }
-
-    // 7. 关闭代理并恢复配置
-    proxy_guard.stop().await;
-
-    // 7. 提取 active_gc_roots
-    let mut active_gc_roots: Vec<StoreHash> = Vec::new();
-    for p in &output_paths {
-        if let Some(file_name) = Path::new(p).file_name().and_then(|n| n.to_str())
-            && file_name.len() >= 32
-            && let Ok(sh) = StoreHash::parse(&file_name[..32])
-        {
-            active_gc_roots.push(sh);
-        }
-    }
-    active_gc_roots.sort();
-    active_gc_roots.dedup();
-
-    let pub_key = get_own_public_key(opts.signing_key_file).await;
-
-    let stats = BuildStats {
-        discovered_outputs: discovered.len(),
-        built_paths: output_paths.len(),
-        uploaded_blobs: uploaded_count,
-        total_bytes_uploaded,
-        substituted_paths: 0,
-    };
-
-    // 构建入口也要记录已复用的私有运行依赖，重复构建才能续期。
-    let closure = ClosureEngine::compute_candidate_closure(
-        &output_paths,
-        None,
-        CaptureMode::RuntimeClosure,
-        true,
-    )
-    .await?;
-    let mut observed_paths: Vec<_> = closure
-        .items
-        .iter()
-        .filter_map(|item| item.store_hash())
-        .filter(|hash| own_hashes.contains(hash) || new_entries.contains_key(hash))
-        .collect();
-    observed_paths.sort_unstable();
-    observed_paths.dedup();
-    let mut receipt = BuildReceipt::new(
-        system,
-        opts.repo.to_string(),
-        Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        pub_key,
-        new_entries,
-        active_gc_roots,
-        stats,
-        origin,
-    )?;
-    receipt.observed_paths = Some(observed_paths);
-    receipt.upload_complete = Some(upload_complete);
-
-    if let Some(parent) = opts.output_receipt_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).await?;
-    }
-
-    let receipt_json = serde_json::to_string(&receipt)?;
-    fs::write(opts.output_receipt_path, receipt_json).await?;
-
-    info!(
-        "Build receipt written to {:?} (system: {}, uploaded: {} blobs)",
-        opts.output_receipt_path, system, uploaded_count
-    );
-
-    write_worker_step_summary(
-        system.as_str(),
-        discovered.len(),
-        output_paths.len(),
-        upload_list.len(),
-        uploaded_count,
-    )
+    let job = env::var("GITHUB_JOB").unwrap_or_else(|_| "build".to_string());
+    let result = run_session_capture(&SessionCaptureOptions {
+        build_json: None,
+        probe: None,
+        repo: opts.repo,
+        registry: opts.registry,
+        run_id: env::var("GITHUB_RUN_ID")
+            .ok()
+            .and_then(|id| id.parse().ok())
+            .unwrap_or(0),
+        job_id: &job,
+        system_opt: Some(system.as_str()),
+        signing_key_file: opts.signing_key_file,
+        credentials: opts.credentials.clone(),
+        baseline_tag: opts.baseline_tag,
+        output_receipt_path: Some(opts.output_receipt_path),
+        proxy_url: None,
+        snapshot_before: None,
+        export_concurrency: opts.export_concurrency,
+        explicit_paths: &output_paths,
+        out_link_pattern: Some(""),
+        targets_expr: None,
+        capture_mode: CaptureMode::RuntimeClosure,
+        strict_closure: true,
+        workspace_root: Path::new("."),
+    })
     .await;
-    Ok(())
+    proxy_guard.stop().await;
+    result
 }
 
 #[cfg(test)]
@@ -421,7 +239,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_fetch_remote_arch_hashes_empty() {
+    async fn test_fetch_baseline_empty() {
         let transport = MockRouterTransport::default();
         let client = OciClient::with_transport(
             "example.com",
@@ -432,13 +250,14 @@ mod tests {
             Default::default(),
         )
         .unwrap();
-        let hashes =
-            fetch_remote_arch_hashes(&client, &SystemArch::X86_64Linux, "cache-index").await;
+        let hashes = fetch_baseline(&client, &SystemArch::X86_64Linux, "cache-index")
+            .await
+            .unwrap();
         assert!(hashes.is_empty());
     }
 
     #[tokio::test]
-    async fn test_fetch_remote_arch_hashes_populated() {
+    async fn test_fetch_baseline_populated() {
         let transport = MockRouterTransport::default();
         let client = OciClient::with_transport(
             "example.com",
@@ -486,27 +305,25 @@ mod tests {
 
         client
             .indexes()
-            .push_sharded_root("cache-index-x86_64-linux", &root_data)
+            .push_sharded_root("cache-index", &root_data)
             .await
             .unwrap();
 
-        let hashes =
-            fetch_remote_arch_hashes(&client, &SystemArch::X86_64Linux, "cache-index").await;
+        let hashes = fetch_baseline(&client, &SystemArch::X86_64Linux, "cache-index")
+            .await
+            .unwrap();
         assert_eq!(hashes.len(), 1);
-        assert!(hashes.contains(&h1));
+        assert!(hashes.contains_key(&h1));
 
         client
             .indexes()
-            .push_sharded_root("cache-index-e2e-x86_64-linux", &root_data)
+            .push_sharded_root("cache-index-e2e", &root_data)
             .await
             .unwrap();
-        let e2e_hashes =
-            fetch_remote_arch_hashes(&client, &SystemArch::X86_64Linux, "cache-index-e2e").await;
+        let e2e_hashes = fetch_baseline(&client, &SystemArch::X86_64Linux, "cache-index-e2e")
+            .await
+            .unwrap();
         assert_eq!(e2e_hashes.len(), 1);
-        assert!(e2e_hashes.contains(&h1));
-
-        let all_hashes = fetch_remote_cache_hashes(&client, "cache-index").await;
-        assert_eq!(all_hashes.len(), 1);
-        assert!(all_hashes.contains(&h1));
+        assert!(e2e_hashes.contains_key(&h1));
     }
 }

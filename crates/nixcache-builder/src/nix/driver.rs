@@ -17,6 +17,7 @@ use crate::{
     env_injector::NixEnvInjector,
     error::{BuilderError, NixExecError},
     nix::filter::{NixArtifactFilter, NixArtifactFilterContext, NixPathInfoItem},
+    verification::requisites,
 };
 
 #[derive(Serialize, Deserialize, ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -601,42 +602,8 @@ impl NixCli {
             derivers.sort();
             derivers.dedup();
 
-            for chunk in derivers.chunks(128) {
-                let mut cmd = Command::new("nix-store");
-                cmd.args(["--query", "--requisites"]);
-                for drv in chunk {
-                    cmd.arg(drv);
-                }
-
-                if let Ok(output) = cmd.output().await
-                    && output.status.success()
-                {
-                    for line in String::from_utf8_lossy(&output.stdout).lines() {
-                        let trimmed = line.trim();
-                        if trimmed.starts_with("/nix/store/") {
-                            build_paths.insert(trimmed.to_string());
-                        }
-                    }
-                } else {
-                    let mut path_info_cmd = Command::new("nix");
-                    path_info_cmd.args(["path-info", "--recursive"]);
-                    for drv in chunk {
-                        path_info_cmd.arg(drv);
-                    }
-                    if let Ok(pi_out) = path_info_cmd.output().await
-                        && pi_out.status.success()
-                    {
-                        for line in String::from_utf8_lossy(&pi_out.stdout).lines() {
-                            let trimmed = line.trim();
-                            if trimmed.starts_with("/nix/store/") {
-                                build_paths.insert(trimmed.to_string());
-                            }
-                        }
-                    }
-                }
-            }
+            build_paths.extend(requisites(&derivers).await?);
         }
-
         let mut result: Vec<String> = build_paths.into_iter().collect();
         result.sort();
         Ok(result)

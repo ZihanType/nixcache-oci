@@ -1190,6 +1190,7 @@ dependencies = [
  "nixcache-utils",
  "num_cpus",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

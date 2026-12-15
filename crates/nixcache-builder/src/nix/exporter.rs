@@ -10,14 +10,15 @@ use async_compression::tokio::write::ZstdEncoder;
 use chrono::Utc;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{IndexEntry, NarDigest, NarInfoMeta, OriginMetadata, StoreHash, SystemArch};
-use nixcache_oci::{OciClient, TransportError, UploadConfig, backend::RegistryKind};
+use nixcache_oci::{OciClient, OciError, TransportError, UploadConfig, backend::RegistryKind};
 use nixcache_oci_backend::ReqwestTransport;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::Command,
+    time::sleep,
 };
 use tokio_util::io::ReaderStream;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use crate::{
     error::{BuilderError, CompressionError, NarInfoParseError, NixExecError, SigningError},
@@ -26,6 +27,25 @@ use crate::{
         filter::NixPathInfoItem,
     },
 };
+
+fn transient(error: &OciError) -> bool {
+    match error {
+        OciError::Transport(
+            TransportError::Timeout { .. }
+            | TransportError::ConnectionFailed { .. }
+            | TransportError::Io(_),
+        ) => true,
+        OciError::BlobCheckFailed(status)
+        | OciError::BlobUploadFailed(status)
+        | OciError::ManifestFetchFailed(status)
+        | OciError::ManifestPushFailed(status)
+        | OciError::Transport(TransportError::HttpStatus { status, .. }) => {
+            status.is_server_error() || status.as_u16() == 429
+        }
+        OciError::ResumableUploadFailed { source, .. } => transient(source),
+        _ => false,
+    }
+}
 
 /// 导出管道环形缓冲区大小 (256KB)
 pub const DUPLEX_BUFFER_SIZE: usize = 256 * 1024;
@@ -173,14 +193,27 @@ impl ParallelExporter {
             let origin = config.origin.clone();
 
             async move {
-                let res = Self::export_single_item_stream(
-                    &item,
-                    &oci_client,
-                    &upload_config,
-                    system,
-                    origin,
-                )
-                .await;
+                // 只重试当前失败路径，首次失败后分别等待两秒和四秒。
+                let mut delays = [2, 4].into_iter();
+                let res = loop {
+                    let result = Self::export_single_item_stream(
+                        &item,
+                        &oci_client,
+                        &upload_config,
+                        system,
+                        origin.clone(),
+                    )
+                    .await;
+                    if let Err(BuilderError::Oci(error)) = &result
+                        && transient(error)
+                        && let Some(seconds) = delays.next()
+                    {
+                        warn!("重试 {}，等待 {seconds} 秒", item.path);
+                        sleep(Duration::from_secs(seconds)).await;
+                        continue;
+                    }
+                    break result;
+                };
                 (item.path.clone(), res)
             }
         }));
@@ -199,11 +232,15 @@ impl ParallelExporter {
                     report.successful.push(exported);
                 }
                 Err(e) => {
-                    error!("  [FAIL] Failed to export {}: {}", path, e);
                     if config.strict {
                         return Err(e);
                     }
-                    report.failed.push((path, e.to_string()));
+                    // 注册表上传地址可能包含临时查询参数，诊断仅保留此前的错误信息。
+                    let mut message = e.to_string();
+                    if let Some(offset) = message.find('?') {
+                        message.truncate(offset);
+                    }
+                    report.failed.push((path, message));
                 }
             }
         }
@@ -449,7 +486,7 @@ impl ParallelExporter {
             }
             let status = cmd.status().await?;
             if !status.success() {
-                warn!("Signing command returned non-zero status, continuing...");
+                return Err(NixExecError::Execution("nix store sign failed".to_string()).into());
             }
         }
         Ok(())

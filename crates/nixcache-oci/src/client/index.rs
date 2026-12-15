@@ -5,6 +5,7 @@ use http::{HeaderValue, StatusCode};
 use nixcache_core::{
     NUM_SHARDS, ShardDataPayload, ShardDescriptor, ShardedArchCacheIndexData, SystemArch,
 };
+use std::collections::HashMap;
 use tracing::info;
 
 use super::{ManifestCasCondition, OciClient, endpoint};
@@ -14,8 +15,9 @@ use crate::{
     error::{OciError, TransportError},
     manifest::{
         CacheLayerMediaTypeV8, EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, OCI_IMAGE_INDEX_MEDIA_TYPE,
-        OciArtifactManifest, OciDescriptor, OciImageIndex, OciImageManifest,
-        ShardedArchIndexManifestParams, build_sharded_arch_index_manifest,
+        OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciArtifactManifest, OciDescriptor, OciImageIndex,
+        OciImageManifest, OciPlatform, ShardedArchIndexManifestParams,
+        build_sharded_arch_index_manifest,
     },
     transport::OciTransport,
 };
@@ -76,6 +78,15 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
             return Ok(Some((root_data, sub_digest)));
         }
 
+        self.get_committed_root(tag, system).await
+    }
+
+    /// 发布与捕获只信任已提交的顶层索引。独立的架构标签可能来自未完成的发布。
+    pub async fn get_committed_root(
+        &self,
+        tag: &str,
+        system: &SystemArch,
+    ) -> Result<Option<(ShardedArchCacheIndexData, String)>, OciError> {
         let artifact = match self.client.manifests().fetch_artifact(tag).await? {
             Some(artifact) => artifact,
             None => return Ok(None),
@@ -104,18 +115,8 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
                             .to_string(),
                     });
                 }
-                let (manifest_json, _) = self
-                    .client
-                    .manifests()
-                    .get_with_digest_and_size(&descriptor.digest, descriptor.size)
-                    .await?
-                    .ok_or_else(|| OciError::SubManifestMissing {
-                        digest: descriptor.digest.clone(),
-                    })?;
-                let sub_manifest: OciImageManifest = serde_json::from_str(&manifest_json)?;
-                sub_manifest.validate_for(self.client.limits(), &descriptor.digest)?;
                 let root_data = self
-                    .decode_root_manifest(&sub_manifest, system, &descriptor.digest)
+                    .get_sharded_root_by_descriptor(descriptor, system)
                     .await?;
                 Ok(Some((root_data, artifact.digest)))
             }
@@ -131,20 +132,20 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         descriptor: &OciDescriptor,
         system: &SystemArch,
     ) -> Result<ShardedArchCacheIndexData, OciError> {
-        let artifact = self
-            .client
-            .manifests()
-            .fetch_artifact(&descriptor.digest)
-            .await?
-            .ok_or_else(|| OciError::SubManifestMissing {
-                digest: descriptor.digest.clone(),
-            })?;
-        let OciArtifactManifest::Manifest(manifest) = artifact.manifest else {
-            return Err(OciError::InvalidDescriptor {
-                target: descriptor.digest.clone(),
-                details: "expected an architecture manifest".into(),
-            });
-        };
+        let manifests = self.client.manifests();
+        // 旧版发布器用 0 表示未知长度。仍校验清单摘要及内层描述符，非零长度必须精确匹配。
+        let (body, _) = if descriptor.size == 0 {
+            manifests.get_with_digest(&descriptor.digest).await?
+        } else {
+            manifests
+                .get_with_digest_and_size(&descriptor.digest, descriptor.size)
+                .await?
+        }
+        .ok_or_else(|| OciError::SubManifestMissing {
+            digest: descriptor.digest.clone(),
+        })?;
+        let manifest: OciImageManifest = serde_json::from_str(&body)?;
+        manifest.validate_for(self.client.limits(), &descriptor.digest)?;
         self.decode_root_manifest(&manifest, system, &descriptor.digest)
             .await
     }
@@ -204,6 +205,15 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         tag: &str,
         root_data: &ShardedArchCacheIndexData,
     ) -> Result<String, OciError> {
+        Ok(self.push_arch_manifest(tag, root_data).await?.digest)
+    }
+
+    /// 在同一份序列化结果上计算摘要和长度，供顶层多平台索引引用。
+    pub async fn push_arch_manifest(
+        &self,
+        tag: &str,
+        root_data: &ShardedArchCacheIndexData,
+    ) -> Result<OciDescriptor, OciError> {
         root_data.validate_structure()?;
         let (root_blob_digest, root_compressed_size, _) =
             self.client.blobs().push_zstd_metadata(root_data).await?;
@@ -217,7 +227,22 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         });
         let manifest_json = manifest.to_json_string()?;
         self.client.manifests().put(tag, &manifest_json).await?;
-        Ok(endpoint::compute_sha256_digest(manifest_json.as_bytes()))
+        Ok(OciDescriptor {
+            media_type: OCI_IMAGE_MANIFEST_MEDIA_TYPE.into(),
+            digest: endpoint::compute_sha256_digest(manifest_json.as_bytes()),
+            size: manifest_json.len() as u64,
+            platform: Some(OciPlatform::from_system(&root_data.system)),
+            annotations: Some(HashMap::from([
+                (
+                    "org.nixos.nixcache.system".into(),
+                    root_data.system.to_string(),
+                ),
+                (
+                    "org.nixos.nixcache.merkle_root".into(),
+                    root_data.merkle_root.clone(),
+                ),
+            ])),
+        })
     }
 
     pub async fn push_sharded_root_cas(

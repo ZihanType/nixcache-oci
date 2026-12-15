@@ -22,6 +22,17 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// 从回环代理下载到全新文件缓存并验证整个运行时闭包
+    Verify {
+        #[arg(long)]
+        receipt: PathBuf,
+        #[arg(long, default_value = "http://127.0.0.1:37515")]
+        from: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        probe_only: bool,
+    },
     /// Manage workflow-run session lifecycle (init, capture, clean)
     Session(SessionCli),
 
@@ -82,6 +93,11 @@ pub struct SessionInitArgs {
 
 #[derive(Parser, Debug, Clone, Default)]
 pub struct SessionCaptureArgs {
+    /// 从 nix build --json 捕获运行时闭包及已实现的构建依赖
+    #[arg(long)]
+    pub build_json: Option<PathBuf>,
+    #[arg(long, requires = "build_json")]
+    pub probe: Option<String>,
     #[command(flatten)]
     pub oci: OciTargetArgs,
 

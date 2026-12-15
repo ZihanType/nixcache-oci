@@ -9,16 +9,16 @@ use std::{
 use chrono::{Duration, Utc};
 use futures_util::{StreamExt, stream};
 use nixcache_core::{
-    BuildReceipt, CoreError, IndexEntry, ShardDataPayload, ShardDescriptor,
-    ShardedArchCacheIndexData, StoreHash, SystemArch, UploadLedger, partition_entries_by_shard,
+    CoreError, IndexEntry, ShardDataPayload, ShardDescriptor, ShardedArchCacheIndexData, StoreHash,
+    SystemArch, UploadLedger, partition_entries_by_shard,
 };
 use nixcache_oci::{
-    NarReclaimStatus, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciArtifactManifest, OciClient, OciDescriptor,
-    OciImageIndex, OciPlatform, OciTransport, RegistryCredentials, UPLOAD_LEDGER_ANNOTATION,
-    build_image_index,
+    NarReclaimStatus, OciArtifactManifest, OciClient, OciDescriptor, OciImageIndex, OciTransport,
+    RegistryCredentials, UPLOAD_LEDGER_ANNOTATION, build_image_index,
 };
 use nixcache_oci_backend::create_tokio_reqwest_client;
-use serde_json::{from_slice, json};
+use serde_json::json;
+#[cfg(test)]
 use tokio::fs;
 use tracing::info;
 
@@ -27,27 +27,27 @@ use crate::{
     error::BuilderError,
     gc_report::GcReport,
     progress::Progress,
-    promote::collect_receipt_files,
+    receipt::read_all,
 };
 
 // 小批并发元数据操作；不复制已有 NAR 字节，也不并发修改顶层索引。
 const METADATA_CONCURRENCY: usize = 8;
 const BASELINE_TAG: &str = "cache-index";
 
-struct ArchSnapshot {
-    root: ShardedArchCacheIndexData,
+pub(crate) struct ArchSnapshot {
+    pub(crate) root: ShardedArchCacheIndexData,
     descriptor: Option<OciDescriptor>,
     baseline: HashMap<StoreHash, IndexEntry>,
-    entries: HashMap<StoreHash, IndexEntry>,
+    pub(crate) entries: HashMap<StoreHash, IndexEntry>,
 }
 
-struct Snapshot {
-    index: OciImageIndex,
-    arches: BTreeMap<SystemArch, ArchSnapshot>,
+pub(crate) struct Snapshot {
+    pub(crate) index: OciImageIndex,
+    pub(crate) arches: BTreeMap<SystemArch, ArchSnapshot>,
 }
 
 impl Snapshot {
-    async fn load<T: OciTransport + Clone>(
+    pub(crate) async fn load<T: OciTransport + Clone>(
         oci: &OciClient<T>,
         tag: &str,
         progress: &Progress,
@@ -185,28 +185,16 @@ impl Snapshot {
                 arch.root.last_promoted_run = env::var("GITHUB_RUN_ID")
                     .ok()
                     .and_then(|value| value.parse().ok());
-                let digest = progress
+                let descriptor = progress
                     .wait(
                         &format!("写入暂存平台索引 {system}"),
-                        oci.indexes().push_sharded_root(
+                        oci.indexes().push_arch_manifest(
                             &format!("nixcache-staging-{tag}-{system}"),
                             &arch.root,
                         ),
                     )
                     .await?;
-                arch.descriptor = Some(OciDescriptor {
-                    media_type: OCI_IMAGE_MANIFEST_MEDIA_TYPE.into(),
-                    digest,
-                    size: 0,
-                    platform: Some(OciPlatform::from_system(system)),
-                    annotations: Some(HashMap::from([
-                        ("org.nixos.nixcache.system".into(), system.to_string()),
-                        (
-                            "org.nixos.nixcache.merkle_root".into(),
-                            arch.root.merkle_root.clone(),
-                        ),
-                    ])),
-                });
+                arch.descriptor = Some(descriptor);
             }
             descriptors.push(
                 arch.descriptor
@@ -283,43 +271,11 @@ pub async fn run_retained_promote(
     }
     let mut observed = HashSet::new();
     let mut incoming_nars = HashSet::new();
-    let files = collect_receipt_files(paths).await;
-    if files.is_empty() {
-        return Err(invalid("tracked promotion requires receipts"));
-    }
-    let receipts_total = files.len();
-    let receipts = progress
-        .collect(
-            "读取上传回执",
-            receipts_total,
-            stream::iter(files).then(|path| async {
-                let receipt = from_slice(&fs::read(path).await?)?;
-                Ok::<BuildReceipt, BuilderError>(receipt)
-            }),
-        )
-        .await?;
+    let receipts = read_all(paths, &oci, &snapshot).await?;
     progress
-        .wait("校验并合并上传回执", async {
+        .wait("合并已验证回执", async {
             for receipt in receipts {
-                receipt.validate_structure()?;
-                if receipt.upload_complete != Some(true) {
-                    return Err(invalid(
-                        "receipt reports incomplete or unverified uploads; capture again",
-                    ));
-                }
-                if oci.driver().canonicalize_repository(&receipt.repo) != oci.repo() {
-                    return Err(invalid("receipt belongs to another repository"));
-                }
-                let seen = receipt.observed_paths.ok_or_else(|| {
-                    invalid("receipt lacks observed_paths; recapture with current tools")
-                })?;
-                let seen = seen.into_iter().collect::<HashSet<_>>();
-                if receipt.new_entries.keys().any(|hash| !seen.contains(hash)) {
-                    return Err(invalid(
-                        "receipt omitted an uploaded path from observed_paths",
-                    ));
-                }
-                observed.extend(seen);
+                observed.extend(receipt.observed_paths.into_iter().flatten());
                 let arch = snapshot
                     .arches
                     .entry(receipt.system)
@@ -594,7 +550,7 @@ async fn retained_gc(
     Ok(())
 }
 
-fn invalid(details: &str) -> BuilderError {
+pub(crate) fn invalid(details: &str) -> BuilderError {
     CoreError::InvalidIndex {
         details: details.into(),
     }
@@ -603,6 +559,7 @@ fn invalid(details: &str) -> BuilderError {
 
 #[cfg(test)]
 mod tests {
+    use nixcache_core::BuildReceipt;
     use std::collections::HashMap;
 
     use nixcache_core::BuildStats;

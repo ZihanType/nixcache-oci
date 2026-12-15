@@ -18,6 +18,19 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         Self { client }
     }
 
+    pub async fn head_size(&self, digest: &str) -> Result<Option<u64>, OciError> {
+        let url = endpoint::blob_url(self.client.endpoint(), self.client.repo(), digest);
+        let (status, headers) = self
+            .client
+            .request_head_with_auth_retry(&url, "head blob")
+            .await?;
+        match status {
+            http::StatusCode::OK => Ok(parse_content_length(&headers)?),
+            http::StatusCode::NOT_FOUND => Ok(None),
+            _ => Err(OciError::BlobCheckFailed(status)),
+        }
+    }
+
     pub async fn head(&self, digest: &str) -> Result<bool, OciError> {
         let url = endpoint::blob_url(self.client.endpoint(), self.client.repo(), digest);
         let (status, _) = self

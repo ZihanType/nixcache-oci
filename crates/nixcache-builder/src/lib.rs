@@ -8,9 +8,11 @@ pub mod nix;
 mod progress;
 pub mod promote;
 pub mod purge;
+mod receipt;
 pub mod retention;
 pub mod session;
 pub mod summary;
+pub mod verification;
 pub mod worker;
 
 pub use error::{

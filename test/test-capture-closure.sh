@@ -167,6 +167,8 @@ APP_PATH_1=$(readlink -f result)
 RUNTIME_LIB_PATH_1=$(grep "/nix/store/" result)
 BUILD_TOOL_PATH_1=$(ls -d /nix/store/*custom-compiler-tool-"${NONCE1}")
 
+# 即使依赖在构建前已经存在，仍要核对其生产状态并纳入验收。
+printf '%s\n' "$RUNTIME_LIB_PATH_1" >> "$SNAPSHOT_FILE"
 RECEIPT_1="$TMP_DIR/receipt-job1.json"
 "$BUILDER_BIN" session capture \
     --run-id "$RUN_ID" \
@@ -191,6 +193,8 @@ trans_h = '$TRANSIENT_PATH'.split('/')[-1][:32]
 entries = receipt['new_entries']
 gc_roots = receipt['active_gc_roots']
 
+assert receipt['capture']['roots'] == ['$APP_PATH_1']
+assert set(receipt['capture']['runtime']) == {'$APP_PATH_1', '$RUNTIME_LIB_PATH_1'}
 assert app_h in entries, 'Target app missing in entries'
 assert lib_h in entries, 'Runtime lib missing in entries'
 assert tool_h not in entries, 'Build tool leaked into entries!'

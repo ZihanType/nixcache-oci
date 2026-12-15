@@ -156,6 +156,7 @@ function promote(...captures) {
 
 try {
   command('nix-store', ['--generate-binary-cache-key', 'retention-test-1', join(temp, 'secret'), join(temp, 'public')]);
+  childEnv.NIXCACHE_PUBLIC_KEY = readFileSync(join(temp, 'public'), 'utf8').trim();
   const shared = add('shared', `shared-${env.GITHUB_RUN_ID}`);
   const buildOnly = add('build-only', `builder-${env.GITHUB_RUN_ID}`);
   const oldRoot = root('old-root', shared), otherRoot = root('darwin-root', shared), newRoot = root('new-root', shared);

@@ -7,20 +7,25 @@ use std::{
 use chrono::Utc;
 use futures_util::future::try_join_all;
 use nixcache_core::{
-    BuildReceipt, CoreError, IndexEntry, NUM_SHARDS, SCHEMA_VERSION_V8, ShardDataPayload,
-    ShardDescriptor, ShardedArchCacheIndexData, StoreHash, SystemArch, partition_entries_by_shard,
+    CoreError, IndexEntry, NUM_SHARDS, SCHEMA_VERSION_V8, ShardDataPayload, ShardDescriptor,
+    ShardedArchCacheIndexData, StoreHash, SystemArch, partition_entries_by_shard,
 };
 use nixcache_oci::{
-    OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciArtifactManifest, OciDescriptor, OciPlatform,
-    RegistryCredentials, UPLOAD_LEDGER_ANNOTATION, build_image_index,
+    OciDescriptor, RegistryCredentials, UPLOAD_LEDGER_ANNOTATION, build_image_index,
 };
 use nixcache_oci_backend::create_tokio_reqwest_client;
 use tokio::fs;
-use tracing::{info, warn};
+use tracing::info;
 
-use crate::{error::BuilderError, summary::write_promote_step_summary};
+use crate::{
+    error::BuilderError,
+    progress::Progress,
+    receipt::read_all,
+    retention::{Snapshot, invalid},
+    summary::write_promote_step_summary,
+};
 
-pub(crate) async fn collect_receipt_files(paths: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) async fn collect_receipt_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, BuilderError> {
     let mut files = Vec::new();
     let mut dirs_to_visit = Vec::new();
 
@@ -29,29 +34,28 @@ pub(crate) async fn collect_receipt_files(paths: &[PathBuf]) -> Vec<PathBuf> {
             dirs_to_visit.push(p.clone());
         } else if p.is_file() && p.extension().and_then(|ext| ext.to_str()) == Some("json") {
             files.push(p.clone());
+        } else {
+            return Err(invalid("missing or invalid receipt path"));
         }
     }
 
     while let Some(current_dir) = dirs_to_visit.pop() {
-        if let Ok(mut dir_entries) = fs::read_dir(&current_dir).await {
-            while let Ok(Some(entry)) = dir_entries.next_entry().await {
-                let file_path = entry.path();
-                if let Ok(file_type) = entry.file_type().await {
-                    if file_type.is_dir() {
-                        dirs_to_visit.push(file_path);
-                    } else if file_type.is_file()
-                        && file_path.extension().and_then(|ext| ext.to_str()) == Some("json")
-                    {
-                        files.push(file_path);
-                    }
-                }
+        let mut dir_entries = fs::read_dir(&current_dir).await?;
+        while let Some(entry) = dir_entries.next_entry().await? {
+            let file_path = entry.path();
+            let file_type = entry.file_type().await?;
+            if file_type.is_dir() {
+                dirs_to_visit.push(file_path)
+            } else if file_type.is_file() && file_path.extension().is_some_and(|ext| ext == "json")
+            {
+                files.push(file_path)
             }
         }
     }
 
     files.sort();
     files.dedup();
-    files
+    Ok(files)
 }
 
 /// Promote: 汇聚多架构 Receipts，分架构局部压实 (Partial Shard Compaction)，并单写原子发布顶层 OCI Image Index
@@ -69,12 +73,12 @@ pub async fn run_promote(
 
     let oci = create_tokio_reqwest_client(registry, repo, credentials, true, Default::default())?;
 
-    if let Some(artifact) = oci.manifests().fetch_artifact(target_tag).await?
-        && let OciArtifactManifest::Index(index) = artifact.manifest
-        && index
-            .annotations
-            .as_ref()
-            .is_some_and(|values| values.contains_key(UPLOAD_LEDGER_ANNOTATION))
+    let mut baseline = Snapshot::load(&oci, target_tag, &Progress::stdout()).await?;
+    if baseline
+        .index
+        .annotations
+        .as_ref()
+        .is_some_and(|values| values.contains_key(UPLOAD_LEDGER_ANNOTATION))
     {
         return Err(CoreError::InvalidIndex {
             details: "upload ledger is active; promote requires --track-uploads".into(),
@@ -88,41 +92,16 @@ pub async fn run_promote(
     let mut incoming_roots_by_sys: HashMap<SystemArch, Vec<StoreHash>> = HashMap::new();
     let mut base_pub_key = String::new();
 
-    // 1.1 本地 Receipt 文件/目录加载（支持单文件、目录及多级子目录递归扫描）
-    let receipt_files = collect_receipt_files(receipt_paths).await;
-    for file_path in receipt_files {
-        match fs::read_to_string(&file_path).await {
-            Ok(content) => match serde_json::from_str::<BuildReceipt>(&content) {
-                Ok(receipt) => {
-                    info!(
-                        "Loaded receipt from {:?} (system: {}, entries: {})",
-                        file_path,
-                        receipt.system,
-                        receipt.new_entries.len()
-                    );
-                    if base_pub_key.is_empty()
-                        && let Some(ref pk) = receipt.public_key
-                        && !pk.is_empty()
-                    {
-                        base_pub_key = pk.clone();
-                    }
-                    incoming_entries_by_sys
-                        .entry(receipt.system)
-                        .or_default()
-                        .extend(receipt.new_entries);
-                    incoming_roots_by_sys
-                        .entry(receipt.system)
-                        .or_default()
-                        .extend(receipt.active_gc_roots);
-                }
-                Err(e) => {
-                    warn!("Could not parse receipt JSON at {:?}: {}", file_path, e);
-                }
-            },
-            Err(e) => {
-                warn!("Could not read file {:?}: {}", file_path, e);
-            }
-        }
+    for receipt in read_all(receipt_paths, &oci, &baseline).await? {
+        base_pub_key = receipt.public_key.unwrap_or_default();
+        incoming_entries_by_sys
+            .entry(receipt.system)
+            .or_default()
+            .extend(receipt.new_entries);
+        incoming_roots_by_sys
+            .entry(receipt.system)
+            .or_default()
+            .extend(receipt.active_gc_roots);
     }
 
     let total_promoted_entries: usize = incoming_entries_by_sys.values().map(|e| e.len()).sum();
@@ -136,39 +115,7 @@ pub async fn run_promote(
     let mut target_systems: HashSet<SystemArch> = incoming_entries_by_sys.keys().copied().collect();
     target_systems.extend(incoming_roots_by_sys.keys().copied());
 
-    if let Ok(Some(artifact)) = oci.manifests().fetch_artifact(target_tag).await {
-        match artifact.manifest {
-            OciArtifactManifest::Index(index) => {
-                for desc in index.manifests {
-                    if let Some(ref plat) = desc.platform {
-                        let sys = SystemArch::from_oci(
-                            &plat.os,
-                            &plat.architecture,
-                            plat.variant.as_deref(),
-                        );
-                        if sys.is_known() {
-                            target_systems.insert(sys);
-                        }
-                    }
-                }
-            }
-            OciArtifactManifest::Manifest(_) => {
-                let detected = SystemArch::detect_current();
-                if detected.is_known() {
-                    target_systems.insert(detected);
-                }
-            }
-        }
-    }
-
-    if target_systems.is_empty() {
-        let detected = SystemArch::detect_current();
-        if detected.is_known() {
-            target_systems.insert(detected);
-        } else {
-            target_systems.insert(SystemArch::X86_64Linux);
-        }
-    }
+    target_systems.extend(baseline.arches.keys().copied());
 
     let mut target_systems_vec: Vec<SystemArch> = target_systems.into_iter().collect();
     target_systems_vec.sort();
@@ -178,19 +125,18 @@ pub async fn run_promote(
         let oci = oci.clone();
         let new_entries = incoming_entries_by_sys.remove(&sys).unwrap_or_default();
         let new_roots = incoming_roots_by_sys.remove(&sys).unwrap_or_default();
-        let repo = repo.to_string();
-        let registry = registry.to_string();
         let base_pub_key = base_pub_key.clone();
         let target_tag = target_tag.to_string();
-
+        let arch = baseline.arches.remove(&sys);
+        let (mut root_index, mut existing) = if let Some(arch) = arch {
+            (arch.root, partition_entries_by_shard(arch.entries))
+        } else {
+            (
+                ShardedArchCacheIndexData::new(sys, oci.repo(), oci.authority()),
+                Default::default(),
+            )
+        };
         async move {
-            // 3.1 获取现存该架构的 Root Index 或新建空白结构
-            let (mut root_index, _prev_digest) =
-                match oci.indexes().get_sharded_root(&target_tag, &sys).await? {
-                    Some((data, digest)) => (data, Some(digest)),
-                    None => (ShardedArchCacheIndexData::new(sys, &repo, &registry), None),
-                };
-
             if root_index.shards.len() != NUM_SHARDS {
                 root_index.shards = (0..NUM_SHARDS as u16)
                     .map(ShardDescriptor::empty)
@@ -209,14 +155,10 @@ pub async fn run_promote(
                 if let Some(incoming_shard_entries) = partitioned_incoming.remove(&shard_id)
                     && !incoming_shard_entries.is_empty()
                 {
-                    let existing_desc = &root_index.shards[shard_id as usize];
-                    let mut shard_payload =
-                        if existing_desc.entry_count > 0 && !existing_desc.blob_digest.is_empty() {
-                            oci.indexes().get_shard_data(existing_desc, &sys).await?
-                        } else {
-                            ShardDataPayload::new(shard_id)?
-                        };
-
+                    let mut shard_payload = ShardDataPayload::with_entries(
+                        shard_id,
+                        existing.remove(&shard_id).unwrap_or_default(),
+                    )?;
                     shard_payload.entries.extend(incoming_shard_entries);
 
                     let (new_blob_digest, comp_size, uncomp_size) =
@@ -245,30 +187,15 @@ pub async fn run_promote(
 
             // 3.5 推送架构专属 Sub-Manifest (如 cache-index-x86_64-linux)
             let arch_tag = format!("{}-{}", target_tag, sys.as_str());
-            let sub_manifest_digest = oci
+            let descriptor = oci
                 .indexes()
-                .push_sharded_root(&arch_tag, &root_index)
+                .push_arch_manifest(&arch_tag, &root_index)
                 .await?;
 
             info!(
                 "Pushed Sharded Sub-Manifest for {}: digest {} (tag: {})",
-                sys, sub_manifest_digest, arch_tag
+                sys, descriptor.digest, arch_tag
             );
-
-            let mut desc_annotations = HashMap::new();
-            desc_annotations.insert("org.nixos.nixcache.system".to_string(), sys.to_string());
-            desc_annotations.insert(
-                "org.nixos.nixcache.merkle_root".to_string(),
-                root_index.merkle_root.clone(),
-            );
-
-            let descriptor = OciDescriptor {
-                media_type: OCI_IMAGE_MANIFEST_MEDIA_TYPE.to_string(),
-                digest: sub_manifest_digest,
-                size: 0,
-                platform: Some(OciPlatform::from_system(&sys)),
-                annotations: Some(desc_annotations),
-            };
 
             Ok::<OciDescriptor, BuilderError>(descriptor)
         }
@@ -380,7 +307,7 @@ mod tests {
 
         let mut loaded = Vec::new();
         let mut dir_entries = fs::read_dir(&receipts_dir).await.unwrap();
-        while let Ok(Some(entry)) = dir_entries.next_entry().await {
+        while let Some(entry) = dir_entries.next_entry().await.unwrap() {
             let p = entry.path();
             if p.is_file() && p.extension().and_then(|ext| ext.to_str()) == Some("json") {
                 let content = fs::read_to_string(&p).await.unwrap();
@@ -412,7 +339,7 @@ mod tests {
         fs::write(&file2, "{}").await.unwrap();
         fs::write(&non_json, "log").await.unwrap();
 
-        let files = collect_receipt_files(&[base_dir]).await;
+        let files = collect_receipt_files(&[base_dir]).await.unwrap();
         assert_eq!(files.len(), 2);
         assert!(files.contains(&file1));
         assert!(files.contains(&file2));

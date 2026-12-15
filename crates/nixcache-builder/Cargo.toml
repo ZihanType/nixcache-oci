@@ -31,6 +31,7 @@ tracing-subscriber = { workspace = true }
 
 # CLI & Utilities
 base64 = { workspace = true }
+ring = "0.17.14"
 chrono = { workspace = true }
 clap = { workspace = true }
 mimalloc = { workspace = true }

@@ -1,27 +1,32 @@
 use std::{collections::HashMap, path::Path, time::Duration};
 
-use chrono::Utc;
+use chrono::{SecondsFormat, Utc};
 use nixcache_core::{BuildReceipt, BuildStats, IndexEntry, OriginMetadata, StoreHash, SystemArch};
-use nixcache_oci::{RegistryCredentials, UploadConfig};
+use nixcache_oci::{RegistryCredentials, RegistryKind, UploadConfig};
 use nixcache_oci_backend::create_tokio_reqwest_client;
+use nixcache_utils::Env;
 use tokio::fs;
-use tracing::{error, info};
+use tracing::info;
 
 use crate::{
     error::BuilderError,
     nix::{
         self, CaptureMode, ClosureEngine, TargetResolver,
-        driver::get_own_public_key,
         exporter::{ParallelExportConfig, ParallelExporter},
         filter::{ArtifactClassification, NixArtifactFilter, NixArtifactFilterContext},
     },
+    receipt::{self, Capture, Submission},
+    retention::invalid,
     session::init::StoreSnapshotLoader,
     summary::write_session_capture_summary,
+    verification::from_build,
     worker,
 };
 
 #[derive(Debug, Clone)]
 pub struct SessionCaptureOptions<'a> {
+    pub build_json: Option<&'a Path>,
+    pub probe: Option<&'a str>,
     pub repo: &'a str,
     pub registry: &'a str,
     pub run_id: u64,
@@ -61,42 +66,51 @@ pub async fn run_session_capture(opts: &SessionCaptureOptions<'_>) -> Result<(),
         opts.job_id, opts.run_id, system, opts.registry, opts.repo, opts.capture_mode
     );
 
-    // 1. 并发目标根路径解析 (显式路径 + targets 表达式 + out-link 软链接)
-    let effective_out_link = opts.out_link_pattern.unwrap_or("./result*");
-    let target_roots = TargetResolver::resolve_target_roots(
-        opts.explicit_paths,
-        opts.targets_expr,
-        Some(effective_out_link),
-        opts.workspace_root,
-    )
-    .await?;
-
-    info!(
-        "Resolved {} target root(s) to capture: {:?}",
-        target_roots.len(),
-        target_roots
-    );
-
-    // 2. 纯内存加载构建前快照 (耗时 < 5ms，零磁盘扫描)
-    let snap_set = if let Some(snap_file) = opts.snapshot_before {
-        Some(StoreSnapshotLoader::load_snapshot_set(snap_file).await?)
-    } else {
-        None
-    };
-
-    if let Some(ref set) = snap_set {
-        info!("Loaded {} baseline snapshot paths into memory", set.len());
+    let receipt_path = opts
+        .output_receipt_path
+        .unwrap_or_else(|| Path::new("receipt.json"));
+    if receipt_path.try_exists()? {
+        fs::remove_file(receipt_path).await?;
     }
-
-    // 3. 单次强类型闭包计算与内存差集过滤 (仅在此调用 1 次 nix path-info --recursive --json)
-    let closure_res = ClosureEngine::compute_candidate_closure(
-        &target_roots,
-        snap_set.as_ref(),
-        opts.capture_mode,
-        opts.strict_closure,
-    )
-    .await?;
-
+    let own_pub_key = receipt::trust(opts.signing_key_file).await?;
+    let mut capture = Capture {
+        build_graph: opts.build_json.is_some(),
+        input: Env::get("NIXCACHE_INPUT_ID"),
+        attempt: receipt::attempt()?,
+        probe: opts.probe.map(str::to_owned),
+        ..Default::default()
+    };
+    let closure_res = if let Some(file) = opts.build_json {
+        from_build(file, &mut capture).await?
+    } else {
+        let roots = TargetResolver::resolve_target_roots(
+            opts.explicit_paths,
+            opts.targets_expr,
+            Some(opts.out_link_pattern.unwrap_or("./result*")),
+            opts.workspace_root,
+        )
+        .await?;
+        // 验收依赖整张运行时图。快照中的既有依赖同样要核对生产索引和签名。
+        let runtime = opts.capture_mode == CaptureMode::RuntimeClosure && !roots.is_empty();
+        let snapshot = if !runtime && let Some(file) = opts.snapshot_before {
+            Some(StoreSnapshotLoader::load_snapshot_set(file).await?)
+        } else {
+            None
+        };
+        let closure = ClosureEngine::compute_candidate_closure(
+            &roots,
+            snapshot.as_ref(),
+            opts.capture_mode,
+            opts.strict_closure,
+        )
+        .await?;
+        if runtime {
+            capture.roots = roots;
+            capture.runtime = closure.items.iter().map(|i| i.path.clone()).collect();
+        }
+        closure
+    };
+    capture.paths = closure_res.items.clone();
     info!(
         "Closure calculation: {} candidate item(s) to evaluate, {} active GC root(s)",
         closure_res.items.len(),
@@ -112,10 +126,24 @@ pub async fn run_session_capture(opts: &SessionCaptureOptions<'_>) -> Result<(),
     )?;
 
     // 4. 获取远端已缓存 StoreHash 集合 (基线 tag 默认 cache-index)
-    let all_known_hashes = worker::fetch_remote_arch_hashes(&oci, &system, opts.baseline_tag).await;
+    let baseline = worker::fetch_baseline(&oci, &system, opts.baseline_tag).await?;
+    let all_known_hashes = baseline.keys().cloned().collect();
+    for item in &capture.paths {
+        if let Some(hash) = item.store_hash()
+            && let Some(entry) = baseline.get(&hash)
+        {
+            receipt::check_entry(
+                entry,
+                &receipt::content(item)?,
+                own_pub_key.as_deref(),
+                system,
+            )?;
+        }
+    }
+    drop(baseline);
 
     // 5. 先验过滤分类 (直接消费 closure_res.items，零二次 path-info 查询)
-    let own_pub_key = get_own_public_key(opts.signing_key_file).await;
+
     let filter_ctx = NixArtifactFilterContext {
         own_public_key: own_pub_key.as_deref(),
         remote_cached_hashes: &all_known_hashes,
@@ -174,23 +202,25 @@ pub async fn run_session_capture(opts: &SessionCaptureOptions<'_>) -> Result<(),
             origin: origin.clone(),
         };
 
-        let report = ParallelExporter::export_and_upload_paths_with_preinfo(
-            &decision_report.to_export,
-            &oci,
-            &export_config,
-        )
-        .await?;
-
-        for exported in report.successful {
-            new_entries.insert(exported.store_hash, exported.index_entry);
-            uploaded_count += 1;
-            total_bytes_uploaded += exported.file_size;
-        }
-
-        upload_complete = report.failed.is_empty();
-        if !report.failed.is_empty() {
-            for (path, err) in &report.failed {
-                error!("Failed to export & upload {}: {}", path, err);
+        // GHCR 在首份清单写入时创建包。并发创建同一个新包可能返回 403，
+        // 先完成首个归档再并行上传其余路径，真实权限错误仍直接失败。
+        let first = usize::from(oci.kind() == RegistryKind::Ghcr && all_known_hashes.is_empty());
+        let (initial, remaining) = decision_report.to_export.split_at(first);
+        for batch in [initial, remaining].into_iter().filter(|b| !b.is_empty()) {
+            let report =
+                ParallelExporter::export_and_upload_paths_with_preinfo(batch, &oci, &export_config)
+                    .await?;
+            for exported in report.successful {
+                new_entries.insert(exported.store_hash, exported.index_entry);
+                uploaded_count += 1;
+                total_bytes_uploaded += exported.file_size;
+            }
+            if !report.failed.is_empty() {
+                upload_complete = false;
+                for (path, err) in &report.failed {
+                    eprintln!("Failed to export & upload {}: {}", path, err);
+                }
+                break;
             }
         }
     }
@@ -224,10 +254,6 @@ pub async fn run_session_capture(opts: &SessionCaptureOptions<'_>) -> Result<(),
         + decision_report.ignored_count;
 
     // 9. 强制输出 BuildReceipt
-    let receipt_path = opts
-        .output_receipt_path
-        .unwrap_or_else(|| Path::new("receipt.json"));
-
     let stats = BuildStats {
         discovered_outputs: candidate_count,
         built_paths: decision_report.to_export.len(),
@@ -250,7 +276,7 @@ pub async fn run_session_capture(opts: &SessionCaptureOptions<'_>) -> Result<(),
     let mut receipt = BuildReceipt::new(
         system,
         opts.repo.to_string(),
-        Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         own_pub_key,
         new_entries,
         closure_res.active_gc_roots,
@@ -263,13 +289,20 @@ pub async fn run_session_capture(opts: &SessionCaptureOptions<'_>) -> Result<(),
     if let Some(parent) = receipt_path.parent()
         && !parent.as_os_str().is_empty()
     {
-        let _ = fs::create_dir_all(parent).await;
+        fs::create_dir_all(parent).await?;
     }
 
-    let receipt_json = serde_json::to_string(&receipt)?;
+    let submission = Submission { receipt, capture };
+    if upload_complete {
+        submission.validate(submission.receipt.public_key.as_deref())?;
+    }
+    let receipt_json = serde_json::to_string(&submission)?;
     fs::write(receipt_path, receipt_json).await?;
     info!("Build receipt written to {:?}", receipt_path);
 
+    if !upload_complete {
+        return Err(invalid("incomplete upload; do not promote this receipt"));
+    }
     write_session_capture_summary(
         opts.job_id,
         system.as_str(),

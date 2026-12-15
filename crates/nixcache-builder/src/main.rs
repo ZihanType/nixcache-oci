@@ -15,6 +15,7 @@ use nixcache_builder::{
         SessionCaptureOptions, SessionInitOptions, run_session_capture, run_session_clean,
         run_session_init,
     },
+    verification::verify,
     worker::{BuildWorkerOptions, run_build_worker},
 };
 use nixcache_cli::{
@@ -31,6 +32,12 @@ async fn main() -> Result<(), BuilderError> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Verify {
+            receipt,
+            from,
+            to,
+            probe_only,
+        } => verify(&receipt, &from, &to, probe_only).await?,
         Commands::Session(session_args) => match session_args.command {
             SessionCommands::Init(args) => {
                 let active_token = args.auth.resolve_token().await;
@@ -84,6 +91,8 @@ async fn main() -> Result<(), BuilderError> {
                 let workspace_root = Path::new(".");
 
                 let capture_opts = SessionCaptureOptions {
+                    build_json: args.build_json.as_deref(),
+                    probe: args.probe.as_deref(),
                     repo: &repo,
                     registry: &registry,
                     run_id,

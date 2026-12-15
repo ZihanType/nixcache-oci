@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export NIXCACHE_UNSIGNED=true
 # test-backends-determinism.sh — Integration test for OCI multi-backend driver determinism (GHCR, Docker Hub, Generic)
 
 set -euo pipefail

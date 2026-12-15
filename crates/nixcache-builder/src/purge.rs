@@ -9,9 +9,9 @@ use nixcache_core::{
     partition_entries_by_shard,
 };
 use nixcache_oci::{
-    BlobDeletionTarget, DeletionBatchResult, ManifestCasSupport, OCI_IMAGE_MANIFEST_MEDIA_TYPE,
-    OciArtifactManifest, OciDescriptor, OciError, OciPlatform, PackageDeletionSupport,
-    RegistryCredentials, UPLOAD_LEDGER_ANNOTATION, build_image_index,
+    BlobDeletionTarget, DeletionBatchResult, ManifestCasSupport, OciArtifactManifest,
+    OciDescriptor, OciError, PackageDeletionSupport, RegistryCredentials, UPLOAD_LEDGER_ANNOTATION,
+    build_image_index,
 };
 use nixcache_oci_backend::create_tokio_reqwest_client;
 use tracing::info;
@@ -308,30 +308,15 @@ pub async fn run_purge(
                     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
                 let arch_tag = format!("cache-index-{}", sys.as_str());
-                let sub_manifest_digest = oci
+                let descriptor = oci
                     .indexes()
-                    .push_sharded_root(&arch_tag, &root_index)
+                    .push_arch_manifest(&arch_tag, &root_index)
                     .await?;
 
                 info!(
                     "Pushed updated Sharded Sub-Manifest for {} after purge: digest {} (tag: {})",
-                    sys, sub_manifest_digest, arch_tag
+                    sys, descriptor.digest, arch_tag
                 );
-
-                let mut desc_annotations = HashMap::new();
-                desc_annotations.insert("org.nixos.nixcache.system".to_string(), sys.to_string());
-                desc_annotations.insert(
-                    "org.nixos.nixcache.merkle_root".to_string(),
-                    root_index.merkle_root.clone(),
-                );
-
-                let descriptor = OciDescriptor {
-                    media_type: OCI_IMAGE_MANIFEST_MEDIA_TYPE.to_string(),
-                    digest: sub_manifest_digest,
-                    size: 0,
-                    platform: Some(OciPlatform::from_system(&sys)),
-                    annotations: Some(desc_annotations),
-                };
 
                 Ok::<OciDescriptor, BuilderError>(descriptor)
             }

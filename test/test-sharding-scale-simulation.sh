@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export NIXCACHE_UNSIGNED=true
 # test-sharding-scale-simulation.sh — Scale & Concurrency Stress Test Suite (100k ~ 1M Entries)
 # Verifies Radix Prefix Sharding distribution, Merkle Tree state integrity & high-concurrency simulation.
 
@@ -81,7 +82,7 @@ JSON_OUTPUT_FILE="$TMP_DIR/scale-report.json"
 "$SIM_BIN" -n "$SCALE_ENTRIES" -c "$CONCURRENCY" --system "x86_64-linux" --json > "$JSON_OUTPUT_FILE"
 
 python3 -c "
-import json, sys
+import os, json, sys
 
 with open('$JSON_OUTPUT_FILE', 'r') as f:
     report = json.load(f)
@@ -145,7 +146,7 @@ RECEIPTS_DIR="$TMP_DIR/receipts"
 mkdir -p "$RECEIPTS_DIR"
 
 python3 - "$RECEIPTS_DIR" << 'PYEOF'
-import json, sys, hashlib
+import os, json, sys, hashlib
 
 receipts_dir = sys.argv[1]
 base32_chars = "0123456789abcdfghijklmnpqrsvwxyz"
@@ -192,7 +193,13 @@ for batch_id in range(5):
         roots.append(h)
 
     receipt = {
-        'version': 7,
+        'version': 8,
+        'upload_complete': True,
+        'observed_paths': list(entries),
+        'capture': {'attempt': int(os.environ['GITHUB_RUN_ATTEMPT']) if 'GITHUB_RUN_ATTEMPT' in os.environ else None, 'roots': [], 'runtime': [], 'paths': [
+            {'path': item['narinfo_meta']['store_path'], 'narHash': item['narinfo_meta']['nar_hash'], 'narSize': item['nar_size']}
+            for item in entries.values()
+        ]},
         'system': 'x86_64-linux',
         'repo': 'scale-test/cache',
         'origin': {
@@ -200,7 +207,7 @@ for batch_id in range(5):
             'job_id': f'batch-{batch_id}'
         },
         'timestamp': '2026-08-30T00:00:00Z',
-        'public_key': 'test-scale-key:AAAA=',
+        'public_key': None,
         'new_entries': entries,
         'active_gc_roots': roots,
         'stats': {

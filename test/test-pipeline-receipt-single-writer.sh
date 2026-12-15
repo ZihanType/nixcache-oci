@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export NIXCACHE_UNSIGNED=true
 # test-pipeline-receipt-single-writer.sh — End-to-end integration test for Schema v8 BuildReceipt Single-Writer Pipeline & 2-Tier Proxy
 # Verifies:
 #   1. Clean OCI Registry setup and proxy startup (2-Tier cascade)

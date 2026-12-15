@@ -19,7 +19,7 @@ use crate::{
 pub const SCHEMA_VERSION_V8: u32 = 8;
 pub const CACHE_INDEX_VERSION: u32 = SCHEMA_VERSION_V8;
 pub const RUN_SESSION_VERSION: u32 = 6;
-pub const RECEIPT_VERSION: u32 = 7;
+pub const RECEIPT_VERSION: u32 = 8;
 pub const NUM_SHARDS: usize = 1024;
 
 pub trait IndexValidationLimits {
@@ -470,7 +470,7 @@ impl<'de> Deserialize<'de> for SystemArch {
     }
 }
 
-pub(crate) fn validate_store_path(value: &str) -> Result<StoreHash, TypeError> {
+pub fn validate_store_path(value: &str) -> Result<StoreHash, TypeError> {
     let Some(basename) = value.strip_prefix("/nix/store/") else {
         return Err(TypeError::InvalidStorePathFormat {
             raw: value.to_string(),
@@ -1535,7 +1535,7 @@ pub struct BuildReceipt {
     pub timestamp: String,
     pub public_key: Option<String>,
     pub new_entries: HashMap<StoreHash, IndexEntry>,
-    /// 本次成功上传或复用的私有条目，供独立时间账本刷新。旧回执保持兼容。
+    /// 本次成功上传或复用的私有条目，供独立时间账本刷新。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_paths: Option<Vec<StoreHash>>,
     /// 所有待上传候选均成功；旧回执缺少此保证，不能用于按时间续期。

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export NIXCACHE_UNSIGNED=true
 # test-purge-cas.sh — End-to-end integration test for Cache Purge & CAS Invalidation Workflow
 
 set -euo pipefail
@@ -89,7 +90,7 @@ touch /tmp/nixcache-test-registry-purge/blobs/sha256_2d1b50428e2194f481ad1cf387f
 
 cat << 'RECEIPT_JSON' > "$RECEIPT_DIR/receipt-x86.json"
 {
-  "version": 7,
+  "version": 8,
   "system": "x86_64-linux",
   "repo": "testorg/testrepo",
   "origin": {
@@ -105,11 +106,13 @@ cat << 'RECEIPT_JSON' > "$RECEIPT_DIR/receipt-x86.json"
         "store_path": "/nix/store/0000000000000000000000000000app1-my-app-1.0",
         "nar_basename": "app1.nar.xz",
         "compression": "xz",
-        "file_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "file_hash": "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0",
         "file_size": 500,
         "nar_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
         "nar_size": 500,
-        "references": ["0000000000000000000000000000lib1-my-lib-1.0"],
+        "references": [
+          "0000000000000000000000000000lib1-my-lib-1.0"
+        ],
         "deriver": null,
         "signatures": [],
         "ca": null
@@ -117,7 +120,10 @@ cat << 'RECEIPT_JSON' > "$RECEIPT_DIR/receipt-x86.json"
       "nar_digest": "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0",
       "nar_size": 500,
       "added": "2026-08-29T10:00:00Z",
-      "origin": {"run_id": 100, "job_id": "x86"}
+      "origin": {
+        "run_id": 100,
+        "job_id": "x86"
+      }
     },
     "0000000000000000000000000000lib1": {
       "name": "my-lib-1.0",
@@ -126,11 +132,13 @@ cat << 'RECEIPT_JSON' > "$RECEIPT_DIR/receipt-x86.json"
         "store_path": "/nix/store/0000000000000000000000000000lib1-my-lib-1.0",
         "nar_basename": "lib1.nar.xz",
         "compression": "xz",
-        "file_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "file_hash": "sha256:1d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0",
         "file_size": 300,
         "nar_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
         "nar_size": 300,
-        "references": ["0000000000000000000000000000car1-glibc-2.38"],
+        "references": [
+          "0000000000000000000000000000car1-glibc-2.38"
+        ],
         "deriver": null,
         "signatures": [],
         "ca": null
@@ -138,7 +146,10 @@ cat << 'RECEIPT_JSON' > "$RECEIPT_DIR/receipt-x86.json"
       "nar_digest": "sha256:1d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0",
       "nar_size": 300,
       "added": "2026-08-29T10:00:00Z",
-      "origin": {"run_id": 100, "job_id": "x86"}
+      "origin": {
+        "run_id": 100,
+        "job_id": "x86"
+      }
     },
     "0000000000000000000000000000car1": {
       "name": "glibc-2.38",
@@ -147,7 +158,7 @@ cat << 'RECEIPT_JSON' > "$RECEIPT_DIR/receipt-x86.json"
         "store_path": "/nix/store/0000000000000000000000000000car1-glibc-2.38",
         "nar_basename": "car1.nar.xz",
         "compression": "xz",
-        "file_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "file_hash": "sha256:2d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0",
         "file_size": 200,
         "nar_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
         "nar_size": 200,
@@ -159,21 +170,61 @@ cat << 'RECEIPT_JSON' > "$RECEIPT_DIR/receipt-x86.json"
       "nar_digest": "sha256:2d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0",
       "nar_size": 200,
       "added": "2026-08-29T10:00:00Z",
-      "origin": {"run_id": 100, "job_id": "x86"}
+      "origin": {
+        "run_id": 100,
+        "job_id": "x86"
+      }
     }
   },
   "active_gc_roots": [
     "0000000000000000000000000000app1"
   ],
   "stats": {
-    "discovered_outputs": 1,
+    "discovered_outputs": 3,
     "built_paths": 3,
     "substituted_paths": 0,
     "uploaded_blobs": 3,
     "total_bytes_uploaded": 1000
+  },
+  "upload_complete": true,
+  "observed_paths": [
+    "0000000000000000000000000000app1",
+    "0000000000000000000000000000lib1",
+    "0000000000000000000000000000car1"
+  ],
+  "capture": {
+    "roots": [],
+    "runtime": [],
+    "paths": [
+      {
+        "path": "/nix/store/0000000000000000000000000000app1-my-app-1.0",
+        "narHash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "narSize": 500,
+        "references": [
+          "0000000000000000000000000000lib1-my-lib-1.0"
+        ]
+      },
+      {
+        "path": "/nix/store/0000000000000000000000000000lib1-my-lib-1.0",
+        "narHash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "narSize": 300,
+        "references": [
+          "0000000000000000000000000000car1-glibc-2.38"
+        ]
+      },
+      {
+        "path": "/nix/store/0000000000000000000000000000car1-glibc-2.38",
+        "narHash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "narSize": 200,
+        "references": []
+      }
+    ]
   }
 }
 RECEIPT_JSON
+if [[ -n "${GITHUB_RUN_ATTEMPT-}" ]]; then
+  sed -i "/\"capture\": {/a\\    \\\"attempt\\\": $GITHUB_RUN_ATTEMPT," "$RECEIPT_DIR/receipt-x86.json"
+fi
 
 echo ">>> Promoting initial receipt to establish baseline index..."
 "$BUILDER_BIN" promote --receipt "$RECEIPT_DIR/receipt-x86.json" --target-tag cache-index
