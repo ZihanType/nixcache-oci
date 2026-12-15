@@ -7,6 +7,7 @@ pub mod integrity;
 pub mod limits;
 pub mod manifest;
 pub mod mock;
+pub mod range;
 pub mod token;
 pub mod transport;
 pub mod upload;

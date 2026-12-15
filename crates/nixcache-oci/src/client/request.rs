@@ -8,7 +8,7 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 use super::OciClient;
 use crate::{
     auth::{BearerChallenge, parse_www_authenticate},
-    error::OciError,
+    error::{OciError, TransportError},
     transport::{OciTransport, UploadChunkResponse},
 };
 
@@ -55,7 +55,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
         headers
     }
 
-    async fn request_challenge_for_response(
+    pub async fn request_challenge_for_response(
         &self,
         operation: &'static str,
         status: StatusCode,
@@ -350,21 +350,50 @@ impl<T: OciTransport + Clone> OciClient<T> {
         Ok(second.0)
     }
 
+    // 只在向调用方交付首个字节之前恢复临时错误，延迟与元数据读取一致。
+    async fn open_stream(
+        &self,
+        url: &str,
+        headers: HeaderMap,
+        max_bytes: u64,
+    ) -> Result<(StatusCode, HeaderMap, T::BodyStream), OciError> {
+        let mut delays = [250, 500].into_iter();
+        loop {
+            let result = self.transport.stream(url, headers.clone(), max_bytes).await;
+            let retry = match &result {
+                Ok((status, _, _)) => matches!(status.as_u16(), 502..=504 | 522 | 524),
+                Err(error) => matches!(
+                    error,
+                    TransportError::ConnectionFailed { .. } | TransportError::Timeout { .. }
+                ),
+            };
+            if retry && let Some(ms) = delays.next() {
+                drop(result);
+                self.transport.sleep(Duration::from_millis(ms)).await;
+            } else {
+                return Ok(result?);
+            }
+        }
+    }
+
     pub(super) async fn request_stream_with_auth_retry(
         &self,
         url: &str,
         operation: &'static str,
         max_bytes: u64,
+        range: HeaderMap,
     ) -> Result<(StatusCode, HeaderMap, T::BodyStream), OciError> {
-        let headers = self.get_auth_headers().await?;
-        let first = self.transport.stream(url, headers, max_bytes).await?;
+        let mut headers = self.get_auth_headers().await?;
+        headers.extend(range.clone());
+        let first = self.open_stream(url, headers, max_bytes).await?;
         if first.0 != StatusCode::UNAUTHORIZED {
             return Ok(first);
         }
-        let (_, retry_headers) = self
+        let (_, mut retry_headers) = self
             .request_challenge_for_response(operation, first.0, &first.1)
             .await?;
-        let second = self.transport.stream(url, retry_headers, max_bytes).await?;
+        retry_headers.extend(range);
+        let second = self.open_stream(url, retry_headers, max_bytes).await?;
         if second.0 == StatusCode::UNAUTHORIZED {
             return Err(Self::request_auth_error(
                 operation,

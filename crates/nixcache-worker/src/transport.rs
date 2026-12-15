@@ -22,7 +22,7 @@ fn map_worker_error(url: &str, err: impl Display) -> TransportError {
     }
 }
 
-fn convert_to_worker_headers(headers: &HeaderMap) -> Result<Headers, TransportError> {
+pub(crate) fn convert_to_worker_headers(headers: &HeaderMap) -> Result<Headers, TransportError> {
     let worker_headers = Headers::new();
     for (key, val) in headers {
         let val_str = val.to_str().map_err(|_| TransportError::HeaderParse {
@@ -37,7 +37,7 @@ fn convert_to_worker_headers(headers: &HeaderMap) -> Result<Headers, TransportEr
     Ok(worker_headers)
 }
 
-fn convert_from_worker_headers(headers: &Headers) -> Result<HeaderMap, TransportError> {
+pub(crate) fn convert_from_worker_headers(headers: &Headers) -> Result<HeaderMap, TransportError> {
     let mut http_headers = HeaderMap::new();
     for (key, val) in headers {
         let k =
@@ -52,9 +52,9 @@ fn convert_from_worker_headers(headers: &Headers) -> Result<HeaderMap, Transport
     Ok(http_headers)
 }
 
-const MAX_REDIRECTS: usize = 5;
+pub(crate) const MAX_REDIRECTS: usize = 5;
 
-fn is_redirect_status(code: u16) -> bool {
+pub(crate) fn is_redirect_status(code: u16) -> bool {
     matches!(code, 301 | 302 | 303 | 307 | 308)
 }
 

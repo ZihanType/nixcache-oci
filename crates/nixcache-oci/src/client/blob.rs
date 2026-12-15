@@ -1,10 +1,12 @@
 use bytes::Bytes;
+use http::{HeaderMap, StatusCode};
 
 use super::{OciClient, endpoint, retention::LEDGER_MEDIA_TYPE};
 use crate::{
     error::OciError,
     integrity::{ContentDigest, verify_buffered_body},
     manifest::{CacheLayerMediaTypeV8, OciDescriptor},
+    range::{range_headers, validate_partial},
     transport::{OciBlobStream, OciTransport, VerifiedBlobStream, parse_content_length},
 };
 
@@ -25,8 +27,13 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
             .request_head_with_auth_retry(&url, "head blob")
             .await?;
         match status {
-            http::StatusCode::OK => Ok(parse_content_length(&headers)?),
-            http::StatusCode::NOT_FOUND => Ok(None),
+            StatusCode::OK => parse_content_length(&headers)?.map(Some).ok_or_else(|| {
+                OciError::InvalidDescriptor {
+                    target: digest.to_owned(),
+                    details: "HEAD response missing content length".into(),
+                }
+            }),
+            StatusCode::NOT_FOUND => Ok(None),
             _ => Err(OciError::BlobCheckFailed(status)),
         }
     }
@@ -38,9 +45,9 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
             .request_head_with_auth_retry(&url, "head blob")
             .await?;
 
-        if status == http::StatusCode::OK {
+        if status == StatusCode::OK {
             Ok(true)
-        } else if status == http::StatusCode::NOT_FOUND {
+        } else if status == StatusCode::NOT_FOUND {
             Ok(false)
         } else {
             Err(OciError::BlobCheckFailed(status))
@@ -134,7 +141,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
                     .await;
             }
             Ok(bytes)
-        } else if status == http::StatusCode::NOT_FOUND {
+        } else if status == StatusCode::NOT_FOUND {
             Err(OciError::BlobNotFound {
                 digest: digest.to_string(),
             })
@@ -147,6 +154,23 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         &self,
         digest: &str,
     ) -> Result<OciBlobStream<VerifiedBlobStream<T::BodyStream>>, OciError> {
+        self.stream_range(digest, &HeaderMap::new()).await
+    }
+
+    pub fn url(&self, digest: &str) -> Result<String, OciError> {
+        ContentDigest::parse(digest)?;
+        Ok(endpoint::blob_url(
+            self.client.endpoint(),
+            self.client.repo(),
+            digest,
+        ))
+    }
+
+    pub async fn stream_range(
+        &self,
+        digest: &str,
+        request: &HeaderMap,
+    ) -> Result<OciBlobStream<VerifiedBlobStream<T::BodyStream>>, OciError> {
         ContentDigest::parse(digest)?;
         let url = endpoint::blob_url(self.client.endpoint(), self.client.repo(), digest);
         let (status, headers, stream) = self
@@ -155,10 +179,11 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
                 &url,
                 "stream blob",
                 self.client.limits().max_streamed_blob_bytes(),
+                range_headers(request),
             )
             .await?;
 
-        if status.is_success() {
+        if matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
             let verified = VerifiedBlobStream::new(
                 stream,
                 &url,
@@ -166,8 +191,14 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
                 &headers,
                 self.client.limits().max_streamed_blob_bytes(),
             )?;
+            let verified = if status == StatusCode::PARTIAL_CONTENT {
+                validate_partial(request, &headers)?;
+                verified.partial()
+            } else {
+                verified
+            };
             Ok(OciBlobStream::new(status, headers, verified))
-        } else if status == http::StatusCode::NOT_FOUND {
+        } else if status == StatusCode::NOT_FOUND {
             Err(OciError::BlobNotFound {
                 digest: digest.to_string(),
             })

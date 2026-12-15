@@ -204,6 +204,7 @@ pub struct VerifiedBlobStream<S> {
     inner: S,
     target: String,
     expected_digest: String,
+    partial: bool,
     header_digest: Option<HeaderValue>,
     content_length: Option<u64>,
     max_bytes: u64,
@@ -213,6 +214,11 @@ pub struct VerifiedBlobStream<S> {
 }
 
 impl<S> VerifiedBlobStream<S> {
+    pub(crate) fn partial(mut self) -> Self {
+        self.partial = true;
+        self
+    }
+
     pub fn new(
         inner: S,
         target: impl Into<String>,
@@ -237,6 +243,7 @@ impl<S> VerifiedBlobStream<S> {
             inner,
             target,
             expected_digest,
+            partial: false,
             header_digest: headers.get("Docker-Content-Digest").cloned(),
             content_length,
             max_bytes,
@@ -275,7 +282,9 @@ where
                     })));
                 }
                 this.bytes_seen = total;
-                this.hasher.update(&bytes);
+                if !this.partial {
+                    this.hasher.update(&bytes);
+                }
                 Poll::Ready(Some(Ok(bytes)))
             }
             None => {
@@ -286,6 +295,9 @@ where
                     .map(|length| verify_size(&this.target, length, this.bytes_seen))
                     .unwrap_or(Ok(()))
                     .and_then(|_| {
+                        if this.partial {
+                            return Ok(());
+                        }
                         verify_stream_digest(
                             &this.target,
                             &this.expected_digest,

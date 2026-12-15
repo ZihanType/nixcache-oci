@@ -4,9 +4,10 @@ mod store;
 mod transport;
 
 pub use error::WorkerStoreError;
-use futures_util::TryStreamExt;
+mod nar;
+use nar::download;
 use nixcache_core::SystemArch;
-use nixcache_oci::{OciReadLimits, RegistryCredentials};
+use nixcache_oci::{OciReadLimits, RegistryCredentials, RegistryKind};
 use worker::{Env, Fetch, Headers, Request, Response, Result, Router, event};
 
 use crate::{
@@ -181,7 +182,7 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
                 }
             }
         })
-        .get_async("/nar/:nar_name", |_req, ctx| async move {
+        .get_async("/nar/:nar_name", |req, ctx| async move {
             let nar_name = match ctx.param("nar_name") {
                 Some(name) => name,
                 None => return Response::error("Missing NAR name", 400),
@@ -195,53 +196,44 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
 
             let store = get_store(&ctx.env)?;
 
-            // 1. 级联反向解析 NAR Digest (Tier 0 -> Tier 1 -> Tier 2 -> Tier 3)
-            if let Ok(Some(digest)) = store.lookup_nar_digest(&ctx.env, nar_name).await {
-                match store.oci_client().blobs().stream(digest.as_str()).await {
-                    Ok(blob_stream) if blob_stream.status.is_success() => {
-                        store.set_remote_status(true, None);
-                        let headers = Headers::new();
-                        headers.set("Content-Type", content_type_str)?;
-                        headers.set("Accept-Ranges", "bytes")?;
-                        if let Some(len) = blob_stream.content_length() {
-                            headers.set("Content-Length", &len.to_string())?;
-                        }
-                        let stream = blob_stream
-                            .stream
-                            .map_err(|e| worker::Error::RustError(e.to_string()));
-                        return Ok(Response::from_stream(stream)?.with_headers(headers));
-                    }
-                    Ok(blob_stream) => {
-                        store.set_remote_status(
-                            false,
-                            Some(format!("GHCR HTTP {}", blob_stream.status)),
-                        );
-                    }
-                    Err(e) => {
-                        store.set_remote_status(false, Some(format!("Stream failed: {}", e)));
-                    }
-                }
+            if nar_name.contains('/') || !nar_name.contains(".nar") {
+                return Response::error("NAR not found", 404);
             }
-
-            // 2. Fallback to upstream (保持原始 Headers，设置 Content-Type 与 Accept-Ranges)
+            let client = store.oci_client();
+            let mode = ctx
+                .env
+                .var("NIXCACHE_NAR_DELIVERY")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|_| "proxy".to_owned());
+            let redirect = match mode.as_str() {
+                "proxy" => false,
+                "redirect" if client.kind() == RegistryKind::Ghcr => true,
+                "redirect" => return Response::error("redirect requires GHCR", 501),
+                _ => return Response::error("Invalid delivery mode", 500),
+            };
+            match store.lookup_nar_digest(&ctx.env, nar_name).await {
+                Ok(Some(digest)) => {
+                    let url = client
+                        .blobs()
+                        .url(digest.as_str())
+                        .map_err(WorkerStoreError::from)?;
+                    let result =
+                        download(&req, Some(client), &url, redirect, content_type_str).await;
+                    store.set_remote_status(
+                        result.is_ok(),
+                        result.is_err().then(|| "NAR unavailable".to_owned()),
+                    );
+                    return result.or_else(|_| Response::error("NAR unavailable", 502));
+                }
+                Err(_) => return Response::error("Index unavailable", 502),
+                Ok(None) => {}
+            }
             for cache_url in &store.config().upstream_caches {
-                let upstream_url = format!("{}/nar/{}", cache_url, nar_name);
-                if let Ok(resp) = Fetch::Url(
-                    upstream_url
-                        .parse()
-                        .map_err(|e| worker::Error::from(format!("{:?}", e)))?,
-                )
-                .send()
-                .await
-                    && resp.status_code() == 200
-                {
-                    let headers = resp.headers().clone();
-                    headers.set("Content-Type", content_type_str)?;
-                    headers.set("Accept-Ranges", "bytes")?;
-                    return Ok(resp.with_headers(headers));
+                let url = format!("{cache_url}/nar/{nar_name}");
+                if let Ok(response) = download(&req, None, &url, false, content_type_str).await {
+                    return Ok(response);
                 }
             }
-
             Response::error("NAR not found", 404)
         })
         .get_async("/:hash_ext", |_req, ctx| async move {

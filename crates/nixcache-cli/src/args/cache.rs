@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{env, path::PathBuf};
 
 use clap::Args;
 use nixcache_utils::Env;
@@ -40,10 +40,8 @@ impl CachePolicyArgs {
     /// 解析上游缓存地址
     pub fn resolve_upstream(&self) -> String {
         self.upstream
-            .as_deref()
-            .and_then(Env::non_empty_str)
-            .map(|s| s.to_string())
-            .or_else(|| Env::get("NIXCACHE_UPSTREAM"))
+            .clone()
+            .or_else(|| env::var("NIXCACHE_UPSTREAM").ok())
             .unwrap_or_else(|| DEFAULT_UPSTREAM_CACHE.to_string())
     }
 

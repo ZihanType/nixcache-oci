@@ -12,7 +12,10 @@ use axum::{
     routing::{get, post},
 };
 use nixcache_core::{IndexEntry, StoreHash};
-use nixcache_oci::OciClient;
+use nixcache_oci::{
+    OciClient, OciError,
+    range::{range_headers, validate_partial},
+};
 use nixcache_oci_backend::ReqwestTransport;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -190,7 +193,19 @@ async fn serve_narinfo(State(state): State<AppState>, Path(hash_ext): Path<Strin
     StatusCode::NOT_FOUND.into_response()
 }
 
-async fn serve_nar(State(state): State<AppState>, Path(nar_name): Path<String>) -> Response {
+fn copy_validators(source: &HeaderMap, dest: &mut HeaderMap) {
+    for name in ["content-range", "etag", "last-modified"] {
+        if let Some(value) = source.get(name) {
+            dest.insert(name, value.clone());
+        }
+    }
+}
+
+async fn serve_nar(
+    State(state): State<AppState>,
+    Path(nar_name): Path<String>,
+    request: HeaderMap,
+) -> Response {
     let content_type_str = if nar_name.ends_with(".xz") {
         "application/x-xz"
     } else {
@@ -199,7 +214,12 @@ async fn serve_nar(State(state): State<AppState>, Path(nar_name): Path<String>) 
 
     // 1. Try our GHCR cache — stream directly
     if let Some(digest) = state.index.find_nar_digest(&nar_name).await {
-        match state.oci_client.blobs().stream(digest.as_str()).await {
+        match state
+            .oci_client
+            .blobs()
+            .stream_range(digest.as_str(), &request)
+            .await
+        {
             Ok(resp) if resp.status.is_success() => {
                 state.index.set_remote_status(true, None);
                 let content_len = resp.content_length();
@@ -216,8 +236,12 @@ async fn serve_nar(State(state): State<AppState>, Path(nar_name): Path<String>) 
                     headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
                 }
 
+                copy_validators(&resp.headers, &mut headers);
                 let body = Body::from_stream(resp.stream);
-                return (StatusCode::OK, headers, body).into_response();
+                return (resp.status, headers, body).into_response();
+            }
+            Err(OciError::BlobDownloadFailed(StatusCode::RANGE_NOT_SATISFIABLE)) => {
+                return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
             }
             Err(e) => {
                 error!(
@@ -244,7 +268,13 @@ async fn serve_nar(State(state): State<AppState>, Path(nar_name): Path<String>) 
     // 2. Fallback to upstream — stream directly
     for cache_url in state.index.upstream_caches() {
         let upstream_url = format!("{}/nar/{}", cache_url, nar_name);
-        match state.http_client.get(&upstream_url).send().await {
+        match state
+            .http_client
+            .get(&upstream_url)
+            .headers(range_headers(&request))
+            .send()
+            .await
+        {
             Ok(resp) if resp.status().is_success() => {
                 let content_len = resp.content_length();
                 let mut headers = HeaderMap::new();
@@ -256,9 +286,16 @@ async fn serve_nar(State(state): State<AppState>, Path(nar_name): Path<String>) 
                     headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
                 }
 
+                let status = resp.status();
+                if status == StatusCode::PARTIAL_CONTENT
+                    && validate_partial(&request, resp.headers()).is_err()
+                {
+                    return StatusCode::BAD_GATEWAY.into_response();
+                }
+                copy_validators(resp.headers(), &mut headers);
                 let stream = resp.bytes_stream();
                 let body = Body::from_stream(stream);
-                return (StatusCode::OK, headers, body).into_response();
+                return (status, headers, body).into_response();
             }
             _ => {}
         }
