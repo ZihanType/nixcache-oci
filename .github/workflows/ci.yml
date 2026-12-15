@@ -53,8 +53,9 @@ jobs:
       - name: 运行 ShellCheck
         run: |
           checker=$(nix-build --no-out-link --expr 'let pkgs = import (import ./npins).nixpkgs {}; in pkgs.shellcheck')
-          "$checker/bin/shellcheck" test/*.sh install/*.sh
+          "$checker/bin/shellcheck" test/*.sh install/*.sh proxy/*.sh report/*.sh
 
+      - run: node --test test/proxy-session.test.mjs test/report.test.mjs
       - name: Run ActionLint
         uses: raven-actions/actionlint@v2
 

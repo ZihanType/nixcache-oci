@@ -1174,7 +1174,7 @@ dependencies = [
 
 [[package]]
 name = "nixcache-builder"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "async-compression",
  "base64 0.23.1",
@@ -1277,7 +1277,7 @@ dependencies = [
 
 [[package]]
 name = "nixcache-proxy"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "arc-swap",
  "axum",
@@ -1316,7 +1316,7 @@ dependencies = [
 
 [[package]]
 name = "nixcache-worker"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "arc-swap",
  "bytes",

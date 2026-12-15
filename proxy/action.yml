@@ -1,0 +1,44 @@
+name: 本地读取代理
+description: 管理回环代理并在启动成功后配置 Nix
+inputs:
+  operation:
+    description: start 或 stop
+    required: true
+  system:
+    description: 目标 Nix 平台
+    required: true
+  repo:
+    description: OCI 命名空间
+    default: ${{ github.repository }}
+  registry:
+    description: OCI 注册表
+    default: ghcr.io
+  upstream:
+    description: 回退缓存，默认禁用
+    default: ''
+  github-token:
+    description: 只读注册表凭据
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - if: inputs.operation == 'start'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../install/install.sh"
+    - shell: bash
+      env:
+        OPERATION: ${{ inputs.operation }}
+        NIXCACHE_REPO: ${{ inputs.repo }}
+        NIXCACHE_SYSTEM: ${{ inputs.system }}
+        NIXCACHE_REGISTRY: ${{ inputs.registry }}
+        NIXCACHE_PROXY_UPSTREAM: ${{ inputs.upstream }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        bash "$GITHUB_ACTION_PATH/session.sh" "$OPERATION"
+        if [[ "$OPERATION" == start ]]; then
+          {
+            printf 'NIX_CONFIG<<NIXCACHE_CI_CONFIG\n%s\n' "${NIX_CONFIG:-}"
+            printf 'extra-substituters = http://127.0.0.1:37515\nconnect-timeout = 120\n'
+            printf 'NIXCACHE_CI_CONFIG\n'
+          } >> "$GITHUB_ENV"
+        fi

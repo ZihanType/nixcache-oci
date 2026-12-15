@@ -1,6 +1,24 @@
 name: 'NixCache OCI Session Capture'
 description: 'Capture newly built store paths since setup/snapshot, upload NAR blobs to GHCR, update workflow session, and hot-register to local proxy'
 inputs:
+  input-id:
+    description: 捕获与发布共同使用的构建输入标识
+    default: ''
+  metrics:
+    description: 记录请求正文并上传本次尝试的计量
+    default: 'false'
+  build-json:
+    description: nix build --json 产物文件
+    default: ''
+  probe:
+    description: 必须本轮新上传的探针路径
+    default: ''
+  public-key:
+    description: 独立配置的可信 Nix 公钥
+    default: ''
+  unsigned:
+    description: 显式选择无签名模式
+    default: 'false'
   out-link:
     description: 'Target symlink paths or glob patterns (e.g., ./result, ./result-*)'
     required: false
@@ -68,15 +86,6 @@ runs:
           exit 1
         fi
 
-    - name: Setup signing key
-      shell: bash
-      run: |
-        if [[ -n "${{ inputs.signing-key }}" ]]; then
-          echo "${{ inputs.signing-key }}" > "$RUNNER_TEMP/signing-key"
-          echo "NIXCACHE_SIGNING_KEY_FILE=$RUNNER_TEMP/signing-key" >> "$GITHUB_ENV"
-          echo ">>> Nix signing key configured"
-        fi
-
     - name: Install NixCache Tools
       shell: bash
       run: |
@@ -86,10 +95,17 @@ runs:
     - name: Capture newly built paths and upload session cache
       shell: bash
       env:
+        METRICS: ${{ inputs.metrics }}
+        NIXCACHE_INPUT_ID: ${{ inputs.input-id }}
+        BUILD_JSON: ${{ inputs.build-json }}
+        PROBE: ${{ inputs.probe }}
         NIXCACHE_OUT_LINK: ${{ inputs.out-link }}
         NIXCACHE_TARGETS: ${{ inputs.targets }}
         NIXCACHE_CAPTURE_MODE: ${{ inputs.capture-mode }}
         NIXCACHE_STRICT_CLOSURE: ${{ inputs.strict-closure }}
+        NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
+        NIXCACHE_UNSIGNED: ${{ inputs.unsigned }}
+        SIGNING_KEY: ${{ inputs.signing-key }}
         NIXCACHE_SYSTEM: ${{ inputs.system }}
         NIXCACHE_REPO: ${{ inputs.repo }}
         NIXCACHE_REGISTRY: ${{ inputs.registry }}
@@ -100,7 +116,33 @@ runs:
         NIXCACHE_EXPORT_CONCURRENCY: ${{ inputs.export-concurrency }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
-        nixcache-builder session capture
+        umask 077
+        if [[ -n "$SIGNING_KEY" ]]; then
+          NIXCACHE_SIGNING_KEY_FILE=$(mktemp "$RUNNER_TEMP/nixcache-key.XXXXXX")
+          export NIXCACHE_SIGNING_KEY_FILE
+          trap 'rm -f "$NIXCACHE_SIGNING_KEY_FILE"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$NIXCACHE_SIGNING_KEY_FILE"
+          unset SIGNING_KEY
+        fi
+        if [[ "$METRICS" == true ]]; then
+          mkdir -p "$RUNNER_TEMP/nixcache-uploads"
+          export NIXCACHE_UPLOAD_JOURNAL="$RUNNER_TEMP/nixcache-uploads/capture.jsonl"
+        fi
+        args=()
+        if [[ -n "$BUILD_JSON" ]]; then args+=(--build-json "$BUILD_JSON"); fi
+        if [[ -n "$PROBE" ]]; then args+=(--probe "$PROBE"); fi
+        nixcache-builder session capture ${args[@]+"${args[@]}"}
+        if [[ -n "$BUILD_JSON" ]]; then
+          jq '.capture' "$NIXCACHE_OUTPUT_RECEIPT" > "$RUNNER_TEMP/closure-$NIXCACHE_SYSTEM.json"
+        fi
+    - if: inputs.build-json != ''
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-closure-${{ inputs.system }}
+        path: ${{ runner.temp }}/closure-${{ inputs.system }}.json
+        retention-days: 7
+        overwrite: true
+        if-no-files-found: error
 
     - name: Upload Build Receipt Artifact
       uses: actions/upload-artifact@v7
@@ -109,3 +151,13 @@ runs:
         path: ${{ inputs.output-receipt != '' && inputs.output-receipt || format('{0}/receipt-{1}.json', runner.temp, inputs.system != '' && inputs.system || runner.os) }}
         retention-days: 1
         overwrite: true
+        if-no-files-found: error
+
+    - name: 保存本次尝试的上传计量
+      if: always() && inputs.metrics == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-upload-build-${{ inputs.system }}-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/nixcache-uploads/*.jsonl
+        retention-days: 7
+        if-no-files-found: error

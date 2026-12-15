@@ -1,6 +1,12 @@
 name: 'NixCache OCI Publisher'
 description: 'Build your Nix Flake outputs and publish custom packages as OCI blobs to GHCR'
 inputs:
+  public-key:
+    description: 独立配置的可信 Nix 公钥
+    default: ''
+  unsigned:
+    description: 显式选择无签名模式
+    default: 'false'
   system:
     description: 'Target platform system architecture (e.g., x86_64-linux)'
     required: false
@@ -60,17 +66,6 @@ runs:
           exit 1
         fi
 
-    - name: Setup signing key
-      shell: bash
-      run: |
-        if [[ -n "${{ inputs.signing-key }}" ]]; then
-          echo "${{ inputs.signing-key }}" > "$RUNNER_TEMP/signing-key"
-          echo "NIXCACHE_SIGNING_KEY_FILE=$RUNNER_TEMP/signing-key" >> "$GITHUB_ENV"
-          echo ">>> Nix signing key configured"
-        else
-          echo ">>> No signing key configured — cache will be unsigned"
-        fi
-
     - name: Install NixCache Tools
       shell: bash
       run: |
@@ -80,6 +75,9 @@ runs:
     - name: Build and publish cache
       shell: bash
       env:
+        NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
+        NIXCACHE_UNSIGNED: ${{ inputs.unsigned }}
+        SIGNING_KEY: ${{ inputs.signing-key }}
         NIXCACHE_SYSTEM: ${{ inputs.system }}
         NIXCACHE_MODE: ${{ inputs.mode }}
         NIXCACHE_FLAKE_PATH: ${{ inputs.flake-path }}
@@ -93,5 +91,13 @@ runs:
         NIXCACHE_OUTPUT_RECEIPT: ${{ runner.temp }}/receipt.json
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
+        umask 077
+        if [[ -n "$SIGNING_KEY" ]]; then
+          NIXCACHE_SIGNING_KEY_FILE=$(mktemp "$RUNNER_TEMP/nixcache-key.XXXXXX")
+          export NIXCACHE_SIGNING_KEY_FILE
+          trap 'rm -f "$NIXCACHE_SIGNING_KEY_FILE"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$NIXCACHE_SIGNING_KEY_FILE"
+          unset SIGNING_KEY
+        fi
         nixcache-builder build
         nixcache-builder promote --receipt "${{ runner.temp }}/receipt.json"

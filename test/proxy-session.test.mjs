@@ -1,0 +1,88 @@
+// 本地只启动内存中的回环假服务，不下载 NAR、不运行真实代理或构建软件。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+
+const script = fileURLToPath(new URL('../proxy/session.sh', import.meta.url));
+function fixture({ metadata = false } = {}) {
+  const directory = mkdtempSync(join(tmpdir(), 'nixcache-proxy-test-'));
+  const bin = join(directory, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'nixcache-proxy'), `#!/usr/bin/env node
+const http = require('node:http');
+const args = process.argv.slice(2);
+if (args[args.indexOf('--listen')+1] !== '127.0.0.1') process.exit(2);
+const alphabet = '0123456789abcdfghijklmnpqrsvwxyz';
+const root = 'a'.repeat(32) + '-root';
+const dependencies = Array.from({ length: 50 }, (_, i) => 'b'.repeat(30) + alphabet[Math.floor(i / 32)] + alphabet[i % 32] + '-dependency');
+const server = http.createServer((request, response) => {
+  if (!${metadata} || request.url === '/nix-cache-info') return response.end('StoreDir: /nix/store\\n');
+  if (!request.url.endsWith('.narinfo')) { response.writeHead(500); return response.end('测试禁止读取 NAR'); }
+  const basename = request.url.startsWith('/' + 'a'.repeat(32)) ? root : dependencies.find(p => request.url === '/' + p.slice(0, 32) + '.narinfo');
+  if (!basename) { response.writeHead(404); return response.end(); }
+  setTimeout(() => response.end('StorePath: /nix/store/' + basename + '\\nURL: nar/fixture.nar\\nCompression: none\\nNarHash: sha256:' + '0'.repeat(52) + '\\nNarSize: 1\\nReferences: ' + (basename === root ? dependencies.join(' ') : '') + '\\n'), 200);
+});
+server.listen(Number(args[args.indexOf('--port')+1]), '127.0.0.1');
+process.on('SIGTERM', () => server.close(() => process.exit(0)));
+`, { mode: 0o755 });
+  const env = { ...process.env, RUNNER_TEMP: directory, NIXCACHE_SYSTEM: 'x86_64-linux', NIXCACHE_REPO: 'fixture/repo', GITHUB_TOKEN: 'fixture', PATH: bin + ':' + process.env.PATH };
+  const invoke = (...args) => spawnSync('bash', [script, ...args], { env, encoding: 'utf8', timeout: 10000 });
+  return { directory, env, invoke, close() { invoke('stop'); rmSync(directory, { recursive: true, force: true }); } };
+}
+
+test('代理会话在命令成功或失败后都停止，保留命令退出码', () => {
+  const context = fixture();
+  try {
+    for (const status of [0, 7]) {
+      const result = context.invoke('run', 'bash', '-c', `test "$NIXCACHE_PROXY_URL" = http://127.0.0.1:37515; exit ${status}`);
+      assert.equal(result.status, status, result.stderr);
+      assert.equal(existsSync(join(context.directory, 'nixcache-proxy-x86_64-linux.pid')), false);
+    }
+  } finally { context.close(); }
+});
+
+test('代理可以跨 CI step 存活，并由后续清理步骤停止', () => {
+  const context = fixture();
+  try {
+    const started = context.invoke('start');
+    assert.equal(started.status, 0, started.stderr);
+    assert.equal(existsSync(join(context.directory, 'nixcache-proxy-x86_64-linux.pid')), true);
+    assert.equal(context.invoke('stop').status, 0);
+  } finally { context.close(); }
+});
+
+// 使用真实 Nix 递归查询假元数据；只写临时元数据缓存，服务拒绝全部 NAR 请求。
+// 50 个依赖、4 个连接和每条 200ms 的延迟可稳定触发排队超过 1 秒的连接超时。
+for (const mode of ['run', 'workflow']) {
+  test(`${mode === 'run' ? '代理会话' : '构建工作流'}允许递归元数据在连接队列中等待`, { skip: spawnSync('nix', ['--version']).status !== 0 }, () => {
+    const context = fixture({ metadata: true });
+    context.env.XDG_CACHE_HOME = join(context.directory, 'cache');
+    context.env.NIX_CONFIG = (context.env.NIX_CONFIG || '') + '\nexperimental-features = nix-command\nconnect-timeout = 1\nhttp-connections = 4\ndownload-attempts = 1';
+    try {
+      const args = ['path-info', '--recursive', '--store', 'http://127.0.0.1:37515', '/nix/store/' + 'a'.repeat(32) + '-root'];
+      let result;
+      if (mode === 'run') {
+        result = context.invoke('run', 'nix', ...args);
+      } else {
+        // 使用工作流真实写入的配置启动普通 Nix 命令，覆盖跨 step 的构建调用方式。
+        const started = context.invoke('start');
+        assert.equal(started.status, 0, started.stderr);
+        const workflow = readFileSync(new URL('../proxy/action.yml', import.meta.url), 'utf8');
+        const enable = workflow.split('        if [[ "$OPERATION" == start ]]; then')[1].split('        fi')[0];
+        const output = join(context.directory, 'github-env');
+        const enabled = spawnSync('bash', ['-c', enable], { env: { ...context.env, GITHUB_ENV: output }, encoding: 'utf8' });
+        assert.equal(enabled.status, 0, enabled.stderr);
+        const lines = readFileSync(output, 'utf8').trim().split('\n');
+        const marker = lines.shift().split('<<')[1];
+        assert.equal(lines.pop(), marker);
+        result = spawnSync('nix', args, { env: { ...context.env, NIX_CONFIG: lines.join('\n') }, encoding: 'utf8', timeout: 10000 });
+      }
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout.trim().split('\n').length, 51);
+    } finally { context.close(); }
+  });
+}

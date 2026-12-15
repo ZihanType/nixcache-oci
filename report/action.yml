@@ -1,0 +1,69 @@
+name: 缓存统计
+description: 展示本轮跨尝试上传量，或只读统计 GHCR 可核算存储
+inputs:
+  kind:
+    description: metrics 或 inventory
+    required: true
+  repo:
+    description: GHCR 命名空间，统计存储时使用
+    default: ${{ github.repository }}
+  capture-step:
+    description: 构建任务中调用 capture 的步骤名称
+    default: ''
+  publish-step:
+    description: 发布任务中调用 promote 的步骤名称
+    default: ''
+  gc-step:
+    description: 清理任务中调用 gc 的步骤名称
+    default: ''
+  build-prefix:
+    description: 构建任务名称中平台前的文字
+    default: Build
+  github-token:
+    description: 下载产物或读取注册表的凭据
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../install/install.sh"
+    - if: inputs.kind == 'metrics'
+      shell: bash
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        NIXCACHE_UPLOADS_DIR: ${{ runner.temp }}/upload-metrics
+        CAPTURE_STEP: ${{ inputs.capture-step }}
+        PUBLISH_STEP: ${{ inputs.publish-step }}
+        GC_STEP: ${{ inputs.gc-step }}
+        BUILD_PREFIX: ${{ inputs.build-prefix }}
+      run: |
+        set -euo pipefail
+        bash "$GITHUB_ACTION_PATH/collect-upload-metrics.sh"
+        gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
+          | jq '[.[].jobs[]]' > "$RUNNER_TEMP/jobs.json"
+        node "$GITHUB_ACTION_PATH/summary.mjs" expected "$RUNNER_TEMP/jobs.json" "$RUNNER_TEMP/expected.json"
+    - shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        NIXCACHE_REPO: ${{ inputs.repo }}
+        KIND: ${{ inputs.kind }}
+      run: |
+        case "$KIND" in
+          inventory) nixcache-builder inventory --output "$RUNNER_TEMP/ghcr-storage-report.json" ;;
+          metrics) nixcache-builder metrics --directory "$RUNNER_TEMP/upload-metrics" \
+            --expected "$RUNNER_TEMP/expected.json" --output "$RUNNER_TEMP/upload-report.json" ;;
+          *) exit 1 ;;
+        esac
+    - if: always()
+      shell: bash
+      env:
+        FILE: ${{ inputs.kind == 'inventory' && 'ghcr-storage-report' || 'upload-report' }}
+      run: node "$GITHUB_ACTION_PATH/summary.mjs" render "$RUNNER_TEMP/$FILE.json"
+    - if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.kind == 'inventory' && 'ghcr-storage-report' || 'nixcache-upload-report' }}-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/${{ inputs.kind == 'inventory' && 'ghcr-storage-report' || 'upload-report' }}.json
+        retention-days: 7
+        if-no-files-found: warn

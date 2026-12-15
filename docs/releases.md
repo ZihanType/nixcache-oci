@@ -1,10 +1,13 @@
 # 工具发行与消费
 
+[查看 v3 操作手册](./operations.md)，了解回执升级、可信公钥、闭包验收、上传计量、存储盘点和 Worker 两种下载模式。
+
+
 本 fork 编译和发布三个平台的 `nixcache-builder`、`nixcache-proxy`，以及通用 Worker Wasm 核心。使用方直接安装发行产物；私有读取认证、双平台网关和 Cloudflare 部署由使用方管理。
 
 ## 版本一致性
 
-使用完整的发行版本标签，例如 `ZihanType/nixcache-oci/install@v2.0.0`。Action 默认读取同一标签内的 `nix/binaries.json`，清单包含产物地址、内容散列和实际构建源码提交。
+使用完整的发行版本标签，例如 `ZihanType/nixcache-oci/install@v3.0.0`。Action 默认读取同一标签内的 `nix/binaries.json`，清单包含产物地址、内容散列和实际构建源码提交。
 
 `version` 输入只用于显式选择其他工具版本；工作目录中的通用 `VERSION` 环境变量和 `.nixcache-version` 不再静默覆盖 Action 的发行版。其他第三方 Action 使用维护中的大版本标签；Rust 工具链的 `stable`、`nightly` 是工具链渠道。
 
@@ -31,7 +34,7 @@
 ## 消费 Worker 核心
 
 ```yaml
-- uses: ZihanType/nixcache-oci/worker@v1.0.0
+- uses: ZihanType/nixcache-oci/worker@v3.0.0
   id: core
   with:
     path: worker-package

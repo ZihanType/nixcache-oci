@@ -13,9 +13,8 @@ inputs:
     description: 'Target repository name (owner/repo)'
     required: false
     default: ${{ github.repository }}
-  signing-key:
-    description: 'Nix secret key used to sign store paths'
-    required: false
+  public-key:
+    description: 配置读取代理的可信公钥
     default: ''
   baseline-ttl:
     description: 'Baseline index TTL in seconds'
@@ -44,15 +43,6 @@ runs:
           exit 1
         fi
 
-    - name: Setup signing key
-      shell: bash
-      run: |
-        if [[ -n "${{ inputs.signing-key }}" ]]; then
-          echo "${{ inputs.signing-key }}" > "$RUNNER_TEMP/signing-key"
-          echo "NIXCACHE_SIGNING_KEY_FILE=$RUNNER_TEMP/signing-key" >> "$GITHUB_ENV"
-          echo ">>> Nix signing key configured"
-        fi
-
     - name: Install NixCache Tools
       shell: bash
       run: |
@@ -62,6 +52,7 @@ runs:
     - name: Initialize NixCache Session & Proxy
       shell: bash
       env:
+        NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
         NIXCACHE_REPO: ${{ inputs.repo }}
         NIXCACHE_REGISTRY: ${{ inputs.registry }}
         NIXCACHE_REGISTRY_KIND: ${{ inputs.registry-kind }}

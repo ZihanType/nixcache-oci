@@ -239,7 +239,8 @@ pub async fn run_session_init(opts: &SessionInitOptions<'_>) -> Result<(), Build
 
     let proxy_substituter = format!("http://{}:{}", opts.listen, opts.port);
     let mut keys = Vec::new();
-    let pub_key = get_own_public_key(opts.signing_key_file).await;
+    let pub_key =
+        Env::get("NIXCACHE_PUBLIC_KEY").or(get_own_public_key(opts.signing_key_file).await);
     if let Some(ref k) = pub_key {
         keys.push(k.as_str());
         info!("Trusted own public key: {}", k);

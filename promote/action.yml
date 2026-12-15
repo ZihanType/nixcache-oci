@@ -1,6 +1,21 @@
 name: 'NixCache OCI Promote Coordinator'
 description: 'Promote workflow run session and build receipts into the production baseline cache-index on GHCR'
 inputs:
+  public-key:
+    description: 独立配置的可信 Nix 公钥
+    default: ''
+  unsigned:
+    description: 显式选择无签名模式
+    default: 'false'
+  input-id:
+    description: 捕获与发布共同使用的构建输入标识
+    default: ''
+  metrics:
+    description: 记录请求正文并上传本次尝试的计量
+    default: 'false'
+  systems:
+    description: 逗号分隔的预期平台，启用构建输入、生产基线和本轮探针检查
+    default: ''
   track-uploads:
     description: 成功发布时刷新独立上传时间账本；启用前升级所有写入端
     required: false
@@ -32,22 +47,26 @@ inputs:
 runs:
   using: 'composite'
   steps:
-    - name: Verify Nix Installation
-      shell: bash
-      run: |
-        if ! command -v nix &> /dev/null; then
-          echo "::error::Nix is not installed. Please use DeterminateSystems/nix-installer-action before calling this action."
-          exit 1
-        fi
-
-    - name: Download Build Receipt Artifacts (optional)
+    - name: 下载本轮回执
+      if: inputs.receipts-dir == '' && inputs.systems == ''
       uses: actions/download-artifact@v8
-      continue-on-error: true
       with:
-        path: ${{ inputs.receipts-dir != '' && inputs.receipts-dir || format('{0}/receipts', runner.temp) }}
+        path: ${{ runner.temp }}/receipts
         pattern: 'nixcache-receipt-*'
-        merge-multiple: true
-
+    - name: 按平台下载回执，支持复用先前尝试的成功任务
+      if: inputs.receipts-dir == '' && inputs.systems != ''
+      shell: bash
+      env:
+        SYSTEMS: ${{ inputs.systems }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        IFS=, read -ra platforms <<< "$SYSTEMS"
+        for system in "${platforms[@]}"; do
+          [[ "$system" =~ ^[a-z0-9_]+-[a-z0-9_]+$ ]] || exit 1
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name "nixcache-receipt-$system" --dir "$RUNNER_TEMP/receipts"
+          test -s "$RUNNER_TEMP/receipts/receipt-$system.json"
+        done
     - name: Install NixCache Tools
       shell: bash
       run: |
@@ -57,6 +76,12 @@ runs:
     - name: Promote Receipts to Baseline
       shell: bash
       env:
+        NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
+        NIXCACHE_UNSIGNED: ${{ inputs.unsigned }}
+        NIXCACHE_EXPECT_SYSTEMS: ${{ inputs.systems }}
+        NIXCACHE_INPUT_ID: ${{ inputs.input-id }}
+        METRICS: ${{ inputs.metrics }}
+        NIXCACHE_METADATA_CACHE_DIR: ${{ runner.temp }}/nixcache-metadata
         NIXCACHE_TRACK_UPLOADS: ${{ inputs.track-uploads }}
         NIXCACHE_RECEIPTS_DIR: ${{ inputs.receipts-dir != '' && inputs.receipts-dir || format('{0}/receipts', runner.temp) }}
         NIXCACHE_TARGET_TAG: ${{ inputs.target-tag }}
@@ -65,8 +90,22 @@ runs:
         NIXCACHE_REGISTRY_KIND: ${{ inputs.registry-kind }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
+        if [[ "$METRICS" == true ]]; then
+          mkdir -p "$RUNNER_TEMP/nixcache-uploads"
+          export NIXCACHE_UPLOAD_JOURNAL="$RUNNER_TEMP/nixcache-uploads/publish.jsonl"
+        fi
+        mkdir -p "$NIXCACHE_METADATA_CACHE_DIR"
         args=()
         if [[ "$NIXCACHE_TRACK_UPLOADS" == "true" ]]; then
           args+=(--track-uploads)
         fi
         nixcache-builder promote "${args[@]}"
+
+    - name: 保存本次尝试的上传计量
+      if: always() && inputs.metrics == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-upload-publish-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/nixcache-uploads/*.jsonl
+        retention-days: 7
+        if-no-files-found: error
