@@ -74,14 +74,13 @@ pub async fn run_session_capture(opts: &SessionCaptureOptions<'_>) -> Result<(),
     }
     let own_pub_key = receipt::trust(opts.signing_key_file).await?;
     let mut capture = Capture {
-        build_graph: opts.build_json.is_some(),
         input: Env::get("NIXCACHE_INPUT_ID"),
         attempt: receipt::attempt()?,
         probe: opts.probe.map(str::to_owned),
         ..Default::default()
     };
     let closure_res = if let Some(file) = opts.build_json {
-        from_build(file, &mut capture).await?
+        from_build(file, opts.capture_mode, &mut capture).await?
     } else {
         let roots = TargetResolver::resolve_target_roots(
             opts.explicit_paths,

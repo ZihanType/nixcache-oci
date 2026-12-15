@@ -1,8 +1,12 @@
 # v3 缓存操作手册
 
+## 从 v3.0.0 升级
+
+v3.0.0 传入 `build-json` 就会捕获已实现的构建依赖。v3.1.0 默认只捕获运行时闭包。要保持原范围，在 `capture` Action 中加 `capture-mode: build-closure`，或在命令行加 `--capture-mode build-closure`。新回执用 `capture.build_json_mode` 记录模式。升级后请整轮重跑，严格发布会拒绝缺少模式的旧回执。现有索引、上传时间账本和 NAR 可直接沿用。
+
 ## 从 v2 升级
 
-把同一工作流中的全部 Action 固定到 `v3.0.0`。使用现有生产索引 v8、上传时间账本 v1 和 NAR，无需初始化或迁移存储。旧平台清单的长度占位值 0 仍按摘要校验，新写入的清单同时记录并校验实际长度。构建回执独立升级到 v8。升级时重新运行全部构建任务，避免把 v2 任务留下的回执混入 v3 发布。回退工具时也应完整重跑，避免混用版本。
+把同一工作流中的全部 Action 固定到 `v3.1.0`。使用现有生产索引 v8、上传时间账本 v1 和 NAR，无需初始化或迁移存储。旧平台清单的长度占位值 0 仍按摘要校验，新写入的清单同时记录并校验实际长度。构建回执独立升级到 v8。升级时重新运行全部构建任务，避免把 v2 任务留下的回执混入 v3 发布。回退工具时也应完整重跑，避免混用版本。
 
 发布者要持有独立可信公钥。构建任务可从 `NIXCACHE_SIGNING_KEY_FILE` 取得签名密钥，并将派生公钥与 `NIXCACHE_PUBLIC_KEY` 比较。发布任务只需要后者。工具不会把回执自报的公钥作为信任根。使用无签名测试缓存时，捕获和发布都要显式设置 `NIXCACHE_UNSIGNED=true` 或 Action 输入 `unsigned: 'true'`，同时移除签名密钥和公钥。不要在生产缓存上切换此选项。
 
@@ -12,22 +16,36 @@
 
 ```fish
 nix build --json --no-link .#app > build.json
-nixcache-builder session capture --build-json build.json --system x86_64-linux --output-receipt receipt.json
+nixcache-builder session capture --build-json build.json --capture-mode build-closure --system x86_64-linux --output-receipt receipt.json
 nixcache-builder promote --receipt receipt.json
 ```
 
-- `--build-json` 读取 `drvPath` 和 `outputs.out`。它遍历已实现的构建依赖，保留 store 内符号链接路径，跳过 derivation，另存运行时根及闭包。没有额外构建。可用 `--probe /nix/store/…` 指定必须本次新上传的无引用小产物。`build` 和默认 `runtime-closure` 模式也保存运行时根与闭包，支持直接验收。这些模式都会检查快照中的既有依赖。仅捕获根或按快照取差集时，没有足够材料验收完整闭包。
+### 选择捕获范围
+
+`build-json` 指向 `nix build --json` 的输出文件。工具取每项的 `outputs.out`，去重后作为根产物。`capture-mode` 决定沿哪些依赖查找路径。
+
+| `capture-mode` | 捕获范围 | 完整验收 |
+| --- | --- | --- |
+| `runtime-closure`（默认） | 根产物及其递归运行时引用。仅构建时需要的工具不会被上传或续期 | 运行时闭包 |
+| `build-closure` | 在运行时闭包之外，按每项的 `drvPath` 加入已实现的构建依赖。跳过 `.drv` 文件，不触发额外构建 | 运行时闭包 |
+| `roots-only` | 仅根产物 | 不支持 |
+| `diff-all` | 按构建前后的 store 快照取差集，不能和 `build-json` 同用 | 不支持 |
+
+可用 `--probe /nix/store/…` 额外指定本次必须新上传的无引用小产物。工具单独记录探针，使用 `verify --probe-only` 验收。已有路径仍须核对内容和签名，命中目标缓存时复用归档。
+
+### 发布与续期
+
 - `build` 与 `session capture` 生成同一种回执。`stats.built_paths` 表示过滤后待上传路径数。完成时它必须与 `uploaded_blobs` 和新增条目数一致。上传遇到临时错误只重试失败的路径，最多再试两次。部分上传返回非零，诊断回执不能发布。
 - `promote` 在写入前核对全部回执和已提交平台索引，包括路径、NAR 散列、未压缩大小、引用、压缩对象摘要与 Ed25519 签名。旧尝试复用的归档逐个 HEAD 核对大小。失效、内容冲突或回执不完整时应重新运行整个构建，先排查上游是否生成了不同内容。切勿手改回执或清空索引。
 - 普通 OCI 后端使用单写者发布。GHCR 的按上传时间保留模式使用 `promote --track-uploads`，启用后每次发布都要带此选项。所有写入者和 GC 共用一个互斥组。通过 `gc --policy last-uploaded --retention-days 3 --dry-run` 预览三天策略，实际保留天数及删除上限由调用方指定。
-- `NIXCACHE_EXPECT_SYSTEMS` 接受逗号分隔的平台清单。该模式面向已有基线的 GitHub 构建，每个平台恰好一份回执，必须包含构建图、运行尝试和独立探针。初次初始化不要传入它。
+- `NIXCACHE_EXPECT_SYSTEMS` 接受逗号分隔的平台清单。该模式面向已有基线的 GitHub 构建，每个平台恰好一份回执，必须用 `build-json` 和 `runtime-closure` 或 `build-closure` 捕获，且包含运行时闭包、运行尝试和独立探针。初次初始化不要传入它。
 
 ## GitHub Actions
 
 | Action | 调用方提供 | 结果 |
 | --- | --- | --- |
 | `proxy` | `operation: start`、`repo`、`system`、可选 `upstream` | 等回环服务就绪再追加 Nix 配置。结束时用 `if: always()` 和 `operation: stop` 清理同一平台 |
-| `capture` | `build-json`、`probe`、`system`、`input-id`、`signing-key`、`public-key` | 保存平台回执一天，保存构建图及运行时闭包七天 |
+| `capture` | `build-json`、`capture-mode`、`probe`、`system`、`input-id`、`signing-key`、`public-key` | 保存平台回执一天。传入 `build-json` 时另存捕获清单七天 |
 | `promote` | `repo`、`public-key`、可选 `systems`、`input-id`、`track-uploads` | 从本轮工作流下载各平台回执，校验通过后发布一次。也可用 `receipts-dir` 指定本地目录 |
 | `verify` | 与 `promote` 相同的 `systems`、`repo` 和 `public-key` | 在发布任务的默认回执目录验收探针。`full: 'true'` 改为验收完整运行时闭包 |
 | `gc` | `policy`、`retention-days`、`max-deletions` | 按调用方的策略回收，`report-file` 输出逐项明细 |
@@ -41,7 +59,7 @@ permissions:
   actions: read
   contents: read
 steps:
-  - uses: ZihanType/nixcache-oci/report@v3.0.0
+  - uses: ZihanType/nixcache-oci/report@v3.1.0
     with:
       kind: metrics
       capture-step: 上传缓存

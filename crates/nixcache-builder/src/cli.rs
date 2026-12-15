@@ -115,7 +115,7 @@ pub struct SessionInitArgs {
 
 #[derive(Parser, Debug, Clone, Default)]
 pub struct SessionCaptureArgs {
-    /// 从 nix build --json 捕获运行时闭包及已实现的构建依赖
+    /// 从 nix build --json 读取根产物，捕获范围由 --capture-mode 决定
     #[arg(long)]
     pub build_json: Option<PathBuf>,
     #[arg(long, requires = "build_json")]
@@ -144,8 +144,8 @@ pub struct SessionCaptureArgs {
     pub targets: Option<String>,
 
     /// 产物捕获模式
-    #[arg(long, help = "Capture mode [env: NIXCACHE_CAPTURE_MODE]")]
-    pub capture_mode: Option<CaptureMode>,
+    #[arg(long, env = "NIXCACHE_CAPTURE_MODE", value_enum, default_value_t)]
+    pub capture_mode: CaptureMode,
 
     /// 是否开启严格闭包校验
     #[arg(
@@ -203,12 +203,6 @@ impl SessionCaptureArgs {
             .and_then(Env::non_empty_str)
             .map(|s| s.to_string())
             .or_else(|| Env::get("NIXCACHE_TARGETS"))
-    }
-
-    pub fn resolve_capture_mode(&self) -> CaptureMode {
-        self.capture_mode
-            .or_else(|| Env::parse("NIXCACHE_CAPTURE_MODE"))
-            .unwrap_or_default()
     }
 
     pub fn resolve_strict_closure(&self) -> bool {
@@ -690,10 +684,7 @@ mod tests {
     #[test]
     fn test_session_capture_args_resolution() {
         let default_args = SessionCaptureArgs::default();
-        assert_eq!(
-            default_args.resolve_capture_mode(),
-            CaptureMode::RuntimeClosure
-        );
+        assert_eq!(default_args.capture_mode, CaptureMode::RuntimeClosure);
         assert!(default_args.resolve_strict_closure());
         assert_eq!(default_args.resolve_out_link(), None);
         assert_eq!(default_args.resolve_targets(), None);
@@ -701,14 +692,11 @@ mod tests {
         let custom_args = SessionCaptureArgs {
             out_link: Some("./result*".to_string()),
             targets: Some(".#app1 .#app2".to_string()),
-            capture_mode: Some(CaptureMode::BuildClosure),
+            capture_mode: CaptureMode::BuildClosure,
             strict_closure: Some(false),
             ..Default::default()
         };
-        assert_eq!(
-            custom_args.resolve_capture_mode(),
-            CaptureMode::BuildClosure
-        );
+        assert_eq!(custom_args.capture_mode, CaptureMode::BuildClosure);
         assert!(!custom_args.resolve_strict_closure());
         assert_eq!(custom_args.resolve_out_link().as_deref(), Some("./result*"));
         assert_eq!(
@@ -744,7 +732,7 @@ mod tests {
                 SessionCommands::Capture(args) => {
                     assert_eq!(args.out_link.as_deref(), Some("./result-app*"));
                     assert_eq!(args.targets.as_deref(), Some(".#my-app"));
-                    assert_eq!(args.capture_mode, Some(CaptureMode::RootsOnly));
+                    assert_eq!(args.capture_mode, CaptureMode::RootsOnly);
                     assert!(args.no_strict_closure);
                     assert!(!args.resolve_strict_closure());
                 }

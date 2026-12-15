@@ -8,7 +8,7 @@ inputs:
     description: 记录请求正文并上传本次尝试的计量
     default: 'false'
   build-json:
-    description: nix build --json 产物文件
+    description: 从 nix build --json 结果读取根产物，范围由 capture-mode 指定
     default: ''
   probe:
     description: 必须本轮新上传的探针路径
@@ -28,7 +28,7 @@ inputs:
     required: false
     default: ''
   capture-mode:
-    description: 'Capture mode: runtime-closure (default), build-closure, roots-only, diff-all'
+    description: 默认 runtime-closure 仅含运行时闭包，build-closure 另含已实现的构建依赖，roots-only 仅含根。快照模式 diff-all 不能和 build-json 同用
     required: false
     default: 'runtime-closure'
   strict-closure:

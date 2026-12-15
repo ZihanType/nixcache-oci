@@ -174,15 +174,42 @@ try {
   assert.equal(Object.keys(first.ledger.uploads).length, 4);
   assert.equal(Object.keys(first.ledger.nars).length, 4);
   await ageLedger();
+  const firstAged = await state();
   const build = join(temp, 'build.json');
-  const output = join(temp, 'refresh-linux.json');
-  const result = { drvPath:command('nix-store',['--query','--deriver',newRoot]), outputs:{out:newRoot} };
+  const result = { drvPath: command('nix-store', ['--query', '--deriver', newRoot]), outputs: { out: newRoot } };
   writeFileSync(build, JSON.stringify([result, result]));
-  builder(['session','capture','--system','x86_64-linux','--build-json',build,'--signing-key-file',join(temp,'secret'),'--output-receipt',output]);
-  const again = {path:output,receipt:JSON.parse(readFileSync(output))};
-  assert.deepEqual(new Set(again.receipt.capture.runtime), new Set([newRoot, shared]));
+  const captureBuild = (label, ...args) => {
+    const path = join(temp, label + '.json');
+    builder(['session', 'capture', '--system', 'x86_64-linux', '--build-json', build,
+      '--signing-key-file', join(temp, 'secret'), '--output-receipt', path, ...args]);
+    return { path, receipt: JSON.parse(readFileSync(path)) };
+  };
+  // 同一构建结果分别按默认运行时和 Action 传入的构建模式发布。
+  const probe = add('runtime-probe', `runtime-${env.GITHUB_RUN_ID}`);
+  const runtime = captureBuild('runtime', '--probe', probe);
+  assert.equal(runtime.receipt.capture.build_json_mode, 'runtime-closure');
+  assert.deepEqual(runtime.receipt.capture.roots, [newRoot]);
+  assert.deepEqual(new Set(runtime.receipt.capture.runtime), new Set([newRoot, shared]));
+  assert.deepEqual(new Set(runtime.receipt.observed_paths), new Set([newRoot, shared, probe].map(storeHash)));
+  assert.deepEqual(new Set(runtime.receipt.active_gc_roots), new Set([newRoot, probe].map(storeHash)));
+  assert.ok(!runtime.receipt.capture.paths.some(item => item.path === buildOnly));
+  childEnv.NIXCACHE_EXPECT_SYSTEMS = 'x86_64-linux';
+  promote(runtime);
+  const afterRuntime = await state();
+  assert.equal(afterRuntime.ledger.uploads[storeHash(buildOnly)], firstAged.ledger.uploads[storeHash(buildOnly)]);
+  assert.notEqual(afterRuntime.ledger.uploads[storeHash(shared)], firstAged.ledger.uploads[storeHash(shared)]);
+
+  const buildProbe = add('build-probe', `build-${env.GITHUB_RUN_ID}`);
+  childEnv.NIXCACHE_CAPTURE_MODE = 'build-closure';
+  const again = captureBuild('refresh-linux', '--probe', buildProbe);
+  delete childEnv.NIXCACHE_CAPTURE_MODE;
+  assert.equal(again.receipt.capture.build_json_mode, 'build-closure');
+  assert.deepEqual(again.receipt.capture.runtime, runtime.receipt.capture.runtime);
   assert.deepEqual(again.receipt.capture.roots, [newRoot]);
   assert.ok(again.receipt.capture.paths.some(item => item.path === buildOnly));
+  assert.ok(again.receipt.observed_paths.includes(storeHash(buildOnly)));
+  assert.ok(again.receipt.active_gc_roots.includes(storeHash(buildOnly)));
+  assert.ok(again.receipt.capture.paths.every(item => !item.path.endsWith('.drv')));
   const bad = join(temp,'bad.json');
   const incomplete = structuredClone(again.receipt);
   incomplete.capture.runtime = [newRoot];
@@ -197,6 +224,11 @@ try {
   assert.throws(()=>builder(['promote','--track-uploads','--receipt',bad]));
   assert.equal(again.receipt.stats.uploaded_blobs, 1, '复用 NAR 不得重新上传');
   promote(again);
+  delete childEnv.NIXCACHE_EXPECT_SYSTEMS;
+  const roots = captureBuild('roots', '--capture-mode', 'roots-only');
+  assert.deepEqual(roots.receipt.capture.paths.map(item => item.path), [newRoot]);
+  assert.deepEqual(roots.receipt.capture.runtime, []);
+  assert.throws(() => captureBuild('diff', '--capture-mode', 'diff-all'));
   const refreshed = await state();
   const threshold = Date.now() - 60000;
   for (const path of [newRoot, shared, buildOnly]) assert.ok(Date.parse(refreshed.ledger.uploads[storeHash(path)]) > threshold);
@@ -272,7 +304,7 @@ try {
   assert.ok(remaining.every(item => !oldVersions.includes(item.id)));
   assert.equal((await registry('manifests/retention-test-extra-alias')).status,404,'额外标签应随已过期版本一起删除');
   const kept = await state();
-  assert.equal(Object.keys(kept.ledger.nars).length, 3);
+  assert.equal(Object.keys(kept.ledger.nars).length, 5);
   for (const digest of Object.keys(kept.ledger.nars)) {
     assert.equal((await registry(`manifests/${narTag(digest)}`)).status, 200);
     assert.equal((await registry(`blobs/${digest}`, { method: 'HEAD' })).status, 200);
@@ -285,17 +317,19 @@ try {
   }
   assert.ok(ready, '本地读取代理必须就绪');
   const destination = `file://${join(temp, 'verified')}?compression=zstd`;
-  const nar=again.receipt.new_entries[storeHash(newRoot)].narinfo_meta;
+  const nar=runtime.receipt.new_entries[storeHash(newRoot)].narinfo_meta;
   const part=await fetch('http://127.0.0.1:37515/nar/'+nar.nar_basename,{headers:{Range:'bytes=1-4'}});
   assert.equal(part.status,206);
   assert.equal(part.headers.get('Content-Range'), 'bytes 1-4/'+nar.file_size);
   assert.equal((await part.arrayBuffer()).byteLength,4);
-  command(bin,['verify','--receipt',again.path,'--to',destination]);
+  command(bin, ['verify', '--receipt', runtime.path, '--to', destination]);
+  command(bin, ['verify', '--receipt', again.path, '--to', `file://${join(temp, 'verified-build')}?compression=zstd`]);
+  command(bin, ['verify', '--receipt', runtime.path, '--probe-only', '--to', `file://${join(temp, 'verified-probe')}`]);
   const inventory=join(temp,'inventory.json');
   builder(['inventory','--output',inventory]);
   const totals=JSON.parse(readFileSync(inventory)).inventory;
   assert.equal(totals.complete,true);
-  assert.equal(totals.categories[0].objects,3);
+  assert.equal(totals.categories[0].objects,5);
   console.log('真实隔离 GHCR：上传续期、纯刷新复用、跨平台共享 NAR、dry-run、批次重试和保留内容下载均通过。');
 } finally {
   proxy?.kill('SIGTERM');

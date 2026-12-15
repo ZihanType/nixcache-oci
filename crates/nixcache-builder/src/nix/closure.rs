@@ -12,6 +12,7 @@ use crate::{
 };
 
 #[derive(Serialize, Deserialize, ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
 pub enum CaptureMode {
     /// 精准仅捕获目标及其运行时闭包 (彻底剔除编译期工具与中间构建产物)
     #[default]
@@ -58,7 +59,7 @@ impl fmt::Display for CaptureMode {
 pub struct ClosureCandidateResult {
     /// 候选产物的完整强类型元数据 (直接复用，避免二次 path-info)
     pub items: Vec<NixPathInfoItem>,
-    /// 提纯后的顶层 Active GC Roots (严格仅包含目标根节点)
+    /// 当前捕获模式需要保留的 GC 根
     pub active_gc_roots: Vec<StoreHash>,
 }
 
@@ -66,10 +67,12 @@ pub struct ClosureCandidateResult {
 pub struct ClosureEngine;
 
 impl ClosureEngine {
-    /// 提取真正的 Active GC Roots (严格仅来自顶层目标根节点)
-    pub fn extract_gc_roots(target_roots: &[String]) -> Vec<StoreHash> {
+    /// 归一化当前捕获模式选出的保留根。
+    pub fn extract_gc_roots<'a>(
+        target_roots: impl IntoIterator<Item = &'a String>,
+    ) -> Vec<StoreHash> {
         let mut roots: Vec<StoreHash> = target_roots
-            .iter()
+            .into_iter()
             .filter_map(|p| Path::new(p).file_name().and_then(|n| n.to_str())?.get(..32))
             .filter_map(|h| StoreHash::parse(h).ok())
             .collect();

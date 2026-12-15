@@ -1,7 +1,8 @@
 use crate::{
     BuilderError, NixExecError,
     nix::{
-        ClosureEngine, NixCli, closure::ClosureCandidateResult, driver::parse_path_info_items_typed,
+        CaptureMode, ClosureEngine, NixCli, closure::ClosureCandidateResult,
+        driver::parse_path_info_items_typed,
     },
     receipt::{Capture, Submission, content, trust},
     retention::invalid,
@@ -19,7 +20,7 @@ use tokio::{fs, process::Command};
 #[derive(Deserialize)]
 struct BuildOutput {
     #[serde(rename = "drvPath")]
-    drv: String,
+    drv: Option<String>,
     outputs: HashMap<String, String>,
 }
 
@@ -52,56 +53,98 @@ pub(crate) async fn requisites(inputs: &[String]) -> Result<BTreeSet<String>, Bu
     Ok(found)
 }
 
-pub(crate) async fn from_build(
-    file: &Path,
-    capture: &mut Capture,
-) -> Result<ClosureCandidateResult, BuilderError> {
-    let outputs: Vec<BuildOutput> = serde_json::from_slice(&fs::read(file).await?)?;
+/// 构建结果只提供输入。仅构建闭包需要能定位 derivation。
+fn build_inputs(
+    outputs: Vec<BuildOutput>,
+    mode: CaptureMode,
+) -> Result<(Vec<String>, Vec<String>), BuilderError> {
+    if mode == CaptureMode::DiffAll {
+        return Err(invalid(
+            "diff-all uses a store snapshot and cannot be combined with --build-json",
+        ));
+    }
     if outputs.is_empty() {
         return Err(invalid("empty build"));
     }
-    let mut inputs = Vec::new();
-    for item in outputs {
+    let mut roots = BTreeSet::new();
+    let mut derivations = BTreeSet::new();
+    for mut item in outputs {
         let root = item
             .outputs
-            .get("out")
+            .remove("out")
             .ok_or_else(|| invalid("missing out"))?;
-        if !item.drv.ends_with(".drv")
-            || validate_store_path(&item.drv).is_err()
-            || validate_store_path(root).is_err()
-        {
-            return Err(invalid("invalid derivation or output"));
+        validate_store_path(&root).map_err(|_| invalid("invalid build output"))?;
+        roots.insert(root);
+        if mode == CaptureMode::BuildClosure {
+            let drv = item
+                .drv
+                .filter(|s| s.ends_with(".drv") && validate_store_path(s).is_ok())
+                .ok_or_else(|| invalid("build-closure requires a valid drvPath"))?;
+            derivations.insert(drv);
         }
-        inputs.push(item.drv);
-        capture.roots.push(root.clone());
     }
-    capture.roots.sort_unstable();
-    capture.roots.dedup();
-    inputs.extend(capture.roots.iter().cloned());
+    Ok((
+        roots.into_iter().collect(),
+        derivations.into_iter().collect(),
+    ))
+}
+
+pub(crate) async fn from_build(
+    file: &Path,
+    mode: CaptureMode,
+    capture: &mut Capture,
+) -> Result<ClosureCandidateResult, BuilderError> {
+    let outputs = serde_json::from_slice(&fs::read(file).await?)?;
+    let (roots, mut derivations) = build_inputs(outputs, mode)?;
+    capture.build_json_mode = Some(mode);
+    capture.roots = roots;
+    let mut gc_roots = capture.roots.clone();
     if let Some(probe) = &capture.probe {
         validate_store_path(probe).map_err(|_| invalid("invalid probe"))?;
-        inputs.push(probe.clone());
+        gc_roots.push(probe.clone());
     }
-    let runtime = NixCli.get_recursive_path_infos(&capture.roots).await?;
-    capture.runtime = runtime.iter().map(|i| i.path.clone()).collect();
-    let paths = requisites(&inputs).await?.into_iter().collect::<Vec<_>>();
-    let items = NixCli.get_path_infos_typed(&paths).await?;
-    if items.iter().map(|i| &i.path).ne(paths.iter())
-        || capture
-            .roots
-            .iter()
-            .any(|root| !capture.runtime.contains(root))
-        || capture
-            .runtime
-            .iter()
-            .chain(&capture.probe)
-            .any(|p| paths.binary_search(p).is_err())
+
+    // 探针独立捕获，不能把它或构建工具混入待验收的运行时闭包。
+    let mut items = if mode == CaptureMode::RootsOnly {
+        Vec::new()
+    } else {
+        NixCli.get_recursive_path_infos(&capture.roots).await?
+    };
+    capture.runtime = items.iter().map(|i| i.path.clone()).collect();
+    if mode == CaptureMode::BuildClosure {
+        derivations.extend(gc_roots);
+        gc_roots = requisites(&derivations).await?.into_iter().collect();
+    }
+
+    // 复用运行时查询得到的元数据。普通运行时捕获无需再遍历 derivation。
+    gc_roots.sort_unstable();
+    gc_roots.dedup();
+    let additional = gc_roots
+        .iter()
+        .filter(|p| capture.runtime.binary_search(p).is_err())
+        .cloned()
+        .collect::<Vec<_>>();
+    let extra = NixCli.get_path_infos_typed(&additional).await?;
+    if extra.iter().map(|i| &i.path).ne(additional.iter())
+        || (mode != CaptureMode::RootsOnly
+            && capture
+                .roots
+                .iter()
+                .any(|p| capture.runtime.binary_search(p).is_err()))
+        || (mode == CaptureMode::BuildClosure
+            && capture
+                .runtime
+                .iter()
+                .chain(&capture.probe)
+                .any(|p| gc_roots.binary_search(p).is_err()))
     {
         return Err(invalid("build closure is incomplete"));
     }
+    items.extend(extra);
+    items.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(ClosureCandidateResult {
         items,
-        active_gc_roots: ClosureEngine::extract_gc_roots(&paths),
+        active_gc_roots: ClosureEngine::extract_gc_roots(&gc_roots),
     })
 }
 
@@ -133,6 +176,9 @@ pub async fn verify(
     let key = trust(Env::get("NIXCACHE_SIGNING_KEY_FILE").as_deref()).await?;
     submission.validate(key.as_deref())?;
     let capture = submission.capture;
+    if !probe_only && capture.runtime.is_empty() {
+        return Err(invalid("no runtime closure in receipt"));
+    }
     let roots = if probe_only {
         vec![capture.probe.ok_or_else(|| invalid("missing probe"))?]
     } else {
@@ -195,4 +241,36 @@ pub async fn verify(
         paths.len()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_build_closure_needs_derivations() {
+        let root = "/nix/store/00000000000000000000000000000000-root";
+        let drv = "/nix/store/11111111111111111111111111111111-root.drv";
+        let output = |drv: Option<&str>| BuildOutput {
+            drv: drv.map(str::to_owned),
+            outputs: HashMap::from([("out".into(), root.to_owned())]),
+        };
+        for mode in [CaptureMode::RuntimeClosure, CaptureMode::RootsOnly] {
+            let (roots, inputs) =
+                build_inputs(vec![output(None), output(Some(drv))], mode).unwrap();
+            assert_eq!(roots, [root]);
+            assert!(inputs.is_empty());
+        }
+        assert!(build_inputs(vec![output(None)], CaptureMode::BuildClosure).is_err());
+        assert!(build_inputs(vec![output(Some(root))], CaptureMode::BuildClosure).is_err());
+        let (roots, inputs) = build_inputs(
+            vec![output(Some(drv)), output(Some(drv))],
+            CaptureMode::BuildClosure,
+        )
+        .unwrap();
+        assert_eq!(roots, [root]);
+        assert_eq!(inputs, [drv]);
+        assert!(build_inputs(vec![output(Some(drv))], CaptureMode::DiffAll).is_err());
+        assert!(build_inputs(Vec::new(), CaptureMode::RuntimeClosure).is_err());
+    }
 }

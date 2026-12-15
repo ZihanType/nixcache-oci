@@ -1,14 +1,14 @@
 // 只从调用方配置读取信任根。回执中的公钥、索引中的公钥都不能自行授信。
 use crate::{
     BuilderError,
-    nix::{ClosureEngine, driver::get_own_public_key, filter::NixPathInfoItem},
+    nix::{CaptureMode, ClosureEngine, driver::get_own_public_key, filter::NixPathInfoItem},
     promote::collect_receipt_files,
     retention::{Snapshot, invalid},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{
-    BuildReceipt, IndexEntry, NIX_BASE32_ALPHABET, SystemArch, validate_store_path,
+    BuildReceipt, IndexEntry, NIX_BASE32_ALPHABET, StoreHash, SystemArch, validate_store_path,
 };
 use nixcache_oci::{OciClient, OciTransport};
 use nixcache_utils::Env;
@@ -30,8 +30,9 @@ pub(crate) struct Submission {
 
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub(crate) struct Capture {
-    #[serde(default)]
-    pub build_graph: bool,
+    /// 仅由 --build-json 产生，发布时据此检查捕获范围和保留根。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_json_mode: Option<CaptureMode>,
     pub input: Option<String>,
     pub attempt: Option<u64>,
     pub probe: Option<String>,
@@ -243,38 +244,58 @@ impl Submission {
         {
             return Err(invalid("probe must be newly uploaded"));
         }
-        if c.build_graph || !c.roots.is_empty() || !c.runtime.is_empty() {
-            // 由根重新遍历，防止回执遗漏依赖或误把构建工具纳入验收。
-            let paths = c
-                .paths
-                .iter()
-                .map(|i| (&i.path, i))
-                .collect::<HashMap<_, _>>();
-            let mut reachable = HashSet::new();
-            let mut pending = c.roots.iter().collect::<Vec<_>>();
-            while let Some(path) = pending.pop() {
-                if reachable.insert(path) {
-                    let item = paths
-                        .get(path)
-                        .ok_or_else(|| invalid("missing runtime dependency"))?;
+        if c.build_json_mode.is_some() || !c.roots.is_empty() || !c.runtime.is_empty() {
+            c.validate_closure(&r.active_gc_roots)?;
+        }
+        Ok(())
+    }
+}
+
+impl Capture {
+    fn validate_closure(&self, gc_roots: &[StoreHash]) -> Result<(), BuilderError> {
+        if self.roots.is_empty() || self.build_json_mode == Some(CaptureMode::DiffAll) {
+            return Err(invalid("invalid capture scope or missing roots"));
+        }
+        let paths = self
+            .paths
+            .iter()
+            .map(|i| (&i.path, i))
+            .collect::<HashMap<_, _>>();
+        let mut reachable = HashSet::new();
+        let mut pending = self.roots.iter().collect::<Vec<_>>();
+        let roots_only = self.build_json_mode == Some(CaptureMode::RootsOnly);
+        // 运行时闭包从输出重新遍历。构建工具和独立探针不属于下载验收范围。
+        while let Some(path) = pending.pop() {
+            if reachable.insert(path) {
+                let item = paths
+                    .get(path)
+                    .ok_or_else(|| invalid("missing runtime dependency"))?;
+                if !roots_only {
                     pending.extend(&item.references);
                 }
             }
-            let runtime = c.runtime.iter().collect::<HashSet<_>>();
-            let expected_gc_roots = if c.build_graph {
-                let mut hashes = candidates.into_iter().collect::<Vec<_>>();
-                hashes.sort_unstable();
-                hashes
-            } else {
-                ClosureEngine::extract_gc_roots(&c.roots)
-            };
-            if c.roots.is_empty()
-                || runtime != reachable
-                || runtime.len() != c.runtime.len()
-                || r.active_gc_roots != expected_gc_roots
+        }
+        let runtime = self.runtime.iter().collect::<HashSet<_>>();
+        let valid_runtime = if roots_only {
+            runtime.is_empty()
+        } else {
+            runtime == reachable
+        };
+        if !valid_runtime || runtime.len() != self.runtime.len() {
+            return Err(invalid("runtime closure incomplete"));
+        }
+        let expected = if self.build_json_mode == Some(CaptureMode::BuildClosure) {
+            ClosureEngine::extract_gc_roots(paths.keys().copied())
+        } else {
+            reachable.extend(&self.probe);
+            if reachable.len() != paths.len() || paths.keys().any(|path| !reachable.contains(path))
             {
-                return Err(invalid("runtime closure or capture roots incomplete"));
+                return Err(invalid("paths outside the selected capture scope"));
             }
+            ClosureEngine::extract_gc_roots(self.roots.iter().chain(&self.probe))
+        };
+        if gc_roots != expected {
+            return Err(invalid("capture roots incomplete"));
         }
         Ok(())
     }
@@ -320,8 +341,10 @@ pub(crate) async fn read_all<T: OciTransport + Clone>(
             return Err(invalid("repository or baseline key mismatch"));
         }
         if expected.is_some()
-            && (!c.build_graph
-                || c.roots.is_empty()
+            && (!matches!(
+                c.build_json_mode,
+                Some(CaptureMode::RuntimeClosure | CaptureMode::BuildClosure)
+            ) || c.roots.is_empty()
                 || c.probe.is_none()
                 || c.attempt.is_none()
                 || c.attempt > current
@@ -394,6 +417,43 @@ pub(crate) async fn read_all<T: OciTransport + Clone>(
 mod tests {
     use super::*;
     use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    #[test]
+    fn runtime_receipts_exclude_build_inputs_but_keep_an_independent_probe() {
+        let root = "/nix/store/00000000000000000000000000000000-root".to_owned();
+        let dep = "/nix/store/11111111111111111111111111111111-dep".to_owned();
+        let probe = "/nix/store/22222222222222222222222222222222-probe".to_owned();
+        let tool = "/nix/store/33333333333333333333333333333333-compiler".to_owned();
+        let mut c = Capture {
+            build_json_mode: Some(CaptureMode::RuntimeClosure),
+            paths: [&root, &dep, &probe]
+                .into_iter()
+                .map(|path| NixPathInfoItem {
+                    path: path.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            roots: vec![root.clone()],
+            runtime: vec![root.clone(), dep.clone()],
+            probe: Some(probe.clone()),
+            ..Default::default()
+        };
+        c.paths[0].references.push(dep.clone());
+        let roots = ClosureEngine::extract_gc_roots(&[root.clone(), probe.clone()]);
+        c.validate_closure(&roots).unwrap();
+        c.paths.push(NixPathInfoItem {
+            path: tool.clone(),
+            ..Default::default()
+        });
+        assert!(c.validate_closure(&roots).is_err());
+        let all = ClosureEngine::extract_gc_roots(&[root, dep, probe, tool]);
+        assert!(c.validate_closure(&all).is_err());
+        c.build_json_mode = Some(CaptureMode::BuildClosure);
+        assert!(c.validate_closure(&roots).is_err());
+        c.validate_closure(&all).unwrap();
+        c.runtime.pop();
+        assert!(c.validate_closure(&all).is_err());
+    }
 
     #[test]
     fn signatures_cover_raw_size_and_sorted_references() {

@@ -100,7 +100,6 @@ async fn main() -> Result<(), BuilderError> {
                 let export_concurrency = args.resolve_export_concurrency();
                 let out_link = args.resolve_out_link();
                 let targets = args.resolve_targets();
-                let capture_mode = args.resolve_capture_mode();
                 let strict_closure = args.resolve_strict_closure();
                 let baseline_tag = CachePolicyArgs::default().resolve_baseline_tag();
                 let workspace_root = Path::new(".");
@@ -123,7 +122,7 @@ async fn main() -> Result<(), BuilderError> {
                     explicit_paths: &args.paths,
                     out_link_pattern: out_link.as_deref(),
                     targets_expr: targets.as_deref(),
-                    capture_mode,
+                    capture_mode: args.capture_mode,
                     strict_closure,
                     workspace_root,
                 };
