@@ -22,6 +22,28 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// 枚举 GHCR 可读版本并按内容摘要统计实际保存大小
+    Inventory(ReadArgs),
+    /// 在已提交平台索引中选择一个无引用的小型探针
+    Probe {
+        #[command(flatten)]
+        read: ReadArgs,
+        #[arg(long)]
+        system: String,
+        #[arg(long)]
+        suffix: String,
+        #[arg(long)]
+        max_bytes: u64,
+    },
+    /// 汇总请求正文计量，保留重试和不完整请求
+    Metrics {
+        #[arg(long)]
+        directory: PathBuf,
+        #[arg(long)]
+        expected: Option<PathBuf>,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// 从回环代理下载到全新文件缓存并验证整个运行时闭包
     Verify {
         #[arg(long)]
@@ -595,6 +617,16 @@ impl GcArgs {
             dry_run: self.dry_run,
         }
     }
+}
+
+#[derive(Parser, Debug, Clone)]
+pub struct ReadArgs {
+    #[command(flatten)]
+    pub oci: OciTargetArgs,
+    #[command(flatten)]
+    pub auth: AuthTokenArgs,
+    #[arg(long)]
+    pub output: PathBuf,
 }
 
 #[cfg(test)]

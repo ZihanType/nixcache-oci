@@ -1,4 +1,13 @@
-use std::{env, io::Error as IoError, path::Path, sync::Arc, time::Duration};
+use std::{
+    env,
+    io::Error as IoError,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::BoxStream};
@@ -11,7 +20,7 @@ use nixcache_oci::{
     RegistryCredentials, RegistryKind, TransportError, UploadChunkResponse, check_content_length,
     collect_limited, parse_range_header,
 };
-use reqwest::{Body, Client};
+use reqwest::{Body, Client, redirect::Policy};
 use tokio::time::sleep;
 
 use crate::{
@@ -50,7 +59,24 @@ fn map_reqwest_error(err: reqwest::Error) -> TransportError {
 pub struct ReqwestTransport {
     client: Client,
     journal: Option<UploadJournal>,
+    budget: Option<Arc<AtomicUsize>>,
     metadata_cache: Option<Arc<MetadataDiskCache>>,
+}
+
+fn reserve(budget: &AtomicUsize) -> bool {
+    let mut remaining = budget.load(Ordering::Relaxed);
+    while remaining > 0 {
+        match budget.compare_exchange_weak(
+            remaining,
+            remaining - 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(value) => remaining = value,
+        }
+    }
+    false
 }
 
 impl Default for ReqwestTransport {
@@ -62,6 +88,7 @@ impl Default for ReqwestTransport {
         Self {
             client,
             journal: None,
+            budget: None,
             metadata_cache: None,
         }
     }
@@ -72,8 +99,111 @@ impl ReqwestTransport {
         Self {
             client,
             journal: None,
+            budget: None,
             metadata_cache: None,
         }
+    }
+
+    /// 只读统计专用。令牌、分页、HEAD、重试及重定向共用请求预算。
+    pub fn inventory(limit: usize) -> Result<Self, TransportError> {
+        let budget = Arc::new(AtomicUsize::new(limit));
+        let redirects = budget.clone();
+        let client = Client::builder()
+            // 每次尝试包括重定向和读取整个元数据正文。
+            .timeout(Duration::from_secs(90))
+            .redirect(Policy::custom(move |attempt| {
+                if attempt.url().scheme() != "https"
+                    || attempt.previous().len() > 5
+                    || !reserve(&redirects)
+                {
+                    attempt.error("redirect rejected or request budget exhausted")
+                } else {
+                    attempt.follow()
+                }
+            }))
+            .build()
+            .map_err(map_reqwest_error)?;
+        let mut transport = Self::new(client);
+        transport.budget = Some(budget);
+        Ok(transport)
+    }
+
+    async fn bounded_read(
+        &self,
+        url: &str,
+        headers: HeaderMap,
+        limit: Option<u64>,
+    ) -> Result<(StatusCode, HeaderMap, Bytes), TransportError> {
+        let mut attempt = 0;
+        loop {
+            if let Some(budget) = &self.budget
+                && !reserve(budget)
+            {
+                return Err(TransportError::InvalidUri {
+                    url: "inventory".into(),
+                    reason: "request budget exhausted",
+                });
+            }
+            attempt += 1;
+            let result = self.read_once(url, headers.clone(), limit).await;
+            if self.budget.is_none() {
+                return result;
+            }
+            let wait = match &result {
+                Ok((status, h, _)) if matches!(status.as_u16(), 429 | 502..=504 | 522 | 524) => {
+                    if attempt == 3 {
+                        return Err(TransportError::HttpStatus {
+                            status: *status,
+                            message: None,
+                        });
+                    }
+                    h.get("retry-after")
+                        .and_then(|s| s.to_str().ok()?.parse::<u64>().ok())
+                        .unwrap_or(attempt)
+                        .clamp(1, 10)
+                }
+                Err(
+                    TransportError::ConnectionFailed { .. }
+                    | TransportError::Timeout { .. }
+                    | TransportError::Io(_),
+                ) if attempt < 3 => attempt,
+                _ => return result,
+            };
+            // 临时错误最多重读两次，Retry-After 以秒计并限制为十秒。
+            sleep(Duration::from_secs(wait)).await;
+        }
+    }
+
+    async fn read_once(
+        &self,
+        url: &str,
+        headers: HeaderMap,
+        limit: Option<u64>,
+    ) -> Result<(StatusCode, HeaderMap, Bytes), TransportError> {
+        let request = if limit.is_some() {
+            self.client.get(url)
+        } else {
+            self.client.head(url)
+        };
+        let resp = request
+            .headers(headers)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let Some(max_bytes) = limit else {
+            return Ok((status, headers, Bytes::new()));
+        };
+        check_content_length(url, &headers, max_bytes)?;
+        let body = resp
+            .bytes_stream()
+            .map(|result| result.map_err(map_reqwest_error));
+        Ok((
+            status,
+            headers,
+            collect_limited(url, max_bytes, body).await?,
+        ))
     }
 
     /// 可选请求体计量文件，只记录请求编号和大小，不记录凭据、地址或内容。
@@ -174,14 +304,8 @@ impl OciTransport for ReqwestTransport {
         headers: HeaderMap,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
         self.observe_request(RequestKind::Head);
-        let resp = self
-            .client
-            .head(url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(map_reqwest_error)?;
-        Ok((resp.status(), resp.headers().clone()))
+        let (status, headers, _) = self.bounded_read(url, headers, None).await?;
+        Ok((status, headers))
     }
 
     async fn get(
@@ -191,21 +315,7 @@ impl OciTransport for ReqwestTransport {
         max_bytes: u64,
     ) -> Result<(StatusCode, HeaderMap, Bytes), TransportError> {
         self.observe_request(RequestKind::Get);
-        let resp = self
-            .client
-            .get(url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(map_reqwest_error)?;
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        check_content_length(url, &headers, max_bytes)?;
-        let body_stream = resp
-            .bytes_stream()
-            .map(|result| result.map_err(map_reqwest_error));
-        let bytes = collect_limited(url, max_bytes, body_stream).await?;
-        Ok((status, headers, bytes))
+        self.bounded_read(url, headers, Some(max_bytes)).await
     }
 
     async fn stream(
@@ -642,7 +752,51 @@ mod tests {
         matchers::{header, method, path, query_param},
     };
 
-    use super::create_tokio_reqwest_client;
+    use super::{ReqwestTransport, create_tokio_reqwest_client};
+
+    #[tokio::test]
+    async fn inventory_retries_transient_errors_and_shares_the_request_limit() {
+        use http::{HeaderMap, StatusCode};
+        use nixcache_oci::OciTransport;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let transport = ReqwestTransport::inventory(3).unwrap();
+        let (status, _, body) = transport
+            .get(&server.uri(), HeaderMap::new(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "ok");
+        assert_eq!(
+            transport
+                .head(&server.uri(), HeaderMap::new())
+                .await
+                .unwrap(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(
+            transport
+                .clone()
+                .get(&server.uri(), HeaderMap::new(), 1024)
+                .await
+                .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn journal_matches_sent_http_bodies_including_retry() {

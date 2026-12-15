@@ -6,7 +6,9 @@ use nixcache_builder::{
     cli::{Cli, Commands, SessionCommands},
     error::BuilderError,
     gc::run_gc,
+    inventory,
     list::run_list,
+    metrics,
     nix::BuildConfig,
     promote::run_promote,
     purge::run_purge,
@@ -32,6 +34,19 @@ async fn main() -> Result<(), BuilderError> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Inventory(args) => inventory::run(args).await?,
+        Commands::Probe {
+            read,
+            system,
+            suffix,
+            max_bytes,
+        } => inventory::probe(read, &system, &suffix, max_bytes).await?,
+        Commands::Metrics {
+            directory,
+            expected,
+            output,
+        } => metrics::run(&directory, expected.as_deref(), &output)?,
+
         Commands::Verify {
             receipt,
             from,

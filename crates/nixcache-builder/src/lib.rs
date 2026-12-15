@@ -18,3 +18,6 @@ pub mod worker;
 pub use error::{
     BuilderError, CompressionError, NarInfoParseError, NixExecError, ProxyDaemonError, SigningError,
 };
+
+pub mod inventory;
+pub mod metrics;

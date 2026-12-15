@@ -144,96 +144,56 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
         }
     }
 
-    /// 列出当前 Package 的所有版本 (自动组织/用户智能寻路与分页聚合)
-    pub async fn list_package_versions(&self) -> Result<Vec<GitHubPackageVersion>, OciError> {
-        let mut all_versions = Vec::new();
-        let mut page = 1;
-        let cached_type = self.owner_type.load(Ordering::Relaxed);
-
-        let try_orgs_first = cached_type != 2; // 0 或 1 先尝试 orgs
-
+    /// 单页读取供存储盘点核对首尾一致性。404 与成功返回的空列表分开处理。
+    pub async fn version_page(
+        &self,
+        page: usize,
+    ) -> Result<Option<Vec<GitHubPackageVersion>>, OciError> {
+        let kind = self.owner_type.load(Ordering::Relaxed);
+        let mut org = kind != 2;
         loop {
-            let url_suffix = format!("/versions?per_page=100&page={}", page);
-            let is_org = if cached_type == 0 {
-                try_orgs_first
-            } else {
-                cached_type == 1
-            };
-
-            let url = self.format_url(is_org, &url_suffix);
-            let headers = self.get_headers();
-            let (status, _resp_headers, body) = self
+            let url = self.format_url(org, &format!("/versions?per_page=100&page={page}"));
+            let (status, _, body) = self
                 .transport
-                .get(&url, headers, MAX_GITHUB_API_RESPONSE_BYTES)
+                .get(&url, self.get_headers(), MAX_GITHUB_API_RESPONSE_BYTES)
                 .await?;
-
             if status.is_success() {
-                if cached_type == 0 {
-                    self.owner_type
-                        .store(if is_org { 1 } else { 2 }, Ordering::Relaxed);
-                }
-                let versions: Vec<GitHubPackageVersion> = serde_json::from_slice(&body)?;
-                let count = versions.len();
-                all_versions.extend(versions);
-                if count < 100 {
-                    break;
-                }
-                page += 1;
-            } else if status == StatusCode::NOT_FOUND && cached_type == 0 && is_org {
-                // Org 路由返回 404，回退尝试 User 路由
-                debug!(
-                    "GHCR org route 404 for owner {}, falling back to user route",
-                    self.owner
-                );
-                let user_url = self.format_url(false, &url_suffix);
-                let user_headers = self.get_headers();
-                let (user_status, _resp_h, user_body) = self
-                    .transport
-                    .get(&user_url, user_headers, MAX_GITHUB_API_RESPONSE_BYTES)
-                    .await?;
+                self.owner_type
+                    .store(if org { 1 } else { 2 }, Ordering::Relaxed);
+                return Ok(Some(serde_json::from_slice(&body)?));
+            }
+            if status != StatusCode::NOT_FOUND {
+                return Err(self.handle_status_error("list package versions", status, &body));
+            }
+            if !org || kind != 0 {
+                return Ok(None);
+            }
+            org = false;
+        }
+    }
 
-                if user_status.is_success() {
-                    self.owner_type.store(2, Ordering::Relaxed);
-                    let versions: Vec<GitHubPackageVersion> = serde_json::from_slice(&user_body)?;
-                    let count = versions.len();
-                    all_versions.extend(versions);
-                    if count < 100 {
+    pub async fn list_package_versions(&self) -> Result<Vec<GitHubPackageVersion>, OciError> {
+        let mut all = Vec::new();
+        for page in 1.. {
+            match self.version_page(page).await? {
+                Some(items) => {
+                    let last = items.len() < 100;
+                    all.extend(items);
+                    if last {
                         break;
                     }
-                    page += 1;
-                } else if user_status == StatusCode::NOT_FOUND {
-                    if all_versions.is_empty() {
-                        // 两边都是 404，说明包或用户不存在，返回空列表。
-                        return Ok(Vec::new());
-                    }
+                }
+                None if page == 1 => break,
+                None => {
                     return Err(OciError::DeletionDiscoveryFailed {
                         stage: "ghcr_versions",
                         target: self.package_name.clone(),
-                        details: "GHCR returned 404 after a partial version listing".to_string(),
+                        details: "GHCR returned 404 after a partial version listing".to_owned(),
                     });
-                } else {
-                    return Err(self.handle_status_error(
-                        "list package versions",
-                        user_status,
-                        &user_body,
-                    ));
                 }
-            } else if status == StatusCode::NOT_FOUND {
-                if all_versions.is_empty() {
-                    // 已经确定类型或者是 user 路由首页返回 404，视为包不存在。
-                    return Ok(Vec::new());
-                }
-                return Err(OciError::DeletionDiscoveryFailed {
-                    stage: "ghcr_versions",
-                    target: self.package_name.clone(),
-                    details: "GHCR returned 404 after a partial version listing".to_string(),
-                });
-            } else {
-                return Err(self.handle_status_error("list package versions", status, &body));
             }
         }
-
-        Ok(all_versions)
+        Ok(all)
     }
 
     /// 根据 Tag 查询对应的 Package Version ID
