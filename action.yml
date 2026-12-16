@@ -1,6 +1,9 @@
 name: 'NixCache OCI Publisher'
 description: 'Build your Nix Flake outputs and publish custom packages as OCI blobs to GHCR'
 inputs:
+  check-official-cache:
+    description: 查询官方缓存元数据，验证第三方产物可由官方提供时跳过上传
+    default: 'true'
   public-key:
     description: 独立配置的可信 Nix 公钥
     default: ''
@@ -76,6 +79,7 @@ runs:
       shell: bash
       env:
         NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
+        NIXCACHE_CHECK_OFFICIAL_CACHE: ${{ inputs.check-official-cache }}
         NIXCACHE_UNSIGNED: ${{ inputs.unsigned }}
         SIGNING_KEY: ${{ inputs.signing-key }}
         NIXCACHE_SYSTEM: ${{ inputs.system }}

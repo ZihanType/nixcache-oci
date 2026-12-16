@@ -1,5 +1,18 @@
 # v3 缓存操作手册
 
+## 官方缓存查询
+
+从 v3.3.0 起，`build` 和 `session capture` 默认查询官方缓存，适用于所有捕获模式。生产索引命中的路径仍先核对内容和签名，继续复用和续期。其余路径按以下规则处理。
+
+- 已有官方签名时，使用 [Nix 默认的官方公钥](https://nix.dev/manual/nix/stable/command-ref/conf-file.html#conf-trusted-public-keys) 在本地验签。验签通过即可免上传。只有签名名称相同无法通过验证。
+- 仅有第三方签名时，向 `https://cache.nixos.org/<路径哈希>.narinfo` 发起匿名 GET。查询只发送路径哈希，不携带注册表凭据，不跟随重定向，不下载或探测 NAR。无签名、含本仓库签名、已有官方签名、探针及忽略的文件均不触发查询。
+- 只有当官方 Ed25519 签名有效，且完整路径、NAR 散列、未压缩大小和引用集合与本地一致时才跳过上传。压缩方式可以不同。同一路径的官方签名有效但内容不同，整次捕获在上传前停止。404、超时、签名无效、元数据格式错误或响应超过 1 MiB 时，保留本地上传流程。
+- 每次捕获按路径哈希去重，最多 8 路并发，单次请求最多 5 秒，整批最多 60 秒。Summary 单列发起查询次数、经查询免上传和回退上传的路径数。回退包含超过整批时限而未发出请求的路径。
+
+官方可替代路径仍在捕获集合中，计入 `substituted_paths`，不计入新增上传或私有缓存续期。回执保留官方签名，发布和验收会离线复核，即使私有缓存使用无签名模式也一样。查询只确认官方签名的元数据，读取方仍需能从官方缓存取得对应归档。完整验收会实际下载运行时闭包。详见 [ADR-0006](adr/0006-verify-official-substitutes.md)。
+
+要避免向官方服务发送第三方产物的路径哈希，使用 `--check-official-cache=false` 或 `NIXCACHE_CHECK_OFFICIAL_CACHE=false`。根 Action、`build` 和 `capture` 的 `with` 支持 `check-official-cache: 'false'`。关闭网络查询不影响本地验签和生产索引复用。
+
 ## 从 v3.0.0 升级
 
 v3.0.0 传入 `build-json` 就会捕获已实现的构建依赖。v3.1.0 默认只捕获运行时闭包。要保持原范围，在 `capture` Action 中加 `capture-mode: build-closure`，或在命令行加 `--capture-mode build-closure`。新回执用 `capture.build_json_mode` 记录模式。升级后请整轮重跑，严格发布会拒绝缺少模式的旧回执。现有索引、上传时间账本和 NAR 可直接沿用。

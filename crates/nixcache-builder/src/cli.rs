@@ -121,6 +121,10 @@ pub struct SessionInitArgs {
 
 #[derive(Parser, Debug, Clone, Default)]
 pub struct SessionCaptureArgs {
+    /// 查询官方元数据，确认仅带第三方签名的路径是否可免上传
+    #[arg(long, env = "NIXCACHE_CHECK_OFFICIAL_CACHE", default_value_t = true, action = clap::ArgAction::Set)]
+    pub check_official_cache: bool,
+
     /// 从 nix build --json 读取根产物，捕获范围由 --capture-mode 决定
     #[arg(long)]
     pub build_json: Option<PathBuf>,
@@ -283,6 +287,10 @@ impl SessionCleanArgs {
 
 #[derive(Parser, Debug, Clone, Default)]
 pub struct BuildArgs {
+    /// 查询官方元数据，确认仅带第三方签名的路径是否可免上传
+    #[arg(long, env = "NIXCACHE_CHECK_OFFICIAL_CACHE", default_value_t = true, action = clap::ArgAction::Set)]
+    pub check_official_cache: bool,
+
     #[command(flatten)]
     pub oci: OciTargetArgs,
 
@@ -649,6 +657,28 @@ mod tests {
     #[test]
     fn test_cli_clap_debug_assert() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn official_cache_check_defaults_on_for_both_capture_entry_points() {
+        for args in [
+            vec!["builder", "build"],
+            vec!["builder", "session", "capture"],
+        ] {
+            let enabled = |args: Vec<&str>| match Cli::try_parse_from(args).unwrap().command {
+                Commands::Build(a) => a.check_official_cache,
+                Commands::Session(SessionCli {
+                    command: SessionCommands::Capture(a),
+                }) => a.check_official_cache,
+                _ => unreachable!(),
+            };
+            assert!(enabled(args.clone()));
+            assert!(!enabled(
+                args.into_iter()
+                    .chain(["--check-official-cache=false"])
+                    .collect()
+            ));
+        }
     }
 
     #[test]

@@ -122,6 +122,7 @@ async fn main() -> Result<(), BuilderError> {
                     proxy_url: Some(&proxy_url),
                     snapshot_before: Some(&snapshot_before),
                     export_concurrency,
+                    check_official_cache: args.check_official_cache,
                     explicit_paths: &args.paths,
                     out_link_pattern: out_link.as_deref(),
                     targets_expr: targets.as_deref(),
@@ -178,6 +179,7 @@ async fn main() -> Result<(), BuilderError> {
                 output_receipt_path: &receipt_path,
                 strict,
                 export_concurrency,
+                check_official_cache: args.check_official_cache,
             };
 
             if let Err(e) = run_build_worker(&worker_opts).await {

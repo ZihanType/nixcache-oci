@@ -165,6 +165,7 @@ pub struct BuildWorkerOptions<'a> {
     pub output_receipt_path: &'a Path,
     pub strict: bool,
     pub export_concurrency: usize,
+    pub check_official_cache: bool,
 }
 
 /// 阶段 1: 编译构建阶段 (Worker / Matrix 节点)
@@ -217,6 +218,7 @@ pub async fn run_build_worker(opts: &BuildWorkerOptions<'_>) -> Result<(), Build
         proxy_url: None,
         snapshot_before: None,
         export_concurrency: opts.export_concurrency,
+        check_official_cache: opts.check_official_cache,
         explicit_paths: &output_paths,
         out_link_pattern: Some(""),
         targets_expr: None,

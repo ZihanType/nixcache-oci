@@ -14,6 +14,7 @@ use crate::{
         self, CaptureMode, ClosureEngine, TargetResolver,
         exporter::{ParallelExportConfig, ParallelExporter},
         filter::{ArtifactClassification, NixArtifactFilter, NixArtifactFilterContext},
+        official,
     },
     receipt::{self, Capture, Submission},
     retention::invalid,
@@ -39,6 +40,7 @@ pub struct SessionCaptureOptions<'a> {
     pub proxy_url: Option<&'a str>,
     pub snapshot_before: Option<&'a Path>,
     pub export_concurrency: usize,
+    pub check_official_cache: bool,
     pub explicit_paths: &'a [String],
     pub out_link_pattern: Option<&'a str>,
     pub targets_expr: Option<&'a str>,
@@ -109,10 +111,10 @@ pub async fn run_session_capture(opts: &SessionCaptureOptions<'_>) -> Result<(),
         }
         closure
     };
-    capture.paths = closure_res.items.clone();
+    capture.paths = closure_res.items;
     info!(
         "Closure calculation: {} candidate item(s) to evaluate, {} active GC root(s)",
-        closure_res.items.len(),
+        capture.paths.len(),
         closure_res.active_gc_roots.len()
     );
 
@@ -141,7 +143,7 @@ pub async fn run_session_capture(opts: &SessionCaptureOptions<'_>) -> Result<(),
     }
     drop(baseline);
 
-    // 5. 先验过滤分类 (直接消费 closure_res.items，零二次 path-info 查询)
+    // 5. 复用捕获时的本地元数据，只查询缺少官方签名的第三方候选。
 
     let filter_ctx = NixArtifactFilterContext {
         own_public_key: own_pub_key.as_deref(),
@@ -149,11 +151,19 @@ pub async fn run_session_capture(opts: &SessionCaptureOptions<'_>) -> Result<(),
         trusted_upstream_prefixes: &["cache.nixos.org-1".to_string()],
     };
 
+    // 先核对生产索引，再将官方签名留在回执中。后续本地签名只修改待上传副本。
+    let checks = official::check(
+        &mut capture.paths,
+        &filter_ctx,
+        capture.probe.as_deref(),
+        opts.check_official_cache,
+    )
+    .await?;
     let mut decision_report =
-        NixArtifactFilter::classify_and_filter(closure_res.items, &filter_ctx);
+        NixArtifactFilter::classify_and_filter(capture.paths.clone(), &filter_ctx);
 
     info!(
-        "Pre-filtering result: {} locally-built, {} substituted (upstream), {} already-cached, {} ignored",
+        "Pre-filtering result: {} to upload, {} substituted (upstream), {} already-cached, {} ignored",
         decision_report.to_export.len(),
         decision_report.substituted_count,
         decision_report.already_cached_count,
@@ -187,7 +197,7 @@ pub async fn run_session_capture(opts: &SessionCaptureOptions<'_>) -> Result<(),
 
     if !decision_report.to_export.is_empty() {
         info!(
-            "Capturing {} locally-built path(s) via ParallelExporter (Diskless, concurrency: {})",
+            "Capturing {} path(s) via ParallelExporter (Diskless, concurrency: {})",
             decision_report.to_export.len(),
             opts.export_concurrency
         );
@@ -307,7 +317,7 @@ pub async fn run_session_capture(opts: &SessionCaptureOptions<'_>) -> Result<(),
         system.as_str(),
         candidate_count,
         uploaded_count,
-        total_bytes_uploaded,
+        checks,
     )
     .await;
 

@@ -7,6 +7,8 @@
 
 版本策略与首次发布流程见 [发行说明](docs/releases.md)，领域术语见 [GLOSSARY.md](GLOSSARY.md)。
 
+构建和捕获默认会向 `cache.nixos.org` 查询仅带第三方签名的候选路径哈希。官方签名与本地内容一致时免上传。要关闭联网查询，设置 Action 输入 `check-official-cache: 'false'`。详见[官方缓存查询](docs/operations.md#官方缓存查询)。
+
 将任何 GitHub 仓库或企业私有 OCI 镜像仓库转变为高性能 Nix 二进制缓存（Binary Cache）。推送你的 Flake，即可自动获得专属的二进制缓存。对公开仓库完全免费。
 
 本项目以 OCI 镜像分发协议为基础 —— NAR 包将作为 OCI blob 存储，并结合 1024 阶分片梅克尔基数索引清单（Sharded Merkle-Radix Index Manifest, Schema v8）实现极速的路径查找与纳秒级分片定位。无需维护专用的外部二进制缓存服务、CDN 或复杂数据库。
@@ -581,6 +583,7 @@ nixcache-builder session clean
 | `--output-receipt <FILE>` | `NIXCACHE_OUTPUT_RECEIPT` | （无） | 生成的 BuildReceipt JSON 文件路径（建议指定） |
 | `--proxy-url <URL>` | `NIXCACHE_PROXY_URL` | `http://127.0.0.1:37515` | 本地 Proxy 代理地址（用于热注册新产物） |
 | `--snapshot-path <PATH>` | `NIXCACHE_SNAPSHOT_PATH` | `/tmp/nixcache-snapshot-before.txt` | 构建前 Store 路径快照文件路径（用于自动 diff） |
+| `--check-official-cache <BOOL>` | `NIXCACHE_CHECK_OFFICIAL_CACHE` | `true` | 查询第三方候选的官方签名和内容，设为 `false` 可关闭网络查询 |
 | `--export-concurrency <NUM>` | `NIXCACHE_EXPORT_CONCURRENCY` | 自适应 (`num_cpus.clamp(2, 8)`) | 并行导出与上传的最大并发 Worker 数 |
 | `[PATHS...]` | - | （无） | 显式指定要捕获的 Store 路径（位置参数，可选） |
 | `--github-token <TOKEN>` | `GITHUB_TOKEN` / `GH_TOKEN` | （无） | GitHub 认证 Token |
@@ -620,6 +623,7 @@ nixcache-builder build \
 | `--signing-key-file <FILE>` | `NIXCACHE_SIGNING_KEY_FILE` | （无） | 签名私钥文件路径 |
 | `--output-receipt <FILE>` | `NIXCACHE_OUTPUT_RECEIPT` | `receipt-<system>.json` | 生成的收据 JSON 文件路径 |
 | `--strict` / `--no-strict` | `NIXCACHE_STRICT` | `true` | 严格错误模式（遇到 Proxy 或构建/导出异常立即报错退出） |
+| `--check-official-cache <BOOL>` | `NIXCACHE_CHECK_OFFICIAL_CACHE` | `true` | 查询第三方候选的官方签名和内容，设为 `false` 可关闭网络查询 |
 | `--export-concurrency <NUM>` | `NIXCACHE_EXPORT_CONCURRENCY` | 自适应 (`num_cpus.clamp(2, 8)`) | 并行导出与上传的最大并发 Worker 数 |
 | `--github-token <TOKEN>` | `GITHUB_TOKEN` / `GH_TOKEN` | （无） | GitHub 认证 Token |
 
@@ -984,7 +988,7 @@ flowchart TD
 
 ### 4. 运行时闭包精准捕获与 GC / Purge 统一引擎
 
-- **图论依赖分析与编译期工具剥离**：构建完成后，系统基于 Nix DAG 可达性图分析，精准计算目标产物的纯净运行时闭包 $C(R)$ 与本地构建差集 $\Delta$ 的交集，**100% 剔除 `rustc`、`cargo`、`gcc` 等重型编译期工具（`nativeBuildInputs`）与中间派生产物**，提纯 `active_gc_roots` 仅保留目标根节点，并自动跳过已存在于公共上游缓存的路径，实现最小化 OCI 存储占用。
+- **按捕获范围复用产物**。默认捕获运行时闭包，`build-closure` 还会纳入已实现的构建依赖。生产索引命中的路径直接复用，其余路径需要有效的官方签名才能作为官方可替代路径免上传。
 - **统一的依赖分析与清理内核**：垃圾回收（`gc`）与主动失效（`purge`）在底层全面收敛至同一套图论依赖遍历、CAS 提交与 OCI 物理 Blob 清理引擎。`gc` 核心逻辑即为 `protect_gc_roots = true` 模式下的安全特例：
 
 | 核心维度 | 垃圾回收 (`gc` / `gc-cache.yml`) | 主动清理与失效 (`purge` / `clean-cache.yml`) |

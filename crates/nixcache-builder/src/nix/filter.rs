@@ -46,6 +46,13 @@ pub struct NixPathInfoItem {
 }
 
 impl NixPathInfoItem {
+    /// 查询、上传和发布必须一致地忽略临时文件。
+    pub(crate) fn is_ignored(&self) -> bool {
+        [".drv", ".lock", ".check"]
+            .iter()
+            .any(|suffix| self.path.ends_with(suffix))
+    }
+
     /// 提取 32 字符 StoreHash
     pub fn store_hash(&self) -> Option<StoreHash> {
         let file_name = Path::new(&self.path).file_name()?.to_str()?;
@@ -108,9 +115,9 @@ impl NixPathInfoItem {
 /// 产物判决归类状态
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArtifactClassification {
-    /// 本地真正新编译构建的产物 (需要导出与上传)
+    /// 待导出路径，包括无法由官方缓存替代的第三方产物。
     LocallyBuilt,
-    /// 来自官方上游或外部 Substituter 的代换包 (直接跳过)
+    /// 通过官方签名验证的可替代路径。
     Substituted { external_signatures: Vec<String> },
     /// 已存在于远端 OCI 缓存 (Session 或 Baseline) 的产物 (直接跳过)
     AlreadyCached { store_hash: StoreHash },
@@ -121,7 +128,7 @@ pub enum ArtifactClassification {
 /// 先验过滤综合决策报告
 #[derive(Debug, Clone, Default)]
 pub struct FilterDecisionReport {
-    /// 确定需要导出并上传的本地新构建产物
+    /// 确定需要导出并上传的路径。
     pub to_export: Vec<NixPathInfoItem>,
     /// 被过滤掉的上游代换包数量
     pub substituted_count: usize,
@@ -157,10 +164,7 @@ impl NixArtifactFilter {
             let path_str = item.path.clone();
 
             // 1. 基础合法性与后缀检查
-            if path_str.ends_with(".drv")
-                || path_str.ends_with(".lock")
-                || path_str.ends_with(".check")
-            {
+            if item.is_ignored() {
                 report.ignored_count += 1;
                 report.decisions.insert(
                     path_str,
@@ -192,8 +196,7 @@ impl NixArtifactFilter {
                 continue;
             }
 
-            // 3. 上游外部签名过滤检查 (Upstream Substituter Filtering)
-            // 仅跳过官方上游，其他缓存的运行时依赖也必须签名并导出。
+            // 3. 本地已有和从官方查询取得的签名使用相同的验证规则。
             if item.has_upstream_signature(ctx.trusted_upstream_prefixes) {
                 report.substituted_count += 1;
                 report.decisions.insert(
@@ -205,7 +208,7 @@ impl NixArtifactFilter {
                 continue;
             }
 
-            // 4. 判定为真正由本地编译产生的产物
+            // 4. 剩余路径需要导出，包括官方缓存无法确认的第三方产物。
             report
                 .decisions
                 .insert(path_str, ArtifactClassification::LocallyBuilt);

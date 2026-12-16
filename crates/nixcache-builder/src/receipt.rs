@@ -106,7 +106,12 @@ fn nix32(hash: &str) -> Result<String, BuilderError> {
         .collect())
 }
 
-fn fingerprint(path: &str, hash: &str, size: u64, refs: &[String]) -> Result<String, BuilderError> {
+pub(crate) fn fingerprint(
+    path: &str,
+    hash: &str,
+    size: u64,
+    refs: &[String],
+) -> Result<String, BuilderError> {
     let mut refs = refs
         .iter()
         .map(|s| {
@@ -224,11 +229,7 @@ impl Submission {
             let hash =
                 validate_store_path(&item.path).map_err(|_| invalid("invalid captured path"))?;
             let message = content(item)?;
-            if !seen.contains(&hash)
-                && ![".drv", ".lock", ".check"]
-                    .iter()
-                    .any(|s| item.path.ends_with(s))
-            {
+            if !seen.contains(&hash) && !item.is_ignored() {
                 if official_signature(&message, &item.signatures).is_some() {
                     substituted += 1
                 } else {

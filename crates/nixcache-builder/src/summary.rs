@@ -52,20 +52,28 @@ pub async fn write_session_init_summary_to(repo: &str, port: u16, file_opt: Opti
     append_summary(content, file_opt).await;
 }
 
+/// 只统计第三方候选。整批超时后，未发出请求的候选也计入回退。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct OfficialChecks {
+    pub queried: usize,
+    pub skipped: usize,
+    pub fallback: usize,
+}
+
 /// 为 Session Capture 步骤生成并写入 GitHub Actions Step Summary
 pub async fn write_session_capture_summary(
     job_id: &str,
     system: &str,
     candidate_paths: usize,
     uploaded_blobs: usize,
-    total_bytes: u64,
+    checks: OfficialChecks,
 ) {
     write_session_capture_summary_to(
         job_id,
         system,
         candidate_paths,
         uploaded_blobs,
-        total_bytes,
+        checks,
         None,
     )
     .await;
@@ -76,12 +84,12 @@ pub async fn write_session_capture_summary_to(
     system: &str,
     candidate_paths: usize,
     uploaded_blobs: usize,
-    _total_bytes: u64,
+    checks: OfficialChecks,
     file_opt: Option<&str>,
 ) {
     let content = format!(
-        "### 📦 NixCache Session Captured\n\n- **Job:** `{}`\n- **System:** `{}`\n- **Candidate Paths:** `{}`\n- **Uploaded Blobs:** `{}`\n",
-        job_id, system, candidate_paths, uploaded_blobs
+        "### 📦 NixCache Session Captured\n\n- **Job:** `{job_id}`\n- **System:** `{system}`\n- **Candidate Paths:** `{candidate_paths}`\n- **Uploaded Blobs:** `{uploaded_blobs}`\n- **官方缓存查询** `{}` 次，免上传 `{}` 条，回退上传 `{}` 条\n",
+        checks.queried, checks.skipped, checks.fallback
     );
     append_summary(content, file_opt).await;
 }
@@ -369,9 +377,9 @@ mod tests {
     use tokio::fs;
 
     use super::{
-        write_list_step_summary_to, write_promote_step_summary_to, write_purge_step_summary_to,
-        write_session_capture_summary_to, write_session_init_summary_to,
-        write_worker_step_summary_to,
+        OfficialChecks, write_list_step_summary_to, write_promote_step_summary_to,
+        write_purge_step_summary_to, write_session_capture_summary_to,
+        write_session_init_summary_to, write_worker_step_summary_to,
     };
     use crate::list::{ArchStat, CacheListSummaryReport, ListItemDto};
 
@@ -385,10 +393,23 @@ mod tests {
         assert!(content1.contains("NixCache Session Initialized"));
         assert!(content1.contains("37515"));
 
-        write_session_capture_summary_to("build-job", "x86_64-linux", 5, 3, 10240, Some(&path_str))
-            .await;
+        let checks = OfficialChecks {
+            queried: 3,
+            skipped: 2,
+            fallback: 1,
+        };
+        write_session_capture_summary_to(
+            "build-job",
+            "x86_64-linux",
+            5,
+            3,
+            checks,
+            Some(&path_str),
+        )
+        .await;
         let content2 = fs::read_to_string(&path_str).await.unwrap();
         assert!(content2.contains("NixCache Session Captured"));
+        assert!(content2.contains("官方缓存查询** `3` 次，免上传 `2` 条，回退上传 `1` 条"));
         assert!(!content2.contains("Uploaded Bytes"));
 
         write_worker_step_summary_to("x86_64-linux", 10, 8, 4, 4, Some(&path_str)).await;

@@ -5,6 +5,7 @@ pub mod discovery;
 pub mod driver;
 pub mod exporter;
 pub mod filter;
+pub(crate) mod official;
 pub mod resolver;
 
 pub use closure::{CaptureMode, ClosureEngine};

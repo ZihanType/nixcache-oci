@@ -1,6 +1,9 @@
 name: 'NixCache OCI Session Capture'
 description: 'Capture newly built store paths since setup/snapshot, upload NAR blobs to GHCR, update workflow session, and hot-register to local proxy'
 inputs:
+  check-official-cache:
+    description: 查询官方缓存元数据，验证第三方产物可由官方提供时跳过上传
+    default: 'true'
   input-id:
     description: 捕获与发布共同使用的构建输入标识
     default: ''
@@ -104,6 +107,7 @@ runs:
         NIXCACHE_CAPTURE_MODE: ${{ inputs.capture-mode }}
         NIXCACHE_STRICT_CLOSURE: ${{ inputs.strict-closure }}
         NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
+        NIXCACHE_CHECK_OFFICIAL_CACHE: ${{ inputs.check-official-cache }}
         NIXCACHE_UNSIGNED: ${{ inputs.unsigned }}
         SIGNING_KEY: ${{ inputs.signing-key }}
         NIXCACHE_SYSTEM: ${{ inputs.system }}
