@@ -80,7 +80,7 @@ jobs:
             experimental-features = nix-command flakes
 
       - name: Build & Push Blobs
-        uses: ZihanType/nixcache-oci/build@v3.2.0
+        uses: ZihanType/nixcache-oci/build@v3.3.0
         with:
           public-key: ${{ vars.NIXCACHE_PUBLIC_KEY }}
           system: ${{ matrix.system }}
@@ -103,7 +103,7 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Promote Receipts & Finalize Index
-        uses: ZihanType/nixcache-oci/promote@v3.2.0
+        uses: ZihanType/nixcache-oci/promote@v3.3.0
         with:
           public-key: ${{ vars.NIXCACHE_PUBLIC_KEY }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -136,7 +136,7 @@ jobs:
           uses: DeterminateSystems/nix-installer-action@v23
 
         - name: Publish to GHCR
-          uses: ZihanType/nixcache-oci@v3.2.0
+          uses: ZihanType/nixcache-oci@v3.3.0
           with:
             mode: 'flake'
             flake-path: '.' # 你的 flake.nix 所在的目录路径，默认为当前目录
@@ -167,7 +167,7 @@ jobs:
           uses: DeterminateSystems/nix-installer-action@v23
 
         - name: Publish to GHCR
-          uses: ZihanType/nixcache-oci@v3.2.0
+          uses: ZihanType/nixcache-oci@v3.3.0
           with:
             mode: 'non-flake'
             file: 'default.nix'
@@ -199,7 +199,7 @@ jobs:
 
       # 初始化 NixCache 会话与本地 Proxy 守护进程，自动安全注入 NIX_CONFIG substituters 并记录 Store 快照
       - name: Setup NixCache Session
-        uses: ZihanType/nixcache-oci/setup@v3.2.0
+        uses: ZihanType/nixcache-oci/setup@v3.3.0
         with:
           public-key: ${{ vars.NIXCACHE_PUBLIC_KEY }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -211,7 +211,7 @@ jobs:
       # 仅捕获根产物及其运行时引用
       - name: Capture & Upload Cache
         if: success() && github.ref == 'refs/heads/main'
-        uses: ZihanType/nixcache-oci/capture@v3.2.0
+        uses: ZihanType/nixcache-oci/capture@v3.3.0
         with:
           public-key: ${{ vars.NIXCACHE_PUBLIC_KEY }}
           signing-key: ${{ secrets.NIX_SIGNING_KEY }}
@@ -231,7 +231,7 @@ jobs:
 
 ```yaml
       - name: Build & Push to Custom Harbor Registry
-        uses: ZihanType/nixcache-oci/build@v3.2.0
+        uses: ZihanType/nixcache-oci/build@v3.3.0
         with:
           public-key: ${{ vars.NIXCACHE_PUBLIC_KEY }}
           signing-key: ${{ secrets.NIX_SIGNING_KEY }}
@@ -252,7 +252,7 @@ jobs:
 ```yaml
       # 主动清理指定匹配模式的缓存，并级联失效下游依赖 (支持 dry-run 预览)
       - name: Purge Broken Cache Entries
-        uses: ZihanType/nixcache-oci/purge@v3.2.0
+        uses: ZihanType/nixcache-oci/purge@v3.3.0
         with:
           patterns: '*broken-pkg*'
           cascade: 'dependents'
@@ -273,7 +273,7 @@ jobs:
 ```yaml
       # 查询当前缓存中体积大于 500M 的 Linux 产物并输出 Markdown 统计摘要
       - name: Inspect Large Cache Entries
-        uses: ZihanType/nixcache-oci/list@v3.2.0
+        uses: ZihanType/nixcache-oci/list@v3.3.0
         with:
           system: 'x86_64-linux'
           min-size: '500M'
@@ -289,7 +289,7 @@ jobs:
 ```yaml
       # 直接下载并校验 nixcache 工具链，无需 Nix 打包。
       - name: Install NixCache Tools
-        uses: ZihanType/nixcache-oci/install@v3.2.0
+        uses: ZihanType/nixcache-oci/install@v3.3.0
         with:
           force: 'false'   # 可选，若为 'true' 则强制重新安装覆盖现有工具
           version: ''      # 可选，显式指定版本/commit/tag（留空则使用当前 Action 自带的发行清单）
@@ -305,7 +305,7 @@ jobs:
 
 ##### 8. 版本控制与配置
 
-- **版本控制**：将 Action 固定到完整发行标签，例如 `ZihanType/nixcache-oci/install@v3.2.0`。工具默认读取该标签自带的清单；通用 `VERSION` 和 `.nixcache-version` 不再覆盖它。
+- **版本控制**：将 Action 固定到完整发行标签，例如 `ZihanType/nixcache-oci/install@v3.3.0`。工具默认读取该标签自带的清单；通用 `VERSION` 和 `.nixcache-version` 不再覆盖它。
 - **自动检查更新**：使用 [Dependabot 的 GitHub Actions 配置](.github/dependabot.yml) 检查标签更新，审阅通过后升级。发行约定及 Worker 核心消费方式见[工具发行文档](docs/releases.md)。
 
 - 参见下文的[签名配置](#签名配置)生成并配置 `NIX_SIGNING_KEY` 密钥。
@@ -366,7 +366,7 @@ extra-trusted-public-keys = my-cache-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 #### 方法一 —— 手动运行本地代理
 
 ```bash
-nix run github:ZihanType/nixcache-oci/v3.2.0#cache-proxy -- --repo my-org/my-cache &
+nix run github:ZihanType/nixcache-oci/v3.3.0#cache-proxy -- --repo my-org/my-cache &
 ```
 
 然后配置 Nix 客户端（详见上面的[签名配置](#签名配置)）。
@@ -375,7 +375,7 @@ nix run github:ZihanType/nixcache-oci/v3.2.0#cache-proxy -- --repo my-org/my-cac
 
 ```nix
 {
-  inputs.nixcache.url = "github:ZihanType/nixcache-oci/v3.2.0";
+  inputs.nixcache.url = "github:ZihanType/nixcache-oci/v3.3.0";
   outputs = { nixcache, ... }: {
     nixosConfigurations.myhost = nixpkgs.lib.nixosSystem {
       modules = [
@@ -457,7 +457,7 @@ nix.settings.substituters = [
 - **命令行即时运行**：
 
   ```bash
-  nix run github:ZihanType/nixcache-oci/v3.2.0#cache-proxy-bin -- --repo my-org/my-cache &
+  nix run github:ZihanType/nixcache-oci/v3.3.0#cache-proxy-bin -- --repo my-org/my-cache &
   ```
 
 - **NixOS 模块引用**：

@@ -7,7 +7,7 @@
 
 ## 版本一致性
 
-使用完整的发行版本标签，例如 `ZihanType/nixcache-oci/install@v3.2.0`。Action 默认读取同一标签内的 `nix/binaries.json`，清单包含产物地址、内容散列和实际构建源码提交。
+使用完整的发行版本标签，例如 `ZihanType/nixcache-oci/install@v3.3.0`。Action 默认读取同一标签内的 `nix/binaries.json`，清单包含产物地址、内容散列和实际构建源码提交。
 
 `version` 输入只用于显式选择其他工具版本；工作目录中的通用 `VERSION` 环境变量和 `.nixcache-version` 不再静默覆盖 Action 的发行版。其他第三方 Action 使用维护中的大版本标签；Rust 工具链的 `stable`、`nightly` 是工具链渠道。
 
@@ -34,7 +34,7 @@
 ## 消费 Worker 核心
 
 ```yaml
-- uses: ZihanType/nixcache-oci/worker@v3.2.0
+- uses: ZihanType/nixcache-oci/worker@v3.3.0
   id: core
   with:
     path: worker-package
