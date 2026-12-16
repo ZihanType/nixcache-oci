@@ -19,7 +19,7 @@ v3.0.0 传入 `build-json` 就会捕获已实现的构建依赖。v3.1.0 默认�
 
 ## 从 v2 升级
 
-把同一工作流中的全部 Action 固定到 `v3.3.0`。使用现有生产索引 v8、上传时间账本 v1 和 NAR，无需初始化或迁移存储。旧平台清单的长度占位值 0 仍按摘要校验，新写入的清单同时记录并校验实际长度。构建回执独立升级到 v8。升级时重新运行全部构建任务，避免把 v2 任务留下的回执混入 v3 发布。回退工具时也应完整重跑，避免混用版本。
+把同一工作流中的全部 Action 固定到 `v3.3.1`。使用现有生产索引 v8、上传时间账本 v1 和 NAR，无需初始化或迁移存储。旧平台清单的长度占位值 0 仍按摘要校验，新写入的清单同时记录并校验实际长度。构建回执独立升级到 v8。升级时重新运行全部构建任务，避免把 v2 任务留下的回执混入 v3 发布。回退工具时也应完整重跑，避免混用版本。
 
 发布者要持有独立可信公钥。构建任务可从 `NIXCACHE_SIGNING_KEY_FILE` 取得签名密钥，并将派生公钥与 `NIXCACHE_PUBLIC_KEY` 比较。发布任务只需要后者。工具不会把回执自报的公钥作为信任根。使用无签名测试缓存时，捕获和发布都要显式设置 `NIXCACHE_UNSIGNED=true` 或 Action 输入 `unsigned: 'true'`，同时移除签名密钥和公钥。不要在生产缓存上切换此选项。
 
@@ -76,7 +76,7 @@ permissions:
   actions: read
   contents: read
 steps:
-  - uses: ZihanType/nixcache-oci/report@v3.3.0
+  - uses: ZihanType/nixcache-oci/report@v3.3.1
     with:
       kind: metrics
       capture-step: 上传缓存
