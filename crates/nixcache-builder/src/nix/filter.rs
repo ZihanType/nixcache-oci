@@ -6,6 +6,8 @@ use std::{
 use nixcache_core::StoreHash;
 use serde::{Deserialize, Serialize};
 
+use crate::receipt::{OFFICIAL_KEY, content, official_signature};
+
 /// 强类型单个 Nix Store Path 的元数据解析结构 (零动态 DOM 分配)
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -68,17 +70,16 @@ impl NixPathInfoItem {
             .collect()
     }
 
-    /// 判断是否匹配任何受信任的额外上游签名（如 cache.nixos.org-1）
+    /// 只允许已固定公钥且签名覆盖本地内容的官方路径免上传。
     pub fn has_upstream_signature(&self, trusted_upstream_prefixes: &[String]) -> bool {
-        if self.signatures.is_empty() || trusted_upstream_prefixes.is_empty() {
-            return false;
-        }
-        self.signatures.iter().any(|sig| {
-            let sig_prefix = sig.split(':').next().unwrap_or(sig);
-            trusted_upstream_prefixes
-                .iter()
-                .any(|prefix| prefix == sig_prefix)
-        })
+        !self.signatures.is_empty()
+            && trusted_upstream_prefixes.iter().any(|prefix| {
+                OFFICIAL_KEY
+                    .split_once(':')
+                    .is_some_and(|(name, _)| name == prefix)
+            })
+            && content(self)
+                .is_ok_and(|message| official_signature(&message, &self.signatures).is_some())
     }
 
     /// 判断是否具备任何外部签名（即非本仓库信任的签名）
@@ -138,7 +139,7 @@ pub struct NixArtifactFilterContext<'a> {
     pub own_public_key: Option<&'a str>,
     /// 远端 Baseline (cache-index) 与当前 Session 中已存在的 StoreHash 集合
     pub remote_cached_hashes: &'a HashSet<StoreHash>,
-    /// 显式信任的额外上游签名列表前缀 (例如 `cache.nixos.org-1`, `nix-community.cachix.org-1`)
+    /// 允许验签的上游名称。空列表表示保留所有未命中目标缓存的路径。
     pub trusted_upstream_prefixes: &'a [String],
 }
 
@@ -219,9 +220,9 @@ impl NixArtifactFilter {
 mod tests {
     use super::*;
 
-    /// 验证上游 cache.nixos.org 签名被精准剔除
+    /// 只带官方名称、把公钥当签名的路径必须继续上传。
     #[test]
-    fn test_filter_upstream_cache_nixos_org_signatures() {
+    fn reject_forged_official_name() {
         let item = NixPathInfoItem {
             path: "/nix/store/11111111111111111111111111111111-glibc-2.38".to_string(),
             signatures: vec![
@@ -237,8 +238,8 @@ mod tests {
         };
 
         let report = NixArtifactFilter::classify_and_filter(vec![item], &ctx);
-        assert_eq!(report.to_export.len(), 0);
-        assert_eq!(report.substituted_count, 1);
+        assert_eq!(report.to_export.len(), 1);
+        assert_eq!(report.substituted_count, 0);
         assert_eq!(report.already_cached_count, 0);
         assert_eq!(report.ignored_count, 0);
     }

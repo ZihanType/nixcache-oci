@@ -135,22 +135,33 @@ pub(crate) fn content(item: &NixPathInfoItem) -> Result<String, BuilderError> {
     fingerprint(&item.path, &item.nar_hash, item.nar_size, &item.references)
 }
 
-fn verify_signature(key: &str, message: &str, sigs: &[String]) -> Result<(), BuilderError> {
+// Nix 手册 trusted-public-keys 的默认公钥。信任根不能由外部缓存或回执提供。
+// https://nix.dev/manual/nix/stable/command-ref/conf-file.html#conf-trusted-public-keys
+pub(crate) const OFFICIAL_KEY: &str =
+    "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
+
+fn verify_signature<'a>(
+    key: &str,
+    message: &str,
+    sigs: &'a [String],
+) -> Result<&'a str, BuilderError> {
     let (name, encoded) = key.split_once(':').ok_or_else(|| invalid("invalid key"))?;
     let pk = UnparsedPublicKey::new(&ED25519, STANDARD.decode(encoded)?);
-    if !sigs
-        .iter()
-        .filter_map(|s| s.split_once(':'))
-        .any(|(prefix, s)| {
-            prefix == name
-                && STANDARD
-                    .decode(s)
-                    .is_ok_and(|sig| pk.verify(message.as_bytes(), &sig).is_ok())
+    sigs.iter()
+        .find(|sig| {
+            sig.split_once(':').is_some_and(|(prefix, s)| {
+                prefix == name
+                    && STANDARD
+                        .decode(s)
+                        .is_ok_and(|sig| pk.verify(message.as_bytes(), &sig).is_ok())
+            })
         })
-    {
-        return Err(invalid("invalid Nix signature for raw NAR and references"));
-    }
-    Ok(())
+        .map(String::as_str)
+        .ok_or_else(|| invalid("invalid Nix signature for raw NAR and references"))
+}
+
+pub(crate) fn official_signature<'a>(message: &str, sigs: &'a [String]) -> Option<&'a str> {
+    verify_signature(OFFICIAL_KEY, message, sigs).ok()
 }
 
 pub(crate) fn check_entry(
@@ -218,7 +229,7 @@ impl Submission {
                     .iter()
                     .any(|s| item.path.ends_with(s))
             {
-                if item.has_upstream_signature(&["cache.nixos.org-1".into()]) {
+                if official_signature(&message, &item.signatures).is_some() {
                     substituted += 1
                 } else {
                     return Err(invalid("private path missing from observed paths"));
@@ -416,7 +427,54 @@ pub(crate) async fn read_all<T: OciTransport + Clone>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nixcache_core::{BuildStats, NarInfo};
     use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    #[test]
+    fn recheck_official_evidence_offline() {
+        // 来自触发本次排查的 Linux 构建，保留 cache.nixos.org 的真实签名供离线复验。
+        let info = NarInfo::parse(include_str!("nix/bun.narinfo")).unwrap();
+        let mut receipt = BuildReceipt::new(
+            SystemArch::from("x86_64-linux"),
+            "owner/repo".into(),
+            "2026-12-15T20:09:00Z".into(),
+            None,
+            HashMap::new(),
+            vec![],
+            BuildStats {
+                discovered_outputs: 1,
+                substituted_paths: 1,
+                built_paths: 0,
+                uploaded_blobs: 0,
+                total_bytes_uploaded: 0,
+            },
+            None,
+        )
+        .unwrap();
+        receipt.observed_paths = Some(vec![]);
+        receipt.upload_complete = Some(true);
+        let mut submission = Submission {
+            receipt,
+            capture: Capture {
+                input: Env::get("NIXCACHE_INPUT_ID"),
+                paths: vec![NixPathInfoItem {
+                    path: info.store_path.clone(),
+                    nar_hash: info.nar_hash.clone(),
+                    nar_size: info.nar_size,
+                    references: info.references.clone(),
+                    signatures: info.signatures.clone(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        };
+        submission.validate(None).unwrap();
+        submission.capture.paths[0].nar_size += 1;
+        assert!(submission.validate(None).is_err());
+        submission.capture.paths[0].nar_size = info.nar_size;
+        submission.capture.paths[0].signatures = vec!["cache.nixos.org-1:forged".into()];
+        assert!(submission.validate(None).is_err());
+    }
 
     #[test]
     fn runtime_receipts_exclude_build_inputs_but_keep_an_independent_probe() {
