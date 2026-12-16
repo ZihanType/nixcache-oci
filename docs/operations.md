@@ -53,6 +53,10 @@ nixcache-builder promote --receipt receipt.json
 - 普通 OCI 后端使用单写者发布。GHCR 的按上传时间保留模式使用 `promote --track-uploads`，启用后每次发布都要带此选项。所有写入者和 GC 共用一个互斥组。通过 `gc --policy last-uploaded --retention-days 3 --dry-run` 预览三天策略，实际保留天数及删除上限由调用方指定。
 - `NIXCACHE_EXPECT_SYSTEMS` 接受逗号分隔的平台清单。该模式面向已有基线的 GitHub 构建，每个平台恰好一份回执，必须用 `build-json` 和 `runtime-closure` 或 `build-closure` 捕获，且包含运行时闭包、运行尝试和独立探针。初次初始化不要传入它。
 
+### 读取索引时的临时故障
+
+从 v3.3.1 起，GC 和发布读取 OCI 元数据时，连接中断、超时和 HTTP 502、503、504、522、524 共享两次重试机会，分别等待 250 毫秒和 500 毫秒。客户端只重读失败的对象，成功后仍校验大小和摘要。重试耗尽后返回最后一次错误。存储盘点沿用自身的请求预算和重试规则。写入和删除操作不受此调整影响。
+
 ## GitHub Actions
 
 | Action | 调用方提供 | 结果 |

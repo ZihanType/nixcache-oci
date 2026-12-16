@@ -12,6 +12,19 @@ use crate::{
     transport::{OciTransport, UploadChunkResponse},
 };
 
+// 沿用 GHCR 元数据和流式读取的两次退避。连接中断和临时 HTTP 错误共享次数上限。
+const READ_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration::from_millis(500)];
+
+fn transient_read_failure<B>(result: &Result<(StatusCode, HeaderMap, B), TransportError>) -> bool {
+    match result {
+        Ok((status, _, _)) => matches!(status.as_u16(), 502..=504 | 522 | 524),
+        Err(error) => matches!(
+            error,
+            TransportError::ConnectionFailed { .. } | TransportError::Timeout { .. }
+        ),
+    }
+}
+
 impl<T: OciTransport + Clone> OciClient<T> {
     pub async fn get_token(&self, challenge: &BearerChallenge) -> Result<Arc<str>, OciError> {
         self.token_manager
@@ -90,17 +103,19 @@ impl<T: OciTransport + Clone> OciClient<T> {
         headers: HeaderMap,
         max_bytes: u64,
     ) -> Result<(StatusCode, HeaderMap, Bytes), OciError> {
-        let mut attempt = 0;
+        let mut delays = READ_RETRY_DELAYS.into_iter();
         loop {
-            let response = self.transport.get(url, headers.clone(), max_bytes).await?;
-            if !matches!(response.0.as_u16(), 502 | 503 | 504 | 522 | 524) || attempt == 2 {
-                return Ok(response);
+            let result = self.transport.get(url, headers.clone(), max_bytes).await;
+            if !self.transport.retries_get_internally()
+                && transient_read_failure(&result)
+                && let Some(delay) = delays.next()
+            {
+                drop(result);
+                self.transport.metadata_retry(delay);
+                self.transport.sleep(delay).await;
+            } else {
+                return Ok(result?);
             }
-            // 平台等待不消耗 Worker CPU，分别退避 250ms 和 500ms。
-            let delay = Duration::from_millis(250 * (attempt + 1));
-            self.transport.metadata_retry(delay);
-            self.transport.sleep(delay).await;
-            attempt += 1;
         }
     }
 
@@ -357,19 +372,14 @@ impl<T: OciTransport + Clone> OciClient<T> {
         headers: HeaderMap,
         max_bytes: u64,
     ) -> Result<(StatusCode, HeaderMap, T::BodyStream), OciError> {
-        let mut delays = [250, 500].into_iter();
+        let mut delays = READ_RETRY_DELAYS.into_iter();
         loop {
             let result = self.transport.stream(url, headers.clone(), max_bytes).await;
-            let retry = match &result {
-                Ok((status, _, _)) => matches!(status.as_u16(), 502..=504 | 522 | 524),
-                Err(error) => matches!(
-                    error,
-                    TransportError::ConnectionFailed { .. } | TransportError::Timeout { .. }
-                ),
-            };
-            if retry && let Some(ms) = delays.next() {
+            if transient_read_failure(&result)
+                && let Some(delay) = delays.next()
+            {
                 drop(result);
-                self.transport.sleep(Duration::from_millis(ms)).await;
+                self.transport.sleep(delay).await;
             } else {
                 return Ok(result?);
             }

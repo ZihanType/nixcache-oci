@@ -304,6 +304,11 @@ impl OciTransport for ReqwestTransport {
         }
     }
 
+    fn retries_get_internally(&self) -> bool {
+        // 存储盘点已在 bounded_read 内按请求预算重试，不能再叠加一轮。
+        self.budget.is_some()
+    }
+
     async fn head(&self, url: &str, headers: HeaderMap) -> Result<StatusCode, TransportError> {
         self.head_with_headers(url, headers).await.map(|(s, _)| s)
     }

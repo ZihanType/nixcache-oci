@@ -12,12 +12,16 @@ use std::{
 use bytes::Bytes;
 use nixcache_core::NarArtifact;
 use nixcache_oci::{
-    CacheLayerMediaTypeV8, ContentDigest, NarDigest, OciClient, OciDescriptor, OciReadLimits,
-    OciTransport, ShardDataPayload, build_image_index,
+    CacheLayerMediaTypeV8, ContentDigest, NarDigest, OciClient, OciDescriptor, OciError,
+    OciReadLimits, OciTransport, ShardDataPayload, TransportError, build_image_index,
 };
 use nixcache_oci_backend::ReqwestTransport;
 use serde_json::{json, to_vec};
 use tempfile::{NamedTempFile, tempdir};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
 use wiremock::{
     Mock, MockServer, Request, ResponseTemplate,
     matchers::{method, path_regex},
@@ -339,6 +343,91 @@ async fn unavailable_cache_directory_does_not_fail_authoritative_reads() {
     let stats = oci.transport().metadata_cache_stats().unwrap();
     assert_eq!(stats.misses, 1);
     assert_eq!(stats.write_errors, 1);
+}
+
+// 复现 GC 读取 GHCR 分片时在收到 HTTP 响应头之前断连。若客户端继续请求，
+// 在指定次数后返回完整分片，便于区分成功恢复、提前退出和超过重试上限。
+async fn disconnecting_client(
+    transport: ReqwestTransport,
+    failures: usize,
+    body: &'static [u8],
+) -> OciClient<ReqwestTransport> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let registry = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        for attempt in 0..=failures {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                assert_ne!(socket.read_buf(&mut request).await.unwrap(), 0);
+            }
+            if attempt == failures {
+                let headers = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                socket.write_all(body).await.unwrap();
+            }
+        }
+    });
+    OciClient::with_transport(
+        &registry,
+        "test/cache",
+        "",
+        false,
+        transport,
+        OciReadLimits::default(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn shard_disconnect_retries_only_the_failed_read_and_caches_verified_bytes() {
+    let bytes = b"retried metadata";
+    let directory = tempdir().unwrap();
+    let transport = ReqwestTransport::default().with_metadata_cache(directory.path());
+    let oci = disconnecting_client(transport, 1, bytes).await;
+    let object = descriptor(bytes);
+    for _ in 0..2 {
+        assert_eq!(
+            oci.blobs().get_metadata_descriptor(&object).await.unwrap(),
+            bytes.as_slice()
+        );
+    }
+    let stats = oci.transport().metadata_cache_stats().unwrap();
+    assert_eq!(stats.get_requests, 2);
+    assert_eq!(stats.retries, 1);
+    assert_eq!(stats.retry_wait_millis, 250);
+    assert_eq!(stats.hits, 1);
+}
+
+#[tokio::test]
+async fn persistent_disconnects_stop_after_three_gets_even_with_inventory_retries() {
+    let bytes = b"must not be reached";
+    // 第四次请求能成功，且统计预算也允许发出，只有正确的重试上限才能阻止它。
+    for transport in [
+        ReqwestTransport::default(),
+        ReqwestTransport::inventory(4).unwrap(),
+    ] {
+        let directory = tempdir().unwrap();
+        let transport = transport.with_metadata_cache(directory.path());
+        let oci = disconnecting_client(transport, 3, bytes).await;
+        let result = oci
+            .blobs()
+            .get_metadata_descriptor(&descriptor(bytes))
+            .await;
+        assert!(matches!(
+            result,
+            Err(OciError::Transport(TransportError::ConnectionFailed { .. }))
+        ));
+        let stats = oci.transport().metadata_cache_stats().unwrap();
+        assert_eq!(stats.stored, 0);
+        if let Some(remaining) = oci.transport().remaining_requests() {
+            assert_eq!(remaining, 1);
+        } else {
+            assert_eq!(stats.get_requests, 3);
+            assert_eq!(stats.retries, 2);
+            assert_eq!(stats.retry_wait_millis, 750);
+        }
+    }
 }
 
 #[tokio::test]

@@ -460,6 +460,11 @@ pub trait OciTransport: 'static {
 
     fn metadata_retry(&self, _delay: Duration) {}
 
+    /// 已在传输层处理 GET 重试的实现可关闭客户端的额外重试。
+    fn retries_get_internally(&self) -> bool {
+        false
+    }
+
     async fn head(&self, url: &str, headers: HeaderMap) -> Result<StatusCode, TransportError>;
 
     async fn head_with_headers(
