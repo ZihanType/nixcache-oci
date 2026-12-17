@@ -1,6 +1,6 @@
 # 工具发行与消费
 
-下一主版本提供三个平台的 `nixcache` 和一个通用 Worker 核心。切换缓存格式前请阅读[操作手册](operations.md)。开发分支的版本号及 `nix/binaries.json` 仍对应上一次发行，不能据此判断新版已经可用。
+v4.0.0 提供三个平台的 `nixcache` 和一个通用 Worker 核心。切换缓存格式前请阅读[操作手册](operations.md#从旧版切换)。稳定标签指向包含已验证产物清单的提交，`nix/binaries.json` 的 `version` 记录编译这些产物的源码提交。
 
 ## 产物与安装
 
@@ -11,7 +11,7 @@
 | aarch64-darwin | `nixcache-aarch64-darwin` |
 | Cloudflare Workers | `nixcache-worker.tar.gz` |
 
-消费者固定完整发行标签，统一使用 `ZihanType/nixcache-oci/actions/<名称>@<发行标签>`。`actions/install` 通过 Node.js 20+ 读取同版清单，按平台下载并校验 SHA-256，校验成功后才设置执行权限和 PATH。默认复用 PATH 已有的 `nixcache`，`force: 'true'` 会重新安装。可用 `version` 或 `NIXCACHE_TOOL_VERSION` 显式选择工具清单。安装过程不调用 Nix。
+消费者固定完整发行标签，统一使用 `ZihanType/nixcache-oci/actions/<名称>@v4.0.0`。`actions/install` 通过 Node.js 20+ 读取同版清单，按平台下载并校验 SHA-256，校验成功后才设置执行权限和 PATH。默认复用 PATH 已有的 `nixcache`，`force: 'true'` 会重新安装。可用 `version` 或 `NIXCACHE_TOOL_VERSION` 显式选择工具清单。安装过程不调用 Nix。
 
 `actions/worker` 使用同一发行清单，校验核心压缩包并导出 `digest` 和 `revision`。它拒绝只提供旧工具的清单。使用方负责[部署和客户端认证](../crates/nixcache-worker/README.md)。
 

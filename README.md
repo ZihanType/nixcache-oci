@@ -2,7 +2,7 @@
 
 将签名的 Nix 二进制缓存保存在 GitHub Container Registry。用 `nixcache` 捕获已有构建结果、发布索引、启动本地代理和维护缓存。Cloudflare Worker 提供另一种读取入口。
 
-> 当前工作树是下一主版本的开发版，尚未发行。新格式不读取旧版缓存，也不会自动删除旧数据。准备升级时先阅读[切换步骤](docs/operations.md#从旧版切换)。仍在使用 v3.3.1 的用户请查看[对应版本文档](https://github.com/ZihanType/nixcache-oci/tree/v3.3.1)。
+> **v4.0.0 是不兼容升级。** 新格式不读取旧版缓存，也不会自动删除旧数据。准备升级时先阅读[切换步骤](docs/operations.md#从旧版切换)。仍在使用 v3.3.1 的用户请查看[对应版本文档](https://github.com/ZihanType/nixcache-oci/tree/v3.3.1)。
 
 ## 构建和安装
 
@@ -14,7 +14,7 @@
 | 传统 Nix | `nix-build -A nixcache` | `./result/bin/nixcache --help` |
 | Rust 1.100.0 | `cargo build --locked --release -p nixcache` | `cargo run --locked --release -p nixcache -- --help` |
 
-两种 Nix 入口均读取根 `flake.lock`。NixOS 模块保留 `services.nixcache-proxy` 配置名，启动命令改为 `nixcache proxy`。`nixcache-bin` 在新版校验清单生成前会提示并从源码构建。旧包名和旧命令不再提供。
+两种 Nix 入口均读取根 `flake.lock`。NixOS 模块保留 `services.nixcache-proxy` 配置名，启动命令改为 `nixcache proxy`。`nixcache-bin` 使用发行清单中的预编译工具。若开发分支尚无对应清单，则从源码构建。旧包名和旧命令不再提供。
 
 ## 从一次构建开始
 
@@ -50,7 +50,7 @@ and nixcache promote --receipt receipt.json
 | [report](actions/report/action.yml) | 汇总上传量或盘点 GHCR 占用 |
 | [worker](actions/worker/action.yml) | 下载并校验通用 Wasm 核心，供使用方打包部署 |
 
-正式发行后，工作流使用 `ZihanType/nixcache-oci/actions/<名称>@<发行标签>`。移除根 Action、`build`、`setup`、`list` 和 `purge` 入口。条件查询仍可使用 `nixcache list`。详见[发布与验收](docs/operations.md#发布与验收)、[发行说明](docs/releases.md)和 [Worker 接入](crates/nixcache-worker/README.md)。
+工作流使用 `ZihanType/nixcache-oci/actions/<名称>@v4.0.0`，例如 `ZihanType/nixcache-oci/actions/install@v4.0.0`。移除根 Action、`build`、`setup`、`list` 和 `purge` 入口。条件查询仍可使用 `nixcache list`。详见[发布与验收](docs/operations.md#发布与验收)、[发行说明](docs/releases.md)和 [Worker 接入](crates/nixcache-worker/README.md)。
 
 ## 本地验证
 
@@ -77,4 +77,4 @@ nix flake update --flake ./examples/flake nixpkgs
 bash test/test-nix-lock.sh
 ```
 
-术语见 [GLOSSARY.md](GLOSSARY.md)。[全局索引](docs/adr/0011-publish-one-cache-across-platforms.md)和[捕获构建结果](docs/adr/0012-capture-explicit-build-results.md)记录了数据格式和入口的取舍。
+术语见 [GLOSSARY.md](GLOSSARY.md)。[全局索引](docs/adr/0011-publish-one-cache-across-platforms.md)和[捕获构建结果](docs/adr/0012-capture-explicit-build-results.md)记录了数据格式和入口的取舍。维护建议见[后续重构计划](docs/refactoring.md)。

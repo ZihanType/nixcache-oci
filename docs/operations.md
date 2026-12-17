@@ -1,6 +1,6 @@
 # 缓存操作手册
 
-本文适用于尚未发行的下一主版本。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
+本文适用于 v4.0.0。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
 
 ## 配置目标和签名
 
@@ -92,7 +92,7 @@ permissions:
   actions: read
   contents: read
 steps:
-  - uses: ZihanType/nixcache-oci/actions/report@<发行标签>
+  - uses: ZihanType/nixcache-oci/actions/report@v4.0.0
     with:
       kind: metrics
       capture-step: 上传缓存
