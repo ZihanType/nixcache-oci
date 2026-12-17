@@ -9,7 +9,7 @@
 
 使用完整的发行版本标签，例如 `ZihanType/nixcache-oci/install@v3.3.1`。Action 默认读取同一标签内的 `nix/binaries.json`，清单包含产物地址、内容散列和实际构建源码提交。
 
-`version` 输入只用于显式选择其他工具版本；工作目录中的通用 `VERSION` 环境变量和 `.nixcache-version` 不再静默覆盖 Action 的发行版。其他第三方 Action 使用维护中的大版本标签；Rust 工具链的 `stable`、`nightly` 是工具链渠道。
+`version` 输入只用于显式选择其他工具版本。工作目录中的通用 `VERSION` 环境变量和 `.nixcache-version` 不再静默覆盖 Action 的发行版。Rust 工具链使用 CI 与锁定的 nixpkgs 共同提供的最新稳定版，其他第三方 Action 使用维护中的大版本标签。
 
 ## Action 路径迁移
 
@@ -74,6 +74,8 @@
 KV 读取和写入默认关闭，可分别用 `NIXCACHE_KV_READ=true`、`NIXCACHE_KV_WRITE=true` 显式启用。关闭时无需 KV 绑定；开启时使用 SDK 的 JSON 序列化，并校验分片条目数量和 Merkle 散列。
 
 ## 依赖更新
+
+更新工具链时同步调整 `default.nix` 和所有工作流的 Rust 版本，运行 `bash test/test-nix-lock.sh` 核对两边的补丁版本。Linux 的两个构建工作流也应使用同一版 `cargo-zigbuild`。
 
 Dependabot 检查 Cargo 和 GitHub Actions 更新。维护者按[更新 Nix 依赖](../README.md#更新-nix-依赖)手动更新并审阅根项目和独立示例的 `flake.lock`。Wasm 测试运行器版本从 Cargo.lock 读取，避免绑定生成器和测试 CLI 版本不一致。Worker SDK 升级时同时核对 worker-build、Wrangler 及真实本地运行时验证。
 

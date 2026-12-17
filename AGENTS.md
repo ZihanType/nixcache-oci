@@ -7,7 +7,7 @@
 - **目录结构与模块系统**: 
     - **禁止使用 `mod.rs`**: 严格遵循 Rust Edition 2018 推荐的目录结构（即项目应使用 `name.rs` 配合 `name/` 文件夹的形式，而非 `name/mod.rs`）。
 - **版本与特性**:
-    - 本项目采用 **Rust Edition 2024** 和 **Rust 1.90+**。
+    - 本项目采用 **Rust Edition 2024**。工作流和 Nix 源码构建使用双方都能提供的最新稳定版 Rust，精确到补丁版本。升级时运行 `bash test/test-nix-lock.sh`。
     - 在编写代码时，请充分利用新特性并严格遵循 Edition 的相关要求。
 
 ## 代码质量要求

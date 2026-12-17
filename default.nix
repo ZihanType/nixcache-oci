@@ -1,6 +1,8 @@
 { pkgs ? import ./nix/nixpkgs.nix }:
 
 let
+  # nixpkgs 移除指定工具链时，同步升级这里和 CI 的 Rust 版本。
+  rustPackages = pkgs.rustPackages_1_100;
   # 两种入口使用相同的 Cargo 工作区，避免把本地账号缓存等文件放入 Nix store。
   fs = pkgs.lib.fileset;
   localWorkerFiles = fs.unions (map fs.maybeMissing [
@@ -18,41 +20,24 @@ let
       ./test/sharding_scale
     ];
   };
+  buildTool = { pname, postInstall ? "" }: rustPackages.rustPlatform.buildRustPackage {
+    inherit pname src postInstall;
+    version = "0.1.0";
+    cargoLock.lockFile = ./Cargo.lock;
+    buildAndTestSubdir = "crates/${pname}";
+    preBuild = ''
+      export HOME=$(mktemp -d)
+    '';
+    # TLS 与压缩依赖使用 Nix 声明的系统库，满足构建脚本的 pkg-config 查询。
+    nativeBuildInputs = [ pkgs.pkg-config ];
+    buildInputs = [ pkgs.aws-lc pkgs.zstd ];
+    nativeCheckInputs = [ pkgs.cacert ];
+    SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+  };
   packages = {
-    cache-proxy = pkgs.rustPlatform.buildRustPackage {
-      pname = "nixcache-proxy";
-      version = "0.1.0";
-      inherit src;
-      cargoLock = {
-        lockFile = ./Cargo.lock;
-      };
-      buildAndTestSubdir = "crates/nixcache-proxy";
-      preBuild = ''
-        export HOME=$(mktemp -d)
-      '';
-      # TLS 与压缩依赖使用 Nix 声明的系统库，满足构建脚本的 pkg-config 查询。
-      nativeBuildInputs = [ pkgs.pkg-config ];
-      buildInputs = [ pkgs.aws-lc pkgs.zstd ];
-      nativeCheckInputs = [ pkgs.cacert ];
-      SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-    };
-
-    cache-builder = pkgs.rustPlatform.buildRustPackage {
+    cache-proxy = buildTool { pname = "nixcache-proxy"; };
+    cache-builder = buildTool {
       pname = "nixcache-builder";
-      version = "0.1.0";
-      inherit src;
-      cargoLock = {
-        lockFile = ./Cargo.lock;
-      };
-      buildAndTestSubdir = "crates/nixcache-builder";
-      preBuild = ''
-        export HOME=$(mktemp -d)
-      '';
-      # TLS 与压缩依赖使用 Nix 声明的系统库，满足构建脚本的 pkg-config 查询。
-      nativeBuildInputs = [ pkgs.pkg-config ];
-      buildInputs = [ pkgs.aws-lc pkgs.zstd ];
-      nativeCheckInputs = [ pkgs.cacert ];
-      SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
       postInstall = ''
         ln -s ${packages.cache-proxy}/bin/nixcache-proxy $out/bin/nixcache-proxy
       '';
@@ -63,6 +48,8 @@ let
   };
 in
 {
+  rustVersion = rustPackages.rustc.version;
+
   # Legacy & top-level package shortcuts for convenience
   inherit (packages) cache-proxy cache-builder cache-proxy-bin cache-builder-bin;
 
