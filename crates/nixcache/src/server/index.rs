@@ -9,19 +9,20 @@ use arc_swap::ArcSwap;
 use nixcache_core::{
     CacheIndexRoot, IndexEntry, NarDigest, ShardDataPayload, ShardDescriptor, StoreHash,
     build_nar_lookup_map, calculate_shard_id, diff_shard_descriptors, extract_nar_basename,
-    extract_store_hash,
 };
-#[cfg(test)]
-use nixcache_ghcr::ContentDigest;
 use nixcache_ghcr::{
-    CacheLayerMediaType, DEFAULT_ZSTD_COMPRESSION_LEVEL, IndexCodec, OciClient,
-    RegistryCredentials, ReqwestTransport, create_tokio_reqwest_client,
+    CacheLayerMediaType, ContentDigest, DEFAULT_ZSTD_COMPRESSION_LEVEL, GHCR_HOST, IndexCodec,
+    OciClient, OciError, RegistryCredentials, ReqwestTransport, TransportError,
+    create_tokio_reqwest_client,
 };
 use scc::HashMap as SccHashMap;
-use tokio::fs;
+use tokio::{fs, sync::Mutex};
 use tracing::{error, info};
 
-use crate::server::error::ProxyIndexError;
+use crate::{
+    options::{DEFAULT_BASELINE_TAG, DEFAULT_BASELINE_TTL, DEFAULT_UPSTREAM_CACHE},
+    server::error::ProxyIndexError,
+};
 
 #[derive(Clone, Debug)]
 pub struct CascadingProxyConfig {
@@ -37,12 +38,24 @@ impl Default for CascadingProxyConfig {
     fn default() -> Self {
         Self {
             repo: String::new(),
-            registry: "ghcr.io".to_string(),
-            baseline_tag: "cache-index".to_string(),
-            upstream_caches: vec!["https://cache.nixos.org".to_string()],
-            baseline_ttl: Duration::from_secs(300),
+            registry: GHCR_HOST.to_string(),
+            baseline_tag: DEFAULT_BASELINE_TAG.to_string(),
+            upstream_caches: vec![DEFAULT_UPSTREAM_CACHE.to_string()],
+            baseline_ttl: Duration::from_secs(DEFAULT_BASELINE_TTL),
             index_dir: PathBuf::from("/tmp"),
         }
+    }
+}
+
+impl CascadingProxyConfig {
+    // 同一目录可用于多个命名空间和标签。标签不直接拼入文件名，避免路径歧义。
+    fn backup_path(&self) -> PathBuf {
+        let target = format!("{}\n{}\n{}", self.registry, self.repo, self.baseline_tag);
+        let key = ContentDigest::from_bytes(target.as_bytes());
+        self.index_dir.join(format!(
+            "cache-index-v9-{}.msgpack.zst",
+            key.as_str().replace(':', "-")
+        ))
     }
 }
 
@@ -93,6 +106,7 @@ pub struct CacheIndex {
     config: CascadingProxyConfig,
     oci_client: OciClient<ReqwestTransport>,
     baseline_cache: Arc<SccHashMap<String, CachedBaselineEntry>>,
+    refresh: Arc<Mutex<()>>,
     // Tier 1: 二级分片缓存 (key 为 shard_id 0..1023)
     shard_cache: Arc<SccHashMap<u16, ShardCacheEntry>>,
     // 远端连接与错误状态 (RCU 无锁指针替换)
@@ -116,6 +130,7 @@ impl CacheIndex {
             config,
             oci_client,
             baseline_cache: Arc::new(SccHashMap::new()),
+            refresh: Arc::new(Mutex::new(())),
             shard_cache: Arc::new(SccHashMap::new()),
             remote_status: Arc::new(ArcSwap::from_pointee(RemoteStatus::default())),
         })
@@ -179,12 +194,9 @@ impl CacheIndex {
                 );
                 Some(arc_payload)
             }
-            Err(e) => {
-                error!(
-                    "[nixcache-proxy] Failed to fetch shard data for shard {} (digest: {}): {}",
-                    shard_id, blob_digest, e
-                );
-                self.set_remote_status(false, Some(format!("Failed to connect to remote: {}", e)));
+            Err(_) => {
+                error!("无法读取 GHCR 分片 {shard_id}（{blob_digest}）");
+                self.set_remote_status(false, Some(format!("GHCR shard {shard_id} unavailable")));
                 None
             }
         }
@@ -220,7 +232,7 @@ impl CacheIndex {
         nar_basename: &str,
     ) -> Result<Option<NarDigest>, ProxyIndexError> {
         let normalized = extract_nar_basename(nar_basename);
-        if let Some(hash) = extract_store_hash(normalized) {
+        if let Some(hash) = normalized.get(..32).and_then(|s| StoreHash::parse(s).ok()) {
             return Ok(self
                 .lookup(hash.as_str())
                 .await?
@@ -230,10 +242,11 @@ impl CacheIndex {
         let baseline = self.get_baseline_data().await?;
         let mut found_digest = None;
         self.shard_cache.iter_sync(|id, entry| {
-            if baseline
-                .root
-                .find_shard_by_id(*id)
-                .is_some_and(|d| d.blob_digest == entry.blob_digest)
+            if entry.expires_at > Instant::now()
+                && baseline
+                    .root
+                    .find_shard_by_id(*id)
+                    .is_some_and(|d| d.blob_digest == entry.blob_digest)
                 && let Some(digest) = entry.nar_lookup.get(normalized)
             {
                 found_digest = Some(digest.clone());
@@ -278,10 +291,16 @@ impl CacheIndex {
             return Ok(entry.baseline);
         }
 
-        let tag_str = tag.clone();
+        // 递归下载会并发查询许多路径。只允许一个请求刷新根索引及同一份磁盘备份。
+        let _refresh = self.refresh.lock().await;
+        if let Some(entry) = self.baseline_cache.read_sync(&cache_key, |_, v| v.clone())
+            && entry.expires_at > Instant::now()
+        {
+            return Ok(entry.baseline);
+        }
         let mut fetched_baseline = None;
 
-        match self.oci_client.indexes().get_sharded_root(&tag_str).await {
+        match self.oci_client.indexes().get_sharded_root(tag).await {
             Ok(Some((root_data, _manifest_digest))) => {
                 self.set_remote_status(true, None);
 
@@ -303,8 +322,7 @@ impl CacheIndex {
                 }
 
                 // 仅备份经过校验的全局索引
-                let file_name = "cache-index-v9.msgpack.zst";
-                let file_path = self.config.index_dir.join(file_name);
+                let file_path = self.config.backup_path();
                 if let Some(parent) = file_path.parent() {
                     let _ = fs::create_dir_all(parent).await;
                 }
@@ -329,18 +347,23 @@ impl CacheIndex {
                 return Err(ProxyIndexError::Unavailable);
             }
             Err(e) => {
-                error!(
-                    "[nixcache-proxy] Failed to fetch sharded baseline index: {}",
-                    e
-                );
-                self.set_remote_status(false, Some(format!("Failed to connect to remote: {}", e)));
+                // 仅在网络中断时使用离线备份。权限失败、格式冲突及校验错误必须停止。
+                self.set_remote_status(false, Some("GHCR index unavailable".into()));
+                if !matches!(
+                    e,
+                    OciError::Transport(
+                        TransportError::ConnectionFailed { .. } | TransportError::Timeout { .. }
+                    )
+                ) {
+                    return Err(ProxyIndexError::Unavailable);
+                }
             }
         }
 
         let result = if let Some(baseline) = fetched_baseline {
             Arc::new(baseline)
         } else {
-            let bytes = fs::read(self.config.index_dir.join("cache-index-v9.msgpack.zst"))
+            let bytes = fs::read(self.config.backup_path())
                 .await
                 .map_err(|_| ProxyIndexError::Unavailable)?;
             let decoded = IndexCodec::decode_zstd::<CacheIndexRoot>(
@@ -452,6 +475,8 @@ mod tests {
         CacheIndexRoot, IndexEntry, NarDigest, NarInfoMeta, ShardDataPayload, StoreHash,
         SystemArch, calculate_shard_id,
     };
+    use tokio::fs;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
     use super::{CacheIndex, CascadingProxyConfig, DEFAULT_ZSTD_COMPRESSION_LEVEL, IndexCodec};
 
@@ -542,11 +567,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn offline_backup_cannot_hide_permission_or_index_errors() {
+        let server = MockServer::start().await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config = CascadingProxyConfig {
+            repo: "test/repo".into(),
+            registry: server.address().to_string(),
+            index_dir: temp_dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let root = CacheIndexRoot::new(&config.repo, &config.registry);
+        let backup = IndexCodec::encode_zstd(&root, DEFAULT_ZSTD_COMPRESSION_LEVEL).unwrap();
+        fs::write(config.backup_path(), &backup).await.unwrap();
+        let index = CacheIndex::with_config(config, "").unwrap();
+        for status in [403, 404, 200] {
+            // 成功状态搭配损坏清单，验证解码失败时也不会读旧副本。
+            let _mock = Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(status).set_body_string("invalid manifest"))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            assert!(index.get_baseline_data().await.is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn test_proxy_index_backup_zstd_disk_roundtrip() {
         let temp_dir = tempfile::tempdir().unwrap();
         let config = CascadingProxyConfig {
             repo: "test/repo".to_string(),
-            registry: "127.0.0.1:9".to_string(), /* Unreachable port to force fallback to local backup */
+            // 使用不可达的回环端口触发离线备份读取。
+            registry: "127.0.0.1:9".to_string(),
             baseline_tag: "cache-index".to_string(),
             upstream_caches: vec![],
             baseline_ttl: Duration::from_secs(60),
@@ -556,11 +607,14 @@ mod tests {
         let mut root_data = CacheIndexRoot::new("test/repo", "127.0.0.1:9");
         root_data.public_key = "backup-pubkey:CCC=".to_string();
 
-        // Pre-create cache-index-v9.msgpack.zst in the index dir
-        let backup_file = temp_dir.path().join("cache-index-v9.msgpack.zst");
+        // 预先写入当前目标的压缩根索引，其他标签不能读取此备份。
+        let backup_file = config.backup_path();
+        let mut other = config.clone();
+        other.baseline_tag = "other".into();
+        assert_ne!(other.backup_path(), backup_file);
         let compressed = IndexCodec::encode_zstd(&root_data, DEFAULT_ZSTD_COMPRESSION_LEVEL)
             .expect("Compression should succeed");
-        tokio::fs::write(&backup_file, &compressed).await.unwrap();
+        fs::write(&backup_file, &compressed).await.unwrap();
 
         let index = CacheIndex::with_config(config, "").unwrap();
         let baseline = index.get_baseline_data().await.unwrap();

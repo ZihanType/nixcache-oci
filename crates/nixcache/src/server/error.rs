@@ -29,6 +29,9 @@ pub enum ProxyError {
     #[error(transparent)]
     Oci(#[from] OciError),
 
+    #[error("Failed to initialize upstream cache client: {0}")]
+    Upstream(#[from] reqwest::Error),
+
     #[error("TCP socket bind error: {0}")]
     Bind(#[from] io::Error),
 

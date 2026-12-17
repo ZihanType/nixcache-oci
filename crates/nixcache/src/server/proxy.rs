@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use axum::{
     Router,
     body::Body,
@@ -9,12 +11,15 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use nixcache_core::StoreHash;
 use nixcache_ghcr::{
     OciClient, OciError, ReqwestTransport,
     range::{range_headers, validate_partial},
 };
+use reqwest::{Client, Response as UpstreamResponse};
 use serde::Serialize;
 use serde_json::json;
+use tokio::time::sleep;
 use tracing::error;
 
 use crate::server::index::CacheIndex;
@@ -24,7 +29,7 @@ pub struct AppState {
     pub repo: String,
     pub index: CacheIndex,
     pub oci_client: OciClient<ReqwestTransport>,
-    pub http_client: reqwest::Client,
+    pub http_client: Client,
 }
 
 #[derive(Serialize)]
@@ -118,13 +123,33 @@ async fn handle_refresh(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
-async fn serve_narinfo(State(state): State<AppState>, Path(hash_ext): Path<String>) -> Response {
-    if !hash_ext.ends_with(".narinfo") {
-        return StatusCode::NOT_FOUND.into_response();
+// 与 GHCR 读取采用同一退避间隔，连接及临时网关错误最多重试两次。正文开始后不重放。
+async fn upstream(client: &Client, url: &str, headers: HeaderMap) -> Option<UpstreamResponse> {
+    let mut delays = [250, 500].into_iter();
+    loop {
+        let result = client.get(url).headers(headers.clone()).send().await;
+        let retry = match &result {
+            Ok(resp) => matches!(resp.status().as_u16(), 502..=504 | 522 | 524),
+            Err(error) => error.is_connect() || error.is_timeout() || error.is_request(),
+        };
+        if retry && let Some(delay) = delays.next() {
+            drop(result);
+            sleep(Duration::from_millis(delay)).await;
+        } else {
+            return result.ok();
+        }
     }
-    let store_hash = hash_ext.trim_end_matches(".narinfo");
+}
 
-    // 1. Look up in OCI index
+async fn serve_narinfo(State(state): State<AppState>, Path(hash_ext): Path<String>) -> Response {
+    let Some(store_hash) = hash_ext
+        .strip_suffix(".narinfo")
+        .filter(|s| StoreHash::parse(s).is_ok())
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    // 全局索引读取失败时不能把私有路径哈希转发给上游。
     let Ok(result) = state.index.lookup(store_hash).await else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
@@ -134,18 +159,20 @@ async fn serve_narinfo(State(state): State<AppState>, Path(hash_ext): Path<Strin
         return (StatusCode::OK, headers, entry.to_narinfo_string()).into_response();
     }
 
-    // 2. Fallback to upstream
+    // 仅在明确缺失时继续尝试后续上游。
     for cache_url in state.index.upstream_caches() {
         let upstream_url = format!("{}/{}.narinfo", cache_url, store_hash);
-        match state.http_client.get(&upstream_url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(body) = resp.text().await {
-                    let mut headers = HeaderMap::new();
-                    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/x-nix-narinfo"));
-                    return (StatusCode::OK, headers, body).into_response();
-                }
+        match upstream(&state.http_client, &upstream_url, HeaderMap::new()).await {
+            Some(resp) if resp.status() == StatusCode::OK => {
+                let Ok(body) = resp.text().await else {
+                    return StatusCode::BAD_GATEWAY.into_response();
+                };
+                let mut headers = HeaderMap::new();
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/x-nix-narinfo"));
+                return (StatusCode::OK, headers, body).into_response();
             }
-            _ => {}
+            Some(resp) if resp.status() == StatusCode::NOT_FOUND => continue,
+            _ => return StatusCode::BAD_GATEWAY.into_response(),
         }
     }
 
@@ -165,13 +192,20 @@ async fn serve_nar(
     Path(nar_name): Path<String>,
     request: HeaderMap,
 ) -> Response {
+    if !nar_name.contains(".nar")
+        || !nar_name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let content_type_str = if nar_name.ends_with(".xz") {
         "application/x-xz"
     } else {
         "application/x-nix-nar"
     };
 
-    // 1. Try our GHCR cache — stream directly
+    // 私有命中直接转发 GHCR 数据流。
     let Ok(result) = state.index.find_nar_digest(&nar_name).await else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
@@ -205,15 +239,12 @@ async fn serve_nar(
             Err(OciError::BlobDownloadFailed(StatusCode::RANGE_NOT_SATISFIABLE)) => {
                 return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
             }
-            Err(e) => {
-                error!(
-                    "[nixcache-proxy] Failed to stream blob {} from GHCR: {}",
-                    digest, e
-                );
-                state.index.set_remote_status(
-                    false,
-                    Some(format!("Failed to stream blob {}: {}", digest, e)),
-                );
+            Err(_) => {
+                // 底层错误可能带有临时签名地址，日志和状态只记录归档摘要。
+                error!("无法读取 GHCR 归档 {digest}");
+                state
+                    .index
+                    .set_remote_status(false, Some(format!("Failed to stream blob {digest}")));
             }
             Ok(resp) => {
                 state.index.set_remote_status(
@@ -228,17 +259,11 @@ async fn serve_nar(
         return StatusCode::BAD_GATEWAY.into_response();
     }
 
-    // 2. Fallback to upstream — stream directly
+    // 回退仅传递范围和条件，不携带客户端凭据。
     for cache_url in state.index.upstream_caches() {
         let upstream_url = format!("{}/nar/{}", cache_url, nar_name);
-        match state
-            .http_client
-            .get(&upstream_url)
-            .headers(range_headers(&request))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
+        match upstream(&state.http_client, &upstream_url, range_headers(&request)).await {
+            Some(resp) if matches!(resp.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) => {
                 let content_len = resp.content_length();
                 let mut headers = HeaderMap::new();
                 headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
@@ -260,7 +285,13 @@ async fn serve_nar(
                 let body = Body::from_stream(stream);
                 return (status, headers, body).into_response();
             }
-            _ => {}
+            Some(resp) if resp.status() == StatusCode::NOT_FOUND => continue,
+            Some(resp) if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE => {
+                let mut headers = HeaderMap::new();
+                copy_validators(resp.headers(), &mut headers);
+                return (resp.status(), headers).into_response();
+            }
+            _ => return StatusCode::BAD_GATEWAY.into_response(),
         }
     }
 
@@ -637,6 +668,76 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(invalid_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn upstream_failures_are_not_cache_misses() {
+        let server = MockServer::start().await;
+        let index = CacheIndex::with_config(
+            CascadingProxyConfig {
+                repo: "test/repo".into(),
+                upstream_caches: vec![server.uri()],
+                ..Default::default()
+            },
+            "",
+        )
+        .unwrap();
+        index
+            .update_sharded_baseline_in_memory(CacheIndexRoot::new("test/repo", "ghcr.io"), vec![])
+            .await;
+        let app = create_router(AppState {
+            repo: "test/repo".into(),
+            index,
+            oci_client: create_tokio_reqwest_client(
+                "ghcr.io",
+                "test/repo",
+                "",
+                false,
+                Default::default(),
+            )
+            .unwrap(),
+            http_client: Client::new(),
+        });
+        // 临时错误重试两次，权限错误立即停止，范围错误保留实际大小。
+        for (uri, status, attempts, expected) in [
+            (
+                "/33333333333333333333333333333333.narinfo",
+                503,
+                3,
+                StatusCode::BAD_GATEWAY,
+            ),
+            ("/nar/forbidden.nar.xz", 403, 1, StatusCode::BAD_GATEWAY),
+            (
+                "/nar/range.nar.xz",
+                416,
+                1,
+                StatusCode::RANGE_NOT_SATISFIABLE,
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(uri))
+                .respond_with(
+                    ResponseTemplate::new(status).insert_header("content-range", "bytes */5"),
+                )
+                .expect(attempts as u64)
+                .mount(&server)
+                .await;
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("range", "bytes=7-")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::RANGE_NOT_SATISFIABLE {
+                assert_eq!(response.headers()["content-range"], "bytes */5");
+            }
+        }
     }
 
     #[tokio::test]

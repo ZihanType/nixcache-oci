@@ -4,6 +4,7 @@ use std::future;
 use std::{net::SocketAddr, time::Duration};
 
 use nixcache_ghcr::create_tokio_reqwest_client;
+use reqwest::{Client, redirect::Policy};
 use tokio::net::TcpListener;
 use tracing::info;
 
@@ -107,7 +108,8 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
         repo,
         index: cache_index,
         oci_client: oci,
-        http_client: reqwest::Client::new(),
+        // 回退只能访问配置的上游，阻止它把查询继续转发到其他域名。
+        http_client: Client::builder().redirect(Policy::none()).build()?,
     };
 
     let app = create_router(state);
