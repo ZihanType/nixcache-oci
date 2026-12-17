@@ -4,10 +4,15 @@ on:
   workflow_call:
     inputs:
       manifest-artifact:
-        description: 本次发行的候选清单，手动检查时使用仓库清单
+        description: Linux 自动验证使用的候选清单
         type: string
         required: true
   workflow_dispatch:
+    inputs:
+      release-tag:
+        description: 在 Apple Silicon 上验证的发行标签，例如 v4.0.0
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -19,9 +24,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-26]
+        # 验证分支的发行工作流也由 workflow_dispatch 触发，按输入区分调用方式。
+        runner: ${{ fromJSON(inputs.release-tag != '' && '["macos-26"]' || '["ubuntu-latest","ubuntu-24.04-arm"]') }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release-tag && format('refs/tags/{0}', inputs.release-tag) || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: '26'
@@ -47,6 +56,13 @@ jobs:
         uses: ./actions/install
         with:
           force: 'true'
+      - name: 验证 Apple Silicon 架构及签名
+        if: runner.os == 'macOS'
+        env:
+          BIN_PATH: ${{ steps.tools.outputs.bin-path }}
+        run: |
+          test "$(uname -m)" = arm64
+          codesign --verify --strict --verbose=2 "$BIN_PATH/nixcache"
       - name: 执行当前平台的真实发行工具
         env:
           INSTALLED: ${{ steps.tools.outputs.installed }}
@@ -57,3 +73,18 @@ jobs:
           version=$(nixcache --version)
           [[ "$version" == "nixcache "* && "$version" != *"test-ghcr"* ]]
           nixcache --help >/dev/null
+      - name: 用 macOS 系统信任链匿名读取独立的 GHCR 测试路径
+        if: runner.os == 'macOS'
+        timeout-minutes: 3
+        env:
+          RELEASE_TAG: ${{ inputs.release-tag }}
+        run: |
+          test "$(nixcache --version)" = "nixcache ${RELEASE_TAG#v}"
+          # 只接受通过 HTTPS 读取后得到的索引缺失错误，证书和连接失败均不通过。
+          repo="$GITHUB_REPOSITORY_OWNER/nixcache-probe-$GITHUB_RUN_ID"
+          if output=$(nixcache list --repo "$repo" --all 2>&1); then
+            echo '::error::测试路径意外存在缓存索引。'
+            exit 1
+          fi
+          printf '%s\n' "$output"
+          grep -q 'missing global cache index$' <<<"$output"

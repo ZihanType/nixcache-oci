@@ -32,4 +32,4 @@
 
 对比 [CI](../.github/workflows/ci.yml) 和 [发行工作流](../.github/workflows/release-and-cache.yml) 的任务耗时，分开统计排队、编译和安装验证。优先复用同一源码、目标平台和编译选项对应的产物。
 
-正式工具与启用 `test-ghcr` 的测试工具必须隔离。即使调整编译平台，仍需在三个受支持的平台上验证候选清单的下载、校验和实际执行。记录优化前后的总耗时及 macOS Runner 用时。
+正式工具与启用 `test-ghcr` 的测试工具必须隔离。Apple Silicon 工具已在 Linux 交叉编译，[真机验证](releases.md#手动验证-macos-发行标签)按需触发。统计自动发行耗时和手动验证等待时间时分别记录。

@@ -40,28 +40,42 @@ jobs:
           name: release-binary-aarch64-linux
           path: dist/*
   build-darwin:
-    runs-on: macos-26
+    runs-on: ubuntu-latest
+    env:
+      # Apple Silicon 的最低系统版本，与 Rust 的默认目标一致。
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: aarch64-apple-darwin
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.16.0'
+      - run: pip install cargo-zigbuild==0.25.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
       - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: release-darwin-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: release-darwin-${{ runner.os }}-
-      - name: 构建 Darwin 工具
+          key: release-darwin-${{ runner.os }}-${{ hashFiles('scripts/darwin/**/*.tbd', '.github/workflows/release-and-cache.yml') }}-${{ hashFiles('Cargo.lock') }}
+      - name: 交叉编译并检查 Apple Silicon 发行工具
+        env:
+          CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: -Lframework=${{ github.workspace }}/scripts/darwin
         run: |
-          cargo build --locked --release --bin nixcache
-          target/release/nixcache --version
+          cargo zigbuild --locked --release --target aarch64-apple-darwin --bin nixcache
           mkdir -p dist
-          cp target/release/nixcache dist/nixcache-aarch64-darwin
+          cp target/aarch64-apple-darwin/release/nixcache dist/nixcache-aarch64-darwin
+          node scripts/verify-darwin.mjs dist/nixcache-aarch64-darwin
       - uses: actions/upload-artifact@v7
         with:
           name: release-binary-aarch64-darwin
-          path: dist/*
+          path: dist/nixcache-aarch64-darwin
+          if-no-files-found: error
   retention-ghcr:
     needs: quality
     name: 验证 GHCR 的上传续期和 NAR 安全回收
@@ -118,7 +132,9 @@ jobs:
           name: nixcache-worker-package
           path: all-binaries
       - name: 校验全部产物并生成待发布清单
-        run: node scripts/release-manifest.mjs all-binaries
+        run: |
+          node scripts/verify-darwin.mjs all-binaries/nixcache-aarch64-darwin
+          node scripts/release-manifest.mjs all-binaries
       - name: 保存本次待验证的清单
         uses: actions/upload-artifact@v7
         with:
@@ -138,7 +154,7 @@ jobs:
           fi
           gh release create "$tag" \
             all-binaries/nixcache-{x86_64-linux,aarch64-linux,aarch64-darwin} \
-            all-binaries/nixcache-worker.tar.gz --target "$GITHUB_SHA" --prerelease --title "工具产物 $GITHUB_SHA" --notes '经过质量门禁、跨平台构建和本地 Worker 运行时验证。'
+            all-binaries/nixcache-worker.tar.gz --target "$GITHUB_SHA" --prerelease --title "工具产物 $GITHUB_SHA" --notes '已通过质量门禁和 Worker 本地运行时验证。Apple Silicon 工具在 Linux 交叉编译并通过静态检查，macOS 真机验证需手动触发。'
 
   verify-installer:
     needs: publish

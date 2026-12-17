@@ -19,15 +19,39 @@ v4.0.0 提供三个平台的 `nixcache` 和一个通用 Worker 核心。切换�
 
 1. 在维护分支完成格式化、Clippy、依赖更新和功能修复；功能修复与回归测试一同提交。
 2. Rust 检查可以本机执行；CI 验证 native、Wasm、Loom、Nix、VM、安装器和 OCI 集成。
-3. 推送 main 后，发行工作流再次通过质量门禁，并构建 Linux x86_64、Linux ARM64、Darwin ARM64 工具。macOS 固定使用 `macos-26`，等待可用 Runner。
-4. 发布不可覆盖的 `bin-<源码提交>` 预发行产物。三个平台分别读取本次候选清单，在禁用 Nix 的环境中下载、校验并运行工具，全部成功后才由机器人提交同一份清单。发行流程复用质量门禁生成的 Linux x86_64 工具和 Worker 核心，不向生产 GHCR 缓存写入数据。
-5. 确认清单所属源码及发行运行成功后，在清单提交上创建稳定发行标签和 GitHub Release。这样标签内的工具、核心和校验信息是完整可消费的版本。
+3. 推送 main 后，[发行工作流](../.github/workflows/release-and-cache.yml) 再次通过质量门禁，在 Linux 上生成全部产物。Linux x86_64 工具和 Worker 核心复用质量门禁的产物。Apple Silicon 工具必须通过静态检查，构建失败或产物缺失时停止发布。
+4. 发布不可覆盖的 `bin-<源码提交>` 预发行产物。Linux x86_64 和 ARM64 分别读取候选清单，在禁用 Nix 的环境中下载、校验并运行工具。两者都成功后，机器人才提交同一份清单。发行验证只使用独立的 GHCR 测试包。
+5. 确认清单所属源码及发行运行成功后，在清单提交上创建稳定标签和 GitHub Release。发行说明中单独注明 macOS 真机验证状态。
 
 首次提供单文件工具时，先生成包含 `nixcache` 和 `nixcache-worker` 的清单，再让消费者切换到对应稳定标签。生产发行只使用正式二进制。带 `test-ghcr` 的测试工具和账本测试程序放在独立测试产物中。
 
+## 在 Linux 构建 Apple Silicon 工具
+
+发行工作流使用 Rust 的 `aarch64-apple-darwin` 目标、Zig 0.16.0 和 `cargo-zigbuild` 0.25.0，最低系统版本为 macOS 11。无需完整 Apple SDK。[框架声明](../scripts/darwin)只列出工具引用的系统符号及加载路径，运行时由系统的 Security 和 CoreFoundation 框架校验证书。依赖升级后若链接失败，核对实际新增的接口及最低系统版本，再更新声明。保持未解析符号导致链接失败的默认行为。
+
+已安装上述工具时，可在仓库根目录用 fish 复现构建和检查。
+
+```fish
+env MACOSX_DEPLOYMENT_TARGET=11.0 CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-Lframework=$PWD/scripts/darwin" cargo zigbuild --locked --release --target aarch64-apple-darwin --bin nixcache
+set target_dir (cargo metadata --locked --no-deps --format-version 1 | jq -r .target_directory)
+node scripts/verify-darwin.mjs "$target_dir/aarch64-apple-darwin/release/nixcache"
+```
+
+构建后和生成发行清单前都会检查 Mach-O 可执行格式、ARM64 架构、系统库依赖和临时签名的代码页摘要。临时签名用于本机执行，不提供开发者身份认证或 Apple 公证。
+
+## 手动验证 macOS 发行标签
+
+在 Actions 中选择[验证发行二进制直接安装](../.github/workflows/test-installer.yml)，从 main 手动运行并填入完整发行标签。也可在命令行运行。
+
+```fish
+gh workflow run test-installer.yml --ref main -f release-tag=v4.0.0
+```
+
+`macos-26` Runner 检出该标签，按清单下载工具并核对 SHA-256，执行 `codesign --verify --strict`、`nixcache --version` 和 `nixcache --help`。随后通过 `nixcache list` 匿名读取按运行编号生成的 GHCR 路径。只有收到预期的索引缺失错误才算通过，TLS 或网络错误都会失败。整个任务无需编译工具、访问生产缓存或授予写入权限。此检查独立于自动发行，原因见[架构决策](adr/0013-cross-compile-darwin-on-linux.md)。
+
 ## 依赖更新
 
-工作区依赖由根 `Cargo.toml` 统一关闭默认功能并声明版本，各成员显式启用所需功能。运行 `python3 test/test-workspace-deps.py` 检查清单。更新工具链时同步调整 `default.nix` 和所有工作流的 Rust 版本，运行 `bash test/test-nix-lock.sh` 核对两边的补丁版本。Linux 的两个构建工作流也应使用同一版 `cargo-zigbuild`。
+工作区依赖由根 `Cargo.toml` 统一关闭默认功能并声明版本，各成员显式启用所需功能。运行 `python3 test/test-workspace-deps.py` 检查清单。更新工具链时同步调整 `default.nix` 和所有工作流的 Rust 版本，运行 `bash test/test-nix-lock.sh` 核对两边的补丁版本。三个发行目标应使用同一版 `cargo-zigbuild`。
 
 Dependabot 检查 Cargo 和 GitHub Actions 更新。维护者按[更新 Nix 依赖](../README.md#更新-nix-依赖)手动更新并审阅根项目和独立示例的 `flake.lock`。Wasm 测试运行器版本从 Cargo.lock 读取，避免绑定生成器和测试 CLI 版本不一致。Worker SDK 升级时同时核对 worker-build、Wrangler 及真实本地运行时验证。
 

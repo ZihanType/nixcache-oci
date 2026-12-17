@@ -14,7 +14,7 @@
 | 传统 Nix | `nix-build -A nixcache` | `./result/bin/nixcache --help` |
 | Rust 1.100.0 | `cargo build --locked --release -p nixcache` | `cargo run --locked --release -p nixcache -- --help` |
 
-两种 Nix 入口均读取根 `flake.lock`。NixOS 模块保留 `services.nixcache-proxy` 配置名，启动命令改为 `nixcache proxy`。`nixcache-bin` 使用发行清单中的预编译工具。若开发分支尚无对应清单，则从源码构建。旧包名和旧命令不再提供。
+两种 Nix 入口均读取根 `flake.lock`。NixOS 模块保留 `services.nixcache-proxy` 配置名，启动命令改为 `nixcache proxy`。`nixcache-bin` 使用发行清单中的预编译工具。若开发分支尚无对应清单，则从源码构建。Apple Silicon 预编译工具在 Linux 上交叉编译，通过静态检查后发布，支持按发行标签[手动真机验证](docs/releases.md#手动验证-macos-发行标签)。旧包名和旧命令不再提供。
 
 ## 从一次构建开始
 
