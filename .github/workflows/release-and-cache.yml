@@ -63,6 +63,7 @@ jobs:
           name: release-binary-aarch64-darwin
           path: dist/*
   retention-ghcr:
+    needs: quality
     name: 验证 GHCR 的上传续期和 NAR 安全回收
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -76,20 +77,6 @@ jobs:
         with:
           node-version: '26'
       - uses: cachix/install-nix-action@v32
-      - name: 等待本次源码的测试工具产物
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for attempt in {1..120}; do
-            available=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq 'any(.artifacts[]; .name == "binary-x86_64-unknown-linux-musl") and any(.artifacts[]; .name == "ghcr-e2e-tools")')
-            if [[ "$available" == true ]]; then
-              exit 0
-            fi
-            echo "等待本次工具产物（$attempt/120）"
-            sleep 10
-          done
-          echo '::error::本次源码工具产物等待超时。'
-          exit 1
       - uses: actions/download-artifact@v8
         with:
           name: binary-x86_64-unknown-linux-musl
@@ -132,6 +119,14 @@ jobs:
           path: all-binaries
       - name: 校验全部产物并生成待发布清单
         run: node scripts/release-manifest.mjs all-binaries
+      - name: 保存本次待验证的清单
+        uses: actions/upload-artifact@v7
+        with:
+          name: candidate-manifest
+          path: nix/binaries.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
       - name: 创建不可覆盖的源码产物版本
         env:
           GH_TOKEN: ${{ github.token }}
@@ -144,6 +139,25 @@ jobs:
           gh release create "$tag" \
             all-binaries/nixcache-{x86_64-linux,aarch64-linux,aarch64-darwin} \
             all-binaries/nixcache-worker.tar.gz --target "$GITHUB_SHA" --prerelease --title "工具产物 $GITHUB_SHA" --notes '经过质量门禁、跨平台构建和本地 Worker 运行时验证。'
+
+  verify-installer:
+    needs: publish
+    uses: ./.github/workflows/test-installer.yml
+    with:
+      manifest-artifact: candidate-manifest
+
+  commit-manifest:
+    needs: verify-installer
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: candidate-manifest
+          path: nix
       - name: 提交产物清单
         run: |
           git config user.name 'github-actions[bot]'

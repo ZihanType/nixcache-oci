@@ -58,12 +58,12 @@ jobs:
           checker=$(nix-build nix/nixpkgs.nix -A shellcheck --no-out-link)
           "$checker/bin/shellcheck" test/*.sh actions/*.sh actions/*/*.sh
 
-      - run: node --test test/proxy-session.test.mjs test/report.test.mjs test/ghcr-config.test.mjs
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+      - run: node --test test/*.test.mjs
       - name: Run ActionLint
         uses: raven-actions/actionlint@v2
-
-  installer-download:
-    uses: ./.github/workflows/test-installer.yml
 
   worker-package:
     needs: [static-and-lint, wasm-quality-and-tests]
@@ -287,7 +287,6 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       - static-and-lint
-      - installer-download
       - cargo-unit-tests
       - wasm-quality-and-tests
       - worker-package

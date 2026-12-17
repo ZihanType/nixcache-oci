@@ -2,6 +2,11 @@ name: 验证发行二进制直接安装
 
 on:
   workflow_call:
+    inputs:
+      manifest-artifact:
+        description: 本次发行的候选清单，手动检查时使用仓库清单
+        type: string
+        required: true
   workflow_dispatch:
 
 permissions:
@@ -32,21 +37,23 @@ jobs:
           SCRIPT
           chmod +x "$RUNNER_TEMP/no-build/nix"
           echo "$RUNNER_TEMP/no-build" >> "$GITHUB_PATH"
-      - id: assets
-        run: node -e "console.log('ready=' + Boolean(require('./nix/binaries.json').nixcache))" >> "$GITHUB_OUTPUT"
+      - if: inputs.manifest-artifact != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.manifest-artifact }}
+          path: nix
       - name: 下载并校验真实发行工具
-        if: steps.assets.outputs.ready == 'true'
         id: tools
         uses: ./actions/install
         with:
           force: 'true'
       - name: 执行当前平台的真实发行工具
-        if: steps.assets.outputs.ready == 'true'
         env:
           INSTALLED: ${{ steps.tools.outputs.installed }}
           BIN_PATH: ${{ steps.tools.outputs.bin-path }}
         run: |
           test "$INSTALLED" = true
           test "$(command -v nixcache)" = "$BIN_PATH/nixcache"
-          nixcache --version
+          version=$(nixcache --version)
+          [[ "$version" == "nixcache "* && "$version" != *"test-ghcr"* ]]
           nixcache --help >/dev/null
