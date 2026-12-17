@@ -1,5 +1,5 @@
-// 仅由本机 Wrangler 加载。通过打包后的入口检查配置，不访问真实缓存。
-import worker from '../crates/nixcache-worker/build/worker/shim.mjs';
+// worker-build 导出 WorkerEntrypoint 类，每组测试配置使用独立实例。
+import CacheWorker from '../crates/nixcache-worker/build/worker/shim.mjs';
 
 export default {
   async fetch(request, _env, ctx) {
@@ -10,11 +10,12 @@ export default {
       [{ NIXCACHE_REGISTRY_KIND: 'ghcr' }, 'NIXCACHE_REGISTRY_KIND'],
       [{ NIXCACHE_REPO: 'team/repo/nix-cache' }, 'owner/repo'],
     ]) {
-      const response = await worker.fetch(request.clone(), { ...repo, ...config }, ctx);
+      const worker = new CacheWorker(ctx, { ...repo, ...config });
+      const response = await worker.fetch(request.clone());
       if (response.status !== 500 || !(await response.text()).includes(expected)) {
         throw new Error(`Worker 未正确拒绝配置 ${JSON.stringify(config)}`);
       }
     }
-    return worker.fetch(request, repo, ctx);
+    return new CacheWorker(ctx, repo).fetch(request);
   },
 };
