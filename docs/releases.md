@@ -27,7 +27,7 @@ v4.0.0 提供三个平台的 `nixcache` 和一个通用 Worker 核心。切换�
 
 ## 在 Linux 构建 Apple Silicon 工具
 
-发行工作流使用 Rust 的 `aarch64-apple-darwin` 目标、Zig 0.16.0 和 `cargo-zigbuild` 0.25.0，最低系统版本为 macOS 11。无需完整 Apple SDK。[框架声明](../scripts/darwin)只列出工具引用的系统符号及加载路径，运行时由系统的 Security 和 CoreFoundation 框架校验证书。依赖升级后若链接失败，核对实际新增的接口及最低系统版本，再更新声明。保持未解析符号导致链接失败的默认行为。
+发行工作流使用 Rust 的 `aarch64-apple-darwin` 目标、Zig 0.17.1 和 `cargo-zigbuild` 0.25.0，最低系统版本为 macOS 11。无需完整 Apple SDK。[框架声明](../scripts/darwin)只列出工具引用的系统符号及加载路径，运行时由系统的 Security 和 CoreFoundation 框架校验证书。依赖升级后若链接失败，核对实际新增的接口及最低系统版本，再更新声明。保持未解析符号导致链接失败的默认行为。
 
 已安装上述工具时，可在仓库根目录用 fish 复现构建和检查。
 
@@ -51,7 +51,7 @@ gh workflow run test-installer.yml --ref main -f release-tag=v4.0.0
 
 ## 依赖更新
 
-工作区依赖由根 `Cargo.toml` 统一关闭默认功能并声明版本，各成员显式启用所需功能。运行 `python3 test/test-workspace-deps.py` 检查清单。更新工具链时同步调整 `default.nix` 和所有工作流的 Rust 版本，运行 `bash test/test-nix-lock.sh` 核对两边的补丁版本。三个发行目标应使用同一版 `cargo-zigbuild`。
+工作区依赖由根 `Cargo.toml` 统一关闭默认功能并声明版本，各成员显式启用所需功能。运行 `python3 test/test-workspace-deps.py` 检查清单。更新工具链时同步调整 `default.nix` 和所有工作流的 Rust 版本，运行 `bash test/test-nix-lock.sh` 核对两边的补丁版本。三个发行目标通过[同一安装脚本](../scripts/install-zigbuild.sh)固定 Zig 和 `cargo-zigbuild` 的版本。后者优先使用 Python 包 `ziglang` 提供的编译器，升级时在脚本中一起核对两者。
 
 Dependabot 检查 Cargo 和 GitHub Actions 更新。维护者按[更新 Nix 依赖](../README.md#更新-nix-依赖)手动更新并审阅根项目和独立示例的 `flake.lock`。Wasm 测试运行器版本从 Cargo.lock 读取，避免绑定生成器和测试 CLI 版本不一致。Worker SDK 升级时同时核对 worker-build、Wrangler 及真实本地运行时验证。
 

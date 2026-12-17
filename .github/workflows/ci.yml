@@ -56,7 +56,7 @@ jobs:
       - name: 运行 ShellCheck
         run: |
           checker=$(nix-build nix/nixpkgs.nix -A shellcheck --no-out-link)
-          "$checker/bin/shellcheck" test/*.sh actions/*.sh actions/*/*.sh
+          "$checker/bin/shellcheck" test/*.sh actions/*.sh actions/*/*.sh scripts/*.sh
 
       - uses: actions/setup-node@v7
         with:
@@ -178,11 +178,8 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl
 
-      - name: Install Zig
-        uses: mlugg/setup-zig@v2
-
-      - name: Install cargo-zigbuild
-        run: pip install cargo-zigbuild==0.25.0
+      - name: 安装 Zig 和 cargo-zigbuild
+        run: bash scripts/install-zigbuild.sh
 
       - name: Build Binaries
         run: |
