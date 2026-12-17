@@ -28,6 +28,9 @@ let
     preBuild = ''
       export HOME=$(mktemp -d)
     '';
+    # nixpkgs 关闭 Cargo 的 strip，由 stdenv 在打包时剥离原生工具的符号。
+    stripAllList = [ "bin" ];
+    stripAllFlags = [ "--strip-all" ];
     # TLS 与压缩依赖使用 Nix 声明的系统库，满足构建脚本的 pkg-config 查询。
     nativeBuildInputs = [ pkgs.pkg-config ];
     buildInputs = [ pkgs.aws-lc pkgs.zstd ];

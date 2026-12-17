@@ -1,3 +1,17 @@
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+// wasm-opt 会重建部分自定义段，必须检查 wasm-bindgen 读取的原始文件。
+const metadata = execFileSync('cargo', ['metadata', '--locked', '--no-deps', '--format-version=1'], { encoding: 'utf8' });
+const wasm = join(JSON.parse(metadata).target_directory, 'wasm32-unknown-unknown', 'release', 'nixcache_worker.wasm');
+const module = new WebAssembly.Module(readFileSync(wasm));
+for (const section of ['target_features', 'name']) {
+  if (!WebAssembly.Module.customSections(module, section).length) {
+    throw new Error(`Worker 缺少 ${section} 段，请检查 nixcache-worker 的 release 符号剥离设置`);
+  }
+}
+
 // 仅检查 Runner 本地核心入口，不访问线上 Worker 或注册表。
 for (let attempt = 0; attempt < 40; attempt++) {
   try {

@@ -79,6 +79,12 @@ KV 读取和写入默认关闭，可分别用 `NIXCACHE_KV_READ=true`、`NIXCACH
 
 Dependabot 检查 Cargo 和 GitHub Actions 更新。维护者按[更新 Nix 依赖](../README.md#更新-nix-依赖)手动更新并审阅根项目和独立示例的 `flake.lock`。Wasm 测试运行器版本从 Cargo.lock 读取，避免绑定生成器和测试 CLI 版本不一致。Worker SDK 升级时同时核对 worker-build、Wrangler 及真实本地运行时验证。
 
+## Release 构建
+
+根清单启用完整 LTO、单个编译单元和 `panic = "abort"`，以更长的链接时间换取较小的产物。原生工具发生 panic 时进程直接退出。Cargo 通过 `strip = "symbols"` 剥离原生工具的符号。nixpkgs 会关闭 Cargo 的符号剥离，因此 `default.nix` 在打包阶段通过 `stripAllList` 对两个工具执行同样的操作。
+
+Worker 在交给 `wasm-bindgen` 前需要保留 `target_features` 段，因此只对 `nixcache-worker` 设置 `strip = "none"`。比较 Worker 体积时使用 `worker-build --release` 生成的 Wasm 文件和最终压缩包。
+
 ## NAR 清单的大小校验
 
 受控 NAR 清单中的归档描述符按 `OciReadLimits.max_streamed_blob_bytes` 校验，默认上限为 16 GiB；读取清单不会读取或分配归档内容。配置、索引、分片及上传时间账本仍使用 64 MiB 的缓冲上限。这样超过 64 MiB 的 NAR 可以正常复用、发现和回收，同时仍拒绝超过流式预算的描述符。
