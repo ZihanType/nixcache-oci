@@ -1,15 +1,14 @@
 use nixcache_oci::{
-    CacheLayerMediaType, CacheLayerMediaTypeV7, DockerHubDriver, GenericOciDriver, IndexEntry,
-    MockRouterTransport, NarInfoMeta, OciClient, OciDescriptor, OciImageIndex, OciPlatform,
-    OciReadLimits, ShardDataPayload, ShardDescriptor, ShardedArchCacheIndexData,
-    ShardedArchIndexManifestParams, StoreHash, SystemArch, build_image_index,
-    build_sharded_arch_index_manifest,
+    CacheLayerMediaType, CacheLayerMediaTypeV7, IndexEntry, MockRouterTransport, NarInfoMeta,
+    OciClient, OciDescriptor, OciImageIndex, OciPlatform, OciReadLimits, ShardDataPayload,
+    ShardDescriptor, ShardedArchCacheIndexData, ShardedArchIndexManifestParams, StoreHash,
+    SystemArch, build_image_index, build_sharded_arch_index_manifest,
 };
 
 #[tokio::test]
 async fn sharded_root_and_shard_data_round_trip() {
     let client = OciClient::with_transport(
-        "example.com",
+        "ghcr.io",
         "test/repo",
         "",
         true,
@@ -60,8 +59,7 @@ async fn sharded_root_and_shard_data_round_trip() {
     assert_eq!(fetched_shard.shard_id, shard_id);
     assert_eq!(fetched_shard.entries.len(), 1);
 
-    let mut root =
-        ShardedArchCacheIndexData::new(SystemArch::X86_64Linux, "test/repo", "example.com");
+    let mut root = ShardedArchCacheIndexData::new(SystemArch::X86_64Linux, "test/repo", "ghcr.io");
     root.shards[shard_id as usize].blob_digest = shard_digest.clone();
     root.shards[shard_id as usize].compressed_size = compressed_size;
     root.shards[shard_id as usize].uncompressed_size = uncompressed_size;
@@ -89,7 +87,7 @@ async fn sharded_root_and_shard_data_round_trip() {
 #[tokio::test]
 async fn image_index_routes_to_the_requested_architecture() {
     let client = OciClient::with_transport(
-        "example.com",
+        "ghcr.io",
         "test/repo",
         "",
         true,
@@ -97,10 +95,8 @@ async fn image_index_routes_to_the_requested_architecture() {
         Default::default(),
     )
     .unwrap();
-    let root_x86 =
-        ShardedArchCacheIndexData::new(SystemArch::X86_64Linux, "test/repo", "example.com");
-    let root_arm =
-        ShardedArchCacheIndexData::new(SystemArch::Aarch64Linux, "test/repo", "example.com");
+    let root_x86 = ShardedArchCacheIndexData::new(SystemArch::X86_64Linux, "test/repo", "ghcr.io");
+    let root_arm = ShardedArchCacheIndexData::new(SystemArch::Aarch64Linux, "test/repo", "ghcr.io");
     let digest_x86 = client
         .indexes()
         .push_sharded_root("sub-manifest-x86", &root_x86)
@@ -178,22 +174,21 @@ async fn image_index_routes_to_the_requested_architecture() {
 }
 
 #[tokio::test]
-async fn sharded_root_cas_update_is_exposed_by_index_client() {
-    let client = OciClient::new(
-        "example.com",
+async fn sharded_root_single_writer_update_is_exposed_by_index_client() {
+    let client = OciClient::with_transport(
+        "ghcr.io",
         "test/repo",
         "",
         true,
-        DockerHubDriver,
         MockRouterTransport::default(),
         Default::default(),
     )
     .unwrap();
     client
         .indexes()
-        .update_sharded_cas("cache-index", &SystemArch::X86_64Linux, 3, |existing| {
+        .update_sharded_single_writer("cache-index", &SystemArch::X86_64Linux, |existing| {
             let mut root = existing.unwrap_or_else(|| {
-                ShardedArchCacheIndexData::new(SystemArch::X86_64Linux, "test/repo", "example.com")
+                ShardedArchCacheIndexData::new(SystemArch::X86_64Linux, "test/repo", "ghcr.io")
             });
             root.shards[42] = ShardDescriptor::new(
                 42,
@@ -230,7 +225,6 @@ fn index_data_types_remain_public() {
         CacheLayerMediaType::parse(CacheLayerMediaTypeV7::ROOT_INDEX_V7_ZSTD),
         None
     );
-    let _ = GenericOciDriver;
 }
 
 #[test]

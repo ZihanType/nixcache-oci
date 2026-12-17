@@ -345,7 +345,7 @@ pub(crate) async fn read_all<T: OciTransport + Clone>(
         } = submission;
         systems.push(r.system.to_string());
         let baseline = snapshot.arches.get(&r.system);
-        if oci.driver().canonicalize_repository(&r.repo) != oci.repo()
+        if !r.repo.eq_ignore_ascii_case(oci.repo())
             || baseline.is_some_and(|a| {
                 !a.root.public_key.is_empty() && Some(&a.root.public_key) != key.as_ref()
             })

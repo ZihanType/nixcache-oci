@@ -1,15 +1,11 @@
 use std::collections::HashMap;
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, StatusCode};
 use nixcache_core::{
     IndexEntry, NarDigest, NarInfoMeta, ShardDataPayload, ShardDescriptor,
     ShardedArchCacheIndexData, StoreHash, SystemArch,
 };
-use nixcache_oci::{
-    BlobDeletionTarget, CacheLayerMediaType, DeletionBatchResult, GenericOciDriver, IndexCodec,
-    MockResponse, MockRouterTransport, OciClient, OciError,
-};
+use nixcache_oci::{CacheLayerMediaType, IndexCodec, MockRouterTransport, OciClient};
 use sha2::{Digest, Sha256};
 
 fn digest(body: &str) -> String {
@@ -42,171 +38,7 @@ fn store_manifest(transport: &MockRouterTransport, reference: &str, body: &str) 
 }
 
 #[tokio::test]
-async fn test_generic_oci_two_stage_tag_deletion() {
-    let transport = MockRouterTransport::default();
-    let manifest_body =
-        r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json"}"#;
-    let manifest_digest = digest(manifest_body);
-    let mut get_headers = HeaderMap::new();
-    get_headers.insert(
-        "Docker-Content-Digest",
-        HeaderValue::from_str(&manifest_digest).unwrap(),
-    );
-
-    // Stage 1: GET manifest for tag
-    transport.add_route(
-        "GET",
-        "/manifests/run-100",
-        MockResponse {
-            status: StatusCode::OK,
-            headers: get_headers,
-            body: Bytes::from_static(manifest_body.as_bytes()),
-        },
-    );
-
-    // Stage 2: DELETE manifest by digest
-    transport.add_route(
-        "DELETE",
-        &format!("/manifests/{manifest_digest}"),
-        MockResponse {
-            status: StatusCode::ACCEPTED,
-            headers: HeaderMap::new(),
-            body: Bytes::new(),
-        },
-    );
-
-    let client = OciClient::new(
-        "registry.local:5000",
-        "myorg/nix-cache",
-        "token",
-        true,
-        GenericOciDriver,
-        transport,
-        Default::default(),
-    )
-    .unwrap();
-
-    let del_res = client.deletion().delete_tag("run-100").await;
-    assert!(del_res.is_ok());
-}
-
-#[tokio::test]
-async fn test_generic_oci_manifest_delete_405_rejected() {
-    let transport = MockRouterTransport::default();
-    transport.add_route(
-        "DELETE",
-        "/manifests/sha256:failmanifest",
-        MockResponse {
-            status: StatusCode::METHOD_NOT_ALLOWED,
-            headers: HeaderMap::new(),
-            body: Bytes::new(),
-        },
-    );
-
-    let client = OciClient::new(
-        "registry.local:5000",
-        "myorg/nix-cache",
-        "token",
-        true,
-        GenericOciDriver,
-        transport,
-        Default::default(),
-    )
-    .unwrap();
-
-    let err = client
-        .deletion()
-        .delete_manifest("sha256:failmanifest")
-        .await
-        .unwrap_err();
-    assert!(matches!(err, OciError::OperationNotSupported { .. }));
-}
-
-#[tokio::test]
-async fn test_generic_oci_batch_delete_blobs_strict_vs_lenient() {
-    let transport = MockRouterTransport::default();
-    transport.add_route(
-        "DELETE",
-        "/blobs/sha256:0000000000000000000000000000000000000000000000000000000000000001",
-        MockResponse {
-            status: StatusCode::ACCEPTED,
-            headers: HeaderMap::new(),
-            body: Bytes::new(),
-        },
-    );
-    transport.add_route(
-        "DELETE",
-        "/blobs/sha256:0000000000000000000000000000000000000000000000000000000000000002",
-        MockResponse {
-            status: StatusCode::NOT_FOUND,
-            headers: HeaderMap::new(),
-            body: Bytes::new(),
-        },
-    );
-    transport.add_route(
-        "DELETE",
-        "/blobs/sha256:0000000000000000000000000000000000000000000000000000000000000003",
-        MockResponse {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            headers: HeaderMap::new(),
-            body: Bytes::new(),
-        },
-    );
-
-    let client = OciClient::new(
-        "registry.local:5000",
-        "myorg/nix-cache",
-        "token",
-        true,
-        GenericOciDriver,
-        transport,
-        Default::default(),
-    )
-    .unwrap();
-
-    let targets = vec![
-        BlobDeletionTarget {
-            digest: NarDigest::new_sha256(
-                "0000000000000000000000000000000000000000000000000000000000000001",
-            )
-            .unwrap(),
-            size: 11,
-        },
-        BlobDeletionTarget {
-            digest: NarDigest::new_sha256(
-                "0000000000000000000000000000000000000000000000000000000000000002",
-            )
-            .unwrap(),
-            size: 22,
-        },
-        BlobDeletionTarget {
-            digest: NarDigest::new_sha256(
-                "0000000000000000000000000000000000000000000000000000000000000003",
-            )
-            .unwrap(),
-            size: 33,
-        },
-    ];
-
-    let result = client
-        .deletion()
-        .batch_delete_blobs(&targets, 4)
-        .await
-        .unwrap();
-    let DeletionBatchResult::Partial(summary) = result else {
-        panic!("a failed target must produce a partial result");
-    };
-    assert_eq!(summary.requested_count, 3);
-    assert_eq!(summary.deleted_count, 1); // b1 (202)
-    assert_eq!(summary.already_absent_count, 1); // b2 (404 idempotent)
-    assert_eq!(summary.failed_count, 1); // b3 (500)
-    assert_eq!(summary.deleted_bytes, 11);
-    assert_eq!(summary.failures.len(), 1);
-    assert!(!summary.is_complete());
-}
-
-#[tokio::test]
-async fn test_generic_oci_deletes_complete_tag_reachable_graph() {
+async fn ghcr_previews_complete_tag_reachable_graph() {
     let transport = MockRouterTransport::default();
     let manifest_one = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111","size":2},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222","size":10}]}"#;
     let manifest_two = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:3333333333333333333333333333333333333333333333333333333333333333","size":2},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"sha256:4444444444444444444444444444444444444444444444444444444444444444","size":10}]}"#;
@@ -237,29 +69,24 @@ async fn test_generic_oci_deletes_complete_tag_reachable_graph() {
             .upsert_sync(blob.to_string(), Bytes::from_static(b"blob"));
     }
 
-    let client = OciClient::new(
-        "registry.local:5000",
+    let client = OciClient::with_transport(
+        "ghcr.io",
         "myorg/repo",
         "",
         true,
-        GenericOciDriver,
         transport,
         Default::default(),
     )
     .unwrap();
-    let summary = client.deletion().delete_entire_package().await.unwrap();
+    let summary = client.deletion().preview_package().await.unwrap();
+    assert!(client.transport().delete_requests.is_empty());
     assert_eq!(summary.tags_discovered, 2);
     assert_eq!(summary.manifests_discovered, 3);
     assert_eq!(summary.blobs_discovered, 4);
-    assert_eq!(summary.manifests_deleted, 3);
-    assert_eq!(summary.blobs_deleted, 4);
-    assert_eq!(summary.manifests_already_absent, 0);
-    assert_eq!(summary.blobs_already_absent, 0);
-    assert!(summary.complete);
 }
 
 #[tokio::test]
-async fn test_generic_oci_deletes_root_shard_and_nar_blobs() {
+async fn ghcr_previews_root_shard_and_nar_blobs() {
     let transport = MockRouterTransport::default();
     let nar_digest =
         NarDigest::new_sha256("0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0")
@@ -286,11 +113,7 @@ async fn test_generic_oci_deletes_root_shard_and_nar_blobs() {
     let shard_bytes = IndexCodec::encode_zstd(&shard_payload, 3).unwrap();
     let shard_digest = digest_bytes(&shard_bytes);
 
-    let mut root = ShardedArchCacheIndexData::new(
-        SystemArch::X86_64Linux,
-        "myorg/repo",
-        "registry.local:5000",
-    );
+    let mut root = ShardedArchCacheIndexData::new(SystemArch::X86_64Linux, "myorg/repo", "ghcr.io");
     root.shards[shard_id as usize] = ShardDescriptor::new(
         shard_id,
         &shard_digest,
@@ -323,29 +146,24 @@ async fn test_generic_oci_deletes_root_shard_and_nar_blobs() {
         let _ = transport.stored_blobs.upsert_sync(digest, bytes);
     }
 
-    let client = OciClient::new(
-        "registry.local:5000",
+    let client = OciClient::with_transport(
+        "ghcr.io",
         "myorg/repo",
         "",
         true,
-        GenericOciDriver,
         transport,
         Default::default(),
     )
     .unwrap();
-    let summary = client.deletion().delete_entire_package().await.unwrap();
+    let summary = client.deletion().preview_package().await.unwrap();
+    assert!(client.transport().delete_requests.is_empty());
     assert_eq!(summary.tags_discovered, 1);
     assert_eq!(summary.manifests_discovered, 1);
     assert_eq!(summary.blobs_discovered, 4);
-    assert_eq!(summary.manifests_deleted, 1);
-    assert_eq!(summary.blobs_deleted, 4);
-    assert_eq!(summary.manifests_already_absent, 0);
-    assert_eq!(summary.blobs_already_absent, 0);
-    assert!(summary.complete);
 }
 
 #[tokio::test]
-async fn test_generic_oci_deletes_direct_shard_with_manifest_system_context() {
+async fn ghcr_previews_direct_shard_with_manifest_system_context() {
     let transport = MockRouterTransport::default();
     let nar_digest =
         NarDigest::new_sha256("1d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0")
@@ -389,23 +207,18 @@ async fn test_generic_oci_deletes_direct_shard_with_manifest_system_context() {
         let _ = transport.stored_blobs.upsert_sync(digest, bytes);
     }
 
-    let client = OciClient::new(
-        "registry.local:5000",
+    let client = OciClient::with_transport(
+        "ghcr.io",
         "myorg/repo",
         "",
         true,
-        GenericOciDriver,
         transport,
         Default::default(),
     )
     .unwrap();
-    let summary = client.deletion().delete_entire_package().await.unwrap();
+    let summary = client.deletion().preview_package().await.unwrap();
+    assert!(client.transport().delete_requests.is_empty());
     assert_eq!(summary.tags_discovered, 1);
     assert_eq!(summary.manifests_discovered, 1);
     assert_eq!(summary.blobs_discovered, 3);
-    assert_eq!(summary.manifests_deleted, 1);
-    assert_eq!(summary.blobs_deleted, 3);
-    assert_eq!(summary.manifests_already_absent, 0);
-    assert_eq!(summary.blobs_already_absent, 0);
-    assert!(summary.complete);
 }

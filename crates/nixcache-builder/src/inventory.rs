@@ -8,10 +8,7 @@ use chrono::Utc;
 use futures_util::{StreamExt, stream};
 use nixcache_cli::DEFAULT_NIXCACHE_REPO;
 use nixcache_core::SystemArch;
-use nixcache_oci::{
-    ContentDigest, GitHubPackagesClient, OciClient, OciError, RegistryKind, TransportError,
-    UPLOAD_LEDGER_ANNOTATION,
-};
+use nixcache_oci::{ContentDigest, OciClient, OciError, TransportError, UPLOAD_LEDGER_ANNOTATION};
 use nixcache_oci_backend::{ReqwestTransport, create_tokio_reqwest_client};
 use nixcache_utils::ZstdCodec;
 use serde_json::{Value, from_slice, json, to_vec_pretty};
@@ -37,7 +34,7 @@ pub async fn probe(
     suffix: &str,
     max_bytes: u64,
 ) -> Result<(), BuilderError> {
-    let (repo, registry) = args.oci.resolve(DEFAULT_NIXCACHE_REPO);
+    let (repo, registry) = args.oci.resolve(DEFAULT_NIXCACHE_REPO)?;
     let oci = create_tokio_reqwest_client(
         &registry,
         &repo,
@@ -445,24 +442,19 @@ async fn read(oci: &Client, (kind, id): &Task) -> Result<Option<(u64, Value)>, B
 }
 
 pub async fn run(args: ReadArgs, request_budget: NonZeroUsize) -> Result<(), BuilderError> {
-    let (repo, registry) = args.oci.resolve(DEFAULT_NIXCACHE_REPO);
+    let (repo, registry) = args.oci.resolve(DEFAULT_NIXCACHE_REPO)?;
     let token = args.auth.resolve_token().await;
     let transport = ReqwestTransport::inventory(request_budget.get()).map_err(OciError::from)?;
     let oci = OciClient::with_transport(
         &registry,
         &repo,
-        args.auth.credentials_from_token(token.clone()),
+        args.auth.credentials_from_token(token),
         false,
         transport,
         Default::default(),
     )?;
-    if oci.kind() != RegistryKind::Ghcr {
-        return Err(invalid(
-            "inventory requires GHCR package version enumeration",
-        ));
-    }
     let started = Utc::now();
-    let api = GitHubPackagesClient::new(oci.transport().clone(), &token, oci.repo());
+    let api = oci.github()?;
     let mut scan = Scan::default();
     let baseline = async || oci.manifests().get_with_digest("cache-index").await;
     let mut initial = None;

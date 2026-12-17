@@ -1,6 +1,5 @@
 // 从 OCI 读取接口验证跨进程副本、完整性回源及实时入口，避免只测试缓存文件本身。
 use std::{
-    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -10,13 +9,12 @@ use std::{
 };
 
 use bytes::Bytes;
-use nixcache_core::NarArtifact;
 use nixcache_oci::{
-    CacheLayerMediaTypeV8, ContentDigest, NarDigest, OciClient, OciDescriptor, OciError,
-    OciReadLimits, OciTransport, ShardDataPayload, TransportError, build_image_index,
+    CacheLayerMediaTypeV8, ContentDigest, OciClient, OciDescriptor, OciError, OciReadLimits,
+    OciTransport, ShardDataPayload, TransportError, build_image_index,
 };
 use nixcache_oci_backend::ReqwestTransport;
-use serde_json::{json, to_vec};
+use serde_json::to_vec;
 use tempfile::{NamedTempFile, tempdir};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -469,107 +467,11 @@ async fn transient_failures_are_counted_and_only_successful_bodies_are_cached() 
 
 // 已缓存的清单不能把已删除版本误判为仍存在，删除后的确认必须访问远端。
 #[tokio::test]
-async fn reclamation_checks_remote_absence_even_when_manifest_is_cached() {
+async fn loopback_registry_cannot_reach_github_packages() {
     let server = MockServer::start().await;
     let directory = tempdir().unwrap();
-    let deleted = Arc::new(AtomicBool::new(false));
-    let stays_present = Arc::new(AtomicBool::new(false));
-    let nar = NarDigest::new_sha256(&"a".repeat(64)).unwrap();
-    let body = to_vec(&json!({
-        "schemaVersion":2,
-        "mediaType":"application/vnd.oci.image.manifest.v1+json",
-        "config":{
-            "mediaType":"application/vnd.oci.image.config.v1+json",
-            "digest":ContentDigest::from_bytes(b"{}").to_string(),
-            "size":2
-        },
-        "layers":[{"mediaType":"application/vnd.nixcache.nar.v1","digest":nar.as_str(),"size":42}],
-        "annotations":{"org.nixos.nixcache.managed":"nar-v1"}
-    }))
-    .unwrap();
-    let manifest_digest = ContentDigest::from_bytes(&body).to_string();
-    let observed = deleted.clone();
-    let retained = stays_present.clone();
-    Mock::given(method("GET"))
-        .and(path_regex(".*/manifests/.*"))
-        .respond_with(move |_: &Request| {
-            if observed.load(Ordering::Relaxed) && !retained.load(Ordering::Relaxed) {
-                ResponseTemplate::new(404)
-            } else {
-                ResponseTemplate::new(200).set_body_bytes(body.clone())
-            }
-        })
-        .mount(&server)
-        .await;
-    let observed = deleted.clone();
-    Mock::given(method("DELETE"))
-        .respond_with(move |_: &Request| {
-            observed.store(true, Ordering::Relaxed);
-            ResponseTemplate::new(202)
-        })
-        .mount(&server)
-        .await;
-    let observed = deleted.clone();
-    Mock::given(method("HEAD"))
-        .respond_with(move |_: &Request| {
-            let status = if observed.load(Ordering::Relaxed) {
-                404
-            } else {
-                200
-            };
-            ResponseTemplate::new(status)
-        })
-        .mount(&server)
-        .await;
     let oci = client(&server, directory.path(), "test/cache");
-    oci.manifests()
-        .fetch_artifact(&manifest_digest)
-        .await
-        .unwrap()
-        .unwrap();
-    let report = oci
-        .retention()
-        .reclaim_nars(
-            &BTreeMap::from([(
-                nar.clone(),
-                NarArtifact {
-                    manifest_digest: manifest_digest.clone(),
-                    compressed_size: 42,
-                },
-            )]),
-            &HashSet::new(),
-            1,
-        )
-        .await
-        .unwrap();
-    assert!(report.deleted.contains(&nar));
-    assert!(deleted.load(Ordering::Relaxed));
-    assert_eq!(oci.transport().metadata_cache_stats().unwrap().hits, 1);
-    let requests = server.received_requests().await.unwrap();
-    assert_eq!(
-        requests
-            .iter()
-            .filter(|r| r.method.as_str() == "GET")
-            .count(),
-        2
-    );
-    assert_eq!(requests.last().unwrap().method.as_str(), "GET");
-    // 即使 DELETE 被接受，只要实时 GET 仍返回清单，就必须报错而非确认删除。
-    stays_present.store(true, Ordering::Relaxed);
-    let error = oci
-        .retention()
-        .reclaim_nars(
-            &BTreeMap::from([(
-                nar,
-                NarArtifact {
-                    manifest_digest,
-                    compressed_size: 42,
-                },
-            )]),
-            &HashSet::new(),
-            1,
-        )
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("still exists after deletion"));
+    assert!(matches!(oci.github(), Err(OciError::InvalidRegistry)));
+    assert!(oci.deletion().delete_entire_package().await.is_err());
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

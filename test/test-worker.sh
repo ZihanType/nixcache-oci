@@ -115,7 +115,7 @@ fi
 echo "Worker status: $STATUS_JSON"
 
 TARGET_REPO=$(echo "$STATUS_JSON" | python3 -c "import sys, json; print(json.load(sys.stdin).get('repo', ''))")
-TARGET_REGISTRY=$(echo "$STATUS_JSON" | python3 -c "import sys, json; print(json.load(sys.stdin).get('registry', 'ghcr.io'))")
+TARGET_REGISTRY=$(echo "$STATUS_JSON" | python3 -c "import sys, json; print(json.load(sys.stdin).get('registry', ''))")
 STATUS_BASELINE_TAG=$(echo "$STATUS_JSON" | python3 -c "import sys, json; value=json.load(sys.stdin).get('baseline_tag'); print(value if isinstance(value, str) else '')")
 
 if [[ -z "$STATUS_BASELINE_TAG" ]]; then
@@ -129,14 +129,17 @@ fi
 echo ">>> Worker baseline tag verified: $STATUS_BASELINE_TAG"
 
 if [[ -z "$TARGET_REPO" || "$TARGET_REPO" == "null" ]]; then
-    echo ">>> Target repo not found in Worker status, detecting from git repository..."
-    TARGET_REPO=$(git config --get remote.origin.url | sed -E 's#.*github.com[:/]([^/]+/[^/.]+).*#\1#' 2>/dev/null || echo "shaogme/nixcache-oci")
+    echo "Worker status did not identify a repository" >&2
+    exit 1
 fi
 echo ">>> Target Registry: $TARGET_REGISTRY, Target Repo: $TARGET_REPO"
 
 # 4. Build and push cache to GHCR via Builder
 echo ">>> Building and pushing test package to registry..."
-export NIXCACHE_REGISTRY="$TARGET_REGISTRY"
+if [[ "$TARGET_REGISTRY" != ghcr.io ]]; then
+    echo "Unexpected Worker registry, expected ghcr.io" >&2
+    exit 1
+fi
 export NIXCACHE_REPO="$TARGET_REPO"
 export NIXCACHE_SIGNING_KEY_FILE="$SECRET_KEY_FILE"
 export NIXCACHE_BASELINE_TAG="$TEST_WORKER_BASELINE_TAG"

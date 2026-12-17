@@ -188,7 +188,6 @@ pub async fn run_session_init(opts: &SessionInitOptions<'_>) -> Result<(), Build
     let mut proxy_cmd = Command::new(&proxy_bin);
     proxy_cmd
         .env("NIXCACHE_REPO", opts.repo)
-        .env("NIXCACHE_REGISTRY", opts.registry)
         .env("NIXCACHE_PORT", opts.port.to_string())
         .env("NIXCACHE_LISTEN", opts.listen)
         .env("NIXCACHE_UPSTREAM", opts.upstream)

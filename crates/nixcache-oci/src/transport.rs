@@ -115,14 +115,6 @@ where
 }
 
 #[derive(Debug, Clone)]
-pub struct UploadChunkResponse {
-    pub status: StatusCode,
-    pub headers: HeaderMap,
-    pub location: Option<String>,
-    pub range: Option<(u64, u64)>,
-}
-
-#[derive(Debug, Clone)]
 enum StreamHashTerminal {
     Complete(ContentDigest),
     Failed,
@@ -376,26 +368,6 @@ where
     }
 }
 
-/// 解析 Range 响应头，返回 (start, end)
-pub fn parse_range_header(header_val: &str) -> Option<(u64, u64)> {
-    let clean = header_val.trim();
-    let val = clean
-        .strip_prefix("bytes=")
-        .or_else(|| clean.strip_prefix("bytes "))
-        .unwrap_or(clean);
-
-    let range_part = if let Some((r, _)) = val.split_once('/') {
-        r.trim()
-    } else {
-        val.trim()
-    };
-
-    let (start_str, end_str) = range_part.split_once('-')?;
-    let start = start_str.trim().parse::<u64>().ok()?;
-    let end = end_str.trim().parse::<u64>().ok()?;
-    Some((start, end))
-}
-
 /// 不可变元数据缓存及传输调用计数；只记录数量，不记录地址或凭据。
 /// HTTP 库在一次调用中处理的重定向跳数不单独展开。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -493,61 +465,6 @@ pub trait OciTransport: 'static {
         headers: HeaderMap,
     ) -> Result<(StatusCode, HeaderMap), TransportError>;
 
-    /// 1-RTT Monolithic POST 上传 (Bytes)
-    async fn post_bytes(
-        &self,
-        url: &str,
-        headers: HeaderMap,
-        body: Bytes,
-    ) -> Result<(StatusCode, HeaderMap), TransportError>;
-
-    /// 1-RTT Monolithic POST 上传 (Stream)
-    async fn post_stream(
-        &self,
-        url: &str,
-        headers: HeaderMap,
-        stream: Self::BodyStream,
-        content_len: u64,
-    ) -> Result<(StatusCode, HeaderMap), TransportError>;
-
-    /// 分块上传 PATCH (发送单个分块)
-    async fn patch_chunk(
-        &self,
-        url: &str,
-        headers: HeaderMap,
-        chunk: Bytes,
-        byte_range: (u64, u64),
-    ) -> Result<UploadChunkResponse, TransportError>;
-
-    /// 分块流式 PATCH (用于零拷贝大分块推流)
-    async fn patch_chunk_stream(
-        &self,
-        url: &str,
-        headers: HeaderMap,
-        stream: Self::BodyStream,
-        byte_range: (u64, u64),
-    ) -> Result<UploadChunkResponse, TransportError>;
-
-    /// 完成分块上传 (PUT finish，可带尾部数据或为空 Body)
-    async fn put_chunk_finish(
-        &self,
-        url: &str,
-        headers: HeaderMap,
-        final_chunk: Option<(Bytes, (u64, u64))>,
-    ) -> Result<StatusCode, TransportError>;
-
-    /// 完成分块上传并保留 response headers，以便处理空 body PUT 的 challenge。
-    async fn put_chunk_finish_with_headers(
-        &self,
-        url: &str,
-        headers: HeaderMap,
-        final_chunk: Option<(Bytes, (u64, u64))>,
-    ) -> Result<(StatusCode, HeaderMap), TransportError> {
-        self.put_chunk_finish(url, headers, final_chunk)
-            .await
-            .map(|status| (status, HeaderMap::new()))
-    }
-
     async fn put_bytes(
         &self,
         url: &str,
@@ -563,27 +480,6 @@ pub trait OciTransport: 'static {
         body: Bytes,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
         self.put_bytes(url, headers, body)
-            .await
-            .map(|status| (status, HeaderMap::new()))
-    }
-
-    async fn put_stream(
-        &self,
-        url: &str,
-        headers: HeaderMap,
-        stream: Self::BodyStream,
-        content_len: u64,
-    ) -> Result<StatusCode, TransportError>;
-
-    /// 流式 body 已经可能被消费，返回 headers 仅用于把 401 映射为不可重放错误。
-    async fn put_stream_with_headers(
-        &self,
-        url: &str,
-        headers: HeaderMap,
-        stream: Self::BodyStream,
-        content_len: u64,
-    ) -> Result<(StatusCode, HeaderMap), TransportError> {
-        self.put_stream(url, headers, stream, content_len)
             .await
             .map(|status| (status, HeaderMap::new()))
     }

@@ -7,7 +7,7 @@ pub use error::WorkerStoreError;
 mod nar;
 use nar::download;
 use nixcache_core::SystemArch;
-use nixcache_oci::{OciReadLimits, RegistryCredentials, RegistryKind};
+use nixcache_oci::{GHCR_HOST, OciReadLimits, RegistryCredentials, canonical_repository};
 use worker::{Env, Fetch, Headers, Request, Response, Result, Router, event};
 
 use crate::{
@@ -24,10 +24,13 @@ pub fn parse_upstream_list(upstream_str: &str) -> Vec<String> {
 }
 
 pub fn get_worker_config(env: &Env) -> Result<WorkerProxyConfig> {
-    let registry = env
-        .var("NIXCACHE_REGISTRY")
-        .map(|v| v.to_string())
-        .unwrap_or_else(|_| "ghcr.io".to_string());
+    for key in ["NIXCACHE_REGISTRY", "NIXCACHE_REGISTRY_KIND"] {
+        if env.var(key).is_ok() || env.secret(key).is_ok() {
+            return Err(worker::Error::from(format!(
+                "{key} has been removed, unset it"
+            )));
+        }
+    }
     let repo = env
         .var("NIXCACHE_REPO")
         .map(|v| v.to_string())
@@ -38,6 +41,7 @@ pub fn get_worker_config(env: &Env) -> Result<WorkerProxyConfig> {
         ));
     }
 
+    let repo = canonical_repository(&repo).map_err(WorkerStoreError::from)?;
     let baseline_tag = env
         .var("NIXCACHE_BASELINE_TAG")
         .map(|v| v.to_string())
@@ -69,7 +73,6 @@ pub fn get_worker_config(env: &Env) -> Result<WorkerProxyConfig> {
         .unwrap_or(SystemArch::X86_64Linux);
 
     Ok(WorkerProxyConfig {
-        registry,
         repo,
         baseline_tag,
         kv_binding,
@@ -99,7 +102,7 @@ fn get_store(env: &Env) -> Result<CacheStore> {
     };
 
     let oci_client = WorkerOciClient::with_transport(
-        &config.registry,
+        GHCR_HOST,
         &config.repo,
         credentials,
         false,
@@ -112,7 +115,12 @@ fn get_store(env: &Env) -> Result<CacheStore> {
 
 #[event(fetch)]
 pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Response> {
-    let router = Router::new();
+    // 所有路由（包括健康检查）必须先拒绝旧配置，避免返回看似正常的状态。
+    let store = match get_store(&env) {
+        Ok(store) => store,
+        Err(error) => return Response::error(error.to_string(), 500),
+    };
+    let router = Router::with_data(store);
 
     router
         .get("/nix-cache-info", |_req, _ctx| {
@@ -122,7 +130,7 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
             Ok(Response::ok(body)?.with_headers(headers))
         })
         .get_async("/public-key", |_req, ctx| async move {
-            let store = get_store(&ctx.env)?;
+            let store = &ctx.data;
             match store.get_public_key(&ctx.env).await {
                 Ok(Some(public_key)) => {
                     let headers = Headers::new();
@@ -134,34 +142,12 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
             }
         })
         .get_async("/_status", |_req, ctx| async move {
-            let store = match get_store(&ctx.env) {
-                Ok(s) => s,
-                Err(e) => {
-                    let status = serde_json::json!({
-                        "remote_connected": false,
-                        "remote_error": e.to_string(),
-                        "registry": "ghcr.io",
-                        "repo": "",
-                        "baseline_tag": "",
-                        "tier0_hot_entries": 0,
-                        "baseline_entries": 0,
-                        "total_unique_entries": 0,
-                        "index_entries": 0,
-                        "index_ttl": 300,
-                        "baseline_ttl": 300,
-                        "upstream": ["https://cache.nixos.org"],
-                        "manifest_digest": "",
-                        "generated": ""
-                    });
-                    return Response::from_json(&status);
-                }
-            };
-
+            let store = &ctx.data;
             let status_data = store.get_status(&ctx.env).await;
             Response::from_json(&status_data)
         })
         .post_async("/_refresh", |_req, ctx| async move {
-            let store = get_store(&ctx.env)?;
+            let store = &ctx.data;
             match store.force_refresh(&ctx.env).await {
                 Ok(refresh_res) => {
                     let status = store.get_status(&ctx.env).await;
@@ -194,7 +180,7 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
                 "application/x-nix-nar"
             };
 
-            let store = get_store(&ctx.env)?;
+            let store = &ctx.data;
 
             if nar_name.contains('/') || !nar_name.contains(".nar") {
                 return Response::error("NAR not found", 404);
@@ -207,8 +193,7 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
                 .unwrap_or_else(|_| "proxy".to_owned());
             let redirect = match mode.as_str() {
                 "proxy" => false,
-                "redirect" if client.kind() == RegistryKind::Ghcr => true,
-                "redirect" => return Response::error("redirect requires GHCR", 501),
+                "redirect" => true,
                 _ => return Response::error("Invalid delivery mode", 500),
             };
             match store.lookup_nar_digest(&ctx.env, nar_name).await {
@@ -247,7 +232,7 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
             }
             let store_hash = hash_ext.trim_end_matches(".narinfo");
 
-            let store = get_store(&ctx.env)?;
+            let store = &ctx.data;
 
             // 1. 级联解析与自愈穿透 (Tier 1 -> Tier 2 -> Tier 3 -> Read-Through SWR)
             match store.lookup_narinfo(&ctx.env, store_hash).await {

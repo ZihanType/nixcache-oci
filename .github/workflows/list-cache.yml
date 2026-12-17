@@ -75,7 +75,6 @@ jobs:
       - name: Execute Query
         env:
           NIXCACHE_REPO: ${{ github.repository }}
-          NIXCACHE_REGISTRY: 'ghcr.io'
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           MODE="${{ github.event.inputs.view_mode }}"

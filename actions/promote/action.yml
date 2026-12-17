@@ -1,6 +1,12 @@
 name: 'NixCache OCI Promote Coordinator'
 description: 'Promote workflow run session and build receipts into the production baseline cache-index on GHCR'
 inputs:
+  registry:
+    description: 已移除，请删除该参数
+    default: __unset__
+  registry-kind:
+    description: 已移除，请删除该参数
+    default: __unset__
   public-key:
     description: 独立配置的可信 Nix 公钥
     default: ''
@@ -20,14 +26,6 @@ inputs:
     description: 成功发布时刷新独立上传时间账本；启用前升级所有写入端
     required: false
     default: 'false'
-  registry:
-    description: 'OCI Registry'
-    required: false
-    default: 'ghcr.io'
-  registry-kind:
-    description: 'OCI Registry backend kind (ghcr, docker_hub, aws_ecr, gcp_artifact_registry, azure_acr, generic_oci). Leave empty to autodetect from registry host.'
-    required: false
-    default: ''
   repo:
     description: 'Target repository name (owner/repo)'
     required: false
@@ -47,6 +45,13 @@ inputs:
 runs:
   using: 'composite'
   steps:
+    - name: 检查 GHCR 配置
+      shell: bash
+      env:
+        CACHE_REPO: ${{ inputs.repo }}
+        REMOVED_REGISTRY: ${{ inputs.registry }}
+        REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
+      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
     - name: 下载本轮回执
       if: inputs.receipts-dir == '' && inputs.systems == ''
       uses: actions/download-artifact@v8
@@ -86,8 +91,6 @@ runs:
         NIXCACHE_RECEIPTS_DIR: ${{ inputs.receipts-dir != '' && inputs.receipts-dir || format('{0}/receipts', runner.temp) }}
         NIXCACHE_TARGET_TAG: ${{ inputs.target-tag }}
         NIXCACHE_REPO: ${{ inputs.repo }}
-        NIXCACHE_REGISTRY: ${{ inputs.registry }}
-        NIXCACHE_REGISTRY_KIND: ${{ inputs.registry-kind }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         if [[ "$METRICS" == true ]]; then

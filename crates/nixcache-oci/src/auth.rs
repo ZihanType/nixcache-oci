@@ -18,11 +18,7 @@ impl SecretToken {
     }
 }
 
-/// Registry 的外部凭据。
-///
-/// `username` 是 Basic token exchange 的用户名，`secret` 通常是 PAT、云厂商
-/// access key 或调用方提供的其他长期凭据。没有用户名时 Generic OCI 不会猜测
-/// 一个用户名，也不会把 secret 直接当成 Bearer token。
+/// GitHub 认证凭据。未指定用户名时，GHCR 的 Basic 认证使用 token 作为用户名。
 #[derive(Clone)]
 pub struct RegistryCredentials {
     username: Option<String>,
@@ -166,20 +162,6 @@ impl BearerChallenge {
             });
         }
         Ok(())
-    }
-
-    pub(crate) fn is_insecure_non_localhost(&self) -> bool {
-        let Ok(uri) = self.realm.parse::<http::Uri>() else {
-            return true;
-        };
-        if uri.scheme_str() != Some("http") {
-            return false;
-        }
-        let host = uri
-            .authority()
-            .map(|authority| authority.host())
-            .unwrap_or_default();
-        !matches!(host, "localhost" | "127.0.0.1" | "[::1]")
     }
 
     pub(crate) fn token_url(&self, default_service: &str, default_scope: &str) -> String {

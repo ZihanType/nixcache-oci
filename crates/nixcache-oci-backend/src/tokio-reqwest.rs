@@ -12,14 +12,10 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::BoxStream};
-use http::{
-    HeaderMap, HeaderValue, StatusCode,
-    header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE},
-};
+use http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_LENGTH};
 use nixcache_oci::{
-    MetadataCacheStats, OciClient, OciDriver, OciError, OciReadLimits, OciTransport,
-    RegistryCredentials, RegistryKind, TransportError, UploadChunkResponse, check_content_length,
-    collect_limited, parse_range_header,
+    MetadataCacheStats, OciClient, OciError, OciReadLimits, OciTransport, RegistryCredentials,
+    TransportError, check_content_length, collect_limited,
 };
 use reqwest::{Body, Client, redirect::Policy};
 use tokio::time::sleep;
@@ -257,16 +253,6 @@ impl ReqwestTransport {
         }
     }
 
-    fn stream_body(
-        &self,
-        stream: BoxStream<'static, Result<Bytes, TransportError>>,
-    ) -> Result<Body, TransportError> {
-        Ok(Body::wrap_stream(match &self.journal {
-            Some(journal) => journal.wrap(stream)?,
-            None => stream,
-        }))
-    }
-
     pub fn client(&self) -> &Client {
         &self.client
     }
@@ -373,223 +359,6 @@ impl OciTransport for ReqwestTransport {
         Ok((resp.status(), resp.headers().clone()))
     }
 
-    async fn post_bytes(
-        &self,
-        url: &str,
-        mut headers: HeaderMap,
-        body: Bytes,
-    ) -> Result<(StatusCode, HeaderMap), TransportError> {
-        self.observe_request(RequestKind::Write);
-        headers.insert(CONTENT_LENGTH, HeaderValue::from(body.len() as u64));
-        if !headers.contains_key(CONTENT_TYPE) {
-            headers.insert(
-                CONTENT_TYPE,
-                HeaderValue::from_static("application/octet-stream"),
-            );
-        }
-        let resp = self
-            .client
-            .post(url)
-            .headers(headers)
-            .body(self.bytes_body(body)?)
-            .send()
-            .await
-            .map_err(map_reqwest_error)?;
-        Ok((resp.status(), resp.headers().clone()))
-    }
-
-    async fn post_stream(
-        &self,
-        url: &str,
-        mut headers: HeaderMap,
-        stream: Self::BodyStream,
-        content_len: u64,
-    ) -> Result<(StatusCode, HeaderMap), TransportError> {
-        self.observe_request(RequestKind::Write);
-        headers.insert(CONTENT_LENGTH, HeaderValue::from(content_len));
-        if !headers.contains_key(CONTENT_TYPE) {
-            headers.insert(
-                CONTENT_TYPE,
-                HeaderValue::from_static("application/octet-stream"),
-            );
-        }
-        let body = self.stream_body(stream)?;
-        let resp = self
-            .client
-            .post(url)
-            .headers(headers)
-            .body(body)
-            .send()
-            .await
-            .map_err(map_reqwest_error)?;
-        Ok((resp.status(), resp.headers().clone()))
-    }
-
-    async fn patch_chunk(
-        &self,
-        url: &str,
-        mut headers: HeaderMap,
-        chunk: Bytes,
-        byte_range: (u64, u64),
-    ) -> Result<UploadChunkResponse, TransportError> {
-        self.observe_request(RequestKind::Write);
-        headers.insert(CONTENT_LENGTH, HeaderValue::from(chunk.len() as u64));
-        let range_str = format!("{}-{}", byte_range.0, byte_range.1);
-        if let Ok(val) = HeaderValue::from_str(&range_str) {
-            headers.insert(CONTENT_RANGE, val);
-        }
-        if !headers.contains_key(CONTENT_TYPE) {
-            headers.insert(
-                CONTENT_TYPE,
-                HeaderValue::from_static("application/octet-stream"),
-            );
-        }
-
-        let resp = self
-            .client
-            .patch(url)
-            .headers(headers)
-            .body(self.bytes_body(chunk)?)
-            .send()
-            .await
-            .map_err(map_reqwest_error)?;
-
-        let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let location = resp_headers
-            .get(LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let range = match resp_headers.get(RANGE) {
-            Some(value) => {
-                let text = value
-                    .to_str()
-                    .map_err(|_| TransportError::HeaderParse { header: "Range" })?;
-                Some(
-                    parse_range_header(text)
-                        .ok_or(TransportError::HeaderParse { header: "Range" })?,
-                )
-            }
-            None => None,
-        };
-
-        Ok(UploadChunkResponse {
-            status,
-            headers: resp_headers,
-            location,
-            range,
-        })
-    }
-
-    async fn patch_chunk_stream(
-        &self,
-        url: &str,
-        mut headers: HeaderMap,
-        stream: Self::BodyStream,
-        byte_range: (u64, u64),
-    ) -> Result<UploadChunkResponse, TransportError> {
-        let chunk_len = byte_range.1.saturating_sub(byte_range.0) + 1;
-        headers.insert(CONTENT_LENGTH, HeaderValue::from(chunk_len));
-        let range_str = format!("{}-{}", byte_range.0, byte_range.1);
-        if let Ok(val) = HeaderValue::from_str(&range_str) {
-            headers.insert(CONTENT_RANGE, val);
-        }
-        if !headers.contains_key(CONTENT_TYPE) {
-            headers.insert(
-                CONTENT_TYPE,
-                HeaderValue::from_static("application/octet-stream"),
-            );
-        }
-
-        let body = self.stream_body(stream)?;
-        let resp = self
-            .client
-            .patch(url)
-            .headers(headers)
-            .body(body)
-            .send()
-            .await
-            .map_err(map_reqwest_error)?;
-
-        let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let location = resp_headers
-            .get(LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let range = match resp_headers.get(RANGE) {
-            Some(value) => {
-                let text = value
-                    .to_str()
-                    .map_err(|_| TransportError::HeaderParse { header: "Range" })?;
-                Some(
-                    parse_range_header(text)
-                        .ok_or(TransportError::HeaderParse { header: "Range" })?,
-                )
-            }
-            None => None,
-        };
-
-        Ok(UploadChunkResponse {
-            status,
-            headers: resp_headers,
-            location,
-            range,
-        })
-    }
-
-    async fn put_chunk_finish(
-        &self,
-        url: &str,
-        headers: HeaderMap,
-        final_chunk: Option<(Bytes, (u64, u64))>,
-    ) -> Result<StatusCode, TransportError> {
-        self.put_chunk_finish_with_headers(url, headers, final_chunk)
-            .await
-            .map(|(status, _)| status)
-    }
-
-    async fn put_chunk_finish_with_headers(
-        &self,
-        url: &str,
-        mut headers: HeaderMap,
-        final_chunk: Option<(Bytes, (u64, u64))>,
-    ) -> Result<(StatusCode, HeaderMap), TransportError> {
-        self.observe_request(RequestKind::Write);
-        if let Some((bytes, byte_range)) = final_chunk {
-            headers.insert(CONTENT_LENGTH, HeaderValue::from(bytes.len() as u64));
-            let range_str = format!("{}-{}", byte_range.0, byte_range.1);
-            if let Ok(val) = HeaderValue::from_str(&range_str) {
-                headers.insert(CONTENT_RANGE, val);
-            }
-            if !headers.contains_key(CONTENT_TYPE) {
-                headers.insert(
-                    CONTENT_TYPE,
-                    HeaderValue::from_static("application/octet-stream"),
-                );
-            }
-            let resp = self
-                .client
-                .put(url)
-                .headers(headers)
-                .body(self.bytes_body(bytes)?)
-                .send()
-                .await
-                .map_err(map_reqwest_error)?;
-            Ok((resp.status(), resp.headers().clone()))
-        } else {
-            headers.insert(CONTENT_LENGTH, HeaderValue::from(0u64));
-            let resp = self
-                .client
-                .put(url)
-                .headers(headers)
-                .send()
-                .await
-                .map_err(map_reqwest_error)?;
-            Ok((resp.status(), resp.headers().clone()))
-        }
-    }
-
     async fn put_bytes(
         &self,
         url: &str,
@@ -622,39 +391,6 @@ impl OciTransport for ReqwestTransport {
             .put(url)
             .headers(headers)
             .body(self.bytes_body(body)?)
-            .send()
-            .await
-            .map_err(map_reqwest_error)?;
-        Ok((resp.status(), resp.headers().clone()))
-    }
-
-    async fn put_stream(
-        &self,
-        url: &str,
-        headers: HeaderMap,
-        stream: Self::BodyStream,
-        content_len: u64,
-    ) -> Result<StatusCode, TransportError> {
-        self.put_stream_with_headers(url, headers, stream, content_len)
-            .await
-            .map(|(status, _)| status)
-    }
-
-    async fn put_stream_with_headers(
-        &self,
-        url: &str,
-        mut headers: HeaderMap,
-        stream: Self::BodyStream,
-        content_len: u64,
-    ) -> Result<(StatusCode, HeaderMap), TransportError> {
-        self.observe_request(RequestKind::Write);
-        headers.insert(CONTENT_LENGTH, HeaderValue::from(content_len));
-        let body = self.stream_body(stream)?;
-        let resp = self
-            .client
-            .put(url)
-            .headers(headers)
-            .body(body)
             .send()
             .await
             .map_err(map_reqwest_error)?;
@@ -697,7 +433,7 @@ impl OciTransport for ReqwestTransport {
     }
 }
 
-/// 自动根据 registry 域名探测驱动并创建 Tokio Reqwest OCI 客户端
+/// 创建用于 GHCR 的 Tokio Reqwest 客户端。
 pub fn create_tokio_reqwest_client(
     registry: &str,
     repo: &str,
@@ -709,58 +445,11 @@ pub fn create_tokio_reqwest_client(
     OciClient::with_transport(registry, repo, credentials, write_access, transport, limits)
 }
 
-/// 基于指定 Driver 创建 Tokio Reqwest OCI 客户端
-pub fn create_tokio_reqwest_client_with_driver(
-    registry: &str,
-    repo: &str,
-    credentials: impl Into<RegistryCredentials>,
-    write_access: bool,
-    driver: impl Into<OciDriver>,
-    limits: OciReadLimits,
-) -> Result<OciClient<ReqwestTransport>, OciError> {
-    let transport = ReqwestTransport::for_access(write_access)?;
-    OciClient::new(
-        registry,
-        repo,
-        credentials,
-        write_access,
-        driver,
-        transport,
-        limits,
-    )
-}
-
-/// 基于指定 RegistryKind 创建 Tokio Reqwest OCI 客户端
-pub fn create_tokio_reqwest_client_from_kind(
-    kind: RegistryKind,
-    registry: &str,
-    repo: &str,
-    credentials: impl Into<RegistryCredentials>,
-    write_access: bool,
-    limits: OciReadLimits,
-) -> Result<OciClient<ReqwestTransport>, OciError> {
-    let transport = ReqwestTransport::for_access(write_access)?;
-    OciClient::from_kind(
-        kind,
-        registry,
-        repo,
-        credentials,
-        write_access,
-        transport,
-        limits,
-    )
-}
-
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
 
     use bytes::Bytes;
-    use futures_util::stream::BoxStream;
-    use nixcache_oci::{
-        BearerChallenge, GenericOciDriver, OciClient, RegistryCredentials, TransportError,
-        UploadConfig,
-    };
+    use nixcache_oci::{BearerChallenge, RegistryCredentials, TransportError};
     use serde_json::json;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -921,18 +610,6 @@ mod tests {
         assert!(!text.contains("/upload"));
     }
 
-    fn stream_for(data: Bytes) -> BoxStream<'static, Result<Bytes, TransportError>> {
-        Box::pin(futures_util::stream::iter(vec![Ok(data)]))
-    }
-
-    fn chunked_config() -> UploadConfig {
-        UploadConfig {
-            chunk_threshold_bytes: 1024 * 1024,
-            chunk_size_bytes: 1024 * 1024,
-            max_retry_attempts: 1,
-        }
-    }
-
     #[tokio::test]
     async fn test_bearer_challenge_uses_registry_realm_and_replays_request() {
         let server = MockServer::start().await;
@@ -1019,134 +696,5 @@ mod tests {
             .await
             .expect("Failed to get cached token");
         assert_eq!(cached_token.as_ref(), "mocked-jwt-token");
-    }
-
-    #[tokio::test]
-    async fn test_reqwest_streaming_upload_recovers_from_503_and_updates_location() {
-        let server = MockServer::start().await;
-        let host = server.address().to_string();
-        let session = "/v2/test/repo/nix-cache/blobs/uploads/stream-session";
-        let relocated_session = "/v2/test/repo/nix-cache/blobs/uploads/relocated-session";
-
-        Mock::given(method("HEAD"))
-            .respond_with(ResponseTemplate::new(404))
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/v2/test/repo/nix-cache/blobs/uploads/"))
-            .respond_with(ResponseTemplate::new(202).insert_header("Location", session))
-            .mount(&server)
-            .await;
-        Mock::given(method("PATCH"))
-            .and(path(session))
-            .and(header("Content-Range", "0-1048575"))
-            .respond_with(ResponseTemplate::new(503).insert_header("Location", relocated_session))
-            .up_to_n_times(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path(relocated_session))
-            .respond_with(ResponseTemplate::new(204))
-            .mount(&server)
-            .await;
-        Mock::given(method("PATCH"))
-            .and(path(relocated_session))
-            .and(header("Content-Range", "0-1048575"))
-            .respond_with(ResponseTemplate::new(202))
-            .mount(&server)
-            .await;
-        Mock::given(method("PUT"))
-            .and(path(relocated_session))
-            .respond_with(ResponseTemplate::new(201))
-            .mount(&server)
-            .await;
-
-        let transport = super::ReqwestTransport::default();
-        let client = OciClient::new(
-            &host,
-            "test/repo",
-            "",
-            true,
-            GenericOciDriver,
-            transport,
-            Default::default(),
-        )
-        .unwrap();
-        let result = client
-            .blobs()
-            .push_resumable(
-                stream_for(Bytes::from(vec![0x42; 1024 * 1024])),
-                &chunked_config(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(result.1, 1024 * 1024);
-    }
-
-    #[tokio::test]
-    async fn test_reqwest_streaming_upload_recovers_after_patch_timeout() {
-        let server = MockServer::start().await;
-        let host = server.address().to_string();
-        let session = "/v2/test/repo/nix-cache/blobs/uploads/timeout-session";
-
-        Mock::given(method("HEAD"))
-            .respond_with(ResponseTemplate::new(404))
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/v2/test/repo/nix-cache/blobs/uploads/"))
-            .respond_with(ResponseTemplate::new(202).insert_header("Location", session))
-            .mount(&server)
-            .await;
-        Mock::given(method("PATCH"))
-            .and(path(session))
-            .and(header("Content-Range", "0-1048575"))
-            .respond_with(ResponseTemplate::new(202).set_delay(Duration::from_millis(100)))
-            .up_to_n_times(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path(session))
-            .respond_with(ResponseTemplate::new(204))
-            .mount(&server)
-            .await;
-        Mock::given(method("PATCH"))
-            .and(path(session))
-            .and(header("Content-Range", "0-1048575"))
-            .respond_with(ResponseTemplate::new(202))
-            .mount(&server)
-            .await;
-        Mock::given(method("PUT"))
-            .and(path(session))
-            .respond_with(ResponseTemplate::new(201))
-            .mount(&server)
-            .await;
-
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(20))
-            .build()
-            .unwrap();
-        let transport = super::ReqwestTransport::new(http_client);
-        let client = OciClient::new(
-            &host,
-            "test/repo",
-            "",
-            true,
-            GenericOciDriver,
-            transport,
-            Default::default(),
-        )
-        .unwrap();
-        let result = client
-            .blobs()
-            .push_resumable(
-                stream_for(Bytes::from(vec![0x43; 1024 * 1024])),
-                &chunked_config(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(result.1, 1024 * 1024);
     }
 }

@@ -61,35 +61,9 @@ rm -f test-multi-secret.key test-multi-public.key
 nix-store --generate-binary-cache-key test-multi-key-1 test-multi-secret.key test-multi-public.key
 
 # 3. Build builder and proxy binaries
-find_binaries() {
-    if [[ -n "${BUILDER_BIN:-}" && -x "$BUILDER_BIN" && -n "${PROXY_BIN:-}" && -x "$PROXY_BIN" ]]; then
-        echo ">>> Using binaries from environment variables: BUILDER_BIN=$BUILDER_BIN, PROXY_BIN=$PROXY_BIN"
-        return 0
-    fi
+source test/ghcr-tools.sh
+TEST_REGISTRY="127.0.0.1:${REGISTRY_PORT}"
 
-    if [[ -n "${PRECOMPILED_BIN_DIR:-}" && -x "$PRECOMPILED_BIN_DIR/nixcache-builder" && -x "$PRECOMPILED_BIN_DIR/nixcache-proxy" ]]; then
-        BUILDER_BIN="$PRECOMPILED_BIN_DIR/nixcache-builder"
-        PROXY_BIN="$PRECOMPILED_BIN_DIR/nixcache-proxy"
-        echo ">>> Using precompiled binaries from $PRECOMPILED_BIN_DIR"
-        return 0
-    fi
-
-    if command -v nixcache-builder &>/dev/null && command -v nixcache-proxy &>/dev/null && [[ "${FORCE_BUILD:-false}" != "true" ]]; then
-        BUILDER_BIN="$(command -v nixcache-builder)"
-        PROXY_BIN="$(command -v nixcache-proxy)"
-        echo ">>> Using binaries found in PATH: $BUILDER_BIN, $PROXY_BIN"
-        return 0
-    fi
-
-    echo ">>> No pre-compiled binaries found. Building cargo workspace..."
-    cargo build --workspace
-    BUILDER_BIN="./target/debug/nixcache-builder"
-    PROXY_BIN="./target/debug/nixcache-proxy"
-}
-
-find_binaries
-
-export NIXCACHE_REGISTRY="127.0.0.1:${REGISTRY_PORT}"
 export NIXCACHE_REPO="test/multiarch"
 export NIXCACHE_SIGNING_KEY_FILE="test-multi-secret.key"
 export GITHUB_TOKEN="dummy-token"
@@ -118,7 +92,6 @@ RECEIPT_1="$RECEIPTS_DIR/receipt-worker-1.json"
     --mode flake \
     --flake-path "examples/flake" \
     --repo "$NIXCACHE_REPO" \
-    --registry "$NIXCACHE_REGISTRY" \
     --signing-key-file "$NIXCACHE_SIGNING_KEY_FILE" \
     --output-receipt "$RECEIPT_1" \
     --strict
@@ -150,7 +123,6 @@ RECEIPT_2="$RECEIPTS_DIR/receipt-worker-2.json"
     --mode non-flake \
     --file "$CUSTOM_PKG_FILE" \
     --repo "$NIXCACHE_REPO" \
-    --registry "$NIXCACHE_REGISTRY" \
     --signing-key-file "$NIXCACHE_SIGNING_KEY_FILE" \
     --output-receipt "$RECEIPT_2" \
     --strict
@@ -172,11 +144,10 @@ echo ""
 echo ">>> [Phase 2] Running Promote Coordinator..."
 "$BUILDER_BIN" promote \
     --receipts-dir "$RECEIPTS_DIR" \
-    --repo "$NIXCACHE_REPO" \
-    --registry "$NIXCACHE_REGISTRY"
+    --repo "$NIXCACHE_REPO"
 
 echo ">>> Fetching published cache-index from local registry to verify Schema v8..."
-INDEX_MANIFEST=$(curl -fsSL -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json" "http://${NIXCACHE_REGISTRY}/v2/${NIXCACHE_REPO}/nix-cache/manifests/cache-index")
+INDEX_MANIFEST=$(curl -fsSL -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json" "http://${TEST_REGISTRY}/v2/${NIXCACHE_REPO}/nix-cache/manifests/cache-index")
 
 echo ">>> Published Cache Index Manifest:"
 echo "$INDEX_MANIFEST" | python3 -m json.tool
@@ -197,14 +168,14 @@ for m in manifests:
     sub_manifest_json = subprocess.check_output([
         'curl', '-fsSL',
         '-H', 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json',
-        f'http://$NIXCACHE_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/manifests/{sub_manifest_digest}'
+        f'http://$TEST_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/manifests/{sub_manifest_digest}'
     ]).decode('utf-8')
     sub_manifest = json.loads(sub_manifest_json)
     layer_digest = sub_manifest['layers'][0]['digest']
     
     blob_bytes = subprocess.check_output([
         'curl', '-fsSL',
-        f'http://$NIXCACHE_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/blobs/{layer_digest}'
+        f'http://$TEST_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/blobs/{layer_digest}'
     ])
     
     decompressed = subprocess.check_output(['zstd', '-dc'], input=blob_bytes)
@@ -217,7 +188,7 @@ for m in manifests:
         if shard['entry_count'] > 0 and shard['blob_digest']:
             s_bytes = subprocess.check_output([
                 'curl', '-fsSL',
-                f'http://$NIXCACHE_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/blobs/{shard[\"blob_digest\"]}'
+                f'http://$TEST_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/blobs/{shard[\"blob_digest\"]}'
             ])
             s_decomp = subprocess.check_output(['zstd', '-dc'], input=s_bytes)
             s_data = json.loads(s_decomp)
@@ -277,13 +248,13 @@ for m in manifests:
     sub_manifest_json = subprocess.check_output([
         'curl', '-fsSL',
         '-H', 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json',
-        f'http://$NIXCACHE_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/manifests/{sub_manifest_digest}'
+        f'http://$TEST_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/manifests/{sub_manifest_digest}'
     ]).decode('utf-8')
     sub_manifest = json.loads(sub_manifest_json)
     layer_digest = sub_manifest['layers'][0]['digest']
     blob_bytes = subprocess.check_output([
         'curl', '-fsSL',
-        f'http://$NIXCACHE_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/blobs/{layer_digest}'
+        f'http://$TEST_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/blobs/{layer_digest}'
     ])
     decompressed = subprocess.check_output(['zstd', '-dc'], input=blob_bytes)
     arch_data = json.loads(decompressed)
@@ -292,7 +263,7 @@ for m in manifests:
             if shard['entry_count'] > 0 and shard['blob_digest']:
                 s_bytes = subprocess.check_output([
                     'curl', '-fsSL',
-                    f'http://$NIXCACHE_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/blobs/{shard[\"blob_digest\"]}'
+                    f'http://$TEST_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/blobs/{shard[\"blob_digest\"]}'
                 ])
                 s_decomp = subprocess.check_output(['zstd', '-dc'], input=s_bytes)
                 s_data = json.loads(s_decomp)
@@ -331,13 +302,13 @@ for m in manifests:
     sub_manifest_json = subprocess.check_output([
         'curl', '-fsSL',
         '-H', 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json',
-        f'http://$NIXCACHE_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/manifests/{sub_manifest_digest}'
+        f'http://$TEST_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/manifests/{sub_manifest_digest}'
     ]).decode('utf-8')
     sub_manifest = json.loads(sub_manifest_json)
     layer_digest = sub_manifest['layers'][0]['digest']
     blob_bytes = subprocess.check_output([
         'curl', '-fsSL',
-        f'http://$NIXCACHE_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/blobs/{layer_digest}'
+        f'http://$TEST_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/blobs/{layer_digest}'
     ])
     decompressed = subprocess.check_output(['zstd', '-dc'], input=blob_bytes)
     arch_data = json.loads(decompressed)
@@ -346,7 +317,7 @@ for m in manifests:
             if shard['entry_count'] > 0 and shard['blob_digest']:
                 s_bytes = subprocess.check_output([
                     'curl', '-fsSL',
-                    f'http://$NIXCACHE_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/blobs/{shard[\"blob_digest\"]}'
+                    f'http://$TEST_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/blobs/{shard[\"blob_digest\"]}'
                 ])
                 s_decomp = subprocess.check_output(['zstd', '-dc'], input=s_bytes)
                 s_data = json.loads(s_decomp)
@@ -377,13 +348,13 @@ for m in manifests:
     sub_manifest_json = subprocess.check_output([
         'curl', '-fsSL',
         '-H', 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json',
-        f'http://$NIXCACHE_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/manifests/{sub_manifest_digest}'
+        f'http://$TEST_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/manifests/{sub_manifest_digest}'
     ]).decode('utf-8')
     sub_manifest = json.loads(sub_manifest_json)
     layer_digest = sub_manifest['layers'][0]['digest']
     blob_bytes = subprocess.check_output([
         'curl', '-fsSL',
-        f'http://$NIXCACHE_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/blobs/{layer_digest}'
+        f'http://$TEST_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/blobs/{layer_digest}'
     ])
     decompressed = subprocess.check_output(['zstd', '-dc'], input=blob_bytes)
     arch_data = json.loads(decompressed)
@@ -392,7 +363,7 @@ for m in manifests:
             if shard['entry_count'] > 0 and shard['blob_digest']:
                 s_bytes = subprocess.check_output([
                     'curl', '-fsSL',
-                    f'http://$NIXCACHE_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/blobs/{shard[\"blob_digest\"]}'
+                    f'http://$TEST_REGISTRY/v2/$NIXCACHE_REPO/nix-cache/blobs/{shard[\"blob_digest\"]}'
                 ])
                 s_decomp = subprocess.check_output(['zstd', '-dc'], input=s_bytes)
                 s_data = json.loads(s_decomp)
@@ -429,7 +400,6 @@ fi
 echo ">>> [Phase 4] Testing cross-architecture GC dry-run..."
 "$BUILDER_BIN" gc \
     --repo "$NIXCACHE_REPO" \
-    --registry "$NIXCACHE_REGISTRY" \
     --retention-days 30 \
     --dry-run
 

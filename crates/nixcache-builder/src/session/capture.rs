@@ -2,7 +2,7 @@ use std::{collections::HashMap, path::Path, time::Duration};
 
 use chrono::{SecondsFormat, Utc};
 use nixcache_core::{BuildReceipt, BuildStats, IndexEntry, OriginMetadata, StoreHash, SystemArch};
-use nixcache_oci::{RegistryCredentials, RegistryKind, UploadConfig};
+use nixcache_oci::RegistryCredentials;
 use nixcache_oci_backend::create_tokio_reqwest_client;
 use nixcache_utils::Env;
 use tokio::fs;
@@ -49,7 +49,7 @@ pub struct SessionCaptureOptions<'a> {
     pub workspace_root: &'a Path,
 }
 
-/// Session Capture: 并发目标解析 -> 内存快照差集闭包计算 -> 先验过滤 -> 内存签名注入 -> 无盘流式上传 -> CAS 提交
+/// Session Capture: 并发目标解析 -> 内存快照差集闭包计算 -> 先验过滤 -> 内存签名注入 -> 无盘流式上传 -> 写入构建回执
 pub async fn run_session_capture(opts: &SessionCaptureOptions<'_>) -> Result<(), BuilderError> {
     let system = match opts.system_opt {
         Some(s) if !s.trim().is_empty() => SystemArch::from(s.trim()),
@@ -206,14 +206,13 @@ pub async fn run_session_capture(opts: &SessionCaptureOptions<'_>) -> Result<(),
             concurrency: opts.export_concurrency,
             signing_key_file: None, // 前序已在内存中完成签名注入
             strict: false,
-            upload_config: UploadConfig::default(),
             system,
             origin: origin.clone(),
         };
 
         // GHCR 在首份清单写入时创建包。并发创建同一个新包可能返回 403，
         // 先完成首个归档再并行上传其余路径，真实权限错误仍直接失败。
-        let first = usize::from(oci.kind() == RegistryKind::Ghcr && all_known_hashes.is_empty());
+        let first = usize::from(all_known_hashes.is_empty());
         let (initial, remaining) = decision_report.to_export.split_at(first);
         for batch in [initial, remaining].into_iter().filter(|b| !b.is_empty()) {
             let report =

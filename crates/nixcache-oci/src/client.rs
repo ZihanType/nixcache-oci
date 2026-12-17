@@ -11,13 +11,9 @@ mod upload;
 use std::{convert::TryFrom, sync::Arc};
 
 pub use blob::BlobClient;
-pub use deletion::{
-    BlobDeletionOutcome, BlobDeletionTarget, DeletionBatchResult, DeletionClient, DeletionFailure,
-    DeletionFailureKind, DeletionObjectType, DeletionSummary, ManifestDeletionOutcome,
-    PackageDeletionScope, PackageDeletionSummary,
-};
+pub use deletion::{DeletionClient, PackageDeletionPreview};
 pub use index::IndexClient;
-pub use manifest::{FetchedOciArtifact, ManifestCasCondition, ManifestClient, TagList};
+pub use manifest::{FetchedOciArtifact, ManifestClient, TagList};
 pub use retention::{
     NarReclaimReport, NarReclaimStatus, RetentionClient, UPLOAD_LEDGER_ANNOTATION,
     UPLOAD_LEDGER_TAG,
@@ -26,10 +22,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     auth::RegistryCredentials,
-    backend::{
-        OciDriver, RegistryCapabilities, RegistryEndpoint, RegistryKind, detect_driver,
-        driver_for_kind,
-    },
+    backend::{GHCR_HOST, GitHubPackagesClient, RegistryEndpoint},
     error::OciError,
     limits::OciReadLimits,
     token::TokenManager,
@@ -40,8 +33,6 @@ use crate::{
 #[derive(Clone)]
 pub struct OciClient<T: OciTransport> {
     endpoint: RegistryEndpoint,
-    repo: String,
-    driver: OciDriver,
     token_manager: TokenManager,
     transport: T,
     limits: OciReadLimits,
@@ -49,34 +40,22 @@ pub struct OciClient<T: OciTransport> {
 }
 
 impl<T: OciTransport + Clone> OciClient<T> {
-    /// 基于指定驱动构造 OCI 客户端。
-    pub fn new(
+    pub fn with_transport(
         registry: &str,
         repo: &str,
         credentials: impl Into<RegistryCredentials>,
         write_access: bool,
-        driver: impl Into<OciDriver>,
         transport: T,
         limits: OciReadLimits,
     ) -> Result<Self, OciError> {
         limits
             .validate()
             .expect("OciReadLimits must be constructed through a checked constructor");
-        let driver = driver.into();
-        let endpoint = driver.canonicalize_endpoint(registry)?;
-        let canonical_repo = driver.canonicalize_repository(repo);
-        let token_manager = TokenManager::new(
-            &endpoint,
-            &canonical_repo,
-            credentials,
-            write_access,
-            driver,
-        );
+        let endpoint = RegistryEndpoint::parse(registry)?;
+        let token_manager = TokenManager::new(&endpoint, repo, credentials, write_access)?;
 
         Ok(Self {
             endpoint,
-            repo: canonical_repo,
-            driver,
             token_manager,
             transport,
             index_read_semaphore: Arc::new(Semaphore::new(
@@ -87,57 +66,16 @@ impl<T: OciTransport + Clone> OciClient<T> {
         })
     }
 
-    /// 基于指定的 RegistryKind 构造 OCI 客户端。
-    pub fn from_kind(
-        kind: RegistryKind,
-        registry: &str,
-        repo: &str,
-        credentials: impl Into<RegistryCredentials>,
-        write_access: bool,
-        transport: T,
-        limits: OciReadLimits,
-    ) -> Result<Self, OciError> {
-        Self::new(
-            registry,
-            repo,
-            credentials,
-            write_access,
-            driver_for_kind(kind),
-            transport,
-            limits,
+    /// 本地测试的 OCI 请求不能连到真实的 GitHub Packages。
+    pub fn github(&self) -> Result<GitHubPackagesClient<T>, OciError> {
+        if self.authority() != GHCR_HOST {
+            return Err(OciError::InvalidRegistry);
+        }
+        GitHubPackagesClient::new(
+            self.transport.clone(),
+            self.token_manager.auth_token(),
+            self.repo(),
         )
-    }
-
-    /// 自动根据 registry 域名推导后端类型并构造 OCI 客户端。
-    pub fn with_transport(
-        registry: &str,
-        repo: &str,
-        credentials: impl Into<RegistryCredentials>,
-        write_access: bool,
-        transport: T,
-        limits: OciReadLimits,
-    ) -> Result<Self, OciError> {
-        Self::new(
-            registry,
-            repo,
-            credentials,
-            write_access,
-            detect_driver(registry),
-            transport,
-            limits,
-        )
-    }
-
-    pub fn driver(&self) -> &OciDriver {
-        &self.driver
-    }
-
-    pub fn kind(&self) -> RegistryKind {
-        self.driver.kind()
-    }
-
-    pub fn capabilities(&self) -> &'static RegistryCapabilities {
-        self.driver.capabilities()
     }
 
     pub fn endpoint(&self) -> &RegistryEndpoint {
@@ -149,7 +87,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
     }
 
     pub fn repo(&self) -> &str {
-        &self.repo
+        self.token_manager.repo()
     }
 
     pub fn transport(&self) -> &T {
@@ -166,10 +104,6 @@ impl<T: OciTransport + Clone> OciClient<T> {
             .acquire_owned()
             .await
             .expect("OCI index read semaphore is never closed")
-    }
-
-    pub(crate) fn token_manager(&self) -> &TokenManager {
-        &self.token_manager
     }
 
     pub fn retention(&self) -> RetentionClient<'_, T> {

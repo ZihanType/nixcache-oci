@@ -1,6 +1,12 @@
 name: 缓存统计
 description: 展示本轮跨尝试上传量，或只读统计 GHCR 可核算存储
 inputs:
+  registry:
+    description: 已移除，请删除该参数
+    default: __unset__
+  registry-kind:
+    description: 已移除，请删除该参数
+    default: __unset__
   kind:
     description: metrics 或 inventory
     required: true
@@ -28,6 +34,13 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: 检查 GHCR 配置
+      shell: bash
+      env:
+        CACHE_REPO: ${{ inputs.repo }}
+        REMOVED_REGISTRY: ${{ inputs.registry }}
+        REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
+      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
     - shell: bash
       run: bash "$GITHUB_ACTION_PATH/../install/install.sh"
     - if: inputs.kind == 'metrics'

@@ -1,15 +1,12 @@
 use std::{fmt::Display, io::Error as IoError, time::Duration};
 
 use bytes::Bytes;
-use futures_util::{StreamExt, TryStreamExt, stream::LocalBoxStream};
+use futures_util::{StreamExt, stream::LocalBoxStream};
 use http::{
     HeaderMap, StatusCode,
     header::{HeaderName, HeaderValue},
 };
-use nixcache_oci::{
-    OciTransport, TransportError, UploadChunkResponse, check_content_length, collect_limited,
-    parse_range_header,
-};
+use nixcache_oci::{OciTransport, TransportError, check_content_length, collect_limited};
 use worker::{Delay, Fetch, Headers, Method, Request, RequestInit, wasm_bindgen::JsValue};
 
 #[derive(Clone, Default)]
@@ -261,137 +258,6 @@ impl OciTransport for WorkerFetchTransport {
         Ok((status, resp_headers))
     }
 
-    async fn post_bytes(
-        &self,
-        url: &str,
-        headers: HeaderMap,
-        body: Bytes,
-    ) -> Result<(StatusCode, HeaderMap), TransportError> {
-        let worker_headers = convert_to_worker_headers(&headers)?;
-        let mut req_init = RequestInit::new();
-        req_init.with_method(Method::Post);
-        req_init.with_headers(worker_headers);
-        req_init.with_body(Some(JsValue::from(body.to_vec())));
-
-        let req = Request::new_with_init(url, &req_init).map_err(|e| map_worker_error(url, e))?;
-        let resp = Fetch::Request(req)
-            .send()
-            .await
-            .map_err(|e| map_worker_error(url, e))?;
-
-        let status =
-            StatusCode::from_u16(resp.status_code()).map_err(|_| TransportError::HttpStatus {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                message: Some(format!("Invalid status code {}", resp.status_code())),
-            })?;
-        let resp_headers = convert_from_worker_headers(resp.headers())?;
-        Ok((status, resp_headers))
-    }
-
-    async fn post_stream(
-        &self,
-        url: &str,
-        headers: HeaderMap,
-        stream: Self::BodyStream,
-        _content_len: u64,
-    ) -> Result<(StatusCode, HeaderMap), TransportError> {
-        let bytes = stream
-            .try_collect::<Vec<Bytes>>()
-            .await?
-            .into_iter()
-            .flat_map(|b| b.to_vec())
-            .collect::<Vec<u8>>();
-        self.post_bytes(url, headers, Bytes::from(bytes)).await
-    }
-
-    async fn patch_chunk(
-        &self,
-        url: &str,
-        mut headers: HeaderMap,
-        chunk: Bytes,
-        byte_range: (u64, u64),
-    ) -> Result<UploadChunkResponse, TransportError> {
-        let range_str = format!("{}-{}", byte_range.0, byte_range.1);
-        if let Ok(val) = HeaderValue::from_str(&range_str) {
-            headers.insert("Content-Range", val);
-        }
-        let worker_headers = convert_to_worker_headers(&headers)?;
-        let mut req_init = RequestInit::new();
-        req_init.with_method(Method::Patch);
-        req_init.with_headers(worker_headers);
-        req_init.with_body(Some(JsValue::from(chunk.to_vec())));
-
-        let req = Request::new_with_init(url, &req_init).map_err(|e| map_worker_error(url, e))?;
-        let resp = Fetch::Request(req)
-            .send()
-            .await
-            .map_err(|e| map_worker_error(url, e))?;
-
-        let status =
-            StatusCode::from_u16(resp.status_code()).map_err(|_| TransportError::HttpStatus {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                message: Some(format!("Invalid status code {}", resp.status_code())),
-            })?;
-        let resp_headers = convert_from_worker_headers(resp.headers())?;
-        let location = resp_headers
-            .get("Location")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let range = match resp_headers.get("Range") {
-            Some(value) => {
-                let text = value
-                    .to_str()
-                    .map_err(|_| TransportError::HeaderParse { header: "Range" })?;
-                Some(
-                    parse_range_header(text)
-                        .ok_or(TransportError::HeaderParse { header: "Range" })?,
-                )
-            }
-            None => None,
-        };
-
-        Ok(UploadChunkResponse {
-            status,
-            headers: resp_headers,
-            location,
-            range,
-        })
-    }
-
-    async fn patch_chunk_stream(
-        &self,
-        url: &str,
-        headers: HeaderMap,
-        stream: Self::BodyStream,
-        byte_range: (u64, u64),
-    ) -> Result<UploadChunkResponse, TransportError> {
-        let bytes = stream
-            .try_collect::<Vec<Bytes>>()
-            .await?
-            .into_iter()
-            .flat_map(|b| b.to_vec())
-            .collect::<Vec<u8>>();
-        self.patch_chunk(url, headers, Bytes::from(bytes), byte_range)
-            .await
-    }
-
-    async fn put_chunk_finish(
-        &self,
-        url: &str,
-        mut headers: HeaderMap,
-        final_chunk: Option<(Bytes, (u64, u64))>,
-    ) -> Result<StatusCode, TransportError> {
-        if let Some((bytes, byte_range)) = final_chunk {
-            let range_str = format!("{}-{}", byte_range.0, byte_range.1);
-            if let Ok(val) = HeaderValue::from_str(&range_str) {
-                headers.insert("Content-Range", val);
-            }
-            self.put_bytes(url, headers, bytes).await
-        } else {
-            self.put_bytes(url, headers, Bytes::new()).await
-        }
-    }
-
     async fn put_bytes(
         &self,
         url: &str,
@@ -413,22 +279,6 @@ impl OciTransport for WorkerFetchTransport {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: Some(format!("Invalid status code {}", resp.status_code())),
         })
-    }
-
-    async fn put_stream(
-        &self,
-        url: &str,
-        headers: HeaderMap,
-        stream: Self::BodyStream,
-        _content_len: u64,
-    ) -> Result<StatusCode, TransportError> {
-        let bytes = stream
-            .try_collect::<Vec<Bytes>>()
-            .await?
-            .into_iter()
-            .flat_map(|b| b.to_vec())
-            .collect::<Vec<u8>>();
-        self.put_bytes(url, headers, Bytes::from(bytes)).await
     }
 
     async fn delete(&self, url: &str, headers: HeaderMap) -> Result<StatusCode, TransportError> {

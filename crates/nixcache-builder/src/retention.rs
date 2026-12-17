@@ -389,7 +389,7 @@ pub async fn run_retained_gc(
     let started = Instant::now();
     let mut report = GcReport::new(args.report_format, args.report_file.as_deref())?;
     if args.report_format == GcReportFormat::Human {
-        report.emit(json!({"event":"started", "retentionDays":args.resolve_retention_days(), "dryRun":args.dry_run}));
+        report.emit(json!({"event":"started", "retentionDays":args.resolve_retention_days(), "dryRun":args.resolve_dry_run()}));
     }
     let result = retained_gc(args, repo, registry, credentials.into(), &mut report).await;
     if args.report_format == GcReportFormat::Human {
@@ -424,19 +424,6 @@ async fn retained_gc(
     } else {
         Progress::default()
     };
-    if args.check_permissions {
-        if args.dry_run {
-            return Err(invalid("check-permissions cannot be combined with dry-run"));
-        }
-        progress
-            .wait(
-                "检查包版本删除权限",
-                oci.retention().check_delete_permission(),
-            )
-            .await?;
-        info!("NAR package-version deletion permission verified using an empty probe");
-        return Ok(());
-    }
     if args.max_deletions == 0 {
         return Err(invalid("max-deletions must be positive"));
     }
@@ -502,8 +489,8 @@ async fn retained_gc(
         .map(|(digest, artifact)| (digest.clone(), artifact.clone()))
         .collect::<BTreeMap<_, _>>();
     let candidate_rows = candidates.iter().map(|(digest, artifact)| json!({"narDigest":digest,"manifestDigest":artifact.manifest_digest,"storedBytes":artifact.compressed_size,"storePaths":ledger.retired_paths.get(digest).cloned().unwrap_or_default()})).collect::<Vec<_>>();
-    output.emit(json!({"policy":"last-uploaded", "retentionDays":days, "expiredEntries":expired.len(), "expiredPaths":expired_paths.into_values().collect::<Vec<_>>(), "candidateNarVersions":candidates.len(), "candidateNars":candidate_rows, "eligibleCompressedBytes":candidates.values().map(|artifact|artifact.compressed_size).sum::<u64>(), "maxDeletions":args.max_deletions,"dryRun":args.dry_run}));
-    if args.dry_run {
+    output.emit(json!({"policy":"last-uploaded", "retentionDays":days, "expiredEntries":expired.len(), "expiredPaths":expired_paths.into_values().collect::<Vec<_>>(), "candidateNarVersions":candidates.len(), "candidateNars":candidate_rows, "eligibleCompressedBytes":candidates.values().map(|artifact|artifact.compressed_size).sum::<u64>(), "maxDeletions":args.max_deletions,"dryRun":args.resolve_dry_run()}));
+    if args.resolve_dry_run() {
         return Ok(());
     }
     if !candidates.is_empty() {
@@ -613,7 +600,7 @@ mod tests {
             arches: BTreeMap::from([(
                 system,
                 ArchSnapshot {
-                    root: ShardedArchCacheIndexData::new(system, "test/cache", "example.com"),
+                    root: ShardedArchCacheIndexData::new(system, "test/cache", "ghcr.io"),
                     descriptor: None,
                     baseline: HashMap::new(),
                     entries: HashMap::new(),
@@ -638,7 +625,7 @@ mod tests {
             },
         );
         let oci = OciClient::with_transport(
-            "example.com",
+            "ghcr.io",
             "test/cache",
             "",
             true,
@@ -647,7 +634,7 @@ mod tests {
         )
         .unwrap();
         let mut snapshot = empty_snapshot();
-        let mut ledger = UploadLedger::new("test/cache".into(), "example.com".into(), Utc::now());
+        let mut ledger = UploadLedger::new("test/cache".into(), "ghcr.io".into(), Utc::now());
         assert!(
             snapshot
                 .publish(&oci, "cache-index", &mut ledger, None, &Progress::default())
@@ -675,7 +662,7 @@ mod tests {
         use nixcache_oci::MockRouterTransport;
         let transport = MockRouterTransport::default();
         let oci = OciClient::with_transport(
-            "example.com",
+            "ghcr.io",
             "test/cache",
             "",
             true,
@@ -684,7 +671,7 @@ mod tests {
         )
         .unwrap();
         let mut snapshot = empty_snapshot();
-        let mut ledger = UploadLedger::new("test/cache".into(), "example.com".into(), Utc::now());
+        let mut ledger = UploadLedger::new("test/cache".into(), "ghcr.io".into(), Utc::now());
         snapshot
             .publish(&oci, "cache-index", &mut ledger, None, &Progress::default())
             .await

@@ -1,11 +1,10 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 use nixcache_core::{ShardDataPayload, ShardedArchCacheIndexData, SystemArch};
 use serde_json::Value;
 
-use super::{DeletionClient, PackageDeletionSummary};
+use super::{DeletionClient, PackageDeletionPreview};
 use crate::{
-    backend::{GitHubPackagesClient, RegistryDeletionStrategy},
     codec::IndexCodec,
     error::OciError,
     integrity::ContentDigest,
@@ -21,34 +20,29 @@ pub(super) const MAX_DELETION_BLOBS: usize = 2_000_000;
 
 #[derive(Debug, Clone)]
 pub(super) struct DeletionPlan {
-    pub(super) tags: Vec<String>,
-    pub(super) manifests: HashMap<String, String>,
-    pub(super) blobs: HashMap<String, u64>,
+    tags: Vec<String>,
+    manifests: HashSet<String>,
+    blobs: HashSet<String>,
 }
 
 impl DeletionPlan {
-    pub(super) fn summary(&self) -> PackageDeletionSummary {
-        PackageDeletionSummary {
-            scope: super::PackageDeletionScope::TagReachableGraph,
-            counts_known: true,
+    pub(super) fn summary(&self) -> PackageDeletionPreview {
+        PackageDeletionPreview {
             tags_discovered: self.tags.len(),
             manifests_discovered: self.manifests.len(),
             blobs_discovered: self.blobs.len(),
-            ..PackageDeletionSummary::default()
         }
     }
 }
 
 impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
     pub(super) async fn discover_tag_reachable_graph(&self) -> Result<DeletionPlan, OciError> {
-        let mut tags = self.list_tags_for_deletion().await?;
-        tags.sort();
-        tags.dedup();
+        let tags = self.list_tags_for_deletion().await?;
 
         let mut plan = DeletionPlan {
             tags,
-            manifests: HashMap::new(),
-            blobs: HashMap::new(),
+            manifests: HashSet::new(),
+            blobs: HashSet::new(),
         };
         let mut pending = VecDeque::new();
         let mut queued_manifests = HashSet::new();
@@ -77,7 +71,7 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
         }
 
         while let Some((digest, body, source)) = pending.pop_front() {
-            if plan.manifests.contains_key(&digest) {
+            if plan.manifests.contains(&digest) {
                 continue;
             }
             if plan.manifests.len() >= MAX_DELETION_MANIFESTS {
@@ -86,7 +80,7 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
                 });
             }
             let artifact = parse_discovered_manifest(&body, &digest)?;
-            plan.manifests.insert(digest.clone(), body);
+            plan.manifests.insert(digest.clone());
 
             match artifact {
                 OciArtifactManifest::Index(index) => {
@@ -140,7 +134,6 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
                     add_blob(
                         &mut plan,
                         &manifest.config.digest,
-                        manifest.config.size,
                         &digest,
                         "config",
                         self.client.repo(),
@@ -150,7 +143,6 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
                         add_blob(
                             &mut plan,
                             &layer.digest,
-                            layer.size,
                             &digest,
                             "layer",
                             self.client.repo(),
@@ -193,7 +185,6 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
                                 add_blob(
                                     &mut plan,
                                     &shard_digest,
-                                    shard.compressed_size,
                                     &layer.digest,
                                     "shard",
                                     self.client.repo(),
@@ -240,17 +231,10 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
         Ok(plan)
     }
 
-    pub(super) async fn list_tags_for_deletion(&self) -> Result<Vec<String>, OciError> {
+    async fn list_tags_for_deletion(&self) -> Result<Vec<String>, OciError> {
         let mut tags = self.client.manifests().list_tags().await?.tags;
-        if tags.is_empty()
-            && self.client.capabilities().deletion_strategy
-                == RegistryDeletionStrategy::GitHubPackagesRestApi
-        {
-            let ghcr = GitHubPackagesClient::new(
-                self.client.transport().clone(),
-                self.client.token_manager().auth_token(),
-                self.client.repo(),
-            );
+        if tags.is_empty() {
+            let ghcr = self.client.github()?;
             for version in ghcr.list_package_versions().await? {
                 if let Some(metadata) = version.metadata
                     && let Some(container) = metadata.container
@@ -374,7 +358,6 @@ fn parse_discovered_manifest(body: &str, target: &str) -> Result<OciArtifactMani
 fn add_blob(
     plan: &mut DeletionPlan,
     digest: &str,
-    size: u64,
     target: &str,
     kind: &'static str,
     repo: &str,
@@ -386,12 +369,12 @@ fn add_blob(
             format!("manifest contains an invalid {kind} digest"),
         ));
     }
-    if plan.blobs.len() >= MAX_DELETION_BLOBS && !plan.blobs.contains_key(digest) {
+    if plan.blobs.len() >= MAX_DELETION_BLOBS && !plan.blobs.contains(digest) {
         return Err(OciError::DeletionObjectLimitExceeded {
             target: repo.to_string(),
         });
     }
-    plan.blobs.entry(digest.to_string()).or_insert(size);
+    plan.blobs.insert(digest.to_string());
     Ok(())
 }
 
@@ -410,12 +393,12 @@ fn add_nar_blobs(
                 "shard contains an invalid NAR digest",
             ));
         }
-        if plan.blobs.len() >= MAX_DELETION_BLOBS && !plan.blobs.contains_key(&digest) {
+        if plan.blobs.len() >= MAX_DELETION_BLOBS && !plan.blobs.contains(&digest) {
             return Err(OciError::DeletionObjectLimitExceeded {
                 target: repo.to_string(),
             });
         }
-        plan.blobs.entry(digest).or_insert(entry.nar_size);
+        plan.blobs.insert(digest);
     }
     Ok(())
 }

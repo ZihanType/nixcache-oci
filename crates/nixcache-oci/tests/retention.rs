@@ -5,14 +5,26 @@ use chrono::{Duration, Utc};
 use http::{HeaderMap, StatusCode};
 use nixcache_core::{NarArtifact, UploadLedger};
 use nixcache_oci::{
-    GhcrDriver, MockResponse, MockRouterTransport, NarDigest, NarReclaimStatus, OciClient,
+    MockResponse, MockRouterTransport, NarDigest, NarReclaimStatus, OciClient,
     UPLOAD_LEDGER_ANNOTATION, build_image_index,
 };
 use serde_json::{json, to_vec};
 
+fn versions(transport: &MockRouterTransport, rows: serde_json::Value) {
+    transport.add_route(
+        "GET",
+        "/orgs/test/packages/container/cache%2Fnix-cache/versions",
+        MockResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: Bytes::from(to_vec(&rows).unwrap()),
+        },
+    );
+}
+
 fn client(transport: MockRouterTransport) -> OciClient<MockRouterTransport> {
     OciClient::with_transport(
-        "example.com",
+        "ghcr.io",
         "test/cache",
         "",
         true,
@@ -25,7 +37,7 @@ fn client(transport: MockRouterTransport) -> OciClient<MockRouterTransport> {
 #[tokio::test]
 async fn committed_pointer_ignores_a_newer_uncommitted_ledger_tag() {
     let oci = client(MockRouterTransport::default());
-    let first = UploadLedger::new("test/cache".into(), "example.com".into(), Utc::now());
+    let first = UploadLedger::new("test/cache".into(), "ghcr.io".into(), Utc::now());
     let digest = oci.retention().write_ledger(&first).await.unwrap();
     let mut index = build_image_index(Vec::new(), "test");
     index
@@ -120,6 +132,10 @@ async fn large_orphan_nar_can_be_discovered_and_reclaimed_without_downloading_it
         .ensure_nar(&digest, compressed_size, false)
         .await
         .unwrap();
+    versions(
+        &transport,
+        json!([{"id":1,"name":artifact.manifest_digest,"created_at":"2020-01-01T00:00:00Z"}]),
+    );
     let mut known = BTreeMap::new();
     oci.retention()
         .discover_orphan_nars(&HashSet::new(), &mut known, Utc::now() + Duration::days(1))
@@ -128,7 +144,9 @@ async fn large_orphan_nar_can_be_discovered_and_reclaimed_without_downloading_it
     assert_eq!(known, BTreeMap::from([(digest.clone(), artifact)]));
     let report = oci
         .retention()
-        .reclaim_nars(&known, &HashSet::new(), 1)
+        .reclaim_nars_with_observer(&known, &HashSet::new(), 1, |_, _| {
+            versions(&transport, json!([]))
+        })
         .await
         .unwrap();
     assert_eq!(report.deleted, HashSet::from([digest]));
@@ -156,12 +174,11 @@ async fn extra_tags_do_not_extend_retention_but_managed_content_is_still_verifie
         headers: HeaderMap::new(),
         body: Bytes::from_static(br#"{"token":"test-token","expires_in":3600}"#),
     });
-    let oci = OciClient::new(
+    let oci = OciClient::with_transport(
         "ghcr.io",
         "test/cache",
         "fake-token",
         true,
-        GhcrDriver,
         transport.clone(),
         Default::default(),
     )
@@ -256,12 +273,11 @@ async fn ghcr_already_deleted_version_is_idempotently_checkpointed() {
             body: Bytes::from_static(b"[]"),
         },
     );
-    let oci = OciClient::new(
+    let oci = OciClient::with_transport(
         "ghcr.io",
         "test/cache",
         "fake-token",
         true,
-        GhcrDriver,
         transport.clone(),
         Default::default(),
     )
@@ -293,10 +309,10 @@ async fn ghcr_already_deleted_version_is_idempotently_checkpointed() {
 async fn ledger_namespace_mismatch_is_rejected_before_any_write() {
     let transport = MockRouterTransport::default();
     let oci = client(transport.clone());
-    let ledger = UploadLedger::new("other/cache".into(), "example.com".into(), Utc::now());
+    let ledger = UploadLedger::new("other/cache".into(), "ghcr.io".into(), Utc::now());
     assert!(oci.retention().write_ledger(&ledger).await.is_err());
     assert!(transport.put_requests.is_empty());
-    assert!(transport.posted_bodies.is_empty());
+    assert!(transport.request_urls.is_empty());
 }
 
 #[tokio::test]
@@ -311,12 +327,11 @@ async fn concurrent_missing_tag_observations_create_the_same_ghcr_version() {
             body: Bytes::from_static(br#"{"token":"test-token","expires_in":3600}"#),
         },
     );
-    let oci = OciClient::new(
+    let oci = OciClient::with_transport(
         "ghcr.io",
         "test/cache",
         "fake-token",
         true,
-        GhcrDriver,
         transport.clone(),
         Default::default(),
     )
@@ -359,9 +374,13 @@ async fn completed_deletions_are_observed_even_if_a_later_archive_fails() {
         .ensure_nar(&second, 43, false)
         .await
         .unwrap();
+    versions(
+        &transport,
+        json!([{"id":1,"name":one.manifest_digest},{"id":2,"name":two.manifest_digest}]),
+    );
     transport.add_route(
         "DELETE",
-        &format!("/manifests/{}", two.manifest_digest),
+        "/versions/2",
         MockResponse {
             status: StatusCode::FORBIDDEN,
             headers: HeaderMap::new(),
@@ -386,17 +405,24 @@ async fn completed_deletions_are_observed_even_if_a_later_archive_fails() {
 #[tokio::test]
 async fn a_retry_does_not_count_a_previously_deleted_version_again() {
     let transport = MockRouterTransport::default();
-    let oci = client(transport);
+    let oci = client(transport.clone());
     let digest = NarDigest::new_sha256(&"3".repeat(64)).unwrap();
     let artifact = oci
         .retention()
         .ensure_nar(&digest, 42, false)
         .await
         .unwrap();
+    versions(
+        &transport,
+        json!([{"id":1,"name":artifact.manifest_digest}]),
+    );
     let artifacts = BTreeMap::from([(digest.clone(), artifact)]);
     let first = oci
         .retention()
-        .reclaim_nars(&artifacts, &HashSet::new(), 100)
+        .reclaim_nars_with_observer(&artifacts, &HashSet::new(), 100, |_, _| {
+            versions(&transport, json!([]));
+            transport.stored_manifests.clear_sync();
+        })
         .await
         .unwrap();
     assert_eq!(first.deleted, HashSet::from([digest.clone()]));
@@ -424,12 +450,11 @@ async fn a_version_removed_after_enumeration_is_not_counted_as_this_run_deleting
         headers: HeaderMap::new(),
         body: Bytes::from_static(br#"{"token":"test-token","expires_in":3600}"#),
     });
-    let oci = OciClient::new(
+    let oci = OciClient::with_transport(
         "ghcr.io",
         "test/cache",
         "fake-token",
         true,
-        GhcrDriver,
         transport.clone(),
         Default::default(),
     )
@@ -482,39 +507,51 @@ async fn a_version_removed_after_enumeration_is_not_counted_as_this_run_deleting
 }
 
 #[tokio::test]
-async fn a_generic_registry_404_does_not_count_as_a_new_deletion() {
+async fn permission_probe_only_deletes_its_exclusive_empty_version() {
+    const TAG: &str = "nixcache-retention-permission-check";
     let transport = MockRouterTransport::default();
     let oci = client(transport.clone());
-    let digest = NarDigest::new_sha256(&"5".repeat(64)).unwrap();
-    let artifact = oci
-        .retention()
-        .ensure_nar(&digest, 42, false)
-        .await
-        .unwrap();
-    transport.add_route(
-        "DELETE",
-        &format!("/manifests/{}", artifact.manifest_digest),
-        MockResponse {
-            status: StatusCode::NOT_FOUND,
-            headers: HeaderMap::new(),
-            body: Bytes::new(),
-        },
-    );
-    let mut events = Vec::new();
-    let report = oci
-        .retention()
-        .reclaim_nars_with_observer(
-            &BTreeMap::from([(digest.clone(), artifact)]),
-            &HashSet::new(),
-            100,
-            |digest, status| events.push((digest.clone(), status)),
-        )
-        .await
-        .unwrap();
+    // 第一次列举尚未看到新版本，应保留探测清单供下一次核对。
+    versions(&transport, json!([]));
+    assert!(oci.retention().check_delete_permission().await.is_err());
+    assert!(transport.delete_requests.is_empty());
+    let (body, digest) = transport
+        .stored_manifests
+        .get_sync(TAG)
+        .unwrap()
+        .get()
+        .clone();
+    let manifest: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
-        events,
-        vec![(digest.clone(), NarReclaimStatus::AlreadyAbsent)]
+        manifest["layers"][0]["digest"],
+        manifest["config"]["digest"]
     );
-    assert!(report.deleted.is_empty());
-    assert_eq!(report.already_absent, HashSet::from([digest]));
+    assert_eq!(manifest["layers"][0]["size"], 2);
+
+    for response in [
+        manifest,
+        json!([
+            {"id": 7, "name":"sha256:cache", "metadata":{"container":{"tags":["cache-index"]}}},
+            {"id": 9, "name":digest, "metadata":{"container":{"tags":[TAG]}}}
+        ]),
+        json!([{"id": 7, "name":"sha256:cache", "metadata":{"container":{"tags":["cache-index"]}}}]),
+    ] {
+        transport.get_responses.push(MockResponse {
+            status: StatusCode::OK,
+            body: Bytes::from(to_vec(&response).unwrap()),
+            ..Default::default()
+        });
+    }
+    oci.retention().check_delete_permission().await.unwrap();
+    assert_eq!(transport.delete_requests.len(), 1);
+    assert!(
+        transport
+            .delete_requests
+            .pop()
+            .unwrap()
+            .ends_with("/versions/9")
+    );
+    while let Some((_, url)) = transport.request_urls.pop() {
+        assert!(!url.contains("cache-index") && !url.contains("upload-ledger"));
+    }
 }

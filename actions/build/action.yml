@@ -1,6 +1,12 @@
 name: 'NixCache OCI Build Worker'
 description: 'Build Nix targets on this matrix runner, upload NAR blobs to GHCR, and output a Build Receipt artifact'
 inputs:
+  registry:
+    description: 已移除，请删除该参数
+    default: __unset__
+  registry-kind:
+    description: 已移除，请删除该参数
+    default: __unset__
   check-official-cache:
     description: 查询官方缓存元数据，验证第三方产物可由官方提供时跳过上传
     default: 'true'
@@ -30,14 +36,6 @@ inputs:
     description: 'Space-separated list of attribute paths to build (only for mode: non-flake)'
     required: false
     default: ''
-  registry:
-    description: 'OCI Registry to push cache to'
-    required: false
-    default: 'ghcr.io'
-  registry-kind:
-    description: 'OCI Registry backend kind (ghcr, docker_hub, aws_ecr, gcp_artifact_registry, azure_acr, generic_oci). Leave empty to autodetect from registry host.'
-    required: false
-    default: ''
   repo:
     description: 'Target repository name (owner/repo)'
     required: false
@@ -65,6 +63,13 @@ inputs:
 runs:
   using: 'composite'
   steps:
+    - name: 检查 GHCR 配置
+      shell: bash
+      env:
+        CACHE_REPO: ${{ inputs.repo }}
+        REMOVED_REGISTRY: ${{ inputs.registry }}
+        REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
+      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
     - name: Verify Nix Installation
       shell: bash
       run: |
@@ -92,8 +97,6 @@ runs:
         NIXCACHE_FILE: ${{ inputs.file }}
         NIXCACHE_ATTRIBUTES: ${{ inputs.attributes }}
         NIXCACHE_REPO: ${{ inputs.repo }}
-        NIXCACHE_REGISTRY: ${{ inputs.registry }}
-        NIXCACHE_REGISTRY_KIND: ${{ inputs.registry-kind }}
         NIXCACHE_STRICT: ${{ inputs.strict }}
         NIXCACHE_EXPORT_CONCURRENCY: ${{ inputs.export-concurrency }}
         NIXCACHE_OUTPUT_RECEIPT: ${{ runner.temp }}/receipt-${{ inputs.system != '' && inputs.system || runner.os }}.json

@@ -39,7 +39,7 @@ id = "your-kv-namespace-id"
 
 ### 3. 配置环境变量 (`wrangler.toml`)
 打开 [wrangler.toml](./wrangler.toml) 并根据您的需求修改环境变量：
-- `NIXCACHE_REGISTRY` (选填): OCI 托管源，默认 `ghcr.io`。
+- 开发版固定读取 `ghcr.io`。请删除 `NIXCACHE_REGISTRY` 和 `NIXCACHE_REGISTRY_KIND`，显式设置会报错。仓库名只接受 `owner/repo`，Worker 自动追加 `/nix-cache`。
 - `NIXCACHE_UPSTREAM` (选填): 多个上游缓存源（如 `https://cache.nixos.org`），以空格或逗号分隔。
 - `NIXCACHE_INDEX_TTL` (选填): 索引在 KV 和内存中的最大缓存时间（默认 300 秒）。
 - `NIXCACHE_BASELINE_TAG` (选填): OCI baseline tag，生产默认 `cache-index`。

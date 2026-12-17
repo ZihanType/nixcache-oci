@@ -21,7 +21,7 @@ const temp = mkdtempSync(join(tmpdir(), 'nixcache-retention-'));
 const bin = env.BUILDER_BIN;
 const proxyBin = env.PROXY_BIN;
 assert.ok(bin && proxyBin);
-const childEnv = { ...env, NIXCACHE_REPO: repo, NIXCACHE_REGISTRY: 'ghcr.io', RUST_LOG: 'off', NIXCACHE_OUT_LINK: join(temp, 'absent-*'), NIXCACHE_UPLOAD_JOURNAL: join(temp, 'uploads.jsonl'), NIXCACHE_METADATA_CACHE_DIR: join(temp, 'metadata-cache') };
+const childEnv = { ...env, NIXCACHE_REPO: repo, RUST_LOG: 'off', NIXCACHE_OUT_LINK: join(temp, 'absent-*'), NIXCACHE_UPLOAD_JOURNAL: join(temp, 'uploads.jsonl'), NIXCACHE_METADATA_CACHE_DIR: join(temp, 'metadata-cache') };
 let token, tokenTime = 0, proxy;
 const hash = bytes => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 const storeHash = path => path.split('/').at(-1).slice(0, 32);

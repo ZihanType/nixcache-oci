@@ -1,6 +1,18 @@
 name: 'NixCache OCI Garbage Collector'
 description: 'Perform cross-architecture graph reachability garbage collection on cache-index'
 inputs:
+  registry:
+    description: 已移除，请删除该参数
+    default: __unset__
+  registry-kind:
+    description: 已移除，请删除该参数
+    default: __unset__
+  delete-blobs:
+    description: 已移除，请删除该参数
+    default: __unset__
+  strict:
+    description: 已移除，请删除该参数
+    default: __unset__
   metrics:
     description: 记录请求正文并上传本次尝试的计量
     default: 'false'
@@ -24,26 +36,10 @@ inputs:
     description: 'Dry run mode (show what would be deleted without deleting)'
     required: false
     default: 'false'
-  delete-blobs:
-    description: 'Attempt physical OCI blob deletion'
-    required: false
-    default: 'false'
-  strict:
-    description: 'Strict error handling mode (default true)'
-    required: false
-    default: 'true'
   repo:
     description: 'Target repository name (owner/repo)'
     required: false
     default: ${{ github.repository }}
-  registry:
-    description: 'OCI Registry'
-    required: false
-    default: 'ghcr.io'
-  registry-kind:
-    description: 'OCI Registry backend kind (ghcr, docker_hub, aws_ecr, gcp_artifact_registry, azure_acr, generic_oci). Leave empty to autodetect from registry host.'
-    required: false
-    default: ''
   github-token:
     description: 'GitHub token with package write permissions'
     required: false
@@ -55,6 +51,15 @@ outputs:
 runs:
   using: 'composite'
   steps:
+    - name: 检查 GHCR 配置
+      shell: bash
+      env:
+        CACHE_REPO: ${{ inputs.repo }}
+        REMOVED_REGISTRY: ${{ inputs.registry }}
+        REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
+        REMOVED_DELETE_BLOBS: ${{ inputs.delete-blobs }}
+        REMOVED_STRICT: ${{ inputs.strict }}
+      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
     - name: Verify Nix Installation
       shell: bash
       run: |
@@ -78,12 +83,9 @@ runs:
         NIXCACHE_GC_POLICY: ${{ inputs.policy }}
         NIXCACHE_MAX_DELETIONS: ${{ inputs.max-deletions }}
         NIXCACHE_CHECK_PERMISSIONS: ${{ inputs.check-permissions }}
+        DRY_RUN_INPUT: ${{ inputs.dry-run }}
         NIXCACHE_RETENTION_DAYS: ${{ inputs.retention-days }}
-        NIXCACHE_DELETE_BLOBS: ${{ inputs.delete-blobs }}
-        NIXCACHE_STRICT: ${{ inputs.strict }}
         NIXCACHE_REPO: ${{ inputs.repo }}
-        NIXCACHE_REGISTRY: ${{ inputs.registry }}
-        NIXCACHE_REGISTRY_KIND: ${{ inputs.registry-kind }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         if [[ "$METRICS" == true ]]; then
@@ -91,6 +93,16 @@ runs:
           export NIXCACHE_UPLOAD_JOURNAL="$RUNNER_TEMP/nixcache-uploads/gc.jsonl"
         fi
         mkdir -p "$NIXCACHE_METADATA_CACHE_DIR"
+        for flag in "$NIXCACHE_CHECK_PERMISSIONS" "$DRY_RUN_INPUT"; do
+          if [[ "$flag" != true && "$flag" != false ]]; then
+            echo "::error::check-permissions and dry-run require true or false"
+            exit 1
+          fi
+        done
+        if [[ "$NIXCACHE_CHECK_PERMISSIONS" == true && "$DRY_RUN_INPUT" == true ]]; then
+          echo "::error::check-permissions cannot be combined with dry-run"
+          exit 1
+        fi
         EXTRA_ARGS=()
         if [[ "$NIXCACHE_GC_POLICY" == "last-uploaded" && "$NIXCACHE_CHECK_PERMISSIONS" != "true" ]]; then
           report=$(mktemp "$RUNNER_TEMP/nixcache-gc-report.XXXXXX")
@@ -98,16 +110,12 @@ runs:
           EXTRA_ARGS+=(--report-format human --report-file "$report")
         fi
         if [[ "$NIXCACHE_CHECK_PERMISSIONS" == "true" ]]; then
+          # 旧版工具的 reachable 策略会忽略探测开关，仅通过已支持探测的入口调用。
+          NIXCACHE_GC_POLICY=last-uploaded
           EXTRA_ARGS+=(--check-permissions)
         fi
-        if [[ "${{ inputs.dry-run }}" == "true" ]]; then
+        if [[ "$DRY_RUN_INPUT" == "true" ]]; then
           EXTRA_ARGS+=(--dry-run)
-        fi
-        if [[ "${{ inputs.delete-blobs }}" == "true" ]]; then
-          EXTRA_ARGS+=(--delete-blobs)
-        fi
-        if [[ "${{ inputs.strict }}" == "false" ]]; then
-          EXTRA_ARGS+=(--no-strict)
         fi
         
         nixcache-builder gc --policy "$NIXCACHE_GC_POLICY" --max-deletions "$NIXCACHE_MAX_DELETIONS" --retention-days "$NIXCACHE_RETENTION_DAYS" "${EXTRA_ARGS[@]}"

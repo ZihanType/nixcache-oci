@@ -2,13 +2,11 @@ name: 'NixCache OCI Setup & Session Init'
 description: 'Initialize local NixCache cascading proxy daemon, configure nix.conf, and snapshot store state'
 inputs:
   registry:
-    description: 'OCI Registry to fetch/push cache'
-    required: false
-    default: 'ghcr.io'
+    description: 已移除，请删除该参数
+    default: __unset__
   registry-kind:
-    description: 'OCI Registry backend kind (ghcr, docker_hub, aws_ecr, gcp_artifact_registry, azure_acr, generic_oci). Leave empty to autodetect from registry host.'
-    required: false
-    default: ''
+    description: 已移除，请删除该参数
+    default: __unset__
   repo:
     description: 'Target repository name (owner/repo)'
     required: false
@@ -35,6 +33,13 @@ inputs:
 runs:
   using: 'composite'
   steps:
+    - name: 检查 GHCR 配置
+      shell: bash
+      env:
+        CACHE_REPO: ${{ inputs.repo }}
+        REMOVED_REGISTRY: ${{ inputs.registry }}
+        REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
+      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
     - name: Verify Nix Installation
       shell: bash
       run: |
@@ -54,8 +59,6 @@ runs:
       env:
         NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
         NIXCACHE_REPO: ${{ inputs.repo }}
-        NIXCACHE_REGISTRY: ${{ inputs.registry }}
-        NIXCACHE_REGISTRY_KIND: ${{ inputs.registry-kind }}
         NIXCACHE_BASELINE_TTL: ${{ inputs.baseline-ttl }}
         NIXCACHE_BASELINE_TAG: ${{ inputs.baseline-tag }}
         NIXCACHE_UPSTREAM: ${{ inputs.upstream }}

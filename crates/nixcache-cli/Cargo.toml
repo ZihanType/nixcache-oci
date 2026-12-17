@@ -3,6 +3,9 @@ name = "nixcache-cli"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+test-ghcr = ["nixcache-oci/test-ghcr"]
+
 [dependencies]
 nixcache-core = { workspace = true }
 nixcache-oci = { workspace = true }

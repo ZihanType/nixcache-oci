@@ -15,7 +15,7 @@ use web_time::Instant;
 
 use crate::{
     auth::{BearerChallenge, RegistryCredentials},
-    backend::{RegistryEndpoint, driver::OciDriver},
+    backend::{RegistryEndpoint, canonical_repository, ghcr::PACKAGE_SUFFIX},
     error::{OciError, TokenError},
     transport::OciTransport,
 };
@@ -51,7 +51,6 @@ pub struct TokenManager {
     repo: String,
     credentials: RegistryCredentials,
     write_access: bool,
-    driver: OciDriver,
     flights: FlightRegistry,
     clock: Arc<dyn Clock>,
 }
@@ -62,37 +61,35 @@ impl TokenManager {
         repo: &str,
         credentials: impl Into<RegistryCredentials>,
         write_access: bool,
-        driver: impl Into<OciDriver>,
-    ) -> Self {
-        Self::new_with_clock(
+    ) -> Result<Self, OciError> {
+        Ok(Self::new_with_clock(
             endpoint,
-            repo,
+            canonical_repository(repo)?,
             credentials,
             write_access,
-            driver,
             Arc::new(SystemClock),
-        )
+        ))
     }
 
     fn new_with_clock(
         endpoint: &RegistryEndpoint,
-        repo: &str,
+        repo: String,
         credentials: impl Into<RegistryCredentials>,
         write_access: bool,
-        driver: impl Into<OciDriver>,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        let driver = driver.into();
-        let clean_repo = driver.canonicalize_repository(repo);
         Self {
             endpoint: endpoint.clone(),
-            repo: clean_repo,
+            repo,
             credentials: credentials.into(),
             write_access,
-            driver,
             flights: FlightRegistry::new(),
             clock,
         }
+    }
+
+    pub(crate) fn repo(&self) -> &str {
+        &self.repo
     }
 
     pub(crate) fn auth_token(&self) -> &str {
@@ -100,11 +97,16 @@ impl TokenManager {
     }
 
     pub(crate) fn default_scope(&self) -> String {
-        self.driver.format_auth_scope(&self.repo, self.write_access)
+        let action = if self.write_access {
+            "pull,push"
+        } else {
+            "pull"
+        };
+        format!("repository:{}/{PACKAGE_SUFFIX}:{action}", self.repo)
     }
 
     pub(crate) fn default_service(&self) -> &str {
-        self.endpoint.service_name()
+        self.endpoint.authority()
     }
 
     pub(crate) async fn cached_token(&self) -> Option<Arc<str>> {
@@ -141,10 +143,9 @@ impl TokenManager {
 
     fn validate_challenge(&self, challenge: &BearerChallenge) -> Result<(), OciError> {
         challenge.validate()?;
-        if challenge.is_insecure_non_localhost() && self.credentials.has_secret() {
+        if !self.endpoint.same_origin(&challenge.realm) {
             return Err(OciError::AuthChallengeInvalid {
-                details: "refusing to send long-lived credentials to an insecure token realm"
-                    .to_string(),
+                details: "token realm must use the GHCR origin".into(),
             });
         }
         Ok(())
@@ -228,12 +229,8 @@ impl TokenManager {
     ) -> Result<(Arc<str>, Duration), OciError> {
         let token_url = challenge.token_url(self.default_service(), &self.default_scope());
         let mut headers = HeaderMap::new();
-        if let Some(secret) = self.credentials.secret()
-            && let Some(username) = self
-                .credentials
-                .username()
-                .or_else(|| self.driver.default_basic_username())
-        {
+        if let Some(secret) = self.credentials.secret() {
+            let username = self.credentials.username().unwrap_or("token");
             let auth_str = format!("{}:{}", username, secret);
             let b64 = STANDARD.encode(auth_str);
             let auth = HeaderValue::from_str(&format!("Basic {}", b64)).map_err(|_| {
@@ -305,10 +302,7 @@ mod tests {
     use super::TokenManager;
     use crate::{
         auth::BearerChallenge,
-        backend::{
-            RegistryEndpoint,
-            driver::{GhcrDriver, detect_driver},
-        },
+        backend::RegistryEndpoint,
         mock::{MockResponse, MockRouterTransport, MockTokenGate},
     };
 
@@ -344,8 +338,8 @@ mod tests {
 
     fn test_challenge() -> BearerChallenge {
         BearerChallenge::new(
-            "https://auth.example.test/token",
-            Some("test.registry.io".to_string()),
+            "https://ghcr.io/token",
+            Some("ghcr.io".to_string()),
             Some("repository:test/repo/nix-cache:pull,push".to_string()),
         )
         .unwrap()
@@ -366,20 +360,15 @@ mod tests {
     }
 
     fn test_endpoint() -> RegistryEndpoint {
-        RegistryEndpoint::parse("test.registry.io").unwrap()
+        RegistryEndpoint::parse("ghcr.io").unwrap()
     }
 
     #[tokio::test]
     async fn test_token_manager_singleflight_concurrent_storm() {
         let transport = Arc::new(make_test_transport());
-        let driver = detect_driver("test.registry.io");
-        let token_mgr = Arc::new(TokenManager::new(
-            &test_endpoint(),
-            "test/repo",
-            "secret_tok",
-            false,
-            driver,
-        ));
+        let token_mgr = Arc::new(
+            TokenManager::new(&test_endpoint(), "test/repo", "secret_tok", false).unwrap(),
+        );
 
         let mut handles = Vec::new();
         for _ in 0..50 {
@@ -409,9 +398,8 @@ mod tests {
     #[tokio::test]
     async fn test_token_manager_fast_path_cache_and_double_check() {
         let transport = make_test_transport();
-        let driver = detect_driver("test.registry.io");
         let token_mgr =
-            TokenManager::new(&test_endpoint(), "test/repo", "secret_tok", true, driver);
+            TokenManager::new(&test_endpoint(), "test/repo", "secret_tok", true).unwrap();
 
         // 第一次调用：执行网络 Fetch
         let t1 = token_mgr
@@ -443,14 +431,8 @@ mod tests {
             },
         );
 
-        let driver = detect_driver("test.registry.io");
-        let token_mgr = TokenManager::new(
-            &test_endpoint(),
-            "test/repo",
-            "fallback_token",
-            false,
-            driver,
-        );
+        let token_mgr =
+            TokenManager::new(&test_endpoint(), "test/repo", "fallback_token", false).unwrap();
 
         // 首次调用网络失败时直接返回错误，不把长期凭据冒充成 Bearer token。
         assert!(
@@ -494,14 +476,9 @@ mod tests {
         });
         let gate = MockTokenGate::new();
         transport.set_token_gate(gate.clone());
-        let driver = detect_driver("test.registry.io");
-        let token_mgr = Arc::new(TokenManager::new(
-            &test_endpoint(),
-            "test/repo",
-            "secret_tok",
-            false,
-            driver,
-        ));
+        let token_mgr = Arc::new(
+            TokenManager::new(&test_endpoint(), "test/repo", "secret_tok", false).unwrap(),
+        );
 
         let leader = {
             let mgr = Arc::clone(&token_mgr);
@@ -537,14 +514,9 @@ mod tests {
         let transport = Arc::new(make_test_transport());
         let gate = MockTokenGate::new();
         transport.set_token_gate(gate.clone());
-        let driver = detect_driver("test.registry.io");
-        let token_mgr = Arc::new(TokenManager::new(
-            &test_endpoint(),
-            "test/repo",
-            "secret_tok",
-            false,
-            driver,
-        ));
+        let token_mgr = Arc::new(
+            TokenManager::new(&test_endpoint(), "test/repo", "secret_tok", false).unwrap(),
+        );
 
         let leader = {
             let mgr = Arc::clone(&token_mgr);
@@ -575,9 +547,8 @@ mod tests {
     async fn test_token_manager_leader_panic_releases_flight() {
         let transport = make_test_transport();
         transport.set_panic_on_token(true);
-        let driver = detect_driver("test.registry.io");
         let token_mgr =
-            TokenManager::new(&test_endpoint(), "test/repo", "secret_tok", false, driver);
+            TokenManager::new(&test_endpoint(), "test/repo", "secret_tok", false).unwrap();
 
         let task = {
             let mgr = token_mgr.clone();
@@ -602,14 +573,9 @@ mod tests {
         let transport = Arc::new(make_test_transport());
         let gate = MockTokenGate::new();
         transport.set_token_gate(gate.clone());
-        let driver = detect_driver("test.registry.io");
-        let token_mgr = Arc::new(TokenManager::new(
-            &test_endpoint(),
-            "test/repo",
-            "secret_tok",
-            false,
-            driver,
-        ));
+        let token_mgr = Arc::new(
+            TokenManager::new(&test_endpoint(), "test/repo", "secret_tok", false).unwrap(),
+        );
 
         let leader = {
             let mgr = Arc::clone(&token_mgr);
@@ -655,13 +621,11 @@ mod tests {
             body: Bytes::from(r#"{"token":"after-expiry","expires_in":300}"#),
         });
         let clock = Arc::new(FakeClock::new());
-        let driver = detect_driver("test.registry.io");
         let token_mgr = TokenManager::new_with_clock(
             &test_endpoint(),
-            "test/repo",
+            "test/repo".into(),
             "secret_tok",
             false,
-            driver,
             clock.clone(),
         );
 
@@ -700,14 +664,9 @@ mod tests {
         });
         let gate = MockTokenGate::new();
         transport.set_token_gate(gate.clone());
-        let driver = detect_driver("test.registry.io");
-        let token_mgr = Arc::new(TokenManager::new(
-            &test_endpoint(),
-            "test/repo",
-            "secret_tok",
-            false,
-            driver,
-        ));
+        let token_mgr = Arc::new(
+            TokenManager::new(&test_endpoint(), "test/repo", "secret_tok", false).unwrap(),
+        );
 
         let initial = {
             let mgr = Arc::clone(&token_mgr);
@@ -738,10 +697,9 @@ mod tests {
     #[tokio::test]
     async fn test_token_manager_scope_and_write_access() {
         let transport = make_test_transport();
-        let driver = GhcrDriver;
         let ghcr_endpoint = RegistryEndpoint::parse("ghcr.io").unwrap();
-        let write_mgr = TokenManager::new(&ghcr_endpoint, "org/repo", "token", true, driver);
-        let read_mgr = TokenManager::new(&ghcr_endpoint, "org/repo", "token", false, driver);
+        let write_mgr = TokenManager::new(&ghcr_endpoint, "org/repo", "token", true).unwrap();
+        let read_mgr = TokenManager::new(&ghcr_endpoint, "org/repo", "token", false).unwrap();
 
         let t_write = write_mgr
             .get_token(&transport, &test_challenge())
@@ -757,9 +715,13 @@ mod tests {
     }
 
     #[test]
-    fn default_service_is_endpoint_authority_only() {
-        let endpoint = RegistryEndpoint::parse("http://127.0.0.1:5000/registry").unwrap();
-        let manager = TokenManager::new(&endpoint, "team/repo", "", false, detect_driver(""));
-        assert_eq!(manager.default_service(), "127.0.0.1:5000");
+    fn repository_named_nix_cache_still_has_a_package_suffix() {
+        let endpoint = RegistryEndpoint::parse("ghcr.io").unwrap();
+        let manager = TokenManager::new(&endpoint, "team/nix-cache", "", true).unwrap();
+        assert_eq!(manager.default_service(), "ghcr.io");
+        assert_eq!(
+            manager.default_scope(),
+            "repository:team/nix-cache/nix-cache:pull,push"
+        );
     }
 }

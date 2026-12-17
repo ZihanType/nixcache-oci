@@ -1,12 +1,12 @@
 #[cfg(not(unix))]
 use std::future;
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, process, time::Duration};
 
 use clap::Parser;
 use mimalloc::MiMalloc;
 use nixcache_cli::{
     AuthTokenArgs, CachePolicyArgs, DEFAULT_SERVER_LISTEN, DEFAULT_SERVER_PORT, OciTargetArgs,
-    ServerBindArgs,
+    ServerBindArgs, tool_version,
 };
 use nixcache_core::SystemArch;
 use nixcache_oci_backend::create_tokio_reqwest_client;
@@ -29,7 +29,7 @@ use proxy::{AppState, create_router};
 #[derive(Parser, Debug)]
 #[command(
     name = "nixcache-proxy",
-    version,
+    version = tool_version(env!("CARGO_PKG_VERSION")),
     about = "OCI-backed Nix Cache Proxy with 2-tier cascading resolution"
 )]
 struct Args {
@@ -79,12 +79,19 @@ async fn shutdown_signal() {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), ProxyError> {
+async fn main() {
+    if let Err(error) = run().await {
+        eprintln!("{error}");
+        process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), ProxyError> {
     tracing_subscriber::fmt::init();
 
     let args = Args::parse();
 
-    let (repo, registry) = args.oci.resolve("");
+    let (repo, registry) = args.oci.resolve("")?;
     let (listen, port) = args
         .bind
         .resolve(DEFAULT_SERVER_LISTEN, DEFAULT_SERVER_PORT);

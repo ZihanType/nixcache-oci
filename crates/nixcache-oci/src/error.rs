@@ -6,7 +6,7 @@ use nixcache_utils::CompressionError;
 use serde_json::Error as JsonError;
 use thiserror::Error;
 
-use crate::backend::{RegistryEndpointError, RegistryKind};
+use crate::backend::RegistryEndpointError;
 
 #[derive(Error, Debug)]
 pub enum TransportError {
@@ -137,12 +137,13 @@ pub enum OciError {
         details: String,
     },
 
-    #[error("Operation '{operation}' not supported on registry backend '{backend}': {reason}")]
-    OperationNotSupported {
-        operation: &'static str,
-        backend: RegistryKind,
-        reason: String,
-    },
+    #[error("Only ghcr.io is supported")]
+    InvalidRegistry,
+
+    #[error(
+        "Expected a GitHub repository in owner/repo format without the /nix-cache package suffix"
+    )]
+    InvalidRepository,
 
     #[error("Resource deletion failed for '{target}' with status {status}: {details}")]
     DeletionFailed {
@@ -178,33 +179,11 @@ pub enum OciError {
     #[error("Manifest fetch failed with HTTP {0}")]
     ManifestFetchFailed(StatusCode),
 
-    #[error(
-        "CAS optimistic concurrency precondition failed on tag '{tag}' (expected: {expected:?}, found: {actual:?})"
-    )]
-    CasPreconditionFailed {
-        tag: String,
-        expected: Option<String>,
-        actual: Option<String>,
-    },
-
-    #[error("Manifest CAS is not supported on registry backend '{backend}' for tag '{tag}'")]
-    CasUnsupported { tag: String, backend: RegistryKind },
+    #[error("Upload stream ended without a complete digest")]
+    UploadDigestUnavailable,
 
     #[error("Upload session location missing in 202 Accepted response")]
     UploadLocationMissing,
-
-    #[error("Upload stream ended before a complete digest was observed")]
-    UploadDigestUnavailable,
-
-    #[error("Invalid upload session range: {details}")]
-    UploadRangeInvalid { details: String },
-
-    #[error("Resumable chunked upload failed after {attempts} attempts: {source}")]
-    ResumableUploadFailed {
-        attempts: usize,
-        #[source]
-        source: Box<OciError>,
-    },
 
     #[error("Sub-manifest descriptor '{digest}' not found in multi-arch index")]
     SubManifestMissing { digest: String },

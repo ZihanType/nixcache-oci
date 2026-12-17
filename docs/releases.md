@@ -21,9 +21,24 @@
 | 本仓库检出后的工作流 | `./install` | `./actions/install` |
 | 单机构建并发布 | `ZihanType/nixcache-oci@v3.3.1` | 依次调用 `actions/build` 和 `actions/promote` |
 
-其余子 Action 也在名称前加 `actions/`，输入和输出保持不变。迁移无需改动生产索引、上传时间账本或 NAR。
+其余子 Action 也在名称前加 `actions/`。迁移无需改动生产索引、上传时间账本或 NAR。
 
-旧根入口已移除。单机工作流把构建选项和签名私钥交给 `build`，两个步骤使用相同的目标仓库、注册表和可信公钥。`build` 将回执上传为工作流产物，`promote` 默认下载本轮名称匹配 `nixcache-receipt-*` 的全部回执。若同一工作流有多组独立发布，请分别下载各组回执，再用 `receipts-dir` 指向各自的目录，避免混合发布。
+旧根入口已移除。单机工作流把构建选项和签名私钥交给 `build`，两个步骤使用相同的目标仓库和可信公钥。`build` 将回执上传为工作流产物，`promote` 默认下载本轮名称匹配 `nixcache-receipt-*` 的全部回执。若同一工作流有多组独立发布，请分别下载各组回执，再用 `receipts-dir` 指向各自的目录，避免混合发布。
+
+## GHCR 配置迁移
+
+以下变更适用于开发版。固定使用 `v3.3.1` 的工作流可在升级时一起调整。已有 GHCR 包、索引和上传时间账本无需迁移。其他注册表中的数据不会自动转入 GHCR。
+
+| 位置 | 升级时的操作 |
+| --- | --- |
+| CLI | 删除 `--registry` 和 `--registry-kind`，用 `--repo owner/repo` 指定目标 |
+| Action | 删除 `with.registry` 和 `with.registry-kind`，保留 `repo` 和 GitHub 令牌 |
+| 命令环境、Worker 和部署脚本 | 删除 `NIXCACHE_REGISTRY` 和 `NIXCACHE_REGISTRY_KIND`，保留 `NIXCACHE_REPO`。仍可用 `REGISTRY_USERNAME` 或 `OCI_USERNAME` 设置用户名 |
+| `gc` 和 `purge` | 删除 `--delete-blobs`、`--strict`、`--no-strict` 及对应 Action 输入和环境变量 `NIXCACHE_DELETE_BLOBS`、`NIXCACHE_STRICT`。构建严格模式和闭包校验保持原样 |
+
+旧配置即使与 GHCR 默认值相同也会在读写前报错。仓库名只接受两段，不能传入主机名或缓存包全路径。例如 `team/nix-cache` 对应的包为 `ghcr.io/team/nix-cache/nix-cache`。两种 GC 策略都支持独立的 `--check-permissions`，该操作会写入空探测产物，与 `--dry-run` 互斥。
+
+`public-nix-ci` 升级 Worker 核心时，还要从 `nix-cache/prepare-workers.mjs` 生成的配置中删除 `NIXCACHE_REGISTRY`。原有 Nix 上游缓存和网关配置可继续使用。
 
 ## 直接安装发行工具
 

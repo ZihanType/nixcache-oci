@@ -5,7 +5,7 @@ use nixcache_core::{
     build_nar_lookup_map, calculate_shard_id, diff_shard_descriptors, extract_nar_basename,
     extract_store_hash,
 };
-use nixcache_oci::OciClient;
+use nixcache_oci::{GHCR_HOST, OciClient};
 use serde::{Deserialize, Serialize};
 use worker::{Env, js_sys::Date};
 
@@ -54,7 +54,6 @@ pub struct NarInfoLookupResult {
 
 #[derive(Clone, Debug)]
 pub struct WorkerProxyConfig {
-    pub registry: String,
     pub repo: String,
     pub baseline_tag: String,
     pub kv_binding: String,
@@ -66,7 +65,6 @@ pub struct WorkerProxyConfig {
 impl Default for WorkerProxyConfig {
     fn default() -> Self {
         Self {
-            registry: "ghcr.io".to_string(),
             repo: String::new(),
             baseline_tag: "cache-index".to_string(),
             kv_binding: DEFAULT_KV_BINDING.to_string(),
@@ -123,7 +121,7 @@ impl CacheStore {
         root.validate_for(
             &self.config.target_system,
             &self.config.repo,
-            &self.config.registry,
+            GHCR_HOST,
             self.oci_client.limits(),
         )?;
         Ok(())
@@ -490,7 +488,7 @@ impl CacheStore {
                     ShardedArchCacheIndexData::new(
                         self.config.target_system,
                         &self.config.repo,
-                        &self.config.registry,
+                        GHCR_HOST,
                     ),
                     String::new(),
                 )
@@ -586,7 +584,7 @@ impl CacheStore {
                     ShardedArchCacheIndexData::new(
                         self.config.target_system,
                         &self.config.repo,
-                        &self.config.registry,
+                        GHCR_HOST,
                     ),
                     String::new(),
                 )
@@ -665,7 +663,7 @@ impl CacheStore {
         RemoteStatus {
             remote_connected,
             remote_error,
-            registry: self.config.registry.clone(),
+            registry: GHCR_HOST.into(),
             repo: self.config.repo.clone(),
             baseline_tag: self.config.baseline_tag.clone(),
             tier0_hot_entries: 0,
@@ -753,7 +751,6 @@ mod tests {
     #[test]
     fn test_worker_proxy_config_default() {
         let config = WorkerProxyConfig::default();
-        assert_eq!(config.registry, "ghcr.io");
         assert_eq!(config.baseline_tag, "cache-index");
         assert_eq!(config.kv_binding, "NIXCACHE_KV");
         assert_eq!(config.baseline_ttl_secs, 300);

@@ -10,25 +10,18 @@ pub mod mock;
 pub mod range;
 pub mod token;
 pub mod transport;
-pub mod upload;
 
 pub use auth::{
     BearerChallenge, RegistryCredentials, parse_www_authenticate, parse_www_authenticate_value,
 };
 pub use backend::{
-    AwsEcrDriver, AzureAcrDriver, BlobUploadStrategy, DockerHubDriver, GcpArtifactRegistryDriver,
-    GenericOciDriver, GhcrDriver, GitHubContainerMetadata, GitHubPackageVersion,
-    GitHubPackageVersionMetadata, GitHubPackagesClient, ManifestCasSupport, OciBackendDriver,
-    OciDriver, PackageDeletionSupport, RegistryCapabilities, RegistryDeletionStrategy,
-    RegistryEndpoint, RegistryEndpointError, RegistryKind, RegistryScheme, detect_driver,
-    driver_for_kind,
+    GHCR_HOST, GitHubContainerMetadata, GitHubPackageVersion, GitHubPackageVersionMetadata,
+    GitHubPackagesClient, RegistryEndpoint, RegistryEndpointError, canonical_repository,
 };
 pub use client::{
-    BlobClient, BlobDeletionOutcome, BlobDeletionTarget, DeletionBatchResult, DeletionClient,
-    DeletionFailure, DeletionFailureKind, DeletionObjectType, DeletionSummary, FetchedOciArtifact,
-    IndexClient, ManifestCasCondition, ManifestClient, ManifestDeletionOutcome, NarReclaimReport,
-    NarReclaimStatus, OciClient, PackageDeletionScope, PackageDeletionSummary, RetentionClient,
-    TagList, UPLOAD_LEDGER_ANNOTATION, UPLOAD_LEDGER_TAG,
+    BlobClient, DeletionClient, FetchedOciArtifact, IndexClient, ManifestClient, NarReclaimReport,
+    NarReclaimStatus, OciClient, PackageDeletionPreview, RetentionClient, TagList,
+    UPLOAD_LEDGER_ANNOTATION, UPLOAD_LEDGER_TAG,
 };
 pub use codec::{DEFAULT_ZSTD_COMPRESSION_LEVEL, DecodedIndex, IndexCodec};
 pub use error::{OciError, TokenError, TransportError};
@@ -43,9 +36,7 @@ pub use manifest::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use mock::MockTokenGate;
-pub use mock::{
-    MockPatchOutcome, MockPatchRequest, MockPutRequest, MockResponse, MockRouterTransport,
-};
+pub use mock::{MockPutRequest, MockResponse, MockRouterTransport};
 pub use nixcache_core::{
     BuildReceipt, BuildStats, CACHE_INDEX_VERSION, IndexEntry, JobSummaryMetadata, NUM_SHARDS,
     NarDigest, NarInfo, NarInfoMeta, OriginMetadata, RECEIPT_VERSION, RUN_SESSION_VERSION,
@@ -60,7 +51,6 @@ pub use token::TokenManager;
 /// drop 或尚未结束的流都不会暴露可用于 OCI 身份的部分 digest。
 pub use transport::{
     HashingStream, MetadataCacheStats, OciBlobStream, OciTransport, StreamHashState,
-    StreamHashStatus, UploadChunkResponse, VerifiedBlobStream, check_content_length,
-    collect_limited, parse_content_length, parse_range_header,
+    StreamHashStatus, VerifiedBlobStream, check_content_length, collect_limited,
+    parse_content_length,
 };
-pub use upload::{BlobPayload, UploadConfig};

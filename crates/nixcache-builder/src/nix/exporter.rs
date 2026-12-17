@@ -10,7 +10,7 @@ use async_compression::tokio::write::ZstdEncoder;
 use chrono::Utc;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{IndexEntry, NarDigest, NarInfoMeta, OriginMetadata, StoreHash, SystemArch};
-use nixcache_oci::{OciClient, OciError, TransportError, UploadConfig, backend::RegistryKind};
+use nixcache_oci::{OciClient, OciError, TransportError};
 use nixcache_oci_backend::ReqwestTransport;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -42,7 +42,6 @@ fn transient(error: &OciError) -> bool {
         | OciError::Transport(TransportError::HttpStatus { status, .. }) => {
             status.is_server_error() || status.as_u16() == 429
         }
-        OciError::ResumableUploadFailed { source, .. } => transient(source),
         _ => false,
     }
 }
@@ -81,8 +80,6 @@ pub struct ParallelExportConfig {
     pub signing_key_file: Option<String>,
     /// 是否在遇到单个产物导出失败时立即中止退出
     pub strict: bool,
-    /// OCI 上传底层配置
-    pub upload_config: UploadConfig,
     /// 目标平台系统架构
     pub system: SystemArch,
     /// 构建来源元数据
@@ -104,7 +101,6 @@ impl ParallelExportConfig {
             concurrency,
             signing_key_file: None,
             strict: false,
-            upload_config: UploadConfig::default(),
             system: SystemArch::detect_current(),
             origin: None,
         }
@@ -188,7 +184,6 @@ impl ParallelExporter {
         let concurrency = config.concurrency.max(1);
         let items_stream = stream::iter(items.iter().cloned().map(|item| {
             let oci_client = oci_client.clone();
-            let upload_config = config.upload_config.clone();
             let system = config.system;
             let origin = config.origin.clone();
 
@@ -196,14 +191,9 @@ impl ParallelExporter {
                 // 只重试当前失败路径，首次失败后分别等待两秒和四秒。
                 let mut delays = [2, 4].into_iter();
                 let res = loop {
-                    let result = Self::export_single_item_stream(
-                        &item,
-                        &oci_client,
-                        &upload_config,
-                        system,
-                        origin.clone(),
-                    )
-                    .await;
+                    let result =
+                        Self::export_single_item_stream(&item, &oci_client, system, origin.clone())
+                            .await;
                     if let Err(BuilderError::Oci(error)) = &result
                         && transient(error)
                         && let Some(seconds) = delays.next()
@@ -302,7 +292,6 @@ impl ParallelExporter {
     pub async fn export_single_item_stream(
         item: &NixPathInfoItem,
         oci_client: &OciClient<ReqwestTransport>,
-        upload_config: &UploadConfig,
         system: SystemArch,
         origin: Option<OriginMetadata>,
     ) -> Result<ExportedStorePath, BuilderError> {
@@ -355,11 +344,7 @@ impl ParallelExporter {
         let reader_stream = ReaderStream::new(reader);
         let oci_stream = Box::pin(reader_stream.map_err(TransportError::Io));
 
-        // 核心流式入口按每个逻辑分块使用 upload_config.max_retry_attempts 重试。
-        let (nar_digest, nar_size) = oci_client
-            .blobs()
-            .push_resumable(oci_stream, upload_config)
-            .await?;
+        let (nar_digest, nar_size) = oci_client.blobs().push_stream(oci_stream).await?;
 
         match compress_handle.await {
             Ok(Ok(())) => {}
@@ -425,12 +410,10 @@ impl ParallelExporter {
         };
         index_entry.validate_structure()?;
         // GHCR 原始 blob 没有可删除的包版本；为每个 NAR 建立受控单层清单。
-        if oci_client.kind() == RegistryKind::Ghcr {
-            oci_client
-                .retention()
-                .ensure_nar(&index_entry.nar_digest, nar_size, false)
-                .await?;
-        }
+        oci_client
+            .retention()
+            .ensure_nar(&index_entry.nar_digest, nar_size, false)
+            .await?;
 
         Ok(ExportedStorePath {
             store_hash,
@@ -767,7 +750,6 @@ mod tests {
             concurrency: 4,
             signing_key_file: None,
             strict: true,
-            upload_config: nixcache_oci::UploadConfig::default(),
             system: nixcache_core::SystemArch::from("x86_64-linux"),
             origin: Some(nixcache_core::OriginMetadata {
                 run_id: Some(42),
@@ -845,12 +827,11 @@ mod tests {
             .mount(&server)
             .await;
 
-        let oci = nixcache_oci_backend::create_tokio_reqwest_client_with_driver(
+        let oci = nixcache_oci_backend::create_tokio_reqwest_client(
             &host,
             "test/repo",
             "",
             true,
-            nixcache_oci::GhcrDriver,
             Default::default(),
         )
         .unwrap();
@@ -858,7 +839,6 @@ mod tests {
             concurrency: 2,
             signing_key_file: None,
             strict: true,
-            upload_config: nixcache_oci::UploadConfig::default(),
             system: nixcache_core::SystemArch::from("x86_64-linux"),
             origin: Some(nixcache_core::OriginMetadata {
                 run_id: Some(42),

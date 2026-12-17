@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 export NIXCACHE_UNSIGNED=true
-# test-purge-cas.sh — End-to-end integration test for Cache Purge & CAS Invalidation Workflow
+# test-purge.sh — End-to-end integration test for Cache Purge & Invalidation Workflow
 
 set -euo pipefail
 
@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 cd "$PROJECT_DIR"
 
-echo "=== Starting NixCache Purge & Invalidation CAS Integration Test ==="
+echo "=== Starting NixCache Purge & Invalidation Integration Test ==="
 
 TMP_DIR=$(mktemp -d /tmp/nixcache-purge-test-XXXXXX)
 export GITHUB_ENV="$TMP_DIR/github_env"
@@ -50,33 +50,9 @@ for _ in {1..20}; do
 done
 
 # 2. Build nixcache-builder binary
-find_binaries() {
-    if [[ -n "${BUILDER_BIN:-}" && -x "$BUILDER_BIN" ]]; then
-        echo ">>> Using builder binary from environment variable: BUILDER_BIN=$BUILDER_BIN"
-        return 0
-    fi
-
-    if [[ -n "${PRECOMPILED_BIN_DIR:-}" && -x "$PRECOMPILED_BIN_DIR/nixcache-builder" ]]; then
-        BUILDER_BIN="$PRECOMPILED_BIN_DIR/nixcache-builder"
-        echo ">>> Using precompiled builder binary from $PRECOMPILED_BIN_DIR"
-        return 0
-    fi
-
-    if command -v nixcache-builder &>/dev/null && [[ "${FORCE_BUILD:-false}" != "true" ]]; then
-        BUILDER_BIN="$(command -v nixcache-builder)"
-        echo ">>> Using builder binary found in PATH: $BUILDER_BIN"
-        return 0
-    fi
-
-    echo ">>> No pre-compiled binaries found. Building nixcache-builder binary..."
-    cargo build --bin nixcache-builder
-    BUILDER_BIN="./target/debug/nixcache-builder"
-}
-
-find_binaries
+source test/ghcr-tools.sh
 
 export NIXCACHE_REPO="testorg/testrepo"
-export NIXCACHE_REGISTRY="127.0.0.1:${REGISTRY_PORT}"
 export GITHUB_TOKEN="dummy-token"
 
 # 3. Promote a dummy receipt to establish initial baseline cache-index
@@ -229,16 +205,27 @@ fi
 echo ">>> Promoting initial receipt to establish baseline index..."
 "$BUILDER_BIN" promote --receipt "$RECEIPT_DIR/receipt-x86.json" --target-tag cache-index
 
+read_index() {
+    curl -fsS -H 'Accept: application/vnd.oci.image.index.v1+json' \
+        "http://127.0.0.1:${REGISTRY_PORT}/v2/${NIXCACHE_REPO}/nix-cache/manifests/cache-index"
+}
+before=$(read_index)
+
 # 4. Test Dry-Run Purge for lib1 with Cascade Dependents
 echo ">>> Testing Purge in Dry-Run mode for *lib1*..."
 "$BUILDER_BIN" purge --patterns "*lib1*" --cascade dependents --dry-run
+preview=$(read_index)
+[[ "$before" == "$preview" ]] || { echo "预览意外改写了生产索引" >&2; exit 1; }
 
 # 5. Test Actual Purge for lib1 with Cascade Dependents
-echo ">>> Executing actual Purge for *lib1* with cascade dependents and strict mode..."
-"$BUILDER_BIN" purge --patterns "*lib1*" --cascade dependents --delete-blobs
+echo ">>> Executing actual Purge for *lib1* with cascade dependents..."
+"$BUILDER_BIN" purge --patterns "*lib1*" --cascade dependents
+after=$(read_index)
+[[ "$before" != "$after" ]] || { echo "按条件清理未更新生产索引" >&2; exit 1; }
 
-# 6. Test Purge All to reset baseline
-echo ">>> Testing Purge All to clear baseline..."
-"$BUILDER_BIN" purge --all
+# 本地服务只模拟 OCI 接口，整包删除由 GitHub Packages 的模拟测试覆盖。
+"$BUILDER_BIN" purge --all --dry-run
+preview=$(read_index)
+[[ "$after" == "$preview" ]] || { echo "整包预览意外改写了生产索引" >&2; exit 1; }
 
-echo "=== NixCache Purge & Invalidation CAS Integration Test PASSED Successfully! ==="
+echo "=== NixCache Purge & Invalidation Integration Test PASSED Successfully! ==="

@@ -1,11 +1,4 @@
-pub use nixcache_oci::{
-    BearerChallenge, PackageDeletionSupport, RegistryCredentials,
-    backend::{
-        AwsEcrDriver, AzureAcrDriver, BlobUploadStrategy, DockerHubDriver,
-        GcpArtifactRegistryDriver, GenericOciDriver, GhcrDriver, OciBackendDriver, OciDriver,
-        RegistryCapabilities, RegistryKind, detect_driver, driver_for_kind,
-    },
-};
+pub use nixcache_oci::{BearerChallenge, RegistryCredentials};
 
 #[cfg(feature = "tokio-reqwest")]
 #[path = "metadata-cache.rs"]
@@ -20,7 +13,4 @@ mod upload_journal;
 pub mod tokio_reqwest;
 
 #[cfg(feature = "tokio-reqwest")]
-pub use tokio_reqwest::{
-    ReqwestTransport, create_tokio_reqwest_client, create_tokio_reqwest_client_from_kind,
-    create_tokio_reqwest_client_with_driver,
-};
+pub use tokio_reqwest::{ReqwestTransport, create_tokio_reqwest_client};

@@ -11,9 +11,8 @@ use nixcache_core::{NarArtifact, NarDigest, UploadLedger};
 use nixcache_utils::ZstdCodec;
 use serde_json::Value;
 
-use super::{OciClient, deletion::ManifestDeletionOutcome, endpoint};
+use super::{OciClient, endpoint};
 use crate::{
-    backend::{GitHubPackagesClient, RegistryKind},
     error::OciError,
     integrity::ContentDigest,
     manifest::{
@@ -58,14 +57,6 @@ pub fn nar_tag(digest: &NarDigest) -> String {
 impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
     pub(super) fn new(client: &'a OciClient<T>) -> Self {
         Self { client }
-    }
-
-    fn github(&self) -> GitHubPackagesClient<T> {
-        GitHubPackagesClient::new(
-            self.client.transport().clone(),
-            self.client.token_manager().auth_token(),
-            self.client.repo(),
-        )
     }
 
     async fn manifest(
@@ -162,11 +153,9 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         }
         self.client.blobs().ensure_empty_config().await?;
         let mut manifest = artifact_manifest(NAR_KIND, NAR_MEDIA_TYPE, digest.as_str(), size);
-        if self.client.kind() == RegistryKind::Ghcr {
-            // 清单仅由内容决定。两个上传者同时看到 tag 缺失，也只能创建同一个版本。
-            // GHCR 孤立版本的年龄使用服务端 created_at，不把当前时间或运行仓库写入清单。
-            manifest.annotations = Some(HashMap::from([(MANAGED_KIND.into(), NAR_KIND.into())]));
-        }
+        // 清单仅由内容决定。两个上传者同时看到 tag 缺失，也只能创建同一个版本。
+        // GHCR 孤立版本的年龄使用服务端 created_at，不把当前时间或运行仓库写入清单。
+        manifest.annotations = Some(HashMap::from([(MANAGED_KIND.into(), NAR_KIND.into())]));
         let json = canonical_json(&serde_json::to_value(&manifest)?);
         self.client.manifests().put(&tag, &json).await?;
         Ok(NarArtifact {
@@ -177,9 +166,6 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
 
     /// 只创建并删除固定的权限探测产物，不引用任何缓存 NAR。
     pub async fn check_delete_permission(&self) -> Result<(), OciError> {
-        if self.client.kind() != RegistryKind::Ghcr {
-            return Ok(());
-        }
         self.client.blobs().ensure_empty_config().await?;
         let candidate = artifact_manifest(
             "permission-check-v1",
@@ -202,7 +188,7 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
             self.client.manifests().put(CHECK_TAG, &json).await?;
             endpoint::compute_sha256_digest(json.as_bytes())
         };
-        let api = self.github();
+        let api = self.client.github()?;
         let versions = api.list_package_versions().await?;
         let version = versions
             .iter()
@@ -265,105 +251,62 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         if max_deletions == 0 {
             return Err(invalid("retention", "max deletions must be positive"));
         }
-        if self.client.kind() == RegistryKind::Ghcr {
-            let api = self.github();
-            let versions = api.list_package_versions().await?;
-            let mut deleted_ids = HashSet::new();
-            for (digest, artifact) in candidates {
-                if report.removed.len() >= max_deletions {
-                    break;
-                }
-                let tag = nar_tag(digest);
-                let matches: Vec<_> = versions
-                    .iter()
-                    .filter(|version| version.name == artifact.manifest_digest)
-                    .collect();
-                if matches.len() > 1 {
-                    return Err(invalid(&tag, "ambiguous package version digest"));
-                }
-                let Some(version) = matches.first() else {
-                    if self.manifest(&tag).await?.is_some() {
-                        return Err(invalid(
-                            &tag,
-                            "managed manifest exists but its package version is missing",
-                        ));
-                    }
-                    report.removed.insert(digest.clone());
-                    report.already_absent.insert(digest.clone());
-                    observe(digest, NarReclaimStatus::AlreadyAbsent);
-                    continue;
-                };
-                // 额外标签不延长保留期限；仍验证受控清单及内容，再删除整个版本。
-                let (manifest, _) = self
-                    .manifest(&artifact.manifest_digest)
-                    .await?
-                    .ok_or_else(|| invalid(&tag, "managed manifest missing before deletion"))?;
-                validate_nar(&manifest, digest, artifact.compressed_size)?;
-                // GitHub REST 的内容操作有次级速率限制；串行间隔 1 秒，保持在 80 次/分钟以内。
-                if !deleted_ids.is_empty() {
-                    self.client.transport().sleep(Duration::from_secs(1)).await;
-                }
-                let status = api.delete_package_version_status(version.id).await?;
-                deleted_ids.insert(version.id);
-                report.removed.insert(digest.clone());
-                if status == StatusCode::NOT_FOUND {
-                    report.already_absent.insert(digest.clone());
-                    observe(digest, NarReclaimStatus::AlreadyAbsent);
-                } else {
-                    report.deleted.insert(digest.clone());
-                    observe(digest, NarReclaimStatus::Deleted);
-                }
+        let api = self.client.github()?;
+        let versions = api.list_package_versions().await?;
+        let mut deleted_ids = HashSet::new();
+        for (digest, artifact) in candidates {
+            if report.removed.len() >= max_deletions {
+                break;
             }
-            if !deleted_ids.is_empty()
-                && api
-                    .list_package_versions()
-                    .await?
-                    .iter()
-                    .any(|version| deleted_ids.contains(&version.id))
-            {
-                return Err(invalid("retention", "deleted NAR versions still exist"));
+            let tag = nar_tag(digest);
+            let matches: Vec<_> = versions
+                .iter()
+                .filter(|version| version.name == artifact.manifest_digest)
+                .collect();
+            if matches.len() > 1 {
+                return Err(invalid(&tag, "ambiguous package version digest"));
             }
-        } else {
-            for (digest, artifact) in candidates.into_iter().take(max_deletions) {
-                let deleted =
-                    if let Some((manifest, _)) = self.manifest(&artifact.manifest_digest).await? {
-                        validate_nar(&manifest, digest, artifact.compressed_size)?;
-                        let outcome = self
-                            .client
-                            .deletion()
-                            .delete_manifest(&artifact.manifest_digest)
-                            .await?;
-                        // 先记录已接受的删除请求，后续验证出错也不能丢失本次结果。
-                        if outcome == ManifestDeletionOutcome::Deleted {
-                            observe(digest, NarReclaimStatus::Deleted);
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                // 不可变清单的本地副本只证明内容，不能证明删除后的远端存在性。
-                if self
-                    .client
-                    .manifests()
-                    .get_remote_with_digest(&artifact.manifest_digest)
-                    .await?
-                    .is_some()
-                {
+            let Some(version) = matches.first() else {
+                if self.manifest(&tag).await?.is_some() {
                     return Err(invalid(
-                        digest.as_str(),
-                        "NAR manifest still exists after deletion",
+                        &tag,
+                        "managed manifest exists but its package version is missing",
                     ));
                 }
                 report.removed.insert(digest.clone());
-                if deleted {
-                    report.deleted.insert(digest.clone());
-                } else {
-                    report.already_absent.insert(digest.clone());
-                    observe(digest, NarReclaimStatus::AlreadyAbsent);
-                }
+                report.already_absent.insert(digest.clone());
+                observe(digest, NarReclaimStatus::AlreadyAbsent);
+                continue;
+            };
+            // 额外标签不延长保留期限；仍验证受控清单及内容，再删除整个版本。
+            let (manifest, _) = self
+                .manifest(&artifact.manifest_digest)
+                .await?
+                .ok_or_else(|| invalid(&tag, "managed manifest missing before deletion"))?;
+            validate_nar(&manifest, digest, artifact.compressed_size)?;
+            // GitHub REST 的内容操作有次级速率限制；串行间隔 1 秒，保持在 80 次/分钟以内。
+            if !deleted_ids.is_empty() {
+                self.client.transport().sleep(Duration::from_secs(1)).await;
             }
+            let status = api.delete_package_version_status(version.id).await?;
+            deleted_ids.insert(version.id);
+            report.removed.insert(digest.clone());
+            if status == StatusCode::NOT_FOUND {
+                report.already_absent.insert(digest.clone());
+                observe(digest, NarReclaimStatus::AlreadyAbsent);
+            } else {
+                report.deleted.insert(digest.clone());
+                observe(digest, NarReclaimStatus::Deleted);
+            }
+        }
+        if !deleted_ids.is_empty()
+            && api
+                .list_package_versions()
+                .await?
+                .iter()
+                .any(|version| deleted_ids.contains(&version.id))
+        {
+            return Err(invalid("retention", "deleted NAR versions still exist"));
         }
         report.remaining = artifacts
             .keys()
@@ -393,9 +336,10 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
             if let Some((manifest, manifest_digest)) = self.manifest(&tag).await? {
                 validate_kind(&manifest, NAR_KIND, &tag)?;
                 // 未提交的上传可能仍在进行。孤立产物也必须超过保留期，不能立即删除。
-                let created = if self.client.kind() == RegistryKind::Ghcr {
+                let created = {
                     if github_versions.is_none() {
-                        github_versions = Some(self.github().list_package_versions().await?);
+                        github_versions =
+                            Some(self.client.github()?.list_package_versions().await?);
                     }
                     let Some(value) = github_versions
                         .as_ref()
@@ -409,13 +353,6 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
                     };
                     DateTime::parse_from_rfc3339(value)
                         .map_err(|_| invalid(&tag, "invalid GHCR NAR version creation timestamp"))?
-                } else {
-                    manifest
-                        .annotations
-                        .as_ref()
-                        .and_then(|values| values.get("org.opencontainers.image.created"))
-                        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-                        .ok_or_else(|| invalid(&tag, "orphan NAR has no creation timestamp"))?
                 };
                 if created >= cutoff {
                     continue;

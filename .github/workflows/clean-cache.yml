@@ -42,16 +42,6 @@ on:
           - 'exact'       # 仅自身
           - 'transitive'  # 前向依赖闭包
           - 'full'        # 双向全树
-      delete_blobs:
-        description: 'Attempt physical OCI Blob deletion'
-        required: false
-        default: false
-        type: boolean
-      strict:
-        description: 'Strict error handling mode (default true)'
-        required: false
-        default: true
-        type: boolean
       dry_run:
         description: 'Dry Run (Preview changes without applying)'
         required: true
@@ -83,13 +73,10 @@ jobs:
       - name: Execute Purge
         env:
           NIXCACHE_REPO: ${{ github.repository }}
-          NIXCACHE_REGISTRY: 'ghcr.io'
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           MODE="${{ github.event.inputs.purge_mode }}"
           DRY_RUN="${{ github.event.inputs.dry_run }}"
-          DELETE_BLOBS="${{ github.event.inputs.delete_blobs }}"
-          STRICT="${{ github.event.inputs.strict }}"
           CASCADE="${{ github.event.inputs.cascade }}"
           PATTERNS="${{ github.event.inputs.patterns }}"
           SYSTEM="${{ github.event.inputs.system }}"
@@ -98,12 +85,6 @@ jobs:
           ARGS=()
           if [[ "$DRY_RUN" == "true" ]]; then
             ARGS+=(--dry-run)
-          fi
-          if [[ "$DELETE_BLOBS" == "true" ]]; then
-            ARGS+=(--delete-blobs)
-          fi
-          if [[ "$STRICT" == "false" ]]; then
-            ARGS+=(--no-strict)
           fi
           if [[ -n "$CASCADE" ]]; then
             ARGS+=(--cascade "$CASCADE")

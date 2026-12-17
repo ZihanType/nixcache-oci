@@ -1,25 +1,17 @@
 use std::str::from_utf8;
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, StatusCode, header::IF_MATCH};
+use http::{HeaderValue, StatusCode};
 use serde::{Deserialize, Deserializer};
 use tracing::info;
 
 use super::{OciClient, endpoint};
 use crate::{
-    backend::ManifestCasSupport,
-    error::{OciError, TransportError},
+    error::OciError,
     integrity::{ContentDigest, verify_buffered_body},
     manifest::{EMPTY_CONFIG_DIGEST, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciArtifactManifest},
     transport::{OciTransport, parse_content_length},
 };
-
-/// Manifest 发布时使用的 CAS 前置条件。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ManifestCasCondition {
-    CreateOnly,
-    Match(String),
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchedOciArtifact {
@@ -57,7 +49,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
     }
 
     pub async fn get_with_digest(&self, tag: &str) -> Result<Option<(String, String)>, OciError> {
-        self.get_with_expected_size(tag, None, true).await
+        self.get_with_expected_size(tag, None).await
     }
 
     /// descriptor-aware manifest GET，用于校验 image index 中声明的 manifest size。
@@ -66,23 +58,14 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         reference: &str,
         expected_size: u64,
     ) -> Result<Option<(String, String)>, OciError> {
-        self.get_with_expected_size(reference, Some(expected_size), true)
+        self.get_with_expected_size(reference, Some(expected_size))
             .await
-    }
-
-    // 删除确认只接受实时 GET；本地副本和缺少摘要的 HEAD 均不能证明远端已不存在。
-    pub(super) async fn get_remote_with_digest(
-        &self,
-        reference: &str,
-    ) -> Result<Option<(String, String)>, OciError> {
-        self.get_with_expected_size(reference, None, false).await
     }
 
     async fn get_with_expected_size(
         &self,
         tag: &str,
         expected_size: Option<u64>,
-        allow_cache: bool,
     ) -> Result<Option<(String, String)>, OciError> {
         if let Some(expected_size) = expected_size
             && expected_size > self.client.limits().max_manifest_bytes()
@@ -100,8 +83,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             .then(|| ContentDigest::parse(tag))
             .transpose()?;
         // 可变 tag 必须实时读取；仅已知摘要的清单可以从缓存返回。
-        if allow_cache
-            && let Some(digest) = &request_digest
+        if let Some(digest) = &request_digest
             && let Some(bytes) = self
                 .client
                 .cached_metadata(
@@ -337,54 +319,6 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         }
     }
 
-    pub async fn put_cas(
-        &self,
-        tag: &str,
-        manifest: &str,
-        condition: ManifestCasCondition,
-    ) -> Result<(), OciError> {
-        self.ensure_cas_supported(tag)?;
-        if manifest.contains(EMPTY_CONFIG_DIGEST) {
-            self.client.blobs().ensure_empty_config().await?;
-        }
-        let url = endpoint::manifest_url(self.client.endpoint(), self.client.repo(), tag);
-        let mut headers = self.client.get_auth_headers().await?;
-        headers.insert(
-            "Content-Type",
-            HeaderValue::from_static(OCI_IMAGE_MANIFEST_MEDIA_TYPE),
-        );
-        let expected = insert_cas_condition(&mut headers, &condition)?;
-        let status = self
-            .client
-            .request_put_bytes_with_auth_retry(
-                &url,
-                headers,
-                Bytes::copy_from_slice(manifest.as_bytes()),
-                "push manifest with CAS",
-            )
-            .await?;
-        if matches!(
-            status,
-            StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT
-        ) {
-            return Err(OciError::CasPreconditionFailed {
-                tag: tag.to_string(),
-                expected,
-                actual: None,
-            });
-        }
-        if matches!(
-            status,
-            StatusCode::OK | StatusCode::CREATED | StatusCode::ACCEPTED
-        ) {
-            self.remember_manifest(manifest).await;
-            info!("Successfully pushed manifest for tag {}", tag);
-            Ok(())
-        } else {
-            Err(OciError::ManifestPushFailed(status))
-        }
-    }
-
     async fn remember_manifest(&self, manifest: &str) {
         if self.client.transport().metadata_cache_stats().is_none() {
             return;
@@ -396,34 +330,5 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         self.client
             .cache_metadata(&key, digest.as_str(), bytes)
             .await;
-    }
-
-    fn ensure_cas_supported(&self, tag: &str) -> Result<(), OciError> {
-        if self.client.capabilities().manifest_cas_support == ManifestCasSupport::IfMatch {
-            Ok(())
-        } else {
-            Err(OciError::CasUnsupported {
-                tag: tag.to_string(),
-                backend: self.client.kind(),
-            })
-        }
-    }
-}
-
-fn insert_cas_condition(
-    headers: &mut HeaderMap,
-    condition: &ManifestCasCondition,
-) -> Result<Option<String>, OciError> {
-    match condition {
-        ManifestCasCondition::CreateOnly => {
-            headers.insert("If-None-Match", HeaderValue::from_static("*"));
-            Ok(None)
-        }
-        ManifestCasCondition::Match(expected) => {
-            let value = HeaderValue::from_str(expected)
-                .map_err(|_| TransportError::HeaderParse { header: "If-Match" })?;
-            headers.insert(IF_MATCH, value);
-            Ok(Some(expected.clone()))
-        }
     }
 }

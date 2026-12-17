@@ -8,7 +8,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 cd "$PROJECT_DIR"
-BUILD_TARGET_DIR="${CARGO_TARGET_DIR:-$PROJECT_DIR/target}"
+BUILD_TARGET_DIR=$(cargo metadata --no-deps --format-version=1 | python3 -c 'import sys,json;print(json.load(sys.stdin)["target_directory"])')
 
 echo "=== Starting NixCache Schema v8 Sharding Scale & Concurrency Stress Test Suite ==="
 
@@ -121,24 +121,7 @@ for _ in {1..20}; do
 done
 
 # 5. 编译 nixcache-builder
-find_builder_binary() {
-    if [[ -n "${BUILDER_BIN:-}" && -x "$BUILDER_BIN" ]]; then
-        echo ">>> Using builder binary from environment variable: BUILDER_BIN=$BUILDER_BIN"
-        return 0
-    fi
-
-    if command -v nixcache-builder &>/dev/null && [[ "${FORCE_BUILD:-false}" != "true" ]]; then
-        BUILDER_BIN="$(command -v nixcache-builder)"
-        echo ">>> Using builder binary found in PATH: $BUILDER_BIN"
-        return 0
-    fi
-
-    echo ">>> Building nixcache-builder..."
-    cargo build --bin nixcache-builder
-    BUILDER_BIN="$BUILD_TARGET_DIR/debug/nixcache-builder"
-}
-
-find_builder_binary
+source test/ghcr-tools.sh
 
 # 6. 生成 10,000 条真实测试 Receipt 并执行 Promote 局部压实验证
 echo ">>> Simulating large receipt generation and OCI Promote Compaction..."
@@ -223,7 +206,6 @@ for batch_id in range(5):
         json.dump(receipt, f)
 PYEOF
 
-export NIXCACHE_REGISTRY="127.0.0.1:${REGISTRY_PORT}"
 export NIXCACHE_REPO="scale-test/cache"
 export GITHUB_TOKEN="dummy-token"
 

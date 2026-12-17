@@ -1,11 +1,12 @@
 use nixcache_oci::RegistryCredentials;
+use nixcache_oci_backend::create_tokio_reqwest_client;
 use tracing::info;
 
 use crate::{
     cli::{GcArgs, GcPolicy},
     error::BuilderError,
     purge::run_purge,
-    retention::run_retained_gc,
+    retention::{invalid, run_retained_gc},
 };
 
 /// 阶段 3: 跨平台垃圾回收阶段 (统一复用 purge 执行引擎)
@@ -15,17 +16,29 @@ pub async fn run_gc(
     registry: &str,
     credentials: impl Into<RegistryCredentials>,
 ) -> Result<(), BuilderError> {
+    // 在两种清理策略分流之前退出。探测不读取缓存索引，也不创建 GC 报告。
+    if args.check_permissions {
+        if args.resolve_dry_run() {
+            return Err(invalid(
+                "--check-permissions cannot be combined with --dry-run",
+            ));
+        }
+        let oci =
+            create_tokio_reqwest_client(registry, repo, credentials, true, Default::default())?;
+        oci.retention().check_delete_permission().await?;
+        info!("NAR package-version deletion permission verified using an empty probe");
+        return Ok(());
+    }
     if args.policy == GcPolicy::LastUploaded {
         return run_retained_gc(args, repo, registry, credentials).await;
     }
     let purge_args = args.to_purge_args();
     info!(
-        "Running multi-arch garbage collection via purge engine for {}/{} (retention: {} days, dry_run: {}, delete_blobs: {})",
+        "Running multi-arch garbage collection via purge engine for {}/{} (retention: {} days, dry_run: {})",
         registry,
         repo,
         args.resolve_retention_days(),
         purge_args.dry_run,
-        purge_args.delete_blobs
     );
 
     run_purge(&purge_args, repo, registry, credentials).await
@@ -38,6 +51,47 @@ mod tests {
     use nixcache_core::{
         IndexEntry, NarDigest, NarInfoMeta, StoreHash, SystemArch, evaluate_multi_arch_gc,
     };
+    use nixcache_oci::EMPTY_CONFIG_DIGEST;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    use super::{GcArgs, GcPolicy, run_gc};
+
+    #[tokio::test]
+    async fn permission_check_never_enters_either_gc_policy() {
+        for policy in [GcPolicy::Reachable, GcPolicy::LastUploaded] {
+            let server = MockServer::start().await;
+            Mock::given(method("HEAD"))
+                .and(path(format!(
+                    "/v2/team/nix-cache/nix-cache/blobs/{EMPTY_CONFIG_DIGEST}"
+                )))
+                .respond_with(ResponseTemplate::new(403))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut args = GcArgs {
+                policy,
+                check_permissions: true,
+                dry_run: true,
+                ..Default::default()
+            };
+            assert!(
+                run_gc(&args, "Team/Nix-Cache", &server.uri(), "")
+                    .await
+                    .is_err()
+            );
+            assert!(server.received_requests().await.unwrap().is_empty());
+            args.dry_run = false;
+            assert!(
+                run_gc(&args, "Team/Nix-Cache", &server.uri(), "")
+                    .await
+                    .is_err()
+            );
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+    }
 
     #[test]
     fn test_gc_multi_arch_aggregation() {

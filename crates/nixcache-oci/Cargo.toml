@@ -5,6 +5,8 @@ edition = "2024"
 
 [features]
 default = []
+# 仅供隔离测试使用，允许本机回环端口。
+test-ghcr = []
 loom = ["dep:loom"]
 
 [dependencies]

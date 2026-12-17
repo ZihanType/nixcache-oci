@@ -3,7 +3,7 @@ use std::{num::NonZeroUsize, path::PathBuf};
 use clap::{Parser, Subcommand, ValueEnum};
 use nixcache_cli::{
     AuthTokenArgs, CachePolicyArgs, CacheSelectorArgs, ListArgs, OciTargetArgs, PurgeArgs,
-    ServerBindArgs, SessionContextArgs, SigningKeyArgs,
+    ServerBindArgs, SessionContextArgs, SigningKeyArgs, tool_version,
 };
 use nixcache_utils::Env;
 
@@ -12,7 +12,7 @@ use crate::nix::{BuildMode, CaptureMode};
 #[derive(Parser, Debug)]
 #[command(
     name = "nixcache-builder",
-    version,
+    version = tool_version(env!("CARGO_PKG_VERSION")),
     about = "OCI-backed Nix Binary Cache Coordinator & Builder"
 )]
 pub struct Cli {
@@ -91,7 +91,7 @@ pub enum SessionCommands {
     /// Initialize local proxy daemon, configure nix substituters, and record store snapshot
     Init(SessionInitArgs),
 
-    /// Capture newly built paths, upload NAR blobs, update run session with CAS, and hot-register
+    /// Capture built paths, upload NARs, write the receipt and hot-register
     Capture(SessionCaptureArgs),
 
     /// Clean up local session snapshot and temporary files
@@ -547,22 +547,9 @@ pub struct GcArgs {
 
     #[arg(
         long,
-        help = "Attempt physical OCI blob deletion [env: NIXCACHE_DELETE_BLOBS]"
+        conflicts_with = "check_permissions",
+        help = "Dry run mode for garbage collection [env: NIXCACHE_DRY_RUN]"
     )]
-    pub delete_blobs: bool,
-
-    #[arg(
-        long,
-        default_missing_value = "true",
-        num_args = 0..=1,
-        help = "Strict error handling mode (default true) [env: NIXCACHE_STRICT]"
-    )]
-    pub strict: Option<bool>,
-
-    #[arg(long, help = "Disable strict error handling mode")]
-    pub no_strict: bool,
-
-    #[arg(long, help = "Dry run mode for garbage collection")]
     pub dry_run: bool,
 }
 
@@ -577,9 +564,6 @@ impl Default for GcArgs {
             oci: OciTargetArgs::default(),
             auth: AuthTokenArgs::default(),
             retention_days: None,
-            delete_blobs: false,
-            strict: None,
-            no_strict: false,
             dry_run: false,
         }
     }
@@ -592,21 +576,8 @@ impl GcArgs {
             .unwrap_or(30)
     }
 
-    pub fn resolve_delete_blobs(&self) -> bool {
-        if self.delete_blobs {
-            return true;
-        }
-        Env::get_bool("NIXCACHE_DELETE_BLOBS").unwrap_or(false)
-    }
-
-    pub fn resolve_strict(&self) -> bool {
-        if self.no_strict {
-            return false;
-        }
-        if let Some(s) = self.strict {
-            return s;
-        }
-        Env::get_bool("NIXCACHE_STRICT").unwrap_or(true)
+    pub fn resolve_dry_run(&self) -> bool {
+        self.dry_run || Env::get_bool("NIXCACHE_DRY_RUN").unwrap_or(false)
     }
 
     pub fn to_purge_args(&self) -> PurgeArgs {
@@ -619,10 +590,7 @@ impl GcArgs {
                 cascade: Some("exact".to_string()),
                 ..Default::default()
             },
-            delete_blobs: self.resolve_delete_blobs(),
-            strict: Some(self.resolve_strict()),
-            no_strict: self.no_strict,
-            dry_run: self.dry_run,
+            dry_run: self.resolve_dry_run(),
         }
     }
 }

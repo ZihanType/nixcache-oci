@@ -5,12 +5,11 @@ use nixcache_core::{
     ShardedArchCacheIndexData, StoreHash, SystemArch,
 };
 use nixcache_oci::{
-    CacheLayerMediaType, EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, GcpArtifactRegistryDriver,
-    IndexCodec, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciDescriptor, OciError, OciImageManifest,
-    OciPlatform, ShardedArchIndexManifestParams, build_image_index,
-    build_sharded_arch_index_manifest,
+    CacheLayerMediaType, EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, IndexCodec,
+    OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciDescriptor, OciError, OciImageManifest, OciPlatform,
+    ShardedArchIndexManifestParams, build_image_index, build_sharded_arch_index_manifest,
 };
-use nixcache_oci_backend::{create_tokio_reqwest_client, create_tokio_reqwest_client_with_driver};
+use nixcache_oci_backend::create_tokio_reqwest_client;
 use sha2::{Digest, Sha256};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
@@ -164,9 +163,14 @@ async fn test_push_zstd_blob_and_fetch_sharded_arch_cache_index() {
         .mount(&server)
         .await;
 
-    // 2. POST upload 1-RTT
+    // 2. GHCR 先创建上传会话，再提交内容。
     Mock::given(method("POST"))
         .and(path("/v2/test/repo/nix-cache/blobs/uploads/"))
+        .respond_with(ResponseTemplate::new(202).insert_header("Location", "/upload"))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/upload"))
         .respond_with(
             ResponseTemplate::new(201).insert_header("Docker-Content-Digest", blob_digest.as_str()),
         )
@@ -543,6 +547,11 @@ async fn test_get_shard_data_roundtrip() {
         .await;
 
     Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(202).insert_header("Location", "/upload"))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/upload"))
         .respond_with(
             ResponseTemplate::new(201)
                 .insert_header("Docker-Content-Digest", shard_digest.as_str()),
@@ -592,7 +601,7 @@ async fn test_get_shard_data_roundtrip() {
 }
 
 #[tokio::test]
-async fn test_update_sharded_arch_index_cas_flow() {
+async fn test_update_sharded_arch_index_single_writer_flow() {
     let server = MockServer::start().await;
     let host = server.address().to_string();
 
@@ -613,14 +622,14 @@ async fn test_update_sharded_arch_index_cas_flow() {
         .and(path("/v2/test/repo/nix-cache/blobs/uploads/"))
         .respond_with(ResponseTemplate::new(202).insert_header(
             "Location",
-            "/v2/test/repo/nix-cache/blobs/uploads/upload-sharded-root-cas",
+            "/v2/test/repo/nix-cache/blobs/uploads/upload-sharded-root",
         ))
         .mount(&server)
         .await;
 
     Mock::given(method("PUT"))
         .and(path(
-            "/v2/test/repo/nix-cache/blobs/uploads/upload-sharded-root-cas",
+            "/v2/test/repo/nix-cache/blobs/uploads/upload-sharded-root",
         ))
         .respond_with(ResponseTemplate::new(201))
         .mount(&server)
@@ -634,19 +643,13 @@ async fn test_update_sharded_arch_index_cas_flow() {
         .mount(&server)
         .await;
 
-    let client = create_tokio_reqwest_client_with_driver(
-        &host,
-        "test/repo",
-        "token123",
-        true,
-        GcpArtifactRegistryDriver,
-        Default::default(),
-    )
-    .unwrap();
+    let client =
+        create_tokio_reqwest_client(&host, "test/repo", "token123", true, Default::default())
+            .unwrap();
 
     let updated_digest = client
         .indexes()
-        .update_sharded_cas("cache-index", &SystemArch::X86_64Linux, 3, |existing| {
+        .update_sharded_single_writer("cache-index", &SystemArch::X86_64Linux, |existing| {
             let mut root = existing.unwrap_or_else(|| {
                 ShardedArchCacheIndexData::new(SystemArch::X86_64Linux, "test/repo", "ghcr.io")
             });

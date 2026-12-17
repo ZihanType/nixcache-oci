@@ -1,4 +1,4 @@
-use std::{path::Path, process};
+use std::{env, path::Path, process};
 
 use clap::Parser;
 use mimalloc::MiMalloc;
@@ -21,17 +21,33 @@ use nixcache_builder::{
     worker::{BuildWorkerOptions, run_build_worker},
 };
 use nixcache_cli::{
-    CachePolicyArgs, DEFAULT_NIXCACHE_REPO, DEFAULT_SERVER_LISTEN, DEFAULT_SERVER_PORT,
+    CachePolicyArgs, CliError, DEFAULT_NIXCACHE_REPO, DEFAULT_SERVER_LISTEN, DEFAULT_SERVER_PORT,
+    OciTargetArgs,
 };
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
 #[tokio::main]
-async fn main() -> Result<(), BuilderError> {
+async fn main() {
+    if let Err(error) = run().await {
+        eprintln!("{error}");
+        process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), BuilderError> {
     tracing_subscriber::fmt::init();
 
     let cli = Cli::parse();
+    OciTargetArgs::validate_environment()?;
+    if matches!(&cli.command, Commands::Gc(_) | Commands::Purge(_)) {
+        for key in ["NIXCACHE_DELETE_BLOBS", "NIXCACHE_STRICT"] {
+            if env::var_os(key).is_some() {
+                return Err(CliError::RemovedSetting(key).into());
+            }
+        }
+    }
 
     match cli.command {
         Commands::Inventory {
@@ -58,8 +74,8 @@ async fn main() -> Result<(), BuilderError> {
         } => verify(&receipt, &from, &to, probe_only).await?,
         Commands::Session(session_args) => match session_args.command {
             SessionCommands::Init(args) => {
+                let (repo, registry) = args.oci.resolve(DEFAULT_NIXCACHE_REPO)?;
                 let active_token = args.auth.resolve_token().await;
-                let (repo, registry) = args.oci.resolve(DEFAULT_NIXCACHE_REPO);
                 let (listen, port) = args
                     .bind
                     .resolve(DEFAULT_SERVER_LISTEN, DEFAULT_SERVER_PORT);
@@ -90,9 +106,9 @@ async fn main() -> Result<(), BuilderError> {
                 }
             }
             SessionCommands::Capture(args) => {
+                let (repo, registry) = args.oci.resolve(DEFAULT_NIXCACHE_REPO)?;
                 let active_token = args.auth.resolve_token().await;
                 let credentials = args.auth.credentials_from_token(active_token);
-                let (repo, registry) = args.oci.resolve(DEFAULT_NIXCACHE_REPO);
                 let run_id = args.session.resolve_run_id().unwrap_or(0);
                 let job_id = args.session.resolve_job_id("default-job");
                 let system = args.session.resolve_system();
@@ -146,9 +162,9 @@ async fn main() -> Result<(), BuilderError> {
         },
 
         Commands::Build(args) => {
+            let (repo, registry) = args.oci.resolve(DEFAULT_NIXCACHE_REPO)?;
             let active_token = args.auth.resolve_token().await;
             let credentials = args.auth.credentials_from_token(active_token.clone());
-            let (repo, registry) = args.oci.resolve(DEFAULT_NIXCACHE_REPO);
             let signing_key = args.signing.resolve_signing_key_str();
             let system_name = args.resolve_system();
             let mode = args.resolve_mode();
@@ -189,8 +205,8 @@ async fn main() -> Result<(), BuilderError> {
         }
 
         Commands::Promote(args) => {
+            let (repo, registry) = args.oci.resolve(DEFAULT_NIXCACHE_REPO)?;
             let credentials = args.auth.resolve_credentials().await;
-            let (repo, registry) = args.oci.resolve(DEFAULT_NIXCACHE_REPO);
             let target_tag = args.resolve_target_tag();
             let paths = args.resolve_receipt_paths();
 
@@ -206,8 +222,8 @@ async fn main() -> Result<(), BuilderError> {
         }
 
         Commands::List(args) => {
+            let (repo, registry) = args.oci.resolve(DEFAULT_NIXCACHE_REPO)?;
             let credentials = args.auth.resolve_credentials().await;
-            let (repo, registry) = args.oci.resolve(DEFAULT_NIXCACHE_REPO);
 
             if let Err(e) = run_list(&args, &repo, &registry, credentials).await {
                 eprintln!("Cache list failed: {}", e);
@@ -216,8 +232,8 @@ async fn main() -> Result<(), BuilderError> {
         }
 
         Commands::Gc(args) => {
+            let (repo, registry) = args.oci.resolve(DEFAULT_NIXCACHE_REPO)?;
             let credentials = args.auth.resolve_credentials().await;
-            let (repo, registry) = args.oci.resolve(DEFAULT_NIXCACHE_REPO);
 
             if let Err(e) = run_gc(&args, &repo, &registry, credentials).await {
                 eprintln!("Garbage collection failed: {}", e);
@@ -226,8 +242,8 @@ async fn main() -> Result<(), BuilderError> {
         }
 
         Commands::Purge(args) => {
+            let (repo, registry) = args.oci.resolve(DEFAULT_NIXCACHE_REPO)?;
             let credentials = args.auth.resolve_credentials().await;
-            let (repo, registry) = args.oci.resolve(DEFAULT_NIXCACHE_REPO);
 
             if let Err(e) = run_purge(&args, &repo, &registry, credentials).await {
                 eprintln!("Purge failed: {}", e);

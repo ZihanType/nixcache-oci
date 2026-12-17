@@ -1,9 +1,6 @@
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
-use nixcache_oci::{
-    BlobDeletionTarget, GitHubPackagesClient, MockResponse, MockRouterTransport, NarDigest,
-    OciClient, OciError, backend::driver::GhcrDriver,
-};
+use nixcache_oci::{GitHubPackagesClient, MockResponse, MockRouterTransport, OciClient, OciError};
 
 #[tokio::test]
 async fn test_ghcr_packages_client_owner_routing_org_success() {
@@ -50,7 +47,7 @@ async fn test_ghcr_packages_client_owner_routing_org_success() {
         },
     );
 
-    let client = GitHubPackagesClient::new(transport, "fake-token", "my-org/my-project/nix-cache");
+    let client = GitHubPackagesClient::new(transport, "fake-token", "my-org/my-project").unwrap();
 
     assert_eq!(client.owner(), "my-org");
     assert_eq!(client.package_name(), "my-project%2Fnix-cache");
@@ -74,7 +71,7 @@ async fn test_ghcr_packages_client_owner_routing_fallback_to_user() {
     // Org endpoint returns 404, user endpoint returns 200
     transport.add_route(
         "GET",
-        "/orgs/user1/packages/container/nix-cache/versions",
+        "/orgs/user1/packages/container/nix-cache%2Fnix-cache/versions",
         MockResponse {
             status: StatusCode::NOT_FOUND,
             headers: HeaderMap::new(),
@@ -96,7 +93,7 @@ async fn test_ghcr_packages_client_owner_routing_fallback_to_user() {
 
     transport.add_route(
         "GET",
-        "/users/user1/packages/container/nix-cache/versions",
+        "/users/user1/packages/container/nix-cache%2Fnix-cache/versions",
         MockResponse {
             status: StatusCode::OK,
             headers: HeaderMap::new(),
@@ -106,7 +103,7 @@ async fn test_ghcr_packages_client_owner_routing_fallback_to_user() {
 
     transport.add_route(
         "DELETE",
-        "/users/user1/packages/container/nix-cache/versions/201",
+        "/users/user1/packages/container/nix-cache%2Fnix-cache/versions/201",
         MockResponse {
             status: StatusCode::NO_CONTENT,
             headers: HeaderMap::new(),
@@ -114,7 +111,7 @@ async fn test_ghcr_packages_client_owner_routing_fallback_to_user() {
         },
     );
 
-    let client = GitHubPackagesClient::new(transport, "fake-token", "user1/nix-cache");
+    let client = GitHubPackagesClient::new(transport, "fake-token", "user1/nix-cache").unwrap();
 
     let version_id = client.find_version_id_by_tag("run-555").await.unwrap();
     assert_eq!(version_id, Some(201));
@@ -128,7 +125,7 @@ async fn test_ghcr_packages_client_permission_denied_remedy_message() {
     let transport = MockRouterTransport::default();
     transport.add_route(
         "DELETE",
-        "/orgs/test-org/packages/container/nix-cache/versions/301",
+        "/orgs/test-org/packages/container/nix-cache%2Fnix-cache/versions/301",
         MockResponse {
             status: StatusCode::FORBIDDEN,
             headers: HeaderMap::new(),
@@ -140,7 +137,8 @@ async fn test_ghcr_packages_client_permission_denied_remedy_message() {
         transport,
         "token-without-delete-scope",
         "test-org/nix-cache",
-    );
+    )
+    .unwrap();
 
     let err = client.delete_package_version(301).await.unwrap_err();
     match err {
@@ -149,7 +147,7 @@ async fn test_ghcr_packages_client_permission_denied_remedy_message() {
             required_scope,
             details,
         } => {
-            assert_eq!(target, "test-org/nix-cache");
+            assert_eq!(target, "test-org/nix-cache%2Fnix-cache");
             assert_eq!(required_scope, "delete:packages");
             assert!(details.contains("delete:packages"));
             assert!(details.contains("packages: write"));
@@ -171,7 +169,7 @@ async fn test_ghcr_delete_entire_package() {
         },
     );
 
-    let client = GitHubPackagesClient::new(transport, "token", "my-org/my-repo/nix-cache");
+    let client = GitHubPackagesClient::new(transport, "token", "my-org/my-repo").unwrap();
 
     assert!(client.delete_entire_package().await.is_ok());
 }
@@ -193,7 +191,7 @@ async fn test_ghcr_client_integration_via_oci_client() {
 
     transport.add_route(
         "GET",
-        "/orgs/org1/packages/container/nix-cache/versions",
+        "/orgs/org1/packages/container/nix-cache%2Fnix-cache/versions",
         MockResponse {
             status: StatusCode::OK,
             headers: HeaderMap::new(),
@@ -203,7 +201,7 @@ async fn test_ghcr_client_integration_via_oci_client() {
 
     transport.add_route(
         "DELETE",
-        "/orgs/org1/packages/container/nix-cache/versions/501",
+        "/orgs/org1/packages/container/nix-cache%2Fnix-cache/versions/501",
         MockResponse {
             status: StatusCode::NO_CONTENT,
             headers: HeaderMap::new(),
@@ -211,28 +209,30 @@ async fn test_ghcr_client_integration_via_oci_client() {
         },
     );
 
-    let oci = OciClient::new(
+    let oci = OciClient::with_transport(
         "ghcr.io",
         "org1/nix-cache",
         "gh-token",
         true,
-        GhcrDriver,
         transport,
         Default::default(),
     )
     .unwrap();
 
-    // delete_tag_strict should route to GitHubPackagesClient and succeed
     assert!(oci.deletion().delete_tag("run-99").await.is_ok());
-
-    // delete_blob_strict on GHCR must fail fast with OperationNotSupported
-    let blob_err = oci
-        .deletion()
-        .delete_blob(&BlobDeletionTarget {
-            digest: NarDigest::default(),
-            size: 1,
-        })
-        .await
-        .unwrap_err();
-    assert!(matches!(blob_err, OciError::OperationNotSupported { .. }));
+    assert!(
+        oci.transport()
+            .delete_requests
+            .pop()
+            .unwrap()
+            .ends_with("/orgs/org1/packages/container/nix-cache%2Fnix-cache/versions/501")
+    );
+    oci.deletion().delete_entire_package().await.unwrap();
+    assert!(
+        oci.transport()
+            .delete_requests
+            .pop()
+            .unwrap()
+            .ends_with("/orgs/org1/packages/container/nix-cache%2Fnix-cache")
+    );
 }

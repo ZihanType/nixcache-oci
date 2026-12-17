@@ -18,46 +18,12 @@ pub struct PurgeArgs {
 
     #[arg(
         long,
-        help = "Attempt physical OCI blob deletion [env: NIXCACHE_DELETE_BLOBS]"
-    )]
-    pub delete_blobs: bool,
-
-    #[arg(
-        long,
-        default_missing_value = "true",
-        num_args = 0..=1,
-        help = "Strict error handling mode (default true) [env: NIXCACHE_STRICT]"
-    )]
-    pub strict: Option<bool>,
-
-    #[arg(long, help = "Disable strict error handling mode")]
-    pub no_strict: bool,
-
-    #[arg(
-        long,
         help = "Dry run mode (preview deletions without applying) [env: NIXCACHE_DRY_RUN]"
     )]
     pub dry_run: bool,
 }
 
 impl PurgeArgs {
-    pub fn resolve_delete_blobs(&self) -> bool {
-        if self.delete_blobs {
-            return true;
-        }
-        Env::get_bool("NIXCACHE_DELETE_BLOBS").unwrap_or(false)
-    }
-
-    pub fn resolve_strict(&self) -> bool {
-        if self.no_strict {
-            return false;
-        }
-        if let Some(s) = self.strict {
-            return s;
-        }
-        Env::get_bool("NIXCACHE_STRICT").unwrap_or(true)
-    }
-
     pub fn resolve_dry_run(&self) -> bool {
         if self.dry_run {
             return true;
@@ -98,9 +64,6 @@ mod tests {
                 protect_gc_roots: true,
                 ..Default::default()
             },
-            delete_blobs: true,
-            strict: Some(true),
-            no_strict: false,
             dry_run: true,
             ..Default::default()
         };
@@ -120,8 +83,6 @@ mod tests {
         assert_eq!(args.selector.resolve_min_size(), Some(500 * 1024 * 1024));
         assert!(args.selector.resolve_origin_jobs().contains("job1"));
         assert!(args.selector.resolve_origin_runs().contains(&12345));
-        assert!(args.resolve_delete_blobs());
-        assert!(args.resolve_strict());
         assert!(args.selector.resolve_protect_gc_roots());
         assert!(args.resolve_dry_run());
 
@@ -140,7 +101,7 @@ mod tests {
     }
 
     #[test]
-    fn test_purge_args_clap_parse_strict_flag() {
+    fn rejects_removed_cleanup_flags() {
         use clap::Parser;
 
         #[derive(Parser, Debug)]
@@ -149,13 +110,8 @@ mod tests {
             purge: PurgeArgs,
         }
 
-        let parsed = TestPurgeCli::try_parse_from(["test-purge", "--strict"]).unwrap();
-        assert_eq!(parsed.purge.strict, Some(true));
-        assert!(parsed.purge.resolve_strict());
-
-        let parsed_no_strict = TestPurgeCli::try_parse_from(["test-purge", "--no-strict"]).unwrap();
-        assert_eq!(parsed_no_strict.purge.strict, None);
-        assert!(parsed_no_strict.purge.no_strict);
-        assert!(!parsed_no_strict.purge.resolve_strict());
+        for arg in ["--strict", "--no-strict", "--delete-blobs"] {
+            assert!(TestPurgeCli::try_parse_from(["test-purge", arg]).is_err());
+        }
     }
 }

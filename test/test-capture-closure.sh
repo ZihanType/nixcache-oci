@@ -7,7 +7,7 @@
 #   4. Target expression & Flake resolution without out-link
 #   5. Strict closure validation (rejection of missing target outputs)
 #   6. Permissive fallback mode (--no-strict-closure / diff-all)
-#   7. Remote OCI session manifest Schema v8 CAS merge & GC root purification
+#   7. Remote OCI session manifest Schema v8 single-writer merge & GC root purification
 #   8. Multi-architecture promote & ephemeral session tag cleanup
 #   9. Proxy binary substitution & executable roundtrip validation
 
@@ -48,33 +48,7 @@ cleanup() {
 trap cleanup EXIT
 
 # 1. 查找或构建测试所需二进制文件
-find_binaries() {
-    if [[ -n "${BUILDER_BIN:-}" && -x "$BUILDER_BIN" && -n "${PROXY_BIN:-}" && -x "$PROXY_BIN" ]]; then
-        echo ">>> Using binaries from environment variables: BUILDER_BIN=$BUILDER_BIN, PROXY_BIN=$PROXY_BIN"
-        return 0
-    fi
-
-    if [[ -n "${PRECOMPILED_BIN_DIR:-}" && -x "$PRECOMPILED_BIN_DIR/nixcache-builder" && -x "$PRECOMPILED_BIN_DIR/nixcache-proxy" ]]; then
-        BUILDER_BIN="$PRECOMPILED_BIN_DIR/nixcache-builder"
-        PROXY_BIN="$PRECOMPILED_BIN_DIR/nixcache-proxy"
-        echo ">>> Using precompiled binaries from $PRECOMPILED_BIN_DIR"
-        return 0
-    fi
-
-    if command -v nixcache-builder &>/dev/null && command -v nixcache-proxy &>/dev/null && [[ "${FORCE_BUILD:-false}" != "true" ]]; then
-        BUILDER_BIN="$(command -v nixcache-builder)"
-        PROXY_BIN="$(command -v nixcache-proxy)"
-        echo ">>> Using binaries found in PATH: $BUILDER_BIN, $PROXY_BIN"
-        return 0
-    fi
-
-    echo ">>> No pre-compiled binaries found. Building nixcache-proxy and nixcache-builder..."
-    cargo build --bin nixcache-proxy --bin nixcache-builder
-    BUILDER_BIN="$PROJECT_DIR/target/debug/nixcache-builder"
-    PROXY_BIN="$PROJECT_DIR/target/debug/nixcache-proxy"
-}
-
-find_binaries
+source test/ghcr-tools.sh
 PROXY_DIR="$(cd "$(dirname "$PROXY_BIN")" && pwd)"
 export PATH="$PROXY_DIR:$PATH"
 
@@ -89,7 +63,6 @@ cp "$KEY_PUBLIC" test-public.key
 export NIXCACHE_SIGNING_KEY_FILE="$KEY_SECRET"
 
 export NIXCACHE_REPO="testorg/closure-app"
-export NIXCACHE_REGISTRY="127.0.0.1:${REGISTRY_PORT}"
 export GITHUB_TOKEN="dummy-token"
 
 # 2. 启动隔离的 OCI Registry 容器
@@ -398,7 +371,6 @@ echo ">>> [9/9] 验证 Nix 通过 nixcache-proxy 从 OCI 缓存中替代替换�
 pkill -9 -f "nixcache-proxy" 2>/dev/null || true
 "$PROXY_BIN" \
     --repo "testorg/closure-app" \
-    --registry "127.0.0.1:${REGISTRY_PORT}" \
     --port "$PROXY_PORT" \
     --listen "127.0.0.1" \
     --baseline-tag "cache-index" \

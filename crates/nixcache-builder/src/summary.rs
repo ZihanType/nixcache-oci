@@ -1,30 +1,9 @@
 use std::env;
 
-use nixcache_oci::PackageDeletionSummary;
+use nixcache_oci::PackageDeletionPreview;
 use tokio::fs;
 
 use crate::list::{CacheListSummaryReport, ListItemDto, format_bytes};
-
-#[derive(Debug, Clone, Copy)]
-pub struct BlobDeletionReport {
-    pub deleted_count: usize,
-    pub already_absent_count: usize,
-    pub failed_count: usize,
-    pub deleted_bytes: u64,
-    pub complete: bool,
-}
-
-impl Default for BlobDeletionReport {
-    fn default() -> Self {
-        Self {
-            deleted_count: 0,
-            already_absent_count: 0,
-            failed_count: 0,
-            deleted_bytes: 0,
-            complete: true,
-        }
-    }
-}
 
 async fn append_summary(content: String, target_file_opt: Option<&str>) {
     let path = match target_file_opt {
@@ -150,17 +129,8 @@ pub async fn write_purge_step_summary(
     purged_count: usize,
     kept_count: usize,
     selected_bytes: u64,
-    blobs_deleted: usize,
 ) {
-    write_purge_step_summary_to(
-        dry_run,
-        purged_count,
-        kept_count,
-        selected_bytes,
-        blobs_deleted,
-        None,
-    )
-    .await;
+    write_purge_step_summary_to(dry_run, purged_count, kept_count, selected_bytes, None).await;
 }
 
 pub async fn write_purge_step_summary_to(
@@ -168,47 +138,6 @@ pub async fn write_purge_step_summary_to(
     purged_count: usize,
     kept_count: usize,
     selected_bytes: u64,
-    blobs_deleted: usize,
-    file_opt: Option<&str>,
-) {
-    write_purge_step_summary_with_report_to(
-        dry_run,
-        purged_count,
-        kept_count,
-        selected_bytes,
-        BlobDeletionReport {
-            deleted_count: blobs_deleted,
-            ..Default::default()
-        },
-        file_opt,
-    )
-    .await;
-}
-
-pub async fn write_purge_step_summary_with_report(
-    dry_run: bool,
-    purged_count: usize,
-    kept_count: usize,
-    selected_bytes: u64,
-    report: BlobDeletionReport,
-) {
-    write_purge_step_summary_with_report_to(
-        dry_run,
-        purged_count,
-        kept_count,
-        selected_bytes,
-        report,
-        None,
-    )
-    .await;
-}
-
-pub async fn write_purge_step_summary_with_report_to(
-    dry_run: bool,
-    purged_count: usize,
-    kept_count: usize,
-    selected_bytes: u64,
-    report: BlobDeletionReport,
     file_opt: Option<&str>,
 ) {
     let mode_str = if dry_run {
@@ -217,58 +146,22 @@ pub async fn write_purge_step_summary_with_report_to(
         ""
     };
     let content = format!(
-        "### 🧹 NixCache Cache Purge Report{}\n\n- **Purged Entries:** `{}`\n- **Kept Entries:** `{}`\n- **Selected Blob Bytes:** `{}` bytes\n- **Physical Blobs Deleted:** `{}`\n- **Blobs Already Absent:** `{}`\n- **Blob Deletion Failures:** `{}`\n- **Deleted Blob Bytes:** `{}` bytes\n- **Blob Deletion Complete:** `{}`\n",
-        mode_str,
-        purged_count,
-        kept_count,
-        selected_bytes,
-        report.deleted_count,
-        report.already_absent_count,
-        report.failed_count,
-        report.deleted_bytes,
-        report.complete,
+        "### 🧹 NixCache Cache Purge Report{}\n\n- **Purged Entries:** `{}`\n- **Kept Entries:** `{}`\n- **Selected Blob Bytes:** `{}` bytes\n",
+        mode_str, purged_count, kept_count, selected_bytes,
     );
     append_summary(content, file_opt).await;
 }
 
 /// 为 `purge --all` 输出完整的远程对象删除审计信息。
-pub async fn write_package_deletion_summary(dry_run: bool, summary: &PackageDeletionSummary) {
-    let mode = if dry_run {
-        " (Dry Run - Preview Only)"
-    } else {
-        ""
-    };
-    let content = format!(
-        "### 🗑️ NixCache Package Deletion Report{}\n\n- **Scope:** `{:?}`\n- **Counts Known:** `{}`\n- **Complete:** `{}`\n- **Tags Discovered:** `{}`\n- **Manifests Discovered:** `{}`\n- **Blobs Discovered:** `{}`\n- **Manifests Deleted:** `{}`\n- **Blobs Deleted:** `{}`\n- **Manifests Already Absent:** `{}`\n- **Blobs Already Absent:** `{}`\n- **Deleted Blob Bytes:** `{}` bytes\n- **Failures:** `{}`\n",
-        mode,
-        summary.scope,
-        summary.counts_known,
-        summary.complete,
-        summary.tags_discovered,
-        summary.manifests_discovered,
-        summary.blobs_discovered,
-        summary.manifests_deleted,
-        summary.blobs_deleted,
-        summary.manifests_already_absent,
-        summary.blobs_already_absent,
-        summary.deleted_blob_bytes,
-        summary.failures.len(),
-    );
-    let content = if summary.failures.is_empty() {
-        content
-    } else {
+pub async fn write_package_deletion_summary(preview: Option<&PackageDeletionPreview>) {
+    let content = if let Some(summary) = preview {
         format!(
-            "{content}\n{}",
-            summary
-                .failures
-                .iter()
-                .map(|failure| format!(
-                    "- `{}` ({:?}): {}",
-                    failure.digest, failure.kind, failure.details
-                ))
-                .collect::<Vec<_>>()
-                .join("\n")
+            "### GHCR Package Deletion Preview\n\nTag-reachable objects only\n\n- Tags `{}`\n- Manifests `{}`\n- Blobs `{}`\n",
+            summary.tags_discovered, summary.manifests_discovered, summary.blobs_discovered
         )
+    } else {
+        "### GHCR Package Deletion\n\nPackage removed. GitHub does not report object counts.\n"
+            .into()
     };
     append_summary(content, None).await;
 }
@@ -420,7 +313,7 @@ mod tests {
         let content4 = fs::read_to_string(&path_str).await.unwrap();
         assert!(content4.contains("NixCache Promotion Complete"));
 
-        write_purge_step_summary_to(false, 10, 90, 50000, 5, Some(&path_str)).await;
+        write_purge_step_summary_to(false, 10, 90, 50000, Some(&path_str)).await;
         let content5 = fs::read_to_string(&path_str).await.unwrap();
         assert!(content5.contains("NixCache Cache Purge Report"));
 

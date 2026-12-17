@@ -53,9 +53,9 @@ jobs:
       - name: 运行 ShellCheck
         run: |
           checker=$(nix-build --no-out-link --expr 'let pkgs = import (import ./npins).nixpkgs {}; in pkgs.shellcheck')
-          "$checker/bin/shellcheck" test/*.sh actions/*/*.sh
+          "$checker/bin/shellcheck" test/*.sh actions/*.sh actions/*/*.sh
 
-      - run: node --test test/proxy-session.test.mjs test/report.test.mjs
+      - run: node --test test/proxy-session.test.mjs test/report.test.mjs test/ghcr-config.test.mjs
       - name: Run ActionLint
         uses: raven-actions/actionlint@v2
 
@@ -197,6 +197,21 @@ jobs:
           retention-days: 1
           overwrite: true
 
+      # 测试工具只供回环服务使用，不匹配发版任务的 *binary-* 选择器。
+      - name: Build isolated GHCR test tools
+        run: |
+          cargo zigbuild --locked --release --target x86_64-unknown-linux-musl --features nixcache-cli/test-ghcr --bin nixcache-proxy --bin nixcache-builder
+          mkdir -p test-tools
+          cp target/x86_64-unknown-linux-musl/release/nixcache-proxy test-tools/nixcache-proxy-x86_64-linux
+          cp target/x86_64-unknown-linux-musl/release/nixcache-builder test-tools/nixcache-builder-x86_64-linux
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ghcr-e2e-tools
+          path: test-tools/*
+          retention-days: 1
+          overwrite: true
+
   # =========================================================================
   # 阶段 2: 全套集成与端到端测试 (完全自闭环)
   # =========================================================================
@@ -260,7 +275,7 @@ jobs:
       - name: Download Pre-compiled Binaries
         uses: actions/download-artifact@v8
         with:
-          name: binary-x86_64-unknown-linux-musl
+          name: ghcr-e2e-tools
           path: ${{ runner.temp }}/bin
 
       - name: Setup Binaries
@@ -293,7 +308,7 @@ jobs:
       - name: Download Pre-compiled Binaries
         uses: actions/download-artifact@v8
         with:
-          name: binary-x86_64-unknown-linux-musl
+          name: ghcr-e2e-tools
           path: ${{ runner.temp }}/bin
 
       - name: Setup Binaries
@@ -329,7 +344,7 @@ jobs:
       - name: Download Pre-compiled Binaries
         uses: actions/download-artifact@v8
         with:
-          name: binary-x86_64-unknown-linux-musl
+          name: ghcr-e2e-tools
           path: ${{ runner.temp }}/bin
 
       - name: Setup Binaries
@@ -339,12 +354,12 @@ jobs:
           cp "${{ runner.temp }}/bin/nixcache-proxy-x86_64-linux" "${{ runner.temp }}/bin/nixcache-proxy"
           echo "${{ runner.temp }}/bin" >> "$GITHUB_PATH"
 
-      - name: Run OCI Multi-Backend Determinism Test
+      - name: Run GHCR Configuration Test
         env:
           PRECOMPILED_BIN_DIR: ${{ runner.temp }}/bin
         run: |
-          chmod +x test/test-backends-determinism.sh
-          ./test/test-backends-determinism.sh
+          chmod +x test/test-ghcr-config.sh
+          ./test/test-ghcr-config.sh
 
       - name: Run Fault Tolerance & Upstream Fallback Test
         env:
@@ -374,12 +389,12 @@ jobs:
           chmod +x test/test-pipeline-receipt-single-writer.sh
           ./test/test-pipeline-receipt-single-writer.sh
 
-      - name: Run Cache Purge & Invalidation CAS Integration Test
+      - name: Run Cache Purge & Invalidation Integration Test
         env:
           PRECOMPILED_BIN_DIR: ${{ runner.temp }}/bin
         run: |
-          chmod +x test/test-purge-cas.sh
-          ./test/test-purge-cas.sh
+          chmod +x test/test-purge.sh
+          ./test/test-purge.sh
 
       - name: Run Capture Redesign & Runtime Closure Test
         env:

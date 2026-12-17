@@ -14,7 +14,7 @@ fn response(status: u16) -> MockResponse {
 
 fn client(transport: MockRouterTransport) -> OciClient<MockRouterTransport> {
     OciClient::with_transport(
-        "example.com",
+        "ghcr.io",
         "test/repo",
         "",
         true,

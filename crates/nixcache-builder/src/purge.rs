@@ -4,13 +4,12 @@ use chrono::Utc;
 use futures_util::future::try_join_all;
 use nixcache_cli::PurgeArgs;
 use nixcache_core::{
-    CoreError, IndexEntry, NUM_SHARDS, PurgedBlob, SCHEMA_VERSION_V8, ShardDataPayload,
-    ShardDescriptor, ShardedArchCacheIndexData, StoreHash, SystemArch, evaluate_cache_purge,
+    CoreError, IndexEntry, NUM_SHARDS, SCHEMA_VERSION_V8, ShardDataPayload, ShardDescriptor,
+    ShardedArchCacheIndexData, StoreHash, SystemArch, evaluate_cache_purge,
     partition_entries_by_shard,
 };
 use nixcache_oci::{
-    BlobDeletionTarget, DeletionBatchResult, ManifestCasSupport, OciArtifactManifest,
-    OciDescriptor, OciError, PackageDeletionSupport, RegistryCredentials, UPLOAD_LEDGER_ANNOTATION,
+    OciArtifactManifest, OciDescriptor, RegistryCredentials, UPLOAD_LEDGER_ANNOTATION,
     build_image_index,
 };
 use nixcache_oci_backend::create_tokio_reqwest_client;
@@ -19,10 +18,7 @@ use tracing::info;
 use crate::{
     error::BuilderError,
     nix::resolve_flake_output_hashes,
-    summary::{
-        BlobDeletionReport, write_package_deletion_summary, write_purge_step_summary,
-        write_purge_step_summary_with_report,
-    },
+    summary::{write_package_deletion_summary, write_purge_step_summary},
 };
 
 /// 执行缓存主动清理与失效工作流 (Schema v8 分层 Merkle 索引)
@@ -33,24 +29,30 @@ pub async fn run_purge(
     credentials: impl Into<RegistryCredentials>,
 ) -> Result<(), BuilderError> {
     let dry_run = args.resolve_dry_run();
-    let delete_blobs = args.resolve_delete_blobs();
-    let strict_mode = args.resolve_strict();
     let is_all = args.selector.resolve_all();
-    let mut blob_deletion_report = BlobDeletionReport {
-        complete: true,
-        ..Default::default()
-    };
-
-    info!(
-        "Starting cache purge workflow for {}/{} (dry_run: {}, delete_blobs: {}, strict: {}, is_all: {})",
-        registry, repo, dry_run, delete_blobs, strict_mode, is_all
-    );
+    info!("Starting GHCR purge for {repo} (dry_run: {dry_run}, all: {is_all})");
 
     let oci = create_tokio_reqwest_client(registry, repo, credentials, true, Default::default())?;
 
-    if !is_all
-        && let Some(artifact) = oci.manifests().fetch_artifact("cache-index").await?
-        && let OciArtifactManifest::Index(index) = artifact.manifest
+    if is_all {
+        let summary = if dry_run {
+            let preview = oci.deletion().preview_package().await?;
+            info!(
+                "Dry run: {} tag(s), {} manifest(s), {} blob(s) are discoverable",
+                preview.tags_discovered, preview.manifests_discovered, preview.blobs_discovered
+            );
+            Some(preview)
+        } else {
+            oci.deletion().delete_entire_package().await?;
+            None
+        };
+        write_package_deletion_summary(summary.as_ref()).await;
+        return Ok(());
+    }
+
+    let baseline = oci.manifests().fetch_artifact("cache-index").await?;
+    if let Some(artifact) = &baseline
+        && let OciArtifactManifest::Index(index) = &artifact.manifest
         && index
             .annotations
             .as_ref()
@@ -62,71 +64,9 @@ pub async fn run_purge(
         .into());
     }
 
-    // 1. --all 必须显式遵守后端能够证明的删除范围。
-    if is_all {
-        match oci.capabilities().package_deletion_support {
-            PackageDeletionSupport::Unsupported => {
-                return Err(BuilderError::Oci(OciError::OperationNotSupported {
-                    operation: "delete_package",
-                    backend: oci.kind(),
-                    reason: format!(
-                        "backend '{}' cannot prove complete package deletion; use its native package API or garbage collection",
-                        oci.kind()
-                    ),
-                }));
-            }
-            PackageDeletionSupport::NativeComplete | PackageDeletionSupport::TaggedGraphOnly => {
-                if dry_run {
-                    let preview = oci.deletion().preview_package().await?;
-                    info!(
-                        "Dry run package deletion on '{}': {} tag(s), {} manifest(s), {} blob(s) are discoverable",
-                        oci.kind(),
-                        preview.tags_discovered,
-                        preview.manifests_discovered,
-                        preview.blobs_discovered
-                    );
-                    write_package_deletion_summary(true, &preview).await;
-                    return Ok(());
-                }
-
-                info!(
-                    "Executing '{}' package deletion for {}/{}...",
-                    match oci.capabilities().package_deletion_support {
-                        PackageDeletionSupport::NativeComplete => "native-complete",
-                        PackageDeletionSupport::TaggedGraphOnly => "tag-reachable-graph",
-                        PackageDeletionSupport::Unsupported => "unsupported",
-                    },
-                    registry,
-                    repo
-                );
-                let summary = oci.deletion().delete_entire_package().await?;
-                info!(
-                    "Package deletion result: complete={}, {} manifest(s), {} blob(s) deleted; {} manifest(s) and {} blob(s) already absent; {} failure(s)",
-                    summary.complete,
-                    summary.manifests_deleted,
-                    summary.blobs_deleted,
-                    summary.manifests_already_absent,
-                    summary.blobs_already_absent,
-                    summary.failures.len()
-                );
-                write_package_deletion_summary(false, &summary).await;
-                if strict_mode && !summary.complete {
-                    return Err(BuilderError::Oci(OciError::DeletionVerificationFailed {
-                        target: format!("{registry}/{repo}"),
-                        details: format!(
-                            "package deletion was partial with {} failure(s)",
-                            summary.failures.len()
-                        ),
-                    }));
-                }
-                return Ok(());
-            }
-        }
-    }
-
-    // 2. 探查多架构并加载现存基线索引数据
+    // 探查多架构并加载现存基线索引数据
     let mut target_systems: HashSet<SystemArch> = HashSet::new();
-    if let Ok(Some(artifact)) = oci.manifests().fetch_artifact("cache-index").await {
+    if let Some(artifact) = baseline {
         match artifact.manifest {
             OciArtifactManifest::Index(index) => {
                 for desc in index.manifests {
@@ -235,7 +175,7 @@ pub async fn run_purge(
 
     if purge_result.purged_entries.is_empty() {
         info!("No entries matched purge filter. Cache index remains untouched.");
-        write_purge_step_summary(dry_run, 0, all_entries.len(), 0, 0).await;
+        write_purge_step_summary(dry_run, 0, all_entries.len(), 0).await;
         return Ok(());
     }
 
@@ -251,13 +191,12 @@ pub async fn run_purge(
             purge_result.purged_entries.len(),
             purge_result.kept_entries.len(),
             selected_blob_bytes,
-            0,
         )
         .await;
         return Ok(());
     }
 
-    // 3. 按架构对发生变化的分片执行局部压实与推送
+    // 按架构对发生变化的分片执行局部压实与推送
     let purged_hashes_set: HashSet<StoreHash> =
         purge_result.purged_hashes.iter().cloned().collect();
     let push_futures = arch_roots_data.into_iter().map(
@@ -325,127 +264,22 @@ pub async fn run_purge(
 
     let manifest_descriptors: Vec<OciDescriptor> = try_join_all(push_futures).await?;
 
-    let final_descriptors = manifest_descriptors;
-    match oci.capabilities().manifest_cas_support {
-        ManifestCasSupport::IfMatch => {
-            oci.indexes()
-                .update_cas("cache-index", 5, |_existing| {
-                    let mut index = build_image_index(
-                        final_descriptors.clone(),
-                        "NixCache Multi-Architecture Global Index",
-                    );
-                    index.schema_version = 2;
-                    Ok(index)
-                })
-                .await?;
-        }
-        ManifestCasSupport::Unsupported => {
-            info!(
-                "Registry backend '{}' does not support manifest CAS; using explicit single-writer index update",
-                oci.kind()
-            );
-            oci.indexes()
-                .update_single_writer("cache-index", |_existing| {
-                    let mut index = build_image_index(
-                        final_descriptors.clone(),
-                        "NixCache Multi-Architecture Global Index",
-                    );
-                    index.schema_version = 2;
-                    Ok(index)
-                })
-                .await?;
-        }
-    }
+    oci.indexes()
+        .update_single_writer("cache-index", |_existing| {
+            Ok(build_image_index(
+                manifest_descriptors.clone(),
+                "NixCache Multi-Architecture Global Index",
+            ))
+        })
+        .await?;
 
     info!("Successfully updated multi-arch cache-index after purge.");
 
-    // 4. 处理 Blobs 物理删除
-    if delete_blobs && !purge_result.purged_blobs.is_empty() {
-        if !oci.capabilities().supports_blob_physical_deletion {
-            if strict_mode {
-                return Err(BuilderError::Oci(
-                    nixcache_oci::OciError::OperationNotSupported {
-                        operation: "delete_blob",
-                        backend: oci.kind(),
-                        reason: format!(
-                            "Backend '{}' does not support standalone OCI blob deletion. Blobs are managed via package versions. To delete unused data on GHCR, use tag deletion or 'purge --all'.",
-                            oci.kind()
-                        ),
-                    },
-                ));
-            } else {
-                info!(
-                    "Notice: backend '{}' does not support standalone blob deletion; skipping blob physical deletion stage.",
-                    oci.kind()
-                );
-                blob_deletion_report.failed_count = purge_result.purged_blobs.len();
-                blob_deletion_report.complete = false;
-            }
-        } else {
-            info!(
-                "Attempting physical deletion of {} OCI NAR blobs...",
-                purge_result.purged_blobs.len()
-            );
-            let targets: Vec<BlobDeletionTarget> = purge_result
-                .purged_blobs
-                .iter()
-                .map(|blob: &PurgedBlob| BlobDeletionTarget {
-                    digest: blob.digest.clone(),
-                    size: blob.size,
-                })
-                .collect();
-            let summary = oci.deletion().batch_delete_blobs(&targets, 8).await?;
-            let (result_summary, is_complete) = match summary {
-                DeletionBatchResult::Complete(summary) => (summary, true),
-                DeletionBatchResult::Partial(summary) => (summary, false),
-            };
-            info!(
-                "Blob deletion result: complete={}, {} physically deleted ({} bytes), {} already absent, {} failed.",
-                is_complete,
-                result_summary.deleted_count,
-                result_summary.deleted_bytes,
-                result_summary.already_absent_count,
-                result_summary.failed_count
-            );
-            for failure in &result_summary.failures {
-                info!(
-                    "Blob deletion failure for {}: {}",
-                    failure.digest, failure.details
-                );
-            }
-            blob_deletion_report = BlobDeletionReport {
-                deleted_count: result_summary.deleted_count,
-                already_absent_count: result_summary.already_absent_count,
-                failed_count: result_summary.failed_count,
-                deleted_bytes: result_summary.deleted_bytes,
-                complete: is_complete,
-            };
-            if strict_mode && !is_complete {
-                write_purge_step_summary_with_report(
-                    false,
-                    purge_result.purged_entries.len(),
-                    purge_result.kept_entries.len(),
-                    selected_blob_bytes,
-                    blob_deletion_report,
-                )
-                .await;
-                return Err(BuilderError::Oci(OciError::DeletionVerificationFailed {
-                    target: format!("{registry}/{repo}"),
-                    details: format!(
-                        "blob deletion was partial with {} failure(s)",
-                        result_summary.failed_count
-                    ),
-                }));
-            }
-        }
-    }
-
-    write_purge_step_summary_with_report(
+    write_purge_step_summary(
         false,
         purge_result.purged_entries.len(),
         purge_result.kept_entries.len(),
         selected_blob_bytes,
-        blob_deletion_report,
     )
     .await;
 

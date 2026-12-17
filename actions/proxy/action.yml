@@ -1,6 +1,12 @@
 name: 本地读取代理
 description: 管理回环代理并在启动成功后配置 Nix
 inputs:
+  registry:
+    description: 已移除，请删除该参数
+    default: __unset__
+  registry-kind:
+    description: 已移除，请删除该参数
+    default: __unset__
   operation:
     description: start 或 stop
     required: true
@@ -10,9 +16,6 @@ inputs:
   repo:
     description: OCI 命名空间
     default: ${{ github.repository }}
-  registry:
-    description: OCI 注册表
-    default: ghcr.io
   upstream:
     description: 回退缓存，默认禁用
     default: ''
@@ -22,6 +25,13 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: 检查 GHCR 配置
+      shell: bash
+      env:
+        CACHE_REPO: ${{ inputs.repo }}
+        REMOVED_REGISTRY: ${{ inputs.registry }}
+        REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
+      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
     - if: inputs.operation == 'start'
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/../install/install.sh"
@@ -30,7 +40,6 @@ runs:
         OPERATION: ${{ inputs.operation }}
         NIXCACHE_REPO: ${{ inputs.repo }}
         NIXCACHE_SYSTEM: ${{ inputs.system }}
-        NIXCACHE_REGISTRY: ${{ inputs.registry }}
         NIXCACHE_PROXY_UPSTREAM: ${{ inputs.upstream }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |

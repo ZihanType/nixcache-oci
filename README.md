@@ -9,22 +9,17 @@
 
 构建和捕获默认会向 `cache.nixos.org` 查询仅带第三方签名的候选路径哈希。官方签名与本地内容一致时免上传。要关闭联网查询，设置 Action 输入 `check-official-cache: 'false'`。详见[官方缓存查询](docs/operations.md#官方缓存查询)。
 
-将任何 GitHub 仓库或企业私有 OCI 镜像仓库转变为高性能 Nix 二进制缓存（Binary Cache）。推送你的 Flake，即可自动获得专属的二进制缓存。对公开仓库完全免费。
+本项目将 GitHub.com 的 GitHub Container Registry（GHCR）用作 Nix 二进制缓存，支持公开包和私有包。
 
 本项目以 OCI 镜像分发协议为基础 —— NAR 包将作为 OCI blob 存储，并结合 1024 阶分片梅克尔基数索引清单（Sharded Merkle-Radix Index Manifest, Schema v8）实现极速的路径查找与纳秒级分片定位。无需维护专用的外部二进制缓存服务、CDN 或复杂数据库。
 
-## 主流 OCI 注册表支持矩阵
+## GHCR 缓存包
 
-| 注册表类型 (`--registry-kind`) | 目标主机示例 | Repository 命名空间规范 | 认证与 Token 服务 | Blob 上传策略 (`BlobUploadStrategy`) | Manifest 更新保证 | 删除与清理机制 (`DeletionStrategy`) | 特性说明 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **GHCR** (`ghcr`) *(默认)* | `ghcr.io` | `<owner>/<repo>` | Registry Bearer challenge；GHCR REST 使用 PAT | **固化两阶段 Monolithic PUT** (`FixedTwoStepPut`) | **不支持 CAS；单写者发布** | **GitHub Packages REST API** (`GitHubPackagesRestApi`) | 原生完整 Package 删除；token exchange 默认 Basic 用户名 `token` |
-| **Docker Hub** (`docker_hub`) | `docker.io` | 官方包补齐 `library/`；用户包 `<user>/<repo>` | Registry Bearer challenge 指定 realm | **优先 1-RTT 直传** (`PreferMonolithicPost`) | **`If-Match`/`If-None-Match` CAS** | **完整 Package 删除不支持** | 自动规范化域名为 `registry-1.docker.io` |
-| **AWS ECR** (`aws_ecr`) | `*.dkr.ecr.*.amazonaws.com` | `<repo-name>` | Registry Bearer challenge；默认 Basic 用户名 `AWS` | **优先 1-RTT 直传** (`PreferMonolithicPost`) | **不支持 CAS；单写者发布** | **完整 Package 删除不支持** | 用户名可由 `--registry-username` 覆盖 |
-| **GCP GAR** (`gcp_artifact_registry`) | `*-docker.pkg.dev` / `gcr.io` | `<project>/<repo>/<pkg>` | Registry Bearer challenge 指定 realm | **优先 1-RTT 直传** (`PreferMonolithicPost`) | **`If-Match`/`If-None-Match` CAS** | **Tag-reachable 图删除** (`StandardOciDelete`) | 标准 API 无法发现 untagged 历史对象 |
-| **Azure ACR** (`azure_acr`) | `*.azurecr.io` | `<repo-name>` | Registry Bearer challenge 指定 realm | **优先 1-RTT 直传** (`PreferMonolithicPost`) | **`If-Match`/`If-None-Match` CAS** | **Tag-reachable 图删除** (`StandardOciDelete`) | 完整 package 删除需后端专用 API |
-| **Generic OCI** (`generic_oci`) | 自建 Harbor, Zot, Distribution, Quay 等 | 任意多级命名空间 | Registry 返回的 `WWW-Authenticate: Bearer` challenge | **完整分块断点续传** (`ResumableChunkedPatch`) | **不支持 CAS；单写者发布** | **Tag-reachable 图删除** (`StandardOciDelete`) | 不依赖固定 `/token`；无法宣称回收 untagged 历史 Blob |
+开发版固定使用 `ghcr.io` 和 GitHub Packages API。只需提供 GitHub 仓库名 `owner/repo`，工具会统一读写 `ghcr.io/owner/repo/nix-cache`。例如，仓库 `team/nix-cache` 对应的缓存包是 `ghcr.io/team/nix-cache/nix-cache`。独立配置的 Nix 上游缓存仍可用于读取回退。
 
-Manifest CAS 仅由显式 `*_cas` API 使用；不支持条件发布的后端会返回 `CasUnsupported`，不会静默退化为无条件覆盖。`promote` 使用单写者 API，必须由 CI concurrency 或外部锁保证同一目标索引不会并发发布。
+GHCR 上传先用 POST 创建会话，再用 PUT 提交带摘要的内容。不同构建节点可以并行上传，更新同一索引的发布和清理任务必须共用一个并发组或外部锁。
+
+升级前请阅读[开发版迁移说明](docs/releases.md#ghcr-配置迁移)。显式提供旧注册表参数会报错，即使值为 `ghcr.io`。
 
 ## 快速开始
 
@@ -201,25 +196,19 @@ jobs:
 
 使用 `nix build --no-link --json .#my-app > build.json` 时，可把上例的 `out-link` 和 `targets` 换成 `build-json: build.json`。默认的 `capture-mode: runtime-closure` 只沿运行时引用捕获。要同时缓存已实现的构建依赖，请显式指定 `capture-mode: build-closure`。详见[捕获范围和升级说明](docs/operations.md#选择捕获范围)。
 
-##### 4. 自定义 OCI 注册表配置（支持 Docker Hub / AWS ECR / Harbor 等）
+##### 4. 指定 GHCR 缓存仓库
 
-所有 Action 均支持通过 `registry`、`repo` 以及 `registry-kind` 接入任意符合 OCI 规范的镜像仓库：
+Action 默认使用当前 GitHub 仓库。跨仓库发布时，构建和发布步骤应使用相同的 `repo`，并提供对目标包有权限的 GitHub 令牌。
 
 ```yaml
-      - name: Build & Push to Custom Harbor Registry
-        uses: ZihanType/nixcache-oci/build@v3.3.1
+      - uses: ZihanType/nixcache-oci/build@v3.3.1
         with:
+          repo: team/binary-cache
+          github-token: ${{ secrets.CACHE_TOKEN }}
           public-key: ${{ vars.NIXCACHE_PUBLIC_KEY }}
           signing-key: ${{ secrets.NIX_SIGNING_KEY }}
           system: x86_64-linux
-          registry: 'harbor.mycompany.internal' # 自建 Harbor 或其它 OCI Registry
-          registry-kind: 'generic_oci'          # 可选，自动探测或显式指定 (ghcr, docker_hub, aws_ecr, gcp_artifact_registry, azure_acr, generic_oci)
-          repo: 'nix/binary-cache'
-          github-token: ${{ secrets.REGISTRY_PASSWORD }}
 ```
-
-> [!TIP]
-> **注册表种类智能自动探测**：当您设置 `registry: 'docker.io'`、`registry: '<account>.dkr.ecr.<region>.amazonaws.com'` 或 `registry: '<region>-docker.pkg.dev'` 时，程序会自动推导出对应的强类型后端驱动（`DockerHub`、`AwsEcr`、`GcpArtifactRegistry`），无需手动填写 `registry-kind`。对于自建私有 Registry（如 Harbor、Zot、Distribution），默认也会安全回退至 `GenericOci` 驱动。
 
 ##### 5. 构建缓存主动清理与失效（Purge Cache）
 
@@ -236,11 +225,9 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
-- **全量清空与彻底重置 (`--all`)**：GHCR 通过 GitHub Packages REST API 删除完整 Package；GCP、Azure 和 Generic OCI 只删除当前 `tags/list` 可达的 manifest/config/layer/NAR Blob 图，并执行最终验证。标准 OCI API 无法发现 untagged 历史对象，不能把该范围称为完整 Package 清空；Docker Hub 与 ECR 当前明确报告不支持。
-- **物理删除 Blobs (`--delete-blobs`)**：在支持 OCI 物理删除的后端（如 Generic OCI / Harbor）上物理删除失效 NAR Blobs；在 GHCR 上 Blob 随 Package Version 自动垃圾回收。
-- **严格错误模式 (`--strict` / `--no-strict`)**：默认开启。批量删除会尝试所有独立目标并生成审计结果；出现 `Partial` 时严格模式在写出完整报告后以非零状态退出，非严格模式保留失败明细并继续运行。
+按条件执行 `purge` 只更新索引，开启上传时间账本的缓存应使用 `gc --policy last-uploaded` 回收过期且无引用的受控 NAR 包版本。GHCR 负责底层 Blob 的空间回收。
 
-删除报告中的 `Deleted Blob Bytes` 只表示本次 Registry `DELETE` 已接受的、来自 descriptor 或本地索引的已知 blob 字节数，不承诺 Registry 垃圾回收已经完成。`Already Absent` 和 `Failures` 分开统计，分页发现不完整时不会进入破坏性删除。
+**`purge --all` 会通过 GitHub Packages API 删除整个缓存包，影响所有平台和历史版本。** `purge --all --dry-run` 仅读取标签可达的对象并给出数量，无法统计所有历史版本。清理失败时命令返回非零状态。
 
 ##### 6. 构建缓存多维查询与统计（list Action）
 
@@ -475,7 +462,7 @@ npins update
 现在 `nixcache-proxy` 和 `nixcache-builder` 均同时支持命令行参数与环境变量配置（命令行参数优先级更高）。
 
 > [!TIP]
-> **凭据自动探测机制**：`--github-token`（或 `GITHUB_TOKEN` / `GH_TOKEN`）在未显式提供时，程序会自动回退尝试调用本地已登录的 GitHub CLI (`gh auth token`) 探测认证凭据。`--registry-username`（或 `REGISTRY_USERNAME` / `OCI_USERNAME`）用于 Bearer token exchange 的 Basic 用户名；Registry 返回的 challenge realm、service 和 scope 始终优先。
+> **凭据自动探测机制**：`--github-token`（或 `GITHUB_TOKEN` / `GH_TOKEN`）在未显式提供时，程序会自动回退尝试调用本地已登录的 GitHub CLI (`gh auth token`) 探测认证凭据。`--registry-username`（或 `REGISTRY_USERNAME` / `OCI_USERNAME`）用于 Bearer token exchange 的 Basic 用户名；仅接受来自 GHCR 同源地址的令牌服务。
 
 ### Bearer Token 的并发与刷新语义
 
@@ -488,8 +475,6 @@ leader 的正常完成、transport/HTTP 错误、panic 或 task abort 都会释�
 | 命令行参数 | 环境变量 | 默认值 | 描述 |
 | --- | --- | --- | --- |
 | `--repo <REPO>` | `NIXCACHE_REPO` | （无） | OCI 仓库名称 (例如: `shaogme/nixcache-oci`) |
-| `--registry <REGISTRY>` | `NIXCACHE_REGISTRY` | `ghcr.io` | OCI 镜像托管源 |
-| `--registry-kind <KIND>` | `NIXCACHE_REGISTRY_KIND` | （自动探测，默认 `ghcr`） | OCI 注册表后端种类 (`ghcr`, `docker_hub`, `aws_ecr`, `gcp_artifact_registry`, `azure_acr`, `generic_oci`) |
 | `--port <PORT>` | `NIXCACHE_PORT` | `37515` | 代理服务监听端口 |
 | `--listen <LISTEN>` | `NIXCACHE_LISTEN` | `127.0.0.1` | 绑定监听地址（设置为 `0.0.0.0` 可对局域网提供服务） |
 | `--system <SYSTEM>` | `NIXCACHE_SYSTEM` | （自动探测宿主机） | 目标平台系统架构（例如 `x86_64-linux`） |
@@ -530,9 +515,7 @@ nixcache-builder session clean
 
 | 命令行参数 | 环境变量 | 默认值 | 描述 |
 | --- | --- | --- | --- |
-| `--repo <REPO>` | `NIXCACHE_REPO` | `shaogme/nixcache-oci` | 目标 OCI 仓库名称 |
-| `--registry <REGISTRY>` | `NIXCACHE_REGISTRY` | `ghcr.io` | 目标 OCI 镜像托管源 |
-| `--registry-kind <KIND>` | `NIXCACHE_REGISTRY_KIND` | （自动探测，默认 `ghcr`） | OCI 注册表后端种类 (`ghcr`, `docker_hub`, `aws_ecr`, `gcp_artifact_registry`, `azure_acr`, `generic_oci`) |
+| `--repo <REPO>` | `NIXCACHE_REPO` | `shaogme/nixcache-oci` | GitHub 仓库名 `owner/repo` |
 | `--port <PORT>` | `NIXCACHE_PORT` | `37515` | Proxy 代理后台守护进程监听端口 |
 | `--listen <LISTEN>` | `NIXCACHE_LISTEN` | `127.0.0.1` | Proxy 代理后台守护进程监听地址 |
 | `--upstream <UPSTREAM>` | `NIXCACHE_UPSTREAM` | `https://cache.nixos.org` | 上游回退二进制缓存列表 |
@@ -546,9 +529,7 @@ nixcache-builder session clean
 
 | 命令行参数 | 环境变量 | 默认值 | 描述 |
 | --- | --- | --- | --- |
-| `--repo <REPO>` | `NIXCACHE_REPO` | `shaogme/nixcache-oci` | 目标 OCI 仓库名称 |
-| `--registry <REGISTRY>` | `NIXCACHE_REGISTRY` | `ghcr.io` | 目标 OCI 镜像托管源 |
-| `--registry-kind <KIND>` | `NIXCACHE_REGISTRY_KIND` | （自动探测，默认 `ghcr`） | OCI 注册表后端种类 (`ghcr`, `docker_hub`, `aws_ecr`, `gcp_artifact_registry`, `azure_acr`, `generic_oci`) |
+| `--repo <REPO>` | `NIXCACHE_REPO` | `shaogme/nixcache-oci` | GitHub 仓库名 `owner/repo` |
 | `--system <SYSTEM>` | `NIXCACHE_SYSTEM` | （自动探测） | 目标平台系统架构 |
 | `--out-link <PATTERN>` | `NIXCACHE_OUT_LINK` | `./result*` | 产物软链接匹配 Glob 模式（自动发现目标根节点） |
 | `--targets <EXPR>` | `NIXCACHE_TARGETS` | （无） | 显式 Flake 目标表达式（如 `.#my-app` 或 `.#pkg1 .#pkg2`） |
@@ -580,7 +561,6 @@ nixcache-builder build \
   --mode flake \
   --flake-path . \
   --repo owner/repo \
-  --registry ghcr.io \
   --output-receipt receipt-x86_64-linux.json \
   --strict
 ```
@@ -593,9 +573,7 @@ nixcache-builder build \
 | `--config-dir <PATH>` | `NIXCACHE_CONFIG_DIR` | （无） | 配置目录路径（`flake-path` 的回退选项） |
 | `--file <FILE>` | `NIXCACHE_FILE` | `default.nix` | 非 Flake 模式下的构建目标文件 |
 | `--attributes <ATTRS>` | `NIXCACHE_ATTRIBUTES` | （无） | 非 Flake 模式下要构建的属性 |
-| `--repo <REPO>` | `NIXCACHE_REPO` | `shaogme/nixcache-oci` | 目标 OCI 仓库名称 |
-| `--registry <REGISTRY>` | `NIXCACHE_REGISTRY` | `ghcr.io` | 目标 OCI 镜像托管源 |
-| `--registry-kind <KIND>` | `NIXCACHE_REGISTRY_KIND` | （自动探测，默认 `ghcr`） | OCI 注册表后端种类 (`ghcr`, `docker_hub`, `aws_ecr`, `gcp_artifact_registry`, `azure_acr`, `generic_oci`) |
+| `--repo <REPO>` | `NIXCACHE_REPO` | `shaogme/nixcache-oci` | GitHub 仓库名 `owner/repo` |
 | `--signing-key-file <FILE>` | `NIXCACHE_SIGNING_KEY_FILE` | （无） | 签名私钥文件路径 |
 | `--output-receipt <FILE>` | `NIXCACHE_OUTPUT_RECEIPT` | `receipt-<system>.json` | 生成的收据 JSON 文件路径 |
 | `--strict` / `--no-strict` | `NIXCACHE_STRICT` | `true` | 严格错误模式（遇到 Proxy 或构建/导出异常立即报错退出） |
@@ -605,21 +583,19 @@ nixcache-builder build \
 
 #### 3. `promote` (Coordinator 汇聚与晋升发布节点专用)
 
-单写模式（Single-Writer）收集所有 Matrix 节点的 Build Receipts，压实合并全局分片索引清单并发布至目标 OCI 仓库。`promote` 使用显式 single-writer 发布接口，不提供 CAS 重试；必须为同一 registry/repository/tag 配置外部锁或 GitHub Actions concurrency。
+单写模式（Single-Writer）收集所有 Matrix 节点的构建回执，合并分片索引并发布至 GHCR。使用外部锁或 GitHub Actions concurrency 串行执行同一缓存包的发布和清理。
 
 ```bash
 # 方式 A：通过 Receipts 目录合并发布
 nixcache-builder promote \
   --receipts-dir ./receipts \
-  --repo owner/repo \
-  --registry ghcr.io
+  --repo owner/repo
 
 # 方式 B：通过单独 Receipt 文件合并发布
 nixcache-builder promote \
   --receipt receipt-x86_64-linux.json \
   --receipt receipt-aarch64-linux.json \
-  --repo owner/repo \
-  --registry ghcr.io
+  --repo owner/repo
 ```
 
 | 命令行参数 | 环境变量 | 默认值 | 描述 |
@@ -628,9 +604,7 @@ nixcache-builder promote \
 | `--receipt <FILE...>` | - | （无） | 单独指定的 BuildReceipt JSON 文件路径（可多次指定） |
 | `[PATHS...]` | - | （无） | 位置参数：Receipt 文件或目录路径 |
 | `--target-tag <TAG>` | `NIXCACHE_TARGET_TAG` | `cache-index` | 生产基线目标 OCI 镜像 Tag |
-| `--repo <REPO>` | `NIXCACHE_REPO` | `shaogme/nixcache-oci` | 目标 OCI 仓库名称 |
-| `--registry <REGISTRY>` | `NIXCACHE_REGISTRY` | `ghcr.io` | 目标 OCI 镜像托管源 |
-| `--registry-kind <KIND>` | `NIXCACHE_REGISTRY_KIND` | （自动探测，默认 `ghcr`） | OCI 注册表后端种类 (`ghcr`, `docker_hub`, `aws_ecr`, `gcp_artifact_registry`, `azure_acr`, `generic_oci`) |
+| `--repo <REPO>` | `NIXCACHE_REPO` | `shaogme/nixcache-oci` | GitHub 仓库名 `owner/repo` |
 | `--github-token <TOKEN>` | `GITHUB_TOKEN` / `GH_TOKEN` | （无） | GitHub 认证 Token |
 
 #### 上传时间账本与按 NAR 安全回收
@@ -660,20 +634,16 @@ N 必须为正整数。恰好 N 天的边界仍保留，超过后才到期；所
 ```bash
 nixcache-builder gc \
   --repo owner/repo \
-  --registry ghcr.io \
-  --retention-days 30 \
-  --delete-blobs
+  --retention-days 30 --dry-run
 ```
 
 | 命令行参数 | 环境变量 | 默认值 | 描述 |
 | --- | --- | --- | --- |
 | `--retention-days <DAYS>` | `NIXCACHE_RETENTION_DAYS` | `30` | 垃圾回收所保留的缓存包天数 |
-| `--delete-blobs` | `NIXCACHE_DELETE_BLOBS` | `false` | 请求物理删除 OCI Blobs（在支持的后端如 Generic OCI 执行；在 GHCR 上 Blob 随版本回收） |
-| `--strict` / `--no-strict` | `NIXCACHE_STRICT` | `true` | 严格错误模式（遇权限不足或远程异常立即报错退出） |
-| `--dry-run` | - | `false` | 垃圾回收试运行（仅输出，不执行实际删除） |
-| `--repo <REPO>` | `NIXCACHE_REPO` | `shaogme/nixcache-oci` | 目标 OCI 仓库名称 |
-| `--registry <REGISTRY>` | `NIXCACHE_REGISTRY` | `ghcr.io` | 目标 OCI 镜像托管源 |
-| `--registry-kind <KIND>` | `NIXCACHE_REGISTRY_KIND` | （自动探测，默认 `ghcr`） | OCI 注册表后端种类 (`ghcr`, `docker_hub`, `aws_ecr`, `gcp_artifact_registry`, `azure_acr`, `generic_oci`) |
+| `--policy` | - | `reachable` | 可达性清理或按最近上传时间回收（`last-uploaded`） |
+| `--check-permissions` | - | `false` | 两种策略均只创建并删除空探测产物，不能同时预览 |
+| `--dry-run` | `NIXCACHE_DRY_RUN` | `false` | 只预览，不执行删除 |
+| `--repo <REPO>` | `NIXCACHE_REPO` | `shaogme/nixcache-oci` | GitHub 仓库名 `owner/repo` |
 | `--github-token <TOKEN>` | `GITHUB_TOKEN` / `GH_TOKEN` | （无） | GitHub 认证 Token |
 
 #### 5. `purge` (构建缓存主动清理与失效)
@@ -684,13 +654,12 @@ nixcache-builder gc \
 nixcache-builder purge \
   --patterns "*chromium*" \
   --cascade dependents \
-  --repo owner/repo \
-  --registry ghcr.io
+  --repo owner/repo
 ```
 
 | 命令行参数 | 环境变量 | 默认值 | 描述 |
 | --- | --- | --- | --- |
-| `--all` | `NIXCACHE_PURGE_ALL` | `false` | 按后端能力删除：GHCR 走原生完整 Package API；GCP/Azure/Generic OCI 删除当前 tag-reachable 对象图并验证；Docker Hub/ECR 明确不支持 |
+| `--all` | `NIXCACHE_PURGE_ALL` | `false` | 通过 GitHub Packages API 清空整个缓存包 |
 | `--hashes <HASHES>` | `NIXCACHE_PURGE_HASHES` | （无） | 指定要清理的 Store Hash（逗号或空格分隔） |
 | `--patterns <PATTERN...>` | `NIXCACHE_PURGE_PATTERNS` | （无） | 包名或 Store 路径匹配模式（支持通配符 `*`、`?`） |
 | `--system <SYSTEM...>` | `NIXCACHE_SYSTEM` | （全部） | 限制目标架构（如 `x86_64-linux`） |
@@ -702,21 +671,16 @@ nixcache-builder purge \
 | `--min-size <BYTES>` | `NIXCACHE_MIN_SIZE` | （无） | 仅清理大于等于指定大小（支持 `500M`、`1G`）的条目 |
 | `--origin-job <JOB>` | `NIXCACHE_ORIGIN_JOB` | （无） | 按 CI Job ID 过滤 |
 | `--origin-run <RUN_ID>` | `NIXCACHE_ORIGIN_RUN` | （无） | 按 CI Run ID 过滤 |
-| `--delete-blobs` | `NIXCACHE_DELETE_BLOBS` | `false` | 请求物理删除 OCI Blobs（在支持的后端如 Generic OCI 执行；在 GHCR 上 Blob 随版本回收） |
-| `--strict` / `--no-strict` | `NIXCACHE_STRICT` | `true` | 严格错误模式（遇权限不足或远程异常立即报错退出） |
 | `--dry-run` | `NIXCACHE_DRY_RUN` | `false` | 试运行模式（仅输出审查报告，不修改远端） |
-| `--repo <REPO>` | `NIXCACHE_REPO` | `shaogme/nixcache-oci` | 目标 OCI 仓库名称 |
-| `--registry <REGISTRY>` | `NIXCACHE_REGISTRY` | `ghcr.io` | 目标 OCI 镜像托管源 |
-| `--registry-kind <KIND>` | `NIXCACHE_REGISTRY_KIND` | （自动探测，默认 `ghcr`） | OCI 注册表后端种类 (`ghcr`, `docker_hub`, `aws_ecr`, `gcp_artifact_registry`, `azure_acr`, `generic_oci`) |
+| `--repo <REPO>` | `NIXCACHE_REPO` | `shaogme/nixcache-oci` | GitHub 仓库名 `owner/repo` |
 | `--github-token <TOKEN>` | `GITHUB_TOKEN` / `GH_TOKEN` | （无） | GitHub 认证 Token |
 
-`purge` 的索引合并路径会根据后端能力选择严格 CAS 或显式 single-writer 更新。GHCR、AWS ECR 和 Generic OCI 不支持条件发布能力时，必须由 CI concurrency 或外部锁保证同一目标索引不会并发更新；不满足该约束时请先配置单写者调度或外部锁。
+使用 GitHub Actions concurrency 或外部锁保证 `purge` 与目标缓存的其他写入任务串行执行。
 
 ##### OCI 客户端完整性与分页契约
 
-- Blob 上传入口只接受实际 bytes 或完整 stream：`push_bytes`、`push_resumable` 和 `push_zstd` 返回客户端从 body 计算的强类型 `ContentDigest`，调用方不能传入未经验证的 digest。流式上传只有在观察到 EOF 并完成哈希后才会发送 finish PUT；中途读取失败会中止上传会话。
+- `push_bytes`、`push_stream` 和 `push_zstd` 返回根据实际内容计算的 `ContentDigest`。`push_stream` 在内存中收齐内容并计算摘要后才创建会话。读取失败时不会启动上传，PUT 失败时会尝试取消会话。
 - `ManifestClient::list_tags` 返回带 `pages_fetched` 的 `TagList`。`Ok` 只表示所有分页已完成；HTTP、JSON、重复页或 cursor 不推进会返回带 repository、cursor、页数和已收集数量的 `PaginationFailed`。
-- `batch_delete_blobs` 返回 `Complete` 或 `Partial`，每个 blob 目标携带已知大小，结果分别报告 deleted、already absent、failed 和 `deleted_bytes`。`--strict`/`--no-strict` 只在 builder 层决定 Partial 的退出行为，底层 API 不再使用容易误读的布尔开关。
 
 #### 6. `list` (构建缓存多维查询、列表与统计)
 
@@ -761,9 +725,7 @@ nixcache-builder list \
 | `--sort-order <ORDER>` | `NIXCACHE_SORT_ORDER` | `desc` | 排序方向：`desc`、`asc` |
 | `--limit <NUM>` | `NIXCACHE_LIMIT` | `100` | 最多显示/输出的条目数量上限 |
 | `--details` | `NIXCACHE_DETAILS` | `false` | 展开显示详细 NarInfo 元数据（References、Digest 等） |
-| `--repo <REPO>` | `NIXCACHE_REPO` | `shaogme/nixcache-oci` | 目标 OCI 仓库名称 |
-| `--registry <REGISTRY>` | `NIXCACHE_REGISTRY` | `ghcr.io` | 目标 OCI 镜像托管源 |
-| `--registry-kind <KIND>` | `NIXCACHE_REGISTRY_KIND` | （自动探测，默认 `ghcr`） | OCI 注册表后端种类 (`ghcr`, `docker_hub`, `aws_ecr`, `gcp_artifact_registry`, `azure_acr`, `generic_oci`) |
+| `--repo <REPO>` | `NIXCACHE_REPO` | `shaogme/nixcache-oci` | GitHub 仓库名 `owner/repo` |
 | `--github-token <TOKEN>` | `GITHUB_TOKEN` / `GH_TOKEN` | （无） | GitHub 认证 Token |
 
 ---
@@ -811,9 +773,9 @@ curl -X POST http://localhost:37515/_refresh
 
 | 字段名 | 类型 | 说明 |
 | --- | --- | --- |
-| `remote_connected` | `boolean` | **远程连接指示**：`true` 表示与远程 OCI Registry（如 GHCR）通信、认证及清单拉取成功；`false` 表示远程通信异常。 |
+| `remote_connected` | `boolean` | **远程连接指示**：`true` 表示与GHCR通信、认证及清单拉取成功；`false` 表示远程通信异常。 |
 | `remote_error` | `string \| null` | **错误诊断信息**：当 `remote_connected` 为 `false` 时提供具体的错误原因（如网络超时、503 服务不可用、401 鉴权失败等）；正常时省略。 |
-| `registry` | `string` | 当前代理所绑定的 OCI 注册表地址（如 `ghcr.io` 或 `127.0.0.1:5001`）。 |
+| `registry` | `string` | 固定为 `ghcr.io`。 |
 | `repo` | `string` | 目标包存储库路径（如 `shaogme/nixcache-oci`）。 |
 | `system` | `string \| null` | 当前绑定的目标系统架构（例如 `x86_64-linux`）。 |
 | `tier0_hot_entries` | `number` | Tier 0 内存即时热注册的条目数（本地代理专用；Worker 纯无状态模式下恒为 `0`）。 |
@@ -855,7 +817,7 @@ curl -X POST http://localhost:37515/_refresh
   {
     "remote_connected": false,
     "remote_error": "Failed to connect to remote: OCI registry manifest request failed with status: 503 Service Unavailable",
-    "registry": "127.0.0.1:5001",
+    "registry": "ghcr.io",
     "repo": "test/cache",
     "system": "x86_64-linux",
     "tier0_hot_entries": 0,
@@ -965,20 +927,14 @@ flowchart TD
 ### 4. 运行时闭包精准捕获与 GC / Purge 统一引擎
 
 - **按捕获范围复用产物**。默认捕获运行时闭包，`build-closure` 还会纳入已实现的构建依赖。生产索引命中的路径直接复用，其余路径需要有效的官方签名才能作为官方可替代路径免上传。
-- **统一的依赖分析与清理内核**：垃圾回收（`gc`）与主动失效（`purge`）在底层全面收敛至同一套图论依赖遍历、CAS 提交与 OCI 物理 Blob 清理引擎。`gc` 核心逻辑即为 `protect_gc_roots = true` 模式下的安全特例：
+- **清理范围**取决于缓存是否已启用上传时间账本。所有清理操作均可通过 `--dry-run` 预览。
 
-| 核心维度 | 垃圾回收 (`gc` / `gc-cache.yml`) | 主动清理与失效 (`purge` / `clean-cache.yml`) |
-| :--- | :--- | :--- |
-| **底层实现** | **直接复用 Purge 引擎** (`protect_gc_roots = true`) | 原生 Purge 引擎 (`protect_gc_roots = false` 默认) |
-| **设计哲学** | 保守安全、被动维护、防止误删 | 主动控制、精准打击、允许破坏性重置 |
-| **当前 Flake 闭包** | **绝对保护**（通过 `protect_gc_roots` 保护可达闭包） | **允许强行清理**（直接支持清理当前 Flake 的指定包/闭包） |
-| **GC Roots 交互** | 以当前 Flake 的 GC Roots 为起点计算可达图并保护 | 主动**剔除/修剪**匹配到的 GC Roots，同步重构活跃根集合 |
-| **触发方式** | 每周定时自动巡检 (`schedule`) 或手动触发 | 主要是手动交互式触发 (`workflow_dispatch`) 或 API 驱动 |
-| **筛选维度** | 按保留天数（`retention-days`）和图可达性 | 支持按 Hash、包名模式、架构、时间窗口、CI Job、大小阈值等 |
-| **依赖级联能力** | 锁定为 `exact` 模式 | 支持 `exact`、`dependents`（下游反向）、`transitive`（前向闭包）、`full`（双向全树） |
-| **清理范围** | 全局生产基线 `cache-index` | 支持全局基线 (`cache-index`)、单架构分片、会话标签与历史产物 |
-| **Blob 物理删除** | 支持 `--delete-blobs` 物理删除失效 Blobs | 支持 `--delete-blobs` 物理删除失效 Blobs |
-| **执行模式** | 默认直接执行（生产推荐） | 默认开启 `--dry-run` 预览审计 |
+| 命令 | 适用范围 | 执行结果 |
+| --- | --- | --- |
+| `gc --policy reachable` | 未启用账本的缓存 | 保护各平台 GC Roots 及其闭包，移除过期孤立条目的索引 |
+| `gc --policy last-uploaded` | 已启用账本的缓存 | 提交新索引和账本，按包版本回收过期且无存活引用的受控 NAR |
+| `purge` 配合筛选条件 | 未启用账本的缓存 | 按筛选条件和级联模式使条目失效 |
+| `purge --all` | 所有缓存 | 删除整个 GHCR 缓存包 |
 
 ### 5. Workspace Crate 模块解耦与职责划分
 
@@ -989,8 +945,8 @@ flowchart TD
     Core["crates/nixcache-core<br>(纯核心模型 / Schema v8 1024 阶分层 Merkle 索引 / NarInfo 解析 / 纯函数 GC 算法 / Wasm 兼容)"]
     Utils["crates/nixcache-utils<br>(跨平台压缩抽象 zstd/ruzstd / 纯标准库 Env 工具)"]
     CLI["crates/nixcache-cli<br>(共享 CLI 参数组件 / 认证探测 / 强类型配置转换)"]
-    OCI["crates/nixcache-oci<br>(强类型 OCI Spec / 显式 CAS 与单写者更新 / Token 管理)"]
-    Backend["crates/nixcache-oci-backend<br>(通用 OCI 后端抽象 / tokio-reqwest / 压缩索引切片)"]
+    OCI["crates/nixcache-oci<br>(强类型 OCI Spec / 单写者发布 / Token 管理)"]
+    Backend["crates/nixcache-oci-backend<br>(tokio-reqwest / 元数据缓存 / 上传计量)"]
     Proxy["crates/nixcache-proxy<br>(Axum 4 级级联代理 / O(1) 内存双向查找 / 流式转发)"]
     Builder["crates/nixcache-builder<br>(CI 构建协调 / 会话生命周期 / 安全环境隔离)"]
     Worker["crates/nixcache-worker<br>(Cloudflare Worker 边缘无服务器无状态代理 / 单原子 KV 与自愈穿透)"]
@@ -1018,16 +974,16 @@ flowchart TD
 
 - **`crates/nixcache-core`**：单一真实来源（Single Source of Truth），定义 Schema v8 规范 `ShardedArchCacheIndexData`、1024 阶分片描述符 `ShardDescriptor`、`ShardDataPayload`、`BuildReceipt`、`IndexEntry`、强类型 `NarInfo` 解析器、反向索引表 `NarLookupMap` 与纯函数多架构 GC 依赖图算法。v8 的条目树和全局描述符树均使用长度前缀 canonical 编码与域分隔节点，并以结构化 `OriginMetadata` 保存 `run_id`/`job_id`。零平台原生 IO 依赖，全环境及 Wasm 兼容。
 - **`crates/nixcache-utils`**：跨平台系统调用封装、纯标准库环境变量读取清洗（`Env` 抽象），以及实现了原生平台（`zstd`）与 WASM 平台（`ruzstd`）的统一解压缩接口抽象。严格保持零 `tokio`/`clap` 依赖。
-- **`crates/nixcache-cli`**：CLI 选项积木化共享组件库，提供 `OciTargetArgs`（包含 `--registry-kind` 强类型后端种类与自动探测）、`AuthTokenArgs`、`ServerBindArgs`、`SessionContextArgs`、`SigningKeyArgs`、`CachePolicyArgs`，以及异步 Token 探测（`gh auth token` 兜底）与 `AsyncResolve`/`Resolve` 声明式配置转换机制。
-- **`crates/nixcache-oci`**：强类型 OCI Spec 协议交互引擎、`OciBackendDriver` 多态驱动抽象、`RegistryKind`、`RegistryCapabilities`、`BlobUploadStrategy`、显式区分 CAS/单写者的 manifest 更新 API 与并发防击穿 Token 管理器。
-- **`crates/nixcache-oci-backend`**：多后端提供者驱动实现（`GhcrDriver`、`DockerHubDriver`、`AwsEcrDriver`、`GcpArtifactRegistryDriver`、`AzureAcrDriver`、`GenericOciDriver`）与 `tokio-reqwest` 运行时实现，支持异步 OCI Registry 客户端封装、压缩索引分片读写与高并发确定性流式传输。
+- `crates/nixcache-cli` 负责仓库名、凭据、监听地址、签名和会话参数。
+- `crates/nixcache-oci` 负责 GHCR 上传、读取、单写者发布、令牌管理和 GitHub Packages 版本操作。
+- `crates/nixcache-oci-backend` 提供 Tokio 和 Reqwest 原生传输、元数据缓存及上传计量。
 - **`crates/nixcache-proxy`**：本地反向代理服务，基于 Axum 与 `nixcache-cli` 实现 Tier 0 (Hot) -> Tier 1 (Baseline) 2 级精炼级联解析与上游回退，全链路 $O(1)$ 内存哈希映射，直通式流传输。
 - **`crates/nixcache-builder`**：CI 构建与多架构流水线协调器，基于 `nixcache-cli` 驱动 `NixCli` 导出与压缩产物，通过驱动特性矩阵执行确定性无降级上传，导出标准构建回执 `BuildReceipt`，并通过单写压实聚合模式发布多架构全局基线索引。
 - **`crates/nixcache-worker`**：基于 Cloudflare Worker 的边缘无服务器无状态代理，共享 `nixcache-core` 与 `nixcache-utils`，采用单原子 KV 存储模型（`baseline_v8_{system}`）与 Read-Through SWR 自愈穿透机制，默认通过内存和 OCI 回源；显式启用 KV 时采用 L1 内存 -> L2 KV -> L3 OCI 3 级穿透提供低延迟、高确定性边缘加速。
 
 ## 测试与质量保障（Testing & QA）
 
-本项目构建了包含 **8 层严格测试金字塔** 的全方位质量防护网，涵盖单元测试、Mock 仿真、NixOS 模块静态评估、QEMU VM 虚拟机测试、全场景端到端测试与多后端故障注入测试：
+本项目构建了包含 **8 层严格测试金字塔** 的全方位质量防护网，涵盖单元测试、Mock 仿真、NixOS 模块静态评估、QEMU VM 虚拟机测试、全场景端到端测试与GHCR 故障注入测试：
 
 ```mermaid
 flowchart TB
@@ -1035,16 +991,16 @@ flowchart TB
         T8["8. Cloudflare Worker 边缘端到端测试"]
     end
     subgraph L4 ["4. 容错与集成测试 (Resilience & E2E)"]
-        T7["7. 异常注入与多后端容错测试 (OCI 后端确定性 / 503 回退 / 签名防篡改 / 12 节点并发合并 / CAS 重试)"]
+        T7["7. GHCR 配置校验 / 503 回退 / 签名防篡改 / 12 节点并发合并"]
         T6["6. 多架构 Scatter-Gather 并行构建与发布测试"]
-        T5["5. 单机全模式 (Cargo / Nix-Src / Nix-Bin) 构建测试"]
+        T5["5. 单机 Cargo 构建测试（Flake / Legacy）"]
     end
     subgraph L3 ["3. NixOS 模块评估与 VM 虚拟机"]
         T4["4. NixOS VM QEMU 自动化生命周期驱动测试"]
         T3["3. evalConfig Nix 模块配置静态断言检查"]
     end
     subgraph L2 ["2. 单元测试与形式化验证"]
-        T2_2["2.2 Loom 形式化并发模型检验 (CAS 状态机 / Token 竞态)"]
+        T2_2["2.2 Loom 并发模型检验（令牌刷新、取消和过期）"]
         T2_1["2.1 Rust 单元测试 + WireMock / Tower 内存路由仿真"]
     end
     subgraph L1 ["1. 静态质量与规范检查"]
@@ -1093,8 +1049,8 @@ nix-build default.nix -A tests.vmtest --no-out-link
 #### 异常注入与容错安全测试（Fault Injection & Resilience）
 
 ```bash
-# 1. 验证 OCI 多后端确定性（GHCR 两阶段 PUT 零 416、Docker Hub 命名空间转换与 1-RTT 直传、Generic OCI 分块断点续传）
-./test/test-backends-determinism.sh
+# 1. 验证旧配置拒绝、仓库名和权限探测互斥
+./test/test-ghcr-config.sh
 
 # 2. 模拟 OCI Registry 503 宕机，验证 Proxy 优雅降级并透明回退至上游二进制缓存
 ./test/test-fault-tolerance.sh
@@ -1119,10 +1075,10 @@ nix-build default.nix -A tests.vmtest --no-out-link
 #### 端到端（E2E）与替换器测试
 
 > [!TIP]
-> **容器化 OCI Registry 驱动**：本地集成测试统一采用 Podman 或 Docker 自动启动官方 OCI Registry 容器（`test/run_registry.py`），验证 OCI Distribution v2 读写、显式单写者路径和后端能力声明；只有真实支持条件请求的 Registry 才能纳入 CAS/并发冲突测试。
+本地脚本用 Podman 或 Docker 启动 OCI 测试容器，按需构建启用 `nixcache-cli/test-ghcr` 的测试工具。脚本检查版本标记，测试端口只允许连接本机 `127.0.0.1`。包版本删除由模拟的 GitHub Packages API 验证。正式构建拒绝测试端口，CI 将测试工具和发行工具分开存放。
 
 ```bash
-# 1. 单节点 E2E 测试 (参数: [cargo|nix-source|nix-bin] [flake|legacy])
+# 1. 单节点 E2E 测试 (参数为 cargo 和 flake 或 legacy)
 ./test/test-e2e.sh cargo flake
 
 # 2. 多架构 Scatter-Gather 并行构建与汇聚发布 E2E 测试
@@ -1138,13 +1094,13 @@ nix-build default.nix -A tests.vmtest --no-out-link
 #### 工作流与 Shell 脚本检查
 
 ```fish
-nix-shell -p shellcheck actionlint --run "shellcheck test/*.sh actions/*/*.sh && actionlint"
+nix-shell -p shellcheck actionlint --run "shellcheck test/*.sh actions/*.sh actions/*/*.sh && actionlint"
 node --test test/*.test.mjs
 ```
 
 ## 局限性
 
 - **需通过协议桥接代理**：Nix 客户端原生无法直接通过 OCI 镜像协议拉取包，因此需要通过代理服务桥接协议。用户可根据实际场景选择：在客户端运行轻量级 `nixcache-proxy` 本地常驻服务，或将 `nixcache-worker` 一键部署于 Cloudflare Workers 无服务器边缘网络（完全无需本地运行任何后台守护进程）。
-- **注册表接口配额与限制**：GitHub 的 API 对于未认证的用户有限制，已认证用户为每小时 5,000 次；Docker Hub 或公有云 ECR 可能会有拉取/推送速率配额。代理通过本地内存索引和 Nix 自带的缓存机制来大幅减少对远程 API 的直接请求，从而有效避免命中限流。
-- **私有仓库成本**：如果使用私有 GHCR 或云端付费 Registry，超出免费额度后将按服务商标准产生存储与流量费用。若在公开 GitHub 仓库配合 GHCR 使用，则完全免费。
-- **服务依赖性**：如果上游 OCI Registry 发生短暂不可用，自定义软件包缓存将暂时不可用（但上游缓存如 `cache.nixos.org` 中的官方软件包依然可以通过代理透明回退访问）。
+- GHCR 和 GitHub Packages API 都有请求配额。代理通过本地内存索引和 Nix 缓存减少远程请求。
+- 私有包的存储和流量费用取决于 GitHub 账户的配额。
+- GHCR 暂时不可用时，代理仍可从配置的 Nix 上游缓存（如 `cache.nixos.org`）读取可替代的软件包。

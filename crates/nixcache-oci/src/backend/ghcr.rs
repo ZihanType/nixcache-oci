@@ -5,11 +5,31 @@ use std::{
 
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
+use tracing::{debug, info};
 
 use crate::{error::OciError, token::SecretToken, transport::OciTransport};
 
 const MAX_GITHUB_API_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
-use tracing::{debug, info};
+
+pub const GHCR_HOST: &str = "ghcr.io";
+pub(crate) const PACKAGE_SUFFIX: &str = "nix-cache";
+
+/// 输入始终是仓库名，缓存包路径由客户端追加。
+pub fn canonical_repository(repo: &str) -> Result<String, OciError> {
+    if let Some((owner, name)) = repo.split_once('/')
+        && !owner.is_empty()
+        && !matches!(name, "" | "." | "..")
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Ok(repo.to_ascii_lowercase());
+    }
+    Err(OciError::InvalidRepository)
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct GitHubContainerMetadata {
@@ -58,27 +78,16 @@ impl<T: OciTransport + Clone> Clone for GitHubPackagesClient<T> {
 
 impl<T: OciTransport> GitHubPackagesClient<T> {
     /// 构造 GitHubPackagesClient 实例
-    pub fn new(transport: T, token: &str, repo_path: &str) -> Self {
-        let clean = repo_path.trim_matches('/');
-        let (owner, pkg) = match clean.split_once('/') {
-            Some((o, rest)) => {
-                let pkg_target = if rest.ends_with("/nix-cache") || rest == "nix-cache" {
-                    rest.to_string()
-                } else {
-                    format!("{}/nix-cache", rest)
-                };
-                (o.to_string(), pkg_target.replace('/', "%2F"))
-            }
-            None => (clean.to_string(), "nix-cache".to_string()),
-        };
-
-        Self {
+    pub fn new(transport: T, token: &str, repo_path: &str) -> Result<Self, OciError> {
+        let repo = canonical_repository(repo_path)?;
+        let (owner, name) = repo.split_once('/').expect("validated owner/repo");
+        Ok(Self {
             transport,
             token: SecretToken::new(token),
-            owner,
-            package_name: pkg,
+            owner: owner.into(),
+            package_name: format!("{name}%2F{PACKAGE_SUFFIX}"),
             owner_type: AtomicU8::new(0),
-        }
+        })
     }
 
     pub fn owner(&self) -> &str {

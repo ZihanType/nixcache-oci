@@ -1,26 +1,26 @@
 //! Registry endpoint construction shared by all domain clients.
 
-use http::{HeaderMap, header::LOCATION};
-
 use crate::{
-    backend::RegistryEndpoint,
-    error::{OciError, TransportError},
+    backend::{RegistryEndpoint, ghcr::PACKAGE_SUFFIX},
+    error::OciError,
 };
 
 pub(super) fn manifest_url(endpoint: &RegistryEndpoint, repo: &str, reference: &str) -> String {
-    endpoint.api_url(&format!("/v2/{repo}/nix-cache/manifests/{reference}"))
+    endpoint.api_url(&format!(
+        "/v2/{repo}/{PACKAGE_SUFFIX}/manifests/{reference}"
+    ))
 }
 
 pub(super) fn blob_url(endpoint: &RegistryEndpoint, repo: &str, digest: &str) -> String {
-    endpoint.api_url(&format!("/v2/{repo}/nix-cache/blobs/{digest}"))
+    endpoint.api_url(&format!("/v2/{repo}/{PACKAGE_SUFFIX}/blobs/{digest}"))
 }
 
 pub(super) fn upload_url(endpoint: &RegistryEndpoint, repo: &str) -> String {
-    endpoint.api_url(&format!("/v2/{repo}/nix-cache/blobs/uploads/"))
+    endpoint.api_url(&format!("/v2/{repo}/{PACKAGE_SUFFIX}/blobs/uploads/"))
 }
 
 pub(super) fn tags_url(endpoint: &RegistryEndpoint, repo: &str) -> String {
-    endpoint.api_url(&format!("/v2/{repo}/nix-cache/tags/list"))
+    endpoint.api_url(&format!("/v2/{repo}/{PACKAGE_SUFFIX}/tags/list"))
 }
 
 pub(super) fn with_digest(url: &str, digest: &str) -> String {
@@ -58,20 +58,6 @@ pub(super) fn resolved_location(
     location: &str,
 ) -> Result<String, OciError> {
     endpoint.resolve_location(location).map_err(OciError::from)
-}
-
-pub(super) fn update_location(
-    endpoint: &RegistryEndpoint,
-    session_url: &mut String,
-    headers: &HeaderMap,
-) -> Result<(), OciError> {
-    if let Some(location) = headers.get(LOCATION) {
-        let location = location
-            .to_str()
-            .map_err(|_| OciError::Transport(TransportError::HeaderParse { header: "Location" }))?;
-        *session_url = resolved_location(endpoint, location)?;
-    }
-    Ok(())
 }
 
 pub(super) fn compute_sha256_digest(bytes: &[u8]) -> String {

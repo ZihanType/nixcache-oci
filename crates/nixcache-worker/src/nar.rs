@@ -6,10 +6,7 @@ use crate::{
     },
 };
 use http::{HeaderMap, StatusCode};
-use nixcache_oci::{
-    RegistryKind,
-    range::{range_headers, validate_partial},
-};
+use nixcache_oci::range::{range_headers, validate_partial};
 use std::time::Duration;
 use worker::{
     Delay, EncodeBody, Error, Fetch, Headers, Request, RequestInit, RequestRedirect, Response,
@@ -83,11 +80,7 @@ pub(crate) async fn download(
     let mut registry = client;
     let mut refreshed = false;
     let mut headers = if let Some(oci) = client {
-        if redirect
-            && (oci.kind() != RegistryKind::Ghcr
-                || url.host_str() != Some("ghcr.io")
-                || !safe_link(&url))
-        {
+        if redirect && (url.host_str() != Some("ghcr.io") || !safe_link(&url)) {
             return Err(Error::from("redirect requires GHCR"));
         }
         oci.get_auth_headers().await.map_err(|_| unavailable())?

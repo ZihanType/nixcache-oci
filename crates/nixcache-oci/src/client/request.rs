@@ -9,7 +9,7 @@ use super::OciClient;
 use crate::{
     auth::{BearerChallenge, parse_www_authenticate},
     error::{OciError, TransportError},
-    transport::{OciTransport, UploadChunkResponse},
+    transport::OciTransport,
 };
 
 // 沿用 GHCR 元数据和流式读取的两次退避。连接中断和临时 HTTP 错误共享次数上限。
@@ -196,39 +196,6 @@ impl<T: OciTransport + Clone> OciClient<T> {
         Ok(second)
     }
 
-    pub(super) async fn request_post_bytes_with_auth_retry(
-        &self,
-        url: &str,
-        headers: HeaderMap,
-        body: Bytes,
-        operation: &'static str,
-    ) -> Result<StatusCode, OciError> {
-        let first = self
-            .transport
-            .post_bytes(url, headers.clone(), body.clone())
-            .await?;
-        if first.0 != StatusCode::UNAUTHORIZED {
-            return Ok(first.0);
-        }
-        let (_, mut retry_headers) = self
-            .request_challenge_for_response(operation, first.0, &first.1)
-            .await?;
-        for (name, value) in &headers {
-            if name.as_str() != "authorization" {
-                retry_headers.insert(name.clone(), value.clone());
-            }
-        }
-        let second = self.transport.post_bytes(url, retry_headers, body).await?;
-        if second.0 == StatusCode::UNAUTHORIZED {
-            return Err(Self::request_auth_error(
-                operation,
-                second.0,
-                "Bearer challenge retry was rejected",
-            ));
-        }
-        Ok(second.0)
-    }
-
     pub(super) async fn request_put_bytes_with_auth_retry(
         &self,
         url: &str,
@@ -254,79 +221,6 @@ impl<T: OciTransport + Clone> OciClient<T> {
         let second = self
             .transport
             .put_bytes_with_headers(url, retry_headers, body)
-            .await?;
-        if second.0 == StatusCode::UNAUTHORIZED {
-            return Err(Self::request_auth_error(
-                operation,
-                second.0,
-                "Bearer challenge retry was rejected",
-            ));
-        }
-        Ok(second.0)
-    }
-
-    pub(super) async fn request_patch_chunk_with_auth_retry(
-        &self,
-        url: &str,
-        headers: HeaderMap,
-        chunk: Bytes,
-        byte_range: (u64, u64),
-        operation: &'static str,
-    ) -> Result<UploadChunkResponse, OciError> {
-        let first = self
-            .transport
-            .patch_chunk(url, headers.clone(), chunk.clone(), byte_range)
-            .await?;
-        if first.status != StatusCode::UNAUTHORIZED {
-            return Ok(first);
-        }
-        let (_, mut retry_headers) = self
-            .request_challenge_for_response(operation, first.status, &first.headers)
-            .await?;
-        for (name, value) in &headers {
-            if name.as_str() != "authorization" {
-                retry_headers.insert(name.clone(), value.clone());
-            }
-        }
-        let second = self
-            .transport
-            .patch_chunk(url, retry_headers, chunk, byte_range)
-            .await?;
-        if second.status == StatusCode::UNAUTHORIZED {
-            return Err(Self::request_auth_error(
-                operation,
-                second.status,
-                "Bearer challenge retry was rejected",
-            ));
-        }
-        Ok(second)
-    }
-
-    pub(super) async fn request_put_chunk_finish_with_auth_retry(
-        &self,
-        url: &str,
-        headers: HeaderMap,
-        final_chunk: Option<(Bytes, (u64, u64))>,
-        operation: &'static str,
-    ) -> Result<StatusCode, OciError> {
-        let first = self
-            .transport
-            .put_chunk_finish_with_headers(url, headers.clone(), final_chunk.clone())
-            .await?;
-        if first.0 != StatusCode::UNAUTHORIZED {
-            return Ok(first.0);
-        }
-        let (_, mut retry_headers) = self
-            .request_challenge_for_response(operation, first.0, &first.1)
-            .await?;
-        for (name, value) in &headers {
-            if name.as_str() != "authorization" {
-                retry_headers.insert(name.clone(), value.clone());
-            }
-        }
-        let second = self
-            .transport
-            .put_chunk_finish_with_headers(url, retry_headers, final_chunk)
             .await?;
         if second.0 == StatusCode::UNAUTHORIZED {
             return Err(Self::request_auth_error(

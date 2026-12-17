@@ -35,7 +35,6 @@ impl Drop for ProxyGuard {
 
 pub async fn setup_self_substituter(
     repo: &str,
-    registry: &str,
     baseline_tag: &str,
     github_token: &str,
     registry_username: Option<&str>,
@@ -48,7 +47,6 @@ pub async fn setup_self_substituter(
     let mut proxy_cmd = tokio::process::Command::new(&proxy_bin);
     proxy_cmd
         .env("NIXCACHE_REPO", repo)
-        .env("NIXCACHE_REGISTRY", registry)
         .env("NIXCACHE_PORT", "37515")
         .env("NIXCACHE_LISTEN", "127.0.0.1")
         .env("NIXCACHE_UPSTREAM", "")
@@ -182,7 +180,6 @@ pub async fn run_build_worker(opts: &BuildWorkerOptions<'_>) -> Result<(), Build
     // 1. 启动自替代代理并注入 NIX_CONFIG
     let mut proxy_guard = setup_self_substituter(
         opts.repo,
-        opts.registry,
         opts.baseline_tag,
         opts.github_token,
         opts.credentials.username(),
@@ -244,7 +241,7 @@ mod tests {
     async fn test_fetch_baseline_empty() {
         let transport = MockRouterTransport::default();
         let client = OciClient::with_transport(
-            "example.com",
+            "ghcr.io",
             "test/repo",
             "",
             false,
@@ -262,7 +259,7 @@ mod tests {
     async fn test_fetch_baseline_populated() {
         let transport = MockRouterTransport::default();
         let client = OciClient::with_transport(
-            "example.com",
+            "ghcr.io",
             "test/repo",
             "",
             true,
@@ -296,7 +293,7 @@ mod tests {
             client.indexes().push_shard_data(&payload).await.unwrap();
 
         let mut root_data =
-            ShardedArchCacheIndexData::new(SystemArch::X86_64Linux, "test/repo", "example.com");
+            ShardedArchCacheIndexData::new(SystemArch::X86_64Linux, "test/repo", "ghcr.io");
         let sid = h1.shard_id() as usize;
         root_data.shards[sid].blob_digest = shard_digest;
         root_data.shards[sid].compressed_size = comp_size;

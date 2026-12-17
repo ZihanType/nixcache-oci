@@ -8,11 +8,10 @@ use nixcache_core::{
 use std::collections::HashMap;
 use tracing::info;
 
-use super::{ManifestCasCondition, OciClient, endpoint};
+use super::{OciClient, endpoint};
 use crate::{
-    backend::ManifestCasSupport,
     codec::IndexCodec,
-    error::{OciError, TransportError},
+    error::OciError,
     manifest::{
         CacheLayerMediaTypeV8, EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, OCI_IMAGE_INDEX_MEDIA_TYPE,
         OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciArtifactManifest, OciDescriptor, OciImageIndex,
@@ -245,37 +244,6 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         })
     }
 
-    pub async fn push_sharded_root_cas(
-        &self,
-        tag: &str,
-        root_data: &ShardedArchCacheIndexData,
-        condition: ManifestCasCondition,
-    ) -> Result<String, OciError> {
-        if self.client.capabilities().manifest_cas_support != ManifestCasSupport::IfMatch {
-            return Err(OciError::CasUnsupported {
-                tag: tag.to_string(),
-                backend: self.client.kind(),
-            });
-        }
-        root_data.validate_structure()?;
-        let (root_blob_digest, root_compressed_size, _) =
-            self.client.blobs().push_zstd_metadata(root_data).await?;
-        let manifest = build_sharded_arch_index_manifest(ShardedArchIndexManifestParams {
-            root_blob_digest: root_blob_digest.as_str(),
-            root_blob_size: root_compressed_size,
-            config_digest: EMPTY_CONFIG_DIGEST,
-            config_size: EMPTY_CONFIG_SIZE,
-            system: &root_data.system,
-            merkle_root: &root_data.merkle_root,
-        });
-        let manifest_json = manifest.to_json_string()?;
-        self.client
-            .manifests()
-            .put_cas(tag, &manifest_json, condition)
-            .await?;
-        Ok(endpoint::compute_sha256_digest(manifest_json.as_bytes()))
-    }
-
     pub async fn get_shard_data(
         &self,
         descriptor: &ShardDescriptor,
@@ -361,67 +329,6 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
                 "push image index",
             )
             .await?;
-        if matches!(
-            status,
-            StatusCode::OK | StatusCode::CREATED | StatusCode::ACCEPTED
-        ) {
-            info!("Successfully pushed OCI Image Index for tag {}", tag);
-            Ok(())
-        } else {
-            Err(OciError::ManifestPushFailed(status))
-        }
-    }
-
-    pub async fn put_cas(
-        &self,
-        tag: &str,
-        index: &OciImageIndex,
-        condition: ManifestCasCondition,
-    ) -> Result<(), OciError> {
-        if self.client.capabilities().manifest_cas_support != ManifestCasSupport::IfMatch {
-            return Err(OciError::CasUnsupported {
-                tag: tag.to_string(),
-                backend: self.client.kind(),
-            });
-        }
-        let url = endpoint::manifest_url(self.client.endpoint(), self.client.repo(), tag);
-        let mut headers = self.client.get_auth_headers().await?;
-        headers.insert(
-            "Content-Type",
-            HeaderValue::from_static(OCI_IMAGE_INDEX_MEDIA_TYPE),
-        );
-        let expected = match condition {
-            ManifestCasCondition::CreateOnly => {
-                headers.insert("If-None-Match", HeaderValue::from_static("*"));
-                None
-            }
-            ManifestCasCondition::Match(expected) => {
-                let value = HeaderValue::from_str(&expected)
-                    .map_err(|_| TransportError::HeaderParse { header: "If-Match" })?;
-                headers.insert(http::header::IF_MATCH, value);
-                Some(expected)
-            }
-        };
-        let index_json = index.to_json_string()?;
-        let status = self
-            .client
-            .request_put_bytes_with_auth_retry(
-                &url,
-                headers,
-                Bytes::copy_from_slice(index_json.as_bytes()),
-                "push image index with CAS",
-            )
-            .await?;
-        if matches!(
-            status,
-            StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT
-        ) {
-            return Err(OciError::CasPreconditionFailed {
-                tag: tag.to_string(),
-                expected,
-                actual: None,
-            });
-        }
         if matches!(
             status,
             StatusCode::OK | StatusCode::CREATED | StatusCode::ACCEPTED

@@ -17,22 +17,21 @@ use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use loom::{model::Builder, sync::atomic::Ordering, thread};
 use nixcache_oci::{
-    BearerChallenge, GenericOciDriver, MockResponse, MockRouterTransport, RegistryEndpoint,
-    TokenManager,
+    BearerChallenge, MockResponse, MockRouterTransport, RegistryEndpoint, TokenManager,
     token::sync::{LoomTestAcquire, LoomTestRegistry},
 };
 
 fn challenge(scope: &str) -> BearerChallenge {
     BearerChallenge::new(
-        "https://auth.example.test/token",
-        Some("test.registry.io".to_string()),
+        "https://ghcr.io/token",
+        Some("ghcr.io".to_string()),
         Some(format!("repository:test/repo/nix-cache:{scope}")),
     )
     .unwrap()
 }
 
 fn test_endpoint() -> RegistryEndpoint {
-    RegistryEndpoint::parse("test.registry.io").unwrap()
+    RegistryEndpoint::parse("ghcr.io").unwrap()
 }
 
 fn loom_block_on<F: Future>(fut: F) -> F::Output {
@@ -73,13 +72,7 @@ fn loom_verify_same_challenge_has_one_current_leader() {
     loom::model(|| {
         let transport = transport_with_route(StatusCode::OK, "loom-token");
         let endpoint = test_endpoint();
-        let manager = Arc::new(TokenManager::new(
-            &endpoint,
-            "test/repo",
-            "secret",
-            false,
-            GenericOciDriver,
-        ));
+        let manager = Arc::new(TokenManager::new(&endpoint, "test/repo", "secret", false).unwrap());
         let handles: Vec<_> = (0..2)
             .map(|_| {
                 let manager = Arc::clone(&manager);
@@ -106,13 +99,7 @@ fn loom_verify_different_challenges_do_not_share_flight_or_cache() {
     builder.check(|| {
         let transport = transport_with_route(StatusCode::OK, "scoped-token");
         let endpoint = test_endpoint();
-        let manager = Arc::new(TokenManager::new(
-            &endpoint,
-            "test/repo",
-            "secret",
-            false,
-            GenericOciDriver,
-        ));
+        let manager = Arc::new(TokenManager::new(&endpoint, "test/repo", "secret", false).unwrap());
         let first = {
             let manager = Arc::clone(&manager);
             let transport = Arc::clone(&transport);
@@ -134,13 +121,7 @@ fn loom_verify_failed_flight_wakes_waiter_without_stale_result() {
     loom::model(|| {
         let transport = transport_with_route(StatusCode::INTERNAL_SERVER_ERROR, "unused");
         let endpoint = test_endpoint();
-        let manager = Arc::new(TokenManager::new(
-            &endpoint,
-            "test/repo",
-            "secret",
-            false,
-            GenericOciDriver,
-        ));
+        let manager = Arc::new(TokenManager::new(&endpoint, "test/repo", "secret", false).unwrap());
         let handles: Vec<_> = (0..2)
             .map(|_| {
                 let manager = Arc::clone(&manager);
@@ -174,7 +155,7 @@ fn loom_verify_refresh_starts_new_generation() {
             body: Bytes::from(r#"{"token":"generation-1","expires_in":300}"#),
         });
         let endpoint = test_endpoint();
-        let manager = TokenManager::new(&endpoint, "test/repo", "secret", false, GenericOciDriver);
+        let manager = TokenManager::new(&endpoint, "test/repo", "secret", false).unwrap();
         let first = loom_block_on(manager.get_token(&*transport, &challenge("pull"))).unwrap();
         let refreshed =
             loom_block_on(manager.refresh_token(&*transport, &challenge("pull"))).unwrap();

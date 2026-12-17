@@ -1,15 +1,18 @@
 name: 验收已发布的缓存
 description: 在发布任务内通过独立代理和全新文件缓存验证探针或完整闭包
 inputs:
+  registry:
+    description: 已移除，请删除该参数
+    default: __unset__
+  registry-kind:
+    description: 已移除，请删除该参数
+    default: __unset__
   systems:
     description: 逗号分隔的 Nix 平台
     required: true
   repo:
     description: OCI 命名空间
     default: ${{ github.repository }}
-  registry:
-    description: OCI 注册表
-    default: ghcr.io
   public-key:
     description: 独立可信公钥
     required: true
@@ -25,11 +28,17 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: 检查 GHCR 配置
+      shell: bash
+      env:
+        CACHE_REPO: ${{ inputs.repo }}
+        REMOVED_REGISTRY: ${{ inputs.registry }}
+        REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
+      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
     - shell: bash
       env:
         SYSTEMS: ${{ inputs.systems }}
         NIXCACHE_REPO: ${{ inputs.repo }}
-        NIXCACHE_REGISTRY: ${{ inputs.registry }}
         NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
         FULL: ${{ inputs.full }}

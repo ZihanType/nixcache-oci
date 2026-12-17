@@ -1,11 +1,8 @@
 use bytes::Bytes;
-use http::{
-    HeaderMap, StatusCode,
-    header::{IF_MATCH, IF_NONE_MATCH},
-};
+use http::{HeaderMap, StatusCode};
 use nixcache_oci::{
-    DockerHubDriver, EMPTY_CONFIG_DIGEST, ManifestCasCondition, MockResponse, MockRouterTransport,
-    OciClient, OciError, OciImageManifest, OciReadLimits,
+    EMPTY_CONFIG_DIGEST, MockResponse, MockRouterTransport, OciClient, OciError, OciImageManifest,
+    OciReadLimits,
 };
 
 #[test]
@@ -109,7 +106,7 @@ async fn get_and_put_manifest_use_manifest_client() {
         },
     );
     let client = OciClient::with_transport(
-        "example.com",
+        "ghcr.io",
         "test/repo",
         "",
         true,
@@ -169,7 +166,7 @@ async fn put_manifest_ensures_empty_config_blob() {
         },
     );
     let client = OciClient::with_transport(
-        "example.com",
+        "ghcr.io",
         "test/repo",
         "",
         true,
@@ -184,134 +181,6 @@ async fn put_manifest_ensures_empty_config_blob() {
             .await
             .is_ok()
     );
-}
-
-#[tokio::test]
-async fn manifest_cas_sets_the_expected_condition_header() {
-    let transport = MockRouterTransport::default();
-    transport.add_route(
-        "PUT",
-        "/manifests/run-123",
-        MockResponse {
-            status: StatusCode::PRECONDITION_FAILED,
-            headers: HeaderMap::new(),
-            body: Bytes::new(),
-        },
-    );
-    let client = OciClient::new(
-        "example.com",
-        "test/repo",
-        "",
-        true,
-        DockerHubDriver,
-        transport,
-        Default::default(),
-    )
-    .unwrap();
-    let error = client
-        .manifests()
-        .put_cas(
-            "run-123",
-            "{}",
-            ManifestCasCondition::Match("sha256:old".to_string()),
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(error, OciError::CasPreconditionFailed { tag, .. } if tag == "run-123"));
-    let request = client.transport().put_requests.pop().unwrap();
-    assert_eq!(
-        request
-            .headers
-            .get(IF_MATCH)
-            .and_then(|value| value.to_str().ok()),
-        Some("sha256:old")
-    );
-    assert!(request.headers.get(IF_NONE_MATCH).is_none());
-}
-
-#[tokio::test]
-async fn create_only_manifest_cas_uses_if_none_match() {
-    let client = OciClient::new(
-        "example.com",
-        "test/repo",
-        "",
-        true,
-        DockerHubDriver,
-        MockRouterTransport::default(),
-        Default::default(),
-    )
-    .unwrap();
-    client
-        .manifests()
-        .put_cas("new-tag", "{}", ManifestCasCondition::CreateOnly)
-        .await
-        .unwrap();
-    let request = client.transport().put_requests.pop().unwrap();
-    assert_eq!(
-        request
-            .headers
-            .get(IF_NONE_MATCH)
-            .and_then(|value| value.to_str().ok()),
-        Some("*")
-    );
-    assert!(request.headers.get(IF_MATCH).is_none());
-}
-
-#[tokio::test]
-async fn stale_manifest_cas_writer_cannot_overwrite() {
-    let client = OciClient::new(
-        "example.com",
-        "test/repo",
-        "",
-        true,
-        DockerHubDriver,
-        MockRouterTransport::default(),
-        Default::default(),
-    )
-    .unwrap();
-    client
-        .manifests()
-        .put("shared", "{\"version\":0}")
-        .await
-        .unwrap();
-    let (_, old_digest) = client
-        .manifests()
-        .get_with_digest("shared")
-        .await
-        .unwrap()
-        .unwrap();
-    let (_, second_digest) = client
-        .manifests()
-        .get_with_digest("shared")
-        .await
-        .unwrap()
-        .unwrap();
-    client
-        .manifests()
-        .put_cas(
-            "shared",
-            "{\"version\":1}",
-            ManifestCasCondition::Match(old_digest),
-        )
-        .await
-        .unwrap();
-    let error = client
-        .manifests()
-        .put_cas(
-            "shared",
-            "{\"version\":2}",
-            ManifestCasCondition::Match(second_digest),
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(error, OciError::CasPreconditionFailed { .. }));
-    let (body, _) = client
-        .manifests()
-        .get_with_digest("shared")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(body, "{\"version\":1}");
 }
 
 #[tokio::test]
@@ -336,7 +205,7 @@ async fn get_manifest_with_digest_rejects_invalid_utf8() {
         },
     );
     let client = OciClient::with_transport(
-        "example.com",
+        "ghcr.io",
         "test/repo",
         "",
         false,
@@ -381,7 +250,7 @@ async fn list_tags_collects_all_pages_with_context() {
     );
 
     let client = OciClient::with_transport(
-        "example.com",
+        "ghcr.io",
         "test/repo",
         "",
         false,
@@ -412,7 +281,7 @@ async fn list_tags_fails_closed_when_a_later_page_is_invalid() {
     );
 
     let client = OciClient::with_transport(
-        "example.com",
+        "ghcr.io",
         "test/repo",
         "",
         false,
@@ -438,7 +307,7 @@ async fn list_tags_rejects_a_duplicate_page_without_looping() {
     transport.add_route("GET", "/tags/list?n=100", tags_response(&page));
     transport.add_route("GET", "/tags/list?n=100&last=tag-099", tags_response(&page));
     let client = OciClient::with_transport(
-        "example.com",
+        "ghcr.io",
         "test/repo",
         "",
         false,
@@ -474,7 +343,7 @@ async fn list_tags_percent_encodes_cursor_and_does_not_delete_on_failure() {
     );
 
     let client = OciClient::with_transport(
-        "example.com",
+        "ghcr.io",
         "test/repo",
         "",
         true,
@@ -482,7 +351,7 @@ async fn list_tags_percent_encodes_cursor_and_does_not_delete_on_failure() {
         Default::default(),
     )
     .unwrap();
-    let error = client.deletion().delete_entire_package().await.unwrap_err();
+    let error = client.deletion().preview_package().await.unwrap_err();
     assert!(matches!(error, OciError::PaginationFailed { .. }));
     assert!(transport.delete_requests.pop().is_none());
 }

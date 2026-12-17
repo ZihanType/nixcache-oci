@@ -1,6 +1,18 @@
 name: 'NixCache OCI Cache Purge & Invalidator'
 description: 'Purge, clean, or invalidate specific/all Nix build cache entries (supports breaking current closure)'
 inputs:
+  registry:
+    description: 已移除，请删除该参数
+    default: __unset__
+  registry-kind:
+    description: 已移除，请删除该参数
+    default: __unset__
+  delete-blobs:
+    description: 已移除，请删除该参数
+    default: __unset__
+  strict:
+    description: 已移除，请删除该参数
+    default: __unset__
   all:
     description: 'Purge all baseline cache entries and reset global index'
     required: false
@@ -37,14 +49,6 @@ inputs:
     description: 'Minimum NAR size threshold (e.g., 500M, 1G)'
     required: false
     default: ''
-  delete-blobs:
-    description: 'Attempt physical OCI blob deletion'
-    required: false
-    default: 'false'
-  strict:
-    description: 'Strict error handling mode (default true)'
-    required: false
-    default: 'true'
   dry-run:
     description: 'Preview changes without modifying remote index'
     required: false
@@ -53,14 +57,6 @@ inputs:
     description: 'Target repository name (owner/repo)'
     required: false
     default: ${{ github.repository }}
-  registry:
-    description: 'OCI Registry'
-    required: false
-    default: 'ghcr.io'
-  registry-kind:
-    description: 'OCI Registry backend kind'
-    required: false
-    default: ''
   github-token:
     description: 'GitHub token with package write permissions'
     required: false
@@ -69,6 +65,15 @@ inputs:
 runs:
   using: 'composite'
   steps:
+    - name: 检查 GHCR 配置
+      shell: bash
+      env:
+        CACHE_REPO: ${{ inputs.repo }}
+        REMOVED_REGISTRY: ${{ inputs.registry }}
+        REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
+        REMOVED_DELETE_BLOBS: ${{ inputs.delete-blobs }}
+        REMOVED_STRICT: ${{ inputs.strict }}
+      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
     - name: Verify Nix Installation
       shell: bash
       run: |
@@ -95,12 +100,8 @@ runs:
         NIXCACHE_OLDER_THAN: ${{ inputs.older-than }}
         NIXCACHE_CASCADE: ${{ inputs.cascade }}
         NIXCACHE_MIN_SIZE: ${{ inputs.min-size }}
-        NIXCACHE_DELETE_BLOBS: ${{ inputs.delete-blobs }}
-        NIXCACHE_STRICT: ${{ inputs.strict }}
         NIXCACHE_DRY_RUN: ${{ inputs.dry-run }}
         NIXCACHE_REPO: ${{ inputs.repo }}
-        NIXCACHE_REGISTRY: ${{ inputs.registry }}
-        NIXCACHE_REGISTRY_KIND: ${{ inputs.registry-kind }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         EXTRA_ARGS=()
@@ -109,12 +110,6 @@ runs:
         fi
         if [[ "${{ inputs.dry-run }}" == "true" ]]; then
           EXTRA_ARGS+=(--dry-run)
-        fi
-        if [[ "${{ inputs.delete-blobs }}" == "true" ]]; then
-          EXTRA_ARGS+=(--delete-blobs)
-        fi
-        if [[ "${{ inputs.strict }}" == "false" ]]; then
-          EXTRA_ARGS+=(--no-strict)
         fi
         if [[ -n "${{ inputs.hashes }}" ]]; then
           EXTRA_ARGS+=(--hashes "${{ inputs.hashes }}")

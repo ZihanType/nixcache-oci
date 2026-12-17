@@ -1,6 +1,12 @@
 name: 'NixCache OCI Cache Lister & Inspector'
 description: 'List, query, filter, and inspect Nix build cache entries in OCI Registry'
 inputs:
+  registry:
+    description: 已移除，请删除该参数
+    default: __unset__
+  registry-kind:
+    description: 已移除，请删除该参数
+    default: __unset__
   all:
     description: 'List all cache entries without filtering'
     required: false
@@ -73,14 +79,6 @@ inputs:
     description: 'Target repository name (owner/repo)'
     required: false
     default: ${{ github.repository }}
-  registry:
-    description: 'OCI Registry'
-    required: false
-    default: 'ghcr.io'
-  registry-kind:
-    description: 'OCI Registry backend kind'
-    required: false
-    default: ''
   github-token:
     description: 'GitHub token with package read permissions'
     required: false
@@ -106,6 +104,13 @@ outputs:
 runs:
   using: 'composite'
   steps:
+    - name: 检查 GHCR 配置
+      shell: bash
+      env:
+        CACHE_REPO: ${{ inputs.repo }}
+        REMOVED_REGISTRY: ${{ inputs.registry }}
+        REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
+      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
     - name: Verify Nix Installation
       shell: bash
       run: |
@@ -142,8 +147,6 @@ runs:
         NIXCACHE_SORT_ORDER: ${{ inputs.sort-order }}
         NIXCACHE_DETAILS: ${{ inputs.details }}
         NIXCACHE_REPO: ${{ inputs.repo }}
-        NIXCACHE_REGISTRY: ${{ inputs.registry }}
-        NIXCACHE_REGISTRY_KIND: ${{ inputs.registry-kind }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         nixcache-builder list

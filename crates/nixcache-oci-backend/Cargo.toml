@@ -30,6 +30,7 @@ reqwest = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
+nixcache-oci = { workspace = true, features = ["test-ghcr"] }
 tempfile = { workspace = true }
 chrono = { workspace = true }
 sha2 = { workspace = true }
