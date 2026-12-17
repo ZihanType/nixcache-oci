@@ -12,18 +12,18 @@ nixcache-core = { workspace = true }
 nixcache-oci = { workspace = true }
 
 # Worker runtime & networking
-bytes = { workspace = true }
-futures-util = { workspace = true }
-http = { workspace = true }
-worker = { version = "0.9.0", features = ["http"] }
+bytes = { workspace = true, features = ["std"] }
+futures-util = { workspace = true, features = ["alloc"] }
+http = { workspace = true, features = ["std"] }
+worker = { workspace = true, features = ["http"] }
 
 # Serialization
-serde = { workspace = true }
-serde_json = { workspace = true }
+serde = { workspace = true, features = ["std", "derive"] }
+serde_json = { workspace = true, features = ["std"] }
 
 # Concurrency & State
 arc-swap = { workspace = true }
 scc = { workspace = true }
 
 # Utilities & Error handling
-thiserror = { workspace = true }
+thiserror = { workspace = true, features = ["std"] }

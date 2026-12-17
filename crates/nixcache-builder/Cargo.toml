@@ -12,34 +12,33 @@ nixcache-oci-backend = { workspace = true, features = ["tokio-reqwest"] }
 nixcache-utils = { workspace = true }
 
 # Async runtime & networking
-bytes = { workspace = true }
-futures-util = { workspace = true }
-reqwest = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+bytes = { workspace = true, features = ["std"] }
+futures-util = { workspace = true, features = ["alloc"] }
+reqwest = { workspace = true, features = ["json", "rustls"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = { workspace = true, features = ["io"] }
 
 # Serialization
-serde = { workspace = true }
-serde_json = { workspace = true }
+serde = { workspace = true, features = ["std", "derive"] }
+serde_json = { workspace = true, features = ["std"] }
 
 # Compression
-async-compression = { workspace = true }
+async-compression = { workspace = true, features = ["tokio", "zstd"] }
 
 # Observability
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
+tracing = { workspace = true, features = ["std"] }
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 
 # CLI & Utilities
-base64 = { workspace = true }
-ring = "0.17.14"
+base64 = { workspace = true, features = ["alloc"] }
+ring = { workspace = true }
 time = { workspace = true, features = ["std"] }
-clap = { workspace = true }
+clap = { workspace = true, features = ["std", "derive", "help", "usage", "error-context", "env"] }
 mimalloc = { workspace = true }
 num_cpus = { workspace = true }
-sha2 = { workspace = true }
-thiserror = { workspace = true }
+thiserror = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 nixcache-oci = { workspace = true, features = ["test-ghcr"] }
-tempfile = { workspace = true }
+tempfile = { workspace = true, features = ["getrandom"] }
 wiremock = { workspace = true }

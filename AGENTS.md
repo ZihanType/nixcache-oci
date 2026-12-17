@@ -33,6 +33,12 @@
     - **cfg属性分组与换行隔离**: 所有 `#[cfg(...)]` 内的条件相同的use语句必须放在一起，并且与其他不同条件或不带 `cfg` 的use语句显式使用空行分隔。
     - **禁止在use嵌套导入内使用cfg**: 禁止在 `use {...}` 的 `{...}` 内部使用 `#[cfg(...)]`。
 
+## Rust 依赖管理
+
+- 依赖统一在根 `Cargo.toml` 的 `[workspace.dependencies]` 中声明版本或路径。每项都设置 `default-features = false`，根清单不启用功能。
+- 成员使用 `依赖名 = { workspace = true }` 继承依赖，按需补充 `features` 和 `optional`。同一规则适用于开发、构建和平台专用依赖。
+- 更新时同步维护 `Cargo.lock`，运行 `python3 test/test-workspace-deps.py`。分别编译 Builder、Proxy 和 Wasm Worker，避免工作区合并功能后掩盖单个成员缺少的功能。
+
 ## Nix 依赖管理
 
 - 在 `flake.nix` 中声明依赖，由 Nix 生成并维护 `flake.lock`。根项目和 `examples/flake` 各自锁定 `github:NixOS/nixpkgs?ref=nixos-unstable`。

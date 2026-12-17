@@ -75,7 +75,7 @@ KV 读取和写入默认关闭，可分别用 `NIXCACHE_KV_READ=true`、`NIXCACH
 
 ## 依赖更新
 
-更新工具链时同步调整 `default.nix` 和所有工作流的 Rust 版本，运行 `bash test/test-nix-lock.sh` 核对两边的补丁版本。Linux 的两个构建工作流也应使用同一版 `cargo-zigbuild`。
+工作区依赖由根 `Cargo.toml` 统一关闭默认功能并声明版本，各成员显式启用所需功能。运行 `python3 test/test-workspace-deps.py` 检查清单。更新工具链时同步调整 `default.nix` 和所有工作流的 Rust 版本，运行 `bash test/test-nix-lock.sh` 核对两边的补丁版本。Linux 的两个构建工作流也应使用同一版 `cargo-zigbuild`。
 
 Dependabot 检查 Cargo 和 GitHub Actions 更新。维护者按[更新 Nix 依赖](../README.md#更新-nix-依赖)手动更新并审阅根项目和独立示例的 `flake.lock`。Wasm 测试运行器版本从 Cargo.lock 读取，避免绑定生成器和测试 CLI 版本不一致。Worker SDK 升级时同时核对 worker-build、Wrangler 及真实本地运行时验证。
 

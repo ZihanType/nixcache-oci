@@ -10,13 +10,11 @@ test-ghcr = ["nixcache-oci/test-ghcr"]
 nixcache-core = { workspace = true }
 nixcache-oci = { workspace = true }
 nixcache-utils = { workspace = true }
-clap = { workspace = true }
+clap = { workspace = true, features = ["std", "derive", "help", "usage", "error-context", "env"] }
 time = { workspace = true, features = ["std"] }
-serde = { workspace = true }
+serde = { workspace = true, features = ["std", "derive"] }
 tokio = { workspace = true, features = ["process"] }
-tracing = { workspace = true }
-thiserror = { workspace = true }
+thiserror = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

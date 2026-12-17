@@ -43,6 +43,9 @@ jobs:
           key: ${{ runner.os }}-cargo-lint-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-lint-
 
+      - name: 检查成员依赖统一由工作区声明
+        run: python3 test/test-workspace-deps.py
+
       - name: Rust Code Format Check
         run: cargo fmt --check
 

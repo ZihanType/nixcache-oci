@@ -12,32 +12,30 @@ nixcache-oci-backend = { workspace = true, features = ["tokio-reqwest"] }
 nixcache-utils = { workspace = true }
 
 # Web & Async runtime
-axum = { workspace = true }
-futures-util = { workspace = true }
-reqwest = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
-tokio-util = { workspace = true, features = ["io"] }
+axum = { workspace = true, features = ["http1", "http2", "json", "tokio"] }
+reqwest = { workspace = true, features = ["rustls", "stream"] }
+tokio = { workspace = true, features = ["fs", "macros", "net", "rt-multi-thread", "signal"] }
 
 # Serialization
-serde = { workspace = true }
-serde_json = { workspace = true }
+serde = { workspace = true, features = ["std", "derive"] }
+serde_json = { workspace = true, features = ["std"] }
 
 # Concurrency & State
 arc-swap = { workspace = true }
 scc = { workspace = true }
 
 # Observability
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
+tracing = { workspace = true, features = ["std"] }
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 
 # CLI & Utilities
-clap = { workspace = true }
+clap = { workspace = true, features = ["std", "derive", "help", "usage", "error-context"] }
 mimalloc = { workspace = true }
-thiserror = { workspace = true }
+thiserror = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 nixcache-oci = { workspace = true, features = ["test-ghcr"] }
 http-body-util = { workspace = true }
-tempfile = { workspace = true }
-tower = { workspace = true }
+tempfile = { workspace = true, features = ["getrandom"] }
+tower = { workspace = true, features = ["util"] }
 wiremock = { workspace = true }

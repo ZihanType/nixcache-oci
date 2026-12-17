@@ -18,21 +18,20 @@ tokio-reqwest = [
 # Workspace crates
 nixcache-core = { workspace = true }
 nixcache-oci = { workspace = true }
-nixcache-utils = { workspace = true }
 
 # Async & networking
-bytes = { workspace = true }
-futures-util = { workspace = true }
-http = { workspace = true }
+bytes = { workspace = true, features = ["std"] }
+futures-util = { workspace = true, features = ["alloc"] }
+http = { workspace = true, features = ["std"] }
 
 # Optional dependencies (feature-gated)
-reqwest = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true, features = ["rustls", "stream"] }
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 nixcache-oci = { workspace = true, features = ["test-ghcr"] }
-tempfile = { workspace = true }
+tempfile = { workspace = true, features = ["getrandom"] }
 sha2 = { workspace = true }
-serde_json = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+serde_json = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 wiremock = { workspace = true }
