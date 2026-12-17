@@ -5,16 +5,20 @@ use std::{
     time::Duration,
 };
 
-use crate::ZstdCodec;
 use http::StatusCode;
-use nixcache_core::{NarArtifact, NarDigest, UploadLedger, timestamp};
-use serde_json::Value;
+use nixcache_core::{
+    NarArtifact, NarDigest, UploadLedger,
+    timestamp::{parse as parse_timestamp, precise_offset},
+};
+use serde_json::{Value, to_value};
 use time::UtcDateTime;
 
-use super::{OciClient, endpoint};
+use super::{OciClient, endpoint::compute_sha256_digest};
 use crate::{
+    ZstdCodec,
+    codec::decode_metadata,
     error::OciError,
-    integrity::ContentDigest,
+    integrity::{ContentDigest, verify_size},
     manifest::{
         EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, NAR_MEDIA_TYPE, OCI_IMAGE_CONFIG_MEDIA_TYPE,
         OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciArtifactManifest, OciDescriptor, OciImageManifest,
@@ -101,7 +105,7 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
             &bytes,
             self.client.limits().max_index_uncompressed_bytes(),
         )?;
-        let ledger: UploadLedger = crate::codec::decode_metadata(&raw)?;
+        let ledger: UploadLedger = decode_metadata(&raw)?;
         ledger.validate()?;
         if ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
             return Err(invalid(digest, "upload ledger belongs to another cache"));
@@ -120,12 +124,13 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         self.client.blobs().ensure_empty_config().await?;
         let (digest, size, _) = self.client.blobs().push_zstd_metadata(ledger).await?;
         let manifest = artifact_manifest(LEDGER_KIND, LEDGER_MEDIA_TYPE, digest.as_str(), size);
-        let json = canonical_json(&serde_json::to_value(&manifest)?);
+        manifest.validate_for(self.client.limits(), UPLOAD_LEDGER_TAG)?;
+        let json = canonical_json(&to_value(&manifest)?);
         self.client
             .manifests()
             .put(UPLOAD_LEDGER_TAG, &json)
             .await?;
-        Ok(endpoint::compute_sha256_digest(json.as_bytes()))
+        Ok(compute_sha256_digest(json.as_bytes()))
     }
 
     /// 刚完成上传时无需再次 HEAD；迁移或恢复时必须验证 payload 仍存在。
@@ -141,10 +146,16 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
                 "NAR compressed size must be positive",
             ));
         }
-        if verify_blob && !self.client.blobs().head(digest.as_str()).await? {
-            return Err(OciError::BlobNotFound {
-                digest: digest.to_string(),
-            });
+        if verify_blob {
+            let actual = self
+                .client
+                .blobs()
+                .head_size(digest.as_str())
+                .await?
+                .ok_or_else(|| OciError::BlobNotFound {
+                    digest: digest.to_string(),
+                })?;
+            verify_size(digest.as_str(), size, actual)?;
         }
         let tag = nar_tag(digest);
         if let Some((manifest, manifest_digest)) = self.manifest(&tag).await? {
@@ -154,15 +165,15 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
                 compressed_size: size,
             });
         }
-        self.client.blobs().ensure_empty_config().await?;
         let mut manifest = artifact_manifest(NAR_KIND, NAR_MEDIA_TYPE, digest.as_str(), size);
+        manifest.validate_for(self.client.limits(), &tag)?;
         // 清单仅由内容决定。两个上传者同时看到 tag 缺失，也只能创建同一个版本。
         // GHCR 孤立版本的年龄使用服务端 created_at，不把当前时间或运行仓库写入清单。
         manifest.annotations = Some(HashMap::from([(MANAGED_KIND.into(), NAR_KIND.into())]));
-        let json = canonical_json(&serde_json::to_value(&manifest)?);
+        let json = canonical_json(&to_value(&manifest)?);
         self.client.manifests().put(&tag, &json).await?;
         Ok(NarArtifact {
-            manifest_digest: endpoint::compute_sha256_digest(json.as_bytes()),
+            manifest_digest: compute_sha256_digest(json.as_bytes()),
             compressed_size: size,
         })
     }
@@ -187,9 +198,9 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
             }
             digest
         } else {
-            let json = canonical_json(&serde_json::to_value(candidate)?);
+            let json = canonical_json(&to_value(candidate)?);
             self.client.manifests().put(CHECK_TAG, &json).await?;
-            endpoint::compute_sha256_digest(json.as_bytes())
+            compute_sha256_digest(json.as_bytes())
         };
         let api = self.client.github()?;
         let versions = api.list_package_versions().await?;
@@ -354,7 +365,7 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
                         // 新上传的 tag 可能先于 REST 列表可见，缺少年龄依据时保留到下一轮。
                         continue;
                     };
-                    timestamp::parse(value).ok_or_else(|| {
+                    parse_timestamp(value).ok_or_else(|| {
                         invalid(&tag, "invalid GHCR NAR version creation timestamp")
                     })?
                 };
@@ -419,7 +430,7 @@ pub(super) fn artifact_manifest(
     let mut annotations = HashMap::from([(MANAGED_KIND.into(), kind.into())]);
     annotations.insert(
         "org.opencontainers.image.created".into(),
-        timestamp::precise_offset(UtcDateTime::now()),
+        precise_offset(UtcDateTime::now()),
     );
     if let Ok(repository) = env::var("GITHUB_REPOSITORY") {
         annotations.insert(

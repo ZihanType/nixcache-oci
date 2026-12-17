@@ -1,6 +1,6 @@
 use std::convert::TryFrom;
 
-use nixcache_core::IndexValidationLimits;
+use nixcache_core::{IndexValidationLimits, NUM_SHARDS};
 use thiserror::Error;
 
 /// OCI 远端读取的资源上限。
@@ -39,7 +39,7 @@ impl Default for OciReadLimits {
             max_index_uncompressed_bytes: 64 * 1024 * 1024,
             max_image_index_descriptors: 1024,
             // 全局索引保留根层及每一个非空分片的 OCI 引用。
-            max_manifest_layers: nixcache_core::NUM_SHARDS as u64 + 1,
+            max_manifest_layers: NUM_SHARDS as u64 + 1,
             max_shard_entries: 500_000,
             max_gc_roots: 500_000,
             max_parallel_index_reads: 16,

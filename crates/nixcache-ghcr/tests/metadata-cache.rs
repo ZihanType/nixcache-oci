@@ -9,10 +9,9 @@ use std::{
 };
 
 use bytes::Bytes;
-use nixcache_ghcr::ReqwestTransport;
 use nixcache_ghcr::{
     CacheLayerMediaTypeV9, ContentDigest, OciClient, OciDescriptor, OciError, OciReadLimits,
-    OciTransport, ShardDataPayload, TransportError, build_image_index,
+    OciTransport, ReqwestTransport, ShardDataPayload, TransportError, build_image_index,
 };
 use serde_json::to_vec;
 use tempfile::{NamedTempFile, tempdir};

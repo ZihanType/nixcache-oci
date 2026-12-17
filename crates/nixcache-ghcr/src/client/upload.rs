@@ -4,7 +4,10 @@ use http::{HeaderValue, StatusCode, header::LOCATION};
 use serde::Serialize;
 use tracing::{info, warn};
 
-use super::{blob::BlobClient, endpoint};
+use super::{
+    blob::BlobClient,
+    endpoint::{blob_url, resolved_location, upload_url, with_digest},
+};
 use crate::{
     ZstdCodec,
     codec::{DEFAULT_ZSTD_COMPRESSION_LEVEL, encode_metadata},
@@ -35,7 +38,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         digest: &ContentDigest,
         bytes: Bytes,
     ) -> Result<(), OciError> {
-        let upload_init_url = endpoint::upload_url(self.client.endpoint(), self.client.repo());
+        let upload_init_url = upload_url(self.client.endpoint(), self.client.repo());
         let (status, response_headers) = self
             .client
             .request_post_with_auth_retry(&upload_init_url, "initialize blob upload")
@@ -48,8 +51,8 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
             .get(LOCATION)
             .and_then(|value| value.to_str().ok())
             .ok_or(OciError::UploadLocationMissing)?;
-        let session_url = endpoint::resolved_location(self.client.endpoint(), location)?;
-        let put_url = endpoint::with_digest(&session_url, digest.as_str());
+        let session_url = resolved_location(self.client.endpoint(), location)?;
+        let put_url = with_digest(&session_url, digest.as_str());
         let mut headers = self.client.get_auth_headers().await?;
         headers.insert(
             "Content-Type",
@@ -146,11 +149,26 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
     ) -> Result<(ContentDigest, u64, u64), OciError> {
         let encoded = encode_metadata(data)?;
         let uncompressed_size = encoded.len() as u64;
+        let limits = self.client.limits();
+        if metadata && uncompressed_size > limits.max_index_uncompressed_bytes() {
+            return Err(OciError::SizeLimitExceeded {
+                target: "uncompressed index metadata".into(),
+                limit: limits.max_index_uncompressed_bytes(),
+                actual: uncompressed_size,
+            });
+        }
         let compressed_bytes = ZstdCodec::compress(&encoded, DEFAULT_ZSTD_COMPRESSION_LEVEL)?;
         let compressed_size = compressed_bytes.len() as u64;
+        if metadata && compressed_size > limits.max_buffered_blob_bytes() {
+            return Err(OciError::SizeLimitExceeded {
+                target: "compressed index metadata".into(),
+                limit: limits.max_buffered_blob_bytes(),
+                actual: compressed_size,
+            });
+        }
         let pushed_digest = self.push_bytes(compressed_bytes.clone()).await?;
         if metadata {
-            let url = endpoint::blob_url(
+            let url = blob_url(
                 self.client.endpoint(),
                 self.client.repo(),
                 pushed_digest.as_str(),

@@ -5,6 +5,7 @@ use std::{
 
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
+use serde_json::from_slice;
 use tracing::{debug, info};
 
 use crate::{error::OciError, token::SecretToken, transport::OciTransport};
@@ -125,16 +126,19 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
             if !status.is_success() {
                 return Err(self.handle_status_error("read package", status, &body));
             }
-            let p: Package = serde_json::from_slice(&body)?;
-            if p.name != self.package_name.replace("%2F", "/")
-                || p.package_type != "container"
-                || p.visibility.is_empty()
+            let package: Package = from_slice(&body)?;
+            if package.name != self.package_name.replace("%2F", "/")
+                || package.package_type != "container"
+                || !matches!(
+                    package.visibility.as_str(),
+                    "private" | "public" | "internal"
+                )
             {
                 return Err(OciError::InvalidRepository);
             }
             self.owner_type
                 .store(if org { 1 } else { 2 }, Ordering::Relaxed);
-            return Ok(Some(p.visibility));
+            return Ok(Some(package.visibility));
         }
         Ok(None)
     }
@@ -221,7 +225,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
             if status.is_success() {
                 self.owner_type
                     .store(if org { 1 } else { 2 }, Ordering::Relaxed);
-                return Ok(Some(serde_json::from_slice(&body)?));
+                return Ok(Some(from_slice(&body)?));
             }
             if status != StatusCode::NOT_FOUND {
                 return Err(self.handle_status_error("list package versions", status, &body));

@@ -48,6 +48,8 @@ zstd = { workspace = true }
 ruzstd = { workspace = true, features = ["std", "hash"] }
 
 [dev-dependencies]
+# 仅在开发目标中允许回环注册表，单独测试本成员时也不依赖其他成员启用该功能。
+nixcache-ghcr = { workspace = true, features = ["test-ghcr"] }
 tempfile = { workspace = true, features = ["getrandom"] }
 wiremock = { workspace = true }
 ruzstd = { workspace = true, features = ["std", "hash"] }

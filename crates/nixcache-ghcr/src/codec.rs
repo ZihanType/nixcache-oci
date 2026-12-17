@@ -1,13 +1,13 @@
-use crate::ZstdCodec;
-pub use crate::compression::DEFAULT_ZSTD_COMPRESSION_LEVEL;
 use bytes::Bytes;
+use rmp_serde::{from_read, to_vec_named};
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::{error::OciError, manifest::CacheLayerMediaType};
+pub use crate::compression::DEFAULT_ZSTD_COMPRESSION_LEVEL;
+use crate::{ZstdCodec, error::OciError, manifest::CacheLayerMediaType};
 
 /// OCI 清单和回执仍使用 JSON，压缩元数据统一使用带字段名的 MessagePack。
 pub fn encode_metadata<T: Serialize>(data: &T) -> Result<Vec<u8>, OciError> {
-    rmp_serde::to_vec_named(data).map_err(|e| OciError::InvalidDescriptor {
+    to_vec_named(data).map_err(|e| OciError::InvalidDescriptor {
         target: "metadata".into(),
         details: e.to_string(),
     })
@@ -15,7 +15,7 @@ pub fn encode_metadata<T: Serialize>(data: &T) -> Result<Vec<u8>, OciError> {
 
 pub fn decode_metadata<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, OciError> {
     let mut input = bytes;
-    let result = rmp_serde::from_read(&mut input).map_err(|e| OciError::InvalidDescriptor {
+    let result = from_read(&mut input).map_err(|e| OciError::InvalidDescriptor {
         target: "metadata".into(),
         details: e.to_string(),
     })?;
@@ -75,11 +75,10 @@ impl IndexCodec {
 
 #[cfg(test)]
 mod tests {
-    use crate::CompressionError;
     use serde::{Deserialize, Serialize};
 
     use super::IndexCodec;
-    use crate::{error::OciError, manifest::CacheLayerMediaType};
+    use crate::{CompressionError, error::OciError, manifest::CacheLayerMediaType};
 
     #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
     struct SampleData {

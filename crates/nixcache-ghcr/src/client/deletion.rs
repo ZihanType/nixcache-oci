@@ -44,6 +44,7 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
         let mut seen = HashSet::new();
         for page in 1.. {
             let versions = api.version_page(page).await?.ok_or_else(unavailable)?;
+            // GitHub Packages API 按每页 100 个版本请求，不足一页即为末页。
             let last = versions.len() < 100;
             for version in versions {
                 if !seen.insert(version.id) {

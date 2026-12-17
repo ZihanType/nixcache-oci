@@ -9,6 +9,9 @@ mod metadata_cache;
 mod tokio_reqwest;
 #[cfg(not(target_arch = "wasm32"))]
 mod upload_journal;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use mock::MockTokenGate;
 #[cfg(not(target_arch = "wasm32"))]
 pub use tokio_reqwest::{ReqwestTransport, create_tokio_reqwest_client};
 
@@ -47,8 +50,6 @@ pub use manifest::{
     OciArtifactManifest, OciDescriptor, OciImageIndex, OciImageManifest, OciPlatform,
     build_image_index,
 };
-#[cfg(not(target_arch = "wasm32"))]
-pub use mock::MockTokenGate;
 pub use mock::{MockPutRequest, MockResponse, MockRouterTransport};
 pub use nixcache_core::{
     BuildReceipt, BuildStats, CACHE_INDEX_VERSION, CacheIndexRoot, IndexEntry, NUM_SHARDS,

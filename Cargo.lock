@@ -1111,6 +1111,7 @@ dependencies = [
  "http",
  "loom",
  "nixcache-core",
+ "nixcache-ghcr",
  "reqwest",
  "rmp-serde",
  "ruzstd",

@@ -1,9 +1,8 @@
 use nixcache_core::{
     CacheIndexRoot, IndexEntry, NarDigest, NarInfoMeta, OriginMetadata, ShardDataPayload,
-    StoreHash, SystemArch,
+    ShardDescriptor, StoreHash, SystemArch,
 };
-use nixcache_ghcr::IndexCodec;
-use nixcache_ghcr::create_tokio_reqwest_client;
+use nixcache_ghcr::{IndexCodec, MockRouterTransport, OciClient, create_tokio_reqwest_client};
 use sha2::{Digest, Sha256};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
@@ -112,7 +111,7 @@ async fn test_get_shard_data_roundtrip() {
     let retrieved_shard = client
         .indexes()
         .get_shard_data(
-            &nixcache_core::ShardDescriptor::new(
+            &ShardDescriptor::new(
                 shard_payload.shard_id,
                 &shard_digest,
                 comp_size,
@@ -130,8 +129,6 @@ async fn test_get_shard_data_roundtrip() {
 
 #[tokio::test]
 async fn global_manifest_commits_all_shards_and_rejects_mismatched_layers() {
-    use nixcache_core::ShardDescriptor;
-    use nixcache_ghcr::{MockRouterTransport, OciClient};
     let oci = OciClient::with_transport(
         "ghcr.io",
         "test/repo",

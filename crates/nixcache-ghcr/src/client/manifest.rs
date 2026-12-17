@@ -3,9 +3,13 @@ use std::str::from_utf8;
 use bytes::Bytes;
 use http::{HeaderValue, StatusCode};
 use serde::{Deserialize, Deserializer};
+use serde_json::{from_slice, from_str};
 use tracing::info;
 
-use super::{OciClient, endpoint};
+use super::{
+    OciClient,
+    endpoint::{manifest_url, tags_url, with_last_cursor},
+};
 use crate::{
     error::OciError,
     integrity::{ContentDigest, verify_buffered_body},
@@ -77,7 +81,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             });
         }
         let _permit = self.client.acquire_index_read().await;
-        let url = endpoint::manifest_url(self.client.endpoint(), self.client.repo(), tag);
+        let url = manifest_url(self.client.endpoint(), self.client.repo(), tag);
         let request_digest = tag
             .starts_with("sha256:")
             .then(|| ContentDigest::parse(tag))
@@ -118,7 +122,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             )?;
             let body = from_utf8(&bytes)?;
             let cache_key =
-                endpoint::manifest_url(self.client.endpoint(), self.client.repo(), digest.as_str());
+                manifest_url(self.client.endpoint(), self.client.repo(), digest.as_str());
             self.client
                 .cache_metadata(&cache_key, digest.as_str(), bytes.clone())
                 .await;
@@ -137,7 +141,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
     }
 
     pub async fn head(&self, tag: &str) -> Result<Option<String>, OciError> {
-        let url = endpoint::manifest_url(self.client.endpoint(), self.client.repo(), tag);
+        let url = manifest_url(self.client.endpoint(), self.client.repo(), tag);
         let (status, response_headers) = self
             .client
             .request_head_with_auth_retry(&url, "head manifest")
@@ -178,10 +182,10 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                     details: format!("tag pagination exceeded the {MAX_TAG_PAGES}-page limit"),
                 });
             }
-            let base_url = endpoint::tags_url(self.client.endpoint(), self.client.repo());
+            let base_url = tags_url(self.client.endpoint(), self.client.repo());
             let url = match last_tag.as_deref() {
-                Some(cursor) => endpoint::with_last_cursor(&base_url, cursor),
-                None => format!("{base_url}?n=100"),
+                Some(cursor) => with_last_cursor(&base_url, cursor),
+                None => format!("{base_url}?n={PAGE_SIZE}"),
             };
             let _permit = self.client.acquire_index_read().await;
             let (status, _, body) = self
@@ -209,7 +213,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                 });
             }
             let response: OciTagsListResponse =
-                serde_json::from_slice(&body).map_err(|error| OciError::PaginationFailed {
+                from_slice(&body).map_err(|error| OciError::PaginationFailed {
                     repository: self.client.repo().to_string(),
                     cursor: last_tag.clone(),
                     pages_fetched,
@@ -218,19 +222,8 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                 })?;
             pages_fetched += 1;
             if response.tags.is_empty() {
-                if last_tag.is_none() {
-                    return Ok(TagList {
-                        tags: all_tags,
-                        pages_fetched,
-                    });
-                }
-                return Err(OciError::PaginationFailed {
-                    repository: self.client.repo().to_string(),
-                    cursor: last_tag.clone(),
-                    pages_fetched,
-                    collected_tags: all_tags.len(),
-                    details: "registry returned an empty page after a full page".to_string(),
-                });
+                // 标签数恰好是整页时，下一页为空才表示枚举结束。
+                break;
             }
             let count = response.tags.len();
             let new_last = response.tags.last().cloned();
@@ -283,16 +276,25 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         let Some((body, digest)) = self.get_with_digest(tag_or_digest).await? else {
             return Ok(None);
         };
-        let manifest = serde_json::from_str::<OciArtifactManifest>(&body)?;
+        let manifest = from_str::<OciArtifactManifest>(&body)?;
         manifest.validate_for(self.client.limits(), tag_or_digest)?;
         Ok(Some(FetchedOciArtifact { manifest, digest }))
     }
 
     pub async fn put(&self, tag: &str, manifest: &str) -> Result<(), OciError> {
+        let limit = self.client.limits().max_manifest_bytes();
+        let actual = manifest.len() as u64;
+        if actual > limit {
+            return Err(OciError::SizeLimitExceeded {
+                target: tag.to_string(),
+                limit,
+                actual,
+            });
+        }
         if manifest.contains(EMPTY_CONFIG_DIGEST) {
             self.client.blobs().ensure_empty_config().await?;
         }
-        let url = endpoint::manifest_url(self.client.endpoint(), self.client.repo(), tag);
+        let url = manifest_url(self.client.endpoint(), self.client.repo(), tag);
         let mut headers = self.client.get_auth_headers().await?;
         headers.insert(
             "Content-Type",
@@ -325,8 +327,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         }
         let bytes = Bytes::copy_from_slice(manifest.as_bytes());
         let digest = ContentDigest::from_bytes(&bytes);
-        let key =
-            endpoint::manifest_url(self.client.endpoint(), self.client.repo(), digest.as_str());
+        let key = manifest_url(self.client.endpoint(), self.client.repo(), digest.as_str());
         self.client
             .cache_metadata(&key, digest.as_str(), bytes)
             .await;

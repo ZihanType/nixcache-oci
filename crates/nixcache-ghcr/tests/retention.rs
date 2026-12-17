@@ -2,15 +2,15 @@ use std::collections::{BTreeMap, HashSet};
 
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
-use nixcache_core::{NarArtifact, UploadLedger};
+use nixcache_core::{CacheIndexRoot, NarArtifact, UploadLedger};
 use nixcache_ghcr::{
-    MockResponse, MockRouterTransport, NarDigest, NarReclaimStatus, OciClient,
-    UPLOAD_LEDGER_ANNOTATION,
+    MockResponse, MockRouterTransport, NarDigest, NarReclaimStatus, OciClient, OciError,
+    OciReadLimits, UPLOAD_LEDGER_ANNOTATION, UPLOAD_LEDGER_TAG,
 };
-use serde_json::{json, to_vec};
+use serde_json::{Value, from_slice, json, to_vec};
 use time::{SignedDuration, UtcDateTime};
 
-fn versions(transport: &MockRouterTransport, rows: serde_json::Value) {
+fn versions(transport: &MockRouterTransport, rows: Value) {
     transport.add_route(
         "GET",
         "/orgs/test/packages/container/cache%2Fnix-cache/versions",
@@ -35,11 +35,46 @@ fn client(transport: MockRouterTransport) -> OciClient<MockRouterTransport> {
 }
 
 #[tokio::test]
+async fn unreadable_ledger_is_rejected_before_updating_the_tag() {
+    let ledger = UploadLedger::new("test/cache".into(), "ghcr.io".into(), UtcDateTime::now());
+    for limits in [
+        OciReadLimits::default()
+            .with_max_index_uncompressed_bytes(8)
+            .unwrap(),
+        OciReadLimits::default()
+            .with_max_buffered_blob_bytes(8)
+            .unwrap(),
+        OciReadLimits::default().with_max_manifest_bytes(8).unwrap(),
+    ] {
+        let oci = OciClient::with_transport(
+            "ghcr.io",
+            "test/cache",
+            "",
+            true,
+            MockRouterTransport::default(),
+            limits,
+        )
+        .unwrap();
+        assert!(matches!(
+            oci.retention().write_ledger(&ledger).await,
+            Err(OciError::SizeLimitExceeded { limit: 8, .. })
+        ));
+        assert!(
+            oci.manifests()
+                .head(UPLOAD_LEDGER_TAG)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
 async fn committed_pointer_ignores_a_newer_uncommitted_ledger_tag() {
     let oci = client(MockRouterTransport::default());
     let first = UploadLedger::new("test/cache".into(), "ghcr.io".into(), UtcDateTime::now());
     let digest = oci.retention().write_ledger(&first).await.unwrap();
-    let root = nixcache_core::CacheIndexRoot::new("test/cache", "ghcr.io");
+    let root = CacheIndexRoot::new("test/cache", "ghcr.io");
     oci.indexes()
         .commit("cache-index", &root, &digest)
         .await
@@ -178,6 +213,38 @@ async fn missing_payload_cannot_be_published_during_bootstrap_or_revival() {
     let oci = client(MockRouterTransport::default());
     let digest = NarDigest::new_sha256(&"b".repeat(64)).unwrap();
     assert!(oci.retention().ensure_nar(&digest, 42, true).await.is_err());
+}
+
+#[tokio::test]
+async fn nar_manifest_must_match_the_payload_length_and_read_limit() {
+    let transport = MockRouterTransport::default();
+    let digest = NarDigest::new_sha256(&"b".repeat(64)).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("Content-Length", "41".parse().unwrap());
+    transport.add_route(
+        "HEAD",
+        &format!("/blobs/{digest}"),
+        MockResponse {
+            status: StatusCode::OK,
+            headers,
+            body: Bytes::new(),
+        },
+    );
+    let oci = client(transport.clone());
+    assert!(matches!(
+        oci.retention().ensure_nar(&digest, 42, true).await,
+        Err(OciError::SizeMismatch {
+            expected: 42,
+            actual: 41,
+            ..
+        })
+    ));
+    let oversized = oci.limits().max_streamed_blob_bytes() + 1;
+    assert!(matches!(
+        oci.retention().ensure_nar(&digest, oversized, false).await,
+        Err(OciError::SizeLimitExceeded { .. })
+    ));
+    assert!(transport.put_requests.is_empty());
 }
 
 #[tokio::test]
@@ -535,7 +602,7 @@ async fn permission_probe_only_deletes_its_exclusive_empty_version() {
         .unwrap()
         .get()
         .clone();
-    let manifest: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let manifest: Value = from_slice(&body).unwrap();
     assert_eq!(
         manifest["layers"][0]["digest"],
         manifest["config"]["digest"]

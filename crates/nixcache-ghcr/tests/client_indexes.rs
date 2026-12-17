@@ -1,6 +1,6 @@
 use nixcache_ghcr::{
-    CacheIndexRoot, IndexEntry, MockRouterTransport, NarInfoMeta, OciClient, ShardDataPayload,
-    ShardDescriptor, StoreHash, SystemArch,
+    CacheIndexRoot, IndexEntry, MockRouterTransport, NarDigest, NarInfoMeta, OciClient,
+    ShardDataPayload, ShardDescriptor, StoreHash, SystemArch,
 };
 
 #[tokio::test]
@@ -29,7 +29,7 @@ async fn sharded_root_and_shard_data_round_trip() {
                     .to_string(),
                 ..Default::default()
             },
-            nar_digest: nixcache_core::NarDigest::new_sha256(
+            nar_digest: NarDigest::new_sha256(
                 "0000000000000000000000000000000000000000000000000000000000000000",
             )
             .unwrap(),
@@ -52,6 +52,10 @@ async fn sharded_root_and_shard_data_round_trip() {
     let fetched_shard = client.indexes().get_shard_data(&descriptor).await.unwrap();
     assert_eq!(fetched_shard.shard_id, shard_id);
     assert_eq!(fetched_shard.entries.len(), 1);
+    // 高压缩比的 NAR 仍需满足读端对原始大小的限制。
+    shard.entries.values_mut().next().unwrap().nar_size =
+        client.limits().max_streamed_blob_bytes() + 1;
+    assert!(client.indexes().push_shard_data(&shard).await.is_err());
 
     let mut root = CacheIndexRoot::new("test/repo", "ghcr.io");
 

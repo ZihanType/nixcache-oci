@@ -1,8 +1,10 @@
 use std::io::Read;
+
+use bytes::Bytes;
+
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Write;
 
-use bytes::Bytes;
 #[cfg(target_arch = "wasm32")]
 use ruzstd::decoding::StreamingDecoder;
 

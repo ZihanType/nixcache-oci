@@ -1,15 +1,20 @@
+use nixcache_core::{CacheIndexRoot, ShardDataPayload, ShardDescriptor};
+use serde_json::from_str;
+
 use super::{
     OciClient,
-    retention::{UPLOAD_LEDGER_ANNOTATION, artifact_manifest},
+    retention::{MANAGED_KIND, UPLOAD_LEDGER_ANNOTATION, artifact_manifest},
 };
 use crate::{
     codec::IndexCodec,
     error::OciError,
     integrity::ContentDigest,
-    manifest::{CacheLayerMediaTypeV9, EMPTY_CONFIG_DIGEST, OciDescriptor, OciImageManifest},
+    manifest::{
+        CacheLayerMediaTypeV9, EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, OciDescriptor,
+        OciImageManifest,
+    },
     transport::OciTransport,
 };
-use nixcache_core::{CacheIndexRoot, NUM_SHARDS, ShardDataPayload, ShardDescriptor};
 
 fn shard_layers(root: &CacheIndexRoot) -> Vec<OciDescriptor> {
     root.shards
@@ -40,7 +45,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
     ) -> Result<Option<(OciImageManifest, String)>, OciError> {
         match self.client.manifests().get_with_digest(tag).await? {
             Some((json, digest)) => {
-                let manifest = serde_json::from_str::<OciImageManifest>(&json)?;
+                let manifest = from_str::<OciImageManifest>(&json)?;
                 manifest.validate_for(self.client.limits(), tag)?;
                 Ok(Some((manifest, digest)))
             }
@@ -152,10 +157,10 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
             "initializing-v9",
             "application/vnd.nixcache.empty.v9+json",
             EMPTY_CONFIG_DIGEST,
-            2,
+            EMPTY_CONFIG_SIZE,
         );
         if let Some(annotations) = &mut manifest.annotations {
-            annotations.retain(|key, _| key == "org.nixos.nixcache.managed");
+            annotations.retain(|key, _| key == MANAGED_KIND);
         }
         manifest
     }
@@ -179,19 +184,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         descriptor: &ShardDescriptor,
     ) -> Result<ShardDataPayload, OciError> {
         descriptor.validate_structure()?;
-        if descriptor.entry_count == 0 {
-            if descriptor.shard_id >= NUM_SHARDS as u16
-                || !descriptor.blob_digest.is_empty()
-                || descriptor.compressed_size != 0
-                || descriptor.uncompressed_size != 0
-                || descriptor.merkle_hash
-                    != ShardDataPayload::new(descriptor.shard_id)?.compute_merkle_hash()?
-            {
-                return Err(OciError::InvalidDescriptor {
-                    target: descriptor.shard_id.to_string(),
-                    details: "empty shard descriptor has non-empty metadata".to_string(),
-                });
-            }
+        if descriptor.is_empty() {
             return Ok(ShardDataPayload::new(descriptor.shard_id)?);
         }
         let blob_descriptor = OciDescriptor {
@@ -235,7 +228,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         &self,
         payload: &ShardDataPayload,
     ) -> Result<(String, u64, u64), OciError> {
-        payload.validate_structure()?;
+        payload.validate_for(payload.shard_id, self.client.limits())?;
         self.client.blobs().push_zstd_metadata(payload).await.map(
             |(digest, compressed, uncompressed)| (digest.to_string(), compressed, uncompressed),
         )

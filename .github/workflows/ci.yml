@@ -91,8 +91,10 @@ jobs:
           key: ${{ runner.os }}-cargo-unit-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-unit-
 
+      - name: 独立验证 GHCR 测试所需的功能
+        run: cargo test --locked -p nixcache-ghcr
       - name: Run Cargo Unit & Mock Tests
-        run: cargo test --workspace --verbose
+        run: cargo test --locked --workspace --verbose
 
   loom-concurrency:
     name: 0. Loom Formal Concurrency Model Checking

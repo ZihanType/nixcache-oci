@@ -4,6 +4,7 @@ use nixcache_ghcr::{
     EMPTY_CONFIG_DIGEST, MockResponse, MockRouterTransport, OciClient, OciError, OciImageManifest,
     OciReadLimits,
 };
+use serde_json::{from_value, json, to_vec};
 
 #[test]
 fn nar_descriptors_use_stream_limits_while_metadata_and_configs_remain_bounded() {
@@ -42,7 +43,7 @@ fn nar_descriptors_use_stream_limits_while_metadata_and_configs_remain_bounded()
         ),
         ("application/octet-stream", buffered + 1, 2, Some(buffered)),
     ] {
-        let manifest: OciImageManifest = serde_json::from_value(serde_json::json!({
+        let manifest: OciImageManifest = from_value(json!({
             "schemaVersion": 2,
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
             "config": {
@@ -73,7 +74,7 @@ fn tags_response(tags: &[String]) -> MockResponse {
         status: StatusCode::OK,
         headers: HeaderMap::new(),
         body: Bytes::from(
-            serde_json::to_vec(&serde_json::json!({
+            to_vec(&json!({
                 "name": "test/repo",
                 "tags": tags,
             }))
@@ -263,6 +264,26 @@ async fn list_tags_collects_all_pages_with_context() {
     assert_eq!(result.tags.len(), 201);
     assert_eq!(result.tags.first().map(String::as_str), Some("tag-000"));
     assert_eq!(result.tags.last().map(String::as_str), Some("tag-200"));
+}
+
+#[tokio::test]
+async fn list_tags_accepts_an_empty_page_after_exactly_one_full_page() {
+    let transport = MockRouterTransport::default();
+    let page: Vec<String> = (0..100).map(|index| format!("tag-{index:03}")).collect();
+    transport.add_route("GET", "/tags/list?n=100", tags_response(&page));
+    transport.add_route("GET", "/tags/list?n=100&last=tag-099", tags_response(&[]));
+    let client = OciClient::with_transport(
+        "ghcr.io",
+        "test/repo",
+        "",
+        false,
+        transport,
+        Default::default(),
+    )
+    .unwrap();
+    let result = client.manifests().list_tags().await.unwrap();
+    assert_eq!(result.tags, page);
+    assert_eq!(result.pages_fetched, 2);
 }
 
 #[tokio::test]

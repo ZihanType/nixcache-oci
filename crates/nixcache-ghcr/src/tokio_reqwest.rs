@@ -10,10 +10,6 @@ use std::{
     time::Duration,
 };
 
-use crate::{
-    MetadataCacheStats, OciClient, OciError, OciReadLimits, OciTransport, RegistryCredentials,
-    TransportError, check_content_length, collect_limited,
-};
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::BoxStream};
 use http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_LENGTH};
@@ -21,6 +17,8 @@ use reqwest::{Body, Client, redirect::Policy};
 use tokio::time::sleep;
 
 use crate::{
+    MetadataCacheStats, OciClient, OciError, OciReadLimits, OciTransport, RegistryCredentials,
+    TransportError, check_content_length, collect_limited,
     metadata_cache::{MetadataDiskCache, RequestKind},
     upload_journal::UploadJournal,
 };
@@ -447,21 +445,19 @@ pub fn create_tokio_reqwest_client(
 
 #[cfg(test)]
 mod tests {
-
-    use crate::{BearerChallenge, RegistryCredentials, TransportError};
     use bytes::Bytes;
-    use serde_json::json;
+    use http::{HeaderMap, StatusCode};
+    use serde_json::{Value, from_str, json};
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{header, method, path, query_param},
     };
 
     use super::{ReqwestTransport, create_tokio_reqwest_client};
+    use crate::{BearerChallenge, OciTransport, RegistryCredentials, TransportError};
 
     #[tokio::test]
     async fn inventory_distinguishes_denied_redirect_from_exhausted_budget() {
-        use crate::OciTransport;
-        use http::HeaderMap;
         let server = MockServer::start().await;
         // 用完唯一一次请求。HTTPS 跳转受预算限制，HTTP 跳转仍按原策略拒绝。
         for scheme in ["https", "http"] {
@@ -492,8 +488,6 @@ mod tests {
 
     #[tokio::test]
     async fn inventory_retries_transient_errors_and_shares_the_request_limit() {
-        use crate::OciTransport;
-        use http::{HeaderMap, StatusCode};
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(503))
@@ -545,11 +539,6 @@ mod tests {
             time::{SystemTime, UNIX_EPOCH},
         };
 
-        use crate::OciTransport;
-        use http::{HeaderMap, StatusCode};
-
-        use super::ReqwestTransport;
-
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
             .and(path("/upload"))
@@ -590,10 +579,7 @@ mod tests {
         let on_wire: usize = requests.iter().map(|request| request.body.len()).sum();
         let text = fs::read_to_string(&path).unwrap();
         fs::remove_file(&path).unwrap();
-        let events: Vec<serde_json::Value> = text
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let events: Vec<Value> = text.lines().map(|line| from_str(line).unwrap()).collect();
         let measured: u64 = events
             .iter()
             .filter_map(|event| event["body_bytes"].as_u64())
@@ -645,15 +631,10 @@ mod tests {
             .mount(&server)
             .await;
 
-        let credentials = crate::RegistryCredentials::with_username("custom", "secret");
-        let client = super::create_tokio_reqwest_client(
-            &host,
-            "test/repo",
-            credentials,
-            false,
-            Default::default(),
-        )
-        .unwrap();
+        let credentials = RegistryCredentials::with_username("custom", "secret");
+        let client =
+            create_tokio_reqwest_client(&host, "test/repo", credentials, false, Default::default())
+                .unwrap();
         let artifact = client.manifests().get("cache-index").await.unwrap();
         assert!(artifact.is_some());
     }
