@@ -99,6 +99,8 @@ steps:
       publish-step: 发布索引
 ```
 
+若单独运行 `capture --prepare-private`，给该步骤设置 `NIXCACHE_UPLOAD_JOURNAL`，在成功或失败后把日志作为 `nixcache-upload-prepare-attempt-${{ github.run_attempt }}` 上传，并将步骤名传给 `report` 的 `prepare-step`。这样首次建包和失败重试的上传量也能计入报告。
+
 计量根据任务名和实际起止时间识别 GitHub 复用的成功任务，重试上传按实际发送量分别累计。CLI `metrics --directory logs --expected sources.json --output uploads.json` 读取每个来源子目录中的 `*.jsonl`。可选的 `sources.json` 是来源目录名到展示名称的映射。缺文件、重复请求编号或日志截断时，报告给出可证实的下限并返回失败。
 
 ## 存储盘点

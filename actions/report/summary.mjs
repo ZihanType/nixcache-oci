@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { renderReport, renderUploadReport } from './format.mjs';
 
-export function expectedUploadSources(jobs, { captureStep, publishStep, gcStep, buildPrefix }) {
+export function expectedUploadSources(jobs, { prepareStep, captureStep, publishStep, gcStep, buildPrefix }) {
   const sources = new Map(), executions = new Map();
   for (const job of jobs) {
     assert.ok(Number.isSafeInteger(job.run_attempt) && job.run_attempt > 0, '任务缺少重跑次数，无法完整统计');
@@ -17,7 +17,10 @@ export function expectedUploadSources(jobs, { captureStep, publishStep, gcStep, 
     const executed = name => name && job.steps?.some(step => step.name === name && step.conclusion !== 'skipped');
     const attempt = job.run_attempt;
     let key, label;
-    if (executed(captureStep)) {
+    if (executed(prepareStep)) {
+      key = `nixcache-upload-prepare-attempt-${attempt}`;
+      label = `缓存初始化（第 ${attempt} 次运行）`;
+    } else if (executed(captureStep)) {
       const match = job.name.startsWith(buildPrefix) && /^([a-z0-9_-]+)$/.exec(job.name.slice(buildPrefix.length).trim());
       assert.ok(match, '未知构建平台');
       const [, system] = match;
@@ -41,7 +44,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const data = JSON.parse(readFileSync(file));
   if (mode === 'expected') {
     const sources = expectedUploadSources(data, {
-      captureStep:process.env.CAPTURE_STEP, publishStep:process.env.PUBLISH_STEP,
+      prepareStep:process.env.PREPARE_STEP, captureStep:process.env.CAPTURE_STEP, publishStep:process.env.PUBLISH_STEP,
       gcStep:process.env.GC_STEP, buildPrefix:process.env.BUILD_PREFIX,
     });
     writeFileSync(output, JSON.stringify(Object.fromEntries(sources.map(({key,label}) => [key,label]))));

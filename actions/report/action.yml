@@ -16,6 +16,9 @@ inputs:
   repo:
     description: GHCR 命名空间，统计存储时使用
     default: ${{ github.repository }}
+  prepare-step:
+    description: 初始化任务中调用 capture --prepare-private 的步骤名称
+    default: ''
   capture-step:
     description: 构建任务中调用 capture 的步骤名称
     default: ''
@@ -49,6 +52,7 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.github-token }}
         NIXCACHE_UPLOADS_DIR: ${{ runner.temp }}/upload-metrics
+        PREPARE_STEP: ${{ inputs.prepare-step }}
         CAPTURE_STEP: ${{ inputs.capture-step }}
         PUBLISH_STEP: ${{ inputs.publish-step }}
         GC_STEP: ${{ inputs.gc-step }}

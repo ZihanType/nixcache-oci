@@ -54,3 +54,13 @@ test('重跑复用任务只计入首次真实执行，重新上传分别统计',
   const sources = expectedUploadSources(jobs,{captureStep:'捕获',buildPrefix:'构建'});
   assert.deepEqual(sources.map(x=>x.key),['nixcache-upload-build-aarch64-darwin-attempt-1','nixcache-upload-build-aarch64-darwin-attempt-3']);
 });
+
+test('首次建包失败和成功重试都应计入，跳过的任务不产生计量', () => {
+  const jobs = ['failure', 'success', 'skipped'].map((conclusion, i) => ({
+    name: 'prepare-cache', run_attempt: i + 1, steps: [{ name: '初始化', conclusion }],
+  }));
+  const sources = expectedUploadSources(jobs, { prepareStep: '初始化' });
+  assert.deepEqual(sources.map(source => source.key), [
+    'nixcache-upload-prepare-attempt-1', 'nixcache-upload-prepare-attempt-2',
+  ]);
+});

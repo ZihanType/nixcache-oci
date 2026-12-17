@@ -4,7 +4,7 @@ set -euo pipefail
 : "${GITHUB_REPOSITORY:?}" "${GITHUB_RUN_ID:?}" "${NIXCACHE_UPLOADS_DIR:?}"
 mkdir -p "$NIXCACHE_UPLOADS_DIR"
 gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
-  | jq -r '[.[].artifacts[] | select(.name | test("^nixcache-upload-(build-[a-z0-9_-]+|publish|gc)-attempt-[0-9]+$")) | .name] | unique | .[]' \
+  | jq -r '[.[].artifacts[] | select(.name | test("^nixcache-upload-(build-[a-z0-9_-]+|prepare|publish|gc)-attempt-[0-9]+$")) | .name] | unique | .[]' \
   > "$NIXCACHE_UPLOADS_DIR/artifacts.txt"
 while IFS= read -r name; do
   if ! gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
