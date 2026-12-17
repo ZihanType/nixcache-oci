@@ -52,7 +52,7 @@ jobs:
       - uses: cachix/install-nix-action@v32
       - name: 运行 ShellCheck
         run: |
-          checker=$(nix-build --no-out-link --expr 'let pkgs = import (import ./npins).nixpkgs {}; in pkgs.shellcheck')
+          checker=$(nix-build nix/nixpkgs.nix -A shellcheck --no-out-link)
           "$checker/bin/shellcheck" test/*.sh actions/*.sh actions/*/*.sh
 
       - run: node --test test/proxy-session.test.mjs test/report.test.mjs test/ghcr-config.test.mjs
@@ -229,8 +229,11 @@ jobs:
             experimental-features = nix-command flakes
             trusted-users = root runner
 
+      - name: 检查 Flake 和传统 Nix 入口
+        run: bash test/test-nix-lock.sh
+
       - name: Run NixOS Module evalConfig Static Check
-        run: nix-build default.nix -A tests.static --no-out-link
+        run: nix-build --option experimental-features '' default.nix -A tests.static --no-out-link
 
   nixos-vm-tests:
     name: 2. NixOS VM Driver & Service Tests

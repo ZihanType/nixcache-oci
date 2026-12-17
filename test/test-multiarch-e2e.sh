@@ -108,8 +108,7 @@ echo ">>> [Phase 1] Running Worker 2 (Non-Flake mode / custom package target)...
 CUSTOM_PKG_FILE="$(mktemp --suffix=.nix)"
 cat << EOF > "$CUSTOM_PKG_FILE"
 let
-  sources = import $PROJECT_DIR/npins;
-  pkgs = import sources.nixpkgs {};
+  pkgs = import (builtins.toPath "$PROJECT_DIR/nix/nixpkgs.nix");
 in
 pkgs.writeShellScriptBin "nixcache-custom-multiarch" ''
   echo "Hello from multiarch worker 2!"

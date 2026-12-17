@@ -1,4 +1,4 @@
-{ pkgs ? import (import ../../npins).nixpkgs { } }:
+{ pkgs ? import ../nixpkgs.nix }:
 pkgs.testers.nixosTest {
   name = "nixcache-proxy-service-vmtest";
 

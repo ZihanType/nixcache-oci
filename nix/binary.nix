@@ -1,4 +1,4 @@
-{ pkgs ? import <nixpkgs> {}, pname ? "nixcache-proxy" }:
+{ pkgs ? import ./nixpkgs.nix, pname ? "nixcache-proxy" }:
 
 let
   binaries = builtins.fromJSON (builtins.readFile ./binaries.json);

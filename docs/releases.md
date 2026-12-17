@@ -75,7 +75,7 @@ KV 读取和写入默认关闭，可分别用 `NIXCACHE_KV_READ=true`、`NIXCACH
 
 ## 依赖更新
 
-Dependabot 检查 Cargo 和 GitHub Actions 更新；Nix 锁文件更新工作流生成可下载审阅的差异。Wasm 测试运行器版本从 Cargo.lock 读取，避免绑定生成器和测试 CLI 版本不一致。Worker SDK 升级时同时核对 worker-build、Wrangler 及真实本地运行时验证。
+Dependabot 检查 Cargo 和 GitHub Actions 更新。维护者按[更新 Nix 依赖](../README.md#更新-nix-依赖)手动更新并审阅根项目和独立示例的 `flake.lock`。Wasm 测试运行器版本从 Cargo.lock 读取，避免绑定生成器和测试 CLI 版本不一致。Worker SDK 升级时同时核对 worker-build、Wrangler 及真实本地运行时验证。
 
 ## NAR 清单的大小校验
 

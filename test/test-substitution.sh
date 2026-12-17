@@ -111,7 +111,8 @@ git config --global --add safe.directory '*' || true
 
 if ! command -v curl &>/dev/null; then
     echo ">>> Installing curl..."
-    nix-env -iA nixpkgs.curl 2>&1 | tail -3
+    curl_bin=$(nix-build /workspace/nix/nixpkgs.nix -A curl --no-out-link)
+    export PATH="$curl_bin/bin:$PATH"
 fi
 
 echo ">>> Building proxy..."

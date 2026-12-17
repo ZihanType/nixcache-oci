@@ -187,7 +187,7 @@ cd "$JOB2_DIR"
 NONCE2=$(date +%s%N)
 nix-build -E "
 let
-  pkgs = import <nixpkgs> {};
+  pkgs = import (builtins.toPath \"$PROJECT_DIR/nix/nixpkgs.nix\");
 in
 pkgs.stdenv.mkDerivation {
   name = \"demo-rust-app-${NONCE2}\";

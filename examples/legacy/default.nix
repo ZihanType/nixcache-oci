@@ -1,4 +1,4 @@
-{ pkgs ? import (import ./npins).nixpkgs { } }:
+{ pkgs ? import ../../nix/nixpkgs.nix }:
 
 {
   nixcache-test = pkgs.writeShellScriptBin "nixcache-test" ''

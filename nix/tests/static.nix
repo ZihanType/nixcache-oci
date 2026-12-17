@@ -1,9 +1,10 @@
-{ pkgs ? import (import ../../npins).nixpkgs { } }:
+{ pkgs ? import ../nixpkgs.nix }:
 let
   lib = pkgs.lib;
   evalModule = config:
     import (pkgs.path + "/nixos/lib/eval-config.nix") {
       inherit pkgs;
+      system = pkgs.stdenv.hostPlatform.system;
       modules = [
         ../module.nix
         config

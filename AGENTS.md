@@ -33,37 +33,18 @@
     - **cfg属性分组与换行隔离**: 所有 `#[cfg(...)]` 内的条件相同的use语句必须放在一起，并且与其他不同条件或不带 `cfg` 的use语句显式使用空行分隔。
     - **禁止在use嵌套导入内使用cfg**: 禁止在 `use {...}` 的 `{...}` 内部使用 `#[cfg(...)]`。
 
-### 核心规则
-- **优先使用 npins**：除非有极特殊理由，否则所有外部 Git 仓库、Nix Channels、PyPi 包或 Tarball 依赖都应通过 `npins` 管理。
-- **强制阅读文档**：在任何涉及 `npins` 的操作（添加、更新、维护、代码引入）之前，必须阅读并遵循以下文档：
-    - [npins CLI 详细文档](docs/npins/cli.md)：了解如何使用命令行工具管理依赖。
-    - [npins 产物使用指南](docs/npins/usage.md)：了解如何在 Nix 代码中正确引用和覆盖依赖。
-    - [项目测试指南](docs/npins/testing.md)：了解如何编写和运行静态检查及 VM 测试。
+## Nix 依赖管理
 
-## 开发工作流
-
-### 添加新依赖
-1. 确认依赖类型（GitHub, Git, PyPi 等）。
-2. 使用 `npins add <type> ...` 命令添加。
-3. 检查 `npins/sources.json` 是否已正确更新。
-4. 在 Nix 代码中通过 `import <npins-path>` 引入。
-
-### 更新依赖
-1. 定期运行 `npins update` 保持依赖项最新。
-2. 运行 `npins verify` 确保哈希值正确。
-
-### 调试与覆盖
-- 如果需要修改依赖项代码进行调试，请利用 `NPINS_OVERRIDE_<NAME>` 环境变量切换到本地路径，切勿直接修改 `sources.json` 中的哈希值指向不稳定的版本。
-
-## 代码提交流程
-- **提交 `sources.json`**：确保 `npins/sources.json` 的更改随代码一同提交。
-- **不要提交 `default.nix` 修改**：该文件由工具自动生成，不应手动修改。
+- 在 `flake.nix` 中声明依赖，由 Nix 生成并维护 `flake.lock`。根项目和 `examples/flake` 各自锁定 `github:NixOS/nixpkgs?ref=nixos-unstable`。
+- 传统入口支持调用方传入 `pkgs`，默认通过 `nix/nixpkgs.nix` 读取根锁文件。保留未启用 Flakes 时的 `nix-build` 用法。
+- 按 [README 的更新步骤](README.md#更新-nix-依赖)手动更新和审阅两份锁文件，一起提交相关变动。临时调试可以使用 `--override-input nixpkgs path:/本地目录`。
+- 修改 Nix 入口或锁文件时，按 [Nix 构建和测试指南](docs/nix-testing.md) 检查 Flake、传统入口和示例。
 
 ## 验证方式
 
 本机可执行 Rust 的格式化、Clippy、测试和构建。Nix、VM 和其他平台的验证在 GitHub Actions 执行。
 
-允许推送临时分支和临时提交，在临时分支运行 CI。验证成功后，先把全部临时提交合并为一份完整改动，再按独立目的拆分为可单独审查、验证和回退的原子提交。每项功能与对应的测试和文档一同提交。确认最终文件树与通过验证的版本一致后，将全部正式提交推送到 main 并清理临时分支。相关测试方法见 [项目测试指南](docs/npins/testing.md)。
+允许推送临时分支和临时提交，在临时分支运行 CI。验证成功后，先把全部临时提交合并为一份完整改动，再按独立目的拆分为可单独审查、验证和回退的原子提交。每项功能与对应的测试和文档一同提交。确认最终文件树与通过验证的版本一致后，将全部正式提交推送到 main 并清理临时分支。相关测试方法见 [项目测试指南](docs/nix-testing.md)。
 
 ## 代码编辑最佳实践
 

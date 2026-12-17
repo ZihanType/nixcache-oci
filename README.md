@@ -441,21 +441,20 @@ nix.settings.substituters = [
   ./result/bin/nixcache-proxy --repo my-org/my-cache &
   ```
 
-### 开发与依赖更新
+### 更新 Nix 依赖
 
-本项目使用 `npins` 管理 Nix 依赖。如果你需要更新 `nixpkgs` 或其他依赖，请在项目根目录下运行：
+根项目的 `flake.nix` 使用 `github:NixOS/nixpkgs?ref=nixos-unstable`。根 `flake.lock` 固定具体提交和内容哈希，传统 `default.nix` 和 `examples/legacy` 默认共用这份锁，使用时无需启用 Flakes。独立的 `examples/flake` 自带锁文件，可单独复制使用。
 
-```bash
-npins update
+维护者在仓库根目录手动更新两份锁，检查差异后一起提交。
+
+```fish
+nix flake update --flake . nixpkgs
+nix flake update --flake path:./examples/flake nixpkgs
+git diff -- flake.lock examples/flake/flake.lock
+bash test/test-nix-lock.sh
 ```
 
-该命令会自动更新 `npins/sources.json` 锁定文件。请在更新后提交该文件的修改。
-
-更多关于依赖管理、代码引用覆盖与测试规范的深度文档请查阅：
-
-- [npins CLI 命令行操作指南](docs/npins/cli.md)：添加、更新、锁定与通道切换规范。
-- [npins 产物使用与覆盖指南](docs/npins/usage.md)：在 Nix 代码中正确引用外部源及调试覆盖方法。
-- [项目测试与质量规范指南](docs/npins/testing.md)：静态检查、VM 虚拟机测试编写与验证规范。
+详见 [Nix 构建和测试指南](docs/nix-testing.md)。
 
 ## 配置参数说明
 
@@ -1094,7 +1093,7 @@ nix-build default.nix -A tests.vmtest --no-out-link
 #### 工作流与 Shell 脚本检查
 
 ```fish
-nix-shell -p shellcheck actionlint --run "shellcheck test/*.sh actions/*.sh actions/*/*.sh && actionlint"
+nix-shell -E 'with import ./nix/nixpkgs.nix; mkShell { packages = [ shellcheck actionlint ]; }' --run "shellcheck test/*.sh actions/*.sh actions/*/*.sh && actionlint"
 node --test test/*.test.mjs
 ```
 

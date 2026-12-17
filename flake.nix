@@ -1,26 +1,22 @@
 {
   description = "nixcache-oci: Self-hosted Nix binary cache via GHCR (OCI registry)";
 
-  outputs = { self }:
-    let
-      sources = import ./npins;
-      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
-      
-      lib = import "${sources.nixpkgs}/lib";
-      
-      forAllSystems = f: lib.genAttrs systems (system: f system);
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs?ref=nixos-unstable";
+  };
 
-      defaultForSystem = system:
-        let
-          pkgs = import sources.nixpkgs { inherit system; };
-        in
-        import ./default.nix { inherit pkgs; };
+  outputs = { nixpkgs, ... }:
+    let
+      linuxSystems = [ "x86_64-linux" "aarch64-linux" ];
+      forAllSystems = nixpkgs.lib.genAttrs (linuxSystems ++ [ "aarch64-darwin" ]);
+      defaultForSystem = system: import ./default.nix { pkgs = nixpkgs.legacyPackages.${system}; };
     in {
       packages = forAllSystems (system: (defaultForSystem system).packages);
 
       apps = forAllSystems (system: (defaultForSystem system).apps);
 
-      checks = forAllSystems (system: (defaultForSystem system).tests);
+      # NixOS 模块和虚拟机测试依赖 Linux 的 systemd。
+      checks = nixpkgs.lib.genAttrs linuxSystems (system: (defaultForSystem system).tests);
 
       nixosModules = (import ./default.nix { }).nixosModules;
     };
