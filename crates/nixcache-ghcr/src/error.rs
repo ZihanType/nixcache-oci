@@ -175,6 +175,13 @@ pub enum OciError {
     #[error("Manifest fetch failed with HTTP {0}")]
     ManifestFetchFailed(StatusCode),
 
+    #[error("无法确认全局索引 {tag} 的提交，预期摘要 {expected}，实际读取 {actual}")]
+    IndexNotVisible {
+        tag: String,
+        expected: String,
+        actual: String,
+    },
+
     #[error("Upload stream ended without a complete digest")]
     UploadDigestUnavailable,
 

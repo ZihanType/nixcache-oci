@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use nixcache_core::{CacheIndexRoot, ShardDataPayload, ShardDescriptor};
 use serde_json::from_str;
 
@@ -145,11 +147,34 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
             .get_or_insert_default()
             .insert(UPLOAD_LEDGER_ANNOTATION.into(), ledger.into());
         manifest.validate_for(self.client.limits(), tag)?;
-        self.client
-            .manifests()
-            .put(tag, &manifest.to_json_string()?)
-            .await?;
-        Ok(())
+        let body = manifest.to_json_string()?;
+        let expected = ContentDigest::from_bytes(body.as_bytes());
+        let manifests = self.client.manifests();
+        manifests.put(tag, &body).await?;
+
+        // GC 在移除引用和确认物理删除后会连续提交。同一标签可能短暂返回前一版。
+        // 沿用首次建包的可见性等待时间，只重读可变标签，绝不重放写入。
+        let mut actual = None;
+        for delay in [0, 1, 2, 4] {
+            if delay != 0 {
+                self.client
+                    .transport()
+                    .sleep(Duration::from_secs(delay))
+                    .await;
+            }
+            actual = manifests
+                .get_with_digest(tag)
+                .await?
+                .map(|(_, digest)| digest);
+            if actual.as_deref() == Some(expected.as_str()) {
+                return Ok(());
+            }
+        }
+        Err(OciError::IndexNotVisible {
+            tag: tag.into(),
+            expected: expected.as_str().to_owned(),
+            actual: actual.unwrap_or_else(|| "404".into()),
+        })
     }
 
     fn initial_marker() -> OciImageManifest {

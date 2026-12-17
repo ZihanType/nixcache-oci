@@ -99,6 +99,43 @@ async fn committed_pointer_ignores_a_newer_uncommitted_ledger_tag() {
 }
 
 #[tokio::test]
+async fn index_commit_waits_for_the_new_ledger_without_rewriting_the_tag() {
+    let transport = MockRouterTransport::default();
+    let oci = client(transport.clone());
+    let root = CacheIndexRoot::new("test/cache", "ghcr.io");
+    let tag = "cache-index";
+    let previous = format!("sha256:{}", "a".repeat(64));
+    let current = format!("sha256:{}", "b".repeat(64));
+    oci.indexes().commit(tag, &root, &previous).await.unwrap();
+    let old = oci.manifests().get(tag).await.unwrap().unwrap();
+    let stale = MockResponse {
+        status: StatusCode::OK,
+        headers: HeaderMap::new(),
+        body: Bytes::from(old),
+    };
+
+    // 分批回收只改变账本指针。首次 GET 仍返回删除前的有效索引。
+    transport.get_responses.push(stale.clone());
+    oci.indexes().commit(tag, &root, &current).await.unwrap();
+    assert_eq!(transport.sleep_durations.len(), 1);
+    let mut commits = 0;
+    while let Some((method, url)) = transport.request_urls.pop() {
+        if method == "PUT" && url.ends_with("/manifests/cache-index") {
+            commits += 1;
+        }
+    }
+    assert_eq!(commits, 2);
+
+    // 一直读到旧版本时必须报错，不能让回收流程继续删除归档。
+    transport.add_route("GET", "/manifests/cache-index", stale);
+    assert!(matches!(
+        oci.indexes().commit(tag, &root, &current).await,
+        Err(OciError::IndexNotVisible { .. })
+    ));
+    assert_eq!(transport.sleep_durations.len(), 4);
+}
+
+#[tokio::test]
 async fn nar_anchor_is_reused_and_live_payload_is_never_deleted() {
     let transport = MockRouterTransport::default();
     let oci = client(transport.clone());
