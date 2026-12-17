@@ -34,6 +34,8 @@ jobs:
       - name: 编译核心
         working-directory: crates/nixcache-worker
         run: worker-build --release
+      - name: 验证真实 Wasm 与模拟 GHCR 的读取行为
+        run: node test/worker-runtime.mjs
       - name: 验证真实本地运行时
         run: |
           printf '{"name":"nixcache-core-smoke","main":"./test/worker-smoke.mjs","compatibility_date":"2026-12-01"}\n' > worker-smoke.json

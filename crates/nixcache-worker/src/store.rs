@@ -1,20 +1,24 @@
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
+use futures_util::future::join_all;
 use nixcache_core::{
-    CacheIndexRoot, NarDigest, ShardDataPayload, ShardDescriptor, StoreHash, build_nar_lookup_map,
-    calculate_shard_id, diff_shard_descriptors, extract_nar_basename, extract_store_hash,
+    IndexEntry, NarDigest, ShardDescriptor, StoreHash, build_nar_lookup_map, calculate_shard_id,
+    diff_shard_descriptors, extract_nar_basename,
 };
-use nixcache_ghcr::{GHCR_HOST, OciClient};
+use nixcache_ghcr::{ContentDigest, GHCR_HOST, OciClient};
 use serde::{Deserialize, Serialize};
-use worker::{Env, js_sys::Date};
+use worker::js_sys::Date;
 
 use crate::{
     error::WorkerStoreError,
-    state::{CachedBaselineEntry, CachedShardEntry, L1_MEM_TTL_MS, WorkerState},
+    state::{CachedBaselineEntry, CachedShardEntry, WorkerState},
     transport::WorkerFetchTransport,
 };
 
 pub type WorkerOciClient = OciClient<WorkerFetchTransport>;
+
+// 递归查询常在数秒内集中到达。沿用模板的 30 秒窗口复用元数据，同时限制旧索引的存活时间。
+pub(crate) const DEFAULT_INDEX_TTL_SECS: u64 = 30;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct RefreshResult {
@@ -44,7 +48,7 @@ impl Default for WorkerProxyConfig {
             repo: String::new(),
             baseline_tag: "cache-index".to_string(),
             upstream_caches: vec!["https://cache.nixos.org".to_string()],
-            baseline_ttl_secs: 30,
+            baseline_ttl_secs: DEFAULT_INDEX_TTL_SECS,
         }
     }
 }
@@ -70,6 +74,7 @@ pub struct CacheStore {
     oci_client: WorkerOciClient,
     config: WorkerProxyConfig,
     baseline_ttl_ms: f64,
+    state: Arc<WorkerState>,
 }
 
 impl CacheStore {
@@ -77,6 +82,11 @@ impl CacheStore {
         let baseline_ttl_ms = config.baseline_ttl_secs as f64 * 1000.0;
         Self {
             oci_client,
+            state: WorkerState::for_target(
+                &config.repo,
+                &config.baseline_tag,
+                config.baseline_ttl_secs,
+            ),
             config,
             baseline_ttl_ms,
         }
@@ -92,269 +102,195 @@ impl CacheStore {
 
     /// 设置全局远端 GHCR 连通状态
     pub fn set_remote_status(&self, connected: bool, error: Option<String>) {
-        WorkerState::global().set_remote_status(connected, error);
+        self.state.set_remote_status(connected, error);
     }
 
-    /// 级联查询 Store Hash 对应的 narinfo (Tier 1 Session -> Tier 2 Branch -> Tier 3 Baseline -> Read-Through SWR 自愈)
-    pub async fn lookup_narinfo(
+    /// narinfo 与归档按同一 Store 哈希查找。跨实例下载时，旧索引中的缺失也要复查。
+    async fn lookup_entry(
         &self,
-        env: &Env,
-        store_hash: &str,
-    ) -> Result<Option<NarInfoLookupResult>, WorkerStoreError> {
-        let parsed_hash = match StoreHash::parse(store_hash) {
-            Ok(h) => h,
-            Err(_) => return Ok(None),
-        };
-
-        // 1. Production Baseline (SMRI 1024 阶确定性分片)
-        let (baseline, manifest_digest) = self.get_baseline_data(env).await?;
-        let shard_id = calculate_shard_id(&parsed_hash);
-
-        if let Some(shard_desc) = baseline.find_shard_by_id(shard_id)
-            && !shard_desc.is_empty()
-            && !shard_desc.blob_digest.is_empty()
-        {
-            let (shard_payload, _) = self.get_shard_data(env, shard_desc).await?;
-            if let Some(entry) = shard_payload.entries.get(&parsed_hash) {
-                return Ok(Some(NarInfoLookupResult {
-                    narinfo_content: entry.to_narinfo_string(),
-                    shard_id: Some(shard_id),
-                    manifest_digest: Some(manifest_digest),
-                    self_healed: false,
-                }));
+        hash: &StoreHash,
+    ) -> Result<Option<(IndexEntry, String, bool)>, WorkerStoreError> {
+        let mut baseline = self.get_baseline_data().await?;
+        for refreshed in [false, true] {
+            let shard = baseline
+                .root
+                .find_shard(hash)
+                .ok_or_else(|| WorkerStoreError::Core("missing shard descriptor".into()))?;
+            if !shard.is_empty()
+                && let Some(entry) = self.get_shard_data(shard).await?.payload.entries.get(hash)
+            {
+                return Ok(Some((
+                    entry.clone(),
+                    baseline.manifest_digest.clone(),
+                    refreshed,
+                )));
             }
-        }
-
-        // 2. Cache Miss: Read-Through SWR 防抖自愈穿透探查
-        if WorkerState::global().should_revalidate() {
-            let remote_head = self
+            if refreshed || !baseline.should_revalidate() {
+                break;
+            }
+            let remote = self
                 .oci_client
                 .manifests()
                 .head(&self.config.baseline_tag)
                 .await?
-                .filter(|digest| !digest.is_empty())
                 .ok_or_else(|| WorkerStoreError::Core("cache-index unavailable".into()))?;
-
-            if remote_head != manifest_digest {
-                // 探测到远端存在更新的基线清单摘要，执行轻量自愈刷新
-                let (refreshed_baseline, new_manifest_digest) =
-                    self.refresh_baseline_from_ghcr(env).await?;
-                if let Some(new_shard_desc) = refreshed_baseline.find_shard_by_id(shard_id)
-                    && !new_shard_desc.is_empty()
-                    && !new_shard_desc.blob_digest.is_empty()
-                {
-                    let (refreshed_shard, _) = self.get_shard_data(env, new_shard_desc).await?;
-                    if let Some(entry) = refreshed_shard.entries.get(&parsed_hash) {
-                        return Ok(Some(NarInfoLookupResult {
-                            narinfo_content: entry.to_narinfo_string(),
-                            shard_id: Some(shard_id),
-                            manifest_digest: Some(new_manifest_digest),
-                            self_healed: true,
-                        }));
-                    }
-                }
+            ContentDigest::parse(&remote)?;
+            if remote == baseline.manifest_digest {
+                baseline.mark_revalidated();
+                break;
             }
+            baseline = self.refresh_baseline_from_ghcr().await?;
         }
-
         Ok(None)
     }
 
-    /// 级联反向解析 NAR 文件名对应的 Blob Digest (全链路 O(1) 查找)
+    pub async fn lookup_narinfo(
+        &self,
+        hash: &StoreHash,
+    ) -> Result<Option<NarInfoLookupResult>, WorkerStoreError> {
+        Ok(self
+            .lookup_entry(hash)
+            .await?
+            .map(|(entry, digest, self_healed)| NarInfoLookupResult {
+                narinfo_content: entry.to_narinfo_string(),
+                shard_id: Some(calculate_shard_id(hash)),
+                manifest_digest: Some(digest),
+                self_healed,
+            }))
+    }
+
     pub async fn lookup_nar_digest(
         &self,
-        env: &Env,
         nar_basename: &str,
     ) -> Result<Option<NarDigest>, WorkerStoreError> {
         let normalized = extract_nar_basename(nar_basename);
-
-        // Production Baseline (StoreHash Shard Routing)
-        let (baseline, _) = self.get_baseline_data(env).await?;
-
-        if let Some(store_hash) = extract_store_hash(nar_basename)
-            && let Ok(parsed_hash) = StoreHash::parse(store_hash.as_str())
-        {
-            let shard_id = calculate_shard_id(&parsed_hash);
-            if let Some(shard_desc) = baseline.find_shard_by_id(shard_id)
-                && !shard_desc.is_empty()
-                && !shard_desc.blob_digest.is_empty()
-            {
-                let (_, nar_lookup) = self.get_shard_data(env, shard_desc).await?;
-                if let Some(digest) = nar_lookup.get(normalized) {
-                    return Ok(Some(digest.clone()));
-                }
-            }
+        if let Some(hash) = normalized.get(..32).and_then(|s| StoreHash::parse(s).ok()) {
+            return Ok(self
+                .lookup_entry(&hash)
+                .await?
+                .filter(|(entry, _, _)| entry.nar_basename() == normalized)
+                .map(|(entry, _, _)| entry.nar_digest));
         }
 
-        // 遍历已加载且属于当前 Baseline 的内存分片缓存 (防止过期分片污染)
-        let mut found_digest = None;
-        WorkerState::global()
-            .mem_shard_cache
-            .iter_sync(|shard_id, entry| {
-                if let Some(shard_desc) = baseline.find_shard_by_id(*shard_id)
-                    && shard_desc.blob_digest == entry.blob_digest
-                    && let Some(digest) = entry.nar_lookup.get(normalized)
-                {
-                    found_digest = Some(digest.clone());
-                    return false;
-                }
-                true
-            });
-
-        if let Some(digest) = found_digest {
-            return Ok(Some(digest));
-        }
-
-        Ok(None)
-    }
-
-    /// 获取有效的签名公钥
-    pub async fn get_public_key(&self, env: &Env) -> Result<Option<String>, WorkerStoreError> {
-        let (baseline, _) = self.get_baseline_data(env).await?;
-        if !baseline.public_key.is_empty() {
-            Ok(Some(baseline.public_key))
-        } else {
-            Ok(None)
-        }
-    }
-
-    pub async fn get_shard_data(
-        &self,
-        _env: &Env,
-        shard_desc: &ShardDescriptor,
-    ) -> Result<(ShardDataPayload, HashMap<String, NarDigest>), WorkerStoreError> {
-        let shard_id = shard_desc.shard_id;
-        let blob_digest = shard_desc.blob_digest.as_str();
-        if blob_digest.is_empty() {
-            return Err(WorkerStoreError::Core(
-                "Empty blob digest for shard".to_string(),
-            ));
-        }
-
+        // 非标准归档名只能在当前索引中仍然有效的分片里反查。
+        let baseline = self.get_baseline_data().await?;
         let now = Date::now();
+        let mut found_digest = None;
+        self.state.mem_shard_cache.iter_sync(|shard_id, entry| {
+            if now < entry.expires_at
+                && let Some(shard) = baseline.root.find_shard_by_id(*shard_id)
+                && shard.blob_digest == entry.blob_digest
+                && let Some(digest) = entry.nar_lookup.get(normalized)
+            {
+                found_digest = Some(digest.clone());
+                return false;
+            }
+            true
+        });
+        Ok(found_digest)
+    }
 
-        // 1. L1 Memory Cache
-        if let Some(cached) = WorkerState::global()
+    pub async fn get_public_key(&self) -> Result<Option<String>, WorkerStoreError> {
+        let baseline = self.get_baseline_data().await?;
+        Ok((!baseline.root.public_key.is_empty()).then(|| baseline.root.public_key.clone()))
+    }
+
+    async fn get_shard_data(
+        &self,
+        shard_desc: &ShardDescriptor,
+    ) -> Result<Arc<CachedShardEntry>, WorkerStoreError> {
+        let shard_id = shard_desc.shard_id;
+        let now = Date::now();
+        if let Some(cached) = self
+            .state
             .mem_shard_cache
             .read_sync(&shard_id, |_, v| v.clone())
-            && cached.blob_digest == blob_digest
+            && cached.blob_digest == shard_desc.blob_digest
             && now < cached.expires_at
         {
-            return Ok((cached.payload.clone(), cached.nar_lookup.clone()));
+            return Ok(cached);
         }
 
-        // 3. L3 OCI GHCR
-        match self.oci_client.indexes().get_shard_data(shard_desc).await {
-            Ok(payload) => {
-                self.set_remote_status(true, None);
-                let nar_lookup = build_nar_lookup_map(&payload.entries);
-
-                let _ = WorkerState::global().mem_shard_cache.upsert_sync(
-                    shard_id,
-                    Arc::new(CachedShardEntry {
-                        payload: payload.clone(),
-                        nar_lookup: nar_lookup.clone(),
-                        blob_digest: blob_digest.to_string(),
-                        expires_at: now + L1_MEM_TTL_MS,
-                    }),
-                );
-
-                Ok((payload, nar_lookup))
-            }
-            Err(e) => {
-                self.set_remote_status(false, Some(format!("GHCR shard {}: {}", blob_digest, e)));
-                Err(e.into())
-            }
-        }
+        let payload = self
+            .oci_client
+            .indexes()
+            .get_shard_data(shard_desc)
+            .await
+            .map_err(|_| self.unavailable("GHCR shard unavailable"))?;
+        self.set_remote_status(true, None);
+        let entry = Arc::new(CachedShardEntry {
+            nar_lookup: build_nar_lookup_map(&payload.entries),
+            payload,
+            blob_digest: shard_desc.blob_digest.clone(),
+            expires_at: now + self.baseline_ttl_ms,
+        });
+        let _ = self
+            .state
+            .mem_shard_cache
+            .upsert_sync(shard_id, entry.clone());
+        Ok(entry)
     }
 
-    pub async fn get_baseline_data(
-        &self,
-        env: &Env,
-    ) -> Result<(CacheIndexRoot, String), WorkerStoreError> {
-        let now = Date::now();
+    // 传输错误可能包含临时签名地址。状态和刷新结果只能保存固定的阶段说明。
+    fn unavailable(&self, message: &'static str) -> WorkerStoreError {
+        self.set_remote_status(false, Some(message.into()));
+        WorkerStoreError::Oci(message.into())
+    }
 
-        // 1. L1 Memory Cache
-        if let Some(cached) = WorkerState::global().mem_baseline_cache.load_full()
-            && now < cached.expires_at
+    async fn get_baseline_data(&self) -> Result<Arc<CachedBaselineEntry>, WorkerStoreError> {
+        if let Some(cached) = self.state.mem_baseline_cache.load_full()
+            && Date::now() < cached.expires_at
         {
-            return Ok((cached.root.clone(), cached.manifest_digest.clone()));
+            return Ok(cached);
         }
-
-        self.refresh_baseline_from_ghcr(env).await
+        self.refresh_baseline_from_ghcr().await
     }
+
     async fn refresh_baseline_from_ghcr(
         &self,
-        _env: &Env,
-    ) -> Result<(CacheIndexRoot, String), WorkerStoreError> {
+    ) -> Result<Arc<CachedBaselineEntry>, WorkerStoreError> {
         let now = Date::now();
-        let old_cached = WorkerState::global().mem_baseline_cache.load_full();
-
-        let fetch_root = self
+        let (root, manifest_digest) = self
             .oci_client
             .indexes()
             .get_sharded_root(&self.config.baseline_tag)
-            .await;
-
-        let (root_data, manifest_digest) = match fetch_root {
-            Ok(Some((data, digest))) => {
-                self.set_remote_status(true, None);
-                (data, digest)
-            }
-            Ok(None) => {
-                self.set_remote_status(false, Some("cache-index unavailable".into()));
-                return Err(WorkerStoreError::Core("cache-index unavailable".into()));
-            }
-            Err(e) => {
-                self.set_remote_status(false, Some(format!("GHCR baseline root: {}", e)));
-                return Err(e.into());
-            }
-        };
-
-        // 比对新旧基线 Merkle Root 与 Shards 描述符，淘汰已失效分片
-        if let Some(old_b) = old_cached
-            && old_b.root.merkle_root != root_data.merkle_root
+            .await
+            .map_err(|_| self.unavailable("GHCR index unavailable"))?
+            .ok_or_else(|| self.unavailable("cache-index unavailable"))?;
+        if let Some(previous) = self.state.mem_baseline_cache.load_full()
+            && previous.root.merkle_root != root.merkle_root
         {
-            let invalidated_shards = diff_shard_descriptors(&old_b.root.shards, &root_data.shards)?;
-            for shard_id in invalidated_shards {
-                WorkerState::global().mem_shard_cache.remove_sync(&shard_id);
+            for id in diff_shard_descriptors(&previous.root.shards, &root.shards)? {
+                self.state.mem_shard_cache.remove_sync(&id);
             }
         }
 
-        WorkerState::global()
-            .mem_baseline_cache
-            .store(Some(Arc::new(CachedBaselineEntry {
-                root: root_data.clone(),
-                manifest_digest: manifest_digest.clone(),
-                expires_at: now + self.baseline_ttl_ms,
-            })));
-
-        Ok((root_data, manifest_digest))
+        let baseline = Arc::new(CachedBaselineEntry {
+            root,
+            manifest_digest,
+            expires_at: now + self.baseline_ttl_ms,
+            last_revalidate_ms: Default::default(),
+        });
+        self.set_remote_status(true, None);
+        self.state.mem_baseline_cache.store(Some(baseline.clone()));
+        Ok(baseline)
     }
 
     /// 强制刷新所有层级的索引并主动预热变更分片
-    pub async fn force_refresh(&self, env: &Env) -> Result<RefreshResult, WorkerStoreError> {
+    pub async fn force_refresh(&self) -> Result<RefreshResult, WorkerStoreError> {
         let mut errors = Vec::new();
 
         // 1. 获取旧的分片列表以供后续 diff 对比
-        let old_shards = if let Some(cached) = WorkerState::global().mem_baseline_cache.load_full()
-        {
+        let old_shards = if let Some(cached) = self.state.mem_baseline_cache.load_full() {
             cached.root.shards.clone()
         } else {
             Vec::new()
         };
 
-        WorkerState::global().clear_l1_caches();
+        self.state.clear_l1_caches();
 
-        let (baseline, _) = match self.refresh_baseline_from_ghcr(env).await {
-            Ok(b) => b,
-            Err(e) => {
-                errors.push(format!("Baseline: {}", e));
-                (
-                    CacheIndexRoot::new(&self.config.repo, GHCR_HOST),
-                    String::new(),
-                )
-            }
-        };
+        let current = self.refresh_baseline_from_ghcr().await?;
+        let baseline = &current.root;
 
         // 2. 比对变动分片并主动预热 (Active Shard Warm-Up)
         let changed_shard_ids = if old_shards.is_empty() {
@@ -369,11 +305,11 @@ impl CacheStore {
                 && !shard_desc.blob_digest.is_empty()
             {
                 let descriptor = shard_desc.clone();
-                warm_up_futures.push(async move { self.get_shard_data(env, &descriptor).await });
+                warm_up_futures.push(async move { self.get_shard_data(&descriptor).await });
             }
         }
 
-        let warm_up_results = futures_util::future::join_all(warm_up_futures).await;
+        let warm_up_results = join_all(warm_up_futures).await;
         let mut warmed_shards = 0;
         for res in warm_up_results {
             match res {
@@ -382,10 +318,9 @@ impl CacheStore {
             }
         }
 
-        let status = self.get_status(env).await;
-        if errors.is_empty() || status.total_unique_entries > 0 || baseline.total_entries() > 0 {
+        if errors.is_empty() {
             Ok(RefreshResult {
-                total_entries: status.total_unique_entries,
+                total_entries: baseline.total_entries(),
                 warmed_shards,
             })
         } else {
@@ -394,14 +329,18 @@ impl CacheStore {
     }
 
     /// 获取完整的状态元信息与各层级统计 (实时 RCU 远端连通度)
-    pub async fn get_status(&self, env: &Env) -> RemoteStatus {
-        let baseline_res = self.get_baseline_data(env).await;
+    pub async fn get_status(&self) -> RemoteStatus {
+        let baseline_res = self.get_baseline_data().await;
         let (baseline_count, manifest_digest, generated) = match baseline_res {
-            Ok((ref b, ref digest)) => (b.total_entries(), digest.clone(), b.generated.clone()),
+            Ok(b) => (
+                b.root.total_entries(),
+                b.manifest_digest.clone(),
+                b.root.generated.clone(),
+            ),
             Err(_) => (0, String::new(), String::new()),
         };
 
-        let remote_state = WorkerState::global().remote_status.load();
+        let remote_state = self.state.remote_status.load();
         let remote_connected = remote_state.connected;
         let remote_error = remote_state.last_error.clone();
 

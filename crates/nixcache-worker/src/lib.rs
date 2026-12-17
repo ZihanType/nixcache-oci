@@ -5,13 +5,15 @@ mod transport;
 
 pub use error::WorkerStoreError;
 mod nar;
+use http::HeaderMap;
 use nar::download;
+use nixcache_core::StoreHash;
 use nixcache_ghcr::{GHCR_HOST, OciReadLimits, RegistryCredentials, canonical_repository};
-use worker::{Env, Fetch, Headers, Request, Response, Result, Router, event};
+use worker::{Env, Headers, Method, Request, Response, Result, Router, event};
 
 use crate::{
-    store::{CacheStore, WorkerOciClient, WorkerProxyConfig},
-    transport::WorkerFetchTransport,
+    store::{CacheStore, DEFAULT_INDEX_TTL_SECS, WorkerOciClient, WorkerProxyConfig},
+    transport::{WorkerFetchTransport, cancel_body, fetch_with_retry},
 };
 
 pub fn parse_upstream_list(upstream_str: &str) -> Vec<String> {
@@ -56,8 +58,9 @@ pub fn get_worker_config(env: &Env) -> Result<WorkerProxyConfig> {
     let baseline_ttl_secs = env
         .var("NIXCACHE_INDEX_TTL")
         .or_else(|_| env.var("NIXCACHE_BASELINE_TTL"))
-        .map(|v| v.to_string().parse::<u64>().unwrap_or(30))
-        .unwrap_or(30);
+        .ok()
+        .and_then(|v| v.to_string().parse().ok())
+        .unwrap_or(DEFAULT_INDEX_TTL_SECS);
 
     Ok(WorkerProxyConfig {
         repo,
@@ -116,7 +119,7 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
         })
         .get_async("/public-key", |_req, ctx| async move {
             let store = &ctx.data;
-            match store.get_public_key(&ctx.env).await {
+            match store.get_public_key().await {
                 Ok(Some(public_key)) => {
                     let headers = Headers::new();
                     headers.set("Content-Type", "text/x-nix-public-key")?;
@@ -128,14 +131,14 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
         })
         .get_async("/_status", |_req, ctx| async move {
             let store = &ctx.data;
-            let status_data = store.get_status(&ctx.env).await;
+            let status_data = store.get_status().await;
             Response::from_json(&status_data)
         })
         .post_async("/_refresh", |_req, ctx| async move {
             let store = &ctx.data;
-            match store.force_refresh(&ctx.env).await {
+            match store.force_refresh().await {
                 Ok(refresh_res) => {
-                    let status = store.get_status(&ctx.env).await;
+                    let status = store.get_status().await;
                     let res = serde_json::json!({
                         "refreshed": true,
                         "entries": refresh_res.total_entries,
@@ -167,7 +170,11 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
 
             let store = &ctx.data;
 
-            if nar_name.contains('/') || !nar_name.contains(".nar") {
+            if !nar_name.contains(".nar")
+                || !nar_name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
+            {
                 return Response::error("NAR not found", 404);
             }
             let client = store.oci_client();
@@ -181,7 +188,7 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
                 "redirect" => true,
                 _ => return Response::error("Invalid delivery mode", 500),
             };
-            match store.lookup_nar_digest(&ctx.env, nar_name).await {
+            match store.lookup_nar_digest(nar_name).await {
                 Ok(Some(digest)) => {
                     let url = client
                         .blobs()
@@ -200,8 +207,10 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
             }
             for cache_url in &store.config().upstream_caches {
                 let url = format!("{cache_url}/nar/{nar_name}");
-                if let Ok(response) = download(&req, None, &url, false, content_type_str).await {
-                    return Ok(response);
+                match download(&req, None, &url, false, content_type_str).await {
+                    Ok(response) if response.status_code() == 404 => continue,
+                    Ok(response) => return Ok(response),
+                    Err(_) => return Response::error("Upstream unavailable", 502),
                 }
             }
             Response::error("NAR not found", 404)
@@ -212,15 +221,16 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
                 None => return Response::error("Missing parameter", 400),
             };
 
-            if !hash_ext.ends_with(".narinfo") {
+            let Some(store_hash) = hash_ext
+                .strip_suffix(".narinfo")
+                .and_then(|s| StoreHash::parse(s).ok())
+            else {
                 return Response::error("Not found", 404);
-            }
-            let store_hash = hash_ext.trim_end_matches(".narinfo");
+            };
 
             let store = &ctx.data;
 
-            // 1. 级联解析与自愈穿透 (Tier 1 -> Tier 2 -> Tier 3 -> Read-Through SWR)
-            match store.lookup_narinfo(&ctx.env, store_hash).await {
+            match store.lookup_narinfo(&store_hash).await {
                 Ok(Some(res)) => {
                     let headers = Headers::new();
                     headers.set("Content-Type", "text/x-nix-narinfo")?;
@@ -242,24 +252,22 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
                 Err(_) => return Response::error("Index unavailable", 502),
             }
 
-            // 2. Fallback to upstream
+            // 只有上游明确返回 404 才能继续，网络及权限故障不可伪装成缓存缺失。
             for cache_url in &store.config().upstream_caches {
-                let upstream_url = format!("{}/{}.narinfo", cache_url, store_hash);
-                if let Ok(mut resp) = Fetch::Url(
-                    upstream_url
-                        .parse()
-                        .map_err(|e| worker::Error::from(format!("{:?}", e)))?,
-                )
-                .send()
-                .await
-                    && resp.status_code() == 200
-                    && let Ok(body) = resp.text().await
-                {
-                    let headers = resp.headers().clone();
+                let url = format!("{cache_url}/{store_hash}.narinfo");
+                let Ok(resp) = fetch_with_retry(&url, Method::Get, &HeaderMap::new()).await else {
+                    return Response::error("Upstream unavailable", 502);
+                };
+                if resp.status_code() == 200 {
+                    let headers = Headers::new();
                     headers.set("Content-Type", "text/x-nix-narinfo")?;
                     headers.set("X-NixCache-Version", "9")?;
                     headers.set("X-NixCache-Self-Healed", "0")?;
-                    return Ok(Response::ok(body)?.with_headers(headers));
+                    return Ok(resp.with_headers(headers));
+                }
+                cancel_body(&resp).await;
+                if resp.status_code() != 404 {
+                    return Response::error("Upstream unavailable", 502);
                 }
             }
 

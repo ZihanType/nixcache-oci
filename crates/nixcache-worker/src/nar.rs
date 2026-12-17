@@ -2,16 +2,13 @@
 use crate::{
     store::WorkerOciClient,
     transport::{
-        MAX_REDIRECTS, convert_from_worker_headers, convert_to_worker_headers, is_redirect_status,
+        MAX_REDIRECTS, cancel_body, convert_from_worker_headers, fetch_with_retry,
+        is_redirect_status,
     },
 };
 use http::{HeaderMap, StatusCode};
 use nixcache_ghcr::range::{range_headers, validate_partial};
-use std::time::Duration;
-use worker::{
-    Delay, EncodeBody, Error, Fetch, Headers, Request, RequestInit, RequestRedirect, Response,
-    Result, Url,
-};
+use worker::{EncodeBody, Error, Headers, Method, Request, Response, Result, Url};
 
 fn unavailable() -> Error {
     Error::from("NAR unavailable")
@@ -29,30 +26,6 @@ fn trusted_cdn(url: &Url) -> bool {
         && url.host_str() == Some("pkg-containers.githubusercontent.com")
         && url.port().is_none()
         && url.query().is_some_and(|q| !q.is_empty())
-}
-
-async fn fetch(url: &Url, headers: &HeaderMap) -> Result<Response> {
-    // 仅在提交正文前重试两次，等待时间依次为 250ms 和 500ms。
-    let mut delays = [250, 500].into_iter();
-    loop {
-        let mut init = RequestInit::new();
-        init.with_redirect(RequestRedirect::Manual)
-            .with_headers(convert_to_worker_headers(headers).map_err(|_| unavailable())?);
-        let result = Fetch::Request(Request::new_with_init(url.as_str(), &init)?)
-            .send()
-            .await;
-        if result
-            .as_ref()
-            .is_ok_and(|r| !matches!(r.status_code(), 502..=504 | 522 | 524))
-        {
-            return result;
-        }
-        let Some(ms) = delays.next() else {
-            return result;
-        };
-        drop(result);
-        Delay::from(Duration::from_millis(ms)).await;
-    }
 }
 
 fn redirect_to(url: &Url) -> Result<Response> {
@@ -90,8 +63,13 @@ pub(crate) async fn download(
     headers.extend(ranges.clone());
     let mut hops = 0;
     loop {
-        let response = fetch(&url, &headers).await?;
+        let response = fetch_with_retry(url.as_str(), Method::Get, &headers)
+            .await
+            .map_err(|_| unavailable())?;
         let status = response.status_code();
+        if redirect || !matches!(status, 200 | 206) {
+            cancel_body(&response).await;
+        }
         if status == 401
             && !refreshed
             && let Some(oci) = registry
@@ -133,7 +111,14 @@ pub(crate) async fn download(
             continue;
         }
         if status == 416 {
-            return Response::error("Range not satisfiable", 416);
+            let headers = Headers::new();
+            if let Some(range) = response.headers().get("content-range")? {
+                headers.set("content-range", &range)?;
+            }
+            return Ok(Response::empty()?.with_status(416).with_headers(headers));
+        }
+        if client.is_none() && status == 404 {
+            return Response::error("NAR not found", 404);
         }
         if redirect || !matches!(status, 200 | 206) {
             return Err(unavailable());
@@ -141,7 +126,10 @@ pub(crate) async fn download(
         if status == 206 {
             let meta =
                 convert_from_worker_headers(response.headers()).map_err(|_| unavailable())?;
-            validate_partial(&ranges, &meta).map_err(|_| unavailable())?;
+            if validate_partial(&ranges, &meta).is_err() {
+                cancel_body(&response).await;
+                return Err(unavailable());
+            }
         }
         let output = Headers::new();
         for name in [
