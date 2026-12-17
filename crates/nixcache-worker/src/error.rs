@@ -1,16 +1,10 @@
 use nixcache_core::{CoreError, TypeError};
-use nixcache_oci::OciError;
+use nixcache_ghcr::OciError;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[derive(Error, Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub enum WorkerStoreError {
-    #[error("Cloudflare KV get operation failed on key '{key}': {message}")]
-    KvGetFailed { key: String, message: String },
-
-    #[error("Cloudflare KV put operation failed on key '{key}': {message}")]
-    KvPutFailed { key: String, message: String },
-
     #[error("Worker Fetch/Network error: {0}")]
     Fetch(String),
 
@@ -50,13 +44,8 @@ impl From<worker::Error> for WorkerStoreError {
         let msg = err.to_string();
         if msg.contains("Header") {
             Self::Header(msg)
-        } else if msg.contains("Fetch") || msg.contains("network") {
-            Self::Fetch(msg)
         } else {
-            Self::KvGetFailed {
-                key: "kv_operation".to_string(),
-                message: msg,
-            }
+            Self::Fetch(msg)
         }
     }
 }

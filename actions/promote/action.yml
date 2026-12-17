@@ -1,5 +1,5 @@
 name: 'NixCache OCI Promote Coordinator'
-description: 'Promote workflow run session and build receipts into the production baseline cache-index on GHCR'
+description: '校验各平台的签名回执并原子发布全局索引与账本指针'
 inputs:
   registry:
     description: 已移除，请删除该参数
@@ -9,10 +9,7 @@ inputs:
     default: __unset__
   public-key:
     description: 独立配置的可信 Nix 公钥
-    default: ''
-  unsigned:
-    description: 显式选择无签名模式
-    default: 'false'
+    required: true
   input-id:
     description: 捕获与发布共同使用的构建输入标识
     default: ''
@@ -22,18 +19,10 @@ inputs:
   systems:
     description: 逗号分隔的预期平台，启用构建输入、生产基线和本轮探针检查
     default: ''
-  track-uploads:
-    description: 成功发布时刷新独立上传时间账本；启用前升级所有写入端
-    required: false
-    default: 'false'
   repo:
     description: 'Target repository name (owner/repo)'
     required: false
     default: ${{ github.repository }}
-  target-tag:
-    description: 'Target OCI tag for production baseline'
-    required: false
-    default: 'cache-index'
   receipts-dir:
     description: 'Directory containing Build Receipts'
     required: false
@@ -82,14 +71,11 @@ runs:
       shell: bash
       env:
         NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
-        NIXCACHE_UNSIGNED: ${{ inputs.unsigned }}
         NIXCACHE_EXPECT_SYSTEMS: ${{ inputs.systems }}
         NIXCACHE_INPUT_ID: ${{ inputs.input-id }}
         METRICS: ${{ inputs.metrics }}
         NIXCACHE_METADATA_CACHE_DIR: ${{ runner.temp }}/nixcache-metadata
-        NIXCACHE_TRACK_UPLOADS: ${{ inputs.track-uploads }}
         NIXCACHE_RECEIPTS_DIR: ${{ inputs.receipts-dir != '' && inputs.receipts-dir || format('{0}/receipts', runner.temp) }}
-        NIXCACHE_TARGET_TAG: ${{ inputs.target-tag }}
         NIXCACHE_REPO: ${{ inputs.repo }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
@@ -98,11 +84,7 @@ runs:
           export NIXCACHE_UPLOAD_JOURNAL="$RUNNER_TEMP/nixcache-uploads/publish.jsonl"
         fi
         mkdir -p "$NIXCACHE_METADATA_CACHE_DIR"
-        args=()
-        if [[ "$NIXCACHE_TRACK_UPLOADS" == "true" ]]; then
-          args+=(--track-uploads)
-        fi
-        nixcache-builder promote "${args[@]}"
+        nixcache promote
 
     - name: 保存本次尝试的上传计量
       if: always() && inputs.metrics == 'true'

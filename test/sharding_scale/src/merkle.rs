@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use nixcache_core::{
-    IndexEntry, NUM_SHARDS, ShardDataPayload, ShardDescriptor, ShardedArchCacheIndexData,
-    StoreHash, SystemArch, compute_merkle_root, compute_shard_merkle_hash, diff_shard_descriptors,
+    CacheIndexRoot, IndexEntry, NUM_SHARDS, ShardDataPayload, ShardDescriptor, StoreHash,
+    SystemArch, compute_merkle_root, compute_shard_merkle_hash, diff_shard_descriptors,
     partition_entries_by_shard,
 };
 use serde::{Deserialize, Serialize};
@@ -76,9 +76,9 @@ pub fn verify_merkle_determinism(entries: &HashMap<StoreHash, IndexEntry>) -> Re
 /// 检验单条目突变或损坏时 Merkle Tree 状态检验的抗篡改敏感性 (雪崩效应)
 pub fn verify_merkle_tamper_detection(
     entries: &HashMap<StoreHash, IndexEntry>,
-    system: SystemArch,
+    _system: SystemArch,
 ) -> Result<(), String> {
-    let mut root_index = ShardedArchCacheIndexData::new(system, "test/repo", "ghcr.io");
+    let mut root_index = CacheIndexRoot::new("test/repo", "ghcr.io");
     let partitioned = partition_entries_by_shard(entries.clone());
 
     let mut payloads: Vec<ShardDataPayload> = Vec::with_capacity(NUM_SHARDS);
@@ -165,9 +165,9 @@ pub fn verify_merkle_tamper_detection(
 pub fn verify_incremental_diff_accuracy(
     initial_entries: &HashMap<StoreHash, IndexEntry>,
     new_entries: &HashMap<StoreHash, IndexEntry>,
-    system: SystemArch,
+    _system: SystemArch,
 ) -> Result<DiffVerificationReport, String> {
-    let mut root_index = ShardedArchCacheIndexData::new(system, "test/repo", "ghcr.io");
+    let mut root_index = CacheIndexRoot::new("test/repo", "ghcr.io");
     let initial_partitioned = partition_entries_by_shard(initial_entries.clone());
 
     for shard_id in 0..NUM_SHARDS as u16 {

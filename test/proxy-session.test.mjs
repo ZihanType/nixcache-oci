@@ -12,9 +12,10 @@ function fixture({ metadata = false } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'nixcache-proxy-test-'));
   const bin = join(directory, 'bin');
   mkdirSync(bin);
-  writeFileSync(join(bin, 'nixcache-proxy'), `#!/usr/bin/env node
+  writeFileSync(join(bin, 'nixcache'), `#!/usr/bin/env node
 const http = require('node:http');
 const args = process.argv.slice(2);
+if (args.shift() !== 'proxy') process.exit(2);
 if (args[args.indexOf('--listen')+1] !== '127.0.0.1') process.exit(2);
 const alphabet = '0123456789abcdfghijklmnpqrsvwxyz';
 const root = 'a'.repeat(32) + '-root';
@@ -40,7 +41,7 @@ test('代理会话在命令成功或失败后都停止，保留命令退出码',
     for (const status of [0, 7]) {
       const result = context.invoke('run', 'bash', '-c', `test "$NIXCACHE_PROXY_URL" = http://127.0.0.1:37515; exit ${status}`);
       assert.equal(result.status, status, result.stderr);
-      assert.equal(existsSync(join(context.directory, 'nixcache-proxy-x86_64-linux.pid')), false);
+      assert.equal(existsSync(join(context.directory, 'nixcache-proxy.pid')), false);
     }
   } finally { context.close(); }
 });
@@ -50,7 +51,7 @@ test('代理可以跨 CI step 存活，并由后续清理步骤停止', () => {
   try {
     const started = context.invoke('start');
     assert.equal(started.status, 0, started.stderr);
-    assert.equal(existsSync(join(context.directory, 'nixcache-proxy-x86_64-linux.pid')), true);
+    assert.equal(existsSync(join(context.directory, 'nixcache-proxy.pid')), true);
     assert.equal(context.invoke('stop').status, 0);
   } finally { context.close(); }
 });

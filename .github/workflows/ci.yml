@@ -105,7 +105,8 @@ jobs:
         uses: dtolnay/rust-toolchain@1.100.0
 
       - name: Run Loom Tests
-        run: RUSTFLAGS="--cfg loom" cargo test -p nixcache-oci --features loom --test token_loom -- --nocapture
+        # 只有令牌同步代码使用 Loom，避免 Tokio 在全局 cfg(loom) 下关闭网络模块。
+        run: RUSTFLAGS="--cfg nixcache_loom" cargo test --locked -p nixcache-ghcr --features loom --test token_loom -- --nocapture
 
   # =========================================================================
   # 阶段 0: Wasm32 跨平台质量与回归测试门禁 (Wasm Determinism Gate)
@@ -183,14 +184,15 @@ jobs:
 
       - name: Build Binaries
         run: |
-          cargo zigbuild --locked --release --target x86_64-unknown-linux-musl --bin nixcache-proxy
-          cargo zigbuild --locked --release --target x86_64-unknown-linux-musl --bin nixcache-builder
+          cargo zigbuild --locked --release --target x86_64-unknown-linux-musl --bin nixcache
 
-      - name: Prepare Artifact
+      - name: 验证并准备正式工具
         run: |
+          tool=target/x86_64-unknown-linux-musl/release/nixcache
+          version=$("$tool" --version)
+          [[ "$version" == "nixcache "* && "$version" != *"test-ghcr"* ]]
           mkdir -p dist
-          cp target/x86_64-unknown-linux-musl/release/nixcache-proxy dist/nixcache-proxy-x86_64-linux
-          cp target/x86_64-unknown-linux-musl/release/nixcache-builder dist/nixcache-builder-x86_64-linux
+          cp "$tool" dist/nixcache-x86_64-linux
 
       - name: Upload Host Binary Artifact
         uses: actions/upload-artifact@v7
@@ -203,10 +205,11 @@ jobs:
       # 测试工具只供回环服务使用，不匹配发版任务的 *binary-* 选择器。
       - name: Build isolated GHCR test tools
         run: |
-          cargo zigbuild --locked --release --target x86_64-unknown-linux-musl --features nixcache-cli/test-ghcr --bin nixcache-proxy --bin nixcache-builder
+          cargo zigbuild --locked --release --target x86_64-unknown-linux-musl --features nixcache/test-ghcr --bin nixcache
+          cargo zigbuild --locked --release --target x86_64-unknown-linux-musl -p nixcache-ghcr --example ledger-fixture
           mkdir -p test-tools
-          cp target/x86_64-unknown-linux-musl/release/nixcache-proxy test-tools/nixcache-proxy-x86_64-linux
-          cp target/x86_64-unknown-linux-musl/release/nixcache-builder test-tools/nixcache-builder-x86_64-linux
+          cp target/x86_64-unknown-linux-musl/release/examples/ledger-fixture test-tools/ledger-fixture
+          cp target/x86_64-unknown-linux-musl/release/nixcache test-tools/nixcache-x86_64-linux
 
       - uses: actions/upload-artifact@v7
         with:
@@ -258,165 +261,25 @@ jobs:
       - name: Run NixOS VM Test
         run: nix-build default.nix -A tests.vmtest --no-out-link
 
-  single-runner-e2e:
-    name: 2. Single Runner E2E (${{ matrix.build_mode }} / ${{ matrix.test_mode }})
-    runs-on: ubuntu-latest
-    needs: [build-ci-binaries]
-    strategy:
-      fail-fast: false
-      matrix:
-        # cargo 模式优先使用本次构建的 PRECOMPILED_BIN_DIR，避免测试到旧发行清单。
-        build_mode: [cargo]
-        test_mode: [flake, legacy]
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@v23
-        with:
-          extra-conf: |
-            experimental-features = nix-command flakes
-            trusted-users = root runner
-
-      - name: Download Pre-compiled Binaries
-        uses: actions/download-artifact@v8
-        with:
-          name: ghcr-e2e-tools
-          path: ${{ runner.temp }}/bin
-
-      - name: Setup Binaries
-        run: |
-          chmod +x ${{ runner.temp }}/bin/*
-          cp "${{ runner.temp }}/bin/nixcache-builder-x86_64-linux" "${{ runner.temp }}/bin/nixcache-builder"
-          cp "${{ runner.temp }}/bin/nixcache-proxy-x86_64-linux" "${{ runner.temp }}/bin/nixcache-proxy"
-
-      - name: Run E2E Test
-        env:
-          PRECOMPILED_BIN_DIR: ${{ runner.temp }}/bin
-        run: |
-          chmod +x test/test-e2e.sh
-          ./test/test-e2e.sh ${{ matrix.build_mode }} ${{ matrix.test_mode }}
-
-  multiarch-e2e:
-    name: 2. Multi-Arch Scatter-Gather E2E Test
+  global-cache-e2e:
     runs-on: ubuntu-latest
     needs: [build-ci-binaries]
     steps:
       - uses: actions/checkout@v7
-
-      - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@v23
-        with:
-          extra-conf: |
-            experimental-features = nix-command flakes
-            trusted-users = root runner
-
-      - name: Download Pre-compiled Binaries
-        uses: actions/download-artifact@v8
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: actions/download-artifact@v8
         with:
           name: ghcr-e2e-tools
-          path: ${{ runner.temp }}/bin
-
-      - name: Setup Binaries
-        run: |
-          chmod +x ${{ runner.temp }}/bin/*
-          cp "${{ runner.temp }}/bin/nixcache-builder-x86_64-linux" "${{ runner.temp }}/bin/nixcache-builder"
-          cp "${{ runner.temp }}/bin/nixcache-proxy-x86_64-linux" "${{ runner.temp }}/bin/nixcache-proxy"
-          echo "${{ runner.temp }}/bin" >> "$GITHUB_PATH"
-
-      - name: Run Multi-Arch E2E Test
-        env:
-          PRECOMPILED_BIN_DIR: ${{ runner.temp }}/bin
-          BUILDER_BIN: ${{ runner.temp }}/bin/nixcache-builder-x86_64-linux
-          PROXY_BIN: ${{ runner.temp }}/bin/nixcache-proxy-x86_64-linux
-        run: |
-          chmod +x test/test-multiarch-e2e.sh
-          ./test/test-multiarch-e2e.sh
-
-  resilience-e2e:
-    name: 2. Resilience & Multi-Backend E2E Tests
-    runs-on: ubuntu-latest
-    needs: [build-ci-binaries]
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@v23
+          path: test-tools
+      - uses: actions/setup-node@v7
         with:
-          extra-conf: |
-            experimental-features = nix-command flakes
-            trusted-users = root runner
-
-      - name: Download Pre-compiled Binaries
-        uses: actions/download-artifact@v8
-        with:
-          name: ghcr-e2e-tools
-          path: ${{ runner.temp }}/bin
-
-      - name: Setup Binaries
+          node-version: '26'
+      - name: 在回环地址验证建包、签名、跨平台发布、代理和回收
         run: |
-          chmod +x ${{ runner.temp }}/bin/*
-          cp "${{ runner.temp }}/bin/nixcache-builder-x86_64-linux" "${{ runner.temp }}/bin/nixcache-builder"
-          cp "${{ runner.temp }}/bin/nixcache-proxy-x86_64-linux" "${{ runner.temp }}/bin/nixcache-proxy"
-          echo "${{ runner.temp }}/bin" >> "$GITHUB_PATH"
+          chmod +x test-tools/*
+          bash test/test-ghcr-config.sh test-tools/nixcache-x86_64-linux
+          python3 test/cache-e2e.py test-tools/nixcache-x86_64-linux test-tools/ledger-fixture
 
-      - name: Run GHCR Configuration Test
-        env:
-          PRECOMPILED_BIN_DIR: ${{ runner.temp }}/bin
-        run: |
-          chmod +x test/test-ghcr-config.sh
-          ./test/test-ghcr-config.sh
-
-      - name: Run Fault Tolerance & Upstream Fallback Test
-        env:
-          PRECOMPILED_BIN_DIR: ${{ runner.temp }}/bin
-        run: |
-          chmod +x test/test-fault-tolerance.sh
-          ./test/test-fault-tolerance.sh
-
-      - name: Run Security Signature Verification Test
-        env:
-          PRECOMPILED_BIN_DIR: ${{ runner.temp }}/bin
-        run: |
-          chmod +x test/test-security-signature.sh
-          ./test/test-security-signature.sh
-
-      - name: Run Concurrency Merge & GC Roots Test
-        env:
-          PRECOMPILED_BIN_DIR: ${{ runner.temp }}/bin
-        run: |
-          chmod +x test/test-concurrency-merge.sh
-          ./test/test-concurrency-merge.sh
-
-      - name: Run Single-Writer Pipeline Receipt Test
-        env:
-          PRECOMPILED_BIN_DIR: ${{ runner.temp }}/bin
-        run: |
-          chmod +x test/test-pipeline-receipt-single-writer.sh
-          ./test/test-pipeline-receipt-single-writer.sh
-
-      - name: Run Cache Purge & Invalidation Integration Test
-        env:
-          PRECOMPILED_BIN_DIR: ${{ runner.temp }}/bin
-        run: |
-          chmod +x test/test-purge.sh
-          ./test/test-purge.sh
-
-      - name: Run Capture Redesign & Runtime Closure Test
-        env:
-          PRECOMPILED_BIN_DIR: ${{ runner.temp }}/bin
-        run: |
-          chmod +x test/test-capture-closure.sh
-          ./test/test-capture-closure.sh
-
-      - name: Run Install Action & Script Test
-        run: |
-          chmod +x test/test-install-action.sh
-          ./test/test-install-action.sh
-
-  # =========================================================================
-  # 阶段 3: 最终门禁 (Final CI Success Gate)
-  # =========================================================================
   ci-success:
     name: 3. CI Success Gate
     runs-on: ubuntu-latest
@@ -430,9 +293,7 @@ jobs:
       - build-ci-binaries
       - nix-static-checks
       - nixos-vm-tests
-      - single-runner-e2e
-      - multiarch-e2e
-      - resilience-e2e
+      - global-cache-e2e
     if: always()
     steps:
       - name: Verify All Preceding CI Jobs Succeeded

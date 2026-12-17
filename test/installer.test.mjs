@@ -9,9 +9,34 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 
 const project = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const tools = ['nixcache-builder', 'nixcache-proxy'];
+const tools = ['nixcache'];
 const platforms = { 'linux-x64': 'x86_64-linux', 'linux-arm64': 'aarch64-linux', 'darwin-arm64': 'aarch64-darwin' };
 const checksum = bytes => 'sha256-' + createHash('sha256').update(bytes).digest('base64');
+
+test('发行清单只引用三平台的单文件工具和 Worker 核心', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'nixcache-release-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const revision = 'f'.repeat(40);
+  const repository = 'test-owner/cache-tools';
+  const files = join(directory, 'artifacts');
+  mkdirSync(files);
+  mkdirSync(join(directory, 'nix'));
+  const expected = { version: revision, nixcache: {} };
+  function artifact(name) {
+    writeFileSync(join(files, name), name);
+    return {
+      url: ['https://github.com', repository, 'releases/download/bin-' + revision, name].join('/'),
+      hash: checksum(name),
+    };
+  }
+  for (const system of Object.values(platforms)) expected.nixcache[system] = artifact('nixcache-' + system);
+  expected['nixcache-worker'] = artifact('nixcache-worker.tar.gz');
+  artifact('ledger-fixture');
+  execFileSync(process.execPath, [join(project, 'scripts/release-manifest.mjs'), files], {
+    cwd: directory, env: { GITHUB_SHA: revision, GITHUB_REPOSITORY: repository },
+  });
+  assert.deepEqual(JSON.parse(readFileSync(join(directory, 'nix/binaries.json'))), expected);
+});
 
 function fixture(t, platform = 'linux-x64') {
   const directory = mkdtempSync(join(tmpdir(), 'nixcache-installer-'));
@@ -120,6 +145,15 @@ for (const [platform, system] of Object.entries(platforms)) {
   });
 }
 
+test('旧版清单中的 Worker 核心不能与新版工具混用', t => {
+  const f = fixture(t);
+  delete f.manifest.nixcache;
+  f.manifest['nixcache-worker'] = { url: 'https://releases.example.invalid/v3', hash: 'sha256-old' };
+  const result = f.runWorker();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /没有新版 nixcache/);
+});
+
 test('Worker 从 Action 所在仓库的根目录读取清单，向调用方工作区安装核心', t => {
   const f = fixture(t);
   const entry = 'build/worker/shim.mjs';
@@ -141,8 +175,8 @@ test('显式版本和仓库优先于环境版本', t => {
   const f = fixture(t);
   const remote = structuredClone(f.manifest);
   remote.version = 'selected-revision';
-  remote['nixcache-builder']['x86_64-linux'].url += '?selected';
-  f.network.responses[remote['nixcache-builder']['x86_64-linux'].url] = f.network.responses[f.manifest['nixcache-builder']['x86_64-linux'].url];
+  remote['nixcache']['x86_64-linux'].url += '?selected';
+  f.network.responses[remote['nixcache']['x86_64-linux'].url] = f.network.responses[f.manifest['nixcache']['x86_64-linux'].url];
   const url = 'https://raw.githubusercontent.com/Other/Tools/release%2Fnext/nix/binaries.json';
   f.network.responses[url] = { body: Buffer.from(JSON.stringify(remote)).toString('base64') };
   installed(f, f.run({ INPUT_REPOSITORY: 'Other/Tools', INPUT_VERSION: 'release/next', NIXCACHE_TOOL_VERSION: 'ignored' }));
@@ -179,9 +213,9 @@ test('force 安装完整的新工具目录', t => {
 });
 
 for (const failure of ['checksum', 'http']) {
-  test(`${failure} 失败不启用半套工具，不退回 Nix 构建`, t => {
+  test(`${failure} 失败不启用未验证的工具，不退回 Nix 构建`, t => {
     const f = fixture(t);
-    const url = f.manifest['nixcache-proxy']['x86_64-linux'].url;
+    const url = f.manifest['nixcache']['x86_64-linux'].url;
     f.network.responses[url] = failure === 'checksum' ? { body: Buffer.from('tampered').toString('base64') } : { status: 404 };
     for (const tool of tools) writeFileSync(join(f.bin, tool), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
     const result = f.run({ INPUT_FORCE: 'true' });
@@ -208,8 +242,8 @@ test('不支持的平台在下载前明确失败', t => {
 for (const invalid of ['missing', 'http', 'hash']) {
   test(`发行清单 ${invalid} 无效时不下载或构建`, t => {
     const f = fixture(t);
-    const target = f.manifest['nixcache-proxy']['x86_64-linux'];
-    if (invalid === 'missing') delete f.manifest['nixcache-proxy'];
+    const target = f.manifest['nixcache']['x86_64-linux'];
+    if (invalid === 'missing') delete f.manifest['nixcache'];
     if (invalid === 'http') target.url = target.url.replace('https:', 'http:');
     if (invalid === 'hash') target.hash = 'invalid';
     assert.notEqual(f.run().status, 0);

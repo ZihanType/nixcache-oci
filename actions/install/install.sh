@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 统一安装 nixcache 工具链 (nixcache-builder & nixcache-proxy)
+# 统一安装 nixcache 工具链
 # 仅直接下载并校验发行二进制，不提供源码安装入口，也不依赖 Nix。
 # 若已存在则不重复安装 (支持通过 FORCE=true 强制覆盖安装)。
 
@@ -14,12 +14,12 @@ install_nixcache() {
 
     # 1. 检查已存在安装 (若未启用 force 且工具已在 PATH 中)
     if [[ "$force" != "true" ]]; then
-        if command -v nixcache-builder &> /dev/null && command -v nixcache-proxy &> /dev/null; then
-            local existing_builder
-            existing_builder=$(command -v nixcache-builder)
+        if command -v nixcache &> /dev/null; then
+            local existing_tool
+            existing_tool=$(command -v nixcache)
             local existing_dir
-            existing_dir=$(dirname "$existing_builder")
-            echo ">>> nixcache tools (nixcache-builder & nixcache-proxy) are already installed at $existing_dir."
+            existing_dir=$(dirname "$existing_tool")
+            echo ">>> nixcache tools are already installed at $existing_dir."
             echo ">>> Skipping installation. (Set force: true or FORCE=true to force reinstall)"
             if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
                 echo "installed=false" >> "$GITHUB_OUTPUT"
@@ -50,8 +50,7 @@ install_nixcache() {
     fi
 
     echo ">>> Successfully installed nixcache tools:"
-    echo "    - nixcache-builder: $bin_dir/nixcache-builder"
-    echo "    - nixcache-proxy:   $bin_dir/nixcache-proxy"
+    echo "    - nixcache: $bin_dir/nixcache"
 }
 
 install_nixcache "$@"

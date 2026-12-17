@@ -1,0 +1,574 @@
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use arc_swap::ArcSwap;
+use nixcache_core::{
+    CacheIndexRoot, IndexEntry, NarDigest, ShardDataPayload, ShardDescriptor, StoreHash,
+    build_nar_lookup_map, calculate_shard_id, diff_shard_descriptors, extract_nar_basename,
+    extract_store_hash,
+};
+#[cfg(test)]
+use nixcache_ghcr::ContentDigest;
+use nixcache_ghcr::{
+    CacheLayerMediaType, DEFAULT_ZSTD_COMPRESSION_LEVEL, IndexCodec, OciClient,
+    RegistryCredentials, ReqwestTransport, create_tokio_reqwest_client,
+};
+use scc::HashMap as SccHashMap;
+use tokio::fs;
+use tracing::{error, info};
+
+use crate::server::error::ProxyIndexError;
+
+#[derive(Clone, Debug)]
+pub struct CascadingProxyConfig {
+    pub repo: String,
+    pub registry: String,
+    pub baseline_tag: String,
+    pub upstream_caches: Vec<String>,
+    pub baseline_ttl: Duration,
+    pub index_dir: PathBuf,
+}
+
+impl Default for CascadingProxyConfig {
+    fn default() -> Self {
+        Self {
+            repo: String::new(),
+            registry: "ghcr.io".to_string(),
+            baseline_tag: "cache-index".to_string(),
+            upstream_caches: vec!["https://cache.nixos.org".to_string()],
+            baseline_ttl: Duration::from_secs(300),
+            index_dir: PathBuf::from("/tmp"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StatusEntryCounts {
+    pub baseline_entries: usize,
+    pub total_unique_entries: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RemoteStatus {
+    connected: bool,
+    error: Option<String>,
+}
+
+/// 生产基线分片元数据缓存模型
+#[derive(Clone, Debug)]
+pub struct CachedBaseline {
+    pub root: CacheIndexRoot,
+    offline: bool,
+}
+
+impl CachedBaseline {
+    pub fn new(root: CacheIndexRoot) -> Self {
+        Self {
+            root,
+            offline: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CachedBaselineEntry {
+    pub baseline: Arc<CachedBaseline>,
+    pub expires_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShardCacheEntry {
+    pub payload: Arc<ShardDataPayload>,
+    pub nar_lookup: Arc<HashMap<String, NarDigest>>,
+    pub blob_digest: String,
+    pub expires_at: Instant,
+}
+
+#[derive(Clone)]
+pub struct CacheIndex {
+    config: CascadingProxyConfig,
+    oci_client: OciClient<ReqwestTransport>,
+    baseline_cache: Arc<SccHashMap<String, CachedBaselineEntry>>,
+    // Tier 1: 二级分片缓存 (key 为 shard_id 0..1023)
+    shard_cache: Arc<SccHashMap<u16, ShardCacheEntry>>,
+    // 远端连接与错误状态 (RCU 无锁指针替换)
+    remote_status: Arc<ArcSwap<RemoteStatus>>,
+}
+
+impl CacheIndex {
+    pub fn with_config(
+        config: CascadingProxyConfig,
+        credentials: impl Into<RegistryCredentials>,
+    ) -> Result<Self, ProxyIndexError> {
+        let oci_client = create_tokio_reqwest_client(
+            &config.registry,
+            &config.repo,
+            credentials,
+            false,
+            Default::default(),
+        )?;
+
+        Ok(Self {
+            config,
+            oci_client,
+            baseline_cache: Arc::new(SccHashMap::new()),
+            shard_cache: Arc::new(SccHashMap::new()),
+            remote_status: Arc::new(ArcSwap::from_pointee(RemoteStatus::default())),
+        })
+    }
+
+    pub fn config(&self) -> &CascadingProxyConfig {
+        &self.config
+    }
+
+    pub fn registry(&self) -> &str {
+        &self.config.registry
+    }
+
+    pub fn upstream_caches(&self) -> &[String] {
+        &self.config.upstream_caches
+    }
+
+    #[inline]
+    pub fn remote_status(&self) -> (bool, Option<String>) {
+        let guard = self.remote_status.load();
+        (guard.connected, guard.error.clone())
+    }
+
+    #[inline]
+    pub fn set_remote_status(&self, connected: bool, error: Option<String>) {
+        self.remote_status
+            .store(Arc::new(RemoteStatus { connected, error }));
+    }
+
+    /// 按需拉取或获取单个分片数据 (通过 LRU/SccHashMap 缓存)
+    pub async fn get_shard_data(
+        &self,
+        shard_desc: &ShardDescriptor,
+    ) -> Option<Arc<ShardDataPayload>> {
+        let shard_id = shard_desc.shard_id;
+        let blob_digest = &shard_desc.blob_digest;
+        if let Some(cached) = self.shard_cache.read_sync(&shard_id, |_, v| v.clone())
+            && cached.blob_digest == blob_digest.as_str()
+            && cached.expires_at > Instant::now()
+        {
+            return Some(cached.payload);
+        }
+
+        if blob_digest.is_empty() {
+            return None;
+        }
+
+        match self.oci_client.indexes().get_shard_data(shard_desc).await {
+            Ok(payload) => {
+                self.set_remote_status(true, None);
+                let nar_map = build_nar_lookup_map(&payload.entries);
+                let arc_payload = Arc::new(payload);
+                let _ = self.shard_cache.upsert_sync(
+                    shard_id,
+                    ShardCacheEntry {
+                        payload: arc_payload.clone(),
+                        nar_lookup: Arc::new(nar_map),
+                        blob_digest: blob_digest.to_string(),
+                        expires_at: Instant::now() + self.config.baseline_ttl,
+                    },
+                );
+                Some(arc_payload)
+            }
+            Err(e) => {
+                error!(
+                    "[nixcache-proxy] Failed to fetch shard data for shard {} (digest: {}): {}",
+                    shard_id, blob_digest, e
+                );
+                self.set_remote_status(false, Some(format!("Failed to connect to remote: {}", e)));
+                None
+            }
+        }
+    }
+
+    /// 只有当前全局索引确认路径不存在时，代理才能继续查询上游。
+    pub async fn lookup(&self, store_hash: &str) -> Result<Option<IndexEntry>, ProxyIndexError> {
+        let Ok(hash) = StoreHash::parse(store_hash) else {
+            return Ok(None);
+        };
+        let baseline = self.get_baseline_data().await?;
+        let descriptor = baseline
+            .root
+            .find_shard_by_id(calculate_shard_id(&hash))
+            .ok_or(ProxyIndexError::Unavailable)?;
+        if !descriptor.is_empty() {
+            let payload = self
+                .get_shard_data(descriptor)
+                .await
+                .ok_or(ProxyIndexError::Unavailable)?;
+            if let Some(entry) = payload.entries.get(&hash) {
+                return Ok(Some(entry.clone()));
+            }
+        }
+        if baseline.offline {
+            return Err(ProxyIndexError::Unavailable);
+        }
+        Ok(None)
+    }
+
+    pub async fn find_nar_digest(
+        &self,
+        nar_basename: &str,
+    ) -> Result<Option<NarDigest>, ProxyIndexError> {
+        let normalized = extract_nar_basename(nar_basename);
+        if let Some(hash) = extract_store_hash(normalized) {
+            return Ok(self
+                .lookup(hash.as_str())
+                .await?
+                .filter(|entry| entry.narinfo_meta.nar_basename == normalized)
+                .map(|entry| entry.nar_digest));
+        }
+        let baseline = self.get_baseline_data().await?;
+        let mut found_digest = None;
+        self.shard_cache.iter_sync(|id, entry| {
+            if baseline
+                .root
+                .find_shard_by_id(*id)
+                .is_some_and(|d| d.blob_digest == entry.blob_digest)
+                && let Some(digest) = entry.nar_lookup.get(normalized)
+            {
+                found_digest = Some(digest.clone());
+                return false;
+            }
+            true
+        });
+        if found_digest.is_none() && baseline.offline {
+            return Err(ProxyIndexError::Unavailable);
+        }
+        Ok(found_digest)
+    }
+
+    /// 获取有效的签名公钥 (从基线根索引中读取)
+    pub async fn get_public_key(&self) -> Result<Option<String>, ProxyIndexError> {
+        let baseline = self.get_baseline_data().await?;
+        Ok((!baseline.root.public_key.is_empty()).then(|| baseline.root.public_key.clone()))
+    }
+
+    /// 获取各层级的条目统计信息
+    pub async fn get_entry_counts(&self) -> StatusEntryCounts {
+        let count = self
+            .baseline_cache
+            .read_sync(&self.config.baseline_tag, |_, v| {
+                v.baseline.root.total_entries()
+            })
+            .unwrap_or(0);
+        StatusEntryCounts {
+            baseline_entries: count,
+            total_unique_entries: count,
+        }
+    }
+
+    /// 获取生产基线全局分片索引 (Schema v9 Root)
+    pub async fn get_baseline_data(&self) -> Result<Arc<CachedBaseline>, ProxyIndexError> {
+        let tag = &self.config.baseline_tag;
+        let cache_key = tag.clone();
+
+        if let Some(entry) = self.baseline_cache.read_sync(&cache_key, |_, v| v.clone())
+            && entry.expires_at > Instant::now()
+        {
+            return Ok(entry.baseline);
+        }
+
+        let tag_str = tag.clone();
+        let mut fetched_baseline = None;
+
+        match self.oci_client.indexes().get_sharded_root(&tag_str).await {
+            Ok(Some((root_data, _manifest_digest))) => {
+                self.set_remote_status(true, None);
+
+                // 增量失效发生变更的分片
+                if let Some(old_entry) = self.baseline_cache.read_sync(&cache_key, |_, v| v.clone())
+                    && old_entry.baseline.root.merkle_root != root_data.merkle_root
+                {
+                    let changed =
+                        diff_shard_descriptors(&old_entry.baseline.root.shards, &root_data.shards)
+                            .unwrap_or_else(|error| {
+                                error!(
+                                    "[nixcache-proxy] Failed to diff v9 shard descriptors: {error}"
+                                );
+                                Vec::new()
+                            });
+                    for sid in changed {
+                        let _ = self.shard_cache.remove_sync(&sid);
+                    }
+                }
+
+                // 仅备份经过校验的全局索引
+                let file_name = "cache-index-v9.msgpack.zst";
+                let file_path = self.config.index_dir.join(file_name);
+                if let Some(parent) = file_path.parent() {
+                    let _ = fs::create_dir_all(parent).await;
+                }
+
+                if let Ok(bytes) =
+                    IndexCodec::encode_zstd(&root_data, DEFAULT_ZSTD_COMPRESSION_LEVEL)
+                {
+                    if let Err(e) = fs::write(&file_path, &bytes).await {
+                        error!("[nixcache-proxy] Failed to write backup index: {}", e);
+                    } else {
+                        info!(
+                            "[nixcache-proxy] Backup cache index saved to {:?}",
+                            file_path
+                        );
+                    }
+                }
+
+                fetched_baseline = Some(CachedBaseline::new(root_data));
+            }
+            Ok(None) => {
+                self.set_remote_status(false, Some("cache-index unavailable".into()));
+                return Err(ProxyIndexError::Unavailable);
+            }
+            Err(e) => {
+                error!(
+                    "[nixcache-proxy] Failed to fetch sharded baseline index: {}",
+                    e
+                );
+                self.set_remote_status(false, Some(format!("Failed to connect to remote: {}", e)));
+            }
+        }
+
+        let result = if let Some(baseline) = fetched_baseline {
+            Arc::new(baseline)
+        } else {
+            let bytes = fs::read(self.config.index_dir.join("cache-index-v9.msgpack.zst"))
+                .await
+                .map_err(|_| ProxyIndexError::Unavailable)?;
+            let decoded = IndexCodec::decode_zstd::<CacheIndexRoot>(
+                &bytes,
+                CacheLayerMediaType::ROOT_INDEX_V9_ZSTD,
+                self.oci_client.limits().max_index_uncompressed_bytes(),
+            )?;
+            decoded.value.validate_for(
+                &self.config.repo,
+                &self.config.registry,
+                self.oci_client.limits(),
+            )?;
+            Arc::new(CachedBaseline {
+                root: decoded.value,
+                offline: true,
+            })
+        };
+        let _ = self.baseline_cache.upsert_sync(
+            cache_key,
+            CachedBaselineEntry {
+                baseline: result.clone(),
+                expires_at: Instant::now() + self.config.baseline_ttl,
+            },
+        );
+        Ok(result)
+    }
+
+    /// 强制刷新所有层级的索引
+    pub async fn force_refresh(&self) -> Result<usize, ProxyIndexError> {
+        let _ = self.baseline_cache.remove_sync(&self.config.baseline_tag);
+        self.shard_cache.clear_sync();
+        let baseline = self.get_baseline_data().await?;
+        if baseline.offline {
+            return Err(ProxyIndexError::Unavailable);
+        }
+        Ok(baseline.root.total_entries())
+    }
+
+    #[cfg(test)]
+    pub async fn update_sharded_baseline_in_memory(
+        &self,
+        mut root: CacheIndexRoot,
+        shards: Vec<ShardDataPayload>,
+    ) {
+        use nixcache_core::ShardDescriptor;
+        use nixcache_ghcr::codec::encode_metadata;
+
+        let cache_key = self.config.baseline_tag.clone();
+
+        for shard in &shards {
+            let encoded = IndexCodec::encode_zstd(shard, DEFAULT_ZSTD_COMPRESSION_LEVEL)
+                .expect("test shard encoding should succeed");
+            let uncompressed_size = encode_metadata(shard)
+                .expect("test shard serialization should succeed")
+                .len() as u64;
+            let shard_desc = ShardDescriptor::new(
+                shard.shard_id,
+                ContentDigest::from_bytes(&encoded).to_string(),
+                encoded.len() as u64,
+                uncompressed_size,
+                shard.entries.len(),
+                shard
+                    .compute_merkle_hash()
+                    .expect("test shard hash should succeed"),
+            )
+            .expect("test descriptor should be valid");
+            let shard_blob_digest = shard_desc.blob_digest.clone();
+            if let Some(d) = root.find_shard_by_id_mut(shard.shard_id) {
+                *d = shard_desc;
+            }
+            let nar_map = build_nar_lookup_map(&shard.entries);
+            let _ = self.shard_cache.upsert_sync(
+                shard.shard_id,
+                ShardCacheEntry {
+                    payload: Arc::new(shard.clone()),
+                    nar_lookup: Arc::new(nar_map),
+                    blob_digest: shard_blob_digest,
+                    expires_at: Instant::now() + Duration::from_secs(3600),
+                },
+            );
+        }
+
+        root.recalculate_merkle_root()
+            .expect("test baseline root should recalculate");
+        root.validate_for(
+            &self.config.repo,
+            &self.config.registry,
+            self.oci_client.limits(),
+        )
+        .expect("test baseline root should pass validation");
+
+        let baseline = Arc::new(CachedBaseline::new(root));
+        let _ = self.baseline_cache.upsert_sync(
+            cache_key,
+            CachedBaselineEntry {
+                baseline,
+                expires_at: Instant::now() + Duration::from_secs(3600),
+            },
+        );
+        self.set_remote_status(true, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use nixcache_core::{
+        CacheIndexRoot, IndexEntry, NarDigest, NarInfoMeta, ShardDataPayload, StoreHash,
+        SystemArch, calculate_shard_id,
+    };
+
+    use super::{CacheIndex, CascadingProxyConfig, DEFAULT_ZSTD_COMPRESSION_LEVEL, IndexCodec};
+
+    #[tokio::test]
+    async fn global_index_resolves_store_paths_and_archive_names() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config = CascadingProxyConfig {
+            repo: "test/repo".to_string(),
+            registry: "ghcr.io".to_string(),
+            baseline_tag: "cache-index".to_string(),
+            upstream_caches: vec![],
+            baseline_ttl: Duration::from_secs(60),
+            index_dir: temp_dir.path().to_path_buf(),
+        };
+
+        let index = CacheIndex::with_config(config, "").unwrap();
+
+        let hash_base = StoreHash::parse("00000000000000000000000000000001").unwrap();
+
+        // 1. 设置 Tier 1 Baseline 分片产物
+        let baseline_entry = IndexEntry {
+            name: "pkg-baseline".to_string(),
+            system: Some(SystemArch::X86_64Linux),
+            narinfo_meta: NarInfoMeta {
+                store_path: format!("/nix/store/{}-pkg", hash_base),
+                nar_basename: format!("{}-hash-base.nar.xz", hash_base),
+                nar_hash: "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
+                    .to_string(),
+                ..Default::default()
+            },
+            nar_digest: NarDigest::new_sha256(
+                "0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0",
+            )
+            .unwrap(),
+            nar_size: 100,
+            added: "2026-08-29T00:00:00Z".to_string(),
+            origin: None,
+        };
+        let mut base_root = CacheIndexRoot::new("test/repo", "ghcr.io");
+        base_root.public_key = "base-pubkey:AAA=".to_string();
+        let shard_id = calculate_shard_id(&hash_base);
+        let mut shard_payload = ShardDataPayload::new(shard_id).unwrap();
+        shard_payload
+            .entries
+            .insert(hash_base.clone(), baseline_entry);
+
+        index
+            .update_sharded_baseline_in_memory(base_root, vec![shard_payload])
+            .await;
+
+        let e_base = index
+            .lookup("00000000000000000000000000000001")
+            .await
+            .unwrap()
+            .expect("Must find in Tier 1");
+        assert_eq!(e_base.name, "pkg-baseline");
+
+        assert!(
+            index
+                .lookup("00000000000000000000000000000004")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 4. 验证 NAR Digest 解析 (O(1))
+        assert_eq!(
+            index
+                .find_nar_digest(&format!("{}-hash-base.nar.xz", hash_base))
+                .await
+                .unwrap(),
+            Some(
+                NarDigest::new_sha256(
+                    "0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
+                )
+                .unwrap()
+            )
+        );
+
+        // 5. 验证 Public Key
+        let pubkey = index.get_public_key().await.unwrap();
+        assert_eq!(pubkey, Some("base-pubkey:AAA=".to_string()));
+
+        // 6. 验证条目总数统计
+        let counts = index.get_entry_counts().await;
+        assert_eq!(counts.baseline_entries, 1);
+        assert_eq!(counts.total_unique_entries, 1);
+    }
+
+    #[tokio::test]
+    async fn test_proxy_index_backup_zstd_disk_roundtrip() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config = CascadingProxyConfig {
+            repo: "test/repo".to_string(),
+            registry: "127.0.0.1:9".to_string(), /* Unreachable port to force fallback to local backup */
+            baseline_tag: "cache-index".to_string(),
+            upstream_caches: vec![],
+            baseline_ttl: Duration::from_secs(60),
+            index_dir: temp_dir.path().to_path_buf(),
+        };
+
+        let mut root_data = CacheIndexRoot::new("test/repo", "127.0.0.1:9");
+        root_data.public_key = "backup-pubkey:CCC=".to_string();
+
+        // Pre-create cache-index-v9.msgpack.zst in the index dir
+        let backup_file = temp_dir.path().join("cache-index-v9.msgpack.zst");
+        let compressed = IndexCodec::encode_zstd(&root_data, DEFAULT_ZSTD_COMPRESSION_LEVEL)
+            .expect("Compression should succeed");
+        tokio::fs::write(&backup_file, &compressed).await.unwrap();
+
+        let index = CacheIndex::with_config(config, "").unwrap();
+        let baseline = index.get_baseline_data().await.unwrap();
+
+        assert_eq!(baseline.root.public_key, "backup-pubkey:CCC=");
+        assert_eq!(
+            index.get_public_key().await.unwrap(),
+            Some("backup-pubkey:CCC=".to_string())
+        );
+    }
+}

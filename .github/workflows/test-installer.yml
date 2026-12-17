@@ -32,20 +32,21 @@ jobs:
           SCRIPT
           chmod +x "$RUNNER_TEMP/no-build/nix"
           echo "$RUNNER_TEMP/no-build" >> "$GITHUB_PATH"
+      - id: assets
+        run: node -e "console.log('ready=' + Boolean(require('./nix/binaries.json').nixcache))" >> "$GITHUB_OUTPUT"
       - name: 下载并校验真实发行工具
+        if: steps.assets.outputs.ready == 'true'
         id: tools
         uses: ./actions/install
         with:
           force: 'true'
       - name: 执行当前平台的真实发行工具
+        if: steps.assets.outputs.ready == 'true'
         env:
           INSTALLED: ${{ steps.tools.outputs.installed }}
           BIN_PATH: ${{ steps.tools.outputs.bin-path }}
         run: |
           test "$INSTALLED" = true
-          test "$(command -v nixcache-builder)" = "$BIN_PATH/nixcache-builder"
-          test "$(command -v nixcache-proxy)" = "$BIN_PATH/nixcache-proxy"
-          nixcache-builder --version
-          nixcache-proxy --version
-          nixcache-builder --help >/dev/null
-          nixcache-proxy --help >/dev/null
+          test "$(command -v nixcache)" = "$BIN_PATH/nixcache"
+          nixcache --version
+          nixcache --help >/dev/null

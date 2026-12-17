@@ -6,7 +6,7 @@ use http::{
     HeaderMap, StatusCode,
     header::{HeaderName, HeaderValue},
 };
-use nixcache_oci::{OciTransport, TransportError, check_content_length, collect_limited};
+use nixcache_ghcr::{OciTransport, TransportError, check_content_length, collect_limited};
 use worker::{Delay, Fetch, Headers, Method, Request, RequestInit, wasm_bindgen::JsValue};
 
 #[derive(Clone, Default)]

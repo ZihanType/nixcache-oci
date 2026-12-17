@@ -258,8 +258,6 @@ pub struct CacheSelector {
     pub scope: SelectionScope,
     /// 级联展开模式
     pub cascade_mode: CascadeMode,
-    /// 是否保护 GC Roots 可达闭包不被选中
-    pub protect_gc_roots: bool,
 }
 
 impl CacheSelector {
@@ -268,7 +266,6 @@ impl CacheSelector {
         Self {
             scope: SelectionScope::All { systems },
             cascade_mode: CascadeMode::Exact,
-            protect_gc_roots: false,
         }
     }
 
@@ -277,7 +274,6 @@ impl CacheSelector {
         Self {
             scope: SelectionScope::Filtered(Box::new(predicates)),
             cascade_mode: CascadeMode::Exact,
-            protect_gc_roots: false,
         }
     }
 
@@ -286,19 +282,12 @@ impl CacheSelector {
         Self {
             scope: SelectionScope::None,
             cascade_mode: CascadeMode::Exact,
-            protect_gc_roots: false,
         }
     }
 
     /// 链式设置级联展开模式
     pub fn with_cascade(mut self, cascade_mode: CascadeMode) -> Self {
         self.cascade_mode = cascade_mode;
-        self
-    }
-
-    /// 链式设置 GC Root 保护
-    pub fn with_protect_gc_roots(mut self, protect: bool) -> Self {
-        self.protect_gc_roots = protect;
         self
     }
 
@@ -344,10 +333,6 @@ impl CacheSelector {
             }
         }
 
-        if self.protect_gc_roots {
-            parts.push("protect_gc_roots=true".to_string());
-        }
-
         if self.cascade_mode != CascadeMode::Exact {
             parts.push(format!("cascade={:?}", self.cascade_mode).to_lowercase());
         }
@@ -377,8 +362,6 @@ pub struct CacheQueryResult {
     pub matched_bytes: u64,
     /// 未命中的总 NAR 体积 (字节)
     pub unmatched_bytes: u64,
-    /// 活跃的 GC Roots 集合
-    pub active_gc_roots: HashMap<SystemArch, Vec<StoreHash>>,
 }
 
 fn wildcard_match(pattern: &str, text: &str) -> bool {
@@ -422,24 +405,9 @@ pub fn matches_pattern(pattern: &str, text: &str) -> bool {
     }
 }
 
-/// 单架构缓存选择与依赖图闭包展开评估
-pub fn evaluate_arch_cache_query(
-    entries: &HashMap<StoreHash, IndexEntry>,
-    gc_roots: &[StoreHash],
-    system: SystemArch,
-    selector: &CacheSelector,
-) -> Result<CacheQueryResult, CoreError> {
-    let mut roots_map = HashMap::new();
-    if !gc_roots.is_empty() {
-        roots_map.insert(system, gc_roots.to_vec());
-    }
-    evaluate_cache_query(entries, &roots_map, selector)
-}
-
 /// 纯函数：多维构建缓存选择与依赖图闭包展开引擎
 pub fn evaluate_cache_query(
     entries: &HashMap<StoreHash, IndexEntry>,
-    gc_roots: &HashMap<SystemArch, Vec<StoreHash>>,
     selector: &CacheSelector,
 ) -> Result<CacheQueryResult, CoreError> {
     // 1. 构建正向依赖图 (A -> References) 与 反向依赖图 (B -> Dependents of B)
@@ -457,48 +425,12 @@ pub fn evaluate_cache_query(
         forward_graph.insert(hash.clone(), deps);
     }
 
-    // 2. 收集活跃的 GC Roots 并计算正向可达闭包（若启用 protect_gc_roots）
-    let mut active_gc_roots: HashMap<SystemArch, Vec<StoreHash>> = HashMap::new();
-    let mut protected_reachable: HashSet<StoreHash> = HashSet::new();
-
-    let target_systems = selector.target_systems();
-    for (sys, roots) in gc_roots {
-        if target_systems.is_none_or(|systems| systems.contains(sys)) {
-            active_gc_roots.insert(*sys, roots.clone());
-        }
-    }
-
-    if selector.protect_gc_roots {
-        let mut root_queue: VecDeque<StoreHash> = VecDeque::new();
-        for roots in active_gc_roots.values() {
-            for root in roots {
-                root_queue.push_back(root.clone());
-            }
-        }
-        while let Some(curr) = root_queue.pop_front() {
-            if protected_reachable.insert(curr.clone())
-                && let Some(deps) = forward_graph.get(&curr)
-            {
-                for dep in deps {
-                    if !protected_reachable.contains(dep) {
-                        root_queue.push_back(dep.clone());
-                    }
-                }
-            }
-        }
-    }
-
     // 3. 第 1 轮初筛：根据 SelectionScope 匹配初始命中目标 (Initial Matches)
     let mut initial_matched: HashSet<StoreHash> = HashSet::new();
     let mut initial_matched_hashes: Vec<StoreHash> = Vec::new();
     let mut reason_map: HashMap<StoreHash, String> = HashMap::new();
 
     for (hash, entry) in entries {
-        // 3.0 若受 GC Roots 保护且处于可达闭包中，绝对不作为初始命中目标
-        if selector.protect_gc_roots && protected_reachable.contains(hash) {
-            continue;
-        }
-
         match &selector.scope {
             SelectionScope::All { systems } => {
                 if !systems.is_empty() {
@@ -512,11 +444,7 @@ pub fn evaluate_cache_query(
                 }
                 initial_matched.insert(hash.clone());
                 initial_matched_hashes.push(hash.clone());
-                let reason = if selector.protect_gc_roots {
-                    "Select All (Unreachable Roots)".to_string()
-                } else {
-                    "Select All".to_string()
-                };
+                let reason = "Select All".to_string();
                 reason_map.insert(hash.clone(), reason);
             }
             SelectionScope::Filtered(predicates) => {
@@ -547,9 +475,6 @@ pub fn evaluate_cache_query(
             while let Some(curr) = queue.pop_front() {
                 if let Some(dependents) = reverse_graph.get(&curr) {
                     for dep in dependents {
-                        if selector.protect_gc_roots && protected_reachable.contains(dep) {
-                            continue;
-                        }
                         if total_matched.insert(dep.clone()) {
                             reason_map
                                 .insert(dep.clone(), format!("Cascade dependent of {}", curr));
@@ -565,9 +490,6 @@ pub fn evaluate_cache_query(
             while let Some(curr) = queue.pop_front() {
                 if let Some(deps) = forward_graph.get(&curr) {
                     for dep in deps {
-                        if selector.protect_gc_roots && protected_reachable.contains(dep) {
-                            continue;
-                        }
                         if total_matched.insert(dep.clone()) {
                             reason_map.insert(
                                 dep.clone(),
@@ -585,9 +507,6 @@ pub fn evaluate_cache_query(
             while let Some(curr) = queue.pop_front() {
                 if let Some(dependents) = reverse_graph.get(&curr) {
                     for dep in dependents {
-                        if selector.protect_gc_roots && protected_reachable.contains(dep) {
-                            continue;
-                        }
                         if total_matched.insert(dep.clone()) {
                             reason_map
                                 .insert(dep.clone(), format!("Cascade dependent of {}", curr));
@@ -597,9 +516,6 @@ pub fn evaluate_cache_query(
                 }
                 if let Some(deps) = forward_graph.get(&curr) {
                     for dep in deps {
-                        if selector.protect_gc_roots && protected_reachable.contains(dep) {
-                            continue;
-                        }
                         if total_matched.insert(dep.clone()) {
                             reason_map.insert(
                                 dep.clone(),
@@ -641,6 +557,5 @@ pub fn evaluate_cache_query(
         reason_map,
         matched_bytes,
         unmatched_bytes,
-        active_gc_roots,
     })
 }

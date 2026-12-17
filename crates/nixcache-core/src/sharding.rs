@@ -10,13 +10,13 @@ use crate::{
 /// Nix RFC 4648 变体 Base32 编码字符集 (长度 32)
 pub const NIX_BASE32_ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
-const ENTRY_LEAF_DOMAIN: &str = "nixcache/merkle/v8/entry-leaf";
-const SHARD_NODE_DOMAIN: &str = "nixcache/merkle/v8/shard-node";
-const SHARD_ROOT_DOMAIN: &str = "nixcache/merkle/v8/shard-root";
-const DESCRIPTOR_LEAF_DOMAIN: &str = "nixcache/merkle/v8/descriptor-leaf";
-const ROOT_NODE_DOMAIN: &str = "nixcache/merkle/v8/root-node";
-const ROOT_ROOT_DOMAIN: &str = "nixcache/merkle/v8/root-root";
-const EMPTY_SUBTREE_DOMAIN: &str = "nixcache/merkle/v8/empty-subtree";
+const ENTRY_LEAF_DOMAIN: &str = "nixcache/merkle/v9/entry-leaf";
+const SHARD_NODE_DOMAIN: &str = "nixcache/merkle/v9/shard-node";
+const SHARD_ROOT_DOMAIN: &str = "nixcache/merkle/v9/shard-root";
+const DESCRIPTOR_LEAF_DOMAIN: &str = "nixcache/merkle/v9/descriptor-leaf";
+const ROOT_NODE_DOMAIN: &str = "nixcache/merkle/v9/root-node";
+const ROOT_ROOT_DOMAIN: &str = "nixcache/merkle/v9/root-root";
+const EMPTY_SUBTREE_DOMAIN: &str = "nixcache/merkle/v9/empty-subtree";
 
 type DigestBytes = [u8; 32];
 
@@ -107,7 +107,7 @@ pub fn partition_hashes_by_shard(hashes: &[StoreHash]) -> HashMap<u16, Vec<Store
     partitioned
 }
 
-/// 计算单个分片内部所有条目的 v8 分层 Merkle 散列值。
+/// 计算单个分片内部所有条目的 v9 分层 Merkle 散列值。
 ///
 /// 条目按 StoreHash 的 canonical 字典序排序。每个条目先生成叶子，之后
 /// 使用带层级和基数标记的二叉树归并；最终再将 shard 身份包进 shard root。
@@ -176,7 +176,7 @@ fn entry_leaf_hash(hash: &StoreHash, entry: &IndexEntry) -> Result<DigestBytes, 
     }))
 }
 
-/// 计算 1024 个分片的 v8 全局 Merkle Root Hash。
+/// 计算 1024 个分片的 v9 全局 Merkle Root Hash。
 ///
 /// 输入必须恰好包含 ID 为 `0..1023` 的唯一描述符集合；输入顺序不参与结果。
 pub fn compute_merkle_root(shards: &[ShardDescriptor]) -> Result<String, CoreError> {
@@ -471,9 +471,9 @@ mod tests {
         layered_root,
     };
     use crate::{
-        IndexEntry, NarDigest, NarInfoMeta, OriginMetadata, ShardDataPayload, ShardDescriptor,
-        ShardedArchCacheIndexData, StoreHash, SystemArch, compute_merkle_root,
-        compute_shard_merkle_hash, diff_shard_descriptors,
+        CacheIndexRoot, IndexEntry, NarDigest, NarInfoMeta, OriginMetadata, ShardDataPayload,
+        ShardDescriptor, StoreHash, SystemArch, compute_merkle_root, compute_shard_merkle_hash,
+        diff_shard_descriptors,
     };
 
     #[test]
@@ -514,13 +514,13 @@ mod tests {
     #[test]
     fn layered_tree_uses_unary_nodes_for_odd_levels() {
         let leaves = [[1_u8; 32], [2_u8; 32], [3_u8; 32]];
-        let domain = "nixcache/merkle/v8/test-node";
+        let domain = "nixcache/merkle/v9/test-node";
         let root = layered_root(&leaves, domain);
         let reordered = [leaves[0], leaves[2], leaves[1]];
 
         assert_eq!(
             format_digest(layered_root(&[], domain)),
-            "sha256:a29cb2cea7dffa50c8a1ce50831bb44a8902fc40dcf4dfab2727b9db2326af86"
+            "sha256:39a929548414e2e4d39b5e06d42f8f9c14c24777fd47b0edefe4ca3254fa9e37"
         );
         assert_eq!(
             format_digest(layered_root(&leaves[..1], domain)),
@@ -528,11 +528,11 @@ mod tests {
         );
         assert_eq!(
             format_digest(layered_root(&leaves[..2], domain)),
-            "sha256:23e2c55626733d650f9277ea075ab71b68b1183f4f40f92603388c0294286bb5"
+            "sha256:539215756c3692e7db3f8793ffbb9ba1b2cd64cc5b922dc57605c575e38bc655"
         );
         assert_eq!(
             format_digest(root),
-            "sha256:d5fddcc9925acb83f9b4cb4c64dbcad2aa4f668bfa7db7b9e713d3cf2233688f"
+            "sha256:c25e57ca1d5694da080cba45fbf7bb9fb794c9673750f62479c90f6f11858422"
         );
 
         assert_ne!(root, layered_root(&reordered, domain));
@@ -693,7 +693,7 @@ mod tests {
 
     #[test]
     fn root_is_order_independent_but_requires_a_complete_set() {
-        let root = ShardedArchCacheIndexData::new(SystemArch::X86_64Linux, "repo", "registry");
+        let root = CacheIndexRoot::new("repo", "registry");
         let expected = compute_merkle_root(&root.shards).unwrap();
         let mut reversed = root.shards.clone();
         reversed.reverse();
@@ -743,7 +743,7 @@ mod tests {
 
     #[test]
     fn diff_compares_full_descriptors_by_id() {
-        let root = ShardedArchCacheIndexData::new(SystemArch::X86_64Linux, "repo", "registry");
+        let root = CacheIndexRoot::new("repo", "registry");
         let mut changed = root.shards.clone();
         changed[7].compressed_size = 1;
         changed[7].uncompressed_size = 1;

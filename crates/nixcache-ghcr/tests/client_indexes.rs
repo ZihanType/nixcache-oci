@@ -1,0 +1,90 @@
+use nixcache_ghcr::{
+    CacheIndexRoot, IndexEntry, MockRouterTransport, NarInfoMeta, OciClient, ShardDataPayload,
+    ShardDescriptor, StoreHash, SystemArch,
+};
+
+#[tokio::test]
+async fn sharded_root_and_shard_data_round_trip() {
+    let client = OciClient::with_transport(
+        "ghcr.io",
+        "test/repo",
+        "",
+        true,
+        MockRouterTransport::default(),
+        Default::default(),
+    )
+    .unwrap();
+    let hash = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsw").unwrap();
+    let shard_id = hash.shard_id();
+    let mut shard = ShardDataPayload::new(shard_id).unwrap();
+    shard.entries.insert(
+        hash,
+        IndexEntry {
+            name: "pkg".to_string(),
+            system: Some(SystemArch::X86_64Linux),
+            narinfo_meta: NarInfoMeta {
+                store_path: "/nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-pkg".to_string(),
+                nar_basename: "pkg.nar.xz".to_string(),
+                nar_hash: "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
+                    .to_string(),
+                ..Default::default()
+            },
+            nar_digest: nixcache_core::NarDigest::new_sha256(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            )
+            .unwrap(),
+            nar_size: 100,
+            added: "2026-08-29T00:00:00Z".to_string(),
+            ..Default::default()
+        },
+    );
+    let (shard_digest, compressed_size, uncompressed_size) =
+        client.indexes().push_shard_data(&shard).await.unwrap();
+    let descriptor = ShardDescriptor::new(
+        shard_id,
+        shard_digest.clone(),
+        compressed_size,
+        uncompressed_size,
+        shard.len(),
+        shard.compute_merkle_hash().unwrap(),
+    )
+    .unwrap();
+    let fetched_shard = client.indexes().get_shard_data(&descriptor).await.unwrap();
+    assert_eq!(fetched_shard.shard_id, shard_id);
+    assert_eq!(fetched_shard.entries.len(), 1);
+
+    let mut root = CacheIndexRoot::new("test/repo", "ghcr.io");
+
+    root.shards[usize::from(shard_id)] = descriptor;
+    root.recalculate_merkle_root().unwrap();
+    let indexes = client.indexes();
+    assert!(
+        indexes
+            .commit("cache-index", &root, "invalid-ledger")
+            .await
+            .is_err()
+    );
+    assert!(
+        indexes
+            .get_sharded_root("cache-index")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    indexes.write_initial_marker("marker").await.unwrap();
+    let (marker, _) = indexes.get_image_manifest("marker").await.unwrap().unwrap();
+    assert!(indexes.is_initial_marker(&marker));
+    assert!(indexes.get_sharded_root("marker").await.is_err());
+    let mut wrong_repo = root.clone();
+    wrong_repo.repo = "test/other".into();
+    assert!(
+        indexes
+            .commit(
+                "cache-index",
+                &wrong_repo,
+                &format!("sha256:{}", "0".repeat(64))
+            )
+            .await
+            .is_err()
+    );
+}

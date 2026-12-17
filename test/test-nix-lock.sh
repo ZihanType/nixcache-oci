@@ -15,7 +15,7 @@ fi
 nix flake check --no-build --no-update-lock-file --all-systems .
 nix flake check --no-build --no-update-lock-file --all-systems path:./examples/flake
 
-for package in cache-proxy cache-builder cache-proxy-bin cache-builder-bin; do
+for package in nixcache nixcache-bin; do
     legacy=$(nix-instantiate --option experimental-features '' default.nix -A "$package")
     flake=$(nix eval --raw --no-update-lock-file ".#$package.drvPath")
     if [[ "$legacy" != "$flake" ]]; then

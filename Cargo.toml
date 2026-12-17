@@ -1,24 +1,17 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/nixcache-utils",
+    "crates/nixcache",
     "crates/nixcache-core",
-    "crates/nixcache-cli",
-    "crates/nixcache-oci",
-    "crates/nixcache-proxy",
-    "crates/nixcache-builder",
+    "crates/nixcache-ghcr",
     "crates/nixcache-worker",
-    "crates/nixcache-oci-backend",
     "test/sharding_scale",
 ]
 
 [workspace.dependencies]
-# Workspace crates
-nixcache-cli = { path = "crates/nixcache-cli", default-features = false }
 nixcache-core = { path = "crates/nixcache-core", default-features = false }
-nixcache-oci = { path = "crates/nixcache-oci", default-features = false }
-nixcache-oci-backend = { path = "crates/nixcache-oci-backend", default-features = false }
-nixcache-utils = { path = "crates/nixcache-utils", default-features = false }
+nixcache-ghcr = { path = "crates/nixcache-ghcr", default-features = false }
+rmp-serde = { version = "1.3.1", default-features = false }
 
 # Async runtime & networking
 axum = { version = "0.8.9", default-features = false }

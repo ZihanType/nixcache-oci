@@ -20,11 +20,12 @@ let
       ./test/sharding_scale
     ];
   };
-  buildTool = { pname, postInstall ? "" }: rustPackages.rustPlatform.buildRustPackage {
-    inherit pname src postInstall;
-    version = "0.1.0";
+  tool = rustPackages.rustPlatform.buildRustPackage {
+    inherit src;
+    pname = "nixcache";
+    version = (builtins.fromTOML (builtins.readFile ./crates/nixcache/Cargo.toml)).package.version;
     cargoLock.lockFile = ./Cargo.lock;
-    buildAndTestSubdir = "crates/${pname}";
+    buildAndTestSubdir = "crates/nixcache";
     preBuild = ''
       export HOME=$(mktemp -d)
     '';
@@ -38,49 +39,22 @@ let
     SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
   };
   packages = {
-    cache-proxy = buildTool { pname = "nixcache-proxy"; };
-    cache-builder = buildTool {
-      pname = "nixcache-builder";
-      postInstall = ''
-        ln -s ${packages.cache-proxy}/bin/nixcache-proxy $out/bin/nixcache-proxy
-      '';
-    };
-
-    cache-proxy-bin = import ./nix/binary.nix { inherit pkgs; pname = "nixcache-proxy"; };
-    cache-builder-bin = import ./nix/binary.nix { inherit pkgs; pname = "nixcache-builder"; };
+    nixcache = tool;
+    # 主版本切换前没有新格式的发行产物，不把旧工具伪装成新版。
+    nixcache-bin = if (builtins.fromJSON (builtins.readFile ./nix/binaries.json)) ? nixcache
+      then import ./nix/binary.nix { inherit pkgs; }
+      else builtins.trace "尚未发布 nixcache 单文件工具，暂从当前源码构建" tool;
   };
 in
 {
   rustVersion = rustPackages.rustc.version;
-
-  # Legacy & top-level package shortcuts for convenience
-  inherit (packages) cache-proxy cache-builder cache-proxy-bin cache-builder-bin;
-
-  # Align with flake output structure
+  inherit (packages) nixcache nixcache-bin;
   inherit packages;
-
-  apps = {
-    cache-proxy = {
-      type = "app";
-      program = "${packages.cache-proxy}/bin/nixcache-proxy";
-      meta.description = "启动基于 GHCR 的 Nix 二进制缓存代理";
-    };
-    cache-builder = {
-      type = "app";
-      program = "${packages.cache-builder}/bin/nixcache-builder";
-      meta.description = "构建 Nix 软件包并管理 GHCR 缓存";
-    };
-    cache-proxy-bin = {
-      type = "app";
-      program = "${packages.cache-proxy-bin}/bin/nixcache-proxy";
-      meta.description = "启动预编译的 Nix 二进制缓存代理";
-    };
-    cache-builder-bin = {
-      type = "app";
-      program = "${packages.cache-builder-bin}/bin/nixcache-builder";
-      meta.description = "运行预编译的 Nix 构建和缓存管理工具";
-    };
-  };
+  apps = builtins.mapAttrs (_: package: {
+    type = "app";
+    program = "${package}/bin/nixcache";
+    meta.description = "管理 GHCR 上的 Nix 二进制缓存";
+  }) packages;
 
   nixosModules = {
     default = import ./nix/module.nix;

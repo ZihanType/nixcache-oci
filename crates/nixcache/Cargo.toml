@@ -1,0 +1,39 @@
+[package]
+name = "nixcache"
+version = "3.3.1"
+edition = "2024"
+
+[features]
+test-ghcr = ["nixcache-ghcr/test-ghcr"]
+
+[dependencies]
+nixcache-ghcr = { workspace = true }
+arc-swap = { workspace = true }
+async-compression = { workspace = true, features = ["tokio", "zstd"] }
+axum = { workspace = true, features = ["http1", "http2", "json", "tokio"] }
+base64 = { workspace = true, features = ["alloc"] }
+bytes = { workspace = true, features = ["std"] }
+clap = { workspace = true, features = ["derive", "env", "error-context", "help", "std", "usage"] }
+futures-util = { workspace = true, features = ["alloc"] }
+mimalloc = { workspace = true }
+nixcache-core = { workspace = true }
+num_cpus = { workspace = true }
+reqwest = { workspace = true, features = ["json", "rustls", "stream"] }
+ring = { workspace = true }
+scc = { workspace = true }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
+thiserror = { workspace = true, features = ["std"] }
+time = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { workspace = true, features = ["io"] }
+tracing = { workspace = true, features = ["std"] }
+tracing-subscriber = { workspace = true, features = ["fmt"] }
+
+[dev-dependencies]
+nixcache-ghcr = { workspace = true, features = ["test-ghcr"] }
+http-body-util = { workspace = true }
+tempfile = { workspace = true, features = ["getrandom"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tower = { workspace = true, features = ["util"] }
+wiremock = { workspace = true }

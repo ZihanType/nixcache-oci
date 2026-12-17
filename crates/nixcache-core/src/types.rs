@@ -18,10 +18,9 @@ use crate::{
     timestamp,
 };
 
-pub const SCHEMA_VERSION_V8: u32 = 8;
-pub const CACHE_INDEX_VERSION: u32 = SCHEMA_VERSION_V8;
-pub const RUN_SESSION_VERSION: u32 = 6;
-pub const RECEIPT_VERSION: u32 = 8;
+pub const SCHEMA_VERSION_V9: u32 = 9;
+pub const CACHE_INDEX_VERSION: u32 = SCHEMA_VERSION_V9;
+pub const RECEIPT_VERSION: u32 = 9;
 pub const NUM_SHARDS: usize = 1024;
 
 pub trait IndexValidationLimits {
@@ -965,17 +964,7 @@ impl<'de> Deserialize<'de> for IndexEntry {
     }
 }
 
-/// 构建任务执行摘要元数据
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-pub struct JobSummaryMetadata {
-    pub job_id: String,
-    pub system: SystemArch,
-    pub uploaded_blobs: usize,
-    pub uploaded_bytes: u64,
-    pub timestamp: String,
-}
-
-/// 单个分片描述符 (Schema v8 Merkle Tree 叶子节点)
+/// 单个分片描述符 (Schema v9 Merkle Tree 叶子节点)
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct ShardDescriptor {
     /// 分片前缀编号 (0..1023)
@@ -1112,47 +1101,42 @@ impl<'de> Deserialize<'de> for ShardDescriptor {
     }
 }
 
-/// 单架构全局分片索引根目录 (Schema v8 Root)
+/// 全局分片索引根目录 (Schema v9 Root)
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-pub struct ShardedArchCacheIndexData {
+pub struct CacheIndexRoot {
     pub version: u32,
-    pub system: SystemArch,
     pub repo: String,
     pub registry: String,
     pub generated: String,
     pub public_key: String,
     /// 1024 个分片描述符列表
     pub shards: Vec<ShardDescriptor>,
-    /// 全局 Merkle Root 签名
+    /// 全局 Merkle 根摘要
     pub merkle_root: String,
-    /// 跨分片聚合的活跃 GC Roots 列表
-    pub gc_roots: Vec<StoreHash>,
     pub last_promoted_run: Option<u64>,
 }
 
-impl ShardedArchCacheIndexData {
-    /// 创建一个全新的 Schema v8 单架构分片索引根目录 (包含 1024 个空分片描述符)
-    pub fn new(system: SystemArch, repo: impl Into<String>, registry: impl Into<String>) -> Self {
+impl CacheIndexRoot {
+    /// 创建一个全新的 Schema v9 全局分片索引根目录 (包含 1024 个空分片描述符)
+    pub fn new(repo: impl Into<String>, registry: impl Into<String>) -> Self {
         let mut shards = Vec::with_capacity(NUM_SHARDS);
         for id in 0..NUM_SHARDS {
             shards.push(
                 ShardDescriptor::empty(id as u16)
-                    .expect("the fixed v8 shard range must always be valid"),
+                    .expect("the fixed v9 shard range must always be valid"),
             );
         }
         let merkle_root = compute_merkle_root(&shards)
             .expect("a freshly created complete shard set must have a valid Merkle root");
 
         Self {
-            version: SCHEMA_VERSION_V8,
-            system,
+            version: SCHEMA_VERSION_V9,
             repo: repo.into(),
             registry: registry.into(),
             generated: timestamp::seconds_z(UtcDateTime::now()),
             public_key: String::new(),
             shards,
             merkle_root,
-            gc_roots: Vec::new(),
             last_promoted_run: None,
         }
     }
@@ -1199,14 +1183,9 @@ impl ShardedArchCacheIndexData {
     }
 
     pub fn validate_structure(&self) -> Result<(), CoreError> {
-        if self.version != SCHEMA_VERSION_V8 {
+        if self.version != SCHEMA_VERSION_V9 {
             return Err(CoreError::InvalidIndex {
-                details: format!("version must be {SCHEMA_VERSION_V8}"),
-            });
-        }
-        if !self.system.is_known() {
-            return Err(CoreError::InvalidIndex {
-                details: "root system must be known".to_string(),
+                details: format!("version must be {SCHEMA_VERSION_V9}"),
             });
         }
         if self.repo.trim().is_empty() || self.registry.trim().is_empty() {
@@ -1246,17 +1225,11 @@ impl ShardedArchCacheIndexData {
 
     pub fn validate_for<L: IndexValidationLimits>(
         &self,
-        system: &SystemArch,
         repo: &str,
         registry: &str,
         limits: &L,
     ) -> Result<(), CoreError> {
         self.validate_structure()?;
-        if self.system != *system {
-            return Err(CoreError::InvalidIndex {
-                details: "root system does not match the requested system".to_string(),
-            });
-        }
         if self.repo != repo || self.registry != registry {
             return Err(CoreError::InvalidIndex {
                 details: "root repository or registry does not match the client target".to_string(),
@@ -1280,47 +1253,36 @@ impl ShardedArchCacheIndexData {
                 }
             }
         }
-        if self.gc_roots.len() as u64 > limits.max_gc_roots() {
-            return Err(CoreError::LimitExceeded {
-                target: "GC roots",
-                limit: limits.max_gc_roots(),
-                actual: self.gc_roots.len() as u64,
-            });
-        }
         Ok(())
     }
 }
 
 #[derive(Deserialize)]
-struct ShardedArchCacheIndexDataWire {
+struct CacheIndexRootWire {
     version: u32,
-    system: SystemArch,
     repo: String,
     registry: String,
     generated: String,
     public_key: String,
     shards: Vec<ShardDescriptor>,
     merkle_root: String,
-    gc_roots: Vec<StoreHash>,
     last_promoted_run: Option<u64>,
 }
 
-impl<'de> Deserialize<'de> for ShardedArchCacheIndexData {
+impl<'de> Deserialize<'de> for CacheIndexRoot {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let wire = ShardedArchCacheIndexDataWire::deserialize(deserializer)?;
+        let wire = CacheIndexRootWire::deserialize(deserializer)?;
         let value = Self {
             version: wire.version,
-            system: wire.system,
             repo: wire.repo,
             registry: wire.registry,
             generated: wire.generated,
             public_key: wire.public_key,
             shards: wire.shards,
             merkle_root: wire.merkle_root,
-            gc_roots: wire.gc_roots,
             last_promoted_run: wire.last_promoted_run,
         };
         value
@@ -1347,7 +1309,7 @@ impl ShardDataPayload {
             });
         }
         Ok(Self {
-            version: SCHEMA_VERSION_V8,
+            version: SCHEMA_VERSION_V9,
             shard_id,
             prefix: shard_id_to_prefix(shard_id),
             entries: HashMap::new(),
@@ -1376,9 +1338,9 @@ impl ShardDataPayload {
     }
 
     pub fn validate_structure(&self) -> Result<(), CoreError> {
-        if self.version != SCHEMA_VERSION_V8 {
+        if self.version != SCHEMA_VERSION_V9 {
             return Err(CoreError::InvalidShard {
-                details: format!("version must be {SCHEMA_VERSION_V8}"),
+                details: format!("version must be {SCHEMA_VERSION_V9}"),
             });
         }
         if self.shard_id >= NUM_SHARDS as u16 {
@@ -1419,7 +1381,6 @@ impl ShardDataPayload {
     pub fn validate_for<L: IndexValidationLimits>(
         &self,
         shard_id: u16,
-        system: &SystemArch,
         limits: &L,
     ) -> Result<(), CoreError> {
         self.validate_structure()?;
@@ -1440,12 +1401,7 @@ impl ShardDataPayload {
                 actual: self.entries.len() as u64,
             });
         }
-        for (hash, entry) in &self.entries {
-            if entry.system != Some(*system) {
-                return Err(CoreError::InvalidShard {
-                    details: format!("entry {hash} has a mismatched or missing system"),
-                });
-            }
+        for entry in self.entries.values() {
             if entry.nar_size > limits.max_nar_size() {
                 return Err(CoreError::LimitExceeded {
                     target: "NAR size",
@@ -1625,48 +1581,6 @@ impl BuildReceipt {
                 })?;
         }
         Ok(())
-    }
-
-    /// 执行两个相同架构回执的无损合并
-    pub fn merge_with(&mut self, other: BuildReceipt) -> Result<(), CoreError> {
-        self.validate_origin_consistency()?;
-        other.validate_origin_consistency()?;
-        if self.system != other.system {
-            return Err(CoreError::InvalidReceipt {
-                details: "cannot merge receipts of different architectures".to_string(),
-            });
-        }
-        if self.origin != other.origin {
-            return Err(CoreError::InvalidReceipt {
-                details: "cannot merge receipts with different origins".to_string(),
-            });
-        }
-        self.upload_complete = match (self.upload_complete, other.upload_complete) {
-            (Some(left), Some(right)) => Some(left && right),
-            _ => None,
-        };
-        self.observed_paths = match (self.observed_paths.take(), other.observed_paths) {
-            (Some(mut left), Some(right)) => {
-                left.extend(right);
-                left.sort_unstable();
-                left.dedup();
-                Some(left)
-            }
-            _ => None,
-        };
-        self.new_entries.extend(other.new_entries);
-        self.active_gc_roots.extend(other.active_gc_roots);
-        self.active_gc_roots.sort_unstable();
-        self.active_gc_roots.dedup();
-        self.stats.discovered_outputs += other.stats.discovered_outputs;
-        self.stats.built_paths += other.stats.built_paths;
-        self.stats.uploaded_blobs += other.stats.uploaded_blobs;
-        self.stats.total_bytes_uploaded += other.stats.total_bytes_uploaded;
-        self.stats.substituted_paths += other.stats.substituted_paths;
-        if self.public_key.is_none() {
-            self.public_key = other.public_key;
-        }
-        self.validate_origin_consistency()
     }
 }
 

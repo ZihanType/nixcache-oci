@@ -1,11 +1,11 @@
-name: 'NixCache OCI Tools Installer'
-description: '直接下载并校验 nixcache-builder 和 nixcache-proxy 发行二进制，无需 Nix'
+name: 'NixCache OCI Installer'
+description: '直接下载并校验 nixcache 发行二进制，无需 Nix'
 inputs:
   repository:
     description: '工具源码与发行产物所属仓库'
     default: ${{ github.action_repository }}
   force:
-    description: 'Force re-installation even if nixcache-builder and nixcache-proxy already exist in PATH'
+    description: '即使 PATH 中已有 nixcache 也重新安装'
     required: false
     default: 'false'
   version:
@@ -14,15 +14,15 @@ inputs:
     default: ''
 outputs:
   installed:
-    description: 'Whether installation was performed (true) or skipped because tools already existed (false)'
+    description: '已安装新工具时返回 true，复用已有工具时返回 false'
     value: ${{ steps.install-tools.outputs.installed }}
   bin-path:
-    description: 'Directory path where nixcache tools are installed'
+    description: 'nixcache 可执行文件所在的目录'
     value: ${{ steps.install-tools.outputs.bin-path }}
 runs:
   using: 'composite'
   steps:
-    - name: Install NixCache Tools
+    - name: Install nixcache
       id: install-tools
       shell: bash
       env:

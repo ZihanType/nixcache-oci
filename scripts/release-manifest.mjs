@@ -14,9 +14,10 @@ function entry(name) {
   assert.ok(data.length > 0, name);
   return { url: prefix + name, hash: 'sha256-' + createHash('sha256').update(data).digest('base64') };
 }
-const manifest = { version: revision };
-for (const name of ['nixcache-builder', 'nixcache-proxy']) {
-  manifest[name] = Object.fromEntries(['x86_64-linux', 'aarch64-linux', 'aarch64-darwin'].map(system => [system, entry(name + '-' + system)]));
-}
-manifest['nixcache-worker'] = entry('nixcache-worker.tar.gz');
+const systems = ['x86_64-linux', 'aarch64-linux', 'aarch64-darwin'];
+const manifest = {
+  version: revision,
+  nixcache: Object.fromEntries(systems.map(system => [system, entry('nixcache-' + system)])),
+  'nixcache-worker': entry('nixcache-worker.tar.gz'),
+};
 writeFileSync('nix/binaries.json', JSON.stringify(manifest, null, 2) + '\n');

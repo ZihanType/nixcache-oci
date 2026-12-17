@@ -6,14 +6,14 @@ in {
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = (import ../default.nix { inherit pkgs; }).cache-proxy;
-      defaultText = lib.literalExpression "(import ./default.nix { inherit pkgs; }).cache-proxy";
-      description = "The nixcache-proxy package to use.";
+      default = (import ../default.nix { inherit pkgs; }).nixcache;
+      defaultText = lib.literalExpression "(import ./default.nix { inherit pkgs; }).nixcache";
+      description = "提供代理服务的 nixcache 软件包。";
     };
 
     repo = lib.mkOption {
       type = lib.types.str;
-      default = "shaogme/nixcache-oci";
+      example = "owner/repo";
       description = "GitHub owner/repo hosting the OCI cache.";
     };
 
@@ -74,7 +74,7 @@ in {
         NIXCACHE_INDEX_DIR = "/var/cache/nixcache-proxy";
       };
       serviceConfig = {
-        ExecStart = "${cfg.package}/bin/nixcache-proxy";
+        ExecStart = "${cfg.package}/bin/nixcache proxy";
         Restart = "on-failure";
         DynamicUser = true;
         CacheDirectory = "nixcache-proxy";

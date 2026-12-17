@@ -6,7 +6,7 @@ use crate::{
     },
 };
 use http::{HeaderMap, StatusCode};
-use nixcache_oci::range::{range_headers, validate_partial};
+use nixcache_ghcr::range::{range_headers, validate_partial};
 use std::time::Duration;
 use worker::{
     Delay, EncodeBody, Error, Fetch, Headers, Request, RequestInit, RequestRedirect, Response,

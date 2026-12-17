@@ -1,11 +1,10 @@
 use std::{collections::HashMap, sync::Arc};
 
 use nixcache_core::{
-    NarDigest, ShardDataPayload, ShardDescriptor, ShardedArchCacheIndexData, StoreHash, SystemArch,
-    build_nar_lookup_map, calculate_shard_id, diff_shard_descriptors, extract_nar_basename,
-    extract_store_hash,
+    CacheIndexRoot, NarDigest, ShardDataPayload, ShardDescriptor, StoreHash, build_nar_lookup_map,
+    calculate_shard_id, diff_shard_descriptors, extract_nar_basename, extract_store_hash,
 };
-use nixcache_oci::{GHCR_HOST, OciClient};
+use nixcache_ghcr::{GHCR_HOST, OciClient};
 use serde::{Deserialize, Serialize};
 use worker::{Env, js_sys::Date};
 
@@ -17,31 +16,10 @@ use crate::{
 
 pub type WorkerOciClient = OciClient<WorkerFetchTransport>;
 
-pub const DEFAULT_KV_BINDING: &str = "NIXCACHE_KV";
-
-// 默认禁用 KV 读写，避免过期大索引跨 Wasm 反序列化消耗免费 CPU。
-fn kv_reads_enabled(env: &Env) -> bool {
-    env.var("NIXCACHE_KV_READ")
-        .is_ok_and(|value| value.to_string() == "true")
-}
-
-// 免费套餐默认不写 KV；当前部署也不读取已停止更新的 KV。
-fn kv_writes_enabled(env: &Env) -> bool {
-    env.var("NIXCACHE_KV_WRITE")
-        .is_ok_and(|value| value.to_string() == "true")
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct RefreshResult {
     pub total_entries: usize,
     pub warmed_shards: usize,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct KVCacheWrapper<T> {
-    pub data: T,
-    pub last_refresh: f64,
-    pub manifest_digest: String,
 }
 
 #[derive(Clone, Debug)]
@@ -56,10 +34,8 @@ pub struct NarInfoLookupResult {
 pub struct WorkerProxyConfig {
     pub repo: String,
     pub baseline_tag: String,
-    pub kv_binding: String,
     pub upstream_caches: Vec<String>,
     pub baseline_ttl_secs: u64,
-    pub target_system: SystemArch,
 }
 
 impl Default for WorkerProxyConfig {
@@ -67,10 +43,8 @@ impl Default for WorkerProxyConfig {
         Self {
             repo: String::new(),
             baseline_tag: "cache-index".to_string(),
-            kv_binding: DEFAULT_KV_BINDING.to_string(),
             upstream_caches: vec!["https://cache.nixos.org".to_string()],
-            baseline_ttl_secs: 300,
-            target_system: SystemArch::X86_64Linux,
+            baseline_ttl_secs: 30,
         }
     }
 }
@@ -82,7 +56,6 @@ pub struct RemoteStatus {
     pub registry: String,
     pub repo: String,
     pub baseline_tag: String,
-    pub tier0_hot_entries: usize,
     pub baseline_entries: usize,
     pub total_unique_entries: usize,
     pub index_entries: usize,
@@ -101,7 +74,7 @@ pub struct CacheStore {
 
 impl CacheStore {
     pub fn new(oci_client: WorkerOciClient, config: WorkerProxyConfig) -> Self {
-        let baseline_ttl_ms = (config.baseline_ttl_secs * 1000) as f64;
+        let baseline_ttl_ms = config.baseline_ttl_secs as f64 * 1000.0;
         Self {
             oci_client,
             config,
@@ -115,34 +88,6 @@ impl CacheStore {
 
     pub fn oci_client(&self) -> &WorkerOciClient {
         &self.oci_client
-    }
-
-    fn validate_root(&self, root: &ShardedArchCacheIndexData) -> Result<(), WorkerStoreError> {
-        root.validate_for(
-            &self.config.target_system,
-            &self.config.repo,
-            GHCR_HOST,
-            self.oci_client.limits(),
-        )?;
-        Ok(())
-    }
-
-    fn validate_shard(
-        &self,
-        shard: &ShardDataPayload,
-        descriptor: &ShardDescriptor,
-    ) -> Result<(), WorkerStoreError> {
-        shard.validate_for(
-            descriptor.shard_id,
-            &self.config.target_system,
-            self.oci_client.limits(),
-        )?;
-        // KV 内容必须与 GHCR 描述符一致，旧的空 Map 缓存不能作为有效命中。
-        if shard.len() != descriptor.entry_count {
-            return Err(WorkerStoreError::Core("KV 分片条目数量不匹配".to_string()));
-        }
-        shard.validate_merkle_hash(&descriptor.merkle_hash)?;
-        Ok(())
     }
 
     /// 设置全局远端 GHCR 连通状态
@@ -182,31 +127,19 @@ impl CacheStore {
 
         // 2. Cache Miss: Read-Through SWR 防抖自愈穿透探查
         if WorkerState::global().should_revalidate() {
-            let arch_tag = format!(
-                "{}-{}",
-                self.config.baseline_tag,
-                self.config.target_system.as_str()
-            );
-            let remote_head = match self.oci_client.manifests().head(&arch_tag).await {
-                Ok(Some(h)) => Some(h),
-                Ok(None) => self
-                    .oci_client
-                    .manifests()
-                    .head(&self.config.baseline_tag)
-                    .await
-                    .ok()
-                    .flatten(),
-                Err(_) => None,
-            };
+            let remote_head = self
+                .oci_client
+                .manifests()
+                .head(&self.config.baseline_tag)
+                .await?
+                .filter(|digest| !digest.is_empty())
+                .ok_or_else(|| WorkerStoreError::Core("cache-index unavailable".into()))?;
 
-            if let Some(remote_digest) = remote_head
-                && !remote_digest.is_empty()
-                && remote_digest != manifest_digest
-            {
+            if remote_head != manifest_digest {
                 // 探测到远端存在更新的基线清单摘要，执行轻量自愈刷新
-                if let Ok((refreshed_baseline, new_manifest_digest)) =
-                    self.refresh_baseline_from_ghcr(env).await
-                    && let Some(new_shard_desc) = refreshed_baseline.find_shard_by_id(shard_id)
+                let (refreshed_baseline, new_manifest_digest) =
+                    self.refresh_baseline_from_ghcr(env).await?;
+                if let Some(new_shard_desc) = refreshed_baseline.find_shard_by_id(shard_id)
                     && !new_shard_desc.is_empty()
                     && !new_shard_desc.blob_digest.is_empty()
                 {
@@ -284,10 +217,9 @@ impl CacheStore {
         }
     }
 
-    /// 按需拉取或获取单个分片数据 (L1 Memory -> L2 KV -> L3 GHCR)
     pub async fn get_shard_data(
         &self,
-        env: &Env,
+        _env: &Env,
         shard_desc: &ShardDescriptor,
     ) -> Result<(ShardDataPayload, HashMap<String, NarDigest>), WorkerStoreError> {
         let shard_id = shard_desc.shard_id;
@@ -310,61 +242,11 @@ impl CacheStore {
             return Ok((cached.payload.clone(), cached.nar_lookup.clone()));
         }
 
-        // 2. L2 Cloudflare KV (Content-Addressable: shard_v8_{blob_digest})
-        let kv_key = format!("shard_v8_{}", blob_digest);
-
-        if kv_reads_enabled(env)
-            && let Ok(kv) = env.kv(&self.config.kv_binding)
-            && let Ok(Some(wrapper)) = kv
-                .get(&kv_key)
-                .json::<KVCacheWrapper<ShardDataPayload>>()
-                .await
-        {
-            let payload = wrapper.data;
-            if self.validate_shard(&payload, shard_desc).is_ok() {
-                let nar_lookup = build_nar_lookup_map(&payload.entries);
-
-                let _ = WorkerState::global().mem_shard_cache.upsert_sync(
-                    shard_id,
-                    Arc::new(CachedShardEntry {
-                        payload: payload.clone(),
-                        nar_lookup: nar_lookup.clone(),
-                        blob_digest: blob_digest.to_string(),
-                        expires_at: now + L1_MEM_TTL_MS,
-                    }),
-                );
-                return Ok((payload, nar_lookup));
-            }
-        }
-
         // 3. L3 OCI GHCR
-        match self
-            .oci_client
-            .indexes()
-            .get_shard_data(shard_desc, &self.config.target_system)
-            .await
-        {
+        match self.oci_client.indexes().get_shard_data(shard_desc).await {
             Ok(payload) => {
                 self.set_remote_status(true, None);
                 let nar_lookup = build_nar_lookup_map(&payload.entries);
-
-                if kv_writes_enabled(env)
-                    && let Ok(kv) = env.kv(&self.config.kv_binding)
-                {
-                    let wrapper = KVCacheWrapper {
-                        data: payload.clone(),
-                        last_refresh: now,
-                        manifest_digest: blob_digest.to_string(),
-                    };
-                    let _ = kv
-                        .put(&kv_key, &wrapper)
-                        .map_err(|e| WorkerStoreError::KvPutFailed {
-                            key: kv_key.clone(),
-                            message: e.to_string(),
-                        })?
-                        .execute()
-                        .await;
-                }
 
                 let _ = WorkerState::global().mem_shard_cache.upsert_sync(
                     shard_id,
@@ -380,29 +262,15 @@ impl CacheStore {
             }
             Err(e) => {
                 self.set_remote_status(false, Some(format!("GHCR shard {}: {}", blob_digest, e)));
-                if kv_reads_enabled(env)
-                    && let Ok(kv) = env.kv(&self.config.kv_binding)
-                    && let Ok(Some(wrapper)) = kv
-                        .get(&kv_key)
-                        .json::<KVCacheWrapper<ShardDataPayload>>()
-                        .await
-                {
-                    let payload = wrapper.data;
-                    if self.validate_shard(&payload, shard_desc).is_ok() {
-                        let nar_lookup = build_nar_lookup_map(&payload.entries);
-                        return Ok((payload, nar_lookup));
-                    }
-                }
                 Err(e.into())
             }
         }
     }
 
-    /// 获取生产基线分片根索引 (L1 Memory -> L2 KV -> L3 GHCR，纯粹单原子 baseline_v8_{system})
     pub async fn get_baseline_data(
         &self,
         env: &Env,
-    ) -> Result<(ShardedArchCacheIndexData, String), WorkerStoreError> {
+    ) -> Result<(CacheIndexRoot, String), WorkerStoreError> {
         let now = Date::now();
 
         // 1. L1 Memory Cache
@@ -412,69 +280,19 @@ impl CacheStore {
             return Ok((cached.root.clone(), cached.manifest_digest.clone()));
         }
 
-        // 禁用 KV 时直接回源，避免先反序列化已经过期的根索引。
-        if !kv_reads_enabled(env) {
-            return self.refresh_baseline_from_ghcr(env).await;
-        }
-
-        // 2. L2 Cloudflare KV (单原子 baseline_v8_{system})
-        let kv = env
-            .kv(&self.config.kv_binding)
-            .map_err(|e| WorkerStoreError::KvGetFailed {
-                key: self.config.kv_binding.clone(),
-                message: e.to_string(),
-            })?;
-        let baseline_key = format!("baseline_v8_{}", self.config.target_system.as_str());
-
-        if let Ok(Some(wrapper)) = kv
-            .get(&baseline_key)
-            .json::<KVCacheWrapper<ShardedArchCacheIndexData>>()
-            .await
-        {
-            let root_data = wrapper.data;
-            let manifest_digest = wrapper.manifest_digest;
-            if now - wrapper.last_refresh < self.baseline_ttl_ms
-                && self.validate_root(&root_data).is_ok()
-            {
-                WorkerState::global()
-                    .mem_baseline_cache
-                    .store(Some(Arc::new(CachedBaselineEntry {
-                        root: root_data.clone(),
-                        manifest_digest: manifest_digest.clone(),
-                        expires_at: now + L1_MEM_TTL_MS,
-                    })));
-                return Ok((root_data, manifest_digest));
-            }
-        }
-
-        // 3. L3 OCI GHCR
-        match self.refresh_baseline_from_ghcr(env).await {
-            Ok(res) => Ok(res),
-            Err(e) => {
-                if let Ok(Some(wrapper)) = kv
-                    .get(&baseline_key)
-                    .json::<KVCacheWrapper<ShardedArchCacheIndexData>>()
-                    .await
-                    && self.validate_root(&wrapper.data).is_ok()
-                {
-                    return Ok((wrapper.data, wrapper.manifest_digest));
-                }
-                Err(e)
-            }
-        }
+        self.refresh_baseline_from_ghcr(env).await
     }
-
     async fn refresh_baseline_from_ghcr(
         &self,
-        env: &Env,
-    ) -> Result<(ShardedArchCacheIndexData, String), WorkerStoreError> {
+        _env: &Env,
+    ) -> Result<(CacheIndexRoot, String), WorkerStoreError> {
         let now = Date::now();
         let old_cached = WorkerState::global().mem_baseline_cache.load_full();
 
         let fetch_root = self
             .oci_client
             .indexes()
-            .get_sharded_root(&self.config.baseline_tag, &self.config.target_system)
+            .get_sharded_root(&self.config.baseline_tag)
             .await;
 
         let (root_data, manifest_digest) = match fetch_root {
@@ -483,22 +301,14 @@ impl CacheStore {
                 (data, digest)
             }
             Ok(None) => {
-                self.set_remote_status(true, None);
-                (
-                    ShardedArchCacheIndexData::new(
-                        self.config.target_system,
-                        &self.config.repo,
-                        GHCR_HOST,
-                    ),
-                    String::new(),
-                )
+                self.set_remote_status(false, Some("cache-index unavailable".into()));
+                return Err(WorkerStoreError::Core("cache-index unavailable".into()));
             }
             Err(e) => {
                 self.set_remote_status(false, Some(format!("GHCR baseline root: {}", e)));
                 return Err(e.into());
             }
         };
-        self.validate_root(&root_data)?;
 
         // 比对新旧基线 Merkle Root 与 Shards 描述符，淘汰已失效分片
         if let Some(old_b) = old_cached
@@ -510,36 +320,12 @@ impl CacheStore {
             }
         }
 
-        if kv_writes_enabled(env) {
-            let kv =
-                env.kv(&self.config.kv_binding)
-                    .map_err(|e| WorkerStoreError::KvGetFailed {
-                        key: self.config.kv_binding.clone(),
-                        message: e.to_string(),
-                    })?;
-            let baseline_key = format!("baseline_v8_{}", self.config.target_system.as_str());
-
-            let wrapper = KVCacheWrapper {
-                data: root_data.clone(),
-                last_refresh: now,
-                manifest_digest: manifest_digest.clone(),
-            };
-            let _ = kv
-                .put(&baseline_key, &wrapper)
-                .map_err(|e| WorkerStoreError::KvPutFailed {
-                    key: baseline_key.clone(),
-                    message: e.to_string(),
-                })?
-                .execute()
-                .await;
-        }
-
         WorkerState::global()
             .mem_baseline_cache
             .store(Some(Arc::new(CachedBaselineEntry {
                 root: root_data.clone(),
                 manifest_digest: manifest_digest.clone(),
-                expires_at: now + L1_MEM_TTL_MS,
+                expires_at: now + self.baseline_ttl_ms,
             })));
 
         Ok((root_data, manifest_digest))
@@ -553,23 +339,6 @@ impl CacheStore {
         let old_shards = if let Some(cached) = WorkerState::global().mem_baseline_cache.load_full()
         {
             cached.root.shards.clone()
-        } else if kv_reads_enabled(env)
-            && let Ok(kv) = env.kv(&self.config.kv_binding)
-        {
-            let baseline_key = format!("baseline_v8_{}", self.config.target_system.as_str());
-            if let Ok(Some(wrapper)) = kv
-                .get(&baseline_key)
-                .json::<KVCacheWrapper<ShardedArchCacheIndexData>>()
-                .await
-            {
-                if self.validate_root(&wrapper.data).is_ok() {
-                    wrapper.data.shards
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            }
         } else {
             Vec::new()
         };
@@ -581,11 +350,7 @@ impl CacheStore {
             Err(e) => {
                 errors.push(format!("Baseline: {}", e));
                 (
-                    ShardedArchCacheIndexData::new(
-                        self.config.target_system,
-                        &self.config.repo,
-                        GHCR_HOST,
-                    ),
+                    CacheIndexRoot::new(&self.config.repo, GHCR_HOST),
                     String::new(),
                 )
             }
@@ -633,25 +398,7 @@ impl CacheStore {
         let baseline_res = self.get_baseline_data(env).await;
         let (baseline_count, manifest_digest, generated) = match baseline_res {
             Ok((ref b, ref digest)) => (b.total_entries(), digest.clone(), b.generated.clone()),
-            Err(_) => {
-                let baseline_key = format!("baseline_v8_{}", self.config.target_system.as_str());
-                let kv_data = match kv_reads_enabled(env).then(|| env.kv(&self.config.kv_binding)) {
-                    Some(Ok(kv)) => kv
-                        .get(&baseline_key)
-                        .json::<KVCacheWrapper<ShardedArchCacheIndexData>>()
-                        .await
-                        .ok()
-                        .flatten(),
-                    _ => None,
-                };
-                match kv_data {
-                    Some(w) if self.validate_root(&w.data).is_ok() => {
-                        (w.data.total_entries(), w.manifest_digest, w.data.generated)
-                    }
-                    None => (0, String::new(), String::new()),
-                    Some(_) => (0, String::new(), String::new()),
-                }
-            }
+            Err(_) => (0, String::new(), String::new()),
         };
 
         let remote_state = WorkerState::global().remote_status.load();
@@ -666,7 +413,6 @@ impl CacheStore {
             registry: GHCR_HOST.into(),
             repo: self.config.repo.clone(),
             baseline_tag: self.config.baseline_tag.clone(),
-            tier0_hot_entries: 0,
             baseline_entries: baseline_count,
             total_unique_entries: total_unique,
             index_entries: total_unique,
@@ -684,9 +430,8 @@ mod tests {
     use std::collections::HashMap;
 
     use nixcache_core::{
-        IndexEntry, NarDigest, NarInfoMeta, SCHEMA_VERSION_V8, ShardDataPayload,
-        ShardedArchCacheIndexData, StoreHash, SystemArch, build_nar_lookup_map,
-        diff_shard_descriptors,
+        CacheIndexRoot, IndexEntry, NarDigest, NarInfoMeta, SCHEMA_VERSION_V9, ShardDataPayload,
+        StoreHash, SystemArch, build_nar_lookup_map, diff_shard_descriptors,
     };
 
     use super::{RemoteStatus, WorkerProxyConfig};
@@ -732,7 +477,6 @@ mod tests {
             registry: "ghcr.io".to_string(),
             repo: "test/repo".to_string(),
             baseline_tag: "cache-index-e2e".to_string(),
-            tier0_hot_entries: 0,
             baseline_entries: 3,
             total_unique_entries: 3,
             index_entries: 3,
@@ -752,24 +496,22 @@ mod tests {
     fn test_worker_proxy_config_default() {
         let config = WorkerProxyConfig::default();
         assert_eq!(config.baseline_tag, "cache-index");
-        assert_eq!(config.kv_binding, "NIXCACHE_KV");
-        assert_eq!(config.baseline_ttl_secs, 300);
-        assert_eq!(config.target_system, SystemArch::X86_64Linux);
+        assert_eq!(config.baseline_ttl_secs, 30);
     }
 
     #[test]
-    fn test_schema_v8_sharding_serialization() {
-        let root = ShardedArchCacheIndexData::new(SystemArch::X86_64Linux, "test/repo", "ghcr.io");
-        assert_eq!(root.version, SCHEMA_VERSION_V8);
+    fn test_schema_v9_sharding_serialization() {
+        let root = CacheIndexRoot::new("test/repo", "ghcr.io");
+        assert_eq!(root.version, SCHEMA_VERSION_V9);
         assert_eq!(root.shards.len(), 1024);
 
         let shard = ShardDataPayload::new(0).unwrap();
-        assert_eq!(shard.version, SCHEMA_VERSION_V8);
+        assert_eq!(shard.version, SCHEMA_VERSION_V9);
     }
 
     #[test]
     fn test_merkle_diff_invalidation() {
-        let root1 = ShardedArchCacheIndexData::new(SystemArch::X86_64Linux, "test/repo", "ghcr.io");
+        let root1 = CacheIndexRoot::new("test/repo", "ghcr.io");
         let mut root2 = root1.clone();
 
         root2.shards[0].blob_digest =

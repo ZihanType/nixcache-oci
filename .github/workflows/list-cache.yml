@@ -91,20 +91,20 @@ jobs:
 
           if [[ "$MODE" == "top_size" ]]; then
             echo ">>> Inspecting Top Heavy Cache Entries"
-            nixcache-builder list --all --sort-by size --sort-order desc "${ARGS[@]}"
+            nixcache list --all --sort-by size --sort-order desc "${ARGS[@]}"
           elif [[ "$MODE" == "recent" ]]; then
             echo ">>> Inspecting Recent 24h Cache Entries"
-            nixcache-builder list --newer-than 24h --sort-by date --sort-order desc "${ARGS[@]}"
+            nixcache list --newer-than 24h --sort-by date --sort-order desc "${ARGS[@]}"
           elif [[ "$MODE" == "outputs" ]]; then
             echo ">>> Inspecting nixcache-oci Flake Outputs Closure"
-            nixcache-builder list --flake-path . "${ARGS[@]}"
+            nixcache list --flake-path . --attributes nixcache "${ARGS[@]}"
           elif [[ "$MODE" == "filter" ]]; then
             echo ">>> Inspecting Filtered Entries with Patterns: $PATTERNS"
             if [[ -n "$PATTERNS" ]]; then
               ARGS+=(--patterns "$PATTERNS")
             fi
-            nixcache-builder list "${ARGS[@]}"
+            nixcache list "${ARGS[@]}"
           else
             echo ">>> Inspecting All Baseline Cache Entries"
-            nixcache-builder list --all "${ARGS[@]}"
+            nixcache list --all "${ARGS[@]}"
           fi

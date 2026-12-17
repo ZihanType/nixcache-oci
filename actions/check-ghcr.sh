@@ -13,6 +13,8 @@ reject_setting() {
 [[ -z "${NIXCACHE_REGISTRY_KIND+x}" ]] || reject_setting NIXCACHE_REGISTRY_KIND
 
 if [[ -n "${REMOVED_DELETE_BLOBS+x}" ]]; then
+    [[ "$REMOVED_POLICY" == __unset__ ]] || reject_setting policy
+    [[ -z "${NIXCACHE_GC_POLICY+x}" ]] || reject_setting NIXCACHE_GC_POLICY
     [[ "$REMOVED_DELETE_BLOBS" == __unset__ ]] || reject_setting delete-blobs
     [[ "$REMOVED_STRICT" == __unset__ ]] || reject_setting strict
     [[ -z "${NIXCACHE_DELETE_BLOBS+x}" ]] || reject_setting NIXCACHE_DELETE_BLOBS

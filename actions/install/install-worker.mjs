@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const manifest = JSON.parse(await readFile(new URL('../../nix/binaries.json', import.meta.url), 'utf8'));
+assert.ok(manifest.nixcache, '当前发行清单没有新版 nixcache，无法安装配套 Worker 核心');
 const core = manifest['nixcache-worker'];
 assert.ok(core?.url && /^sha256-/.test(core.hash), '当前工具发行版尚未包含 Worker 核心');
 assert.equal(new URL(core.url).protocol, 'https:');

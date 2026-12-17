@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nixcache_core::{
-    CoreError, IndexEntry, NarDigest, NarInfo, NarInfoMeta, ShardDataPayload, ShardDescriptor,
-    ShardedArchCacheIndexData, StoreHash, SystemArch,
+    CacheIndexRoot, CacheSelector, CoreError, IndexEntry, NarDigest, NarInfo, NarInfoMeta,
+    NarInfoParseError, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch,
+    evaluate_cache_query,
 };
-use serde_json::{Value, json};
+use serde_json::{Value, from_str, from_value, json, to_value};
 
 const NIX_HASH: &str = "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0";
 const OCI_HEX: &str = "0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0";
@@ -62,7 +63,7 @@ fn nar_digest_accepts_only_canonical_sha256() {
             "accepted invalid digest {value}"
         );
     }
-    assert!(serde_json::from_str::<NarDigest>(&format!("\"md5:{OCI_HEX}\"")).is_err());
+    assert!(from_str::<NarDigest>(&format!("\"md5:{OCI_HEX}\"")).is_err());
 }
 
 #[test]
@@ -104,40 +105,39 @@ fn narinfo_validates_fields_before_building_metadata() {
     }
     assert!(matches!(
         NarInfo::parse(&format!("{valid}NarSize: 20\n")),
-        Err(nixcache_core::NarInfoParseError::DuplicateField("NarSize"))
+        Err(NarInfoParseError::DuplicateField("NarSize"))
     ));
     assert!(matches!(
         NarInfo::parse("StorePath /nix/store/foo"),
-        Err(nixcache_core::NarInfoParseError::MalformedLine(_))
+        Err(NarInfoParseError::MalformedLine(_))
     ));
 }
 
 #[test]
 fn nested_metadata_deserialization_is_strict() {
     let hash = store_hash();
-    let mut value = serde_json::to_value(meta(&hash, "hello")).unwrap();
+    let mut value = to_value(meta(&hash, "hello")).unwrap();
     value["nar_hash"] = Value::String("sha256:short".to_string());
-    assert!(serde_json::from_value::<NarInfoMeta>(value).is_err());
+    assert!(from_value::<NarInfoMeta>(value).is_err());
 
-    let mut value = serde_json::to_value(entry(&hash, "hello")).unwrap();
+    let mut value = to_value(entry(&hash, "hello")).unwrap();
     value["nar_size"] = json!(0);
-    assert!(serde_json::from_value::<IndexEntry>(value).is_err());
+    assert!(from_value::<IndexEntry>(value).is_err());
 }
 
 #[test]
 fn root_and_payload_deserialization_validate_structure() {
     let hash = store_hash();
-    let mut root = ShardedArchCacheIndexData::new(SystemArch::X86_64Linux, "owner/repo", "ghcr.io");
-    root.gc_roots.push(hash.clone());
+    let root = CacheIndexRoot::new("owner/repo", "ghcr.io");
     root.validate_structure().unwrap();
 
-    let mut root_value = serde_json::to_value(&root).unwrap();
+    let mut root_value = to_value(&root).unwrap();
     root_value["version"] = json!(6);
-    assert!(serde_json::from_value::<ShardedArchCacheIndexData>(root_value).is_err());
+    assert!(from_value::<CacheIndexRoot>(root_value).is_err());
 
-    let mut bad_root = serde_json::to_value(&root).unwrap();
-    bad_root["system"] = json!("unknown");
-    assert!(serde_json::from_value::<ShardedArchCacheIndexData>(bad_root).is_err());
+    let mut bad_root = to_value(&root).unwrap();
+    bad_root["shards"] = json!([]);
+    assert!(from_value::<CacheIndexRoot>(bad_root).is_err());
 
     let payload = ShardDataPayload::with_entries(
         hash.shard_id(),
@@ -145,22 +145,21 @@ fn root_and_payload_deserialization_validate_structure() {
     )
     .unwrap();
     payload.validate_structure().unwrap();
-    let round_trip: ShardDataPayload =
-        serde_json::from_value(serde_json::to_value(&payload).unwrap()).unwrap();
+    let round_trip: ShardDataPayload = from_value(to_value(&payload).unwrap()).unwrap();
     assert_eq!(round_trip, payload);
 
-    let mut bad_payload = serde_json::to_value(&payload).unwrap();
+    let mut bad_payload = to_value(&payload).unwrap();
     bad_payload["entries"][hash.as_str()]["narinfo_meta"]["store_path"] =
         json!("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-other");
-    assert!(serde_json::from_value::<ShardDataPayload>(bad_payload).is_err());
+    assert!(from_value::<ShardDataPayload>(bad_payload).is_err());
 
     let mut bad_descriptor = ShardDescriptor::empty(0).unwrap();
     bad_descriptor.entry_count = 1;
     bad_descriptor.blob_digest = "sha256:bad".to_string();
-    let mut descriptor_value = serde_json::to_value(&bad_descriptor).unwrap();
+    let mut descriptor_value = to_value(&bad_descriptor).unwrap();
     descriptor_value["blob_digest"] =
         json!("md5:1111111111111111111111111111111111111111111111111111111111111111");
-    assert!(serde_json::from_value::<ShardDescriptor>(descriptor_value).is_err());
+    assert!(from_value::<ShardDescriptor>(descriptor_value).is_err());
 }
 
 #[test]
@@ -173,9 +172,9 @@ fn dependency_graph_does_not_silently_skip_invalid_references() {
         .push("not-a-store-reference".to_string());
     entries.insert(hash, item);
 
-    let selector = nixcache_core::CacheSelector::all(std::collections::HashSet::new());
+    let selector = CacheSelector::all(HashSet::new());
     assert!(matches!(
-        nixcache_core::evaluate_cache_query(&entries, &HashMap::new(), &selector),
+        evaluate_cache_query(&entries, &selector),
         Err(CoreError::Type(_))
     ));
 }

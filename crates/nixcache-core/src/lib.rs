@@ -1,10 +1,8 @@
 pub mod bloom;
 pub mod error;
 pub mod filter;
-pub mod gc;
 pub mod lookup;
 pub mod narinfo;
-pub mod purge;
 pub mod retention;
 pub mod sharding;
 pub mod timestamp;
@@ -14,18 +12,12 @@ pub use bloom::{BloomFilter, FastBlockedBloomFilter, murmur3_x64_128};
 pub use error::{BloomError, CoreError, NarInfoParseError, TypeError};
 pub use filter::{
     CacheQueryResult, CacheSelector, CascadeMode, FilterPredicates, SelectionScope, SizeFilter,
-    SortBy, SortOrder, TimeFilter, evaluate_arch_cache_query, evaluate_cache_query,
-    matches_pattern,
+    SortBy, SortOrder, TimeFilter, evaluate_cache_query, matches_pattern,
 };
-pub use gc::{GcEvaluationResult, evaluate_gc, evaluate_multi_arch_gc};
 pub use lookup::{
     build_nar_lookup_map, extract_nar_basename, extract_store_hash, extract_store_hash_str,
 };
 pub use narinfo::NarInfo;
-pub use purge::{
-    PurgeEvaluationResult, PurgedBlob, evaluate_arch_cache_purge, evaluate_cache_purge,
-    prune_broken_gc_roots,
-};
 pub use retention::{NarArtifact, UploadLedger};
 pub use sharding::{
     NIX_BASE32_ALPHABET, calculate_shard_id, calculate_shard_id_from_str, compute_merkle_root,
@@ -34,10 +26,10 @@ pub use sharding::{
     shard_id_to_prefix_bytes,
 };
 pub use types::{
-    BuildReceipt, BuildStats, CACHE_INDEX_VERSION, IndexEntry, IndexValidationLimits,
-    JobSummaryMetadata, NUM_SHARDS, NarDigest, NarInfoMeta, OriginMetadata, RECEIPT_VERSION,
-    RUN_SESSION_VERSION, SCHEMA_VERSION_V8, ShardDataPayload, ShardDescriptor,
-    ShardedArchCacheIndexData, StoreHash, SystemArch, validate_store_path,
+    BuildReceipt, BuildStats, CACHE_INDEX_VERSION, CacheIndexRoot, IndexEntry,
+    IndexValidationLimits, NUM_SHARDS, NarDigest, NarInfoMeta, OriginMetadata, RECEIPT_VERSION,
+    SCHEMA_VERSION_V9, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch,
+    validate_store_path,
 };
 
 #[cfg(test)]
@@ -45,20 +37,18 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use sha2::{Digest, Sha256};
-    use time::{SignedDuration, UtcDateTime};
 
     use super::{
-        BloomError, BloomFilter, BuildReceipt, BuildStats, CACHE_INDEX_VERSION, CacheQueryResult,
-        CacheSelector, CascadeMode, CoreError, FastBlockedBloomFilter, FilterPredicates,
-        IndexEntry, JobSummaryMetadata, NIX_BASE32_ALPHABET, NUM_SHARDS, NarDigest, NarInfo,
-        NarInfoMeta, NarInfoParseError, OriginMetadata, RECEIPT_VERSION, SCHEMA_VERSION_V8,
-        SelectionScope, ShardDataPayload, ShardDescriptor, ShardedArchCacheIndexData, SizeFilter,
-        StoreHash, SystemArch, TimeFilter, TypeError, build_nar_lookup_map, calculate_shard_id,
+        BloomError, BloomFilter, BuildReceipt, BuildStats, CACHE_INDEX_VERSION, CacheIndexRoot,
+        CacheQueryResult, CacheSelector, CascadeMode, CoreError, FastBlockedBloomFilter,
+        FilterPredicates, IndexEntry, NIX_BASE32_ALPHABET, NUM_SHARDS, NarDigest, NarInfo,
+        NarInfoMeta, NarInfoParseError, OriginMetadata, RECEIPT_VERSION, SCHEMA_VERSION_V9,
+        SelectionScope, ShardDataPayload, ShardDescriptor, SizeFilter, StoreHash, SystemArch,
+        TimeFilter, TypeError, build_nar_lookup_map, calculate_shard_id,
         calculate_shard_id_from_str, compute_merkle_root, compute_shard_merkle_hash,
-        diff_shard_descriptors, evaluate_arch_cache_purge, evaluate_arch_cache_query,
-        evaluate_cache_purge, evaluate_cache_query, evaluate_gc, evaluate_multi_arch_gc,
-        extract_nar_basename, extract_store_hash, extract_store_hash_str, matches_pattern,
-        nix_base32_char, nix_base32_val, partition_entries_by_shard, shard_id_to_prefix, timestamp,
+        diff_shard_descriptors, evaluate_cache_query, extract_nar_basename, extract_store_hash,
+        extract_store_hash_str, matches_pattern, nix_base32_char, nix_base32_val,
+        partition_entries_by_shard, shard_id_to_prefix, timestamp,
     };
 
     fn test_digest(label: &str) -> NarDigest {
@@ -476,15 +466,13 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
     }
 
     #[test]
-    fn test_schema_v8_structures_and_serialization() {
-        let mut root_index =
-            ShardedArchCacheIndexData::new(SystemArch::X86_64Linux, "owner/repo", "ghcr.io");
-        assert_eq!(root_index.version, SCHEMA_VERSION_V8);
+    fn test_schema_v9_structures_and_serialization() {
+        let mut root_index = CacheIndexRoot::new("owner/repo", "ghcr.io");
+        assert_eq!(root_index.version, SCHEMA_VERSION_V9);
         assert_eq!(root_index.shards.len(), NUM_SHARDS);
         assert_eq!(root_index.total_entries(), 0);
 
         let h1 = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsw").unwrap();
-        root_index.gc_roots.push(h1.clone());
 
         let target_shard = root_index.find_shard_mut(&h1).expect("Shard exists");
         target_shard.entry_count = 1;
@@ -497,14 +485,12 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         root_index.recalculate_merkle_root().unwrap();
 
         let json = serde_json::to_string(&root_index).expect("Serialize root index");
-        let deserialized: ShardedArchCacheIndexData =
+        let deserialized: CacheIndexRoot =
             serde_json::from_str(&json).expect("Deserialize root index");
 
-        assert_eq!(deserialized.version, SCHEMA_VERSION_V8);
-        assert_eq!(deserialized.system, SystemArch::X86_64Linux);
+        assert_eq!(deserialized.version, SCHEMA_VERSION_V9);
         assert_eq!(deserialized.total_entries(), 1);
         assert_eq!(deserialized.shards.len(), NUM_SHARDS);
-        assert_eq!(deserialized.gc_roots, vec![h1.clone()]);
         assert_eq!(deserialized.merkle_root, root_index.merkle_root);
         assert!(!deserialized.is_shard_empty(&h1));
         let h_empty = StoreHash::parse("00000000000000000000000000000001").unwrap();
@@ -533,71 +519,9 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         );
         let payload_json = serde_json::to_string(&payload).unwrap();
         let loaded_payload: ShardDataPayload = serde_json::from_str(&payload_json).unwrap();
-        assert_eq!(loaded_payload.version, SCHEMA_VERSION_V8);
+        assert_eq!(loaded_payload.version, SCHEMA_VERSION_V9);
         assert_eq!(loaded_payload.shard_id, 838);
         assert_eq!(loaded_payload.len(), 1);
-
-        // BuildReceipt merge_with
-        let mut receipt1 = BuildReceipt::new(
-            SystemArch::X86_64Linux,
-            "owner/repo".to_string(),
-            "2026-08-29T10:00:00Z".to_string(),
-            Some("key1".to_string()),
-            HashMap::from([(h1.clone(), IndexEntry::default())]),
-            vec![h1.clone()],
-            BuildStats {
-                discovered_outputs: 1,
-                built_paths: 1,
-                substituted_paths: 0,
-                uploaded_blobs: 1,
-                total_bytes_uploaded: 500,
-            },
-            None,
-        )
-        .expect("test receipt should be constructible");
-
-        let h2 = StoreHash::parse("00000000000000000000000000000002").unwrap();
-        let receipt2 = BuildReceipt::new(
-            SystemArch::X86_64Linux,
-            "owner/repo".to_string(),
-            "2026-08-29T10:01:00Z".to_string(),
-            None,
-            HashMap::from([(h2.clone(), IndexEntry::default())]),
-            vec![h2.clone()],
-            BuildStats {
-                discovered_outputs: 2,
-                built_paths: 1,
-                substituted_paths: 1,
-                uploaded_blobs: 2,
-                total_bytes_uploaded: 1000,
-            },
-            None,
-        )
-        .expect("test receipt should be constructible");
-
-        receipt1
-            .merge_with(receipt2)
-            .expect("matching test receipts should merge");
-        assert_eq!(receipt1.new_entries.len(), 2);
-        assert_eq!(receipt1.active_gc_roots.len(), 2);
-        assert_eq!(receipt1.stats.discovered_outputs, 3);
-        assert_eq!(receipt1.stats.built_paths, 2);
-        assert_eq!(receipt1.stats.substituted_paths, 1);
-        assert_eq!(receipt1.stats.uploaded_blobs, 3);
-        assert_eq!(receipt1.stats.total_bytes_uploaded, 1500);
-        assert_eq!(receipt1.public_key.as_deref(), Some("key1"));
-
-        // JobSummaryMetadata
-        let job_summary = JobSummaryMetadata {
-            job_id: "build-1".to_string(),
-            system: SystemArch::X86_64Linux,
-            uploaded_blobs: 2,
-            uploaded_bytes: 2048,
-            timestamp: "2026-08-30T10:00:00Z".to_string(),
-        };
-        let js_json = serde_json::to_string(&job_summary).unwrap();
-        let loaded_js: JobSummaryMetadata = serde_json::from_str(&js_json).unwrap();
-        assert_eq!(loaded_js.job_id, "build-1");
 
         // BuildReceipt
         let receipt = BuildReceipt::new(
@@ -621,128 +545,7 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         )
         .expect("test receipt should be constructible");
         assert_eq!(receipt.version, RECEIPT_VERSION);
-        assert_eq!(CACHE_INDEX_VERSION, SCHEMA_VERSION_V8);
-    }
-
-    #[test]
-    fn test_gc_evaluation() {
-        let root_app = StoreHash::parse("sp3sj3kyaz322v3ns73ajkkfag3j2b36").unwrap();
-        let shared_dep = StoreHash::parse("cmx4c1d0l5m4li5hc5xlcidhlmmll150").unwrap();
-        let sub_dep = StoreHash::parse("xjwp9207mj47128pdjcpr2h75jl7i2qp").unwrap();
-        let orphan_old = StoreHash::parse("0rihhxi48r908drl09i0hdil899h8xr4").unwrap();
-        let orphan_new = StoreHash::parse("ryqbmnw31f0vxn439y8b5nc3ifhvdnl3").unwrap();
-
-        let mut entries = HashMap::new();
-        let now = UtcDateTime::now();
-        let sixty_days_ago = timestamp::precise_offset(now - SignedDuration::days(60));
-        let five_days_ago = timestamp::precise_offset(now - SignedDuration::days(5));
-
-        entries.insert(
-            root_app.clone(),
-            IndexEntry {
-                name: "root-app".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-root-app", root_app),
-                    nar_basename: "root-app.nar.xz".to_string(),
-                    references: vec![format!("{}-shared-dep", shared_dep)],
-                    ..Default::default()
-                },
-                nar_digest: test_digest("root-blob"),
-                nar_size: 100,
-                added: sixty_days_ago.clone(),
-                origin: None,
-            },
-        );
-
-        entries.insert(
-            shared_dep.clone(),
-            IndexEntry {
-                name: "shared-dep".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-shared-dep", shared_dep),
-                    nar_basename: "shared-dep.nar.xz".to_string(),
-                    references: vec![format!("{}-sub-dep", sub_dep)],
-                    ..Default::default()
-                },
-                nar_digest: test_digest("dep-blob"),
-                nar_size: 100,
-                added: sixty_days_ago.clone(),
-                origin: None,
-            },
-        );
-
-        entries.insert(
-            sub_dep.clone(),
-            IndexEntry {
-                name: "sub-dep".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-sub-dep", sub_dep),
-                    nar_basename: "sub-dep.nar.xz".to_string(),
-                    references: vec![],
-                    ..Default::default()
-                },
-                nar_digest: test_digest("sub-blob"),
-                nar_size: 100,
-                added: sixty_days_ago.clone(),
-                origin: None,
-            },
-        );
-
-        entries.insert(
-            orphan_old.clone(),
-            IndexEntry {
-                name: "orphan-old".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-orphan-old", orphan_old),
-                    nar_basename: "orphan-old.nar.xz".to_string(),
-                    references: vec![],
-                    ..Default::default()
-                },
-                nar_digest: test_digest("old-blob"),
-                nar_size: 100,
-                added: sixty_days_ago,
-                origin: None,
-            },
-        );
-
-        entries.insert(
-            orphan_new.clone(),
-            IndexEntry {
-                name: "orphan-new".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-orphan-new", orphan_new),
-                    nar_basename: "orphan-new.nar.xz".to_string(),
-                    references: vec![],
-                    ..Default::default()
-                },
-                nar_digest: test_digest("new-blob"),
-                nar_size: 100,
-                added: five_days_ago,
-                origin: None,
-            },
-        );
-
-        let gc_roots = vec![root_app.clone()];
-        let cutoff = now - SignedDuration::days(30);
-
-        let result = evaluate_gc(&entries, &gc_roots, &cutoff).unwrap();
-        assert_eq!(result.deleted_hashes, vec![orphan_old]);
-        assert_eq!(result.kept_entries.len(), 4);
-        assert!(result.kept_entries.contains_key(&root_app));
-        assert!(result.kept_entries.contains_key(&shared_dep));
-        assert!(result.kept_entries.contains_key(&sub_dep));
-        assert!(result.kept_entries.contains_key(&orphan_new));
-        assert_eq!(result.reachable_roots.len(), 3);
-
-        let mut multi_roots = HashMap::new();
-        multi_roots.insert(SystemArch::X86_64Linux, vec![root_app.clone()]);
-        let multi_result = evaluate_multi_arch_gc(&entries, &multi_roots, &cutoff).unwrap();
-        assert_eq!(multi_result.deleted_hashes, result.deleted_hashes);
+        assert_eq!(CACHE_INDEX_VERSION, SCHEMA_VERSION_V9);
     }
 
     #[test]
@@ -803,607 +606,12 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
             patterns: vec!["*rust*".to_string()],
             ..Default::default()
         });
-        let query_res: CacheQueryResult =
-            evaluate_cache_query(&entries, &HashMap::new(), &selector).unwrap();
+        let query_res: CacheQueryResult = evaluate_cache_query(&entries, &selector).unwrap();
         assert_eq!(query_res.matched_entries.len(), 1);
         assert_eq!(query_res.unmatched_entries.len(), 1);
         assert_eq!(query_res.matched_bytes, 1000);
         assert_eq!(query_res.unmatched_bytes, 2000);
         assert_eq!(query_res.final_matched_hashes, vec![hash1.clone()]);
-
-        let arch_query_res =
-            evaluate_arch_cache_query(&entries, &[], SystemArch::X86_64Linux, &selector).unwrap();
-        assert_eq!(arch_query_res.matched_entries.len(), 1);
-    }
-
-    #[test]
-    fn test_purge_all_clears_everything() {
-        let hash1 = StoreHash::parse("blamgln5vwadzwndb4a5g4nmvcaxzcnx").unwrap();
-        let hash2 = StoreHash::parse("g8f1kharg0fr38s1gqfik0a9ghf93qsi").unwrap();
-
-        let mut entries = HashMap::new();
-        entries.insert(
-            hash1.clone(),
-            IndexEntry {
-                name: "pkg1".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-pkg1", hash1),
-                    nar_basename: "pkg1.nar.xz".to_string(),
-                    ..Default::default()
-                },
-                nar_digest: test_digest("blob1"),
-                nar_size: 1000,
-                added: "2026-08-29T10:00:00Z".to_string(),
-                origin: None,
-            },
-        );
-        entries.insert(
-            hash2.clone(),
-            IndexEntry {
-                name: "pkg2".to_string(),
-                system: Some(SystemArch::Aarch64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-pkg2", hash2),
-                    nar_basename: "pkg2.nar.xz".to_string(),
-                    ..Default::default()
-                },
-                nar_digest: test_digest("blob2"),
-                nar_size: 2000,
-                added: "2026-08-29T10:00:00Z".to_string(),
-                origin: None,
-            },
-        );
-
-        let mut gc_roots = HashMap::new();
-        gc_roots.insert(SystemArch::X86_64Linux, vec![hash1.clone()]);
-        gc_roots.insert(SystemArch::Aarch64Linux, vec![hash2.clone()]);
-
-        let selector = CacheSelector::all(HashSet::new());
-
-        let result = evaluate_cache_purge(&entries, &gc_roots, &selector).unwrap();
-        assert!(result.kept_entries.is_empty());
-        assert_eq!(result.purged_entries.len(), 2);
-        assert_eq!(result.purged_hashes.len(), 2);
-        assert_eq!(result.purged_blobs.len(), 2);
-        assert_eq!(result.estimated_freed_bytes, 3000);
-        assert!(result.updated_gc_roots.is_empty());
-
-        let arch_result =
-            evaluate_arch_cache_purge(&entries, &[hash1], SystemArch::X86_64Linux, &selector)
-                .unwrap();
-        assert_eq!(arch_result.purged_entries.len(), 2);
-    }
-
-    #[test]
-    fn test_purge_exact_preserves_dependents() {
-        let app = StoreHash::parse("sp3sj3kyaz322v3ns73ajkkfag3j2b36").unwrap();
-        let lib_a = StoreHash::parse("inh3dflbrnq3mywv1n03xf4b9n835ycv").unwrap();
-        let core = StoreHash::parse("fvpnng72fkpynppsfbp6nz7jf3pfn7pa").unwrap();
-
-        let mut entries = HashMap::new();
-        let mut gc_roots = HashMap::new();
-        gc_roots.insert(SystemArch::X86_64Linux, vec![app.clone()]);
-
-        entries.insert(
-            app.clone(),
-            IndexEntry {
-                name: "app".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-app", app),
-                    nar_basename: "app.nar.xz".to_string(),
-                    references: vec![format!("{}-liba", lib_a)],
-                    ..Default::default()
-                },
-                nar_digest: test_digest("blob-app"),
-                nar_size: 500,
-                added: "2026-08-29T10:00:00Z".to_string(),
-                origin: None,
-            },
-        );
-
-        entries.insert(
-            lib_a.clone(),
-            IndexEntry {
-                name: "liba".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-liba", lib_a),
-                    nar_basename: "liba.nar.xz".to_string(),
-                    references: vec![format!("{}-core", core)],
-                    ..Default::default()
-                },
-                nar_digest: test_digest("blob-liba"),
-                nar_size: 300,
-                added: "2026-08-29T10:00:00Z".to_string(),
-                origin: None,
-            },
-        );
-
-        entries.insert(
-            core.clone(),
-            IndexEntry {
-                name: "core".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-core", core),
-                    nar_basename: "core.nar.xz".to_string(),
-                    references: vec![],
-                    ..Default::default()
-                },
-                nar_digest: test_digest("blob-core"),
-                nar_size: 200,
-                added: "2026-08-29T10:00:00Z".to_string(),
-                origin: None,
-            },
-        );
-
-        let mut hashes = HashSet::new();
-        hashes.insert(lib_a.clone());
-
-        let selector = CacheSelector::filtered(FilterPredicates {
-            store_hashes: hashes,
-            ..Default::default()
-        })
-        .with_cascade(CascadeMode::Exact);
-
-        let result = evaluate_cache_purge(&entries, &gc_roots, &selector).unwrap();
-        assert_eq!(result.purged_hashes, vec![lib_a.clone()]);
-        assert_eq!(result.estimated_freed_bytes, 300);
-        assert!(result.kept_entries.contains_key(&app));
-        assert!(result.kept_entries.contains_key(&core));
-
-        // GC Roots 同步修剪：因为 app 依赖的 lib_a 被删除，app 发生断链，app 被从 roots 剔除
-        assert!(result.updated_gc_roots.is_empty());
-    }
-
-    #[test]
-    fn test_purge_cascade_dependents_invalidates_closure() {
-        let app = StoreHash::parse("sp3sj3kyaz322v3ns73ajkkfag3j2b36").unwrap();
-        let lib_a = StoreHash::parse("inh3dflbrnq3mywv1n03xf4b9n835ycv").unwrap();
-        let core = StoreHash::parse("fvpnng72fkpynppsfbp6nz7jf3pfn7pa").unwrap();
-
-        let mut entries = HashMap::new();
-        let mut gc_roots = HashMap::new();
-        gc_roots.insert(SystemArch::X86_64Linux, vec![app.clone()]);
-
-        entries.insert(
-            app.clone(),
-            IndexEntry {
-                name: "app".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-app", app),
-                    nar_basename: "app.nar.xz".to_string(),
-                    references: vec![format!("{}-liba", lib_a)],
-                    ..Default::default()
-                },
-                nar_digest: test_digest("blob-app"),
-                nar_size: 500,
-                added: "2026-08-29T10:00:00Z".to_string(),
-                origin: None,
-            },
-        );
-
-        entries.insert(
-            lib_a.clone(),
-            IndexEntry {
-                name: "liba".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-liba", lib_a),
-                    nar_basename: "liba.nar.xz".to_string(),
-                    references: vec![format!("{}-core", core)],
-                    ..Default::default()
-                },
-                nar_digest: test_digest("blob-liba"),
-                nar_size: 300,
-                added: "2026-08-29T10:00:00Z".to_string(),
-                origin: None,
-            },
-        );
-
-        entries.insert(
-            core.clone(),
-            IndexEntry {
-                name: "core".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-core", core),
-                    nar_basename: "core.nar.xz".to_string(),
-                    references: vec![],
-                    ..Default::default()
-                },
-                nar_digest: test_digest("blob-core"),
-                nar_size: 200,
-                added: "2026-08-29T10:00:00Z".to_string(),
-                origin: None,
-            },
-        );
-
-        let mut hashes = HashSet::new();
-        hashes.insert(lib_a.clone());
-
-        let selector = CacheSelector::filtered(FilterPredicates {
-            store_hashes: hashes,
-            ..Default::default()
-        })
-        .with_cascade(CascadeMode::Dependents);
-
-        let result = evaluate_cache_purge(&entries, &gc_roots, &selector).unwrap();
-        assert_eq!(result.purged_entries.len(), 2);
-        assert!(result.purged_entries.contains_key(&lib_a));
-        assert!(result.purged_entries.contains_key(&app));
-        assert!(result.kept_entries.contains_key(&core));
-        assert_eq!(result.estimated_freed_bytes, 800);
-        assert!(result.updated_gc_roots.is_empty());
-    }
-
-    #[test]
-    fn test_purge_cascade_transitive_and_full_tree() {
-        let app = StoreHash::parse("sp3sj3kyaz322v3ns73ajkkfag3j2b36").unwrap();
-        let lib_a = StoreHash::parse("inh3dflbrnq3mywv1n03xf4b9n835ycv").unwrap();
-        let core = StoreHash::parse("fvpnng72fkpynppsfbp6nz7jf3pfn7pa").unwrap();
-
-        let mut entries = HashMap::new();
-        entries.insert(
-            app.clone(),
-            IndexEntry {
-                name: "app".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-app", app),
-                    nar_basename: "app.nar.xz".to_string(),
-                    references: vec![format!("{}-liba", lib_a)],
-                    ..Default::default()
-                },
-                nar_digest: test_digest("blob-app"),
-                nar_size: 500,
-                added: "2026-08-29T10:00:00Z".to_string(),
-                origin: None,
-            },
-        );
-        entries.insert(
-            lib_a.clone(),
-            IndexEntry {
-                name: "liba".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-liba", lib_a),
-                    nar_basename: "liba.nar.xz".to_string(),
-                    references: vec![format!("{}-core", core)],
-                    ..Default::default()
-                },
-                nar_digest: test_digest("blob-liba"),
-                nar_size: 300,
-                added: "2026-08-29T10:00:00Z".to_string(),
-                origin: None,
-            },
-        );
-        entries.insert(
-            core.clone(),
-            IndexEntry {
-                name: "core".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-core", core),
-                    nar_basename: "core.nar.xz".to_string(),
-                    references: vec![],
-                    ..Default::default()
-                },
-                nar_digest: test_digest("blob-core"),
-                nar_size: 200,
-                added: "2026-08-29T10:00:00Z".to_string(),
-                origin: None,
-            },
-        );
-
-        let mut hashes = HashSet::new();
-        hashes.insert(lib_a.clone());
-
-        // Transitive: lib_a + core
-        let selector_transitive = CacheSelector::filtered(FilterPredicates {
-            store_hashes: hashes.clone(),
-            ..Default::default()
-        })
-        .with_cascade(CascadeMode::Transitive);
-        let res_transitive =
-            evaluate_cache_purge(&entries, &HashMap::new(), &selector_transitive).unwrap();
-        assert_eq!(res_transitive.purged_entries.len(), 2);
-        assert!(res_transitive.purged_entries.contains_key(&lib_a));
-        assert!(res_transitive.purged_entries.contains_key(&core));
-        assert!(res_transitive.kept_entries.contains_key(&app));
-
-        // FullTree: app + lib_a + core
-        let selector_full = CacheSelector::filtered(FilterPredicates {
-            store_hashes: hashes,
-            ..Default::default()
-        })
-        .with_cascade(CascadeMode::FullTree);
-        let res_full = evaluate_cache_purge(&entries, &HashMap::new(), &selector_full).unwrap();
-        assert_eq!(res_full.purged_entries.len(), 3);
-        assert!(res_full.purged_entries.contains_key(&app));
-        assert!(res_full.purged_entries.contains_key(&lib_a));
-        assert!(res_full.purged_entries.contains_key(&core));
-        assert!(res_full.kept_entries.is_empty());
-    }
-
-    #[test]
-    fn test_purge_pattern_and_time_and_size_filter() {
-        let hash_chromium = StoreHash::parse("blamgln5vwadzwndb4a5g4nmvcaxzcnx").unwrap();
-        let hash_small = StoreHash::parse("yb766zpjy37f677ayv7n6gp2yk7y6p7s").unwrap();
-        let hash_old = StoreHash::parse("0rihhxi48r908drl09i0hdil899h8xr4").unwrap();
-
-        let mut entries = HashMap::new();
-        entries.insert(
-            hash_chromium.clone(),
-            IndexEntry {
-                name: "chromium-120.0".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-chromium-120.0", hash_chromium),
-                    nar_basename: "chromium-120.0.nar.xz".to_string(),
-                    ..Default::default()
-                },
-                nar_digest: test_digest("blob-chromium"),
-                nar_size: 500_000_000,
-                added: "2026-08-25T10:00:00Z".to_string(),
-                origin: Some(OriginMetadata {
-                    run_id: Some(1001),
-                    job_id: Some("build-x86".to_string()),
-                }),
-            },
-        );
-
-        entries.insert(
-            hash_small.clone(),
-            IndexEntry {
-                name: "small-lib".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-small-lib", hash_small),
-                    nar_basename: "small-lib.nar.xz".to_string(),
-                    ..Default::default()
-                },
-                nar_digest: test_digest("blob-small"),
-                nar_size: 1_000,
-                added: "2026-08-29T10:00:00Z".to_string(),
-                origin: Some(OriginMetadata {
-                    run_id: Some(1002),
-                    job_id: Some("build-x86".to_string()),
-                }),
-            },
-        );
-
-        entries.insert(
-            hash_old.clone(),
-            IndexEntry {
-                name: "old-lib".to_string(),
-                system: Some(SystemArch::Aarch64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-old-lib", hash_old),
-                    nar_basename: "old-lib.nar.xz".to_string(),
-                    ..Default::default()
-                },
-                nar_digest: test_digest("blob-old"),
-                nar_size: 2_000,
-                added: "2026-07-01T10:00:00Z".to_string(),
-                origin: None,
-            },
-        );
-
-        // Pattern filter
-        let selector_pat = CacheSelector::filtered(FilterPredicates {
-            patterns: vec!["*chromium*".to_string()],
-            ..Default::default()
-        })
-        .with_cascade(CascadeMode::Exact);
-        let res_pat = evaluate_cache_purge(&entries, &HashMap::new(), &selector_pat).unwrap();
-        assert_eq!(res_pat.purged_hashes, vec![hash_chromium.clone()]);
-
-        // Size filter: MinBytes(100MB)
-        let selector_size = CacheSelector::filtered(FilterPredicates {
-            size_filter: Some(SizeFilter::MinBytes(100_000_000)),
-            ..Default::default()
-        })
-        .with_cascade(CascadeMode::Exact);
-        let res_size = evaluate_cache_purge(&entries, &HashMap::new(), &selector_size).unwrap();
-        assert_eq!(res_size.purged_hashes, vec![hash_chromium.clone()]);
-
-        // Time filter: Before 2026-08-01
-        let selector_time = CacheSelector::filtered(FilterPredicates {
-            time_filter: Some(TimeFilter::Before(
-                timestamp::parse("2026-08-01T00:00:00Z").unwrap(),
-            )),
-            ..Default::default()
-        })
-        .with_cascade(CascadeMode::Exact);
-        let res_time = evaluate_cache_purge(&entries, &HashMap::new(), &selector_time).unwrap();
-        assert_eq!(res_time.purged_hashes, vec![hash_old.clone()]);
-
-        // System filter
-        let mut sys_filter = HashSet::new();
-        sys_filter.insert(SystemArch::Aarch64Linux);
-        let selector_sys = CacheSelector::filtered(FilterPredicates {
-            systems: sys_filter,
-            patterns: vec!["*lib*".to_string()],
-            ..Default::default()
-        })
-        .with_cascade(CascadeMode::Exact);
-        let res_sys = evaluate_cache_purge(&entries, &HashMap::new(), &selector_sys).unwrap();
-        assert_eq!(res_sys.purged_hashes, vec![hash_old.clone()]);
-    }
-
-    #[test]
-    fn test_purge_gc_roots_resynchronization() {
-        let root_x86 = StoreHash::parse("2zb2sbvnjpbsakby2gbjsvv6j7baa3bf").unwrap();
-        let root_arm = StoreHash::parse("inh3dflbrnq3mywv1n03xf4b9n835ycv").unwrap();
-        let dep_x86 = StoreHash::parse("3c2d7cfdk42mp4f53w2x7wfxkl25plfm").unwrap();
-
-        let mut entries = HashMap::new();
-        let mut gc_roots = HashMap::new();
-        gc_roots.insert(SystemArch::X86_64Linux, vec![root_x86.clone()]);
-        gc_roots.insert(SystemArch::Aarch64Linux, vec![root_arm.clone()]);
-
-        entries.insert(
-            root_x86.clone(),
-            IndexEntry {
-                name: "root-x86".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-root-x86", root_x86),
-                    nar_basename: "root-x86.nar.xz".to_string(),
-                    references: vec![format!("{}-dep-x86", dep_x86)],
-                    ..Default::default()
-                },
-                nar_digest: test_digest("blob-root-x86"),
-                nar_size: 100,
-                added: "2026-08-29T10:00:00Z".to_string(),
-                origin: None,
-            },
-        );
-
-        entries.insert(
-            dep_x86.clone(),
-            IndexEntry {
-                name: "dep-x86".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-dep-x86", dep_x86),
-                    nar_basename: "dep-x86.nar.xz".to_string(),
-                    references: vec![],
-                    ..Default::default()
-                },
-                nar_digest: test_digest("blob-dep-x86"),
-                nar_size: 100,
-                added: "2026-08-29T10:00:00Z".to_string(),
-                origin: None,
-            },
-        );
-
-        entries.insert(
-            root_arm.clone(),
-            IndexEntry {
-                name: "root-arm".to_string(),
-                system: Some(SystemArch::Aarch64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-root-arm", root_arm),
-                    nar_basename: "root-arm.nar.xz".to_string(),
-                    references: vec![],
-                    ..Default::default()
-                },
-                nar_digest: test_digest("blob-root-arm"),
-                nar_size: 100,
-                added: "2026-08-29T10:00:00Z".to_string(),
-                origin: None,
-            },
-        );
-
-        // Purge dep_x86 with Exact mode
-        let mut hashes = HashSet::new();
-        hashes.insert(dep_x86.clone());
-        let selector = CacheSelector::filtered(FilterPredicates {
-            store_hashes: hashes,
-            ..Default::default()
-        })
-        .with_cascade(CascadeMode::Exact);
-
-        let result = evaluate_cache_purge(&entries, &gc_roots, &selector).unwrap();
-        // root_x86 should be pruned because its dependency dep_x86 was purged!
-        // root_arm should remain untouched!
-        assert_eq!(
-            result.updated_gc_roots.get(&SystemArch::Aarch64Linux),
-            Some(&vec![root_arm])
-        );
-        assert_eq!(result.updated_gc_roots.get(&SystemArch::X86_64Linux), None);
-    }
-
-    #[test]
-    fn test_purge_with_protect_gc_roots() {
-        let root_app = StoreHash::parse("sp3sj3kyaz322v3ns73ajkkfag3j2b36").unwrap();
-        let shared_dep = StoreHash::parse("cmx4c1d0l5m4li5hc5xlcidhlmmll150").unwrap();
-        let orphan_old = StoreHash::parse("0rihhxi48r908drl09i0hdil899h8xr4").unwrap();
-
-        let mut entries = HashMap::new();
-        let mut gc_roots = HashMap::new();
-        gc_roots.insert(SystemArch::X86_64Linux, vec![root_app.clone()]);
-
-        let sixty_days_ago =
-            timestamp::precise_offset(UtcDateTime::now() - SignedDuration::days(60));
-
-        entries.insert(
-            root_app.clone(),
-            IndexEntry {
-                name: "root-app".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-root-app", root_app),
-                    nar_basename: "root-app.nar.xz".to_string(),
-                    references: vec![format!("{}-shared-dep", shared_dep)],
-                    ..Default::default()
-                },
-                nar_digest: test_digest("root-blob"),
-                nar_size: 100,
-                added: sixty_days_ago.clone(),
-                origin: None,
-            },
-        );
-
-        entries.insert(
-            shared_dep.clone(),
-            IndexEntry {
-                name: "shared-dep".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-shared-dep", shared_dep),
-                    nar_basename: "shared-dep.nar.xz".to_string(),
-                    references: vec![],
-                    ..Default::default()
-                },
-                nar_digest: test_digest("dep-blob"),
-                nar_size: 100,
-                added: sixty_days_ago.clone(),
-                origin: None,
-            },
-        );
-
-        entries.insert(
-            orphan_old.clone(),
-            IndexEntry {
-                name: "orphan-old".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-orphan-old", orphan_old),
-                    nar_basename: "orphan-old.nar.xz".to_string(),
-                    references: vec![],
-                    ..Default::default()
-                },
-                nar_digest: test_digest("old-blob"),
-                nar_size: 100,
-                added: sixty_days_ago,
-                origin: None,
-            },
-        );
-
-        // When protect_gc_roots is true, root_app and shared_dep must be protected even if older_than / patterns match
-        let cutoff = UtcDateTime::now() - SignedDuration::days(30);
-        let selector = CacheSelector::filtered(FilterPredicates {
-            time_filter: Some(TimeFilter::Before(cutoff)),
-            ..Default::default()
-        })
-        .with_protect_gc_roots(true)
-        .with_cascade(CascadeMode::Exact);
-
-        let result = evaluate_cache_purge(&entries, &gc_roots, &selector).unwrap();
-        assert_eq!(result.purged_hashes, vec![orphan_old]);
-        assert_eq!(result.kept_entries.len(), 2);
-        assert!(result.kept_entries.contains_key(&root_app));
-        assert!(result.kept_entries.contains_key(&shared_dep));
-        assert_eq!(
-            result.updated_gc_roots.get(&SystemArch::X86_64Linux),
-            Some(&vec![root_app])
-        );
     }
 
     #[test]
@@ -1430,9 +638,7 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         assert!(!predicates.is_empty());
         assert!(predicates.has_item_filters());
 
-        let selector = CacheSelector::filtered(predicates)
-            .with_cascade(CascadeMode::Dependents)
-            .with_protect_gc_roots(true);
+        let selector = CacheSelector::filtered(predicates).with_cascade(CascadeMode::Dependents);
 
         assert!(matches!(selector.scope, SelectionScope::Filtered(_)));
 
@@ -1441,7 +647,6 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         assert!(desc.contains("patterns=[*foo*]"));
         assert!(desc.contains("systems=[x86_64-linux]"));
         assert!(desc.contains("min_size=1024B"));
-        assert!(desc.contains("protect_gc_roots=true"));
         assert!(desc.contains("cascade=dependents"));
 
         let all_sel = CacheSelector::all(systems);

@@ -6,12 +6,11 @@ mod transport;
 pub use error::WorkerStoreError;
 mod nar;
 use nar::download;
-use nixcache_core::SystemArch;
-use nixcache_oci::{GHCR_HOST, OciReadLimits, RegistryCredentials, canonical_repository};
+use nixcache_ghcr::{GHCR_HOST, OciReadLimits, RegistryCredentials, canonical_repository};
 use worker::{Env, Fetch, Headers, Request, Response, Result, Router, event};
 
 use crate::{
-    store::{CacheStore, DEFAULT_KV_BINDING, WorkerOciClient, WorkerProxyConfig},
+    store::{CacheStore, WorkerOciClient, WorkerProxyConfig},
     transport::WorkerFetchTransport,
 };
 
@@ -47,13 +46,6 @@ pub fn get_worker_config(env: &Env) -> Result<WorkerProxyConfig> {
         .map(|v| v.to_string())
         .unwrap_or_else(|_| "cache-index".to_string());
 
-    let kv_binding = env
-        .var("NIXCACHE_KV_BINDING")
-        .ok()
-        .map(|v| v.to_string())
-        .filter(|binding| !binding.is_empty())
-        .unwrap_or_else(|| DEFAULT_KV_BINDING.to_string());
-
     let upstream_str = env
         .var("NIXCACHE_UPSTREAM_CACHES")
         .or_else(|_| env.var("NIXCACHE_UPSTREAM"))
@@ -64,21 +56,14 @@ pub fn get_worker_config(env: &Env) -> Result<WorkerProxyConfig> {
     let baseline_ttl_secs = env
         .var("NIXCACHE_INDEX_TTL")
         .or_else(|_| env.var("NIXCACHE_BASELINE_TTL"))
-        .map(|v| v.to_string().parse::<u64>().unwrap_or(300))
-        .unwrap_or(300);
-
-    let target_system = env
-        .var("NIXCACHE_SYSTEM")
-        .map(|v| SystemArch::from(v.to_string().as_str()))
-        .unwrap_or(SystemArch::X86_64Linux);
+        .map(|v| v.to_string().parse::<u64>().unwrap_or(30))
+        .unwrap_or(30);
 
     Ok(WorkerProxyConfig {
         repo,
         baseline_tag,
-        kv_binding,
         upstream_caches,
         baseline_ttl_secs,
-        target_system,
     })
 }
 
@@ -239,7 +224,7 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
                 Ok(Some(res)) => {
                     let headers = Headers::new();
                     headers.set("Content-Type", "text/x-nix-narinfo")?;
-                    headers.set("X-NixCache-Version", "6")?;
+                    headers.set("X-NixCache-Version", "9")?;
                     if res.self_healed {
                         headers.set("X-NixCache-Self-Healed", "1")?;
                     } else {
@@ -254,7 +239,7 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
                     return Ok(Response::ok(&res.narinfo_content)?.with_headers(headers));
                 }
                 Ok(None) => {}
-                Err(e) => return Response::error(format!("Failed to query narinfo: {}", e), 500),
+                Err(_) => return Response::error("Index unavailable", 502),
             }
 
             // 2. Fallback to upstream
@@ -272,14 +257,14 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
                 {
                     let headers = resp.headers().clone();
                     headers.set("Content-Type", "text/x-nix-narinfo")?;
-                    headers.set("X-NixCache-Version", "6")?;
+                    headers.set("X-NixCache-Version", "9")?;
                     headers.set("X-NixCache-Self-Healed", "0")?;
                     return Ok(Response::ok(body)?.with_headers(headers));
                 }
             }
 
             let headers = Headers::new();
-            headers.set("X-NixCache-Version", "6")?;
+            headers.set("X-NixCache-Version", "9")?;
             headers.set("X-NixCache-Self-Healed", "0")?;
             Ok(Response::error("narinfo not found", 404)?.with_headers(headers))
         })

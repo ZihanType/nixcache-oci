@@ -7,7 +7,7 @@ pkgs.testers.nixosTest {
 
     services.nixcache-proxy = {
       enable = true;
-      repo = "shaogme/nixcache-oci";
+      repo = "test-owner/test-repo";
       port = 37515;
       requireSignatures = false;
     };

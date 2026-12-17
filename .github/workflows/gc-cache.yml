@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       retention_days:
-        description: 'Delete entries older than N days not in active closure'
+        description: 'Expire entries last published more than N days ago'
         required: false
         default: '30'
         type: string
@@ -28,28 +28,8 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v7
 
-      - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@v23
+      - name: 按成功发布时间回收缓存
+        uses: ./actions/gc
         with:
-          extra-conf: |
-            experimental-features = nix-command flakes
-            trusted-users = root runner
-
-      - name: Install NixCache Tools
-        uses: ./actions/install
-
-      - name: Execute Garbage Collection
-        env:
-          NIXCACHE_REPO: ${{ github.repository }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          RETENTION_DAYS="${{ github.event.inputs.retention_days || '30' }}"
-          DRY_RUN="${{ github.event.inputs.dry_run || 'false' }}"
-
-          ARGS=(--retention-days "$RETENTION_DAYS")
-          if [[ "$DRY_RUN" == "true" ]]; then
-            ARGS+=(--dry-run)
-          fi
-
-          echo ">>> Executing nixcache-builder gc with retention: ${RETENTION_DAYS}d, dry_run: ${DRY_RUN}"
-          nixcache-builder gc "${ARGS[@]}"
+          retention-days: ${{ inputs.retention_days || '30' }}
+          dry-run: ${{ inputs.dry_run && 'true' || 'false' }}

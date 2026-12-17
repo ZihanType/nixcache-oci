@@ -6,7 +6,7 @@ use time::{SignedDuration, UtcDateTime};
 
 use crate::{CoreError, IndexEntry, NarDigest, StoreHash, timestamp};
 
-pub const UPLOAD_LEDGER_VERSION: u32 = 1;
+pub const UPLOAD_LEDGER_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NarArtifact {

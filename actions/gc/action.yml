@@ -1,11 +1,14 @@
 name: 'NixCache OCI Garbage Collector'
-description: 'Perform cross-architecture graph reachability garbage collection on cache-index'
+description: 按最近一次成功发布时间回收过期路径和不再使用的 NAR 版本
 inputs:
   registry:
     description: 已移除，请删除该参数
     default: __unset__
   registry-kind:
     description: 已移除，请删除该参数
+    default: __unset__
+  policy:
+    description: 仅支持按最近成功发布时间回收，请删除该参数
     default: __unset__
   delete-blobs:
     description: 已移除，请删除该参数
@@ -16,10 +19,6 @@ inputs:
   metrics:
     description: 记录请求正文并上传本次尝试的计量
     default: 'false'
-  policy:
-    description: 最近成功发布使用 last-uploaded；reachable 保留旧可达性策略
-    required: false
-    default: reachable
   max-deletions:
     description: 每次最多删除的受控 NAR 包版本数
     required: false
@@ -29,7 +28,7 @@ inputs:
     required: false
     default: 'false'
   retention-days:
-    description: '保留最近 N 天成功发布的条目（last-uploaded），或旧策略的孤立条目期限'
+    description: '保留最近 N 天成功发布的条目'
     required: false
     default: '30'
   dry-run:
@@ -57,17 +56,10 @@ runs:
         CACHE_REPO: ${{ inputs.repo }}
         REMOVED_REGISTRY: ${{ inputs.registry }}
         REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
+        REMOVED_POLICY: ${{ inputs.policy }}
         REMOVED_DELETE_BLOBS: ${{ inputs.delete-blobs }}
         REMOVED_STRICT: ${{ inputs.strict }}
       run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
-    - name: Verify Nix Installation
-      shell: bash
-      run: |
-        if ! command -v nix &> /dev/null; then
-          echo "::error::Nix is not installed. Please use DeterminateSystems/nix-installer-action before calling this action."
-          exit 1
-        fi
-
     - name: Install NixCache Tools
       shell: bash
       run: |
@@ -80,7 +72,6 @@ runs:
       env:
         METRICS: ${{ inputs.metrics }}
         NIXCACHE_METADATA_CACHE_DIR: ${{ runner.temp }}/nixcache-metadata
-        NIXCACHE_GC_POLICY: ${{ inputs.policy }}
         NIXCACHE_MAX_DELETIONS: ${{ inputs.max-deletions }}
         NIXCACHE_CHECK_PERMISSIONS: ${{ inputs.check-permissions }}
         DRY_RUN_INPUT: ${{ inputs.dry-run }}
@@ -104,21 +95,19 @@ runs:
           exit 1
         fi
         EXTRA_ARGS=()
-        if [[ "$NIXCACHE_GC_POLICY" == "last-uploaded" && "$NIXCACHE_CHECK_PERMISSIONS" != "true" ]]; then
+        if [[ "$NIXCACHE_CHECK_PERMISSIONS" != "true" ]]; then
           report=$(mktemp "$RUNNER_TEMP/nixcache-gc-report.XXXXXX")
           printf 'report-file=%s\n' "$report" >> "$GITHUB_OUTPUT"
           EXTRA_ARGS+=(--report-format human --report-file "$report")
         fi
         if [[ "$NIXCACHE_CHECK_PERMISSIONS" == "true" ]]; then
-          # 旧版工具的 reachable 策略会忽略探测开关，仅通过已支持探测的入口调用。
-          NIXCACHE_GC_POLICY=last-uploaded
           EXTRA_ARGS+=(--check-permissions)
         fi
         if [[ "$DRY_RUN_INPUT" == "true" ]]; then
           EXTRA_ARGS+=(--dry-run)
         fi
-        
-        nixcache-builder gc --policy "$NIXCACHE_GC_POLICY" --max-deletions "$NIXCACHE_MAX_DELETIONS" --retention-days "$NIXCACHE_RETENTION_DAYS" "${EXTRA_ARGS[@]}"
+
+        nixcache gc --max-deletions "$NIXCACHE_MAX_DELETIONS" --retention-days "$NIXCACHE_RETENTION_DAYS" "${EXTRA_ARGS[@]}"
 
     - name: 保存本次尝试的上传计量
       if: always() && inputs.metrics == 'true'

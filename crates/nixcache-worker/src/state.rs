@@ -7,7 +7,7 @@ use std::{
 };
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use nixcache_core::{NarDigest, ShardDataPayload, ShardedArchCacheIndexData};
+use nixcache_core::{CacheIndexRoot, NarDigest, ShardDataPayload};
 use scc::HashMap as SccHashMap;
 use worker::js_sys::Date;
 
@@ -33,7 +33,7 @@ impl Default for RemoteHealthState {
 
 #[derive(Clone, Debug)]
 pub struct CachedBaselineEntry {
-    pub root: ShardedArchCacheIndexData,
+    pub root: CacheIndexRoot,
     pub manifest_digest: String,
     pub expires_at: f64,
 }
@@ -46,7 +46,7 @@ pub struct CachedShardEntry {
     pub expires_at: f64,
 }
 
-/// 收敛的 Worker 全局内存状态 (Schema v8 SMRI with SWR Self-Healing)
+/// 收敛的 Worker 全局内存状态 (Schema v9 SMRI with SWR Self-Healing)
 pub struct WorkerState {
     pub mem_baseline_cache: ArcSwapOption<CachedBaselineEntry>,
     pub mem_shard_cache: SccHashMap<u16, Arc<CachedShardEntry>>,

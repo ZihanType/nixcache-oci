@@ -10,9 +10,6 @@ inputs:
   operation:
     description: start 或 stop
     required: true
-  system:
-    description: 目标 Nix 平台
-    required: true
   repo:
     description: OCI 命名空间
     default: ${{ github.repository }}
@@ -39,7 +36,6 @@ runs:
       env:
         OPERATION: ${{ inputs.operation }}
         NIXCACHE_REPO: ${{ inputs.repo }}
-        NIXCACHE_SYSTEM: ${{ inputs.system }}
         NIXCACHE_PROXY_UPSTREAM: ${{ inputs.upstream }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |

@@ -8,7 +8,13 @@ import { join } from 'node:path';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 
 const env = process.env;
-assert.equal(env.GITHUB_ACTIONS, 'true');
+const local = env.NIXCACHE_TEST_GHCR_PORT;
+if (local) assert.match(local, /^[1-9][0-9]{0,4}$/);
+else assert.equal(env.GITHUB_ACTIONS, 'true');
+const origin = local ? 'http://127.0.0.1:' + local : 'https://ghcr.io';
+function codec(mode, input) {
+  return execFileSync(env.NIXCACHE_LEDGER_CODEC, [mode], { input });
+}
 assert.match(env.GITHUB_RUN_ID ?? '', /^\d+$/);
 assert.match(env.GITHUB_RUN_ATTEMPT ?? '', /^\d+$/);
 assert.ok(env.GITHUB_TOKEN);
@@ -16,12 +22,12 @@ const owner = env.GITHUB_REPOSITORY_OWNER.toLowerCase();
 const name = `nixcache-oci-retention-test-${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}`;
 const repo = `${owner}/${name}`;
 const full = `${repo}/nix-cache`;
-const api = `https://api.github.com/users/${owner}/packages/container/${encodeURIComponent(`${name}/nix-cache`)}`;
+const api = (local ? origin : "https://api.github.com") + `/users/${owner}/packages/container/${encodeURIComponent(`${name}/nix-cache`)}`;
 const temp = mkdtempSync(join(tmpdir(), 'nixcache-retention-'));
-const bin = env.BUILDER_BIN;
-const proxyBin = env.PROXY_BIN;
-assert.ok(bin && proxyBin);
-const childEnv = { ...env, NIXCACHE_REPO: repo, RUST_LOG: 'off', NIXCACHE_OUT_LINK: join(temp, 'absent-*'), NIXCACHE_UPLOAD_JOURNAL: join(temp, 'uploads.jsonl'), NIXCACHE_METADATA_CACHE_DIR: join(temp, 'metadata-cache') };
+const bin = env.NIXCACHE_BIN;
+assert.ok(bin && env.NIXCACHE_LEDGER_CODEC);
+// 每轮使用独立密钥。隔离 Nix 的 narinfo 缓存，避免复用同一回环地址上一次的签名。
+const childEnv = { ...env, XDG_CACHE_HOME: join(temp, 'cache'), NIX_CACHE_HOME: join(temp, 'cache'), NIXCACHE_REPO: repo, RUST_LOG: 'off', NIXCACHE_INPUT_ID: name, NIXCACHE_UPLOAD_JOURNAL: join(temp, 'uploads.jsonl'), NIXCACHE_METADATA_CACHE_DIR: join(temp, 'metadata-cache') };
 let token, tokenTime = 0, proxy;
 const hash = bytes => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 const storeHash = path => path.split('/').at(-1).slice(0, 32);
@@ -32,12 +38,13 @@ function command(file, args, extra = {}) {
 }
 function builder(args, targetRepo = repo) { console.log(`builder ${args.join(' ')}`); const output = command(bin, [...args, '--repo', targetRepo]); console.log(output); return output; }
 function gc(args = []) {
-  const output = builder(['gc', '--policy', 'last-uploaded', '--retention-days', '7', ...args]);
+  const output = builder(['gc', '--retention-days', '7', ...args]);
   // GC 仍然只有 JSON 机器输出，不能混入共享索引操作的发布进度。
   const rows = output.split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
   return rows;
 }
 async function bearer() {
+  if (local) return 'fixture';
   if (!token || Date.now() - tokenTime > 180000) {
     const url = new URL('https://ghcr.io/token');
     url.searchParams.set('service', 'ghcr.io');
@@ -50,8 +57,8 @@ async function bearer() {
   return token;
 }
 async function registry(path, options = {}) {
-  const url = new URL(path, `https://ghcr.io/v2/${full}/`);
-  assert.equal(url.origin, 'https://ghcr.io');
+  const url = new URL(path, `${origin}/v2/${full}/`);
+  assert.equal(url.origin, origin);
   const response = await fetch(url, { ...options, redirect: 'manual', headers: { Authorization: `Bearer ${await bearer()}`, Accept: 'application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json', ...options.headers } });
   if ([301, 302, 303, 307, 308].includes(response.status)) {
     const location = new URL(response.headers.get('location'), url);
@@ -85,8 +92,8 @@ async function putBlob(data) {
   const digest = hash(data);
   const response = await registry('blobs/uploads/', { method: 'POST' });
   assert.equal(response.status, 202);
-  const location = new URL(response.headers.get('location'), `https://ghcr.io/v2/${full}/`);
-  assert.equal(location.origin, 'https://ghcr.io');
+  const location = new URL(response.headers.get('location'), `${origin}/v2/${full}/`);
+  assert.equal(location.origin, origin);
   location.searchParams.set('digest', digest);
   const uploaded = await registry(location.href, { method: 'PUT', body: data, headers: { 'Content-Type': 'application/octet-stream' } });
   assert.equal(uploaded.status, 201);
@@ -100,11 +107,11 @@ async function putManifest(tag, value) {
 }
 async function state() {
   const index = await json('manifests/cache-index');
-  const digest = index.annotations['org.nixos.nixcache.upload-ledger.v1'];
+  const digest = index.annotations['org.nixos.nixcache.upload-ledger.v2'];
   const manifest = await json(`manifests/${digest}`);
   const layer = await bytes(`blobs/${manifest.layers[0].digest}`);
   assert.equal(hash(layer), manifest.layers[0].digest);
-  const ledger = JSON.parse(zstdDecompressSync(layer));
+  const ledger = JSON.parse(codec('decode', zstdDecompressSync(layer)));
   assert.equal(ledger.repo, repo);
   return { index, manifest, ledger };
 }
@@ -112,18 +119,16 @@ async function ageLedger() {
   // 仅测试夹具回拨隔离包的账本；生产 CLI 不提供绕过时钟的参数。
   assert.equal(repo, `${owner}/nixcache-oci-retention-test-${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}`);
   const { index, manifest, ledger } = await state();
-  // 新发布必须写入真实长度。回拨账本时模拟线上 v2 的长度占位符，随后仍需正常复用。
-  for (const descriptor of index.manifests) {
-    assert.equal(descriptor.size, (await bytes(`manifests/${descriptor.digest}`)).length);
-    descriptor.size = 0;
+  for (const descriptor of index.layers) {
+    assert.equal(descriptor.size, (await bytes('blobs/' + descriptor.digest)).length);
   }
   const old = new Date(Date.now() - 8 * 86400000).toISOString();
   for (const key of Object.keys(ledger.uploads)) ledger.uploads[key] = old;
   ledger.updated = old;
-  const body = zstdCompressSync(Buffer.from(JSON.stringify(ledger)));
+  const body = zstdCompressSync(codec('encode', Buffer.from(JSON.stringify(ledger))));
   manifest.layers[0].digest = await putBlob(body);
   manifest.layers[0].size = body.length;
-  index.annotations['org.nixos.nixcache.upload-ledger.v1'] = await putManifest('nixcache-upload-ledger', manifest);
+  index.annotations['org.nixos.nixcache.upload-ledger.v2'] = await putManifest('nixcache-upload-ledger', manifest);
   await putManifest('cache-index', index);
 }
 function add(name, content) {
@@ -139,7 +144,7 @@ function root(name, dependency, tool = dependency) {
 }
 async function capture(label, system, paths) {
   const output = join(temp, label + '.json');
-  builder(['session', 'capture', '--system', system, '--capture-mode', 'roots-only', '--signing-key-file', join(temp, 'secret'), '--output-receipt', output, '--run-id', env.GITHUB_RUN_ID, '--job-id', label, ...paths]);
+  builder(['capture', '--system', system, '--signing-key-file', join(temp, 'secret'), '--output-receipt', output, '--run-id', env.GITHUB_RUN_ID, '--job-id', label, ...paths.flatMap(path => ['--path', path])]);
   const receipt = JSON.parse(readFileSync(output));
   assert.equal(receipt.upload_complete, true);
   return {path: output, receipt};
@@ -147,12 +152,12 @@ async function capture(label, system, paths) {
 
 // GitHub Action 的默认 repository 含大写 owner；验证规范化后仍能连续发布。
 function promote(...captures) {
-  const output = builder(['promote', '--track-uploads', ...captures.flatMap(item => ['--receipt', item.path])], repo.toUpperCase());
+  const output = builder(['promote', ...captures.flatMap(item => ['--receipt', item.path])], repo.toUpperCase());
   // 关闭 tracing 时仍必须默认显示数量和阶段，不能只依赖 RUST_LOG=info。
   assert.match(output, /\[发布进度\].*校验并准备 NAR 受控清单/);
-  assert.match(output, /\[发布进度\].*原子提交生产索引和账本指针.*完成/);
+  assert.match(output, /\[发布进度\].*提交全局索引和账本.*完成/);
   assert.match(output, /\[发布进度\] 发布完成：.*总用时 [0-9.]+ 秒/);
-  assert.match(output, /原子提交生产索引和账本指针.*调用 GET \d+ \/ HEAD \d+ \/ 写入 [1-9]\d* \/ DELETE \d+/);
+  assert.match(output, /提交全局索引和账本.*调用 GET \d+ \/ HEAD \d+ \/ 写入 [1-9]\d* \/ DELETE \d+/);
 }
 
 try {
@@ -171,6 +176,13 @@ try {
   // 临时包只含本脚本生成的样本，可见性由账户策略决定；生产私有包的权限另行验收。
   assert.ok(['public', 'private'].includes((await github()).visibility));
   const first = await state();
+  assert.ok(first.index.layers.length > 1);
+  assert.equal(first.index.manifests, undefined);
+  const initial = await bytes('manifests/cache-index');
+  builder(['gc','--check-permissions']);
+  assert.deepEqual(await bytes('manifests/cache-index'), initial);
+  assert.throws(() => builder(['capture', '--path', shared, '--capture-mode', 'build-closure']));
+  assert.throws(() => builder(['capture', '--path', shared, '--build-json', 'missing.json']));
   assert.equal(Object.keys(first.ledger.uploads).length, 4);
   assert.equal(Object.keys(first.ledger.nars).length, 4);
   await ageLedger();
@@ -180,12 +192,19 @@ try {
   writeFileSync(build, JSON.stringify([result, result]));
   const captureBuild = (label, ...args) => {
     const path = join(temp, label + '.json');
-    builder(['session', 'capture', '--system', 'x86_64-linux', '--build-json', build,
+    builder(['capture', '--system', 'x86_64-linux', '--build-json', build,
       '--signing-key-file', join(temp, 'secret'), '--output-receipt', path, ...args]);
     return { path, receipt: JSON.parse(readFileSync(path)) };
   };
   // 同一构建结果分别按默认运行时和 Action 传入的构建模式发布。
   const probe = add('runtime-probe', `runtime-${env.GITHUB_RUN_ID}`);
+  const extra = buildOnly;
+  writeFileSync(build, JSON.stringify([{ ...result, outputs: { dev: extra, out: newRoot } }, result]));
+  const multi = captureBuild('multi');
+  assert.deepEqual(multi.receipt.capture.roots, [extra, newRoot].sort());
+  writeFileSync(build, JSON.stringify([{ outputs: result.outputs }]));
+  assert.throws(() => captureBuild('no-derivation', '--capture-mode', 'build-closure'));
+  writeFileSync(build, JSON.stringify([result, result]));
   const runtime = captureBuild('runtime', '--probe', probe);
   assert.equal(runtime.receipt.capture.build_json_mode, 'runtime-closure');
   assert.deepEqual(runtime.receipt.capture.roots, [newRoot]);
@@ -214,14 +233,14 @@ try {
   const incomplete = structuredClone(again.receipt);
   incomplete.capture.runtime = [newRoot];
   writeFileSync(bad, JSON.stringify(incomplete));
-  assert.throws(() => builder(['promote', '--track-uploads', '--receipt', bad]));
+  assert.throws(() => builder(['promote', '--receipt', bad]));
   const tampered=structuredClone(again.receipt);
   tampered.capture.paths.find(item=>item.path===shared).narSize++;
   writeFileSync(bad,JSON.stringify(tampered));
-  assert.throws(()=>builder(['promote','--track-uploads','--receipt',bad]));
+  assert.throws(()=>builder(['promote','--receipt',bad]));
   delete tampered.capture;
   writeFileSync(bad,JSON.stringify(tampered));
-  assert.throws(()=>builder(['promote','--track-uploads','--receipt',bad]));
+  assert.throws(()=>builder(['promote','--receipt',bad]));
   assert.equal(again.receipt.stats.uploaded_blobs, 1, '复用 NAR 不得重新上传');
   promote(again);
   delete childEnv.NIXCACHE_EXPECT_SYSTEMS;
@@ -233,7 +252,7 @@ try {
   const threshold = Date.now() - 60000;
   for (const path of [newRoot, shared, buildOnly]) assert.ok(Date.parse(refreshed.ledger.uploads[storeHash(path)]) > threshold);
   for (const path of [oldRoot, otherRoot]) assert.ok(Date.parse(refreshed.ledger.uploads[storeHash(path)]) < threshold);
-  // 纯刷新只更新账本，两个内容架构的清单摘要均复用。
+  // 纯刷新只更新账本，所有分片均复用。
   const beforeReuse = readFileSync(childEnv.NIXCACHE_UPLOAD_JOURNAL, 'utf8');
   const pure = await capture('refresh-only', 'x86_64-linux', [newRoot, shared, buildOnly]);
   assert.equal(pure.receipt.stats.uploaded_blobs, 0);
@@ -241,7 +260,7 @@ try {
   assert.ok(reuseEvents.some(event => event.event === 'journal'), '复用阶段仍初始化零上传计量');
   assert.equal(reuseEvents.filter(event => event.event === 'end').reduce((sum, event) => sum + event.body_bytes, 0), 0, '已有内容不能计为实际上传');
   promote(pure);
-  assert.deepEqual((await state()).index.manifests, refreshed.index.manifests);
+  assert.deepEqual((await state()).index.layers, refreshed.index.layers);
   // 同一 NAR 版本额外增加标签，不得使过期内容获得无限保留。
   const aliasedDigest = linux.receipt.new_entries[storeHash(oldRoot)].nar_digest;
   await putManifest('retention-test-extra-alias',await json(`manifests/${narTag(aliasedDigest)}`));
@@ -266,11 +285,11 @@ try {
   const humanFile = join(temp,'gc-human.jsonl'), summaryFile = join(temp,'gc-summary.md');
   const previousSummary = childEnv.GITHUB_STEP_SUMMARY;
   childEnv.GITHUB_STEP_SUMMARY = summaryFile;
-  const human = builder(['gc','--policy','last-uploaded','--retention-days','7','--dry-run','--report-format','human','--report-file',humanFile]);
+  const human = builder(['gc','--retention-days','7','--dry-run','--report-format','human','--report-file',humanFile]);
   if (previousSummary === undefined) delete childEnv.GITHUB_STEP_SUMMARY;
   else childEnv.GITHUB_STEP_SUMMARY = previousSummary;
   assert.match(human,/无引用 NAR/);
-  assert.match(human,/读取索引分片.*完成.*缓存命中 [1-9]\d*，未命中 0/);
+  assert.match(human,/读取全局分片.*完成.*缓存命中 [1-9]\d*，未命中 0/);
   assert.match(human,/读取上传时间账本.*完成.*无效 1/);
   assert.match(human,/扫描未登记的孤立 NAR.*完成.*调用 GET/);
   assert.match(human,/回收结束：总用时 [0-9.]+ 秒/);
@@ -309,7 +328,7 @@ try {
     assert.equal((await registry(`manifests/${narTag(digest)}`)).status, 200);
     assert.equal((await registry(`blobs/${digest}`, { method: 'HEAD' })).status, 200);
   }
-  proxy = spawn(proxyBin, ['--repo', repo, '--system', 'x86_64-linux', '--port', '37515'], { env: childEnv, stdio: ['ignore', 'inherit', 'inherit'] });
+  proxy = spawn(bin, ['proxy', '--repo', repo, '--index-dir', temp, '--upstream', '', '--port', '37515'], { env: childEnv, stdio: ['ignore', 'inherit', 'inherit'] });
   let ready = false;
   for (let i = 0; i < 60; i++) {
     try { if ((await fetch('http://127.0.0.1:37515/nix-cache-info')).ok) { ready = true; break; } } catch { /* 等待进程监听 */ }
@@ -334,7 +353,7 @@ try {
   assert.equal(totals.requestBudget, requestBudget);
   assert.ok(totals.requests > 0 && totals.requests <= requestBudget);
   assert.equal(totals.categories[0].objects,5);
-  console.log('真实隔离 GHCR：上传续期、纯刷新复用、跨平台共享 NAR、dry-run、批次重试和保留内容下载均通过。');
+  console.log('隔离 GHCR：上传续期、纯刷新复用、跨平台共享 NAR、dry-run、批次重试和保留内容下载均通过。');
 } finally {
   proxy?.kill('SIGTERM');
   // 精确删除本次测试包；绝不接受外部传入的生产仓库名。

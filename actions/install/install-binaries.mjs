@@ -1,4 +1,4 @@
-// 默认安装直接消费发行清单，避免为复制两个二进制求值和构建 Nix 包。
+// 默认安装直接消费发行清单，避免为复制二进制求值和构建 Nix 包。
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, open, readFile, rm } from 'node:fs/promises';
@@ -35,14 +35,10 @@ async function install() {
     manifest = JSON.parse(await readFile(new URL('../../nix/binaries.json', import.meta.url), 'utf8'));
   }
   assert.ok(typeof manifest.version === 'string' && manifest.version, '发行清单缺少源码版本');
-  const targets = ['nixcache-builder', 'nixcache-proxy'].map(name => {
-    const target = manifest[name]?.[system];
-    assert.ok(target?.url && target.hash, `发行清单缺少 ${name} 的 ${system} 产物`);
-    assert.equal(new URL(target.url).protocol, 'https:', '发行产物只接受 HTTPS 地址');
-    // SHA-256 的 SRI 值使用 32 字节摘要的标准 Base64 表示。
-    assert.match(target.hash, /^sha256-[A-Za-z0-9+/]{43}=$/, `${name} 的 SHA-256 格式无效`);
-    return { ...target, name };
-  });
+  const target = manifest.nixcache?.[system];
+  assert.ok(target?.url && target.hash, `发行清单缺少 nixcache 的 ${system} 产物`);
+  assert.equal(new URL(target.url).protocol, 'https:', '发行产物只接受 HTTPS 地址');
+  assert.match(target.hash, /^sha256-[A-Za-z0-9+/]{43}=$/, 'nixcache 的 SHA-256 格式无效');
 
   const root = resolve(output);
   await mkdir(root, { recursive: true });
@@ -50,23 +46,21 @@ async function install() {
   const bin = join(directory, 'bin');
   try {
     await mkdir(bin);
-    console.error(`>>> Downloading verified tools for ${system} (${manifest.version})`);
-    for (const target of targets) {
-      const response = await download(target.url);
-      const hash = createHash('sha256');
-      const file = await open(join(bin, target.name), 'wx', 0o600);
-      try {
-        for await (const chunk of response.body) {
-          hash.update(chunk);
-          await file.writeFile(chunk);
-        }
-      } finally {
-        await file.close();
+    console.error(`>>> Downloading nixcache for ${system} (${manifest.version})`);
+    const response = await download(target.url);
+    const hash = createHash('sha256');
+    const path = join(bin, 'nixcache');
+    const file = await open(path, 'wx', 0o600);
+    try {
+      for await (const chunk of response.body) {
+        hash.update(chunk);
+        await file.writeFile(chunk);
       }
-      assert.equal('sha256-' + hash.digest('base64'), target.hash, `${target.name} 的 SHA-256 校验失败`);
+    } finally {
+      await file.close();
     }
-    // 两个文件全部通过校验后才授予执行权限并交给 Shell 启用。
-    for (const target of targets) await chmod(join(bin, target.name), 0o755);
+    assert.equal('sha256-' + hash.digest('base64'), target.hash, 'nixcache 的 SHA-256 校验失败');
+    await chmod(path, 0o755);
     process.stdout.write(bin + '\n');
   } catch (error) {
     await rm(directory, { recursive: true, force: true });

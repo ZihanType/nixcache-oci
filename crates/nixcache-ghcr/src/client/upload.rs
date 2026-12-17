@@ -1,0 +1,164 @@
+use bytes::{Bytes, BytesMut};
+use futures_util::StreamExt;
+use http::{HeaderValue, StatusCode, header::LOCATION};
+use serde::Serialize;
+use tracing::{info, warn};
+
+use super::{blob::BlobClient, endpoint};
+use crate::{
+    ZstdCodec,
+    codec::{DEFAULT_ZSTD_COMPRESSION_LEVEL, encode_metadata},
+    error::OciError,
+    integrity::ContentDigest,
+    manifest::EMPTY_CONFIG_DIGEST,
+    transport::{HashingStream, OciTransport},
+};
+
+impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
+    async fn abort_upload_session(&self, session_url: &str) {
+        match self
+            .client
+            .request_delete_with_auth_retry(session_url, "abort upload session")
+            .await
+        {
+            Ok(status) if status.is_success() || status == StatusCode::NOT_FOUND => {}
+            Ok(status) => warn!(
+                "Best-effort upload session abort returned unexpected status {}",
+                status
+            ),
+            Err(error) => warn!("Best-effort upload session abort failed: {error}"),
+        }
+    }
+
+    async fn execute_two_step_put(
+        &self,
+        digest: &ContentDigest,
+        bytes: Bytes,
+    ) -> Result<(), OciError> {
+        let upload_init_url = endpoint::upload_url(self.client.endpoint(), self.client.repo());
+        let (status, response_headers) = self
+            .client
+            .request_post_with_auth_retry(&upload_init_url, "initialize blob upload")
+            .await?;
+        if !status.is_success() {
+            return Err(OciError::BlobUploadFailed(status));
+        }
+
+        let location = response_headers
+            .get(LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .ok_or(OciError::UploadLocationMissing)?;
+        let session_url = endpoint::resolved_location(self.client.endpoint(), location)?;
+        let put_url = endpoint::with_digest(&session_url, digest.as_str());
+        let mut headers = self.client.get_auth_headers().await?;
+        headers.insert(
+            "Content-Type",
+            HeaderValue::from_static("application/octet-stream"),
+        );
+
+        let result = async {
+            let put_status = self
+                .client
+                .request_put_bytes_with_auth_retry(&put_url, headers, bytes, "upload blob")
+                .await?;
+            if matches!(
+                put_status,
+                StatusCode::CREATED | StatusCode::ACCEPTED | StatusCode::OK
+            ) {
+                info!("Successfully uploaded blob via two-step PUT: {}", digest);
+                Ok(())
+            } else {
+                Err(OciError::BlobUploadFailed(put_status))
+            }
+        }
+        .await;
+
+        if result.is_err() {
+            self.abort_upload_session(&session_url).await;
+        }
+        result
+    }
+
+    pub async fn push_bytes(&self, bytes: Bytes) -> Result<ContentDigest, OciError> {
+        let digest = ContentDigest::from_bytes(&bytes);
+        self.upload_if_missing(digest, bytes).await
+    }
+
+    async fn upload_if_missing(
+        &self,
+        digest: ContentDigest,
+        bytes: Bytes,
+    ) -> Result<ContentDigest, OciError> {
+        if self.head(digest.as_str()).await? {
+            info!("Blob {} already exists, skipping upload.", digest);
+        } else {
+            self.execute_two_step_put(&digest, bytes).await?;
+        }
+        Ok(digest)
+    }
+
+    pub async fn ensure_empty_config(&self) -> Result<(), OciError> {
+        let digest = self.push_bytes(Bytes::from_static(b"{}")).await?;
+        if digest.as_str() != EMPTY_CONFIG_DIGEST {
+            return Err(OciError::DigestMismatch {
+                target: "empty config".to_string(),
+                expected: EMPTY_CONFIG_DIGEST.to_string(),
+                actual: digest.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// GHCR 上传前必须知道完整摘要。流读取失败时不会创建上传会话。
+    pub async fn push_stream(
+        &self,
+        stream: T::BodyStream,
+    ) -> Result<(ContentDigest, u64), OciError> {
+        let (mut stream, state) = HashingStream::new(stream);
+        let mut buffer = BytesMut::new();
+        while let Some(item) = stream.next().await {
+            buffer.extend_from_slice(&item?);
+        }
+        let digest = state.digest().ok_or(OciError::UploadDigestUnavailable)?;
+        let digest = self.upload_if_missing(digest, buffer.freeze()).await?;
+        Ok((digest, state.bytes_streamed()))
+    }
+
+    pub async fn push_zstd<S: Serialize>(
+        &self,
+        data: &S,
+    ) -> Result<(ContentDigest, u64, u64), OciError> {
+        self.push_zstd_inner(data, false).await
+    }
+
+    /// 元数据发布成功后同时预热本地副本，供下一个进程按内容摘要复用。
+    pub async fn push_zstd_metadata<S: Serialize>(
+        &self,
+        data: &S,
+    ) -> Result<(ContentDigest, u64, u64), OciError> {
+        self.push_zstd_inner(data, true).await
+    }
+
+    async fn push_zstd_inner<S: Serialize>(
+        &self,
+        data: &S,
+        metadata: bool,
+    ) -> Result<(ContentDigest, u64, u64), OciError> {
+        let encoded = encode_metadata(data)?;
+        let uncompressed_size = encoded.len() as u64;
+        let compressed_bytes = ZstdCodec::compress(&encoded, DEFAULT_ZSTD_COMPRESSION_LEVEL)?;
+        let compressed_size = compressed_bytes.len() as u64;
+        let pushed_digest = self.push_bytes(compressed_bytes.clone()).await?;
+        if metadata {
+            let url = endpoint::blob_url(
+                self.client.endpoint(),
+                self.client.repo(),
+                pushed_digest.as_str(),
+            );
+            self.client
+                .cache_metadata(&url, pushed_digest.as_str(), compressed_bytes)
+                .await;
+        }
+        Ok((pushed_digest, compressed_size, uncompressed_size))
+    }
+}

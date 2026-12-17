@@ -3,11 +3,9 @@
 set -euo pipefail
 
 : "${RUNNER_TEMP:?需要 Runner 临时目录}"
-: "${NIXCACHE_SYSTEM:?需要目标平台}"
-[[ "$NIXCACHE_SYSTEM" =~ ^[a-z0-9_]+-[a-z0-9_]+$ ]] || exit 1
 export NIXCACHE_PROXY_URL=http://127.0.0.1:37515
-state="$RUNNER_TEMP/nixcache-proxy-$NIXCACHE_SYSTEM.pid"
-log="$RUNNER_TEMP/nixcache-proxy-$NIXCACHE_SYSTEM.log"
+state="$RUNNER_TEMP/nixcache-proxy.pid"
+log="$RUNNER_TEMP/nixcache-proxy.log"
 
 stop_proxy() {
   if [[ -f "$state" ]]; then
@@ -41,8 +39,8 @@ start_proxy() {
     exit 1
   fi
   umask 077
-  nixcache-proxy --repo "$NIXCACHE_REPO" --system "$NIXCACHE_SYSTEM" \
-    --listen 127.0.0.1 --port 37515 --index-dir "$RUNNER_TEMP/nixcache-index-$NIXCACHE_SYSTEM" \
+  nixcache proxy --repo "$NIXCACHE_REPO" \
+    --listen 127.0.0.1 --port 37515 --index-dir "$RUNNER_TEMP/nixcache-index" \
     --upstream "${NIXCACHE_PROXY_UPSTREAM-}" \
     > "$log" 2>&1 &
   backend_pid=$!

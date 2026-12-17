@@ -1,0 +1,207 @@
+"""在回环地址同时模拟 GHCR 和 Packages API。正式二进制会拒绝测试端口。"""
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import parse_qs, unquote, urlparse
+
+binary, codec = map(lambda p: str(Path(p).resolve()), sys.argv[1:])
+name = "nixcache-oci-retention-test-123-1/nix-cache"
+repo = "fixture/" + name
+registry = "/v2/" + repo + "/"
+api = "/users/fixture/packages/container/" + name
+blobs, tags, manifests, ids = {}, {}, {}, {}
+visibility = "private"
+uploads = 0
+writes = []
+denied = False
+
+
+def digest(data):
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+class Packages(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, data=b"", **headers):
+        if not isinstance(data, bytes):
+            data = json.dumps(data).encode()
+            headers["Content-Type"] = "application/json"
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        for key, value in headers.items():
+            self.send_header(key.replace("_", "-"), value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def dispatch(self):
+        global uploads
+        url = urlparse(self.path)
+        path = unquote(url.path)
+        op = self.command
+        if op not in ("HEAD", "GET"):
+            writes.append((op, path))
+        if path == "/token":
+            return self.reply(200, {"token": "fixture", "expires_in": 120})
+        if path.startswith("/orgs/"):
+            return self.reply(404)
+        if path.startswith(api):
+            if denied or not manifests:
+                return self.reply(404)
+            if path == api:
+                if op == "DELETE":
+                    for mapping in [blobs, tags, manifests, ids]:
+                        mapping.clear()
+                    return self.reply(204)
+                return self.reply(200, {"name": name, "package_type": "container", "visibility": visibility})
+            if op == "DELETE":
+                for key, number in list(ids.items()):
+                    if path == f"{api}/versions/{number}":
+                        del ids[key], manifests[key]
+                        for tag, value in list(tags.items()):
+                            if value == key:
+                                del tags[tag]
+                        return self.reply(204)
+                return self.reply(404)
+            rows = [{"name": key, "id": number, "created_at": "2020-01-01T00:00:00Z",
+                     "metadata": {"container": {"tags": [t for t, v in tags.items() if v == key]}}}
+                    for key, number in reversed(list(ids.items()))]
+            offset = (int(parse_qs(url.query).get("page", ["1"])[0]) - 1) * 100
+            return self.reply(200, rows[offset:offset + 100])
+        if not path.startswith(registry):
+            return self.reply(404)
+        part = path.removeprefix(registry)
+        if part == "tags/list":
+            return self.reply(200, {"name": repo, "tags": list(tags)})
+        if op == "POST" and part == "blobs/uploads/":
+            uploads += 1
+            return self.reply(202, Location=registry + f"blobs/uploads/{uploads}")
+        if op == "PUT":
+            data = self.rfile.read(int(self.headers["Content-Length"]))
+            key = digest(data)
+            if part.startswith("blobs/uploads/"):
+                if parse_qs(url.query)["digest"] != [key]:
+                    return self.reply(400)
+                blobs[key] = data
+            elif part.startswith("manifests/"):
+                manifest = json.loads(data)
+                if any(layer["digest"] not in blobs for layer in manifest["layers"] + [manifest["config"]]):
+                    return self.reply(400)
+                manifests[key] = data
+                ids.setdefault(key, max(ids.values(), default=0) + 1)
+                tags[part.split("/")[-1]] = key
+            else:
+                return self.reply(400)
+            return self.reply(201, Docker_Content_Digest=key)
+        kind, _, ref = part.partition("/")
+        key = tags.get(ref, ref)
+        data = (manifests if kind == "manifests" else blobs).get(key)
+        if data is None:
+            return self.reply(404)
+        if "Range" in self.headers:
+            start, end = self.headers["Range"][6:].split("-")
+            low, high = int(start), int(end) if end else len(data) - 1
+            return self.reply(206, data[low:high+1], Content_Range=f"bytes {low}-{high}/{len(data)}")
+        media = json.loads(data)["mediaType"] if kind == "manifests" else "application/octet-stream"
+        self.reply(200, data, Docker_Content_Digest=key, Content_Type=media)
+
+    do_POST = do_GET = do_HEAD = do_PUT = do_DELETE = dispatch
+
+
+with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "NIXCACHE_", "GH_"))}
+    env.update(NIXCACHE_BIN=binary, NIXCACHE_LEDGER_CODEC=codec,
+               NIXCACHE_TEST_GHCR_PORT=str(server.server_port), NIXCACHE_REPO="fixture/" + name.split("/")[0],
+               NIXCACHE_REQUIRE_PRIVATE="true", GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
+               GITHUB_TOKEN="fixture", GITHUB_REPOSITORY_OWNER="fixture", GITHUB_ACTOR="fixture",
+               NIX_CONFIG=env.get("NIX_CONFIG", "") + "\nexperimental-features = nix-command flakes\nsubstituters =\n")
+
+    def check(*args, success=True):
+        proc = subprocess.run([binary, *args], env=env, capture_output=True, text=True, timeout=40)
+        assert (proc.returncode == 0) == success, (args, proc.stderr, proc.stdout)
+        assert proc.returncode >= 0
+
+
+    assert "test-ghcr" in subprocess.check_output([binary,"--version"],env=env,text=True)
+    prepare = ("capture", "--prepare-private")
+    for args in [("gc", "--check-permissions"), ("gc", "--dry-run"), ("delete-package", "--confirm"), ("gc", "--policy", "reachable")]:
+        check(*args, success=False)
+    assert not writes
+    visibility = "public"
+    check(*prepare, success=False)
+    assert list(tags) == ["nixcache-empty-v9"] and list(blobs.values()) == [b"{}"], (tags, blobs.keys(), writes)
+    visibility = "private"
+    old = digest(b"old")
+    ids[old], manifests[old] = 100, b"old"
+    check(*prepare, success=False)
+    assert "cache-index" not in tags
+    delete = ("delete-package", "--repo", env["NIXCACHE_REPO"])
+    check(*delete, "--dry-run")
+    assert old in manifests
+    visibility = "public"
+    check(*delete, "--confirm", success=False)
+    assert old in manifests
+    visibility = "private"
+    del ids[old], manifests[old]
+    check(*prepare)
+    writes.clear()
+    check(*prepare)
+    denied = True
+    check(*prepare, success=False)
+    denied = False
+    saved = tags["cache-index"]
+    tags["cache-index"] = tags["nixcache-empty-v9"]
+    check(*prepare, success=False)
+    tags["cache-index"] = saved
+    assert not writes
+    subprocess.run(["node", Path(__file__).with_name("test-retention.mjs")], env=env, check=True, timeout=240)
+    assert not manifests
+    # 模拟 public-nix-ci 的首次发布。两个平台共享一个输出，各自必须带独立探针。
+    check(*prepare)
+    baseline = tags["cache-index"]
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        secret, public = root / "secret", root / "public"
+        subprocess.run(["nix-store", "--generate-binary-cache-key", "bootstrap-1", secret, public],
+                       env=env, check=True)
+        env.update(NIXCACHE_PUBLIC_KEY=public.read_text().strip(), NIXCACHE_INPUT_ID="bootstrap")
+
+        def store_path(filename):
+            source = root / filename
+            source.write_text(filename)
+            return subprocess.check_output(["nix-store", "--add", source], env=env, text=True).strip()
+
+        result = root / "build.json"
+        result.write_text(json.dumps([{"outputs": {"dev": store_path("shared-dev")}}]))
+        systems = ["x86_64-linux", "aarch64-darwin"]
+        receipts = []
+        for system in systems:
+            receipt = root / f"{system}.json"
+            check("capture", "--system", system, "--build-json", result,
+                  "--probe", store_path(f"{system}-probe"), "--signing-key-file", secret,
+                  "--output-receipt", receipt)
+            receipts.extend(["--receipt", receipt])
+        env["NIXCACHE_EXPECT_SYSTEMS"] = ",".join(systems)
+        check("promote", *receipts[:2], success=False)
+        env["NIXCACHE_INPUT_ID"] = "different"
+        check("promote", *receipts, success=False)
+        assert tags["cache-index"] == baseline
+        env["NIXCACHE_INPUT_ID"] = "bootstrap"
+        check("promote", *receipts)
+        assert tags["cache-index"] != baseline
+    writes.clear()
+    check(*delete, "--dry-run")
+    assert "cache-index" in tags and not writes
+    check(*delete, "--confirm")
+    assert not manifests and not tags
+    server.shutdown()
+    print("首次发布校验、跨平台共享输出和整包删除预览均通过。")

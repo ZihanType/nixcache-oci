@@ -1056,23 +1056,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "nixcache-builder"
+name = "nixcache"
 version = "3.3.1"
 dependencies = [
+ "arc-swap",
  "async-compression",
+ "axum",
  "base64 0.23.1",
  "bytes",
  "clap",
  "futures-util",
+ "http-body-util",
  "mimalloc",
- "nixcache-cli",
  "nixcache-core",
- "nixcache-oci",
- "nixcache-oci-backend",
- "nixcache-utils",
+ "nixcache-ghcr",
  "num_cpus",
  "reqwest",
  "ring",
+ "scc",
  "serde",
  "serde_json",
  "tempfile",
@@ -1080,23 +1081,10 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "wiremock",
-]
-
-[[package]]
-name = "nixcache-cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "nixcache-core",
- "nixcache-oci",
- "nixcache-utils",
- "serde",
- "thiserror",
- "time",
- "tokio",
 ]
 
 [[package]]
@@ -1113,7 +1101,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nixcache-oci"
+name = "nixcache-ghcr"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
@@ -1123,70 +1111,21 @@ dependencies = [
  "http",
  "loom",
  "nixcache-core",
- "nixcache-utils",
+ "reqwest",
+ "rmp-serde",
+ "ruzstd",
  "scc",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror",
  "time",
  "tokio",
  "tracing",
  "trybuild",
  "web-time",
-]
-
-[[package]]
-name = "nixcache-oci-backend"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "futures-util",
- "http",
- "nixcache-core",
- "nixcache-oci",
- "reqwest",
- "serde_json",
- "sha2",
- "tempfile",
- "tokio",
  "wiremock",
-]
-
-[[package]]
-name = "nixcache-proxy"
-version = "3.3.1"
-dependencies = [
- "arc-swap",
- "axum",
- "clap",
- "http-body-util",
- "mimalloc",
- "nixcache-cli",
- "nixcache-core",
- "nixcache-oci",
- "nixcache-oci-backend",
- "nixcache-utils",
- "reqwest",
- "scc",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "tower",
- "tracing",
- "tracing-subscriber",
- "wiremock",
-]
-
-[[package]]
-name = "nixcache-utils"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "ruzstd",
- "thiserror",
  "zstd",
 ]
 
@@ -1199,7 +1138,7 @@ dependencies = [
  "futures-util",
  "http",
  "nixcache-core",
- "nixcache-oci",
+ "nixcache-ghcr",
  "scc",
  "serde",
  "serde_json",
@@ -1501,6 +1440,25 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rmp"
+version = "0.8.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ba8be72d372b2c9b35542551678538b562e7cf86c3315773cae48dfbfe7790c"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "rmp-serde"
+version = "1.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72f81bee8c8ef9b577d1681a70ebbc962c232461e397b22c208c43c04b67a155"
+dependencies = [
+ "rmp",
+ "serde",
 ]
 
 [[package]]

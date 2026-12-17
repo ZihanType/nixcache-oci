@@ -9,7 +9,7 @@ crate-type = ["cdylib"]
 [dependencies]
 # Workspace crates
 nixcache-core = { workspace = true }
-nixcache-oci = { workspace = true }
+nixcache-ghcr = { workspace = true }
 
 # Worker runtime & networking
 bytes = { workspace = true, features = ["std"] }

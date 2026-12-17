@@ -57,7 +57,7 @@ runs:
         for system in "${systems[@]}"; do
           export NIXCACHE_SYSTEM="$system"
           dest=$(mktemp -d "$RUNNER_TEMP/nixcache-verified.XXXXXX")
-          bash "$GITHUB_ACTION_PATH/../proxy/session.sh" run nixcache-builder verify \
+          bash "$GITHUB_ACTION_PATH/../proxy/session.sh" run nixcache verify \
             --receipt "$RUNNER_TEMP/receipts/receipt-$system.json" \
             --to "file://$dest?compression=zstd&compression-level=1" ${args[@]+"${args[@]}"}
           rm -rf "$dest"

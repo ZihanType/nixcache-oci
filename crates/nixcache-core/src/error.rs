@@ -157,19 +157,19 @@ pub enum CoreError {
     #[error("Serialization / Deserialization error: {0}")]
     Json(String),
 
-    #[error("Invalid Schema v8 root index: {details}")]
+    #[error("Invalid Schema v9 root index: {details}")]
     InvalidIndex { details: String },
 
-    #[error("Invalid Schema v8 shard payload: {details}")]
+    #[error("Invalid Schema v9 shard payload: {details}")]
     InvalidShard { details: String },
 
-    #[error("Invalid Schema v8 index entry or metadata: {details}")]
+    #[error("Invalid Schema v9 index entry or metadata: {details}")]
     InvalidEntry { details: String },
 
-    #[error("Invalid Schema v8 Merkle structure: {details}")]
+    #[error("Invalid Schema v9 Merkle structure: {details}")]
     InvalidMerkle { details: String },
 
-    #[error("Invalid Schema v8 shard descriptor set: {details}")]
+    #[error("Invalid Schema v9 shard descriptor set: {details}")]
     InvalidShardSet { details: String },
 
     #[error("Invalid canonical digest in {field}: {details}")]
@@ -178,7 +178,7 @@ pub enum CoreError {
         details: String,
     },
 
-    #[error("Schema v8 {target} exceeds limit {limit} (actual {actual})")]
+    #[error("Schema v9 {target} exceeds limit {limit} (actual {actual})")]
     LimitExceeded {
         target: &'static str,
         limit: u64,

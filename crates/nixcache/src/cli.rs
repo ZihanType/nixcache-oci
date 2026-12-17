@@ -1,0 +1,318 @@
+use std::{num::NonZeroUsize, path::PathBuf};
+
+use clap::{Parser, Subcommand, ValueEnum};
+
+use crate::{
+    env::Env,
+    nix::CaptureMode,
+    options::{
+        AuthTokenArgs, ListArgs, OciTargetArgs, SessionContextArgs, SigningKeyArgs, tool_version,
+    },
+    server,
+};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "nixcache",
+    version = tool_version(env!("CARGO_PKG_VERSION")),
+    about = "管理 GHCR 上的 Nix 二进制缓存"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Commands {
+    /// 枚举 GHCR 可读版本并按内容摘要统计实际保存大小
+    Inventory {
+        #[command(flatten)]
+        read: ReadArgs,
+        /// 单次统计的 HTTP 请求上限，沿用原预算，包含认证、分页、重试与重定向
+        #[arg(long, default_value = "30000")]
+        request_budget: NonZeroUsize,
+    },
+    /// 在全局生产索引中选择一个无引用的小型探针
+    Probe {
+        #[command(flatten)]
+        read: ReadArgs,
+        #[arg(long)]
+        system: String,
+        #[arg(long)]
+        suffix: String,
+        #[arg(long)]
+        max_bytes: u64,
+    },
+    /// 汇总请求正文计量，保留重试和不完整请求
+    Metrics {
+        #[arg(long)]
+        directory: PathBuf,
+        #[arg(long)]
+        expected: Option<PathBuf>,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// 从回环代理下载到全新文件缓存并验证整个运行时闭包
+    Verify {
+        #[arg(long)]
+        receipt: PathBuf,
+        #[arg(long, default_value = "http://127.0.0.1:37515")]
+        from: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        probe_only: bool,
+    },
+    /// 启动本地只读代理
+    Proxy(server::Args),
+    /// 捕获构建结果或显式路径并生成签名回执
+    Capture(CaptureArgs),
+    /// 合并回执并提交全局生产索引
+    Promote(PromoteArgs),
+    /// 按条件查询缓存
+    List(ListArgs),
+    /// 根据最近一次成功发布时间回收缓存
+    Gc(GcArgs),
+    /// 删除整个缓存包，必须显式指定仓库并确认
+    DeletePackage {
+        #[arg(long)]
+        repo: String,
+        #[command(flatten)]
+        auth: AuthTokenArgs,
+        #[arg(long, required_unless_present = "dry_run", conflicts_with = "dry_run")]
+        confirm: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Parser, Debug, Clone, Default)]
+pub struct CaptureArgs {
+    /// 平台并行构建前检查私有缓存，必要时安全建包
+    #[arg(long, conflicts_with_all=["paths","build_json","probe"])]
+    pub prepare_private: bool,
+
+    /// 查询官方元数据，确认仅带第三方签名的路径是否可免上传
+    #[arg(long, env = "NIXCACHE_CHECK_OFFICIAL_CACHE", default_value_t = true, action = clap::ArgAction::Set)]
+    pub check_official_cache: bool,
+
+    /// 从 nix build --json 读取根产物，捕获范围由 --capture-mode 决定
+    #[arg(long)]
+    pub build_json: Option<PathBuf>,
+    #[arg(long, requires = "build_json")]
+    pub probe: Option<String>,
+    #[command(flatten)]
+    pub oci: OciTargetArgs,
+
+    #[command(flatten)]
+    pub session: SessionContextArgs,
+
+    #[command(flatten)]
+    pub auth: AuthTokenArgs,
+
+    #[command(flatten)]
+    pub signing: SigningKeyArgs,
+
+    /// 产物捕获模式
+    #[arg(long, env = "NIXCACHE_CAPTURE_MODE", value_enum, default_value_t)]
+    pub capture_mode: CaptureMode,
+
+    #[arg(long, env = "NIXCACHE_OUTPUT_RECEIPT")]
+    pub output_receipt: Option<PathBuf>,
+    #[arg(long)]
+    pub export_concurrency: Option<usize>,
+    /// 可重复指定，捕获现有路径及其运行时闭包
+    #[arg(long="path", required_unless_present_any=["build_json","prepare_private"], conflicts_with="build_json")]
+    pub paths: Vec<String>,
+}
+
+impl CaptureArgs {
+    pub fn resolve_export_concurrency(&self) -> usize {
+        self.export_concurrency
+            .or_else(|| Env::parse("NIXCACHE_EXPORT_CONCURRENCY"))
+            .unwrap_or_else(|| {
+                let cpus = num_cpus::get();
+                match cpus {
+                    0..=2 => 2,
+                    3..=4 => 3,
+                    _ => 4,
+                }
+            })
+    }
+}
+#[derive(Parser, Debug, Clone, Default)]
+pub struct PromoteArgs {
+    #[command(flatten)]
+    pub oci: OciTargetArgs,
+
+    #[command(flatten)]
+    pub auth: AuthTokenArgs,
+
+    #[arg(
+        long,
+        help = "Directory containing BuildReceipt JSON files [env: NIXCACHE_RECEIPTS_DIR]"
+    )]
+    pub receipts_dir: Option<PathBuf>,
+
+    #[arg(
+        long = "receipt",
+        help = "Individual BuildReceipt JSON file(s) to merge"
+    )]
+    pub receipts: Vec<PathBuf>,
+
+    #[arg(value_name = "PATHS", help = "Receipt files or directories to merge")]
+    pub positional_paths: Vec<PathBuf>,
+}
+
+impl PromoteArgs {
+    pub fn resolve_receipt_paths(&self) -> Vec<PathBuf> {
+        let receipts_dir = self
+            .receipts_dir
+            .as_deref()
+            .and_then(Env::non_empty_path)
+            .map(PathBuf::from)
+            .or_else(|| Env::get_path("NIXCACHE_RECEIPTS_DIR"));
+
+        let mut paths = self.receipts.clone();
+        if let Some(dir) = receipts_dir {
+            paths.push(dir);
+        }
+        paths.extend(self.positional_paths.clone());
+        paths
+    }
+}
+/// JSON 供自动化读取；Action 使用 human 显示路径、归档大小和回收结果。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum GcReportFormat {
+    #[default]
+    Json,
+    Human,
+}
+
+#[derive(Parser, Debug, Clone)]
+pub struct GcArgs {
+    #[arg(long, value_enum, default_value = "json")]
+    pub report_format: GcReportFormat,
+
+    /// 完整 GC 事件的 JSONL 审计文件，不受人类显示格式影响。
+    #[arg(long, env = "NIXCACHE_GC_REPORT_FILE")]
+    pub report_file: Option<PathBuf>,
+
+    /// 每次最多删除 100 个 NAR 包版本，为 GitHub REST 配额预留余量。
+    #[arg(long, default_value_t = 100)]
+    pub max_deletions: usize,
+
+    /// 只创建并删除空的权限探测产物，不修改缓存与时间账本。
+    #[arg(long)]
+    pub check_permissions: bool,
+
+    #[command(flatten)]
+    pub oci: OciTargetArgs,
+
+    #[command(flatten)]
+    pub auth: AuthTokenArgs,
+
+    #[arg(
+        long,
+        env = "NIXCACHE_RETENTION_DAYS",
+        help = "Retention days for garbage collection [env: NIXCACHE_RETENTION_DAYS]"
+    )]
+    pub retention_days: Option<u64>,
+
+    #[arg(
+        long,
+        conflicts_with = "check_permissions",
+        env = "NIXCACHE_DRY_RUN",
+        help = "Dry run mode for garbage collection [env: NIXCACHE_DRY_RUN]"
+    )]
+    pub dry_run: bool,
+}
+
+impl Default for GcArgs {
+    fn default() -> Self {
+        Self {
+            report_format: GcReportFormat::Json,
+            report_file: None,
+            max_deletions: 100,
+            check_permissions: false,
+            oci: OciTargetArgs::default(),
+            auth: AuthTokenArgs::default(),
+            retention_days: None,
+            dry_run: false,
+        }
+    }
+}
+
+impl GcArgs {
+    pub fn resolve_retention_days(&self) -> u64 {
+        self.retention_days.unwrap_or(30)
+    }
+
+    pub fn resolve_dry_run(&self) -> bool {
+        self.dry_run
+    }
+}
+
+#[derive(Parser, Debug, Clone)]
+pub struct ReadArgs {
+    #[command(flatten)]
+    pub oci: OciTargetArgs,
+    #[command(flatten)]
+    pub auth: AuthTokenArgs,
+    #[arg(long)]
+    pub output: PathBuf,
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn inventory_request_budget_is_positive_and_defaults_to_the_original_limit() {
+        let args = ["builder", "inventory", "--output", "report.json"];
+        let Commands::Inventory { request_budget, .. } = Cli::try_parse_from(args).unwrap().command
+        else {
+            unreachable!()
+        };
+        assert_eq!(request_budget.get(), 30_000);
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--request-budget", "0"])).is_err());
+    }
+
+    #[test]
+    fn test_cli_clap_debug_assert() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn scopes_are_explicit_and_disjoint() {
+        for args in [
+            "capture",
+            "capture --path p --build-json b",
+            "delete-package --repo team/cache",
+            "delete-package --confirm",
+            "gc --all",
+            "gc --check-permissions --dry-run",
+            "gc --policy reachable",
+            "build",
+            "session init",
+            "purge --all",
+            "promote --track-uploads",
+        ] {
+            assert!(
+                Cli::try_parse_from(["nixcache"].into_iter().chain(args.split_whitespace()))
+                    .is_err(),
+                "{args}"
+            );
+        }
+        for args in [
+            "capture --path a --path b",
+            "capture --build-json b",
+            "delete-package --repo team/cache --dry-run",
+            "delete-package --repo team/cache --confirm",
+        ] {
+            Cli::try_parse_from(["nixcache"].into_iter().chain(args.split_whitespace())).unwrap();
+        }
+    }
+}

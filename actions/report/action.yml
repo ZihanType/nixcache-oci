@@ -72,8 +72,8 @@ runs:
             if [[ -n "$REQUEST_BUDGET" ]]; then
               args+=(--request-budget "$REQUEST_BUDGET")
             fi
-            nixcache-builder inventory "${args[@]}" --output "$RUNNER_TEMP/ghcr-storage-report.json" ;;
-          metrics) nixcache-builder metrics --directory "$RUNNER_TEMP/upload-metrics" \
+            nixcache inventory "${args[@]}" --output "$RUNNER_TEMP/ghcr-storage-report.json" ;;
+          metrics) nixcache metrics --directory "$RUNNER_TEMP/upload-metrics" \
             --expected "$RUNNER_TEMP/expected.json" --output "$RUNNER_TEMP/upload-report.json" ;;
           *) exit 1 ;;
         esac
