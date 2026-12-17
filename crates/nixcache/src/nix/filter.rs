@@ -3,7 +3,7 @@ use std::{
     path::Path,
 };
 
-use nixcache_core::StoreHash;
+use nixcache_core::{StoreHash, validate_store_path};
 use serde::{Deserialize, Serialize};
 
 use crate::receipt::{OFFICIAL_KEY, content, official_signature};
@@ -46,21 +46,14 @@ pub struct NixPathInfoItem {
 }
 
 impl NixPathInfoItem {
-    /// 查询、上传和发布必须一致地忽略临时文件。
+    /// 官方查询跳过 derivation。显式根或运行时引用仍需捕获和验签。
     pub(crate) fn is_ignored(&self) -> bool {
-        [".drv", ".lock", ".check"]
-            .iter()
-            .any(|suffix| self.path.ends_with(suffix))
+        self.path.ends_with(".drv")
     }
 
     /// 提取 32 字符 StoreHash
     pub fn store_hash(&self) -> Option<StoreHash> {
-        let file_name = Path::new(&self.path).file_name()?.to_str()?;
-        if file_name.len() >= 32 {
-            StoreHash::parse(&file_name[..32]).ok()
-        } else {
-            None
-        }
+        validate_store_path(&self.path).ok()
     }
 
     /// 提取所有引用的文件名（不带目录前缀）
@@ -121,7 +114,7 @@ pub enum ArtifactClassification {
     Substituted { external_signatures: Vec<String> },
     /// 已存在于远端 OCI 缓存 (Session 或 Baseline) 的产物 (直接跳过)
     AlreadyCached { store_hash: StoreHash },
-    /// 临时或非法路径 (.drv, .lock, 短路径等)
+    /// 无效 Store 路径
     Ignored { reason: &'static str },
 }
 
@@ -134,7 +127,7 @@ pub struct FilterDecisionReport {
     pub substituted_count: usize,
     /// 被过滤掉的已缓存包数量
     pub already_cached_count: usize,
-    /// 忽略的非法/临时文件数量
+    /// 忽略的无效路径数量
     pub ignored_count: usize,
     /// 详细路径决策映射 (用于 Trace 与 Receipt 记录)
     pub decisions: HashMap<String, ArtifactClassification>,
@@ -163,18 +156,7 @@ impl NixArtifactFilter {
         for item in items {
             let path_str = item.path.clone();
 
-            // 1. 基础合法性与后缀检查
-            if item.is_ignored() {
-                report.ignored_count += 1;
-                report.decisions.insert(
-                    path_str,
-                    ArtifactClassification::Ignored {
-                        reason: "drv/lock/check file",
-                    },
-                );
-                continue;
-            }
-
+            // 1. 已注册的 Store 路径可以使用 .lock 或 .check 等任意合法后缀。
             let Some(sh) = item.store_hash() else {
                 report.ignored_count += 1;
                 report.decisions.insert(
@@ -319,9 +301,8 @@ mod tests {
         );
     }
 
-    /// 验证忽略临时与非法后缀文件
     #[test]
-    fn test_filter_ignored_suffixes() {
+    fn valid_store_paths_are_captured_regardless_of_suffix() {
         let items = vec![
             NixPathInfoItem {
                 path: "/nix/store/55555555555555555555555555555555-app.drv".to_string(),
@@ -348,8 +329,8 @@ mod tests {
         };
 
         let report = NixArtifactFilter::classify_and_filter(items, &ctx);
-        assert_eq!(report.to_export.len(), 0);
-        assert_eq!(report.ignored_count, 4);
+        assert_eq!(report.to_export.len(), 3);
+        assert_eq!(report.ignored_count, 1);
     }
 }
 

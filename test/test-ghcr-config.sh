@@ -20,6 +20,7 @@ expect_rejected() {
 expect_rejected NIXCACHE_TEST_GHCR_PORT env -u NIXCACHE_TEST_GHCR_PORT "$NIXCACHE_BIN" list
 expect_rejected NIXCACHE_TEST_GHCR_PORT env NIXCACHE_TEST_GHCR_PORT=0 "$NIXCACHE_BIN" proxy
 expect_rejected NIXCACHE_TEST_GHCR_PORT env NIXCACHE_TEST_GHCR_PORT=ghcr.io "$NIXCACHE_BIN" proxy
+expect_rejected NIXCACHE_TARGET_TAG env NIXCACHE_TARGET_TAG=staging "$NIXCACHE_BIN" promote
 # 已选中架构时仍需在连接回环服务前拒绝错误的时间条件。
 expect_rejected --older-than "$NIXCACHE_BIN" list --system x86_64-linux --older-than 30x
 expect_rejected --older-than "$NIXCACHE_BIN" list --all --older-than=-7d

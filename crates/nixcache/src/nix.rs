@@ -1,5 +1,3 @@
-use crate::error::BuilderError;
-
 pub mod closure;
 pub mod discovery;
 pub mod driver;
@@ -12,7 +10,5 @@ pub use discovery::resolve_flake_output_hashes;
 pub use driver::NixCli;
 pub use exporter::{ParallelExportConfig, ParallelExporter};
 
-/// 便捷函数：获取当前系统架构
-pub async fn get_system() -> Result<String, BuilderError> {
-    NixCli.current_system().await
-}
+// 延续 Nix 路径查询和签名每批 128 条的上限，给命令行中的环境变量和其他参数留出空间。
+pub(crate) const STORE_PATH_BATCH_SIZE: usize = 128;

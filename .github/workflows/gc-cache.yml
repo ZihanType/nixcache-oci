@@ -20,6 +20,10 @@ permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: nixcache-operations
+  cancel-in-progress: false
+
 jobs:
   gc:
     name: Run Garbage Collection

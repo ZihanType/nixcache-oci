@@ -9,7 +9,8 @@ use std::{
 use futures_util::{StreamExt, stream};
 use nixcache_core::{
     CacheIndexRoot, CoreError, IndexEntry, ShardDataPayload, ShardDescriptor, StoreHash,
-    UploadLedger, partition_entries_by_shard, retention::retention_cutoff, timestamp,
+    UploadLedger, partition_entries_by_shard, retention::retention_cutoff,
+    timestamp::precise_offset,
 };
 use nixcache_ghcr::{
     NarReclaimStatus, OciClient, OciImageManifest, OciTransport, RegistryCredentials,
@@ -24,13 +25,13 @@ use crate::{
     cli::{GcArgs, GcReportFormat},
     error::BuilderError,
     gc_report::GcReport,
+    options::DEFAULT_BASELINE_TAG as BASELINE_TAG,
     progress::Progress,
     receipt::read_all,
 };
 
 // 小批并发元数据操作；不复制已有 NAR 字节，也不并发修改顶层索引。
 const METADATA_CONCURRENCY: usize = 8;
-const BASELINE_TAG: &str = "cache-index";
 
 pub(crate) struct Snapshot {
     index: OciImageManifest,
@@ -39,6 +40,8 @@ pub(crate) struct Snapshot {
 }
 
 const MARKER: &str = "nixcache-empty-v9";
+// GHCR 新建的包及版本可能稍后才在 Packages API 可见。立即查询一次，再指数退避。
+const VISIBILITY_DELAYS_SECS: [u64; 4] = [0, 1, 2, 4];
 
 pub async fn prepare_private(
     registry: &str,
@@ -46,7 +49,8 @@ pub async fn prepare_private(
     credentials: RegistryCredentials,
 ) -> Result<(), BuilderError> {
     let oci = create_tokio_reqwest_client(registry, repo, credentials, true, Default::default())?;
-    ensure_cache(&oci, true).await
+    ensure_cache(&oci, true).await?;
+    Ok(())
 }
 
 pub(crate) fn private_required() -> Result<bool, BuilderError> {
@@ -69,22 +73,18 @@ async fn check_visibility<T: OciTransport + Clone>(oci: &OciClient<T>) -> Result
 pub(crate) async fn ensure_cache<T: OciTransport + Clone>(
     oci: &OciClient<T>,
     private: bool,
-) -> Result<(), BuilderError> {
+) -> Result<CacheIndexRoot, BuilderError> {
     let indexes = oci.indexes();
     let manifests = oci.manifests();
     let api = oci.github()?;
     let exists = manifests.head(BASELINE_TAG).await?.is_some();
-    if exists && !private {
-        return Ok(());
-    }
     let mut visibility = api.visibility().await?;
     if visibility.is_none() && !exists {
         // 空清单不含用户内容，只在缺少包时写入，避免私有数据早于权限检查。
         if manifests.head(MARKER).await?.is_none() {
             indexes.write_initial_marker(MARKER).await?;
         }
-        // 新建的包可能稍后才出现在 Packages API。失败时只重试查询。
-        for delay in [0, 1, 2, 4] {
+        for delay in VISIBILITY_DELAYS_SECS {
             sleep(Duration::from_secs(delay)).await;
             visibility = api.visibility().await?;
             if visibility.is_some() {
@@ -96,14 +96,14 @@ pub(crate) async fn ensure_cache<T: OciTransport + Clone>(
         return Err(invalid("cannot confirm expected GHCR package visibility"));
     }
     if let Some((manifest, _)) = indexes.get_image_manifest(BASELINE_TAG).await? {
-        indexes
+        let root = indexes
             .decode_root_manifest(&manifest, BASELINE_TAG)
             .await?;
         oci.retention()
             .read_ledger(&manifest)
             .await?
             .ok_or_else(|| invalid("missing upload ledger"))?;
-        return Ok(());
+        return Ok(root);
     }
     if exists {
         return Err(invalid("production index disappeared"));
@@ -130,7 +130,8 @@ pub(crate) async fn ensure_cache<T: OciTransport + Clone>(
     if let Some((_, digest)) = &staged {
         allowed.insert(digest.clone());
     }
-    for delay in [0, 1, 2, 4] {
+    let mut verified = false;
+    for delay in VISIBILITY_DELAYS_SECS {
         sleep(Duration::from_secs(delay)).await;
         let versions = api
             .version_page(1)
@@ -145,11 +146,12 @@ pub(crate) async fn ensure_cache<T: OciTransport + Clone>(
             .collect::<HashSet<_>>()
             == allowed
         {
+            verified = true;
             break;
         }
-        if delay == 4 {
-            return Err(invalid("initialization versions are incomplete"));
-        }
+    }
+    if !verified {
+        return Err(invalid("initialization versions are incomplete"));
     }
     let ledger_digest = if let Some((_, digest)) = staged {
         let ledger = oci.retention().read_ledger_digest(&digest).await?;
@@ -172,15 +174,25 @@ pub(crate) async fn ensure_cache<T: OciTransport + Clone>(
     }
     let root = CacheIndexRoot::new(oci.repo(), oci.authority());
     indexes.commit(BASELINE_TAG, &root, &ledger_digest).await?;
-    Ok(())
+    Ok(root)
 }
 
 pub(crate) async fn load_entries<T: OciTransport + Clone>(
     oci: &OciClient<T>,
+    root: &CacheIndexRoot,
+    progress: &Progress,
 ) -> Result<HashMap<StoreHash, IndexEntry>, BuilderError> {
-    Ok(Snapshot::load(oci, BASELINE_TAG, &Progress::default())
-        .await?
-        .entries)
+    let total = root.shards.iter().filter(|s| !s.is_empty()).count();
+    let payloads = progress
+        .collect(
+            "读取全局分片",
+            total,
+            stream::iter(root.shards.iter().filter(|s| !s.is_empty()))
+                .map(|shard| async move { oci.indexes().get_shard_data(shard).await })
+                .buffer_unordered(METADATA_CONCURRENCY),
+        )
+        .await?;
+    Ok(payloads.into_iter().flat_map(|p| p.entries).collect())
 }
 
 impl Snapshot {
@@ -194,17 +206,7 @@ impl Snapshot {
             .await?
             .ok_or_else(|| invalid("missing global cache index"))?;
         let root = oci.indexes().decode_root_manifest(&index, tag).await?;
-        let total = root.shards.iter().filter(|s| !s.is_empty()).count();
-        let payloads = progress
-            .collect(
-                "读取全局分片",
-                total,
-                stream::iter(root.shards.iter().filter(|s| !s.is_empty()))
-                    .map(|shard| async move { oci.indexes().get_shard_data(shard).await })
-                    .buffer_unordered(METADATA_CONCURRENCY),
-            )
-            .await?;
-        let entries = payloads.into_iter().flat_map(|p| p.entries).collect();
+        let entries = load_entries(oci, &root, progress).await?;
         Ok(Self {
             root,
             index,
@@ -267,7 +269,7 @@ impl Snapshot {
                 self.root.shards[id] = descriptor;
             }
             self.root.recalculate_merkle_root()?;
-            self.root.generated = timestamp::precise_offset(UtcDateTime::now());
+            self.root.generated = precise_offset(UtcDateTime::now());
             self.root.last_promoted_run =
                 env::var("GITHUB_RUN_ID").ok().and_then(|v| v.parse().ok());
         }
@@ -392,7 +394,7 @@ pub async fn run_retained_gc(
     let started = Instant::now();
     let mut report = GcReport::new(args.report_format, args.report_file.as_deref())?;
     if args.report_format == GcReportFormat::Human {
-        report.emit(json!({"event":"started", "retentionDays":args.resolve_retention_days(), "dryRun":args.resolve_dry_run()}));
+        report.emit(json!({"event":"started", "retentionDays":args.resolve_retention_days(), "dryRun":args.dry_run}));
     }
     let result = retained_gc(args, repo, registry, credentials.into(), &mut report).await;
     if args.report_format == GcReportFormat::Human {
@@ -499,8 +501,8 @@ async fn retained_gc(
         .map(|(digest, artifact)| (digest.clone(), artifact.clone()))
         .collect::<BTreeMap<_, _>>();
     let candidate_rows = candidates.iter().map(|(digest, artifact)| json!({"narDigest":digest,"manifestDigest":artifact.manifest_digest,"storedBytes":artifact.compressed_size,"storePaths":ledger.retired_paths.get(digest).cloned().unwrap_or_default()})).collect::<Vec<_>>();
-    output.emit(json!({"policy":"last-uploaded", "retentionDays":days, "expiredEntries":expired.len(), "expiredPaths":expired_paths.into_values().collect::<Vec<_>>(), "candidateNarVersions":candidates.len(), "candidateNars":candidate_rows, "eligibleCompressedBytes":candidates.values().map(|artifact|artifact.compressed_size).sum::<u64>(), "maxDeletions":args.max_deletions,"dryRun":args.resolve_dry_run()}));
-    if args.resolve_dry_run() {
+    output.emit(json!({"policy":"last-uploaded", "retentionDays":days, "expiredEntries":expired.len(), "expiredPaths":expired_paths.into_values().collect::<Vec<_>>(), "candidateNarVersions":candidates.len(), "candidateNars":candidate_rows, "eligibleCompressedBytes":candidates.values().map(|artifact|artifact.compressed_size).sum::<u64>(), "maxDeletions":args.max_deletions,"dryRun":args.dry_run}));
+    if args.dry_run {
         return Ok(());
     }
     if !candidates.is_empty() {
@@ -513,7 +515,7 @@ async fn retained_gc(
     } else {
         progress.message("无候选 NAR，跳过删除权限探测和版本删除");
     }
-    ledger.updated = timestamp::precise_offset(UtcDateTime::now());
+    ledger.updated = precise_offset(UtcDateTime::now());
     // 先提交逻辑移除和待删除路径关联；删除失败时，下轮仍能恢复路径明细。
     snapshot
         .publish(&oci, BASELINE_TAG, &mut ledger, None, &progress)
@@ -538,7 +540,7 @@ async fn retained_gc(
         ledger
             .retired_paths
             .retain(|digest, _| !report.removed.contains(digest));
-        ledger.updated = timestamp::precise_offset(UtcDateTime::now());
+        ledger.updated = precise_offset(UtcDateTime::now());
         snapshot
             .publish(&oci, BASELINE_TAG, &mut ledger, None, &progress)
             .await?;

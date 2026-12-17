@@ -18,6 +18,7 @@ use crate::{
     BuilderError,
     cli::ReadArgs,
     nix::filter::NixPathInfoItem,
+    options::DEFAULT_BASELINE_TAG,
     progress::Progress,
     receipt::{check_entry, content, trust},
     retention::{Snapshot, invalid},
@@ -44,7 +45,7 @@ pub async fn probe(
     )?;
     let key = trust(None).await?;
     let system = SystemArch::from(system);
-    let snapshot = Snapshot::load(&oci, "cache-index", &Progress::default()).await?;
+    let snapshot = Snapshot::load(&oci, DEFAULT_BASELINE_TAG, &Progress::default()).await?;
     let entry = snapshot
         .entries
         .values()
@@ -453,7 +454,7 @@ pub async fn run(args: ReadArgs, request_budget: NonZeroUsize) -> Result<(), Bui
     let started = timestamp::precise_z(UtcDateTime::now());
     let api = oci.github()?;
     let mut scan = Scan::default();
-    let baseline = async || oci.manifests().get_with_digest("cache-index").await;
+    let baseline = async || oci.manifests().get_with_digest(DEFAULT_BASELINE_TAG).await;
     let mut initial = None;
     if let Ok(Some((text, id))) = baseline().await {
         scan.queued.insert((Kind::Manifest, id.clone()));
@@ -464,7 +465,7 @@ pub async fn run(args: ReadArgs, request_budget: NonZeroUsize) -> Result<(), Bui
         initial = Some(id);
         scan.drain(&oci, true).await;
     } else {
-        scan.failure("生产索引不可读", "manifest", "cache-index", true)
+        scan.failure("生产索引不可读", "manifest", DEFAULT_BASELINE_TAG, true)
     }
     let current_manifests = scan.required.clone();
     let page = async |number| -> Result<Vec<String>, BuilderError> {
@@ -528,7 +529,7 @@ pub async fn run(args: ReadArgs, request_budget: NonZeroUsize) -> Result<(), Bui
             .await
             .map(|v| v.map(|(_, id)| id))
             .map_err(BuilderError::from);
-        scan.check_snapshot(&id, end, "cache-index");
+        scan.check_snapshot(&id, end, DEFAULT_BASELINE_TAG);
     }
     if let Some(items) = first {
         scan.check_snapshot(&items, page(1).await.map(Some), "1");

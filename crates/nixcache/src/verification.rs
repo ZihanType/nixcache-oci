@@ -6,13 +6,14 @@ use std::{
 use nixcache_core::validate_store_path;
 use reqwest::Url;
 use serde::Deserialize;
+use serde_json::from_slice;
 use tokio::{fs, process::Command};
 
 use crate::{
     BuilderError, NixExecError,
     env::Env,
     nix::{
-        CaptureMode, ClosureEngine, NixCli, closure::ClosureCandidateResult,
+        CaptureMode, ClosureEngine, NixCli, STORE_PATH_BATCH_SIZE, closure::ClosureCandidateResult,
         driver::parse_path_info_items_typed,
     },
     receipt::{Capture, Submission, content, trust},
@@ -42,7 +43,7 @@ async fn run(cmd: &mut Command) -> Result<String, BuilderError> {
 pub(crate) async fn requisites(inputs: &[String]) -> Result<BTreeSet<String>, BuilderError> {
     let mut found = BTreeSet::new();
     // 分批限制命令行长度。只遍历本机已经实现的输出，不触发构建或代换。
-    for chunk in inputs.chunks(128) {
+    for chunk in inputs.chunks(STORE_PATH_BATCH_SIZE) {
         let result = run(Command::new("nix-store")
             .args(["--query", "--requisites", "--include-outputs"])
             .args(chunk))
@@ -96,7 +97,7 @@ pub(crate) async fn capture_inputs(
     let (roots, mut derivations) = match (file, paths.is_empty()) {
         (Some(file), true) => {
             capture.build_json_mode = Some(mode);
-            build_inputs(serde_json::from_slice(&fs::read(file).await?)?, mode)?
+            build_inputs(from_slice(&fs::read(file).await?)?, mode)?
         }
         (None, false) if mode == CaptureMode::RuntimeClosure => {
             let mut roots = BTreeSet::new();
@@ -116,7 +117,6 @@ pub(crate) async fn capture_inputs(
     let mut gc_roots = capture.roots.clone();
     if let Some(probe) = &capture.probe {
         validate_store_path(probe).map_err(|_| invalid("invalid probe"))?;
-        gc_roots.push(probe.clone());
     }
 
     // 探针独立捕获，不能把它或构建工具混入待验收的运行时闭包。
@@ -129,6 +129,22 @@ pub(crate) async fn capture_inputs(
     if mode == CaptureMode::BuildClosure {
         derivations.extend(gc_roots);
         gc_roots = requisites(&derivations).await?.into_iter().collect();
+        // 枚举构建工具时排除的 .drv 也可能是实际运行时依赖。
+        gc_roots.extend(
+            capture
+                .runtime
+                .iter()
+                .filter(|p| p.ends_with(".drv"))
+                .cloned(),
+        );
+    }
+    if let Some(probe) = &capture.probe {
+        if gc_roots.contains(probe) {
+            return Err(invalid(
+                "probe must be independent of captured outputs and build inputs",
+            ));
+        }
+        gc_roots.push(probe.clone());
     }
 
     // 复用运行时查询得到的元数据。普通运行时捕获无需再遍历 derivation。
@@ -150,7 +166,6 @@ pub(crate) async fn capture_inputs(
             && capture
                 .runtime
                 .iter()
-                .chain(&capture.probe)
                 .any(|p| gc_roots.binary_search(p).is_err()))
     {
         return Err(invalid("build closure is incomplete"));
@@ -187,7 +202,7 @@ pub async fn verify(
     if dest.exists() && fs::read_dir(dest).await?.next_entry().await?.is_some() {
         return Err(invalid("destination is not empty"));
     }
-    let submission: Submission = serde_json::from_slice(&fs::read(file).await?)?;
+    let submission: Submission = from_slice(&fs::read(file).await?)?;
     let key = trust(Env::get("NIXCACHE_SIGNING_KEY_FILE").as_deref()).await?;
     submission.validate(&key)?;
     let capture = submission.capture;

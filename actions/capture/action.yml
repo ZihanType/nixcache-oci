@@ -48,7 +48,7 @@ inputs:
     required: false
     default: ''
   export-concurrency:
-    description: 'Parallel export concurrency level (default: autodetect based on CPU cores, clamp(2, 8))'
+    description: '并发导出数量。默认按 CPU 核数选择，1 至 2 核用 2，3 至 4 核用 3，更多用 4'
     required: false
     default: ''
   github-token:

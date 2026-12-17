@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     env::Env,
-    options::args::{auth::AuthTokenArgs, oci::OciTargetArgs, selector::CacheSelectorArgs},
+    options::{AuthTokenArgs, CacheSelectorArgs, DEFAULT_BASELINE_TAG, OciTargetArgs},
 };
 
 /// 输出格式枚举
@@ -31,11 +31,7 @@ pub struct ListArgs {
     #[command(flatten)]
     pub selector: CacheSelectorArgs,
 
-    #[arg(
-        long,
-        default_value = "cache-index",
-        help = "Target OCI tag to inspect [env: NIXCACHE_TARGET_TAG]"
-    )]
+    #[arg(long, help = "Target OCI tag to inspect [env: NIXCACHE_TARGET_TAG]")]
     pub target_tag: Option<String>,
 
     #[arg(
@@ -75,7 +71,7 @@ impl ListArgs {
             .and_then(Env::non_empty_str)
             .map(|s| s.to_string())
             .or_else(|| Env::get("NIXCACHE_TARGET_TAG"))
-            .unwrap_or_else(|| "cache-index".to_string())
+            .unwrap_or_else(|| DEFAULT_BASELINE_TAG.to_string())
     }
 
     pub fn resolve_format(&self) -> OutputFormat {

@@ -1,4 +1,4 @@
-use std::{fmt, path::Path, str::FromStr};
+use std::{fmt, path::Path};
 
 use clap::ValueEnum;
 use nixcache_core::StoreHash;
@@ -11,36 +11,16 @@ use crate::nix::filter::NixPathInfoItem;
 pub enum CaptureMode {
     /// 精准仅捕获目标及其运行时闭包 (彻底剔除编译期工具与中间构建产物)
     #[default]
-    #[value(name = "runtime-closure")]
     RuntimeClosure,
     /// 捕获完整构建依赖闭包 (包含 nativeBuildInputs 等编译依赖图)
-    #[value(name = "build-closure")]
     BuildClosure,
     /// 仅捕获根节点自身
-    #[value(name = "roots-only")]
     RootsOnly,
-}
-
-impl FromStr for CaptureMode {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_lowercase().replace('_', "-").as_str() {
-            "runtime-closure" | "runtime" => Ok(CaptureMode::RuntimeClosure),
-            "build-closure" | "build" => Ok(CaptureMode::BuildClosure),
-            "roots-only" | "roots" => Ok(CaptureMode::RootsOnly),
-            other => Err(format!("Invalid capture mode: {}", other)),
-        }
-    }
 }
 
 impl fmt::Display for CaptureMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CaptureMode::RuntimeClosure => write!(f, "runtime-closure"),
-            CaptureMode::BuildClosure => write!(f, "build-closure"),
-            CaptureMode::RootsOnly => write!(f, "roots-only"),
-        }
+        f.write_str(self.to_possible_value().ok_or(fmt::Error)?.get_name())
     }
 }
 

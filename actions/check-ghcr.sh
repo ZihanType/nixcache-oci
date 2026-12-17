@@ -12,6 +12,11 @@ reject_setting() {
 [[ -z "${NIXCACHE_REGISTRY+x}" ]] || reject_setting NIXCACHE_REGISTRY
 [[ -z "${NIXCACHE_REGISTRY_KIND+x}" ]] || reject_setting NIXCACHE_REGISTRY_KIND
 
+if [[ -n "${REMOVED_TARGET_TAG+x}" ]]; then
+    [[ "$REMOVED_TARGET_TAG" == __unset__ ]] || reject_setting target-tag
+    [[ -z "${NIXCACHE_TARGET_TAG+x}" ]] || reject_setting NIXCACHE_TARGET_TAG
+fi
+
 if [[ -n "${REMOVED_DELETE_BLOBS+x}" ]]; then
     [[ "$REMOVED_POLICY" == __unset__ ]] || reject_setting policy
     [[ -z "${NIXCACHE_GC_POLICY+x}" ]] || reject_setting NIXCACHE_GC_POLICY

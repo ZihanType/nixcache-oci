@@ -150,6 +150,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     visibility = "public"
     check(*delete, "--confirm", success=False)
     assert old in manifests
+    visibility = "unknown"
+    check(*delete, "--dry-run", success=False)
+    assert old in manifests
     visibility = "private"
     del ids[old], manifests[old]
     check(*prepare)
@@ -173,6 +176,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         secret, public = root / "secret", root / "public"
         subprocess.run(["nix-store", "--generate-binary-cache-key", "bootstrap-1", secret, public],
                        env=env, check=True)
+        # 遗留的同名公钥不能覆盖实际签名密钥。
+        (root / "secret.pub").write_text("stale-key")
         env.update(NIXCACHE_PUBLIC_KEY=public.read_text().strip(), NIXCACHE_INPUT_ID="bootstrap")
 
         def store_path(filename):
@@ -181,21 +186,63 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
             return subprocess.check_output(["nix-store", "--add", source], env=env, text=True).strip()
 
         result = root / "build.json"
-        result.write_text(json.dumps([{"outputs": {"dev": store_path("shared-dev")}}]))
+        outputs = {"dev": store_path("shared-dev"), "lock": store_path("Cargo.lock"),
+                   "check": store_path("fixture.check")}
+        result.write_text(json.dumps([{"outputs": outputs}]))
+        capture = ("capture", "--build-json", result, "--signing-key-file", secret)
+        rejected = (*capture, "--output-receipt", root / "rejected.json")
+        writes.clear()
+        check(*rejected, "--probe", outputs["dev"], success=False)
+        # 即使允许公开包，缺失已提交账本也应在上传用户内容前失败。
+        env["NIXCACHE_REQUIRE_PRIVATE"] = "false"
+        ledger = tags["nixcache-upload-ledger"]
+        saved_ledger = manifests.pop(ledger)
+        check(*rejected, success=False)
+        assert not writes
+        manifests[ledger] = saved_ledger
+        env["NIXCACHE_REQUIRE_PRIVATE"] = "true"
         systems = ["x86_64-linux", "aarch64-darwin"]
         receipts = []
         for system in systems:
             receipt = root / f"{system}.json"
-            check("capture", "--system", system, "--build-json", result,
-                  "--probe", store_path(f"{system}-probe"), "--signing-key-file", secret,
-                  "--output-receipt", receipt)
+            probe = store_path(f"{system}-probe")
+            check(*capture, "--system", system, "--probe", probe, "--output-receipt", receipt)
+            submission = json.loads(receipt.read_text())
+            expected = {Path(p).name[:32] for p in [*outputs.values(), probe]}
+            assert set(submission["new_entries"]) == set(submission["observed_paths"]) == expected
             receipts.extend(["--receipt", receipt])
         env["NIXCACHE_EXPECT_SYSTEMS"] = ",".join(systems)
         check("promote", *receipts[:2], success=False)
-        env["NIXCACHE_INPUT_ID"] = "different"
-        check("promote", *receipts, success=False)
-        assert tags["cache-index"] == baseline
+        for invalid_input in ["", "different"]:
+            env["NIXCACHE_INPUT_ID"] = invalid_input
+            check("promote", *receipts, success=False)
         env["NIXCACHE_INPUT_ID"] = "bootstrap"
+        original = receipt.read_text()
+        # 即使同步改掉统计，已捕获的 .lock 产物也必须有上传、复用或官方签名证据。
+        incomplete = json.loads(original)
+        store_hash = Path(outputs["lock"]).name[:32]
+        removed = incomplete["new_entries"].pop(store_hash)
+        incomplete["observed_paths"].remove(store_hash)
+        incomplete["stats"]["uploaded_blobs"] -= 1
+        incomplete["stats"]["built_paths"] -= 1
+        incomplete["stats"]["total_bytes_uploaded"] -= removed["narinfo_meta"]["file_size"]
+        receipt.write_text(json.dumps(incomplete))
+        check("promote", *receipts, success=False)
+        duplicate = json.loads(original)
+        duplicate["system"] = systems[0]
+        for entry in duplicate["new_entries"].values():
+            entry["system"] = systems[0]
+        env["NIXCACHE_EXPECT_SYSTEMS"] = ",".join([systems[0]] * 2)
+        receipt.write_text(json.dumps(duplicate))
+        check("promote", *receipts, success=False)
+        env["NIXCACHE_EXPECT_SYSTEMS"] = ",".join(systems)
+        for key, value in [("nar_basename", "0" * 32 + ".nar.zst"), ("compression", "xz")]:
+            altered = json.loads(original)
+            next(iter(altered["new_entries"].values()))["narinfo_meta"][key] = value
+            receipt.write_text(json.dumps(altered))
+            check("promote", *receipts, success=False)
+        receipt.write_text(original)
+        assert tags["cache-index"] == baseline
         check("promote", *receipts)
         assert tags["cache-index"] != baseline
     writes.clear()

@@ -67,3 +67,26 @@ test('GC Action 权限探测与试运行互斥', () => {
   }
   assert.match(run('false', 'true').stdout, /^called gc --max-deletions .* --dry-run\n$/);
 });
+
+test('发布前拒绝已移除的目标标签，避免意外覆盖全局索引', () => {
+  const yaml = readFileSync('actions/promote/action.yml', 'utf8');
+  assert.match(yaml, /REMOVED_TARGET_TAG: .*inputs.target-tag/);
+  assert.equal(check({ REMOVED_TARGET_TAG: '__unset__' }).status, 0);
+  assert.equal(check({ REMOVED_TARGET_TAG: 'staging' }).status, 1);
+  assert.equal(check({ REMOVED_TARGET_TAG: '__unset__', NIXCACHE_TARGET_TAG: '' }).status, 1);
+});
+
+test('手动查询将筛选表达式按单个参数原样传递', () => {
+  const yaml = readFileSync('.github/workflows/list-cache.yml', 'utf8');
+  const script = yaml.split('      - name: Execute Query\n')[1].split('        run: |\n')[1];
+  assert.doesNotMatch(script, /\$\{\{/);
+  const patterns = '*linux* "$HOME" $(echo abc)';
+  const result = spawnSync('bash', ['-eu', '-c', 'nixcache() { printf "%s\\n" "$@"; }\n' + script], {
+    encoding: 'utf8',
+    env: { MODE: 'filter', PATTERNS: patterns, SYSTEM: 'all', TAG: 'cache-index', LIMIT: '50', FORMAT: 'table' },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split('\n'), [
+    'list', '--target-tag', 'cache-index', '--limit', '50', '--format', 'table', '--patterns', patterns,
+  ]);
+});

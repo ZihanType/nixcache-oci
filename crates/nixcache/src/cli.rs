@@ -1,10 +1,10 @@
 use std::{num::NonZeroUsize, path::PathBuf};
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 
 use crate::{
     env::Env,
-    nix::CaptureMode,
+    nix::{CaptureMode, ParallelExportConfig},
     options::{
         AuthTokenArgs, ListArgs, OciTargetArgs, SessionContextArgs, SigningKeyArgs, tool_version,
     },
@@ -93,7 +93,7 @@ pub struct CaptureArgs {
     pub prepare_private: bool,
 
     /// 查询官方元数据，确认仅带第三方签名的路径是否可免上传
-    #[arg(long, env = "NIXCACHE_CHECK_OFFICIAL_CACHE", default_value_t = true, action = clap::ArgAction::Set)]
+    #[arg(long, env = "NIXCACHE_CHECK_OFFICIAL_CACHE", default_value_t = true, action = ArgAction::Set)]
     pub check_official_cache: bool,
 
     /// 从 nix build --json 读取根产物，捕获范围由 --capture-mode 决定
@@ -130,14 +130,7 @@ impl CaptureArgs {
     pub fn resolve_export_concurrency(&self) -> usize {
         self.export_concurrency
             .or_else(|| Env::parse("NIXCACHE_EXPORT_CONCURRENCY"))
-            .unwrap_or_else(|| {
-                let cpus = num_cpus::get();
-                match cpus {
-                    0..=2 => 2,
-                    3..=4 => 3,
-                    _ => 4,
-                }
-            })
+            .unwrap_or_else(ParallelExportConfig::default_concurrency)
     }
 }
 #[derive(Parser, Debug, Clone, Default)]
@@ -150,17 +143,14 @@ pub struct PromoteArgs {
 
     #[arg(
         long,
-        help = "Directory containing BuildReceipt JSON files [env: NIXCACHE_RECEIPTS_DIR]"
+        help = "包含构建回执 JSON 文件的目录 [环境变量 NIXCACHE_RECEIPTS_DIR]"
     )]
     pub receipts_dir: Option<PathBuf>,
 
-    #[arg(
-        long = "receipt",
-        help = "Individual BuildReceipt JSON file(s) to merge"
-    )]
+    #[arg(long = "receipt", help = "待合并的构建回执 JSON 文件，可重复指定")]
     pub receipts: Vec<PathBuf>,
 
-    #[arg(value_name = "PATHS", help = "Receipt files or directories to merge")]
+    #[arg(value_name = "PATHS", help = "待合并的回执文件或目录")]
     pub positional_paths: Vec<PathBuf>,
 }
 
@@ -215,7 +205,7 @@ pub struct GcArgs {
     #[arg(
         long,
         env = "NIXCACHE_RETENTION_DAYS",
-        help = "Retention days for garbage collection [env: NIXCACHE_RETENTION_DAYS]"
+        help = "按最近一次成功发布时间保留的天数 [环境变量 NIXCACHE_RETENTION_DAYS]"
     )]
     pub retention_days: Option<u64>,
 
@@ -223,7 +213,7 @@ pub struct GcArgs {
         long,
         conflicts_with = "check_permissions",
         env = "NIXCACHE_DRY_RUN",
-        help = "Dry run mode for garbage collection [env: NIXCACHE_DRY_RUN]"
+        help = "只预览回收结果 [环境变量 NIXCACHE_DRY_RUN]"
     )]
     pub dry_run: bool,
 }
@@ -246,10 +236,6 @@ impl Default for GcArgs {
 impl GcArgs {
     pub fn resolve_retention_days(&self) -> u64 {
         self.retention_days.unwrap_or(30)
-    }
-
-    pub fn resolve_dry_run(&self) -> bool {
-        self.dry_run
     }
 }
 

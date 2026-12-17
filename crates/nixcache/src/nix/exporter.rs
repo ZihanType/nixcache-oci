@@ -14,6 +14,7 @@ use nixcache_core::{
 use nixcache_ghcr::{OciClient, OciError, ReqwestTransport, TransportError};
 use time::UtcDateTime;
 use tokio::{
+    fs::read_to_string,
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::Command,
     time::sleep,
@@ -24,6 +25,7 @@ use tracing::{info, warn};
 use crate::{
     error::{BuilderError, CompressionError, NarInfoParseError, NixExecError, SigningError},
     nix::{
+        STORE_PATH_BATCH_SIZE,
         driver::{NixCli, parse_path_info_items_typed},
         filter::NixPathInfoItem,
     },
@@ -88,18 +90,18 @@ pub struct ParallelExportConfig {
 }
 
 impl ParallelExportConfig {
-    pub fn default_adaptive() -> Self {
-        let cpus = num_cpus::get();
-        // 在 2 核机器上使用 2 并发，4 核使用 3 并发，8 核及以上最高限制为 4 并发
-        // 防止 nix-store --dump 与 zstd 压缩线程争抢耗尽 CPU 时间片
-        let concurrency = match cpus {
+    pub(crate) fn default_concurrency() -> usize {
+        // 沿用导出器的 CPU 分档，同时限制 nix-store --dump 和 Zstd 压缩的并发数。
+        match num_cpus::get() {
             0..=2 => 2,
             3..=4 => 3,
             _ => 4,
-        };
+        }
+    }
 
+    pub fn default_adaptive() -> Self {
         Self {
-            concurrency,
+            concurrency: Self::default_concurrency(),
             signing_key_file: None,
             strict: false,
             system: SystemArch::detect_current(),
@@ -437,7 +439,7 @@ impl ParallelExporter {
         Self::batch_sign_paths(&paths, signing_key_file).await?;
 
         // 2. 读取私钥文件校验其存在性
-        let _key_content = tokio::fs::read_to_string(signing_key_file)
+        let _key_content = read_to_string(signing_key_file)
             .await
             .map_err(SigningError::Io)?;
 
@@ -460,9 +462,7 @@ impl ParallelExporter {
     /// 分批执行 `nix store sign` 签名
     pub async fn batch_sign_paths(paths: &[String], key_file: &str) -> Result<(), BuilderError> {
         info!("Batch signing {} store paths", paths.len());
-        const BATCH_SIZE: usize = 128;
-
-        for chunk in paths.chunks(BATCH_SIZE) {
+        for chunk in paths.chunks(STORE_PATH_BATCH_SIZE) {
             let mut cmd = Command::new("nix");
             cmd.args(["store", "sign", "--key-file", key_file]);
             for p in chunk {

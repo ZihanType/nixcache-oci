@@ -7,11 +7,14 @@ inputs:
   registry-kind:
     description: 已移除，请删除该参数
     default: __unset__
+  target-tag:
+    description: 已移除，发布固定写入 cache-index
+    default: __unset__
   public-key:
     description: 独立配置的可信 Nix 公钥
     required: true
   input-id:
-    description: 捕获与发布共同使用的构建输入标识
+    description: 捕获与发布共同使用的构建输入标识，指定 systems 时必填
     default: ''
   metrics:
     description: 记录请求正文并上传本次尝试的计量
@@ -38,6 +41,7 @@ runs:
       shell: bash
       env:
         CACHE_REPO: ${{ inputs.repo }}
+        REMOVED_TARGET_TAG: ${{ inputs.target-tag }}
         REMOVED_REGISTRY: ${{ inputs.registry }}
         REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
       run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"

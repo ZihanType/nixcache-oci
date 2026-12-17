@@ -1,23 +1,26 @@
 use std::{collections::HashMap, path::Path};
 
 use nixcache_core::{
-    BuildReceipt, BuildStats, IndexEntry, OriginMetadata, StoreHash, SystemArch, timestamp,
+    BuildReceipt, BuildStats, IndexEntry, IndexValidationLimits, OriginMetadata, StoreHash,
+    SystemArch, timestamp::seconds_z,
 };
 use nixcache_ghcr::{RegistryCredentials, create_tokio_reqwest_client};
+use serde_json::to_string;
 use time::UtcDateTime;
-use tokio::fs;
+use tokio::fs::{create_dir_all, remove_file, write};
 use tracing::info;
 
 use crate::{
     env::Env,
     error::BuilderError,
     nix::{
-        self, CaptureMode,
+        CaptureMode, NixCli,
         exporter::{ParallelExportConfig, ParallelExporter},
         filter::{ArtifactClassification, NixArtifactFilter, NixArtifactFilterContext},
         official,
     },
-    receipt::{self, Capture, Submission},
+    progress::Progress,
+    receipt::{Capture, Submission, attempt, check_entry, content, trust, verify_private},
     retention::{ensure_cache, invalid, load_entries, private_required},
     summary::write_session_capture_summary,
     verification::capture_inputs,
@@ -50,7 +53,7 @@ pub async fn run_capture(opts: &CaptureOptions<'_>) -> Result<(), BuilderError> 
             if detected.is_known() {
                 detected
             } else {
-                SystemArch::from(nix::get_system().await?.as_str())
+                SystemArch::from(NixCli.current_system().await?.as_str())
             }
         }
     };
@@ -64,12 +67,12 @@ pub async fn run_capture(opts: &CaptureOptions<'_>) -> Result<(), BuilderError> 
         .output_receipt_path
         .unwrap_or_else(|| Path::new("receipt.json"));
     if receipt_path.try_exists()? {
-        fs::remove_file(receipt_path).await?;
+        remove_file(receipt_path).await?;
     }
-    let own_pub_key = receipt::trust(opts.signing_key_file).await?;
+    let own_pub_key = trust(opts.signing_key_file).await?;
     let mut capture = Capture {
         input: Env::get("NIXCACHE_INPUT_ID"),
-        attempt: receipt::attempt()?,
+        attempt: attempt()?,
         probe: opts.probe.map(str::to_owned),
         ..Default::default()
     };
@@ -81,6 +84,7 @@ pub async fn run_capture(opts: &CaptureOptions<'_>) -> Result<(), BuilderError> 
     )
     .await?;
     capture.paths = closure_res.items;
+    capture.validate_probe()?;
     info!(
         "Closure calculation: {} candidate item(s) to evaluate, {} active GC root(s)",
         capture.paths.len(),
@@ -95,14 +99,17 @@ pub async fn run_capture(opts: &CaptureOptions<'_>) -> Result<(), BuilderError> 
         Default::default(),
     )?;
 
-    ensure_cache(&oci, private_required()?).await?;
-    let baseline = load_entries(&oci).await?;
+    let root = ensure_cache(&oci, private_required()?).await?;
+    if !root.public_key.is_empty() && root.public_key != own_pub_key {
+        return Err(invalid("baseline key mismatch"));
+    }
+    let baseline = load_entries(&oci, &root, &Progress::default()).await?;
     let all_known_hashes = baseline.keys().cloned().collect();
     for item in &capture.paths {
         if let Some(hash) = item.store_hash()
             && let Some(entry) = baseline.get(&hash)
         {
-            receipt::check_entry(entry, &receipt::content(item)?, &own_pub_key, system)?;
+            check_entry(entry, &content(item)?, &own_pub_key, system)?;
         }
     }
     drop(baseline);
@@ -125,6 +132,19 @@ pub async fn run_capture(opts: &CaptureOptions<'_>) -> Result<(), BuilderError> 
     .await?;
     let mut decision_report =
         NixArtifactFilter::classify_and_filter(capture.paths.clone(), &filter_ctx);
+
+    // 分片按未压缩大小限制 NAR，上传前拒绝读端无法接受的私有路径。
+    let limit = oci.limits().max_nar_size();
+    if let Some(item) = decision_report
+        .to_export
+        .iter()
+        .find(|item| item.nar_size > limit)
+    {
+        return Err(invalid(&format!(
+            "raw NAR for {} exceeds the {limit}-byte index limit",
+            item.path
+        )));
+    }
 
     info!(
         "Pre-filtering result: {} to upload, {} substituted (upstream), {} already-cached, {} ignored",
@@ -150,7 +170,7 @@ pub async fn run_capture(opts: &CaptureOptions<'_>) -> Result<(), BuilderError> 
     }
 
     for item in &decision_report.to_export {
-        receipt::verify_private(item, &own_pub_key)?;
+        verify_private(item, &own_pub_key)?;
     }
 
     // 7. 自适应并发无盘流式上传
@@ -223,7 +243,7 @@ pub async fn run_capture(opts: &CaptureOptions<'_>) -> Result<(), BuilderError> 
     let mut receipt = BuildReceipt::new(
         system,
         opts.repo.to_string(),
-        timestamp::seconds_z(UtcDateTime::now()),
+        seconds_z(UtcDateTime::now()),
         Some(own_pub_key.clone()),
         new_entries,
         closure_res.active_gc_roots,
@@ -236,15 +256,15 @@ pub async fn run_capture(opts: &CaptureOptions<'_>) -> Result<(), BuilderError> 
     if let Some(parent) = receipt_path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent).await?;
+        create_dir_all(parent).await?;
     }
 
     let submission = Submission { receipt, capture };
     if upload_complete {
         submission.validate(&own_pub_key)?;
     }
-    let receipt_json = serde_json::to_string(&submission)?;
-    fs::write(receipt_path, receipt_json).await?;
+    let receipt_json = to_string(&submission)?;
+    write(receipt_path, receipt_json).await?;
     info!("Build receipt written to {:?}", receipt_path);
 
     if !upload_complete {

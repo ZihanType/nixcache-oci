@@ -5,16 +5,17 @@ use mimalloc::MiMalloc;
 use nixcache::{
     capture::{CaptureOptions, run_capture},
     cli::{Cli, Commands},
-    inventory,
+    inventory::{self, probe},
     list::run_list,
     metrics,
-    options::{CliError, OciTargetArgs},
+    options::{CliError, DEFAULT_BASELINE_TAG, OciTargetArgs},
     retention::{check_existing_package, prepare_private, run_retained_gc, run_retained_promote},
     server,
     summary::write_package_deletion_summary,
     verification::verify,
 };
 use nixcache_ghcr::create_tokio_reqwest_client;
+use tracing_subscriber::fmt;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -28,10 +29,14 @@ async fn main() {
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
-    tracing_subscriber::fmt::init();
+    fmt::init();
 
     let cli = Cli::parse();
     OciTargetArgs::validate_environment()?;
+    if matches!(&cli.command, Commands::Promote(_)) && env::var_os("NIXCACHE_TARGET_TAG").is_some()
+    {
+        return Err(CliError::RemovedSetting("NIXCACHE_TARGET_TAG").into());
+    }
     if matches!(
         &cli.command,
         Commands::Gc(_) | Commands::DeletePackage { .. }
@@ -59,7 +64,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             system,
             suffix,
             max_bytes,
-        } => inventory::probe(read, &system, &suffix, max_bytes).await?,
+        } => probe(read, &system, &suffix, max_bytes).await?,
         Commands::Metrics {
             directory,
             expected,
@@ -112,7 +117,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 &args.resolve_receipt_paths(),
                 &repo,
                 &registry,
-                "cache-index",
+                DEFAULT_BASELINE_TAG,
                 credentials,
             )
             .await?;
@@ -131,7 +136,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let (repo, registry) = args.oci.resolve()?;
             let credentials = args.auth.resolve_credentials().await;
             if args.check_permissions {
-                if args.resolve_dry_run() {
+                if args.dry_run {
                     return Err("--check-permissions conflicts with --dry-run".into());
                 }
                 let oci = create_tokio_reqwest_client(

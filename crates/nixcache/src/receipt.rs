@@ -18,7 +18,7 @@ use tokio::fs;
 use crate::{
     BuilderError,
     env::Env,
-    nix::{CaptureMode, ClosureEngine, driver::get_own_public_key, filter::NixPathInfoItem},
+    nix::{CaptureMode, ClosureEngine, NixCli, filter::NixPathInfoItem},
     promote::collect_receipt_files,
     retention::{Snapshot, invalid},
 };
@@ -51,7 +51,7 @@ pub(crate) fn attempt() -> Result<Option<u64>, BuilderError> {
 
 pub(crate) async fn trust(secret: Option<&str>) -> Result<String, BuilderError> {
     let configured = Env::get("NIXCACHE_PUBLIC_KEY");
-    let own = get_own_public_key(secret).await;
+    let own = NixCli.get_own_public_key(secret).await;
     if secret.is_some() && (own.is_none() || (configured.is_some() && configured != own)) {
         return Err(invalid("signing key does not match trusted public key"));
     }
@@ -188,7 +188,12 @@ pub(crate) fn check_entry(
             m.store_path
         )));
     }
-    if m.file_size.unwrap_or(0) == 0 || m.file_hash.as_deref() != Some(entry.nar_digest.as_str()) {
+    let hash = validate_store_path(&m.store_path)?;
+    if m.nar_basename != format!("{hash}.nar.zst")
+        || m.compression.as_deref() != Some("zstd")
+        || m.file_size.unwrap_or(0) == 0
+        || m.file_hash.as_deref() != Some(entry.nar_digest.as_str())
+    {
         return Err(invalid(
             "compressed file metadata disagrees with OCI descriptor",
         ));
@@ -231,7 +236,7 @@ impl Submission {
             let hash =
                 validate_store_path(&item.path).map_err(|_| invalid("invalid captured path"))?;
             let message = content(item)?;
-            if !seen.contains(&hash) && !item.is_ignored() {
+            if !seen.contains(&hash) {
                 if official_signature(&message, &item.signatures).is_some() {
                     substituted += 1
                 } else {
@@ -253,6 +258,7 @@ impl Submission {
         {
             return Err(invalid("observations disagree with capture"));
         }
+        c.validate_probe()?;
         if let Some(probe) = &c.probe
             && !r
                 .new_entries
@@ -266,6 +272,20 @@ impl Submission {
 }
 
 impl Capture {
+    pub(crate) fn validate_probe(&self) -> Result<(), BuilderError> {
+        if let Some(probe) = &self.probe
+            && (self.roots.contains(probe)
+                || self.runtime.contains(probe)
+                || !self
+                    .paths
+                    .iter()
+                    .any(|item| &item.path == probe && item.references.is_empty()))
+        {
+            return Err(invalid("probe must be independent and have no references"));
+        }
+        Ok(())
+    }
+
     fn validate_closure(&self, gc_roots: &[StoreHash]) -> Result<(), BuilderError> {
         if self.roots.is_empty() {
             return Err(invalid("invalid capture scope or missing roots"));
@@ -342,6 +362,11 @@ pub(crate) async fn read_all<T: OciTransport + Clone>(
     let mut blobs = HashMap::new();
     let current = attempt()?;
     let expected = Env::get("NIXCACHE_EXPECT_SYSTEMS");
+    if expected.is_some() && Env::get("NIXCACHE_INPUT_ID").is_none() {
+        return Err(invalid(
+            "NIXCACHE_EXPECT_SYSTEMS requires NIXCACHE_INPUT_ID",
+        ));
+    }
     let key = trust(Env::get("NIXCACHE_SIGNING_KEY_FILE").as_deref()).await?;
     for path in collect_receipt_files(paths).await? {
         let submission: Submission = from_slice(&fs::read(path).await?).map_err(|err| {
@@ -371,7 +396,7 @@ pub(crate) async fn read_all<T: OciTransport + Clone>(
                 || c.probe
                     .as_ref()
                     .is_none_or(|probe| !probes.insert(probe.clone()))
-                || c.attempt.is_none()
+                || c.attempt.is_none_or(|attempt| attempt == 0)
                 || c.attempt > current
                 || Env::get("GITHUB_RUN_ID").is_some_and(|id| {
                     r.origin
@@ -415,7 +440,7 @@ pub(crate) async fn read_all<T: OciTransport + Clone>(
         let mut wanted = expected.split(',').collect::<Vec<_>>();
         wanted.sort_unstable();
         systems.sort_unstable();
-        if systems != wanted {
+        if systems != wanted || systems.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(invalid("unexpected set of platforms"));
         }
     }
@@ -546,6 +571,13 @@ mod tests {
             ..Default::default()
         };
         c.paths[0].references.push(dep.clone());
+        c.validate_probe().unwrap();
+        c.probe = Some(dep.clone());
+        assert!(c.validate_probe().is_err());
+        c.probe = Some(probe.clone());
+        c.paths[2].references.push(dep.clone());
+        assert!(c.validate_probe().is_err());
+        c.paths[2].references.clear();
         let roots = ClosureEngine::extract_gc_roots(&[root.clone(), probe.clone()]);
         c.validate_closure(&roots).unwrap();
         c.paths.push(NixPathInfoItem {

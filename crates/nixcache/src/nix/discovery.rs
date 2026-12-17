@@ -1,5 +1,7 @@
-use nixcache_core::StoreHash;
-use tokio::{fs, process::Command};
+use nixcache_core::{StoreHash, extract_store_hash};
+use serde_json::{Value, from_str};
+use tokio::{fs::canonicalize, process::Command};
+use tracing::warn;
 
 use crate::{BuilderError, retention::invalid};
 /// 解析 Flake 及其属性对应的输出 StoreHash 列表
@@ -7,11 +9,8 @@ pub async fn resolve_flake_output_hashes(
     flake_path: &str,
     attributes: &[String],
 ) -> Result<Vec<StoreHash>, BuilderError> {
-    use nixcache_core::extract_store_hash;
-    use tracing::warn;
-
     let mut hashes = Vec::new();
-    let abs_flake_path = match fs::canonicalize(flake_path).await {
+    let abs_flake_path = match canonicalize(flake_path).await {
         Ok(p) => p.to_string_lossy().to_string(),
         Err(e) => {
             warn!("Failed to canonicalize flake path {}: {}", flake_path, e);
@@ -31,7 +30,7 @@ pub async fn resolve_flake_output_hashes(
                 && out.status.success()
             {
                 let stdout_str = String::from_utf8_lossy(&out.stdout);
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&stdout_str) {
+                if let Ok(val) = from_str::<Value>(&stdout_str) {
                     if let Some(obj) = val.as_object() {
                         for k in obj.keys() {
                             if let Some(h) = extract_store_hash(k) {

@@ -15,7 +15,7 @@ on:
           - 'recent'       # 最近 24 小时新构建产物
           - 'outputs'      # 当前 nixcache-oci Flake 输出闭包匹配
       patterns:
-        description: 'Pattern match (e.g. *linux*, *proxy*, *builder*)'
+        description: 'Pattern match (e.g. *linux*, *nixcache*, *hello*)'
         required: false
         default: ''
         type: string
@@ -30,7 +30,7 @@ on:
           - 'aarch64-linux'
           - 'aarch64-darwin'
       target_tag:
-        description: 'Target OCI Tag (e.g., cache-index, run-123456)'
+        description: 'Target OCI tag (default cache-index)'
         required: false
         default: 'cache-index'
         type: string
@@ -63,11 +63,11 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install Nix
+        if: inputs.view_mode == 'outputs'
         uses: DeterminateSystems/nix-installer-action@v23
         with:
           extra-conf: |
             experimental-features = nix-command flakes
-            trusted-users = root runner
 
       - name: Install NixCache Tools
         uses: ./actions/install
@@ -76,35 +76,24 @@ jobs:
         env:
           NIXCACHE_REPO: ${{ github.repository }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODE: ${{ inputs.view_mode }}
+          PATTERNS: ${{ inputs.patterns }}
+          SYSTEM: ${{ inputs.system }}
+          TAG: ${{ inputs.target_tag || 'cache-index' }}
+          LIMIT: ${{ inputs.limit || '50' }}
+          FORMAT: ${{ inputs.format || 'table' }}
+        shell: bash
         run: |
-          MODE="${{ github.event.inputs.view_mode }}"
-          PATTERNS="${{ github.event.inputs.patterns }}"
-          SYSTEM="${{ github.event.inputs.system }}"
-          TAG="${{ github.event.inputs.target_tag || 'cache-index' }}"
-          LIMIT="${{ github.event.inputs.limit || '50' }}"
-          FORMAT="${{ github.event.inputs.format || 'table' }}"
-
-          ARGS=(--target-tag "$TAG" --limit "$LIMIT" --format "$FORMAT")
+          args=(--target-tag "$TAG" --limit "$LIMIT" --format "$FORMAT")
           if [[ -n "$SYSTEM" && "$SYSTEM" != "all" ]]; then
-            ARGS+=(--system "$SYSTEM")
+            args+=(--system "$SYSTEM")
           fi
-
-          if [[ "$MODE" == "top_size" ]]; then
-            echo ">>> Inspecting Top Heavy Cache Entries"
-            nixcache list --all --sort-by size --sort-order desc "${ARGS[@]}"
-          elif [[ "$MODE" == "recent" ]]; then
-            echo ">>> Inspecting Recent 24h Cache Entries"
-            nixcache list --newer-than 24h --sort-by date --sort-order desc "${ARGS[@]}"
-          elif [[ "$MODE" == "outputs" ]]; then
-            echo ">>> Inspecting nixcache-oci Flake Outputs Closure"
-            nixcache list --flake-path . --attributes nixcache "${ARGS[@]}"
-          elif [[ "$MODE" == "filter" ]]; then
-            echo ">>> Inspecting Filtered Entries with Patterns: $PATTERNS"
-            if [[ -n "$PATTERNS" ]]; then
-              ARGS+=(--patterns "$PATTERNS")
-            fi
-            nixcache list "${ARGS[@]}"
-          else
-            echo ">>> Inspecting All Baseline Cache Entries"
-            nixcache list --all "${ARGS[@]}"
-          fi
+          case "$MODE" in
+            all) args+=(--all) ;;
+            top_size) args+=(--all --sort-by size --sort-order desc) ;;
+            recent) args+=(--newer-than 24h --sort-by date --sort-order desc) ;;
+            outputs) args+=(--flake-path . --attributes nixcache) ;;
+            filter) args+=(--patterns "${PATTERNS:?filter requires patterns}") ;;
+            *) exit 1 ;;
+          esac
+          nixcache list "${args[@]}"

@@ -45,7 +45,7 @@
 4. 在单独发布任务内调用 `actions/promote`，提供 `public-key`、相同的 `input-id` 和逗号分隔的 `systems`。使用 CLI 时可重复指定 `--receipt` 或传入 `--receipts-dir`。对应环境变量为 `NIXCACHE_INPUT_ID` 和 `NIXCACHE_EXPECT_SYSTEMS`。
 5. 在同一发布任务内调用 `actions/verify`，传入相同的 `systems` 和 `public-key`。默认逐平台验证探针，`full: 'true'` 则实际下载所有根产物的运行时闭包，核对内容、引用和签名。
 
-指定预期平台时，每个平台必须恰有一份带构建结果、运行时闭包、运行尝试和独立探针的回执，首次发布也一样。工具核对本轮与已发布内容。相同哈希下的完整路径、NAR 散列、未压缩大小或引用集合冲突会拒绝整轮发布。复用早先尝试的回执时额外检查归档。输入变化、回执过时或归档失效时应整轮重建。
+指定预期平台时，必须同时提供非空的 `input-id`（CLI 使用 `NIXCACHE_INPUT_ID`），且每个平台必须恰有一份带构建结果、运行时闭包、运行尝试和独立探针的回执，首次发布也一样。工具核对本轮与已发布内容。相同哈希下的完整路径、NAR 散列、未压缩大小或引用集合冲突会拒绝整轮发布。复用早先尝试的回执时额外检查归档。输入变化、回执过时或归档失效时应整轮重建。
 
 生产入口为 `cache-index`。OCI 清单引用全局 v9 根索引及非空分片，注解记录已提交的 v2 账本摘要。元数据采用带字段名的 MessagePack 和 Zstandard 压缩，回执仍为 JSON。纯续期不重写未变化的分片。
 
@@ -81,7 +81,7 @@ nixcache gc --retention-days 3 --dry-run --report-format human
 3. 只有确定可以清空时才执行 `nixcache delete-package --repo owner/repo --confirm`。该命令必须显式提供仓库，环境变量不能触发删除。GitHub 接受删除请求后，仍需核对包状态，底层空间回收由服务端决定。
 4. 用新版工作流从空缓存构建，发布并逐平台验收。更新读取端后再恢复日常维护。不要重跑旧工作流或混用两种格式。
 
-移除 `registry`、`registry-kind` 和对应的环境变量，即使配置的就是 GHCR 也会报错。将旧构建 Action 改成显式调用 Nix 后执行 `actions/capture` 与 `actions/promote`。发布不再需要 `--track-uploads`。删除 GC 的 `policy` 输入和 `--policy` 参数。
+移除 `registry`、`registry-kind` 和对应的环境变量，即使配置的就是 GHCR 也会报错。将旧构建 Action 改成显式调用 Nix 后执行 `actions/capture` 与 `actions/promote`。发布只写入 `cache-index`。移除发布用的 `target-tag`、`NIXCACHE_TARGET_TAG` 和 `--track-uploads`。删除 GC 的 `policy` 输入和 `--policy` 参数。
 
 ## 上传计量
 
