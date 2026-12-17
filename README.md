@@ -32,7 +32,7 @@ Manifest CAS 仅由显式 `*_cas` API 使用；不支持条件发布的后端会
 
 #### 使用 GitHub Actions 自动构建与发布缓存（推荐）
 
-你可以在你现有的 Flake 项目仓库中，直接在 GitHub Actions 工作流中调用本项目的 Action 来构建并发布缓存。
+以下示例使用已发布的 `v3.3.1` 及其原有路径。开发版的 12 个 Action 已集中到 [actions/](actions/)，根入口已移除。升级前请查看 [Action 路径迁移](docs/releases.md#action-路径迁移)，新路径不能与 `v3.3.1` 混用。
 
 ##### 1. 多架构 Matrix 矩阵并行构建与汇聚发布（推荐，Scatter-Gather 架构）
 
@@ -109,72 +109,48 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
-##### 2. 单机全流程一键发布（适用于单一架构或简易项目）
+##### 2. 单机构建并发布
 
-在单节点上直接完成编译、NAR 上传与索引发布：
+在同一个任务中依次运行 `build` 和 `promote`。`build` 完成构建、上传 NAR 并保存构建回执，`promote` 下载回执、校验并更新生产索引。签名私钥只交给构建步骤。
 
-- **Flake 模式：**
+```yaml
+name: Publish Cache
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
 
-  ```yaml
-  name: Publish Cache
-  on:
-    push:
-      branches: [ main ]
-    workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
 
-  permissions:
-    contents: read
-    packages: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: nixcache-index-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: ZihanType/nixcache-oci/build@v3.3.1
+        with:
+          mode: flake
+          flake-path: '.'
+          public-key: ${{ vars.NIXCACHE_PUBLIC_KEY }}
+          signing-key: ${{ secrets.NIX_SIGNING_KEY }}
+      - uses: ZihanType/nixcache-oci/promote@v3.3.1
+        with:
+          public-key: ${{ vars.NIXCACHE_PUBLIC_KEY }}
+```
 
-  jobs:
-    publish:
-      runs-on: ubuntu-latest
-      steps:
-        - uses: actions/checkout@v7
+使用非 Flake 项目时，将 `build` 的 `mode` 和 `flake-path` 两行替换为以下配置，保留公钥、私钥和发布步骤。
 
-        - name: Install Nix
-          uses: DeterminateSystems/nix-installer-action@v23
-
-        - name: Publish to GHCR
-          uses: ZihanType/nixcache-oci@v3.3.1
-          with:
-            mode: 'flake'
-            flake-path: '.' # 你的 flake.nix 所在的目录路径，默认为当前目录
-            signing-key: ${{ secrets.NIX_SIGNING_KEY }}
-            strict: 'true' # 可选，默认为 'true'
-  ```
-
-- **非 Flake 模式：**
-
-  ```yaml
-  name: Publish Cache
-  on:
-    push:
-      branches: [ main ]
-    workflow_dispatch:
-
-  permissions:
-    contents: read
-    packages: write
-
-  jobs:
-    publish:
-      runs-on: ubuntu-latest
-      steps:
-        - uses: actions/checkout@v7
-
-        - name: Install Nix
-          uses: DeterminateSystems/nix-installer-action@v23
-
-        - name: Publish to GHCR
-          uses: ZihanType/nixcache-oci@v3.3.1
-          with:
-            mode: 'non-flake'
-            file: 'default.nix'
-            attributes: 'my-package another-package'
-            signing-key: ${{ secrets.NIX_SIGNING_KEY }}
-            strict: 'true'
-  ```
+```yaml
+          mode: non-flake
+          file: 'default.nix'
+          attributes: 'my-package another-package'
+```
 
 ##### 3. 复杂流水线即时缓存与会话加速（setup Action）
 
@@ -1161,8 +1137,9 @@ nix-build default.nix -A tests.vmtest --no-out-link
 
 #### 工作流与 Shell 脚本检查
 
-```bash
-nix-shell -p shellcheck actionlint --run "shellcheck test/*.sh install/*.sh && actionlint"
+```fish
+nix-shell -p shellcheck actionlint --run "shellcheck test/*.sh actions/*/*.sh && actionlint"
+node --test test/*.test.mjs
 ```
 
 ## 局限性

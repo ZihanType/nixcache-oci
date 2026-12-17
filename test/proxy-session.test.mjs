@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
-const script = fileURLToPath(new URL('../proxy/session.sh', import.meta.url));
+const script = fileURLToPath(new URL('../actions/proxy/session.sh', import.meta.url));
 function fixture({ metadata = false } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'nixcache-proxy-test-'));
   const bin = join(directory, 'bin');
@@ -71,7 +71,7 @@ for (const mode of ['run', 'workflow']) {
         // 使用工作流真实写入的配置启动普通 Nix 命令，覆盖跨 step 的构建调用方式。
         const started = context.invoke('start');
         assert.equal(started.status, 0, started.stderr);
-        const workflow = readFileSync(new URL('../proxy/action.yml', import.meta.url), 'utf8');
+        const workflow = readFileSync(new URL('../actions/proxy/action.yml', import.meta.url), 'utf8');
         const enable = workflow.split('        if [[ "$OPERATION" == start ]]; then')[1].split('        fi')[0];
         const output = join(context.directory, 'github-env');
         const enabled = spawnSync('bash', ['-c', enable], { env: { ...context.env, GITHUB_ENV: output }, encoding: 'utf8' });

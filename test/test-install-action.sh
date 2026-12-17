@@ -4,6 +4,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+INSTALL_SCRIPT="$PROJECT_DIR/actions/install/install.sh"
 cd "$PROJECT_DIR"
 
 echo "=== Testing NixCache Install Action & Script ==="
@@ -42,8 +43,8 @@ done
 export PATH="$CLEAN_PATH"
 hash -r 2>/dev/null || true
 
-chmod +x "$PROJECT_DIR/install/install.sh"
-"$PROJECT_DIR/install/install.sh"
+chmod +x "$INSTALL_SCRIPT"
+"$INSTALL_SCRIPT"
 
 if ! grep -q "installed=true" "$GITHUB_OUTPUT"; then
     echo "!!! Test 1 Failed: Expected installed=true in GITHUB_OUTPUT"
@@ -60,7 +61,7 @@ echo ">>> Test 1 Passed."
 # 2. 测试已存在跳过安装 (若在 PATH 中且未设置 force)
 echo ">>> Test 2: Skip when already installed..."
 : > "$GITHUB_OUTPUT"
-PATH="$INSTALLED_BIN_DIR:$CLEAN_PATH" "$PROJECT_DIR/install/install.sh"
+PATH="$INSTALLED_BIN_DIR:$CLEAN_PATH" "$INSTALL_SCRIPT"
 
 if ! grep -q "installed=false" "$GITHUB_OUTPUT"; then
     echo "!!! Test 2 Failed: Expected installed=false when already present"
@@ -71,7 +72,7 @@ echo ">>> Test 2 Passed."
 # 3. 测试强制覆盖安装 (FORCE=true)
 echo ">>> Test 3: Force overwrite installation..."
 : > "$GITHUB_OUTPUT"
-FORCE=true PATH="$INSTALLED_BIN_DIR:$CLEAN_PATH" "$PROJECT_DIR/install/install.sh"
+FORCE=true PATH="$INSTALLED_BIN_DIR:$CLEAN_PATH" "$INSTALL_SCRIPT"
 
 if ! grep -q "installed=true" "$GITHUB_OUTPUT"; then
     echo "!!! Test 3 Failed: Expected installed=true when FORCE=true"

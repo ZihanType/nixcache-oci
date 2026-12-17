@@ -11,7 +11,7 @@
 
 官方可替代路径仍在捕获集合中，计入 `substituted_paths`，不计入新增上传或私有缓存续期。回执保留官方签名，发布和验收会离线复核，即使私有缓存使用无签名模式也一样。查询只确认官方签名的元数据，读取方仍需能从官方缓存取得对应归档。完整验收会实际下载运行时闭包。详见 [ADR-0006](adr/0006-verify-official-substitutes.md)。
 
-要避免向官方服务发送第三方产物的路径哈希，使用 `--check-official-cache=false` 或 `NIXCACHE_CHECK_OFFICIAL_CACHE=false`。根 Action、`build` 和 `capture` 的 `with` 支持 `check-official-cache: 'false'`。关闭网络查询不影响本地验签和生产索引复用。
+要避免向官方服务发送第三方产物的路径哈希，使用 `--check-official-cache=false` 或 `NIXCACHE_CHECK_OFFICIAL_CACHE=false`。`build` 和 `capture` 的 `with` 支持 `check-official-cache: 'false'`。关闭网络查询不影响本地验签和生产索引复用。
 
 ## 从 v3.0.0 升级
 
@@ -58,6 +58,8 @@ nixcache-builder promote --receipt receipt.json
 从 v3.3.1 起，GC 和发布读取 OCI 元数据时，连接中断、超时和 HTTP 502、503、504、522、524 共享两次重试机会，分别等待 250 毫秒和 500 毫秒。客户端只重读失败的对象，成功后仍校验大小和摘要。重试耗尽后返回最后一次错误。存储盘点沿用自身的请求预算和重试规则。写入和删除操作不受此调整影响。
 
 ## GitHub Actions
+
+本手册的示例固定在 `v3.3.1`。使用开发版时请参阅 [Action 路径迁移](./releases.md#action-路径迁移)。
 
 | Action | 调用方提供 | 结果 |
 | --- | --- | --- |

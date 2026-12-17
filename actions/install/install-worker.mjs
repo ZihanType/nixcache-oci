@@ -6,7 +6,7 @@ import { readFile, writeFile, appendFile, mkdtemp, mkdir, rm, rename, access } f
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
-const manifest = JSON.parse(await readFile(new URL('../nix/binaries.json', import.meta.url), 'utf8'));
+const manifest = JSON.parse(await readFile(new URL('../../nix/binaries.json', import.meta.url), 'utf8'));
 const core = manifest['nixcache-worker'];
 assert.ok(core?.url && /^sha256-/.test(core.hash), '当前工具发行版尚未包含 Worker 核心');
 assert.equal(new URL(core.url).protocol, 'https:');

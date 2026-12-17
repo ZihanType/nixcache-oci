@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { formatSize, renderReport, renderUploadReport } from '../report/format.mjs';
+import { formatSize, renderReport, renderUploadReport } from '../actions/report/format.mjs';
 
 test('大小只显示自动进位的 KB/MB/GB，保存格式不另行解压估算', () => {
   for (const [bytes, text] of [[0, '0 KB'], [1, '0.001 KB'], [1024, '1.00 KB'], [1024 ** 2 - 1, '1.00 MB'], [1024 ** 2, '1.00 MB'], [1024 ** 3, '1.00 GB'], [1024 ** 4, '1.00 TB']]) assert.equal(formatSize(bytes), text);
@@ -46,7 +46,7 @@ test('存储故障详情保留在机器报告和日志，Summary 仅显示转义
   assert.doesNotMatch(summary, /private-object|socket-details/);
 });
 
-import { expectedUploadSources } from '../report/summary.mjs';
+import { expectedUploadSources } from '../actions/report/summary.mjs';
 
 test('重跑复用任务只计入首次真实执行，重新上传分别统计', () => {
   const job = { name:'构建 aarch64-darwin', steps:[{name:'捕获',conclusion:'success'}], started_at:'1', completed_at:'2' };

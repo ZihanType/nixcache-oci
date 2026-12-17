@@ -32,7 +32,7 @@ async function install() {
     const url = `https://raw.githubusercontent.com/${repository}/${encodeURIComponent(version)}/nix/binaries.json`;
     manifest = await (await download(url)).json();
   } else {
-    manifest = JSON.parse(await readFile(new URL('../nix/binaries.json', import.meta.url), 'utf8'));
+    manifest = JSON.parse(await readFile(new URL('../../nix/binaries.json', import.meta.url), 'utf8'));
   }
   assert.ok(typeof manifest.version === 'string' && manifest.version, '发行清单缺少源码版本');
   const targets = ['nixcache-builder', 'nixcache-proxy'].map(name => {

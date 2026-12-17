@@ -34,7 +34,7 @@ jobs:
           echo "$RUNNER_TEMP/no-build" >> "$GITHUB_PATH"
       - name: 下载并校验真实发行工具
         id: tools
-        uses: ./install
+        uses: ./actions/install
         with:
           force: 'true'
       - name: 执行当前平台的真实发行工具

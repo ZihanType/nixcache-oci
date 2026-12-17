@@ -70,7 +70,7 @@ jobs:
             trusted-users = root runner
 
       - name: Install NixCache Tools
-        uses: ./install
+        uses: ./actions/install
 
       - name: Execute Query
         env:

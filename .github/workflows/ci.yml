@@ -53,7 +53,7 @@ jobs:
       - name: 运行 ShellCheck
         run: |
           checker=$(nix-build --no-out-link --expr 'let pkgs = import (import ./npins).nixpkgs {}; in pkgs.shellcheck')
-          "$checker/bin/shellcheck" test/*.sh install/*.sh proxy/*.sh report/*.sh
+          "$checker/bin/shellcheck" test/*.sh actions/*/*.sh
 
       - run: node --test test/proxy-session.test.mjs test/report.test.mjs
       - name: Run ActionLint

@@ -1,7 +1,7 @@
-// 通过真实 Shell 入口验证安装契约；仅替换网络和 Nix，避免测试下载或编译工具。
+// 通过工具和 Worker 的真实安装脚本验证发行清单，测试时用本地响应代替网络下载。
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { cpSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -16,9 +16,10 @@ const checksum = bytes => 'sha256-' + createHash('sha256').update(bytes).digest(
 function fixture(t, platform = 'linux-x64') {
   const directory = mkdtempSync(join(tmpdir(), 'nixcache-installer-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const action = join(directory, 'action');
-  cpSync(join(project, 'install'), join(action, 'install'), { recursive: true });
-  mkdirSync(join(action, 'nix'));
+  const repository = join(directory, 'repository');
+  const installer = join(repository, 'actions/install');
+  cpSync(join(project, 'actions/install'), installer, { recursive: true });
+  mkdirSync(join(repository, 'nix'));
   const bin = join(directory, 'bin');
   mkdirSync(bin);
   for (const command of ['bash', 'dirname']) {
@@ -76,15 +77,17 @@ globalThis.fetch = async url => {
     INSTALL_TEST_NETWORK: networkFile, INSTALL_TEST_REQUESTS: requestLog,
     INSTALL_TEST_NIX_LOG: nixLog,
   };
+  function run(command, script, extra) {
+    writeFileSync(join(repository, 'nix/binaries.json'), JSON.stringify(manifest));
+    writeFileSync(networkFile, JSON.stringify(network));
+    return spawnSync(join(bin, command), [join(installer, script)], {
+      cwd: workspace, env: { ...env, ...extra }, encoding: 'utf8', timeout: 10000,
+    });
+  }
   return {
     directory, bin, manifest, network, env,
-    run(extra = {}) {
-      writeFileSync(join(action, 'nix/binaries.json'), JSON.stringify(manifest));
-      writeFileSync(networkFile, JSON.stringify(network));
-      return spawnSync(join(bin, 'bash'), [join(action, 'install/install.sh')], {
-        env: { ...env, ...extra }, encoding: 'utf8', timeout: 10000,
-      });
-    },
+    run: extra => run('bash', 'install.sh', extra),
+    runWorker: extra => run('node', 'install-worker.mjs', extra),
     output: () => readFileSync(output, 'utf8'),
     path: () => readFileSync(pathFile, 'utf8'),
     requests: () => readFileSync(requestLog, 'utf8').trim().split('\n'),
@@ -116,6 +119,23 @@ for (const [platform, system] of Object.entries(platforms)) {
     f.noNix();
   });
 }
+
+test('Worker 从 Action 所在仓库的根目录读取清单，向调用方工作区安装核心', t => {
+  const f = fixture(t);
+  const entry = 'build/worker/shim.mjs';
+  mkdirSync(join(f.directory, 'build/worker'), { recursive: true });
+  writeFileSync(join(f.directory, entry), 'export default {};');
+  const archive = execFileSync('tar', ['-czf', '-', '-C', f.directory, 'build']);
+  const url = 'https://releases.example.invalid/worker.tar.gz';
+  f.manifest['nixcache-worker'] = { url, hash: checksum(archive) };
+  f.network.responses[url] = { body: archive.toString('base64') };
+  // 解压时需要系统的 tar 和 gzip。
+  const result = f.runWorker({ PATH: process.env.PATH, NIXCACHE_WORKER_OUTPUT: 'worker-package' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(f.requests(), [url]);
+  assert.equal(readFileSync(join(f.env.GITHUB_WORKSPACE, 'worker-package', entry), 'utf8'), 'export default {};');
+  assert.ok(f.output().includes(`revision=${f.manifest.version}\n`));
+});
 
 test('显式版本和仓库优先于环境版本', t => {
   const f = fixture(t);

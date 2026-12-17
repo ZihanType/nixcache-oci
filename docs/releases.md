@@ -11,6 +11,20 @@
 
 `version` 输入只用于显式选择其他工具版本；工作目录中的通用 `VERSION` 环境变量和 `.nixcache-version` 不再静默覆盖 Action 的发行版。其他第三方 Action 使用维护中的大版本标签；Rust 工具链的 `stable`、`nightly` 是工具链渠道。
 
+## Action 路径迁移
+
+开发版的公开入口集中在 [actions/](../actions/)。`v3.3.1` 仍使用旧路径。等包含此次迁移的工具发行版发布后，再同时更换工作流中的路径和版本标签。跟随 `main` 的调用方需在迁移合入时更换路径。
+
+| 调用方式 | 迁移前 | 迁移后 |
+| --- | --- | --- |
+| 外部工作流 | `ZihanType/nixcache-oci/gc@v3.3.1` | `ZihanType/nixcache-oci/actions/gc@<新版本标签>` |
+| 本仓库检出后的工作流 | `./install` | `./actions/install` |
+| 单机构建并发布 | `ZihanType/nixcache-oci@v3.3.1` | 依次调用 `actions/build` 和 `actions/promote` |
+
+其余子 Action 也在名称前加 `actions/`，输入和输出保持不变。迁移无需改动生产索引、上传时间账本或 NAR。
+
+旧根入口已移除。单机工作流把构建选项和签名私钥交给 `build`，两个步骤使用相同的目标仓库、注册表和可信公钥。`build` 将回执上传为工作流产物，`promote` 默认下载本轮名称匹配 `nixcache-receipt-*` 的全部回执。若同一工作流有多组独立发布，请分别下载各组回执，再用 `receipts-dir` 指向各自的目录，避免混合发布。
+
 ## 直接安装发行工具
 
 从 `v2.0.0` 起，`install` Action 仅使用 Node.js 20+ 直接下载当前平台的 builder 和 proxy，按清单逐一校验 SHA-256，然后将完整工具目录加入 `GITHUB_PATH`。安装过程无需 Nix，不求值 nixpkgs、不构建安装包装，也不拉取 stdenv、编译器或 Apple SDK。GitHub 托管 Runner 自带 Node.js；自托管环境需先准备 Node.js。
