@@ -47,7 +47,7 @@ node scripts/verify-darwin.mjs "$target_dir/aarch64-apple-darwin/release/nixcach
 gh workflow run test-installer.yml --ref main -f release-tag=v4.0.0
 ```
 
-`macos-26` Runner 检出该标签，按清单下载工具并核对 SHA-256，执行 `codesign --verify --strict`、`nixcache --version` 和 `nixcache --help`。随后通过 `nixcache list` 匿名读取按运行编号生成的 GHCR 路径。只有收到预期的索引缺失错误才算通过，TLS 或网络错误都会失败。整个任务无需编译工具、访问生产缓存或授予写入权限。此检查独立于自动发行，原因见[架构决策](adr/0013-cross-compile-darwin-on-linux.md)。
+`macos-26` Runner 检出该标签，按清单下载工具并核对 SHA-256，执行 `codesign --verify --strict`、`nixcache --version` 和 `nixcache --help`。随后通过 `nixcache list` 匿名读取按运行编号生成的 GHCR 路径。仅接受索引缺失或 `https://ghcr.io/token` 对未知包的匿名令牌请求明确返回 403。其他 HTTP 错误、证书错误和连接失败都会阻止通过。整个任务无需编译工具、访问生产缓存或授予写入权限。此检查独立于自动发行，原因见[架构决策](adr/0013-cross-compile-darwin-on-linux.md)。
 
 ## 依赖更新
 

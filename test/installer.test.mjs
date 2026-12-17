@@ -259,3 +259,29 @@ test('旧安装模式环境变量不能启用源码构建', t => {
   assert.equal(f.requests().length, tools.length);
   f.noNix();
 });
+
+test('macOS 匿名 HTTPS 探针仅接受测试路径缺失或 GHCR 拒绝匿名取令牌', () => {
+  const workflow = readFileSync(join(project, '.github/workflows/test-installer.yml'), 'utf8');
+  const script = workflow.split('用 macOS 系统信任链')[1].split('run: |\n')[1]
+    .split(/\n      - /)[0].replace(/^          /gm, '');
+  const run = (message, status = 1) => spawnSync('bash', ['-e', '-c', `
+    nixcache() {
+      if [[ $1 == --version ]]; then echo 'nixcache 4.0.0'; return; fi
+      [[ "$*" == 'list --repo example/nixcache-probe-123 --all' ]] || return 2
+      echo "$RESPONSE" >&2
+      return "$STATUS"
+    }
+    ${script}
+  `], { env: {
+    GITHUB_REPOSITORY_OWNER: 'example', GITHUB_RUN_ID: '123', RELEASE_TAG: 'v4.0.0',
+    RESPONSE: 'Cache list failed: ' + message, STATUS: String(status),
+  } }).status;
+  const denied = "Bearer token exchange failed at realm 'https://ghcr.io/token' with HTTP 403 Forbidden";
+  assert.equal(run(denied), 0);
+  assert.equal(run('Invalid Schema v9 root index: missing global cache index'), 0);
+  assert.notEqual(run(denied, 0), 0);
+  assert.notEqual(run(denied.replace('ghcr.io', 'example.org')), 0);
+  assert.notEqual(run(denied.replace('403 Forbidden', '503 Service Unavailable')), 0);
+  assert.notEqual(run('invalid peer certificate'), 0);
+  assert.notEqual(run('connection reset'), 0);
+});

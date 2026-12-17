@@ -78,13 +78,20 @@ jobs:
         timeout-minutes: 3
         env:
           RELEASE_TAG: ${{ inputs.release-tag }}
+          # 禁止命令回退到 Runner 上已有的 gh 登录配置。
+          GH_CONFIG_DIR: ${{ runner.temp }}/anonymous-gh
         run: |
           test "$(nixcache --version)" = "nixcache ${RELEASE_TAG#v}"
-          # 只接受通过 HTTPS 读取后得到的索引缺失错误，证书和连接失败均不通过。
+          unset GH_TOKEN GITHUB_TOKEN
           repo="$GITHUB_REPOSITORY_OWNER/nixcache-probe-$GITHUB_RUN_ID"
           if output=$(nixcache list --repo "$repo" --all 2>&1); then
             echo '::error::测试路径意外存在缓存索引。'
             exit 1
           fi
-          printf '%s\n' "$output"
-          grep -q 'missing global cache index$' <<<"$output"
+          # GHCR 可能在匿名取令牌时就拒绝未知包，只有这两种响应能证明 HTTPS 握手成功。
+          case "$output" in
+            "Cache list failed: Invalid Schema v9 root index: missing global cache index" | \
+            "Cache list failed: Bearer token exchange failed at realm 'https://ghcr.io/token' with HTTP 403 Forbidden")
+              echo '已通过系统证书验证，GHCR 按预期拒绝读取测试路径。' ;;
+            *) printf '%s\n' "$output" >&2; exit 1 ;;
+          esac
