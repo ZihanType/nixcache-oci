@@ -7,6 +7,7 @@ pub mod narinfo;
 pub mod purge;
 pub mod retention;
 pub mod sharding;
+pub mod timestamp;
 pub mod types;
 
 pub use bloom::{BloomFilter, FastBlockedBloomFilter, murmur3_x64_128};
@@ -43,8 +44,8 @@ pub use types::{
 mod tests {
     use std::collections::{HashMap, HashSet};
 
-    use chrono::{DateTime, Duration, Utc};
     use sha2::{Digest, Sha256};
+    use time::{SignedDuration, UtcDateTime};
 
     use super::{
         BloomError, BloomFilter, BuildReceipt, BuildStats, CACHE_INDEX_VERSION, CacheQueryResult,
@@ -57,7 +58,7 @@ mod tests {
         diff_shard_descriptors, evaluate_arch_cache_purge, evaluate_arch_cache_query,
         evaluate_cache_purge, evaluate_cache_query, evaluate_gc, evaluate_multi_arch_gc,
         extract_nar_basename, extract_store_hash, extract_store_hash_str, matches_pattern,
-        nix_base32_char, nix_base32_val, partition_entries_by_shard, shard_id_to_prefix,
+        nix_base32_char, nix_base32_val, partition_entries_by_shard, shard_id_to_prefix, timestamp,
     };
 
     fn test_digest(label: &str) -> NarDigest {
@@ -632,9 +633,9 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         let orphan_new = StoreHash::parse("ryqbmnw31f0vxn439y8b5nc3ifhvdnl3").unwrap();
 
         let mut entries = HashMap::new();
-        let now = Utc::now();
-        let sixty_days_ago = (now - Duration::days(60)).to_rfc3339();
-        let five_days_ago = (now - Duration::days(5)).to_rfc3339();
+        let now = UtcDateTime::now();
+        let sixty_days_ago = timestamp::precise_offset(now - SignedDuration::days(60));
+        let five_days_ago = timestamp::precise_offset(now - SignedDuration::days(5));
 
         entries.insert(
             root_app.clone(),
@@ -727,7 +728,7 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         );
 
         let gc_roots = vec![root_app.clone()];
-        let cutoff = now - Duration::days(30);
+        let cutoff = now - SignedDuration::days(30);
 
         let result = evaluate_gc(&entries, &gc_roots, &cutoff).unwrap();
         assert_eq!(result.deleted_hashes, vec![orphan_old]);
@@ -1213,9 +1214,7 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         // Time filter: Before 2026-08-01
         let selector_time = CacheSelector::filtered(FilterPredicates {
             time_filter: Some(TimeFilter::Before(
-                DateTime::parse_from_rfc3339("2026-08-01T00:00:00Z")
-                    .unwrap()
-                    .with_timezone(&Utc),
+                timestamp::parse("2026-08-01T00:00:00Z").unwrap(),
             )),
             ..Default::default()
         })
@@ -1330,7 +1329,8 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         let mut gc_roots = HashMap::new();
         gc_roots.insert(SystemArch::X86_64Linux, vec![root_app.clone()]);
 
-        let sixty_days_ago = (Utc::now() - Duration::days(60)).to_rfc3339();
+        let sixty_days_ago =
+            timestamp::precise_offset(UtcDateTime::now() - SignedDuration::days(60));
 
         entries.insert(
             root_app.clone(),
@@ -1387,7 +1387,7 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         );
 
         // When protect_gc_roots is true, root_app and shared_dep must be protected even if older_than / patterns match
-        let cutoff = Utc::now() - Duration::days(30);
+        let cutoff = UtcDateTime::now() - SignedDuration::days(30);
         let selector = CacheSelector::filtered(FilterPredicates {
             time_filter: Some(TimeFilter::Before(cutoff)),
             ..Default::default()
@@ -1420,9 +1420,7 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
             patterns: vec!["*foo*".to_string()],
             systems: systems.clone(),
             time_filter: Some(TimeFilter::Before(
-                DateTime::parse_from_rfc3339("2026-08-01T00:00:00Z")
-                    .unwrap()
-                    .with_timezone(&Utc),
+                timestamp::parse("2026-08-01T00:00:00Z").unwrap(),
             )),
             size_filter: Some(SizeFilter::MinBytes(1024)),
             origin_jobs: HashSet::from(["job-ci".to_string()]),

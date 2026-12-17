@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
 use bytes::Bytes;
-use chrono::{Duration, Utc};
 use http::{HeaderMap, StatusCode};
 use nixcache_core::{NarArtifact, UploadLedger};
 use nixcache_oci::{
@@ -9,6 +8,7 @@ use nixcache_oci::{
     UPLOAD_LEDGER_ANNOTATION, build_image_index,
 };
 use serde_json::{json, to_vec};
+use time::{SignedDuration, UtcDateTime};
 
 fn versions(transport: &MockRouterTransport, rows: serde_json::Value) {
     transport.add_route(
@@ -37,7 +37,7 @@ fn client(transport: MockRouterTransport) -> OciClient<MockRouterTransport> {
 #[tokio::test]
 async fn committed_pointer_ignores_a_newer_uncommitted_ledger_tag() {
     let oci = client(MockRouterTransport::default());
-    let first = UploadLedger::new("test/cache".into(), "ghcr.io".into(), Utc::now());
+    let first = UploadLedger::new("test/cache".into(), "ghcr.io".into(), UtcDateTime::now());
     let digest = oci.retention().write_ledger(&first).await.unwrap();
     let mut index = build_image_index(Vec::new(), "test");
     index
@@ -138,7 +138,11 @@ async fn large_orphan_nar_can_be_discovered_and_reclaimed_without_downloading_it
     );
     let mut known = BTreeMap::new();
     oci.retention()
-        .discover_orphan_nars(&HashSet::new(), &mut known, Utc::now() + Duration::days(1))
+        .discover_orphan_nars(
+            &HashSet::new(),
+            &mut known,
+            UtcDateTime::now() + SignedDuration::days(1),
+        )
         .await
         .unwrap();
     assert_eq!(known, BTreeMap::from([(digest.clone(), artifact)]));
@@ -309,7 +313,7 @@ async fn ghcr_already_deleted_version_is_idempotently_checkpointed() {
 async fn ledger_namespace_mismatch_is_rejected_before_any_write() {
     let transport = MockRouterTransport::default();
     let oci = client(transport.clone());
-    let ledger = UploadLedger::new("other/cache".into(), "ghcr.io".into(), Utc::now());
+    let ledger = UploadLedger::new("other/cache".into(), "ghcr.io".into(), UtcDateTime::now());
     assert!(oci.retention().write_ledger(&ledger).await.is_err());
     assert!(transport.put_requests.is_empty());
     assert!(transport.request_urls.is_empty());

@@ -7,11 +7,13 @@ use std::{
 };
 
 use async_compression::tokio::write::ZstdEncoder;
-use chrono::Utc;
 use futures_util::{StreamExt, TryStreamExt, stream};
-use nixcache_core::{IndexEntry, NarDigest, NarInfoMeta, OriginMetadata, StoreHash, SystemArch};
+use nixcache_core::{
+    IndexEntry, NarDigest, NarInfoMeta, OriginMetadata, StoreHash, SystemArch, timestamp,
+};
 use nixcache_oci::{OciClient, OciError, TransportError};
 use nixcache_oci_backend::ReqwestTransport;
+use time::UtcDateTime;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::Command,
@@ -405,7 +407,7 @@ impl ParallelExporter {
             nar_digest: nar_digest_obj,
             // Nix 签名覆盖未压缩大小；不可用更大的压缩文件大小替代它。
             nar_size: item.nar_size,
-            added: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            added: timestamp::seconds_z(UtcDateTime::now()),
             origin,
         };
         index_entry.validate_structure()?;

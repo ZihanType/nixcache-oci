@@ -1,18 +1,18 @@
 use std::collections::{HashMap, HashSet};
 
-use chrono::Utc;
 use futures_util::future::try_join_all;
 use nixcache_cli::PurgeArgs;
 use nixcache_core::{
     CoreError, IndexEntry, NUM_SHARDS, SCHEMA_VERSION_V8, ShardDataPayload, ShardDescriptor,
     ShardedArchCacheIndexData, StoreHash, SystemArch, evaluate_cache_purge,
-    partition_entries_by_shard,
+    partition_entries_by_shard, timestamp,
 };
 use nixcache_oci::{
     OciArtifactManifest, OciDescriptor, RegistryCredentials, UPLOAD_LEDGER_ANNOTATION,
     build_image_index,
 };
 use nixcache_oci_backend::create_tokio_reqwest_client;
+use time::UtcDateTime;
 use tracing::info;
 
 use crate::{
@@ -28,6 +28,8 @@ pub async fn run_purge(
     registry: &str,
     credentials: impl Into<RegistryCredentials>,
 ) -> Result<(), BuilderError> {
+    // 在访问 GHCR 或进入整包清理分支前拒绝无效时间。
+    args.selector.resolve_time_filter()?;
     let dry_run = args.resolve_dry_run();
     let is_all = args.selector.resolve_all();
     info!("Starting GHCR purge for {repo} (dry_run: {dry_run}, all: {is_all})");
@@ -243,8 +245,7 @@ pub async fn run_purge(
                 root_index.recalculate_merkle_root()?;
 
                 root_index.version = SCHEMA_VERSION_V8;
-                root_index.generated =
-                    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                root_index.generated = timestamp::seconds_z(UtcDateTime::now());
 
                 let arch_tag = format!("cache-index-{}", sys.as_str());
                 let descriptor = oci

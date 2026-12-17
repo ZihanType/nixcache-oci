@@ -8,12 +8,14 @@ use serde::{
     de::{Error as DeError, MapAccess, Visitor, value::MapAccessDeserializer},
 };
 use strum::{EnumIter, IntoEnumIterator, VariantArray};
+use time::UtcDateTime;
 
 use crate::{
     error::{CoreError, TypeError},
     sharding::{
         calculate_shard_id, compute_merkle_root, compute_shard_merkle_hash, shard_id_to_prefix,
     },
+    timestamp,
 };
 
 pub const SCHEMA_VERSION_V8: u32 = 8;
@@ -903,9 +905,7 @@ impl IndexEntry {
                 details: "NAR size must be greater than zero".to_string(),
             });
         }
-        if self.added.trim().is_empty()
-            || chrono::DateTime::parse_from_rfc3339(&self.added).is_err()
-        {
+        if self.added.trim().is_empty() || timestamp::parse(&self.added).is_none() {
             return Err(CoreError::InvalidEntry {
                 details: "added must be a valid RFC3339 timestamp".to_string(),
             });
@@ -1148,7 +1148,7 @@ impl ShardedArchCacheIndexData {
             system,
             repo: repo.into(),
             registry: registry.into(),
-            generated: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            generated: timestamp::seconds_z(UtcDateTime::now()),
             public_key: String::new(),
             shards,
             merkle_root,
@@ -1214,9 +1214,7 @@ impl ShardedArchCacheIndexData {
                 details: "root repository and registry must not be empty".to_string(),
             });
         }
-        if self.generated.trim().is_empty()
-            || chrono::DateTime::parse_from_rfc3339(&self.generated).is_err()
-        {
+        if self.generated.trim().is_empty() || timestamp::parse(&self.generated).is_none() {
             return Err(CoreError::InvalidIndex {
                 details: "root generated must be a valid RFC3339 timestamp".to_string(),
             });
@@ -1613,9 +1611,7 @@ impl BuildReceipt {
                 details: "receipt repository must not be empty".to_string(),
             });
         }
-        if self.timestamp.trim().is_empty()
-            || chrono::DateTime::parse_from_rfc3339(&self.timestamp).is_err()
-        {
+        if self.timestamp.trim().is_empty() || timestamp::parse(&self.timestamp).is_none() {
             return Err(CoreError::InvalidReceipt {
                 details: "receipt timestamp must be a valid RFC3339 timestamp".to_string(),
             });

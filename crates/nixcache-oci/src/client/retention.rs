@@ -5,11 +5,11 @@ use std::{
     time::Duration,
 };
 
-use chrono::{DateTime, Utc};
 use http::StatusCode;
-use nixcache_core::{NarArtifact, NarDigest, UploadLedger};
+use nixcache_core::{NarArtifact, NarDigest, UploadLedger, timestamp};
 use nixcache_utils::ZstdCodec;
 use serde_json::Value;
+use time::UtcDateTime;
 
 use super::{OciClient, endpoint};
 use crate::{
@@ -320,7 +320,7 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         &self,
         live: &HashSet<NarDigest>,
         known: &mut BTreeMap<NarDigest, NarArtifact>,
-        cutoff: DateTime<Utc>,
+        cutoff: UtcDateTime,
     ) -> Result<(), OciError> {
         let mut github_versions = None;
         for tag in self.client.manifests().list_tags().await?.tags {
@@ -351,8 +351,9 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
                         // 新上传的 tag 可能先于 REST 列表可见，缺少年龄依据时保留到下一轮。
                         continue;
                     };
-                    DateTime::parse_from_rfc3339(value)
-                        .map_err(|_| invalid(&tag, "invalid GHCR NAR version creation timestamp"))?
+                    timestamp::parse(value).ok_or_else(|| {
+                        invalid(&tag, "invalid GHCR NAR version creation timestamp")
+                    })?
                 };
                 if created >= cutoff {
                     continue;
@@ -410,7 +411,7 @@ fn artifact_manifest(kind: &str, media_type: &str, digest: &str, size: u64) -> O
     let mut annotations = HashMap::from([(MANAGED_KIND.into(), kind.into())]);
     annotations.insert(
         "org.opencontainers.image.created".into(),
-        Utc::now().to_rfc3339(),
+        timestamp::precise_offset(UtcDateTime::now()),
     );
     if let Ok(repository) = env::var("GITHUB_REPOSITORY") {
         annotations.insert(

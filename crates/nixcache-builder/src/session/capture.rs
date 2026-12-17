@@ -1,10 +1,12 @@
 use std::{collections::HashMap, path::Path, time::Duration};
 
-use chrono::{SecondsFormat, Utc};
-use nixcache_core::{BuildReceipt, BuildStats, IndexEntry, OriginMetadata, StoreHash, SystemArch};
+use nixcache_core::{
+    BuildReceipt, BuildStats, IndexEntry, OriginMetadata, StoreHash, SystemArch, timestamp,
+};
 use nixcache_oci::RegistryCredentials;
 use nixcache_oci_backend::create_tokio_reqwest_client;
 use nixcache_utils::Env;
+use time::UtcDateTime;
 use tokio::fs;
 use tracing::info;
 
@@ -284,7 +286,7 @@ pub async fn run_session_capture(opts: &SessionCaptureOptions<'_>) -> Result<(),
     let mut receipt = BuildReceipt::new(
         system,
         opts.repo.to_string(),
-        Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        timestamp::seconds_z(UtcDateTime::now()),
         own_pub_key,
         new_entries,
         closure_res.active_gc_roots,

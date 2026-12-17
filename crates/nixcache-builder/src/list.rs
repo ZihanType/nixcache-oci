@@ -223,6 +223,8 @@ pub async fn run_list(
     registry: &str,
     credentials: impl Into<RegistryCredentials>,
 ) -> Result<(), BuilderError> {
+    // 在访问 GHCR 或进入整包清理分支前拒绝无效时间。
+    args.selector.resolve_time_filter()?;
     let target_tag = args.resolve_target_tag();
     let format = args.resolve_format();
     let sort_by = args.resolve_sort_by();

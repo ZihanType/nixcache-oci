@@ -22,6 +22,11 @@ pub enum CliError {
     #[error(transparent)]
     Oci(#[from] OciError),
 
+    #[error(
+        "Invalid time for {flag}: '{value}'. Expected an RFC 3339 timestamp or a non-negative duration (d, h, m, s)"
+    )]
+    InvalidTime { flag: &'static str, value: String },
+
     #[error("Invalid StoreHash '{value}': {source}")]
     InvalidStoreHash {
         value: String,

@@ -50,8 +50,10 @@ mod tests {
 
     use nixcache_core::{
         IndexEntry, NarDigest, NarInfoMeta, StoreHash, SystemArch, evaluate_multi_arch_gc,
+        timestamp,
     };
     use nixcache_oci::EMPTY_CONFIG_DIGEST;
+    use time::{SignedDuration, UtcDateTime};
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{method, path},
@@ -104,9 +106,9 @@ mod tests {
         gc_roots.insert(SystemArch::X86_64Linux, vec![hash_x86_live.clone()]);
         gc_roots.insert(SystemArch::Aarch64Linux, vec![hash_arm_live.clone()]);
 
-        let now = chrono::Utc::now();
-        let sixty_days_ago = (now - chrono::Duration::days(60)).to_rfc3339();
-        let five_days_ago = (now - chrono::Duration::days(5)).to_rfc3339();
+        let now = UtcDateTime::now();
+        let sixty_days_ago = timestamp::precise_offset(now - SignedDuration::days(60));
+        let five_days_ago = timestamp::precise_offset(now - SignedDuration::days(5));
 
         let entry_x86_live = IndexEntry {
             name: "pkg-x86".to_string(),
@@ -187,7 +189,7 @@ mod tests {
         entries.insert(hash_dead_old.clone(), entry_dead_old);
         entries.insert(hash_dead_recent.clone(), entry_dead_recent);
 
-        let cutoff = now - chrono::Duration::days(30);
+        let cutoff = now - SignedDuration::days(30);
         let result = evaluate_multi_arch_gc(&entries, &gc_roots, &cutoff).unwrap();
 
         assert_eq!(result.deleted_hashes, vec![hash_dead_old]);
@@ -217,9 +219,9 @@ mod tests {
         );
         gc_roots.insert(SystemArch::Aarch64Darwin, vec![hash_darwin_client.clone()]);
 
-        let now = chrono::Utc::now();
-        let ninety_days_ago = (now - chrono::Duration::days(90)).to_rfc3339();
-        let one_hour_ago = (now - chrono::Duration::hours(1)).to_rfc3339();
+        let now = UtcDateTime::now();
+        let ninety_days_ago = timestamp::precise_offset(now - SignedDuration::days(90));
+        let one_hour_ago = timestamp::precise_offset(now - SignedDuration::hours(1));
 
         let entries_def = vec![
             (hash_shared_libc.clone(), "glibc", ninety_days_ago.clone()),
@@ -267,7 +269,7 @@ mod tests {
             );
         }
 
-        let cutoff = now - chrono::Duration::days(30);
+        let cutoff = now - SignedDuration::days(30);
         let result = evaluate_multi_arch_gc(&entries, &gc_roots, &cutoff).unwrap();
 
         assert_eq!(result.deleted_hashes, vec![hash_orphan_ancient]);

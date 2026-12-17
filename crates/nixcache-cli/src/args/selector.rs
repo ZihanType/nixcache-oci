@@ -1,12 +1,12 @@
 use std::collections::HashSet;
 
-use chrono::{DateTime, Duration, Utc};
 use clap::Args;
 use nixcache_core::{
     CacheSelector, CascadeMode, FilterPredicates, SelectionScope, SizeFilter, StoreHash,
-    SystemArch, TimeFilter,
+    SystemArch, TimeFilter, timestamp,
 };
 use nixcache_utils::Env;
+use time::{SignedDuration, UtcDateTime};
 
 use crate::error::CliError;
 
@@ -137,31 +137,41 @@ pub fn parse_size_str(s: &str) -> Option<u64> {
     }
 }
 
-pub fn parse_duration_or_datetime(s: &str) -> Option<DateTime<Utc>> {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return None;
+pub fn parse_duration_or_datetime(s: &str) -> Option<UtcDateTime> {
+    parse_time_at(s, UtcDateTime::now())
+}
+
+fn parse_time_at(s: &str, now: UtcDateTime) -> Option<UtcDateTime> {
+    let value = s.trim();
+    if let Some(at) = timestamp::parse(value) {
+        return Some(at);
     }
 
-    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.with_timezone(&Utc));
-    }
+    let (unit, digits) = value.as_bytes().split_last()?;
+    let unit = match unit.to_ascii_lowercase() {
+        b'd' => SignedDuration::DAY,
+        b'h' => SignedDuration::HOUR,
+        b'm' => SignedDuration::MINUTE,
+        b's' => SignedDuration::SECOND,
+        _ => return None,
+    };
+    let count = str::from_utf8(digits).ok()?.trim().parse::<u64>().ok()?;
+    let seconds = i64::try_from(count)
+        .ok()?
+        .checked_mul(unit.whole_seconds())?;
+    now.checked_sub(SignedDuration::seconds(seconds))
+}
 
-    let (num_str, unit) = trimmed.split_at(trimmed.len() - 1);
-    if let Ok(val) = num_str.trim().parse::<i64>() {
-        let duration = match unit.to_ascii_lowercase().as_str() {
-            "d" => Some(Duration::days(val)),
-            "h" => Some(Duration::hours(val)),
-            "m" => Some(Duration::minutes(val)),
-            "s" => Some(Duration::seconds(val)),
-            _ => None,
-        };
-        if let Some(d) = duration {
-            return Some(Utc::now() - d);
-        }
-    }
-
-    None
+fn resolve_time(
+    value: Option<&str>,
+    env: &'static str,
+    flag: &'static str,
+    now: UtcDateTime,
+) -> Result<Option<UtcDateTime>, CliError> {
+    let value = value.map(str::to_owned).or_else(|| Env::get(env));
+    value
+        .map(|value| parse_time_at(&value, now).ok_or(CliError::InvalidTime { flag, value }))
+        .transpose()
 }
 
 impl CacheSelectorArgs {
@@ -254,40 +264,27 @@ impl CacheSelectorArgs {
             .collect()
     }
 
-    pub fn resolve_older_than(&self) -> Option<DateTime<Utc>> {
-        self.older_than
-            .as_deref()
-            .and_then(Env::non_empty_str)
-            .map(|s| s.to_string())
-            .or_else(|| Env::get("NIXCACHE_OLDER_THAN"))
-            .and_then(|s| parse_duration_or_datetime(&s))
-    }
-
-    pub fn resolve_newer_than(&self) -> Option<DateTime<Utc>> {
-        self.newer_than
-            .as_deref()
-            .and_then(Env::non_empty_str)
-            .map(|s| s.to_string())
-            .or_else(|| Env::get("NIXCACHE_NEWER_THAN"))
-            .and_then(|s| parse_duration_or_datetime(&s))
-    }
-
-    pub fn resolve_time_filter(&self) -> Option<TimeFilter> {
-        let older = self.resolve_older_than();
-        let newer = self.resolve_newer_than();
-
-        match (older, newer) {
-            (Some(o), Some(n)) => {
-                if n <= o {
-                    Some(TimeFilter::Between(n, o))
-                } else {
-                    Some(TimeFilter::Between(o, n))
-                }
-            }
+    pub fn resolve_time_filter(&self) -> Result<Option<TimeFilter>, CliError> {
+        // 两个相对时长以同一时刻为准，零时长也能形成精确边界。
+        let now = UtcDateTime::now();
+        let older = resolve_time(
+            self.older_than.as_deref(),
+            "NIXCACHE_OLDER_THAN",
+            "--older-than",
+            now,
+        )?;
+        let newer = resolve_time(
+            self.newer_than.as_deref(),
+            "NIXCACHE_NEWER_THAN",
+            "--newer-than",
+            now,
+        )?;
+        Ok(match (older, newer) {
+            (Some(o), Some(n)) => Some(TimeFilter::Between(o.min(n), o.max(n))),
             (Some(o), None) => Some(TimeFilter::Before(o)),
             (None, Some(n)) => Some(TimeFilter::After(n)),
             (None, None) => None,
-        }
+        })
     }
 
     pub fn resolve_min_size(&self) -> Option<u64> {
@@ -395,7 +392,7 @@ impl CacheSelectorArgs {
             store_hashes,
             patterns: self.resolve_patterns(),
             systems: self.resolve_systems().into_iter().collect(),
-            time_filter: self.resolve_time_filter(),
+            time_filter: self.resolve_time_filter()?,
             size_filter: self.resolve_size_filter(),
             origin_jobs: self.resolve_origin_jobs(),
             origin_runs: self.resolve_origin_runs(),
@@ -455,6 +452,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn time_filters_preserve_valid_boundaries() {
+        let now = timestamp::parse("2026-12-07T00:00:00Z").unwrap();
+        for value in ["0d", "0s", "2026-12-07T08:00:00+08:00"] {
+            assert_eq!(parse_time_at(value, now), Some(now));
+        }
+        for value in ["1d", "24H", "1440m", "86400s"] {
+            assert_eq!(parse_time_at(value, now), Some(now - SignedDuration::DAY));
+        }
+    }
+
+    #[test]
+    fn invalid_time_never_removes_a_filter_silently() {
+        for value in [
+            "-7d",
+            "30x",
+            "1天",
+            "18446744073709551615h",
+            "9223372036854775807s",
+            "2026-02-29T00:00:00Z",
+        ] {
+            for older in [false, true] {
+                let args = CacheSelectorArgs {
+                    older_than: older.then(|| value.into()),
+                    newer_than: (!older).then(|| value.into()),
+                    system: vec!["x86_64-linux".into()],
+                    ..Default::default()
+                };
+                assert!(args.to_list_selector(&[]).is_err(), "{value}");
+                assert!(args.to_purge_selector(&[]).is_err(), "{value}");
+            }
+        }
+    }
+
+    #[test]
     fn test_selector_args_resolution() {
         let args = CacheSelectorArgs {
             all: false,
@@ -478,7 +509,7 @@ mod tests {
         assert_eq!(args.resolve_hashes().unwrap().len(), 2);
         assert_eq!(args.resolve_patterns(), vec!["*chromium*"]);
         assert_eq!(args.resolve_systems(), vec![SystemArch::X86_64Linux]);
-        assert!(args.resolve_time_filter().is_some());
+        assert!(args.resolve_time_filter().unwrap().is_some());
         assert_eq!(
             args.resolve_cascade(CascadeMode::Exact),
             CascadeMode::Transitive

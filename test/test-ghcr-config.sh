@@ -19,6 +19,10 @@ expect_rejected() {
 expect_rejected NIXCACHE_TEST_GHCR_PORT env -u NIXCACHE_TEST_GHCR_PORT "$BUILDER_BIN" list
 expect_rejected NIXCACHE_TEST_GHCR_PORT env NIXCACHE_TEST_GHCR_PORT=0 "$PROXY_BIN"
 expect_rejected NIXCACHE_TEST_GHCR_PORT env NIXCACHE_TEST_GHCR_PORT=ghcr.io "$PROXY_BIN"
+# 即使已选中架构或整包清理，也必须在连接回环服务前拒绝错误的时间条件。
+expect_rejected --older-than "$BUILDER_BIN" list --system x86_64-linux --older-than 30x
+expect_rejected --older-than "$BUILDER_BIN" purge --dry-run --all --older-than=-7d
+expect_rejected --newer-than env NIXCACHE_NEWER_THAN=1天 "$BUILDER_BIN" purge --dry-run --all
 for command in gc purge; do
     expect_rejected --registry "$BUILDER_BIN" "$command" --registry ghcr.io
     expect_rejected --registry-kind "$BUILDER_BIN" "$command" --registry-kind ghcr

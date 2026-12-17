@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use chrono::{DateTime, Utc};
+use time::UtcDateTime;
 
 use crate::{
     error::CoreError,
+    timestamp,
     types::{IndexEntry, StoreHash, SystemArch},
 };
 
@@ -20,9 +21,9 @@ pub enum CascadeMode {
 /// 时间范围过滤
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimeFilter {
-    Before(DateTime<Utc>),
-    After(DateTime<Utc>),
-    Between(DateTime<Utc>, DateTime<Utc>),
+    Before(UtcDateTime),
+    After(UtcDateTime),
+    Between(UtcDateTime, UtcDateTime),
 }
 
 /// 体积范围过滤
@@ -137,9 +138,8 @@ impl FilterPredicates {
 
         // 4. 时间范围匹配
         if let Some(ref tf) = self.time_filter
-            && let Ok(added_dt) = DateTime::parse_from_rfc3339(&entry.added)
+            && let Some(added_utc) = timestamp::parse(&entry.added)
         {
-            let added_utc = added_dt.with_timezone(&Utc);
             let time_matched = match tf {
                 TimeFilter::Before(dt) => added_utc < *dt,
                 TimeFilter::After(dt) => added_utc > *dt,
@@ -203,12 +203,16 @@ impl FilterPredicates {
         }
         if let Some(ref tf) = self.time_filter {
             match tf {
-                TimeFilter::Before(dt) => parts.push(format!("older_than={}", dt.to_rfc3339())),
-                TimeFilter::After(dt) => parts.push(format!("newer_than={}", dt.to_rfc3339())),
+                TimeFilter::Before(dt) => {
+                    parts.push(format!("older_than={}", timestamp::precise_offset(*dt)))
+                }
+                TimeFilter::After(dt) => {
+                    parts.push(format!("newer_than={}", timestamp::precise_offset(*dt)))
+                }
                 TimeFilter::Between(start, end) => parts.push(format!(
                     "time_between=[{}, {}]",
-                    start.to_rfc3339(),
-                    end.to_rfc3339()
+                    timestamp::precise_offset(*start),
+                    timestamp::precise_offset(*end)
                 )),
             }
         }

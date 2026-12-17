@@ -75,7 +75,7 @@ mod tests {
             args.selector.resolve_systems(),
             vec![SystemArch::X86_64Linux]
         );
-        assert!(args.selector.resolve_older_than().is_some());
+        assert!(args.selector.resolve_time_filter().unwrap().is_some());
         assert_eq!(
             args.selector.resolve_cascade(CascadeMode::Dependents),
             CascadeMode::Transitive

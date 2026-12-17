@@ -7,10 +7,11 @@ mod sync;
 use std::{sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{DateTime, Utc};
 use http::{HeaderMap, HeaderValue};
+use nixcache_core::timestamp;
 use serde::Deserialize;
 use sync::{ChallengeKey, FlightOutcome, FlightRegistry, Leader, Waiter};
+use time::UtcDateTime;
 use web_time::Instant;
 
 use crate::{
@@ -272,14 +273,8 @@ impl TokenManager {
         let elapsed_secs = response
             .issued_at
             .as_deref()
-            .and_then(|issued_at| DateTime::parse_from_rfc3339(issued_at).ok())
-            .map(|issued_at| {
-                let issued_at = issued_at.with_timezone(&Utc);
-                Utc::now()
-                    .signed_duration_since(issued_at)
-                    .num_seconds()
-                    .max(0) as u64
-            })
+            .and_then(timestamp::parse)
+            .map(|issued_at| (UtcDateTime::now() - issued_at).whole_seconds().max(0) as u64)
             .unwrap_or(0);
         let lifetime = Duration::from_secs(lifetime_secs.saturating_sub(elapsed_secs).max(1));
         let skew = lifetime.min(Duration::from_secs(30));
@@ -605,6 +600,32 @@ mod tests {
             .expect("leader must retain ownership after waiter cancellation");
         assert_eq!(result.as_ref(), "singleflight-jwt-token");
         assert_eq!(transport.call_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn issued_at_reduces_ttl_without_extending_it_for_clock_skew() {
+        let manager =
+            TokenManager::new(&test_endpoint(), "test/repo", "secret_tok", false).unwrap();
+        for (issued_at, expected) in [
+            ("2000-01-01T08:00:00.100+08:00", 1),
+            ("2100-01-01T00:00:00Z", 270),
+            ("invalid", 270),
+        ] {
+            let transport = MockRouterTransport::default();
+            transport.add_token_response(MockResponse {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: Bytes::from(format!(
+                    r#"{{"token":"example","expires_in":300,"issued_at":"{issued_at}"}}"#
+                )),
+            });
+            let (_, ttl) = manager
+                .fetch_token_network(&transport, &test_challenge())
+                .await
+                .unwrap();
+            // 已过期的令牌最少保留 1 秒，其余最多保留 300 秒减去 30 秒提前失效窗口。
+            assert_eq!(ttl, Duration::from_secs(expected));
+        }
     }
 
     #[tokio::test]

@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-use chrono::Utc;
-use nixcache_core::SystemArch;
+use nixcache_core::{SystemArch, timestamp};
 use serde::{Deserialize, Serialize};
+use time::UtcDateTime;
 
 use crate::{error::OciError, integrity::ContentDigest, limits::OciReadLimits};
 
@@ -491,7 +491,7 @@ pub fn build_sharded_arch_index_manifest(
     let mut manifest_annotations = HashMap::new();
     manifest_annotations.insert(
         "org.opencontainers.image.created".to_string(),
-        Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        timestamp::seconds_z(UtcDateTime::now()),
     );
     manifest_annotations.insert(
         "org.opencontainers.image.description".to_string(),
@@ -541,7 +541,7 @@ pub fn build_image_index(
     let mut annotations = HashMap::new();
     annotations.insert(
         "org.opencontainers.image.created".to_string(),
-        Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        timestamp::seconds_z(UtcDateTime::now()),
     );
     annotations.insert(
         "org.opencontainers.image.description".to_string(),

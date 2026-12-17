@@ -4,14 +4,14 @@ use std::{
     num::NonZeroUsize,
 };
 
-use chrono::Utc;
 use futures_util::{StreamExt, stream};
 use nixcache_cli::DEFAULT_NIXCACHE_REPO;
-use nixcache_core::SystemArch;
+use nixcache_core::{SystemArch, timestamp};
 use nixcache_oci::{ContentDigest, OciClient, OciError, TransportError, UPLOAD_LEDGER_ANNOTATION};
 use nixcache_oci_backend::{ReqwestTransport, create_tokio_reqwest_client};
 use nixcache_utils::ZstdCodec;
 use serde_json::{Value, from_slice, json, to_vec_pretty};
+use time::UtcDateTime;
 use tokio::fs;
 
 use crate::{
@@ -453,7 +453,7 @@ pub async fn run(args: ReadArgs, request_budget: NonZeroUsize) -> Result<(), Bui
         transport,
         Default::default(),
     )?;
-    let started = Utc::now();
+    let started = timestamp::precise_z(UtcDateTime::now());
     let api = oci.github()?;
     let mut scan = Scan::default();
     let baseline = async || oci.manifests().get_with_digest("cache-index").await;
@@ -541,7 +541,7 @@ pub async fn run(args: ReadArgs, request_budget: NonZeroUsize) -> Result<(), Bui
         inventory["requestBudget"] = json!(request_budget);
         inventory["requests"] = json!(request_budget.get() - remaining);
     }
-    let report = json!({"repository":repo,"startedAt":started,"measuredAt":Utc::now(),"inventory":inventory});
+    let report = json!({"repository":repo,"startedAt":started,"measuredAt":timestamp::precise_z(UtcDateTime::now()),"inventory":inventory});
     fs::write(args.output, to_vec_pretty(&report)?).await?;
     if !scan.issues.is_empty() {
         return Err(invalid("incomplete inventory; partial report saved"));

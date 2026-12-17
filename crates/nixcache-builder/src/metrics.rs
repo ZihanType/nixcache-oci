@@ -1,12 +1,13 @@
 // 请求体计量与归档净增量分开。每次网络重试都有自己的请求编号。
 use crate::{BuilderError, retention::invalid};
-use chrono::Utc;
+use nixcache_core::timestamp;
 use serde_json::{Value, from_slice, json, to_vec_pretty};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
     fs,
     path::Path,
 };
+use time::UtcDateTime;
 
 // 单个计量产物最大 16 MiB，损坏的日志不能无限分配内存。
 const JOURNAL_LIMIT: u64 = 16 * 1024 * 1024;
@@ -137,7 +138,7 @@ pub fn run(directory: &Path, expected: Option<&Path>, output: &Path) -> Result<(
     if sources.is_empty() {
         issues.insert("没有可核对的计量来源".into());
     }
-    let report = json!({"measuredAt":Utc::now(),"uploads":{"bytes":total,"sources":sources,"issues":issues,"complete":issues.is_empty()}});
+    let report = json!({"measuredAt":timestamp::precise_z(UtcDateTime::now()),"uploads":{"bytes":total,"sources":sources,"issues":issues,"complete":issues.is_empty()}});
     fs::write(output, to_vec_pretty(&report)?)?;
     if !issues.is_empty() {
         return Err(invalid("incomplete upload metrics; partial report saved"));

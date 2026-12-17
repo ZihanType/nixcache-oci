@@ -4,16 +4,16 @@ use std::{
     path::PathBuf,
 };
 
-use chrono::Utc;
 use futures_util::future::try_join_all;
 use nixcache_core::{
     CoreError, IndexEntry, NUM_SHARDS, SCHEMA_VERSION_V8, ShardDataPayload, ShardDescriptor,
-    ShardedArchCacheIndexData, StoreHash, SystemArch, partition_entries_by_shard,
+    ShardedArchCacheIndexData, StoreHash, SystemArch, partition_entries_by_shard, timestamp,
 };
 use nixcache_oci::{
     OciDescriptor, RegistryCredentials, UPLOAD_LEDGER_ANNOTATION, build_image_index,
 };
 use nixcache_oci_backend::create_tokio_reqwest_client;
+use time::UtcDateTime;
 use tokio::fs;
 use tracing::info;
 
@@ -181,7 +181,7 @@ pub async fn run_promote(
             root_index.recalculate_merkle_root()?;
 
             root_index.version = SCHEMA_VERSION_V8;
-            root_index.generated = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            root_index.generated = timestamp::seconds_z(UtcDateTime::now());
             root_index.last_promoted_run =
                 env::var("GITHUB_RUN_ID").ok().and_then(|v| v.parse().ok());
 

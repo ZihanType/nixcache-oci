@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use chrono::{DateTime, Utc};
+use time::UtcDateTime;
 
 use crate::{
     error::CoreError,
     filter::{CacheSelector, CascadeMode, FilterPredicates, TimeFilter},
     purge::evaluate_cache_purge,
+    timestamp,
     types::{IndexEntry, StoreHash, SystemArch},
 };
 
@@ -22,7 +23,7 @@ pub struct GcEvaluationResult {
 pub fn evaluate_gc(
     entries: &HashMap<StoreHash, IndexEntry>,
     gc_roots: &[StoreHash],
-    cutoff: &DateTime<Utc>,
+    cutoff: &UtcDateTime,
 ) -> Result<GcEvaluationResult, CoreError> {
     let mut roots_map = HashMap::new();
     if !gc_roots.is_empty() {
@@ -35,7 +36,7 @@ pub fn evaluate_gc(
 pub fn evaluate_multi_arch_gc(
     entries: &HashMap<StoreHash, IndexEntry>,
     gc_roots: &HashMap<SystemArch, Vec<StoreHash>>,
-    cutoff: &DateTime<Utc>,
+    cutoff: &UtcDateTime,
 ) -> Result<GcEvaluationResult, CoreError> {
     let selector = CacheSelector::filtered(FilterPredicates {
         time_filter: Some(TimeFilter::Before(*cutoff)),
@@ -71,6 +72,6 @@ pub fn evaluate_multi_arch_gc(
         kept_entries: purge_res.kept_entries,
         deleted_hashes: purge_res.purged_hashes,
         reachable_roots: reachable,
-        cutoff_utc: cutoff.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        cutoff_utc: timestamp::seconds_z(*cutoff),
     })
 }

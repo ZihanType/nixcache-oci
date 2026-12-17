@@ -32,7 +32,7 @@ tracing-subscriber = { workspace = true }
 # CLI & Utilities
 base64 = { workspace = true }
 ring = "0.17.14"
-chrono = { workspace = true }
+time = { workspace = true, features = ["std"] }
 clap = { workspace = true }
 mimalloc = { workspace = true }
 num_cpus = { workspace = true }

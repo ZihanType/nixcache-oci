@@ -6,11 +6,10 @@ use std::{
     time::Instant,
 };
 
-use chrono::{Duration, Utc};
 use futures_util::{StreamExt, stream};
 use nixcache_core::{
     CoreError, IndexEntry, ShardDataPayload, ShardDescriptor, ShardedArchCacheIndexData, StoreHash,
-    SystemArch, UploadLedger, partition_entries_by_shard,
+    SystemArch, UploadLedger, partition_entries_by_shard, retention::retention_cutoff, timestamp,
 };
 use nixcache_oci::{
     NarReclaimStatus, OciArtifactManifest, OciClient, OciDescriptor, OciImageIndex, OciTransport,
@@ -18,9 +17,11 @@ use nixcache_oci::{
 };
 use nixcache_oci_backend::create_tokio_reqwest_client;
 use serde_json::json;
+use time::UtcDateTime;
+use tracing::info;
+
 #[cfg(test)]
 use tokio::fs;
-use tracing::info;
 
 use crate::{
     cli::{GcArgs, GcReportFormat},
@@ -181,7 +182,7 @@ impl Snapshot {
                 // TTL 模式不保留永久根；连续 N 天未发布的最新配置同样可以到期。
                 arch.root.gc_roots.clear();
                 arch.root.recalculate_merkle_root()?;
-                arch.root.generated = Utc::now().to_rfc3339();
+                arch.root.generated = timestamp::precise_offset(UtcDateTime::now());
                 arch.root.last_promoted_run = env::var("GITHUB_RUN_ID")
                     .ok()
                     .and_then(|value| value.parse().ok());
@@ -203,7 +204,7 @@ impl Snapshot {
             );
         }
         if let Some(observed) = observed {
-            ledger.refresh_closure(&self.all_entries(), observed, Utc::now())?;
+            ledger.refresh_closure(&self.all_entries(), observed, UtcDateTime::now())?;
         }
         let ledger_digest = progress
             .wait("写入上传时间账本", oci.retention().write_ledger(ledger))
@@ -308,7 +309,11 @@ pub async fn run_retained_promote(
         .await?;
     let entries = snapshot.all_entries();
     let mut ledger = ledger.take().unwrap_or_else(|| {
-        UploadLedger::new(oci.repo().into(), oci.authority().into(), Utc::now())
+        UploadLedger::new(
+            oci.repo().into(),
+            oci.authority().into(),
+            UtcDateTime::now(),
+        )
     });
     let mut sizes = BTreeMap::new();
     for (_, entry) in &entries {
@@ -358,7 +363,7 @@ pub async fn run_retained_promote(
     }
     progress
         .wait("刷新上传时间及依赖闭包", async {
-            ledger.refresh_closure(&entries, &observed, Utc::now())?;
+            ledger.refresh_closure(&entries, &observed, UtcDateTime::now())?;
             Ok::<_, BuilderError>(())
         })
         .await?;
@@ -410,14 +415,9 @@ async fn retained_gc(
     credentials: RegistryCredentials,
     output: &mut GcReport,
 ) -> Result<(), BuilderError> {
-    let days = i64::try_from(args.resolve_retention_days())
-        .map_err(|_| invalid("retention days overflow"))?;
-    let duration = Duration::try_days(days)
-        .filter(|_| days > 0)
-        .ok_or_else(|| invalid("retention days must be positive"))?;
-    let cutoff = Utc::now()
-        .checked_sub_signed(duration)
-        .ok_or_else(|| invalid("retention cutoff overflow"))?;
+    let now = UtcDateTime::now();
+    let days = args.resolve_retention_days();
+    let cutoff = retention_cutoff(now, days)?;
     let oci = create_tokio_reqwest_client(registry, repo, credentials, true, Default::default())?;
     let progress = if args.report_format == GcReportFormat::Human {
         Progress::gc_stdout().with_transport(oci.transport().clone())
@@ -438,8 +438,7 @@ async fn retained_gc(
     let (entries, expired, live) = progress
         .wait("计算过期路径及存活引用", async {
             let entries = snapshot.all_entries();
-            let expired =
-                ledger.expired_hashes(&entries, args.resolve_retention_days(), Utc::now())?;
+            let expired = ledger.expired_hashes(&entries, days, now)?;
             for arch in snapshot.arches.values_mut() {
                 arch.entries.retain(|hash, _| !expired.contains(hash));
             }
@@ -503,7 +502,7 @@ async fn retained_gc(
     } else {
         progress.message("无候选 NAR，跳过删除权限探测和版本删除");
     }
-    ledger.updated = Utc::now().to_rfc3339();
+    ledger.updated = timestamp::precise_offset(UtcDateTime::now());
     // 先提交逻辑移除和待删除路径关联；删除失败时，下轮仍能恢复路径明细。
     snapshot
         .publish(&oci, BASELINE_TAG, &mut ledger, None, &progress)
@@ -528,7 +527,7 @@ async fn retained_gc(
         ledger
             .retired_paths
             .retain(|digest, _| !report.removed.contains(digest));
-        ledger.updated = Utc::now().to_rfc3339();
+        ledger.updated = timestamp::precise_offset(UtcDateTime::now());
         snapshot
             .publish(&oci, BASELINE_TAG, &mut ledger, None, &progress)
             .await?;
@@ -568,7 +567,7 @@ mod tests {
         let mut receipt = BuildReceipt::new(
             SystemArch::X86_64Linux,
             "test/cache".into(),
-            Utc::now().to_rfc3339(),
+            timestamp::precise_offset(UtcDateTime::now()),
             None,
             HashMap::new(),
             vec![],
@@ -634,7 +633,8 @@ mod tests {
         )
         .unwrap();
         let mut snapshot = empty_snapshot();
-        let mut ledger = UploadLedger::new("test/cache".into(), "ghcr.io".into(), Utc::now());
+        let mut ledger =
+            UploadLedger::new("test/cache".into(), "ghcr.io".into(), UtcDateTime::now());
         assert!(
             snapshot
                 .publish(&oci, "cache-index", &mut ledger, None, &Progress::default())
@@ -671,7 +671,8 @@ mod tests {
         )
         .unwrap();
         let mut snapshot = empty_snapshot();
-        let mut ledger = UploadLedger::new("test/cache".into(), "ghcr.io".into(), Utc::now());
+        let mut ledger =
+            UploadLedger::new("test/cache".into(), "ghcr.io".into(), UtcDateTime::now());
         snapshot
             .publish(&oci, "cache-index", &mut ledger, None, &Progress::default())
             .await

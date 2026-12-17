@@ -211,6 +211,24 @@ read_index() {
 }
 before=$(read_index)
 
+# 三条旧回执记录的添加时间都是 10:00 UTC。单边筛选不含边界，双边筛选包含两端。
+boundary=2026-08-29T18:00:00+08:00
+expect_matches() {
+    local expected=$1 actual
+    shift
+    actual=$(RUST_LOG=off "$BUILDER_BIN" list --format json "$@" | jq -r '.matched_entries')
+    if [[ "$actual" != "$expected" ]]; then
+        echo "时间筛选 $* 期望匹配 $expected 条，实际匹配 $actual 条" >&2
+        exit 1
+    fi
+}
+expect_matches 0 --older-than "$boundary"
+expect_matches 3 --older-than 2026-08-29T18:00:00.000000001+08:00
+expect_matches 0 --newer-than "$boundary"
+expect_matches 3 --newer-than "$boundary" --older-than "$boundary"
+"$BUILDER_BIN" purge --older-than "$boundary"
+[[ "$(read_index)" == "$before" ]] || { echo "清理错误地删除了截止时刻的条目" >&2; exit 1; }
+
 # 4. Test Dry-Run Purge for lib1 with Cascade Dependents
 echo ">>> Testing Purge in Dry-Run mode for *lib1*..."
 "$BUILDER_BIN" purge --patterns "*lib1*" --cascade dependents --dry-run

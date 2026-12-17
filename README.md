@@ -664,7 +664,8 @@ nixcache-builder purge \
 | `--system <SYSTEM...>` | `NIXCACHE_SYSTEM` | （全部） | 限制目标架构（如 `x86_64-linux`） |
 | `--flake-path <PATH>` | `NIXCACHE_FLAKE_PATH` | （无） | 指向 Flake 目录，自动评估其输出并作为清理目标 |
 | `--attributes <ATTRS>` | `NIXCACHE_ATTRIBUTES` | （无） | 指定要清理的 Flake 属性（逗号或空格分隔） |
-| `--older-than <TIME>` | `NIXCACHE_OLDER_THAN` | （无） | 按时间筛选（支持 `30d`、`12h`、ISO8601 时间戳） |
+| `--older-than <TIME>` | `NIXCACHE_OLDER_THAN` | （无） | 筛选早于指定时间的条目（如 `30d`、`12h` 或 RFC 3339 时间戳） |
+| `--newer-than <TIME>` | `NIXCACHE_NEWER_THAN` | （无） | 筛选晚于指定时间的条目 |
 | `--cascade <MODE>` | `NIXCACHE_CASCADE` | `dependents` | 级联模式：`exact`、`dependents`、`transitive`、`full` |
 | `--protect-gc-roots` | `NIXCACHE_PROTECT_GC_ROOTS` | `false` | 保护活跃 GC Roots 及其正向传递可达闭包不被清理 |
 | `--min-size <BYTES>` | `NIXCACHE_MIN_SIZE` | （无） | 仅清理大于等于指定大小（支持 `500M`、`1G`）的条目 |
@@ -673,6 +674,10 @@ nixcache-builder purge \
 | `--dry-run` | `NIXCACHE_DRY_RUN` | `false` | 试运行模式（仅输出审查报告，不修改远端） |
 | `--repo <REPO>` | `NIXCACHE_REPO` | `shaogme/nixcache-oci` | GitHub 仓库名 `owner/repo` |
 | `--github-token <TOKEN>` | `GITHUB_TOKEN` / `GH_TOKEN` | （无） | GitHub 认证 Token |
+
+`list` 和 `purge` 按条目添加时间筛选。可以填写带时区的 RFC 3339 时间戳（如 `2026-01-01T08:00:00+08:00`），也可以填写非负整数加 `d`、`h`、`m` 或 `s`，分别表示前多少天、小时、分钟或秒。`0d` 表示此刻。格式错误、负时长和超出可表示范围的时间会在访问 GHCR 前报错，环境变量同样适用。
+
+单独使用 `--older-than` 或 `--newer-than` 时不含边界，同时指定两者时包含区间两端。**名称和时间条件取并集**。例如 `--patterns '*chromium*' --older-than 30d` 会选中名称或路径匹配的条目，以及所有超过 30 天的条目。执行清理前请先用 `--dry-run` 预览。`purge --all` 会清空整包，时间条件无法缩小它的范围。
 
 使用 GitHub Actions concurrency 或外部锁保证 `purge` 与目标缓存的其他写入任务串行执行。
 
@@ -710,7 +715,7 @@ nixcache-builder list \
 | `--system <SYSTEM...>` | `NIXCACHE_SYSTEM` | （全部） | 限制目标架构（如 `x86_64-linux`, `aarch64-linux`） |
 | `--flake-path <PATH>` | `NIXCACHE_FLAKE_PATH` | （无） | 指向 Flake 目录，自动评估其输出作为查询目标 |
 | `--attributes <ATTRS>` | `NIXCACHE_ATTRIBUTES` | （无） | 指定要查询的 Flake 属性（逗号或空格分隔） |
-| `--older-than <TIME>` | `NIXCACHE_OLDER_THAN` | （无） | 筛选早于指定时间/时长的条目（如 `30d`, `12h`, ISO8601） |
+| `--older-than <TIME>` | `NIXCACHE_OLDER_THAN` | （无） | 筛选早于指定时间的条目（如 `30d`、`12h` 或 RFC 3339 时间戳） |
 | `--newer-than <TIME>` | `NIXCACHE_NEWER_THAN` | （无） | 筛选晚于指定时间/时长的条目（如 `24h`, `7d`） |
 | `--min-size <BYTES>` | `NIXCACHE_MIN_SIZE` | （无） | 仅显示大于等于指定大小（支持 `500M`, `1G`）的条目 |
 | `--max-size <BYTES>` | `NIXCACHE_MAX_SIZE` | （无） | 仅显示小于等于指定大小（支持 `100M`, `2G`）的条目 |

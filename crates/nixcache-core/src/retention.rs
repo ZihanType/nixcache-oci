@@ -1,10 +1,10 @@
 // 上传时间与内容分片分开记录；仅成功发布刷新，GC 不依赖永久保留根。
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use time::{SignedDuration, UtcDateTime};
 
-use crate::{CoreError, IndexEntry, NarDigest, StoreHash};
+use crate::{CoreError, IndexEntry, NarDigest, StoreHash, timestamp};
 
 pub const UPLOAD_LEDGER_VERSION: u32 = 1;
 
@@ -28,13 +28,23 @@ pub struct UploadLedger {
     pub retired_paths: BTreeMap<NarDigest, BTreeSet<String>>,
 }
 
+/// 清理索引与回收孤立 NAR 共用相同的保留期限和溢出校验。
+pub fn retention_cutoff(now: UtcDateTime, days: u64) -> Result<UtcDateTime, CoreError> {
+    if days == 0 {
+        return Err(invalid("retention days must be positive"));
+    }
+    let days = i32::try_from(days).map_err(|_| invalid("retention days overflow"))?;
+    now.checked_sub(SignedDuration::DAY * days)
+        .ok_or_else(|| invalid("retention cutoff overflow"))
+}
+
 impl UploadLedger {
-    pub fn new(repo: String, registry: String, now: DateTime<Utc>) -> Self {
+    pub fn new(repo: String, registry: String, now: UtcDateTime) -> Self {
         Self {
             version: UPLOAD_LEDGER_VERSION,
             repo,
             registry,
-            updated: now.to_rfc3339(),
+            updated: timestamp::precise_offset(now),
             uploads: BTreeMap::new(),
             nars: BTreeMap::new(),
             retired_paths: BTreeMap::new(),
@@ -45,13 +55,12 @@ impl UploadLedger {
         if self.version != UPLOAD_LEDGER_VERSION
             || self.repo.is_empty()
             || self.registry.is_empty()
-            || DateTime::parse_from_rfc3339(&self.updated).is_err()
+            || timestamp::parse(&self.updated).is_none()
         {
             return Err(invalid("invalid upload ledger header"));
         }
         for timestamp in self.uploads.values() {
-            DateTime::parse_from_rfc3339(timestamp)
-                .map_err(|_| invalid("invalid upload timestamp"))?;
+            timestamp::parse(timestamp).ok_or_else(|| invalid("invalid upload timestamp"))?;
         }
         for artifact in self.nars.values() {
             NarDigest::parse(&artifact.manifest_digest)
@@ -87,7 +96,7 @@ impl UploadLedger {
         &mut self,
         entries: &[(StoreHash, IndexEntry)],
         observed: &HashSet<StoreHash>,
-        now: DateTime<Utc>,
+        now: UtcDateTime,
     ) -> Result<(), CoreError> {
         let mut graph: HashMap<StoreHash, HashSet<StoreHash>> = HashMap::new();
         for (hash, entry) in entries {
@@ -118,14 +127,15 @@ impl UploadLedger {
             let current = self
                 .uploads
                 .get(&hash)
-                .map(|value| DateTime::parse_from_rfc3339(value))
-                .transpose()
-                .map_err(|_| invalid("invalid upload timestamp"))?;
+                .map(|value| {
+                    timestamp::parse(value).ok_or_else(|| invalid("invalid upload timestamp"))
+                })
+                .transpose()?;
             if current.is_none_or(|value| value < now) {
-                self.uploads.insert(hash, now.to_rfc3339());
+                self.uploads.insert(hash, timestamp::precise_offset(now));
             }
         }
-        self.updated = now.to_rfc3339();
+        self.updated = timestamp::precise_offset(now);
         Ok(())
     }
 
@@ -133,16 +143,10 @@ impl UploadLedger {
         &self,
         entries: &[(StoreHash, IndexEntry)],
         days: u64,
-        now: DateTime<Utc>,
+        now: UtcDateTime,
     ) -> Result<HashSet<StoreHash>, CoreError> {
         self.validate()?;
-        let days = i64::try_from(days).map_err(|_| invalid("retention days overflow"))?;
-        let interval = Duration::try_days(days)
-            .filter(|_| days > 0)
-            .ok_or_else(|| invalid("retention days must be positive"))?;
-        let cutoff = now
-            .checked_sub_signed(interval)
-            .ok_or_else(|| invalid("retention cutoff overflow"))?;
+        let cutoff = retention_cutoff(now, days)?;
         let mut expired = HashSet::new();
         for (hash, entry) in entries {
             let timestamp = self
@@ -152,8 +156,7 @@ impl UploadLedger {
             if !self.nars.contains_key(&entry.nar_digest) {
                 return Err(invalid("cache entry has no managed NAR artifact"));
             }
-            if DateTime::parse_from_rfc3339(timestamp)
-                .map_err(|_| invalid("invalid upload timestamp"))?
+            if timestamp::parse(timestamp).ok_or_else(|| invalid("invalid upload timestamp"))?
                 < cutoff
             {
                 expired.insert(hash.clone());
@@ -216,15 +219,15 @@ mod tests {
             },
         )
     }
-    fn time(day: u32) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(&format!("2026-12-{day:02}T00:00:00Z"))
-            .unwrap()
-            .to_utc()
+    fn time(day: u32) -> UtcDateTime {
+        timestamp::parse(&format!("2026-12-{day:02}T00:00:00Z")).unwrap()
     }
     fn ledger(entries: &[(StoreHash, IndexEntry)]) -> UploadLedger {
         let mut ledger = UploadLedger::new("test/cache".into(), "ghcr.io".into(), time(1));
         for (hash, entry) in entries {
-            ledger.uploads.insert(hash.clone(), time(1).to_rfc3339());
+            ledger
+                .uploads
+                .insert(hash.clone(), timestamp::precise_offset(time(1)));
             ledger.nars.insert(
                 entry.nar_digest.clone(),
                 NarArtifact {
@@ -250,6 +253,30 @@ mod tests {
         assert_eq!(entries, before);
     }
     #[test]
+    fn legacy_offset_and_fraction_survive_retention_checks() {
+        let entries = vec![entry(1, &[])];
+        let mut ledger = ledger(&entries);
+        let original = "2026-12-01T08:00:00.123400+08:00";
+        ledger.uploads.insert(hash(1), original.into());
+        let boundary = timestamp::parse("2026-12-08T00:00:00.123400Z").unwrap();
+        assert!(
+            ledger
+                .expired_hashes(&entries, 7, boundary)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(ledger.uploads[&hash(1)], original);
+        let later = boundary + SignedDuration::NANOSECOND;
+        assert_eq!(
+            ledger.expired_hashes(&entries, 7, later).unwrap(),
+            HashSet::from([hash(1)])
+        );
+        for days in [0, u64::MAX, i32::MAX as u64] {
+            assert!(ledger.expired_hashes(&entries, days, boundary).is_err());
+        }
+    }
+
+    #[test]
     fn exact_seven_day_boundary_is_retained_and_old_refresh_cannot_roll_back_time() {
         let entries = vec![entry(1, &[])];
         let mut ledger = ledger(&entries);
@@ -269,14 +296,16 @@ mod tests {
         ledger
             .refresh_closure(&entries, &HashSet::from([hash(1)]), time(2))
             .unwrap();
-        assert_eq!(ledger.uploads[&hash(1)], time(9).to_rfc3339());
+        assert_eq!(ledger.uploads[&hash(1)], timestamp::precise_offset(time(9)));
         assert!(ledger.expired_hashes(&entries, 0, time(9)).is_err());
     }
     #[test]
     fn corrupted_or_incomplete_ledger_cannot_authorize_collection() {
         let entries = vec![entry(1, &[2]), entry(2, &[])];
         let mut ledger = ledger(&entries);
-        ledger.uploads.insert(hash(1), time(9).to_rfc3339());
+        ledger
+            .uploads
+            .insert(hash(1), timestamp::precise_offset(time(9)));
         assert!(ledger.expired_hashes(&entries, 7, time(9)).is_err());
         ledger.uploads.remove(&hash(2));
         assert!(ledger.expired_hashes(&entries, 7, time(9)).is_err());
