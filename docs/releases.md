@@ -7,6 +7,7 @@
 ### 未发布
 
 - 移除 Nix 打包、示例和手动查询本仓库构建结果的 `outputs` 选项。其他项目仍可使用 `nixcache list --flake-path` 配合 `--attributes` 查询构建结果。
+- `actions/install` 只使用 Action 自带的发行清单，删除 `repository`、`version`、`force` 输入和环境变量覆盖。复用已有工具前先校验 SHA-256。
 
 ### v4.0.0
 
@@ -23,7 +24,7 @@
 | aarch64-darwin | `nixcache-aarch64-darwin` |
 | Cloudflare Workers | `nixcache-worker.tar.gz` |
 
-消费者固定完整发行标签，统一使用 `ZihanType/nixcache-oci/actions/<名称>@v4.0.0`。`actions/install` 通过 Node.js 20+ 读取同版清单，按平台下载并校验 SHA-256，校验成功后才设置执行权限和 PATH。默认复用 PATH 已有的 `nixcache`，`force: 'true'` 会重新安装。可用 `version` 或 `NIXCACHE_TOOL_VERSION` 显式选择工具清单。安装过程不调用 Nix。
+在工作流中用完整发行标签选择 Action 及其配套工具。`actions/install` 通过 Node.js 20+ 读取同版清单，按当前平台校验 PATH 中的 `nixcache`。SHA-256 匹配时复用并输出 `installed=false`。工具缺失、不可读或校验不符时下载到独立目录，校验通过后才设置执行权限、加入 PATH 并输出 `installed=true`。两种情况都通过 `bin-path` 返回工具目录。安装过程不调用 Nix。
 
 `actions/worker` 使用同一发行清单，校验核心压缩包并导出 `digest` 和 `revision`。它拒绝只提供旧工具的清单。使用方负责[部署和客户端认证](../crates/nixcache-worker/README.md)。
 

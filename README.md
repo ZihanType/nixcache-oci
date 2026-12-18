@@ -35,7 +35,7 @@ and nixcache promote --receipt receipt.json
 
 | Action | 职责 |
 | --- | --- |
-| [install](actions/install/action.yml) | 下载当前平台的 `nixcache` 并校验 SHA-256 |
+| [install](actions/install/action.yml) | 按发行清单校验并复用 `nixcache`，缺失或不匹配时下载 |
 | [proxy](actions/proxy/action.yml) | 启动或停止 Runner 上的回环代理 |
 | [capture](actions/capture/action.yml) | 捕获构建结果或已有路径，上传并保存回执 |
 | [promote](actions/promote/action.yml) | 校验所有回执，提交全局索引和账本指针 |

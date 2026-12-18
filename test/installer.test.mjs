@@ -97,8 +97,6 @@ globalThis.fetch = async url => {
     ...process.env, PATH: bin, NODE_OPTIONS: '--import=' + pathToFileURL(hook).href,
     RUNNER_TEMP: join(directory, 'runner'), GITHUB_WORKSPACE: workspace,
     GITHUB_OUTPUT: output, GITHUB_PATH: pathFile,
-    INPUT_REPOSITORY: 'ZihanType/nixcache-oci', INPUT_VERSION: '', NIXCACHE_TOOL_VERSION: '',
-    INPUT_FORCE: '', FORCE: '', VERSION: 'unrelated-version',
     INSTALL_TEST_NETWORK: networkFile, INSTALL_TEST_REQUESTS: requestLog,
     INSTALL_TEST_NIX_LOG: nixLog,
   };
@@ -171,45 +169,38 @@ test('Worker 从 Action 所在仓库的根目录读取清单，向调用方工�
   assert.ok(f.output().includes(`revision=${f.manifest.version}\n`));
 });
 
-test('显式版本和仓库优先于环境版本', t => {
+test('调用方的版本和仓库环境变量不改变 Action 自带的清单', t => {
   const f = fixture(t);
-  const remote = structuredClone(f.manifest);
-  remote.version = 'selected-revision';
-  remote['nixcache']['x86_64-linux'].url += '?selected';
-  f.network.responses[remote['nixcache']['x86_64-linux'].url] = f.network.responses[f.manifest['nixcache']['x86_64-linux'].url];
-  const url = 'https://raw.githubusercontent.com/Other/Tools/release%2Fnext/nix/binaries.json';
-  f.network.responses[url] = { body: Buffer.from(JSON.stringify(remote)).toString('base64') };
-  installed(f, f.run({ INPUT_REPOSITORY: 'Other/Tools', INPUT_VERSION: 'release/next', NIXCACHE_TOOL_VERSION: 'ignored' }));
-  assert.deepEqual(f.requests(), [url, ...tools.map(tool => remote[tool]['x86_64-linux'].url)]);
+  installed(f, f.run({ INPUT_REPOSITORY: 'Other/Tools', INPUT_VERSION: 'other', NIXCACHE_TOOL_VERSION: 'other' }));
+  assert.deepEqual(f.requests(), [f.manifest.nixcache['x86_64-linux'].url]);
   f.noNix();
 });
 
-test('环境中的专用工具版本仍可显式选择发行清单', t => {
+test('同一任务再次安装时校验 PATH 中的工具，内容匹配只下载一次', t => {
   const f = fixture(t);
-  const url = 'https://raw.githubusercontent.com/ZihanType/nixcache-oci/v1.0.0/nix/binaries.json';
-  f.network.responses[url] = { body: Buffer.from(JSON.stringify(f.manifest)).toString('base64') };
-  installed(f, f.run({ NIXCACHE_TOOL_VERSION: 'v1.0.0' }));
-  assert.equal(f.requests()[0], url);
-  f.noNix();
-});
-
-test('已有工具时跳过安装，也不要求 Nix', t => {
-  const f = fixture(t);
-  rmSync(join(f.bin, 'nix'));
-  for (const tool of tools) writeFileSync(join(f.bin, tool), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
-  const result = f.run();
+  const bin = installed(f, f.run());
+  writeFileSync(f.env.GITHUB_OUTPUT, '');
+  writeFileSync(f.env.GITHUB_PATH, '');
+  const result = f.run({ PATH: bin + ':' + f.bin, FORCE: 'true', INPUT_FORCE: 'true' });
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(f.output(), `installed=false\nbin-path=${f.bin}\n`);
-  assert.throws(() => f.requests(), { code: 'ENOENT' });
+  assert.equal(f.output(), `installed=false\nbin-path=${bin}\n`);
+  assert.equal(f.path(), '');
+  assert.deepEqual(f.requests(), [f.manifest.nixcache['x86_64-linux'].url]);
+  f.noNix();
 });
 
-test('force 安装完整的新工具目录', t => {
+test('PATH 中的同名工具校验不符时下载新文件，原文件不执行也不覆盖', t => {
   const f = fixture(t);
-  for (const tool of tools) writeFileSync(join(f.bin, tool), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
-  const binPath = installed(f, f.run({ FORCE: 'true' }));
-  assert.notEqual(binPath, f.bin);
-  assert.equal(f.requests().length, tools.length);
-  f.noNix();
+  const old = join(f.bin, 'nixcache');
+  const code = '#!/usr/bin/env bash\necho ran > "$GITHUB_WORKSPACE/ran"\n';
+  writeFileSync(old, code, { mode: 0o755 });
+  const bin = installed(f, f.run());
+  assert.notEqual(bin, f.bin);
+  const target = f.manifest.nixcache['x86_64-linux'];
+  assert.deepEqual(f.requests(), [target.url]);
+  assert.equal(checksum(readFileSync(join(bin, 'nixcache'))), target.hash);
+  assert.equal(readFileSync(old, 'utf8'), code);
+  assert.throws(() => readFileSync(join(f.env.GITHUB_WORKSPACE, 'ran')), { code: 'ENOENT' });
 });
 
 for (const failure of ['checksum', 'http']) {
@@ -218,7 +209,7 @@ for (const failure of ['checksum', 'http']) {
     const url = f.manifest['nixcache']['x86_64-linux'].url;
     f.network.responses[url] = failure === 'checksum' ? { body: Buffer.from('tampered').toString('base64') } : { status: 404 };
     for (const tool of tools) writeFileSync(join(f.bin, tool), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
-    const result = f.run({ INPUT_FORCE: 'true' });
+    const result = f.run();
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, failure === 'checksum' ? /SHA-256/ : /404/);
     assert.equal(f.output(), '');
@@ -243,6 +234,8 @@ for (const invalid of ['missing', 'http', 'hash']) {
   test(`发行清单 ${invalid} 无效时不下载或构建`, t => {
     const f = fixture(t);
     const target = f.manifest['nixcache']['x86_64-linux'];
+    const bytes = Buffer.from(f.network.responses[target.url].body, 'base64');
+    writeFileSync(join(f.bin, 'nixcache'), bytes, { mode: 0o755 });
     if (invalid === 'missing') delete f.manifest['nixcache'];
     if (invalid === 'http') target.url = target.url.replace('https:', 'http:');
     if (invalid === 'hash') target.hash = 'invalid';

@@ -34,7 +34,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '26'
-      - name: 验证版本解析、内容校验及失败清理
+      - name: 验证清单读取、工具复用及失败清理
         run: bash test/test-installer-resolution.sh
       - name: 禁止安装流程调用 Nix
         run: |
@@ -54,8 +54,6 @@ jobs:
       - name: 下载并校验真实发行工具
         id: tools
         uses: ./actions/install
-        with:
-          force: 'true'
       - name: 验证 Apple Silicon 架构及签名
         if: runner.os == 'macOS'
         env:
@@ -73,6 +71,17 @@ jobs:
           version=$(nixcache --version)
           [[ "$version" == "nixcache "* && "$version" != *"test-ghcr"* ]]
           nixcache --help >/dev/null
+      - name: 再次安装同一发行工具
+        id: reuse
+        uses: ./actions/install
+      - name: 确认复用已校验的工具
+        env:
+          INSTALLED: ${{ steps.reuse.outputs.installed }}
+          BIN_PATH: ${{ steps.reuse.outputs.bin-path }}
+          FIRST_BIN_PATH: ${{ steps.tools.outputs.bin-path }}
+        run: |
+          test "$INSTALLED" = false
+          test "$BIN_PATH" = "$FIRST_BIN_PATH"
       - name: 用 macOS 系统信任链匿名读取独立的 GHCR 测试路径
         if: runner.os == 'macOS'
         timeout-minutes: 3

@@ -1,20 +1,8 @@
 name: 'NixCache OCI Installer'
-description: '直接下载并校验 nixcache 发行二进制，无需 Nix'
-inputs:
-  repository:
-    description: '工具源码与发行产物所属仓库'
-    default: ${{ github.action_repository }}
-  force:
-    description: '即使 PATH 中已有 nixcache 也重新安装'
-    required: false
-    default: 'false'
-  version:
-    description: '工具提交或版本标签；默认使用当前 Action 自带的发行清单'
-    required: false
-    default: ''
+description: '校验并复用当前发行版的 nixcache，缺失或不匹配时下载，无需 Nix'
 outputs:
   installed:
-    description: '已安装新工具时返回 true，复用已有工具时返回 false'
+    description: '下载新工具时为 true，校验后复用时为 false'
     value: ${{ steps.install-tools.outputs.installed }}
   bin-path:
     description: 'nixcache 可执行文件所在的目录'
@@ -22,13 +10,7 @@ outputs:
 runs:
   using: 'composite'
   steps:
-    - name: Install nixcache
+    - name: 校验并安装 nixcache
       id: install-tools
       shell: bash
-      env:
-        INPUT_REPOSITORY: ${{ inputs.repository }}
-        INPUT_FORCE: ${{ inputs.force }}
-        INPUT_VERSION: ${{ inputs.version }}
-      run: |
-        chmod +x "${{ github.action_path }}/install.sh"
-        "${{ github.action_path }}/install.sh"
+      run: bash "$GITHUB_ACTION_PATH/install.sh"
