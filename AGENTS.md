@@ -7,7 +7,7 @@
 - **目录结构与模块系统**: 
     - **禁止使用 `mod.rs`**: 严格遵循 Rust Edition 2018 推荐的目录结构（即项目应使用 `name.rs` 配合 `name/` 文件夹的形式，而非 `name/mod.rs`）。
 - **版本与特性**:
-    - 本项目采用 **Rust Edition 2024**。工作流和 Nix 源码构建使用双方都能提供的最新稳定版 Rust，精确到补丁版本。升级时运行 `bash test/test-nix-lock.sh`。
+    - 本项目采用 **Rust Edition 2024**。CI、Worker 和发行工作流统一使用 Rust `stable` 工具链。
     - 在编写代码时，请充分利用新特性并严格遵循 Edition 的相关要求。
 
 ## 代码质量要求
@@ -39,18 +39,15 @@
 - 成员使用 `依赖名 = { workspace = true }` 继承依赖，按需补充 `features` 和 `optional`。同一规则适用于开发、构建和平台专用依赖。
 - 更新时同步维护 `Cargo.lock`，运行 `python3 test/test-workspace-deps.py`。分别编译原生 `nixcache` 和 Wasm Worker，单独运行 `cargo test --locked -p nixcache-ghcr`，避免工作区合并功能后掩盖单个成员缺少的功能。
 
-## Nix 依赖管理
+## 发行与文档
 
-- 在 `flake.nix` 中声明依赖，由 Nix 生成并维护 `flake.lock`。根项目和 `examples/flake` 各自锁定 `github:NixOS/nixpkgs?ref=nixos-unstable`。
-- 传统入口支持调用方传入 `pkgs`，默认通过 `nix/nixpkgs.nix` 读取根锁文件。保留未启用 Flakes 时的 `nix-build` 用法。
-- 按 [README 的更新步骤](README.md#更新-nix-依赖)手动更新和审阅两份锁文件，一起提交相关变动。临时调试可以使用 `--override-input nixpkgs path:/本地目录`。
-- 修改 Nix 入口或锁文件时，按 [Nix 构建和测试指南](docs/nix-testing.md) 检查 Flake、传统入口和示例。
+本仓库供个人使用，无需为旧版本保留兼容入口。README 只介绍当前用法，版本变更写入[发行说明](docs/releases.md#变更记录)。
 
 ## 验证方式
 
 本机可执行 Rust 的格式化、Clippy、测试和构建。Nix 和其他平台的验证在 GitHub Actions 执行。
 
-允许推送临时分支和临时提交，在临时分支运行 CI。验证成功后，先把全部临时提交合并为一份完整改动，再按独立目的拆分为可单独审查、验证和回退的原子提交。每项功能与对应的测试和文档一同提交。确认最终文件树与通过验证的版本一致后，将全部正式提交推送到 main 并清理临时分支。相关测试方法见 [项目测试指南](docs/nix-testing.md)。
+允许推送临时分支和临时提交，在临时分支运行 CI。验证成功后，先把全部临时提交合并为一份完整改动，再按独立目的拆分为可单独审查、验证和回退的原子提交。每项功能与对应的测试和文档一同提交。确认最终文件树与通过验证的版本一致后，将全部正式提交推送到 main 并清理临时分支。相关测试方法见 [README](README.md#本地验证)。
 
 ## 代码编辑最佳实践
 

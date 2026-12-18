@@ -4,27 +4,23 @@
 
 ## 构建和安装
 
-原生工具只有一个可执行文件。选择适合本机的构建方式即可。
+GitHub 工作流可用 [`actions/install`](actions/install/action.yml) 安装预编译的 `nixcache`。本地从源码安装时，在本仓库根目录使用 Rust `stable` 和 Cargo。
 
-| 环境 | 构建命令 | 查看帮助 |
-| --- | --- | --- |
-| 已启用 Flakes | `nix build .#nixcache` | `./result/bin/nixcache --help` |
-| 传统 Nix | `nix-build -A nixcache` | `./result/bin/nixcache --help` |
-| Rust 1.100.0 | `cargo build --locked --release -p nixcache` | `cargo run --locked --release -p nixcache -- --help` |
-
-两种 Nix 入口均读取根 `flake.lock`。`nixcache-bin` 使用发行清单中的预编译工具。若开发分支尚无对应清单，则从源码构建。Apple Silicon 预编译工具在 Linux 上交叉编译，通过静态检查后发布，支持按发行标签[手动真机验证](docs/releases.md#手动验证-macos-发行标签)。
+```fish
+cargo install --locked --path crates/nixcache
+and nixcache --help
+```
 
 ## 从一次构建开始
 
-先配置 GitHub 凭据及一对 Nix 签名密钥，详见[操作手册](docs/operations.md)。下面以 fish 和已完成的 Nix 源码构建为例。请替换仓库名和密钥路径，选用有权写入的空缓存。`capture` 会上传真实数据。
+先配置 GitHub 凭据及一对 Nix 签名密钥，详见[操作手册](docs/operations.md)。在你要缓存的项目目录中运行以下 fish 命令，将 `.#my-package` 换成该项目的构建目标。请替换仓库名和密钥路径，选用有权写入的空缓存。`capture` 会上传真实数据。
 
 ```fish
-set -gx PATH $PWD/result/bin $PATH
 set -gx NIXCACHE_REPO owner/repo
 set -gx NIXCACHE_PUBLIC_KEY (string trim < /path/to/cache.pub)
 set -gx NIXCACHE_REQUIRE_PRIVATE true
 
-nix build --no-link --json .#nixcache > build.json
+nix build --no-link --json .#my-package > build.json
 and nixcache capture --build-json build.json --signing-key-file /path/to/cache.sec --output-receipt receipt.json
 and nixcache promote --receipt receipt.json
 ```
@@ -60,19 +56,8 @@ cargo test --locked --workspace
 env RUSTFLAGS="--cfg nixcache_loom" cargo test --locked -p nixcache-ghcr --features loom --test token_loom
 node --test test/*.test.mjs
 bash test/test-e2e.sh
-bash test/test-nix-lock.sh
 ```
 
-Loom 并发测试使用项目专用的 `nixcache_loom`，避免影响 Tokio 的网络模块。端到端测试使用真实 Nix、Node.js 和仅连接回环地址的测试工具，模拟 GHCR 与 Packages API。它会生成临时密钥，覆盖多平台发布、共享归档、续期、回收、签名下载和整包删除。无需 Docker。生产工具拒绝测试端口。其他测试见 [Nix 测试指南](docs/nix-testing.md)。
-
-## 更新 Nix 依赖
-
-根项目和独立 Flake 示例分别锁定 `github:NixOS/nixpkgs?ref=nixos-unstable`。传统示例使用根锁。更新时审阅两份锁文件，并核对 CI 与 Nix 的 Rust 版本。
-
-```fish
-nix flake update nixpkgs
-nix flake update --flake ./examples/flake nixpkgs
-bash test/test-nix-lock.sh
-```
+Loom 并发测试使用项目专用的 `nixcache_loom`，避免影响 Tokio 的网络模块。代理递归查询和端到端测试需要真实的 Nix。端到端测试用 Node.js 和仅连接回环地址的测试工具模拟 GHCR 与 Packages API，生成临时密钥，覆盖多平台发布、共享归档、续期、回收、签名下载和整包删除。无需 Docker。生产工具拒绝测试端口。
 
 术语见 [GLOSSARY.md](GLOSSARY.md)。[全局索引](docs/adr/0011-publish-one-cache-across-platforms.md)和[捕获构建结果](docs/adr/0012-capture-explicit-build-results.md)记录了数据格式和入口的取舍。维护建议见[后续重构计划](docs/refactoring.md)。

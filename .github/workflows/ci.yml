@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@1.100.0
+        uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
 
@@ -52,12 +52,11 @@ jobs:
       - name: Clippy Linter Check
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - uses: cachix/install-nix-action@v32
       - name: 运行 ShellCheck
-        run: |
-          checker=$(nix-build nix/nixpkgs.nix -A shellcheck --no-out-link)
-          "$checker/bin/shellcheck" test/*.sh actions/*.sh actions/*/*.sh scripts/*.sh
+        run: shellcheck test/*.sh actions/*.sh actions/*/*.sh scripts/*.sh
 
+      - name: 为代理递归查询测试安装 Nix
+        uses: cachix/install-nix-action@v32
       - uses: actions/setup-node@v7
         with:
           node-version: '26'
@@ -77,7 +76,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@1.100.0
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Cargo Cache
         uses: actions/cache@v6
@@ -104,7 +103,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@1.100.0
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Run Loom Tests
         # 只有令牌同步代码使用 Loom，避免 Tokio 在全局 cfg(loom) 下关闭网络模块。
@@ -121,7 +120,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust Toolchain (with wasm32 target)
-        uses: dtolnay/rust-toolchain@1.100.0
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
           components: clippy
@@ -174,7 +173,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@1.100.0
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
 
@@ -220,28 +219,6 @@ jobs:
   # =========================================================================
   # 阶段 2: 全套集成与端到端测试 (完全自闭环)
   # =========================================================================
-  nix-package:
-    name: 2. Nix Package Build
-    runs-on: ubuntu-latest
-    needs: static-and-lint
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@v23
-        with:
-          extra-conf: |
-            experimental-features = nix-command flakes
-            trusted-users = root runner
-
-      - name: 检查 Flake 和传统 Nix 入口
-        run: bash test/test-nix-lock.sh
-
-      - name: 构建并运行 Nix 源码包
-        run: |
-          package=$(nix-build --option experimental-features '' default.nix -A nixcache --no-out-link)
-          "$package/bin/nixcache" --version
-
   global-cache-e2e:
     runs-on: ubuntu-latest
     needs: [build-ci-binaries]
@@ -271,7 +248,6 @@ jobs:
       - worker-package
       - loom-concurrency
       - build-ci-binaries
-      - nix-package
       - global-cache-e2e
     if: always()
     steps:

@@ -17,6 +17,6 @@
 
 ## 安装入口
 
-原生工具合并为 `nixcache`。Flake 和传统 `default.nix` 保持 [ADR-0009](0009-share-nixpkgs-lock.md) 的同锁构建，均以 `nixcache` 和 `nixcache-bin` 取代原先的四个包名。代理的部署范围见 [ADR-0014](0014-remove-nixos-module.md)。
+原生工具合并为 `nixcache`。代理的部署范围见 [ADR-0014](0014-remove-nixos-module.md)，工具的安装方式见 [ADR-0015](0015-distribute-tools-without-nix-packaging.md)。
 
 本机 x86_64-linux 在 Rust 1.100.0 下用 Cargo release 构建，原先两个程序分别为 9,311,024 和 7,966,384 字节，合并后的程序为 9,908,400 字节。原先两个程序都需要安装的场景，总体积减少约 43%。单独使用代理时需要安装完整程序。这里比较的是本机构建文件，正式发布的 musl 和 Darwin 产物需分别测量。

@@ -4,6 +4,10 @@
 
 ## 变更记录
 
+### 未发布
+
+- 移除 Nix 打包、示例和手动查询本仓库构建结果的 `outputs` 选项。其他项目仍可使用 `nixcache list --flake-path` 配合 `--attributes` 查询构建结果。
+
 ### v4.0.0
 
 - 各平台共用一个生产索引。新格式不读取旧版缓存，也不会自动删除旧数据，详见[操作手册](operations.md#从旧版切换)。
@@ -26,7 +30,7 @@
 ## 验证与发布顺序
 
 1. 在维护分支完成格式化、Clippy、依赖更新和功能修复；功能修复与回归测试一同提交。
-2. Rust 检查可以在本机执行。CI 验证原生工具、Wasm、Loom、Nix 打包、安装器和 OCI 集成。
+2. Rust 检查可以在本机执行。CI 验证原生工具、Wasm、Loom、安装器和 OCI 集成，并用真实 Nix 检查缓存的读写与签名。
 3. 推送 main 后，[发行工作流](../.github/workflows/release-and-cache.yml) 再次通过质量门禁，在 Linux 上生成全部产物。Linux x86_64 工具和 Worker 核心复用质量门禁的产物。Apple Silicon 工具必须通过静态检查，构建失败或产物缺失时停止发布。
 4. 发布不可覆盖的 `bin-<源码提交>` 预发行产物。Linux x86_64 和 ARM64 分别读取候选清单，在禁用 Nix 的环境中下载、校验并运行工具。两者都成功后，机器人才提交同一份清单。发行验证只使用独立的 GHCR 测试包。
 5. 确认清单所属源码及发行运行成功后，在清单提交上创建稳定标签和 GitHub Release。发行说明中单独注明 macOS 真机验证状态。
@@ -59,13 +63,13 @@ gh workflow run test-installer.yml --ref main -f release-tag=v4.0.0
 
 ## 依赖更新
 
-工作区依赖由根 `Cargo.toml` 统一关闭默认功能并声明版本，各成员显式启用所需功能。运行 `python3 test/test-workspace-deps.py` 检查清单。更新工具链时同步调整 `default.nix` 和所有工作流的 Rust 版本，运行 `bash test/test-nix-lock.sh` 核对两边的补丁版本。三个发行目标通过[同一安装脚本](../scripts/install-zigbuild.sh)固定 Zig 和 `cargo-zigbuild` 的版本。后者优先使用 Python 包 `ziglang` 提供的编译器，升级时在脚本中一起核对两者。
+工作区依赖由根 `Cargo.toml` 统一关闭默认功能并声明版本，各成员显式启用所需功能。运行 `python3 test/test-workspace-deps.py` 检查清单。原生工具和 Worker 的构建与测试统一使用 Rust `stable`。三个发行目标通过[同一安装脚本](../scripts/install-zigbuild.sh)固定 Zig 和 `cargo-zigbuild` 的版本。后者优先使用 Python 包 `ziglang` 提供的编译器，升级时在脚本中一起核对两者。
 
-Dependabot 检查 Cargo 和 GitHub Actions 更新。维护者按[更新 Nix 依赖](../README.md#更新-nix-依赖)手动更新并审阅根项目和独立示例的 `flake.lock`。Wasm 测试运行器版本从 Cargo.lock 读取，避免绑定生成器和测试 CLI 版本不一致。Worker SDK 升级时同时核对 worker-build、Wrangler 及真实本地运行时验证。
+Dependabot 检查 Cargo 和 GitHub Actions 更新。Wasm 测试运行器版本从 Cargo.lock 读取，避免绑定生成器和测试 CLI 版本不一致。Worker SDK 升级时同时核对 worker-build、Wrangler 及真实本地运行时验证。
 
 ## Release 构建
 
-根清单启用完整 LTO、单个编译单元和 `panic = "abort"`，以更长的链接时间换取较小的产物。原生工具发生 panic 时进程直接退出。Cargo 通过 `strip = "symbols"` 剥离原生工具的符号。nixpkgs 会关闭 Cargo 的符号剥离，因此 `default.nix` 在打包阶段通过 `stripAllList` 对原生工具执行同样的操作。
+根清单启用完整 LTO、单个编译单元和 `panic = "abort"`，以更长的链接时间换取较小的产物。原生工具发生 panic 时进程直接退出。Cargo 通过 `strip = "symbols"` 剥离原生工具的符号。
 
 Worker 在交给 `wasm-bindgen` 前需要保留 `target_features` 段，因此只对 `nixcache-worker` 设置 `strip = "none"`。比较 Worker 体积时使用 `worker-build --release` 生成的 Wasm 文件和最终压缩包。
 

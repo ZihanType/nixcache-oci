@@ -13,7 +13,6 @@ on:
           - 'filter'       # 按名称/路径/模式自定义筛选
           - 'top_size'     # 体积最大产物排行 (Top Heavy Packages)
           - 'recent'       # 最近 24 小时新构建产物
-          - 'outputs'      # 当前 nixcache-oci Flake 输出闭包匹配
       patterns:
         description: 'Pattern match (e.g. *linux*, *nixcache*, *hello*)'
         required: false
@@ -62,13 +61,6 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v7
 
-      - name: Install Nix
-        if: inputs.view_mode == 'outputs'
-        uses: DeterminateSystems/nix-installer-action@v23
-        with:
-          extra-conf: |
-            experimental-features = nix-command flakes
-
       - name: Install NixCache Tools
         uses: ./actions/install
 
@@ -92,7 +84,6 @@ jobs:
             all) args+=(--all) ;;
             top_size) args+=(--all --sort-by size --sort-order desc) ;;
             recent) args+=(--newer-than 24h --sort-by date --sort-order desc) ;;
-            outputs) args+=(--flake-path . --attributes nixcache) ;;
             filter) args+=(--patterns "${PATTERNS:?filter requires patterns}") ;;
             *) exit 1 ;;
           esac

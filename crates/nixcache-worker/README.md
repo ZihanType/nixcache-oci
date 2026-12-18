@@ -4,7 +4,7 @@
 
 ## 在本地构建
 
-在此目录中使用与 CI 一致的 Rust 1.100.0、`wasm32-unknown-unknown` 目标和 `worker-build 0.9.0`。构建结果的入口为 `build/worker/shim.mjs`。Cargo 为这个 crate 保留符号，供 wasm-bindgen 读取功能元数据。
+在此目录中使用与 CI 一致的 Rust `stable`、`wasm32-unknown-unknown` 目标和 `worker-build 0.9.0`。构建结果的入口为 `build/worker/shim.mjs`。Cargo 为这个 crate 保留符号，供 wasm-bindgen 读取功能元数据。
 
 ```fish
 worker-build --release
