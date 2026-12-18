@@ -69,7 +69,7 @@ runs:
       shell: bash
       run: |
         if ! command -v nix &> /dev/null; then
-          echo "::error::Nix is not installed. Please use DeterminateSystems/nix-installer-action before calling this action."
+          echo "::error::未找到 Nix。请先使用 cachix/install-nix-action 安装 Nix，再捕获构建产物。"
           exit 1
         fi
 

@@ -224,7 +224,7 @@ jobs:
     needs: [build-ci-binaries]
     steps:
       - uses: actions/checkout@v7
-      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: cachix/install-nix-action@v32
       - uses: actions/download-artifact@v8
         with:
           name: ghcr-e2e-tools
