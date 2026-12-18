@@ -21,13 +21,16 @@ jobs:
           targets: aarch64-unknown-linux-musl
       - name: 安装 Zig 和 cargo-zigbuild
         run: bash scripts/install-zigbuild.sh
+      - name: 读取 Rust 编译缓存前缀
+        id: cargo-key
+        run: bash scripts/rust-cache-key.sh release-arm
       - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: release-arm-${{ runner.os }}-${{ hashFiles('scripts/install-zigbuild.sh', 'Cargo.lock') }}
+          key: ${{ steps.cargo-key.outputs.prefix }}${{ hashFiles('scripts/install-zigbuild.sh', 'Cargo.lock') }}
       - name: 构建 Linux ARM 工具
         run: |
           cargo zigbuild --locked --release --target aarch64-unknown-linux-musl --bin nixcache
@@ -53,13 +56,16 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '26'
+      - name: 读取 Rust 编译缓存前缀
+        id: cargo-key
+        run: bash scripts/rust-cache-key.sh release-darwin
       - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: release-darwin-${{ runner.os }}-${{ hashFiles('scripts/darwin/**/*.tbd', 'scripts/install-zigbuild.sh', '.github/workflows/release-and-cache.yml', 'Cargo.lock') }}
+          key: ${{ steps.cargo-key.outputs.prefix }}${{ hashFiles('scripts/darwin/**/*.tbd', 'scripts/install-zigbuild.sh', '.github/workflows/release-and-cache.yml', 'Cargo.lock') }}
       - name: 交叉编译并检查 Apple Silicon 发行工具
         env:
           CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: -Lframework=${{ github.workspace }}/scripts/darwin

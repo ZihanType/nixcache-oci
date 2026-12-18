@@ -31,6 +31,9 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      - name: 读取 Rust 编译缓存前缀
+        id: cargo-key
+        run: bash scripts/rust-cache-key.sh cargo-lint
       - name: Cargo Cache
         uses: actions/cache@v6
         with:
@@ -40,8 +43,8 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-lint-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-lint-
+          key: ${{ steps.cargo-key.outputs.prefix }}${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ steps.cargo-key.outputs.prefix }}
 
       - name: 检查成员依赖统一由工作区声明
         run: python3 test/test-workspace-deps.py
@@ -78,6 +81,9 @@ jobs:
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: 读取 Rust 编译缓存前缀
+        id: cargo-key
+        run: bash scripts/rust-cache-key.sh cargo-unit
       - name: Cargo Cache
         uses: actions/cache@v6
         with:
@@ -87,8 +93,8 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-unit-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-unit-
+          key: ${{ steps.cargo-key.outputs.prefix }}${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ steps.cargo-key.outputs.prefix }}
 
       - name: 独立验证 GHCR 测试所需的功能
         run: cargo test --locked -p nixcache-ghcr
@@ -125,6 +131,9 @@ jobs:
           targets: wasm32-unknown-unknown
           components: clippy
 
+      - name: 读取 Rust 编译缓存前缀
+        id: cargo-key
+        run: bash scripts/rust-cache-key.sh cargo-wasm
       - name: Cargo Cache
         uses: actions/cache@v6
         with:
@@ -134,8 +143,8 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-wasm-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-wasm-
+          key: ${{ steps.cargo-key.outputs.prefix }}${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ steps.cargo-key.outputs.prefix }}
 
       - name: Install Node.js (for wasm-bindgen-test-runner)
         uses: actions/setup-node@v7

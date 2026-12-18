@@ -71,6 +71,8 @@ Dependabot 检查 Cargo 和 GitHub Actions 更新。Wasm 测试运行器版本�
 
 ## Release 构建
 
+包含 `target` 的 Cargo 缓存按运行平台、构建任务和实际的 `rustc --version` 分开。依赖锁文件变化时，允许回退的任务只查找同一编译器版本下的缓存。
+
 根清单启用完整 LTO、单个编译单元和 `panic = "abort"`，以更长的链接时间换取较小的产物。原生工具发生 panic 时进程直接退出。Cargo 通过 `strip = "symbols"` 剥离原生工具的符号。
 
 Worker 在交给 `wasm-bindgen` 前需要保留 `target_features` 段，因此只对 `nixcache-worker` 设置 `strip = "none"`。比较 Worker 体积时使用 `worker-build --release` 生成的 Wasm 文件和最终压缩包。

@@ -17,6 +17,9 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '26'
+      - name: 读取 Rust 编译缓存前缀
+        id: cargo-key
+        run: bash scripts/rust-cache-key.sh worker-core-0.9.0
       - uses: actions/cache@v6
         with:
           path: |
@@ -24,8 +27,8 @@ jobs:
             ~/.cargo/git
             ~/.cargo/bin/worker-build
             target
-          key: worker-core-${{ runner.os }}-0.9.0-${{ hashFiles('Cargo.lock') }}
-          restore-keys: worker-core-${{ runner.os }}-0.9.0-
+          key: ${{ steps.cargo-key.outputs.prefix }}${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ steps.cargo-key.outputs.prefix }}
       - name: 安装匹配 SDK 的构建工具
         run: |
           if ! command -v worker-build >/dev/null || [[ "$(worker-build --version)" != '0.9.0' ]]; then
