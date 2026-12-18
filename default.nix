@@ -55,11 +55,4 @@ in
     program = "${package}/bin/nixcache";
     meta.description = "管理 GHCR 上的 Nix 二进制缓存";
   }) packages;
-
-  nixosModules = {
-    default = import ./nix/module.nix;
-  };
-
-  tests = import ./nix/tests { inherit pkgs; };
-  checks = import ./nix/tests { inherit pkgs; };
 }

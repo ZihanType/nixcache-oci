@@ -220,10 +220,10 @@ jobs:
   # =========================================================================
   # 阶段 2: 全套集成与端到端测试 (完全自闭环)
   # =========================================================================
-  nix-static-checks:
-    name: 2. Nix Module Static Checks
+  nix-package:
+    name: 2. Nix Package Build
     runs-on: ubuntu-latest
-    needs: [build-ci-binaries]
+    needs: static-and-lint
     steps:
       - uses: actions/checkout@v7
 
@@ -237,28 +237,10 @@ jobs:
       - name: 检查 Flake 和传统 Nix 入口
         run: bash test/test-nix-lock.sh
 
-      - name: Run NixOS Module evalConfig Static Check
-        run: nix-build --option experimental-features '' default.nix -A tests.static --no-out-link
-
-  nixos-vm-tests:
-    name: 2. NixOS VM Driver & Service Tests
-    runs-on: ubuntu-latest
-    needs: [nix-static-checks]
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@v23
-        with:
-          extra-conf: |
-            experimental-features = nix-command flakes
-            trusted-users = root runner
-
-      - name: 准备 KVM
-        run: if test -e /dev/kvm; then sudo chmod a+rw /dev/kvm; fi
-
-      - name: Run NixOS VM Test
-        run: nix-build default.nix -A tests.vmtest --no-out-link
+      - name: 构建并运行 Nix 源码包
+        run: |
+          package=$(nix-build --option experimental-features '' default.nix -A nixcache --no-out-link)
+          "$package/bin/nixcache" --version
 
   global-cache-e2e:
     runs-on: ubuntu-latest
@@ -289,8 +271,7 @@ jobs:
       - worker-package
       - loom-concurrency
       - build-ci-binaries
-      - nix-static-checks
-      - nixos-vm-tests
+      - nix-package
       - global-cache-e2e
     if: always()
     steps:

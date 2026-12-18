@@ -18,7 +18,7 @@ v4.0.0 提供三个平台的 `nixcache` 和一个通用 Worker 核心。切换�
 ## 验证与发布顺序
 
 1. 在维护分支完成格式化、Clippy、依赖更新和功能修复；功能修复与回归测试一同提交。
-2. Rust 检查可以本机执行；CI 验证 native、Wasm、Loom、Nix、VM、安装器和 OCI 集成。
+2. Rust 检查可以在本机执行。CI 验证原生工具、Wasm、Loom、Nix 打包、安装器和 OCI 集成。
 3. 推送 main 后，[发行工作流](../.github/workflows/release-and-cache.yml) 再次通过质量门禁，在 Linux 上生成全部产物。Linux x86_64 工具和 Worker 核心复用质量门禁的产物。Apple Silicon 工具必须通过静态检查，构建失败或产物缺失时停止发布。
 4. 发布不可覆盖的 `bin-<源码提交>` 预发行产物。Linux x86_64 和 ARM64 分别读取候选清单，在禁用 Nix 的环境中下载、校验并运行工具。两者都成功后，机器人才提交同一份清单。发行验证只使用独立的 GHCR 测试包。
 5. 确认清单所属源码及发行运行成功后，在清单提交上创建稳定标签和 GitHub Release。发行说明中单独注明 macOS 真机验证状态。

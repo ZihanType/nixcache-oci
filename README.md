@@ -1,6 +1,6 @@
 # nixcache-oci
 
-将签名的 Nix 二进制缓存保存在 GitHub Container Registry。用 `nixcache` 捕获已有构建结果、发布索引、启动本地代理和维护缓存。Cloudflare Worker 提供另一种读取入口。
+将签名的 Nix 二进制缓存保存在 GitHub Container Registry。用 `nixcache` 捕获已有构建结果、发布索引和维护缓存。生产环境通过 [Cloudflare Worker](crates/nixcache-worker/README.md) 读取缓存，本地调试和发布验收可使用 `nixcache proxy`。
 
 > **v4.0.0 是不兼容升级。** 新格式不读取旧版缓存，也不会自动删除旧数据。准备升级时先阅读[切换步骤](docs/operations.md#从旧版切换)。仍在使用 v3.3.1 的用户请查看[对应版本文档](https://github.com/ZihanType/nixcache-oci/tree/v3.3.1)。
 
@@ -14,7 +14,7 @@
 | 传统 Nix | `nix-build -A nixcache` | `./result/bin/nixcache --help` |
 | Rust 1.100.0 | `cargo build --locked --release -p nixcache` | `cargo run --locked --release -p nixcache -- --help` |
 
-两种 Nix 入口均读取根 `flake.lock`。NixOS 模块保留 `services.nixcache-proxy` 配置名，启动命令改为 `nixcache proxy`。`nixcache-bin` 使用发行清单中的预编译工具。若开发分支尚无对应清单，则从源码构建。Apple Silicon 预编译工具在 Linux 上交叉编译，通过静态检查后发布，支持按发行标签[手动真机验证](docs/releases.md#手动验证-macos-发行标签)。旧包名和旧命令不再提供。
+两种 Nix 入口均读取根 `flake.lock`。`nixcache-bin` 使用发行清单中的预编译工具。若开发分支尚无对应清单，则从源码构建。Apple Silicon 预编译工具在 Linux 上交叉编译，通过静态检查后发布，支持按发行标签[手动真机验证](docs/releases.md#手动验证-macos-发行标签)。旧包名和旧命令不再提供。
 
 ## 从一次构建开始
 

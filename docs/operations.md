@@ -4,7 +4,7 @@
 
 ## 配置目标和签名
 
-- `--repo owner/repo` 或 `NIXCACHE_REPO` 接受 GitHub 仓库名。工具统一追加 `/nix-cache`，例如 `owner/nix-cache` 对应 `ghcr.io/owner/nix-cache/nix-cache`。三段式路径会报错。NixOS 用户启用服务时也要设置 `services.nixcache-proxy.repo`。
+- `--repo owner/repo` 或 `NIXCACHE_REPO` 接受 GitHub 仓库名。工具统一追加 `/nix-cache`，例如 `owner/nix-cache` 对应 `ghcr.io/owner/nix-cache/nix-cache`。三段式路径会报错。
 - GitHub 令牌可通过 `GITHUB_TOKEN`、`GH_TOKEN` 或已登录的 `gh` 提供。用户名可通过 `REGISTRY_USERNAME` 指定。读取私有包需要读取权限，上传需要写入权限，删除还需要允许管理包的凭据。
 - 捕获时提供 `--signing-key-file` 或 `NIXCACHE_SIGNING_KEY_FILE`。将可信 Nix 公钥独立存放在 `NIXCACHE_PUBLIC_KEY` 中，发布和验收均使用这份配置。读取端也需要配置可信公钥。不要从待验收回执中取出公钥并直接信任。
 - 私有缓存设置 `NIXCACHE_REQUIRE_PRIVATE=true`。平台并行前先串行执行一次 `nixcache capture --prepare-private`。单任务也可以直接调用 `capture`。只读代理、盘点、权限探测和 GC 不负责初始化。
