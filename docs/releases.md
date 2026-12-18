@@ -1,6 +1,14 @@
 # 工具发行与消费
 
-v4.0.0 提供三个平台的 `nixcache` 和一个通用 Worker 核心。切换缓存格式前请阅读[操作手册](operations.md#从旧版切换)。稳定标签指向包含已验证产物清单的提交，`nix/binaries.json` 的 `version` 记录编译这些产物的源码提交。
+发行产物包括三个平台的 `nixcache` 和一个通用 Worker 核心。稳定标签指向包含已验证产物清单的提交，`nix/binaries.json` 的 `version` 记录编译这些产物的源码提交。
+
+## 变更记录
+
+### v4.0.0
+
+- 各平台共用一个生产索引。新格式不读取旧版缓存，也不会自动删除旧数据，详见[操作手册](operations.md#从旧版切换)。
+- 将 `nixcache-builder` 和 `nixcache-proxy` 合并为 `nixcache`。Nix 软件包统一为 `nixcache` 和 `nixcache-bin`。
+- 将 Action 集中到 `actions/<名称>/`，移除根 Action 和 `build`、`setup`、`list`、`purge` 四个入口。命令行保留 `nixcache list` 条件查询。
 
 ## 产物与安装
 

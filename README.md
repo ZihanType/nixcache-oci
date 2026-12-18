@@ -2,8 +2,6 @@
 
 将签名的 Nix 二进制缓存保存在 GitHub Container Registry。用 `nixcache` 捕获已有构建结果、发布索引和维护缓存。生产环境通过 [Cloudflare Worker](crates/nixcache-worker/README.md) 读取缓存，本地调试和发布验收可使用 `nixcache proxy`。
 
-> **v4.0.0 是不兼容升级。** 新格式不读取旧版缓存，也不会自动删除旧数据。准备升级时先阅读[切换步骤](docs/operations.md#从旧版切换)。仍在使用 v3.3.1 的用户请查看[对应版本文档](https://github.com/ZihanType/nixcache-oci/tree/v3.3.1)。
-
 ## 构建和安装
 
 原生工具只有一个可执行文件。选择适合本机的构建方式即可。
@@ -14,7 +12,7 @@
 | 传统 Nix | `nix-build -A nixcache` | `./result/bin/nixcache --help` |
 | Rust 1.100.0 | `cargo build --locked --release -p nixcache` | `cargo run --locked --release -p nixcache -- --help` |
 
-两种 Nix 入口均读取根 `flake.lock`。`nixcache-bin` 使用发行清单中的预编译工具。若开发分支尚无对应清单，则从源码构建。Apple Silicon 预编译工具在 Linux 上交叉编译，通过静态检查后发布，支持按发行标签[手动真机验证](docs/releases.md#手动验证-macos-发行标签)。旧包名和旧命令不再提供。
+两种 Nix 入口均读取根 `flake.lock`。`nixcache-bin` 使用发行清单中的预编译工具。若开发分支尚无对应清单，则从源码构建。Apple Silicon 预编译工具在 Linux 上交叉编译，通过静态检查后发布，支持按发行标签[手动真机验证](docs/releases.md#手动验证-macos-发行标签)。
 
 ## 从一次构建开始
 
@@ -50,7 +48,7 @@ and nixcache promote --receipt receipt.json
 | [report](actions/report/action.yml) | 汇总上传量或盘点 GHCR 占用 |
 | [worker](actions/worker/action.yml) | 下载并校验通用 Wasm 核心，供使用方打包部署 |
 
-工作流使用 `ZihanType/nixcache-oci/actions/<名称>@v4.0.0`，例如 `ZihanType/nixcache-oci/actions/install@v4.0.0`。移除根 Action、`build`、`setup`、`list` 和 `purge` 入口。条件查询仍可使用 `nixcache list`。详见[发布与验收](docs/operations.md#发布与验收)、[发行说明](docs/releases.md)和 [Worker 接入](crates/nixcache-worker/README.md)。
+工作流使用 `ZihanType/nixcache-oci/actions/<名称>@v4.0.0`，例如 `ZihanType/nixcache-oci/actions/install@v4.0.0`。详见[发布与验收](docs/operations.md#发布与验收)、[发行说明](docs/releases.md)和 [Worker 接入](crates/nixcache-worker/README.md)。
 
 ## 本地验证
 
