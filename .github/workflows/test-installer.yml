@@ -50,7 +50,10 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: ${{ inputs.manifest-artifact }}
-          path: nix
+          path: .
+      - name: 确认安装的是本次构建的候选产物
+        if: inputs.manifest-artifact != ''
+        run: jq -e --arg sha "$GITHUB_SHA" '.version == $sha' release-manifest.json
       - name: 下载并校验真实发行工具
         id: tools
         uses: ./actions/install

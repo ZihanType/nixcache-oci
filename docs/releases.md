@@ -1,11 +1,12 @@
 # 工具发行与消费
 
-发行产物包括三个平台的 `nixcache` 和一个通用 Worker 核心。稳定标签指向包含已验证产物清单的提交，`nix/binaries.json` 的 `version` 记录编译这些产物的源码提交。
+发行产物包括三个平台的 `nixcache` 和一个通用 Worker 核心。稳定标签指向包含已验证产物清单的提交，`release-manifest.json` 的 `version` 记录编译这些产物的源码提交。
 
 ## 变更记录
 
 ### 未发布
 
+- 工具和 Worker 共用仓库根目录的 [`release-manifest.json`](../release-manifest.json)。安装验收和清单提交都会核对候选清单的源码提交。
 - 移除 Nix 打包、示例和手动查询本仓库构建结果的 `outputs` 选项。其他项目仍可使用 `nixcache list --flake-path` 配合 `--attributes` 查询构建结果。
 - `actions/install` 只使用 Action 自带的发行清单，删除 `repository`、`version`、`force` 输入和环境变量覆盖。复用已有工具前先校验 SHA-256。
 

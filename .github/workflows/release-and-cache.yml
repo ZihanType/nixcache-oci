@@ -2,7 +2,7 @@ name: 发布经过验证的工具和 Worker 核心
 on:
   push:
     branches: [main]
-    paths-ignore: ['nix/binaries.json', '**.md', 'docs/**']
+    paths-ignore: ['release-manifest.json', '**.md', 'docs/**']
   workflow_dispatch:
 permissions:
   contents: read
@@ -136,7 +136,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: candidate-manifest
-          path: nix/binaries.json
+          path: release-manifest.json
           if-no-files-found: error
           retention-days: 7
           overwrite: true
@@ -170,11 +170,12 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: candidate-manifest
-          path: nix
+          path: .
       - name: 提交产物清单
         run: |
+          jq -e --arg sha "$GITHUB_SHA" '.version == $sha' release-manifest.json
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add nix/binaries.json
+          git add release-manifest.json
           git commit -m 'chore(release): 更新经过验证的工具产物清单 [skip ci]'
           git push origin HEAD:main

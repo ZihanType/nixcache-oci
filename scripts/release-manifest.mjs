@@ -1,4 +1,4 @@
-// 发布完成后写入内容散列；版本标签将指向包含这份清单的提交。
+// 从本次构建产物生成候选清单，安装验证通过后才提交到仓库根目录。
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -20,4 +20,4 @@ const manifest = {
   nixcache: Object.fromEntries(systems.map(system => [system, entry('nixcache-' + system)])),
   'nixcache-worker': entry('nixcache-worker.tar.gz'),
 };
-writeFileSync('nix/binaries.json', JSON.stringify(manifest, null, 2) + '\n');
+writeFileSync('release-manifest.json', JSON.stringify(manifest, null, 2) + '\n');

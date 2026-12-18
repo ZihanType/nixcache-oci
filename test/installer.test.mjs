@@ -20,7 +20,6 @@ test('发行清单只引用三平台的单文件工具和 Worker 核心', t => {
   const repository = 'test-owner/cache-tools';
   const files = join(directory, 'artifacts');
   mkdirSync(files);
-  mkdirSync(join(directory, 'nix'));
   const expected = { version: revision, nixcache: {} };
   function artifact(name) {
     writeFileSync(join(files, name), name);
@@ -35,7 +34,7 @@ test('发行清单只引用三平台的单文件工具和 Worker 核心', t => {
   execFileSync(process.execPath, [join(project, 'scripts/release-manifest.mjs'), files], {
     cwd: directory, env: { GITHUB_SHA: revision, GITHUB_REPOSITORY: repository },
   });
-  assert.deepEqual(JSON.parse(readFileSync(join(directory, 'nix/binaries.json'))), expected);
+  assert.deepEqual(JSON.parse(readFileSync(join(directory, 'release-manifest.json'))), expected);
 });
 
 function fixture(t, platform = 'linux-x64') {
@@ -44,7 +43,6 @@ function fixture(t, platform = 'linux-x64') {
   const repository = join(directory, 'repository');
   const installer = join(repository, 'actions/install');
   cpSync(join(project, 'actions/install'), installer, { recursive: true });
-  mkdirSync(join(repository, 'nix'));
   const bin = join(directory, 'bin');
   mkdirSync(bin);
   for (const command of ['bash', 'dirname']) {
@@ -88,7 +86,8 @@ globalThis.fetch = async url => {
 `);
   const workspace = join(directory, 'workspace');
   mkdirSync(workspace);
-  writeFileSync(join(workspace, '.nixcache-version'), 'obsolete-version\n');
+  // 调用方工作区的同名文件不能覆盖 Action 固定的发行清单。
+  writeFileSync(join(workspace, 'release-manifest.json'), '{}\n');
   const output = join(directory, 'output');
   const pathFile = join(directory, 'path');
   writeFileSync(output, '');
@@ -101,7 +100,7 @@ globalThis.fetch = async url => {
     INSTALL_TEST_NIX_LOG: nixLog,
   };
   function run(command, script, extra) {
-    writeFileSync(join(repository, 'nix/binaries.json'), JSON.stringify(manifest));
+    writeFileSync(join(repository, 'release-manifest.json'), JSON.stringify(manifest));
     writeFileSync(networkFile, JSON.stringify(network));
     return spawnSync(join(bin, command), [join(installer, script)], {
       cwd: workspace, env: { ...env, ...extra }, encoding: 'utf8', timeout: 10000,

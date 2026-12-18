@@ -61,7 +61,7 @@ async function install(existing) {
   const platform = `${process.platform}-${process.arch}`;
   const system = platforms[platform];
   assert.ok(system, '不支持的预编译工具平台：' + platform);
-  const manifest = JSON.parse(await readFile(new URL('../../nix/binaries.json', import.meta.url), 'utf8'));
+  const manifest = JSON.parse(await readFile(new URL('../../release-manifest.json', import.meta.url), 'utf8'));
   assert.ok(typeof manifest.version === 'string' && manifest.version, '发行清单缺少源码版本');
   const target = manifest.nixcache?.[system];
   assert.ok(target?.url && target.hash, `发行清单缺少 nixcache 的 ${system} 产物`);
