@@ -1,2 +1,6 @@
-.wrangler
-wrangler.toml
+/.cloudflare/
+/build/
+/.dev.vars
+/.dev.vars.*
+/.env
+/.env.*

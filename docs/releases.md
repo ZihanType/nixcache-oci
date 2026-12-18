@@ -6,6 +6,7 @@
 
 ### 未发布
 
+- Worker 本地开发和 CI 运行时验证改用 Cloudflare CLI 的 `cf dev` 和 Cloudflare Vite 插件。发行包仍包含 `worker-build` 生成的 `build/` 目录。
 - 工具和 Worker 共用仓库根目录的 [`release-manifest.json`](../release-manifest.json)。安装验收和清单提交都会核对候选清单的源码提交。
 - 移除 Nix 打包、示例和手动查询本仓库构建结果的 `outputs` 选项。其他项目仍可使用 `nixcache list --flake-path` 配合 `--attributes` 查询构建结果。
 - `actions/install` 只使用 Action 自带的发行清单，删除 `repository`、`version`、`force` 输入和环境变量覆盖。复用已有工具前先校验 SHA-256。
@@ -67,7 +68,7 @@ gh workflow run test-installer.yml --ref main -f release-tag=v4.0.0
 
 工作区依赖由根 `Cargo.toml` 统一关闭默认功能并声明版本，各成员显式启用所需功能。运行 `python3 test/test-workspace-deps.py` 检查清单。原生工具和 Worker 的构建与测试统一使用 Rust `stable`。三个发行目标通过[同一安装脚本](../scripts/install-zigbuild.sh)固定 Zig 和 `cargo-zigbuild` 的版本。后者优先使用 Python 包 `ziglang` 提供的编译器，升级时在脚本中一起核对两者。
 
-Dependabot 检查 Cargo 和 GitHub Actions 更新。Wasm 测试运行器版本从 Cargo.lock 读取，避免绑定生成器和测试 CLI 版本不一致。Worker SDK 升级时同时核对 worker-build、Wrangler 及真实本地运行时验证。
+Dependabot 检查 Cargo 和 GitHub Actions 更新。Wasm 测试运行器版本从 Cargo.lock 读取，避免绑定生成器和测试 CLI 版本不一致。升级 Worker SDK 时一并核对 `worker-build` 和 [Worker 目录](../crates/nixcache-worker/README.md)中由 npm 锁定的 `cf`、Vite 及 Cloudflare 插件，确认本地运行时可以加载生成的 Wasm。
 
 ## Release 构建
 

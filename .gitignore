@@ -4,9 +4,7 @@ result
 result*
 /**/node_modules/
 
-# Local Cloudflare and E2E test configuration/credentials
-.wrangler/
-crates/nixcache-worker/wrangler.toml
+# 端到端测试的本地密钥和构建产物
 test-worker-secret.key
 test-worker-public.key
 result-builder-worker

@@ -7,8 +7,6 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      NPM_CONFIG_USERCONFIG: ${{ github.workspace }}/scripts/wrangler.npmrc
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -39,13 +37,14 @@ jobs:
         run: worker-build --release
       - name: 验证真实 Wasm 与模拟 GHCR 的读取行为
         run: node test/worker-runtime.mjs
-      - name: 验证真实本地运行时
+      - name: 用 Cloudflare CLI 验证真实本地运行时
+        working-directory: crates/nixcache-worker
         run: |
-          printf '{"name":"nixcache-core-smoke","main":"./test/worker-smoke.mjs","compatibility_date":"2026-12-01"}\n' > worker-smoke.json
-          npx --yes wrangler@4.170.0 dev --local --port 8787 --config worker-smoke.json > "$RUNNER_TEMP/worker.log" 2>&1 &
+          npm ci
+          node_modules/.bin/cf dev --mode smoke > "$RUNNER_TEMP/worker.log" 2>&1 &
           worker_pid=$!
           trap 'kill "$worker_pid" 2>/dev/null || true' EXIT
-          node scripts/smoke-worker.mjs || { cat "$RUNNER_TEMP/worker.log"; exit 1; }
+          node ../../scripts/smoke-worker.mjs || { cat "$RUNNER_TEMP/worker.log"; exit 1; }
       - name: 生成可复用核心压缩包
         run: |
           mkdir -p dist

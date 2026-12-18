@@ -2,21 +2,34 @@
 
 这是供 Cloudflare Workers 使用的通用 Nix 缓存读取核心。一个实例读取一个 GHCR 包的全局索引。索引和分片缓存在实例内存中，无需 KV。生产部署和访问控制由使用方维护。
 
-## 在本地构建
+## 在本地构建和验证
 
-在此目录中使用与 CI 一致的 Rust `stable`、`wasm32-unknown-unknown` 目标和 `worker-build 0.9.0`。构建结果的入口为 `build/worker/shim.mjs`。Cargo 为这个 crate 保留符号，供 wasm-bindgen 读取功能元数据。
+在此目录中使用 Rust `stable`、`wasm32-unknown-unknown` 目标、`worker-build 0.9.0` 和带 npm 的 Node.js 26。只构建核心时运行 `worker-build --release`，发行入口为 `build/worker/shim.mjs`。
 
-```fish
-worker-build --release
-cp -n wrangler.toml.example wrangler.toml
+要连接自己的缓存，在本目录新建已被 Git 忽略的 `.dev.vars`，将示例值换成 GitHub 仓库名和只读令牌。不要把令牌写入共享配置。
+
+```dotenv
+NIXCACHE_REPO=owner/repo
+GITHUB_TOKEN=your-read-only-token
 ```
 
-将 `wrangler.toml` 中的 `NIXCACHE_REPO` 改为 GitHub 仓库名 `owner/repo`。在本地用 Wrangler 的 Secret 机制提供只读 `GITHUB_TOKEN`，不要把令牌写入模板。确认配置后可以用 `wrangler dev --local` 验证。即使使用本地 Wrangler，真实包配置仍会向 GHCR 发出请求。
+安装锁定的开发依赖并启动本地服务。
+
+```fish
+npm ci
+and npm run dev
+```
+
+`npm run dev` 先编译 Rust，再通过 [Cloudflare CLI](https://developers.cloudflare.com/cf/projects/) 的 `cf dev` 和 Vite 插件启动本地 Worker。访问 [缓存信息](http://127.0.0.1:8787/nix-cache-info) 检查服务。查询真实缓存会向 GHCR 发出请求。修改 Rust 后重新运行该命令。
+
+已有构建结果时，可用 `npm exec -- cf dev --mode smoke` 启动 CI 测试入口，无需配置仓库或令牌。在另一个终端从本目录运行 `node ../../scripts/smoke-worker.mjs` 完成验证。
+
+普通开发模式的默认值见 [cloudflare.config.ts](cloudflare.config.ts)。
 
 | 变量 | 含义 |
 | --- | --- |
 | `NIXCACHE_BASELINE_TAG` | 默认为 `cache-index`，全部平台共用。 |
-| `NIXCACHE_INDEX_TTL` | 内存索引的有效秒数，模板设置为 30。 |
+| `NIXCACHE_INDEX_TTL` | 内存索引的有效秒数，默认为 30。 |
 | `NIXCACHE_UPSTREAM_CACHES` | 未命中的上游缓存，支持空白或逗号分隔。调用方自行处理回退时设为空字符串。 |
 | `NIXCACHE_NAR_DELIVERY` | `proxy` 通过 Worker 转发内容，`redirect` 允许返回临时下载链接。 |
 
