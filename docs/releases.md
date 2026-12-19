@@ -4,6 +4,10 @@
 
 ## 变更记录
 
+### v5.0.1
+
+- `nixcache init` 和 `actions/init` 分别提示目标包为公开、企业内部可见或无法确认可见性。错误包含目标包名、排查方法和重试指引。私有性要求、初始化写入条件和缓存格式不变。
+
 ### v5.0.0
 
 - 新增 `nixcache init` 和 `actions/init`。新缓存包首次使用前单独初始化一次，重复执行保留现有索引和账本。v4 缓存无需迁移或清空。
@@ -61,7 +65,7 @@ node scripts/verify-darwin.mjs "$target_dir/aarch64-apple-darwin/release/nixcach
 在 Actions 中选择[验证发行二进制直接安装](../.github/workflows/test-installer.yml)，从 main 手动运行并填入完整发行标签。也可在命令行运行。
 
 ```fish
-gh workflow run test-installer.yml --ref main -f release-tag=v5.0.0
+gh workflow run test-installer.yml --ref main -f release-tag=v5.0.1
 ```
 
 `macos-26` Runner 检出该标签，按清单下载工具并核对 SHA-256，执行 `codesign --verify --strict`、`nixcache --version` 和 `nixcache --help`。随后通过 `nixcache list` 匿名读取按运行编号生成的 GHCR 路径。仅接受索引缺失或 `https://ghcr.io/token` 对未知包的匿名令牌请求明确返回 403。其他 HTTP 错误、证书错误和连接失败都会阻止通过。整个任务无需编译工具、访问生产缓存或授予写入权限。此检查独立于自动发行，原因见[架构决策](adr/0013-cross-compile-darwin-on-linux.md)。

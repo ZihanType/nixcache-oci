@@ -87,6 +87,21 @@ pub enum BuilderError {
     #[error(transparent)]
     Cli(#[from] CliError),
 
+    #[error(
+        "GHCR 缓存包 {repo}/nix-cache 当前为 public（公开），初始化要求 private（私有）。请在 Package settings 核对目标。已公开的包无法改回私有，请改用新的私有缓存包后重新运行 nixcache init。"
+    )]
+    InitPackagePublic { repo: String },
+
+    #[error(
+        "GHCR 缓存包 {repo}/nix-cache 当前为 internal（企业内部可见），初始化要求 private（私有）。请让管理员在 Package settings 将可见性设为 Private，确认 Actions 访问权限后重新运行 nixcache init。"
+    )]
+    InitPackageInternal { repo: String },
+
+    #[error(
+        "无法确认 GHCR 缓存包 {repo}/nix-cache 的可见性。请核对目标仓库名、令牌的包读取权限和 Actions 访问权限。若刚建包，请稍后重新运行 nixcache init。"
+    )]
+    InitVisibilityUnavailable { repo: String },
+
     #[error("Parallel export and upload failed for {failed_count} path(s)")]
     ParallelExportFailed { failed_count: usize },
 

@@ -136,9 +136,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     for args in [("gc", "--check-permissions"), ("gc", "--dry-run"), ("delete-package", "--confirm"), ("gc", "--policy", "reachable")]:
         check(*args, success=False)
     assert not writes
-    visibility = "public"
-    check("init", success=False)
-    assert list(tags) == ["nixcache-empty-v9"] and list(blobs.values()) == [b"{}"], (tags, blobs.keys(), writes)
+    # 私有初始化要说明实际可见性及恢复方式，首次失败后只能留下空标记。
+    for visibility in ("public", "internal"):
+        error = check("init", success=False)
+        assert f"{repo} 当前为 {visibility}" in error and "要求 private" in error, error
+        assert "Package settings" in error and "重新运行 nixcache init" in error, error
+        assert ("新的私有缓存包" if visibility == "public" else "设为 Private") in error, error
+        assert list(tags) == ["nixcache-empty-v9"] and list(blobs.values()) == [b"{}"], (tags, blobs.keys(), writes)
+        if visibility == "internal":
+            assert not writes, writes
+        writes.clear()
     visibility = "private"
     old = digest(b"old")
     ids[old], manifests[old] = 100, b"old"
@@ -158,8 +165,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     check("init")
     writes.clear()
     check("init")
+    # 允许非私有缓存时仍需拿到明确的可见性，404 不能当成 public 或 internal。
+    for visibility in ("public", "internal"):
+        check("init", success=False)
+        env["NIXCACHE_REQUIRE_PRIVATE"] = "false"
+        check("init")
+        env["NIXCACHE_REQUIRE_PRIVATE"] = "true"
+    visibility = "private"
     denied = True
-    check("init", success=False)
+    for require_private in ("false", "true"):
+        env["NIXCACHE_REQUIRE_PRIVATE"] = require_private
+        error = check("init", success=False)
+        assert f"无法确认 GHCR 缓存包 {repo} 的可见性" in error, error
+        assert "仓库名" in error and "读取权限" in error and "重新运行 nixcache init" in error, error
+        assert "当前为" not in error and "Package settings" not in error, error
     denied = False
     saved = tags["cache-index"]
     tags["cache-index"] = tags["nixcache-empty-v9"]

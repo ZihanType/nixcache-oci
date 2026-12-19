@@ -17,6 +17,21 @@ const MARKER: &str = "nixcache-empty-v9";
 // GHCR 新建的包及版本可能稍后才在 Packages API 可见。立即查询一次，再指数退避。
 const VISIBILITY_DELAYS_SECS: [u64; 4] = [0, 1, 2, 4];
 
+// GitHub 对不存在或无权读取的包都可能返回 404，不能将其误报为公开包。
+fn check_init_visibility(
+    repo: &str,
+    visibility: Option<&str>,
+    require_private: bool,
+) -> Result<(), BuilderError> {
+    match visibility {
+        Some("private") => Ok(()),
+        Some("public" | "internal") if !require_private => Ok(()),
+        Some("public") => Err(BuilderError::InitPackagePublic { repo: repo.into() }),
+        Some("internal") => Err(BuilderError::InitPackageInternal { repo: repo.into() }),
+        _ => Err(BuilderError::InitVisibilityUnavailable { repo: repo.into() }),
+    }
+}
+
 pub async fn initialize_cache(
     registry: &str,
     repo: &str,
@@ -42,9 +57,7 @@ pub async fn initialize_cache(
             }
         }
     }
-    if visibility.is_none() || (private && visibility.as_deref() != Some("private")) {
-        return Err(invalid("cannot confirm expected GHCR package visibility"));
-    }
+    check_init_visibility(repo, visibility.as_deref(), private)?;
     if committed_root(&oci).await?.is_some() {
         println!("缓存包 {repo}/nix-cache 已初始化，沿用现有索引和账本。");
         return Ok(());

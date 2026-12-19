@@ -1,6 +1,6 @@
 # 缓存操作手册
 
-本文适用于 v5.0.0。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
+本文适用于 v5.0.1。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
 
 ## 配置目标和签名
 
@@ -19,7 +19,7 @@ permissions:
   packages: write
 steps:
   - name: 初始化缓存
-    uses: ZihanType/nixcache-oci/actions/init@v5.0.0
+    uses: ZihanType/nixcache-oci/actions/init@v5.0.1
     env:
       NIXCACHE_REQUIRE_PRIVATE: 'true'
     with:
@@ -30,6 +30,12 @@ steps:
 普通 `capture` 仅校验和使用已有的索引、账本。遇到缺包或缺索引，先确认目标和权限。只有确认是新缓存或初始化未完成，才运行 [init](../actions/init/action.yml)。详见 [ADR-0016](adr/0016-initialize-cache-explicitly.md)。
 
 首次建包最多先写入不含私有数据的标记。工具会重新核实包名、类型、可见性及已存在的版本，随后建立空索引和空账本。仅收到 404 不足以确认缓存为空。出现权限不明、非预期版本、旧格式或损坏时停止。中断后可重试，已有的合法空索引和未完成的回收记录会保留。
+
+初始化未通过可见性检查时，按错误中的目标包名和实际状态排查。确认目标可用后，重新运行 `nixcache init` 或对应的初始化工作流。
+
+- `public` 表示公开。私有缓存应在 Package settings 核对目标。按 [GitHub 可见性说明](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)，已经公开的包无法改回私有，需改用私有目标。
+- `internal` 表示企业内部可见。请管理员在 Package settings 将目标设为 Private 并确认 Actions 访问权限。
+- 无法确认可见性时，检查仓库名、令牌的包读取权限和 Actions 访问权限。GitHub 的 404 可能来自目标不存在或访问受限。若刚创建包，等服务同步后再重试。
 
 ## 捕获构建结果
 
@@ -116,7 +122,7 @@ permissions:
   actions: read
   contents: read
 steps:
-  - uses: ZihanType/nixcache-oci/actions/report@v5.0.0
+  - uses: ZihanType/nixcache-oci/actions/report@v5.0.1
     with:
       kind: metrics
       capture-step: 上传缓存

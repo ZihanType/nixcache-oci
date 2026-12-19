@@ -1057,7 +1057,7 @@ dependencies = [
 
 [[package]]
 name = "nixcache"
-version = "5.0.0"
+version = "5.0.1"
 dependencies = [
  "arc-swap",
  "async-compression",
@@ -1132,7 +1132,7 @@ dependencies = [
 
 [[package]]
 name = "nixcache-worker"
-version = "5.0.0"
+version = "5.0.1"
 dependencies = [
  "arc-swap",
  "bytes",
