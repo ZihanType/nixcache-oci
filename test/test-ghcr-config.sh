@@ -25,6 +25,8 @@ expect_rejected NIXCACHE_TARGET_TAG env NIXCACHE_TARGET_TAG=staging "$NIXCACHE_B
 expect_rejected --older-than "$NIXCACHE_BIN" list --system x86_64-linux --older-than 30x
 expect_rejected --older-than "$NIXCACHE_BIN" list --all --older-than=-7d
 expect_rejected --newer-than env NIXCACHE_NEWER_THAN=1天 "$NIXCACHE_BIN" list --all
+expect_rejected --prepare-private "$NIXCACHE_BIN" capture --prepare-private
+expect_rejected owner/repo "$NIXCACHE_BIN" init --repo invalid
 expect_rejected --registry "$NIXCACHE_BIN" gc --registry ghcr.io
 expect_rejected --registry-kind "$NIXCACHE_BIN" gc --registry-kind ghcr
 expect_rejected owner/repo "$NIXCACHE_BIN" gc --repo team/repo/nix-cache

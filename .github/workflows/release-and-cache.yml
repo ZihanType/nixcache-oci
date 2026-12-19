@@ -102,6 +102,21 @@ jobs:
         with:
           name: ghcr-e2e-tools
           path: ${{ runner.temp }}/retention-fixtures
+      - name: 为本次初始化测试配置待发行的 Linux 工具
+        run: |
+          # 发行清单要等真实 GHCR 验收后才能发布。只在此任务中把清单指向刚下载的候选工具。
+          dir="$RUNNER_TEMP/retention-bin"
+          install -m 755 "$dir/nixcache-x86_64-linux" "$dir/nixcache"
+          echo "$dir" >> "$GITHUB_PATH"
+          hash=$(openssl dgst -sha256 -binary "$dir/nixcache" | openssl base64 -A)
+          jq -n --arg version "$GITHUB_SHA" --arg hash "sha256-$hash" \
+            '{version: $version, nixcache: {"x86_64-linux": {hash: $hash, url: "https://example.invalid/nixcache"}}}' > release-manifest.json
+      - name: 用独立初始化 Action 建立本次测试专用的缓存包
+        id: init
+        uses: ./actions/init
+        with:
+          repo: ${{ github.repository_owner }}/nixcache-oci-retention-test-${{ github.run_id }}-${{ github.run_attempt }}
+          metrics: 'true'
       - name: 验证真实 NAR 版本删除和保留内容下载
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -110,6 +125,13 @@ jobs:
         run: |
           chmod +x "$NIXCACHE_BIN" "$NIXCACHE_LEDGER_CODEC"
           node test/test-retention.mjs
+      - name: 初始化中断时清理本次测试包
+        if: always() && steps.init.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 正常情况下由 test-retention.mjs 清理。此处只处理进入该脚本前的初始化失败。
+          gh api --method DELETE "users/$GITHUB_REPOSITORY_OWNER/packages/container/nixcache-oci-retention-test-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT%2Fnix-cache"
   publish:
     # 验证分支也可跑完整门禁，但只有 main 能发布产物并写入发行清单。
     if: github.ref == 'refs/heads/main'

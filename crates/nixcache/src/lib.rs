@@ -3,6 +3,7 @@ pub mod cli;
 mod env;
 pub mod error;
 mod gc_report;
+pub mod init;
 pub mod list;
 pub mod nix;
 pub mod options;

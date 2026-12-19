@@ -65,6 +65,13 @@ pub enum Commands {
     },
     /// 启动本地只读代理
     Proxy(server::Args),
+    /// 首次建立缓存包、全局生产索引和上传时间账本，重复执行只校验已有数据
+    Init {
+        #[command(flatten)]
+        oci: OciTargetArgs,
+        #[command(flatten)]
+        auth: AuthTokenArgs,
+    },
     /// 捕获构建结果或显式路径并生成签名回执
     Capture(CaptureArgs),
     /// 合并回执并提交全局生产索引
@@ -88,10 +95,6 @@ pub enum Commands {
 
 #[derive(Parser, Debug, Clone, Default)]
 pub struct CaptureArgs {
-    /// 平台并行构建前检查私有缓存，必要时安全建包
-    #[arg(long, conflicts_with_all=["paths","build_json","probe"])]
-    pub prepare_private: bool,
-
     /// 查询官方元数据，确认仅带第三方签名的路径是否可免上传
     #[arg(long, env = "NIXCACHE_CHECK_OFFICIAL_CACHE", default_value_t = true, action = ArgAction::Set)]
     pub check_official_cache: bool,
@@ -122,7 +125,11 @@ pub struct CaptureArgs {
     #[arg(long)]
     pub export_concurrency: Option<usize>,
     /// 可重复指定，捕获现有路径及其运行时闭包
-    #[arg(long="path", required_unless_present_any=["build_json","prepare_private"], conflicts_with="build_json")]
+    #[arg(
+        long = "path",
+        required_unless_present = "build_json",
+        conflicts_with = "build_json"
+    )]
     pub paths: Vec<String>,
 }
 
@@ -275,6 +282,9 @@ mod tests {
     fn scopes_are_explicit_and_disjoint() {
         for args in [
             "capture",
+            "capture --prepare-private",
+            "init --path p",
+            "init --build-json b",
             "capture --path p --build-json b",
             "delete-package --repo team/cache",
             "delete-package --confirm",
@@ -293,6 +303,7 @@ mod tests {
             );
         }
         for args in [
+            "init --repo owner/repo",
             "capture --path a --path b",
             "capture --build-json b",
             "delete-package --repo team/cache --dry-run",

@@ -13,7 +13,7 @@ function check(settings) {
 }
 
 test('在安装工具之前拒绝旧的注册表输入与环境变量', () => {
-  for (const action of ['capture', 'gc', 'promote', 'proxy', 'report', 'verify']) {
+  for (const action of ['init', 'capture', 'gc', 'promote', 'proxy', 'report', 'verify']) {
     const yaml = readFileSync(`actions/${action}/action.yml`, 'utf8');
     const first = yaml.split('  steps:\n')[1].split('\n    - ')[0];
     assert.match(first, /check-ghcr\.sh/, action);
@@ -32,6 +32,22 @@ test('在安装工具之前拒绝旧的注册表输入与环境变量', () => {
     { NIXCACHE_REGISTRY_KIND: '' }, { CACHE_REPO: 'owner/repo/nix-cache' },
     { CACHE_REPO: 'team/..' }, { CACHE_REPO: 'team/' },
   ]) assert.equal(check(settings).status, 1);
+});
+
+test('独立初始化只调用 init，按需保存每次尝试的计量', () => {
+  const action = readFileSync('actions/init/action.yml', 'utf8');
+  assert.doesNotMatch(action, /signing-key|nixcache capture|install-nix-action/);
+  assert.match(action, /NIXCACHE_REPO: .*inputs.repo/);
+  assert.match(action, /GITHUB_TOKEN: .*inputs.github-token/);
+  assert.match(action, /if: always\(\).*inputs.metrics[\s\S]*nixcache-upload-prepare-attempt-.*github.run_attempt[\s\S]*path: .*\/nixcache-init\.jsonl/);
+  const command = action.split('      run: |\n')[1].split('\n    - name:')[0];
+  for (const metrics of ['true','false']) {
+    const result = spawnSync('bash', ['-e', '-c', 'nixcache() { echo "$*|${NIXCACHE_UPLOAD_JOURNAL-}"; }\n' + command], {
+      env: { PATH: process.env.PATH, METRICS: metrics, RUNNER_TEMP: '/runner temp' }, encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), metrics === 'true' ? 'init|/runner temp/nixcache-init.jsonl' : 'init|');
+  }
 });
 
 test('旧清理参数会失败，非清理入口不受影响', () => {

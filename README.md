@@ -20,12 +20,15 @@ set -gx NIXCACHE_REPO owner/repo
 set -gx NIXCACHE_PUBLIC_KEY (string trim < /path/to/cache.pub)
 set -gx NIXCACHE_REQUIRE_PRIVATE true
 
+# 每个新缓存只需成功初始化一次。已有 v4 缓存直接从构建开始。
+nixcache init
+
 nix build --no-link --json .#my-package > build.json
 and nixcache capture --build-json build.json --signing-key-file /path/to/cache.sec --output-receipt receipt.json
 and nixcache promote --receipt receipt.json
 ```
 
-工具自动追加 `/nix-cache`。所有平台读写同一个包 `ghcr.io/owner/repo/nix-cache`。首次捕获自动检查目标，必要时创建空缓存，无需独立初始化命令。使用公开包时去掉私有包要求，签名校验仍然生效。
+工具自动追加 `/nix-cache`。所有平台读写同一个包 `ghcr.io/owner/repo/nix-cache`。新缓存先执行一次 `nixcache init`。初始化需要写包权限，无需安装 Nix 或提供签名密钥。重复执行只校验已有索引和账本。使用公开包时去掉私有包要求，签名校验仍然生效。
 
 在终端中运行 `nixcache proxy --repo owner/repo` 启动前台只读代理。默认地址为 `http://127.0.0.1:37515`。客户端需要信任你配置的 Nix 公钥。
 
@@ -36,6 +39,7 @@ and nixcache promote --receipt receipt.json
 | Action | 职责 |
 | --- | --- |
 | [install](actions/install/action.yml) | 按发行清单校验并复用 `nixcache`，缺失或不匹配时下载 |
+| [init](actions/init/action.yml) | 在独立工作流中为新缓存建立空索引和账本 |
 | [proxy](actions/proxy/action.yml) | 启动或停止 Runner 上的回环代理 |
 | [capture](actions/capture/action.yml) | 捕获构建结果或已有路径，上传并保存回执 |
 | [promote](actions/promote/action.yml) | 校验所有回执，提交全局索引和账本指针 |
@@ -44,7 +48,7 @@ and nixcache promote --receipt receipt.json
 | [report](actions/report/action.yml) | 汇总上传量或盘点 GHCR 占用 |
 | [worker](actions/worker/action.yml) | 下载并校验通用 Wasm 核心，供使用方打包部署 |
 
-工作流使用 `ZihanType/nixcache-oci/actions/<名称>@v4.0.0`，例如 `ZihanType/nixcache-oci/actions/install@v4.0.0`。详见[发布与验收](docs/operations.md#发布与验收)、[发行说明](docs/releases.md)和 [Worker 接入](crates/nixcache-worker/README.md)。
+工作流使用 `ZihanType/nixcache-oci/actions/<名称>@v5.0.0`，例如 `ZihanType/nixcache-oci/actions/install@v5.0.0`。详见[发布与验收](docs/operations.md#发布与验收)、[发行说明](docs/releases.md)和 [Worker 接入](crates/nixcache-worker/README.md)。
 
 ## 本地验证
 

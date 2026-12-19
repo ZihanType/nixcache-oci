@@ -1,0 +1,51 @@
+name: 初始化 Nix 缓存
+description: 首次建立全局生产索引和上传时间账本，已有缓存只校验不重写
+inputs:
+  registry:
+    description: 已移除，请删除该参数
+    default: __unset__
+  registry-kind:
+    description: 已移除，请删除该参数
+    default: __unset__
+  repo:
+    description: 目标仓库 owner/repo，工具自动追加 /nix-cache
+    default: ${{ github.repository }}
+  github-token:
+    description: 有目标包写入权限的 GitHub 令牌
+    default: ${{ github.token }}
+  metrics:
+    description: 保存本次初始化尝试的实际上传量
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: 检查 GHCR 配置
+      shell: bash
+      env:
+        CACHE_REPO: ${{ inputs.repo }}
+        REMOVED_REGISTRY: ${{ inputs.registry }}
+        REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
+      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
+    - name: 安装缓存工具
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../install/install.sh"
+    - name: 初始化缓存包
+      shell: bash
+      env:
+        METRICS: ${{ inputs.metrics }}
+        NIXCACHE_REPO: ${{ inputs.repo }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        if [[ "$METRICS" == true ]]; then
+          export NIXCACHE_UPLOAD_JOURNAL="$RUNNER_TEMP/nixcache-init.jsonl"
+        fi
+        nixcache init
+    - name: 保存本次初始化的上传计量
+      if: always() && inputs.metrics == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        # 沿用 report 的 prepare-step 来源和七天计量保留期。
+        name: nixcache-upload-prepare-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/nixcache-init.jsonl
+        retention-days: 7
+        if-no-files-found: error

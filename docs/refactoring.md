@@ -2,11 +2,11 @@
 
 这些是独立的维护建议，不影响 v4.0.0 的发布。优先处理前两项，后续优化先记录基准数据。每项单独提交，保留已发布的 v9 索引、v2 账本格式。若需要改变外部行为，先单独记录设计取舍。
 
-## 1. 拆分缓存初始化、发布与回收
+## 1. 拆分缓存发布与回收
 
-[retention.rs](../crates/nixcache/src/retention.rs) 同时负责首次建包、加载快照、发布和 GC。[receipt.rs](../crates/nixcache/src/receipt.rs) 同时处理回执、签名和跨平台核对。
+[retention.rs](../crates/nixcache/src/retention.rs) 仍负责加载快照、发布和 GC。首次建包已移到 [init.rs](../crates/nixcache/src/init.rs)。[receipt.rs](../crates/nixcache/src/receipt.rs) 同时处理回执、签名和跨平台核对。
 
-- 按操作拆分初始化、快照读取、发布与回收。让 [promote.rs](../crates/nixcache/src/promote.rs) 承担发布流程，把回执文件收集和校验归入回执模块。
+- 按操作拆分快照读取、发布与回收。让 [promote.rs](../crates/nixcache/src/promote.rs) 承担发布流程，把回执文件收集和校验归入回执模块。
 - 在共享快照代码中保留索引与已提交账本摘要的绑定。各流程明确写入顺序，避免把未提交账本用于删除。
 - 用 `bash test/test-e2e.sh` 验证首次初始化、损坏账本拒写、同一输入跨平台发布、纯续期和中断后重试。无效回执不得改动生产索引。
 

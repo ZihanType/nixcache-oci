@@ -163,6 +163,10 @@ function promote(...captures) {
 try {
   command('nix-store', ['--generate-binary-cache-key', 'retention-test-1', join(temp, 'secret'), join(temp, 'public')]);
   childEnv.NIXCACHE_PUBLIC_KEY = readFileSync(join(temp, 'public'), 'utf8').trim();
+  // 真实 GHCR 由发行任务先执行 init Action，回环环境由 Python 夹具先建包。
+  const empty = await bytes('manifests/cache-index');
+  builder(['init']);
+  assert.deepEqual(await bytes('manifests/cache-index'), empty);
   const shared = add('shared', `shared-${env.GITHUB_RUN_ID}`);
   const buildOnly = add('build-only', `builder-${env.GITHUB_RUN_ID}`);
   const oldRoot = root('old-root', shared), otherRoot = root('darwin-root', shared), newRoot = root('new-root', shared, buildOnly);
@@ -311,6 +315,14 @@ try {
   assert.equal(Object.keys(pending.ledger.retired_paths).length,1);
   assert.equal(firstGc.deletedNarVersions, 1);
   assert.equal(firstGc.pendingNarVersions, 1);
+  // 已发布数据及未完成的回收记录在重复初始化后必须保持原样。
+  const pendingIndex = await bytes('manifests/cache-index');
+  const journal = childEnv.NIXCACHE_UPLOAD_JOURNAL;
+  childEnv.NIXCACHE_UPLOAD_JOURNAL = join(temp, 'repeat-init.jsonl');
+  builder(['init']);
+  assert.deepEqual(readFileSync(childEnv.NIXCACHE_UPLOAD_JOURNAL, 'utf8').trim().split('\n').map(line => JSON.parse(line).event), ['journal']);
+  childEnv.NIXCACHE_UPLOAD_JOURNAL = journal;
+  assert.deepEqual(await bytes('manifests/cache-index'), pendingIndex);
   const secondGc = gc(['--max-deletions', '1']);
   assert.equal(secondGc[0].expiredEntries, 0, '逻辑条目已删除后仍需处理待回收记录');
   assert.equal(secondGc.at(-1).deletedNarVersions, 1);

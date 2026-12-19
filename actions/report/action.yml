@@ -17,7 +17,7 @@ inputs:
     description: GHCR 命名空间，统计存储时使用
     default: ${{ github.repository }}
   prepare-step:
-    description: 初始化任务中调用 capture --prepare-private 的步骤名称
+    description: 独立初始化工作流中调用 init 的步骤名称
     default: ''
   capture-step:
     description: 构建任务中调用 capture 的步骤名称

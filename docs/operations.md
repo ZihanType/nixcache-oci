@@ -1,13 +1,33 @@
 # 缓存操作手册
 
-本文适用于 v4.0.0。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
+本文适用于 v5.0.0。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
 
 ## 配置目标和签名
 
 - `--repo owner/repo` 或 `NIXCACHE_REPO` 接受 GitHub 仓库名。工具统一追加 `/nix-cache`，例如 `owner/nix-cache` 对应 `ghcr.io/owner/nix-cache/nix-cache`。三段式路径会报错。
 - GitHub 令牌可通过 `GITHUB_TOKEN`、`GH_TOKEN` 或已登录的 `gh` 提供。用户名可通过 `REGISTRY_USERNAME` 指定。读取私有包需要读取权限，上传需要写入权限，删除还需要允许管理包的凭据。
 - 捕获时提供 `--signing-key-file` 或 `NIXCACHE_SIGNING_KEY_FILE`。将可信 Nix 公钥独立存放在 `NIXCACHE_PUBLIC_KEY` 中，发布和验收均使用这份配置。读取端也需要配置可信公钥。不要从待验收回执中取出公钥并直接信任。
-- 私有缓存设置 `NIXCACHE_REQUIRE_PRIVATE=true`。平台并行前先串行执行一次 `nixcache capture --prepare-private`。单任务也可以直接调用 `capture`。只读代理、盘点、权限探测和 GC 不负责初始化。
+- 私有缓存为初始化、捕获、发布和回收统一设置 `NIXCACHE_REQUIRE_PRIVATE=true`。未设置时允许公开包，仍会检查可见性及签名。
+
+## 初始化缓存包
+
+每个新目标只需成功执行一次 `nixcache init --repo owner/repo`，或在独立手动工作流中使用以下步骤。所有平台共用同一个缓存包，已有 v4 缓存直接复用。整包删除后才需要重新初始化，日常 GC 清空条目后仍可正常发布。初始化无需签名密钥或 Nix。
+
+```yaml
+permissions:
+  contents: read
+  packages: write
+steps:
+  - name: 初始化缓存
+    uses: ZihanType/nixcache-oci/actions/init@v5.0.0
+    env:
+      NIXCACHE_REQUIRE_PRIVATE: 'true'
+    with:
+      repo: owner/repo
+      metrics: 'true'
+```
+
+普通 `capture` 仅校验和使用已有的索引、账本。遇到缺包或缺索引，先确认目标和权限。只有确认是新缓存或初始化未完成，才运行 [init](../actions/init/action.yml)。详见 [ADR-0016](adr/0016-initialize-cache-explicitly.md)。
 
 首次建包最多先写入不含私有数据的标记。工具会重新核实包名、类型、可见性及已存在的版本，随后建立空索引和空账本。仅收到 404 不足以确认缓存为空。出现权限不明、非预期版本、旧格式或损坏时停止。中断后可重试，已有的合法空索引和未完成的回收记录会保留。
 
@@ -39,7 +59,7 @@
 
 ## 发布与验收
 
-1. 为构建、发布、GC 和一致性盘点配置同一个互斥组。多平台私有工作流在准备任务里调用 `actions/install` 和 `nixcache capture --prepare-private`。主流程需要 `packages: write`，跨任务读取回执需要 `actions: read`。
+1. 为初始化、构建、发布、GC 和一致性盘点配置同一个互斥组。主流程需要 `packages: write`，跨任务读取回执需要 `actions: read`。
 2. 每个平台通过 `actions/proxy` 的 `operation: start` 启动本地代理。一次 `nix build --json` 可以接收多个配置。相同依赖在 Runner 的 Nix store 内复用，代理仅读取已发布的条目。在 `if: always()` 步骤中用 `operation: stop` 清理代理。
 3. 每个平台调用 `actions/capture`，传入 `system`、`build-json`、`signing-key`、`public-key`、`input-id` 和 `probe`。输入标识应覆盖源码和锁文件，探针使用本轮独立上传的小型无引用路径。回执保留一天。
 4. 在单独发布任务内调用 `actions/promote`，提供 `public-key`、相同的 `input-id` 和逗号分隔的 `systems`。使用 CLI 时可重复指定 `--receipt` 或传入 `--receipts-dir`。对应环境变量为 `NIXCACHE_INPUT_ID` 和 `NIXCACHE_EXPECT_SYSTEMS`。
@@ -76,32 +96,34 @@ nixcache gc --retention-days 3 --dry-run --report-format human
 
 ## 从旧版切换
 
-**整包删除会影响所有平台和无标签历史版本。** 只有准备放弃原数据并重新上传时才执行。预览直接读取 GitHub Packages API，不要求旧索引可解码。
+从 v4 升级到 v5 保留原有数据。删除每次构建前的准备任务，将建包移到[独立初始化](#初始化缓存包)工作流。原来依靠首次 `capture` 自动建包的单平台工作流也需要为新缓存运行一次 `init`。
+
+以下仅适用于从 v3 及更早的存储格式迁移。**整包删除会影响所有平台和无标签历史版本。** 只有准备放弃原数据并重新上传时才执行。预览直接读取 GitHub Packages API，不要求旧索引可解码。
 
 1. 等待新工具和 Worker 都已发行。固定所有工作流的版本，停止旧构建、发布和维护任务，等正在运行的写入结束。安排读取中断和重新构建的时间。
 2. 确认目标和权限。执行 `nixcache delete-package --repo owner/repo --dry-run`，核对完整包路径、可见性、版本数、无标签版本数和标签数。
 3. 只有确定可以清空时才执行 `nixcache delete-package --repo owner/repo --confirm`。该命令必须显式提供仓库，环境变量不能触发删除。GitHub 接受删除请求后，仍需核对包状态，底层空间回收由服务端决定。
-4. 用新版工作流从空缓存构建，发布并逐平台验收。更新读取端后再恢复日常维护。不要重跑旧工作流或混用两种格式。
+4. 先执行一次 `nixcache init`，再用新版工作流从空缓存构建，发布并逐平台验收。更新读取端后再恢复日常维护。不要重跑旧工作流或混用两种格式。
 
 移除 `registry`、`registry-kind` 和对应的环境变量，即使配置的就是 GHCR 也会报错。将旧构建 Action 改成显式调用 Nix 后执行 `actions/capture` 与 `actions/promote`。发布只写入 `cache-index`。移除发布用的 `target-tag`、`NIXCACHE_TARGET_TAG` 和 `--track-uploads`。删除 GC 的 `policy` 输入和 `--policy` 参数。
 
 ## 上传计量
 
-给 `capture`、`promote` 和 `gc` 设置 `metrics: 'true'` 可逐次保存计量。在独立的 `if: always()` 任务中调用 `report`，传入工作流使用的步骤名。构建任务名默认形如 `Build x86_64-linux`，前缀可通过 `build-prefix` 配置。
+给 `init`、`capture`、`promote` 和 `gc` 设置 `metrics: 'true'` 可逐次保存计量。在独立的 `if: always()` 任务中调用 `report`，传入工作流使用的步骤名。构建任务名默认形如 `Build x86_64-linux`，前缀可通过 `build-prefix` 配置。
 
 ```yaml
 permissions:
   actions: read
   contents: read
 steps:
-  - uses: ZihanType/nixcache-oci/actions/report@v4.0.0
+  - uses: ZihanType/nixcache-oci/actions/report@v5.0.0
     with:
       kind: metrics
       capture-step: 上传缓存
       publish-step: 发布索引
 ```
 
-若单独运行 `capture --prepare-private`，给该步骤设置 `NIXCACHE_UPLOAD_JOURNAL`，在成功或失败后把日志作为 `nixcache-upload-prepare-attempt-${{ github.run_attempt }}` 上传，并将步骤名传给 `report` 的 `prepare-step`。这样首次建包和失败重试的上传量也能计入报告。
+独立初始化工作流的 `report` 使用 `kind: metrics` 和 `prepare-step: 初始化缓存`，名称与上面的初始化步骤一致。`actions/init` 在启用计量后会自动保存各次尝试的日志，包括失败重试。构建报告只传入捕获和发布步骤名。
 
 计量根据任务名和实际起止时间识别 GitHub 复用的成功任务，重试上传按实际发送量分别累计。CLI `metrics --directory logs --expected sources.json --output uploads.json` 读取每个来源子目录中的 `*.jsonl`。可选的 `sources.json` 是来源目录名到展示名称的映射。缺文件、重复请求编号或日志截断时，报告给出可证实的下限并返回失败。
 

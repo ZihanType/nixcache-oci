@@ -21,7 +21,7 @@ use crate::{
     },
     progress::Progress,
     receipt::{Capture, Submission, attempt, check_entry, content, trust, verify_private},
-    retention::{ensure_cache, invalid, load_entries, private_required},
+    retention::{check_existing_package, committed_root, invalid, load_entries},
     summary::write_session_capture_summary,
     verification::capture_inputs,
 };
@@ -99,7 +99,10 @@ pub async fn run_capture(opts: &CaptureOptions<'_>) -> Result<(), BuilderError> 
         Default::default(),
     )?;
 
-    let root = ensure_cache(&oci, private_required()?).await?;
+    check_existing_package(&oci).await?;
+    let root = committed_root(&oci)
+        .await?
+        .ok_or_else(|| invalid("缺少全局生产索引，请检查访问权限。新缓存请先运行 nixcache init"))?;
     if !root.public_key.is_empty() && root.public_key != own_pub_key {
         return Err(invalid("baseline key mismatch"));
     }

@@ -5,11 +5,12 @@ use mimalloc::MiMalloc;
 use nixcache::{
     capture::{CaptureOptions, run_capture},
     cli::{Cli, Commands},
+    init::initialize_cache,
     inventory::{self, probe},
     list::run_list,
     metrics,
     options::{CliError, DEFAULT_BASELINE_TAG, OciTargetArgs},
-    retention::{check_existing_package, prepare_private, run_retained_gc, run_retained_promote},
+    retention::{check_existing_package, run_retained_gc, run_retained_promote},
     server,
     summary::write_package_deletion_summary,
     verification::verify,
@@ -78,14 +79,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
             probe_only,
         } => verify(&receipt, &from, &to, probe_only).await?,
         Commands::Proxy(args) => server::run(args).await?,
+        Commands::Init { oci, auth } => {
+            let (repo, registry) = oci.resolve()?;
+            initialize_cache(&registry, &repo, auth.resolve_credentials().await).await?;
+        }
         Commands::Capture(args) => {
             let (repo, registry) = args.oci.resolve()?;
-            let active_token = args.auth.resolve_token().await;
-            let credentials = args.auth.credentials_from_token(active_token);
-            if args.prepare_private {
-                prepare_private(&registry, &repo, credentials).await?;
-                return Ok(());
-            }
+            let credentials = args.auth.resolve_credentials().await;
             let run_id = args.session.resolve_run_id().unwrap_or(0);
             let job_id = args.session.resolve_job_id("default-job");
             let system = args.session.resolve_system();

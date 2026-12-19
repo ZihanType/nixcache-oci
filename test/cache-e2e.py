@@ -129,20 +129,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         proc = subprocess.run([binary, *args], env=env, capture_output=True, text=True, timeout=40)
         assert (proc.returncode == 0) == success, (args, proc.stderr, proc.stdout)
         assert proc.returncode >= 0
+        return proc.stderr
 
 
     assert "test-ghcr" in subprocess.check_output([binary,"--version"],env=env,text=True)
-    prepare = ("capture", "--prepare-private")
     for args in [("gc", "--check-permissions"), ("gc", "--dry-run"), ("delete-package", "--confirm"), ("gc", "--policy", "reachable")]:
         check(*args, success=False)
     assert not writes
     visibility = "public"
-    check(*prepare, success=False)
+    check("init", success=False)
     assert list(tags) == ["nixcache-empty-v9"] and list(blobs.values()) == [b"{}"], (tags, blobs.keys(), writes)
     visibility = "private"
     old = digest(b"old")
     ids[old], manifests[old] = 100, b"old"
-    check(*prepare, success=False)
+    check("init", success=False)
     assert "cache-index" not in tags
     delete = ("delete-package", "--repo", env["NIXCACHE_REPO"])
     check(*delete, "--dry-run")
@@ -155,22 +155,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     assert old in manifests
     visibility = "private"
     del ids[old], manifests[old]
-    check(*prepare)
+    check("init")
     writes.clear()
-    check(*prepare)
+    check("init")
     denied = True
-    check(*prepare, success=False)
+    check("init", success=False)
     denied = False
     saved = tags["cache-index"]
     tags["cache-index"] = tags["nixcache-empty-v9"]
-    check(*prepare, success=False)
+    check("init", success=False)
     tags["cache-index"] = saved
     assert not writes
     subprocess.run(["node", Path(__file__).with_name("test-retention.mjs")], env=env, check=True, timeout=240)
     assert not manifests
     # 模拟 public-nix-ci 的首次发布。两个平台共享一个输出，各自必须带独立探针。
-    check(*prepare)
-    baseline = tags["cache-index"]
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
         secret, public = root / "secret", root / "public"
@@ -192,6 +190,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         capture = ("capture", "--build-json", result, "--signing-key-file", secret)
         rejected = (*capture, "--output-receipt", root / "rejected.json")
         writes.clear()
+        # 使用可捕获的真实路径，确认缺包及仅有初始化标记时，普通捕获都不会写入。
+        assert "nixcache init" in check(*rejected, success=False)
+        assert not writes and not manifests
+        visibility = "public"
+        check("init", success=False)
+        visibility = "private"
+        writes.clear()
+        assert "nixcache init" in check(*rejected, success=False)
+        assert not writes and "cache-index" not in tags
+        check("init")
+        baseline = tags["cache-index"]
+        writes.clear()
+        visibility = "public"
+        check(*rejected, success=False)
+        visibility = "private"
         check(*rejected, "--probe", outputs["dev"], success=False)
         # 即使允许公开包，缺失已提交账本也应在上传用户内容前失败。
         env["NIXCACHE_REQUIRE_PRIVATE"] = "false"
@@ -245,6 +258,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         assert tags["cache-index"] == baseline
         check("promote", *receipts)
         assert tags["cache-index"] != baseline
+        published = tags.copy()
+        writes.clear()
+        check("init")
+        assert not writes and tags == published
     writes.clear()
     check(*delete, "--dry-run")
     assert "cache-index" in tags and not writes
