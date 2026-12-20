@@ -170,9 +170,9 @@ jobs:
   # 阶段 1: 本地测试专用 Host 二进制构建 (仅 Linux x86_64)
   # =========================================================================
   build-ci-binaries:
+    # 工具编译和静态检查并行，最终 ci-success 仍检查所有任务。
     name: 1. Build Host Test Binaries (x86_64-linux)
     runs-on: ubuntu-26.04
-    needs: static-and-lint
     steps:
       - uses: actions/checkout@v7
 
