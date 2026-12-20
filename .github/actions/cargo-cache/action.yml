@@ -1,0 +1,78 @@
+name: 复用 Cargo 下载和编译结果
+description: 下载依赖由静态检查统一保存，编译结果按 runner 架构、任务和工具链隔离。
+inputs:
+  task:
+    description: 编译任务，download 表示只恢复下载依赖
+    required: true
+  toolchain:
+    description: 缓存编译结果时传入 dtolnay/rust-toolchain 输出的 cachekey
+    default: ''
+  build-inputs:
+    description: Zig 构建配置摘要或 Worker 构建工具版本
+    default: ''
+  paths:
+    description: 编译结果和任务专用工具
+    default: target
+outputs:
+  write:
+    description: 本次运行是否会保存缓存
+    value: ${{ steps.keys.outputs.write }}
+runs:
+  using: composite
+  steps:
+    - name: 生成恢复前缀和本轮唯一的写入键
+      if: inputs.task != 'download'
+      id: keys
+      shell: bash
+      env:
+        TASK: ${{ inputs.task }}
+        RUST: ${{ inputs.toolchain }}
+        EXTRA: ${{ inputs.build-inputs }}
+        WRITE: ${{ github.ref_type == 'branch' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'true' || 'false' }}
+      run: |
+        set -eu
+        prefix="cargo-$RUNNER_ARCH-$TASK-${RUST:?缺少 Rust 工具链标识}-${EXTRA:+$EXTRA-}"
+        echo "write=$WRITE" >> "$GITHUB_OUTPUT"
+        echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+        echo "key=$prefix$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+    - name: 静态检查成功后更新共享下载缓存
+      if: inputs.task == 'lint' && steps.keys.outputs.write == 'true'
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-download-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: cargo-download-
+    - name: 补齐跨平台依赖
+      if: inputs.task == 'lint' && steps.keys.outputs.write == 'true'
+      shell: bash
+      run: cargo fetch --locked
+
+    - name: 只读恢复下载缓存
+      if: inputs.task != 'lint' || steps.keys.outputs.write != 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-download-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: cargo-download-
+
+    - name: 只读恢复编译结果
+      if: inputs.task != 'download' && steps.keys.outputs.write != 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ inputs.paths }}
+        key: ${{ steps.keys.outputs.key }}
+        restore-keys: ${{ steps.keys.outputs.prefix }}
+    - name: 分支构建成功后更新编译结果
+      if: steps.keys.outputs.write == 'true'
+      uses: actions/cache@v6
+      with:
+        path: ${{ inputs.paths }}
+        key: ${{ steps.keys.outputs.key }}
+        restore-keys: ${{ steps.keys.outputs.prefix }}

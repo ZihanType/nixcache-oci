@@ -30,6 +30,6 @@
 
 ## 5. 减少 CI 重复编译和排队
 
-对比 [CI](../.github/workflows/ci.yml) 和 [发行工作流](../.github/workflows/release-and-cache.yml) 的任务耗时，分开统计排队、编译和安装验证。优先复用同一源码、目标平台和编译选项对应的产物。
+以 [Cargo 缓存实测](ci-cache.md)为基线，在依赖变更后检查同一工具链下的缓存大小和任务耗时。留意旧版依赖产物是否持续累积，以及 ARM64 合并构建是否拖慢[发行工作流](../.github/workflows/release-and-cache.yml)。分开统计排队、编译和安装验证。
 
 正式工具与启用 `test-ghcr` 的测试工具必须隔离。Apple Silicon 工具已在 Linux 交叉编译，[真机验证](releases.md#手动验证-macos-发行标签)按需触发。统计自动发行耗时和手动验证等待时间时分别记录。

@@ -10,23 +10,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        id: rust
         with:
           targets: wasm32-unknown-unknown
       - uses: actions/setup-node@v7
         with:
           node-version: '26'
-      - name: 读取 Rust 编译缓存前缀
-        id: cargo-key
-        run: bash scripts/rust-cache-key.sh worker-core-0.9.0
-      - uses: actions/cache@v6
+      - uses: ./.github/actions/cargo-cache
+        id: cache
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            ~/.cargo/bin/worker-build
+          task: worker
+          toolchain: ${{ steps.rust.outputs.cachekey }}
+          build-inputs: worker-build-0.9.0
+          paths: |
             target
-          key: ${{ steps.cargo-key.outputs.prefix }}${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ steps.cargo-key.outputs.prefix }}
+            ~/.cargo/bin/worker-build
+
       - name: 安装匹配 SDK 的构建工具
         run: |
           if ! command -v worker-build >/dev/null || [[ "$(worker-build --version)" != '0.9.0' ]]; then
@@ -54,3 +53,6 @@ jobs:
           name: nixcache-worker-package
           path: dist/nixcache-worker.tar.gz
           retention-days: 7
+      - name: 保存前清除工作区成员的编译产物
+        if: steps.cache.outputs.write == 'true'
+        run: cargo clean --locked --workspace --release --target wasm32-unknown-unknown

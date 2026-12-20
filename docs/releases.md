@@ -9,6 +9,7 @@
 - 三个平台的原生工具固定 mimalloc 的编译时间。Apple Silicon 工具在生成 Mach-O UUID 前排除临时路径和目标文件修改时间。
 - 原生、Loom 和 Wasm 测试使用 nextest。文档测试仍由 Cargo 单独执行。CI 原生单测只保留行号调试信息。
 - Linux 构建和安装验证统一使用 Ubuntu 26.04。在同一台 ARM64 runner 上先构建并运行 Linux 工具，再交叉编译和检查 Apple Silicon 工具。两份产物各自上传。
+- CI 共享 Cargo 下载缓存，按任务更新编译缓存，普通 PR 只读。x86_64 正式工具和 GHCR 测试工具共用编译环境。
 
 ### v5.0.1
 
@@ -90,7 +91,11 @@ Dependabot 检查 Cargo 和 GitHub Actions 更新。Wasm 测试运行器版本�
 
 Darwin 链接时额外给 Zig 传入 `-s`。Zig 计算 Mach-O UUID 时会读取符号表，其中的 `N_OSO` 记录可能含有 Rust 临时目录名和目标文件修改时间。等到 Cargo 在链接后剥离符号时，UUID 已经确定。复核可复现性时，使用相同源码、工具链和目标，在两个独立的干净环境中构建，逐字节比较完整的可执行文件，保留 UUID 和签名。
 
-包含 `target` 的 Cargo 缓存按运行平台、构建任务和实际的 `rustc --version` 分开。依赖锁文件变化时，允许回退的任务只查找同一编译器版本下的缓存。
+[Cargo 缓存](../.github/actions/cargo-cache/action.yml)由静态检查统一保存下载的包、索引和 Git 数据库。根据[三种缓存方案的实测结果](ci-cache.md)，ARM64 发行构建和 Loom 只读下载缓存。原生单测、Worker 和 x86_64 工具在保存前清除工作区成员的编译产物，Clippy 和 Wasm 测试保留完整的 `target/`。
+
+编译缓存按 runner 架构、任务和 Rust 安装步骤的 `cachekey` 分开。x86_64 工具的恢复前缀还包含 Zig 安装脚本和构建脚本的摘要，Worker 的前缀包含 `worker-build` 版本。依赖版本变化时由 Cargo 判断哪些包需要重新编译。
+
+main 和临时验证分支在任务成功后用运行编号和尝试编号保存新缓存。普通 PR 只读。CI 汇总任务确认新缓存已存在，再按 ID 清理同一分支、架构和任务下更早的缓存。临时分支读取 main 的缓存时不会删除 main 的记录。删除临时分支时按 [AGENTS.md](../AGENTS.md#验证方式) 清理剩余缓存。
 
 根清单启用完整 LTO、单个编译单元和 `panic = "abort"`，以更长的链接时间换取较小的产物。原生工具发生 panic 时进程直接退出。Cargo 通过 `strip = "symbols"` 剥离原生工具的符号。
 

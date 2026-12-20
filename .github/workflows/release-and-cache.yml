@@ -12,6 +12,9 @@ concurrency:
 jobs:
   quality:
     uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      actions: write
   build-arm64:
     runs-on: ubuntu-26.04-arm
     steps:
@@ -24,16 +27,11 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '26'
-      - name: 读取 Rust 编译缓存前缀
-        id: cargo-key
-        run: bash scripts/rust-cache-key.sh release-arm64
-      - uses: actions/cache@v6
+      # 两个目标共用本轮的 target。跨轮复用它没有缩短实测中位耗时。
+      - uses: ./.github/actions/cargo-cache
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ steps.cargo-key.outputs.prefix }}${{ hashFiles('scripts/darwin/**/*.tbd', 'scripts/install-zigbuild.sh', 'scripts/build-release-tool.sh', 'Cargo.lock') }}
+          task: download
+
       - name: 构建并运行 Linux ARM64 工具
         run: |
           bash scripts/build-release-tool.sh aarch64-unknown-linux-musl

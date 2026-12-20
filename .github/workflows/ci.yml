@@ -28,23 +28,14 @@ jobs:
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
+        id: rust
         with:
           components: clippy, rustfmt
 
-      - name: 读取 Rust 编译缓存前缀
-        id: cargo-key
-        run: bash scripts/rust-cache-key.sh cargo-lint
-      - name: Cargo Cache
-        uses: actions/cache@v6
+      - uses: ./.github/actions/cargo-cache
         with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ steps.cargo-key.outputs.prefix }}${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ steps.cargo-key.outputs.prefix }}
+          task: lint
+          toolchain: ${{ steps.rust.outputs.cachekey }}
 
       - name: 检查成员依赖统一由工作区声明
         run: python3 test/test-workspace-deps.py
@@ -83,21 +74,17 @@ jobs:
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
+        id: rust
 
-      - name: 读取 Rust 编译缓存前缀
-        id: cargo-key
-        run: bash scripts/rust-cache-key.sh cargo-unit
-      - name: Cargo Cache
-        uses: actions/cache@v6
+      - uses: ./.github/actions/cargo-cache
+        id: cache
         with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ steps.cargo-key.outputs.prefix }}${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ steps.cargo-key.outputs.prefix }}
+          task: unit
+          toolchain: ${{ steps.rust.outputs.cachekey }}
+          paths: |
+            target
+            !target/tests
+            !target/nextest
 
       - uses: taiki-e/install-action@v2
         with:
@@ -108,6 +95,9 @@ jobs:
         run: cargo nextest run --locked --workspace
       - name: 单独运行 nextest 尚未覆盖的文档测试
         run: cargo test --locked --workspace --doc
+      - name: 保存前清除工作区成员的编译产物
+        if: steps.cache.outputs.write == 'true'
+        run: cargo clean --locked --workspace
 
   loom-concurrency:
     name: 0. Loom Formal Concurrency Model Checking
@@ -118,6 +108,9 @@ jobs:
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/cargo-cache
+        with:
+          task: download
 
       - uses: taiki-e/install-action@v2
         with:
@@ -138,24 +131,15 @@ jobs:
 
       - name: Install Rust Toolchain (with wasm32 target)
         uses: dtolnay/rust-toolchain@stable
+        id: rust
         with:
           targets: wasm32-unknown-unknown
           components: clippy
 
-      - name: 读取 Rust 编译缓存前缀
-        id: cargo-key
-        run: bash scripts/rust-cache-key.sh cargo-wasm
-      - name: Cargo Cache
-        uses: actions/cache@v6
+      - uses: ./.github/actions/cargo-cache
         with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ steps.cargo-key.outputs.prefix }}${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ steps.cargo-key.outputs.prefix }}
+          task: wasm
+          toolchain: ${{ steps.rust.outputs.cachekey }}
 
       - name: Install Node.js (for wasm-bindgen-test-runner)
         uses: actions/setup-node@v7
@@ -166,7 +150,7 @@ jobs:
         id: wasm-version
         run: node scripts/wasm-version.mjs
 
-      - name: Install wasm-bindgen-cli
+      - name: 安装 wasm-bindgen-cli 和 nextest
         uses: taiki-e/install-action@v2
         with:
           tool: wasm-bindgen-cli@${{ steps.wasm-version.outputs.version }},nextest
@@ -194,11 +178,19 @@ jobs:
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
+        id: rust
         with:
           targets: x86_64-unknown-linux-musl
 
       - name: 安装 Zig 和 cargo-zigbuild
         run: bash scripts/install-zigbuild.sh
+
+      - uses: ./.github/actions/cargo-cache
+        id: cache
+        with:
+          task: release
+          toolchain: ${{ steps.rust.outputs.cachekey }}
+          build-inputs: ${{ hashFiles('scripts/install-zigbuild.sh', 'scripts/build-release-tool.sh') }}
 
       - name: 构建 Linux x86_64 发行工具
         run: bash scripts/build-release-tool.sh x86_64-unknown-linux-musl
@@ -233,6 +225,9 @@ jobs:
           path: test-tools/*
           retention-days: 1
           overwrite: true
+      - name: 保存前清除工作区成员的编译产物
+        if: steps.cache.outputs.write == 'true'
+        run: cargo clean --locked --workspace --release --target x86_64-unknown-linux-musl
 
   # =========================================================================
   # 阶段 2: 全套集成与端到端测试 (完全自闭环)
@@ -268,6 +263,9 @@ jobs:
       - build-ci-binaries
       - global-cache-e2e
     if: always()
+    permissions:
+      contents: read
+      actions: write
     steps:
       - name: Verify All Preceding CI Jobs Succeeded
         env:
@@ -284,3 +282,14 @@ jobs:
           fi
 
           echo "All required CI jobs succeeded."
+
+      # 各构建任务的缓存均已保存。PR 不检出代码，也不运行具备清理权限的脚本。
+      - uses: actions/checkout@v7
+        if: github.event_name != 'pull_request' && github.ref_type == 'branch'
+        with:
+          persist-credentials: false
+      - name: 核实本轮缓存并清理本分支的旧版本
+        if: github.event_name != 'pull_request' && github.ref_type == 'branch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/prune-cargo-cache.mjs
