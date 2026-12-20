@@ -106,6 +106,8 @@ nixcache gc --retention-days 3 --dry-run --report-format human
 
 `list` 按索引信息筛选，GC 以账本中的最近成功发布时间为准。重复成功发布会续期，读取不续期。超过指定天数才过期，仍有活跃引用的归档会保留。删除失败或超出 `--max-deletions` 的记录留待下次继续。预览结果确认后再移除 `--dry-run`。
 
+[GC Action](../actions/gc/action.yml) 默认将 `${{ github.token }}` 传给 CLI 的 `GITHUB_TOKEN`，调用方可省略 `with.github-token`。运行 GC 的任务需要 `packages: write`。要[删除包版本](https://docs.github.com/en/packages/learn-github-packages/deleting-and-restoring-a-package#packages-api-support)，还要在包的 Manage Actions access 中确认调用仓库拥有 Admin 权限。单独传入的 `artifact-key` 用于加密报告和诊断。
+
 没有内容或账本变更时，GC 仍扫描孤立归档，跳过提交。仅回收创建超过 72 小时且可确认归属的无标签历史快照。当前清单始终保留。删除上限的十分之一优先分配给历史版本，其余优先用于 NAR，两类可以借用剩余名额。
 
 `nixcache gc --check-permissions` 只创建并删除空探测版本，不执行常规清理。它不能与 `--dry-run` 同用。删除范围由保留期控制，已移除 `purge`、单独的 Blob 删除、清理严格模式和策略选择。
