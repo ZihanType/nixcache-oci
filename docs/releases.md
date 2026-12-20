@@ -4,6 +4,10 @@
 
 ## 变更记录
 
+### 尚未发布
+
+- 三个平台的原生工具固定 mimalloc 的编译时间。Apple Silicon 工具在生成 Mach-O UUID 前排除临时路径和目标文件修改时间。
+
 ### v5.0.1
 
 - `nixcache init` 和 `actions/init` 分别提示目标包为公开、企业内部可见或无法确认可见性。错误包含目标包名、排查方法和重试指引。私有性要求、初始化写入条件和缓存格式不变。
@@ -53,7 +57,7 @@
 已安装上述工具时，可在仓库根目录用 fish 复现构建和检查。
 
 ```fish
-env MACOSX_DEPLOYMENT_TARGET=11.0 CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-Lframework=$PWD/scripts/darwin" cargo zigbuild --locked --release --target aarch64-apple-darwin --bin nixcache
+bash scripts/build-release-tool.sh aarch64-apple-darwin
 set target_dir (cargo metadata --locked --no-deps --format-version 1 | jq -r .target_directory)
 node scripts/verify-darwin.mjs "$target_dir/aarch64-apple-darwin/release/nixcache"
 ```
@@ -77,6 +81,12 @@ gh workflow run test-installer.yml --ref main -f release-tag=v5.0.1
 Dependabot 检查 Cargo 和 GitHub Actions 更新。Wasm 测试运行器版本从 Cargo.lock 读取，避免绑定生成器和测试 CLI 版本不一致。升级 Worker SDK 时一并核对 `worker-build` 和 [Worker 目录](../crates/nixcache-worker/README.md)中由 npm 锁定的 `cf`、Vite 及 Cloudflare 插件，确认本地运行时可以加载生成的 Wasm。
 
 ## Release 构建
+
+三个原生工具共用[发行构建脚本](../scripts/build-release-tool.sh)。在仓库根目录运行 `bash scripts/build-release-tool.sh <目标>`，目标可选 `x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl` 或 `aarch64-apple-darwin`。
+
+脚本设置 `SOURCE_DATE_EPOCH=1`，让 mimalloc 诊断信息中的编译时间固定为 UTC 1970 年 1 月 1 日 00:00:01。这样只改文档或工作流时，提交时间不会改变工具内容。Zig 本地缓存按该值隔离，两个 ARM 发行任务的 Cargo 缓存键包含构建脚本，避免沿用旧的目标文件。
+
+Darwin 链接时额外给 Zig 传入 `-s`。Zig 计算 Mach-O UUID 时会读取符号表，其中的 `N_OSO` 记录可能含有 Rust 临时目录名和目标文件修改时间。等到 Cargo 在链接后剥离符号时，UUID 已经确定。复核可复现性时，使用相同源码、工具链和目标，在两个独立的干净环境中构建，逐字节比较完整的可执行文件，保留 UUID 和签名。
 
 包含 `target` 的 Cargo 缓存按运行平台、构建任务和实际的 `rustc --version` 分开。依赖锁文件变化时，允许回退的任务只查找同一编译器版本下的缓存。
 

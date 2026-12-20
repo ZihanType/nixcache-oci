@@ -30,10 +30,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ steps.cargo-key.outputs.prefix }}${{ hashFiles('scripts/install-zigbuild.sh', 'Cargo.lock') }}
+          key: ${{ steps.cargo-key.outputs.prefix }}${{ hashFiles('scripts/install-zigbuild.sh', 'scripts/build-release-tool.sh', 'Cargo.lock') }}
       - name: 构建 Linux ARM 工具
         run: |
-          cargo zigbuild --locked --release --target aarch64-unknown-linux-musl --bin nixcache
+          bash scripts/build-release-tool.sh aarch64-unknown-linux-musl
           target/aarch64-unknown-linux-musl/release/nixcache --version
           mkdir -p dist
           cp target/aarch64-unknown-linux-musl/release/nixcache dist/nixcache-aarch64-linux
@@ -43,9 +43,6 @@ jobs:
           path: dist/*
   build-darwin:
     runs-on: ubuntu-latest
-    env:
-      # Apple Silicon 的最低系统版本，与 Rust 的默认目标一致。
-      MACOSX_DEPLOYMENT_TARGET: '11.0'
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -65,12 +62,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ steps.cargo-key.outputs.prefix }}${{ hashFiles('scripts/darwin/**/*.tbd', 'scripts/install-zigbuild.sh', '.github/workflows/release-and-cache.yml', 'Cargo.lock') }}
+          key: ${{ steps.cargo-key.outputs.prefix }}${{ hashFiles('scripts/darwin/**/*.tbd', 'scripts/install-zigbuild.sh', 'scripts/build-release-tool.sh', '.github/workflows/release-and-cache.yml', 'Cargo.lock') }}
       - name: 交叉编译并检查 Apple Silicon 发行工具
-        env:
-          CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: -Lframework=${{ github.workspace }}/scripts/darwin
         run: |
-          cargo zigbuild --locked --release --target aarch64-apple-darwin --bin nixcache
+          bash scripts/build-release-tool.sh aarch64-apple-darwin
           mkdir -p dist
           cp target/aarch64-apple-darwin/release/nixcache dist/nixcache-aarch64-darwin
           node scripts/verify-darwin.mjs dist/nixcache-aarch64-darwin

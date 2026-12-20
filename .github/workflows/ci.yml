@@ -189,9 +189,8 @@ jobs:
       - name: 安装 Zig 和 cargo-zigbuild
         run: bash scripts/install-zigbuild.sh
 
-      - name: Build Binaries
-        run: |
-          cargo zigbuild --locked --release --target x86_64-unknown-linux-musl --bin nixcache
+      - name: 构建 Linux x86_64 发行工具
+        run: bash scripts/build-release-tool.sh x86_64-unknown-linux-musl
 
       - name: 验证并准备正式工具
         run: |
