@@ -13,4 +13,17 @@ if [[ "$target" == aarch64-apple-darwin ]]; then
   export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-Lframework=$PWD/scripts/darwin -C link-arg=-s"
 fi
 
-cargo zigbuild --locked --release --target "$target" --bin nixcache
+# 测试工具与正式工具共用编译环境，仅改变 Cargo 的目标和功能。
+case ${2:-release} in
+  release)
+    cargo zigbuild --locked --release --target "$target" --bin nixcache
+    ;;
+  test-ghcr)
+    cargo zigbuild --locked --release --target "$target" --features nixcache/test-ghcr --bin nixcache
+    cargo zigbuild --locked --release --target "$target" -p nixcache-ghcr --example ledger-fixture
+    ;;
+  *)
+    echo "未知构建模式：$2" >&2
+    exit 1
+    ;;
+esac

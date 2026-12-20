@@ -86,7 +86,7 @@ Dependabot 检查 Cargo 和 GitHub Actions 更新。Wasm 测试运行器版本�
 
 三个原生工具共用[发行构建脚本](../scripts/build-release-tool.sh)。在仓库根目录运行 `bash scripts/build-release-tool.sh <目标>`，目标可选 `x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl` 或 `aarch64-apple-darwin`。
 
-脚本设置 `SOURCE_DATE_EPOCH=1`，让 mimalloc 诊断信息中的编译时间固定为 UTC 1970 年 1 月 1 日 00:00:01。这样只改文档或工作流时，提交时间不会改变工具内容。Zig 本地缓存按该值隔离，两个 ARM 发行任务的 Cargo 缓存键包含构建脚本，避免沿用旧的目标文件。
+脚本设置 `SOURCE_DATE_EPOCH=1`，让 mimalloc 诊断信息中的编译时间固定为 UTC 1970 年 1 月 1 日 00:00:01。这样只改文档或工作流时，提交时间不会改变工具内容。Zig 本地缓存按该值隔离。x86_64 任务先校验并上传正式工具，再以 `test-ghcr` 模式构建测试工具，避免切换编译环境导致原生依赖重复编译。
 
 Darwin 链接时额外给 Zig 传入 `-s`。Zig 计算 Mach-O UUID 时会读取符号表，其中的 `N_OSO` 记录可能含有 Rust 临时目录名和目标文件修改时间。等到 Cargo 在链接后剥离符号时，UUID 已经确定。复核可复现性时，使用相同源码、工具链和目标，在两个独立的干净环境中构建，逐字节比较完整的可执行文件，保留 UUID 和签名。
 

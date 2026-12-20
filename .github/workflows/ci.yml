@@ -222,8 +222,7 @@ jobs:
       # 测试工具只供回环服务使用，不匹配发版任务的 *binary-* 选择器。
       - name: Build isolated GHCR test tools
         run: |
-          cargo zigbuild --locked --release --target x86_64-unknown-linux-musl --features nixcache/test-ghcr --bin nixcache
-          cargo zigbuild --locked --release --target x86_64-unknown-linux-musl -p nixcache-ghcr --example ledger-fixture
+          bash scripts/build-release-tool.sh x86_64-unknown-linux-musl test-ghcr
           mkdir -p test-tools
           cp target/x86_64-unknown-linux-musl/release/examples/ledger-fixture test-tools/ledger-fixture
           cp target/x86_64-unknown-linux-musl/release/nixcache test-tools/nixcache-x86_64-linux
