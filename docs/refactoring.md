@@ -1,8 +1,8 @@
-# Nix 二进制缓存重构计划
+# Nix 二进制缓存 v6 重构与验收
 
-范围包括 `nixcache-oci`、[public-nix-ci 的缓存工作流](https://github.com/ZihanType/public-nix-ci/tree/main/nix-cache) 和私有配置仓库的触发与监听接口。允许同时修改工具、存储格式和调用方，无需保留旧入口。本文记录 v6.0.0 的重构计划，当前用法见[操作手册](operations.md)。先完成索引、工作流和发行改造并验收生产缓存，再单独验证系统预热能否复用已发布结果。
+[工具 v6.0.1](https://github.com/ZihanType/nixcache-oci/releases/tag/v6.0.1)、[消费端工作流](https://github.com/ZihanType/public-nix-ci/tree/main/nix-cache)和私有触发方按同一套约定运行。使用步骤见[操作手册](operations.md)，原始计划见[设计时的记录](https://github.com/ZihanType/nixcache-oci/blob/1067f6c/docs/refactoring.md)。[系统预热复用](#系统预热的复用实验另行开展)单独验证。
 
-## 优先处理重复读取和多余写入
+## 旧版基线和改动依据
 
 2026-12-20 核对使用 v5.0.1 的五次定时预热。工作流总耗时中位数为 430 秒，发布步骤为 50 秒。按 Rust 进度日志，读取分片合计占发布命令耗时的 71.8%。两平台并行，发布必须等两边完成。
 
@@ -14,7 +14,7 @@
 | [50532747597](https://github.com/ZihanType/public-nix-ci/actions/runs/50532747597) | 943 | 20 | 32.694 秒 | 46.465 秒 |
 | [50499800622](https://github.com/ZihanType/public-nix-ci/actions/runs/50499800622) | 939 | 28 | 31.314 秒 | 47.129 秒 |
 
-1. 让 [proxy](../actions/proxy/action.yml) 和 [capture](../actions/capture/action.yml) 在同一 Runner 共用 `NIXCACHE_METADATA_CACHE_DIR`。仅复用按摘要、大小和结构校验的不可变元数据。可变入口、包可见性和删除确认实时读取。损坏副本回源，不缓存 NAR 和凭据。为捕获分别记录闭包计算、分片读取、官方查询和上传的耗时与请求数。发布使用另一台 Runner，单独测量冷读。
+1. [proxy](../actions/proxy/action.yml) 和 [capture](../actions/capture/action.yml) 在同一 Runner 共用 `NIXCACHE_METADATA_CACHE_DIR`。仅复用按摘要、大小和结构校验的不可变元数据。可变入口、包可见性和删除确认实时读取。损坏副本回源，不缓存 NAR 和凭据。为捕获分别记录闭包计算、分片读取、官方查询和上传的耗时与请求数。发布使用另一台 Runner，单独测量冷读。
 2. 每个平台只传一份加密构建回执，保留一天。独立闭包文件重复了回执的 `capture`，发布与验收都可使用同一回执。认证加密绑定仓库、运行、原始尝试、平台及输入标识，解密后继续独立验签。保留复用同一运行成功任务的能力。
 3. [一次无过期路径的 GC](https://github.com/ZihanType/public-nix-ci/actions/runs/50545563858) 仍用 4.278 秒写账本和提交索引。保留孤立 NAR 扫描。索引和账本业务内容都没变且无待处理删除时，跳过时间戳更新和提交，报告零上传。
 4. [存储统计](../crates/nixcache/src/inventory.rs) 改为每完成一项即补入下一项，先维持八路并发。以[扫描 2,230 个版本、发出 6,976 次请求的运行](https://github.com/ZihanType/public-nix-ci/actions/runs/50550948962)为基线。保留请求预算、生产优先、实际大小核验、末尾快照复查和失败时的部分报告。
@@ -37,7 +37,7 @@
 
 ### 在其他机器解密附件
 
-`nixcache artifact` 首次配置时生成随机附件密钥，写入当前用户的凭据库与消费仓库的 GitHub Actions Secret。另用用户交互输入的密码生成 age 加密备份 `artifact-key.age`，在私有配置仓库同步。密码和明文密钥不得进入命令行参数、日志、Git 或 Nix store。新机器仅需导入一次备份，macOS 使用钥匙串，Linux 使用 Secret Service。无凭据库时允许交互解密。测试错误密码、上下文不匹配、篡改、重复初始化和导入失败。
+`nixcache artifact` 首次配置时生成随机附件密钥，写入当前用户的凭据库与消费仓库的 GitHub Actions Secret。另用用户交互输入的密码生成 age 加密备份 `artifact-key.age`，在私有配置仓库同步。密码和明文密钥不得进入命令行参数、日志、Git 或 Nix store。新机器运行 `nixcache artifact import-key artifact-key.age`，按提示输入密码。macOS 使用钥匙串，Linux 使用 Secret Service。无凭据库时按[附件解密步骤](operations.md#加密附件)随用随解。
 
 ## 缓存协议由工具维护，运行策略由调用方决定
 
@@ -50,40 +50,51 @@
 | 读取网关 | 客户端认证、允许的上游、交付模式、线上探针预算和部署 | GHCR 鉴权、确认缺失、执行回源、Range、重试和重定向 | 去掉两份范围与重试逻辑。仅明确缺失可回源，权限或索引故障不能伪装成缺失 |
 | 上传计量 | 预期平台与操作、展示位置 | 按操作、平台、运行尝试核对来源，去重成功任务，报告缺失记录 | 修改步骤标题不改变计量。缺失文件不能被计为零 |
 
-目前[消费者关闭了核心回源](https://github.com/ZihanType/public-nix-ci/blob/f60bb3c/nix-cache/cloudflare.config.ts#L19-L20)，在 [JavaScript](https://github.com/ZihanType/public-nix-ci/blob/f60bb3c/nix-cache/worker-read.mjs) 中再次实现范围校验和退避。将官方回源交给 Rust 前，用消费者测试验证仅允许固定官方地址、跳转限制、206 长度、416 响应和故障状态。消费者认证通过后才进入读取核心，客户端口令不传给上游。
+[旧版 JavaScript 网关](https://github.com/ZihanType/public-nix-ci/blob/f60bb3c/nix-cache/worker-read.mjs)和 Rust 核心各自处理回源、范围和退避，修改一处容易漏掉另一处。现在消费者先认证客户端，再由 [Rust 核心](../crates/nixcache-worker/src/lib.rs)读取缓存并处理官方回源。消费者检查响应状态和临时直链的目的地址。客户端口令不会转给上游。同一个 Worker 实例只保留最近使用的一组只读客户端和元数据，凭据或配置变化时一并替换。
 
-[Worker](../crates/nixcache-worker/src/lib.rs) 每个请求创建 OCI 客户端。先统计鉴权次数和重复分片请求，再在同一实例内按目标、凭据和权限隔离复用有效令牌。验证轮换、401 失效、并发请求、跨域跳转和原生流式传输。
+[发布](../crates/nixcache/src/promote.rs)和[回收](../crates/nixcache/src/retention.rs)共用[快照读取和提交](../crates/nixcache/src/snapshot.rs)，[回执](../crates/nixcache/src/receipt.rs)独立复核捕获结果。GC 先提交逻辑移除，读回确认后删除，最后提交检查点。仓库与凭据由 [CLI 参数类型](../crates/nixcache/src/options.rs)统一解析。已移除且可能影响写入或删除目标的输入仍显式报错。
 
-### 工具内部的拆分
+## 分片数量的取舍
 
-- 按 [ADR-0008](adr/0008-ghcr-only.md) 仅支持 GHCR，移除未使用的注册表抽象、环境变量别名和兼容分支。保留原生和 Wasm 传输、回环测试服务、公开匿名读取和私有鉴权。
-- 从 [retention.rs](../crates/nixcache/src/retention.rs) 提取共享快照读取与提交，让 [promote.rs](../crates/nixcache/src/promote.rs) 负责发布，[receipt.rs](../crates/nixcache/src/receipt.rs) 收集和校验回执。GC 先提交逻辑移除，读回确认后删除，最后提交检查点。保留[显式初始化](adr/0016-initialize-cache-explicitly.md)。
-- 收拢 [main.rs](../crates/nixcache/src/main.rs) 的仓库与凭据解析，用明确的类型表示包可见性。分别测试匿名读、私有读写、权限不明的 404、未知可见性和生产工具拒绝测试地址。令牌不得进入日志或调试输出。
-- [复合 Action](../actions) 保留安装、GitHub 输出、跨任务文件传递和秘密文件清理。去掉旧参数别名和重复解析，继续拒绝可能导致写错目标或误删数据的输入。用 `node --test test/*.test.mjs` 验证带空格和引号的参数、安装失败清理、代理启停和重跑计量。
+[旧版格式](adr/0011-publish-one-cache-across-platforms.md)有 1,024 个逻辑分片，并通过清单注解引用独立账本清单。运行 50639592369 仅 Linux 捕获就覆盖 930 个逻辑分片，按需取回仍要发出大量请求。v10 采用 32 片，按 [ADR-0018](adr/0018-commit-index-and-ledger-together.md) 在同一份 OCI 清单中提交根索引、账本和非空分片。读取产物无需下载账本，纯续期只写账本和清单。NAR 仍按摘要独立管理。
 
-## 用真实读写负载选择下一版格式
+[规模模拟](../test/test-sharding-scale-simulation.sh)使用 10,000 条合成记录。单文件、32 片、64 片、1,024 片的总量依次为 551,267、567,079、573,369、967,558 字节。另外，将升级前同一批 2,568 条生产记录按路径哈希排序、分桶，对每个非空桶独立编码并用 Zstandard 级别 3 压缩，结果如下。这里仅计算条目，未计入生产分片封装。
 
-[ADR-0011](adr/0011-publish-one-cache-across-platforms.md) 保留了 1,024 个分片，并通过清单注解引用账本清单。运行 50639592369 的 Linux 捕获集合已覆盖 930 个逻辑分片，仅按需读取仍会访问大量分片。优先试验 32 片，同时对照 64 片、单文件和现行格式。32 片可将该次全读的分片 GET 从 945 次降至最多 32 次，代价是小更新可能重写更多字节。
+| 逻辑分片数 | 非空分片数 | 最大分片（字节） | 总计（字节） |
+| ---: | ---: | ---: | ---: |
+| 1 | 1 | 709,961 | 709,961 |
+| 32 | 32 | 36,600 | 948,296 |
+| 64 | 64 | 25,236 | 1,003,016 |
+| 1,024 | 945 | 12,104 | 1,312,887 |
 
-- 按 [ADR-0018](adr/0018-commit-index-and-ledger-together.md) 在同一份 OCI 生产清单中直接引用根索引、独立账本层和内容分片，取消单独的账本标签。读端无需下载账本。纯续期只写账本和清单，保留未变化的内容层。NAR 仍按摘要独立管理。
-- 用[规模模拟](../test/test-sharding-scale-simulation.sh)比较分片分布与压缩体积，在回环 GHCR 和隔离的真实缓存包测单路径冷读、完整闭包、热读、少量更新、纯续期和 GC。记录请求、实际上传量、峰值内存和耗时，单列 Worker 的冷读成本。移除目前仅用于模拟和测试的 Bloom Filter。
-- 在隔离的真实 GHCR 包和本地 Worker 上对比各方案。在现有资源和请求预算内，先看客户端冷读和完整下载体验，再看 CI 总耗时，最后看元数据上传量。对照签名、引用、归档摘要、共享 NAR 与回收候选。用 `bash test/test-e2e.sh` 验证首次初始化、损坏账本拒写、跨平台冲突和中断恢复。
+32 片限制了全读请求数，也避免查询单条记录就下载整个索引。代价是单次冷读和小更新可能多传字节。四种布局只做了同数据压缩对照，尚无四组独立 GHCR 包和 Worker 的端到端对照。
 
-### 分片模拟结果
+### 清空旧包、原名重建前后的实测
 
-本机使用 10,000 条合成记录，比较同一组条目的独立压缩体积。单文件、32 片、64 片、1,024 片的总量依次为 551,267、567,079、573,369、967,558 字节。32 片最大分片为 19,957 字节，64 片为 11,100 字节。v10 先用 32 片限制冷读请求数量。该模拟不包含网络耗时，不能据此推断真实客户端的下载速度。
+同一台机器通过原生客户端读取 GHCR，先读取清单，再取第一个非空分片，最后用八路并发重新读取全部非空分片。各阶段独立计时，各测一次。
 
-## 工具发行单独优化
+| 版本 | 条目 | 清单 | 首个分片 | 全部分片 GET | 全部分片压缩字节 | 全部分片耗时 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| v5 | 2,568 | 3.657 秒 | 1.324 秒 | 945 | 1,343,727 | 102.007 秒 |
+| v6.0.1 | 2,142 | 1.660 秒 | 1.237 秒 | 32 | 684,488 | 4.049 秒 |
 
-沿用 [Cargo 缓存实测](ci-cache.md) 选定的策略，跟踪缓存大小、排队、编译和安装验收耗时。[一次正式发行](https://github.com/ZihanType/nixcache-oci/actions/runs/50637388194)中静态检查耗时 97 秒，随后 x86_64 工具构建耗时 339 秒。试验让两者并行，比较总耗时和失败运行的额外计算量。真实 GHCR 测试只在可信发行工作流中获得写权限，发布仍等待全部门禁通过。
-
-保持正式工具与 `test-ghcr` 隔离。单独记录 ARM64 合并构建耗时和 [Apple Silicon 真机验证](releases.md#手动验证-macos-发行标签)的等待时间。
+重建后条目减少，网络条件也可能变化。数据仅反映两次元数据读取，未经过线上 Worker，未下载 NAR，不能用来推算整体构建或日常下载的加速倍数。
 
 ## 正式发行与生产验收
 
-1. 隔离验证通过后发布 v6.0.0，核对发行清单和消费端所有固定版本。消费端的临时分支也可能指向生产包，必须核对测试包的实际目标。
-2. 依照[长期切换规则](adr/0017-rebuild-cache-under-the-same-name.md)暂停调度，等旧任务全部退出，切换消费端工作流。按[操作手册](operations.md#从旧版切换)预览并单独确认清空旧包，核实删除生效后用原名 `ghcr.io/zihantype/public-nix-ci-private/nix-cache` 手动初始化。只有确认包为私有、匿名读取被拒绝且读写权限正确后才能继续。切换期间接受短暂读取中断，旧网关可能返回 502，沿用现有错误处理。
-3. 以 `prewarm=false`、`verify_closures=true` 构建并发布两个平台，在 Runner 内完成完整闭包验收。沿用原地址、客户端认证和临时直链模式部署 Worker，逐平台验证小型探针后恢复调度。私有仓库推送会立即派发构建，待新版接收端可用后再推送触发方的修改，核对公开标题、监听命令和该次构建结果。
+静态检查和 x86_64 工具构建并行，正式发布仍等待全部检查通过。保留[发行清单和真机验收](releases.md)以及[编译缓存策略](ci-cache.md)。[首次生产发布](https://github.com/ZihanType/public-nix-ci/actions/runs/50651441520)暴露了满分片时清单上限少算账本的问题。[v6.0.1](https://github.com/ZihanType/nixcache-oci/actions/runs/50658324878)已覆盖 34 层提交和读回，继续拒绝第 35 层。[Apple Silicon 验收](https://github.com/ZihanType/nixcache-oci/actions/runs/50659161015)通过。
+
+2026-12-21 按[长期切换规则](adr/0017-rebuild-cache-under-the-same-name.md)暂停调度，清空旧包、原名重建。[初始化](https://github.com/ZihanType/public-nix-ci/actions/runs/50651215790)发现新包公开时仅写入空标记并停止。在 GitHub 将包改为私有，确认匿名读取被拒绝后重新初始化。修复清单上限后沿用此次初始化的包。
+
+[首次完整验收](https://github.com/ZihanType/public-nix-ci/actions/runs/50659199033)关闭预热，启用 `verify_closures`。Linux 和 macOS 统一发布后都通过远端探针下载与验签。随后在 Runner 内验证两个平台的全部运行时闭包，用时 183 秒。检查公开日志未发现私有提交或锁文件摘要，匹配到的 Store 路径均来自 Nix 安装步骤。
+
+[Worker 部署](https://github.com/ZihanType/public-nix-ci/actions/runs/50664276355)沿用原地址、客户端认证与临时直链模式。部署前用只读凭据检查私有包，部署后两个平台都通过未授权访问拒绝、探针下载与签名验证，随后恢复调度。
+
+[私有仓库触发的常规构建](https://github.com/ZihanType/public-nix-ci/actions/runs/50664506432)按随机关联码精确监听，历时 306 秒。Linux 和 macOS 的捕获各命中 32 个本机分片，分片读取用时分别为 0.031 和 0.032 秒，均未额外发出分片 GET。另一台 Runner 的发布步骤用时 17 秒，其中 32 次分片 GET 用时 1.529 秒，只重写两个分片。该次没有更新锁文件，和上面的定时预热工作量不同。
+
+[生产 GC](https://github.com/ZihanType/public-nix-ci/actions/runs/50664567782)使用 [Action 默认令牌](../actions/gc/action.yml)读取私有包并扫描孤立归档和历史快照。没有过期项，未发出写入或删除请求，计量为 0 字节。随后使用同一 Action 的 [空探针权限验证](https://github.com/ZihanType/public-nix-ci/actions/runs/50665284234)，省略 `with.github-token`，成功创建、删除专用空版本并确认其已消失。
+
+[存储盘点](https://github.com/ZihanType/public-nix-ci/actions/runs/50664583831)在 98 秒内完成，汇总可核算占用 12.19 GB，明细按密文保存。扫描时包中有 1,896 个版本，旧版基线有 2,230 个版本，不能直接比较并发策略的收益。
 
 ## 系统预热的复用实验另行开展
 
