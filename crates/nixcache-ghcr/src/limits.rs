@@ -38,8 +38,8 @@ impl Default for OciReadLimits {
             max_streamed_blob_bytes: 16 * 1024 * 1024 * 1024,
             max_index_uncompressed_bytes: 64 * 1024 * 1024,
             max_image_index_descriptors: 1024,
-            // 全局索引保留根层及每一个非空分片的 OCI 引用。
-            max_manifest_layers: NUM_SHARDS as u64 + 1,
+            // v10 的根索引、独立账本各占一层，另有全部非空分片。
+            max_manifest_layers: NUM_SHARDS as u64 + 2,
             max_shard_entries: 500_000,
             max_gc_roots: 500_000,
             max_parallel_index_reads: 16,

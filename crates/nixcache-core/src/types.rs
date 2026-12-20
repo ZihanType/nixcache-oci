@@ -970,7 +970,7 @@ impl<'de> Deserialize<'de> for IndexEntry {
 pub struct ShardDescriptor {
     /// 分片前缀编号 (0..31)
     pub shard_id: u16,
-    /// 对应的 2 字符 Nix Base32 前缀 (如 "0a", "s6")
+    /// 对应的单字符 Nix Base32 前缀 (如 "0", "s")
     pub prefix: String,
     /// 该分片的数据 Blob OCI 内容寻址散列
     pub blob_digest: String,

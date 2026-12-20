@@ -44,7 +44,7 @@ runs:
       if: always() && inputs.metrics == 'true'
       uses: actions/upload-artifact@v7
       with:
-        # 沿用 report 的 prepare-step 来源和七天计量保留期。
+        # 初始化计量由 report 的 prepare-job 核对，保留七天。
         name: nixcache-upload-prepare-attempt-${{ github.run_attempt }}
         path: ${{ runner.temp }}/nixcache-init.jsonl
         retention-days: 7

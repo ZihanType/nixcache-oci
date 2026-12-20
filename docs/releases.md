@@ -4,6 +4,11 @@
 
 ## 变更记录
 
+### v6.0.1
+
+- 修复全部 32 个分片非空时无法发布和读取的问题。v10 生产清单需容纳根索引、账本以及 32 个分片，共 34 层。新增完整清单的提交和读取测试，并验证第 35 层仍被拒绝。发布端和读取端都应使用修复版。
+- v6.0.0 的首次发布若在提交清单前失败，保留已经初始化的包并使用修复版重新构建。未提交的分片不会成为生产入口。
+
 ### v6.0.0
 
 - 索引升级为 v10，按 32 片存储。一次提交根索引、独立账本层和内容分片。按[切换流程](operations.md#从旧版切换)清空旧包、原名重建，所有调用方和 Worker 一起升级。
@@ -77,7 +82,7 @@ node scripts/verify-darwin.mjs "$target_dir/aarch64-apple-darwin/release/nixcach
 在 Actions 中选择[验证发行二进制直接安装](../.github/workflows/test-installer.yml)，从 main 手动运行并填入完整发行标签。也可在命令行运行。
 
 ```fish
-gh workflow run test-installer.yml --ref main -f release-tag=v5.0.1
+gh workflow run test-installer.yml --ref main -f release-tag=v6.0.1
 ```
 
 `macos-26` Runner 检出该标签，按清单下载工具并核对 SHA-256，执行 `codesign --verify --strict`、`nixcache --version` 和 `nixcache --help`。随后通过 `nixcache list` 匿名读取按运行编号生成的 GHCR 路径。仅接受索引缺失或 `https://ghcr.io/token` 对未知包的匿名令牌请求明确返回 403。其他 HTTP 错误、证书错误和连接失败都会阻止通过。整个任务无需编译工具、访问生产缓存或授予写入权限。此检查独立于自动发行，原因见[架构决策](adr/0013-cross-compile-darwin-on-linux.md)。
@@ -125,7 +130,7 @@ Worker 在交给 `wasm-bindgen` 前需要保留 `target_features` 段，因此�
 
 ## 回收日志与审计
 
-`nixcache gc` 默认仍逐行输出 JSON；`--report-format human` 显示完整 store 路径、关联归档大小、共享引用、索引移除及每个版本删除请求的结果，同时写入 Actions Summary。`--report-file <路径>`（或 `NIXCACHE_GC_REPORT_FILE`）将同一份结构化事件写成 JSONL；`gc` Action 自动启用人类输出，并通过 `report-file` 输出提供文件路径，调用方可使用 `actions/upload-artifact` 保存附件。
+`nixcache gc` 默认仍逐行输出 JSON；`--report-format human` 显示完整 store 路径、关联归档大小、共享引用、索引移除及每个版本删除请求的结果，同时写入 Actions Summary。`--report-file <路径>`（或 `NIXCACHE_GC_REPORT_FILE`）将同一份结构化事件写成 JSONL；`gc` Action 仅公开汇总数量和大小，通过 `report-file` 输出提供加密文件路径，调用方可使用 `actions/upload-artifact` 保存附件。
 
 大小按 GHCR 实际保存的 NAR 归档表示核算，以内容摘要去重，KB/MB/GB 按 1024 进位。已不存在的版本只确认账本，不重复计入本次删除量；接口已接受删除、最终确认版本消失和后台物理空间回收分别说明。Summary 最多列出 200 条明细，完整列表见步骤日志及报告附件。失败时保留已确认请求，不把尚未完成的计划写成已删除。
 

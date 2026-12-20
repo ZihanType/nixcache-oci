@@ -1,5 +1,5 @@
 use nixcache_ghcr::{
-    CacheIndexRoot, IndexEntry, MockRouterTransport, NarDigest, NarInfoMeta, OciClient,
+    CacheIndexRoot, IndexEntry, MockRouterTransport, NUM_SHARDS, NarDigest, NarInfoMeta, OciClient,
     OciDescriptor, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch,
 };
 
@@ -97,6 +97,55 @@ async fn sharded_root_and_shard_data_round_trip() {
         indexes
             .commit("cache-index", &wrong_repo, &descriptor_for_ledger())
             .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn all_shards_plus_root_and_ledger_fit_the_production_manifest() {
+    let client = OciClient::with_transport(
+        "ghcr.io",
+        "test/repo",
+        "",
+        true,
+        MockRouterTransport::default(),
+        Default::default(),
+    )
+    .unwrap();
+    let mut root = CacheIndexRoot::new("test/repo", "ghcr.io");
+    for shard in &mut root.shards {
+        let id = shard.shard_id;
+        *shard = ShardDescriptor::new(
+            id,
+            format!("sha256:{id:064x}"),
+            10,
+            20,
+            1,
+            format!("sha256:{:064x}", id + 1),
+        )
+        .unwrap();
+    }
+    root.recalculate_merkle_root().unwrap();
+    let indexes = client.indexes();
+    indexes
+        .commit("cache-index", &root, &descriptor_for_ledger())
+        .await
+        .unwrap();
+    let (mut manifest, _) = indexes
+        .get_image_manifest("cache-index")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(manifest.layers.len(), NUM_SHARDS + 2);
+    let restored = indexes
+        .decode_root_manifest(&manifest, "cache-index")
+        .await
+        .unwrap();
+    assert_eq!(restored.shards, root.shards);
+    manifest.layers.push(descriptor_for_ledger());
+    assert!(
+        manifest
+            .validate_for(client.limits(), "cache-index")
             .is_err()
     );
 }
