@@ -34,7 +34,7 @@ pub struct NarInfoLookupResult {
     pub self_healed: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerProxyConfig {
     pub repo: String,
     pub baseline_tag: String,
@@ -70,6 +70,7 @@ pub struct RemoteStatus {
     pub generated: String,
 }
 
+#[derive(Clone)]
 pub struct CacheStore {
     oci_client: WorkerOciClient,
     config: WorkerProxyConfig,
@@ -82,11 +83,7 @@ impl CacheStore {
         let baseline_ttl_ms = config.baseline_ttl_secs as f64 * 1000.0;
         Self {
             oci_client,
-            state: WorkerState::for_target(
-                &config.repo,
-                &config.baseline_tag,
-                config.baseline_ttl_secs,
-            ),
+            state: Arc::new(WorkerState::new()),
             config,
             baseline_ttl_ms,
         }

@@ -5,7 +5,7 @@ use http::{HeaderMap, header::WWW_AUTHENTICATE};
 use crate::error::OciError;
 
 /// 不允许凭据通过 `Debug`、`Display` 或序列化路径泄漏的秘密值。
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SecretToken(String);
 
 impl SecretToken {
@@ -19,7 +19,7 @@ impl SecretToken {
 }
 
 /// GitHub 认证凭据。未指定用户名时，GHCR 的 Basic 认证使用 token 作为用户名。
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RegistryCredentials {
     username: Option<String>,
     secret: Option<SecretToken>,

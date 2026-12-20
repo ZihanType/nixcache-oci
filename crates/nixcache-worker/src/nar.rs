@@ -1,4 +1,8 @@
 // Fetch 的正文始终保留为平台 ReadableStream。Wasm 只处理认证、范围和重定向。
+use http::{HeaderMap, StatusCode};
+use nixcache_ghcr::range::{range_headers, validate_partial};
+use worker::{EncodeBody, Error, Headers, Method, Request, Response, Result, Url};
+
 use crate::{
     store::WorkerOciClient,
     transport::{
@@ -6,9 +10,6 @@ use crate::{
         is_redirect_status,
     },
 };
-use http::{HeaderMap, StatusCode};
-use nixcache_ghcr::range::{range_headers, validate_partial};
-use worker::{EncodeBody, Error, Headers, Method, Request, Response, Result, Url};
 
 fn unavailable() -> Error {
     Error::from("NAR unavailable")
@@ -85,7 +86,8 @@ pub(crate) async fn download(
             continue;
         }
         if is_redirect_status(status) {
-            if hops >= MAX_REDIRECTS {
+            // 官方上游只能访问固定地址。GHCR 对象存储才允许经过验证的跳转。
+            if client.is_none() || hops >= MAX_REDIRECTS {
                 return Err(unavailable());
             }
             hops += 1;

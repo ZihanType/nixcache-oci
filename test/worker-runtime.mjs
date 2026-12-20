@@ -114,8 +114,10 @@ function fixture(populated) {
 const empty = fixture(false);
 const published = fixture(true);
 let current = published;
+let rejectOnce = false;
 let failHead = false;
 let failRoot = false;
+let official;
 let cancelled = 0;
 const calls = [];
 const range = { Range: 'bytes=1-4', 'If-Range': '"etag"' };
@@ -133,9 +135,14 @@ globalThis.fetch = async request => {
       status: 206, headers: { 'Content-Length': '4', 'Content-Range': 'bytes 1-4/10' },
     });
   }
+  if (host === 'cache.nixos.org') {
+    assert.equal(headers.has('Authorization'), false);
+    return official(request);
+  }
   if (host !== 'ghcr.io') throw new Error('禁止外部请求');
   if (pathname === '/token') return Response.json({ token: 'registry-bearer' });
-  if (!headers.has('Authorization')) {
+  if (!headers.has('Authorization') || (rejectOnce && pathname.endsWith('/' + digest(sha(archive))))) {
+    rejectOnce = false;
     return new Response('unauthorized', {
       status: 401, headers: { 'WWW-Authenticate': 'Bearer realm="https://ghcr.io/token"' },
     });
@@ -174,6 +181,7 @@ assert.equal(calls.length, 0, '同一实例复用已校验元数据');
 
 const partial = await read(nar, {}, range);
 assert.equal(partial.status, 206);
+assert.ok(!calls.some(req => new URL(req.url).pathname === '/token'), '读取 NAR 复用同一凭据的有效令牌');
 assert.equal(partial.headers.get('content-range'), 'bytes 1-4/10');
 assert.equal(partial.headers.get('x-nixcache-stream'), 'native');
 assert.equal(await partial.text(), '2345');
@@ -189,6 +197,32 @@ assert.equal(direct.headers.get('location'), cdn);
 assert.equal(await direct.text(), '');
 assert.equal(calls.some(request => request.url === cdn), false);
 assert.equal(cancelled, 2);
+
+rejectOnce = true;
+assert.equal((await read(nar, { NIXCACHE_NAR_DELIVERY: 'redirect' }, range)).status, 307);
+assert.equal(calls.filter(req => new URL(req.url).pathname === '/token').length, 1, '401 后仅刷新一次令牌');
+
+assert.equal((await read(info, { GITHUB_TOKEN: 'rotated' })).status, 200);
+assert.equal(calls.find(req => new URL(req.url).pathname === '/token').headers.get('Authorization'), 'Basic ' + btoa('tester:rotated'));
+const fallback = { NIXCACHE_UPSTREAM_CACHES: 'https://cache.nixos.org' };
+const missing = 'nar/another.nar.xz';
+let upstreamCount = 0;
+official = request => {
+  assert.equal(request.url, 'https://cache.nixos.org/' + missing);
+  assert.equal(request.headers.get('If-Range'), range['If-Range']);
+  if (++upstreamCount < 3) return new Response(null,{status:503});
+  return new Response('2345', {status:206,headers:{'Content-Range':'bytes 1-4/10','Content-Length':'4'}});
+};
+assert.equal((await read(missing, fallback, {...range, Authorization:'Basic client'})).status,206);
+assert.equal(upstreamCount,3);
+for (const [status,headers,expected] of [
+  [206,{'Content-Range':'bytes 1-4/10','Content-Length':'1'},502],
+  [307,{Location:cdn},502],[416,{'Content-Range':'bytes */10'},416],[404,{},404],[403,{},502],
+]) {
+  official = () => new Response(null,{status,headers});
+  assert.equal((await read(missing,fallback,range)).status,expected);
+  assert.ok(calls.every(req => req.url !== cdn));
+}
 
 // 切换包及标签后不能沿用原实例命中的条目，且故障不能冒充 404。
 assert.equal((await read(info, { NIXCACHE_REPO: 'other/repo' })).status, 502);

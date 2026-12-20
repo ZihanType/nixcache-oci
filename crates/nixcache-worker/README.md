@@ -30,7 +30,7 @@ and npm run dev
 | --- | --- |
 | `NIXCACHE_BASELINE_TAG` | 默认为 `cache-index`，全部平台共用。 |
 | `NIXCACHE_INDEX_TTL` | 内存索引的有效秒数，默认为 30。 |
-| `NIXCACHE_UPSTREAM_CACHES` | 未命中的上游缓存，支持空白或逗号分隔。调用方自行处理回退时设为空字符串。 |
+| `NIXCACHE_UPSTREAM_CACHES` | 明确缺失时允许回源到 `https://cache.nixos.org`，空字符串关闭回源。禁止重定向到其他上游。 |
 | `NIXCACHE_NAR_DELIVERY` | `proxy` 通过 Worker 转发内容，`redirect` 允许返回临时下载链接。 |
 
 ## 接入私有缓存

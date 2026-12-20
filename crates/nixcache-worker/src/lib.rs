@@ -5,6 +5,8 @@ mod transport;
 
 pub use error::WorkerStoreError;
 mod nar;
+use std::cell::RefCell;
+
 use http::HeaderMap;
 use nar::download;
 use nixcache_core::{CACHE_INDEX_VERSION, StoreHash};
@@ -50,14 +52,19 @@ pub fn get_worker_config(env: &Env) -> Result<WorkerProxyConfig> {
 
     let upstream_str = env
         .var("NIXCACHE_UPSTREAM_CACHES")
-        .or_else(|_| env.var("NIXCACHE_UPSTREAM"))
         .map(|v| v.to_string())
         .unwrap_or_else(|_| "https://cache.nixos.org".to_string());
     let upstream_caches = parse_upstream_list(&upstream_str);
+    if upstream_caches
+        .iter()
+        .any(|url| url != "https://cache.nixos.org")
+        || upstream_caches.len() > 1
+    {
+        return Err(worker::Error::from("only cache.nixos.org is supported"));
+    }
 
     let baseline_ttl_secs = env
         .var("NIXCACHE_INDEX_TTL")
-        .or_else(|_| env.var("NIXCACHE_BASELINE_TTL"))
         .ok()
         .and_then(|v| v.to_string().parse().ok())
         .unwrap_or(DEFAULT_INDEX_TTL_SECS);
@@ -70,35 +77,44 @@ pub fn get_worker_config(env: &Env) -> Result<WorkerProxyConfig> {
     })
 }
 
+// 每个 Worker 实例只保留最近使用的一组只读客户端和元数据。凭据变化时一并替换。
+thread_local! {
+    static READ_CLIENT: RefCell<Option<(RegistryCredentials, CacheStore)>> = const { RefCell::new(None) };
+}
+
 fn get_store(env: &Env) -> Result<CacheStore> {
     let config = get_worker_config(env)?;
     let github_token = env
         .secret("GITHUB_TOKEN")
-        .or_else(|_| env.secret("NIXCACHE_AUTH_TOKEN"))
         .or_else(|_| env.var("GITHUB_TOKEN"))
-        .or_else(|_| env.var("NIXCACHE_AUTH_TOKEN"))
         .map(|v| v.to_string())
         .unwrap_or_default();
-    let registry_username = env
-        .var("REGISTRY_USERNAME")
-        .or_else(|_| env.var("OCI_USERNAME"))
-        .ok()
-        .map(|v| v.to_string());
+    let registry_username = env.var("REGISTRY_USERNAME").ok().map(|v| v.to_string());
     let credentials = match registry_username {
         Some(username) => RegistryCredentials::with_username(username, github_token),
         None => RegistryCredentials::new(github_token),
     };
 
-    let oci_client = WorkerOciClient::with_transport(
-        GHCR_HOST,
-        &config.repo,
-        credentials,
-        false,
-        WorkerFetchTransport,
-        OciReadLimits::default(),
-    )
-    .map_err(WorkerStoreError::from)?;
-    Ok(CacheStore::new(oci_client, config))
+    READ_CLIENT.with(|slot| {
+        if let Some((previous, store)) = slot.borrow().as_ref()
+            && previous == &credentials
+            && store.config() == &config
+        {
+            return Ok(store.clone());
+        }
+        let oci_client = WorkerOciClient::with_transport(
+            GHCR_HOST,
+            &config.repo,
+            credentials.clone(),
+            false,
+            WorkerFetchTransport,
+            OciReadLimits::default(),
+        )
+        .map_err(WorkerStoreError::from)?;
+        let store = CacheStore::new(oci_client, config);
+        slot.replace(Some((credentials, store.clone())));
+        Ok(store)
+    })
 }
 
 #[event(fetch)]

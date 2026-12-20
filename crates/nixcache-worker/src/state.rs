@@ -63,36 +63,18 @@ pub struct CachedShardEntry {
 
 /// 一个读取目标独占索引、分片和健康状态，进行中的请求始终持有原目标。
 pub struct WorkerState {
-    repo: String,
-    tag: String,
-    ttl_secs: u64,
     pub mem_baseline_cache: ArcSwapOption<CachedBaselineEntry>,
     pub mem_shard_cache: SccHashMap<u16, Arc<CachedShardEntry>>,
     pub remote_status: ArcSwap<RemoteHealthState>,
 }
 
-// 一个实例通常只读取一个包。切换目标时替换整个状态，避免无限保留旧包。
-static GLOBAL_STATE: ArcSwapOption<WorkerState> = ArcSwapOption::const_empty();
-
 impl WorkerState {
-    pub fn for_target(repo: &str, tag: &str, ttl_secs: u64) -> Arc<Self> {
-        if let Some(state) = GLOBAL_STATE.load_full()
-            && state.repo == repo
-            && state.tag == tag
-            && state.ttl_secs == ttl_secs
-        {
-            return state;
-        }
-        let state = Arc::new(Self {
-            repo: repo.into(),
-            tag: tag.into(),
-            ttl_secs,
+    pub fn new() -> Self {
+        Self {
             mem_baseline_cache: ArcSwapOption::from(None),
             mem_shard_cache: SccHashMap::new(),
             remote_status: ArcSwap::from_pointee(RemoteHealthState::default()),
-        });
-        GLOBAL_STATE.store(Some(state.clone()));
-        state
+        }
     }
 
     /// 更新远端 GHCR 健康度状态
