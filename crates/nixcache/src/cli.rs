@@ -3,6 +3,7 @@ use std::{num::NonZeroUsize, path::PathBuf};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 
 use crate::{
+    artifact::Artifact,
     env::Env,
     nix::{CaptureMode, ParallelExportConfig},
     options::{
@@ -24,6 +25,9 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// 管理 CI 附件密钥与加密文件
+    #[command(subcommand)]
+    Artifact(Artifact),
     /// 枚举 GHCR 可读版本并按内容摘要统计实际保存大小
     Inventory {
         #[command(flatten)]

@@ -6,15 +6,24 @@ exports:
   - targets: [ arm64-macos ]
     symbols: [ _CFArrayCreate,
                _CFDataCreate,
+               _CFDataGetBytePtr,
+               _CFDataGetLength,
+               _CFDataGetTypeID,
                _CFDateCreate,
+               _CFDictionaryCreate,
                _CFErrorCopyDescription,
                _CFErrorGetCode,
+               _CFGetTypeID,
                _CFRelease,
+               _CFRetain,
                _CFStringCreateWithBytes,
                _CFStringGetBytes,
                _CFStringGetCStringPtr,
                _CFStringGetLength,
                _kCFAbsoluteTimeIntervalSince1970,
                _kCFAllocatorDefault,
-               _kCFTypeArrayCallBacks ]
+               _kCFBooleanTrue,
+               _kCFTypeArrayCallBacks,
+               _kCFTypeDictionaryKeyCallBacks,
+               _kCFTypeDictionaryValueCallBacks ]
 ...

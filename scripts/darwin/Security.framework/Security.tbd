@@ -7,11 +7,20 @@ exports:
     symbols: [ _SecCertificateCopySubjectSummary,
                _SecCertificateCreateWithData,
                _SecCopyErrorMessageString,
+               _SecItemAdd,
+               _SecItemCopyMatching,
+               _SecItemUpdate,
                _SecPolicyCreateSSL,
                _SecTrustCreateWithCertificates,
                _SecTrustEvaluateWithError,
                _SecTrustSetAnchorCertificates,
                _SecTrustSetAnchorCertificatesOnly,
                _SecTrustSetOCSPResponse,
-               _SecTrustSetVerifyDate ]
+               _SecTrustSetVerifyDate,
+               _kSecAttrAccount,
+               _kSecAttrService,
+               _kSecClass,
+               _kSecClassGenericPassword,
+               _kSecReturnData,
+               _kSecValueData ]
 ...

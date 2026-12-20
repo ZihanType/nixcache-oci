@@ -1,4 +1,5 @@
 """在回环地址同时模拟 GHCR 和 Packages API。正式二进制会拒绝测试端口。"""
+import base64
 import hashlib
 import json
 import os
@@ -246,6 +247,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
             submission = json.loads(receipt.read_text())
             expected = {Path(p).name[:32] for p in [*outputs.values(), probe]}
             assert set(submission["new_entries"]) == set(submission["observed_paths"]) == expected
+            encrypted = receipt.with_suffix(".enc")
+            restored = receipt.with_suffix(".opened")
+            env.update(GITHUB_REPOSITORY="fixture/ci", NIXCACHE_SYSTEM=system,
+                       NIXCACHE_ARTIFACT_KEY=base64.b64encode(os.urandom(32)).decode())
+            check("artifact", "seal", "receipt", receipt, encrypted)
+            assert b"bootstrap" not in encrypted.read_bytes() and probe.encode() not in encrypted.read_bytes()
+            env["NIXCACHE_SYSTEM"] = "wrong-system"
+            check("artifact", "open", "receipt", encrypted, restored, success=False)
+            assert not restored.exists()
+            env["NIXCACHE_SYSTEM"] = system
+            check("artifact", "open", "receipt", encrypted, restored)
+            assert restored.read_bytes() == receipt.read_bytes()
+            del env["NIXCACHE_SYSTEM"], env["NIXCACHE_ARTIFACT_KEY"]
             receipts.extend(["--receipt", receipt])
         env["NIXCACHE_EXPECT_SYSTEMS"] = ",".join(systems)
         check("promote", *receipts[:2], success=False)

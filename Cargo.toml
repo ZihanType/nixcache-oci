@@ -44,6 +44,12 @@ zstd = { version = "0.14.5", default-features = false }
 tracing = { version = "0.1.45", default-features = false }
 tracing-subscriber = { version = "0.3.24", default-features = false }
 
+# 附件及可跨设备导入的加密备份
+age = { version = "0.13.0", default-features = false }
+rpassword = { version = "7.5.5", default-features = false }
+security-framework = { version = "3.7.0", default-features = false }
+zeroize = { version = "1.8", default-features = false }
+
 # Utilities & Error handling
 base64 = { version = "0.23.1", default-features = false }
 clap = { version = "4.6.10", default-features = false }
@@ -60,7 +66,7 @@ web-time = { version = "1.1.0", default-features = false }
 # Testing
 wasm-bindgen-test = { version = "0.3.80", default-features = false }
 wiremock = { version = "0.6.5", default-features = false }
-trybuild = { version = "1.0.128", default-features = false }
+static_assertions = { version = "1.1.0", default-features = false }
 
 [profile.release]
 strip = "symbols"

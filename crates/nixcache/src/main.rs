@@ -3,6 +3,7 @@ use std::{env, error::Error, process};
 use clap::Parser;
 use mimalloc::MiMalloc;
 use nixcache::{
+    artifact,
     capture::{CaptureOptions, run_capture},
     cli::{Cli, Commands},
     init::initialize_cache,
@@ -57,6 +58,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
 
     match cli.command {
+        Commands::Artifact(command) => artifact::run(command)?,
         Commands::Inventory {
             read,
             request_budget,
