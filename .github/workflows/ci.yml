@@ -75,6 +75,9 @@ jobs:
     name: 0. Cargo Workspace Unit Tests
     runs-on: ubuntu-26.04
     needs: static-and-lint
+    env:
+      # CI 只需在失败回溯中定位源码行，减少单测缓存里的调试信息。
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
 
@@ -96,10 +99,15 @@ jobs:
           key: ${{ steps.cargo-key.outputs.prefix }}${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ steps.cargo-key.outputs.prefix }}
 
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
       - name: 独立验证 GHCR 测试所需的功能
-        run: cargo test --locked -p nixcache-ghcr
-      - name: Run Cargo Unit & Mock Tests
-        run: cargo test --locked --workspace --verbose
+        run: cargo nextest run --locked -p nixcache-ghcr
+      - name: 运行工作区测试
+        run: cargo nextest run --locked --workspace
+      - name: 单独运行 nextest 尚未覆盖的文档测试
+        run: cargo test --locked --workspace --doc
 
   loom-concurrency:
     name: 0. Loom Formal Concurrency Model Checking
@@ -111,9 +119,12 @@ jobs:
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
       - name: Run Loom Tests
         # 只有令牌同步代码使用 Loom，避免 Tokio 在全局 cfg(loom) 下关闭网络模块。
-        run: RUSTFLAGS="--cfg nixcache_loom" cargo test --locked -p nixcache-ghcr --features loom --test token_loom -- --nocapture
+        run: RUSTFLAGS="--cfg nixcache_loom" cargo nextest run --locked -p nixcache-ghcr --features loom --test token_loom
 
   # =========================================================================
   # 阶段 0: Wasm32 跨平台质量与回归测试门禁 (Wasm Determinism Gate)
@@ -158,18 +169,18 @@ jobs:
       - name: Install wasm-bindgen-cli
         uses: taiki-e/install-action@v2
         with:
-          tool: wasm-bindgen-cli@${{ steps.wasm-version.outputs.version }}
+          tool: wasm-bindgen-cli@${{ steps.wasm-version.outputs.version }},nextest
 
       - name: Cargo Check (wasm32-unknown-unknown)
-        run: cargo check --target wasm32-unknown-unknown -p nixcache-core -p nixcache-worker
+        run: cargo check --locked --target wasm32-unknown-unknown -p nixcache-core -p nixcache-worker
 
       - name: Clippy Check (wasm32-unknown-unknown)
-        run: cargo clippy --target wasm32-unknown-unknown -p nixcache-core -p nixcache-worker -- -D warnings
+        run: cargo clippy --locked --target wasm32-unknown-unknown -p nixcache-core -p nixcache-worker -- -D warnings
 
       - name: Run Core & Bloom Wasm32 Unit Tests via Node.js
         run: |
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
-          cargo test --target wasm32-unknown-unknown -p nixcache-core --verbose
+          cargo nextest run --locked --target wasm32-unknown-unknown -p nixcache-core
 
   # =========================================================================
   # 阶段 1: 本地测试专用 Host 二进制构建 (仅 Linux x86_64)

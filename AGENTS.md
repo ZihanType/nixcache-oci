@@ -37,7 +37,7 @@
 
 - 依赖统一在根 `Cargo.toml` 的 `[workspace.dependencies]` 中声明版本或路径。每项都设置 `default-features = false`，根清单不启用功能。
 - 成员使用 `依赖名 = { workspace = true }` 继承依赖，按需补充 `features` 和 `optional`。同一规则适用于开发、构建和平台专用依赖。
-- 更新时同步维护 `Cargo.lock`，运行 `python3 test/test-workspace-deps.py`。分别编译原生 `nixcache` 和 Wasm Worker，单独运行 `cargo test --locked -p nixcache-ghcr`，避免工作区合并功能后掩盖单个成员缺少的功能。
+- 更新时同步维护 `Cargo.lock`，运行 `python3 test/test-workspace-deps.py`。分别编译原生 `nixcache` 和 Wasm Worker，单独运行 `cargo nextest run --locked -p nixcache-ghcr`，避免工作区合并功能后掩盖单个成员缺少的功能。
 
 ## 发行与文档
 

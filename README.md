@@ -56,8 +56,10 @@ and nixcache promote --receipt receipt.json
 python3 test/test-workspace-deps.py
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
-env RUSTFLAGS="--cfg nixcache_loom" cargo test --locked -p nixcache-ghcr --features loom --test token_loom
+cargo nextest run --locked -p nixcache-ghcr
+cargo nextest run --locked --workspace
+cargo test --locked --workspace --doc
+env RUSTFLAGS="--cfg nixcache_loom" cargo nextest run --locked -p nixcache-ghcr --features loom --test token_loom
 node --test test/*.test.mjs
 bash test/test-e2e.sh
 ```
