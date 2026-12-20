@@ -12,42 +12,13 @@ concurrency:
 jobs:
   quality:
     uses: ./.github/workflows/ci.yml
-  build-linux-arm:
+  build-arm64:
     runs-on: ubuntu-26.04-arm
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-unknown-linux-musl
-      - name: 安装 Zig 和 cargo-zigbuild
-        run: bash scripts/install-zigbuild.sh
-      - name: 读取 Rust 编译缓存前缀
-        id: cargo-key
-        run: bash scripts/rust-cache-key.sh release-arm
-      - uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ steps.cargo-key.outputs.prefix }}${{ hashFiles('scripts/install-zigbuild.sh', 'scripts/build-release-tool.sh', 'Cargo.lock') }}
-      - name: 构建 Linux ARM 工具
-        run: |
-          bash scripts/build-release-tool.sh aarch64-unknown-linux-musl
-          target/aarch64-unknown-linux-musl/release/nixcache --version
-          mkdir -p dist
-          cp target/aarch64-unknown-linux-musl/release/nixcache dist/nixcache-aarch64-linux
-      - uses: actions/upload-artifact@v7
-        with:
-          name: release-binary-aarch64-linux
-          path: dist/*
-  build-darwin:
-    runs-on: ubuntu-26.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
+          targets: aarch64-unknown-linux-musl, aarch64-apple-darwin
       - name: 安装 Zig 和 cargo-zigbuild
         run: bash scripts/install-zigbuild.sh
       - uses: actions/setup-node@v7
@@ -55,25 +26,37 @@ jobs:
           node-version: '26'
       - name: 读取 Rust 编译缓存前缀
         id: cargo-key
-        run: bash scripts/rust-cache-key.sh release-darwin
+        run: bash scripts/rust-cache-key.sh release-arm64
       - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ steps.cargo-key.outputs.prefix }}${{ hashFiles('scripts/darwin/**/*.tbd', 'scripts/install-zigbuild.sh', 'scripts/build-release-tool.sh', '.github/workflows/release-and-cache.yml', 'Cargo.lock') }}
+          key: ${{ steps.cargo-key.outputs.prefix }}${{ hashFiles('scripts/darwin/**/*.tbd', 'scripts/install-zigbuild.sh', 'scripts/build-release-tool.sh', 'Cargo.lock') }}
+      - name: 构建并运行 Linux ARM64 工具
+        run: |
+          bash scripts/build-release-tool.sh aarch64-unknown-linux-musl
+          target/aarch64-unknown-linux-musl/release/nixcache --version
+          mkdir -p dist
+          cp target/aarch64-unknown-linux-musl/release/nixcache dist/nixcache-aarch64-linux
       - name: 交叉编译并检查 Apple Silicon 发行工具
         run: |
           bash scripts/build-release-tool.sh aarch64-apple-darwin
-          mkdir -p dist
           cp target/aarch64-apple-darwin/release/nixcache dist/nixcache-aarch64-darwin
           node scripts/verify-darwin.mjs dist/nixcache-aarch64-darwin
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-binary-aarch64-linux
+          path: dist/nixcache-aarch64-linux
+          if-no-files-found: error
+          overwrite: true
       - uses: actions/upload-artifact@v7
         with:
           name: release-binary-aarch64-darwin
           path: dist/nixcache-aarch64-darwin
           if-no-files-found: error
+          overwrite: true
   retention-ghcr:
     needs: quality
     name: 验证 GHCR 的上传续期和 NAR 安全回收
@@ -130,7 +113,7 @@ jobs:
   publish:
     # 验证分支也可跑完整门禁，但只有 main 能发布产物并写入发行清单。
     if: github.ref == 'refs/heads/main'
-    needs: [quality, build-linux-arm, build-darwin, retention-ghcr]
+    needs: [quality, build-arm64, retention-ghcr]
     runs-on: ubuntu-26.04
     permissions:
       contents: write

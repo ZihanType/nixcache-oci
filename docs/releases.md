@@ -8,7 +8,7 @@
 
 - 三个平台的原生工具固定 mimalloc 的编译时间。Apple Silicon 工具在生成 Mach-O UUID 前排除临时路径和目标文件修改时间。
 - 原生、Loom 和 Wasm 测试使用 nextest。文档测试仍由 Cargo 单独执行。CI 原生单测只保留行号调试信息。
-- Linux 构建和安装验证统一使用 Ubuntu 26.04。
+- Linux 构建和安装验证统一使用 Ubuntu 26.04。在同一台 ARM64 runner 上先构建并运行 Linux 工具，再交叉编译和检查 Apple Silicon 工具。两份产物各自上传。
 
 ### v5.0.1
 
