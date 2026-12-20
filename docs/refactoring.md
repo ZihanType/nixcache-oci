@@ -98,15 +98,30 @@
 
 ## 系统预热的复用实验另行开展
 
-现有定时预热仍执行常规构建。v6 继续用本轮构建结果和回执完成发布与验收，生产索引不额外保存“上次各平台构建了哪些目标、捕获了哪些依赖”这类跨轮记录。下面的记录和判断只在后续实验中验证，实验结果不影响 v6 的发行与验收。
+**结论是保留常规预热。** 2026-12-21 的[只读双平台实验](https://github.com/ZihanType/public-nix-ci/actions/runs/50665547324)中，即使假设提前知道完整的本轮运行时闭包，构建前预测仍遗漏了部分构建依赖。依靠这份预测跳过构建会让一部分本该捕获或续期的路径退出候选集合。仅凭路径比较无法判断其中有多少可以由官方缓存替代。
 
-实验保持[消费者原有的平台调度](https://github.com/ZihanType/public-nix-ci/blob/main/nix-cache/docs/adr/0007-derive-builds-by-system.md)与[工作流互斥](https://github.com/ZihanType/public-nix-ci/blob/main/nix-cache/docs/adr/0006-decouple-cache-maintenance.md)，只在定时预热中按整个平台作判断。私有仓库触发、手动构建和完整闭包验收继续走常规流程。
+实验在主线验收后独立进行。预热实验的构建任务对 GHCR 只有 `packages: read` 权限。发现阶段临时更新一次锁文件，加密传给两个平台。各自启动代理，在同一台 Runner 上先预测再执行常规构建。没有发布、续期、改动生产索引或存储跨轮记录。
+
+1. 用与正式构建相同的目标执行 [`nix path-info --derivation`](https://nix.dev/manual/nix/stable/command-ref/new-cli/nix3-path-info)，得到构建计划。对这些 derivation 运行 `nix-store --query --requisites --include-outputs`，过滤 `.drv`。这是构建前可见的集合。
+2. 照常运行 `nix build --json`，核对返回的全部 `drvPath` 和预测一致。用全部选定输出递归取得实际运行时闭包。按[正式捕获规则](../crates/nixcache/src/verification.rs)再对 derivation 和输出一起查询，过滤构建期 `.drv`，保留运行时需要的 `.drv`。两边均排除探针。
+3. 将实际运行时闭包补到预测集合中，比较补齐后的预测与实际路径集合。漏报表示仅在实际集合中出现，多报表示仅在预测集合中出现。下表中的构建依赖数已剔除运行时路径。
+
+| 平台 | 实际构建依赖 | 漏报 | 多报 | 目标和 derivation 求值 | 构建前查询 | 随后常规构建 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [x86_64-linux](https://github.com/ZihanType/public-nix-ci/actions/runs/50665547324/job/156338153227) | 944 | 20 | 0 | 57.570 秒 | 1.731 秒 | 91.409 秒 |
+| [aarch64-darwin](https://github.com/ZihanType/public-nix-ci/actions/runs/50665547324/job/156338153269) | 594 | 25 | 0 | 97.034 秒 | 1.238 秒 | 94.357 秒 |
+
+每个平台只测一轮，前置求值可能影响随后构建的时间。两平台均未通过路径集合一致性检查，实验到此停止。没有继续比较签名、内容和续期集合，也没有启用跳过构建的逻辑。
+
+### 今后重新评估复用的条件
+
+常规预热保持[平台调度](https://github.com/ZihanType/public-nix-ci/blob/main/nix-cache/docs/adr/0007-derive-builds-by-system.md)与[工作流互斥](https://github.com/ZihanType/public-nix-ci/blob/main/nix-cache/docs/adr/0006-decouple-cache-maintenance.md)。以下方案只适用于今后找到可靠依赖预测方法时的实验。私有仓库触发、手动构建和完整闭包验收继续走常规流程。
 
 五次预热样本中，最近三轮 Linux 的根产物与 1,459 条运行时路径相同。按时间从早到晚，剔除运行时闭包和探针后的额外路径分别有 936、933、933 条，剔除探针后的续期集合分别有 1,346、1,345、1,345 条。[Nix 的 `--include-outputs`](https://nix.dev/manual/nix/stable/command-ref/nix-store/query.html) 只纳入已经存在的输出及其闭包。仅凭根产物或 derivation 无法证明新 Runner 会捕获相同的构建依赖。
 
 1. 常规构建为每个平台记录目标、`drvPath`、选定的输出名和路径、捕获规则版本、运行时闭包、实际构建依赖、官方签名证据和私有续期集合。排除探针。用受信签名绑定整份记录，放在私有包中，只有随全局索引成功提交的版本可用。记录不作为永久保留根。
 2. 每轮预热只更新一次锁文件。提交与锁文件摘要标识本轮输入，跨轮比较则使用各平台重新求值的目标、derivation 和选定输出。即使锁文件有变化，也能识别未受影响的平台。无法预先确定全部输出时走常规构建。
-3. 构建前对目标 derivation 查询 `--requisites --include-outputs`，按[捕获规则](../crates/nixcache/src/verification.rs)过滤构建期的 `.drv`，与已验证的运行时闭包取并集。先只记录预测，照常构建和捕获。逐项比较预测与实际的路径、内容、引用、官方替代与私有续期集合。公开报告只列差异数量、原因和耗时。
+3. 新的预测方法必须先通过上述路径对照。先只记录预测，照常构建和捕获。逐项比较预测与实际的路径、内容、引用、官方替代与私有续期集合。公开报告只列差异数量、原因和耗时。
 4. 对照覆盖锁文件变化、多输出、构建依赖增减、平台混合命中、GC 后重跑及元数据故障。计入求值和远端核验的时间与请求数。只有验证结果可靠且有实际收益，才考虑开启下表中的复用流程。
 
 | 平台判断 | 行为 |
