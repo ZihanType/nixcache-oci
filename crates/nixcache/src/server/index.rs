@@ -53,7 +53,7 @@ impl CascadingProxyConfig {
         let target = format!("{}\n{}\n{}", self.registry, self.repo, self.baseline_tag);
         let key = ContentDigest::from_bytes(target.as_bytes());
         self.index_dir.join(format!(
-            "cache-index-v9-{}.msgpack.zst",
+            "cache-index-v10-{}.msgpack.zst",
             key.as_str().replace(':', "-")
         ))
     }
@@ -107,7 +107,7 @@ pub struct CacheIndex {
     oci_client: OciClient<ReqwestTransport>,
     baseline_cache: Arc<SccHashMap<String, CachedBaselineEntry>>,
     refresh: Arc<Mutex<()>>,
-    // Tier 1: 二级分片缓存 (key 为 shard_id 0..1023)
+    // Tier 1: 二级分片缓存 (key 为 shard_id 0..31)
     shard_cache: Arc<SccHashMap<u16, ShardCacheEntry>>,
     // 远端连接与错误状态 (RCU 无锁指针替换)
     remote_status: Arc<ArcSwap<RemoteStatus>>,
@@ -280,7 +280,7 @@ impl CacheIndex {
         }
     }
 
-    /// 获取生产基线全局分片索引 (Schema v9 Root)
+    /// 获取生产基线全局分片索引 (Schema v10 Root)
     pub async fn get_baseline_data(&self) -> Result<Arc<CachedBaseline>, ProxyIndexError> {
         let tag = &self.config.baseline_tag;
         let cache_key = tag.clone();
@@ -312,7 +312,7 @@ impl CacheIndex {
                         diff_shard_descriptors(&old_entry.baseline.root.shards, &root_data.shards)
                             .unwrap_or_else(|error| {
                                 error!(
-                                    "[nixcache-proxy] Failed to diff v9 shard descriptors: {error}"
+                                    "[nixcache-proxy] Failed to diff v10 shard descriptors: {error}"
                                 );
                                 Vec::new()
                             });
@@ -368,7 +368,7 @@ impl CacheIndex {
                 .map_err(|_| ProxyIndexError::Unavailable)?;
             let decoded = IndexCodec::decode_zstd::<CacheIndexRoot>(
                 &bytes,
-                CacheLayerMediaType::ROOT_INDEX_V9_ZSTD,
+                CacheLayerMediaType::ROOT_INDEX_V10_ZSTD,
                 self.oci_client.limits().max_index_uncompressed_bytes(),
             )?;
             decoded.value.validate_for(

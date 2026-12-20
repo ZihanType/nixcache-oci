@@ -38,7 +38,12 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
             details: "cannot confirm package or version listing".into(),
         };
         let mut preview = PackageDeletionPreview {
-            visibility: api.visibility().await?.ok_or_else(unavailable)?,
+            visibility: api
+                .visibility()
+                .await?
+                .ok_or_else(unavailable)?
+                .as_str()
+                .into(),
             ..Default::default()
         };
         let mut seen = HashSet::new();
@@ -53,7 +58,8 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
                 let tags = version
                     .metadata
                     .and_then(|m| m.container)
-                    .map_or(0, |c| c.tags.len());
+                    .and_then(|c| c.tags)
+                    .map_or(0, |tags| tags.len());
                 preview.tags += tags;
                 preview.untagged_versions += usize::from(tags == 0);
             }

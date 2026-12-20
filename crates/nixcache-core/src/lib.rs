@@ -1,4 +1,3 @@
-pub mod bloom;
 pub mod error;
 pub mod filter;
 pub mod lookup;
@@ -8,8 +7,7 @@ pub mod sharding;
 pub mod timestamp;
 pub mod types;
 
-pub use bloom::{BloomFilter, FastBlockedBloomFilter, murmur3_x64_128};
-pub use error::{BloomError, CoreError, NarInfoParseError, TypeError};
+pub use error::{CoreError, NarInfoParseError, TypeError};
 pub use filter::{
     CacheQueryResult, CacheSelector, CascadeMode, FilterPredicates, SelectionScope, SizeFilter,
     SortBy, SortOrder, TimeFilter, evaluate_cache_query, matches_pattern,
@@ -28,7 +26,7 @@ pub use sharding::{
 pub use types::{
     BuildReceipt, BuildStats, CACHE_INDEX_VERSION, CacheIndexRoot, IndexEntry,
     IndexValidationLimits, NUM_SHARDS, NarDigest, NarInfoMeta, OriginMetadata, RECEIPT_VERSION,
-    SCHEMA_VERSION_V9, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch,
+    SCHEMA_VERSION_V10, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch,
     validate_store_path,
 };
 
@@ -39,16 +37,15 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::{
-        BloomError, BloomFilter, BuildReceipt, BuildStats, CACHE_INDEX_VERSION, CacheIndexRoot,
-        CacheQueryResult, CacheSelector, CascadeMode, CoreError, FastBlockedBloomFilter,
-        FilterPredicates, IndexEntry, NIX_BASE32_ALPHABET, NUM_SHARDS, NarDigest, NarInfo,
-        NarInfoMeta, NarInfoParseError, OriginMetadata, RECEIPT_VERSION, SCHEMA_VERSION_V9,
-        SelectionScope, ShardDataPayload, ShardDescriptor, SizeFilter, StoreHash, SystemArch,
-        TimeFilter, TypeError, build_nar_lookup_map, calculate_shard_id,
-        calculate_shard_id_from_str, compute_merkle_root, compute_shard_merkle_hash,
-        diff_shard_descriptors, evaluate_cache_query, extract_nar_basename, extract_store_hash,
-        extract_store_hash_str, matches_pattern, nix_base32_char, nix_base32_val,
-        partition_entries_by_shard, shard_id_to_prefix, timestamp,
+        BuildReceipt, BuildStats, CACHE_INDEX_VERSION, CacheIndexRoot, CacheQueryResult,
+        CacheSelector, CascadeMode, CoreError, FilterPredicates, IndexEntry, NIX_BASE32_ALPHABET,
+        NUM_SHARDS, NarDigest, NarInfo, NarInfoMeta, NarInfoParseError, OriginMetadata,
+        RECEIPT_VERSION, SCHEMA_VERSION_V10, SelectionScope, ShardDataPayload, ShardDescriptor,
+        SizeFilter, StoreHash, SystemArch, TimeFilter, TypeError, build_nar_lookup_map,
+        calculate_shard_id, calculate_shard_id_from_str, compute_merkle_root,
+        compute_shard_merkle_hash, diff_shard_descriptors, evaluate_cache_query,
+        extract_nar_basename, extract_store_hash, extract_store_hash_str, matches_pattern,
+        nix_base32_char, nix_base32_val, partition_entries_by_shard, shard_id_to_prefix, timestamp,
     };
 
     fn test_digest(label: &str) -> NarDigest {
@@ -278,25 +275,25 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         assert!(nix_base32_val(b't').is_err());
         assert!(nix_base32_val(b'u').is_err());
 
-        // Test all 1024 shards round-trip
-        for shard_id in 0..1024u16 {
+        // 覆盖所有分片前缀
+        for shard_id in 0..NUM_SHARDS as u16 {
             let prefix = shard_id_to_prefix(shard_id);
-            assert_eq!(prefix.len(), 2);
+            assert_eq!(prefix.len(), 1);
             let parsed_shard_id =
                 calculate_shard_id_from_str(&prefix).expect("Valid prefix to shard_id");
             assert_eq!(parsed_shard_id, shard_id);
         }
 
         // Boundary cases
-        assert_eq!(shard_id_to_prefix(0), "00");
-        assert_eq!(shard_id_to_prefix(1), "01");
-        assert_eq!(shard_id_to_prefix(1023), "zz");
+        assert_eq!(shard_id_to_prefix(0), "0");
+        assert_eq!(shard_id_to_prefix(1), "1");
+        assert_eq!(shard_id_to_prefix(31), "z");
 
         // Specific hash test: "s66mzxpvicwk07gjbjfw9izjfa797vsw"
         let hash = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsw").unwrap();
         let sid = calculate_shard_id(&hash);
         assert_eq!(sid, hash.shard_id());
-        assert_eq!(shard_id_to_prefix(sid), "s6");
+        assert_eq!(shard_id_to_prefix(sid), "s");
 
         // Partition test
         let mut entries = HashMap::new();
@@ -311,87 +308,6 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         let partitioned = partition_entries_by_shard(entries);
         assert_eq!(partitioned.get(&0).unwrap().len(), 2);
         assert_eq!(partitioned.get(&sid).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn test_fast_blocked_bloom_filter() {
-        let mut filter =
-            FastBlockedBloomFilter::new_with_defaults(100).expect("valid Bloom parameters");
-        assert!(filter.is_empty());
-        assert_eq!(filter.num_entries(), 0);
-
-        let h1 = StoreHash::parse("00000000000000000000000000000001").unwrap();
-        let h2 = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsw").unwrap();
-        let h3 = StoreHash::parse("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").unwrap();
-        let non_existent = StoreHash::parse("ffffffffffffffffffffffffffffffff").unwrap();
-
-        filter.insert(&h1).expect("valid Bloom insertion");
-        filter.insert(&h2).expect("valid Bloom insertion");
-        filter.insert(&h3).expect("valid Bloom insertion");
-
-        assert_eq!(filter.num_entries(), 3);
-        assert!(!filter.is_empty());
-
-        // Zero false negatives
-        assert!(filter.contains(&h1));
-        assert!(filter.contains(&h2));
-        assert!(filter.contains(&h3));
-        assert!(!filter.contains(&non_existent));
-
-        // Binary serialization & deserialization roundtrip
-        let bytes = filter.to_bytes();
-        assert_eq!(bytes.len() % 64, 0);
-
-        let restored =
-            FastBlockedBloomFilter::from_bytes(&bytes, filter.num_entries(), filter.num_hashes())
-                .expect("Valid bloom bytes restore");
-
-        assert_eq!(filter, restored);
-        assert!(restored.contains(&h1));
-        assert!(restored.contains(&h2));
-        assert!(restored.contains(&h3));
-        assert!(!restored.contains(&non_existent));
-
-        // Large scale false positive rate test
-        let mut large_filter =
-            FastBlockedBloomFilter::new_with_defaults(2000).expect("valid Bloom parameters");
-        let mut inserted_set = HashSet::new();
-
-        for i in 0..2000 {
-            let hash = StoreHash::parse(&format!("a{:031}", i)).unwrap();
-            large_filter.insert(&hash).expect("valid Bloom insertion");
-            inserted_set.insert(hash);
-        }
-
-        // Verify zero false negatives
-        for hash in &inserted_set {
-            assert!(large_filter.contains(hash));
-        }
-
-        // BloomFilter type alias test
-        let mut alias_filter: BloomFilter =
-            BloomFilter::new_with_defaults(10).expect("valid Bloom parameters");
-        alias_filter.insert(&h1).expect("valid Bloom insertion");
-        assert!(alias_filter.contains(&h1));
-
-        // Test false positive rate on 5000 distinct items
-        let mut false_positives = 0;
-        let test_count = 5000;
-        for i in 0..test_count {
-            let probe_hash = StoreHash::parse(&format!("z{:031}", i)).unwrap();
-            if !inserted_set.contains(&probe_hash) && large_filter.contains(&probe_hash) {
-                false_positives += 1;
-            }
-        }
-
-        let fpr = (false_positives as f64) / (test_count as f64);
-        // Design specifies ~1% false positive rate (allow tolerance up to 2.5% in probabilistic sample)
-        assert!(
-            fpr < 0.025,
-            "False positive rate too high: {} (fp: {})",
-            fpr,
-            false_positives
-        );
     }
 
     #[test]
@@ -447,9 +363,9 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
                 .is_empty()
         );
 
-        // Modify shard 42 in shards2
-        shards2[42] = ShardDescriptor::new(
-            42,
+        // Modify shard 12 in shards2
+        shards2[12] = ShardDescriptor::new(
+            12,
             "sha256:1111111111111111111111111111111111111111111111111111111111111111",
             1,
             1,
@@ -462,13 +378,13 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         assert_ne!(root1, root2_changed);
 
         let diff = diff_shard_descriptors(&shards1, &shards2).unwrap();
-        assert_eq!(diff, vec![42]);
+        assert_eq!(diff, vec![12]);
     }
 
     #[test]
-    fn test_schema_v9_structures_and_serialization() {
+    fn test_schema_v10_structures_and_serialization() {
         let mut root_index = CacheIndexRoot::new("owner/repo", "ghcr.io");
-        assert_eq!(root_index.version, SCHEMA_VERSION_V9);
+        assert_eq!(root_index.version, SCHEMA_VERSION_V10);
         assert_eq!(root_index.shards.len(), NUM_SHARDS);
         assert_eq!(root_index.total_entries(), 0);
 
@@ -488,7 +404,7 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         let deserialized: CacheIndexRoot =
             serde_json::from_str(&json).expect("Deserialize root index");
 
-        assert_eq!(deserialized.version, SCHEMA_VERSION_V9);
+        assert_eq!(deserialized.version, SCHEMA_VERSION_V10);
         assert_eq!(deserialized.total_entries(), 1);
         assert_eq!(deserialized.shards.len(), NUM_SHARDS);
         assert_eq!(deserialized.merkle_root, root_index.merkle_root);
@@ -497,7 +413,7 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         assert!(deserialized.is_shard_empty(&h_empty));
 
         // ShardDataPayload
-        let mut payload = ShardDataPayload::new(838).unwrap();
+        let mut payload = ShardDataPayload::new(h1.shard_id()).unwrap();
         payload.entries.insert(
             h1.clone(),
             IndexEntry {
@@ -519,8 +435,8 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         );
         let payload_json = serde_json::to_string(&payload).unwrap();
         let loaded_payload: ShardDataPayload = serde_json::from_str(&payload_json).unwrap();
-        assert_eq!(loaded_payload.version, SCHEMA_VERSION_V9);
-        assert_eq!(loaded_payload.shard_id, 838);
+        assert_eq!(loaded_payload.version, SCHEMA_VERSION_V10);
+        assert_eq!(loaded_payload.shard_id, h1.shard_id());
         assert_eq!(loaded_payload.len(), 1);
 
         // BuildReceipt
@@ -545,7 +461,7 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         )
         .expect("test receipt should be constructible");
         assert_eq!(receipt.version, RECEIPT_VERSION);
-        assert_eq!(CACHE_INDEX_VERSION, SCHEMA_VERSION_V9);
+        assert_eq!(CACHE_INDEX_VERSION, SCHEMA_VERSION_V10);
     }
 
     #[test]
@@ -786,14 +702,6 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         };
         let core_type: CoreError = type_err.into();
         assert!(matches!(core_type, CoreError::Type(_)));
-
-        let bloom_err = BloomError::InvalidHashCount {
-            actual: 0,
-            min: 1,
-            max: FastBlockedBloomFilter::MAX_HASHES,
-        };
-        let core_bloom: CoreError = bloom_err.into();
-        assert!(matches!(core_bloom, CoreError::Bloom(_)));
 
         let parse_err = NarInfoParseError::EmptyContent;
         let core_parse: CoreError = parse_err.into();

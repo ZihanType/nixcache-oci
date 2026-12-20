@@ -5,7 +5,7 @@ use super::{OciClient, endpoint, retention::LEDGER_MEDIA_TYPE};
 use crate::{
     error::OciError,
     integrity::{ContentDigest, verify_buffered_body},
-    manifest::{CacheLayerMediaTypeV9, OciDescriptor},
+    manifest::{CacheLayerMediaTypeV10, OciDescriptor},
     range::{range_headers, validate_partial},
     transport::{OciBlobStream, OciTransport, VerifiedBlobStream, parse_content_length},
 };
@@ -75,8 +75,8 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
     ) -> Result<Bytes, OciError> {
         if !matches!(
             descriptor.media_type.as_str(),
-            CacheLayerMediaTypeV9::ROOT_INDEX_V9_ZSTD
-                | CacheLayerMediaTypeV9::SHARD_DATA_V9_ZSTD
+            CacheLayerMediaTypeV10::ROOT_INDEX_V10_ZSTD
+                | CacheLayerMediaTypeV10::SHARD_DATA_V10_ZSTD
                 | LEDGER_MEDIA_TYPE
         ) {
             return self.get_descriptor(descriptor).await;

@@ -28,7 +28,7 @@ pub fn decode_metadata<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, OciError>
     Ok(result)
 }
 
-/// 强类型索引与清单编解码器 (Schema v9)
+/// 强类型索引与清单编解码器 (Schema v10)
 pub struct IndexCodec;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -90,12 +90,12 @@ mod tests {
     #[test]
     fn test_cache_layer_media_type_parsing_and_helpers() {
         assert_eq!(
-            CacheLayerMediaType::parse("application/vnd.nix.cache.root.v9+msgpack+zstd"),
-            Some(CacheLayerMediaType::RootIndexV9Zstd)
+            CacheLayerMediaType::parse("application/vnd.nix.cache.root.v10+msgpack+zstd"),
+            Some(CacheLayerMediaType::RootIndexV10Zstd)
         );
         assert_eq!(
-            CacheLayerMediaType::parse("application/vnd.nix.cache.shard.v9+msgpack+zstd"),
-            Some(CacheLayerMediaType::ShardDataV9Zstd)
+            CacheLayerMediaType::parse("application/vnd.nix.cache.shard.v10+msgpack+zstd"),
+            Some(CacheLayerMediaType::ShardDataV10Zstd)
         );
         assert_eq!(
             CacheLayerMediaType::parse("application/vnd.nix.cache.root.v6+zstd"),
@@ -127,7 +127,7 @@ mod tests {
         assert!(IndexCodec::is_valid_zstd_magic(&encoded));
 
         let decoded =
-            IndexCodec::decode_zstd(&encoded, CacheLayerMediaType::ROOT_INDEX_V9_ZSTD, 1024)
+            IndexCodec::decode_zstd(&encoded, CacheLayerMediaType::ROOT_INDEX_V10_ZSTD, 1024)
                 .expect("Decoding should succeed");
         assert_eq!(original, decoded.value);
     }
@@ -158,7 +158,7 @@ mod tests {
         let plain_json = br#"{"name":"test","items":[1,2,3],"nested":null}"#;
         let err = IndexCodec::decode_zstd::<SampleData>(
             plain_json,
-            CacheLayerMediaType::ROOT_INDEX_V9_ZSTD,
+            CacheLayerMediaType::ROOT_INDEX_V10_ZSTD,
             1024,
         )
         .expect_err("Should reject non-zstd plain JSON payload");
@@ -174,7 +174,7 @@ mod tests {
         let empty = b"";
         let err = IndexCodec::decode_zstd::<SampleData>(
             empty,
-            CacheLayerMediaType::SHARD_DATA_V9_ZSTD,
+            CacheLayerMediaType::SHARD_DATA_V10_ZSTD,
             1024,
         )
         .expect_err("Should reject empty bytes");
@@ -192,7 +192,7 @@ mod tests {
 
         let err = IndexCodec::decode_zstd::<SampleData>(
             &corrupt,
-            CacheLayerMediaType::ROOT_INDEX_V9_ZSTD,
+            CacheLayerMediaType::ROOT_INDEX_V10_ZSTD,
             1024,
         )
         .expect_err("Should reject corrupted payload");

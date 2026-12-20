@@ -286,6 +286,6 @@ mod tests {
             verify_incremental_diff_accuracy(&base_entries, &new_entries, SystemArch::X86_64Linux)
                 .expect("Diff verification should succeed");
         assert!(diff_report.diff_matches_exact);
-        assert!(diff_report.unchanged_shards_count >= 1004);
+        assert!(diff_report.unchanged_shards_count >= NUM_SHARDS - new_entries.len());
     }
 }

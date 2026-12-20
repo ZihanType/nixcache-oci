@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+rmp-serde = { workspace = true }
+zstd = { workspace = true }
 nixcache-core = { workspace = true }
 clap = { workspace = true, features = ["std", "derive", "help", "usage", "error-context"] }
 scc = { workspace = true }

@@ -30,13 +30,13 @@ fn nar_descriptors_use_stream_limits_while_metadata_and_configs_remain_bounded()
             Some(buffered),
         ),
         (
-            "application/vnd.nix.cache.root.v9+zstd",
+            "application/vnd.nix.cache.root.v10+zstd",
             buffered + 1,
             2,
             Some(buffered),
         ),
         (
-            "application/vnd.nix.cache.shard.v9+zstd",
+            "application/vnd.nix.cache.shard.v10+zstd",
             buffered + 1,
             2,
             Some(buffered),

@@ -12,6 +12,7 @@ pub mod promote;
 mod receipt;
 pub mod retention;
 pub mod server;
+mod snapshot;
 pub mod summary;
 pub mod verification;
 

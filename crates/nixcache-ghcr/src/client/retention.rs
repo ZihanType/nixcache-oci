@@ -1,4 +1,4 @@
-// 保留元数据与 NAR 各自作为正式 OCI 产物保存；Worker 不参与账本读写。
+// 账本由生产清单直接引用，NAR 仍有各自的受控版本。
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     env,
@@ -18,7 +18,7 @@ use crate::{
     ZstdCodec,
     codec::decode_metadata,
     error::OciError,
-    integrity::{ContentDigest, verify_size},
+    integrity::verify_size,
     manifest::{
         EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, NAR_MEDIA_TYPE, OCI_IMAGE_CONFIG_MEDIA_TYPE,
         OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciArtifactManifest, OciDescriptor, OciImageManifest,
@@ -26,10 +26,8 @@ use crate::{
     transport::OciTransport,
 };
 
-pub const UPLOAD_LEDGER_ANNOTATION: &str = "org.nixos.nixcache.upload-ledger.v2";
-pub const UPLOAD_LEDGER_TAG: &str = "nixcache-upload-ledger";
+pub(super) const INDEX_KIND: &str = "global-index-v10";
 pub const MANAGED_KIND: &str = "org.nixos.nixcache.managed";
-const LEDGER_KIND: &str = "upload-ledger-v2";
 const NAR_KIND: &str = "nar-v1";
 pub(super) const LEDGER_MEDIA_TYPE: &str = "application/vnd.nixcache.upload-ledger.v2+msgpack+zstd";
 const CHECK_TAG: &str = "nixcache-retention-permission-check";
@@ -79,26 +77,11 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         &self,
         index: &OciImageManifest,
     ) -> Result<Option<UploadLedger>, OciError> {
-        let Some(digest) = index
-            .annotations
-            .as_ref()
-            .and_then(|values| values.get(UPLOAD_LEDGER_ANNOTATION))
-        else {
+        let Some(layer) = index.layers.get(1) else {
             return Ok(None);
         };
-        self.read_ledger_digest(digest).await.map(Some)
-    }
-
-    pub async fn read_ledger_digest(&self, digest: &str) -> Result<UploadLedger, OciError> {
-        ContentDigest::parse(digest)?;
-        let (manifest, _) = self
-            .manifest(digest)
-            .await?
-            .ok_or_else(|| invalid(digest, "committed upload ledger manifest is missing"))?;
-        validate_kind(&manifest, LEDGER_KIND, digest)?;
-        let layer = &manifest.layers[0];
         if layer.media_type != LEDGER_MEDIA_TYPE {
-            return Err(invalid(digest, "unexpected ledger layer media type"));
+            return Err(invalid("ledger", "unexpected ledger layer media type"));
         }
         let bytes = self.client.blobs().get_metadata_descriptor(layer).await?;
         let raw = ZstdCodec::decompress_limited(
@@ -108,29 +91,27 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         let ledger: UploadLedger = decode_metadata(&raw)?;
         ledger.validate()?;
         if ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
-            return Err(invalid(digest, "upload ledger belongs to another cache"));
-        }
-        Ok(ledger)
-    }
-
-    pub async fn write_ledger(&self, ledger: &UploadLedger) -> Result<String, OciError> {
-        ledger.validate()?;
-        if ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
             return Err(invalid(
-                UPLOAD_LEDGER_TAG,
+                &layer.digest,
                 "upload ledger belongs to another cache",
             ));
         }
-        self.client.blobs().ensure_empty_config().await?;
+        Ok(Some(ledger))
+    }
+
+    pub async fn write_ledger(&self, ledger: &UploadLedger) -> Result<OciDescriptor, OciError> {
+        ledger.validate()?;
+        if ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
+            return Err(invalid("ledger", "upload ledger belongs to another cache"));
+        }
         let (digest, size, _) = self.client.blobs().push_zstd_metadata(ledger).await?;
-        let manifest = artifact_manifest(LEDGER_KIND, LEDGER_MEDIA_TYPE, digest.as_str(), size);
-        manifest.validate_for(self.client.limits(), UPLOAD_LEDGER_TAG)?;
-        let json = canonical_json(&to_value(&manifest)?);
-        self.client
-            .manifests()
-            .put(UPLOAD_LEDGER_TAG, &json)
-            .await?;
-        Ok(compute_sha256_digest(json.as_bytes()))
+        Ok(OciDescriptor {
+            media_type: LEDGER_MEDIA_TYPE.into(),
+            digest: digest.as_str().into(),
+            size,
+            platform: None,
+            annotations: None,
+        })
     }
 
     /// 刚完成上传时无需再次 HEAD；迁移或恢复时必须验证 payload 仍存在。
@@ -212,7 +193,12 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
                         .metadata
                         .as_ref()
                         .and_then(|metadata| metadata.container.as_ref())
-                        .is_some_and(|container| container.tags == [CHECK_TAG])
+                        .is_some_and(|container| {
+                            container
+                                .tags
+                                .as_deref()
+                                .is_some_and(|tags| tags == [CHECK_TAG])
+                        })
             })
             .ok_or_else(|| {
                 invalid(

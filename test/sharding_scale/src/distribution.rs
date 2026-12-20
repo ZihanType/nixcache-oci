@@ -23,7 +23,7 @@ pub struct DistributionReport {
     pub passed_uniformity_check: bool,
 }
 
-/// 验证给定 StoreHash 集合在 1024 个分片中的离散均匀分布情况
+/// 验证给定 StoreHash 集合在 32 个分片中的离散均匀分布情况
 pub fn verify_sharding_distribution(hashes: &[StoreHash]) -> DistributionReport {
     let total_entries = hashes.len();
     let num_shards = NUM_SHARDS;

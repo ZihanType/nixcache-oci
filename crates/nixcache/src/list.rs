@@ -11,7 +11,7 @@ use crate::{
     nix::resolve_flake_output_hashes,
     options::{ListArgs, OutputFormat},
     progress::Progress,
-    retention::Snapshot,
+    snapshot::Snapshot,
     summary::write_list_step_summary,
 };
 

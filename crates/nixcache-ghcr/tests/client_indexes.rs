@@ -1,7 +1,17 @@
 use nixcache_ghcr::{
     CacheIndexRoot, IndexEntry, MockRouterTransport, NarDigest, NarInfoMeta, OciClient,
-    ShardDataPayload, ShardDescriptor, StoreHash, SystemArch,
+    OciDescriptor, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch,
 };
+
+fn descriptor_for_ledger() -> OciDescriptor {
+    OciDescriptor {
+        digest: format!("sha256:{}", "a".repeat(64)),
+        size: 12,
+        media_type: "application/vnd.nixcache.upload-ledger.v2+msgpack+zstd".into(),
+        platform: None,
+        annotations: None,
+    }
+}
 
 #[tokio::test]
 async fn sharded_root_and_shard_data_round_trip() {
@@ -62,9 +72,11 @@ async fn sharded_root_and_shard_data_round_trip() {
     root.shards[usize::from(shard_id)] = descriptor;
     root.recalculate_merkle_root().unwrap();
     let indexes = client.indexes();
+    let mut invalid = descriptor_for_ledger();
+    invalid.digest = "invalid-ledger".into();
     assert!(
         indexes
-            .commit("cache-index", &root, "invalid-ledger")
+            .commit("cache-index", &root, &invalid)
             .await
             .is_err()
     );
@@ -83,11 +95,7 @@ async fn sharded_root_and_shard_data_round_trip() {
     wrong_repo.repo = "test/other".into();
     assert!(
         indexes
-            .commit(
-                "cache-index",
-                &wrong_repo,
-                &format!("sha256:{}", "0".repeat(64))
-            )
+            .commit("cache-index", &wrong_repo, &descriptor_for_ledger())
             .await
             .is_err()
     );

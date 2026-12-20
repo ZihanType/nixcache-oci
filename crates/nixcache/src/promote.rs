@@ -1,8 +1,119 @@
-use std::path::PathBuf;
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+    time::Instant,
+};
 
+use futures_util::{StreamExt, stream};
+use nixcache_ghcr::{RegistryCredentials, create_tokio_reqwest_client};
 use tokio::fs;
+use tracing::info;
 
-use crate::{BuilderError, retention::invalid};
+use crate::{
+    BuilderError,
+    progress::Progress,
+    receipt::read_all,
+    retention::{check_existing_package, invalid},
+    snapshot::{METADATA_CONCURRENCY, Snapshot},
+};
+
+pub async fn publish(
+    paths: &[PathBuf],
+    repo: &str,
+    registry: &str,
+    tag: &str,
+    credentials: impl Into<RegistryCredentials>,
+) -> Result<(), BuilderError> {
+    let oci = create_tokio_reqwest_client(registry, repo, credentials, true, Default::default())?;
+    check_existing_package(&oci).await?;
+    let started = Instant::now();
+    let progress = Progress::stdout().with_transport(oci.transport().clone());
+    let mut snapshot = Snapshot::load(&oci, tag, &progress).await?;
+    let mut ledger = progress
+        .wait(
+            "读取上传时间账本",
+            oci.retention().read_ledger(&snapshot.index),
+        )
+        .await?;
+    let mut ledger = ledger
+        .take()
+        .ok_or_else(|| invalid("missing committed ledger"))?;
+    let mut observed = HashSet::new();
+    let mut incoming_nars = HashSet::new();
+    let receipts = read_all(paths, &oci, &snapshot).await?;
+    let platforms = receipts.len();
+    for receipt in receipts {
+        observed.extend(receipt.observed_paths.into_iter().flatten());
+        snapshot.root.public_key = receipt
+            .public_key
+            .ok_or_else(|| invalid("missing receipt key"))?;
+        for (hash, entry) in receipt.new_entries {
+            // 先前的条目或第一份回执确定压缩归档。原始内容已跨全部回执核对。
+            let chosen = snapshot.entries.entry(hash).or_insert(entry);
+            incoming_nars.insert(chosen.nar_digest.clone());
+        }
+    }
+    let entries = snapshot.all_entries();
+    let mut sizes = BTreeMap::new();
+    for (_, entry) in &entries {
+        let size = entry
+            .narinfo_meta
+            .file_size
+            .filter(|size| *size > 0)
+            .ok_or_else(|| invalid("NAR compressed size is missing"))?;
+        if sizes
+            .insert(entry.nar_digest.clone(), size)
+            .is_some_and(|previous| previous != size)
+        {
+            return Err(invalid("shared NAR has conflicting sizes"));
+        }
+    }
+    ledger
+        .retired_paths
+        .retain(|digest, _| !sizes.contains_key(digest));
+    let nar_total = sizes.len();
+    let ensure = sizes
+        .into_iter()
+        .filter(|(digest, _)| !ledger.nars.contains_key(digest) || incoming_nars.contains(digest))
+        .collect::<Vec<_>>();
+    progress.message(&format!(
+        "NAR 清单：共 {nar_total} 个，本轮需校验 {} 个",
+        ensure.len()
+    ));
+    let anchors = progress
+        .collect(
+            "校验并准备 NAR 受控清单",
+            ensure.len(),
+            stream::iter(ensure)
+                .map(|(digest, size)| {
+                    let oci = &oci;
+                    async move {
+                        let artifact = oci.retention().ensure_nar(&digest, size, true).await?;
+                        Ok::<_, BuilderError>((digest, artifact))
+                    }
+                })
+                .buffer_unordered(METADATA_CONCURRENCY),
+        )
+        .await?;
+    ledger.nars.extend(anchors);
+    check_existing_package(&oci).await?;
+    snapshot
+        .publish(&oci, tag, &mut ledger, Some(&observed), &progress)
+        .await?;
+    progress.message(&format!(
+        "发布完成：{} 个平台，{} 条索引记录，{} 条路径已确认续期，总用时 {:.3} 秒",
+        platforms,
+        entries.len(),
+        observed.len(),
+        started.elapsed().as_secs_f64()
+    ));
+    info!(
+        observed_paths = observed.len(),
+        "Upload ledger and content index committed"
+    );
+    Ok(())
+}
+
 pub(crate) async fn collect_receipt_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, BuilderError> {
     let mut files = Vec::new();
     let mut dirs_to_visit = Vec::new();

@@ -18,10 +18,11 @@ use crate::{
     timestamp,
 };
 
-pub const SCHEMA_VERSION_V9: u32 = 9;
-pub const CACHE_INDEX_VERSION: u32 = SCHEMA_VERSION_V9;
+pub const SCHEMA_VERSION_V10: u32 = 10;
+pub const CACHE_INDEX_VERSION: u32 = SCHEMA_VERSION_V10;
 pub const RECEIPT_VERSION: u32 = 9;
-pub const NUM_SHARDS: usize = 1024;
+/// v10 使用 StoreHash 的首个 Nix Base32 字符定位分片。
+pub const NUM_SHARDS: usize = 32;
 
 pub trait IndexValidationLimits {
     fn max_shard_entries(&self) -> u64;
@@ -964,10 +965,10 @@ impl<'de> Deserialize<'de> for IndexEntry {
     }
 }
 
-/// 单个分片描述符 (Schema v9 Merkle Tree 叶子节点)
+/// 单个分片描述符 (Schema v10 Merkle Tree 叶子节点)
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct ShardDescriptor {
-    /// 分片前缀编号 (0..1023)
+    /// 分片前缀编号 (0..31)
     pub shard_id: u16,
     /// 对应的 2 字符 Nix Base32 前缀 (如 "0a", "s6")
     pub prefix: String,
@@ -1101,7 +1102,7 @@ impl<'de> Deserialize<'de> for ShardDescriptor {
     }
 }
 
-/// 全局分片索引根目录 (Schema v9 Root)
+/// 全局分片索引根目录 (Schema v10 Root)
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct CacheIndexRoot {
     pub version: u32,
@@ -1109,7 +1110,7 @@ pub struct CacheIndexRoot {
     pub registry: String,
     pub generated: String,
     pub public_key: String,
-    /// 1024 个分片描述符列表
+    /// 32 个分片描述符列表
     pub shards: Vec<ShardDescriptor>,
     /// 全局 Merkle 根摘要
     pub merkle_root: String,
@@ -1117,20 +1118,20 @@ pub struct CacheIndexRoot {
 }
 
 impl CacheIndexRoot {
-    /// 创建一个全新的 Schema v9 全局分片索引根目录 (包含 1024 个空分片描述符)
+    /// 创建一个全新的 Schema v10 全局分片索引根目录 (包含 32 个空分片描述符)
     pub fn new(repo: impl Into<String>, registry: impl Into<String>) -> Self {
         let mut shards = Vec::with_capacity(NUM_SHARDS);
         for id in 0..NUM_SHARDS {
             shards.push(
                 ShardDescriptor::empty(id as u16)
-                    .expect("the fixed v9 shard range must always be valid"),
+                    .expect("the fixed v10 shard range must always be valid"),
             );
         }
         let merkle_root = compute_merkle_root(&shards)
             .expect("a freshly created complete shard set must have a valid Merkle root");
 
         Self {
-            version: SCHEMA_VERSION_V9,
+            version: SCHEMA_VERSION_V10,
             repo: repo.into(),
             registry: registry.into(),
             generated: timestamp::seconds_z(UtcDateTime::now()),
@@ -1147,7 +1148,7 @@ impl CacheIndexRoot {
         self.shards.get(shard_id as usize)
     }
 
-    /// 根据分片 ID (0..1023) 获取描述符
+    /// 根据分片 ID (0..31) 获取描述符
     pub fn find_shard_by_id(&self, shard_id: u16) -> Option<&ShardDescriptor> {
         self.shards.get(shard_id as usize)
     }
@@ -1158,7 +1159,7 @@ impl CacheIndexRoot {
         self.shards.get_mut(shard_id as usize)
     }
 
-    /// 根据分片 ID (0..1023) 获取可变描述符
+    /// 根据分片 ID (0..31) 获取可变描述符
     pub fn find_shard_by_id_mut(&mut self, shard_id: u16) -> Option<&mut ShardDescriptor> {
         self.shards.get_mut(shard_id as usize)
     }
@@ -1183,9 +1184,9 @@ impl CacheIndexRoot {
     }
 
     pub fn validate_structure(&self) -> Result<(), CoreError> {
-        if self.version != SCHEMA_VERSION_V9 {
+        if self.version != SCHEMA_VERSION_V10 {
             return Err(CoreError::InvalidIndex {
-                details: format!("version must be {SCHEMA_VERSION_V9}"),
+                details: format!("version must be {SCHEMA_VERSION_V10}"),
             });
         }
         if self.repo.trim().is_empty() || self.registry.trim().is_empty() {
@@ -1309,7 +1310,7 @@ impl ShardDataPayload {
             });
         }
         Ok(Self {
-            version: SCHEMA_VERSION_V9,
+            version: SCHEMA_VERSION_V10,
             shard_id,
             prefix: shard_id_to_prefix(shard_id),
             entries: HashMap::new(),
@@ -1338,9 +1339,9 @@ impl ShardDataPayload {
     }
 
     pub fn validate_structure(&self) -> Result<(), CoreError> {
-        if self.version != SCHEMA_VERSION_V9 {
+        if self.version != SCHEMA_VERSION_V10 {
             return Err(CoreError::InvalidShard {
-                details: format!("version must be {SCHEMA_VERSION_V9}"),
+                details: format!("version must be {SCHEMA_VERSION_V10}"),
             });
         }
         if self.shard_id >= NUM_SHARDS as u16 {

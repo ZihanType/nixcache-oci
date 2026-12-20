@@ -8,6 +8,8 @@ Nix 客户端按 Store 路径的哈希查询产物，当前私有网关却要为
 
 ## 索引编码与体积
 
+以下清单和账本的关联方式适用于 v4 和 v5。v6 的设计见 [ADR-0018](0018-commit-index-and-ledger-together.md)。
+
 生产入口使用一份 OCI image manifest，第一层为 v9 根索引，其余层为非空分片。账本使用 v2 格式，通过清单注解中的摘要提交。保留 1024 个逻辑分片和 Merkle 校验。根、分片及账本先编码成带字段名的 MessagePack，再用 Zstandard 压缩。OCI 清单和构建回执保留 JSON。
 
 用 `test/sharding_scale/src/generator.rs` 的 `generate_index_entries` 生成 x86_64-linux 样本，种子为 42。按生产算法分片，对同一分片分别执行 `serde_json::to_vec` 和 `rmp_serde::to_vec_named`，每片使用 Zstd 级别 3 单独压缩后汇总字节数，并对 MessagePack 逐片解码核对字段。

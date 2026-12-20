@@ -102,7 +102,7 @@ jobs:
           fi
           # GHCR 可能在匿名取令牌时就拒绝未知包，只有这两种响应能证明 HTTPS 握手成功。
           case "$output" in
-            "Cache list failed: Invalid Schema v9 root index: missing global cache index" | \
+            "Cache list failed: Invalid Schema v10 root index: missing global cache index" | \
             "Cache list failed: Bearer token exchange failed at realm 'https://ghcr.io/token' with HTTP 403 Forbidden")
               echo '已通过系统证书验证，GHCR 按预期拒绝读取测试路径。' ;;
             *) printf '%s\n' "$output" >&2; exit 1 ;;

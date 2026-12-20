@@ -21,7 +21,8 @@ use crate::{
     },
     progress::Progress,
     receipt::{Capture, Submission, attempt, check_entry, content, trust, verify_private},
-    retention::{check_existing_package, committed_root, invalid, load_entries},
+    retention::{check_existing_package, invalid},
+    snapshot::{committed_root, load_entries},
     summary::write_session_capture_summary,
     verification::capture_inputs,
 };
@@ -76,13 +77,25 @@ pub async fn run_capture(opts: &CaptureOptions<'_>) -> Result<(), BuilderError> 
         probe: opts.probe.map(str::to_owned),
         ..Default::default()
     };
-    let closure_res = capture_inputs(
-        opts.build_json,
-        opts.explicit_paths,
-        opts.capture_mode,
-        &mut capture,
-    )
-    .await?;
+    let oci = create_tokio_reqwest_client(
+        opts.registry,
+        opts.repo,
+        opts.credentials.clone(),
+        true,
+        Default::default(),
+    )?;
+    let progress = Progress::capture_stdout().with_transport(oci.transport().clone());
+    let closure_res = progress
+        .wait(
+            "计算捕获闭包",
+            capture_inputs(
+                opts.build_json,
+                opts.explicit_paths,
+                opts.capture_mode,
+                &mut capture,
+            ),
+        )
+        .await?;
     capture.paths = closure_res.items;
     capture.validate_probe()?;
     info!(
@@ -91,22 +104,15 @@ pub async fn run_capture(opts: &CaptureOptions<'_>) -> Result<(), BuilderError> 
         closure_res.active_gc_roots.len()
     );
 
-    let oci = create_tokio_reqwest_client(
-        opts.registry,
-        opts.repo,
-        opts.credentials.clone(),
-        true,
-        Default::default(),
-    )?;
-
     check_existing_package(&oci).await?;
-    let root = committed_root(&oci)
+    let root = progress
+        .wait("读取索引和账本", committed_root(&oci))
         .await?
         .ok_or_else(|| invalid("缺少全局生产索引，请检查访问权限。新缓存请先运行 nixcache init"))?;
     if !root.public_key.is_empty() && root.public_key != own_pub_key {
         return Err(invalid("baseline key mismatch"));
     }
-    let baseline = load_entries(&oci, &root, &Progress::default()).await?;
+    let baseline = load_entries(&oci, &root, &progress).await?;
     let all_known_hashes = baseline.keys().cloned().collect();
     for item in &capture.paths {
         if let Some(hash) = item.store_hash()
@@ -126,13 +132,17 @@ pub async fn run_capture(opts: &CaptureOptions<'_>) -> Result<(), BuilderError> 
     };
 
     // 先核对生产索引，再将官方签名留在回执中。后续本地签名只修改待上传副本。
-    let checks = official::check(
-        &mut capture.paths,
-        &filter_ctx,
-        capture.probe.as_deref(),
-        opts.check_official_cache,
-    )
-    .await?;
+    let checks = progress
+        .wait(
+            "核对官方缓存",
+            official::check(
+                &mut capture.paths,
+                &filter_ctx,
+                capture.probe.as_deref(),
+                opts.check_official_cache,
+            ),
+        )
+        .await?;
     let mut decision_report =
         NixArtifactFilter::classify_and_filter(capture.paths.clone(), &filter_ctx);
 
@@ -202,9 +212,13 @@ pub async fn run_capture(opts: &CaptureOptions<'_>) -> Result<(), BuilderError> 
         };
 
         let batch = &decision_report.to_export;
-        let report =
-            ParallelExporter::export_and_upload_paths_with_preinfo(batch, &oci, &export_config)
-                .await?;
+        check_existing_package(&oci).await?;
+        let report = progress
+            .wait(
+                "上传缺失归档",
+                ParallelExporter::export_and_upload_paths_with_preinfo(batch, &oci, &export_config),
+            )
+            .await?;
         for exported in report.successful {
             new_entries.insert(exported.store_hash, exported.index_entry);
             uploaded_count += 1;

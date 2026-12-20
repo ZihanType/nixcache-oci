@@ -8,7 +8,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 #[derive(Parser, Debug)]
 #[command(
     name = "sharding-scale-sim",
-    about = "Schema v9 Sharded Merkle-Radix Index Scale & Concurrency Stress Test Suite",
+    about = "Schema v10 Sharded Merkle-Radix Index Scale & Concurrency Stress Test Suite",
     version = "0.1.0"
 )]
 struct Args {
@@ -74,7 +74,7 @@ fn print_human_report(r: &FullScaleReport) {
         "=========================================================================================="
     );
     println!(
-        "        NixCache Schema v9 Sharded Index Scale & Concurrency Verification Report           "
+        "        NixCache Schema v10 Sharded Index Scale & Concurrency Verification Report           "
     );
     println!(
         "=========================================================================================="
@@ -92,7 +92,13 @@ fn print_human_report(r: &FullScaleReport) {
     println!(
         "------------------------------------------------------------------------------------------"
     );
-    println!(" [1] 1024 分片离散均匀度统计检验 (Radix Sharding Distribution):");
+    for sample in &r.layouts {
+        println!(
+            "{} 片，读取 {} 个内容层，合计 {} 字节，最大单片 {} 字节",
+            sample.shards, sample.nonempty, sample.total, sample.largest
+        );
+    }
+    println!(" [1] 32 分片离散均匀度统计检验 (Radix Sharding Distribution):");
     println!(
         "     - 理论均值 / 实际均值 : {:.2} / {:.2} 条目/分片",
         r.distribution.expected_mean, r.distribution.actual_mean
@@ -153,40 +159,7 @@ fn print_human_report(r: &FullScaleReport) {
     println!(
         "------------------------------------------------------------------------------------------"
     );
-    println!(" [3] Fast Blocked Bloom Filter 百万级容量与假阳性检验 (Bloom Filter Summary):");
-    println!(
-        "     - 插入条目 / 漏报统计 : {} / {} (零假阴性保证: {})",
-        r.bloom_filter.total_inserted,
-        r.bloom_filter.false_negatives_count,
-        if r.bloom_filter.false_negatives_count == 0 {
-            "✅ 100% 命中"
-        } else {
-            "❌ 存在假阴性"
-        }
-    );
-    println!(
-        "     - 随机未命中探测      : {} 次 (误判: {} 次, 实测 FPR: {:.3}%)",
-        r.bloom_filter.tested_negative_probes,
-        r.bloom_filter.false_positives_count,
-        r.bloom_filter.false_positive_rate * 100.0
-    );
-    println!(
-        "     - 内存开销 / 单条位数 : {:.2} KB ({:.2} bits/entry)",
-        (r.bloom_filter.memory_size_bytes as f64) / 1024.0,
-        r.bloom_filter.bits_per_entry
-    );
-    println!(
-        "     - 序列化还原校验      : {}",
-        if r.bloom_filter.serialization_verified {
-            "✅ 字节级完全一致"
-        } else {
-            "❌ 校验失败"
-        }
-    );
-    println!(
-        "------------------------------------------------------------------------------------------"
-    );
-    println!(" [4] 高并发读仿真 (Concurrent Read Query Simulation):");
+    println!(" [3] 高并发读仿真 (Concurrent Read Query Simulation):");
     println!(
         "     - 并发 Worker / 总查询: {} 线程 / {} 次查询",
         r.concurrent_read.concurrency_workers, r.concurrent_read.total_queries
@@ -194,10 +167,6 @@ fn print_human_report(r: &FullScaleReport) {
     println!(
         "     - 读吞吐量 (QPS)      : {:.0} QPS (总耗时: {:.2} ms)",
         r.concurrent_read.throughput_qps, r.concurrent_read.total_duration_ms
-    );
-    println!(
-        "     - 0ms 旁路直通比例     : {:.1}% (未命中穿透)",
-        r.concurrent_read.bloom_bypass_rate
     );
     println!(
         "     - 延迟分布 (Latency)  : P50: {:.2} µs | P90: {:.2} µs | P99: {:.2} µs (均值: {:.2} µs)",
@@ -209,7 +178,7 @@ fn print_human_report(r: &FullScaleReport) {
     println!(
         "------------------------------------------------------------------------------------------"
     );
-    println!(" [5] 高并发增量 WAL 与 Partial Compaction 局部压实 (Write Amplification):");
+    println!(" [4] 高并发增量 WAL 与 Partial Compaction 局部压实 (Write Amplification):");
     println!(
         "     - 并发构建者 (Runners): {} 个 Matrix Workers (产出 {} 条目)",
         r.concurrent_write_compaction.concurrent_builders,
@@ -226,7 +195,7 @@ fn print_human_report(r: &FullScaleReport) {
         r.concurrent_write_compaction.speedup_ratio
     );
     println!(
-        "     - 写放大降低比例      : ✅ {:.2}% 零开销复用 (未变分片: {}/1024)",
+        "     - 写放大降低比例      : ✅ {:.2}% 零开销复用 (未变分片: {}/32)",
         r.concurrent_write_compaction
             .write_amplification_reduction_pct,
         r.concurrent_write_compaction.unchanged_shards_count

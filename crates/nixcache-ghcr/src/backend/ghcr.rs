@@ -15,6 +15,24 @@ const MAX_GITHUB_API_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 pub const GHCR_HOST: &str = "ghcr.io";
 pub(crate) const PACKAGE_SUFFIX: &str = "nix-cache";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Visibility {
+    Private,
+    Public,
+    Internal,
+}
+
+impl Visibility {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Public => "public",
+            Self::Internal => "internal",
+        }
+    }
+}
+
 /// 输入始终是仓库名，缓存包路径由客户端追加。
 pub fn canonical_repository(repo: &str) -> Result<String, OciError> {
     if let Some((owner, name)) = repo.split_once('/')
@@ -34,8 +52,7 @@ pub fn canonical_repository(repo: &str) -> Result<String, OciError> {
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct GitHubContainerMetadata {
-    #[serde(default)]
-    pub tags: Vec<String>,
+    pub tags: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -104,11 +121,11 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
     }
 
     /// 未授权的私有包也可能返回 404。调用方不能由此推断可以覆盖生产索引。
-    pub async fn visibility(&self) -> Result<Option<String>, OciError> {
+    pub async fn visibility(&self) -> Result<Option<Visibility>, OciError> {
         #[derive(Deserialize)]
         struct Package {
             name: String,
-            visibility: String,
+            visibility: Visibility,
             package_type: String,
         }
         for org in [true, false] {
@@ -129,10 +146,6 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
             let package: Package = from_slice(&body)?;
             if package.name != self.package_name.replace("%2F", "/")
                 || package.package_type != "container"
-                || !matches!(
-                    package.visibility.as_str(),
-                    "private" | "public" | "internal"
-                )
             {
                 return Err(OciError::InvalidRepository);
             }
@@ -267,7 +280,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
         for v in versions {
             if let Some(ref meta) = v.metadata
                 && let Some(ref container) = meta.container
-                && container.tags.iter().any(|t| t == tag)
+                && container.tags.iter().flatten().any(|t| t == tag)
             {
                 return Ok(Some(v.id));
             }

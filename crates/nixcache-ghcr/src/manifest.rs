@@ -17,30 +17,31 @@ pub const EMPTY_CONFIG_DIGEST: &str =
 /// OCI 空配置 Blob 大小 (2 字节)
 pub const EMPTY_CONFIG_SIZE: u64 = 2;
 
-/// Schema v9 媒体类型静态常量
-pub struct CacheLayerMediaTypeV9;
+/// Schema v10 媒体类型静态常量
+pub struct CacheLayerMediaTypeV10;
 
-impl CacheLayerMediaTypeV9 {
-    pub const ROOT_INDEX_V9_ZSTD: &'static str = "application/vnd.nix.cache.root.v9+msgpack+zstd";
-    pub const SHARD_DATA_V9_ZSTD: &'static str = "application/vnd.nix.cache.shard.v9+msgpack+zstd";
+impl CacheLayerMediaTypeV10 {
+    pub const ROOT_INDEX_V10_ZSTD: &'static str = "application/vnd.nix.cache.root.v10+msgpack+zstd";
+    pub const SHARD_DATA_V10_ZSTD: &'static str =
+        "application/vnd.nix.cache.shard.v10+msgpack+zstd";
 }
 
-/// 强类型 OCI NixCache Layer 媒体类型 (Schema v9)
+/// 强类型 OCI NixCache Layer 媒体类型 (Schema v10)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CacheLayerMediaType {
-    RootIndexV9Zstd,
-    ShardDataV9Zstd,
+    RootIndexV10Zstd,
+    ShardDataV10Zstd,
 }
 
 impl CacheLayerMediaType {
-    pub const ROOT_INDEX_V9_ZSTD: &'static str = CacheLayerMediaTypeV9::ROOT_INDEX_V9_ZSTD;
-    pub const SHARD_DATA_V9_ZSTD: &'static str = CacheLayerMediaTypeV9::SHARD_DATA_V9_ZSTD;
+    pub const ROOT_INDEX_V10_ZSTD: &'static str = CacheLayerMediaTypeV10::ROOT_INDEX_V10_ZSTD;
+    pub const SHARD_DATA_V10_ZSTD: &'static str = CacheLayerMediaTypeV10::SHARD_DATA_V10_ZSTD;
 
     /// 从媒体类型字符串严格解析
     pub fn parse(s: &str) -> Option<Self> {
         match s {
-            Self::ROOT_INDEX_V9_ZSTD => Some(Self::RootIndexV9Zstd),
-            Self::SHARD_DATA_V9_ZSTD => Some(Self::ShardDataV9Zstd),
+            Self::ROOT_INDEX_V10_ZSTD => Some(Self::RootIndexV10Zstd),
+            Self::SHARD_DATA_V10_ZSTD => Some(Self::ShardDataV10Zstd),
             _ => None,
         }
     }
@@ -48,19 +49,19 @@ impl CacheLayerMediaType {
     /// 转换为静态媒体类型字符串
     pub const fn as_str(&self) -> &'static str {
         match self {
-            Self::RootIndexV9Zstd => Self::ROOT_INDEX_V9_ZSTD,
-            Self::ShardDataV9Zstd => Self::SHARD_DATA_V9_ZSTD,
+            Self::RootIndexV10Zstd => Self::ROOT_INDEX_V10_ZSTD,
+            Self::ShardDataV10Zstd => Self::SHARD_DATA_V10_ZSTD,
         }
     }
 
     /// 是否为分片根目录索引类型
     pub const fn is_root_index(&self) -> bool {
-        matches!(self, Self::RootIndexV9Zstd)
+        matches!(self, Self::RootIndexV10Zstd)
     }
 
     /// 是否为分片数据类型
     pub const fn is_shard_data(&self) -> bool {
-        matches!(self, Self::ShardDataV9Zstd)
+        matches!(self, Self::ShardDataV10Zstd)
     }
 }
 

@@ -8,9 +8,8 @@ use std::{
 };
 
 use nixcache_core::{
-    BuildReceipt, BuildStats, FastBlockedBloomFilter, IndexEntry, NUM_SHARDS, OriginMetadata,
-    ShardDataPayload, StoreHash, SystemArch, calculate_shard_id, compute_shard_merkle_hash,
-    partition_entries_by_shard,
+    BuildReceipt, BuildStats, IndexEntry, NUM_SHARDS, OriginMetadata, ShardDataPayload, StoreHash,
+    SystemArch, calculate_shard_id, compute_shard_merkle_hash, partition_entries_by_shard,
 };
 use scc::HashMap as SccHashMap;
 use serde::{Deserialize, Serialize};
@@ -25,7 +24,6 @@ pub struct ConcurrencyReadReport {
     pub throughput_qps: f64,
     pub negative_queries: usize,
     pub positive_queries: usize,
-    pub bloom_bypass_rate: f64,
     pub avg_latency_ns: f64,
     pub p50_latency_ns: f64,
     pub p90_latency_ns: f64,
@@ -48,9 +46,8 @@ pub struct ConcurrencyWriteAndCompactionReport {
     pub compaction_passed: bool,
 }
 
-/// 仿真大规模多线程并发查询 (包括 Bloom Filter 0ms 旁路直通与分片查找)
+/// 仿真大规模多线程并发查询
 pub async fn simulate_concurrent_read_queries(
-    bloom_filter: Arc<FastBlockedBloomFilter>,
     shards_map: Arc<SccHashMap<u16, Arc<ShardDataPayload>>>,
     positive_hashes: &[StoreHash],
     negative_hashes: &[StoreHash],
@@ -68,7 +65,6 @@ pub async fn simulate_concurrent_read_queries(
     let mut join_set = JoinSet::new();
 
     for worker_id in 0..concurrency_workers {
-        let bf = Arc::clone(&bloom_filter);
         let sm = Arc::clone(&shards_map);
         let pos = Arc::clone(&positive_arc);
         let neg = Arc::clone(&negative_arc);
@@ -84,31 +80,19 @@ pub async fn simulate_concurrent_read_queries(
                 let is_negative = (i % 5) != 0; // 80% negative, 20% positive
                 let t0 = Instant::now();
 
-                if is_negative && neg_len > 0 {
-                    let hash = &neg[(worker_id * 17 + i) % neg_len];
-                    // Step 1: Bloom Filter 判定
-                    if !bf.contains(hash) {
-                        // 0ms 旁路直通 (命中布隆否定判断)
-                        c_neg.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        // 罕见假阳性，定位分片进一步查找
-                        let sid = calculate_shard_id(hash);
-                        if let Some(payload) = sm.get_sync(&sid) {
-                            let _ = payload.entries.get(hash);
-                        }
-                        c_neg.fetch_add(1, Ordering::Relaxed);
-                    }
-                } else if pos_len > 0 {
-                    let hash = &pos[(worker_id * 17 + i) % pos_len];
-                    // Step 1: Bloom Filter 判定
-                    if bf.contains(hash) {
-                        // Step 2: 定位分片并在分片内 O(1) 查找
-                        let sid = calculate_shard_id(hash);
-                        if let Some(payload) = sm.get_sync(&sid) {
-                            let _ = payload.entries.get(hash);
-                        }
-                    }
+                let hash = if is_negative && neg_len > 0 {
+                    &neg[(worker_id * 17 + i) % neg_len]
+                } else {
+                    &pos[(worker_id * 17 + i) % pos_len]
+                };
+                let sid = calculate_shard_id(hash);
+                if sm
+                    .get_sync(&sid)
+                    .is_some_and(|payload| payload.entries.contains_key(hash))
+                {
                     c_pos.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    c_neg.fetch_add(1, Ordering::Relaxed);
                 }
 
                 let elapsed_ns = t0.elapsed().as_nanos() as u64;
@@ -158,12 +142,6 @@ pub async fn simulate_concurrent_read_queries(
 
     let negative_queries = counter_negative.load(Ordering::Relaxed);
     let positive_queries = counter_positive.load(Ordering::Relaxed);
-    let bloom_bypass_rate = if total_queries > 0 {
-        (negative_queries as f64) / (total_queries as f64) * 100.0
-    } else {
-        0.0
-    };
-
     Ok(ConcurrencyReadReport {
         total_queries,
         concurrency_workers,
@@ -171,7 +149,6 @@ pub async fn simulate_concurrent_read_queries(
         throughput_qps,
         negative_queries,
         positive_queries,
-        bloom_bypass_rate,
         avg_latency_ns,
         p50_latency_ns,
         p90_latency_ns,
@@ -254,15 +231,20 @@ pub async fn simulate_concurrent_delta_and_compaction(
     }
     let partial_compaction_duration_ms = partial_start.elapsed().as_secs_f64() * 1000.0;
 
-    // 4. 对照组：执行 Full Compaction (无分片单体时代需全量 1024 个分片重新遍历压实)
+    // 4. 对照组：执行 Full Compaction (无分片单体时代需全量 32 个分片重新遍历压实)
     let full_start = Instant::now();
     for shard_id in 0..NUM_SHARDS as u16 {
         let mut shard_entries = base_partitioned.get(&shard_id).cloned().unwrap_or_default();
         if let Some(incoming_shard) = incoming_partitioned.remove(&shard_id) {
             shard_entries.extend(incoming_shard);
         }
-        let _ = compute_shard_merkle_hash(shard_id, &shard_entries)
+        let hash = compute_shard_merkle_hash(shard_id, &shard_entries)
             .map_err(|error| error.to_string())?;
+        if let Some(partial) = partial_compacted_hashes.get(&shard_id)
+            && partial != &hash
+        {
+            return Err(format!("分片 {shard_id} 的增量压实结果与全量结果不同"));
+        }
     }
     let full_compaction_duration_ms = full_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -286,7 +268,7 @@ pub async fn simulate_concurrent_delta_and_compaction(
         affected_shards_count,
         unchanged_shards_count,
         write_amplification_reduction_pct,
-        compaction_passed: affected_shards_count > 0 && write_amplification_reduction_pct > 50.0,
+        compaction_passed: affected_shards_count > 0 && incoming_partitioned.is_empty(),
     })
 }
 
@@ -302,13 +284,9 @@ mod tests {
         let pos_hashes = generate_store_hashes(5000, 111);
         let neg_hashes = generate_non_existent_hashes(5000, 111);
 
-        let bf = Arc::new(
-            FastBlockedBloomFilter::from_entries(&pos_hashes)
-                .expect("Bloom filter construction should succeed"),
-        );
         let sm = Arc::new(SccHashMap::new());
 
-        let report = simulate_concurrent_read_queries(bf, sm, &pos_hashes, &neg_hashes, 8, 500)
+        let report = simulate_concurrent_read_queries(sm, &pos_hashes, &neg_hashes, 8, 500)
             .await
             .expect("Read simulation should pass");
         assert_eq!(report.total_queries, 4000);
@@ -322,6 +300,9 @@ mod tests {
             .await
             .expect("Compaction simulation should pass");
         assert!(report.compaction_passed);
-        assert!(report.write_amplification_reduction_pct >= 90.0);
+        assert_eq!(
+            report.affected_shards_count + report.unchanged_shards_count,
+            NUM_SHARDS
+        );
     }
 }

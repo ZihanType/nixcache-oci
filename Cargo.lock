@@ -1770,12 +1770,14 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "nixcache-core",
+ "rmp-serde",
  "scc",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zstd",
 ]
 
 [[package]]

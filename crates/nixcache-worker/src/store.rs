@@ -369,7 +369,7 @@ mod tests {
     use std::collections::HashMap;
 
     use nixcache_core::{
-        CacheIndexRoot, IndexEntry, NarDigest, NarInfoMeta, SCHEMA_VERSION_V9, ShardDataPayload,
+        CacheIndexRoot, IndexEntry, NarDigest, NarInfoMeta, SCHEMA_VERSION_V10, ShardDataPayload,
         StoreHash, SystemArch, build_nar_lookup_map, diff_shard_descriptors,
     };
 
@@ -439,13 +439,13 @@ mod tests {
     }
 
     #[test]
-    fn test_schema_v9_sharding_serialization() {
+    fn test_schema_v10_sharding_serialization() {
         let root = CacheIndexRoot::new("test/repo", "ghcr.io");
-        assert_eq!(root.version, SCHEMA_VERSION_V9);
-        assert_eq!(root.shards.len(), 1024);
+        assert_eq!(root.version, SCHEMA_VERSION_V10);
+        assert_eq!(root.shards.len(), 32);
 
         let shard = ShardDataPayload::new(0).unwrap();
-        assert_eq!(shard.version, SCHEMA_VERSION_V9);
+        assert_eq!(shard.version, SCHEMA_VERSION_V10);
     }
 
     #[test]

@@ -107,18 +107,19 @@ async function putManifest(tag, value) {
 }
 async function state() {
   const index = await json('manifests/cache-index');
-  const digest = index.annotations['org.nixos.nixcache.upload-ledger.v2'];
-  const manifest = await json(`manifests/${digest}`);
-  const layer = await bytes(`blobs/${manifest.layers[0].digest}`);
-  assert.equal(hash(layer), manifest.layers[0].digest);
+  assert.equal(index.annotations['org.nixos.nixcache.managed'], 'global-index-v10');
+  const descriptor = index.layers[1];
+  assert.equal(descriptor.mediaType, 'application/vnd.nixcache.upload-ledger.v2+msgpack+zstd');
+  const layer = await bytes(`blobs/${descriptor.digest}`);
+  assert.equal(hash(layer), descriptor.digest);
   const ledger = JSON.parse(codec('decode', zstdDecompressSync(layer)));
   assert.equal(ledger.repo, repo);
-  return { index, manifest, ledger };
+  return { index, ledger };
 }
 async function ageLedger() {
   // 仅测试夹具回拨隔离包的账本；生产 CLI 不提供绕过时钟的参数。
   assert.equal(repo, `${owner}/nixcache-oci-retention-test-${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}`);
-  const { index, manifest, ledger } = await state();
+  const { index, ledger } = await state();
   for (const descriptor of index.layers) {
     assert.equal(descriptor.size, (await bytes('blobs/' + descriptor.digest)).length);
   }
@@ -126,9 +127,8 @@ async function ageLedger() {
   for (const key of Object.keys(ledger.uploads)) ledger.uploads[key] = old;
   ledger.updated = old;
   const body = zstdCompressSync(codec('encode', Buffer.from(JSON.stringify(ledger))));
-  manifest.layers[0].digest = await putBlob(body);
-  manifest.layers[0].size = body.length;
-  index.annotations['org.nixos.nixcache.upload-ledger.v2'] = await putManifest('nixcache-upload-ledger', manifest);
+  index.layers[1].digest = await putBlob(body);
+  index.layers[1].size = body.length;
   await putManifest('cache-index', index);
 }
 function add(name, content) {
@@ -180,7 +180,7 @@ try {
   // 临时包只含本脚本生成的样本，可见性由账户策略决定；生产私有包的权限另行验收。
   assert.ok(['public', 'private'].includes((await github()).visibility));
   const first = await state();
-  assert.ok(first.index.layers.length > 1);
+  assert.ok(first.index.layers.length > 2);
   assert.equal(first.index.manifests, undefined);
   const initial = await bytes('manifests/cache-index');
   builder(['gc','--check-permissions']);
@@ -264,7 +264,10 @@ try {
   assert.ok(reuseEvents.some(event => event.event === 'journal'), '复用阶段仍初始化零上传计量');
   assert.equal(reuseEvents.filter(event => event.event === 'end').reduce((sum, event) => sum + event.body_bytes, 0), 0, '已有内容不能计为实际上传');
   promote(pure);
-  assert.deepEqual((await state()).index.layers, refreshed.index.layers);
+  const renewed = (await state()).index.layers;
+  assert.deepEqual(renewed[0], refreshed.index.layers[0]);
+  assert.notEqual(renewed[1].digest, refreshed.index.layers[1].digest);
+  assert.deepEqual(renewed.slice(2), refreshed.index.layers.slice(2));
   // 同一 NAR 版本额外增加标签，不得使过期内容获得无限保留。
   const aliasedDigest = linux.receipt.new_entries[storeHash(oldRoot)].nar_digest;
   await putManifest('retention-test-extra-alias',await json(`manifests/${narTag(aliasedDigest)}`));
@@ -279,7 +282,7 @@ try {
   const transferred = join(temp,'metadata-transferred');
   cpSync(childEnv.NIXCACHE_METADATA_CACHE_DIR,transferred,{recursive:true});
   childEnv.NIXCACHE_METADATA_CACHE_DIR = transferred;
-  const currentLedgerDigest = (await state()).manifest.layers[0].digest;
+  const currentLedgerDigest = (await state()).index.layers[1].digest;
   function metadataFiles(directory) {
     return readdirSync(directory,{withFileTypes:true}).flatMap(entry=>entry.isDirectory() ? metadataFiles(join(directory,entry.name)) : [join(directory,entry.name)]);
   }
@@ -331,6 +334,11 @@ try {
   assert.ok(secondDeleted.storePaths.length > 0,'下轮 GC 仍可列出前一轮退出索引的路径');
   assert.deepEqual(new Set([...firstDeleted.storePaths,...secondDeleted.storePaths]),new Set([oldRoot,otherRoot]));
   assert.ok(!Object.keys((await state()).ledger.retired_paths ?? {}).length);
+  // 两轮删除后的账本已无待处理项，再次 GC 不能刷新时间戳或重新提交。
+  const stable = await bytes('manifests/cache-index');
+  const unchanged = gc(['--max-deletions', '1']);
+  assert.ok(unchanged.some(row => row.event === 'indexUnchanged'));
+  assert.deepEqual(await bytes('manifests/cache-index'), stable);
   const remaining = await versions();
   assert.ok(remaining.every(item => !oldVersions.includes(item.id)));
   assert.equal((await registry('manifests/retention-test-extra-alias')).status,404,'额外标签应随已过期版本一起删除');

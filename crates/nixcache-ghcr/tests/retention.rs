@@ -5,7 +5,7 @@ use http::{HeaderMap, StatusCode};
 use nixcache_core::{CacheIndexRoot, NarArtifact, UploadLedger};
 use nixcache_ghcr::{
     MockResponse, MockRouterTransport, NarDigest, NarReclaimStatus, OciClient, OciError,
-    OciReadLimits, UPLOAD_LEDGER_ANNOTATION, UPLOAD_LEDGER_TAG,
+    OciReadLimits,
 };
 use serde_json::{Value, from_slice, json, to_vec};
 use time::{SignedDuration, UtcDateTime};
@@ -44,7 +44,6 @@ async fn unreadable_ledger_is_rejected_before_updating_the_tag() {
         OciReadLimits::default()
             .with_max_buffered_blob_bytes(8)
             .unwrap(),
-        OciReadLimits::default().with_max_manifest_bytes(8).unwrap(),
     ] {
         let oci = OciClient::with_transport(
             "ghcr.io",
@@ -61,7 +60,7 @@ async fn unreadable_ledger_is_rejected_before_updating_the_tag() {
         ));
         assert!(
             oci.manifests()
-                .head(UPLOAD_LEDGER_TAG)
+                .head("nixcache-upload-ledger")
                 .await
                 .unwrap()
                 .is_none()
@@ -70,7 +69,7 @@ async fn unreadable_ledger_is_rejected_before_updating_the_tag() {
 }
 
 #[tokio::test]
-async fn committed_pointer_ignores_a_newer_uncommitted_ledger_tag() {
+async fn committed_layer_ignores_a_newer_uncommitted_ledger_blob() {
     let oci = client(MockRouterTransport::default());
     let first = UploadLedger::new("test/cache".into(), "ghcr.io".into(), UtcDateTime::now());
     let digest = oci.retention().write_ledger(&first).await.unwrap();
@@ -79,16 +78,20 @@ async fn committed_pointer_ignores_a_newer_uncommitted_ledger_tag() {
         .commit("cache-index", &root, &digest)
         .await
         .unwrap();
-    let (mut index, _) = oci
+    let (index, _) = oci
         .indexes()
         .get_image_manifest("cache-index")
         .await
         .unwrap()
         .unwrap();
-    index
-        .annotations
-        .get_or_insert_default()
-        .insert(UPLOAD_LEDGER_ANNOTATION.into(), digest);
+    assert_eq!(index.layers[1], digest);
+    assert!(
+        oci.manifests()
+            .head("nixcache-upload-ledger")
+            .await
+            .unwrap()
+            .is_none()
+    );
     let mut uncommitted = first.clone();
     uncommitted.updated = "2020-01-01T00:00:00Z".into();
     oci.retention().write_ledger(&uncommitted).await.unwrap();
@@ -104,8 +107,10 @@ async fn index_commit_waits_for_the_new_ledger_without_rewriting_the_tag() {
     let oci = client(transport.clone());
     let root = CacheIndexRoot::new("test/cache", "ghcr.io");
     let tag = "cache-index";
-    let previous = format!("sha256:{}", "a".repeat(64));
-    let current = format!("sha256:{}", "b".repeat(64));
+    let mut ledger = UploadLedger::new("test/cache".into(), "ghcr.io".into(), UtcDateTime::now());
+    let previous = oci.retention().write_ledger(&ledger).await.unwrap();
+    ledger.updated = "2020-01-01T00:00:00Z".into();
+    let current = oci.retention().write_ledger(&ledger).await.unwrap();
     oci.indexes().commit(tag, &root, &previous).await.unwrap();
     let old = oci.manifests().get(tag).await.unwrap().unwrap();
     let stale = MockResponse {

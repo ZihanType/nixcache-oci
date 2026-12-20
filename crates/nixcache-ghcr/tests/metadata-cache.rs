@@ -10,7 +10,7 @@ use std::{
 
 use bytes::Bytes;
 use nixcache_ghcr::{
-    CacheLayerMediaTypeV9, ContentDigest, OciClient, OciDescriptor, OciError, OciReadLimits,
+    CacheLayerMediaTypeV10, ContentDigest, OciClient, OciDescriptor, OciError, OciReadLimits,
     OciTransport, ReqwestTransport, ShardDataPayload, TransportError, build_image_index,
 };
 use serde_json::to_vec;
@@ -38,7 +38,7 @@ fn client(server: &MockServer, directory: &Path, repo: &str) -> OciClient<Reqwes
 
 fn descriptor(bytes: &[u8]) -> OciDescriptor {
     OciDescriptor {
-        media_type: CacheLayerMediaTypeV9::SHARD_DATA_V9_ZSTD.into(),
+        media_type: CacheLayerMediaTypeV10::SHARD_DATA_V10_ZSTD.into(),
         digest: ContentDigest::from_bytes(bytes).to_string(),
         size: bytes.len() as u64,
         platform: None,

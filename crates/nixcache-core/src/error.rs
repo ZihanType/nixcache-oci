@@ -51,49 +51,6 @@ pub enum TypeError {
 }
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
-pub enum BloomError {
-    #[error("Bloom filter byte length {actual} is not a multiple of 64 bytes (512 bits)")]
-    InvalidByteLength { actual: usize },
-
-    #[error("Bloom filter hash count must be in {min}..={max}, got {actual}")]
-    InvalidHashCount { actual: u8, min: u8, max: u8 },
-
-    #[error("Bloom filter false-positive rate must be finite and in [{min}, {max}], got {actual}")]
-    InvalidFalsePositiveRate {
-        actual: String,
-        min: &'static str,
-        max: &'static str,
-    },
-
-    #[error("Bloom filter block count must be greater than zero, got {actual}")]
-    InvalidBlockCount { actual: u32 },
-
-    #[error("Bloom filter block count {actual} exceeds u32::MAX ({max})")]
-    BlockCountOverflow { actual: u64, max: u32 },
-
-    #[error("Bloom filter block count {actual} exceeds the limit {limit}")]
-    BlockLimitExceeded { actual: u64, limit: u32 },
-
-    #[error("Bloom filter arithmetic overflow while calculating {operation}")]
-    ArithmeticOverflow { operation: &'static str },
-
-    #[error("Bloom filter allocation of {requested} words failed: {details}")]
-    AllocationFailed { requested: usize, details: String },
-
-    #[error("Bloom filter entry count overflow at {actual}")]
-    EntryCountOverflow { actual: u64 },
-
-    #[error(
-        "Bloom filter internal structure is invalid: {num_blocks} blocks require {expected_words} words, found {actual_words}"
-    )]
-    InvalidStructure {
-        num_blocks: u32,
-        expected_words: usize,
-        actual_words: usize,
-    },
-}
-
-#[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum NarInfoParseError {
     #[error("Missing mandatory narinfo field: '{0}'")]
     MissingRequiredField(&'static str),
@@ -149,27 +106,24 @@ pub enum CoreError {
     Type(#[from] TypeError),
 
     #[error(transparent)]
-    Bloom(#[from] BloomError),
-
-    #[error(transparent)]
     NarInfoParse(#[from] NarInfoParseError),
 
     #[error("Serialization / Deserialization error: {0}")]
     Json(String),
 
-    #[error("Invalid Schema v9 root index: {details}")]
+    #[error("Invalid Schema v10 root index: {details}")]
     InvalidIndex { details: String },
 
-    #[error("Invalid Schema v9 shard payload: {details}")]
+    #[error("Invalid Schema v10 shard payload: {details}")]
     InvalidShard { details: String },
 
-    #[error("Invalid Schema v9 index entry or metadata: {details}")]
+    #[error("Invalid Schema v10 index entry or metadata: {details}")]
     InvalidEntry { details: String },
 
-    #[error("Invalid Schema v9 Merkle structure: {details}")]
+    #[error("Invalid Schema v10 Merkle structure: {details}")]
     InvalidMerkle { details: String },
 
-    #[error("Invalid Schema v9 shard descriptor set: {details}")]
+    #[error("Invalid Schema v10 shard descriptor set: {details}")]
     InvalidShardSet { details: String },
 
     #[error("Invalid canonical digest in {field}: {details}")]
@@ -178,7 +132,7 @@ pub enum CoreError {
         details: String,
     },
 
-    #[error("Schema v9 {target} exceeds limit {limit} (actual {actual})")]
+    #[error("Schema v10 {target} exceeds limit {limit} (actual {actual})")]
     LimitExceeded {
         target: &'static str,
         limit: u64,

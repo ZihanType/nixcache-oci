@@ -88,7 +88,7 @@ pub enum BuilderError {
     Cli(#[from] CliError),
 
     #[error(
-        "GHCR 缓存包 {repo}/nix-cache 当前为 public（公开），初始化要求 private（私有）。请在 Package settings 核对目标。已公开的包无法改回私有，请改用新的私有缓存包后重新运行 nixcache init。"
+        "GHCR 缓存包 {repo}/nix-cache 当前为 public（公开），初始化要求 private（私有）。请在 Package settings 核对目标。若允许切换，请设为 Private 后重新运行 nixcache init。若不允许，请先核对管理员权限和删除预览，再清空旧包、原名重建并确认私有。"
     )]
     InitPackagePublic { repo: String },
 

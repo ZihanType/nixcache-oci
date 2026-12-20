@@ -1,12 +1,11 @@
 use std::env;
 
 use clap::Args;
-use nixcache_ghcr::canonical_repository;
-
 #[cfg(not(feature = "test-ghcr"))]
 use nixcache_ghcr::GHCR_HOST;
+use nixcache_ghcr::{RegistryCredentials, canonical_repository};
 
-use crate::options::CliError;
+use crate::options::{AuthTokenArgs, CliError};
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct OciTargetArgs {
@@ -22,6 +21,14 @@ impl OciTargetArgs {
             }
         }
         Ok(())
+    }
+
+    pub async fn authenticated(
+        &self,
+        auth: &AuthTokenArgs,
+    ) -> Result<(String, String, RegistryCredentials), CliError> {
+        let (repo, registry) = self.resolve()?;
+        Ok((repo, registry, auth.resolve_credentials().await))
     }
 
     pub fn resolve(&self) -> Result<(String, String), CliError> {

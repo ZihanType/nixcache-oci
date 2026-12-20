@@ -7,7 +7,7 @@ pub use error::WorkerStoreError;
 mod nar;
 use http::HeaderMap;
 use nar::download;
-use nixcache_core::StoreHash;
+use nixcache_core::{CACHE_INDEX_VERSION, StoreHash};
 use nixcache_ghcr::{GHCR_HOST, OciReadLimits, RegistryCredentials, canonical_repository};
 use worker::{Env, Headers, Method, Request, Response, Result, Router, event};
 
@@ -234,7 +234,7 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
                 Ok(Some(res)) => {
                     let headers = Headers::new();
                     headers.set("Content-Type", "text/x-nix-narinfo")?;
-                    headers.set("X-NixCache-Version", "9")?;
+                    headers.set("X-NixCache-Version", &CACHE_INDEX_VERSION.to_string())?;
                     if res.self_healed {
                         headers.set("X-NixCache-Self-Healed", "1")?;
                     } else {
@@ -261,7 +261,7 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
                 if resp.status_code() == 200 {
                     let headers = Headers::new();
                     headers.set("Content-Type", "text/x-nix-narinfo")?;
-                    headers.set("X-NixCache-Version", "9")?;
+                    headers.set("X-NixCache-Version", &CACHE_INDEX_VERSION.to_string())?;
                     headers.set("X-NixCache-Self-Healed", "0")?;
                     return Ok(resp.with_headers(headers));
                 }
@@ -272,7 +272,7 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
             }
 
             let headers = Headers::new();
-            headers.set("X-NixCache-Version", "9")?;
+            headers.set("X-NixCache-Version", &CACHE_INDEX_VERSION.to_string())?;
             headers.set("X-NixCache-Self-Healed", "0")?;
             Ok(Response::error("narinfo not found", 404)?.with_headers(headers))
         })

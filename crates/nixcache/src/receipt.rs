@@ -20,7 +20,8 @@ use crate::{
     env::Env,
     nix::{CaptureMode, ClosureEngine, NixCli, filter::NixPathInfoItem},
     promote::collect_receipt_files,
-    retention::{Snapshot, invalid},
+    retention::invalid,
+    snapshot::Snapshot,
 };
 
 #[derive(Debug, Serialize, Deserialize)]

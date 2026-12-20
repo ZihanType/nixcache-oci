@@ -1,9 +1,10 @@
 use nixcache_core::{
     CacheIndexRoot, IndexEntry, NarDigest, NarInfoMeta, OriginMetadata, ShardDataPayload,
-    ShardDescriptor, StoreHash, SystemArch,
+    ShardDescriptor, StoreHash, SystemArch, UploadLedger,
 };
 use nixcache_ghcr::{IndexCodec, MockRouterTransport, OciClient, create_tokio_reqwest_client};
 use sha2::{Digest, Sha256};
+use time::UtcDateTime;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
@@ -151,10 +152,9 @@ async fn global_manifest_commits_all_shards_and_rejects_mismatched_layers() {
     )
     .unwrap();
     root.recalculate_merkle_root().unwrap();
-    client
-        .commit("cache-index", &root, &format!("sha256:{}", "a".repeat(64)))
-        .await
-        .unwrap();
+    let ledger = UploadLedger::new("test/repo".into(), "ghcr.io".into(), UtcDateTime::now());
+    let layer = oci.retention().write_ledger(&ledger).await.unwrap();
+    client.commit("cache-index", &root, &layer).await.unwrap();
     let (loaded, _) = client
         .get_sharded_root("cache-index")
         .await
@@ -166,7 +166,7 @@ async fn global_manifest_commits_all_shards_and_rejects_mismatched_layers() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(manifest.layers.len(), 2);
+    assert_eq!(manifest.layers.len(), 3);
     manifest.layers.pop();
     assert!(
         client

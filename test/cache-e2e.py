@@ -141,8 +141,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         error = check("init", success=False)
         assert f"{repo} 当前为 {visibility}" in error and "要求 private" in error, error
         assert "Package settings" in error and "重新运行 nixcache init" in error, error
-        assert ("新的私有缓存包" if visibility == "public" else "设为 Private") in error, error
-        assert list(tags) == ["nixcache-empty-v9"] and list(blobs.values()) == [b"{}"], (tags, blobs.keys(), writes)
+        assert ("清空旧包、原名重建" if visibility == "public" else "设为 Private") in error, error
+        assert list(tags) == ["nixcache-empty-v10"] and list(blobs.values()) == [b"{}"], (tags, blobs.keys(), writes)
         if visibility == "internal":
             assert not writes, writes
         writes.clear()
@@ -165,6 +165,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     check("init")
     writes.clear()
     check("init")
+    # 空索引无候选时 GC 不应新建探测版本、上传账本或改写清单。
+    check("gc", "--retention-days", "3")
+    assert not writes
     # 允许非私有缓存时仍需拿到明确的可见性，404 不能当成 public 或 internal。
     for visibility in ("public", "internal"):
         check("init", success=False)
@@ -181,7 +184,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         assert "当前为" not in error and "Package settings" not in error, error
     denied = False
     saved = tags["cache-index"]
-    tags["cache-index"] = tags["nixcache-empty-v9"]
+    tags["cache-index"] = tags["nixcache-empty-v10"]
     check("init", success=False)
     tags["cache-index"] = saved
     assert not writes
@@ -227,11 +230,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         check(*rejected, "--probe", outputs["dev"], success=False)
         # 即使允许公开包，缺失已提交账本也应在上传用户内容前失败。
         env["NIXCACHE_REQUIRE_PRIVATE"] = "false"
-        ledger = tags["nixcache-upload-ledger"]
-        saved_ledger = manifests.pop(ledger)
+        assert "nixcache-upload-ledger" not in tags
+        ledger = json.loads(manifests[baseline])["layers"][1]["digest"]
+        saved_ledger = blobs.pop(ledger)
         check(*rejected, success=False)
         assert not writes
-        manifests[ledger] = saved_ledger
+        blobs[ledger] = saved_ledger
         env["NIXCACHE_REQUIRE_PRIVATE"] = "true"
         systems = ["x86_64-linux", "aarch64-darwin"]
         receipts = []

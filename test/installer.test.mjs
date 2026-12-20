@@ -270,7 +270,7 @@ test('macOS 匿名 HTTPS 探针仅接受测试路径缺失或 GHCR 拒绝匿名�
   } }).status;
   const denied = "Bearer token exchange failed at realm 'https://ghcr.io/token' with HTTP 403 Forbidden";
   assert.equal(run(denied), 0);
-  assert.equal(run('Invalid Schema v9 root index: missing global cache index'), 0);
+  assert.equal(run('Invalid Schema v10 root index: missing global cache index'), 0);
   assert.notEqual(run(denied, 0), 0);
   assert.notEqual(run(denied.replace('ghcr.io', 'example.org')), 0);
   assert.notEqual(run(denied.replace('403 Forbidden', '503 Service Unavailable')), 0);

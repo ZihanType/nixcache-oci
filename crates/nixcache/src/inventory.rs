@@ -4,11 +4,11 @@ use std::{
     num::NonZeroUsize,
 };
 
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use nixcache_core::{SystemArch, timestamp};
 use nixcache_ghcr::{
-    ContentDigest, OciClient, OciError, ReqwestTransport, TransportError, UPLOAD_LEDGER_ANNOTATION,
-    ZstdCodec, codec::decode_metadata, create_tokio_reqwest_client,
+    ContentDigest, OciClient, OciError, ReqwestTransport, TransportError, ZstdCodec,
+    codec::decode_metadata, create_tokio_reqwest_client,
 };
 use serde_json::{Value, from_slice, json, to_vec_pretty};
 use time::UtcDateTime;
@@ -21,7 +21,8 @@ use crate::{
     options::DEFAULT_BASELINE_TAG,
     progress::Progress,
     receipt::{check_entry, content, trust},
-    retention::{Snapshot, invalid},
+    retention::{check_existing_package, invalid, private_required},
+    snapshot::Snapshot,
 };
 
 // 每页 100 项，沿用历史枚举和同时在途的请求上限。
@@ -35,14 +36,12 @@ pub async fn probe(
     suffix: &str,
     max_bytes: u64,
 ) -> Result<(), BuilderError> {
-    let (repo, registry) = args.oci.resolve()?;
-    let oci = create_tokio_reqwest_client(
-        &registry,
-        &repo,
-        args.auth.resolve_credentials().await,
-        false,
-        Default::default(),
-    )?;
+    let (repo, registry, credentials) = args.oci.authenticated(&args.auth).await?;
+    let oci =
+        create_tokio_reqwest_client(&registry, &repo, credentials, false, Default::default())?;
+    if private_required()? {
+        check_existing_package(&oci).await?;
+    }
     let key = trust(None).await?;
     let system = SystemArch::from(system);
     let snapshot = Snapshot::load(&oci, DEFAULT_BASELINE_TAG, &Progress::default()).await?;
@@ -245,8 +244,8 @@ impl Scan {
                 false,
             );
             match media {
-                "application/vnd.nix.cache.root.v9+msgpack+zstd"
-                | "application/vnd.nix.cache.shard.v9+msgpack+zstd"
+                "application/vnd.nix.cache.root.v10+msgpack+zstd"
+                | "application/vnd.nix.cache.shard.v10+msgpack+zstd"
                 | "application/vnd.nixcache.upload-ledger.v2+msgpack+zstd" => {
                     self.enqueue(Kind::Metadata, id, true)
                 }
@@ -259,9 +258,6 @@ impl Scan {
                 }
                 _ => {}
             }
-        }
-        if let Some(ledger) = data["annotations"].get(UPLOAD_LEDGER_ANNOTATION) {
-            self.enqueue(Kind::Manifest, digest(ledger)?, true);
         }
         Ok(())
     }
@@ -362,29 +358,31 @@ impl Scan {
                     self.enqueue(Kind::Head, &id, true)
                 }
             }
-            while !self.pending.is_empty() {
-                // 一个对象可能多次访问 HTTP。仅按传输层共享的剩余额度调度。
+            let mut running = FuturesUnordered::new();
+            loop {
                 let remaining = oci.transport().remaining_requests().unwrap_or(CONCURRENCY);
-                if remaining == 0 {
-                    self.failure("已达到统计读取预算", "budget", "", current);
-                    self.pending.clear();
-                    return;
+                while running.len() < CONCURRENCY.min(remaining) {
+                    let Some(task) = self.pending.pop_front() else {
+                        break;
+                    };
+                    running.push(async move {
+                        let result = read(oci, &task).await;
+                        (task, result)
+                    });
                 }
-                let n = self.pending.len().min(CONCURRENCY).min(remaining);
-                self.processed += n;
-                if self.processed % 1000 < n {
-                    println!("已处理 {} 个对象", self.processed)
+                let Some((task, result)) = running.next().await else {
+                    if !self.pending.is_empty() {
+                        self.failure("已达到统计读取预算", "budget", "", current);
+                        self.pending.clear();
+                        return;
+                    }
+                    break;
+                };
+                self.processed += 1;
+                if self.processed.is_multiple_of(1000) {
+                    println!("已处理 {} 个对象", self.processed);
                 }
-                let batch = self.pending.drain(..n).collect::<Vec<_>>();
-                let mut results = stream::iter(batch)
-                    .map(|task| async move {
-                        let record = read(oci, &task).await;
-                        (task, record)
-                    })
-                    .buffer_unordered(CONCURRENCY);
-                while let Some((task, result)) = results.next().await {
-                    self.accept(task, result, current);
-                }
+                self.accept(task, result, current);
             }
         }
     }
@@ -440,17 +438,19 @@ async fn read(oci: &Client, (kind, id): &Task) -> Result<Option<(u64, Value)>, B
 }
 
 pub async fn run(args: ReadArgs, request_budget: NonZeroUsize) -> Result<(), BuilderError> {
-    let (repo, registry) = args.oci.resolve()?;
-    let token = args.auth.resolve_token().await;
+    let (repo, registry, credentials) = args.oci.authenticated(&args.auth).await?;
     let transport = ReqwestTransport::inventory(request_budget.get()).map_err(OciError::from)?;
     let oci = OciClient::with_transport(
         &registry,
         &repo,
-        args.auth.credentials_from_token(token),
+        credentials,
         false,
         transport,
         Default::default(),
     )?;
+    if private_required()? {
+        check_existing_package(&oci).await?;
+    }
     let started = timestamp::precise_z(UtcDateTime::now());
     let api = oci.github()?;
     let mut scan = Scan::default();
@@ -668,8 +668,8 @@ mod tests {
     fn global_shards_are_scanned_and_missing_current_nar_is_an_error() {
         let mut scan = Scan::default();
         {
-            let version = 9;
-            let id = format!("sha256:{}", version.to_string().repeat(64));
+            let version = 10;
+            let id = format!("sha256:{}", "a".repeat(64));
             scan.manifest(&json!({"layers":[{"mediaType":format!("application/vnd.nix.cache.shard.v{version}+msgpack+zstd"),"digest":id,"size":10}]}),true).unwrap();
             assert!(scan.queued.contains(&(Kind::Metadata, id)));
         }

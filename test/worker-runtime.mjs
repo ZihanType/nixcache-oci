@@ -47,10 +47,10 @@ function pack(value) {
 }
 
 const string = value => Buffer.concat([u64(Buffer.byteLength(value)), Buffer.from(value)]);
-const merkle = (name, ...parts) => sha(string('nixcache/merkle/v9/' + name), ...parts);
+const merkle = (name, ...parts) => sha(string('nixcache/merkle/v10/' + name), ...parts);
 
-// ADR 0011 的最小 v9 清单。按 sharding.rs 的规范编码独立计算 Merkle 值，
-// 使用一个非空分片和 1023 个空分片，另生成一次发布前的全空快照。
+// ADR 0018 的最小 v10 清单。按 sharding.rs 的规范编码独立计算 Merkle 值，
+// 使用一个非空分片和 31 个空分片，另生成一次发布前的全空快照。
 function fixture(populated) {
   const alphabet = '0123456789abcdfghijklmnpqrsvwxyz';
   const generated = '2026-12-17T10:01:22Z';
@@ -66,13 +66,13 @@ function fixture(populated) {
   const leaf = merkle('entry-leaf', string(hash), string(entry.name), byte(1), string(entry.system),
     string(meta.store_path), string(filename), byte(0, 0, 1), u64(meta.file_size), string(meta.nar_hash),
     u64(0), byte(0), u64(0), byte(0), sha(archive), u64(entry.nar_size), string(generated), byte(0));
-  const payload = pack({ version: 9, shard_id: 0, prefix: '00', entries: { [hash]: entry } });
+  const payload = pack({ version: 10, shard_id: 0, prefix: '0', entries: { [hash]: entry } });
   const shard = zstdCompressSync(payload);
   const empty = merkle('empty-subtree', u64(0), byte(0));
   const shards = [];
   let leaves = [];
-  for (let id = 0; id < 1024; id++) {
-    const prefix = alphabet[id >> 5] + alphabet[id % 32];
+  for (let id = 0; id < 32; id++) {
+    const prefix = alphabet[id];
     const count = Number(populated && id === 0);
     const size = count * shard.length;
     const rawSize = count * payload.length;
@@ -92,17 +92,21 @@ function fixture(populated) {
     leaves = next;
   }
   const root = zstdCompressSync(pack({
-    version: 9, repo, registry: 'ghcr.io', generated, public_key: 'fixture', shards,
+    version: 10, repo, registry: 'ghcr.io', generated, public_key: 'fixture', shards,
     merkle_root: digest(merkle('root-root', u64(shards.length), leaves[0])), last_promoted_run: null,
   }));
   const layer = (name, bytes) => ({
-    mediaType: 'application/vnd.nix.cache.' + name + '.v9+msgpack+zstd', digest: digest(sha(bytes)), size: bytes.length,
+    mediaType: 'application/vnd.nix.cache.' + name + '.v10+msgpack+zstd', digest: digest(sha(bytes)), size: bytes.length,
   });
   const image = Buffer.from(JSON.stringify({
     schemaVersion: 2, mediaType: 'application/vnd.oci.image.manifest.v1+json',
     config: { mediaType: 'application/vnd.oci.image.config.v1+json', digest: digest(sha(Buffer.from('{}'))), size: 2 },
-    layers: [layer('root', root), ...(populated ? [layer('shard', shard)] : [])],
-    annotations: { 'org.nixos.nixcache.upload-ledger.v2': digest(sha(Buffer.from('ledger'))) },
+    // 不提供账本内容，读取客户端若误下载此层，测试会失败。
+    layers: [layer('root', root), {
+      mediaType: 'application/vnd.nixcache.upload-ledger.v2+msgpack+zstd',
+      digest: digest(sha(Buffer.from('ledger'))), size: 6,
+    }, ...(populated ? [layer('shard', shard)] : [])],
+    annotations: { 'org.nixos.nixcache.managed': 'global-index-v10' },
   }));
   return { image, root, shard };
 }
@@ -161,7 +165,7 @@ const info = hash + '.narinfo';
 const nar = 'nar/' + filename;
 const success = await read(info);
 assert.equal(success.status, 200);
-assert.equal(success.headers.get('x-nixcache-version'), '9');
+assert.equal(success.headers.get('x-nixcache-version'), '10');
 assert.ok((await success.text()).includes('URL: nar/' + filename + '\n'));
 const tokenRequest = calls.find(request => new URL(request.url).pathname === '/token');
 assert.equal(tokenRequest.headers.get('Authorization'), 'Basic ' + btoa('tester:fixture-token'));

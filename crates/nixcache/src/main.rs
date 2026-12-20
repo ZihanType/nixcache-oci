@@ -10,7 +10,8 @@ use nixcache::{
     list::run_list,
     metrics,
     options::{CliError, DEFAULT_BASELINE_TAG, OciTargetArgs},
-    retention::{check_existing_package, run_retained_gc, run_retained_promote},
+    promote,
+    retention::{check_existing_package, run_retained_gc},
     server,
     summary::write_package_deletion_summary,
     verification::verify,
@@ -80,12 +81,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
         } => verify(&receipt, &from, &to, probe_only).await?,
         Commands::Proxy(args) => server::run(args).await?,
         Commands::Init { oci, auth } => {
-            let (repo, registry) = oci.resolve()?;
-            initialize_cache(&registry, &repo, auth.resolve_credentials().await).await?;
+            let (repo, registry, credentials) = oci.authenticated(&auth).await?;
+            initialize_cache(&registry, &repo, credentials).await?;
         }
         Commands::Capture(args) => {
-            let (repo, registry) = args.oci.resolve()?;
-            let credentials = args.auth.resolve_credentials().await;
+            let (repo, registry, credentials) = args.oci.authenticated(&args.auth).await?;
             let run_id = args.session.resolve_run_id().unwrap_or(0);
             let job_id = args.session.resolve_job_id("default-job");
             let system = args.session.resolve_system();
@@ -111,9 +111,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
             run_capture(&capture_opts).await?;
         }
         Commands::Promote(args) => {
-            let (repo, registry) = args.oci.resolve()?;
-            let credentials = args.auth.resolve_credentials().await;
-            run_retained_promote(
+            let (repo, registry, credentials) = args.oci.authenticated(&args.auth).await?;
+            promote::publish(
                 &args.resolve_receipt_paths(),
                 &repo,
                 &registry,
@@ -123,8 +122,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             .await?;
         }
         Commands::List(args) => {
-            let (repo, registry) = args.oci.resolve()?;
-            let credentials = args.auth.resolve_credentials().await;
+            let (repo, registry, credentials) = args.oci.authenticated(&args.auth).await?;
 
             if let Err(e) = run_list(&args, &repo, &registry, credentials).await {
                 eprintln!("Cache list failed: {}", e);
@@ -133,8 +131,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
 
         Commands::Gc(args) => {
-            let (repo, registry) = args.oci.resolve()?;
-            let credentials = args.auth.resolve_credentials().await;
+            let (repo, registry, credentials) = args.oci.authenticated(&args.auth).await?;
             if args.check_permissions {
                 if args.dry_run {
                     return Err("--check-permissions conflicts with --dry-run".into());

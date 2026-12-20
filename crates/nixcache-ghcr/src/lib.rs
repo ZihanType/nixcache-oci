@@ -33,19 +33,19 @@ pub use auth::{
 };
 pub use backend::{
     GHCR_HOST, GitHubContainerMetadata, GitHubPackageVersion, GitHubPackageVersionMetadata,
-    GitHubPackagesClient, RegistryEndpoint, RegistryEndpointError, canonical_repository,
+    GitHubPackagesClient, RegistryEndpoint, RegistryEndpointError, Visibility,
+    canonical_repository,
 };
 pub use client::{
     BlobClient, DeletionClient, FetchedOciArtifact, IndexClient, ManifestClient, NarReclaimReport,
     NarReclaimStatus, OciClient, PackageDeletionPreview, RetentionClient, TagList,
-    UPLOAD_LEDGER_ANNOTATION, UPLOAD_LEDGER_TAG,
 };
 pub use codec::{DEFAULT_ZSTD_COMPRESSION_LEVEL, DecodedIndex, IndexCodec};
 pub use error::{OciError, TokenError, TransportError};
 pub use integrity::{ContentDigest, verify_buffered_body, verify_size};
 pub use limits::{OciReadLimits, ReadLimitsError};
 pub use manifest::{
-    CacheLayerMediaType, CacheLayerMediaTypeV9, EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE,
+    CacheLayerMediaType, CacheLayerMediaTypeV10, EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE,
     OCI_IMAGE_CONFIG_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE,
     OciArtifactManifest, OciDescriptor, OciImageIndex, OciImageManifest, OciPlatform,
     build_image_index,
@@ -53,7 +53,7 @@ pub use manifest::{
 pub use mock::{MockPutRequest, MockResponse, MockRouterTransport};
 pub use nixcache_core::{
     BuildReceipt, BuildStats, CACHE_INDEX_VERSION, CacheIndexRoot, IndexEntry, NUM_SHARDS,
-    NarDigest, NarInfo, NarInfoMeta, OriginMetadata, RECEIPT_VERSION, SCHEMA_VERSION_V9,
+    NarDigest, NarInfo, NarInfoMeta, OriginMetadata, RECEIPT_VERSION, SCHEMA_VERSION_V10,
     ShardDataPayload, ShardDescriptor, StoreHash, SystemArch, build_nar_lookup_map,
     calculate_shard_id, compute_merkle_root, compute_shard_merkle_hash, diff_shard_descriptors,
     extract_nar_basename, extract_store_hash, extract_store_hash_str, partition_entries_by_shard,

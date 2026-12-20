@@ -18,9 +18,6 @@ pub struct AuthTokenArgs {
 
     #[arg(long, help = "GitHub token for authentication [env: GITHUB_TOKEN]")]
     pub github_token: Option<String>,
-
-    #[arg(long, help = "GitHub token fallback [env: GH_TOKEN]")]
-    pub gh_token: Option<String>,
 }
 
 impl fmt::Debug for AuthTokenArgs {
@@ -32,7 +29,6 @@ impl fmt::Debug for AuthTokenArgs {
                 "github_token",
                 &self.github_token.as_ref().map(|_| "<redacted>"),
             )
-            .field("gh_token", &self.gh_token.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -44,7 +40,6 @@ impl AuthTokenArgs {
             .github_token
             .as_deref()
             .and_then(Env::non_empty_str)
-            .or_else(|| self.gh_token.as_deref().and_then(Env::non_empty_str))
             .map(|s| s.to_string())
             .or_else(|| Env::get_first(&["GITHUB_TOKEN", "GH_TOKEN"]))
             .unwrap_or_default();
@@ -61,24 +56,12 @@ impl AuthTokenArgs {
         token
     }
 
-    /// 同步解析 GitHub Token（仅读取 CLI 参数与环境变量，不探测外部 gh CLI）
-    pub fn resolve_token_sync(&self) -> String {
-        self.github_token
-            .as_deref()
-            .and_then(Env::non_empty_str)
-            .or_else(|| self.gh_token.as_deref().and_then(Env::non_empty_str))
-            .map(|s| s.to_string())
-            .or_else(|| Env::get_first(&["GITHUB_TOKEN", "GH_TOKEN"]))
-            .unwrap_or_default()
-    }
-
     /// 解析 OCI challenge token exchange 使用的凭据：CLI username 优先于环境变量。
     pub fn resolve_registry_username(&self) -> Option<String> {
         self.registry_username
             .as_deref()
             .and_then(Env::non_empty_str)
             .map(str::to_string)
-            .or_else(|| Env::get_first(&["REGISTRY_USERNAME", "OCI_USERNAME"]))
     }
 
     pub fn credentials_from_token(&self, secret: String) -> RegistryCredentials {
@@ -105,16 +88,10 @@ mod tests {
         let explicit = AuthTokenArgs {
             registry_username: None,
             github_token: Some("ghp_explicit123".to_string()),
-            gh_token: None,
         };
         assert_eq!(explicit.resolve_token().await, "ghp_explicit123");
 
-        let fallback_cli = AuthTokenArgs {
-            registry_username: None,
-            github_token: Some("  ".to_string()),
-            gh_token: Some("ghp_fallback456".to_string()),
-        };
-        assert_eq!(fallback_cli.resolve_token().await, "ghp_fallback456");
+        assert!(!format!("{explicit:?}").contains("ghp_explicit123"));
 
         let empty = AuthTokenArgs::default();
         unsafe {

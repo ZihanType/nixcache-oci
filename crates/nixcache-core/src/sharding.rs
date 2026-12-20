@@ -10,13 +10,13 @@ use crate::{
 /// Nix RFC 4648 变体 Base32 编码字符集 (长度 32)
 pub const NIX_BASE32_ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
-const ENTRY_LEAF_DOMAIN: &str = "nixcache/merkle/v9/entry-leaf";
-const SHARD_NODE_DOMAIN: &str = "nixcache/merkle/v9/shard-node";
-const SHARD_ROOT_DOMAIN: &str = "nixcache/merkle/v9/shard-root";
-const DESCRIPTOR_LEAF_DOMAIN: &str = "nixcache/merkle/v9/descriptor-leaf";
-const ROOT_NODE_DOMAIN: &str = "nixcache/merkle/v9/root-node";
-const ROOT_ROOT_DOMAIN: &str = "nixcache/merkle/v9/root-root";
-const EMPTY_SUBTREE_DOMAIN: &str = "nixcache/merkle/v9/empty-subtree";
+const ENTRY_LEAF_DOMAIN: &str = "nixcache/merkle/v10/entry-leaf";
+const SHARD_NODE_DOMAIN: &str = "nixcache/merkle/v10/shard-node";
+const SHARD_ROOT_DOMAIN: &str = "nixcache/merkle/v10/shard-root";
+const DESCRIPTOR_LEAF_DOMAIN: &str = "nixcache/merkle/v10/descriptor-leaf";
+const ROOT_NODE_DOMAIN: &str = "nixcache/merkle/v10/root-node";
+const ROOT_ROOT_DOMAIN: &str = "nixcache/merkle/v10/root-root";
+const EMPTY_SUBTREE_DOMAIN: &str = "nixcache/merkle/v10/empty-subtree";
 
 type DigestBytes = [u8; 32];
 
@@ -49,43 +49,31 @@ pub fn nix_base32_char(val: u8) -> Result<u8, TypeError> {
     }
 }
 
-/// 计算 StoreHash 对应的分片 ID (0..1023)
+/// v10 以首字符分片，整轮发布最多读取 32 个内容层。
 #[inline(always)]
 pub fn calculate_shard_id(hash: &StoreHash) -> u16 {
-    let bytes = hash.as_bytes();
-    let c0 = nix_base32_val(bytes[0]).unwrap_or(0) as u16;
-    let c1 = nix_base32_val(bytes[1]).unwrap_or(0) as u16;
-    (c0 << 5) | c1
+    u16::from(nix_base32_val(hash.as_bytes()[0]).expect("validated StoreHash"))
 }
 
-/// 从字符串前缀计算分片 ID (0..1023)
+/// 从存储路径哈希或单字符分片前缀定位分片。
 pub fn calculate_shard_id_from_str(s: &str) -> Result<u16, TypeError> {
-    let trimmed = s.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.len() < 2 {
-        return Err(TypeError::StoreHashInvalidLength {
-            actual: bytes.len(),
-        });
-    }
-    let c0 = nix_base32_val(bytes[0])? as u16;
-    let c1 = nix_base32_val(bytes[1])? as u16;
-    Ok((c0 << 5) | c1)
+    let first = s
+        .trim()
+        .as_bytes()
+        .first()
+        .ok_or(TypeError::StoreHashInvalidLength { actual: 0 })?;
+    nix_base32_val(*first).map(u16::from)
 }
 
-/// 将分片 ID (0..1023) 转换为 2 字符 Nix Base32 前缀字符串 (如 "00", "s6", "zz")
 pub fn shard_id_to_prefix(shard_id: u16) -> String {
-    let [b0, b1] = shard_id_to_prefix_bytes(shard_id);
-    format!("{}{}", b0 as char, b1 as char)
+    char::from(shard_id_to_prefix_bytes(shard_id)[0]).to_string()
 }
 
-/// 将分片 ID (0..1023) 转换为 2 字符 Nix Base32 字节数组
-pub fn shard_id_to_prefix_bytes(shard_id: u16) -> [u8; 2] {
-    let c0 = ((shard_id >> 5) & 0x1F) as usize;
-    let c1 = (shard_id & 0x1F) as usize;
-    [NIX_BASE32_ALPHABET[c0], NIX_BASE32_ALPHABET[c1]]
+pub fn shard_id_to_prefix_bytes(shard_id: u16) -> [u8; 1] {
+    [NIX_BASE32_ALPHABET[usize::from(shard_id) % NUM_SHARDS]]
 }
 
-/// 将 IndexEntry 集合按 1024 个分片进行分组分桶
+/// 将 IndexEntry 集合按 32 个分片进行分组分桶
 pub fn partition_entries_by_shard(
     entries: HashMap<StoreHash, IndexEntry>,
 ) -> HashMap<u16, HashMap<StoreHash, IndexEntry>> {
@@ -97,7 +85,7 @@ pub fn partition_entries_by_shard(
     partitioned
 }
 
-/// 将 StoreHash 列表按 1024 个分片进行分组
+/// 将 StoreHash 列表按 32 个分片进行分组
 pub fn partition_hashes_by_shard(hashes: &[StoreHash]) -> HashMap<u16, Vec<StoreHash>> {
     let mut partitioned: HashMap<u16, Vec<StoreHash>> = HashMap::new();
     for hash in hashes {
@@ -107,7 +95,7 @@ pub fn partition_hashes_by_shard(hashes: &[StoreHash]) -> HashMap<u16, Vec<Store
     partitioned
 }
 
-/// 计算单个分片内部所有条目的 v9 分层 Merkle 散列值。
+/// 计算单个分片内部所有条目的 v10 分层 Merkle 散列值。
 ///
 /// 条目按 StoreHash 的 canonical 字典序排序。每个条目先生成叶子，之后
 /// 使用带层级和基数标记的二叉树归并；最终再将 shard 身份包进 shard root。
@@ -176,9 +164,9 @@ fn entry_leaf_hash(hash: &StoreHash, entry: &IndexEntry) -> Result<DigestBytes, 
     }))
 }
 
-/// 计算 1024 个分片的 v9 全局 Merkle Root Hash。
+/// 计算 32 个分片的 v10 全局 Merkle Root Hash。
 ///
-/// 输入必须恰好包含 ID 为 `0..1023` 的唯一描述符集合；输入顺序不参与结果。
+/// 输入必须恰好包含 ID 为 `0..31` 的唯一描述符集合；输入顺序不参与结果。
 pub fn compute_merkle_root(shards: &[ShardDescriptor]) -> Result<String, CoreError> {
     let ordered = index_shard_descriptors(shards)?;
     let leaves = ordered
@@ -520,7 +508,7 @@ mod tests {
 
         assert_eq!(
             format_digest(layered_root(&[], domain)),
-            "sha256:39a929548414e2e4d39b5e06d42f8f9c14c24777fd47b0edefe4ca3254fa9e37"
+            "sha256:d7f1bcdbac43c9e188fba0b3ac24ff8db53c7da83c25a2e05db250cb7cd3d044"
         );
         assert_eq!(
             format_digest(layered_root(&leaves[..1], domain)),
@@ -685,7 +673,7 @@ mod tests {
 
         let hash = test_hash();
         let entries = HashMap::from([(hash.clone(), test_entry(&hash))]);
-        assert!(compute_shard_merkle_hash(1024, &entries).is_err());
+        assert!(compute_shard_merkle_hash(32, &entries).is_err());
         assert!(compute_shard_merkle_hash(0, &entries).is_err());
         assert!(ShardDataPayload::new(NUM_SHARDS as u16).is_err());
         assert!(ShardDescriptor::empty(NUM_SHARDS as u16).is_err());

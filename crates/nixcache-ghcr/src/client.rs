@@ -1,6 +1,7 @@
 mod blob;
 mod deletion;
 mod endpoint;
+mod history;
 mod index;
 mod manifest;
 mod metadata;
@@ -12,12 +13,10 @@ use std::{convert::TryFrom, sync::Arc};
 
 pub use blob::BlobClient;
 pub use deletion::{DeletionClient, PackageDeletionPreview};
+pub use history::HistoryPlan;
 pub use index::IndexClient;
 pub use manifest::{FetchedOciArtifact, ManifestClient, TagList};
-pub use retention::{
-    NarReclaimReport, NarReclaimStatus, RetentionClient, UPLOAD_LEDGER_ANNOTATION,
-    UPLOAD_LEDGER_TAG,
-};
+pub use retention::{NarReclaimReport, NarReclaimStatus, RetentionClient};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
