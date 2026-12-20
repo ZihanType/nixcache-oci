@@ -1,6 +1,6 @@
 # 缓存操作手册
 
-本文适用于 v5.0.1。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
+本文适用于 v6.0.0。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
 
 ## 配置目标和签名
 
@@ -11,7 +11,7 @@
 
 ## 初始化缓存包
 
-每个新目标只需成功执行一次 `nixcache init --repo owner/repo`，或在独立手动工作流中使用以下步骤。所有平台共用同一个缓存包，已有 v4 缓存直接复用。整包删除后才需要重新初始化，日常 GC 清空条目后仍可正常发布。初始化无需签名密钥或 Nix。
+每个新目标只需成功执行一次 `nixcache init --repo owner/repo`，或在独立手动工作流中使用以下步骤。所有平台共用同一个缓存包。整包删除后才需要重新初始化，日常 GC 清空条目后仍可正常发布。初始化无需签名密钥或 Nix。
 
 ```yaml
 permissions:
@@ -19,7 +19,7 @@ permissions:
   packages: write
 steps:
   - name: 初始化缓存
-    uses: ZihanType/nixcache-oci/actions/init@v5.0.1
+    uses: ZihanType/nixcache-oci/actions/init@v6.0.0
     env:
       NIXCACHE_REQUIRE_PRIVATE: 'true'
     with:
@@ -33,7 +33,7 @@ steps:
 
 初始化未通过可见性检查时，按错误中的目标包名和实际状态排查。确认目标可用后，重新运行 `nixcache init` 或对应的初始化工作流。
 
-- `public` 表示公开。私有缓存应在 Package settings 核对目标。按 [GitHub 可见性说明](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)，已经公开的包无法改回私有，需改用私有目标。
+- `public` 表示公开。私有缓存应在 Package settings 核对目标。按 [GitHub 可见性说明](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)，核对是否允许切换为私有。在浏览器中确认 Private 并检查匿名读取被拒绝后再继续。
 - `internal` 表示企业内部可见。请管理员在 Package settings 将目标设为 Private 并确认 Actions 访问权限。
 - 无法确认可见性时，检查仓库名、令牌的包读取权限和 Actions 访问权限。GitHub 的 404 可能来自目标不存在或访问受限。若刚创建包，等服务同步后再重试。
 
@@ -63,17 +63,25 @@ steps:
 
 要避免向官方服务发送第三方产物的路径哈希，使用 `--check-official-cache=false` 或 `NIXCACHE_CHECK_OFFICIAL_CACHE=false`。`capture` 的 `with` 支持 `check-official-cache: 'false'`。关闭网络查询不影响本地验签和生产索引复用。
 
+## 加密附件
+
+首次配置时运行 `nixcache artifact init-key --repo owner/ci --backup /path/to/private/artifact-key.age`。按提示输入备份密码。工具生成密钥，保存到当前用户的 macOS 钥匙串或 Linux Secret Service，并设置指定仓库的 `NIXCACHE_ARTIFACT_KEY`。妥善保管密码。只有加密备份可以提交到私有配置仓库，避免把明文密钥交给 Git、Nix 或命令行参数。
+
+其他机器运行 `nixcache artifact import-key /path/to/private/artifact-key.age`，输入密码后即可用 `nixcache artifact decrypt receipt.enc --output receipt.json`。无本地凭据库时，解密命令追加 `--backup /path/to/private/artifact-key.age`，每次交互输入密码。Linux 使用 `secret-tool` 连接凭据库。
+
+在捕获、发布、验证、GC 和存储盘点 Action 传入 `artifact-key: ${{ secrets.NIXCACHE_ARTIFACT_KEY }}`。每个平台只传一份加密回执，保留一天。GC 报告、盘点和失败诊断加密后保留七天。传递构建输入时用 `nixcache artifact seal inputs` 与 `nixcache artifact open inputs`，用本地文件传入输入标识，避免在任务输出中暴露内容。附件用途、仓库、运行、尝试和可用的平台、输入与目标必须匹配。计量日志只包含上传计数和字节。
+
 ## 发布与验收
 
 1. 为初始化、构建、发布、GC 和一致性盘点配置同一个互斥组。主流程需要 `packages: write`，跨任务读取回执需要 `actions: read`。
-2. 每个平台通过 `actions/proxy` 的 `operation: start` 启动本地代理。一次 `nix build --json` 可以接收多个配置。相同依赖在 Runner 的 Nix store 内复用，代理仅读取已发布的条目。在 `if: always()` 步骤中用 `operation: stop` 清理代理。
-3. 每个平台调用 `actions/capture`，传入 `system`、`build-json`、`signing-key`、`public-key`、`input-id` 和 `probe`。输入标识应覆盖源码和锁文件，探针使用本轮独立上传的小型无引用路径。回执保留一天。
-4. 在单独发布任务内调用 `actions/promote`，提供 `public-key`、相同的 `input-id` 和逗号分隔的 `systems`。使用 CLI 时可重复指定 `--receipt` 或传入 `--receipts-dir`。对应环境变量为 `NIXCACHE_INPUT_ID` 和 `NIXCACHE_EXPECT_SYSTEMS`。
+2. 每个平台通过 `actions/proxy` 的 `operation: start` 启动本地代理，启动会刷新生产索引并与捕获共用本机的不可变元数据缓存。一次 `nix build --json` 可以接收多个配置。相同依赖在 Runner 的 Nix store 内复用，代理仅读取已发布的条目。在 `if: always()` 步骤中用 `operation: stop` 清理代理。
+3. 每个平台调用 `actions/capture`，传入 `system`、`build-json`、`signing-key`、`public-key`、`input-id-file` 和 `probe`。输入标识应覆盖源码和锁文件，探针使用本轮独立上传的小型无引用路径。回执保留一天。
+4. 在单独发布任务内调用 `actions/promote`，提供 `public-key`、相同的 `input-id-file` 和逗号分隔的 `systems`。使用 CLI 时可重复指定 `--receipt` 或传入 `--receipts-dir`。对应环境变量为 `NIXCACHE_INPUT_ID` 和 `NIXCACHE_EXPECT_SYSTEMS`。
 5. 在同一发布任务内调用 `actions/verify`，传入相同的 `systems` 和 `public-key`。默认逐平台验证探针，`full: 'true'` 则实际下载所有根产物的运行时闭包，核对内容、引用和签名。
 
-指定预期平台时，必须同时提供非空的 `input-id`（CLI 使用 `NIXCACHE_INPUT_ID`），且每个平台必须恰有一份带构建结果、运行时闭包、运行尝试和独立探针的回执，首次发布也一样。工具核对本轮与已发布内容。相同哈希下的完整路径、NAR 散列、未压缩大小或引用集合冲突会拒绝整轮发布。复用早先尝试的回执时额外检查归档。输入变化、回执过时或归档失效时应整轮重建。
+指定预期平台时，必须同时提供非空的 `input-id-file`（CLI 使用 `NIXCACHE_INPUT_ID`），且每个平台必须恰有一份带构建结果、运行时闭包、运行尝试和独立探针的回执，首次发布也一样。工具核对本轮与已发布内容。相同哈希下的完整路径、NAR 散列、未压缩大小或引用集合冲突会拒绝整轮发布。复用早先尝试的回执时额外检查归档。输入变化、回执过时或归档失效时应整轮重建。
 
-生产入口为 `cache-index`。OCI 清单引用全局 v9 根索引及非空分片，注解记录已提交的 v2 账本摘要。元数据采用带字段名的 MessagePack 和 Zstandard 压缩，回执仍为 JSON。纯续期不重写未变化的分片。
+生产入口为 `cache-index`。同一 OCI 清单依次引用 v10 根索引、v2 账本层及 32 个逻辑分片中非空的内容层。读取端不下载账本。元数据采用带字段名的 MessagePack 和 Zstandard 压缩，回执仍为 JSON。纯续期不重写未变化的分片。
 
 提交后，工具按标签读回清单并核对本次写入的 SHA-256。若仍读到上一版或 404，依次等待 1、2、4 秒后重读，不重复写入。持续不一致会报错并列出预期与实读摘要。GC 在确认逻辑移除前不会删除 NAR 版本。若删除后无法确认最终账本，请先用 `gc --dry-run` 检查当前状态。
 
@@ -98,44 +106,44 @@ nixcache gc --retention-days 3 --dry-run --report-format human
 
 `list` 按索引信息筛选，GC 以账本中的最近成功发布时间为准。重复成功发布会续期，读取不续期。超过指定天数才过期，仍有活跃引用的归档会保留。删除失败或超出 `--max-deletions` 的记录留待下次继续。预览结果确认后再移除 `--dry-run`。
 
+没有内容或账本变更时，GC 仍扫描孤立归档，跳过提交。仅回收创建超过 72 小时且可确认归属的无标签历史快照。当前清单始终保留。删除上限的十分之一优先分配给历史版本，其余优先用于 NAR，两类可以借用剩余名额。
+
 `nixcache gc --check-permissions` 只创建并删除空探测版本，不执行常规清理。它不能与 `--dry-run` 同用。删除范围由保留期控制，已移除 `purge`、单独的 Blob 删除、清理严格模式和策略选择。
 
 ## 从旧版切换
 
-从 v4 升级到 v5 保留原有数据。删除每次构建前的准备任务，将建包移到[独立初始化](#初始化缓存包)工作流。原来依靠首次 `capture` 自动建包的单平台工作流也需要为新缓存运行一次 `init`。
+今后每次生产缓存升级切换都按 [ADR-0017](adr/0017-rebuild-cache-under-the-same-name.md) **清空旧包、原名重建**。整包删除覆盖全部平台和无标签历史版本。删包后只能修复新版并完成重建，单独降级工具无法恢复数据。日常任务和故障重试不得自动删包。
 
-以下仅适用于从 v3 及更早的存储格式迁移。**整包删除会影响所有平台和无标签历史版本。** 只有准备放弃原数据并重新上传时才执行。预览直接读取 GitHub Packages API，不要求旧索引可解码。
-
-1. 等待新工具和 Worker 都已发行。固定所有工作流的版本，停止旧构建、发布和维护任务，等正在运行的写入结束。安排读取中断和重新构建的时间。
-2. 确认目标和权限。执行 `nixcache delete-package --repo owner/repo --dry-run`，核对完整包路径、可见性、版本数、无标签版本数和标签数。
-3. 只有确定可以清空时才执行 `nixcache delete-package --repo owner/repo --confirm`。该命令必须显式提供仓库，环境变量不能触发删除。GitHub 接受删除请求后，仍需核对包状态，底层空间回收由服务端决定。
-4. 先执行一次 `nixcache init`，再用新版工作流从空缓存构建，发布并逐平台验收。更新读取端后再恢复日常维护。不要重跑旧工作流或混用两种格式。
+1. 等待新工具和 Worker 都已发行。安排读取中断和重新构建的时间，暂停调度，确认旧构建、发布、部署和维护任务均已退出，排队中也没有旧任务。固定新版工作流使用的版本。
+2. 确认目标和权限。执行 `nixcache delete-package --repo owner/repo --dry-run`，核对完整包路径、可见性、版本数、无标签版本数和标签数。预览直接读取 GitHub Packages API，无需解码旧索引。
+3. 由管理员对同一目标单独执行 `nixcache delete-package --repo owner/repo --confirm`。该命令必须显式提供仓库，环境变量不能触发删除。核实旧包已删除再继续，底层空间回收由服务端决定。
+4. 对原目标执行 `nixcache init --repo owner/repo`，核对可见性和访问权限。用新版工作流从空缓存构建、发布并逐平台验收完整闭包。部署新版读取端，逐平台验证探针后再恢复调度。不要重跑旧工作流或混用两种格式。
 
 移除 `registry`、`registry-kind` 和对应的环境变量，即使配置的就是 GHCR 也会报错。将旧构建 Action 改成显式调用 Nix 后执行 `actions/capture` 与 `actions/promote`。发布只写入 `cache-index`。移除发布用的 `target-tag`、`NIXCACHE_TARGET_TAG` 和 `--track-uploads`。删除 GC 的 `policy` 输入和 `--policy` 参数。
 
 ## 上传计量
 
-给 `init`、`capture`、`promote` 和 `gc` 设置 `metrics: 'true'` 可逐次保存计量。在独立的 `if: always()` 任务中调用 `report`，传入工作流使用的步骤名。构建任务名默认形如 `Build x86_64-linux`，前缀可通过 `build-prefix` 配置。
+给 `init`、`capture`、`promote` 和 `gc` 设置 `metrics: 'true'` 可逐次保存计量。在独立的 `if: always()` 任务中调用 `report`，传入工作流使用的任务名。构建任务名默认形如 `Build x86_64-linux`，前缀可通过 `build-prefix` 配置。
 
 ```yaml
 permissions:
   actions: read
   contents: read
 steps:
-  - uses: ZihanType/nixcache-oci/actions/report@v5.0.1
+  - uses: ZihanType/nixcache-oci/actions/report@v6.0.0
     with:
       kind: metrics
-      capture-step: 上传缓存
-      publish-step: 发布索引
+      build-prefix: Build
+      publish-job: 发布索引
 ```
 
-独立初始化工作流的 `report` 使用 `kind: metrics` 和 `prepare-step: 初始化缓存`，名称与上面的初始化步骤一致。`actions/init` 在启用计量后会自动保存各次尝试的日志，包括失败重试。构建报告只传入捕获和发布步骤名。
+独立初始化工作流的 `report` 使用 `kind: metrics` 和 `prepare-job: 初始化缓存`，名称与初始化任务名一致。`actions/init` 在启用计量后会自动保存各次尝试的日志，包括失败重试。回收报告使用 `gc-job`。步骤可以自由改名。
 
 计量根据任务名和实际起止时间识别 GitHub 复用的成功任务，重试上传按实际发送量分别累计。CLI `metrics --directory logs --expected sources.json --output uploads.json` 读取每个来源子目录中的 `*.jsonl`。可选的 `sources.json` 是来源目录名到展示名称的映射。缺文件、重复请求编号或日志截断时，报告给出可证实的下限并返回失败。
 
 ## 存储盘点
 
-`nixcache inventory --output storage.json` 只支持 GHCR，需要可枚举包版本的读取权限。先读取已提交索引，再枚举历史版本，读取 v9 索引分片和 v2 账本。全包按摘要去重，元数据计压缩后大小，归档只发 HEAD。当前索引的归档、其他可读归档、当前元数据和历史元数据分别计量。仅历史账本引用的已删除清单允许返回 404。无引用孤立对象、服务端后台保留和上传中间数据不在可观测范围。
+`nixcache inventory --output storage.json` 只支持 GHCR，需要可枚举包版本的读取权限。先读取已提交索引，再枚举历史版本，读取 v10 索引分片和 v2 账本。全包按摘要去重，元数据计压缩后大小，归档只发 HEAD。当前索引的归档、其他可读归档、当前元数据和历史元数据分别计量。仅历史账本引用的已删除清单允许返回 404。无引用孤立对象、服务端后台保留和上传中间数据不在可观测范围。
 
 读取最多并发八项，最多枚举两百页，每页一百个版本。单次尝试最长九十秒，临时错误额外重读至多两次。报告开始和结束时核对生产入口与版本首页。预算耗尽、对象校验失败或扫描期间版本变化都会保存部分报告并退出失败。只有读取成功且内容不同时才报告变化。
 

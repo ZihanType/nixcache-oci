@@ -16,17 +16,17 @@ inputs:
   repo:
     description: GHCR 命名空间，统计存储时使用
     default: ${{ github.repository }}
-  prepare-step:
-    description: 独立初始化工作流中调用 init 的步骤名称
+  artifact-key:
+    description: inventory 必填，用于加密报告与失败诊断
     default: ''
-  capture-step:
-    description: 构建任务中调用 capture 的步骤名称
+  prepare-job:
+    description: 调用 init 的任务名称
     default: ''
-  publish-step:
-    description: 发布任务中调用 promote 的步骤名称
+  publish-job:
+    description: 调用 promote 的任务名称
     default: ''
-  gc-step:
-    description: 清理任务中调用 gc 的步骤名称
+  gc-job:
+    description: 调用 gc 的任务名称
     default: ''
   build-prefix:
     description: 构建任务名称中平台前的文字
@@ -52,10 +52,9 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.github-token }}
         NIXCACHE_UPLOADS_DIR: ${{ runner.temp }}/upload-metrics
-        PREPARE_STEP: ${{ inputs.prepare-step }}
-        CAPTURE_STEP: ${{ inputs.capture-step }}
-        PUBLISH_STEP: ${{ inputs.publish-step }}
-        GC_STEP: ${{ inputs.gc-step }}
+        PREPARE_JOB: ${{ inputs.prepare-job }}
+        PUBLISH_JOB: ${{ inputs.publish-job }}
+        GC_JOB: ${{ inputs.gc-job }}
         BUILD_PREFIX: ${{ inputs.build-prefix }}
       run: |
         set -euo pipefail
@@ -68,6 +67,7 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         NIXCACHE_REPO: ${{ inputs.repo }}
         KIND: ${{ inputs.kind }}
+        NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
         REQUEST_BUDGET: ${{ inputs.request-budget }}
       run: |
         case "$KIND" in
@@ -76,7 +76,14 @@ runs:
             if [[ -n "$REQUEST_BUDGET" ]]; then
               args+=(--request-budget "$REQUEST_BUDGET")
             fi
-            nixcache inventory "${args[@]}" --output "$RUNNER_TEMP/ghcr-storage-report.json" ;;
+            umask 077
+            report="$RUNNER_TEMP/ghcr-storage-report"
+            status=0
+            bash "$GITHUB_ACTION_PATH/../private-run.sh" inventory nixcache inventory "${args[@]}" --output "$report.json" || status=$?
+            if [[ -s "$report.json" ]]; then
+              nixcache artifact seal inventory "$report.json" "$report.enc"
+            fi
+            exit "$status" ;;
           metrics) nixcache metrics --directory "$RUNNER_TEMP/upload-metrics" \
             --expected "$RUNNER_TEMP/expected.json" --output "$RUNNER_TEMP/upload-report.json" ;;
           *) exit 1 ;;
@@ -90,6 +97,13 @@ runs:
       uses: actions/upload-artifact@v7
       with:
         name: ${{ inputs.kind == 'inventory' && 'ghcr-storage-report' || 'nixcache-upload-report' }}-attempt-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/${{ inputs.kind == 'inventory' && 'ghcr-storage-report' || 'upload-report' }}.json
+        path: ${{ runner.temp }}/${{ inputs.kind == 'inventory' && 'ghcr-storage-report.enc' || 'upload-report.json' }}
         retention-days: 7
         if-no-files-found: warn
+    - if: failure() && inputs.kind == 'inventory'
+      uses: actions/upload-artifact@v7
+      with:
+        name: inventory-diagnostic-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/inventory-diagnostic.enc
+        retention-days: 7
+        if-no-files-found: ignore

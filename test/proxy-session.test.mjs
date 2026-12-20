@@ -21,6 +21,10 @@ const alphabet = '0123456789abcdfghijklmnpqrsvwxyz';
 const root = 'a'.repeat(32) + '-root';
 const dependencies = Array.from({ length: 50 }, (_, i) => 'b'.repeat(30) + alphabet[Math.floor(i / 32)] + alphabet[i % 32] + '-dependency');
 const server = http.createServer((request, response) => {
+  if (request.url === '/_refresh' && request.method === 'POST') {
+    if (process.env.FAIL_REFRESH) response.writeHead(502);
+    return response.end();
+  }
   if (!${metadata} || request.url === '/nix-cache-info') return response.end('StoreDir: /nix/store\\n');
   if (!request.url.endsWith('.narinfo')) { response.writeHead(500); return response.end('测试禁止读取 NAR'); }
   const basename = request.url.startsWith('/' + 'a'.repeat(32)) ? root : dependencies.find(p => request.url === '/' + p.slice(0, 32) + '.narinfo');
@@ -43,6 +47,18 @@ test('代理会话在命令成功或失败后都停止，保留命令退出码',
       assert.equal(result.status, status, result.stderr);
       assert.equal(existsSync(join(context.directory, 'nixcache-proxy.pid')), false);
     }
+  } finally { context.close(); }
+});
+
+test('刷新失败时退出并清理进程，不运行构建', () => {
+  const context = fixture();
+  try {
+    context.env.FAIL_REFRESH = '1';
+    const result = context.invoke('run', 'echo', 'must-not-start');
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /刷新全局索引/);
+    assert.equal(result.stdout, '');
+    assert.equal(existsSync(join(context.directory, 'nixcache-proxy.pid')), false);
   } finally { context.close(); }
 });
 

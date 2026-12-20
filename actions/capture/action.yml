@@ -1,6 +1,9 @@
 name: NixCache Capture
 description: 捕获构建结果或显式路径，上传签名产物并保存回执
 inputs:
+  artifact-key:
+    description: 附件认证加密密钥
+    required: true
   registry:
     description: 已移除，请删除该参数
     default: __unset__
@@ -10,9 +13,9 @@ inputs:
   check-official-cache:
     description: 查询官方缓存元数据，验证第三方产物可由官方提供时跳过上传
     default: 'true'
-  input-id:
-    description: 捕获与发布共同使用的构建输入标识
-    default: ''
+  input-id-file:
+    description: 仅在 Runner 上保存的本轮输入标识文件
+    required: true
   metrics:
     description: 记录请求正文并上传本次尝试的计量
     default: 'false'
@@ -33,9 +36,8 @@ inputs:
     required: false
     default: 'runtime-closure'
   system:
-    description: 'Target platform system architecture (e.g., x86_64-linux, aarch64-linux)'
-    required: false
-    default: ''
+    description: 回执所属平台
+    required: true
   repo:
     description: 'Target repository name (owner/repo)'
     required: false
@@ -43,10 +45,6 @@ inputs:
   signing-key:
     description: 'Nix secret key used to sign store paths'
     required: true
-  output-receipt:
-    description: 'Output path for the BuildReceipt JSON file'
-    required: false
-    default: ''
   export-concurrency:
     description: '并发导出数量。默认按 CPU 核数选择，1 至 2 核用 2，3 至 4 核用 3，更多用 4'
     required: false
@@ -83,7 +81,7 @@ runs:
       shell: bash
       env:
         METRICS: ${{ inputs.metrics }}
-        NIXCACHE_INPUT_ID: ${{ inputs.input-id }}
+        INPUT_ID_FILE: ${{ inputs.input-id-file }}
         PATHS_INPUT: ${{ inputs.paths }}
         BUILD_JSON: ${{ inputs.build-json }}
         PROBE: ${{ inputs.probe }}
@@ -93,15 +91,23 @@ runs:
         SIGNING_KEY: ${{ inputs.signing-key }}
         NIXCACHE_SYSTEM: ${{ inputs.system }}
         NIXCACHE_REPO: ${{ inputs.repo }}
-        NIXCACHE_OUTPUT_RECEIPT: ${{ inputs.output-receipt != '' && inputs.output-receipt || format('{0}/receipt-{1}.json', runner.temp, inputs.system != '' && inputs.system || runner.os) }}
+        NIXCACHE_METADATA_CACHE_DIR: ${{ runner.temp }}/nixcache-metadata
+        NIXCACHE_OUTPUT_RECEIPT: ${{ runner.temp }}/receipt-${{ inputs.system }}.json
         NIXCACHE_EXPORT_CONCURRENCY: ${{ inputs.export-concurrency }}
+        NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
+        set -euo pipefail
         umask 077
+        [[ "$NIXCACHE_SYSTEM" =~ ^[a-z0-9_]+-[a-z0-9_]+$ ]]
+        NIXCACHE_INPUT_ID=$(cat "$INPUT_ID_FILE")
+        export NIXCACHE_INPUT_ID
+        : "${NIXCACHE_INPUT_ID:?}"
+        mkdir -p "$NIXCACHE_METADATA_CACHE_DIR"
         if [[ -n "$SIGNING_KEY" ]]; then
           NIXCACHE_SIGNING_KEY_FILE=$(mktemp "$RUNNER_TEMP/nixcache-key.XXXXXX")
           export NIXCACHE_SIGNING_KEY_FILE
-          trap 'rm -f "$NIXCACHE_SIGNING_KEY_FILE"' EXIT
+          trap 'rm -f "$NIXCACHE_SIGNING_KEY_FILE" "$NIXCACHE_OUTPUT_RECEIPT"' EXIT
           printf '%s\n' "$SIGNING_KEY" > "$NIXCACHE_SIGNING_KEY_FILE"
           unset SIGNING_KEY
         fi
@@ -114,29 +120,29 @@ runs:
           if [[ -n "$path" ]]; then args+=(--path "$path"); fi
         done <<< "$PATHS_INPUT"
         if [[ -n "$BUILD_JSON" ]]; then args+=(--build-json "$BUILD_JSON"); fi
-        if [[ -n "$PROBE" ]]; then args+=(--probe "$PROBE"); fi
-        nixcache capture ${args[@]+"${args[@]}"}
-        if [[ -n "$BUILD_JSON" ]]; then
-          jq '.capture' "$NIXCACHE_OUTPUT_RECEIPT" > "$RUNNER_TEMP/closure-$NIXCACHE_SYSTEM.json"
+        if [[ -n "$PROBE" ]]; then
+          if [[ -L "$PROBE" ]]; then PROBE=$(readlink "$PROBE"); fi
+          args+=(--probe "$PROBE")
         fi
-    - if: inputs.build-json != ''
-      uses: actions/upload-artifact@v7
-      with:
-        name: nixcache-closure-${{ inputs.system }}
-        path: ${{ runner.temp }}/closure-${{ inputs.system }}.json
-        retention-days: 7
-        overwrite: true
-        if-no-files-found: error
-
+        bash "$GITHUB_ACTION_PATH/../private-run.sh" capture nixcache capture "${args[@]}"
+        nixcache artifact seal receipt "$NIXCACHE_OUTPUT_RECEIPT" "$RUNNER_TEMP/receipt-$NIXCACHE_SYSTEM.enc"
     - name: Upload Build Receipt Artifact
       uses: actions/upload-artifact@v7
       with:
-        name: ${{ inputs.system != '' && format('nixcache-receipt-{0}', inputs.system) || format('nixcache-receipt-{0}', runner.os) }}
-        path: ${{ inputs.output-receipt != '' && inputs.output-receipt || format('{0}/receipt-{1}.json', runner.temp, inputs.system != '' && inputs.system || runner.os) }}
+        name: nixcache-receipt-${{ inputs.system }}
+        path: ${{ runner.temp }}/receipt-${{ inputs.system }}.enc
         retention-days: 1
         overwrite: true
         if-no-files-found: error
 
+    - name: 保存加密诊断
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-capture-diagnostic-${{ inputs.system }}-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/capture-diagnostic.enc
+        retention-days: 7
+        if-no-files-found: ignore
     - name: 保存本次尝试的上传计量
       if: always() && inputs.metrics == 'true'
       uses: actions/upload-artifact@v7

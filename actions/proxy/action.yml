@@ -34,6 +34,7 @@ runs:
       run: bash "$GITHUB_ACTION_PATH/../install/install.sh"
     - shell: bash
       env:
+        NIXCACHE_METADATA_CACHE_DIR: ${{ runner.temp }}/nixcache-metadata
         OPERATION: ${{ inputs.operation }}
         NIXCACHE_REPO: ${{ inputs.repo }}
         NIXCACHE_PROXY_UPSTREAM: ${{ inputs.upstream }}

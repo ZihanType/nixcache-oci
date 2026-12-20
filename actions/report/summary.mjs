@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { renderReport, renderUploadReport } from './format.mjs';
 
-export function expectedUploadSources(jobs, { prepareStep, captureStep, publishStep, gcStep, buildPrefix }) {
+export function expectedUploadSources(jobs, { prepareJob, publishJob, gcJob, buildPrefix }) {
   const sources = new Map(), executions = new Map();
   for (const job of jobs) {
     assert.ok(Number.isSafeInteger(job.run_attempt) && job.run_attempt > 0, '任务缺少重跑次数，无法完整统计');
@@ -14,22 +14,22 @@ export function expectedUploadSources(jobs, { prepareStep, captureStep, publishS
     if (!previous || job.run_attempt < previous.run_attempt) executions.set(identity, job);
   }
   for (const job of executions.values()) {
-    const executed = name => name && job.steps?.some(step => step.name === name && step.conclusion !== 'skipped');
+    if (job.conclusion === 'skipped') continue;
     const attempt = job.run_attempt;
     let key, label;
-    if (executed(prepareStep)) {
+    if (prepareJob && job.name === prepareJob) {
       key = `nixcache-upload-prepare-attempt-${attempt}`;
       label = `缓存初始化（第 ${attempt} 次运行）`;
-    } else if (executed(captureStep)) {
-      const match = job.name.startsWith(buildPrefix) && /^([a-z0-9_-]+)$/.exec(job.name.slice(buildPrefix.length).trim());
+    } else if (buildPrefix && job.name.startsWith(buildPrefix + ' ')) {
+      const match = /^([a-z0-9_-]+)$/.exec(job.name.slice(buildPrefix.length).trim());
       assert.ok(match, '未知构建平台');
       const [, system] = match;
       key = `nixcache-upload-build-${system}-attempt-${attempt}`;
       label = `${system} 上传（第 ${attempt} 次运行）`;
-    } else if (executed(publishStep)) {
+    } else if (publishJob && job.name === publishJob) {
       key = `nixcache-upload-publish-attempt-${attempt}`;
       label = `索引发布（第 ${attempt} 次运行）`;
-    } else if (executed(gcStep)) {
+    } else if (gcJob && job.name === gcJob) {
       key = `nixcache-upload-gc-attempt-${attempt}`;
       label = `GC 元数据上传（第 ${attempt} 次运行）`;
     }
@@ -44,8 +44,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const data = JSON.parse(readFileSync(file));
   if (mode === 'expected') {
     const sources = expectedUploadSources(data, {
-      prepareStep:process.env.PREPARE_STEP, captureStep:process.env.CAPTURE_STEP, publishStep:process.env.PUBLISH_STEP,
-      gcStep:process.env.GC_STEP, buildPrefix:process.env.BUILD_PREFIX,
+      prepareJob:process.env.PREPARE_JOB, publishJob:process.env.PUBLISH_JOB,
+      gcJob:process.env.GC_JOB, buildPrefix:process.env.BUILD_PREFIX,
     });
     writeFileSync(output, JSON.stringify(Object.fromEntries(sources.map(({key,label}) => [key,label]))));
   } else {

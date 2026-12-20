@@ -1,6 +1,9 @@
 name: 'NixCache OCI Garbage Collector'
 description: 按最近一次成功发布时间回收过期路径和不再使用的 NAR 版本
 inputs:
+  artifact-key:
+    description: 附件认证加密密钥
+    required: true
   registry:
     description: 已移除，请删除该参数
     default: __unset__
@@ -20,7 +23,7 @@ inputs:
     description: 记录请求正文并上传本次尝试的计量
     default: 'false'
   max-deletions:
-    description: 每次最多删除的受控 NAR 包版本数
+    description: 每次最多处理的 NAR 和历史快照版本总数
     required: false
     default: '100'
   check-permissions:
@@ -45,7 +48,7 @@ inputs:
     default: ${{ github.token }}
 outputs:
   report-file:
-    description: 最近上传策略的完整 GC JSONL 报告；可由调用方保存为 Actions 附件
+    description: 认证加密后的完整 GC JSONL 报告
     value: ${{ steps.collect.outputs.report-file }}
 runs:
   using: 'composite'
@@ -77,6 +80,7 @@ runs:
         DRY_RUN_INPUT: ${{ inputs.dry-run }}
         NIXCACHE_RETENTION_DAYS: ${{ inputs.retention-days }}
         NIXCACHE_REPO: ${{ inputs.repo }}
+        NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         if [[ "$METRICS" == true ]]; then
@@ -96,8 +100,9 @@ runs:
         fi
         EXTRA_ARGS=()
         if [[ "$NIXCACHE_CHECK_PERMISSIONS" != "true" ]]; then
+          umask 077
           report=$(mktemp "$RUNNER_TEMP/nixcache-gc-report.XXXXXX")
-          printf 'report-file=%s\n' "$report" >> "$GITHUB_OUTPUT"
+          trap 'rm -f "$report"' EXIT
           EXTRA_ARGS+=(--report-format human --report-file "$report")
         fi
         if [[ "$NIXCACHE_CHECK_PERMISSIONS" == "true" ]]; then
@@ -107,8 +112,23 @@ runs:
           EXTRA_ARGS+=(--dry-run)
         fi
 
-        nixcache gc --max-deletions "$NIXCACHE_MAX_DELETIONS" --retention-days "$NIXCACHE_RETENTION_DAYS" "${EXTRA_ARGS[@]}"
+        status=0
+        bash "$GITHUB_ACTION_PATH/../private-run.sh" gc nixcache gc --max-deletions "$NIXCACHE_MAX_DELETIONS" --retention-days "$NIXCACHE_RETENTION_DAYS" "${EXTRA_ARGS[@]}" || status=$?
+        if [[ -s "${report:-}" ]]; then
+          nixcache artifact seal gc "$report" "$report.enc"
+          printf 'report-file=%s.enc\n' "$report" >> "$GITHUB_OUTPUT"
+          jq -sr '.[-1] | "删除 NAR 版本 \(.deletedNarVersions // "未确认")，历史快照 \(.deletedHistoryVersions // "未确认")，已删除归档字节 \(.deletedStoredBytes // "未确认")"' "$report" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit "$status"
 
+    - name: 保存加密诊断
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-gc-diagnostic-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/gc-diagnostic.enc
+        retention-days: 7
+        if-no-files-found: ignore
     - name: 保存本次尝试的上传计量
       if: always() && inputs.metrics == 'true'
       uses: actions/upload-artifact@v7

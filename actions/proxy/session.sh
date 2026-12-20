@@ -45,7 +45,14 @@ start_proxy() {
     > "$log" 2>&1 &
   backend_pid=$!
   printf '%s\n' "$backend_pid" > "$state"
-  if wait_for_proxy "$backend_pid" "$NIXCACHE_PROXY_URL"; then return; fi
+  if wait_for_proxy "$backend_pid" "$NIXCACHE_PROXY_URL"; then
+    if curl --silent --fail --max-time 120 --request POST "$NIXCACHE_PROXY_URL/_refresh" >/dev/null; then
+      return
+    fi
+    stop_proxy
+    echo '无法刷新全局索引，请检查缓存初始化和读取权限。' >&2
+    return 1
+  fi
   stop_proxy
   echo "OCI 读取代理未能就绪，日志位于 $log。" >&2
   return 1

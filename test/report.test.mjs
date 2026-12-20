@@ -49,17 +49,17 @@ test('存储故障详情保留在机器报告和日志，Summary 仅显示转义
 import { expectedUploadSources } from '../actions/report/summary.mjs';
 
 test('重跑复用任务只计入首次真实执行，重新上传分别统计', () => {
-  const job = { name:'构建 aarch64-darwin', steps:[{name:'捕获',conclusion:'success'}], started_at:'1', completed_at:'2' };
+  const job = { name:'构建 aarch64-darwin', steps:[{name:'改名后仍应统计',conclusion:'success'}], started_at:'1', completed_at:'2' };
   const jobs = [{...job,run_attempt:2},{...job,run_attempt:1},{...job,run_attempt:3,started_at:'3',completed_at:'4'}];
-  const sources = expectedUploadSources(jobs,{captureStep:'捕获',buildPrefix:'构建'});
+  const sources = expectedUploadSources(jobs,{buildPrefix:'构建'});
   assert.deepEqual(sources.map(x=>x.key),['nixcache-upload-build-aarch64-darwin-attempt-1','nixcache-upload-build-aarch64-darwin-attempt-3']);
 });
 
 test('首次建包失败和成功重试都应计入，跳过的任务不产生计量', () => {
   const jobs = ['failure', 'success', 'skipped'].map((conclusion, i) => ({
-    name: 'init-cache', run_attempt: i + 1, steps: [{ name: '初始化', conclusion }],
+    name: 'init-cache', run_attempt: i + 1, conclusion,
   }));
-  const sources = expectedUploadSources(jobs, { prepareStep: '初始化' });
+  const sources = expectedUploadSources(jobs, { prepareJob: 'init-cache' });
   assert.deepEqual(sources.map(source => source.key), [
     'nixcache-upload-prepare-attempt-1', 'nixcache-upload-prepare-attempt-2',
   ]);

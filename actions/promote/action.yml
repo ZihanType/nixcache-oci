@@ -1,6 +1,9 @@
 name: 'NixCache OCI Promote Coordinator'
-description: '校验各平台的签名回执并原子发布全局索引与账本指针'
+description: '校验各平台的签名回执并原子发布全局索引与账本层'
 inputs:
+  artifact-key:
+    description: 附件认证加密密钥
+    required: true
   registry:
     description: 已移除，请删除该参数
     default: __unset__
@@ -13,9 +16,9 @@ inputs:
   public-key:
     description: 独立配置的可信 Nix 公钥
     required: true
-  input-id:
-    description: 捕获与发布共同使用的构建输入标识，指定 systems 时必填
-    default: ''
+  input-id-file:
+    description: 仅在 Runner 上保存的本轮输入标识文件
+    required: true
   metrics:
     description: 记录请求正文并上传本次尝试的计量
     default: 'false'
@@ -26,10 +29,6 @@ inputs:
     description: 'Target repository name (owner/repo)'
     required: false
     default: ${{ github.repository }}
-  receipts-dir:
-    description: 'Directory containing Build Receipts'
-    required: false
-    default: ''
   github-token:
     description: 'GitHub token with package write permissions'
     required: false
@@ -45,14 +44,7 @@ runs:
         REMOVED_REGISTRY: ${{ inputs.registry }}
         REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
       run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
-    - name: 下载本轮回执
-      if: inputs.receipts-dir == '' && inputs.systems == ''
-      uses: actions/download-artifact@v8
-      with:
-        path: ${{ runner.temp }}/receipts
-        pattern: 'nixcache-receipt-*'
     - name: 按平台下载回执，支持复用先前尝试的成功任务
-      if: inputs.receipts-dir == '' && inputs.systems != ''
       shell: bash
       env:
         SYSTEMS: ${{ inputs.systems }}
@@ -63,7 +55,7 @@ runs:
           [[ "$system" =~ ^[a-z0-9_]+-[a-z0-9_]+$ ]] || exit 1
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
             --name "nixcache-receipt-$system" --dir "$RUNNER_TEMP/receipts"
-          test -s "$RUNNER_TEMP/receipts/receipt-$system.json"
+          test -s "$RUNNER_TEMP/receipts/receipt-$system.enc"
         done
     - name: Install NixCache Tools
       shell: bash
@@ -76,11 +68,12 @@ runs:
       env:
         NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
         NIXCACHE_EXPECT_SYSTEMS: ${{ inputs.systems }}
-        NIXCACHE_INPUT_ID: ${{ inputs.input-id }}
+        INPUT_ID_FILE: ${{ inputs.input-id-file }}
         METRICS: ${{ inputs.metrics }}
         NIXCACHE_METADATA_CACHE_DIR: ${{ runner.temp }}/nixcache-metadata
-        NIXCACHE_RECEIPTS_DIR: ${{ inputs.receipts-dir != '' && inputs.receipts-dir || format('{0}/receipts', runner.temp) }}
+        NIXCACHE_RECEIPTS_DIR: ${{ runner.temp }}/opened-receipts
         NIXCACHE_REPO: ${{ inputs.repo }}
+        NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         if [[ "$METRICS" == true ]]; then
@@ -88,8 +81,28 @@ runs:
           export NIXCACHE_UPLOAD_JOURNAL="$RUNNER_TEMP/nixcache-uploads/publish.jsonl"
         fi
         mkdir -p "$NIXCACHE_METADATA_CACHE_DIR"
-        nixcache promote
+        set -euo pipefail
+        umask 077
+        NIXCACHE_INPUT_ID=$(cat "$INPUT_ID_FILE")
+        export NIXCACHE_INPUT_ID
+        : "${NIXCACHE_EXPECT_SYSTEMS:?}" "${NIXCACHE_INPUT_ID:?}"
+        mkdir "$NIXCACHE_RECEIPTS_DIR"
+        IFS=, read -ra platforms <<< "$NIXCACHE_EXPECT_SYSTEMS"
+        for system in "${platforms[@]}"; do
+          [[ "$system" =~ ^[a-z0-9_]+-[a-z0-9_]+$ ]]
+          NIXCACHE_SYSTEM="$system" nixcache artifact open receipt \
+            "$RUNNER_TEMP/receipts/receipt-$system.enc" "$NIXCACHE_RECEIPTS_DIR/receipt-$system.json"
+        done
+        bash "$GITHUB_ACTION_PATH/../private-run.sh" promote nixcache promote
 
+    - name: 保存加密诊断
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-promote-diagnostic-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/promote-diagnostic.enc
+        retention-days: 7
+        if-no-files-found: ignore
     - name: 保存本次尝试的上传计量
       if: always() && inputs.metrics == 'true'
       uses: actions/upload-artifact@v7

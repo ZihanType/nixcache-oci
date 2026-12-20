@@ -64,10 +64,10 @@ test('GC Action 权限探测与试运行互斥', () => {
   const command = yaml.split('    - name: Run Garbage Collection\n')[1]
     .split('\n    - name:')[0].split('      run: |\n')[1];
   function run(checkPermissions, dryRun) {
-    return spawnSync('bash', ['-eu', '-c', 'nixcache() { echo "called $*"; }\n' + command], {
+    return spawnSync('bash', ['-eu', '-c', 'bash() { shift 3; echo "called $*"; }\n' + command], {
       encoding: 'utf8',
       env: {
-        PATH: process.env.PATH, METRICS: 'false', NIXCACHE_METADATA_CACHE_DIR: '.',
+        PATH: process.env.PATH, GITHUB_ACTION_PATH: 'actions/gc', METRICS: 'false', NIXCACHE_METADATA_CACHE_DIR: '.',
         RUNNER_TEMP: process.env.TMPDIR || "/tmp", GITHUB_OUTPUT: "/dev/null", NIXCACHE_MAX_DELETIONS: '100', NIXCACHE_RETENTION_DAYS: '30',
         NIXCACHE_CHECK_PERMISSIONS: checkPermissions, DRY_RUN_INPUT: dryRun,
       },
