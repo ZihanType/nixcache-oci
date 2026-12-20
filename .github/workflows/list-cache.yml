@@ -56,7 +56,7 @@ permissions:
 jobs:
   list-cache:
     name: Inspect Cache (${{ github.event.inputs.view_mode }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout Code
         uses: actions/checkout@v7

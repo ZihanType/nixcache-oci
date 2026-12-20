@@ -1,0 +1,5 @@
+# actionlint 1.7.12 的内置 runner 列表尚未包含这两个 GitHub 托管镜像。
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
+    - ubuntu-26.04-arm

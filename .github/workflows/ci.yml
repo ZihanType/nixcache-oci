@@ -22,7 +22,7 @@ jobs:
   # =========================================================================
   static-and-lint:
     name: 0. Static Quality & Lint
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
 
@@ -73,7 +73,7 @@ jobs:
 
   cargo-unit-tests:
     name: 0. Cargo Workspace Unit Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: static-and-lint
     steps:
       - uses: actions/checkout@v7
@@ -103,7 +103,7 @@ jobs:
 
   loom-concurrency:
     name: 0. Loom Formal Concurrency Model Checking
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: static-and-lint
     steps:
       - uses: actions/checkout@v7
@@ -120,7 +120,7 @@ jobs:
   # =========================================================================
   wasm-quality-and-tests:
     name: 0. Wasm32 Cross-Platform Tests & Quality Gate
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: static-and-lint
     steps:
       - uses: actions/checkout@v7
@@ -176,7 +176,7 @@ jobs:
   # =========================================================================
   build-ci-binaries:
     name: 1. Build Host Test Binaries (x86_64-linux)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: static-and-lint
     steps:
       - uses: actions/checkout@v7
@@ -228,7 +228,7 @@ jobs:
   # 阶段 2: 全套集成与端到端测试 (完全自闭环)
   # =========================================================================
   global-cache-e2e:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [build-ci-binaries]
     steps:
       - uses: actions/checkout@v7
@@ -248,7 +248,7 @@ jobs:
 
   ci-success:
     name: 3. CI Success Gate
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs:
       - static-and-lint
       - cargo-unit-tests

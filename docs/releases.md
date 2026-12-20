@@ -7,6 +7,7 @@
 ### 尚未发布
 
 - 三个平台的原生工具固定 mimalloc 的编译时间。Apple Silicon 工具在生成 Mach-O UUID 前排除临时路径和目标文件修改时间。
+- Linux 构建和安装验证统一使用 Ubuntu 26.04。
 
 ### v5.0.1
 
