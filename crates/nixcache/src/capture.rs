@@ -121,6 +121,30 @@ pub async fn run_capture(opts: &CaptureOptions<'_>) -> Result<(), BuilderError> 
             check_entry(entry, &content(item)?, &own_pub_key, system)?;
         }
     }
+    // 只向独立观测文件写入复用归档的大小与身份，不能让统计影响回执。
+    if let Some(path) = Env::get_path("NIXCACHE_OBSERVATION_BASELINE") {
+        let archives: HashMap<_, _> = capture
+            .paths
+            .iter()
+            .filter_map(|item| {
+                let hash = item.store_hash()?;
+                let entry = baseline.get(&hash)?;
+                Some((
+                    hash,
+                    (
+                        &entry.nar_digest,
+                        entry.narinfo_meta.file_size,
+                        verify_private(item, &own_pub_key).is_ok(),
+                    ),
+                ))
+            })
+            .collect();
+        if let Ok(raw) = to_string(&archives)
+            && write(path, raw).await.is_err()
+        {
+            eprintln!("警告：无法写入复用归档的观测数据");
+        }
+    }
     drop(baseline);
 
     // 5. 复用捕获时的本地元数据，只查询缺少官方签名的第三方候选。

@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Nix 缓存观测报告</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1160px;padding:36px 5%;font:15px/1.6 system-ui;color:#183248;background:#f5f8fa}header,nav,.grid{display:flex;flex-wrap:wrap;align-items:center;gap:14px}header{justify-content:space-between}h1,h2,p{margin:4px 0}h2{font-size:18px;margin-top:25px}nav{padding:12px 0}select,input{display:block;padding:8px 10px;background:white;border:1px solid #bdcbd6;border-radius:6px;color:inherit;font:inherit}label,small,p{font-size:13px;color:#435d70}article,.panel{background:white;border:1px solid #dbe4eb;border-radius:12px;padding:18px}.grid{align-items:stretch;margin:12px 0}article{flex:1 1 270px;min-width:0}strong{display:block;font-size:25px;font-weight:650}svg{width:100%;height:98px}svg text{font-size:10px;fill:#587389}#alerts{color:#86500d;margin:14px 0}table{border-collapse:collapse;width:100%;white-space:nowrap}td,th{text-align:right;padding:9px;border-bottom:1px solid #ddd}td:first-child,th:first-child{text-align:left}.panel{overflow:auto}section:empty{display:none}details{margin:10px 0}summary{cursor:pointer}
+</style>
+<header><h1>Nix 缓存观测</h1><small>北京时间 · 本地离线报告</small></header>
+<nav><label>开始日期<input type="date" id="from"></label><label>结束日期<input type="date" id="to"></label>
+<label>构建平台<select id="platform"><option value="all">全部平台</option><option>Linux</option><option>macOS</option></select></label>
+<label>构建用途<select id="purpose"><option value="all">全部构建</option><option value="regular">正式构建</option><option value="prewarm">系统预热</option></select></label>
+<label>复用口径<select id="unit"><option value="paths">路径数</option><option value="bytes">未压缩 NAR 大小</option></select></label></nav>
+<div id="alerts"></div><main></main>
+<script type="application/json" id="data">__DATA__</script>
+<script>
+const data=JSON.parse(document.querySelector('#data').textContent), $=id=>document.getElementById(id);
+const main=document.querySelector('main'), day=86400000;
+const bytes=n=>{let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(1)+' '+['B','KiB','MiB','GiB','TiB'][i]};
+const rate=n=>n.toFixed(2)+'%', count=n=>n.toLocaleString('zh-CN');
+for(const id of ['from','to']){const el=$(id);el.min=data.start;el.max=data.end;el.value=id==='from'?data.start:data.end}
+$('alerts').textContent=data.issues.join(' · ');
+function add(parent,tag,text,cls){const el=document.createElement(tag);if(text!=null)el.textContent=text;if(cls)el.className=cls;parent.append(el);return el}
+function graph(parent,rows,title,get,format,color){
+  const card=add(parent,'article');add(card,'small',title);
+  const points=rows.map(r=>[r.day,get(r)]).filter(p=>Number.isFinite(p[1]));
+  if(!points.length){add(card,'strong','暂无数据');return}
+  const [when,last]=points.at(-1);
+  add(card,'strong',format(last));add(card,'small',when+' · 最近观测');
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+  svg.setAttribute('viewBox','0 0 300 100');card.append(svg);
+  function draw(tag,attrs){const el=document.createElementNS(svg.namespaceURI,tag);for(const k in attrs)el.setAttribute(k,attrs[k]);svg.append(el);return el}
+  const start=Date.parse($('from').value), span=Math.max(day,Date.parse($('to').value)-start);
+  const high=Math.max(1,...points.map(p=>p[1]));
+  let prev;
+  for(const [d,n] of points){
+    const t=Date.parse(d),x=8+284*(t-start)/span,y=74-64*n/high;
+    if(prev&&t-prev.t===day)draw('line',{x1:prev.x,y1:prev.y,x2:x,y2:y,stroke:color,'stroke-width':2});
+    const point=draw('circle',{cx:x,cy:y,r:3,fill:color});
+    const label=document.createElementNS(svg.namespaceURI,'title');label.textContent=d+'  '+format(n);point.append(label);
+    prev={x,y,t};
+  }
+  draw('text',{x:6,y:96}).textContent=$('from').value.slice(5);
+  draw('text',{x:294,y:96,'text-anchor':'end'}).textContent=$('to').value.slice(5);
+  const details=add(card,'details');add(details,'summary','查看每日数值');
+  for(const [d,n] of points)add(details,'p',d+'　'+format(n));
+}
+function render(){
+  main.replaceChildren();
+  if($('from').value>$('to').value){add(main,'p','开始日期应早于或等于结束日期');return}
+  const between=r=>r.day>=$('from').value&&r.day<=$('to').value;
+  const group=title=>{add(main,'h2',title);return add(main,'section',null,'grid')};
+  const blue='#2061a1',teal='#087f75',gold='#b26914';
+  if(data.reuse.length){
+    const rows=data.reuse.filter(r=>between(r)&&r.platform===$('platform').value&&r.purpose===$('purpose').value);
+    const g=group('构建复用');const field=$('unit').value;
+    for(const [k,title,color] of [['coverage','私有覆盖率',blue],['private','私有实际复用率',teal],['all','全部实际复用率',gold]])
+      graph(g,rows,title,r=>r[field][k],rate,color);
+    const unknown=rows.reduce((sum,r)=>sum+r[field].counts.unknown,0);
+    add(main,'p','来源未知且计入分母的新增量为 '+(field==='bytes'?bytes:count)(unknown)+'。复用率排除本机已有路径、探针和验收下载。');
+  }
+  if(data.uploads.length||data.inventory.length){
+    const g=group('全局传输与存储');
+    graph(g,data.uploads.filter(between),'每日上传量',r=>r.bytes,bytes,blue);
+    graph(g,data.inventory.filter(between),'每日最近可核算占用',r=>r.bytes,bytes,teal);
+  }
+  if(data.worker?.length){
+    const g=group('网关请求 · 采样估算'),rows=data.worker.filter(between);
+    for(const [k,title,fmt,color] of [['metadata','元数据请求',count,blue],['archives','归档请求',count,teal],['head','HEAD 请求',count,blue],['private','私有来源',count,teal],['official','官方回源',count,blue],['redirect','直链签发',count,gold],['errorRate','错误率',rate,gold],['meanMs','平均响应时间',n=>n.toFixed(1)+' ms',blue],['miss','未命中',count,teal]])
+      graph(g,rows,title,r=>r[k],fmt,color);
+    add(main,'p','签发直链仅表示请求已重定向。下载是否完成由客户端决定。');
+  }
+  if(!main.childElementCount && !data.retention.length)add(main,'p','当前查询范围内没有可用的观测记录。');
+  if(data.retention.length){
+    add(main,'h2','保留策略模拟 · 原始查询全时段');
+    const panel=add(main,'div',null,'panel'),table=add(panel,'table'),head=add(table,'tr');
+    for(const cell of ['运行时 / 构建 / 探针（天）','可复用路径占比','平均归档','峰值归档','期末归档'])add(head,'th',cell);
+    for(const s of data.retention){
+      const tr=add(table,'tr');
+      for(const v of [[s.runtime,s.build,s.probe].join(' / '),s.requests?rate(100*s.hits/s.requests):'缺失',bytes(s.averageBytes),bytes(s.peakBytes),bytes(s.endBytes)])add(tr,'td',v);
+    }
+    add(panel,'p','从空缓存回放全部平台和用途的观测数据。按实际归档去重，按发布时点求平均，生产策略保持不变。');
+  }
+}
+document.querySelector('nav').addEventListener('change',render);render();
+</script></html>

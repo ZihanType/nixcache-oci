@@ -96,6 +96,26 @@ runs:
         path: ${{ runner.temp }}/publication.enc
         retention-days: 2
         if-no-files-found: error
+    - name: 汇总与本次发布匹配的统计
+      id: observe
+      if: env.NIXCACHE_OBSERVE == 'true' && steps.plan.outputs.operation != 'published'
+      shell: bash
+      continue-on-error: true
+      env:
+        NIXCACHE_EXPECT_SYSTEMS: ${{ inputs.systems }}
+        NIXCACHE_REPO: ${{ inputs.repo }}
+        NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: bash "$GITHUB_ACTION_PATH/observe.sh"
+    - name: 保存加密观测记录
+      if: steps.observe.outcome == 'success'
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-observation
+        path: ${{ runner.temp }}/observation.enc
+        retention-days: 30
+        if-no-files-found: warn
     - name: 保存加密诊断
       if: failure()
       uses: actions/upload-artifact@v7

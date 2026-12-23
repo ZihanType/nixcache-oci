@@ -92,6 +92,7 @@ runs:
         NIXCACHE_SYSTEM: ${{ inputs.system }}
         NIXCACHE_REPO: ${{ inputs.repo }}
         NIXCACHE_METADATA_CACHE_DIR: ${{ runner.temp }}/nixcache-metadata
+        NIXCACHE_OBSERVATION_BASELINE: ${{ runner.temp }}/reused.json
         NIXCACHE_OUTPUT_RECEIPT: ${{ runner.temp }}/receipt-${{ inputs.system }}.json
         NIXCACHE_EXPORT_CONCURRENCY: ${{ inputs.export-concurrency }}
         NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
@@ -126,11 +127,21 @@ runs:
         fi
         bash "$GITHUB_ACTION_PATH/../private-run.sh" capture nixcache capture "${args[@]}"
         nixcache artifact seal receipt "$NIXCACHE_OUTPUT_RECEIPT" "$RUNNER_TEMP/receipt-$NIXCACHE_SYSTEM.enc"
+        # EXIT 会清理明文回执，必须在当前步骤生成样本。样本不依赖短期输入附件。
+        if [[ "${NIXCACHE_OBSERVE:-}" == true ]]; then
+          unset NIXCACHE_INPUT_ID
+          if ! node "$GITHUB_ACTION_PATH/sample.mjs" ||
+             ! nixcache artifact seal sample "$RUNNER_TEMP/sample.json" "$RUNNER_TEMP/sample-$NIXCACHE_SYSTEM.enc"; then
+            echo '::warning::平台复用统计缺失'
+          fi
+        fi
     - name: Upload Build Receipt Artifact
       uses: actions/upload-artifact@v7
       with:
         name: nixcache-receipt-${{ inputs.system }}
-        path: ${{ runner.temp }}/receipt-${{ inputs.system }}.enc
+        path: |
+          ${{ runner.temp }}/receipt-${{ inputs.system }}.enc
+          ${{ runner.temp }}/sample-${{ inputs.system }}.enc
         retention-days: 1
         overwrite: true
         if-no-files-found: error

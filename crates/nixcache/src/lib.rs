@@ -12,6 +12,7 @@ mod progress;
 pub mod promote;
 pub mod publication;
 mod receipt;
+pub mod report;
 pub mod retention;
 pub mod server;
 mod snapshot;

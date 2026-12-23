@@ -117,6 +117,12 @@ fn get_store(env: &Env) -> Result<CacheStore> {
     })
 }
 
+// 认证入口读取后移除内部来源头。归档正文始终保持流式传输。
+fn sourced(mut response: Response, source: &str) -> Result<Response> {
+    response.headers_mut().set("X-NixCache-Source", source)?;
+    Ok(response)
+}
+
 #[event(fetch)]
 pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Response> {
     // 所有路由（包括健康检查）必须先拒绝旧配置，避免返回看似正常的状态。
@@ -216,7 +222,10 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
                         result.is_ok(),
                         result.is_err().then(|| "NAR unavailable".to_owned()),
                     );
-                    return result.or_else(|_| Response::error("NAR unavailable", 502));
+                    return sourced(
+                        result.or_else(|_| Response::error("NAR unavailable", 502))?,
+                        "private",
+                    );
                 }
                 Err(_) => return Response::error("Index unavailable", 502),
                 Ok(None) => {}
@@ -225,7 +234,7 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
                 let url = format!("{cache_url}/nar/{nar_name}");
                 match download(&req, None, &url, false, content_type_str).await {
                     Ok(response) if response.status_code() == 404 => continue,
-                    Ok(response) => return Ok(response),
+                    Ok(response) => return sourced(response, "official"),
                     Err(_) => return Response::error("Upstream unavailable", 502),
                 }
             }
@@ -262,7 +271,10 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
                     if let Some(ref digest) = res.manifest_digest {
                         headers.set("X-NixCache-Digest", digest)?;
                     }
-                    return Ok(Response::ok(&res.narinfo_content)?.with_headers(headers));
+                    return sourced(
+                        Response::ok(&res.narinfo_content)?.with_headers(headers),
+                        "private",
+                    );
                 }
                 Ok(None) => {}
                 Err(_) => return Response::error("Index unavailable", 502),
@@ -279,7 +291,7 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> Result<Respo
                     headers.set("Content-Type", "text/x-nix-narinfo")?;
                     headers.set("X-NixCache-Version", &CACHE_INDEX_VERSION.to_string())?;
                     headers.set("X-NixCache-Self-Healed", "0")?;
-                    return Ok(resp.with_headers(headers));
+                    return sourced(resp.with_headers(headers), "official");
                 }
                 cancel_body(&resp).await;
                 if resp.status_code() != 404 {

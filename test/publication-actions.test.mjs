@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
 
 function runner(t, action) {
   const dir = mkdtempSync(join(tmpdir(), 'publication-'));
@@ -58,5 +59,37 @@ for (const [names, prior, operation] of [
     const result = spawnSync('bash',['actions/promote/prepare.sh'],{env,encoding:'utf8'});
     assert.equal(result.status,operation ? 0 : 1,result.stderr);
     assert.equal(read('output'),operation ? 'operation='+operation+'\n' : '');
+  });
+}
+
+for (const observe of [true,false]) {
+  test('签名回执清理前生成样本，统计缺失不阻断交付 '+observe, t => {
+    const {dir,read,put,env} = runner(t,'capture');
+    const raw=JSON.stringify({system:'x86_64-linux',capture:{paths:[],runtime:[]},outcomes:{}});
+    put('raw',raw);
+    put('input-id','test');
+    put('reused.json','{}');
+    if (observe) put('reuse-evidence.json','{"before":[]}');
+    Object.assign(env,{NIXCACHE_SYSTEM:'x86_64-linux',SIGNING_KEY:'fixture',INPUT_ID_FILE:join(dir,'input-id'),
+      NIXCACHE_METADATA_CACHE_DIR:join(dir,'metadata'),NIXCACHE_OUTPUT_RECEIPT:join(dir,'receipt-x86_64-linux.json'),
+      PROBE:'',PATHS_INPUT:'test',BUILD_JSON:''});
+    const script=readFileSync('actions/capture/action.yml','utf8').split('    - name: 捕获并上传签名产物')[1]
+      .split('      run: |\n')[1].split('\n    - name:')[0].replace(/^        /gm,'');
+    put('capture.sh',script);
+    const result=spawnSync('bash',[join(dir,'capture.sh')],{env,encoding:'utf8'});
+    assert.equal(result.status,0,result.stderr);
+    assert.equal(existsSync(env.NIXCACHE_OUTPUT_RECEIPT),false);
+    assert.equal(read('receipt-x86_64-linux.enc'),raw);
+    assert.equal(existsSync(join(dir,'sample-x86_64-linux.enc')),observe);
+    if (!observe) return assert.match(result.stdout,/::warning::/);
+    const digest='sha256:'+createHash('sha256').update(raw).digest('hex');
+    put('publication.json',JSON.stringify({plan:{receipts:{[digest]:raw}},committed:'2026-11-30T16:00:00Z'}));
+    env.GITHUB_ACTION_PATH=resolve('actions/promote');
+    env.NIXCACHE_PREWARM='true';
+    const record=spawnSync('bash',['actions/promote/observe.sh'],{env,encoding:'utf8'});
+    assert.equal(record.status,0,record.stderr);
+    assert.deepEqual(JSON.parse(read('observation.enc')),{
+      measuredAt:'2026-11-30T16:00:00Z',purpose:'prewarm',
+      platforms:[{system:'x86_64-linux',paths:[]}],missing:[]});
   });
 }

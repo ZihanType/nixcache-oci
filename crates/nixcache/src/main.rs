@@ -11,7 +11,7 @@ use nixcache::{
     list::run_list,
     metrics,
     options::{CliError, DEFAULT_BASELINE_TAG, OciTargetArgs},
-    promote, publication,
+    promote, publication, report,
     retention::{check_existing_package, run_retained_gc},
     server,
     summary::write_package_deletion_summary,
@@ -69,6 +69,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             suffix,
             max_bytes,
         } => probe(read, &system, &suffix, max_bytes).await?,
+        Commands::Report(args) => report::run(args).await?,
         Commands::Metrics {
             directory,
             expected,

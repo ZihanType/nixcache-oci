@@ -52,6 +52,10 @@ and nixcache promote --receipt receipt.json
 
 工作流使用 `ZihanType/nixcache-oci/actions/<名称>@v7.0.0`，例如 `ZihanType/nixcache-oci/actions/install@v7.0.0`。详见[发布与验收](docs/operations.md#发布与验收)、[发行说明](docs/releases.md)和 [Worker 接入](crates/nixcache-worker/README.md)。
 
+## 历史查询
+
+登录 GitHub CLI 后运行 `nixcache report overview --days 14 --html cache.html`。也可以单独查询 `uploads`、`reuse`、`worker` 和 `retention`，加 `--json` 输出汇总数据。配置与数据范围见[历史报告](docs/operations.md#历史报告)。
+
 ## 本地验证
 
 ```fish

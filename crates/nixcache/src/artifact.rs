@@ -16,7 +16,7 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{from_slice, to_vec};
+use serde_json::{Value, from_slice, to_vec};
 use zeroize::Zeroizing;
 
 use crate::receipt::Submission;
@@ -71,6 +71,8 @@ pub enum Purpose {
     Receipt,
     Plan,
     Publication,
+    Sample,
+    Observation,
     Inputs,
     Gc,
     Inventory,
@@ -181,6 +183,38 @@ fn seal(key: &Key, context: &Context, body: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn open<'a>(key: &Key, expected: Option<&Context>, bytes: &'a mut [u8]) -> Result<&'a [u8]> {
+    let (context, body) = open_context(key, bytes)?;
+    if expected.is_some_and(|e| !e.accepts(&context)) {
+        return Err("附件来源或用途不匹配".into());
+    }
+    Ok(body)
+}
+
+pub(crate) struct ReportKey(Key);
+impl ReportKey {
+    pub(crate) fn local(backup: Option<&Path>) -> Result<Self> {
+        Ok(Self(keys::local(backup)?))
+    }
+
+    pub(crate) fn read(
+        &self,
+        mut bytes: Vec<u8>,
+        purpose: Purpose,
+        repo: &str,
+        run: u64,
+    ) -> Result<Value> {
+        let (context, body) = open_context(&self.0, &mut bytes)?;
+        if context.purpose != purpose
+            || context.run != run
+            || !context.repository.eq_ignore_ascii_case(repo)
+        {
+            return Err("报告来源或用途不匹配".into());
+        }
+        Ok(from_slice(body)?)
+    }
+}
+
+fn open_context<'a>(key: &Key, bytes: &'a mut [u8]) -> Result<(Context, &'a [u8])> {
     let (header, payload) = bytes
         .split_at_mut_checked(MAGIC.len() + 12)
         .ok_or("附件已截断")?;
@@ -197,12 +231,9 @@ fn open<'a>(key: &Key, expected: Option<&Context>, bytes: &'a mut [u8]) -> Resul
         .position(|&b| b == b'\n')
         .ok_or("缺少附件上下文")?;
     let context: Context = from_slice(&raw[..split])?;
-    if expected.is_some_and(|e| !e.accepts(&context)) {
-        return Err("附件来源或用途不匹配".into());
-    }
     let body = &raw[split + 1..];
     context.check_receipt(body)?;
-    Ok(body)
+    Ok((context, body))
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {

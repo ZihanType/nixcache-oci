@@ -10,6 +10,7 @@ use crate::{
         AuthTokenArgs, ListArgs, OciTargetArgs, SessionContextArgs, SigningKeyArgs, tool_version,
     },
     publication::Operation,
+    report::ReportArgs,
     server,
 };
 
@@ -48,6 +49,8 @@ pub enum Commands {
         #[arg(long)]
         max_bytes: u64,
     },
+    /// 在本机查询历史统计并生成离线报告
+    Report(ReportArgs),
     /// 汇总请求正文计量，保留重试和不完整请求
     Metrics {
         #[arg(long)]

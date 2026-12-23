@@ -69,7 +69,7 @@ steps:
 
 其他机器运行 `nixcache artifact import-key /path/to/private/artifact-key.age`，输入密码后即可用 `nixcache artifact decrypt receipt.enc --output receipt.json`。无本地凭据库时，解密命令追加 `--backup /path/to/private/artifact-key.age`，每次交互输入密码。Linux 使用 `secret-tool` 连接凭据库。
 
-在捕获、发布、验证、GC 和存储盘点 Action 传入 `artifact-key: ${{ secrets.NIXCACHE_ARTIFACT_KEY }}`。每个平台只传一份加密回执，保留一天。加密发布计划和发布记录保留两天。GC 明细和失败诊断加密保留七天。上传汇总和加密存储盘点保留 30 天。传递构建输入时用 `nixcache artifact seal inputs` 与 `nixcache artifact open inputs`，用本地文件传入输入标识，避免在任务输出中暴露内容。附件用途、仓库、运行、尝试和可用的平台、输入与目标必须匹配。计量日志只包含上传计数和字节。
+在捕获、发布、验证、GC 和存储盘点 Action 传入 `artifact-key: ${{ secrets.NIXCACHE_ARTIFACT_KEY }}`。每个平台只传一份加密回执，保留一天。加密发布计划和发布记录保留两天。GC 明细和失败诊断加密保留七天。上传汇总、加密存储盘点和加密观测记录保留 30 天。传递构建输入时用 `nixcache artifact seal inputs` 与 `nixcache artifact open inputs`，用本地文件传入输入标识，避免在任务输出中暴露内容。附件用途、仓库、运行、尝试和可用的平台、输入与目标必须匹配。计量日志只包含上传计数和字节。
 
 ## 发布与验收
 
@@ -99,6 +99,20 @@ nixcache verify --receipt receipt.json --to "file://$destination"
 ```
 
 本地代理对完整归档校验 SHA-256，续传时核对 206 的范围和长度。线上读取方式见 [Worker 说明](../crates/nixcache-worker/README.md)。
+
+## 历史报告
+
+```fish
+nixcache report overview --repo ZihanType/public-nix-ci --days 30 --html cache.html
+nixcache report uploads --days 7 --json
+nixcache report reuse --days 14
+nixcache report retention --days 30
+nixcache report worker --days 30
+```
+
+使用已登录的 `gh` 读取工作流附件。查询仓库也可用 `NIXCACHE_REPORT_REPO` 指定。加密报告在本机使用附件密钥解密，也可通过 `--backup artifact-key.age` 交互输入备份密码。网关查询从环境读取 `CLOUDFLARE_ACCOUNT_ID` 和有 Account Analytics Read 权限的 `CLOUDFLARE_API_TOKEN`，调用 [Analytics Engine SQL API](https://developers.cloudflare.com/analytics/analytics-engine/sql-api/)，按采样间隔加权。
+
+CI 在构建前记录本机已有路径，采集 Nix 复制事件，设置 `NIXCACHE_OBSERVE=true` 并把 `reuse-evidence.json` 交给捕获步骤。按北京时间、平台和用途分别统计路径数及未压缩 NAR 大小。独立探针与验收下载不参与复用率，本地已有路径不进实际复用分母，来源未知单列。报告仅包含汇总，缺失数据不会填零。模拟从空缓存回放，至少需要 14 个有完整记录的自然日，四种策略都不改变生产 GC。详见 [ADR-0021](adr/0021-query-observations-locally.md)。
 
 ## 查询与回收
 

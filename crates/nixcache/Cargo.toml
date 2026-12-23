@@ -27,6 +27,7 @@ scc = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }
+tempfile = { workspace = true, features = ["getrandom"] }
 time = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { workspace = true, features = ["io"] }
@@ -39,7 +40,6 @@ security-framework = { workspace = true }
 [dev-dependencies]
 nixcache-ghcr = { workspace = true, features = ["test-ghcr"] }
 http-body-util = { workspace = true }
-tempfile = { workspace = true, features = ["getrandom"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tower = { workspace = true, features = ["util"] }
 wiremock = { workspace = true }
