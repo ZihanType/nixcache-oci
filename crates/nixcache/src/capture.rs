@@ -1,7 +1,7 @@
 use std::{collections::HashMap, path::Path};
 
 use nixcache_core::{
-    BuildReceipt, BuildStats, IndexEntry, IndexValidationLimits, OriginMetadata, StoreHash,
+    BuildReceipt, IndexEntry, IndexValidationLimits, OriginMetadata, PathOutcome, StoreHash,
     SystemArch, timestamp::seconds_z,
 };
 use nixcache_ghcr::{RegistryCredentials, create_tokio_reqwest_client};
@@ -189,8 +189,6 @@ pub async fn run_capture(opts: &CaptureOptions<'_>) -> Result<(), BuilderError> 
     // 7. 自适应并发无盘流式上传
     let mut new_entries: HashMap<StoreHash, IndexEntry> = HashMap::new();
     let mut uploaded_count = 0;
-    let mut total_bytes_uploaded = 0u64;
-    let mut upload_complete = true;
     let origin = Some(OriginMetadata {
         run_id: Some(opts.run_id),
         job_id: Some(opts.job_id.to_string()),
@@ -222,53 +220,47 @@ pub async fn run_capture(opts: &CaptureOptions<'_>) -> Result<(), BuilderError> 
         for exported in report.successful {
             new_entries.insert(exported.store_hash, exported.index_entry);
             uploaded_count += 1;
-            total_bytes_uploaded += exported.file_size;
         }
         if !report.failed.is_empty() {
-            upload_complete = false;
             for (path, err) in &report.failed {
                 eprintln!("Failed to export & upload {}: {}", path, err);
             }
+            return Err(invalid("incomplete upload; no receipt generated"));
         }
     }
 
-    let candidate_count = decision_report.to_export.len()
-        + decision_report.substituted_count
-        + decision_report.already_cached_count
-        + decision_report.ignored_count;
-
-    // 9. 强制输出 BuildReceipt
-    let stats = BuildStats {
-        discovered_outputs: candidate_count,
-        built_paths: decision_report.to_export.len(),
-        uploaded_blobs: uploaded_count,
-        total_bytes_uploaded,
-        substituted_paths: decision_report.substituted_count,
-    };
-
-    let mut observed_paths: Vec<_> = decision_report
-        .decisions
-        .values()
-        .filter_map(|decision| match decision {
-            ArtifactClassification::AlreadyCached { store_hash } => Some(store_hash.clone()),
-            _ => None,
-        })
-        .chain(new_entries.keys().cloned())
-        .collect();
-    observed_paths.sort_unstable();
-    observed_paths.dedup();
-    let mut receipt = BuildReceipt::new(
+    let candidate_count = capture.paths.len();
+    let mut outcomes = HashMap::with_capacity(candidate_count);
+    for item in &capture.paths {
+        let hash = item
+            .store_hash()
+            .ok_or_else(|| invalid("invalid captured path"))?;
+        let outcome = match decision_report.decisions.get(&item.path) {
+            Some(ArtifactClassification::AlreadyCached { .. }) => PathOutcome::Reused,
+            Some(ArtifactClassification::Substituted { .. }) => PathOutcome::Official,
+            Some(ArtifactClassification::LocallyBuilt) => PathOutcome::Uploaded(Box::new(
+                new_entries
+                    .remove(&hash)
+                    .ok_or_else(|| invalid("missing uploaded entry"))?,
+            )),
+            _ => return Err(invalid("unclassified capture path")),
+        };
+        if outcomes.insert(hash, outcome).is_some() {
+            return Err(invalid("duplicate captured path"));
+        }
+    }
+    if !new_entries.is_empty() {
+        return Err(invalid("uploaded entry outside capture"));
+    }
+    let receipt = BuildReceipt::new(
         system,
         opts.repo.to_string(),
         seconds_z(UtcDateTime::now()),
         Some(own_pub_key.clone()),
-        new_entries,
+        outcomes,
         closure_res.active_gc_roots,
-        stats,
         origin,
     )?;
-    receipt.observed_paths = Some(observed_paths);
-    receipt.upload_complete = Some(upload_complete);
 
     if let Some(parent) = receipt_path.parent()
         && !parent.as_os_str().is_empty()
@@ -277,16 +269,11 @@ pub async fn run_capture(opts: &CaptureOptions<'_>) -> Result<(), BuilderError> 
     }
 
     let submission = Submission { receipt, capture };
-    if upload_complete {
-        submission.validate(&own_pub_key)?;
-    }
+    submission.validate(&own_pub_key)?;
     let receipt_json = to_string(&submission)?;
     write(receipt_path, receipt_json).await?;
     info!("Build receipt written to {:?}", receipt_path);
 
-    if !upload_complete {
-        return Err(invalid("incomplete upload; do not promote this receipt"));
-    }
     write_session_capture_summary(
         opts.job_id,
         system.as_str(),

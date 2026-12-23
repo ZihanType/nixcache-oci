@@ -10,6 +10,7 @@ pub mod nix;
 pub mod options;
 mod progress;
 pub mod promote;
+pub mod publication;
 mod receipt;
 pub mod retention;
 pub mod server;

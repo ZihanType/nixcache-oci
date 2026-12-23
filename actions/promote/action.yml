@@ -16,8 +16,8 @@ inputs:
   public-key:
     description: 独立配置的可信 Nix 公钥
     required: true
-  input-id-file:
-    description: 仅在 Runner 上保存的本轮输入标识文件
+  publish-job:
+    description: 发布任务名，用于识别先前尝试是否可能已经提交
     required: true
   metrics:
     description: 记录请求正文并上传本次尝试的计量
@@ -44,57 +44,58 @@ runs:
         REMOVED_REGISTRY: ${{ inputs.registry }}
         REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
       run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
-    - name: 按平台下载回执，支持复用先前尝试的成功任务
+    - shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../install/install.sh"
+    - name: 核对原发布状态，必要时准备新计划
+      id: plan
       shell: bash
       env:
-        SYSTEMS: ${{ inputs.systems }}
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        IFS=, read -ra platforms <<< "$SYSTEMS"
-        for system in "${platforms[@]}"; do
-          [[ "$system" =~ ^[a-z0-9_]+-[a-z0-9_]+$ ]] || exit 1
-          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
-            --name "nixcache-receipt-$system" --dir "$RUNNER_TEMP/receipts"
-          test -s "$RUNNER_TEMP/receipts/receipt-$system.enc"
-        done
-    - name: Install NixCache Tools
-      shell: bash
-      run: |
-        chmod +x "${{ github.action_path }}/../install/install.sh"
-        "${{ github.action_path }}/../install/install.sh"
-
-    - name: Promote Receipts to Baseline
-      shell: bash
-      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
         NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
         NIXCACHE_EXPECT_SYSTEMS: ${{ inputs.systems }}
-        INPUT_ID_FILE: ${{ inputs.input-id-file }}
-        METRICS: ${{ inputs.metrics }}
-        NIXCACHE_METADATA_CACHE_DIR: ${{ runner.temp }}/nixcache-metadata
-        NIXCACHE_RECEIPTS_DIR: ${{ runner.temp }}/opened-receipts
         NIXCACHE_REPO: ${{ inputs.repo }}
         NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
+        PUBLISH_JOB: ${{ inputs.publish-job }}
+        METRICS: ${{ inputs.metrics }}
+      run: bash "$GITHUB_ACTION_PATH/prepare.sh"
+    - name: 在提交前保存加密计划
+      if: steps.plan.outputs.operation == 'commit'
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-plan
+        path: ${{ runner.temp }}/plan.enc
+        retention-days: 2
+        if-no-files-found: error
+    - name: 按冻结清单提交或只读恢复
+      if: steps.plan.outputs.operation != 'published'
+      shell: bash
+      env:
+        OPERATION: ${{ steps.plan.outputs.operation }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
+        NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
+        NIXCACHE_EXPECT_SYSTEMS: ${{ inputs.systems }}
+        NIXCACHE_REPO: ${{ inputs.repo }}
+        NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
+        METRICS: ${{ inputs.metrics }}
       run: |
-        if [[ "$METRICS" == true ]]; then
-          mkdir -p "$RUNNER_TEMP/nixcache-uploads"
-          export NIXCACHE_UPLOAD_JOURNAL="$RUNNER_TEMP/nixcache-uploads/publish.jsonl"
-        fi
-        mkdir -p "$NIXCACHE_METADATA_CACHE_DIR"
         set -euo pipefail
         umask 077
-        NIXCACHE_INPUT_ID=$(cat "$INPUT_ID_FILE")
-        export NIXCACHE_INPUT_ID
-        : "${NIXCACHE_EXPECT_SYSTEMS:?}" "${NIXCACHE_INPUT_ID:?}"
-        mkdir "$NIXCACHE_RECEIPTS_DIR"
-        IFS=, read -ra platforms <<< "$NIXCACHE_EXPECT_SYSTEMS"
-        for system in "${platforms[@]}"; do
-          [[ "$system" =~ ^[a-z0-9_]+-[a-z0-9_]+$ ]]
-          NIXCACHE_SYSTEM="$system" nixcache artifact open receipt \
-            "$RUNNER_TEMP/receipts/receipt-$system.enc" "$NIXCACHE_RECEIPTS_DIR/receipt-$system.json"
-        done
-        bash "$GITHUB_ACTION_PATH/../private-run.sh" promote nixcache promote
-
+        [[ "$OPERATION" == commit || "$OPERATION" == recover ]]
+        if [[ "$METRICS" == true ]]; then
+          export NIXCACHE_UPLOAD_JOURNAL="$RUNNER_TEMP/nixcache-uploads/publish.jsonl"
+        fi
+        bash "$GITHUB_ACTION_PATH/../private-run.sh" promote nixcache publication "$OPERATION" \
+          --input "$RUNNER_TEMP/plan.json" --output "$RUNNER_TEMP/publication.json"
+        nixcache artifact seal publication "$RUNNER_TEMP/publication.json" "$RUNNER_TEMP/publication.enc"
+    - name: 交付独立验收凭据
+      if: steps.plan.outputs.operation != 'published'
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-publication
+        path: ${{ runner.temp }}/publication.enc
+        retention-days: 2
+        if-no-files-found: error
     - name: 保存加密诊断
       if: failure()
       uses: actions/upload-artifact@v7

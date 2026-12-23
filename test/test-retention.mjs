@@ -146,7 +146,7 @@ async function capture(label, system, paths) {
   const output = join(temp, label + '.json');
   builder(['capture', '--system', system, '--signing-key-file', join(temp, 'secret'), '--output-receipt', output, '--run-id', env.GITHUB_RUN_ID, '--job-id', label, ...paths.flatMap(path => ['--path', path])]);
   const receipt = JSON.parse(readFileSync(output));
-  assert.equal(receipt.upload_complete, true);
+  assert.ok(Object.keys(receipt.outcomes).length > 0);
   return {path: output, receipt};
 }
 
@@ -213,7 +213,7 @@ try {
   assert.equal(runtime.receipt.capture.build_json_mode, 'runtime-closure');
   assert.deepEqual(runtime.receipt.capture.roots, [newRoot]);
   assert.deepEqual(new Set(runtime.receipt.capture.runtime), new Set([newRoot, shared]));
-  assert.deepEqual(new Set(runtime.receipt.observed_paths), new Set([newRoot, shared, probe].map(storeHash)));
+  assert.deepEqual(new Set(Object.keys(runtime.receipt.outcomes)), new Set([newRoot, shared, probe].map(storeHash)));
   assert.deepEqual(new Set(runtime.receipt.active_gc_roots), new Set([newRoot, probe].map(storeHash)));
   assert.ok(!runtime.receipt.capture.paths.some(item => item.path === buildOnly));
   childEnv.NIXCACHE_EXPECT_SYSTEMS = 'x86_64-linux';
@@ -230,7 +230,7 @@ try {
   assert.deepEqual(again.receipt.capture.runtime, runtime.receipt.capture.runtime);
   assert.deepEqual(again.receipt.capture.roots, [newRoot]);
   assert.ok(again.receipt.capture.paths.some(item => item.path === buildOnly));
-  assert.ok(again.receipt.observed_paths.includes(storeHash(buildOnly)));
+  assert.ok(again.receipt.outcomes[storeHash(buildOnly)].kind === 'reused');
   assert.ok(again.receipt.active_gc_roots.includes(storeHash(buildOnly)));
   assert.ok(again.receipt.capture.paths.every(item => !item.path.endsWith('.drv')));
   const bad = join(temp,'bad.json');
@@ -245,7 +245,7 @@ try {
   delete tampered.capture;
   writeFileSync(bad,JSON.stringify(tampered));
   assert.throws(()=>builder(['promote','--receipt',bad]));
-  assert.equal(again.receipt.stats.uploaded_blobs, 1, '复用 NAR 不得重新上传');
+  assert.equal(Object.values(again.receipt.outcomes).filter(o=>o.kind==='uploaded').length, 1, '复用 NAR 不得重新上传');
   promote(again);
   delete childEnv.NIXCACHE_EXPECT_SYSTEMS;
   const roots = captureBuild('roots', '--capture-mode', 'roots-only');
@@ -259,7 +259,7 @@ try {
   // 纯刷新只更新账本，所有分片均复用。
   const beforeReuse = readFileSync(childEnv.NIXCACHE_UPLOAD_JOURNAL, 'utf8');
   const pure = await capture('refresh-only', 'x86_64-linux', [newRoot, shared, buildOnly]);
-  assert.equal(pure.receipt.stats.uploaded_blobs, 0);
+  assert.equal(Object.values(pure.receipt.outcomes).filter(o=>o.kind==='uploaded').length, 0);
   const reuseEvents = readFileSync(childEnv.NIXCACHE_UPLOAD_JOURNAL, 'utf8').slice(beforeReuse.length).trim().split('\n').map(line => JSON.parse(line));
   assert.ok(reuseEvents.some(event => event.event === 'journal'), '复用阶段仍初始化零上传计量');
   assert.equal(reuseEvents.filter(event => event.event === 'end').reduce((sum, event) => sum + event.body_bytes, 0), 0, '已有内容不能计为实际上传');
@@ -269,7 +269,7 @@ try {
   assert.notEqual(renewed[1].digest, refreshed.index.layers[1].digest);
   assert.deepEqual(renewed.slice(2), refreshed.index.layers.slice(2));
   // 同一 NAR 版本额外增加标签，不得使过期内容获得无限保留。
-  const aliasedDigest = linux.receipt.new_entries[storeHash(oldRoot)].nar_digest;
+  const aliasedDigest = linux.receipt.outcomes[storeHash(oldRoot)]?.entry?.nar_digest;
   await putManifest('retention-test-extra-alias',await json(`manifests/${narTag(aliasedDigest)}`));
   assert.ok((await versions()).some(version=>version.metadata?.container?.tags?.includes('retention-test-extra-alias')));
   const before = await bytes('manifests/cache-index');
@@ -306,7 +306,7 @@ try {
   const audit = readFileSync(humanFile,'utf8').trim().split('\n').map(line=>JSON.parse(line));
   assert.deepEqual(audit.find(row=>row.policy==='last-uploaded'),plan);
   assert.deepEqual(await bytes('manifests/cache-index'), before, 'dry-run 必须完全只读');
-  const oldDigests = [oldRoot, otherRoot].map(path => first.ledger.nars[linux.receipt.new_entries[storeHash(path)]?.nar_digest ?? darwin.receipt.new_entries[storeHash(path)].nar_digest].manifest_digest);
+  const oldDigests = [oldRoot, otherRoot].map(path => first.ledger.nars[linux.receipt.outcomes[storeHash(path)]?.entry?.nar_digest ?? darwin.receipt.outcomes[storeHash(path)]?.entry?.nar_digest].manifest_digest);
   const oldVersions = (await versions()).filter(item => oldDigests.includes(item.name)).map(item => item.id);
   assert.equal(oldVersions.length, 2);
   const firstRows = gc(['--max-deletions', '1']);
@@ -356,7 +356,7 @@ try {
   }
   assert.ok(ready, '本地读取代理必须就绪');
   const destination = `file://${join(temp, 'verified')}?compression=zstd`;
-  const nar=runtime.receipt.new_entries[storeHash(newRoot)].narinfo_meta;
+  const nar=runtime.receipt.outcomes[storeHash(newRoot)]?.entry?.narinfo_meta;
   const part=await fetch('http://127.0.0.1:37515/nar/'+nar.nar_basename,{headers:{Range:'bytes=1-4'}});
   assert.equal(part.status,206);
   assert.equal(part.headers.get('Content-Range'), 'bytes 1-4/'+nar.file_size);

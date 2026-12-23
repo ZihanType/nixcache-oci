@@ -1,6 +1,6 @@
 # 缓存操作手册
 
-本文适用于 v6.0.1。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
+本文适用于 v7.0.0。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
 
 ## 配置目标和签名
 
@@ -19,7 +19,7 @@ permissions:
   packages: write
 steps:
   - name: 初始化缓存
-    uses: ZihanType/nixcache-oci/actions/init@v6.0.1
+    uses: ZihanType/nixcache-oci/actions/init@v7.0.0
     env:
       NIXCACHE_REQUIRE_PRIVATE: 'true'
     with:
@@ -59,7 +59,7 @@ steps:
 - 只有当官方 Ed25519 签名有效，且完整路径、NAR 散列、未压缩大小和引用集合与本地一致时才跳过上传。压缩方式可以不同。同一路径的官方签名有效但内容不同，整次捕获在上传前停止。404、超时、签名无效、元数据格式错误或响应超过 1 MiB 时，保留本地上传流程。
 - 每次捕获按路径哈希去重，最多 8 路并发，单次请求最多 5 秒，整批最多 60 秒。Summary 单列发起查询次数、经查询免上传和回退上传的路径数。回退包含超过整批时限而未发出请求的路径。
 
-官方可替代路径仍在捕获集合中，计入 `substituted_paths`，不计入新增上传或私有缓存续期。回执保留官方签名，发布和验收会离线复核。查询只确认官方签名的元数据，读取方仍需能从官方缓存取得对应归档。完整验收会实际下载运行时闭包。详见 [ADR-0006](adr/0006-verify-official-substitutes.md)。
+官方可替代路径仍在捕获集合中，在回执中标记为 `official`，不计入新增上传或私有缓存续期。回执保留官方签名，发布和验收会离线复核。查询只确认官方签名的元数据，读取方仍需能从官方缓存取得对应归档。完整验收会实际下载运行时闭包。详见 [ADR-0006](adr/0006-verify-official-substitutes.md)。
 
 要避免向官方服务发送第三方产物的路径哈希，使用 `--check-official-cache=false` 或 `NIXCACHE_CHECK_OFFICIAL_CACHE=false`。`capture` 的 `with` 支持 `check-official-cache: 'false'`。关闭网络查询不影响本地验签和生产索引复用。
 
@@ -69,17 +69,21 @@ steps:
 
 其他机器运行 `nixcache artifact import-key /path/to/private/artifact-key.age`，输入密码后即可用 `nixcache artifact decrypt receipt.enc --output receipt.json`。无本地凭据库时，解密命令追加 `--backup /path/to/private/artifact-key.age`，每次交互输入密码。Linux 使用 `secret-tool` 连接凭据库。
 
-在捕获、发布、验证、GC 和存储盘点 Action 传入 `artifact-key: ${{ secrets.NIXCACHE_ARTIFACT_KEY }}`。每个平台只传一份加密回执，保留一天。GC 报告、盘点和失败诊断加密后保留七天。传递构建输入时用 `nixcache artifact seal inputs` 与 `nixcache artifact open inputs`，用本地文件传入输入标识，避免在任务输出中暴露内容。附件用途、仓库、运行、尝试和可用的平台、输入与目标必须匹配。计量日志只包含上传计数和字节。
+在捕获、发布、验证、GC 和存储盘点 Action 传入 `artifact-key: ${{ secrets.NIXCACHE_ARTIFACT_KEY }}`。每个平台只传一份加密回执，保留一天。加密发布计划和发布记录保留两天。GC 明细和失败诊断加密保留七天。上传汇总和加密存储盘点保留 30 天。传递构建输入时用 `nixcache artifact seal inputs` 与 `nixcache artifact open inputs`，用本地文件传入输入标识，避免在任务输出中暴露内容。附件用途、仓库、运行、尝试和可用的平台、输入与目标必须匹配。计量日志只包含上传计数和字节。
 
 ## 发布与验收
 
 1. 为初始化、构建、发布、GC 和一致性盘点配置同一个互斥组。主流程需要 `packages: write`，跨任务读取回执需要 `actions: read`。
 2. 每个平台通过 `actions/proxy` 的 `operation: start` 启动本地代理，启动会刷新生产索引并与捕获共用本机的不可变元数据缓存。一次 `nix build --json` 可以接收多个配置。相同依赖在 Runner 的 Nix store 内复用，代理仅读取已发布的条目。在 `if: always()` 步骤中用 `operation: stop` 清理代理。
 3. 每个平台调用 `actions/capture`，传入 `system`、`build-json`、`signing-key`、`public-key`、`input-id-file` 和 `probe`。输入标识应覆盖源码和锁文件，探针使用本轮独立上传的小型无引用路径。回执保留一天。
-4. 在单独发布任务内调用 `actions/promote`，提供 `public-key`、相同的 `input-id-file` 和逗号分隔的 `systems`。使用 CLI 时可重复指定 `--receipt` 或传入 `--receipts-dir`。对应环境变量为 `NIXCACHE_INPUT_ID` 和 `NIXCACHE_EXPECT_SYSTEMS`。
-5. 在同一发布任务内调用 `actions/verify`，传入相同的 `systems` 和 `public-key`。默认逐平台验证探针，`full: 'true'` 则实际下载所有根产物的运行时闭包，核对内容、引用和签名。
+4. 在单独发布任务内调用 `actions/promote`，提供 `public-key`、与任务显示名一致的 `publish-job` 和逗号分隔的 `systems`。Action 从本轮 `nixcache-inputs` 下载 `input.enc` 并校验平台回执，保存加密计划后提交生产清单。提交成功后保存独立发布记录。
+5. 在只读任务安装 Nix 和匹配版本的工具，给 `actions/verify` 传入相同的 `systems`、`repo`、`public-key` 和 `artifact-key`。只需 `packages: read` 与 `actions: read`。按全局快照校验私有路径的签名和归档大小，用全新文件缓存分别验证探针与运行时闭包。仅允许索引中缺失且有可信官方签名的路径从官方缓存下载。
 
-指定预期平台时，必须同时提供非空的 `input-id-file`（CLI 使用 `NIXCACHE_INPUT_ID`），且每个平台必须恰有一份带构建结果、运行时闭包、运行尝试和独立探针的回执，首次发布也一样。工具核对本轮与已发布内容。相同哈希下的完整路径、NAR 散列、未压缩大小或引用集合冲突会拒绝整轮发布。复用早先尝试的回执时额外检查归档。输入变化、回执过时或归档失效时应整轮重建。
+验收失败时从 Actions 重跑失败任务。生产快照提交后 24 小时内使用原清单摘要，重跑不改变期限。若发布中断，已有加密计划时只读核对原清单和 GHCR 创建时间，再补齐记录。先前发布任务执行过却找不到凭据、原提交不明确、快照或必要归档过期时停止，排查后发起新运行。
+
+在互斥的自动化环境中，`nixcache promote --plan plan.json` 只准备不可变层。计划含私有数据，使用 `artifact seal plan` 加密并持久化后，才可执行一次 `nixcache publication commit --input plan.json --output publication.json`。恢复用 `publication recover`，读取材料用 `publication inspect --input publication.json --output new-directory`。这些命令绑定原始 `GITHUB_RUN_ID`。直接调用 `promote --receipt` 适用于不需要跨任务恢复的本机发布。
+
+捕获时需提供非空的 `input-id-file`，CLI 协调发布时使用 `NIXCACHE_INPUT_ID` 和 `NIXCACHE_EXPECT_SYSTEMS`，且每个平台必须恰有一份带构建结果、运行时闭包、运行尝试和独立探针的回执，首次发布也一样。工具核对本轮与已发布内容。相同哈希下的完整路径、NAR 散列、未压缩大小或引用集合冲突会拒绝整轮发布。复用早先尝试的回执时额外检查归档。输入变化、回执过时或归档失效时应整轮重建。
 
 生产入口为 `cache-index`。同一 OCI 清单依次引用 v10 根索引、v2 账本层及 32 个逻辑分片中非空的内容层。读取端不下载账本。元数据采用带字段名的 MessagePack 和 Zstandard 压缩，回执仍为 JSON。纯续期不重写未变化的分片。
 
@@ -132,7 +136,7 @@ permissions:
   actions: read
   contents: read
 steps:
-  - uses: ZihanType/nixcache-oci/actions/report@v6.0.1
+  - uses: ZihanType/nixcache-oci/actions/report@v7.0.0
     with:
       kind: metrics
       build-prefix: Build

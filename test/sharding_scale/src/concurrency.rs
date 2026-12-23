@@ -8,7 +8,7 @@ use std::{
 };
 
 use nixcache_core::{
-    BuildReceipt, BuildStats, IndexEntry, NUM_SHARDS, OriginMetadata, ShardDataPayload, StoreHash,
+    BuildReceipt, IndexEntry, NUM_SHARDS, OriginMetadata, PathOutcome, ShardDataPayload, StoreHash,
     SystemArch, calculate_shard_id, compute_shard_merkle_hash, partition_entries_by_shard,
 };
 use scc::HashMap as SccHashMap;
@@ -189,9 +189,11 @@ pub async fn simulate_concurrent_delta_and_compaction(
                 "owner/repo".to_string(),
                 "2026-08-29T10:00:00Z".to_string(),
                 None,
-                new_sub_entries,
+                new_sub_entries
+                    .into_iter()
+                    .map(|(hash, entry)| (hash, PathOutcome::Uploaded(Box::new(entry))))
+                    .collect(),
                 active_roots,
-                BuildStats::default(),
                 origin,
             )
         });
@@ -209,7 +211,12 @@ pub async fn simulate_concurrent_delta_and_compaction(
     // 2. 汇聚所有 Receipts 中的新增条目
     let mut all_incoming_entries: HashMap<StoreHash, IndexEntry> = HashMap::new();
     for receipt in receipts {
-        all_incoming_entries.extend(receipt.new_entries);
+        all_incoming_entries.extend(receipt.outcomes.into_iter().filter_map(|(hash, result)| {
+            match result {
+                PathOutcome::Uploaded(entry) => Some((hash, *entry)),
+                _ => None,
+            }
+        }));
     }
 
     let base_partitioned = partition_entries_by_shard(base_entries);

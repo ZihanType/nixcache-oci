@@ -9,6 +9,7 @@ use crate::{
     options::{
         AuthTokenArgs, ListArgs, OciTargetArgs, SessionContextArgs, SigningKeyArgs, tool_version,
     },
+    publication::Operation,
     server,
 };
 
@@ -80,6 +81,15 @@ pub enum Commands {
     Capture(CaptureArgs),
     /// 合并回执并提交全局生产索引
     Promote(PromoteArgs),
+    /// 提交发布计划、只读恢复发布凭据或提取独立验收材料
+    Publication {
+        #[arg(value_enum)]
+        operation: Operation,
+        #[arg(long)]
+        input: PathBuf,
+        #[command(flatten)]
+        target: ReadArgs,
+    },
     /// 按条件查询缓存
     List(ListArgs),
     /// 根据最近一次成功发布时间回收缓存
@@ -146,6 +156,10 @@ impl CaptureArgs {
 }
 #[derive(Parser, Debug, Clone, Default)]
 pub struct PromoteArgs {
+    /// 只准备不可变层并保存发布计划，暂不切换生产标签
+    #[arg(long)]
+    pub plan: Option<PathBuf>,
+
     #[command(flatten)]
     pub oci: OciTargetArgs,
 

@@ -1,6 +1,6 @@
 [package]
 name = "nixcache-worker"
-version = "6.0.2"
+version = "7.0.0"
 edition = "2024"
 
 [lib]

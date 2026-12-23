@@ -20,7 +20,7 @@ use crate::{
 
 pub const SCHEMA_VERSION_V10: u32 = 10;
 pub const CACHE_INDEX_VERSION: u32 = SCHEMA_VERSION_V10;
-pub const RECEIPT_VERSION: u32 = 9;
+pub const RECEIPT_VERSION: u32 = 10;
 /// v10 使用 StoreHash 的首个 Nix Base32 字符定位分片。
 pub const NUM_SHARDS: usize = 32;
 
@@ -1470,14 +1470,18 @@ fn is_sha256(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// 单个构建节点的统计数据
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-pub struct BuildStats {
-    pub discovered_outputs: usize,
-    pub built_paths: usize,
-    pub substituted_paths: usize,
-    pub uploaded_blobs: usize,
-    pub total_bytes_uploaded: u64,
+/// 每个捕获路径恰有一种处理结果。只有新上传的路径携带新索引条目。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(
+    rename_all = "snake_case",
+    tag = "kind",
+    content = "entry",
+    deny_unknown_fields
+)]
+pub enum PathOutcome {
+    Uploaded(Box<IndexEntry>),
+    Reused,
+    Official,
 }
 
 /// 节点构建回执 (BuildReceipt)
@@ -1489,27 +1493,18 @@ pub struct BuildReceipt {
     pub origin: Option<OriginMetadata>,
     pub timestamp: String,
     pub public_key: Option<String>,
-    pub new_entries: HashMap<StoreHash, IndexEntry>,
-    /// 本次成功上传或复用的私有条目，供独立时间账本刷新。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub observed_paths: Option<Vec<StoreHash>>,
-    /// 所有待上传候选均成功；旧回执缺少此保证，不能用于按时间续期。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub upload_complete: Option<bool>,
+    pub outcomes: HashMap<StoreHash, PathOutcome>,
     pub active_gc_roots: Vec<StoreHash>,
-    pub stats: BuildStats,
 }
 
 impl BuildReceipt {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         system: SystemArch,
         repo: String,
         timestamp: String,
         public_key: Option<String>,
-        new_entries: HashMap<StoreHash, IndexEntry>,
+        outcomes: HashMap<StoreHash, PathOutcome>,
         active_gc_roots: Vec<StoreHash>,
-        stats: BuildStats,
         origin: Option<OriginMetadata>,
     ) -> Result<Self, CoreError> {
         let receipt = Self {
@@ -1519,11 +1514,8 @@ impl BuildReceipt {
             origin,
             timestamp,
             public_key,
-            new_entries,
-            observed_paths: None,
-            upload_complete: None,
+            outcomes,
             active_gc_roots,
-            stats,
         };
         receipt.validate_origin_consistency()?;
         Ok(receipt)
@@ -1533,7 +1525,10 @@ impl BuildReceipt {
         if let Some(origin) = &self.origin {
             origin.validate_structure()?;
         }
-        for (hash, entry) in &self.new_entries {
+        for (hash, outcome) in &self.outcomes {
+            let PathOutcome::Uploaded(entry) = outcome else {
+                continue;
+            };
             if let Some(origin) = &entry.origin {
                 origin
                     .validate_structure()
@@ -1574,7 +1569,10 @@ impl BuildReceipt {
             });
         }
         self.validate_origin_consistency()?;
-        for (hash, entry) in &self.new_entries {
+        for (hash, outcome) in &self.outcomes {
+            let PathOutcome::Uploaded(entry) = outcome else {
+                continue;
+            };
             entry
                 .validate_structure()
                 .map_err(|error| CoreError::InvalidReceipt {
@@ -1593,13 +1591,8 @@ struct BuildReceiptWire {
     origin: RequiredOption<OriginMetadata>,
     timestamp: String,
     public_key: Option<String>,
-    new_entries: HashMap<StoreHash, IndexEntry>,
-    #[serde(default)]
-    observed_paths: Option<Vec<StoreHash>>,
-    #[serde(default)]
-    upload_complete: Option<bool>,
+    outcomes: HashMap<StoreHash, PathOutcome>,
     active_gc_roots: Vec<StoreHash>,
-    stats: BuildStats,
 }
 
 impl<'de> Deserialize<'de> for BuildReceipt {
@@ -1615,11 +1608,8 @@ impl<'de> Deserialize<'de> for BuildReceipt {
             origin: wire.origin.0,
             timestamp: wire.timestamp,
             public_key: wire.public_key,
-            new_entries: wire.new_entries,
-            observed_paths: wire.observed_paths,
-            upload_complete: wire.upload_complete,
+            outcomes: wire.outcomes,
             active_gc_roots: wire.active_gc_roots,
-            stats: wire.stats,
         };
         receipt
             .validate_structure()

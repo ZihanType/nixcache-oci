@@ -1,5 +1,6 @@
 """在回环地址同时模拟 GHCR 和 Packages API。正式二进制会拒绝测试端口。"""
 import base64
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -20,6 +21,7 @@ blobs, tags, manifests, ids = {}, {}, {}, {}
 visibility = "private"
 uploads = 0
 writes = []
+created = {}
 denied = False
 
 
@@ -72,7 +74,7 @@ class Packages(BaseHTTPRequestHandler):
                                 del tags[tag]
                         return self.reply(204)
                 return self.reply(404)
-            rows = [{"name": key, "id": number, "created_at": "2020-01-01T00:00:00Z",
+            rows = [{"name": key, "id": number, "created_at": created.get(key, "2020-01-01T00:00:00Z"),
                      "metadata": {"container": {"tags": [t for t, v in tags.items() if v == key]}}}
                     for key, number in reversed(list(ids.items()))]
             offset = (int(parse_qs(url.query).get("page", ["1"])[0]) - 1) * 100
@@ -246,7 +248,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
             check(*capture, "--system", system, "--probe", probe, "--output-receipt", receipt)
             submission = json.loads(receipt.read_text())
             expected = {Path(p).name[:32] for p in [*outputs.values(), probe]}
-            assert set(submission["new_entries"]) == set(submission["observed_paths"]) == expected
+            assert set(submission["outcomes"]) == expected
+            assert all(outcome["kind"] == "uploaded" for outcome in submission["outcomes"].values())
+            assert not {"observed_paths", "stats", "upload_complete", "new_entries"}.intersection(submission)
             encrypted = receipt.with_suffix(".enc")
             restored = receipt.with_suffix(".opened")
             env.update(GITHUB_REPOSITORY="fixture/ci", NIXCACHE_SYSTEM=system,
@@ -268,33 +272,56 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
             check("promote", *receipts, success=False)
         env["NIXCACHE_INPUT_ID"] = "bootstrap"
         original = receipt.read_text()
-        # 即使同步改掉统计，已捕获的 .lock 产物也必须有上传、复用或官方签名证据。
+        # 已捕获的 .lock 产物也必须有上传、复用或官方签名证据。
         incomplete = json.loads(original)
         store_hash = Path(outputs["lock"]).name[:32]
-        removed = incomplete["new_entries"].pop(store_hash)
-        incomplete["observed_paths"].remove(store_hash)
-        incomplete["stats"]["uploaded_blobs"] -= 1
-        incomplete["stats"]["built_paths"] -= 1
-        incomplete["stats"]["total_bytes_uploaded"] -= removed["narinfo_meta"]["file_size"]
+        del incomplete["outcomes"][store_hash]
         receipt.write_text(json.dumps(incomplete))
         check("promote", *receipts, success=False)
         duplicate = json.loads(original)
         duplicate["system"] = systems[0]
-        for entry in duplicate["new_entries"].values():
-            entry["system"] = systems[0]
+        for outcome in duplicate["outcomes"].values():
+            outcome["entry"]["system"] = systems[0]
         env["NIXCACHE_EXPECT_SYSTEMS"] = ",".join([systems[0]] * 2)
         receipt.write_text(json.dumps(duplicate))
         check("promote", *receipts, success=False)
         env["NIXCACHE_EXPECT_SYSTEMS"] = ",".join(systems)
         for key, value in [("nar_basename", "0" * 32 + ".nar.zst"), ("compression", "xz")]:
             altered = json.loads(original)
-            next(iter(altered["new_entries"].values()))["narinfo_meta"][key] = value
+            next(iter(altered["outcomes"].values()))["entry"]["narinfo_meta"][key] = value
             receipt.write_text(json.dumps(altered))
             check("promote", *receipts, success=False)
         receipt.write_text(original)
         assert tags["cache-index"] == baseline
-        check("promote", *receipts)
-        assert tags["cache-index"] != baseline
+        plan, record = root / "plan.json", root / "publication.json"
+        check("promote", *receipts, "--plan", plan)
+        assert tags["cache-index"] == baseline
+        expected = json.loads(plan.read_bytes())["digest"]
+        created[expected] = datetime.now(timezone.utc).isoformat()
+        writes.clear()
+        check("publication", "recover", "--input", plan, "--output", record, success=False)
+        assert not record.exists() and not writes
+        check("publication", "commit", "--input", plan, "--output", record)
+        assert tags["cache-index"] == expected != baseline
+        writes.clear()
+        check("publication", "commit", "--input", plan, "--output", root / "duplicate", success=False)
+        assert not writes
+        # 模拟已成功提交但记录丢失，后续发布还移动了生产标签。
+        tags["cache-index"] = baseline
+        restored = root / "proof"
+        check("publication", "recover", "--input", plan, "--output", restored)
+        assert json.loads(restored.read_bytes()) == json.loads(record.read_bytes())
+        checked = root / "extracted"
+        check("publication", "inspect", "--input", restored, "--output", checked)
+        assert (checked / "digest").read_text() == expected
+        assert len(list(checked.glob("receipt-*.json"))) == 2
+        assert tags["cache-index"] == baseline and not writes
+        expired = json.loads(restored.read_bytes())
+        expired["committed"] = "2020-01-01T00:00:00Z"
+        restored.write_text(json.dumps(expired))
+        check("publication", "inspect", "--input", restored, "--output", root / "expired", success=False)
+        assert not writes
+        tags["cache-index"] = expected
         published = tags.copy()
         writes.clear()
         check("init")

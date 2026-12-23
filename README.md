@@ -36,7 +36,7 @@ and nixcache promote --receipt receipt.json
 
 ## 工作流
 
-调用方选择构建目标并调用 Nix。同一 Runner 上的多个配置可交给同一次构建，共用 Nix store 中的依赖。各平台分别捕获，在一个任务中统一发布，再从独立的文件缓存验证下载和签名。
+调用方选择构建目标并调用 Nix。同一 Runner 上的多个配置可交给同一次构建，共用 Nix store 中的依赖。各平台分别捕获，在一个任务中统一发布。只读验收任务按发布记录中的清单摘要下载探针和运行时闭包，重跑验收不会再次发布。
 
 | Action | 职责 |
 | --- | --- |
@@ -45,12 +45,12 @@ and nixcache promote --receipt receipt.json
 | [proxy](actions/proxy/action.yml) | 启动或停止 Runner 上的回环代理 |
 | [capture](actions/capture/action.yml) | 捕获构建结果或已有路径，上传并保存加密回执 |
 | [promote](actions/promote/action.yml) | 校验所有回执，在同一清单提交全局索引和账本 |
-| [verify](actions/verify/action.yml) | 下载并验证每个平台的探针或完整运行时闭包 |
+| [verify](actions/verify/action.yml) | 按发布记录下载并验证各平台探针和完整运行时闭包 |
 | [gc](actions/gc/action.yml) | 按最近一次成功发布时间回收过期数据 |
 | [report](actions/report/action.yml) | 汇总上传量或盘点 GHCR 占用 |
 | [worker](actions/worker/action.yml) | 下载并校验通用 Wasm 核心，供使用方打包部署 |
 
-工作流使用 `ZihanType/nixcache-oci/actions/<名称>@v6.0.2`，例如 `ZihanType/nixcache-oci/actions/install@v6.0.2`。详见[发布与验收](docs/operations.md#发布与验收)、[发行说明](docs/releases.md)和 [Worker 接入](crates/nixcache-worker/README.md)。
+工作流使用 `ZihanType/nixcache-oci/actions/<名称>@v7.0.0`，例如 `ZihanType/nixcache-oci/actions/install@v7.0.0`。详见[发布与验收](docs/operations.md#发布与验收)、[发行说明](docs/releases.md)和 [Worker 接入](crates/nixcache-worker/README.md)。
 
 ## 本地验证
 

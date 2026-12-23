@@ -1,10 +1,11 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Instant,
 };
 
 use futures_util::{StreamExt, stream};
+use nixcache_core::PathOutcome;
 use nixcache_ghcr::{RegistryCredentials, create_tokio_reqwest_client};
 use tokio::fs;
 use tracing::info;
@@ -12,6 +13,7 @@ use tracing::info;
 use crate::{
     BuilderError,
     progress::Progress,
+    publication::Plan,
     receipt::read_all,
     retention::{check_existing_package, invalid},
     snapshot::{METADATA_CONCURRENCY, Snapshot},
@@ -19,6 +21,7 @@ use crate::{
 
 pub async fn publish(
     paths: &[PathBuf],
+    plan: Option<&Path>,
     repo: &str,
     registry: &str,
     tag: &str,
@@ -42,16 +45,27 @@ pub async fn publish(
         .ok_or_else(|| invalid("missing committed ledger"))?;
     let mut observed = HashSet::new();
     let mut incoming_nars = HashSet::new();
+    let mut bodies = Vec::new();
     let receipts = progress
-        .wait("校验平台回执", read_all(paths, &oci, &snapshot))
+        .wait(
+            "校验平台回执",
+            read_all(paths, &oci, &snapshot, &mut bodies),
+        )
         .await?;
     let platforms = receipts.len();
     for receipt in receipts {
-        observed.extend(receipt.observed_paths.into_iter().flatten());
         snapshot.root.public_key = receipt
             .public_key
             .ok_or_else(|| invalid("missing receipt key"))?;
-        for (hash, entry) in receipt.new_entries {
+        for (hash, outcome) in receipt.outcomes {
+            if matches!(outcome, PathOutcome::Official) {
+                continue;
+            }
+            observed.insert(hash.clone());
+            let PathOutcome::Uploaded(entry) = outcome else {
+                continue;
+            };
+            let entry = *entry;
             // 先前的条目或第一份回执确定压缩归档。原始内容已跨全部回执核对。
             let chosen = snapshot.entries.entry(hash).or_insert(entry);
             incoming_nars.insert(chosen.nar_digest.clone());
@@ -103,6 +117,12 @@ pub async fn publish(
     progress
         .wait("复核包可见性", check_existing_package(&oci))
         .await?;
+    if let Some(file) = plan {
+        let body = snapshot
+            .prepare(&oci, tag, &mut ledger, Some(&observed), &progress)
+            .await?;
+        return Plan::save(file, snapshot.digest, body, bodies);
+    }
     snapshot
         .publish(&oci, tag, &mut ledger, Some(&observed), &progress)
         .await?;

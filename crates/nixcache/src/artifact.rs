@@ -69,6 +69,8 @@ pub enum Artifact {
 #[derive(Clone, Copy, Debug, ValueEnum, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Purpose {
     Receipt,
+    Plan,
+    Publication,
     Inputs,
     Gc,
     Inventory,

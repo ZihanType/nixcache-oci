@@ -134,6 +134,17 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         root: &CacheIndexRoot,
         ledger: &OciDescriptor,
     ) -> Result<(), OciError> {
+        let body = self.prepare(tag, root, ledger).await?;
+        self.commit_prepared(tag, &body).await
+    }
+
+    /// 上传不可变层并冻结即将提交的原始字节，保存计划期间不改生产标签。
+    pub async fn prepare(
+        &self,
+        tag: &str,
+        root: &CacheIndexRoot,
+        ledger: &OciDescriptor,
+    ) -> Result<String, OciError> {
         root.validate_for(
             self.client.repo(),
             self.client.authority(),
@@ -157,10 +168,14 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         manifest.layers.push(ledger.clone());
         manifest.layers.extend(shard_layers(root));
         manifest.validate_for(self.client.limits(), tag)?;
-        let body = manifest.to_json_string()?;
+        Ok(manifest.to_json_string()?)
+    }
+
+    /// 只发送已冻结的清单，避免重新序列化改变时间戳或注释顺序。
+    pub async fn commit_prepared(&self, tag: &str, body: &str) -> Result<(), OciError> {
         let expected = ContentDigest::from_bytes(body.as_bytes());
         let manifests = self.client.manifests();
-        manifests.put(tag, &body).await?;
+        manifests.put(tag, body).await?;
 
         // GC 在移除引用和确认物理删除后会连续提交。同一标签可能短暂返回前一版。
         // 沿用首次建包的可见性等待时间，只重读可变标签，绝不重放写入。

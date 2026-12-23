@@ -52,8 +52,8 @@ pub use manifest::{
 };
 pub use mock::{MockPutRequest, MockResponse, MockRouterTransport};
 pub use nixcache_core::{
-    BuildReceipt, BuildStats, CACHE_INDEX_VERSION, CacheIndexRoot, IndexEntry, NUM_SHARDS,
-    NarDigest, NarInfo, NarInfoMeta, OriginMetadata, RECEIPT_VERSION, SCHEMA_VERSION_V10,
+    BuildReceipt, CACHE_INDEX_VERSION, CacheIndexRoot, IndexEntry, NUM_SHARDS, NarDigest, NarInfo,
+    NarInfoMeta, OriginMetadata, PathOutcome, RECEIPT_VERSION, SCHEMA_VERSION_V10,
     ShardDataPayload, ShardDescriptor, StoreHash, SystemArch, build_nar_lookup_map,
     calculate_shard_id, compute_merkle_root, compute_shard_merkle_hash, diff_shard_descriptors,
     extract_nar_basename, extract_store_hash, extract_store_hash_str, partition_entries_by_shard,

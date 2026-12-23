@@ -11,7 +11,7 @@ use nixcache::{
     list::run_list,
     metrics,
     options::{CliError, DEFAULT_BASELINE_TAG, OciTargetArgs},
-    promote,
+    promote, publication,
     retention::{check_existing_package, run_retained_gc},
     server,
     summary::write_package_deletion_summary,
@@ -112,10 +112,26 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
             run_capture(&capture_opts).await?;
         }
+        Commands::Publication {
+            operation,
+            input,
+            target,
+        } => {
+            let (repo, registry, credentials) = target.oci.authenticated(&target.auth).await?;
+            let oci = create_tokio_reqwest_client(
+                &registry,
+                &repo,
+                credentials,
+                operation.writes(),
+                Default::default(),
+            )?;
+            publication::run(&oci, operation, &input, &target.output).await?;
+        }
         Commands::Promote(args) => {
             let (repo, registry, credentials) = args.oci.authenticated(&args.auth).await?;
             promote::publish(
                 &args.resolve_receipt_paths(),
+                args.plan.as_deref(),
                 &repo,
                 &registry,
                 DEFAULT_BASELINE_TAG,

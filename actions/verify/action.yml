@@ -1,5 +1,5 @@
 name: 验收已发布的缓存
-description: 在发布任务内通过独立代理和全新文件缓存验证探针或完整闭包
+description: 只读打开独立发布记录，按原快照验证探针与运行时闭包
 inputs:
   artifact-key:
     description: 附件认证加密密钥
@@ -19,12 +19,6 @@ inputs:
   public-key:
     description: 独立可信公钥
     required: true
-  full:
-    description: 验证完整运行时闭包，默认只验证探针
-    default: 'false'
-  upstream:
-    description: 完整闭包所需的回退缓存
-    default: https://cache.nixos.org
   github-token:
     description: 只读注册表凭据
     default: ${{ github.token }}
@@ -45,27 +39,25 @@ runs:
         NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
         NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
-        FULL: ${{ inputs.full }}
-        UPSTREAM: ${{ inputs.upstream }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        NIXCACHE_EXPECT_SYSTEMS: ${{ inputs.systems }}
         NIXCACHE_METADATA_CACHE_DIR: ${{ runner.temp }}/nixcache-metadata
       run: |
         set -euo pipefail
         : "${NIXCACHE_PUBLIC_KEY:?}" "${SYSTEMS:?}"
-        IFS=, read -ra systems <<< "$SYSTEMS"
-        args=(--probe-only)
-        export NIXCACHE_PROXY_UPSTREAM=''
-        if [[ "$FULL" == true ]]; then
-          args=()
-          export NIXCACHE_PROXY_UPSTREAM="$UPSTREAM"
-        fi
-        for system in "${systems[@]}"; do
-          export NIXCACHE_SYSTEM="$system"
-          dest=$(mktemp -d "$RUNNER_TEMP/nixcache-verified.XXXXXX")
-          bash "$GITHUB_ACTION_PATH/../private-run.sh" verify bash "$GITHUB_ACTION_PATH/../proxy/session.sh" run nixcache verify \
-            --receipt "$RUNNER_TEMP/opened-receipts/receipt-$system.json" \
-            --to "file://$dest?compression=zstd&compression-level=1" ${args[@]+"${args[@]}"}
-          rm -rf "$dest"
-        done
+        umask 077
+        gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name nixcache-publication --dir "$RUNNER_TEMP"
+        nixcache artifact open publication "$RUNNER_TEMP/publication.enc" "$RUNNER_TEMP/publication.json"
+        dir="$RUNNER_TEMP/verification"
+        bash "$GITHUB_ACTION_PATH/../private-run.sh" verify nixcache publication inspect \
+          --input "$RUNNER_TEMP/publication.json" --output "$dir"
+        NIXCACHE_BASELINE_TAG=$(cat "$dir/digest")
+        [[ "$NIXCACHE_BASELINE_TAG" =~ ^sha256:[a-f0-9]{64}$ ]]
+        export NIXCACHE_BASELINE_TAG
+        export NIXCACHE_EXPECT_SYSTEMS="$SYSTEMS"
+        export NIXCACHE_PROXY_UPSTREAM=https://cache.nixos.org
+        bash "$GITHUB_ACTION_PATH/../private-run.sh" verify bash "$GITHUB_ACTION_PATH/../proxy/session.sh" run \
+          bash "$GITHUB_ACTION_PATH/download.sh" "$dir"
     - name: 保存加密诊断
       if: failure()
       uses: actions/upload-artifact@v7

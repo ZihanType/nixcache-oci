@@ -72,7 +72,13 @@ impl Snapshot {
         let (index, digest) = progress
             .wait("读取全局生产索引", oci.indexes().get_image_manifest(tag))
             .await?
-            .ok_or_else(|| invalid("missing global cache index"))?;
+            .ok_or_else(|| {
+                if tag.starts_with("sha256:") {
+                    invalid("原生产快照已过期，不能改验最新标签")
+                } else {
+                    invalid("missing global cache index")
+                }
+            })?;
         let root = progress
             .wait(
                 "解码生产索引",
@@ -103,6 +109,24 @@ impl Snapshot {
         observed: Option<&HashSet<StoreHash>>,
         progress: &Progress,
     ) -> Result<(), BuilderError> {
+        let body = self.prepare(oci, tag, ledger, observed, progress).await?;
+        progress
+            .wait(
+                "提交全局索引和账本",
+                oci.indexes().commit_prepared(tag, &body),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn prepare<T: OciTransport + Clone>(
+        &mut self,
+        oci: &OciClient<T>,
+        tag: &str,
+        ledger: &mut UploadLedger,
+        observed: Option<&HashSet<StoreHash>>,
+        progress: &Progress,
+    ) -> Result<String, BuilderError> {
         let mut desired = partition_entries_by_shard(self.entries.clone());
         let mut changes = Vec::new();
         for shard in &self.root.shards {
@@ -153,12 +177,11 @@ impl Snapshot {
         let digest = progress
             .wait("写入上传时间账本", oci.retention().write_ledger(ledger))
             .await?;
-        progress
+        Ok(progress
             .wait(
-                "提交全局索引和账本",
-                oci.indexes().commit(tag, &self.root, &digest),
+                "冻结生产清单",
+                oci.indexes().prepare(tag, &self.root, &digest),
             )
-            .await?;
-        Ok(())
+            .await?)
     }
 }

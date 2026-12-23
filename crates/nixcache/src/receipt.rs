@@ -7,7 +7,8 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{
-    BuildReceipt, IndexEntry, NIX_BASE32_ALPHABET, StoreHash, SystemArch, validate_store_path,
+    BuildReceipt, IndexEntry, NIX_BASE32_ALPHABET, PathOutcome, StoreHash, SystemArch,
+    validate_store_path,
 };
 use nixcache_ghcr::{OciClient, OciTransport};
 use ring::signature::{ED25519, UnparsedPublicKey};
@@ -208,21 +209,8 @@ impl Submission {
         let r = &self.receipt;
         let c = &self.capture;
         r.validate_structure()?;
-        let observed = r
-            .observed_paths
-            .as_deref()
-            .ok_or_else(|| invalid("missing observed paths"))?;
-        let seen = observed.iter().collect::<HashSet<_>>();
-        if r.upload_complete != Some(true)
-            || r.stats.uploaded_blobs != r.new_entries.len()
-            || r.stats.built_paths != r.new_entries.len()
-            || r.stats.discovered_outputs != c.paths.len()
-            || seen.len() != observed.len()
-            || r.new_entries.keys().any(|h| !seen.contains(h))
-        {
-            return Err(invalid(
-                "incomplete upload or inconsistent receipt statistics",
-            ));
+        if r.outcomes.len() != c.paths.len() {
+            return Err(invalid("capture outcome count mismatch"));
         }
         if r.public_key.as_deref() != Some(key)
             || Env::get("NIXCACHE_INPUT_ID").is_some_and(|s| Some(&s) != c.input.as_ref())
@@ -232,39 +220,34 @@ impl Submission {
             ));
         }
         let mut candidates = HashSet::new();
-        let mut substituted = 0;
         for item in &c.paths {
             let hash =
                 validate_store_path(&item.path).map_err(|_| invalid("invalid captured path"))?;
             let message = content(item)?;
-            if !seen.contains(&hash) {
-                if official_signature(&message, &item.signatures).is_some() {
-                    substituted += 1
-                } else {
-                    return Err(invalid("private path missing from observed paths"));
+            match r.outcomes.get(&hash) {
+                Some(PathOutcome::Official) => {
+                    official_signature(&message, &item.signatures)
+                        .ok_or_else(|| invalid("missing official evidence"))?;
                 }
-            }
-            if let Some(entry) = r.new_entries.get(&hash) {
-                if entry.system != Some(r.system) {
-                    return Err(invalid("unexpected source platform"));
+                Some(PathOutcome::Uploaded(entry)) => {
+                    if entry.system != Some(r.system) {
+                        return Err(invalid("unexpected source platform"));
+                    }
+                    check_entry(entry, &message, key, r.system)?;
                 }
-                check_entry(entry, &message, key, r.system)?;
+                Some(PathOutcome::Reused) => (),
+                None => return Err(invalid("missing capture outcome")),
             }
             if !candidates.insert(hash) {
                 return Err(invalid("duplicate captured hash"));
             }
         }
-        if substituted != r.stats.substituted_paths
-            || observed.iter().any(|h| !candidates.contains(h))
-        {
-            return Err(invalid("observations disagree with capture"));
-        }
         c.validate_probe()?;
         if let Some(probe) = &c.probe
-            && !r
-                .new_entries
-                .values()
-                .any(|e| &e.narinfo_meta.store_path == probe)
+            && !matches!(
+                r.outcomes.get(&validate_store_path(probe)?),
+                Some(PathOutcome::Uploaded(_))
+            )
         {
             return Err(invalid("probe must be newly uploaded"));
         }
@@ -355,6 +338,7 @@ pub(crate) async fn read_all<T: OciTransport + Clone>(
     paths: &[PathBuf],
     oci: &OciClient<T>,
     snapshot: &Snapshot,
+    bodies: &mut Vec<String>,
 ) -> Result<Vec<BuildReceipt>, BuilderError> {
     let mut receipts = Vec::new();
     let mut systems = Vec::new();
@@ -370,14 +354,12 @@ pub(crate) async fn read_all<T: OciTransport + Clone>(
     }
     let key = trust(Env::get("NIXCACHE_SIGNING_KEY_FILE").as_deref()).await?;
     for path in collect_receipt_files(paths).await? {
-        let submission: Submission = from_slice(&fs::read(path).await?).map_err(|err| {
+        let raw = fs::read_to_string(path).await?;
+        let submission: Submission = from_slice(raw.as_bytes()).map_err(|err| {
             invalid(&format!(
                 "incomplete or obsolete receipt; rerun all jobs: {err}"
             ))
         })?;
-        if submission.receipt.upload_complete != Some(true) {
-            return Err(invalid("incomplete upload"));
-        }
         submission.validate(&key)?;
         let Submission {
             receipt: r,
@@ -411,7 +393,6 @@ pub(crate) async fn read_all<T: OciTransport + Clone>(
                 "missing build evidence or unrelated run; rerun all jobs",
             ));
         }
-        let observed = r.observed_paths.iter().flatten().collect::<HashSet<_>>();
         for item in &c.paths {
             let hash =
                 validate_store_path(&item.path).map_err(|_| invalid("invalid captured path"))?;
@@ -421,17 +402,20 @@ pub(crate) async fn read_all<T: OciTransport + Clone>(
             if let Some(entry) = old {
                 check_entry(entry, &message, &key, r.system)?;
             }
-            if observed.contains(&hash) {
-                let entry = r
-                    .new_entries
-                    .get(&hash)
-                    .or(old)
-                    .ok_or_else(|| invalid("reused entry missing; rerun all jobs"))?;
+            if let Some(outcome) = r.outcomes.get(&hash) {
+                let entry = match outcome {
+                    PathOutcome::Official => continue,
+                    PathOutcome::Reused => {
+                        old.ok_or_else(|| invalid("reused entry missing; rerun all jobs"))?
+                    }
+                    PathOutcome::Uploaded(entry) => entry,
+                };
                 if current != c.attempt {
                     blobs.insert(entry.nar_digest.clone(), entry.narinfo_meta.file_size);
                 }
             }
         }
+        bodies.push(raw);
         receipts.push(r);
     }
     if receipts.is_empty() {
@@ -461,7 +445,7 @@ pub(crate) async fn read_all<T: OciTransport + Clone>(
 
 #[cfg(test)]
 mod tests {
-    use nixcache_core::{BuildStats, NarInfo};
+    use nixcache_core::NarInfo;
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
     use super::*;
@@ -503,25 +487,19 @@ mod tests {
     fn recheck_official_evidence_offline() {
         // 来自触发本次排查的 Linux 构建，保留 cache.nixos.org 的真实签名供离线复验。
         let info = NarInfo::parse(include_str!("nix/bun.narinfo")).unwrap();
-        let mut receipt = BuildReceipt::new(
+        let receipt = BuildReceipt::new(
             SystemArch::from("x86_64-linux"),
             "owner/repo".into(),
             "2026-12-15T20:09:00Z".into(),
             None,
-            HashMap::new(),
+            HashMap::from([(
+                validate_store_path(&info.store_path).unwrap(),
+                PathOutcome::Official,
+            )]),
             vec![],
-            BuildStats {
-                discovered_outputs: 1,
-                substituted_paths: 1,
-                built_paths: 0,
-                uploaded_blobs: 0,
-                total_bytes_uploaded: 0,
-            },
             None,
         )
         .unwrap();
-        receipt.observed_paths = Some(vec![]);
-        receipt.upload_complete = Some(true);
         let mut submission = Submission {
             receipt,
             capture: Capture {

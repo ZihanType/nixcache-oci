@@ -24,8 +24,8 @@ pub use sharding::{
     shard_id_to_prefix_bytes,
 };
 pub use types::{
-    BuildReceipt, BuildStats, CACHE_INDEX_VERSION, CacheIndexRoot, IndexEntry,
-    IndexValidationLimits, NUM_SHARDS, NarDigest, NarInfoMeta, OriginMetadata, RECEIPT_VERSION,
+    BuildReceipt, CACHE_INDEX_VERSION, CacheIndexRoot, IndexEntry, IndexValidationLimits,
+    NUM_SHARDS, NarDigest, NarInfoMeta, OriginMetadata, PathOutcome, RECEIPT_VERSION,
     SCHEMA_VERSION_V10, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch,
     validate_store_path,
 };
@@ -37,9 +37,9 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::{
-        BuildReceipt, BuildStats, CACHE_INDEX_VERSION, CacheIndexRoot, CacheQueryResult,
-        CacheSelector, CascadeMode, CoreError, FilterPredicates, IndexEntry, NIX_BASE32_ALPHABET,
-        NUM_SHARDS, NarDigest, NarInfo, NarInfoMeta, NarInfoParseError, OriginMetadata,
+        BuildReceipt, CACHE_INDEX_VERSION, CacheIndexRoot, CacheQueryResult, CacheSelector,
+        CascadeMode, CoreError, FilterPredicates, IndexEntry, NIX_BASE32_ALPHABET, NUM_SHARDS,
+        NarDigest, NarInfo, NarInfoMeta, NarInfoParseError, OriginMetadata, PathOutcome,
         RECEIPT_VERSION, SCHEMA_VERSION_V10, SelectionScope, ShardDataPayload, ShardDescriptor,
         SizeFilter, StoreHash, SystemArch, TimeFilter, TypeError, build_nar_lookup_map,
         calculate_shard_id, calculate_shard_id_from_str, compute_merkle_root,
@@ -447,13 +447,6 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
             Some("pubkey".to_string()),
             HashMap::new(),
             vec![h1],
-            BuildStats {
-                discovered_outputs: 1,
-                built_paths: 1,
-                substituted_paths: 0,
-                uploaded_blobs: 1,
-                total_bytes_uploaded: 500,
-            },
             Some(OriginMetadata {
                 run_id: Some(12345),
                 job_id: Some("job1".to_string()),
@@ -662,9 +655,8 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
             "owner/repo".to_string(),
             "2026-09-11T00:00:00Z".to_string(),
             None,
-            HashMap::from([(hash_12.clone(), IndexEntry::default())]),
+            HashMap::from([(hash_12.clone(), PathOutcome::Uploaded(Box::default()))]),
             Vec::new(),
-            BuildStats::default(),
             Some(origin),
         );
         assert!(matches!(
@@ -679,7 +671,6 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
             None,
             HashMap::new(),
             Vec::new(),
-            BuildStats::default(),
             None,
         )
         .expect("empty receipt should be constructible");
