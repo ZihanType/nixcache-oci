@@ -73,7 +73,12 @@ impl Snapshot {
             .wait("读取全局生产索引", oci.indexes().get_image_manifest(tag))
             .await?
             .ok_or_else(|| invalid("missing global cache index"))?;
-        let root = oci.indexes().decode_root_manifest(&index, tag).await?;
+        let root = progress
+            .wait(
+                "解码生产索引",
+                oci.indexes().decode_root_manifest(&index, tag),
+            )
+            .await?;
         let entries = load_entries(oci, &root, progress).await?;
         Ok(Self {
             digest,

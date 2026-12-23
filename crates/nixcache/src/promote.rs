@@ -25,9 +25,11 @@ pub async fn publish(
     credentials: impl Into<RegistryCredentials>,
 ) -> Result<(), BuilderError> {
     let oci = create_tokio_reqwest_client(registry, repo, credentials, true, Default::default())?;
-    check_existing_package(&oci).await?;
     let started = Instant::now();
     let progress = Progress::stdout().with_transport(oci.transport().clone());
+    progress
+        .wait("核对包可见性", check_existing_package(&oci))
+        .await?;
     let mut snapshot = Snapshot::load(&oci, tag, &progress).await?;
     let mut ledger = progress
         .wait(
@@ -40,7 +42,9 @@ pub async fn publish(
         .ok_or_else(|| invalid("missing committed ledger"))?;
     let mut observed = HashSet::new();
     let mut incoming_nars = HashSet::new();
-    let receipts = read_all(paths, &oci, &snapshot).await?;
+    let receipts = progress
+        .wait("校验平台回执", read_all(paths, &oci, &snapshot))
+        .await?;
     let platforms = receipts.len();
     for receipt in receipts {
         observed.extend(receipt.observed_paths.into_iter().flatten());
@@ -96,7 +100,9 @@ pub async fn publish(
         )
         .await?;
     ledger.nars.extend(anchors);
-    check_existing_package(&oci).await?;
+    progress
+        .wait("复核包可见性", check_existing_package(&oci))
+        .await?;
     snapshot
         .publish(&oci, tag, &mut ledger, Some(&observed), &progress)
         .await?;

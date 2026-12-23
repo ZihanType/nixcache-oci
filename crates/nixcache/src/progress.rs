@@ -1,5 +1,7 @@
 //! 发布进度直接写到 stdout，不受 tracing 过滤影响；其他命令默认关闭，保留机器输出。
 use std::{
+    env,
+    fs::OpenOptions,
     future::Future,
     io::{Write, stdout},
     sync::Mutex,
@@ -8,6 +10,7 @@ use std::{
 
 use futures_util::{Stream, StreamExt, TryStreamExt};
 use nixcache_ghcr::{MetadataCacheStats, OciTransport};
+use serde_json::json;
 use tokio::time::{MissedTickBehavior, interval};
 
 // 每百项报告一次，并每 15 秒报告当前数量，兼顾日志体积和慢请求时的可见性。
@@ -63,6 +66,23 @@ impl Progress {
             && let Some((before, after)) = stage.baseline.zip(self.stats())
         {
             let delta = after.since(before);
+            // 公开进度与加密诊断分流，不解析可能含私有信息的子进程输出。
+            if let Some(path) = env::var_os("NIXCACHE_PROGRESS_FILE")
+                && let Ok(mut out) = OpenOptions::new().append(true).open(path)
+            {
+                let event = json!({
+                    "prefix": self.prefix, "stage": stage.label, "status": status,
+                    "finished": stage.completed, "total": stage.total,
+                    "ms": stage.started.elapsed().as_millis(),
+                    "hits": delta.hits, "misses": delta.misses, "invalid":delta.invalid,
+                    "stored":delta.stored, "writeErrors":delta.write_errors,
+                    "get":delta.get_requests, "head":delta.head_requests,
+                    "writes":delta.write_requests, "deletes":delta.delete_requests,
+                    "retries":delta.retries, "retryMs":delta.retry_wait_millis,
+                    "waitMs":delta.requested_wait_millis.saturating_sub(delta.retry_wait_millis)
+                });
+                let _ = writeln!(out, "{event}");
+            }
             line.push_str(&format!(
                 " | 缓存命中 {}，未命中 {}（无效 {}），写入 {}，写入失败 {} | 调用 GET {} / HEAD {} / 写入 {} / DELETE {} | 重试 {} 次，退避 {:.3} 秒，其他显式等待 {:.3} 秒",
                 delta.hits, delta.misses, delta.invalid, delta.stored, delta.write_errors,
