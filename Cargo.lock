@@ -1577,7 +1577,7 @@ dependencies = [
 
 [[package]]
 name = "nixcache"
-version = "6.0.1"
+version = "6.0.2"
 dependencies = [
  "age",
  "arc-swap",
@@ -1656,7 +1656,7 @@ dependencies = [
 
 [[package]]
 name = "nixcache-worker"
-version = "6.0.1"
+version = "6.0.2"
 dependencies = [
  "arc-swap",
  "bytes",
