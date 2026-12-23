@@ -15,7 +15,7 @@ use time::UtcDateTime;
 
 use super::{OciClient, endpoint::compute_sha256_digest};
 use crate::{
-    ZstdCodec,
+    GitHubPackageVersion, ZstdCodec,
     codec::decode_metadata,
     error::OciError,
     integrity::verify_size,
@@ -321,8 +321,8 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         live: &HashSet<NarDigest>,
         known: &mut BTreeMap<NarDigest, NarArtifact>,
         cutoff: UtcDateTime,
+        versions: &[GitHubPackageVersion],
     ) -> Result<(), OciError> {
-        let mut github_versions = None;
         for tag in self.client.manifests().list_tags().await?.tags {
             let Some(hex) = tag.strip_prefix("nixcache-nar-") else {
                 continue;
@@ -337,14 +337,8 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
                 validate_kind(&manifest, NAR_KIND, &tag)?;
                 // 未提交的上传可能仍在进行。孤立产物也必须超过保留期，不能立即删除。
                 let created = {
-                    if github_versions.is_none() {
-                        github_versions =
-                            Some(self.client.github()?.list_package_versions().await?);
-                    }
-                    let Some(value) = github_versions
-                        .as_ref()
-                        .into_iter()
-                        .flatten()
+                    let Some(value) = versions
+                        .iter()
                         .find(|version| version.name == manifest_digest)
                         .and_then(|version| version.created_at.as_deref())
                     else {

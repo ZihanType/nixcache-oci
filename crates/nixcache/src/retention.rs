@@ -109,11 +109,15 @@ async fn retained_gc(
             Ok::<_, BuilderError>((entries, expired, live))
         })
         .await?;
+    // 两种候选共享同一次枚举。实际删除前和删除后仍重新读取版本，防止误删。
+    let versions = progress
+        .wait("枚举缓存包版本", oci.github()?.list_package_versions())
+        .await?;
     progress
         .wait(
             "扫描未登记的孤立 NAR",
             oci.retention()
-                .discover_orphan_nars(&live, &mut ledger.nars, cutoff),
+                .discover_orphan_nars(&live, &mut ledger.nars, cutoff, &versions),
         )
         .await?;
     ledger
@@ -150,8 +154,12 @@ async fn retained_gc(
     let history = progress
         .wait(
             "确认过期历史快照",
-            oci.indexes()
-                .plan_history(&snapshot.digest, history_cutoff, args.max_deletions),
+            oci.indexes().plan_history(
+                &snapshot.digest,
+                &versions,
+                history_cutoff,
+                args.max_deletions,
+            ),
         )
         .await?;
     let nar_limit = nar_budget(args.max_deletions, history.len());

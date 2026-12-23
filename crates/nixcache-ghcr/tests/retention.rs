@@ -223,12 +223,18 @@ async fn large_orphan_nar_can_be_discovered_and_reclaimed_without_downloading_it
         &transport,
         json!([{"id":1,"name":artifact.manifest_digest,"created_at":"2020-01-01T00:00:00Z"}]),
     );
+    let plan_versions = oci.github().unwrap().list_package_versions().await.unwrap();
+    oci.indexes()
+        .plan_history("current", &plan_versions, UtcDateTime::now(), 1)
+        .await
+        .unwrap();
     let mut known = BTreeMap::new();
     oci.retention()
         .discover_orphan_nars(
             &HashSet::new(),
             &mut known,
             UtcDateTime::now() + SignedDuration::days(1),
+            &plan_versions,
         )
         .await
         .unwrap();

@@ -59,16 +59,13 @@ impl<T: OciTransport + Clone> IndexClient<'_, T> {
     pub async fn plan_history(
         &self,
         current: &str,
+        candidates: &[GitHubPackageVersion],
         cutoff: UtcDateTime,
         limit: usize,
     ) -> Result<HistoryPlan, OciError> {
-        let mut rows = self
-            .client
-            .github()?
-            .list_package_versions()
-            .await?
-            .into_iter()
-            .filter_map(|v| eligible(&v, current, cutoff).map(|age| (age, v.id, v.name)))
+        let mut rows = candidates
+            .iter()
+            .filter_map(|v| eligible(v, current, cutoff).map(|age| (age, v.id, v.name.clone())))
             .collect::<Vec<_>>();
         rows.sort_unstable();
         let mut versions = Vec::new();
