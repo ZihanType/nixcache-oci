@@ -1,4 +1,5 @@
 //! 本地历史查询。只有聚合后的数值能进入终端、JSON 和离线页面。
+mod gateway;
 mod input;
 mod simulate;
 
@@ -19,10 +20,15 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Kind {
+    /// 用 gh 查询上传量和存储盘点
     Uploads,
+    /// 用 gh 查询缓存覆盖率与实际复用率
     Reuse,
+    /// 用已登录的 cf 查询网关请求统计
     Worker,
+    /// 用 gh 读取观测记录并模拟保留策略
     Retention,
+    /// 汇总 gh 和 cf 的可用统计
     Overview,
 }
 
@@ -228,71 +234,6 @@ fn summarize(
     json!({"reuse":reuse,"retention":retention,"uploads":uploads,"inventory":inventory})
 }
 
-#[derive(Default)]
-struct Gateway {
-    requests: f64,
-    millis: f64,
-    private: f64,
-    official: f64,
-    errors: f64,
-    redirects: f64,
-    misses: f64,
-    metadata: f64,
-    archives: f64,
-    head: f64,
-}
-
-fn worker_rows(rows: Vec<Value>) -> Vec<Value> {
-    let mut days = BTreeMap::<String, Gateway>::new();
-    for row in rows {
-        let Some(day) = row["day"].as_str() else {
-            continue;
-        };
-        let number = |key: &str| {
-            row[key]
-                .as_f64()
-                .or_else(|| row[key].as_str()?.parse::<f64>().ok())
-                .filter(|n| n.is_finite() && *n >= 0.)
-        };
-        let (Some(requests), Some(ms)) = (number("requests"), number("millis")) else {
-            continue;
-        };
-        let stats = days.entry(day.to_owned()).or_default();
-        stats.requests += requests;
-        stats.millis += ms;
-        match row["source"].as_str() {
-            Some("private") => stats.private += requests,
-            Some("official") => stats.official += requests,
-            _ => (),
-        }
-        match row["outcome"].as_str() {
-            Some("error") => stats.errors += requests,
-            Some("redirect") => stats.redirects += requests,
-            Some("miss") => stats.misses += requests,
-            _ => (),
-        }
-        match row["category"].as_str() {
-            Some("metadata") => stats.metadata += requests,
-            Some("archive") => stats.archives += requests,
-            _ => (),
-        }
-        if row["method"] == "HEAD" {
-            stats.head += requests;
-        }
-    }
-    days.into_iter()
-        .filter(|(_, s)| s.requests > 0.)
-        .map(|(day, s)| {
-            json!({
-                "day":day,"requests":s.requests,"meanMs":s.millis/s.requests,
-                "private":s.private,"official":s.official,"errorRate":s.errors*100./s.requests,
-                "redirect":s.redirects,"miss":s.misses,"metadata":s.metadata,
-                "archives":s.archives,"head":s.head
-            })
-        })
-        .collect()
-}
-
 fn percent(value: &Value) -> String {
     value
         .as_f64()
@@ -319,16 +260,23 @@ pub async fn run(args: ReportArgs) -> Result<()> {
     if matches!(args.kind, Kind::Overview | Kind::Reuse | Kind::Retention) {
         expected.push(("reuse", "复用统计"));
     }
+    let mut failure = None;
     if matches!(args.kind, Kind::Overview | Kind::Worker) {
-        let rows = match input::worker(since).await {
-            Ok(rows) => worker_rows(rows),
-            Err(_) => {
-                issues.insert("网关统计不可用，请检查 Cloudflare 账户、只读令牌与数据集".into());
-                vec![]
+        match gateway::query(since).await {
+            Ok(rows) => {
+                if !rows.is_empty() {
+                    expected.push(("worker", "网关统计"));
+                }
+                report["worker"] = Value::Array(rows);
             }
-        };
-        report["worker"] = json!(rows);
-        expected.push(("worker", "网关统计"));
+            Err(message) => {
+                report["worker"] = Value::Null;
+                issues.insert(message.to_owned());
+                if args.kind == Kind::Worker {
+                    failure = Some(message);
+                }
+            }
+        }
     }
     for (key, label) in expected {
         let dates = report[key]
@@ -348,7 +296,7 @@ pub async fn run(args: ReportArgs) -> Result<()> {
     report["start"] = json!(local_day(since));
     report["end"] = json!(local_day(now));
     report["issues"] = json!(issues);
-    if let Some(path) = args.html {
+    if let Some(path) = args.html.filter(|_| failure.is_none()) {
         let safe = to_string(&report)?.replace('<', "\\u003c");
         fs::write(
             path,
@@ -357,7 +305,7 @@ pub async fn run(args: ReportArgs) -> Result<()> {
     }
     if args.json {
         println!("{}", to_string_pretty(&report)?);
-    } else {
+    } else if failure.is_none() {
         println!(
             "缓存统计  {} 至 {}（北京时间）",
             local_day(since),
@@ -389,9 +337,15 @@ pub async fn run(args: ReportArgs) -> Result<()> {
                 println!("{label}  {item}");
             }
         }
+        if report["worker"].as_array().is_some_and(Vec::is_empty) {
+            println!("所选时段没有网关请求记录");
+        }
         for issue in issues {
             eprintln!("警告  {issue}");
         }
+    }
+    if let Some(message) = failure {
+        return Err(message.into());
     }
     Ok(())
 }
@@ -432,18 +386,5 @@ mod tests {
             local_day(timestamp::parse("2026-11-30T16:01:00Z").unwrap()),
             "2026-12-01"
         );
-    }
-    #[test]
-    fn worker_recomputes_latency_and_never_counts_redirects_as_downloads() {
-        let rows = worker_rows(vec![
-            json!({"day":"2026-12-23","requests":"3","millis":6,"category":"archive","source":"private","outcome":"redirect"}),
-            json!({"day":"2026-12-23","requests":1,"millis":10,"category":"metadata","method":"HEAD","outcome":"error"}),
-        ]);
-        assert_eq!(rows[0]["meanMs"], 4.0);
-        assert_eq!(rows[0]["errorRate"], 25.0);
-        assert_eq!(rows[0]["redirect"], 3.0);
-        assert_eq!(rows[0]["archives"], 3.0);
-        assert_eq!(rows[0]["head"], 1.0);
-        assert_eq!(rows[0]["metadata"], 1.0);
     }
 }

@@ -1,9 +1,8 @@
 //! 只下载报告，忽略构建回执、诊断和发布凭据。重跑的上传报告已跨尝试累计。
-use std::{collections::BTreeMap, fs, time::Duration};
+use std::{collections::BTreeMap, fs};
 
 use futures_util::{StreamExt, stream};
 use nixcache_core::timestamp;
-use reqwest::{Client, redirect::Policy};
 use serde::Deserialize;
 use serde_json::{Value, from_slice};
 use tempfile::tempdir;
@@ -11,10 +10,7 @@ use time::UtcDateTime;
 use tokio::process::Command;
 
 use super::{Kind, ReportArgs, Result};
-use crate::{
-    artifact::{Purpose, ReportKey},
-    env::Env,
-};
+use crate::artifact::{Purpose, ReportKey};
 
 #[derive(Deserialize)]
 struct Run {
@@ -160,37 +156,6 @@ pub(super) async fn actions(
         ));
     }
     Ok(jobs.into_iter().flatten().collect())
-}
-
-pub(super) async fn worker(since: UtcDateTime) -> Result<Vec<Value>> {
-    let account = Env::get("CLOUDFLARE_ACCOUNT_ID")
-        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or("缺少账户")?;
-    let token = Env::get("CLOUDFLARE_API_TOKEN").ok_or("缺少只读令牌")?;
-    // Workers Analytics Engine 按采样间隔加权，保留耗时总数以便重算平均值。
-    let sql = format!(
-        "SELECT formatDateTime(timestamp, '%Y-%m-%d', 'Asia/Shanghai') AS day,
-        blob1 AS category, blob2 AS method, blob3 AS source, blob4 AS outcome,
-        SUM(_sample_interval) AS requests, SUM(double1 * _sample_interval) AS millis
-        FROM nixcache_gateway WHERE timestamp >= toDateTime({})
-        GROUP BY day, category, method, source, outcome ORDER BY day LIMIT 10000 FORMAT JSON",
-        since.unix_timestamp()
-    );
-    let response = Client::builder()
-        .redirect(Policy::none())
-        .timeout(Duration::from_secs(30))
-        .build()?
-        .post(format!(
-            "https://api.cloudflare.com/client/v4/accounts/{account}/analytics_engine/sql"
-        ))
-        .bearer_auth(token)
-        .body(sql)
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<Value>()
-        .await?;
-    Ok(response["data"].as_array().ok_or("缺少网关数据")?.clone())
 }
 
 #[cfg(test)]

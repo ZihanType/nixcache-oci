@@ -110,7 +110,15 @@ nixcache report retention --days 30
 nixcache report worker --days 30
 ```
 
-使用已登录的 `gh` 读取工作流附件。查询仓库也可用 `NIXCACHE_REPORT_REPO` 指定。加密报告在本机使用附件密钥解密，也可通过 `--backup artifact-key.age` 交互输入备份密码。网关查询从环境读取 `CLOUDFLARE_ACCOUNT_ID` 和有 Account Analytics Read 权限的 `CLOUDFLARE_API_TOKEN`，调用 [Analytics Engine SQL API](https://developers.cloudflare.com/analytics/analytics-engine/sql-api/)，按采样间隔加权。
+使用已登录的 `gh` 读取工作流附件。查询仓库也可用 `NIXCACHE_REPORT_REPO` 指定。加密报告在本机使用附件密钥解密，也可通过 `--backup artifact-key.age` 交互输入备份密码。
+
+`worker` 和 `overview` 通过 [Cloudflare CLI](https://developers.cloudflare.com/cf/get-started/#credential-order) 的 `cf analytics-engine sql query` 查询 `nixcache_gateway`，按采样间隔加权。单独查询 `worker` 无需登录 GitHub。已有 `cf` 登录时可直接运行，首次使用先执行 `cf auth login`。查询身份需有 Account Analytics Read 权限。
+
+- 多个账户无法自动选择时，用 `env CLOUDFLARE_ACCOUNT_ID=账户ID nixcache report worker` 指定账户。
+- 可用 `CLOUDFLARE_AUTH_PROFILE` 选择登录配置。显式导出的 `CLOUDFLARE_API_TOKEN` 优先。用 `cf auth whoami` 核对当前身份。
+- 查询在独立临时目录非交互运行，忽略当前项目的 `.env` 和 Cloudflare 配置，30 秒超时。报告不读取登录文件，也不转发 `cf` 的原始报错。
+
+成功时 `--json` 的 `worker` 为按日汇总的数组，空数组表示该时段没有观测记录。查询失败时仍输出完整 JSON，`worker` 为 `null`，`issues` 给出处理提示。`report worker` 此时以非零状态退出，不创建或覆盖 HTML。`report overview` 继续输出可用统计并标明缺失。其他子命令不调用 `cf`，省略 `worker` 字段。详见 [ADR-0022](adr/0022-query-gateway-statistics-through-cf.md)。
 
 CI 在构建前记录本机已有路径，采集 Nix 复制事件，设置 `NIXCACHE_OBSERVE=true` 并把 `reuse-evidence.json` 交给捕获步骤。按北京时间、平台和用途分别统计路径数及未压缩 NAR 大小。独立探针与验收下载不参与复用率，本地已有路径不进实际复用分母，来源未知单列。报告仅包含汇总，缺失数据不会填零。模拟从空缓存回放，至少需要 14 个有完整记录的自然日，四种策略都不改变生产 GC。详见 [ADR-0021](adr/0021-query-observations-locally.md)。
 

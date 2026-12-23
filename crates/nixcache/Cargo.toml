@@ -21,7 +21,7 @@ futures-util = { workspace = true, features = ["alloc"] }
 mimalloc = { workspace = true }
 nixcache-core = { workspace = true }
 num_cpus = { workspace = true }
-reqwest = { workspace = true, features = ["json", "rustls", "stream"] }
+reqwest = { workspace = true, features = ["rustls", "stream"] }
 ring = { workspace = true }
 scc = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }

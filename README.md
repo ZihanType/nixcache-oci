@@ -54,7 +54,14 @@ and nixcache promote --receipt receipt.json
 
 ## 历史查询
 
-登录 GitHub CLI 后运行 `nixcache report overview --days 14 --html cache.html`。也可以单独查询 `uploads`、`reuse`、`worker` 和 `retention`，加 `--json` 输出汇总数据。配置与数据范围见[历史报告](docs/operations.md#历史报告)。
+查询网关统计可直接复用 [Cloudflare CLI](https://developers.cloudflare.com/cf/get-started/) 的登录。首次使用时先运行 `cf auth login`，已有登录时直接查询。
+
+```fish
+nixcache report worker --days 7
+nixcache report overview --days 14 --html cache.html
+```
+
+总览还通过已登录的 GitHub CLI 读取工作流附件。单独查询 `uploads`、`reuse` 和 `retention` 只需 GitHub 侧的访问权限和相应的附件密钥。加 `--json` 可输出汇总数据。配置、数据范围和失败处理见[历史报告](docs/operations.md#历史报告)。
 
 ## 本地验证
 
