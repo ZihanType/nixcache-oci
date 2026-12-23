@@ -8,7 +8,7 @@ use std::{
 use arc_swap::ArcSwap;
 use nixcache_core::{
     CacheIndexRoot, IndexEntry, NarDigest, ShardDataPayload, ShardDescriptor, StoreHash,
-    build_nar_lookup_map, calculate_shard_id, diff_shard_descriptors, extract_nar_basename,
+    build_nar_lookup_map, diff_shard_descriptors, lookup::NarRequest,
 };
 use nixcache_ghcr::{
     CacheLayerMediaType, ContentDigest, DEFAULT_ZSTD_COMPRESSION_LEVEL, GHCR_HOST, IndexCodec,
@@ -210,7 +210,7 @@ impl CacheIndex {
         let baseline = self.get_baseline_data().await?;
         let descriptor = baseline
             .root
-            .find_shard_by_id(calculate_shard_id(&hash))
+            .find_shard(&hash)
             .ok_or(ProxyIndexError::Unavailable)?;
         if !descriptor.is_empty() {
             let payload = self
@@ -231,25 +231,21 @@ impl CacheIndex {
         &self,
         nar_basename: &str,
     ) -> Result<Option<NarDigest>, ProxyIndexError> {
-        let normalized = extract_nar_basename(nar_basename);
-        if let Some(hash) = normalized.get(..32).and_then(|s| StoreHash::parse(s).ok()) {
+        let request = NarRequest::new(nar_basename);
+        if let Some(hash) = request.hash() {
             return Ok(self
                 .lookup(hash.as_str())
                 .await?
-                .filter(|entry| entry.narinfo_meta.nar_basename == normalized)
-                .map(|entry| entry.nar_digest));
+                .and_then(|entry| request.resolve(entry)));
         }
         let baseline = self.get_baseline_data().await?;
         let mut found_digest = None;
         self.shard_cache.iter_sync(|id, entry| {
             if entry.expires_at > Instant::now()
-                && baseline
-                    .root
-                    .find_shard_by_id(*id)
-                    .is_some_and(|d| d.blob_digest == entry.blob_digest)
-                && let Some(digest) = entry.nar_lookup.get(normalized)
+                && let Some(digest) =
+                    request.cached(&baseline.root, *id, &entry.blob_digest, &entry.nar_lookup)
             {
-                found_digest = Some(digest.clone());
+                found_digest = Some(digest);
                 return false;
             }
             true

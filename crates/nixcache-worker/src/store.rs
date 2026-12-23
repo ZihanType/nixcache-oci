@@ -3,7 +3,7 @@ use std::sync::Arc;
 use futures_util::future::join_all;
 use nixcache_core::{
     IndexEntry, NarDigest, ShardDescriptor, StoreHash, build_nar_lookup_map, calculate_shard_id,
-    diff_shard_descriptors, extract_nar_basename,
+    diff_shard_descriptors, lookup::NarRequest,
 };
 use nixcache_ghcr::{ContentDigest, GHCR_HOST, OciClient};
 use serde::{Deserialize, Serialize};
@@ -160,13 +160,12 @@ impl CacheStore {
         &self,
         nar_basename: &str,
     ) -> Result<Option<NarDigest>, WorkerStoreError> {
-        let normalized = extract_nar_basename(nar_basename);
-        if let Some(hash) = normalized.get(..32).and_then(|s| StoreHash::parse(s).ok()) {
+        let request = NarRequest::new(nar_basename);
+        if let Some(hash) = request.hash() {
             return Ok(self
-                .lookup_entry(&hash)
+                .lookup_entry(hash)
                 .await?
-                .filter(|(entry, _, _)| entry.nar_basename() == normalized)
-                .map(|(entry, _, _)| entry.nar_digest));
+                .and_then(|(entry, _, _)| request.resolve(entry)));
         }
 
         // 非标准归档名只能在当前索引中仍然有效的分片里反查。
@@ -175,11 +174,14 @@ impl CacheStore {
         let mut found_digest = None;
         self.state.mem_shard_cache.iter_sync(|shard_id, entry| {
             if now < entry.expires_at
-                && let Some(shard) = baseline.root.find_shard_by_id(*shard_id)
-                && shard.blob_digest == entry.blob_digest
-                && let Some(digest) = entry.nar_lookup.get(normalized)
+                && let Some(digest) = request.cached(
+                    &baseline.root,
+                    *shard_id,
+                    &entry.blob_digest,
+                    &entry.nar_lookup,
+                )
             {
-                found_digest = Some(digest.clone());
+                found_digest = Some(digest);
                 return false;
             }
             true
