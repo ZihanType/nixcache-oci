@@ -98,7 +98,7 @@ runs:
       with:
         name: ${{ inputs.kind == 'inventory' && 'ghcr-storage-report' || 'nixcache-upload-report' }}-attempt-${{ github.run_attempt }}
         path: ${{ runner.temp }}/${{ inputs.kind == 'inventory' && 'ghcr-storage-report.enc' || 'upload-report.json' }}
-        retention-days: 7
+        retention-days: 30
         if-no-files-found: warn
     - if: failure() && inputs.kind == 'inventory'
       uses: actions/upload-artifact@v7

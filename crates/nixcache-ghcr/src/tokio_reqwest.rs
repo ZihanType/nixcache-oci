@@ -228,7 +228,11 @@ impl ReqwestTransport {
             && let Some(path) =
                 env::var_os("NIXCACHE_UPLOAD_JOURNAL").filter(|path| !path.is_empty())
         {
-            transport = transport.with_upload_journal(Path::new(&path))?;
+            // 计量不可用时仍发送原请求。汇总端独立核对预期来源。
+            match UploadJournal::open(Path::new(&path)) {
+                Ok(journal) => transport.journal = Some(journal),
+                Err(_) => eprintln!("警告：无法创建上传计量日志"),
+            }
         }
         if let Some(path) =
             env::var_os("NIXCACHE_METADATA_CACHE_DIR").filter(|path| !path.is_empty())

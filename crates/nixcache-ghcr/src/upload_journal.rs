@@ -13,9 +13,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::TransportError;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream::BoxStream};
+
+use crate::TransportError;
 
 #[derive(Clone)]
 pub(super) struct UploadJournal(Arc<Inner>);
@@ -74,7 +75,13 @@ impl UploadJournal {
             self.0.prefix,
             self.0.sequence.fetch_add(1, Ordering::Relaxed)
         );
-        self.write(&format!("{{\"event\":\"begin\",\"id\":\"{id}\"}}\n"))?;
+        if self
+            .write(&format!("{{\"event\":\"begin\",\"id\":\"{id}\"}}\n"))
+            .is_err()
+        {
+            eprintln!("警告：无法记录上传开始时间");
+            return Ok(inner);
+        }
         Ok(CountingStream {
             inner,
             journal: self.clone(),
@@ -128,10 +135,12 @@ impl Stream for CountingStream {
                 self.bytes += bytes.len() as u64;
                 Poll::Ready(Some(Ok(bytes)))
             }
-            Poll::Ready(None) => match self.finish() {
-                Ok(()) => Poll::Ready(None),
-                Err(error) => Poll::Ready(Some(Err(error.into()))),
-            },
+            Poll::Ready(None) => {
+                if self.finish().is_err() {
+                    eprintln!("警告：上传计量日志不完整");
+                }
+                Poll::Ready(None)
+            }
             other => other,
         }
     }
@@ -214,6 +223,30 @@ mod tests {
         drop(stream);
         assert_eq!(output.events().last().unwrap()["body_bytes"], 3);
     }
+    #[tokio::test]
+    async fn journal_failure_does_not_break_upload() {
+        struct Limited(usize);
+        impl Write for Limited {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0 = self
+                    .0
+                    .checked_sub(1)
+                    .ok_or_else(|| io::Error::other("日志已满"))?;
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        for limit in [1, 2] {
+            let journal = UploadJournal::from_writer(Box::new(Limited(limit))).unwrap();
+            let mut stream = journal.bytes(Bytes::from_static(b"abc")).unwrap();
+            assert_eq!(stream.next().await.unwrap().unwrap(), "abc");
+            assert!(stream.next().await.is_none());
+        }
+    }
+
     #[test]
     fn rejects_unwritable_journal_before_upload() {
         struct Broken;

@@ -42,10 +42,11 @@ runs:
         nixcache init
     - name: 保存本次初始化的上传计量
       if: always() && inputs.metrics == 'true'
+      continue-on-error: true
       uses: actions/upload-artifact@v7
       with:
         # 初始化计量由 report 的 prepare-job 核对，保留七天。
         name: nixcache-upload-prepare-attempt-${{ github.run_attempt }}
         path: ${{ runner.temp }}/nixcache-init.jsonl
         retention-days: 7
-        if-no-files-found: error
+        if-no-files-found: warn

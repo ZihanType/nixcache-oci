@@ -137,10 +137,14 @@ pub fn run(directory: &Path, expected: Option<&Path>, output: &Path) -> Result<(
             .ok_or_else(|| invalid("metrics overflow"))?;
         issues.extend(errors.into_iter().map(|issue| format!("{label} {issue}")));
     }
-    if sources.is_empty() {
+    let unassigned: Vec<String> = expected
+        .and_then(|p| fs::read(p.with_extension("json.unassigned")).ok())
+        .and_then(|data| from_slice(&data).ok())
+        .unwrap_or_default();
+    if sources.is_empty() && unassigned.is_empty() {
         issues.insert("没有可核对的计量来源".into());
     }
-    let report = json!({"measuredAt":timestamp::precise_z(UtcDateTime::now()),"uploads":{"bytes":total,"sources":sources,"issues":issues,"complete":issues.is_empty()}});
+    let report = json!({"measuredAt":timestamp::precise_z(UtcDateTime::now()),"uploads":{"bytes":total,"sources":sources,"unassigned":unassigned,"issues":issues,"complete":issues.is_empty()}});
     fs::write(output, to_vec_pretty(&report)?)?;
     if !issues.is_empty() {
         return Err(invalid("incomplete upload metrics; partial report saved"));

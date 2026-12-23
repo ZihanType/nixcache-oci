@@ -64,3 +64,12 @@ test('首次建包失败和成功重试都应计入，跳过的任务不产生�
     'nixcache-upload-prepare-attempt-1', 'nixcache-upload-prepare-attempt-2',
   ]);
 });
+test('未分配 Runner 单列，运行过或缺少证据仍要求上传计量', () => {
+  const job = {name:'Build x86_64-linux', conclusion:'cancelled', steps:[], runner_id:0, runner_name:'', run_attempt:1};
+  const skipped = [];
+  const sources = expectedUploadSources([job, {...job,run_attempt:2,runner_id:1},
+    {...job,run_attempt:3,steps:[{}]}, {...job,run_attempt:4,steps:undefined},
+    {...job,run_attempt:5,conclusion:'success'}], {buildPrefix:'Build'}, skipped);
+  assert.deepEqual(skipped, ['x86_64-linux 上传（第 1 次运行）']);
+  assert.deepEqual(sources.map(s=>s.key.at(-1)), ['2','3','4','5']);
+});
