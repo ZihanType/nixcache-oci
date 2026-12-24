@@ -77,7 +77,19 @@ steps:
 2. 每个平台通过 `actions/proxy` 的 `operation: start` 启动本地代理，启动会刷新生产索引并与捕获共用本机的不可变元数据缓存。一次 `nix build --json` 可以接收多个配置。相同依赖在 Runner 的 Nix store 内复用，代理仅读取已发布的条目。在 `if: always()` 步骤中用 `operation: stop` 清理代理。
 3. 每个平台调用 `actions/capture`，传入 `system`、`build-json`、`signing-key`、`public-key`、`input-id-file` 和 `probe`。输入标识应覆盖源码和锁文件，探针使用本轮独立上传的小型无引用路径。回执保留一天。
 4. 在单独发布任务内调用 `actions/promote`，提供 `public-key`、与任务显示名一致的 `publish-job` 和逗号分隔的 `systems`。Action 从本轮 `nixcache-inputs` 下载 `input.enc` 并校验平台回执，保存加密计划后提交生产清单。提交成功后保存独立发布记录。
-5. 在只读任务安装 Nix 和匹配版本的工具，给 `actions/verify` 传入相同的 `systems`、`repo`、`public-key` 和 `artifact-key`。只需 `packages: read` 与 `actions: read`。按全局快照校验私有路径的签名和归档大小，用全新文件缓存分别验证探针与运行时闭包。仅允许索引中缺失且有可信官方签名的路径从官方缓存下载。
+5. 在只读任务安装 Nix 和匹配版本的工具，给 `actions/verify` 传入相同的 `systems`、`repo`、`public-key` 和 `artifact-key`。只需 `packages: read` 与 `actions: read`。按原始快照核对私有路径、签名及归档大小，每个平台的独立探针都从空文件缓存验收。仅允许索引中缺失且有可信官方签名的路径从官方缓存下载。
+
+### 选择验收级别
+
+调用方在发布前通过 `actions/promote` 的 `verification-reason` 传入判定原因。直接准备计划时使用 `NIXCACHE_VERIFICATION`。计划与发布记录一同保存该判定，Action 的 `verification` 输出为 `light` 或 `full`。默认完整验收，新包首次发布强制完整验收。
+
+| 原因 | 验收 |
+| --- | --- |
+| `regular` 常规构建、`covered` 当日定时验收已覆盖 | 轻量 |
+| `manual` 手动要求、`bootstrap` 新包、`rollout` 切换未完成 | 完整 |
+| `daily` 当日首次、`catchup` 补验、`history` 历史不可用 | 完整 |
+
+轻量验收合并所有参与发布的回执，只对任一平台标为上传且属于任一平台运行时闭包的归档按原快照去重、流式下载并校验。完整验收从空文件缓存恢复所有运行时闭包，核对内容、引用和签名。两级均不会批量下载纯构建依赖。仅在完整验收预计空间不足时清理一次性 GitHub 托管 Linux Runner 的预装工具。摘要展示级别、原因、分阶段耗时、归档数及下载量。详见 [ADR-0023](adr/0023-tier-cache-verification.md)。
 
 验收失败时从 Actions 重跑失败任务。生产快照提交后 24 小时内使用原清单摘要，重跑不改变期限。若发布中断，已有加密计划时只读核对原清单和 GHCR 创建时间，再补齐记录。先前发布任务执行过却找不到凭据、原提交不明确、快照或必要归档过期时停止，排查后发起新运行。
 

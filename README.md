@@ -36,7 +36,7 @@ and nixcache promote --receipt receipt.json
 
 ## 工作流
 
-调用方选择构建目标并调用 Nix。同一 Runner 上的多个配置可交给同一次构建，共用 Nix store 中的依赖。各平台分别捕获，在一个任务中统一发布。只读验收任务按发布记录中的清单摘要下载探针和运行时闭包，重跑验收不会再次发布。
+调用方选择构建目标并调用 Nix。同一 Runner 上的多个配置可交给同一次构建，共用 Nix store 中的依赖。各平台分别捕获，在一个任务中统一发布。只读验收任务按发布记录中的清单摘要和验收级别读取原快照。轻量验收验证各平台探针和新上传的运行时归档，完整验收还会恢复所有平台的运行时闭包。重跑验收不会再次发布。
 
 | Action | 职责 |
 | --- | --- |
@@ -45,7 +45,7 @@ and nixcache promote --receipt receipt.json
 | [proxy](actions/proxy/action.yml) | 启动或停止 Runner 上的回环代理 |
 | [capture](actions/capture/action.yml) | 捕获构建结果或已有路径，上传并保存加密回执 |
 | [promote](actions/promote/action.yml) | 校验所有回执，在同一清单提交全局索引和账本 |
-| [verify](actions/verify/action.yml) | 按发布记录下载并验证各平台探针和完整运行时闭包 |
+| [verify](actions/verify/action.yml) | 按发布记录执行轻量或完整验收，展示各阶段耗时和下载量 |
 | [gc](actions/gc/action.yml) | 按最近一次成功发布时间回收过期数据 |
 | [report](actions/report/action.yml) | 汇总上传量或盘点 GHCR 占用 |
 | [worker](actions/worker/action.yml) | 下载并校验通用 Wasm 核心，供使用方打包部署 |

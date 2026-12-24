@@ -1,6 +1,9 @@
 name: 'NixCache OCI Promote Coordinator'
 description: '校验各平台的签名回执并原子发布全局索引与账本层'
 inputs:
+  verification-reason:
+    description: 发布前选择的验收原因，默认强制完整验收
+    default: manual
   artifact-key:
     description: 附件认证加密密钥
     required: true
@@ -33,6 +36,10 @@ inputs:
     description: 'GitHub token with package write permissions'
     required: false
     default: ${{ github.token }}
+outputs:
+  verification:
+    description: 原发布计划冻结的验收级别
+    value: ${{ steps.verification.outputs.level }}
 runs:
   using: 'composite'
   steps:
@@ -57,8 +64,13 @@ runs:
         NIXCACHE_REPO: ${{ inputs.repo }}
         NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
         PUBLISH_JOB: ${{ inputs.publish-job }}
+        NIXCACHE_VERIFICATION: ${{ inputs.verification-reason }}
         METRICS: ${{ inputs.metrics }}
       run: bash "$GITHUB_ACTION_PATH/prepare.sh"
+    - name: 读取原计划的验收级别
+      id: verification
+      shell: bash
+      run: node "$GITHUB_ACTION_PATH/../verify/summary.mjs" level
     - name: 在提交前保存加密计划
       if: steps.plan.outputs.operation == 'commit'
       uses: actions/upload-artifact@v7

@@ -1,10 +1,13 @@
 //! ADR-0020。持久化计划先于唯一一次标签写入。恢复与验收只读原清单。
+mod archives;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::Path,
+    time::Instant,
 };
 
 use clap::ValueEnum;
@@ -12,9 +15,10 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{PathOutcome, timestamp, validate_store_path};
 use nixcache_ghcr::{ContentDigest, OciClient, OciImageManifest, OciTransport};
 use serde::{Deserialize, Serialize};
-use serde_json::{from_slice, from_str, to_vec};
+use serde_json::{from_slice, from_str, json, to_vec};
 use time::{Duration, UtcDateTime};
 
+use self::archives::Selection;
 use crate::{
     BuilderError,
     env::Env,
@@ -38,9 +42,39 @@ impl Operation {
     }
 }
 
+/// 发布前确定验收范围。封存原因以便只读恢复和重跑使用相同的判定。
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+enum Verification {
+    Manual,
+    Bootstrap,
+    Rollout,
+    Daily,
+    Catchup,
+    History,
+    Regular,
+    Covered,
+}
+
+impl Verification {
+    fn choose(reason: &str, first: bool) -> Result<Self, BuilderError> {
+        let selected = Self::from_str(reason, false).map_err(|_| invalid("无效的验收原因"))?;
+        Ok(if first && selected != Self::Manual {
+            Self::Bootstrap
+        } else {
+            selected
+        })
+    }
+
+    fn full(self) -> bool {
+        !matches!(self, Self::Regular | Self::Covered)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Plan {
+    verification: Verification,
     base: String,
     manifest: String,
     digest: String,
@@ -77,8 +111,11 @@ impl Plan {
         base: String,
         manifest: String,
         bodies: Vec<String>,
+        first: bool,
     ) -> Result<(), BuilderError> {
+        let reason = Env::get("NIXCACHE_VERIFICATION");
         let plan = Self {
+            verification: Verification::choose(reason.as_deref().unwrap_or("manual"), first)?,
             base,
             digest: digest(&manifest),
             manifest,
@@ -165,7 +202,9 @@ async fn inspect<T: OciTransport + Clone>(
     output: &Path,
     key: &str,
 ) -> Result<(), BuilderError> {
+    let start = Instant::now();
     check_window(&record.committed, UtcDateTime::now())?;
+    let reason = record.plan.verification;
     let plan = record.plan;
     let submissions = plan.submissions(oci.repo(), key)?;
     let snapshot = Snapshot::load(oci, &plan.digest, &Progress::default()).await?;
@@ -177,20 +216,32 @@ async fn inspect<T: OciTransport + Clone>(
         .await?
         .ok_or_else(|| invalid("missing ledger"))?;
     let mut blobs = BTreeMap::new();
+    let mut selection = Selection::default();
     for s in &submissions {
+        selection.include(s)?;
         for item in &s.capture.paths {
             let hash = validate_store_path(&item.path)?;
             match snapshot.entries.get(&hash) {
                 Some(entry) => {
                     check_entry(entry, &content(item)?, key, s.receipt.system)?;
-                    blobs.insert(entry.nar_digest.clone(), entry.narinfo_meta.file_size);
+                    let size = entry.narinfo_meta.file_size;
+                    if let Some(other) = blobs.insert(entry.nar_digest.clone(), size)
+                        && size != other
+                    {
+                        return Err(invalid("共享归档大小不一致"));
+                    }
                 }
                 None if matches!(s.receipt.outcomes.get(&hash), Some(PathOutcome::Official)) => (),
                 None => return Err(invalid("原快照缺少私有路径，禁止回源")),
             }
         }
     }
-    // 仅检查归档存在性和压缩大小，下载验证由独立的文件缓存承担。
+    let downloads = selection.select(&snapshot, reason.full())?;
+    let archives = downloads.count();
+    let snapshot_ms = start.elapsed().as_millis();
+    let heads = Instant::now();
+    let private_count = blobs.len();
+    // 纯构建依赖也要检查存在性与压缩大小。
     stream::iter(blobs)
         .map(|(blob, size)| async move {
             match oci.blobs().head_size(blob.as_str()).await? {
@@ -202,7 +253,17 @@ async fn inspect<T: OciTransport + Clone>(
         .buffer_unordered(METADATA_CONCURRENCY)
         .try_collect::<Vec<_>>()
         .await?;
+    let heads_ms = heads.elapsed().as_millis();
+    let download = Instant::now();
+    let stream_bytes = downloads.verify(oci).await?;
+    let stats = json!({
+        "reason": reason, "level": if reason.full() { "full" } else { "light" },
+        "peakBytes":selection.peak_bytes,"archives":archives,"privateCount":private_count,
+        "snapshotMs":snapshot_ms, "headsMs":heads_ms,
+        "streamMs":download.elapsed().as_millis(), "streamBytes":stream_bytes,
+    });
     fs::create_dir(output)?;
+    save(&output.join("stats.json"), &to_vec(&stats)?)?;
     for s in submissions {
         save(
             &output.join(format!("receipt-{}.json", s.receipt.system)),
@@ -260,6 +321,21 @@ pub async fn run<T: OciTransport + Clone + Send + Sync>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verification_is_fixed_before_commit() {
+        for reason in ["covered", "regular"] {
+            assert!(!Verification::choose(reason, false).unwrap().full());
+            assert_eq!(
+                Verification::choose(reason, true).unwrap(),
+                Verification::Bootstrap
+            );
+        }
+        for reason in ["manual", "rollout", "history", "daily", "catchup"] {
+            assert!(Verification::choose(reason, false).unwrap().full());
+        }
+        assert!(Verification::choose("skip", false).is_err());
+    }
 
     #[test]
     fn recovery_does_not_reset_deadline() {

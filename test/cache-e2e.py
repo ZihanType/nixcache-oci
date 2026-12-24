@@ -106,6 +106,8 @@ class Packages(BaseHTTPRequestHandler):
             return self.reply(201, Docker_Content_Digest=key)
         kind, _, ref = part.partition("/")
         key = tags.get(ref, ref)
+        if kind == "blobs" and op == "GET":
+            downloads.append(key)
         data = (manifests if kind == "manifests" else blobs).get(key)
         if data is None:
             return self.reply(404)
@@ -119,6 +121,7 @@ class Packages(BaseHTTPRequestHandler):
     do_POST = do_GET = do_HEAD = do_PUT = do_DELETE = dispatch
 
 
+downloads = []
 with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "NIXCACHE_", "GH_"))}
@@ -294,7 +297,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         receipt.write_text(original)
         assert tags["cache-index"] == baseline
         plan, record = root / "plan.json", root / "publication.json"
+        # 首次实际发布即使默认轻量也必须完整，重试时不能重算级别。
+        env["NIXCACHE_VERIFICATION"] = "regular"
         check("promote", *receipts, "--plan", plan)
+        assert json.loads(plan.read_bytes())["verification"] == "bootstrap"
         assert tags["cache-index"] == baseline
         expected = json.loads(plan.read_bytes())["digest"]
         created[expected] = datetime.now(timezone.utc).isoformat()
@@ -314,6 +320,31 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         checked = root / "extracted"
         check("publication", "inspect", "--input", restored, "--output", checked)
         assert (checked / "digest").read_text() == expected
+        stats = json.loads((checked / "stats.json").read_bytes())
+        assert stats["level"] == "full" and stats["reason"] == "bootstrap"
+        assert stats["peakBytes"] > 0 and stats["archives"] > 0
+        # 用同一份受控夹具覆盖轻量验收，失败时禁止回写索引。
+        light = json.loads(restored.read_bytes())
+        light["plan"]["verification"] = "regular"
+        light_record = root / "light.json"
+        light_record.write_text(json.dumps(light))
+        light_output = root / "light"
+        downloads.clear()
+        check("publication", "inspect", "--input", light_record, "--output", light_output)
+        stats = json.loads((light_output / "stats.json").read_bytes())
+        assert stats["level"] == "light" and stats["streamBytes"] > 0
+        runtime = {submission["outcomes"][Path(p).name[:32]]["entry"]["nar_digest"]
+                   for p in outputs.values()}
+        assert stats["archives"] == len(runtime) + len(systems)
+        assert all(downloads.count(d) == 1 for d in runtime)
+        assert stats["streamBytes"] == sum(len(blobs[d]) for d in runtime)
+        # 保持长度破坏归档，HEAD 仍会成功，内容验收必须失败。
+        key = next(iter(runtime))
+        saved = blobs[key]
+        blobs[key] = saved[:-1] + bytes([saved[-1] ^ 1])
+        check("publication", "inspect", "--input", light_record, "--output", root / "corrupt", success=False)
+        blobs[key] = saved
+        assert not writes
         assert len(list(checked.glob("receipt-*.json"))) == 2
         assert tags["cache-index"] == baseline and not writes
         expired = json.loads(restored.read_bytes())

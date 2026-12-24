@@ -34,6 +34,7 @@ pub async fn publish(
         .wait("核对包可见性", check_existing_package(&oci))
         .await?;
     let mut snapshot = Snapshot::load(&oci, tag, &progress).await?;
+    let first_publication = snapshot.root.public_key.is_empty();
     let mut ledger = progress
         .wait(
             "读取上传时间账本",
@@ -121,7 +122,7 @@ pub async fn publish(
         let body = snapshot
             .prepare(&oci, tag, &mut ledger, Some(&observed), &progress)
             .await?;
-        return Plan::save(file, snapshot.digest, body, bodies);
+        return Plan::save(file, snapshot.digest, body, bodies, first_publication);
     }
     snapshot
         .publish(&oci, tag, &mut ledger, Some(&observed), &progress)

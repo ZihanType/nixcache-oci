@@ -1,7 +1,13 @@
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
-    Router,
+    Extension, Router,
     body::Body,
     extract::{Path, State},
     http::{
@@ -11,6 +17,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use futures_util::TryStreamExt;
 use nixcache_core::StoreHash;
 use nixcache_ghcr::{
     OciClient, OciError, ReqwestTransport,
@@ -32,8 +39,13 @@ pub struct AppState {
     pub http_client: Client,
 }
 
+// 只累计本次代理会话实际转发的归档正文，包括范围响应，不计元数据请求。
+#[derive(Clone, Default)]
+struct NarTraffic(Arc<AtomicU64>);
+
 #[derive(Serialize)]
 struct StatusResponse {
+    nar_bytes: u64,
     remote_connected: bool,
     remote_error: Option<String>,
     registry: String,
@@ -54,6 +66,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/_refresh", post(handle_refresh))
         .route("/{hash_ext}", get(serve_narinfo))
         .route("/nar/{nar_name}", get(serve_nar))
+        .layer(Extension(NarTraffic::default()))
         .with_state(state)
 }
 
@@ -84,12 +97,16 @@ async fn serve_public_key(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
-async fn serve_status(State(state): State<AppState>) -> impl IntoResponse {
+async fn serve_status(
+    State(state): State<AppState>,
+    Extension(traffic): Extension<NarTraffic>,
+) -> impl IntoResponse {
     let (remote_connected, remote_error) = state.index.remote_status();
     let counts = state.index.get_entry_counts().await;
     let config = state.index.config();
 
     let status = StatusResponse {
+        nar_bytes: traffic.0.load(Ordering::Relaxed),
         remote_connected,
         remote_error,
         registry: state.index.registry().to_string(),
@@ -190,6 +207,7 @@ fn copy_validators(source: &HeaderMap, dest: &mut HeaderMap) {
 async fn serve_nar(
     State(state): State<AppState>,
     Path(nar_name): Path<String>,
+    Extension(traffic): Extension<NarTraffic>,
     request: HeaderMap,
 ) -> Response {
     if !nar_name.contains(".nar")
@@ -233,7 +251,9 @@ async fn serve_nar(
                 }
 
                 copy_validators(&resp.headers, &mut headers);
-                let body = Body::from_stream(resp.stream);
+                let body = Body::from_stream(resp.stream.inspect_ok(move |b| {
+                    traffic.0.fetch_add(b.len() as u64, Ordering::Relaxed);
+                }));
                 return (resp.status, headers, body).into_response();
             }
             Err(OciError::BlobDownloadFailed(StatusCode::RANGE_NOT_SATISFIABLE)) => {
@@ -281,7 +301,9 @@ async fn serve_nar(
                     return StatusCode::BAD_GATEWAY.into_response();
                 }
                 copy_validators(resp.headers(), &mut headers);
-                let stream = resp.bytes_stream();
+                let stream = resp.bytes_stream().inspect_ok(move |b| {
+                    traffic.0.fetch_add(b.len() as u64, Ordering::Relaxed);
+                });
                 let body = Body::from_stream(stream);
                 return (status, headers, body).into_response();
             }
@@ -698,6 +720,26 @@ mod tests {
             .unwrap(),
             http_client: Client::new(),
         });
+        Mock::given(method("GET"))
+            .and(path("/nar/stats.nar.xz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"test".to_vec()))
+            .mount(&server)
+            .await;
+        for (uri, expected) in [("/_status", 0), ("/nar/stats.nar.xz", 4), ("/_status", 4)] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            if uri == "/_status" {
+                assert!(
+                    String::from_utf8_lossy(&body).contains(&format!(r#""nar_bytes":{expected}"#))
+                );
+            } else {
+                assert_eq!(body.len(), expected);
+            }
+        }
         // 临时错误重试两次，权限错误立即停止，范围错误保留实际大小。
         for (uri, status, attempts, expected) in [
             (

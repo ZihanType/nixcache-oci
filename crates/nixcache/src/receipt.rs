@@ -75,7 +75,7 @@ pub(crate) async fn trust(secret: Option<&str>) -> Result<String, BuilderError> 
 }
 
 // Nix 的指纹始终使用小端位序的 nix32。SHA-256 为 256 位，最高一组只占一位。
-fn nix32(hash: &str) -> Result<String, BuilderError> {
+pub(crate) fn nix32(hash: &str) -> Result<String, BuilderError> {
     let bad = || invalid("invalid SHA256 in captured metadata");
     let bytes = if let Some(sri) = hash.strip_prefix("sha256-") {
         STANDARD.decode(sri)?

@@ -1,5 +1,5 @@
 name: 验收已发布的缓存
-description: 只读打开独立发布记录，按原快照验证探针与运行时闭包
+description: 按发布记录中冻结的级别只读验收原始快照
 inputs:
   artifact-key:
     description: 附件认证加密密钥
@@ -46,11 +46,14 @@ runs:
         set -euo pipefail
         : "${NIXCACHE_PUBLIC_KEY:?}" "${SYSTEMS:?}"
         umask 077
+        VERIFY_START=$(node -p 'Date.now()')
+        export VERIFY_START
         gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name nixcache-publication --dir "$RUNNER_TEMP"
         nixcache artifact open publication "$RUNNER_TEMP/publication.enc" "$RUNNER_TEMP/publication.json"
         dir="$RUNNER_TEMP/verification"
         bash "$GITHUB_ACTION_PATH/../private-run.sh" verify nixcache publication inspect \
           --input "$RUNNER_TEMP/publication.json" --output "$dir"
+        env -u NIXCACHE_ARTIFACT_KEY -u GITHUB_TOKEN -u GH_TOKEN node "$GITHUB_ACTION_PATH/summary.mjs" space
         NIXCACHE_BASELINE_TAG=$(cat "$dir/digest")
         [[ "$NIXCACHE_BASELINE_TAG" =~ ^sha256:[a-f0-9]{64}$ ]]
         export NIXCACHE_BASELINE_TAG
@@ -58,6 +61,7 @@ runs:
         export NIXCACHE_PROXY_UPSTREAM=https://cache.nixos.org
         bash "$GITHUB_ACTION_PATH/../private-run.sh" verify bash "$GITHUB_ACTION_PATH/../proxy/session.sh" run \
           bash "$GITHUB_ACTION_PATH/download.sh" "$dir"
+        node "$GITHUB_ACTION_PATH/summary.mjs" report
     - name: 保存加密诊断
       if: failure()
       uses: actions/upload-artifact@v7
