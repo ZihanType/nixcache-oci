@@ -50,7 +50,7 @@ and nixcache promote --receipt receipt.json
 | [report](actions/report/action.yml) | 汇总上传量或盘点 GHCR 占用 |
 | [worker](actions/worker/action.yml) | 下载并校验通用 Wasm 核心，供使用方打包部署 |
 
-工作流使用 `ZihanType/nixcache-oci/actions/<名称>@v7.2.0`，例如 `ZihanType/nixcache-oci/actions/install@v7.2.0`。详见[发布与验收](docs/operations.md#发布与验收)、[发行说明](docs/releases.md)和 [Worker 接入](crates/nixcache-worker/README.md)。
+工作流使用 `ZihanType/nixcache-oci/actions/<名称>@v7.3.0`，例如 `ZihanType/nixcache-oci/actions/install@v7.3.0`。详见[发布与验收](docs/operations.md#发布与验收)、[发行说明](docs/releases.md)和 [Worker 接入](crates/nixcache-worker/README.md)。
 
 ## 历史查询
 
