@@ -16,7 +16,7 @@ function runner(t, action) {
     GITHUB_OUTPUT:join(dir,'output'), GITHUB_REPOSITORY:'owner/test',
     GITHUB_RUN_ID:'101', GITHUB_RUN_ATTEMPT:'2', GITHUB_ACTION_PATH:resolve('actions',action),
     NIXCACHE_EXPECT_SYSTEMS:'x86_64-linux', NIXCACHE_OBSERVE:'true',
-    PUBLISH_JOB:'publish', METRICS:'true'
+    PUBLISH_JOB:'publish', METRICS:'true',NIXCACHE_RECEIPT_ATTEMPTS:'{"x86_64-linux":1}'
   };
   put('output','');
   put('nixcache',`#!/usr/bin/env bash
@@ -48,8 +48,8 @@ esac
 }
 
 for (const [names, prior, operation] of [
-  [['nixcache-plan','nixcache-publication'],'success','published'],
-  [['nixcache-plan'],'failure','recover'],
+  [['nixcache-plan-attempt-1','nixcache-publication-attempt-1'],'success','published'],
+  [['nixcache-plan-attempt-1'],'failure','recover'],
   [[], 'skipped','commit'], [[], 'failure',''], [[], 'success',''], [[], null,'']
 ]) {
   test(`发布入口按原凭据选择操作 ${names} / ${prior} → ${operation || '拒绝'}`, t => {
@@ -58,9 +58,29 @@ for (const [names, prior, operation] of [
     env.JOBS = JSON.stringify([{jobs:prior?[{run_attempt:1,name:'publish',conclusion:prior,steps:[{}]}]:[]}]);
     const result = spawnSync('bash',['actions/promote/prepare.sh'],{env,encoding:'utf8'});
     assert.equal(result.status,operation ? 0 : 1,result.stderr);
-    assert.equal(read('output'),operation ? 'operation='+operation+'\n' : '');
+    assert.equal(read('output'),'attempt=1\n'+(operation ? 'operation='+operation+'\n' : ''));
   });
 }
+
+test('新构建回执可以创建新计划，仅重跑发布仍读取原记录', t => {
+  const {read,env,put} = runner(t,'promote');
+  env.ARTIFACTS = JSON.stringify([{artifacts:[{name:'nixcache-publication-attempt-1'}]}]);
+  env.NIXCACHE_RECEIPT_ATTEMPTS = '{"x86_64-linux":2}';
+  const prepare = () => spawnSync('bash',['actions/promote/prepare.sh'],{env,encoding:'utf8'});
+  assert.equal(prepare().status,0);
+  assert.equal(read('output'),'attempt=2\noperation=commit\n');
+  env.GITHUB_RUN_ATTEMPT = '3';
+  env.NIXCACHE_EXPECT_SYSTEMS = 'aarch64-darwin,x86_64-linux';
+  env.NIXCACHE_RECEIPT_ATTEMPTS = '{"x86_64-linux":2,"aarch64-darwin":1}';
+  env.ARTIFACTS = JSON.stringify([{artifacts:[{name:'nixcache-publication-attempt-2'}]}]);
+  put('output','');
+  assert.equal(prepare().status,0);
+  assert.equal(read('output'),'attempt=2\noperation=published\n');
+  for (const attempts of [{}, {'x86_64-linux':1}, ...[0,4,1.5,'2'].map(n=>({'x86_64-linux':n,'aarch64-darwin':1}))]) {
+    env.NIXCACHE_RECEIPT_ATTEMPTS = JSON.stringify(attempts);
+    assert.notEqual(prepare().status,0);
+  }
+});
 
 for (const observe of [true,false]) {
   test('签名回执清理前生成样本，统计缺失不阻断交付 '+observe, t => {

@@ -13,6 +13,9 @@ inputs:
   systems:
     description: 逗号分隔的 Nix 平台
     required: true
+  receipt-attempts:
+    description: 原发布各参与平台的构建尝试编号，与发布时的 JSON 对象一致
+    required: true
   repo:
     description: OCI 命名空间
     default: ${{ github.repository }}
@@ -41,6 +44,7 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         GH_TOKEN: ${{ inputs.github-token }}
         NIXCACHE_EXPECT_SYSTEMS: ${{ inputs.systems }}
+        NIXCACHE_RECEIPT_ATTEMPTS: ${{ inputs.receipt-attempts }}
         NIXCACHE_METADATA_CACHE_DIR: ${{ runner.temp }}/nixcache-metadata
       run: |
         set -euo pipefail
@@ -48,7 +52,8 @@ runs:
         umask 077
         VERIFY_START=$(node -p 'Date.now()')
         export VERIFY_START
-        gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name nixcache-publication --dir "$RUNNER_TEMP"
+        attempt=$(bash "$GITHUB_ACTION_PATH/../receipt-attempt.sh")
+        gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "nixcache-publication-attempt-$attempt" --dir "$RUNNER_TEMP"
         nixcache artifact open publication "$RUNNER_TEMP/publication.enc" "$RUNNER_TEMP/publication.json"
         dir="$RUNNER_TEMP/verification"
         bash "$GITHUB_ACTION_PATH/../private-run.sh" verify nixcache publication inspect \

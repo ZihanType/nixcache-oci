@@ -29,10 +29,18 @@ struct Page {
 }
 
 fn classify(name: &str, kind: Kind) -> Option<(&'static str, u64, Option<Purpose>)> {
-    if name == "nixcache-observation"
-        && matches!(kind, Kind::Reuse | Kind::Retention | Kind::Overview)
-    {
-        return Some(("observation.enc", 1, Some(Purpose::Observation)));
+    if matches!(kind, Kind::Reuse | Kind::Retention | Kind::Overview) {
+        // 历史观测记录仍在保留期内。同一运行多次发布只用最新一次，避免重复计数。
+        if name == "nixcache-observation" {
+            return Some(("observation.enc", 1, Some(Purpose::Observation)));
+        }
+        if let Some(n) = name.strip_prefix("nixcache-observation-attempt-") {
+            return Some((
+                "observation.enc",
+                n.parse().ok()?,
+                Some(Purpose::Observation),
+            ));
+        }
     }
     if matches!(kind, Kind::Uploads | Kind::Overview) {
         if let Some(n) = name.strip_prefix("nixcache-upload-report-attempt-") {
@@ -166,6 +174,10 @@ mod tests {
         assert!(matches!(
             classify("nixcache-observation", Kind::Reuse),
             Some(("observation.enc", 1, Some(Purpose::Observation)))
+        ));
+        assert!(matches!(
+            classify("nixcache-observation-attempt-3", Kind::Retention),
+            Some(("observation.enc", 3, Some(Purpose::Observation)))
         ));
         assert_eq!(
             classify("nixcache-upload-report-attempt-4", Kind::Uploads)

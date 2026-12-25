@@ -27,7 +27,10 @@ inputs:
     default: 'false'
   systems:
     description: 逗号分隔的预期平台，启用构建输入、生产基线和本轮探针检查
-    default: ''
+    required: true
+  receipt-attempts:
+    description: 各参与平台生成回执的构建尝试编号，传入 JSON 对象
+    required: true
   repo:
     description: 'Target repository name (owner/repo)'
     required: false
@@ -61,6 +64,7 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
         NIXCACHE_EXPECT_SYSTEMS: ${{ inputs.systems }}
+        NIXCACHE_RECEIPT_ATTEMPTS: ${{ inputs.receipt-attempts }}
         NIXCACHE_REPO: ${{ inputs.repo }}
         NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
         PUBLISH_JOB: ${{ inputs.publish-job }}
@@ -75,7 +79,7 @@ runs:
       if: steps.plan.outputs.operation == 'commit'
       uses: actions/upload-artifact@v7
       with:
-        name: nixcache-plan
+        name: nixcache-plan-attempt-${{ steps.plan.outputs.attempt }}
         path: ${{ runner.temp }}/plan.enc
         retention-days: 2
         if-no-files-found: error
@@ -87,6 +91,7 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
         NIXCACHE_EXPECT_SYSTEMS: ${{ inputs.systems }}
+        NIXCACHE_RECEIPT_ATTEMPTS: ${{ inputs.receipt-attempts }}
         NIXCACHE_REPO: ${{ inputs.repo }}
         NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
         METRICS: ${{ inputs.metrics }}
@@ -104,7 +109,7 @@ runs:
       if: steps.plan.outputs.operation != 'published'
       uses: actions/upload-artifact@v7
       with:
-        name: nixcache-publication
+        name: nixcache-publication-attempt-${{ steps.plan.outputs.attempt }}
         path: ${{ runner.temp }}/publication.enc
         retention-days: 2
         if-no-files-found: error
@@ -124,7 +129,7 @@ runs:
       continue-on-error: true
       uses: actions/upload-artifact@v7
       with:
-        name: nixcache-observation
+        name: nixcache-observation-attempt-${{ steps.plan.outputs.attempt }}
         path: ${{ runner.temp }}/observation.enc
         retention-days: 30
         if-no-files-found: warn

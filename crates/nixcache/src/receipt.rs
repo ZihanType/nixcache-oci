@@ -13,7 +13,7 @@ use nixcache_core::{
 use nixcache_ghcr::{OciClient, OciTransport};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
-use serde_json::from_slice;
+use serde_json::{from_slice, from_str};
 use tokio::fs;
 
 use crate::{
@@ -209,6 +209,13 @@ impl Submission {
         let r = &self.receipt;
         let c = &self.capture;
         r.validate_structure()?;
+        if let Some(raw) = Env::get("NIXCACHE_RECEIPT_ATTEMPTS") {
+            let expected: HashMap<String, u64> = from_str(&raw)?;
+            let original = expected.get(r.system.as_str()).copied();
+            if original.is_none_or(|n| n == 0) || original != c.attempt || original > attempt()? {
+                return Err(invalid("receipt does not match the selected build attempt"));
+            }
+        }
         if r.outcomes.len() != c.paths.len() {
             return Err(invalid("capture outcome count mismatch"));
         }

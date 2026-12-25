@@ -76,8 +76,10 @@ steps:
 1. 为初始化、构建、发布、GC 和一致性盘点配置同一个互斥组。主流程需要 `packages: write`，跨任务读取回执需要 `actions: read`。
 2. 每个平台通过 `actions/proxy` 的 `operation: start` 启动本地代理，启动会刷新生产索引并与捕获共用本机的不可变元数据缓存。一次 `nix build --json` 可以接收多个配置。相同依赖在 Runner 的 Nix store 内复用，代理仅读取已发布的条目。在 `if: always()` 步骤中用 `operation: stop` 清理代理。
 3. 每个平台调用 `actions/capture`，传入 `system`、`build-json`、`signing-key`、`public-key`、`input-id-file` 和 `probe`。输入标识应覆盖源码和锁文件，探针使用本轮独立上传的小型无引用路径。回执保留一天。
-4. 在单独发布任务内调用 `actions/promote`，提供 `public-key`、与任务显示名一致的 `publish-job` 和逗号分隔的 `systems`。Action 从本轮 `nixcache-inputs` 下载 `input.enc` 并校验平台回执，保存加密计划后提交生产清单。提交成功后保存独立发布记录。
-5. 在只读任务安装 Nix 和匹配版本的工具，给 `actions/verify` 传入相同的 `systems`、`repo`、`public-key` 和 `artifact-key`。只需 `packages: read` 与 `actions: read`。按原始快照核对私有路径、签名及归档大小，每个平台的独立探针都从空文件缓存验收。仅允许索引中缺失且有可信官方签名的路径从官方缓存下载。
+4. 在单独发布任务内调用 `actions/promote`，提供 `public-key`、与任务显示名一致的 `publish-job`、逗号分隔的参与平台 `systems` 和各平台生成回执时的尝试编号 `receipt-attempts`，例如 `{"x86_64-linux":2,"aarch64-darwin":1}`。Action 从本轮 `nixcache-inputs` 下载 `input.enc` 并校验平台回执，保存加密计划后提交生产清单。提交成功后保存独立发布记录。
+5. 在只读任务安装 Nix 和匹配版本的工具，给 `actions/verify` 传入相同的 `systems`、`receipt-attempts`、`repo`、`public-key` 和 `artifact-key`。只需 `packages: read` 与 `actions: read`。按原始快照核对私有路径、签名及归档大小，每个平台的独立探针都从空文件缓存验收。仅允许索引中缺失且有可信官方签名的路径从官方缓存下载。
+
+重跑构建产生新回执时，按最新构建尝试编号保存一组新的发布凭据。沿用同一输入中未重跑平台的有效回执。只重试发布或验收时传递原编号，沿用同一组凭据。
 
 ### 选择验收级别
 
