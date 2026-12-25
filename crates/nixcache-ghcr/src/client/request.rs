@@ -96,17 +96,28 @@ impl<T: OciTransport + Clone> OciClient<T> {
         Ok((challenge, request_headers))
     }
 
-    // 元数据 GET 是幂等读取；恢复 GHCR 临时错误，最多额外重试两次。
-    async fn request_get_with_transient_retry(
+    // GET 和 HEAD 共用只读重试策略。HEAD 不取正文，仍保留 Content-Length 等响应头。
+    async fn request_metadata_with_transient_retry(
         &self,
         url: &str,
         headers: HeaderMap,
-        max_bytes: u64,
+        max_bytes: Option<u64>,
     ) -> Result<(StatusCode, HeaderMap, Bytes), OciError> {
+        let retries_internally = match max_bytes {
+            Some(_) => self.transport.retries_get_internally(),
+            None => self.transport.retries_head_internally(),
+        };
         let mut delays = READ_RETRY_DELAYS.into_iter();
         loop {
-            let result = self.transport.get(url, headers.clone(), max_bytes).await;
-            if !self.transport.retries_get_internally()
+            let result = match max_bytes {
+                Some(limit) => self.transport.get(url, headers.clone(), limit).await,
+                None => self
+                    .transport
+                    .head_with_headers(url, headers.clone())
+                    .await
+                    .map(|(status, headers)| (status, headers, Bytes::new())),
+            };
+            if !retries_internally
                 && transient_read_failure(&result)
                 && let Some(delay) = delays.next()
             {
@@ -119,15 +130,15 @@ impl<T: OciTransport + Clone> OciClient<T> {
         }
     }
 
-    pub(super) async fn request_get_with_auth_retry(
+    async fn request_metadata_with_auth_retry(
         &self,
         url: &str,
         operation: &'static str,
-        max_bytes: u64,
+        max_bytes: Option<u64>,
     ) -> Result<(StatusCode, HeaderMap, Bytes), OciError> {
         let headers = self.get_auth_headers().await?;
         let first = self
-            .request_get_with_transient_retry(url, headers, max_bytes)
+            .request_metadata_with_transient_retry(url, headers, max_bytes)
             .await?;
         if first.0 != StatusCode::UNAUTHORIZED {
             return Ok(first);
@@ -136,7 +147,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
             .request_challenge_for_response(operation, first.0, &first.1)
             .await?;
         let second = self
-            .request_get_with_transient_retry(url, retry_headers, max_bytes)
+            .request_metadata_with_transient_retry(url, retry_headers, max_bytes)
             .await?;
         if second.0 == StatusCode::UNAUTHORIZED {
             return Err(Self::request_auth_error(
@@ -148,28 +159,25 @@ impl<T: OciTransport + Clone> OciClient<T> {
         Ok(second)
     }
 
+    pub(super) async fn request_get_with_auth_retry(
+        &self,
+        url: &str,
+        operation: &'static str,
+        max_bytes: u64,
+    ) -> Result<(StatusCode, HeaderMap, Bytes), OciError> {
+        self.request_metadata_with_auth_retry(url, operation, Some(max_bytes))
+            .await
+    }
+
     pub(super) async fn request_head_with_auth_retry(
         &self,
         url: &str,
         operation: &'static str,
     ) -> Result<(StatusCode, HeaderMap), OciError> {
-        let headers = self.get_auth_headers().await?;
-        let first = self.transport.head_with_headers(url, headers).await?;
-        if first.0 != StatusCode::UNAUTHORIZED {
-            return Ok(first);
-        }
-        let (_, retry_headers) = self
-            .request_challenge_for_response(operation, first.0, &first.1)
+        let (status, headers, _) = self
+            .request_metadata_with_auth_retry(url, operation, None)
             .await?;
-        let second = self.transport.head_with_headers(url, retry_headers).await?;
-        if second.0 == StatusCode::UNAUTHORIZED {
-            return Err(Self::request_auth_error(
-                operation,
-                second.0,
-                "Bearer challenge retry was rejected",
-            ));
-        }
-        Ok(second)
+        Ok((status, headers))
     }
 
     pub(super) async fn request_post_with_auth_retry(

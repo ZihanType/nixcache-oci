@@ -480,3 +480,74 @@ async fn loopback_registry_cannot_reach_github_packages() {
             .all(|r| r.url.path().contains("/packages/container/"))
     );
 }
+
+#[tokio::test]
+async fn nar_head_retries_a_disconnect_before_checking_the_archive_size() {
+    let bytes = b"archive";
+    let directory = tempdir().unwrap();
+    let transport = ReqwestTransport::default().with_metadata_cache(directory.path());
+    let oci = disconnecting_client(transport, 1, bytes).await;
+    let digest = ContentDigest::from_bytes(bytes);
+    assert_eq!(
+        oci.blobs().head_size(digest.as_str()).await.unwrap(),
+        Some(bytes.len() as u64)
+    );
+    let stats = oci.transport().metadata_cache_stats().unwrap();
+    assert_eq!(stats.head_requests, 2);
+    assert_eq!(stats.retries, 1);
+    assert_eq!(stats.retry_wait_millis, 250);
+}
+
+#[tokio::test]
+async fn nar_head_stops_after_three_requests_including_inventory_retries() {
+    // 第四次读取能成功，盘点预算也容许它，借此检测是否叠加了两套重试。
+    let bytes = b"must not be reached";
+    for transport in [
+        ReqwestTransport::default(),
+        ReqwestTransport::inventory(4).unwrap(),
+    ] {
+        let directory = tempdir().unwrap();
+        let transport = transport.with_metadata_cache(directory.path());
+        let oci = disconnecting_client(transport, 3, bytes).await;
+        let digest = ContentDigest::from_bytes(bytes);
+        assert!(matches!(
+            oci.blobs().head_size(digest.as_str()).await,
+            Err(OciError::Transport(TransportError::ConnectionFailed { .. }))
+        ));
+        if let Some(remaining) = oci.transport().remaining_requests() {
+            assert_eq!(remaining, 1);
+        } else {
+            let stats = oci.transport().metadata_cache_stats().unwrap();
+            assert_eq!(stats.head_requests, 3);
+            assert_eq!(stats.retries, 2);
+            assert_eq!(stats.retry_wait_millis, 750);
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_transient_head_statuses_are_retried() {
+    for status in [403, 404, 502, 503, 504, 522, 524] {
+        let server = MockServer::start().await;
+        let directory = tempdir().unwrap();
+        let oci = client(&server, directory.path(), "test/cache");
+        let digest = ContentDigest::from_bytes(b"archive");
+        Mock::given(method("HEAD"))
+            .respond_with(ResponseTemplate::new(status))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let result = oci.blobs().head(digest.as_str()).await;
+        let stats = oci.transport().metadata_cache_stats().unwrap();
+        match status {
+            403 => assert!(matches!(result, Err(OciError::BlobCheckFailed(_)))),
+            404 => assert!(!result.unwrap()),
+            _ => assert!(result.unwrap()),
+        }
+        assert_eq!(stats.head_requests, if status >= 500 { 2 } else { 1 });
+    }
+}

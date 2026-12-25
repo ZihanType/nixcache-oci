@@ -242,5 +242,6 @@ assert.equal((await read(nar, {}, range)).status, 206, '跨实例下载应在未
 failRoot = true;
 const status = await (await read('_status', { NIXCACHE_INDEX_TTL: '0' })).json();
 assert.equal(status.remote_connected, false);
+assert.equal(calls.filter(request => request.url === cdn).length, 3, '元数据 GET 在 CDN 断连后只重试两次');
 assert.doesNotMatch(status.remote_error, /sig=|temporary|githubusercontent/);
 console.log('真实 Wasm 已验证全局索引、目标隔离、故障回退、范围请求及受限直链。');

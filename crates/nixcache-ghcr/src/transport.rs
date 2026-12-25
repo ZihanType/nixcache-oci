@@ -437,6 +437,11 @@ pub trait OciTransport: 'static {
         false
     }
 
+    /// HEAD 可能使用独立的传输实现，按实际重试行为单独声明。
+    fn retries_head_internally(&self) -> bool {
+        false
+    }
+
     async fn head(&self, url: &str, headers: HeaderMap) -> Result<StatusCode, TransportError>;
 
     async fn head_with_headers(

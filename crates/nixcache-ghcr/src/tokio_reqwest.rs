@@ -297,6 +297,10 @@ impl OciTransport for ReqwestTransport {
         self.budget.is_some()
     }
 
+    fn retries_head_internally(&self) -> bool {
+        self.budget.is_some()
+    }
+
     async fn head(&self, url: &str, headers: HeaderMap) -> Result<StatusCode, TransportError> {
         self.head_with_headers(url, headers).await.map(|(s, _)| s)
     }

@@ -114,6 +114,11 @@ fn resolve_redirect_url(base_url: &str, location: &str) -> String {
 impl OciTransport for WorkerFetchTransport {
     type BodyStream = LocalBoxStream<'static, Result<Bytes, TransportError>>;
 
+    fn retries_head_internally(&self) -> bool {
+        // HEAD 在每一跳调用 fetch_with_retry，元数据 GET 仍由客户端重试。
+        true
+    }
+
     async fn head_with_headers(
         &self,
         url: &str,
