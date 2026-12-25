@@ -139,6 +139,25 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
 
 
     assert "test-ghcr" in subprocess.check_output([binary,"--version"],env=env,text=True)
+    # 仅同一次运行、同一个缓存目标的准备失败凭据可供后续尝试使用。
+    with TemporaryDirectory() as tmp:
+        scope, proof, reopened = (Path(tmp) / name for name in ("scope", "proof.enc", "reopened"))
+        scope.write_text('{"attempt":1,"job":"publish","receipts":{"x86_64-linux":1}}')
+        env.update(GITHUB_REPOSITORY="fixture/ci", NIXCACHE_ARTIFACT_KEY=base64.b64encode(os.urandom(32)).decode())
+        check("artifact", "seal", "preparation-failure", scope, proof)
+        env["GITHUB_RUN_ATTEMPT"] = "2"
+        check("artifact", "open", "diagnostic", proof, reopened, success=False)
+        for field, wrong in [("GITHUB_RUN_ID", "124"), ("NIXCACHE_REPO", "fixture/other")]:
+            saved = env[field]
+            env[field] = wrong
+            check("artifact", "open", "preparation-failure", proof, reopened, success=False)
+            env[field] = saved
+        assert not reopened.exists()
+        check("artifact", "open", "preparation-failure", proof, reopened)
+        assert reopened.read_bytes() == scope.read_bytes()
+        env["GITHUB_RUN_ATTEMPT"] = "1"
+        del env["GITHUB_REPOSITORY"], env["NIXCACHE_ARTIFACT_KEY"]
+
     for args in [("gc", "--check-permissions"), ("gc", "--dry-run"), ("delete-package", "--confirm"), ("gc", "--policy", "reachable")]:
         check(*args, success=False)
     assert not writes

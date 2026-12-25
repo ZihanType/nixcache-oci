@@ -76,6 +76,7 @@ runs:
       shell: bash
       run: node "$GITHUB_ACTION_PATH/../verify/summary.mjs" level
     - name: 在提交前保存加密计划
+      id: save-plan
       if: steps.plan.outputs.operation == 'commit'
       uses: actions/upload-artifact@v7
       with:
@@ -83,8 +84,34 @@ runs:
         path: ${{ runner.temp }}/plan.enc
         retention-days: 2
         if-no-files-found: error
+    # 这两个步骤必须在唯一的提交入口之前。提交或回读失败绝不能生成未提交凭据。
+    - name: 记录新计划尚未进入提交
+      id: preparation-failure
+      if: failure() && !cancelled()
+      shell: bash
+      env:
+        NIXCACHE_REPO: ${{ inputs.repo }}
+        NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
+      run: |
+        set -euo pipefail
+        umask 077
+        path="$RUNNER_TEMP/preparation-$GITHUB_RUN_ATTEMPT"
+        if [[ -s "$path.json" ]]; then
+          nixcache artifact seal preparation-failure "$path.json" "$path.enc"
+          echo 'saved=true' >> "$GITHUB_OUTPUT"
+        fi
+    - name: 保存未进入提交的加密凭据
+      if: failure() && !cancelled() && steps.preparation-failure.outputs.saved == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-preparation-failure-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/preparation-${{ github.run_attempt }}.enc
+        retention-days: 2
+        if-no-files-found: error
     - name: 按冻结清单提交或只读恢复
-      if: steps.plan.outputs.operation != 'published'
+      if: >-
+        success() && (steps.plan.outputs.operation == 'recover' ||
+        (steps.plan.outputs.operation == 'commit' && steps.save-plan.outcome == 'success'))
       shell: bash
       env:
         OPERATION: ${{ steps.plan.outputs.operation }}

@@ -70,6 +70,7 @@ pub enum Artifact {
 pub enum Purpose {
     Receipt,
     Plan,
+    PreparationFailure,
     Publication,
     Sample,
     Observation,

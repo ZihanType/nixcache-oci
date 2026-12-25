@@ -31,14 +31,37 @@ if jq -e --arg name "$plan" 'index($name) != null' <<< "$files" >/dev/null; then
   exit 0
 fi
 
-# 更早的构建用的是另一组回执。当前这组若已尝试发布却丢失计划，禁止重发。
+# 附件认证绑定仓库、运行和缓存目标。正文再绑定作业、本次尝试和各平台回执的来源。
+preparation_scope() {
+  jq -ncS --argjson attempt "$1" --arg job "$PUBLISH_JOB" --argjson receipts "$NIXCACHE_RECEIPT_ATTEMPTS" \
+    '{attempt:$attempt, job:$job, receipts:$receipts}'
+}
+refuse_republication() {
+  echo '::error::无法确认先前发布停在提交之前，禁止重复发布，请发起新运行。'
+  exit 1
+}
+
+# 回执不变时，逐次证明过去没有进入提交。历史断档、重复作业或一次不确定都必须停止。
 if (( GITHUB_RUN_ATTEMPT > attempt )); then
   jobs=$(gh api --paginate --slurp "$url/jobs?filter=all&per_page=100")
-  jq -e --arg name "$PUBLISH_JOB" --argjson current "$GITHUB_RUN_ATTEMPT" --argjson attempt "$attempt" '
+  failed=$(jq -er --arg name "$PUBLISH_JOB" --argjson current "$GITHUB_RUN_ATTEMPT" --argjson attempt "$attempt" '
     [.[].jobs[] | select(.run_attempt >= $attempt and .run_attempt < $current and .name == $name)] |
-    length > 0 and all(.conclusion == "skipped" or (.steps == [] and .runner_id == 0))' \
-    <<< "$jobs" >/dev/null || { echo '::error::缺少先前发布凭据，禁止重复发布，请发起新运行。'; exit 1; }
+    select((map(.run_attempt) | sort) == [range($attempt; $current)]) |
+    map(if .conclusion == "skipped" or (.steps == [] and .runner_id == 0) then empty
+        elif .status == "completed" and .conclusion == "failure" then .run_attempt
+        else error("无法确认先前发布状态") end) | join(" ")' <<< "$jobs") || refuse_republication
+  read -ra previous <<< "$failed"
+  for prior in "${previous[@]}"; do
+    evidence="nixcache-preparation-failure-attempt-$prior"
+    jq -e --arg name "$evidence" 'index($name) != null' <<< "$files" >/dev/null || refuse_republication
+    download "$evidence"
+    path="$RUNNER_TEMP/preparation-$prior"
+    nixcache artifact open preparation-failure "$path.enc" "$path.json"
+    preparation_scope "$prior" | cmp -s - "$path.json" || refuse_republication
+  done
 fi
+# 仅新计划写入范围。Action 只在进入提交步骤前失败时才会加密并交付凭据。
+preparation_scope "$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/preparation-$GITHUB_RUN_ATTEMPT.json"
 download nixcache-inputs
 nixcache artifact open inputs "$RUNNER_TEMP/input.enc" "$RUNNER_TEMP/input-id"
 export NIXCACHE_RECEIPTS_DIR="$RUNNER_TEMP/opened-receipts"
