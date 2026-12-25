@@ -40,13 +40,18 @@ function bytes(n) {
 export function render(s, totalMs) {
   const time = ms => (number(ms)/1000).toFixed(2)+' 秒';
   if (level(s.reason) !== s.level) throw Error('验收级别不一致');
+  const only = number(s.dependencyOnly.length);
+  const platforms = number(s.platforms);
+  if (!platforms || only > number(s.partialPlatforms) || s.partialPlatforms > platforms) throw Error('验收范围不一致');
   return [
     '### 原始快照验收','', '| 项目 | 结果 |','|---|---:|',
     '| 验收级别 | '+(s.level === 'full' ? '完整' : '轻量')+' |',
     '| 选择原因 | '+reasons[s.reason]+' |',
+    '| 验收范围 | '+platforms+' 个平台，其中 '+s.partialPlatforms+' 个构建未完成，'+only+' 个仅有构建依赖 |',
     '| 原始快照检查 | '+time(s.snapshotMs)+' |',
     '| 私有归档存在性检查 | '+number(s.privateCount)+' 个，'+time(s.headsMs)+' |',
     '| 平台探针验证 | '+time(s.probeMs)+' |',
+    only === platforms ? '| 运行时闭包 | 没有成功的系统根产物，无需恢复 |' :
     s.level === 'full' ? '| 运行时闭包恢复及验证 | '+time(s.runtimeMs)+' |' :
       '| 新上传运行时归档验证 | '+time(s.streamMs)+' |',
     '| 校验归档 | '+number(s.archives)+' 个 |',

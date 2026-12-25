@@ -27,7 +27,12 @@ case "$1 $2" in
     if [[ $3 == sample ]]; then test -z "\${NIXCACHE_INPUT_ID:-}"; fi
     cp "$4" "$5";;
   "artifact check-key") ;;
-  "capture --path") cp "$RUNNER_TEMP/raw" "$NIXCACHE_OUTPUT_RECEIPT";;
+  "capture --path")
+    if [[ -f "$RUNNER_TEMP/empty-fixture" ]]; then
+      echo empty > "$NIXCACHE_EMPTY_CAPTURE_FILE"
+    else
+      cp "$RUNNER_TEMP/raw" "$NIXCACHE_OUTPUT_RECEIPT"
+    fi;;
   "promote --plan") echo '{}' > "$3";;
   *) exit 2;;
 esac
@@ -82,10 +87,13 @@ test('新构建回执可以创建新计划，仅重跑发布仍读取原记录',
   }
 });
 
-for (const observe of [true,false]) {
-  test('签名回执清理前生成样本，统计缺失不阻断交付 '+observe, t => {
+for (const outcome of ['complete','partial','empty']) {
+  test('签名回执交付前区分有产物、无产物和统计缺失 '+outcome, t => {
     const {dir,read,put,env} = runner(t,'capture');
-    const raw=JSON.stringify({system:'x86_64-linux',capture:{paths:[],runtime:[]},outcomes:{}});
+    const observe = outcome === 'complete';
+    const partial = outcome === 'partial' ? {derivations:['fixture'],outputs:['missing']} : undefined;
+    const raw=JSON.stringify({system:'x86_64-linux',capture:{paths:[],runtime:[],partial},outcomes:{}});
+    if (outcome === 'empty') put('empty-fixture','');
     put('raw',raw);
     put('input-id','test');
     put('reused.json','{}');
@@ -99,6 +107,11 @@ for (const observe of [true,false]) {
     const result=spawnSync('bash',[join(dir,'capture.sh')],{env,encoding:'utf8'});
     assert.equal(result.status,0,result.stderr);
     assert.equal(existsSync(env.NIXCACHE_OUTPUT_RECEIPT),false);
+    assert.equal(read('output'),'result='+outcome+'\n');
+    if (outcome === 'empty') {
+      assert.equal(existsSync(join(dir,'receipt-x86_64-linux.enc')),false);
+      return;
+    }
     assert.equal(read('receipt-x86_64-linux.enc'),raw);
     assert.equal(existsSync(join(dir,'sample-x86_64-linux.enc')),observe);
     if (!observe) return assert.match(result.stdout,/::warning::/);

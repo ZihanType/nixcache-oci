@@ -48,6 +48,10 @@ steps:
 | 增加 `--capture-mode roots-only` | `capture-mode: roots-only` | 只捕获根，不适用于完整闭包验收 |
 | 重复传 `--path /nix/store/...` | `paths` 每行一个路径 | 仅支持运行时闭包 |
 
+如果 `nix build --keep-going --json` 失败，标准输出可能为空。调用方可以从同一份构建输入取得本轮所有目标的 `drvPath`，把 `{"failedBuild":["/nix/store/…-target.drv"]}` 写入 `build-json` 文件，提供独立探针并选择 `build-closure`。工具只查询这些目标已实现的输出和构建依赖。成功目标仍有运行时闭包，其他产物按构建依赖验收。
+
+`actions/capture` 的 `result` 输出为 `complete`、`partial` 或 `empty`。前两种都必须成功保存完整回执。图中没有已实现输出时返回 `empty`，不上传源码、探针或回执。直接运行 CLI 遇到空捕获会报错。上传错误或校验失败时必须保留失败结论，禁止当作空捕获。
+
 构建由调用方控制。工具不扫描输出链接或构建前后的 store 差集，也不额外实现未返回的输出。需要构建依赖时，避免在捕获前清理 derivation 和已实现的工具。每轮使用独立的 `--output-receipt` 文件，默认写入 `receipt.json`。
 
 ## 官方缓存查询
@@ -79,7 +83,7 @@ steps:
 4. 在单独发布任务内调用 `actions/promote`，提供 `public-key`、与任务显示名一致的 `publish-job`、逗号分隔的参与平台 `systems` 和各平台生成回执时的尝试编号 `receipt-attempts`，例如 `{"x86_64-linux":2,"aarch64-darwin":1}`。Action 从本轮 `nixcache-inputs` 下载 `input.enc` 并校验平台回执，保存加密计划后提交生产清单。提交成功后保存独立发布记录。
 5. 在只读任务安装 Nix 和匹配版本的工具，给 `actions/verify` 传入相同的 `systems`、`receipt-attempts`、`repo`、`public-key` 和 `artifact-key`。只需 `packages: read` 与 `actions: read`。按原始快照核对私有路径、签名及归档大小，每个平台的独立探针都从空文件缓存验收。仅允许索引中缺失且有可信官方签名的路径从官方缓存下载。
 
-重跑构建产生新回执时，按最新构建尝试编号保存一组新的发布凭据。沿用同一输入中未重跑平台的有效回执。只重试发布或验收时传递原编号，沿用同一组凭据。
+重跑构建产生新回执时，按最新构建尝试编号保存一组新的发布凭据。沿用同一输入中未重跑平台的有效回执。只重试发布或验收时传递原编号，沿用同一组凭据。仅有构建依赖的平台也要校验独立探针，摘要会明确说明缺少系统根产物。
 
 ### 选择验收级别
 
@@ -97,7 +101,7 @@ steps:
 
 在互斥的自动化环境中，`nixcache promote --plan plan.json` 只准备不可变层。计划含私有数据，使用 `artifact seal plan` 加密并持久化后，才可执行一次 `nixcache publication commit --input plan.json --output publication.json`。恢复用 `publication recover`，读取材料用 `publication inspect --input publication.json --output new-directory`。这些命令绑定原始 `GITHUB_RUN_ID`。直接调用 `promote --receipt` 适用于不需要跨任务恢复的本机发布。
 
-捕获时需提供非空的 `input-id-file`，CLI 协调发布时使用 `NIXCACHE_INPUT_ID` 和 `NIXCACHE_EXPECT_SYSTEMS`，且每个平台必须恰有一份带构建结果、运行时闭包、运行尝试和独立探针的回执，首次发布也一样。工具核对本轮与已发布内容。相同哈希下的完整路径、NAR 散列、未压缩大小或引用集合冲突会拒绝整轮发布。复用早先尝试的回执时额外检查归档。输入变化、回执过时或归档失效时应整轮重建。
+捕获时需提供非空的 `input-id-file`，CLI 协调发布时使用 `NIXCACHE_INPUT_ID` 和 `NIXCACHE_EXPECT_SYSTEMS`，并通过 `NIXCACHE_RECEIPT_ATTEMPTS` 核对每份回执的来源尝试。每个参与平台必须恰有一份带构建证据和独立探针的回执，首次发布也一样。工具核对本轮与已发布内容。相同哈希下的完整路径、NAR 散列、未压缩大小或引用集合冲突会拒绝整轮发布。复用早先尝试的回执时额外检查归档。输入变化、回执过时或归档失效时应整轮重建。
 
 生产入口为 `cache-index`。同一 OCI 清单依次引用 v10 根索引、v2 账本层及 32 个逻辑分片中非空的内容层。读取端不下载账本。元数据采用带字段名的 MessagePack 和 Zstandard 压缩，回执仍为 JSON。纯续期不重写未变化的分片。
 

@@ -85,7 +85,7 @@ pub async fn run_capture(opts: &CaptureOptions<'_>) -> Result<(), BuilderError> 
         Default::default(),
     )?;
     let progress = Progress::capture_stdout().with_transport(oci.transport().clone());
-    let closure_res = progress
+    let Some(closure_res) = progress
         .wait(
             "计算捕获闭包",
             capture_inputs(
@@ -95,7 +95,14 @@ pub async fn run_capture(opts: &CaptureOptions<'_>) -> Result<(), BuilderError> 
                 &mut capture,
             ),
         )
-        .await?;
+        .await?
+    else {
+        // 只有明确声明构建失败且图内没有任何已实现输出时才允许跳过。正常捕获缺回执仍报错。
+        let marker = Env::get_path("NIXCACHE_EMPTY_CAPTURE_FILE")
+            .ok_or_else(|| invalid("failed build has no realised outputs"))?;
+        write(marker, b"empty\n").await?;
+        return Ok(());
+    };
     capture.paths = closure_res.items;
     capture.validate_probe()?;
     info!(

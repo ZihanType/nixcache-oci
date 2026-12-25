@@ -23,7 +23,7 @@ inputs:
     description: 每行一个已实现的 Store 路径，只能用于运行时闭包
     default: ''
   build-json:
-    description: 从 nix build --json 结果读取根产物，范围由 capture-mode 指定
+    description: 读取 nix build --json 或包含 failedBuild 目标列表的失败构建报告
     default: ''
   probe:
     description: 必须本轮新上传的探针路径
@@ -53,6 +53,10 @@ inputs:
     description: 'GitHub token with package write permissions'
     required: false
     default: ${{ github.token }}
+outputs:
+  result:
+    description: 完整构建 complete、部分构建 partial 或没有可发布产物 empty
+    value: ${{ steps.capture.outputs.result }}
 runs:
   using: 'composite'
   steps:
@@ -78,6 +82,7 @@ runs:
         "${{ github.action_path }}/../install/install.sh"
 
     - name: 捕获并上传签名产物
+      id: capture
       shell: bash
       env:
         METRICS: ${{ inputs.metrics }}
@@ -125,8 +130,17 @@ runs:
           if [[ -L "$PROBE" ]]; then PROBE=$(readlink "$PROBE"); fi
           args+=(--probe "$PROBE")
         fi
+        export NIXCACHE_EMPTY_CAPTURE_FILE="$RUNNER_TEMP/empty-$NIXCACHE_SYSTEM"
+        test ! -e "$NIXCACHE_EMPTY_CAPTURE_FILE"
         bash "$GITHUB_ACTION_PATH/../private-run.sh" capture nixcache capture "${args[@]}"
+        if [[ -f "$NIXCACHE_EMPTY_CAPTURE_FILE" ]]; then
+          test ! -e "$NIXCACHE_OUTPUT_RECEIPT"
+          grep -qx empty "$NIXCACHE_EMPTY_CAPTURE_FILE"
+          echo 'result=empty' >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
         nixcache artifact seal receipt "$NIXCACHE_OUTPUT_RECEIPT" "$RUNNER_TEMP/receipt-$NIXCACHE_SYSTEM.enc"
+        jq -er 'if .capture.partial then "result=partial" else "result=complete" end' "$NIXCACHE_OUTPUT_RECEIPT" >> "$GITHUB_OUTPUT"
         # EXIT 会清理明文回执，必须在当前步骤生成样本。样本不依赖短期输入附件。
         if [[ "${NIXCACHE_OBSERVE:-}" == true ]]; then
           unset NIXCACHE_INPUT_ID
@@ -136,6 +150,7 @@ runs:
           fi
         fi
     - name: Upload Build Receipt Artifact
+      if: steps.capture.outputs.result != 'empty'
       uses: actions/upload-artifact@v7
       with:
         name: nixcache-receipt-${{ inputs.system }}

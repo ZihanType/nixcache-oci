@@ -9,7 +9,12 @@ IFS=, read -ra systems <<< "$NIXCACHE_EXPECT_SYSTEMS"
 for system in "${systems[@]}"; do
   [[ "$system" =~ ^[a-z0-9_]+-[a-z0-9_]+$ ]]
   for mode in probe runtime; do
-    if [[ $mode == runtime && $level != full ]]; then continue; fi
+    if [[ $mode == runtime ]]; then
+      if [[ $level != full ]]; then continue; fi
+      # 只认 inspect 根据有效回执给出的范围，探针始终独立验收。
+      scope=$(jq -er --arg s "$system" 'if .dependencyOnly | index($s) then "dependencies" else "runtime" end' "$1/stats.json")
+      if [[ $scope == dependencies ]]; then continue; fi
+    fi
     start=$(node -p 'Date.now()')
     args=()
     if [[ $mode == probe ]]; then args+=(--probe-only); fi

@@ -37,12 +37,22 @@ pub(crate) struct Capture {
     /// 仅由 --build-json 产生，发布时据此检查捕获范围和保留根。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build_json_mode: Option<CaptureMode>,
+    /// 构建失败时保留原目标及其预期输出。空运行时闭包只能用于已核实的部分发布。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial: Option<PartialBuild>,
     pub input: Option<String>,
     pub attempt: Option<u64>,
     pub probe: Option<String>,
     pub paths: Vec<NixPathInfoItem>,
     pub roots: Vec<String>,
     pub runtime: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PartialBuild {
+    pub derivations: Vec<String>,
+    pub outputs: Vec<String>,
 }
 
 pub(crate) fn attempt() -> Result<Option<u64>, BuilderError> {
@@ -278,14 +288,36 @@ impl Capture {
     }
 
     fn validate_closure(&self, gc_roots: &[StoreHash]) -> Result<(), BuilderError> {
-        if self.roots.is_empty() {
-            return Err(invalid("invalid capture scope or missing roots"));
-        }
         let paths = self
             .paths
             .iter()
             .map(|i| (&i.path, i))
             .collect::<HashMap<_, _>>();
+        if let Some(partial) = &self.partial {
+            if self.build_json_mode != Some(CaptureMode::BuildClosure)
+                || self.probe.is_none()
+                || paths.len() < 2
+                || partial.derivations.is_empty()
+                || partial
+                    .derivations
+                    .iter()
+                    .any(|p| !p.ends_with(".drv") || validate_store_path(p).is_err())
+                || partial.outputs.is_empty()
+                || partial
+                    .outputs
+                    .iter()
+                    .any(|p| validate_store_path(p).is_err())
+                || partial
+                    .outputs
+                    .iter()
+                    .filter(|p| paths.contains_key(*p))
+                    .ne(&self.roots)
+            {
+                return Err(invalid("invalid partial build evidence"));
+            }
+        } else if self.roots.is_empty() {
+            return Err(invalid("invalid capture scope or missing roots"));
+        }
         let mut reachable = HashSet::new();
         let mut pending = self.roots.iter().collect::<Vec<_>>();
         let roots_only = self.build_json_mode == Some(CaptureMode::RootsOnly);
@@ -382,10 +414,10 @@ pub(crate) async fn read_all<T: OciTransport + Clone>(
             && (!matches!(
                 c.build_json_mode,
                 Some(CaptureMode::RuntimeClosure | CaptureMode::BuildClosure)
-            ) || c.roots.is_empty()
-                || c.probe
-                    .as_ref()
-                    .is_none_or(|probe| !probes.insert(probe.clone()))
+            ) || c
+                .probe
+                .as_ref()
+                .is_none_or(|probe| !probes.insert(probe.clone()))
                 || c.attempt.is_none_or(|attempt| attempt == 0)
                 || c.attempt > current
                 || Env::get("GITHUB_RUN_ID").is_some_and(|id| {
@@ -578,6 +610,51 @@ mod tests {
         c.validate_closure(&all).unwrap();
         c.runtime.pop();
         assert!(c.validate_closure(&all).is_err());
+    }
+
+    #[test]
+    fn partial_capture_requires_a_build_graph_real_outputs_and_a_separate_probe() {
+        let dep = "/nix/store/11111111111111111111111111111111-dep".to_owned();
+        let probe = "/nix/store/22222222222222222222222222222222-probe".to_owned();
+        let missing = "/nix/store/33333333333333333333333333333333-root".to_owned();
+        let mut c = Capture {
+            build_json_mode: Some(CaptureMode::BuildClosure),
+            paths: [&dep, &probe]
+                .into_iter()
+                .map(|path| NixPathInfoItem {
+                    path: path.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            probe: Some(probe.clone()),
+            ..Default::default()
+        };
+        let all = ClosureEngine::extract_gc_roots(&[dep.clone(), probe.clone()]);
+        assert!(c.validate_closure(&all).is_err());
+        c.partial = Some(PartialBuild {
+            derivations: vec![format!("{missing}.drv")],
+            outputs: vec![missing],
+        });
+        c.validate_closure(&all).unwrap();
+        c.runtime.push(dep.clone());
+        assert!(c.validate_closure(&all).is_err());
+        c.roots.push(dep.clone());
+        assert!(c.validate_closure(&all).is_err());
+        c.partial.as_mut().unwrap().outputs.push(dep.clone());
+        c.validate_closure(&all).unwrap();
+        c.build_json_mode = Some(CaptureMode::RuntimeClosure);
+        assert!(c.validate_closure(&all).is_err());
+        c.build_json_mode = Some(CaptureMode::BuildClosure);
+        c.probe = None;
+        assert!(c.validate_closure(&all).is_err());
+        c.probe = Some(probe.clone());
+        c.paths.remove(0);
+        c.roots.clear();
+        c.runtime.clear();
+        assert!(
+            c.validate_closure(&ClosureEngine::extract_gc_roots(&[probe]))
+                .is_err()
+        );
     }
 
     #[test]

@@ -16,7 +16,7 @@ use crate::{
         CaptureMode, ClosureEngine, NixCli, STORE_PATH_BATCH_SIZE, closure::ClosureCandidateResult,
         driver::parse_path_info_items_typed,
     },
-    receipt::{Capture, Submission, content, trust},
+    receipt::{Capture, PartialBuild, Submission, content, trust},
     retention::invalid,
 };
 
@@ -25,6 +25,16 @@ struct BuildOutput {
     #[serde(rename = "drvPath")]
     drv: Option<String>,
     outputs: HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum BuildReport {
+    Complete(Vec<BuildOutput>),
+    Failed {
+        #[serde(rename = "failedBuild")]
+        derivations: Vec<String>,
+    },
 }
 
 async fn run(cmd: &mut Command) -> Result<String, BuilderError> {
@@ -40,12 +50,13 @@ async fn run(cmd: &mut Command) -> Result<String, BuilderError> {
     Ok(String::from_utf8_lossy(&out.stdout).into())
 }
 
-pub(crate) async fn requisites(inputs: &[String]) -> Result<BTreeSet<String>, BuilderError> {
+async fn query_paths(inputs: &[String], flags: &[&str]) -> Result<BTreeSet<String>, BuilderError> {
     let mut found = BTreeSet::new();
     // 分批限制命令行长度。只遍历本机已经实现的输出，不触发构建或代换。
     for chunk in inputs.chunks(STORE_PATH_BATCH_SIZE) {
         let result = run(Command::new("nix-store")
-            .args(["--query", "--requisites", "--include-outputs"])
+            .arg("--query")
+            .args(flags)
             .args(chunk))
         .await?;
         for path in result.lines().filter(|p| !p.ends_with(".drv")) {
@@ -54,6 +65,46 @@ pub(crate) async fn requisites(inputs: &[String]) -> Result<BTreeSet<String>, Bu
         }
     }
     Ok(found)
+}
+
+async fn requisites(inputs: &[String]) -> Result<BTreeSet<String>, BuilderError> {
+    query_paths(inputs, &["--requisites", "--include-outputs"]).await
+}
+
+/// 失败的 nix build 可能没有任何 JSON 输出。只从本轮目标图内找已实现的产物，
+/// 不重跑构建，不扫描整个 Store，也不把编译工具变成需要下载验收的系统根。
+async fn partial_inputs(
+    derivations: Vec<String>,
+    capture: &mut Capture,
+) -> Result<Vec<String>, BuilderError> {
+    if capture.build_json_mode != Some(CaptureMode::BuildClosure)
+        || capture.probe.is_none()
+        || derivations.is_empty()
+        || derivations
+            .iter()
+            .any(|p| !p.ends_with(".drv") || validate_store_path(p).is_err())
+    {
+        return Err(invalid(
+            "partial capture requires build-closure, derivations and an independent probe",
+        ));
+    }
+    let paths = requisites(&derivations).await?;
+    let outputs = query_paths(&derivations, &["--outputs"]).await?;
+    if outputs.is_empty() {
+        return Err(invalid("missing target outputs"));
+    }
+    capture.roots = outputs.intersection(&paths).cloned().collect();
+    // 单纯的源码输入在构建开始前就存在，不能只靠这些文件和探针发布空结果。
+    if capture.roots.is_empty()
+        && paths.is_subset(&query_paths(&derivations, &["--requisites"]).await?)
+    {
+        return Ok(Vec::new());
+    }
+    capture.partial = Some(PartialBuild {
+        derivations,
+        outputs: outputs.into_iter().collect(),
+    });
+    Ok(paths.into_iter().collect())
 }
 
 /// 构建结果只提供输入。仅构建闭包需要能定位 derivation。
@@ -93,11 +144,29 @@ pub(crate) async fn capture_inputs(
     paths: &[String],
     mode: CaptureMode,
     capture: &mut Capture,
-) -> Result<ClosureCandidateResult, BuilderError> {
-    let (roots, mut derivations) = match (file, paths.is_empty()) {
+) -> Result<Option<ClosureCandidateResult>, BuilderError> {
+    let mut gc_roots = match (file, paths.is_empty()) {
         (Some(file), true) => {
             capture.build_json_mode = Some(mode);
-            build_inputs(from_slice(&fs::read(file).await?)?, mode)?
+            match from_slice(&fs::read(file).await?)? {
+                BuildReport::Complete(outputs) => {
+                    let (roots, mut derivations) = build_inputs(outputs, mode)?;
+                    capture.roots = roots;
+                    if mode == CaptureMode::BuildClosure {
+                        derivations.extend(capture.roots.iter().cloned());
+                        requisites(&derivations).await?.into_iter().collect()
+                    } else {
+                        capture.roots.clone()
+                    }
+                }
+                BuildReport::Failed { derivations } => {
+                    let paths = partial_inputs(derivations, capture).await?;
+                    if paths.is_empty() {
+                        return Ok(None);
+                    }
+                    paths
+                }
+            }
         }
         (None, false) if mode == CaptureMode::RuntimeClosure => {
             let mut roots = BTreeSet::new();
@@ -105,7 +174,8 @@ pub(crate) async fn capture_inputs(
                 validate_store_path(path)?;
                 roots.insert(path.clone());
             }
-            (roots.into_iter().collect(), Vec::new())
+            capture.roots = roots.into_iter().collect();
+            capture.roots.clone()
         }
         _ => {
             return Err(invalid(
@@ -113,22 +183,18 @@ pub(crate) async fn capture_inputs(
             ));
         }
     };
-    capture.roots = roots;
-    let mut gc_roots = capture.roots.clone();
     if let Some(probe) = &capture.probe {
         validate_store_path(probe).map_err(|_| invalid("invalid probe"))?;
     }
 
     // 探针独立捕获，不能把它或构建工具混入待验收的运行时闭包。
-    let mut items = if mode == CaptureMode::RootsOnly {
+    let mut items = if mode == CaptureMode::RootsOnly || capture.roots.is_empty() {
         Vec::new()
     } else {
         NixCli.get_recursive_path_infos(&capture.roots).await?
     };
     capture.runtime = items.iter().map(|i| i.path.clone()).collect();
     if mode == CaptureMode::BuildClosure {
-        derivations.extend(gc_roots);
-        gc_roots = requisites(&derivations).await?.into_iter().collect();
         // 枚举构建工具时排除的 .drv 也可能是实际运行时依赖。
         gc_roots.extend(
             capture
@@ -172,10 +238,10 @@ pub(crate) async fn capture_inputs(
     }
     items.extend(extra);
     items.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    Ok(ClosureCandidateResult {
+    Ok(Some(ClosureCandidateResult {
         items,
         active_gc_roots: ClosureEngine::extract_gc_roots(&gc_roots),
-    })
+    }))
 }
 
 pub async fn verify(

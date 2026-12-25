@@ -357,6 +357,86 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         writes.clear()
         check("init")
         assert not writes and tags == published
+
+        # 唯一系统根构建失败时，已经实现的依赖仍须能提交、验收和在下次捕获中复用。
+        # 使用真实 Nix 的无外部输入目标图，回环注册表上不应出现无关产物。
+        env["NIX_CONFIG"] += "\nsandbox = false\n"
+        env.update(NIXCACHE_EXPECT_SYSTEMS=systems[0], GITHUB_RUN_ATTEMPT="2")
+        (root / "flake.nix").write_text("""{
+          outputs = { self }: let
+            target = name: script: inputs: builtins.derivation ({
+              inherit name;
+              system = "x86_64-linux";
+              builder = "/bin/sh";
+              args = [ "-c" script ];
+            } // inputs);
+            dep = target "working-dependency" "echo ready >$out" {};
+          in { test = {
+            inherit dep;
+            failed = target "failed-root" "exit 1" { inherit dep; };
+            working = target "working-root" "echo $dep >$out" { inherit dep; };
+            empty = target "source-only-root" "exit 1" { src = builtins.toFile "input" "test"; };
+          }; };
+        }""")
+        flake = f"path:{root}#test"
+        targets = json.loads(subprocess.check_output([
+            "nix", "eval", "--json", flake, "--apply",
+            "builtins.mapAttrs (_: d: { inherit (d) drvPath; output = d.outPath; })"
+        ], env=env))
+        build = subprocess.run(["nix", "build", "--keep-going", "--no-link", "--json", flake + ".failed"],
+                               env=env, capture_output=True, timeout=40)
+        dep = targets["dep"]["output"]
+        assert build.returncode != 0 and Path(dep).read_text().strip() == "ready", build.stderr
+        probe = store_path("partial-probe")
+        partial_receipt = root / "partial-receipt.json"
+        args = (*capture, "--system", systems[0], "--probe", probe, "--output-receipt", partial_receipt)
+        partial = (*args, "--capture-mode", "build-closure")
+        marker = root / "empty"
+        env["NIXCACHE_EMPTY_CAPTURE_FILE"] = str(marker)
+        for invalid in [[], [dep], [targets["failed"]["drvPath"], "invalid"]]:
+            result.write_text(json.dumps({"failedBuild": invalid}))
+            check(*partial, success=False)
+            assert not marker.exists() and not partial_receipt.exists()
+        result.write_text(json.dumps({"failedBuild": [targets["empty"]["drvPath"]]}))
+        check(*args, success=False)
+        check(*partial)
+        assert marker.read_text() == "empty\n" and not partial_receipt.exists() and not writes
+        del env["NIXCACHE_EMPTY_CAPTURE_FILE"]
+        result.write_text(json.dumps({"failedBuild": [targets["failed"]["drvPath"]]}))
+        check(*partial)
+        receipt = json.loads(partial_receipt.read_bytes())
+        assert not receipt["capture"]["roots"] and not receipt["capture"]["runtime"]
+        assert {p["path"] for p in receipt["capture"]["paths"]} == {dep, probe}
+        dep_hash = Path(dep).name[:32]
+        assert receipt["outcomes"][dep_hash]["kind"] == "uploaded"
+        partial_plan, partial_record = root / "partial-plan", root / "partial-record"
+        env["NIXCACHE_VERIFICATION"] = "manual"
+        env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps({systems[0]: 1})
+        check("promote", "--receipt", partial_receipt, "--plan", partial_plan, success=False)
+        assert not partial_plan.exists()
+        env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps({systems[0]: 2})
+        check("promote", "--receipt", partial_receipt, "--plan", partial_plan)
+        expected = json.loads(partial_plan.read_bytes())["digest"]
+        created[expected] = datetime.now(timezone.utc).isoformat()
+        check("publication", "commit", "--input", partial_plan, "--output", partial_record)
+        writes.clear()
+        check("publication", "inspect", "--input", partial_record, "--output", root / "partial-verified")
+        stats = json.loads((root / "partial-verified/stats.json").read_bytes())
+        assert stats["dependencyOnly"] == [systems[0]] and stats["partialPlatforms"] == 1
+        assert stats["archives"] == 1 and stats["privateCount"] == 2 and not writes
+        # 同一运行重跑。有实际成功的根时，按它的运行时闭包验收，旧依赖命中前一快照。
+        env["GITHUB_RUN_ATTEMPT"] = "3"
+        env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps({systems[0]: 3})
+        check("publication", "inspect", "--input", partial_record, "--output", root / "wrong-attempt", success=False)
+        del env["NIXCACHE_RECEIPT_ATTEMPTS"]
+        subprocess.run(["nix", "build", "--no-link", flake + ".working"], check=True, env=env)
+        result.write_text(json.dumps({"failedBuild": [targets[n]["drvPath"] for n in ["failed", "working"]]}))
+        check(*capture, "--system", systems[0], "--probe", store_path("new-probe"),
+              "--output-receipt", partial_receipt, "--capture-mode", "build-closure")
+        receipt = json.loads(partial_receipt.read_bytes())
+        assert receipt["capture"]["roots"] == [targets["working"]["output"]]
+        assert set(receipt["capture"]["runtime"]) == {dep, targets["working"]["output"]}
+        assert receipt["outcomes"][dep_hash]["kind"] == "reused"
     writes.clear()
     check(*delete, "--dry-run")
     assert "cache-index" in tags and not writes

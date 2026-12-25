@@ -256,8 +256,16 @@ async fn inspect<T: OciTransport + Clone>(
     let heads_ms = heads.elapsed().as_millis();
     let download = Instant::now();
     let stream_bytes = downloads.verify(oci).await?;
+    // 只有已核验的部分回执可以没有系统根。仍须下载每个平台的独立探针。
+    let dependency_only = submissions
+        .iter()
+        .filter(|s| s.capture.partial.is_some() && s.capture.roots.is_empty())
+        .map(|s| s.receipt.system.to_string())
+        .collect::<Vec<_>>();
     let stats = json!({
         "reason": reason, "level": if reason.full() { "full" } else { "light" },
+        "dependencyOnly": dependency_only, "platforms": submissions.len(),
+        "partialPlatforms": submissions.iter().filter(|s| s.capture.partial.is_some()).count(),
         "peakBytes":selection.peak_bytes,"archives":archives,"privateCount":private_count,
         "snapshotMs":snapshot_ms, "headsMs":heads_ms,
         "streamMs":download.elapsed().as_millis(), "streamBytes":stream_bytes,

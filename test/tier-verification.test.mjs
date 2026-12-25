@@ -28,6 +28,7 @@ test('轻量不清盘，完整仅在估算不足时清理并复查', () => {
 
 test('摘要只输出筛选后的级别、汇总值和固定原因', () => {
   const stats = { level:'light',reason:'covered',archives:2,privateCount:6,snapshotMs:1,
+    platforms:2,partialPlatforms:0,dependencyOnly:[],
     headsMs:3,streamMs:8,streamBytes:1024,probeMs:6,runtimeMs:0,proxyBytes:1024,
     cleaned:false,cleanupMs:0,raw:'private-marker' };
   const summary = render(stats,1234);
@@ -35,6 +36,9 @@ test('摘要只输出筛选后的级别、汇总值和固定原因', () => {
   assert.match(summary,/轻量/);
   assert.match(summary,/1.23 秒/);
   assert.doesNotMatch(summary,/private-marker/);
+  const partial = {...stats,partialPlatforms:2,dependencyOnly:['linux','darwin']};
+  assert.match(render(partial,1234),/没有成功的系统根产物/);
+  assert.throws(()=>render({...partial,partialPlatforms:1},1234),/范围不一致/);
   assert.throws(()=>render({...stats,archives:'secret'},1));
   assert.throws(()=>render({...stats,level:'full'},1));
 });
@@ -53,7 +57,10 @@ test('恢复计划沿用冻结级别。轻量只复制双平台探针，完整�
   put('nixcache','#!/bin/sh\nprintf "%s\\n" "$*" >> "$RUNNER_TEMP/calls"\n');
   put('curl','#!/bin/sh\necho \'{"nar_bytes":1024}\'\n');
   const summary = mode=>execFileSync(process.execPath,['actions/verify/summary.mjs',mode],{env});
-  for (const [reason,mode] of [['regular','light'],['daily','full']]) {
+  for (const [reason,mode,only] of [
+    ['regular','light',[]],['daily','full',[]],['daily','full',['x86_64-linux']],
+    ['daily','full',['x86_64-linux','aarch64-darwin']],
+  ]) {
     put('calls','');
     put('out','');
     put('summary','');
@@ -63,11 +70,13 @@ test('恢复计划沿用冻结级别。轻量只复制双平台探针，完整�
     summary('level');
     assert.equal(read('out'),'level='+mode+'\n');
     put('verification/stats.json', JSON.stringify({level:mode,reason,peakBytes:1,archives:2,
+      platforms:2,partialPlatforms:only.length,dependencyOnly:only,
       privateCount:2,streamMs:1,streamBytes:0,headsMs:1,snapshotMs:1}));
     // 夹具只执行下载和摘要，绝不清理宿主机。
     execFileSync('bash',['actions/verify/download.sh',data],{env});
     const calls = read('calls').trim().split('\n');
-    assert.equal(calls.length,mode === 'light' ? 2 : 4);
+    assert.equal(calls.length,mode === 'light' ? 2 : 4-only.length);
+    for (const system of only) assert.ok(calls.filter(c=>c.includes(system)).every(c=>c.includes('--probe-only')));
     assert.equal(calls.filter(s=>s.includes('--probe-only')).length,2);
     assert.equal(new Set(calls.map(c=>c.split('--to ')[1])).size,calls.length);
     summary('report');

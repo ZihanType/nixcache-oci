@@ -116,7 +116,7 @@ pub struct CaptureArgs {
     #[arg(long, env = "NIXCACHE_CHECK_OFFICIAL_CACHE", default_value_t = true, action = ArgAction::Set)]
     pub check_official_cache: bool,
 
-    /// 从 nix build --json 读取根产物，捕获范围由 --capture-mode 决定
+    /// 读取 nix build --json，失败时可用 failedBuild 提供本轮目标的 derivation 路径列表
     #[arg(long)]
     pub build_json: Option<PathBuf>,
     #[arg(long, requires = "build_json")]
