@@ -1,0 +1,26 @@
+name: 验证 Nix 接入
+on:
+  push:
+    paths: ['flake.nix', 'nix/**', '.github/workflows/nix-integration.yml']
+  pull_request:
+    paths: ['flake.nix', 'nix/**', '.github/workflows/nix-integration.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v32
+      - name: 检查无外部输入的 Flake 和引导命令
+        run: |
+          nix flake check --no-build "path:."
+          nix-instantiate --parse nix/home-manager.nix > /dev/null
+          nix-instantiate --parse nix/package.nix > /dev/null
+          shellcheck nix/*.sh
+          python3 nix/tests/cache-control.py
+      - name: 在独立 daemon 验证本机代理访问和构建限制
+        run: python3 nix/tests/cache-daemon.py

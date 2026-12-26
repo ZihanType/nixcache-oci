@@ -2,6 +2,8 @@
 
 将签名的 Nix 二进制缓存保存在 GitHub Container Registry。用 `nixcache` 捕获已有构建结果、发布索引和维护缓存。个人设备通过[本地代理](docs/operations.md#个人设备)读取私有缓存和官方上游，CI 按任务临时启动代理。
 
+Nix 项目可直接使用[发行包、Home Manager 用户服务和首次部署入口](nix/README.md)。
+
 ## 构建和安装
 
 GitHub 工作流可用 [`actions/install`](actions/install/action.yml) 安装预编译的 `nixcache`。本地从源码安装时，在本仓库根目录使用 Rust `stable` 和 Cargo。
