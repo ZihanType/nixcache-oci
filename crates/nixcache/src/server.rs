@@ -16,6 +16,7 @@ use crate::options::{
 
 mod download;
 mod error;
+mod health;
 mod index;
 mod partial;
 mod personal;
@@ -44,6 +45,10 @@ pub struct Args {
     /// 仅监听本机，用系统凭据库访问 GHCR，生成独立的本地 netrc
     #[arg(long,conflicts_with_all=["github_token","index_dir"])]
     personal: bool,
+
+    /// 项目独立固定的缓存签名公钥，个人代理在返回元数据前验签
+    #[arg(long, requires = "personal", required_if_eq("personal", "true"))]
+    trusted_key: Option<String>,
 
     /// 引导时通过匿名管道临时提供只读令牌
     #[arg(long, requires = "personal")]
@@ -205,7 +210,10 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
         app = app.layer(Extension(Downloads::new(store)))
     }
     if let Some(session) = &session {
-        app = session.protect(app)
+        let key = args
+            .trusted_key
+            .ok_or(ProxyError::Personal("个人代理需要 --trusted-key"))?;
+        app = session.protect(health::ReadHealth::monitor(app, key))
     }
     info!("Listening on http://{}", addr);
     let serve = async move {

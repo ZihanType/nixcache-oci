@@ -51,11 +51,23 @@ done
 
 # 常用的构建、开发与运行命令走保护入口，其他子命令直接交还给 Nix。
 if [[ $mode == raw ]]; then
-  action=
+  action='' skip=0
   for arg in "$@"; do
+    # 例如 --store daemon 的值并非 daemon 子命令。仅解析命令前缀，不读取被运行程序的参数。
+    if ((skip)); then skip=$((skip - 1)); continue; fi
     case "$arg" in
       --help|-h|--version) exec "$nix_bin" "$@" ;;
-      build|develop|shell|run|print-dev-env|profile|flake) action=$arg; break ;;
+      --option|--arg|--argstr|--override-input) skip=2; continue ;;
+      --store|--eval-store|--log-format|--system|--extra-experimental-features|--experimental-features|-I) skip=1; continue ;;
+      -*) continue ;;
+    esac
+    case "$action $arg" in
+      'flake check'|'profile install'|'profile add'|'profile upgrade') action=$arg; break ;;
+      'flake '*|'profile '*) exec "$nix_bin" "$@" ;;
+    esac
+    case "$arg" in
+      flake|profile) action=$arg ;;
+      build|develop|shell|run|print-dev-env) action=$arg; break ;;
       eval|config|hash|store|daemon|path-info|log|registry|search|repl|copy) break ;;
     esac
   done
@@ -63,9 +75,7 @@ if [[ $mode == raw ]]; then
     --help|-h) exec "$nix_bin" "$@" ;;
   esac
   case "$action" in
-    flake) [[ " $* " == *" flake check "* ]] || exec "$nix_bin" "$@" ;;
-    profile) [[ " $* " =~ " profile "(install|add|upgrade)" " ]] || exec "$nix_bin" "$@" ;;
-    '') exec "$nix_bin" "$@" ;;
+    ''|flake|profile) exec "$nix_bin" "$@" ;;
   esac
 fi
 [[ -n $mode ]] || fail '缺少操作'
@@ -97,12 +107,15 @@ repo=$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')
 index="$HOME/.cache/nixcache-proxy/$repo"
 port=$service_port
 pid='' tmp=''
-cleanup() {
+stop_proxy() {
   if [[ -n "$pid" ]]; then
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     pid=
   fi
+}
+cleanup() {
+  stop_proxy
   if [[ -n "$tmp" ]]; then
     for file in "$tmp/nixcache" "$tmp/nixcache-before-build"; do
       if [[ -f $file ]]; then rm -- "$file"; fi
@@ -115,7 +128,7 @@ trap 'exit 130' INT TERM HUP
 
 start_proxy() {
   local -a args
-  args=(proxy --personal --port "$port" --repo "$repo" --upstream "$official" --segments "$segments")
+  args=(proxy --personal --port "$port" --repo "$repo" --trusted-key "$key" --upstream "$official" --segments "$segments")
   if [[ $segments == disk ]]; then
     args+=(--partial-dir "$directory" --disk-limit-mib "$limit")
   fi
@@ -166,9 +179,9 @@ if [[ $mode == bootstrap ]]; then
   tmp=$(mktemp -d)
   system=$(run_client eval --raw --impure --expr builtins.currentSystem)
   release=$(cd "$(dirname "$0")/.." && pwd -P)/release-manifest.json
-  asset=$(RELEASE_MANIFEST="$release" SYSTEM_NAME="$system" run_client eval --impure --raw --file "$project/nixcache.nix" --apply '
-    c: let
-      manifest = c.release or (builtins.fromJSON (builtins.readFile (builtins.getEnv "RELEASE_MANIFEST")));
+  asset=$(RELEASE_MANIFEST="$release" SYSTEM_NAME="$system" run_client eval --impure --raw --expr '
+    let
+      manifest = builtins.fromJSON (builtins.readFile (builtins.getEnv "RELEASE_MANIFEST"));
       a = builtins.getAttr (builtins.getEnv "SYSTEM_NAME") manifest.nixcache; in a.url + "\n" + a.hash')
   { read -r url; read -r hash; } <<< "$asset"
   [[ $url == https://* && $hash == sha256-* ]] || fail '发行清单无效'
@@ -184,11 +197,8 @@ if [[ $mode == bootstrap ]]; then
   # 引导时系统代次尚未建立。临时钩子只固化可执行文件、端口及凭据文件路径。
   {
     printf '%s\n' '#!/bin/bash' 'set -eu'
-    # shellcheck disable=SC2016
-    printf 'state=$(%q --disable --noproxy "*" -fsS --max-time 3 --netrc-file %q %q)\n' \
-      "$(command -v curl)" "$index/local-$port.netrc" "http://127.0.0.1:$port/_status"
-    # shellcheck disable=SC2016
-    printf '%s\n' '[[ "$state" == *\"remote_connected\":true* ]]'
+    printf 'set -- %q %q %q\n' "$(command -v curl)" "$index/local-$port.netrc" "http://127.0.0.1:$port/_status"
+    cat "$(dirname "$0")/before-build.sh"
   } > "$tmp/nixcache-before-build"
   chmod 700 "$tmp/nixcache-before-build"
   NIXCACHE_BUILD_CHECK=$(run_client store add --mode nar "$tmp/nixcache-before-build")
@@ -203,17 +213,21 @@ choose() {
   printf '本地代理或私有索引不可用，已停止。请检查服务、凭据和网络。\n' >&2
   [[ -t 0 ]] || exit 1
   ask '输入 r 重试、c 只用官方缓存、b 官方缓存并允许本地编译，其他输入退出'
-  case $answer in r) decision=proxy ;; c) decision=copy ;; b) decision=build ;; *) exit 1 ;; esac
+  case $answer in
+    r)
+      # 引导进程只在启动时读取凭据。重试必须让用户有机会修正无效的临时令牌。
+      if [[ $mode == bootstrap ]]; then stop_proxy; fi
+      decision=proxy ;;
+    c) decision=copy ;;
+    b) decision=build ;;
+    *) exit 1 ;;
+  esac
 }
 
 require_proxy() {
   while [[ $decision == proxy ]]; do
     if [[ $mode == bootstrap && ( -z $pid || ! -r $netrc ) ]]; then
-      if [[ -n $pid ]]; then
-        kill "$pid" 2>/dev/null || true
-        wait "$pid" 2>/dev/null || true
-        pid=
-      fi
+      stop_proxy
       if ! start_proxy; then choose; continue; fi
     fi
     if check_proxy; then return 0; fi
@@ -223,7 +237,8 @@ require_proxy() {
 
 set_options() {
   # 全量覆盖替代源，防止宿主之前的额外缓存绕过当前选择。
-  options="require-sigs = true
+  options="extra-experimental-features = nix-command flakes
+require-sigs = true
 fallback = false
 accept-flake-config = false
 extra-trusted-public-keys = $key"
@@ -260,6 +275,31 @@ $options" "$nix_bin" "$@"
   fi
 }
 
+# 用户级替代源、netrc 和构建钩子都需要 daemon 的信任。检查本次实际使用的 store。
+require_trust() {
+  local store='' arg trust
+  if [[ $mode == raw ]]; then
+    while (( $# )); do
+      arg=$1; shift
+      case $arg in
+        --store) store=${1:?缺少 store}; shift ;;
+        --store=*) store=${arg#*=} ;;
+        --option)
+          if [[ ${1:-} == store ]]; then store=${2:?缺少 store}; fi
+          shift 2 ;;
+        --|-c|--command) break ;;
+      esac
+    done
+  fi
+  if [[ -n $store ]]; then
+    trust=$(run_client store info --json --store "$store")
+  else
+    trust=$(run_client store info --json)
+  fi
+  [[ $trust =~ \"trusted\"[[:space:]]*:[[:space:]]*true ]] || fail 'Nix daemon 尚未信任当前用户，已停止。请核对 trusted-users、UID 和宿主 daemon 的配置是否已生效。'
+}
+
+if [[ $mode == raw || $mode == build ]]; then require_trust "$@"; fi
 require_proxy
 set_options
 if [[ $mode != raw ]]; then
@@ -289,13 +329,7 @@ copy_complete() {
   run_nix path-info --offline --recursive "$out" >/dev/null
 }
 prepare_copy() {
-  if [[ $mode == raw ]]; then
-    # 仅在 daemon 确认客户端受信任时依赖受限的构建钩子。
-    local trust
-    trust=$(run_client store info --json)
-    [[ $trust =~ \"trusted\"[[:space:]]*:[[:space:]]*true ]] || fail '无法确认 Nix 构建限制有效，已停止'
-    return
-  fi
+  if [[ $mode == raw ]]; then return; fi
   copy_complete "$target" || fail '官方缓存无法提供完整目标，未允许本地编译'
   if [[ $mode != build ]]; then
     copy_complete "$flake#packages.$platform.$app" || fail '缺少完整切换工具，已停止'
@@ -315,8 +349,12 @@ while true; do
   set_options
   if [[ $decision == copy ]]; then prepare_copy; fi
   if run_operation "$@"; then break; else status=$?; fi
-  # 普通构建错误按原状态返回。只有代理再次失联才询问，绝不自动重跑。
-  if [[ $decision != proxy ]] || check_proxy; then exit "$status"; fi
+  # 刷新成功会清除本轮读取失败。先检查分片和归档状态，避免根索引可读时漏掉故障。
+  if [[ $decision != proxy ]]; then exit "$status"; fi
+  if state=$(local_request /_status); then
+    [[ $state != *'"integrity_error":true'* ]] || fail '缓存内容校验失败，拒绝回源或编译'
+    if [[ $state == *'"remote_connected":true'* ]] && check_proxy; then exit "$status"; fi
+  fi
   printf '命令已返回错误。选择继续会重新执行本次命令。\n' >&2
   choose
   require_proxy

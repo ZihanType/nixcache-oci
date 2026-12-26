@@ -1,5 +1,5 @@
 //! 读取令牌与附件密钥使用不同的服务名。秘密只经过系统 API 或匿名管道。
-use std::error::Error;
+use std::{error::Error, result};
 
 #[cfg(not(target_os = "macos"))]
 use std::{
@@ -14,7 +14,7 @@ use security_framework::passwords::{
 
 use zeroize::Zeroizing;
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Result<T> = result::Result<T, Box<dyn Error>>;
 
 #[cfg(target_os = "macos")]
 pub(crate) fn save(service: &str, account: &str, value: &[u8]) -> Result<()> {

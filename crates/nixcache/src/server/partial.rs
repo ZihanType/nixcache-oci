@@ -30,6 +30,7 @@ pub(super) fn private(path: &Path, uid: u32) -> io::Result<()> {
 pub(super) struct Store {
     index: PathBuf,
     root: PathBuf,
+    identity: (u64, u64),
     limit: u64,
     ttl: Duration,
 }
@@ -66,6 +67,7 @@ impl Store {
         private(&root, uid)?;
         // 记录实际位置，换目录或注销时仍能找到此前的残片。
         let root = root.canonicalize()?;
+        let metadata = root.metadata()?;
         let roots = index.join("partial-roots");
         private(&roots, uid)?;
         let guard = lock(&index.join(".quota"))?;
@@ -78,6 +80,7 @@ impl Store {
         Ok(Self {
             index: index.to_owned(),
             root,
+            identity: (metadata.dev(), metadata.ino()),
             limit,
             ttl,
         })
@@ -89,8 +92,14 @@ impl Store {
         }
         let guard = lock(&self.index.join(".quota"))?;
         guard.lock()?;
+        // 内存盘可能在两次下载之间卸载。根目录不再是启动时的同一个目录时禁用落盘。
+        let metadata = self.root.symlink_metadata()?;
+        if (metadata.dev(), metadata.ino()) != self.identity {
+            return Ok(None);
+        }
         let dir = self.root.join(format!("{hash}-{size}"));
         let mut total = size;
+        let mut active_bytes = 0_u64;
         let mut candidates = Vec::new();
         for root in locations(&self.index)? {
             for entry in fs::read_dir(&root)? {
@@ -108,14 +117,20 @@ impl Store {
                     if path == dir {
                         return Ok(None);
                     }
+                    active_bytes = active_bytes.saturating_add(len);
                     total = total.saturating_add(len);
-                } else if modified.elapsed().unwrap_or_default() >= self.ttl {
+                } else if modified.elapsed().unwrap_or_default() >= self.ttl
+                    || !has_segments(&path)?
+                {
                     fs::remove_dir_all(path)?;
                 } else if path != dir {
                     total = total.saturating_add(len);
                     candidates.push((modified, path, len));
                 }
             }
+        }
+        if active_bytes > self.limit - size {
+            return Ok(None);
         }
         candidates.sort_by_key(|(modified, _, _)| *modified);
         for (_, path, len) in candidates {
@@ -128,7 +143,9 @@ impl Store {
         if total > self.limit {
             return Ok(None);
         }
-        fs::create_dir_all(&dir)?;
+        if !dir.try_exists()? {
+            fs::create_dir(&dir)?;
+        }
         let active = lock(&dir.join(".active"))?;
         active.try_lock()?;
         // 进程非正常退出可能留下未提交的临时分段。再次预留时先回收它们。
@@ -145,6 +162,15 @@ impl Store {
             _lock: active,
         }))
     }
+}
+
+fn has_segments(dir: &Path) -> io::Result<bool> {
+    for item in fs::read_dir(dir)? {
+        if item?.file_name().to_string_lossy().parse::<u64>().is_ok() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn archive_size(path: &Path) -> Option<u64> {
@@ -195,6 +221,13 @@ pub(super) fn clear(index: &Path) -> io::Result<(usize, usize)> {
 }
 
 impl Archive {
+    pub(super) fn contains(&self, start: u64, len: u64) -> bool {
+        self.dir
+            .join(start.to_string())
+            .metadata()
+            .is_ok_and(|m| m.len() == len)
+    }
+
     pub(super) fn read(&self, start: u64, len: u64) -> Option<Vec<u8>> {
         let path = self.dir.join(start.to_string());
         if path.metadata().ok()?.len() != len {
@@ -258,6 +291,28 @@ mod tests {
         assert!(!store.root.join(format!("{a}-6")).exists());
         drop(next);
         assert_eq!(clear(index.path()).unwrap(), (1, 0));
+    }
+
+    #[test]
+    fn impossible_reservation_preserves_idle_downloads_and_lost_mount_is_not_recreated() {
+        let index = tempdir().unwrap();
+        let store = Store::new(index.path(), None, 10, Duration::from_secs(60)).unwrap();
+        let active = store.reserve(&"a".repeat(52), 8).unwrap().unwrap();
+        let idle = "b".repeat(52);
+        store
+            .reserve(&idle, 1)
+            .unwrap()
+            .unwrap()
+            .save(0, b"x")
+            .unwrap();
+        assert!(store.reserve(&"c".repeat(52), 4).unwrap().is_none());
+        assert!(store.root.join(format!("{idle}-1/0")).exists());
+        drop(active);
+        fs::rename(&store.root, index.path().join("old")).unwrap();
+        assert!(store.reserve(&idle, 1).is_err());
+        assert!(!store.root.exists());
+        fs::create_dir(&store.root).unwrap();
+        assert!(store.reserve(&idle, 1).unwrap().is_none());
     }
 
     #[test]

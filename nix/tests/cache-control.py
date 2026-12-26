@@ -1,5 +1,6 @@
 """用临时用户、项目和本地伪服务验证部署与故障选择，不运行真实 sudo 或激活。"""
 
+import json
 import os
 import pty
 import shutil
@@ -49,7 +50,19 @@ class CacheControl(unittest.TestCase):
 echo "curl $*" >>"$LOG"
 case $* in
   *public-key*) echo "${KEY:-public-key}" ;;
-  *_refresh*) [[ -z "${DOWN:-}" && ! -e "$LOG.lost" ]] ;;
+  *_status*)
+    if [[ -e "$LOG.corrupt" ]]; then
+      echo '{"remote_connected":false,"integrity_error":true}'
+    elif [[ -e "$LOG.lost" || -e "$LOG.shard" ]]; then
+      echo '{"remote_connected":false}'
+    else
+      echo '{"remote_connected":true}'
+    fi ;;
+  *_refresh*)
+    if [[ -n ${REJECT_FIRST:-} && ! -e "$LOG.rejected" ]]; then
+      touch "$LOG.rejected"; exit 1
+    fi
+    [[ -z "${DOWN:-}" && ! -e "$LOG.lost" ]] ;;
 esac
 """,
         )
@@ -57,7 +70,12 @@ esac
             "nix",
             """
 case "$1 $2" in
-  'store info') echo '{"trusted":true}' ;;
+  'store info')
+    if [[ $* == *'--store rejected'* || -n ${UNTRUSTED:-} ]]; then
+      echo '{"trusted":false}'
+    else
+      echo '{"trusted":true}'
+    fi ;;
   'store add') exit 0 ;;
   'eval --impure'|'eval --raw'|'hash file')
     if [[ $* == *'#bootstrapTargets'* ]]; then
@@ -76,6 +94,10 @@ case "$1 $2" in
     fi
     echo "$NIX_CONFIG" >>"$LOG" ;;
   'build path:.#ordinary-error') exit 19 ;;
+  'build path:.#shard'|'build path:.#corrupt')
+    marker="$LOG.${2##*#}"
+    if [[ ! -e $marker ]]; then touch "$marker"; exit 1; fi
+    echo "$NIX_CONFIG" >>"$LOG" ;;
   *) printf 'nix %s\\n%s\\n' "$*" "$NIX_CONFIG" >>"$LOG" ;;
 esac
 """,
@@ -130,6 +152,42 @@ esac
         self.assertNotEqual(p.returncode, 0)
         self.assertNotIn("nix ", log)
 
+    def test_global_option_values_are_not_subcommands(self):
+        for args in [
+            ("--store", "daemon", "build", "path:."),
+            ("--option", "eval-system", "store", "run", "path:."),
+            ("--store", "daemon", "flake", "--offline", "check", "path:."),
+        ]:
+            p, log = self.raw(*args, env={"DOWN": "1"})
+            self.assertNotEqual(p.returncode, 0)
+            self.assertNotIn("nix ", log)
+        p, log = self.raw("--store", "daemon", "store", "info", env={"DOWN": "1"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("nix --store daemon store info", log)
+
+    def test_untrusted_user_cannot_submit_a_build(self):
+        for args in [
+            ("--store", "rejected", "build", "path:."),
+            ("build", "--store", "rejected", "path:."),
+            ("--option", "store", "rejected", "develop", "path:."),
+        ]:
+            p, log = self.raw(*args)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("trusted-users", p.stderr)
+            self.assertNotIn("nix ", log)
+        p, log = self.invoke(
+            CONTROL,
+            "--project",
+            self.root,
+            "--instance",
+            "new-lab",
+            "build",
+            env={"UNTRUSTED": "1"},
+        )
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("trusted-users", p.stderr)
+        self.assertNotIn("nix ", log)
+
     def test_retry_after_interruption_is_explicit(self):
         p, log = self.raw("build", "path:.#interrupted", answer="b")
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -142,6 +200,20 @@ esac
         self.assertEqual(p.returncode, 19, p.stderr)
         self.assertNotIn("example.invalid", log)
         self.assertNotIn("重新执行", p.stderr)
+
+    def test_read_failure_is_checked_before_refreshing_the_root(self):
+        p, log = self.raw("build", "path:.#shard", answer="b")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("重新执行", p.stderr)
+        self.assertIn("substituters = https://example.invalid", log)
+        self.assertEqual(log.count("/_refresh"), 1)
+
+    def test_integrity_failure_cannot_be_bypassed(self):
+        p, log = self.raw("build", "path:.#corrupt", answer="b")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("校验失败", p.stderr)
+        self.assertNotIn("重新执行", p.stderr)
+        self.assertNotIn("substituters = https://example.invalid", log)
 
     def test_decline_fallback(self):
         self.netrc.unlink()
@@ -177,11 +249,15 @@ esac
             self.assertNotEqual(p.returncode, 0)
             self.assertNotIn("nix run", log)
 
-    def test_new_project_and_local_binary(self):
+    def bootstrap_fixture(self):
         program = self.program(
             "fixture",
             """
 echo "fixture $*" >>"$LOG"
+if [[ $* == *--token-stdin* ]]; then
+  read -r credential
+  echo entered >>"$LOG"
+fi
 echo local > "$HOME/.cache/nixcache-proxy/other/repo/local-38102.netrc"
 exec sleep 20
 """,
@@ -191,13 +267,17 @@ exec sleep 20
             env=self.env,
             text=True,
         ).strip()
-        (self.root / "nixcache.nix").write_text(
-            '{ repo="Other/Repo"; publicKey="public-key"; upstream="https://example.invalid"; '
-            "port=38101; bootstrapPort=38102; release.nixcache.x86_64-linux = { "
-            'url="https://example.invalid/fixture"; hash="' + hash_value + '"; }; }'
+        tool = self.root / "tool"
+        scripts = tool / "nix"
+        scripts.mkdir(parents=True)
+        for script in ROOT.glob("*.sh"):
+            shutil.copy(script, scripts)
+        asset = {"url": "https://example.invalid/fixture", "hash": hash_value}
+        (tool / "release-manifest.json").write_text(
+            json.dumps({"nixcache": {"x86_64-linux": asset}})
         )
-        args = [
-            BOOT,
+        return program, [
+            scripts / "bootstrap.sh",
             "--project",
             self.root,
             "--instance",
@@ -213,10 +293,25 @@ exec sleep 20
             "--credentials",
             "stored",
         ]
+
+    def test_temporary_retry_reads_a_new_credential(self):
+        _, args = self.bootstrap_fixture()
+        args[-1] = "temporary"
+        p, log = self.invoke(
+            *args, answer="wrong\nr\ncorrect", env={"REJECT_FIRST": "1"}
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(log.count("entered"), 2)
+        self.assertNotIn("correct", log + p.stderr)
+
+    def test_new_project_and_local_binary(self):
+        program, args = self.bootstrap_fixture()
         p, log = self.invoke(*args)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("fixture proxy --personal --port 38102 --repo other/repo", log)
         self.assertIn("--disk-limit-mib 25", log)
+        self.assertIn("--trusted-key public-key", log)
+        self.assertIn("extra-experimental-features = nix-command flakes", log)
         self.assertIn(
             f"nix run path:{self.root}#custom-manager -- switch --example --flake path:{self.root}#result",
             log,

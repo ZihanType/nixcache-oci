@@ -1,6 +1,6 @@
 # 缓存操作手册
 
-本文适用于 v8.0.0。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
+本文适用于 v8.0.1。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
 
 ## 配置目标和签名
 
@@ -19,7 +19,7 @@ permissions:
   packages: write
 steps:
   - name: 初始化缓存
-    uses: ZihanType/nixcache-oci/actions/init@v8.0.0
+    uses: ZihanType/nixcache-oci/actions/init@v8.0.1
     env:
       NIXCACHE_REQUIRE_PRIVATE: 'true'
     with:
@@ -85,7 +85,7 @@ steps:
 
 重跑构建产生新回执时，按最新构建尝试编号保存一组新的发布凭据。沿用同一输入中未重跑平台的有效回执。只重试发布或验收时传递原编号。仅有构建依赖的平台也要校验独立探针，摘要会明确说明缺少系统根产物。
 
-读取 GHCR 元数据或用 HEAD 核对归档大小时，连接中断、超时和 HTTP 502、503、504、522、524 会按 250 毫秒和 500 毫秒的间隔最多重试两次。重试只针对失败的读取。权限、归档缺失和大小冲突仍按原规则处理。使用独立请求预算的盘点 不会叠加重试。
+读取 GHCR 元数据或用 HEAD 核对归档大小时，连接中断、超时和 HTTP 502、503、504、522、524 会按 250 毫秒和 500 毫秒的间隔最多重试两次。重试只针对失败的读取。权限、归档缺失和大小冲突仍按原规则处理。使用独立请求预算的盘点不会叠加重试。
 
 ### 选择验收级别
 
@@ -136,8 +136,10 @@ nixcache verify --receipt receipt.json --to "file://$destination"
 set -lx NIXCACHE_REPO owner/repo
 nixcache auth login
 nixcache auth status
-nixcache proxy --personal --segments disk --partial-dir "$HOME/.cache/downloads" --disk-limit-mib 5120
+nixcache proxy --personal --trusted-key "$NIXCACHE_PUBLIC_KEY" --segments disk --partial-dir "$HOME/.cache/downloads" --disk-limit-mib 5120
 ```
+
+通过 `--trusted-key` 提供独立核对的私有缓存公钥。官方上游使用 Nix 官方公钥。校验失败会阻止构建继续。
 
 个人代理仅监听 127.0.0.1。让 Nix 的用户配置使用 `http://127.0.0.1:37515` 和 `netrc-file = /用户主目录/.cache/nixcache-proxy/owner/repo/local-37515.netrc`。仓库名小写。监听时生成的 0600 文件只含本地随机口令。用已知的缓存公钥配置信任，保留签名检查。不要把私有代理配置给所有用户。切换凭据后服务管理器需重启代理。临时引导可以向 `--personal --token-stdin` 传匿名管道，凭据不写入系统凭据库。使用同一用户的 netrc 向 `/_refresh` 发 POST 强制访问生产索引，GET `/_status` 读取会话内的归档字节计数和连接状态。
 
@@ -196,7 +198,7 @@ permissions:
   actions: read
   contents: read
 steps:
-  - uses: ZihanType/nixcache-oci/actions/report@v8.0.0
+  - uses: ZihanType/nixcache-oci/actions/report@v8.0.1
     with:
       kind: metrics
       build-prefix: Build

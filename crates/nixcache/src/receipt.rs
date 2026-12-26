@@ -158,7 +158,7 @@ pub(crate) fn content(item: &NixPathInfoItem) -> Result<String, BuilderError> {
 pub(crate) const OFFICIAL_KEY: &str =
     "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
 
-fn verify_signature<'a>(
+pub(crate) fn verify_signature<'a>(
     key: &str,
     message: &str,
     sigs: &'a [String],

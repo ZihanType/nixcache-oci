@@ -18,7 +18,7 @@ let
   run = pkgs.writeShellScript "nixcache-serve" ''
     set -eu
     ${lib.optionalString linux "export PATH=${lib.makeBinPath [ pkgs.libsecret ]}:$PATH"}
-    set -- ${lib.getExe tool} proxy --personal --repo ${lib.escapeShellArg repo} --port ${port} --upstream ${
+    set -- ${lib.getExe tool} proxy --personal --trusted-key ${lib.escapeShellArg policy.publicKey} --repo ${lib.escapeShellArg repo} --port ${port} --upstream ${
       lib.escapeShellArg (if policy.allowUpstream then upstream else "")
     }
     ${lib.optionalString policy.requireTmpfs ''
@@ -59,8 +59,8 @@ let
   );
   check = pkgs.writeShellScript "nixcache-before-build" ''
     set -eu
-    state=$(${lib.getExe pkgs.curl} --disable --noproxy '*' --max-time 3 -fsS --netrc-file ${lib.escapeShellArg netrc} ${url}/_status)
-    [[ "$state" == *'"remote_connected":true'* ]] || { echo '私有缓存连接中断，停止本地构建' >&2; exit 1; }
+    set -- ${lib.getExe pkgs.curl} ${lib.escapeShellArg netrc} ${url}/_status
+    ${lib.fileContents ./before-build.sh}
   '';
   control = pkgs.writeShellScript "nix-cache-control" ''
     export PATH=${lib.makeBinPath [ pkgs.curl ]}:$PATH

@@ -1,6 +1,6 @@
 # 在 Nix 项目中接入本地缓存
 
-将 `nixcache-oci.url = "github:ZihanType/nixcache-oci/v8.0.0";` 加入项目的 Flake 输入。此输入不引入第二套 nixpkgs。可以用 `pkgs.callPackage inputs.nixcache-oci.lib.package { }` 安装单文件工具，也可以使用 `overlays.default`。包使用同版发行清单，按目标平台选择二进制并校验 SHA-256。
+将 `nixcache-oci.url = "github:ZihanType/nixcache-oci/v8.0.1";` 加入项目的 Flake 输入。此输入不引入第二套 nixpkgs。可以用 `pkgs.callPackage inputs.nixcache-oci.lib.package { }` 安装单文件工具，也可以使用 `overlays.default`。包使用同版发行清单，按目标平台选择二进制并校验 SHA-256。
 
 ## Home Manager
 
@@ -28,7 +28,7 @@
 
 引导脚本独立于 Home Manager，要求已安装支持 flakes 的 Nix、Bash、curl 和 sudo。可在项目根目录执行 `bash /工具源码/nix/bootstrap.sh --list` 和 `bash /工具源码/nix/bootstrap.sh`，也可传入 `--project /项目目录`。不指定默认实例或分段模式。选择 `--segments disk` 时同时传入 `--partial-dir` 和 `--disk-limit-mib`。用 `--credentials stored` 读取已有凭据，`login` 验证后保存，`temporary` 只通过匿名管道临时传入。可用 `--binary` 提供符合清单的本地程序。
 
-调用方在自己的 `nixcache.nix` 中声明 `repo`、`publicKey`、`upstream`、`port` 和 `bootstrapPort`，与用户服务共用。默认沿用脚本所在发行版的清单。项目可以通过 `release` 提供独立固定的同格式清单。只对可信项目执行部署。
+调用方在自己的 `nixcache.nix` 中声明 `repo`、`publicKey`、`upstream`、`port` 和 `bootstrapPort`，与用户服务共用。引导与用户服务共用脚本所在发行版的清单。只对可信项目执行部署。
 
 项目在 `bootstrapTargets` 输出中按注册名提供以下字段，脚本不识别任何特定机器名。新增实例时由项目现有的实例注册表生成目标。
 

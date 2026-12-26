@@ -45,10 +45,15 @@ pub(super) enum Source {
     Official(Client, String),
 }
 
-type Piece = (Bytes, OwnedSemaphorePermit);
+enum Payload {
+    Range(Bytes),
+    Full(Body),
+}
+
+type Piece = (Payload, OwnedSemaphorePermit);
 
 impl Source {
-    async fn request(&self, start: u64, end: u64, total: u64) -> io::Result<Option<Bytes>> {
+    async fn request(&self, start: u64, end: u64, total: u64) -> io::Result<Payload> {
         let mut request = HeaderMap::new();
         request.insert(RANGE, format!("bytes={start}-{end}").parse().unwrap());
         match self {
@@ -94,16 +99,16 @@ fn failed() -> io::Error {
     io::Error::other("归档分段读取失败")
 }
 
-async fn collect<E>(
+async fn collect<E: Into<axum::BoxError> + 'static>(
     status: StatusCode,
     request: &HeaderMap,
     headers: &HeaderMap,
-    mut stream: impl Stream<Item = Result<Bytes, E>> + Unpin,
+    mut stream: impl Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
     total: u64,
     len: u64,
-) -> io::Result<Option<Bytes>> {
+) -> io::Result<Payload> {
     if status == StatusCode::OK {
-        return Ok(None);
+        return Ok(Payload::Full(Body::from_stream(stream)));
     }
     if status != StatusCode::PARTIAL_CONTENT
         || validate_partial(request, headers).is_err()
@@ -127,7 +132,7 @@ async fn collect<E>(
     if data.len() != len as usize {
         return Err(failed());
     }
-    Ok(Some(data.into()))
+    Ok(Payload::Range(data.into()))
 }
 
 #[derive(Clone)]
@@ -139,7 +144,7 @@ struct Transfer {
 }
 
 impl Transfer {
-    async fn piece(&self, start: u64) -> io::Result<Option<Piece>> {
+    async fn piece(&self, start: u64) -> io::Result<Piece> {
         let permit = self
             .slots
             .clone()
@@ -150,7 +155,7 @@ impl Transfer {
         if let Some(archive) = self.archive.clone()
             && let Ok(Some(bytes)) = spawn_blocking(move || archive.read(start, len)).await
         {
-            return Ok(Some((bytes.into(), permit)));
+            return Ok((Payload::Range(bytes.into()), permit));
         }
         for attempt in 0..=RETRIES {
             if attempt > 0 {
@@ -163,7 +168,7 @@ impl Transfer {
             )
             .await
             {
-                Ok(Ok(Some(data))) => {
+                Ok(Ok(Payload::Range(data))) => {
                     if let Some(archive) = self.archive.clone() {
                         let copy = data.clone();
                         if !matches!(
@@ -173,9 +178,9 @@ impl Transfer {
                             warn!("写入残片失败，该段仅在进程内交付");
                         }
                     }
-                    return Ok(Some((data, permit)));
+                    return Ok((Payload::Range(data), permit));
                 }
-                Ok(Ok(None)) => return Ok(None),
+                Ok(Ok(full)) => return Ok((full, permit)),
                 _ => continue,
             }
         }
@@ -197,7 +202,7 @@ impl Downloads {
         expected: String,
         total: u64,
         progress: impl Fn(u64) + Send + 'static,
-    ) -> io::Result<Option<Body>> {
+    ) -> io::Result<Body> {
         let archive = if let Some(store) = self.store.clone() {
             let key = expected.clone();
             match spawn_blocking(move || store.reserve(&key, total)).await {
@@ -216,12 +221,37 @@ impl Downloads {
             slots: self.slots.clone(),
             archive: archive.clone(),
         };
-        // 先确认源支持范围请求。忽略 Range 的源使用普通的完整响应。
-        let Some(first) = transfer.piece(0).await? else {
-            return Ok(None);
-        };
-        let mut first = Some(first);
+        // 首段可能已保存。交付前用首个缺段探测 Range，避免重启后卡在旧的首段上。
         let count = total.div_ceil(PART);
+        let probe = if let Some(archive) = archive.clone() {
+            spawn_blocking(move || {
+                (0..count).find(|i| {
+                    let start = i * PART;
+                    !archive.contains(start, PART.min(total - start))
+                })
+            })
+            .await
+            .map_err(|_| failed())?
+        } else {
+            Some(0)
+        };
+        let mut first = None;
+        if let Some(index) = probe {
+            let (payload, permit) = transfer.piece(index * PART).await?;
+            match payload {
+                Payload::Full(body) => {
+                    // 源忽略 Range 时复用这份完整响应。整个下载期间继续占用全局名额。
+                    let stream = body.into_data_stream().map(move |chunk| {
+                        let _keep = &permit;
+                        chunk.map_err(io::Error::other)
+                    });
+                    return Ok(verified_body(stream, expected, total, archive, progress));
+                }
+                Payload::Range(data) if index == 0 => first = Some((data, permit)),
+                // 非首段已写入残片目录，释放名额供先前的分段使用。
+                Payload::Range(_) => {}
+            }
+        }
         info!("开始分段下载 size={total} parts={count}");
         let parts = stream::iter(0..count)
             .map(move |i| {
@@ -231,35 +261,56 @@ impl Downloads {
                     if let Some(piece) = first {
                         return Ok(piece);
                     }
-                    transfer.piece(i * PART).await?.ok_or_else(failed)
+                    let (payload, permit) = transfer.piece(i * PART).await?;
+                    match payload {
+                        Payload::Range(data) => Ok((data, permit)),
+                        Payload::Full(_) => Err(failed()),
+                    }
                 }
             })
-            .buffered(WINDOW);
-        let mut sha = Context::new(&SHA256);
-        let mut delivered = 0;
-        let verified = parts.map(move |result: io::Result<Piece>| {
-            let (data, _permit) = result?;
-            sha.update(&data);
-            delivered += data.len() as u64;
-            if delivered == total {
-                let actual = nix32(&format!("sha256-{}", STANDARD.encode(sha.clone().finish())))
-                    .map_err(|_| failed())?;
-                if let Some(archive) = &archive
-                    && archive.discard().is_err()
-                {
-                    warn!("归档残片清理失败")
-                }
-                if actual != expected {
-                    error!("分段归档摘要不符，停止交付");
-                    return Err(io::Error::other("归档摘要不符"));
-                }
-                info!("分段下载摘要已验证 size={total}");
-            }
-            progress(data.len() as u64);
-            Ok(data)
-        });
-        Ok(Some(Body::from_stream(verified)))
+            .buffered(WINDOW)
+            .map(|result| result.map(|(data, _permit)| data));
+        Ok(verified_body(parts, expected, total, archive, progress))
     }
+}
+
+fn verified_body(
+    parts: impl Stream<Item = io::Result<Bytes>> + Send + 'static,
+    expected: String,
+    total: u64,
+    archive: Option<Arc<Archive>>,
+    progress: impl Fn(u64) + Send + 'static,
+) -> Body {
+    let mut sha = Context::new(&SHA256);
+    let mut delivered = 0;
+    let verified = parts.map(move |result| {
+        let data = result?;
+        if data.len() as u64 > total - delivered {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "归档超过预期大小",
+            ));
+        }
+        sha.update(&data);
+        delivered += data.len() as u64;
+        if delivered == total {
+            let actual = nix32(&format!("sha256-{}", STANDARD.encode(sha.clone().finish())))
+                .map_err(|_| failed())?;
+            if let Some(archive) = &archive
+                && archive.discard().is_err()
+            {
+                warn!("归档残片清理失败")
+            }
+            if actual != expected {
+                error!("分段归档摘要不符，停止交付");
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "归档摘要不符"));
+            }
+            info!("分段下载摘要已验证 size={total}");
+        }
+        progress(data.len() as u64);
+        Ok(data)
+    });
+    Body::from_stream(verified)
 }
 
 #[cfg(test)]
@@ -270,9 +321,13 @@ mod tests {
     use nixcache_ghcr::{ContentDigest, create_tokio_reqwest_client};
     use ring::digest::digest;
     use tempfile::tempdir;
-    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
+    use wiremock::{
+        Mock, MockServer, Request, ResponseTemplate,
+        matchers::{header, method},
+    };
 
     use super::*;
+    use crate::server::partial::clear;
 
     fn key(data: &[u8]) -> String {
         nix32(&format!(
@@ -320,11 +375,10 @@ mod tests {
         let body = downloads
             .body(source, expected, total, |_| {})
             .await
-            .unwrap()
             .unwrap();
         assert_eq!(&body.collect().await.unwrap().to_bytes()[..], &data);
         assert_eq!(downloads.slots.available_permits(), GLOBAL);
-        assert_eq!(super::super::partial::clear(root.path()).unwrap(), (0, 0));
+        assert_eq!(clear(root.path()).unwrap(), (0, 0));
     }
 
     #[tokio::test]
@@ -364,9 +418,39 @@ mod tests {
         let body = Downloads::new(None)
             .body(source, key(&data), total, |_| {})
             .await
-            .unwrap()
             .unwrap();
         assert_eq!(&body.collect().await.unwrap().to_bytes()[..], &data);
+    }
+
+    #[tokio::test]
+    async fn saved_prefix_can_resume_when_the_upstream_stops_honoring_ranges() {
+        let server = MockServer::start().await;
+        let data = vec![42; PART as usize + 1];
+        let expected = key(&data);
+        let root = tempdir().unwrap();
+        let store = Store::new(root.path(), None, THRESHOLD, Duration::from_secs(60)).unwrap();
+        store
+            .reserve(&expected, PART + 1)
+            .unwrap()
+            .unwrap()
+            .save(0, &data[..PART as usize])
+            .unwrap();
+        Mock::given(method("GET"))
+            .and(header("range", format!("bytes={PART}-{PART}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(data.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let downloads = Downloads::new(Some(store));
+        let source = Source::Official(Client::new(), server.uri());
+        let body = downloads
+            .body(source, expected, PART + 1, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(downloads.slots.available_permits(), GLOBAL - 1);
+        assert_eq!(&body.collect().await.unwrap().to_bytes()[..], &data);
+        assert_eq!(downloads.slots.available_permits(), GLOBAL);
+        assert_eq!(clear(root.path()).unwrap(), (0, 0));
     }
 
     #[tokio::test]
@@ -375,16 +459,19 @@ mod tests {
         let downloads = Downloads::new(None);
         let source = Source::Official(Client::new(), server.uri());
         Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(200))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes("abc"))
             .mount(&server)
             .await;
-        assert!(
-            downloads
-                .body(source.clone(), key(b"abc"), 3, |_| {})
-                .await
-                .unwrap()
-                .is_none()
-        );
+        let body = downloads
+            .body(source.clone(), key(b"abc"), 3, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(body.collect().await.unwrap().to_bytes(), "abc");
+        let body = downloads
+            .body(source.clone(), key(b"bad"), 3, |_| {})
+            .await
+            .unwrap();
+        assert!(body.collect().await.is_err());
         server.reset().await;
         Mock::given(method("GET"))
             .respond_with(
@@ -397,7 +484,6 @@ mod tests {
         let body = downloads
             .body(source, key(b"abc"), 3, |_| {})
             .await
-            .unwrap()
             .unwrap();
         assert!(body.collect().await.is_err());
         assert_eq!(downloads.slots.available_permits(), GLOBAL);
@@ -411,7 +497,7 @@ mod tests {
             let mut headers = HeaderMap::new();
             headers.insert(CONTENT_RANGE, range.parse().unwrap());
             headers.insert("content-length", "3".parse().unwrap());
-            let stream = stream::iter([Ok::<_, ()>(Bytes::from_static(b"ab"))]);
+            let stream = stream::iter([Ok::<_, io::Error>(Bytes::from_static(b"ab"))]);
             assert!(
                 collect(StatusCode::PARTIAL_CONTENT, &req, &headers, stream, 3, 3)
                     .await

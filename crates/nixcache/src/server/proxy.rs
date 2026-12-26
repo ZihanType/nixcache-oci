@@ -24,12 +24,13 @@ use nixcache_ghcr::{
     range::{range_headers, validate_partial},
 };
 use reqwest::{Client, Response as UpstreamResponse};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::time::sleep;
 use tracing::error;
 
 use super::download::{Downloads, Source, THRESHOLD};
+use super::health::ReadHealth;
 use crate::{receipt::nix32, server::index::CacheIndex};
 
 #[derive(Clone)]
@@ -48,6 +49,7 @@ struct NarTraffic(Arc<AtomicU64>);
 struct StatusResponse {
     nar_bytes: u64,
     remote_connected: bool,
+    integrity_error: bool,
     remote_error: Option<String>,
     registry: String,
     repo: String,
@@ -72,6 +74,7 @@ pub fn create_router(state: AppState) -> Router {
     Router::new()
         .nest("/private", cache.clone().layer(Extension(PrivateOnly)))
         .merge(cache)
+        .route("/nar/{size}/{digest}/{nar_name}", get(serve_nar))
         .route("/_status", get(serve_status))
         .route("/_refresh", post(handle_refresh))
         .layer(Extension(NarTraffic::default()))
@@ -108,14 +111,17 @@ async fn serve_public_key(State(state): State<AppState>) -> impl IntoResponse {
 async fn serve_status(
     State(state): State<AppState>,
     Extension(traffic): Extension<NarTraffic>,
+    health: Option<Extension<ReadHealth>>,
 ) -> impl IntoResponse {
     let (remote_connected, remote_error) = state.index.remote_status();
+    let (readable, integrity_error) = health.map_or((true, false), |Extension(h)| h.status());
     let counts = state.index.get_entry_counts().await;
     let config = state.index.config();
 
     let status = StatusResponse {
         nar_bytes: traffic.0.load(Ordering::Relaxed),
-        remote_connected,
+        remote_connected: remote_connected && readable,
+        integrity_error,
         remote_error,
         registry: state.index.registry().to_string(),
         repo: state.repo.clone(),
@@ -129,9 +135,15 @@ async fn serve_status(
     (StatusCode::OK, axum::Json(status))
 }
 
-async fn handle_refresh(State(state): State<AppState>) -> impl IntoResponse {
+async fn handle_refresh(
+    State(state): State<AppState>,
+    health: Option<Extension<ReadHealth>>,
+) -> impl IntoResponse {
     match state.index.force_refresh().await {
         Ok(count) => {
+            if let Some(Extension(health)) = health {
+                health.refreshed();
+            }
             let res = json!({
                 "refreshed": true,
                 "entries": count
@@ -170,6 +182,7 @@ async fn serve_narinfo(
     State(state): State<AppState>,
     Path(hash_ext): Path<String>,
     private: Option<Extension<PrivateOnly>>,
+    health: Option<Extension<ReadHealth>>,
 ) -> Response {
     let Some(store_hash) = hash_ext
         .strip_suffix(".narinfo")
@@ -182,10 +195,22 @@ async fn serve_narinfo(
     let Ok(result) = state.index.lookup(store_hash).await else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
-    if let Some(entry) = result {
+    let respond = |body: String, is_private| {
+        let body = if let Some(Extension(health)) = &health {
+            let Some(verified) = health.verify(store_hash, &body, is_private) else {
+                error!("缓存元数据或签名校验失败 {store_hash}");
+                return StatusCode::BAD_GATEWAY.into_response();
+            };
+            verified
+        } else {
+            body
+        };
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/x-nix-narinfo"));
-        return (StatusCode::OK, headers, entry.to_narinfo_string()).into_response();
+        (StatusCode::OK, headers, body).into_response()
+    };
+    if let Some(entry) = result {
+        return respond(entry.to_narinfo_string(), true);
     }
 
     // 仅在明确缺失时继续尝试后续上游。
@@ -199,9 +224,7 @@ async fn serve_narinfo(
                 let Ok(body) = resp.text().await else {
                     return StatusCode::BAD_GATEWAY.into_response();
                 };
-                let mut headers = HeaderMap::new();
-                headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/x-nix-narinfo"));
-                return (StatusCode::OK, headers, body).into_response();
+                return respond(body, false);
             }
             Some(resp) if resp.status() == StatusCode::NOT_FOUND => continue,
             _ => return StatusCode::BAD_GATEWAY.into_response(),
@@ -219,9 +242,45 @@ fn copy_validators(source: &HeaderMap, dest: &mut HeaderMap) {
     }
 }
 
+#[derive(Deserialize)]
+struct ArchivePath {
+    nar_name: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    digest: String,
+}
+
+async fn segmented(
+    downloads: &Downloads,
+    source: Source,
+    expected: String,
+    total: u64,
+    traffic: NarTraffic,
+    content_type: &'static str,
+) -> Response {
+    let result = downloads
+        .body(source, expected, total, move |bytes| {
+            traffic.0.fetch_add(bytes, Ordering::Relaxed);
+        })
+        .await;
+    let Ok(body) = result else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(CONTENT_LENGTH, HeaderValue::from(total));
+    (headers, body).into_response()
+}
+
 async fn serve_nar(
     State(state): State<AppState>,
-    Path(nar_name): Path<String>,
+    Path(ArchivePath {
+        nar_name,
+        size: file_size,
+        digest: file_digest,
+    }): Path<ArchivePath>,
     Extension(traffic): Extension<NarTraffic>,
     downloads: Option<Extension<Downloads>>,
     private: Option<Extension<PrivateOnly>>,
@@ -251,27 +310,19 @@ async fn serve_nar(
             && let Some(total) = size.filter(|len| *len >= THRESHOLD)
             && let Ok(expected) = nix32(digest.as_str())
         {
-            let counter = traffic.clone();
             let source = Source::Private(
                 Arc::new(state.oci_client.clone()),
                 digest.as_str().to_owned(),
             );
-            match downloads
-                .body(source, expected, total, move |bytes| {
-                    counter.0.fetch_add(bytes, Ordering::Relaxed);
-                })
-                .await
-            {
-                Ok(Some(body)) => {
-                    let mut headers = HeaderMap::new();
-                    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-                    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type_str));
-                    headers.insert(CONTENT_LENGTH, HeaderValue::from(total));
-                    return (headers, body).into_response();
-                }
-                Ok(None) => {}
-                Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
-            }
+            return segmented(
+                downloads,
+                source,
+                expected,
+                total,
+                traffic,
+                content_type_str,
+            )
+            .await;
         }
         match state
             .oci_client
@@ -330,6 +381,22 @@ async fn serve_nar(
     }
     for cache_url in state.index.upstream_caches() {
         let upstream_url = format!("{}/nar/{}", cache_url, nar_name);
+        if let Some(Extension(downloads)) = &downloads
+            && !request.contains_key("range")
+            && file_size >= THRESHOLD
+            && let Ok(expected) = nix32(&format!("sha256:{file_digest}"))
+        {
+            let source = Source::Official(state.http_client.clone(), upstream_url);
+            return segmented(
+                downloads,
+                source,
+                expected,
+                file_size,
+                traffic,
+                content_type_str,
+            )
+            .await;
+        }
         match upstream(&state.http_client, &upstream_url, range_headers(&request)).await {
             Some(resp) if matches!(resp.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) => {
                 let content_len = resp.content_length();
@@ -349,32 +416,6 @@ async fn serve_nar(
                     return StatusCode::BAD_GATEWAY.into_response();
                 }
                 copy_validators(resp.headers(), &mut headers);
-                if let Some(Extension(downloads)) = &downloads
-                    && status == StatusCode::OK
-                    && !request.contains_key("range")
-                    && let Some(total) = content_len.filter(|len| *len >= THRESHOLD)
-                    && let Ok(expected) = nix32(&format!(
-                        "sha256:{}",
-                        nar_name.split('.').next().unwrap_or_default()
-                    ))
-                {
-                    let counter = traffic.clone();
-                    match downloads
-                        .body(
-                            Source::Official(state.http_client.clone(), upstream_url),
-                            expected,
-                            total,
-                            move |bytes| {
-                                counter.0.fetch_add(bytes, Ordering::Relaxed);
-                            },
-                        )
-                        .await
-                    {
-                        Ok(Some(body)) => return (headers, body).into_response(),
-                        Ok(None) => {}
-                        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
-                    }
-                }
                 let stream = resp.bytes_stream().inspect_ok(move |b| {
                     traffic.0.fetch_add(b.len() as u64, Ordering::Relaxed);
                 });
@@ -408,11 +449,94 @@ mod tests {
     use tower::ServiceExt;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
-        matchers::{method, path},
+        matchers::{header, method, path},
     };
 
     use super::*;
     use crate::server::index::{CacheIndex, CascadingProxyConfig};
+
+    async fn personal_router(upstream: String) -> Router {
+        let index = CacheIndex::with_config(
+            CascadingProxyConfig {
+                repo: "test/repo".into(),
+                upstream_caches: vec![upstream],
+                ..Default::default()
+            },
+            "",
+        )
+        .unwrap();
+        index
+            .update_sharded_baseline_in_memory(CacheIndexRoot::new("test/repo", "ghcr.io"), vec![])
+            .await;
+        let router = create_router(AppState {
+            repo: "test/repo".into(),
+            index,
+            oci_client: create_tokio_reqwest_client(
+                "ghcr.io",
+                "test/repo",
+                "",
+                true,
+                Default::default(),
+            )
+            .unwrap(),
+            http_client: Client::builder().http1_only().build().unwrap(),
+        })
+        .layer(Extension(Downloads::new(None)));
+        ReadHealth::monitor(router, "test:key".into())
+    }
+
+    async fn get_response(router: &Router, path: &str) -> Response {
+        router
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn bun_url(router: &Router) -> String {
+        let response = get_response(router, "/rp0k8bjpf5j3pqq5k0pw5kymqmp4fyql.narinfo").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(bytes.into()).unwrap();
+        let path = text
+            .lines()
+            .find_map(|line| line.strip_prefix("URL: "))
+            .unwrap();
+        assert!(
+            path.starts_with("nar/40938644/19q9ivlwbpdbhbbchmssmqdwaip806p9rhnm68hh0b25hb4jr7mk/")
+        );
+        format!("/{path}")
+    }
+
+    #[tokio::test]
+    async fn official_request_uses_file_hash_and_starts_with_a_range_after_restart() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rp0k8bjpf5j3pqq5k0pw5kymqmp4fyql.narinfo"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(include_str!("../nix/bun.narinfo")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let url = bun_url(&personal_router(server.uri()).await).await;
+        let name = url.rsplit('/').next().unwrap();
+        Mock::given(method("GET"))
+            .and(path(format!("/nar/{name}")))
+            .and(header("range", "bytes=0-2097151"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("content-range", "bytes 0-2097151/40938644")
+                    .set_body_bytes(vec![0; 2097152]),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let response = get_response(&personal_router(server.uri()).await, &url).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_LENGTH], "40938644");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
 
     #[tokio::test]
     async fn test_cache_info_endpoint() {
