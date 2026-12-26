@@ -8,7 +8,7 @@ inputs:
     description: 缓存编译结果时传入 dtolnay/rust-toolchain 输出的 cachekey
     default: ''
   build-inputs:
-    description: Zig 构建配置摘要或 Worker 构建工具版本
+    description: Zig 构建配置摘要
     default: ''
   paths:
     description: 编译结果和任务专用工具

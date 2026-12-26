@@ -1,4 +1,4 @@
-name: 发布经过验证的工具和 Worker 核心
+name: 发布经过验证的原生缓存工具
 on:
   push:
     branches: [main]
@@ -128,10 +128,6 @@ jobs:
           pattern: '*binary-*'
           path: all-binaries
           merge-multiple: true
-      - uses: actions/download-artifact@v8
-        with:
-          name: nixcache-worker-package
-          path: all-binaries
       - name: 校验全部产物并生成待发布清单
         run: |
           node scripts/verify-darwin.mjs all-binaries/nixcache-aarch64-darwin
@@ -155,7 +151,7 @@ jobs:
           fi
           gh release create "$tag" \
             all-binaries/nixcache-{x86_64-linux,aarch64-linux,aarch64-darwin} \
-            all-binaries/nixcache-worker.tar.gz --target "$GITHUB_SHA" --prerelease --title "工具产物 $GITHUB_SHA" --notes '已通过质量门禁和 Worker 本地运行时验证。Apple Silicon 工具在 Linux 交叉编译并通过静态检查，macOS 真机验证需手动触发。'
+            --target "$GITHUB_SHA" --prerelease --title "工具产物 $GITHUB_SHA" --notes '已通过原生工具质量门禁。Apple Silicon 工具在 Linux 交叉编译并通过静态检查，macOS 真机验证需手动触发。'
 
   verify-installer:
     needs: publish

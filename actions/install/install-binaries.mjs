@@ -6,7 +6,7 @@ import { access, appendFile, chmod, mkdir, mkdtemp, open, readFile, rm, stat } f
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
-// 与 Worker 安装器一致，为单个下载及其响应体保留两分钟预算。
+// 为单个下载及其响应体保留两分钟预算。
 const downloadTimeout = 120_000;
 const platforms = {
   'linux-x64': 'x86_64-linux',

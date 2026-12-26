@@ -1,8 +1,13 @@
 # 工具发行与消费
 
-发行产物包括三个平台的 `nixcache` 和一个通用 Worker 核心。稳定标签指向包含已验证产物清单的提交，`release-manifest.json` 的 `version` 记录编译这些产物的源码提交。
+发行产物包括三个平台的 `nixcache`。稳定标签指向包含已验证产物清单的提交，`release-manifest.json` 的 `version` 记录编译这些产物的源码提交。
 
 ## 变更记录
+
+### v8.0.0
+
+- 个人机器通过本地代理直接读取缓存。加入系统凭据管理、本地认证、分段并发、磁盘续传和手动清理。CI 默认按普通方式传输。
+- 移除 Worker 发行产物、配套 Action 和网关统计。缓存存储格式与签名不变，升级无需重建缓存包。使用方需单独安排客户端迁移及旧服务退役。
 
 ### v7.3.1
 
@@ -80,25 +85,22 @@
 | x86_64-linux | `nixcache-x86_64-linux` |
 | aarch64-linux | `nixcache-aarch64-linux` |
 | aarch64-darwin | `nixcache-aarch64-darwin` |
-| Cloudflare Workers | `nixcache-worker.tar.gz` |
 
 在工作流中用完整发行标签选择 Action 及其配套工具。`actions/install` 通过 Node.js 20+ 读取同版清单，按当前平台校验 PATH 中的 `nixcache`。SHA-256 匹配时复用并输出 `installed=false`。工具缺失、不可读或校验不符时下载到独立目录，校验通过后才设置执行权限、加入 PATH 并输出 `installed=true`。两种情况都通过 `bin-path` 返回工具目录。安装过程不调用 Nix。
-
-`actions/worker` 使用同一发行清单，校验核心压缩包并导出 `digest` 和 `revision`。它拒绝只提供旧工具的清单。使用方负责[部署和客户端认证](../crates/nixcache-worker/README.md)。
 
 ## 验证与发布顺序
 
 1. 在维护分支完成格式化、Clippy、依赖更新和功能修复；功能修复与回归测试一同提交。
-2. Rust 检查可以在本机执行。CI 验证原生工具、Wasm、Loom、安装器和 OCI 集成，并用真实 Nix 检查缓存的读写与签名。
-3. 推送 main 后，[发行工作流](../.github/workflows/release-and-cache.yml) 再次通过质量门禁，在 Linux 上生成全部产物。Linux x86_64 工具和 Worker 核心复用质量门禁的产物。Apple Silicon 工具必须通过静态检查，构建失败或产物缺失时停止发布。
+2. Rust 检查可以在本机执行。CI 验证原生工具、Loom、安装器和 OCI 集成，并用真实 Nix 检查缓存的读写与签名。
+3. 推送 main 后，[发行工作流](../.github/workflows/release-and-cache.yml) 再次通过质量门禁，在 Linux 上生成全部产物。Linux x86_64 工具复用质量门禁的产物。Apple Silicon 工具必须通过静态检查，构建失败或产物缺失时停止发布。
 4. 发布不可覆盖的 `bin-<源码提交>` 预发行产物。Linux x86_64 和 ARM64 分别读取候选清单，在禁用 Nix 的环境中下载、校验并运行工具。两者都成功后，机器人才提交同一份清单。发行验证只使用独立的 GHCR 测试包。
 5. 确认清单所属源码及发行运行成功后，在清单提交上创建稳定标签和 GitHub Release。发行说明中单独注明 macOS 真机验证状态。
 
-首次提供单文件工具时，先生成包含 `nixcache` 和 `nixcache-worker` 的清单，再让消费者切换到对应稳定标签。生产发行只使用正式二进制。带 `test-ghcr` 的测试工具和账本测试程序放在独立测试产物中。
+首次提供单文件工具时，先生成包含三个平台工具的清单，再让消费者切换到对应稳定标签。生产发行只使用正式二进制。带 `test-ghcr` 的测试工具和账本测试程序放在独立测试产物中。
 
 ## 在 Linux 构建 Apple Silicon 工具
 
-发行工作流使用 Rust 的 `aarch64-apple-darwin` 目标、Zig 0.17.1 和 `cargo-zigbuild` 0.25.0，最低系统版本为 macOS 11。无需完整 Apple SDK。[框架声明](../scripts/darwin)只列出工具引用的系统符号及加载路径，macOS 运行时通过系统的 Security 和 CoreFoundation 框架校验证书、访问钥匙串。附件密钥的存取需要 [Security.tbd](../scripts/darwin/Security.framework/Security.tbd) 声明 `SecItemAdd`、`SecItemCopyMatching` 和 `SecItemUpdate`。Linux 仅负责链接，交叉编译时不会接触用户的钥匙串。依赖升级后若链接失败，核对实际新增的接口及最低系统版本，再更新声明。保持未解析符号导致链接失败的默认行为。
+发行工作流使用 Rust 的 `aarch64-apple-darwin` 目标、Zig 0.17.1 和 `cargo-zigbuild` 0.25.0，最低系统版本为 macOS 11。无需完整 Apple SDK。[框架声明](../scripts/darwin)只列出工具引用的系统符号及加载路径，macOS 运行时通过系统的 Security 和 CoreFoundation 框架校验证书、访问钥匙串。附件密钥和读取凭据的管理需要 [Security.tbd](../scripts/darwin/Security.framework/Security.tbd) 声明 `SecItemAdd`、`SecItemCopyMatching`、`SecItemUpdate` 和 `SecItemDelete`。Linux 仅负责链接，交叉编译时不会接触用户的钥匙串。依赖升级后若链接失败，核对实际新增的接口及最低系统版本，再更新声明。保持未解析符号导致链接失败的默认行为。
 
 已安装上述工具时，可在仓库根目录用 fish 复现构建和检查。
 
@@ -122,9 +124,9 @@ gh workflow run test-installer.yml --ref main -f release-tag=v6.0.1
 
 ## 依赖更新
 
-工作区依赖由根 `Cargo.toml` 统一关闭默认功能并声明版本，各成员显式启用所需功能。运行 `python3 test/test-workspace-deps.py` 检查清单。原生工具和 Worker 的构建与测试统一使用 Rust `stable`。三个发行目标通过[同一安装脚本](../scripts/install-zigbuild.sh)固定 Zig 和 `cargo-zigbuild` 的版本。后者优先使用 Python 包 `ziglang` 提供的编译器，升级时在脚本中一起核对两者。
+工作区依赖由根 `Cargo.toml` 统一关闭默认功能并声明版本，各成员显式启用所需功能。运行 `python3 test/test-workspace-deps.py` 检查清单。原生工具的构建与测试统一使用 Rust `stable`。三个发行目标通过[同一安装脚本](../scripts/install-zigbuild.sh)固定 Zig 和 `cargo-zigbuild` 的版本。后者优先使用 Python 包 `ziglang` 提供的编译器，升级时在脚本中一起核对两者。
 
-Dependabot 检查 Cargo 和 GitHub Actions 更新。Wasm 测试运行器版本从 Cargo.lock 读取，避免绑定生成器和测试 CLI 版本不一致。升级 Worker SDK 时一并核对 `worker-build` 和 [Worker 目录](../crates/nixcache-worker/README.md)中由 npm 锁定的 `cf`、Vite 及 Cloudflare 插件，确认本地运行时可以加载生成的 Wasm。
+Dependabot 检查 Cargo 和 GitHub Actions 更新。
 
 ## Release 构建
 
@@ -134,15 +136,13 @@ Dependabot 检查 Cargo 和 GitHub Actions 更新。Wasm 测试运行器版本�
 
 Darwin 链接时额外给 Zig 传入 `-s`。Zig 计算 Mach-O UUID 时会读取符号表，其中的 `N_OSO` 记录可能含有 Rust 临时目录名和目标文件修改时间。等到 Cargo 在链接后剥离符号时，UUID 已经确定。复核可复现性时，使用相同源码、工具链和目标，在两个独立的干净环境中构建，逐字节比较完整的可执行文件，保留 UUID 和签名。
 
-[Cargo 缓存](../.github/actions/cargo-cache/action.yml)由静态检查统一保存下载的包、索引和 Git 数据库。根据[三种缓存方案的实测结果](ci-cache.md)，ARM64 发行构建和 Loom 只读下载缓存。原生单测、Worker 和 x86_64 工具在保存前清除工作区成员的编译产物，Clippy 和 Wasm 测试保留完整的 `target/`。
+[Cargo 缓存](../.github/actions/cargo-cache/action.yml)由静态检查统一保存下载的包、索引和 Git 数据库。根据[三种缓存方案的实测结果](ci-cache.md)，ARM64 发行构建和 Loom 只读下载缓存。原生单测和 x86_64 工具在保存前清除工作区成员的编译产物，Clippy保留完整的 `target/`。
 
-编译缓存按 runner 架构、任务和 Rust 安装步骤的 `cachekey` 分开。x86_64 工具的恢复前缀还包含 Zig 安装脚本和构建脚本的摘要，Worker 的前缀包含 `worker-build` 版本。依赖版本变化时由 Cargo 判断哪些包需要重新编译。
+编译缓存按 runner 架构、任务和 Rust 安装步骤的 `cachekey` 分开。x86_64 工具的恢复前缀还包含 Zig 安装脚本和构建脚本的摘要。依赖版本变化时由 Cargo 判断哪些包需要重新编译。
 
 main 和临时验证分支在任务成功后用运行编号和尝试编号保存新缓存。普通 PR 只读。CI 汇总任务确认新缓存已存在，再按 ID 清理同一分支、架构和任务下更早的缓存。临时分支读取 main 的缓存时不会删除 main 的记录。删除临时分支时按 [AGENTS.md](../AGENTS.md#验证方式) 清理剩余缓存。
 
 根清单启用完整 LTO、单个编译单元和 `panic = "abort"`，以更长的链接时间换取较小的产物。原生工具发生 panic 时进程直接退出。Cargo 通过 `strip = "symbols"` 剥离原生工具的符号。
-
-Worker 在交给 `wasm-bindgen` 前需要保留 `target_features` 段，因此只对 `nixcache-worker` 设置 `strip = "none"`。比较 Worker 体积时使用 `worker-build --release` 生成的 Wasm 文件和最终压缩包。
 
 ## NAR 清单的大小校验
 
@@ -178,7 +178,7 @@ Worker 在交给 `wasm-bindgen` 前需要保留 `target_features` 段，因此�
 
 缓存键包含完整资源地址的散列及内容摘要，以区分 registry、仓库和对象。每次仍实时读取可变 tag，依据其当前指向的摘要选择副本；包版本列表、NAR 存在性检查及删除请求也保持实时。缓存命中仍校验摘要、描述符大小和原有结构/Merkle 约束；缺失、损坏或不可读时回源，写副本失败只计入统计，不改变权威操作结果。
 
-目录使用 `v1` 布局，每对象最多 64 MiB，文件先写临时位置再原子替换；目录可随时删除并重新生成。默认关闭，仅原生后端支持本地文件，Worker 不启用文件缓存或 KV。一次传输计数对应一次客户端传输调用，HTTP 库处理的重定向跳数不单独展开。
+目录使用 `v1` 布局，每对象最多 64 MiB，文件先写临时位置再原子替换；目录可随时删除并重新生成。默认关闭，仅原生后端支持本地文件。一次传输计数对应一次客户端传输调用，HTTP 库处理的重定向跳数不单独展开。
 
 ### 发布与回收耗时定位
 

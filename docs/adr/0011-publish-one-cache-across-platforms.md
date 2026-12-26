@@ -37,7 +37,7 @@ Nix 客户端按 Store 路径的哈希查询产物，当前私有网关却要为
 
 ## 读取和部署
 
-沿用 [私有读取网关由消费者维护](0002-keep-private-gateway-at-consumer.md) 的分工。`nixcache-oci` 构建、测试并提供通用 Worker 核心和接入示例，移除本仓库的生产部署工作流。Worker 使用内存缓存并直接从 GHCR 读取元数据，移除 KV 依赖。生产部署由 `public-nix-ci` 负责。
+使用方按机器管理[本地代理](0026-read-private-cache-with-local-proxy.md)及其读取权限。
 
 ## 切换成本
 

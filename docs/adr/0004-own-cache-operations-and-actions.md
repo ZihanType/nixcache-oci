@@ -10,7 +10,7 @@ v2 的两个入口对回执中 `built_paths` 的定义不同。为避免同一�
 
 工具的主版本与存储格式独立演进。升级到 v3.0.0 时继续使用原有生产索引、上传时间账本及 NAR，统计仍覆盖可读取的历史版本。今后的生产升级切换遵循 [ADR-0017](0017-rebuild-cache-under-the-same-name.md)。
 
-通用 Worker 负责定位 NAR、向注册表认证、重试、续传与临时直链。沿用[私有读取网关由消费者维护](./0002-keep-private-gateway-at-consumer.md)的决定，客户端认证和平台路由由消费者实现。
+本机认证、上游回源和分段下载由[本地代理](0026-read-private-cache-with-local-proxy.md)负责。
 
 ## 注册表差异
 

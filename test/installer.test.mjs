@@ -1,4 +1,4 @@
-// 通过工具和 Worker 的真实安装脚本验证发行清单，测试时用本地响应代替网络下载。
+// 通过工具的真实安装脚本验证发行清单，测试时用本地响应代替网络下载。
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -13,7 +13,7 @@ const tools = ['nixcache'];
 const platforms = { 'linux-x64': 'x86_64-linux', 'linux-arm64': 'aarch64-linux', 'darwin-arm64': 'aarch64-darwin' };
 const checksum = bytes => 'sha256-' + createHash('sha256').update(bytes).digest('base64');
 
-test('发行清单只引用三平台的单文件工具和 Worker 核心', t => {
+test('发行清单只引用三平台的单文件工具', t => {
   const directory = mkdtempSync(join(tmpdir(), 'nixcache-release-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const revision = 'f'.repeat(40);
@@ -29,7 +29,6 @@ test('发行清单只引用三平台的单文件工具和 Worker 核心', t => {
     };
   }
   for (const system of Object.values(platforms)) expected.nixcache[system] = artifact('nixcache-' + system);
-  expected['nixcache-worker'] = artifact('nixcache-worker.tar.gz');
   artifact('ledger-fixture');
   execFileSync(process.execPath, [join(project, 'scripts/release-manifest.mjs'), files], {
     cwd: directory, env: { GITHUB_SHA: revision, GITHUB_REPOSITORY: repository },
@@ -109,7 +108,6 @@ globalThis.fetch = async url => {
   return {
     directory, bin, manifest, network, env,
     run: extra => run('bash', 'install.sh', extra),
-    runWorker: extra => run('node', 'install-worker.mjs', extra),
     output: () => readFileSync(output, 'utf8'),
     path: () => readFileSync(pathFile, 'utf8'),
     requests: () => readFileSync(requestLog, 'utf8').trim().split('\n'),
@@ -141,32 +139,6 @@ for (const [platform, system] of Object.entries(platforms)) {
     f.noNix();
   });
 }
-
-test('旧版清单中的 Worker 核心不能与新版工具混用', t => {
-  const f = fixture(t);
-  delete f.manifest.nixcache;
-  f.manifest['nixcache-worker'] = { url: 'https://releases.example.invalid/v3', hash: 'sha256-old' };
-  const result = f.runWorker();
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /没有新版 nixcache/);
-});
-
-test('Worker 从 Action 所在仓库的根目录读取清单，向调用方工作区安装核心', t => {
-  const f = fixture(t);
-  const entry = 'build/worker/shim.mjs';
-  mkdirSync(join(f.directory, 'build/worker'), { recursive: true });
-  writeFileSync(join(f.directory, entry), 'export default {};');
-  const archive = execFileSync('tar', ['-czf', '-', '-C', f.directory, 'build']);
-  const url = 'https://releases.example.invalid/worker.tar.gz';
-  f.manifest['nixcache-worker'] = { url, hash: checksum(archive) };
-  f.network.responses[url] = { body: archive.toString('base64') };
-  // 解压时需要系统的 tar 和 gzip。
-  const result = f.runWorker({ PATH: process.env.PATH, NIXCACHE_WORKER_OUTPUT: 'worker-package' });
-  assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(f.requests(), [url]);
-  assert.equal(readFileSync(join(f.env.GITHUB_WORKSPACE, 'worker-package', entry), 'utf8'), 'export default {};');
-  assert.ok(f.output().includes(`revision=${f.manifest.version}\n`));
-});
 
 test('调用方的版本和仓库环境变量不改变 Action 自带的清单', t => {
   const f = fixture(t);

@@ -7,7 +7,7 @@
 - **目录结构与模块系统**: 
     - **禁止使用 `mod.rs`**: 严格遵循 Rust Edition 2018 推荐的目录结构（即项目应使用 `name.rs` 配合 `name/` 文件夹的形式，而非 `name/mod.rs`）。
 - **版本与特性**:
-    - 本项目采用 **Rust Edition 2024**。CI、Worker 和发行工作流统一使用 Rust `stable` 工具链。
+    - 本项目采用 **Rust Edition 2024**。CI 和发行工作流统一使用 Rust `stable` 工具链。
     - 在编写代码时，请充分利用新特性并严格遵循 Edition 的相关要求。
 
 ## 代码质量要求
@@ -37,7 +37,7 @@
 
 - 依赖统一在根 `Cargo.toml` 的 `[workspace.dependencies]` 中声明版本或路径。每项都设置 `default-features = false`，根清单不启用功能。
 - 成员使用 `依赖名 = { workspace = true }` 继承依赖，按需补充 `features` 和 `optional`。同一规则适用于开发、构建和平台专用依赖。
-- 更新时同步维护 `Cargo.lock`，运行 `python3 test/test-workspace-deps.py`。分别编译原生 `nixcache` 和 Wasm Worker，单独运行 `cargo nextest run --locked -p nixcache-ghcr`，避免工作区合并功能后掩盖单个成员缺少的功能。
+- 更新时同步维护 `Cargo.lock`，运行 `python3 test/test-workspace-deps.py`。编译原生 `nixcache`，单独运行 `cargo nextest run --locked -p nixcache-ghcr`，避免工作区合并功能后掩盖单个成员缺少的功能。
 
 ## 发行与文档
 

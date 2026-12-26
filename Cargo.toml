@@ -4,7 +4,6 @@ members = [
     "crates/nixcache",
     "crates/nixcache-core",
     "crates/nixcache-ghcr",
-    "crates/nixcache-worker",
     "test/sharding_scale",
 ]
 
@@ -23,7 +22,6 @@ reqwest = { version = "0.13.5", default-features = false }
 tokio = { version = "1.54.2", default-features = false }
 tokio-util = { version = "0.7.20", default-features = false }
 tower = { version = "0.5.3", default-features = false }
-worker = { version = "0.9.0", default-features = false }
 
 # Serialization
 serde = { version = "1.0.230", default-features = false }
@@ -64,7 +62,6 @@ time = { version = "0.3.55", default-features = false }
 web-time = { version = "1.1.0", default-features = false }
 
 # Testing
-wasm-bindgen-test = { version = "0.3.80", default-features = false }
 wiremock = { version = "0.6.5", default-features = false }
 static_assertions = { version = "1.1.0", default-features = false }
 
@@ -73,10 +70,3 @@ strip = "symbols"
 lto = "fat"
 panic = "abort"
 codegen-units = 1
-
-# wasm-bindgen 需要读取链接后的 target_features 段。
-[profile.release.package.nixcache-worker]
-strip = "none"
-
-[profile.test]
-opt-level = 2

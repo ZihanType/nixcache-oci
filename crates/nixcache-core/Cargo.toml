@@ -12,10 +12,3 @@ sha2 = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true, features = ["std"] }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-# Worker 由 JavaScript 提供系统时间。
-time = { workspace = true, features = ["wasm-bindgen"] }
-
-[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
-wasm-bindgen-test = { workspace = true, features = ["std"] }

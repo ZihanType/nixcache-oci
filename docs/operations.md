@@ -1,6 +1,6 @@
 # 缓存操作手册
 
-本文适用于 v7.3.1。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
+本文适用于 v8.0.0。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
 
 ## 配置目标和签名
 
@@ -19,7 +19,7 @@ permissions:
   packages: write
 steps:
   - name: 初始化缓存
-    uses: ZihanType/nixcache-oci/actions/init@v7.3.1
+    uses: ZihanType/nixcache-oci/actions/init@v8.0.0
     env:
       NIXCACHE_REQUIRE_PRIVATE: 'true'
     with:
@@ -85,7 +85,7 @@ steps:
 
 重跑构建产生新回执时，按最新构建尝试编号保存一组新的发布凭据。沿用同一输入中未重跑平台的有效回执。只重试发布或验收时传递原编号。仅有构建依赖的平台也要校验独立探针，摘要会明确说明缺少系统根产物。
 
-读取 GHCR 元数据或用 HEAD 核对归档大小时，连接中断、超时和 HTTP 502、503、504、522、524 会按 250 毫秒和 500 毫秒的间隔最多重试两次。重试只针对失败的读取。权限、归档缺失和大小冲突仍按原规则处理。使用独立请求预算的盘点和自行重试 HEAD 的 Worker 不会叠加重试。
+读取 GHCR 元数据或用 HEAD 核对归档大小时，连接中断、超时和 HTTP 502、503、504、522、524 会按 250 毫秒和 500 毫秒的间隔最多重试两次。重试只针对失败的读取。权限、归档缺失和大小冲突仍按原规则处理。使用独立请求预算的盘点 不会叠加重试。
 
 ### 选择验收级别
 
@@ -126,7 +126,26 @@ set destination (mktemp -d)
 nixcache verify --receipt receipt.json --to "file://$destination"
 ```
 
-本地代理对完整归档校验 SHA-256，续传时核对 206 的范围和长度。线上读取方式见 [Worker 说明](../crates/nixcache-worker/README.md)。
+本地代理对完整归档校验 SHA-256，续传时核对 206 的范围和长度。
+
+## 个人设备
+
+每台设备在 GitHub 创建独立的经典 PAT，仅授予 `read:packages`，账号需能读目标包。macOS 使用钥匙串，Linux 需要已解锁的 Secret Service 和 `secret-tool`。只在隐藏提示里输入令牌。
+
+```fish
+set -lx NIXCACHE_REPO owner/repo
+nixcache auth login
+nixcache auth status
+nixcache proxy --personal --segments disk --partial-dir "$HOME/.cache/downloads" --disk-limit-mib 5120
+```
+
+个人代理仅监听 127.0.0.1。让 Nix 的用户配置使用 `http://127.0.0.1:37515` 和 `netrc-file = /用户主目录/.cache/nixcache-proxy/owner/repo/local-37515.netrc`。仓库名小写。监听时生成的 0600 文件只含本地随机口令。用已知的缓存公钥配置信任，保留签名检查。不要把私有代理配置给所有用户。切换凭据后服务管理器需重启代理。临时引导可以向 `--personal --token-stdin` 传匿名管道，凭据不写入系统凭据库。使用同一用户的 netrc 向 `/_refresh` 发 POST 强制访问生产索引，GET `/_status` 读取会话内的归档字节计数和连接状态。
+
+要禁止某次构建从官方缓存替代，将 Nix 的 `substituters` 整项替换为 `http://127.0.0.1:37515/private`。此入口只查询私有索引，缺包时返回 404，不向上游发送路径哈希或下载归档。Nix 仍可本地编译。也可以给代理传 `--upstream ""`，让普通入口也关闭回源。
+
+`--segments memory` 只用进程内存。磁盘模式的父目录可以是内存盘，省略时用本机索引目录。压缩后至少 8 MiB 的归档每段 2 MiB，单文件最多 8 路，每个进程合计 16 路。每段最多重试 5 次。磁盘模式按整份压缩归档预留配额，默认合计 5 GiB。优先清理空闲最久的残片，超过上限、存储不可用或相同内容正在下载时改用进程内存。闲置时间用 `--partial-ttl-hours` 调整，默认 24 小时，在预留时清理。完整归档校验后删除残片。
+
+`nixcache cache clean` 清理该仓库在本机各目录的闲置残片，跳过正在下载的归档。它不清理 Nix store、索引、凭据或远端缓存。`nixcache auth logout` 注销本机凭据、结束代理会话并清理残片。退役设备还应在 GitHub 撤销对应令牌。两条命令都可以显式传入 `--repo owner/repo`。
 
 ## 历史报告
 
@@ -135,18 +154,9 @@ nixcache report overview --repo ZihanType/public-nix-ci --days 30 --html cache.h
 nixcache report uploads --days 7 --json
 nixcache report reuse --days 14
 nixcache report retention --days 30
-nixcache report worker --days 30
 ```
 
 使用已登录的 `gh` 读取工作流附件。查询仓库也可用 `NIXCACHE_REPORT_REPO` 指定。加密报告在本机使用附件密钥解密，也可通过 `--backup artifact-key.age` 交互输入备份密码。
-
-`worker` 和 `overview` 通过 [Cloudflare CLI](https://developers.cloudflare.com/cf/get-started/#credential-order) 的 `cf analytics-engine sql query` 查询 `nixcache_gateway`，按采样间隔加权。单独查询 `worker` 无需登录 GitHub。已有 `cf` 登录时可直接运行，首次使用先执行 `cf auth login`。查询身份需有 Account Analytics Read 权限。
-
-- 多个账户无法自动选择时，用 `env CLOUDFLARE_ACCOUNT_ID=账户ID nixcache report worker` 指定账户。
-- 可用 `CLOUDFLARE_AUTH_PROFILE` 选择登录配置。显式导出的 `CLOUDFLARE_API_TOKEN` 优先。用 `cf auth whoami` 核对当前身份。
-- 查询在独立临时目录非交互运行，忽略当前项目的 `.env` 和 Cloudflare 配置，30 秒超时。报告不读取登录文件，也不转发 `cf` 的原始报错。
-
-成功时 `--json` 的 `worker` 为按日汇总的数组，空数组表示该时段没有观测记录。查询失败时仍输出完整 JSON，`worker` 为 `null`，`issues` 给出处理提示。`report worker` 此时以非零状态退出，不创建或覆盖 HTML。`report overview` 继续输出可用统计并标明缺失。其他子命令不调用 `cf`，省略 `worker` 字段。详见 [ADR-0022](adr/0022-query-gateway-statistics-through-cf.md)。
 
 CI 在构建前记录本机已有路径，采集 Nix 复制事件，设置 `NIXCACHE_OBSERVE=true` 并把 `reuse-evidence.json` 交给捕获步骤。按北京时间、平台和用途分别统计路径数及未压缩 NAR 大小。独立探针与验收下载不参与复用率，本地已有路径不进实际复用分母，来源未知单列。报告仅包含汇总，缺失数据不会填零。模拟从空缓存回放，至少需要 14 个有完整记录的自然日，四种策略都不改变生产 GC。详见 [ADR-0021](adr/0021-query-observations-locally.md)。
 
@@ -170,7 +180,7 @@ nixcache gc --retention-days 3 --dry-run --report-format human
 
 先核对全局索引、上传时间账本和归档的持久化格式。格式不变时保留缓存，等待旧工作流退出后再切换工具和回执。只有格式改变时才按 [ADR-0019](adr/0019-rebuild-only-for-storage-format-changes.md) **清空旧包、原名重建**。以下步骤仅适用于需要重建的情况。整包删除覆盖全部平台和无标签历史版本。删包后只能修复新版并完成重建，单独降级工具无法恢复数据。日常任务和故障重试不得自动删包。
 
-1. 等待新工具和 Worker 都已发行。安排读取中断和重新构建的时间，暂停调度，确认旧构建、发布、部署和维护任务均已退出，排队中也没有旧任务。固定新版工作流使用的版本。
+1. 等待新工具发行。安排读取中断和重新构建的时间，暂停调度，确认旧构建、发布、部署和维护任务均已退出，排队中也没有旧任务。固定新版工作流使用的版本。
 2. 确认目标和权限。执行 `nixcache delete-package --repo owner/repo --dry-run`，核对完整包路径、可见性、版本数、无标签版本数和标签数。预览直接读取 GitHub Packages API，无需解码旧索引。
 3. 由管理员对同一目标单独执行 `nixcache delete-package --repo owner/repo --confirm`。该命令必须显式提供仓库，环境变量不能触发删除。核实旧包已删除再继续，底层空间回收由服务端决定。
 4. 对原目标执行 `nixcache init --repo owner/repo`，核对可见性和访问权限。用新版工作流从空缓存构建、发布并逐平台验收完整闭包。部署新版读取端，逐平台验证探针后再恢复调度。不要重跑旧工作流或混用两种格式。
@@ -186,7 +196,7 @@ permissions:
   actions: read
   contents: read
 steps:
-  - uses: ZihanType/nixcache-oci/actions/report@v7.3.1
+  - uses: ZihanType/nixcache-oci/actions/report@v8.0.0
     with:
       kind: metrics
       build-prefix: Build

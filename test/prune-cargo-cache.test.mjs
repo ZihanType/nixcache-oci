@@ -46,8 +46,8 @@ test('并发运行的较新版本和稍后才完成的旧运行都不会被删�
 
 test('换用新构建输入后清理本组旧缓存，不匹配其他工具、实验键或缺失工具链标识的键', () => {
   assert.deepEqual(obsolete(
-    cache(1, 'cargo-X64-worker-2026112520dd-worker-build-0.8.0-40-1'),
-    cache(2, 'cargo-X64-worker-2026112520dd-worker-build-0.9.0-50-2'),
+    cache(1, 'cargo-X64-release-2026112520dd-zig-0.8.0-40-1'),
+    cache(2, 'cargo-X64-release-2026112520dd-zig-0.9.0-50-2'),
     cache(3, 'cargo-ARM64-release-2026112520dd-112233-42-1'),
     cache(4, 'cargo-ARM64-release-42-1'),
     cache(5, 'cargo-download-experiment-42-1'),

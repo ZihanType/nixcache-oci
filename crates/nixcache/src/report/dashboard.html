@@ -63,13 +63,6 @@ function render(){
     graph(g,data.uploads.filter(between),'每日上传量',r=>r.bytes,bytes,blue);
     graph(g,data.inventory.filter(between),'每日最近可核算占用',r=>r.bytes,bytes,teal);
   }
-  if(data.worker?.length===0)add(main,'p','所选时段没有网关请求记录。');
-  if(data.worker?.length){
-    const g=group('网关请求 · 采样估算'),rows=data.worker.filter(between);
-    for(const [k,title,fmt,color] of [['metadata','元数据请求',count,blue],['archives','归档请求',count,teal],['head','HEAD 请求',count,blue],['private','私有来源',count,teal],['official','官方回源',count,blue],['redirect','直链签发',count,gold],['errorRate','错误率',rate,gold],['meanMs','平均响应时间',n=>n.toFixed(1)+' ms',blue],['miss','未命中',count,teal]])
-      graph(g,rows,title,r=>r[k],fmt,color);
-    add(main,'p','签发直链仅表示请求已重定向。下载是否完成由客户端决定。');
-  }
   if(!main.childElementCount && !data.retention.length)add(main,'p','当前查询范围内没有可用的观测记录。');
   if(data.retention.length){
     add(main,'h2','保留策略模拟 · 原始查询全时段');

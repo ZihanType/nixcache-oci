@@ -1,5 +1,4 @@
 //! 本地历史查询。只有聚合后的数值能进入终端、JSON 和离线页面。
-mod gateway;
 mod input;
 mod simulate;
 
@@ -24,11 +23,9 @@ enum Kind {
     Uploads,
     /// 用 gh 查询缓存覆盖率与实际复用率
     Reuse,
-    /// 用已登录的 cf 查询网关请求统计
-    Worker,
     /// 用 gh 读取观测记录并模拟保留策略
     Retention,
-    /// 汇总 gh 和 cf 的可用统计
+    /// 汇总构建观测统计
     Overview,
 }
 
@@ -246,11 +243,7 @@ pub async fn run(args: ReportArgs) -> Result<()> {
         ((now.unix_timestamp() + 28_800) / 86_400 + 1 - i64::from(args.days)) * 86_400 - 28_800,
     )?;
     let mut warnings = Vec::new();
-    let rows = if args.kind == Kind::Worker {
-        vec![]
-    } else {
-        input::actions(&args, since, &mut warnings).await?
-    };
+    let rows = input::actions(&args, since, &mut warnings).await?;
     let mut issues = BTreeSet::from_iter(warnings);
     let mut report = summarize(rows, args.kind, since, &mut issues);
     let mut expected = Vec::new();
@@ -259,24 +252,6 @@ pub async fn run(args: ReportArgs) -> Result<()> {
     }
     if matches!(args.kind, Kind::Overview | Kind::Reuse | Kind::Retention) {
         expected.push(("reuse", "复用统计"));
-    }
-    let mut failure = None;
-    if matches!(args.kind, Kind::Overview | Kind::Worker) {
-        match gateway::query(since).await {
-            Ok(rows) => {
-                if !rows.is_empty() {
-                    expected.push(("worker", "网关统计"));
-                }
-                report["worker"] = Value::Array(rows);
-            }
-            Err(message) => {
-                report["worker"] = Value::Null;
-                issues.insert(message.to_owned());
-                if args.kind == Kind::Worker {
-                    failure = Some(message);
-                }
-            }
-        }
     }
     for (key, label) in expected {
         let dates = report[key]
@@ -296,7 +271,7 @@ pub async fn run(args: ReportArgs) -> Result<()> {
     report["start"] = json!(local_day(since));
     report["end"] = json!(local_day(now));
     report["issues"] = json!(issues);
-    if let Some(path) = args.html.filter(|_| failure.is_none()) {
+    if let Some(path) = args.html {
         let safe = to_string(&report)?.replace('<', "\\u003c");
         fs::write(
             path,
@@ -305,7 +280,7 @@ pub async fn run(args: ReportArgs) -> Result<()> {
     }
     if args.json {
         println!("{}", to_string_pretty(&report)?);
-    } else if failure.is_none() {
+    } else {
         println!(
             "缓存统计  {} 至 {}（北京时间）",
             local_day(since),
@@ -331,21 +306,14 @@ pub async fn run(args: ReportArgs) -> Result<()> {
             ("uploads", "上传"),
             ("inventory", "存储"),
             ("retention", "保留模拟"),
-            ("worker", "网关"),
         ] {
             for item in report[name].as_array().into_iter().flatten() {
                 println!("{label}  {item}");
             }
         }
-        if report["worker"].as_array().is_some_and(Vec::is_empty) {
-            println!("所选时段没有网关请求记录");
-        }
         for issue in issues {
             eprintln!("警告  {issue}");
         }
-    }
-    if let Some(message) = failure {
-        return Err(message.into());
     }
     Ok(())
 }

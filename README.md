@@ -1,6 +1,6 @@
 # nixcache-oci
 
-将签名的 Nix 二进制缓存保存在 GitHub Container Registry。用 `nixcache` 捕获已有构建结果、发布索引和维护缓存。生产环境通过 [Cloudflare Worker](crates/nixcache-worker/README.md) 读取缓存，本地调试和发布验收可使用 `nixcache proxy`。
+将签名的 Nix 二进制缓存保存在 GitHub Container Registry。用 `nixcache` 捕获已有构建结果、发布索引和维护缓存。个人设备通过[本地代理](docs/operations.md#个人设备)读取私有缓存和官方上游，CI 按任务临时启动代理。
 
 ## 构建和安装
 
@@ -48,20 +48,16 @@ and nixcache promote --receipt receipt.json
 | [verify](actions/verify/action.yml) | 按发布记录执行轻量或完整验收，展示各阶段耗时和下载量 |
 | [gc](actions/gc/action.yml) | 按最近一次成功发布时间回收过期数据 |
 | [report](actions/report/action.yml) | 汇总上传量或盘点 GHCR 占用 |
-| [worker](actions/worker/action.yml) | 下载并校验通用 Wasm 核心，供使用方打包部署 |
 
-工作流使用 `ZihanType/nixcache-oci/actions/<名称>@v7.3.1`，例如 `ZihanType/nixcache-oci/actions/install@v7.3.1`。详见[发布与验收](docs/operations.md#发布与验收)、[发行说明](docs/releases.md)和 [Worker 接入](crates/nixcache-worker/README.md)。
+工作流使用 `ZihanType/nixcache-oci/actions/<名称>@v8.0.0`，例如 `ZihanType/nixcache-oci/actions/install@v8.0.0`。详见[发布与验收](docs/operations.md#发布与验收)、[发行说明](docs/releases.md)。
 
 ## 历史查询
 
-查询网关统计可直接复用 [Cloudflare CLI](https://developers.cloudflare.com/cf/get-started/) 的登录。首次使用时先运行 `cf auth login`，已有登录时直接查询。
-
 ```fish
-nixcache report worker --days 7
 nixcache report overview --days 14 --html cache.html
 ```
 
-总览还通过已登录的 GitHub CLI 读取工作流附件。单独查询 `uploads`、`reuse` 和 `retention` 只需 GitHub 侧的访问权限和相应的附件密钥。加 `--json` 可输出汇总数据。配置、数据范围和失败处理见[历史报告](docs/operations.md#历史报告)。
+总览通过已登录的 GitHub CLI 读取工作流附件。单独查询 `uploads`、`reuse` 和 `retention` 只需 GitHub 侧的访问权限和相应的附件密钥。加 `--json` 可输出汇总数据。配置、数据范围和失败处理见[历史报告](docs/operations.md#历史报告)。
 
 ## 本地验证
 

@@ -2,7 +2,7 @@ use std::{collections::HashMap, path::Path};
 
 use crate::types::{CacheIndexRoot, IndexEntry, NarDigest, StoreHash};
 
-/// 原生代理与 Worker 使用相同的归档定位规则。可定位到路径时必须核对完整文件名。
+/// 可定位到路径时必须核对完整文件名。
 pub struct NarRequest<'a> {
     name: &'a str,
     hash: Option<StoreHash>,

@@ -13,9 +13,5 @@
       "url": "https://github.com/ZihanType/nixcache-oci/releases/download/bin-8dada33f01eacbc2c712f19496513abdb1fc59c8/nixcache-aarch64-darwin",
       "hash": "sha256-WnLSM7jdh4GJTa/5BoWZXeTOKfyrW6ftjSWbWNc5sxI="
     }
-  },
-  "nixcache-worker": {
-    "url": "https://github.com/ZihanType/nixcache-oci/releases/download/bin-8dada33f01eacbc2c712f19496513abdb1fc59c8/nixcache-worker.tar.gz",
-    "hash": "sha256-qtgSuUckH/t9iDer8/UEVqN/rmADToDcIydgiORui/k="
   }
 }

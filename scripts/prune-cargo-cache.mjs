@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 // 只处理本仓库复合 Action 写入的键。工具链和构建输入参与恢复，不参与分组清理。
-const keyPattern = /^(?:(cargo-download)|(cargo-(?:X64|ARM64)-(?:lint|unit|wasm|worker|release))-[a-f0-9]+(?:-[a-z0-9.-]+)?)-(\d+)-(\d+)$/;
+const keyPattern = /^(?:(cargo-download)|(cargo-(?:X64|ARM64)-(?:lint|unit|release))-[a-f0-9]+(?:-[a-z0-9.-]+)?)-(\d+)-(\d+)$/;
 
 export function obsoleteCaches(entries, ref, run, attempt) {
   const current = new Map();
