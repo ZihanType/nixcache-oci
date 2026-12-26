@@ -56,13 +56,8 @@ fn namespace(index: &Path) -> String {
 }
 
 impl Store {
-    pub(super) fn new(
-        index: &Path,
-        parent: Option<&Path>,
-        limit: u64,
-        ttl: Duration,
-    ) -> io::Result<Self> {
-        let root = parent.unwrap_or(index).join(namespace(index));
+    pub(super) fn new(index: &Path, parent: &Path, limit: u64, ttl: Duration) -> io::Result<Self> {
+        let root = parent.join(namespace(index));
         let uid = index.metadata()?.uid();
         private(&root, uid)?;
         // 记录实际位置，换目录或注销时仍能找到此前的残片。
@@ -265,19 +260,13 @@ mod tests {
     fn resume_quota_and_clear_skip_active() {
         let index = tempdir().unwrap();
         let parent = tempdir().unwrap();
-        let store = Store::new(
-            index.path(),
-            Some(parent.path()),
-            10,
-            Duration::from_secs(60),
-        )
-        .unwrap();
+        let store = Store::new(index.path(), parent.path(), 10, Duration::from_secs(60)).unwrap();
         let a = "a".repeat(52);
         let b = "b".repeat(52);
         let first = store.reserve(&a, 6).unwrap().unwrap();
         first.save(0, b"abc").unwrap();
         assert!(store.reserve(&b, 5).unwrap().is_none());
-        let other = Store::new(index.path(), None, 10, Duration::from_secs(60)).unwrap();
+        let other = Store::new(index.path(), index.path(), 10, Duration::from_secs(60)).unwrap();
         assert!(other.reserve(&b, 5).unwrap().is_none());
         assert!(store.reserve(&a, 6).unwrap().is_none());
         assert_eq!(clear(index.path()).unwrap(), (0, 1));
@@ -296,7 +285,7 @@ mod tests {
     #[test]
     fn impossible_reservation_preserves_idle_downloads_and_lost_mount_is_not_recreated() {
         let index = tempdir().unwrap();
-        let store = Store::new(index.path(), None, 10, Duration::from_secs(60)).unwrap();
+        let store = Store::new(index.path(), index.path(), 10, Duration::from_secs(60)).unwrap();
         let active = store.reserve(&"a".repeat(52), 8).unwrap().unwrap();
         let idle = "b".repeat(52);
         store
@@ -318,7 +307,7 @@ mod tests {
     #[test]
     fn stale_segments_are_removed() {
         let index = tempdir().unwrap();
-        let store = Store::new(index.path(), None, 10, Duration::ZERO).unwrap();
+        let store = Store::new(index.path(), index.path(), 10, Duration::ZERO).unwrap();
         let key = "a".repeat(52);
         store
             .reserve(&key, 6)

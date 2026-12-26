@@ -1,6 +1,6 @@
 # 缓存操作手册
 
-本文适用于 v9.0.0。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
+本文适用于 v10.0.0。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
 
 ## 配置目标和签名
 
@@ -19,7 +19,7 @@ permissions:
   packages: write
 steps:
   - name: 初始化缓存
-    uses: ZihanType/nixcache-oci/actions/init@v9.0.0
+    uses: ZihanType/nixcache-oci/actions/init@v10.0.0
     env:
       NIXCACHE_REQUIRE_PRIVATE: 'true'
     with:
@@ -136,7 +136,7 @@ nixcache verify --receipt receipt.json --to "file://$destination"
 set -lx NIXCACHE_REPO owner/repo
 nixcache auth login
 nixcache auth status
-nixcache proxy --personal --trusted-key "$NIXCACHE_PUBLIC_KEY" --segments disk --partial-dir "$HOME/.cache/downloads" --disk-limit-mib 5120
+nixcache proxy --personal --trusted-key "$NIXCACHE_PUBLIC_KEY" --segments disk --partial-dir "$partial_dir" --disk-limit-mib "$limit_mib" --partial-ttl-hours "$ttl_hours"
 ```
 
 通过 `--trusted-key` 提供独立核对的私有缓存公钥。官方上游使用 Nix 官方公钥。校验失败会阻止构建继续。
@@ -145,7 +145,9 @@ nixcache proxy --personal --trusted-key "$NIXCACHE_PUBLIC_KEY" --segments disk -
 
 要禁止某次构建从官方缓存替代，将 Nix 的 `substituters` 整项替换为 `http://127.0.0.1:37515/private`。此入口只查询私有索引，缺包时返回 404，不向上游发送路径哈希或下载归档。Nix 仍可本地编译。也可以给代理传 `--upstream ""`，让普通入口也关闭回源。
 
-`--segments memory` 只用进程内存。磁盘模式的父目录可以是内存盘，省略时用本机索引目录。压缩后至少 8 MiB 的归档每段 2 MiB，单文件最多 8 路，每个进程合计 16 路。每段最多重试 5 次。磁盘模式按整份压缩归档预留配额，默认合计 5 GiB。优先清理空闲最久的残片，超过上限、存储不可用或相同内容正在下载时改用进程内存。闲置时间用 `--partial-ttl-hours` 调整，默认 24 小时，在预留时清理。完整归档校验后删除残片。
+个人代理必须明确选择 `--segments memory` 或 `--segments disk`。前者只用进程内存，后者需要同时提供绝对路径 `--partial-dir`、共享配额 `--disk-limit-mib` 和闲置保留小时数 `--partial-ttl-hours`。配额和保留小时数都是 1 到 4294967295 的整数。CI 代理仍使用普通传输。
+
+压缩后至少 8 MiB 的归档每段 2 MiB，单文件最多 8 路，每个进程合计 16 路。每段最多重试 5 次。目录模式按整份压缩归档预留配额，在预留时清理过期残片，并优先回收空闲最久的残片。超过上限、存储不可用或相同内容正在下载时改用进程内存。完整归档校验后删除残片。
 
 `nixcache cache clean` 清理该仓库在本机各目录的闲置残片，跳过正在下载的归档。它不清理 Nix store、索引、凭据或远端缓存。`nixcache auth logout` 注销本机凭据、结束代理会话并清理残片。退役设备还应在 GitHub 撤销对应令牌。两条命令都可以显式传入 `--repo owner/repo`。
 
@@ -198,7 +200,7 @@ permissions:
   actions: read
   contents: read
 steps:
-  - uses: ZihanType/nixcache-oci/actions/report@v9.0.0
+  - uses: ZihanType/nixcache-oci/actions/report@v10.0.0
     with:
       kind: metrics
       build-prefix: Build

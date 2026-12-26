@@ -343,7 +343,13 @@ mod tests {
         let data: Vec<_> = (0..THRESHOLD + 19).map(|i| (i / PART) as u8).collect();
         let expected = key(&data);
         let root = tempdir().unwrap();
-        let store = Store::new(root.path(), None, 2 * THRESHOLD, Duration::from_secs(60)).unwrap();
+        let store = Store::new(
+            root.path(),
+            root.path(),
+            2 * THRESHOLD,
+            Duration::from_secs(60),
+        )
+        .unwrap();
         let total = data.len() as u64;
         let bytes = data.clone();
         store
@@ -428,7 +434,8 @@ mod tests {
         let data = vec![42; PART as usize + 1];
         let expected = key(&data);
         let root = tempdir().unwrap();
-        let store = Store::new(root.path(), None, THRESHOLD, Duration::from_secs(60)).unwrap();
+        let store =
+            Store::new(root.path(), root.path(), THRESHOLD, Duration::from_secs(60)).unwrap();
         store
             .reserve(&expected, PART + 1)
             .unwrap()

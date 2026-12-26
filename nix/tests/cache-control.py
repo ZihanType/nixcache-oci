@@ -406,9 +406,29 @@ exec sleep 20
             str(self.home),
             "--disk-limit-mib",
             "25",
+            "--partial-ttl-hours",
+            "7",
             "--credentials",
             "stored",
         ]
+
+    def test_directory_never_uses_implicit_settings(self):
+        _, args = self.bootstrap_fixture()
+        for option in ("--partial-dir", "--disk-limit-mib", "--partial-ttl-hours"):
+            i = args.index(option)
+            for value in (None, "0", "4294967296"):
+                changed = (
+                    args[:i]
+                    + ([] if value is None else [option, value])
+                    + args[i + 2 :]
+                )
+                p, log = self.invoke(*changed, "--", "true")
+                self.assertNotEqual(p.returncode, 0)
+                self.assertNotIn("fixture proxy", log)
+        i = args.index("--partial-ttl-hours")
+        p, log = self.invoke(*args[:i], *args[i + 2 :], "--", "true", answer="18")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("--partial-ttl-hours 18", log)
 
     def test_temporary_retry_reads_a_new_credential(self):
         _, args = self.bootstrap_fixture()
@@ -443,7 +463,7 @@ exec sleep 20
         p, log = self.invoke(*args)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("fixture proxy --personal --port 38102 --repo other/repo", log)
-        self.assertIn("--disk-limit-mib 25", log)
+        self.assertIn("--disk-limit-mib 25 --partial-ttl-hours 7", log)
         self.assertIn("--trusted-key public-key", log)
         self.assertIn("extra-experimental-features = nix-command flakes", log)
         self.assertIn("nix run path:.#demo -- --help", log)

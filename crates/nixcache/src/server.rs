@@ -1,7 +1,12 @@
 #[cfg(not(unix))]
 use std::future;
 
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    net::SocketAddr,
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use axum::Extension;
 use nixcache_ghcr::{OciClient, ReqwestTransport, create_tokio_reqwest_client};
@@ -54,27 +59,66 @@ pub struct Args {
     #[arg(long, requires = "personal")]
     token_stdin: bool,
 
-    /// 启用分段并指定残片保存方式。未指定时沿用普通传输
-    #[arg(long, value_enum, requires = "personal")]
+    /// 个人代理必须选择分段保存方式，CI 代理使用普通传输
+    #[arg(
+        long,
+        value_enum,
+        requires = "personal",
+        required_if_eq("personal", "true")
+    )]
     segments: Option<Segments>,
 
-    /// 磁盘模式的父目录，可指向内存盘
-    #[arg(long, requires = "segments")]
+    /// 目录模式的绝对路径，可指向内存盘
+    #[arg(long, requires = "segments", required_if_eq("segments", "disk"))]
     partial_dir: Option<PathBuf>,
 
-    /// 所有未完成归档的磁盘配额，默认 5 GiB
-    #[arg(long, default_value_t = 5120)]
-    disk_limit_mib: u64,
+    /// 目录模式下所有未完成归档共用的配额，单位 MiB
+    #[arg(long, requires = "segments", required_if_eq("segments", "disk"))]
+    disk_limit_mib: Option<NonZeroU32>,
 
-    /// 闲置残片保留时间，默认一天
-    #[arg(long, default_value_t = 24)]
-    partial_ttl_hours: u64,
+    /// 目录模式下闲置残片的保留时间，单位小时
+    #[arg(long, requires = "segments", required_if_eq("segments", "disk"))]
+    partial_ttl_hours: Option<NonZeroU32>,
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 enum Segments {
     Memory,
     Disk,
+}
+
+struct Directory<'a> {
+    parent: &'a Path,
+    limit_mib: NonZeroU32,
+    ttl_hours: NonZeroU32,
+}
+
+impl Args {
+    // 在监听端口和读取凭据之前验证参数，避免把配置错误当作目录暂时不可用。
+    fn directory(&self) -> Result<Option<Directory<'_>>, ProxyError> {
+        match (
+            self.segments,
+            self.partial_dir.as_deref(),
+            self.disk_limit_mib,
+            self.partial_ttl_hours,
+        ) {
+            (Some(Segments::Disk), Some(parent), Some(limit_mib), Some(ttl_hours)) => {
+                if !parent.is_absolute() {
+                    return Err(ProxyError::Personal("--partial-dir 必须是绝对路径"));
+                }
+                Ok(Some(Directory {
+                    parent,
+                    limit_mib,
+                    ttl_hours,
+                }))
+            }
+            (Some(Segments::Disk), ..) => Err(ProxyError::Personal(
+                "--segments disk 需要 --partial-dir、--disk-limit-mib 和 --partial-ttl-hours",
+            )),
+            (_, None, None, None) => Ok(None),
+            _ => Err(ProxyError::Personal("目录参数仅适用于 --segments disk")),
+        }
+    }
 }
 
 async fn shutdown_signal() {
@@ -104,6 +148,7 @@ async fn shutdown_signal() {
 }
 
 pub async fn run(args: Args) -> Result<(), ProxyError> {
+    let directory = args.directory()?;
     let (repo, registry) = args.oci.resolve()?;
     let (listen, port) = args
         .bind
@@ -130,20 +175,13 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
     } else {
         args.auth.resolve_credentials().await
     };
-    let store = if matches!(args.segments, Some(Segments::Disk)) {
-        let limit = args.disk_limit_mib.saturating_mul(1024 * 1024);
-        let ttl = Duration::from_secs(args.partial_ttl_hours.saturating_mul(3600));
-        partial::Store::new(&index_dir, args.partial_dir.as_deref(), limit, ttl)
+    let store = directory.and_then(|directory| {
+        let limit = u64::from(directory.limit_mib.get()) * 1024 * 1024;
+        let ttl = Duration::from_hours(u64::from(directory.ttl_hours.get()));
+        partial::Store::new(&index_dir, directory.parent, limit, ttl)
             .map_err(|_| warn!("分段目录不可用，仅在进程内重试"))
             .ok()
-    } else {
-        if args.partial_dir.is_some() {
-            return Err(ProxyError::Personal(
-                "--partial-dir 仅适用于 --segments disk",
-            ));
-        }
-        None
-    };
+    });
     let upstream_caches = args.cache.resolve_upstream_list();
     let index_ttl = args.cache.resolve_baseline_ttl();
     let baseline_tag = args.cache.resolve_baseline_tag();
@@ -229,5 +267,65 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
         }
     } else {
         serve.await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use crate::cli::{Cli, Commands};
+
+    use super::Args;
+
+    fn personal(flags: &str) -> Option<Args> {
+        let cli = Cli::try_parse_from(
+            ["nixcache", "proxy", "--personal", "--trusted-key", "key"]
+                .into_iter()
+                .chain(flags.split_whitespace()),
+        )
+        .ok()?;
+        let Commands::Proxy(args) = cli.command else {
+            unreachable!()
+        };
+        Some(args)
+    }
+
+    #[test]
+    fn directory_requires_explicit_storage_settings() {
+        let flags = "--segments disk --partial-dir /data --disk-limit-mib 17 --partial-ttl-hours 8";
+        let args = personal(flags).unwrap();
+        let dir = args.directory().unwrap().unwrap();
+        assert_eq!(dir.parent.to_str(), Some("/data"));
+        assert_eq!(dir.limit_mib.get(), 17);
+        assert_eq!(dir.ttl_hours.get(), 8);
+        for option in [
+            "--partial-dir /data",
+            "--disk-limit-mib 17",
+            "--partial-ttl-hours 8",
+        ] {
+            assert!(personal(&flags.replace(option, "")).is_none());
+            let memory = personal(&format!("--segments memory {option}")).unwrap();
+            assert!(memory.directory().is_err());
+        }
+        for value in ["0", "-1", "4294967296"] {
+            assert!(personal(&flags.replace(" 17", &format!(" {value}"))).is_none());
+            assert!(personal(&flags.replace(" 8", &format!(" {value}"))).is_none());
+        }
+        assert!(
+            personal(&flags.replace("/data", "relative"))
+                .unwrap()
+                .directory()
+                .is_err()
+        );
+        assert!(personal("").is_none());
+        assert!(
+            personal("--segments memory")
+                .unwrap()
+                .directory()
+                .unwrap()
+                .is_none()
+        );
+        assert!(Cli::try_parse_from(["nixcache", "proxy"]).is_ok());
     }
 }

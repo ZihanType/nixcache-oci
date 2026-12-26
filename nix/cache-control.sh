@@ -17,13 +17,13 @@ usage() {
   nixcache exec [缓存参数] -- 命令 [参数...]
   nixcache bootstrap [缓存参数] --segments memory|disk --credentials stored|login|temporary -- 命令 [参数...]
   未安装用户模块时用 bash nix/bootstrap.sh --config /绝对路径/缓存配置.nix 代替 nixcache bootstrap。
-  磁盘模式还要指定 --partial-dir 绝对路径 --disk-limit-mib 总上限。
+  磁盘模式还要指定 --partial-dir 绝对路径 --disk-limit-mib 总上限 --partial-ttl-hours 闲置保留小时数。
   引导时可用 --binary 指定本地程序，--wait-for-service 在完成后检查常驻服务。
   缓存参数有 --private-only、--sudo、--require 构建目标（仅复制模式下预取，可重复）。
   交互时可逐项填写，输入留空即停止。
 HELP
 }
-mode='' segments='' directory='' limit='' credentials='' binary='' profile='' config=''
+mode='' segments='' directory='' limit='' ttl='' credentials='' binary='' profile='' config=''
 private_only=no privileged=no wait_for_service=no
 required=()
 while (( $# )); do
@@ -37,6 +37,7 @@ while (( $# )); do
     --segments) segments=${2:?缺少分段方式}; shift ;;
     --partial-dir) directory=${2:?缺少分段目录}; shift ;;
     --disk-limit-mib) limit=${2:?缺少磁盘配额}; shift ;;
+    --partial-ttl-hours) ttl=${2:?缺少保留时间}; shift ;;
     --binary) binary=${2:?缺少程序路径}; shift ;;
     --credentials) credentials=${2:?缺少凭据方式}; shift ;;
     --wait-for-service) wait_for_service=yes ;;
@@ -52,7 +53,7 @@ done
 [[ -n $mode ]] || fail '缺少操作'
 if [[ $mode != raw ]]; then
   [[ -n ${1:-} ]] || fail '请在 -- 后指定命令'
-  if [[ $mode != bootstrap && ( -n $segments$directory$limit$credentials$binary || $wait_for_service == yes ) ]]; then
+  if [[ $mode != bootstrap && ( -n $segments$directory$limit$ttl$credentials$binary || $wait_for_service == yes ) ]]; then
     fail '临时代理参数仅用于 bootstrap'
   fi
 fi
@@ -127,7 +128,7 @@ start_proxy() {
   local -a args
   args=(proxy --personal --port "$port" --repo "$repo" --trusted-key "$key" --upstream "$official" --segments "$segments")
   if [[ $segments == disk ]]; then
-    args+=(--partial-dir "$directory" --disk-limit-mib "$limit")
+    args+=(--partial-dir "$directory" --disk-limit-mib "$limit" --partial-ttl-hours "$ttl")
   fi
   case $credentials in
     login) "$tmp/nixcache" auth login --repo "$repo" || return 1 ;;
@@ -160,14 +161,22 @@ check_proxy() {
   remote_key=$(local_request /public-key) || return 1
   [[ $remote_key == "$key" ]] || fail '生产公钥与项目信任不符，拒绝继续'
 }
+# 与原生程序的 NonZeroU32 一致，先限制位数再作整数比较。
+positive_u32() {
+  [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] && (( $1 <= 4294967295 ))
+}
 if [[ $mode == bootstrap ]]; then
   if [[ -z $segments ]]; then ask '分段方式 memory 或 disk'; segments=$answer; fi
   case $segments in
     disk)
       if [[ -z $directory ]]; then ask '分段目录的绝对路径'; directory=$answer; fi
       if [[ -z $limit ]]; then ask '所有未完成归档共用的上限，单位 MiB'; limit=$answer; fi
-      [[ $directory == /* && $limit =~ ^[1-9][0-9]*$ ]] || fail '磁盘模式需要绝对路径和正整数配额' ;;
-    memory) [[ -z $directory && -z $limit ]] || fail '进程内存模式不接受磁盘参数' ;;
+      if [[ -z $ttl ]]; then ask '闲置残片保留时间，单位小时'; ttl=$answer; fi
+      [[ $directory == /* ]] || fail '分段目录必须是绝对路径'
+      if ! positive_u32 "$limit" || ! positive_u32 "$ttl"; then
+        fail '磁盘配额和保留时间必须是 1 到 4294967295 的整数'
+      fi ;;
+    memory) [[ -z $directory && -z $limit && -z $ttl ]] || fail '进程内存模式不接受磁盘参数' ;;
     *) fail '分段方式必须是 memory 或 disk' ;;
   esac
   if [[ -z $credentials ]]; then ask '凭据方式 stored 已保存、login 保存到系统凭据库、temporary 仅本次'; credentials=$answer; fi

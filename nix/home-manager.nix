@@ -1,6 +1,7 @@
 # 使用方负责授权用户和公钥。模块只管理当前用户的客户端配置、命令和服务。
 {
   config,
+  options,
   lib,
   pkgs,
   ...
@@ -12,7 +13,15 @@ let
   port = toString policy.port;
   home = config.home.homeDirectory;
   linux = pkgs.stdenv.hostPlatform.isLinux;
-  directory = if policy.directory != null then policy.directory else "${home}/.cache";
+  disk = policy.segments == "disk";
+  # 目录模式与原生参数共用 NonZeroU32 的上下界。
+  nonZeroU32 = lib.types.ints.between 1 4294967295;
+  directoryFields = [
+    "directory"
+    "requireTmpfs"
+    "limitMiB"
+    "ttlHours"
+  ];
   netrc = "${home}/.cache/nixcache-proxy/${lib.toLower repo}/local-${port}.netrc";
   url = "http://127.0.0.1:${port}";
   run = pkgs.writeShellScript "nixcache-serve" ''
@@ -21,9 +30,9 @@ let
     set -- ${lib.getExe tool} proxy --personal --trusted-key ${lib.escapeShellArg policy.publicKey} --repo ${lib.escapeShellArg repo} --port ${port} --upstream ${
       lib.escapeShellArg (if policy.allowUpstream then upstream else "")
     }
-    ${lib.optionalString policy.requireTmpfs ''
+    ${lib.optionalString (disk && policy.requireTmpfs) ''
       # 用户登录可能早于系统挂载完成。此时绝不在普通目录中写入归档。
-      target=$(cd ${lib.escapeShellArg directory} && pwd -P) || exec "$@" --segments memory
+      target=$(cd ${lib.escapeShellArg policy.directory} && pwd -P) || exec "$@" --segments memory
       if ! ${
         if linux then
           "${pkgs.util-linux}/bin/findmnt --mountpoint \"$target\" --types tmpfs --noheadings >/dev/null"
@@ -35,10 +44,10 @@ let
       fi
     ''}
     exec "$@" --segments ${policy.segments} ${
-      lib.optionalString (policy.segments == "disk") (
+      lib.optionalString disk (
         lib.escapeShellArgs [
           "--partial-dir"
-          directory
+          policy.directory
           "--disk-limit-mib"
           (toString policy.limitMiB)
           "--partial-ttl-hours"
@@ -138,24 +147,23 @@ in
         "disk"
         "memory"
       ];
-      default = "memory";
+      description = "显式选择内存或目录模式。";
     };
     directory = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
-      default = null;
+      type = lib.types.addCheck lib.types.str (lib.hasPrefix "/");
+      description = "目录模式必填的绝对路径。";
     };
-    # 磁盘上限是所有未完成下载共用的 5 GiB，闲置一天后可以回收。
     limitMiB = lib.mkOption {
-      type = lib.types.ints.positive;
-      default = 5120;
+      type = nonZeroU32;
+      description = "目录模式下所有未完成归档共享的配额，单位 MiB。";
     };
     ttlHours = lib.mkOption {
-      type = lib.types.ints.positive;
-      default = 24;
+      type = nonZeroU32;
+      description = "目录模式下闲置残片的保留时间，单位小时。";
     };
     requireTmpfs = lib.mkOption {
       type = lib.types.bool;
-      default = false;
+      description = "目录模式是否要求挂载内存盘。";
     };
     allowUpstream = lib.mkOption {
       type = lib.types.bool;
@@ -171,12 +179,8 @@ in
             message = "引导与常驻端口不能相同。";
           }
           {
-            assertion = lib.hasPrefix "/" directory;
-            message = "分段目录必须是绝对路径。";
-          }
-          {
-            assertion = !policy.requireTmpfs || policy.segments == "disk";
-            message = "内存盘挂载检查只适用于目录模式。";
+            assertion = lib.all (field: options.services.nixcache.${field}.isDefined == disk) directoryFields;
+            message = "目录模式必须提供 directory、requireTmpfs、limitMiB 和 ttlHours，内存模式不接受这些参数。";
           }
         ];
         services.nixcache.client = client;

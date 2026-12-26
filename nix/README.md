@@ -1,6 +1,6 @@
 # 在 Nix 项目中接入本地缓存
 
-将 `nixcache-oci.url = "github:ZihanType/nixcache-oci/v9.0.0";` 加入项目的 Flake 输入。此输入不引入第二套 nixpkgs。可以用 `pkgs.callPackage inputs.nixcache-oci.lib.package { }` 安装单文件工具，也可以使用 `overlays.default`。包使用同版发行清单，按目标平台选择二进制并校验 SHA-256。
+将 `nixcache-oci.url = "github:ZihanType/nixcache-oci/v10.0.0";` 加入项目的 Flake 输入。此输入不引入第二套 nixpkgs。可以用 `pkgs.callPackage inputs.nixcache-oci.lib.package { }` 安装单文件工具，也可以使用 `overlays.default`。包使用同版发行清单，按目标平台选择二进制并校验 SHA-256。
 
 ## Home Manager
 
@@ -22,7 +22,16 @@
 
 在设置了用户会话 PATH 的环境里，`nix build`、`nix develop` 等命令先核对私有索引与公钥。代理不可用时停止，交互用户可重试、只使用官方缓存或同时允许本地编译。无交互终端时退出。正在运行的任务无法由构建前钩子撤回。直接调用原生程序的绝对路径会绕过包装。设置 `wrapNix = false;` 可只启用服务和用户配置。
 
-日常服务选择 `segments = "disk";` 时，可以用 `directory` 指定绝对路径，默认使用用户缓存目录。若要求该路径必须已挂载 tmpfs，设置 `requireTmpfs = true;`。未挂载时仅使用进程内存。未完成分段合计上限 `limitMiB` 默认为 5120，闲置时间 `ttlHours` 默认为 24。设置 `allowUpstream = false;` 关闭缺包回源。手动执行 `nixcache cache clean --repo owner/repository` 可删除该仓库的闲置下载残片。
+日常服务必须明确指定 `segments`。内存模式使用 `"memory"`，不接受目录参数。目录模式使用 `"disk"`，以下四项均为必填项。
+
+| 选项 | 含义 |
+| --- | --- |
+| `directory` | 分段目录的绝对路径 |
+| `requireTmpfs` | 为 `true` 时检查内存盘挂载，未挂载时仅用进程内存。普通目录填写 `false` |
+| `limitMiB` | 所有未完成归档的共享上限，单位 MiB |
+| `ttlHours` | 闲置残片的保留小时数 |
+
+配额与保留小时数都必须是 1 到 4294967295 的整数。设置 `allowUpstream = false;` 关闭缺包回源。手动执行 `nixcache cache clean --repo owner/repository` 可删除该仓库的闲置下载残片。
 
 ## 在缓存环境中执行命令
 
@@ -49,4 +58,4 @@ nixcache bootstrap --segments memory --credentials stored -- nix build "path:.#d
 bash nix/bootstrap.sh --config "$cache_config" --segments memory --credentials temporary -- nix build "path:.#default"
 ```
 
-分段和凭据方式必须明确选择。交互时可逐项填写。选择 `--segments disk` 时同时指定 `--partial-dir` 绝对路径和 `--disk-limit-mib` 总上限。用 `--credentials stored` 读取已存凭据，`login` 验证后保存，`temporary` 只通过匿名管道临时传入。源码入口依据同版发行清单下载程序并验证 SHA-256，也可用 `--binary` 提供与清单匹配的本地文件。
+分段和凭据方式必须明确选择。交互时可逐项填写。选择 `--segments disk` 时同时指定 `--partial-dir` 绝对路径、`--disk-limit-mib` 总上限和 `--partial-ttl-hours` 闲置保留小时数。用 `--credentials stored` 读取已存凭据，`login` 验证后保存，`temporary` 只通过匿名管道临时传入。源码入口依据同版发行清单下载程序并验证 SHA-256，也可用 `--binary` 提供与清单匹配的本地文件。
