@@ -14,40 +14,48 @@ ask() {
 }
 usage() {
   cat <<'HELP'
-首次部署
-  bash nix/bootstrap.sh --instance 注册名 --segments memory|disk --credentials stored|login|temporary
-  磁盘模式还要指定 --partial-dir 绝对路径 --disk-limit-mib 总上限
-  可选 --binary 本地程序 --project 配置目录 --private-only
-  交互时可逐项填写，输入留空即停止。--list 列出实例。
-日常使用
-  nix_switch [--private-only]
-  nix_cached_build [--private-only] [path:目录#构建目标]
-  nix_cache_auth login|status|logout
-  nix_cache_clean
+  nixcache exec [缓存参数] -- 命令 [参数...]
+  nixcache bootstrap [缓存参数] --segments memory|disk --credentials stored|login|temporary -- 命令 [参数...]
+  未安装用户模块时用 bash nix/bootstrap.sh --config /绝对路径/缓存配置.nix 代替 nixcache bootstrap。
+  磁盘模式还要指定 --partial-dir 绝对路径 --disk-limit-mib 总上限。
+  引导时可用 --binary 指定本地程序，--wait-for-service 在完成后检查常驻服务。
+  缓存参数有 --private-only、--sudo、--require 构建目标（仅复制模式下预取，可重复）。
+  交互时可逐项填写，输入留空即停止。
 HELP
 }
-project='' instance='' mode='' segments='' directory='' limit='' credentials='' binary='' profile='' target=''
-private_only=no
+mode='' segments='' directory='' limit='' credentials='' binary='' profile='' config=''
+private_only=no privileged=no wait_for_service=no
+required=()
 while (( $# )); do
   case $1 in
     --help|-h) usage; exit 0 ;;
-    bootstrap|switch|build) mode=$1 ;;
-    --list) mode=list ;;
-    --project) project=${2:?缺少项目目录}; shift ;;
-    --profile-file) profile=${2:?缺少配置文件}; shift ;;
-    --instance) instance=${2:?缺少注册名}; shift ;;
+    bootstrap|exec) [[ -z $mode ]] || fail '只能指定一个操作'; mode=$1 ;;
+    --profile-file|--config)
+      [[ -z $profile && -z $config ]] || fail '只能指定一份缓存配置'
+      if [[ $1 == --config ]]; then config=${2:?缺少缓存配置}; else profile=${2:?缺少配置文件}; fi
+      shift ;;
     --segments) segments=${2:?缺少分段方式}; shift ;;
     --partial-dir) directory=${2:?缺少分段目录}; shift ;;
     --disk-limit-mib) limit=${2:?缺少磁盘配额}; shift ;;
     --binary) binary=${2:?缺少程序路径}; shift ;;
     --credentials) credentials=${2:?缺少凭据方式}; shift ;;
+    --wait-for-service) wait_for_service=yes ;;
     --private-only) private_only=yes ;;
-    --nix) mode=raw; shift; break ;;
-    path:*) [[ -z "$target" ]] || fail '请只指定一个目标'; target=$1 ;;
+    --sudo) privileged=yes ;;
+    --require) required+=("${2:?缺少构建目标}"); shift ;;
+    --nix) [[ -z $mode ]] || fail '操作冲突'; mode=raw; shift; break ;;
+    --) shift; break ;;
     *) fail "未知参数 $1" ;;
   esac
   shift
 done
+[[ -n $mode ]] || fail '缺少操作'
+if [[ $mode != raw ]]; then
+  [[ -n ${1:-} ]] || fail '请在 -- 后指定命令'
+  if [[ $mode != bootstrap && ( -n $segments$directory$limit$credentials$binary || $wait_for_service == yes ) ]]; then
+    fail '临时代理参数仅用于 bootstrap'
+  fi
+fi
 
 # 常用的构建、开发与运行命令走保护入口，其他子命令直接交还给 Nix。
 if [[ $mode == raw ]]; then
@@ -78,23 +86,12 @@ if [[ $mode == raw ]]; then
     ''|flake|profile) exec "$nix_bin" "$@" ;;
   esac
 fi
-[[ -n $mode ]] || fail '缺少操作'
-if [[ $mode != raw ]]; then
-  project=$(cd "${project:?缺少项目目录}" && pwd -P)
-  flake="path:$project"
-  if [[ $mode == list || -z $instance ]]; then
-    run_client eval --json "$flake#bootstrapTargets" --apply builtins.attrNames >&2
-    if [[ $mode == list ]]; then exit 0; fi
-    ask '选择实例注册名'
-    instance=$answer
-  fi
-fi
-
-# 配置只按数据读取，禁止将实例名和其他用户输入拼成可执行表达式。
+# 只读取缓存连接与信任信息。命令及其参数保持原有边界，禁止拼接成脚本文本。
 if [[ -n $profile ]]; then
   settings=$(cat "$profile")
 else
-  settings=$(run_client eval --raw --file "$project/nixcache.nix" --apply '
+  [[ -n $config && -f $config ]] || fail '请用 --config 指定缓存配置文件'
+  settings=$(run_client eval --raw --file "$config" --apply '
     c: builtins.concatStringsSep "\n" [ c.repo c.publicKey c.upstream (toString c.port) (toString c.bootstrapPort) ]')
 fi
 {
@@ -178,7 +175,14 @@ if [[ $mode == bootstrap ]]; then
   port=$bootstrap_port
   tmp=$(mktemp -d)
   system=$(run_client eval --raw --impure --expr builtins.currentSystem)
-  release=$(cd "$(dirname "$0")/.." && pwd -P)/release-manifest.json
+  if [[ -n $profile ]]; then
+    release=${NIXCACHE_MANIFEST:?缺少发行清单}
+    hook_source=${NIXCACHE_HOOK_SOURCE:?缺少构建钩子}
+    if [[ -z $binary ]]; then binary=${NIXCACHE_LOCAL_BINARY:-}; fi
+  else
+    release=$(cd "$(dirname "$0")/.." && pwd -P)/release-manifest.json
+    hook_source=$(dirname "$0")/before-build.sh
+  fi
   asset=$(RELEASE_MANIFEST="$release" SYSTEM_NAME="$system" run_client eval --impure --raw --expr '
     let
       manifest = builtins.fromJSON (builtins.readFile (builtins.getEnv "RELEASE_MANIFEST"));
@@ -191,14 +195,14 @@ if [[ $mode == bootstrap ]]; then
     curl --disable --proto '=https' --proto-redir '=https' --retry 3 -fL "$url" -o "$tmp/nixcache"
   fi
   [[ $(run_client hash file --type sha256 --sri "$tmp/nixcache") == "$hash" ]] || fail '引导程序 SHA-256 校验失败'
-  # 使用与声明式 fetchurl 相同的名称和扁平散列，切换时沿用已校验的二进制。
+  # 使用与声明式 fetchurl 相同的名称和扁平散列，后续安装沿用已校验的二进制。
   run_client store add --mode flat --name "nixcache-$system" "$tmp/nixcache" >/dev/null
   chmod 700 "$tmp/nixcache"
   # 引导时系统代次尚未建立。临时钩子只固化可执行文件、端口及凭据文件路径。
   {
     printf '%s\n' '#!/bin/bash' 'set -eu'
     printf 'set -- %q %q %q\n' "$(command -v curl)" "$index/local-$port.netrc" "http://127.0.0.1:$port/_status"
-    cat "$(dirname "$0")/before-build.sh"
+    cat "$hook_source"
   } > "$tmp/nixcache-before-build"
   chmod 700 "$tmp/nixcache-before-build"
   NIXCACHE_BUILD_CHECK=$(run_client store add --mode nar "$tmp/nixcache-before-build")
@@ -266,19 +270,20 @@ pre-build-hook = /usr/bin/false"
     fi
   fi
 }
-run_nix() {
-  if [[ $mode == raw || $mode == build ]]; then
-    NIX_CONFIG="${NIX_CONFIG:-}
-$options" "$nix_bin" "$@"
+# 仅显式选择提权时使用 sudo，避免把调用者的其他 Nix 配置和凭据交给 root。
+run_command() {
+  if [[ $privileged == yes ]]; then
+    sudo env "NIX_CONFIG=$options" "$@"
   else
-    sudo env "NIX_CONFIG=$options" "$nix_bin" "$@"
+    NIX_CONFIG="${NIX_CONFIG:-}
+$options" "$@"
   fi
 }
 
 # 用户级替代源、netrc 和构建钩子都需要 daemon 的信任。检查本次实际使用的 store。
 require_trust() {
   local store='' arg trust
-  if [[ $mode == raw ]]; then
+  if [[ $mode == raw || ${1##*/} == nix ]]; then
     while (( $# )); do
       arg=$1; shift
       case $arg in
@@ -299,56 +304,32 @@ require_trust() {
   [[ $trust =~ \"trusted\"[[:space:]]*:[[:space:]]*true ]] || fail 'Nix daemon 尚未信任当前用户，已停止。请核对 trusted-users、UID 和宿主 daemon 的配置是否已生效。'
 }
 
-if [[ $mode == raw || $mode == build ]]; then require_trust "$@"; fi
+if [[ $privileged != yes ]]; then require_trust "$@"; fi
+if [[ $mode == raw ]]; then set -- "$nix_bin" "$@"; fi
 require_proxy
-set_options
-if [[ $mode != raw ]]; then
-  # 从注册表取得切换应用、参数与目标，不按实例名或主机名分支。
-  metadata=$(NIX_CONFIG="${NIX_CONFIG:-}
-$options" INSTANCE_NAME="$instance" run_client eval --impure --raw "$flake#bootstrapTargets" --apply '
-    targets: let t = builtins.getAttr (builtins.getEnv "INSTANCE_NAME") targets; in
-      builtins.concatStringsSep "\n" ([t.system t.build t.outputName t.switchApp] ++ t.switchArgs)')
-  switch_args=()
-  {
-    read -r platform; read -r attr; read -r output; read -r app
-    while IFS= read -r line; do switch_args+=("$line"); done
-  } <<< "$metadata"
-  if [[ $mode != build ]]; then
-    [[ $platform == "$(run_client eval --impure --raw --expr builtins.currentSystem)" ]] || fail '切换目标与本机 Nix 平台不符'
-  fi
-  target=${target:-"$flake#$attr"}
-fi
 
 copy_complete() {
   local out
-  out=$(run_nix eval --raw "$1" --apply 'd: d.outPath') || return 1
+  out=$(run_command "$nix_bin" eval --raw "$1" --apply 'd: d.outPath') || return 1
   [[ $out == /nix/store/* ]] || return 1
-  if ! run_nix path-info --offline --recursive "$out" >/dev/null 2>&1; then
-    run_nix copy --from "$official" "$out" || return 1
+  if ! run_command "$nix_bin" path-info --offline --recursive "$out" >/dev/null 2>&1; then
+    run_command "$nix_bin" copy --from "$official" "$out" || return 1
   fi
-  run_nix path-info --offline --recursive "$out" >/dev/null
+  run_command "$nix_bin" path-info --offline --recursive "$out" >/dev/null
 }
+# 仅复制时，调用者可以先要求若干个完整闭包，避免部分就绪时执行外部命令。
 prepare_copy() {
-  if [[ $mode == raw ]]; then return; fi
-  copy_complete "$target" || fail '官方缓存无法提供完整目标，未允许本地编译'
-  if [[ $mode != build ]]; then
-    copy_complete "$flake#packages.$platform.$app" || fail '缺少完整切换工具，已停止'
-  fi
-}
-run_operation() {
-  case $mode in
-    raw) run_nix "$@" ;;
-    build) run_nix build "$target" ;;
-    switch|bootstrap) run_nix run "$flake#$app" -- "${switch_args[@]}" --flake "$flake#$output" ;;
-  esac
+  local target
+  if (( ${#required[@]} == 0 )); then return 0; fi
+  for target in "${required[@]}"; do
+    copy_complete "$target" || fail "官方缓存无法提供完整目标 $target，未允许本地编译"
+  done
 }
 
-# 读取项目或解析输入可能耗时，切换前再次确认代理仍在线。
-if [[ $mode != raw ]]; then require_proxy; fi
 while true; do
   set_options
   if [[ $decision == copy ]]; then prepare_copy; fi
-  if run_operation "$@"; then break; else status=$?; fi
+  if run_command "$@"; then break; else status=$?; fi
   # 刷新成功会清除本轮读取失败。先检查分片和归档状态，避免根索引可读时漏掉故障。
   if [[ $decision != proxy ]]; then exit "$status"; fi
   if state=$(local_request /_status); then
@@ -360,7 +341,7 @@ while true; do
   require_proxy
 done
 
-if [[ $mode == bootstrap ]]; then
+if [[ $wait_for_service == yes ]]; then
   base="http://127.0.0.1:$service_port"
   netrc="$index/local-$service_port.netrc"
   # 最长等待两轮用户服务重启。临时凭据不会转移给常驻服务。
@@ -372,5 +353,5 @@ if [[ $mode == bootstrap ]]; then
     if [[ $credentials == temporary ]]; then break; fi
     sleep 1
   done
-  fail '系统已切换，常驻代理尚未就绪。登录实例账号后执行 nix_cache_auth login，再检查 nix_cache_auth status。'
+  fail '命令已完成，常驻代理尚未就绪。请检查用户服务及凭据，必要时执行 nix_cache_auth login。'
 fi

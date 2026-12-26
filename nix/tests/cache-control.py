@@ -1,4 +1,4 @@
-"""用临时用户、项目和本地伪服务验证部署与故障选择，不运行真实 sudo 或激活。"""
+"""用临时用户和本地伪服务验证任意命令的参数、权限和故障选择，不运行真实 sudo。"""
 
 import json
 import os
@@ -43,7 +43,7 @@ class CacheControl(unittest.TestCase):
         self.netrc = self.home / ".cache/nixcache-proxy/other/repo/local-38101.netrc"
         self.netrc.parent.mkdir(parents=True)
         self.netrc.write_text("local")
-        self.program("sudo", 'exec "$@"')
+        self.program("sudo", 'echo elevated >>"$LOG"; exec "$@"')
         self.program(
             "curl",
             """
@@ -78,9 +78,10 @@ case "$1 $2" in
     fi ;;
   'store add') exit 0 ;;
   'eval --impure'|'eval --raw'|'hash file')
-    if [[ $* == *'#bootstrapTargets'* ]]; then
-      [[ $INSTANCE_NAME == new-lab ]] || exit 3
-      printf 'x86_64-linux\\ncustom.build\\nresult\\ncustom-manager\\nswitch\\n--example\\n'
+    if [[ $* == *'d: d.outPath'* ]]; then
+      echo "require $3" >>"$LOG"
+      [[ $3 != *missing* ]] || exit 1
+      echo /nix/store/fixture
     elif [[ $* == *builtins.currentSystem* ]]; then
       echo x86_64-linux
     else
@@ -177,11 +178,13 @@ esac
             self.assertNotIn("nix ", log)
         p, log = self.invoke(
             CONTROL,
-            "--project",
-            self.root,
-            "--instance",
-            "new-lab",
+            "--profile-file",
+            self.profile,
+            "exec",
+            "--",
+            "nix",
             "build",
+            "path:.",
             env={"UNTRUSTED": "1"},
         )
         self.assertNotEqual(p.returncode, 0)
@@ -241,10 +244,125 @@ esac
         self.assertEqual(p.returncode, 0)
         self.assertNotIn("curl", log)
 
+    def execute(self, *args, **kwargs):
+        return self.invoke(
+            CONTROL, "--profile-file", self.profile, "exec", *args, **kwargs
+        )
+
+    def test_exec_preserves_argv_and_status(self):
+        command = self.program(
+            "custom command",
+            """
+printf '<%s>\\n' "$@" >>"$LOG"
+echo "$NIX_CONFIG" >>"$LOG"
+exit 17
+""",
+        )
+        p, log = self.execute(
+            "--private-only",
+            "--",
+            command,
+            "a b",
+            "",
+            "--sudo",
+            "$(false)",
+            "--",
+            "--help",
+        )
+        self.assertEqual(p.returncode, 17, p.stderr)
+        self.assertIn("<a b>\n<>\n<--sudo>\n<$(false)>\n<-->\n<--help>", log)
+        self.assertIn("substituters = http://127.0.0.1:38101/private", log)
+        self.assertNotIn("elevated", log)
+
+    def test_exec_requires_command_and_separator(self):
+        for args in [(), ("--",), ("true",), ("--segments", "disk", "--", "true")]:
+            p, log = self.execute(*args)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertNotIn("curl", log)
+
+    def test_official_preflight_stops_before_command(self):
+        p, log = self.execute(
+            "--require",
+            "path:.#ok",
+            "--require",
+            "path:.#missing",
+            "--",
+            "nix",
+            "run",
+            "path:.",
+            answer="c",
+            env={"DOWN": "1"},
+        )
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("require path:.#ok", log)
+        self.assertIn("require path:.#missing", log)
+        self.assertNotIn("nix run", log)
+
+    def test_sudo_gets_only_controlled_options(self):
+        p, log = self.execute(
+            "--sudo",
+            "--",
+            "nix",
+            "build",
+            "path:.",
+            env={"UNTRUSTED": "1", "NIX_CONFIG": "secret-marker"},
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("elevated", log)
+        self.assertNotIn("secret-marker", log)
+
+    def test_exec_checks_direct_nix_store(self):
+        p, log = self.execute("--", "nix", "build", "--store", "rejected", "path:.")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("trusted-users", p.stderr)
+        self.assertNotIn("nix build", log)
+
+    def test_bootstrap_from_installed_profile(self):
+        program, args = self.bootstrap_fixture()
+        p, log = self.invoke(
+            CONTROL,
+            "--profile-file",
+            self.profile,
+            "bootstrap",
+            "--segments",
+            "memory",
+            "--credentials",
+            "stored",
+            "--",
+            "nix",
+            "build",
+            "path:.",
+            env={
+                "NIXCACHE_MANIFEST": str(args[0].parents[1] / "release-manifest.json"),
+                "NIXCACHE_HOOK_SOURCE": str(ROOT / "before-build.sh"),
+                "NIXCACHE_LOCAL_BINARY": str(program),
+            },
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("--segments memory", log)
+        self.assertIn("nix build path:.", log)
+
+    def test_bootstrap_without_user_service(self):
+        _, args = self.bootstrap_fixture()
+        self.netrc.unlink()
+        p, log = self.invoke(*args, "--", "nix", "build", "path:.#demo")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("nix build path:.#demo", log)
+        self.assertIn("substituters = http://127.0.0.1:38102", log)
+        self.assertNotIn("38101", log)
+        self.assertNotIn("elevated", log)
+
     def test_bootstrap_rejects_missing_choices(self):
         for args in [[], ["--segments", "disk"], ["--segments", "memory"]]:
             p, log = self.invoke(
-                BOOT, "--project", self.root, "--instance", "new-lab", *args
+                BOOT,
+                "--config",
+                self.root / "nixcache.nix",
+                *args,
+                "--",
+                "nix",
+                "run",
+                "path:.",
             )
             self.assertNotEqual(p.returncode, 0)
             self.assertNotIn("nix run", log)
@@ -278,10 +396,8 @@ exec sleep 20
         )
         return program, [
             scripts / "bootstrap.sh",
-            "--project",
-            self.root,
-            "--instance",
-            "new-lab",
+            "--config",
+            self.root / "nixcache.nix",
             "--binary",
             program,
             "--segments",
@@ -298,24 +414,40 @@ exec sleep 20
         _, args = self.bootstrap_fixture()
         args[-1] = "temporary"
         p, log = self.invoke(
-            *args, answer="wrong\nr\ncorrect", env={"REJECT_FIRST": "1"}
+            *args,
+            "--",
+            "nix",
+            "build",
+            "path:.",
+            answer="wrong\nr\ncorrect",
+            env={"REJECT_FIRST": "1"},
         )
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(log.count("entered"), 2)
         self.assertNotIn("correct", log + p.stderr)
 
-    def test_new_project_and_local_binary(self):
+    def test_optional_handover_and_local_binary(self):
         program, args = self.bootstrap_fixture()
+        args.extend(
+            [
+                "--wait-for-service",
+                "--sudo",
+                "--",
+                "nix",
+                "run",
+                "path:.#demo",
+                "--",
+                "--help",
+            ]
+        )
         p, log = self.invoke(*args)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("fixture proxy --personal --port 38102 --repo other/repo", log)
         self.assertIn("--disk-limit-mib 25", log)
         self.assertIn("--trusted-key public-key", log)
         self.assertIn("extra-experimental-features = nix-command flakes", log)
-        self.assertIn(
-            f"nix run path:{self.root}#custom-manager -- switch --example --flake path:{self.root}#result",
-            log,
-        )
+        self.assertIn("nix run path:.#demo -- --help", log)
+        self.assertIn("elevated", log)
         self.assertIn("/local-38102.netrc", log)
         self.assertIn("/local-38101.netrc", log)
         program.write_text("wrong")

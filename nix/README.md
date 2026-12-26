@@ -1,6 +1,6 @@
 # 在 Nix 项目中接入本地缓存
 
-将 `nixcache-oci.url = "github:ZihanType/nixcache-oci/v8.0.1";` 加入项目的 Flake 输入。此输入不引入第二套 nixpkgs。可以用 `pkgs.callPackage inputs.nixcache-oci.lib.package { }` 安装单文件工具，也可以使用 `overlays.default`。包使用同版发行清单，按目标平台选择二进制并校验 SHA-256。
+将 `nixcache-oci.url = "github:ZihanType/nixcache-oci/v9.0.0";` 加入项目的 Flake 输入。此输入不引入第二套 nixpkgs。可以用 `pkgs.callPackage inputs.nixcache-oci.lib.package { }` 安装单文件工具，也可以使用 `overlays.default`。包使用同版发行清单，按目标平台选择二进制并校验 SHA-256。
 
 ## Home Manager
 
@@ -24,20 +24,29 @@
 
 日常服务选择 `segments = "disk";` 时，可以用 `directory` 指定绝对路径，默认使用用户缓存目录。若要求该路径必须已挂载 tmpfs，设置 `requireTmpfs = true;`。未挂载时仅使用进程内存。未完成分段合计上限 `limitMiB` 默认为 5120，闲置时间 `ttlHours` 默认为 24。设置 `allowUpstream = false;` 关闭缺包回源。手动执行 `nixcache cache clean --repo owner/repository` 可删除该仓库的闲置下载残片。
 
-## 首次部署与切换
+## 在缓存环境中执行命令
 
-引导脚本独立于 Home Manager，要求已安装支持 flakes 的 Nix、Bash、curl 和 sudo。可在项目根目录执行 `bash /工具源码/nix/bootstrap.sh --list` 和 `bash /工具源码/nix/bootstrap.sh`，也可传入 `--project /项目目录`。不指定默认实例或分段模式。选择 `--segments disk` 时同时传入 `--partial-dir` 和 `--disk-limit-mib`。用 `--credentials stored` 读取已有凭据，`login` 验证后保存，`temporary` 只通过匿名管道临时传入。可用 `--binary` 提供符合清单的本地程序。
+Home Manager 安装的 `nixcache` 提供 `exec` 和 `bootstrap`，其他子命令转交原生程序。可用 `lib.getExe config.services.nixcache.client` 在 Nix 模块中取得该入口的绝对路径。独立发行的原生程序和 CI 使用原有命令。
 
-调用方在自己的 `nixcache.nix` 中声明 `repo`、`publicKey`、`upstream`、`port` 和 `bootstrapPort`，与用户服务共用。引导与用户服务共用脚本所在发行版的清单。只对可信项目执行部署。
+```fish
+nixcache exec -- nix build "path:.#default"
+nixcache exec --private-only -- bash ./build.sh
+nixcache bootstrap --segments memory --credentials stored -- nix build "path:.#default"
+```
 
-项目在 `bootstrapTargets` 输出中按注册名提供以下字段，脚本不识别任何特定机器名。新增实例时由项目现有的实例注册表生成目标。
+`exec` 使用常驻代理，`bootstrap` 启动临时代理并在命令结束后关闭它。两者只处理 `--` 前的缓存参数。后面的命令按原始参数执行，子进程通过 `NIX_CONFIG` 使用选定的缓存。失败时保留退出码。缓存连接中断时先停下，只有明确选择重试或回源才会重新执行整个命令，请确认重复执行是安全的。
 
-| 字段 | 用途 |
-| --- | --- |
-| system | 目标 Nix 平台 |
-| build | 相对项目的 Flake 构建属性路径 |
-| outputName | 交给切换工具的原生配置名 |
-| switchApp | 用于切换的项目应用及同名包 |
-| switchArgs | 传给切换工具的参数列表，脚本追加 `--flake path:项目目录#配置名` |
+- `--private-only` 限制代理只查私有源。
+- `--sudo` 只提升命令及预取操作的权限，代理与凭据操作仍由当前用户执行。仅用于受信任的命令。
+- `--require 构建目标` 可重复指定。在故障时选择仅从官方缓存复制，工具会先确认所列的 Nix 输出闭包完整，缺失则停止。构建限制适用于继承配置的 Nix 调用，其他程序自行管理其操作。
+- `--wait-for-service` 仅用于引导，要求命令成功后验证常驻代理，适用于命令本身会安装并启动服务的情况。
 
-日常切换时可在 Home Manager 中用 `config.services.nixcache.control` 组合项目命令，传入 `--project`、`--instance` 和 `switch` 或 `build`。只从私有缓存替代时追加 `--private-only`。默认回环端口分别为 37515 和 37516，代理只接受本地随机口令，服务使用的 GHCR 令牌不会传给 Nix。
+## 没有常驻服务时引导
+
+已有支持 flakes 的 Nix、Bash 和 curl 时，可从固定版本的工具源码直接运行。使用方提供可信 Nix 文件，其中包含 `repo`、`publicKey`、`upstream`、`port` 和 `bootstrapPort`。两个回环端口必须不同。入口不读取项目的 flake 输出。
+
+```fish
+bash nix/bootstrap.sh --config "$cache_config" --segments memory --credentials temporary -- nix build "path:.#default"
+```
+
+分段和凭据方式必须明确选择。交互时可逐项填写。选择 `--segments disk` 时同时指定 `--partial-dir` 绝对路径和 `--disk-limit-mib` 总上限。用 `--credentials stored` 读取已存凭据，`login` 验证后保存，`temporary` 只通过匿名管道临时传入。源码入口依据同版发行清单下载程序并验证 SHA-256，也可用 `--binary` 提供与清单匹配的本地文件。

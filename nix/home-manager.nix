@@ -47,7 +47,7 @@ let
       )
     }
   '';
-  # 日常构建入口无需读取工作区。公开参数随代次固定，令牌和本地口令不进 store。
+  # 日常命令无需读取工作区。公开参数随代次固定，令牌和本地口令不进 store。
   profile = pkgs.writeText "nixcache-profile" (
     lib.concatStringsSep "\n" [
       repo
@@ -63,10 +63,28 @@ let
     ${lib.fileContents ./before-build.sh}
   '';
   control = pkgs.writeShellScript "nix-cache-control" ''
-    export PATH=${lib.makeBinPath [ pkgs.curl ]}:$PATH
+    # 子命令直接使用原生 Nix，防止再次进入同一包装器并重置本次故障选择。
+    export PATH=${
+      lib.makeBinPath [
+        policy.nixPackage
+        pkgs.curl
+      ]
+    }:$PATH
+    export NIXCACHE_MANIFEST=${../release-manifest.json}
+    export NIXCACHE_HOOK_SOURCE=${./before-build.sh}
+    export NIXCACHE_LOCAL_BINARY=${lib.getExe tool}
     export NIXCACHE_REAL_NIX=${lib.getExe policy.nixPackage}
     export NIXCACHE_BUILD_CHECK=${check}
     exec ${pkgs.bash}/bin/bash ${./cache-control.sh} --profile-file ${profile} "$@"
+  '';
+  client = pkgs.writeShellScriptBin "nixcache" ''
+    case "''${1:-}" in
+      exec|bootstrap) exec ${control} "$@" ;;
+      -h|--help)
+        ${lib.getExe tool} --help
+        exec ${control} --help ;;
+      *) exec ${lib.getExe tool} "$@" ;;
+    esac
   '';
   guardedNix = pkgs.writeShellScriptBin "nix" ''
     exec ${control} --nix "$@"
@@ -110,10 +128,10 @@ in
       default = true;
       description = "调用构建和开发命令前检查代理并询问故障处理方式。";
     };
-    control = lib.mkOption {
+    client = lib.mkOption {
       type = lib.types.package;
       readOnly = true;
-      description = "供使用方组合实例切换命令的受控入口。";
+      description = "带有 exec 和 bootstrap 子命令的用户端程序。";
     };
     segments = lib.mkOption {
       type = lib.types.enum [
@@ -161,8 +179,8 @@ in
             message = "内存盘挂载检查只适用于目录模式。";
           }
         ];
-        services.nixcache.control = control;
-        home.packages = [ tool ] ++ lib.optional linux pkgs.libsecret;
+        services.nixcache.client = client;
+        home.packages = [ client ] ++ lib.optional linux pkgs.libsecret;
         # 不改动宿主 daemon 的替代源。系统的 trusted-users 由宿主自行维护。
         xdg.configFile."nix/nix.conf".text = ''
           substituters = ${url}
