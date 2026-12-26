@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTROL = ROOT / "cache-control.sh"
-BOOT = ROOT / "bootstrap.sh"
+TEMPORARY = ROOT / "exec-temporary.sh"
 
 
 class CacheControl(unittest.TestCase):
@@ -25,7 +25,7 @@ class CacheControl(unittest.TestCase):
         self.home.mkdir()
         (self.root / "nixcache.nix").write_text(
             '{ repo="Other/Repo"; publicKey="public-key"; upstream="https://example.invalid"; '
-            "port=38101; bootstrapPort=38102; }"
+            "port=38101; temporaryPort=38102; }"
         )
         self.profile = self.root / "profile"
         self.profile.write_text(
@@ -317,13 +317,13 @@ exit 17
         self.assertIn("trusted-users", p.stderr)
         self.assertNotIn("nix build", log)
 
-    def test_bootstrap_from_installed_profile(self):
-        program, args = self.bootstrap_fixture()
+    def test_exec_temporary_from_installed_profile(self):
+        program, args = self.temporary_fixture()
         p, log = self.invoke(
             CONTROL,
             "--profile-file",
             self.profile,
-            "bootstrap",
+            "exec-temporary",
             "--segments",
             "memory",
             "--credentials",
@@ -342,8 +342,8 @@ exit 17
         self.assertIn("--segments memory", log)
         self.assertIn("nix build path:.", log)
 
-    def test_bootstrap_without_user_service(self):
-        _, args = self.bootstrap_fixture()
+    def test_exec_temporary_without_user_service(self):
+        _, args = self.temporary_fixture()
         self.netrc.unlink()
         p, log = self.invoke(*args, "--", "nix", "build", "path:.#demo")
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -352,10 +352,10 @@ exit 17
         self.assertNotIn("38101", log)
         self.assertNotIn("elevated", log)
 
-    def test_bootstrap_rejects_missing_choices(self):
+    def test_exec_temporary_rejects_missing_choices(self):
         for args in [[], ["--segments", "disk"], ["--segments", "memory"]]:
             p, log = self.invoke(
-                BOOT,
+                TEMPORARY,
                 "--config",
                 self.root / "nixcache.nix",
                 *args,
@@ -367,7 +367,7 @@ exit 17
             self.assertNotEqual(p.returncode, 0)
             self.assertNotIn("nix run", log)
 
-    def bootstrap_fixture(self):
+    def temporary_fixture(self):
         program = self.program(
             "fixture",
             """
@@ -395,7 +395,7 @@ exec sleep 20
             json.dumps({"nixcache": {"x86_64-linux": asset}})
         )
         return program, [
-            scripts / "bootstrap.sh",
+            scripts / "exec-temporary.sh",
             "--config",
             self.root / "nixcache.nix",
             "--binary",
@@ -412,8 +412,26 @@ exec sleep 20
             "stored",
         ]
 
+    def test_credential_menu_explains_each_choice_before_reading_input(self):
+        _, args = self.temporary_fixture()
+        p, log = self.invoke(*args[:-2], "--", "true", answer="stored")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        menu, prompt, _ = p.stderr.partition("请输入凭据方式")
+        self.assertTrue(prompt)
+        self.assertIn("stored", menu)
+        self.assertIn("保留现有代理会话", menu)
+        self.assertIn("login", menu)
+        self.assertIn("验证后写入系统凭据库", menu)
+        self.assertIn("撤销旧代理会话", menu)
+        self.assertIn("可能中断正在进行的下载", menu)
+        self.assertIn("temporary", menu)
+        self.assertIn("不写入系统凭据库", menu)
+        self.assertIn("常驻代理仍需单独配置凭据", menu)
+        self.assertNotIn("auth login", log)
+        self.assertNotIn("--token-stdin", log)
+
     def test_directory_never_uses_implicit_settings(self):
-        _, args = self.bootstrap_fixture()
+        _, args = self.temporary_fixture()
         for option in ("--partial-dir", "--disk-limit-mib", "--partial-ttl-hours"):
             i = args.index(option)
             for value in (None, "0", "4294967296"):
@@ -431,7 +449,7 @@ exec sleep 20
         self.assertIn("--partial-ttl-hours 18", log)
 
     def test_temporary_retry_reads_a_new_credential(self):
-        _, args = self.bootstrap_fixture()
+        _, args = self.temporary_fixture()
         args[-1] = "temporary"
         p, log = self.invoke(
             *args,
@@ -447,7 +465,7 @@ exec sleep 20
         self.assertNotIn("correct", log + p.stderr)
 
     def test_optional_handover_and_local_binary(self):
-        program, args = self.bootstrap_fixture()
+        program, args = self.temporary_fixture()
         args.extend(
             [
                 "--wait-for-service",

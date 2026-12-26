@@ -1,6 +1,6 @@
 # 缓存操作手册
 
-本文适用于 v10.0.0。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
+本文适用于 v11.0.0。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
 
 ## 配置目标和签名
 
@@ -19,7 +19,7 @@ permissions:
   packages: write
 steps:
   - name: 初始化缓存
-    uses: ZihanType/nixcache-oci/actions/init@v10.0.0
+    uses: ZihanType/nixcache-oci/actions/init@v11.0.0
     env:
       NIXCACHE_REQUIRE_PRIVATE: 'true'
     with:
@@ -141,7 +141,7 @@ nixcache proxy --personal --trusted-key "$NIXCACHE_PUBLIC_KEY" --segments disk -
 
 通过 `--trusted-key` 提供独立核对的私有缓存公钥。官方上游使用 Nix 官方公钥。校验失败会阻止构建继续。
 
-个人代理仅监听 127.0.0.1。让 Nix 的用户配置使用 `http://127.0.0.1:37515` 和 `netrc-file = /用户主目录/.cache/nixcache-proxy/owner/repo/local-37515.netrc`。仓库名小写。监听时生成的 0600 文件只含本地随机口令。用已知的缓存公钥配置信任，保留签名检查。不要把私有代理配置给所有用户。切换凭据后服务管理器需重启代理。临时引导可以向 `--personal --token-stdin` 传匿名管道，凭据不写入系统凭据库。使用同一用户的 netrc 向 `/_refresh` 发 POST 强制访问生产索引，GET `/_status` 读取会话内的归档字节计数和连接状态。
+个人代理仅监听 127.0.0.1。让 Nix 的用户配置使用 `http://127.0.0.1:37515` 和 `netrc-file = /用户主目录/.cache/nixcache-proxy/owner/repo/local-37515.netrc`。仓库名小写。监听时生成的 0600 文件只含本地随机口令。用已知的缓存公钥配置信任，保留签名检查。不要把私有代理配置给所有用户。切换凭据后服务管理器需重启代理。临时代理可以向 `--personal --token-stdin` 传匿名管道，凭据不写入系统凭据库。使用同一用户的 netrc 向 `/_refresh` 发 POST 强制访问生产索引，GET `/_status` 读取会话内的归档字节计数和连接状态。
 
 要禁止某次构建从官方缓存替代，将 Nix 的 `substituters` 整项替换为 `http://127.0.0.1:37515/private`。此入口只查询私有索引，缺包时返回 404，不向上游发送路径哈希或下载归档。Nix 仍可本地编译。也可以给代理传 `--upstream ""`，让普通入口也关闭回源。
 
@@ -200,7 +200,7 @@ permissions:
   actions: read
   contents: read
 steps:
-  - uses: ZihanType/nixcache-oci/actions/report@v10.0.0
+  - uses: ZihanType/nixcache-oci/actions/report@v11.0.0
     with:
       kind: metrics
       build-prefix: Build

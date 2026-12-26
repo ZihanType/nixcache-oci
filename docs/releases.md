@@ -4,6 +4,12 @@
 
 ## 变更记录
 
+### v11.0.0
+
+- Home Manager 的临时代理命令改为 `nixcache exec-temporary`，对应的脚本为 `nix/exec-temporary.sh`，Flake 导出 `lib.execTemporary`。配置中的临时端口改为 `temporaryPort`。
+- 凭据选择前显示存储方式、已有会话受到的影响和常驻服务的凭据要求。目录模式仍须显式指定闲置保留小时数。
+- 原生代理、缓存格式和 CI 传输方式不变。
+
 ### v10.0.0
 
 - 个人代理必须明确选择内存或目录模式。目录模式的绝对路径、共享配额和闲置保留小时数不再提供默认值。Home Manager 还需指定 `requireTmpfs`。

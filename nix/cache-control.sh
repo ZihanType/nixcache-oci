@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 日常命令和引导共用同一套故障决策。兼容 macOS 自带 Bash 3.2。
+# 常驻代理和临时代理共用同一套故障决策。兼容 macOS 自带 Bash 3.2。
 set -euo pipefail
 set +x
 nix_bin=${NIXCACHE_REAL_NIX:-$(command -v nix)}
@@ -12,16 +12,28 @@ ask() {
   IFS= read -r answer || exit 1
   [[ -n "$answer" ]] || exit 1
 }
+credential_help() {
+  cat <<'HELP'
+请选择读取私有缓存的凭据方式，GitHub PAT 需要 read:packages 权限。
+
+  stored     读取系统凭据库中已保存的 PAT，保留现有代理会话。
+  login      隐藏输入 PAT，验证后写入系统凭据库。
+             会撤销旧代理会话，可能中断正在进行的下载。
+  temporary  隐藏输入 PAT，仅供本次临时代理使用，不写入系统凭据库。
+             常驻代理仍需单独配置凭据。
+HELP
+}
 usage() {
   cat <<'HELP'
   nixcache exec [缓存参数] -- 命令 [参数...]
-  nixcache bootstrap [缓存参数] --segments memory|disk --credentials stored|login|temporary -- 命令 [参数...]
-  未安装用户模块时用 bash nix/bootstrap.sh --config /绝对路径/缓存配置.nix 代替 nixcache bootstrap。
+  nixcache exec-temporary [缓存参数] --segments memory|disk --credentials stored|login|temporary -- 命令 [参数...]
+  未安装用户模块时用 bash nix/exec-temporary.sh --config /绝对路径/缓存配置.nix 代替 nixcache exec-temporary。
   磁盘模式还要指定 --partial-dir 绝对路径 --disk-limit-mib 总上限 --partial-ttl-hours 闲置保留小时数。
-  引导时可用 --binary 指定本地程序，--wait-for-service 在完成后检查常驻服务。
+  使用临时代理时可用 --binary 指定本地程序，--wait-for-service 在完成后检查常驻服务。
   缓存参数有 --private-only、--sudo、--require 构建目标（仅复制模式下预取，可重复）。
   交互时可逐项填写，输入留空即停止。
 HELP
+  credential_help
 }
 mode='' segments='' directory='' limit='' ttl='' credentials='' binary='' profile='' config=''
 private_only=no privileged=no wait_for_service=no
@@ -29,7 +41,7 @@ required=()
 while (( $# )); do
   case $1 in
     --help|-h) usage; exit 0 ;;
-    bootstrap|exec) [[ -z $mode ]] || fail '只能指定一个操作'; mode=$1 ;;
+    exec-temporary|exec) [[ -z $mode ]] || fail '只能指定一个操作'; mode=$1 ;;
     --profile-file|--config)
       [[ -z $profile && -z $config ]] || fail '只能指定一份缓存配置'
       if [[ $1 == --config ]]; then config=${2:?缺少缓存配置}; else profile=${2:?缺少配置文件}; fi
@@ -53,8 +65,8 @@ done
 [[ -n $mode ]] || fail '缺少操作'
 if [[ $mode != raw ]]; then
   [[ -n ${1:-} ]] || fail '请在 -- 后指定命令'
-  if [[ $mode != bootstrap && ( -n $segments$directory$limit$ttl$credentials$binary || $wait_for_service == yes ) ]]; then
-    fail '临时代理参数仅用于 bootstrap'
+  if [[ $mode != exec-temporary && ( -n $segments$directory$limit$ttl$credentials$binary || $wait_for_service == yes ) ]]; then
+    fail '临时代理参数仅用于 exec-temporary'
   fi
 fi
 
@@ -93,14 +105,14 @@ if [[ -n $profile ]]; then
 else
   [[ -n $config && -f $config ]] || fail '请用 --config 指定缓存配置文件'
   settings=$(run_client eval --raw --file "$config" --apply '
-    c: builtins.concatStringsSep "\n" [ c.repo c.publicKey c.upstream (toString c.port) (toString c.bootstrapPort) ]')
+    c: builtins.concatStringsSep "\n" [ c.repo c.publicKey c.upstream (toString c.port) (toString c.temporaryPort) ]')
 fi
 {
-  read -r repo; read -r key; read -r official; read -r service_port; read -r bootstrap_port
+  read -r repo; read -r key; read -r official; read -r service_port; read -r temporary_port
 } <<< "$settings"
 repo=$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')
 [[ $repo =~ ^[a-z0-9-]+/[a-z0-9_.-]+$ && $repo != */.. && $repo != */. ]] || fail '缓存仓库名无效'
-[[ $service_port =~ ^[0-9]+$ && $bootstrap_port =~ ^[0-9]+$ && $service_port != "$bootstrap_port" ]] || fail '回环端口配置无效'
+[[ $service_port =~ ^[0-9]+$ && $temporary_port =~ ^[0-9]+$ && $service_port != "$temporary_port" ]] || fail '回环端口配置无效'
 [[ $official == https://* && -n $key ]] || fail '缺少上游或可信公钥'
 index="$HOME/.cache/nixcache-proxy/$repo"
 port=$service_port
@@ -165,7 +177,7 @@ check_proxy() {
 positive_u32() {
   [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] && (( $1 <= 4294967295 ))
 }
-if [[ $mode == bootstrap ]]; then
+if [[ $mode == exec-temporary ]]; then
   if [[ -z $segments ]]; then ask '分段方式 memory 或 disk'; segments=$answer; fi
   case $segments in
     disk)
@@ -179,9 +191,13 @@ if [[ $mode == bootstrap ]]; then
     memory) [[ -z $directory && -z $limit && -z $ttl ]] || fail '进程内存模式不接受磁盘参数' ;;
     *) fail '分段方式必须是 memory 或 disk' ;;
   esac
-  if [[ -z $credentials ]]; then ask '凭据方式 stored 已保存、login 保存到系统凭据库、temporary 仅本次'; credentials=$answer; fi
+  if [[ -z $credentials ]]; then
+    credential_help >&2
+    ask '请输入凭据方式 stored、login 或 temporary'
+    credentials=$answer
+  fi
   case $credentials in stored|login|temporary) ;; *) fail '凭据方式无效' ;; esac
-  port=$bootstrap_port
+  port=$temporary_port
   tmp=$(mktemp -d)
   system=$(run_client eval --raw --impure --expr builtins.currentSystem)
   if [[ -n $profile ]]; then
@@ -203,11 +219,11 @@ if [[ $mode == bootstrap ]]; then
   else
     curl --disable --proto '=https' --proto-redir '=https' --retry 3 -fL "$url" -o "$tmp/nixcache"
   fi
-  [[ $(run_client hash file --type sha256 --sri "$tmp/nixcache") == "$hash" ]] || fail '引导程序 SHA-256 校验失败'
+  [[ $(run_client hash file --type sha256 --sri "$tmp/nixcache") == "$hash" ]] || fail '临时代理程序 SHA-256 校验失败'
   # 使用与声明式 fetchurl 相同的名称和扁平散列，后续安装沿用已校验的二进制。
   run_client store add --mode flat --name "nixcache-$system" "$tmp/nixcache" >/dev/null
   chmod 700 "$tmp/nixcache"
-  # 引导时系统代次尚未建立。临时钩子只固化可执行文件、端口及凭据文件路径。
+  # 临时代理可在系统代次建立前使用。临时钩子只固化可执行文件、端口及凭据文件路径。
   {
     printf '%s\n' '#!/bin/bash' 'set -eu'
     printf 'set -- %q %q %q\n' "$(command -v curl)" "$index/local-$port.netrc" "http://127.0.0.1:$port/_status"
@@ -228,8 +244,8 @@ choose() {
   ask '输入 r 重试、c 只用官方缓存、b 官方缓存并允许本地编译，其他输入退出'
   case $answer in
     r)
-      # 引导进程只在启动时读取凭据。重试必须让用户有机会修正无效的临时令牌。
-      if [[ $mode == bootstrap ]]; then stop_proxy; fi
+      # 临时代理进程只在启动时读取凭据。重试必须让用户有机会修正无效的临时令牌。
+      if [[ $mode == exec-temporary ]]; then stop_proxy; fi
       decision=proxy ;;
     c) decision=copy ;;
     b) decision=build ;;
@@ -239,7 +255,7 @@ choose() {
 
 require_proxy() {
   while [[ $decision == proxy ]]; do
-    if [[ $mode == bootstrap && ( -z $pid || ! -r $netrc ) ]]; then
+    if [[ $mode == exec-temporary && ( -z $pid || ! -r $netrc ) ]]; then
       stop_proxy
       if ! start_proxy; then choose; continue; fi
     fi
@@ -356,7 +372,7 @@ if [[ $wait_for_service == yes ]]; then
   # 最长等待两轮用户服务重启。临时凭据不会转移给常驻服务。
   for ((i=0;i<30;i++)); do
     if [[ -s $netrc ]] && check_proxy; then
-      printf '常驻代理已验证，引导代理即将退出。\n' >&2
+      printf '常驻代理已验证，临时代理即将退出。\n' >&2
       exit 0
     fi
     if [[ $credentials == temporary ]]; then break; fi

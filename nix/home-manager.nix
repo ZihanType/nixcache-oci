@@ -63,7 +63,7 @@ let
       policy.publicKey
       upstream
       port
-      (toString policy.bootstrapPort)
+      (toString policy.temporaryPort)
     ]
   );
   check = pkgs.writeShellScript "nixcache-before-build" ''
@@ -88,7 +88,7 @@ let
   '';
   client = pkgs.writeShellScriptBin "nixcache" ''
     case "''${1:-}" in
-      exec|bootstrap) exec ${control} "$@" ;;
+      exec|exec-temporary) exec ${control} "$@" ;;
       -h|--help)
         ${lib.getExe tool} --help
         exec ${control} --help ;;
@@ -123,10 +123,10 @@ in
       default = 37515;
       description = "回环监听端口。";
     };
-    bootstrapPort = lib.mkOption {
+    temporaryPort = lib.mkOption {
       type = lib.types.port;
       default = 37516;
-      description = "同时运行引导代理时使用的临时端口。";
+      description = "同时运行临时代理时使用的端口。";
     };
     upstream = lib.mkOption {
       type = lib.types.strMatching "https://[^[:space:]]+";
@@ -140,7 +140,7 @@ in
     client = lib.mkOption {
       type = lib.types.package;
       readOnly = true;
-      description = "带有 exec 和 bootstrap 子命令的用户端程序。";
+      description = "带有 exec 和 exec-temporary 子命令的用户端程序。";
     };
     segments = lib.mkOption {
       type = lib.types.enum [
@@ -175,8 +175,8 @@ in
       {
         assertions = [
           {
-            assertion = policy.port != policy.bootstrapPort;
-            message = "引导与常驻端口不能相同。";
+            assertion = policy.port != policy.temporaryPort;
+            message = "临时代理与常驻代理的端口不能相同。";
           }
           {
             assertion = lib.all (field: options.services.nixcache.${field}.isDefined == disk) directoryFields;
