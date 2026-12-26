@@ -20,6 +20,9 @@ pub enum ProxyIndexError {
 
 #[derive(Error, Debug)]
 pub enum ProxyError {
+    #[error("{0}")]
+    Personal(&'static str),
+
     #[error(transparent)]
     Index(#[from] ProxyIndexError),
 

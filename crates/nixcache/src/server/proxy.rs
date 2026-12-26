@@ -29,7 +29,8 @@ use serde_json::json;
 use tokio::time::sleep;
 use tracing::error;
 
-use crate::server::index::CacheIndex;
+use super::download::{Downloads, Source, THRESHOLD};
+use crate::{receipt::nix32, server::index::CacheIndex};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -58,14 +59,21 @@ struct StatusResponse {
     upstream: Vec<String>,
 }
 
+// 以不同的缓存 URL 区分查找范围，避免 Nix 在两个模式间复用缓存命中记录。
+#[derive(Clone, Copy)]
+struct PrivateOnly;
+
 pub fn create_router(state: AppState) -> Router {
-    Router::new()
+    let cache = Router::new()
         .route("/nix-cache-info", get(serve_cache_info))
         .route("/public-key", get(serve_public_key))
+        .route("/{hash_ext}", get(serve_narinfo))
+        .route("/nar/{nar_name}", get(serve_nar));
+    Router::new()
+        .nest("/private", cache.clone().layer(Extension(PrivateOnly)))
+        .merge(cache)
         .route("/_status", get(serve_status))
         .route("/_refresh", post(handle_refresh))
-        .route("/{hash_ext}", get(serve_narinfo))
-        .route("/nar/{nar_name}", get(serve_nar))
         .layer(Extension(NarTraffic::default()))
         .with_state(state)
 }
@@ -158,7 +166,11 @@ async fn upstream(client: &Client, url: &str, headers: HeaderMap) -> Option<Upst
     }
 }
 
-async fn serve_narinfo(State(state): State<AppState>, Path(hash_ext): Path<String>) -> Response {
+async fn serve_narinfo(
+    State(state): State<AppState>,
+    Path(hash_ext): Path<String>,
+    private: Option<Extension<PrivateOnly>>,
+) -> Response {
     let Some(store_hash) = hash_ext
         .strip_suffix(".narinfo")
         .filter(|s| StoreHash::parse(s).is_ok())
@@ -177,6 +189,9 @@ async fn serve_narinfo(State(state): State<AppState>, Path(hash_ext): Path<Strin
     }
 
     // 仅在明确缺失时继续尝试后续上游。
+    if private.is_some() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     for cache_url in state.index.upstream_caches() {
         let upstream_url = format!("{}/{}.narinfo", cache_url, store_hash);
         match upstream(&state.http_client, &upstream_url, HeaderMap::new()).await {
@@ -208,6 +223,8 @@ async fn serve_nar(
     State(state): State<AppState>,
     Path(nar_name): Path<String>,
     Extension(traffic): Extension<NarTraffic>,
+    downloads: Option<Extension<Downloads>>,
+    private: Option<Extension<PrivateOnly>>,
     request: HeaderMap,
 ) -> Response {
     if !nar_name.contains(".nar")
@@ -224,10 +241,38 @@ async fn serve_nar(
     };
 
     // 私有命中直接转发 GHCR 数据流。
-    let Ok(result) = state.index.find_nar_digest(&nar_name).await else {
+    let Ok(result) = state.index.find_nar(&nar_name).await else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
-    if let Some(digest) = result {
+    if let Some((digest, size)) = result {
+        // 私有索引已记录压缩大小，无需为探测大小额外打开整包下载。
+        if let Some(Extension(downloads)) = &downloads
+            && !request.contains_key("range")
+            && let Some(total) = size.filter(|len| *len >= THRESHOLD)
+            && let Ok(expected) = nix32(digest.as_str())
+        {
+            let counter = traffic.clone();
+            let source = Source::Private(
+                Arc::new(state.oci_client.clone()),
+                digest.as_str().to_owned(),
+            );
+            match downloads
+                .body(source, expected, total, move |bytes| {
+                    counter.0.fetch_add(bytes, Ordering::Relaxed);
+                })
+                .await
+            {
+                Ok(Some(body)) => {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type_str));
+                    headers.insert(CONTENT_LENGTH, HeaderValue::from(total));
+                    return (headers, body).into_response();
+                }
+                Ok(None) => {}
+                Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+            }
+        }
         match state
             .oci_client
             .blobs()
@@ -280,6 +325,9 @@ async fn serve_nar(
     }
 
     // 回退仅传递范围和条件，不携带客户端凭据。
+    if private.is_some() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     for cache_url in state.index.upstream_caches() {
         let upstream_url = format!("{}/nar/{}", cache_url, nar_name);
         match upstream(&state.http_client, &upstream_url, range_headers(&request)).await {
@@ -301,6 +349,32 @@ async fn serve_nar(
                     return StatusCode::BAD_GATEWAY.into_response();
                 }
                 copy_validators(resp.headers(), &mut headers);
+                if let Some(Extension(downloads)) = &downloads
+                    && status == StatusCode::OK
+                    && !request.contains_key("range")
+                    && let Some(total) = content_len.filter(|len| *len >= THRESHOLD)
+                    && let Ok(expected) = nix32(&format!(
+                        "sha256:{}",
+                        nar_name.split('.').next().unwrap_or_default()
+                    ))
+                {
+                    let counter = traffic.clone();
+                    match downloads
+                        .body(
+                            Source::Official(state.http_client.clone(), upstream_url),
+                            expected,
+                            total,
+                            move |bytes| {
+                                counter.0.fetch_add(bytes, Ordering::Relaxed);
+                            },
+                        )
+                        .await
+                    {
+                        Ok(Some(body)) => return (headers, body).into_response(),
+                        Ok(None) => {}
+                        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+                    }
+                }
                 let stream = resp.bytes_stream().inspect_ok(move |b| {
                     traffic.0.fetch_add(b.len() as u64, Ordering::Relaxed);
                 });
@@ -725,6 +799,18 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_bytes(b"test".to_vec()))
             .mount(&server)
             .await;
+        for uri in [
+            "/private/33333333333333333333333333333333.narinfo",
+            "/private/nar/stats.nar.xz",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
         for (uri, expected) in [("/_status", 0), ("/nar/stats.nar.xz", 4), ("/_status", 4)] {
             let response = app
                 .clone()

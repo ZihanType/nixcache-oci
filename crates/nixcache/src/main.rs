@@ -58,6 +58,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
 
     match cli.command {
+        Commands::Auth(args) => server::authenticate(args).await?,
+        Commands::Cache(args) => server::clean(args)?,
         Commands::Artifact(command) => artifact::run(command)?,
         Commands::Inventory {
             read,

@@ -227,16 +227,16 @@ impl CacheIndex {
         Ok(None)
     }
 
-    pub async fn find_nar_digest(
+    pub async fn find_nar(
         &self,
         nar_basename: &str,
-    ) -> Result<Option<NarDigest>, ProxyIndexError> {
+    ) -> Result<Option<(NarDigest, Option<u64>)>, ProxyIndexError> {
         let request = NarRequest::new(nar_basename);
         if let Some(hash) = request.hash() {
-            return Ok(self
-                .lookup(hash.as_str())
-                .await?
-                .and_then(|entry| request.resolve(entry)));
+            return Ok(self.lookup(hash.as_str()).await?.and_then(|entry| {
+                let size = entry.narinfo_meta.file_size;
+                request.resolve(entry).map(|digest| (digest, size))
+            }));
         }
         let baseline = self.get_baseline_data().await?;
         let mut found_digest = None;
@@ -253,7 +253,7 @@ impl CacheIndex {
         if found_digest.is_none() && baseline.offline {
             return Err(ProxyIndexError::Unavailable);
         }
-        Ok(found_digest)
+        Ok(found_digest.map(|digest| (digest, None)))
     }
 
     /// 获取有效的签名公钥 (从基线根索引中读取)
@@ -541,9 +541,10 @@ mod tests {
         // 4. 验证 NAR Digest 解析 (O(1))
         assert_eq!(
             index
-                .find_nar_digest(&format!("{}-hash-base.nar.xz", hash_base))
+                .find_nar(&format!("{}-hash-base.nar.xz", hash_base))
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|(digest, _)| digest),
             Some(
                 NarDigest::new_sha256(
                     "0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"

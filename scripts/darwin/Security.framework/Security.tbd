@@ -9,6 +9,7 @@ exports:
                _SecCopyErrorMessageString,
                _SecItemAdd,
                _SecItemCopyMatching,
+               _SecItemDelete,
                _SecItemUpdate,
                _SecPolicyCreateSSL,
                _SecTrustCreateWithCertificates,

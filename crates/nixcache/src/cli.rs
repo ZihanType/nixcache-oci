@@ -27,6 +27,10 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// 管理个人机器的 GHCR 只读凭据
+    Auth(server::AuthArgs),
+    /// 清理本机下载残片
+    Cache(server::CacheArgs),
     /// 管理 CI 附件密钥与加密文件
     #[command(subcommand)]
     Artifact(Artifact),

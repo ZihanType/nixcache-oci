@@ -1,6 +1,7 @@
 pub mod artifact;
 pub mod capture;
 pub mod cli;
+mod credentials;
 mod env;
 pub mod error;
 mod gc_report;

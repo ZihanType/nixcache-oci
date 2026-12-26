@@ -16,11 +16,10 @@ use age::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use nixcache_ghcr::canonical_repository;
 use rpassword::prompt_password;
-#[cfg(target_os = "macos")]
-use security_framework::passwords::{get_generic_password, set_generic_password};
 use zeroize::Zeroizing;
 
 use super::{KEY_NAME, Key, Result, random, write_new};
+use crate::credentials;
 
 const SERVICE: &str = "org.nixos.nixcache.artifacts";
 
@@ -102,41 +101,15 @@ fn pipe(mut command: Command, key: &Key) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 fn save(key: &Key) -> Result<()> {
     let encoded = Zeroizing::new(STANDARD.encode(key.as_ref()));
-    set_generic_password(SERVICE, KEY_NAME, encoded.as_bytes())?;
-    Ok(())
+    credentials::save(SERVICE, KEY_NAME, encoded.as_bytes())
 }
 
-#[cfg(target_os = "macos")]
 fn load() -> Result<Key> {
-    decode(&Zeroizing::new(get_generic_password(SERVICE, KEY_NAME)?))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn save(key: &Key) -> Result<()> {
-    let mut command = Command::new("secret-tool");
-    command.args([
-        "store",
-        "--label=NixCache",
-        "service",
-        SERVICE,
-        "account",
-        KEY_NAME,
-    ]);
-    pipe(command, key)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn load() -> Result<Key> {
-    let result = Command::new("secret-tool")
-        .args(["lookup", "service", SERVICE, "account", KEY_NAME])
-        .output()?;
-    if !result.status.success() {
-        return Err("无法访问本机密钥，请用 --backup 指定加密备份".into());
-    }
-    decode(&Zeroizing::new(result.stdout))
+    let value = credentials::load(SERVICE, KEY_NAME)
+        .map_err(|_| "无法访问本机密钥，请用 --backup 指定加密备份")?;
+    decode(&value)
 }
 
 fn publish(repo: &str, key: &Key) -> Result<()> {

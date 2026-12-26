@@ -1,0 +1,279 @@
+//! 系统凭据只交给当前用户的代理。Nix 使用独立的短期本地口令。
+use std::{
+    env, fs,
+    io::{self, IsTerminal, Write},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    str,
+    time::Duration,
+};
+
+use axum::{
+    Router,
+    extract::Request,
+    http::{
+        StatusCode,
+        header::{AUTHORIZATION, WWW_AUTHENTICATE},
+    },
+    middleware::{self, Next},
+    response::IntoResponse,
+};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use clap::{Args, Subcommand};
+use nixcache_ghcr::RegistryCredentials;
+use ring::rand::{SecureRandom, SystemRandom};
+use rpassword::prompt_password;
+use tempfile::NamedTempFile;
+use tokio::time::sleep;
+use zeroize::Zeroizing;
+
+use super::{CacheIndex, CascadingProxyConfig, ProxyError, partial};
+use crate::{credentials, options::OciTargetArgs};
+
+const SERVICE: &str = "org.nixos.nixcache.ghcr";
+const LOCKED: ProxyError =
+    ProxyError::Personal("读取凭据不可用，请解锁系统凭据库或运行 nixcache auth login");
+
+#[derive(Args, Debug)]
+pub struct AuthArgs {
+    #[command(subcommand)]
+    command: Auth,
+}
+
+#[derive(Subcommand, Debug)]
+enum Auth {
+    /// 隐藏输入，只在远端验证成功后保存
+    Login(OciTargetArgs),
+    /// 用本机凭据强制读取远端生产索引
+    Status(OciTargetArgs),
+    /// 删除本地读取权限和未完成的归档
+    Logout(OciTargetArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct CacheArgs {
+    #[command(subcommand)]
+    command: Cache,
+}
+
+#[derive(Subcommand, Debug)]
+enum Cache {
+    /// 清理该仓库各分段目录中的闲置残片
+    Clean(OciTargetArgs),
+}
+
+pub(super) fn directory(repo: &str) -> Result<PathBuf, ProxyError> {
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or(LOCKED)?;
+    let index = home.join(".cache/nixcache-proxy").join(repo);
+    partial::private(&index, home.metadata().map_err(|_| LOCKED)?.uid()).map_err(|_| LOCKED)?;
+    Ok(index)
+}
+
+pub fn clean(args: CacheArgs) -> Result<(), ProxyError> {
+    let Cache::Clean(target) = args.command;
+    let (repo, _) = target.resolve()?;
+    let (removed, busy) =
+        partial::clear(&directory(&repo)?).map_err(|_| ProxyError::Personal("清理分段目录失败"))?;
+    eprintln!("已清理 {removed} 个未完成归档，跳过 {busy} 个正在下载的归档");
+    Ok(())
+}
+
+fn stored(repo: &str) -> Result<Zeroizing<String>, ProxyError> {
+    let bytes = credentials::load(SERVICE, repo).map_err(|_| LOCKED)?;
+    Ok(Zeroizing::new(
+        str::from_utf8(&bytes)
+            .map_err(|_| LOCKED)?
+            .trim()
+            .to_owned(),
+    ))
+}
+
+pub(super) fn read(repo: &str, pipe: bool) -> Result<RegistryCredentials, ProxyError> {
+    let token = if pipe {
+        if io::stdin().is_terminal() {
+            return Err(ProxyError::Personal("临时令牌必须通过管道输入"));
+        }
+        let mut line = Zeroizing::new(String::new());
+        io::stdin().read_line(&mut line).map_err(|_| LOCKED)?;
+        line
+    } else {
+        stored(repo)?
+    };
+    if token.trim().is_empty() {
+        return Err(LOCKED);
+    }
+    Ok(RegistryCredentials::new(token.trim()))
+}
+
+fn invalidate(index: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(index)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("local-") && name.ends_with(".netrc") {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn authenticate(args: AuthArgs) -> Result<(), ProxyError> {
+    let target = match &args.command {
+        Auth::Login(t) | Auth::Status(t) | Auth::Logout(t) => t,
+    };
+    let (repo, registry) = target.resolve()?;
+    let index_dir = directory(&repo)?;
+    if matches!(args.command, Auth::Logout(_)) {
+        let result = credentials::delete(SERVICE, &repo);
+        invalidate(&index_dir).map_err(|_| ProxyError::Personal("本地代理会话撤销失败"))?;
+        // 先使会话失效，允许代理释放正在下载的归档锁。
+        for _ in 0..10 {
+            if partial::clear(&index_dir)
+                .map_err(|_| ProxyError::Personal("残片清理失败"))?
+                .1
+                == 0
+            {
+                result.map_err(|_| ProxyError::Personal("系统凭据未能删除，请检查凭据库"))?;
+                eprintln!("已注销本机读取凭据并清理残片，远端令牌仍由 GitHub 管理");
+                return Ok(());
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+        return Err(ProxyError::Personal("仍有分段正在使用，请重试 cache clean"));
+    }
+    let login = matches!(args.command, Auth::Login(_));
+    let token = if login {
+        Zeroizing::new(prompt_password("请输入本机 GHCR 只读令牌：").map_err(|_| LOCKED)?)
+    } else {
+        stored(&repo)?
+    };
+    if token.trim().is_empty() {
+        return Err(LOCKED);
+    }
+    let config = CascadingProxyConfig {
+        repo: repo.clone(),
+        registry,
+        index_dir: index_dir.clone(),
+        ..Default::default()
+    };
+    let index = CacheIndex::with_config(config, RegistryCredentials::new(token.trim()))?;
+    index.force_refresh().await.map_err(|_| {
+        ProxyError::Personal("无法在线读取生产索引，请检查网络、仓库名和 read:packages 权限")
+    })?;
+    if login {
+        credentials::save(SERVICE, &repo, token.trim().as_bytes()).map_err(|_| LOCKED)?;
+        if stored(&repo)?.as_str() != token.trim() {
+            return Err(LOCKED);
+        }
+        invalidate(&index_dir).map_err(|_| ProxyError::Personal("旧代理会话撤销失败"))?;
+    }
+    eprintln!("{repo} 的生产索引可读");
+    Ok(())
+}
+
+pub(super) struct Session {
+    path: PathBuf,
+    header: String,
+    ino: u64,
+}
+
+impl Session {
+    pub(super) fn open(index: &Path, port: u16) -> io::Result<Self> {
+        // 每次监听成功后生成独立的 256 位口令，防止旧端口的口令被复用。
+        let mut secret = [0; 32];
+        SystemRandom::new()
+            .fill(&mut secret)
+            .map_err(|_| io::Error::other("无法生成本地口令"))?;
+        let password = URL_SAFE_NO_PAD.encode(secret);
+        let path = index.join(format!("local-{port}.netrc"));
+        let mut tmp = NamedTempFile::new_in(index)?;
+        writeln!(tmp, "machine 127.0.0.1 login nixcache password {password}")?;
+        let ino = tmp.persist(&path)?.metadata()?.ino();
+        let header = format!("Basic {}", STANDARD.encode(format!("nixcache:{password}")));
+        Ok(Self { path, header, ino })
+    }
+
+    pub(super) fn protect(&self, router: Router) -> Router {
+        let header = self.header.clone();
+        let path = self.path.clone();
+        let ino = self.ino;
+        router.layer(middleware::from_fn(move |request: Request, next: Next| {
+            let valid = request
+                .headers()
+                .get(AUTHORIZATION)
+                .is_some_and(|v| v.as_bytes() == header.as_bytes())
+                && path.metadata().is_ok_and(|meta| meta.ino() == ino);
+            async move {
+                if valid {
+                    next.run(request).await
+                } else {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        [(WWW_AUTHENTICATE, "Basic realm=\"nixcache\"")],
+                    )
+                        .into_response()
+                }
+            }
+        }))
+    }
+
+    pub(super) async fn revoked(&self) {
+        while self
+            .path
+            .metadata()
+            .is_ok_and(|meta| meta.ino() == self.ino)
+        {
+            // 注销后及时中止尚在传输的响应。
+            sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self
+            .path
+            .metadata()
+            .is_ok_and(|meta| meta.ino() == self.ino)
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{body::Body, routing::get};
+    use tempfile::tempdir;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn local_authentication_expires_and_never_uses_pat() {
+        let dir = tempdir().unwrap();
+        let session = Session::open(dir.path(), 37515).unwrap();
+        assert_eq!(session.path.metadata().unwrap().mode() & 0o777, 0o600);
+        let router = session.protect(Router::new().route("/_status", get(|| async { "ok" })));
+        let query = |value: &str| {
+            router.clone().oneshot(
+                Request::builder()
+                    .uri("/_status")
+                    .header(AUTHORIZATION, value)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        assert_eq!(query("Basic invalid").await.unwrap().status(), 401);
+        assert_eq!(query(&session.header).await.unwrap().status(), 200);
+        invalidate(dir.path()).unwrap();
+        assert_eq!(query(&session.header).await.unwrap().status(), 401);
+        session.revoked().await;
+    }
+}
