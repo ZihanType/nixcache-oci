@@ -66,11 +66,6 @@ let
       (toString policy.temporaryPort)
     ]
   );
-  check = pkgs.writeShellScript "nixcache-before-build" ''
-    set -eu
-    set -- ${lib.getExe pkgs.curl} ${lib.escapeShellArg netrc} ${url}/_status
-    ${lib.fileContents ./before-build.sh}
-  '';
   control = pkgs.writeShellScript "nix-cache-control" ''
     # 子命令直接使用原生 Nix，防止再次进入同一包装器并重置本次故障选择。
     export PATH=${
@@ -83,7 +78,6 @@ let
     export NIXCACHE_HOOK_SOURCE=${./before-build.sh}
     export NIXCACHE_LOCAL_BINARY=${lib.getExe tool}
     export NIXCACHE_REAL_NIX=${lib.getExe policy.nixPackage}
-    export NIXCACHE_BUILD_CHECK=${check}
     exec ${pkgs.bash}/bin/bash ${./cache-control.sh} --profile-file ${profile} "$@"
   '';
   client = pkgs.writeShellScriptBin "nixcache" ''

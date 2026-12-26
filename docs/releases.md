@@ -4,6 +4,12 @@
 
 ## 变更记录
 
+### v11.1.0
+
+- 临时代理自动复用与发行清单匹配的本地程序。修复 Flake 插值后找不到相邻脚本、临时端口冲突和重试重复登录的问题。
+- 个人代理按命令隔离构建前检查。索引或归档校验失败时禁止降级，完整响应提前结束也会报错。`--private-only` 故障时只允许重试或退出。
+- 注销时同时报告凭据、会话和残片清理结果。CI 的传输策略、存储格式和签名不变。
+
 ### v11.0.0
 
 - Home Manager 的临时代理命令改为 `nixcache exec-temporary`，对应的脚本为 `nix/exec-temporary.sh`，Flake 导出 `lib.execTemporary`。配置中的临时端口改为 `temporaryPort`。

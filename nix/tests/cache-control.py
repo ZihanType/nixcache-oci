@@ -39,6 +39,7 @@ class CacheControl(unittest.TestCase):
             "NIX_USER_CONF_FILES": "/dev/null",
             "LOG": str(self.root / "log"),
             "REAL": shutil.which("nix"),
+            "NIXCACHE_HOOK_SOURCE": str(ROOT / "before-build.sh"),
         }
         self.netrc = self.home / ".cache/nixcache-proxy/other/repo/local-38101.netrc"
         self.netrc.parent.mkdir(parents=True)
@@ -49,6 +50,7 @@ class CacheControl(unittest.TestCase):
             """
 echo "curl $*" >>"$LOG"
 case $* in
+  *https://example.invalid/fixture*) cp "$ASSET" "${!#}" ;;
   *public-key*) echo "${KEY:-public-key}" ;;
   *_status*)
     if [[ -e "$LOG.corrupt" ]]; then
@@ -76,7 +78,10 @@ case "$1 $2" in
     else
       echo '{"trusted":true}'
     fi ;;
-  'store add') exit 0 ;;
+  'store add'|'path-info --offline')
+    if [[ -n ${FIXED:-} ]]; then exec "$REAL" "$@"; fi
+    echo /nix/store/test-hook ;;
+  'eval --offline') printf '%s' "${INSTALLED:-}" ;;
   'eval --impure'|'eval --raw'|'hash file')
     if [[ $* == *'d: d.outPath'* ]]; then
       echo "require $3" >>"$LOG"
@@ -140,7 +145,10 @@ esac
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("/_refresh", log)
         self.assertIn("nix build path:.#example", log)
-        self.assertIn("substituters = http://127.0.0.1:38101\n", log)
+        self.assertRegex(
+            log, r"substituters = http://127.0.0.1:38101/_runs/[a-zA-Z0-9]+\n"
+        )
+        self.assertIn("/_close", log)
         self.assertIn(f"netrc-file = {self.netrc}", log)
         self.assertNotIn("example.invalid", log)
 
@@ -218,6 +226,52 @@ esac
         self.assertNotIn("重新执行", p.stderr)
         self.assertNotIn("substituters = https://example.invalid", log)
 
+    def test_refresh_integrity_failure_never_offers_fallback(self):
+        self.program(
+            "curl",
+            """
+case "$*" in
+  *_refresh*) exit 22 ;;
+  *_status*) echo '{"remote_connected":false,"integrity_error":true}' ;;
+esac
+""",
+        )
+        p, log = self.raw("build", "path:.", answer="b")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("校验失败", p.stderr)
+        self.assertNotIn("nix build", log)
+
+    def test_corrupt_refresh_cannot_be_lost_if_service_exits(self):
+        self.program(
+            "curl",
+            """
+if [[ $* == *_refresh* ]]; then echo '{"integrity_error":true}'; fi
+exit 22
+""",
+        )
+        p, log = self.raw("build", "path:.", answer="c")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("校验失败", p.stderr)
+        self.assertNotIn("nix build", log)
+
+    def test_private_only_rejects_both_official_choices(self):
+        for choice in ("c", "b"):
+            p, log = self.execute(
+                "--private-only",
+                "--require",
+                "path:.#ok",
+                "--",
+                "nix",
+                "build",
+                "path:.",
+                env={"DOWN": "1"},
+                answer=choice,
+            )
+            self.assertNotEqual(p.returncode, 0)
+            self.assertNotIn("require path:", log)
+            self.assertNotIn("nix build", log)
+            self.assertNotIn("官方", p.stderr)
+
     def test_decline_fallback(self):
         self.netrc.unlink()
         p, log = self.raw("shell", "path:.", answer="q")
@@ -271,7 +325,9 @@ exit 17
         )
         self.assertEqual(p.returncode, 17, p.stderr)
         self.assertIn("<a b>\n<>\n<--sudo>\n<$(false)>\n<-->\n<--help>", log)
-        self.assertIn("substituters = http://127.0.0.1:38101/private", log)
+        self.assertRegex(
+            log, r"substituters = http://127.0.0.1:38101/_runs/[a-zA-Z0-9]+/private"
+        )
         self.assertNotIn("elevated", log)
 
     def test_exec_requires_command_and_separator(self):
@@ -372,11 +428,15 @@ exit 17
             "fixture",
             """
 echo "fixture $*" >>"$LOG"
+if [[ $1 == auth ]]; then exit "${LOGIN_STATUS:-0}"; fi
+if [[ -n ${BUSY:-} ]]; then sleep 0.15; exit 1; fi
 if [[ $* == *--token-stdin* ]]; then
   read -r credential
   echo entered >>"$LOG"
 fi
 echo local > "$HOME/.cache/nixcache-proxy/other/repo/local-38102.netrc"
+while [[ $1 != --ready-file ]]; do shift; done
+touch "$2"
 exec sleep 20
 """,
         )
@@ -463,6 +523,75 @@ exec sleep 20
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(log.count("entered"), 2)
         self.assertNotIn("correct", log + p.stderr)
+
+    def test_binary_is_downloaded_once_for_two_source_invocations(self):
+        program, args = self.temporary_fixture()
+        del args[3:5]
+        env = {
+            "FIXED": "1",
+            "ASSET": str(program),
+            "NIX_REMOTE": "local",
+            "NIX_STORE_DIR": str(self.root / "store"),
+            "NIX_STATE_DIR": str(self.root / "state"),
+            "NIX_LOG_DIR": str(self.root / "nix-log"),
+        }
+        for _ in range(2):
+            p, log = self.invoke(*args, "--", "true", env=env)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(log.count("https://example.invalid/fixture"), 1)
+
+    def test_installed_binary_used_only_if_digest_matches(self):
+        program, args = self.temporary_fixture()
+        del args[3:5]
+        env = {"INSTALLED": str(program), "ASSET": str(program)}
+        p, log = self.invoke(*args, "--", "true", env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("https://example.invalid/fixture", log)
+        env["INSTALLED"] = str(self.program("old", "exit 1"))
+        p, log = self.invoke(*args, "--", "true", env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(log.count("https://example.invalid/fixture"), 1)
+
+    def test_login_integrity_error_refuses_official_source(self):
+        _, args = self.temporary_fixture()
+        args[-1] = "login"
+        p, log = self.invoke(
+            *args,
+            "--",
+            "nix",
+            "build",
+            "path:.",
+            answer="b",
+            env={"LOGIN_STATUS": "65"},
+        )
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("校验失败", p.stderr)
+        self.assertNotIn("nix build", log)
+
+    def test_temporary_private_only_cannot_downgrade_during_download(self):
+        _, args = self.temporary_fixture()
+        p, log = self.invoke(
+            *args, "--private-only", "--", "nix", "build", "path:.#shard", answer="b"
+        )
+        self.assertNotEqual(p.returncode, 0)
+        self.assertNotIn("substituters = https://example.invalid", log)
+
+    def test_login_retry_reuses_saved_credential(self):
+        _, args = self.temporary_fixture()
+        args[-1] = "login"
+        p, log = self.invoke(*args, "--", "true", answer="r", env={"REJECT_FIRST": "1"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(log.count("fixture auth login"), 1)
+        self.assertEqual(log.count("fixture proxy"), 2)
+
+    def test_occupied_temporary_port_never_adopts_old_session(self):
+        _, args = self.temporary_fixture()
+        other = self.netrc.with_name("local-38102.netrc")
+        other.write_text("old")
+        p, log = self.invoke(*args, "--", "nix", "build", "path:.", env={"BUSY": "1"})
+        self.assertNotEqual(p.returncode, 0)
+        self.assertNotIn("nix build", log)
+        self.assertEqual(other.read_text(), "old")
 
     def test_optional_handover_and_local_binary(self):
         program, args = self.temporary_fixture()

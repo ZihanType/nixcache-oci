@@ -20,6 +20,13 @@ jobs:
           nix flake check --no-build "path:."
           nix-instantiate --parse nix/home-manager.nix > /dev/null
           nix-instantiate --parse nix/package.nix > /dev/null
+          # 通过消费者的字符串插值方式解析路径，入口必须仍能加载相邻脚本。
+          # shellcheck disable=SC2016
+          script=$(nix eval --impure --raw --expr '
+            let tool = builtins.getFlake ("path:" + builtins.getEnv "PWD");
+            in "${tool.lib.execTemporary}"')
+          bash "$script" --help > "$RUNNER_TEMP/temporary-help"
+          grep -q exec-temporary "$RUNNER_TEMP/temporary-help"
           shellcheck nix/*.sh
           python3 nix/tests/cache-control.py
       - name: 在独立 daemon 验证本机代理访问和构建限制

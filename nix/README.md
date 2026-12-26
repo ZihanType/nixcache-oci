@@ -1,6 +1,6 @@
 # 在 Nix 项目中接入本地缓存
 
-将 `nixcache-oci.url = "github:ZihanType/nixcache-oci/v11.0.0";` 加入项目的 Flake 输入。此输入不引入第二套 nixpkgs。可以用 `pkgs.callPackage inputs.nixcache-oci.lib.package { }` 安装单文件工具，也可以使用 `overlays.default`。包使用同版发行清单，按目标平台选择二进制并校验 SHA-256。
+将 `nixcache-oci.url = "github:ZihanType/nixcache-oci/v11.1.0";` 加入项目的 Flake 输入。此输入不引入第二套 nixpkgs。可以用 `pkgs.callPackage inputs.nixcache-oci.lib.package { }` 安装单文件工具，也可以使用 `overlays.default`。包使用同版发行清单，按目标平台选择二进制并校验 SHA-256。
 
 ## Home Manager
 
@@ -45,7 +45,7 @@ nixcache exec-temporary --segments memory --credentials stored -- nix build "pat
 
 `exec` 使用常驻代理，`exec-temporary` 启动临时代理并在命令结束后关闭它。两者只处理 `--` 前的缓存参数。后面的命令按原始参数执行，子进程通过 `NIX_CONFIG` 使用选定的缓存。失败时保留退出码。缓存连接中断时先停下，只有明确选择重试或回源才会重新执行整个命令，请确认重复执行是安全的。
 
-- `--private-only` 限制代理只查私有源。
+- `--private-only` 限制代理只查私有源，故障时只允许重试或退出。
 - `--sudo` 只提升命令及预取操作的权限，代理与凭据操作仍由当前用户执行。仅用于受信任的命令。
 - `--require 构建目标` 可重复指定。在故障时选择仅从官方缓存复制，工具会先确认所列的 Nix 输出闭包完整，缺失则停止。构建限制适用于继承配置的 Nix 调用，其他程序自行管理其操作。
 - `--wait-for-service` 仅用于 `exec-temporary`，要求命令成功后验证常驻代理，适用于命令本身会安装并启动服务的情况。
@@ -66,4 +66,6 @@ bash nix/exec-temporary.sh --config "$cache_config" --segments memory --credenti
 - `login` 隐藏输入 PAT，验证后写入系统凭据库，并撤销旧代理会话，可能中断其他下载。
 - `temporary` 隐藏输入 PAT，只通过匿名管道临时传入。常驻代理仍需单独配置凭据。
 
-源码入口依据同版发行清单下载程序并验证 SHA-256，也可用 `--binary` 提供与清单匹配的本地文件。
+源码入口按本机平台和发行清单的 SHA-256 定位 Nix store 中的固定输出。若已回收该文件，继续检查已安装的包装器提供的原生程序和 PATH 上的单文件程序。没有匹配版本时才下载。显式指定 `--binary` 时只检查指定文件。所有来源都要在执行前校验临时副本。
+
+临时代理在绑定端口、创建认证文件并取得凭据后，才创建本次调用专用的就绪文件。端口冲突时不会使用旧会话。`login` 成功后，同一次调用内的重试直接读取已保存的凭据。`temporary` 每次重试都重新提示。

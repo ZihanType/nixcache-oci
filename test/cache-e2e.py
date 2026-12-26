@@ -12,6 +12,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, unquote, urlparse
 
+# 临时测试工具不在源码树留下解释器缓存。
+sys.dont_write_bytecode = True
+from personal_proxy import check_personal_proxy
+
 binary, codec = map(lambda p: str(Path(p).resolve()), sys.argv[1:])
 name = "nixcache-oci-retention-test-123-1/nix-cache"
 repo = "fixture/" + name
@@ -328,6 +332,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         assert not record.exists() and not writes
         check("publication", "commit", "--input", plan, "--output", record)
         assert tags["cache-index"] == expected != baseline
+        check_personal_proxy(binary, env, outputs["dev"], json.loads(manifests[expected])["layers"], blobs)
         writes.clear()
         check("publication", "commit", "--input", plan, "--output", root / "duplicate", success=False)
         assert not writes

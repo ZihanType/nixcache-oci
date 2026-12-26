@@ -21,6 +21,9 @@ class MockCache(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_DELETE(self):
+        self.do_GET()
+
     def do_POST(self):
         self.do_GET()
 
@@ -37,9 +40,11 @@ class MockCache(BaseHTTPRequestHandler):
             return
         body = {
             "/_refresh": b'{"refreshed":true}',
+            "/_close": b"ok",
+            "/_status": b'{"remote_connected":false,"integrity_error":true}',
             "/public-key": KEY.encode(),
             "/nix-cache-info": b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n",
-        }.get(self.path)
+        }.get("/" + self.path.rsplit("/", 1)[-1])
         self.send_response(200 if body else 404)
         self.end_headers()
         if body:
@@ -85,9 +90,16 @@ def main():
         netrc.parent.mkdir(parents=True)
         netrc.write_text("machine 127.0.0.1 login client password example\n")
         netrc.chmod(0o600)
-        hook = root / "guard"
-        hook.write_text(f"#!/bin/sh\necho stop > '{root}/checked'\nexit 1\n")
-        hook.chmod(0o700)
+        # 钩子写入独立的本地 store，使守护进程可以从宿主文件系统执行它。
+        client = root / "nix"
+        client.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1 $2" = "store add" ]; then\n'
+            f'  export NIX_REMOTE=local NIX_STORE_DIR="{root}/hooks"\n'
+            "fi\n"
+            f'exec "{nix}" "$@"\n'
+        )
+        client.chmod(0o700)
         process = subprocess.Popen(
             [daemon, "daemon", "--store", str(root / "isolated")], env=env
         )
@@ -116,7 +128,11 @@ def main():
                     ),
                     "--impure",
                 ],
-                env={**env, "NIXCACHE_BUILD_CHECK": str(hook)},
+                env={
+                    **env,
+                    "NIXCACHE_REAL_NIX": str(client),
+                    "NIXCACHE_HOOK_SOURCE": str(CONTROL.parent / "before-build.sh"),
+                },
                 check=False,
                 capture_output=True,
                 text=True,
@@ -129,13 +145,24 @@ def main():
                 assert "executing '/nonexistent'" not in result.stderr
                 print("宿主不支持所需命名空间，在构建钩子前停止")
             else:
-                assert (root / "checked").exists(), result.stderr
+                # 钩子及命令退出检查各查一次状态。
+                assert sum(path.endswith("/_status") for _, path, _ in requests) == 2, (
+                    result.stderr,
+                    requests,
+                )
+                assert "缓存内容校验失败" in result.stderr
                 print("优先本地构建也受钩子限制")
             assert all(label == "local" and auth for label, _, auth in requests), (
                 requests
             )
             assert any(path.endswith(".narinfo") for _, path, _ in requests), requests
-            assert requests[0][1] == "/_refresh"
+            assert requests[0][1].endswith("/_refresh")
+            assert requests[-1][1].endswith("/_close")
+            prefix = requests[0][1].rsplit("/", 1)[0]
+            assert prefix.startswith("/_runs/")
+            assert all(path.startswith(prefix + "/") for _, path, _ in requests), (
+                requests
+            )
             print("普通构建只查询已认证的用户代理")
         finally:
             process.terminate()

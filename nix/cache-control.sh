@@ -29,8 +29,10 @@ usage() {
   nixcache exec-temporary [缓存参数] --segments memory|disk --credentials stored|login|temporary -- 命令 [参数...]
   未安装用户模块时用 bash nix/exec-temporary.sh --config /绝对路径/缓存配置.nix 代替 nixcache exec-temporary。
   磁盘模式还要指定 --partial-dir 绝对路径 --disk-limit-mib 总上限 --partial-ttl-hours 闲置保留小时数。
-  使用临时代理时可用 --binary 指定本地程序，--wait-for-service 在完成后检查常驻服务。
-  缓存参数有 --private-only、--sudo、--require 构建目标（仅复制模式下预取，可重复）。
+  临时代理自动复用与发行清单匹配的本地程序，也可用 --binary 指定。
+  --wait-for-service 在完成后检查常驻服务。
+  --private-only 禁止官方回源，故障时只能重试或退出。
+  其他参数有 --sudo、--require 构建目标（仅复制模式下预取，可重复）。
   交互时可逐项填写，输入留空即停止。
 HELP
   credential_help
@@ -116,7 +118,13 @@ repo=$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')
 [[ $official == https://* && -n $key ]] || fail '缺少上游或可信公钥'
 index="$HOME/.cache/nixcache-proxy/$repo"
 port=$service_port
-pid='' tmp=''
+pid='' tmp='' active=no
+close_run() {
+  if [[ $active == yes ]]; then
+    local_request /_close -X DELETE --max-time 2 >/dev/null 2>&1 || true
+    active=no
+  fi
+}
 stop_proxy() {
   if [[ -n "$pid" ]]; then
     kill "$pid" 2>/dev/null || true
@@ -125,9 +133,10 @@ stop_proxy() {
   fi
 }
 cleanup() {
+  close_run
   stop_proxy
   if [[ -n "$tmp" ]]; then
-    for file in "$tmp/nixcache" "$tmp/nixcache-before-build"; do
+    for file in "$tmp/nixcache" "$tmp/nixcache-before-build" "$tmp/ready"; do
       if [[ -f $file ]]; then rm -- "$file"; fi
     done
     rmdir "$tmp"
@@ -135,6 +144,9 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
+# 每条命令有独立的读取状态，标识不含凭据，代理仍要求本机认证。
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/nixcache.XXXXXXXXXXXX")
+run_id=${tmp##*.}
 
 start_proxy() {
   local -a args
@@ -142,8 +154,18 @@ start_proxy() {
   if [[ $segments == disk ]]; then
     args+=(--partial-dir "$directory" --disk-limit-mib "$limit" --partial-ttl-hours "$ttl")
   fi
+  rm -f -- "$tmp/ready"
+  args+=(--ready-file "$tmp/ready")
   case $credentials in
-    login) "$tmp/nixcache" auth login --repo "$repo" || return 1 ;;
+    login)
+      if "$tmp/nixcache" auth login --repo "$repo"; then
+        # 已保存的凭据可直接重试，避免再次撤销其他客户端会话。
+        credentials=stored
+      else
+        # EX_DATAERR 表示索引校验失败，不能通过故障菜单回源。
+        [[ $? != 65 ]] || fail '缓存内容校验失败，拒绝回源或编译'
+        return 1
+      fi ;;
     temporary)
       [[ -t 0 ]] || fail '临时只读令牌须从交互终端隐藏输入'
       printf '请输入本次部署的只读令牌 ' >&2
@@ -158,19 +180,35 @@ start_proxy() {
   # 留出凭据库解锁及绑定时间，不能接管意外占用端口的服务。
   for ((i=0;i<100;i++)); do
     kill -0 "$pid" 2>/dev/null || return 1
-    if [[ -s $netrc ]] && local_request /nix-cache-info >/dev/null; then return 0; fi
+    if [[ -f $tmp/ready && -s $netrc ]] && base="$origin" local_request /nix-cache-info >/dev/null; then
+      kill -0 "$pid" 2>/dev/null || return 1
+      return 0
+    fi
     sleep 0.1
   done
   return 1
 }
 local_request() {
-  curl --disable --noproxy '*' -fsS --connect-timeout 2 --max-time 30 --netrc-file "$netrc" "$base$1" "${@:2}"
+  curl --disable --noproxy '*' --fail-with-body -sS --connect-timeout 2 --max-time 30 --netrc-file "$netrc" "$base$1" "${@:2}"
+}
+read_status() {
+  state=$(local_request /_status) || return 1
+  [[ $state != *'"integrity_error":true'* ]] || fail '缓存内容校验失败，拒绝回源或编译'
+  [[ $state == *'"remote_connected":true'* ]]
 }
 check_proxy() {
   [[ -r $netrc ]] || return 1
-  local_request /_refresh -X POST >/dev/null || return 1
-  local remote_key
-  remote_key=$(local_request /public-key) || return 1
+  local remote_key refresh
+  # 即使代理在刷新失败后退出，也不能遗失已经收到的完整性错误。
+  if ! refresh=$(local_request /_refresh -X POST); then
+    [[ $refresh != *'"integrity_error":true'* ]] || fail '缓存内容校验失败，拒绝回源或编译'
+    read_status || true
+    return 1
+  fi
+  if ! remote_key=$(local_request /public-key); then
+    read_status || true
+    return 1
+  fi
   [[ $remote_key == "$key" ]] || fail '生产公钥与项目信任不符，拒绝继续'
 }
 # 与原生程序的 NonZeroU32 一致，先限制位数再作整数比较。
@@ -198,15 +236,13 @@ if [[ $mode == exec-temporary ]]; then
   fi
   case $credentials in stored|login|temporary) ;; *) fail '凭据方式无效' ;; esac
   port=$temporary_port
-  tmp=$(mktemp -d)
   system=$(run_client eval --raw --impure --expr builtins.currentSystem)
   if [[ -n $profile ]]; then
     release=${NIXCACHE_MANIFEST:?缺少发行清单}
-    hook_source=${NIXCACHE_HOOK_SOURCE:?缺少构建钩子}
-    if [[ -z $binary ]]; then binary=${NIXCACHE_LOCAL_BINARY:-}; fi
+    installed=${NIXCACHE_LOCAL_BINARY:-}
   else
     release=$(cd "$(dirname "$0")/.." && pwd -P)/release-manifest.json
-    hook_source=$(dirname "$0")/before-build.sh
+    installed=
   fi
   asset=$(RELEASE_MANIFEST="$release" SYSTEM_NAME="$system" run_client eval --impure --raw --expr '
     let
@@ -214,6 +250,24 @@ if [[ $mode == exec-temporary ]]; then
       a = builtins.getAttr (builtins.getEnv "SYSTEM_NAME") manifest.nixcache; in a.url + "\n" + a.hash')
   { read -r url; read -r hash; } <<< "$asset"
   [[ $url == https://* && $hash == sha256-* ]] || fail '发行清单无效'
+  # 先查 fetchurl 的本地固定输出。原始文件被回收后，包装器仍可能引用同版安装包。
+  if [[ -z $binary ]]; then
+    if cached=$(nix-store --print-fixed-path sha256 "$hash" "nixcache-$system" 2>/dev/null) &&
+       [[ -f $cached ]] && run_client path-info --offline "$cached" >/dev/null 2>&1; then
+      binary=$cached
+    else
+      if [[ -z $profile ]]; then
+        # PATH 上的包装器可以给出原生程序位置，独立 Nix 返回空值。
+        installed=$(NIXCACHE_LOCAL_BINARY='' nix eval --offline --impure --raw --expr 'builtins.getEnv "NIXCACHE_LOCAL_BINARY"') || installed=
+      fi
+      for candidate in "$installed" "$(command -v nixcache || true)"; do
+        if [[ -f $candidate ]] && [[ $(run_client hash file --type sha256 --sri "$candidate") == "$hash" ]]; then
+          binary=$candidate
+          break
+        fi
+      done
+    fi
+  fi
   if [[ -n $binary ]]; then
     cp "$binary" "$tmp/nixcache"
   else
@@ -223,25 +277,43 @@ if [[ $mode == exec-temporary ]]; then
   # 使用与声明式 fetchurl 相同的名称和扁平散列，后续安装沿用已校验的二进制。
   run_client store add --mode flat --name "nixcache-$system" "$tmp/nixcache" >/dev/null
   chmod 700 "$tmp/nixcache"
-  # 临时代理可在系统代次建立前使用。临时钩子只固化可执行文件、端口及凭据文件路径。
-  {
-    printf '%s\n' '#!/bin/bash' 'set -eu'
-    printf 'set -- %q %q %q\n' "$(command -v curl)" "$index/local-$port.netrc" "http://127.0.0.1:$port/_status"
-    cat "$hook_source"
-  } > "$tmp/nixcache-before-build"
-  chmod 700 "$tmp/nixcache-before-build"
-  NIXCACHE_BUILD_CHECK=$(run_client store add --mode nar "$tmp/nixcache-before-build")
 fi
 
-base="http://127.0.0.1:$port"
+origin="http://127.0.0.1:$port"
+base="$origin/_runs/$run_id"
 netrc="$index/local-$port.netrc"
 substituter=$base
 if [[ $private_only == yes ]]; then substituter="$base/private"; fi
+
+# 构建钩子由 daemon 执行，只固化本次命令的公开地址、程序及认证文件路径。
+prepare_hook() {
+  local source
+  if [[ -n $profile ]]; then
+    source=${NIXCACHE_HOOK_SOURCE:?缺少构建钩子}
+  else
+    source=$(dirname "$0")/before-build.sh
+  fi
+  {
+    printf '#!%s\nset -eu\n' "$BASH"
+    printf 'set -- %q %q %q\n' "$(command -v curl)" "$netrc" "$base/_status"
+    cat "$source"
+  } > "$tmp/nixcache-before-build"
+  chmod 700 "$tmp/nixcache-before-build"
+  hook=$(run_client store add --mode nar "$tmp/nixcache-before-build")
+  [[ -n $hook ]] || fail '未能准备缓存构建钩子'
+}
+
 decision=proxy
 choose() {
   printf '本地代理或私有索引不可用，已停止。请检查服务、凭据和网络。\n' >&2
   [[ -t 0 ]] || exit 1
-  ask '输入 r 重试、c 只用官方缓存、b 官方缓存并允许本地编译，其他输入退出'
+  if [[ $private_only == yes ]]; then
+    ask '输入 r 重试私有缓存，其他输入退出'
+    [[ $answer == r ]] || exit 1
+  else
+    ask '输入 r 重试、c 只用官方缓存、b 官方缓存并允许本地编译，其他输入退出'
+  fi
+  close_run
   case $answer in
     r)
       # 临时代理进程只在启动时读取凭据。重试必须让用户有机会修正无效的临时令牌。
@@ -259,6 +331,7 @@ require_proxy() {
       stop_proxy
       if ! start_proxy; then choose; continue; fi
     fi
+    active=yes
     if check_proxy; then return 0; fi
     choose
   done
@@ -272,13 +345,11 @@ fallback = false
 accept-flake-config = false
 extra-trusted-public-keys = $key"
   if [[ $decision == proxy ]]; then
+    prepare_hook
     options="$options
 substituters = $substituter
-netrc-file = $netrc"
-    if [[ -n ${NIXCACHE_BUILD_CHECK:-} ]]; then
-      options="$options
-pre-build-hook = $NIXCACHE_BUILD_CHECK"
-    fi
+netrc-file = $netrc
+pre-build-hook = $hook"
   else
     options="$options
 substituters = $official
@@ -354,18 +425,21 @@ prepare_copy() {
 while true; do
   set_options
   if [[ $decision == copy ]]; then prepare_copy; fi
-  if run_command "$@"; then break; else status=$?; fi
-  # 刷新成功会清除本轮读取失败。先检查分片和归档状态，避免根索引可读时漏掉故障。
-  if [[ $decision != proxy ]]; then exit "$status"; fi
-  if state=$(local_request /_status); then
-    [[ $state != *'"integrity_error":true'* ]] || fail '缓存内容校验失败，拒绝回源或编译'
-    if [[ $state == *'"remote_connected":true'* ]] && check_proxy; then exit "$status"; fi
+  if run_command "$@"; then
+    # 切换可重启常驻服务。成功命令不因旧服务关闭而重放，但已知校验错误必须停止。
+    if [[ $decision == proxy ]]; then read_status || true; fi
+    break
+  else
+    status=$?
   fi
+  if [[ $decision != proxy ]]; then exit "$status"; fi
+  if read_status && check_proxy; then exit "$status"; fi
   printf '命令已返回错误。选择继续会重新执行本次命令。\n' >&2
   choose
   require_proxy
 done
 
+close_run
 if [[ $wait_for_service == yes ]]; then
   base="http://127.0.0.1:$service_port"
   netrc="$index/local-$service_port.netrc"
