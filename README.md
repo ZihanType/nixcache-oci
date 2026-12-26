@@ -51,7 +51,7 @@ and nixcache promote --receipt receipt.json
 | [gc](actions/gc/action.yml) | 按最近一次成功发布时间回收过期数据 |
 | [report](actions/report/action.yml) | 汇总上传量或盘点 GHCR 占用 |
 
-工作流使用 `ZihanType/nixcache-oci/actions/<名称>@v8.0.0`，例如 `ZihanType/nixcache-oci/actions/install@v8.0.0`。详见[发布与验收](docs/operations.md#发布与验收)、[发行说明](docs/releases.md)。
+工作流使用 `ZihanType/nixcache-oci/actions/<名称>@v8.0.1`，例如 `ZihanType/nixcache-oci/actions/install@v8.0.1`。详见[发布与验收](docs/operations.md#发布与验收)、[发行说明](docs/releases.md)。
 
 ## 历史查询
 

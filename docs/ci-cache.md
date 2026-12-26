@@ -1,5 +1,7 @@
 # Cargo 缓存实测
 
+这份记录保留当时的实验数据。v8 已移除 Worker 和 Wasm 任务，当前工作流只采用表中的原生工具相关策略。
+
 2026-12-20 在[临时分支的同一次运行](https://github.com/ZihanType/nixcache-oci/actions/runs/50633668719)中比较六类任务。三个方案均使用 Ubuntu 26.04、Rust 1.100.1 和同一份源码。原生单测与 Wasm 使用 nextest 0.9.154，原生单测设置 `CARGO_PROFILE_TEST_DEBUG=line-tables-only`。
 
 | 方案 | 每次构建成功后保存的内容 |
