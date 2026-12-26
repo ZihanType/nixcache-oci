@@ -30,7 +30,7 @@ use tempfile::NamedTempFile;
 use tokio::time::sleep;
 use zeroize::Zeroizing;
 
-use super::{CacheIndex, CascadingProxyConfig, ProxyError, partial};
+use super::{CacheIndex, CascadingProxyConfig, ProxyError, ProxyIndexError, partial};
 use crate::{credentials, options::OciTargetArgs};
 
 const SERVICE: &str = "org.nixos.nixcache.ghcr";
@@ -123,30 +123,54 @@ fn invalidate(index: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// 注销的三个步骤都要执行。残片锁或目录错误不能掩盖凭据仍然有效的风险。
+fn logout_result(deleted: bool, revoked: bool, cleared: bool) -> Result<(), ProxyError> {
+    let mut errors = Vec::new();
+    if !deleted {
+        errors.push("系统凭据未能删除，请检查凭据库");
+    }
+    if !revoked {
+        errors.push("本地代理会话撤销失败");
+    }
+    if !cleared {
+        errors.push("残片清理失败或仍在使用");
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(ProxyError::Logout(errors.join("。")))
+    }
+}
+
+async fn clear_after_logout(index: &Path) -> bool {
+    // 先使会话失效，最多等待两秒，让代理释放正在下载的归档锁。
+    for _ in 0..10 {
+        match partial::clear(index) {
+            Ok((_, 0)) => return true,
+            Err(_) => return false,
+            _ => sleep(Duration::from_millis(200)).await,
+        }
+    }
+    false
+}
+
 pub async fn authenticate(args: AuthArgs) -> Result<(), ProxyError> {
     let target = match &args.command {
         Auth::Login(t) | Auth::Status(t) | Auth::Logout(t) => t,
     };
     let (repo, registry) = target.resolve()?;
-    let index_dir = directory(&repo)?;
     if matches!(args.command, Auth::Logout(_)) {
-        let result = credentials::delete(SERVICE, &repo);
-        invalidate(&index_dir).map_err(|_| ProxyError::Personal("本地代理会话撤销失败"))?;
-        // 先使会话失效，允许代理释放正在下载的归档锁。
-        for _ in 0..10 {
-            if partial::clear(&index_dir)
-                .map_err(|_| ProxyError::Personal("残片清理失败"))?
-                .1
-                == 0
-            {
-                result.map_err(|_| ProxyError::Personal("系统凭据未能删除，请检查凭据库"))?;
-                eprintln!("已注销本机读取凭据并清理残片，远端令牌仍由 GitHub 管理");
-                return Ok(());
-            }
-            sleep(Duration::from_millis(200)).await;
-        }
-        return Err(ProxyError::Personal("仍有分段正在使用，请重试 cache clean"));
+        let deleted = credentials::delete(SERVICE, &repo).is_ok();
+        let Ok(index) = directory(&repo) else {
+            return logout_result(deleted, false, false);
+        };
+        let revoked = invalidate(&index).is_ok();
+        let cleared = clear_after_logout(&index).await;
+        logout_result(deleted, revoked, cleared)?;
+        eprintln!("已注销本机读取凭据并清理残片，远端令牌仍由 GitHub 管理");
+        return Ok(());
     }
+    let index_dir = directory(&repo)?;
     let login = matches!(args.command, Auth::Login(_));
     let token = if login {
         Zeroizing::new(prompt_password("请输入本机 GHCR 只读令牌：").map_err(|_| LOCKED)?)
@@ -163,8 +187,9 @@ pub async fn authenticate(args: AuthArgs) -> Result<(), ProxyError> {
         ..Default::default()
     };
     let index = CacheIndex::with_config(config, RegistryCredentials::new(token.trim()))?;
-    index.force_refresh().await.map_err(|_| {
-        ProxyError::Personal("无法在线读取生产索引，请检查网络、仓库名和 read:packages 权限")
+    index.force_refresh().await.map_err(|error| match error {
+        ProxyIndexError::Integrity => ProxyError::Index(error),
+        _ => ProxyError::Personal("无法在线读取生产索引，请检查网络、仓库名和 read:packages 权限"),
     })?;
     if login {
         credentials::save(SERVICE, &repo, token.trim().as_bytes()).map_err(|_| LOCKED)?;
@@ -254,6 +279,15 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[test]
+    fn logout_reports_every_failure() {
+        let message = logout_result(false, false, false).unwrap_err().to_string();
+        for text in ["auth logout", "系统凭据", "会话撤销失败", "残片清理失败"] {
+            assert!(message.contains(text));
+        }
+        assert!(logout_result(true, true, true).is_ok());
+    }
 
     #[tokio::test]
     async fn local_authentication_expires_and_never_uses_pat() {

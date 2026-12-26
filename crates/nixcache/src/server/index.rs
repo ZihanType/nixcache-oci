@@ -164,18 +164,18 @@ impl CacheIndex {
     pub async fn get_shard_data(
         &self,
         shard_desc: &ShardDescriptor,
-    ) -> Option<Arc<ShardDataPayload>> {
+    ) -> Result<Arc<ShardDataPayload>, ProxyIndexError> {
         let shard_id = shard_desc.shard_id;
         let blob_digest = &shard_desc.blob_digest;
         if let Some(cached) = self.shard_cache.read_sync(&shard_id, |_, v| v.clone())
             && cached.blob_digest == blob_digest.as_str()
             && cached.expires_at > Instant::now()
         {
-            return Some(cached.payload);
+            return Ok(cached.payload);
         }
 
         if blob_digest.is_empty() {
-            return None;
+            return Err(ProxyIndexError::Integrity);
         }
 
         match self.oci_client.indexes().get_shard_data(shard_desc).await {
@@ -192,12 +192,12 @@ impl CacheIndex {
                         expires_at: Instant::now() + self.config.baseline_ttl,
                     },
                 );
-                Some(arc_payload)
+                Ok(arc_payload)
             }
-            Err(_) => {
+            Err(error) => {
                 error!("无法读取 GHCR 分片 {shard_id}（{blob_digest}）");
                 self.set_remote_status(false, Some(format!("GHCR shard {shard_id} unavailable")));
-                None
+                Err(ProxyIndexError::from_read(&error))
             }
         }
     }
@@ -211,12 +211,9 @@ impl CacheIndex {
         let descriptor = baseline
             .root
             .find_shard(&hash)
-            .ok_or(ProxyIndexError::Unavailable)?;
+            .ok_or(ProxyIndexError::Integrity)?;
         if !descriptor.is_empty() {
-            let payload = self
-                .get_shard_data(descriptor)
-                .await
-                .ok_or(ProxyIndexError::Unavailable)?;
+            let payload = self.get_shard_data(descriptor).await?;
             if let Some(entry) = payload.entries.get(&hash) {
                 return Ok(Some(entry.clone()));
             }
@@ -351,7 +348,7 @@ impl CacheIndex {
                         TransportError::ConnectionFailed { .. } | TransportError::Timeout { .. }
                     )
                 ) {
-                    return Err(ProxyIndexError::Unavailable);
+                    return Err(ProxyIndexError::from_read(&e));
                 }
             }
         }
@@ -474,7 +471,10 @@ mod tests {
     use tokio::fs;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
-    use super::{CacheIndex, CascadingProxyConfig, DEFAULT_ZSTD_COMPRESSION_LEVEL, IndexCodec};
+    use super::{
+        CacheIndex, CascadingProxyConfig, DEFAULT_ZSTD_COMPRESSION_LEVEL, IndexCodec,
+        ProxyIndexError,
+    };
 
     #[tokio::test]
     async fn global_index_resolves_store_paths_and_archive_names() {
@@ -584,7 +584,8 @@ mod tests {
                 .expect(1)
                 .mount_as_scoped(&server)
                 .await;
-            assert!(index.get_baseline_data().await.is_err());
+            let error = index.get_baseline_data().await.unwrap_err();
+            assert_eq!(matches!(error, ProxyIndexError::Integrity), status == 200);
         }
     }
 

@@ -1,4 +1,5 @@
 use std::{
+    io::ErrorKind,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -29,8 +30,11 @@ use serde_json::json;
 use tokio::time::sleep;
 use tracing::error;
 
-use super::download::{Downloads, Source, THRESHOLD};
-use super::health::ReadHealth;
+use super::{
+    download::{Downloads, Source, THRESHOLD},
+    error::ProxyIndexError,
+    health::ReadHealth,
+};
 use crate::{receipt::nix32, server::index::CacheIndex};
 
 #[derive(Clone)]
@@ -91,9 +95,20 @@ async fn serve_cache_info() -> impl IntoResponse {
     (StatusCode::OK, headers, body)
 }
 
-async fn serve_public_key(State(state): State<AppState>) -> impl IntoResponse {
-    let Ok(result) = state.index.get_public_key().await else {
-        return StatusCode::BAD_GATEWAY.into_response();
+fn read_failure(health: Option<&Extension<ReadHealth>>, error: &ProxyIndexError) -> Response {
+    if let Some(Extension(health)) = health {
+        health.failed(error);
+    }
+    StatusCode::BAD_GATEWAY.into_response()
+}
+
+async fn serve_public_key(
+    State(state): State<AppState>,
+    health: Option<Extension<ReadHealth>>,
+) -> impl IntoResponse {
+    let result = match state.index.get_public_key().await {
+        Ok(result) => result,
+        Err(e) => return read_failure(health.as_ref(), &e),
     };
     if let Some(pubkey) = result {
         let mut headers = HeaderMap::new();
@@ -114,13 +129,16 @@ async fn serve_status(
     health: Option<Extension<ReadHealth>>,
 ) -> impl IntoResponse {
     let (remote_connected, remote_error) = state.index.remote_status();
-    let (readable, integrity_error) = health.map_or((true, false), |Extension(h)| h.status());
+    let (remote_connected, integrity_error) = health
+        .map_or((remote_connected, false), |Extension(h)| {
+            (h.connected(remote_connected), h.status().1)
+        });
     let counts = state.index.get_entry_counts().await;
     let config = state.index.config();
 
     let status = StatusResponse {
         nar_bytes: traffic.0.load(Ordering::Relaxed),
-        remote_connected: remote_connected && readable,
+        remote_connected,
         integrity_error,
         remote_error,
         registry: state.index.registry().to_string(),
@@ -151,8 +169,12 @@ async fn handle_refresh(
             (StatusCode::OK, axum::Json(res))
         }
         Err(e) => {
+            if let Some(Extension(health)) = health {
+                health.failed(&e);
+            }
             let res = json!({
                 "refreshed": false,
+                "integrity_error": matches!(e, ProxyIndexError::Integrity),
                 "error": e.to_string()
             });
             (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(res))
@@ -192,8 +214,9 @@ async fn serve_narinfo(
     };
 
     // 全局索引读取失败时不能把私有路径哈希转发给上游。
-    let Ok(result) = state.index.lookup(store_hash).await else {
-        return StatusCode::BAD_GATEWAY.into_response();
+    let result = match state.index.lookup(store_hash).await {
+        Ok(result) => result,
+        Err(e) => return read_failure(health.as_ref(), &e),
     };
     let respond = |body: String, is_private| {
         let body = if let Some(Extension(health)) = &health {
@@ -253,6 +276,7 @@ struct ArchivePath {
 
 async fn segmented(
     downloads: &Downloads,
+    health: Option<&Extension<ReadHealth>>,
     source: Source,
     expected: String,
     total: u64,
@@ -264,8 +288,12 @@ async fn segmented(
             traffic.0.fetch_add(bytes, Ordering::Relaxed);
         })
         .await;
-    let Ok(body) = result else {
-        return StatusCode::BAD_GATEWAY.into_response();
+    let body = match result {
+        Ok(body) => body,
+        Err(e) if e.kind() == ErrorKind::InvalidData => {
+            return read_failure(health, &ProxyIndexError::Integrity);
+        }
+        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
     };
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
@@ -283,6 +311,7 @@ async fn serve_nar(
     }): Path<ArchivePath>,
     Extension(traffic): Extension<NarTraffic>,
     downloads: Option<Extension<Downloads>>,
+    health: Option<Extension<ReadHealth>>,
     private: Option<Extension<PrivateOnly>>,
     request: HeaderMap,
 ) -> Response {
@@ -300,8 +329,9 @@ async fn serve_nar(
     };
 
     // 私有命中直接转发 GHCR 数据流。
-    let Ok(result) = state.index.find_nar(&nar_name).await else {
-        return StatusCode::BAD_GATEWAY.into_response();
+    let result = match state.index.find_nar(&nar_name).await {
+        Ok(result) => result,
+        Err(e) => return read_failure(health.as_ref(), &e),
     };
     if let Some((digest, size)) = result {
         // 私有索引已记录压缩大小，无需为探测大小额外打开整包下载。
@@ -316,6 +346,7 @@ async fn serve_nar(
             );
             return segmented(
                 downloads,
+                health.as_ref(),
                 source,
                 expected,
                 total,
@@ -355,7 +386,10 @@ async fn serve_nar(
             Err(OciError::BlobDownloadFailed(StatusCode::RANGE_NOT_SATISFIABLE)) => {
                 return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
             }
-            Err(_) => {
+            Err(error) => {
+                if let Some(Extension(health)) = &health {
+                    health.failed(&ProxyIndexError::from_read(&error));
+                }
                 // 底层错误可能带有临时签名地址，日志和状态只记录归档摘要。
                 error!("无法读取 GHCR 归档 {digest}");
                 state
@@ -389,6 +423,7 @@ async fn serve_nar(
             let source = Source::Official(state.http_client.clone(), upstream_url);
             return segmented(
                 downloads,
+                health.as_ref(),
                 source,
                 expected,
                 file_size,
@@ -446,6 +481,8 @@ mod tests {
         SystemArch, calculate_shard_id,
     };
     use nixcache_ghcr::create_tokio_reqwest_client;
+    use serde_json::{Value, from_slice};
+    use tempfile::tempdir;
     use tower::ServiceExt;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -508,6 +545,78 @@ mod tests {
         format!("/{path}")
     }
 
+    async fn status(router: &Router, path: &str) -> Value {
+        let response = get_response(router, path).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn malformed_root_and_truncated_upstream_reach_the_guard() {
+        let server = MockServer::start().await;
+        let dir = tempdir().unwrap();
+        let registry = server.address().to_string();
+        let index = CacheIndex::with_config(
+            CascadingProxyConfig {
+                repo: "test/repo".into(),
+                registry: registry.clone(),
+                index_dir: dir.path().to_owned(),
+                ..Default::default()
+            },
+            "",
+        )
+        .unwrap();
+        let app = ReadHealth::monitor(
+            create_router(AppState {
+                repo: "test/repo".into(),
+                index,
+                oci_client: create_tokio_reqwest_client(
+                    &registry,
+                    "test/repo",
+                    "",
+                    true,
+                    Default::default(),
+                )
+                .unwrap(),
+                http_client: Client::new(),
+            }),
+            "test:key".into(),
+        );
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("invalid manifest"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let refresh = app
+            .clone()
+            .oneshot(
+                Request::post("/_runs/test/_refresh")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(refresh.status().is_server_error());
+        let state = status(&app, "/_runs/test/_status").await;
+        assert_eq!(state["integrity_error"], true);
+        assert_eq!(state["remote_connected"], false);
+
+        server.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes("short"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let router = personal_router(server.uri()).await;
+        let data = get_response(
+            &router,
+            "/nar/40938644/19q9ivlwbpdbhbbchmssmqdwaip806p9rhnm68hh0b25hb4jr7mk/test.nar.xz",
+        )
+        .await;
+        assert!(data.into_body().collect().await.is_err());
+        assert_eq!(status(&router, "/_status").await["integrity_error"], true);
+    }
+
     #[tokio::test]
     async fn official_request_uses_file_hash_and_starts_with_a_range_after_restart() {
         let server = MockServer::start().await;
@@ -564,7 +673,7 @@ mod tests {
                 Default::default(),
             )
             .unwrap(),
-            http_client: reqwest::Client::new(),
+            http_client: Client::new(),
         };
 
         let app = create_router(state);
@@ -617,7 +726,7 @@ mod tests {
                 Default::default(),
             )
             .unwrap(),
-            http_client: reqwest::Client::new(),
+            http_client: Client::new(),
         };
 
         let app = create_router(state);
@@ -653,7 +762,7 @@ mod tests {
                 Default::default(),
             )
             .unwrap(),
-            http_client: reqwest::Client::new(),
+            http_client: Client::new(),
         };
         let empty_app = create_router(empty_state);
 
@@ -724,7 +833,7 @@ mod tests {
                 Default::default(),
             )
             .unwrap(),
-            http_client: reqwest::Client::new(),
+            http_client: Client::new(),
         };
 
         let app = create_router(state);
@@ -741,7 +850,7 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
-        let status_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let status_json: Value = from_slice(&body).unwrap();
         assert_eq!(status_json["remote_connected"], true);
         assert_eq!(status_json["registry"], "ghcr.io");
         assert_eq!(status_json["baseline_entries"], 1);
@@ -824,10 +933,16 @@ mod tests {
                 Default::default(),
             )
             .unwrap(),
-            http_client: reqwest::Client::new(),
+            http_client: Client::new(),
         };
 
         let app = create_router(state);
+
+        // 个人模式下，同一个未签名的私有命中必须被拒绝，且不能回源。
+        let guarded = ReadHealth::monitor(app.clone(), "test:key".into());
+        let rejected = get_response(&guarded, &format!("/private/{local_hash}.narinfo")).await;
+        assert_eq!(rejected.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(status(&guarded, "/_status").await["integrity_error"], true);
 
         // 1. Local hit
         let local_resp = app
@@ -1074,7 +1189,7 @@ mod tests {
                 Default::default(),
             )
             .unwrap(),
-            http_client: reqwest::Client::new(),
+            http_client: Client::new(),
         };
 
         let app = create_router(state);

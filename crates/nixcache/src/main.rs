@@ -27,7 +27,11 @@ static GLOBAL: MiMalloc = MiMalloc;
 async fn main() {
     if let Err(error) = run().await {
         eprintln!("{error}");
-        process::exit(1);
+        process::exit(if server::is_integrity_error(error.as_ref()) {
+            65
+        } else {
+            1
+        });
     }
 }
 

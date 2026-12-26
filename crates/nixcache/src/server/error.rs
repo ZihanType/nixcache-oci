@@ -8,6 +8,9 @@ use crate::options::CliError;
 
 #[derive(Error, Debug)]
 pub enum ProxyIndexError {
+    #[error("缓存索引校验失败，拒绝继续")]
+    Integrity,
+
     #[error("cache-index unavailable")]
     Unavailable,
 
@@ -18,8 +21,31 @@ pub enum ProxyIndexError {
     Core(#[from] CoreError),
 }
 
+impl ProxyIndexError {
+    // 只把错误类别交给个人客户端，不回显含签名地址的底层错误。
+    pub(super) fn from_read(error: &OciError) -> Self {
+        match error {
+            OciError::DigestMismatch { .. }
+            | OciError::HeaderDigestMismatch { .. }
+            | OciError::InvalidDescriptor { .. }
+            | OciError::SizeMismatch { .. }
+            | OciError::SizeLimitExceeded { .. }
+            | OciError::LayerDescriptorMissing
+            | OciError::UnsupportedMediaType(_)
+            | OciError::InvalidUtf8Manifest(_)
+            | OciError::Compression(_)
+            | OciError::Core(_)
+            | OciError::Json(_) => Self::Integrity,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum ProxyError {
+    #[error("注销未完成，请重试 auth logout。{0}")]
+    Logout(String),
+
     #[error("{0}")]
     Personal(&'static str),
 

@@ -1,5 +1,9 @@
 //! 大归档按范围重试并顺序交付。每个待交付分段都占一个全局名额。
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    io::{self, ErrorKind},
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     body::Body,
@@ -10,7 +14,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use futures_util::{Stream, StreamExt, stream};
+use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use nixcache_ghcr::{OciClient, ReqwestTransport, range::validate_partial};
 use reqwest::Client;
 use ring::digest::{Context, SHA256};
@@ -21,7 +25,10 @@ use tokio::{
 };
 use tracing::{error, info, warn};
 
-use super::partial::{Archive, Store};
+use super::{
+    error::ProxyIndexError,
+    partial::{Archive, Store},
+};
 use crate::receipt::nix32;
 
 // 个人设备的下载窗口。压缩后至少 8 MiB，单文件最多 8 个 2 MiB 分段，进程合计 16 个。
@@ -62,7 +69,12 @@ impl Source {
                     .blobs()
                     .stream_range(digest, &request)
                     .await
-                    .map_err(|_| failed())?;
+                    .map_err(|e| match ProxyIndexError::from_read(&e) {
+                        ProxyIndexError::Integrity => {
+                            io::Error::new(ErrorKind::InvalidData, "归档校验失败")
+                        }
+                        _ => failed(),
+                    })?;
                 collect(
                     response.status,
                     &request,
@@ -181,6 +193,7 @@ impl Transfer {
                     return Ok((Payload::Range(data), permit));
                 }
                 Ok(Ok(full)) => return Ok((full, permit)),
+                Ok(Err(err)) if err.kind() == ErrorKind::InvalidData => return Err(err),
                 _ => continue,
             }
         }
@@ -283,13 +296,18 @@ fn verified_body(
 ) -> Body {
     let mut sha = Context::new(&SHA256);
     let mut delivered = 0;
-    let verified = parts.map(move |result| {
-        let data = result?;
+    // 上游忽略 Range 时可能以较小的 Content-Length 正常结束。流尾也要校验。
+    let end = stream::once(async { Ok(None) });
+    let verified = parts.map_ok(Some).chain(end).map(move |result| {
+        let Some(data) = result? else {
+            return if delivered == total {
+                Ok(Bytes::new())
+            } else {
+                Err(io::Error::new(ErrorKind::InvalidData, "归档短于预期大小"))
+            };
+        };
         if data.len() as u64 > total - delivered {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "归档超过预期大小",
-            ));
+            return Err(io::Error::new(ErrorKind::InvalidData, "归档超过预期大小"));
         }
         sha.update(&data);
         delivered += data.len() as u64;
@@ -303,7 +321,7 @@ fn verified_body(
             }
             if actual != expected {
                 error!("分段归档摘要不符，停止交付");
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "归档摘要不符"));
+                return Err(io::Error::new(ErrorKind::InvalidData, "归档摘要不符"));
             }
             info!("分段下载摘要已验证 size={total}");
         }
@@ -494,6 +512,21 @@ mod tests {
             .unwrap();
         assert!(body.collect().await.is_err());
         assert_eq!(downloads.slots.available_permits(), GLOBAL);
+    }
+
+    #[tokio::test]
+    async fn full_response_must_not_end_before_expected_size() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes("ab"))
+            .mount(&server)
+            .await;
+        let source = Source::Official(Client::new(), server.uri());
+        let body = Downloads::new(None)
+            .body(source, key(b"abc"), 3, |_| {})
+            .await
+            .unwrap();
+        assert!(body.collect().await.is_err());
     }
 
     #[tokio::test]

@@ -2,6 +2,8 @@
 use std::future;
 
 use std::{
+    error::Error,
+    fs::File,
     net::SocketAddr,
     num::NonZeroU32,
     path::{Path, PathBuf},
@@ -11,7 +13,11 @@ use std::{
 use axum::Extension;
 use nixcache_ghcr::{OciClient, ReqwestTransport, create_tokio_reqwest_client};
 use reqwest::{Client, redirect::Policy};
-use tokio::net::TcpListener;
+
+#[cfg(unix)]
+use tokio::signal::unix::{SignalKind, signal};
+
+use tokio::{net::TcpListener, signal::ctrl_c};
 use tracing::{info, warn};
 
 use crate::options::{
@@ -28,10 +34,20 @@ mod personal;
 mod proxy;
 
 use download::Downloads;
-use error::ProxyError;
+use error::{ProxyError, ProxyIndexError};
+use health::ReadHealth;
 use index::{CacheIndex, CascadingProxyConfig};
+use partial::Store;
+use personal::Session;
 pub use personal::{AuthArgs, CacheArgs, authenticate, clean};
 use proxy::{AppState, create_router};
+
+// 数据校验失败使用 EX_DATAERR，供临时登录命令区别于可重试的凭据或网络故障。
+pub fn is_integrity_error(error: &(dyn Error + 'static)) -> bool {
+    error
+        .downcast_ref::<ProxyError>()
+        .is_some_and(|e| matches!(e, ProxyError::Index(ProxyIndexError::Integrity)))
+}
 
 #[derive(clap::Args, Debug)]
 pub struct Args {
@@ -58,6 +74,10 @@ pub struct Args {
     /// 引导时通过匿名管道临时提供只读令牌
     #[arg(long, requires = "personal")]
     token_stdin: bool,
+
+    /// 启动脚本为本次调用指定的就绪文件，在绑定并取得凭据后独占创建
+    #[arg(long, requires = "personal")]
+    ready_file: Option<PathBuf>,
 
     /// 个人代理必须选择分段保存方式，CI 代理使用普通传输
     #[arg(
@@ -123,14 +143,12 @@ impl Args {
 
 async fn shutdown_signal() {
     let ctrl_c = async {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("failed to install Ctrl+C handler");
+        ctrl_c().await.expect("failed to install Ctrl+C handler");
     };
 
     #[cfg(unix)]
     let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        signal(SignalKind::terminate())
             .expect("failed to install signal handler")
             .recv()
             .await;
@@ -167,7 +185,7 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
     };
     let session = args
         .personal
-        .then(|| personal::Session::open(&index_dir, port))
+        .then(|| Session::open(&index_dir, port))
         .transpose()
         .map_err(|_| ProxyError::Personal("创建本地认证文件失败"))?;
     let credentials = if args.personal {
@@ -178,7 +196,7 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
     let store = directory.and_then(|directory| {
         let limit = u64::from(directory.limit_mib.get()) * 1024 * 1024;
         let ttl = Duration::from_hours(u64::from(directory.ttl_hours.get()));
-        partial::Store::new(&index_dir, directory.parent, limit, ttl)
+        Store::new(&index_dir, directory.parent, limit, ttl)
             .map_err(|_| warn!("分段目录不可用，仅在进程内重试"))
             .ok()
     });
@@ -251,7 +269,10 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
         let key = args
             .trusted_key
             .ok_or(ProxyError::Personal("个人代理需要 --trusted-key"))?;
-        app = session.protect(health::ReadHealth::monitor(app, key))
+        app = session.protect(ReadHealth::monitor(app, key));
+        if let Some(path) = args.ready_file {
+            File::create_new(path).map_err(|_| ProxyError::Personal("无法创建临时代理就绪文件"))?;
+        }
     }
     info!("Listening on http://{}", addr);
     let serve = async move {

@@ -1,6 +1,6 @@
 # 缓存操作手册
 
-本文适用于 v11.0.0。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
+本文适用于 v11.1.0。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
 
 ## 配置目标和签名
 
@@ -19,7 +19,7 @@ permissions:
   packages: write
 steps:
   - name: 初始化缓存
-    uses: ZihanType/nixcache-oci/actions/init@v11.0.0
+    uses: ZihanType/nixcache-oci/actions/init@v11.1.0
     env:
       NIXCACHE_REQUIRE_PRIVATE: 'true'
     with:
@@ -139,7 +139,11 @@ nixcache auth status
 nixcache proxy --personal --trusted-key "$NIXCACHE_PUBLIC_KEY" --segments disk --partial-dir "$partial_dir" --disk-limit-mib "$limit_mib" --partial-ttl-hours "$ttl_hours"
 ```
 
-通过 `--trusted-key` 提供独立核对的私有缓存公钥。官方上游使用 Nix 官方公钥。校验失败会阻止构建继续。
+通过 `--trusted-key` 提供独立核对的私有缓存公钥。官方上游使用 Nix 官方公钥。索引、分片、签名和分段归档校验失败都会停止，不能选择回源。
+
+包装器为每次受保护的命令分配独立的回环地址前缀 `/_runs/<标识>`，命令和构建前钩子读取同一个状态。其他命令刷新索引不会清除本次故障。退出时释放本次状态。标识不含凭据，访问仍使用本地认证。原生 CI 代理不使用这项机制。
+
+注销会尝试删除系统凭据、撤销本地会话、清理下载残片。失败时逐项报告，重新运行 `nixcache auth logout` 可重试全部操作。
 
 个人代理仅监听 127.0.0.1。让 Nix 的用户配置使用 `http://127.0.0.1:37515` 和 `netrc-file = /用户主目录/.cache/nixcache-proxy/owner/repo/local-37515.netrc`。仓库名小写。监听时生成的 0600 文件只含本地随机口令。用已知的缓存公钥配置信任，保留签名检查。不要把私有代理配置给所有用户。切换凭据后服务管理器需重启代理。临时代理可以向 `--personal --token-stdin` 传匿名管道，凭据不写入系统凭据库。使用同一用户的 netrc 向 `/_refresh` 发 POST 强制访问生产索引，GET `/_status` 读取会话内的归档字节计数和连接状态。
 
@@ -200,7 +204,7 @@ permissions:
   actions: read
   contents: read
 steps:
-  - uses: ZihanType/nixcache-oci/actions/report@v11.0.0
+  - uses: ZihanType/nixcache-oci/actions/report@v11.1.0
     with:
       kind: metrics
       build-prefix: Build
