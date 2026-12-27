@@ -21,7 +21,7 @@ async function fixture(t) {
   const repo = 'fixture/nixcache-oci-retention-test-123-1';
   const { issuer, url, claims, requestToken } = await localMetadata(t, { repo, trustedKey });
   claims.run_id = '123';
-  return { secret, trustedKey, issuer, url, requestToken };
+  return { secret, trustedKey, issuer, url, requestToken, claims };
 }
 
 test('甲在 B 构建期间发布 A，乙先未命中再实际复制并验签，B 失败后仍可复用', async t => {
@@ -92,6 +92,21 @@ test('构建会话只签名已核准的选定输出，Action 交付钩子并在�
     env: {
       ...process.env, ACTIONS_ID_TOKEN_REQUEST_URL: issuer + '/token?api-version=2',
       ACTIONS_ID_TOKEN_REQUEST_TOKEN: requestToken, TEST_METADATA: url,
+      TEST_SIGNING_KEY: secret, TEST_PUBLIC_KEY: trustedKey,
+    },
+  });
+});
+
+test('平台收尾签发加密回执，整轮统一续期，失败重跑只沿用原输入及来源尝试的有效回执', async t => {
+  const { secret, trustedKey, issuer, url, requestToken, claims } = await fixture(t);
+  const rounds = await endpoint(t, (req,res) => {
+    claims.run_attempt = req.url.slice(1);
+    res.end();
+  });
+  await execute('python3', ['test/cache-e2e.py', process.env.NIXCACHE_BIN, '--finish-round'], {
+    env: {
+      ...process.env, ACTIONS_ID_TOKEN_REQUEST_URL: issuer + '/token?api-version=2',
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: requestToken, TEST_METADATA: url, TEST_ROUNDS: rounds,
       TEST_SIGNING_KEY: secret, TEST_PUBLIC_KEY: trustedKey,
     },
   });

@@ -191,6 +191,25 @@ fn open<'a>(key: &Key, expected: Option<&Context>, bytes: &'a mut [u8]) -> Resul
     Ok(body)
 }
 
+/// 整轮收尾只接受对应平台的原始认证密文，缺件不能由同名明文或其他尝试替代。
+pub(crate) fn open_receipt(path: &Path, system: &str, attempt: u64, input: &str) -> Result<String> {
+    let mut bytes = Zeroizing::new(fs::read(path)?);
+    let (context, body) = open_context(&keys::ci()?, &mut bytes)?;
+    if context.purpose != Purpose::Receipt
+        || context.repository != env::var("GITHUB_REPOSITORY")?
+        || context.run != env::var("GITHUB_RUN_ID")?.parse::<u64>()?
+        || context.attempt != attempt
+        || attempt == 0
+        || attempt > env::var("GITHUB_RUN_ATTEMPT")?.parse::<u64>()?
+        || context.system.as_deref() != Some(system)
+        || context.input.as_deref() != Some(input)
+        || context.target != Some(env::var("NIXCACHE_REPO")?)
+    {
+        return Err("回执来源尝试、输入或平台不匹配".into());
+    }
+    Ok(String::from_utf8(body.to_vec())?)
+}
+
 pub(crate) struct ReportKey(Key);
 impl ReportKey {
     pub(crate) fn local(backup: Option<&Path>) -> Result<Self> {

@@ -42,14 +42,17 @@ use crate::{
     receipt::content,
 };
 
+mod capture;
 mod graph;
 mod stream;
 
+pub use capture::capture;
 use graph::Graph;
 
 const HOOK: &str = "post-build-hook";
 const NOTIFY: &str = "notify";
 const DRAIN: &str = "drain";
+const CAPTURE: &str = "capture";
 
 fn now() -> Result<u128, ProxyError> {
     Ok(SystemTime::now()
@@ -144,6 +147,7 @@ pub(super) async fn start(
     let endpoint = tempdir().map_err(|_| BuildSession)?;
     let hook = endpoint.path().join(HOOK);
     let control = UnixListener::bind(endpoint.path().join(DRAIN)).map_err(|_| BuildSession)?;
+    let finalize = UnixListener::bind(endpoint.path().join(CAPTURE)).map_err(|_| BuildSession)?;
     let socket = UnixDatagram::bind(endpoint.path().join(NOTIFY)).map_err(|_| BuildSession)?;
     symlink(env::current_exe().map_err(|_| BuildSession)?, &hook).map_err(|_| BuildSession)?;
     let report = File::create_new(dir.join("authorized.jsonl")).map_err(|_| BuildSession)?;
@@ -158,12 +162,11 @@ pub(super) async fn start(
     let index = state.index.live.clone();
     let work = spawn(async move {
         let _endpoint = endpoint;
-        let ((reply, started_at_ms), _, mut summary) = try_join!(
-            receive(socket, control, finished, notify),
-            authorize(graph, &index, notices, verified),
-            stream::consume(events, report, records, publisher),
+        let ((reply, started_at_ms, reconcile), _, mut summary) = try_join!(
+            receive(socket, control, finalize, finished, notify),
+            authorize(&graph, &index, notices, verified),
+            stream::consume(events, report, records, &publisher),
         )?;
-        drop(secret);
         summary.started_at_ms = started_at_ms;
         summary.finished_at_ms = now()?;
         write(
@@ -172,11 +175,14 @@ pub(super) async fn start(
         )
         .map_err(|_| BuildSession)?;
         rename(dir.join(".drained"), dir.join("drained.json")).map_err(|_| BuildSession)?;
+        let mut status = u8::from(summary.rejected == 0);
+        if reconcile && status == 1 {
+            let result = capture::finish(&dir, &graph, &index, &publisher, summary.uploaded).await;
+            status = result.unwrap_or_default();
+        }
+        drop(secret);
         if let Some(mut reply) = reply {
-            reply
-                .write_u8(u8::from(summary.rejected == 0))
-                .await
-                .map_err(|_| BuildSession)?;
+            reply.write_u8(status).await.map_err(|_| BuildSession)?;
         }
         Ok(())
     });
@@ -202,9 +208,10 @@ struct AuthorizedOutput {
 async fn receive(
     socket: UnixDatagram,
     control: UnixListener,
+    finalize: UnixListener,
     mut finished: oneshot::Receiver<()>,
     queue: Queue<Notification>,
-) -> Result<(Option<UnixStream>, u128), ProxyError> {
+) -> Result<(Option<UnixStream>, u128, bool), ProxyError> {
     // 两个 Nix Store 路径（各自名称上限 211 字节）及分隔符，另留余量以识别截断。
     let mut data = [0u8; 1024];
     let mut drained = None;
@@ -218,11 +225,15 @@ async fn receive(
             tokio::select! {
                 result = socket.recv(&mut data) => result,
                 _ = &mut finished => {
-                    drained = Some((None, now()?));
+                    drained = Some((None, now()?, false));
+                    continue;
+                }
+                client = finalize.accept() => {
+                    drained = Some((Some(client.map_err(|_| BuildSession)?.0), now()?, true));
                     continue;
                 }
                 client = control.accept() => {
-                    drained = Some((Some(client.map_err(|_| BuildSession)?.0), now()?));
+                    drained = Some((Some(client.map_err(|_| BuildSession)?.0), now()?, false));
                     continue;
                 }
             }
@@ -244,7 +255,7 @@ async fn receive(
 }
 
 async fn authorize(
-    graph: Graph,
+    graph: &Graph,
     index: &LiveIndex,
     mut notices: Receiver<Notification>,
     verified: Queue<AuthorizedOutput>,

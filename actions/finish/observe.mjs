@@ -1,11 +1,13 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 const { RUNNER_TEMP:dir, NIXCACHE_PREWARM:prewarm } = process.env;
 const read = name => JSON.parse(readFileSync(join(dir,name)));
 try {
-  const {plan,committed} = read('publication.json');
+  const {receipts,renewed_at} = read('round.json');
   const platforms = [], missing = [];
-  for (const [digest,raw] of Object.entries(plan.receipts)) {
+  for (const raw of Object.values(receipts)) {
+    const digest='sha256:'+createHash('sha256').update(raw).digest('hex');
     const {system} = JSON.parse(raw);
     try {
       const sample = read('sample-'+system+'.json');
@@ -14,6 +16,6 @@ try {
     } catch { missing.push(system); }
   }
   if (missing.length) console.log('::warning::本次发布有平台缺少匹配的观测记录。');
-  writeFileSync(join(dir,'observation.json'),JSON.stringify({measuredAt:committed,
+  writeFileSync(join(dir,'observation.json'),JSON.stringify({measuredAt:new Date(renewed_at * 1000).toISOString(),
     purpose:prewarm === 'true' ? 'prewarm' : 'regular',platforms,missing}),{mode:0o600});
 } catch { process.exitCode = 1; }

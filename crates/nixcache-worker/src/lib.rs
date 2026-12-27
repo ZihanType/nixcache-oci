@@ -8,7 +8,7 @@ use nixcache_core::{
     metadata::{
         BATCH_LIMIT, BuildIdentity, Change, ChangesPage, ChangesRequest, IndexPage, IndexRequest,
         LookupRequest, OfficialRequest, PrepareRequest, PublicationBatch, PublishRequest, Reader,
-        device_verifier,
+        RenewRequest, device_verifier,
     },
 };
 use serde::Deserialize;
@@ -146,6 +146,8 @@ async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
         }
         "/v1/gc" | "/v1/publish" | "/v1/prepare" | "/v1/official" => 256 * 1024,
         "/v1/batch" => BATCH_LIMIT * 256 * 1024,
+        // D1 绑定单个值最大 2 MiB。只传上轮复用路径的去重哈希，不传回执。
+        "/v1/renew" => 2 * 1024 * 1024,
         _ => return Ok(Response::error("Not found", 404)?),
     };
     let length = req
@@ -173,6 +175,11 @@ async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
         let body: PrepareRequest = from_slice(&bytes).map_err(|_| Denied)?;
         oidc::authorize(&req, &env, &body.identity, "publish").await?;
         return publication::response(publication::prepare(&env, body).await?);
+    }
+    if route == "/v1/renew" {
+        let request: RenewRequest = from_slice(&bytes).map_err(|_| Denied)?;
+        oidc::authorize(&req, &env, &request.identity, "renew").await?;
+        return publication::renew(&env, request).await;
     }
     if route == "/v1/publish-close" {
         let identity: BuildIdentity = from_slice(&bytes).map_err(|_| Denied)?;

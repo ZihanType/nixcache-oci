@@ -15,7 +15,7 @@ export function sample(raw, baseline, evidence) {
     const role = capture.probe === item.path ? 'probe' : runtime.has(item.path) ? 'runtime' : 'build';
     const [archive,stored,verified] = entry ? [entry.nar_digest,entry.narinfo_meta.file_size] : baseline[id] ?? [];
     if (kind !== 'official' && (!archive || !(stored>0))) throw new Error('归档计量缺失');
-    const covered = kind === 'reused';
+    const covered = baseline[id]?.[3] ?? (kind === 'reused');
     let source = 'unknown';
     if (role === 'probe') source = 'probe';
     else if (!Array.isArray(evidence?.before)) source = 'missing';
@@ -31,7 +31,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const { RUNNER_TEMP:dir, NIXCACHE_SYSTEM:system } = process.env;
   const read = name => readFileSync(join(dir,name),'utf8');
   try {
-    const result=sample(read('receipt-'+system+'.json'), JSON.parse(read('reused.json')),JSON.parse(read('reuse-evidence.json')));
+    const result=sample(read('receipt-'+system+'.json'), JSON.parse(readFileSync(join(process.env.NIXCACHE_BUILD_SESSION,'reused.json'),'utf8')),JSON.parse(read('reuse-evidence.json')));
     writeFileSync(join(dir,'sample.json'), JSON.stringify(result),{mode:0o600});
   } catch { process.exitCode = 1; }
 }

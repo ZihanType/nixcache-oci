@@ -1,28 +1,22 @@
 // 只从调用方配置读取信任根。回执中的公钥、索引中的公钥都不能自行授信。
-use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
-};
+use std::collections::{HashMap, HashSet};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{
     BuildReceipt, IndexEntry, PathOutcome, StoreHash, SystemArch,
+    gc::RETENTION_DAYS,
+    metadata::{Published, verified_content},
     signature::{self, OFFICIAL_KEY},
     validate_store_path,
 };
-use nixcache_ghcr::{OciClient, OciTransport};
 use serde::{Deserialize, Serialize};
-use serde_json::{from_slice, from_str};
-use tokio::fs;
+use serde_json::from_str;
 
 use crate::{
     BuilderError,
     env::Env,
     nix::{CaptureMode, ClosureEngine, NixCli, filter::NixPathInfoItem},
-    promote::collect_receipt_files,
     retention::invalid,
-    snapshot::Snapshot,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -44,6 +38,9 @@ pub(crate) struct Capture {
     pub attempt: Option<u64>,
     pub probe: Option<String>,
     pub paths: Vec<NixPathInfoItem>,
+    /// 包括复用路径的私有归档、签名和签发回执时的保留依据。
+    #[serde(default)]
+    pub private: HashMap<StoreHash, Published>,
     pub roots: Vec<String>,
     pub runtime: Vec<String>,
 }
@@ -170,10 +167,36 @@ impl Submission {
             ));
         }
         let mut candidates = HashSet::new();
+        let mut private_count = 0;
+        let all = c.paths.iter().map(|p| &p.path).collect::<HashSet<_>>();
         for item in &c.paths {
             let hash =
                 validate_store_path(&item.path).map_err(|_| invalid("invalid captured path"))?;
             let message = content(item)?;
+            if c.build_json_mode == Some(CaptureMode::BuildClosure)
+                && item
+                    .references
+                    .iter()
+                    .any(|path| !all.contains(path) || Some(path) == c.probe.as_ref())
+            {
+                return Err(invalid("捕获集合缺少依赖或引用了独立探针"));
+            }
+            if !matches!(r.outcomes.get(&hash), Some(PathOutcome::Official)) {
+                private_count += 1;
+                let stored = c
+                    .private
+                    .get(&hash)
+                    .ok_or_else(|| invalid("缺少私有归档身份"))?;
+                if verified_content(&stored.entry, key) != Some((hash.clone(), message.clone()))
+                    || stored.retained_at <= 0
+                    || stored
+                        .retained_at
+                        .checked_add((RETENTION_DAYS * 86400) as i64)
+                        != Some(stored.retain_until)
+                {
+                    return Err(invalid("私有归档、签名或三天保留依据不符"));
+                }
+            }
             match r.outcomes.get(&hash) {
                 Some(PathOutcome::Official) => {
                     official_signature(&message, &item.signatures)
@@ -191,6 +214,9 @@ impl Submission {
             if !candidates.insert(hash) {
                 return Err(invalid("duplicate captured hash"));
             }
+        }
+        if c.private.len() != private_count {
+            return Err(invalid("回执包含范围外的私有归档"));
         }
         c.validate_probe()?;
         if let Some(probe) = &c.probe
@@ -291,7 +317,7 @@ impl Capture {
     }
 }
 
-fn check_content(
+pub(crate) fn check_content(
     incoming: &mut HashMap<StoreHash, String>,
     hash: &StoreHash,
     message: &str,
@@ -304,115 +330,6 @@ fn check_content(
         return Err(invalid("conflicting receipts for the same store hash"));
     }
     Ok(())
-}
-
-pub(crate) async fn read_all<T: OciTransport + Clone>(
-    paths: &[PathBuf],
-    oci: &OciClient<T>,
-    snapshot: &Snapshot,
-    bodies: &mut Vec<String>,
-) -> Result<Vec<BuildReceipt>, BuilderError> {
-    let mut receipts = Vec::new();
-    let mut systems = Vec::new();
-    let mut incoming = HashMap::new();
-    let mut probes = HashSet::new();
-    let mut blobs = HashMap::new();
-    let current = attempt()?;
-    let expected = Env::get("NIXCACHE_EXPECT_SYSTEMS");
-    if expected.is_some() && Env::get("NIXCACHE_INPUT_ID").is_none() {
-        return Err(invalid(
-            "NIXCACHE_EXPECT_SYSTEMS requires NIXCACHE_INPUT_ID",
-        ));
-    }
-    let key = trust(Env::get("NIXCACHE_SIGNING_KEY_FILE").as_deref()).await?;
-    for path in collect_receipt_files(paths).await? {
-        let raw = fs::read_to_string(path).await?;
-        let submission: Submission = from_slice(raw.as_bytes()).map_err(|err| {
-            invalid(&format!(
-                "incomplete or obsolete receipt; rerun all jobs: {err}"
-            ))
-        })?;
-        submission.validate(&key)?;
-        let Submission {
-            receipt: r,
-            capture: c,
-        } = submission;
-        systems.push(r.system.to_string());
-        if !r.repo.eq_ignore_ascii_case(oci.repo())
-            || (!snapshot.root.public_key.is_empty() && snapshot.root.public_key != key)
-        {
-            return Err(invalid("repository or baseline key mismatch"));
-        }
-        if expected.is_some()
-            && (!matches!(
-                c.build_json_mode,
-                Some(CaptureMode::RuntimeClosure | CaptureMode::BuildClosure)
-            ) || c
-                .probe
-                .as_ref()
-                .is_none_or(|probe| !probes.insert(probe.clone()))
-                || c.attempt.is_none_or(|attempt| attempt == 0)
-                || c.attempt > current
-                || Env::get("GITHUB_RUN_ID").is_some_and(|id| {
-                    r.origin
-                        .as_ref()
-                        .and_then(|o| o.run_id)
-                        .map(|n| n.to_string())
-                        != Some(id)
-                }))
-        {
-            return Err(invalid(
-                "missing build evidence or unrelated run; rerun all jobs",
-            ));
-        }
-        for item in &c.paths {
-            let hash =
-                validate_store_path(&item.path).map_err(|_| invalid("invalid captured path"))?;
-            let message = content(item)?;
-            check_content(&mut incoming, &hash, &message)?;
-            let old = snapshot.entries.get(&hash);
-            if let Some(entry) = old {
-                check_entry(entry, &message, &key, r.system)?;
-            }
-            if let Some(outcome) = r.outcomes.get(&hash) {
-                let entry = match outcome {
-                    PathOutcome::Official => continue,
-                    PathOutcome::Reused => {
-                        old.ok_or_else(|| invalid("reused entry missing; rerun all jobs"))?
-                    }
-                    PathOutcome::Uploaded(entry) => entry,
-                };
-                if current != c.attempt {
-                    blobs.insert(entry.nar_digest.clone(), entry.narinfo_meta.file_size);
-                }
-            }
-        }
-        bodies.push(raw);
-        receipts.push(r);
-    }
-    if receipts.is_empty() {
-        return Err(invalid("missing receipts"));
-    }
-    if let Some(expected) = expected {
-        let mut wanted = expected.split(',').collect::<Vec<_>>();
-        wanted.sort_unstable();
-        systems.sort_unstable();
-        if systems != wanted || systems.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(invalid("unexpected set of platforms"));
-        }
-    }
-    // 只有跨尝试复用回执才需要额外 HEAD，限制注册表并发。
-    stream::iter(blobs)
-        .map(|(digest, size)| async move {
-            if oci.blobs().head_size(digest.as_str()).await? != size {
-                return Err(invalid("expired upload; rerun all jobs"));
-            }
-            Ok::<_, BuilderError>(())
-        })
-        .buffer_unordered(8)
-        .try_collect::<Vec<_>>()
-        .await?;
-    Ok(receipts)
 }
 
 #[cfg(test)]

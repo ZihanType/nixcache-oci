@@ -2,9 +2,12 @@ use std::{env, error::Error, process};
 
 use clap::Parser;
 use mimalloc::MiMalloc;
+
+#[cfg(feature = "test-ghcr")]
+use nixcache::publish::{Publisher, save_evidence};
+
 use nixcache::{
     artifact,
-    capture::{CaptureOptions, run_capture},
     cli::{Cli, Commands},
     device,
     init::{check_private_package, initialize_cache},
@@ -12,12 +15,12 @@ use nixcache::{
     list::run_list,
     metadata::MetadataClient,
     metrics,
-    options::{CliError, DEFAULT_BASELINE_TAG, OciTargetArgs},
-    promote, publication,
-    publish::{Publisher, check_round, save_evidence},
+    options::{CliError, OciTargetArgs},
+    publication,
+    publish::check_round,
     report,
     retention::run_retained_gc,
-    server,
+    round, server,
     summary::write_package_deletion_summary,
     verification::verify,
 };
@@ -56,7 +59,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
         cli.command,
         Commands::Metadata { .. }
             | Commands::Gc(_)
-            | Commands::Publish { .. }
+            | Commands::Capture { .. }
+            | Commands::FinishRound { .. }
             | Commands::PublishStatus { .. }
             | Commands::PublishClose { .. }
             | Commands::List(_)
@@ -65,13 +69,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
             | Commands::Auth(_)
             | Commands::Device(_)
     );
+    #[cfg(feature = "test-ghcr")]
+    let metadata = metadata || matches!(cli.command, Commands::Publish { .. });
     if !metadata {
         fmt::init();
     }
     OciTargetArgs::validate_environment()?;
-    if matches!(&cli.command, Commands::Promote(_) | Commands::List(_))
-        && env::var_os("NIXCACHE_TARGET_TAG").is_some()
-    {
+    if matches!(&cli.command, Commands::List(_)) && env::var_os("NIXCACHE_TARGET_TAG").is_some() {
         return Err(CliError::RemovedSetting("NIXCACHE_TARGET_TAG").into());
     }
     if matches!(
@@ -143,6 +147,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         } => {
             check_round(&input_id_file, diagnostics.as_deref()).await?;
         }
+        #[cfg(feature = "test-ghcr")]
         Commands::Publish {
             input_id_file,
             path,
@@ -165,31 +170,27 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 println!("{{\"pending\":true}}");
             }
         }
-        Commands::Capture(args) => {
-            let (repo, registry, credentials) = args.oci.authenticated(&args.auth).await?;
-            let run_id = args.session.resolve_run_id().unwrap_or(0);
-            let job_id = args.session.resolve_job_id("default-job");
-            let system = args.session.resolve_system();
-            let signing_key = args.signing.resolve_signing_key_str();
-            let export_concurrency = args.resolve_export_concurrency();
-            let capture_opts = CaptureOptions {
-                build_json: args.build_json.as_deref(),
-                probe: args.probe.as_deref(),
-                repo: &repo,
-                registry: &registry,
-                run_id,
-                job_id: &job_id,
-                system_opt: system.as_deref(),
-                signing_key_file: signing_key.as_deref(),
-                credentials,
-                output_receipt_path: args.output_receipt.as_deref(),
-                export_concurrency,
-                check_official_cache: args.check_official_cache,
-                explicit_paths: &args.paths,
-                capture_mode: args.capture_mode,
-            };
-
-            run_capture(&capture_opts).await?;
+        #[cfg(unix)]
+        Commands::Capture {
+            build_session,
+            build_json,
+            output_receipt,
+        } => {
+            server::capture(&build_session, &build_json, &output_receipt).await?;
+        }
+        Commands::FinishRound {
+            input_id_file,
+            receipts_dir,
+            diagnostics,
+            target,
+        } => {
+            round::finish(
+                &input_id_file,
+                &receipts_dir,
+                diagnostics.as_deref(),
+                target,
+            )
+            .await?;
         }
         Commands::Publication {
             operation,
@@ -201,22 +202,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 &registry,
                 &repo,
                 credentials,
-                operation.writes(),
+                false,
                 Default::default(),
             )?;
             publication::run(&oci, operation, &input, &target.output).await?;
-        }
-        Commands::Promote(args) => {
-            let (repo, registry, credentials) = args.oci.authenticated(&args.auth).await?;
-            promote::publish(
-                &args.resolve_receipt_paths(),
-                args.plan.as_deref(),
-                &repo,
-                &registry,
-                DEFAULT_BASELINE_TAG,
-                credentials,
-            )
-            .await?;
         }
         Commands::List(args) => {
             let (repo, registry) = args.oci.resolve()?;

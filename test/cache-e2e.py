@@ -227,6 +227,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
 
 
     assert "test-ghcr" in subprocess.check_output([binary,"--version"],env=env,text=True)
+    if mode == "--finish-round":
+        from finish_round import check_finish
+        check("init")
+        check_finish(binary, env, check, Packages, writes)
+        server.shutdown()
+        sys.exit(0)
     if mode == "--build-notifications":
         check("init")
         env.update(NIXCACHE_METADATA_URL=env.pop("TEST_METADATA"), NIXCACHE_PUBLIC_KEY=env.pop("TEST_PUBLIC_KEY"),

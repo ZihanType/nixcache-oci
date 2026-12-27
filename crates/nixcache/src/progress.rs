@@ -29,13 +29,6 @@ impl Progress {
         Self::with_writer(stdout())
     }
 
-    pub(crate) fn capture_stdout() -> Self {
-        Self {
-            prefix: "捕获进度",
-            ..Self::stdout()
-        }
-    }
-
     pub(crate) fn gc_stdout() -> Self {
         Self {
             prefix: "回收进度",

@@ -4,7 +4,7 @@ use nixcache_core::{
     metadata::{
         BATCH_LIMIT, BatchError, BatchItem, BatchResult, BuildIdentity, ConflictDiagnostic,
         LookupRequest, OfficialEvidence, OfficialRequest, PrepareRequest, PublicationBatch,
-        PublicationState, PublishRequest, Published, verified_content,
+        PublicationState, PublishRequest, Published, RenewRequest, verified_content,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -53,7 +53,7 @@ fn operation(
     identity: &BuildIdentity,
     hash: &StoreHash,
     fingerprint: &str,
-    conflicts_only: bool,
+    preparing: bool,
 ) -> Result<D1PreparedStatement, Failure> {
     // 写入和读取处于同一 D1 batch，失败的竞争者只记录诊断，不能覆盖先前版本。
     Ok(db
@@ -68,7 +68,9 @@ fn operation(
              UNION ALL
              SELECT fingerprint FROM pending_publications
              WHERE run_id = ?1 AND run_attempt = ?2 AND store_hash = ?3
-         ) WHERE (NOT ?6 OR fingerprint != ?5)
+          ) WHERE (NOT ?6 OR fingerprint != ?5 OR EXISTS (
+             SELECT 1 FROM production_index WHERE store_hash = ?3
+         ))
             AND EXISTS (SELECT 1 FROM ci_rounds WHERE run_id = ?1 AND run_attempt = ?2 AND closed_at IS NULL)
          ON CONFLICT DO NOTHING",
         )
@@ -80,7 +82,7 @@ fn operation(
                 .as_str()
                 .into(),
             fingerprint.into(),
-            i32::from(conflicts_only).into(),
+            i32::from(preparing).into(),
         ])?)
 }
 
@@ -406,4 +408,48 @@ pub(super) async fn batch(env: &Env, request: PublicationBatch) -> Result<Respon
         }));
     }
     Ok(Response::from_json(&results)?)
+}
+
+/// 关闭与续期解耦。先撤销全部待发布授权，再以同一事务为整轮刷新保留期限。
+pub(super) async fn renew(env: &Env, request: RenewRequest) -> Result<Response, Failure> {
+    let db = env.d1("DB")?;
+    let id = request.identity;
+    let attempt = id.run_attempt.parse::<u64>().map_err(|_| Denied)?;
+    if request.carried.keys().any(|n| *n == 0 || *n >= attempt) {
+        return Err(Denied);
+    }
+    let paths = to_string(&request.carried).map_err(|_| Service)?;
+    let fingerprint = BuildIdentity::input_hash(paths.as_bytes());
+    let args: [JsValue; 4] = [
+        id.run_id.as_str().into(),
+        id.run_attempt.as_str().into(),
+        paths.as_str().into(),
+        fingerprint.as_str().into(),
+    ];
+    let fixed = [args[0].clone(), args[1].clone(), args[3].clone()];
+    let begin = db
+        .prepare(
+            "UPDATE ci_rounds SET renewed_at = unixepoch(), renewal_hash = ?3
+         WHERE run_id = ?1 AND run_attempt = ?2 AND closed_at IS NOT NULL AND renewed_at IS NULL",
+        )
+        .bind(&fixed)?;
+    let renew = db.prepare(include_str!("renew.sql")).bind(&args)?;
+    let confirm = db.prepare(
+        "SELECT renewed_at FROM ci_rounds WHERE run_id = ?1 AND run_attempt = ?2 AND renewal_hash = ?3"
+    ).bind(&fixed)?;
+    let results = db.batch(vec![begin, renew, confirm]).await?;
+    if results.iter().any(|result| !result.success()) {
+        return Err(Service);
+    }
+    #[derive(Deserialize)]
+    struct Renewed {
+        renewed_at: i64,
+    }
+    let value = results
+        .last()
+        .ok_or(Service)?
+        .results::<Renewed>()?
+        .pop()
+        .ok_or(Failure::Conflict)?;
+    Ok(Response::from_json(&value.renewed_at)?)
 }

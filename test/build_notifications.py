@@ -132,6 +132,15 @@ exec "$REAL_NIX" "$@"
             finally:
                 if Path(f"{gate}.waiting").exists():
                     gate.write_text("resume\n")
+                    # 在登记后篡改清单不能扩大签名范围。失败报告只证明实际执行的派生。
+                    manifest.write_text(json.dumps(registration | {"targets": [*plan, unrelated]}))
+                    report = root / "failed.json"
+                    report.write_text(json.dumps({"failedBuild":[t["drvPath"] for t in registration["targets"]]}))
+                    receipt = root / "receipt.json"
+                    capture = [binary, "capture", "--build-session", session, "--build-json", report,
+                               "--output-receipt", receipt]
+                    completed = subprocess.run(capture, env=env, text=True, capture_output=True, timeout=45)
+                    manifest.write_text(json.dumps(registration))
                 proxy.terminate()
                 output, _ = proxy.communicate(timeout=30)
             assert proxy.returncode == 0, output
@@ -148,8 +157,19 @@ exec "$REAL_NIX" "$@"
         assert all(event["observedAtMs"] > 0 and event["narSize"] > 0 and event["narHash"] for event in events)
         assert sorted(authorized) == sorted([src, tool, shared, *selected]), "核准路径与构建图不符"
 
+        assert completed.returncode == 0, completed.stderr
+        submission = json.loads(receipt.read_text())
+        scope = submission["capture"]
+        paths = [p["path"] for p in scope["paths"]]
+        assert sorted(paths) == sorted([*authorized, prior["outputs"]["out"], scope["probe"]])
+        assert sorted(scope["roots"]) == sorted([*selected, prior["outputs"]["out"]])
+        assert scope["partial"] and scope["attempt"] == 1
+        for path in paths:
+            key = Path(path).name[:32]
+            assert submission["outcomes"][key]["kind"] == "uploaded"
+            assert scope["private"][key]["entry"]["narinfo_meta"]["store_path"] == path
         # 已登记的选定输出与源码可发布。无关路径、未选定兄弟输出和重放不获得签名。
-        for path in (prior["outputs"]["out"], unrelated["outputs"]["out"]):
+        for path in (unrelated["outputs"]["out"],):
             assert "stream-1:" not in nix("path-info", "--json", path)
         records = [json.loads(line) for line in (session / "stream.jsonl").read_text().splitlines()]
         assert sorted(item["path"] for item in records if item["uploaded"]) == sorted(authorized)

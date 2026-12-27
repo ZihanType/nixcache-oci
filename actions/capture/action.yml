@@ -1,5 +1,5 @@
 name: NixCache Capture
-description: 捕获构建结果或显式路径，上传签名产物并保存回执
+description: 通知本轮构建代理排空上传、按已登记目标补漏并保存加密回执
 inputs:
   artifact-key:
     description: 附件认证加密密钥
@@ -10,31 +10,15 @@ inputs:
   registry-kind:
     description: 已移除，请删除该参数
     default: __unset__
-  check-official-cache:
-    description: 查询官方缓存元数据，验证第三方产物可由官方提供时跳过上传
-    default: 'true'
   input-id-file:
     description: 仅在 Runner 上保存的本轮输入标识文件
     required: true
   metrics:
     description: 记录请求正文并上传本次尝试的计量
     default: 'false'
-  paths:
-    description: 每行一个已实现的 Store 路径，只能用于运行时闭包
-    default: ''
   build-json:
-    description: 读取 nix build --json 或包含 failedBuild 目标列表的失败构建报告
-    default: ''
-  probe:
-    description: 必须本轮新上传的探针路径
-    default: ''
-  public-key:
-    description: 独立配置的可信 Nix 公钥
+    description: 本轮 nix build --json 或带 failedBuild 的失败报告
     required: true
-  capture-mode:
-    description: 默认 runtime-closure 捕获运行时闭包，build-closure 额外捕获已实现的构建依赖
-    required: false
-    default: 'runtime-closure'
   system:
     description: 回执所属平台
     required: true
@@ -42,17 +26,6 @@ inputs:
     description: 'Target repository name (owner/repo)'
     required: false
     default: ${{ github.repository }}
-  signing-key:
-    description: 'Nix secret key used to sign store paths'
-    required: true
-  export-concurrency:
-    description: '并发导出数量。默认按 CPU 核数选择，1 至 2 核用 2，3 至 4 核用 3，更多用 4'
-    required: false
-    default: ''
-  github-token:
-    description: 'GitHub token with package write permissions'
-    required: false
-    default: ${{ github.token }}
 outputs:
   result:
     description: 完整构建 complete、部分构建 partial 或没有可发布产物 empty
@@ -67,14 +40,6 @@ runs:
         REMOVED_REGISTRY: ${{ inputs.registry }}
         REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
       run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
-    - name: Verify Nix Installation
-      shell: bash
-      run: |
-        if ! command -v nix &> /dev/null; then
-          echo "::error::未找到 Nix。请先使用 cachix/install-nix-action 安装 Nix，再捕获构建产物。"
-          exit 1
-        fi
-
     - name: Install NixCache Tools
       shell: bash
       run: |
@@ -85,63 +50,34 @@ runs:
       id: capture
       shell: bash
       env:
-        METRICS: ${{ inputs.metrics }}
         INPUT_ID_FILE: ${{ inputs.input-id-file }}
-        PATHS_INPUT: ${{ inputs.paths }}
         BUILD_JSON: ${{ inputs.build-json }}
-        PROBE: ${{ inputs.probe }}
-        NIXCACHE_CAPTURE_MODE: ${{ inputs.capture-mode }}
-        NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
-        NIXCACHE_CHECK_OFFICIAL_CACHE: ${{ inputs.check-official-cache }}
-        SIGNING_KEY: ${{ inputs.signing-key }}
         NIXCACHE_SYSTEM: ${{ inputs.system }}
         NIXCACHE_REPO: ${{ inputs.repo }}
-        NIXCACHE_METADATA_CACHE_DIR: ${{ runner.temp }}/nixcache-metadata
-        NIXCACHE_OBSERVATION_BASELINE: ${{ runner.temp }}/reused.json
         NIXCACHE_OUTPUT_RECEIPT: ${{ runner.temp }}/receipt-${{ inputs.system }}.json
-        NIXCACHE_EXPORT_CONCURRENCY: ${{ inputs.export-concurrency }}
         NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
-        GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         set -euo pipefail
         umask 077
         [[ "$NIXCACHE_SYSTEM" =~ ^[a-z0-9_]+-[a-z0-9_]+$ ]]
         NIXCACHE_INPUT_ID=$(cat "$INPUT_ID_FILE")
         export NIXCACHE_INPUT_ID
-        : "${NIXCACHE_INPUT_ID:?}"
-        mkdir -p "$NIXCACHE_METADATA_CACHE_DIR"
-        if [[ -n "$SIGNING_KEY" ]]; then
-          NIXCACHE_SIGNING_KEY_FILE=$(mktemp "$RUNNER_TEMP/nixcache-key.XXXXXX")
-          export NIXCACHE_SIGNING_KEY_FILE
-          trap 'rm -f "$NIXCACHE_SIGNING_KEY_FILE" "$NIXCACHE_OUTPUT_RECEIPT"' EXIT
-          printf '%s\n' "$SIGNING_KEY" > "$NIXCACHE_SIGNING_KEY_FILE"
-          unset SIGNING_KEY
-        fi
-        if [[ "$METRICS" == true ]]; then
-          mkdir -p "$RUNNER_TEMP/nixcache-uploads"
-          export NIXCACHE_UPLOAD_JOURNAL="$RUNNER_TEMP/nixcache-uploads/capture.jsonl"
-        fi
-        args=()
-        while IFS= read -r path; do
-          if [[ -n "$path" ]]; then args+=(--path "$path"); fi
-        done <<< "$PATHS_INPUT"
-        if [[ -n "$BUILD_JSON" ]]; then args+=(--build-json "$BUILD_JSON"); fi
-        if [[ -n "$PROBE" ]]; then
-          if [[ -L "$PROBE" ]]; then PROBE=$(readlink "$PROBE"); fi
-          args+=(--probe "$PROBE")
-        fi
-        export NIXCACHE_EMPTY_CAPTURE_FILE="$RUNNER_TEMP/empty-$NIXCACHE_SYSTEM"
-        test ! -e "$NIXCACHE_EMPTY_CAPTURE_FILE"
-        bash "$GITHUB_ACTION_PATH/../private-run.sh" capture nixcache capture "${args[@]}"
-        if [[ -f "$NIXCACHE_EMPTY_CAPTURE_FILE" ]]; then
+        : "${NIXCACHE_INPUT_ID:?}" "${NIXCACHE_BUILD_SESSION:?}"
+        test ! -e "$NIXCACHE_OUTPUT_RECEIPT"
+        trap 'rm -f "$NIXCACHE_OUTPUT_RECEIPT" "$NIXCACHE_BUILD_SESSION/receipt.json"' EXIT
+        bash "$GITHUB_ACTION_PATH/../private-run.sh" capture nixcache capture --build-session "$NIXCACHE_BUILD_SESSION" --build-json "$BUILD_JSON"
+        if [[ ! -s "$NIXCACHE_OUTPUT_RECEIPT" ]]; then
           test ! -e "$NIXCACHE_OUTPUT_RECEIPT"
-          grep -qx empty "$NIXCACHE_EMPTY_CAPTURE_FILE"
+          grep -qx empty "$NIXCACHE_BUILD_SESSION/empty"
           echo 'result=empty' >> "$GITHUB_OUTPUT"
           exit 0
         fi
         nixcache artifact seal receipt "$NIXCACHE_OUTPUT_RECEIPT" "$RUNNER_TEMP/receipt-$NIXCACHE_SYSTEM.enc"
         jq -er 'if .capture.partial then "result=partial" else "result=complete" end' "$NIXCACHE_OUTPUT_RECEIPT" >> "$GITHUB_OUTPUT"
-        # EXIT 会清理明文回执，必须在当前步骤生成样本。样本不依赖短期输入附件。
+        if jq -e '.capture.roots | length == 0' "$NIXCACHE_OUTPUT_RECEIPT" >/dev/null; then
+          echo '本平台已发布可用依赖，没有成功根产物可恢复。' >> "$GITHUB_STEP_SUMMARY"
+        fi
+        # 明文回执退出时清理，观测数据必须先独立加密。
         if [[ "${NIXCACHE_OBSERVE:-}" == true ]]; then
           unset NIXCACHE_INPUT_ID
           if ! node "$GITHUB_ACTION_PATH/sample.mjs" ||
@@ -153,12 +89,11 @@ runs:
       if: steps.capture.outputs.result != 'empty'
       uses: actions/upload-artifact@v7
       with:
-        name: nixcache-receipt-${{ inputs.system }}
+        name: nixcache-receipt-${{ inputs.system }}-attempt-${{ github.run_attempt }}
         path: |
           ${{ runner.temp }}/receipt-${{ inputs.system }}.enc
           ${{ runner.temp }}/sample-${{ inputs.system }}.enc
-        retention-days: 1
-        overwrite: true
+        retention-days: 2
         if-no-files-found: error
 
     - name: 保存加密诊断

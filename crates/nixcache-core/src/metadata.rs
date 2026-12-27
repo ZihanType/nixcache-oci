@@ -1,5 +1,8 @@
 //! 受信工作流用 OIDC 的自定义受众绑定本次用途和已核实的构建输入。
-use std::slice;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    slice,
+};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -121,7 +124,7 @@ pub struct PublishRequest {
     pub manifest_digest: NarDigest,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Published {
     pub entry: IndexEntry,
@@ -292,3 +295,11 @@ pub enum BatchError {
 }
 
 pub type BatchResult = Result<PublicationState, BatchError>;
+
+/// 本轮直接取受信发布操作。重跑时额外携带已复核的原尝试与私有路径。
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenewRequest {
+    pub identity: BuildIdentity,
+    pub carried: BTreeMap<u64, BTreeSet<StoreHash>>,
+}

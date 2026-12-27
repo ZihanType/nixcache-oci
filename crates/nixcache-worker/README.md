@@ -28,7 +28,7 @@ env NIXCACHE_BIN="$target/debug/nixcache" npm test
 | `NIXCACHE_GC_WORKFLOW_REF` | Worker | 回收专用工作流的完整引用，如 `owner/ci/.github/workflows/gc.yml@refs/heads/main`。未配置时拒绝回收 |
 | `NIXCACHE_REPO` | 两端 | 目标缓存仓库，使用小写 `owner/repo` |
 | `NIXCACHE_PUBLIC_KEY` | 两端 | 固定的 Nix 缓存签名公钥。发布方从私钥推导公钥并核对，Worker 和只读代理分别验签 |
-| `NIXCACHE_SIGNING_KEY_FILE` | 发布作业 | 仅原生签名进程使用的私钥文件。也可传 `--signing-key-file` |
+| 代理 Action 的 `signing-key` | 发布作业 | 通过标准输入交给原生构建代理，排空并收尾后删除临时密钥文件 |
 | `NIXCACHE_SOURCE_REFS` | Worker | 允许上传的私有来源分支，如 `["refs/heads/main"]`。默认为 `[]`，public-nix-ci 维持此默认值 |
 | `NIXCACHE_METADATA_URL` | 原生工具 | Worker 的 HTTPS 源地址，本地测试可使用 HTTP 回环地址 |
 | `NIXCACHE_INPUT_ID_FILE` | 原生工具 | 已核实的本轮输入标识文件，各平台读取相同内容。也可传 `--input-id-file` |
@@ -46,15 +46,15 @@ env NIXCACHE_BIN="$target/debug/nixcache" npm test
 
 代理记录全量首页的 `cursor`，读取完整索引后调用 `POST /v1/changes` 追赶增量。`after` 是已经处理的版本号，每个哈希只保留最后一次变更。删除时条目为 `null`。`more` 为真时按最后版本继续翻页。全部验签通过后代理一次性应用变更并提交游标。
 
-## 受信 CI 发布单个产物
+## 受信 CI 发布产物
 
 在已初始化的私有包上，受信工作流设置 `NIXCACHE_METADATA_URL`、`NIXCACHE_INPUT_ID_FILE`、`NIXCACHE_REPO` 和 `NIXCACHE_PUBLIC_KEY`，并把作业包令牌传入 `GITHUB_TOKEN`。发布作业需要 `packages: write`，读取作业只需 `packages: read`。两者分别通过 OIDC 获取所需的元数据身份。
 
-`nixcache publish --path "$authorized_output"` 只供受信作业显式提交已核实归属的输出。禁止把未核实的钩子输入传给该命令。客户端确认包私有且拒绝匿名访问，再用 `publish` 身份预检内容与信任根。新条目由原生客户端签名、直传 GHCR，再流式下载核对压缩归档和未压缩 NAR。Worker 验签并核对运行依赖，在一次 D1 事务内登记生产索引、引用、归档、上传时间和发布操作。已发布条目返回 Unix 秒表示的保留起点和三天截止时间。重试或复用同一内容都不会刷新时间。
+原生构建代理只为已登记的派生图、成功根产物及其闭包和本轮专用验收探针签名。客户端确认包私有且拒绝匿名访问，再用 `publish` 身份预检内容与信任根。新条目由原生客户端签名、直传 GHCR，再流式下载核对压缩归档和未压缩 NAR。Worker 验签并核对运行依赖，在一次 D1 事务内登记生产索引、引用、归档、上传时间和发布操作。已发布条目返回 Unix 秒表示的保留起点和三天截止时间。重试或复用同一内容都不会刷新时间。
 
-运行依赖未就绪时，命令返回 `{"pending":true}`。归档和签名已核实，读取方仍查不到这个路径。相同 Run ID、Run Attempt 和输入的其他作业补齐依赖后，等待方和满足条件的引用环会一起生效，三天保留期从生效时开始计算。私有路径在收尾时应已能通过读取接口核实。
+运行依赖未就绪时，发布接口返回 `{"pending":true}`。归档和签名已核实，读取方仍查不到这个路径。相同 Run ID、Run Attempt 和输入的其他作业补齐依赖后，等待方和满足条件的引用环会一起生效，三天保留期从生效时开始计算。私有路径在收尾时应已能通过读取接口核实。
 
-带有效官方签名且与本地内容一致的产物免传。仅有第三方签名时，工具匿名查询官方缓存，查询或验签失败继续私有上传。已验签内容冲突会使本轮失败。官方证明由 Worker 用固定公钥复核，运行依赖齐备后可供其他产物引用。它不进入私有生产索引。命令用 `official` 和 `pending` 报告来源与等待状态。可用 `--official-evidence "$private_file"` 将完整路径、未压缩 NAR 散列和大小、引用及签名写入新建私有文件供离线验签。
+带有效官方签名且与本地内容一致的产物免传。仅有第三方签名时，工具匿名查询官方缓存，查询或验签失败继续私有上传。已验签内容冲突会使本轮失败。官方证明由 Worker 用固定公钥复核，运行依赖齐备后可供其他产物引用。它不进入私有生产索引。平台回执保留每条官方路径的未压缩 NAR 散列、大小、引用与签名，供离线复核。
 
 读取作业以相同元数据配置运行 `nixcache proxy`，无需签名私钥。启动时取得并核对全量索引，未命中时合并并发查询并同步增量。使用回环地址的 `/private` 入口只读取私有包。归档始终从 GHCR 直接下载。
 
@@ -70,7 +70,13 @@ env NIXCACHE_BIN="$target/debug/nixcache" npm test
 
 Action 将 `NIXCACHE_BUILD_SESSION` 和禁用未命中缓存的 Nix 配置留给后续步骤。构建调用在同一次 `nix build` 中通过 `--option post-build-hook` 使用会话目录中 `hook` 文件指定的路径。钩子只向独立的本机套接字发送非阻塞通知。Nix 签名私钥从标准输入交给代理，用于签名的临时文件仅限本人读取，排空后删除。
 
-即使构建失败，也应在收尾捕获之前执行 `drain` 操作。它通过独立的本机控制通道等待所有已接收的通知处理完毕，保留 HTTP 读取服务，最后运行 `stop`。暂时故障会重试，持续中断记为待补漏，签名或内容错误使排空失败。私有会话目录中的 `stream.jsonl` 保留每条路径的上传摘要和时间，`drained.json` 汇总排空窗口和各状态数量。待发布不代表已经可读。这些文件不能用于授权路径，禁止公开上传。作业上传字节单独记入 `nixcache-uploads/stream.jsonl`。
+即使构建失败，也要在同一代理仍运行时执行[收尾 Action](../../actions/capture/action.yml)，之后再运行 `stop`。收尾命令 `nixcache capture --build-session "$NIXCACHE_BUILD_SESSION" --build-json "$report" --output-receipt "$receipt"` 会自动排空后台上传并按已登记的目标补漏。不要提前单独执行 `drain`，否则代理会释放签名密钥。构建成功时传入原始 `nix build --json` 数组，失败时传入 `{"failedBuild":["/nix/store/…drv"]}`，列出本轮登记的全部目标派生。暂时故障会重试，持续中断记为待补漏，签名或内容错误使排空失败。私有会话目录中的 `stream.jsonl` 保留每条路径的上传摘要和时间，`drained.json` 汇总排空窗口和各状态数量。待发布不代表已经可读。这些文件不能用于授权路径，禁止公开上传。作业上传字节单独记入 `nixcache-uploads/stream.jsonl`。
+
+平台回执保留来源尝试、构建结果、探针、私有发布凭据和逐路径来源。只有依赖时会明确报告没有成功根产物。失败且没有任何可发布路径时不出具回执。Action 使用 `NIXCACHE_ARTIFACT_KEY` 加密回执，按平台和尝试编号命名，保留两天。
+
+[整轮收尾 Action](../../actions/finish/action.yml) 先关闭本轮发布授权，再按 `NIXCACHE_RECEIPT_ATTEMPTS` 指定的来源尝试下载各平台回执。它运行 `nixcache finish-round --receipts-dir "$receipts" --output "$round" --diagnostics "$conflicts"` 核对冲突、原始输入、签名与生产条目。沿用的回执还要核实有效期及归档。冲突或失效回执会使整轮失败，其他有效回执仍交给验收。收尾作业只需要读取包和签发 OIDC 令牌的权限，不需要 Nix 签名私钥。
+
+应用数据库迁移 `0007_round_renewal.sql` 后，`POST /v1/renew` 为本轮成功发布或复用的私有路径、沿用回执中的私有路径及其私有依赖统一续期，保留首次添加时间。每轮只能提交同一续期请求，重复提交返回原始时刻。只读重试直接沿用原快照，不执行续期。
 
 ## 三天保留和回收
 

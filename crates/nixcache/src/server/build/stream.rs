@@ -1,8 +1,8 @@
 //! 入队只认已核实的内存事件。上传明细供收尾核对来源，不可据此授权路径。
-use std::{fs::File, io::Write, time::Duration};
+use std::{collections::HashMap, fs::File, io::Write, time::Duration};
 
 use futures_util::{StreamExt, stream};
-use nixcache_core::NarDigest;
+use nixcache_core::{IndexEntry, NarDigest};
 use serde::{Deserialize, Serialize};
 use serde_json::to_vec;
 use tokio::{
@@ -24,6 +24,8 @@ pub(super) struct Summary {
     pub(super) started_at_ms: u128,
     pub(super) finished_at_ms: u128,
     pub(super) rejected: usize,
+    #[serde(skip)]
+    pub(super) uploaded: HashMap<String, Box<IndexEntry>>,
     deferred: usize,
     pending: usize,
     published: usize,
@@ -51,6 +53,8 @@ struct Record {
     finished_at_ms: u128,
     uploaded: Option<NarDigest>,
     outcome: Outcome,
+    #[serde(skip)]
+    entry: Option<Box<IndexEntry>>,
 }
 
 fn append(file: &mut File, data: &impl Serialize) -> Result<(), ProxyError> {
@@ -63,6 +67,9 @@ async fn record(mut entries: Receiver<Record>, mut file: File) -> Result<Summary
     let mut summary = Summary::default();
     while let Some(entry) = entries.recv().await {
         append(&mut file, &entry)?;
+        if let Some(uploaded) = entry.entry {
+            summary.uploaded.insert(entry.path, uploaded);
+        }
         match entry.outcome {
             Outcome::Deferred => summary.deferred += 1,
             Outcome::Rejected => summary.rejected += 1,
@@ -78,7 +85,7 @@ pub(super) async fn consume(
     mut events: Receiver<AuthorizedOutput>,
     mut report: File,
     records: File,
-    publisher: Publisher,
+    publisher: &Publisher,
 ) -> Result<Summary, ProxyError> {
     let (small, ordinary) = channel(STORE_PATH_BATCH_SIZE);
     let (large, bulky) = channel(STORE_PATH_BATCH_SIZE);
@@ -101,11 +108,11 @@ pub(super) async fn consume(
         route,
         upload(
             ordinary,
-            &publisher,
+            publisher,
             ParallelExportConfig::default_concurrency(),
             done.clone()
         ),
-        upload(bulky, &publisher, 1, done),
+        upload(bulky, publisher, 1, done),
         record(results, records),
     )?;
     Ok(summary)
@@ -130,6 +137,7 @@ async fn publish(event: AuthorizedOutput, publisher: &Publisher) -> Result<Recor
     let started_at_ms = now()?;
     let path = event.item.path.clone();
     let mut uploaded = None;
+    let mut original = None;
     let mut uploaded_at_ms = None;
     // 归档传输只在连接中断、限流和服务故障时重试。与导出器共用两次重试上限。
     let mut backoff = [2, 4].into_iter();
@@ -147,6 +155,7 @@ async fn publish(event: AuthorizedOutput, publisher: &Publisher) -> Result<Recor
         Ok((expected, item)) => {
             if let PreparedPublication::Private(entry, _) = &item {
                 // 即使随后提交的响应丢失，也不能将这次上传改记为收尾命中。
+                original = Some(entry.clone());
                 uploaded = Some(entry.nar_digest.clone());
                 uploaded_at_ms = Some(now()?);
             }
@@ -172,5 +181,6 @@ async fn publish(event: AuthorizedOutput, publisher: &Publisher) -> Result<Recor
         uploaded,
         finished_at_ms: now()?,
         outcome,
+        entry: original,
     })
 }

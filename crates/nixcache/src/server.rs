@@ -35,7 +35,7 @@ use crate::{
 #[cfg(unix)]
 mod build;
 #[cfg(unix)]
-pub use build::{drain, notify_nix_build};
+pub use build::{capture, drain, notify_nix_build};
 
 mod download;
 mod error;

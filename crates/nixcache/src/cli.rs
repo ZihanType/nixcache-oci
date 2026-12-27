@@ -1,16 +1,15 @@
 use std::{num::NonZeroUsize, path::PathBuf};
 
-use clap::{ArgAction, Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use nixcache_core::gc::RETENTION_DAYS;
+
+#[cfg(feature = "test-ghcr")]
+use crate::options::SigningKeyArgs;
 
 use crate::{
     artifact::Artifact,
     device::Device,
-    env::Env,
-    nix::{CaptureMode, ParallelExportConfig},
-    options::{
-        AuthTokenArgs, ListArgs, OciTargetArgs, SessionContextArgs, SigningKeyArgs, tool_version,
-    },
+    options::{AuthTokenArgs, ListArgs, OciTargetArgs, tool_version},
     publication::Operation,
     report::ReportArgs,
     server,
@@ -112,7 +111,8 @@ pub enum Commands {
         #[arg(long)]
         diagnostics: Option<PathBuf>,
     },
-    /// 受信 CI 显式发布本轮已授权的单个 Store 路径
+    /// 仅供回环 GHCR 夹具验证单项发布协议
+    #[cfg(feature = "test-ghcr")]
     Publish {
         #[arg(long, env = "NIXCACHE_INPUT_ID_FILE", hide_env_values = true)]
         input_id_file: PathBuf,
@@ -124,11 +124,28 @@ pub enum Commands {
         #[command(flatten)]
         signing: SigningKeyArgs,
     },
-    /// 捕获构建结果或显式路径并生成签名回执
-    Capture(CaptureArgs),
-    /// 合并回执并提交全局生产索引
-    Promote(PromoteArgs),
-    /// 提交发布计划、只读恢复发布凭据或提取独立验收材料
+    /// 结束当前 CI 代理的通知并按内存中登记的目标补漏，成功后生成回执
+    #[cfg(unix)]
+    Capture {
+        #[arg(long, env = "NIXCACHE_BUILD_SESSION", hide_env_values = true)]
+        build_session: PathBuf,
+        #[arg(long)]
+        build_json: PathBuf,
+        #[arg(long, env = "NIXCACHE_OUTPUT_RECEIPT", hide_env_values = true)]
+        output_receipt: PathBuf,
+    },
+    /// 关闭整轮发布授权，核对各平台回执，统一续期后保存可供验收的材料
+    FinishRound {
+        #[arg(long, env = "NIXCACHE_INPUT_ID_FILE", hide_env_values = true)]
+        input_id_file: PathBuf,
+        #[arg(long)]
+        receipts_dir: PathBuf,
+        #[arg(long)]
+        diagnostics: Option<PathBuf>,
+        #[command(flatten)]
+        target: ReadArgs,
+    },
+    /// 提取独立验收材料
     Publication {
         #[arg(value_enum)]
         operation: Operation,
@@ -154,95 +171,6 @@ pub enum Commands {
     },
 }
 
-#[derive(Parser, Debug, Clone, Default)]
-pub struct CaptureArgs {
-    /// 查询官方元数据，确认仅带第三方签名的路径是否可免上传
-    #[arg(long, env = "NIXCACHE_CHECK_OFFICIAL_CACHE", default_value_t = true, action = ArgAction::Set)]
-    pub check_official_cache: bool,
-
-    /// 读取 nix build --json，失败时可用 failedBuild 提供本轮目标的 derivation 路径列表
-    #[arg(long)]
-    pub build_json: Option<PathBuf>,
-    #[arg(long, requires = "build_json")]
-    pub probe: Option<String>,
-    #[command(flatten)]
-    pub oci: OciTargetArgs,
-
-    #[command(flatten)]
-    pub session: SessionContextArgs,
-
-    #[command(flatten)]
-    pub auth: AuthTokenArgs,
-
-    #[command(flatten)]
-    pub signing: SigningKeyArgs,
-
-    /// 产物捕获模式
-    #[arg(long, env = "NIXCACHE_CAPTURE_MODE", value_enum, default_value_t)]
-    pub capture_mode: CaptureMode,
-
-    #[arg(long, env = "NIXCACHE_OUTPUT_RECEIPT")]
-    pub output_receipt: Option<PathBuf>,
-    #[arg(long)]
-    pub export_concurrency: Option<usize>,
-    /// 可重复指定，捕获现有路径及其运行时闭包
-    #[arg(
-        long = "path",
-        required_unless_present = "build_json",
-        conflicts_with = "build_json"
-    )]
-    pub paths: Vec<String>,
-}
-
-impl CaptureArgs {
-    pub fn resolve_export_concurrency(&self) -> usize {
-        self.export_concurrency
-            .or_else(|| Env::parse("NIXCACHE_EXPORT_CONCURRENCY"))
-            .unwrap_or_else(ParallelExportConfig::default_concurrency)
-    }
-}
-#[derive(Parser, Debug, Clone, Default)]
-pub struct PromoteArgs {
-    /// 只准备不可变层并保存发布计划，暂不切换生产标签
-    #[arg(long)]
-    pub plan: Option<PathBuf>,
-
-    #[command(flatten)]
-    pub oci: OciTargetArgs,
-
-    #[command(flatten)]
-    pub auth: AuthTokenArgs,
-
-    #[arg(
-        long,
-        help = "包含构建回执 JSON 文件的目录 [环境变量 NIXCACHE_RECEIPTS_DIR]"
-    )]
-    pub receipts_dir: Option<PathBuf>,
-
-    #[arg(long = "receipt", help = "待合并的构建回执 JSON 文件，可重复指定")]
-    pub receipts: Vec<PathBuf>,
-
-    #[arg(value_name = "PATHS", help = "待合并的回执文件或目录")]
-    pub positional_paths: Vec<PathBuf>,
-}
-
-impl PromoteArgs {
-    pub fn resolve_receipt_paths(&self) -> Vec<PathBuf> {
-        let receipts_dir = self
-            .receipts_dir
-            .as_deref()
-            .and_then(Env::non_empty_path)
-            .map(PathBuf::from)
-            .or_else(|| Env::get_path("NIXCACHE_RECEIPTS_DIR"));
-
-        let mut paths = self.receipts.clone();
-        if let Some(dir) = receipts_dir {
-            paths.push(dir);
-        }
-        paths.extend(self.positional_paths.clone());
-        paths
-    }
-}
 /// JSON 供自动化读取；Action 使用 human 显示路径、归档大小和回收结果。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub enum GcReportFormat {
@@ -351,6 +279,8 @@ mod tests {
             "init --path p",
             "init --build-json b",
             "capture --path p --build-json b",
+            "capture --path p",
+            "promote",
             "delete-package --repo team/cache",
             "delete-package --confirm",
             "delete-package --repo team/cache --confirm",
@@ -370,8 +300,7 @@ mod tests {
         }
         for args in [
             "init --repo owner/repo",
-            "capture --path a --path b",
-            "capture --build-json b",
+            "capture --build-session s --build-json b --output-receipt r",
             "delete-package --repo team/cache --dry-run",
             "delete-package --repo team/cache --confirm preview-value",
         ] {

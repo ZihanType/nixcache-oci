@@ -215,14 +215,25 @@ def check_faults(binary, env, packages, writes):
                                    check=True, timeout=3)
                 finally:
                     resume.set()
-                result = subprocess.run([binary, "build-drain", "--build-session", session], env=env,
-                                        capture_output=True, text=True, timeout=20)
+                if outcome == "deferred":
+                    # 确认后台已放弃重试，恢复回环服务，收尾必须补齐且仍记为本轮上传。
+                    wait_for(lambda: "deferred" in (session / "stream.jsonl").read_text(), "后台未记入待补漏")
+                    packages.failure = None
+                    report = root / "result.json"
+                    report.write_text(json.dumps(plan))
+                    receipt = root / "receipt.json"
+                    command = [binary, "capture", "--build-session", session, "--build-json", report,
+                               "--output-receipt", receipt]
+                else:
+                    command = [binary, "build-drain", "--build-session", session]
+                result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=20)
                 assert (result.returncode != 0) == (outcome == "rejected"), result.stderr
                 assert path not in result.stderr + result.stdout
                 record, = [json.loads(row) for row in (session / "stream.jsonl").read_text().splitlines()]
                 assert record["outcome"] == outcome, record["outcome"]
-                assert query(Path(path).name[:32] + ".narinfo") == (200 if outcome == "published" else 404)
+                assert query(Path(path).name[:32] + ".narinfo") == (404 if outcome == "rejected" else 200)
                 if outcome == "deferred":
                     assert json.loads((session / "drained.json").read_text())["deferred"] == 1
+                    assert json.loads(receipt.read_text())["outcomes"][Path(path).name[:32]]["kind"] == "uploaded"
                 if outcome == "rejected":
                     assert len([p for op, p in writes if op == "PUT" and "/blobs/uploads/" in p]) == 1

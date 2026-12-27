@@ -1,7 +1,7 @@
 //! 从明确登记的派生沿输入边追溯到构建工具、源码和中间产物。
 //! 其他分支和未被选中的兄弟输出即使已经实现也不授权。
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::Path,
 };
 
@@ -11,9 +11,9 @@ use serde_json::from_slice;
 use tokio::{fs::read, process::Command};
 
 use super::{BuildSession, ProxyError};
-use crate::env::Env;
+use crate::{env::Env, receipt::PartialBuild};
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Target {
     drv_path: String,
@@ -60,11 +60,50 @@ struct Derivation {
 
 #[derive(Default)]
 struct Selected {
+    dynamic: HashSet<String>,
     outputs: HashSet<String>,
     sources: HashSet<String>,
 }
 
-pub(super) struct Graph(HashMap<String, Selected>);
+pub(super) struct Graph {
+    graph: HashMap<String, Selected>,
+    existing: HashSet<String>,
+    targets: Vec<Target>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Report {
+    Complete(Vec<Target>),
+    Failed {
+        #[serde(rename = "failedBuild")]
+        derivations: BTreeSet<String>,
+    },
+}
+
+pub(super) struct Scope {
+    pub(super) roots: Vec<String>,
+    pub(super) paths: Vec<String>,
+    pub(super) partial: Option<PartialBuild>,
+}
+
+// 只用 requisites 判断已实现的范围，绝不据此授权所有兄弟输出。
+async fn realised(targets: &[Target]) -> Result<HashSet<String>, ProxyError> {
+    let result = Command::new("nix-store")
+        .args(["--query", "--requisites", "--include-outputs"])
+        .args(targets.iter().map(|target| &target.drv_path))
+        .output()
+        .await
+        .map_err(|_| BuildSession)?;
+    if !result.status.success() {
+        return Err(BuildSession);
+    }
+    Ok(str::from_utf8(&result.stdout)
+        .map_err(|_| BuildSession)?
+        .lines()
+        .map(str::to_owned)
+        .collect())
+}
 
 fn full_path(path: &str) -> Result<String, ProxyError> {
     let path = format!("/nix/store/{path}");
@@ -88,7 +127,7 @@ impl Graph {
         {
             return Err(BuildSession);
         }
-        let targets = plan.targets;
+        let mut targets = plan.targets;
         if targets.is_empty()
             || targets.iter().any(|t| {
                 !t.drv_path.ends_with(".drv")
@@ -109,22 +148,27 @@ impl Graph {
         }
         let Derivations { derivations } = from_slice(&result.stdout).map_err(|_| BuildSession)?;
         drop(result);
-        // 只查询登记图中已有的路径。旧输出允许本机复用，但不能靠重放通知变成本轮新构建。
-        let before = Command::new("nix-store")
-            .args(["--query", "--requisites", "--include-outputs"])
-            .args(targets.iter().map(|target| &target.drv_path))
-            .output()
-            .await
-            .map_err(|_| BuildSession)?;
-        if !before.status.success() {
-            return Err(BuildSession);
+        for target in &mut targets {
+            let drv = derivations
+                .get(target.drv_path.trim_start_matches("/nix/store/"))
+                .ok_or(BuildSession)?;
+            for (name, path) in &mut target.outputs {
+                if path.is_none() {
+                    *path = drv
+                        .outputs
+                        .get(name)
+                        .ok_or(BuildSession)?
+                        .path
+                        .as_deref()
+                        .map(full_path)
+                        .transpose()?;
+                }
+            }
         }
-        let existing: HashSet<_> = str::from_utf8(&before.stdout)
-            .map_err(|_| BuildSession)?
-            .lines()
-            .collect();
+        // 只查询登记图中已有的路径。旧输出允许本机复用，但不能靠重放通知变成本轮新构建。
+        let existing = realised(&targets).await?;
         let mut graph: HashMap<String, Selected> = HashMap::new();
-        let mut pending = targets;
+        let mut pending = targets.clone();
         while let Some(target) = pending.pop() {
             let drv = derivations
                 .get(target.drv_path.trim_start_matches("/nix/store/"))
@@ -156,22 +200,111 @@ impl Graph {
                     return Err(BuildSession);
                 }
                 // 内容寻址输出或动态输出没有可核对的固定路径，推迟至收尾。
-                if let Some(path) = path
-                    && !existing.contains(path.as_str())
-                {
-                    graph
-                        .entry(target.drv_path.clone())
-                        .or_default()
-                        .outputs
-                        .insert(path);
+                let selected = graph.entry(target.drv_path.clone()).or_default();
+                if let Some(path) = path {
+                    selected.outputs.insert(path);
+                } else {
+                    selected.dynamic.insert(name);
                 }
             }
         }
-        Ok(Self(graph))
+        Ok(Self {
+            graph,
+            existing,
+            targets,
+        })
+    }
+
+    pub(super) async fn scope(&self, report: &[u8]) -> Result<Scope, ProxyError> {
+        let known = realised(&self.targets).await?;
+        let mut paths = BTreeSet::new();
+        let mut dynamic = HashMap::new();
+        for (drv, selected) in &self.graph {
+            paths.extend(selected.sources.iter().cloned());
+            paths.extend(selected.outputs.intersection(&known).cloned());
+            for name in &selected.dynamic {
+                // 只由本机 Nix 解析内容寻址输出，绝不采用报告提供的自由路径。
+                let result = Command::new("nix")
+                    .args(["build", "--offline", "--dry-run", "--json", "--no-link"])
+                    .arg(format!("{drv}^{name}"))
+                    .output()
+                    .await
+                    .map_err(|_| BuildSession)?;
+                if !result.status.success() {
+                    return Err(BuildSession);
+                }
+                let items: Vec<Target> = from_slice(&result.stdout).map_err(|_| BuildSession)?;
+                let [resolved] = items.as_slice() else {
+                    return Err(BuildSession);
+                };
+                if resolved.drv_path != *drv {
+                    return Err(BuildSession);
+                }
+                if let Some(path) = resolved.outputs.get(name).ok_or(BuildSession)? {
+                    validate_store_path(path).map_err(|_| BuildSession)?;
+                    if known.contains(path) {
+                        dynamic.insert((drv, name), path.clone());
+                        paths.insert(path.clone());
+                    }
+                }
+            }
+        }
+        let mut expected = HashMap::new();
+        let mut targets = BTreeSet::new();
+        let mut outputs = BTreeSet::new();
+        let mut unresolved = false;
+        for target in &self.targets {
+            targets.insert(target.drv_path.clone());
+            for (name, path) in &target.outputs {
+                let Some(path) = path
+                    .as_ref()
+                    .or_else(|| dynamic.get(&(&target.drv_path, name)))
+                else {
+                    unresolved = true;
+                    continue;
+                };
+                outputs.insert(path.clone());
+                expected.insert((target.drv_path.clone(), name.clone()), Some(path.clone()));
+            }
+        }
+        let partial = match from_slice(report).map_err(|_| BuildSession)? {
+            Report::Failed { derivations } if derivations == targets => Some(PartialBuild {
+                derivations: derivations.into_iter().collect(),
+                outputs: outputs.iter().cloned().collect(),
+            }),
+            Report::Complete(results) => {
+                let mut actual = HashMap::new();
+                for target in results {
+                    if target.outputs.is_empty() {
+                        return Err(BuildSession);
+                    }
+                    for (name, path) in target.outputs {
+                        let key = (target.drv_path.clone(), name);
+                        if expected.get(&key) != Some(&path) {
+                            return Err(BuildSession);
+                        }
+                        actual.insert(key, path);
+                    }
+                }
+                if unresolved || actual != expected || !outputs.iter().all(|p| known.contains(p)) {
+                    return Err(BuildSession);
+                }
+                None
+            }
+            _ => return Err(BuildSession),
+        };
+        Ok(Scope {
+            roots: outputs.into_iter().filter(|p| known.contains(p)).collect(),
+            paths: paths.into_iter().collect(),
+            partial,
+        })
     }
 
     pub(super) fn sources_for(&self, drv: &str, output: &str) -> Option<&HashSet<String>> {
-        let selected = self.0.get(drv)?;
+        if self.existing.contains(output) {
+            return None;
+        }
+        let selected = self.graph.get(drv)?;
         selected
             .outputs
             .contains(output)

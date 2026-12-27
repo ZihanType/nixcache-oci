@@ -13,7 +13,7 @@ function check(settings) {
 }
 
 test('在安装工具之前拒绝旧的注册表输入与环境变量', () => {
-  for (const action of ['init', 'capture', 'gc', 'promote', 'proxy', 'report', 'verify']) {
+  for (const action of ['init', 'capture', 'gc', 'finish', 'proxy', 'report', 'verify']) {
     const yaml = readFileSync(`actions/${action}/action.yml`, 'utf8');
     const first = yaml.split('  steps:\n')[1].split('\n    - ')[0];
     assert.match(first, /check-ghcr\.sh/, action);
@@ -88,7 +88,7 @@ test('GC Action 权限探测与试运行互斥', () => {
 });
 
 test('发布前拒绝已移除的目标标签，避免意外覆盖全局索引', () => {
-  const yaml = readFileSync('actions/promote/action.yml', 'utf8');
+  const yaml = readFileSync('actions/finish/action.yml', 'utf8');
   assert.match(yaml, /REMOVED_TARGET_TAG: .*inputs.target-tag/);
   assert.equal(check({ REMOVED_TARGET_TAG: '__unset__' }).status, 0);
   assert.equal(check({ REMOVED_TARGET_TAG: 'staging' }).status, 1);

@@ -1,0 +1,109 @@
+name: NixCache Finish
+description: 按原尝试核对平台回执，关闭发布授权并为整轮统一续期
+inputs:
+  round:
+    description: 参与本轮构建的最新实际执行编号，包含未生成回执的失败平台
+    required: true
+  close-only:
+    description: 调度取消或回执来源无法确认时仅关闭轮次
+    default: 'false'
+  metadata-url:
+    description: 受信元数据服务
+    required: true
+  artifact-key:
+    description: 附件认证加密密钥
+    required: true
+  registry:
+    description: 已移除，请删除该参数
+    default: __unset__
+  registry-kind:
+    description: 已移除，请删除该参数
+    default: __unset__
+  target-tag:
+    description: 已移除，不再写入生产标签
+    default: __unset__
+  public-key:
+    description: 独立配置的可信 Nix 公钥
+    required: true
+  systems:
+    description: 逗号分隔的预期平台，启用构建输入、生产基线和本轮探针检查
+    required: true
+  receipt-attempts:
+    description: 各参与平台生成回执的构建尝试编号，传入 JSON 对象
+    required: true
+  repo:
+    description: 'Target repository name (owner/repo)'
+    required: false
+    default: ${{ github.repository }}
+  github-token:
+    description: 'GitHub token with package read permissions'
+    required: false
+    default: ${{ github.token }}
+outputs:
+  systems:
+    description: 可交付验收的平台
+    value: ${{ steps.finish.outputs.systems }}
+  attempts:
+    description: 有效回执的原始尝试
+    value: ${{ steps.finish.outputs.attempts }}
+  failed:
+    description: 收尾冲突或平台回执缺失
+    value: ${{ steps.finish.outputs.failed }}
+  retry:
+    description: 没有平台重新构建，必须沿用原快照
+    value: ${{ steps.finish.outputs.retry }}
+runs:
+  using: composite
+  steps:
+    - name: 检查 GHCR 配置
+      shell: bash
+      env:
+        CACHE_REPO: ${{ inputs.repo }}
+        REMOVED_TARGET_TAG: ${{ inputs.target-tag }}
+        REMOVED_REGISTRY: ${{ inputs.registry }}
+        REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
+      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
+    - shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../install/install.sh"
+    - id: finish
+      name: 关闭本轮授权并统一续期
+      shell: bash
+      env:
+        ROUND: ${{ inputs.round }}
+        CLOSE_ONLY: ${{ inputs.close-only }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
+        NIXCACHE_METADATA_URL: ${{ inputs.metadata-url }}
+        NIXCACHE_EXPECT_SYSTEMS: ${{ inputs.systems }}
+        NIXCACHE_RECEIPT_ATTEMPTS: ${{ inputs.receipt-attempts }}
+        NIXCACHE_REPO: ${{ inputs.repo }}
+        NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
+      run: bash "$GITHUB_ACTION_PATH/finish.sh"
+    - name: 保存加密的发布冲突或失败诊断
+      if: always() && steps.finish.outputs.retry != 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-finish-diagnostic-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/finish-diagnostic.enc
+        retention-days: 7
+        if-no-files-found: ignore
+    - name: 汇总本轮统计
+      id: observe
+      if: env.NIXCACHE_OBSERVE == 'true' && steps.finish.outputs.retry != 'true' && steps.finish.outputs.systems != ''
+      shell: bash
+      continue-on-error: true
+      env:
+        NIXCACHE_EXPECT_SYSTEMS: ${{ steps.finish.outputs.systems }}
+        NIXCACHE_REPO: ${{ inputs.repo }}
+        NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
+      run: bash "$GITHUB_ACTION_PATH/observe.sh"
+    - name: 保存加密观测记录
+      if: steps.observe.outcome == 'success'
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-observation-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/observation.enc
+        retention-days: 30
+        if-no-files-found: warn

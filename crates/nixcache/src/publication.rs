@@ -1,4 +1,4 @@
-//! ADR-0020。持久化计划先于唯一一次标签写入。恢复与验收只读原清单。
+//! 验收材料只读校验。产物发布与整轮续期独立执行。
 pub(crate) mod archives;
 
 use std::{
@@ -13,7 +13,7 @@ use std::{
 use clap::ValueEnum;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{PathOutcome, timestamp, validate_store_path};
-use nixcache_ghcr::{ContentDigest, OciClient, OciImageManifest, OciTransport};
+use nixcache_ghcr::{ContentDigest, OciClient, OciTransport};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, from_str, json, to_vec};
 use time::{Duration, UtcDateTime};
@@ -23,7 +23,6 @@ use crate::{
     BuilderError,
     env::Env,
     init::check_private_package,
-    options::DEFAULT_BASELINE_TAG as TAG,
     progress::Progress,
     receipt::{Submission, check_entry, content, trust},
     retention::invalid,
@@ -32,15 +31,8 @@ use crate::{
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, ValueEnum)]
 pub enum Operation {
-    Commit,
     Recover,
     Inspect,
-}
-
-impl Operation {
-    pub fn writes(self) -> bool {
-        self == Self::Commit
-    }
 }
 
 /// 发布前确定验收范围。封存原因以便只读恢复和重跑使用相同的判定。
@@ -58,6 +50,7 @@ enum Verification {
 }
 
 impl Verification {
+    #[cfg(test)]
     fn choose(reason: &str, first: bool) -> Result<Self, BuilderError> {
         let selected = Self::from_str(reason, false).map_err(|_| invalid("无效的验收原因"))?;
         Ok(if first && selected != Self::Manual {
@@ -107,26 +100,6 @@ fn save(path: &Path, body: &[u8]) -> Result<(), BuilderError> {
 }
 
 impl Plan {
-    pub(crate) fn save(
-        file: &Path,
-        base: String,
-        manifest: String,
-        bodies: Vec<String>,
-        first: bool,
-    ) -> Result<(), BuilderError> {
-        let reason = Env::get("NIXCACHE_VERIFICATION");
-        let plan = Self {
-            verification: Verification::choose(reason.as_deref().unwrap_or("manual"), first)?,
-            base,
-            digest: digest(&manifest),
-            manifest,
-            input: Env::get("NIXCACHE_INPUT_ID").ok_or_else(|| invalid("missing input ID"))?,
-            run: Env::parse("GITHUB_RUN_ID").ok_or_else(|| invalid("missing run ID"))?,
-            receipts: bodies.into_iter().map(|s| (digest(&s), s)).collect(),
-        };
-        save(file, &to_vec(&plan)?)
-    }
-
     fn submissions(&self, repo: &str, key: &str) -> Result<Vec<Submission>, BuilderError> {
         if self.run == 0
             || Env::parse::<u64, _>("GITHUB_RUN_ID") != Some(self.run)
@@ -296,27 +269,6 @@ pub async fn run<T: OciTransport + Clone + Send + Sync>(
     }
     let plan: Plan = from_slice(&bytes)?;
     plan.submissions(oci.repo(), &key)?;
-    if op.writes() {
-        let index = oci.indexes();
-        let manifest: OciImageManifest = from_str(&plan.manifest)?;
-        let root = index.decode_root_manifest(&manifest, TAG).await?;
-        if root.public_key != key || oci.retention().read_ledger(&manifest).await?.is_none() {
-            return Err(invalid("invalid planned snapshot"));
-        }
-        let Some((_, base)) = index.get_image_manifest(TAG).await? else {
-            return Err(invalid("missing baseline"));
-        };
-        if base != plan.base {
-            return Err(invalid("生产基线已改变，禁止覆盖"));
-        }
-        Progress::stdout()
-            .with_transport(oci.transport().clone())
-            .wait(
-                "提交全局索引和账本",
-                index.commit_prepared(TAG, &plan.manifest),
-            )
-            .await?;
-    }
     let Some((raw, actual)) = oci.manifests().get_with_digest(&plan.digest).await? else {
         return Err(invalid("无法确认原清单已提交，禁止重新发布"));
     };

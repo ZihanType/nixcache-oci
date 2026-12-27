@@ -1,0 +1,285 @@
+//! 收尾只接受原登记图的构建结果。报告、磁盘明细和钩子都不能单独授予签名权限。
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{OpenOptions, read, read_to_string, write},
+    io::Write,
+    mem,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use futures_util::{StreamExt, stream};
+use nixcache_core::{
+    BuildReceipt, IndexEntry, OriginMetadata, PathOutcome, StoreHash, SystemArch,
+    metadata::{PublicationState, verified_content},
+    timestamp::seconds_z,
+    validate_store_path,
+};
+use serde_json::to_vec;
+use tempfile::tempdir;
+use time::UtcDateTime;
+use tokio::{io::AsyncReadExt, net::UnixStream, process::Command, time::timeout};
+
+use super::{BuildSession, CAPTURE, Graph, LiveIndex, ProxyError, Publisher};
+use crate::{
+    env::Env,
+    nix::{CaptureMode, ClosureEngine, NixCli, ParallelExportConfig, filter::NixPathInfoItem},
+    publish::PreparedPublication,
+    receipt::{Capture, Submission, attempt, content, verify_private},
+};
+
+fn save(path: &Path, bytes: &[u8]) -> Result<(), ProxyError> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut f| f.write_all(bytes))
+        .map_err(|_| BuildSession)
+}
+
+// 状态 1 表示已生成完整回执，2 表示失败图没有已实现的产物，其余情况一律失败。
+pub async fn capture(dir: &Path, report: &Path, output: &Path) -> Result<(), ProxyError> {
+    if output.exists() {
+        return Err(BuildSession);
+    }
+    let hook = PathBuf::from(read_to_string(dir.join("hook")).map_err(|_| BuildSession)?);
+    save(
+        &dir.join("report.json"),
+        &read(report).map_err(|_| BuildSession)?,
+    )?;
+    let mut socket = UnixStream::connect(hook.with_file_name(CAPTURE))
+        .await
+        .map_err(|_| BuildSession)?;
+    // 包含排空和全部漏传归档，沿用整轮汇总作业的 90 分钟上限。
+    match timeout(Duration::from_mins(90), socket.read_u8()).await {
+        Ok(Ok(1)) => save(
+            output,
+            &read(dir.join("receipt.json")).map_err(|_| BuildSession)?,
+        ),
+        Ok(Ok(2)) => {
+            save(&dir.join("empty"), b"empty\n")?;
+            println!("本平台没有可发布的构建产物");
+            Ok(())
+        }
+        _ => Err(BuildSession),
+    }
+}
+
+async fn probe(system: SystemArch, run: u64, attempt: u64) -> Result<String, ProxyError> {
+    // 探针内容仅由本轮可信身份生成，不接受来自工作区的任意文件、路径或符号链接。
+    let dir = tempdir().map_err(|_| BuildSession)?;
+    let file = dir.path().join("nixcache-probe");
+    save(&file, format!("{system} {run}.{attempt}\n").as_bytes())?;
+    let result = Command::new("nix-store")
+        .arg("--add")
+        .arg(file)
+        .output()
+        .await
+        .map_err(|_| BuildSession)?;
+    if !result.status.success() {
+        return Err(BuildSession);
+    }
+    let path = str::from_utf8(&result.stdout)
+        .map_err(|_| BuildSession)?
+        .trim();
+    validate_store_path(path).map_err(|_| BuildSession)?;
+    Ok(path.to_owned())
+}
+
+// 每个已选输出只读一次。已知本机存在的源码和产物之外，只能沿其 Nix 引用边继续。
+async fn closure(mut pending: Vec<String>) -> Result<Vec<NixPathInfoItem>, ProxyError> {
+    let mut paths = HashMap::new();
+    while !pending.is_empty() {
+        pending.sort_unstable();
+        pending.dedup();
+        let items = NixCli
+            .get_path_infos_typed(&pending)
+            .await
+            .map_err(|_| BuildSession)?;
+        if items.iter().map(|item| &item.path).ne(&pending) {
+            return Err(BuildSession);
+        }
+        pending.clear();
+        for item in items {
+            content(&item).map_err(|_| BuildSession)?;
+            pending.extend(item.references.iter().cloned());
+            paths.insert(item.path.clone(), item);
+        }
+        pending.retain(|path| !paths.contains_key(path));
+    }
+    let mut items = paths.into_values().collect::<Vec<_>>();
+    items.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    Ok(items)
+}
+
+type Uploaded = HashMap<String, Box<IndexEntry>>;
+
+async fn reconcile(
+    item: &NixPathInfoItem,
+    publisher: &Publisher,
+) -> Result<(PublicationState, Option<Box<IndexEntry>>), ProxyError> {
+    let (expected, prepared) = publisher
+        .prepare_item(item.clone())
+        .await
+        .map_err(|_| BuildSession)?;
+    let uploaded = match &prepared {
+        PreparedPublication::Private(entry, _) => Some(entry.clone()),
+        _ => None,
+    };
+    let state = publisher
+        .submit(expected, prepared)
+        .await
+        .map_err(|_| BuildSession)?;
+    Ok((state, uploaded))
+}
+
+async fn publish(
+    capture: &mut Capture,
+    publisher: &Publisher,
+    mut uploaded: Uploaded,
+    index: &LiveIndex,
+    dir: &Path,
+) -> Result<HashMap<StoreHash, PathOutcome>, ProxyError> {
+    let mut states = HashMap::new();
+    let mut failed = false;
+    let mut baseline = HashMap::new();
+    // 先补齐所有可授权路径，再复查等待同一闭包中其他路径的项。单项失败不打断其余产物。
+    let mut pending = capture.paths.clone();
+    for _ in 0..2 {
+        let mut results = stream::iter(mem::take(&mut pending))
+            .map(|item| async move {
+                let result = reconcile(&item, publisher).await;
+                (item, result)
+            })
+            .buffer_unordered(ParallelExportConfig::default_concurrency());
+        while let Some((item, result)) = results.next().await {
+            let Ok((state, entry)) = result else {
+                failed = true;
+                continue;
+            };
+            if let Some(entry) = entry {
+                uploaded.insert(item.path.clone(), entry);
+            }
+            if state.pending {
+                pending.push(item);
+            } else {
+                states.insert(item.path.clone(), state);
+            }
+        }
+    }
+    if failed || !pending.is_empty() {
+        return Err(BuildSession);
+    }
+    let mut outcomes = HashMap::new();
+    for item in &mut capture.paths {
+        let hash = item.store_hash().ok_or(BuildSession)?;
+        let state = states.remove(&item.path).ok_or(BuildSession)?;
+        let outcome = if let Some(official) = state.official {
+            item.signatures = vec![official.signature];
+            PathOutcome::Official
+        } else {
+            let stored = state.published.ok_or(BuildSession)?;
+            let expected = content(item).map_err(|_| BuildSession)?;
+            let covered = index
+                .baseline
+                .get(&hash)
+                .and_then(|entry| verified_content(entry, &index.key))
+                .is_some_and(|(_, fingerprint)| fingerprint == expected);
+            baseline.insert(
+                hash.clone(),
+                (
+                    stored.entry.nar_digest.clone(),
+                    stored.entry.narinfo_meta.file_size,
+                    verify_private(item, &index.key).is_ok(),
+                    covered,
+                ),
+            );
+            capture.private.insert(hash.clone(), stored);
+            match uploaded.remove(&item.path) {
+                Some(entry) => PathOutcome::Uploaded(entry),
+                None => PathOutcome::Reused,
+            }
+        };
+        if outcomes.insert(hash, outcome).is_some() {
+            return Err(BuildSession);
+        }
+    }
+    if !uploaded.is_empty() {
+        return Err(BuildSession);
+    }
+    if let Ok(bytes) = to_vec(&baseline) {
+        let _ = write(dir.join("reused.json"), bytes);
+    }
+    Ok(outcomes)
+}
+
+pub(super) async fn finish(
+    dir: &Path,
+    graph: &Graph,
+    index: &LiveIndex,
+    publisher: &Publisher,
+    uploaded: Uploaded,
+) -> Result<u8, ProxyError> {
+    let scope = graph
+        .scope(&read(dir.join("report.json")).map_err(|_| BuildSession)?)
+        .await?;
+    if scope.paths.is_empty() && scope.partial.is_some() {
+        return Ok(2);
+    }
+    let run = Env::parse("GITHUB_RUN_ID").ok_or(BuildSession)?;
+    let attempt = attempt().map_err(|_| BuildSession)?.ok_or(BuildSession)?;
+    let system = SystemArch::from(Env::get("NIXCACHE_SYSTEM").ok_or(BuildSession)?.as_str());
+    let probe = probe(system, run, attempt).await?;
+    let mut inputs = scope.paths;
+    if inputs.contains(&probe) {
+        return Err(BuildSession);
+    }
+    inputs.push(probe.clone());
+    let paths = closure(inputs).await?;
+    let items: HashMap<_, _> = paths.iter().map(|p| (&p.path, p)).collect();
+    let mut runtime = HashSet::new();
+    let mut pending = scope.roots.iter().collect::<Vec<_>>();
+    while let Some(path) = pending.pop() {
+        if runtime.insert(path.clone()) {
+            pending.extend(&items.get(path).ok_or(BuildSession)?.references);
+        }
+    }
+    let mut runtime = runtime.into_iter().collect::<Vec<_>>();
+    runtime.sort_unstable();
+    let active = ClosureEngine::extract_gc_roots(paths.iter().map(|p| &p.path));
+    let mut capture = Capture {
+        build_json_mode: Some(CaptureMode::BuildClosure),
+        partial: scope.partial,
+        input: Env::get("NIXCACHE_INPUT_ID"),
+        attempt: Some(attempt),
+        roots: scope.roots,
+        paths,
+        runtime,
+        probe: Some(probe),
+        ..Default::default()
+    };
+    capture.validate_probe().map_err(|_| BuildSession)?;
+    let outcomes = publish(&mut capture, publisher, uploaded, index, dir).await?;
+    let receipt = BuildReceipt::new(
+        system,
+        Env::get("NIXCACHE_REPO").ok_or(BuildSession)?,
+        seconds_z(UtcDateTime::now()),
+        Some(index.key.clone()),
+        outcomes,
+        active,
+        Some(OriginMetadata {
+            run_id: Some(run),
+            job_id: Env::get("GITHUB_JOB"),
+        }),
+    )
+    .map_err(|_| BuildSession)?;
+    let submission = Submission { receipt, capture };
+    submission.validate(&index.key).map_err(|_| BuildSession)?;
+    save(
+        &dir.join("receipt.json"),
+        &to_vec(&submission).map_err(|_| BuildSession)?,
+    )?;
+    Ok(1)
+}

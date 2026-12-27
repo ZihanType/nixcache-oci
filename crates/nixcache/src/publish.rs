@@ -1,4 +1,4 @@
-//! 受信 CI 的单产物发布入口。只接受作业已核实的显式路径，不接收代理请求。
+//! 由构建代理核实归属后才可签名和发布。单路径协议测试只连接回环夹具。
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
@@ -9,12 +9,15 @@ use nixcache_core::{
     metadata::{OfficialEvidence, PublicationState, verified_content},
     validate_store_path,
 };
-use nixcache_ghcr::{
-    OciClient, OciError, RegistryCredentials, ReqwestTransport, create_tokio_reqwest_client,
-};
+use nixcache_ghcr::{OciClient, OciError, ReqwestTransport};
 use serde::Serialize;
 use serde_json::to_writer;
 use thiserror::Error;
+
+#[cfg(feature = "test-ghcr")]
+use crate::{nix::NixCli, options::OciTargetArgs};
+#[cfg(feature = "test-ghcr")]
+use nixcache_ghcr::{RegistryCredentials, create_tokio_reqwest_client};
 
 use self::PublishError::{Archive, Configuration, Integrity, PrivatePackage};
 use crate::{
@@ -22,8 +25,8 @@ use crate::{
     env::Env,
     init::check_private_package,
     metadata::{MetadataClient, MetadataError},
-    nix::{NixCli, ParallelExporter, exporter::transient, filter::NixPathInfoItem, official},
-    options::{OciTargetArgs, SigningKeyArgs},
+    nix::{ParallelExporter, exporter::transient, filter::NixPathInfoItem, official},
+    options::SigningKeyArgs,
     publication::archives::verify_uploaded,
     receipt::{content, trust, verify_private},
 };
@@ -70,9 +73,11 @@ pub struct Publisher {
     oci: OciClient<ReqwestTransport>,
     key: String,
     signing_key: String,
+    system: SystemArch,
 }
 
 impl Publisher {
+    #[cfg(feature = "test-ghcr")]
     pub async fn from_actions(
         input: &Path,
         signing: &SigningKeyArgs,
@@ -104,6 +109,13 @@ impl Publisher {
         if Env::get_bool("GITHUB_ACTIONS") != Some(true) || oci.repo() != metadata.identity().repo {
             return Err(Configuration);
         }
+        // 回执归属已登记的目标平台。交叉构建时不能以宿主平台覆盖它。
+        let system = Env::get("NIXCACHE_SYSTEM")
+            .as_deref()
+            .map(SystemArch::parse_strict)
+            .transpose()
+            .map_err(|_| Configuration)?
+            .unwrap_or_else(SystemArch::detect_current);
         let signing_key = signing.resolve_signing_key_str().ok_or(Configuration)?;
         let key = trust(Some(&signing_key)).await.map_err(|_| Configuration)?;
         if Env::get("NIXCACHE_PUBLIC_KEY").as_ref() != Some(&key) {
@@ -117,6 +129,7 @@ impl Publisher {
             oci,
             key,
             signing_key,
+            system,
         })
     }
 
@@ -131,7 +144,8 @@ impl Publisher {
         NarDigest::parse(&archive.manifest_digest).map_err(|_| Integrity)
     }
 
-    pub(crate) async fn prepare_upload(
+    #[cfg(feature = "test-ghcr")]
+    async fn prepare_upload(
         &self,
         path: &str,
     ) -> Result<(String, PreparedPublication), PublishError> {
@@ -182,14 +196,10 @@ impl Publisher {
             ),
             job_id: Env::get("GITHUB_JOB"),
         };
-        let exported = ParallelExporter::export_single_item_stream(
-            item,
-            &self.oci,
-            SystemArch::detect_current(),
-            Some(origin),
-        )
-        .await
-        .map_err(archive_error)?;
+        let exported =
+            ParallelExporter::export_single_item_stream(item, &self.oci, self.system, Some(origin))
+                .await
+                .map_err(archive_error)?;
         let entry = exported.index_entry;
         if verified_content(&entry, &self.key).ok_or(Integrity)?.1 != expected {
             return Err(Integrity);
@@ -204,6 +214,7 @@ impl Publisher {
         ))
     }
 
+    #[cfg(feature = "test-ghcr")]
     pub async fn publish(&self, path: &str) -> Result<PublicationState, PublishError> {
         let (expected, prepared) = self.prepare_upload(path).await?;
         self.submit(expected, prepared).await
@@ -254,6 +265,7 @@ fn save_private(path: &Path, data: &impl Serialize) -> Result<(), PublishError> 
     to_writer(file, data).map_err(|_| Configuration)
 }
 
+#[cfg(feature = "test-ghcr")]
 pub fn save_evidence(path: &Path, evidence: &OfficialEvidence) -> Result<(), PublishError> {
     save_private(path, evidence)
 }

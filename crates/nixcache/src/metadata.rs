@@ -1,5 +1,6 @@
 //! 短期元数据权限和 GHCR 包权限相互独立。错误不得包含令牌、URL、输入或服务响应。
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
     sync::Arc,
@@ -14,6 +15,7 @@ use nixcache_core::{
         BatchItem, BuildIdentity, ChangesPage, ChangesRequest, ConflictDiagnostic, IndexPage,
         IndexRequest, LookupRequest, MaintenanceIdentity, OfficialEvidence, OfficialRequest,
         PrepareRequest, ProductionIndex, PublicationState, PublishRequest, Published, Reader,
+        RenewRequest,
     },
 };
 use nixcache_ghcr::canonical_repository;
@@ -290,6 +292,21 @@ impl MetadataClient {
     pub async fn close_round(&self) -> Result<(), MetadataError> {
         self.call("/v1/publish-close", "close", &self.identity)
             .await
+    }
+
+    pub(crate) async fn renew(
+        &self,
+        carried: BTreeMap<u64, BTreeSet<StoreHash>>,
+    ) -> Result<i64, MetadataError> {
+        self.call(
+            "/v1/renew",
+            "renew",
+            &RenewRequest {
+                identity: self.identity.clone(),
+                carried,
+            },
+        )
+        .await
     }
 
     pub async fn conflicts(&self) -> Result<Vec<ConflictDiagnostic>, MetadataError> {
