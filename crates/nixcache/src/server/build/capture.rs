@@ -19,7 +19,9 @@ use tempfile::tempdir;
 use time::UtcDateTime;
 use tokio::{io::AsyncReadExt, net::UnixStream, process::Command, time::timeout};
 
-use super::{BuildSession, CAPTURE, Graph, LiveIndex, ProxyError, Publisher, stream::Summary};
+use super::{
+    BuildSession, CAPTURE, Graph, LiveIndex, ProxyError, Publisher, checked, stream::Summary,
+};
 use crate::{
     env::Env,
     nix::{CaptureMode, ClosureEngine, NixCli, ParallelExportConfig, filter::NixPathInfoItem},
@@ -69,15 +71,7 @@ async fn probe(system: SystemArch, run: u64, attempt: u64) -> Result<String, Pro
     let dir = tempdir().map_err(|_| BuildSession)?;
     let file = dir.path().join("nixcache-probe");
     save(&file, format!("{system} {run}.{attempt}\n").as_bytes())?;
-    let result = Command::new("nix-store")
-        .arg("--add")
-        .arg(file)
-        .output()
-        .await
-        .map_err(|_| BuildSession)?;
-    if !result.status.success() {
-        return Err(BuildSession);
-    }
+    let result = checked(Command::new("nix-store").arg("--add").arg(file)).await?;
     let path = str::from_utf8(&result.stdout)
         .map_err(|_| BuildSession)?
         .trim();
@@ -91,10 +85,23 @@ async fn closure(mut pending: Vec<String>) -> Result<Vec<NixPathInfoItem>, Proxy
     while !pending.is_empty() {
         pending.sort_unstable();
         pending.dedup();
-        let items = NixCli
-            .get_path_infos_typed(&pending)
-            .await
-            .map_err(|_| BuildSession)?;
+        let items = match NixCli.get_path_infos_typed(&pending).await {
+            Ok(items) => items,
+            Err(_) if pending.len() > 1 => {
+                // 批量 path-info 也会尝试拓扑排序。逐项只取这条路径和它的直接引用。
+                let mut items = Vec::new();
+                for path in pending.chunks(1) {
+                    items.extend(
+                        NixCli
+                            .get_path_infos_typed(path)
+                            .await
+                            .map_err(|_| BuildSession)?,
+                    );
+                }
+                items
+            }
+            Err(_) => return Err(BuildSession),
+        };
         if items.iter().map(|item| &item.path).ne(&pending) {
             return Err(BuildSession);
         }

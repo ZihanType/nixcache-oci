@@ -10,8 +10,8 @@ use serde::Deserialize;
 use serde_json::from_slice;
 use tokio::{fs::read, process::Command};
 
-use super::{BuildSession, ProxyError};
-use crate::{env::Env, receipt::PartialBuild};
+use super::{BuildSession, ProxyError, checked};
+use crate::{env::Env, nix::STORE_PATH_BATCH_SIZE, receipt::PartialBuild};
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,22 +88,43 @@ pub(super) struct Scope {
     pub(super) partial: Option<PartialBuild>,
 }
 
-// 只用 requisites 判断已实现的范围，绝不据此授权所有兄弟输出。
-async fn realised(targets: &[Target]) -> Result<HashSet<String>, ProxyError> {
-    let result = Command::new("nix-store")
-        .args(["--query", "--requisites", "--include-outputs"])
-        .args(targets.iter().map(|target| &target.drv_path))
-        .output()
-        .await
-        .map_err(|_| BuildSession)?;
-    if !result.status.success() {
-        return Err(BuildSession);
+// 常规图用一次查询。Nix 不能拓扑排序引用环时，只检查登记范围内每个固定路径的存在性。
+async fn realised(
+    targets: &[Target],
+    authorized: &HashSet<String>,
+) -> Result<HashSet<String>, ProxyError> {
+    if let Ok(result) = checked(
+        Command::new("nix-store")
+            .args(["--query", "--requisites", "--include-outputs"])
+            .args(targets.iter().map(|target| &target.drv_path)),
+    )
+    .await
+    {
+        return Ok(str::from_utf8(&result.stdout)
+            .map_err(|_| BuildSession)?
+            .lines()
+            .map(str::to_owned)
+            .collect());
     }
-    Ok(str::from_utf8(&result.stdout)
-        .map_err(|_| BuildSession)?
-        .lines()
-        .map(str::to_owned)
-        .collect())
+    let mut known = authorized.clone();
+    let paths = authorized.iter().collect::<Vec<_>>();
+    for batch in paths.chunks(STORE_PATH_BATCH_SIZE) {
+        let result = checked(
+            Command::new("nix-store")
+                .args(["--check-validity", "--print-invalid"])
+                .args(batch),
+        )
+        .await?;
+        for path in str::from_utf8(&result.stdout)
+            .map_err(|_| BuildSession)?
+            .lines()
+        {
+            if !known.remove(path) {
+                return Err(BuildSession);
+            }
+        }
+    }
+    Ok(known)
 }
 
 fn full_path(path: &str) -> Result<String, ProxyError> {
@@ -138,15 +159,12 @@ impl Graph {
         {
             return Err(BuildSession);
         }
-        let result = Command::new("nix")
-            .args(["derivation", "show", "--offline", "--recursive"])
-            .args(targets.iter().map(|target| &target.drv_path))
-            .output()
-            .await
-            .map_err(|_| BuildSession)?;
-        if !result.status.success() {
-            return Err(BuildSession);
-        }
+        let result = checked(
+            Command::new("nix")
+                .args(["derivation", "show", "--offline", "--recursive"])
+                .args(targets.iter().map(|target| &target.drv_path)),
+        )
+        .await?;
         let Derivations { derivations } = from_slice(&result.stdout).map_err(|_| BuildSession)?;
         drop(result);
         for target in &mut targets {
@@ -167,7 +185,6 @@ impl Graph {
             }
         }
         // 只查询登记图中已有的路径。旧输出允许本机复用，但不能靠重放通知变成本轮新构建。
-        let existing = realised(&targets).await?;
         let mut graph: HashMap<String, Selected> = HashMap::new();
         let mut pending = targets.clone();
         while let Some(target) = pending.pop() {
@@ -213,6 +230,7 @@ impl Graph {
             .values()
             .flat_map(|selection| selection.outputs.iter().chain(&selection.sources).cloned())
             .collect();
+        let existing = realised(&targets, &authorized).await?;
         Ok(Self {
             authorized,
             graph,
@@ -222,7 +240,7 @@ impl Graph {
     }
 
     pub(super) async fn scope(&self, report: &[u8]) -> Result<Scope, ProxyError> {
-        let known = realised(&self.targets).await?;
+        let known = realised(&self.targets, &self.authorized).await?;
         let mut paths = BTreeSet::new();
         let mut dynamic = HashMap::new();
         for (drv, selected) in &self.graph {
@@ -230,15 +248,12 @@ impl Graph {
             paths.extend(selected.outputs.intersection(&known).cloned());
             for name in &selected.dynamic {
                 // 只由本机 Nix 解析内容寻址输出，绝不采用报告提供的自由路径。
-                let result = Command::new("nix")
-                    .args(["build", "--offline", "--dry-run", "--json", "--no-link"])
-                    .arg(format!("{drv}^{name}"))
-                    .output()
-                    .await
-                    .map_err(|_| BuildSession)?;
-                if !result.status.success() {
-                    return Err(BuildSession);
-                }
+                let result = checked(
+                    Command::new("nix")
+                        .args(["build", "--offline", "--dry-run", "--json", "--no-link"])
+                        .arg(format!("{drv}^{name}")),
+                )
+                .await?;
                 let items: Vec<Target> = from_slice(&result.stdout).map_err(|_| BuildSession)?;
                 let [resolved] = items.as_slice() else {
                     return Err(BuildSession);

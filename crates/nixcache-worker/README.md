@@ -119,7 +119,7 @@ and env NIXCACHE_BIN="$target/debug/nixcache" node test/test-retention.mjs
 and env NIXCACHE_BIN="$target/debug/nixcache" node test/recovery.mjs
 ```
 
-闭包验证使用独立 Store 测试跨机接手和取消后的读取。Nix 的整组 `copy` 会拒绝引用环，因此环形样例单独登记在临时 Store，逐路径从只读代理验签、下载和恢复。官方样例使用实际签名的路径元数据，查询地址在测试构建中固定为回环服务。
+闭包验证使用独立 Store 测试跨机接手和取消后的读取。Nix 的整组 `copy` 会拒绝引用环，因此环形样例单独登记在临时 Store，逐路径从只读代理验签、下载和恢复。完整验收、只读重试及灾后验收都逐路径恢复环和依赖环的路径，逐一比对签名、NAR 大小和恢复后的内容散列。官方样例使用实际签名的路径元数据，查询地址在测试构建中固定为回环服务。
 
 ### 构建期间的并发和合批依据
 

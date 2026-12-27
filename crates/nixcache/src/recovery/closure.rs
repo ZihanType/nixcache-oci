@@ -9,7 +9,7 @@ use nixcache_core::{StoreHash, backup::Saved, validate_store_path};
 use nixcache_ghcr::{OciClient, ReqwestTransport};
 
 use super::Result;
-use crate::backup::Backup;
+use crate::{backup::Backup, verification::individual_paths};
 
 fn description(item: &Saved) -> (&str, &[String]) {
     match item {
@@ -104,31 +104,5 @@ pub(super) async fn reconcile(
     roots.retain(|hash| !broken.contains(hash));
     let live = reachable(roots, &refs);
     backup.paths.retain(|hash, _| live.contains(hash));
-    // nix copy 必须拓扑排序。剥去无依赖的叶子，剩下环和依赖环的路径须逐份验签。
-    // 这里只处理存活闭包，所有引用目标均存活。
-    let mut degrees = BTreeMap::new();
-    let mut leaves = Vec::new();
-    for hash in &live {
-        let degree = refs.get(hash).map_or(0, Vec::len);
-        if degree == 0 {
-            leaves.push(hash);
-        }
-        degrees.insert(hash, degree);
-    }
-    while let Some(hash) = leaves.pop() {
-        if let Some(parents) = reverse.get(hash) {
-            for parent in parents {
-                if let Some(degree) = degrees.get_mut(parent) {
-                    *degree -= 1;
-                    if *degree == 0 {
-                        leaves.push(parent);
-                    }
-                }
-            }
-        }
-    }
-    Ok(degrees
-        .into_iter()
-        .filter_map(|(hash, degree)| (degree > 0).then_some(hash.clone()))
-        .collect())
+    Ok(individual_paths(&live, &refs, &reverse))
 }

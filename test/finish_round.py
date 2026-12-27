@@ -381,3 +381,38 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs):
         assert restore(light, 1) == first
         advance(10, first["frozenAt"] + 86400)
         restore(light, 1, False)
+
+        # 在独立 Store 登记两个互相引用的根，普通完整验收和后续只读重试都须逐项恢复。
+        advance(11)
+        env.update(NIXCACHE_INPUT_ID="private-input-08",
+                   NIXCACHE_INPUT_ID_FILE=str(identity))
+        identity.write_text(env["NIXCACHE_INPUT_ID"])
+        sample = '''map (name: builtins.derivation {
+          inherit name;
+          system = "@system@";
+          builder = "/bin/sh";
+          args = [ "-c" "echo $name @nonce@ > $out" ];
+        }) [ "cycle-a" "cycle-b" ]'''.replace("@system@", original).replace("@nonce@", root.name)
+        plan = json.loads(nix("build", "--json", "--offline", "--no-link", "--expr", sample))
+        report.write_text(json.dumps(plan))
+        x, y = [item["outputs"]["out"] for item in plan]
+        local = f"local?root={root.resolve()}/cycle"
+        nix("copy", "--no-check-sigs", "--to", local, x, y, *(item["drvPath"] for item in plan))
+        env["NIX_REMOTE"] = local
+        for path, ref in ((x,y),(y,x)):
+            record = subprocess.check_output(["nix-store", "--dump-db", path], env=env, text=True)
+            prefix, empty = record.rstrip("\n").rsplit("\n", 1)
+            assert empty == "0"
+            subprocess.run(["nix-store", "--load-db"], input=prefix + f"\n1\n{ref}\n",
+                           text=True, env=env, check=True)
+        with registered("cyclic"):
+            cyclic = capture("cyclic")
+        del env["NIX_REMOTE"]
+        assert sorted(cyclic["capture"]["runtime"]) == sorted([x,y])
+        check("artifact", "seal", "receipt", receipt, encrypted)
+        finish("circle", {system: 11})
+        frozen = freeze("circle", "manual", system)
+        for attempt in [11,12]:
+            advance(attempt)
+            stats = verify(frozen, 11)
+            assert stats["complete"] and stats["archives"] == 3

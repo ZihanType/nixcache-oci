@@ -10,6 +10,7 @@ use std::{
         net::UnixDatagram as Sender,
     },
     path::{Path, PathBuf},
+    process::Output,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -19,6 +20,7 @@ use tempfile::{NamedTempFile, tempdir};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixDatagram, UnixListener, UnixStream},
+    process::Command,
     spawn,
     sync::{
         mpsc::{Receiver, Sender as Queue, channel},
@@ -44,6 +46,15 @@ use crate::{
 mod capture;
 mod graph;
 mod stream;
+
+async fn checked(cmd: &mut Command) -> Result<Output, ProxyError> {
+    let result = cmd.output().await.map_err(|_| BuildSession)?;
+    result
+        .status
+        .success()
+        .then_some(result)
+        .ok_or(BuildSession)
+}
 
 pub use capture::capture;
 use graph::Graph;
