@@ -15,6 +15,12 @@ node "$(dirname "$0")/progress.mjs" "$progress" || echo '::warning::部分阶段
 if (( status )); then
   # 捕获失败时没有完整回执。仅在加密前追加本会话的补传明细，原始日志和路径不进公开输出。
   if [[ $stage == capture && -n ${NIXCACHE_BUILD_SESSION:-} ]]; then
+    failure="$NIXCACHE_BUILD_SESSION/capture-failure.json"
+    if [[ -f $failure && ! -L $failure ]]; then
+      printf '\n' >> "$log"
+      jq -ce '{captureFailure: .}' "$failure" >> "$log" 2>/dev/null ||
+        echo '::warning::无法读取收尾阶段诊断。'
+    fi
     restores="$NIXCACHE_BUILD_SESSION/restores.json"
     if [[ -f $restores && ! -L $restores ]]; then
       printf '\n' >> "$log"

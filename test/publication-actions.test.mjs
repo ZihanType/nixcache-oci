@@ -193,3 +193,14 @@ test('回执核对与续期分开计量，复用重试缺失读写值时只标�
   assert.match(read('summary'),/统一续期\|1\|6\|13\|4/);
   assert.doesNotMatch(read('summary'),/\/v1\//);
 });
+
+test('收尾错误的代理阶段和缺口计数只交给加密诊断', t => {
+  const {dir,read,put,env}=runner(t,'capture');
+  env.NIXCACHE_BUILD_SESSION=dir;
+  const detail={stage:'reconcile',missing:17,unproven:3};
+  put('capture-failure.json',JSON.stringify(detail));
+  const result=spawnSync('bash',['actions/private-run.sh','capture','false'],{env,encoding:'utf8'});
+  assert.equal(result.status,1);
+  assert.doesNotMatch(result.stdout+result.stderr+read('output'),/reconcile|unproven/);
+  assert.deepEqual(JSON.parse(read('capture-diagnostic.enc').trim()).captureFailure,detail);
+});

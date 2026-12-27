@@ -194,6 +194,13 @@ def check_streaming(binary, env, downloads, packages):
                        "--output-receipt", receipt]
             result = subprocess.run(capture, env=worker, capture_output=True, timeout=30)
             assert result.returncode != 0 and not receipt.exists(), "缺少图外路径的可信证明，不能签发回执"
+            failure = session / "capture-failure.json"
+            assert failure.is_file() and failure.stat().st_mode & 0o077 == 0, "缺少受保护的收尾分阶段诊断"
+            detail = json.loads(failure.read_text())
+            assert detail["stage"] == "reconcile" and detail["missing"] > 0
+            assert detail["unproven"] > 0 and detail["failed"] >= detail["unproven"]
+            assert detail["selected"] > detail["missing"] and detail["outside"] > 0
+            assert not any(value in failure.read_text() for value in ("/nix/store/", root.name, key))
             summary = json.loads((session / "drained.json").read_text())
             entries = [json.loads(row) for row in (session / "stream.jsonl").read_text().splitlines()]
             assert len(entries) == 23 and summary["rejected"] == summary["deferred"] == 0

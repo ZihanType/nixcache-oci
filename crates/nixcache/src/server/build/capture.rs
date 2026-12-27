@@ -4,7 +4,7 @@ use std::{
     fs::{read, read_to_string, write},
     io::Write,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures_util::{
@@ -31,7 +31,9 @@ use crate::{
     metadata::{PUBLICATION_WINDOW, REUSE_WINDOW},
     nix::{CaptureMode, ClosureEngine, NixCli, filter::NixPathInfoItem},
     publish::Publication,
-    receipt::{Capture, Submission, attempt, content, valid_retention, verify_private},
+    receipt::{
+        Capture, Submission, attempt, content, official_signature, valid_retention, verify_private,
+    },
 };
 
 fn save(path: &Path, bytes: &[u8]) -> Result<(), ProxyError> {
@@ -155,6 +157,23 @@ async fn reconcile(
     Ok((state, uploaded))
 }
 
+// 失败时仅保留固定阶段名、计数和耗时。授权与回执不读取诊断，也不记录路径或原始错误。
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Failure {
+    stage: &'static str,
+    drain_ms: u128,
+    scope_ms: u128,
+    closure_ms: u128,
+    selected: usize,
+    outside: usize,
+    failed: usize,
+    unproven: usize,
+    missing: usize,
+    pending: usize,
+    unmatched_uploads: usize,
+}
+
 #[derive(Default, Serialize)]
 struct Reconciliation {
     memory: Vec<StoreHash>,
@@ -215,9 +234,17 @@ async fn reconcile_all(
     summary: &mut Summary,
     index: &LiveIndex,
     dir: &Path,
+    failure: &mut Failure,
 ) -> Result<HashMap<String, Publication>, ProxyError> {
+    failure.stage = "reuse";
+    failure.selected = paths.len();
+    failure.outside = paths
+        .iter()
+        .filter(|item| !authorized.contains(&item.path))
+        .count();
     let mut report = Reconciliation::default();
     let mut states = reuse(paths, summary, index, &mut report).await?;
+    failure.stage = "reconcile";
     let mut pending = Vec::new();
     let mut order = Order::new(paths);
     // 收尾补漏包括未命中、先前失败和证据失效。单独排队让其余路径继续合批核对。
@@ -256,6 +283,17 @@ async fn reconcile_all(
         };
         // 异常路径不解锁其引用方，独立分支继续。环内成员提交完毕后才解锁环外路径。
         let Ok((state, entry)) = result else {
+            failure.failed += 1;
+            let item = &paths[id];
+            if !authorized.contains(&item.path)
+                && item
+                    .store_hash()
+                    .is_some_and(|hash| matches!(index.current(&hash), Ok(None)))
+                && content(item)
+                    .is_ok_and(|expected| official_signature(&expected, &item.signatures).is_none())
+            {
+                failure.unproven += 1;
+            }
             continue;
         };
         order.complete(id);
@@ -270,6 +308,8 @@ async fn reconcile_all(
         }
     }
     // 环内等待者、跨机或构建期间已登记的待发布项仍需复查。
+    failure.stage = "pending";
+    failure.pending = pending.len();
     let mut checks = stream::iter(pending)
         .map(run)
         .buffer_unordered(PUBLICATION_WINDOW);
@@ -282,6 +322,8 @@ async fn reconcile_all(
         states.insert(path.clone(), state);
     }
     if states.len() != paths.len() {
+        failure.stage = "reconcile";
+        failure.missing = paths.len().saturating_sub(states.len());
         return Err(BuildSession);
     }
     // 观测失败不影响回执。仅在受保护的会话目录记录去重范围，补漏是远端复核的子集。
@@ -298,6 +340,7 @@ async fn publish(
     mut summary: Summary,
     index: &LiveIndex,
     dir: &Path,
+    failure: &mut Failure,
 ) -> Result<HashMap<StoreHash, PathOutcome>, ProxyError> {
     let mut states = reconcile_all(
         &capture.paths,
@@ -306,8 +349,10 @@ async fn publish(
         &mut summary,
         index,
         dir,
+        failure,
     )
     .await?;
+    failure.stage = "publication";
     let mut uploaded = summary.uploaded;
     let mut baseline = HashMap::new();
     let mut outcomes = HashMap::new();
@@ -315,7 +360,10 @@ async fn publish(
         let hash = item.store_hash().ok_or(BuildSession)?;
         let state = states.remove(&item.path).ok_or(BuildSession)?;
         let outcome = match state {
-            Publication::Pending(_) => return Err(BuildSession),
+            Publication::Pending(_) => {
+                failure.stage = "pending";
+                return Err(BuildSession);
+            }
             Publication::Official(official) => {
                 item.signatures = vec![official.signature];
                 PathOutcome::Official
@@ -344,9 +392,11 @@ async fn publish(
             return Err(BuildSession);
         }
     }
+    failure.unmatched_uploads = uploaded.len();
     if !uploaded.is_empty() {
         return Err(BuildSession);
     }
+    failure.stage = "restores";
     capture.restores = publisher
         .restored(&capture.private)
         .map_err(|_| BuildSession)?;
@@ -361,11 +411,36 @@ pub(super) async fn finish(
     graph: &Graph,
     index: &LiveIndex,
     publisher: &Publisher,
-    mut summary: Summary,
+    summary: Summary,
 ) -> Result<u8, ProxyError> {
+    let mut failure = Failure {
+        stage: "scope",
+        drain_ms: summary.finished_at_ms.saturating_sub(summary.started_at_ms),
+        ..Default::default()
+    };
+    let result = complete(dir, graph, index, publisher, summary, &mut failure).await;
+    if result.is_err()
+        && let Ok(bytes) = to_vec(&failure)
+    {
+        let _ = save(&dir.join("capture-failure.json"), &bytes);
+    }
+    result
+}
+
+async fn complete(
+    dir: &Path,
+    graph: &Graph,
+    index: &LiveIndex,
+    publisher: &Publisher,
+    mut summary: Summary,
+    failure: &mut Failure,
+) -> Result<u8, ProxyError> {
+    let start = Instant::now();
     let scope = graph
         .scope(&read(dir.join("report.json")).map_err(|_| BuildSession)?)
         .await?;
+    failure.scope_ms = start.elapsed().as_millis();
+    failure.stage = "rejected";
     // 只有派生图选定的输入、已实现的输出和本轮代理自行生成的探针可以签名或上传。
     let mut authorized = scope.paths.iter().cloned().collect::<HashSet<_>>();
     if !summary.rejected_paths.is_empty() {
@@ -391,12 +466,23 @@ pub(super) async fn finish(
             .filter(|item| !blocked.contains(&item.path))
             .cloned()
             .collect::<Vec<_>>();
-        let _ = reconcile_all(&paths, &authorized, publisher, &mut summary, index, dir).await;
+        let _ = reconcile_all(
+            &paths,
+            &authorized,
+            publisher,
+            &mut summary,
+            index,
+            dir,
+            failure,
+        )
+        .await;
+        failure.stage = "rejected";
         return Err(BuildSession);
     }
     if scope.paths.is_empty() && scope.partial.is_some() {
         return Ok(2);
     }
+    failure.stage = "probe";
     let run = Env::parse("GITHUB_RUN_ID").ok_or(BuildSession)?;
     let attempt = attempt().map_err(|_| BuildSession)?.ok_or(BuildSession)?;
     let system = SystemArch::from(Env::get("NIXCACHE_SYSTEM").ok_or(BuildSession)?.as_str());
@@ -406,7 +492,11 @@ pub(super) async fn finish(
         return Err(BuildSession);
     }
     inputs.push(probe.clone());
+    failure.stage = "closure";
+    let start = Instant::now();
     let paths = closure(inputs).await?;
+    failure.closure_ms = start.elapsed().as_millis();
+    failure.stage = "runtime";
     let items: HashMap<_, _> = paths.iter().map(|p| (&p.path, p)).collect();
     let mut runtime = HashSet::new();
     let mut pending = scope.roots.iter().collect::<Vec<_>>();
@@ -430,7 +520,17 @@ pub(super) async fn finish(
         ..Default::default()
     };
     capture.validate_probe().map_err(|_| BuildSession)?;
-    let outcomes = publish(&mut capture, &authorized, publisher, summary, index, dir).await?;
+    let outcomes = publish(
+        &mut capture,
+        &authorized,
+        publisher,
+        summary,
+        index,
+        dir,
+        failure,
+    )
+    .await?;
+    failure.stage = "receipt";
     let receipt = BuildReceipt::new(
         system,
         Env::get("NIXCACHE_REPO").ok_or(BuildSession)?,
@@ -442,7 +542,9 @@ pub(super) async fn finish(
     )
     .map_err(|_| BuildSession)?;
     let submission = Submission { receipt, capture };
+    failure.stage = "validate";
     submission.validate(&index.key).map_err(|_| BuildSession)?;
+    failure.stage = "save";
     save(
         &dir.join("receipt.json"),
         &to_vec(&submission).map_err(|_| BuildSession)?,
