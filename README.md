@@ -46,7 +46,7 @@ nixcache init
 | [gc](actions/gc/action.yml) | 按最近一次成功发布时间回收过期数据 |
 | [report](actions/report/action.yml) | 汇总实际上传量，盘点 GHCR 存储，分别报告 Cloudflare 账户和项目用量 |
 
-工作流使用 `ZihanType/nixcache-oci/actions/<名称>@v13.0.2`，例如 `ZihanType/nixcache-oci/actions/install@v13.0.2`。详见[发布与验收](docs/operations.md#发布与验收)、[发行说明](docs/releases.md)。
+工作流使用 `ZihanType/nixcache-oci/actions/<名称>@v13.0.3`，例如 `ZihanType/nixcache-oci/actions/install@v13.0.3`。详见[发布与验收](docs/operations.md#发布与验收)、[发行说明](docs/releases.md)。
 
 ## 历史查询
 

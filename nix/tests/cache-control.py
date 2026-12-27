@@ -16,7 +16,7 @@ CONTROL = ROOT / "cache-control.sh"
 TEMPORARY = ROOT / "exec-temporary.sh"
 
 
-RELEASE = "13.0.2"
+RELEASE = "13.0.3"
 REVISION = "c" * 40
 ASSET = f"https://github.com/ZihanType/nixcache-oci/releases/download/bin-{REVISION}/nixcache-x86_64-linux"
 

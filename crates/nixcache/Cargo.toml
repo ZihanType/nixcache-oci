@@ -1,6 +1,6 @@
 [package]
 name = "nixcache"
-version = "13.0.2"
+version = "13.0.3"
 edition = "2024"
 
 [features]
