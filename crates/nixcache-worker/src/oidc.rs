@@ -126,10 +126,14 @@ async fn verified(token: &str, now: u64) -> Result<Claims, Failure> {
     Ok(claims)
 }
 
-async fn credentials(req: &Request, env: &Env) -> Result<Claims, Failure> {
+async fn signed_claims(req: &Request) -> Result<Claims, Failure> {
     let auth = req.headers().get("Authorization")?.ok_or(Denied)?;
     let token = auth.strip_prefix("Bearer ").ok_or(Denied)?;
-    let claims = verified(token, Date::now().as_millis() / 1000).await?;
+    verified(token, Date::now().as_millis() / 1000).await
+}
+
+async fn credentials(req: &Request, env: &Env) -> Result<Claims, Failure> {
+    let claims = signed_claims(req).await?;
     // 回退后的旧轮次即使 OIDC 尚未过期，也不能重新创建授权或直接提交删除结果。
     let opened = env
         .d1("DB")?
@@ -218,8 +222,9 @@ pub(super) async fn authorize(
     identity: &BuildIdentity,
     purpose: &str,
 ) -> Result<(), Failure> {
-    authenticate(req, env, identity, purpose).await?;
-    bind_round(env, identity).await
+    let claims = signed_claims(req).await?;
+    check_build(req, env, identity, purpose, &claims)?;
+    bind_round(env, identity, claims.iat).await
 }
 
 /// 验收时只认证当前作业。不得为仅重试验收的尝试创建新的发布授权。
@@ -230,6 +235,16 @@ pub(super) async fn authenticate(
     purpose: &str,
 ) -> Result<(), Failure> {
     let claims = credentials(req, env).await?;
+    check_build(req, env, identity, purpose, &claims)
+}
+
+fn check_build(
+    req: &Request,
+    env: &Env,
+    identity: &BuildIdentity,
+    purpose: &str,
+    claims: &Claims,
+) -> Result<(), Failure> {
     let workflow = env.var("NIXCACHE_WORKFLOW_REF")?.to_string();
     let repo = env.var("NIXCACHE_REPO")?.to_string();
     let origin = req.url()?.origin().ascii_serialization();
@@ -272,12 +287,12 @@ pub(super) fn check_source(env: &Env, identity: &BuildIdentity) -> Result<(), Fa
     Ok(())
 }
 
-/// 首次访问和并发重试都读取同一份登记结果。只有工作流、用途和缓存目标通过后方可调用。
-async fn bind_round(env: &Env, identity: &BuildIdentity) -> Result<(), Failure> {
+/// 每次都核对 D1 恢复屏障和本轮绑定。同轮的后续分页和复用无需再次尝试写入。
+async fn bind_round(env: &Env, identity: &BuildIdentity, issued_at: u64) -> Result<(), Failure> {
     #[derive(Deserialize)]
-    struct Round {
-        input_hash: String,
-        source_ref: String,
+    struct Binding {
+        opened_at: u64,
+        matches_input: Option<u8>,
     }
     let db = env.d1("DB")?;
     let source = identity.source_ref.as_deref().unwrap_or_default();
@@ -286,18 +301,32 @@ async fn bind_round(env: &Env, identity: &BuildIdentity) -> Result<(), Failure> 
         identity.run_attempt.as_str().into(),
         identity.input_hash.as_str().into(),
         source.into(),
+        issued_at.to_string().into(),
     ];
+    // 两个绑定字段均非空，只有轮次缺失时比较结果才为 NULL。
+    let lookup = db
+        .prepare(
+            "SELECT opened_at, (input_hash = ?3 AND source_ref = ?4) AS matches_input
+             FROM recovery LEFT JOIN ci_rounds ON run_id = ?1 AND run_attempt = ?2
+             WHERE singleton = 1 AND session IS NULL",
+        )
+        .bind(&values[..4])?;
+    let binding = lookup.first::<Binding>(None).await?.ok_or(Service)?;
+    if issued_at <= binding.opened_at {
+        return Err(Denied);
+    }
+    if let Some(matched) = binding.matches_input {
+        return (matched == 1).then_some(()).ok_or(Denied);
+    }
+    // 多平台可能同时首次登记，事务内复核实际胜出的输入。恢复期间禁止登记。
     let register = db
         .prepare(
             "INSERT INTO ci_rounds (run_id, run_attempt, input_hash, source_ref)
-         VALUES (?, ?, ?, ?) ON CONFLICT(run_id, run_attempt) DO NOTHING",
+             SELECT ?1, ?2, ?3, ?4 FROM recovery
+             WHERE singleton = 1 AND session IS NULL AND opened_at < ?5
+             ON CONFLICT(run_id, run_attempt) DO NOTHING",
         )
         .bind(&values)?;
-    let lookup = db
-        .prepare(
-            "SELECT input_hash, source_ref FROM ci_rounds WHERE run_id = ? AND run_attempt = ?",
-        )
-        .bind(&values[..2])?;
     let results = db.batch(vec![register, lookup]).await?;
     if results.iter().any(|result| !result.success()) {
         return Err(Service);
@@ -305,10 +334,10 @@ async fn bind_round(env: &Env, identity: &BuildIdentity) -> Result<(), Failure> 
     let round = results
         .last()
         .ok_or(Service)?
-        .results::<Round>()?
+        .results::<Binding>()?
         .pop()
         .ok_or(Service)?;
-    if round.input_hash != identity.input_hash || round.source_ref != source {
+    if issued_at <= round.opened_at || round.matches_input != Some(1) {
         return Err(Denied);
     }
     Ok(())

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { endpoint, localMetadata } from './metadata-fixture.mjs';
+import { access } from './reuse-checks.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -75,6 +76,26 @@ test('在本地 D1 应用迁移，受信工作流经实际 Worker 读到空索�
 });
 
 const rejected = { code: 1, stdout: '', stderr: '元数据身份被拒绝\n' };
+
+test('并发首次读取只接受一份输入，同轮再读减少 D1 查询且仍核对身份', async t => {
+  const service = await localMetadata(t);
+  const first = {repo, run_id:'321', run_attempt:'1', input_hash:'a'.repeat(64), source_ref:'refs/heads/feature'};
+  const other = {...first, input_hash:'b'.repeat(64)};
+  const lookup = identity => access(service, identity)('lookup', 'read', {identity, store_hash:'0'.repeat(32)});
+  const results = await Promise.all([lookup(first), lookup(other)]);
+  assert.deepEqual(results.map(r => r.status).sort(), [200, 401]);
+  const winner = results.findIndex(r => r.status === 200);
+  const accepted = [first, other][winner];
+  const repeated = await lookup(accepted);
+  assert.equal(repeated.status, 200);
+  assert.deepEqual(repeated.value, results[winner].value);
+  assert.equal(repeated.cost.written, 0);
+  t.diagnostic(`首次查询 ${results[winner].cost.queries} 条，同轮再读 ${repeated.cost.queries} 条`);
+  assert.ok(repeated.cost.queries < results[winner].cost.queries);
+  assert.equal((await lookup({...accepted, source_ref:'refs/heads/other'})).status, 401);
+  service.claims.tamper = true;
+  assert.equal((await lookup(accepted)).status, 401);
+});
 
 test('校验签名、工作流、用途、缓存目标、轮次与输入，不信任调用方自报的权限', async t => {
   const { claims, issuer, url } = await localMetadata(t);

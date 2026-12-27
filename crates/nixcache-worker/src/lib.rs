@@ -9,6 +9,8 @@ mod repair;
 mod reuse;
 mod verification;
 
+use std::pin::Pin;
+
 use nixcache_core::{
     StoreHash,
     gc::{InventoryRequest, VERSION_BATCH, Version},
@@ -167,26 +169,30 @@ async fn dispatch(mut req: Request, env: RequestEnv) -> Result<Response, Failure
     if Some(bytes.len()) != length {
         return Err(Denied);
     }
-    match route {
-        Route::Repair => repair::handle(&req, &env, &bytes).await,
-        Route::RepairRecovered => repair::recovered(&req, &env, &bytes).await,
-        Route::Retries => repair::retries(&req, &env, &bytes).await,
-        Route::Recover => recovery::handle(&req, &env, &bytes).await,
-        Route::Freeze | Route::Verify => {
-            verification::handle(&req, &env, &bytes, route == Route::Freeze).await
-        }
-        Route::Reuse => {
+    // 每个端点的异步状态机独立编译，避免首次访问时连带编译其他端点。
+    let task: Pin<Box<dyn Future<Output = Result<Response, Failure>> + '_>> = match route {
+        Route::Repair => Box::pin(repair::handle(&req, &env, &bytes)),
+        Route::RepairRecovered => Box::pin(repair::recovered(&req, &env, &bytes)),
+        Route::Retries => Box::pin(repair::retries(&req, &env, &bytes)),
+        Route::Recover => Box::pin(recovery::handle(&req, &env, &bytes)),
+        Route::Freeze | Route::Verify => Box::pin(verification::handle(
+            &req,
+            &env,
+            &bytes,
+            route == Route::Freeze,
+        )),
+        Route::Reuse => Box::pin(async {
             let body: ReuseBatch = from_slice(&bytes).map_err(|_| Denied)?;
             oidc::authorize(&req, &env, &body.identity, route.purpose().ok_or(Denied)?).await?;
             reuse::register(&env, body).await
-        }
-        Route::Batch => {
+        }),
+        Route::Batch => Box::pin(async {
             let body: PublicationBatch = from_slice(&bytes).map_err(|_| Denied)?;
             oidc::authorize(&req, &env, &body.identity, route.purpose().ok_or(Denied)?).await?;
             publication::batch(&env, body).await
-        }
-        Route::Backup => backup::handle(&req, &env, &bytes).await,
-        Route::Inventory => {
+        }),
+        Route::Backup => Box::pin(backup::handle(&req, &env, &bytes)),
+        Route::Inventory => Box::pin(async {
             let body: InventoryRequest = from_slice(&bytes).map_err(|_| Denied)?;
             oidc::authorize_maintenance(&req, &env, &body.identity, route.purpose().ok_or(Denied)?)
                 .await?;
@@ -206,14 +212,14 @@ async fn dispatch(mut req: Request, env: RequestEnv) -> Result<Response, Failure
                 return Err(Service);
             }
             Ok(Response::from_json(&rows.results::<Version>()?)?)
-        }
-        Route::Gc => gc::handle(&req, &env, &bytes).await,
-        Route::Prepare => {
+        }),
+        Route::Gc => Box::pin(gc::handle(&req, &env, &bytes)),
+        Route::Prepare => Box::pin(async {
             let body: PrepareRequest = from_slice(&bytes).map_err(|_| Denied)?;
             oidc::authorize(&req, &env, &body.identity, route.purpose().ok_or(Denied)?).await?;
             publication::response(publication::prepare(&env, body).await?)
-        }
-        Route::Registered | Route::Renew => {
+        }),
+        Route::Registered | Route::Renew => Box::pin(async {
             let request: RenewRequest = from_slice(&bytes).map_err(|_| Denied)?;
             oidc::authorize(
                 &req,
@@ -227,8 +233,8 @@ async fn dispatch(mut req: Request, env: RequestEnv) -> Result<Response, Failure
             } else {
                 publication::renew(&env, request).await
             }
-        }
-        Route::Close | Route::Cancel => {
+        }),
+        Route::Close | Route::Cancel => Box::pin(async {
             let identity: BuildIdentity = from_slice(&bytes).map_err(|_| Denied)?;
             oidc::authorize(&req, &env, &identity, route.purpose().ok_or(Denied)?).await?;
             let operation = if route == Route::Cancel {
@@ -237,38 +243,39 @@ async fn dispatch(mut req: Request, env: RequestEnv) -> Result<Response, Failure
                 Closure::Finish
             };
             publication::close(&env, identity, operation).await
-        }
-        Route::Status => {
+        }),
+        Route::Status => Box::pin(async {
             let identity: BuildIdentity = from_slice(&bytes).map_err(|_| Denied)?;
             oidc::authorize(&req, &env, &identity, route.purpose().ok_or(Denied)?).await?;
             publication::status(&env, identity).await
-        }
-        Route::Official => {
+        }),
+        Route::Official => Box::pin(async {
             let body: OfficialRequest = from_slice(&bytes).map_err(|_| Denied)?;
             oidc::authorize(&req, &env, &body.identity, route.purpose().ok_or(Denied)?).await?;
             publication::response(publication::official(&env, body).await?)
-        }
-        Route::Publish => {
+        }),
+        Route::Publish => Box::pin(async {
             let body: PublishRequest = from_slice(&bytes).map_err(|_| Denied)?;
             oidc::authorize(&req, &env, &body.identity, route.purpose().ok_or(Denied)?).await?;
             publication::response(publication::publish(&env, body).await?)
-        }
-        Route::Changes => {
+        }),
+        Route::Changes => Box::pin(async {
             let body: ChangesRequest = from_slice(&bytes).map_err(|_| Denied)?;
             authorize_read(&req, &env, &body.identity).await?;
             changes(&env, body).await
-        }
-        Route::Lookup => {
+        }),
+        Route::Lookup => Box::pin(async {
             let body: LookupRequest = from_slice(&bytes).map_err(|_| Denied)?;
             authorize_read(&req, &env, &body.identity).await?;
             publication::lookup_one(&env, body).await
-        }
-        Route::Index => {
+        }),
+        Route::Index => Box::pin(async {
             let query: IndexRequest = from_slice(&bytes).map_err(|_| Denied)?;
             authorize_read(&req, &env, &query.identity).await?;
             Ok(index(&env, query).await?)
-        }
-    }
+        }),
+    };
+    task.await
 }
 
 #[event(fetch)]
