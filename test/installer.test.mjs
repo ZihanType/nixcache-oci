@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 
 const project = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const release = '13.0.3';
+const release = '13.0.4';
 const tools = ['nixcache'];
 const platforms = { 'linux-x64': 'x86_64-linux', 'linux-arm64': 'aarch64-linux', 'darwin-arm64': 'aarch64-darwin' };
 const checksum = bytes => 'sha256-' + createHash('sha256').update(bytes).digest('base64');
