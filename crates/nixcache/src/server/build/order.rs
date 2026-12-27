@@ -1,5 +1,8 @@
 //! 已核实的运行引用决定交付顺序。先合并引用环，再按实际完成事件唤醒引用方。
-use std::{collections::HashMap, mem};
+use std::{
+    collections::{BinaryHeap, HashMap},
+    mem,
+};
 
 use crate::nix::filter::NixPathInfoItem;
 
@@ -9,12 +12,27 @@ struct Group {
     remaining: usize,
     dependencies: usize,
     parents: Vec<usize>,
+    depth: usize,
 }
 
 pub(super) struct Order {
     group_of: Vec<usize>,
     groups: Vec<Group>,
     ready: Vec<usize>,
+}
+
+#[derive(Default)]
+pub(super) struct Ready(BinaryHeap<(usize, usize)>);
+
+impl Ready {
+    pub(super) fn push(&mut self, order: &Order, id: usize) {
+        let group = &order.groups[order.group_of[id]];
+        self.0.push((group.depth, id));
+    }
+
+    pub(super) fn pop(&mut self) -> Option<usize> {
+        self.0.pop().map(|(_, id)| id)
+    }
 }
 
 impl Order {
@@ -84,6 +102,19 @@ impl Order {
                 }
             }
         }
+        // SCC 编号沿引用方向由小到大。只给已就绪的路径排序，优先检查
+        // 仍有最长引用链在等待的依赖，不提前放行环外父项。
+        for id in 0..groups.len() {
+            groups[id].depth = groups[id]
+                .parents
+                .iter()
+                .map(|&parent| {
+                    debug_assert!(parent < id);
+                    groups[parent].depth + 1
+                })
+                .max()
+                .unwrap_or(0);
+        }
         let mut ready = Vec::new();
         for group in &mut groups {
             if group.dependencies == 0 {
@@ -113,5 +144,57 @@ impl Order {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NixPathInfoItem, Order, Ready};
+
+    fn item(path: &str, references: &[&str]) -> NixPathInfoItem {
+        NixPathInfoItem {
+            path: path.into(),
+            references: references.iter().map(|v| v.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn prefer_longest_remaining_chain_without_unlocking_a_cycle_early() {
+        let items = [
+            item("leaf", &[]),
+            item("left", &["leaf", "right"]),
+            item("right", &["left"]),
+            item("parent", &["left"]),
+            item("independent", &[]),
+            item("root", &["parent"]),
+        ];
+        let mut order = Order::new(&items);
+        let mut queue = Ready::default();
+        let mut issued = Vec::new();
+        while let Some(id) = order.next() {
+            issued.push(id);
+        }
+        issued.sort_unstable();
+        assert_eq!(issued, [0, 4]);
+        for id in issued.into_iter().rev() {
+            queue.push(&order, id);
+        }
+        assert_eq!(queue.pop(), Some(0));
+        order.complete(0);
+        while let Some(id) = order.next() {
+            queue.push(&order, id);
+        }
+        let first = queue.pop().unwrap();
+        assert!([1, 2].contains(&first));
+        order.complete(first);
+        assert_eq!(order.next(), None, "引用环内只完成一条时不能解锁父项");
+        let second = queue.pop().unwrap();
+        assert_eq!(first + second, 3);
+        order.complete(second);
+        assert_eq!(order.next(), Some(3));
+        assert_eq!(order.next(), None);
+        assert_eq!(queue.pop(), Some(4));
+        assert_eq!(queue.pop(), None);
     }
 }

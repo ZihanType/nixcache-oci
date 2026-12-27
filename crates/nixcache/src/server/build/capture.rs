@@ -1,6 +1,6 @@
 //! 收尾只接受原登记图的构建结果。报告、磁盘明细和钩子都不能单独授予签名权限。
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     fs::{read, read_to_string, write},
     io::Write,
     path::{Path, PathBuf},
@@ -22,7 +22,8 @@ use time::UtcDateTime;
 use tokio::{io::AsyncReadExt, net::UnixStream, process::Command, time::timeout};
 
 use super::{
-    BuildSession, CAPTURE, Graph, LiveIndex, ProxyError, Publisher, checked, order::Order,
+    BuildSession, CAPTURE, Graph, LiveIndex, ProxyError, Publisher, checked,
+    order::{Order, Ready},
     stream::Summary,
 };
 use crate::{
@@ -291,7 +292,7 @@ async fn reconcile_all(
     // 收尾补漏包括未命中、先前失败和证据失效。单独排队让其余路径继续合批核对。
     // 两组都要满足依赖就绪与授权条件，真正的导出仍受 Publisher 的传输槽限制。
     let fallback_hashes: HashSet<_> = report.fallback.iter().collect();
-    let (mut proofs, mut fallback_queue) = (VecDeque::new(), VecDeque::new());
+    let (mut proofs, mut fallback_queue) = (Ready::default(), Ready::default());
     let (mut checking, mut resolving) = (FuturesUnordered::new(), FuturesUnordered::new());
     let run = |id: usize| async move {
         (
@@ -304,18 +305,18 @@ async fn reconcile_all(
             if states.contains_key(&paths[id].path) {
                 order.complete(id);
             } else if check_as_reuse(&paths[id], index, &fallback_hashes)? {
-                proofs.push_back(id);
+                proofs.push(&order, id);
             } else {
-                fallback_queue.push_back(id);
+                fallback_queue.push(&order, id);
             }
         }
         while checking.len() < CAPTURE_WINDOW
-            && let Some(id) = proofs.pop_front()
+            && let Some(id) = proofs.pop()
         {
             checking.push(run(id));
         }
         while resolving.len() < PUBLICATION_WINDOW
-            && let Some(id) = fallback_queue.pop_front()
+            && let Some(id) = fallback_queue.pop()
         {
             resolving.push(run(id));
         }
