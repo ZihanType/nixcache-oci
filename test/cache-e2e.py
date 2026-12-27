@@ -55,6 +55,22 @@ class Packages(BaseHTTPRequestHandler):
     archive_checks = []
     archive_status = {}
 
+    # 基准起点与本轮共用同一回环包格式，原始字节和受控清单按摘要保存。
+    @staticmethod
+    def restore_registry(path):
+        state = json.loads(path.read_text())
+        for mapping, key in ((blobs, "blobs"), (manifests, "manifests")):
+            mapping.update({k: base64.b64decode(v) for k, v in state[key].items()})
+        tags.update(state["tags"])
+        ids.update(state["ids"])
+
+    @staticmethod
+    def save_registry(path):
+        def encoded(mapping):
+            return {k: base64.b64encode(v).decode() for k, v in mapping.items()}
+
+        path.write_text(json.dumps({"blobs": encoded(blobs), "tags": tags, "manifests": encoded(manifests), "ids": ids}))
+
     @staticmethod
     def remove_manifest(tag):
         # 模拟丢失整个受控版本，包括按摘要寻址的清单，保留归档正文。
@@ -252,11 +268,15 @@ class Packages(BaseHTTPRequestHandler):
 downloads = []
 calls = []
 Packages.delay = 0
+command_timeout = 40  # 既有回环正确性检查的单命令保护时间（秒）。
 if mode == "--benchmark":
     # 数万次轻量检查需要复用连接，避免并发样本耗尽回环临时端口。
     Packages.protocol_version = "HTTP/1.1"
     Packages.disable_nagle_algorithm = True
+    # 取单组 100 份归档的正文和清单两类请求数，向上取二次幂，为突发建连留余量。
     ThreadingHTTPServer.request_queue_size = 256
+    # 最大矩阵 10,000 条，按每条三次串行的 200 ms 附加往返给单命令留出 6,000 秒。
+    command_timeout = 6000
 with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "NIXCACHE_", "GH_"))}
@@ -268,7 +288,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
                NIX_CONFIG=env.get("NIX_CONFIG", "") + "\nexperimental-features = nix-command flakes\nsubstituters =\nmin-free = 0\n")
 
     def check(*args, success=True, stdout=False):
-        proc = subprocess.run([binary, *args], env=env, capture_output=True, text=True, timeout=6000 if mode == "--benchmark" else 40)
+        proc = subprocess.run([binary, *args], env=env, capture_output=True, text=True, timeout=command_timeout)
         assert (proc.returncode == 0) == success, (args, proc.stderr, proc.stdout)
         assert proc.returncode >= 0
         if env.get("GITHUB_ACTIONS") == "true":
@@ -282,7 +302,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     if mode == "--benchmark":
         from benchmark import benchmark
         try:
-            benchmark(binary, env, check, Packages, calls, downloads, blobs, tags, manifests, ids)
+            benchmark(binary, env, check, Packages, calls, downloads)
         finally:
             (Path(env["TEST_OUTPUT"]) / "archive.json").write_text(json.dumps(calls))
         server.shutdown()

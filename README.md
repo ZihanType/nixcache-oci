@@ -87,6 +87,8 @@ Loom 并发测试使用项目专用的 `nixcache_loom`，避免影响 Tokio 的�
 
 另用 [本机暖构建对照](docs/local-benchmark.md)比较 v12.0.1 与当前版本。通过 `bash test/test-e2e.sh --benchmark` 运行 100 至 10,000 条路径、三种变化和四档延迟，保存可续跑的私有证据。
 
+[云端元数据基准](docs/cloud-benchmark.md)使用独立的临时 Worker、D1 和 Linux Actions 身份。分开核对真实 CPU、请求、D1、追踪及观测参考量，归档和官方缓存仍走回环。
+
 主入口包含[冷构建隔离演练](test/cold.mjs)。按上例准备好 `NIXCACHE_BIN` 和原生 Nix 后可用 `node test/cold.mjs` 单独复测。演练固定同一临时 Git 提交与锁文件，分轮创建签名密钥、作业身份、Worker、空 D1 和独立 Store。离线官方签名样例和外部文件缓存提供可重现的构建输入。每轮都通过另一个空 Store 复制验签，按原回执冻结快照并完整验收。
 
 - **B 完全冷启动**只连接本轮初始化的回环私有包。构建前确认没有旧路径或索引命中，拒绝读取另一轮的回执。

@@ -79,3 +79,9 @@ env GITHUB_STEP_SUMMARY=usage.md node actions/report/summary.mjs render usage-re
 核对程序只向本机刚采集的报告追加 `cloudflare.reconciliation`，不下载或执行构建代码。计划和原始账单不得作为公开附件。省略计划仅生成日常参考。传入计划时，窗口、目标、成本来源、复查、采样、D1 读写、CPU、账户共享摄入、存储覆盖或独立预计不全，保留结果并返回非零。分日合计和整次窗口矛盾也不能判定。项目与账户日额度独立查看，不能相加。
 
 `scope` 可选 `daily`、`run`、`round`。普通项目按日常 50% 目标检查，冷构建必须按整次运行 `run` 检查 80% 目标。另检查账户当日用量是否超过免费上限、每日观测目标、存储样本以及可见的 CPU 超限。`within` 仅表明所列指标的核对结果，无法保证未观测库、逐次 CPU 或未来负载均合规。用量验收仍需单独核对运行清单、成功状态、部署和采样生效范围。两类恢复叠加日常负载时分别使用排除了该次恢复流量的独立基准，详见 [ADR-0036](adr/0036-benchmark-cloud-metadata-before-production.md)。
+
+## 观测参考量
+
+[隔离元数据基准](cloud-benchmark.md)另从管理机调用 [cf o11y usage](https://developers.cloudflare.com/api/observability/methods/usage/)。使用 `--from` 和 `--to` 的 Unix 毫秒值与 `--tz UTC`。按同一个固定窗口延迟复查，窗口跨日时分桶显示，标记是否覆盖完整自然日。核对所有 `breakdown[].count` 之和与 `events`，按 UTC 日对 `eventSize` 求和。账户口径覆盖接口返回的所有服务和数据集，项目只取与已核实 Worker 名完全匹配的记录。空服务名仅计入账户。空桶、未匹配项、分桶或合计异常不能补为零。
+
+`eventSize` 是ABR 调整后的估计字节数，字段名中的 `Abr` 用于区分观测来源。事件数也经过调整。不能按事件数或采样率反推精确字节，不能将采集不到的共享产品或同窗其他服务分摊到本项目。这些结果仅用于观测对照，不能填入 FOCUS 的 `ConsumedQuantity` 或作为正式 250 MB/日目标判定。

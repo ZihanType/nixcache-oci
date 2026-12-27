@@ -1,0 +1,35 @@
+name: 隔离元数据基准
+on:
+  push:
+    branches: [bench/metadata-18-@STAMP@]
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: 24516713d10546225a5d3bbab980b80e28783715
+          path: baseline
+      - uses: dtolnay/rust-toolchain@stable
+      - name: 从同一 Linux 环境编译两版测试客户端
+        run: |
+          set -euo pipefail
+          mkdir out
+          cargo build --locked --release -p nixcache --features test-ghcr
+          cp target/release/nixcache out/candidate
+          cargo build --locked --release --manifest-path baseline/Cargo.toml -p nixcache --features test-ghcr
+          cp baseline/target/release/nixcache out/baseline
+          for f in out/* ; do "$f" --version | grep test-ghcr ; done
+          sha256sum out/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: metadata-clients
+          retention-days: 1
+          if-no-files-found: error
+          path: out/*

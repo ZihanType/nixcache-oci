@@ -1,9 +1,10 @@
 // 用真实 cf、Vite、Wasm 和本地 D1，只在外部签发及公钥查询边界模拟 GitHub。
+import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { once } from 'node:events';
 import { cp, mkdtemp, rm, symlink } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -19,6 +20,46 @@ export async function endpoint(t, handler) {
   await once(service, 'listening');
   t.after(() => service.close());
   return 'http://127.0.0.1:' + service.address().port;
+}
+
+export function receiptService(t) {
+  let sealed;
+  return endpoint(t, async (req,res) => {
+    if (req.method === 'GET') return res.end(sealed);
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    sealed = Buffer.concat(chunks);
+    assert.ok(!sealed.includes('/nix/store/') && sealed.includes('nixcache-artifact-v1'));
+    res.writeHead(201).end();
+  });
+}
+
+export function measurementGateway(t, url, calls, latency) {
+  return endpoint(t, async (req,res) => {
+    // 响应丢失时 Worker 可能已经写入。保留该次尝试，缺少计量时由样本入口排除整格。
+    const call = { start:Date.now(), end:null, route:req.url, status:null, cost:null };
+    calls.push(call);
+    if (latency) await delay(latency);
+    const headers = {...req.headers, 'x-test-usage':'benchmark'};
+    const upstream = request(url + req.url, {method:req.method, headers}, response => {
+      call.end = Date.now();
+      call.status = response.statusCode;
+      try {
+        call.cost = JSON.parse(response.headers['x-test-usage'] ?? 'null');
+      } catch {
+        // 头部不可解析时仍转发真实响应，计量保留未知。
+      }
+      if (response.headers['x-nixcache-d1']) res.setHeader('x-nixcache-d1', response.headers['x-nixcache-d1']);
+      res.writeHead(response.statusCode);
+      response.on('error', () => res.destroy());
+      response.pipe(res);
+    });
+    upstream.on('error', () => {
+      call.end ??= Date.now();
+      res.destroy();
+    });
+    req.pipe(upstream);
+  });
 }
 
 export async function localMetadata(t, {

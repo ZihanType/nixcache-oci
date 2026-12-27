@@ -98,7 +98,7 @@ def identity(path):
     return hashlib.sha256(json.dumps(sorted(rows)).encode()).hexdigest()
 
 
-def verify_archives(path, sample, archives):
+def verify_archives(path, sample, archives, seed):
     """从观测到的成功请求核对回执中的实际归档，不把初始化标记或 OCI 配置算进覆盖数。"""
     receipt = load(path / "receipt.json")
     private = receipt["capture"]["private"]
@@ -111,7 +111,7 @@ def verify_archives(path, sample, archives):
     }
     t = sample["times"]
     snapshot = sample["verify"]
-    attempt = 1 if sample["change"] == 100 else 2
+    attempt = 1 if seed else 2
     assert snapshot["round"] == attempt and snapshot["attempts"] == {sample["system"]: attempt}
     assert snapshot["level"] == "light" and not snapshot["partialPlatforms"]
 
@@ -147,8 +147,10 @@ def verify_archives(path, sample, archives):
     }
 
 
-def measure(path):
+def measure(path, *, seed=False):
     sample = load(path / "sample.json")
+    # 旧报告可按起点或暖轮目录复核，变化率始终只表示业务输入。
+    assert sample.get("seed", seed) is seed
     t = sample["times"]
     requests = load(path / "worker.json")
     archives = load(path / "archive.json")
@@ -195,7 +197,7 @@ def measure(path):
     assert sample["verify"]["privateCount"] == len(findings)
     assert sample["verify"]["complete"] and not sample["verify"]["failed"]
     verified = all(row["verified"] for row in findings.values())
-    if sample["change"] != 100:
+    if not seed:
         assert verified, "本机初始签名状态不一致"
     total = window(t["start"], t["verified"])
     assert all(sum(p[k] for p in phases.values()) == v for k, v in total.items())
@@ -206,7 +208,7 @@ def measure(path):
         routes=by_route(requests, t),
         startedAtMs=t["start"],
         verifiedAtMs=t["verified"],
-        verifyControls=verify_archives(path, sample, archives),
+        verifyControls=verify_archives(path, sample, archives, seed),
         copied=sample["copied"],
         uploaded=sample["uploaded"],
         signatureChecked=verified,

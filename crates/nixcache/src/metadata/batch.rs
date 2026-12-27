@@ -21,14 +21,15 @@ use super::{
     MetadataError::{self, Conflict, Unauthorized, Unavailable},
 };
 
-// 仅在已有成品或预检时起算，后续到达不会重置期限。取值依据见 Worker README 的本地测量。
+// 仅在已有成品或预检时起算，后续到达不会重置期限。取值依据见 Worker README 的实测。
 const WAIT: Duration = Duration::from_millis(20);
 const REUSE_WAIT: Duration = Duration::from_millis(5);
 
-// 允许一批重试或等待响应时，独立产物仍可完成一批。复用和发布各自限流。
+// 云端复测中，增加复用在途批次可减少长往返下的收尾等待。新产物保持原发布上限。
 const BATCHES: usize = 2;
+const REUSE_BATCHES: usize = 4;
 pub(crate) const PUBLICATION_WINDOW: usize = BATCH_LIMIT * BATCHES;
-pub(crate) const REUSE_WINDOW: usize = REUSE_LIMIT * BATCHES;
+pub(crate) const REUSE_WINDOW: usize = REUSE_LIMIT * REUSE_BATCHES;
 
 type Decision = Result<PublicationState, MetadataError>;
 
@@ -58,21 +59,26 @@ impl Queue {
         let (publish, submissions) = channel(BATCH_LIMIT);
         let (reuse, checks) = channel(REUSE_LIMIT);
         let publisher = client.clone();
-        spawn(run(submissions, BATCH_LIMIT, async move |items| {
+        spawn(run(submissions, BATCH_LIMIT, BATCHES, async move |items| {
             let batch = PublicationBatch {
                 identity: publisher.identity.clone(),
                 items,
             };
             publisher.call(Route::Batch, &batch).await
         }));
-        spawn(run(checks, REUSE_LIMIT, async move |items| {
-            let batch = ReuseBatch {
-                identity: client.identity.clone(),
-                batch_id: BuildIdentity::input_hash(&to_vec(&items).map_err(|_| Unavailable)?),
-                items,
-            };
-            client.call(Route::Reuse, &batch).await
-        }));
+        spawn(run(
+            checks,
+            REUSE_LIMIT,
+            REUSE_BATCHES,
+            async move |items| {
+                let batch = ReuseBatch {
+                    identity: client.identity.clone(),
+                    batch_id: BuildIdentity::input_hash(&to_vec(&items).map_err(|_| Unavailable)?),
+                    items,
+                };
+                client.call(Route::Reuse, &batch).await
+            },
+        ));
         Self {
             publish: Group(publish, WAIT),
             reuse: Group(reuse, REUSE_WAIT),
@@ -98,6 +104,7 @@ impl<T> Group<T> {
 async fn run<T>(
     queue: Receiver<Request<T>>,
     limit: usize,
+    concurrency: usize,
     send: impl AsyncFn(Vec<T>) -> Result<Vec<BatchResult>, MetadataError>,
 ) {
     let batches = stream::unfold(queue, |mut queue| async move {
@@ -113,7 +120,7 @@ async fn run<T>(
         Some((requests, queue))
     });
     batches
-        .for_each_concurrent(BATCHES, |batch| async {
+        .for_each_concurrent(concurrency, |batch| async {
             let (items, replies): (_, Vec<_>) =
                 batch.into_iter().map(|r| (r.item, r.reply)).unzip();
             dispatch(replies, send(items).await);

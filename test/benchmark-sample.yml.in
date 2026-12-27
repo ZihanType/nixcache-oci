@@ -1,0 +1,54 @@
+name: 隔离元数据基准
+on:
+  push:
+    branches: [bench/metadata-18-@STAMP@]
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+jobs:
+  sample:
+    runs-on: ubuntu-24.04
+    # 本机万条对照已有约 16 分钟的样本，按约三倍再留 Nix 安装和附件交付余量。
+    # 这是临时基准作业的保护值，超时须单列失败并复查起点。
+    timeout-minutes: 60
+    env:
+      SEED_RUN: '@SEED@'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v32
+        with:
+          extra_nix_config: |
+            sandbox = false
+      - uses: actions/download-artifact@v8
+        with:
+          run-id: '@BUILD@'
+          github-token: ${{ github.token }}
+          name: metadata-clients
+          path: clients
+      - uses: actions/download-artifact@v8
+        if: env.SEED_RUN != '-'
+        with:
+          run-id: '@SEED@'
+          github-token: ${{ github.token }}
+          name: benchmark-report-@ATTEMPT@
+          path: seed
+      - name: 核对安装和受信入口
+        run: |
+          nix --version
+          node --version
+          python3 --version
+          chmod +x clients/@CLIENT@
+      - name: 轻量验收与回执核对
+        env:
+          BENCHMARK_CREDENTIALS: ${{ secrets.NCW_BENCHMARK_18_@STAMP@ }}
+        run: node test/benchmark-job.mjs clients/@CLIENT@ @LABEL@ @SIZE@ @CHANGE@ @SEED@ @SHA256@ @ATTEMPT@
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: benchmark-report-${{ github.run_attempt }}
+          retention-days: 1
+          path: report.bin
+          if-no-files-found: error

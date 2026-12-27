@@ -1,6 +1,5 @@
 """按真实 Nix 构建、捕获、加密交付、续期、轻量验收以及独立复制测量一次。"""
 
-import base64
 import hashlib
 import json
 import subprocess
@@ -11,30 +10,32 @@ from urllib.request import Request, urlopen
 
 from streaming import proxy
 
+# 一次本机 Nix 命令和一次代理启动分别预留 10 分钟，容纳大索引分页及 200 ms 注入延迟。
+# 回环只传一份加密回执，取 1 分钟保护时间。超时即排除本次测试，不用作速度判据。
+LOCAL_TIMEOUT = 10 * 60
+RECEIPT_TIMEOUT = 60
+
 
 def now():
     return time.time_ns() // 1_000_000
 
 
-def benchmark(binary, env, check, packages, calls, downloads, blobs, tags, manifests, ids):
+def benchmark(binary, env, check, packages, calls, downloads):
     root = Path(env["TEST_OUTPUT"])
     keys = Path(env["TEST_KEY_DIR"])
     size, change, latency = (int(env[k]) for k in ("TEST_SIZE", "TEST_CHANGE", "TEST_LATENCY"))
     seed = env["TEST_SEED"] == "-"
-    attempt = "1" if seed else "2"
+    # 回环使用固定运行的两个尝试。云端每个样本保留签名作业的真实身份。
+    attempt = env.get("TEST_ACTIONS_ATTEMPT", "1" if seed else "2")
     if seed:
         check("init")
     else:
-        state = json.loads((Path(env["TEST_SEED"]) / "registry.json").read_text())
-        for mapping, key in ((blobs, "blobs"), (manifests, "manifests")):
-            mapping.update({k: base64.b64decode(v) for k, v in state[key].items()})
-        tags.update(state["tags"])
-        ids.update(state["ids"])
+        packages.restore_registry(Path(env["TEST_SEED"]) / "registry.json")
 
     identity = root / "input"
     env.update(
         GITHUB_ACTIONS="true",
-        GITHUB_REPOSITORY="example/ci",
+        GITHUB_REPOSITORY=env.get("TEST_ACTIONS_REPO", "example/ci"),
         GITHUB_RUN_ID=env["TEST_RUN"],
         GITHUB_RUN_ATTEMPT=attempt,
         NIXCACHE_METADATA_URL=env.pop("TEST_METADATA"),
@@ -43,9 +44,11 @@ def benchmark(binary, env, check, packages, calls, downloads, blobs, tags, manif
         NIXCACHE_ARTIFACT_KEY=(keys / "artifact").read_text(),
         NIX_CONFIG=env["NIX_CONFIG"] + "\nsandbox = false\n",
     )
+    if "TEST_ACTIONS_REF" in env:
+        env.update(NIXCACHE_SOURCE_REF=env["TEST_ACTIONS_REF"], NIXCACHE_OPERATIONS=str(root / "operations"))
 
     def nix(*args):
-        return subprocess.check_output(["nix", *args], env=env, text=True, timeout=600)
+        return subprocess.check_output(["nix", *args], env=env, text=True, timeout=LOCAL_TIMEOUT)
 
     system = env["NIXCACHE_SYSTEM"] = nix("eval", "--raw", "--impure", "--expr", "builtins.currentSystem")
     # 一组一个根和 99 份不同的运行依赖。变化时替换根及相应数量的源码。
@@ -58,7 +61,7 @@ def benchmark(binary, env, check, packages, calls, downloads, blobs, tags, manif
       inputs = builtins.genList (j: builtins.toFile "bench-input"
         ("@nonce@-" + toString i + "-" + toString j + (if j < @altered@ then "-new" else ""))) 99;
     }) @count@""".replace("@system@", system)
-        .replace("@nonce@", env["TEST_RUN"])
+        .replace("@nonce@", env.get("TEST_INPUT_NONCE", env["TEST_RUN"]))
         .replace("@count@", str(size // 100))
         .replace("@change@", str(0 if seed else change))
         .replace("@altered@", str(0 if seed else max(0, change - 1)))
@@ -102,7 +105,7 @@ def benchmark(binary, env, check, packages, calls, downloads, blobs, tags, manif
     registered = now()
     writer = dict(env, NIXCACHE_SIGNING_KEY_FILE=str(keys / "secret"))
     # 代理加载大索引也要承受注入的网络延迟。超时仅拦截卡死，不用于判定性能。
-    with proxy(binary, writer, "--build-targets", manifest, "--build-session", session, timeout=600):
+    with proxy(binary, writer, "--build-targets", manifest, "--build-session", session, timeout=LOCAL_TIMEOUT):
         hook = (session / "hook").read_text().strip()
         ready = now()
         actual = nix(*build, "--option", "post-build-hook", hook)
@@ -115,11 +118,11 @@ def benchmark(binary, env, check, packages, calls, downloads, blobs, tags, manif
     sealed = root / "receipt.enc"
     check("artifact", "seal", "receipt", receipt, sealed)
     remote = env["TEST_ROUNDS"] + "/receipt"
-    with urlopen(Request(remote, data=sealed.read_bytes(), method="PUT"), timeout=60) as response:
+    with urlopen(Request(remote, data=sealed.read_bytes(), method="PUT"), timeout=RECEIPT_TIMEOUT) as response:
         assert response.status == 201
     incoming = root / "incoming"
     incoming.mkdir()
-    with urlopen(remote, timeout=60) as response:
+    with urlopen(remote, timeout=RECEIPT_TIMEOUT) as response:
         (incoming / f"receipt-{system}.enc").write_bytes(response.read())
     received = now()
     env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps({system: int(attempt)})
@@ -165,27 +168,30 @@ def benchmark(binary, env, check, packages, calls, downloads, blobs, tags, manif
     uploaded = {k for k, outcome in data["outcomes"].items() if outcome["kind"] == "uploaded"}
     assert probe in uploaded
     assert sorted(downloads) == sorted(private[k]["entry"]["nar_digest"] for k in uploaded)
-    if seed:
-        encoded = lambda d: {k: base64.b64encode(v).decode() for k, v in d.items()}
-        (root / "registry.json").write_text(
-            json.dumps({"blobs": encoded(blobs), "tags": tags, "manifests": encoded(manifests), "ids": ids})
-        )
-    else:
+    if seed or "TEST_ACTIONS_REF" in env:
+        # 下一次真实运行必须也能取得此前所有探针与变更前后的归档。
+        packages.save_registry(root / "registry.json")
+    if not seed:
         original = json.loads((Path(env["TEST_SEED"]) / "receipt.json").read_text())["capture"]["private"]
         assert set(private) - set(original) == uploaded
         evidence = json.loads((session / "reused.json").read_text())
         assert all(row["verified"] for key, row in evidence.items() if key != probe)
         assert {key for key, row in evidence.items() if row["covered"]} == set(private) & set(original)
-    # 计时之外从独立代理实际取得第一个根及全部依赖，核验签名和原始内容。
-    downloads.clear()
-    with TemporaryDirectory() as tmp, proxy(binary, env, timeout=600) as (url, _):
-        store = f"local?root={tmp}"
-        target = plan[0]["outputs"]["out"]
-        key = ["--option", "trusted-public-keys", env["NIXCACHE_PUBLIC_KEY"]]
-        nix("copy", "--from", url, "--to", store, *key, target)
-        nix("store", "verify", "--store", store, "--sigs-needed", "1", *key, target)
-        assert (Path(tmp) / target.lstrip("/")).read_bytes() == Path(target).read_bytes()
-        assert private[Path(target).name[:32]]["entry"]["nar_digest"] in downloads
+    if "TEST_ACTIONS_REF" in env:
+        # 云端计费窗口仅包含本轮构建和轻量验收，不叠加计时外独立复制。
+        assert len(uploaded) == (size if seed else size * change // 100) + 1
+        assert stats["level"] == "light" and stats["complete"]
+    else:
+        # 计时之外从独立代理实际取得第一个根及全部依赖，核验签名和原始内容。
+        downloads.clear()
+        with TemporaryDirectory() as tmp, proxy(binary, env, timeout=LOCAL_TIMEOUT) as (url, _):
+            store = f"local?root={tmp}"
+            target = plan[0]["outputs"]["out"]
+            key = ["--option", "trusted-public-keys", env["NIXCACHE_PUBLIC_KEY"]]
+            nix("copy", "--from", url, "--to", store, *key, target)
+            nix("store", "verify", "--store", store, "--sigs-needed", "1", *key, target)
+            assert (Path(tmp) / target.lstrip("/")).read_bytes() == Path(target).read_bytes()
+            assert private[Path(target).name[:32]]["entry"]["nar_digest"] in downloads
     times = {
         "start": created,
         "registered": registered,
@@ -199,6 +205,9 @@ def benchmark(binary, env, check, packages, calls, downloads, blobs, tags, manif
         "verified": verified,
     }
     sample = {
+        "run": env["TEST_RUN"],
+        "attempt": attempt,
+        "seed": seed,
         "paths": size,
         "change": change,
         "delayMs": latency,
@@ -210,6 +219,6 @@ def benchmark(binary, env, check, packages, calls, downloads, blobs, tags, manif
         "times": times,
         "input": identity.read_text(),
         "system": system,
-        "copied": len(downloads),
+        "copied": None if "TEST_ACTIONS_REF" in env else len(downloads),
     }
     (root / "sample.json").write_text(json.dumps(sample))

@@ -103,6 +103,8 @@ def configure(root, tools, source):
             for name in (
                 "test/cache-e2e.py",
                 "test/metadata-jwks.mjs",
+                "test/metadata-fixture.mjs",
+                "test/streaming.py",
                 "test/benchmark.py",
                 "test/benchmark.mjs",
                 "crates/nixcache-worker/vite.config.ts",
@@ -192,9 +194,8 @@ def prepare_probe(root):
     subprocess.run([*nix, "store", "sign", "--key-file", root / "secret", path], check=True)
 
 
-def run(root, tools, version, size, change, latency):
+def run(root, tools, version, size, change, latency, *, staging=False):
     seed = root / f"{version}-seed-{size}"
-    staging = change == 100
     directory = seed if staging else root / f"{version}-{size}-{change}-{latency}"
     if (directory / "ok").is_file():
         return True
@@ -224,7 +225,7 @@ def run(root, tools, version, size, change, latency):
     save(directory / "run.json", {"start": start, "finish": time.time_ns(), "status": result.returncode})
     if not result.returncode:
         try:
-            metrics = measure(directory)
+            metrics = measure(directory, seed=staging)
         except (AssertionError, ValueError, KeyError, FileNotFoundError):
             # 证据不齐的样本与命令失败同样保留，继续跑其余独立样本。
             with (directory / "log").open("a") as log:
@@ -280,7 +281,7 @@ def main():
         configure(root, tools, args.replay_from)
         deferred = reuse_baseline(root, args.replay_from, sizes, changes, delays) if args.reuse_baseline else set()
         prepare_probe(root)
-        seeds = {pool.submit(run, root, tools, v, n, 100, 0): (v, n) for n in sizes for v in VERSIONS}
+        seeds = {pool.submit(run, root, tools, v, n, 0, 0, staging=True): (v, n) for n in sizes for v in VERSIONS}
         # 在种子准备期间先测量已有的起点。同一条件的两版尽量相邻排队。
         pending = set(seeds)
         remaining = set()

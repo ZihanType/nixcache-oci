@@ -2,12 +2,10 @@
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile} from 'node:fs/promises';
-import {request} from 'node:http';
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
-import {setTimeout as delay} from 'node:timers/promises';
 import {promisify} from 'node:util';
-import {endpoint, localMetadata} from './metadata-fixture.mjs';
+import {localMetadata, measurementGateway, receiptService} from './metadata-fixture.mjs';
 
 const [output, worker, binary, seed, size, change, latency] = process.argv.slice(2);
 const calls = [];
@@ -39,29 +37,8 @@ try {
   await writeFile(join(output, 'database'), database);
   claims.run_id = await readFile(join(keyDir, 'run-id'), 'utf8');
   claims.run_attempt = staging ? '1' : '2';
-  let sealed;
-  const rounds = await endpoint(t, async (req,res) => {
-    if (req.method === 'GET') return res.end(sealed);
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    sealed = Buffer.concat(chunks);
-    assert.ok(!sealed.includes('/nix/store/') && sealed.includes('nixcache-artifact-v1'));
-    res.writeHead(201).end();
-  });
-  const gateway = await endpoint(t, async (req,res) => {
-    const start = Date.now();
-    if (+latency) await delay(+latency);
-    const headers = {...req.headers, 'x-test-usage':'benchmark'};
-    const upstream = request(url + req.url, {method:req.method, headers}, response => {
-      const cost = JSON.parse(response.headers['x-test-usage'] ?? 'null');
-      calls.push({start, end:Date.now(), route:req.url, status:response.statusCode, cost});
-      if (response.headers['x-nixcache-d1']) res.setHeader('x-nixcache-d1', response.headers['x-nixcache-d1']);
-      res.writeHead(response.statusCode);
-      response.pipe(res);
-    });
-    upstream.on('error', () => res.destroy());
-    req.pipe(upstream);
-  });
+  const rounds = await receiptService(t);
+  const gateway = await measurementGateway(t, url, calls, +latency);
   await promisify(execFile)('python3', ['test/cache-e2e.py', binary, '--benchmark'], {
     env: {
       PATH:process.env.PATH, TMPDIR:process.env.TMPDIR, HOME:directory, TEST_RUN:claims.run_id,
@@ -78,6 +55,7 @@ try {
 }
 const sample = JSON.parse(await readFile(join(output, 'sample.json')));
 assert.equal(sample.paths, +size);
-assert.equal(sample.uploaded, +size * change / 100 + 1, '真实上传包含独立探针');
+assert.equal(sample.seed, staging);
+assert.equal(sample.uploaded, (staging ? +size : +size * change / 100) + 1, '真实上传包含独立探针');
 assert.equal(sample.verify.level, 'light');
 assert.equal(sample.verify.complete, true);
