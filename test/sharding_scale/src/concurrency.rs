@@ -179,6 +179,7 @@ pub async fn simulate_concurrent_delta_and_compaction(
             let origin = Some(OriginMetadata {
                 run_id: Some(1001),
                 job_id: Some(format!("job-runner-{builder_id}")),
+                ..Default::default()
             });
             let mut new_sub_entries = new_sub_entries;
             for entry in new_sub_entries.values_mut() {

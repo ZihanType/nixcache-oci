@@ -15,6 +15,7 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream::BoxStream};
+use serde_json::to_string;
 
 use crate::TransportError;
 
@@ -87,6 +88,7 @@ impl UploadJournal {
             journal: self.clone(),
             id,
             bytes: 0,
+            timeline: Vec::new(),
             finished: false,
         }
         .boxed())
@@ -112,6 +114,7 @@ struct CountingStream {
     journal: UploadJournal,
     id: String,
     bytes: u64,
+    timeline: Vec<(u128, u64)>,
     finished: bool,
 }
 impl CountingStream {
@@ -119,8 +122,10 @@ impl CountingStream {
         if !self.finished {
             self.finished = true;
             self.journal.write(&format!(
-                "{{\"event\":\"end\",\"id\":\"{}\",\"body_bytes\":{}}}\n",
-                self.id, self.bytes
+                "{{\"event\":\"end\",\"id\":\"{}\",\"body_bytes\":{},\"timeline\":{}}}\n",
+                self.id,
+                self.bytes,
+                to_string(&self.timeline)?
             ))?;
         }
         Ok(())
@@ -132,7 +137,16 @@ impl Stream for CountingStream {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match self.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(bytes))) => {
-                self.bytes += bytes.len() as u64;
+                // 同毫秒的分块合并，跨越构建结束时刻的请求只把已消费部分计入构建期间。
+                let n = bytes.len() as u64;
+                self.bytes += n;
+                if let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH) {
+                    let ms = elapsed.as_millis();
+                    match self.timeline.last_mut() {
+                        Some((at, total)) if *at == ms => *total += n,
+                        _ => self.timeline.push((ms, n)),
+                    }
+                }
                 Poll::Ready(Some(Ok(bytes)))
             }
             Poll::Ready(None) => {
@@ -206,6 +220,10 @@ mod tests {
             131_072
         );
         assert_ne!(ends[0]["id"], ends[1]["id"]);
+        for entry in ends {
+            assert_eq!(entry["timeline"][0][1], 65_536);
+            assert!(entry["timeline"][0][0].is_u64());
+        }
     }
     #[tokio::test]
     async fn empty_journal_is_valid_zero_and_stream_counts_only_successful_chunks() {

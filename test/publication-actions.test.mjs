@@ -77,6 +77,8 @@ for (const outcome of ['complete','partial','empty']) {
     put('raw',raw);
     put('input-id','test');
     put('reused.json','{}');
+    put('stream.jsonl','');
+    put('receipt.json',raw);
     if (observe) put('reuse-evidence.json','{"before":[]}');
     Object.assign(env,{NIXCACHE_SYSTEM:'x86_64-linux',NIXCACHE_BUILD_SESSION:dir,INPUT_ID_FILE:join(dir,'input-id'),
       NIXCACHE_METADATA_CACHE_DIR:join(dir,'metadata'),NIXCACHE_OUTPUT_RECEIPT:join(dir,'receipt-x86_64-linux.json'),
@@ -102,7 +104,8 @@ for (const outcome of ['complete','partial','empty']) {
     assert.equal(record.status,0,record.stderr);
     assert.deepEqual(JSON.parse(read('observation.enc')),{
       measuredAt:'2026-11-30T16:00:00.000Z',purpose:'prewarm',
-      platforms:[{system:'x86_64-linux',paths:[]}],missing:[]});
+      platforms:[{system:'x86_64-linux',paths:[],timing:{buildMs:null,finishMs:null,uploadBytes:null,
+        overlapMs:null,latencyMs:[],unknown:0}}],missing:[]});
   });
 }
 

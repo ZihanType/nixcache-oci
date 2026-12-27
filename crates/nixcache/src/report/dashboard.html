@@ -55,13 +55,49 @@ function render(){
     const g=group('构建复用');const field=$('unit').value;
     for(const [k,title,color] of [['coverage','私有覆盖率',blue],['private','私有实际复用率',teal],['all','全部实际复用率',gold]])
       graph(g,rows,title,r=>r[field][k],rate,color);
+    const total=k=>(field==='bytes'?bytes:count)(rows.reduce((sum,r)=>sum+(r[field].counts[k]??0),0));
+    add(main,'p','同轮跨机 '+total('crossRunner')+'，重跑 '+total('rerun')+'。两者都计入私有实际复用。');
     const unknown=rows.reduce((sum,r)=>sum+r[field].counts.unknown,0);
     add(main,'p','来源未知且计入分母的新增量为 '+(field==='bytes'?bytes:count)(unknown)+'。复用率排除本机已有路径、探针和验收下载。');
+  }
+  const fmt=(n,f=String)=>Number.isFinite(n)?f(n):'未知';
+  const ms=n=>fmt(n,v=>v+' ms');
+  const sample=r=>r.day+' · 运行 '+r.run+' · 尝试 '+fmt(r.attempt);
+  const timing=(data.timing??[]).filter(r=>between(r)&&($('platform').value==='all'||r.platform===$('platform').value)&&
+    ($('purpose').value==='all'||r.purpose===$('purpose').value));
+  if(timing.length){
+    add(main,'h2','平台构建样本');
+    add(main,'p','同一报告内按相同输入和缓存基线分组。延迟仅统计已知起点的产物。');
+    for(const r of timing){
+      const panel=add(main,'article');
+      add(panel,'b',sample(r)+' · '+r.platform+' · 输入组 '+fmt(r.inputGroup)+' · 缓存组 '+fmt(r.cacheGroup));
+      add(panel,'p','构建 '+ms(r.buildMs)+'，期间上传 '+fmt(r.uploadBytes,bytes)+'，传输重叠 '+ms(r.overlapMs)+'，收尾 '+ms(r.finishMs));
+      add(panel,'p','可读延迟 P50 / P99　'+ms(r.latencyP50Ms)+' / '+ms(r.latencyP99Ms)+'，已知 '+r.known+'，未知 '+r.unknown);
+    }
   }
   if(data.uploads.length||data.inventory.length){
     const g=group('全局传输与存储');
     graph(g,data.uploads.filter(between),'每日上传量',r=>r.bytes,bytes,blue);
     graph(g,data.inventory.filter(between),'每日最近可核算占用',r=>r.bytes,bytes,teal);
+  }
+  if(data.usage?.some(between)){
+    add(main,'h2','Cloudflare 免费额度');
+    add(main,'p','项目流量按账户日额度折算，存储按项目单库和整个账户各自上限计算。采样有延迟，按窗口展示，不能累加。');
+    const quota=(n,p,f)=>fmt(n,f)+' ('+fmt(p,rate)+')';
+    for(const r of data.usage.filter(between)){
+      const panel=add(main,'article');
+      add(panel,'b',sample(r));
+      for(const [label,w] of [['本轮',r.round],['UTC 当日',r.daily]]){
+        if(!w)continue;
+        add(panel,'p',label+'　'+w.start+' 至 '+w.end+' · '+ms(w.durationMs));
+        for(const [name,x] of [['账户',w.account],['项目',w.project]]){
+          const cpu=x.requests===0?'无样本':ms(x.cpuP50Ms)+' / '+ms(x.cpuP99Ms);
+          add(panel,'p',name+'　请求 '+quota(x.requests,x.requestsPercent)+'，CPU P50 / P99 '+cpu+
+            '，D1 读 '+quota(x.rowsRead,x.rowsReadPercent)+'，写 '+quota(x.rowsWritten,x.rowsWrittenPercent)+
+            (w===r.daily?'，存储 '+quota(x.storageBytes,x.storagePercent,bytes):''));
+        }
+      }
+    }
   }
   if(!main.childElementCount && !data.retention.length)add(main,'p','当前查询范围内没有可用的观测记录。');
   if(data.retention.length){

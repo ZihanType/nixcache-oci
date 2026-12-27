@@ -46,7 +46,7 @@ test('存储故障详情保留在机器报告和日志，Summary 仅显示转义
   assert.doesNotMatch(summary, /private-object|socket-details/);
 });
 
-import { expectedUploadSources } from '../actions/report/summary.mjs';
+import { expectedUploadSources, uploadNames } from '../actions/report/summary.mjs';
 
 test('重跑复用任务只计入首次真实执行，重新上传分别统计', () => {
   const job = { name:'构建 aarch64-darwin', steps:[{name:'改名后仍应统计',conclusion:'success'}], started_at:'1', completed_at:'2' };
@@ -72,4 +72,14 @@ test('未分配 Runner 单列，运行过或缺少证据仍要求上传计量', 
     {...job,run_attempt:5,conclusion:'success'}], {buildPrefix:'Build'}, skipped);
   assert.deepEqual(skipped, ['x86_64-linux 上传（第 1 次运行）']);
   assert.deepEqual(sources.map(s=>s.key.at(-1)), ['2','3','4','5']);
+});
+
+test('公开上传报告拒绝把构建任务名中的配置或摘要当平台', () => {
+  const name = 'nixcache-upload-build-x86_64-linux-attempt-1';
+  assert.deepEqual(uploadNames([{artifacts:[{name},{name}]}]),[name]);
+  for (const suffix of ['my-private-workstation', 'a'.repeat(64), 'x86_64-private']) {
+    assert.deepEqual(uploadNames([{artifacts:[{name:'nixcache-upload-build-'+suffix+'-attempt-1'}]}]), []);
+    assert.throws(() => expectedUploadSources([{name:'Build '+suffix,run_attempt:1}], {buildPrefix:'Build'}),
+      {message:'未知构建平台'});
+  }
 });

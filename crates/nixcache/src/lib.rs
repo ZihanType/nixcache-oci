@@ -19,6 +19,7 @@ pub mod round;
 pub mod server;
 pub mod snapshot;
 pub mod summary;
+pub mod usage;
 mod verification;
 
 pub use error::{

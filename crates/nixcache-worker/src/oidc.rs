@@ -112,13 +112,20 @@ async fn credentials(req: &Request) -> Result<Claims, Failure> {
     verified(token, Date::now().as_millis() / 1000).await
 }
 
-pub(super) async fn authorize_gc(
+pub(super) async fn authorize_maintenance(
     req: &Request,
     env: &Env,
     identity: &MaintenanceIdentity,
+    purpose: &str,
 ) -> Result<(), Failure> {
     let claims = credentials(req).await?;
-    let workflow = env.var("NIXCACHE_GC_WORKFLOW_REF")?.to_string();
+    let gc = env.var("NIXCACHE_GC_WORKFLOW_REF")?.to_string();
+    let report = env.var("NIXCACHE_REPORT_WORKFLOW_REF")?.to_string();
+    let workflow = match purpose {
+        "inventory" if report != gc => report,
+        "gc" if report != gc => gc,
+        _ => return Err(Denied),
+    };
     let repo = env.var("NIXCACHE_REPO")?.to_string();
     let origin = req.url()?.origin().ascii_serialization();
     if claims.workflow_ref != workflow
@@ -129,7 +136,7 @@ pub(super) async fn authorize_gc(
         || claims.run_attempt != identity.run_attempt
         || repo.is_empty()
         || repo != identity.repo
-        || claims.aud != identity.audience(&origin, "gc")
+        || claims.aud != identity.audience(&origin, purpose)
     {
         return Err(Denied);
     }

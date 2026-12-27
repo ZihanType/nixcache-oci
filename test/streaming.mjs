@@ -140,3 +140,20 @@ test('平台收尾签发加密回执，整轮统一续期，失败重跑只沿�
   assert.ok(lost, '回环网关应丢弃首次冻结的成功响应');
   assert.deepEqual([...new Set(reads)], ['/v1/verify'], '验收重试只能查询首次冻结记录');
 });
+
+test('从独立 Store 核对构建前未命中、只查询、同轮跨机复制与下一轮复用',async t=>{
+  const { secret, trustedKey, issuer, url, requestToken, claims } = await fixture(t);
+  // 每次换一轮，让隔离 Store 的探针在宿主机上确实不存在。
+  claims.run_id = String(Date.now());
+  const rounds = await endpoint(t, (req,res) => {
+    claims.run_attempt = req.url.slice(1);
+    res.end();
+  });
+  await execute('python3', ['test/cache-e2e.py', process.env.NIXCACHE_BIN, '--measure'], {
+    env: {
+      ...process.env, ACTIONS_ID_TOKEN_REQUEST_URL: issuer + '/token?api-version=2',
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: requestToken, TEST_METADATA: url, TEST_ROUNDS: rounds, TEST_OBSERVATION_RUN: claims.run_id,
+      TEST_SIGNING_KEY: secret, TEST_PUBLIC_KEY: trustedKey,
+    },
+  });
+});

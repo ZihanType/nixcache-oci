@@ -26,6 +26,7 @@ env NIXCACHE_BIN="$target/debug/nixcache" npm test
 | `NIXCACHE_D1_ID` | Worker | 已单独创建的数据库 UUID，绑定名为 `DB` |
 | `NIXCACHE_WORKFLOW_REF` | Worker | 受信工作流的完整引用，如 `owner/ci/.github/workflows/build.yml@refs/heads/main` |
 | `NIXCACHE_GC_WORKFLOW_REF` | Worker | 回收专用工作流的完整引用，如 `owner/ci/.github/workflows/gc.yml@refs/heads/main`。未配置时拒绝回收 |
+| `NIXCACHE_REPORT_WORKFLOW_REF` | Worker | 只读盘点工作流的完整引用，如 `owner/ci/.github/workflows/report.yml@refs/heads/main`。与构建及回收工作流分开 |
 | `NIXCACHE_REPO` | 两端 | 目标缓存仓库，使用小写 `owner/repo` |
 | `NIXCACHE_PUBLIC_KEY` | 两端 | 固定的 Nix 缓存签名公钥。发布方从私钥推导公钥并核对，Worker 和只读代理分别验签 |
 | 代理 Action 的 `signing-key` | 发布作业 | 通过标准输入交给原生构建代理，排空并收尾后删除临时密钥文件 |

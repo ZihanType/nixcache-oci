@@ -30,7 +30,7 @@ struct Page {
 
 fn classify(name: &str, kind: Kind) -> Option<(&'static str, u64, Option<Purpose>)> {
     if matches!(kind, Kind::Reuse | Kind::Retention | Kind::Overview) {
-        // 历史观测记录仍在保留期内。同一运行多次发布只用最新一次，避免重复计数。
+        // 历史观测记录仍在保留期内。平台复用回执在聚合时按原尝试去重。
         if name == "nixcache-observation" {
             return Some(("observation.enc", 1, Some(Purpose::Observation)));
         }
@@ -43,6 +43,9 @@ fn classify(name: &str, kind: Kind) -> Option<(&'static str, u64, Option<Purpose
         }
     }
     if matches!(kind, Kind::Uploads | Kind::Overview) {
+        if let Some(n) = name.strip_prefix("nixcache-usage-report-attempt-") {
+            return Some(("usage-report.json", n.parse().ok()?, None));
+        }
         if let Some(n) = name.strip_prefix("nixcache-upload-report-attempt-") {
             return Some(("upload-report.json", n.parse().ok()?, None));
         }
@@ -103,8 +106,14 @@ pub(super) async fn actions(
             if item.expired {
                 continue;
             }
+            // 只有上传报告已经跨尝试累计。用量和观测记录分别保留各轮的实际窗口。
+            let round = if file == "upload-report.json" {
+                0
+            } else {
+                attempt
+            };
             let slot = selected
-                .entry((run.id, file))
+                .entry((run.id, file, round))
                 .or_insert((0, String::new(), purpose));
             if attempt > slot.0 {
                 *slot = (attempt, item.name, purpose);
@@ -121,7 +130,7 @@ pub(super) async fn actions(
     };
     let key = key.as_ref();
     let jobs = stream::iter(selected)
-        .map(|((id, file), (_, name, purpose))| async move {
+        .map(|((id, file, _), (attempt, name, purpose))| async move {
             let dir = tempdir().ok()?;
             let output = Command::new("gh")
                 .args([
@@ -146,13 +155,21 @@ pub(super) async fn actions(
                 return None;
             }
             let bytes = fs::read(path).ok()?;
-            if let Some(purpose) = purpose {
-                key?.read(bytes, purpose, repo, id).ok()
+            let mut value = if let Some(purpose) = purpose {
+                key?.read(bytes, purpose, repo, id).ok()?
             } else {
                 let value: Value = from_slice(&bytes).ok()?;
-                value.get("uploads")?;
-                Some(value)
-            }
+                let section = if file == "usage-report.json" {
+                    "cloudflare"
+                } else {
+                    "uploads"
+                };
+                value.get(section)?;
+                value
+            };
+            value.as_object_mut()?.insert("_run".into(), id.into());
+            value["_attempt"] = attempt.into();
+            Some(value)
         })
         .buffer_unordered(4)
         .collect::<Vec<_>>()

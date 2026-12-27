@@ -6,6 +6,7 @@ mod verification;
 
 use nixcache_core::{
     StoreHash,
+    gc::{InventoryRequest, VERSION_BATCH, Version},
     metadata::{
         BATCH_LIMIT, BuildIdentity, Change, ChangesPage, ChangesRequest, IndexPage, IndexRequest,
         LookupRequest, OfficialRequest, PrepareRequest, PublicationBatch, PublishRequest, Reader,
@@ -142,8 +143,8 @@ async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
     // 身份仅含仓库名、轮次、分支与输入摘要。发布和回收为引用集合与受控归档批次留出 256 KiB。
     let route = req.path();
     let limit = match route.as_str() {
-        "/v1/freeze" | "/v1/verify" | "/v1/index" | "/v1/changes" | "/v1/lookup"
-        | "/v1/publish-status" | "/v1/publish-close" => 4096,
+        "/v1/inventory" | "/v1/freeze" | "/v1/verify" | "/v1/index" | "/v1/changes"
+        | "/v1/lookup" | "/v1/publish-status" | "/v1/publish-close" => 4096,
         "/v1/gc" | "/v1/publish" | "/v1/prepare" | "/v1/official" => 256 * 1024,
         "/v1/batch" => BATCH_LIMIT * 256 * 1024,
         // D1 绑定单个值最大 2 MiB。只传上轮复用路径的去重哈希，不传回执。
@@ -170,6 +171,26 @@ async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
         let body: PublicationBatch = from_slice(&bytes).map_err(|_| Denied)?;
         oidc::authorize(&req, &env, &body.identity, "publish").await?;
         return publication::batch(&env, body).await;
+    }
+    if route == "/v1/inventory" {
+        let body: InventoryRequest = from_slice(&bytes).map_err(|_| Denied)?;
+        oidc::authorize_maintenance(&req, &env, &body.identity, "inventory").await?;
+        let after = body.after.as_ref().map_or("", |digest| digest.as_str());
+        // 仅返回生产路径还在引用的去重归档，不暴露路径或待回收操作。
+        let rows = env
+            .d1("DB")?
+            .prepare(
+                "SELECT digest, manifest_digest, compressed_size FROM archives a
+             WHERE digest > ?1 AND EXISTS (SELECT 1 FROM upload_ledger l WHERE l.digest = a.digest)
+             ORDER BY digest LIMIT ?2",
+            )
+            .bind(&[after.into(), (VERSION_BATCH as u32).into()])?
+            .all()
+            .await?;
+        if !rows.success() {
+            return Err(Service);
+        }
+        return Ok(Response::from_json(&rows.results::<Version>()?)?);
     }
     if route == "/v1/gc" {
         return gc::handle(&req, &env, &bytes).await;

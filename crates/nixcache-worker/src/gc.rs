@@ -19,7 +19,7 @@ struct DigestRow {
 
 pub(super) async fn handle(req: &Request, env: &Env, bytes: &[u8]) -> Result<Response, Failure> {
     let body: GcRequest = from_slice(bytes).map_err(|_| Denied)?;
-    oidc::authorize_gc(req, env, &body.identity).await?;
+    oidc::authorize_maintenance(req, env, &body.identity, "gc").await?;
     let db = env.d1("DB")?;
     let now = (Date::now().as_millis() / 1000) as i64;
     match body.operation {

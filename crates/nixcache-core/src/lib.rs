@@ -453,6 +453,7 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
             Some(OriginMetadata {
                 run_id: Some(12345),
                 job_id: Some("job1".to_string()),
+                ..Default::default()
             }),
         )
         .expect("test receipt should be constructible");
@@ -577,6 +578,7 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         let origin = OriginMetadata {
             run_id: Some(12),
             job_id: Some("job-a".to_string()),
+            ..Default::default()
         };
         let json = serde_json::to_string(&origin).expect("origin should serialize");
         assert_eq!(
@@ -590,6 +592,7 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
             OriginMetadata {
                 run_id: None,
                 job_id: None,
+                ..Default::default()
             }
             .validate_structure()
             .is_err()
@@ -598,6 +601,7 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
             OriginMetadata {
                 run_id: None,
                 job_id: Some(String::new()),
+                ..Default::default()
             }
             .validate_structure()
             .is_err()
@@ -626,6 +630,7 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
             Some(OriginMetadata {
                 run_id: Some(112),
                 job_id: Some("job-a-extra".to_string()),
+                ..Default::default()
             }),
         );
 

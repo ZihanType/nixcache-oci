@@ -2,7 +2,7 @@
 use std::{sync::Arc, time::Duration};
 
 use arc_swap::ArcSwap;
-use nixcache_core::{IndexEntry, NarDigest, StoreHash, lookup::NarRequest};
+use nixcache_core::{IndexEntry, StoreHash, lookup::NarRequest};
 
 use super::{error::ProxyIndexError, live::LiveIndex};
 
@@ -49,18 +49,15 @@ impl CacheIndex {
         result
     }
 
-    pub(super) async fn find_nar(
-        &self,
-        name: &str,
-    ) -> Result<Option<(NarDigest, Option<u64>)>, ProxyIndexError> {
+    pub(super) async fn find_nar(&self, name: &str) -> Result<Option<IndexEntry>, ProxyIndexError> {
         let request = NarRequest::new(name);
         let Some(hash) = request.hash() else {
             return Ok(None);
         };
-        Ok(self.lookup(hash.as_str()).await?.and_then(|entry| {
-            let size = entry.narinfo_meta.file_size;
-            request.resolve(entry).map(|digest| (digest, size))
-        }))
+        Ok(self
+            .lookup(hash.as_str())
+            .await?
+            .filter(|entry| entry.nar_basename() == name))
     }
 
     pub(super) fn public_key(&self) -> &str {

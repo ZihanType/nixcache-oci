@@ -59,6 +59,7 @@ export async function localMetadata(t, { sources = [], trustedKey = '', repo = '
     NIXCACHE_TEST_STATE: state, NIXCACHE_TEST_JWKS: JSON.stringify({ keys: [key] }),
     NIXCACHE_D1_ID: database, NIXCACHE_WORKFLOW_REF: workflow, NIXCACHE_REPO: repo,
     NIXCACHE_GC_WORKFLOW_REF: 'example/ci/.github/workflows/gc.yml@refs/heads/main',
+    NIXCACHE_REPORT_WORKFLOW_REF: 'example/ci/.github/workflows/report.yml@refs/heads/main',
     NIXCACHE_SOURCE_REFS: JSON.stringify(sources), NIXCACHE_PUBLIC_KEY: trustedKey,
   };
   await promisify(execFile)(cf, [

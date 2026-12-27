@@ -107,6 +107,7 @@ pub fn generate_index_entries(
             origin: Some(OriginMetadata {
                 run_id: Some(seed),
                 job_id: Some(format!("job-{}", (i % 128))),
+                ..Default::default()
             }),
         };
 

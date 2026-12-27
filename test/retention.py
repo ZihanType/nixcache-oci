@@ -117,6 +117,21 @@ def check_retention(binary, env, check, packages, writes, tags, manifests, creat
         final = publish(new)
         assert latest["retain_until"] > end
         check("publish-close")
+        inventory = root / "storage.json"
+        for purpose in ("build", "gc", "report"):
+            role(purpose)
+            check("inventory", "--output", inventory, success=purpose == "report")
+            usage = json.loads(inventory.read_text())["inventory"]
+            assert usage["complete"] == (purpose == "report")
+        assert usage["categories"][0]["objects"] == 4 and usage["categories"][1]["objects"] == 0
+        assert usage["categories"][2]["objects"] == 5
+        assert "元数据身份被拒绝" in check("gc", success=False)
+        packages.failure = "missing"
+        check("inventory", "--output", inventory, success=False)
+        partial = json.loads(inventory.read_text())["inventory"]
+        assert not partial["complete"] and partial["totalBytes"] > 0
+        packages.failure = None
+        role("build")
         with reader_proxy(binary, env) as url:
             store = f"local?root={root}/before"
             nix("copy", "--from", url, "--to", store, old)

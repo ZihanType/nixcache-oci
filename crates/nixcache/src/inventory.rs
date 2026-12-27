@@ -1,16 +1,16 @@
-// 统计路径独立于索引写入。兼容历史元数据，始终通过 HEAD 核实归档，不下载 NAR。
+// 独立核对 D1 活跃归档与 Packages 可读版本，始终通过 HEAD 核实归档，不下载 NAR。
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     num::NonZeroUsize,
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use nixcache_core::{SystemArch, timestamp};
+use nixcache_core::{SystemArch, gc::Version, timestamp};
 use nixcache_ghcr::{
-    ContentDigest, OciClient, OciError, ReqwestTransport, TransportError, ZstdCodec,
-    codec::decode_metadata, create_tokio_reqwest_client,
+    ContentDigest, OciClient, OciError, ReqwestTransport, TransportError,
+    create_tokio_reqwest_client, validate_nar,
 };
-use serde_json::{Value, from_slice, json, to_vec_pretty};
+use serde_json::{Value, from_slice, from_value, json, to_vec_pretty};
 use time::UtcDateTime;
 use tokio::fs;
 
@@ -18,8 +18,8 @@ use crate::{
     BuilderError,
     cli::ReadArgs,
     init::check_private_package,
+    metadata::MaintenanceClient,
     nix::filter::NixPathInfoItem,
-    options::DEFAULT_BASELINE_TAG,
     receipt::{check_entry, content, trust},
     retention::{invalid, private_required},
     server::read_index,
@@ -84,13 +84,13 @@ struct Object {
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 enum Kind {
     Manifest,
-    Metadata,
     Head,
 }
 type Task = (Kind, String);
 #[derive(Default)]
 struct Scan {
     objects: HashMap<String, Object>,
+    active: HashMap<String, Version>,
     queued: HashSet<Task>,
     pending: VecDeque<Task>,
     required: HashSet<String>,
@@ -188,7 +188,7 @@ impl Scan {
         let phase = if current { "production" } else { "history" };
         let failure = json!({"phase":phase,"reason":message,"operation":operation,"reference":id,"current":current,"stage":stage,"status":status,"attempts":attempts});
         if self.failures.len() < 10 {
-            eprintln!("[GHCR 统计失败] {failure}");
+            eprintln!("[GHCR 统计失败] {message}");
         }
         self.failures.push(failure);
     }
@@ -242,56 +242,25 @@ impl Scan {
                 media == "application/vnd.nixcache.nar.v1",
                 false,
             );
-            match media {
-                "application/vnd.nix.cache.root.v10+msgpack+zstd"
-                | "application/vnd.nix.cache.shard.v10+msgpack+zstd"
-                | "application/vnd.nixcache.upload-ledger.v2+msgpack+zstd" => {
-                    self.enqueue(Kind::Metadata, id, true)
-                }
-                _ if media.contains("nix")
-                    && ["root", "shard", "index", "ledger"]
-                        .iter()
-                        .any(|s| media.contains(s)) =>
-                {
-                    return Err(invalid("unsupported cache metadata"));
-                }
-                _ => {}
-            }
         }
         Ok(())
     }
 
-    fn metadata(&mut self, data: &Value, current: bool) -> Result<(), BuilderError> {
-        if let Some(items) = data["shards"].as_array() {
-            for item in items {
-                if item["entry_count"]
-                    .as_u64()
-                    .ok_or_else(|| invalid("invalid shard"))?
-                    > 0
-                {
-                    self.enqueue(Kind::Metadata, digest(&item["blob_digest"])?, true)
-                }
+    fn production(&mut self, versions: &[Version]) {
+        for row in versions {
+            let digest = row.digest.as_str();
+            self.remember(digest, row.compressed_size, true, true, false);
+            self.objects.get_mut(digest).expect("已登记归档").active = true;
+            let manifest = row.manifest_digest.as_str();
+            if self
+                .active
+                .insert(manifest.to_owned(), row.clone())
+                .is_some()
+            {
+                self.failure("同一清单对应多份归档", "manifest", manifest, true);
             }
-        } else if let Some(entries) = data["entries"].as_object() {
-            for entry in entries.values() {
-                let id = digest(&entry["nar_digest"])?;
-                let obj = self.objects.entry(id.to_owned()).or_default();
-                obj.nar = true;
-                obj.active |= current;
-            }
-        } else if let Some(nars) = data["nars"].as_object()
-            && data["uploads"].is_object()
-        {
-            for (id, entry) in nars {
-                ContentDigest::parse(id)?;
-                self.objects.entry(id.clone()).or_default().nar = true;
-                // GC 后历史账本仍然可以指向已回收的受控清单。
-                self.enqueue(Kind::Manifest, digest(&entry["manifest_digest"])?, current);
-            }
-        } else {
-            return Err(invalid("unknown cache metadata"));
+            self.enqueue(Kind::Manifest, manifest, true);
         }
-        Ok(())
     }
 
     fn accept(
@@ -321,11 +290,15 @@ impl Scan {
         let outcome = match record {
             Ok(Some((size, data))) => {
                 self.remember(&id, size, current, false, true);
-                if kind == Kind::Manifest {
-                    self.manifest(&data, current)
-                } else {
-                    self.metadata(&data, current)
+                if let Some(row) = self.active.get(&id) {
+                    let valid = from_value(data.clone()).is_ok_and(|manifest| {
+                        validate_nar(&manifest, &row.digest, row.compressed_size).is_ok()
+                    });
+                    if !valid {
+                        self.failure("生产清单与归档身份不符", "manifest", &id, true);
+                    }
                 }
+                self.manifest(&data, current)
             }
             Ok(None) => {
                 self.missing.insert(id.clone());
@@ -390,7 +363,7 @@ impl Scan {
         let mut categories = [
             ("A", "当前生产索引引用的 NAR", 0u64, 0usize),
             ("B", "其他可读取 NAR（历史、待删除或尚未发布）", 0, 0),
-            ("C", "当前索引、账本及其清单与配置", 0, 0),
+            ("C", "当前归档的受控清单与配置", 0, 0),
             ("D", "历史及其他可枚举内容与元数据", 0, 0),
         ];
         for obj in self.objects.values().filter(|o| o.exact) {
@@ -421,13 +394,6 @@ async fn read(oci: &Client, (kind, id): &Task) -> Result<Option<(u64, Value)>, B
             .await?
             .map(|(text, _)| Ok((text.len() as u64, from_slice(text.as_bytes())?)))
             .transpose(),
-        Kind::Metadata => {
-            let bytes = oci.blobs().get(id).await?;
-            let decoded =
-                ZstdCodec::decompress_limited(&bytes, oci.limits().max_index_uncompressed_bytes())
-                    .map_err(OciError::from)?;
-            Ok(Some((bytes.len() as u64, decode_metadata(&decoded)?)))
-        }
         Kind::Head => Ok(oci
             .blobs()
             .head_size(id)
@@ -453,18 +419,15 @@ pub async fn run(args: ReadArgs, request_budget: NonZeroUsize) -> Result<(), Bui
     let started = timestamp::precise_z(UtcDateTime::now());
     let api = oci.github()?;
     let mut scan = Scan::default();
-    let baseline = async || oci.manifests().get_with_digest(DEFAULT_BASELINE_TAG).await;
-    let mut initial = None;
-    if let Ok(Some((text, id))) = baseline().await {
-        scan.queued.insert((Kind::Manifest, id.clone()));
-        let value = from_slice(text.as_bytes())
-            .map(|v| Some((text.len() as u64, v)))
-            .map_err(BuilderError::from);
-        scan.accept((Kind::Manifest, id.clone()), value, true);
-        initial = Some(id);
+    let baseline = async || -> Result<_, BuilderError> {
+        Ok(Some(MaintenanceClient::new(&repo)?.inventory().await?))
+    };
+    let initial = baseline().await.ok().flatten();
+    if let Some(rows) = &initial {
+        scan.production(rows);
         scan.drain(&oci, true).await;
     } else {
-        scan.failure("生产索引不可读", "manifest", DEFAULT_BASELINE_TAG, true)
+        scan.failure("D1 生产归档不可读", "inventory", "", true)
     }
     let current_manifests = scan.required.clone();
     let page = async |number| -> Result<Vec<String>, BuilderError> {
@@ -523,12 +486,8 @@ pub async fn run(args: ReadArgs, request_budget: NonZeroUsize) -> Result<(), Bui
             current_manifests.contains(&id),
         )
     }
-    if let Some(id) = initial {
-        let end = baseline()
-            .await
-            .map(|v| v.map(|(_, id)| id))
-            .map_err(BuilderError::from);
-        scan.check_snapshot(&id, end, DEFAULT_BASELINE_TAG);
+    if let Some(rows) = initial {
+        scan.check_snapshot(&rows, baseline().await, "D1");
     }
     if let Some(items) = first {
         scan.check_snapshot(&items, page(1).await.map(Some), "1");
@@ -566,7 +525,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"layers":[]}"#))
             .mount(&server)
             .await;
-        // 九个对象跨两批。仅当足够再读一次索引时，报告才完整。
+        // 九个对象跨两批。仅当足够再读一次清单时，报告才完整。
         for limit in [3, 9, 10] {
             let cli = Cli::try_parse_from([
                 "builder",
@@ -607,11 +566,15 @@ mod tests {
             scan.drain(&client, false).await;
             let result = client
                 .manifests()
-                .get_with_digest("cache-index")
+                .get_with_digest("nixcache-initialized")
                 .await
                 .map(|v| v.map(|(text, _)| text))
                 .map_err(BuilderError::from);
-            scan.check_snapshot(&r#"{"layers":[]}"#.to_owned(), result, "cache-index");
+            scan.check_snapshot(
+                &r#"{"layers":[]}"#.to_owned(),
+                result,
+                "nixcache-initialized",
+            );
             let report = scan.report();
             assert_eq!(report["complete"], limit == 10);
             assert_eq!(report["categories"][1]["objects"], limit.min(9));
@@ -624,7 +587,7 @@ mod tests {
     #[test]
     fn snapshot_change_is_distinct_from_a_failed_read() {
         let mut scan = Scan::default();
-        scan.check_snapshot(&"initial", Ok(Some("changed")), "cache-index");
+        scan.check_snapshot(&"initial", Ok(Some("changed")), "nixcache-initialized");
         scan.check_snapshot(&"initial", Err(invalid("unavailable")), "1");
         let report = scan.report();
         assert_eq!(report["complete"], false);
@@ -640,20 +603,13 @@ mod tests {
         let id = format!("sha256:{}", "a".repeat(64));
         let old = format!("sha256:{}", "b".repeat(64));
         let mut scan = Scan::default();
-        scan.metadata(
-            &json!({"entries":{"x":{"nar_digest":id},"y":{"nar_digest":id}}}),
-            true,
+        scan.production(&[from_value(
+            json!({"digest":id,"compressed_size":20,"manifest_digest":old}),
         )
-        .unwrap();
+        .unwrap()]);
         scan.accept((Kind::Head, id.clone()), Ok(Some((20, Value::Null))), true);
-        scan.metadata(
-            &json!({"uploads":{},"nars":{&old:{"manifest_digest":old}}}),
-            false,
-        )
-        .unwrap();
-        assert!(!scan.required.contains(&old));
-        scan.accept((Kind::Head, old.clone()), Ok(None), false);
         scan.remember(&old, 100, false, true, false);
+        scan.accept((Kind::Head, old.clone()), Ok(None), false);
         scan.remember(&id, 20, false, true, false);
         let report = scan.report();
         assert_eq!(report["totalBytes"], 20);
@@ -662,20 +618,5 @@ mod tests {
         scan.remember(&id, 21, false, true, false);
         assert_eq!(scan.report()["complete"], false);
         assert_eq!(scan.report()["totalBytes"], 20);
-    }
-    #[test]
-    fn global_shards_are_scanned_and_missing_current_nar_is_an_error() {
-        let mut scan = Scan::default();
-        {
-            let version = 10;
-            let id = format!("sha256:{}", "a".repeat(64));
-            scan.manifest(&json!({"layers":[{"mediaType":format!("application/vnd.nix.cache.shard.v{version}+msgpack+zstd"),"digest":id,"size":10}]}),true).unwrap();
-            assert!(scan.queued.contains(&(Kind::Metadata, id)));
-        }
-        let id = format!("sha256:{}", "a".repeat(64));
-        scan.metadata(&json!({"entries":{"x":{"nar_digest":id}}}), true)
-            .unwrap();
-        scan.accept((Kind::Head, id), Ok(None), true);
-        assert_eq!(scan.report()["complete"], false);
     }
 }

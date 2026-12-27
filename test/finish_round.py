@@ -81,11 +81,15 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs):
         report = root / "build.json"
         receipt = root / "receipt.json"
 
+        uploads = root / "nixcache-uploads"
+        uploads.mkdir()
+
         def registered(label):
             manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system,
                 runId=env["GITHUB_RUN_ID"], runAttempt=env["GITHUB_RUN_ATTEMPT"],
                 inputId=identity.read_text(), targets=plan)))
-            return proxy(binary, dict(env, NIXCACHE_SIGNING_KEY_FILE=secret),
+            return proxy(binary, dict(env, NIXCACHE_SIGNING_KEY_FILE=secret, RUNNER_NAME=label,
+                         NIXCACHE_UPLOAD_JOURNAL=str(uploads / 'stream.jsonl')),
                          "--build-targets", manifest, "--build-session", root / label)
 
         def capture(label, ok=True):
@@ -101,10 +105,22 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs):
                 assert response.status == 200
             env["GITHUB_RUN_ATTEMPT"] = str(attempt)
 
+        started = time.time_ns() // 1_000_000
         with registered("first"):
             # 故意不发通知，所有源码、工具及目标输出只能在收尾补齐。
             report.write_text(nix("build", "--json", "--offline", "--no-link", "--expr", expr))
             data = capture("first")
+        assert all("." in item["entry"]["added"] for item in data["capture"]["private"].values())
+        summary = root / "summary"
+        (root / f"receipt-{system}.json").write_bytes(receipt.read_bytes())
+        (root / "reuse-evidence.json").write_text(json.dumps(
+            dict(before=[], copies={}, startedAtMs=started, finishedAtMs=started+1)))
+        subprocess.run(["node", "actions/capture/sample.mjs"], check=True, env=dict(
+            env, RUNNER_TEMP=tmp, NIXCACHE_BUILD_SESSION=str(root / "first"), GITHUB_STEP_SUMMARY=str(summary)))
+        public = summary.read_text()
+        assert all(value not in public for value in ("/nix/store/", "sha256:", "private-", env["NIXCACHE_ARTIFACT_KEY"]))
+        timing = json.loads((root / "sample.json").read_text())["timing"]
+        assert timing["unknown"] == 3 and timing["uploadBytes"] == 0 and timing["finishMs"] > 0
         assert len(data["capture"]["paths"]) == 4
         assert len(data["capture"]["runtime"]) == 3
         assert all(o["kind"] == "uploaded" for o in data["outcomes"].values())
@@ -179,8 +195,20 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs):
         # 在相同宿主用不同的已登记平台复用同一批已实现依赖。探针与回执必须各自独立。
         original = system
         system = env["NIXCACHE_SYSTEM"] = "aarch64-linux" if original != "aarch64-linux" else "x86_64-linux"
-        with registered("second"):
+        with registered("second") as (url, query):
+            target = data["capture"]["roots"][0]
+            assert query(Path(target).name[:32] + ".narinfo") == 200
+            store = f"local?root={root}/copy"
+            nix("copy", "--from", url, "--to", store, "--option", "trusted-public-keys", env["NIXCACHE_PUBLIC_KEY"], target)
+            nix("store", "verify", "--store", store, "--option", "trusted-public-keys", env["NIXCACHE_PUBLIC_KEY"], "--sigs-needed", "1", target)
             data2 = capture("second")
+            assert data2["origin"]["run_attempt"] == 2
+            assert data2["origin"]["runner_id"] != data["origin"]["runner_id"]
+            active = json.loads((root / "second" / "reused.json").read_text())
+            for item in data["capture"]["runtime"]:
+                key = Path(item).name[:32]
+                assert active[key][3:] == [True, True]
+                assert data2["capture"]["private"][key]["entry"]["origin"] == data["origin"]
         assert sorted(o["kind"] for o in data2["outcomes"].values()) == ["reused"] * 3 + ["uploaded"]
         for key, stored in data2["capture"]["private"].items():
             if key in data["capture"]["private"]:

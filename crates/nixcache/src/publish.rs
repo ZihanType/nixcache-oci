@@ -5,7 +5,7 @@ use std::{fs::OpenOptions, path::Path};
 
 use nixcache_core::{
     IndexEntry, NarDigest, OriginMetadata, SystemArch,
-    metadata::{OfficialEvidence, PublicationState, verified_content},
+    metadata::{BuildIdentity, OfficialEvidence, PublicationState, verified_content},
     validate_store_path,
 };
 use nixcache_ghcr::{OciClient, OciError, ReqwestTransport};
@@ -75,6 +75,21 @@ pub struct Publisher {
 }
 
 impl Publisher {
+    pub(crate) fn origin(&self) -> Result<OriginMetadata, PublishError> {
+        let id = self.metadata.identity();
+        Ok(OriginMetadata {
+            run_id: Some(id.run_id.parse().map_err(|_| Configuration)?),
+            run_attempt: Some(id.run_attempt.parse().map_err(|_| Configuration)?),
+            // 不同平台的托管 Runner 允许重名。只保留机器标识散列，缺名时不认定跨机。
+            runner_id: Env::get("RUNNER_NAME").map(|name| {
+                let os = Env::get("RUNNER_OS").unwrap_or_default();
+                let arch = Env::get("RUNNER_ARCH").unwrap_or_default();
+                BuildIdentity::input_hash(format!("{os}\0{arch}\0{name}").as_bytes())
+            }),
+            job_id: Env::get("GITHUB_JOB"),
+        })
+    }
+
     #[cfg(feature = "test-ghcr")]
     pub async fn from_actions(
         input: &Path,
@@ -184,16 +199,7 @@ impl Publisher {
             .map_err(|_| Integrity)?;
         let item = &items[0];
         verify_private(item, &self.key).map_err(|_| Integrity)?;
-        let origin = OriginMetadata {
-            run_id: Some(
-                self.metadata
-                    .identity()
-                    .run_id
-                    .parse()
-                    .map_err(|_| Configuration)?,
-            ),
-            job_id: Env::get("GITHUB_JOB"),
-        };
+        let origin = self.origin()?;
         let exported =
             ParallelExporter::export_single_item_stream(item, &self.oci, self.system, Some(origin))
                 .await

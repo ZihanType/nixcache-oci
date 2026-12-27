@@ -19,6 +19,7 @@ use nixcache::{
     retention::run_retained_gc,
     round, server, snapshot,
     summary::write_package_deletion_summary,
+    usage,
 };
 use nixcache_ghcr::create_tokio_reqwest_client;
 use serde_json::to_string_pretty;
@@ -54,6 +55,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let metadata = matches!(
         cli.command,
         Commands::Metadata { .. }
+            | Commands::Inventory { .. }
+            | Commands::Usage { .. }
             | Commands::Gc(_)
             | Commands::Capture { .. }
             | Commands::FinishRound { .. }
@@ -103,6 +106,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 .await?;
             println!("{{\"entries\":{}}}", index.entries.len());
         }
+        Commands::Usage { output, since } => usage::run(&output, since.as_deref()).await?,
         Commands::Inventory {
             read,
             request_budget,

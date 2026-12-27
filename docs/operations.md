@@ -66,7 +66,7 @@ steps:
 
 其他机器运行 `nixcache artifact import-key /path/to/private/artifact-key.age`，输入密码后即可用 `nixcache artifact decrypt receipt.enc --output receipt.json`。无本地凭据库时，解密命令追加 `--backup /path/to/private/artifact-key.age`，每次交互输入密码。Linux 使用 `secret-tool` 连接凭据库。
 
-对涉及私有材料的 Action 传入 `artifact-key: ${{ secrets.NIXCACHE_ARTIFACT_KEY }}`。加密输入和平台回执保留一天，加密验收快照保留两天，GC 明细和失败诊断加密保留七天，上传汇总、加密存储盘点和加密观测记录保留 30 天。用 `nixcache artifact seal inputs` 与 `nixcache artifact open inputs` 传递构建输入，标识仅保存在 Runner 本地文件中。
+对涉及私有材料的 Action 传入 `artifact-key: ${{ secrets.NIXCACHE_ARTIFACT_KEY }}`。加密输入保留一天，平台回执和加密验收快照保留两天，GC 明细和失败诊断加密保留七天，公开用量和上传汇总、加密存储盘点和加密观测记录保留 30 天。用 `nixcache artifact seal inputs` 与 `nixcache artifact open inputs` 传递构建输入，标识仅保存在 Runner 本地文件中。计量日志只包含匿名请求编号、正文消费时间和字节数。
 
 ## 发布与验收
 
@@ -207,7 +207,7 @@ nixcache gc --retention-days 3 --dry-run --report-format human
 
 ## 上传计量
 
-给 `init`、`capture` 和 `gc` 设置 `metrics: 'true'` 可逐次保存计量。在独立的 `if: always()` 任务中调用 `report`，传入工作流使用的任务名。构建任务名默认形如 `Build x86_64-linux`，前缀可通过 `build-prefix` 配置。
+给 `init` 和 `gc` 设置 `metrics: 'true'` 可逐次保存计量。CI 构建代理从启动时即在 `$RUNNER_TEMP/nixcache-uploads/stream.jsonl` 记录 GHCR 请求体。停止代理后用 `if: always()` 上传这一个文件，附件名为 `nixcache-upload-build-<平台>-attempt-<尝试编号>`，保留 7 天。会话目录中的同名文件含私有路径，禁止上传。在独立的 `if: always()` 任务中调用 `report`，传入工作流使用的任务名。构建任务名默认形如 `Build x86_64-linux`，前缀可通过 `build-prefix` 配置。
 
 ```yaml
 permissions:
@@ -218,7 +218,6 @@ steps:
     with:
       kind: metrics
       build-prefix: Build
-      publish-job: 发布索引
 ```
 
 独立初始化工作流的 `report` 使用 `kind: metrics` 和 `prepare-job: 初始化缓存`，名称与初始化任务名一致。`actions/init` 在启用计量后会自动保存各次尝试的日志，包括失败重试。回收报告使用 `gc-job`。步骤可以自由改名。
@@ -227,8 +226,24 @@ steps:
 
 ## 存储盘点
 
-`nixcache inventory --output storage.json` 只支持 GHCR，需要可枚举包版本的读取权限。先读取已提交索引，再枚举历史版本，读取 v10 索引分片和 v2 账本。全包按摘要去重，元数据计压缩后大小，归档只发 HEAD。当前索引的归档、其他可读归档、当前元数据和历史元数据分别计量。仅历史账本引用的已删除清单允许返回 404。无引用孤立对象、服务端后台保留和上传中间数据不在可观测范围。
+`nixcache inventory --output storage.json` 通过独立的 Actions OIDC 身份读取 Worker 的 D1 活跃归档，核对 GHCR 可枚举版本和受控清单。Worker 绑定 `NIXCACHE_REPORT_WORKFLOW_REF`，与构建和回收身份分别配置。工作流授予 `id-token: write` 与 `packages: read`，向 `report` Action 提供 `kind: inventory`、`metadata-url`、`repo` 和 `artifact-key`。
+
+归档只发 HEAD，按压缩后摘要去重。单列生产 NAR、其他可读 NAR、生产归档的清单与配置、其他可枚举内容。无引用孤立对象、服务端后台保留和上传中间数据不在可观测范围。明细作为 `ghcr-storage-report-attempt-*` 加密保留 30 天。
 
 读取最多并发八项，最多枚举两百页，每页一百个版本。单次尝试最长九十秒，临时错误额外重读至多两次。报告开始和结束时核对生产入口与版本首页。预算耗尽、对象校验失败或扫描期间版本变化都会保存部分报告并退出失败。只有读取成功且内容不同时才报告变化。
 
-可用 `inventory --request-budget 60000` 或 `report` Action 的 `request-budget: '60000'` 调整单次统计的 HTTP 请求上限。该值必须是正整数，省略时沿用 30000 次。认证、分页、重定向、重试和最终复核共用预算，一个对象可能消耗多次请求。JSON 中的 `inventory.requests` 和 `inventory.requestBudget` 分别记录已用次数和上限。大型包可按历史用量留出余量，同时调整任务超时。上传计量不受此选项影响。
+可用 `inventory --request-budget 60000` 或 `report` Action 的 `request-budget: '60000'` 调整单次统计的 HTTP 请求上限。该值必须是正整数，省略时沿用 30000 次。GHCR 与 Packages 的认证、分页、重定向、重试和最终复核共用预算，一个对象可能消耗多次请求。JSON 中的 `inventory.requests` 和 `inventory.requestBudget` 分别记录已用次数和上限。大型包可按历史用量留出余量，同时调整任务超时。上传计量不受此选项影响。
+
+## 构建观测与免费额度
+
+启用 `NIXCACHE_OBSERVE=true`，在构建前按登记图记录已有路径。覆盖率固定在各平台代理启动时，内容以签名指纹核对。只有新增路径同时具备 Nix 复制事件、代理完整传输记录、本机私有签名和相符生产条目，才归入私有复用。同一次运行、同一尝试、不同 Runner 计作同轮跨机，较早尝试计作重跑。只查询、独立构建和来源不明的路径不会提高复用率。沿用旧平台回执只参加续期模拟。
+
+构建期间上传量按 HTTP 客户端消费请求体的毫秒时间与 Nix 构建区间求交，包含失败和重试。传输重叠时间取各请求首尾正文分块区间的并集，精度为毫秒。收尾等待从构建进程退出到平台回执生成，包括排空和补漏。可读延迟从构建完成通知到 D1 生产索引生效，漏通知、时钟倒退或无法归因的路径计入未知样本。探针不计入复用和延迟。
+
+`nixcache report overview --days 14 --html cache.html` 同时显示用途、平台、路径数、未压缩字节、时间分位数、上传量、存储和额度。使用相同报告内的运行与尝试编号匹配本轮窗口，按同一平台、输入组和缓存组对照多轮样本。缓存组核对捕获范围内的构建前覆盖和本地已有路径。分组序号仅在当前报告内有效。评估并发、合批和最大等待时间时同时核对样本数、整轮耗时与账户余量。
+
+独立统计作业向 `actions/report` 传入 `kind: usage`、`analytics-token`、`account-id`、`database-id` 和可选的 `worker-name`，对应原生命令 `nixcache usage --output usage-report.json` 的 `NIXCACHE_ANALYTICS_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`、`NIXCACHE_D1_ID`、`NIXCACHE_WORKER_NAME`。Worker 默认名为 `nixcache-metadata`。令牌只对目标账户授予 [Account Analytics Read](https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/api-token-auth/) 和 [D1 Metadata Read](https://developers.cloudflare.com/api/d1/methods/list/)。构建附带统计在验收后的独立作业启用 `measure-round: 'true'` 和 `continue-on-error: true`，使用 `actions: read` 读取当前尝试起点，相当于传入 `--since <RFC3339时刻>`。时间范围截止到统计开始，按秒查询，可能包含排队和并行请求。独立统计发生采集失败时保留部分报告并返回非零。
+
+使用 [Workers Analytics](https://developers.cloudflare.com/cloudflare-for-platforms/workers-for-platforms/configuration/observability/#analytics) 的 `workersInvocationsAdaptive` 请求总数及 CPU P50、P99（微秒转毫秒），[D1 Analytics](https://developers.cloudflare.com/d1/observability/metrics-analytics/) 的 `d1AnalyticsAdaptiveGroups` 读写行数和 D1 数据库清单的当前文件大小。账户查询不加项目筛选，项目分别按脚本名和数据库 UUID 查询。UTC 当日和构建窗口独立展示，数据可能有采样、延迟和同窗口内其他访问。缺字段、空响应、权限不足均标未知，明确的零请求无 CPU 样本。
+
+[Workers Free](https://developers.cloudflare.com/workers/platform/limits/) 每日 100000 请求，单次 CPU 上限 10 ms。[D1 Free](https://developers.cloudflare.com/d1/platform/pricing/) 每日读取 500 万行、写入 10 万行。[存储上限](https://developers.cloudflare.com/d1/platform/limits/) 为单库 500 MB、账户 5 GB，按十进制字节折算。窗口流量百分比以一天额度作参照，跨 UTC 零点时不能视为某天的实际占比。项目数据不代表账户余额。用量附件只保存数值和时段，保留 30 天。

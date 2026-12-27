@@ -6,6 +6,14 @@ use crate::{NarDigest, StoreHash, metadata::MaintenanceIdentity};
 /// 保留期与 0002 中的上传时间账本一致，按 UTC 整秒比较。
 pub const RETENTION_DAYS: u64 = 3;
 
+/// 只读盘点独立授权，不接收任何回收操作。
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryRequest {
+    pub identity: MaintenanceIdentity,
+    pub after: Option<NarDigest>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GcRequest {
@@ -58,7 +66,7 @@ pub struct Archive {
 /// 一个版本约 200 字节，单批 256 个留足 JSON 和 Worker 内存余量。
 pub const VERSION_BATCH: usize = 256;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Version {
     pub digest: NarDigest,

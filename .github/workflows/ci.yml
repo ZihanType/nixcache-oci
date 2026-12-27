@@ -251,6 +251,7 @@ jobs:
           chmod +x "$NIXCACHE_BIN"
           node test/streaming.mjs
           node test/test-retention.mjs
+          node test/usage.mjs
 
   ci-success:
     name: 3. CI Success Gate

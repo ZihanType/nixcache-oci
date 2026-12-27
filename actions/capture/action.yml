@@ -13,9 +13,6 @@ inputs:
   input-id-file:
     description: 仅在 Runner 上保存的本轮输入标识文件
     required: true
-  metrics:
-    description: 记录请求正文并上传本次尝试的计量
-    default: 'false'
   build-json:
     description: 本轮 nix build --json 或带 failedBuild 的失败报告
     required: true
@@ -104,12 +101,3 @@ runs:
         path: ${{ runner.temp }}/capture-diagnostic.enc
         retention-days: 7
         if-no-files-found: ignore
-    - name: 保存本次尝试的上传计量
-      if: always() && inputs.metrics == 'true'
-      continue-on-error: true
-      uses: actions/upload-artifact@v7
-      with:
-        name: nixcache-upload-build-${{ inputs.system }}-attempt-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/nixcache-uploads/*.jsonl
-        retention-days: 7
-        if-no-files-found: warn

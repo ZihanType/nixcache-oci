@@ -328,7 +328,29 @@ async fn serve_nar(
         Ok(result) => result,
         Err(e) => return read_failure(health.as_ref(), &e),
     };
-    if let Some((digest, size)) = result {
+    if let Some(entry) = result {
+        let digest = entry.nar_digest.clone();
+        let size = entry.narinfo_meta.file_size;
+        let live = state.index.live.clone();
+        // 常驻只读代理不保存复制历史。只有完整正文、匹配的闭包签名与 Nix 复制事件才能共同证明复用。
+        let observe = move |response: Response| {
+            if live.downloads.is_none() || response.status() != StatusCode::OK {
+                return response;
+            }
+            let (parts, body) = response.into_parts();
+            let mut bytes = 0;
+            let stream = body.into_data_stream().inspect_ok(move |chunk| {
+                bytes += chunk.len() as u64;
+                if Some(bytes) == size
+                    && let Some(hash) = entry.store_hash()
+                    && let Some(mut items) =
+                        live.downloads.as_ref().and_then(|items| items.lock().ok())
+                {
+                    items.insert(hash, entry.clone());
+                }
+            });
+            Response::from_parts(parts, Body::from_stream(stream))
+        };
         // 私有索引已记录压缩大小，无需为探测大小额外打开整包下载。
         if let Some(Extension(downloads)) = &downloads
             && !request.contains_key("range")
@@ -339,16 +361,18 @@ async fn serve_nar(
                 Arc::new(state.oci_client.clone()),
                 digest.as_str().to_owned(),
             );
-            return segmented(
-                downloads,
-                health.as_ref(),
-                source,
-                expected,
-                total,
-                traffic,
-                content_type_str,
-            )
-            .await;
+            return observe(
+                segmented(
+                    downloads,
+                    health.as_ref(),
+                    source,
+                    expected,
+                    total,
+                    traffic,
+                    content_type_str,
+                )
+                .await,
+            );
         }
         match state
             .oci_client
@@ -376,7 +400,7 @@ async fn serve_nar(
                 let body = Body::from_stream(resp.stream.inspect_ok(move |b| {
                     traffic.0.fetch_add(b.len() as u64, Ordering::Relaxed);
                 }));
-                return (resp.status, headers, body).into_response();
+                return observe((resp.status, headers, body).into_response());
             }
             Err(OciError::BlobDownloadFailed(StatusCode::RANGE_NOT_SATISFIABLE)) => {
                 return StatusCode::RANGE_NOT_SATISFIABLE.into_response();

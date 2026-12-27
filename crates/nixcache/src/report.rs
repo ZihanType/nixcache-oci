@@ -59,11 +59,28 @@ struct Observation {
     purpose: String,
     platforms: Vec<Platform>,
     missing: Vec<String>,
+    #[serde(rename = "_attempt")]
+    attempt: Option<u64>,
 }
 #[derive(Deserialize)]
 struct Platform {
     system: String,
     paths: Vec<Item>,
+    attempt: Option<u64>,
+    input: Option<String>,
+    baseline: Option<String>,
+    timing: Option<Timing>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Timing {
+    build_ms: Option<u64>,
+    finish_ms: Option<u64>,
+    upload_bytes: Option<u64>,
+    overlap_ms: Option<u64>,
+    latency_ms: Vec<u64>,
+    unknown: u64,
 }
 #[derive(Deserialize)]
 struct Item {
@@ -83,6 +100,10 @@ struct Counts {
     covered: u64,
     added: u64,
     private: u64,
+    #[serde(rename = "crossRunner")]
+    cross_runner: u64,
+    rerun: u64,
+    built: u64,
     cached: u64,
     unknown: u64,
     missing: u64,
@@ -99,10 +120,16 @@ impl Counts {
                 self.missing += n;
                 return;
             }
-            "private" => {
+            "private" | "crossRunner" | "rerun" => {
                 self.private += n;
                 self.cached += n;
+                match item.source.as_str() {
+                    "crossRunner" => self.cross_runner += n,
+                    "rerun" => self.rerun += n,
+                    _ => {}
+                }
             }
+            "built" => self.built += n,
             "other" => self.cached += n,
             _ => self.unknown += n,
         }
@@ -122,7 +149,26 @@ fn rates(c: &Counts) -> Value {
 }
 type Groups = BTreeMap<(String, String, String), (Counts, Counts)>;
 
-fn group(groups: &mut Groups, day: &str, obs: &Observation, issues: &mut BTreeSet<String>) {
+#[derive(Default)]
+struct Samples {
+    inputs: BTreeMap<String, usize>,
+    states: BTreeMap<String, usize>,
+    timing: Vec<Value>,
+}
+
+fn number(map: &mut BTreeMap<String, usize>, key: &Option<String>) -> Option<usize> {
+    let next = map.len() + 1;
+    Some(*map.entry(key.clone()?).or_insert(next))
+}
+
+fn group(
+    groups: &mut Groups,
+    day: &str,
+    obs: &Observation,
+    issues: &mut BTreeSet<String>,
+    samples: &mut Samples,
+    run: usize,
+) {
     if !obs.missing.is_empty() {
         issues.insert(format!("{day} 缺少部分平台数据"));
     }
@@ -132,6 +178,23 @@ fn group(groups: &mut Groups, day: &str, obs: &Observation, issues: &mut BTreeSe
             "aarch64-darwin" => "macOS",
             _ => continue,
         };
+        // 沿用平台回执仍参加整轮续期模拟，但没有新增一次构建和上传。
+        if obs.attempt.is_some() && platform.attempt.is_some() && platform.attempt != obs.attempt {
+            continue;
+        }
+        if let Some(t) = &platform.timing {
+            let mut values = t.latency_ms.clone();
+            values.sort_unstable();
+            let percentile =
+                |p: usize| values.get((values.len() * p).div_ceil(100).saturating_sub(1));
+            samples.timing.push(json!({"day":day,"platform":system,"purpose":obs.purpose,
+                "run":run,"attempt":platform.attempt,"inputGroup":number(&mut samples.inputs,&platform.input),
+                "cacheGroup":number(&mut samples.states,&platform.baseline),"buildMs":t.build_ms,
+                "finishMs":t.finish_ms,"uploadBytes":t.upload_bytes,"overlapMs":t.overlap_ms,
+                "latencyP50Ms":percentile(50),"latencyP99Ms":percentile(99),"known":values.len(),"unknown":t.unknown}));
+        } else {
+            issues.insert(format!("{day} {system} 缺少构建耗时"));
+        }
         let mut seen = BTreeSet::new();
         for p in &platform.paths {
             if p.role == "probe" || !seen.insert(&p.id) {
@@ -157,8 +220,38 @@ fn local_day(at: UtcDateTime) -> String {
     (at + Duration::hours(8)).date().to_string()
 }
 
+// 公共附件即使被替换，导出也只接受数值和通过解析的时刻。
+fn window(raw: &Value) -> Option<Value> {
+    let start = timestamp::parse(raw["start"].as_str()?)?;
+    let end = timestamp::parse(raw["end"].as_str()?)?;
+    let mut data = json!({"start":timestamp::seconds_z(start),"end":timestamp::seconds_z(end),
+        "durationMs":raw["durationMs"].as_u64()});
+    for scope in ["account", "project"] {
+        for key in [
+            "requests",
+            "requestsPercent",
+            "cpuP50Ms",
+            "cpuP99Ms",
+            "rowsRead",
+            "rowsReadPercent",
+            "rowsWritten",
+            "rowsWrittenPercent",
+            "storageBytes",
+            "storagePercent",
+        ] {
+            let n = &raw[scope][key];
+            data[scope][key] = if n.is_number() {
+                n.clone()
+            } else {
+                Value::Null
+            };
+        }
+    }
+    Some(data)
+}
+
 fn summarize(
-    rows: Vec<Value>,
+    mut rows: Vec<Value>,
     kind: Kind,
     since: UtcDateTime,
     issues: &mut BTreeSet<String>,
@@ -167,6 +260,10 @@ fn summarize(
     let mut uploads = BTreeMap::<String, (u64, bool)>::new();
     let mut inventory = BTreeMap::<String, (UtcDateTime, u64, bool)>::new();
     let mut groups = Groups::new();
+    let mut samples = Samples::default();
+    let mut usage = Vec::new();
+    let mut runs = BTreeMap::new();
+    rows.sort_by_key(|r| r["measuredAt"].as_str().and_then(timestamp::parse));
     for mut row in rows {
         let Some(at) = row["measuredAt"].as_str().and_then(timestamp::parse) else {
             issues.insert("报告缺少有效采集时间".to_owned());
@@ -176,7 +273,19 @@ fn summarize(
             continue;
         }
         let day = local_day(at);
-        if row.get("uploads").is_some() {
+        let next = runs.len() + 1;
+        let run = *runs.entry(row["_run"].as_u64()).or_insert(next);
+        if let Some(cf) = row.get("cloudflare") {
+            let daily = window(&cf["daily"]);
+            let round = window(&cf["round"]);
+            if cf["complete"] != true || daily.is_none() {
+                issues.insert(format!("{day} Cloudflare 用量不完整"));
+            }
+            usage.push(
+                json!({"day":day,"run":run,"attempt":row["_attempt"].as_u64(),
+                "daily":daily,"round":round}),
+            );
+        } else if row.get("uploads").is_some() {
             let u = &row["uploads"];
             let Some(bytes) = u["bytes"].as_u64() else {
                 issues.insert(format!("{day} 上传量缺失"));
@@ -207,7 +316,7 @@ fn summarize(
         } else if let Ok(obs) = from_value::<Observation>(row.take())
             && matches!(obs.purpose.as_str(), "regular" | "prewarm")
         {
-            group(&mut groups, &day, &obs, issues);
+            group(&mut groups, &day, &obs, issues, &mut samples, run);
             observations.push((at, obs));
         } else {
             issues.insert(format!("{day} 观测记录无法解析"));
@@ -228,7 +337,7 @@ fn summarize(
         .into_iter()
         .map(|(day, (_, bytes, complete))| json!({"day":day,"bytes":bytes,"complete":complete}))
         .collect::<Vec<_>>();
-    json!({"reuse":reuse,"retention":retention,"uploads":uploads,"inventory":inventory})
+    json!({"reuse":reuse,"retention":retention,"uploads":uploads,"inventory":inventory,"usage":usage,"timing":samples.timing})
 }
 
 fn percent(value: &Value) -> String {
@@ -248,7 +357,11 @@ pub async fn run(args: ReportArgs) -> Result<()> {
     let mut report = summarize(rows, args.kind, since, &mut issues);
     let mut expected = Vec::new();
     if matches!(args.kind, Kind::Overview | Kind::Uploads) {
-        expected.extend([("uploads", "上传量"), ("inventory", "存储盘点")]);
+        expected.extend([
+            ("uploads", "上传量"),
+            ("inventory", "存储盘点"),
+            ("usage", "Cloudflare 用量"),
+        ]);
     }
     if matches!(args.kind, Kind::Overview | Kind::Reuse | Kind::Retention) {
         expected.push(("reuse", "复用统计"));
@@ -290,7 +403,7 @@ pub async fn run(args: ReportArgs) -> Result<()> {
             let c = &item["paths"];
             let b = &item["bytes"];
             println!(
-                "{} {} {}  覆盖 {} / {}  私有复用 {} / {}  全部复用 {} / {}（路径数 / NAR 大小）",
+                "{} {} {}  覆盖 {} / {}  私有复用 {} / {}  全部复用 {} / {}（路径数 / NAR 大小）  同轮跨机 {}  重跑 {}",
                 item["day"],
                 item["platform"],
                 item["purpose"],
@@ -299,12 +412,16 @@ pub async fn run(args: ReportArgs) -> Result<()> {
                 percent(&c["private"]),
                 percent(&b["private"]),
                 percent(&c["all"]),
-                percent(&b["all"])
+                percent(&b["all"]),
+                c["counts"]["crossRunner"],
+                c["counts"]["rerun"]
             );
         }
         for (name, label) in [
             ("uploads", "上传"),
             ("inventory", "存储"),
+            ("usage", "Cloudflare 用量"),
+            ("timing", "平台样本（null 表示未知）"),
             ("retention", "保留模拟"),
         ] {
             for item in report[name].as_array().into_iter().flatten() {
@@ -354,5 +471,30 @@ mod tests {
             local_day(timestamp::parse("2026-11-30T16:01:00Z").unwrap()),
             "2026-12-01"
         );
+    }
+
+    #[test]
+    fn history_separates_reuse_sources_and_anonymizes_comparable_samples() {
+        let now = UtcDateTime::now();
+        let paths = ["crossRunner","rerun","built"].into_iter().map(|source|
+            json!({"id":source,"bytes":10,"role":"build","source":source,"refs":[],"covered":false})
+        ).collect::<Vec<_>>();
+        let row = json!({"measuredAt":timestamp::precise_z(now),"purpose":"regular","missing":[],
+            "platforms":[{"system":"x86_64-linux","input":"private-input","baseline":"private-state","paths":paths,
+            "timing":{"buildMs":1000,"finishMs":300,"uploadBytes":80,"overlapMs":50,"latencyMs":[200],"unknown":1}}]});
+        let data = summarize(
+            vec![row.clone(), row],
+            Kind::Overview,
+            now,
+            &mut BTreeSet::new(),
+        );
+        let counts = &data["reuse"][0]["paths"]["counts"];
+        assert_eq!(counts["private"], 4);
+        assert_eq!(counts["crossRunner"], 2);
+        assert_eq!(counts["rerun"], 2);
+        assert_eq!(counts["unknown"], 0);
+        assert_eq!(data["timing"][0]["latencyP50Ms"], 200);
+        assert_eq!(data["timing"][1]["cacheGroup"], 1);
+        assert!(!data.to_string().contains("private-"));
     }
 }

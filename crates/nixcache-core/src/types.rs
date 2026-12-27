@@ -768,9 +768,13 @@ impl<'de> Deserialize<'de> for NarInfoMeta {
 }
 
 /// 构建产物的结构化来源元数据。
-#[derive(Serialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Default, Serialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct OriginMetadata {
     pub run_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runner_id: Option<String>,
     pub job_id: Option<String>,
 }
 
@@ -849,6 +853,8 @@ where
 #[derive(Deserialize)]
 struct OriginMetadataWire {
     run_id: Option<u64>,
+    run_attempt: Option<u64>,
+    runner_id: Option<String>,
     job_id: Option<String>,
 }
 
@@ -860,6 +866,8 @@ impl<'de> Deserialize<'de> for OriginMetadata {
         let wire = OriginMetadataWire::deserialize(deserializer)?;
         let origin = Self {
             run_id: wire.run_id,
+            run_attempt: wire.run_attempt,
+            runner_id: wire.runner_id,
             job_id: wire.job_id,
         };
         origin

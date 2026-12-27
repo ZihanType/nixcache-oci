@@ -43,3 +43,29 @@ export function renderUploadReport({uploads}) {
   out += '\n<sub>上传量记录 HTTP 客户端实际消费的请求体，包含失败重试，不含 HTTP/TLS 开销，不等于存储净增量；仅覆盖本工作流运行已取得记录的各次运行尝试。KB、MB、GB 按 1024 进位。</sub>\n';
   return out;
 }
+
+export function renderUsage({cloudflare}) {
+  const time = s => /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(s) ? s : '未知';
+  const ms = n => Number.isFinite(n) ? n.toFixed(3)+' ms' : '未知';
+  const quota = (n,p,fmt=String) => Number.isFinite(n) ? fmt(n)+' ('+
+    (Number.isFinite(p) ? p.toFixed(2)+'%' : '未知')+')' : '未知';
+  let out = '## Cloudflare 免费额度\n\n';
+  for (const [title,window] of [['本轮',cloudflare.round],['UTC 当日',cloudflare.daily]]) {
+    if (!window) continue;
+    out += '### '+title+'　'+time(window.start)+' 至 '+time(window.end)+'\n\n';
+    if (window === cloudflare.round) out += '整轮采样耗时 '+ms(window.durationMs)+'。\n\n';
+    out += '|范围|Worker 请求|CPU P50|CPU P99|D1 读行|D1 写行|'+(window===cloudflare.daily?'当前 D1 占用|':'')+'\n';
+    out += '|---|---:|---:|---:|---:|---:|'+(window===cloudflare.daily?'---:|':'')+'\n';
+    for (const [name,data] of [['账户',window.account],['项目',window.project]]) {
+      const cpu = n => data.requests===0 ? '无样本' : ms(n);
+      out += '|'+[name,quota(data.requests,data.requestsPercent),cpu(data.cpuP50Ms),cpu(data.cpuP99Ms),
+        quota(data.rowsRead,data.rowsReadPercent),quota(data.rowsWritten,data.rowsWrittenPercent)].join('|')+'|';
+      if (window===cloudflare.daily) out += quota(data.storageBytes,data.storagePercent,formatSize)+'|';
+      out += '\n';
+    }
+    out += '\n';
+  }
+  out += '百分比以免费日额度为分母，存储按账户 5 GB 和项目单库 500 MB 计算。CPU 上限为每请求 10 ms。分析数据可能有采样和延迟，项目用量不能推算账户余额。\n';
+  if (!cloudflare.complete) out += '\n部分指标未知，已保留可核实的数据。\n';
+  return out;
+}

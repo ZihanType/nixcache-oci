@@ -49,6 +49,7 @@ test('构建与回收身份相互隔离，过期后只删除无存活引用的�
       claims.workflow_ref = 'example/ci/.github/workflows/gc.yml@refs/heads/main';
       claims.event_name = role === 'manual' ? 'workflow_dispatch' : 'schedule';
     }
+    if (role === 'report') claims.workflow_ref = 'example/ci/.github/workflows/report.yml@refs/heads/main';
     if (role === 'wrong-purpose') claims.aud = 'nixcache:read:invalid';
     res.end();
   });

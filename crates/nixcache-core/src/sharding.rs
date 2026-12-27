@@ -628,18 +628,21 @@ mod tests {
             entry.origin = Some(OriginMetadata {
                 run_id: Some(2),
                 job_id: Some("job-2".to_string()),
+                ..Default::default()
             })
         });
         assert_changes_hash!("origin_run", |entry: &mut IndexEntry| {
             entry.origin = Some(OriginMetadata {
                 run_id: Some(3),
                 job_id: Some("job-2".to_string()),
+                ..Default::default()
             })
         });
         assert_changes_hash!("origin_job_id", |entry: &mut IndexEntry| {
             entry.origin = Some(OriginMetadata {
                 run_id: Some(2),
                 job_id: Some("job-3".to_string()),
+                ..Default::default()
             })
         });
 

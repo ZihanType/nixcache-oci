@@ -385,7 +385,7 @@ fn validate_kind(manifest: &OciImageManifest, kind: &str, target: &str) -> Resul
     Ok(())
 }
 
-fn validate_nar(
+pub fn validate_nar(
     manifest: &OciImageManifest,
     digest: &NarDigest,
     size: u64,

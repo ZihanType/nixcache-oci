@@ -42,7 +42,7 @@ nixcache init
 | [freeze](actions/freeze/action.yml) | 冻结实际构建轮次、有效回执及验收级别，重试时只恢复原快照 |
 | [verify](actions/verify/action.yml) | 按原快照只读验收，展示各阶段耗时和下载量 |
 | [gc](actions/gc/action.yml) | 按最近一次成功发布时间回收过期数据 |
-| [report](actions/report/action.yml) | 汇总上传量或盘点 GHCR 占用 |
+| [report](actions/report/action.yml) | 汇总实际上传量，盘点 GHCR 存储，分别报告 Cloudflare 账户和项目用量 |
 
 工作流使用 `ZihanType/nixcache-oci/actions/<名称>@v11.1.0`，例如 `ZihanType/nixcache-oci/actions/install@v11.1.0`。详见[发布与验收](docs/operations.md#发布与验收)、[发行说明](docs/releases.md)。
 
@@ -52,7 +52,7 @@ nixcache init
 nixcache report overview --days 14 --html cache.html
 ```
 
-总览通过已登录的 GitHub CLI 读取工作流附件。单独查询 `uploads`、`reuse` 和 `retention` 只需 GitHub 侧的访问权限和相应的附件密钥。加 `--json` 可输出汇总数据。配置、数据范围和失败处理见[历史报告](docs/operations.md#历史报告)。
+总览通过已登录的 GitHub CLI 读取工作流附件。按运行、尝试和平台对照[构建复用、收尾耗时与免费额度](docs/operations.md#构建观测与免费额度)。单独查询 `uploads`、`reuse` 和 `retention` 只需 GitHub 侧的访问权限和相应的附件密钥。加 `--json` 可输出汇总数据。配置、数据范围和失败处理见[历史报告](docs/operations.md#历史报告)。
 
 ## 本地验证
 

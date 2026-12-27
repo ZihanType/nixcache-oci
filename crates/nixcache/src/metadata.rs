@@ -10,7 +10,7 @@ use std::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use nixcache_core::{
     IndexEntry, NarDigest, StoreHash,
-    gc::{GcOperation, GcRequest},
+    gc::{GcOperation, GcRequest, InventoryRequest, VERSION_BATCH, Version},
     metadata::{
         BatchItem, BuildIdentity, ChangesPage, ChangesRequest, ConflictDiagnostic, IndexPage,
         IndexRequest, LookupRequest, MaintenanceIdentity, OfficialEvidence, OfficialRequest,
@@ -153,6 +153,43 @@ impl MaintenanceClient {
                 run_attempt: setting("GITHUB_RUN_ATTEMPT")?,
             },
         })
+    }
+
+    pub(crate) async fn inventory(&self) -> Result<Vec<Version>, MetadataError> {
+        let origin = self.service.origin().ascii_serialization();
+        let token =
+            actions_token(&self.client, &self.identity.audience(&origin, "inventory")).await?;
+        let mut request = InventoryRequest {
+            identity: self.identity.clone(),
+            after: None,
+        };
+        let mut active = Vec::new();
+        loop {
+            let page: Vec<Version> = authorized(
+                &self.client,
+                &self.service,
+                "/v1/inventory",
+                &token,
+                &request,
+            )
+            .await?;
+            let done = page.len() < VERSION_BATCH;
+            for row in page {
+                if request
+                    .after
+                    .as_ref()
+                    .is_some_and(|prev| *prev >= row.digest)
+                    || row.compressed_size == 0
+                {
+                    return Err(Unavailable);
+                }
+                request.after = Some(row.digest.clone());
+                active.push(row);
+            }
+            if done {
+                return Ok(active);
+            }
+        }
     }
 
     pub(crate) async fn gc<T: DeserializeOwned>(

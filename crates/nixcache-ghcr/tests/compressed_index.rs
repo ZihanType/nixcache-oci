@@ -51,6 +51,7 @@ fn sample_sharded_arch_index_data(system: SystemArch) -> (CacheIndexRoot, ShardD
             origin: Some(OriginMetadata {
                 run_id: Some(42),
                 job_id: Some("ci-build".to_string()),
+                ..Default::default()
             }),
         },
     );

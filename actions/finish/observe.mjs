@@ -8,11 +8,18 @@ try {
   const platforms = [], missing = [];
   for (const raw of Object.values(receipts)) {
     const digest='sha256:'+createHash('sha256').update(raw).digest('hex');
-    const {system} = JSON.parse(raw);
+    const {system,capture} = JSON.parse(raw);
     try {
       const sample = read('sample-'+system+'.json');
       if (sample.system !== system || sample.receipt !== digest) throw new Error();
-      platforms.push({system,paths:sample.paths});
+      const {paths,timing} = sample;
+      // 对照组标识只进入密文。导出时换成本次报告内的序号，不暴露输入和路径摘要。
+      const digestOf = value => createHash('sha256').update(value).digest('hex');
+      const comparable = capture.input && !paths.some(p=>p.source==='missing');
+      const baseline = paths.filter(p=>p.role!=='probe').map(p=>[p.id,p.covered,p.source==='local']);
+      platforms.push({system,paths,timing,attempt:capture.attempt,
+        input:capture.input ? digestOf(capture.input) : undefined,
+        baseline:comparable ? digestOf(JSON.stringify(baseline)) : undefined});
     } catch { missing.push(system); }
   }
   if (missing.length) console.log('::warning::本次发布有平台缺少匹配的观测记录。');

@@ -92,7 +92,7 @@ pub struct ParallelExportConfig {
 
 impl ParallelExportConfig {
     pub(crate) fn default_concurrency() -> usize {
-        // 沿用导出器的 CPU 分档，同时限制 nix-store --dump 和 Zstd 压缩的并发数。
+        // 沿用导出器的 CPU 分档，同时限制 nix store dump-path 和 Zstd 压缩的并发数。
         match num_cpus::get() {
             0..=2 => 2,
             3..=4 => 3,
@@ -318,15 +318,16 @@ impl ParallelExporter {
             return Err(NarInfoParseError::InvalidStorePath(store_path.clone()).into());
         }
 
-        let mut dump_proc = Command::new("nix-store")
-            .args(["--dump", store_path])
+        // 通过当前 Store 读取已登记路径。直接 dump 宿主文件系统会绕过 NIX_REMOTE。
+        let mut dump_proc = Command::new("nix")
+            .args(["store", "dump-path", store_path])
             .stderr(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
             .map_err(NixExecError::Process)?;
 
         let dump_stdout = dump_proc.stdout.take().ok_or_else(|| {
-            NixExecError::Execution("Failed to capture nix-store stdout".to_string())
+            NixExecError::Execution("Failed to capture nix store dump-path stdout".to_string())
         })?;
 
         let (reader, writer) = tokio::io::duplex(DUPLEX_BUFFER_SIZE);
@@ -361,7 +362,7 @@ impl ParallelExporter {
 
         if !dump_status.success() {
             return Err(NixExecError::ExitFailure {
-                command: format!("nix-store --dump {}", store_path),
+                command: format!("nix store dump-path {}", store_path),
                 status: dump_status,
                 stderr: String::new(),
             }
@@ -754,6 +755,7 @@ mod tests {
             origin: Some(OriginMetadata {
                 run_id: Some(42),
                 job_id: Some("test".to_string()),
+                ..Default::default()
             }),
         };
 
@@ -837,6 +839,7 @@ mod tests {
             origin: Some(OriginMetadata {
                 run_id: Some(42),
                 job_id: Some("test".to_string()),
+                ..Default::default()
             }),
         };
 

@@ -41,6 +41,14 @@ pub enum Commands {
         #[arg(long, env = "NIXCACHE_INPUT_ID_FILE", hide_env_values = true)]
         input_id_file: PathBuf,
     },
+    /// 只读查询 Cloudflare 账户与项目的免费额度消耗
+    Usage {
+        #[arg(long)]
+        output: PathBuf,
+        /// 附加整轮观测的起始时刻（UTC RFC 3339）
+        #[arg(long)]
+        since: Option<String>,
+    },
     /// 枚举 GHCR 可读版本并按内容摘要统计实际保存大小
     Inventory {
         #[command(flatten)]

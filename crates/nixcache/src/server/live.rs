@@ -1,7 +1,7 @@
 //! 启动时冻结覆盖率基线。后续完整核对一次增量，再一次性替换全局生产索引。
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{Arc, Mutex as BlockingMutex},
     time::{Duration, Instant},
 };
 
@@ -27,6 +27,7 @@ pub(super) struct LiveIndex {
     pub(super) baseline: Arc<Entries>,
     current: ArcSwap<Current>,
     sync: Mutex<()>,
+    pub(super) downloads: Option<BlockingMutex<HashMap<StoreHash, IndexEntry>>>,
 }
 
 // 每个游标之后的所有页都通过签名校验才会被应用。即使未命中，也必须收到完整的增量。
@@ -63,6 +64,13 @@ async fn changes(
 }
 
 impl LiveIndex {
+    pub(super) fn delivered(&self, hash: &StoreHash, entry: &IndexEntry) -> bool {
+        self.downloads
+            .as_ref()
+            .and_then(|items| items.lock().ok())
+            .is_some_and(|items| items.get(hash) == Some(entry))
+    }
+
     pub(super) async fn open(client: ReadClient, key: String) -> Result<Self, ProxyIndexError> {
         let page = client.index().await?;
         if page.public_key.as_deref() != Some(&key) || key.is_empty() {
@@ -92,6 +100,7 @@ impl LiveIndex {
                 status: Ok(()),
             }),
             sync: Mutex::new(()),
+            downloads: None,
         }
     }
 

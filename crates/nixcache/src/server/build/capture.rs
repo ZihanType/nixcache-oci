@@ -11,7 +11,7 @@ use std::{
 
 use futures_util::{StreamExt, stream};
 use nixcache_core::{
-    BuildReceipt, IndexEntry, OriginMetadata, PathOutcome, StoreHash, SystemArch,
+    BuildReceipt, IndexEntry, PathOutcome, StoreHash, SystemArch,
     metadata::{PublicationState, verified_content},
     timestamp::seconds_z,
     validate_store_path,
@@ -194,6 +194,7 @@ async fn publish(
                     stored.entry.narinfo_meta.file_size,
                     verify_private(item, &index.key).is_ok(),
                     covered,
+                    index.delivered(&hash, &stored.entry),
                 ),
             );
             capture.private.insert(hash.clone(), stored);
@@ -269,10 +270,7 @@ pub(super) async fn finish(
         Some(index.key.clone()),
         outcomes,
         active,
-        Some(OriginMetadata {
-            run_id: Some(run),
-            job_id: Env::get("GITHUB_JOB"),
-        }),
+        Some(publisher.origin().map_err(|_| BuildSession)?),
     )
     .map_err(|_| BuildSession)?;
     let submission = Submission { receipt, capture };
