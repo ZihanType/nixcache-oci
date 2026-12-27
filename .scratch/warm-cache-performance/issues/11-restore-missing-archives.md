@@ -28,3 +28,5 @@ Blocked by: 09
 - 两处缺失时暂停一个上传请求，再由另一个受信上传者先完成。迟到请求读回相同记录。共享归档、官方分支、引用环和依赖已齐的待发布项恢复，依赖另一份缺失归档的分支仍隐藏。两处均修复后，根及依赖复制到独立 Store 并通过 Nix 验签。原三天回收边界和受保护依赖测试通过。
 - 两份正文均发送但一份回读返回 403 时，独立成功项可读，另一项和引用方继续隐藏。没有签发完整回执，权限为 0600 的会话诊断分别记录发送和成败。重新压缩时，一份原正文已找回并直接复用，另一份经独立校验换为新压缩身份。构建回执和私有诊断一致。新归档发布成功后模拟响应丢失，原请求重放返回相同结果且 D1 写入零行。请求体日志字节总数与模拟服务实际接收量一致。新快照验收与独立 Store 复制验签通过，旧快照密文不变且仍因原归档缺失而失败。
 - 使用原生 Nix 2.35.6+1、`TMPDIR=/private/tmp/mem` 和 `cargo build --locked -p nixcache --features test-ghcr` 后独立复制的测试工具执行 `bash test/test-e2e.sh`，全部通过。`node test/worker-preflight.mjs` 重复应用迁移通过。`node --test test/*.test.mjs` 通过 83 项。改动文件格式检查、`git diff --check`、`python3 test/test-workspace-deps.py`、`cargo clippy --locked --workspace --all-targets -- -D warnings` 和 `cargo build --locked -p nixcache` 通过。分别执行 `cargo nextest run --locked -p` 测试 `nixcache-ghcr` 92 项、`nixcache-core` 17 项、`nixcache` 88 项，全部通过。仅做本机验证，未推送或部署，未验证真实云端和其他平台。
+
+2026-12-27，工单 01–16 联合评审复测。有无钩子均可补传具备额外官方签名的图内产物，图外不授予私有写权限。解密上传步骤指向的诊断附件，核对同一次补传中一成一败的两项明细。见[规格问题与复现](../reviews/01-16-spec.md)及[两仓验证记录](../reviews/01-16-standards.md#两仓验证记录)。

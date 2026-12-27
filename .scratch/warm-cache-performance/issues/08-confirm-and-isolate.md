@@ -29,3 +29,5 @@ Blocked by: 07
 - 合入 02 与 04 功能后，先复现批量预检误命中，再确认新轮次单项查询、逐项及批量预检均不返回隔离归档，两种预检合计 D1 写行数为零。未隔离的同一暖样本逐项登记写入 25 行、批量登记写入 5 行，仅代表本地对照。重建 Worker 后运行 `node test/worker-preflight.mjs`、`bash test/test-e2e.sh`，包括 0013 与 0014 迁移、重复应用、已有设备、真实 Nix Store、临时签名、回环 GHCR、备份与恢复，全部通过。最终测试使用工具仓 `2c8634c`，合入 `6f4d3c8` 后仅新增 04 工单证据。
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`、改动文件格式检查、`python3 test/test-workspace-deps.py`、`cargo build --locked -p nixcache` 通过。`cargo nextest run --locked -p nixcache-ghcr` 92 项、`cargo nextest run --locked -p nixcache` 88 项、工具仓 `node --test test/*.test.mjs` 81 项、公共仓 `node --test nix-cache/tests/*.test.mjs` 60 项通过。部署模拟仅允许旧版本缺少新增绑定，部署后强制回读，错误绑定、缺备份和身份混用均拒绝。
 - `shellcheck -x actions/verify/download.sh` 通过。本机 actionlint 不识别现有互斥配置的 `queue`，仅忽略该项后两份变更工作流通过，公共仓测试另行核对固定队列。没有推送、真实云端部署或真实 GitHub 身份测试。依赖传递隔离及恢复由后续工单验证。
+
+2026-12-27，工单 01–16 联合评审复测。清单修复中断后同源快照新确证正文缺失时只升级一次，重复确认不改账本。见[规格问题与复现](../reviews/01-16-spec.md)及[两仓验证记录](../reviews/01-16-standards.md#两仓验证记录)。

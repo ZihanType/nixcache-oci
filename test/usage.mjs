@@ -61,6 +61,13 @@ async function usage(t,mode,storageResponse,options) {
     }
     const n = zero ? 0 : project?1:2;
     const average = {sampleInterval:mode==='sampled' ? 4 : 1};
+    if (mode==='billing-limit') {
+      const point = workers ? {workersInvocationsAdaptive:[{avg:average,sum:{requests:n*50_000},
+        quantiles:{cpuTimeP50:1250,cpuTimeP99:2500}}]} :
+        {d1AnalyticsAdaptiveGroups:[{avg:average,sum:{readQueries:n*49_994,writeQueries:n*6,
+          rowsRead:n*2_500_000,rowsWritten:n*50_000}}]};
+      return send({data:{viewer:{accounts:[point]}},errors:null});
+    }
     const data = workers ? {workersInvocationsAdaptive:[{avg:average,sum:{requests:mode==='billing'&&project?7:n*1000},quantiles:{cpuTimeP50:n*1250,cpuTimeP99:n*2500}}]} :
       {d1AnalyticsAdaptiveGroups:[{avg:average,sum:{readQueries:n*17,writeQueries:n*6,rowsRead:n*5000,rowsWritten:n*200}}]};
     send({data:{viewer:{accounts:[data]}},errors:null});
@@ -94,11 +101,12 @@ echo '${JSON.stringify(rows)}'
     const yaml = await readFile('actions/report/action.yml','utf8');
     const script = yaml.match(/case "\$KIND" in[\s\S]*?esac/)[0];
     await symlink(resolve(process.env.NIXCACHE_BIN),join(root,'nixcache'));
+    const at=Date.now()-420000;
     await writeFile(join(root,'gh'),`#!/usr/bin/env bash
 [[ -z "$NIXCACHE_ANALYTICS_TOKEN" && -z "$NIXCACHE_D1_ID" ]] || exit 1
 if [[ $1 == run && $2 == download ]]; then
   mkdir -p "\${!#}"
-  echo '{"target":"production","runId":7,"attempt":1,"stage":"verify","rows":[{"firstAt":${Date.now()-420000},"lastAt":${Date.now()-420000},"requests":1,"queries":4,"rowsRead":2,"rowsWritten":0,"failed":0,"missing":0,"retry":false,"group":"verify"}]}' > "\${!#}/cost-verify.json"
+  echo '{"target":"production","runId":7,"attempt":1,"stage":"verify","rows":[{"day":"${new Date(at).toISOString().slice(0,10)}","firstAt":${at},"lastAt":${at},"requests":1,"queries":4,"rowsRead":2,"rowsWritten":0,"failed":0,"missing":0,"retry":false,"group":"verify"}]}' > "\${!#}/cost-verify.json"
   exit
 fi
 [[ $1 == api && $2 == repos/org/project/actions/runs/7/attempts/* && $4 == .run_started_at ]] || exit 1
@@ -111,7 +119,8 @@ if [[ $2 == */1 ]]; then echo '${before(new Date(),10)}'; else echo '${args.at(-
     result = await execute(process.env.NIXCACHE_BIN,args,{env}).catch(e=>e);
   }
   assert.deepEqual(unexpected,[],'分析只读令牌只用于 GraphQL');
-  assert.equal(result.code??0,mode==='partial'||storageResponse||mode.startsWith('billing-')&&mode!=='billing-over'?1:0,result.stderr);
+  const missingBilling = mode.startsWith('billing-') && !['billing-over','billing-limit'].includes(mode);
+  assert.equal(result.code??0,mode==='partial'||storageResponse||missingBilling?1:0,result.stderr);
   if (mode==='action-error') assert.match(result.stdout,/::warning::/);
   const report = await readFile(output,'utf8');
   for (const input of [database,other,token,account,'private-db','billing-only','test-observability-ingestion','sha256:','/nix/store/']) {
@@ -317,11 +326,11 @@ test('隔离验收覆盖经过的完整 UTC 日，并继续单独记录实际运
   assert.equal(data.days[0].account.storageSample.latest,'2026-03-03T23:50:00Z');
 });
 
-async function audit(t) {
+async function audit(t,mode='billing') {
   const root=await mkdtemp(join(tmpdir(),'audit-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
   const start='2026-03-03T00:00:00Z',end='2026-03-04T00:00:00Z';
-  const cloudflare=await usage(t,'billing',null,['--until',end,'--recheck-after','1']);
+  const cloudflare=await usage(t,mode,null,['--until',end,'--recheck-after','1']);
   const dir=join(root,'costs');
   await mkdir(dir);
   const sources=[];
@@ -387,6 +396,28 @@ test('并行、重复附件和重跑分别核对，登记写行按实测与预�
   assert.match(result.summary,/无法归因/);
 });
 
+test('原生采集、报告与正式判定共用日额度边界，项目恰好一半、账户恰好用完时通过',async t=>{
+  const {cloudflare,plan,check,dir}=await audit(t,'billing-limit');
+  const source={runId:43,attempt:1,stage:'repair'};
+  plan.sources.push(source);
+  // 其余作业分别占 7 次、23 条查询、5000 读行和 200 写行，维护作业补足日常目标。
+  plan.estimates.maintenance={requests:49_993,queries:49_977,rowsRead:2_495_000,rowsWritten:49_800};
+  const at=Date.parse(plan.start)+1000;
+  await writeFile(join(dir,'cost-repair.json'),JSON.stringify({...source,target:'production',rows:[{
+    ...plan.estimates.maintenance,day:'2026-03-03',firstAt:at,lastAt:at,group:'maintenance',failed:0,missing:0,retry:false,
+  }]}));
+  const result=await check();
+  assert.match(result.summary,/100000 请求、5000000 读行和 100000 写行/);
+  for (const [point,percent] of [[cloudflare.daily.project,50],[cloudflare.daily.account,100]]) {
+    for (const field of ['requests','rowsRead','rowsWritten']) {
+      assert.equal(point[field+'Percent'],percent);
+      point[field]++;
+      assert.equal((await check(false)).verdict,'over');
+      point[field]--;
+    }
+  }
+});
+
 test('正式验收拒绝采样、错窗、项目其他流量、缺项、缺来源、重复冲突和超额',async t=>{
   const {cloudflare:cf,plan,check,dir}=await audit(t);
   const {daily:d}=cf;
@@ -431,7 +462,7 @@ test('日常附带用量失败时保留部分结果并仅告警',async t=>{
 });
 
 test('正式整次运行核对跨日分段，分日数据矛盾或范围有缺口均不能判定',async t=>{
-  const {cloudflare:cf,plan,check}=await audit(t);
+  const {cloudflare:cf,plan,check,dir}=await audit(t);
   plan.scope='run';
   const midnight=plan.start;
   plan.start='2026-03-02T23:50:00Z';
@@ -452,8 +483,40 @@ test('正式整次运行核对跨日分段，分日数据矛盾或范围有缺�
     data.days=[beforeDay,data.daily];
   }
   assert.equal((await check()).verdict,'within');
+  // 云端分日为 0 和 7，客户端把其中一条挪到前一天后总量仍是 7。
+  const file=join(dir,'cost-2.json');
+  const raw=await readFile(file,'utf8');
+  const swapped=JSON.parse(raw);
+  const at=Date.parse(midnight)-1000;
+  Object.assign(swapped.rows[0],{day:'2026-03-02',firstAt:at,lastAt:at});
+  await writeFile(file,JSON.stringify(swapped));
+  const mismatch=await check(false);
+  assert.ok(mismatch.reasons.includes('unattributed'));
+  assert.equal(mismatch.unattributed.requests,0);
+  assert.deepEqual(mismatch.slices.map(s=>s.unattributed.requests),[-1,1]);
+  assert.match(mismatch.summary,/UTC 分段无法归因的差额[\s\S]*\|-1\|[\s\S]*\|1\|/);
+  swapped.rows[0].day='2026-03-03';
+  await writeFile(file,JSON.stringify(swapped));
+  assert.ok((await check(false)).reasons.includes('sources'));
+  await writeFile(file,raw);
   cf.run.slices[0].project.rowsRead=1;
   assert.ok((await check(false)).reasons.includes('metrics'));
   cf.run.slices.shift();
+  assert.ok((await check(false)).reasons.includes('window'));
+
+  // 同一运行的第二次尝试只覆盖次日，前一天的存储和摄入也不属于它。
+  plan.scope='round';
+  plan.start=midnight;
+  plan.sources=plan.sources.filter(item=>item.attempt===2);
+  plan.estimates=Object.fromEntries(Object.entries(plan.estimates).filter(([key])=>
+    ['renewal','verify','cleanup'].includes(key)));
+  for (const data of [cf,cf.initial]) {
+    data.round={...data.daily,end:plan.end,project:{...data.daily.project,
+      requests:3,queries:7,readQueries:5,writeQueries:2,rowsRead:1300,rowsWritten:25}};
+    data.days[0].account.ingestionBytes=null;
+    data.days[0].complete=data.complete=false;
+  }
+  assert.equal((await check()).verdict,'within');
+  cf.initial.days.pop();
   assert.ok((await check(false)).reasons.includes('window'));
 });

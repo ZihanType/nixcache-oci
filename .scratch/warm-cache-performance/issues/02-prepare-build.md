@@ -42,3 +42,5 @@ Resolved on: 2026-12-27
 
 - `python3 test/test-workspace-deps.py`、原生构建、修改文件的格式检查、工作区与 `test-ghcr` 特性的 Clippy、ShellCheck 均通过。`cargo nextest run --locked --workspace` 通过 197 项，单独执行 `cargo nextest run --locked -p nixcache-ghcr` 通过 92 项。`node --test test/*.test.mjs` 通过 80 项。本机 actionlint 对基线和当前工作流均不识别既有 `concurrency.queue`，仅忽略该项后通过。
 - 使用 `cargo build --locked -p nixcache --features test-ghcr` 构建并独立复制本机程序，设置 `TMPDIR=/private/tmp/mem` 及 `NIXCACHE_BIN` 运行 `bash test/test-e2e.sh`，缓存包检查和 38 项测试均通过。使用与集成分支源码相同的工单 01 本地 Worker 构建副本、临时 D1、回环 GHCR 和官方缓存模拟。未做云端或托管双平台性能验收。
+
+2026-12-27，工单 01–16 联合评审复测。把未选中的相邻输出推进到真实收尾，核对未取得私有签名、索引或回执，保留图内与本轮探针发布。见[规格问题与复现](../reviews/01-16-spec.md)及[两仓验证记录](../reviews/01-16-standards.md#两仓验证记录)。

@@ -40,3 +40,5 @@ Resolved on: 2026-12-27
 - `python3 test/test-workspace-deps.py`、`cargo build --locked -p nixcache`、`cargo clippy --locked --workspace --all-targets -- -D warnings` 通过。`cargo nextest run --locked --workspace` 通过 197 项，单独 `-p nixcache-ghcr` 通过 92 项。README 所列文档测试命令通过，Loom 通过 7 项。`node --test test/*.test.mjs` 通过 80 项，公共 CI `node --test nix-cache/tests/*.test.mjs` 通过 58 项。
 - 变更的 Rust 文件经 `rustfmt --edition 2024 --config skip_children=true --check` 检查通过，ShellCheck 通过。全仓 `cargo fmt --all -- --check` 在本机 nightly 的 8 个未改文件报告既有格式差异。本机 actionlint 对基准与新工作流均报告不支持 `concurrency.queue`，仅忽略该条后通过。未为这些差异调整无关代码或队列策略。
 - `bash test/test-e2e.sh` 通过缓存包检查及 38 项 Node 测试。`node test/worker-preflight.mjs` 通过，已用本轮 Rust Wasm 和 cf 在隔离的本地 D1 上构建并验证重复应用迁移。
+
+2026-12-27，工单 01–16 联合评审复测。代理会话基线由工具仓自行读取。去掉公共仓复制的基线后，冷、暖与增量的来源分类仍能核对。D1 计量头由核心库统一定义。见[规格问题与复现](../reviews/01-16-spec.md)及[两仓验证记录](../reviews/01-16-standards.md#两仓验证记录)。

@@ -73,6 +73,7 @@ test('离线报告并列跨机与重跑、同组样本和两种额度，缺失�
   assert.match(text,/macOS.*输入组 1.*缓存组 2.*75 ms/);
   assert.match(text,/未知 3/);
   assert.match(text,/账户.*未知.*项目.*123/);
+  assert.match(text,/100000 请求、5000000 读行、100000 写行/);
   assert.match(text,/整次运行.*D1 查询 55.*账户共享观测摄入 0.0 B/);
 });
 

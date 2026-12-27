@@ -3,10 +3,9 @@
 import { readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { optional } from './performance.mjs';
+import { optional, valid } from './performance.mjs';
 
 const metrics=['requests','queries','rowsRead','rowsWritten'];
-const valid=n=>Number.isSafeInteger(n)&&n>=0;
 const map=(f,keys=metrics)=>Object.fromEntries(keys.map(key=>[key,f(key)]));
 const sum=rows=>map(key=>{
   const n=rows.reduce((n,row)=>n+(valid(row?.[key])?row[key]:NaN),0);
@@ -36,10 +35,12 @@ function evidence(plan,cf,scope,window,problems) {
   if (!same(plan,window) || plan.target!==cf.target || !same(previous?.[scope],window) ||
       previous.target!==cf.target || previous.runId!==cf.runId || previous.attempt!==cf.attempt ||
       !(Date.parse(previous.measuredAt)<Date.parse(cf.measuredAt))) problems.add('window');
-  const days=cf.days?.length?cf.days:[cf.daily];
-  const old=previous?.days?.length?previous.days:[previous?.daily];
+  // 一次采集可以覆盖比当前尝试更长的整次运行。首次与复查都按所选窗口取交集。
+  const relevant=data=>(data?.days?.length?data.days:[data?.daily]).filter(day=>
+    Date.parse(day?.start)<Date.parse(window.end) && Date.parse(day?.end)>Date.parse(window.start));
+  const days=relevant(cf),old=relevant(previous);
   if (scope!=='daily' && (!valid(cf.runId)||!cf.runId||!valid(cf.attempt)||!cf.attempt)) problems.add('window');
-  if (days.length>1) {
+  if (days.length>1 || window.slices?.length) {
     const slices=window.slices??[];
     if (slices.length!==days.length || days.some((day,i)=>{
       const part=slices[i];
@@ -73,7 +74,7 @@ function evidence(plan,cf,scope,window,problems) {
   // 各项独立对照 docs/operations.md 的免费基准。日常 50%，冷构建单次 80%。
   const cold=cf.target==='cold-a'||cf.target==='cold-b';
   if (cold && scope!=='run') problems.add('window');
-  if (!cf.complete) problems.add('metrics');
+  if (!window.complete || days.some(day=>!day.complete)) problems.add('metrics');
   for (const sample of new Set([...days,window,...(window.slices??[])])) {
     for (const point of [sample.account,sample.project]) {
       if (point.workerSampleInterval!==1 || point.d1SampleInterval!==1) problems.add('sampled');
@@ -117,7 +118,8 @@ function costsIn(dir,cf,scope,window,plan,problems) {
         continue;
       }
       if (row.lastAt<start || row.firstAt>=end) continue;
-      if (row.firstAt<start || row.lastAt>=end) {
+      if (row.firstAt<start || row.lastAt>=end ||
+          ![row.firstAt,row.lastAt].every(at=>new Date(at).toISOString().slice(0,10)===row.day)) {
         problems.add('sources');
         continue;
       }
@@ -164,6 +166,14 @@ function reconcile(cf,dir,plan) {
   const unattributed=delta(window.project,observed);
   const other=delta(window.account,window.project);
   if (!Object.values(unattributed).every(n=>n===0)) problems.add('unattributed');
+  // 整次差额可能正负相抵。只有同一 UTC 切片的云端全零且确实没有事件时才按零核对。
+  const slices=(window.slices??[]).map(({start,end,project})=>{
+    const part=rows.filter(row=>row.firstAt>=Date.parse(start) && row.lastAt<Date.parse(end));
+    const empty=!part.length && metrics.every(key=>project[key]===0);
+    const unattributed=delta(project,empty?map(()=>0):sum(part));
+    if (!Object.values(unattributed).every(n=>n===0)) problems.add('unattributed');
+    return {start,end,unattributed};
+  });
   if (plan) {
     evidence(plan,cf,scope,window,problems);
     if (!Object.values(sum(forecasts)).every(valid) ||
@@ -174,7 +184,7 @@ function reconcile(cf,dir,plan) {
   const succeeded=rows.length?observed.requests-failed:null;
   const retried=rows.length?rows.reduce((n,r)=>n+(r.retry?r.requests:0),0):null;
   const missing=rows.length?rows.reduce((n,r)=>n+r.missing,0):null;
-  return {scope,verdict,reasons:[...problems],groups:costs,project,account,unattributed,other,
+  return {scope,verdict,reasons:[...problems],groups:costs,project,account,unattributed,other,slices,
     sources:count,succeeded,failed,retried,missing};
 }
 

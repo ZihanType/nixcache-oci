@@ -27,3 +27,5 @@ Blocked by: 08
 - 通过暂停提交请求模拟并发写。相同内容合计只补建一次，冲突版本保留并报错。等长正文损坏与读取被拒均未写入。正文也丢失时保持隔离，回读失败仍无法读取。恢复原正文、补建并复核成功后，独立代理重新取得受影响路径。
 - 改动文件格式检查、`python3 test/test-workspace-deps.py`、`cargo clippy --locked --workspace --all-targets -- -D warnings` 和 `cargo build --locked -p nixcache` 通过。分别执行 `cargo nextest run --locked -p nixcache-ghcr` 和 `cargo nextest run --locked -p nixcache`，通过 92 项和 88 项。工具仓 `node --test test/*.test.mjs` 通过 83 项，公共仓 `node --test nix-cache/tests/*.test.mjs` 通过 60 项。工具仓最终合入 `91fd75e` 时相对测试起始版本只多 05 工单记录。
 - 本机 actionlint 不识别原工作流的 `queue`，仅忽略该项后检查通过，公共仓测试继续核对队列和权限。未推送或操作真实云资源，真实 GHCR 对条件写入的支持尚未实测。生产写入仍需保持同一互斥队列，待工单 19 升级固定发行版。
+
+2026-12-27，工单 01–16 联合评审复测。清单修复再次发现正文缺失时转交受信构建。灾备清单修复使用新的手动身份独立复核。见[规格问题与复现](../reviews/01-16-spec.md)及[两仓验证记录](../reviews/01-16-standards.md#两仓验证记录)。

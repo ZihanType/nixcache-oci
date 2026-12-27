@@ -128,5 +128,11 @@ function renderCosts(result) {
   for (const [key,name] of Object.entries(fields)) {
     out+='|'+[name,number(result.unattributed[key]),number(result.other[key])].join('|')+'|\n';
   }
+  if (result.slices?.length) {
+    out+='\n|UTC 分段无法归因的差额|请求|查询|读行|写行|\n|---|---:|---:|---:|---:|\n';
+    for (const {start,end,unattributed} of result.slices) {
+      out+='|'+[start+' 至 '+end,...Object.keys(fields).map(k=>number(unattributed[k]))].join('|')+'|\n';
+    }
+  }
   return out;
 }

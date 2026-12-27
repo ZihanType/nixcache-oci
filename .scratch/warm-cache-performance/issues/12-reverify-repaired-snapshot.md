@@ -29,3 +29,5 @@ Blocked by: 10, 11
 - 公共工作流先退出写入互斥组，再核对原运行、失败验收作业、两份加密附件和已恢复的归档。调度作业不持有 OIDC、附件密钥或包权限，只向原验收作业提交重跑。原失败尝试保留，复验结果单列，上传量仍分次汇总，复验不进入构建调度恢复。模拟重复计划和响应丢失只观察到一次提交，保留未确认结果且不自动重发。跨日按原触发与实际成功时间计入北京时间日历，部分、异仓和隔离验收不计，手动和私有派发不抵每日任务。
 - 改动 Rust 文件格式检查、`git diff --check`、`python3 test/test-workspace-deps.py`、`cargo clippy --locked --workspace --all-targets -- -D warnings` 和 `cargo build --locked -p nixcache` 通过。分别执行 `cargo nextest run --locked -p` 测试 `nixcache-ghcr`、`nixcache-core`、`nixcache`，通过 92、17、88 项。工具仓 `node --test test/*.test.mjs` 通过 83 项，公共仓 `node --test nix-cache/tests/*.test.mjs` 通过 63 项。本机 actionlint 尚不识别已有的 `queue`，仅忽略该项后两份工作流通过检查。
 - 未推送、部署或访问真实云服务。真实 GitHub 调度和其他平台留待上线验证。公共仓固定发行版由工单 19 统一升级。
+
+2026-12-27，工单 01–16 联合评审复测。混合故障中仍有 503 时不领取，全部恢复后仅按原件领取一次。事件和 API 校验共用反例，维护成本包含零候选查询。见[规格问题与复现](../reviews/01-16-spec.md)及[两仓验证记录](../reviews/01-16-standards.md#两仓验证记录)。

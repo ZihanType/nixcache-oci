@@ -49,6 +49,8 @@ nixcache usage --run-id 42 --attempt 2 --target benchmark \
 
 ## 正式判定
 
+选择单次尝试时，只核对和它相交的完整 UTC 日，包括首次采集和复查。所选窗口跨日时，先按请求发起时间核对每个 UTC 分段的项目请求、查询、读行和写行，再核对整段总量。汇总里的正负差额即使相抵，分段差额仍会使结论为未知。分组时间与所属 UTC 日不符时，成本来源无效。
+
 在私有目录保存计划，下面是单次构建来源的示例。正式使用时按实际作业清单逐项列出 `sources`，为全部涉及的类别填写四项预计总数。非构建作业的 `platform` 可省略，`stage` 可为 `build`、`renewal`、`freeze`、`restore`、`verify`、`gc`、`backup`、`inventory`、`repair`、`claim`、`repair-recovered`。`accountDatabases` 来自独立复核的账户库数。可选 `project` 和 `account` 补充非加性指标的预测，存储样本和共享摄入只用整日窗口比较。
 
 ```json
