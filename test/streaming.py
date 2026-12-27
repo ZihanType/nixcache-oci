@@ -302,6 +302,75 @@ exec "$REAL_NIX" "$@"
             print(f"故障 {fault}，含二元环的 {len(sources)} 条源码共启动 {count} 次 path-info（含预读）")
             assert count < len(sources), f"局部故障导致整层退回逐条查询，启动了 {count} 个进程"
 
+        # 两个真实固定输出已实现，其余选择器有预演路径但未实现。失败构建仍需精确捕获。
+        del env["NIX_REMOTE"]
+        env["NIX_CONFIG"] += "\nsandbox = false\n"
+        expr = '''builtins.genList (i: let payload = "@nonce@" + toString i; in builtins.derivation {
+          name = "private-fixed-" + toString i;
+          system = "@system@";
+          builder = "/bin/sh";
+          args = [ "-c" "printf %s $payload > $out" ];
+          inherit payload;
+          outputHashAlgo = "sha256";
+          outputHash = builtins.hashString "sha256" payload;
+        }) 200'''.replace("@system@", system).replace("@nonce@", root.name)
+        planned = json.loads(run("nix", "build", "--offline", "--dry-run", "--json", "--no-link", "--expr", expr))
+        drvs = [item["drvPath"] for item in planned]
+        realised = run("nix", "build", "--offline", "--print-out-paths", "--no-link",
+                       *(d + "^out" for d in drvs[:2])).splitlines()
+        manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
+            runAttempt=env["GITHUB_RUN_ATTEMPT"], inputId=identity.read_text(),
+            targets=[dict(drvPath=drv, outputs=dict(out=None)) for drv in drvs])))
+        report.write_text(json.dumps({"failedBuild": drvs}))
+        wrapper.write_text("""#!/usr/bin/env python3
+import json, os, subprocess, sys
+args = sys.argv[1:]
+real = os.environ["REAL_NIX"]
+if args[0] != "build":
+    os.execv(real, [real, *args])
+assert "--offline" in args and "--dry-run" in args
+with open(os.environ["QUERIES"], "a") as f:
+    print("query", file=f)
+rows = json.loads(subprocess.check_output([real, *args]))
+# 在本机 Nix 边界注入乱序与错误，代理只能信任一一匹配的结果。
+rows.reverse()
+fault = os.environ.get("FAULT")
+if fault == "error":
+    sys.exit(1)
+if fault == "duplicate":
+    rows.append(rows[0])
+if fault == "omitted":
+    rows.pop()
+if fault == "extra":
+    rows[0]["outputs"]["dev"] = None
+if fault == "wrong":
+    rows[0]["drvPath"] = "/nix/store/" + "0" * 32 + "-other.drv"
+if fault == "invalid":
+    rows[0]["outputs"]["out"] = "/tmp/out"
+text = json.dumps(rows)
+if fault == "repeated":
+    text = text.replace('"out":', '"out":null, "out":', 1)
+print(text)
+""")
+        writer = dict(env, NIX_CONFIG=env["NIX_CONFIG"] + f"substituters = {env['TEST_UPSTREAM']}\n",
+                      PATH=f"{root}:{env['PATH']}", REAL_NIX=which("nix"), QUERIES=str(calls))
+        for fault in ("error", "duplicate", "omitted", "extra", "wrong", "invalid", "repeated"):
+            session = root / ("fixed-" + fault)
+            with proxy(binary, dict(writer, FAULT=fault), "--build-targets", manifest, "--build-session", session):
+                check("capture", "--build-session", session, "--build-json", report,
+                      "--output-receipt", receipt, success=False)
+                assert not receipt.exists(), fault
+        calls.write_text("")
+        session = root / "fixed"
+        with proxy(binary, writer, "--build-targets", manifest, "--build-session", session):
+            check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt)
+        captured = json.loads(receipt.read_text())["capture"]
+        assert sorted(captured["roots"]) == sorted(realised)
+        assert sorted(item["path"] for item in captured["paths"]) == sorted([*realised, captured["probe"]])
+        count = len(calls.read_text().splitlines())
+        print(f"{len(drvs)} 个固定输出共启动 {count} 次本机预演")
+        assert count < len(drvs), "逐输出预演导致收尾开销随派生数量增长"
+
 
 def check_order(binary, env, check, registry_reads):
     """不发任何通知，在空库与已有同一批产物时分别核对共享依赖。"""

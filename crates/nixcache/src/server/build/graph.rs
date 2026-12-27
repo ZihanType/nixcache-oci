@@ -2,11 +2,15 @@
 //! 其他分支和未被选中的兄弟输出即使已经实现也不授权。
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
+    fmt::{self, Formatter},
     path::Path,
 };
 
 use nixcache_core::{metadata::BuildIdentity, validate_store_path};
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{Error, MapAccess, Visitor},
+};
 use serde_json::from_slice;
 use tokio::{fs::read, process::Command};
 
@@ -133,6 +137,78 @@ fn full_path(path: &str) -> Result<String, ProxyError> {
     Ok(path)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Preview {
+    drv_path: String,
+    #[serde(deserialize_with = "single_output")]
+    outputs: (String, Option<String>),
+}
+
+// HashMap 会用后一个同名键覆盖前一个。逐项选择的预演只能包含一个输出，连重复键也要拒绝。
+fn single_output<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(String, Option<String>), D::Error> {
+    struct Single;
+    impl<'de> Visitor<'de> for Single {
+        type Value = (String, Option<String>);
+
+        fn expecting(&self, formatter: &mut Formatter) -> fmt::Result {
+            formatter.write_str("单个选定输出")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let output = map
+                .next_entry()?
+                .ok_or_else(|| A::Error::custom("缺少输出"))?;
+            if map.next_key::<String>()?.is_some() {
+                return Err(A::Error::custom("多余输出"));
+            }
+            Ok(output)
+        }
+    }
+    deserializer.deserialize_map(Single)
+}
+
+// 每个选择器仍单独指定派生及输出名，避免合并为整项派生时扩大授权。
+// 预演会给未实现的固定输出返回路径，仍须与本轮已实现集合求交。
+async fn resolve(
+    selectors: &[(&str, &str)],
+    known: &HashSet<String>,
+) -> Result<HashMap<(String, String), String>, ProxyError> {
+    let mut resolved = HashMap::new();
+    for batch in selectors.chunks(STORE_PATH_BATCH_SIZE) {
+        let result = checked(
+            Command::new("nix")
+                .args(["build", "--offline", "--dry-run", "--json", "--no-link"])
+                .args(batch.iter().map(|(drv, name)| format!("{drv}^{name}"))),
+        )
+        .await?;
+        let items: Vec<Preview> = from_slice(&result.stdout).map_err(|_| BuildSession)?;
+        let mut pending: HashSet<_> = batch
+            .iter()
+            .map(|(drv, name)| (drv.to_string(), name.to_string()))
+            .collect();
+        for item in items {
+            let (name, path) = item.outputs;
+            let key = (item.drv_path, name);
+            if !pending.remove(&key) {
+                return Err(BuildSession);
+            }
+            if let Some(path) = path {
+                validate_store_path(&path).map_err(|_| BuildSession)?;
+                if known.contains(&path) {
+                    resolved.insert(key, path);
+                }
+            }
+        }
+        if !pending.is_empty() {
+            return Err(BuildSession);
+        }
+    }
+    Ok(resolved)
+}
+
 impl Graph {
     pub(super) async fn load(targets: &Path, identity: &BuildIdentity) -> Result<Self, ProxyError> {
         let bytes = read(targets).await.map_err(|_| BuildSession)?;
@@ -224,7 +300,7 @@ impl Graph {
                 if declared.is_some() && declared != path {
                     return Err(BuildSession);
                 }
-                // 内容寻址输出或动态输出没有可核对的固定路径，推迟至收尾。
+                // 缺少 path 的输出（包括只列哈希的固定输出）推迟至收尾核实。
                 let selected = graph.entry(target.drv_path.clone()).or_default();
                 if let Some(path) = path {
                     selected.outputs.insert(path);
@@ -249,34 +325,19 @@ impl Graph {
     pub(super) async fn scope(&self, report: &[u8]) -> Result<Scope, ProxyError> {
         let known = realised(&self.targets, &self.authorized).await?;
         let mut paths = BTreeSet::new();
-        let mut dynamic = HashMap::new();
+        let mut selectors = Vec::new();
         for (drv, selected) in &self.graph {
             paths.extend(selected.sources.iter().cloned());
             paths.extend(selected.outputs.intersection(&known).cloned());
-            for name in &selected.dynamic {
-                // 只由本机 Nix 解析内容寻址输出，绝不采用报告提供的自由路径。
-                let result = checked(
-                    Command::new("nix")
-                        .args(["build", "--offline", "--dry-run", "--json", "--no-link"])
-                        .arg(format!("{drv}^{name}")),
-                )
-                .await?;
-                let items: Vec<Target> = from_slice(&result.stdout).map_err(|_| BuildSession)?;
-                let [resolved] = items.as_slice() else {
-                    return Err(BuildSession);
-                };
-                if resolved.drv_path != *drv {
-                    return Err(BuildSession);
-                }
-                if let Some(path) = resolved.outputs.get(name).ok_or(BuildSession)? {
-                    validate_store_path(path).map_err(|_| BuildSession)?;
-                    if known.contains(path) {
-                        dynamic.insert((drv, name), path.clone());
-                        paths.insert(path.clone());
-                    }
-                }
-            }
+            selectors.extend(
+                selected
+                    .dynamic
+                    .iter()
+                    .map(|name| (drv.as_str(), name.as_str())),
+            );
         }
+        let dynamic = resolve(&selectors, &known).await?;
+        paths.extend(dynamic.values().cloned());
         let mut expected = HashMap::new();
         let mut targets = BTreeSet::new();
         let mut outputs = BTreeSet::new();
@@ -286,7 +347,7 @@ impl Graph {
             for (name, path) in &target.outputs {
                 let Some(path) = path
                     .as_ref()
-                    .or_else(|| dynamic.get(&(&target.drv_path, name)))
+                    .or_else(|| dynamic.get(&(target.drv_path.clone(), name.clone())))
                 else {
                     unresolved = true;
                     continue;
