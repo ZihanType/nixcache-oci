@@ -82,8 +82,13 @@ function render(){
   }
   if(data.usage?.some(between)){
     add(main,'h2','Cloudflare 免费额度');
-    add(main,'p','项目流量按账户日额度折算，存储按项目单库和整个账户各自上限计算。采样有延迟，按窗口展示，不能累加。');
-    const quota=(n,p,f)=>fmt(n,f)+' ('+fmt(p,rate)+')';
+    add(main,'p','流量按账户日额度折算。D1 存储按账户 5 GB 和项目单库 500 MB 折算，汇总近 24 小时各观测库的最新样本。采样可能延迟，实时总量和剩余额度未知。');
+    const quota=(n,p,f)=>fmt(n,f)+' ('+fmt(p,v=>v>0&&v<0.01?'<0.01%':rate(v))+')';
+    const storage=s=>{
+      if(!s)return '未知';
+      const when=s.earliest===s.latest?s.latest:s.earliest+' 至 '+s.latest;
+      return quota(s.bytes,s.percent,bytes)+'，'+s.databases+' 库，采样于 '+when;
+    };
     for(const r of data.usage.filter(between)){
       const panel=add(main,'article');
       add(panel,'b',sample(r));
@@ -94,7 +99,7 @@ function render(){
           const cpu=x.requests===0?'无样本':ms(x.cpuP50Ms)+' / '+ms(x.cpuP99Ms);
           add(panel,'p',name+'　请求 '+quota(x.requests,x.requestsPercent)+'，CPU P50 / P99 '+cpu+
             '，D1 读 '+quota(x.rowsRead,x.rowsReadPercent)+'，写 '+quota(x.rowsWritten,x.rowsWrittenPercent)+
-            (w===r.daily?'，存储 '+quota(x.storageBytes,x.storagePercent,bytes):''));
+            (w===r.daily?'，D1 存储样本 '+storage(x.storageSample):''));
         }
       }
     }

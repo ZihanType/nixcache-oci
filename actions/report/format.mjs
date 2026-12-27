@@ -47,25 +47,33 @@ export function renderUploadReport({uploads}) {
 export function renderUsage({cloudflare}) {
   const time = s => /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(s) ? s : '未知';
   const ms = n => Number.isFinite(n) ? n.toFixed(3)+' ms' : '未知';
+  const rate = p => p > 0 && p < 0.01 ? '<0.01%' : p.toFixed(2)+'%';
   const quota = (n,p,fmt=String) => Number.isFinite(n) ? fmt(n)+' ('+
-    (Number.isFinite(p) ? p.toFixed(2)+'%' : '未知')+')' : '未知';
+    (Number.isFinite(p) ? rate(p) : '未知')+')' : '未知';
   let out = '## Cloudflare 免费额度\n\n';
   for (const [title,window] of [['本轮',cloudflare.round],['UTC 当日',cloudflare.daily]]) {
     if (!window) continue;
     out += '### '+title+'　'+time(window.start)+' 至 '+time(window.end)+'\n\n';
     if (window === cloudflare.round) out += '整轮采样耗时 '+ms(window.durationMs)+'。\n\n';
-    out += '|范围|Worker 请求|CPU P50|CPU P99|D1 读行|D1 写行|'+(window===cloudflare.daily?'当前 D1 占用|':'')+'\n';
-    out += '|---|---:|---:|---:|---:|---:|'+(window===cloudflare.daily?'---:|':'')+'\n';
+    out += '|范围|Worker 请求|CPU P50|CPU P99|D1 读行|D1 写行|\n';
+    out += '|---|---:|---:|---:|---:|---:|\n';
     for (const [name,data] of [['账户',window.account],['项目',window.project]]) {
       const cpu = n => data.requests===0 ? '无样本' : ms(n);
       out += '|'+[name,quota(data.requests,data.requestsPercent),cpu(data.cpuP50Ms),cpu(data.cpuP99Ms),
-        quota(data.rowsRead,data.rowsReadPercent),quota(data.rowsWritten,data.rowsWrittenPercent)].join('|')+'|';
-      if (window===cloudflare.daily) out += quota(data.storageBytes,data.storagePercent,formatSize)+'|';
-      out += '\n';
+        quota(data.rowsRead,data.rowsReadPercent),quota(data.rowsWritten,data.rowsWrittenPercent)].join('|')+'|\n';
     }
     out += '\n';
   }
-  out += '百分比以免费日额度为分母，存储按账户 5 GB 和项目单库 500 MB 计算。CPU 上限为每请求 10 ms。分析数据可能有采样和延迟，项目用量不能推算账户余额。\n';
+  out += '请求与读写行数按免费日额度折算。CPU 上限为每请求 10 ms。分析数据可能有采样和延迟，项目用量不能推算账户余额。\n';
+  const {account,project} = cloudflare.daily;
+  out += '\n### D1 存储样本（近 24 小时）\n\n';
+  out += '|范围|各库最新样本合计（占上限）|观测库数|采样时刻（UTC）|\n|---|---:|---:|---|\n';
+  for (const [name,{storageSample:s}] of [['账户',account],['项目',project]]) {
+    const size = quota(s?.bytes,s?.percent,n=>n+' B');
+    const when = s?.earliest === s?.latest ? time(s?.latest) : time(s.earliest)+' 至 '+time(s.latest);
+    out += '|'+[name,size,Number.isSafeInteger(s?.databases)?s.databases:'未知',when].join('|')+'|\n';
+  }
+  out += '\n存储按账户 5 GB 和项目单库 500 MB 折算。仅汇总观测到的库，样本时刻可能不同，实时总量和剩余额度未知。\n';
   if (!cloudflare.complete) out += '\n部分指标未知，已保留可核实的数据。\n';
   return out;
 }

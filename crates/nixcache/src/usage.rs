@@ -1,13 +1,16 @@
-//! 仅用分析和数据库元数据只读权限。报告只含数值与受控时间，API 错误正文不能进入日志。
-use std::{collections::HashSet, fs, path::Path, time::Duration};
+//! 仅用账户分析只读权限。报告只含数值与受控时间，API 错误正文不能进入日志。
+use std::{collections::BTreeMap, fs, path::Path, time::Duration};
 
 use nixcache_core::timestamp::{parse, seconds_z};
-use reqwest::{Client, RequestBuilder, redirect::Policy};
-use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use reqwest::{Client, redirect::Policy};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeOwned, Error},
+};
 use serde_json::{Value, from_slice, from_value, json, to_vec, to_vec_pretty};
-use time::{Time, UtcDateTime};
+use time::{Duration as Span, Time, UtcDateTime};
 
-use crate::env::Env;
+use crate::{device::valid_database, env::Env};
 
 // Workers Free 与 D1 Free 的 UTC 自然日及存储上限，来源与指标单位见 docs/operations.md。
 const REQUESTS: u64 = 100_000;
@@ -15,6 +18,8 @@ const ROWS_READ: u64 = 5_000_000;
 const ROWS_WRITTEN: u64 = 100_000;
 const SINGLE_DB: u64 = 500_000_000;
 const ACCOUNT_DB: u64 = 5_000_000_000;
+// 统计账户的 D1 存储数据集 maxPageSize，见 docs/operations.md。
+const STORAGE_LIMIT: usize = 10_000;
 // 一个请求最多占用统计作业十分钟预算的 1/20，给其他时间窗和指标留出时间。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -29,9 +34,15 @@ enum Dataset {
     D1,
 }
 
-// 历史附件逐项校验，只保留白名单中的数值。单项格式错误不会抹掉同窗口其他实测结果。
+// 历史附件逐项校验，只保留白名单中的数值和规范化时间。单项格式错误不会抹掉同窗口其他实测结果。
 fn metric<'de, T: DeserializeOwned, D: Deserializer<'de>>(input: D) -> Result<Option<T>, D::Error> {
     Ok(from_value(Value::deserialize(input)?).ok())
+}
+
+fn sample_time<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    parse(&String::deserialize(input)?)
+        .map(seconds_z)
+        .ok_or_else(|| D::Error::custom("无效的 D1 采样时刻"))
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -54,9 +65,42 @@ pub(crate) struct Metrics {
     #[serde(deserialize_with = "metric")]
     rows_written_percent: Option<f64>,
     #[serde(deserialize_with = "metric")]
-    storage_bytes: Option<u64>,
-    #[serde(deserialize_with = "metric")]
-    storage_percent: Option<f64>,
+    storage_sample: Option<StorageSample>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StorageSample {
+    bytes: u64,
+    percent: f64,
+    databases: usize,
+    #[serde(deserialize_with = "sample_time")]
+    earliest: String,
+    #[serde(deserialize_with = "sample_time")]
+    latest: String,
+}
+
+fn summarize_storage(
+    samples: impl Iterator<Item = (UtcDateTime, u64)>,
+    limit: u64,
+) -> Option<StorageSample> {
+    let mut samples = samples.peekable();
+    let (mut earliest, _) = *samples.peek()?;
+    let mut latest = earliest;
+    let mut bytes = 0_u64;
+    let mut databases = 0;
+    for (at, size) in samples {
+        earliest = earliest.min(at);
+        latest = latest.max(at);
+        bytes = bytes.checked_add(size)?;
+        databases += 1;
+    }
+    Some(StorageSample {
+        bytes,
+        percent: percent(Some(bytes), limit)?,
+        databases,
+        earliest: seconds_z(earliest),
+        latest: seconds_z(latest),
+    })
 }
 
 #[derive(Serialize)]
@@ -117,45 +161,76 @@ impl Analytics {
         })
     }
 
-    async fn send(&self, req: RequestBuilder) -> Option<Value> {
-        let response = req
+    async fn graphql(&self, query: &str, variables: Value) -> Option<Value> {
+        let response = self
+            .client
+            .post(format!("{}/graphql", self.api))
+            .header("Content-Type", "application/json")
+            .body(to_vec(&json!({"query":query,"variables":variables})).ok()?)
             .bearer_auth(&self.token)
             .send()
             .await
             .ok()?
             .error_for_status()
             .ok()?;
-        from_slice(&response.bytes().await.ok()?).ok()
-    }
-
-    // 免费账户至多十库。清单不完整时仍可保留确切的项目值，但不能用它推算账户占用。
-    async fn storage(&self) -> Option<(Option<u64>, Option<u64>)> {
-        let url = format!(
-            "{}/accounts/{}/d1/database?per_page=100",
-            self.api, self.account
-        );
-        let data = self.send(self.client.get(url)).await?;
-        if data["success"] != true {
+        let mut data: Value = from_slice(&response.bytes().await.ok()?).ok()?;
+        if !data["errors"].is_null() && !data["errors"].as_array().is_some_and(Vec::is_empty) {
             return None;
         }
-        let rows = data["result"].as_array()?;
-        let mut seen = HashSet::new();
-        let mut total = Some(0_u64);
-        let mut project = None;
+        let [account] = data
+            .pointer_mut("/data/viewer/accounts")?
+            .as_array_mut()?
+            .as_mut_slice()
+        else {
+            return None;
+        };
+        Some(account.take())
+    }
+
+    async fn storage(&self, end: &str) -> Option<(Option<StorageSample>, Option<StorageSample>)> {
+        // 滚动一天，在 UTC 零点后也可看到昨日的最近样本。按原始时刻分组，避免把峰值当成最新值。
+        let end = parse(end)?;
+        let start = end - Span::DAY;
+        let query = format!("query Storage($accountTag: string!, $start: Time!, $end: Time!) {{
+            viewer {{ accounts(filter: {{accountTag: $accountTag}}) {{
+                d1StorageAdaptiveGroups(limit: {STORAGE_LIMIT}, orderBy: [datetime_DESC, databaseId_ASC],
+                    filter: {{datetime_geq: $start, datetime_lt: $end}}) {{
+                    dimensions {{ databaseId datetime }}
+                    max {{ databaseSizeBytes }}
+                }}
+            }} }}
+        }}");
+        let variables =
+            json!({"accountTag":self.account,"start":seconds_z(start),"end":seconds_z(end)});
+        let account = self.graphql(&query, variables).await?;
+        let rows = account["d1StorageAdaptiveGroups"].as_array()?;
+        // 满页不能排除漏库。相同库和时刻必须得到一致的大小，不能用旧值掩盖缺失。
+        if rows.len() >= STORAGE_LIMIT {
+            return None;
+        }
+        let mut samples = BTreeMap::new();
         for row in rows {
-            let id = row["uuid"].as_str()?;
-            if !seen.insert(id) {
+            let dimensions = &row["dimensions"];
+            let id = dimensions["databaseId"].as_str()?;
+            let at = parse(dimensions["datetime"].as_str()?)?;
+            let bytes = row["max"]["databaseSizeBytes"].as_u64()?;
+            if !valid_database(id) || !(start..end).contains(&at) {
                 return None;
             }
-            let bytes = row["file_size"].as_u64();
-            total = total.and_then(|n| n.checked_add(bytes?));
-            if self.database.as_deref() == Some(id) {
-                project = bytes;
+            let history = samples
+                .entry(id.to_ascii_lowercase())
+                .or_insert_with(BTreeMap::new);
+            if history.insert(at, bytes).is_some_and(|prev| prev != bytes) {
+                return None;
             }
         }
-        if data["result_info"]["total_count"].as_u64() != Some(rows.len() as u64) {
-            total = None;
-        }
+        let id = self.database.as_ref()?.to_ascii_lowercase();
+        let (&at, &size) = samples.get(&id)?.last_key_value()?;
+        let project = summarize_storage([(at, size)].into_iter(), SINGLE_DB);
+        let latest = samples
+            .into_values()
+            .filter_map(|mut history| history.pop_last());
+        let total = summarize_storage(latest, ACCOUNT_DB);
         Some((total, project))
     }
 
@@ -194,20 +269,7 @@ impl Analytics {
                 {dataset}(limit:1, filter:{{datetime_geq: $start, datetime_lt: $end{constraint}}}) {{ {fields} }}
             }} }}
         }}");
-        let data = self
-            .send(
-                self.client
-                    .post(format!("{}/graphql", self.api))
-                    .header("Content-Type", "application/json")
-                    .body(to_vec(&json!({"query":query,"variables":variables})).ok()?),
-            )
-            .await?;
-        if !data["errors"].is_null() && !data["errors"].as_array().is_some_and(Vec::is_empty) {
-            return None;
-        }
-        let [account] = data["data"]["viewer"]["accounts"].as_array()?.as_slice() else {
-            return None;
-        };
+        let account = self.graphql(&query, variables).await?;
         let [row] = account[dataset].as_array()?.as_slice() else {
             return None;
         };
@@ -280,19 +342,15 @@ pub async fn run(output: &Path, since: Option<&str>) -> Result<(), &'static str>
     let start = UtcDateTime::new(end.date(), Time::MIDNIGHT);
     let mut daily = window(api, start, end).await;
     let (total, project) = match api {
-        Some(api) => api.storage().await.unwrap_or_default(),
+        Some(api) => api.storage(&daily.end).await.unwrap_or_default(),
         None => (None, None),
     };
-    for (usage, value, limit) in [
-        (&mut daily.account, total, ACCOUNT_DB),
-        (&mut daily.project, project, SINGLE_DB),
-    ] {
-        usage.metrics.storage_bytes = value;
-        usage.metrics.storage_percent = percent(value, limit);
+    for (usage, value) in [(&mut daily.account, total), (&mut daily.project, project)] {
         if value.is_none() {
             usage.complete = false;
             daily.complete = false;
         }
+        usage.metrics.storage_sample = value;
     }
     let round = if let Some(at) = since.and_then(parse).filter(|at| *at < end) {
         Some(window(api, at, end).await)

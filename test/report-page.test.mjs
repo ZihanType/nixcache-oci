@@ -62,7 +62,7 @@ test('离线报告按平台、用途、单位和日期筛选，保留真实零�
 test('离线报告并列跨机与重跑、同组样本和两种额度，缺失时显示未知',()=>{
   const day='2026-12-22';
   const paths={coverage:20,private:10,all:10,counts:{unknown:1,crossRunner:3,rerun:2}};
-  const scope={requests:123,requestsPercent:0.123,cpuP50Ms:0.4,cpuP99Ms:1.6,rowsRead:10,rowsWritten:5,storageBytes:200};
+  const scope={requests:123,requestsPercent:0.123,cpuP50Ms:0.4,cpuP99Ms:1.6,rowsRead:10,rowsWritten:5};
   const get=render({start:day,end:day,issues:[],uploads:[],inventory:[],retention:[],
     reuse:[{day,platform:'all',purpose:'all',paths}],
     timing:[{day,platform:'macOS',purpose:'regular',run:1,attempt:1,inputGroup:1,cacheGroup:2,buildMs:80,finishMs:75,
@@ -73,4 +73,18 @@ test('离线报告并列跨机与重跑、同组样本和两种额度，缺失�
   assert.match(text,/macOS.*输入组 1.*缓存组 2.*75 ms/);
   assert.match(text,/未知 3/);
   assert.match(text,/账户.*未知.*项目.*123/);
+});
+
+test('离线报告列出各库最近样本的采样范围，明确区分很小的正数、零和未知',()=>{
+  const day='2026-12-22',earliest='2026-12-21T23:42:57Z',latest='2026-12-22T00:03:10Z';
+  const account={storageSample:{bytes:12288,percent:0.00024576,databases:2,earliest,latest}};
+  const project={storageSample:{bytes:0,percent:0,databases:1,earliest:latest,latest}};
+  const get=render({start:day,end:day,issues:[],uploads:[],inventory:[],retention:[],reuse:[],
+    usage:[{day,run:1,attempt:1,daily:{account,project}},{day,run:2,attempt:1,daily:{account:{},project:{}}}]});
+  const text=get('main').text;
+  assert.match(text,/近 24 小时.*实时.*未知/);
+  assert.match(text,/账户.*12\.0 KiB.*<0\.01%.*2 库/);
+  assert.ok(text.includes(earliest+' 至 '+latest));
+  assert.match(text,/项目.*0\.0 B.*0\.00%.*1 库.*2026-12-22T00:03:10Z/);
+  assert.match(text,/运行 2.*D1 存储样本 未知/);
 });
