@@ -1,6 +1,6 @@
 //! 收尾只接受原登记图的构建结果。报告、磁盘明细和钩子都不能单独授予签名权限。
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{read, read_to_string, write},
     io::Write,
     path::{Path, PathBuf},
@@ -28,7 +28,7 @@ use super::{
 use crate::{
     artifact::private_file,
     env::Env,
-    metadata::PUBLICATION_WINDOW,
+    metadata::{PUBLICATION_WINDOW, REUSE_WINDOW},
     nix::{CaptureMode, ClosureEngine, NixCli, filter::NixPathInfoItem},
     publish::Publication,
     receipt::{Capture, Submission, attempt, content, valid_retention, verify_private},
@@ -216,12 +216,15 @@ async fn reconcile_all(
     index: &LiveIndex,
     dir: &Path,
 ) -> Result<HashMap<String, Publication>, ProxyError> {
-    let concurrency = PUBLICATION_WINDOW;
     let mut report = Reconciliation::default();
     let mut states = reuse(paths, summary, index, &mut report).await?;
     let mut pending = Vec::new();
     let mut order = Order::new(paths);
-    let mut work = FuturesUnordered::new();
+    // 收尾补漏包括未命中、先前失败和证据失效。单独排队让其余路径继续合批核对。
+    // 两组都要满足依赖就绪与授权条件，真正的导出仍受 Publisher 的传输槽限制。
+    let fallback_hashes: HashSet<_> = report.fallback.iter().collect();
+    let (mut proofs, mut fallback_queue) = (VecDeque::new(), VecDeque::new());
+    let (mut checking, mut resolving) = (FuturesUnordered::new(), FuturesUnordered::new());
     let run = |id: usize| async move {
         (
             id,
@@ -229,16 +232,26 @@ async fn reconcile_all(
         )
     };
     loop {
-        while work.len() < concurrency
-            && let Some(id) = order.next()
-        {
+        while let Some(id) = order.next() {
             if states.contains_key(&paths[id].path) {
                 order.complete(id);
+            } else if fallback_hashes.contains(&paths[id].store_hash().ok_or(BuildSession)?) {
+                fallback_queue.push_back(id);
             } else {
-                work.push(run(id));
+                proofs.push_back(id);
             }
         }
-        let Some((id, result)) = work.next().await else {
+        while checking.len() < REUSE_WINDOW
+            && let Some(id) = proofs.pop_front()
+        {
+            checking.push(run(id));
+        }
+        while resolving.len() < PUBLICATION_WINDOW
+            && let Some(id) = fallback_queue.pop_front()
+        {
+            resolving.push(run(id));
+        }
+        let Some((id, result)) = stream::select(&mut checking, &mut resolving).next().await else {
             break;
         };
         // 异常路径不解锁其引用方，独立分支继续。环内成员提交完毕后才解锁环外路径。
@@ -257,7 +270,9 @@ async fn reconcile_all(
         }
     }
     // 环内等待者、跨机或构建期间已登记的待发布项仍需复查。
-    let mut checks = stream::iter(pending).map(run).buffer_unordered(concurrency);
+    let mut checks = stream::iter(pending)
+        .map(run)
+        .buffer_unordered(PUBLICATION_WINDOW);
     while let Some((id, result)) = checks.next().await {
         let (state, entry) = result?;
         let path = &paths[id].path;
