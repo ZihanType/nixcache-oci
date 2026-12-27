@@ -42,6 +42,7 @@ def digest(data):
 
 
 class Packages(BaseHTTPRequestHandler):
+    received_sizes = []
     failure = None
     official = {}
     pause_upload = None
@@ -149,6 +150,7 @@ class Packages(BaseHTTPRequestHandler):
             return self.reply(202, Location=registry + f"blobs/uploads/{uploads}")
         if op == "PUT":
             data = self.rfile.read(int(self.headers["Content-Length"]))
+            self.received_sizes.append(len(data))
             key = digest(data)
             if part.startswith("blobs/uploads/"):
                 if self.pause_upload:

@@ -3,7 +3,10 @@ use std::{collections::HashMap, path::Path, sync::Mutex};
 
 use nixcache_core::{
     IndexEntry, NarDigest, OriginMetadata, StoreHash, SystemArch,
-    metadata::{BuildIdentity, OfficialEvidence, PublicationState, Published, verified_content},
+    metadata::{
+        BuildIdentity, OfficialEvidence, Private, PublicationState, Published, Restore,
+        verified_content,
+    },
     validate_store_path,
 };
 use nixcache_ghcr::{BlobTransfer, OciClient, OciError, ReqwestTransport};
@@ -11,6 +14,8 @@ use serde::Serialize;
 use serde_json::to_writer;
 use thiserror::Error;
 use tokio::sync::Semaphore;
+
+mod restore;
 
 use self::PublishError::{Archive, Configuration, Integrity, PrivatePackage};
 use crate::{
@@ -65,12 +70,19 @@ pub enum Publication {
     Pending(Option<OfficialEvidence>),
 }
 
+enum Preflight {
+    Existing(Publication),
+    Missing(Private, u64),
+    New,
+}
+
 /// 后台任务可立即并发上传，只把核实完成的元数据留给小批提交。
 pub(crate) enum PreparedPublication {
     Existing(Publication),
     Private {
         entry: Box<IndexEntry>,
         manifest: NarDigest,
+        restore: Option<Restore>,
         uploaded: bool,
     },
     Official(OfficialEvidence),
@@ -96,6 +108,7 @@ pub struct Publisher {
     small: Semaphore,
     large: Semaphore,
     transfers: Mutex<HashMap<String, BlobTransfer>>,
+    restores: Mutex<HashMap<StoreHash, restore::Attempt>>,
     metadata: MetadataClient,
     oci: OciClient<ReqwestTransport>,
     key: String,
@@ -177,6 +190,7 @@ impl Publisher {
             small: Semaphore::new(ParallelExportConfig::default_concurrency()),
             large: Semaphore::new(1),
             transfers: Mutex::default(),
+            restores: Mutex::default(),
             metadata,
             oci,
             key,
@@ -210,17 +224,32 @@ impl Publisher {
         if items.len() != 1 || items[0].path != path {
             return Err(Integrity);
         }
-        self.prepare_item(items.remove(0)).await
+        self.prepare_item(items.remove(0), true).await
     }
 
-    async fn existing(
-        &self,
-        hash: StoreHash,
-        expected: &str,
-    ) -> Result<Option<PreparedPublication>, PublishError> {
+    async fn existing(&self, hash: StoreHash, expected: &str) -> Result<Preflight, PublishError> {
         let state = self.metadata.prepare(hash, expected, &self.key).await?;
+        if let Some(proof) = state.isolation {
+            if state.published.is_some()
+                || state.official.is_some()
+                || proof.fingerprint != expected
+            {
+                return Err(Integrity);
+            }
+            let Some(archive) = proof.archive else {
+                return Ok(Preflight::Existing(Publication::Pending(None)));
+            };
+            if verified_content(&archive.entry, &self.key)
+                .ok_or(Integrity)?
+                .1
+                != expected
+            {
+                return Err(Integrity);
+            }
+            return Ok(Preflight::Missing(archive, proof.version.ok_or(Integrity)?));
+        }
         let Some(state) = self.confirm(state, expected)? else {
-            return Ok(None);
+            return Ok(Preflight::New);
         };
         // Worker 已按当前版本和签名登记。已有归档的正文、清单统一在冻结快照中核对。
         if let Publication::Published(stored) = &state
@@ -228,7 +257,7 @@ impl Publisher {
         {
             return Err(MetadataError::Unavailable.into());
         }
-        Ok(Some(PreparedPublication::Existing(state)))
+        Ok(Preflight::Existing(state))
     }
 
     /// 图外运行引用即便暂时查不到官方证明，也没有退回私有签名和上传的入口。
@@ -239,16 +268,18 @@ impl Publisher {
         let hash = item.store_hash().ok_or(Integrity)?;
         let expected = content(item).map_err(|_| Integrity)?;
         let evidence = official::local(item, &expected).ok_or(Integrity)?;
-        let item = self
-            .existing(hash, &expected)
-            .await?
-            .unwrap_or(PreparedPublication::Official(evidence));
+        let item = match self.existing(hash, &expected).await? {
+            Preflight::Existing(state) => PreparedPublication::Existing(state),
+            Preflight::New => PreparedPublication::Official(evidence),
+            Preflight::Missing(..) => return Err(Integrity),
+        };
         Ok((expected, item))
     }
 
     pub(crate) async fn prepare_item(
         &self,
         item: NixPathInfoItem,
+        may_restore: bool,
     ) -> Result<(String, PreparedPublication), PublishError> {
         let hash = validate_store_path(&item.path).map_err(|_| Integrity)?;
         let mut items = [item];
@@ -262,18 +293,19 @@ impl Publisher {
             .map_err(|_| Integrity)?
             .get(&expected)
             .is_some_and(BlobTransfer::sent);
-        if let Some(state) = existing {
-            if !sent
-                || matches!(
-                    state,
-                    PreparedPublication::Existing(Publication::Official(_))
-                )
-            {
-                return Ok((expected, state));
+        let missing = match existing {
+            Preflight::Existing(state) if !sent || matches!(state, Publication::Official(_)) => {
+                return Ok((expected, PreparedPublication::Existing(state)));
             }
-        } else if let Some(evidence) = official::evidence(&items[0], &self.key).await {
-            return Ok((expected, PreparedPublication::Official(evidence)));
-        }
+            Preflight::Missing(..) if !may_restore => return Err(Configuration),
+            Preflight::Missing(archive, version) => Some((archive, version)),
+            Preflight::New
+                if let Some(evidence) = official::evidence(&items[0], &self.key).await =>
+            {
+                return Ok((expected, PreparedPublication::Official(evidence)));
+            }
+            _ => None,
+        };
         // 元数据合批不应扩大签名、压缩和发送正文的并发数。
         let slots = if items[0].nar_size >= LARGE_NAR {
             &self.large
@@ -286,7 +318,6 @@ impl Publisher {
             .map_err(|_| Integrity)?;
         let item = &items[0];
         verify_private(item, &self.key).map_err(|_| Integrity)?;
-        let origin = self.origin()?;
         let transfer = self
             .transfers
             .lock()
@@ -294,6 +325,16 @@ impl Publisher {
             .entry(expected.clone())
             .or_default()
             .clone();
+        if let Some((original, version)) = &missing
+            && let Some(prepared) = self.check_original(original, *version, &transfer).await?
+        {
+            self.transfers
+                .lock()
+                .map_err(|_| Integrity)?
+                .remove(&expected);
+            return Ok((expected, prepared));
+        }
+        let origin = self.origin()?;
         let exported = ParallelExporter::export_single_item_stream(
             item,
             &self.oci,
@@ -308,6 +349,20 @@ impl Publisher {
             return Err(Integrity);
         }
         let manifest = self.verify_archive(&entry).await?;
+        let restore = if let Some((original, version)) = missing {
+            if original.entry.nar_digest == entry.nar_digest
+                && (original.entry.narinfo_meta.file_size != entry.narinfo_meta.file_size
+                    || original.manifest_digest != manifest)
+            {
+                return Err(Integrity);
+            }
+            Some(Restore {
+                original: original.entry.nar_digest,
+                version,
+            })
+        } else {
+            None
+        };
         verify_uploaded(&self.oci, &entry)
             .await
             .map_err(archive_error)?;
@@ -321,6 +376,7 @@ impl Publisher {
             PreparedPublication::Private {
                 entry: Box::new(entry),
                 manifest,
+                restore,
                 uploaded: transfer.sent(),
             },
         ))
@@ -338,34 +394,49 @@ impl Publisher {
         prepared: PreparedPublication,
     ) -> Result<Publication, PublishError> {
         let mut checked = None;
+        let mut restoring = false;
         let state = match prepared {
             PreparedPublication::Existing(state) => return Ok(state),
             PreparedPublication::Official(evidence) => {
                 self.metadata.official(evidence, expected.clone()).await?
             }
             PreparedPublication::Private {
-                entry, manifest, ..
+                entry,
+                manifest,
+                restore,
+                ..
             } => {
                 checked = Some((
                     entry.nar_digest.clone(),
                     entry.narinfo_meta.file_size,
                     manifest.clone(),
                 ));
-                self.metadata.publish(*entry, manifest).await?
+                restoring = restore.is_some();
+                self.metadata.publish(*entry, manifest, restore).await?
             }
         };
         let state = self.confirm(state, &expected)?.ok_or(Integrity)?;
         // Worker 可能选中另一台机器的压缩版本。只有正文身份、大小与清单都一致时
         // 才能沿用提交前的核实结果，否则核实胜出的归档。响应不符时留待补证。
-        if let Publication::Published(stored) = &state
-            && !checked.is_some_and(|(digest, size, manifest)| {
+        if let Publication::Published(stored) = &state {
+            let verified = checked.is_some_and(|(digest, size, manifest)| {
                 digest == stored.entry.nar_digest
                     && size == stored.entry.narinfo_meta.file_size
                     && manifest == stored.manifest_digest
-            })
-            && self.verify_archive(&stored.entry).await? != stored.manifest_digest
-        {
-            return Err(MetadataError::Unavailable.into());
+            });
+            if !verified {
+                if self.verify_archive(&stored.entry).await? != stored.manifest_digest {
+                    return Err(MetadataError::Unavailable.into());
+                }
+                if restoring {
+                    verify_uploaded(&self.oci, &stored.entry)
+                        .await
+                        .map_err(archive_error)?;
+                }
+            }
+            if restoring {
+                self.record_restore(stored)?;
+            }
         }
         Ok(state)
     }

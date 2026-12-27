@@ -132,9 +132,10 @@ struct Delivery {
 async fn reconcile(
     item: &NixPathInfoItem,
     publisher: &Publisher,
+    authorized: &HashSet<String>,
 ) -> Result<(Publication, Option<Box<IndexEntry>>), ProxyError> {
     let (expected, prepared) = publisher
-        .prepare_item(item.clone())
+        .prepare_item(item.clone(), authorized.contains(&item.path))
         .await
         .map_err(|_| BuildSession)?;
     let uploaded = prepared.uploaded();
@@ -200,6 +201,7 @@ async fn reuse(
 
 async fn reconcile_all(
     paths: &[NixPathInfoItem],
+    authorized: &HashSet<String>,
     publisher: &Publisher,
     summary: &mut Summary,
     index: &LiveIndex,
@@ -211,7 +213,7 @@ async fn reconcile_all(
     let mut pending = Vec::new();
     let mut order = Order::new(paths);
     let mut work = FuturesUnordered::new();
-    let run = |id: usize| async move { (id, reconcile(&paths[id], publisher).await) };
+    let run = |id: usize| async move { (id, reconcile(&paths[id], publisher, authorized).await) };
     loop {
         while work.len() < concurrency
             && let Some(id) = order.next()
@@ -262,12 +264,21 @@ async fn reconcile_all(
 
 async fn publish(
     capture: &mut Capture,
+    authorized: &HashSet<String>,
     publisher: &Publisher,
     mut summary: Summary,
     index: &LiveIndex,
     dir: &Path,
 ) -> Result<HashMap<StoreHash, PathOutcome>, ProxyError> {
-    let mut states = reconcile_all(&capture.paths, publisher, &mut summary, index, dir).await?;
+    let mut states = reconcile_all(
+        &capture.paths,
+        authorized,
+        publisher,
+        &mut summary,
+        index,
+        dir,
+    )
+    .await?;
     let mut uploaded = summary.uploaded;
     let mut baseline = HashMap::new();
     let mut outcomes = HashMap::new();
@@ -307,6 +318,9 @@ async fn publish(
     if !uploaded.is_empty() {
         return Err(BuildSession);
     }
+    capture.restores = publisher
+        .restored(&capture.private)
+        .map_err(|_| BuildSession)?;
     if let Ok(bytes) = to_vec(&baseline) {
         let _ = write(dir.join("reused.json"), bytes);
     }
@@ -323,6 +337,8 @@ pub(super) async fn finish(
     let scope = graph
         .scope(&read(dir.join("report.json")).map_err(|_| BuildSession)?)
         .await?;
+    // 在扩展运行闭包前固定补传权限，包含本机 Nix 已核实的动态输出。
+    let authorized = scope.paths.iter().cloned().collect();
     if !summary.rejected_paths.is_empty() {
         // 永久拒绝向引用方传播。其余路径仍可补漏，无需探针，也不能签发完整回执。
         let paths = closure(scope.paths).await?;
@@ -346,7 +362,7 @@ pub(super) async fn finish(
             .filter(|item| !blocked.contains(&item.path))
             .cloned()
             .collect::<Vec<_>>();
-        let _ = reconcile_all(&paths, publisher, &mut summary, index, dir).await;
+        let _ = reconcile_all(&paths, &authorized, publisher, &mut summary, index, dir).await;
         return Err(BuildSession);
     }
     if scope.paths.is_empty() && scope.partial.is_some() {
@@ -385,7 +401,7 @@ pub(super) async fn finish(
         ..Default::default()
     };
     capture.validate_probe().map_err(|_| BuildSession)?;
-    let outcomes = publish(&mut capture, publisher, summary, index, dir).await?;
+    let outcomes = publish(&mut capture, &authorized, publisher, summary, index, dir).await?;
     let receipt = BuildReceipt::new(
         system,
         Env::get("NIXCACHE_REPO").ok_or(BuildSession)?,

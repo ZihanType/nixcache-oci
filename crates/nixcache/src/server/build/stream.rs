@@ -166,7 +166,8 @@ async fn publish(event: AuthorizedOutput, publisher: &Publisher) -> Result<Recor
         let attempt = if event.official {
             publisher.prepare_official(&event.item).await
         } else {
-            publisher.prepare_item(event.item.clone()).await
+            // 钩子通知已在 authorize 按本轮派生图重新核对。
+            publisher.prepare_item(event.item.clone(), true).await
         };
         if matches!(attempt, Err(PublishError::Archive))
             && let Some(seconds) = backoff.next()

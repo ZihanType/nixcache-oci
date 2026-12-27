@@ -15,8 +15,8 @@ use nixcache_core::{
     metadata::{
         BatchItem, BuildIdentity, ChangesPage, ChangesRequest, ConflictDiagnostic, IndexPage,
         IndexRequest, LookupRequest, MaintenanceIdentity, Official, OfficialEvidence, Prepare,
-        Private, ProductionIndex, PublicationState, Published, Reader, RenewRequest, RepairReport,
-        RepairRequest, Route, Single, SnapshotRequest,
+        ProductionIndex, PublicationState, Published, Reader, RenewRequest, RepairReport,
+        RepairRequest, Restore, Route, Single, SnapshotRequest, Upload,
     },
 };
 use nixcache_ghcr::{canonical_repository, operations::worker};
@@ -476,10 +476,12 @@ impl MetadataClient {
         &self,
         entry: IndexEntry,
         manifest_digest: NarDigest,
+        restore: Option<Restore>,
     ) -> Result<PublicationState, MetadataError> {
-        self.submit(BatchItem::Private(Private {
+        self.submit(BatchItem::Private(Upload {
             entry: Box::new(entry),
             manifest_digest,
+            restore,
         }))
         .await
     }

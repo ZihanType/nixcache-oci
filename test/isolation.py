@@ -1,5 +1,6 @@
 """在独立 Store 中登记引用环，发布与读取均经过真实的受信接口。"""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ from shutil import copyfile
 import subprocess
 import time
 from tempfile import TemporaryDirectory
+from threading import Event
 from urllib.request import urlopen
 
 from publication_tools import publication_tools
@@ -63,10 +65,10 @@ def check_isolation(binary, env, check, packages, blobs, writes):
               "--systems", system)
         del env["NIXCACHE_SYSTEM"], env["NIXCACHE_INPUT_ID"]
 
-        def repair():
+        def repair(source=123):
             job(456, "repair")
             result = check("snapshot", "repair", "--input", snapshot, "--diagnostics", evidence,
-                           "--source-run", "123", "--source-attempt", "1", stdout=True)
+                           "--source-run", str(source), "--source-attempt", "1", stdout=True)
             job(124)
             return json.loads(result)
 
@@ -148,12 +150,53 @@ def check_isolation(binary, env, check, packages, blobs, writes):
 
             # 只修第一份归档，环和官方分支可恢复。需要两者的根仍必须隐藏。
             writes.clear()
-            blobs[first] = originals[first]
-            assert repair()["released"] == 1
+            # 旧轮次、变化的引用，以及独立 Store 中元数据未变而正文已损坏的路径均不能上传。
+            def reject():
+                check("publish", "--path", a, "--signing-key-file", secret, success=False)
+                assert first not in blobs and not writes
+
+            job(123)
+            reject()
+            job(125)
+            conflict = f"local?root={root}/conflict"
+            nix("copy", "--to", conflict, a, independent)
+            env["NIX_REMOTE"] = conflict
+            refs(a, independent)
+            reject()
+            env["NIX_REMOTE"] = store
+            local = root / "cycle" / a[1:]
+            raw = local.read_bytes()
+            local.chmod(0o644)
+            local.write_bytes(raw[:-1] + b"!")
+            reject()
+            local.write_bytes(raw)
+            local.chmod(0o444)
+            job(124)
+            # 一个上传者暂停时，让另一个授权上传者先完成。迟到的提交只能读回同一条记录。
+            started, resume = Event(), Event()
+            packages.pause_upload = (started, resume)
+            with ThreadPoolExecutor() as pool:
+                later = pool.submit(publish, a)
+                try:
+                    assert started.wait(timeout=10)
+                    winner = publish(a)
+                finally:
+                    resume.set()
+                assert later.result() == winner and winner["retained_at"] == renewed
+            assert blobs[first] == originals[first]
+            assert any(method == "PUT" for method, _ in writes)
+            writes.clear()
+            assert publish(a)["retained_at"] == renewed
             with proxy(binary, env) as (_, fresh):
                 for read in (resident, fresh):
-                    visible(read, 200, a, x, y, bridge, alias, independent)
-                    visible(read, 404, b, both)
+                    visible(read, 200, a, x, y, bridge, alias, independent, delayed, fresh_bridge)
+                    visible(read, 404, b, both, direct)
+            # 独立修复的重放也按单个故障解除，不能因另一个归档已补传就开放全部路径。
+            del blobs[first]
+            assert repair()["isolated"] == 1
+            blobs[first] = originals[first]
+            assert repair()["released"] == 1
+            visible(resident, 404, b, both)
             blobs[second] = originals[second]
             assert repair()["released"] == 1
             visible(resident, 200, both, a, b)
@@ -190,3 +233,104 @@ def check_isolation(binary, env, check, packages, blobs, writes):
         final = gc(last + 1)
         assert first in {item["narDigest"] for item in final if item.get("status") == "deleted"}
         assert final[-1]["pendingNarVersions"] == 0
+
+        # 回收后重新发布同一份构建结果。后续机器压缩字节变化，原正文若已找回仍优先采用。
+        def rebuild(run, fast=False, ok=True):
+            job(run)
+            session = root / f"build-{run}"
+            receipt = root / f"receipt-{run}"
+            env.update(NIXCACHE_SYSTEM=system, NIXCACHE_INPUT_ID=identity.read_text())
+            manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=str(run),
+                runAttempt="1", inputId=identity.read_text(), targets=plan)))
+            worker = dict(env, NIXCACHE_SIGNING_KEY_FILE=secret, NIXCACHE_TEST_FAST_ZSTD=str(fast).lower(),
+                          NIXCACHE_UPLOAD_JOURNAL=str(root / f"uploaded-{run}"))
+            packages.received_sizes.clear()
+            with proxy(binary, worker, "--build-targets", manifest, "--build-session", session):
+                check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt,
+                      success=ok)
+            journal = Path(worker["NIXCACHE_UPLOAD_JOURNAL"]).read_text().splitlines()
+            measured = sum(json.loads(line).get("body_bytes", 0) for line in journal)
+            assert measured == sum(packages.received_sizes) > 0
+            if not ok:
+                assert not receipt.exists()
+                del env["NIXCACHE_SYSTEM"], env["NIXCACHE_INPUT_ID"]
+                return
+            out = root / f"receipts-{run}"
+            out.mkdir()
+            check("artifact", "seal", "receipt", receipt, out / f"receipt-{system}.enc")
+            env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps({system: 1})
+            check("finish-round", "--receipts-dir", out, "--output", out / "finished")
+            del env["NIXCACHE_RECEIPT_ATTEMPTS"]
+            check("snapshot", "freeze", "--input", out / "finished", "--output", out / "snapshot",
+                  "--reason", "regular", "--systems", system)
+            del env["NIXCACHE_SYSTEM"], env["NIXCACHE_INPUT_ID"]
+            return json.loads(receipt.read_text()), out / "snapshot"
+
+        original, snapshot = rebuild(130)
+        sealed = snapshot.read_bytes()
+        evidence = root / "loss"
+        lost = {digest: blobs.pop(digest) for digest in (first, second)}
+        check("snapshot", "verify", "--input", snapshot, "--round", "1", "--diagnostics", evidence, success=False)
+        assert repair(130)["isolated"] == 2
+        # 报告里的输出只经由运行引用间接到达 a 和 b。它们没有在这轮派生图中登记。
+        job(132)
+        outside = '''builtins.derivation {
+          name = "outside";
+          system = "@system@";
+          builder = "/bin/sh";
+          args = [ "-c" "echo $dep > $out" ];
+          dep = builtins.storePath "@dep@";
+        }'''.replace("@system@", system).replace("@dep@", both)
+        result = nix("build", "--impure", "--offline", "--no-link", "--json", "--expr", outside)
+        extra = root / "extra"
+        extra.write_text(result)
+        manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId="132",
+            runAttempt="1", inputId=identity.read_text(), targets=json.loads(result))))
+        worker = dict(env, NIXCACHE_SIGNING_KEY_FILE=secret, NIXCACHE_SYSTEM=system,
+                      NIXCACHE_INPUT_ID=identity.read_text())
+        with proxy(binary, worker, "--build-targets", manifest, "--build-session", root / "outside"):
+            check("capture", "--build-session", root / "outside", "--build-json", extra,
+                  "--output-receipt", root / "outside-receipt", success=False)
+        assert not (root / "outside-receipt").exists() and first not in blobs and second not in blobs
+        ah, bh = (Path(path).name[:32] for path in (a, b))
+        # 两份正文均已发送，第二份回读失败。独立成功路径可读，保留两项结果且不能签发回执。
+        packages.archive_status = {("GET", second): 403}
+        rebuild(133, ok=False)
+        packages.archive_status.clear()
+        assert blobs[first] == lost[first] and blobs.pop(second) == lost[second]
+        with proxy(binary, env) as (_, read):
+            visible(read, 200, a)
+            visible(read, 404, both, b)
+
+        def diagnostic(run):
+            path = root / f"build-{run}" / "restores.json"
+            assert path.stat().st_mode & 0o077 == 0
+            return json.loads(path.read_text())
+
+        failed = diagnostic(133)
+        assert failed[ah] == dict(original=first, selected=first, uploaded=True, status="restored")
+        assert failed[bh]["uploaded"] and failed[bh]["status"] == "failed"
+        del blobs[first]
+        assert repair(130)["isolated"] == 1
+        blobs[first] = lost[first]
+        fresh, replacement = rebuild(131, fast=True)
+        old = original["capture"]["private"]
+        new = fresh["capture"]["private"]
+        assert fresh["outcomes"][ah]["kind"] == "reused" and new[ah]["entry"] == old[ah]["entry"]
+        assert fresh["outcomes"][bh]["kind"] == "uploaded"
+        current = new[bh]["entry"]
+        assert current["nar_digest"] != second and new[bh]["manifest_digest"] != old[bh]["manifest_digest"]
+        assert current["added"] == old[bh]["entry"]["added"]
+        assert current["nar_digest"] in blobs and second not in blobs
+        assert fresh["capture"]["restores"] == {ah: first, bh: second}
+        details = diagnostic(131)
+        assert details[ah] == dict(original=first, selected=first, uploaded=False, status="restored")
+        assert details[bh] == dict(original=second, selected=current["nar_digest"], uploaded=True, status="replaced")
+        check("snapshot", "verify", "--input", replacement, "--round", "1")
+        with proxy(binary, env) as (url, _):
+            destination = f"local?root={root}/recompressed"
+            nix("copy", "--from", url, "--to", destination, both)
+            nix("store", "verify", "--store", destination, "--sigs-needed", "1", both, a, b)
+        job(130)
+        assert snapshot.read_bytes() == sealed
+        check("snapshot", "verify", "--input", snapshot, "--round", "1", success=False)

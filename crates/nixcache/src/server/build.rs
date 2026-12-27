@@ -253,6 +253,10 @@ pub(super) async fn start(
             let result = capture::finish(&dir, &graph, &index, &publisher, summary).await;
             status = result.unwrap_or_default();
         }
+        // 失败时没有完整回执，仍保存补传经过。诊断写入不改变构建结果。
+        if publisher.save_restores(&dir).is_err() {
+            eprintln!("警告：无法保存补传诊断");
+        }
         drop(secret);
         if let Some(mut reply) = reply {
             reply.write_u8(status).await.map_err(|_| BuildSession)?;

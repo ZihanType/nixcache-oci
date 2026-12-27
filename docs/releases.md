@@ -8,6 +8,7 @@
 
 - 整轮取消时使用 `nixcache publish-close --cancel`，拒绝迟到的续期。正常关轮保留未交付回执平台的有效发布和登记，重跑时按原尝试核实旧回执。部署前应用 D1 迁移 `0015_cancel_round.sql`，同步更新客户端、Worker 和收尾 Action。
 - [免费额度报告](usage.md)按整次运行、尝试和 UTC 日对照匿名阶段成本与 GraphQL 实测。独立验收支持固定截止时间、延迟复查和单独的只读账单核对。部署完成后回读日志、追踪和外发设置。
+- 应用 D1 迁移 `0017_archive_restore.sql` 并同步更新原生工具和 Worker 后，受信构建可以[补传确证缺失的正文](../crates/nixcache-worker/README.md#受信构建补传正文)。重新压缩的不同归档独立发布，原验收快照不变。
 - D1 迁移 `0016_dependency_isolation.sql` 将已有和新增的归档隔离扩展到所有平台的直接及间接引用方，按剩余缺口逐步恢复可见性。同步升级 Worker 和原生客户端。代理下载遇到缺失时立即刷新，内存命中期限仍默认 300 秒。
 - [独立修复工作流](operations.md#独立复核缺失归档)核实加密诊断、原快照及现有归档，隔离共用缺失归档的路径。部署时配置独立的 `NIXCACHE_REPAIR_WORKFLOW_REF` 并应用 D1 迁移 `0014`。
 - `nixcache snapshot repair` 验证原正文后自动补建缺失的受控清单。独立修复作业需要 `packages: write`，验收仍只读。补建不发送 NAR，不更改归档身份和保留期限。

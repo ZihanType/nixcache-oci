@@ -1,7 +1,10 @@
 -- 仅按本批哈希查主键。保留未命中位置，按输入顺序返回每项的全部生产依据和同轮待发布状态。
 SELECT path.key AS position, p.entry, p.manifest_digest, c.version, l.retained_at, l.retain_until,
        o.entry AS official, w.fingerprint AS pending,
-       CASE WHEN w.manifest_digest IS NULL THEN w.entry END AS pending_official
+       CASE WHEN w.manifest_digest IS NULL THEN w.entry END AS pending_official,
+       CASE WHEN p.entry IS NULL AND o.entry IS NULL THEN
+           (SELECT evidence FROM publication_isolation WHERE store_hash = path.value)
+       END AS isolation
 FROM ci_rounds r CROSS JOIN json_each(?3) AS path
 LEFT JOIN visible_index p ON p.store_hash = path.value
 LEFT JOIN index_changes c ON c.store_hash = p.store_hash

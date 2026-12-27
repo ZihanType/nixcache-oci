@@ -3,8 +3,9 @@ use nixcache_core::{
     NarDigest, StoreHash,
     metadata::{
         BATCH_LIMIT, BatchError, BatchItem, BatchResult, BuildIdentity, ConflictDiagnostic,
-        LookupRequest, OfficialEvidence, OfficialRequest, PrepareRequest, PublicationBatch,
-        PublicationState, PublishRequest, Published, RenewRequest, verified_content,
+        Isolation, LookupRequest, OfficialEvidence, OfficialRequest, PrepareRequest,
+        PublicationBatch, PublicationState, PublishRequest, Published, RenewRequest,
+        verified_content,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -102,6 +103,25 @@ struct Decision {
     official: Option<String>,
     pending: Option<String>,
     closed_at: Option<i64>,
+    isolation: Option<String>,
+}
+
+pub(super) fn isolation(
+    raw: Option<String>,
+    fingerprint: &str,
+    key: &str,
+) -> Result<Option<Isolation>, Failure> {
+    let Some(raw) = raw else { return Ok(None) };
+    let proof: Isolation = from_str(&raw).map_err(|_| Service)?;
+    if proof.fingerprint != fingerprint {
+        return Err(Failure::Conflict);
+    }
+    if let Some(stored) = &proof.archive
+        && verified_content(&stored.entry, key).ok_or(Service)?.1 != fingerprint
+    {
+        return Err(Service);
+    }
+    Ok(Some(proof))
 }
 
 async fn submit(
@@ -122,7 +142,8 @@ async fn submit(
                  (SELECT entry FROM pending_publications WHERE run_id = ?1 AND run_attempt = ?2
                      AND store_hash = ?3 AND manifest_digest IS NULL)) AS official,
                  (SELECT fingerprint FROM pending_publications
-                     WHERE run_id = ?1 AND run_attempt = ?2 AND store_hash = ?3) AS pending
+                     WHERE run_id = ?1 AND run_attempt = ?2 AND store_hash = ?3) AS pending,
+                 (SELECT evidence FROM publication_isolation WHERE store_hash = ?3) AS isolation
              FROM ci_rounds WHERE run_id = ?1 AND run_attempt = ?2",
         )
         .bind(&[
@@ -170,7 +191,8 @@ async fn submit(
     {
         return Err(Failure::Conflict);
     }
-    let pending = decision.pending.is_some();
+    let isolation = isolation(decision.isolation, fingerprint, key)?;
+    let pending = decision.pending.is_some() || (!preparing && isolation.is_some());
     if !preparing && !pending && stored.is_none() && official.is_none() {
         return Err(Service);
     }
@@ -178,6 +200,7 @@ async fn submit(
         published: stored,
         official,
         pending,
+        isolation,
     })
 }
 
@@ -231,15 +254,41 @@ pub(super) async fn publish(
     request: PublishRequest,
 ) -> Result<PublicationState, Failure> {
     let key = env.var("NIXCACHE_PUBLIC_KEY")?.to_string();
-    let (hash, fingerprint) = verified_content(&request.item.entry, &key).ok_or(Denied)?;
-    let entry = to_string(&request.item.entry).map_err(|_| Service)?;
+    let archive = request.item;
+    let (hash, fingerprint) = verified_content(&archive.entry, &key).ok_or(Denied)?;
+    let entry = to_string(&archive.entry).map_err(|_| Service)?;
+    if let Some(restore) = archive.restore {
+        let db = env.d1("DB")?;
+        let id = &request.identity;
+        let statement = if restore.original == archive.entry.nar_digest {
+            db.prepare(include_str!("restore.sql"))
+        } else {
+            db.prepare(include_str!("replace.sql"))
+        };
+        let restore = statement.bind(&[
+            restore.original.as_str().into(),
+            archive.manifest_digest.as_str().into(),
+            entry.into(),
+            hash.as_str().into(),
+            fingerprint.as_str().into(),
+            restore.version.to_string().into(),
+            id.run_id.as_str().into(),
+            id.run_attempt.as_str().into(),
+        ])?;
+        let release = db.prepare(include_str!("release.sql")).bind(&[
+            id.run_id.as_str().into(),
+            id.run_attempt.as_str().into(),
+            JsValue::NULL,
+        ])?;
+        return submit(&db, id, &hash, &fingerprint, &key, vec![restore, release]).await;
+    }
     stage(
         env,
         &request.identity,
         &hash,
         &fingerprint,
         entry,
-        Some(request.item.manifest_digest),
+        Some(archive.manifest_digest),
     )
     .await
 }

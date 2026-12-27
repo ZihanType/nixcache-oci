@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use async_compression::tokio::write::ZstdEncoder;
+use async_compression::{Level, tokio::write::ZstdEncoder};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{
     IndexEntry, NarDigest, NarInfoMeta, OriginMetadata, StoreHash, SystemArch, timestamp,
@@ -22,6 +22,8 @@ use tokio::{
 use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
+#[cfg(feature = "test-ghcr")]
+use crate::env::Env;
 use crate::{
     error::{BuilderError, CompressionError, NarInfoParseError, NixExecError, SigningError},
     nix::{
@@ -342,8 +344,15 @@ impl ParallelExporter {
         let (reader, writer) = tokio::io::duplex(DUPLEX_BUFFER_SIZE);
 
         let compress_handle = tokio::spawn(async move {
-            let mut encoder =
-                ZstdEncoder::with_quality(writer, async_compression::Level::Precise(3));
+            // 正常使用 Zstd 的默认压缩级别 3。回环测试用快速模式模拟压缩版本变化。
+            let level = Level::Precise(3);
+            #[cfg(feature = "test-ghcr")]
+            let level = if Env::get_bool("NIXCACHE_TEST_FAST_ZSTD") == Some(true) {
+                Level::Precise(-5)
+            } else {
+                level
+            };
+            let mut encoder = ZstdEncoder::with_quality(writer, level);
             let mut reader = dump_stdout;
             let res = copy_nar_stream(&mut reader, &mut encoder).await;
             let shutdown_res = encoder.shutdown().await;

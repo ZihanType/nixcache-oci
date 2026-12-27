@@ -268,7 +268,7 @@ pub struct Single<T> {
 }
 
 pub type PrepareRequest = Single<Prepare>;
-pub type PublishRequest = Single<Private>;
+pub type PublishRequest = Single<Upload>;
 pub type OfficialRequest = Single<Official>;
 
 /// 只有已核实归档的受信作业可以提交，Worker 另行核对固定公钥。
@@ -277,6 +277,32 @@ pub type OfficialRequest = Single<Official>;
 pub struct Private {
     pub entry: Box<IndexEntry>,
     pub manifest_digest: NarDigest,
+}
+
+/// 仅发布预检可以取得隔离依据。只有自身正文缺失的私有条目允许补传。
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Isolation {
+    pub fingerprint: String,
+    pub archive: Option<Private>,
+    pub version: Option<u64>,
+}
+
+/// 发布时带回预检时的故障版本，防止普通上传或过期补传解除后来发生的隔离。
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Restore {
+    pub original: NarDigest,
+    pub version: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Upload {
+    pub entry: Box<IndexEntry>,
+    pub manifest_digest: NarDigest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore: Option<Restore>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -408,6 +434,8 @@ pub struct PublicationState {
     pub published: Option<Published>,
     pub official: Option<OfficialEvidence>,
     pub pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<Isolation>,
 }
 
 // 每项至多六条 SQL。四项加轮次核对最多 26 条，余量留给其他认证检查及大引用集合。
@@ -436,7 +464,7 @@ pub struct ReuseBatch {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum BatchItem {
-    Private(Private),
+    Private(Upload),
     Official(Official),
 }
 

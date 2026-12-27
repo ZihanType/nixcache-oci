@@ -2,7 +2,12 @@
 -- CROSS JOIN 保证先取当前节点，再按反向索引查它的等待方。UNION 去重保证遇环结束。
 WITH RECURSIVE
 affected(store_hash) AS (
-    SELECT ?3 FROM ci_rounds WHERE run_id = ?1 AND run_attempt = ?2 AND closed_at IS NULL
+    SELECT ?3 FROM ci_rounds WHERE ?3 IS NOT NULL AND run_id = ?1 AND run_attempt = ?2 AND closed_at IS NULL
+    UNION
+    -- 补传可能同时恢复共用归档的路径、官方证明和引用环。它们原来已有索引记录，
+    -- 不一定在缺依赖队列中。只在实际解除或换版的事务内重新核对同轮未发布产物。
+    SELECT p.store_hash FROM pending_publications p JOIN ci_rounds r USING(run_id, run_attempt)
+    WHERE ?3 IS NULL AND changes() > 0 AND p.run_id = ?1 AND p.run_attempt = ?2 AND r.closed_at IS NULL
     UNION
     SELECT w.store_hash FROM affected a CROSS JOIN waiting_references w
       ON w.run_id = ?1 AND w.run_attempt = ?2 AND w.dependency = a.store_hash

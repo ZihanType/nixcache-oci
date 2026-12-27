@@ -15,7 +15,7 @@ use worker::{Response, wasm_bindgen::JsValue};
 use super::{
     Failure::{self, Denied, Service},
     meter::RequestEnv as Env,
-    publication::{OfficialEntry, operation},
+    publication::{OfficialEntry, isolation, operation},
 };
 
 #[derive(Deserialize)]
@@ -29,6 +29,7 @@ struct Candidate {
     official: Option<String>,
     pending: Option<String>,
     pending_official: Option<String>,
+    isolation: Option<String>,
 }
 
 // 私有版本由索引变更游标唯一标识，官方证明只在验签通过后采用其签名。
@@ -62,6 +63,10 @@ impl Candidate {
             published: None,
             official: None,
             pending: self.pending.is_some(),
+            isolation: isolation(self.isolation, &item.fingerprint, key).map_err(|e| match e {
+                Failure::Conflict => Conflict,
+                _ => Unavailable,
+            })?,
         };
         if let Some(entry) = self.entry {
             let entry = from_str(&entry).map_err(|_| Unavailable)?;

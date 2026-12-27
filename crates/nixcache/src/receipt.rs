@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use nixcache_core::{
-    BuildReceipt, IndexEntry, PathOutcome, StoreHash, SystemArch,
+    BuildReceipt, IndexEntry, NarDigest, PathOutcome, StoreHash, SystemArch,
     gc::RETENTION_DAYS,
     metadata::{Published, verified_content},
     signature::{self, OFFICIAL_KEY},
@@ -41,6 +41,9 @@ pub(crate) struct Capture {
     /// 包括复用路径的私有归档、签名和签发回执时的保留依据。
     #[serde(default)]
     pub private: HashMap<StoreHash, Published>,
+    /// 按路径记录本次补传前的归档摘要。仅供诊断，不参与验收归档选择。
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub restores: HashMap<StoreHash, NarDigest>,
     pub roots: Vec<String>,
     pub runtime: Vec<String>,
 }
@@ -220,7 +223,9 @@ impl Submission {
                 return Err(invalid("duplicate captured hash"));
             }
         }
-        if c.private.len() != private_count {
+        if c.private.len() != private_count
+            || c.restores.keys().any(|hash| !c.private.contains_key(hash))
+        {
             return Err(invalid("回执包含范围外的私有归档"));
         }
         c.validate_probe()?;

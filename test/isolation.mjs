@@ -1,5 +1,6 @@
 // 由回环签发服务分别模拟构建、修复和回收作业，允许独立控制 Worker 的回收时刻。
 import { execFile } from 'node:child_process';
+import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -20,7 +21,7 @@ test('沿共享归档、官方依赖和环传播隔离，部分修复只恢复�
   const trustedKey = (await readFile(pub, 'utf8')).trim();
   const repo = 'fixture/local-cache';
   const {issuer, url, claims, requestToken} = await localMetadata(t, {repo, trustedKey});
-  let time, identity;
+  let time, identity, lost, replay;
   const items = new Map();
   const gateway = await endpoint(t, async (req, res) => {
     let body = '';
@@ -36,7 +37,20 @@ test('沿共享归档、官方依赖和环传播隔离，部分修复只恢复�
     }
     const headers = {...req.headers};
     if (time) headers['x-test-time'] = time;
-    const upstream = request(url + req.url, {method:req.method, headers}, response => {
+    // 新压缩身份提交成功后丢弃响应。只比较真实提交和重放的结果、写行量。
+    const replacement = req.url === '/v1/batch' && JSON.parse(body).items.some(({private:p}) =>
+      p?.restore && p.restore.original !== p.entry.nar_digest);
+    const upstream = request(url + req.url, {method:req.method, headers}, async response => {
+      if (replacement && response.statusCode === 200) {
+        let text = '';
+        for await (const chunk of response) text += chunk;
+        if (!lost) {
+          lost = {body, text};
+          return res.writeHead(503).end();
+        }
+        if (body === lost.body) replay = {text, cost:JSON.parse(response.headers['x-nixcache-d1'])};
+        return res.end(text);
+      }
       res.writeHead(response.statusCode);
       response.pipe(res);
     });
@@ -68,4 +82,7 @@ test('沿共享归档、官方依赖和环传播隔离，部分修复只恢复�
       ACTIONS_ID_TOKEN_REQUEST_TOKEN:requestToken,
     },
   });
+  assert.ok(lost && replay, '新归档发布丢失响应后未重放原请求');
+  assert.equal(replay.cost.written, 0);
+  assert.deepEqual(JSON.parse(replay.text), JSON.parse(lost.text));
 });
