@@ -20,6 +20,8 @@ from personal_proxy import check_personal_proxy
 binary, mode = sys.argv[1:]
 binary = str(Path(binary).resolve())
 name = "local-cache/nix-cache"
+if mode == "--cold":
+    name = os.environ["TEST_REPO"].removeprefix("fixture/") + "/nix-cache"
 repo = "fixture/" + name
 registry = "/v2/" + repo + "/"
 api = "/users/fixture/packages/container/" + name
@@ -42,6 +44,8 @@ def digest(data):
 
 
 class Packages(BaseHTTPRequestHandler):
+    overlay = None
+    foreign_requests = []
     received_sizes = []
     failure = None
     official = {}
@@ -109,7 +113,8 @@ class Packages(BaseHTTPRequestHandler):
                         mapping.clear()
                     return self.reply(204)
                 current = "public" if self.failure == "public" else visibility
-                return self.reply(200, {"visibility": current, "version_count": len(ids), **package})
+                actual = {**package, "name": "other/nix-cache"} if self.failure == "wrong-package" else package
+                return self.reply(200, {"visibility": current, "version_count": len(ids), **actual})
             if op == "DELETE":
                 for key, number in list(ids.items()):
                     if path == f"{api}/versions/{number}":
@@ -127,9 +132,13 @@ class Packages(BaseHTTPRequestHandler):
             offset = (int(parse_qs(url.query).get("page", ["1"])[0]) - 1) * 100
             return self.reply(200, rows[offset:offset + 100])
         if not path.startswith(registry):
+            if path.startswith("/v2/"):
+                self.foreign_requests.append((op, path))
             return self.reply(404)
         part = path.removeprefix(registry)
         if op in ("GET", "HEAD") and part.startswith(("manifests/", "blobs/")):
+            if self.overlay and self.overlay.read(self, part):
+                return
             registry_reads.append((op, part))
         if op in ("GET", "HEAD") and part == "manifests/" + marker:
             auth = self.headers.get("Authorization")
@@ -182,7 +191,10 @@ class Packages(BaseHTTPRequestHandler):
                 if self.headers.get("If-None-Match") == "*" and tag in tags:
                     return self.reply(412)
                 manifest = json.loads(data)
-                if any(layer["digest"] not in blobs for layer in manifest["layers"] + [manifest["config"]]):
+                # A 的隔离层可单独保存清单，所指的正文必须已从模拟生产源按摘要核实。
+                if any(layer["digest"] not in blobs and not (
+                        self.overlay and self.overlay.pinned.get("blobs/" + layer["digest"]) == "live")
+                       for layer in manifest["layers"] + [manifest["config"]]):
                     return self.reply(400)
                 # 回环注册表接受上传，随后按标签读取不到。仅有 PUT 回执不能发布。
                 if self.failure == "lost-manifest":
@@ -245,11 +257,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         if env.get("GITHUB_ACTIONS") == "true":
             output = proc.stderr + proc.stdout
             assert "sha256:" not in output and "private-input" not in output, "公开输出包含私有信息"
-            if mode in ("--publish-one", "--publish-closure", "--finish-round", "--warm-round"):
+            if mode in ("--publish-one", "--publish-closure", "--finish-round", "--warm-round", "--cold"):
                 assert "/nix/store/" not in output and "private-job-request-token" not in output
         return proc.stdout if stdout else proc.stderr
 
     assert "test-ghcr" in subprocess.check_output([binary,"--version"],env=env,text=True)
+    if mode == "--cold":
+        from cold import check_cold
+        check_cold(binary, env, check, Packages, blobs, tags, manifests, writes, registry_reads)
+        server.shutdown()
+        sys.exit(0)
     if mode == "--measure":
         from observations import check_observations
         check("init")

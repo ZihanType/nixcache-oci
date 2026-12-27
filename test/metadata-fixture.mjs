@@ -12,7 +12,7 @@ import { promisify } from 'node:util';
 const cwd = resolve(import.meta.dirname, '../crates/nixcache-worker');
 const cf = join(cwd, 'node_modules/.bin/cf');
 const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
-const workflow = 'example/ci/.github/workflows/build.yml@refs/heads/main';
+const buildWorkflow = 'example/ci/.github/workflows/build.yml@refs/heads/main';
 const requestToken = 'private-job-request-token';
 
 export async function endpoint(t, handler) {
@@ -23,7 +23,9 @@ export async function endpoint(t, handler) {
   return 'http://127.0.0.1:' + service.address().port;
 }
 
-export async function localMetadata(t, { sources = [], trustedKey = '', repo = 'example/production', deferMigration } = {}) {
+export async function localMetadata(t, {
+  sources = [], trustedKey = '', repo = 'example/production', deferMigration, workflow = buildWorkflow,
+} = {}) {
   const state = await mkdtemp(join(tmpdir(), 'nixcache-d1-'));
   let worker;
   t.after(async () => {
