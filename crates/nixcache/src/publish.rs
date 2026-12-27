@@ -199,17 +199,6 @@ impl Publisher {
         })
     }
 
-    async fn verify_archive(&self, entry: &IndexEntry) -> Result<NarDigest, PublishError> {
-        let size = entry.narinfo_meta.file_size.ok_or(Integrity)?;
-        let archive = self
-            .oci
-            .retention()
-            .ensure_nar(&entry.nar_digest, size, true)
-            .await
-            .map_err(|err| archive_error(err.into()))?;
-        NarDigest::parse(&archive.manifest_digest).map_err(|_| Integrity)
-    }
-
     #[cfg(feature = "test-ghcr")]
     async fn prepare_upload(
         &self,
@@ -251,12 +240,6 @@ impl Publisher {
         let Some(state) = self.confirm(state, expected)? else {
             return Ok(Preflight::New);
         };
-        // Worker 已按当前版本和签名登记。已有归档的正文、清单统一在冻结快照中核对。
-        if let Publication::Published(stored) = &state
-            && (!valid_retention(stored) || stored.manifest_digest == stored.entry.nar_digest)
-        {
-            return Err(MetadataError::Unavailable.into());
-        }
         Ok(Preflight::Existing(state))
     }
 
@@ -348,7 +331,8 @@ impl Publisher {
         if verified_content(&entry, &self.key).ok_or(Integrity)?.1 != expected {
             return Err(Integrity);
         }
-        let manifest = self.verify_archive(&entry).await?;
+        // 导出时已回读受控清单。下面完整下载校验压缩和原始内容，无需额外 HEAD。
+        let manifest = exported.manifest_digest;
         let restore = if let Some((original, version)) = missing {
             if original.entry.nar_digest == entry.nar_digest
                 && (original.entry.narinfo_meta.file_size != entry.narinfo_meta.file_size
@@ -419,13 +403,24 @@ impl Publisher {
         // Worker 可能选中另一台机器的压缩版本。只有正文身份、大小与清单都一致时
         // 才能沿用提交前的核实结果，否则核实胜出的归档。响应不符时留待补证。
         if let Publication::Published(stored) = &state {
-            let verified = checked.is_some_and(|(digest, size, manifest)| {
-                digest == stored.entry.nar_digest
-                    && size == stored.entry.narinfo_meta.file_size
-                    && manifest == stored.manifest_digest
-            });
-            if !verified {
-                if self.verify_archive(&stored.entry).await? != stored.manifest_digest {
+            if let Some((_, size, manifest)) =
+                checked.filter(|(digest, ..)| *digest == stored.entry.nar_digest)
+            {
+                // 同一正文已实际下载，返回的大小或清单不符时先向 Worker 补证。
+                if size != stored.entry.narinfo_meta.file_size || manifest != stored.manifest_digest
+                {
+                    return Err(MetadataError::Unavailable.into());
+                }
+            } else {
+                // 只读核对另一台机器选中的版本。已生效的清单缺失必须由独立修复流程处理。
+                let size = stored.entry.narinfo_meta.file_size.ok_or(Integrity)?;
+                if !self
+                    .oci
+                    .retention()
+                    .present_nar(&stored.entry.nar_digest, size, &stored.manifest_digest)
+                    .await
+                    .map_err(|err| archive_error(err.into()))?
+                {
                     return Err(MetadataError::Unavailable.into());
                 }
                 if restoring {
@@ -466,6 +461,13 @@ impl Publisher {
         };
         if proof.ok_or(Integrity)?.1 != expected {
             return Err(MetadataError::Conflict.into());
+        }
+        // 预检与新发布使用相同的回执依据。缺少有效的保留期限或独立清单摘要时，
+        // 由收尾向 Worker 补证，不能借生产索引或 GHCR 猜测本轮裁定。
+        if let Publication::Published(stored) = &outcome
+            && (!valid_retention(stored) || stored.manifest_digest == stored.entry.nar_digest)
+        {
+            return Err(MetadataError::Unavailable.into());
         }
         Ok(Some(outcome))
     }

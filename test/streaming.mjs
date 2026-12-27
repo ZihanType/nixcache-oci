@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { administrator } from './administrator.mjs';
 import { endpoint, localMetadata } from './metadata-fixture.mjs';
-import { checkIsolated, checkRegistration, emptyCost, measure } from './reuse-checks.mjs';
+import { access, checkIsolated, checkRegistration, emptyCost, measure } from './reuse-checks.mjs';
 
 const execute = promisify(execFile);
 
@@ -346,7 +346,9 @@ async function checkObservation(t, field) {
         const batch = JSON.parse(body);
         for (const {Ok} of batch) {
           if (Ok?.published?.entry?.name === 'private-observed') {
-            Ok.published[field] = field === 'retain_until' ? 0 : Ok.published.entry.nar_digest;
+            if (field === 'retain_until') Ok.published.retain_until = 0;
+            else Ok.published.manifest_digest = field === 'manifest_digest'
+              ? Ok.published.entry.nar_digest : 'sha256:' + '0'.repeat(64);
             damaged = true;
           }
         }
@@ -372,6 +374,76 @@ async function checkObservation(t, field) {
   assert.ok(damaged, '应实际模拟一次不完整的发布依据');
 }
 
-for (const [field, label] of [['retain_until', '保留期限'], ['manifest_digest', '受控清单摘要']]) {
+for (const [field, label] of [
+  ['retain_until', '保留期限'], ['manifest_digest', '受控清单摘要'], ['other_manifest', '同一正文的清单身份'],
+]) {
   test(`从独立 Store 核对${label}异常时的补证、同轮跨机复制与下一轮复用`, t => checkObservation(t, field));
 }
+
+test('暖平台只登记一次，完全命中、少量变化和失败均由原快照统一检查，缺失留待独立修复', async t => {
+  const service = await fixture(t);
+  const { secret, trustedKey, issuer, url, requestToken, claims } = service;
+  const samples = new Map();
+  let sealed;
+  const rounds = await endpoint(t, async (req, res) => {
+    if (req.url === '/receipt') {
+      if (req.method === 'GET') return res.end(sealed);
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      sealed = Buffer.concat(chunks);
+      assert.ok(!sealed.includes('/nix/store/') && sealed.includes('nixcache-artifact-v1'));
+      return res.writeHead(201).end();
+    }
+    claims.run_attempt = req.url.slice(1);
+    samples.set(+claims.run_attempt, {platform:0, round:0, checks:[], closed:false});
+    res.end();
+  });
+  const gateway = await endpoint(t, async (req, res) => {
+    let text = '';
+    for await (const chunk of req) text += chunk;
+    const sample = samples.get(+claims.run_attempt);
+    if (req.url === '/v1/publish-close') sample.closed = true;
+    if (sample.closed) sample.round++;
+    else sample.platform++;
+    const body = JSON.parse(text);
+    if (['/v1/reuse', '/v1/batch', '/v1/prepare'].includes(req.url)) {
+      for (const item of body.items ?? [body]) {
+        const {store_hash} = item.prepare ?? item;
+        if (store_hash) sample.checks.push(store_hash);
+      }
+    }
+    const upstream = request(url + req.url, {method:req.method, headers:req.headers}, async response => {
+      let result = '';
+      for await (const chunk of response) result += chunk;
+      if (req.url === '/v1/renew') {
+        sample.identity = body.identity;
+        sample.renewedAt = JSON.parse(result);
+      }
+      res.writeHead(response.statusCode).end(result);
+    });
+    upstream.end(text);
+  });
+  const {stdout} = await execute('python3', ['test/cache-e2e.py', process.env.NIXCACHE_BIN, '--warm-round'], {
+    env: {
+      ...process.env, ACTIONS_ID_TOKEN_REQUEST_URL: issuer + '/token?api-version=2',
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: requestToken, TEST_METADATA: gateway, TEST_ROUNDS: rounds,
+      TEST_SIGNING_KEY: secret, TEST_PUBLIC_KEY: trustedKey,
+    },
+  });
+  for (const line of stdout.trim().split('\n')) {
+    const row = JSON.parse(line);
+    const {platform,round,checks,identity,renewedAt} = samples.get(row.attempt);
+    const unique = new Set(checks);
+    t.diagnostic(JSON.stringify({...row, platformRequests:platform, roundRequests:round, preflights:checks.length}));
+    assert.equal(unique.size, row.outcomes);
+    assert.equal(checks.length, unique.size, '已有有效登记不能重复预检');
+    if (row.scenario === 'missing') {
+      // 使用独立的读请求检查已生效的发布、旧依赖与整轮续期。读回不计入验收用量。
+      const lookup = access(service, identity);
+      for (const store_hash of unique) {
+        const {value} = await lookup('lookup', 'read', {identity, store_hash});
+        assert.equal(value.retained_at, renewedAt);
+      }
+    }
+  }
+});

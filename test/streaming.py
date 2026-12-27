@@ -302,6 +302,19 @@ def check_order(binary, env, check, registry_reads):
                 if label == "hit":
                     assert reconciled["memory"], "收尾需直接沿用已核实的复用结果"
                 assert set(reconciled["fallback"]) == {key for key,item in data["outcomes"].items() if item["kind"]=="uploaded"}
+                # 按标签读取受控清单，不能仅在 URL 查找带 sha256: 前缀的清单摘要。
+                # 新归档仍要实际读回正文和清单。完整下载已核实大小，无需再 HEAD。
+                for key, outcome in data["outcomes"].items():
+                    stored = data["capture"]["private"][key]
+                    digest = stored["entry"]["nar_digest"]
+                    blob = "blobs/" + digest
+                    tag = "manifests/nixcache-nar-" + digest.removeprefix("sha256:")
+                    if outcome["kind"] == "reused":
+                        assert not any(path in (blob, tag, "manifests/" + stored["manifest_digest"])
+                                       for _, path in registry_reads)
+                    else:
+                        assert ("GET", tag) in registry_reads and ("GET", blob) in registry_reads
+                        assert registry_reads.count(("HEAD", blob)) <= 1, "正文只需在上传前查询是否存在"
                 assert data["outcomes"].pop(probe)["kind"] == "uploaded"
                 assert sum(row["kind"] == "uploaded" for row in data["outcomes"].values()) == changed
                 if label == "hit":
@@ -309,13 +322,6 @@ def check_order(binary, env, check, registry_reads):
                     if warm is None:
                         warm = current
                     assert current == warm, "切换模式不能改变复用回执、原归档身份或保留时间"
-                # 已核实复用的正文和清单统一留给按快照验收。新上传与探针仍立即核对。
-                for key, outcome in data["outcomes"].items():
-                    if outcome["kind"] == "reused":
-                        row = data["capture"]["private"][key]
-                        for _, resource in registry_reads:
-                            assert row["entry"]["nar_digest"] not in resource
-                            assert row["manifest_digest"] not in resource
                 for path in data["capture"]["roots"]:
                     assert query(Path(path).name[:32] + ".narinfo") == 200
 

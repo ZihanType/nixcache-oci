@@ -347,23 +347,20 @@ async fn concurrent_missing_tag_observations_create_the_same_ghcr_version() {
     let digest = NarDigest::new_sha256(&"1".repeat(64)).unwrap();
     // 先预热认证，再模拟两个上传者各自观察到 tag 不存在。
     oci.blobs().head(digest.as_str()).await.unwrap();
-    for _ in 0..2 {
+    // 每个上传者各自看到一次缺失。随后的回读应能查到实际写入的清单。
+    let publish = async || {
         transport.get_responses.push(MockResponse {
             status: StatusCode::NOT_FOUND,
             headers: HeaderMap::new(),
             body: Bytes::new(),
         });
-    }
-    let first = oci
-        .retention()
-        .ensure_nar(&digest, 42, false)
-        .await
-        .unwrap();
-    let second = oci
-        .retention()
-        .ensure_nar(&digest, 42, false)
-        .await
-        .unwrap();
+        oci.retention()
+            .ensure_nar(&digest, 42, false)
+            .await
+            .unwrap()
+    };
+    let first = publish().await;
+    let second = publish().await;
     assert_eq!(
         first.manifest_digest, second.manifest_digest,
         "并发不能为同一 NAR 留下不同历史版本"

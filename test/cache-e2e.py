@@ -184,6 +184,9 @@ class Packages(BaseHTTPRequestHandler):
                 manifest = json.loads(data)
                 if any(layer["digest"] not in blobs for layer in manifest["layers"] + [manifest["config"]]):
                     return self.reply(400)
+                # 回环注册表接受上传，随后按标签读取不到。仅有 PUT 回执不能发布。
+                if self.failure == "lost-manifest":
+                    return self.reply(201, Docker_Content_Digest=key)
                 manifests[key] = data
                 ids.setdefault(key, max(ids.values(), default=0) + 1)
                 tags[tag] = key
@@ -242,7 +245,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         if env.get("GITHUB_ACTIONS") == "true":
             output = proc.stderr + proc.stdout
             assert "sha256:" not in output and "private-input" not in output, "公开输出包含私有信息"
-            if mode in ("--publish-one", "--publish-closure", "--finish-round"):
+            if mode in ("--publish-one", "--publish-closure", "--finish-round", "--warm-round"):
                 assert "/nix/store/" not in output and "private-job-request-token" not in output
         return proc.stdout if stdout else proc.stderr
 
@@ -257,6 +260,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         from isolation import check_isolation
         check("init")
         check_isolation(binary, env, check, Packages, blobs, writes)
+        server.shutdown()
+        sys.exit(0)
+    if mode == "--warm-round":
+        from warm_round import check_warm_round
+        check("init")
+        check_warm_round(binary, env, check, Packages, registry_reads, downloads, blobs)
         server.shutdown()
         sys.exit(0)
     if mode == "--finish-round":

@@ -137,8 +137,14 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         }
         let json = self.nar_manifest(digest, size)?;
         self.client.manifests().put(&tag, &json).await?;
+        // PUT 成功不代表标签已可读。只在首次创建后回读，已有清单在上面已核实。
+        let manifest_digest = compute_sha256_digest(json.as_bytes());
+        let expected = NarDigest::parse(&manifest_digest)?;
+        if !self.present_manifest(digest, size, &expected).await? {
+            return Err(invalid(digest.as_str(), "missing uploaded manifest"));
+        }
         Ok(NarArtifact {
-            manifest_digest: compute_sha256_digest(json.as_bytes()),
+            manifest_digest,
             compressed_size: size,
         })
     }

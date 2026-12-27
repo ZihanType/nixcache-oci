@@ -124,6 +124,8 @@ impl Default for ParallelExportConfig {
 pub struct ExportedStorePath {
     pub store_hash: StoreHash,
     pub index_entry: IndexEntry,
+    /// 从 GHCR 已读回并核实归档绑定的受控清单。
+    pub manifest_digest: NarDigest,
     pub file_size: u64,
 }
 
@@ -437,7 +439,7 @@ impl ParallelExporter {
         };
         index_entry.validate_structure()?;
         // GHCR 原始 blob 没有可删除的包版本；为每个 NAR 建立受控单层清单。
-        oci_client
+        let archive = oci_client
             .retention()
             .ensure_nar(&index_entry.nar_digest, nar_size, false)
             .await?;
@@ -445,6 +447,7 @@ impl ParallelExporter {
         Ok(ExportedStorePath {
             store_hash,
             index_entry,
+            manifest_digest: NarDigest::parse(&archive.manifest_digest)?,
             file_size: nar_size,
         })
     }
@@ -504,8 +507,10 @@ impl ParallelExporter {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::HashMap,
         io::{self},
         pin::Pin,
+        sync::{Arc, Mutex},
         task::{Context, Poll},
     };
 
@@ -515,6 +520,7 @@ mod tests {
     };
     use nixcache_ghcr::create_tokio_reqwest_client;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
 
     use super::{
         ExportedStorePath, ParallelExporter, copy_nar_stream, parse_path_info_items_typed,
@@ -607,6 +613,7 @@ mod tests {
         let exported = ExportedStorePath {
             store_hash: store_hash.clone(),
             index_entry,
+            manifest_digest: NarDigest::new_sha256(&"b".repeat(64)).unwrap(),
             file_size: 100,
         };
 
@@ -711,6 +718,34 @@ mod tests {
         assert_eq!(report.total_bytes_uploaded, 0);
     }
 
+    // 导出后按原标签回读受控清单。保留真实请求体，避免伪造摘要或在内存中复制 NAR。
+    async fn accept_uploads(server: &MockServer) {
+        let manifests = Arc::new(Mutex::new(HashMap::new()));
+        let saved = manifests.clone();
+        Mock::given(method("PUT"))
+            .respond_with(move |request: &Request| {
+                let path = request.url.path();
+                if path.contains("/manifests/") {
+                    saved
+                        .lock()
+                        .unwrap()
+                        .insert(path.to_owned(), request.body.clone());
+                }
+                ResponseTemplate::new(201)
+            })
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(move |request: &Request| {
+                match manifests.lock().unwrap().get(request.url.path()) {
+                    Some(body) => ResponseTemplate::new(200).set_body_bytes(body.clone()),
+                    None => ResponseTemplate::new(404),
+                }
+            })
+            .mount(server)
+            .await;
+    }
+
     #[tokio::test]
     async fn test_parallel_exporter_real_store_mock_oci() {
         let nix_store_available = tokio::process::Command::new("nix-store")
@@ -756,10 +791,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        wiremock::Mock::given(wiremock::matchers::method("PUT"))
-            .respond_with(wiremock::ResponseTemplate::new(201))
-            .mount(&server)
-            .await;
+        accept_uploads(&server).await;
 
         wiremock::Mock::given(wiremock::matchers::method("PATCH"))
             .respond_with(wiremock::ResponseTemplate::new(202).insert_header("Range", "0-1048575"))
@@ -839,10 +871,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        wiremock::Mock::given(wiremock::matchers::method("PUT"))
-            .respond_with(wiremock::ResponseTemplate::new(201))
-            .mount(&server)
-            .await;
+        accept_uploads(&server).await;
 
         // 模拟 GHCR 对所有 PATCH 请求返回 416
         wiremock::Mock::given(wiremock::matchers::method("PATCH"))

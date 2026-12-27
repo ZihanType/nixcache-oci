@@ -30,7 +30,7 @@ def check_publish_one(binary, env, check, tags, manifests, downloads, packages, 
             packages.failure = failure
             check(*publish, success=False)
             assert not writes
-        for failure in ["interrupt", "missing", "corrupt"]:
+        for failure in ["interrupt", "lost-manifest", "missing", "corrupt"]:
             packages.failure = failure
             check(*publish, success=False)
             assert json.loads(check("metadata", stdout=True)) == {"entries": 0}
