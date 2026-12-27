@@ -47,6 +47,8 @@ pub enum Route {
     Official,
     #[strum(serialize = "/v1/repair")]
     Repair,
+    #[strum(serialize = "/v1/repair-recovered")]
+    RepairRecovered,
     #[strum(serialize = "/v1/retries")]
     Retries,
     #[strum(serialize = "/v1/recover")]
@@ -77,7 +79,12 @@ impl Route {
             | Self::Status
             | Self::Close
             | Self::Cancel => 4096,
-            Self::Repair | Self::Gc | Self::Publish | Self::Prepare | Self::Official => ENTRY,
+            Self::RepairRecovered
+            | Self::Repair
+            | Self::Gc
+            | Self::Publish
+            | Self::Prepare
+            | Self::Official => ENTRY,
             Self::Batch | Self::Recover => BATCH_LIMIT * ENTRY,
             Self::Reuse => REUSE_LIMIT * ENTRY,
             // D1 绑定单个值最大 2 MiB。只传上轮复用路径的去重哈希。
@@ -104,6 +111,7 @@ impl Route {
             Self::Gc => "gc",
             Self::Backup => "backup",
             Self::Repair | Self::Retries => "repair",
+            Self::RepairRecovered => "repair-recovered",
             Self::Recover => return None,
         })
     }
@@ -139,6 +147,23 @@ pub struct SnapshotRequest {
 pub struct RepairRequest {
     pub identity: MaintenanceIdentity,
     pub report: RepairReport,
+}
+
+/// 手动复核灾备后的清单故障，禁止以历史附件、旧操作或原快照授权。
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveredRequest {
+    pub identity: MaintenanceIdentity,
+    pub operation: RecoveredOperation,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum RecoveredOperation {
+    Next { after: Option<NarDigest> },
+    Check(ArchiveProof),
+    Release(ArchiveProof),
+    Missing(ArchiveProof),
 }
 
 /// 原运行、提供故障依据的验收尝试和首次冻结的构建轮次可各不相同。
@@ -287,11 +312,19 @@ pub type PublishRequest = Single<Upload>;
 pub type OfficialRequest = Single<Official>;
 
 /// 只有已核实归档的受信作业可以提交，Worker 另行核对固定公钥。
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Private {
     pub entry: Box<IndexEntry>,
     pub manifest_digest: NarDigest,
+}
+
+/// 经核实的原归档与隔离版本共同构成修复依据，二者不能分开使用。
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveProof {
+    pub archive: Private,
+    pub version: u64,
 }
 
 /// 仅发布预检可以取得隔离依据。只有自身正文缺失的私有条目允许补传。

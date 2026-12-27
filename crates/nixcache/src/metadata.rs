@@ -15,8 +15,9 @@ use nixcache_core::{
     metadata::{
         BatchItem, BuildIdentity, ChangesPage, ChangesRequest, ConflictDiagnostic, IndexPage,
         IndexRequest, LookupRequest, MaintenanceIdentity, Official, OfficialEvidence, Prepare,
-        ProductionIndex, PublicationState, Published, Reader, RenewRequest, RepairReport,
-        RepairRequest, Restore, Route, Single, SnapshotRequest, SnapshotRetry, Upload,
+        ProductionIndex, PublicationState, Published, Reader, RecoveredOperation, RecoveredRequest,
+        RenewRequest, RepairReport, RepairRequest, Restore, Route, Single, SnapshotRequest,
+        SnapshotRetry, Upload,
     },
 };
 use nixcache_ghcr::{canonical_repository, operations::worker};
@@ -175,6 +176,20 @@ impl MaintenanceClient {
 
     pub(crate) async fn retries(&self) -> Result<Vec<SnapshotRetry>, MetadataError> {
         self.repair_request(Route::Retries, &self.identity).await
+    }
+
+    pub(crate) async fn recovered<T: DeserializeOwned>(
+        &self,
+        operation: RecoveredOperation,
+    ) -> Result<T, MetadataError> {
+        self.repair_request(
+            Route::RepairRecovered,
+            &RecoveredRequest {
+                identity: self.identity.clone(),
+                operation,
+            },
+        )
+        .await
     }
 
     async fn repair_request<T: DeserializeOwned>(

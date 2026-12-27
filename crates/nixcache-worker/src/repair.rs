@@ -1,12 +1,16 @@
 //! 仅独立受信作业能提交重新核实的缺失。Worker 不持有 GHCR 凭据或归档正文。
 use nixcache_core::{
-    IndexEntry,
+    IndexEntry, NarDigest,
     metadata::{
+        ArchiveProof, Private,
+        RecoveredOperation::{Check, Missing, Next, Release as Reopen},
+        RecoveredRequest,
         RepairOperation::{ClaimRetry, Isolate, Release},
         RepairRequest, SnapshotRetry, verified_content,
     },
 };
-use serde_json::{from_slice, from_str};
+use serde::Deserialize;
+use serde_json::{from_slice, from_str, to_string};
 use worker::{Date, Request, Response};
 
 use super::{
@@ -18,7 +22,7 @@ use super::{
 
 pub(super) async fn retries(req: &Request, env: &Env, bytes: &[u8]) -> Result<Response, Failure> {
     let identity = from_slice(bytes).map_err(|_| Denied)?;
-    oidc::authorize_repair(req, env, &identity, bytes).await?;
+    oidc::authorize_repair(req, env, &identity, bytes, "workflow_run").await?;
     let now = (Date::now().as_millis() / 1000) as i64;
     let ready = env.d1("DB")?.prepare(
         "SELECT run_id AS run, retry_source AS attempt, run_attempt AS round, frozen_at AS frozenAt
@@ -35,9 +39,89 @@ pub(super) async fn retries(req: &Request, env: &Env, bytes: &[u8]) -> Result<Re
     Ok(Response::from_json(&ready)?)
 }
 
+// 只处理恢复时已重新核实的清单故障。按摘要取代表条目，所有写入都再次匹配现行版本和完整签名条目。
+pub(super) async fn recovered(req: &Request, env: &Env, bytes: &[u8]) -> Result<Response, Failure> {
+    let body: RecoveredRequest = from_slice(bytes).map_err(|_| Denied)?;
+    oidc::authorize_repair(req, env, &body.identity, bytes, "workflow_dispatch").await?;
+    let db = env.d1("DB")?;
+    let key = env.var("NIXCACHE_PUBLIC_KEY")?.to_string();
+    let (query, returning, proof) = match body.operation {
+        Next { after } => {
+            #[derive(Deserialize)]
+            struct Row {
+                entry: String,
+                manifest_digest: NarDigest,
+                version: u64,
+            }
+            let row = db.prepare(
+                "SELECT p.entry, p.manifest_digest, c.version
+                 FROM archive_faults f JOIN upload_ledger l USING(digest)
+                 JOIN production_index p USING(store_hash) JOIN index_changes c USING(store_hash)
+                 WHERE f.recovered AND f.manifest_missing AND NOT f.blob_missing AND f.digest > ?1
+                   AND f.digest = p.entry ->> '$.nar_digest' AND p.manifest_digest = f.manifest_digest
+                   AND f.compressed_size = p.entry ->> '$.narinfo_meta.file_size'
+                 ORDER BY f.digest, p.store_hash LIMIT 1"
+            ).bind(&[after.as_ref().map_or("", NarDigest::as_str).into()])?
+                .first::<Row>(None).await?;
+            let proof = row
+                .map(|row| {
+                    let entry = from_str(&row.entry).map_err(|_| Service)?;
+                    verified_content(&entry, &key).ok_or(Service)?;
+                    Ok::<_, Failure>(ArchiveProof {
+                        archive: Private {
+                            entry: Box::new(entry),
+                            manifest_digest: row.manifest_digest,
+                        },
+                        version: row.version,
+                    })
+                })
+                .transpose()?;
+            return Ok(Response::from_json(&proof)?);
+        }
+        Check(proof) => ("SELECT digest FROM archive_faults", "", proof),
+        Missing(proof) => (
+            "UPDATE archive_faults SET blob_missing = 1",
+            " RETURNING digest",
+            proof,
+        ),
+        Reopen(proof) => ("DELETE FROM archive_faults", " RETURNING digest", proof),
+    };
+    let entry = proof.archive.entry;
+    let (hash, _) = verified_content(&entry, &key).ok_or(Denied)?;
+    let sql = format!(
+        "{query}
+        WHERE recovered AND manifest_missing AND NOT blob_missing AND digest = ?1
+          AND manifest_digest = ?2 AND compressed_size = ?3
+          AND EXISTS (
+              SELECT 1 FROM production_index p JOIN upload_ledger l USING(store_hash)
+              JOIN index_changes c USING(store_hash) JOIN archives a ON a.digest = l.digest
+              WHERE p.store_hash = ?4 AND p.entry = ?5 AND c.version = ?6 AND l.digest = ?1
+                AND p.manifest_digest = ?2 AND a.manifest_digest = ?2 AND a.compressed_size = ?3
+          ){returning}"
+    );
+    let matched = db
+        .prepare(&sql)
+        .bind(&[
+            entry.nar_digest.as_str().into(),
+            proof.archive.manifest_digest.as_str().into(),
+            entry
+                .narinfo_meta
+                .file_size
+                .ok_or(Denied)?
+                .to_string()
+                .into(),
+            hash.as_str().into(),
+            to_string(&entry).map_err(|_| Service)?.into(),
+            proof.version.to_string().into(),
+        ])?
+        .first::<String>(Some("digest"))
+        .await?;
+    Ok(Response::from_json(&matched.is_some())?)
+}
+
 pub(super) async fn handle(req: &Request, env: &Env, bytes: &[u8]) -> Result<Response, Failure> {
     let body: RepairRequest = from_slice(bytes).map_err(|_| Denied)?;
-    oidc::authorize_repair(req, env, &body.identity, bytes).await?;
+    oidc::authorize_repair(req, env, &body.identity, bytes, "workflow_run").await?;
     let report = body.report;
     let source = &report.source;
     let id = &source.identity;

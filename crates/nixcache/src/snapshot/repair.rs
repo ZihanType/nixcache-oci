@@ -1,23 +1,27 @@
 //! 诊断只能选择需要复核的归档。授权来自当前修复作业，归档身份来自核实后的原始快照。
 use std::{collections::HashMap, path::Path};
 
-use nixcache_core::metadata::{
-    Private,
-    RepairOperation::{Check, ClaimRetry, Isolate, Release},
-    RepairReport, SnapshotRequest,
+use nixcache_core::{
+    IndexEntry, NarDigest,
+    metadata::{
+        ArchiveProof, Private, RecoveredOperation as Recheck,
+        RepairOperation::{Check, ClaimRetry, Isolate, Release},
+        RepairReport, SnapshotRequest, verified_content,
+    },
 };
+use nixcache_ghcr::{OciClient, ReqwestTransport};
 use serde::Serialize;
 use serde_json::{from_slice, to_string};
 
 use super::{
-    AuthTokenArgs, Env, Evidence, Materials, MetadataClient, OciTargetArgs, Result,
+    AuthTokenArgs, Env, Evidence, ManagedArchive, Materials, MetadataClient, OciTargetArgs, Result,
     archives::verify_uploaded,
     check_private_package,
     checks::{
         Status::{self, *},
         classify, download_status,
     },
-    create_tokio_reqwest_client,
+    create_tokio_reqwest_client, trust,
 };
 use crate::{
     artifact::{Purpose, open_repair},
@@ -37,7 +41,64 @@ struct Summary {
     conflict: usize,
 }
 
+type Registry = OciClient<ReqwestTransport>;
+
 impl Summary {
+    async fn inspect(
+        &mut self,
+        oci: &Registry,
+        entry: &IndexEntry,
+        expected: &ManagedArchive,
+    ) -> Option<(Status, Status)> {
+        let (head, manifest) = expected.inspect(oci, &entry.nar_digest).await;
+        if self.uncertain(head) | self.uncertain(manifest) {
+            return None;
+        }
+        // 复核压缩与原始内容。HEAD 和实际下载结果必须一致。
+        let body = match verify_uploaded(oci, entry).await {
+            Ok(_) => Present,
+            Err(error) => download_status(&error),
+        };
+        if self.uncertain(body) {
+            return None;
+        }
+        if head != body {
+            self.transient += 1;
+            return None;
+        }
+        Some((body, manifest))
+    }
+
+    async fn restore(
+        &mut self,
+        oci: &Registry,
+        digest: &NarDigest,
+        expected: &ManagedArchive,
+    ) -> bool {
+        match oci
+            .retention()
+            .restore_manifest(digest, expected.compressed_size, &expected.manifest_digest)
+            .await
+        {
+            Ok(created) => {
+                self.restored += usize::from(created);
+                true
+            }
+            Err(error) => {
+                self.uncertain(classify(&error));
+                false
+            }
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        println!("{}", to_string(&self)?);
+        if self.authentication + self.timeout + self.transient + self.conflict > 0 {
+            return Err("归档复核未全部通过".into());
+        }
+        Ok(())
+    }
+
     fn uncertain(&mut self, status: Status) -> bool {
         match status {
             Present | Missing => return false,
@@ -146,23 +207,9 @@ pub(super) async fn confirm(
             summary.skipped += 1;
             continue;
         }
-        let (head, manifest) = expected.inspect(&oci, &digest).await;
-        if summary.uncertain(head) | summary.uncertain(manifest) {
+        let Some((body, manifest)) = summary.inspect(&oci, &stored.entry, expected).await else {
             continue;
-        }
-        // 实际 GET 复核压缩与原始内容。遇到鉴权失败、超时、服务异常和内容冲突均停止该项。
-        let body = match verify_uploaded(&oci, &stored.entry).await {
-            Ok(_) => Present,
-            Err(error) => download_status(&error),
         };
-        if summary.uncertain(body) {
-            continue;
-        }
-        if head != body {
-            // HEAD 和下载结果互相矛盾，无法确认当前归档状态。
-            summary.transient += 1;
-            continue;
-        }
         if claim_retry {
             if body == Present && manifest == Present {
                 remaining -= 1;
@@ -191,16 +238,8 @@ pub(super) async fn confirm(
                 summary.skipped += usize::from(!isolated);
                 continue;
             }
-            match oci
-                .retention()
-                .restore_manifest(&digest, expected.compressed_size, &expected.manifest_digest)
-                .await
-            {
-                Ok(created) => summary.restored += usize::from(created),
-                Err(error) => {
-                    summary.uncertain(classify(&error));
-                    continue;
-                }
+            if !summary.restore(&oci, &digest, expected).await {
+                continue;
             }
         }
         // 原受控清单、压缩正文和原始 NAR 都已核实，其他仍未修复的依赖继续隔离。
@@ -215,9 +254,56 @@ pub(super) async fn confirm(
     {
         summary.retry = client.repair(request).await?;
     }
-    println!("{}", to_string(&summary)?);
-    if summary.authentication + summary.timeout + summary.transient + summary.conflict > 0 {
-        return Err("归档复核未全部通过".into());
+    summary.finish()
+}
+
+/// 维护结束后重新领取现行故障。旧快照不再授权，正文缺失仅交给后续图内构建。
+pub(super) async fn recovered(auth: AuthTokenArgs) -> Result<()> {
+    let target = OciTargetArgs {
+        repo: Env::get("NIXCACHE_REPO"),
+    };
+    let client = MaintenanceClient::new(target.repo.as_deref().ok_or("缺少目标仓库")?)?;
+    let key = trust(None).await?;
+    let (repo, registry, credentials) = target.authenticated(&auth).await?;
+    let oci = create_tokio_reqwest_client(&registry, &repo, credentials, true, Default::default())?;
+    check_private_package(&oci).await?;
+    let mut summary = Summary::default();
+    let mut after = None;
+    while let Some(proof) = client
+        .recovered::<Option<ArchiveProof>>(Recheck::Next { after })
+        .await?
+    {
+        let entry = &proof.archive.entry;
+        verified_content(entry, &key).ok_or("灾备归档签名不符")?;
+        let digest = &entry.nar_digest;
+        after = Some(digest.clone());
+        let expected = ManagedArchive {
+            compressed_size: entry.narinfo_meta.file_size.ok_or("缺少归档大小")?,
+            manifest_digest: proof.archive.manifest_digest.clone(),
+        };
+        let Some((body, manifest)) = summary.inspect(&oci, entry, &expected).await else {
+            continue;
+        };
+        if body == Missing {
+            let upgraded: bool = client.recovered(Recheck::Missing(proof)).await?;
+            summary.isolated += usize::from(upgraded);
+            continue;
+        }
+        if manifest == Missing {
+            if !client
+                .recovered::<bool>(Recheck::Check(proof.clone()))
+                .await?
+            {
+                summary.skipped += 1;
+                continue;
+            }
+            if !summary.restore(&oci, digest, &expected).await {
+                continue;
+            }
+        }
+        let released: bool = client.recovered(Recheck::Release(proof)).await?;
+        summary.released += usize::from(released);
+        summary.skipped += usize::from(!released);
     }
-    Ok(())
+    summary.finish()
 }

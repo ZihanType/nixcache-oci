@@ -119,7 +119,7 @@ pub(super) async fn handle(req: &Request, env: &Env, bytes: &[u8]) -> Result<Res
             writes.push(db.prepare(
                 "INSERT INTO archive_faults
                  (digest, manifest_digest, compressed_size, blob_missing, manifest_missing,
-                  source_run, source_attempt, snapshot_round, snapshot_digest, frozen_at, confirmed_at)
+                  source_run, source_attempt, snapshot_round, snapshot_digest, frozen_at, confirmed_at, recovered)
                  SELECT a.digest, a.manifest_digest, a.compressed_size,
                     f.value ->> '$.blob_missing', f.value ->> '$.manifest_missing',
                     coalesce(f.value ->> '$.snapshot.run', 'recovery'),
@@ -127,7 +127,7 @@ pub(super) async fn handle(req: &Request, env: &Env, bytes: &[u8]) -> Result<Res
                     coalesce(f.value ->> '$.snapshot.round', ''),
                     coalesce(f.value ->> '$.snapshot.digest', ''),
                     coalesce(f.value ->> '$.snapshot.frozen_at', 0),
-                    f.value ->> '$.confirmed_at'
+                    f.value ->> '$.confirmed_at', 1
                  FROM json_each(?) f JOIN archives a ON a.digest = f.key"
             ).bind(&[input.into()])?);
         }

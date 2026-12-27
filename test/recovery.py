@@ -330,3 +330,26 @@ def check_recovery(binary, env, check, packages, writes, tags, blobs, downloads,
         assert not {keep, branch, leaf} & expired_at(boundary)
         assert {keep, branch, leaf} <= expired_at(boundary + 1)
         assert not writes
+
+        # 维护结束后，只有新签发的手动修复身份可以处理恢复时复核的清单故障。
+        env["GITHUB_RUN_ID"] = "457"
+        fresh = ["snapshot", "repair-recovered"]
+        for role in ("build", "repair", "backup"):
+            control(role)
+            check(*fresh, success=False)
+        control("repair-recovered")
+        check(*repair, success=False)
+        packages.archive_status = {("GET", digest): 403}
+        check(*fresh, success=False)
+        packages.archive_status.clear()
+        assert not writes and read(final) == readers
+        result = json.loads(check(*fresh, stdout=True))
+        assert result["restored"] == result["released"] == 1
+        assert [method for method, _ in writes] == ["PUT"] and "/manifests/" in writes[0][1]
+        writes.clear()
+        assert json.loads(check(*fresh, stdout=True))["released"] == 0 and not writes
+        assert {row["narinfo_meta"]["store_path"] for row in read(final)} == {
+            keep, *(row["narinfo_meta"]["store_path"] for row in readers)}
+        isolated["isolated"].remove(Path(keep).name[:32])
+        del isolated["faults"][digest]
+        assert backup("repaired") == isolated

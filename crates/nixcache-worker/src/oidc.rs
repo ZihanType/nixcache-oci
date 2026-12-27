@@ -148,13 +148,14 @@ pub(super) async fn authorize_repair(
     env: &Env,
     identity: &MaintenanceIdentity,
     bytes: &[u8],
+    event: &str,
 ) -> Result<(), Failure> {
     let claims = credentials(req, env).await?;
     let repair = env.var("NIXCACHE_REPAIR_WORKFLOW_REF")?.to_string();
     let backups: Vec<String> =
         from_str(&env.var("NIXCACHE_BACKUP_WORKFLOW_REFS")?.to_string()).map_err(|_| Service)?;
     let origin = req.url()?.origin().ascii_serialization();
-    if claims.event_name != "workflow_run"
+    if claims.event_name != event
         || claims.workflow_ref != repair
         || !repair.starts_with(&format!("{}/.github/workflows/", claims.repository))
         || repair == env.var("NIXCACHE_WORKFLOW_REF")?.to_string()

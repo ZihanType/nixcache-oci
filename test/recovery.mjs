@@ -119,7 +119,11 @@ test('时间点恢复和导入备份都必须在维护中清除旧授权，重�
       return res.end(JSON.stringify(statuses));
     }
     else {
-      claims.workflow_ref = 'example/ci/.github/workflows/' + action + '.yml@refs/heads/main';
+      const workflow = action === 'repair-recovered' ? 'repair' : action;
+      claims.workflow_ref = 'example/ci/.github/workflows/' + workflow + '.yml@refs/heads/main';
+      delete claims.iat;
+      delete claims.nbf;
+      delete claims.exp;
       claims.event_name = action === 'repair' ? 'workflow_run' : 'workflow_dispatch';
       claims.run_id = id;
     }

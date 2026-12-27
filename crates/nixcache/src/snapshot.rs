@@ -82,6 +82,11 @@ pub enum Operation {
     },
     /// 以修复身份列出仍在窗口内、已解除隔离的原运行
     Retries,
+    /// 手动复核灾备后的清单故障，不接受旧快照或任务
+    RepairRecovered {
+        #[command(flatten)]
+        auth: AuthTokenArgs,
+    },
     /// 只读核对原始附件和首次冻结时间，输出可公开的验收范围
     Restore {
         #[arg(long)]
@@ -437,6 +442,7 @@ async fn execute(operation: Operation) -> Result<()> {
             let retries = MaintenanceClient::new(&repo)?.retries().await?;
             println!("{}", json!(retries));
         }
+        Operation::RepairRecovered { auth } => repair::recovered(auth).await?,
         Operation::Restore { input, round } => {
             let snapshot = restore(&input, round).await?;
             println!("{}", snapshot.stats);
