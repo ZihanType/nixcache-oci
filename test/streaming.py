@@ -492,6 +492,9 @@ def check_order(binary, env, check, registry_reads):
             assert metrics["counts"]["remote"] + metrics["counts"]["memory"] == 25
             assert metrics["counts"]["copied"] == 0 and metrics["counts"]["fallback"] == changed
             assert metrics["registrationMs"] >= 0 and metrics["proxyMs"] >= 0 and metrics["drainMs"] >= 0
+            # 只对成功收尾单列范围及闭包核实耗时，主计时仍含排空、探针和补漏。
+            assert metrics["scopeMs"] >= 0 and metrics["closureMs"] >= 0
+            assert metrics["scopeMs"] + metrics["closureMs"] <= sample["timing"]["finishMs"]
             assert metrics["startupMs"] == start-registered
             assert 0 <= metrics["indexMs"] <= metrics["proxyMs"]
             assert 0 <= metrics["traversalMs"] <= metrics["proxyMs"]

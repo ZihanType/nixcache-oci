@@ -90,6 +90,8 @@ steps:
 
 其他机器运行 `nixcache artifact import-key /path/to/private/artifact-key.age`，输入密码后即可用 `nixcache artifact decrypt receipt.enc --output receipt.json`。无本地凭据库时，解密命令追加 `--backup /path/to/private/artifact-key.age`，每次交互输入密码。Linux 使用 `secret-tool` 连接凭据库。
 
+成功时平台观测另列本机登记范围核实耗时 `scopeMs` 和闭包查询耗时 `closureMs`，缺少观测时标为未知。两项均已包含在从 Nix 退出至本机签发回执的 `finishMs` 中。
+
 构建代理收尾失败时，受保护的会话文件 `capture-failure.json` 记录失败阶段、排空及本地查询耗时、核实缺口和未匹配上传数量。捕获 Action 仅在加密诊断中追加 `captureFailure` 对象，不在公开日志输出。缺少本地证明的图外项计入 `unproven`，受影响的引用方也计入 `missing`。`proofs` 另列查询数量、验签通过数、不可用数、无效证明和内容冲突数。没有完整回执时，仍核对独立分支和整轮续期。
 
 对涉及私有材料的 Action 传入 `artifact-key: ${{ secrets.NIXCACHE_ARTIFACT_KEY }}`。加密输入保留一天，平台回执和加密验收快照保留两天，GC 明细和失败诊断加密保留七天，公开用量和上传汇总、加密存储盘点和加密观测记录保留 30 天。用 `nixcache artifact seal inputs` 与 `nixcache artifact open inputs` 传递构建输入，标识仅保存在 Runner 本地文件中。公开上传计量日志只包含匿名请求编号、正文消费时间和字节数。远端操作明细留在 Runner 的私有文件中。

@@ -173,7 +173,10 @@ struct Failure {
 }
 
 #[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Reconciliation {
+    scope_ms: u128,
+    closure_ms: u128,
     memory: Vec<StoreHash>,
     remote: Vec<StoreHash>,
     fallback: Vec<StoreHash>,
@@ -240,7 +243,11 @@ async fn reconcile_all(
         .iter()
         .filter(|item| !authorized.contains(&item.path))
         .count();
-    let mut report = Reconciliation::default();
+    let mut report = Reconciliation {
+        scope_ms: failure.scope_ms,
+        closure_ms: failure.closure_ms,
+        ..Default::default()
+    };
     let mut states = reuse(paths, summary, index, &mut report).await?;
     // 图外仅允许复用可信内容。无本地官方签名时只按哈希批量读取已生效的官方证明，
     // 不把未授权路径或指纹送入预检，不对图外产物发起签名、上传或归档补传。

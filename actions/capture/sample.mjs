@@ -129,6 +129,8 @@ function performanceReport(paths, capture, outcomes, evidence, {dir,session,prep
     indexEntries:valid(preparation?.indexEntries) ? preparation.indexEntries : null,
     proxyMs:elapsed(proxy?.startedAtMs,proxy?.finishedAtMs),
     drainMs:elapsed(drain?.startedAtMs,drain?.finishedAtMs),
+    scopeMs:valid(reconciliation?.scopeMs) ? reconciliation.scopeMs : null,
+    closureMs:valid(reconciliation?.closureMs) ? reconciliation.closureMs : null,
     sentBytes:transfer(uploads,0,Number.MAX_SAFE_INTEGER).uploadBytes,
     ...remote};
 }
@@ -139,6 +141,7 @@ function performanceSummary(report) {
   return ['### 第 '+report.attempt+' 次尝试 · '+(scenarios[report.scenario] ?? '样本待核实'),
     '构建前准备共 '+ms(report.startupMs)+'，目标登记 '+ms(report.registrationMs)+'（含求值 '+ms(report.evaluationMs)+'），代理启动 '+ms(report.proxyMs)+'。'+
     '代理并行遍历本地依赖 '+ms(report.traversalMs)+' 和加载验签索引 '+ms(report.indexMs)+'（'+(report.indexEntries ?? '未知')+' 条）。后台排空 '+ms(report.drainMs)+'。',
+    '收尾核实登记范围 '+ms(report.scopeMs)+'，查询本机闭包 '+ms(report.closureMs)+'。',
     '不含探针共 '+c.total+' 条路径，本地已有 '+(c.local ?? '未知')+'，内存复用 '+(c.memory ?? '未知')+
     '，远端核对 '+(c.remote ?? '未知')+'，补漏 '+(c.fallback ?? '未知')+'，上传 '+c.uploaded+'，实际复制 '+(c.copied ?? '未知')+'。',
     '包含探针和重试的实际发送量 '+(valid(report.sentBytes)?formatSize(report.sentBytes):'未知')+'。',
