@@ -9,7 +9,7 @@ use nixcache_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{from_str, to_string};
-use worker::{Response, wasm_bindgen::JsValue};
+use worker::{Date, Response, wasm_bindgen::JsValue};
 
 use super::{
     Failure::{self, Denied, Service},
@@ -62,10 +62,11 @@ pub(super) fn operation(
     Ok(db
         .prepare(
             "INSERT INTO publication_operations
-            (run_id, run_attempt, store_hash, content_id, accepted, submitted)
+            (run_id, run_attempt, store_hash, content_id, accepted, submitted, private_version)
          SELECT ?1, ?2, ?3, ?4,
                 CASE WHEN fingerprint != ?5 THEN fingerprint END,
-                CASE WHEN fingerprint != ?5 THEN ?5 END
+                CASE WHEN fingerprint != ?5 THEN ?5 END,
+                (SELECT version FROM index_changes WHERE store_hash = ?3)
          FROM (
              SELECT fingerprint FROM ready_publications WHERE store_hash = ?3
              UNION ALL
@@ -331,23 +332,32 @@ async fn stage(
     .await
 }
 
-pub(super) async fn close(env: &Env, identity: BuildIdentity) -> Result<Response, Failure> {
+pub(super) async fn close(
+    env: &Env,
+    identity: BuildIdentity,
+    cancel: bool,
+) -> Result<Response, Failure> {
+    // 回执有效期以核对时 Worker 的 UTC 秒为准，重复关闭不刷新原关闭时间。
+    let now = Date::now().as_millis() / 1000;
     let result = env
         .d1("DB")?
         .prepare(
-            "UPDATE ci_rounds SET closed_at = unixepoch()
-                  WHERE run_id = ? AND run_attempt = ? AND closed_at IS NULL",
+            "UPDATE ci_rounds SET closed_at = coalesce(closed_at, ?4), cancelled = ?3
+             WHERE run_id = ?1 AND run_attempt = ?2 AND renewed_at IS NULL
+               AND (closed_at IS NULL OR cancelled < ?3)",
         )
         .bind(&[
             identity.run_id.as_str().into(),
             identity.run_attempt.as_str().into(),
+            i32::from(cancel).into(),
+            (now as f64).into(),
         ])?
         .run()
         .await?;
     if !result.success() {
         return Err(Service);
     }
-    Ok(Response::from_json(&())?)
+    Ok(Response::from_json(&now)?)
 }
 
 // 同一批只用一份短期身份。各项沿用单独的冲突诊断和生效事务，坏签名不能连累其他项。
@@ -372,7 +382,11 @@ pub(super) async fn batch(env: &Env, request: PublicationBatch) -> Result<Respon
 }
 
 /// 关闭与续期解耦。先撤销全部待发布授权，再以同一事务为整轮刷新保留期限。
-pub(super) async fn renew(env: &Env, request: RenewRequest) -> Result<Response, Failure> {
+pub(super) async fn renew(
+    env: &Env,
+    request: RenewRequest,
+    check: bool,
+) -> Result<Response, Failure> {
     let db = env.d1("DB")?;
     let id = request.identity;
     let attempt = id.run_attempt.parse::<u64>().map_err(|_| Denied)?;
@@ -387,18 +401,54 @@ pub(super) async fn renew(env: &Env, request: RenewRequest) -> Result<Response, 
         paths.as_str().into(),
         fingerprint.as_str().into(),
     ];
-    let fixed = [args[0].clone(), args[1].clone(), args[3].clone()];
+    if check {
+        // 只读预检每个平台。去重后比对全部私有路径，核对不通过的回执不能进入快照。
+        let count = request
+            .carried
+            .values()
+            .map(|paths| paths.len())
+            .sum::<usize>();
+        if count == 0 || request.carried.len() != 1 {
+            return Err(Denied);
+        }
+        let confirmed = db
+            .prepare(concat!(
+                include_str!("registered.sql"),
+                " SELECT count(*) AS confirmed FROM registered"
+            ))
+            .bind(&[
+                args[0].clone(),
+                args[1].clone(),
+                args[2].clone(),
+                JsValue::NULL,
+            ])?
+            .first::<usize>(Some("confirmed"))
+            .await?
+            .ok_or(Service)?;
+        return Ok(Response::from_json(&(confirmed == count))?);
+    }
+    let fixed = [
+        args[0].clone(),
+        args[1].clone(),
+        args[3].clone(),
+        ((Date::now().as_millis() / 1000) as f64).into(),
+    ];
     let begin = db
         .prepare(
-            "UPDATE ci_rounds SET renewed_at = unixepoch(), renewal_hash = ?3
+            "UPDATE ci_rounds SET renewed_at = ?4, renewal_hash = ?3
          WHERE run_id = ?1 AND run_attempt = ?2 AND closed_at IS NOT NULL AND renewed_at IS NULL
-              AND operations_since IS NOT NULL",
+              AND operations_since IS NOT NULL AND cancelled = 0",
         )
         .bind(&fixed)?;
-    let renew = db.prepare(include_str!("renew.sql")).bind(&args)?;
+    let renew = db
+        .prepare(concat!(
+            include_str!("registered.sql"),
+            include_str!("renew.sql")
+        ))
+        .bind(&args)?;
     let confirm = db.prepare(
         "SELECT renewed_at FROM ci_rounds WHERE run_id = ?1 AND run_attempt = ?2 AND renewal_hash = ?3"
-    ).bind(&fixed)?;
+    ).bind(&fixed[..3])?;
     let results = db.batch(vec![begin, renew, confirm]).await?;
     if results.iter().any(|result| !result.success()) {
         return Err(Service);

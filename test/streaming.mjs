@@ -86,7 +86,7 @@ test('收尾补齐已知共享依赖，非环产物首次提交即可读，暖�
   });
   let batches = 0, pending = 0, held, advanced = false;
   const usage = Object.fromEntries([1,2,3].map(n=>[n,emptyCost()]));
-  const warm = [], registration = emptyCost();
+  const warm = [], registration = emptyCost(), warmRequests = emptyCost();
   let warmIdentity;
   const gateway = await endpoint(t, async (req, res) => {
     let text = '';
@@ -99,6 +99,7 @@ test('收尾补齐已知共享依赖，非环产物首次提交即可读，暖�
       const total = usage[claims.run_attempt];
       const cost = JSON.parse(response.headers['x-test-usage']);
       measure(total, cost);
+      if (claims.run_attempt === '2' && ['/v1/reuse','/v1/prepare'].includes(req.url)) measure(warmRequests, cost);
       res.setHeader('x-nixcache-d1',response.headers['x-nixcache-d1']);
       if (['/v1/batch', '/v1/reuse'].includes(req.url) && response.statusCode === 200) {
         batches++;
@@ -139,7 +140,8 @@ test('收尾补齐已知共享依赖，非环产物首次提交即可读，暖�
   const samples = stdout.trim().split('\n');
   assert.equal(samples.length,3);
   for (const line of samples) {
-    const {attempt,cost} = JSON.parse(line);
+    const {attempt,cost,registrationCost} = JSON.parse(line);
+    if (attempt === '2') assert.deepEqual(registrationCost,warmRequests);
     assert.deepEqual(cost, usage[attempt], '正式汇总与回环网关及 D1 的读写计量不符');
   }
   assert.equal(warm.length, 25);
@@ -203,6 +205,7 @@ test('平台收尾签发加密回执，整轮统一续期，失败重跑只沿�
   let confirmed = [];
   const repeated = new Set();
   let time, lost = false, dropped, recovered = false;
+  const interrupted = new Map();
   const gateway = await endpoint(t, async (req,res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
@@ -236,6 +239,21 @@ test('平台收尾签发加密回执，整轮统一续期，失败重跑只沿�
           assert.equal(JSON.parse(response.headers['x-nixcache-d1']).written, 0);
           recovered = true;
         }
+        return res.writeHead(200,{'x-nixcache-d1':response.headers['x-nixcache-d1']}).end(result);
+      }
+      if (claims.run_attempt === '2' && ['/v1/publish-close','/v1/renew'].includes(req.url) &&
+          response.statusCode === 200) {
+        let result = '';
+        for await (const chunk of response) result += chunk;
+        const previous = interrupted.get(req.url);
+        if (!previous) {
+          interrupted.set(req.url, {body,result});
+          return res.destroy();
+        }
+        assert.equal(previous.body,body);
+        if (req.url === '/v1/renew') assert.equal(previous.result,result);
+        assert.equal(JSON.parse(response.headers['x-nixcache-d1']).written,0);
+        previous.replayed = true;
         return res.writeHead(200,{'x-nixcache-d1':response.headers['x-nixcache-d1']}).end(result);
       }
       if (!lost && req.url === '/v1/freeze' && response.statusCode === 200) {
@@ -274,6 +292,7 @@ test('平台收尾签发加密回执，整轮统一续期，失败重跑只沿�
     },
   });
   assert.ok(lost, '回环网关应丢弃首次冻结的成功响应');
+  for (const path of ['/v1/publish-close','/v1/renew']) assert.ok(interrupted.get(path)?.replayed);
   assert.ok(isolated, '未收到已确认缺失的归档');
   const {entry} = isolated.archive;
   const {stdout} = await execute('nix', [

@@ -40,6 +40,19 @@ pub enum GcOperation {
     },
 }
 
+/// 操作明细清理是 GC 提交事务的一部分，单独报告该语句连同触发器的实际计量。
+#[derive(Serialize, Deserialize)]
+pub struct CleanupCost {
+    pub read: u64,
+    pub written: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct GcCommit {
+    pub removed: usize,
+    pub cleanup: Option<CleanupCost>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct ExpiredPage {
     pub at: i64,

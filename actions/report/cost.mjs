@@ -5,9 +5,9 @@ import { operations } from './performance.mjs';
 
 const groups = {
   reuse:['reuse','prepare'],
-  publish:['official','publish','batch','publish-status','publish-close'],
+  publish:['official','publish','batch','publish-status','publish-close','publish-cancel'],
   index:['index','changes','lookup'],
-  renewal:['renew'],
+  renewal:['registered','renew'],
   verify:['verify','freeze'],
   cleanup:['gc'],
   maintenance:['backup','inventory','recover','repair'],

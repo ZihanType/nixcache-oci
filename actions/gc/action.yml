@@ -123,12 +123,14 @@ runs:
           nixcache artifact seal gc "$report" "$report.enc"
           printf 'report-file=%s.enc\n' "$report" >> "$GITHUB_OUTPUT"
           jq -sr '
-            .[-1] |
+            (.[] | select(.event == "operationCleanup") |
+             "过期轮次与登记明细清理，D1 读行 \(.cost.read // "未知")，写行 \(.cost.written // "未知")。"),
+            (.[-1] |
             if .dryRun and .policy == "last-uploaded" then
               "试运行，计划移除 \(.expiredEntries) 条路径，候选 NAR 版本 \(.candidateNarVersions) 个"
             else
               "删除 NAR 版本 \(.deletedNarVersions // "未确认")，此前已不存在 \(.alreadyAbsentNarVersions // "未确认")，待回收 \(.pendingNarVersions // "未确认")，已删除归档字节 \(.deletedStoredBytes // "未确认")"
-            end
+            end)
           ' "$report" >> "$GITHUB_STEP_SUMMARY"
         fi
         exit "$status"

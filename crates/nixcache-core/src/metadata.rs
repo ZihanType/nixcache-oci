@@ -35,6 +35,8 @@ pub enum Route {
     Status,
     #[strum(serialize = "/v1/publish-close")]
     Close,
+    #[strum(serialize = "/v1/publish-cancel")]
+    Cancel,
     #[strum(serialize = "/v1/gc")]
     Gc,
     #[strum(serialize = "/v1/publish")]
@@ -51,6 +53,8 @@ pub enum Route {
     Batch,
     #[strum(serialize = "/v1/reuse")]
     Reuse,
+    #[strum(serialize = "/v1/registered")]
+    Registered,
     #[strum(serialize = "/v1/renew")]
     Renew,
 }
@@ -68,12 +72,13 @@ impl Route {
             | Self::Changes
             | Self::Lookup
             | Self::Status
-            | Self::Close => 4096,
+            | Self::Close
+            | Self::Cancel => 4096,
             Self::Repair | Self::Gc | Self::Publish | Self::Prepare | Self::Official => ENTRY,
             Self::Batch | Self::Recover => BATCH_LIMIT * ENTRY,
             Self::Reuse => REUSE_LIMIT * ENTRY,
             // D1 绑定单个值最大 2 MiB。只传上轮复用路径的去重哈希。
-            Self::Renew => 2 * 1024 * 1024,
+            Self::Registered | Self::Renew => 2 * 1024 * 1024,
         }
     }
 
@@ -89,6 +94,8 @@ impl Route {
             Self::Freeze => "freeze",
             Self::Verify => "verify",
             Self::Close => "close",
+            Self::Cancel => "cancel",
+            Self::Registered => "registered",
             Self::Renew => "renew",
             Self::Inventory => "inventory",
             Self::Gc => "gc",

@@ -210,7 +210,7 @@ async fn dispatch(mut req: Request, env: RequestEnv) -> Result<Response, Failure
             oidc::authorize(&req, &env, &body.identity, route.purpose().ok_or(Denied)?).await?;
             publication::response(publication::prepare(&env, body).await?)
         }
-        Route::Renew => {
+        Route::Registered | Route::Renew => {
             let request: RenewRequest = from_slice(&bytes).map_err(|_| Denied)?;
             oidc::authorize(
                 &req,
@@ -219,12 +219,12 @@ async fn dispatch(mut req: Request, env: RequestEnv) -> Result<Response, Failure
                 route.purpose().ok_or(Denied)?,
             )
             .await?;
-            publication::renew(&env, request).await
+            publication::renew(&env, request, route == Route::Registered).await
         }
-        Route::Close => {
+        Route::Close | Route::Cancel => {
             let identity: BuildIdentity = from_slice(&bytes).map_err(|_| Denied)?;
             oidc::authorize(&req, &env, &identity, route.purpose().ok_or(Denied)?).await?;
-            publication::close(&env, identity).await
+            publication::close(&env, identity, route == Route::Cancel).await
         }
         Route::Status => {
             let identity: BuildIdentity = from_slice(&bytes).map_err(|_| Denied)?;

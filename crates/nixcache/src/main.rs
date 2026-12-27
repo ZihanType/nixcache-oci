@@ -139,9 +139,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let (repo, registry, credentials) = oci.authenticated(&auth).await?;
             initialize_cache(&registry, &repo, credentials).await?;
         }
-        Commands::PublishClose { input_id_file } => {
+        Commands::PublishClose {
+            input_id_file,
+            cancel,
+        } => {
             MetadataClient::from_actions(&input_id_file)?
-                .close_round()
+                .close_round(cancel)
                 .await?;
         }
         Commands::PublishStatus {

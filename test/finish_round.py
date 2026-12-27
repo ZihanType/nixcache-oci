@@ -1,5 +1,6 @@
 """用已认证的真实回执验证失败补漏、整轮续期和跨尝试选择。"""
 import base64
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -158,7 +159,8 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs, tags):
         writes.clear()
         stage("renewal","start")
         result = finish("one", {system: 1})
-        assert stage("renewal","end")["total"]["written"] > 0
+        renewal_cost = stage("renewal","end")
+        assert renewal_cost["total"]["written"] >= renewal_cost["byOperation"]["renew"]["written"] > 0
         assert result["renewed_at"] > previous and result["attempts"] == {system: 1}
         assert json.loads(result["receipts"][system]) == data
 
@@ -325,10 +327,32 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs, tags):
         assert carried["renewed_at"] == finish("repeat", {original: 1, system: 2, missing: 2}, False)["renewed_at"]
         system = env["NIXCACHE_SYSTEM"] = original
         advance(3)
-        packages.failure = "missing"
-        assert not finish("missing", {system: 1}, False)["receipts"]
-        packages.failure = None
+        # 甲的原探针正文仍在，唯独受控清单失效。只排除甲，乙仍可独立冻结。
+        probe = data["capture"]["private"][Path(data["capture"]["probe"]).name[:32]]
+        tag = "nixcache-nar-" + probe["entry"]["nar_digest"].removeprefix("sha256:")
+        old_tag = tags.pop(tag)
+        writes.clear()
+        remaining = finish("without-manifest", {original: 1, data2["system"]: 2}, False)
+        assert remaining["attempts"] == {data2["system"]: 2} and not writes
+        remaining_snapshot = freeze("without-manifest", "daily", f"{original},{data2['system']}")
+        verified = restore(remaining_snapshot, 3)
+        assert verified["failed"] and not verified["complete"]
+        tags[tag] = old_tag
+
+        # 仅沿用其他回执的尝试没有自己的登记。即使原上传内容有效，也不能把它改签为该次的回执。
+        original_body = encrypted.read_bytes()
+        copied = json.loads(result["receipts"][original])
+        copied["capture"]["attempt"] = copied["origin"]["run_attempt"] = 3
+        for outcome in copied["outcomes"].values():
+            outcome["entry"]["origin"]["run_attempt"] = 3
+        receipt.write_text(json.dumps(copied))
+        encrypted.unlink()
+        check("artifact", "seal", "receipt", receipt, encrypted)
+        receipt.unlink()
         advance(4)
+        assert not finish("unregistered", {system: 3}, False)["receipts"]
+        encrypted.write_bytes(original_body)
+        # 继续以同样的空续期集合重放，外层来源尝试也必须匹配。
         assert not finish("wrong", {system: 2}, False)["receipts"]
         advance(5)
         identity.write_text("different-input")
@@ -673,3 +697,23 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs, tags):
         frozen = freeze("race", "regular", original)
         stats = verify(frozen, 13)
         assert stats["archives"] == 2 and downloads.count(winner["nar_digest"]) == 1
+
+        # 重跑只有旧回执。用签发与 Worker 的同一时钟越过 UTC 日界和两天边界。
+        advance(14)
+        check("publish-close", "--cancel")
+        assert finish("cancelled", {original: 13}, False) is None
+        issued = int(datetime.fromisoformat(race["timestamp"].replace("Z", "+00:00")).timestamp())
+        deadline = issued + 2 * 86400
+        advance(15, deadline - 1)
+        accepted = finish("carried", {original: 13})
+        assert accepted["attempts"] == {original: 13} and accepted["renewed_at"] == deadline - 1
+        cross_day = freeze("carried", "daily", original)
+        assert restore(cross_day, 15)["frozenAt"] == deadline - 1
+        advance(16, deadline)
+        packages.archive_checks.clear()
+        expired = finish("expired", {original: 13}, False)
+        assert expired["failed"] and not expired["receipts"] and not packages.archive_checks
+        advance(17)
+        packages.failure = "missing"
+        assert not finish("missing", {original: 13}, False)["receipts"]
+        packages.failure = None

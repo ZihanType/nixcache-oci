@@ -35,6 +35,7 @@ pub(super) async fn check(env: &Env, body: &SnapshotRequest, freeze: bool) -> Re
         return Err(Denied);
     }
     let db = env.d1("DB")?;
+    let now = (Date::now().as_millis() / 1000) as i64;
     let args = [
         id.run_id.as_str().into(),
         body.round.to_string().into(),
@@ -42,12 +43,13 @@ pub(super) async fn check(env: &Env, body: &SnapshotRequest, freeze: bool) -> Re
         id.source_ref.as_deref().unwrap_or_default().into(),
         body.renewed_at.to_string().into(),
         body.digest.as_str().into(),
+        (now as f64).into(),
     ];
     if freeze {
         // 同一轮重交时保留首份摘要和时间，由下方同一查询拒绝任何不同的材料。
         db.prepare(
-            "INSERT INTO verification_snapshots(run_id, run_attempt, digest)
-             SELECT run_id, run_attempt, ?6 FROM ci_rounds
+            "INSERT INTO verification_snapshots(run_id, run_attempt, digest, frozen_at)
+             SELECT run_id, run_attempt, ?6, ?7 FROM ci_rounds
              WHERE run_id = ?1 AND run_attempt = ?2 AND input_hash = ?3 AND source_ref = ?4
                AND closed_at IS NOT NULL AND renewed_at = ?5
              ON CONFLICT(run_id, run_attempt) DO NOTHING",
@@ -62,8 +64,7 @@ pub(super) async fn check(env: &Env, body: &SnapshotRequest, freeze: bool) -> Re
          WHERE run_id = ?1 AND run_attempt = ?2 AND input_hash = ?3 AND source_ref = ?4
            AND renewed_at = ?5 AND digest = ?6 AND status = 'frozen'
            AND frozen_at >= renewed_at",
-    ).bind(&args)?.first::<i64>(Some("frozen_at")).await?.ok_or(Conflict)?;
-    let now = (Date::now().as_millis() / 1000) as i64;
+    ).bind(&args[..6])?.first::<i64>(Some("frozen_at")).await?.ok_or(Conflict)?;
     if now < frozen_at || now - frozen_at >= 86_400 {
         return Err(Conflict);
     }

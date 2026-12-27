@@ -55,7 +55,11 @@ def check_retention(binary, env, check, packages, writes, tags, manifests, creat
                 outcome = subprocess.run([binary, "gc", "--report-file", audit, *args], env=env,
                                          capture_output=True, text=True, timeout=40)
                 assert outcome.returncode == (1 if failure else 0), (outcome.stderr, outcome.stdout)
-                return [json.loads(line) for line in audit.read_text().splitlines()]
+                rows = [json.loads(line) for line in audit.read_text().splitlines()]
+                if not failure and "--dry-run" not in args:
+                    cost, = [row["cost"] for row in rows if row.get("event") == "operationCleanup"]
+                    assert cost["read"] >= 0 and cost["written"] >= 0
+                return rows
             finally:
                 role("build")
 

@@ -24,8 +24,11 @@ download nixcache-inputs "$RUNNER_TEMP"
 nixcache artifact open inputs input.enc input-id
 export NIXCACHE_INPUT_ID_FILE="$RUNNER_TEMP/input-id"
 # 先关闭，防止附件下载中断让待发布记录继续生效。原生命令会幂等确认关闭。
+if [[ "${CLOSE_ONLY:-false}" == true ]]; then
+  nixcache publish-close --input-id-file "$NIXCACHE_INPUT_ID_FILE" --cancel
+  exit 0
+fi
 nixcache publish-close --input-id-file "$NIXCACHE_INPUT_ID_FILE"
-if [[ "${CLOSE_ONLY:-false}" == true ]]; then exit 0; fi
 mkdir receipts
 IFS=, read -ra systems <<< "$NIXCACHE_EXPECT_SYSTEMS"
 for system in "${systems[@]}"; do

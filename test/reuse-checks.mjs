@@ -15,8 +15,9 @@ export function measure(total, delta) {
 function access({issuer, requestToken, url, claims}, identity) {
   return async (route, purpose, data, headers = {}) => {
     const digest = createHash('sha256');
-    for (const field of [url, identity.repo, identity.run_id, identity.run_attempt,
-                          identity.input_hash, identity.source_ref ?? '']) {
+    const fields = [url, identity.repo, identity.run_id, identity.run_attempt];
+    if (purpose !== 'gc') fields.push(identity.input_hash, identity.source_ref ?? '');
+    for (const field of fields) {
       const length = Buffer.alloc(8);
       length.writeBigUInt64BE(BigInt(Buffer.byteLength(field)));
       digest.update(length).update(field);
@@ -67,7 +68,9 @@ export async function checkRegistration(t, service, identity, items, registratio
   assert.ok(renewed.value.retained_at > existing.value.retained_at);
   assert.deepEqual(renewed.value.entry, existing.value.entry);
   assert.equal(renewed.value.retain_until - renewed.value.retained_at, 3 * 86400);
+  await checkCancellation(service, {...identity, run_id:'126'}, root);
   await checkMixed(service, {...identity, run_id:'125'}, items);
+  await checkRerun(t,service,{...identity,run_id:'127',run_attempt:'1'},items);
 }
 
 async function checkMixed(service, identity, items) {
@@ -143,4 +146,79 @@ export async function checkIsolated(service, report, public_key, hash) {
   assert.ok(batch.value[0].Ok?.published === null,'批量预检错误复用被隔离路径');
   assert.ok(one.value.published === null,'逐项预检错误复用被隔离路径');
   assert.equal(batch.cost.written + one.cost.written,0,'失效路径不应登记为本轮复用');
+}
+
+// 取消已登记但未能送达回执的构建。关轮响应丢失后重试和过迟到达的正常收尾都不能刷新账本。
+async function checkCancellation(service, identity, root) {
+  const call = access(service, identity);
+  const items = [root];
+  const batch_id = createHash('sha256').update(JSON.stringify(items)).digest('hex');
+  const register = () => call('reuse', 'publish', {identity, batch_id, items});
+  const stored = (await register()).value[0].Ok.published;
+  const cancel = () => call('publish-cancel', 'cancel', identity);
+  assert.equal((await cancel()).status, 200);
+  assert.equal((await cancel()).cost.written, 0);
+  assert.equal((await register()).status, 401);
+  assert.equal((await call('publish-close', 'close', identity)).status, 200);
+  assert.equal((await call('renew', 'renew', {identity, carried:{}})).status, 409);
+  const observed = await call('lookup', 'read', {identity, store_hash:root.store_hash});
+  assert.deepEqual(observed.value, stored);
+}
+
+// 只有两棵独立的根命中。下一天重跑时只携带第一棵，另一棵遗漏回执。
+// 本次另一个平台登记第三棵后中断，第四棵从未登记，不能凭回执请求续期。
+async function checkRerun(t,service,old,items) {
+  const day = 86400;
+  const closed = Math.floor(Date.now()/1000) + day;
+  const [a,b,c,d] = items.filter(i=>i.fingerprint.includes('-root'));
+  const next = {...old,run_attempt:'2'};
+  const gc = {repo:old.repo,run_id:'128',run_attempt:'1'};
+  const at = (identity,now) => async (route,purpose,data) => {
+    const maintenance = purpose==='gc';
+    Object.assign(service.claims,{iat:now,nbf:now,exp:now+300,event_name:maintenance?'schedule':'repository_dispatch',
+      workflow_ref:'example/ci/.github/workflows/'+(maintenance?'gc':'build')+'.yml@refs/heads/main'});
+    return access(service,identity)(route,purpose,data,{'x-test-time':String(now)});
+  };
+  const register = async (send,identity,items) => {
+    const batch_id = createHash('sha256').update(JSON.stringify(items)).digest('hex');
+    return send('reuse','publish',{identity,batch_id,items});
+  };
+  const first = at(old,closed);
+  const result = await register(first,old,[a,b]);
+  assert.ok(result.value.every(item=>item.Ok?.published));
+  assert.equal((await first('publish-close','close',old)).status,200);
+  const now = closed + day;
+  const rerun = at(next,now);
+  const read = async item => (await rerun('lookup','read',{identity:next,store_hash:item.store_hash})).value;
+  const before = await Promise.all([a,b,c,d].map(read));
+  assert.ok((await register(rerun,next,[c])).value[0].Ok?.published);
+  assert.equal((await rerun('publish-close','close',next)).status,200);
+  const request = {identity:next,carried:{1:[a.store_hash,d.store_hash]}};
+  const renewal = await rerun('renew','renew',request);
+  assert.equal(renewal.value,now);
+  for (const [i,item] of [a,b,c,d].entries()) {
+    const after = await read(item);
+    assert.equal(after.retained_at,[a,c].includes(item) ? now : before[i].retained_at);
+    assert.equal(after.retain_until,after.retained_at+3*day);
+    assert.equal(after.entry.added,before[i].entry.added);
+  }
+  const replay = await at(next,now+day)('renew','renew',request);
+  assert.equal(replay.value,now);
+  assert.equal(replay.cost.written,0);
+  assert.equal((await rerun('renew','renew',{identity:next,carried:{}})).status,409);
+  const commit = async time => at(gc,time)('gc','gc',{identity:gc,operation:{commit:{at:time}}});
+  // 先清掉更早的测试轮，刚满三天仍应留下本批。同一时刻重放和过期后的第二次清理都无新增写入。
+  const deadline = closed + 3*day;
+  await commit(deadline);
+  const expired = await commit(deadline+1);
+  assert.equal(expired.status,200);
+  assert.ok(expired.value.cleanup.read > 0 && expired.value.cleanup.written > 0);
+  assert.equal(expired.value.cleanup.written,expired.cost.written);
+  assert.equal((await commit(deadline+1)).value.cleanup.written,0);
+  const late = at(old,deadline+1);
+  assert.equal((await register(late,old,[a,b])).status,401);
+  assert.equal((await late('renew','renew',{identity:old,carried:{}})).status,409);
+  assert.equal((await at(next,deadline+1)('renew','renew',request)).value,now);
+  t.diagnostic('跨日样本登记 '+JSON.stringify(result.cost)+'，续期 '+JSON.stringify(renewal.cost)+
+    '，过期操作清理 '+JSON.stringify(expired.value.cleanup));
 }

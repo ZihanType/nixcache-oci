@@ -347,9 +347,19 @@ impl MetadataClient {
             let token = self.token(route.purpose().ok_or(Configuration)?).await?;
             attempt(&self.client, &self.service, route, &token, payload, retry).await
         };
-        // 只有私有归档提交或批次有原请求去重。沿用首次 250 ms 退避，不重复导出归档。
+        // 仅重放已保证幂等的原请求。沿用首次 250 ms 退避，不重复导出归档或重算续期集合。
         match submit(false).await {
-            Err(Unavailable) if matches!(route, Route::Publish | Route::Batch | Route::Reuse) => {
+            Err(Unavailable)
+                if matches!(
+                    route,
+                    Route::Publish
+                        | Route::Batch
+                        | Route::Reuse
+                        | Route::Close
+                        | Route::Cancel
+                        | Route::Renew
+                ) =>
+            {
                 sleep(Duration::from_millis(250)).await;
                 submit(true).await
             }
@@ -388,8 +398,25 @@ impl MetadataClient {
     }
 
     /// 全部作业收尾或整轮取消时封存授权。关闭后仍可查询生产索引和冲突诊断。
-    pub async fn close_round(&self) -> Result<(), MetadataError> {
-        self.call(Route::Close, &self.identity).await
+    pub async fn close_round(&self, cancel: bool) -> Result<i64, MetadataError> {
+        let route = if cancel { Route::Cancel } else { Route::Close };
+        self.call(route, &self.identity).await
+    }
+
+    /// 沿用旧回执前按平台核实原登记，避免把其他平台或新轮次的证明用于该回执。
+    pub(crate) async fn registered(
+        &self,
+        attempt: u64,
+        paths: BTreeSet<StoreHash>,
+    ) -> Result<bool, MetadataError> {
+        self.call(
+            Route::Registered,
+            &RenewRequest {
+                identity: self.identity.clone(),
+                carried: BTreeMap::from([(attempt, paths)]),
+            },
+        )
+        .await
     }
 
     pub(crate) async fn renew(

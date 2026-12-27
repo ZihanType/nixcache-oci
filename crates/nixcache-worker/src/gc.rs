@@ -1,7 +1,10 @@
 //! D1 只提供保留证据并管理逻辑回收，包权限始终由原生客户端持有。
 use nixcache_core::{
     NarDigest,
-    gc::{Archive, ExpiredPage, ExpiredPath, GcOperation, GcRequest, VERSION_BATCH},
+    gc::{
+        Archive, CleanupCost, ExpiredPage, ExpiredPath, GcCommit, GcOperation, GcRequest,
+        VERSION_BATCH,
+    },
 };
 use serde::Deserialize;
 use serde_json::{from_slice, to_string};
@@ -140,7 +143,18 @@ pub(super) async fn handle(req: &Request, env: &Env, bytes: &[u8]) -> Result<Res
                 return Err(Service);
             }
             let count = results.remove(2).results::<Count>()?.pop().ok_or(Service)?;
-            Ok(Response::from_json(&count.removed)?)
+            // 单独报告封存过期轮次、删除发布和批次明细的成本，仍计入请求总数。缺计量不阻塞回收。
+            let cleanup = results.last().and_then(|result| {
+                let meta = result.meta().ok()??;
+                Some(CleanupCost {
+                    read: meta.rows_read? as u64,
+                    written: meta.rows_written? as u64,
+                })
+            });
+            Ok(Response::from_json(&GcCommit {
+                removed: count.removed,
+                cleanup,
+            })?)
         }
         GcOperation::Expired { at, after } => {
             let at = at.unwrap_or(now);

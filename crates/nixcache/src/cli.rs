@@ -103,6 +103,9 @@ pub enum Commands {
     },
     /// 全部作业结束或整轮取消后关闭本轮发布授权，保留已发布内容
     PublishClose {
+        /// 取消整轮，拒绝迟到的统一续期请求
+        #[arg(long)]
+        cancel: bool,
         #[arg(long, env = "NIXCACHE_INPUT_ID_FILE", hide_env_values = true)]
         input_id_file: PathBuf,
     },

@@ -52,7 +52,7 @@ async fn validate(
     key: &str,
     index: &HashMap<StoreHash, IndexEntry>,
     oci: &OciClient<ReqwestTransport>,
-    carried: bool,
+    carried_at: Option<UtcDateTime>,
 ) -> Result<(), BuilderError> {
     submission.validate(key)?;
     let capture = &submission.capture;
@@ -65,25 +65,34 @@ async fn validate(
         match (capture.private.get(&hash), index.get(&hash)) {
             (None, None) => (),
             (Some(stored), Some(entry)) if stored.entry == *entry => {
-                if carried {
-                    blobs.insert(entry.nar_digest.clone(), entry.narinfo_meta.file_size);
+                if carried_at.is_some() {
+                    let size = entry
+                        .narinfo_meta
+                        .file_size
+                        .ok_or_else(|| invalid("缺少压缩大小"))?;
+                    let expected = (size, &stored.manifest_digest);
+                    if blobs
+                        .insert(&entry.nar_digest, expected)
+                        .is_some_and(|old| old != expected)
+                    {
+                        return Err(invalid("共享归档的受控清单或大小冲突"));
+                    }
                 }
             }
             _ => return Err(invalid("原回执依赖已缺失或内容变更")),
         }
     }
-    if carried {
-        // 沿用回执不能超过加密附件的两天期限。原私有归档要重新 HEAD，禁止写回缺失清单。
+    if let Some(now) = carried_at {
+        // 沿用回执不能超过加密附件的两天期限。重新核实清单和正文，禁止写回缺失清单。
         let issued = timestamp::parse(&submission.receipt.timestamp)
             .ok_or_else(|| invalid("无效回执时间"))?;
-        let now = UtcDateTime::now();
         if now < issued || now - issued >= Duration::days(2) {
             return Err(invalid("原回执已过期"));
         }
         stream::iter(blobs)
-            .map(|(digest, size)| async move {
-                if oci.blobs().head_size(digest.as_str()).await? != size {
-                    return Err(invalid("原回执归档缺失"));
+            .map(|(digest, (size, manifest))| async move {
+                if !oci.retention().present_nar(digest, size, manifest).await? {
+                    return Err(invalid("原回执归档或受控清单缺失"));
                 }
                 Ok::<_, BuilderError>(())
             })
@@ -102,7 +111,7 @@ pub async fn finish(
 ) -> Result<(), Box<dyn Error>> {
     let metadata = MetadataClient::from_actions(input)?;
     // 收尾作业最先撤销待发布授权，附件丢失和冲突不能阻止关闭。
-    metadata.close_round().await?;
+    let now = UtcDateTime::from_unix_timestamp(metadata.close_round(false).await?)?;
     let failed = save_conflicts(&metadata, diagnostics).await?;
     let (repo, registry, credentials) = target.oci.authenticated(&target.auth).await?;
     if repo != metadata.identity().repo {
@@ -142,7 +151,34 @@ pub async fn finish(
         let valid = async {
             let body = open_receipt(&path, &system, attempt, &round.input)?;
             let submission: Submission = from_str(&body)?;
-            validate(&submission, &key, &index, &oci, attempt != round.attempt).await?;
+            if submission
+                .receipt
+                .origin
+                .as_ref()
+                .and_then(|origin| origin.run_attempt)
+                != Some(attempt)
+                || submission.receipt.repo != round.repo
+            {
+                return Err("回执原始尝试或缓存目标不符".into());
+            }
+            validate(
+                &submission,
+                &key,
+                &index,
+                &oci,
+                (attempt != round.attempt).then_some(now),
+            )
+            .await?;
+            if attempt != round.attempt
+                && !metadata
+                    .registered(
+                        attempt,
+                        submission.capture.private.keys().cloned().collect(),
+                    )
+                    .await?
+            {
+                return Err("回执与原尝试的登记不符".into());
+            }
             let capture = submission.capture;
             let probe = capture.probe.ok_or("缺少探针")?;
             if !probes.insert(probe) {

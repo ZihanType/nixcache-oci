@@ -33,7 +33,15 @@ export function operations(file, phase) {
     return total;
   }
   const phases = Object.entries(Object.groupBy(events,phase)).map(([k,v])=>[k,summary(v)]);
-  return {total:summary(events),phases:Object.fromEntries(phases)};
+  // 分项已经计入原阶段和总数，按真实请求归类，保留每次重放的身份与登记开销。
+  const byOperation = {};
+  for (const [key,routes] of Object.entries({
+    reuse:['/v1/reuse','/v1/prepare'], renew:['/v1/renew'],
+  })) {
+    const requests = events.filter(e=>e.kind==='worker' && routes.includes(e.route));
+    if (requests.length) byOperation[key] = summary(requests);
+  }
+  return {total:summary(events),phases:Object.fromEntries(phases),byOperation};
 }
 
 const labels = {startup:'代理准备',build:'Nix 构建',finish:'收尾',unknown:'时间边界未知',
@@ -46,6 +54,12 @@ export function remoteRows(report) {
     const pair = kind => number(row[kind])+'/'+number(row[kind+'Unique']);
     rows.push('|'+[phase==='total'?'总计':labels[phase] ?? '未知', ...['worker','queries','read','written'].map(k=>number(row[k])),
       pair('manifest'),pair('head'),pair('download'),number(row.write),number(row.failed),number(row.missing)].join('|')+'|');
+  }
+  const names = {reuse:'复用登记',renew:'统一续期'};
+  for (const [key,name] of Object.entries(names)) {
+    const row = report.byOperation?.[key];
+    if (row) rows.push('|其中'+name+'|'+['worker','queries','read','written'].map(k=>number(row[k])).join('|')+
+      '|—|—|—|—|'+number(row.failed)+'|'+number(row.missing)+'|');
   }
   return rows.join('\n')+'\n\n清单、正文检查和下载分别列请求次数 / 不同资源数。包含重试及未命中的响应。';
 }

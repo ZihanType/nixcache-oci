@@ -170,3 +170,22 @@ echo ciphertext > snapshot.enc
   assert.match(action,/if: .*inputs\.retry != 'true'[\s\S]+upload-artifact@[\s\S]+path: .*snapshot\.enc\n +retention-days: 2/);
   assert.doesNotMatch(action,/overwrite:|round\.json/);
 });
+
+test('回执核对与续期分开计量，复用重试缺失读写值时只标该项和总量未知', t => {
+  const {dir,read,put,env}=runner(t,'finish');
+  const reuse = {kind:'worker',at:1,status:200,route:'/v1/reuse',d1:{queries:5,read:16,written:1}};
+  const renew = {...reuse,route:'/v1/renew',d1:{queries:6,read:13,written:4}};
+  put('renewal.private',[reuse,{...reuse,status:null,d1:null},renew,{...reuse,route:'/v1/index'}]
+    .map(row=>JSON.stringify(row)).join('\n'));
+  const result=spawnSync('node',['actions/report/stage.mjs','renewal','end','0'],{env,encoding:'utf8'});
+  assert.equal(result.status,0,result.stderr);
+  const report=JSON.parse(read('renewal-timing.json'));
+  assert.equal(report.total.worker,4);
+  assert.equal(report.total.written,null);
+  assert.equal(report.byOperation.reuse.worker,2);
+  assert.equal(report.byOperation.reuse.read,null);
+  assert.equal(report.byOperation.renew.written,4);
+  assert.match(read('summary'),/复用登记\|2\|未知\|未知\|未知/);
+  assert.match(read('summary'),/统一续期\|1\|6\|13\|4/);
+  assert.doesNotMatch(read('summary'),/\/v1\//);
+});

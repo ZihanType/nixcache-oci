@@ -341,7 +341,8 @@ def check_order(binary, env, check, registry_reads):
             if label == "hit":
                 assert any(row["group"]=="reuse" and row["rowsWritten"]>0 for row in rows)
             assert all(sum(phase[key] for phase in metrics["phases"].values()) == n for key,n in cost.items())
-            print(json.dumps(dict(attempt=attempt,cost=cost,scenario=label,registrationMs=metrics["registrationMs"],
+            registration_cost = {key: metrics["byOperation"]["reuse"][key] for key in cost}
+            print(json.dumps(dict(attempt=attempt,cost=cost,registrationCost=registration_cost,scenario=label,registrationMs=metrics["registrationMs"],
                                   startupMs=metrics["startupMs"],traversalMs=metrics["traversalMs"],indexMs=metrics["indexMs"],
                                   proxyMs=metrics["proxyMs"],finishMs=sample["timing"]["finishMs"],
                                   sentBytes=metrics["sentBytes"],manifest=total["manifest"],head=total["head"],download=total["download"])))

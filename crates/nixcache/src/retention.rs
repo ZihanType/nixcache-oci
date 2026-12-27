@@ -7,7 +7,7 @@ use std::{
 
 use nixcache_core::{
     CoreError, NarArtifact, NarDigest,
-    gc::{Archive, ExpiredPage, GcOperation, RETENTION_DAYS, VERSION_BATCH, Version},
+    gc::{Archive, ExpiredPage, GcCommit, GcOperation, RETENTION_DAYS, VERSION_BATCH, Version},
     retention::retention_cutoff,
 };
 use nixcache_ghcr::{NarReclaimStatus, RegistryCredentials, create_tokio_reqwest_client};
@@ -132,7 +132,8 @@ async fn retained_gc(
             .await?;
     }
     // 即使没有路径过期，也要封存已超时的轮次并清理历史操作明细。
-    let removed: usize = metadata.gc(GcOperation::Commit { at: plan.at }).await?;
+    let GcCommit { removed, cleanup } = metadata.gc(GcOperation::Commit { at: plan.at }).await?;
+    output.emit(json!({"event":"operationCleanup","cost":cleanup}));
     if removed != plan.expired.len() {
         return Err(invalid("回收期间生产索引发生变化，请重新核对"));
     }

@@ -133,8 +133,8 @@ def check_publish_closure(binary, env, check, packages, writes):
         # 即使上一轮取消，已生效内容继续可读。重复关闭和迟到的签名请求不能激活旧授权。
         other_parent, other_leaf = pair("another-run")
         assert publish(other_parent) == {"pending": True}
-        check("publish-close")
-        check("publish-close")
+        check("publish-close", "--cancel")
+        check("publish-close", "--cancel")
         writes.clear()
         check("publish", "--path", waiting, "--signing-key-file", secret, success=False)
         assert not writes and entries() == 6
