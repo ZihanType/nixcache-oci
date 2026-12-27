@@ -187,7 +187,7 @@ def check_faults(binary, env, packages, writes):
 
         system = env["NIXCACHE_SYSTEM"] = nix("eval", "--raw", "--impure", "--expr", "builtins.currentSystem")
         for failure, outcome in [
-            ("disconnect-read", "published"), ("unavailable-once", "published"),
+            ("disconnect-read", "published"), ("unavailable-once", "published"), ("lost-put", "published"),
             ("interrupt", "deferred"), ("corrupt", "rejected"),
         ]:
             expr = """
@@ -235,6 +235,8 @@ def check_faults(binary, env, packages, writes):
                 assert path not in result.stderr + result.stdout
                 record, = [json.loads(row) for row in (session / "stream.jsonl").read_text().splitlines()]
                 assert record["outcome"] == outcome, record["outcome"]
+                if failure in ("lost-put", "disconnect-read"):
+                    assert record["uploaded"], "响应丢失后的 HEAD 命中仍须保留本轮发送记录"
                 assert query(Path(path).name[:32] + ".narinfo") == (404 if outcome == "rejected" else 200)
                 if outcome == "deferred":
                     assert json.loads((session / "drained.json").read_text())["deferred"] == 1

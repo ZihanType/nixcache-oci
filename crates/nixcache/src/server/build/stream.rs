@@ -15,7 +15,7 @@ use super::{AuthorizedOutput, BuildSession, ProxyError, now};
 use crate::{
     metadata::MetadataError,
     nix::{ParallelExportConfig, STORE_PATH_BATCH_SIZE},
-    publish::{PreparedPublication, PublishError, Publisher},
+    publish::{PublishError, Publisher},
 };
 
 #[derive(Default, Serialize, Deserialize)]
@@ -153,10 +153,10 @@ async fn publish(event: AuthorizedOutput, publisher: &Publisher) -> Result<Recor
     };
     let result = match prepared {
         Ok((expected, item)) => {
-            if let PreparedPublication::Private(entry, _) = &item {
+            if let Some(entry) = item.uploaded() {
                 // 即使随后提交的响应丢失，也不能将这次上传改记为收尾命中。
-                original = Some(entry.clone());
                 uploaded = Some(entry.nar_digest.clone());
+                original = Some(entry);
                 uploaded_at_ms = Some(now()?);
             }
             publisher.submit(expected, item).await

@@ -5,13 +5,16 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use bytes::Bytes;
-use futures_util::{StreamExt, stream::BoxStream};
+use futures_util::{
+    StreamExt,
+    stream::{BoxStream, once},
+};
 use http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_LENGTH};
 use reqwest::{Body, Client, redirect::Policy};
 use tokio::time::sleep;
@@ -56,10 +59,21 @@ fn map_reqwest_error(err: reqwest::Error) -> TransportError {
     }
 }
 
+/// 同一路径的尝试共享发送记录。只记 HTTP 客户端取走完整正文，成功与否另由归档核验裁定。
+#[derive(Clone, Debug, Default)]
+pub struct BlobTransfer(Arc<AtomicBool>);
+
+impl BlobTransfer {
+    pub fn sent(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ReqwestTransport {
     client: Client,
     journal: Option<UploadJournal>,
+    pub(crate) transfer: Option<BlobTransfer>,
     budget: Option<Arc<AtomicUsize>>,
     metadata_cache: Option<Arc<MetadataDiskCache>>,
 }
@@ -91,6 +105,7 @@ impl Default for ReqwestTransport {
             journal: None,
             budget: None,
             metadata_cache: None,
+            transfer: None,
         }
     }
 }
@@ -102,6 +117,7 @@ impl ReqwestTransport {
             journal: None,
             budget: None,
             metadata_cache: None,
+            transfer: None,
         }
     }
 
@@ -249,10 +265,23 @@ impl ReqwestTransport {
     }
 
     fn bytes_body(&self, bytes: Bytes) -> Result<Body, TransportError> {
-        match &self.journal {
-            Some(journal) if !bytes.is_empty() => Ok(Body::wrap_stream(journal.bytes(bytes)?)),
-            _ => Ok(Body::from(bytes)),
-        }
+        let mut remaining = bytes.len();
+        let stream = match &self.journal {
+            Some(journal) if !bytes.is_empty() => journal.bytes(bytes)?,
+            _ if self.transfer.is_some() => once(async move { Ok(bytes) }).boxed(),
+            _ => return Ok(Body::from(bytes)),
+        };
+        let Some(transfer) = self.transfer.clone() else {
+            return Ok(Body::wrap_stream(stream));
+        };
+        Ok(Body::wrap_stream(stream.inspect(move |chunk| {
+            if let Ok(chunk) = chunk {
+                remaining -= chunk.len();
+                if remaining == 0 {
+                    transfer.0.store(true, Ordering::Relaxed);
+                }
+            }
+        })))
     }
 
     pub fn client(&self) -> &Client {

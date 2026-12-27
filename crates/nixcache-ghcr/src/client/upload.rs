@@ -7,12 +7,28 @@ use super::{
     blob::BlobClient,
     endpoint::{resolved_location, upload_url, with_digest},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{BlobTransfer, ReqwestTransport};
 use crate::{
     error::OciError,
     integrity::ContentDigest,
     manifest::EMPTY_CONFIG_DIGEST,
     transport::{HashingStream, OciTransport},
 };
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BlobClient<'_, ReqwestTransport> {
+    /// 只观察此 NAR 的发送。命中 HEAD、写入配置或清单均不算此路径上传。
+    pub async fn push_tracked_stream(
+        &self,
+        stream: <ReqwestTransport as OciTransport>::BodyStream,
+        transfer: BlobTransfer,
+    ) -> Result<(ContentDigest, u64), OciError> {
+        let mut client = self.client.clone();
+        client.transport.transfer = Some(transfer);
+        client.blobs().push_stream(stream).await
+    }
+}
 
 impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
     async fn abort_upload_session(&self, session_url: &str) {

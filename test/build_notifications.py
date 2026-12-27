@@ -36,7 +36,8 @@ def check_build_notifications(binary, env):
               src = builtins.toFile "private-input" "@nonce@";
             };
             shared = item "private-shared" "echo $tool > $out" { inherit tool; };
-            target = name: item name "echo $shared > $out; echo extra > $dev" {
+            # 两个根引用同一依赖，各有独立的归档，均应实际上传。
+            target = name: item name "echo $shared > $out; echo $name >> $out; echo extra > $dev" {
               inherit shared;
               outputs = [ "out" "dev" ];
             };
@@ -147,7 +148,7 @@ exec "$REAL_NIX" "$@"
             for private in ("private-", str(root), "/nix/store/", env["GITHUB_TOKEN"]):
                 assert private not in output, "公开日志泄露了构建明细"
         roots = [item["outputs"]["out"] for item in result]
-        shared, other = [Path(path).read_text().strip() for path in roots]
+        shared, other = [Path(path).read_text().splitlines()[0] for path in roots]
         assert shared == other
         tool = Path(shared).read_text().strip()
         src = Path(tool).read_text().strip()

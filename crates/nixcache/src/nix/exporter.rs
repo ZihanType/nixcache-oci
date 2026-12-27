@@ -11,7 +11,7 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{
     IndexEntry, NarDigest, NarInfoMeta, OriginMetadata, StoreHash, SystemArch, timestamp,
 };
-use nixcache_ghcr::{OciClient, OciError, ReqwestTransport, TransportError};
+use nixcache_ghcr::{BlobTransfer, OciClient, OciError, ReqwestTransport, TransportError};
 use time::UtcDateTime;
 use tokio::{
     fs::read_to_string,
@@ -194,10 +194,16 @@ impl ParallelExporter {
             async move {
                 // 只重试当前失败路径，首次失败后分别等待两秒和四秒。
                 let mut delays = [2, 4].into_iter();
+                let transfer = BlobTransfer::default();
                 let res = loop {
-                    let result =
-                        Self::export_single_item_stream(&item, &oci_client, system, origin.clone())
-                            .await;
+                    let result = Self::export_single_item_stream(
+                        &item,
+                        &oci_client,
+                        system,
+                        origin.clone(),
+                        transfer.clone(),
+                    )
+                    .await;
                     if let Err(BuilderError::Oci(error)) = &result
                         && transient(error)
                         && let Some(seconds) = delays.next()
@@ -208,21 +214,23 @@ impl ParallelExporter {
                     }
                     break result;
                 };
-                (item.path.clone(), res)
+                (item.path.clone(), res, transfer.sent())
             }
         }));
 
         let mut buffered = items_stream.buffer_unordered(concurrency);
         let mut report = ParallelExportReport::default();
 
-        while let Some((path, result)) = buffered.next().await {
+        while let Some((path, result, sent)) = buffered.next().await {
             match result {
                 Ok(exported) => {
                     info!(
                         "  [OK] Exported & uploaded {} ({} bytes)",
                         exported.index_entry.name, exported.file_size
                     );
-                    report.total_bytes_uploaded += exported.file_size;
+                    if sent {
+                        report.total_bytes_uploaded += exported.file_size;
+                    }
                     report.successful.push(exported);
                 }
                 Err(e) => {
@@ -298,6 +306,7 @@ impl ParallelExporter {
         oci_client: &OciClient<ReqwestTransport>,
         system: SystemArch,
         origin: Option<OriginMetadata>,
+        transfer: BlobTransfer,
     ) -> Result<ExportedStorePath, BuilderError> {
         let store_path = &item.path;
         let file_name = Path::new(store_path)
@@ -350,7 +359,10 @@ impl ParallelExporter {
         let reader_stream = ReaderStream::new(reader);
         let oci_stream = Box::pin(reader_stream.map_err(TransportError::Io));
 
-        let (nar_digest, nar_size) = oci_client.blobs().push_stream(oci_stream).await?;
+        let (nar_digest, nar_size) = oci_client
+            .blobs()
+            .push_tracked_stream(oci_stream, transfer)
+            .await?;
 
         match compress_handle.await {
             Ok(Ok(())) => {}

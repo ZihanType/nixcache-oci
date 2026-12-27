@@ -25,7 +25,6 @@ use super::{BuildSession, CAPTURE, Graph, LiveIndex, ProxyError, Publisher};
 use crate::{
     env::Env,
     nix::{CaptureMode, ClosureEngine, NixCli, ParallelExportConfig, filter::NixPathInfoItem},
-    publish::PreparedPublication,
     receipt::{Capture, Submission, attempt, content, verify_private},
 };
 
@@ -124,10 +123,7 @@ async fn reconcile(
         .prepare_item(item.clone())
         .await
         .map_err(|_| BuildSession)?;
-    let uploaded = match &prepared {
-        PreparedPublication::Private(entry, _) => Some(entry.clone()),
-        _ => None,
-    };
+    let uploaded = prepared.uploaded();
     let state = publisher
         .submit(expected, prepared)
         .await

@@ -8,7 +8,7 @@ mod upload_journal;
 #[cfg(not(target_arch = "wasm32"))]
 pub use mock::MockTokenGate;
 #[cfg(not(target_arch = "wasm32"))]
-pub use tokio_reqwest::{ReqwestTransport, create_tokio_reqwest_client};
+pub use tokio_reqwest::{BlobTransfer, ReqwestTransport, create_tokio_reqwest_client};
 
 pub mod auth;
 pub mod backend;

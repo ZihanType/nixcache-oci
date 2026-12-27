@@ -287,9 +287,7 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs):
         # 另一份纯构建输入需 HEAD，但两个级别都无需 GET。
         advance(8)
         peer = data2["system"]
-        for name in ("peer-a", "peer-b"):
-            path = nix("eval", "--raw", "--impure", "--expr", f'builtins.toFile "{name}" "{root.name}-shared"')
-            check("publish", "--path", path, "--signing-key-file", secret)
+        # 甲先传正文，乙为同一 NAR 的两个新路径独立签名，仅命中已有归档。
         roles = {}
         for current, role in [(original, "build"), (peer, "runtime")]:
             system = env["NIXCACHE_SYSTEM"] = current

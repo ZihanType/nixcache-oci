@@ -152,6 +152,10 @@ class Packages(BaseHTTPRequestHandler):
                 if parse_qs(url.query)["digest"] != [key]:
                     return self.reply(400)
                 blobs[key] = data
+                if self.failure == "lost-put":
+                    type(self).failure = None
+                    self.close_connection = True
+                    return
             elif part.startswith("manifests/"):
                 manifest = json.loads(data)
                 if any(layer["digest"] not in blobs for layer in manifest["layers"] + [manifest["config"]]):

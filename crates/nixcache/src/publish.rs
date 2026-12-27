@@ -1,16 +1,12 @@
 //! 由构建代理核实归属后才可签名和发布。单路径协议测试只连接回环夹具。
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
-use std::{fs::OpenOptions, path::Path};
+use std::{collections::HashMap, fs::OpenOptions, path::Path, sync::Mutex};
 
 use nixcache_core::{
     IndexEntry, NarDigest, OriginMetadata, SystemArch,
     metadata::{BuildIdentity, OfficialEvidence, PublicationState, verified_content},
     validate_store_path,
 };
-use nixcache_ghcr::{OciClient, OciError, ReqwestTransport};
-#[cfg(feature = "test-ghcr")]
-use nixcache_ghcr::{RegistryCredentials, create_tokio_reqwest_client};
+use nixcache_ghcr::{BlobTransfer, OciClient, OciError, ReqwestTransport};
 use serde::Serialize;
 use serde_json::to_writer;
 use thiserror::Error;
@@ -26,8 +22,14 @@ use crate::{
     receipt::{content, trust, verify_private},
     snapshot::archives::verify_uploaded,
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+
 #[cfg(feature = "test-ghcr")]
 use crate::{nix::NixCli, options::OciTargetArgs};
+#[cfg(feature = "test-ghcr")]
+use nixcache_ghcr::{RegistryCredentials, create_tokio_reqwest_client};
 
 #[derive(Debug, Error)]
 pub enum PublishError {
@@ -62,11 +64,29 @@ fn archive_error(error: BuilderError) -> PublishError {
 /// 后台任务可立即并发上传，只把核实完成的元数据留给小批提交。
 pub(crate) enum PreparedPublication {
     Existing(Box<PublicationState>),
-    Private(Box<IndexEntry>, NarDigest),
+    Private {
+        entry: Box<IndexEntry>,
+        manifest: NarDigest,
+        uploaded: bool,
+    },
     Official(OfficialEvidence),
 }
 
+impl PreparedPublication {
+    pub(super) fn uploaded(&self) -> Option<Box<IndexEntry>> {
+        match self {
+            Self::Private {
+                entry,
+                uploaded: true,
+                ..
+            } => Some(entry.clone()),
+            _ => None,
+        }
+    }
+}
+
 pub struct Publisher {
+    transfers: Mutex<HashMap<String, BlobTransfer>>,
     metadata: MetadataClient,
     oci: OciClient<ReqwestTransport>,
     key: String,
@@ -138,6 +158,7 @@ impl Publisher {
             .await
             .map_err(|_| PrivatePackage)?;
         Ok(Self {
+            transfers: Mutex::default(),
             metadata,
             oci,
             key,
@@ -200,10 +221,23 @@ impl Publisher {
         let item = &items[0];
         verify_private(item, &self.key).map_err(|_| Integrity)?;
         let origin = self.origin()?;
-        let exported =
-            ParallelExporter::export_single_item_stream(item, &self.oci, self.system, Some(origin))
-                .await
-                .map_err(archive_error)?;
+        // 同一路径的后台重试和收尾补漏共用一份发送事实，响应丢失不能把实际发送改记为复用。
+        let transfer = self
+            .transfers
+            .lock()
+            .map_err(|_| Integrity)?
+            .entry(item.path.clone())
+            .or_default()
+            .clone();
+        let exported = ParallelExporter::export_single_item_stream(
+            item,
+            &self.oci,
+            self.system,
+            Some(origin),
+            transfer.clone(),
+        )
+        .await
+        .map_err(archive_error)?;
         let entry = exported.index_entry;
         if verified_content(&entry, &self.key).ok_or(Integrity)?.1 != expected {
             return Err(Integrity);
@@ -214,7 +248,11 @@ impl Publisher {
             .map_err(archive_error)?;
         Ok((
             expected,
-            PreparedPublication::Private(Box::new(entry), manifest),
+            PreparedPublication::Private {
+                entry: Box::new(entry),
+                manifest,
+                uploaded: transfer.sent(),
+            },
         ))
     }
 
@@ -234,19 +272,15 @@ impl Publisher {
             PreparedPublication::Official(evidence) => {
                 self.metadata.official(evidence, expected.clone()).await?
             }
-            PreparedPublication::Private(entry, manifest) => {
-                self.metadata.publish(*entry, manifest).await?
-            }
+            PreparedPublication::Private {
+                entry, manifest, ..
+            } => self.metadata.publish(*entry, manifest).await?,
         };
         self.confirm(&state, &expected)?;
         Ok(state)
     }
 
-    pub(crate) fn confirm(
-        &self,
-        state: &PublicationState,
-        expected: &str,
-    ) -> Result<(), PublishError> {
+    fn confirm(&self, state: &PublicationState, expected: &str) -> Result<(), PublishError> {
         let proof = match (&state.published, &state.official, state.pending) {
             (Some(stored), None, false) => verified_content(&stored.entry, &self.key),
             (None, Some(official), _) => official.verify(),
