@@ -3,7 +3,8 @@ mod oidc;
 mod publication;
 
 use nixcache_core::metadata::{
-    BuildIdentity, IndexPage, IndexRequest, LookupRequest, PrepareRequest, PublishRequest,
+    BuildIdentity, IndexPage, IndexRequest, LookupRequest, OfficialRequest, PrepareRequest,
+    PublishRequest,
 };
 use serde::Deserialize;
 use serde_json::{from_slice, from_str};
@@ -63,8 +64,8 @@ async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
     // 身份仅含仓库名、轮次、分支与输入摘要。发布另为大型引用集合留出 256 KiB。
     let route = req.path();
     let limit = match route.as_str() {
-        "/v1/index" | "/v1/lookup" | "/v1/publish-status" => 4096,
-        "/v1/publish" | "/v1/prepare" => 256 * 1024,
+        "/v1/index" | "/v1/lookup" | "/v1/publish-status" | "/v1/publish-close" => 4096,
+        "/v1/publish" | "/v1/prepare" | "/v1/official" => 256 * 1024,
         _ => return Ok(Response::error("Not found", 404)?),
     };
     let length = req
@@ -85,10 +86,20 @@ async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
         oidc::authorize(&req, &env, &body.identity, "publish").await?;
         return publication::prepare(&env, body).await;
     }
+    if route == "/v1/publish-close" {
+        let identity: BuildIdentity = from_slice(&bytes).map_err(|_| Denied)?;
+        oidc::authorize(&req, &env, &identity, "close").await?;
+        return publication::close(&env, identity).await;
+    }
     if route == "/v1/publish-status" {
         let identity: BuildIdentity = from_slice(&bytes).map_err(|_| Denied)?;
         oidc::authorize(&req, &env, &identity, "publish").await?;
         return publication::status(&env, identity).await;
+    }
+    if route == "/v1/official" {
+        let body: OfficialRequest = from_slice(&bytes).map_err(|_| Denied)?;
+        oidc::authorize(&req, &env, &body.identity, "publish").await?;
+        return publication::official(&env, body).await;
     }
     if route == "/v1/publish" {
         let body: PublishRequest = from_slice(&bytes).map_err(|_| Denied)?;

@@ -1,10 +1,13 @@
 //! 受信工作流用 OIDC 的自定义受众绑定本次用途和已核实的构建输入。
+use std::slice;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
     IndexEntry, NarDigest, StoreHash,
-    signature::{fingerprint, verify_signature},
+    signature::{OFFICIAL_KEY, fingerprint, verify_signature},
+    validate_store_path,
 };
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -131,4 +134,53 @@ pub struct PrepareRequest {
 pub struct ConflictDiagnostic {
     pub accepted: String,
     pub submitted: String,
+}
+
+/// 官方签名覆盖的完整材料。两端都从固定公钥验签，验收可在离线环境复验。
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfficialEvidence {
+    pub store_path: String,
+    pub nar_hash: String,
+    pub nar_size: u64,
+    pub references: Vec<String>,
+    pub signature: String,
+}
+
+impl OfficialEvidence {
+    pub fn verify(&self) -> Option<(StoreHash, String)> {
+        if self
+            .references
+            .iter()
+            .any(|reference| reference.contains('/'))
+        {
+            return None;
+        }
+        let hash = validate_store_path(&self.store_path).ok()?;
+        let proof = fingerprint(
+            &self.store_path,
+            &self.nar_hash,
+            self.nar_size,
+            &self.references,
+        )?;
+        verify_signature(OFFICIAL_KEY, &proof, slice::from_ref(&self.signature))?;
+        Some((hash, proof))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfficialRequest {
+    pub identity: BuildIdentity,
+    pub fingerprint: String,
+    pub evidence: OfficialEvidence,
+}
+
+/// 仅受信的发布请求返回待发布状态和官方证据。读取接口只返回已发布的私有条目。
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationState {
+    pub published: Option<Published>,
+    pub official: Option<OfficialEvidence>,
+    pub pending: bool,
 }

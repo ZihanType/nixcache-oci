@@ -3,15 +3,20 @@ use std::{collections::BTreeMap, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, stream};
-use nixcache_core::{NarInfo, StoreHash, validate_store_path};
+use nixcache_core::{
+    NarInfo, StoreHash, metadata::OfficialEvidence, signature::OFFICIAL_KEY, validate_store_path,
+};
 use reqwest::{Client, StatusCode, redirect::Policy, retry};
 use tokio::time::{Instant, timeout_at};
 use tracing::warn;
 
+#[cfg(feature = "test-ghcr")]
+use crate::env::Env;
+
 use super::filter::{NixArtifactFilterContext, NixPathInfoItem};
 use crate::{
     BuilderError,
-    receipt::{OFFICIAL_KEY, content, fingerprint, official_signature},
+    receipt::{content, fingerprint, official_signature},
     retention::invalid,
     summary::OfficialChecks,
 };
@@ -72,6 +77,61 @@ async fn fetch(client: &Client, base: &str, hash: &StoreHash) -> Option<NarInfo>
         body.extend_from_slice(&chunk);
     }
     NarInfo::parse(std::str::from_utf8(&body).ok()?).ok()
+}
+
+/// 只有第三方签名的路径才查询官方缓存。已验签的不同内容也要交给发布服务记录冲突。
+pub(crate) async fn evidence(item: &NixPathInfoItem, key: &str) -> Option<OfficialEvidence> {
+    let expected = content(item).ok()?;
+    let local = |signature: &str| OfficialEvidence {
+        store_path: item.path.clone(),
+        nar_hash: item.nar_hash.clone(),
+        nar_size: item.nar_size,
+        references: item.normalized_references(),
+        signature: signature.to_owned(),
+    };
+    if let Some(signature) = official_signature(&expected, &item.signatures) {
+        return Some(local(signature));
+    }
+    if !only_third_party(item, Some(key)) || item.is_ignored() {
+        return None;
+    }
+    #[cfg(feature = "test-ghcr")]
+    let base = {
+        let port = Env::get("NIXCACHE_TEST_GHCR_PORT")?.parse::<u16>().ok()?;
+        format!("http://127.0.0.1:{port}")
+    };
+
+    #[cfg(not(feature = "test-ghcr"))]
+    let base = OFFICIAL.url.to_string();
+
+    let client = Client::builder()
+        .redirect(Policy::none())
+        .retry(retry::never())
+        .timeout(OFFICIAL.request_timeout)
+        .build()
+        .ok()?;
+    let info = fetch(&client, &base, &item.store_hash()?).await?;
+    if info.store_path != item.path {
+        return None;
+    }
+    let message = fingerprint(
+        &info.store_path,
+        &info.nar_hash,
+        info.nar_size,
+        &info.references,
+    )
+    .ok()?;
+    let signature = official_signature(&message, &info.signatures)?;
+    if expected == message {
+        return Some(local(signature));
+    }
+    Some(OfficialEvidence {
+        store_path: info.store_path.clone(),
+        nar_hash: info.nar_hash.clone(),
+        nar_size: info.nar_size,
+        references: info.references.clone(),
+        signature: signature.to_owned(),
+    })
 }
 
 fn confirm(info: &NarInfo, item: &mut NixPathInfoItem) -> Result<bool, BuilderError> {

@@ -18,12 +18,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::TryStreamExt;
-use nixcache_core::{NarInfo, validate_store_path};
+use nixcache_core::{NarInfo, signature::OFFICIAL_KEY, validate_store_path};
 use nixcache_ghcr::OciError;
 use scc::HashMap;
 
 use super::error::ProxyIndexError;
-use crate::receipt::{OFFICIAL_KEY, fingerprint, nix32, verify_signature};
+use crate::receipt::{fingerprint, nix32, verify_signature};
 
 // 只允许显式刷新成功后恢复。校验错误优先于普通断连，不能转为回源提示。
 const HEALTHY: u8 = 0;

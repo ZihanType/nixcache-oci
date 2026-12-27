@@ -6,12 +6,13 @@ use std::{fs::OpenOptions, path::Path};
 
 use nixcache_core::{
     IndexEntry, NarDigest, OriginMetadata, SystemArch,
-    metadata::{Published, verified_content},
+    metadata::{OfficialEvidence, PublicationState, verified_content},
     validate_store_path,
 };
 use nixcache_ghcr::{
     OciClient, RegistryCredentials, ReqwestTransport, create_tokio_reqwest_client,
 };
+use serde::Serialize;
 use serde_json::to_writer;
 use thiserror::Error;
 
@@ -20,7 +21,7 @@ use crate::{
     env::Env,
     init::check_private_package,
     metadata::{MetadataClient, MetadataError},
-    nix::{NixCli, ParallelExporter},
+    nix::{NixCli, ParallelExporter, official},
     options::{OciTargetArgs, SigningKeyArgs},
     publication::archives::verify_uploaded,
     receipt::{content, trust, verify_private},
@@ -38,6 +39,13 @@ pub enum PublishError {
     Integrity,
     #[error(transparent)]
     Metadata(#[from] MetadataError),
+}
+
+/// 后台任务可立即并发上传，只把核实完成的元数据留给小批提交。
+pub(crate) enum PreparedPublication {
+    Existing(Box<PublicationState>),
+    Private(Box<IndexEntry>, NarDigest),
+    Official(OfficialEvidence),
 }
 
 pub struct Publisher {
@@ -95,7 +103,10 @@ impl Publisher {
         NarDigest::parse(&archive.manifest_digest).map_err(|_| Integrity)
     }
 
-    pub async fn publish(&self, path: &str) -> Result<Published, PublishError> {
+    pub(crate) async fn prepare_upload(
+        &self,
+        path: &str,
+    ) -> Result<(String, PreparedPublication), PublishError> {
         let hash = validate_store_path(path).map_err(|_| Integrity)?;
         // 必须在签名和发送归档前通过受信工作流、轮次、缓存包和来源检查。
         let mut items = NixCli
@@ -106,18 +117,18 @@ impl Publisher {
             return Err(Integrity);
         }
         let expected = content(&items[0]).map_err(|_| Integrity)?;
-        if let Some(stored) = self.metadata.prepare(hash, &expected, &self.key).await? {
-            if verified_content(&stored.entry, &self.key)
-                .ok_or(Integrity)?
-                .1
-                != expected
+        let state = self.metadata.prepare(hash, &expected, &self.key).await?;
+        if state.pending || state.published.is_some() || state.official.is_some() {
+            self.confirm(&state, &expected)?;
+            if let Some(stored) = &state.published
+                && self.verify_archive(&stored.entry).await? != stored.manifest_digest
             {
-                return Err(MetadataError::Conflict.into());
-            }
-            if self.verify_archive(&stored.entry).await? != stored.manifest_digest {
                 return Err(Integrity);
             }
-            return Ok(stored);
+            return Ok((expected, PreparedPublication::Existing(Box::new(state))));
+        }
+        if let Some(evidence) = official::evidence(&items[0], &self.key).await {
+            return Ok((expected, PreparedPublication::Official(evidence)));
         }
         ParallelExporter::batch_sign_and_inject_signatures(&mut items, &self.signing_key)
             .await
@@ -150,16 +161,56 @@ impl Publisher {
         verify_uploaded(&self.oci, &entry)
             .await
             .map_err(|_| Archive)?;
-        let published = self.metadata.publish(entry, manifest).await?;
-        if verified_content(&published.entry, &self.key)
-            .ok_or(Integrity)?
-            .1
-            != expected
-        {
-            return Err(Integrity);
-        }
-        Ok(published)
+        Ok((
+            expected,
+            PreparedPublication::Private(Box::new(entry), manifest),
+        ))
     }
+
+    pub async fn publish(&self, path: &str) -> Result<PublicationState, PublishError> {
+        let (expected, prepared) = self.prepare_upload(path).await?;
+        let state = match prepared {
+            PreparedPublication::Existing(state) => return Ok(*state),
+            PreparedPublication::Official(evidence) => {
+                self.metadata.official(evidence, expected.clone()).await?
+            }
+            PreparedPublication::Private(entry, manifest) => {
+                self.metadata.publish(*entry, manifest).await?
+            }
+        };
+        self.confirm(&state, &expected)?;
+        Ok(state)
+    }
+
+    pub(crate) fn confirm(
+        &self,
+        state: &PublicationState,
+        expected: &str,
+    ) -> Result<(), PublishError> {
+        let proof = match (&state.published, &state.official, state.pending) {
+            (Some(stored), None, false) => verified_content(&stored.entry, &self.key),
+            (None, Some(official), _) => official.verify(),
+            (None, None, true) => return Ok(()),
+            _ => return Err(Integrity),
+        };
+        if proof.ok_or(Integrity)?.1 != expected {
+            return Err(MetadataError::Conflict.into());
+        }
+        Ok(())
+    }
+}
+
+fn save_private(path: &Path, data: &impl Serialize) -> Result<(), PublishError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let file = options.open(path).map_err(|_| Configuration)?;
+    to_writer(file, data).map_err(|_| Configuration)
+}
+
+pub fn save_evidence(path: &Path, evidence: &OfficialEvidence) -> Result<(), PublishError> {
+    save_private(path, evidence)
 }
 
 /// 即使发生冲突的 Runner 已退出，收尾任务仍能判定本轮失败。诊断文件只允许本人读取。
@@ -169,12 +220,7 @@ pub async fn check_round(input: &Path, diagnostics: Option<&Path>) -> Result<(),
         return Ok(());
     }
     if let Some(path) = diagnostics {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let file = options.open(path).map_err(|_| Configuration)?;
-        to_writer(file, &conflicts).map_err(|_| Configuration)?;
+        save_private(path, &conflicts)?;
     }
     Err(MetadataError::Conflict.into())
 }

@@ -13,7 +13,7 @@ use nixcache::{
     metrics,
     options::{CliError, DEFAULT_BASELINE_TAG, OciTargetArgs},
     promote, publication,
-    publish::{Publisher, check_round},
+    publish::{Publisher, check_round, save_evidence},
     report,
     retention::run_retained_gc,
     server,
@@ -54,7 +54,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
     // 元数据请求的底层跟踪可能包含 URL、Store 路径和头部，公开 CI 只输出显式的汇总或错误类别。
     let metadata = matches!(
         cli.command,
-        Commands::Metadata { .. } | Commands::Publish { .. } | Commands::PublishStatus { .. }
+        Commands::Metadata { .. }
+            | Commands::Publish { .. }
+            | Commands::PublishStatus { .. }
+            | Commands::PublishClose { .. }
     ) || (matches!(cli.command, Commands::Proxy(_)) && MetadataClient::configured());
     if !metadata {
         fmt::init();
@@ -119,6 +122,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let (repo, registry, credentials) = oci.authenticated(&auth).await?;
             initialize_cache(&registry, &repo, credentials).await?;
         }
+        Commands::PublishClose { input_id_file } => {
+            MetadataClient::from_actions(&input_id_file)?
+                .close_round()
+                .await?;
+        }
         Commands::PublishStatus {
             input_id_file,
             diagnostics,
@@ -128,14 +136,24 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Commands::Publish {
             input_id_file,
             path,
+            official_evidence,
             signing,
         } => {
             let publisher = Publisher::from_actions(&input_id_file, &signing).await?;
-            let published = publisher.publish(&path).await?;
-            println!(
-                "{{\"retained_at\":{},\"retain_until\":{}}}",
-                published.retained_at, published.retain_until
-            );
+            let state = publisher.publish(&path).await?;
+            if let Some(published) = state.published {
+                println!(
+                    "{{\"retained_at\":{},\"retain_until\":{}}}",
+                    published.retained_at, published.retain_until
+                );
+            } else if let Some(official) = state.official {
+                if let Some(path) = official_evidence {
+                    save_evidence(&path, &official)?;
+                }
+                println!("{{\"official\":true,\"pending\":{}}}", state.pending);
+            } else {
+                println!("{{\"pending\":true}}");
+            }
         }
         Commands::Capture(args) => {
             let (repo, registry, credentials) = args.oci.authenticated(&args.auth).await?;

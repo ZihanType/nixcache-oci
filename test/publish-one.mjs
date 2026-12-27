@@ -65,7 +65,7 @@ async function conflicts(url, headers, request, secret) {
     entry.narinfo_meta.signatures = [name + ':' + signature];
     const result = await post(url, headers, body);
     if (change === missing) {
-      assert.equal(result.status, 424);
+      assert.equal(result.status, 202);
       continue;
     }
     assert.equal(result.status, 409);
@@ -108,9 +108,9 @@ test('CI 并发发布、丢失响应后重试，独立空 Store 仍能通过只�
         assert.equal(results[0].status, 200);
         assert.deepEqual(results[0], results[1]);
         first = JSON.parse(results[0].text);
-        assert.equal(first.retain_until - first.retained_at, 3 * 86400);
+        assert.equal(first.published.retain_until - first.published.retained_at, 3 * 86400);
         // 跨过账本的整秒时间精度，重交后两个时间都必须不变。
-        await delay(Math.max(0, (first.retained_at + 1) * 1000 - Date.now()));
+        await delay(Math.max(0, (first.published.retained_at + 1) * 1000 - Date.now()));
         res.destroy();
         return;
       }

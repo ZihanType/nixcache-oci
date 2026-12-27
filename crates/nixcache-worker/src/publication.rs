@@ -2,13 +2,13 @@
 use nixcache_core::{
     NarDigest, StoreHash,
     metadata::{
-        BuildIdentity, ConflictDiagnostic, LookupRequest, PrepareRequest, PublishRequest,
-        Published, verified_content,
+        BuildIdentity, ConflictDiagnostic, LookupRequest, OfficialEvidence, OfficialRequest,
+        PrepareRequest, PublicationState, PublishRequest, Published, verified_content,
     },
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{from_str, to_string};
-use worker::{D1Database, D1PreparedStatement, Env, Response};
+use worker::{D1Database, D1PreparedStatement, Env, Response, wasm_bindgen::JsValue};
 
 use super::Failure::{self, Denied, Service};
 
@@ -62,7 +62,13 @@ fn operation(
          SELECT ?1, ?2, ?3, ?4,
                 CASE WHEN fingerprint != ?5 THEN fingerprint END,
                 CASE WHEN fingerprint != ?5 THEN ?5 END
-         FROM production_index WHERE store_hash = ?3 AND (NOT ?6 OR fingerprint != ?5)
+         FROM (
+             SELECT fingerprint FROM ready_publications WHERE store_hash = ?3
+             UNION ALL
+             SELECT fingerprint FROM pending_publications
+             WHERE run_id = ?1 AND run_attempt = ?2 AND store_hash = ?3
+         ) WHERE (NOT ?6 OR fingerprint != ?5)
+            AND EXISTS (SELECT 1 FROM ci_rounds WHERE run_id = ?1 AND run_attempt = ?2 AND closed_at IS NULL)
          ON CONFLICT DO NOTHING",
         )
         .bind(&[
@@ -77,30 +83,110 @@ fn operation(
         ])?)
 }
 
+#[derive(Deserialize, Serialize)]
+struct OfficialEntry {
+    narinfo_meta: OfficialEvidence,
+}
+
+#[derive(Deserialize)]
+struct Decision {
+    official: Option<String>,
+    pending: Option<String>,
+    closed_at: Option<i64>,
+}
+
+async fn submit(
+    db: &D1Database,
+    identity: &BuildIdentity,
+    hash: &StoreHash,
+    fingerprint: &str,
+    key: &str,
+    mut writes: Vec<D1PreparedStatement>,
+) -> Result<Response, Failure> {
+    let preparing = writes.is_empty();
+    writes.push(operation(db, identity, hash, fingerprint, preparing)?);
+    writes.push(lookup(db, hash)?);
+    writes.push(
+        db.prepare(
+            "SELECT closed_at, coalesce(
+                 (SELECT entry FROM official_substitutes WHERE store_hash = ?3),
+                 (SELECT entry FROM pending_publications WHERE run_id = ?1 AND run_attempt = ?2
+                     AND store_hash = ?3 AND manifest_digest IS NULL)) AS official,
+                 (SELECT fingerprint FROM pending_publications
+                     WHERE run_id = ?1 AND run_attempt = ?2 AND store_hash = ?3) AS pending
+             FROM ci_rounds WHERE run_id = ?1 AND run_attempt = ?2",
+        )
+        .bind(&[
+            identity.run_id.as_str().into(),
+            identity.run_attempt.as_str().into(),
+            hash.as_str().into(),
+        ])?,
+    );
+    let mut results = db.batch(writes).await?;
+    if results.iter().any(|result| !result.success()) {
+        return Err(Service);
+    }
+    let decision = results
+        .pop()
+        .ok_or(Service)?
+        .results::<Decision>()?
+        .pop()
+        .ok_or(Service)?;
+    if decision.closed_at.is_some() {
+        return Err(Denied);
+    }
+    let row = results.pop().ok_or(Service)?.results::<Row>()?.pop();
+    let stored = row.map(Row::published).transpose()?;
+    let official = decision
+        .official
+        .as_deref()
+        .map(from_str::<OfficialEntry>)
+        .transpose()
+        .map_err(|_| Service)?
+        .map(|entry| entry.narinfo_meta);
+    let private_content = stored
+        .as_ref()
+        .map(|item| verified_content(&item.entry, key).ok_or(Service))
+        .transpose()?;
+    let official_content = official
+        .as_ref()
+        .map(|item| item.verify().ok_or(Service))
+        .transpose()?;
+    if decision
+        .pending
+        .as_deref()
+        .is_some_and(|old| old != fingerprint)
+        || private_content.is_some_and(|(_, old)| old != fingerprint)
+        || official_content.is_some_and(|(_, old)| old != fingerprint)
+    {
+        return Ok(Response::error("Conflict", 409)?);
+    }
+    let pending = decision.pending.is_some();
+    if !preparing && !pending && stored.is_none() && official.is_none() {
+        return Err(Service);
+    }
+    let state = PublicationState {
+        published: stored,
+        official,
+        pending,
+    };
+    Ok(Response::from_json(&state)?.with_status(if pending { 202 } else { 200 }))
+}
+
 pub(super) async fn prepare(env: &Env, request: PrepareRequest) -> Result<Response, Failure> {
     let key = env.var("NIXCACHE_PUBLIC_KEY")?.to_string();
     if key.is_empty() || key != request.public_key {
         return Err(Denied);
     }
-    let db = env.d1("DB")?;
-    let hash = &request.store_hash;
-    let results = db
-        .batch(vec![
-            operation(&db, &request.identity, hash, &request.fingerprint, true)?,
-            lookup(&db, hash)?,
-        ])
-        .await?;
-    if results.iter().any(|result| !result.success()) {
-        return Err(Service);
-    }
-    let row = results.last().ok_or(Service)?.results::<Row>()?.pop();
-    let stored = row.map(Row::published).transpose()?;
-    if let Some(existing) = &stored
-        && verified_content(&existing.entry, &key).ok_or(Service)?.1 != request.fingerprint
-    {
-        return Ok(Response::error("Conflict", 409)?);
-    }
-    Ok(Response::from_json(&stored)?)
+    submit(
+        &env.d1("DB")?,
+        &request.identity,
+        &request.store_hash,
+        &request.fingerprint,
+        &key,
+        vec![],
+    )
+    .await
 }
 
 pub(super) async fn status(env: &Env, identity: BuildIdentity) -> Result<Response, Failure> {
@@ -129,53 +215,119 @@ pub(super) async fn publish(env: &Env, request: PublishRequest) -> Result<Respon
     let key = env.var("NIXCACHE_PUBLIC_KEY")?.to_string();
     let (hash, fingerprint) = verified_content(&request.entry, &key).ok_or(Denied)?;
     let entry = to_string(&request.entry).map_err(|_| Service)?;
-    let db = env.d1("DB")?;
-    // 依赖查找必须在插入语句内，引用同时匹配完整路径，允许自引用。
-    let insert = db
-        .prepare(
-            "INSERT INTO production_index
-            (store_hash, entry, fingerprint, run_id, run_attempt, manifest_digest)
-         SELECT ?1, json_set(?2, '$.added', strftime('%Y-%m-%dT%H:%M:%SZ', 'now')), ?3, ?4, ?5, ?6
-         WHERE NOT EXISTS (
-             SELECT 1 FROM json_each(?2, '$.narinfo_meta.references') AS ref
-             WHERE '/nix/store/' || ref.value != ?2 ->> '$.narinfo_meta.store_path'
-               AND NOT EXISTS (
-                   SELECT 1 FROM production_index
-                   WHERE store_hash = substr(ref.value, 1, 32)
-                   AND entry ->> '$.narinfo_meta.store_path' = '/nix/store/' || ref.value
-               )
-         ) AND NOT EXISTS (
-             SELECT 1 FROM publication_operations
-             WHERE run_id = ?4 AND run_attempt = ?5 AND store_hash = ?1 AND content_id = ?7
-         ) ON CONFLICT(store_hash) DO NOTHING",
-        )
-        .bind(&[
-            hash.as_str().into(),
-            entry.as_str().into(),
-            fingerprint.as_str().into(),
-            request.identity.run_id.as_str().into(),
-            request.identity.run_attempt.as_str().into(),
-            request.manifest_digest.as_str().into(),
-            BuildIdentity::input_hash(fingerprint.as_bytes())
-                .as_str()
-                .into(),
-        ])?;
-    let results = db
-        .batch(vec![
-            insert,
-            operation(&db, &request.identity, &hash, &fingerprint, false)?,
-            lookup(&db, &hash)?,
-        ])
-        .await?;
-    if results.iter().any(|result| !result.success()) {
-        return Err(Service);
-    }
-    let Some(row) = results.last().ok_or(Service)?.results::<Row>()?.pop() else {
-        return Ok(Response::error("Missing dependency", 424)?);
-    };
-    let stored = row.published()?;
-    if verified_content(&stored.entry, &key).ok_or(Service)?.1 != fingerprint {
+    stage(
+        env,
+        &request.identity,
+        &hash,
+        &fingerprint,
+        entry,
+        Some(request.manifest_digest),
+    )
+    .await
+}
+
+pub(super) async fn official(env: &Env, request: OfficialRequest) -> Result<Response, Failure> {
+    let (hash, fingerprint) = request.evidence.verify().ok_or(Denied)?;
+    if fingerprint != request.fingerprint {
+        // 已验签的官方内容与本地声明不一致。只保存冲突，不能让双方任一内容生效。
+        let result = env
+            .d1("DB")?
+            .prepare(
+                "INSERT INTO publication_operations
+                     (run_id, run_attempt, store_hash, content_id, accepted, submitted)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6 FROM ci_rounds
+                 WHERE run_id = ?1 AND run_attempt = ?2 AND closed_at IS NULL
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(&[
+                request.identity.run_id.as_str().into(),
+                request.identity.run_attempt.as_str().into(),
+                hash.as_str().into(),
+                BuildIdentity::input_hash(request.fingerprint.as_bytes())
+                    .as_str()
+                    .into(),
+                fingerprint.as_str().into(),
+                request.fingerprint.as_str().into(),
+            ])?
+            .run()
+            .await?;
+        if !result.success() {
+            return Err(Service);
+        }
         return Ok(Response::error("Conflict", 409)?);
     }
-    Ok(Response::from_json(&stored)?)
+    let entry = to_string(&OfficialEntry {
+        narinfo_meta: request.evidence,
+    })
+    .map_err(|_| Service)?;
+    stage(env, &request.identity, &hash, &fingerprint, entry, None).await
+}
+
+async fn stage(
+    env: &Env,
+    identity: &BuildIdentity,
+    hash: &StoreHash,
+    fingerprint: &str,
+    entry: String,
+    manifest: Option<NarDigest>,
+) -> Result<Response, Failure> {
+    let key = env.var("NIXCACHE_PUBLIC_KEY")?.to_string();
+    let db = env.d1("DB")?;
+    let values = [
+        identity.run_id.as_str().into(),
+        identity.run_attempt.as_str().into(),
+        hash.as_str().into(),
+        entry.as_str().into(),
+        fingerprint.into(),
+        manifest
+            .as_ref()
+            .map_or(JsValue::NULL, |digest| digest.as_str().into()),
+        BuildIdentity::input_hash(fingerprint.as_bytes())
+            .as_str()
+            .into(),
+    ];
+    let direct = db.prepare(include_str!("direct.sql")).bind(&values)?;
+    let pending = db
+        .prepare(
+            "INSERT INTO pending_publications
+                (run_id, run_attempt, store_hash, entry, fingerprint, manifest_digest)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6
+             WHERE EXISTS (SELECT 1 FROM ci_rounds WHERE run_id = ?1 AND run_attempt = ?2 AND closed_at IS NULL)
+               AND NOT EXISTS (SELECT 1 FROM ready_publications WHERE store_hash = ?3)
+               AND NOT EXISTS (
+                   SELECT 1 FROM publication_operations
+                   WHERE run_id = ?1 AND run_attempt = ?2 AND store_hash = ?3 AND content_id = ?7
+               )
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&values)?;
+    let release = db.prepare(include_str!("release.sql")).bind(&values[..3])?;
+    submit(
+        &db,
+        identity,
+        hash,
+        fingerprint,
+        &key,
+        vec![direct, pending, release],
+    )
+    .await
+}
+
+pub(super) async fn close(env: &Env, identity: BuildIdentity) -> Result<Response, Failure> {
+    let result = env
+        .d1("DB")?
+        .prepare(
+            "UPDATE ci_rounds SET closed_at = unixepoch()
+                  WHERE run_id = ? AND run_attempt = ? AND closed_at IS NULL",
+        )
+        .bind(&[
+            identity.run_id.as_str().into(),
+            identity.run_attempt.as_str().into(),
+        ])?
+        .run()
+        .await?;
+    if !result.success() {
+        return Err(Service);
+    }
+    Ok(Response::from_json(&())?)
 }

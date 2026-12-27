@@ -89,6 +89,11 @@ pub enum Commands {
         #[command(flatten)]
         auth: AuthTokenArgs,
     },
+    /// 全部作业结束或整轮取消后关闭本轮发布授权，保留已发布内容
+    PublishClose {
+        #[arg(long, env = "NIXCACHE_INPUT_ID_FILE", hide_env_values = true)]
+        input_id_file: PathBuf,
+    },
     /// 核对本轮发布冲突，遇到冲突时以非零状态退出
     PublishStatus {
         #[arg(long, env = "NIXCACHE_INPUT_ID_FILE", hide_env_values = true)]
@@ -103,6 +108,9 @@ pub enum Commands {
         input_id_file: PathBuf,
         #[arg(long)]
         path: String,
+        /// 使用官方替代路径时，将已验证的证据保存到新建的私有文件
+        #[arg(long)]
+        official_evidence: Option<PathBuf>,
         #[command(flatten)]
         signing: SigningKeyArgs,
     },

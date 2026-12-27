@@ -7,7 +7,9 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{
-    BuildReceipt, IndexEntry, PathOutcome, StoreHash, SystemArch, signature, validate_store_path,
+    BuildReceipt, IndexEntry, PathOutcome, StoreHash, SystemArch,
+    signature::{self, OFFICIAL_KEY},
+    validate_store_path,
 };
 use nixcache_ghcr::{OciClient, OciTransport};
 use serde::{Deserialize, Serialize};
@@ -99,11 +101,6 @@ pub(crate) fn fingerprint(
 pub(crate) fn content(item: &NixPathInfoItem) -> Result<String, BuilderError> {
     fingerprint(&item.path, &item.nar_hash, item.nar_size, &item.references)
 }
-
-// Nix 手册 trusted-public-keys 的默认公钥。信任根不能由外部缓存或回执提供。
-// https://nix.dev/manual/nix/stable/command-ref/conf-file.html#conf-trusted-public-keys
-pub(crate) const OFFICIAL_KEY: &str =
-    "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
 
 pub(crate) fn verify_signature<'a>(
     key: &str,

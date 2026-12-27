@@ -45,9 +45,15 @@ env NIXCACHE_BIN="$target/debug/nixcache" npm test
 
 在已初始化的私有包上，受信工作流设置 `NIXCACHE_METADATA_URL`、`NIXCACHE_INPUT_ID_FILE`、`NIXCACHE_REPO` 和 `NIXCACHE_PUBLIC_KEY`，并把作业包令牌传入 `GITHUB_TOKEN`。发布作业需要 `packages: write`，读取作业只需 `packages: read`。两者分别通过 OIDC 获取所需的元数据身份。
 
-`nixcache publish --path "$authorized_output"` 只供受信作业显式提交已核实归属的输出。禁止把未核实的钩子输入传给该命令。客户端确认包私有且拒绝匿名访问，再用 `publish` 身份预检内容与信任根。新条目由原生客户端签名、直传 GHCR，再流式下载核对压缩归档和未压缩 NAR。Worker 验签并核对运行依赖，在一次 D1 事务内登记生产索引、引用、归档、上传时间和发布操作。CLI 仅报告 Unix 秒表示的保留起点和三天截止时间。重试或复用同一内容都不会刷新时间。
+`nixcache publish --path "$authorized_output"` 只供受信作业显式提交已核实归属的输出。禁止把未核实的钩子输入传给该命令。客户端确认包私有且拒绝匿名访问，再用 `publish` 身份预检内容与信任根。新条目由原生客户端签名、直传 GHCR，再流式下载核对压缩归档和未压缩 NAR。Worker 验签并核对运行依赖，在一次 D1 事务内登记生产索引、引用、归档、上传时间和发布操作。已发布条目返回 Unix 秒表示的保留起点和三天截止时间。重试或复用同一内容都不会刷新时间。
+
+运行依赖未就绪时，命令返回 `{"pending":true}`。归档和签名已核实，读取方仍查不到这个路径。相同 Run ID、Run Attempt 和输入的其他作业补齐依赖后，等待方和满足条件的引用环会一起生效，三天保留期从生效时开始计算。私有路径在收尾时应已能通过读取接口核实。
+
+带有效官方签名且与本地内容一致的产物免传。仅有第三方签名时，工具匿名查询官方缓存，查询或验签失败继续私有上传。已验签内容冲突会使本轮失败。官方证明由 Worker 用固定公钥复核，运行依赖齐备后可供其他产物引用。它不进入私有生产索引。命令用 `official` 和 `pending` 报告来源与等待状态。可用 `--official-evidence "$private_file"` 将完整路径、未压缩 NAR 散列和大小、引用及签名写入新建私有文件供离线验签。
 
 读取作业以相同元数据配置运行 `nixcache proxy`，无需签名私钥。启动时取得并核对全量索引，未命中时只补查目标路径。使用回环地址的 `/private` 入口只读取私有包。归档始终从 GHCR 直接下载。
+
+全部平台收尾完成或整轮取消时调用 `nixcache publish-close`，重复关闭安全。它使本轮尚未生效的授权立即过期，保留已发布内容。强制停止导致无法关闭时，重跑会封存早先尝试，其他运行也无法接手。等待记录最长保留三天，到期后由后续轮次清理。
 
 收尾作业运行 `nixcache publish-status` 核对整轮冲突，冲突时命令以非零状态退出。可加 `--diagnostics "$private_file"` 保存最多 16 组双方指纹。只允许新建私有文件，禁止写入公开日志。需要保存时按诊断附件流程加密。
 
@@ -59,4 +65,7 @@ env NIXCACHE_BIN="$target/debug/nixcache" npm test
 cargo build --locked -p nixcache --features test-ghcr
 and set target (cargo metadata --locked --no-deps --format-version 1 | jq -r .target_directory)
 and env NIXCACHE_BIN="$target/debug/nixcache" node test/publish-one.mjs
+and env NIXCACHE_BIN="$target/debug/nixcache" node test/publish-closure.mjs
 ```
+
+闭包验证使用独立 Store 测试跨机接手和取消后的读取。Nix 的整组 `copy` 会拒绝引用环，因此环形样例单独登记在临时 Store，逐路径从只读代理验签、下载和恢复。官方样例使用实际签名的路径元数据，查询地址在测试构建中固定为回环服务。

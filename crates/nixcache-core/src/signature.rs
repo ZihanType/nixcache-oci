@@ -4,6 +4,10 @@ use ring::signature::{ED25519, UnparsedPublicKey};
 
 use crate::{NIX_BASE32_ALPHABET, validate_store_path};
 
+// Nix 手册 trusted-public-keys 的默认公钥。信任根不能由外部缓存或回执提供。
+// https://nix.dev/manual/nix/stable/command-ref/conf-file.html#conf-trusted-public-keys
+pub const OFFICIAL_KEY: &str = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
+
 // Nix 的指纹始终使用小端位序的 nix32。SHA-256 为 256 位，最高一组只占一位。
 pub fn nix32(hash: &str) -> Option<String> {
     let bytes = if let Some(sri) = hash.strip_prefix("sha256-") {

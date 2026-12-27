@@ -44,6 +44,7 @@ def digest(data):
 
 class Packages(BaseHTTPRequestHandler):
     failure = None
+    official = {}
 
     def log_message(self, *args):
         pass
@@ -67,6 +68,9 @@ class Packages(BaseHTTPRequestHandler):
         op = self.command
         if op not in ("HEAD", "GET"):
             writes.append((op, path))
+        if path in self.official and op == "GET":
+            assert not self.headers.get("Authorization")
+            return self.reply(200, self.official[path])
         if path == "/token":
             if not self.headers.get("Authorization"):
                 if anonymous == "denied" and self.failure != "anonymous":
@@ -185,12 +189,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         if env.get("GITHUB_ACTIONS") == "true":
             output = proc.stderr + proc.stdout
             assert "sha256:" not in output and "private-input" not in output, "公开输出包含私有信息"
-            if mode == "--publish-one":
+            if mode in ("--publish-one", "--publish-closure"):
                 assert "/nix/store/" not in output and "private-job-request-token" not in output
         return proc.stdout if stdout else proc.stderr
 
 
     assert "test-ghcr" in subprocess.check_output([binary,"--version"],env=env,text=True)
+    if mode == "--publish-closure":
+        from publish_closure import check_publish_closure
+        check("init")
+        check_publish_closure(binary, env, check, Packages, writes)
+        server.shutdown()
+        sys.exit(0)
     if mode == "--publish-one":
         from publish_one import check_publish_one
         check("init")

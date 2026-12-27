@@ -4,8 +4,9 @@ use std::{env, fs, path::Path, time::Duration};
 use nixcache_core::{
     IndexEntry, NarDigest, StoreHash,
     metadata::{
-        BuildIdentity, ConflictDiagnostic, IndexPage, IndexRequest, LookupRequest, PrepareRequest,
-        ProductionIndex, PublishRequest, Published,
+        BuildIdentity, ConflictDiagnostic, IndexPage, IndexRequest, LookupRequest,
+        OfficialEvidence, OfficialRequest, PrepareRequest, ProductionIndex, PublicationState,
+        PublishRequest, Published,
     },
 };
 use nixcache_ghcr::canonical_repository;
@@ -26,8 +27,6 @@ pub enum MetadataError {
     Unauthorized,
     #[error("产物内容冲突，本轮发布失败")]
     Conflict,
-    #[error("产物的运行依赖尚未就绪")]
-    MissingDependency,
     #[error("元数据服务不可用")]
     Unavailable,
 }
@@ -63,7 +62,6 @@ async fn decode<T: DeserializeOwned>(response: Response) -> Result<T, MetadataEr
         }
         401 | 403 => Err(Unauthorized),
         409 => Err(Conflict),
-        424 => Err(MissingDependency),
         _ => Err(Unavailable),
     }
 }
@@ -153,6 +151,13 @@ impl MetadataClient {
             .send()
             .await
             .map_err(|_| Unavailable)?;
+        // 202 只代表发布服务已接收等待中的产物，不允许读取端据此误判缺包。
+        if response.status().as_u16() == 202
+            && matches!(route, "/v1/publish" | "/v1/prepare" | "/v1/official")
+        {
+            return from_slice(&response.bytes().await.map_err(|_| Unavailable)?)
+                .map_err(|_| Unavailable);
+        }
         decode(response).await
     }
 
@@ -205,7 +210,7 @@ impl MetadataClient {
         store_hash: StoreHash,
         fingerprint: &str,
         public_key: &str,
-    ) -> Result<Option<Published>, MetadataError> {
+    ) -> Result<PublicationState, MetadataError> {
         self.call(
             "/v1/prepare",
             "publish",
@@ -219,16 +224,39 @@ impl MetadataClient {
         .await
     }
 
+    /// 全部作业收尾或整轮取消时封存授权。关闭后仍可查询生产索引和冲突诊断。
+    pub async fn close_round(&self) -> Result<(), MetadataError> {
+        self.call("/v1/publish-close", "close", &self.identity)
+            .await
+    }
+
     pub async fn conflicts(&self) -> Result<Vec<ConflictDiagnostic>, MetadataError> {
         self.call("/v1/publish-status", "publish", &self.identity)
             .await
+    }
+
+    pub(crate) async fn official(
+        &self,
+        evidence: OfficialEvidence,
+        fingerprint: String,
+    ) -> Result<PublicationState, MetadataError> {
+        self.call(
+            "/v1/official",
+            "publish",
+            &OfficialRequest {
+                identity: self.identity.clone(),
+                fingerprint,
+                evidence,
+            },
+        )
+        .await
     }
 
     pub(crate) async fn publish(
         &self,
         entry: IndexEntry,
         manifest_digest: NarDigest,
-    ) -> Result<Published, MetadataError> {
+    ) -> Result<PublicationState, MetadataError> {
         let request = PublishRequest {
             identity: self.identity.clone(),
             entry,

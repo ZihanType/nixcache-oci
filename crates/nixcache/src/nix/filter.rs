@@ -3,10 +3,10 @@ use std::{
     path::Path,
 };
 
-use nixcache_core::{StoreHash, validate_store_path};
+use nixcache_core::{StoreHash, signature::OFFICIAL_KEY, validate_store_path};
 use serde::{Deserialize, Serialize};
 
-use crate::receipt::{OFFICIAL_KEY, content, official_signature};
+use crate::receipt::{content, official_signature};
 
 /// 强类型单个 Nix Store Path 的元数据解析结构 (零动态 DOM 分配)
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
