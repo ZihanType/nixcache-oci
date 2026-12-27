@@ -208,12 +208,19 @@ def check_publish_closure(binary, env, check, packages, writes):
         subprocess.run(["nix-store", "--generate-binary-cache-key", "third-1", third_party, root / "third.pub"],
                        check=True, env=env)
 
-        def register_official(name, length):
+        def register_official(name, length, path=official):
             env["NIX_REMOTE"] = f"local?root={root}/{name}"
-            record = "\n".join([official, base64.b64decode(digest[7:]).hex(), str(length), "", "0", ""])
+            record = "\n".join([path, base64.b64decode(digest[7:]).hex(), str(length), "", "0", ""])
             subprocess.run(["nix-store", "--load-db"], input=record, text=True, env=env, check=True)
-            nix("store", "sign", "--key-file", third_party, official)
+            nix("store", "sign", "--key-file", third_party, path)
 
+        next_round(127, 1)
+        alias = official + "-different-name"
+        register_official("name-conflict", size, alias)
+        writes.clear()
+        error = check("publish", "--path", alias, "--signing-key-file", secret, success=False)
+        assert "冲突" in error and not writes
+        check("publish-status", success=False)
         next_round(125, 1)
         register_official("first-conflict", size + 1)
         writes.clear()

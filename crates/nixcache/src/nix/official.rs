@@ -6,9 +6,10 @@ use nixcache_core::{NarInfo, StoreHash, metadata::OfficialEvidence, signature::O
 use reqwest::{Client, StatusCode, redirect::Policy, retry};
 
 use super::filter::NixPathInfoItem;
+use crate::receipt::{content, fingerprint, official_signature};
+
 #[cfg(feature = "test-ghcr")]
 use crate::env::Env;
-use crate::receipt::{content, fingerprint, official_signature};
 
 // narinfo 是短文本，限制为 1 MiB，兼顾大型引用列表和异常响应的内存上限。
 const MAX_NARINFO_BYTES: usize = 1024 * 1024;
@@ -95,8 +96,10 @@ async fn query(item: &NixPathInfoItem, key: &str, base: &str) -> Option<Official
         .timeout(Duration::from_secs(5))
         .build()
         .ok()?;
-    let info = fetch(&client, base, &item.store_hash()?).await?;
-    if info.store_path != item.path {
+    let hash = item.store_hash()?;
+    let info = fetch(&client, base, &hash).await?;
+    // 其他哈希不构成证据。同哈希异名须先验签，交给 Worker 记录完整指纹冲突。
+    if info.store_hash()? != hash {
         return None;
     }
     let message = fingerprint(
