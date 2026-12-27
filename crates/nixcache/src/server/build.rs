@@ -10,10 +10,12 @@ use std::{
         net::UnixDatagram as Sender,
     },
     path::{Path, PathBuf},
+    pin::pin,
     process::Output,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use futures_util::{Stream, StreamExt, stream::iter};
 use serde::Serialize;
 use serde_json::to_vec;
 use tempfile::{NamedTempFile, tempdir};
@@ -23,7 +25,7 @@ use tokio::{
     process::Command,
     spawn,
     sync::{
-        mpsc::{Receiver, Sender as Queue, channel, error::TryRecvError},
+        mpsc::{Receiver, Sender as Queue, channel},
         oneshot,
     },
     task::JoinHandle,
@@ -336,19 +338,14 @@ async fn receive(
     }
 }
 
-// 空闲时登记本机与已验签索引一致的私有产物，以及没有外部依赖的官方证明。
-// 队列繁忙时不挤占新归档的传输机会，遗漏的证明仍由后续运行引用和收尾核实。
-async fn preload(
-    batch: &[String],
-    index: &LiveIndex,
-    seen: &mut HashSet<String>,
-    verified: &Queue<AuthorizedOutput>,
-) -> Result<(), ProxyError> {
+// 每批本机查询仅产生候选。实际送入队列时仍须与构建通知去重。
+async fn preload(batch: &[String], index: &LiveIndex) -> Vec<AuthorizedOutput> {
     let Ok(items) = NixCli.local_path_infos(batch).await else {
-        return Ok(());
+        return Vec::new();
     };
+    let mut candidates = Vec::new();
     for item in items {
-        if !batch.contains(&item.path) || seen.contains(&item.path) {
+        if !batch.contains(&item.path) {
             continue;
         }
         let Ok(expected) = content(&item) else {
@@ -361,20 +358,44 @@ async fn preload(
         if !covered && (!official || item.references.iter().any(|path| path != &item.path)) {
             continue;
         }
-        let Ok(slot) = verified.try_reserve() else {
-            break;
-        };
-        seen.insert(item.path.clone());
-        slot.send(AuthorizedOutput {
+        let Ok(observed_at_ms) = now() else { continue };
+        candidates.push(AuthorizedOutput {
             built: false,
             in_graph: true,
-            observed_at_ms: now()?,
+            observed_at_ms,
             covered,
             official,
             item,
         });
     }
-    Ok(())
+    candidates
+}
+
+// 通知和排空优先。空闲预登记先等候发送名额，再取下一条候选。
+// 即使等候期间收到通知，尚未发送的候选也仍留在原批次中。
+async fn next_notice(
+    notices: &mut Receiver<Notification>,
+    verified: &Queue<AuthorizedOutput>,
+    seen: &mut HashSet<String>,
+    idle: &mut (impl Stream<Item = AuthorizedOutput> + Unpin),
+) -> Result<Option<Notification>, ProxyError> {
+    loop {
+        let ready = async {
+            let slot = verified.reserve().await.map_err(|_| BuildSession)?;
+            Ok::<_, ProxyError>(idle.next().await.map(|event| (slot, event)))
+        };
+        let next = tokio::select! {
+            biased;
+            notice = notices.recv() => return Ok(notice),
+            next = ready => next?,
+        };
+        let Some((slot, event)) = next else {
+            return Ok(notices.recv().await);
+        };
+        if seen.insert(event.item.path.clone()) {
+            slot.send(event);
+        }
+    }
 }
 
 async fn authorize(
@@ -385,28 +406,16 @@ async fn authorize(
 ) -> Result<(), ProxyError> {
     let mut seen = HashSet::new();
     let existing = graph.present();
-    let mut idle = existing.chunks(STORE_PATH_BATCH_SIZE);
-    loop {
-        // 每批本机查询之间优先处理通知。
-        let notice = match notices.try_recv() {
-            Ok(notice) => Some(notice),
-            Err(TryRecvError::Disconnected) => break,
-            Err(TryRecvError::Empty) => {
-                if let Some(batch) = idle.next() {
-                    preload(batch, index, &mut seen, &verified).await?;
-                    continue;
-                }
-                notices.recv().await
-            }
-        };
-        let Some(Notification {
-            drv,
-            output,
-            observed_at_ms,
-        }) = notice
-        else {
-            break;
-        };
+    let idle = iter(existing.chunks(STORE_PATH_BATCH_SIZE))
+        .then(|batch| preload(batch, index))
+        .flat_map(iter);
+    let mut idle = pin!(idle);
+    while let Some(Notification {
+        drv,
+        output,
+        observed_at_ms,
+    }) = next_notice(&mut notices, &verified, &mut seen, &mut idle).await?
+    {
         let Some(sources) = graph.sources_for(&drv, &output) else {
             continue;
         };
@@ -477,4 +486,85 @@ async fn authorize(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashSet, task::Poll};
+
+    use futures_util::{poll, stream::iter};
+    use tokio::{pin, sync::mpsc::channel};
+
+    use super::{AuthorizedOutput, NixPathInfoItem, Notification, next_notice};
+
+    fn existing(path: &str) -> AuthorizedOutput {
+        AuthorizedOutput {
+            built: false,
+            observed_at_ms: 0,
+            covered: true,
+            official: false,
+            in_graph: true,
+            item: NixPathInfoItem {
+                path: path.to_owned(),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_idle_reuse_after_a_full_queue_without_delaying_notifications() {
+        let (notify, mut notices) = channel(1);
+        let (verified, mut uploads) = channel(1);
+        verified.send(existing("busy")).await.unwrap();
+        let mut seen = HashSet::new();
+        let mut idle = iter([existing("first"), existing("first"), existing("second")]);
+        {
+            let waiting = next_notice(&mut notices, &verified, &mut seen, &mut idle);
+            pin!(waiting);
+            assert!(matches!(poll!(&mut waiting), Poll::Pending));
+            notify
+                .send(Notification {
+                    output: "new".into(),
+                    drv: "drv".into(),
+                    observed_at_ms: 1,
+                })
+                .await
+                .unwrap();
+            assert_eq!(waiting.await.unwrap().unwrap().output, "new");
+        }
+        assert_eq!(uploads.recv().await.unwrap().item.path, "busy");
+        let waiting = next_notice(&mut notices, &verified, &mut seen, &mut idle);
+        pin!(waiting);
+        for path in ["first", "second"] {
+            assert!(matches!(poll!(&mut waiting), Poll::Pending));
+            assert_eq!(
+                uploads
+                    .try_recv()
+                    .expect("队列恢复后应继续预登记")
+                    .item
+                    .path,
+                path
+            );
+        }
+        drop(notify);
+        assert!(waiting.await.unwrap().is_none());
+        assert!(uploads.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn drain_stops_queuing_unused_proofs() {
+        let (notify, mut notices) = channel(1);
+        let (verified, mut uploads) = channel(1);
+        drop(notify);
+        let mut seen = HashSet::new();
+        let mut idle = iter([existing("deferred")]);
+        assert!(
+            next_notice(&mut notices, &verified, &mut seen, &mut idle)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(uploads.try_recv().is_err());
+        assert!(seen.is_empty());
+    }
 }

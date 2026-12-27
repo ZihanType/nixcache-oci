@@ -1,4 +1,5 @@
 """真实 Nix 的构建通知与原生代理会话，仅使用无外部输入的 flake。"""
+import fcntl
 from hashlib import sha256
 from http.client import HTTPConnection
 import json
@@ -93,11 +94,23 @@ def check_build_notifications(binary, env):
         manifest.write_text(json.dumps(registration))
         # 只阻塞代理访问本机 Store 的查询，真实构建继续使用系统 Nix。
         gate = root / "release"
-        os.mkfifo(gate)
+        # 空闲预登记和新通知可以各自发起本机查询。两者都必须等待放行，
+        # 只在代理确实开始核实刚构建的输出时通知测试。
+        barrier = gate.open("w")
+        fcntl.flock(barrier, fcntl.LOCK_EX)
         wrapper = root / "nix"
         wrapper.write_text("""#!/bin/sh
-if [ "$1" = path-info ] && mkdir "$GATE.waiting" 2>/dev/null; then
-  read -r _ < "$GATE"
+if [ "$1" = path-info ] && [ ! -f "$GATE.released" ]; then
+  python3 - "$GATE" "$@" <<'BLOCK' || exit 1
+import fcntl
+from pathlib import Path
+import sys
+with open(sys.argv[1]) as lock:
+    outputs = ("-private-tool", "-private-shared", "-private-first", "-private-second")
+    if any(path.endswith(outputs) for path in sys.argv[2:]):
+        Path(sys.argv[1] + ".waiting").touch()
+    fcntl.flock(lock, fcntl.LOCK_SH)
+BLOCK
 fi
 exec "$REAL_NIX" "$@"
 """)
@@ -139,8 +152,9 @@ exec "$REAL_NIX" "$@"
                         env={"DRV_PATH": drv["drvPath"], "OUT_PATHS": output["outputs"]["out"]})
                     assert notified.stdout == notified.stderr == b""
             finally:
+                Path(f"{gate}.released").touch()
+                barrier.close()
                 if Path(f"{gate}.waiting").exists():
-                    gate.write_text("resume\n")
                     # 在登记后篡改清单不能扩大签名范围。失败报告只证明实际执行的派生。
                     manifest.write_text(json.dumps(registration | {"targets": [*plan, unrelated]}))
                     report = root / "failed.json"

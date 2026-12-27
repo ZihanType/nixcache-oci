@@ -440,6 +440,10 @@ def check_order(binary, env, check, registry_reads):
                 if label == "hit":
                     # 在两次 Nix 调用之间只查询元数据，不执行复制。
                     assert query(Path(plan[0]["outputs"]["out"]).name[:32]+".narinfo") == 200
+                    # 先确认已有预登记进入处理队列。否则瞬时命中会先触发排空，
+                    # 取消尚未返回的 Store 查询，本轮就没有可供收尾沿用的结果。
+                    wait_for(lambda: b"\n" in (session/"authorized.jsonl").read_bytes(),
+                             "暖轮未收到已登记路径的复用候选")
                 start = now()
                 actual = subprocess.check_output(command,env=env,text=True)
                 end = now()
