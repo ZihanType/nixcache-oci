@@ -10,8 +10,8 @@ use std::{
 
 use futures_util::{StreamExt, stream};
 use nixcache_core::{
-    BuildReceipt, IndexEntry, PathOutcome, StoreHash, SystemArch, metadata::PublicationState,
-    timestamp::seconds_z, validate_store_path,
+    BuildReceipt, IndexEntry, PathOutcome, StoreHash, SystemArch, timestamp::seconds_z,
+    validate_store_path,
 };
 use serde_json::to_vec;
 use tempfile::tempdir;
@@ -25,6 +25,7 @@ use crate::{
     artifact::private_file,
     env::Env,
     nix::{CaptureMode, ClosureEngine, NixCli, ParallelExportConfig, filter::NixPathInfoItem},
+    publish::Publication,
     receipt::{Capture, Submission, attempt, content, verify_private},
 };
 
@@ -119,7 +120,7 @@ type Uploaded = HashMap<String, Box<IndexEntry>>;
 async fn reconcile(
     item: &NixPathInfoItem,
     publisher: &Publisher,
-) -> Result<(PublicationState, Option<Box<IndexEntry>>), ProxyError> {
+) -> Result<(Publication, Option<Box<IndexEntry>>), ProxyError> {
     let (expected, prepared) = publisher
         .prepare_item(item.clone())
         .await
@@ -159,7 +160,7 @@ async fn publish(
             if let Some(entry) = entry {
                 uploaded.insert(item.path.clone(), entry);
             }
-            if state.pending {
+            if matches!(state, Publication::Pending(_)) {
                 pending.push(item);
             } else {
                 states.insert(item.path.clone(), state);
@@ -173,27 +174,30 @@ async fn publish(
     for item in &mut capture.paths {
         let hash = item.store_hash().ok_or(BuildSession)?;
         let state = states.remove(&item.path).ok_or(BuildSession)?;
-        let outcome = if let Some(official) = state.official {
-            item.signatures = vec![official.signature];
-            PathOutcome::Official
-        } else {
-            let stored = state.published.ok_or(BuildSession)?;
-            let expected = content(item).map_err(|_| BuildSession)?;
-            let covered = index.covered(&hash, &expected);
-            baseline.insert(
-                hash.clone(),
-                (
-                    stored.entry.nar_digest.clone(),
-                    stored.entry.narinfo_meta.file_size,
-                    verify_private(item, &index.key).is_ok(),
-                    covered,
-                    index.delivered(&hash, &stored.entry),
-                ),
-            );
-            capture.private.insert(hash.clone(), stored);
-            match uploaded.remove(&item.path) {
-                Some(entry) => PathOutcome::Uploaded(entry),
-                None => PathOutcome::Reused,
+        let outcome = match state {
+            Publication::Pending(_) => return Err(BuildSession),
+            Publication::Official(official) => {
+                item.signatures = vec![official.signature];
+                PathOutcome::Official
+            }
+            Publication::Published(stored) => {
+                let expected = content(item).map_err(|_| BuildSession)?;
+                let covered = index.covered(&hash, &expected);
+                baseline.insert(
+                    hash.clone(),
+                    (
+                        stored.entry.nar_digest.clone(),
+                        stored.entry.narinfo_meta.file_size,
+                        verify_private(item, &index.key).is_ok(),
+                        covered,
+                        index.delivered(&hash, &stored.entry),
+                    ),
+                );
+                capture.private.insert(hash.clone(), *stored);
+                match uploaded.remove(&item.path) {
+                    Some(entry) => PathOutcome::Uploaded(entry),
+                    None => PathOutcome::Reused,
+                }
             }
         };
         if outcomes.insert(hash, outcome).is_some() {

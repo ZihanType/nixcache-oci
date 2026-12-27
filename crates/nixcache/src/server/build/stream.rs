@@ -20,7 +20,7 @@ use super::{AuthorizedOutput, BuildSession, ProxyError, now};
 use crate::{
     metadata::MetadataError,
     nix::{ParallelExportConfig, STORE_PATH_BATCH_SIZE},
-    publish::{PublishError, Publisher},
+    publish::{Publication, PublishError, Publisher},
 };
 
 #[derive(Default, Serialize, Deserialize)]
@@ -175,9 +175,9 @@ async fn publish(event: AuthorizedOutput, publisher: &Publisher) -> Result<Recor
         Err(error) => Err(error),
     };
     let outcome = match result {
-        Ok(state) if state.pending => Outcome::Pending,
-        Ok(state) if state.official.is_some() => Outcome::Official,
-        Ok(_) => Outcome::Published,
+        Ok(Publication::Pending(_)) => Outcome::Pending,
+        Ok(Publication::Official(_)) => Outcome::Official,
+        Ok(Publication::Published(_)) => Outcome::Published,
         Err(PublishError::Archive | PublishError::Metadata(MetadataError::Unavailable)) => {
             Outcome::Deferred
         }

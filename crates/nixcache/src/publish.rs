@@ -3,7 +3,7 @@ use std::{collections::HashMap, path::Path, sync::Mutex};
 
 use nixcache_core::{
     IndexEntry, NarDigest, OriginMetadata, SystemArch,
-    metadata::{BuildIdentity, OfficialEvidence, PublicationState, verified_content},
+    metadata::{BuildIdentity, OfficialEvidence, PublicationState, Published, verified_content},
     validate_store_path,
 };
 use nixcache_ghcr::{BlobTransfer, OciClient, OciError, ReqwestTransport};
@@ -59,9 +59,16 @@ fn archive_error(error: BuilderError) -> PublishError {
     }
 }
 
+/// 从服务响应核实的唯一状态。待发布可能已取得官方证据，但外部依赖还未就绪。
+pub enum Publication {
+    Published(Box<Published>),
+    Official(OfficialEvidence),
+    Pending(Option<OfficialEvidence>),
+}
+
 /// 后台任务可立即并发上传，只把核实完成的元数据留给小批提交。
 pub(crate) enum PreparedPublication {
-    Existing(Box<PublicationState>),
+    Existing(Publication),
     Private {
         entry: Box<IndexEntry>,
         manifest: NarDigest,
@@ -201,14 +208,13 @@ impl Publisher {
         let mut items = [item];
         let expected = content(&items[0]).map_err(|_| Integrity)?;
         let state = self.metadata.prepare(hash, &expected, &self.key).await?;
-        if state.pending || state.published.is_some() || state.official.is_some() {
-            self.confirm(&state, &expected)?;
-            if let Some(stored) = &state.published
+        if let Some(state) = self.confirm(state, &expected)? {
+            if let Publication::Published(stored) = &state
                 && self.verify_archive(&stored.entry).await? != stored.manifest_digest
             {
                 return Err(Integrity);
             }
-            return Ok((expected, PreparedPublication::Existing(Box::new(state))));
+            return Ok((expected, PreparedPublication::Existing(state)));
         }
         if let Some(evidence) = official::evidence(&items[0], &self.key).await {
             return Ok((expected, PreparedPublication::Official(evidence)));
@@ -255,7 +261,7 @@ impl Publisher {
     }
 
     #[cfg(feature = "test-ghcr")]
-    pub async fn publish(&self, path: &str) -> Result<PublicationState, PublishError> {
+    pub async fn publish(&self, path: &str) -> Result<Publication, PublishError> {
         let (expected, prepared) = self.prepare_upload(path).await?;
         self.submit(expected, prepared).await
     }
@@ -264,9 +270,9 @@ impl Publisher {
         &self,
         expected: String,
         prepared: PreparedPublication,
-    ) -> Result<PublicationState, PublishError> {
+    ) -> Result<Publication, PublishError> {
         let state = match prepared {
-            PreparedPublication::Existing(state) => return Ok(*state),
+            PreparedPublication::Existing(state) => return Ok(state),
             PreparedPublication::Official(evidence) => {
                 self.metadata.official(evidence, expected.clone()).await?
             }
@@ -274,21 +280,36 @@ impl Publisher {
                 entry, manifest, ..
             } => self.metadata.publish(*entry, manifest).await?,
         };
-        self.confirm(&state, &expected)?;
-        Ok(state)
+        self.confirm(state, &expected)?.ok_or(Integrity)
     }
 
-    fn confirm(&self, state: &PublicationState, expected: &str) -> Result<(), PublishError> {
-        let proof = match (&state.published, &state.official, state.pending) {
-            (Some(stored), None, false) => verified_content(&stored.entry, &self.key),
-            (None, Some(official), _) => official.verify(),
-            (None, None, true) => return Ok(()),
+    // 未命中仅供预检决定是否上传，提交完成后不能接受空状态。
+    fn confirm(
+        &self,
+        state: PublicationState,
+        expected: &str,
+    ) -> Result<Option<Publication>, PublishError> {
+        let (proof, outcome) = match (state.published, state.official, state.pending) {
+            (None, None, false) => return Ok(None),
+            (None, None, true) => return Ok(Some(Publication::Pending(None))),
+            (Some(stored), None, false) => (
+                verified_content(&stored.entry, &self.key),
+                Publication::Published(Box::new(stored)),
+            ),
+            (None, Some(official), pending) => (
+                official.verify(),
+                if pending {
+                    Publication::Pending(Some(official))
+                } else {
+                    Publication::Official(official)
+                },
+            ),
             _ => return Err(Integrity),
         };
         if proof.ok_or(Integrity)?.1 != expected {
             return Err(MetadataError::Conflict.into());
         }
-        Ok(())
+        Ok(Some(outcome))
     }
 }
 

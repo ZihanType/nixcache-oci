@@ -6,12 +6,93 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use strum::{EnumString, IntoStaticStr};
 
 use crate::{
     IndexEntry, NarDigest, StoreHash,
     signature::{OFFICIAL_KEY, fingerprint, verify_signature},
     validate_store_path,
 };
+
+/// 原生客户端与 Worker 共用的 HTTP 协议。恢复会话只接受独立凭据。
+#[derive(Clone, Copy, EnumString, IntoStaticStr, PartialEq)]
+pub enum Route {
+    #[strum(serialize = "/v1/backup")]
+    Backup,
+    #[strum(serialize = "/v1/inventory")]
+    Inventory,
+    #[strum(serialize = "/v1/freeze")]
+    Freeze,
+    #[strum(serialize = "/v1/verify")]
+    Verify,
+    #[strum(serialize = "/v1/index")]
+    Index,
+    #[strum(serialize = "/v1/changes")]
+    Changes,
+    #[strum(serialize = "/v1/lookup")]
+    Lookup,
+    #[strum(serialize = "/v1/publish-status")]
+    Status,
+    #[strum(serialize = "/v1/publish-close")]
+    Close,
+    #[strum(serialize = "/v1/gc")]
+    Gc,
+    #[strum(serialize = "/v1/publish")]
+    Publish,
+    #[strum(serialize = "/v1/prepare")]
+    Prepare,
+    #[strum(serialize = "/v1/official")]
+    Official,
+    #[strum(serialize = "/v1/recover")]
+    Recover,
+    #[strum(serialize = "/v1/batch")]
+    Batch,
+    #[strum(serialize = "/v1/renew")]
+    Renew,
+}
+
+impl Route {
+    pub fn body_limit(self) -> usize {
+        // 身份只含仓库、轮次、分支与输入摘要。每个引用集合与归档批次预留 256 KiB。
+        const ENTRY: usize = 256 * 1024;
+        match self {
+            Self::Backup
+            | Self::Inventory
+            | Self::Freeze
+            | Self::Verify
+            | Self::Index
+            | Self::Changes
+            | Self::Lookup
+            | Self::Status
+            | Self::Close => 4096,
+            Self::Gc | Self::Publish | Self::Prepare | Self::Official => ENTRY,
+            Self::Batch | Self::Recover => BATCH_LIMIT * ENTRY,
+            // D1 绑定单个值最大 2 MiB。只传上轮复用路径的去重哈希。
+            Self::Renew => 2 * 1024 * 1024,
+        }
+    }
+
+    pub fn purpose(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Index | Self::Lookup | Self::Changes => "read",
+            Self::Publish | Self::Prepare | Self::Official | Self::Batch | Self::Status => {
+                "publish"
+            }
+            Self::Freeze => "freeze",
+            Self::Verify => "verify",
+            Self::Close => "close",
+            Self::Renew => "renew",
+            Self::Inventory => "inventory",
+            Self::Gc => "gc",
+            Self::Backup => "backup",
+            Self::Recover => return None,
+        })
+    }
+
+    pub fn accepts_pending(self) -> bool {
+        matches!(self, Self::Publish | Self::Prepare | Self::Official)
+    }
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -125,12 +206,24 @@ pub struct ProductionIndex {
     pub entries: Vec<IndexEntry>,
 }
 
+/// 单路径和批量协议共享载荷，单路径继续使用原有的扁平 JSON。
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Single<T> {
+    pub identity: BuildIdentity,
+    #[serde(flatten)]
+    pub item: T,
+}
+
+pub type PrepareRequest = Single<Prepare>;
+pub type PublishRequest = Single<Private>;
+pub type OfficialRequest = Single<Official>;
+
 /// 只有已核实归档的受信作业可以提交，Worker 另行核对固定公钥。
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct PublishRequest {
-    pub identity: BuildIdentity,
-    pub entry: IndexEntry,
+pub struct Private {
+    pub entry: Box<IndexEntry>,
     pub manifest_digest: NarDigest,
 }
 
@@ -181,8 +274,7 @@ pub struct LookupRequest {
 /// 受信作业在签名前核对目标和已存在的内容，不接受来自构建钩子的网络调用。
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct PrepareRequest {
-    pub identity: BuildIdentity,
+pub struct Prepare {
     pub store_hash: StoreHash,
     pub fingerprint: String,
     pub public_key: String,
@@ -252,8 +344,7 @@ impl OfficialEvidence {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct OfficialRequest {
-    pub identity: BuildIdentity,
+pub struct Official {
     pub fingerprint: String,
     pub evidence: OfficialEvidence,
 }
@@ -281,19 +372,9 @@ pub struct PublicationBatch {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum BatchItem {
-    Prepare {
-        store_hash: StoreHash,
-        fingerprint: String,
-        public_key: String,
-    },
-    Private {
-        entry: Box<IndexEntry>,
-        manifest_digest: NarDigest,
-    },
-    Official {
-        evidence: OfficialEvidence,
-        fingerprint: String,
-    },
+    Prepare(Prepare),
+    Private(Private),
+    Official(Official),
 }
 
 #[derive(Deserialize, Serialize)]

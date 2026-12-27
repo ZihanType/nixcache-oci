@@ -24,7 +24,7 @@ use serde_json::to_string_pretty;
 use tracing_subscriber::fmt;
 
 #[cfg(feature = "test-ghcr")]
-use nixcache::publish::{Publisher, save_evidence};
+use nixcache::publish::{Publication, Publisher, save_evidence};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -159,18 +159,19 @@ async fn run() -> Result<(), Box<dyn Error>> {
         } => {
             let publisher = Publisher::from_actions(&input_id_file, &signing).await?;
             let state = publisher.publish(&path).await?;
-            if let Some(published) = state.published {
-                println!(
+            let pending = matches!(state, Publication::Pending(_));
+            match state {
+                Publication::Published(published) => println!(
                     "{{\"retained_at\":{},\"retain_until\":{}}}",
                     published.retained_at, published.retain_until
-                );
-            } else if let Some(official) = state.official {
-                if let Some(path) = official_evidence {
-                    save_evidence(&path, &official)?;
+                ),
+                Publication::Official(official) | Publication::Pending(Some(official)) => {
+                    if let Some(path) = official_evidence {
+                        save_evidence(&path, &official)?;
+                    }
+                    println!("{{\"official\":true,\"pending\":{pending}}}");
                 }
-                println!("{{\"official\":true,\"pending\":{}}}", state.pending);
-            } else {
-                println!("{{\"pending\":true}}");
+                Publication::Pending(None) => println!("{{\"pending\":true}}"),
             }
         }
         #[cfg(unix)]

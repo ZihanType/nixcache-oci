@@ -39,6 +39,8 @@ def check_publish_one(binary, env, check, tags, manifests, downloads, packages, 
         report = json.loads(check(*publish, stdout=True))
         assert report["retain_until"] - report["retained_at"] == 3 * 86400
         writes.clear()
+        # 同一条目不能既已发布又处于等待状态，矛盾的响应不能触发重传。
+        check(*publish, success=False)
         assert json.loads(check(*publish, stdout=True)) == report
         assert not writes
         diagnostics = root / "conflicts"

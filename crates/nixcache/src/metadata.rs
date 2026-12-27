@@ -14,9 +14,9 @@ use nixcache_core::{
     gc::{GcOperation, GcRequest, InventoryRequest, VERSION_BATCH, Version},
     metadata::{
         BatchItem, BuildIdentity, ChangesPage, ChangesRequest, ConflictDiagnostic, IndexPage,
-        IndexRequest, LookupRequest, MaintenanceIdentity, OfficialEvidence, OfficialRequest,
-        PrepareRequest, ProductionIndex, PublicationState, PublishRequest, Published, Reader,
-        RenewRequest, SnapshotRequest,
+        IndexRequest, LookupRequest, MaintenanceIdentity, Official, OfficialEvidence, Prepare,
+        Private, ProductionIndex, PublicationState, Published, Reader, RenewRequest, Route, Single,
+        SnapshotRequest,
     },
 };
 use nixcache_ghcr::canonical_repository;
@@ -166,11 +166,17 @@ impl MaintenanceClient {
         after: Option<StoreHash>,
     ) -> Result<BackupPage, MetadataError> {
         let origin = self.service.origin().ascii_serialization();
-        let token = actions_token(&self.client, &self.identity.audience(&origin, "backup")).await?;
+        let token = actions_token(
+            &self.client,
+            &self
+                .identity
+                .audience(&origin, Route::Backup.purpose().ok_or(Configuration)?),
+        )
+        .await?;
         authorized(
             &self.client,
             &self.service,
-            "/v1/backup",
+            Route::Backup,
             &token,
             &BackupRequest {
                 identity: self.identity.clone(),
@@ -182,8 +188,13 @@ impl MaintenanceClient {
 
     pub(crate) async fn inventory(&self) -> Result<Vec<Version>, MetadataError> {
         let origin = self.service.origin().ascii_serialization();
-        let token =
-            actions_token(&self.client, &self.identity.audience(&origin, "inventory")).await?;
+        let token = actions_token(
+            &self.client,
+            &self
+                .identity
+                .audience(&origin, Route::Inventory.purpose().ok_or(Configuration)?),
+        )
+        .await?;
         let mut request = InventoryRequest {
             identity: self.identity.clone(),
             after: None,
@@ -193,7 +204,7 @@ impl MaintenanceClient {
             let page: Vec<Version> = authorized(
                 &self.client,
                 &self.service,
-                "/v1/inventory",
+                Route::Inventory,
                 &token,
                 &request,
             )
@@ -222,11 +233,17 @@ impl MaintenanceClient {
         operation: GcOperation,
     ) -> Result<T, MetadataError> {
         let origin = self.service.origin().ascii_serialization();
-        let token = actions_token(&self.client, &self.identity.audience(&origin, "gc")).await?;
+        let token = actions_token(
+            &self.client,
+            &self
+                .identity
+                .audience(&origin, Route::Gc.purpose().ok_or(Configuration)?),
+        )
+        .await?;
         authorized(
             &self.client,
             &self.service,
-            "/v1/gc",
+            Route::Gc,
             &token,
             &GcRequest {
                 identity: self.identity.clone(),
@@ -307,18 +324,21 @@ impl MetadataClient {
 
     async fn call<T: DeserializeOwned>(
         &self,
-        route: &str,
-        purpose: &str,
+        route: Route,
         payload: &impl Serialize,
     ) -> Result<T, MetadataError> {
-        authorized(
-            &self.client,
-            &self.service,
-            route,
-            &self.token(purpose).await?,
-            payload,
-        )
-        .await
+        let submit = async || {
+            let token = self.token(route.purpose().ok_or(Configuration)?).await?;
+            authorized(&self.client, &self.service, route, &token, payload).await
+        };
+        // 只有私有归档提交或批次有原请求去重。沿用首次 250 ms 退避，不重复导出归档。
+        match submit().await {
+            Err(Unavailable) if matches!(route, Route::Publish | Route::Batch) => {
+                sleep(Duration::from_millis(250)).await;
+                submit().await
+            }
+            result => result,
+        }
     }
 
     pub async fn index(&self) -> Result<ProductionIndex, MetadataError> {
@@ -335,32 +355,17 @@ impl MetadataClient {
         fingerprint: &str,
         public_key: &str,
     ) -> Result<PublicationState, MetadataError> {
-        if let Some(queue) = &self.queue {
-            return queue
-                .send(BatchItem::Prepare {
-                    store_hash,
-                    fingerprint: fingerprint.to_owned(),
-                    public_key: public_key.to_owned(),
-                })
-                .await;
-        }
-        self.call(
-            "/v1/prepare",
-            "publish",
-            &PrepareRequest {
-                identity: self.identity.clone(),
-                store_hash,
-                fingerprint: fingerprint.to_owned(),
-                public_key: public_key.to_owned(),
-            },
-        )
+        self.submit(BatchItem::Prepare(Prepare {
+            store_hash,
+            fingerprint: fingerprint.to_owned(),
+            public_key: public_key.to_owned(),
+        }))
         .await
     }
 
     /// 全部作业收尾或整轮取消时封存授权。关闭后仍可查询生产索引和冲突诊断。
     pub async fn close_round(&self) -> Result<(), MetadataError> {
-        self.call("/v1/publish-close", "close", &self.identity)
-            .await
+        self.call(Route::Close, &self.identity).await
     }
 
     pub(crate) async fn renew(
@@ -368,8 +373,7 @@ impl MetadataClient {
         carried: BTreeMap<u64, BTreeSet<StoreHash>>,
     ) -> Result<i64, MetadataError> {
         self.call(
-            "/v1/renew",
-            "renew",
+            Route::Renew,
             &RenewRequest {
                 identity: self.identity.clone(),
                 carried,
@@ -392,18 +396,17 @@ impl MetadataClient {
             digest,
         };
         if freeze {
-            match self.call("/v1/freeze", "freeze", &request).await {
+            match self.call(Route::Freeze, &request).await {
                 // 冻结响应丢失时只按相同摘要查证，不能重新选级别或重置窗口。
                 Err(Unavailable) => (),
                 result => return result,
             }
         }
-        self.call("/v1/verify", "verify", &request).await
+        self.call(Route::Verify, &request).await
     }
 
     pub(crate) async fn conflicts(&self) -> Result<Vec<ConflictDiagnostic>, MetadataError> {
-        self.call("/v1/publish-status", "publish", &self.identity)
-            .await
+        self.call(Route::Status, &self.identity).await
     }
 
     pub(crate) async fn official(
@@ -411,23 +414,10 @@ impl MetadataClient {
         evidence: OfficialEvidence,
         fingerprint: String,
     ) -> Result<PublicationState, MetadataError> {
-        if let Some(queue) = &self.queue {
-            return queue
-                .send(BatchItem::Official {
-                    evidence,
-                    fingerprint,
-                })
-                .await;
-        }
-        self.call(
-            "/v1/official",
-            "publish",
-            &OfficialRequest {
-                identity: self.identity.clone(),
-                fingerprint,
-                evidence,
-            },
-        )
+        self.submit(BatchItem::Official(Official {
+            evidence,
+            fingerprint,
+        }))
         .await
     }
 
@@ -436,26 +426,24 @@ impl MetadataClient {
         entry: IndexEntry,
         manifest_digest: NarDigest,
     ) -> Result<PublicationState, MetadataError> {
-        if let Some(queue) = &self.queue {
-            return queue
-                .send(BatchItem::Private {
-                    entry: Box::new(entry),
-                    manifest_digest,
-                })
-                .await;
-        }
-        let request = PublishRequest {
-            identity: self.identity.clone(),
-            entry,
+        self.submit(BatchItem::Private(Private {
+            entry: Box::new(entry),
             manifest_digest,
-        };
-        // 只重交同一份元数据，不重复导出归档。沿用代理网络重试的首次 250 ms 退避。
-        match self.call("/v1/publish", "publish", &request).await {
-            Err(Unavailable) => {
-                sleep(Duration::from_millis(250)).await;
-                self.call("/v1/publish", "publish", &request).await
+        }))
+        .await
+    }
+
+    async fn submit(&self, item: BatchItem) -> Result<PublicationState, MetadataError> {
+        if let Some(queue) = &self.queue {
+            return queue.send(item).await;
+        }
+        let identity = self.identity.clone();
+        match item {
+            BatchItem::Prepare(item) => self.call(Route::Prepare, &Single { identity, item }).await,
+            BatchItem::Official(item) => {
+                self.call(Route::Official, &Single { identity, item }).await
             }
-            result => result,
+            BatchItem::Private(item) => self.call(Route::Publish, &Single { identity, item }).await,
         }
     }
 }
@@ -465,18 +453,18 @@ pub(crate) async fn recover<T: DeserializeOwned>(
     operation: &impl Serialize,
 ) -> Result<T, MetadataError> {
     let service = service_root()?;
-    authorized(&http_client()?, &service, "/v1/recover", proof, operation).await
+    authorized(&http_client()?, &service, Route::Recover, proof, operation).await
 }
 
 async fn authorized<T: DeserializeOwned>(
     client: &Client,
     service: &Url,
-    route: &str,
+    route: Route,
     token: &str,
     payload: &impl Serialize,
 ) -> Result<T, MetadataError> {
     let response = client
-        .post(service.join(route).map_err(|_| Configuration)?)
+        .post(service.join(route.into()).map_err(|_| Configuration)?)
         .bearer_auth(token)
         .header("Content-Type", "application/json")
         .body(to_vec(payload).map_err(|_| Configuration)?)
@@ -484,9 +472,7 @@ async fn authorized<T: DeserializeOwned>(
         .await
         .map_err(|_| Unavailable)?;
     // 202 只代表发布服务已接收等待中的产物，不允许读取端据此误判缺包。
-    if response.status().as_u16() == 202
-        && matches!(route, "/v1/publish" | "/v1/prepare" | "/v1/official")
-    {
+    if response.status().as_u16() == 202 && route.accepts_pending() {
         return from_slice(&response.bytes().await.map_err(|_| Unavailable)?)
             .map_err(|_| Unavailable);
     }
@@ -549,7 +535,7 @@ impl ReadClient {
             limit: None,
         };
         loop {
-            let page: IndexPage = authorized(client, service, "/v1/index", &token, &query).await?;
+            let page: IndexPage = authorized(client, service, Route::Index, &token, &query).await?;
             if query.after.is_some() && public_key != page.public_key {
                 return Err(Unavailable);
             }
@@ -588,7 +574,7 @@ impl ReadClient {
         authorized(
             client,
             service,
-            "/v1/changes",
+            Route::Changes,
             &token,
             &ChangesRequest {
                 identity: self.reader(),
@@ -606,7 +592,7 @@ impl ReadClient {
         authorized(
             client,
             service,
-            "/v1/lookup",
+            Route::Lookup,
             &token,
             &LookupRequest {
                 identity: self.reader(),

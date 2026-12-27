@@ -85,6 +85,7 @@ test('CI 并发发布、丢失响应后重试，独立空 Store 仍能通过只�
   claims.run_id = '123';
   let first;
   let retried = false;
+  let malformedState = true;
   let readToken;
   let after;
   // 保留原 Host，OIDC 受众仍由真正的 Worker 校验。只在请求端模拟重复交付和丢失响应。
@@ -104,6 +105,11 @@ test('CI 并发发布、丢失响应后重试，独立空 Store 仍能通过只�
       if (!first) {
         const denied = await post(url + req.url, { ...req.headers, authorization: readToken }, body);
         assert.equal(denied.status, 401);
+        assert.equal((await post(url + '/v1/unknown', req.headers, body)).status, 404);
+        assert.equal((await post(url + req.url, req.headers, {...body, unexpected:true})).status, 401);
+        const { identity, ...item } = body;
+        const malformed = {identity, items:[{private:{...item, unexpected:true}}]};
+        assert.equal((await post(url + '/v1/batch', req.headers, malformed)).status, 401);
         const results = await Promise.all([forward(), forward()]);
         assert.equal(results[0].status, 200);
         assert.deepEqual(results[0], results[1]);
@@ -117,6 +123,12 @@ test('CI 并发发布、丢失响应后重试，独立空 Store 仍能通过只�
       retried = true;
     }
     const result = await forward();
+    if (malformedState && retried && req.url === '/v1/prepare') {
+      malformedState = false;
+      const state = JSON.parse(result.text);
+      assert.ok(state.published);
+      return res.end(JSON.stringify({...state, pending:true}));
+    }
     if (original) {
       assert.deepEqual(JSON.parse(result.text), first);
       await conflicts(url + req.url, req.headers, body, secret);

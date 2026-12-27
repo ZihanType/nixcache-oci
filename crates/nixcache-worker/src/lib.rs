@@ -10,9 +10,9 @@ use nixcache_core::{
     StoreHash,
     gc::{InventoryRequest, VERSION_BATCH, Version},
     metadata::{
-        BATCH_LIMIT, BuildIdentity, Change, ChangesPage, ChangesRequest, IndexPage, IndexRequest,
-        LookupRequest, OfficialRequest, PrepareRequest, PublicationBatch, PublishRequest, Reader,
-        RenewRequest, device_verifier,
+        BuildIdentity, Change, ChangesPage, ChangesRequest, IndexPage, IndexRequest, LookupRequest,
+        OfficialRequest, PrepareRequest, PublicationBatch, PublishRequest, Reader, RenewRequest,
+        Route, device_verifier,
     },
 };
 use serde::Deserialize;
@@ -142,21 +142,13 @@ async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
     if req.method() != Method::Post {
         return Ok(Response::error("Not found", 404)?);
     }
-    // 身份仅含仓库名、轮次、分支与输入摘要。发布和回收为引用集合与受控归档批次留出 256 KiB。
-    let route = req.path();
-    if route != "/v1/recover" && recovery::marker(&env).is_some() {
+    let Ok(route) = req.path().parse::<Route>() else {
+        return Ok(Response::error("Not found", 404)?);
+    };
+    if route != Route::Recover && recovery::marker(&env).is_some() {
         return Err(Service);
     }
-    let limit = match route.as_str() {
-        "/v1/recover" => BATCH_LIMIT * 256 * 1024,
-        "/v1/backup" | "/v1/inventory" | "/v1/freeze" | "/v1/verify" | "/v1/index"
-        | "/v1/changes" | "/v1/lookup" | "/v1/publish-status" | "/v1/publish-close" => 4096,
-        "/v1/gc" | "/v1/publish" | "/v1/prepare" | "/v1/official" => 256 * 1024,
-        "/v1/batch" => BATCH_LIMIT * 256 * 1024,
-        // D1 绑定单个值最大 2 MiB。只传上轮复用路径的去重哈希，不传回执。
-        "/v1/renew" => 2 * 1024 * 1024,
-        _ => return Ok(Response::error("Not found", 404)?),
-    };
+    let limit = route.body_limit();
     let length = req
         .headers()
         .get("Content-Length")?
@@ -170,86 +162,91 @@ async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
     if Some(bytes.len()) != length {
         return Err(Denied);
     }
-    if route == "/v1/recover" {
-        return recovery::handle(&req, &env, &bytes).await;
-    }
-    if matches!(route.as_str(), "/v1/freeze" | "/v1/verify") {
-        return verification::handle(&req, &env, &bytes, route == "/v1/freeze").await;
-    }
-    if route == "/v1/batch" {
-        let body: PublicationBatch = from_slice(&bytes).map_err(|_| Denied)?;
-        oidc::authorize(&req, &env, &body.identity, "publish").await?;
-        return publication::batch(&env, body).await;
-    }
-    if route == "/v1/backup" {
-        return backup::handle(&req, &env, &bytes).await;
-    }
-    if route == "/v1/inventory" {
-        let body: InventoryRequest = from_slice(&bytes).map_err(|_| Denied)?;
-        oidc::authorize_maintenance(&req, &env, &body.identity, "inventory").await?;
-        let after = body.after.as_ref().map_or("", |digest| digest.as_str());
-        // 仅返回生产路径还在引用的去重归档，不暴露路径或待回收操作。
-        let rows = env
-            .d1("DB")?
-            .prepare(
-                "SELECT digest, manifest_digest, compressed_size FROM archives a
+    match route {
+        Route::Recover => recovery::handle(&req, &env, &bytes).await,
+        Route::Freeze | Route::Verify => {
+            verification::handle(&req, &env, &bytes, route == Route::Freeze).await
+        }
+        Route::Batch => {
+            let body: PublicationBatch = from_slice(&bytes).map_err(|_| Denied)?;
+            oidc::authorize(&req, &env, &body.identity, route.purpose().ok_or(Denied)?).await?;
+            publication::batch(&env, body).await
+        }
+        Route::Backup => backup::handle(&req, &env, &bytes).await,
+        Route::Inventory => {
+            let body: InventoryRequest = from_slice(&bytes).map_err(|_| Denied)?;
+            oidc::authorize_maintenance(&req, &env, &body.identity, route.purpose().ok_or(Denied)?)
+                .await?;
+            let after = body.after.as_ref().map_or("", |digest| digest.as_str());
+            // 仅返回生产路径还在引用的去重归档，不暴露路径或待回收操作。
+            let rows = env
+                .d1("DB")?
+                .prepare(
+                    "SELECT digest, manifest_digest, compressed_size FROM archives a
              WHERE digest > ?1 AND EXISTS (SELECT 1 FROM upload_ledger l WHERE l.digest = a.digest)
              ORDER BY digest LIMIT ?2",
-            )
-            .bind(&[after.into(), (VERSION_BATCH as u32).into()])?
-            .all()
-            .await?;
-        if !rows.success() {
-            return Err(Service);
+                )
+                .bind(&[after.into(), (VERSION_BATCH as u32).into()])?
+                .all()
+                .await?;
+            if !rows.success() {
+                return Err(Service);
+            }
+            Ok(Response::from_json(&rows.results::<Version>()?)?)
         }
-        return Ok(Response::from_json(&rows.results::<Version>()?)?);
+        Route::Gc => gc::handle(&req, &env, &bytes).await,
+        Route::Prepare => {
+            let body: PrepareRequest = from_slice(&bytes).map_err(|_| Denied)?;
+            oidc::authorize(&req, &env, &body.identity, route.purpose().ok_or(Denied)?).await?;
+            publication::response(publication::prepare(&env, body).await?)
+        }
+        Route::Renew => {
+            let request: RenewRequest = from_slice(&bytes).map_err(|_| Denied)?;
+            oidc::authorize(
+                &req,
+                &env,
+                &request.identity,
+                route.purpose().ok_or(Denied)?,
+            )
+            .await?;
+            publication::renew(&env, request).await
+        }
+        Route::Close => {
+            let identity: BuildIdentity = from_slice(&bytes).map_err(|_| Denied)?;
+            oidc::authorize(&req, &env, &identity, route.purpose().ok_or(Denied)?).await?;
+            publication::close(&env, identity).await
+        }
+        Route::Status => {
+            let identity: BuildIdentity = from_slice(&bytes).map_err(|_| Denied)?;
+            oidc::authorize(&req, &env, &identity, route.purpose().ok_or(Denied)?).await?;
+            publication::status(&env, identity).await
+        }
+        Route::Official => {
+            let body: OfficialRequest = from_slice(&bytes).map_err(|_| Denied)?;
+            oidc::authorize(&req, &env, &body.identity, route.purpose().ok_or(Denied)?).await?;
+            publication::response(publication::official(&env, body).await?)
+        }
+        Route::Publish => {
+            let body: PublishRequest = from_slice(&bytes).map_err(|_| Denied)?;
+            oidc::authorize(&req, &env, &body.identity, route.purpose().ok_or(Denied)?).await?;
+            publication::response(publication::publish(&env, body).await?)
+        }
+        Route::Changes => {
+            let body: ChangesRequest = from_slice(&bytes).map_err(|_| Denied)?;
+            authorize_read(&req, &env, &body.identity).await?;
+            changes(&env, body).await
+        }
+        Route::Lookup => {
+            let body: LookupRequest = from_slice(&bytes).map_err(|_| Denied)?;
+            authorize_read(&req, &env, &body.identity).await?;
+            publication::lookup_one(&env, body).await
+        }
+        Route::Index => {
+            let query: IndexRequest = from_slice(&bytes).map_err(|_| Denied)?;
+            authorize_read(&req, &env, &query.identity).await?;
+            Ok(index(&env, query).await?)
+        }
     }
-    if route == "/v1/gc" {
-        return gc::handle(&req, &env, &bytes).await;
-    }
-    if route == "/v1/prepare" {
-        let body: PrepareRequest = from_slice(&bytes).map_err(|_| Denied)?;
-        oidc::authorize(&req, &env, &body.identity, "publish").await?;
-        return publication::response(publication::prepare(&env, body).await?);
-    }
-    if route == "/v1/renew" {
-        let request: RenewRequest = from_slice(&bytes).map_err(|_| Denied)?;
-        oidc::authorize(&req, &env, &request.identity, "renew").await?;
-        return publication::renew(&env, request).await;
-    }
-    if route == "/v1/publish-close" {
-        let identity: BuildIdentity = from_slice(&bytes).map_err(|_| Denied)?;
-        oidc::authorize(&req, &env, &identity, "close").await?;
-        return publication::close(&env, identity).await;
-    }
-    if route == "/v1/publish-status" {
-        let identity: BuildIdentity = from_slice(&bytes).map_err(|_| Denied)?;
-        oidc::authorize(&req, &env, &identity, "publish").await?;
-        return publication::status(&env, identity).await;
-    }
-    if route == "/v1/official" {
-        let body: OfficialRequest = from_slice(&bytes).map_err(|_| Denied)?;
-        oidc::authorize(&req, &env, &body.identity, "publish").await?;
-        return publication::response(publication::official(&env, body).await?);
-    }
-    if route == "/v1/publish" {
-        let body: PublishRequest = from_slice(&bytes).map_err(|_| Denied)?;
-        oidc::authorize(&req, &env, &body.identity, "publish").await?;
-        return publication::response(publication::publish(&env, body).await?);
-    }
-    if route == "/v1/changes" {
-        let body: ChangesRequest = from_slice(&bytes).map_err(|_| Denied)?;
-        authorize_read(&req, &env, &body.identity).await?;
-        return changes(&env, body).await;
-    }
-    if route == "/v1/lookup" {
-        let body: LookupRequest = from_slice(&bytes).map_err(|_| Denied)?;
-        authorize_read(&req, &env, &body.identity).await?;
-        return publication::lookup_one(&env, body).await;
-    }
-    let query: IndexRequest = from_slice(&bytes).map_err(|_| Denied)?;
-    authorize_read(&req, &env, &query.identity).await?;
-    Ok(index(&env, query).await?)
 }
 
 #[event(fetch)]

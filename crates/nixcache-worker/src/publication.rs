@@ -184,14 +184,14 @@ pub(super) async fn prepare(
     request: PrepareRequest,
 ) -> Result<PublicationState, Failure> {
     let key = env.var("NIXCACHE_PUBLIC_KEY")?.to_string();
-    if key.is_empty() || key != request.public_key {
+    if key.is_empty() || key != request.item.public_key {
         return Err(Denied);
     }
     submit(
         &env.d1("DB")?,
         &request.identity,
-        &request.store_hash,
-        &request.fingerprint,
+        &request.item.store_hash,
+        &request.item.fingerprint,
         &key,
         vec![],
     )
@@ -225,15 +225,15 @@ pub(super) async fn publish(
     request: PublishRequest,
 ) -> Result<PublicationState, Failure> {
     let key = env.var("NIXCACHE_PUBLIC_KEY")?.to_string();
-    let (hash, fingerprint) = verified_content(&request.entry, &key).ok_or(Denied)?;
-    let entry = to_string(&request.entry).map_err(|_| Service)?;
+    let (hash, fingerprint) = verified_content(&request.item.entry, &key).ok_or(Denied)?;
+    let entry = to_string(&request.item.entry).map_err(|_| Service)?;
     stage(
         env,
         &request.identity,
         &hash,
         &fingerprint,
         entry,
-        Some(request.manifest_digest),
+        Some(request.item.manifest_digest),
     )
     .await
 }
@@ -242,8 +242,8 @@ pub(super) async fn official(
     env: &Env,
     request: OfficialRequest,
 ) -> Result<PublicationState, Failure> {
-    let (hash, fingerprint) = request.evidence.verify().ok_or(Denied)?;
-    if fingerprint != request.fingerprint {
+    let (hash, fingerprint) = request.item.evidence.verify().ok_or(Denied)?;
+    if fingerprint != request.item.fingerprint {
         // 已验签的官方内容与本地声明不一致。只保存冲突，不能让双方任一内容生效。
         let result = env
             .d1("DB")?
@@ -258,11 +258,11 @@ pub(super) async fn official(
                 request.identity.run_id.as_str().into(),
                 request.identity.run_attempt.as_str().into(),
                 hash.as_str().into(),
-                BuildIdentity::input_hash(request.fingerprint.as_bytes())
+                BuildIdentity::input_hash(request.item.fingerprint.as_bytes())
                     .as_str()
                     .into(),
                 fingerprint.as_str().into(),
-                request.fingerprint.as_str().into(),
+                request.item.fingerprint.as_str().into(),
             ])?
             .run()
             .await?;
@@ -272,7 +272,7 @@ pub(super) async fn official(
         return Err(Failure::Conflict);
     }
     let entry = to_string(&OfficialEntry {
-        narinfo_meta: request.evidence,
+        narinfo_meta: request.item.evidence,
     })
     .map_err(|_| Service)?;
     stage(env, &request.identity, &hash, &fingerprint, entry, None).await
@@ -356,50 +356,9 @@ pub(super) async fn batch(env: &Env, request: PublicationBatch) -> Result<Respon
     for item in request.items {
         let identity = request.identity.clone();
         let result = match item {
-            BatchItem::Prepare {
-                store_hash,
-                fingerprint,
-                public_key,
-            } => {
-                prepare(
-                    env,
-                    PrepareRequest {
-                        identity,
-                        store_hash,
-                        fingerprint,
-                        public_key,
-                    },
-                )
-                .await
-            }
-            BatchItem::Private {
-                entry,
-                manifest_digest,
-            } => {
-                publish(
-                    env,
-                    PublishRequest {
-                        identity,
-                        entry: *entry,
-                        manifest_digest,
-                    },
-                )
-                .await
-            }
-            BatchItem::Official {
-                evidence,
-                fingerprint,
-            } => {
-                official(
-                    env,
-                    OfficialRequest {
-                        identity,
-                        evidence,
-                        fingerprint,
-                    },
-                )
-                .await
-            }
+            BatchItem::Prepare(item) => prepare(env, PrepareRequest { identity, item }).await,
+            BatchItem::Private(item) => publish(env, PublishRequest { identity, item }).await,
+            BatchItem::Official(item) => official(env, OfficialRequest { identity, item }).await,
         };
         results.push(result.map_err(|failure| match failure {
             Failure::Conflict => BatchError::Conflict,

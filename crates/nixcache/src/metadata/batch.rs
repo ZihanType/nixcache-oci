@@ -2,7 +2,7 @@
 use std::time::Duration;
 
 use nixcache_core::metadata::{
-    BATCH_LIMIT, BatchError, BatchItem, BatchResult, PublicationBatch, PublicationState,
+    BATCH_LIMIT, BatchError, BatchItem, BatchResult, PublicationBatch, PublicationState, Route,
 };
 use tokio::{
     spawn,
@@ -10,7 +10,7 @@ use tokio::{
         mpsc::{Receiver, Sender, channel},
         oneshot,
     },
-    time::{Instant, sleep, timeout_at},
+    time::{Instant, timeout_at},
 };
 
 use super::{
@@ -68,15 +68,7 @@ async fn run(mut queue: Receiver<Request>, client: MetadataClient) {
             identity: client.identity.clone(),
             items,
         };
-        let submit = || client.call::<Vec<BatchResult>>("/v1/batch", "publish", &batch);
-        // 丢失成功响应只重交原批次。D1 按操作去重，绝不重新导出归档。
-        let response = match submit().await {
-            Err(Unavailable) => {
-                sleep(Duration::from_millis(250)).await;
-                submit().await
-            }
-            outcome => outcome,
-        };
+        let response = client.call::<Vec<BatchResult>>(Route::Batch, &batch).await;
         let results = match response {
             Ok(results) if results.len() == replies.len() => results,
             other => {
