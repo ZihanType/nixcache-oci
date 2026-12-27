@@ -139,7 +139,8 @@ pub(super) async fn handle(req: &Request, env: &Env, bytes: &[u8]) -> Result<Res
     if !blob_missing && !manifest_missing {
         return Err(Denied);
     }
-    // 在同一条语句重查原行、归档、清单和冻结记录。并发重交只允许首个确认触发索引变更。
+    // 只有原来源在有效窗口内重新核实同一归档，才能把清单故障升级为正文缺失。
+    // 保留初次隔离的时间、清单证据和索引版本，重复报告不产生写入。
     let inserted = db
         .prepare(
             "INSERT INTO archive_faults
@@ -153,7 +154,16 @@ pub(super) async fn handle(req: &Request, env: &Env, bytes: &[u8]) -> Result<Res
          WHERE p.store_hash = ?6 AND p.entry = ?7 AND a.digest = ?8
            AND a.manifest_digest = ?9 AND p.manifest_digest = ?9 AND a.compressed_size = ?10
            AND s.digest = ?11 AND s.frozen_at = ?12 AND s.status = 'frozen'
-         ON CONFLICT(digest) DO NOTHING RETURNING digest",
+         ON CONFLICT(digest) DO UPDATE SET blob_missing = 1
+         WHERE excluded.blob_missing AND NOT archive_faults.blob_missing
+           AND archive_faults.manifest_digest = excluded.manifest_digest
+           AND archive_faults.compressed_size = excluded.compressed_size
+           AND archive_faults.source_run = excluded.source_run
+           AND archive_faults.source_attempt = excluded.source_attempt
+           AND archive_faults.snapshot_round = excluded.snapshot_round
+           AND archive_faults.snapshot_digest = excluded.snapshot_digest
+           AND archive_faults.frozen_at = excluded.frozen_at
+         RETURNING digest",
         )
         .bind(&[
             i32::from(blob_missing).into(),

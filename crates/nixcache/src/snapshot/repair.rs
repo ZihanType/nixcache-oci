@@ -1,5 +1,5 @@
 //! 诊断只能选择需要复核的归档。授权来自当前修复作业，归档身份来自核实后的原始快照。
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use nixcache_core::metadata::{
     Private,
@@ -104,19 +104,29 @@ pub(super) async fn confirm(
     let mut summary = Summary::default();
     let mut claim = None;
     let mut remaining = evidence.faults.len();
+    // 快照已经按摘要核对跨平台归档的一致性。只为故障项保留一个代表条目。
+    let mut originals = HashMap::with_capacity(remaining);
+    for stored in snapshot
+        .submissions
+        .iter()
+        .flat_map(|s| s.capture.private.values())
+    {
+        let digest = &stored.entry.nar_digest;
+        if evidence.faults.contains_key(digest) {
+            originals.entry(digest).or_insert(stored);
+        }
+    }
     for (digest, fault) in evidence.faults {
-        if !matches!(
-            (fault.blob, fault.manifest),
-            (Missing, Missing | Present) | (Present, Missing)
-        ) {
+        // 写入必须有明确的原缺失依据。只读领取需重查全部故障，包括原先状态不明的归档。
+        if !claim_retry
+            && !matches!(
+                (fault.blob, fault.manifest),
+                (Missing, Missing | Present) | (Present, Missing)
+            )
+        {
             continue;
         }
-        let stored = snapshot
-            .submissions
-            .iter()
-            .flat_map(|s| s.capture.private.values())
-            .find(|item| item.entry.nar_digest == digest)
-            .ok_or("缺少原始归档")?;
+        let stored = originals.get(&digest).ok_or("缺少原始归档")?;
         let expected = &fault.expected;
         let report = |operation| RepairReport {
             source: SnapshotRequest {

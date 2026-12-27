@@ -523,8 +523,13 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs, tags):
         diagnostic = root / "missing-manifest.enc"
         original_snapshot = paired.read_bytes()
         writes.clear()
+        # 同一轮既缺清单，又有独立的正文检查临时失败。第二项只能只读核实。
+        uncertain = store["pure"][0]
+        packages.archive_status = {("HEAD", uncertain): 503}
         check("snapshot", "verify", "--input", paired, "--round", "8",
               "--diagnostics", diagnostic, success=False)
+        packages.archive_status.clear()
+        original_diagnostic = diagnostic.read_bytes()
         assert not writes
         job("repair")
         # 同长度损坏、读取状态不明均不得写入。核验第一次修复的实际请求体只有原清单。
@@ -563,7 +568,11 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs, tags):
         claim(False, root / "no-snapshot")
         claim(False, light)
         claim(False, attempt="7")
+        packages.archive_status = {("HEAD", uncertain): 503}
+        assert not claim(False)["retry"], "先前状态不明的归档仍未恢复，不应领取复验"
+        packages.archive_status.clear()
         assert claim()["retry"] and not claim()["retry"]
+        assert diagnostic.read_bytes() == original_diagnostic
         assert not writes
         job("")
         advance(9, stats["frozenAt"] + 86399)

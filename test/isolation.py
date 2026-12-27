@@ -65,10 +65,10 @@ def check_isolation(binary, env, check, packages, blobs, writes):
               "--systems", system)
         del env["NIXCACHE_SYSTEM"], env["NIXCACHE_INPUT_ID"]
 
-        def repair(source=123):
+        def repair(source=123, ok=True):
             job(456, "repair")
             result = check("snapshot", "repair", "--input", snapshot, "--diagnostics", evidence,
-                           "--source-run", str(source), "--source-attempt", "1", stdout=True)
+                           "--source-run", str(source), "--source-attempt", "1", stdout=True, success=ok)
             job(124)
             return json.loads(result)
 
@@ -304,9 +304,18 @@ def check_isolation(binary, env, check, packages, blobs, writes):
         original, snapshot = rebuild(130)
         sealed = snapshot.read_bytes()
         evidence = root / "loss"
-        lost = {digest: blobs.pop(digest) for digest in (first, second)}
+        # 首次只缺清单。补建后读回失败，保持隔离。再次复核时正文也已消失。
+        tag = "nixcache-nar-" + first.removeprefix("sha256:")
+        missing_manifest = packages.remove_manifest(tag)
+        lost = {second: blobs.pop(second)}
         check("snapshot", "verify", "--input", snapshot, "--round", "1", "--diagnostics", evidence, success=False)
-        assert repair(130)["isolated"] == 2
+        packages.archive_status = {("GET", missing_manifest): 403}
+        interrupted = repair(130, ok=False)
+        assert interrupted["authentication"] == 1 and interrupted["isolated"] == 2
+        packages.archive_status.clear()
+        lost[first] = blobs.pop(first)
+        assert repair(130)["isolated"] == 1, "只有新确证的正文缺失需要升级隔离"
+        assert repair(130)["isolated"] == 0
         # 报告里的输出只经由运行引用间接到达 a 和 b。它们没有在这轮派生图中登记。
         job(132)
         outside = '''builtins.derivation {
