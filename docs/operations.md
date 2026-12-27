@@ -206,11 +206,11 @@ nixcache list --older-than 7d
 nixcache gc --retention-days 3 --dry-run --report-format human
 ```
 
-`list` 使用设备令牌读取 Worker 的签名索引。GitHub Actions 使用 OIDC 读取，只输出汇总。GC 以账本中的最近成功发布时间为准。重复成功发布会续期，读取不续期。超过指定天数才过期，仍有活跃引用的归档会保留。删除失败或超出 `--max-deletions` 的记录留待下次继续。预览结果确认后再移除 `--dry-run`。
+`list` 使用设备令牌读取 Worker 的签名索引。GitHub Actions 使用 OIDC 读取，只输出汇总。GC 使用 D1 上传时间账本，从新增或最近续期起保留三天。恰好到期仍保留，超过期限后，仍被有效产物直接或间接引用的私有依赖继续受保护，包括相互引用的产物。保护不改写时间。下载与验收重试均不续期。
 
-[GC Action](../actions/gc/action.yml) 默认将 `${{ github.token }}` 传给 CLI 的 `GITHUB_TOKEN`，调用方可省略 `with.github-token`。运行 GC 的任务需要 `packages: write`。要[删除包版本](https://docs.github.com/en/packages/learn-github-packages/deleting-and-restoring-a-package#packages-api-support)，还要在包的 Manage Actions access 中确认调用仓库拥有 Admin 权限。单独传入的 `artifact-key` 用于加密报告和诊断。
+在独立的手动或定时工作流调用 [GC Action](../actions/gc/action.yml)，与构建和备份共用同一个工作流级互斥组。Worker 的 `NIXCACHE_GC_WORKFLOW_REF` 固定到该工作流在受信分支上的完整引用。作业需要 `id-token: write` 与 `packages: write`，并在包的 Manage Actions access 中确认调用仓库拥有 Admin 权限。向 Action 传入 `metadata-url`、`repo` 和 `artifact-key`。原生命令使用 `NIXCACHE_METADATA_URL`、`NIXCACHE_REPO`、Actions OIDC 和默认的 `GITHUB_TOKEN`。GC 不需要构建输入、签名密钥或 Cloudflare 管理凭据。
 
-没有内容或账本变更时，GC 仍扫描孤立归档，跳过提交。仅回收创建超过 72 小时且可确认归属的无标签历史快照。当前清单始终保留。删除上限的十分之一优先分配给历史版本，其余优先用于 NAR，两类可以借用剩余名额。
+`--dry-run` 只预览。正式执行先在 D1 移除过期路径并登记待回收记录，再复查所有平台的存活引用和等待发布的归档。仅删除清单及归档身份匹配的受控版本。上传中断留下的孤立归档也须在 GitHub Packages 创建时间超过三天后才可回收。额外标签随同一受控版本一起删除。不会调用整包删除。默认每次最多处理 100 个版本，`--max-deletions` 可调整。中断与批次余量留待下次重试，重试确认此前已不存在的归档不重复计入删除数量或大小。完整路径、摘要与诊断只进入加密附件。
 
 `nixcache gc --check-permissions` 只创建并删除空探测版本，不执行常规清理。它不能与 `--dry-run` 同用。删除范围由保留期控制，已移除 `purge`、单独的 Blob 删除、清理严格模式和策略选择。
 

@@ -30,21 +30,45 @@ impl BuildIdentity {
     }
 
     pub fn audience(&self, origin: &str, purpose: &str) -> String {
-        let mut hash = Sha256::new();
-        // 对字段逐一编码长度，避免分支名等可变输入混淆字段边界。
-        for field in [
-            origin,
-            &self.repo,
-            &self.run_id,
-            &self.run_attempt,
-            &self.input_hash,
-            self.source_ref.as_deref().unwrap_or_default(),
-        ] {
-            hash.update((field.len() as u64).to_be_bytes());
-            hash.update(field);
-        }
-        format!("nixcache:{purpose}:{}", hex(&hash.finalize()))
+        audience(
+            purpose,
+            &[
+                origin,
+                &self.repo,
+                &self.run_id,
+                &self.run_attempt,
+                &self.input_hash,
+                self.source_ref.as_deref().unwrap_or_default(),
+            ],
+        )
     }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintenanceIdentity {
+    pub repo: String,
+    pub run_id: String,
+    pub run_attempt: String,
+}
+
+impl MaintenanceIdentity {
+    pub fn audience(&self, origin: &str, purpose: &str) -> String {
+        audience(
+            purpose,
+            &[origin, &self.repo, &self.run_id, &self.run_attempt],
+        )
+    }
+}
+
+fn audience(purpose: &str, fields: &[&str]) -> String {
+    let mut hash = Sha256::new();
+    // 对字段逐一编码长度，避免分支名等可变输入混淆字段边界。
+    for field in fields {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field);
+    }
+    format!("nixcache:{purpose}:{}", hex(&hash.finalize()))
 }
 
 #[derive(Deserialize, Serialize)]

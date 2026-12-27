@@ -9,10 +9,11 @@ use std::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use nixcache_core::{
     IndexEntry, NarDigest, StoreHash,
+    gc::{GcOperation, GcRequest},
     metadata::{
         BatchItem, BuildIdentity, ChangesPage, ChangesRequest, ConflictDiagnostic, IndexPage,
-        IndexRequest, LookupRequest, OfficialEvidence, OfficialRequest, PrepareRequest,
-        ProductionIndex, PublicationState, PublishRequest, Published, Reader,
+        IndexRequest, LookupRequest, MaintenanceIdentity, OfficialEvidence, OfficialRequest,
+        PrepareRequest, ProductionIndex, PublicationState, PublishRequest, Published, Reader,
     },
 };
 use nixcache_ghcr::canonical_repository;
@@ -109,6 +110,69 @@ fn http_client() -> Result<Client, MetadataError> {
         .map_err(|_| Unavailable)
 }
 
+async fn actions_token(client: &Client, audience: &str) -> Result<String, MetadataError> {
+    #[derive(Deserialize)]
+    struct Token {
+        value: String,
+    }
+    let mut issuer = endpoint("ACTIONS_ID_TOKEN_REQUEST_URL")?;
+    issuer.query_pairs_mut().append_pair("audience", audience);
+    let response = client
+        .get(issuer)
+        .bearer_auth(setting("ACTIONS_ID_TOKEN_REQUEST_TOKEN")?)
+        .send()
+        .await
+        .map_err(|_| Unavailable)?;
+    let token: Token = decode(response).await?;
+    if token.value.is_empty() {
+        return Err(Unauthorized);
+    }
+    Ok(token.value)
+}
+
+pub(crate) struct MaintenanceClient {
+    client: Client,
+    service: Url,
+    identity: MaintenanceIdentity,
+}
+
+impl MaintenanceClient {
+    pub(crate) fn new(repo: &str) -> Result<Self, MetadataError> {
+        let service = endpoint("NIXCACHE_METADATA_URL")?;
+        if service.path() != "/" || service.query().is_some() {
+            return Err(Configuration);
+        }
+        Ok(Self {
+            client: http_client()?,
+            service,
+            identity: MaintenanceIdentity {
+                repo: repo.to_owned(),
+                run_id: setting("GITHUB_RUN_ID")?,
+                run_attempt: setting("GITHUB_RUN_ATTEMPT")?,
+            },
+        })
+    }
+
+    pub(crate) async fn gc<T: DeserializeOwned>(
+        &self,
+        operation: GcOperation,
+    ) -> Result<T, MetadataError> {
+        let origin = self.service.origin().ascii_serialization();
+        let token = actions_token(&self.client, &self.identity.audience(&origin, "gc")).await?;
+        authorized(
+            &self.client,
+            &self.service,
+            "/v1/gc",
+            &token,
+            &GcRequest {
+                identity: self.identity.clone(),
+                operation,
+            },
+        )
+        .await
+    }
+}
+
 impl MetadataClient {
     pub fn from_actions(input_id_file: &Path) -> Result<Self, MetadataError> {
         let input = fs::read(input_id_file).map_err(|_| Configuration)?;
@@ -162,27 +226,8 @@ impl MetadataClient {
     }
 
     async fn issue(&self, purpose: &str) -> Result<String, MetadataError> {
-        #[derive(Deserialize)]
-        struct Token {
-            value: String,
-        }
-        let mut issuer = endpoint("ACTIONS_ID_TOKEN_REQUEST_URL")?;
         let origin = self.service.origin().ascii_serialization();
-        issuer
-            .query_pairs_mut()
-            .append_pair("audience", &self.identity.audience(&origin, purpose));
-        let response = self
-            .client
-            .get(issuer)
-            .bearer_auth(setting("ACTIONS_ID_TOKEN_REQUEST_TOKEN")?)
-            .send()
-            .await
-            .map_err(|_| Unavailable)?;
-        let token: Token = decode(response).await?;
-        if token.value.is_empty() {
-            return Err(Unauthorized);
-        }
-        Ok(token.value)
+        actions_token(&self.client, &self.identity.audience(&origin, purpose)).await
     }
 
     pub(crate) fn identity(&self) -> &BuildIdentity {

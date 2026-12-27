@@ -4,7 +4,7 @@ use nixcache_core::{CoreError, TypeError};
 use nixcache_ghcr::{CompressionError as CodecError, OciError};
 use thiserror::Error;
 
-use crate::options::CliError;
+use crate::{metadata::MetadataError, options::CliError};
 
 #[derive(Error, Debug)]
 pub enum NixExecError {
@@ -65,6 +65,9 @@ pub enum ProxyDaemonError {
 pub enum BuilderError {
     #[error("{0}")]
     Read(String),
+
+    #[error(transparent)]
+    Metadata(#[from] MetadataError),
 
     #[error(transparent)]
     Nix(#[from] NixExecError),

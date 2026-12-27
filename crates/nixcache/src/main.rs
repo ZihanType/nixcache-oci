@@ -40,13 +40,12 @@ fn main() {
 async fn run_cli() {
     if let Err(error) = run().await {
         eprintln!("{error}");
-        process::exit(
-            if server::is_integrity_error(error.as_ref()) {
-                65
-            } else {
-                1
-            },
-        );
+        let code = if server::is_integrity_error(error.as_ref()) {
+            65
+        } else {
+            1
+        };
+        process::exit(code);
     }
 }
 
@@ -56,6 +55,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let metadata = matches!(
         cli.command,
         Commands::Metadata { .. }
+            | Commands::Gc(_)
             | Commands::Publish { .. }
             | Commands::PublishStatus { .. }
             | Commands::PublishClose { .. }

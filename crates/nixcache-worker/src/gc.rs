@@ -1,0 +1,153 @@
+//! D1 只提供保留证据并管理逻辑回收，包权限始终由原生客户端持有。
+use nixcache_core::{
+    NarDigest,
+    gc::{Archive, ExpiredPage, ExpiredPath, GcOperation, GcRequest, VERSION_BATCH},
+};
+use serde::Deserialize;
+use serde_json::{from_slice, to_string};
+use worker::{Date, Env, Request, Response};
+
+use super::{
+    Failure::{self, Denied, Service},
+    oidc,
+};
+
+#[derive(Deserialize)]
+struct DigestRow {
+    digest: NarDigest,
+}
+
+pub(super) async fn handle(req: &Request, env: &Env, bytes: &[u8]) -> Result<Response, Failure> {
+    let body: GcRequest = from_slice(bytes).map_err(|_| Denied)?;
+    oidc::authorize_gc(req, env, &body.identity).await?;
+    let db = env.d1("DB")?;
+    let now = (Date::now().as_millis() / 1000) as i64;
+    match body.operation {
+        GcOperation::QueueOrphans(versions) => {
+            if versions.is_empty() || versions.len() > VERSION_BATCH {
+                return Err(Denied);
+            }
+            // 原生工具已核实孤立清单和 Packages 创建时间。禁止覆盖已有或待发布的归档。
+            let input = to_string(&versions).map_err(|_| Service)?;
+            let results = db.batch(vec![
+                db.prepare("INSERT INTO archives(digest, compressed_size, manifest_digest)
+                    SELECT value ->> '$.digest', value ->> '$.compressed_size', value ->> '$.manifest_digest'
+                    FROM json_each(?1) v WHERE NOT EXISTS (
+                        SELECT 1 FROM pending_publications p WHERE p.manifest_digest IS NOT NULL
+                          AND p.entry ->> '$.nar_digest' = v.value ->> '$.digest' AND p.expires_at > ?2
+                    ) ON CONFLICT(digest) DO NOTHING")
+                    .bind(&[input.as_str().into(), (now as f64).into()])?,
+                db.prepare("INSERT INTO pending_reclaims(digest)
+                    SELECT a.digest FROM json_each(?1) v CROSS JOIN archives a
+                    WHERE a.digest = v.value ->> '$.digest'
+                      AND a.manifest_digest = v.value ->> '$.manifest_digest'
+                      AND a.compressed_size = v.value ->> '$.compressed_size'
+                      AND NOT EXISTS (SELECT 1 FROM upload_ledger l WHERE l.digest = a.digest)
+                    ON CONFLICT(digest) DO NOTHING").bind(&[input.into()])?,
+            ]).await?;
+            if results.iter().any(|result| !result.success()) {
+                return Err(Service);
+            }
+            Ok(Response::from_json(&())?)
+        }
+        GcOperation::Confirm(ref versions) | GcOperation::Record(ref versions) => {
+            if versions.is_empty() || versions.len() > VERSION_BATCH {
+                return Err(Denied);
+            }
+            let statement = if matches!(body.operation, GcOperation::Record(_)) {
+                concat!(
+                    include_str!("reclaimable.sql"),
+                    "DELETE FROM archives WHERE digest IN (SELECT digest FROM eligible) RETURNING digest"
+                )
+            } else {
+                concat!(
+                    include_str!("reclaimable.sql"),
+                    "SELECT digest FROM eligible"
+                )
+            };
+            let input = to_string(&versions).map_err(|_| Service)?;
+            let result = db
+                .prepare(statement)
+                .bind(&[input.into(), (now as f64).into()])?
+                .all()
+                .await?;
+            if !result.success() {
+                return Err(Service);
+            }
+            let digests = result
+                .results::<DigestRow>()?
+                .into_iter()
+                .map(|row| row.digest)
+                .collect::<Vec<_>>();
+            Ok(Response::from_json(&digests)?)
+        }
+        GcOperation::Inventory { at, after } => {
+            if at > now {
+                return Err(Denied);
+            }
+            let result = db
+                .prepare(include_str!("gc_inventory.sql"))
+                .bind(&[
+                    (at as f64).into(),
+                    after.as_deref().unwrap_or_default().into(),
+                ])?
+                .all()
+                .await?;
+            if !result.success() {
+                return Err(Service);
+            }
+            Ok(Response::from_json(&result.results::<Archive>()?)?)
+        }
+        GcOperation::Commit { at } => {
+            #[derive(Deserialize)]
+            struct Count {
+                removed: usize,
+            }
+            if at > now {
+                return Err(Denied);
+            }
+            let mut results = db.batch(vec![
+                db.prepare(concat!(include_str!("expired.sql"),
+                    "DELETE FROM production_index WHERE store_hash IN (SELECT store_hash FROM expired)"))
+                    .bind(&[(at as f64).into()])?,
+                db.prepare("SELECT changes() AS removed"),
+                db.prepare("DELETE FROM pending_reclaims WHERE EXISTS (
+                    SELECT 1 FROM upload_ledger WHERE digest = pending_reclaims.digest
+                )"),
+            ]).await?;
+            if results.len() != 3 || results.iter().any(|result| !result.success()) {
+                return Err(Service);
+            }
+            let count = results.remove(1).results::<Count>()?.pop().ok_or(Service)?;
+            Ok(Response::from_json(&count.removed)?)
+        }
+        GcOperation::Expired { at, after } => {
+            let at = at.unwrap_or(now);
+            if at > now {
+                return Err(Denied);
+            }
+            // 仅传路径和摘要，每页至多 512 行，不取整份签名元数据。
+            let result = db
+                .prepare(concat!(
+                    include_str!("expired.sql"),
+                    "
+                SELECT store_hash, entry ->> '$.narinfo_meta.store_path' AS path, digest
+                FROM expired JOIN production_index USING(store_hash)
+                WHERE store_hash > ?2 ORDER BY store_hash LIMIT 512"
+                ))
+                .bind(&[
+                    (at as f64).into(),
+                    after.as_deref().unwrap_or_default().into(),
+                ])?
+                .all()
+                .await?;
+            if !result.success() {
+                return Err(Service);
+            }
+            Ok(Response::from_json(&ExpiredPage {
+                at,
+                paths: result.results::<ExpiredPath>()?,
+            })?)
+        }
+    }
+}

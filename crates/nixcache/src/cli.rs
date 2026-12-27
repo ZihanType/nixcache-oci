@@ -1,6 +1,7 @@
 use std::{num::NonZeroUsize, path::PathBuf};
 
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
+use nixcache_core::gc::RETENTION_DAYS;
 
 use crate::{
     artifact::Artifact,
@@ -276,7 +277,7 @@ pub struct GcArgs {
     #[arg(
         long,
         env = "NIXCACHE_RETENTION_DAYS",
-        help = "按最近一次成功发布时间保留的天数 [环境变量 NIXCACHE_RETENTION_DAYS]"
+        help = "与 D1 一致，保留期固定为三天 [环境变量 NIXCACHE_RETENTION_DAYS]"
     )]
     pub retention_days: Option<u64>,
 
@@ -306,7 +307,7 @@ impl Default for GcArgs {
 
 impl GcArgs {
     pub fn resolve_retention_days(&self) -> u64 {
-        self.retention_days.unwrap_or(30)
+        self.retention_days.unwrap_or(RETENTION_DAYS)
     }
 }
 

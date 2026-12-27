@@ -2,7 +2,7 @@
 use std::cell::RefCell;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use nixcache_core::metadata::BuildIdentity;
+use nixcache_core::metadata::{BuildIdentity, MaintenanceIdentity};
 use ring::signature::{RSA_PKCS1_2048_8192_SHA256 as RS256, RsaPublicKeyComponents as RsaKey};
 use serde::Deserialize;
 use serde_json::{from_slice, from_str};
@@ -106,15 +106,43 @@ async fn verified(token: &str, now: u64) -> Result<Claims, Failure> {
     Ok(claims)
 }
 
+async fn credentials(req: &Request) -> Result<Claims, Failure> {
+    let auth = req.headers().get("Authorization")?.ok_or(Denied)?;
+    let token = auth.strip_prefix("Bearer ").ok_or(Denied)?;
+    verified(token, Date::now().as_millis() / 1000).await
+}
+
+pub(super) async fn authorize_gc(
+    req: &Request,
+    env: &Env,
+    identity: &MaintenanceIdentity,
+) -> Result<(), Failure> {
+    let claims = credentials(req).await?;
+    let workflow = env.var("NIXCACHE_GC_WORKFLOW_REF")?.to_string();
+    let repo = env.var("NIXCACHE_REPO")?.to_string();
+    let origin = req.url()?.origin().ascii_serialization();
+    if claims.workflow_ref != workflow
+        || workflow == env.var("NIXCACHE_WORKFLOW_REF")?.to_string()
+        || !workflow.starts_with(&format!("{}/.github/workflows/", claims.repository))
+        || !matches!(claims.event_name.as_str(), "workflow_dispatch" | "schedule")
+        || claims.run_id != identity.run_id
+        || claims.run_attempt != identity.run_attempt
+        || repo.is_empty()
+        || repo != identity.repo
+        || claims.aud != identity.audience(&origin, "gc")
+    {
+        return Err(Denied);
+    }
+    Ok(())
+}
+
 pub(super) async fn authorize(
     req: &Request,
     env: &Env,
     identity: &BuildIdentity,
     purpose: &str,
 ) -> Result<(), Failure> {
-    let auth = req.headers().get("Authorization")?.ok_or(Denied)?;
-    let token = auth.strip_prefix("Bearer ").ok_or(Denied)?;
-    let claims = verified(token, Date::now().as_millis() / 1000).await?;
+    let claims = credentials(req).await?;
     let workflow = env.var("NIXCACHE_WORKFLOW_REF")?.to_string();
     let repo = env.var("NIXCACHE_REPO")?.to_string();
     let origin = req.url()?.origin().ascii_serialization();

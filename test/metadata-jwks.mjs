@@ -1,8 +1,15 @@
 // 只有 cf dev 的 test 模式加载此入口。生产 Wasm 始终向 GitHub 的固定地址取公钥。
 import Metadata from '../crates/nixcache-worker/build/worker/shim.mjs';
 
+const SystemDate = Date;
+
 export default {
   fetch(request, env, ctx) {
+    // 时间由回环测试入口控制，生产入口不接受客户端提供的未来时间。
+    const clock = request.headers.get('x-test-time');
+    globalThis.Date = clock ? class extends SystemDate {
+      constructor(...args) { super(...(args.length ? args : [Number(clock) * 1000])); }
+    } : SystemDate;
     globalThis.fetch = async url => {
       if (url !== 'https://token.actions.githubusercontent.com/.well-known/jwks') {
         throw new Error('本地 Worker 不允许发起其他请求');

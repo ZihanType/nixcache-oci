@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 // 用替身记录实际交给 Cargo 的参数和环境，避免日常测试重编三个发行目标。
@@ -48,4 +49,17 @@ test('GHCR 测试工具与正式工具共用编译环境，测试功能只用于
     [...common, '--features', 'nixcache/test-ghcr', '--bin', 'nixcache'],
     [...common, '-p', 'nixcache-ghcr', '--example', 'ledger-fixture'],
   ]);
+});
+
+test('发行依赖本地回收验证，测试任务不能创建或删除线上包', () => {
+  const release = readFileSync('.github/workflows/release-and-cache.yml', 'utf8');
+  const ci = readFileSync('.github/workflows/ci.yml', 'utf8');
+  assert.doesNotMatch(release + ci, /packages: write|gh api --method DELETE|retention-ghcr/);
+  assert.match(release, /quality:\s+uses: \.\/\.github\/workflows\/ci\.yml/);
+  assert.match(release, /^  publish:\n(?: .*\n)*?    needs: \[quality,/m);
+  const [job] = ci.split(/\n  (?=[a-z-]+:\n)/).filter(section => section.includes('node test/test-retention.mjs'));
+  assert.match(job, /cachix\/install-nix-action@/);
+  assert.match(job, /name: ghcr-e2e-tools/);
+  assert.match(job, /apt-get install .*clang llvm[\s\S]+AR_wasm32_unknown_unknown: \/usr\/bin\/llvm-ar[\s\S]+CC_wasm32_unknown_unknown: \/usr\/bin\/clang[\s\S]+npm run build/);
+  assert.match(ci, /ci-success:[\s\S]*needs:[\s\S]*- metadata-access/);
 });

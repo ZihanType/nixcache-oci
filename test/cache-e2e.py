@@ -114,6 +114,8 @@ class Packages(BaseHTTPRequestHandler):
             if op == "DELETE":
                 for key, number in list(ids.items()):
                     if path == f"{api}/versions/{number}":
+                        if self.failure == "deny-nar-delete" and b"nar-v1" in manifests[key]:
+                            return self.reply(403)
                         del ids[key], manifests[key]
                         for tag, value in list(tags.items()):
                             if value == key:
@@ -206,7 +208,7 @@ downloads = []
 with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "NIXCACHE_", "GH_"))}
-    env.update(NIXCACHE_BIN=binary, NIXCACHE_LEDGER_CODEC=codec,
+    env.update(NIXCACHE_BIN=binary,
                NIXCACHE_TEST_GHCR_PORT=str(server.server_port), NIXCACHE_REPO="fixture/" + name.split("/")[0],
                NIXCACHE_REQUIRE_PRIVATE="true", GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
                GITHUB_TOKEN="fixture", GITHUB_REPOSITORY_OWNER="fixture", GITHUB_ACTOR="fixture",
@@ -242,6 +244,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         from streaming import check_streaming
         check("init")
         check_streaming(binary, env, downloads, Packages)
+        server.shutdown()
+        sys.exit(0)
+    if mode == "--retention":
+        from retention import check_retention
+        check("init")
+        check_retention(binary, env, check, Packages, writes, tags, manifests, created)
         server.shutdown()
         sys.exit(0)
     if mode == "--personal":
@@ -403,21 +411,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         server.shutdown()
         print("缓存包私有性、删包预览与原名重建检查通过。")
         sys.exit(0)
-    # 旧捕获与回收的夹具单独创建旧索引，不让正式初始化命令替测试建立旧数据。
+    # 旧捕获的夹具单独创建旧索引，不让正式初始化命令替测试建立旧数据。
     def seed_index():
         subprocess.run([codec, "seed"], env=env, check=True, timeout=40)
         writes.clear()
 
-    seed_index()
-    check("gc", "--retention-days", "3")
-    assert not writes
+    for mapping in (blobs, tags, manifests, ids):
+        mapping.clear()
     legacy = TemporaryDirectory()
     fixture = Path(legacy.name) / "index.json"
     local_service = f"http://127.0.0.1:{server.server_port}"
     env.update(TEST_READ_FIXTURE=str(fixture), ACTIONS_ID_TOKEN_REQUEST_URL=local_service + "/issuer",
                ACTIONS_ID_TOKEN_REQUEST_TOKEN="local-request", NIXCACHE_METADATA_URL=local_service)
-    subprocess.run(["node", Path(__file__).with_name("test-retention.mjs")], env=env, check=True, timeout=240)
-    assert not manifests
     # 模拟 public-nix-ci 的首次发布。两个平台共享一个输出，各自必须带独立探针。
     with TemporaryDirectory() as tmp:
         root = Path(tmp)

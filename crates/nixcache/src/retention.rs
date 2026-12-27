@@ -5,9 +5,13 @@ use std::{
     time::Instant,
 };
 
-use nixcache_core::{CoreError, retention::retention_cutoff, timestamp::precise_offset};
+use nixcache_core::{
+    CoreError, NarArtifact, NarDigest,
+    gc::{Archive, ExpiredPage, GcOperation, RETENTION_DAYS, VERSION_BATCH, Version},
+    retention::retention_cutoff,
+};
 use nixcache_ghcr::{NarReclaimStatus, RegistryCredentials, create_tokio_reqwest_client};
-use serde_json::json;
+use serde_json::{Value, from_str, json};
 use time::UtcDateTime;
 
 use crate::{
@@ -15,9 +19,8 @@ use crate::{
     error::BuilderError,
     gc_report::GcReport,
     init::check_private_package,
-    options::DEFAULT_BASELINE_TAG as BASELINE_TAG,
+    metadata::MaintenanceClient,
     progress::Progress,
-    snapshot::Snapshot,
 };
 
 pub(crate) fn private_required() -> Result<bool, BuilderError> {
@@ -59,174 +62,241 @@ async fn retained_gc(
     credentials: RegistryCredentials,
     output: &mut GcReport,
 ) -> Result<(), BuilderError> {
-    let now = UtcDateTime::now();
-    let days = args.resolve_retention_days();
-    let cutoff = retention_cutoff(now, days)?;
+    if args.max_deletions == 0 || args.resolve_retention_days() != RETENTION_DAYS {
+        return Err(invalid("回收上限必须为正，保留期固定为三天"));
+    }
     let oci = create_tokio_reqwest_client(registry, repo, credentials, true, Default::default())?;
     check_private_package(&oci).await?;
+    let metadata = MaintenanceClient::new(repo)?;
     let progress = if args.report_format == GcReportFormat::Human {
         Progress::gc_stdout().with_transport(oci.transport().clone())
     } else {
         Progress::default()
     };
-    if args.max_deletions == 0 {
-        return Err(invalid("max-deletions must be positive"));
-    }
-    let mut snapshot = Snapshot::load(&oci, BASELINE_TAG, &progress).await?;
-    let mut ledger = progress
-        .wait(
-            "读取上传时间账本",
-            oci.retention().read_ledger(&snapshot.index),
-        )
-        .await?
-        .ok_or_else(|| invalid("no committed upload ledger"))?;
-    let original = ledger.clone();
-    let (entries, expired, live) = progress
-        .wait("计算过期路径及存活引用", async {
-            let entries = snapshot.all_entries();
-            let expired = ledger.expired_hashes(&entries, days, now)?;
-            snapshot.entries.retain(|hash, _| !expired.contains(hash));
-            ledger.uploads.retain(|hash, _| !expired.contains(hash));
-            let live = snapshot
-                .all_entries()
-                .into_iter()
-                .map(|(_, entry)| entry.nar_digest)
-                .collect::<HashSet<_>>();
-            Ok::<_, BuilderError>((entries, expired, live))
-        })
+    let mut plan = progress
+        .wait("计算过期路径及存活引用", plan(&metadata))
         .await?;
-    // 两种候选共享同一次枚举。实际删除前和删除后仍重新读取版本，防止误删。
-    let versions = progress
+    let at = UtcDateTime::from_unix_timestamp(plan.at).map_err(|_| invalid("回收时间异常"))?;
+    let cutoff = retention_cutoff(at, RETENTION_DAYS)?;
+    let package_versions = progress
         .wait("枚举缓存包版本", oci.github()?.list_package_versions())
         .await?;
     progress
         .wait(
             "扫描未登记的孤立 NAR",
-            oci.retention()
-                .discover_orphan_nars(&live, &mut ledger.nars, cutoff, &versions),
-        )
-        .await?;
-    ledger
-        .retired_paths
-        .retain(|digest, _| !live.contains(digest) && ledger.nars.contains_key(digest));
-    let mut expired_paths = BTreeMap::new();
-    for (hash, entry) in &entries {
-        if !expired.contains(hash) {
-            continue;
-        }
-        let shared = live.contains(&entry.nar_digest);
-        if !shared && ledger.nars.contains_key(&entry.nar_digest) {
-            ledger
-                .retired_paths
-                .entry(entry.nar_digest.clone())
-                .or_default()
-                .insert(entry.narinfo_meta.store_path.clone());
-        }
-        let stored = ledger
-            .nars
-            .get(&entry.nar_digest)
-            .map(|artifact| artifact.compressed_size)
-            .or(entry.narinfo_meta.file_size.filter(|size| *size > 0));
-        expired_paths.insert(hash.clone(), json!({"storePath":entry.narinfo_meta.store_path, "narDigest":entry.nar_digest, "storedBytes":stored, "shared":shared}));
-    }
-    let candidates = ledger
-        .nars
-        .iter()
-        .filter(|(digest, _)| !live.contains(*digest))
-        .map(|(digest, artifact)| (digest.clone(), artifact.clone()))
-        .collect::<BTreeMap<_, _>>();
-    // 历史快照始终保留 72 小时，独立于调用方选择的路径保留天数。
-    let history_cutoff = retention_cutoff(now, 3)?;
-    let history = progress
-        .wait(
-            "确认过期历史快照",
-            oci.indexes().plan_history(
-                &snapshot.digest,
-                &versions,
-                history_cutoff,
-                args.max_deletions,
+            oci.retention().discover_orphan_nars(
+                &plan.live,
+                &mut plan.candidates,
+                cutoff,
+                &package_versions,
             ),
         )
         .await?;
-    let nar_limit = nar_budget(args.max_deletions, history.len());
-    let candidate_rows = candidates.iter().map(|(digest, artifact)| json!({"narDigest":digest,"manifestDigest":artifact.manifest_digest,"storedBytes":artifact.compressed_size,"storePaths":ledger.retired_paths.get(digest).cloned().unwrap_or_default()})).collect::<Vec<_>>();
-    output.emit(json!({"policy":"last-uploaded", "retentionDays":days, "expiredEntries":expired.len(), "expiredPaths":expired_paths.into_values().collect::<Vec<_>>(), "plannedHistoryVersions":history.len(),"candidateNarVersions":candidates.len(), "candidateNars":candidate_rows, "eligibleCompressedBytes":candidates.values().map(|artifact|artifact.compressed_size).sum::<u64>(), "maxDeletions":args.max_deletions,"dryRun":args.dry_run}));
+    let candidates = &plan.candidates;
+    let details = candidates
+        .iter()
+        .map(|(digest, artifact)| {
+            json!({
+                "narDigest":digest, "manifestDigest":artifact.manifest_digest,
+                "storedBytes":artifact.compressed_size, "storePaths":plan.retired.get(digest)
+            })
+        })
+        .collect::<Vec<_>>();
+    output.emit(
+        json!({"policy":"last-uploaded", "retentionDays":RETENTION_DAYS,
+        "expiredEntries":plan.expired.len(), "expiredPaths":plan.expired,
+        "candidateNarVersions":candidates.len(), "candidateNars":details,
+        "eligibleCompressedBytes":candidates.values().map(|a|a.compressed_size).sum::<u64>(),
+        "maxDeletions":args.max_deletions, "dryRun":args.dry_run}),
+    );
     if args.dry_run {
         return Ok(());
     }
     check_private_package(&oci).await?;
-    if !candidates.is_empty() || !history.is_empty() {
+    if !candidates.is_empty() {
         progress
             .wait(
                 "检查包版本删除权限",
                 oci.retention().check_delete_permission(),
             )
             .await?;
-    } else {
-        progress.message("无候选版本，跳过删除权限探测和版本删除");
     }
-    if !expired.is_empty() || ledger != original {
-        ledger.updated = precise_offset(UtcDateTime::now());
-        // 先提交逻辑移除和待删除路径关联；删除失败时，下轮仍能恢复路径明细。
-        snapshot
-            .publish(&oci, BASELINE_TAG, &mut ledger, None, &progress)
+    let orphans = candidates
+        .iter()
+        .filter(|(digest, _)| !plan.retired.contains_key(*digest))
+        .map(|(d, a)| (d.clone(), a.clone()))
+        .collect::<BTreeMap<_, _>>();
+    for batch in versions(&orphans)?.chunks(VERSION_BATCH) {
+        metadata
+            .gc::<()>(GcOperation::QueueOrphans(batch.to_vec()))
             .await?;
-        output.emit(json!({"event":"indexCommitted","expiredEntries":expired.len()}));
+    }
+    if !plan.expired.is_empty() {
+        let removed: usize = metadata.gc(GcOperation::Commit { at: plan.at }).await?;
+        if removed != plan.expired.len() {
+            return Err(invalid("回收期间生产索引发生变化，请重新核对"));
+        }
+        output.emit(json!({"event":"indexCommitted","expiredEntries":removed}));
     } else {
         output.emit(json!({"event":"indexUnchanged"}));
     }
-    let report = progress.wait("删除 NAR 版本并确认结果", oci.retention().reclaim_nars_with_observer(&ledger.nars, &live, nar_limit, |digest, status| {
-        if let Some(artifact) = candidates.get(digest) {
-            let status = match status { NarReclaimStatus::Deleted=>"deleted", NarReclaimStatus::AlreadyAbsent=>"already-absent" };
-            output.emit(json!({"event":"narResult","status":status,"narDigest":digest,"manifestDigest":artifact.manifest_digest,"storedBytes":artifact.compressed_size,"storePaths":ledger.retired_paths.get(digest).cloned().unwrap_or_default()}));
-        }
-    })).await?;
-    let deleted_size = report
-        .deleted
+    // 整轮外部互斥。提交后复核本批清单身份和全局存活引用，任一不符即停止。
+    let mut confirmed = candidates
         .iter()
-        .filter_map(|digest| candidates.get(digest))
-        .map(|artifact| artifact.compressed_size)
-        .sum::<u64>();
-    if !report.removed.is_empty() {
-        ledger
-            .nars
-            .retain(|digest, _| !report.removed.contains(digest));
-        ledger
-            .retired_paths
-            .retain(|digest, _| !report.removed.contains(digest));
-        ledger.updated = precise_offset(UtcDateTime::now());
-        snapshot
-            .publish(&oci, BASELINE_TAG, &mut ledger, None, &progress)
-            .await?;
+        .take(args.max_deletions)
+        .map(|(d, a)| (d.clone(), a.clone()))
+        .collect::<BTreeMap<_, _>>();
+    for batch in versions(&confirmed)?.chunks(VERSION_BATCH) {
+        let eligible: HashSet<NarDigest> =
+            metadata.gc(GcOperation::Confirm(batch.to_vec())).await?;
+        if eligible.len() != batch.len() || batch.iter().any(|v| !eligible.contains(&v.digest)) {
+            return Err(invalid("待回收归档身份或引用发生变化，请重新核对"));
+        }
     }
-    let history_deleted = progress
+    let result = progress
         .wait(
-            "删除历史快照",
-            oci.indexes()
-                .reclaim_history(&history, args.max_deletions - report.removed.len()),
+            "删除 NAR 版本并确认结果",
+            oci.retention().reclaim_nars_with_observer(
+                &confirmed,
+                &plan.live,
+                args.max_deletions,
+                |digest, status| {
+                    let artifact = &confirmed[digest];
+                    let status = match status {
+                        NarReclaimStatus::Deleted => "deleted",
+                        NarReclaimStatus::AlreadyAbsent => "already-absent",
+                    };
+                    output.emit(json!({
+                        "event":"narResult", "status":status, "narDigest":digest,
+                        "manifestDigest":artifact.manifest_digest, "storedBytes":artifact.compressed_size,
+                        "storePaths":plan.retired.get(digest)
+                    }));
+                },
+            ),
         )
         .await?;
-    output.emit(json!({"deletedHistoryVersions":history_deleted, "deletedNarVersions":report.deleted.len(),"alreadyAbsentNarVersions":report.already_absent.len(),"confirmedAbsentNarVersions":report.removed.len(),"deletedStoredBytes":deleted_size,"pendingNarVersions":report.remaining,"physicalSpaceReclamation":"registry-controlled"}));
+    let deleted_size = result
+        .deleted
+        .iter()
+        .map(|digest| confirmed[digest].compressed_size)
+        .sum::<u64>();
+    // observer 只是进度。只有在 Packages 列表复核成功后才从 D1 撤销待回收记录。
+    confirmed.retain(|digest, _| result.removed.contains(digest));
+    for batch in versions(&confirmed)?.chunks(VERSION_BATCH) {
+        let recorded: HashSet<NarDigest> = metadata.gc(GcOperation::Record(batch.to_vec())).await?;
+        if batch.iter().any(|v| !recorded.contains(&v.digest)) {
+            return Err(invalid("待回收归档登记失败"));
+        }
+    }
+    output.emit(json!({
+        "deletedNarVersions":result.deleted.len(), "alreadyAbsentNarVersions":result.already_absent.len(),
+        "confirmedAbsentNarVersions":result.removed.len(), "deletedStoredBytes":deleted_size,
+        "pendingNarVersions":candidates.len() - result.removed.len(), "physicalSpaceReclamation":"registry-controlled"
+    }));
     Ok(())
 }
 
-// 生产上限 1000 时历史快照预留 100 个，未用额度归还 NAR。小于十个时优先 NAR。
-fn nar_budget(limit: usize, history: usize) -> usize {
-    limit - (limit / 10).min(history)
+fn versions(archives: &BTreeMap<NarDigest, NarArtifact>) -> Result<Vec<Version>, BuilderError> {
+    archives
+        .iter()
+        .map(|(digest, artifact)| {
+            Ok(Version {
+                digest: digest.clone(),
+                manifest_digest: NarDigest::parse(&artifact.manifest_digest)?,
+                compressed_size: artifact.compressed_size,
+            })
+        })
+        .collect()
 }
 
-#[test]
-fn both_version_classes_can_borrow_unused_capacity() {
-    for (limit, history, nars, expected) in [
-        (1000, 2000, 2000, (900, 100)),
-        (1000, 20, 1800, (980, 20)),
-        (1000, 1200, 80, (80, 920)),
-        (1, 10, 10, (1, 0)),
-        (1, 10, 0, (0, 1)),
-    ] {
-        let n = nar_budget(limit, history).min(nars);
-        assert_eq!((n, history.min(limit - n)), expected);
+struct Plan {
+    at: i64,
+    expired: Vec<Value>,
+    live: HashSet<NarDigest>,
+    candidates: BTreeMap<NarDigest, NarArtifact>,
+    retired: BTreeMap<NarDigest, Vec<String>>,
+}
+
+async fn plan(metadata: &MaintenanceClient) -> Result<Plan, BuilderError> {
+    let mut paths: BTreeMap<NarDigest, Vec<String>> = BTreeMap::new();
+    let mut cursor = None;
+    let mut at = None;
+    let time = loop {
+        let page: ExpiredPage = metadata
+            .gc(GcOperation::Expired {
+                at,
+                after: cursor.clone(),
+            })
+            .await?;
+        if at.is_some_and(|t| t != page.at) {
+            return Err(invalid("回收截止时间不一致"));
+        }
+        at = Some(page.at);
+        if page.paths.is_empty() {
+            break page.at;
+        }
+        for row in page.paths {
+            if cursor.as_ref().is_some_and(|prev| prev >= &row.store_hash) {
+                return Err(invalid("待回收路径顺序异常"));
+            }
+            cursor = Some(row.store_hash);
+            paths.entry(row.digest).or_default().push(row.path);
+        }
+    };
+    let mut plan = Plan {
+        at: time,
+        expired: Vec::new(),
+        live: HashSet::new(),
+        candidates: BTreeMap::new(),
+        retired: BTreeMap::new(),
+    };
+    let mut after = None;
+    loop {
+        let page: Vec<Archive> = metadata
+            .gc(GcOperation::Inventory {
+                at: time,
+                after: after.clone(),
+            })
+            .await?;
+        if page.is_empty() {
+            break;
+        }
+        for row in page {
+            let digest = row.digest;
+            if after.as_ref().is_some_and(|prev| prev >= &digest) || row.compressed_size == 0 {
+                return Err(invalid("待回收归档描述异常"));
+            }
+            after = Some(digest.clone());
+            let removed = paths.remove(&digest).unwrap_or_default();
+            if row.ref_count < removed.len() {
+                return Err(invalid("归档引用数异常"));
+            }
+            let shared = row.ref_count > removed.len() || row.waiting != 0;
+            for path in &removed {
+                plan.expired
+                    .push(json!({"storePath":path, "narDigest":digest,
+                    "storedBytes":row.compressed_size, "shared":shared}));
+            }
+            if shared {
+                plan.live.insert(digest);
+            } else {
+                let mut retired: Vec<String> = from_str(row.retired.as_deref().unwrap_or("[]"))?;
+                retired.extend(removed);
+                plan.retired.insert(digest.clone(), retired);
+                plan.candidates.insert(
+                    digest,
+                    NarArtifact {
+                        manifest_digest: row.manifest_digest.into_inner(),
+                        compressed_size: row.compressed_size,
+                    },
+                );
+            }
+        }
     }
+    if !paths.is_empty() {
+        return Err(invalid("待回收路径缺少归档描述"));
+    }
+    Ok(plan)
 }
 
 pub(crate) fn invalid(details: &str) -> BuilderError {

@@ -1,4 +1,5 @@
 //! 只处理经认证的元数据请求，归档始终由客户端直接访问 GHCR。
+mod gc;
 mod oidc;
 mod publication;
 
@@ -137,13 +138,13 @@ async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
     if req.method() != Method::Post {
         return Ok(Response::error("Not found", 404)?);
     }
-    // 身份仅含仓库名、轮次、分支与输入摘要。发布另为大型引用集合留出 256 KiB。
+    // 身份仅含仓库名、轮次、分支与输入摘要。发布和回收为引用集合与受控归档批次留出 256 KiB。
     let route = req.path();
     let limit = match route.as_str() {
         "/v1/index" | "/v1/changes" | "/v1/lookup" | "/v1/publish-status" | "/v1/publish-close" => {
             4096
         }
-        "/v1/publish" | "/v1/prepare" | "/v1/official" => 256 * 1024,
+        "/v1/gc" | "/v1/publish" | "/v1/prepare" | "/v1/official" => 256 * 1024,
         "/v1/batch" => BATCH_LIMIT * 256 * 1024,
         _ => return Ok(Response::error("Not found", 404)?),
     };
@@ -164,6 +165,9 @@ async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
         let body: PublicationBatch = from_slice(&bytes).map_err(|_| Denied)?;
         oidc::authorize(&req, &env, &body.identity, "publish").await?;
         return publication::batch(&env, body).await;
+    }
+    if route == "/v1/gc" {
+        return gc::handle(&req, &env, &bytes).await;
     }
     if route == "/v1/prepare" {
         let body: PrepareRequest = from_slice(&bytes).map_err(|_| Denied)?;

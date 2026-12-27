@@ -194,7 +194,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '26'
-      - name: 在回环地址验证建包、签名、跨平台发布、代理和回收
+      - name: 在回环地址验证建包、签名、跨平台发布和代理
         run: |
           chmod +x test-tools/*
           bash test/test-ghcr-config.sh test-tools/nixcache-x86_64-linux
@@ -243,13 +243,14 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: ghcr-e2e-tools
-          path: streaming-tools
-      - name: 用本地 Worker、回环 GHCR 与空 Store 验证构建期间发布
+          path: loopback
+      - name: 用真实 Nix、本地 Worker、D1 与回环归档服务验证构建期间发布和回收
         env:
-          NIXCACHE_BIN: ${{ github.workspace }}/streaming-tools/nixcache-x86_64-linux
+          NIXCACHE_BIN: ${{ github.workspace }}/loopback/nixcache-x86_64-linux
         run: |
           chmod +x "$NIXCACHE_BIN"
           node test/streaming.mjs
+          node test/test-retention.mjs
 
   ci-success:
     name: 3. CI Success Gate

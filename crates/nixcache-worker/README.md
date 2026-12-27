@@ -25,6 +25,7 @@ env NIXCACHE_BIN="$target/debug/nixcache" npm test
 | --- | --- | --- |
 | `NIXCACHE_D1_ID` | Worker | 已单独创建的数据库 UUID，绑定名为 `DB` |
 | `NIXCACHE_WORKFLOW_REF` | Worker | 受信工作流的完整引用，如 `owner/ci/.github/workflows/build.yml@refs/heads/main` |
+| `NIXCACHE_GC_WORKFLOW_REF` | Worker | 回收专用工作流的完整引用，如 `owner/ci/.github/workflows/gc.yml@refs/heads/main`。未配置时拒绝回收 |
 | `NIXCACHE_REPO` | 两端 | 目标缓存仓库，使用小写 `owner/repo` |
 | `NIXCACHE_PUBLIC_KEY` | 两端 | 固定的 Nix 缓存签名公钥。发布方从私钥推导公钥并核对，Worker 和只读代理分别验签 |
 | `NIXCACHE_SIGNING_KEY_FILE` | 发布作业 | 仅原生签名进程使用的私钥文件。也可传 `--signing-key-file` |
@@ -71,6 +72,14 @@ Action 将 `NIXCACHE_BUILD_SESSION` 和禁用未命中缓存的 Nix 配置留给
 
 即使构建失败，也应在收尾捕获之前执行 `drain` 操作。它通过独立的本机控制通道等待所有已接收的通知处理完毕，保留 HTTP 读取服务，最后运行 `stop`。暂时故障会重试，持续中断记为待补漏，签名或内容错误使排空失败。私有会话目录中的 `stream.jsonl` 保留每条路径的上传摘要和时间，`drained.json` 汇总排空窗口和各状态数量。待发布不代表已经可读。这些文件不能用于授权路径，禁止公开上传。作业上传字节单独记入 `nixcache-uploads/stream.jsonl`。
 
+## 三天保留和回收
+
+`POST /v1/gc` 只接受独立回收工作流的手动和定时运行。受众用途为 `gc`，绑定服务地址、缓存仓库、Run ID 和 Run Attempt。维护身份不读写构建输入，不受私有来源分支配置影响。Worker 不调度任务，也不接受 GitHub 包令牌。
+
+按 [ADR-0032](../../docs/adr/0032-protect-reachable-private-dependencies.md)，本轮使用 Worker 给出的固定 UTC 秒。D1 从所有尚在保留期的条目递归保护私有依赖，恰好满三天仍保留。预览只读。逻辑移除时重新计算受保护集合，生产索引、引用、账本、增量删除游标和待回收记录在同一个事务中更新。中断后的下轮重新核实当前引用，成功重新发布会撤销旧待回收记录。恢复元数据时清空 `pending_reclaims`，重新核对存活引用与实际归档后再开放 GC。
+
+原生工具从 GHCR 和 GitHub Packages 核实归档、版本和孤立清单的创建时间，按受控版本删除。D1 复核时保护其他平台仍在使用或尚在等待依赖的归档。版本删除后，原生工具再次检查包版本列表，确认后才登记结果。已不存在的版本不计入本次删除量。完整使用说明见[查询与回收](../../docs/operations.md#查询与回收)。
+
 ## 本地发布验证
 
 按上文构建本地 Worker 后，在仓库根目录运行以下 fish 命令。它使用真实 Nix、临时签名密钥、回环 GHCR 与本地 D1，验证并发提交、响应丢失、中断、签名与内容冲突，以及独立空 Store 的复制和验签。
@@ -82,6 +91,7 @@ and env NIXCACHE_BIN="$target/debug/nixcache" node test/device.mjs
 and env NIXCACHE_BIN="$target/debug/nixcache" node test/publish-one.mjs
 and env NIXCACHE_BIN="$target/debug/nixcache" node test/publish-closure.mjs
 and env NIXCACHE_BIN="$target/debug/nixcache" node test/streaming.mjs
+and env NIXCACHE_BIN="$target/debug/nixcache" node test/test-retention.mjs
 ```
 
 闭包验证使用独立 Store 测试跨机接手和取消后的读取。Nix 的整组 `copy` 会拒绝引用环，因此环形样例单独登记在临时 Store，逐路径从只读代理验签、下载和恢复。官方样例使用实际签名的路径元数据，查询地址在测试构建中固定为回环服务。

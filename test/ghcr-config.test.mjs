@@ -61,6 +61,9 @@ test('旧清理参数会失败，非清理入口不受影响', () => {
 
 test('GC Action 权限探测与试运行互斥', () => {
   const yaml = readFileSync('actions/gc/action.yml', 'utf8');
+  assert.match(yaml, /retention-days:\n(?:.*\n)*?    default: '3'/);
+  assert.match(yaml, /NIXCACHE_METADATA_URL: .*inputs.metadata-url/);
+  assert.doesNotMatch(yaml, /HistoryVersions|历史快照/);
   const command = yaml.split('    - name: Run Garbage Collection\n')[1]
     .split('\n    - name:')[0].split('      run: |\n')[1];
   function run(checkPermissions, dryRun) {
@@ -68,7 +71,7 @@ test('GC Action 权限探测与试运行互斥', () => {
       encoding: 'utf8',
       env: {
         PATH: process.env.PATH, GITHUB_ACTION_PATH: 'actions/gc', METRICS: 'false', NIXCACHE_METADATA_CACHE_DIR: '.',
-        RUNNER_TEMP: process.env.TMPDIR || "/tmp", GITHUB_OUTPUT: "/dev/null", NIXCACHE_MAX_DELETIONS: '100', NIXCACHE_RETENTION_DAYS: '30',
+        RUNNER_TEMP: process.env.TMPDIR || "/tmp", GITHUB_OUTPUT: "/dev/null", NIXCACHE_MAX_DELETIONS: '100', NIXCACHE_RETENTION_DAYS: '3',
         NIXCACHE_CHECK_PERMISSIONS: checkPermissions, DRY_RUN_INPUT: dryRun,
       },
     });
