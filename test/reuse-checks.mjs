@@ -12,7 +12,7 @@ export function measure(total, delta) {
   total.written += delta.written;
 }
 
-function access({issuer, requestToken, url, claims}, identity) {
+export function access({issuer, requestToken, url, claims}, identity) {
   return async (route, purpose, data, headers = {}) => {
     const digest = createHash('sha256');
     const fields = [url, identity.repo, identity.run_id, identity.run_attempt];
@@ -221,4 +221,14 @@ async function checkRerun(t,service,old,items) {
   assert.equal((await at(next,deadline+1)('renew','renew',request)).value,now);
   t.diagnostic('跨日样本登记 '+JSON.stringify(result.cost)+'，续期 '+JSON.stringify(renewal.cost)+
     '，过期操作清理 '+JSON.stringify(expired.value.cleanup));
+}
+
+// 重放构建者实际登记的官方和私有指纹，核对隔离是否阻断两种复用入口。
+export async function checkBlocked(service, identity, items) {
+  const call = access(service, identity);
+  const batch_id = createHash('sha256').update(JSON.stringify(items)).digest('hex');
+  const batch = await call('reuse','publish',{identity,batch_id,items});
+  const results = batch.value.map(result => result.Ok);
+  for (const item of items) results.push((await call('prepare','publish',{identity,...item})).value);
+  return results.every(row => row?.published === null && row.official === null && !row.pending);
 }

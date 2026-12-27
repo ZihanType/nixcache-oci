@@ -101,6 +101,12 @@ Action 将 `NIXCACHE_BUILD_SESSION` 和禁用未命中缓存的 Nix 配置留给
 
 `POST /v1/verify` 独立校验只读用途的 OIDC 令牌，核对原输入、来源、续期时间及摘要。首次冻结后 24 小时内可从同次运行的后续尝试恢复，既不登记新轮次也不刷新保留时间。验收只读取原归档。材料失效或归档丢失时重新构建。详见[操作手册](../../docs/operations.md#冻结和重试)。
 
+## 传播缓存隔离
+
+应用迁移 `0016_dependency_isolation.sql` 时会补齐既有故障的反向引用。确认新增故障时，Worker 从跨平台共用该归档的路径出发，遍历私有和官方引用边，按路径与归档去重。读取、复用预检和发布只查询可见的依赖，保留账本及原始引用继续用于回收。首次撤下和最后一处缺失修复时更新路径的增量游标。
+
+只有独立修复身份可向 `POST /v1/repair` 提交解除请求。原生工具先复核原始正文、压缩归档和清单，Worker 再核对当前签名条目、归档身份、原冻结记录和故障来源。解除操作只移除同一归档造成的隔离。见[独立复核缺失归档](../../docs/operations.md#独立复核缺失归档)。
+
 ## 三天保留和回收
 
 `POST /v1/gc` 只接受独立回收工作流的手动和定时运行。受众用途为 `gc`，绑定服务地址、缓存仓库、Run ID 和 Run Attempt。维护身份不读写构建输入，不受私有来源分支配置影响。Worker 不调度任务，也不接受 GitHub 包令牌。
@@ -126,6 +132,7 @@ and env NIXCACHE_BIN="$target/debug/nixcache" node test/device.mjs
 and env NIXCACHE_BIN="$target/debug/nixcache" node test/publish-one.mjs
 and env NIXCACHE_BIN="$target/debug/nixcache" node test/publish-closure.mjs
 and env NIXCACHE_BIN="$target/debug/nixcache" node test/streaming.mjs
+and env NIXCACHE_BIN="$target/debug/nixcache" node test/isolation.mjs
 and env NIXCACHE_BIN="$target/debug/nixcache" node test/test-retention.mjs
 and env NIXCACHE_BIN="$target/debug/nixcache" node test/recovery.mjs
 ```

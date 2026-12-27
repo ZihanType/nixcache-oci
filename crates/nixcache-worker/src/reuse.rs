@@ -164,7 +164,7 @@ pub(super) async fn register(env: &Env, batch: ReuseBatch) -> Result<Response, F
                    SELECT 1 FROM json_each(?4) path
                    WHERE CASE path.type
                       WHEN 'integer' THEN (SELECT version FROM index_changes WHERE store_hash = path.key)
-                      ELSE (SELECT entry ->> '$.narinfo_meta.signature' FROM official_substitutes
+                      ELSE (SELECT entry ->> '$.narinfo_meta.signature' FROM visible_official
                             WHERE store_hash = path.key)
                    END IS NOT path.value
                )

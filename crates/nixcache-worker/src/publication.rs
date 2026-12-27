@@ -72,7 +72,9 @@ pub(super) fn operation(
              UNION ALL
              SELECT fingerprint FROM pending_publications
              WHERE run_id = ?1 AND run_attempt = ?2 AND store_hash = ?3
-          ) WHERE (NOT ?6 OR fingerprint != ?5 OR EXISTS (
+          ) WHERE (fingerprint != ?5 OR (NOT ?6 AND NOT EXISTS (
+             SELECT 1 FROM isolated_paths WHERE store_hash = ?3
+         )) OR EXISTS (
              SELECT 1 FROM visible_index WHERE store_hash = ?3
          ))
             AND EXISTS (SELECT 1 FROM ci_rounds WHERE run_id = ?1 AND run_attempt = ?2 AND closed_at IS NULL)
@@ -116,7 +118,7 @@ async fn submit(
     writes.push(
         db.prepare(
             "SELECT closed_at, coalesce(
-                 (SELECT entry FROM official_substitutes WHERE store_hash = ?3),
+                 (SELECT entry FROM visible_official WHERE store_hash = ?3),
                  (SELECT entry FROM pending_publications WHERE run_id = ?1 AND run_attempt = ?2
                      AND store_hash = ?3 AND manifest_digest IS NULL)) AS official,
                  (SELECT fingerprint FROM pending_publications

@@ -1,7 +1,10 @@
 //! 仅独立受信作业能提交重新核实的缺失。Worker 不持有 GHCR 凭据或归档正文。
 use nixcache_core::{
     IndexEntry,
-    metadata::{RepairOperation::Isolate, RepairRequest, verified_content},
+    metadata::{
+        RepairOperation::{Isolate, Release},
+        RepairRequest, verified_content,
+    },
 };
 use serde_json::{from_slice, from_str};
 use worker::{Request, Response};
@@ -32,7 +35,7 @@ pub(super) async fn handle(req: &Request, env: &Env, bytes: &[u8]) -> Result<Res
     let size = entry.narinfo_meta.file_size.ok_or(Denied)?.to_string();
     let current = db
         .prepare(
-            "SELECT p.entry FROM visible_index p JOIN upload_ledger l USING(store_hash)
+            "SELECT p.entry FROM production_index p JOIN upload_ledger l USING(store_hash)
          JOIN archives a ON a.digest = l.digest
          WHERE p.store_hash = ?1 AND a.digest = ?2 AND a.compressed_size = ?3
            AND p.manifest_digest = ?4 AND a.manifest_digest = ?4",
@@ -52,6 +55,34 @@ pub(super) async fn handle(req: &Request, env: &Env, bytes: &[u8]) -> Result<Res
         return Ok(Response::from_json(&false)?);
     }
 
+    // 复核需要看到仍在隔离中的条目。解除时再次限定原冻结记录、故障来源和当前路径身份，
+    // 防止旧报告或不同压缩版本解除其他故障。级联删除只开放已无缺口的路径。
+    if matches!(report.operation, Release) {
+        let removed = db.prepare(
+            "DELETE FROM archive_faults
+             WHERE digest = ?1 AND manifest_digest = ?2 AND compressed_size = ?3
+               AND source_run = ?4 AND snapshot_round = ?5
+               AND snapshot_digest = ?6 AND frozen_at = ?7
+               AND EXISTS (
+                   SELECT 1 FROM production_index p JOIN upload_ledger l USING(store_hash)
+                   WHERE p.store_hash = ?8 AND p.entry = ?9 AND p.manifest_digest = ?2 AND l.digest = ?1
+               ) AND EXISTS (
+                   SELECT 1 FROM verification_snapshots
+                   WHERE run_id = ?4 AND run_attempt = ?5 AND digest = ?6 AND frozen_at = ?7 AND status = 'frozen'
+               ) RETURNING digest",
+        ).bind(&[
+            entry.nar_digest.as_str().into(),
+            report.archive.manifest_digest.as_str().into(),
+            size.as_str().into(),
+            id.run_id.as_str().into(),
+            source.round.to_string().into(),
+            source.digest.as_str().into(),
+            report.frozen_at.to_string().into(),
+            hash.as_str().into(),
+            raw.into(),
+        ])?.first::<String>(Some("digest")).await?;
+        return Ok(Response::from_json(&removed.is_some())?);
+    }
     let Isolate {
         blob_missing,
         manifest_missing,

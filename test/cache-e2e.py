@@ -234,6 +234,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         check_observations(binary, env, downloads)
         server.shutdown()
         sys.exit(0)
+    if mode == "--isolation":
+        from isolation import check_isolation
+        check("init")
+        check_isolation(binary, env, check, Packages, blobs, writes)
+        server.shutdown()
+        sys.exit(0)
     if mode == "--finish-round":
         from finish_round import check_finish
         check("init")
@@ -280,7 +286,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     if mode == "--personal":
         check("init")
         writes.clear()
-        check_personal_proxy(binary, env, check, writes)
+        check_personal_proxy(binary, env, check, writes, Packages)
         assert not writes
         server.shutdown()
         sys.exit(0)

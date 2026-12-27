@@ -465,7 +465,7 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs, tags):
         assert failed["faults"]["conflict"] == 1 and failed["streamBytes"] > 0
         blobs[shared] = original_body
 
-        # 验收与修复属于不同运行。独立代理应只停止提供共用失效归档的三个路径。
+        # 验收与修复属于不同运行。独立代理停止提供共用失效归档的三个路径及其运行时引用方。
         del env["NIXCACHE_SYSTEM"], env["NIXCACHE_INPUT_ID"]
         report_path = root / "missing.enc"
         del blobs[shared]
@@ -488,7 +488,7 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs, tags):
             with proxy(binary, env) as (_, query):
                 for platform in roles.values():
                     for key, stored in platform["capture"]["private"].items():
-                        if stored["entry"]["nar_digest"] == shared:
+                        if stored["entry"]["nar_digest"] == shared or stored["entry"]["name"] == "sample-runtime":
                             assert query(key + ".narinfo") == shared_status
                         elif stored["entry"]["name"] == "pure":
                             assert query(key + ".narinfo") == 200

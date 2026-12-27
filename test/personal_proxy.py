@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 import time
 
 
-def check_personal_proxy(binary, env, check, writes):
+def check_personal_proxy(binary, env, check, writes, packages):
     first, second = env.pop("TEST_FIRST"), env.pop("TEST_SECOND")
     key = env.pop("TEST_PUBLIC_KEY")
     metadata = env.pop("TEST_METADATA")
@@ -88,7 +88,11 @@ except HTTPError:
 
         def produce(name):
             source = root / name
-            source.write_text(root.name + name)
+            if name == "beta":
+                # 让压缩结果超过分段阈值 8 MiB，同一 URL 同时测普通 Range 与自动分段。
+                source.write_bytes(os.urandom(9 * 1024 * 1024))
+            else:
+                source.write_text(root.name + name)
             return subprocess.check_output(["nix-store", "--add", source], env=env, text=True).strip()
 
         def publish(path):
@@ -131,9 +135,9 @@ except HTTPError:
                     password = netrc.read_text().split()[-1]
                     auth = b64encode(f"nixcache:{password}".encode()).decode()
 
-                    def request(path, status=200, method="GET"):
+                    def request(path, status=200, method="GET", **headers):
                         client = HTTPConnection("127.0.0.1", port, timeout=10)
-                        client.request(method, path, headers={"Authorization": "Basic " + auth})
+                        client.request(method, path, headers={"Authorization": "Basic " + auth, **headers})
                         response = client.getresponse()
                         data = response.read()
                         client.close()
@@ -177,6 +181,7 @@ except HTTPError:
             for read in (a, b):
                 state = json.loads(read("/_status"))
                 assert state["remote_connected"] and state["baseline_entries"] == 1
+                assert state["index_ttl"] == 300
                 assert a_path.encode() in read("/private/" + ha + ".narinfo")
             missing = "/private/" + hb + ".narinfo"
             action("hold")
@@ -198,7 +203,20 @@ except HTTPError:
                 assert b"other-1:fixture" in read(missing)
                 state = json.loads(read("/_status"))
                 assert state["baseline_entries"] == 1 and state["total_unique_entries"] == 2
+            # 即使尚在 300 秒内，下载发现归档缺失也要立即追赶索引。
+            # 仍在提供的归档遇到故障必须报错，仅在确认撤下后沿用未命中策略。
+            nar = "/private/nar/" + hb + ".nar.zst"
+            packages.failure = "missing"
+            seen = len(action("observe")["calls"])
+            a(nar, 502, Range="bytes=0-1")
+            assert len(action("observe")["calls"]) > seen
             action("delete/" + hb)
+            for read, headers in ((a, {"Range": "bytes=0-1"}), (b, {})):
+                read(nar, 404, **headers)
+                assert json.loads(read("/_status"))["index_entries"] == 1
+            packages.failure = None
+            assert not writes and action("observe")["misses"] == 0
+            assert set(action("observe")["calls"]) == {"/v1/changes"}
             for read in (a, b):
                 read("/_refresh", method="POST")
                 read(missing, 404)

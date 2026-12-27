@@ -6,7 +6,7 @@ FROM ci_rounds r CROSS JOIN json_each(?3) AS path
 LEFT JOIN visible_index p ON p.store_hash = path.value
 LEFT JOIN index_changes c ON c.store_hash = p.store_hash
 LEFT JOIN upload_ledger l ON l.store_hash = p.store_hash
-LEFT JOIN official_substitutes o ON o.store_hash = path.value
+LEFT JOIN visible_official o ON o.store_hash = path.value
 LEFT JOIN pending_publications w ON w.run_id = ?1 AND w.run_attempt = ?2
     AND w.store_hash = path.value AND w.expires_at > unixepoch()
 WHERE r.run_id = ?1 AND r.run_attempt = ?2 AND r.closed_at IS NULL

@@ -15,6 +15,7 @@ node test/device.mjs
 node test/publish-one.mjs
 node test/publish-closure.mjs
 node test/streaming.mjs
+node test/isolation.mjs
 node test/test-retention.mjs
 node test/recovery.mjs
 node test/usage.mjs

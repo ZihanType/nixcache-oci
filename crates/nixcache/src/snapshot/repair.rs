@@ -3,7 +3,7 @@ use std::path::Path;
 
 use nixcache_core::metadata::{
     Private,
-    RepairOperation::{Check, Isolate},
+    RepairOperation::{Check, Isolate, Release},
     RepairReport, SnapshotRequest,
 };
 use serde::Serialize;
@@ -27,6 +27,7 @@ use crate::{
 #[derive(Default, Serialize)]
 struct Summary {
     isolated: usize,
+    released: usize,
     skipped: usize,
     authentication: usize,
     timeout: usize,
@@ -138,7 +139,12 @@ pub(super) async fn confirm(
             continue;
         }
         if body == Present && (manifest == Present || fault.manifest != Missing) {
-            summary.skipped += 1;
+            // 只有原清单、压缩及原始正文均已核实才能解除对应的故障。
+            if head == Present && manifest == Present && client.repair(report(Release)).await? {
+                summary.released += 1;
+            } else {
+                summary.skipped += 1;
+            }
             continue;
         }
         if client

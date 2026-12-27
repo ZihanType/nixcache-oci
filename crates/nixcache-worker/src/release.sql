@@ -17,13 +17,15 @@ candidates AS MATERIALIZED (
 -- 先找缺失外部依赖的节点，沿反向引用标出受影响的整组产物。
 -- 关联查询分别走私有与官方主键，避免 SQLite 为联合视图扫描两张完整表。
 blocked(store_hash) AS (
+    SELECT c.store_hash FROM candidates c JOIN archive_faults f ON f.digest = c.entry ->> '$.nar_digest'
+    UNION
     SELECT c.store_hash FROM candidates c, json_each(c.entry, '$.narinfo_meta.references') ref
     WHERE NOT EXISTS (
-        SELECT 1 FROM production_index
+        SELECT 1 FROM visible_index
         WHERE store_hash = substr(ref.value, 1, 32)
           AND entry ->> '$.narinfo_meta.store_path' = '/nix/store/' || ref.value
     ) AND NOT EXISTS (
-        SELECT 1 FROM official_substitutes
+        SELECT 1 FROM visible_official
         WHERE store_hash = substr(ref.value, 1, 32)
           AND entry ->> '$.narinfo_meta.store_path' = '/nix/store/' || ref.value
     ) AND NOT EXISTS (

@@ -15,7 +15,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryStreamExt, stream};
-use nixcache_ghcr::{OciClient, ReqwestTransport, range::validate_partial};
+use nixcache_ghcr::{OciClient, OciError, ReqwestTransport, range::validate_partial};
 use reqwest::Client;
 use ring::digest::{Context, SHA256};
 use tokio::{
@@ -27,6 +27,7 @@ use tracing::{error, info, warn};
 
 use super::{
     error::ProxyIndexError,
+    index::CacheIndex,
     partial::{Archive, Store},
 };
 use crate::receipt::nix32;
@@ -48,7 +49,12 @@ pub(super) struct Downloads {
 
 #[derive(Clone)]
 pub(super) enum Source {
-    Private(Arc<OciClient<ReqwestTransport>>, String),
+    Private {
+        client: Arc<OciClient<ReqwestTransport>>,
+        digest: String,
+        index: CacheIndex,
+        name: String,
+    },
     Official(Client, String),
 }
 
@@ -64,17 +70,35 @@ impl Source {
         let mut request = HeaderMap::new();
         request.insert(RANGE, format!("bytes={start}-{end}").parse().unwrap());
         match self {
-            Self::Private(client, digest) => {
-                let response = client
-                    .blobs()
-                    .stream_range(digest, &request)
-                    .await
-                    .map_err(|e| match ProxyIndexError::from_read(&e) {
-                        ProxyIndexError::Integrity => {
-                            io::Error::new(ErrorKind::InvalidData, "归档校验失败")
-                        }
-                        _ => failed(),
-                    })?;
+            Self::Private {
+                client,
+                digest,
+                index,
+                name,
+            } => {
+                let response = match client.blobs().stream_range(digest, &request).await {
+                    Ok(response) => response,
+                    // 后续分段也要刷新。若已交付响应头，只能中断当前流，下次请求按新索引处理。
+                    Err(OciError::BlobNotFound { .. }) => {
+                        return Err(match index.confirm_missing(name).await {
+                            Ok(()) => io::Error::new(ErrorKind::NotFound, "归档已撤下"),
+                            Err(ProxyIndexError::Integrity) => {
+                                io::Error::new(ErrorKind::InvalidData, "索引校验失败")
+                            }
+                            Err(_) => {
+                                io::Error::new(ErrorKind::ConnectionAborted, "无法确认归档状态")
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        return Err(match ProxyIndexError::from_read(&e) {
+                            ProxyIndexError::Integrity => {
+                                io::Error::new(ErrorKind::InvalidData, "归档校验失败")
+                            }
+                            _ => failed(),
+                        });
+                    }
+                };
                 collect(
                     response.status,
                     &request,
@@ -193,7 +217,14 @@ impl Transfer {
                     return Ok((Payload::Range(data), permit));
                 }
                 Ok(Ok(full)) => return Ok((full, permit)),
-                Ok(Err(err)) if err.kind() == ErrorKind::InvalidData => return Err(err),
+                Ok(Err(err))
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::InvalidData | ErrorKind::NotFound | ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    return Err(err);
+                }
                 _ => continue,
             }
         }
@@ -345,7 +376,20 @@ mod tests {
     };
 
     use super::*;
-    use crate::server::partial::clear;
+    use crate::server::{live::LiveIndex, partial::clear};
+
+    fn private(client: OciClient<ReqwestTransport>, digest: ContentDigest) -> Source {
+        Source::Private {
+            client: Arc::new(client),
+            digest: digest.as_str().to_owned(),
+            index: CacheIndex::new(
+                LiveIndex::fixture("test", Default::default()),
+                vec![],
+                Duration::ZERO,
+            ),
+            name: "00000000000000000000000000000000.nar.zst".into(),
+        }
+    }
 
     fn key(data: &[u8]) -> String {
         nix32(&format!(
@@ -418,7 +462,7 @@ mod tests {
         .unwrap();
         let data = vec![42; PART as usize + 1];
         let digest = ContentDigest::from_bytes(&data);
-        let source = Source::Private(Arc::new(client), digest.as_str().to_owned());
+        let source = private(client, digest);
         let total = data.len() as u64;
         Mock::given(method("GET"))
             .respond_with(move |req: &Request| {
@@ -487,7 +531,7 @@ mod tests {
             .mount(&server)
             .await;
         let digest = ContentDigest::from_bytes(&data);
-        let source = Source::Private(Arc::new(client), digest.as_str().to_owned());
+        let source = private(client, digest);
         let body = Downloads::new(Some(store))
             .body(source, key(&data), total, |_| {})
             .await

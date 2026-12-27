@@ -285,6 +285,7 @@ async fn segmented(
         .await;
     let body = match result {
         Ok(body) => body,
+        Err(e) if e.kind() == ErrorKind::NotFound => return StatusCode::NOT_FOUND.into_response(),
         Err(e) if e.kind() == ErrorKind::InvalidData => {
             return read_failure(health, &ProxyIndexError::Integrity);
         }
@@ -353,10 +354,12 @@ async fn serve_nar(
             && let Some(total) = size.filter(|len| *len >= THRESHOLD)
             && let Ok(expected) = nix32(digest.as_str())
         {
-            let source = Source::Private(
-                Arc::new(state.oci_client.clone()),
-                digest.as_str().to_owned(),
-            );
+            let source = Source::Private {
+                client: Arc::new(state.oci_client.clone()),
+                digest: digest.as_str().to_owned(),
+                index: state.index.clone(),
+                name: nar_name,
+            };
             return observe(
                 segmented(
                     downloads,
@@ -397,6 +400,12 @@ async fn serve_nar(
                     traffic.0.fetch_add(b.len() as u64, Ordering::Relaxed);
                 }));
                 return observe((resp.status, headers, body).into_response());
+            }
+            Err(OciError::BlobNotFound { .. }) => {
+                return match state.index.confirm_missing(&nar_name).await {
+                    Ok(()) => StatusCode::NOT_FOUND.into_response(),
+                    Err(error) => read_failure(health.as_ref(), &error),
+                };
             }
             Err(OciError::BlobDownloadFailed(StatusCode::RANGE_NOT_SATISFIABLE)) => {
                 return StatusCode::RANGE_NOT_SATISFIABLE.into_response();

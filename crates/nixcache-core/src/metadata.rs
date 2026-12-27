@@ -151,6 +151,8 @@ pub struct RepairReport {
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum RepairOperation {
     Check,
+    /// 原冻结快照对应的正文和受控清单均已重新核实。
+    Release,
     Isolate {
         blob_missing: bool,
         manifest_missing: bool,

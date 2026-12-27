@@ -60,6 +60,17 @@ impl CacheIndex {
             .filter(|entry| entry.nar_basename() == name))
     }
 
+    // GHCR 的缺失不能单独证明隔离。跳过命中有效期，以最新已验签视图裁定。
+    pub(super) async fn confirm_missing(&self, name: &str) -> Result<(), ProxyIndexError> {
+        self.force_refresh().await?;
+        let request = NarRequest::new(name);
+        let hash = request.hash().ok_or(ProxyIndexError::Integrity)?;
+        if self.live.current(hash)?.is_some() {
+            return Err(ProxyIndexError::Unavailable);
+        }
+        Ok(())
+    }
+
     pub(super) fn public_key(&self) -> &str {
         &self.live.key
     }
