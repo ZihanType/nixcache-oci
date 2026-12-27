@@ -18,7 +18,7 @@ use tokio::{
 
 use super::{AuthorizedOutput, BuildSession, ProxyError, now};
 use crate::{
-    metadata::{MetadataError, PUBLICATION_WINDOW},
+    metadata::{MetadataError, REUSE_WINDOW},
     nix::{ParallelExportConfig, STORE_PATH_BATCH_SIZE},
     publish::{LARGE_NAR, Publication, PublishError, Publisher},
 };
@@ -111,8 +111,8 @@ pub(super) async fn consume(
     let route = async move {
         while let Some(event) = events.recv().await {
             append(&mut report, &event)?;
-            // 官方证明无需传输正文，不能让大 NAR 的排队拖延本机已有的证明。
-            let queue = if event.official {
+            // 复用登记与官方证明一般无需传输正文，不能让大 NAR 的排队拖延本机已有的证明。
+            let queue = if event.official || event.covered {
                 &proof
             } else if event.item.nar_size >= LARGE_NAR {
                 &large
@@ -126,7 +126,7 @@ pub(super) async fn consume(
     // 每台机器单独给大归档保留一路，不能让它占满全部导出槽位。并发依据见 Worker README。
     let (_, _, _, _, summary) = try_join!(
         route,
-        upload(proofs, publisher, PUBLICATION_WINDOW, done.clone()),
+        upload(proofs, publisher, REUSE_WINDOW, done.clone()),
         upload(
             ordinary,
             publisher,

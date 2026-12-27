@@ -47,6 +47,8 @@ pub enum Route {
     Recover,
     #[strum(serialize = "/v1/batch")]
     Batch,
+    #[strum(serialize = "/v1/reuse")]
+    Reuse,
     #[strum(serialize = "/v1/renew")]
     Renew,
 }
@@ -67,6 +69,7 @@ impl Route {
             | Self::Close => 4096,
             Self::Gc | Self::Publish | Self::Prepare | Self::Official => ENTRY,
             Self::Batch | Self::Recover => BATCH_LIMIT * ENTRY,
+            Self::Reuse => REUSE_LIMIT * ENTRY,
             // D1 绑定单个值最大 2 MiB。只传上轮复用路径的去重哈希。
             Self::Renew => 2 * 1024 * 1024,
         }
@@ -75,9 +78,12 @@ impl Route {
     pub fn purpose(self) -> Option<&'static str> {
         Some(match self {
             Self::Index | Self::Lookup | Self::Changes => "read",
-            Self::Publish | Self::Prepare | Self::Official | Self::Batch | Self::Status => {
-                "publish"
-            }
+            Self::Publish
+            | Self::Prepare
+            | Self::Official
+            | Self::Batch
+            | Self::Reuse
+            | Self::Status => "publish",
             Self::Freeze => "freeze",
             Self::Verify => "verify",
             Self::Close => "close",
@@ -368,11 +374,22 @@ pub struct PublicationBatch {
     pub items: Vec<BatchItem>,
 }
 
-/// 只合并请求，不改变预检、签名核验及单项事务的边界。
+// 按 Worker README 的暖轮测量限制单批验签和返回的元数据量。
+pub const REUSE_LIMIT: usize = 6;
+
+/// 批次身份覆盖本次核对的有序内容。原样重试复用同一身份，后续补漏另行核对当前状态。
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReuseBatch {
+    pub identity: BuildIdentity,
+    pub batch_id: String,
+    pub items: Vec<Prepare>,
+}
+
+/// 新产物独立提交，运行依赖不齐时可留待本轮其他机器补齐。
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum BatchItem {
-    Prepare(Prepare),
     Private(Private),
     Official(Official),
 }
@@ -380,6 +397,7 @@ pub enum BatchItem {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BatchError {
+    Recheck,
     Conflict,
     Denied,
     Unavailable,

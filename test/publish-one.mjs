@@ -1,7 +1,7 @@
 // 只在本地运行真实 Worker。测试密钥、D1、归档服务和读取方 Store 按次隔离。
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { createPrivateKey, sign } from 'node:crypto';
+import { createHash, createPrivateKey, sign } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -29,7 +29,7 @@ function post(url, headers, body) {
 }
 
 // 以测试密钥重签每个冲突样例，使四种冲突都通过签名校验后才到达事务边界。
-async function conflicts(url, headers, request, secret) {
+async function conflicts(url, headers, request, secret, trustedKey) {
   const [name, encoded] = (await readFile(secret, 'utf8')).trim().split(':');
   const key = Buffer.from(encoded, 'base64');
   const privateKey = createPrivateKey({ format: 'jwk', key: {
@@ -66,6 +66,12 @@ async function conflicts(url, headers, request, secret) {
     const result = await post(url, headers, body);
     if (change === missing) {
       assert.equal(result.status, 202);
+      // 同轮预检必须继续报告待发布。缺失运行依赖不能登记为已生效的复用结果。
+      const items = [{store_hash:'1'.repeat(32), fingerprint:message, public_key:trustedKey}];
+      const batch_id = createHash('sha256').update(JSON.stringify(items)).digest('hex');
+      const pending = await post(new URL('/v1/reuse',url), headers, {identity:body.identity,batch_id,items});
+      assert.equal(pending.status,200);
+      assert.deepEqual(JSON.parse(pending.text), [{Ok:{pending:true,published:null,official:null}}]);
       continue;
     }
     assert.equal(result.status, 409);
@@ -83,6 +89,8 @@ test('CI 并发发布、丢失响应后重试，独立空 Store 仍能通过只�
   const repo = 'fixture/local-cache';
   const { issuer, url, claims, requestToken } = await localMetadata(t, { repo, trustedKey });
   claims.run_id = '123';
+  const ready = new Map();
+  let beforePublish, afterPublish;
   let first;
   let retried = false;
   let malformedState = true;
@@ -122,7 +130,20 @@ test('CI 并发发布、丢失响应后重试，独立空 Store 仍能通过只�
       }
       retried = true;
     }
+    if (req.url === '/v1/prepare') {
+      const {identity, ...item} = body;
+      ready.set(item.store_hash, item);
+    }
+    // 另一台机器生成了内容相同的批次，但首次未命中的第二项此时已经发布。
+    let replay;
+    if (req.url === '/v1/publish' && body.entry.name === 'second-input') {
+      const items = [...ready.values()];
+      const batch_id = createHash('sha256').update(JSON.stringify(items)).digest('hex');
+      replay = () => post(url + '/v1/reuse', req.headers, {identity:body.identity, batch_id, items});
+      beforePublish = await replay();
+    }
     const result = await forward();
+    if (replay) afterPublish = await replay();
     if (malformedState && retried && req.url === '/v1/prepare') {
       malformedState = false;
       const state = JSON.parse(result.text);
@@ -131,7 +152,7 @@ test('CI 并发发布、丢失响应后重试，独立空 Store 仍能通过只�
     }
     if (original) {
       assert.deepEqual(JSON.parse(result.text), first);
-      await conflicts(url + req.url, req.headers, body, secret);
+      await conflicts(url + req.url, req.headers, body, secret, trustedKey);
     }
     res.writeHead(result.status);
     res.end(result.text);
@@ -145,4 +166,8 @@ test('CI 并发发布、丢失响应后重试，独立空 Store 仍能通过只�
   });
   assert.ok(retried);
   assert.ok(after);
+  assert.equal(beforePublish.status, 200);
+  assert.deepEqual(JSON.parse(beforePublish.text), [{Ok:first}, {Ok:{pending:false,published:null,official:null}}]);
+  assert.equal(afterPublish.status, 200);
+  assert.deepEqual(JSON.parse(afterPublish.text), [{Ok:first}, {Err:'recheck'}]);
 });

@@ -5,6 +5,7 @@ mod meter;
 mod oidc;
 mod publication;
 mod recovery;
+mod reuse;
 mod verification;
 
 use nixcache_core::{
@@ -13,7 +14,7 @@ use nixcache_core::{
     metadata::{
         BuildIdentity, Change, ChangesPage, ChangesRequest, IndexPage, IndexRequest, LookupRequest,
         OfficialRequest, PrepareRequest, PublicationBatch, PublishRequest, Reader, RenewRequest,
-        Route, device_verifier,
+        ReuseBatch, Route, device_verifier,
     },
 };
 use serde::Deserialize;
@@ -170,6 +171,11 @@ async fn dispatch(mut req: Request, env: RequestEnv) -> Result<Response, Failure
         Route::Recover => recovery::handle(&req, &env, &bytes).await,
         Route::Freeze | Route::Verify => {
             verification::handle(&req, &env, &bytes, route == Route::Freeze).await
+        }
+        Route::Reuse => {
+            let body: ReuseBatch = from_slice(&bytes).map_err(|_| Denied)?;
+            oidc::authorize(&req, &env, &body.identity, route.purpose().ok_or(Denied)?).await?;
+            reuse::register(&env, body).await
         }
         Route::Batch => {
             let body: PublicationBatch = from_slice(&bytes).map_err(|_| Denied)?;

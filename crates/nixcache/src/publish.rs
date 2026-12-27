@@ -7,8 +7,6 @@ use nixcache_core::{
     validate_store_path,
 };
 use nixcache_ghcr::{BlobTransfer, OciClient, OciError, ReqwestTransport};
-#[cfg(feature = "test-ghcr")]
-use nixcache_ghcr::{RegistryCredentials, create_tokio_reqwest_client};
 use serde::Serialize;
 use serde_json::to_writer;
 use thiserror::Error;
@@ -26,11 +24,9 @@ use crate::{
         official,
     },
     options::SigningKeyArgs,
-    receipt::{content, trust, verify_private},
+    receipt::{content, trust, valid_retention, verify_private},
     snapshot::archives::verify_uploaded,
 };
-#[cfg(feature = "test-ghcr")]
-use crate::{nix::NixCli, options::OciTargetArgs};
 
 #[derive(Debug, Error)]
 pub enum PublishError {
@@ -106,6 +102,13 @@ pub struct Publisher {
     signing_key: String,
     system: SystemArch,
 }
+
+// 单路径回环测试独立构造客户端，构建代理直接共享已建立的连接。
+#[cfg(feature = "test-ghcr")]
+use {
+    crate::{nix::NixCli, options::OciTargetArgs},
+    nixcache_ghcr::{RegistryCredentials, create_tokio_reqwest_client},
+};
 
 impl Publisher {
     pub(crate) fn origin(&self) -> Result<OriginMetadata, PublishError> {
@@ -219,10 +222,11 @@ impl Publisher {
         let Some(state) = self.confirm(state, expected)? else {
             return Ok(None);
         };
+        // Worker 已按当前版本和签名登记。已有归档的正文、清单统一在冻结快照中核对。
         if let Publication::Published(stored) = &state
-            && self.verify_archive(&stored.entry).await? != stored.manifest_digest
+            && (!valid_retention(stored) || stored.manifest_digest == stored.entry.nar_digest)
         {
-            return Err(Integrity);
+            return Err(MetadataError::Unavailable.into());
         }
         Ok(Some(PreparedPublication::Existing(state)))
     }

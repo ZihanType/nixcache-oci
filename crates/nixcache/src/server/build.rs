@@ -330,7 +330,7 @@ async fn receive(
     }
 }
 
-// 空闲时只预登记本机已验签且没有外部依赖的官方路径，避免新增待发布记录。
+// 空闲时登记本机与已验签索引一致的私有产物，以及没有外部依赖的官方证明。
 // 队列繁忙时不挤占新归档的传输机会，遗漏的证明仍由后续运行引用和收尾核实。
 async fn preload(
     batch: &[String],
@@ -342,16 +342,17 @@ async fn preload(
         return Ok(());
     };
     for item in items {
-        if !batch.contains(&item.path)
-            || seen.contains(&item.path)
-            || item.references.iter().any(|path| path != &item.path)
-        {
+        if !batch.contains(&item.path) || seen.contains(&item.path) {
             continue;
         }
         let Ok(expected) = content(&item) else {
             continue;
         };
-        if official_signature(&expected, &item.signatures).is_none() {
+        let covered = item
+            .store_hash()
+            .is_some_and(|hash| index.covered(&hash, &expected));
+        let official = official_signature(&expected, &item.signatures).is_some();
+        if !covered && (!official || item.references.iter().any(|path| path != &item.path)) {
             continue;
         }
         let Ok(slot) = verified.try_reserve() else {
@@ -361,10 +362,8 @@ async fn preload(
         slot.send(AuthorizedOutput {
             built: false,
             observed_at_ms: now()?,
-            covered: item
-                .store_hash()
-                .is_some_and(|hash| index.covered(&hash, &expected)),
-            official: true,
+            covered,
+            official,
             item,
         });
     }

@@ -206,9 +206,17 @@ exec "$REAL_NIX" "$@"
         run = subprocess.run(["bash", action, "run", "bash", "-c", command], cwd=source, env=action_env,
                              capture_output=True, text=True, timeout=45)
         assert run.returncode == 0, "通用代理会话没有交付可用的构建钩子"
-        assert json.loads((root / "nixcache-build/drained.json").read_text())["published"] == 1
+        # 新构建仍只有 pending。原图内已有的私有路径在后台登记，不得重复上传。
+        build = root / "nixcache-build"
+        summary = json.loads((build / "drained.json").read_text())
         timing = json.loads((root/"proxy-timing.json").read_text())
         assert timing["startedAtMs"] <= timing["finishedAtMs"]
         assert (root/"operations.private").stat().st_mode & 0o077 == 0
-        paths = (root / "nixcache-build/authorized.jsonl").read_text().splitlines()
-        assert [json.loads(line)["path"] for line in paths] == [pending["outputs"]["out"]]
+        events = [json.loads(line) for line in (build / "authorized.jsonl").read_text().splitlines()]
+        fresh = pending["outputs"]["out"]
+        assert [event["path"] for event in events if event["built"]] == [fresh]
+        existing = [*authorized, prior["outputs"]["out"]]
+        assert sorted(event["path"] for event in events if event["covered"]) == sorted(existing)
+        assert summary["published"] == len(events) == len(existing) + 1
+        records = [json.loads(line) for line in (build / "stream.jsonl").read_text().splitlines()]
+        assert [record["path"] for record in records if record["uploaded"]] == [fresh]

@@ -2,7 +2,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { cp, mkdtemp, rm, symlink } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -23,7 +23,7 @@ export async function endpoint(t, handler) {
   return 'http://127.0.0.1:' + service.address().port;
 }
 
-export async function localMetadata(t, { sources = [], trustedKey = '', repo = 'example/production' } = {}) {
+export async function localMetadata(t, { sources = [], trustedKey = '', repo = 'example/production', deferMigration } = {}) {
   const state = await mkdtemp(join(tmpdir(), 'nixcache-d1-'));
   let worker;
   t.after(async () => {
@@ -64,9 +64,22 @@ export async function localMetadata(t, { sources = [], trustedKey = '', repo = '
     NIXCACHE_REPORT_WORKFLOW_REF: 'example/ci/.github/workflows/report.yml@refs/heads/main',
     NIXCACHE_SOURCE_REFS: JSON.stringify(sources), NIXCACHE_PUBLIC_KEY: trustedKey,
   };
-  await promisify(execFile)(cf, [
+  const migrate = (directory = cwd) => promisify(execFile)(cf, [
     'd1', 'migrations', 'apply', database, '--local', '--persist-to', state,
-  ], { cwd, env });
+  ], { cwd:directory, env });
+  if (deferMigration) {
+    // 在独立副本上创建待升级的 D1，不改动当前工作树中 cf 使用的迁移目录。
+    const initial = await mkdtemp(join(state, 'initial-'));
+    for (const name of ['node_modules','build']) await symlink(join(cwd,name), join(initial,name));
+    for (const name of ['cloudflare.config.ts','package.json','migrations']) {
+      await cp(join(cwd,name), join(initial,name), {
+        recursive:true, filter:path => path !== join(cwd,'migrations',deferMigration),
+      });
+    }
+    await migrate(initial);
+  } else {
+    await migrate();
+  }
   const socket = createServer();
   socket.listen(0, '127.0.0.1');
   await once(socket, 'listening');
@@ -82,7 +95,7 @@ export async function localMetadata(t, { sources = [], trustedKey = '', repo = '
     const ready = await fetch(url + '/v1/index').catch(() => null);
     if (ready) {
       await ready.body?.cancel();
-      return { claims, issuer, url, requestToken, state, database, cwd, cf, env };
+      return { claims, issuer, url, requestToken, state, database, cwd, cf, env, migrate };
     }
     await delay(100);
   }

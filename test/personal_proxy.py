@@ -98,6 +98,8 @@ except HTTPError:
         a_path, b_path = produce("alpha"), produce("beta")
         ha, hb = [Path(path).name[:32] for path in (a_path, b_path)]
         publish(a_path)
+        # 升级前已登记两台设备及一份私有产物。升级、重复迁移后沿用原令牌读取和下载。
+        action("upgrade")
 
         @contextmanager
         def proxy(token, pat="fixture-pat", expect=None):

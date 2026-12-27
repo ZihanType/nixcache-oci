@@ -29,13 +29,15 @@ use zeroize::Zeroizing;
 
 mod batch;
 
-pub(crate) use batch::PUBLICATION_WINDOW;
+pub(crate) use batch::{PUBLICATION_WINDOW, REUSE_WINDOW};
 
 use self::{MetadataError::*, batch::Queue};
 use crate::env::Env;
 
 #[derive(Clone, Copy, Debug, Error)]
 pub enum MetadataError {
+    #[error("复用依据已变化，需单独复核")]
+    Recheck,
     #[error("元数据访问配置无效")]
     Configuration,
     #[error("元数据身份被拒绝")]
@@ -335,7 +337,7 @@ impl MetadataClient {
         };
         // 只有私有归档提交或批次有原请求去重。沿用首次 250 ms 退避，不重复导出归档。
         match submit().await {
-            Err(Unavailable) if matches!(route, Route::Publish | Route::Batch) => {
+            Err(Unavailable) if matches!(route, Route::Publish | Route::Batch | Route::Reuse) => {
                 sleep(Duration::from_millis(250)).await;
                 submit().await
             }
@@ -357,12 +359,20 @@ impl MetadataClient {
         fingerprint: &str,
         public_key: &str,
     ) -> Result<PublicationState, MetadataError> {
-        self.submit(BatchItem::Prepare(Prepare {
-            store_hash,
+        let prepare = || Prepare {
+            store_hash: store_hash.clone(),
             fingerprint: fingerprint.to_owned(),
             public_key: public_key.to_owned(),
-        }))
-        .await
+        };
+        if let Some(queue) = &self.queue {
+            match queue.reuse.send(prepare()).await {
+                Err(Recheck) => {}
+                result => return result,
+            }
+        }
+        let item = prepare();
+        let identity = self.identity.clone();
+        self.call(Route::Prepare, &Single { identity, item }).await
     }
 
     /// 全部作业收尾或整轮取消时封存授权。关闭后仍可查询生产索引和冲突诊断。
@@ -437,11 +447,10 @@ impl MetadataClient {
 
     async fn submit(&self, item: BatchItem) -> Result<PublicationState, MetadataError> {
         if let Some(queue) = &self.queue {
-            return queue.send(item).await;
+            return queue.publish.send(item).await;
         }
         let identity = self.identity.clone();
         match item {
-            BatchItem::Prepare(item) => self.call(Route::Prepare, &Single { identity, item }).await,
             BatchItem::Official(item) => {
                 self.call(Route::Official, &Single { identity, item }).await
             }

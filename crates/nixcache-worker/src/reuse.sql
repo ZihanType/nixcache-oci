@@ -1,0 +1,12 @@
+-- 仅按本批哈希查主键。保留未命中位置，按输入顺序返回每项的全部生产依据和同轮待发布状态。
+SELECT path.key AS position, p.entry, p.manifest_digest, c.version, l.retained_at, l.retain_until,
+       o.entry AS official, w.fingerprint AS pending,
+       CASE WHEN w.manifest_digest IS NULL THEN w.entry END AS pending_official
+FROM ci_rounds r CROSS JOIN json_each(?3) AS path
+LEFT JOIN production_index p ON p.store_hash = path.value
+LEFT JOIN index_changes c ON c.store_hash = p.store_hash
+LEFT JOIN upload_ledger l ON l.store_hash = p.store_hash
+LEFT JOIN official_substitutes o ON o.store_hash = path.value
+LEFT JOIN pending_publications w ON w.run_id = ?1 AND w.run_attempt = ?2
+    AND w.store_hash = path.value AND w.expires_at > unixepoch()
+WHERE r.run_id = ?1 AND r.run_attempt = ?2 AND r.closed_at IS NULL

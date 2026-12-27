@@ -74,7 +74,7 @@ test('临时个人代理独立核对两项权限，验证索引后才允许本�
   const pub = join(root, 'public');
   await promisify(execFile)('nix-store', ['--generate-binary-cache-key', 'device-1', secret, pub]);
   const trustedKey = (await readFile(pub, 'utf8')).trim();
-  const fixture = await localMetadata(t, { repo, trustedKey });
+  const fixture = await localMetadata(t, { repo, trustedKey, deferMigration:'0013_reuse_batches.sql' });
   const { device, db } = await administrator(t, fixture);
   fixture.claims.run_id = '123';
   const calls = [];
@@ -112,6 +112,11 @@ test('临时个人代理独立核对两项权限，验证索引后才允许本�
         return res.end(vault.get(service));
       }
       return res.end();
+    }
+    if (action === 'upgrade') {
+      const {stdout, stderr} = await fixture.migrate();
+      assert.match(stdout + stderr, /0013_reuse_batches/);
+      await fixture.migrate();
     }
     if (action === 'hold') {
       calls.length = 0;

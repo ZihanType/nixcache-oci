@@ -51,7 +51,7 @@ pub(super) async fn lookup_one(env: &Env, request: LookupRequest) -> Result<Resp
     Ok(Response::from_json(&row.map(Row::published).transpose()?)?)
 }
 
-fn operation(
+pub(super) fn operation(
     db: &Database,
     identity: &BuildIdentity,
     hash: &StoreHash,
@@ -90,8 +90,8 @@ fn operation(
 }
 
 #[derive(Deserialize, Serialize)]
-struct OfficialEntry {
-    narinfo_meta: OfficialEvidence,
+pub(super) struct OfficialEntry {
+    pub(super) narinfo_meta: OfficialEvidence,
 }
 
 #[derive(Deserialize)]
@@ -359,7 +359,6 @@ pub(super) async fn batch(env: &Env, request: PublicationBatch) -> Result<Respon
     for item in request.items {
         let identity = request.identity.clone();
         let result = match item {
-            BatchItem::Prepare(item) => prepare(env, PrepareRequest { identity, item }).await,
             BatchItem::Private(item) => publish(env, PublishRequest { identity, item }).await,
             BatchItem::Official(item) => official(env, OfficialRequest { identity, item }).await,
         };

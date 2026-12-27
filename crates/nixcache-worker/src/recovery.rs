@@ -47,6 +47,7 @@ pub(super) async fn handle(req: &Request, env: &Env, bytes: &[u8]) -> Result<Res
                 "DELETE FROM pending_publications",
                 "DELETE FROM waiting_references",
                 "DELETE FROM publication_operations",
+                "DELETE FROM reuse_batches",
                 "DELETE FROM production_index",
                 "DELETE FROM official_substitutes",
                 "DELETE FROM pending_reclaims",

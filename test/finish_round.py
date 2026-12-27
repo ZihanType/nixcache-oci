@@ -270,6 +270,8 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs, tags):
             store = f"local?root={root}/copy"
             nix("copy", "--from", url, "--to", store, "--option", "trusted-public-keys", env["NIXCACHE_PUBLIC_KEY"], target)
             nix("store", "verify", "--store", store, "--option", "trusted-public-keys", env["NIXCACHE_PUBLIC_KEY"], "--sigs-needed", "1", target)
+            wait_for(lambda: '"published"' in (root / "second" / "stream.jsonl").read_text(),
+                     "没有触发构建通知的已有私有产物必须在收尾前登记")
             data2 = capture("second")
             assert data2["origin"]["run_attempt"] == 2
             assert data2["origin"]["runner_id"] != data["origin"]["runner_id"]
@@ -474,6 +476,14 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs, tags):
         encrypted.unlink()
         check("artifact", "seal", "receipt", receipt, encrypted)
         receipt.unlink()
+        # 新代理沿用同轮已生效的官方证明。清掉第一台的收尾观察窗口。
+        advance(9)
+        with registered("official-peer"):
+            records = root / "official-peer" / "stream.jsonl"
+            wait_for(lambda: any(row["path"] == official and row["outcome"] == "official"
+                                 for row in map(json.loads, records.read_text().splitlines())),
+                     "同轮代理未取得可复用的官方证明")
+            check("build-drain", "--build-session", root / "official-peer")
         finish("external", {original: 9})
         snapshot = freeze("external", "manual", original)
         del packages.official[info_path]

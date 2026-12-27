@@ -281,13 +281,22 @@ def check_order(binary, env, check, registry_reads):
                 assert len(data["capture"]["runtime"]) == 25
                 assert len(data["outcomes"]) == 26
                 probe = Path(data["capture"]["probe"]).name[:32]
-                # 没有通知，暖轮的本机索引还缺本轮登记与保留依据。各轮探针和新路径都需补漏。
+                # 暖轮未发通知，代理按已登记目标和本机索引完成复用。探针和新路径都需补漏。
                 reconciled = json.loads((session / "reconciliation.json").read_text())
-                assert not reconciled["memory"]
-                assert set(reconciled["remote"]) == set(data["outcomes"])
+                assert set(reconciled["memory"]).isdisjoint(reconciled["remote"])
+                assert set(reconciled["memory"] + reconciled["remote"]) == set(data["outcomes"])
+                if label == "hit":
+                    assert reconciled["memory"], "收尾需直接沿用已核实的复用结果"
                 assert set(reconciled["fallback"]) == {key for key,item in data["outcomes"].items() if item["kind"]=="uploaded"}
                 assert data["outcomes"].pop(probe)["kind"] == "uploaded"
                 assert sum(row["kind"] == "uploaded" for row in data["outcomes"].values()) == changed
+                # 已核实复用的正文和清单统一留给按快照验收。新上传与探针仍立即核对。
+                for key, outcome in data["outcomes"].items():
+                    if outcome["kind"] == "reused":
+                        row = data["capture"]["private"][key]
+                        for _, resource in registry_reads:
+                            assert row["entry"]["nar_digest"] not in resource
+                            assert row["manifest_digest"] not in resource
                 for path in data["capture"]["roots"]:
                     assert query(Path(path).name[:32] + ".narinfo") == 200
 
