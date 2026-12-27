@@ -319,6 +319,7 @@ impl ParallelExporter {
 
         let mut dump_proc = Command::new("nix-store")
             .args(["--dump", store_path])
+            .stderr(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
             .map_err(NixExecError::Process)?;
@@ -468,7 +469,7 @@ impl ParallelExporter {
             for p in chunk {
                 cmd.arg(p);
             }
-            let status = cmd.status().await?;
+            let status = cmd.output().await?.status;
             if !status.success() {
                 return Err(NixExecError::Execution("nix store sign failed".to_string()).into());
             }

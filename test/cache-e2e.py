@@ -43,6 +43,8 @@ def digest(data):
 
 
 class Packages(BaseHTTPRequestHandler):
+    failure = None
+
     def log_message(self, *args):
         pass
 
@@ -67,7 +69,7 @@ class Packages(BaseHTTPRequestHandler):
             writes.append((op, path))
         if path == "/token":
             if not self.headers.get("Authorization"):
-                if anonymous == "denied":
+                if anonymous == "denied" and self.failure != "anonymous":
                     return self.reply(403, {"errors": [{"code": "DENIED", "message": "denied"}]})
                 if anonymous == "unavailable":
                     return self.reply(503)
@@ -89,7 +91,8 @@ class Packages(BaseHTTPRequestHandler):
                     for mapping in [blobs, tags, manifests, ids]:
                         mapping.clear()
                     return self.reply(204)
-                return self.reply(200, {"visibility": visibility, "version_count": len(ids), **package})
+                current = "public" if self.failure == "public" else visibility
+                return self.reply(200, {"visibility": current, "version_count": len(ids), **package})
             if op == "DELETE":
                 for key, number in list(ids.items()):
                     if path == f"{api}/versions/{number}":
@@ -128,6 +131,9 @@ class Packages(BaseHTTPRequestHandler):
             data = self.rfile.read(int(self.headers["Content-Length"]))
             key = digest(data)
             if part.startswith("blobs/uploads/"):
+                if self.failure == "interrupt":
+                    self.close_connection = True
+                    return
                 if parse_qs(url.query)["digest"] != [key]:
                     return self.reply(400)
                 blobs[key] = data
@@ -143,11 +149,15 @@ class Packages(BaseHTTPRequestHandler):
             return self.reply(201, Docker_Content_Digest=key)
         kind, _, ref = part.partition("/")
         key = tags.get(ref, ref)
+        if kind == "blobs" and self.failure == "missing" and key in blobs and blobs[key] != b"{}":
+            return self.reply(404)
         if kind == "blobs" and op == "GET":
             downloads.append(key)
         data = (manifests if kind == "manifests" else blobs).get(key)
         if data is None:
             return self.reply(404)
+        if kind == "blobs" and self.failure == "corrupt":
+            data = data[:-1] + bytes([data[-1] ^ 1])
         if "Range" in self.headers:
             start, end = self.headers["Range"][6:].split("-")
             low, high = int(start), int(end) if end else len(data) - 1
@@ -174,11 +184,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         assert proc.returncode >= 0
         if env.get("GITHUB_ACTIONS") == "true":
             output = proc.stderr + proc.stdout
-            assert "sha256:" not in output and "private-input" not in output, output
+            assert "sha256:" not in output and "private-input" not in output, "公开输出包含私有信息"
+            if mode == "--publish-one":
+                assert "/nix/store/" not in output and "private-job-request-token" not in output
         return proc.stdout if stdout else proc.stderr
 
 
     assert "test-ghcr" in subprocess.check_output([binary,"--version"],env=env,text=True)
+    if mode == "--publish-one":
+        from publish_one import check_publish_one
+        check("init")
+        check_publish_one(binary, env, check, tags, manifests, downloads, Packages, writes)
+        server.shutdown()
+        sys.exit(0)
     # 仅同一次运行、同一个缓存目标的准备失败凭据可供后续尝试使用。
     with TemporaryDirectory() as tmp:
         scope, proof, reopened = (Path(tmp) / name for name in ("scope", "proof.enc", "reopened"))

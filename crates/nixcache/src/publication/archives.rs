@@ -142,6 +142,18 @@ pub(super) struct Downloads {
     stream: BTreeMap<NarDigest, Archive>,
 }
 
+/// 首次发布时复用验收的流式校验，不依赖 GHCR 对 HEAD 或 PUT 的承诺。
+pub(crate) async fn verify_uploaded<T: OciTransport + Clone>(
+    oci: &OciClient<T>,
+    entry: &IndexEntry,
+) -> Result<u64, BuilderError> {
+    let mut selected = Downloads::default();
+    selected
+        .stream
+        .insert(entry.nar_digest.clone(), Archive::from_entry(entry)?);
+    selected.verify(oci).await
+}
+
 impl Downloads {
     pub fn count(&self) -> usize {
         self.private.len() + self.official

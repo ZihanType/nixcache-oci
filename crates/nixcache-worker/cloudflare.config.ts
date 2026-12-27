@@ -9,6 +9,7 @@ export default defineConfig(({ mode }) => {
       entrypoint: testing ? '../../test/metadata-jwks.mjs' : './build/worker/shim.mjs',
       env: {
         DB: bindings.d1({ id: process.env.NIXCACHE_D1_ID, name: 'nixcache-metadata' }),
+        NIXCACHE_PUBLIC_KEY: bindings.text(process.env.NIXCACHE_PUBLIC_KEY ?? ''),
         NIXCACHE_REPO: bindings.text(process.env.NIXCACHE_REPO ?? ''),
         NIXCACHE_WORKFLOW_REF: bindings.text(process.env.NIXCACHE_WORKFLOW_REF ?? ''),
         NIXCACHE_SOURCE_REFS: bindings.text(process.env.NIXCACHE_SOURCE_REFS ?? '[]'),

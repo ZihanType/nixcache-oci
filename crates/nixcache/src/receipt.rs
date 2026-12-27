@@ -7,11 +7,9 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{
-    BuildReceipt, IndexEntry, NIX_BASE32_ALPHABET, PathOutcome, StoreHash, SystemArch,
-    validate_store_path,
+    BuildReceipt, IndexEntry, PathOutcome, StoreHash, SystemArch, signature, validate_store_path,
 };
 use nixcache_ghcr::{OciClient, OciTransport};
-use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, from_str};
 use tokio::fs;
@@ -84,39 +82,8 @@ pub(crate) async fn trust(secret: Option<&str>) -> Result<String, BuilderError> 
     }
 }
 
-// Nix 的指纹始终使用小端位序的 nix32。SHA-256 为 256 位，最高一组只占一位。
 pub(crate) fn nix32(hash: &str) -> Result<String, BuilderError> {
-    let bad = || invalid("invalid SHA256 in captured metadata");
-    let bytes = if let Some(sri) = hash.strip_prefix("sha256-") {
-        STANDARD.decode(sri)?
-    } else {
-        let text = hash.strip_prefix("sha256:").ok_or_else(bad)?;
-        if text.len() == 52
-            && text.as_bytes()[0] <= b'1'
-            && text.bytes().all(|c| NIX_BASE32_ALPHABET.contains(&c))
-        {
-            return Ok(text.to_string());
-        }
-        if text.len() != 64 || !text.is_ascii() {
-            return Err(bad());
-        }
-        (0..64)
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(|_| bad()))
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    if bytes.len() != 32 {
-        return Err(bad());
-    }
-    Ok((0..52)
-        .rev()
-        .map(|n| {
-            let bit = n * 5;
-            let word =
-                u16::from_le_bytes([bytes[bit / 8], bytes.get(bit / 8 + 1).copied().unwrap_or(0)]);
-            NIX_BASE32_ALPHABET[usize::from((word >> (bit % 8)) & 31)] as char
-        })
-        .collect())
+    signature::nix32(hash).ok_or_else(|| invalid("invalid SHA256 in captured metadata"))
 }
 
 pub(crate) fn fingerprint(
@@ -125,28 +92,8 @@ pub(crate) fn fingerprint(
     size: u64,
     refs: &[String],
 ) -> Result<String, BuilderError> {
-    let mut refs = refs
-        .iter()
-        .map(|s| {
-            if s.starts_with("/nix/store/") {
-                s.clone()
-            } else {
-                format!("/nix/store/{s}")
-            }
-        })
-        .collect::<Vec<_>>();
-    refs.sort_unstable();
-    if size == 0
-        || validate_store_path(path).is_err()
-        || refs.iter().any(|s| validate_store_path(s).is_err())
-    {
-        return Err(invalid("invalid path, references or raw NAR size"));
-    }
-    Ok(format!(
-        "1;{path};sha256:{};{size};{}",
-        nix32(hash)?,
-        refs.join(",")
-    ))
+    signature::fingerprint(path, hash, size, refs)
+        .ok_or_else(|| invalid("invalid path, references or raw NAR size"))
 }
 
 pub(crate) fn content(item: &NixPathInfoItem) -> Result<String, BuilderError> {
@@ -163,18 +110,7 @@ pub(crate) fn verify_signature<'a>(
     message: &str,
     sigs: &'a [String],
 ) -> Result<&'a str, BuilderError> {
-    let (name, encoded) = key.split_once(':').ok_or_else(|| invalid("invalid key"))?;
-    let pk = UnparsedPublicKey::new(&ED25519, STANDARD.decode(encoded)?);
-    sigs.iter()
-        .find(|sig| {
-            sig.split_once(':').is_some_and(|(prefix, s)| {
-                prefix == name
-                    && STANDARD
-                        .decode(s)
-                        .is_ok_and(|sig| pk.verify(message.as_bytes(), &sig).is_ok())
-            })
-        })
-        .map(String::as_str)
+    signature::verify_signature(key, message, sigs)
         .ok_or_else(|| invalid("invalid Nix signature for raw NAR and references"))
 }
 

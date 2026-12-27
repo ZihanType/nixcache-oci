@@ -1,12 +1,19 @@
 //! 短期元数据权限和 GHCR 包权限相互独立。错误不得包含令牌、URL、输入或服务响应。
-use std::{fs, path::Path, time::Duration};
+use std::{env, fs, path::Path, time::Duration};
 
-use nixcache_core::metadata::{BuildIdentity, ProductionIndex};
+use nixcache_core::{
+    IndexEntry, NarDigest, StoreHash,
+    metadata::{
+        BuildIdentity, ConflictDiagnostic, IndexPage, IndexRequest, LookupRequest, PrepareRequest,
+        ProductionIndex, PublishRequest, Published,
+    },
+};
 use nixcache_ghcr::canonical_repository;
 use reqwest::{Client, Response, Url, redirect::Policy};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{from_slice, to_vec};
 use thiserror::Error;
+use tokio::time::sleep;
 
 use self::MetadataError::*;
 use crate::env::Env;
@@ -17,6 +24,10 @@ pub enum MetadataError {
     Configuration,
     #[error("元数据身份被拒绝")]
     Unauthorized,
+    #[error("产物内容冲突，本轮发布失败")]
+    Conflict,
+    #[error("产物的运行依赖尚未就绪")]
+    MissingDependency,
     #[error("元数据服务不可用")]
     Unavailable,
 }
@@ -51,11 +62,19 @@ async fn decode<T: DeserializeOwned>(response: Response) -> Result<T, MetadataEr
             from_slice(&body).map_err(|_| Unavailable)
         }
         401 | 403 => Err(Unauthorized),
+        409 => Err(Conflict),
+        424 => Err(MissingDependency),
         _ => Err(Unavailable),
     }
 }
 
 impl MetadataClient {
+    /// 只要请求了元数据服务，即使参数为空或缺失也不允许退回其他索引。
+    pub fn configured() -> bool {
+        env::var_os("NIXCACHE_METADATA_URL").is_some()
+            || env::var_os("NIXCACHE_INPUT_ID_FILE").is_some()
+    }
+
     pub fn from_actions(input_id_file: &Path) -> Result<Self, MetadataError> {
         let input = fs::read(input_id_file).map_err(|_| Configuration)?;
         let service = endpoint("NIXCACHE_METADATA_URL")?;
@@ -105,16 +124,123 @@ impl MetadataClient {
         Ok(token.value)
     }
 
-    pub async fn index(&self) -> Result<ProductionIndex, MetadataError> {
+    pub(crate) fn identity(&self) -> &BuildIdentity {
+        &self.identity
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        route: &str,
+        purpose: &str,
+        payload: &impl Serialize,
+    ) -> Result<T, MetadataError> {
+        self.authorized(route, &self.token(purpose).await?, payload)
+            .await
+    }
+
+    async fn authorized<T: DeserializeOwned>(
+        &self,
+        route: &str,
+        token: &str,
+        payload: &impl Serialize,
+    ) -> Result<T, MetadataError> {
         let response = self
             .client
-            .post(self.service.join("/v1/index").map_err(|_| Configuration)?)
-            .bearer_auth(self.token("read").await?)
+            .post(self.service.join(route).map_err(|_| Configuration)?)
+            .bearer_auth(token)
             .header("Content-Type", "application/json")
-            .body(to_vec(&self.identity).map_err(|_| Configuration)?)
+            .body(to_vec(payload).map_err(|_| Configuration)?)
             .send()
             .await
             .map_err(|_| Unavailable)?;
         decode(response).await
+    }
+
+    pub async fn index(&self) -> Result<ProductionIndex, MetadataError> {
+        let token = self.token("read").await?;
+        let mut entries = Vec::new();
+        let mut query = IndexRequest {
+            identity: self.identity.clone(),
+            after: None,
+            limit: None,
+        };
+        loop {
+            let page: IndexPage = self.authorized("/v1/index", &token, &query).await?;
+            if page.next.is_some() && page.entries.is_empty() {
+                return Err(Unavailable);
+            }
+            let mut previous = query.after;
+            for entry in page.entries {
+                let hash = entry.store_hash().ok_or(Unavailable)?;
+                if previous.as_ref().is_some_and(|prior| prior >= &hash) {
+                    return Err(Unavailable);
+                }
+                previous = Some(hash);
+                entries.push(entry);
+            }
+            let Some(next) = page.next else {
+                return Ok(ProductionIndex { entries });
+            };
+            if previous.as_ref() != Some(&next) {
+                return Err(Unavailable);
+            }
+            query.after = Some(next);
+        }
+    }
+
+    pub async fn lookup(&self, store_hash: StoreHash) -> Result<Option<Published>, MetadataError> {
+        self.call(
+            "/v1/lookup",
+            "read",
+            &LookupRequest {
+                identity: self.identity.clone(),
+                store_hash,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn prepare(
+        &self,
+        store_hash: StoreHash,
+        fingerprint: &str,
+        public_key: &str,
+    ) -> Result<Option<Published>, MetadataError> {
+        self.call(
+            "/v1/prepare",
+            "publish",
+            &PrepareRequest {
+                identity: self.identity.clone(),
+                store_hash,
+                fingerprint: fingerprint.to_owned(),
+                public_key: public_key.to_owned(),
+            },
+        )
+        .await
+    }
+
+    pub async fn conflicts(&self) -> Result<Vec<ConflictDiagnostic>, MetadataError> {
+        self.call("/v1/publish-status", "publish", &self.identity)
+            .await
+    }
+
+    pub(crate) async fn publish(
+        &self,
+        entry: IndexEntry,
+        manifest_digest: NarDigest,
+    ) -> Result<Published, MetadataError> {
+        let request = PublishRequest {
+            identity: self.identity.clone(),
+            entry,
+            manifest_digest,
+        };
+        // 只重交同一份元数据，不重复导出归档。沿用代理网络重试的首次 250 ms 退避。
+        match self.call("/v1/publish", "publish", &request).await {
+            Err(Unavailable) => {
+                sleep(Duration::from_millis(250)).await;
+                self.call("/v1/publish", "publish", &request).await
+            }
+            result => result,
+        }
     }
 }

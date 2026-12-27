@@ -20,9 +20,13 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::{net::TcpListener, signal::ctrl_c};
 use tracing::{info, warn};
 
-use crate::options::{
-    AuthTokenArgs, CachePolicyArgs, DEFAULT_SERVER_LISTEN, DEFAULT_SERVER_PORT, OciTargetArgs,
-    ServerBindArgs,
+use crate::{
+    env::Env,
+    metadata::MetadataClient,
+    options::{
+        AuthTokenArgs, CachePolicyArgs, DEFAULT_SERVER_LISTEN, DEFAULT_SERVER_PORT, OciTargetArgs,
+        ServerBindArgs,
+    },
 };
 
 #[cfg(unix)]
@@ -34,6 +38,7 @@ mod download;
 mod error;
 mod health;
 mod index;
+mod live;
 mod partial;
 mod personal;
 mod proxy;
@@ -42,6 +47,7 @@ use download::Downloads;
 use error::{ProxyError, ProxyIndexError};
 use health::ReadHealth;
 use index::{CacheIndex, CascadingProxyConfig};
+use live::LiveIndex;
 use partial::Store;
 use personal::Session;
 pub use personal::{AuthArgs, CacheArgs, authenticate, clean};
@@ -257,7 +263,18 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
         index_dir,
     };
 
-    let cache_index = CacheIndex::with_config(proxy_config, credentials)?;
+    let mut cache_index = CacheIndex::with_config(proxy_config, credentials)?;
+    if !args.personal && MetadataClient::configured() {
+        let input = Env::get_path("NIXCACHE_INPUT_ID_FILE").ok_or(ProxyIndexError::Unavailable)?;
+        let client =
+            MetadataClient::from_actions(&input).map_err(|_| ProxyIndexError::Unavailable)?;
+        if client.identity().repo != repo {
+            return Err(ProxyIndexError::Integrity.into());
+        }
+        let key = Env::get("NIXCACHE_PUBLIC_KEY").ok_or(ProxyIndexError::Integrity)?;
+        cache_index.live = Some(LiveIndex::open(client, key).await?.into());
+        cache_index.set_remote_status(true, None);
+    }
 
     let state = AppState {
         repo,

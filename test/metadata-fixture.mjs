@@ -23,7 +23,7 @@ export async function endpoint(t, handler) {
   return 'http://127.0.0.1:' + service.address().port;
 }
 
-export async function localMetadata(t, { sources = [], repo = 'example/production' } = {}) {
+export async function localMetadata(t, { sources = [], trustedKey = '', repo = 'example/production' } = {}) {
   const state = await mkdtemp(join(tmpdir(), 'nixcache-d1-'));
   let worker;
   t.after(async () => {
@@ -58,7 +58,7 @@ export async function localMetadata(t, { sources = [], repo = 'example/productio
     PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, HOME: state, CI: 'true',
     NIXCACHE_TEST_STATE: state, NIXCACHE_TEST_JWKS: JSON.stringify({ keys: [key] }),
     NIXCACHE_D1_ID: database, NIXCACHE_WORKFLOW_REF: workflow, NIXCACHE_REPO: repo,
-    NIXCACHE_SOURCE_REFS: JSON.stringify(sources),
+    NIXCACHE_SOURCE_REFS: JSON.stringify(sources), NIXCACHE_PUBLIC_KEY: trustedKey,
   };
   await promisify(execFile)(cf, [
     'd1', 'migrations', 'apply', database, '--local', '--persist-to', state,

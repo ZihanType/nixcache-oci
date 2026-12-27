@@ -1,5 +1,5 @@
 //! ADR-0020。持久化计划先于唯一一次标签写入。恢复与验收只读原清单。
-mod archives;
+pub(crate) mod archives;
 
 use std::{
     collections::{BTreeMap, BTreeSet},

@@ -89,6 +89,23 @@ pub enum Commands {
         #[command(flatten)]
         auth: AuthTokenArgs,
     },
+    /// 核对本轮发布冲突，遇到冲突时以非零状态退出
+    PublishStatus {
+        #[arg(long, env = "NIXCACHE_INPUT_ID_FILE", hide_env_values = true)]
+        input_id_file: PathBuf,
+        /// 将私有诊断样本写入新文件，禁止公开输出
+        #[arg(long)]
+        diagnostics: Option<PathBuf>,
+    },
+    /// 受信 CI 显式发布本轮已授权的单个 Store 路径
+    Publish {
+        #[arg(long, env = "NIXCACHE_INPUT_ID_FILE", hide_env_values = true)]
+        input_id_file: PathBuf,
+        #[arg(long)]
+        path: String,
+        #[command(flatten)]
+        signing: SigningKeyArgs,
+    },
     /// 捕获构建结果或显式路径并生成签名回执
     Capture(CaptureArgs),
     /// 合并回执并提交全局生产索引

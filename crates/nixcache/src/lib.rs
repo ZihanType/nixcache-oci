@@ -13,6 +13,7 @@ pub mod options;
 mod progress;
 pub mod promote;
 pub mod publication;
+pub mod publish;
 mod receipt;
 pub mod report;
 pub mod retention;

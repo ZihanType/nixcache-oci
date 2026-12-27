@@ -1,6 +1,6 @@
 # nixcache-metadata
 
-这个 Rust Worker 在认证后从 D1 读取全局生产索引。每个实例绑定独立的 `nixcache-metadata` 数据库和一个目标缓存包。按 [ADR-0028](../../docs/adr/0028-store-cache-metadata-in-d1.md)，归档由原生工具直连 GHCR。Worker 不使用 GHCR PAT、签名私钥、附件密钥或归档正文。
+这个 Rust Worker 在认证后管理 D1 中的全局生产索引和上传时间账本。每个实例绑定独立的 `nixcache-metadata` 数据库和一个目标缓存包。按 [ADR-0028](../../docs/adr/0028-store-cache-metadata-in-d1.md)，归档由原生工具直连 GHCR。Worker 不使用 GHCR PAT、签名私钥、附件密钥或归档正文。
 
 ## 验证本地读取
 
@@ -26,6 +26,8 @@ env NIXCACHE_BIN="$target/debug/nixcache" npm test
 | `NIXCACHE_D1_ID` | Worker | 已单独创建的数据库 UUID，绑定名为 `DB` |
 | `NIXCACHE_WORKFLOW_REF` | Worker | 受信工作流的完整引用，如 `owner/ci/.github/workflows/build.yml@refs/heads/main` |
 | `NIXCACHE_REPO` | 两端 | 目标缓存仓库，使用小写 `owner/repo` |
+| `NIXCACHE_PUBLIC_KEY` | 两端 | 固定的 Nix 缓存签名公钥。发布方从私钥推导公钥并核对，Worker 和只读代理分别验签 |
+| `NIXCACHE_SIGNING_KEY_FILE` | 发布作业 | 仅原生签名进程使用的私钥文件。也可传 `--signing-key-file` |
 | `NIXCACHE_SOURCE_REFS` | Worker | 允许上传的私有来源分支，如 `["refs/heads/main"]`。默认为 `[]`，public-nix-ci 维持此默认值 |
 | `NIXCACHE_METADATA_URL` | 原生工具 | Worker 的 HTTPS 源地址，本地测试可使用 HTTP 回环地址 |
 | `NIXCACHE_INPUT_ID_FILE` | 原生工具 | 已核实的本轮输入标识文件，各平台读取相同内容。也可传 `--input-id-file` |
@@ -37,4 +39,24 @@ env NIXCACHE_BIN="$target/debug/nixcache" npm test
 
 ## 读取协议
 
-原生 `MetadataClient::from_actions` 保持本轮身份与 HTTP 连接池，`index()` 以 `read` 用途请求短期令牌，向 `POST /v1/index` 发送 Bearer 令牌和 JSON 格式的 `BuildIdentity`。Worker 仅接受该身份结构，成功返回 `ProductionIndex`，内含已发布的 `IndexEntry`。双方共享 [Rust 类型](../nixcache-core/src/metadata.rs)。身份失败返回 401，公钥服务或数据库故障返回 503。只有 200 且可解析为生产索引的响应可以确认空缓存。
+原生 `MetadataClient::from_actions` 保持本轮身份与 HTTP 连接池。`index()` 以 `read` 用途请求短期令牌，向 `POST /v1/index` 发送 Bearer 令牌和 JSON 格式的 `IndexRequest`。请求中的 `identity` 绑定本轮输入，`after` 为不包含在本页中的 Store 哈希游标，`limit` 每页上限为 64。客户端核对顺序并取得完整的 `ProductionIndex`。单路径补查通过 `POST /v1/lookup`，哈希仅放入请求正文。只有 200 和有效响应可用于判断缺包。双方共享 [Rust 类型](../nixcache-core/src/metadata.rs)。
+
+## 受信 CI 发布单个产物
+
+在已初始化的私有包上，受信工作流设置 `NIXCACHE_METADATA_URL`、`NIXCACHE_INPUT_ID_FILE`、`NIXCACHE_REPO` 和 `NIXCACHE_PUBLIC_KEY`，并把作业包令牌传入 `GITHUB_TOKEN`。发布作业需要 `packages: write`，读取作业只需 `packages: read`。两者分别通过 OIDC 获取所需的元数据身份。
+
+`nixcache publish --path "$authorized_output"` 只供受信作业显式提交已核实归属的输出。禁止把未核实的钩子输入传给该命令。客户端确认包私有且拒绝匿名访问，再用 `publish` 身份预检内容与信任根。新条目由原生客户端签名、直传 GHCR，再流式下载核对压缩归档和未压缩 NAR。Worker 验签并核对运行依赖，在一次 D1 事务内登记生产索引、引用、归档、上传时间和发布操作。CLI 仅报告 Unix 秒表示的保留起点和三天截止时间。重试或复用同一内容都不会刷新时间。
+
+读取作业以相同元数据配置运行 `nixcache proxy`，无需签名私钥。启动时取得并核对全量索引，未命中时只补查目标路径。使用回环地址的 `/private` 入口只读取私有包。归档始终从 GHCR 直接下载。
+
+收尾作业运行 `nixcache publish-status` 核对整轮冲突，冲突时命令以非零状态退出。可加 `--diagnostics "$private_file"` 保存最多 16 组双方指纹。只允许新建私有文件，禁止写入公开日志。需要保存时按诊断附件流程加密。
+
+## 本地发布验证
+
+按上文构建本地 Worker 后，在仓库根目录运行以下 fish 命令。它使用真实 Nix、临时签名密钥、回环 GHCR 与本地 D1，验证并发提交、响应丢失、中断、签名与内容冲突，以及独立空 Store 的复制和验签。
+
+```fish
+cargo build --locked -p nixcache --features test-ghcr
+and set target (cargo metadata --locked --no-deps --format-version 1 | jq -r .target_directory)
+and env NIXCACHE_BIN="$target/debug/nixcache" node test/publish-one.mjs
+```

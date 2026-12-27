@@ -21,7 +21,7 @@ use tracing::{error, info};
 
 use crate::{
     options::{DEFAULT_BASELINE_TAG, DEFAULT_BASELINE_TTL, DEFAULT_UPSTREAM_CACHE},
-    server::error::ProxyIndexError,
+    server::{error::ProxyIndexError, live::LiveIndex},
 };
 
 #[derive(Clone, Debug)]
@@ -103,6 +103,7 @@ pub struct ShardCacheEntry {
 
 #[derive(Clone)]
 pub struct CacheIndex {
+    pub(super) live: Option<Arc<LiveIndex>>,
     config: CascadingProxyConfig,
     oci_client: OciClient<ReqwestTransport>,
     baseline_cache: Arc<SccHashMap<String, CachedBaselineEntry>>,
@@ -127,6 +128,7 @@ impl CacheIndex {
         )?;
 
         Ok(Self {
+            live: None,
             config,
             oci_client,
             baseline_cache: Arc::new(SccHashMap::new()),
@@ -207,6 +209,14 @@ impl CacheIndex {
         let Ok(hash) = StoreHash::parse(store_hash) else {
             return Ok(None);
         };
+        if let Some(live) = &self.live {
+            let result = live.lookup(hash).await;
+            self.set_remote_status(
+                result.is_ok(),
+                result.as_ref().err().map(ToString::to_string),
+            );
+            return result;
+        }
         let baseline = self.get_baseline_data().await?;
         let descriptor = baseline
             .root
@@ -235,6 +245,9 @@ impl CacheIndex {
                 request.resolve(entry).map(|digest| (digest, size))
             }));
         }
+        if self.live.is_some() {
+            return Ok(None);
+        }
         let baseline = self.get_baseline_data().await?;
         let mut found_digest = None;
         self.shard_cache.iter_sync(|id, entry| {
@@ -255,12 +268,21 @@ impl CacheIndex {
 
     /// 获取有效的签名公钥 (从基线根索引中读取)
     pub async fn get_public_key(&self) -> Result<Option<String>, ProxyIndexError> {
+        if let Some(live) = &self.live {
+            return Ok(Some(live.key.clone()));
+        }
         let baseline = self.get_baseline_data().await?;
         Ok((!baseline.root.public_key.is_empty()).then(|| baseline.root.public_key.clone()))
     }
 
     /// 获取各层级的条目统计信息
     pub async fn get_entry_counts(&self) -> StatusEntryCounts {
+        if let Some(live) = &self.live {
+            return StatusEntryCounts {
+                baseline_entries: live.baseline.len(),
+                total_unique_entries: live.len(),
+            };
+        }
         let count = self
             .baseline_cache
             .read_sync(&self.config.baseline_tag, |_, v| {
@@ -381,6 +403,14 @@ impl CacheIndex {
 
     /// 强制刷新所有层级的索引
     pub async fn force_refresh(&self) -> Result<usize, ProxyIndexError> {
+        if let Some(live) = &self.live {
+            let result = live.refresh().await;
+            self.set_remote_status(
+                result.is_ok(),
+                result.as_ref().err().map(ToString::to_string),
+            );
+            return result;
+        }
         let _ = self.baseline_cache.remove_sync(&self.config.baseline_tag);
         self.shard_cache.clear_sync();
         let baseline = self.get_baseline_data().await?;

@@ -5,6 +5,7 @@ pub mod metadata;
 pub mod narinfo;
 pub mod retention;
 pub mod sharding;
+pub mod signature;
 pub mod timestamp;
 pub mod types;
 

@@ -2,7 +2,10 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::IndexEntry;
+use crate::{
+    IndexEntry, NarDigest, StoreHash,
+    signature::{fingerprint, verify_signature},
+};
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +46,89 @@ impl BuildIdentity {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct IndexRequest {
+    pub identity: BuildIdentity,
+    pub after: Option<StoreHash>,
+    pub limit: Option<u16>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexPage {
+    pub entries: Vec<IndexEntry>,
+    pub next: Option<StoreHash>,
+}
+
 pub struct ProductionIndex {
     pub entries: Vec<IndexEntry>,
+}
+
+/// 只有已核实归档的受信作业可以提交，Worker 另行核对固定公钥。
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishRequest {
+    pub identity: BuildIdentity,
+    pub entry: IndexEntry,
+    pub manifest_digest: NarDigest,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Published {
+    pub entry: IndexEntry,
+    pub manifest_digest: NarDigest,
+    pub retained_at: i64,
+    pub retain_until: i64,
+}
+
+/// 指纹只覆盖完整路径、未压缩 NAR 和引用集合。相同内容不要求相同的压缩方式。
+pub fn verified_content(entry: &IndexEntry, key: &str) -> Option<(StoreHash, String)> {
+    let meta = &entry.narinfo_meta;
+    let hash = entry.store_hash()?;
+    if meta.nar_basename != format!("{hash}.nar.zst")
+        || meta.compression.as_deref() != Some("zstd")
+        || meta.file_hash.as_deref() != Some(entry.nar_digest.as_str())
+        || meta.file_size.unwrap_or(0) == 0
+        || meta.store_path != format!("/nix/store/{hash}-{}", entry.name)
+        || meta.references.iter().any(|r| r.contains('/'))
+        || meta
+            .ca
+            .as_ref()
+            .is_some_and(|ca| ca.contains(char::is_control))
+        || meta.signatures.iter().any(|s| s.contains(char::is_control))
+    {
+        return None;
+    }
+    let message = fingerprint(
+        &meta.store_path,
+        &meta.nar_hash,
+        entry.nar_size,
+        &meta.references,
+    )?;
+    verify_signature(key, &message, &meta.signatures)?;
+    Some((hash, message))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LookupRequest {
+    pub identity: BuildIdentity,
+    pub store_hash: StoreHash,
+}
+
+/// 受信作业在签名前核对目标和已存在的内容，不接受来自构建钩子的网络调用。
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrepareRequest {
+    pub identity: BuildIdentity,
+    pub store_hash: StoreHash,
+    pub fingerprint: String,
+    pub public_key: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConflictDiagnostic {
+    pub accepted: String,
+    pub submitted: String,
 }

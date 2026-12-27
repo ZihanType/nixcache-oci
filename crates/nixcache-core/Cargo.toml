@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+base64 = { workspace = true, features = ["alloc"] }
+ring = { workspace = true, features = ["alloc"] }
 serde = { workspace = true, features = ["std", "derive"] }
 time = { workspace = true, features = ["std", "parsing"] }
 strum = { workspace = true, features = ["std", "derive"] }

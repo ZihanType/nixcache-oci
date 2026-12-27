@@ -63,7 +63,7 @@ nixcache report overview --days 14 --html cache.html
 
 ## 本地验证
 
-[元数据 Worker 的本地验证](crates/nixcache-worker/README.md#验证本地读取)使用真实的 Rust Wasm、Cloudflare Vite 插件、cf 和隔离的本地 D1。测试按次生成签发密钥，无需远端资源。
+[元数据 Worker 的本地验证](crates/nixcache-worker/README.md#验证本地读取)使用真实的 Rust Wasm、Cloudflare Vite 插件、cf 和隔离的本地 D1。测试按次生成签发密钥，无需远端资源。[单产物发布测试](crates/nixcache-worker/README.md#本地发布验证)另用回环 GHCR 和独立空 Store 核对真实 Nix 复制与验签。
 
 ```fish
 python3 test/test-workspace-deps.py

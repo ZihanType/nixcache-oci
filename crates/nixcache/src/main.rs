@@ -12,7 +12,9 @@ use nixcache::{
     metadata::MetadataClient,
     metrics,
     options::{CliError, DEFAULT_BASELINE_TAG, OciTargetArgs},
-    promote, publication, report,
+    promote, publication,
+    publish::{Publisher, check_round},
+    report,
     retention::run_retained_gc,
     server,
     summary::write_package_deletion_summary,
@@ -48,9 +50,15 @@ async fn run_cli() {
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
-    fmt::init();
-
     let cli = Cli::parse();
+    // 元数据请求的底层跟踪可能包含 URL、Store 路径和头部，公开 CI 只输出显式的汇总或错误类别。
+    let metadata = matches!(
+        cli.command,
+        Commands::Metadata { .. } | Commands::Publish { .. } | Commands::PublishStatus { .. }
+    ) || (matches!(cli.command, Commands::Proxy(_)) && MetadataClient::configured());
+    if !metadata {
+        fmt::init();
+    }
     OciTargetArgs::validate_environment()?;
     if matches!(&cli.command, Commands::Promote(_)) && env::var_os("NIXCACHE_TARGET_TAG").is_some()
     {
@@ -110,6 +118,24 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Commands::Init { oci, auth } => {
             let (repo, registry, credentials) = oci.authenticated(&auth).await?;
             initialize_cache(&registry, &repo, credentials).await?;
+        }
+        Commands::PublishStatus {
+            input_id_file,
+            diagnostics,
+        } => {
+            check_round(&input_id_file, diagnostics.as_deref()).await?;
+        }
+        Commands::Publish {
+            input_id_file,
+            path,
+            signing,
+        } => {
+            let publisher = Publisher::from_actions(&input_id_file, &signing).await?;
+            let published = publisher.publish(&path).await?;
+            println!(
+                "{{\"retained_at\":{},\"retain_until\":{}}}",
+                published.retained_at, published.retain_until
+            );
         }
         Commands::Capture(args) => {
             let (repo, registry, credentials) = args.oci.authenticated(&args.auth).await?;
