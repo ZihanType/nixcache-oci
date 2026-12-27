@@ -17,11 +17,12 @@ use tokio::fs;
 use crate::{
     BuilderError,
     cli::ReadArgs,
+    init::check_private_package,
     nix::filter::NixPathInfoItem,
     options::DEFAULT_BASELINE_TAG,
     progress::Progress,
     receipt::{check_entry, content, trust},
-    retention::{check_existing_package, invalid, private_required},
+    retention::{invalid, private_required},
     snapshot::Snapshot,
 };
 
@@ -40,7 +41,7 @@ pub async fn probe(
     let oci =
         create_tokio_reqwest_client(&registry, &repo, credentials, false, Default::default())?;
     if private_required()? {
-        check_existing_package(&oci).await?;
+        check_private_package(&oci).await?;
     }
     let key = trust(None).await?;
     let system = SystemArch::from(system);
@@ -449,7 +450,7 @@ pub async fn run(args: ReadArgs, request_budget: NonZeroUsize) -> Result<(), Bui
         Default::default(),
     )?;
     if private_required()? {
-        check_existing_package(&oci).await?;
+        check_private_package(&oci).await?;
     }
     let started = timestamp::precise_z(UtcDateTime::now());
     let api = oci.github()?;

@@ -34,12 +34,14 @@ async fn preview_includes_untagged_history_without_reading_the_index() {
         PACKAGE,
         response(
             json!({
-                "name":"project/nix-cache", "package_type":"container", "visibility":"private"
+                "name":"project/nix-cache", "package_type":"container", "visibility":"private",
+                "id":1, "owner":{"login":"team","id":2,"type":"Organization"}, "version_count":101
             })
             .to_string(),
         ),
     );
-    let mut versions = (1..=100).map(|id| json!({"id":id})).collect::<Vec<_>>();
+    let untagged = |id| json!({"id":id,"metadata":{"container":{"tags":[]}}});
+    let mut versions = (1..=100).map(untagged).collect::<Vec<_>>();
     versions[0]["metadata"] = json!({"container":{"tags":["old", "alias"]}});
     transport.add_route(
         "GET",
@@ -49,7 +51,7 @@ async fn preview_includes_untagged_history_without_reading_the_index() {
     transport.add_route(
         "GET",
         &format!("{PACKAGE}/versions?per_page=100&page=2"),
-        response(json!([{"id":101}]).to_string()),
+        response(json!([untagged(101)]).to_string()),
     );
     let summary = client.deletion().preview_package().await.unwrap();
     assert_eq!(summary.visibility, "private");
@@ -67,7 +69,8 @@ async fn preview_refuses_an_unconfirmed_target() {
         PACKAGE,
         response(
             json!({
-                "name":"another/nix-cache", "package_type":"container", "visibility":"private"
+                "name":"another/nix-cache", "package_type":"container", "visibility":"private",
+                "id":1, "owner":{"login":"team","id":2,"type":"Organization"}, "version_count":1
             })
             .to_string(),
         ),

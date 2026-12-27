@@ -39,7 +39,8 @@ done
 expect_rejected --dry-run "$NIXCACHE_BIN" gc --check-permissions --dry-run
 expect_rejected owner/repo "$NIXCACHE_BIN" gc --check-permissions --repo invalid
 expect_rejected --dry-run env NIXCACHE_DRY_RUN=true "$NIXCACHE_BIN" gc --check-permissions
-expect_rejected --repo "$NIXCACHE_BIN" delete-package --confirm
+expect_rejected --repo "$NIXCACHE_BIN" delete-package --confirm preview-value
+expect_rejected --confirm "$NIXCACHE_BIN" delete-package --repo owner/cache --confirm
 expect_rejected --confirm "$NIXCACHE_BIN" delete-package --repo owner/cache
 for setting in NIXCACHE_REGISTRY=ghcr.io NIXCACHE_REGISTRY_KIND=ghcr NIXCACHE_REGISTRY= NIXCACHE_REGISTRY=registry.invalid; do
     expect_rejected "${setting%%=*}" env "$setting" "$NIXCACHE_BIN" gc --dry-run

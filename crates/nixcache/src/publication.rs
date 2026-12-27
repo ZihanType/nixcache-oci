@@ -22,10 +22,11 @@ use self::archives::Selection;
 use crate::{
     BuilderError,
     env::Env,
+    init::check_private_package,
     options::DEFAULT_BASELINE_TAG as TAG,
     progress::Progress,
     receipt::{Submission, check_entry, content, trust},
-    retention::{check_existing_package, invalid},
+    retention::invalid,
     snapshot::{METADATA_CONCURRENCY, Snapshot},
 };
 
@@ -287,7 +288,7 @@ pub async fn run<T: OciTransport + Clone + Send + Sync>(
     input: &Path,
     output: &Path,
 ) -> Result<(), BuilderError> {
-    check_existing_package(oci).await?;
+    check_private_package(oci).await?;
     let key = trust(None).await?;
     let bytes = fs::read(input)?;
     if op == Operation::Inspect {

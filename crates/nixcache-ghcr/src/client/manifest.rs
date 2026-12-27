@@ -9,11 +9,17 @@ use tracing::info;
 use super::{
     OciClient,
     endpoint::{manifest_url, tags_url, with_last_cursor},
+    retention::{MANAGED_KIND, artifact_manifest},
 };
 use crate::{
-    error::OciError,
+    auth::{RegistryCredentials, parse_www_authenticate},
+    backend::GHCR_HOST,
+    error::{OciError, TokenError},
     integrity::{ContentDigest, verify_buffered_body},
-    manifest::{EMPTY_CONFIG_DIGEST, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciArtifactManifest},
+    manifest::{
+        EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, INITIAL_MARKER, OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+        OciArtifactManifest,
+    },
     transport::{OciTransport, parse_content_length},
 };
 
@@ -138,6 +144,86 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         self.get_with_digest(tag)
             .await
             .map(|manifest| manifest.map(|(body, _)| body))
+    }
+
+    fn initial_marker() -> Result<String, OciError> {
+        // 空配置和唯一的空层都引用 {}，只保留固定用途，不能带入仓库和创建时间。
+        let mut manifest = artifact_manifest(
+            "initialized",
+            "application/vnd.nixcache.empty.v1+json",
+            EMPTY_CONFIG_DIGEST,
+            EMPTY_CONFIG_SIZE,
+        );
+        if let Some(annotations) = &mut manifest.annotations {
+            annotations.retain(|key, _| key == MANAGED_KIND);
+        }
+        Ok(manifest.to_json_string()?)
+    }
+
+    pub async fn has_initial_marker(&self) -> Result<bool, OciError> {
+        let Some(body) = self.get(INITIAL_MARKER).await? else {
+            return Ok(false);
+        };
+        if body != Self::initial_marker()? {
+            return Err(OciError::InvalidDescriptor {
+                target: INITIAL_MARKER.into(),
+                details: "缓存包初始化标记与固定空清单不匹配".into(),
+            });
+        }
+        Ok(true)
+    }
+
+    pub async fn write_initial_marker(&self) -> Result<(), OciError> {
+        self.put(INITIAL_MARKER, &Self::initial_marker()?).await?;
+        Ok(())
+    }
+
+    /// 无凭据单独拉取已知存在的标记。首次 401 只是 Bearer challenge，并非拒绝匿名拉取。
+    pub async fn anonymous_pull_denied(&self, tag: &str) -> Result<bool, OciError> {
+        let client = OciClient::with_transport(
+            self.client.authority(),
+            self.client.repo(),
+            RegistryCredentials::anonymous(),
+            false,
+            self.client.transport().clone(),
+            self.client.limits().clone(),
+        )?;
+        let url = manifest_url(client.endpoint(), client.repo(), tag);
+        let limit = client.limits().max_manifest_bytes();
+        let transport = client.transport();
+        let (status, headers, _) = transport
+            .get(&url, client.get_auth_headers().await?, limit)
+            .await?;
+        if status != StatusCode::UNAUTHORIZED {
+            return Ok(status == StatusCode::FORBIDDEN);
+        }
+        let Some(challenge) = parse_www_authenticate(&headers)? else {
+            return Ok(false);
+        };
+        if challenge.realm != client.endpoint().api_url("/token")
+            || challenge.scope.as_deref() != Some(&client.token_manager.default_scope())
+            || challenge.service.as_deref() != Some(GHCR_HOST)
+        {
+            return Ok(false);
+        }
+        match client.get_token(&challenge).await {
+            Err(OciError::Token(TokenError::ExchangeFailed {
+                status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN,
+                ..
+            })) => return Ok(true),
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        let headers = client.get_auth_headers().await?;
+        if !headers.contains_key("Authorization") {
+            // 畸形或失效的令牌会导致再次收到首次质询，不能把它视为拒绝。
+            return Ok(false);
+        }
+        let (status, _, _) = transport.get(&url, headers, limit).await?;
+        Ok(matches!(
+            status,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ))
     }
 
     pub async fn head(&self, tag: &str) -> Result<Option<String>, OciError> {
@@ -314,7 +400,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             StatusCode::OK | StatusCode::CREATED | StatusCode::ACCEPTED
         ) {
             self.remember_manifest(manifest).await;
-            info!("Successfully pushed manifest for tag {}", tag);
+            info!("已上传 OCI 清单");
             Ok(())
         } else {
             Err(OciError::ManifestPushFailed(status))

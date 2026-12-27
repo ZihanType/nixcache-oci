@@ -6,19 +6,20 @@ use nixcache::{
     artifact,
     capture::{CaptureOptions, run_capture},
     cli::{Cli, Commands},
-    init::initialize_cache,
+    init::{check_private_package, initialize_cache},
     inventory::{self, probe},
     list::run_list,
     metadata::MetadataClient,
     metrics,
     options::{CliError, DEFAULT_BASELINE_TAG, OciTargetArgs},
     promote, publication, report,
-    retention::{check_existing_package, run_retained_gc},
+    retention::run_retained_gc,
     server,
     summary::write_package_deletion_summary,
     verification::verify,
 };
 use nixcache_ghcr::create_tokio_reqwest_client;
+use serde_json::to_string_pretty;
 use tracing_subscriber::fmt;
 
 #[global_allocator]
@@ -28,11 +29,13 @@ static GLOBAL: MiMalloc = MiMalloc;
 async fn main() {
     if let Err(error) = run().await {
         eprintln!("{error}");
-        process::exit(if server::is_integrity_error(error.as_ref()) {
-            65
-        } else {
-            1
-        });
+        process::exit(
+            if server::is_integrity_error(error.as_ref()) {
+                65
+            } else {
+                1
+            },
+        );
     }
 }
 
@@ -175,7 +178,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     true,
                     Default::default(),
                 )?;
-                check_existing_package(&oci).await?;
+                check_private_package(&oci).await?;
                 oci.retention().check_delete_permission().await?;
             } else {
                 run_retained_gc(&args, &repo, &registry, credentials).await?;
@@ -192,17 +195,24 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 &registry,
                 &repo,
                 auth.resolve_credentials().await,
-                true,
+                !dry_run,
                 Default::default(),
             )?;
             if dry_run {
                 let preview = oci.deletion().preview_package().await?;
-                println!("ghcr.io/{repo}/nix-cache: {preview}");
+                if env::var_os("GITHUB_ACTIONS").is_some() {
+                    // 标签可能包含私有归档的摘要。工作流只能展示统计。
+                    println!("{preview}");
+                } else {
+                    println!("{}", to_string_pretty(&preview)?);
+                }
                 write_package_deletion_summary(Some(&preview)).await;
-            } else if confirm {
-                check_existing_package(&oci).await?;
-                oci.deletion().delete_entire_package().await?;
-                write_package_deletion_summary(None).await;
+            } else if let Some(confirmation) = confirm {
+                if oci.deletion().delete_entire_package(&confirmation).await? {
+                    write_package_deletion_summary(None).await;
+                } else {
+                    println!("缓存包为空，已跳过删除。");
+                }
             }
         }
     }

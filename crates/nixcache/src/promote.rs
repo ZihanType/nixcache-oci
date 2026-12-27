@@ -12,10 +12,11 @@ use tracing::info;
 
 use crate::{
     BuilderError,
+    init::check_private_package,
     progress::Progress,
     publication::Plan,
     receipt::read_all,
-    retention::{check_existing_package, invalid},
+    retention::invalid,
     snapshot::{METADATA_CONCURRENCY, Snapshot},
 };
 
@@ -31,7 +32,7 @@ pub async fn publish(
     let started = Instant::now();
     let progress = Progress::stdout().with_transport(oci.transport().clone());
     progress
-        .wait("核对包可见性", check_existing_package(&oci))
+        .wait("核对包可见性", check_private_package(&oci))
         .await?;
     let mut snapshot = Snapshot::load(&oci, tag, &progress).await?;
     let first_publication = snapshot.root.public_key.is_empty();
@@ -116,7 +117,7 @@ pub async fn publish(
         .await?;
     ledger.nars.extend(anchors);
     progress
-        .wait("复核包可见性", check_existing_package(&oci))
+        .wait("复核包可见性", check_private_package(&oci))
         .await?;
     if let Some(file) = plan {
         let body = snapshot

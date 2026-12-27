@@ -1,7 +1,4 @@
-use std::{
-    str::from_utf8,
-    sync::atomic::{AtomicU8, Ordering},
-};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -15,7 +12,7 @@ const MAX_GITHUB_API_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 pub const GHCR_HOST: &str = "ghcr.io";
 pub(crate) const PACKAGE_SUFFIX: &str = "nix-cache";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Visibility {
     Private,
@@ -31,6 +28,24 @@ impl Visibility {
             Self::Internal => "internal",
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct PackageOwner {
+    pub(crate) id: u64,
+    pub(crate) login: String,
+    #[serde(rename = "type")]
+    pub(crate) kind: String,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Package {
+    pub(crate) id: u64,
+    name: String,
+    package_type: String,
+    pub(crate) owner: PackageOwner,
+    pub(crate) visibility: Visibility,
+    pub(crate) version_count: usize,
 }
 
 /// 输入始终是仓库名，缓存包路径由客户端追加。
@@ -122,12 +137,10 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
 
     /// 未授权的私有包也可能返回 404。调用方不能由此推断可以覆盖生产索引。
     pub async fn visibility(&self) -> Result<Option<Visibility>, OciError> {
-        #[derive(Deserialize)]
-        struct Package {
-            name: String,
-            visibility: Visibility,
-            package_type: String,
-        }
+        Ok(self.package().await?.map(|package| package.visibility))
+    }
+
+    pub(crate) async fn package(&self) -> Result<Option<Package>, OciError> {
         for org in [true, false] {
             let (status, _, body) = self
                 .transport
@@ -141,17 +154,21 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
                 continue;
             }
             if !status.is_success() {
-                return Err(self.handle_status_error("read package", status, &body));
+                return Err(self.handle_status_error("read package", status));
             }
-            let package: Package = from_slice(&body)?;
+            let package: Package = from_slice(&body).map_err(|_| OciError::PackageUnverified)?;
             if package.name != self.package_name.replace("%2F", "/")
                 || package.package_type != "container"
+                || package.id == 0
+                || package.owner.id == 0
+                || !package.owner.login.eq_ignore_ascii_case(&self.owner)
+                || package.owner.kind != if org { "Organization" } else { "User" }
             {
-                return Err(OciError::InvalidRepository);
+                return Err(OciError::PackageUnverified);
             }
             self.owner_type
                 .store(if org { 1 } else { 2 }, Ordering::Relaxed);
-            return Ok(Some(package.visibility));
+            return Ok(Some(package));
         }
         Ok(None)
     }
@@ -201,23 +218,28 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
         )
     }
 
-    fn handle_status_error(&self, action: &str, status: StatusCode, body: &[u8]) -> OciError {
-        let details = from_utf8(body).unwrap_or("<invalid utf-8>").trim();
+    // 远端响应正文可能含令牌、访问路径等私有信息。只保留本地操作名和 HTTP 状态。
+    fn handle_status_error(&self, action: &str, status: StatusCode) -> OciError {
         let target = format!("{}/{}", self.owner, self.package_name);
+        let write = action.starts_with("delete");
         if status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED {
+            let (required_scope, permission) = if write {
+                ("delete:packages", "packages: write")
+            } else {
+                ("read:packages", "packages: read")
+            };
             OciError::InsufficientPermission {
                 target,
-                required_scope: "delete:packages",
+                required_scope,
                 details: format!(
-                    "HTTP {} when performing {} on GHCR: {}. Remedy: Ensure your token has 'delete:packages' (PAT) or 'packages: write' (GitHub Actions) permissions.",
-                    status, action, details
+                    "GHCR {action} 返回 HTTP {status}。请核对 PAT 的 {required_scope} 或 GitHub Actions 的 {permission} 权限。"
                 ),
             }
         } else {
             OciError::DeletionFailed {
                 target,
                 status,
-                details: format!("HTTP {} during {}: {}", status, action, details),
+                details: format!("HTTP {status} during {action}"),
             }
         }
     }
@@ -241,7 +263,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
                 return Ok(Some(from_slice(&body)?));
             }
             if status != StatusCode::NOT_FOUND {
-                return Err(self.handle_status_error("list package versions", status, &body));
+                return Err(self.handle_status_error("list package versions", status));
             }
             if !org || kind != 0 {
                 return Ok(None);
@@ -334,13 +356,13 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
                 self.owner_type.store(2, Ordering::Relaxed);
                 Ok(user_status)
             } else {
-                Err(self.handle_status_error("delete package version", user_status, b""))
+                Err(self.handle_status_error("delete package version", user_status))
             }
         } else if status == StatusCode::NOT_FOUND {
             // 404 仍为幂等成功，但不能把它计为本次实际删除。
             Ok(status)
         } else {
-            Err(self.handle_status_error("delete package version", status, b""))
+            Err(self.handle_status_error("delete package version", status))
         }
     }
 
@@ -358,43 +380,24 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
         }
     }
 
-    /// 删除整个 Package
-    pub async fn delete_entire_package(&self) -> Result<(), OciError> {
-        let cached_type = self.owner_type.load(Ordering::Relaxed);
-        let is_org = cached_type != 2;
-
-        let url = self.format_url(is_org, "");
-        let headers = self.get_headers();
-        let status = self.transport.delete(&url, headers).await?;
-
-        if status == StatusCode::NO_CONTENT
-            || status == StatusCode::OK
-            || status == StatusCode::ACCEPTED
-        {
-            if cached_type == 0 {
-                self.owner_type
-                    .store(if is_org { 1 } else { 2 }, Ordering::Relaxed);
-            }
-            info!(
-                "Successfully deleted entire GHCR package {}",
-                self.package_name
-            );
+    /// 整包删除只接受刚核实过的归属路由，不能在删除失败后改试另一归属。
+    pub(crate) async fn delete_entire_package(&self) -> Result<(), OciError> {
+        let org = match self.owner_type.load(Ordering::Relaxed) {
+            1 => true,
+            2 => false,
+            _ => return Err(OciError::PackageUnverified),
+        };
+        let status = self
+            .transport
+            .delete(&self.format_url(org, ""), self.get_headers())
+            .await?;
+        if matches!(
+            status,
+            StatusCode::NO_CONTENT | StatusCode::OK | StatusCode::ACCEPTED
+        ) {
             Ok(())
-        } else if status == StatusCode::NOT_FOUND && cached_type == 0 && is_org {
-            let user_url = self.format_url(false, "");
-            let user_headers = self.get_headers();
-            let user_status = self.transport.delete(&user_url, user_headers).await?;
-            if user_status == StatusCode::NO_CONTENT
-                || user_status == StatusCode::OK
-                || user_status == StatusCode::ACCEPTED
-            {
-                self.owner_type.store(2, Ordering::Relaxed);
-                Ok(())
-            } else {
-                Err(self.handle_status_error("delete package", user_status, b""))
-            }
         } else {
-            Err(self.handle_status_error("delete package", status, b""))
+            Err(self.handle_status_error("delete package", status))
         }
     }
 }

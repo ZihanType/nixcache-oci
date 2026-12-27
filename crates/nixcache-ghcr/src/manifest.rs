@@ -11,6 +11,9 @@ pub const OCI_IMAGE_INDEX_MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1
 pub const OCI_IMAGE_CONFIG_MEDIA_TYPE: &str = "application/vnd.oci.image.config.v1+json";
 pub(crate) const NAR_MEDIA_TYPE: &str = "application/vnd.nixcache.nar.v1";
 
+/// 独立于旧 GHCR 索引格式。旧包的建包标记不能证明已按原名重建。
+pub const INITIAL_MARKER: &str = "nixcache-initialized";
+
 /// OCI 空配置 Blob Sha256 散列常量 ("{}" 的 sha256 结果)
 pub const EMPTY_CONFIG_DIGEST: &str =
     "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";

@@ -82,7 +82,7 @@ pub enum Commands {
     },
     /// 启动本地只读代理
     Proxy(server::Args),
-    /// 首次建立缓存包、全局生产索引和上传时间账本，重复执行只校验已有数据
+    /// 首次建立空标记，核实 GHCR 包为私有且拒绝匿名拉取，重复执行只校验
     Init {
         #[command(flatten)]
         oci: OciTargetArgs,
@@ -106,14 +106,14 @@ pub enum Commands {
     List(ListArgs),
     /// 根据最近一次成功发布时间回收缓存
     Gc(GcArgs),
-    /// 删除整个缓存包，必须显式指定仓库并确认
+    /// 原名重建专用。用 --dry-run 核对目标及全部版本，再单独传入本次预览的 confirmation
     DeletePackage {
         #[arg(long)]
         repo: String,
         #[command(flatten)]
         auth: AuthTokenArgs,
         #[arg(long, required_unless_present = "dry_run", conflicts_with = "dry_run")]
-        confirm: bool,
+        confirm: Option<String>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -318,6 +318,7 @@ mod tests {
             "capture --path p --build-json b",
             "delete-package --repo team/cache",
             "delete-package --confirm",
+            "delete-package --repo team/cache --confirm",
             "gc --all",
             "gc --check-permissions --dry-run",
             "gc --policy reachable",
@@ -337,7 +338,7 @@ mod tests {
             "capture --path a --path b",
             "capture --build-json b",
             "delete-package --repo team/cache --dry-run",
-            "delete-package --repo team/cache --confirm",
+            "delete-package --repo team/cache --confirm preview-value",
         ] {
             Cli::try_parse_from(["nixcache"].into_iter().chain(args.split_whitespace())).unwrap();
         }

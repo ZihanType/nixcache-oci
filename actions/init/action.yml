@@ -1,5 +1,5 @@
 name: 初始化 Nix 缓存
-description: 首次建立全局生产索引和上传时间账本，已有缓存只校验不重写
+description: 首次建立空标记，核实 GHCR 包为私有且拒绝匿名拉取，已有缓存只校验不重写
 inputs:
   registry:
     description: 已移除，请删除该参数

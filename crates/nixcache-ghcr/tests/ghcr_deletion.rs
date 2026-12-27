@@ -157,24 +157,6 @@ async fn test_ghcr_packages_client_permission_denied_remedy_message() {
 }
 
 #[tokio::test]
-async fn test_ghcr_delete_entire_package() {
-    let transport = MockRouterTransport::default();
-    transport.add_route(
-        "DELETE",
-        "/orgs/my-org/packages/container/my-repo%2Fnix-cache",
-        MockResponse {
-            status: StatusCode::NO_CONTENT,
-            headers: HeaderMap::new(),
-            body: Bytes::new(),
-        },
-    );
-
-    let client = GitHubPackagesClient::new(transport, "token", "my-org/my-repo").unwrap();
-
-    assert!(client.delete_entire_package().await.is_ok());
-}
-
-#[tokio::test]
 async fn test_ghcr_client_integration_via_oci_client() {
     let transport = MockRouterTransport::default();
     let versions_json = r#"[
@@ -227,12 +209,7 @@ async fn test_ghcr_client_integration_via_oci_client() {
             .unwrap()
             .ends_with("/orgs/org1/packages/container/nix-cache%2Fnix-cache/versions/501")
     );
-    oci.deletion().delete_entire_package().await.unwrap();
-    assert!(
-        oci.transport()
-            .delete_requests
-            .pop()
-            .unwrap()
-            .ends_with("/orgs/org1/packages/container/nix-cache%2Fnix-cache")
-    );
+    // 即使 DELETE 端点允许，也不能跳过归属确认。
+    assert!(oci.deletion().delete_entire_package("stale").await.is_err());
+    assert!(oci.transport().delete_requests.pop().is_none());
 }

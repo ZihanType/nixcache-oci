@@ -6,10 +6,7 @@ use std::{
 };
 
 use nixcache_core::{CoreError, retention::retention_cutoff, timestamp::precise_offset};
-use nixcache_ghcr::{
-    NarReclaimStatus, OciClient, OciTransport, RegistryCredentials, Visibility,
-    create_tokio_reqwest_client,
-};
+use nixcache_ghcr::{NarReclaimStatus, RegistryCredentials, create_tokio_reqwest_client};
 use serde_json::json;
 use time::UtcDateTime;
 
@@ -17,6 +14,7 @@ use crate::{
     cli::{GcArgs, GcReportFormat},
     error::BuilderError,
     gc_report::GcReport,
+    init::check_private_package,
     options::DEFAULT_BASELINE_TAG as BASELINE_TAG,
     progress::Progress,
     snapshot::Snapshot,
@@ -54,18 +52,6 @@ pub async fn run_retained_gc(
     result
 }
 
-pub async fn check_existing_package<T: OciTransport + Clone>(
-    oci: &OciClient<T>,
-) -> Result<(), BuilderError> {
-    let visibility = oci.github()?.visibility().await?.ok_or_else(|| {
-        invalid("无法确认缓存包存在，请检查访问权限。新缓存请先运行 nixcache init")
-    })?;
-    if private_required()? && visibility != Visibility::Private {
-        return Err(invalid("cannot confirm private package"));
-    }
-    Ok(())
-}
-
 async fn retained_gc(
     args: &GcArgs,
     repo: &str,
@@ -77,7 +63,7 @@ async fn retained_gc(
     let days = args.resolve_retention_days();
     let cutoff = retention_cutoff(now, days)?;
     let oci = create_tokio_reqwest_client(registry, repo, credentials, true, Default::default())?;
-    check_existing_package(&oci).await?;
+    check_private_package(&oci).await?;
     let progress = if args.report_format == GcReportFormat::Human {
         Progress::gc_stdout().with_transport(oci.transport().clone())
     } else {
@@ -168,7 +154,7 @@ async fn retained_gc(
     if args.dry_run {
         return Ok(());
     }
-    check_existing_package(&oci).await?;
+    check_private_package(&oci).await?;
     if !candidates.is_empty() || !history.is_empty() {
         progress
             .wait(

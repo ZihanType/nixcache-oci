@@ -87,10 +87,14 @@ async fn sharded_root_and_shard_data_round_trip() {
             .unwrap()
             .is_none()
     );
-    indexes.write_initial_marker("marker").await.unwrap();
-    let (marker, _) = indexes.get_image_manifest("marker").await.unwrap().unwrap();
-    assert!(indexes.is_initial_marker(&marker));
-    assert!(indexes.get_sharded_root("marker").await.is_err());
+    client.manifests().write_initial_marker().await.unwrap();
+    assert!(client.manifests().has_initial_marker().await.unwrap());
+    assert!(
+        indexes
+            .get_sharded_root("nixcache-initialized")
+            .await
+            .is_err()
+    );
     let mut wrong_repo = root.clone();
     wrong_repo.repo = "test/other".into();
     assert!(

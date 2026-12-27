@@ -7,7 +7,7 @@
 - `--repo owner/repo` 或 `NIXCACHE_REPO` 接受 GitHub 仓库名。工具统一追加 `/nix-cache`，例如 `owner/nix-cache` 对应 `ghcr.io/owner/nix-cache/nix-cache`。三段式路径会报错。
 - GitHub 令牌可通过 `GITHUB_TOKEN`、`GH_TOKEN` 或已登录的 `gh` 提供。用户名可通过 `REGISTRY_USERNAME` 指定。读取私有包需要读取权限，上传需要写入权限，删除还需要允许管理包的凭据。
 - 捕获时提供 `--signing-key-file` 或 `NIXCACHE_SIGNING_KEY_FILE`。将可信 Nix 公钥独立存放在 `NIXCACHE_PUBLIC_KEY` 中，发布和验收均使用这份配置。读取端也需要配置可信公钥。不要从待验收回执中取出公钥并直接信任。
-- 私有缓存为初始化、捕获、发布和回收统一设置 `NIXCACHE_REQUIRE_PRIVATE=true`。未设置时允许公开包，仍会检查可见性及签名。
+- 初始化、捕获、发布和回收始终核实私有性，省略 `NIXCACHE_REQUIRE_PRIVATE` 或设为 `false` 也不能绕过写入保护。
 
 ## 初始化缓存包
 
@@ -27,13 +27,15 @@ steps:
       metrics: 'true'
 ```
 
-普通 `capture` 仅校验和使用已有的索引、账本。遇到缺包或缺索引，先确认目标和权限。只有确认是新缓存或初始化未完成，才运行 [init](../actions/init/action.yml)。详见 [ADR-0016](adr/0016-initialize-cache-explicitly.md)。
+普通构建不负责建包。遇到缺包或缺初始化标记，先确认目标和权限。只有确认是新缓存或初始化未完成，才运行 [init](../actions/init/action.yml)。详见 [ADR-0028](adr/0028-store-cache-metadata-in-d1.md)。
 
-首次建包最多先写入不含私有数据的标记。工具会重新核实包名、类型、可见性及已存在的版本，随后建立空索引和空账本。仅收到 404 不足以确认缓存为空。出现权限不明、非预期版本、旧格式或损坏时停止。中断后可重试，已有的合法空索引和未完成的回收记录会保留。
+首次建包只写入 `nixcache-initialized` 标记。它的配置和唯一的内容层都引用 `{}`，不含仓库来源、构建信息、索引或账本。已有标记只做校验。若已有版本且没有新标记，请先核对是否尚未完成原名重建。禁止覆盖或清空旧数据。
+
+工具从 GitHub Packages 核对归属、包名、类型和 Private 可见性，再用当前凭据读取标记、用独立匿名客户端尝试同一次拉取。首次收到 Bearer 认证质询时仍须尝试匿名获取令牌。匿名可读、认证服务故障、未知可见性、标记损坏或缺失都会阻止上传。初始化成功后，发布方仍会重新检查。
 
 初始化未通过可见性检查时，按错误中的目标包名和实际状态排查。确认目标可用后，重新运行 `nixcache init` 或对应的初始化工作流。
 
-- `public` 表示公开。私有缓存应在 Package settings 核对目标。按 [GitHub 可见性说明](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)，核对是否允许切换为私有。在浏览器中确认 Private 并检查匿名读取被拒绝后再继续。
+- `public` 表示公开。用 `playwright-cli` 在 Package settings 核对目标。按 [GitHub 可见性说明](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)检查页面是否允许设为 Private。允许时设为 Private，重新运行初始化验证。无法设为私有或无法核实结果时停止。
 - `internal` 表示企业内部可见。请管理员在 Package settings 将目标设为 Private 并确认 Actions 访问权限。
 - 无法确认可见性时，检查仓库名、令牌的包读取权限和 Actions 访问权限。GitHub 的 404 可能来自目标不存在或访问受限。若刚创建包，等服务同步后再重试。
 
@@ -189,9 +191,10 @@ nixcache gc --retention-days 3 --dry-run --report-format human
 先核对全局索引、上传时间账本和归档的持久化格式。格式不变时保留缓存，等待旧工作流退出后再切换工具和回执。只有格式改变时才按 [ADR-0019](adr/0019-rebuild-only-for-storage-format-changes.md) **清空旧包、原名重建**。以下步骤仅适用于需要重建的情况。整包删除覆盖全部平台和无标签历史版本。删包后只能修复新版并完成重建，单独降级工具无法恢复数据。日常任务和故障重试不得自动删包。
 
 1. 等待新工具发行。安排读取中断和重新构建的时间，暂停调度，确认旧构建、发布、部署和维护任务均已退出，排队中也没有旧任务。固定新版工作流使用的版本。
-2. 确认目标和权限。执行 `nixcache delete-package --repo owner/repo --dry-run`，核对完整包路径、可见性、版本数、无标签版本数和标签数。预览直接读取 GitHub Packages API，无需解码旧索引。
-3. 由管理员对同一目标单独执行 `nixcache delete-package --repo owner/repo --confirm`。该命令必须显式提供仓库，环境变量不能触发删除。核实旧包已删除再继续，底层空间回收由服务端决定。
-4. 对原目标执行 `nixcache init --repo owner/repo`，核对可见性和访问权限。用新版工作流从空缓存构建、发布并逐平台验收完整闭包。部署新版读取端，逐平台验证探针后再恢复调度。不要重跑旧工作流或混用两种格式。
+2. 确认新版 Worker 绑定和 D1 迁移已完成。在本机执行 `nixcache delete-package --repo owner/repo --dry-run`，核对 `target`、`owner`、包 ID、可见性、版本总数和 `versionsById` 中每个版本的标签。空列表表示该版本没有标签。标签可能包含私有对象摘要，预览内容请保留在本机，GitHub Actions 只展示统计。出现 404、归属不明、版本清单不完整或目标不符时停止。零版本或只有新初始化标记时 `confirmation` 为 `null`，跳过删除。
+3. 本次架构切换的一次性删包授权仅限 `ghcr.io/zihantype/public-nix-ci-private/nix-cache`。仅在正式切换确需清空旧包且已核对目标时，单独执行 `nixcache delete-package --repo zihantype/public-nix-ci-private --confirm "$confirmation"`，其中 `$confirmation` 为本次本机预览的确认值。工具会重新核对，包、归属、可见性、版本或标签有变化时重新预览。删除和核对分属两个请求，必须一直暂停其他写入。核实旧包已删除后再继续。该授权不适用于其他包、日常作业或后续升级。
+4. 对同一目标执行 `nixcache init --repo zihantype/public-nix-ci-private`。通过 `playwright-cli attach` 连接已登录的浏览器，在 GitHub Packages 核对原名包及归属。若包为公开且页面允许修改，将它设为 Private。再对同一目标执行 `nixcache init`，确认 GitHub Packages 返回 Private 且 GHCR 拒绝匿名拉取。无法改为私有或无法核实任一条件时停止，禁止改用其他包名绕过检查。
+5. 用新版工作流从空缓存构建、发布并逐平台验收完整闭包。部署新版读取端，逐平台验证探针后再恢复调度。不要重跑旧工作流或混用两种格式。
 
 移除 `registry`、`registry-kind` 和对应的环境变量，即使配置的就是 GHCR 也会报错。将旧构建 Action 改成显式调用 Nix 后执行 `actions/capture` 与 `actions/promote`。发布只写入 `cache-index`。移除发布用的 `target-tag`、`NIXCACHE_TARGET_TAG` 和 `--track-uploads`。删除 GC 的 `policy` 输入和 `--policy` 参数。
 

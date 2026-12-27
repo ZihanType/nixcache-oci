@@ -13,6 +13,7 @@ use tracing::info;
 use crate::{
     env::Env,
     error::BuilderError,
+    init::check_private_package,
     nix::{
         CaptureMode, NixCli,
         exporter::{ParallelExportConfig, ParallelExporter},
@@ -21,7 +22,7 @@ use crate::{
     },
     progress::Progress,
     receipt::{Capture, Submission, attempt, check_entry, content, trust, verify_private},
-    retention::{check_existing_package, invalid},
+    retention::invalid,
     snapshot::{committed_root, load_entries},
     summary::write_session_capture_summary,
     verification::capture_inputs,
@@ -111,7 +112,7 @@ pub async fn run_capture(opts: &CaptureOptions<'_>) -> Result<(), BuilderError> 
         closure_res.active_gc_roots.len()
     );
 
-    check_existing_package(&oci).await?;
+    check_private_package(&oci).await?;
     let root = progress
         .wait("读取索引和账本", committed_root(&oci))
         .await?
@@ -241,7 +242,7 @@ pub async fn run_capture(opts: &CaptureOptions<'_>) -> Result<(), BuilderError> 
         };
 
         let batch = &decision_report.to_export;
-        check_existing_package(&oci).await?;
+        check_private_package(&oci).await?;
         let report = progress
             .wait(
                 "上传缺失归档",

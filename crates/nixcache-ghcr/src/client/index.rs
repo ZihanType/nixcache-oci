@@ -11,10 +11,7 @@ use crate::{
     codec::IndexCodec,
     error::OciError,
     integrity::ContentDigest,
-    manifest::{
-        CacheLayerMediaTypeV10, EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, OciDescriptor,
-        OciImageManifest,
-    },
+    manifest::{CacheLayerMediaTypeV10, EMPTY_CONFIG_DIGEST, OciDescriptor, OciImageManifest},
     transport::OciTransport,
 };
 
@@ -200,33 +197,6 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
             expected: expected.as_str().to_owned(),
             actual: actual.unwrap_or_else(|| "404".into()),
         })
-    }
-
-    fn initial_marker() -> OciImageManifest {
-        let mut manifest = artifact_manifest(
-            "initializing-v10",
-            "application/vnd.nixcache.empty.v10+json",
-            EMPTY_CONFIG_DIGEST,
-            EMPTY_CONFIG_SIZE,
-        );
-        if let Some(annotations) = &mut manifest.annotations {
-            annotations.retain(|key, _| key == MANAGED_KIND);
-        }
-        manifest
-    }
-
-    pub fn is_initial_marker(&self, manifest: &OciImageManifest) -> bool {
-        manifest == &Self::initial_marker()
-    }
-
-    pub async fn write_initial_marker(&self, tag: &str) -> Result<(), OciError> {
-        self.client.blobs().ensure_empty_config().await?;
-        let manifest = Self::initial_marker();
-        self.client
-            .manifests()
-            .put(tag, &manifest.to_json_string()?)
-            .await?;
-        Ok(())
     }
 
     pub async fn get_shard_data(

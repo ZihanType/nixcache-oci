@@ -88,7 +88,7 @@ pub enum BuilderError {
     Cli(#[from] CliError),
 
     #[error(
-        "GHCR 缓存包 {repo}/nix-cache 当前为 public（公开），初始化要求 private（私有）。请在 Package settings 核对目标。若允许切换，请设为 Private 后重新运行 nixcache init。若不允许，请先核对管理员权限和删除预览，再清空旧包、原名重建并确认私有。"
+        "GHCR 缓存包 {repo}/nix-cache 当前为 public（公开），要求 private（私有）。请用 playwright-cli 在 Package settings 核对原名包。若允许切换，请设为 Private 后重新运行 nixcache init。无法切换或核实时请停止，不要改用其他包名。"
     )]
     InitPackagePublic { repo: String },
 

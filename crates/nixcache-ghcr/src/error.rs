@@ -141,6 +141,9 @@ pub enum OciError {
     )]
     InvalidRepository,
 
+    #[error("无法核实 GitHub Packages 的缓存包名称、类型、归属或可见性，请核对目标和读取权限")]
+    PackageUnverified,
+
     #[error("Resource deletion failed for '{target}' with status {status}: {details}")]
     DeletionFailed {
         target: String,

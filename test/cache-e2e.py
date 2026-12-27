@@ -16,7 +16,10 @@ from urllib.parse import parse_qs, unquote, urlparse
 sys.dont_write_bytecode = True
 from personal_proxy import check_personal_proxy
 
-binary, codec = map(lambda p: str(Path(p).resolve()), sys.argv[1:])
+binary, mode = sys.argv[1:]
+binary = str(Path(binary).resolve())
+package_only = mode == "--package-only"
+codec = "" if package_only else str(Path(mode).resolve())
 name = "nixcache-oci-retention-test-123-1/nix-cache"
 repo = "fixture/" + name
 registry = "/v2/" + repo + "/"
@@ -27,6 +30,11 @@ uploads = 0
 writes = []
 created = {}
 denied = False
+empty_package = False
+anonymous = "denied"
+marker = "nixcache-initialized"
+package = {"name": name, "package_type": "container", "id": 197,
+           "owner": {"login": "Fixture", "type": "User", "id": 9919}}
 
 
 def digest(data):
@@ -57,18 +65,30 @@ class Packages(BaseHTTPRequestHandler):
         if op not in ("HEAD", "GET"):
             writes.append((op, path))
         if path == "/token":
+            if not self.headers.get("Authorization"):
+                if anonymous == "denied":
+                    return self.reply(403, {"errors": [{"code": "DENIED", "message": "denied"}]})
+                if anonymous == "unavailable":
+                    return self.reply(503)
+                if anonymous == "invalid-token":
+                    return self.reply(200, {"token": "invalid\nheader"})
+                return self.reply(200, {"token": "anonymous", "expires_in": 120})
+            if anonymous == "bad-credentials":
+                return self.reply(401)
             return self.reply(200, {"token": "fixture", "expires_in": 120})
         if path.startswith("/orgs/"):
             return self.reply(404)
         if path.startswith(api):
-            if denied or not manifests:
+            if anonymous == "bad-api":
+                return self.reply(401, {"message": "secret-credentials /nix/store/private-input"})
+            if denied or (not manifests and not empty_package):
                 return self.reply(404)
             if path == api:
                 if op == "DELETE":
                     for mapping in [blobs, tags, manifests, ids]:
                         mapping.clear()
                     return self.reply(204)
-                return self.reply(200, {"name": name, "package_type": "container", "visibility": visibility})
+                return self.reply(200, {"visibility": visibility, "version_count": len(ids), **package})
             if op == "DELETE":
                 for key, number in list(ids.items()):
                     if path == f"{api}/versions/{number}":
@@ -86,6 +106,18 @@ class Packages(BaseHTTPRequestHandler):
         if not path.startswith(registry):
             return self.reply(404)
         part = path.removeprefix(registry)
+        if op in ("GET", "HEAD") and part == "manifests/" + marker:
+            auth = self.headers.get("Authorization")
+            if not auth:
+                if anonymous == "no-challenge":
+                    return self.reply(401)
+                challenge = (f'Bearer realm="http://{self.headers["Host"]}/token",'
+                             f'service="ghcr.io",scope="repository:{repo}:pull"')
+                return self.reply(401, WWW_Authenticate=challenge)
+            if auth == "Bearer anonymous" and anonymous == "unknown":
+                return self.reply(404)
+            if auth not in ("Bearer fixture", "Bearer anonymous"):
+                return self.reply(403)
         if part == "tags/list":
             return self.reply(200, {"name": repo, "tags": list(tags)})
         if op == "POST" and part == "blobs/uploads/":
@@ -135,11 +167,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
                GITHUB_TOKEN="fixture", GITHUB_REPOSITORY_OWNER="fixture", GITHUB_ACTOR="fixture",
                NIX_CONFIG=env.get("NIX_CONFIG", "") + "\nexperimental-features = nix-command flakes\nsubstituters =\n")
 
-    def check(*args, success=True):
+    def check(*args, success=True, stdout=False):
         proc = subprocess.run([binary, *args], env=env, capture_output=True, text=True, timeout=40)
         assert (proc.returncode == 0) == success, (args, proc.stderr, proc.stdout)
         assert proc.returncode >= 0
-        return proc.stderr
+        if env.get("GITHUB_ACTIONS") == "true":
+            output = proc.stderr + proc.stdout
+            assert "sha256:" not in output and "private-input" not in output, output
+        return proc.stdout if stdout else proc.stderr
 
 
     assert "test-ghcr" in subprocess.check_output([binary,"--version"],env=env,text=True)
@@ -165,57 +200,131 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     for args in [("gc", "--check-permissions"), ("gc", "--dry-run"), ("delete-package", "--confirm"), ("gc", "--policy", "reachable")]:
         check(*args, success=False)
     assert not writes
-    # 私有初始化要说明实际可见性及恢复方式，首次失败后只能留下空标记。
+    # 新包只保存固定空标记，不能含索引、账本或当前运行的来源信息。
+    env.update(GITHUB_REPOSITORY="fixture/private-input", NIXCACHE_REQUIRE_PRIVATE="false")
     for visibility in ("public", "internal"):
         error = check("init", success=False)
         assert f"{repo} 当前为 {visibility}" in error and "要求 private" in error, error
         assert "Package settings" in error and "重新运行 nixcache init" in error, error
-        assert ("清空旧包、原名重建" if visibility == "public" else "设为 Private") in error, error
-        assert list(tags) == ["nixcache-empty-v10"] and list(blobs.values()) == [b"{}"], (tags, blobs.keys(), writes)
+        assert "设为 Private" in error and "清空" not in error, error
+        assert list(tags) == [marker] and list(blobs.values()) == [b"{}"], (tags, blobs.keys(), writes)
+        assert len(manifests) == 1 and b"fixture" not in manifests[tags[marker]]
         if visibility == "internal":
             assert not writes, writes
         writes.clear()
-    visibility = "private"
-    old = digest(b"old")
-    ids[old], manifests[old] = 100, b"old"
-    check("init", success=False)
-    assert "cache-index" not in tags
-    delete = ("delete-package", "--repo", env["NIXCACHE_REPO"])
-    check(*delete, "--dry-run")
-    assert old in manifests
-    visibility = "public"
-    check(*delete, "--confirm", success=False)
-    assert old in manifests
+    del env["GITHUB_REPOSITORY"]
     visibility = "unknown"
-    check(*delete, "--dry-run", success=False)
-    assert old in manifests
-    visibility = "private"
-    del ids[old], manifests[old]
-    check("init")
-    writes.clear()
-    check("init")
-    # 空索引无候选时 GC 不应新建探测版本、上传账本或改写清单。
-    check("gc", "--retention-days", "3")
-    assert not writes
-    # 允许非私有缓存时仍需拿到明确的可见性，404 不能当成 public 或 internal。
-    for visibility in ("public", "internal"):
-        check("init", success=False)
-        env["NIXCACHE_REQUIRE_PRIVATE"] = "false"
-        check("init")
-        env["NIXCACHE_REQUIRE_PRIVATE"] = "true"
+    check("init", success=False)
     visibility = "private"
     denied = True
-    for require_private in ("false", "true"):
-        env["NIXCACHE_REQUIRE_PRIVATE"] = require_private
-        error = check("init", success=False)
-        assert f"无法确认 GHCR 缓存包 {repo} 的可见性" in error, error
-        assert "仓库名" in error and "读取权限" in error and "重新运行 nixcache init" in error, error
-        assert "当前为" not in error and "Package settings" not in error, error
+    error = check("init", success=False)
+    assert f"无法确认 GHCR 缓存包 {repo} 的可见性" in error, error
+    assert "仓库名" in error and "读取权限" in error and "重新运行 nixcache init" in error, error
+    assert "当前为" not in error and "Package settings" not in error, error
     denied = False
-    saved = tags["cache-index"]
-    tags["cache-index"] = tags["nixcache-empty-v10"]
+    check("init")
+    check("init")
+    assert not writes
+    # 公开包也会先发出 Bearer challenge。必须验证匿名换取的令牌确实无法读取。
+    anonymous = "readable"
+    assert "匿名" in check("init", success=False)
+    # 启用后匿名权限可能改变。重新检查未通过时，连 GC 的权限探测也不能写入。
+    assert "匿名" in check("gc", "--check-permissions", success=False)
+    assert "匿名" in check("promote", success=False)
+    assert "匿名" in check("publication", "commit", "--input", "missing", "--output", "unused", success=False)
+    assert not writes
+    for anonymous in ("bad-api", "bad-credentials", "unknown", "no-challenge", "unavailable", "invalid-token"):
+        error = check("init", success=False)
+        assert "secret-credentials" not in error and "/nix/store" not in error, error
+        assert not writes
+    anonymous = "denied"
+    env["NIXCACHE_REQUIRE_PRIVATE"] = "true"
+    delete = ("delete-package", "--repo", env["NIXCACHE_REPO"])
+    # 包名相同不足以核实归属。返回的登录名和类型必须与目标和 API 路由匹配。
+    owner = package["owner"]
+    for wrong in (None, {**owner, "login": "another"}, {**owner, "type": "Organization"}):
+        package["owner"] = wrong
+        assert "归属" in check(*delete, "--dry-run", success=False)
+        check("init", success=False)
+        assert not writes
+    package["owner"] = owner
+    package["version_count"] = 2
+    check(*delete, "--dry-run", success=False)
+    del package["version_count"]
+    assert not writes
+    # 同标签的其他内容不能冒充空标记，也不能由 init 覆写。
+    saved = tags[marker]
+    forged = json.loads(manifests[saved])
+    forged["unexpected"] = "private-input"
+    altered = json.dumps(forged).encode()
+    tags[marker] = digest(altered)
+    manifests[tags[marker]] = altered
     check("init", success=False)
-    tags["cache-index"] = saved
+    assert not writes
+    del manifests[tags[marker]]
+    tags[marker] = saved
+    # 预览必须列出所有版本，包括历史无标签版本。只读核对无需解码旧索引。
+    old = digest(b"old")
+    ids[old], manifests[old] = 100, b"old"
+    del tags[marker]
+    check("init", success=False)
+    assert not writes
+    tags[marker] = saved
+    with TemporaryDirectory() as tmp:
+        journal = Path(tmp) / "unexpected-upload.jsonl"
+        env["NIXCACHE_UPLOAD_JOURNAL"] = str(journal)
+        preview = json.loads(check(*delete, "--dry-run", stdout=True))
+        assert not journal.exists()
+        del env["NIXCACHE_UPLOAD_JOURNAL"]
+    assert preview["target"] == f"ghcr.io/{repo}" and preview["owner"] == owner
+    assert preview["versions"] == 2 and preview["tags"] == 1
+    assert preview["versionsById"] == {"1": [marker], "100": []}
+    assert old in manifests and not writes
+    # 裸确认或预览后发生任何变化都必须中止。修改标签不会增加版本数量。
+    check(*delete, "--confirm", success=False)
+    confirm = (*delete, "--confirm", preview["confirmation"])
+    package["id"] += 1
+    check(*confirm, success=False)
+    package["id"] -= 1
+    tags["cache-index"] = old
+    check(*confirm, success=False)
+    assert old in manifests and not writes
+    del tags["cache-index"]
+    env["GITHUB_ACTIONS"] = "true"
+    tags["private-input"] = old
+    check(*delete, "--dry-run")
+    assert not writes
+    del tags["private-input"]
+    del env["GITHUB_ACTIONS"]
+    check(*confirm)
+    assert not manifests and not tags and writes == [("DELETE", api)]
+    writes.clear()
+    # 无权读取的 404 不等于空包。版本为零或仅初始化标记时都无需删除。
+    check(*delete, "--dry-run", success=False)
+    empty_package = True
+    assert json.loads(check(*delete, "--dry-run", stdout=True))["confirmation"] is None
+    check(*confirm)
+    assert not writes
+    empty_package = False
+    env["GITHUB_ACTIONS"] = "true"
+    check("init")
+    del env["GITHUB_ACTIONS"]
+    assert list(tags) == [marker] and list(blobs.values()) == [b"{}"]
+    writes.clear()
+    assert json.loads(check(*delete, "--dry-run", stdout=True))["confirmation"] is None
+    check(*confirm)
+    assert not writes and list(tags) == [marker]
+    if package_only:
+        server.shutdown()
+        print("缓存包私有性、删包预览与原名重建检查通过。")
+        sys.exit(0)
+    # 旧捕获与回收的夹具单独创建旧索引，不让正式初始化命令替测试建立旧数据。
+    def seed_index():
+        subprocess.run([codec, "seed"], env=env, check=True, timeout=40)
+        writes.clear()
+
+    seed_index()
+    check("gc", "--retention-days", "3")
     assert not writes
     subprocess.run(["node", Path(__file__).with_name("test-retention.mjs")], env=env, check=True, timeout=240)
     assert not manifests
@@ -251,13 +360,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         assert "nixcache init" in check(*rejected, success=False)
         assert not writes and "cache-index" not in tags
         check("init")
+        seed_index()
         baseline = tags["cache-index"]
         writes.clear()
         visibility = "public"
         check(*rejected, success=False)
         visibility = "private"
         check(*rejected, "--probe", outputs["dev"], success=False)
-        # 即使允许公开包，缺失已提交账本也应在上传用户内容前失败。
+        # 即使关闭可选的只读检查，缺失已提交账本也应在上传用户内容前失败。
         env["NIXCACHE_REQUIRE_PRIVATE"] = "false"
         assert "nixcache-upload-ledger" not in tags
         ledger = json.loads(manifests[baseline])["layers"][1]["digest"]
@@ -462,9 +572,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         assert set(receipt["capture"]["runtime"]) == {dep, targets["working"]["output"]}
         assert receipt["outcomes"][dep_hash]["kind"] == "reused"
     writes.clear()
-    check(*delete, "--dry-run")
+    preview = json.loads(check(*delete, "--dry-run", stdout=True))
     assert "cache-index" in tags and not writes
-    check(*delete, "--confirm")
+    check(*delete, "--confirm", preview["confirmation"])
     assert not manifests and not tags
     server.shutdown()
     print("首次发布校验、跨平台共享输出和整包删除预览均通过。")

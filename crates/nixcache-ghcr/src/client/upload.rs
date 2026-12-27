@@ -29,7 +29,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
                 "Best-effort upload session abort returned unexpected status {}",
                 status
             ),
-            Err(error) => warn!("Best-effort upload session abort failed: {error}"),
+            Err(_) => warn!("无法中止上传会话"),
         }
     }
 
@@ -68,7 +68,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
                 put_status,
                 StatusCode::CREATED | StatusCode::ACCEPTED | StatusCode::OK
             ) {
-                info!("Successfully uploaded blob via two-step PUT: {}", digest);
+                info!("已上传内容");
                 Ok(())
             } else {
                 Err(OciError::BlobUploadFailed(put_status))
@@ -93,7 +93,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         bytes: Bytes,
     ) -> Result<ContentDigest, OciError> {
         if self.head(digest.as_str()).await? {
-            info!("Blob {} already exists, skipping upload.", digest);
+            info!("内容已存在，跳过上传");
         } else {
             self.execute_two_step_put(&digest, bytes).await?;
         }

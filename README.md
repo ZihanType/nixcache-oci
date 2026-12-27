@@ -30,7 +30,7 @@ and nixcache capture --build-json build.json --signing-key-file /path/to/cache.s
 and nixcache promote --receipt receipt.json
 ```
 
-工具自动追加 `/nix-cache`。所有平台读写同一个包 `ghcr.io/owner/repo/nix-cache`。新缓存先执行一次 `nixcache init`。初始化需要写包权限，无需安装 Nix 或提供签名密钥。重复执行只校验已有索引和账本。使用公开包时去掉私有包要求，签名校验仍然生效。
+工具自动追加 `/nix-cache`。所有平台读写同一个包 `ghcr.io/owner/repo/nix-cache`。新缓存先执行一次 `nixcache init`。初始化需要写包权限，无需安装 Nix 或提供签名密钥。首次只写固定空标记，重复执行只校验。确认包为 Private 且 GHCR 拒绝匿名拉取后才允许上传私有内容。
 
 只有缓存存储格式改变时，才按[操作手册](docs/operations.md#从旧版切换)清空旧包、原名重建。整包删除需要单独预览和确认，`init` 不会清空已有缓存。
 
@@ -43,7 +43,7 @@ and nixcache promote --receipt receipt.json
 | Action | 职责 |
 | --- | --- |
 | [install](actions/install/action.yml) | 按发行清单校验并复用 `nixcache`，缺失或不匹配时下载 |
-| [init](actions/init/action.yml) | 在独立工作流中为新缓存建立空索引和账本 |
+| [init](actions/init/action.yml) | 在独立工作流中建立空标记，核对包的私有性及匿名拉取权限 |
 | [proxy](actions/proxy/action.yml) | 启动或停止 Runner 上的回环代理 |
 | [capture](actions/capture/action.yml) | 捕获构建结果或已有路径，上传并保存加密回执 |
 | [promote](actions/promote/action.yml) | 校验所有回执，在同一清单提交全局索引和账本 |
@@ -78,5 +78,13 @@ bash test/test-e2e.sh
 ```
 
 Loom 并发测试使用项目专用的 `nixcache_loom`，避免影响 Tokio 的网络模块。代理递归查询和端到端测试需要真实的 Nix。端到端测试用 Node.js 和仅连接回环地址的测试工具模拟 GHCR 与 Packages API，生成临时密钥，覆盖多平台发布、共享归档、续期、回收、签名下载和整包删除。无需 Docker。生产工具拒绝测试端口。
+
+单独核对缓存包初始化、匿名拉取和原名重建无需 Nix。以下命令只操作回环模拟包。
+
+```fish
+cargo build --locked -p nixcache --features test-ghcr
+and set target (cargo metadata --no-deps --format-version=1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+and python3 test/cache-e2e.py "$target/debug/nixcache" --package-only
+```
 
 术语见 [GLOSSARY.md](GLOSSARY.md)。[全局索引](docs/adr/0011-publish-one-cache-across-platforms.md)和[捕获构建结果](docs/adr/0012-capture-explicit-build-results.md)记录了数据格式和入口的取舍。性能测量和预热实验见[v6 重构与验收](docs/refactoring.md)。
