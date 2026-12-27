@@ -1,7 +1,7 @@
 // 每次 HTTP 尝试只归入发起时的一个阶段，重放也算成本。原始资源键只在私有日志去重。
 import { readFileSync } from 'node:fs';
 
-const valid = n => Number.isSafeInteger(n) && n >= 0;
+export const valid = n => Number.isSafeInteger(n) && n >= 0;
 export const duration = (a,b) => valid(a) && valid(b) && a <= b ? b-a : null;
 export const ms = n => valid(n) ? n+' ms' : '未知';
 const number = n => valid(n) ? String(n) : '未知';

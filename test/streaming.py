@@ -295,7 +295,8 @@ def check_order(binary, env, check, registry_reads):
                 actual = subprocess.check_output(command,env=env,text=True)
                 end = now()
                 report.write_text(actual)
-                (run/"reuse-evidence.json").write_text(json.dumps(dict(before=before,copies={},startedAtMs=start,finishedAtMs=end,status=0)))
+                # 公共工作流仅提供 Nix 事件。工具 Action 使用本次代理会话的构建前基线。
+                (run/"reuse-evidence.json").write_text(json.dumps(dict(copies={},startedAtMs=start,finishedAtMs=end,status=0)))
                 check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt)
                 data = json.loads(receipt.read_text())
                 assert len(data["capture"]["runtime"]) == 25

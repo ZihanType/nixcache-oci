@@ -2,12 +2,10 @@ import { appendFileSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { optional, operations, remoteRows, ms } from '../report/performance.mjs';
+import { duration as elapsed, optional, operations, remoteRows, ms, valid } from '../report/performance.mjs';
 import { formatSize } from '../report/format.mjs';
 
 const hash = path => path.split('/').at(-1).slice(0,32);
-const valid = n => Number.isSafeInteger(n) && n >= 0;
-const elapsed = (a,b) => valid(a) && valid(b) && b >= a ? b-a : null;
 
 // 上传按 HTTP 客户端消费正文的时间计量，跨越边界的请求仅计入窗口内的分块。
 function transfer(events,start,end) {
@@ -42,7 +40,10 @@ function transfer(events,start,end) {
 export function sample(raw, baseline, evidence, {uploads,records=[],closedAtMs,dir,session}={}) {
   const {capture, outcomes, system, origin} = JSON.parse(raw);
   const runtime = new Set(capture.runtime);
-  const before = new Set(evidence?.before);
+  // 有代理会话时只认该会话在构建前记录的基线。公共工作流只提供复制事件与计时。
+  const preparation = session ? optional(join(session,'preparation.json')) : null;
+  const initial = session ? preparation?.before : evidence?.before;
+  const before = Array.isArray(initial) ? new Set(initial) : null;
   const copies = evidence?.copies ?? {};
   const observed = new Map(records.filter(r=>r.built !== false).map(r=>[r.path,r.observedAtMs]));
   const {startedAtMs:start,finishedAtMs:end} = evidence ?? {};
@@ -68,7 +69,7 @@ export function sample(raw, baseline, evidence, {uploads,records=[],closedAtMs,d
     }
     let source = 'unknown';
     if (role === 'probe') source = 'probe';
-    else if (!Array.isArray(evidence?.before)) source = 'missing';
+    else if (!before) source = 'missing';
     else if (before.has(item.path)) source = 'local';
     else if (observed.has(item.path)) source = 'built';
     else if (copies[item.path] === 'proxy' && served && verified) {
@@ -84,16 +85,15 @@ export function sample(raw, baseline, evidence, {uploads,records=[],closedAtMs,d
   });
   const result = {system,paths,timing,receipt:'sha256:' + createHash('sha256').update(raw).digest('hex')};
   if (dir && capture.attempt) {
-    result.performance = performanceReport(paths,capture,outcomes,evidence,{dir,session,uploads,closedAtMs});
+    result.performance = performanceReport(paths,capture,outcomes,evidence,{dir,session,preparation,uploads,closedAtMs});
   }
   return result;
 }
 
 // 路径指标沿用回执的去重集合，排除探针。不同证据维度允许重叠。
-function performanceReport(paths, capture, outcomes, evidence, {dir,session,uploads,closedAtMs}) {
+function performanceReport(paths, capture, outcomes, evidence, {dir,session,preparation,uploads,closedAtMs}) {
   const registration = optional(join(dir,'registration.json'));
   const proxy = optional(join(dir,'proxy-timing.json'));
-  const preparation = optional(join(session,'preparation.json'));
   const drain = optional(join(session,'drained.json'));
   const reconciliation = optional(join(session,'reconciliation.json'));
   const items = paths.filter(p=>p.role!=='probe');
