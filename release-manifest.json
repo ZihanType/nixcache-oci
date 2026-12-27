@@ -1,22 +1,22 @@
 {
-  "version": "12f5ba9fe349febf1b0290a920c65182dd89892b",
-  "release": "13.0.2",
+  "version": "e79b6d138a1a8e10e1dc36e83910f9330fa9c66e",
+  "release": "13.0.3",
   "worker": {
-    "url": "https://github.com/ZihanType/nixcache-oci/releases/download/bin-12f5ba9fe349febf1b0290a920c65182dd89892b/nixcache-worker.json",
-    "hash": "sha256-VifE5PA7wy/AIkQOxxTXMzHV856ccTDahvrs42xEA6M="
+    "url": "https://github.com/ZihanType/nixcache-oci/releases/download/bin-e79b6d138a1a8e10e1dc36e83910f9330fa9c66e/nixcache-worker.json",
+    "hash": "sha256-x8nPqoiYCIqIR3LB3YqU/qInd21AlMEEX04DHOuaKz8="
   },
   "nixcache": {
     "x86_64-linux": {
-      "url": "https://github.com/ZihanType/nixcache-oci/releases/download/bin-12f5ba9fe349febf1b0290a920c65182dd89892b/nixcache-x86_64-linux",
-      "hash": "sha256-mypk/eQ02weSYUF6mznNVwsuJEFVyc3PG52QCwlGWYM="
+      "url": "https://github.com/ZihanType/nixcache-oci/releases/download/bin-e79b6d138a1a8e10e1dc36e83910f9330fa9c66e/nixcache-x86_64-linux",
+      "hash": "sha256-4YBv87m2ySbC4ommZaKW4baZagouybLyJ4Pj/tl7pIQ="
     },
     "aarch64-linux": {
-      "url": "https://github.com/ZihanType/nixcache-oci/releases/download/bin-12f5ba9fe349febf1b0290a920c65182dd89892b/nixcache-aarch64-linux",
-      "hash": "sha256-aeBRCg99fo1HUHwDyPXu0pH7bVEmJtzannbRVoz2i1k="
+      "url": "https://github.com/ZihanType/nixcache-oci/releases/download/bin-e79b6d138a1a8e10e1dc36e83910f9330fa9c66e/nixcache-aarch64-linux",
+      "hash": "sha256-XkbUwlDepTUKudEVCvW+1ubNlBDGXeeOMP2g8pfrUI8="
     },
     "aarch64-darwin": {
-      "url": "https://github.com/ZihanType/nixcache-oci/releases/download/bin-12f5ba9fe349febf1b0290a920c65182dd89892b/nixcache-aarch64-darwin",
-      "hash": "sha256-Xis7lPY5gRgnY+oofEqiwYVJ/BYgIyZQmQGrIzaZ44k="
+      "url": "https://github.com/ZihanType/nixcache-oci/releases/download/bin-e79b6d138a1a8e10e1dc36e83910f9330fa9c66e/nixcache-aarch64-darwin",
+      "hash": "sha256-pu8Jkrt660QJYlfEncWHxD/d0p9v4nJ1bXP7yDSvhRc="
     }
   }
 }
