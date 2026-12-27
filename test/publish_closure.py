@@ -1,42 +1,14 @@
 """用真实临时产物、独立作业进程和空 Store 验证可读边界。"""
 import base64
-from contextlib import contextmanager
-from http.client import HTTPConnection
 import json
 from pathlib import Path
-import socket
 import subprocess
 from tempfile import TemporaryDirectory
 import time
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
-
-@contextmanager
-def reader_proxy(binary, env):
-    with socket.socket() as vacant:
-        vacant.bind(("127.0.0.1", 0))
-        port = vacant.getsockname()[1]
-    with subprocess.Popen([binary, "proxy", "--port", str(port), "--upstream", ""],
-                          env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proxy:
-        try:
-            deadline = time.monotonic() + 20
-            while True:
-                if proxy.poll() is not None:
-                    raise AssertionError(proxy.stdout.read())
-                assert time.monotonic() < deadline, "只读代理未就绪"
-                try:
-                    client = HTTPConnection("127.0.0.1", port, timeout=3)
-                    client.request("GET", "/private/nix-cache-info")
-                    assert client.getresponse().status == 200
-                    client.close()
-                    break
-                except ConnectionRefusedError:
-                    time.sleep(0.05)
-            yield f"http://127.0.0.1:{port}/private"
-        finally:
-            proxy.terminate()
-            proxy.wait(timeout=10)
+from publication_tools import publication_tools, reader_proxy
 
 
 def check_publish_closure(binary, env, check, packages, writes):
@@ -49,18 +21,13 @@ def check_publish_closure(binary, env, check, packages, writes):
         env.update(GITHUB_ACTIONS="true", NIXCACHE_METADATA_URL=env.pop("TEST_METADATA"),
                    NIXCACHE_INPUT_ID_FILE=str(identity), NIXCACHE_PUBLIC_KEY=key)
 
-        def nix(*args):
-            return subprocess.check_output(["nix", *args, "--option", "trusted-public-keys", key],
-                                           env=env, text=True, timeout=40).strip()
+        nix, publish = publication_tools(env, key, check, secret)
 
         def pair(name):
             expr = ('let b = builtins.toFile "leaf" "' + root.name + name + '"; '
                     'in builtins.toFile "parent" "${b}"')
             path = nix("eval", "--impure", "--raw", "--expr", expr)
             return path, Path(path).read_text()
-
-        def publish(path):
-            return json.loads(check("publish", "--path", path, "--signing-key-file", secret, stdout=True))
 
         def entries():
             return json.loads(check("metadata", stdout=True))["entries"]
@@ -108,12 +75,15 @@ def check_publish_closure(binary, env, check, packages, writes):
         cycle_store = f"local?root={root}/cycle"
         nix("copy", "--to", cycle_store, x, y, gate)
         env["NIX_REMOTE"] = cycle_store
-        for path, refs in [(x, [y]), (y, [x, gate])]:
+        def references(path, *refs):
             record = subprocess.check_output(["nix-store", "--dump-db", path], env=env, text=True)
             prefix, empty = record.rstrip("\n").rsplit("\n", 1)
             assert empty == "0"
             updated = "\n".join([prefix, str(len(refs)), *refs, ""])
             subprocess.run(["nix-store", "--load-db"], input=updated, text=True, env=env, check=True)
+
+        for path, refs in [(x, [y]), (y, [x, gate])]:
+            references(path, *refs)
             assert publish(path) == {"pending": True}
             assert entries() == 2
         publish(gate)
@@ -234,11 +204,7 @@ def check_publish_closure(binary, env, check, packages, writes):
         official_store = env.pop("NIX_REMOTE")
         nix("copy", "--to", official_store, dependent)
         env["NIX_REMOTE"] = official_store
-        record = subprocess.check_output(["nix-store", "--dump-db", dependent], env=env, text=True)
-        prefix, empty = record.rstrip("\n").rsplit("\n", 1)
-        assert empty == "0"
-        subprocess.run(["nix-store", "--load-db"], input=prefix + f"\n1\n{official}\n",
-                       check=True, text=True, env=env)
+        references(dependent, official)
         assert publish(dependent) == {"pending": True}
         assert entries() == 10
         writes.clear()
@@ -258,3 +224,27 @@ def check_publish_closure(binary, env, check, packages, writes):
         error = check("publish", "--path", official, "--signing-key-file", secret, success=False)
         assert "冲突" in error and not writes
         check("publish-status", success=False)
+
+        # 自引用无外部依赖，可直接发布。同哈希异名的引用始终缺失，
+        # 即使随后有一个匹配依赖到达，唤醒待发布组时也不能误用异名项。
+        next_round(128, 1)
+        del env["NIX_REMOTE"]
+        self_ref, wrong, late, wake = [node(n) for n in ("self", "wrong", "late", "wake")]
+        isolated = f"local?root={root}/alias"
+        nix("copy", "--to", isolated, self_ref, wrong, late, wake)
+        original = subprocess.check_output(["nix-store", "--dump-db", gate], env=env, text=True)
+        env["NIX_REMOTE"] = isolated
+        references(self_ref, self_ref)
+        assert publish(self_ref)["retain_until"] > 0
+        alias = gate + "-alias"
+        subprocess.run(["nix-store", "--load-db"], input=original.replace(gate, alias),
+                       env=env, check=True, text=True)
+        references(wrong, alias)
+        references(late, alias, wake)
+        for path in (wrong, late):
+            assert publish(path) == {"pending": True}
+        assert entries() == 12
+        publish(wake)
+        assert entries() == 13
+        for path in (wrong, late):
+            assert publish(path) == {"pending": True}

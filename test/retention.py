@@ -10,7 +10,7 @@ import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from publish_closure import reader_proxy
+from publication_tools import publication_tools, reader_proxy
 
 
 def check_retention(binary, env, check, packages, writes, tags, manifests, created):
@@ -45,12 +45,7 @@ def check_retention(binary, env, check, packages, writes, tags, manifests, creat
         role("build")
         assert json.loads(check("metadata", stdout=True)) == {"entries": 0}
 
-        def nix(*args):
-            return subprocess.check_output(["nix", *args, "--option", "trusted-public-keys", key],
-                                           env=env, text=True, timeout=40).strip()
-
-        def publish(path):
-            return json.loads(check("publish", "--path", path, "--signing-key-file", secret, stdout=True))
+        nix, publish = publication_tools(env, key, check, secret)
 
         def gc(at, *args, failure=None):
             role(f"{failure or 'gc'}/{at}")

@@ -1,11 +1,10 @@
 """独立的读取方只持有 Actions 短期读取身份与 GHCR 作业凭据。"""
-from http.client import HTTPConnection
 import json
 from pathlib import Path
-import socket
 import subprocess
 from tempfile import TemporaryDirectory
-import time
+
+from publication_tools import reader_proxy
 
 
 def check_publish_one(binary, env, check, tags, manifests, downloads, packages, writes):
@@ -60,34 +59,13 @@ def check_publish_one(binary, env, check, tags, manifests, downloads, packages, 
         archive, = [tag for tag in tags if tag != "nixcache-initialized"]
         descriptor, = json.loads(manifests[tags[archive]])["layers"]
         downloads.clear()
-        with socket.socket() as vacant:
-            vacant.bind(("127.0.0.1", 0))
-            port = vacant.getsockname()[1]
-        with subprocess.Popen([binary, "proxy", "--port", str(port), "--upstream", ""],
-                              env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proxy:
-            try:
-                deadline = time.monotonic() + 20
-                while True:
-                    if proxy.poll() is not None:
-                        raise AssertionError(proxy.stdout.read())
-                    assert time.monotonic() < deadline, "只读代理未就绪"
-                    try:
-                        client = HTTPConnection("127.0.0.1", port, timeout=3)
-                        client.request("GET", "/private/nix-cache-info")
-                        assert client.getresponse().status == 200
-                        client.close()
-                        break
-                    except ConnectionRefusedError:
-                        time.sleep(0.05)
-                store = f"local?root={root}/reader"
-                reader = dict(env, HOME=str(root), XDG_CACHE_HOME=str(root / "cache"))
-                def nix(*args):
-                    return subprocess.check_output(["nix", *args, "--option", "trusted-public-keys", key],
-                                                   env=reader, text=True, timeout=40)
-                nix("copy", "--from", f"http://127.0.0.1:{port}/private", "--to", store, path)
-                nix("store", "verify", "--store", store, "--sigs-needed", "1", path)
-                assert (root / "reader" / path.lstrip("/")).read_text() == source.read_text()
-                assert descriptor["digest"] in downloads
-            finally:
-                proxy.terminate()
-                proxy.wait(timeout=10)
+        with reader_proxy(binary, env) as url:
+            store = f"local?root={root}/reader"
+            reader = dict(env, HOME=str(root), XDG_CACHE_HOME=str(root / "cache"))
+            def nix(*args):
+                return subprocess.check_output(["nix", *args, "--option", "trusted-public-keys", key],
+                                               env=reader, text=True, timeout=40)
+            nix("copy", "--from", url, "--to", store, path)
+            nix("store", "verify", "--store", store, "--sigs-needed", "1", path)
+            assert (root / "reader" / path.lstrip("/")).read_text() == source.read_text()
+            assert descriptor["digest"] in downloads

@@ -12,6 +12,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from finish_round import official_fixture
+from publication_tools import publication_tools
 
 
 def check_recovery(binary, env, check, packages, writes, tags, blobs, downloads, created):
@@ -62,12 +63,7 @@ def check_recovery(binary, env, check, packages, writes, tags, blobs, downloads,
         env.update(GITHUB_ACTIONS="true", GITHUB_JOB="linux")
         control("build")
 
-        def nix(*args):
-            return subprocess.check_output(["nix", *args, "--option", "trusted-public-keys", key],
-                                           env=env, text=True, timeout=40).strip()
-
-        def publish(path):
-            return json.loads(check("publish", "--path", path, "--signing-key-file", secret, stdout=True))
+        nix, publish = publication_tools(env, key, check, secret)
 
         def pair(name):
             return nix("eval", "--raw", "--expr", f'let a = builtins.toFile "{name}-leaf" "{root.name}-{name}"; '
