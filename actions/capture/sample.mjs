@@ -55,10 +55,12 @@ export function sample(raw, baseline, evidence, {uploads,records=[],closedAtMs}=
     const entry = capture.private?.[id]?.entry;
     const publisher = entry?.origin;
     if (kind !== 'official' && (!archive || !(stored>0))) throw new Error('归档计量缺失');
-    if (role !== 'probe' && kind === 'uploaded') {
-      // 等待依赖的产物以生产索引生效为准。独立构建、时钟倒退或漏通知均无可归因的延迟。
-      const mine = publisher?.runner_id && publisher.runner_id === origin?.runner_id &&
-        publisher.run_id === origin.run_id && publisher.run_attempt === origin.run_attempt;
+    const mine = publisher?.runner_id && publisher.runner_id === origin?.runner_id &&
+      publisher.run_id === origin.run_id && publisher.run_attempt === origin.run_attempt;
+    // 同一归档可对应多个新路径。仅复用正文时也按本机新路径的索引生效时间计量，
+    // 不增加上传字节。构建前已有的路径与其他机器先发布的路径没有本机发布延迟。
+    const reusedBody = kind === 'reused' && !covered && mine && observed.has(item.path);
+    if (role !== 'probe' && (kind === 'uploaded' || reusedBody)) {
       const delay = mine ? elapsed(observed.get(item.path),Date.parse(entry.added)) : null;
       if (delay === null) timing.unknown++;
       else timing.latencyMs.push(delay);
