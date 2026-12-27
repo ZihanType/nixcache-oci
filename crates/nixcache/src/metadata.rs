@@ -355,6 +355,7 @@ impl MetadataClient {
                     Route::Publish
                         | Route::Batch
                         | Route::Reuse
+                        | Route::Prepare
                         | Route::Close
                         | Route::Cancel
                         | Route::Renew

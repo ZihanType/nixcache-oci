@@ -246,8 +246,11 @@ def check_order(binary, env, check, registry_reads):
         def now():
             return time.time_ns() // 1_000_000
 
-        for attempt, label, changed in [("1","cold",25), ("2","hit",0), ("3","incremental",1)]:
-            run = root / label
+        # 三次完全命中使用同一输入。回环管理端在两次构建之间切换登记模式。
+        warm = None
+        for attempt, label, changed in [("1","cold",25), ("2","hit",0), ("3","hit",0),
+                                        ("4","hit",0), ("5","incremental",1)]:
+            run = root / attempt
             run.mkdir()
             if label == "incremental":
                 # 仅改变一个根，确保其余根和共享依赖仍是同一份输入。
@@ -255,10 +258,11 @@ def check_order(binary, env, check, registry_reads):
                 identity.write_text("private-one-change")
                 env["NIXCACHE_INPUT_ID"] = identity.read_text()
             command = ["nix","build","--json","--offline","--no-link","--expr",expr]
+            # 管理员操作发生在构建之间，不计入本轮的目标登记时间。
+            with urlopen(f"{env['TEST_ROUNDS']}/{attempt}", timeout=30) as response:
+                assert response.status == 200
             registered = now()
             plan = json.loads(subprocess.check_output(command + ["--dry-run"], env=env, text=True))
-            with urlopen(f"{env['TEST_ROUNDS']}/{attempt}", timeout=5) as response:
-                assert response.status == 200
             env["GITHUB_RUN_ATTEMPT"] = attempt
             manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
                 runAttempt=attempt, inputId=identity.read_text(), targets=plan)))
@@ -269,7 +273,7 @@ def check_order(binary, env, check, registry_reads):
             uploads.mkdir()
             env.update(NIXCACHE_BUILD_SESSION=str(session),RUNNER_TEMP=str(run),
                        NIXCACHE_UPLOAD_JOURNAL=str(uploads/"stream.jsonl"),GITHUB_STEP_SUMMARY=str(run/"summary"))
-            operations = root / f"{label}.private"
+            operations = run / "operations.private"
             env["NIXCACHE_OPERATIONS"] = str(operations)
             registry_reads.clear()
             starting = now()
@@ -300,6 +304,11 @@ def check_order(binary, env, check, registry_reads):
                 assert set(reconciled["fallback"]) == {key for key,item in data["outcomes"].items() if item["kind"]=="uploaded"}
                 assert data["outcomes"].pop(probe)["kind"] == "uploaded"
                 assert sum(row["kind"] == "uploaded" for row in data["outcomes"].values()) == changed
+                if label == "hit":
+                    current = (data["outcomes"], {k:v for k,v in data["capture"]["private"].items() if k != probe})
+                    if warm is None:
+                        warm = current
+                    assert current == warm, "切换模式不能改变复用回执、原归档身份或保留时间"
                 # 已核实复用的正文和清单统一留给按快照验收。新上传与探针仍立即核对。
                 for key, outcome in data["outcomes"].items():
                     if outcome["kind"] == "reused":
@@ -324,7 +333,8 @@ def check_order(binary, env, check, registry_reads):
             assert metrics["startupMs"] == start-registered
             assert 0 <= metrics["indexMs"] <= metrics["proxyMs"]
             assert 0 <= metrics["traversalMs"] <= metrics["proxyMs"]
-            assert metrics["indexEntries"] == (0 if label == "cold" else 26 if label == "hit" else 27)
+            # 冷轮已发布 25 条私有路径，每次尝试还会发布一个独立探针。
+            assert metrics["indexEntries"] == (0 if label == "cold" else 25 + int(attempt) - 1)
             assert metrics["sentBytes"] >= sample["timing"]["uploadBytes"]
             assert sample["timing"]["finishMs"] == (session/"receipt.json").stat().st_mtime_ns // 1_000_000 - end
             assert all(token not in (run/"summary").read_text() for token in ["private-", "/nix/store/", "sha256:", env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]])
@@ -334,7 +344,7 @@ def check_order(binary, env, check, registry_reads):
                 assert total[category] == len(expected) and total[category+"Unique"] == len(set(expected)), category
             subprocess.run(["node", "actions/report/cost.mjs", "build"], env=env, check=True)
             rows = json.loads((run/"cost-build.json").read_text())["rows"]
-            # 把对外汇总交给回环网关，按三次真实尝试逐项比对，取值不依赖分批方案。
+            # 把对外汇总交给回环网关，按每次真实尝试逐项比对，取值不依赖分批方案。
             cost = {key:sum(row[field] for row in rows) for key,field in
                     [("worker","requests"), ("queries","queries"), ("read","rowsRead"), ("written","rowsWritten")]}
             assert all(n == total[key] for key,n in cost.items())

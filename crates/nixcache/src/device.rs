@@ -57,7 +57,7 @@ pub(crate) fn query(
     {
         return Ok(query.results);
     }
-    Err("cf 未能确认操作，请核对 D1、管理员权限和设备名".into())
+    Err("cf 未能确认操作，请核对 D1、管理员权限和操作参数".into())
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {

@@ -15,7 +15,7 @@ use nixcache::{
     publish::check_round,
     recovery, report,
     retention::run_retained_gc,
-    round, server, snapshot,
+    reuse_mode, round, server, snapshot,
     summary::write_package_deletion_summary,
     usage,
 };
@@ -71,6 +71,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             | Commands::Proxy(_)
             | Commands::Auth(_)
             | Commands::Device(_)
+            | Commands::ReuseMode(_)
     );
     #[cfg(feature = "test-ghcr")]
     let metadata = metadata || matches!(cli.command, Commands::Publish { .. });
@@ -105,6 +106,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         } => backup::run(&output, expect_empty).await?,
         Commands::Recover(args) => recovery::run(args).await?,
         Commands::Device(args) => device::run(args)?,
+        Commands::ReuseMode(args) => reuse_mode::run(args)?,
         Commands::Auth(args) => server::authenticate(args).await?,
         Commands::Cache(args) => server::clean(args)?,
         Commands::Artifact(command) => artifact::run(command)?,

@@ -9,6 +9,7 @@ use crate::{
     options::{AuthTokenArgs, ListArgs, OciTargetArgs, tool_version},
     recovery::Recover,
     report::ReportArgs,
+    reuse_mode::ReuseMode,
     server,
     snapshot::Operation,
     usage::UsageArgs,
@@ -42,6 +43,8 @@ pub enum Commands {
     Recover(Recover),
     /// 管理员通过本机 cf 登记、列出或撤销设备
     Device(Device),
+    /// 管理员通过本机 cf 查询或切换复用登记模式
+    ReuseMode(ReuseMode),
     /// 管理个人机器的两项只读凭据
     Auth(server::AuthArgs),
     /// 清理本机下载残片

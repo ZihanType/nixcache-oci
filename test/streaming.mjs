@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
+import { administrator } from './administrator.mjs';
 import { endpoint, localMetadata } from './metadata-fixture.mjs';
 import { checkIsolated, checkRegistration, emptyCost, measure } from './reuse-checks.mjs';
 
@@ -20,9 +21,9 @@ async function fixture(t) {
   await execute('nix-store', ['--generate-binary-cache-key', 'stream-1', secret, pub]);
   const trustedKey = (await readFile(pub, 'utf8')).trim();
   const repo = 'fixture/local-cache';
-  const { issuer, url, claims, requestToken } = await localMetadata(t, { repo, trustedKey });
-  claims.run_id = '123';
-  return { secret, trustedKey, issuer, url, requestToken, claims };
+  const service = await localMetadata(t, { repo, trustedKey });
+  service.claims.run_id = '123';
+  return { secret, trustedKey, ...service };
 }
 
 test('甲在 B 构建期间发布 A，乙先未命中再实际复制并验签，B 失败后仍可复用', async t => {
@@ -79,14 +80,20 @@ test('甲在 B 构建期间发布 A，乙先未命中再实际复制并验签，
 });
 
 test('收尾补齐已知共享依赖，非环产物首次提交即可读，暖轮沿用原归档', async t => {
-  const { secret, trustedKey, issuer, url, requestToken, claims } = await fixture(t);
-  const rounds = await endpoint(t, (req, res) => {
+  const service = await fixture(t);
+  const { secret, trustedKey, issuer, url, requestToken, claims } = service;
+  const { mode } = await administrator(t, service);
+  const rounds = await endpoint(t, async (req, res) => {
     claims.run_attempt = req.url.slice(1);
+    if (claims.run_attempt === '3') await mode('single');
+    if (claims.run_attempt === '4') await mode('batch');
     res.end();
   });
   let batches = 0, pending = 0, held, advanced = false;
-  const usage = Object.fromEntries([1,2,3].map(n=>[n,emptyCost()]));
-  const warm = [], registration = emptyCost(), warmRequests = emptyCost();
+  const usage = Object.fromEntries([1,2,3,4,5].map(n=>[n,emptyCost()]));
+  const singles = new Set(), redirects = emptyCost();
+  const costs = {2:emptyCost(),3:emptyCost(),4:emptyCost()};
+  const warm = [], registration = emptyCost();
   let warmIdentity;
   const gateway = await endpoint(t, async (req, res) => {
     let text = '';
@@ -99,7 +106,13 @@ test('收尾补齐已知共享依赖，非环产物首次提交即可读，暖�
       const total = usage[claims.run_attempt];
       const cost = JSON.parse(response.headers['x-test-usage']);
       measure(total, cost);
-      if (claims.run_attempt === '2' && ['/v1/reuse','/v1/prepare'].includes(req.url)) measure(warmRequests, cost);
+      if (costs[claims.run_attempt] && ['/v1/reuse','/v1/prepare'].includes(req.url)) {
+        measure(costs[claims.run_attempt], cost);
+        if (claims.run_attempt === '3') {
+          if (req.url === '/v1/reuse') measure(redirects, cost);
+          else if (JSON.parse(body).published) singles.add(JSON.parse(text).store_hash);
+        }
+      }
       res.setHeader('x-nixcache-d1',response.headers['x-nixcache-d1']);
       if (['/v1/batch', '/v1/reuse'].includes(req.url) && response.statusCode === 200) {
         batches++;
@@ -136,16 +149,23 @@ test('收尾补齐已知共享依赖，非环产物首次提交即可读，暖�
       TEST_SIGNING_KEY: secret, TEST_PUBLIC_KEY: trustedKey,
     },
   });
-  t.diagnostic(`三次收尾共 ${batches} 批，待发布 ${pending} 项。${stdout.trim()}`);
+  t.diagnostic(`五次收尾共 ${batches} 批，待发布 ${pending} 项。${stdout.trim()}`);
   const samples = stdout.trim().split('\n');
-  assert.equal(samples.length,3);
+  assert.equal(samples.length,5);
   for (const line of samples) {
     const {attempt,cost,registrationCost} = JSON.parse(line);
-    if (attempt === '2') assert.deepEqual(registrationCost,warmRequests);
+    if (costs[attempt]) assert.deepEqual(registrationCost,costs[attempt]);
     assert.deepEqual(cost, usage[attempt], '正式汇总与回环网关及 D1 的读写计量不符');
   }
   assert.equal(warm.length, 25);
-  await checkRegistration(t, {issuer, requestToken, url, claims}, warmIdentity, warm, registration);
+  t.diagnostic('批量、逐项、恢复批量的登记与探针预检成本 ' + JSON.stringify(costs));
+  t.diagnostic('逐项模式额外分流成本（已计入逐项总量）' + JSON.stringify(redirects));
+  assert.deepEqual(singles, new Set(warm.map(item => item.store_hash)), '关闭批量后每条暖路径应实际逐项复核');
+  for (const n of [2,4]) {
+    assert.ok(costs[n].worker < costs[3].worker);
+    assert.ok(costs[n].written < costs[3].written);
+  }
+  await checkRegistration(t, {...service, mode}, warmIdentity, warm, registration);
   assert.equal(pending, 0);
   assert.ok(advanced, '一批预检受阻时，独立的基础依赖仍应推进');
 });
@@ -199,12 +219,14 @@ test('构建会话只签名已核准的选定输出，Action 交付钩子并在�
 });
 
 test('平台收尾签发加密回执，整轮统一续期，失败重跑只沿用原输入及来源尝试的有效回执', async t => {
-  const { secret, trustedKey, issuer, url, requestToken, claims } = await fixture(t);
+  const service = await fixture(t);
+  const { secret, trustedKey, issuer, url, requestToken, claims } = service;
+  const { mode } = await administrator(t, service);
   const reads = [];
   let isolated;
   let confirmed = [];
   const repeated = new Set();
-  let time, lost = false, dropped, recovered = false;
+  let time, lost = false, switched = false, rechecked = false;
   const interrupted = new Map();
   const gateway = await endpoint(t, async (req,res) => {
     let body = '';
@@ -226,34 +248,37 @@ test('平台收尾签发加密回执，整轮统一续期，失败重跑只沿�
     }
     if (claims.device && req.url === '/v1/repair') headers.authorization = 'Bearer nco1_' + 'a'.repeat(43);
     const forward = request(url + req.url, {method:req.method,headers}, async response => {
-      // 先收到真实 D1 提交结果再中断。客户端必须使用原批次重试，且重试不能产生新写入。
-      if (req.url === '/v1/reuse' && claims.run_attempt === '2' && response.statusCode === 200) {
-        let result = '';
-        for await (const chunk of response) result += chunk;
-        if (!dropped && JSON.parse(result).some(item => item.Ok?.published)) {
-          dropped = {body, result};
-          return res.destroy();
+      // 甲发完正文，乙先发布。切到逐项后才让甲遇到正文响应丢失，回执仍须保留甲的上传。
+      if (claims.run_attempt === '13' && response.statusCode === 200) {
+        if (req.url === '/v1/publish' && JSON.parse(body).entry.name === 'competing') {
+          await mode('single');
+          switched = true;
         }
-        if (dropped?.body === body) {
-          assert.equal(result, dropped.result);
-          assert.equal(JSON.parse(response.headers['x-nixcache-d1']).written, 0);
-          recovered = true;
+        if (switched && req.url === '/v1/prepare' && JSON.parse(body).fingerprint.includes('-competing')) {
+          rechecked = true;
         }
-        return res.writeHead(200,{'x-nixcache-d1':response.headers['x-nixcache-d1']}).end(result);
       }
-      if (claims.run_attempt === '2' && ['/v1/publish-close','/v1/renew'].includes(req.url) &&
-          response.statusCode === 200) {
+      // 截断真实 D1 的成功响应。在丢弃批量和逐项回复前分别关闭和恢复批量。
+      const batch = claims.run_attempt === '2' && req.url === '/v1/reuse';
+      const single = claims.run_attempt === '7' && req.url === '/v1/prepare';
+      const close = claims.run_attempt === '2' && ['/v1/publish-close','/v1/renew'].includes(req.url);
+      if ((batch || single || close) && response.statusCode === 200) {
         let result = '';
         for await (const chunk of response) result += chunk;
         const previous = interrupted.get(req.url);
-        if (!previous) {
+        const committed = close || (batch ? JSON.parse(result).some(item => item.Ok?.published) : JSON.parse(result).published);
+        if (!previous && committed) {
           interrupted.set(req.url, {body,result});
+          if (batch) await mode('single');
+          if (single || req.url === '/v1/renew') await mode('batch');
           return res.destroy();
         }
-        assert.equal(previous.body,body);
-        if (req.url === '/v1/renew') assert.equal(previous.result,result);
-        assert.equal(JSON.parse(response.headers['x-nixcache-d1']).written,0);
-        previous.replayed = true;
+        if (previous && (close || previous.body === body)) {
+          assert.equal(previous.body, body);
+          if (req.url !== '/v1/publish-close') assert.equal(previous.result, result);
+          assert.equal(JSON.parse(response.headers['x-nixcache-d1']).written, 0);
+          previous.replayed = true;
+        }
         return res.writeHead(200,{'x-nixcache-d1':response.headers['x-nixcache-d1']}).end(result);
       }
       if (!lost && req.url === '/v1/freeze' && response.statusCode === 200) {
@@ -266,8 +291,10 @@ test('平台收尾签发加密回执，整轮统一续期，失败重跑只沿�
     });
     forward.end(body);
   });
-  const rounds = await endpoint(t, (req,res) => {
+  const rounds = await endpoint(t, async (req,res) => {
     const [, attempt, clock, , role] = req.url.split('/');
+    if (attempt === '7') await mode('single');
+    if (attempt === '14') await mode('batch');
     time = clock;
     claims.run_attempt = attempt;
     claims.run_id = role ? '456' : '123';
@@ -292,14 +319,17 @@ test('平台收尾签发加密回执，整轮统一续期，失败重跑只沿�
     },
   });
   assert.ok(lost, '回环网关应丢弃首次冻结的成功响应');
-  for (const path of ['/v1/publish-close','/v1/renew']) assert.ok(interrupted.get(path)?.replayed);
+  assert.ok(rechecked, '正文响应丢失后应在切换后的逐项模式核对另一方的发布');
+  for (const path of ['/v1/reuse','/v1/prepare','/v1/publish-close','/v1/renew']) {
+    assert.ok(interrupted.has(path), '未截断已提交的响应 ' + path);
+    assert.ok(interrupted.get(path).replayed, '切换后未重放 ' + path);
+  }
   assert.ok(isolated, '未收到已确认缺失的归档');
   const {entry} = isolated.archive;
   const {stdout} = await execute('nix', [
     '--extra-experimental-features', 'nix-command', 'hash', 'convert', '--to', 'nix32', entry.narinfo_meta.nar_hash,
   ]);
-  await checkIsolated({issuer, requestToken, url, claims}, isolated, trustedKey, stdout.trim());
-  assert.ok(recovered, '复用登记响应丢失时必须原样重放');
+  await checkIsolated({...service, mode}, isolated, trustedKey, stdout.trim());
   assert.equal(repeated.size, 0, '收尾重复登记了已取得有效裁定的路径');
   assert.deepEqual([...new Set(reads)], ['/v1/verify'], '验收重试只能查询首次冻结记录');
 });

@@ -14,7 +14,7 @@ use worker::{Response, wasm_bindgen::JsValue};
 
 use super::{
     Failure::{self, Denied, Service},
-    meter::RequestEnv as Env,
+    meter::{Database, RequestEnv as Env},
     publication::{OfficialEntry, isolation, operation},
 };
 
@@ -100,6 +100,50 @@ impl Candidate {
     }
 }
 
+// 只有首次分流需要保留请求摘要。原批次仍按已提交的身份复核，原逐项请求仍由逐项入口去重。
+async fn redirected(db: &Database, args: &[JsValue]) -> Result<bool, Failure> {
+    let mark = db
+        .prepare(
+            "INSERT INTO reuse_redirects (run_id, run_attempt, batch_id)
+         SELECT ?1, ?2, ?3 FROM reuse_policy CROSS JOIN ci_rounds
+         WHERE singleton = 1 AND mode = 'single'
+           AND run_id = ?1 AND run_attempt = ?2 AND closed_at IS NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM reuse_batches WHERE run_id = ?1 AND run_attempt = ?2 AND batch_id = ?3
+           )
+         ON CONFLICT DO NOTHING",
+        )
+        .bind(args)?;
+    let lookup = db
+        .prepare(
+            "SELECT closed_at, EXISTS (
+             SELECT 1 FROM reuse_redirects WHERE run_id = ?1 AND run_attempt = ?2 AND batch_id = ?3
+         ) AS redirected
+         FROM reuse_policy CROSS JOIN ci_rounds
+         WHERE singleton = 1 AND run_id = ?1 AND run_attempt = ?2",
+        )
+        .bind(args)?;
+    #[derive(Deserialize)]
+    struct Dispatch {
+        closed_at: Option<i64>,
+        redirected: u8,
+    }
+    let mut results = db.batch(vec![mark, lookup]).await?;
+    if results.iter().any(|result| !result.success()) {
+        return Err(Service);
+    }
+    let decision = results
+        .pop()
+        .ok_or(Service)?
+        .results::<Dispatch>()?
+        .pop()
+        .ok_or(Service)?;
+    if decision.closed_at.is_some() {
+        return Err(Denied);
+    }
+    Ok(decision.redirected != 0)
+}
+
 pub(super) async fn register(env: &Env, batch: ReuseBatch) -> Result<Response, Failure> {
     let ReuseBatch {
         identity,
@@ -116,15 +160,21 @@ pub(super) async fn register(env: &Env, batch: ReuseBatch) -> Result<Response, F
         return Err(Denied);
     }
     let db = env.d1("DB")?;
+    // 以本次登记在 D1 读到的模式为准。客户端沿用逐项复核协议，每个请求独立验权。
+    let mut args: Vec<JsValue> = vec![
+        identity.run_id.as_str().into(),
+        identity.run_attempt.as_str().into(),
+        batch_id.as_str().into(),
+    ];
+    if redirected(&db, &args).await? {
+        let results: Vec<BatchResult> = items.iter().map(|_| Err(BatchError::Recheck)).collect();
+        return Ok(Response::from_json(&results)?);
+    }
     let hashes = items
         .iter()
         .map(|item| &item.store_hash)
         .collect::<Vec<_>>();
-    let mut args: Vec<JsValue> = vec![
-        identity.run_id.as_str().into(),
-        identity.run_attempt.as_str().into(),
-        to_string(&hashes).map_err(|_| Service)?.into(),
-    ];
+    args[2] = to_string(&hashes).map_err(|_| Service)?.into();
     let result = db
         .prepare(include_str!("reuse.sql"))
         .bind(&args)?
@@ -165,6 +215,9 @@ pub(super) async fn register(env: &Env, batch: ReuseBatch) -> Result<Response, F
             "INSERT INTO reuse_batches (run_id, run_attempt, batch_id, entries)
              SELECT ?1, ?2, ?3, ?4 FROM ci_rounds
              WHERE run_id = ?1 AND run_attempt = ?2 AND closed_at IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM reuse_redirects WHERE run_id = ?1 AND run_attempt = ?2 AND batch_id = ?3
+               )
                AND NOT EXISTS (
                    SELECT 1 FROM json_each(?4) path
                    WHERE CASE path.type

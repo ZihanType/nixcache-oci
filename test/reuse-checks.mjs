@@ -70,10 +70,12 @@ export async function checkRegistration(t, service, identity, items, registratio
   assert.equal(renewed.value.retain_until - renewed.value.retained_at, 3 * 86400);
   await checkCancellation(service, {...identity, run_id:'126'}, root);
   await checkMixed(service, {...identity, run_id:'125'}, items);
+  await service.mode('single');
+  await checkMixed(service, {...identity, run_id:'129'}, items, true);
   await checkRerun(t,service,{...identity,run_id:'127',run_attempt:'1'},items);
 }
 
-async function checkMixed(service, identity, items) {
+async function checkMixed(service, identity, items, single = false) {
   const [good, conflicting, denied] = items.filter(i => i.fingerprint.includes('-root'));
   const missing = '0'.repeat(32);
   const mixed = [
@@ -98,14 +100,31 @@ async function checkMixed(service, identity, items) {
   const before = await call('lookup','read',{identity, store_hash:conflicting.store_hash});
   const response = await post();
   assert.equal(response.status, 200);
-  const [hit, miss, conflict, forbidden] = response.value;
-  assert.ok(hit.Ok.published);
-  assert.deepEqual(miss.Ok, {published:null,official:null,pending:false});
-  assert.equal(conflict.Err,'conflict');
-  assert.equal(forbidden.Err,'denied');
-  const again = await post();
-  assert.equal(again.cost.written,0);
-  assert.deepEqual(again.value,response.value);
+  if (single) {
+    assert.ok(response.value.every(result => result.Err === 'recheck'));
+    const prepare = item => call('prepare','publish',{identity,...item});
+    assert.equal((await call('prepare','read',{identity,...good})).status,401);
+    const [accepted, absent, conflict, denied] = await Promise.all(mixed.map(prepare));
+    assert.deepEqual(accepted.value.published, (await call('lookup','read',{identity,store_hash:good.store_hash})).value);
+    assert.deepEqual(absent.value,{published:null,official:null,pending:false});
+    assert.equal(conflict.status,409);
+    assert.equal(denied.status,401);
+    await service.mode('batch');
+    const replay = await prepare(good);
+    assert.deepEqual(replay.value,accepted.value);
+    assert.equal(replay.cost.written,0);
+    const original = await post();
+    assert.equal(original.cost.written,0,'恢复批量后重放原请求不能重复登记已成功的逐项结果');
+  } else {
+    const [hit, miss, conflict, forbidden] = response.value;
+    assert.ok(hit.Ok.published);
+    assert.deepEqual(miss.Ok, {published:null,official:null,pending:false});
+    assert.equal(conflict.Err,'conflict');
+    assert.equal(forbidden.Err,'denied');
+    const again = await post();
+    assert.equal(again.cost.written,0);
+    assert.deepEqual(again.value,response.value);
+  }
   assert.equal((await post({...body, items:[denied]})).status,401,'同一身份不能换入其他内容');
   const wrong = {...identity, input_hash:'0'.repeat(64)};
   assert.equal((await access(service,wrong)('reuse','publish',{...body, identity:wrong})).status,401);
@@ -118,6 +137,7 @@ async function checkMixed(service, identity, items) {
   await delay(Math.max(0, (before.value.retained_at + 1) * 1000 - Date.now()));
   assert.equal((await call('publish-close','close',identity)).status,200);
   assert.equal((await post()).status,401);
+  assert.equal((await call('prepare','publish',{identity,...good})).status,401);
   const renewal = await call('renew','renew',{identity,carried:{}});
   for (const item of [good, conflicting, denied]) {
     const read = await call('lookup','read',{identity, store_hash:item.store_hash});
@@ -140,6 +160,9 @@ export async function checkIsolated(service, report, public_key, hash) {
   const items = [item];
   const batch_id = createHash('sha256').update(JSON.stringify(items)).digest('hex');
   const batch = await call('reuse','publish',{identity,batch_id,items});
+  await service.mode('single');
+  const redirected = await call('reuse','publish',{identity,batch_id,items});
+  assert.deepEqual(redirected.value,[{Err:'recheck'}]);
   const one = await call('prepare','publish',{identity,...item});
   assert.equal(batch.status,200);
   assert.equal(one.status,200);

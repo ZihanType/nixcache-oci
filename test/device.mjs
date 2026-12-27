@@ -1,48 +1,16 @@
-// cf d1 query 尚无 --local 实现。回环 API 使用真实 cf 和临时 D1，Worker 没有管理路由。
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { glob } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { DatabaseSync } from 'node:sqlite';
+import { administrator } from './administrator.mjs';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { endpoint, localMetadata } from './metadata-fixture.mjs';
 
-export async function administrator(t, { state, database, cwd, cf, env }) {
-  const files = await Array.fromAsync(glob('**/*.sqlite', { cwd: state, withFileTypes: true }));
-  const storage = files.find(file => file.name !== 'metadata.sqlite' && file.parentPath.includes('/d1/'));
-  assert.ok(storage);
-  const db = new DatabaseSync(storage.parentPath + '/' + storage.name);
-  t.after(() => db.close());
-  const account = '0'.repeat(32);
-  const requests = [];
-  const api = await endpoint(t, async (req, res) => {
-    assert.equal(req.url, '/accounts/' + account + '/d1/database/' + database + '/query');
-    assert.equal(req.headers.authorization, 'Bearer local-api-test');
-    let body = '';
-    for await (const chunk of req) body += chunk;
-    requests.push(body);
-    const { sql, params = [] } = JSON.parse(body);
-    res.setHeader('Content-Type', 'application/json');
-    try {
-      const results = db.prepare(sql).all(...params);
-      res.end(JSON.stringify({ success: true, errors: [], messages: [], result: [{ success: true, results }] }));
-    } catch {
-      res.writeHead(400).end(JSON.stringify({ success: false, errors: [{ code: 1, message: 'query failed' }] }));
-    }
-  });
-  const device = (...args) => promisify(execFile)(process.env.NIXCACHE_BIN, ['device', ...args], {
-    cwd, env: { ...env, PATH: dirname(cf) + ':' + env.PATH, CLOUDFLARE_ACCOUNT_ID: account,
-      CLOUDFLARE_API_BASE_URL: api, CLOUDFLARE_API_TOKEN: 'local-api-test' },
-  });
-  return { device, requests, db };
-}
-
 test('管理员可独立登记、列出和撤销设备，读取凭据不会交给 cf 或授予写权限', async t => {
   const fixture = await localMetadata(t);
-  const { device, requests } = await administrator(t, fixture);
+  const { device, mode, requests } = await administrator(t, fixture);
   const first = (await device('register', 'alpha')).stdout.trim();
   const second = (await device('register', 'beta')).stdout.trim();
   assert.ok(first.length > 32 && first !== second);
@@ -59,6 +27,16 @@ test('管理员可独立登记、列出和撤销设备，读取凭据不会交�
   assert.equal(await read(first, '/v1/index', 'other/cache'), 401);
   assert.equal(await read(first, '/v1/publish'), 401);
   assert.equal(await read(first, '/v1/device'), 404);
+  assert.equal(await read(first, '/v1/reuse-mode'), 404);
+  assert.equal(await mode(), 'batch');
+  for (const expected of ['single', 'batch']) {
+    assert.equal(await mode(expected), expected);
+    assert.equal(await mode(), expected);
+    assert.equal(await read(first), 200);
+    assert.equal(await read(second), 200);
+  }
+  await assert.rejects(mode('invalid'), {stdout:''});
+  await assert.rejects(mode('--database', 'not-a-uuid', 'single'), {stdout:''});
   await device('revoke', 'alpha');
   assert.equal((await device('list')).stdout, 'beta\n');
   assert.equal(await read(first), 401);

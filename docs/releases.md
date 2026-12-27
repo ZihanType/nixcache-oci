@@ -6,6 +6,7 @@
 
 ### 未发布
 
+- 管理员可用 [`nixcache reuse-mode`](operations.md#在线切换复用登记) 在线查询、关闭和恢复批量登记。先应用 `0018_reuse_policy.sql` 并同步更新 Worker 与工具。
 - 整轮取消时使用 `nixcache publish-close --cancel`，拒绝迟到的续期。正常关轮保留未交付回执平台的有效发布和登记，重跑时按原尝试核实旧回执。部署前应用 D1 迁移 `0015_cancel_round.sql`，同步更新客户端、Worker 和收尾 Action。
 - [免费额度报告](usage.md)按整次运行、尝试和 UTC 日对照匿名阶段成本与 GraphQL 实测。独立验收支持固定截止时间、延迟复查和单独的只读账单核对。部署完成后回读日志、追踪和外发设置。
 - 应用 D1 迁移 `0017_archive_restore.sql` 并同步更新原生工具和 Worker 后，受信构建可以[补传确证缺失的正文](../crates/nixcache-worker/README.md#受信构建补传正文)。重新压缩的不同归档独立发布，原验收快照不变。

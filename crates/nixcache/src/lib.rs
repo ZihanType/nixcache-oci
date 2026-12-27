@@ -17,6 +17,7 @@ mod receipt;
 pub mod recovery;
 pub mod report;
 pub mod retention;
+pub mod reuse_mode;
 pub mod round;
 pub mod server;
 pub mod snapshot;
