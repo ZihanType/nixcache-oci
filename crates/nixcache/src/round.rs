@@ -2,8 +2,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     error::Error,
-    fs::{OpenOptions, read_to_string},
-    os::unix::fs::OpenOptionsExt,
+    fs::read_to_string,
     path::Path,
 };
 
@@ -16,14 +15,18 @@ use time::{Duration, UtcDateTime};
 
 use crate::{
     BuilderError,
-    artifact::open_receipt,
+    artifact::{open_receipt, private_file},
     cli::ReadArgs,
     env::Env,
     metadata::MetadataClient,
     nix::CaptureMode,
+    publish::save_conflicts,
     receipt::{Submission, check_content, content, trust},
     retention::invalid,
 };
+
+// 核实归档只取默认 16 路 OCI 缓冲读取预算的一半，预留同量余地给并发读取与核对。
+pub(crate) const VERIFY_CONCURRENCY: usize = 8;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,11 +42,7 @@ pub(crate) struct Round {
 }
 
 fn save(path: &Path, value: &impl Serialize) -> Result<(), BuilderError> {
-    let file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)?;
+    let file = private_file(path)?;
     to_writer(file, value)?;
     Ok(())
 }
@@ -88,7 +87,7 @@ async fn validate(
                 }
                 Ok::<_, BuilderError>(())
             })
-            .buffer_unordered(8)
+            .buffer_unordered(VERIFY_CONCURRENCY)
             .try_collect::<Vec<_>>()
             .await?;
     }
@@ -104,12 +103,7 @@ pub async fn finish(
     let metadata = MetadataClient::from_actions(input)?;
     // 收尾作业最先撤销待发布授权，附件丢失和冲突不能阻止关闭。
     metadata.close_round().await?;
-    let conflicts = metadata.conflicts().await?;
-    if !conflicts.is_empty()
-        && let Some(path) = diagnostics
-    {
-        save(path, &conflicts)?;
-    }
+    let failed = save_conflicts(&metadata, diagnostics).await?;
     let (repo, registry, credentials) = target.oci.authenticated(&target.auth).await?;
     if repo != metadata.identity().repo {
         return Err("目标仓库不符".into());
@@ -127,7 +121,7 @@ pub async fn finish(
         attempts: BTreeMap::new(),
         receipts: BTreeMap::new(),
         renewed_at: 0,
-        failed: !conflicts.is_empty(),
+        failed,
     };
     let production = metadata.index().await?;
     if production.public_key.as_ref() != Some(&key) {

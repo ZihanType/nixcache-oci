@@ -7,6 +7,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    result,
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -35,7 +36,7 @@ use crate::{
     snapshot::cache,
 };
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Result<T> = result::Result<T, Box<dyn Error>>;
 
 const MARKER: &str = "NIXCACHE_MAINTENANCE";
 const WORKER: &str = "nixcache-metadata";

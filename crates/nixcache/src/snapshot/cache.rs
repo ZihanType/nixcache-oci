@@ -34,6 +34,7 @@ use crate::{
     backup::Backup,
     nix::official,
     receipt::{Submission, fingerprint, nix32, official_signature},
+    round::VERIFY_CONCURRENCY,
     verification::{verify, verify_paths},
 };
 
@@ -58,7 +59,7 @@ pub(super) async fn official_archives(
                 .ok_or("缺少官方归档")?;
             Ok::<_, &'static str>((hash.clone(), info.to_narinfo_string()))
         })
-        .buffer_unordered(8)
+        .buffer_unordered(VERIFY_CONCURRENCY)
         .try_collect()
         .await?;
     Ok(result)

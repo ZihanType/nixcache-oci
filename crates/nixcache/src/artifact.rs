@@ -4,10 +4,11 @@ mod keys;
 use std::{
     env,
     error::Error,
-    fs::{self, OpenOptions},
-    io::{Write, stdout},
+    fs::{self, File, OpenOptions},
+    io::{self, Write, stdout},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    result,
 };
 
 use clap::{Subcommand, ValueEnum};
@@ -21,7 +22,7 @@ use zeroize::Zeroizing;
 
 use crate::receipt::Submission;
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Result<T> = result::Result<T, Box<dyn Error>>;
 type Key = Zeroizing<[u8; 32]>;
 
 const MAGIC: &[u8] = b"nixcache-artifact-v1\0";
@@ -322,12 +323,16 @@ fn open_context<'a>(key: &Key, bytes: &'a mut [u8]) -> Result<(Context, &'a [u8]
     Ok((context, body))
 }
 
-pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new()
+pub(crate) fn private_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(path)?;
+        .open(path)
+}
+
+pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = private_file(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())

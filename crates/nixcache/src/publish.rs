@@ -1,5 +1,5 @@
 //! 由构建代理核实归属后才可签名和发布。单路径协议测试只连接回环夹具。
-use std::{collections::HashMap, fs::OpenOptions, path::Path, sync::Mutex};
+use std::{collections::HashMap, path::Path, sync::Mutex};
 
 use nixcache_core::{
     IndexEntry, NarDigest, OriginMetadata, SystemArch,
@@ -14,6 +14,7 @@ use thiserror::Error;
 use self::PublishError::{Archive, Configuration, Integrity, PrivatePackage};
 use crate::{
     BuilderError,
+    artifact::private_file,
     env::Env,
     init::check_private_package,
     metadata::{MetadataClient, MetadataError},
@@ -22,9 +23,6 @@ use crate::{
     receipt::{content, trust, verify_private},
     snapshot::archives::verify_uploaded,
 };
-
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 
 #[cfg(feature = "test-ghcr")]
 use crate::{nix::NixCli, options::OciTargetArgs};
@@ -295,11 +293,7 @@ impl Publisher {
 }
 
 fn save_private(path: &Path, data: &impl Serialize) -> Result<(), PublishError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let file = options.open(path).map_err(|_| Configuration)?;
+    let file = private_file(path).map_err(|_| Configuration)?;
     to_writer(file, data).map_err(|_| Configuration)
 }
 
@@ -310,12 +304,21 @@ pub fn save_evidence(path: &Path, evidence: &OfficialEvidence) -> Result<(), Pub
 
 /// 即使发生冲突的 Runner 已退出，收尾任务仍能判定本轮失败。诊断文件只允许本人读取。
 pub async fn check_round(input: &Path, diagnostics: Option<&Path>) -> Result<(), PublishError> {
-    let conflicts = MetadataClient::from_actions(input)?.conflicts().await?;
-    if conflicts.is_empty() {
-        return Ok(());
+    if save_conflicts(&MetadataClient::from_actions(input)?, diagnostics).await? {
+        return Err(MetadataError::Conflict.into());
     }
-    if let Some(path) = diagnostics {
+    Ok(())
+}
+
+pub(crate) async fn save_conflicts(
+    client: &MetadataClient,
+    diagnostics: Option<&Path>,
+) -> Result<bool, PublishError> {
+    let conflicts = client.conflicts().await?;
+    if !conflicts.is_empty()
+        && let Some(path) = diagnostics
+    {
         save_private(path, &conflicts)?;
     }
-    Err(MetadataError::Conflict.into())
+    Ok(!conflicts.is_empty())
 }

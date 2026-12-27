@@ -1,10 +1,9 @@
 //! 收尾只接受原登记图的构建结果。报告、磁盘明细和钩子都不能单独授予签名权限。
 use std::{
     collections::{HashMap, HashSet},
-    fs::{OpenOptions, read, read_to_string, write},
+    fs::{read, read_to_string, write},
     io::Write,
     mem,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -23,17 +22,14 @@ use super::{
     BuildSession, CAPTURE, Graph, LiveIndex, ProxyError, Publisher, checked, stream::Summary,
 };
 use crate::{
+    artifact::private_file,
     env::Env,
     nix::{CaptureMode, ClosureEngine, NixCli, ParallelExportConfig, filter::NixPathInfoItem},
     receipt::{Capture, Submission, attempt, content, verify_private},
 };
 
 fn save(path: &Path, bytes: &[u8]) -> Result<(), ProxyError> {
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
+    private_file(path)
         .and_then(|mut f| f.write_all(bytes))
         .map_err(|_| BuildSession)
 }

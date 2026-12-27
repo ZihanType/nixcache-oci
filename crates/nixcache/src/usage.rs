@@ -14,6 +14,8 @@ const ROWS_READ: u64 = 5_000_000;
 const ROWS_WRITTEN: u64 = 100_000;
 const SINGLE_DB: u64 = 500_000_000;
 const ACCOUNT_DB: u64 = 5_000_000_000;
+// 一个请求最多占用统计作业十分钟预算的 1/20，给其他时间窗和指标留出时间。
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Analytics {
     client: Client,
@@ -44,7 +46,7 @@ impl Analytics {
         Some(Self {
             client: Client::builder()
                 .redirect(Policy::none())
-                .timeout(Duration::from_secs(30))
+                .timeout(REQUEST_TIMEOUT)
                 .build()
                 .ok()?,
             token: Env::get("NIXCACHE_ANALYTICS_TOKEN")?,

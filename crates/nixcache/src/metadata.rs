@@ -133,6 +133,14 @@ async fn actions_token(client: &Client, audience: &str) -> Result<String, Metada
     Ok(token.value)
 }
 
+fn service_root() -> Result<Url, MetadataError> {
+    let service = endpoint("NIXCACHE_METADATA_URL")?;
+    if service.path() != "/" || service.query().is_some() {
+        return Err(Configuration);
+    }
+    Ok(service)
+}
+
 pub(crate) struct MaintenanceClient {
     client: Client,
     service: Url,
@@ -141,10 +149,7 @@ pub(crate) struct MaintenanceClient {
 
 impl MaintenanceClient {
     pub(crate) fn new(repo: &str) -> Result<Self, MetadataError> {
-        let service = endpoint("NIXCACHE_METADATA_URL")?;
-        if service.path() != "/" || service.query().is_some() {
-            return Err(Configuration);
-        }
+        let service = service_root()?;
         Ok(Self {
             client: http_client()?,
             service,
@@ -242,8 +247,8 @@ impl MetadataClient {
         input: &[u8],
         source_ref: Option<String>,
     ) -> Result<Self, MetadataError> {
-        let service = endpoint("NIXCACHE_METADATA_URL")?;
-        if input.is_empty() || service.path() != "/" || service.query().is_some() {
+        let service = service_root()?;
+        if input.is_empty() {
             return Err(Configuration);
         }
         Ok(Self {
@@ -396,7 +401,7 @@ impl MetadataClient {
         self.call("/v1/verify", "verify", &request).await
     }
 
-    pub async fn conflicts(&self) -> Result<Vec<ConflictDiagnostic>, MetadataError> {
+    pub(crate) async fn conflicts(&self) -> Result<Vec<ConflictDiagnostic>, MetadataError> {
         self.call("/v1/publish-status", "publish", &self.identity)
             .await
     }
@@ -459,10 +464,7 @@ pub(crate) async fn recover<T: DeserializeOwned>(
     proof: &str,
     operation: &impl Serialize,
 ) -> Result<T, MetadataError> {
-    let service = endpoint("NIXCACHE_METADATA_URL")?;
-    if service.path() != "/" || service.query().is_some() {
-        return Err(Configuration);
-    }
+    let service = service_root()?;
     authorized(&http_client()?, &service, "/v1/recover", proof, operation).await
 }
 
@@ -504,10 +506,7 @@ pub(crate) enum ReadClient {
 
 impl ReadClient {
     pub(crate) fn device(repo: &str, token: Zeroizing<String>) -> Result<Self, MetadataError> {
-        let service = endpoint("NIXCACHE_METADATA_URL")?;
-        if service.path() != "/" || service.query().is_some() {
-            return Err(Configuration);
-        }
+        let service = service_root()?;
         Ok(Self::Device {
             client: http_client()?,
             service,
@@ -539,7 +538,7 @@ impl ReadClient {
         }
     }
 
-    pub async fn index(&self) -> Result<ProductionIndex, MetadataError> {
+    pub(crate) async fn index(&self) -> Result<ProductionIndex, MetadataError> {
         let (client, service, token) = self.access().await?;
         let mut public_key = None;
         let mut cursor = 0;
@@ -599,7 +598,10 @@ impl ReadClient {
         .await
     }
 
-    pub async fn lookup(&self, store_hash: StoreHash) -> Result<Option<Published>, MetadataError> {
+    pub(crate) async fn lookup(
+        &self,
+        store_hash: StoreHash,
+    ) -> Result<Option<Published>, MetadataError> {
         let (client, service, token) = self.access().await?;
         authorized(
             client,

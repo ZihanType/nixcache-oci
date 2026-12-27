@@ -1,6 +1,7 @@
 //! 读取令牌与附件密钥使用不同的服务名。秘密只经过系统 API 或匿名管道。
 //! 回环测试工具在 macOS 也走可隔离的 secret-tool，避免触及真实钥匙串。
 use std::{error::Error, result};
+
 #[cfg(any(not(target_os = "macos"), feature = "test-ghcr"))]
 use std::{
     io::Write,
@@ -11,6 +12,7 @@ use std::{
 use security_framework::passwords::{
     delete_generic_password, get_generic_password, set_generic_password,
 };
+
 use zeroize::Zeroizing;
 
 type Result<T> = result::Result<T, Box<dyn Error>>;

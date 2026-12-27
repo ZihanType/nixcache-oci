@@ -4,6 +4,7 @@ use std::{
     error::Error,
     fs,
     path::{Path, PathBuf},
+    result,
     time::Instant,
 };
 
@@ -30,10 +31,10 @@ use crate::{
     progress::Progress,
     receipt::{Submission, check_content, content, fingerprint, official_signature, trust},
     retention::invalid,
-    round::Round,
+    round::{Round, VERIFY_CONCURRENCY},
 };
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Result<T> = result::Result<T, Box<dyn Error>>;
 
 #[derive(Debug, Subcommand)]
 pub enum Operation {
@@ -306,7 +307,7 @@ impl Snapshot {
                     Ok(())
                 }
             })
-            .buffer_unordered(8);
+            .buffer_unordered(VERIFY_CONCURRENCY);
         Progress::default()
             .collect("核对私有归档", private_count, checks)
             .await?;

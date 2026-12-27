@@ -9,7 +9,7 @@ use nixcache_core::{StoreHash, backup::Saved, validate_store_path};
 use nixcache_ghcr::{OciClient, ReqwestTransport};
 
 use super::Result;
-use crate::{backup::Backup, verification::individual_paths};
+use crate::{backup::Backup, round::VERIFY_CONCURRENCY, verification::individual_paths};
 
 fn description(item: &Saved) -> (&str, &[String]) {
     match item {
@@ -89,7 +89,7 @@ pub(super) async fn reconcile(
             let present = oci.retention().present_nar(digest, size, manifest).await?;
             Ok::<_, Box<dyn Error>>((!present).then_some(digest))
         })
-        .buffer_unordered(8)
+        .buffer_unordered(VERIFY_CONCURRENCY)
         .try_filter_map(|item| async move { Ok(item) })
         .try_collect()
         .await?;

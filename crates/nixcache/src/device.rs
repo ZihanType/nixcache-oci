@@ -36,7 +36,7 @@ struct Query {
 
 #[derive(Deserialize)]
 pub(crate) struct Row {
-    pub name: String,
+    pub(crate) name: String,
 }
 
 pub(crate) fn query(
