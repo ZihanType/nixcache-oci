@@ -67,3 +67,19 @@ runs:
           ${{ runner.temp }}/repair/verify-diagnostic.enc
         retention-days: 2
         if-no-files-found: ignore
+
+    - name: 汇总本阶段的匿名成本
+      id: cost
+      if: always() && env.NIXCACHE_OBSERVE == 'true'
+      continue-on-error: true
+      shell: bash
+      run: node "$GITHUB_ACTION_PATH/../report/cost.mjs" "verify"
+    - name: 保存用量核对依据
+      if: always() && steps.cost.outcome == 'success'
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-cost-verify-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/cost-verify.json
+        retention-days: 30
+        if-no-files-found: warn

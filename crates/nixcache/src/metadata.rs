@@ -343,15 +343,15 @@ impl MetadataClient {
         route: Route,
         payload: &impl Serialize,
     ) -> Result<T, MetadataError> {
-        let submit = async || {
+        let submit = async |retry| {
             let token = self.token(route.purpose().ok_or(Configuration)?).await?;
-            authorized(&self.client, &self.service, route, &token, payload).await
+            attempt(&self.client, &self.service, route, &token, payload, retry).await
         };
         // 只有私有归档提交或批次有原请求去重。沿用首次 250 ms 退避，不重复导出归档。
-        match submit().await {
+        match submit(false).await {
             Err(Unavailable) if matches!(route, Route::Publish | Route::Batch | Route::Reuse) => {
                 sleep(Duration::from_millis(250)).await;
-                submit().await
+                submit(true).await
             }
             result => result,
         }
@@ -486,12 +486,26 @@ async fn authorized<T: DeserializeOwned>(
     token: &str,
     payload: &impl Serialize,
 ) -> Result<T, MetadataError> {
+    attempt(client, service, route, token, payload, false).await
+}
+
+// 只在明确重发原请求时单列重试成本，同一路由的并行操作不能据时间或顺序猜测。
+async fn attempt<T: DeserializeOwned>(
+    client: &Client,
+    service: &Url,
+    route: Route,
+    token: &str,
+    payload: &impl Serialize,
+    retry: bool,
+) -> Result<T, MetadataError> {
     let request = client
         .post(service.join(route.into()).map_err(|_| Configuration)?)
         .bearer_auth(token)
         .header("Content-Type", "application/json")
         .body(to_vec(payload).map_err(|_| Configuration)?);
-    let response = worker(request, route).await.map_err(|_| Unavailable)?;
+    let response = worker(request, route, retry)
+        .await
+        .map_err(|_| Unavailable)?;
     // 202 只代表发布服务已接收等待中的产物，不允许读取端据此误判缺包。
     if response.status().as_u16() == 202 && route.accepts_pending() {
         return from_slice(&response.bytes().await.map_err(|_| Unavailable)?)

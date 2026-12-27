@@ -3,9 +3,6 @@ use std::{num::NonZeroUsize, path::PathBuf};
 use clap::{Parser, Subcommand, ValueEnum};
 use nixcache_core::gc::RETENTION_DAYS;
 
-#[cfg(feature = "test-ghcr")]
-use crate::options::SigningKeyArgs;
-
 use crate::{
     artifact::Artifact,
     device::Device,
@@ -14,6 +11,7 @@ use crate::{
     report::ReportArgs,
     server,
     snapshot::Operation,
+    usage::UsageArgs,
 };
 
 #[derive(Parser, Debug)]
@@ -26,6 +24,9 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
 }
+
+#[cfg(feature = "test-ghcr")]
+use crate::options::SigningKeyArgs;
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
@@ -54,13 +55,7 @@ pub enum Commands {
         input_id_file: PathBuf,
     },
     /// 只读查询 Cloudflare 账户与项目的免费额度消耗
-    Usage {
-        #[arg(long)]
-        output: PathBuf,
-        /// 附加整轮观测的起始时刻（UTC RFC 3339）
-        #[arg(long)]
-        since: Option<String>,
-    },
+    Usage(UsageArgs),
     /// 枚举 GHCR 可读版本并按内容摘要统计实际保存大小
     Inventory {
         #[command(flatten)]

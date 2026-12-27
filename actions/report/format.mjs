@@ -51,29 +51,82 @@ export function renderUsage({cloudflare}) {
   const quota = (n,p,fmt=String) => Number.isFinite(n) ? fmt(n)+' ('+
     (Number.isFinite(p) ? rate(p) : '未知')+')' : '未知';
   let out = '## Cloudflare 免费额度\n\n';
-  for (const [title,window] of [['本轮',cloudflare.round],['UTC 当日',cloudflare.daily]]) {
+  const id = n=>Number.isSafeInteger(n) && n>0 ? n : '未知';
+  const target = ['production','benchmark','cold-a','cold-b'].includes(cloudflare.target)?cloudflare.target:'未知';
+  out += '运行 '+id(cloudflare.runId)+' · 尝试 '+id(cloudflare.attempt)+' · 目标 '+target+'。';
+  if (cloudflare.initial) out += '首次采集 '+time(cloudflare.initial.measuredAt)+'，同窗口复查 '+time(cloudflare.measuredAt)+'。首次结果保存在附件。';
+  out += '以下窗口可重叠，不能相加。\n\n';
+  const days=cloudflare.days?.length?cloudflare.days:[cloudflare.daily];
+  const windows = [['整次运行',cloudflare.run],['本次尝试',cloudflare.round],...days.map(day=>['UTC 当日',day])];
+  for (const [title,window] of windows.flatMap(([name,w])=>[[name,w],...(w?.slices??[]).map(p=>[name+'分日',p])])) {
     if (!window) continue;
     out += '### '+title+'　'+time(window.start)+' 至 '+time(window.end)+'\n\n';
-    if (window === cloudflare.round) out += '整轮采样耗时 '+ms(window.durationMs)+'。\n\n';
-    out += '|范围|Worker 请求|CPU P50|CPU P99|D1 读行|D1 写行|\n';
-    out += '|---|---:|---:|---:|---:|---:|\n';
+    if (window === cloudflare.round) out += '本次尝试覆盖 '+ms(window.durationMs)+'。\n\n';
+    out += '|范围|Worker 请求|CPU P50|CPU P99|D1 查询（读 / 写）|D1 读行|D1 写行|平均采样间隔（Worker / D1）|\n';
+    out += '|---|---:|---:|---:|---:|---:|---:|---:|\n';
     for (const [name,data] of [['账户',window.account],['项目',window.project]]) {
       const cpu = n => data.requests===0 ? '无样本' : ms(n);
+      const pair = (a,b) => [a,b].map(n=>Number.isFinite(n)?n:'未知').join(' / ');
       out += '|'+[name,quota(data.requests,data.requestsPercent),cpu(data.cpuP50Ms),cpu(data.cpuP99Ms),
-        quota(data.rowsRead,data.rowsReadPercent),quota(data.rowsWritten,data.rowsWrittenPercent)].join('|')+'|\n';
+        pair(data.readQueries,data.writeQueries),quota(data.rowsRead,data.rowsReadPercent),
+        quota(data.rowsWritten,data.rowsWrittenPercent),pair(data.workerSampleInterval,data.d1SampleInterval)].join('|')+'|\n';
     }
     out += '\n';
   }
-  out += '请求与读写行数按免费日额度折算。CPU 上限为每请求 10 ms。分析数据可能有采样和延迟，项目用量不能推算账户余额。\n';
-  const {account,project} = cloudflare.daily;
-  out += '\n### D1 存储样本（近 24 小时）\n\n';
-  out += '|范围|各库最新样本合计（占上限）|观测库数|采样时刻（UTC）|\n|---|---:|---:|---|\n';
-  for (const [name,{storageSample:s}] of [['账户',account],['项目',project]]) {
-    const size = quota(s?.bytes,s?.percent,n=>n+' B');
-    const when = s?.earliest === s?.latest ? time(s?.latest) : time(s.earliest)+' 至 '+time(s.latest);
-    out += '|'+[name,size,Number.isSafeInteger(s?.databases)?s.databases:'未知',when].join('|')+'|\n';
+  out += 'GraphQL 免费日额度按 100000 请求、5000000 读行和 100000 写行折算。CPU 分位数不能保证每次调用都在 10 ms 以内。采样间隔大于 1 时为估计值，数据可能延迟。项目用量不能推算账户余额。\n';
+  for (const {account,project,end} of days) {
+    out += '\n### D1 存储样本（截至 '+time(end)+' 的近 24 小时）\n\n';
+    out += '|范围|各库最新样本合计（占上限）|观测库数|采样时刻（UTC）|\n|---|---:|---:|---|\n';
+    for (const [name,{storageSample:s}] of [['账户',account],['项目',project]]) {
+      const size = quota(s?.bytes,s?.percent,n=>n+' B');
+      const when = s?.earliest === s?.latest ? time(s?.latest) : time(s.earliest)+' 至 '+time(s.latest);
+      out += '|'+[name,size,Number.isSafeInteger(s?.databases)?s.databases:'未知',when].join('|')+'|\n';
+    }
+    out += '\n存储按账户 5 GB 和项目单库 500 MB 折算。仅汇总观测到的库，样本时刻可能不同，实时总量和剩余额度未知。\n';
+    const bytes=account.ingestionBytes;
+    const outcome=Number.isSafeInteger(bytes)?bytes>250_000_000?'超出':'未超出':'未知';
+    out += '\n账户共享观测摄入（FOCUS v2）'+quota(bytes,account.ingestionPercent,n=>n+' B')+
+      '，免费 500 MB/日，日常目标 250 MB，'+outcome+'。不以采样日志或追踪条数折算。\n';
   }
-  out += '\n存储按账户 5 GB 和项目单库 500 MB 折算。仅汇总观测到的库，样本时刻可能不同，实时总量和剩余额度未知。\n';
+  if (cloudflare.reconciliation) out+=renderCosts(cloudflare.reconciliation);
   if (!cloudflare.complete) out += '\n部分指标未知，已保留可核实的数据。\n';
+  return out;
+}
+
+function renderCosts(result) {
+  const labels={reuse:'复用登记',publish:'发布',index:'索引',renewal:'续期',verify:'验证',
+    maintenance:'维护',cleanup:'清理',retry:'重试',unknown:'未知',project:'项目合计',account:'账户合计'};
+  const fields={requests:'Worker 请求',queries:'D1 查询',rowsRead:'读行',rowsWritten:'写行'};
+  const totals={...fields,cpuP50Ms:'CPU P50（ms）',cpuP99Ms:'CPU P99（ms）',
+    storageBytes:'存储样本（B）',ingestionBytes:'共享摄入（B）'};
+  const number=n=>Number.isFinite(n)?Number(n.toFixed(4)):'未知';
+  let out='\n### 用量核对\n\n';
+  const reasons={window:'窗口、目标或复查时间不符',sampled:'有采样或采样未知',sources:'成本来源缺失或冲突',
+    forecast:'预计值不完整',ingestion:'账户摄入量未知',metrics:'关键指标未知或矛盾',storage:'存储覆盖不足',
+    unattributed:'有无法归因的流量或缺测',over:'超过免费基准或目标'};
+  const verdict={within:'所列用量目标内',over:'未通过',unknown:'不能判定',informational:'日常参考，未作正式判定'};
+  const scope={daily:'UTC 日',run:'整次运行',round:'本次尝试'};
+  out+=(scope[result.scope]??'未知')+' · '+(verdict[result.verdict]??'未知')+'。'+
+    result.reasons.map(k=>reasons[k]??'未知').join('，')+'\n\n';
+  if (!result.groups) return out;
+  out+='成本来源 '+number(result.sources)+' 份，成功响应 '+number(result.succeeded)+'，失败响应或中断 '+
+    number(result.failed)+'，所有请求中重试 '+number(result.retried)+'，缺 D1 计量 '+number(result.missing)+'。';
+  out+=result.verdict==='informational'?'预计合计来自客户端记录，分项无独立预测。\n\n':'预计值来自本次验收计划。\n\n';
+  out+='|成本项|指标|预计|实测|绝对差|相对差|\n|---|---|---:|---:|---:|---:|\n';
+  for (const [k,title] of Object.entries(labels)) {
+    const group=k==='project'||k==='account'?result[k]:result.groups[k];
+    if (!group) continue;
+    for (const [key,name] of Object.entries(totals)) {
+      const r=group[key];
+      if (!r) continue;
+      const diff=Number.isFinite(r.relativePercent)?r.relativePercent.toFixed(2)+'%':'不可计算';
+      out+='|'+[title,name,number(r.expected),number(r.actual),number(r.absolute),diff].join('|')+'|\n';
+    }
+  }
+  out+='\n分项来自请求和响应中的 D1 计量，重试已从原分类剔除。项目合计来自同窗 GraphQL。\n\n';
+  out+='|指标|项目无法归因（云端减客户端）|账户其他流量（账户减项目）|\n|---|---:|---:|\n';
+  for (const [key,name] of Object.entries(fields)) {
+    out+='|'+[name,number(result.unattributed[key]),number(result.other[key])].join('|')+'|\n';
+  }
   return out;
 }

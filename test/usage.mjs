@@ -1,7 +1,7 @@
 // 使用 Worker 与 D1 官方 Analytics 查询的响应结构。令牌和数据库名不能出现在公开输出。
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -16,7 +16,8 @@ const token = 'test-analytics-only';
 const account = 'a'.repeat(32);
 const before = (end,minutes)=>new Date(Date.parse(end)-minutes*60_000).toISOString().replace('.000Z','Z');
 
-async function usage(t,mode,storageResponse) {
+async function usage(t,mode,storageResponse,options) {
+  const seen = new Set();
   const root = await mkdtemp(join(tmpdir(),'usage-'));
   t.after(()=>rm(root,{force:true,recursive:true}));
   const unexpected = [];
@@ -52,36 +53,68 @@ async function usage(t,mode,storageResponse) {
     const workers = query.includes('workersInvocationsAdaptive');
     const project = query.includes(workers?'scriptName:':'databaseId:');
     if (project) assert.ok(Object.values(variables).includes(workers?'nixcache-metadata':database));
-    if (mode==='partial' && !project && workers) return send({errors:[{message:'private-db '+token}],data:null});
+    if ((mode==='partial'||mode==='action-error') && !project && workers) return send({errors:[{message:'private-db '+token}],data:null});
+    const id = JSON.stringify([variables.start,variables.end,workers,project]);
+    if (mode==='delayed' && !seen.has(id)) {
+      seen.add(id);
+      return send({data:{viewer:{accounts:[{}]}},errors:null});
+    }
     const n = zero ? 0 : project?1:2;
-    const data = workers ? {workersInvocationsAdaptive:[{sum:{requests:n*1000},quantiles:{cpuTimeP50:n*1250,cpuTimeP99:n*2500}}]} :
-      {d1AnalyticsAdaptiveGroups:[{sum:{rowsRead:n*5000,rowsWritten:n*200}}]};
+    const average = {sampleInterval:mode==='sampled' ? 4 : 1};
+    const data = workers ? {workersInvocationsAdaptive:[{avg:average,sum:{requests:mode==='billing'&&project?7:n*1000},quantiles:{cpuTimeP50:n*1250,cpuTimeP99:n*2500}}]} :
+      {d1AnalyticsAdaptiveGroups:[{avg:average,sum:{readQueries:n*17,writeQueries:n*6,rowsRead:n*5000,rowsWritten:n*200}}]};
     send({data:{viewer:{accounts:[data]}},errors:null});
   });
   const output = join(root,'usage-report.json');
   const args = ['usage','--output',output];
-  if (mode !== 'storage') args.push('--since',new Date(Date.now()-300000).toISOString());
+  if (options) args.push(...options);
+  else if (mode !== 'storage') args.push('--since',new Date(Date.now()-300000).toISOString());
   const env = {...process.env,NIXCACHE_TEST_CF_PORT:new URL(service).port,
     CLOUDFLARE_ACCOUNT_ID:account,NIXCACHE_D1_ID:database,NIXCACHE_ANALYTICS_TOKEN:token};
+  if (mode.startsWith('billing')) {
+    const row={BillingAccountId:account,ChargeCategory:'Usage',ChargePeriodStart:'2026-03-03T00:00:00Z',
+      ChargePeriodEnd:'2026-03-04T00:00:00Z',x_BillableMetricId:'test-observability-ingestion',ConsumedQuantity:0.25,
+      ConsumedUnit:'GB',PricingQuantity:0,BillingAccountName:'private-db'};
+    const rows=[row,{...row,x_BillableMetricId:'other-service',ConsumedQuantity:1}];
+    if (mode==='billing-month') row.ChargePeriodStart='2026-03-01T00:00:00Z';
+    if (mode==='billing-account') row.BillingAccountId='b'.repeat(32);
+    if (mode==='billing-events') row.ConsumedUnit='events';
+    if (mode==='billing-duplicate') rows.push(row);
+    if (mode==='billing-incomplete') delete row.ConsumedQuantity;
+    if (mode==='billing-over') row.ConsumedQuantity=0.26;
+    await writeFile(join(root,'cf'),`#!/usr/bin/env bash
+[[ -z "$NIXCACHE_ANALYTICS_TOKEN" && $CLOUDFLARE_API_TOKEN == billing-only && "$*" == 'billing usage get-account-usage-v2 --from 2026-03-03 --to 2026-03-04' ]] || exit 1
+echo '${JSON.stringify(rows)}'
+`,{mode:0o700});
+    Object.assign(env,{PATH:root+':'+env.PATH,HOME:root,NIXCACHE_BILLING_TOKEN:'billing-only',
+      NIXCACHE_INGESTION_METRIC:'test-observability-ingestion'});
+  }
   let result;
-  if (mode === 'action') {
+  if (mode.startsWith('action')) {
     const yaml = await readFile('actions/report/action.yml','utf8');
     const script = yaml.match(/case "\$KIND" in[\s\S]*?esac/)[0];
     await symlink(resolve(process.env.NIXCACHE_BIN),join(root,'nixcache'));
     await writeFile(join(root,'gh'),`#!/usr/bin/env bash
-[[ -z "$NIXCACHE_ANALYTICS_TOKEN" && $1 == api && $2 == repos/org/project/actions/runs/7/attempts/2 && $4 == .run_started_at ]] || exit 1
-echo '${args.at(-1)}'
+[[ -z "$NIXCACHE_ANALYTICS_TOKEN" && -z "$NIXCACHE_D1_ID" ]] || exit 1
+if [[ $1 == run && $2 == download ]]; then
+  mkdir -p "\${!#}"
+  echo '{"target":"production","runId":7,"attempt":1,"stage":"verify","rows":[{"firstAt":${Date.now()-420000},"lastAt":${Date.now()-420000},"requests":1,"queries":4,"rowsRead":2,"rowsWritten":0,"failed":0,"missing":0,"retry":false,"group":"verify"}]}' > "\${!#}/cost-verify.json"
+  exit
+fi
+[[ $1 == api && $2 == repos/org/project/actions/runs/7/attempts/* && $4 == .run_started_at ]] || exit 1
+if [[ $2 == */1 ]]; then echo '${before(new Date(),10)}'; else echo '${args.at(-1)}'; fi
 `,{mode:0o700});
-    Object.assign(env,{KIND:'usage',MEASURE_ROUND:'true',RUNNER_TEMP:root,GITHUB_REPOSITORY:'org/project',
+    Object.assign(env,{KIND:'usage',MEASURE_ROUND:'true',RUNNER_TEMP:root,GITHUB_ACTION_PATH:resolve('actions/report'),GITHUB_REPOSITORY:'org/project',
       GITHUB_RUN_ID:'7',GITHUB_RUN_ATTEMPT:'2',PATH:root+':'+env.PATH});
     result = await execute('bash',['-eo','pipefail','-c',script],{env}).catch(e=>e);
   } else {
     result = await execute(process.env.NIXCACHE_BIN,args,{env}).catch(e=>e);
   }
   assert.deepEqual(unexpected,[],'分析只读令牌只用于 GraphQL');
-  assert.equal(result.code??0,mode==='partial'||storageResponse?1:0,result.stderr);
+  assert.equal(result.code??0,mode==='partial'||storageResponse||mode.startsWith('billing-')&&mode!=='billing-over'?1:0,result.stderr);
+  if (mode==='action-error') assert.match(result.stdout,/::warning::/);
   const report = await readFile(output,'utf8');
-  for (const input of [database,other,token,account,'private-db','sha256:','/nix/store/']) {
+  for (const input of [database,other,token,account,'private-db','billing-only','test-observability-ingestion','sha256:','/nix/store/']) {
     assert.ok(!(report+result.stdout+result.stderr).includes(input));
   }
   return JSON.parse(report).cloudflare;
@@ -169,6 +202,8 @@ test('本地 overview 按尝试保留采样区间和部分额度数据，导出�
   const dir = await mkdtemp(join(tmpdir(),'history-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const cloudflare = await usage(t,'partial');
+  cloudflare.run=structuredClone(cloudflare.round);
+  cloudflare.run.project.raw=token;
   cloudflare.round.project.requests = token;
   cloudflare.round.project.unexpected = 7;
   cloudflare.daily.project.storageSample.earliest = token;
@@ -188,6 +223,7 @@ fi
   const report = JSON.parse(stdout);
   assert.equal(report.usage.length,2);
   assert.equal(report.usage[0].round.project.rowsRead,5000);
+  assert.equal(report.usage[0].fullRun.project.queries,23);
   assert.equal(report.usage[0].round.project.requests,null);
   assert.equal(report.usage[0].round.project.unexpected,undefined);
   assert.equal(report.usage[1].daily.account.requests,null);
@@ -201,6 +237,10 @@ test('统计 Action 使用当前尝试的起点，查询 GitHub 时隔离分析�
   const cloudflare = await usage(t,'action');
   const {round,complete,daily} = cloudflare;
   assert.ok(complete && round.durationMs >= 299000);
+  assert.ok(cloudflare.run.durationMs >= 599000);
+  assert.equal(cloudflare.reconciliation.project.queries.expected,4);
+  assert.equal(cloudflare.reconciliation.unattributed.rowsRead,4998);
+  assert.equal(cloudflare.reconciliation.verdict,'informational');
   const summary = renderUsage({cloudflare});
   assert.match(summary,/D1 存储样本.*24 小时/);
   assert.ok(summary.includes('|账户|250000000 B (5.00%)|2|'+before(daily.end,24*60)+' 至 '+before(daily.end,10)+'|'));
@@ -209,4 +249,211 @@ test('统计 Action 使用当前尝试的起点，查询 GitHub 时隔离分析�
   assert.doesNotMatch(summary,/当前 D1 占用/);
   daily.account.storageSample = {...daily.account.storageSample,bytes:12288,percent:0.00024576};
   assert.match(renderUsage({cloudflare}),/12288 B \(<0\.01%\)/);
+});
+
+test('D1 分列读写查询，标注自适应采样和免费分母，不能凭 CPU 分位数保证合规',async t=>{
+  const cloudflare = await usage(t,'sampled');
+  const {daily,round} = cloudflare;
+  assert.equal(daily.account.readQueries,34);
+  assert.equal(round.project.writeQueries,6);
+  assert.equal(round.project.queries,23);
+  assert.equal(round.project.workerSampleInterval,4);
+  assert.equal(daily.account.d1SampleInterval,4);
+  const summary = renderUsage({cloudflare});
+  assert.match(summary,/采样间隔/);
+  assert.match(summary,/100000.*5000000.*100000/);
+  assert.match(summary,/分位数.*不能.*每/);
+});
+
+test('固定跨日的重跑窗口，首次延迟缺数仍保存，复查同一窗口，整次运行独立计量',async t=>{
+  const start='2026-03-03T23:35:20Z', attempt='2026-03-03T23:57:00Z';
+  const midnight='2026-03-04T00:00:00Z', end='2026-03-04T00:07:00Z';
+  const cloudflare = await usage(t,'delayed',null,['--run-since',start,'--since',attempt,'--until',end,
+    '--run-id','42','--attempt','2','--target','benchmark','--recheck-after','1']);
+  assert.equal(cloudflare.complete,true);
+  const {initial,run,round,daily} = cloudflare;
+  assert.equal(cloudflare.target,'benchmark');
+  assert.deepEqual([cloudflare.runId,cloudflare.attempt],[42,2]);
+  assert.equal(initial.complete,false);
+  assert.equal(initial.round.account.requests,null);
+  assert.equal(initial.round.start,round.start);
+  assert.equal(initial.run.end,end);
+  assert.ok(Date.parse(cloudflare.measuredAt)>Date.parse(initial.measuredAt));
+  assert.deepEqual([daily.start,daily.end],[midnight,end]);
+  assert.deepEqual([run.start,run.end,run.project.requests],[start,end,1000]);
+  assert.deepEqual([round.start,round.end,round.project.requests],[attempt,end,1000]);
+  assert.deepEqual(run.slices.map(w=>[w.start,w.end]),[[start,midnight],[midnight,end]]);
+  assert.deepEqual(round.slices.map(w=>[w.start,w.end]),[[attempt,midnight],[midnight,end]]);
+  const summary=renderUsage({cloudflare});
+  assert.match(summary,/42.*2.*benchmark/);
+  assert.match(summary,/首次.*复查/);
+  assert.ok(summary.includes(midnight));
+});
+
+test('账户摄入只取同日已核实的账单总用量，不能取计费净额、事件数或月度聚合',async t=>{
+  const args=['--until','2026-03-04T00:00:00Z'];
+  const result=await usage(t,'billing',null,args);
+  assert.equal(result.daily.account.ingestionBytes,250_000_000);
+  assert.equal(result.daily.account.ingestionPercent,50);
+  assert.equal(result.daily.project.ingestionBytes,null);
+  assert.match(renderUsage({cloudflare:result}),/250000000 B.*50.00%.*250 MB/);
+  const over=await usage(t,'billing-over',null,args);
+  assert.match(renderUsage({cloudflare:over}),/超出/);
+  for (const mode of ['month','account','events','duplicate','incomplete']) {
+    const value=await usage(t,'billing-'+mode,null,args);
+    assert.equal(value.complete,false,mode);
+    assert.equal(value.daily.account.ingestionBytes,null);
+    assert.equal(value.daily.account.requests,2000);
+  }
+});
+
+test('隔离验收覆盖经过的完整 UTC 日，并继续单独记录实际运行截止点',async t=>{
+  const start='2026-03-03T23:35:20Z', end='2026-03-04T00:07:00Z';
+  const data=await usage(t,'full',null,['--run-since',start,'--until',end,'--full-days']);
+  assert.deepEqual(data.days.map(w=>[w.start,w.end]),[
+    ['2026-03-03T00:00:00Z','2026-03-04T00:00:00Z'],['2026-03-04T00:00:00Z','2026-03-05T00:00:00Z']]);
+  assert.equal(data.run.end,end);
+  assert.equal(renderUsage({cloudflare:data}).match(/D1 存储样本/g).length,2);
+  assert.equal(data.days[0].account.storageSample.latest,'2026-03-03T23:50:00Z');
+});
+
+async function audit(t) {
+  const root=await mkdtemp(join(tmpdir(),'audit-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const start='2026-03-03T00:00:00Z',end='2026-03-04T00:00:00Z';
+  const cloudflare=await usage(t,'billing',null,['--until',end,'--recheck-after','1']);
+  const dir=join(root,'costs');
+  await mkdir(dir);
+  const sources=[];
+  const estimates={};
+  const group=(requests,queries,rowsRead,rowsWritten)=>({requests,queries,rowsRead,rowsWritten});
+  async function stage(attempt,platform,events) {
+    const env={...process.env,GITHUB_RUN_ID:'42',GITHUB_RUN_ATTEMPT:String(attempt),
+      NIXCACHE_SYSTEM:platform,RUNNER_TEMP:root,NIXCACHE_OPERATIONS:join(root,'ops.private')};
+    await writeFile(env.NIXCACHE_OPERATIONS,events.map(([route,queries,read,written,retry=false])=>JSON.stringify({
+      at:Date.parse(start)+1000,route:'/v1/'+route,kind:'worker',status:200,d1:{queries,read,written},retry,key:token
+    })).join('\n'));
+    await execute('node',['actions/report/cost.mjs','build'],{env});
+    const cost=await readFile(join(root,'cost-build.json'),'utf8');
+    sources.push({runId:42,attempt,stage:'build',platform});
+    await writeFile(join(dir,'cost-'+sources.length+'.json'),cost);
+    return cost;
+  }
+  const first=await stage(1,'aarch64-darwin',[['reuse',4,400,10],['index',3,700,0]]);
+  await writeFile(join(dir,'cost-reused.json'),first);
+  await stage(1,'x86_64-linux',[['publish',6,2500,145],['publish',3,100,20,true]]);
+  await stage(2,'x86_64-linux',[['renew',4,700,19],['verify',1,200,0],['gc',2,400,6]]);
+  Object.assign(estimates,{reuse:group(1,4,400,8),index:group(1,3,700,0),publish:group(1,6,2500,145),
+    retry:group(1,3,100,20),renewal:group(1,4,700,19),verify:group(1,1,200,0),cleanup:group(1,2,400,6)});
+  const plan={scope:'daily',start,end,target:'production',accountDatabases:2,sources,estimates,notes:token,
+    project:{cpuP99Ms:2,storageBytes:40_000_000},account:{ingestionBytes:200_000_000}};
+  const report=join(root,'usage.json'), config=join(root,'plan.json');
+  const check=async(ok=true)=>{
+    await writeFile(report,JSON.stringify({cloudflare}));
+    await writeFile(config,JSON.stringify(plan));
+    const result=await execute('node',['actions/report/reconcile.mjs',report,dir,config]).catch(e=>e);
+    assert.equal(result.code??0,ok?0:1,result.stderr);
+    const raw=await readFile(report,'utf8');
+    const output=JSON.parse(raw);
+    const summary=renderUsage(output);
+    assert.ok(!(raw+summary+result.stdout+result.stderr).includes(token));
+    return {summary,...output.cloudflare.reconciliation};
+  };
+  return {check,cloudflare,plan,dir};
+}
+
+test('并行、重复附件和重跑分别核对，登记写行按实测与预估对照，重试不重计',async t=>{
+  const {check}=await audit(t);
+  const result=await check();
+  assert.equal(result.verdict,'within');
+  assert.deepEqual(result.groups.reuse.rowsWritten,{expected:8,actual:10,absolute:2,relativePercent:25});
+  assert.equal(result.groups.index.rowsWritten.relativePercent,null);
+  assert.equal(result.groups.publish.rowsWritten.actual,145);
+  assert.equal(result.groups.retry.rowsWritten.actual,20);
+  assert.deepEqual([result.succeeded,result.failed,result.retried],[7,0,1]);
+  assert.equal(result.project.queries.actual,23);
+  assert.equal(result.project.rowsWritten.expected,198);
+  assert.equal(result.project.rowsWritten.actual,200);
+  assert.equal(result.project.requests.actual,7);
+  assert.equal(result.unattributed.rowsRead,0);
+  assert.equal(result.other.requests,1993);
+  assert.equal(result.project.cpuP99Ms.relativePercent,25);
+  assert.equal(result.project.storageBytes.absolute,10_000_000);
+  assert.equal(result.account.ingestionBytes.relativePercent,25);
+  assert.equal(result.account.requests.actual,2000);
+  assert.equal(result.account.requests.expected,null);
+  assert.match(result.summary,/账户合计.*共享摄入.*200000000.*250000000/);
+  assert.match(result.summary,/复用登记.*写行.*8.*10.*2.*25/);
+  assert.match(result.summary,/无法归因/);
+});
+
+test('正式验收拒绝采样、错窗、项目其他流量、缺项、缺来源、重复冲突和超额',async t=>{
+  const {cloudflare:cf,plan,check,dir}=await audit(t);
+  const {daily:d}=cf;
+  const cases=[
+    [d.account,'workerSampleInterval',2,'sampled'],
+    [d.project,'d1SampleInterval',null,'sampled'],
+    [d.project,'requests',8,'unattributed'],
+    [d.account,'ingestionBytes',null,'ingestion'],
+    [cf.initial.daily,'start','2026-03-03T00:00:01Z','window'],
+    [cf,'measuredAt',cf.initial.measuredAt,'window'],
+    [d.project,'cpuP99Ms',null,'metrics'],
+    [d.account,'storageSample',null,'storage'],
+    [plan,'accountDatabases',3,'storage'],
+    [plan.estimates.index,'rowsWritten',undefined,'forecast'],
+    [plan,'sources',plan.sources.slice(1),'sources'],
+    [plan,'target','benchmark','window'],
+    [plan,'scope','run','window'],
+    [d.account,'ingestionBytes',250_000_001,'over'],
+    [d.project,'rowsWritten',50_001,'over'],
+  ];
+  for (const [obj,key,value,reason] of cases) {
+    const saved=obj[key];
+    obj[key]=value;
+    const result=await check(false);
+    assert.ok(result.reasons.includes(reason),key);
+    assert.match(result.summary,/未通过|不能判定/);
+    obj[key]=saved;
+  }
+  const clone=JSON.parse(await readFile(join(dir,'cost-1.json')));
+  clone.rows[0].rowsWritten=0;
+  await writeFile(join(dir,'cost-reused.json'),JSON.stringify(clone));
+  const result=await check(false);
+  assert.ok(result.reasons.includes('sources'));
+  assert.equal(result.groups.reuse.rowsWritten.actual,null);
+});
+
+test('日常附带用量失败时保留部分结果并仅告警',async t=>{
+  const result=await usage(t,'action-error');
+  assert.equal(result.complete,false);
+  assert.equal(result.run.project.requests,1000);
+  assert.equal(result.daily.account.requests,null);
+});
+
+test('正式整次运行核对跨日分段，分日数据矛盾或范围有缺口均不能判定',async t=>{
+  const {cloudflare:cf,plan,check}=await audit(t);
+  plan.scope='run';
+  const midnight=plan.start;
+  plan.start='2026-03-02T23:50:00Z';
+  plan.end='2026-03-03T00:50:00Z';
+  for (const data of [cf,cf.initial]) {
+    data.runId=42;
+    data.attempt=2;
+    const first={...data.daily,start:plan.start,end:midnight};
+    for (const scope of ['project','account']) {
+      first[scope]={...data.daily[scope],requests:0,queries:0,readQueries:0,writeQueries:0,rowsRead:0,rowsWritten:0,
+        cpuP50Ms:null,cpuP99Ms:null};
+    }
+    data.run={...data.daily,start:plan.start,end:plan.end,slices:[first,{...data.daily,end:plan.end}]};
+    const beforeDay={...structuredClone(data.daily),start:'2026-03-02T00:00:00Z',end:midnight};
+    for (const scope of ['project','account']) {
+      Object.assign(beforeDay[scope].storageSample,{earliest:before(midnight,10),latest:before(midnight,10)});
+    }
+    data.days=[beforeDay,data.daily];
+  }
+  assert.equal((await check()).verdict,'within');
+  cf.run.slices[0].project.rowsRead=1;
+  assert.ok((await check(false)).reasons.includes('metrics'));
+  cf.run.slices.shift();
+  assert.ok((await check(false)).reasons.includes('window'));
 });

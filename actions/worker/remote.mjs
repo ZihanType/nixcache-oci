@@ -151,6 +151,23 @@ async function deploy(text, fresh) {
   step = '部署预构建产物';
   cf(['deploy', '--prebuilt', '--no-provision'], credentials);
   assert.equal(await inspect(text, false, true), false);
+  step = '回读 Worker 观测采样、隐私和去向';
+  const worker = JSON.parse(cf(['workers', 'get', name], credentials));
+  assert.equal(worker.name, name);
+  assert.equal(worker.logpush, false);
+  assert.deepEqual(worker.tail_consumers ?? [], []);
+  const { enabled, redact_query_string, logs, traces } = worker.observability;
+  assert.equal(enabled, true);
+  assert.equal(redact_query_string, true);
+  assert.equal(logs.invocation_logs, true);
+  // 与正式部署配置一致。采样变更须更新检查和核对记录，保留目标、时间和实际采样率。
+  for (const [stream, rate] of [[logs, 1], [traces, 0.1]]) {
+    assert.equal(stream.enabled, true);
+    assert.equal(stream.head_sampling_rate, rate);
+    assert.equal(stream.persist, true);
+    assert.deepEqual(stream.destinations ?? [], []);
+  }
+  console.log('production · '+new Date().toISOString()+' 回读 Logs 100%，Traces 10%，隐藏查询参数，仅在 Cloudflare 保存。');
   console.log('迁移完成，已复核线上 Worker 域名及全部绑定');
 }
 

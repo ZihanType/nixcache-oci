@@ -45,15 +45,19 @@ fn journal() -> Option<&'static Mutex<File>> {
         .as_ref()
 }
 
-pub async fn worker(request: RequestBuilder, route: Route) -> Result<Response, Error> {
-    send(request, Some(route.into())).await
+pub async fn worker(request: RequestBuilder, route: Route, retry: bool) -> Result<Response, Error> {
+    send(request, Some(route.into()), retry).await
 }
 
 pub(super) async fn registry(request: RequestBuilder) -> Result<Response, Error> {
-    send(request, None).await
+    send(request, None, false).await
 }
 
-async fn send(builder: RequestBuilder, route: Option<&str>) -> Result<Response, Error> {
+async fn send(
+    builder: RequestBuilder,
+    route: Option<&str>,
+    retry: bool,
+) -> Result<Response, Error> {
     let Some(file) = journal() else {
         return builder.send().await;
     };
@@ -91,7 +95,7 @@ async fn send(builder: RequestBuilder, route: Option<&str>) -> Result<Response, 
         let header = result.as_ref().ok()?.headers().get("x-nixcache-d1")?;
         from_slice::<Cost>(header.as_bytes()).ok()
     });
-    let event = json!({"at":started, "ms":clock.elapsed().as_millis(), "kind":kind, "route":route, "key":key, "status":status, "d1":d1});
+    let event = json!({"at":started, "ms":clock.elapsed().as_millis(), "kind":kind, "route":route, "retry":retry, "key":key, "status":status, "d1":d1});
     if let Ok(mut bytes) = to_vec(&event) {
         bytes.push(b'\n');
         if !file

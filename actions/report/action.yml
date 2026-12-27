@@ -93,17 +93,39 @@ runs:
         case "$KIND" in
           usage)
             args=()
+            costs="$RUNNER_TEMP/nixcache-costs"
+            report="$RUNNER_TEMP/usage-report.json"
             if [[ "$MEASURE_ROUND" == true ]]; then
-              start=$(env -u NIXCACHE_ANALYTICS_TOKEN -u CLOUDFLARE_ACCOUNT_ID -u NIXCACHE_D1_ID gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" --jq .run_started_at 2>/dev/null || true)
-              args+=(--since "$start")
+              github=(env -u NIXCACHE_ANALYTICS_TOKEN -u CLOUDFLARE_ACCOUNT_ID -u NIXCACHE_D1_ID -u NIXCACHE_BILLING_TOKEN gh)
+              attempts="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts"
+              start=$("${github[@]}" api "$attempts/$GITHUB_RUN_ATTEMPT" --jq .run_started_at 2>/dev/null || true)
+              first="$start"
+              if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+                first=$("${github[@]}" api "$attempts/1" --jq .run_started_at 2>/dev/null || true)
+              fi
+              args+=(--since "$start" --run-since "$first")
+              mkdir -p "$costs"
+              "${github[@]}" run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+                --pattern 'nixcache-cost-*-attempt-*' --dir "$costs" >/dev/null 2>&1 ||
+                echo '::warning::未取得全部阶段成本。'
             fi
-            env -u GITHUB_TOKEN nixcache usage "${args[@]}" --output "$RUNNER_TEMP/usage-report.json" ;;
+            status=0
+            env -u GITHUB_TOKEN nixcache usage "${args[@]}" --output "$report" || status=$?
+            if [[ "$MEASURE_ROUND" == true ]]; then
+              if (( status )); then echo '::warning::附带用量不完整。'; fi
+              env -u GITHUB_TOKEN -u NIXCACHE_ANALYTICS_TOKEN -u NIXCACHE_BILLING_TOKEN \
+                node "$GITHUB_ACTION_PATH/reconcile.mjs" "$report" "$costs" ||
+                echo '::warning::未能核对阶段成本。'
+            else
+              exit "$status"
+            fi ;;
           inventory)
             args=()
             if [[ -n "$REQUEST_BUDGET" ]]; then
               args+=(--request-budget "$REQUEST_BUDGET")
             fi
             umask 077
+            export NIXCACHE_OPERATIONS="$RUNNER_TEMP/inventory.private"
             report="$RUNNER_TEMP/ghcr-storage-report"
             status=0
             bash "$GITHUB_ACTION_PATH/../private-run.sh" inventory nixcache inventory "${args[@]}" --output "$report.json" || status=$?
@@ -134,3 +156,19 @@ runs:
         path: ${{ runner.temp }}/inventory-diagnostic.enc
         retention-days: 7
         if-no-files-found: ignore
+
+    - name: 汇总本阶段的匿名成本
+      id: cost
+      if: always() && inputs.kind == 'inventory'
+      continue-on-error: true
+      shell: bash
+      run: node "$GITHUB_ACTION_PATH/../report/cost.mjs" "inventory"
+    - name: 保存用量核对依据
+      if: always() && steps.cost.outcome == 'success'
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-cost-inventory-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/cost-inventory.json
+        retention-days: 30
+        if-no-files-found: warn

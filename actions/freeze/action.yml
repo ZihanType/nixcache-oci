@@ -88,3 +88,19 @@ runs:
         path: ${{ runner.temp }}/snapshot.enc
         retention-days: 2
         if-no-files-found: error
+
+    - name: 汇总本阶段的匿名成本
+      id: cost
+      if: always() && env.NIXCACHE_OBSERVE == 'true'
+      continue-on-error: true
+      shell: bash
+      run: node "$GITHUB_ACTION_PATH/../report/cost.mjs" "${{ inputs.retry == 'true' && 'restore' || 'freeze' }}"
+    - name: 保存用量核对依据
+      if: always() && steps.cost.outcome == 'success'
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-cost-${{ inputs.retry == 'true' && 'restore' || 'freeze' }}-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/cost-${{ inputs.retry == 'true' && 'restore' || 'freeze' }}.json
+        retention-days: 30
+        if-no-files-found: warn

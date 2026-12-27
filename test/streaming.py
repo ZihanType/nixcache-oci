@@ -130,7 +130,8 @@ def check_streaming(binary, env, downloads, packages):
         manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
             runAttempt=env["GITHUB_RUN_ATTEMPT"], inputId=identity.read_text(), targets=dry("b") + dry("large") + dry("burst"))))
         session = root / "session"
-        worker = dict(env, NIXCACHE_SIGNING_KEY_FILE=secret, NIXCACHE_INPUT_ID=identity.read_text())
+        worker = dict(env, NIXCACHE_SIGNING_KEY_FILE=secret, NIXCACHE_INPUT_ID=identity.read_text(),
+                      NIXCACHE_OPERATIONS=str(root/"operations.private"), RUNNER_TEMP=str(root))
         with proxy(binary, env) as (url, query), proxy(binary, worker, "--build-targets", manifest, "--build-session", session):
             hook = (session / "hook").read_text().strip()
             name = Path(early).name[:32] + ".narinfo"
@@ -203,6 +204,15 @@ def check_streaming(binary, env, downloads, packages):
             assert query(name) == 200, "收尾后仍能读取生产缓存"
             # 提交响应可能在依赖尚未补齐时即返回，或因丢包晚于真正可读时间。
             assert readable >= result["observedAtMs"]
+            subprocess.run(["node", "actions/report/cost.mjs", "build"], env=worker, check=True)
+            public = (root / "cost-build.json").read_text()
+            assert all(v not in public for v in ("/nix/store/", "private-", "sha256:", worker["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]))
+            costs = json.loads(public)["rows"]
+            # 同一份提交丢失一次响应。回复未知，实际的重发和初次成本不得相互覆盖。
+            assert sum(row["requests"] for row in costs if row["retry"]) == 1
+            assert any(row["group"] == "publish" and row["retry"] for row in costs)
+            assert any(row["group"] == "index" for row in costs)
+            assert any(row["queries"] is None for row in costs if not row["retry"])
             print("乙首次查询命中", readable - result["observedAtMs"], "ms，排空",
                   summary["finishedAtMs"] - summary["startedAtMs"], "ms")
 
@@ -322,7 +332,14 @@ def check_order(binary, env, check, registry_reads):
             for category, method, prefix in [("manifest", None, "manifests/"), ("head","HEAD","blobs/"), ("download","GET","blobs/")]:
                 expected = [path for op,path in registry_reads if path.startswith(prefix) and (method is None or method==op)]
                 assert total[category] == len(expected) and total[category+"Unique"] == len(set(expected)), category
-            cost = {key:total[key] for key in ("worker","queries","read","written")}
+            subprocess.run(["node", "actions/report/cost.mjs", "build"], env=env, check=True)
+            rows = json.loads((run/"cost-build.json").read_text())["rows"]
+            # 把对外汇总交给回环网关，按三次真实尝试逐项比对，取值不依赖分批方案。
+            cost = {key:sum(row[field] for row in rows) for key,field in
+                    [("worker","requests"), ("queries","queries"), ("read","rowsRead"), ("written","rowsWritten")]}
+            assert all(n == total[key] for key,n in cost.items())
+            if label == "hit":
+                assert any(row["group"]=="reuse" and row["rowsWritten"]>0 for row in rows)
             assert all(sum(phase[key] for phase in metrics["phases"].values()) == n for key,n in cost.items())
             print(json.dumps(dict(attempt=attempt,cost=cost,scenario=label,registrationMs=metrics["registrationMs"],
                                   startupMs=metrics["startupMs"],traversalMs=metrics["traversalMs"],indexMs=metrics["indexMs"],

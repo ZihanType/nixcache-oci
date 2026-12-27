@@ -71,3 +71,19 @@ runs:
         if [[ "$OPERATION" == start && -n "$NIXCACHE_BUILD_TARGETS" ]]; then
           printf 'NIXCACHE_BUILD_SESSION=%s/nixcache-build\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
         fi
+
+    - name: 汇总本阶段的匿名成本
+      id: cost
+      if: always() && inputs.operation == 'stop' && env.NIXCACHE_OBSERVE == 'true' && env.NIXCACHE_SYSTEM != ''
+      continue-on-error: true
+      shell: bash
+      run: node "$GITHUB_ACTION_PATH/../report/cost.mjs" "build"
+    - name: 保存用量核对依据
+      if: always() && steps.cost.outcome == 'success'
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-cost-build-${{ env.NIXCACHE_SYSTEM }}-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/cost-build.json
+        retention-days: 30
+        if-no-files-found: warn

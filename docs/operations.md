@@ -283,7 +283,7 @@ steps:
 
 `nixcache-metadata` 将 [Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/) 的调用日志采样率设为 100%，将 [Workers Traces](https://developers.cloudflare.com/workers/observability/traces/) 的采样率设为 10%。两者都保存在 Cloudflare，隐藏 URL 查询参数，未配置外部接收方。不要将令牌、请求正文、私有路径或签名材料写入日志。追踪用于排查慢请求，不能用采样条数推算精确的 D1 查询或写入量。
 
-部署后，在对应账户下运行 `cf workers get nixcache-metadata`，核对 `observability.logs` 和 `observability.traces` 的 `enabled`、`persist`、`head_sampling_rate`，确认 `redact_query_string` 已开启。旧版部署配置可能覆盖控制台设置。日志和追踪共用[账户观测用量](https://developers.cloudflare.com/observability/pricing/)，与 D1 读写行数分开统计。
+部署完成后，Action 通过 [cf 回读 Worker](https://developers.cloudflare.com/api/workers/methods/get/)，检查采样、持久化、调用日志、查询参数隐藏及外发目的地，记录生产目标和 UTC 核对时间。调整采样前应保留旧值、目标、版本、生效起止时间，修改正式配置及同版本的回读断言。人工核对时，在对应账户下运行 `cf workers get nixcache-metadata`，核对 `observability.logs` 和 `observability.traces` 的 `enabled`、`persist`、`head_sampling_rate`，确认 `redact_query_string` 已开启。旧版部署配置可能覆盖控制台设置。日志和追踪共用[账户观测用量](https://developers.cloudflare.com/observability/pricing/)，与 D1 读写行数分开统计。
 
 ## 构建观测与免费额度
 
@@ -305,12 +305,12 @@ GHCR 清单读取、正文 HEAD 和正文下载分别记录请求总数和不同
 
 `nixcache report overview --days 14 --html cache.html` 同时显示用途、平台、路径数、未压缩字节、时间分位数、上传量、存储和额度。使用相同报告内的运行与尝试编号匹配本轮窗口，按同一平台、输入组和缓存组对照多轮样本。缓存组核对捕获范围内的构建前覆盖和本地已有路径。分组序号仅在当前报告内有效。评估并发、合批和最大等待时间时同时核对样本数、整轮耗时与账户余量。
 
-独立统计作业向 `actions/report` 传入 `kind: usage`、`analytics-token`、`account-id`、`database-id` 和可选的 `worker-name`，对应原生命令 `nixcache usage --output usage-report.json` 的 `NIXCACHE_ANALYTICS_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`、`NIXCACHE_D1_ID`、`NIXCACHE_WORKER_NAME`。Worker 默认名为 `nixcache-metadata`。令牌只对目标账户授予 [Account Analytics Read](https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/api-token-auth/)。统计只查询 GraphQL，无需 D1 数据库清单或 SQL 权限。构建附带统计在验收后的独立作业启用 `measure-round: 'true'` 和 `continue-on-error: true`，使用 `actions: read` 读取当前尝试起点，相当于传入 `--since <RFC3339时刻>`。时间范围截止到统计开始，按秒查询，可能包含排队和并行请求。独立统计发生采集失败时保留部分报告并返回非零。
+独立统计作业向 `actions/report` 传入 `kind: usage`、`analytics-token`、`account-id`、`database-id` 和可选的 `worker-name`，对应原生命令 `nixcache usage --output usage-report.json` 的 `NIXCACHE_ANALYTICS_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`、`NIXCACHE_D1_ID`、`NIXCACHE_WORKER_NAME`。Worker 默认名为 `nixcache-metadata`。令牌只对目标账户授予 [Account Analytics Read](https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/api-token-auth/)。日常统计只查询 GraphQL，无需 D1 数据库清单或 SQL 权限。构建附带统计在验收后的独立作业启用 `measure-round: 'true'` 和 `continue-on-error: true`，使用 `actions: read` 读取首次和当前尝试起点，相当于传入 `--run-since` 与 `--since`。时间范围截止到统计开始，按秒查询，可能包含排队和并行请求。独立统计发生采集失败时保留部分报告并返回非零。
 
-使用 [Workers Analytics](https://developers.cloudflare.com/cloudflare-for-platforms/workers-for-platforms/configuration/observability/#analytics) 的 `workersInvocationsAdaptive` 请求总数及 CPU P50、P99（微秒转毫秒），[D1 Analytics](https://developers.cloudflare.com/d1/observability/metrics-analytics/) 的 `d1AnalyticsAdaptiveGroups` 读写行数。账户查询不加项目筛选，项目分别按脚本名和数据库 UUID 查询。UTC 当日和构建窗口独立展示，数据可能有[采样](https://developers.cloudflare.com/analytics/graphql-api/sampling/)、延迟和同窗口内其他访问。缺字段、空响应、权限不足均标未知，明确的零请求无 CPU 样本。
+使用 [Workers Analytics](https://developers.cloudflare.com/cloudflare-for-platforms/workers-for-platforms/configuration/observability/#analytics) 的 `workersInvocationsAdaptive` 请求总数及 CPU P50、P99（微秒转毫秒），[D1 Analytics](https://developers.cloudflare.com/d1/observability/metrics-analytics/) 的 `d1AnalyticsAdaptiveGroups` 读写查询数与读写行数。账户查询不加项目筛选，项目分别按脚本名和数据库 UUID 查询。UTC 当日和构建窗口独立展示，数据可能有[采样](https://developers.cloudflare.com/analytics/graphql-api/sampling/)、延迟和同窗口内其他访问。缺字段、空响应、权限不足均标未知，明确的零请求无 CPU 样本。
 
 D1 存储从统计开始时刻往前查 24 小时，跨 UTC 零点也能取到最近样本。`d1StorageAdaptiveGroups` 按库和采样时刻分组，每库仅取最新一组的 `max.databaseSizeBytes`。账户汇总观测到的各库，项目仅计指定 UUID 的库。各库采样时间可能不同，可能漏掉新库或包含已删除的库。实时总量和剩余额度未知。
 
 附件的 `cloudflare.daily.account.storageSample` 和 `cloudflare.daily.project.storageSample` 记录字节数、相对存储上限的百分比、观测库数及入选样本的最早和最晚 UTC 时刻。整轮窗口不重复统计存储。`complete` 只表示已取得所列指标。查不到项目库、同库同刻数值冲突、响应无效或达到当前账户的[单页上限](https://developers.cloudflare.com/analytics/graphql-api/features/discovery/settings/)（10000 条，可能截断）时，存储标为 `null`，独立统计失败。明确返回的零字节是有效样本。
 
-[Workers Free](https://developers.cloudflare.com/workers/platform/limits/) 每日 100000 请求，单次 CPU 上限 10 ms。[D1 Free](https://developers.cloudflare.com/d1/platform/pricing/) 每日读取 500 万行、写入 10 万行。[存储上限](https://developers.cloudflare.com/d1/platform/limits/) 为单库 500 MB、账户 5 GB，按十进制字节折算。窗口流量百分比以一天额度作参照，跨 UTC 零点时不能视为某天的实际占比。项目数据不代表账户余额。用量附件只保存数值和时段，保留 30 天。
+[Workers Free](https://developers.cloudflare.com/workers/platform/limits/) 每日 100000 请求，单次 CPU 上限 10 ms。[D1 Free](https://developers.cloudflare.com/d1/platform/pricing/) 每日读取 500 万行、写入 10 万行。[存储上限](https://developers.cloudflare.com/d1/platform/limits/) 为单库 500 MB、账户 5 GB，按十进制字节折算。窗口流量百分比以一天额度作参照，跨 UTC 零点时不能视为某天的实际占比。项目数据不代表账户余额。用量附件只保留公开分组和汇总，保留 30 天。固定窗口、复查、成本估算、共享摄入与独立验收见[免费额度核对](usage.md)。

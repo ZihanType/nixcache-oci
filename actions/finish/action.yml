@@ -107,3 +107,19 @@ runs:
         path: ${{ runner.temp }}/observation.enc
         retention-days: 30
         if-no-files-found: warn
+
+    - name: 汇总本阶段的匿名成本
+      id: cost
+      if: always() && env.NIXCACHE_OBSERVE == 'true' && steps.finish.outputs.retry != 'true'
+      continue-on-error: true
+      shell: bash
+      run: node "$GITHUB_ACTION_PATH/../report/cost.mjs" "renewal"
+    - name: 保存用量核对依据
+      if: always() && steps.cost.outcome == 'success'
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-cost-renewal-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/cost-renewal.json
+        retention-days: 30
+        if-no-files-found: warn

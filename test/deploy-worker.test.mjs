@@ -34,7 +34,12 @@ const args = process.argv.slice(2);
 const task = args.slice(0,3).join(' ');
 const sql = args.at(-1);
 const changes = process.env.HOME + '/changes';
-if (task === 'workers secrets list') {
+if (task === 'workers get nixcache-metadata') {
+  console.log(JSON.stringify({name:'nixcache-metadata',modified_on:'2026-10-05T00:00:00Z',logpush:false,tail_consumers:[],
+    observability:{enabled:true,redact_query_string:mode!=='leak',
+      logs:{enabled:true,head_sampling_rate:1,invocation_logs:true,persist:true},
+      traces:{enabled:true,head_sampling_rate:mode==='rate'?1:0.1,persist:true,destinations:mode==='external'?['private-test-token']:[]}}}));
+} else if (task === 'workers secrets list') {
   console.log(JSON.stringify(mode === 'maintenance' ? [{name:'NIXCACHE_MAINTENANCE'}] : []));
 } else if (args[1] === 'query') {
   if (mode === 'denied') process.exit(1);
@@ -161,6 +166,17 @@ test('本机管理员入口也要核对发行包并执行真实的本地预检',
   assert.match(local, /GITHUB_ACTIONS/);
   assert.match(local, /install\.mjs[\s\S]+npm ci[\s\S]+preflight\.mjs[\s\S]+remote\.mjs/);
   assert.doesNotMatch(local, /d1 create|auth token|NIXCACHE_MAINTENANCE/);
+});
+
+test('部署后回读日志和追踪，采样率、隐私或去向错误都不能宣告成功',t=>{
+  const args={EXPECTED_FRESH:'false',BACKUP_ID:'13',GITHUB_TOKEN:'private-test-token'};
+  for (const mode of ['leak','rate','external']) {
+    const result=fixture(t).run('deploy',mode,args);
+    assert.notEqual(result.status,0,mode);
+    assert.match(result.stderr,/观测/);
+  }
+  const result=fixture(t).run('deploy','existing',args);
+  assert.match(result.stdout,/production.*100%.*10%/);
 });
 
 test('只有旧服务缺少修复绑定可经同轮备份升级，部署后必须完整回读', t => {

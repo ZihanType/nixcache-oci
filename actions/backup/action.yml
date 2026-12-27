@@ -28,6 +28,7 @@ runs:
       env:
         NIXCACHE_REPO: ${{ inputs.repo }}
         NIXCACHE_METADATA_URL: ${{ inputs.metadata-url }}
+        NIXCACHE_OPERATIONS: ${{ runner.temp }}/backup.private
         NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
         NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
       run: nixcache backup --output "$RUNNER_TEMP/nixcache-backup.enc"
@@ -39,3 +40,19 @@ runs:
         path: ${{ runner.temp }}/nixcache-backup.enc
         retention-days: 30
         if-no-files-found: error
+
+    - name: 汇总本阶段的匿名成本
+      id: cost
+      if: always()
+      continue-on-error: true
+      shell: bash
+      run: node "$GITHUB_ACTION_PATH/../report/cost.mjs" "backup"
+    - name: 保存用量核对依据
+      if: always() && steps.cost.outcome == 'success'
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-cost-backup-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/cost-backup.json
+        retention-days: 30
+        if-no-files-found: warn

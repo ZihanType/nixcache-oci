@@ -23,11 +23,11 @@ use nixcache_ghcr::create_tokio_reqwest_client;
 use serde_json::to_string_pretty;
 use tracing_subscriber::fmt;
 
-#[cfg(feature = "test-ghcr")]
-use nixcache::publish::{Publication, Publisher, save_evidence};
-
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
+
+#[cfg(feature = "test-ghcr")]
+use nixcache::publish::{Publication, Publisher, save_evidence};
 
 fn main() {
     #[cfg(unix)]
@@ -59,7 +59,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             | Commands::Recover(_)
             | Commands::Metadata { .. }
             | Commands::Inventory { .. }
-            | Commands::Usage { .. }
+            | Commands::Usage(_)
             | Commands::Gc(_)
             | Commands::Capture { .. }
             | Commands::FinishRound { .. }
@@ -114,7 +114,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 .await?;
             println!("{{\"entries\":{}}}", index.entries.len());
         }
-        Commands::Usage { output, since } => usage::run(&output, since.as_deref()).await?,
+        Commands::Usage(args) => usage::run(args).await?,
         Commands::Inventory {
             read,
             request_budget,

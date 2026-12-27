@@ -281,7 +281,7 @@ fn summarize(
             }
             usage.push(
                 json!({"day":day,"run":run,"attempt":row["_attempt"].as_u64(),
-                "daily":daily,"round":round}),
+                "daily":daily,"round":round,"fullRun":window(&cf["run"])}),
             );
         } else if row.get("uploads").is_some() {
             let u = &row["uploads"];
