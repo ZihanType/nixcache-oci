@@ -17,6 +17,10 @@ env NIXCACHE_BIN="$target/debug/nixcache" npm test
 
 `worker-build` 编译 Wasm，`cf build` 经 Cloudflare Vite 插件装配。测试使用随机数据库 UUID 和临时目录，通过 [cf d1 migrations apply](https://developers.cloudflare.com/d1/reference/migrations/) 显式指定 `--local`，应用本目录的 `migrations/`。然后启动 `cf dev --mode test`，只在回环地址服务。测试密钥按次生成，只有测试入口模拟 GitHub 的公钥地址。无需 Cloudflare 凭据、真实仓库令牌或远端资源。
 
+## 部署
+
+使用[通用部署 Action](../../actions/worker/action.yml)及[操作手册](../../docs/operations.md#部署元数据服务)。编译 Wasm 并安装锁定依赖后，在仓库根目录执行 `node test/worker-preflight.mjs`。预检使用临时 UUID、隔离本地 D1 和公开测试绑定。生产部署不传入测试 JWKS、访问 GHCR 的凭据或任何私钥。
+
 ## 接入受信工作流
 
 普通构建作业赋予 `id-token: write`，使用 GitHub 提供的 [OIDC 令牌请求地址和作业凭据](https://docs.github.com/en/actions/reference/security/oidc)。部署与数据库管理凭据留在独立部署作业。下表中 Worker 侧变量由 `cloudflare.config.ts` 装配。
@@ -26,6 +30,7 @@ env NIXCACHE_BIN="$target/debug/nixcache" npm test
 | `NIXCACHE_D1_ID` | Worker | 已单独创建的数据库 UUID，绑定名为 `DB` |
 | `NIXCACHE_WORKFLOW_REF` | Worker | 受信工作流的完整引用，如 `owner/ci/.github/workflows/build.yml@refs/heads/main` |
 | `NIXCACHE_GC_WORKFLOW_REF` | Worker | 回收专用工作流的完整引用，如 `owner/ci/.github/workflows/gc.yml@refs/heads/main`。未配置时拒绝回收 |
+| `NIXCACHE_BACKUP_WORKFLOW_REFS` | Worker | 允许在 GC 后、手动或迁移前备份的工作流完整引用 JSON 数组 |
 | `NIXCACHE_REPORT_WORKFLOW_REF` | Worker | 只读盘点工作流的完整引用，如 `owner/ci/.github/workflows/report.yml@refs/heads/main`。与构建及回收工作流分开 |
 | `NIXCACHE_REPO` | 两端 | 目标缓存仓库，使用小写 `owner/repo` |
 | `NIXCACHE_PUBLIC_KEY` | 两端 | 固定的 Nix 缓存签名公钥。发布方从私钥推导公钥并核对，Worker 和只读代理分别验签 |

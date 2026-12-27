@@ -1,5 +1,5 @@
 //! 每份独立附件由已验签的生产索引和官方证据组成，公开日志只报告总数。
-use std::{collections::BTreeMap, error::Error, path::Path};
+use std::{collections::BTreeMap, error::Error, path::Path, result};
 
 use nixcache_core::{
     StoreHash,
@@ -11,14 +11,14 @@ use serde_json::to_vec;
 
 use crate::{artifact::seal_backup, env::Env, metadata::MaintenanceClient, receipt::trust};
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Result<T> = result::Result<T, Box<dyn Error>>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Backup {
-    pub repo: String,
-    pub public_key: String,
-    pub paths: BTreeMap<StoreHash, Saved>,
+    pub(crate) repo: String,
+    pub(crate) public_key: String,
+    pub(crate) paths: BTreeMap<StoreHash, Saved>,
 }
 
 impl Backup {
@@ -64,10 +64,13 @@ impl Backup {
     }
 }
 
-pub async fn run(output: &Path) -> Result<()> {
+pub async fn run(output: &Path, expect_empty: bool) -> Result<()> {
     let repo = canonical_repository(&Env::get("NIXCACHE_REPO").ok_or("缺少缓存目标")?)?;
     let client = &MaintenanceClient::new(&repo)?;
     let backup = Backup::read(|after| async move { Ok(client.backup(after).await?) }).await?;
+    if expect_empty && !backup.paths.is_empty() {
+        return Err("首次部署预期空库，实际存在缓存元数据".into());
+    }
     seal_backup(output, &to_vec(&backup)?)?;
     println!("已加密备份 {} 条元数据", backup.paths.len());
     Ok(())

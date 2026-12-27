@@ -35,6 +35,8 @@ nixcache init
 | Action | 职责 |
 | --- | --- |
 | [install](actions/install/action.yml) | 按发行清单校验并复用 `nixcache`，缺失或不匹配时下载 |
+| [worker](actions/worker/action.yml) | [预检并部署](docs/operations.md#部署元数据服务)固定版本的 Worker，核对独立 D1、维护标记与迁移 |
+| [backup](actions/backup/action.yml) | 以独立 OIDC 身份备份已发布的元数据，上传 30 天加密附件 |
 | [init](actions/init/action.yml) | 在独立工作流中建立空标记，核对包的私有性及匿名拉取权限 |
 | [proxy](actions/proxy/action.yml) | 启停 Runner 上的回环代理，按需启用后台上传，构建后排空通知 |
 | [capture](actions/capture/action.yml) | 排空本轮代理的通知，按已登记的目标补漏并保存加密回执 |
@@ -67,6 +69,7 @@ cargo nextest run --locked --workspace
 cargo test --locked --workspace --doc
 env RUSTFLAGS="--cfg nixcache_loom" cargo nextest run --locked -p nixcache-ghcr --features loom --test token_loom
 node --test test/*.test.mjs
+node test/worker-preflight.mjs
 bash test/test-e2e.sh
 ```
 

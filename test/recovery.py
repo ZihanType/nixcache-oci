@@ -131,6 +131,8 @@ def check_recovery(binary, env, check, packages, writes, tags, blobs, downloads,
         old = [revoked, active, later]
         # 真实运行通用 Action 的密封步骤，公开产物只能有独立认证的元数据密文。
         control("backup")
+        check("backup", "--output", root / "unexpected.enc", "--expect-empty", success=False)
+        assert not (root / "unexpected.enc").exists()
         action = Path("actions/backup/action.yml").read_text()
         command = action.split("      run: nixcache backup ")[1].splitlines()[0]
         assert "retention-days: 30" in action and "if-no-files-found: error" in action

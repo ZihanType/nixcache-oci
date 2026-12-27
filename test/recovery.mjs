@@ -28,14 +28,14 @@ test('只有授权的维护作业可独立取得认证加密的元数据备份',
     GITHUB_RUN_ATTEMPT: '1', NIXCACHE_ARTIFACT_KEY: randomBytes(32).toString('base64'),
     NIXCACHE_PUBLIC_KEY: trustedKey,
   };
-  const backup = path => execute(binary, ['backup', '--output', path], { env });
+  const backup = (path, ...args) => execute(binary, ['backup', '--output', path, ...args], { env });
   await assert.rejects(backup(join(root, 'build')), { code: 1 });
   for (const [workflow, event] of [['gc', 'schedule'], ['backup', 'workflow_dispatch'], ['deploy', 'workflow_dispatch']]) {
     claims.workflow_ref = 'example/ci/.github/workflows/' + workflow + '.yml@refs/heads/main';
     claims.event_name = event;
     const sealed = join(root, workflow + '.enc');
     const plain = join(root, workflow + '.json');
-    const { stdout, stderr } = await backup(sealed);
+    const { stdout, stderr } = await backup(sealed, ...(workflow === 'deploy' ? ['--expect-empty'] : []));
     for (const value of [env.NIXCACHE_ARTIFACT_KEY, trustedKey, env.NIXCACHE_REPO]) {
       assert.ok(!(stdout + stderr).includes(value));
       assert.ok(!(await readFile(sealed)).includes(value));

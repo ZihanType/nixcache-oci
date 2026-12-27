@@ -5,6 +5,7 @@ use nixcache_core::gc::RETENTION_DAYS;
 
 #[cfg(feature = "test-ghcr")]
 use crate::options::SigningKeyArgs;
+
 use crate::{
     artifact::Artifact,
     device::Device,
@@ -32,6 +33,9 @@ pub enum Commands {
     Backup {
         #[arg(long)]
         output: PathBuf,
+        /// 首次部署必须读到空库，发现已有条目则拒绝生成附件
+        #[arg(long)]
+        expect_empty: bool,
     },
     /// 管理员在本机隔离读写，恢复缓存并验收
     Recover(Recover),

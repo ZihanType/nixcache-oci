@@ -11,6 +11,24 @@
 - 启动构建代理时传入 `actions/proxy` 的 `signing-key`，原生代理使用 `NIXCACHE_SIGNING_KEY_FILE`。将可信 Nix 公钥独立存放在 `NIXCACHE_PUBLIC_KEY` 中，发布和验收均使用这份配置。读取端也需要配置可信公钥。不要从待验收回执中取出公钥并直接信任。
 - 初始化、捕获、发布和回收始终核实私有性，省略 `NIXCACHE_REQUIRE_PRIVATE` 或设为 `false` 也不能绕过写入保护。
 
+## 部署元数据服务
+
+1. 先核对[发行清单](releases.md#验证与发布顺序)。调用方使用单独的 `workflow_dispatch` 工作流，限受信主分支，与构建、GC、备份和初始化共用同一个工作流级互斥组。旧云资源保持原状。部署只需 `contents: read`、`actions: read`、`id-token: write`。管理员令牌只传给部署 Action，构建、维护和备份均不接收。
+2. 首次由管理员确认账号、workers.dev 子域和旧资源，使用锁定的 cf 单独执行 `cf d1 create --name nixcache-metadata`。记录该库 UUID。Worker 和 D1 都叫 `nixcache-metadata`。目标为 `https://nixcache-metadata.<子域>.workers.dev`。旧 Worker、旧域名和旧库不得复用。只允许首迁移使用尚无应用表的新库。库已有内容且服务缺失时停止，先由管理员核对中断原因和备份。
+3. 将[公开绑定](../crates/nixcache-worker/README.md#接入受信工作流)设为部署作业的环境变量。工作流引用须带仓库、文件名和完整分支引用。使用 Node.js 26 和 `ZihanType/nixcache-oci/actions/worker@v12.0.0`，传入 `account-id`、`api-token`。令牌仅限目标账号的 D1 元数据、读写和 Worker 脚本读写。默认 `operation: inspect` 先验证 SHA-256、版本、Wasm 和 SQL，运行 `cf build`、启动检查、禁止建库的预部署和两轮本地迁移，再只读确认远端数据库、服务名、域名、绑定及维护状态。读取成功不能证明写权限。
+4. 在同一作业内，若输出 `fresh` 为 `false`，须先调用[备份 Action](recovery.md#备份)并等待上传。随后再次调用部署 Action，指定 `operation: deploy`，将首次输出传给 `expected-fresh`，现有库还要把备份的 `artifact-id` 传给 `backup-id`。重跑时重新备份。无法确认备份、存在任何 Worker Secret、恢复会话未结束、库归属或任一绑定不符时中止。
+5. 远端迁移成功后须无待执行脚本，零行更新必须成功以确认 D1 写权限。复核维护标记后运行 `cf deploy --prebuilt --no-provision`。核对正式域名已启用、预览已关闭、绑定和迁移与清单一致。真实匿名读取必须返回 401，同一部署身份的 OIDC 备份读取必须成功。首次部署传入 `nixcache backup --output <临时加密附件> --expect-empty`，以退出状态确认备份中没有路径。任一验证失败均保持调度暂停，禁止继续删包、初始化或发放设备令牌。
+
+### 本机管理员部署
+
+若 CI 的 Cloudflare 令牌缺少权限，先关闭调度并排空旧任务，确认仅一名管理员在操作。检出已验证的工具发行标签，设置相同的公开绑定和 `CLOUDFLARE_ACCOUNT_ID`，使用本机已授权的 cf 登录。不要导出 OAuth 凭据或覆盖 API 地址。以下入口同样校验正式发行件并执行临时迁移和远端预检。
+
+```fish
+bash actions/worker/admin.sh inspect
+```
+
+仅当检查确认为独立空库时执行 `env EXPECTED_FRESH=true bash actions/worker/admin.sh deploy`。已有库须在停写后单独执行受信主分支的手动备份，等上传成功并核对本次附件。设置备份来源 `GITHUB_REPOSITORY`、`GITHUB_RUN_ID`、`GITHUB_RUN_ATTEMPT` 和 `BACKUP_ID`，在一小时内执行 `env EXPECTED_FRESH=false bash actions/worker/admin.sh deploy`。使用已登录的 `gh` 核对来源。完成后单独核实匿名拒绝和手动备份读取，禁止跳过线上验收或手动清除维护标记。
+
 ## 初始化缓存包
 
 每个新目标只需成功执行一次 `nixcache init --repo owner/repo`，或在独立手动工作流中使用以下步骤。所有平台共用同一个缓存包。整包删除后才需要重新初始化，日常 GC 清空条目后仍可正常发布。初始化无需签名密钥或 Nix。
@@ -200,7 +218,7 @@ nixcache gc --retention-days 3 --dry-run --report-format human
 先核对全局索引、上传时间账本和归档的持久化格式。格式不变时保留缓存，等待旧工作流退出后再切换工具和回执。只有格式改变时才按 [ADR-0019](adr/0019-rebuild-only-for-storage-format-changes.md) **清空旧包、原名重建**。以下步骤仅适用于需要重建的情况。整包删除覆盖全部平台和无标签历史版本。删包后只能修复新版并完成重建，单独降级工具无法恢复数据。日常任务和故障重试不得自动删包。
 
 1. 等待新工具发行。安排读取中断和重新构建的时间，暂停调度，确认旧构建、发布、部署和维护任务均已退出，排队中也没有旧任务。固定新版工作流使用的版本。
-2. 确认新版 Worker 绑定和 D1 迁移已完成。在本机执行 `nixcache delete-package --repo owner/repo --dry-run`，核对 `target`、`owner`、包 ID、可见性、版本总数和 `versionsById` 中每个版本的标签。空列表表示该版本没有标签。标签可能包含私有对象摘要，预览内容请保留在本机，GitHub Actions 只展示统计。出现 404、归属不明、版本清单不完整或目标不符时停止。零版本或只有新初始化标记时 `confirmation` 为 `null`，跳过删除。
+2. 确认[新版 Worker 绑定、D1 迁移和线上复核](#部署元数据服务)已完成。在本机执行 `nixcache delete-package --repo owner/repo --dry-run`，核对 `target`、`owner`、包 ID、可见性、版本总数和 `versionsById` 中每个版本的标签。空列表表示该版本没有标签。标签可能包含私有对象摘要，预览内容请保留在本机，GitHub Actions 只展示统计。出现 404、归属不明、版本清单不完整或目标不符时停止。零版本或只有新初始化标记时 `confirmation` 为 `null`，跳过删除。
 3. 本次架构切换的一次性删包授权仅限 `ghcr.io/zihantype/public-nix-ci-private/nix-cache`。仅在正式切换确需清空旧包且已核对目标时，单独执行 `nixcache delete-package --repo zihantype/public-nix-ci-private --confirm "$confirmation"`，其中 `$confirmation` 为本次本机预览的确认值。工具会重新核对，包、归属、可见性、版本或标签有变化时重新预览。删除和核对分属两个请求，必须一直暂停其他写入。核实旧包已删除后再继续。该授权不适用于其他包、日常作业或后续升级。
 4. 对同一目标执行 `nixcache init --repo zihantype/public-nix-ci-private`。通过 `playwright-cli attach` 连接已登录的浏览器，在 GitHub Packages 核对原名包及归属。若包为公开且页面允许修改，将它设为 Private。再对同一目标执行 `nixcache init`，确认 GitHub Packages 返回 Private 且 GHCR 拒绝匿名拉取。无法改为私有或无法核实任一条件时停止，禁止改用其他包名绕过检查。
 5. 用新版工作流从空缓存构建、发布并逐平台验收完整闭包。部署新版读取端，逐平台验证探针后再恢复调度。不要重跑旧工作流或混用两种格式。

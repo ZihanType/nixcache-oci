@@ -13,6 +13,10 @@ inputs:
   artifact-key:
     description: 认证加密附件密钥
     required: true
+outputs:
+  artifact-id:
+    description: 本轮加密备份的 GitHub 附件编号
+    value: ${{ steps.upload.outputs.artifact-id }}
 runs:
   using: composite
   steps:
@@ -28,6 +32,7 @@ runs:
         NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
       run: nixcache backup --output "$RUNNER_TEMP/nixcache-backup.enc"
     - name: 保存独立备份
+      id: upload
       uses: actions/upload-artifact@v7
       with:
         name: nixcache-backup-attempt-${{ github.run_attempt }}

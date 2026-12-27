@@ -7,7 +7,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-test('cf 实际构建只绑定独立 D1 和公开配置，能离线预检和重复应用全部迁移', t => {
+test('cf 实际构建只绑定独立 D1 和公开配置，能离线预检和重复应用全部迁移', async t => {
+  const { n: read } = await import('../crates/nixcache-worker/node_modules/cf/dist/raw-fetch-1dbac3fb.mjs');
+  assert.equal(typeof read, 'function');
   const state = mkdtempSync(join(tmpdir(), 'preflight-'));
   t.after(() => rmSync(state, { recursive: true, force: true }));
   const ref = name => 'example/ci/.github/workflows/' + name + '.yml@refs/heads/main';

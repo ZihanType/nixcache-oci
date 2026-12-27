@@ -2,8 +2,6 @@ use std::{env, error::Error, process};
 
 use clap::Parser;
 use mimalloc::MiMalloc;
-#[cfg(feature = "test-ghcr")]
-use nixcache::publish::{Publisher, save_evidence};
 use nixcache::{
     artifact, backup,
     cli::{Cli, Commands},
@@ -24,6 +22,9 @@ use nixcache::{
 use nixcache_ghcr::create_tokio_reqwest_client;
 use serde_json::to_string_pretty;
 use tracing_subscriber::fmt;
+
+#[cfg(feature = "test-ghcr")]
+use nixcache::publish::{Publisher, save_evidence};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -98,7 +99,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
 
     match cli.command {
-        Commands::Backup { output } => backup::run(&output).await?,
+        Commands::Backup {
+            output,
+            expect_empty,
+        } => backup::run(&output, expect_empty).await?,
         Commands::Recover(args) => recovery::run(args).await?,
         Commands::Device(args) => device::run(args)?,
         Commands::Auth(args) => server::authenticate(args).await?,
