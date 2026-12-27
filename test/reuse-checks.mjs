@@ -49,6 +49,15 @@ export async function checkRegistration(t, service, identity, items, registratio
   const root = items.find(item => item.fingerprint.includes('-root'));
   const existing = await single('lookup','read',{identity:other, store_hash:root.store_hash});
   assert.equal(existing.status, 200);
+  // 在已发布整组依赖后查询一份未登记的根。单个未命中不能读完整组已有路径。
+  const missing = '0'.repeat(32);
+  const itemsMissing = [{...root, store_hash:missing, fingerprint:root.fingerprint.replace(root.store_hash, missing)}];
+  const batch_id = createHash('sha256').update(JSON.stringify(itemsMissing)).digest('hex');
+  const absent = await single('reuse', 'publish', {identity:other, batch_id, items:itemsMissing});
+  assert.deepEqual(absent.value[0].Ok, {published:null,official:null,pending:false});
+  t.diagnostic(`已知 ${items.length} 条路径时，一次批量未命中读取 ${absent.cost.read} 行`);
+  assert.ok(absent.cost.read < items.length, '单个未命中读取了整组已有路径');
+
   for (const item of items) {
     const result = await single('prepare','publish',{identity:other, ...item});
     assert.ok(result.value.published);
