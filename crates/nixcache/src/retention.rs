@@ -131,11 +131,12 @@ async fn retained_gc(
             .gc::<()>(GcOperation::QueueOrphans(batch.to_vec()))
             .await?;
     }
-    if !plan.expired.is_empty() {
-        let removed: usize = metadata.gc(GcOperation::Commit { at: plan.at }).await?;
-        if removed != plan.expired.len() {
-            return Err(invalid("回收期间生产索引发生变化，请重新核对"));
-        }
+    // 即使没有路径过期，也要封存已超时的轮次并清理历史操作明细。
+    let removed: usize = metadata.gc(GcOperation::Commit { at: plan.at }).await?;
+    if removed != plan.expired.len() {
+        return Err(invalid("回收期间生产索引发生变化，请重新核对"));
+    }
+    if removed > 0 {
         output.emit(json!({"event":"indexCommitted","expiredEntries":removed}));
     } else {
         output.emit(json!({"event":"indexUnchanged"}));

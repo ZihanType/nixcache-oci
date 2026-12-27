@@ -430,7 +430,8 @@ pub(super) async fn renew(env: &Env, request: RenewRequest) -> Result<Response, 
     let begin = db
         .prepare(
             "UPDATE ci_rounds SET renewed_at = unixepoch(), renewal_hash = ?3
-         WHERE run_id = ?1 AND run_attempt = ?2 AND closed_at IS NOT NULL AND renewed_at IS NULL",
+         WHERE run_id = ?1 AND run_attempt = ?2 AND closed_at IS NOT NULL AND renewed_at IS NULL
+              AND operations_since IS NOT NULL",
         )
         .bind(&fixed)?;
     let renew = db.prepare(include_str!("renew.sql")).bind(&args)?;

@@ -125,8 +125,17 @@ pub(super) async fn handle(req: &Request, env: &Env, bytes: &[u8]) -> Result<Res
                 db.prepare("DELETE FROM pending_reclaims WHERE EXISTS (
                     SELECT 1 FROM upload_ledger WHERE digest = pending_reclaims.digest
                 )"),
+                // 两天独立回执再留一天重试余量。每四小时一轮，每日六轮，单批可清理四天积压。
+                // 强制取消也必须先封存，保留轮次主键，防止清理操作明细后重放。
+                db.prepare("UPDATE ci_rounds SET closed_at = coalesce(closed_at, ?1), operations_since = NULL
+                    WHERE (run_id, run_attempt) IN (
+                        SELECT run_id, run_attempt FROM ci_rounds
+                        WHERE operations_since IS NOT NULL
+                          AND max(operations_since, coalesce(closed_at, 0)) < ?1 - 3 * 86400
+                        ORDER BY max(operations_since, coalesce(closed_at, 0)) LIMIT 24
+                    )").bind(&[(at as f64).into()])?,
             ]).await?;
-            if results.len() != 4 || results.iter().any(|result| !result.success()) {
+            if results.len() != 5 || results.iter().any(|result| !result.success()) {
                 return Err(Service);
             }
             let count = results.remove(2).results::<Count>()?.pop().ok_or(Service)?;

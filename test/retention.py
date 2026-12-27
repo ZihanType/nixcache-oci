@@ -197,6 +197,11 @@ def check_retention(binary, env, check, packages, writes, tags, manifests, creat
         writes.clear()
         assert gc(at)[-1]["deletedNarVersions"] == 0 and not writes
 
+        # 125 在复用后强制取消，未发出关闭请求。清除三天前的操作明细后也不能重放。
+        assert gc(int(time.time()) + 3 * 86400 + 1)[-1]["deletedNarVersions"] == 0
+        check("publish", "--path", output("late", root.name), "--signing-key-file", secret, success=False)
+        assert not writes
+
         # 上传后未完成核验的孤立版本靠服务端创建时间判断，仍在等待依赖的同轮内容必须保留。
         env["GITHUB_RUN_ID"] = "124"
         role("build")
