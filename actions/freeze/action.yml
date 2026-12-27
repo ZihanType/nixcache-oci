@@ -89,12 +89,15 @@ runs:
         retention-days: 2
         if-no-files-found: error
 
+    # 以下步骤由 actions/report/cost-steps.mjs 生成
     - name: 汇总本阶段的匿名成本
       id: cost
       if: always() && env.NIXCACHE_OBSERVE == 'true'
       continue-on-error: true
       shell: bash
-      run: node "$GITHUB_ACTION_PATH/../report/cost.mjs" "${{ inputs.retry == 'true' && 'restore' || 'freeze' }}"
+      env:
+        COST_STAGE: ${{ inputs.retry == 'true' && 'restore' || 'freeze' }}
+      run: node "$GITHUB_ACTION_PATH/../report/cost.mjs" "$COST_STAGE"
     - name: 保存用量核对依据
       if: always() && steps.cost.outcome == 'success'
       continue-on-error: true
@@ -104,3 +107,4 @@ runs:
         path: ${{ runner.temp }}/cost-${{ inputs.retry == 'true' && 'restore' || 'freeze' }}.json
         retention-days: 30
         if-no-files-found: warn
+    # 生成步骤结束

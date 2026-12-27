@@ -6,6 +6,8 @@
 
 Action 在验收后读取首次尝试和当前尝试的起点，下载同一运行所有尝试的成本汇总。公开报告展示 UTC 当日、整次运行和当前尝试，窗口均为左闭右开，截止于采集开始，按秒取整。分日视图用每个 UTC 零点切开，整次用量独立查询，不能把各次尝试、并行作业和整次报告相加。排队、重跑间隔与同时访问该资源的其他请求都可能在窗口内。有延迟或缺项时保留已知值并告警。独立统计不传 `measure-round`，未取得所请求的指标时返回非零。
 
+独立修复工作流使用自己的运行号和尝试号。原快照修复（`repair`）、复验领取（`claim`）和灾备后手动复核（`repair-recovered`）各自将操作写到 Runner 临时目录的同名 `.private` 文件，通过同版本的 `actions/cost` 只上传匿名成本。成功构建触发的空候选查询也计入维护。按日核对时，额外下载当天这些运行的附件，不能只取原构建的附件。
+
 ## 成本来源和估算
 
 公开成本按 UTC 日、用途、运行、尝试、平台和作业阶段汇总，记录组内最早和最晚的请求发起时间。首次提交丢失响应仍计请求，未取得 D1 结果时对应合计未知。原客户端明确重发同一发布或登记请求时单列重试。GitHub 重跑按实际尝试编号保留，沿用旧附件只计算一次。冲突的同一来源无法核对。自定义验收可用 `NIXCACHE_OPERATIONS` 指向单一阶段的私有日志，设置 `RUNNER_TEMP`、`GITHUB_RUN_ID`、`GITHUB_RUN_ATTEMPT` 和目标用途，构建还需 `NIXCACHE_SYSTEM`。执行 `node actions/report/cost.mjs build` 生成 `cost-build.json`，每一来源使用独立目录。原始日志不得上传。
@@ -17,7 +19,7 @@ Action 在验收后读取首次尝试和当前尝试的起点，下载同一运�
 |`index`|读取全量索引、变更、按项查找|
 |`renewal`|统一续期|
 |`verify`|冻结及核对快照|
-|`maintenance`|备份、盘点、恢复及修复|
+|`maintenance`|备份、盘点、恢复、修复、复验候选查询及领取|
 |`cleanup`|GC 维护和清理|
 |`retry`|明确重发的请求，已从上列分项中剔除|
 
@@ -47,7 +49,7 @@ nixcache usage --run-id 42 --attempt 2 --target benchmark \
 
 ## 正式判定
 
-在私有目录保存计划，下面是单次构建来源的示例。正式使用时按实际作业清单逐项列出 `sources`，为全部涉及的类别填写四项预计总数。非构建作业的 `platform` 可省略，`stage` 可为 `build`、`renewal`、`freeze`、`restore`、`verify`、`gc`、`backup`、`inventory`。`accountDatabases` 来自独立复核的账户库数。可选 `project` 和 `account` 补充非加性指标的预测，存储样本和共享摄入只用整日窗口比较。
+在私有目录保存计划，下面是单次构建来源的示例。正式使用时按实际作业清单逐项列出 `sources`，为全部涉及的类别填写四项预计总数。非构建作业的 `platform` 可省略，`stage` 可为 `build`、`renewal`、`freeze`、`restore`、`verify`、`gc`、`backup`、`inventory`、`repair`、`claim`、`repair-recovered`。`accountDatabases` 来自独立复核的账户库数。可选 `project` 和 `account` 补充非加性指标的预测，存储样本和共享摄入只用整日窗口比较。
 
 ```json
 {

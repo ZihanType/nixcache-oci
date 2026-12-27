@@ -486,6 +486,23 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs, tags):
                            success=ok, stdout=True)
             return json.loads(output) if output else None
 
+        def maintenance_cost(stage, work):
+            # 对照回环请求实际收到的 D1 计量，空候选仍有一次维护查询。
+            log = root / f"{stage}.private"
+            env["NIXCACHE_OPERATIONS"] = str(log)
+            work()
+            subprocess.run(["node", "actions/report/cost.mjs", stage], check=True, env=dict(env, RUNNER_TEMP=tmp))
+            del env["NIXCACHE_OPERATIONS"]
+            raw = (root / f"cost-{stage}.json").read_text()
+            assert all(token not in raw for token in ("/nix/store/", "sha256:", "private-", env["NIXCACHE_ARTIFACT_KEY"]))
+            report = json.loads(raw)
+            assert (report["runId"], report["attempt"], report["stage"]) == (456, 1, stage)
+            rows = report["rows"]
+            assert all(r["group"] == "maintenance" and not r["missing"] for r in rows)
+            assert sum(r["queries"] for r in rows) > 0
+            log.unlink()
+            return sum(r["requests"] for r in rows)
+
         def readable(shared_status):
             job("")
             with proxy(binary, env) as (_, query):
@@ -543,7 +560,9 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs, tags):
         downloads.clear()
         journal = uploads / "repair.jsonl"
         env["NIXCACHE_UPLOAD_JOURNAL"] = str(journal)
-        assert repair(source=diagnostic)["restored"] == 1
+        restored = []
+        assert maintenance_cost("repair", lambda: restored.append(repair(source=diagnostic))) > 0
+        assert restored[0]["restored"] == 1
         assert json.loads(check("snapshot", "retries", stdout=True)) == [
             dict(run="123", attempt="8", round="8", frozenAt=stats["frozenAt"])]
         del env["NIXCACHE_UPLOAD_JOURNAL"]
@@ -571,7 +590,12 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs, tags):
         packages.archive_status = {("HEAD", uncertain): 503}
         assert not claim(False)["retry"], "先前状态不明的归档仍未恢复，不应领取复验"
         packages.archive_status.clear()
-        assert claim()["retry"] and not claim()["retry"]
+        claimed = []
+        assert maintenance_cost("claim", lambda: claimed.append(claim())) > 0
+        assert claimed[0]["retry"] and not claim()["retry"]
+        candidates = []
+        assert maintenance_cost("claim", lambda: candidates.extend(json.loads(check("snapshot", "retries", stdout=True)))) == 1
+        assert not candidates
         assert diagnostic.read_bytes() == original_diagnostic
         assert not writes
         job("")

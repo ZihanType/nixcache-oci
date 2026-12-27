@@ -153,12 +153,15 @@ runs:
         retention-days: 7
         if-no-files-found: warn
 
+    # 以下步骤由 actions/report/cost-steps.mjs 生成
     - name: 汇总本阶段的匿名成本
       id: cost
       if: always() && inputs.check-permissions != 'true'
       continue-on-error: true
       shell: bash
-      run: node "$GITHUB_ACTION_PATH/../report/cost.mjs" "gc"
+      env:
+        COST_STAGE: gc
+      run: node "$GITHUB_ACTION_PATH/../report/cost.mjs" "$COST_STAGE"
     - name: 保存用量核对依据
       if: always() && steps.cost.outcome == 'success'
       continue-on-error: true
@@ -168,3 +171,4 @@ runs:
         path: ${{ runner.temp }}/cost-gc.json
         retention-days: 30
         if-no-files-found: warn
+    # 生成步骤结束

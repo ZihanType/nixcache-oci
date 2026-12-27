@@ -10,14 +10,14 @@ const groups = {
   renewal:['registered','renew'],
   verify:['verify','freeze'],
   cleanup:['gc'],
-  maintenance:['backup','inventory','recover','repair'],
+  maintenance:['backup','inventory','recover','repair','repair-recovered','retries'],
 };
 const routes = new Map(Object.entries(groups).flatMap(([group,list])=>list.map(path=>['/v1/'+path,group])));
 const {RUNNER_TEMP:dir,GITHUB_RUN_ID:run,GITHUB_RUN_ATTEMPT:attempt,NIXCACHE_SYSTEM:system,
   NIXCACHE_OPERATIONS:file,NIXCACHE_USAGE_TARGET:target='production'}=process.env;
 const stage = process.argv[2];
 try {
-  if (!['build','renewal','freeze','restore','verify','gc','inventory','backup'].includes(stage) ||
+  if (!['build','renewal','freeze','restore','verify','gc','inventory','backup','repair','repair-recovered','claim'].includes(stage) ||
       !['production','benchmark','cold-a','cold-b'].includes(target) ||
       ![run,attempt].every(n=>Number.isSafeInteger(+n)&&+n>0)) throw Error();
   const platform=stage==='build'?system:null;

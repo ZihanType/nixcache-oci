@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # 由原有 Action 在独立 shell 中调用，失败或重试也记录已发送的请求。
 measure_stage() {
   [[ "${NIXCACHE_OBSERVE:-}" == true ]] || return 0
