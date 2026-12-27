@@ -10,7 +10,7 @@
 
 以 [Workers Free](https://developers.cloudflare.com/workers/platform/limits/) 和 [D1 Free](https://developers.cloudflare.com/d1/platform/pricing/) 为约束，按实际请求、CPU 时间、扫描和写入行数及存储占用验证预算。预算耗尽时报告服务故障，禁止将其解释为路径不存在。
 
-按 [ADR-0019](0019-rebuild-only-for-storage-format-changes.md) 原名重建，从空缓存启用，不迁移旧索引。本次切换到 D1 如需清空旧缓存，已获一次性授权整包删除 `ghcr.io/zihantype/public-nix-ci-private/nix-cache`，无需再次询问。实际切换时先只读预览，核对完整包名和归属，无法核实时停止，缓存已空则跳过删除。普通初始化、构建、发布和 GC 均不得触发整包删除。
+首次切换到 D1 时按 [ADR-0019](0019-rebuild-only-for-storage-format-changes.md) 原名重建，从空缓存启用，未迁移旧索引。该次整包删除授权已使用。后续升级遵循 [ADR-0037](0037-reuse-archives-across-metadata-upgrades.md)，普通初始化、构建、发布和 GC 均不得触发整包删除。
 
 按原名初始化时只写无私有信息的标记。确认原名包为私有且匿名拉取被拒绝后才能上传私有内容。
 

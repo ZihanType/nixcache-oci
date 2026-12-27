@@ -213,15 +213,22 @@ nixcache gc --retention-days 3 --dry-run --report-format human
 
 ## 从旧版切换
 
-先核对全局索引、上传时间账本和归档的持久化格式。格式不变时保留缓存，等待旧工作流退出后再切换工具和回执。只有格式改变时才按 [ADR-0019](adr/0019-rebuild-only-for-storage-format-changes.md) **清空旧包、原名重建**。以下步骤仅适用于需要重建的情况。整包删除覆盖全部平台和无标签历史版本。删包后只能修复新版并完成重建，单独降级工具无法恢复数据。日常任务和故障重试不得自动删包。
+按 [ADR-0037](adr/0037-reuse-archives-across-metadata-upgrades.md) 分别核对 D1 元数据和 GHCR 归档。升级前核实目标，等待旧工作流退出，避免混用不同版本的回执。
 
-1. 等待新工具发行。安排读取中断和重新构建的时间，暂停调度，确认旧构建、发布、部署和维护任务均已退出，排队中也没有旧任务。固定新版工作流使用的版本。
-2. 确认[新版 Worker 绑定、D1 迁移和线上复核](#部署元数据服务)已完成。在本机执行 `nixcache delete-package --repo owner/repo --dry-run`，核对 `target`、`owner`、包 ID、可见性、版本总数和 `versionsById` 中每个版本的标签。空列表表示该版本没有标签。标签可能包含私有对象摘要，预览内容请保留在本机，GitHub Actions 只展示统计。出现 404、归属不明、版本清单不完整或目标不符时停止。零版本或只有新初始化标记时 `confirmation` 为 `null`，跳过删除。
-3. 本次架构切换的一次性删包授权仅限 `ghcr.io/zihantype/public-nix-ci-private/nix-cache`。仅在正式切换确需清空旧包且已核对目标时，单独执行 `nixcache delete-package --repo zihantype/public-nix-ci-private --confirm "$confirmation"`，其中 `$confirmation` 为本次本机预览的确认值。工具会重新核对，包、归属、可见性、版本或标签有变化时重新预览。删除和核对分属两个请求，必须一直暂停其他写入。核实旧包已删除后再继续。该授权不适用于其他包、日常作业或后续升级。
-4. 对同一目标执行 `nixcache init --repo zihantype/public-nix-ci-private`。通过 `playwright-cli attach` 连接已登录的浏览器，在 GitHub Packages 核对原名包及归属。若包为公开且页面允许修改，将它设为 Private。再对同一目标执行 `nixcache init`，确认 GitHub Packages 返回 Private 且 GHCR 拒绝匿名拉取。无法改为私有或无法核实任一条件时停止，禁止改用其他包名绕过检查。
-5. 用新版工作流从空缓存构建、发布并逐平台验收完整闭包。部署新版读取端，逐平台验证探针后再恢复调度。不要重跑旧工作流或混用两种格式。
+1. 先[备份元数据](recovery.md)，再按[部署步骤](#部署元数据服务)应用 D1 迁移，保留已有归档和受控清单。只更换工具版本无需重新初始化缓存包。
+2. 缺少可用迁移时，保留原库和归档，暂停 GC。根据目标格式准备可信备份的转换方案，或由受信构建重新登记能够核实的产物。受控清单无法单独重建生产索引。需要执行数据库灾难恢复时，按[恢复手册](recovery.md)处理设备授权。
+3. 压缩格式改变时按需发布新归档。核对生产索引、上传时间账本、跨平台引用及归档可用性，完成验收后再恢复 GC。无引用的旧归档由正常回收流程处理。
 
-移除 `registry`、`registry-kind` 和对应环境变量。按[发布与验收](#发布与验收)接入构建通知、收尾、冻结及验收。移除发布用的 `target-tag`、`NIXCACHE_TARGET_TAG` 和 `--track-uploads`。删除 GC 的 `policy` 输入和 `--policy` 参数。
+从旧 GHCR 索引版本切换时，移除 `registry`、`registry-kind` 和对应环境变量。按[发布与验收](#发布与验收)接入构建通知、收尾、冻结及验收。移除发布用的 `target-tag`、`NIXCACHE_TARGET_TAG` 和 `--track-uploads`。删除 GC 的 `policy` 输入和 `--policy` 参数。
+
+### 明确要求销毁整个缓存包时
+
+仅在针对当前目标明确要求销毁时执行。整包删除覆盖全部平台和无标签历史版本，无法用 D1 备份恢复归档正文。`delete-package` 只操作 GHCR，不能清空 D1。销毁前须另行安排元数据处理，避免仍向读取方提供失效路径。首次切换到 D1 的删包授权已使用。
+
+1. 安排读取中断，停止相关读写和 GC，排空运行中和排队的任务，核对目标及授权范围。
+2. 在本机执行 `nixcache delete-package --repo owner/repo --dry-run`，核对 `target`、`owner`、包 ID、可见性、版本总数和 `versionsById` 中每个版本的标签。空列表表示该版本没有标签。标签可能包含私有对象摘要，预览内容请保留在本机，GitHub Actions 只展示统计。出现 404、归属不明、版本清单不完整或目标不符时停止。零版本或只有新初始化标记时 `confirmation` 为 `null`，跳过删除。
+3. 使用本次预览返回的确认值，单独执行 `nixcache delete-package --repo owner/repo --confirm "$confirmation"`。工具会重新核对目标，包、归属、可见性、版本或标签有变化时重新预览。核对与删除分属两个请求，期间须保持停写，完成后复查目标。
+4. 仅在还需要原名重建时，先确认目标元数据与空包状态一致，再按[初始化流程](#初始化缓存包)核实私有性和匿名访问限制，逐平台构建、发布并完成完整验收后再恢复使用。
 
 ## 上传计量
 

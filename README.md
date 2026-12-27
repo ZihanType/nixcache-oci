@@ -24,7 +24,7 @@ nixcache init
 
 工具自动追加 `/nix-cache`。所有平台读写同一个包 `ghcr.io/owner/repo/nix-cache`。新缓存先执行一次 `nixcache init`。初始化需要写包权限，无需安装 Nix 或提供签名密钥。首次只写固定空标记，重复执行只校验。确认包为 Private 且 GHCR 拒绝匿名拉取后才允许上传私有内容。
 
-只有缓存存储格式改变时，才按[操作手册](docs/operations.md#从旧版切换)清空旧包、原名重建。整包删除需要单独预览和确认，`init` 不会清空已有缓存。
+[升级时](docs/operations.md#从旧版切换)优先迁移 D1 元数据，保留可复用的 GHCR 归档。只有明确要求销毁整个缓存包时才单独预览并确认删除。`init` 不会清空已有缓存。
 
 [个人设备](docs/operations.md#个人设备)设置 `NIXCACHE_REPO`、`NIXCACHE_METADATA_URL` 和 `NIXCACHE_PUBLIC_KEY` 后，运行 `nixcache auth login` 验证并保存本机 Worker 只读令牌和 GHCR 只读 PAT。运行 `nixcache proxy --personal --trusted-key "$NIXCACHE_PUBLIC_KEY" --segments memory` 启动前台代理。默认地址为 `http://127.0.0.1:37515`。客户端需配置信任的缓存公钥和本地 netrc。
 
