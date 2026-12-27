@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 
 from finish_round import official_fixture
 from publication_tools import publication_tools
+from streaming import proxy
 
 
 def check_recovery(binary, env, check, packages, writes, tags, blobs, downloads, created):
@@ -193,8 +194,27 @@ def check_recovery(binary, env, check, packages, writes, tags, blobs, downloads,
             read(token, 401)
         for token in [desktop, laptop]:
             assert {item["narinfo_meta"]["store_path"] for item in read(token)} == expected
+
+        def backup(label):
+            control("backup")
+            copy = root / f"{label}.enc"
+            check("backup", "--output", copy)
+            check("artifact", "open", "backup", copy, plain)
+            restored = json.loads(plain.read_text())
+            plain.unlink()
+            return restored
+
+        def check_missing(label):
+            restored = backup(label)
+            # 在恢复时才发现的故障没有历史快照。依赖方和缺失条目都应保留原始账本。
+            assert set(restored["isolated"]) == {Path(p).name[:32] for p in (gone, missing, broken)}
+            assert restored["faults"] == {deleted: dict(blob_missing=True, manifest_missing=False,
+                                                         confirmed_at=cutoff, snapshot=None)}
+            assert restored["paths"] == {k: v for k, v in saved["paths"].items() if k != Path(expired).name[:32]}
+
         # GHCR 上相同摘要现在对应近期版本。旧删除任务不能跨数据库回退继续执行。
         time.sleep(1 - time.time() % 1)
+        check_missing("from-history")
         control("gc")
         assert json.loads(check("gc", "--dry-run", stdout=True))["candidateNarVersions"] == 0
         # 第二次恢复只接受对应的独立备份，先验证认证失败仍处在维护状态。
@@ -218,8 +238,95 @@ def check_recovery(binary, env, check, packages, writes, tags, blobs, downloads,
         # 重新发布预检会返回当前账本。换新轮次，旧授权不能服务于本轮。
         # 服务按整秒拒绝重新开放时和更早签发的 OIDC，跨过当前秒再请求新的身份。
         time.sleep(1 - time.time() % 1)
+        check_missing("from-legacy")
         env["GITHUB_RUN_ID"] = "124"
         control("build")
         for path in [leaf, branch, keep]:
             assert publish(path) == published[path]
+        assert not writes
+
+        # 用一次真实冻结和独立修复生成带快照的故障。保留故障来源不能复活旧快照的写权限。
+        env["GITHUB_RUN_ID"] = "125"
+        control("build")
+        system = env["NIXCACHE_SYSTEM"] = nix("eval", "--raw", "--impure", "--expr", "builtins.currentSystem")
+        env.update(NIXCACHE_INPUT_ID=identity.read_text(), NIX_CONFIG=env["NIX_CONFIG"] + "\nsandbox = false\n")
+        expr = '''builtins.derivation {
+          name = "recovery-root";
+          system = "@system@";
+          builder = "/bin/sh";
+          args = [ "-c" "echo $dep > $out" ];
+          dep = builtins.toFile "recovery-dep" "@nonce@";
+        }'''.replace("@system@", system).replace("@nonce@", root.name)
+        plan = json.loads(nix("build", "--dry-run", "--offline", "--json", "--no-link", "--expr", expr))
+        manifest, build, receipt, capture = (root / name for name in ("plan", "build", "receipt", "capture"))
+        manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId="125",
+            runAttempt="1", inputId=identity.read_text(), targets=plan)))
+        with proxy(binary, dict(env, NIXCACHE_SIGNING_KEY_FILE=secret), "--build-targets", manifest,
+                   "--build-session", capture):
+            build.write_text(nix("build", "--json", "--offline", "--no-link", "--expr", expr))
+            check("capture", "--build-session", capture, "--build-json", build, "--output-receipt", receipt)
+        private = json.loads(receipt.read_text())["capture"]["private"]
+        dependency = next(row["entry"]["nar_digest"] for row in private.values()
+                          if row["entry"]["name"] == "recovery-dep")
+        check("artifact", "seal", "receipt", receipt, root / f"receipt-{system}.enc")
+        env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps({system: 1})
+        finished, snapshot, evidence = (root / name for name in ("finished", "snapshot", "diagnostic"))
+        check("finish-round", "--receipts-dir", root, "--output", finished)
+        del env["NIXCACHE_RECEIPT_ATTEMPTS"]
+        freeze = ["snapshot", "freeze", "--input", finished, "--reason", "regular", "--systems", system]
+        check(*freeze, "--output", snapshot)
+        del env["NIXCACHE_SYSTEM"], env["NIXCACHE_INPUT_ID"], blobs[dependency]
+        check("snapshot", "verify", "--input", snapshot, "--round", "1", "--diagnostics", evidence, success=False)
+        env["GITHUB_RUN_ID"] = "456"
+        control("repair")
+        repair = ["snapshot", "repair", "--input", snapshot, "--diagnostics", evidence,
+                  "--source-run", "125", "--source-attempt", "1"]
+        assert json.loads(check(*repair, stdout=True))["isolated"] == 1
+        isolated = backup("quarantine")
+        fault = isolated["faults"][dependency]
+        assert fault["snapshot"]["run"] == "125" and fault["confirmed_at"] < cutoff
+        readers = [entry for entry in read(new[0]) if entry["narinfo_meta"]["store_path"] != keep]
+        writes.clear()
+        third = ["recover", "--session", root / "from-isolation"]
+        resume = [*third, "begin", "--devices", "desktop", "--input", root / "quarantine.enc",
+                  "--repository", env["GITHUB_REPOSITORY"], "--run", "456", "--attempt", "1"]
+        # 清单消失不能掩盖正文权限错误。恢复中也不能自动写回缺失清单。
+        digest = digests[keep]
+        tags.pop("nixcache-nar-" + digest.removeprefix("sha256:"))
+        packages.archive_status = {("HEAD", digest): 403}
+        check(*resume, success=False)
+        maintenance(new)
+        packages.archive_status.clear()
+        check(*resume)
+        final = register("desktop")
+        maintenance([*new, final])
+        check(*third, "reopen")
+        for token in new:
+            read(token, 401)
+        assert read(final) == readers
+        time.sleep(1 - time.time() % 1)
+        isolated["isolated"] = sorted([*isolated["isolated"], Path(keep).name[:32]])
+        isolated["faults"][digest] = dict(blob_missing=False, manifest_missing=True,
+                                          confirmed_at=cutoff, snapshot=None)
+        assert backup("restored") == isolated
+        control("repair")
+        check(*repair, success=False)
+        env["GITHUB_RUN_ID"] = "125"
+        control("build")
+        check(*freeze, "--output", root / "refrozen", success=False)
+        assert not writes
+
+        # GC 预览使用恢复前的截止秒。隔离中的根仍保护已单独过期的叶子。
+        control("gc")
+
+        def expired_at(at):
+            control(f"gc-time/{at}")
+            audit = root / f"expired-{at}"
+            subprocess.run([binary, "gc", "--dry-run", "--report-file", audit], env=env,
+                           capture_output=True, timeout=40, check=True)
+            return {item["storePath"] for item in json.loads(audit.read_text().splitlines()[0])["expiredPaths"]}
+
+        boundary = published[keep]["retain_until"]
+        assert not {keep, branch, leaf} & expired_at(boundary)
+        assert {keep, branch, leaf} <= expired_at(boundary + 1)
         assert not writes

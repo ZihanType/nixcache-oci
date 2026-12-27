@@ -77,12 +77,13 @@ test('时间点恢复和导入备份都必须在维护中清除旧授权，重�
   const db = new DatabaseSync(join(file.parentPath, file.name));
   t.after(() => db.close());
   const history = join(root, 'history.sqlite');
-  let marker, interrupt, at;
+  let marker, interrupt, at, gcTime;
   const replay = new Map();
   const gateway = await endpoint(t, (req, res) => {
     const headers = { ...req.headers };
     if (marker) headers['x-test-maintenance'] = marker;
     if (at && req.url === '/v1/recover') headers['x-test-time'] = at;
+    if (gcTime && req.url === '/v1/gc') headers['x-test-time'] = gcTime;
     if (!marker && ['/v1/gc', '/v1/publish'].includes(req.url) && !replay.has(req.url)) {
       const chunks = [];
       req.on('data', chunk => chunks.push(chunk));
@@ -101,6 +102,10 @@ test('时间点恢复和导入备份都必须在维护中清除旧授权，重�
     if (action === 'bookmark') db.exec("VACUUM INTO '" + history + "'");
     else if (action === 'interrupt') interrupt = true;
     else if (action === 'time') at = id;
+    else if (action === 'gc-time') {
+      gcTime = id;
+      Object.assign(claims, { iat: +id, nbf: +id, exp: +id + 300 });
+    }
     else if (action === 'replay') {
       const statuses = [];
       for (const [path, {headers, body}] of replay) {
@@ -115,7 +120,7 @@ test('时间点恢复和导入备份都必须在维护中清除旧授权，重�
     }
     else {
       claims.workflow_ref = 'example/ci/.github/workflows/' + action + '.yml@refs/heads/main';
-      claims.event_name = 'workflow_dispatch';
+      claims.event_name = action === 'repair' ? 'workflow_run' : 'workflow_dispatch';
       claims.run_id = id;
     }
     res.end();

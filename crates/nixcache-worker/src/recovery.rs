@@ -40,9 +40,10 @@ pub(super) async fn handle(req: &Request, env: &Env, bytes: &[u8]) -> Result<Res
         Recovery::Read { after } => return backup::page(env, after).await,
         Recovery::Reset => {
             // 清空生产索引会触发待回收登记，所以最后才清理删除任务和归档。
-            // 不导入旧的冲突、续期或等待项，原轮次封存，已冻结的验收只可失效。
+            // 保留轮次身份以拒绝迟到操作。作废续期凭据，防止原收尾材料重新冻结并授权旧修复。
             for sql in [
-                "UPDATE ci_rounds SET closed_at = unixepoch() WHERE closed_at IS NULL",
+                "UPDATE ci_rounds SET closed_at = coalesce(closed_at, unixepoch()), cancelled = 1,
+                     renewed_at = NULL, renewal_hash = NULL WHERE cancelled = 0",
                 "DELETE FROM verification_snapshots",
                 "DELETE FROM pending_publications",
                 "DELETE FROM waiting_references",
@@ -107,6 +108,28 @@ pub(super) async fn handle(req: &Request, env: &Env, bytes: &[u8]) -> Result<Res
                     }
                 }
             }
+        }
+        Recovery::Isolate(faults) => {
+            if faults.is_empty() || faults.len() > BATCH_LIMIT {
+                return Err(Denied);
+            }
+            // 旧表要求快照各列非空。恢复时新发现的缺失使用非数字来源和空字段，
+            // 不伪造运行或冻结记录，也不会匹配任何真实修复作业的运行号。
+            let input = to_string(&faults).map_err(|_| Service)?;
+            writes.push(db.prepare(
+                "INSERT INTO archive_faults
+                 (digest, manifest_digest, compressed_size, blob_missing, manifest_missing,
+                  source_run, source_attempt, snapshot_round, snapshot_digest, frozen_at, confirmed_at)
+                 SELECT a.digest, a.manifest_digest, a.compressed_size,
+                    f.value ->> '$.blob_missing', f.value ->> '$.manifest_missing',
+                    coalesce(f.value ->> '$.snapshot.run', 'recovery'),
+                    coalesce(f.value ->> '$.snapshot.attempt', ''),
+                    coalesce(f.value ->> '$.snapshot.round', ''),
+                    coalesce(f.value ->> '$.snapshot.digest', ''),
+                    coalesce(f.value ->> '$.snapshot.frozen_at', 0),
+                    f.value ->> '$.confirmed_at'
+                 FROM json_each(?) f JOIN archives a ON a.digest = f.key"
+            ).bind(&[input.into()])?);
         }
         Recovery::Probe { repo, public_key } => {
             if repo != env.var("NIXCACHE_REPO")?.to_string()

@@ -1,4 +1,6 @@
 //! 互斥工作流持锁期间分页读取，任何缺少账本或归档描述的生产条目都会使备份失败。
+use std::collections::{BTreeMap, BTreeSet};
+
 use nixcache_core::{
     NarDigest, StoreHash,
     backup::{BackupPage, BackupRequest, Saved},
@@ -25,6 +27,8 @@ struct Row {
     retained_at: Option<i64>,
     retain_until: Option<i64>,
     private_entry: u8,
+    isolated: u8,
+    fault: Option<String>,
 }
 
 impl Row {
@@ -65,7 +69,8 @@ pub(super) async fn page(env: &Env, after: Option<StoreHash>) -> Result<Response
     };
     let result = db
         .prepare(
-            "SELECT p.store_hash, p.entry, p.run_id, p.run_attempt, a.manifest_digest,
+            "WITH page AS (
+         SELECT p.store_hash, p.entry, p.run_id, p.run_attempt, a.manifest_digest,
                 l.retained_at, l.retain_until, 1 AS private_entry
          FROM production_index p LEFT JOIN upload_ledger l USING(store_hash)
          LEFT JOIN archives a ON a.digest = l.digest AND a.digest = p.entry ->> '$.nar_digest'
@@ -75,7 +80,17 @@ pub(super) async fn page(env: &Env, after: Option<StoreHash>) -> Result<Response
          UNION ALL
          SELECT store_hash, entry, NULL, NULL, NULL, NULL, NULL, 0
          FROM official_substitutes WHERE store_hash > ?1
-         ORDER BY 1 LIMIT ?2",
+         ORDER BY 1 LIMIT ?2)
+         SELECT p.*, EXISTS(SELECT 1 FROM isolated_paths WHERE store_hash = p.store_hash) AS isolated,
+             CASE WHEN f.digest IS NOT NULL THEN json_object(
+                 'blob_missing', json(iif(f.blob_missing, 'true', 'false')),
+                 'manifest_missing', json(iif(f.manifest_missing, 'true', 'false')),
+                 'confirmed_at', f.confirmed_at,
+                 'snapshot', CASE WHEN f.source_run != 'recovery' THEN json_object('run', f.source_run, 'attempt', f.source_attempt,
+                    'round', f.snapshot_round, 'digest', f.snapshot_digest, 'frozen_at', f.frozen_at) END
+             ) END AS fault
+         FROM page p LEFT JOIN archive_faults f ON p.private_entry AND f.digest = p.entry ->> '$.nar_digest'
+         ORDER BY p.store_hash",
         )
         .bind(&[
             after.as_deref().unwrap_or_default().into(),
@@ -86,14 +101,31 @@ pub(super) async fn page(env: &Env, after: Option<StoreHash>) -> Result<Response
     if !result.success() {
         return Err(Service);
     }
-    let entries = result
-        .results::<Row>()?
-        .into_iter()
-        .map(Row::saved)
-        .collect::<Result<_, _>>()?;
+    let mut entries = Vec::new();
+    let mut isolated = BTreeSet::new();
+    let mut faults = BTreeMap::new();
+    for mut row in result.results::<Row>()? {
+        if row.isolated != 0 {
+            isolated.insert(row.store_hash.clone());
+        }
+        let fault = row.fault.take();
+        let entry = row.saved()?;
+        if let Some(fault) = fault {
+            let Saved::Private { published, .. } = &entry.1 else {
+                return Err(Service);
+            };
+            faults.insert(
+                published.entry.nar_digest.clone(),
+                from_str(&fault).map_err(|_| Service)?,
+            );
+        }
+        entries.push(entry);
+    }
     Ok(Response::from_json(&BackupPage {
         public_key: env.var("NIXCACHE_PUBLIC_KEY")?.to_string(),
         entries,
+        isolated,
+        faults,
         total,
     })?)
 }

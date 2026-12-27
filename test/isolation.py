@@ -135,6 +135,21 @@ def check_isolation(binary, env, check, packages, blobs, writes):
             job(123)
             check("snapshot", "verify", "--input", snapshot, "--round", "1", "--diagnostics", evidence, success=False)
             assert repair()["isolated"] == 2
+            # 加密备份按归档留存一次首次隔离依据，覆盖间接引用、官方分支和引用环。
+            job(789, "backup")
+            sealed, plain = root / "backup.enc", root / "backup.json"
+            check("backup", "--output", sealed)
+            check("artifact", "open", "backup", sealed, plain)
+            saved = json.loads(plain.read_text())
+            assert set(saved["isolated"]) == {Path(p).name[:32] for p in (a, b, both, x, y, alias, official, bridge)}
+            assert set(saved["faults"]) == {first, second}
+            for digest, fault in saved["faults"].items():
+                assert fault["blob_missing"] and not fault["manifest_missing"]
+                source = fault["snapshot"]
+                assert source["run"] == "123" and source["attempt"] == source["round"] == "1"
+                assert 0 < source["frozen_at"] <= fault["confirmed_at"] and len(source["digest"]) == 64
+                assert digest.encode() not in sealed.read_bytes()
+            job(124)
             # 常驻代理尚在命中有效期内，首次下载遇到 404 就应同步整条链的撤下。
             assert resident("nar/" + Path(a).name[:32] + ".nar.zst") == 404
             with proxy(binary, env) as (_, fresh):
@@ -334,3 +349,14 @@ def check_isolation(binary, env, check, packages, blobs, writes):
         job(130)
         assert snapshot.read_bytes() == sealed
         check("snapshot", "verify", "--input", snapshot, "--round", "1", success=False)
+        # 备份只描述仍在使用的归档。留给正常 GC 的旧故障不应被当成新版本的隔离依据。
+        job(789, "backup")
+        fixed = root / "recompressed.enc"
+        check("backup", "--output", fixed)
+        check("artifact", "open", "backup", fixed, root / "fixed.json")
+        saved = json.loads((root / "fixed.json").read_text())
+        assert not saved.get("isolated") and not saved.get("faults")
+        for key in (ah, bh):
+            published = saved["paths"][key]["private"]["published"]
+            assert published["entry"] == new[key]["entry"]
+            assert published["manifest_digest"] == new[key]["manifest_digest"]

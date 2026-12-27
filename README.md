@@ -73,6 +73,16 @@ node test/worker-preflight.mjs
 bash test/test-e2e.sh
 ```
 
+主入口识别本项目 Home Manager 提供的 `nix` 包装器，自动使用它配置的原生 Nix，避免构建前刷新个人代理。使用其他包装器或单独运行测试时，将未包装的 `nix` 所在目录放在测试进程的 PATH 首位。以下命令适用于本项目的包装器。
+
+```fish
+cargo build --locked -p nixcache --features test-ghcr
+and set target (cargo metadata --locked --no-deps --format-version 1 | jq -r .target_directory)
+and set native_nix (nix eval --offline --impure --raw --expr 'builtins.getEnv "NIXCACHE_REAL_NIX"')
+and test -x "$native_nix"
+and env PATH=(dirname "$native_nix")":$PATH" NIXCACHE_BIN="$target/debug/nixcache" node test/recovery.mjs
+```
+
 Loom 并发测试使用项目专用的 `nixcache_loom`，避免影响 Tokio 的网络模块。代理递归查询和端到端测试需要真实的 Nix。端到端测试用 Node.js 和仅连接回环地址的测试工具模拟 GHCR 与 Packages API，生成临时密钥，覆盖多平台发布、共享归档、续期、回收、签名下载和整包删除。无需 Docker。生产工具拒绝测试端口。
 
 单独核对缓存包初始化、匿名拉取和原名重建无需 Nix。以下命令只操作回环模拟包。

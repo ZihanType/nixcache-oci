@@ -125,7 +125,7 @@ Action 将 `NIXCACHE_BUILD_SESSION` 和禁用未命中缓存的 Nix 配置留给
 
 ## 备份和恢复
 
-`NIXCACHE_BACKUP_WORKFLOW_REFS` 指定允许导出备份的工作流引用数组。部署前确认没有正在进行的恢复。发现 `NIXCACHE_MAINTENANCE` 时禁止继续部署。迁移 0010 和本机操作见[恢复手册](../../docs/recovery.md)。
+`NIXCACHE_BACKUP_WORKFLOW_REFS` 指定允许导出备份的工作流引用数组。部署前确认没有正在进行的恢复。发现 `NIXCACHE_MAINTENANCE` 时禁止继续部署。备份分页包含受影响路径和故障归档的确认依据。恢复须先写入完整签名引用，再从故障归档重新计算隔离范围。具体步骤见[恢复手册](../../docs/recovery.md)。
 
 ## 本地发布验证
 

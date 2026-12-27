@@ -71,7 +71,7 @@ test('沿共享归档、官方依赖和环传播隔离，部分修复只恢复�
     for (const key of Object.keys(claims)) delete claims[key];
     claims.run_id = run;
     claims.workflow_ref = 'example/ci/.github/workflows/' + role + '.yml@refs/heads/main';
-    claims.event_name = {build:'repository_dispatch', repair:'workflow_run', gc:'schedule'}[role];
+    claims.event_name = {build:'repository_dispatch', repair:'workflow_run', gc:'schedule'}[role] ?? 'workflow_dispatch';
     if (time) Object.assign(claims, {iat:+time, nbf:+time, exp:+time + 300});
     res.end();
   });

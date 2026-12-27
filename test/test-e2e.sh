@@ -2,6 +2,18 @@
 # 使用同一测试工具和本地 Rust Worker。Vite 在同一工作树中只能串行启动。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# 本项目的 Home Manager 包装器在 build --offline 前也会刷新个人代理。
+# 只在前 512 字节中识别两行的启动脚本，避免扫描整个二进制。
+# eval 直接透传，读取包装器选择的原生 Nix，普通安装保持原有 PATH。
+if head -c 512 "$(type -P nix)" | LC_ALL=C grep -aFq -- '-nix-cache-control --nix '; then
+  native_nix=$(nix eval --offline --impure --raw --extra-experimental-features nix-command \
+    --expr 'builtins.getEnv "NIXCACHE_REAL_NIX"')
+  if [[ $native_nix != /*/nix || ! -x $native_nix || $native_nix -ef $(type -P nix) ]]; then
+    echo '请把未包装的 Nix 所在目录放在 PATH 首位再运行回环测试。' >&2
+    exit 1
+  fi
+  export PATH="${native_nix%/*}:$PATH"
+fi
 if [[ -z ${NIXCACHE_BIN:-} ]]; then
   cargo build --locked -p nixcache --features test-ghcr
   target=$(cargo metadata --locked --no-deps --format-version=1 | jq -r .target_directory)

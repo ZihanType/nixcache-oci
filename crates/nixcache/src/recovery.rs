@@ -2,7 +2,7 @@
 mod closure;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     fs,
     path::{Path, PathBuf},
@@ -13,7 +13,7 @@ use std::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::{Args, Subcommand};
 use nixcache_core::{
-    backup::Recovery,
+    backup::{Recovery, Saved},
     metadata::{BATCH_LIMIT, BuildIdentity},
 };
 use nixcache_ghcr::{
@@ -165,6 +165,18 @@ async fn restore(
         }
         recover::<()>(proof, &Recovery::Insert(items)).await?;
     }
+    // 先恢复全部签名引用，再由 Worker 从故障归档递归重算可见性，和本地结果一起回读核对。
+    let mut faults = backup.faults.into_iter();
+    loop {
+        let items = faults
+            .by_ref()
+            .take(BATCH_LIMIT)
+            .collect::<BTreeMap<_, _>>();
+        if items.is_empty() {
+            break;
+        }
+        recover::<()>(proof, &Recovery::Isolate(items)).await?;
+    }
     if digest(&read(proof).await?)? != session.digest {
         return Err("恢复回读与已核实内容不符".into());
     }
@@ -200,7 +212,17 @@ async fn reopen(args: &Recover, endpoint: &str) -> Result<()> {
     let mut backup = read(proof).await?;
     let client = oci(&args.auth).await?;
     let cycles = closure::reconcile(&mut backup, at, &client).await?;
-    if digest(&backup)? != session.digest || backup.paths.is_empty() {
+    if digest(&backup)? != session.digest {
+        return Err("恢复期间归档或隔离范围发生变化，请重新恢复".into());
+    }
+    backup
+        .paths
+        .retain(|hash, _| !backup.isolated.contains(hash));
+    if !backup
+        .paths
+        .values()
+        .any(|item| matches!(item, Saved::Private { .. }))
+    {
         return Err("无法确认完整的恢复范围，请重新恢复".into());
     }
     cache::verify_recovery(&backup, &cycles, client)
