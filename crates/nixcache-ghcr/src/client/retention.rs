@@ -135,17 +135,51 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
                 compressed_size: size,
             });
         }
-        let mut manifest = artifact_manifest(NAR_KIND, NAR_MEDIA_TYPE, digest.as_str(), size);
-        manifest.validate_for(self.client.limits(), &tag)?;
-        // 清单仅由内容决定。两个上传者同时看到 tag 缺失，也只能创建同一个版本。
-        // GHCR 孤立版本的年龄使用服务端 created_at，不把当前时间或运行仓库写入清单。
-        manifest.annotations = Some(HashMap::from([(MANAGED_KIND.into(), NAR_KIND.into())]));
-        let json = canonical_json(&to_value(&manifest)?);
+        let json = self.nar_manifest(digest, size)?;
         self.client.manifests().put(&tag, &json).await?;
         Ok(NarArtifact {
             manifest_digest: compute_sha256_digest(json.as_bytes()),
             compressed_size: size,
         })
+    }
+
+    fn nar_manifest(&self, digest: &NarDigest, size: u64) -> Result<String, OciError> {
+        let mut manifest = artifact_manifest(NAR_KIND, NAR_MEDIA_TYPE, digest.as_str(), size);
+        manifest.validate_for(self.client.limits(), &nar_tag(digest))?;
+        // 清单仅由内容决定。两个上传者同时看到 tag 缺失，也只能创建同一个版本。
+        // GHCR 孤立版本的年龄使用服务端 created_at，不把当前时间或运行仓库写入清单。
+        manifest.annotations = Some(HashMap::from([(MANAGED_KIND.into(), NAR_KIND.into())]));
+        Ok(canonical_json(&to_value(&manifest)?))
+    }
+
+    /// 调用方已实际下载并校验正文。补建只能恢复原清单，不接受新的内容身份。
+    pub async fn restore_manifest(
+        &self,
+        digest: &NarDigest,
+        size: u64,
+        expected: &NarDigest,
+    ) -> Result<bool, OciError> {
+        let json = self.nar_manifest(digest, size)?;
+        if compute_sha256_digest(json.as_bytes()) != expected.as_str() {
+            return Err(invalid(
+                digest.as_str(),
+                "cannot reproduce original manifest",
+            ));
+        }
+        // 下载大归档期间清单可能已经恢复。已有版本必须按原摘要核对。
+        if self.present_manifest(digest, size, expected).await? {
+            return Ok(false);
+        }
+        let created = self
+            .client
+            .manifests()
+            .create(&nar_tag(digest), &json)
+            .await?;
+        // 即使服务接受写入或返回并发冲突，也须从实际标签读取并核对原清单和归档。
+        if !self.present_nar(digest, size, expected).await? {
+            return Err(invalid(digest.as_str(), "missing restored manifest"));
+        }
+        Ok(created)
     }
 
     /// 只创建并删除固定的权限探测产物，不引用任何缓存 NAR。

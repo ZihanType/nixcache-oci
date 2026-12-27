@@ -45,8 +45,16 @@ class Packages(BaseHTTPRequestHandler):
     failure = None
     official = {}
     pause_upload = None
+    pause_manifest = None
     archive_checks = []
     archive_status = {}
+
+    @staticmethod
+    def remove_manifest(tag):
+        # 模拟丢失整个受控版本，包括按摘要寻址的清单，保留归档正文。
+        key = tags.pop(tag)
+        del manifests[key], ids[key]
+        return key
 
     def log_message(self, *args):
         pass
@@ -162,12 +170,21 @@ class Packages(BaseHTTPRequestHandler):
                     self.close_connection = True
                     return
             elif part.startswith("manifests/"):
+                tag = part.split("/")[-1]
+                if self.pause_manifest:
+                    started, release = self.pause_manifest
+                    type(self).pause_manifest = None
+                    started.set()
+                    assert release.wait(timeout=30)
+                # HTTP 条件写入在提交时核对标签，复现另一个写入者抢先提交。
+                if self.headers.get("If-None-Match") == "*" and tag in tags:
+                    return self.reply(412)
                 manifest = json.loads(data)
                 if any(layer["digest"] not in blobs for layer in manifest["layers"] + [manifest["config"]]):
                     return self.reply(400)
                 manifests[key] = data
                 ids.setdefault(key, max(ids.values(), default=0) + 1)
-                tags[part.split("/")[-1]] = key
+                tags[tag] = key
             else:
                 return self.reply(400)
             return self.reply(201, Docker_Content_Digest=key)

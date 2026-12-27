@@ -468,9 +468,6 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs, tags):
         # 验收与修复属于不同运行。独立代理停止提供共用失效归档的三个路径及其运行时引用方。
         del env["NIXCACHE_SYSTEM"], env["NIXCACHE_INPUT_ID"]
         report_path = root / "missing.enc"
-        del blobs[shared]
-        check("snapshot", "verify", "--input", paired, "--round", "8",
-              "--diagnostics", report_path, success=False)
 
         def job(role, now=""):
             attempt = "1" if role else "8"
@@ -507,6 +504,100 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs, tags):
         readable(200)
         before = shared_ledger("before")
         assert len(before) == 3
+
+        # 单独移除受控清单，独立读取新清单字节，并用原始快照再次验收。
+        job("")
+        tag = "nixcache-nar-" + shared.removeprefix("sha256:")
+        location = f"/v2/{env['NIXCACHE_REPO']}/nix-cache/manifests/{tag}"
+        manifest_url = f"http://127.0.0.1:{env['NIXCACHE_TEST_GHCR_PORT']}{location}"
+        with urlopen(manifest_url, timeout=5) as response:
+            original_manifest = response.read()
+        manifest_digest = packages.remove_manifest(tag)
+        assert manifest_digest == "sha256:" + hashlib.sha256(original_manifest).hexdigest()
+        diagnostic = root / "missing-manifest.enc"
+        original_snapshot = paired.read_bytes()
+        writes.clear()
+        check("snapshot", "verify", "--input", paired, "--round", "8",
+              "--diagnostics", diagnostic, success=False)
+        assert not writes
+        job("repair")
+        # 同长度损坏、读取状态不明均不得写入。核验第一次修复的实际请求体只有原清单。
+        blobs[shared] = original_body[:-1] + bytes([original_body[-1] ^ 1])
+        assert repair(False, source=diagnostic)["conflict"] == 1
+        blobs[shared] = original_body
+        packages.archive_status = {("GET", shared): 403}
+        assert repair(False, source=diagnostic)["authentication"] == 1
+        packages.archive_status.clear()
+        assert not writes
+        downloads.clear()
+        journal = uploads / "repair.jsonl"
+        env["NIXCACHE_UPLOAD_JOURNAL"] = str(journal)
+        assert repair(source=diagnostic)["restored"] == 1
+        del env["NIXCACHE_UPLOAD_JOURNAL"]
+        assert sum(json.loads(row).get("body_bytes", 0) for row in journal.read_text().splitlines()) == len(original_manifest)
+        assert writes == [("PUT", location)], writes
+        assert shared in downloads
+        with urlopen(manifest_url, timeout=5) as response:
+            assert response.read() == original_manifest
+        writes.clear()
+        repair(source=diagnostic)
+        assert not writes and paired.read_bytes() == original_snapshot
+
+        # 同一标签在提交前恰好被占用。同摘要可直接复用，异摘要必须保留并报错。
+        for conflict in (True, False):
+            del tags[tag]
+            started, resume = Event(), Event()
+            packages.pause_manifest = started, resume
+            with ThreadPoolExecutor() as pool:
+                pending = pool.submit(repair, not conflict, diagnostic)
+                try:
+                    assert started.wait(timeout=30)
+                    if conflict:
+                        foreign = tags["nixcache-nar-" + store["pure"][0].removeprefix("sha256:")]
+                        tags[tag] = foreign
+                    else:
+                        other = repair(source=diagnostic)
+                finally:
+                    resume.set()
+                result = pending.result()
+            if conflict:
+                assert result["conflict"] == 1 and tags[tag] == foreign
+                writes.clear()
+                assert repair(False, source=diagnostic)["conflict"] == 1 and not writes
+            else:
+                assert result["restored"] + other["restored"] == 1
+                assert tags[tag] == manifest_digest
+            assert all(write == ("PUT", location) for write in writes)
+
+        # 诊断后正文也丢失。核实失败时保持隔离，正文恢复后只补原清单。
+        packages.remove_manifest(tag)
+        del blobs[shared]
+        writes.clear()
+        assert repair(source=diagnostic)["isolated"] == 1
+        assert not writes
+        readable(404)
+        blobs[shared] = original_body
+        job("repair")
+        # 只在写入后按标签能重新找到版本时模拟回读失败。
+        packages.archive_status = {("GET", manifest_digest): 403}
+        result = repair(False, source=diagnostic)
+        assert result["authentication"] == 1 and result["restored"] == result["released"] == 0
+        packages.archive_status.clear()
+        assert writes == [("PUT", location)]
+        readable(404)
+        job("repair")
+        packages.remove_manifest(tag)
+        writes.clear()
+        result = repair(source=diagnostic)
+        assert result["restored"] == result["released"] == 1
+        assert writes == [("PUT", location)] and paired.read_bytes() == original_snapshot
+        assert shared_ledger("manifest-restored") == before
+        readable(200)
+        assert verify(paired, 8)["frozenAt"] == stats["frozenAt"]
+
+        del blobs[shared]
+        check("snapshot", "verify", "--input", paired, "--round", "8",
+              "--diagnostics", report_path, success=False)
         packages.archive_checks.clear()
         downloads.clear()
         # 来源、用途、目标、有效期、独立工作流均先于实际归档复核。

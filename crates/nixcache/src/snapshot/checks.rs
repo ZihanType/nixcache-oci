@@ -34,6 +34,7 @@ pub(super) fn classify(error: &OciError) -> Status {
         BlobNotFound { .. } => Missing,
         BlobCheckFailed(status)
         | BlobDownloadFailed(status)
+        | ManifestPushFailed(status)
         | ManifestFetchFailed(status)
         | Token(TokenError::ExchangeFailed { status, .. })
         | Transport(TransportError::HttpStatus { status, .. }) => match status.as_u16() {

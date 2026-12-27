@@ -64,7 +64,7 @@ pub enum Operation {
         #[command(flatten)]
         auth: AuthTokenArgs,
     },
-    /// 仅独立修复工作流可复核验收缺失，按归档隔离仍失效的路径
+    /// 独立修复工作流复核验收缺失，补建原清单并按归档隔离仍失效的路径
     Repair {
         #[arg(long)]
         input: PathBuf,

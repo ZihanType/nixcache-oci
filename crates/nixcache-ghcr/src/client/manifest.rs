@@ -368,6 +368,15 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
     }
 
     pub async fn put(&self, tag: &str, manifest: &str) -> Result<(), OciError> {
+        self.push(tag, manifest, false).await.map(drop)
+    }
+
+    /// 补建时禁止连带上传配置层，条件未满足时由调用方重新读取现有清单。
+    pub(super) async fn create(&self, tag: &str, manifest: &str) -> Result<bool, OciError> {
+        self.push(tag, manifest, true).await
+    }
+
+    async fn push(&self, tag: &str, manifest: &str, create_only: bool) -> Result<bool, OciError> {
         let limit = self.client.limits().max_manifest_bytes();
         let actual = manifest.len() as u64;
         if actual > limit {
@@ -377,11 +386,14 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                 actual,
             });
         }
-        if manifest.contains(EMPTY_CONFIG_DIGEST) {
+        if !create_only && manifest.contains(EMPTY_CONFIG_DIGEST) {
             self.client.blobs().ensure_empty_config().await?;
         }
         let url = manifest_url(self.client.endpoint(), self.client.repo(), tag);
         let mut headers = self.client.get_auth_headers().await?;
+        if create_only {
+            headers.insert("If-None-Match", HeaderValue::from_static("*"));
+        }
         headers.insert(
             "Content-Type",
             HeaderValue::from_static(OCI_IMAGE_MANIFEST_MEDIA_TYPE),
@@ -401,7 +413,14 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         ) {
             self.remember_manifest(manifest).await;
             info!("已上传 OCI 清单");
-            Ok(())
+            Ok(true)
+        } else if create_only
+            && matches!(
+                status,
+                StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT
+            )
+        {
+            Ok(false)
         } else {
             Err(OciError::ManifestPushFailed(status))
         }

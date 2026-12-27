@@ -15,7 +15,7 @@ use super::{
     check_private_package,
     checks::{
         Status::{self, *},
-        download_status,
+        classify, download_status,
     },
     create_tokio_reqwest_client,
 };
@@ -28,6 +28,7 @@ use crate::{
 struct Summary {
     isolated: usize,
     released: usize,
+    restored: usize,
     skipped: usize,
     authentication: usize,
     timeout: usize,
@@ -89,8 +90,7 @@ pub(super) async fn confirm(
         repo: Env::get("NIXCACHE_REPO"),
     };
     let (repo, registry, credentials) = target.authenticated(&auth).await?;
-    let oci =
-        create_tokio_reqwest_client(&registry, &repo, credentials, false, Default::default())?;
+    let oci = create_tokio_reqwest_client(&registry, &repo, credentials, true, Default::default())?;
     check_private_package(&oci).await?;
     let client = MaintenanceClient::new(&evidence.repo)?;
     let mut summary = Summary::default();
@@ -138,23 +138,47 @@ pub(super) async fn confirm(
         if summary.uncertain(body) {
             continue;
         }
-        if body == Present && (manifest == Present || fault.manifest != Missing) {
-            // 只有原清单、压缩及原始正文均已核实才能解除对应的故障。
-            if head == Present && manifest == Present && client.repair(report(Release)).await? {
-                summary.released += 1;
-            } else {
-                summary.skipped += 1;
-            }
+        if head != body {
+            // HEAD 和下载结果互相矛盾，无法确认当前归档状态。
+            summary.transient += 1;
             continue;
         }
-        if client
-            .repair(report(Isolate {
-                blob_missing: body == Missing,
-                manifest_missing: manifest == Missing,
-            }))
-            .await?
-        {
-            summary.isolated += 1;
+        if body == Present && manifest == Missing && fault.manifest != Missing {
+            // 原诊断只有正文缺失，不能据此写入其他清单。
+            summary.skipped += 1;
+            continue;
+        }
+        if body == Missing || manifest == Missing {
+            let isolated = client
+                .repair(report(Isolate {
+                    blob_missing: body == Missing,
+                    manifest_missing: manifest == Missing,
+                }))
+                .await?;
+            if isolated {
+                summary.isolated += 1;
+            }
+            // 正文缺失须由后续受信构建补传。重复隔离和当前条目已变化都返回 false，
+            // 后者不能授权写入，故重交时再次核对现行记录和原冻结窗口。
+            if body == Missing || (!isolated && !client.repair(report(Check)).await?) {
+                summary.skipped += usize::from(!isolated);
+                continue;
+            }
+            match oci
+                .retention()
+                .restore_manifest(&digest, expected.compressed_size, &expected.manifest_digest)
+                .await
+            {
+                Ok(created) => summary.restored += usize::from(created),
+                Err(error) => {
+                    summary.uncertain(classify(&error));
+                    continue;
+                }
+            }
+        }
+        // 原受控清单、压缩正文和原始 NAR 都已核实，其他仍未修复的依赖继续隔离。
+        if client.repair(report(Release)).await? {
+            summary.released += 1;
         } else {
             summary.skipped += 1;
         }
