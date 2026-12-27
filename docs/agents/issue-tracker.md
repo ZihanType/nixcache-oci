@@ -5,6 +5,7 @@
 - 规格写入 `spec.md`。
 - 实施工单写入 `issues/<NN>-<slug>.md`，每张工单一个文件。编号从 `01` 开始，前置工单排在依赖它的工单之前。
 - 在文件开头用 `Status:` 记录分诊状态，取值见 [分诊标签](triage-labels.md)。有前置工单时，用 `Blocked by: 01, 02` 列出编号。
+- 普通工单和规格通过验收后，在开头另记 `Resolution: resolved` 和 `Resolved on: YYYY-MM-DD`，保留原有分诊状态和依赖。
 - 在文件末尾的 `## Comments` 下追加讨论，保留已有记录。
 - 读取工单时按路径查找。只给出编号时，在当前功能的 `issues/` 下查找并阅读完整文件。
 
