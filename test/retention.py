@@ -259,3 +259,23 @@ def check_retention(binary, env, check, packages, writes, tags, manifests, creat
         assert gc(again["retain_until"] + 1)[-1]["deletedNarVersions"] == 1
         assert list(tags) == ["nixcache-initialized"]
         assert all("/versions/" in path for op, path in writes if op == "DELETE")
+
+        # 新私有根经官方路径引用旧私有归档，后两者构成混合环。
+        env["GITHUB_RUN_ID"] = "128"
+        role("build")
+        with urlopen(f"{env['TEST_CONTROL']}/seed-official/{Path(x).name}/{Path(y).name}", timeout=5):
+            pass
+        env["NIX_REMOTE"] = cycle
+        early = publish(y)
+        time.sleep(max(0, early["retained_at"] + 1 - time.time()))
+        latest = publish(z)
+        check("publish-close")
+        del env["NIX_REMOTE"]
+        assert gc(early["retain_until"] + 1)[0]["expiredEntries"] == 0
+        with reader_proxy(binary, env) as url:
+            for path in (y, z):
+                nix("store", "verify", "--store", url, "--sigs-needed", "1", path)
+        assert gc(latest["retain_until"] + 1)[-1]["deletedNarVersions"] == 2
+        env.update(GITHUB_RUN_ID="129", NIX_REMOTE=cycle)
+        role("build")
+        assert publish(z) == {"pending": True}, "失去私有依赖的官方路径不能再次补足闭包"

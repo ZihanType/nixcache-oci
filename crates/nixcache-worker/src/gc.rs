@@ -107,6 +107,17 @@ pub(super) async fn handle(req: &Request, env: &Env, bytes: &[u8]) -> Result<Res
                 return Err(Denied);
             }
             let mut results = db.batch(vec![
+                // 先撤下依赖过期私有归档的官方证明，防止再次发布时误判为就绪。
+                // 这些证明均不可从保留根到达，因此同一事务内第二次计算的过期集合不变。
+                db.prepare(concat!(include_str!("expired.sql"),
+                    ", broken(store_hash) AS (
+                        SELECT store_hash FROM expired
+                        UNION
+                        SELECT r.store_hash FROM broken b CROSS JOIN official_references r
+                        WHERE r.reference = b.store_hash
+                    )
+                    DELETE FROM official_substitutes WHERE store_hash IN (SELECT store_hash FROM broken)"))
+                    .bind(&[(at as f64).into()])?,
                 db.prepare(concat!(include_str!("expired.sql"),
                     "DELETE FROM production_index WHERE store_hash IN (SELECT store_hash FROM expired)"))
                     .bind(&[(at as f64).into()])?,
@@ -115,10 +126,10 @@ pub(super) async fn handle(req: &Request, env: &Env, bytes: &[u8]) -> Result<Res
                     SELECT 1 FROM upload_ledger WHERE digest = pending_reclaims.digest
                 )"),
             ]).await?;
-            if results.len() != 3 || results.iter().any(|result| !result.success()) {
+            if results.len() != 4 || results.iter().any(|result| !result.success()) {
                 return Err(Service);
             }
-            let count = results.remove(1).results::<Count>()?.pop().ok_or(Service)?;
+            let count = results.remove(2).results::<Count>()?.pop().ok_or(Service)?;
             Ok(Response::from_json(&count.removed)?)
         }
         GcOperation::Expired { at, after } => {

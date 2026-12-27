@@ -1,9 +1,10 @@
 // 只使用临时密钥、本地 Worker 和回环归档服务。测试二进制缺少测试端口时会拒绝运行。
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { glob, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { endpoint, localMetadata } from './metadata-fixture.mjs';
@@ -18,7 +19,7 @@ test('构建与回收身份相互隔离，过期后只删除无存活引用的�
   await execute('nix-store', ['--generate-binary-cache-key', 'gc-1', secret, pub]);
   const trustedKey = (await readFile(pub, 'utf8')).trim();
   const repo = 'fixture/local-cache';
-  const { issuer, url, claims, requestToken } = await localMetadata(t, { repo, trustedKey });
+  const { issuer, url, claims, requestToken, state } = await localMetadata(t, { repo, trustedKey });
   let time, fault;
   // 保留原始 Host，使 OIDC 绑定的服务地址不变。
   const gateway = await endpoint(t, async (req, res) => {
@@ -38,7 +39,19 @@ test('构建与回收身份相互隔离，过期后只删除无存活引用的�
     });
     forward.end(body);
   });
-  const control = await endpoint(t, (req, res) => {
+  const control = await endpoint(t, async (req, res) => {
+    // 官方没有测试私钥。在独立 D1 为 GC 预置已确认的官方节点，发布和读取仍走真实接口。
+    if (req.url.startsWith('/seed-official/')) {
+      const [, , path, reference] = req.url.split('/');
+      const files = await Array.fromAsync(glob('**/*.sqlite', { cwd: state, withFileTypes: true }));
+      const file = files.find(f => f.name !== 'metadata.sqlite' && f.parentPath.includes('/d1/'));
+      const db = new DatabaseSync(join(file.parentPath, file.name));
+      const entry = {narinfo_meta:{store_path:'/nix/store/' + path,references:[reference]}};
+      db.prepare('INSERT INTO official_substitutes (store_hash, entry, fingerprint) VALUES (?,?,?)')
+        .run(path.slice(0,32),JSON.stringify(entry),'fixture');
+      db.close();
+      return res.end();
+    }
     const [, run, role, at] = req.url.split('/');
     time = at;
     fault = role;
