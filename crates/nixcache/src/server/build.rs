@@ -281,6 +281,8 @@ struct AuthorizedOutput {
     covered: bool,
     #[serde(skip)]
     official: bool,
+    #[serde(skip)]
+    in_graph: bool,
     #[serde(flatten)]
     item: NixPathInfoItem,
 }
@@ -365,6 +367,7 @@ async fn preload(
         seen.insert(item.path.clone());
         slot.send(AuthorizedOutput {
             built: false,
+            in_graph: true,
             observed_at_ms: now()?,
             covered,
             official,
@@ -434,7 +437,8 @@ async fn authorize(
                     // 运行闭包可能含未在派生输入中直接列出的依赖。图外路径只有本地官方
                     // 证据通过验签才能登记，不能查询第三方、签名或上传，也不能沿未知路径继续。
                     let official = official_signature(&expected, &item.signatures).is_some();
-                    if !official && !graph.authorizes(&item.path) {
+                    let in_graph = graph.authorizes(&item.path);
+                    if !in_graph && !official {
                         continue;
                     }
                     seen.insert(item.path.clone());
@@ -450,6 +454,7 @@ async fn authorize(
                     verified
                         .send(AuthorizedOutput {
                             built: item.path == output,
+                            in_graph,
                             observed_at_ms,
                             covered,
                             official,

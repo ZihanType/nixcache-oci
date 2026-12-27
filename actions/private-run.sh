@@ -13,6 +13,15 @@ status=0
 env -u NIXCACHE_ARTIFACT_KEY -u GITHUB_STEP_SUMMARY NIXCACHE_PROGRESS_FILE="$progress" "$@" >"$log" 2>&1 || status=$?
 node "$(dirname "$0")/progress.mjs" "$progress" || echo '::warning::部分阶段计时不可用'
 if (( status )); then
+  # 捕获失败时没有完整回执。仅在加密前追加本会话的补传明细，原始日志和路径不进公开输出。
+  if [[ $stage == capture && -n ${NIXCACHE_BUILD_SESSION:-} ]]; then
+    restores="$NIXCACHE_BUILD_SESSION/restores.json"
+    if [[ -f $restores && ! -L $restores ]]; then
+      printf '\n' >> "$log"
+      jq -ce '{restores: .}' "$restores" >> "$log" 2>/dev/null ||
+        echo '::warning::无法读取补传诊断。'
+    fi
+  fi
   printf '::error::%s 阶段失败，请查看加密诊断。\n' "$stage"
   nixcache artifact seal diagnostic "$log" "$RUNNER_TEMP/$stage-diagnostic.enc"
 fi

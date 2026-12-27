@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
-from shutil import copyfile
+from shutil import copyfile, copytree
 import subprocess
 import time
 from tempfile import TemporaryDirectory
@@ -12,6 +12,7 @@ from threading import Event
 from urllib.request import urlopen
 
 from publication_tools import publication_tools
+from finish_round import official_fixture
 from streaming import proxy
 
 
@@ -270,7 +271,7 @@ def check_isolation(binary, env, check, packages, blobs, writes):
         assert final[-1]["pendingNarVersions"] == 0
 
         # 回收后重新发布同一份构建结果。后续机器压缩字节变化，原正文若已找回仍优先采用。
-        def rebuild(run, fast=False, ok=True):
+        def rebuild(run, fast=False, ok=True, on_start=None):
             job(run)
             session = root / f"build-{run}"
             receipt = root / f"receipt-{run}"
@@ -281,8 +282,25 @@ def check_isolation(binary, env, check, packages, blobs, writes):
                           NIXCACHE_UPLOAD_JOURNAL=str(root / f"uploaded-{run}"))
             packages.received_sizes.clear()
             with proxy(binary, worker, "--build-targets", manifest, "--build-session", session):
-                check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt,
-                      success=ok)
+                if on_start:
+                    on_start((session / "hook").read_text().strip())
+                if ok:
+                    check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt)
+                else:
+                    # 执行 Action 实际捕获命令，检查其上传的诊断密文。Runner 回收后本机会话不再可用。
+                    action = Path("actions/capture").resolve()
+                    yaml = (action / "action.yml").read_text()
+                    step = yaml.split("    - name: 捕获并上传签名产物")[1].split("      run: |\n")[1].split("\n    - name:")[0]
+                    (root / "nixcache").symlink_to(binary)
+                    runner = dict(env, RUNNER_TEMP=str(root), PATH=str(root) + ":" + env["PATH"],
+                                  NIXCACHE_BUILD_SESSION=str(session), NIXCACHE_OUTPUT_RECEIPT=str(receipt),
+                                  BUILD_JSON=str(report), INPUT_ID_FILE=str(identity), GITHUB_ACTION_PATH=str(action))
+                    result = subprocess.run(["bash", "-c", step], env=runner, capture_output=True, timeout=40)
+                    assert result.returncode != 0 and b"sha256:" not in result.stdout + result.stderr
+                    sealed = root / "capture-diagnostic.enc"
+                    assert "${{ runner.temp }}/" + sealed.name in yaml
+                    assert first.encode() not in sealed.read_bytes()
+                    check("artifact", "open", "diagnostic", sealed, root / "capture.log")
             journal = Path(worker["NIXCACHE_UPLOAD_JOURNAL"]).read_text().splitlines()
             measured = sum(json.loads(line).get("body_bytes", 0) for line in journal)
             assert measured == sum(packages.received_sizes) > 0
@@ -352,6 +370,7 @@ def check_isolation(binary, env, check, packages, blobs, writes):
             return json.loads(path.read_text())
 
         failed = diagnostic(133)
+        assert json.loads((root / "capture.log").read_text().splitlines()[-1])["restores"] == failed
         assert failed[ah] == dict(original=first, selected=first, uploaded=True, status="restored")
         assert failed[bh]["uploaded"] and failed[bh]["status"] == "failed"
         del blobs[first]
@@ -391,3 +410,45 @@ def check_isolation(binary, env, check, packages, blobs, writes):
             published = saved["paths"][key]["private"]["published"]
             assert published["entry"] == new[key]["entry"]
             assert published["manifest_digest"] == new[key]["manifest_digest"]
+
+        # 先用不含官方签名的独立 Store 发布私有归档，再让有官方签名的机器恢复相同内容。
+        def host(*args):
+            return subprocess.check_output(["nix", *args], env=machine, text=True, timeout=40).strip()
+
+        machine = dict(env)
+        signed, _, _ = official_fixture(host, packages, machine, root)
+        original_record = subprocess.check_output(["nix-store", "--dump-db", signed], env=machine, text=True)
+        job(139)
+        env["NIX_REMOTE"] = f"local?root={root}/unsigned"
+        subprocess.run(["nix-store", "--init"], env=env, check=True)
+        copytree(root / "libSystem-B", root / "unsigned" / signed.lstrip("/"))
+        subprocess.run(["nix-store", "--load-db"], env=env, input=original_record, text=True, check=True)
+        assert "cache.nixos.org-1:" not in nix("path-info", "--json", signed)
+        publish(signed)
+        expr = outside.replace(both, signed)
+        report.write_text(host("build", "--impure", "--offline", "--no-link", "--json", "--expr", expr))
+        plan = json.loads(report.read_text())
+        drv, output = plan[0]["drvPath"], plan[0]["outputs"]["out"]
+        local = env["NIX_REMOTE"] = f"local?root={root}/signed"
+        host("copy", "--no-check-sigs", "--to", local, drv, output)
+        assert "cache.nixos.org-1:" in nix("path-info", "--json", signed)
+        source, snapshot = rebuild(140)
+        key_hash = Path(signed).name[:32]
+        digest = source["capture"]["private"][key_hash]["entry"]["nar_digest"]
+        for run, notify in [(141, False), (142, True)]:
+            body = blobs.pop(digest)
+            job(140)
+            evidence = root / f"diagnostic-{run}"
+            check("snapshot", "verify", "--input", snapshot, "--round", "1", "--diagnostics", evidence, success=False)
+            assert repair(140)["isolated"] == 1
+            local = env["NIX_REMOTE"] = f"local?root={root}/signed-{run}"
+            host("copy", "--no-check-sigs", "--to", local, drv)
+
+            def realize(hook):
+                host("copy", "--no-check-sigs", "--to", local, output)
+                if notify:
+                    subprocess.run([hook], env=dict(DRV_PATH=drv, OUT_PATHS=output), check=True, timeout=3)
+
+            fixed, _ = rebuild(run, on_start=realize)
+            assert blobs[digest] == body and fixed["capture"]["restores"][key_hash] == digest
+            assert fixed["outcomes"][key_hash]["kind"] == "uploaded"

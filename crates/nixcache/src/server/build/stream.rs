@@ -163,11 +163,11 @@ async fn publish(event: AuthorizedOutput, publisher: &Publisher) -> Result<Recor
     // 归档传输只在连接中断、限流和服务故障时重试。与导出器共用两次重试上限。
     let mut backoff = [2, 4].into_iter();
     let prepared = loop {
-        let attempt = if event.official {
-            publisher.prepare_official(&event.item).await
-        } else {
-            // 钩子通知已在 authorize 按本轮派生图重新核对。
+        // 额外的官方签名不取消图内产物补传原私有归档的资格。图外只允许本地官方证明。
+        let attempt = if event.in_graph {
             publisher.prepare_item(event.item.clone(), true).await
+        } else {
+            publisher.prepare_official(&event.item).await
         };
         if matches!(attempt, Err(PublishError::Archive))
             && let Some(seconds) = backoff.next()
