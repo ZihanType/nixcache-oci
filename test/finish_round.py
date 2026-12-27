@@ -480,6 +480,12 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs, tags):
                            "--source-run", "123", "--source-attempt", attempt, success=ok, stdout=True)
             return json.loads(output) if output else None
 
+        def claim(ok=True, snapshot=paired, attempt="8"):
+            output = check("snapshot", "repair", "--claim-retry", "--input", snapshot,
+                           "--diagnostics", diagnostic, "--source-run", "123", "--source-attempt", attempt,
+                           success=ok, stdout=True)
+            return json.loads(output) if output else None
+
         def readable(shared_status):
             job("")
             with proxy(binary, env) as (_, query):
@@ -533,6 +539,8 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs, tags):
         journal = uploads / "repair.jsonl"
         env["NIXCACHE_UPLOAD_JOURNAL"] = str(journal)
         assert repair(source=diagnostic)["restored"] == 1
+        assert json.loads(check("snapshot", "retries", stdout=True)) == [
+            dict(run="123", attempt="8", round="8", frozenAt=stats["frozenAt"])]
         del env["NIXCACHE_UPLOAD_JOURNAL"]
         assert sum(json.loads(row).get("body_bytes", 0) for row in journal.read_text().splitlines()) == len(original_manifest)
         assert writes == [("PUT", location)], writes
@@ -542,6 +550,30 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs, tags):
         writes.clear()
         repair(source=diagnostic)
         assert not writes and paired.read_bytes() == original_snapshot
+
+        # 候选通知不代表可领取。核实当前权限、原故障附件和窗口，重跑仍从首次冻结时间起算。
+        for role in ("build", "gc", "untrusted", "wrong-purpose", "device"):
+            job(role)
+            check("snapshot", "retries", success=False)
+            claim(False)
+        job("repair", stats["frozenAt"] + 86400)
+        assert json.loads(check("snapshot", "retries", stdout=True)) == []
+        claim(False)
+        job("repair", stats["frozenAt"] + 86399)
+        claim(False, root / "no-snapshot")
+        claim(False, light)
+        claim(False, attempt="7")
+        assert claim()["retry"] and not claim()["retry"]
+        assert not writes
+        job("")
+        advance(9, stats["frozenAt"] + 86399)
+        retried = verify(paired, 8)
+        for field in ("round", "attempts", "level", "frozenAt", "complete"):
+            assert retried[field] == stats[field]
+        advance(9, stats["frozenAt"] + 86400)
+        verify(paired, 8, False)
+        assert shared_ledger("retried") == before
+        job("repair")
 
         # 同一标签在提交前恰好被占用。同摘要可直接复用，异摘要必须保留并报错。
         for conflict in (True, False):
@@ -590,6 +622,7 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs, tags):
         writes.clear()
         result = repair(source=diagnostic)
         assert result["restored"] == result["released"] == 1
+        assert json.loads(check("snapshot", "retries", stdout=True)) == [] and not claim()["retry"]
         assert writes == [("PUT", location)] and paired.read_bytes() == original_snapshot
         assert shared_ledger("manifest-restored") == before
         readable(200)

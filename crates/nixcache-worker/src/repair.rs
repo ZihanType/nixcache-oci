@@ -2,18 +2,38 @@
 use nixcache_core::{
     IndexEntry,
     metadata::{
-        RepairOperation::{Isolate, Release},
-        RepairRequest, verified_content,
+        RepairOperation::{ClaimRetry, Isolate, Release},
+        RepairRequest, SnapshotRetry, verified_content,
     },
 };
 use serde_json::{from_slice, from_str};
-use worker::{Request, Response};
+use worker::{Date, Request, Response};
 
 use super::{
     Failure::{self, Conflict, Denied, Service},
     meter::RequestEnv as Env,
-    oidc, verification,
+    oidc,
+    verification::{RETRY_WINDOW, check as check_snapshot},
 };
+
+pub(super) async fn retries(req: &Request, env: &Env, bytes: &[u8]) -> Result<Response, Failure> {
+    let identity = from_slice(bytes).map_err(|_| Denied)?;
+    oidc::authorize_repair(req, env, &identity, bytes).await?;
+    let now = (Date::now().as_millis() / 1000) as i64;
+    let ready = env.d1("DB")?.prepare(
+        "SELECT run_id AS run, retry_source AS attempt, run_attempt AS round, frozen_at AS frozenAt
+         FROM verification_snapshots s
+         WHERE status = 'frozen' AND retry_source IS NOT NULL AND retry_claimed_at IS NULL
+           AND frozen_at > ?1 AND frozen_at <= ?2
+           AND NOT EXISTS (SELECT 1 FROM archive_faults f
+                           WHERE f.source_run = s.run_id AND f.snapshot_round = s.run_attempt)
+         ORDER BY frozen_at",
+    ).bind(&[
+        ((now - RETRY_WINDOW) as f64).into(),
+        (now as f64).into(),
+    ])?.all().await?.results::<SnapshotRetry>()?;
+    Ok(Response::from_json(&ready)?)
+}
 
 pub(super) async fn handle(req: &Request, env: &Env, bytes: &[u8]) -> Result<Response, Failure> {
     let body: RepairRequest = from_slice(bytes).map_err(|_| Denied)?;
@@ -25,7 +45,7 @@ pub(super) async fn handle(req: &Request, env: &Env, bytes: &[u8]) -> Result<Res
         return Err(Denied);
     }
     oidc::check_source(env, id)?;
-    if verification::check(env, source, false).await? != report.frozen_at {
+    if check_snapshot(env, source, false).await? != report.frozen_at {
         return Err(Conflict);
     }
     let entry = report.archive.entry;
@@ -53,6 +73,32 @@ pub(super) async fn handle(req: &Request, env: &Env, bytes: &[u8]) -> Result<Res
     };
     if from_str::<IndexEntry>(&raw).map_err(|_| Service)? != *entry {
         return Ok(Response::from_json(&false)?);
+    }
+    if matches!(report.operation, ClaimRetry) {
+        // 领取后即使通知丢失或复验再次失败也不自动重发。不能拿别的验收尝试替换故障原件。
+        let now = (Date::now().as_millis() / 1000) as i64;
+        let claimed = db
+            .prepare(
+                "UPDATE verification_snapshots SET retry_claimed_at = ?1
+             WHERE run_id = ?2 AND run_attempt = ?3 AND digest = ?4 AND frozen_at = ?5
+               AND status = 'frozen' AND retry_source = ?6 AND retry_claimed_at IS NULL
+               AND frozen_at > ?7 AND frozen_at <= ?1
+               AND NOT EXISTS (SELECT 1 FROM archive_faults
+                               WHERE source_run = ?2 AND snapshot_round = ?3)
+             RETURNING retry_claimed_at",
+            )
+            .bind(&[
+                (now as f64).into(),
+                id.run_id.as_str().into(),
+                source.round.to_string().into(),
+                source.digest.as_str().into(),
+                report.frozen_at.to_string().into(),
+                id.run_attempt.as_str().into(),
+                ((now - RETRY_WINDOW) as f64).into(),
+            ])?
+            .first::<i64>(Some("retry_claimed_at"))
+            .await?;
+        return Ok(Response::from_json(&claimed.is_some())?);
     }
 
     // 复核需要看到仍在隔离中的条目。解除时再次限定原冻结记录、故障来源和当前路径身份，

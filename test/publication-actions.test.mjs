@@ -72,7 +72,9 @@ for (const outcome of ['complete','partial','empty']) {
     const {dir,read,put,env} = runner(t,'capture');
     const observe = outcome === 'complete';
     const partial = outcome === 'partial' ? {derivations:['fixture'],outputs:['missing']} : undefined;
-    const raw=JSON.stringify({system:'x86_64-linux',capture:{paths:[],runtime:[],partial},outcomes:{}});
+    const capture = {paths:[],runtime:[],partial,restores:{private:'private-original'},
+      private:{private:{entry:{nar_digest:partial?'private-replacement':'private-original'}}}};
+    const raw=JSON.stringify({system:'x86_64-linux',capture,outcomes:{}});
     if (outcome === 'empty') put('empty-fixture','');
     put('raw',raw);
     put('input-id','test');
@@ -95,6 +97,8 @@ for (const outcome of ['complete','partial','empty']) {
       return;
     }
     assert.equal(read('receipt-x86_64-linux.enc'),raw);
+    assert.equal(read('summary').includes('新归档身份'),outcome === 'partial');
+    assert.doesNotMatch(read('summary'),/private/);
     assert.equal(existsSync(join(dir,'sample-x86_64-linux.enc')),observe);
     if (!observe) return assert.match(result.stdout,/::warning::/);
     put('round.json',JSON.stringify({receipts:{'x86_64-linux':raw},renewed_at:1796054400}));

@@ -3,7 +3,7 @@ use std::path::Path;
 
 use nixcache_core::metadata::{
     Private,
-    RepairOperation::{Check, Isolate, Release},
+    RepairOperation::{Check, ClaimRetry, Isolate, Release},
     RepairReport, SnapshotRequest,
 };
 use serde::Serialize;
@@ -26,6 +26,7 @@ use crate::{
 
 #[derive(Default, Serialize)]
 struct Summary {
+    retry: bool,
     isolated: usize,
     released: usize,
     restored: usize,
@@ -54,6 +55,7 @@ pub(super) async fn confirm(
     diagnostics: &Path,
     run: u64,
     attempt: u64,
+    claim_retry: bool,
     auth: AuthTokenArgs,
 ) -> Result<()> {
     let evidence: Evidence = from_slice(&open_repair(
@@ -90,10 +92,18 @@ pub(super) async fn confirm(
         repo: Env::get("NIXCACHE_REPO"),
     };
     let (repo, registry, credentials) = target.authenticated(&auth).await?;
-    let oci = create_tokio_reqwest_client(&registry, &repo, credentials, true, Default::default())?;
+    let oci = create_tokio_reqwest_client(
+        &registry,
+        &repo,
+        credentials,
+        !claim_retry,
+        Default::default(),
+    )?;
     check_private_package(&oci).await?;
     let client = MaintenanceClient::new(&evidence.repo)?;
     let mut summary = Summary::default();
+    let mut claim = None;
+    let mut remaining = evidence.faults.len();
     for (digest, fault) in evidence.faults {
         if !matches!(
             (fault.blob, fault.manifest),
@@ -143,6 +153,13 @@ pub(super) async fn confirm(
             summary.transient += 1;
             continue;
         }
+        if claim_retry {
+            if body == Present && manifest == Present {
+                remaining -= 1;
+                claim = Some(report(ClaimRetry));
+            }
+            continue;
+        }
         if body == Present && manifest == Missing && fault.manifest != Missing {
             // 原诊断只有正文缺失，不能据此写入其他清单。
             summary.skipped += 1;
@@ -182,6 +199,11 @@ pub(super) async fn confirm(
         } else {
             summary.skipped += 1;
         }
+    }
+    if remaining == 0
+        && let Some(request) = claim
+    {
+        summary.retry = client.repair(request).await?;
     }
     println!("{}", to_string(&summary)?);
     if summary.authentication + summary.timeout + summary.transient + summary.conflict > 0 {

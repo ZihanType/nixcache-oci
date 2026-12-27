@@ -16,7 +16,7 @@ use nixcache_core::{
         BatchItem, BuildIdentity, ChangesPage, ChangesRequest, ConflictDiagnostic, IndexPage,
         IndexRequest, LookupRequest, MaintenanceIdentity, Official, OfficialEvidence, Prepare,
         ProductionIndex, PublicationState, Published, Reader, RenewRequest, RepairReport,
-        RepairRequest, Restore, Route, Single, SnapshotRequest, Upload,
+        RepairRequest, Restore, Route, Single, SnapshotRequest, SnapshotRetry, Upload,
     },
 };
 use nixcache_ghcr::{canonical_repository, operations::worker};
@@ -166,15 +166,27 @@ impl MaintenanceClient {
     }
 
     pub(crate) async fn repair(&self, report: RepairReport) -> Result<bool, MetadataError> {
-        let origin = self.service.origin().ascii_serialization();
         let request = RepairRequest {
             identity: self.identity.clone(),
             report,
         };
-        let encoded = to_vec(&request).map_err(|_| Configuration)?;
+        self.repair_request(Route::Repair, &request).await
+    }
+
+    pub(crate) async fn retries(&self) -> Result<Vec<SnapshotRetry>, MetadataError> {
+        self.repair_request(Route::Retries, &self.identity).await
+    }
+
+    async fn repair_request<T: DeserializeOwned>(
+        &self,
+        route: Route,
+        request: &impl Serialize,
+    ) -> Result<T, MetadataError> {
+        let origin = self.service.origin().ascii_serialization();
+        let encoded = to_vec(request).map_err(|_| Configuration)?;
         let token =
             actions_token(&self.client, &RepairRequest::audience(&origin, &encoded)).await?;
-        authorized(&self.client, &self.service, Route::Repair, &token, &request).await
+        authorized(&self.client, &self.service, route, &token, request).await
     }
 
     pub(crate) async fn backup(

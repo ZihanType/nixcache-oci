@@ -246,7 +246,7 @@ test('平台收尾签发加密回执，整轮统一续期，失败重跑只沿�
       const {report} = JSON.parse(body);
       if (report.operation.isolate) isolated = report;
     }
-    if (claims.device && req.url === '/v1/repair') headers.authorization = 'Bearer nco1_' + 'a'.repeat(43);
+    if (claims.device && ['/v1/repair','/v1/retries'].includes(req.url)) headers.authorization = 'Bearer nco1_' + 'a'.repeat(43);
     const forward = request(url + req.url, {method:req.method,headers}, async response => {
       // 甲发完正文，乙先发布。切到逐项后才让甲遇到正文响应丢失，回执仍须保留甲的上传。
       if (claims.run_attempt === '13' && response.statusCode === 200) {

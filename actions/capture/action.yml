@@ -78,6 +78,10 @@ runs:
         if jq -e '.capture.roots | length == 0' "$NIXCACHE_OUTPUT_RECEIPT" >/dev/null; then
           echo '本平台已发布可用依赖，没有成功根产物可恢复。' >> "$GITHUB_STEP_SUMMARY"
         fi
+        if jq -e '.capture as $c | any(($c.restores // {} | to_entries)[];
+          $c.private[.key].entry.nar_digest != .value)' "$NIXCACHE_OUTPUT_RECEIPT" >/dev/null; then
+          echo '补传采用新归档身份，旧快照不能据此复验。需重新构建并按新轮次冻结的快照验收。' >> "$GITHUB_STEP_SUMMARY"
+        fi
         # 明文回执退出时清理，观测数据必须先独立加密。
         if [[ "${NIXCACHE_OBSERVE:-}" == true ]]; then
           unset NIXCACHE_INPUT_ID

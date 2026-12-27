@@ -9,6 +9,9 @@ use super::{
     oidc,
 };
 
+/// ADR-0030 从首次冻结起算，单位为秒。
+pub(super) const RETRY_WINDOW: i64 = 24 * 60 * 60;
+
 pub(super) async fn handle(
     req: &Request,
     env: &Env,
@@ -65,7 +68,7 @@ pub(super) async fn check(env: &Env, body: &SnapshotRequest, freeze: bool) -> Re
            AND renewed_at = ?5 AND digest = ?6 AND status = 'frozen'
            AND frozen_at >= renewed_at",
     ).bind(&args[..6])?.first::<i64>(Some("frozen_at")).await?.ok_or(Conflict)?;
-    if now < frozen_at || now - frozen_at >= 86_400 {
+    if now < frozen_at || now - frozen_at >= RETRY_WINDOW {
         return Err(Conflict);
     }
     Ok(frozen_at)

@@ -47,6 +47,8 @@ pub enum Route {
     Official,
     #[strum(serialize = "/v1/repair")]
     Repair,
+    #[strum(serialize = "/v1/retries")]
+    Retries,
     #[strum(serialize = "/v1/recover")]
     Recover,
     #[strum(serialize = "/v1/batch")]
@@ -65,6 +67,7 @@ impl Route {
         const ENTRY: usize = 256 * 1024;
         match self {
             Self::Backup
+            | Self::Retries
             | Self::Inventory
             | Self::Freeze
             | Self::Verify
@@ -100,7 +103,7 @@ impl Route {
             Self::Inventory => "inventory",
             Self::Gc => "gc",
             Self::Backup => "backup",
-            Self::Repair => "repair",
+            Self::Repair | Self::Retries => "repair",
             Self::Recover => return None,
         })
     }
@@ -138,6 +141,16 @@ pub struct RepairRequest {
     pub report: RepairReport,
 }
 
+/// 原运行、提供故障依据的验收尝试和首次冻结的构建轮次可各不相同。
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SnapshotRetry {
+    pub run: String,
+    pub attempt: String,
+    pub round: String,
+    pub frozen_at: i64,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepairReport {
@@ -151,6 +164,8 @@ pub struct RepairReport {
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum RepairOperation {
     Check,
+    /// 原故障均已消除。仅允许独立修复身份为首次冻结的快照领取一次调度机会。
+    ClaimRetry,
     /// 原冻结快照对应的正文和受控清单均已重新核实。
     Release,
     Isolate {

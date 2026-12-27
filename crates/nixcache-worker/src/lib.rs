@@ -168,6 +168,7 @@ async fn dispatch(mut req: Request, env: RequestEnv) -> Result<Response, Failure
     }
     match route {
         Route::Repair => repair::handle(&req, &env, &bytes).await,
+        Route::Retries => repair::retries(&req, &env, &bytes).await,
         Route::Recover => recovery::handle(&req, &env, &bytes).await,
         Route::Freeze | Route::Verify => {
             verification::handle(&req, &env, &bytes, route == Route::Freeze).await

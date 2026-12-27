@@ -149,7 +149,7 @@ and nixcache snapshot verify --input snapshot.enc --round "$actual" --diagnostic
 
 `actions/verify` 验收失败时保留原诊断。若发现归档缺失，另将原始密文 `snapshot.enc` 与 `verify-diagnostic.enc` 作为 `nixcache-repair-attempt-<验收尝试>` 保留两天。原工作流直接结束，保留失败、发布和续期结果。
 
-修复工作流监听受信构建的 `workflow_run.completed`，与构建、部署和 GC 共用工作流级互斥组。校验仓库、工作流文件、分支、原运行、尝试和附件归属后，使用固定发行版执行以下命令。作业需要 `actions: read`、`packages: write`、`id-token: write` 以及与验收相同的目标、元数据地址、签名公钥和附件密钥。包写权限用于补建原清单，验收作业仍只读。不检出来源代码，不加载签名私钥。原运行及尝试从受信事件取得，不改写修复作业自身的运行标识。
+修复工作流监听受信构建的 `workflow_run.completed`，写入作业与构建、部署和 GC 共用互斥组。校验仓库、工作流文件、分支、原运行、尝试和附件归属后，使用固定发行版执行以下命令。作业需要 `actions: read`、`packages: write`、`id-token: write` 以及与验收相同的目标、元数据地址、签名公钥和附件密钥。包写权限用于补建原清单，验收作业仍只读。不检出来源代码，不加载签名私钥。原运行及尝试从受信事件取得，不改写修复作业自身的运行标识。
 
 ```fish
 nixcache snapshot repair --input snapshot.enc --diagnostics verify-diagnostic.enc --source-run "$SOURCE_RUN" --source-attempt "$SOURCE_ATTEMPT"
@@ -174,6 +174,18 @@ nixcache snapshot repair --input snapshot.enc --diagnostics verify-diagnostic.en
 原正文已找回时直接下载核实。仍缺失时从本机导出，按实际发送量计入构建上传。提交前重新核对清单和正文，原压缩摘要及大小一致时恢复原归档。压缩字节变化时独立发布新归档，只有依赖已齐全的路径才恢复读取。旧快照继续验收原归档，新版本需在新轮次验收。
 
 加密回执的 `capture.restores` 记录补传前的归档摘要，对照 `capture.private` 可查最终采用的版本。`outcomes` 仍按实际发送标记上传或复用。补传失败时不签发完整回执。私有会话目录的 `restores.json` 分路径保留原摘要、选定摘要、是否发送正文及结果，诊断文件不得公开或用作后续授权。
+
+### 修复后自动复验
+
+补建清单的写作业释放互斥资源后，或后续构建补传正文并结束后，独立修复身份使用 `nixcache snapshot retries` 查询已解除隔离的快照。结果仅供调度作业读取。对每个候选核对原运行、原验收尝试及其失败作业，按构建轮次下载原快照，确认它与故障附件中的快照逐字节一致。
+
+使用 `packages: read` 及独立修复 OIDC 执行下列命令。它仅复核已恢复的内容并向 Worker 申请一次调度机会，不写入 GHCR，不改变隔离、发布或续期状态。
+
+```fish
+nixcache snapshot repair --claim-retry --input snapshot.enc --diagnostics verify-diagnostic.enc --source-run "$SOURCE_RUN" --source-attempt "$SOURCE_ATTEMPT"
+```
+
+仅当 `retry` 为真，才由没有包权限、OIDC 或附件密钥的作业，以 `actions: write` 重跑原运行中的验收作业。调度中断、结果不明或再次失败均不自动重发。验收只读原快照，沿用级别、回执来源和首次冻结时刻。满 24 小时、材料丢失或归档身份变化时须重新构建，禁止用其他验收对象替代。
 
 ### 在线切换复用登记
 

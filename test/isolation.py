@@ -72,6 +72,15 @@ def check_isolation(binary, env, check, packages, blobs, writes):
             job(124)
             return json.loads(result)
 
+        def retries():
+            job(456, "repair")
+            return json.loads(check("snapshot", "retries", stdout=True))
+
+        def claim(source=123, ok=True):
+            result = check("snapshot", "repair", "--claim-retry", "--input", snapshot, "--diagnostics", evidence,
+                           "--source-run", str(source), "--source-attempt", "1", stdout=True, success=ok)
+            return json.loads(result) if result else None
+
         def node(name):
             return nix("eval", "--raw", "--expr", f'builtins.toFile "{name}" "{root.name}-{name}"')
 
@@ -212,8 +221,19 @@ def check_isolation(binary, env, check, packages, blobs, writes):
             blobs[first] = originals[first]
             assert repair()["released"] == 1
             visible(resident, 404, b, both)
-            blobs[second] = originals[second]
-            assert repair()["released"] == 1
+            assert retries() == []
+            job(126)
+            # 第二份由后续构建实际补传。原故障全部解除后只允许一个并发事件领取复验。
+            assert publish(b)["retained_at"] == renewed
+            check("publish-close")
+            assert blobs[second] == originals[second]
+            writes.clear()
+            assert [item["run"] for item in retries()] == ["123"]
+            with ThreadPoolExecutor() as pool:
+                attempts = list(pool.map(lambda _: claim(), range(2)))
+            assert sum(item["retry"] for item in attempts) == 1
+            assert not claim()["retry"] and retries() == []
+            job(124)
             visible(resident, 200, both, a, b)
             assert not writes
             destination = f"local?root={root}/reader"
@@ -349,6 +369,8 @@ def check_isolation(binary, env, check, packages, blobs, writes):
         job(130)
         assert snapshot.read_bytes() == sealed
         check("snapshot", "verify", "--input", snapshot, "--round", "1", success=False)
+        assert retries() == []
+        assert not claim(130)["retry"]
         # 备份只描述仍在使用的归档。留给正常 GC 的旧故障不应被当成新版本的隔离依据。
         job(789, "backup")
         fixed = root / "recompressed.enc"

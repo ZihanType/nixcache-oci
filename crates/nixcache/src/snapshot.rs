@@ -29,7 +29,7 @@ use crate::{
     artifact::{open_snapshot, seal_diagnostic, seal_snapshot},
     env::Env,
     init::check_private_package,
-    metadata::MetadataClient,
+    metadata::{MaintenanceClient, MetadataClient},
     nix::CaptureMode,
     options::{AuthTokenArgs, OciTargetArgs},
     receipt::{Submission, check_content, content, fingerprint, official_signature, trust},
@@ -74,9 +74,14 @@ pub enum Operation {
         source_run: u64,
         #[arg(long)]
         source_attempt: u64,
+        /// 仅核实所有原故障已消除并领取一次自动复验，不修改归档或隔离状态
+        #[arg(long)]
+        claim_retry: bool,
         #[command(flatten)]
         auth: AuthTokenArgs,
     },
+    /// 以修复身份列出仍在窗口内、已解除隔离的原运行
+    Retries,
     /// 只读核对原始附件和首次冻结时间，输出可公开的验收范围
     Restore {
         #[arg(long)]
@@ -414,9 +419,23 @@ async fn execute(operation: Operation) -> Result<()> {
             diagnostics,
             source_run,
             source_attempt,
+            claim_retry,
             auth,
         } => {
-            repair::confirm(&input, &diagnostics, source_run, source_attempt, auth).await?;
+            repair::confirm(
+                &input,
+                &diagnostics,
+                source_run,
+                source_attempt,
+                claim_retry,
+                auth,
+            )
+            .await?;
+        }
+        Operation::Retries => {
+            let repo = Env::get("NIXCACHE_REPO").ok_or("缺少目标仓库")?;
+            let retries = MaintenanceClient::new(&repo)?.retries().await?;
+            println!("{}", json!(retries));
         }
         Operation::Restore { input, round } => {
             let snapshot = restore(&input, round).await?;
