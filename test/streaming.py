@@ -186,8 +186,14 @@ def check_streaming(binary, env, downloads, packages):
             copy("after")
             nix("build", "--impure", "--no-link", "--option", "post-build-hook", hook, "path:.#ci.builds.burst")
             # 返回成功要保证所有已接收的输出都有终态，且会话明细仍可供补漏和保留来源。
-            drain = [binary, "build-drain", "--build-session", session]
-            subprocess.run(drain, env=env, check=True, timeout=30)
+            # 正式收尾会扩展运行闭包，未授权的相邻路径不能因进入闭包而获得签名。
+            report, receipt = root / "failed.json", root / "receipt"
+            targets = json.loads(manifest.read_text())["targets"]
+            report.write_text(json.dumps({"failedBuild": [t["drvPath"] for t in targets]}))
+            capture = [binary, "capture", "--build-session", session, "--build-json", report,
+                       "--output-receipt", receipt]
+            result = subprocess.run(capture, env=worker, capture_output=True, timeout=30)
+            assert result.returncode != 0 and not receipt.exists(), "缺少图外路径的可信证明，不能签发回执"
             summary = json.loads((session / "drained.json").read_text())
             entries = [json.loads(row) for row in (session / "stream.jsonl").read_text().splitlines()]
             assert len(entries) == 23 and summary["rejected"] == summary["deferred"] == 0

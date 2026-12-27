@@ -133,11 +133,20 @@ async fn reconcile(
     item: &NixPathInfoItem,
     publisher: &Publisher,
     authorized: &HashSet<String>,
+    index: &LiveIndex,
 ) -> Result<(Publication, Option<Box<IndexEntry>>), ProxyError> {
-    let (expected, prepared) = publisher
-        .prepare_item(item.clone(), authorized.contains(&item.path))
-        .await
-        .map_err(|_| BuildSession)?;
+    let (expected, prepared) = if authorized.contains(&item.path) {
+        publisher.prepare_item(item.clone(), true).await
+    } else if index
+        .current(&item.store_hash().ok_or(BuildSession)?)?
+        .is_some()
+    {
+        // 运行闭包里的现有私有路径仅可复用，预检时条目已失效也不得签名。
+        publisher.prepare_item(item.clone(), false).await
+    } else {
+        publisher.prepare_official(item).await
+    }
+    .map_err(|_| BuildSession)?;
     let uploaded = prepared.uploaded();
     let state = publisher
         .submit(expected, prepared)
@@ -213,7 +222,12 @@ async fn reconcile_all(
     let mut pending = Vec::new();
     let mut order = Order::new(paths);
     let mut work = FuturesUnordered::new();
-    let run = |id: usize| async move { (id, reconcile(&paths[id], publisher, authorized).await) };
+    let run = |id: usize| async move {
+        (
+            id,
+            reconcile(&paths[id], publisher, authorized, index).await,
+        )
+    };
     loop {
         while work.len() < concurrency
             && let Some(id) = order.next()
@@ -337,8 +351,8 @@ pub(super) async fn finish(
     let scope = graph
         .scope(&read(dir.join("report.json")).map_err(|_| BuildSession)?)
         .await?;
-    // 在扩展运行闭包前固定补传权限，包含本机 Nix 已核实的动态输出。
-    let authorized = scope.paths.iter().cloned().collect();
+    // 只有派生图选定的输入、已实现的输出和本轮代理自行生成的探针可以签名或上传。
+    let mut authorized = scope.paths.iter().cloned().collect::<HashSet<_>>();
     if !summary.rejected_paths.is_empty() {
         // 永久拒绝向引用方传播。其余路径仍可补漏，无需探针，也不能签发完整回执。
         let paths = closure(scope.paths).await?;
@@ -373,7 +387,7 @@ pub(super) async fn finish(
     let system = SystemArch::from(Env::get("NIXCACHE_SYSTEM").ok_or(BuildSession)?.as_str());
     let probe = probe(system, run, attempt).await?;
     let mut inputs = scope.paths;
-    if inputs.contains(&probe) {
+    if !authorized.insert(probe.clone()) {
         return Err(BuildSession);
     }
     inputs.push(probe.clone());

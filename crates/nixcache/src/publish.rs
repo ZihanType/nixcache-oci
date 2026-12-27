@@ -262,7 +262,7 @@ impl Publisher {
     pub(crate) async fn prepare_item(
         &self,
         item: NixPathInfoItem,
-        may_restore: bool,
+        may_upload: bool,
     ) -> Result<(String, PreparedPublication), PublishError> {
         let hash = validate_store_path(&item.path).map_err(|_| Integrity)?;
         let mut items = [item];
@@ -280,7 +280,7 @@ impl Publisher {
             Preflight::Existing(state) if !sent || matches!(state, Publication::Official(_)) => {
                 return Ok((expected, PreparedPublication::Existing(state)));
             }
-            Preflight::Missing(..) if !may_restore => return Err(Configuration),
+            _ if !may_upload => return Err(Configuration),
             Preflight::Missing(archive, version) => Some((archive, version)),
             Preflight::New
                 if let Some(evidence) = official::evidence(&items[0], &self.key).await =>

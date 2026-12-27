@@ -36,7 +36,7 @@ test('甲在 B 构建期间发布 A，乙先未命中再实际复制并验签，
     res.writeHead(upstream.status).end(await upstream.text());
   });
   // 透明转发保留 Host，确保 Worker 自行核对受众。第一次成功提交后中断返回通道。
-  let lost, replayed = false, requests = 0;
+  let lost, replayed = false, requests = 0, unselected = false;
   const latency = [];
   const gateway = await endpoint(t, async (req, res) => {
     let text = '';
@@ -56,8 +56,7 @@ test('甲在 B 构建期间发布 A，乙先未命中再实际复制并验签，
     if (['/v1/reuse', '/v1/batch'].includes(req.url)) {
       latency.push(performance.now() - start);
       assert.ok(payload.items.every(item => item.fingerprint || item.private || item.official));
-      assert.ok(!payload.items.some(item => item.fingerprint?.split(';')[1].endsWith('-unselected')),
-        '图外未签名依赖不能触发预检');
+      unselected ||= payload.items.some(item => item.fingerprint?.split(';')[1].endsWith('-unselected'));
       if (!lost && result.status === 200 && payload.items.some(item => item.private)) {
         lost = text;
         return res.destroy();
@@ -76,6 +75,7 @@ test('甲在 B 构建期间发布 A，乙先未命中再实际复制并验签，
   latency.sort((a,b) => a - b);
   t.diagnostic(`OIDC 签发 ${issued} 次，发布请求 ${requests} 次，批次往返中位数 ${latency[latency.length >> 1]?.toFixed(1)} ms。${stdout.trim()}`);
   assert.ok(replayed, '提交响应丢失后应重交同一批元数据');
+  assert.ok(!unselected, '图外未签名依赖不能触发预检');
   assert.ok(requests < 38, '仅三个构建输出和十六份源码逐项预检与提交就需要 38 次请求');
 });
 
