@@ -82,31 +82,47 @@ pub(super) struct Evidence {
     pub faults: BTreeMap<NarDigest, Fault>,
 }
 
+#[derive(Clone, Copy)]
+enum Check {
+    Blob,
+    Manifest,
+}
+
 impl ManagedArchive {
+    async fn check(
+        &self,
+        oci: &OciClient<ReqwestTransport>,
+        digest: &NarDigest,
+        check: Check,
+    ) -> Status {
+        match check {
+            Check::Blob => match oci.blobs().head_size(digest.as_str()).await {
+                Ok(Some(actual)) if actual == self.compressed_size => Present,
+                Ok(Some(_)) => Conflict,
+                Ok(None) => Missing,
+                Err(error) => classify(&error),
+            },
+            Check::Manifest => match oci
+                .retention()
+                .present_manifest(digest, self.compressed_size, &self.manifest_digest)
+                .await
+            {
+                Ok(true) => Present,
+                Ok(false) => Missing,
+                Err(error) => classify(&error),
+            },
+        }
+    }
+
     pub(super) async fn inspect(
         &self,
         oci: &OciClient<ReqwestTransport>,
         digest: &NarDigest,
     ) -> (Status, Status) {
-        let blobs = oci.blobs();
-        let retention = oci.retention();
-        let size = self.compressed_size;
-        let (body, manifest) = tokio::join!(
-            blobs.head_size(digest.as_str()),
-            retention.present_manifest(digest, size, &self.manifest_digest),
-        );
-        let blob = match body {
-            Ok(Some(actual)) if actual == size => Present,
-            Ok(Some(_)) => Conflict,
-            Ok(None) => Missing,
-            Err(error) => classify(&error),
-        };
-        let manifest = match manifest {
-            Ok(true) => Present,
-            Ok(false) => Missing,
-            Err(error) => classify(&error),
-        };
-        (blob, manifest)
+        tokio::join!(
+            self.check(oci, digest, Check::Blob),
+            self.check(oci, digest, Check::Manifest)
+        )
     }
 }
 
@@ -136,31 +152,41 @@ impl Evidence {
         archives: &BTreeMap<NarDigest, ManagedArchive>,
         stats: &mut Value,
     ) {
-        // 以归档为单位限制并发，任一失败都要收完其余检查，避免修复时遗漏独立故障。
-        let total = archives.len();
-        let checks = stream::iter(archives)
-            .map(|(digest, expected)| async move {
-                let (blob, manifest) = expected.inspect(oci, digest).await;
-                Ok::<_, Infallible>((digest, expected, blob, manifest))
+        // 每份归档仍有两项独立检查，共享原来的在途请求预算。慢响应只占一个槽，
+        // 不再阻塞下一份归档的独立检查。任一失败仍须收完全部结果。
+        let kinds = [Check::Blob, Check::Manifest];
+        let total = archives.len() * kinds.len();
+        let checks = stream::iter(archives.iter().flat_map(|(digest, expected)| {
+            kinds.map(|kind| async move {
+                let status = expected.check(oci, digest, kind).await;
+                Ok::<_, Infallible>((digest, expected, kind, status))
             })
-            .buffer_unordered(VERIFY_CONCURRENCY);
+        }))
+        .buffer_unordered(VERIFY_CONCURRENCY * kinds.len());
         let Ok(completed) = Progress::default()
             .collect("核对私有归档与受控清单", total, checks)
             .await;
-        stats["blobChecks"] = json!(completed.len());
-        stats["manifestChecks"] = json!(completed.len());
-        for (digest, expected, blob, manifest) in completed {
-            if blob != Present || manifest != Present {
-                self.faults.insert(
-                    digest.clone(),
-                    Fault {
-                        expected: expected.clone(),
-                        blob,
-                        manifest,
-                    },
-                );
+        let mut blobs = 0;
+        let mut manifests = 0;
+        for (digest, expected, kind, status) in completed {
+            match kind {
+                Check::Blob => blobs += 1,
+                Check::Manifest => manifests += 1,
+            }
+            if status != Present {
+                let fault = self.faults.entry(digest.clone()).or_insert_with(|| Fault {
+                    expected: expected.clone(),
+                    blob: Present,
+                    manifest: Present,
+                });
+                match kind {
+                    Check::Blob => fault.blob = status,
+                    Check::Manifest => fault.manifest = status,
+                }
             }
         }
+        stats["blobChecks"] = json!(blobs);
+        stats["manifestChecks"] = json!(manifests);
     }
 
     pub(super) fn download_error(

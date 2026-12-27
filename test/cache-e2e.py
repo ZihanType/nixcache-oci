@@ -52,6 +52,7 @@ class Packages(BaseHTTPRequestHandler):
     official = {}
     pause_upload = None
     pause_manifest = None
+    wait_for_manifests = None
     archive_checks = []
     archive_status = {}
 
@@ -236,6 +237,14 @@ class Packages(BaseHTTPRequestHandler):
         if (op, kind) == ("HEAD", "blobs") or (
                 op == "GET" and kind == "manifests" and ref.startswith("nixcache-nar-")):
             self.archive_checks.append((op, key))
+            if self.wait_for_manifests:
+                pending, ready, blocked = self.wait_for_manifests
+                if op == "GET":
+                    pending.discard(key)
+                    if not pending:
+                        ready.set()
+                elif not ready.wait(timeout=5):
+                    blocked.set()
         if status := self.archive_status.get((op, key)):
             return self.reply(status)
         if kind == "blobs" and self.failure == "missing" and key in blobs and blobs[key] != b"{}":

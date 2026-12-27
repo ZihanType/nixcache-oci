@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Event
 import time
 from urllib.request import Request, urlopen
 
@@ -180,3 +181,12 @@ def check_warm_round(binary, env, check, packages, reads, downloads, blobs):
                         check(*command, success=False)
                     assert not (run / fault).exists()
                 del env["NIXCACHE_RECEIPT_ATTEMPTS"]
+                # 本轮正文响应滞后时，独立清单仍可核实。超时只防止用例死锁。
+                pending = {item["manifest_digest"] for item in private.values()}
+                ready, blocked = Event(), Event()
+                packages.wait_for_manifests = pending, ready, blocked
+                check("snapshot", "verify", "--input", snapshot, "--round", str(attempt),
+                      "--diagnostics", diagnostic)
+                packages.wait_for_manifests = None
+                assert ready.is_set() and not blocked.is_set(), "正文等待阻塞了独立清单的核实"
+                phase()
