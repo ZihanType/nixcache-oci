@@ -33,7 +33,7 @@ use zeroize::Zeroizing;
 
 mod batch;
 
-pub(crate) use batch::{PUBLICATION_WINDOW, REUSE_WINDOW};
+pub(crate) use batch::{CAPTURE_WINDOW, PUBLICATION_WINDOW, REUSE_WINDOW};
 
 use self::{MetadataError::*, batch::Queue};
 use crate::env::Env;
@@ -333,6 +333,13 @@ impl MetadataClient {
     pub(crate) fn batched(mut self) -> Self {
         self.queue = Some(Queue::start(self.clone()));
         self
+    }
+
+    pub(crate) fn begin_capture(&mut self) {
+        if let Some(mut queue) = self.queue.take() {
+            queue.capture(self.clone());
+            self.queue = Some(queue);
+        }
     }
 
     async fn token(&self, purpose: &str) -> Result<String, MetadataError> {

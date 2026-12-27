@@ -28,6 +28,9 @@ const REUSE_WAIT: Duration = Duration::from_millis(5);
 // 云端复测中，增加复用在途批次可减少长往返下的收尾等待。新产物保持原发布上限。
 const BATCHES: usize = 2;
 const REUSE_BATCHES: usize = 4;
+// 只在所有后台任务结束后扩大收尾预检窗口，不改变每批规模、发布或传输并发。
+const CAPTURE_BATCHES: usize = 8;
+pub(crate) const CAPTURE_WINDOW: usize = REUSE_LIMIT * CAPTURE_BATCHES;
 pub(crate) const PUBLICATION_WINDOW: usize = BATCH_LIMIT * BATCHES;
 pub(crate) const REUSE_WINDOW: usize = REUSE_LIMIT * REUSE_BATCHES;
 
@@ -57,7 +60,6 @@ impl Queue {
     pub(super) fn start(client: MetadataClient) -> Self {
         // 复用与新发布各自成批。核对大量已知路径时不挤占即时发布的请求窗口。
         let (publish, submissions) = channel(BATCH_LIMIT);
-        let (reuse, checks) = channel(REUSE_LIMIT);
         let publisher = client.clone();
         spawn(run(submissions, BATCH_LIMIT, BATCHES, async move |items| {
             let batch = PublicationBatch {
@@ -66,23 +68,27 @@ impl Queue {
             };
             publisher.call(Route::Batch, &batch).await
         }));
-        spawn(run(
-            checks,
-            REUSE_LIMIT,
-            REUSE_BATCHES,
-            async move |items| {
-                let batch = ReuseBatch {
-                    identity: client.identity.clone(),
-                    batch_id: BuildIdentity::input_hash(&to_vec(&items).map_err(|_| Unavailable)?),
-                    items,
-                };
-                client.call(Route::Reuse, &batch).await
-            },
-        ));
         Self {
             publish: Group(publish, WAIT),
-            reuse: Group(reuse, REUSE_WAIT),
+            reuse: Self::reuse_group(client, REUSE_BATCHES),
         }
+    }
+
+    pub(super) fn capture(&mut self, client: MetadataClient) {
+        self.reuse = Self::reuse_group(client, CAPTURE_BATCHES);
+    }
+
+    fn reuse_group(client: MetadataClient, batches: usize) -> Group<Prepare> {
+        let (reuse, checks) = channel(REUSE_LIMIT);
+        spawn(run(checks, REUSE_LIMIT, batches, async move |items| {
+            let batch = ReuseBatch {
+                identity: client.identity.clone(),
+                batch_id: BuildIdentity::input_hash(&to_vec(&items).map_err(|_| Unavailable)?),
+                items,
+            };
+            client.call(Route::Reuse, &batch).await
+        }));
+        Group(reuse, REUSE_WAIT)
     }
 }
 

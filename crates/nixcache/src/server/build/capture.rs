@@ -28,7 +28,7 @@ use super::{
 use crate::{
     artifact::private_file,
     env::Env,
-    metadata::{PUBLICATION_WINDOW, REUSE_WINDOW},
+    metadata::{CAPTURE_WINDOW, PUBLICATION_WINDOW},
     nix::{CaptureMode, ClosureEngine, NixCli, STORE_PATH_BATCH_SIZE, filter::NixPathInfoItem},
     publish::{ProofCounts, Publication},
     receipt::{
@@ -309,7 +309,7 @@ async fn reconcile_all(
                 fallback_queue.push_back(id);
             }
         }
-        while checking.len() < REUSE_WINDOW
+        while checking.len() < CAPTURE_WINDOW
             && let Some(id) = proofs.pop_front()
         {
             checking.push(run(id));

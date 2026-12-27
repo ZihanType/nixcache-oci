@@ -225,6 +225,10 @@ impl Publisher {
         self.prepare_item(items.remove(0), true).await
     }
 
+    pub(crate) fn begin_capture(&mut self) {
+        self.metadata.begin_capture();
+    }
+
     async fn existing(&self, hash: StoreHash, expected: &str) -> Result<Preflight, PublishError> {
         let state = self.metadata.prepare(hash, expected, &self.key).await?;
         if let Some(proof) = state.isolation {

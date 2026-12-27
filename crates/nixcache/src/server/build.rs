@@ -200,7 +200,7 @@ pub(super) async fn start(
     let signing = SigningKeyArgs {
         signing_key_file: secret.as_ref().map(|key| key.path().into()),
     };
-    let publisher =
+    let mut publisher =
         Publisher::with_clients(client.clone().batched(), state.oci_client.clone(), &signing)
             .await
             .map_err(|_| BuildSession)?;
@@ -252,6 +252,7 @@ pub(super) async fn start(
         rename(dir.join(".drained"), dir.join("drained.json")).map_err(|_| BuildSession)?;
         let mut status = u8::from(summary.rejected == 0);
         if reconcile {
+            publisher.begin_capture();
             let result = capture::finish(&dir, &graph, &index, &publisher, summary).await;
             status = result.unwrap_or_default();
         }
