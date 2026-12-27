@@ -361,6 +361,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         check_order(binary, env, check, registry_reads)
         server.shutdown()
         sys.exit(0)
+    if mode == "--stream-proofs":
+        from streaming import check_proofs
+        check("init")
+        check_proofs(binary, env, check, Packages)
+        server.shutdown()
+        sys.exit(0)
     if mode == "--streaming":
         from streaming import check_streaming
         check("init")

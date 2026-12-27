@@ -4,8 +4,8 @@ use std::{collections::HashMap, path::Path, sync::Mutex};
 use nixcache_core::{
     IndexEntry, NarDigest, OriginMetadata, StoreHash, SystemArch,
     metadata::{
-        ArchiveProof, BuildIdentity, OfficialEvidence, PublicationState, Published, Restore,
-        verified_content,
+        ArchiveProof, BuildIdentity, OfficialEvidence, PROOF_LIMIT, PublicationState, Published,
+        Restore, verified_content,
     },
     validate_store_path,
 };
@@ -103,6 +103,15 @@ impl PreparedPublication {
 
 // 沿用分段读取的 8 MiB 分界。按原始 NAR 大小限制并发压缩与归档的内存峰值。
 pub(crate) const LARGE_NAR: u64 = 8 * 1024 * 1024;
+
+#[derive(Default, Serialize)]
+pub(crate) struct ProofCounts {
+    requested: usize,
+    verified: usize,
+    unavailable: usize,
+    invalid: usize,
+    conflicts: usize,
+}
 
 pub struct Publisher {
     small: Semaphore,
@@ -244,6 +253,59 @@ impl Publisher {
             return Ok(Preflight::New);
         };
         Ok(Preflight::Existing(state))
+    }
+
+    /// 只取既有官方证明。未返回、签名失效或本地内容不一致都不能授权预检。
+    pub(crate) async fn supplement_official(
+        &self,
+        items: &mut [NixPathInfoItem],
+        candidates: HashMap<StoreHash, usize>,
+    ) -> ProofCounts {
+        let mut counts = ProofCounts {
+            requested: candidates.len(),
+            ..Default::default()
+        };
+        let mut hashes = candidates.keys().cloned().collect::<Vec<_>>();
+        hashes.sort_unstable();
+        for batch in hashes.chunks(PROOF_LIMIT) {
+            let Ok(proofs) = self.metadata.proofs(batch).await else {
+                counts.unavailable += batch.len();
+                continue;
+            };
+            if proofs.len() > batch.len() {
+                counts.invalid += batch.len();
+                continue;
+            }
+            let mut verified = HashMap::new();
+            for proof in proofs {
+                let Some((hash, message)) = proof.verify() else {
+                    counts.invalid += 1;
+                    continue;
+                };
+                if batch.binary_search(&hash).is_err() {
+                    counts.invalid += 1;
+                    continue;
+                }
+                verified
+                    .entry(hash)
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some((message, proof.signature)));
+            }
+            for (hash, result) in verified {
+                let Some((message, signature)) = result else {
+                    counts.invalid += 1;
+                    continue;
+                };
+                let item = &mut items[candidates[&hash]];
+                if content(item).is_ok_and(|expected| expected == message) {
+                    counts.verified += 1;
+                    item.signatures.push(signature);
+                } else {
+                    counts.conflicts += 1;
+                }
+            }
+        }
+        counts
     }
 
     /// 图外运行引用即便暂时查不到官方证明，也没有退回私有签名和上传的入口。

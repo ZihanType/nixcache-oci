@@ -15,9 +15,9 @@ use nixcache_core::{
     metadata::{
         BatchItem, BuildIdentity, ChangesPage, ChangesRequest, ConflictDiagnostic, IndexPage,
         IndexRequest, LookupRequest, MaintenanceIdentity, Official, OfficialEvidence, Prepare,
-        ProductionIndex, PublicationState, Published, Reader, RecoveredOperation, RecoveredRequest,
-        RenewRequest, RepairReport, RepairRequest, Restore, Route, Single, SnapshotRequest,
-        SnapshotRetry, Upload,
+        ProductionIndex, ProofRequest, PublicationState, Published, Reader, RecoveredOperation,
+        RecoveredRequest, RenewRequest, RepairReport, RepairRequest, Restore, Route, Single,
+        SnapshotRequest, SnapshotRetry, Upload,
     },
 };
 use nixcache_ghcr::{canonical_repository, operations::worker};
@@ -381,6 +381,7 @@ impl MetadataClient {
                     route,
                     Route::Publish
                         | Route::Batch
+                        | Route::Proofs
                         | Route::Reuse
                         | Route::Prepare
                         | Route::Close
@@ -401,6 +402,17 @@ impl MetadataClient {
 
     pub async fn lookup(&self, store_hash: StoreHash) -> Result<Option<Published>, MetadataError> {
         ReadClient::Actions(self.clone()).lookup(store_hash).await
+    }
+
+    pub(crate) async fn proofs(
+        &self,
+        hashes: &[StoreHash],
+    ) -> Result<Vec<OfficialEvidence>, MetadataError> {
+        let request = ProofRequest {
+            identity: self.identity.clone(),
+            hashes: hashes.to_vec(),
+        };
+        self.call(Route::Proofs, &request).await
     }
 
     pub(crate) async fn prepare(

@@ -466,3 +466,46 @@ test('暖平台只登记一次，完全命中、少量变化和失败均由原�
     }
   }
 });
+
+test('图外运行引用只读补证，复验完整内容和官方签名后才能登记', async t => {
+  const {secret,trustedKey,issuer,url,requestToken,claims} = await fixture(t);
+  const rounds=await endpoint(t,(req,res)=>{
+    claims.run_attempt=req.url.slice(1);
+    res.end();
+  });
+  let proofs=0;
+  const checks=[];
+  const gateway=await endpoint(t,async(req,res)=>{
+    let text='';
+    for await (const chunk of req) text+=chunk;
+    const payload=JSON.parse(text);
+    const result=await new Promise((resolve,reject)=>{
+      const send=request(url+req.url,{method:'POST',headers:req.headers},async response=>{
+        let body='';
+        for await (const chunk of response) body+=chunk;
+        resolve({status:response.statusCode,body});
+      });
+      send.on('error',reject);
+      send.end(text);
+    });
+    if(req.url==='/v1/proofs') {
+      assert.deepEqual(Object.keys(payload).sort(),['hashes','identity']);
+      proofs++;
+      if(claims.run_attempt==='4'){
+        const evidence=JSON.parse(result.body);
+        evidence[0].signature='invalid';
+        result.body=JSON.stringify(evidence);
+      }
+    }
+    if (claims.run_attempt!=='1' && req.url==='/v1/reuse' &&
+        payload.items.some(item=>item.fingerprint.includes('-libSystem-B;'))) checks.push(claims.run_attempt);
+    res.writeHead(result.status).end(result.body);
+  });
+  await execute('python3',['test/cache-e2e.py',process.env.NIXCACHE_BIN,'--stream-proofs'],{env:{
+    ...process.env,ACTIONS_ID_TOKEN_REQUEST_URL:issuer+'/token?api-version=2',
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN:requestToken,TEST_METADATA:gateway,TEST_ROUNDS:rounds,
+    TEST_SIGNING_KEY:secret,TEST_PUBLIC_KEY:trustedKey,
+  }});
+  assert.ok(proofs>=3);
+  assert.deepEqual(checks,['2'],'有效证明只允许匹配的官方内容进入预检');
+});

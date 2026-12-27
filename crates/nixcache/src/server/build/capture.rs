@@ -30,7 +30,7 @@ use crate::{
     env::Env,
     metadata::{PUBLICATION_WINDOW, REUSE_WINDOW},
     nix::{CaptureMode, ClosureEngine, NixCli, STORE_PATH_BATCH_SIZE, filter::NixPathInfoItem},
-    publish::Publication,
+    publish::{ProofCounts, Publication},
     receipt::{
         Capture, Submission, attempt, content, official_signature, valid_retention, verify_private,
     },
@@ -164,6 +164,7 @@ struct Failure {
     closure_ms: u128,
     selected: usize,
     outside: usize,
+    proofs: ProofCounts,
     failed: usize,
     unproven: usize,
     missing: usize,
@@ -225,7 +226,7 @@ async fn reuse(
 }
 
 async fn reconcile_all(
-    paths: &[NixPathInfoItem],
+    paths: &mut [NixPathInfoItem],
     authorized: &HashSet<String>,
     publisher: &Publisher,
     summary: &mut Summary,
@@ -241,6 +242,24 @@ async fn reconcile_all(
         .count();
     let mut report = Reconciliation::default();
     let mut states = reuse(paths, summary, index, &mut report).await?;
+    // 图外仅允许复用可信内容。无本地官方签名时只按哈希批量读取已生效的官方证明，
+    // 不把未授权路径或指纹送入预检，不对图外产物发起签名、上传或归档补传。
+    failure.stage = "proofs";
+    let mut candidates = HashMap::new();
+    for (position, item) in paths.iter().enumerate() {
+        if authorized.contains(&item.path) || states.contains_key(&item.path) {
+            continue;
+        }
+        let hash = item.store_hash().ok_or(BuildSession)?;
+        if index.current(&hash)?.is_none()
+            && official_signature(&content(item).map_err(|_| BuildSession)?, &item.signatures)
+                .is_none()
+        {
+            candidates.insert(hash, position);
+        }
+    }
+    failure.proofs = publisher.supplement_official(paths, candidates).await;
+    let paths = &*paths;
     failure.stage = "reconcile";
     let mut pending = Vec::new();
     let mut order = Order::new(paths);
@@ -340,7 +359,7 @@ async fn publish(
     failure: &mut Failure,
 ) -> Result<HashMap<StoreHash, PathOutcome>, ProxyError> {
     let mut states = reconcile_all(
-        &capture.paths,
+        &mut capture.paths,
         authorized,
         publisher,
         &mut summary,
@@ -458,13 +477,13 @@ async fn complete(
                 queue.extend(users);
             }
         }
-        let paths = paths
+        let mut paths = paths
             .iter()
             .filter(|item| !blocked.contains(&item.path))
             .cloned()
             .collect::<Vec<_>>();
         let _ = reconcile_all(
-            &paths,
+            &mut paths,
             &authorized,
             publisher,
             &mut summary,

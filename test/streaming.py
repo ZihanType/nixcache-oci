@@ -91,7 +91,7 @@ def check_streaming(binary, env, downloads, packages):
           file = builtins.storePath "@official@";
         }'''.replace("@system@", system).replace("@nonce@", root.name).replace("@official@", official)
         wrapper = nix("build", "--impure", "--offline", "--no-link", "--print-out-paths", "--expr", expr).strip()
-        # 同样是运行引用，图外的未签名路径不能借此取得私有签名或进入元数据服务。
+        # 同样是运行引用，图外的未签名路径不能借此取得私有签名或进入发布预检。
         unsigned = expr.replace(f'builtins.storePath "{official}"', f'builtins.toFile "unselected" "{root.name}"')
         source_path = nix("build", "--impure", "--offline", "--no-link", "--print-out-paths", "--expr", unsigned).strip()
         unselected = Path(source_path).read_text().split()[0]
@@ -529,3 +529,81 @@ def check_faults(binary, env, packages, writes):
                     assert not receipt.exists()
                     sibling = plan[1]["outputs"]["out"]
                     assert query(Path(sibling).name[:32] + ".narinfo") == 200, "拒绝一项不能跳过独立产物补漏"
+
+
+def check_proofs(binary, env, check, packages):
+    """同一官方路径在另一个 Store 没有本地签名，且仅能从运行引用到达。"""
+    from finish_round import official_fixture
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        identity = root / "input"
+        identity.write_text("private-input-proofs")
+        key, secret = env.pop("TEST_PUBLIC_KEY"), env.pop("TEST_SIGNING_KEY")
+        env.update(GITHUB_ACTIONS="true", NIXCACHE_METADATA_URL=env.pop("TEST_METADATA"),
+                   NIXCACHE_INPUT_ID_FILE=str(identity), NIXCACHE_INPUT_ID=identity.read_text(),
+                   NIXCACHE_PUBLIC_KEY=key, NIX_CONFIG=env["NIX_CONFIG"] + "\nsandbox = false\n")
+
+        def nix(*args):
+            return subprocess.check_output(["nix", *args], env=env, text=True, timeout=30)
+
+        system = env["NIXCACHE_SYSTEM"] = nix("eval", "--raw", "--impure", "--expr", "builtins.currentSystem")
+        official, _, info = official_fixture(nix, packages, env, root)
+        key_hash = Path(official).name[:32]
+        response = check("publish", "--path", official, "--signing-key-file", secret, stdout=True)
+        assert json.loads(response)["official"]
+        packages.official.clear()
+
+        def target(name, path):
+            expr = '''builtins.derivation {
+              name = "@name@";
+              system = "@system@";
+              builder = "/bin/sh";
+              args = [ "-c" "echo $file @nonce@ > $out" ];
+              file = builtins.storePath "@path@";
+            }'''.replace("@system@", system).replace("@nonce@", root.name).replace("@name@", name).replace("@path@", path)
+            return json.loads(nix("build", "--offline", "--json", "--no-link", "--impure", "--expr", expr))
+
+        wrapper = target("private-wrapper", official)[0]["outputs"]["out"]
+        plan = target("private-target", wrapper)
+        output = plan[0]["outputs"]["out"]
+        report = root / "build.json"
+        report.write_text(json.dumps(plan))
+        local = root / "signed-cache"
+        metadata = local / info[1:]
+        metadata.write_text(metadata.read_text().split("Sig:")[0])
+        for attempt in (2, 3, 4):
+            with urlopen(f"{env['TEST_ROUNDS']}/{attempt}", timeout=5) as response:
+                assert response.status == 200
+            env["GITHUB_RUN_ATTEMPT"] = str(attempt)
+            store = f"local?root={root}/local-{attempt}"
+            nix("copy", "--offline", "--no-check-sigs", "--from", local.as_uri(), "--to", store, official)
+            nix("copy", "--offline", "--no-check-sigs", "--to", store, "--no-recursive",
+                wrapper, output, plan[0]["drvPath"])
+            env["NIX_REMOTE"] = store
+            if attempt == 3:
+                # 本地声明与官方签名内容不一致。仅在独立测试 Store 改动元数据。
+                raw = subprocess.check_output(["nix-store", "--dump-db", official], env=env, text=True)
+                changed = raw.replace("\n432\n", "\n433\n")
+                assert changed != raw
+                subprocess.run(["nix-store", "--load-db"], input=changed, env=env, text=True, check=True)
+            assert not json.loads(nix("path-info", "--json", official))[official].get("signatures")
+            session = root / f"session-{attempt}"
+            manifest = root / "targets"
+            receipt = root / f"receipt-{attempt}"
+            manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
+                runAttempt=str(attempt), inputId=identity.read_text(), targets=plan)))
+            with proxy(binary, dict(env, NIXCACHE_SIGNING_KEY_FILE=secret), "--build-targets", manifest,
+                       "--build-session", session):
+                check("capture", "--build-session", session, "--build-json", report,
+                      "--output-receipt", receipt, success=attempt == 2)
+            if attempt == 2:
+                data = json.loads(receipt.read_text())
+                assert data["outcomes"][key_hash]["kind"] == "official"
+                assert key_hash not in data["capture"]["private"]
+                assert official in data["capture"]["runtime"]
+            else:
+                assert not receipt.exists()
+                diagnostic = json.loads((session / "capture-failure.json").read_text())
+                assert diagnostic["proofs"]["conflicts" if attempt == 3 else "invalid"] == 1
+            assert not json.loads(nix("path-info", "--json", official))[official].get("signatures")
+            del env["NIX_REMOTE"]
