@@ -1,21 +1,15 @@
 //! 每次 fetch 独立计量。直接累计 D1 返回的 meta，避免为观测新增任何读写。
 use std::{cell::Cell, ops::Deref, rc::Rc};
 
-use serde::{Serialize, de::DeserializeOwned};
+use nixcache_core::metadata::{D1_HEADER, D1Cost};
+use serde::de::DeserializeOwned;
 use serde_json::{Value, from_value, to_string};
 use worker::{
     D1Database, D1PreparedStatement, D1Result, Env, Error, Response, Result, wasm_bindgen::JsValue,
 };
 
-#[derive(Clone, Copy, Default, Serialize)]
-struct Cost {
-    queries: u64,
-    read: u64,
-    written: u64,
-}
-
 #[derive(Clone)]
-struct Meter(Rc<Cell<Option<Cost>>>);
+struct Meter(Rc<Cell<Option<D1Cost>>>);
 
 impl Meter {
     fn add(&self, result: &D1Result) {
@@ -46,7 +40,7 @@ impl Deref for RequestEnv {
 
 impl RequestEnv {
     pub(super) fn new(env: Env) -> Self {
-        Self(env, Meter(Rc::new(Cell::new(Some(Cost::default())))))
+        Self(env, Meter(Rc::new(Cell::new(Some(D1Cost::default())))))
     }
 
     pub(super) fn d1(&self, name: &str) -> Result<Database> {
@@ -58,7 +52,7 @@ impl RequestEnv {
         if let Some(cost) = self.1.0.get()
             && let Ok(header) = to_string(&cost)
         {
-            let _ = response.headers().set("x-nixcache-d1", &header);
+            let _ = response.headers().set(D1_HEADER, &header);
         }
     }
 }

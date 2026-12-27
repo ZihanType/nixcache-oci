@@ -22,8 +22,6 @@ use tokio::{
 use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
-#[cfg(feature = "test-ghcr")]
-use crate::env::Env;
 use crate::{
     error::{BuilderError, CompressionError, NarInfoParseError, NixExecError, SigningError},
     nix::{
@@ -349,10 +347,14 @@ impl ParallelExporter {
             // 正常使用 Zstd 的默认压缩级别 3。回环测试用快速模式模拟压缩版本变化。
             let level = Level::Precise(3);
             #[cfg(feature = "test-ghcr")]
-            let level = if Env::get_bool("NIXCACHE_TEST_FAST_ZSTD") == Some(true) {
-                Level::Precise(-5)
-            } else {
-                level
+            let level = {
+                use crate::env::Env;
+
+                if Env::get_bool("NIXCACHE_TEST_FAST_ZSTD") == Some(true) {
+                    Level::Precise(-5)
+                } else {
+                    level
+                }
             };
             let mut encoder = ZstdEncoder::with_quality(writer, level);
             let mut reader = dump_stdout;

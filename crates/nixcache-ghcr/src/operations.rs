@@ -9,18 +9,10 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http::Method;
-use nixcache_core::metadata::Route;
+use nixcache_core::metadata::{D1_HEADER, D1Cost, Route};
 use reqwest::{Error, RequestBuilder, Response};
-use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, json, to_vec};
 use sha2::{Digest, Sha256};
-
-#[derive(Deserialize, Serialize)]
-struct Cost {
-    queries: u64,
-    read: u64,
-    written: u64,
-}
 
 fn journal() -> Option<&'static Mutex<File>> {
     static JOURNAL: OnceLock<Option<Mutex<File>>> = OnceLock::new();
@@ -92,8 +84,8 @@ async fn send(
     let result = client.execute(request).await;
     let status = result.as_ref().ok().map(|r| r.status().as_u16());
     let d1 = route.and_then(|_| {
-        let header = result.as_ref().ok()?.headers().get("x-nixcache-d1")?;
-        from_slice::<Cost>(header.as_bytes()).ok()
+        let header = result.as_ref().ok()?.headers().get(D1_HEADER)?;
+        from_slice::<D1Cost>(header.as_bytes()).ok()
     });
     let event = json!({"at":started, "ms":clock.elapsed().as_millis(), "kind":kind, "route":route, "retry":retry, "key":key, "status":status, "d1":d1});
     if let Ok(mut bytes) = to_vec(&event) {

@@ -25,6 +25,7 @@ use worker::{Context, Env, Error, Method, Request, Response, Result, event};
 use self::{
     Failure::{Denied, Service},
     meter::RequestEnv,
+    publication::Closure,
 };
 
 enum Failure {
@@ -221,12 +222,21 @@ async fn dispatch(mut req: Request, env: RequestEnv) -> Result<Response, Failure
                 route.purpose().ok_or(Denied)?,
             )
             .await?;
-            publication::renew(&env, request, route == Route::Registered).await
+            if route == Route::Registered {
+                publication::registered(&env, request).await
+            } else {
+                publication::renew(&env, request).await
+            }
         }
         Route::Close | Route::Cancel => {
             let identity: BuildIdentity = from_slice(&bytes).map_err(|_| Denied)?;
             oidc::authorize(&req, &env, &identity, route.purpose().ok_or(Denied)?).await?;
-            publication::close(&env, identity, route == Route::Cancel).await
+            let operation = if route == Route::Cancel {
+                Closure::Cancel
+            } else {
+                Closure::Finish
+            };
+            publication::close(&env, identity, operation).await
         }
         Route::Status => {
             let identity: BuildIdentity = from_slice(&bytes).map_err(|_| Denied)?;

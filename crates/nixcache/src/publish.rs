@@ -4,7 +4,7 @@ use std::{collections::HashMap, path::Path, sync::Mutex};
 use nixcache_core::{
     IndexEntry, NarDigest, OriginMetadata, StoreHash, SystemArch,
     metadata::{
-        BuildIdentity, OfficialEvidence, Private, PublicationState, Published, Restore,
+        ArchiveProof, BuildIdentity, OfficialEvidence, PublicationState, Published, Restore,
         verified_content,
     },
     validate_store_path,
@@ -72,7 +72,7 @@ pub enum Publication {
 
 enum Preflight {
     Existing(Publication),
-    Missing(Private, u64),
+    Missing(ArchiveProof),
     New,
 }
 
@@ -235,7 +235,10 @@ impl Publisher {
             {
                 return Err(Integrity);
             }
-            return Ok(Preflight::Missing(archive, proof.version.ok_or(Integrity)?));
+            return Ok(Preflight::Missing(ArchiveProof {
+                archive,
+                version: proof.version.ok_or(Integrity)?,
+            }));
         }
         let Some(state) = self.confirm(state, expected)? else {
             return Ok(Preflight::New);
@@ -281,7 +284,7 @@ impl Publisher {
                 return Ok((expected, PreparedPublication::Existing(state)));
             }
             _ if !may_upload => return Err(Configuration),
-            Preflight::Missing(archive, version) => Some((archive, version)),
+            Preflight::Missing(proof) => Some(proof),
             Preflight::New
                 if let Some(evidence) = official::evidence(&items[0], &self.key).await =>
             {
@@ -308,8 +311,8 @@ impl Publisher {
             .entry(expected.clone())
             .or_default()
             .clone();
-        if let Some((original, version)) = &missing
-            && let Some(prepared) = self.check_original(original, *version, &transfer).await?
+        if let Some(proof) = &missing
+            && let Some(prepared) = self.check_original(proof, &transfer).await?
         {
             self.transfers
                 .lock()
@@ -333,7 +336,11 @@ impl Publisher {
         }
         // 导出时已回读受控清单。下面完整下载校验压缩和原始内容，无需额外 HEAD。
         let manifest = exported.manifest_digest;
-        let restore = if let Some((original, version)) = missing {
+        let restore = if let Some(ArchiveProof {
+            archive: original,
+            version,
+        }) = missing
+        {
             if original.entry.nar_digest == entry.nar_digest
                 && (original.entry.narinfo_meta.file_size != entry.narinfo_meta.file_size
                     || original.manifest_digest != manifest)

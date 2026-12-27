@@ -11,6 +11,7 @@ use strum::{EnumIter, IntoEnumIterator, VariantArray};
 
 use crate::{
     error::{CoreError, TypeError},
+    signature::fingerprint,
     timestamp,
 };
 
@@ -874,6 +875,17 @@ pub struct IndexEntry {
 }
 
 impl IndexEntry {
+    /// 只计算原始内容指纹。用于比较已验签的索引条目，不能据此推断签名有效。
+    pub fn fingerprint(&self) -> Option<String> {
+        let meta = &self.narinfo_meta;
+        fingerprint(
+            &meta.store_path,
+            &meta.nar_hash,
+            self.nar_size,
+            &meta.references,
+        )
+    }
+
     pub fn validate_structure(&self) -> Result<(), CoreError> {
         if self.name.is_empty() {
             return Err(CoreError::InvalidEntry {

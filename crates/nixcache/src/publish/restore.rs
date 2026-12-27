@@ -3,7 +3,7 @@ use std::{collections::HashMap, path::Path};
 
 use nixcache_core::{
     NarDigest, StoreHash,
-    metadata::{Private, Published, Restore},
+    metadata::{ArchiveProof, Published, Restore},
 };
 use nixcache_ghcr::BlobTransfer;
 use serde_json::json;
@@ -24,10 +24,10 @@ pub(super) struct Attempt {
 impl Publisher {
     pub(super) async fn check_original(
         &self,
-        original: &Private,
-        version: u64,
+        proof: &ArchiveProof,
         transfer: &BlobTransfer,
     ) -> Result<Option<PreparedPublication>, PublishError> {
+        let original = &proof.archive;
         let entry = &original.entry;
         let hash = entry.store_hash().ok_or(Integrity)?;
         let digest = &entry.nar_digest;
@@ -98,7 +98,7 @@ impl Publisher {
             manifest: original.manifest_digest.clone(),
             restore: Some(Restore {
                 original: digest.clone(),
-                version,
+                version: proof.version,
             }),
             uploaded: false,
         }))

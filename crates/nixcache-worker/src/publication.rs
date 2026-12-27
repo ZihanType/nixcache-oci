@@ -383,10 +383,15 @@ async fn stage(
     .await
 }
 
+pub(super) enum Closure {
+    Finish,
+    Cancel,
+}
+
 pub(super) async fn close(
     env: &Env,
     identity: BuildIdentity,
-    cancel: bool,
+    operation: Closure,
 ) -> Result<Response, Failure> {
     // 回执有效期以核对时 Worker 的 UTC 秒为准，重复关闭不刷新原关闭时间。
     let now = Date::now().as_millis() / 1000;
@@ -400,7 +405,7 @@ pub(super) async fn close(
         .bind(&[
             identity.run_id.as_str().into(),
             identity.run_attempt.as_str().into(),
-            i32::from(cancel).into(),
+            i32::from(matches!(operation, Closure::Cancel)).into(),
             (now as f64).into(),
         ])?
         .run()
@@ -432,56 +437,64 @@ pub(super) async fn batch(env: &Env, request: PublicationBatch) -> Result<Respon
     Ok(Response::from_json(&results)?)
 }
 
-/// 关闭与续期解耦。先撤销全部待发布授权，再以同一事务为整轮刷新保留期限。
-pub(super) async fn renew(
-    env: &Env,
-    request: RenewRequest,
-    check: bool,
-) -> Result<Response, Failure> {
-    let db = env.d1("DB")?;
-    let id = request.identity;
-    let attempt = id.run_attempt.parse::<u64>().map_err(|_| Denied)?;
+fn carried_paths(request: &RenewRequest) -> Result<String, Failure> {
+    let attempt = request
+        .identity
+        .run_attempt
+        .parse::<u64>()
+        .map_err(|_| Denied)?;
     if request.carried.keys().any(|n| *n == 0 || *n >= attempt) {
         return Err(Denied);
     }
-    let paths = to_string(&request.carried).map_err(|_| Service)?;
+    to_string(&request.carried).map_err(|_| Service)
+}
+
+pub(super) async fn registered(env: &Env, request: RenewRequest) -> Result<Response, Failure> {
+    let paths = carried_paths(&request)?;
+    let id = request.identity;
+    // 只读预检每个平台。去重后比对全部私有路径，核对不通过的回执不能进入快照。
+    let count = request
+        .carried
+        .values()
+        .map(|paths| paths.len())
+        .sum::<usize>();
+    if count == 0 || request.carried.len() != 1 {
+        return Err(Denied);
+    }
+    let confirmed = env
+        .d1("DB")?
+        .prepare(concat!(
+            include_str!("registered.sql"),
+            " SELECT count(*) AS confirmed FROM registered"
+        ))
+        .bind(&[
+            id.run_id.into(),
+            id.run_attempt.into(),
+            paths.into(),
+            JsValue::NULL,
+        ])?
+        .first::<usize>(Some("confirmed"))
+        .await?
+        .ok_or(Service)?;
+    Ok(Response::from_json(&(confirmed == count))?)
+}
+
+/// 关闭与续期解耦。先撤销全部待发布授权，再以同一事务为整轮刷新保留期限。
+pub(super) async fn renew(env: &Env, request: RenewRequest) -> Result<Response, Failure> {
+    let db = env.d1("DB")?;
+    let paths = carried_paths(&request)?;
+    let id = request.identity;
     let fingerprint = BuildIdentity::input_hash(paths.as_bytes());
     let args: [JsValue; 4] = [
         id.run_id.as_str().into(),
         id.run_attempt.as_str().into(),
-        paths.as_str().into(),
+        paths.into(),
         fingerprint.as_str().into(),
     ];
-    if check {
-        // 只读预检每个平台。去重后比对全部私有路径，核对不通过的回执不能进入快照。
-        let count = request
-            .carried
-            .values()
-            .map(|paths| paths.len())
-            .sum::<usize>();
-        if count == 0 || request.carried.len() != 1 {
-            return Err(Denied);
-        }
-        let confirmed = db
-            .prepare(concat!(
-                include_str!("registered.sql"),
-                " SELECT count(*) AS confirmed FROM registered"
-            ))
-            .bind(&[
-                args[0].clone(),
-                args[1].clone(),
-                args[2].clone(),
-                JsValue::NULL,
-            ])?
-            .first::<usize>(Some("confirmed"))
-            .await?
-            .ok_or(Service)?;
-        return Ok(Response::from_json(&(confirmed == count))?);
-    }
     let fixed = [
-        args[0].clone(),
-        args[1].clone(),
-        args[3].clone(),
+        id.run_id.into(),
+        id.run_attempt.into(),
+        fingerprint.into(),
         ((Date::now().as_millis() / 1000) as f64).into(),
     ];
     let begin = db

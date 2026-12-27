@@ -6,7 +6,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use nixcache_core::{IndexEntry, StoreHash, metadata::verified_content, signature::fingerprint};
+use nixcache_core::{IndexEntry, StoreHash, metadata::verified_content};
 use tokio::sync::Mutex;
 
 use super::error::ProxyIndexError::{self, Integrity};
@@ -77,14 +77,7 @@ impl LiveIndex {
     // 只有完整验签的条目才进入这两个不可变视图。复用时比较全部内容指纹，
     // 无需重复验签，也不额外保留另一份可能很长的引用列表。
     pub(super) fn matches(entry: &IndexEntry, expected: &str) -> bool {
-        let meta = &entry.narinfo_meta;
-        fingerprint(
-            &meta.store_path,
-            &meta.nar_hash,
-            entry.nar_size,
-            &meta.references,
-        )
-        .is_some_and(|proof| proof == expected)
+        entry.fingerprint().as_deref() == Some(expected)
     }
 
     pub(super) fn covered(&self, hash: &StoreHash, expected: &str) -> bool {

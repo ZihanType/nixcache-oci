@@ -14,6 +14,16 @@ use crate::{
     validate_store_path,
 };
 
+/// 每次 Worker 请求的 D1 实测成本。只有全部 SQL 均返回读写计量时才能发送该头。
+pub const D1_HEADER: &str = "x-nixcache-d1";
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+pub struct D1Cost {
+    pub queries: u64,
+    pub read: u64,
+    pub written: u64,
+}
+
 /// 原生客户端与 Worker 共用的 HTTP 协议。恢复会话只接受独立凭据。
 #[derive(Clone, Copy, EnumString, IntoStaticStr, PartialEq)]
 pub enum Route {
@@ -380,12 +390,7 @@ pub fn verified_content(entry: &IndexEntry, key: &str) -> Option<(StoreHash, Str
     {
         return None;
     }
-    let message = fingerprint(
-        &meta.store_path,
-        &meta.nar_hash,
-        entry.nar_size,
-        &meta.references,
-    )?;
+    let message = entry.fingerprint()?;
     verify_signature(key, &message, &meta.signatures)?;
     Some((hash, message))
 }
