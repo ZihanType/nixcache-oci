@@ -1,16 +1,13 @@
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use http::{HeaderValue, StatusCode, header::LOCATION};
-use serde::Serialize;
 use tracing::{info, warn};
 
 use super::{
     blob::BlobClient,
-    endpoint::{blob_url, resolved_location, upload_url, with_digest},
+    endpoint::{resolved_location, upload_url, with_digest},
 };
 use crate::{
-    ZstdCodec,
-    codec::{DEFAULT_ZSTD_COMPRESSION_LEVEL, encode_metadata},
     error::OciError,
     integrity::ContentDigest,
     manifest::EMPTY_CONFIG_DIGEST,
@@ -125,58 +122,5 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         let digest = state.digest().ok_or(OciError::UploadDigestUnavailable)?;
         let digest = self.upload_if_missing(digest, buffer.freeze()).await?;
         Ok((digest, state.bytes_streamed()))
-    }
-
-    pub async fn push_zstd<S: Serialize>(
-        &self,
-        data: &S,
-    ) -> Result<(ContentDigest, u64, u64), OciError> {
-        self.push_zstd_inner(data, false).await
-    }
-
-    /// 元数据发布成功后同时预热本地副本，供下一个进程按内容摘要复用。
-    pub async fn push_zstd_metadata<S: Serialize>(
-        &self,
-        data: &S,
-    ) -> Result<(ContentDigest, u64, u64), OciError> {
-        self.push_zstd_inner(data, true).await
-    }
-
-    async fn push_zstd_inner<S: Serialize>(
-        &self,
-        data: &S,
-        metadata: bool,
-    ) -> Result<(ContentDigest, u64, u64), OciError> {
-        let encoded = encode_metadata(data)?;
-        let uncompressed_size = encoded.len() as u64;
-        let limits = self.client.limits();
-        if metadata && uncompressed_size > limits.max_index_uncompressed_bytes() {
-            return Err(OciError::SizeLimitExceeded {
-                target: "uncompressed index metadata".into(),
-                limit: limits.max_index_uncompressed_bytes(),
-                actual: uncompressed_size,
-            });
-        }
-        let compressed_bytes = ZstdCodec::compress(&encoded, DEFAULT_ZSTD_COMPRESSION_LEVEL)?;
-        let compressed_size = compressed_bytes.len() as u64;
-        if metadata && compressed_size > limits.max_buffered_blob_bytes() {
-            return Err(OciError::SizeLimitExceeded {
-                target: "compressed index metadata".into(),
-                limit: limits.max_buffered_blob_bytes(),
-                actual: compressed_size,
-            });
-        }
-        let pushed_digest = self.push_bytes(compressed_bytes.clone()).await?;
-        if metadata {
-            let url = blob_url(
-                self.client.endpoint(),
-                self.client.repo(),
-                pushed_digest.as_str(),
-            );
-            self.client
-                .cache_metadata(&url, pushed_digest.as_str(), compressed_bytes)
-                .await;
-        }
-        Ok((pushed_digest, compressed_size, uncompressed_size))
     }
 }

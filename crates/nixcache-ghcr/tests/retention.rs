@@ -2,10 +2,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
-use nixcache_core::{CacheIndexRoot, NarArtifact, UploadLedger};
+use nixcache_core::NarArtifact;
 use nixcache_ghcr::{
     MockResponse, MockRouterTransport, NarDigest, NarReclaimStatus, OciClient, OciError,
-    OciReadLimits,
 };
 use serde_json::{Value, from_slice, json, to_vec};
 use time::{SignedDuration, UtcDateTime};
@@ -32,112 +31,6 @@ fn client(transport: MockRouterTransport) -> OciClient<MockRouterTransport> {
         Default::default(),
     )
     .unwrap()
-}
-
-#[tokio::test]
-async fn unreadable_ledger_is_rejected_before_updating_the_tag() {
-    let ledger = UploadLedger::new("test/cache".into(), "ghcr.io".into(), UtcDateTime::now());
-    for limits in [
-        OciReadLimits::default()
-            .with_max_index_uncompressed_bytes(8)
-            .unwrap(),
-        OciReadLimits::default()
-            .with_max_buffered_blob_bytes(8)
-            .unwrap(),
-    ] {
-        let oci = OciClient::with_transport(
-            "ghcr.io",
-            "test/cache",
-            "",
-            true,
-            MockRouterTransport::default(),
-            limits,
-        )
-        .unwrap();
-        assert!(matches!(
-            oci.retention().write_ledger(&ledger).await,
-            Err(OciError::SizeLimitExceeded { limit: 8, .. })
-        ));
-        assert!(
-            oci.manifests()
-                .head("nixcache-upload-ledger")
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-}
-
-#[tokio::test]
-async fn committed_layer_ignores_a_newer_uncommitted_ledger_blob() {
-    let oci = client(MockRouterTransport::default());
-    let first = UploadLedger::new("test/cache".into(), "ghcr.io".into(), UtcDateTime::now());
-    let digest = oci.retention().write_ledger(&first).await.unwrap();
-    let root = CacheIndexRoot::new("test/cache", "ghcr.io");
-    oci.indexes()
-        .commit("cache-index", &root, &digest)
-        .await
-        .unwrap();
-    let (index, _) = oci
-        .indexes()
-        .get_image_manifest("cache-index")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(index.layers[1], digest);
-    assert!(
-        oci.manifests()
-            .head("nixcache-upload-ledger")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let mut uncommitted = first.clone();
-    uncommitted.updated = "2020-01-01T00:00:00Z".into();
-    oci.retention().write_ledger(&uncommitted).await.unwrap();
-    assert_eq!(
-        oci.retention().read_ledger(&index).await.unwrap().unwrap(),
-        first
-    );
-}
-
-#[tokio::test]
-async fn index_commit_waits_for_the_new_ledger_without_rewriting_the_tag() {
-    let transport = MockRouterTransport::default();
-    let oci = client(transport.clone());
-    let root = CacheIndexRoot::new("test/cache", "ghcr.io");
-    let tag = "cache-index";
-    let mut ledger = UploadLedger::new("test/cache".into(), "ghcr.io".into(), UtcDateTime::now());
-    let previous = oci.retention().write_ledger(&ledger).await.unwrap();
-    ledger.updated = "2020-01-01T00:00:00Z".into();
-    let current = oci.retention().write_ledger(&ledger).await.unwrap();
-    oci.indexes().commit(tag, &root, &previous).await.unwrap();
-    let old = oci.manifests().get(tag).await.unwrap().unwrap();
-    let stale = MockResponse {
-        status: StatusCode::OK,
-        headers: HeaderMap::new(),
-        body: Bytes::from(old),
-    };
-
-    // 分批回收只改变账本指针。首次 GET 仍返回删除前的有效索引。
-    transport.get_responses.push(stale.clone());
-    oci.indexes().commit(tag, &root, &current).await.unwrap();
-    assert_eq!(transport.sleep_durations.len(), 1);
-    let mut commits = 0;
-    while let Some((method, url)) = transport.request_urls.pop() {
-        if method == "PUT" && url.ends_with("/manifests/cache-index") {
-            commits += 1;
-        }
-    }
-    assert_eq!(commits, 2);
-
-    // 一直读到旧版本时必须报错，不能让回收流程继续删除归档。
-    transport.add_route("GET", "/manifests/cache-index", stale);
-    assert!(matches!(
-        oci.indexes().commit(tag, &root, &current).await,
-        Err(OciError::IndexNotVisible { .. })
-    ));
-    assert_eq!(transport.sleep_durations.len(), 4);
 }
 
 #[tokio::test]
@@ -224,10 +117,6 @@ async fn large_orphan_nar_can_be_discovered_and_reclaimed_without_downloading_it
         json!([{"id":1,"name":artifact.manifest_digest,"created_at":"2020-01-01T00:00:00Z"}]),
     );
     let plan_versions = oci.github().unwrap().list_package_versions().await.unwrap();
-    oci.indexes()
-        .plan_history("current", &plan_versions, UtcDateTime::now(), 1)
-        .await
-        .unwrap();
     let mut known = BTreeMap::new();
     oci.retention()
         .discover_orphan_nars(
@@ -432,16 +321,6 @@ async fn ghcr_already_deleted_version_is_idempotently_checkpointed() {
     assert!(report.deleted.is_empty());
     assert_eq!(report.remaining, 0);
     assert!(transport.delete_requests.is_empty());
-}
-
-#[tokio::test]
-async fn ledger_namespace_mismatch_is_rejected_before_any_write() {
-    let transport = MockRouterTransport::default();
-    let oci = client(transport.clone());
-    let ledger = UploadLedger::new("other/cache".into(), "ghcr.io".into(), UtcDateTime::now());
-    assert!(oci.retention().write_ledger(&ledger).await.is_err());
-    assert!(transport.put_requests.is_empty());
-    assert!(transport.request_urls.is_empty());
 }
 
 #[tokio::test]

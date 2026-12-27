@@ -1,7 +1,7 @@
 use std::{io, num::ParseIntError, process::ExitStatus};
 
 use nixcache_core::{CoreError, TypeError};
-use nixcache_ghcr::{CompressionError as CodecError, OciError};
+use nixcache_ghcr::OciError;
 use thiserror::Error;
 
 use crate::{metadata::MetadataError, options::CliError};
@@ -35,9 +35,6 @@ pub enum NarInfoParseError {
 pub enum CompressionError {
     #[error("Zstd compression stream failure: {0}")]
     Zstd(#[from] io::Error),
-
-    #[error(transparent)]
-    Util(#[from] CodecError),
 }
 
 #[derive(Error, Debug)]
@@ -124,12 +121,6 @@ pub enum BuilderError {
 impl From<TypeError> for BuilderError {
     fn from(err: TypeError) -> Self {
         Self::Core(CoreError::Type(err))
-    }
-}
-
-impl From<CodecError> for BuilderError {
-    fn from(err: CodecError) -> Self {
-        Self::Compression(CompressionError::Util(err))
     }
 }
 

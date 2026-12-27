@@ -17,7 +17,7 @@ test('构建与回收身份相互隔离，过期后只删除无存活引用的�
   const pub = join(root, 'public');
   await execute('nix-store', ['--generate-binary-cache-key', 'gc-1', secret, pub]);
   const trustedKey = (await readFile(pub, 'utf8')).trim();
-  const repo = 'fixture/nixcache-oci-retention-test-123-1';
+  const repo = 'fixture/local-cache';
   const { issuer, url, claims, requestToken } = await localMetadata(t, { repo, trustedKey });
   let time, fault;
   // 保留原始 Host，使 OIDC 绑定的服务地址不变。

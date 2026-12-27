@@ -6,7 +6,6 @@ use crate::env::Env;
 
 pub const DEFAULT_UPSTREAM_CACHE: &str = "https://cache.nixos.org";
 pub const DEFAULT_BASELINE_TTL: u64 = 300;
-pub const DEFAULT_BASELINE_TAG: &str = "cache-index";
 
 /// 缓存与代理策略参数组
 #[derive(Args, Debug, Clone, Default)]

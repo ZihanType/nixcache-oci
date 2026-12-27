@@ -614,7 +614,7 @@ mod tests {
         );
 
         Mock::given(method("GET"))
-            .and(path("/v2/test/repo/nix-cache/manifests/cache-index"))
+            .and(path("/v2/test/repo/nix-cache/manifests/fixture-manifest"))
             .respond_with(ResponseTemplate::new(401).insert_header("WWW-Authenticate", challenge))
             .up_to_n_times(1)
             .mount(&server)
@@ -632,7 +632,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/v2/test/repo/nix-cache/manifests/cache-index"))
+            .and(path("/v2/test/repo/nix-cache/manifests/fixture-manifest"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
                 r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2},"layers":[]}"#,
             ))
@@ -643,7 +643,7 @@ mod tests {
         let client =
             create_tokio_reqwest_client(&host, "test/repo", credentials, false, Default::default())
                 .unwrap();
-        let artifact = client.manifests().get("cache-index").await.unwrap();
+        let artifact = client.manifests().get("fixture-manifest").await.unwrap();
         assert!(artifact.is_some());
     }
 

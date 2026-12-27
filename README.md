@@ -1,6 +1,6 @@
 # nixcache-oci
 
-将签名的 Nix 二进制缓存保存在 GitHub Container Registry。用 `nixcache` 捕获已有构建结果、发布索引和维护缓存。个人设备通过[本地代理](docs/operations.md#个人设备)读取私有缓存和官方上游，CI 按任务临时启动代理。
+`nixcache` 在构建期间将签名归档直接上传至 GHCR。Rust Worker 通过 Cloudflare D1 管理可读的生产索引、引用关系与保留期限。个人设备通过[本地代理](docs/operations.md#个人设备)读取私有缓存和官方上游，CI 按任务临时启动代理。
 
 Nix 项目可直接使用[发行包、Home Manager 用户服务和首次部署入口](nix/README.md)。
 
@@ -56,7 +56,7 @@ nixcache report overview --days 14 --html cache.html
 
 ## 本地验证
 
-[元数据 Worker 的本地验证](crates/nixcache-worker/README.md#验证本地读取)使用真实的 Rust Wasm、Cloudflare Vite 插件、cf 和隔离的本地 D1。测试按次生成签发密钥，无需远端资源。[单产物发布测试](crates/nixcache-worker/README.md#本地发布验证)另用回环 GHCR 和独立空 Store 核对真实 Nix 复制与验签。
+[元数据 Worker 的本地验证](crates/nixcache-worker/README.md#验证本地读取)使用真实的 Rust Wasm、Cloudflare Vite 插件、cf 和隔离的本地 D1。测试按次生成签发密钥，无需远端资源。先按上述步骤在本工作树构建 Worker 并安装锁定的 Node 依赖。主入口 `bash test/test-e2e.sh` 编译隔离的原生测试工具，也可用 `NIXCACHE_BIN` 指定其绝对路径。它逐项启动本地 Worker，配合回环 GHCR、Packages 和独立空 Store 核对真实 Nix 复制、验签、回收及恢复。
 
 ```fish
 python3 test/test-workspace-deps.py
@@ -80,4 +80,4 @@ and set target (cargo metadata --no-deps --format-version=1 | python3 -c 'import
 and python3 test/cache-e2e.py "$target/debug/nixcache" --package-only
 ```
 
-术语见 [GLOSSARY.md](GLOSSARY.md)。[全局索引](docs/adr/0011-publish-one-cache-across-platforms.md)和[捕获构建结果](docs/adr/0012-capture-explicit-build-results.md)记录了数据格式和入口的取舍。性能测量和预热实验见[v6 重构与验收](docs/refactoring.md)。
+术语见 [GLOSSARY.md](GLOSSARY.md)。[元数据存储](docs/adr/0028-store-cache-metadata-in-d1.md)和[构建期间发布](docs/adr/0029-publish-ready-outputs-during-build.md)记录了数据格式和入口的取舍。性能测量和预热实验见[v6 重构与验收](docs/refactoring.md)。

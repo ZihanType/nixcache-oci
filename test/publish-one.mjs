@@ -80,7 +80,7 @@ test('CI 并发发布、丢失响应后重试，独立空 Store 仍能通过只�
   const pub = join(directory, 'public');
   await execute('nix-store', ['--generate-binary-cache-key', 'publish-1', secret, pub]);
   const trustedKey = (await readFile(pub, 'utf8')).trim();
-  const repo = 'fixture/nixcache-oci-retention-test-123-1';
+  const repo = 'fixture/local-cache';
   const { issuer, url, claims, requestToken } = await localMetadata(t, { repo, trustedKey });
   claims.run_id = '123';
   let first;

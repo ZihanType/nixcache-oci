@@ -17,30 +17,7 @@ fn nar_descriptors_use_stream_limits_while_metadata_and_configs_remain_bounded()
         (nar_media_type, streamed, 2, None),
         (nar_media_type, streamed + 1, 2, Some(streamed)),
         (nar_media_type, 1, buffered + 1, Some(buffered)),
-        (
-            "application/vnd.nixcache.upload-ledger.v1+json+zstd",
-            buffered,
-            2,
-            None,
-        ),
-        (
-            "application/vnd.nixcache.upload-ledger.v1+json+zstd",
-            buffered + 1,
-            2,
-            Some(buffered),
-        ),
-        (
-            "application/vnd.nix.cache.root.v10+zstd",
-            buffered + 1,
-            2,
-            Some(buffered),
-        ),
-        (
-            "application/vnd.nix.cache.shard.v10+zstd",
-            buffered + 1,
-            2,
-            Some(buffered),
-        ),
+        ("application/octet-stream", buffered, 2, None),
         ("application/octet-stream", buffered + 1, 2, Some(buffered)),
     ] {
         let manifest: OciImageManifest = from_value(json!({
@@ -60,7 +37,13 @@ fn nar_descriptors_use_stream_limits_while_metadata_and_configs_remain_bounded()
         .unwrap();
         let result = manifest.validate_for(&limits, "test-manifest");
         match expected_limit {
-            None => result.unwrap(),
+            None => {
+                result.unwrap();
+                // 每个受控清单只描述一个归档，不允许再附一层可变元数据。
+                let mut mixed = manifest;
+                mixed.layers.push(mixed.layers[0].clone());
+                assert!(mixed.validate_for(&limits, "mixed").is_err());
+            }
             Some(expected) => assert!(
                 matches!(result, Err(OciError::SizeLimitExceeded { limit, .. }) if limit == expected),
                 "{media_type}: {result:?}"
@@ -90,7 +73,7 @@ async fn get_and_put_manifest_use_manifest_client() {
     let transport = MockRouterTransport::default();
     transport.add_route(
         "GET",
-        "/manifests/cache-index",
+        "/manifests/fixture-manifest",
         MockResponse {
             status: StatusCode::OK,
             headers: HeaderMap::new(),
@@ -116,13 +99,13 @@ async fn get_and_put_manifest_use_manifest_client() {
     )
     .unwrap();
     assert_eq!(
-        client.manifests().get("cache-index").await.unwrap(),
+        client.manifests().get("fixture-manifest").await.unwrap(),
         Some(manifest_content.to_string())
     );
     assert!(
         client
             .manifests()
-            .put("cache-index", manifest_content)
+            .put("fixture-manifest", manifest_content)
             .await
             .is_ok()
     );
@@ -159,7 +142,7 @@ async fn put_manifest_ensures_empty_config_blob() {
     );
     transport.add_route(
         "PUT",
-        "/manifests/cache-index",
+        "/manifests/fixture-manifest",
         MockResponse {
             status: StatusCode::CREATED,
             headers: HeaderMap::new(),
@@ -178,7 +161,7 @@ async fn put_manifest_ensures_empty_config_blob() {
     assert!(
         client
             .manifests()
-            .put("cache-index", &manifest)
+            .put("fixture-manifest", &manifest)
             .await
             .is_ok()
     );

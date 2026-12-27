@@ -1,9 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use nixcache_core::{
-    CacheIndexRoot, CacheSelector, CoreError, IndexEntry, NarDigest, NarInfo, NarInfoMeta,
-    NarInfoParseError, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch,
-    evaluate_cache_query,
+    CacheSelector, CoreError, IndexEntry, NarDigest, NarInfo, NarInfoMeta, NarInfoParseError,
+    StoreHash, SystemArch, evaluate_cache_query,
 };
 use serde_json::{Value, from_str, from_value, json, to_value};
 
@@ -123,43 +122,6 @@ fn nested_metadata_deserialization_is_strict() {
     let mut value = to_value(entry(&hash, "hello")).unwrap();
     value["nar_size"] = json!(0);
     assert!(from_value::<IndexEntry>(value).is_err());
-}
-
-#[test]
-fn root_and_payload_deserialization_validate_structure() {
-    let hash = store_hash();
-    let root = CacheIndexRoot::new("owner/repo", "ghcr.io");
-    root.validate_structure().unwrap();
-
-    let mut root_value = to_value(&root).unwrap();
-    root_value["version"] = json!(6);
-    assert!(from_value::<CacheIndexRoot>(root_value).is_err());
-
-    let mut bad_root = to_value(&root).unwrap();
-    bad_root["shards"] = json!([]);
-    assert!(from_value::<CacheIndexRoot>(bad_root).is_err());
-
-    let payload = ShardDataPayload::with_entries(
-        hash.shard_id(),
-        HashMap::from([(hash.clone(), entry(&hash, "hello"))]),
-    )
-    .unwrap();
-    payload.validate_structure().unwrap();
-    let round_trip: ShardDataPayload = from_value(to_value(&payload).unwrap()).unwrap();
-    assert_eq!(round_trip, payload);
-
-    let mut bad_payload = to_value(&payload).unwrap();
-    bad_payload["entries"][hash.as_str()]["narinfo_meta"]["store_path"] =
-        json!("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-other");
-    assert!(from_value::<ShardDataPayload>(bad_payload).is_err());
-
-    let mut bad_descriptor = ShardDescriptor::empty(0).unwrap();
-    bad_descriptor.entry_count = 1;
-    bad_descriptor.blob_digest = "sha256:bad".to_string();
-    let mut descriptor_value = to_value(&bad_descriptor).unwrap();
-    descriptor_value["blob_digest"] =
-        json!("md5:1111111111111111111111111111111111111111111111111111111111111111");
-    assert!(from_value::<ShardDescriptor>(descriptor_value).is_err());
 }
 
 #[test]

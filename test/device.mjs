@@ -67,7 +67,7 @@ test('管理员可独立登记、列出和撤销设备，读取凭据不会交�
 });
 
 test('临时个人代理独立核对两项权限，验证索引后才允许本机读取', async t => {
-  const repo = 'fixture/nixcache-oci-retention-test-123-1';
+  const repo = 'fixture/local-cache';
   const root = await mkdtemp(join(tmpdir(), 'device-test-'));
   t.after(() => rm(root, { recursive: true }));
   const secret = join(root, 'secret');

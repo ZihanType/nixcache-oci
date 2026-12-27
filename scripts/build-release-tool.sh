@@ -20,7 +20,6 @@ case ${2:-release} in
     ;;
   test-ghcr)
     cargo zigbuild --locked --release --target "$target" --features nixcache/test-ghcr --bin nixcache
-    cargo zigbuild --locked --release --target "$target" -p nixcache-ghcr --example ledger-fixture
     ;;
   *)
     echo "未知构建模式：$2" >&2

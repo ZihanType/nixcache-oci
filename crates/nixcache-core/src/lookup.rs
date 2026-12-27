@@ -1,6 +1,6 @@
 use std::{collections::HashMap, path::Path};
 
-use crate::types::{CacheIndexRoot, IndexEntry, NarDigest, StoreHash};
+use crate::types::{IndexEntry, NarDigest, StoreHash};
 
 /// 可定位到路径时必须核对完整文件名。
 pub struct NarRequest<'a> {
@@ -21,20 +21,6 @@ impl<'a> NarRequest<'a> {
 
     pub fn resolve(&self, entry: IndexEntry) -> Option<NarDigest> {
         (entry.nar_basename() == self.name).then_some(entry.nar_digest)
-    }
-
-    /// 非标准名称仅能在当前快照仍引用的分片中反查。过期时间由各运行时管理。
-    pub fn cached(
-        &self,
-        root: &CacheIndexRoot,
-        id: u16,
-        blob: &str,
-        names: &HashMap<String, NarDigest>,
-    ) -> Option<NarDigest> {
-        if self.hash.is_some() || root.find_shard_by_id(id)?.blob_digest != blob {
-            return None;
-        }
-        names.get(self.name).cloned()
     }
 }
 
@@ -84,7 +70,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nar_lookup_requires_exact_name_and_current_shard() {
+    fn nar_lookup_requires_exact_name() {
         let name = "00000000000000000000000000000001.nar.zst";
         let request = NarRequest::new(name);
         assert!(request.hash().is_some());
@@ -96,15 +82,6 @@ mod tests {
                 .resolve(entry.clone())
                 .is_none()
         );
-        let mut root = CacheIndexRoot::new("test/repo", "ghcr.io");
-        let names = HashMap::from([("other.nar".into(), entry.nar_digest)]);
-        let other = NarRequest::new("nar/other.nar");
-        assert!(other.cached(&root, 0, "old", &names).is_none());
-        let shard = root.shards.first_mut().unwrap();
-        shard.blob_digest = "active".into();
-        assert!(other.cached(&root, 0, "active", &names).is_some());
-        assert!(other.cached(&root, 0, "old", &names).is_none());
-        assert!(request.cached(&root, 0, "active", &names).is_none());
         assert!(extract_store_hash_str(&format!("{}文", "x".repeat(31))).is_none());
     }
 }

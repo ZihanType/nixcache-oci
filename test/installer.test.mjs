@@ -29,7 +29,7 @@ test('发行清单只引用三平台的单文件工具', t => {
     };
   }
   for (const system of Object.values(platforms)) expected.nixcache[system] = artifact('nixcache-' + system);
-  artifact('ledger-fixture');
+  artifact('unrelated');
   execFileSync(process.execPath, [join(project, 'scripts/release-manifest.mjs'), files], {
     cwd: directory, env: { GITHUB_SHA: revision, GITHUB_REPOSITORY: repository },
   });

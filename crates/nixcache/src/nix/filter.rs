@@ -137,7 +137,7 @@ pub struct FilterDecisionReport {
 pub struct NixArtifactFilterContext<'a> {
     /// 本仓库自身的公钥 (用于识别自签名产物)
     pub own_public_key: Option<&'a str>,
-    /// 远端 Baseline (cache-index) 与当前 Session 中已存在的 StoreHash 集合
+    /// 构建前生产索引与当前会话中已存在的 StoreHash 集合
     pub remote_cached_hashes: &'a HashSet<StoreHash>,
     /// 允许验签的上游名称。空列表表示保留所有未命中目标缓存的路径。
     pub trusted_upstream_prefixes: &'a [String],

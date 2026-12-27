@@ -165,7 +165,6 @@ jobs:
         run: |
           bash scripts/build-release-tool.sh x86_64-unknown-linux-musl test-ghcr
           mkdir -p test-tools
-          cp target/x86_64-unknown-linux-musl/release/examples/ledger-fixture test-tools/ledger-fixture
           cp target/x86_64-unknown-linux-musl/release/nixcache test-tools/nixcache-x86_64-linux
 
       - uses: actions/upload-artifact@v7
@@ -181,25 +180,6 @@ jobs:
   # =========================================================================
   # 阶段 2: 全套集成与端到端测试 (完全自闭环)
   # =========================================================================
-  global-cache-e2e:
-    runs-on: ubuntu-26.04
-    needs: [build-ci-binaries]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v32
-      - uses: actions/download-artifact@v8
-        with:
-          name: ghcr-e2e-tools
-          path: test-tools
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '26'
-      - name: 在回环地址验证建包、签名、跨平台发布和代理
-        run: |
-          chmod +x test-tools/*
-          bash test/test-ghcr-config.sh test-tools/nixcache-x86_64-linux
-          python3 test/cache-e2e.py test-tools/nixcache-x86_64-linux test-tools/ledger-fixture
-
   metadata-access:
     name: 2. Rust Worker 与本地 D1 验证
     runs-on: ubuntu-26.04
@@ -249,10 +229,7 @@ jobs:
           NIXCACHE_BIN: ${{ github.workspace }}/loopback/nixcache-x86_64-linux
         run: |
           chmod +x "$NIXCACHE_BIN"
-          node test/recovery.mjs
-          node test/streaming.mjs
-          node test/test-retention.mjs
-          node test/usage.mjs
+          bash test/test-e2e.sh
 
   ci-success:
     name: 3. CI Success Gate
@@ -262,7 +239,6 @@ jobs:
       - cargo-unit-tests
       - loom-concurrency
       - build-ci-binaries
-      - global-cache-e2e
       - metadata-access
     if: always()
     permissions:

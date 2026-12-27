@@ -6,7 +6,6 @@ pub mod lookup;
 pub mod metadata;
 pub mod narinfo;
 pub mod retention;
-pub mod sharding;
 pub mod signature;
 pub mod timestamp;
 pub mod types;
@@ -20,18 +19,10 @@ pub use lookup::{
     build_nar_lookup_map, extract_nar_basename, extract_store_hash, extract_store_hash_str,
 };
 pub use narinfo::NarInfo;
-pub use retention::{NarArtifact, UploadLedger};
-pub use sharding::{
-    NIX_BASE32_ALPHABET, calculate_shard_id, calculate_shard_id_from_str, compute_merkle_root,
-    compute_shard_merkle_hash, diff_shard_descriptors, nix_base32_char, nix_base32_val,
-    partition_entries_by_shard, partition_hashes_by_shard, shard_id_to_prefix,
-    shard_id_to_prefix_bytes,
-};
+pub use retention::NarArtifact;
 pub use types::{
-    BuildReceipt, CACHE_INDEX_VERSION, CacheIndexRoot, IndexEntry, IndexValidationLimits,
-    NUM_SHARDS, NarDigest, NarInfoMeta, OriginMetadata, PathOutcome, RECEIPT_VERSION,
-    SCHEMA_VERSION_V10, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch,
-    validate_store_path,
+    BuildReceipt, IndexEntry, NIX_BASE32_ALPHABET, NarDigest, NarInfoMeta, OriginMetadata,
+    PathOutcome, RECEIPT_VERSION, StoreHash, SystemArch, validate_store_path,
 };
 
 #[cfg(test)]
@@ -41,15 +32,11 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::{
-        BuildReceipt, CACHE_INDEX_VERSION, CacheIndexRoot, CacheQueryResult, CacheSelector,
-        CascadeMode, CoreError, FilterPredicates, IndexEntry, NIX_BASE32_ALPHABET, NUM_SHARDS,
-        NarDigest, NarInfo, NarInfoMeta, NarInfoParseError, OriginMetadata, PathOutcome,
-        RECEIPT_VERSION, SCHEMA_VERSION_V10, SelectionScope, ShardDataPayload, ShardDescriptor,
-        SizeFilter, StoreHash, SystemArch, TimeFilter, TypeError, build_nar_lookup_map,
-        calculate_shard_id, calculate_shard_id_from_str, compute_merkle_root,
-        compute_shard_merkle_hash, diff_shard_descriptors, evaluate_cache_query,
-        extract_nar_basename, extract_store_hash, extract_store_hash_str, matches_pattern,
-        nix_base32_char, nix_base32_val, partition_entries_by_shard, shard_id_to_prefix, timestamp,
+        BuildReceipt, CacheQueryResult, CacheSelector, CascadeMode, CoreError, FilterPredicates,
+        IndexEntry, NarDigest, NarInfo, NarInfoMeta, NarInfoParseError, OriginMetadata,
+        PathOutcome, RECEIPT_VERSION, SelectionScope, SizeFilter, StoreHash, SystemArch,
+        TimeFilter, TypeError, build_nar_lookup_map, evaluate_cache_query, extract_nar_basename,
+        extract_store_hash, extract_store_hash_str, matches_pattern, timestamp,
     };
 
     fn test_digest(label: &str) -> NarDigest {
@@ -262,188 +249,8 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
     }
 
     #[test]
-    fn test_sharding_and_prefix_mapping() {
-        assert_eq!(NIX_BASE32_ALPHABET.len(), 32);
-
-        // Test all 32 alphabet characters mapping
-        for (i, &byte) in NIX_BASE32_ALPHABET.iter().enumerate() {
-            let val = nix_base32_val(byte).expect("Valid base32 char");
-            assert_eq!(val as usize, i);
-            let converted_byte = nix_base32_char(val).expect("Valid base32 val");
-            assert_eq!(converted_byte, byte);
-        }
-
-        // Test invalid base32 characters: 'e', 'o', 't', 'u'
-        assert!(nix_base32_val(b'e').is_err());
-        assert!(nix_base32_val(b'o').is_err());
-        assert!(nix_base32_val(b't').is_err());
-        assert!(nix_base32_val(b'u').is_err());
-
-        // 覆盖所有分片前缀
-        for shard_id in 0..NUM_SHARDS as u16 {
-            let prefix = shard_id_to_prefix(shard_id);
-            assert_eq!(prefix.len(), 1);
-            let parsed_shard_id =
-                calculate_shard_id_from_str(&prefix).expect("Valid prefix to shard_id");
-            assert_eq!(parsed_shard_id, shard_id);
-        }
-
-        // Boundary cases
-        assert_eq!(shard_id_to_prefix(0), "0");
-        assert_eq!(shard_id_to_prefix(1), "1");
-        assert_eq!(shard_id_to_prefix(31), "z");
-
-        // Specific hash test: "s66mzxpvicwk07gjbjfw9izjfa797vsw"
-        let hash = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsw").unwrap();
-        let sid = calculate_shard_id(&hash);
-        assert_eq!(sid, hash.shard_id());
-        assert_eq!(shard_id_to_prefix(sid), "s");
-
-        // Partition test
-        let mut entries = HashMap::new();
-        let h1 = StoreHash::parse("00000000000000000000000000000001").unwrap();
-        let h2 = StoreHash::parse("00000000000000000000000000000002").unwrap();
-        let h3 = StoreHash::parse("s6000000000000000000000000000000").unwrap();
-
-        entries.insert(h1.clone(), IndexEntry::default());
-        entries.insert(h2.clone(), IndexEntry::default());
-        entries.insert(h3.clone(), IndexEntry::default());
-
-        let partitioned = partition_entries_by_shard(entries);
-        assert_eq!(partitioned.get(&0).unwrap().len(), 2);
-        assert_eq!(partitioned.get(&sid).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn test_merkle_tree_and_diffing() {
-        let mut entries1 = HashMap::new();
+    fn build_receipt_has_the_current_version() {
         let h1 = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsw").unwrap();
-        entries1.insert(
-            h1.clone(),
-            IndexEntry {
-                name: "pkg1".to_string(),
-                nar_size: 500,
-                nar_digest: test_digest("digest1"),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-pkg1", h1),
-                    nar_basename: "pkg1.nar.xz".to_string(),
-                    nar_hash:
-                        "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
-                            .to_string(),
-                    ..Default::default()
-                },
-                added: "2026-08-29T00:00:00Z".to_string(),
-                ..Default::default()
-            },
-        );
-
-        let hash_a = compute_shard_merkle_hash(h1.shard_id(), &entries1).unwrap();
-        let hash_b = compute_shard_merkle_hash(h1.shard_id(), &entries1).unwrap();
-        assert_eq!(hash_a, hash_b, "Merkle hash must be deterministic");
-
-        let empty_entries = HashMap::new();
-        let empty_hash = compute_shard_merkle_hash(0, &empty_entries).unwrap();
-        assert_eq!(
-            empty_hash,
-            ShardDataPayload::new(0)
-                .unwrap()
-                .compute_merkle_hash()
-                .unwrap()
-        );
-
-        let mut shards1 = Vec::with_capacity(NUM_SHARDS);
-        let mut shards2 = Vec::with_capacity(NUM_SHARDS);
-        for id in 0..NUM_SHARDS {
-            shards1.push(ShardDescriptor::empty(id as u16).unwrap());
-            shards2.push(ShardDescriptor::empty(id as u16).unwrap());
-        }
-
-        let root1 = compute_merkle_root(&shards1).unwrap();
-        let root2 = compute_merkle_root(&shards2).unwrap();
-        assert_eq!(root1, root2);
-        assert!(
-            diff_shard_descriptors(&shards1, &shards2)
-                .unwrap()
-                .is_empty()
-        );
-
-        // Modify shard 12 in shards2
-        shards2[12] = ShardDescriptor::new(
-            12,
-            "sha256:1111111111111111111111111111111111111111111111111111111111111111",
-            1,
-            1,
-            1,
-            "sha256:2222222222222222222222222222222222222222222222222222222222222222",
-        )
-        .unwrap();
-
-        let root2_changed = compute_merkle_root(&shards2).unwrap();
-        assert_ne!(root1, root2_changed);
-
-        let diff = diff_shard_descriptors(&shards1, &shards2).unwrap();
-        assert_eq!(diff, vec![12]);
-    }
-
-    #[test]
-    fn test_schema_v10_structures_and_serialization() {
-        let mut root_index = CacheIndexRoot::new("owner/repo", "ghcr.io");
-        assert_eq!(root_index.version, SCHEMA_VERSION_V10);
-        assert_eq!(root_index.shards.len(), NUM_SHARDS);
-        assert_eq!(root_index.total_entries(), 0);
-
-        let h1 = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsw").unwrap();
-
-        let target_shard = root_index.find_shard_mut(&h1).expect("Shard exists");
-        target_shard.entry_count = 1;
-        target_shard.blob_digest =
-            "sha256:1111111111111111111111111111111111111111111111111111111111111111".to_string();
-        target_shard.compressed_size = 1024;
-        target_shard.uncompressed_size = 4096;
-        target_shard.merkle_hash =
-            "sha256:2222222222222222222222222222222222222222222222222222222222222222".to_string();
-        root_index.recalculate_merkle_root().unwrap();
-
-        let json = serde_json::to_string(&root_index).expect("Serialize root index");
-        let deserialized: CacheIndexRoot =
-            serde_json::from_str(&json).expect("Deserialize root index");
-
-        assert_eq!(deserialized.version, SCHEMA_VERSION_V10);
-        assert_eq!(deserialized.total_entries(), 1);
-        assert_eq!(deserialized.shards.len(), NUM_SHARDS);
-        assert_eq!(deserialized.merkle_root, root_index.merkle_root);
-        assert!(!deserialized.is_shard_empty(&h1));
-        let h_empty = StoreHash::parse("00000000000000000000000000000001").unwrap();
-        assert!(deserialized.is_shard_empty(&h_empty));
-
-        // ShardDataPayload
-        let mut payload = ShardDataPayload::new(h1.shard_id()).unwrap();
-        payload.entries.insert(
-            h1.clone(),
-            IndexEntry {
-                name: "pkg1".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-pkg1", h1),
-                    nar_basename: "pkg1.nar.xz".to_string(),
-                    nar_hash:
-                        "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
-                            .to_string(),
-                    ..Default::default()
-                },
-                nar_digest: test_digest("payload"),
-                nar_size: 100,
-                added: "2026-08-29T00:00:00Z".to_string(),
-                origin: None,
-            },
-        );
-        let payload_json = serde_json::to_string(&payload).unwrap();
-        let loaded_payload: ShardDataPayload = serde_json::from_str(&payload_json).unwrap();
-        assert_eq!(loaded_payload.version, SCHEMA_VERSION_V10);
-        assert_eq!(loaded_payload.shard_id, h1.shard_id());
-        assert_eq!(loaded_payload.len(), 1);
-
-        // BuildReceipt
         let receipt = BuildReceipt::new(
             SystemArch::X86_64Linux,
             "owner/repo".to_string(),
@@ -459,7 +266,6 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         )
         .expect("test receipt should be constructible");
         assert_eq!(receipt.version, RECEIPT_VERSION);
-        assert_eq!(CACHE_INDEX_VERSION, SCHEMA_VERSION_V10);
     }
 
     #[test]

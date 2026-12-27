@@ -86,7 +86,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                 actual: expected_size,
             });
         }
-        let _permit = self.client.acquire_index_read().await;
+        let _permit = self.client.acquire_buffered_read().await;
         let url = manifest_url(self.client.endpoint(), self.client.repo(), tag);
         let request_digest = tag
             .starts_with("sha256:")
@@ -273,7 +273,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                 Some(cursor) => with_last_cursor(&base_url, cursor),
                 None => format!("{base_url}?n={PAGE_SIZE}"),
             };
-            let _permit = self.client.acquire_index_read().await;
+            let _permit = self.client.acquire_buffered_read().await;
             let (status, _, body) = self
                 .client
                 .request_get_with_auth_retry(

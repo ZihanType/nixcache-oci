@@ -70,7 +70,7 @@ test('时间点恢复和导入备份都必须在维护中清除旧授权，重�
   const pub = join(root, 'public'), secret = join(root, 'secret');
   await execute('nix-store', ['--generate-binary-cache-key', 'restore-1', secret, pub]);
   const trustedKey = (await readFile(pub, 'utf8')).trim();
-  const repo = 'fixture/nixcache-oci-retention-test-123-1';
+  const repo = 'fixture/local-cache';
   const { env, issuer, url, claims, requestToken, state, database, cf } = await localMetadata(t, { repo, trustedKey });
   const files = await Array.fromAsync(glob('**/*.sqlite', { cwd: state, withFileTypes: true }));
   const file = files.find(item => item.name !== 'metadata.sqlite' && item.parentPath.includes('/d1/'));

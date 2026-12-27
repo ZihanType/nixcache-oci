@@ -29,10 +29,7 @@ impl ProxyIndexError {
             | OciError::InvalidDescriptor { .. }
             | OciError::SizeMismatch { .. }
             | OciError::SizeLimitExceeded { .. }
-            | OciError::LayerDescriptorMissing
-            | OciError::UnsupportedMediaType(_)
             | OciError::InvalidUtf8Manifest(_)
-            | OciError::Compression(_)
             | OciError::Core(_)
             | OciError::Json(_) => Self::Integrity,
             _ => Self::Unavailable,

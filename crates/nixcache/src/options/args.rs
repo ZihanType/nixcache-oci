@@ -8,9 +8,7 @@ pub mod session;
 pub mod signing;
 
 pub use auth::AuthTokenArgs;
-pub use cache::{
-    CachePolicyArgs, DEFAULT_BASELINE_TAG, DEFAULT_BASELINE_TTL, DEFAULT_UPSTREAM_CACHE,
-};
+pub use cache::{CachePolicyArgs, DEFAULT_BASELINE_TTL, DEFAULT_UPSTREAM_CACHE};
 pub use list::{ListArgs, OutputFormat};
 pub use oci::OciTargetArgs;
 pub use selector::CacheSelectorArgs;

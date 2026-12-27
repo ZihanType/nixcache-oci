@@ -16,7 +16,7 @@ test('私有依赖就绪前不可读，同轮其他作业可接手发布闭包',
   const pub = join(root, 'public');
   await execute('nix-store', ['--generate-binary-cache-key', 'publish-1', secret, pub]);
   const trustedKey = (await readFile(pub, 'utf8')).trim();
-  const repo = 'fixture/nixcache-oci-retention-test-123-1';
+  const repo = 'fixture/local-cache';
   const { issuer, url, claims, requestToken } = await localMetadata(t, { repo, trustedKey });
   claims.run_id = '123';
   const rounds = await endpoint(t, (req, res) => {

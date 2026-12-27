@@ -47,7 +47,6 @@ test('GHCR 测试工具与正式工具共用编译环境，测试功能只用于
   const common = release.slice(0, -2);
   assert.deepEqual(build(target, 'test-ghcr'), [
     [...common, '--features', 'nixcache/test-ghcr', '--bin', 'nixcache'],
-    [...common, '-p', 'nixcache-ghcr', '--example', 'ledger-fixture'],
   ]);
 });
 
@@ -57,7 +56,9 @@ test('发行依赖本地回收验证，测试任务不能创建或删除线上�
   assert.doesNotMatch(release + ci, /packages: write|gh api --method DELETE|retention-ghcr/);
   assert.match(release, /quality:\s+uses: \.\/\.github\/workflows\/ci\.yml/);
   assert.match(release, /^  publish:\n(?: .*\n)*?    needs: \[quality,/m);
-  const [job] = ci.split(/\n  (?=[a-z-]+:\n)/).filter(section => section.includes('node test/test-retention.mjs'));
+  const [job] = ci.split(/\n  (?=[a-z-]+:\n)/).filter(section => section.includes('bash test/test-e2e.sh'));
+  const entry = readFileSync('test/test-e2e.sh', 'utf8');
+  assert.match(entry, /node test\/test-retention.mjs/);
   assert.match(job, /cachix\/install-nix-action@/);
   assert.match(job, /name: ghcr-e2e-tools/);
   assert.match(job, /apt-get install .*clang llvm[\s\S]+AR_wasm32_unknown_unknown: \/usr\/bin\/llvm-ar[\s\S]+CC_wasm32_unknown_unknown: \/usr\/bin\/clang[\s\S]+npm run build/);

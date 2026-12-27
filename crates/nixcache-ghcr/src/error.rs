@@ -5,7 +5,7 @@ use nixcache_core::CoreError;
 use serde_json::Error as JsonError;
 use thiserror::Error;
 
-use crate::{CompressionError, backend::RegistryEndpointError};
+use crate::backend::RegistryEndpointError;
 
 #[derive(Error, Debug)]
 pub enum TransportError {
@@ -178,27 +178,11 @@ pub enum OciError {
     #[error("Manifest fetch failed with HTTP {0}")]
     ManifestFetchFailed(StatusCode),
 
-    #[error("无法确认全局索引 {tag} 的提交，预期摘要 {expected}，实际读取 {actual}")]
-    IndexNotVisible {
-        tag: String,
-        expected: String,
-        actual: String,
-    },
-
     #[error("Upload stream ended without a complete digest")]
     UploadDigestUnavailable,
 
     #[error("Upload session location missing in 202 Accepted response")]
     UploadLocationMissing,
-
-    #[error("Sub-manifest descriptor '{digest}' not found in multi-arch index")]
-    SubManifestMissing { digest: String },
-
-    #[error("Manifest missing target layer with root index / delta patch media type")]
-    LayerDescriptorMissing,
-
-    #[error("Unsupported layer media type: '{0}' (only Schema v10 Zstd media types supported)")]
-    UnsupportedMediaType(String),
 
     #[error("Manifest JSON contains invalid UTF-8 bytes: {0}")]
     InvalidUtf8Manifest(#[from] Utf8Error),
@@ -208,9 +192,6 @@ pub enum OciError {
 
     #[error(transparent)]
     Transport(TransportError),
-
-    #[error(transparent)]
-    Compression(#[from] CompressionError),
 
     #[error(transparent)]
     Core(#[from] CoreError),

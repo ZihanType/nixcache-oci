@@ -70,11 +70,15 @@ def check_streaming(binary, env, downloads, packages):
                    NIXCACHE_INPUT_ID_FILE=str(identity), NIXCACHE_PUBLIC_KEY=key,
                    NIX_CONFIG=env["NIX_CONFIG"] + "\nsandbox = false\nnarinfo-cache-negative-ttl = 0\n")
 
+        # 构建输入与代理套接字、临时 Store 分开，后续求值只扫描原始 flake。
+        source = root / "source"
+        source.mkdir()
+
         def nix(*args):
-            return subprocess.check_output(["nix", *args], env=env, cwd=root, text=True, timeout=30)
+            return subprocess.check_output(["nix", *args], env=env, cwd=source, text=True, timeout=30)
 
         system = env["NIXCACHE_SYSTEM"] = nix("eval", "--raw", "--impure", "--expr", "builtins.currentSystem")
-        (root / "flake.nix").write_text("""
+        (source / "flake.nix").write_text("""
         { outputs = { self }: let
             item = name: script: args: builtins.derivation ({
               inherit name;
@@ -133,7 +137,7 @@ def check_streaming(binary, env, downloads, packages):
             nix("build", "--no-link", "--option", "post-build-hook", hook, "path:.#ci.builds.large")
             assert started.wait(timeout=10), "大归档没有开始上传"
             with subprocess.Popen(["nix", "build", "--no-link", "--option", "post-build-hook", hook, "path:.#ci.builds.b"],
-                                  env=env, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as build:
+                                  env=env, cwd=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as build:
                 try:
                     def executing():
                         if build.poll() is not None:

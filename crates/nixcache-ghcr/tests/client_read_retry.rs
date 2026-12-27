@@ -34,7 +34,7 @@ async fn transient_registry_reads_recover_inside_one_metadata_request() {
         assert_eq!(
             client(transport.clone())
                 .manifests()
-                .get("cache-index")
+                .get("fixture-manifest")
                 .await
                 .unwrap(),
             Some("{}".to_string())
@@ -56,7 +56,7 @@ async fn persistent_registry_errors_have_a_bounded_retry_budget() {
     assert!(
         client(transport.clone())
             .manifests()
-            .get("cache-index")
+            .get("fixture-manifest")
             .await
             .is_err()
     );
@@ -79,7 +79,7 @@ async fn absence_and_permission_errors_are_not_transient_failures() {
         transport.get_responses.push(response(status));
         let result = client(transport.clone())
             .manifests()
-            .get("cache-index")
+            .get("fixture-manifest")
             .await;
         if status == 404 {
             assert_eq!(result.unwrap(), None);

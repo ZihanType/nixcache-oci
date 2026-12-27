@@ -57,7 +57,7 @@ case $* in
   *_status*)
     if [[ -e "$LOG.corrupt" ]]; then
       echo '{"remote_connected":false,"integrity_error":true}'
-    elif [[ -e "$LOG.lost" || -e "$LOG.shard" ]]; then
+    elif [[ -e "$LOG.lost" || -e "$LOG.metadata" ]]; then
       echo '{"remote_connected":false}'
     else
       echo '{"remote_connected":true}'
@@ -102,7 +102,7 @@ case "$1 $2" in
     fi
     echo "$NIX_CONFIG" >>"$LOG" ;;
   'build path:.#ordinary-error') exit 19 ;;
-  'build path:.#shard'|'build path:.#corrupt')
+  'build path:.#metadata'|'build path:.#corrupt')
     marker="$LOG.${2##*#}"
     if [[ ! -e $marker ]]; then touch "$marker"; exit 1; fi
     echo "$NIX_CONFIG" >>"$LOG" ;;
@@ -238,7 +238,7 @@ esac
         self.assertNotIn("重新执行", p.stderr)
 
     def test_read_failure_is_checked_before_refreshing_the_root(self):
-        p, log = self.raw("build", "path:.#shard", answer="b")
+        p, log = self.raw("build", "path:.#metadata", answer="b")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("重新执行", p.stderr)
         self.assertIn("substituters = https://example.invalid", log)
@@ -606,7 +606,7 @@ exec sleep 20
     def test_temporary_private_only_cannot_downgrade_during_download(self):
         _, args = self.temporary_fixture()
         p, log = self.invoke(
-            *args, "--private-only", "--", "nix", "build", "path:.#shard", answer="b"
+            *args, "--private-only", "--", "nix", "build", "path:.#metadata", answer="b"
         )
         self.assertNotEqual(p.returncode, 0)
         self.assertNotIn("substituters = https://example.invalid", log)

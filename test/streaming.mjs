@@ -18,7 +18,7 @@ async function fixture(t) {
   const pub = join(directory, 'public');
   await execute('nix-store', ['--generate-binary-cache-key', 'stream-1', secret, pub]);
   const trustedKey = (await readFile(pub, 'utf8')).trim();
-  const repo = 'fixture/nixcache-oci-retention-test-123-1';
+  const repo = 'fixture/local-cache';
   const { issuer, url, claims, requestToken } = await localMetadata(t, { repo, trustedKey });
   claims.run_id = '123';
   return { secret, trustedKey, issuer, url, requestToken, claims };

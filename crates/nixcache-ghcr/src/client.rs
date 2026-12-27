@@ -1,8 +1,6 @@
 mod blob;
 mod deletion;
 mod endpoint;
-mod history;
-mod index;
 mod manifest;
 mod metadata;
 mod request;
@@ -13,8 +11,6 @@ use std::{convert::TryFrom, sync::Arc};
 
 pub use blob::BlobClient;
 pub use deletion::{DeletionClient, PackageDeletionPreview};
-pub use history::HistoryPlan;
-pub use index::IndexClient;
 pub use manifest::{FetchedOciArtifact, ManifestClient, TagList};
 pub use retention::{NarReclaimReport, NarReclaimStatus, RetentionClient, validate_nar};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -35,7 +31,7 @@ pub struct OciClient<T: OciTransport> {
     token_manager: TokenManager,
     transport: T,
     limits: OciReadLimits,
-    index_read_semaphore: Arc<Semaphore>,
+    buffered_read_semaphore: Arc<Semaphore>,
 }
 
 impl<T: OciTransport + Clone> OciClient<T> {
@@ -57,8 +53,8 @@ impl<T: OciTransport + Clone> OciClient<T> {
             endpoint,
             token_manager,
             transport,
-            index_read_semaphore: Arc::new(Semaphore::new(
-                usize::try_from(limits.max_parallel_index_reads())
+            buffered_read_semaphore: Arc::new(Semaphore::new(
+                usize::try_from(limits.max_parallel_reads())
                     .expect("validated parallel read limit must fit usize"),
             )),
             limits,
@@ -110,12 +106,12 @@ impl<T: OciTransport + Clone> OciClient<T> {
         &self.limits
     }
 
-    pub(crate) async fn acquire_index_read(&self) -> OwnedSemaphorePermit {
-        self.index_read_semaphore
+    pub(crate) async fn acquire_buffered_read(&self) -> OwnedSemaphorePermit {
+        self.buffered_read_semaphore
             .clone()
             .acquire_owned()
             .await
-            .expect("OCI index read semaphore is never closed")
+            .expect("OCI buffered read semaphore is never closed")
     }
 
     pub fn retention(&self) -> RetentionClient<'_, T> {
@@ -128,10 +124,6 @@ impl<T: OciTransport + Clone> OciClient<T> {
 
     pub fn manifests(&self) -> ManifestClient<'_, T> {
         ManifestClient::new(self)
-    }
-
-    pub fn indexes(&self) -> IndexClient<'_, T> {
-        IndexClient::new(self)
     }
 
     pub fn deletion(&self) -> DeletionClient<'_, T> {

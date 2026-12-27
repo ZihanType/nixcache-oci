@@ -1,4 +1,3 @@
-// 账本由生产清单直接引用，NAR 仍有各自的受控版本。
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     env,
@@ -7,7 +6,7 @@ use std::{
 
 use http::StatusCode;
 use nixcache_core::{
-    NarArtifact, NarDigest, UploadLedger,
+    NarArtifact, NarDigest,
     timestamp::{parse as parse_timestamp, precise_offset},
 };
 use serde_json::{Value, to_value};
@@ -15,8 +14,7 @@ use time::UtcDateTime;
 
 use super::{OciClient, endpoint::compute_sha256_digest};
 use crate::{
-    GitHubPackageVersion, ZstdCodec,
-    codec::decode_metadata,
+    GitHubPackageVersion,
     error::OciError,
     integrity::verify_size,
     manifest::{
@@ -26,10 +24,8 @@ use crate::{
     transport::OciTransport,
 };
 
-pub(super) const INDEX_KIND: &str = "global-index-v10";
 pub const MANAGED_KIND: &str = "org.nixos.nixcache.managed";
 const NAR_KIND: &str = "nar-v1";
-pub(super) const LEDGER_MEDIA_TYPE: &str = "application/vnd.nixcache.upload-ledger.v2+msgpack+zstd";
 const CHECK_TAG: &str = "nixcache-retention-permission-check";
 
 pub struct RetentionClient<'a, T: OciTransport> {
@@ -71,47 +67,6 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
                 _ => Err(invalid(reference, "expected an OCI image manifest")),
             },
         }
-    }
-
-    pub async fn read_ledger(
-        &self,
-        index: &OciImageManifest,
-    ) -> Result<Option<UploadLedger>, OciError> {
-        let Some(layer) = index.layers.get(1) else {
-            return Ok(None);
-        };
-        if layer.media_type != LEDGER_MEDIA_TYPE {
-            return Err(invalid("ledger", "unexpected ledger layer media type"));
-        }
-        let bytes = self.client.blobs().get_metadata_descriptor(layer).await?;
-        let raw = ZstdCodec::decompress_limited(
-            &bytes,
-            self.client.limits().max_index_uncompressed_bytes(),
-        )?;
-        let ledger: UploadLedger = decode_metadata(&raw)?;
-        ledger.validate()?;
-        if ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
-            return Err(invalid(
-                &layer.digest,
-                "upload ledger belongs to another cache",
-            ));
-        }
-        Ok(Some(ledger))
-    }
-
-    pub async fn write_ledger(&self, ledger: &UploadLedger) -> Result<OciDescriptor, OciError> {
-        ledger.validate()?;
-        if ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
-            return Err(invalid("ledger", "upload ledger belongs to another cache"));
-        }
-        let (digest, size, _) = self.client.blobs().push_zstd_metadata(ledger).await?;
-        Ok(OciDescriptor {
-            media_type: LEDGER_MEDIA_TYPE.into(),
-            digest: digest.as_str().into(),
-            size,
-            platform: None,
-            annotations: None,
-        })
     }
 
     /// 恢复只读取当前受控清单和归档。明确缺失允许移除相关路径，权限或校验失败则中止。

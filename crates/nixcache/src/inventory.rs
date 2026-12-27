@@ -179,7 +179,6 @@ impl Scan {
             Some(BuilderError::Oci(
                 OciError::DigestMismatch { .. } | OciError::HeaderDigestMismatch { .. },
             )) => ("digest", None, None),
-            Some(BuilderError::Oci(OciError::Compression(_))) => ("decompression", None, None),
             Some(BuilderError::Oci(OciError::SizeLimitExceeded { .. })) => {
                 ("size-limit", None, None)
             }

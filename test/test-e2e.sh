@@ -1,9 +1,20 @@
 #!/usr/bin/env bash
-# 构建两个测试工具。端口由回环服务动态分配，测试工具不会连接线上 GHCR。
+# 使用同一测试工具和本地 Rust Worker。Vite 在同一工作树中只能串行启动。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo build --locked -p nixcache --features test-ghcr
-cargo build --locked -p nixcache-ghcr --example ledger-fixture
-target=$(cargo metadata --no-deps --format-version=1 | python3 -c 'import sys,json;print(json.load(sys.stdin)["target_directory"])')
-bash test/test-ghcr-config.sh "$target/debug/nixcache"
-python3 test/cache-e2e.py "$target/debug/nixcache" "$target/debug/examples/ledger-fixture"
+if [[ -z ${NIXCACHE_BIN:-} ]]; then
+  cargo build --locked -p nixcache --features test-ghcr
+  target=$(cargo metadata --locked --no-deps --format-version=1 | jq -r .target_directory)
+  export NIXCACHE_BIN="$target/debug/nixcache"
+fi
+[[ $("$NIXCACHE_BIN" --version) == *test-ghcr* ]]
+bash test/test-ghcr-config.sh "$NIXCACHE_BIN"
+python3 test/cache-e2e.py "$NIXCACHE_BIN" --package-only
+node test/metadata.mjs
+node test/device.mjs
+node test/publish-one.mjs
+node test/publish-closure.mjs
+node test/streaming.mjs
+node test/test-retention.mjs
+node test/recovery.mjs
+node test/usage.mjs
