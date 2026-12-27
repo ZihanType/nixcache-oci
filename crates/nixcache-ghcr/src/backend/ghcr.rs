@@ -12,6 +12,13 @@ const MAX_GITHUB_API_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 pub const GHCR_HOST: &str = "ghcr.io";
 pub(crate) const PACKAGE_SUFFIX: &str = "nix-cache";
 
+enum Operation {
+    Read,
+    List,
+    DeleteVersion,
+    DeletePackage,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Visibility {
@@ -154,7 +161,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
                 continue;
             }
             if !status.is_success() {
-                return Err(self.handle_status_error("read package", status));
+                return Err(self.handle_status_error(Operation::Read, status));
             }
             let package: Package = from_slice(&body).map_err(|_| OciError::PackageUnverified)?;
             if package.name != self.package_name.replace("%2F", "/")
@@ -219,9 +226,14 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
     }
 
     // 远端响应正文可能含令牌、访问路径等私有信息。只保留本地操作名和 HTTP 状态。
-    fn handle_status_error(&self, action: &str, status: StatusCode) -> OciError {
+    fn handle_status_error(&self, op: Operation, status: StatusCode) -> OciError {
         let target = format!("{}/{}", self.owner, self.package_name);
-        let write = action.starts_with("delete");
+        let (action, write) = match op {
+            Operation::Read => ("read package", false),
+            Operation::List => ("list package versions", false),
+            Operation::DeleteVersion => ("delete package version", true),
+            Operation::DeletePackage => ("delete package", true),
+        };
         if status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED {
             let (required_scope, permission) = if write {
                 ("delete:packages", "packages: write")
@@ -263,7 +275,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
                 return Ok(Some(from_slice(&body)?));
             }
             if status != StatusCode::NOT_FOUND {
-                return Err(self.handle_status_error("list package versions", status));
+                return Err(self.handle_status_error(Operation::List, status));
             }
             if !org || kind != 0 {
                 return Ok(None);
@@ -356,13 +368,13 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
                 self.owner_type.store(2, Ordering::Relaxed);
                 Ok(user_status)
             } else {
-                Err(self.handle_status_error("delete package version", user_status))
+                Err(self.handle_status_error(Operation::DeleteVersion, user_status))
             }
         } else if status == StatusCode::NOT_FOUND {
             // 404 仍为幂等成功，但不能把它计为本次实际删除。
             Ok(status)
         } else {
-            Err(self.handle_status_error("delete package version", status))
+            Err(self.handle_status_error(Operation::DeleteVersion, status))
         }
     }
 
@@ -397,7 +409,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
         ) {
             Ok(())
         } else {
-            Err(self.handle_status_error("delete package", status))
+            Err(self.handle_status_error(Operation::DeletePackage, status))
         }
     }
 }

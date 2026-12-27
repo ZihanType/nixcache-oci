@@ -35,6 +35,7 @@ impl Default for OciReadLimits {
             max_image_index_descriptors: 1024,
             // 受控清单只描述一份 NAR 或空标记。
             max_manifest_layers: 1,
+            // 默认同时缓冲的 Blob 正文最多 16 × 64 MiB = 1 GiB，清单最多 16 × 4 MiB = 64 MiB。
             max_parallel_reads: 16,
         }
     }
