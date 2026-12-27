@@ -1,0 +1,98 @@
+//! 仅独立受信作业能提交重新核实的缺失。Worker 不持有 GHCR 凭据或归档正文。
+use nixcache_core::{
+    IndexEntry,
+    metadata::{RepairOperation::Isolate, RepairRequest, verified_content},
+};
+use serde_json::{from_slice, from_str};
+use worker::{Request, Response};
+
+use super::{
+    Failure::{self, Conflict, Denied, Service},
+    meter::RequestEnv as Env,
+    oidc, verification,
+};
+
+pub(super) async fn handle(req: &Request, env: &Env, bytes: &[u8]) -> Result<Response, Failure> {
+    let body: RepairRequest = from_slice(bytes).map_err(|_| Denied)?;
+    oidc::authorize_repair(req, env, &body.identity, bytes).await?;
+    let report = body.report;
+    let source = &report.source;
+    let id = &source.identity;
+    if id.repo != body.identity.repo || id.run_id == body.identity.run_id {
+        return Err(Denied);
+    }
+    oidc::check_source(env, id)?;
+    if verification::check(env, source, false).await? != report.frozen_at {
+        return Err(Conflict);
+    }
+    let entry = report.archive.entry;
+    let key = env.var("NIXCACHE_PUBLIC_KEY")?.to_string();
+    let (hash, _) = verified_content(&entry, &key).ok_or(Denied)?;
+    let db = env.d1("DB")?;
+    let size = entry.narinfo_meta.file_size.ok_or(Denied)?.to_string();
+    let current = db
+        .prepare(
+            "SELECT p.entry FROM visible_index p JOIN upload_ledger l USING(store_hash)
+         JOIN archives a ON a.digest = l.digest
+         WHERE p.store_hash = ?1 AND a.digest = ?2 AND a.compressed_size = ?3
+           AND p.manifest_digest = ?4 AND a.manifest_digest = ?4",
+        )
+        .bind(&[
+            hash.as_str().into(),
+            entry.nar_digest.as_str().into(),
+            size.as_str().into(),
+            report.archive.manifest_digest.as_str().into(),
+        ])?
+        .first::<String>(Some("entry"))
+        .await?;
+    let Some(raw) = current else {
+        return Ok(Response::from_json(&false)?);
+    };
+    if from_str::<IndexEntry>(&raw).map_err(|_| Service)? != *entry {
+        return Ok(Response::from_json(&false)?);
+    }
+
+    let Isolate {
+        blob_missing,
+        manifest_missing,
+    } = report.operation
+    else {
+        return Ok(Response::from_json(&true)?);
+    };
+    if !blob_missing && !manifest_missing {
+        return Err(Denied);
+    }
+    // 在同一条语句重查原行、归档、清单和冻结记录。并发重交只允许首个确认触发索引变更。
+    let inserted = db
+        .prepare(
+            "INSERT INTO archive_faults
+         (digest, manifest_digest, compressed_size, blob_missing, manifest_missing,
+          source_run, source_attempt, snapshot_round, snapshot_digest, frozen_at)
+         SELECT a.digest, a.manifest_digest, a.compressed_size, ?1, ?2,
+                s.run_id, ?3, s.run_attempt, s.digest, s.frozen_at
+         FROM production_index p JOIN upload_ledger l USING(store_hash)
+         JOIN archives a ON a.digest = l.digest
+         JOIN verification_snapshots s ON s.run_id = ?4 AND s.run_attempt = ?5
+         WHERE p.store_hash = ?6 AND p.entry = ?7 AND a.digest = ?8
+           AND a.manifest_digest = ?9 AND p.manifest_digest = ?9 AND a.compressed_size = ?10
+           AND s.digest = ?11 AND s.frozen_at = ?12 AND s.status = 'frozen'
+         ON CONFLICT(digest) DO NOTHING RETURNING digest",
+        )
+        .bind(&[
+            i32::from(blob_missing).into(),
+            i32::from(manifest_missing).into(),
+            id.run_attempt.as_str().into(),
+            id.run_id.as_str().into(),
+            source.round.to_string().into(),
+            hash.as_str().into(),
+            raw.into(),
+            entry.nar_digest.as_str().into(),
+            report.archive.manifest_digest.as_str().into(),
+            size.as_str().into(),
+            source.digest.as_str().into(),
+            report.frozen_at.to_string().into(),
+        ])?
+        .first::<String>(Some("digest"))
+        .await?;
+    Ok(Response::from_json(&inserted.is_some())?)
+}

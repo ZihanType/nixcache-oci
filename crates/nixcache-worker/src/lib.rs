@@ -5,6 +5,7 @@ mod meter;
 mod oidc;
 mod publication;
 mod recovery;
+mod repair;
 mod reuse;
 mod verification;
 
@@ -63,9 +64,7 @@ async fn index(env: &RequestEnv, query: IndexRequest) -> Result<Response> {
     let after = query.after.as_deref().unwrap_or_default();
     let result = env
         .d1("DB")?
-        .prepare(
-            "SELECT entry FROM production_index WHERE store_hash > ? ORDER BY store_hash LIMIT ?",
-        )
+        .prepare("SELECT entry FROM visible_index WHERE store_hash > ? ORDER BY store_hash LIMIT ?")
         .bind(&[after.into(), u32::from(limit).into()])?
         .all()
         .await?;
@@ -95,7 +94,7 @@ async fn changes(env: &RequestEnv, query: ChangesRequest) -> Result<Response, Fa
         entry: Option<String>,
     }
     let result = env.d1("DB")?
-        .prepare("SELECT version, store_hash, entry FROM index_changes LEFT JOIN production_index USING(store_hash) WHERE version > ? ORDER BY version LIMIT ?")
+        .prepare("SELECT version, store_hash, entry FROM index_changes LEFT JOIN visible_index USING(store_hash) WHERE version > ? ORDER BY version LIMIT ?")
         .bind(&[query.after.to_string().into(), u32::from(MAX_ENTRIES).into()])?
         .all().await?;
     if !result.success() {
@@ -168,6 +167,7 @@ async fn dispatch(mut req: Request, env: RequestEnv) -> Result<Response, Failure
         return Err(Denied);
     }
     match route {
+        Route::Repair => repair::handle(&req, &env, &bytes).await,
         Route::Recover => recovery::handle(&req, &env, &bytes).await,
         Route::Freeze | Route::Verify => {
             verification::handle(&req, &env, &bytes, route == Route::Freeze).await

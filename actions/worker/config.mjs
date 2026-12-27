@@ -11,18 +11,19 @@ export function bindings(env) {
   assert.match(env.NIXCACHE_PUBLIC_KEY, /^[\w.-]+:[A-Za-z0-9+/]{43}=$/);
   assert.match(env.NIXCACHE_METADATA_URL, /^https:\/\/nixcache-metadata\.[a-z0-9-]+\.workers\.dev$/);
   const { NIXCACHE_WORKFLOW_REF: build, NIXCACHE_GC_WORKFLOW_REF: gc,
-    NIXCACHE_REPORT_WORKFLOW_REF: report } = env;
+    NIXCACHE_REPORT_WORKFLOW_REF: report, NIXCACHE_REPAIR_WORKFLOW_REF: repair } = env;
   const backups = JSON.parse(env.NIXCACHE_BACKUP_WORKFLOW_REFS);
   const sources = JSON.parse(env.NIXCACHE_SOURCE_REFS);
   assert.ok(Array.isArray(sources) && sources.every(ref => /^refs\/heads\/[^\s]+$/.test(ref)));
   assert.ok(Array.isArray(backups) && backups.length && !backups.includes(build) && !backups.includes(report));
-  assert.equal(new Set([build, gc, report]).size, 3);
-  for (const ref of [build, gc, report, ...backups]) {
+  assert.ok(!backups.includes(repair));
+  assert.equal(new Set([build, gc, report, repair]).size, 4);
+  for (const ref of [build, gc, report, repair, ...backups]) {
     assert.match(ref, /^[\w.-]+\/[\w.-]+\/\.github\/workflows\/[\w.-]+\.ya?ml@refs\/heads\/[^\s]+$/);
   }
   return Object.fromEntries(['NIXCACHE_PUBLIC_KEY', 'NIXCACHE_REPO', 'NIXCACHE_WORKFLOW_REF',
     'NIXCACHE_GC_WORKFLOW_REF', 'NIXCACHE_BACKUP_WORKFLOW_REFS', 'NIXCACHE_REPORT_WORKFLOW_REF',
-    'NIXCACHE_SOURCE_REFS'].map(key => [key, env[key]]));
+    'NIXCACHE_SOURCE_REFS', 'NIXCACHE_REPAIR_WORKFLOW_REF'].map(key => [key, env[key]]));
 }
 
 // 不把工作流凭据、测试 JWKS、用户的开发设置或 cf 日志传给其他步骤。

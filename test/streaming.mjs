@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { endpoint, localMetadata } from './metadata-fixture.mjs';
-import { checkRegistration, emptyCost, measure } from './reuse-checks.mjs';
+import { checkIsolated, checkRegistration, emptyCost, measure } from './reuse-checks.mjs';
 
 const execute = promisify(execFile);
 
@@ -199,6 +199,7 @@ test('构建会话只签名已核准的选定输出，Action 交付钩子并在�
 test('平台收尾签发加密回执，整轮统一续期，失败重跑只沿用原输入及来源尝试的有效回执', async t => {
   const { secret, trustedKey, issuer, url, requestToken, claims } = await fixture(t);
   const reads = [];
+  let isolated;
   let confirmed = [];
   const repeated = new Set();
   let time, lost = false, dropped, recovered = false;
@@ -216,6 +217,11 @@ test('平台收尾签发加密回执，整轮统一续期，失败重跑只沿�
     }
     const headers = {...req.headers};
     if (time) headers['x-test-time'] = time;
+    if (req.url === '/v1/repair') {
+      const {report} = JSON.parse(body);
+      if (report.operation.isolate) isolated = report;
+    }
+    if (claims.device && req.url === '/v1/repair') headers.authorization = 'Bearer nco1_' + 'a'.repeat(43);
     const forward = request(url + req.url, {method:req.method,headers}, async response => {
       // 先收到真实 D1 提交结果再中断。客户端必须使用原批次重试，且重试不能产生新写入。
       if (req.url === '/v1/reuse' && claims.run_attempt === '2' && response.statusCode === 200) {
@@ -243,7 +249,16 @@ test('平台收尾签发加密回执，整轮统一续期，失败重跑只沿�
     forward.end(body);
   });
   const rounds = await endpoint(t, (req,res) => {
-    [, claims.run_attempt, time] = req.url.split('/');
+    const [, attempt, clock, , role] = req.url.split('/');
+    time = clock;
+    claims.run_attempt = attempt;
+    claims.run_id = role ? '456' : '123';
+    const name = ['wrong-purpose','device'].includes(role) ? 'repair' : (role || 'build');
+    claims.workflow_ref = 'example/ci/.github/workflows/' + name + '.yml@refs/heads/main';
+    claims.event_name = name === 'build' ? 'repository_dispatch' : name === 'backup' ? 'workflow_dispatch' : 'workflow_run';
+    claims.device = role === 'device';
+    delete claims.aud;
+    if (role === 'wrong-purpose') claims.aud = 'nixcache:verify:invalid';
     confirmed = req.url.split('/')[3]?.split(',') ?? [];
     delete claims.iat;
     delete claims.nbf;
@@ -259,6 +274,12 @@ test('平台收尾签发加密回执，整轮统一续期，失败重跑只沿�
     },
   });
   assert.ok(lost, '回环网关应丢弃首次冻结的成功响应');
+  assert.ok(isolated, '未收到已确认缺失的归档');
+  const {entry} = isolated.archive;
+  const {stdout} = await execute('nix', [
+    '--extra-experimental-features', 'nix-command', 'hash', 'convert', '--to', 'nix32', entry.narinfo_meta.nar_hash,
+  ]);
+  await checkIsolated({issuer, requestToken, url, claims}, isolated, trustedKey, stdout.trim());
   assert.ok(recovered, '复用登记响应丢失时必须原样重放');
   assert.equal(repeated.size, 0, '收尾重复登记了已取得有效裁定的路径');
   assert.deepEqual([...new Set(reads)], ['/v1/verify'], '验收重试只能查询首次冻结记录');

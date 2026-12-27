@@ -225,6 +225,33 @@ pub(crate) fn seal_diagnostic(path: &Path, body: &[u8]) -> Result<()> {
     )
 }
 
+/// 修复作业与构建分属不同运行。只接收同仓、同目标、指定构建尝试的验收材料。
+pub(crate) fn open_repair(
+    path: &Path,
+    purpose: Purpose,
+    run: u64,
+    attempt: u64,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let mut expected = snapshot_context()?;
+    if run == 0
+        || attempt == 0
+        || run == expected.run
+        || expected.target.is_none()
+        || !matches!(purpose, Purpose::Diagnostic | Purpose::Snapshot)
+    {
+        return Err("修复来源无效".into());
+    }
+    expected.run = run;
+    expected.attempt = attempt;
+    expected.purpose = purpose;
+    let mut bytes = Zeroizing::new(fs::read(path)?);
+    let (context, body) = open_context(&keys::ci()?, &mut bytes)?;
+    if context != expected {
+        return Err("修复附件来源或用途不匹配".into());
+    }
+    Ok(Zeroizing::new(body.to_vec()))
+}
+
 pub(crate) fn seal_backup(path: &Path, body: &[u8]) -> Result<()> {
     let context = Context::current(Purpose::Backup)?;
     let key = keys::ci()?;

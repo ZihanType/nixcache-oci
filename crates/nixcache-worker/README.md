@@ -29,6 +29,7 @@ env NIXCACHE_BIN="$target/debug/nixcache" npm test
 | --- | --- | --- |
 | `NIXCACHE_D1_ID` | Worker | 已单独创建的数据库 UUID，绑定名为 `DB` |
 | `NIXCACHE_WORKFLOW_REF` | Worker | 受信工作流的完整引用，如 `owner/ci/.github/workflows/build.yml@refs/heads/main` |
+| `NIXCACHE_REPAIR_WORKFLOW_REF` | Worker | 单独复核缺失的工作流完整引用，如 `owner/ci/.github/workflows/repair.yml@refs/heads/main`，只允许受信的 `workflow_run` 事件 |
 | `NIXCACHE_GC_WORKFLOW_REF` | Worker | 回收专用工作流的完整引用，如 `owner/ci/.github/workflows/gc.yml@refs/heads/main`。未配置时拒绝回收 |
 | `NIXCACHE_BACKUP_WORKFLOW_REFS` | Worker | 允许在 GC 后、手动或迁移前备份的工作流完整引用 JSON 数组 |
 | `NIXCACHE_REPORT_WORKFLOW_REF` | Worker | 只读盘点工作流的完整引用，如 `owner/ci/.github/workflows/report.yml@refs/heads/main`。与构建及回收工作流分开 |

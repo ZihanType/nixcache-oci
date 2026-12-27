@@ -11,6 +11,7 @@ use std::{
 pub(crate) mod archives;
 pub(crate) mod cache;
 mod checks;
+mod repair;
 
 use clap::{Subcommand, ValueEnum};
 use nixcache_core::{
@@ -60,6 +61,19 @@ pub enum Operation {
         /// 私有错误详情只可进入新建的加密诊断附件
         #[arg(long)]
         diagnostics: Option<PathBuf>,
+        #[command(flatten)]
+        auth: AuthTokenArgs,
+    },
+    /// 仅独立修复工作流可复核验收缺失，按归档隔离仍失效的路径
+    Repair {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        diagnostics: PathBuf,
+        #[arg(long)]
+        source_run: u64,
+        #[arg(long)]
+        source_attempt: u64,
         #[command(flatten)]
         auth: AuthTokenArgs,
     },
@@ -114,16 +128,16 @@ struct Snapshot {
 }
 
 impl Materials {
-    async fn check(mut self, output: Option<&Path>) -> Result<Snapshot> {
+    async fn check(mut self, output: Option<&Path>, repair: Option<&Evidence>) -> Result<Snapshot> {
         let freeze = output.is_some();
         let round = &self.round;
         let metadata = MetadataClient::from_input(round.input.as_bytes(), self.source_ref.clone())?;
         let id = metadata.identity();
         if id.repo != round.repo
             || round.run == 0
-            || round.run.to_string() != id.run_id
+            || round.run != repair.map_or(id.run_id.parse()?, |e| e.run)
             || round.attempt == 0
-            || round.attempt > id.run_attempt.parse()?
+            || round.attempt > repair.map_or(id.run_attempt.parse()?, |e| e.round)
             || (freeze && round.attempt.to_string() != id.run_attempt)
             || round.renewed_at <= 0
             || round.receipts.is_empty()
@@ -243,14 +257,22 @@ impl Materials {
             seal_snapshot(output, &raw)?;
         }
         let snapshot_digest = BuildIdentity::input_hash(&raw);
-        let frozen_at = metadata
-            .snapshot(
-                round.attempt,
-                round.renewed_at,
-                snapshot_digest.clone(),
-                freeze,
-            )
-            .await?;
+        // 修复身份不申请构建令牌。Worker 在处理修复请求时独立核实原轮次、摘要和窗口。
+        let frozen_at = if let Some(evidence) = repair {
+            if evidence.snapshot_digest != snapshot_digest || evidence.round != round.attempt {
+                return Err("诊断与快照不符".into());
+            }
+            evidence.frozen_at
+        } else {
+            metadata
+                .snapshot(
+                    round.attempt,
+                    round.renewed_at,
+                    snapshot_digest.clone(),
+                    freeze,
+                )
+                .await?
+        };
         let partial = submissions
             .iter()
             .filter(|s| s.capture.partial.is_some())
@@ -355,7 +377,7 @@ async fn restore(input: &Path, round: u64) -> Result<Snapshot> {
     if materials.round.attempt != round {
         return Err("快照轮次不符".into());
     }
-    materials.check(None).await
+    materials.check(None, None).await
 }
 
 async fn execute(operation: Operation) -> Result<()> {
@@ -377,7 +399,7 @@ async fn execute(operation: Operation) -> Result<()> {
                 reason,
                 official: BTreeMap::new(),
             };
-            materials.check(Some(&output)).await?;
+            materials.check(Some(&output), None).await?;
         }
         Operation::Verify {
             input, round, auth, ..
@@ -386,6 +408,15 @@ async fn execute(operation: Operation) -> Result<()> {
             let snapshot = restore(&input, round).await?;
             let stats = snapshot.verify(auth, start).await?;
             println!("{stats}");
+        }
+        Operation::Repair {
+            input,
+            diagnostics,
+            source_run,
+            source_attempt,
+            auth,
+        } => {
+            repair::confirm(&input, &diagnostics, source_run, source_attempt, auth).await?;
         }
         Operation::Restore { input, round } => {
             let snapshot = restore(&input, round).await?;

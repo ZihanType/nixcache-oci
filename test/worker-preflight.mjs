@@ -19,6 +19,7 @@ test('cf 实际构建只绑定独立 D1 和公开配置，能离线预检和重�
     NIXCACHE_METADATA_URL: 'https://nixcache-metadata.example.workers.dev',
     NIXCACHE_PUBLIC_KEY: 'test-1:' + Buffer.alloc(32).toString('base64'),
     NIXCACHE_WORKFLOW_REF: ref('build'), NIXCACHE_GC_WORKFLOW_REF: ref('gc'),
+    NIXCACHE_REPAIR_WORKFLOW_REF: ref('repair'),
     NIXCACHE_REPORT_WORKFLOW_REF: ref('report'), NIXCACHE_SOURCE_REFS: '[]',
     NIXCACHE_BACKUP_WORKFLOW_REFS: JSON.stringify([ref('gc'), ref('backup'), ref('deploy')]),
   };

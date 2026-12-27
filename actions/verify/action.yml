@@ -57,3 +57,13 @@ runs:
         path: ${{ runner.temp }}/verify-diagnostic.enc
         retention-days: 7
         if-no-files-found: ignore
+    - name: 向独立修复工作流交付原始加密快照和缺失依据
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-repair-attempt-${{ github.run_attempt }}
+        path: |
+          ${{ runner.temp }}/repair/snapshot.enc
+          ${{ runner.temp }}/repair/verify-diagnostic.enc
+        retention-days: 2
+        if-no-files-found: ignore

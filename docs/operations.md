@@ -145,6 +145,20 @@ and nixcache snapshot verify --input snapshot.enc --round "$actual" --diagnostic
 
 重试仅从原附件和 D1 首次冻结记录恢复。生产索引变化不影响本次验收。首次冻结后满 24 小时、附件不可恢复或原归档丢失时重新构建。重跑构建会按新轮次冻结有效回执，可沿用输入相同且仍有效的未重跑平台回执。
 
+### 独立复核缺失归档
+
+`actions/verify` 验收失败时保留原诊断。若发现归档缺失，另将原始密文 `snapshot.enc` 与 `verify-diagnostic.enc` 作为 `nixcache-repair-attempt-<验收尝试>` 保留两天。原工作流直接结束，保留失败、发布和续期结果。
+
+修复工作流监听受信构建的 `workflow_run.completed`，与构建、部署和 GC 共用工作流级互斥组。校验仓库、工作流文件、分支、原运行、尝试和附件归属后，使用固定发行版执行以下命令。作业需要 `actions: read`、`packages: read`、`id-token: write` 以及与验收相同的目标、元数据地址、签名公钥和附件密钥。不检出来源代码，不加载签名私钥。原运行及尝试从受信事件取得，不改写修复作业自身的运行标识。
+
+```fish
+nixcache snapshot repair --input snapshot.enc --diagnostics verify-diagnostic.enc --source-run "$SOURCE_RUN" --source-attempt "$SOURCE_ATTEMPT"
+```
+
+修复作业按原始材料逐项验签，核对当前 D1 条目并复查 GHCR 清单与正文。已恢复或内容身份已变的项跳过。鉴权、超时、服务异常和内容冲突分别报告，均不可作为隔离依据。首次冻结满 24 小时后拒绝写入。确认缺失时，Worker 保留故障依据，暂停提供共用该归档的路径，原账本和保留期限不变。重复提交不刷新故障或续期。
+
+部署绑定 `NIXCACHE_REPAIR_WORKFLOW_REF` 必须独立于构建、备份、回收和统计工作流。升级预检仅允许旧 Worker 缺少这一项，其他绑定必须完全一致。取得同轮独立备份后应用迁移并部署，最后逐项回读全部绑定。
+
 ### 生产索引读取
 
 代理启动时从 Worker 分页读取完整的 D1 生产索引，追赶读取期间的变更，再保存独立的构建前覆盖率基线。后续未命中、命中过期（默认 300 秒）或显式刷新会同步新增、修改和删除。重叠的未命中共享一次同步，新的查询仍可立即看到新发布的路径。所有变更验签完成后才切换内存索引。服务故障或验签失败都会阻止回源。

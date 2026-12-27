@@ -21,6 +21,7 @@ function fixture(t) {
     NIXCACHE_METADATA_URL: 'https://nixcache-metadata.example.workers.dev',
     NIXCACHE_PUBLIC_KEY: 'test-1:' + Buffer.alloc(32).toString('base64'),
     NIXCACHE_WORKFLOW_REF: ref('build'), NIXCACHE_GC_WORKFLOW_REF: ref('gc'),
+    NIXCACHE_REPAIR_WORKFLOW_REF: ref('repair'),
     NIXCACHE_REPORT_WORKFLOW_REF: ref('report'), NIXCACHE_SOURCE_REFS: '[]',
     NIXCACHE_BACKUP_WORKFLOW_REFS: JSON.stringify([ref('gc'), ref('backup'), ref('deploy')]),
     CLOUDFLARE_ACCOUNT_ID: 'a'.repeat(32), CLOUDFLARE_API_TOKEN: 'private-test-token' };
@@ -60,6 +61,9 @@ if (task === 'workers secrets list') {
       const name = 'nixcache-metadata';
       const changes = env.RUNNER_TEMP + '/changes';
       const first = ['fresh','dirty'].includes(mode) && (!existsSync(changes) || !readFileSync(changes,'utf8').includes('deployed'));
+      const deployed = existsSync(changes) && readFileSync(changes,'utf8').includes('deployed');
+      const missing = (mode === 'legacy' && !deployed) || mode === 'unchanged' ? 'NIXCACHE_REPAIR_WORKFLOW_REF'
+        : mode === 'missing' ? 'NIXCACHE_REPORT_WORKFLOW_REF' : '';
       const result = {
         '/workers/subdomain': { subdomain: 'example' },
         ['/d1/database/' + env.NIXCACHE_D1_ID]: { name, uuid: env.NIXCACHE_D1_ID },
@@ -67,8 +71,8 @@ if (task === 'workers secrets list') {
         ['/workers/scripts/' + name + '/subdomain']: { enabled:true, previews_enabled:false },
         ['/workers/scripts/' + name + '/bindings']: [
           {type:'d1',name:'DB',id: mode === 'wrong' ? 'another' : env.NIXCACHE_D1_ID},
-          ...Object.entries(env).filter(([key]) => key.startsWith('NIXCACHE_') &&
-             !['NIXCACHE_D1_ID','NIXCACHE_METADATA_URL'].includes(key)).map(([name,text]) => ({type:'plain_text',name,text})),
+          ...Object.entries(env).filter(([key]) => key.startsWith('NIXCACHE_') && key !== missing &&
+             !['NIXCACHE_D1_ID','NIXCACHE_METADATA_URL'].includes(key)).map(([name,text]) => ({type:'plain_text',name,text: mode === 'different' && name === 'NIXCACHE_REPAIR_WORKFLOW_REF' ? 'wrong' : text})),
         ],
       }[String(url).split(env.CLOUDFLARE_ACCOUNT_ID)[1]];
       if (!result || options.headers.Authorization !== 'Bearer private-test-token') throw Error('private-test-token');
@@ -157,4 +161,20 @@ test('本机管理员入口也要核对发行包并执行真实的本地预检',
   assert.match(local, /GITHUB_ACTIONS/);
   assert.match(local, /install\.mjs[\s\S]+npm ci[\s\S]+preflight\.mjs[\s\S]+remote\.mjs/);
   assert.doesNotMatch(local, /d1 create|auth token|NIXCACHE_MAINTENANCE/);
+});
+
+test('只有旧服务缺少修复绑定可经同轮备份升级，部署后必须完整回读', t => {
+  const f = fixture(t);
+  const saved = { EXPECTED_FRESH: 'false', BACKUP_ID: '13', GITHUB_TOKEN: 'private-test-token' };
+  for (const mode of ['different', 'missing']) assert.notEqual(f.run('inspect', mode).status, 0);
+  for (const role of ['build', 'gc', 'report', 'deploy', 'backup']) {
+    const ref = 'example/ci/.github/workflows/' + role + '.yml@refs/heads/main';
+    assert.notEqual(f.run('inspect','fresh',{ NIXCACHE_REPAIR_WORKFLOW_REF: ref }).status, 0);
+  }
+  assert.equal(f.run('inspect','legacy').status, 0);
+  assert.notEqual(f.run('deploy','legacy',{ ...saved, BACKUP_ID:'' }).status, 0);
+  assert.equal(f.changes(), '');
+  assert.equal(f.run('deploy','legacy',saved).status, 0);
+  assert.equal(f.changes(), 'migrated\ndeployed\n');
+  assert.notEqual(f.run('deploy','unchanged',saved).status, 0);
 });

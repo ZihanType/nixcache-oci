@@ -121,3 +121,26 @@ async function checkMixed(service, identity, items) {
     assert.equal(read.value.retained_at,item === good ? renewal.value : before.value.retained_at);
   }
 }
+
+// 以另一轮的有效构建凭据重查刚隔离的签名路径，单项与批量预检均不能登记命中。
+export async function checkIsolated(service, report, public_key, hash) {
+  const identity = {...report.source.identity, run_id:'789', run_attempt:'1'};
+  const call = access(service, identity);
+  const {entry} = report.archive;
+  const {store_path, references} = entry.narinfo_meta;
+  const store_hash = store_path.split('/').at(-1).slice(0,32);
+  const refs = references.map(name => '/nix/store/' + name).sort().join(',');
+  const item = {store_hash, fingerprint:`1;${store_path};sha256:${hash};${entry.nar_size};${refs}`, public_key};
+  const lookup = await call('lookup','read',{identity,store_hash});
+  assert.equal(lookup.status,200);
+  assert.ok(lookup.value === null);
+  const items = [item];
+  const batch_id = createHash('sha256').update(JSON.stringify(items)).digest('hex');
+  const batch = await call('reuse','publish',{identity,batch_id,items});
+  const one = await call('prepare','publish',{identity,...item});
+  assert.equal(batch.status,200);
+  assert.equal(one.status,200);
+  assert.ok(batch.value[0].Ok?.published === null,'批量预检错误复用被隔离路径');
+  assert.ok(one.value.published === null,'逐项预检错误复用被隔离路径');
+  assert.equal(batch.cost.written + one.cost.written,0,'失效路径不应登记为本轮复用');
+}

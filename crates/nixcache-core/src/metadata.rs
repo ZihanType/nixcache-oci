@@ -43,6 +43,8 @@ pub enum Route {
     Prepare,
     #[strum(serialize = "/v1/official")]
     Official,
+    #[strum(serialize = "/v1/repair")]
+    Repair,
     #[strum(serialize = "/v1/recover")]
     Recover,
     #[strum(serialize = "/v1/batch")]
@@ -67,7 +69,7 @@ impl Route {
             | Self::Lookup
             | Self::Status
             | Self::Close => 4096,
-            Self::Gc | Self::Publish | Self::Prepare | Self::Official => ENTRY,
+            Self::Repair | Self::Gc | Self::Publish | Self::Prepare | Self::Official => ENTRY,
             Self::Batch | Self::Recover => BATCH_LIMIT * ENTRY,
             Self::Reuse => REUSE_LIMIT * ENTRY,
             // D1 绑定单个值最大 2 MiB。只传上轮复用路径的去重哈希。
@@ -91,6 +93,7 @@ impl Route {
             Self::Inventory => "inventory",
             Self::Gc => "gc",
             Self::Backup => "backup",
+            Self::Repair => "repair",
             Self::Recover => return None,
         })
     }
@@ -118,6 +121,40 @@ pub struct SnapshotRequest {
     pub round: u64,
     pub digest: String,
     pub renewed_at: i64,
+}
+
+/// 修复作业单独认证。原验收身份与快照只用于复核，不能用于申请写入凭据。
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepairRequest {
+    pub identity: MaintenanceIdentity,
+    pub report: RepairReport,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepairReport {
+    pub source: SnapshotRequest,
+    pub frozen_at: i64,
+    pub archive: Private,
+    pub operation: RepairOperation,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum RepairOperation {
+    Check,
+    Isolate {
+        blob_missing: bool,
+        manifest_missing: bool,
+    },
+}
+
+impl RepairRequest {
+    /// 同时绑定当前运行和整个请求，检查令牌不能重用于隔离或改换归档。
+    pub fn audience(origin: &str, request: &[u8]) -> String {
+        audience("repair", &[origin, &BuildIdentity::input_hash(request)])
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {

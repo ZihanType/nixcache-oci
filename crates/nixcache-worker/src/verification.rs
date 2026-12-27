@@ -19,6 +19,12 @@ pub(super) async fn handle(
     let id = &body.identity;
     let purpose = if freeze { "freeze" } else { "verify" };
     oidc::authenticate(req, env, id, purpose).await?;
+    let frozen_at = check(env, &body, freeze).await?;
+    Ok(Response::from_json(&frozen_at)?)
+}
+
+pub(super) async fn check(env: &Env, body: &SnapshotRequest, freeze: bool) -> Result<i64, Failure> {
+    let id = &body.identity;
     let attempt = id.run_attempt.parse::<u64>().map_err(|_| Denied)?;
     if body.round == 0
         || body.round > attempt
@@ -61,5 +67,5 @@ pub(super) async fn handle(
     if now < frozen_at || now - frozen_at >= 86_400 {
         return Err(Conflict);
     }
-    Ok(Response::from_json(&frozen_at)?)
+    Ok(frozen_at)
 }

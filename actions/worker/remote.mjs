@@ -46,7 +46,7 @@ function query(sql) {
   return rows[0].results;
 }
 
-async function inspect(text, initialized = false) {
+async function inspect(text, initialized = false, deployed = false) {
   step = '核对账号、域名与独立数据库';
   const database = await read('/d1/database/' + id);
   assert.equal(database.name, name);
@@ -84,8 +84,13 @@ async function inspect(text, initialized = false) {
   };
   assert.equal(binding('DB').type, 'd1');
   assert.equal(binding('DB').id, id);
-  assert.equal(actual.length, Object.keys(text).length + 1);
-  for (const [key, value] of Object.entries(text)) {
+  // 旧版本只能缺少新增的修复绑定。已存在的值、类型和其余绑定不得变化，部署后逐项回读。
+  const expected = { ...text };
+  if (!deployed && !actual.some(item => item.name === 'NIXCACHE_REPAIR_WORKFLOW_REF')) {
+    delete expected.NIXCACHE_REPAIR_WORKFLOW_REF;
+  }
+  assert.equal(actual.length, Object.keys(expected).length + 1);
+  for (const [key, value] of Object.entries(expected)) {
     assert.equal(binding(key).type, 'plain_text');
     assert.equal(binding(key).text, value);
   }
@@ -145,7 +150,7 @@ async function deploy(text, fresh) {
   assert.equal(await inspect(text, fresh), fresh);
   step = '部署预构建产物';
   cf(['deploy', '--prebuilt', '--no-provision'], credentials);
-  assert.equal(await inspect(text), false);
+  assert.equal(await inspect(text, false, true), false);
   console.log('迁移完成，已复核线上 Worker 域名及全部绑定');
 }
 

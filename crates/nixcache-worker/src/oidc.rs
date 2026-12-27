@@ -2,7 +2,7 @@
 use std::cell::RefCell;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use nixcache_core::metadata::{BuildIdentity, MaintenanceIdentity};
+use nixcache_core::metadata::{BuildIdentity, MaintenanceIdentity, RepairRequest};
 use ring::signature::{RSA_PKCS1_2048_8192_SHA256 as RS256, RsaPublicKeyComponents as RsaKey};
 use serde::Deserialize;
 use serde_json::{from_slice, from_str};
@@ -143,6 +143,37 @@ async fn credentials(req: &Request, env: &Env) -> Result<Claims, Failure> {
     Ok(claims)
 }
 
+pub(super) async fn authorize_repair(
+    req: &Request,
+    env: &Env,
+    identity: &MaintenanceIdentity,
+    bytes: &[u8],
+) -> Result<(), Failure> {
+    let claims = credentials(req, env).await?;
+    let repair = env.var("NIXCACHE_REPAIR_WORKFLOW_REF")?.to_string();
+    let backups: Vec<String> =
+        from_str(&env.var("NIXCACHE_BACKUP_WORKFLOW_REFS")?.to_string()).map_err(|_| Service)?;
+    let origin = req.url()?.origin().ascii_serialization();
+    if claims.event_name != "workflow_run"
+        || claims.workflow_ref != repair
+        || !repair.starts_with(&format!("{}/.github/workflows/", claims.repository))
+        || repair == env.var("NIXCACHE_WORKFLOW_REF")?.to_string()
+        || repair == env.var("NIXCACHE_GC_WORKFLOW_REF")?.to_string()
+        || repair == env.var("NIXCACHE_REPORT_WORKFLOW_REF")?.to_string()
+        || backups.contains(&repair)
+        || !claims.matches_run(
+            &identity.run_id,
+            &identity.run_attempt,
+            &identity.repo,
+            &env.var("NIXCACHE_REPO")?.to_string(),
+            &RepairRequest::audience(&origin, bytes),
+        )
+    {
+        return Err(Denied);
+    }
+    Ok(())
+}
+
 pub(super) async fn authorize_maintenance(
     req: &Request,
     env: &Env,
@@ -223,6 +254,10 @@ pub(super) async fn authenticate(
     }
     // GitHub 的 ref 描述公共工作流。私有配置分支来自受信作业核实的输入，
     // 由同一个签名受众约束，不能用公共工作流的默认分支代替。
+    check_source(env, identity)
+}
+
+pub(super) fn check_source(env: &Env, identity: &BuildIdentity) -> Result<(), Failure> {
     let sources: Vec<String> =
         from_str(&env.var("NIXCACHE_SOURCE_REFS")?.to_string()).map_err(|_| Service)?;
     if !sources.is_empty()

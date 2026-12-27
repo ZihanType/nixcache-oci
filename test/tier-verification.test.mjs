@@ -68,6 +68,7 @@ case "$2" in
   restore) echo '{"round":2,"attempts":{"x86_64-linux":1},"level":"full","reason":"daily","peakBytes":1,"archives":1,"platforms":1,"partialPlatforms":1,"dependencyOnly":["x86_64-linux"]}';;
   verify)
     if [[ -n "\${FAULT:-}" ]]; then
+      echo encrypted > "$RUNNER_TEMP/verify-diagnostic.enc"
       echo '{"privateCount":2,"privatePaths":2,"blobChecks":2,"manifestChecks":2,"streamBytes":0,"proxyBytes":0,"headsMs":5,"snapshotMs":1,"faults":{"missing":1,"conflict":1,"authentication":0,"transient":0,"timeout":0,"private":"private-input"}}'
       exit 1
     fi
@@ -84,7 +85,10 @@ esac
   assert.throws(()=>run({FAULT:'1'}));
   assert.match(read('summary'),/验收失败.*缺失 1.*内容冲突 1/);
   assert.doesNotMatch(read('summary'),/private-input|ciphertext/);
+  assert.equal(read('repair/snapshot.enc').trim(), 'ciphertext');
+  assert.equal(read('repair/verify-diagnostic.enc').trim(), 'encrypted');
   const action = readFileSync('actions/verify/action.yml','utf8');
+  assert.match(action, /nixcache-repair-attempt-.*github.run_attempt/);
   assert.match(action, /NIXCACHE_RECEIPT_ATTEMPTS: .*inputs.receipt-attempts/);
   assert.doesNotMatch(action,/BASELINE_TAG|session\.sh|nixcache-inputs|publication inspect/);
 });

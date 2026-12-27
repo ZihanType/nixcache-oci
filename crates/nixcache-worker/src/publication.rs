@@ -39,7 +39,7 @@ fn lookup(db: &Database, hash: &StoreHash) -> Result<Statement, Failure> {
     Ok(db
         .prepare(
             "SELECT entry, manifest_digest, retained_at, retain_until
-         FROM production_index JOIN upload_ledger USING (store_hash)
+         FROM visible_index JOIN upload_ledger USING (store_hash)
          WHERE store_hash = ?",
         )
         .bind(&[hash.as_str().into()])?)
@@ -72,7 +72,7 @@ pub(super) fn operation(
              SELECT fingerprint FROM pending_publications
              WHERE run_id = ?1 AND run_attempt = ?2 AND store_hash = ?3
           ) WHERE (NOT ?6 OR fingerprint != ?5 OR EXISTS (
-             SELECT 1 FROM production_index WHERE store_hash = ?3
+             SELECT 1 FROM visible_index WHERE store_hash = ?3
          ))
             AND EXISTS (SELECT 1 FROM ci_rounds WHERE run_id = ?1 AND run_attempt = ?2 AND closed_at IS NULL)
          ON CONFLICT DO NOTHING",

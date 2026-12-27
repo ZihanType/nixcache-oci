@@ -22,7 +22,14 @@ summary() {
 summary space
 if ! nixcache snapshot verify --input snapshot.enc --round "$ROUND" --diagnostics verify-diagnostic.enc > verification/download.json; then
   # 归档故障仍有可公开的分类计量。材料无法还原时没有可信统计。
-  if [[ -s verification/download.json ]]; then summary report; fi
+  if [[ -s verification/download.json ]]; then
+    # 仅交付原始密文，原运行保持失败，不等待修复队列。
+    if [[ -s verify-diagnostic.enc ]] && jq -e '.faults.missing > 0' verification/download.json >/dev/null; then
+      mkdir repair
+      cp snapshot.enc verify-diagnostic.enc repair/
+    fi
+    summary report
+  fi
   exit 1
 fi
 summary report

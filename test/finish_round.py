@@ -1,5 +1,6 @@
 """用已认证的真实回执验证失败补漏、整轮续期和跨尝试选择。"""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import lzma
@@ -439,6 +440,86 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs, tags):
         assert corrupted["faults"][shared]["manifest"] == "present"
         assert failed["faults"]["conflict"] == 1 and failed["streamBytes"] > 0
         blobs[shared] = original_body
+
+        # 验收与修复属于不同运行。独立代理应只停止提供共用失效归档的三个路径。
+        del env["NIXCACHE_SYSTEM"], env["NIXCACHE_INPUT_ID"]
+        report_path = root / "missing.enc"
+        del blobs[shared]
+        check("snapshot", "verify", "--input", paired, "--round", "8",
+              "--diagnostics", report_path, success=False)
+
+        def job(role, now=""):
+            attempt = "1" if role else "8"
+            with urlopen(f"{env['TEST_ROUNDS']}/{attempt}/{now}//{role}", timeout=5) as response:
+                assert response.status == 200
+            env.update(GITHUB_RUN_ID="456" if role else "123", GITHUB_RUN_ATTEMPT=attempt)
+
+        def repair(ok=True, source=report_path, snapshot=paired, attempt="8"):
+            output = check("snapshot", "repair", "--input", snapshot, "--diagnostics", source,
+                           "--source-run", "123", "--source-attempt", attempt, success=ok, stdout=True)
+            return json.loads(output) if output else None
+
+        def readable(shared_status):
+            job("")
+            with proxy(binary, env) as (_, query):
+                for platform in roles.values():
+                    for key, stored in platform["capture"]["private"].items():
+                        if stored["entry"]["nar_digest"] == shared:
+                            assert query(key + ".narinfo") == shared_status
+                        elif stored["entry"]["name"] == "pure":
+                            assert query(key + ".narinfo") == 200
+
+        def shared_ledger(label):
+            job("backup")
+            sealed = root / f"ledger-{label}.enc"
+            decoded = root / f"ledger-{label}.json"
+            check("backup", "--output", sealed)
+            check("artifact", "open", "backup", sealed, decoded)
+            paths = json.loads(decoded.read_text())["paths"]
+            return {key: paths[key]["private"]["published"] for platform in roles.values()
+                    for key, stored in platform["capture"]["private"].items()
+                    if stored["entry"]["nar_digest"] == shared}
+
+        readable(200)
+        before = shared_ledger("before")
+        assert len(before) == 3
+        packages.archive_checks.clear()
+        downloads.clear()
+        # 来源、用途、目标、有效期、独立工作流均先于实际归档复核。
+        for role in ("build", "gc", "untrusted", "wrong-purpose", "device"):
+            job(role)
+            repair(False)
+        job("repair", stats["frozenAt"] + 86400)
+        repair(False)
+        job("repair")
+        repair(False, source=paired)
+        repair(False, snapshot=light)
+        repair(False, attempt="7")
+        repo = env["NIXCACHE_REPO"]
+        env["NIXCACHE_REPO"] = "fixture/wrong"
+        repair(False)
+        env["NIXCACHE_REPO"] = repo
+        assert not packages.archive_checks and not downloads
+        # 即使上次返回明确缺失，新的授权异常、超时、服务故障和内容冲突都不能授权隔离。
+        for status, kind in [(403, "authentication"), (408, "timeout"), (503, "transient")]:
+            packages.archive_status = {("HEAD", shared): status}
+            assert repair(False)[kind] == 1
+        packages.archive_status.clear()
+        blobs[shared] = original_body[:-1] + bytes([original_body[-1] ^ 1])
+        assert repair(False)["conflict"] == 1
+        blobs[shared] = original_body
+        assert repair()["isolated"] == 0
+        del blobs[shared]
+        readable(200)
+        job("repair")
+        with ThreadPoolExecutor() as pool:
+            results = list(pool.map(lambda _: repair(), range(2)))
+        assert sum(item["isolated"] for item in results) == 1
+        assert repair()["isolated"] == 0
+        assert shared_ledger("after") == before
+        readable(404)
+        blobs[shared] = original_body
+        env.update(NIXCACHE_SYSTEM=system, NIXCACHE_INPUT_ID=identity.read_text())
         # 完整验收只访问冻结时的官方归档，不重查当前元数据。
         advance(9)
         system = env["NIXCACHE_SYSTEM"] = original

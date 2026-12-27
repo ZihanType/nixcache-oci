@@ -4,20 +4,20 @@ use std::{collections::BTreeMap, convert::Infallible};
 use futures_util::{StreamExt, stream};
 use nixcache_core::NarDigest;
 use nixcache_ghcr::{OciClient, OciError, ReqwestTransport, TokenError, TransportError};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
 use self::Status::*;
 use crate::{BuilderError, progress::Progress, round::VERIFY_CONCURRENCY};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub(super) struct ManagedArchive {
     pub compressed_size: u64,
     pub manifest_digest: NarDigest,
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Status {
     Present,
@@ -59,25 +59,54 @@ pub(super) fn classify(error: &OciError) -> Status {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct Fault {
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(super) struct Fault {
     #[serde(flatten)]
-    expected: ManagedArchive,
-    blob: Status,
-    manifest: Status,
+    pub expected: ManagedArchive,
+    pub blob: Status,
+    pub manifest: Status,
 }
 
 /// 仅写入加密附件。修复需要独立核对目标和快照，并重新检查 GHCR 当前实物。
-#[derive(Debug, Clone, Error, Serialize)]
+#[derive(Debug, Clone, Error, Deserialize, Serialize)]
 #[error("原快照归档核对失败")]
+#[serde(deny_unknown_fields)]
 pub(super) struct Evidence {
-    repo: String,
-    run: u64,
-    round: u64,
-    snapshot_digest: String,
-    frozen_at: i64,
-    level: &'static str,
-    faults: BTreeMap<NarDigest, Fault>,
+    pub repo: String,
+    pub run: u64,
+    pub round: u64,
+    pub snapshot_digest: String,
+    pub frozen_at: i64,
+    pub level: String,
+    pub faults: BTreeMap<NarDigest, Fault>,
+}
+
+impl ManagedArchive {
+    pub(super) async fn inspect(
+        &self,
+        oci: &OciClient<ReqwestTransport>,
+        digest: &NarDigest,
+    ) -> (Status, Status) {
+        let blobs = oci.blobs();
+        let retention = oci.retention();
+        let size = self.compressed_size;
+        let (body, manifest) = tokio::join!(
+            blobs.head_size(digest.as_str()),
+            retention.present_manifest(digest, size, &self.manifest_digest),
+        );
+        let blob = match body {
+            Ok(Some(actual)) if actual == size => Present,
+            Ok(Some(_)) => Conflict,
+            Ok(None) => Missing,
+            Err(error) => classify(&error),
+        };
+        let manifest = match manifest {
+            Ok(true) => Present,
+            Ok(false) => Missing,
+            Err(error) => classify(&error),
+        };
+        (blob, manifest)
+    }
 }
 
 impl Evidence {
@@ -95,7 +124,7 @@ impl Evidence {
             round,
             snapshot_digest,
             frozen_at,
-            level,
+            level: level.to_owned(),
             faults: BTreeMap::new(),
         }
     }
@@ -110,24 +139,7 @@ impl Evidence {
         let total = archives.len();
         let checks = stream::iter(archives)
             .map(|(digest, expected)| async move {
-                let blobs = oci.blobs();
-                let retention = oci.retention();
-                let size = expected.compressed_size;
-                let (body, manifest) = tokio::join!(
-                    blobs.head_size(digest.as_str()),
-                    retention.present_manifest(digest, size, &expected.manifest_digest),
-                );
-                let blob = match body {
-                    Ok(Some(actual)) if actual == size => Present,
-                    Ok(Some(_)) => Conflict,
-                    Ok(None) => Missing,
-                    Err(error) => classify(&error),
-                };
-                let manifest = match manifest {
-                    Ok(true) => Present,
-                    Ok(false) => Missing,
-                    Err(error) => classify(&error),
-                };
+                let (blob, manifest) = expected.inspect(oci, digest).await;
                 Ok::<_, Infallible>((digest, expected, blob, manifest))
             })
             .buffer_unordered(VERIFY_CONCURRENCY);
@@ -156,15 +168,7 @@ impl Evidence {
         expected: &ManagedArchive,
         error: &BuilderError,
     ) {
-        // StreamReader 用 io::Error 包装底层 OCI 故障，解压或原始内容校验失败单列冲突。
-        let blob = match error {
-            BuilderError::Oci(error) => classify(error),
-            BuilderError::Io(error) => error
-                .get_ref()
-                .and_then(|cause| cause.downcast_ref::<OciError>())
-                .map_or(Conflict, classify),
-            _ => Conflict,
-        };
+        let blob = download_status(error);
         self.blob_error(digest, expected, blob);
     }
 
@@ -204,5 +208,17 @@ impl Evidence {
         });
         println!("{stats}");
         Err(self.clone())
+    }
+}
+
+pub(super) fn download_status(error: &BuilderError) -> Status {
+    // StreamReader 用 io::Error 包装底层 OCI 故障，解压或原始内容校验失败单列冲突。
+    match error {
+        BuilderError::Oci(error) => classify(error),
+        BuilderError::Io(error) => error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<OciError>())
+            .map_or(Conflict, classify),
+        _ => Conflict,
     }
 }

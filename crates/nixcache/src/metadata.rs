@@ -15,8 +15,8 @@ use nixcache_core::{
     metadata::{
         BatchItem, BuildIdentity, ChangesPage, ChangesRequest, ConflictDiagnostic, IndexPage,
         IndexRequest, LookupRequest, MaintenanceIdentity, Official, OfficialEvidence, Prepare,
-        Private, ProductionIndex, PublicationState, Published, Reader, RenewRequest, Route, Single,
-        SnapshotRequest,
+        Private, ProductionIndex, PublicationState, Published, Reader, RenewRequest, RepairReport,
+        RepairRequest, Route, Single, SnapshotRequest,
     },
 };
 use nixcache_ghcr::{canonical_repository, operations::worker};
@@ -163,6 +163,18 @@ impl MaintenanceClient {
                 run_attempt: setting("GITHUB_RUN_ATTEMPT")?,
             },
         })
+    }
+
+    pub(crate) async fn repair(&self, report: RepairReport) -> Result<bool, MetadataError> {
+        let origin = self.service.origin().ascii_serialization();
+        let request = RepairRequest {
+            identity: self.identity.clone(),
+            report,
+        };
+        let encoded = to_vec(&request).map_err(|_| Configuration)?;
+        let token =
+            actions_token(&self.client, &RepairRequest::audience(&origin, &encoded)).await?;
+        authorized(&self.client, &self.service, Route::Repair, &token, &request).await
     }
 
     pub(crate) async fn backup(
