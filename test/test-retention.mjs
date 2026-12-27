@@ -6,6 +6,7 @@ import { cpSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync }
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
+import { port, url as proxyUrl } from './proxy-port.mjs';
 
 const env = process.env;
 const local = env.NIXCACHE_TEST_GHCR_PORT;
@@ -348,22 +349,22 @@ try {
     assert.equal((await registry(`manifests/${narTag(digest)}`)).status, 200);
     assert.equal((await registry(`blobs/${digest}`, { method: 'HEAD' })).status, 200);
   }
-  proxy = spawn(bin, ['proxy', '--repo', repo, '--index-dir', temp, '--upstream', '', '--port', '37515'], { env: childEnv, stdio: ['ignore', 'inherit', 'inherit'] });
+  proxy = spawn(bin, ['proxy', '--repo', repo, '--index-dir', temp, '--upstream', '', '--port', port], { env: childEnv, stdio: ['ignore', 'inherit', 'inherit'] });
   let ready = false;
   for (let i = 0; i < 60; i++) {
-    try { if ((await fetch('http://127.0.0.1:37515/nix-cache-info')).ok) { ready = true; break; } } catch { /* 等待进程监听 */ }
+    try { if ((await fetch(proxyUrl + '/nix-cache-info')).ok) { ready = true; break; } } catch { /* 等待进程监听 */ }
     await new Promise(resolve => setTimeout(resolve, 500));
   }
   assert.ok(ready, '本地读取代理必须就绪');
   const destination = `file://${join(temp, 'verified')}?compression=zstd`;
   const nar=runtime.receipt.outcomes[storeHash(newRoot)]?.entry?.narinfo_meta;
-  const part=await fetch('http://127.0.0.1:37515/nar/'+nar.nar_basename,{headers:{Range:'bytes=1-4'}});
+  const part=await fetch(proxyUrl + '/nar/'+nar.nar_basename,{headers:{Range:'bytes=1-4'}});
   assert.equal(part.status,206);
   assert.equal(part.headers.get('Content-Range'), 'bytes 1-4/'+nar.file_size);
   assert.equal((await part.arrayBuffer()).byteLength,4);
-  command(bin, ['verify', '--receipt', runtime.path, '--to', destination]);
-  command(bin, ['verify', '--receipt', again.path, '--to', `file://${join(temp, 'verified-build')}?compression=zstd`]);
-  command(bin, ['verify', '--receipt', runtime.path, '--probe-only', '--to', `file://${join(temp, 'verified-probe')}`]);
+  command(bin, ['verify', '--from', proxyUrl, '--receipt', runtime.path, '--to', destination]);
+  command(bin, ['verify', '--from', proxyUrl, '--receipt', again.path, '--to', `file://${join(temp, 'verified-build')}?compression=zstd`]);
+  command(bin, ['verify', '--from', proxyUrl, '--receipt', runtime.path, '--probe-only', '--to', `file://${join(temp, 'verified-probe')}`]);
   const inventory=join(temp,'inventory.json');
   // 使用非默认预算，确认真实 CLI 和报告记录的是同一份 HTTP 请求额度。
   const requestBudget = 60000;

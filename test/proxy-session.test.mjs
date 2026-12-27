@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { port, url } from './proxy-port.mjs';
 
 const script = fileURLToPath(new URL('../actions/proxy/session.sh', import.meta.url));
 function fixture({ metadata = false } = {}) {
@@ -34,7 +35,7 @@ const server = http.createServer((request, response) => {
 server.listen(Number(args[args.indexOf('--port')+1]), '127.0.0.1');
 process.on('SIGTERM', () => server.close(() => process.exit(0)));
 `, { mode: 0o755 });
-  const env = { ...process.env, RUNNER_TEMP: directory, NIXCACHE_SYSTEM: 'x86_64-linux', NIXCACHE_REPO: 'fixture/repo', GITHUB_TOKEN: 'fixture', PATH: bin + ':' + process.env.PATH };
+  const env = { ...process.env, RUNNER_TEMP: directory, NIXCACHE_PORT: port, NIXCACHE_SYSTEM: 'x86_64-linux', NIXCACHE_REPO: 'fixture/repo', GITHUB_TOKEN: 'fixture', PATH: bin + ':' + process.env.PATH };
   const invoke = (...args) => spawnSync('bash', [script, ...args], { env, encoding: 'utf8', timeout: 10000 });
   return { directory, env, invoke, close() { invoke('stop'); rmSync(directory, { recursive: true, force: true }); } };
 }
@@ -43,7 +44,7 @@ test('代理会话在命令成功或失败后都停止，保留命令退出码',
   const context = fixture();
   try {
     for (const status of [0, 7]) {
-      const result = context.invoke('run', 'bash', '-c', `test "$NIXCACHE_PROXY_URL" = http://127.0.0.1:37515; exit ${status}`);
+      const result = context.invoke('run', 'bash', '-c', `test "$NIXCACHE_PROXY_URL" = ${url}; exit ${status}`);
       assert.equal(result.status, status, result.stderr);
       assert.equal(existsSync(join(context.directory, 'nixcache-proxy.pid')), false);
     }
@@ -80,7 +81,7 @@ for (const mode of ['run', 'workflow']) {
     context.env.XDG_CACHE_HOME = join(context.directory, 'cache');
     context.env.NIX_CONFIG = (context.env.NIX_CONFIG || '') + '\nexperimental-features = nix-command\nconnect-timeout = 1\nhttp-connections = 4\ndownload-attempts = 1';
     try {
-      const args = ['path-info', '--recursive', '--store', 'http://127.0.0.1:37515', '/nix/store/' + 'a'.repeat(32) + '-root'];
+      const args = ['path-info', '--recursive', '--store', url, '/nix/store/' + 'a'.repeat(32) + '-root'];
       let result;
       if (mode === 'run') {
         result = context.invoke('run', 'nix', ...args);

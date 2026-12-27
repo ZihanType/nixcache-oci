@@ -221,7 +221,7 @@ async fn serve_narinfo(
     let respond = |body: String, is_private| {
         let body = if let Some(Extension(health)) = &health {
             let Some(verified) = health.verify(store_hash, &body, is_private) else {
-                error!("缓存元数据或签名校验失败 {store_hash}");
+                error!("缓存元数据或签名校验失败");
                 return StatusCode::BAD_GATEWAY.into_response();
             };
             verified
@@ -390,19 +390,16 @@ async fn serve_nar(
                 if let Some(Extension(health)) = &health {
                     health.failed(&ProxyIndexError::from_read(&error));
                 }
-                // 底层错误可能带有临时签名地址，日志和状态只记录归档摘要。
-                error!("无法读取 GHCR 归档 {digest}");
+                // 底层错误可能带有临时签名地址，日志和状态都不暴露对象身份。
+                error!("无法读取 GHCR 归档");
                 state
                     .index
-                    .set_remote_status(false, Some(format!("Failed to stream blob {digest}")));
+                    .set_remote_status(false, Some("无法读取 GHCR 归档".into()));
             }
             Ok(resp) => {
                 state.index.set_remote_status(
                     false,
-                    Some(format!(
-                        "Failed to stream blob {}: HTTP {}",
-                        digest, resp.status
-                    )),
+                    Some(format!("无法读取 GHCR 归档，HTTP {}", resp.status)),
                 );
             }
         }

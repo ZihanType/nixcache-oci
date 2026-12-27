@@ -13,6 +13,12 @@ inputs:
   repo:
     description: OCI 命名空间
     default: ${{ github.repository }}
+  build-targets:
+    description: 可选，启用本轮构建通知时传入私有目标清单路径
+    default: ''
+  input-id-file:
+    description: 启用构建通知时传入已核实的本轮输入标识文件路径
+    default: ''
   upstream:
     description: 回退缓存，默认禁用
     default: ''
@@ -38,13 +44,18 @@ runs:
         OPERATION: ${{ inputs.operation }}
         NIXCACHE_REPO: ${{ inputs.repo }}
         NIXCACHE_PROXY_UPSTREAM: ${{ inputs.upstream }}
+        NIXCACHE_BUILD_TARGETS: ${{ inputs.build-targets }}
+        NIXCACHE_INPUT_ID_FILE: ${{ inputs.input-id-file }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         bash "$GITHUB_ACTION_PATH/session.sh" "$OPERATION"
         if [[ "$OPERATION" == start ]]; then
           {
             printf 'NIX_CONFIG<<NIXCACHE_CI_CONFIG\n%s\n' "${NIX_CONFIG:-}"
-            printf 'extra-substituters = http://127.0.0.1:37515\nconnect-timeout = 120\n'
+            printf 'extra-substituters = http://127.0.0.1:%s\nconnect-timeout = 120\n' "${NIXCACHE_PORT:-37515}"
             printf 'NIXCACHE_CI_CONFIG\n'
           } >> "$GITHUB_ENV"
+        fi
+        if [[ "$OPERATION" == start && -n "$NIXCACHE_BUILD_TARGETS" ]]; then
+          printf 'NIXCACHE_BUILD_SESSION=%s/nixcache-build\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
         fi

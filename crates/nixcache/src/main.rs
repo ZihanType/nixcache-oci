@@ -25,8 +25,16 @@ use tracing_subscriber::fmt;
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
+fn main() {
+    #[cfg(unix)]
+    if server::notify_nix_build() {
+        return;
+    }
+    run_cli();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run_cli() {
     if let Err(error) = run().await {
         eprintln!("{error}");
         process::exit(

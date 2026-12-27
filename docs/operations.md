@@ -89,6 +89,22 @@ steps:
 
 读取 GHCR 元数据或用 HEAD 核对归档大小时，连接中断、超时和 HTTP 502、503、504、522、524 会按 250 毫秒和 500 毫秒的间隔最多重试两次。重试只针对失败的读取。权限、归档缺失和大小冲突仍按原规则处理。使用独立请求预算的盘点不会叠加重试。
 
+### 登记 CI 构建通知
+
+在受信任的 Linux 或 macOS 构建作业中，用 `nix build --dry-run --offline --json --no-link` 预演本平台配置。把返回数组放入 JSON 清单的 `targets` 字段，保留每项的 `drvPath`、输出名和路径。其余字段均为字符串。
+
+| 字段 | 依据 |
+| --- | --- |
+| `repo`、`system` | 缓存仓库 `owner/repo` 和本平台的 `NIXCACHE_SYSTEM` |
+| `runId`、`runAttempt` | 本次作业的 `GITHUB_RUN_ID` 和 `GITHUB_RUN_ATTEMPT` |
+| `inputId` | 从已验证的加密输入恢复的提交及锁文件标识 |
+
+仅在 Runner 私有目录保存清单。启动 `actions/proxy` 时同时传入 `build-targets` 和 `input-id-file`。原生入口为 `nixcache proxy --build-targets <清单> --build-session <新目录>`，通过 `NIXCACHE_INPUT_ID` 接收独立核实的标识。代理使用 `nix derivation show --recursive` 的版本 4 派生图追溯输入边，只接受本轮选定的输出和可证实的依赖。登记失败时不启动构建。
+
+Action 通过 `NIXCACHE_BUILD_SESSION` 给出私有会话目录。读取其中 `hook` 文件的内容作为本次构建的 `--option post-build-hook` 参数。按 [Nix 钩子规则](https://nix.dev/manual/nix/stable/command-ref/conf-file.html#conf-post-build-hook)，调用用户必须受信任，daemon 可用 root 身份运行该入口。只在隔离的 Runner 上启用，保护临时目录和程序文件，禁止让不受信任的代码改写。钩子只发送非阻塞的本机数据报。不要给构建命令传递签名私钥。
+
+代理对照 Store 中的实际派生、路径和 NAR 元数据，按路径去重。会话内的 `authorized.jsonl` 保存已核准的路径和通知接收时间，仅用于本机核对，禁止公开上传或作为以后构建的授权。原有输出、无法确定归属的动态输出及漏通知路径留到收尾按目标复核。HTTP 读取入口不接收构建通知，个人代理不能开启本模式。
+
 ### 选择验收级别
 
 调用方在发布前通过 `actions/promote` 的 `verification-reason` 传入判定原因。直接准备计划时使用 `NIXCACHE_VERIFICATION`。计划与发布记录一同保存该判定，Action 的 `verification` 输出为 `light` 或 `full`。默认完整验收，新包首次发布强制完整验收。

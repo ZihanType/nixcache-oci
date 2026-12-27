@@ -3,7 +3,9 @@
 set -euo pipefail
 
 : "${RUNNER_TEMP:?需要 Runner 临时目录}"
-export NIXCACHE_PROXY_URL=http://127.0.0.1:37515
+port=${NIXCACHE_PORT:-37515}
+[[ "$port" =~ ^[1-9][0-9]{0,4}$ && "$port" -le 65535 ]] || { echo '无效的代理端口' >&2; exit 1; }
+export NIXCACHE_PROXY_URL="http://127.0.0.1:$port"
 state="$RUNNER_TEMP/nixcache-proxy.pid"
 log="$RUNNER_TEMP/nixcache-proxy.log"
 
@@ -39,8 +41,18 @@ start_proxy() {
     exit 1
   fi
   umask 077
-  nixcache proxy --repo "$NIXCACHE_REPO" \
-    --listen 127.0.0.1 --port 37515 --index-dir "$RUNNER_TEMP/nixcache-index" \
+  set --
+  if [[ -n "${NIXCACHE_BUILD_TARGETS-}" || -n "${NIXCACHE_INPUT_ID_FILE-}" ]]; then
+    if [[ ! -s "${NIXCACHE_BUILD_TARGETS-}" || ! -s "${NIXCACHE_INPUT_ID_FILE-}" ]]; then
+      echo '启用构建通知需要同时提供本轮目标清单和输入标识文件。' >&2
+      return 1
+    fi
+    NIXCACHE_INPUT_ID=$(<"$NIXCACHE_INPUT_ID_FILE")
+    export NIXCACHE_BUILD_SESSION="$RUNNER_TEMP/nixcache-build"
+    set -- --build-targets "$NIXCACHE_BUILD_TARGETS" --build-session "$NIXCACHE_BUILD_SESSION"
+  fi
+  NIXCACHE_INPUT_ID="${NIXCACHE_INPUT_ID-}" nixcache proxy --repo "$NIXCACHE_REPO" "$@" \
+    --listen 127.0.0.1 --port "$port" --index-dir "$RUNNER_TEMP/nixcache-index" \
     --upstream "${NIXCACHE_PROXY_UPSTREAM-}" \
     > "$log" 2>&1 &
   backend_pid=$!
@@ -54,7 +66,7 @@ start_proxy() {
     return 1
   fi
   stop_proxy
-  echo "OCI 读取代理未能就绪，日志位于 $log。" >&2
+  echo '缓存代理未能就绪，请查看 Runner 上的私有代理日志。' >&2
   return 1
 }
 

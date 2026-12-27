@@ -43,6 +43,9 @@ impl ProxyIndexError {
 
 #[derive(Error, Debug)]
 pub enum ProxyError {
+    #[error("无法登记本轮构建目标或处理本地构建通知")]
+    BuildSession,
+
     #[error("注销未完成，请重试 auth logout。{0}")]
     Logout(String),
 

@@ -25,6 +25,11 @@ use crate::options::{
     ServerBindArgs,
 };
 
+#[cfg(unix)]
+mod build;
+#[cfg(unix)]
+pub use build::notify_nix_build;
+
 mod download;
 mod error;
 mod health;
@@ -62,6 +67,16 @@ pub struct Args {
 
     #[command(flatten)]
     cache: CachePolicyArgs,
+
+    /// CI 的本轮构建目标清单，启动时按本机派生图核对选定输出。
+    #[cfg(unix)]
+    #[arg(long, requires = "build_session", conflicts_with = "personal")]
+    build_targets: Option<PathBuf>,
+
+    /// CI 的新建私有目录，保存钩子入口与已核准路径明细。
+    #[cfg(unix)]
+    #[arg(long, requires = "build_targets", conflicts_with = "personal")]
+    build_session: Option<PathBuf>,
 
     /// 仅监听本机，用系统凭据库访问 GHCR，生成独立的本地 netrc
     #[arg(long,conflicts_with_all=["github_token","index_dir"])]
@@ -204,16 +219,7 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
     let index_ttl = args.cache.resolve_baseline_ttl();
     let baseline_tag = args.cache.resolve_baseline_tag();
 
-    info!(
-        "Starting nixcache-proxy for {}/{} on {}:{}",
-        registry, repo, listen, port
-    );
-    info!(
-        "Config: baseline_tag={}, index_ttl={}s",
-        baseline_tag, index_ttl
-    );
-    info!("Index cache directory: {:?}", index_dir);
-    info!("Upstream caches: {:?}", upstream_caches);
+    info!("启动缓存代理，上游数量 {}", upstream_caches.len());
 
     let mut official = Client::builder().redirect(Policy::none());
     let oci = if args.segments.is_some() {
@@ -261,6 +267,12 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
         http_client: official.build()?,
     };
 
+    #[cfg(unix)]
+    let builds = match (args.build_targets, args.build_session) {
+        (Some(targets), Some(dir)) => Some(build::start(&targets, &dir, &state.repo).await?),
+        _ => None,
+    };
+
     let mut app = create_router(state);
     if args.segments.is_some() {
         app = app.layer(Extension(Downloads::new(store)))
@@ -287,7 +299,12 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
             _=session.revoked()=>Err(ProxyError::Personal("本地代理会话已撤销")),
         }
     } else {
-        serve.await
+        let result = serve.await;
+        #[cfg(unix)]
+        if let Some(builds) = builds {
+            builds.finish().await?;
+        }
+        result
     }
 }
 

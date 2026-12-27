@@ -195,7 +195,7 @@ impl CacheIndex {
                 Ok(arc_payload)
             }
             Err(error) => {
-                error!("无法读取 GHCR 分片 {shard_id}（{blob_digest}）");
+                error!("无法读取 GHCR 分片 {shard_id}");
                 self.set_remote_status(false, Some(format!("GHCR shard {shard_id} unavailable")));
                 Err(ProxyIndexError::from_read(&error))
             }
@@ -303,10 +303,8 @@ impl CacheIndex {
                 {
                     let changed =
                         diff_shard_descriptors(&old_entry.baseline.root.shards, &root_data.shards)
-                            .unwrap_or_else(|error| {
-                                error!(
-                                    "[nixcache-proxy] Failed to diff v10 shard descriptors: {error}"
-                                );
+                            .unwrap_or_else(|_| {
+                                error!("无法核对索引分片更新");
                                 Vec::new()
                             });
                     for sid in changed {
@@ -323,13 +321,10 @@ impl CacheIndex {
                 if let Ok(bytes) =
                     IndexCodec::encode_zstd(&root_data, DEFAULT_ZSTD_COMPRESSION_LEVEL)
                 {
-                    if let Err(e) = fs::write(&file_path, &bytes).await {
-                        error!("[nixcache-proxy] Failed to write backup index: {}", e);
+                    if fs::write(&file_path, &bytes).await.is_err() {
+                        error!("无法保存本地索引备份");
                     } else {
-                        info!(
-                            "[nixcache-proxy] Backup cache index saved to {:?}",
-                            file_path
-                        );
+                        info!("已保存本地索引备份");
                     }
                 }
 

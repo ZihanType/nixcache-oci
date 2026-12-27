@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 # 临时测试工具不在源码树留下解释器缓存。
 sys.dont_write_bytecode = True
+from build_notifications import check_build_notifications
 from personal_proxy import check_personal_proxy
 
 binary, mode = sys.argv[1:]
@@ -442,6 +443,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         assert not record.exists() and not writes
         check("publication", "commit", "--input", plan, "--output", record)
         assert tags["cache-index"] == expected != baseline
+        writes.clear()
+        check_build_notifications(binary, env)
+        assert not writes, "仅核实构建通知不应发起任何注册表写入"
         check_personal_proxy(binary, env, outputs["dev"], json.loads(manifests[expected])["layers"], blobs)
         writes.clear()
         check("publication", "commit", "--input", plan, "--output", root / "duplicate", success=False)
@@ -496,11 +500,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         # 使用真实 Nix 的无外部输入目标图，回环注册表上不应出现无关产物。
         env["NIX_CONFIG"] += "\nsandbox = false\n"
         env.update(NIXCACHE_EXPECT_SYSTEMS=systems[0], GITHUB_RUN_ATTEMPT="2")
+        host = subprocess.check_output(["nix", "eval", "--raw", "--impure", "--expr", "builtins.currentSystem"],
+                                       env=env, text=True)
         (root / "flake.nix").write_text("""{
           outputs = { self }: let
             target = name: script: inputs: builtins.derivation ({
               inherit name;
-              system = "x86_64-linux";
+              system = "@system@";
               builder = "/bin/sh";
               args = [ "-c" script ];
             } // inputs);
@@ -511,7 +517,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
             working = target "working-root" "echo $dep >$out" { inherit dep; };
             empty = target "source-only-root" "exit 1" { src = builtins.toFile "input" "test"; };
           }; };
-        }""")
+        }""".replace("@system@", host))
         flake = f"path:{root}#test"
         targets = json.loads(subprocess.check_output([
             "nix", "eval", "--json", flake, "--apply",
@@ -525,16 +531,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         partial_receipt = root / "partial-receipt.json"
         args = (*capture, "--system", systems[0], "--probe", probe, "--output-receipt", partial_receipt)
         partial = (*args, "--capture-mode", "build-closure")
-        marker = root / "empty"
-        env["NIXCACHE_EMPTY_CAPTURE_FILE"] = str(marker)
+        empty_capture = root / "empty"
+        env["NIXCACHE_EMPTY_CAPTURE_FILE"] = str(empty_capture)
         for invalid in [[], [dep], [targets["failed"]["drvPath"], "invalid"]]:
             result.write_text(json.dumps({"failedBuild": invalid}))
             check(*partial, success=False)
-            assert not marker.exists() and not partial_receipt.exists()
+            assert not empty_capture.exists() and not partial_receipt.exists()
         result.write_text(json.dumps({"failedBuild": [targets["empty"]["drvPath"]]}))
         check(*args, success=False)
         check(*partial)
-        assert marker.read_text() == "empty\n" and not partial_receipt.exists() and not writes
+        assert empty_capture.read_text() == "empty\n" and not partial_receipt.exists() and not writes
         del env["NIXCACHE_EMPTY_CAPTURE_FILE"]
         result.write_text(json.dumps({"failedBuild": [targets["failed"]["drvPath"]]}))
         check(*partial)
