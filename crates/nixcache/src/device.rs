@@ -35,11 +35,15 @@ struct Query {
 }
 
 #[derive(Deserialize)]
-struct Row {
-    name: String,
+pub(crate) struct Row {
+    pub name: String,
 }
 
-fn query(database: &str, sql: &str, params: &[&str]) -> Result<Vec<Row>, Box<dyn Error>> {
+pub(crate) fn query(
+    database: &str,
+    sql: &str,
+    params: &[&str],
+) -> Result<Vec<Row>, Box<dyn Error>> {
     let mut command = Command::new("cf");
     command.args(["d1", "query", database, "--sql", sql]);
     if !params.is_empty() {
@@ -56,20 +60,25 @@ fn query(database: &str, sql: &str, params: &[&str]) -> Result<Vec<Row>, Box<dyn
     Err("cf 未能确认操作，请核对 D1、管理员权限和设备名".into())
 }
 
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+pub(crate) fn valid_database(db: &str) -> bool {
+    !db.is_empty() && !db.starts_with('-') && db.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+}
+
 pub fn run(args: Device) -> Result<(), Box<dyn Error>> {
     let db = &args.database;
-    if db.is_empty()
-        || db.starts_with('-')
-        || !db.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
-    {
+    if !valid_database(db) {
         return Err("请提供有效的 D1 数据库 UUID".into());
     }
     if let Operation::Register { name } | Operation::Revoke { name } = &args.command
-        && (name.is_empty()
-            || name.starts_with('-')
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
+        && !valid_name(name)
     {
         return Err("设备名仅允许字母、数字、点、连字符和下划线".into());
     }

@@ -10,6 +10,7 @@ use std::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use nixcache_core::{
     IndexEntry, NarDigest, StoreHash,
+    backup::{BackupPage, BackupRequest},
     gc::{GcOperation, GcRequest, InventoryRequest, VERSION_BATCH, Version},
     metadata::{
         BatchItem, BuildIdentity, ChangesPage, ChangesRequest, ConflictDiagnostic, IndexPage,
@@ -153,6 +154,25 @@ impl MaintenanceClient {
                 run_attempt: setting("GITHUB_RUN_ATTEMPT")?,
             },
         })
+    }
+
+    pub(crate) async fn backup(
+        &self,
+        after: Option<StoreHash>,
+    ) -> Result<BackupPage, MetadataError> {
+        let origin = self.service.origin().ascii_serialization();
+        let token = actions_token(&self.client, &self.identity.audience(&origin, "backup")).await?;
+        authorized(
+            &self.client,
+            &self.service,
+            "/v1/backup",
+            &token,
+            &BackupRequest {
+                identity: self.identity.clone(),
+                after,
+            },
+        )
+        .await
     }
 
     pub(crate) async fn inventory(&self) -> Result<Vec<Version>, MetadataError> {
@@ -433,6 +453,17 @@ impl MetadataClient {
             result => result,
         }
     }
+}
+
+pub(crate) async fn recover<T: DeserializeOwned>(
+    proof: &str,
+    operation: &impl Serialize,
+) -> Result<T, MetadataError> {
+    let service = endpoint("NIXCACHE_METADATA_URL")?;
+    if service.path() != "/" || service.query().is_some() {
+        return Err(Configuration);
+    }
+    authorized(&http_client()?, &service, "/v1/recover", proof, operation).await
 }
 
 async fn authorized<T: DeserializeOwned>(

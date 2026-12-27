@@ -1,0 +1,38 @@
+# 缓存元数据备份与恢复
+
+## 备份
+
+[backup Action](../actions/backup/action.yml) 使用独立的 `backup` 受众。指定 `repo`、`metadata-url`、`public-key` 和 `artifact-key`，授予 `contents: read` 和 `id-token: write`。Worker 的 `NIXCACHE_BACKUP_WORKFLOW_REFS` 是受信工作流完整引用的 JSON 数组。只允许定时或手动触发，不能把构建身份列入。每天 GC 后、手动备份和既有 D1 迁移前均在持有同一工作流并发锁时调用。迁移前必须等本次 Action 上传成功，不能派发另一个等待相同锁的工作流。
+
+`nixcache backup --output nixcache-backup.enc` 在内存中核对签名、公钥、引用及保留依据，写入密文并回读核实。Actions 附件 `nixcache-backup-attempt-<尝试>` 保留 30 天。它只保存已发布私有路径、受控归档描述、原始添加及保留时间和已核实的官方签名证据。备份不会复制 NAR、设备或任务，不依赖两天的验收快照，不会延长归档寿命。
+
+## 暂停服务
+
+管理员先暂停所有构建、GC、备份、自动重试与部署调度，排空运行中和排队的任务。核对当前账户、`nixcache-metadata` Worker 和同名 D1 的 UUID。只有一名管理员可操作，期间禁止另行部署、切换版本或清理 Worker Secret。准备 `cf` 的 D1 与 Worker 管理权限、GHCR 包只读权限、Nix 和足够空间。设置 `NIXCACHE_D1_ID`、`NIXCACHE_METADATA_URL`、`NIXCACHE_REPO` 和 `NIXCACHE_PUBLIC_KEY`，核对 `nixcache device list`，把下方示例设备名换成全部仍在使用的设备。只在受保护的管理员终端执行，使用新的本机会话文件。
+
+以下两种方式任选一种。时间点方式需要已应用 0010 的同版数据库书签。如果回到更早的数据库结构，服务继续维护，需在维护模式下核对并补齐迁移。禁止直接回退运行中的服务。
+
+```fish
+nixcache recover --session ./restore.json begin --devices desktop,laptop --bookmark "$bookmark"
+```
+
+导入独立备份时先下载并解压指定工作流运行的附件。提供公开工作流的仓库、运行号和实际尝试编号，直接使用密文。附件密钥默认来自系统凭据库，也可通过 `--key-backup artifact-key.age` 交互打开。若环境里已有 `NIXCACHE_ARTIFACT_KEY` 将优先使用它。
+
+```fish
+nixcache recover --session ./restore.json begin --devices desktop,laptop \
+    --input ./nixcache-backup.enc --repository owner/ci --run "$run" --attempt "$attempt"
+```
+
+工具在回退前设置独立的 Worker Secret `NIXCACHE_MAINTENANCE`，并经 D1 随机标识复核目标绑定。回退不会解除维护。普通读取、构建、GC 和备份均暂停。恢复只使用保留期内根和仍被引用的依赖，明确缺失的私有归档会连带移除所有依赖它的路径。服务故障、签名或内容冲突会中止操作。恢复不写 GHCR，不重放待发布或删除任务。
+
+## 重签、验收与重新开放
+
+`begin` 成功后 `nixcache device list` 必须为空。用 [设备管理](operations.md#个人设备)流程在受保护终端逐台运行 `nixcache device register desktop`、`nixcache device register laptop`。每个新令牌只交给对应设备，等服务开放后再验证登录。不要更换 GitHub PAT、Nix 签名密钥或删除已有产物。
+
+```fish
+nixcache recover --session ./restore.json reopen
+```
+
+`reopen` 会核对新设备名单、会话和原始期限，复查 GHCR 受控清单与归档大小，使用只提供已核实路径的回环代理，把普通闭包复制到临时空文件缓存。Nix 无法整组复制引用环，对环及依赖环的路径逐项从回环代理验收。两类验收都由 Nix 解压并核实每条路径的内容和签名。验收期间普通流量仍被拒绝。确认通过后才解除维护。检查新设备可读、全部旧令牌被拒绝、旧授权不能重播，再恢复调度。保管好会话文件，完成后销毁。
+
+中断、验收失败或缺少任何设备时保持维护。原会话有效且范围未变时可补齐设备或修复访问后重试 `reopen`。若恢复未完成、范围已变化或会话丢失，使用新文件重新运行 `begin` 并重新登记设备。无存活路径时无法通过完整验收，应保持维护并选择其他可核实的恢复来源。不要手动删除维护标记来绕过验收。

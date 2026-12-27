@@ -2,6 +2,8 @@
 
 本文适用于 v11.1.0。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
 
+[缓存元数据备份与恢复](recovery.md)涵盖独立加密备份、时间点回退、设备重签和维护中验收。
+
 ## 配置目标和签名
 
 - `--repo owner/repo` 或 `NIXCACHE_REPO` 接受 GitHub 仓库名。工具统一追加 `/nix-cache`，例如 `owner/nix-cache` 对应 `ghcr.io/owner/nix-cache/nix-cache`。三段式路径会报错。

@@ -20,7 +20,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, TryStreamExt, stream};
-use nixcache_core::{NarDigest, NarInfo, StoreHash, validate_store_path};
+use nixcache_core::{NarDigest, NarInfo, StoreHash, backup::Saved, validate_store_path};
 use nixcache_ghcr::{OciClient, ReqwestTransport};
 use reqwest::{Client, redirect::Policy};
 use ring::digest::{Context, SHA256};
@@ -31,9 +31,10 @@ use tokio_util::io::ReaderStream;
 
 use super::Result as SnapshotResult;
 use crate::{
+    backup::Backup,
     nix::official,
-    receipt::{Submission, nix32},
-    verification::verify,
+    receipt::{Submission, fingerprint, nix32, official_signature},
+    verification::{verify, verify_paths},
 };
 
 fn http() -> SnapshotResult<Client> {
@@ -187,14 +188,10 @@ async fn official_body(cache: Arc<Cache>, info: &NarInfo) -> Result<Body, Status
     )))
 }
 
-pub(super) async fn recover(
-    key: &str,
-    submissions: &[Submission],
-    full: bool,
+fn create(
     official: HashMap<StoreHash, NarInfo>,
     oci: OciClient<ReqwestTransport>,
-    stats: &mut Value,
-) -> SnapshotResult<()> {
+) -> SnapshotResult<Cache> {
     let mut cache = Cache {
         info: HashMap::new(),
         private: HashMap::new(),
@@ -214,6 +211,90 @@ pub(super) async fn recover(
             .insert(format!("{hash}.narinfo"), local.to_narinfo_string());
         cache.official.insert(local.nar_basename.clone(), info);
     }
+    Ok(cache)
+}
+
+async fn listen(cache: Cache) -> SnapshotResult<(TcpListener, String, Router, Arc<Cache>)> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let from = format!("http://{}", listener.local_addr()?);
+    let cache = Arc::new(cache);
+    let router = Router::new()
+        .route(
+            "/nix-cache-info",
+            get(|| async { "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n" }),
+        )
+        .route("/{name}", get(narinfo))
+        .route("/nar/{name}", get(archive))
+        .with_state(cache.clone());
+    Ok((listener, from, router, cache))
+}
+
+/// 恢复元数据不依赖构建回执。把所有待开放路径视为验收目标，绝不回源替换缺失的私有归档。
+pub(crate) async fn verify_recovery(
+    backup: &Backup,
+    cycles: &BTreeSet<StoreHash>,
+    oci: OciClient<ReqwestTransport>,
+) -> SnapshotResult<()> {
+    let required = backup
+        .paths
+        .iter()
+        .filter_map(|(hash, item)| matches!(item, Saved::Official { .. }).then_some(hash.clone()))
+        .collect();
+    let mut official = HashMap::new();
+    let mut paths = Vec::new();
+    let mut individual = Vec::new();
+    let mut include = |hash: &StoreHash, path: String| {
+        if cycles.contains(hash) {
+            individual.push(path);
+        } else {
+            paths.push(path);
+        }
+    };
+    for (hash, body) in official_archives(&required).await? {
+        let info = NarInfo::parse(&body)?;
+        let expected = fingerprint(
+            &info.store_path,
+            &info.nar_hash,
+            info.nar_size,
+            &info.references,
+        )?;
+        if official_signature(&expected, &info.signatures).is_none()
+            || backup.paths[&hash].fingerprint(&hash, &backup.public_key) != Some(expected)
+        {
+            return Err("官方路径与已核实的签名不符".into());
+        }
+        include(&hash, info.store_path.clone());
+        official.insert(hash, info);
+    }
+    let mut cache = create(official, oci)?;
+    for (hash, item) in &backup.paths {
+        if let Saved::Private { published, .. } = item {
+            let entry = &published.entry;
+            include(hash, entry.narinfo_meta.store_path.clone());
+            cache
+                .info
+                .insert(format!("{hash}.narinfo"), entry.to_narinfo_string());
+            cache
+                .private
+                .insert(entry.nar_basename().to_owned(), entry.nar_digest.clone());
+        }
+    }
+    let (listener, from, router, _) = listen(cache).await?;
+    tokio::select! {
+        _ = serve(listener, router) => Err("恢复验收代理中断".into()),
+        result = verify_paths(&paths, &individual, &from, &backup.public_key) => Ok(result?),
+    }
+}
+
+pub(super) async fn recover(
+    key: &str,
+    submissions: &[Submission],
+    full: bool,
+    official: HashMap<StoreHash, NarInfo>,
+    oci: OciClient<ReqwestTransport>,
+    stats: &mut Value,
+) -> SnapshotResult<()> {
+    let mut cache = create(official, oci)?;
     let mut seen = HashSet::new();
     for submission in submissions {
         let capture = &submission.capture;
@@ -241,17 +322,7 @@ pub(super) async fn recover(
                 .insert(entry.nar_basename().to_owned(), entry.nar_digest.clone());
         }
     }
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let from = format!("http://{}", listener.local_addr()?);
-    let cache = Arc::new(cache);
-    let router = Router::new()
-        .route(
-            "/nix-cache-info",
-            get(|| async { "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n" }),
-        )
-        .route("/{name}", get(narinfo))
-        .route("/nar/{name}", get(archive))
-        .with_state(cache.clone());
+    let (listener, from, router, cache) = listen(cache).await?;
     let copy = async {
         let mut probe_ms = 0;
         let mut runtime_ms = 0;

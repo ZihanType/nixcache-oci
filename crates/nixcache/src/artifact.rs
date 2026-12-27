@@ -70,6 +70,7 @@ pub enum Artifact {
 pub enum Purpose {
     Receipt,
     Snapshot,
+    Backup,
     Sample,
     Observation,
     Inputs,
@@ -223,6 +224,45 @@ pub(crate) fn seal_diagnostic(path: &Path, body: &[u8]) -> Result<()> {
     )
 }
 
+pub(crate) fn seal_backup(path: &Path, body: &[u8]) -> Result<()> {
+    let context = Context::current(Purpose::Backup)?;
+    let key = keys::ci()?;
+    write_new(path, &seal(&key, &context, body)?)?;
+    let mut bytes = Zeroizing::new(fs::read(path)?);
+    if open(&key, Some(&context), &mut bytes)? != body {
+        return Err("备份回读核验失败".into());
+    }
+    Ok(())
+}
+
+/// 恢复在另一台管理员机器进行，必须显式核对原始仓库、运行及尝试，不能跨运行借用附件。
+pub(crate) fn open_backup(
+    path: &Path,
+    repository: &str,
+    run: u64,
+    attempt: u64,
+    key_backup: Option<&Path>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let key = if key_backup.is_none() && env::var_os(KEY_NAME).is_some() {
+        keys::ci()?
+    } else {
+        keys::local(key_backup)?
+    };
+    let mut bytes = Zeroizing::new(fs::read(path)?);
+    let (context, body) = open_context(&key, &mut bytes)?;
+    if context.purpose != Purpose::Backup
+        || !context.repository.eq_ignore_ascii_case(repository)
+        || context.run != run
+        || run == 0
+        || context.attempt != attempt
+        || attempt == 0
+        || context.target != Some(env::var("NIXCACHE_REPO")?)
+    {
+        return Err("备份来源或用途不匹配".into());
+    }
+    Ok(Zeroizing::new(body.to_vec()))
+}
+
 pub(crate) fn seal_snapshot(path: &Path, body: &[u8]) -> Result<()> {
     write_new(path, &seal(&keys::ci()?, &snapshot_context()?, body)?)
 }
@@ -282,7 +322,7 @@ fn open_context<'a>(key: &Key, bytes: &'a mut [u8]) -> Result<(Context, &'a [u8]
     Ok((context, body))
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)

@@ -106,10 +106,21 @@ async fn verified(token: &str, now: u64) -> Result<Claims, Failure> {
     Ok(claims)
 }
 
-async fn credentials(req: &Request) -> Result<Claims, Failure> {
+async fn credentials(req: &Request, env: &Env) -> Result<Claims, Failure> {
     let auth = req.headers().get("Authorization")?.ok_or(Denied)?;
     let token = auth.strip_prefix("Bearer ").ok_or(Denied)?;
-    verified(token, Date::now().as_millis() / 1000).await
+    let claims = verified(token, Date::now().as_millis() / 1000).await?;
+    // 回退后的旧轮次即使 OIDC 尚未过期，也不能重新创建授权或直接提交删除结果。
+    let opened = env
+        .d1("DB")?
+        .prepare("SELECT opened_at FROM recovery WHERE singleton = 1 AND session IS NULL")
+        .first::<u64>(Some("opened_at"))
+        .await?
+        .ok_or(Service)?;
+    if claims.iat <= opened {
+        return Err(Denied);
+    }
+    Ok(claims)
 }
 
 pub(super) async fn authorize_maintenance(
@@ -118,17 +129,21 @@ pub(super) async fn authorize_maintenance(
     identity: &MaintenanceIdentity,
     purpose: &str,
 ) -> Result<(), Failure> {
-    let claims = credentials(req).await?;
+    let claims = credentials(req, env).await?;
     let gc = env.var("NIXCACHE_GC_WORKFLOW_REF")?.to_string();
     let report = env.var("NIXCACHE_REPORT_WORKFLOW_REF")?.to_string();
-    let workflow = match purpose {
-        "inventory" if report != gc => report,
-        "gc" if report != gc => gc,
+    let workflows: Vec<String> = match purpose {
+        "inventory" if report != gc => vec![report],
+        "gc" if report != gc => vec![gc],
+        "backup" if claims.workflow_ref != report => {
+            from_str(&env.var("NIXCACHE_BACKUP_WORKFLOW_REFS")?.to_string()).map_err(|_| Service)?
+        }
         _ => return Err(Denied),
     };
+    let workflow = claims.workflow_ref;
     let repo = env.var("NIXCACHE_REPO")?.to_string();
     let origin = req.url()?.origin().ascii_serialization();
-    if claims.workflow_ref != workflow
+    if !workflows.contains(&workflow)
         || workflow == env.var("NIXCACHE_WORKFLOW_REF")?.to_string()
         || !workflow.starts_with(&format!("{}/.github/workflows/", claims.repository))
         || !matches!(claims.event_name.as_str(), "workflow_dispatch" | "schedule")
@@ -160,7 +175,7 @@ pub(super) async fn authenticate(
     identity: &BuildIdentity,
     purpose: &str,
 ) -> Result<(), Failure> {
-    let claims = credentials(req).await?;
+    let claims = credentials(req, env).await?;
     let workflow = env.var("NIXCACHE_WORKFLOW_REF")?.to_string();
     let repo = env.var("NIXCACHE_REPO")?.to_string();
     let origin = req.url()?.origin().ascii_serialization();

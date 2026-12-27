@@ -13,6 +13,7 @@ use crate::{
 
 async fn run(cmd: &mut Command) -> Result<String, BuilderError> {
     for key in [
+        "CLOUDFLARE_API_TOKEN",
         "NIXCACHE_ARTIFACT_KEY",
         "NIXCACHE_SIGNING_KEY_FILE",
         "GITHUB_TOKEN",
@@ -104,6 +105,69 @@ pub(crate) async fn verify(
         if content(a)? != content(b)? {
             return Err(invalid("downloaded NAR hash, size or references differ"));
         }
+    }
+    Ok(())
+}
+
+/// 灾后没有可复用的回执和探针，要求重新取得所有存活路径的正文并通过 Nix 验签。
+pub(crate) async fn verify_paths(
+    paths: &[String],
+    individual: &[String],
+    from: &str,
+    key: &str,
+) -> Result<(), BuilderError> {
+    let dest = tempdir()?;
+    let to = &format!(
+        "file://{}?compression=zstd&compression-level=1",
+        dest.path().display()
+    );
+    let key = format!("{key} {OFFICIAL_KEY}");
+    // 对环和依赖环的路径，逐项从临时验收服务读取完整 NAR，由 Nix 解压、验签和检查内容。
+    for path in individual {
+        run(Command::new("nix")
+            .args([
+                "store",
+                "verify",
+                "--store",
+                from,
+                "--sigs-needed",
+                "1",
+                "--extra-trusted-public-keys",
+                &key,
+            ])
+            .arg(path))
+        .await?;
+    }
+    // 与生产索引分页上限一致，避免全库路径超过进程参数长度。
+    for batch in paths.chunks(64) {
+        run(Command::new("nix")
+            .args([
+                "copy",
+                "--from",
+                from,
+                "--to",
+                to,
+                "--option",
+                "narinfo-cache-negative-ttl",
+                "0",
+                "--extra-trusted-public-keys",
+                &key,
+            ])
+            .args(batch))
+        .await?;
+        run(Command::new("nix")
+            .args([
+                "store",
+                "verify",
+                "--store",
+                to,
+                "--sigs-needed",
+                "1",
+                "--extra-trusted-public-keys",
+                &key,
+            ])
+            .args(batch))
+        .await?;
     }
     Ok(())
 }

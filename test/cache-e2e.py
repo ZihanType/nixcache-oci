@@ -258,6 +258,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         check_streaming(binary, env, downloads, Packages)
         server.shutdown()
         sys.exit(0)
+    if mode == "--recovery":
+        from recovery import check_recovery
+        check("init")
+        check_recovery(binary, env, check, Packages, writes, tags, blobs, downloads, created)
+        server.shutdown()
+        sys.exit(0)
     if mode == "--retention":
         from retention import check_retention
         check("init")

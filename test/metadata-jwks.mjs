@@ -16,6 +16,8 @@ export default {
       }
       return new Response(env.TEST_JWKS, { headers: { 'Content-Type': 'application/json' } });
     };
-    return new Metadata(ctx, env).fetch(request);
+    // 只在隔离测试服务中模拟 Worker 配置的独立更新。生产入口不安装此适配器。
+    const marker = request.headers.get('x-test-maintenance');
+    return new Metadata(ctx, marker ? { ...env, NIXCACHE_MAINTENANCE: marker } : env).fetch(request);
   },
 };

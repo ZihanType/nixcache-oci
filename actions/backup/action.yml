@@ -1,0 +1,36 @@
+name: NixCache metadata backup
+description: 用短期维护身份读取已发布元数据，上传 30 天的独立加密备份
+inputs:
+  repo:
+    description: 缓存包所属仓库
+    required: true
+  metadata-url:
+    description: 受信 Worker 地址
+    required: true
+  public-key:
+    description: 受信 Nix 签名公钥
+    required: true
+  artifact-key:
+    description: 认证加密附件密钥
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: 安装并核对工具版本
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../install/install.sh"
+    - name: 密封缓存元数据
+      shell: bash
+      env:
+        NIXCACHE_REPO: ${{ inputs.repo }}
+        NIXCACHE_METADATA_URL: ${{ inputs.metadata-url }}
+        NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
+        NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
+      run: nixcache backup --output "$RUNNER_TEMP/nixcache-backup.enc"
+    - name: 保存独立备份
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-backup-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/nixcache-backup.enc
+        retention-days: 30
+        if-no-files-found: error

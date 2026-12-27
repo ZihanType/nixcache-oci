@@ -1,4 +1,5 @@
 pub mod artifact;
+pub mod backup;
 pub mod cli;
 mod credentials;
 pub mod device;
@@ -13,6 +14,7 @@ pub mod options;
 mod progress;
 pub mod publish;
 mod receipt;
+pub mod recovery;
 pub mod report;
 pub mod retention;
 pub mod round;

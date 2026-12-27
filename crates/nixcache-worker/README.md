@@ -93,6 +93,10 @@ Action 将 `NIXCACHE_BUILD_SESSION` 和禁用未命中缓存的 Nix 配置留给
 
 原生工具从 GHCR 和 GitHub Packages 核实归档、版本和孤立清单的创建时间，按受控版本删除。D1 复核时保护其他平台仍在使用或尚在等待依赖的归档。版本删除后，原生工具再次检查包版本列表，确认后才登记结果。已不存在的版本不计入本次删除量。完整使用说明见[查询与回收](../../docs/operations.md#查询与回收)。
 
+## 备份和恢复
+
+`NIXCACHE_BACKUP_WORKFLOW_REFS` 指定允许导出备份的工作流引用数组。部署前确认没有正在进行的恢复。发现 `NIXCACHE_MAINTENANCE` 时禁止继续部署。迁移 0010 和本机操作见[恢复手册](../../docs/recovery.md)。
+
 ## 本地发布验证
 
 按上文构建本地 Worker 后，在仓库根目录运行以下 fish 命令。它使用真实 Nix、临时签名密钥、回环 GHCR 与本地 D1，验证并发提交、响应丢失、中断、签名与内容冲突，以及独立空 Store 的复制和验签。
@@ -105,6 +109,7 @@ and env NIXCACHE_BIN="$target/debug/nixcache" node test/publish-one.mjs
 and env NIXCACHE_BIN="$target/debug/nixcache" node test/publish-closure.mjs
 and env NIXCACHE_BIN="$target/debug/nixcache" node test/streaming.mjs
 and env NIXCACHE_BIN="$target/debug/nixcache" node test/test-retention.mjs
+and env NIXCACHE_BIN="$target/debug/nixcache" node test/recovery.mjs
 ```
 
 闭包验证使用独立 Store 测试跨机接手和取消后的读取。Nix 的整组 `copy` 会拒绝引用环，因此环形样例单独登记在临时 Store，逐路径从只读代理验签、下载和恢复。官方样例使用实际签名的路径元数据，查询地址在测试构建中固定为回环服务。

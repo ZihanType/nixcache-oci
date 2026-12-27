@@ -8,7 +8,7 @@ use std::{
 };
 
 pub(crate) mod archives;
-mod cache;
+pub(crate) mod cache;
 
 use clap::{Subcommand, ValueEnum};
 use futures_util::{StreamExt, stream};

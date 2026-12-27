@@ -9,6 +9,7 @@ use crate::{
     artifact::Artifact,
     device::Device,
     options::{AuthTokenArgs, ListArgs, OciTargetArgs, tool_version},
+    recovery::Recover,
     report::ReportArgs,
     server,
     snapshot::Operation,
@@ -27,6 +28,13 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// 使用维护工作流的短期身份备份生产元数据，输出独立加密附件
+    Backup {
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// 管理员在本机隔离读写，恢复缓存并验收
+    Recover(Recover),
     /// 管理员通过本机 cf 登记、列出或撤销设备
     Device(Device),
     /// 管理个人机器的两项只读凭据

@@ -5,7 +5,7 @@ use mimalloc::MiMalloc;
 #[cfg(feature = "test-ghcr")]
 use nixcache::publish::{Publisher, save_evidence};
 use nixcache::{
-    artifact,
+    artifact, backup,
     cli::{Cli, Commands},
     device,
     init::{check_private_package, initialize_cache},
@@ -15,7 +15,7 @@ use nixcache::{
     metrics,
     options::{CliError, OciTargetArgs},
     publish::check_round,
-    report,
+    recovery, report,
     retention::run_retained_gc,
     round, server, snapshot,
     summary::write_package_deletion_summary,
@@ -54,7 +54,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
     // 元数据请求的底层跟踪可能包含 URL、Store 路径和头部，公开 CI 只输出显式的汇总或错误类别。
     let metadata = matches!(
         cli.command,
-        Commands::Metadata { .. }
+        Commands::Backup { .. }
+            | Commands::Recover(_)
+            | Commands::Metadata { .. }
             | Commands::Inventory { .. }
             | Commands::Usage { .. }
             | Commands::Gc(_)
@@ -96,6 +98,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
 
     match cli.command {
+        Commands::Backup { output } => backup::run(&output).await?,
+        Commands::Recover(args) => recovery::run(args).await?,
         Commands::Device(args) => device::run(args)?,
         Commands::Auth(args) => server::authenticate(args).await?,
         Commands::Cache(args) => server::clean(args)?,

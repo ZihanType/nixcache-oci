@@ -1,7 +1,9 @@
 //! 只处理经认证的元数据请求，归档始终由客户端直接访问 GHCR。
+mod backup;
 mod gc;
 mod oidc;
 mod publication;
+mod recovery;
 mod verification;
 
 use nixcache_core::{
@@ -127,7 +129,7 @@ async fn authorize_read(req: &Request, env: &Env, reader: &Reader) -> Result<(),
                 .ok_or(Denied)?;
             let device = env
                 .d1("DB")?
-                .prepare("SELECT name FROM read_devices WHERE verifier = ?")
+                .prepare("SELECT name FROM read_devices JOIN recovery ON singleton = 1 AND session IS NULL WHERE verifier = ?")
                 .bind(&[verifier.into()])?
                 .first::<String>(Some("name"))
                 .await?;
@@ -142,9 +144,13 @@ async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
     }
     // 身份仅含仓库名、轮次、分支与输入摘要。发布和回收为引用集合与受控归档批次留出 256 KiB。
     let route = req.path();
+    if route != "/v1/recover" && recovery::marker(&env).is_some() {
+        return Err(Service);
+    }
     let limit = match route.as_str() {
-        "/v1/inventory" | "/v1/freeze" | "/v1/verify" | "/v1/index" | "/v1/changes"
-        | "/v1/lookup" | "/v1/publish-status" | "/v1/publish-close" => 4096,
+        "/v1/recover" => BATCH_LIMIT * 256 * 1024,
+        "/v1/backup" | "/v1/inventory" | "/v1/freeze" | "/v1/verify" | "/v1/index"
+        | "/v1/changes" | "/v1/lookup" | "/v1/publish-status" | "/v1/publish-close" => 4096,
         "/v1/gc" | "/v1/publish" | "/v1/prepare" | "/v1/official" => 256 * 1024,
         "/v1/batch" => BATCH_LIMIT * 256 * 1024,
         // D1 绑定单个值最大 2 MiB。只传上轮复用路径的去重哈希，不传回执。
@@ -164,6 +170,9 @@ async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
     if Some(bytes.len()) != length {
         return Err(Denied);
     }
+    if route == "/v1/recover" {
+        return recovery::handle(&req, &env, &bytes).await;
+    }
     if matches!(route.as_str(), "/v1/freeze" | "/v1/verify") {
         return verification::handle(&req, &env, &bytes, route == "/v1/freeze").await;
     }
@@ -171,6 +180,9 @@ async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
         let body: PublicationBatch = from_slice(&bytes).map_err(|_| Denied)?;
         oidc::authorize(&req, &env, &body.identity, "publish").await?;
         return publication::batch(&env, body).await;
+    }
+    if route == "/v1/backup" {
+        return backup::handle(&req, &env, &bytes).await;
     }
     if route == "/v1/inventory" {
         let body: InventoryRequest = from_slice(&bytes).map_err(|_| Denied)?;

@@ -114,6 +114,27 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         })
     }
 
+    /// 恢复只读取当前受控清单和归档。明确缺失允许移除相关路径，权限或校验失败则中止。
+    pub async fn present_nar(
+        &self,
+        digest: &NarDigest,
+        size: u64,
+        expected: &NarDigest,
+    ) -> Result<bool, OciError> {
+        let Some((manifest, actual)) = self.manifest(&nar_tag(digest)).await? else {
+            return Ok(false);
+        };
+        validate_nar(&manifest, digest, size)?;
+        if actual != expected.as_str() {
+            return Err(invalid(digest.as_str(), "controlled manifest changed"));
+        }
+        let Some(actual) = self.client.blobs().head_size(digest.as_str()).await? else {
+            return Ok(false);
+        };
+        verify_size(digest.as_str(), size, actual)?;
+        Ok(true)
+    }
+
     /// 刚完成上传时无需再次 HEAD；迁移或恢复时必须验证 payload 仍存在。
     pub async fn ensure_nar(
         &self,

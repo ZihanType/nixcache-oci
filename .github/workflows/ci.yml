@@ -249,6 +249,7 @@ jobs:
           NIXCACHE_BIN: ${{ github.workspace }}/loopback/nixcache-x86_64-linux
         run: |
           chmod +x "$NIXCACHE_BIN"
+          node test/recovery.mjs
           node test/streaming.mjs
           node test/test-retention.mjs
           node test/usage.mjs
