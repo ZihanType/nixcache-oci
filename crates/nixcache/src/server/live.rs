@@ -1,74 +1,156 @@
-//! 只读代理启动时保留覆盖率基线。所有命中包括远端补查都按本机固定公钥验签。
-use std::{collections::HashMap, sync::Arc};
+//! 启动时冻结覆盖率基线。后续完整核对一次增量，再一次性替换全局生产索引。
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use arc_swap::ArcSwap;
 use nixcache_core::{IndexEntry, StoreHash, metadata::verified_content};
+use tokio::sync::Mutex;
 
-use super::error::ProxyIndexError::{self, Integrity, Unavailable};
-use crate::metadata::MetadataClient;
+use super::error::ProxyIndexError::{self, Integrity};
+use crate::metadata::ReadClient;
 
-type Entries = HashMap<StoreHash, IndexEntry>;
+type Entries = HashMap<StoreHash, Arc<IndexEntry>>;
+
+struct Current {
+    entries: Arc<Entries>,
+    cursor: u64,
+    completed: Instant,
+    status: Result<(), ProxyIndexError>,
+}
 
 pub(super) struct LiveIndex {
-    client: MetadataClient,
+    client: Option<ReadClient>,
     pub(super) key: String,
     pub(super) baseline: Arc<Entries>,
-    entries: ArcSwap<Entries>,
+    current: ArcSwap<Current>,
+    sync: Mutex<()>,
+}
+
+// 每个游标之后的所有页都通过签名校验才会被应用。即使未命中，也必须收到完整的增量。
+async fn changes(
+    client: &ReadClient,
+    key: &str,
+    mut cursor: u64,
+    entries: &mut Arc<Entries>,
+) -> Result<u64, ProxyIndexError> {
+    loop {
+        let page = client.changes(cursor).await?;
+        if page.public_key != key || (page.more && page.changes.is_empty()) {
+            return Err(Integrity);
+        }
+        for change in page.changes {
+            if change.version <= cursor {
+                return Err(Integrity);
+            }
+            cursor = change.version;
+            let hash = change.store_hash;
+            if let Some(entry) = change.entry {
+                if verified_content(&entry, key).ok_or(Integrity)?.0 != hash {
+                    return Err(Integrity);
+                }
+                Arc::make_mut(entries).insert(hash, Arc::new(entry));
+            } else {
+                Arc::make_mut(entries).remove(&hash);
+            }
+        }
+        if !page.more {
+            return Ok(cursor);
+        }
+    }
 }
 
 impl LiveIndex {
-    pub(super) async fn open(client: MetadataClient, key: String) -> Result<Self, ProxyIndexError> {
-        let baseline = Arc::new(Self::load(&client, &key).await?);
-        Ok(Self {
-            client,
-            key,
-            entries: ArcSwap::new(baseline.clone()),
-            baseline,
-        })
-    }
-
-    async fn load(client: &MetadataClient, key: &str) -> Result<Entries, ProxyIndexError> {
+    pub(super) async fn open(client: ReadClient, key: String) -> Result<Self, ProxyIndexError> {
+        let page = client.index().await?;
+        if page.public_key.as_deref() != Some(&key) || key.is_empty() {
+            return Err(Integrity);
+        }
         let mut entries = HashMap::new();
-        for entry in client.index().await.map_err(|_| Unavailable)?.entries {
-            let (hash, _) = verified_content(&entry, key).ok_or(Integrity)?;
-            if entries.insert(hash, entry).is_some() {
+        for entry in page.entries {
+            let (hash, _) = verified_content(&entry, &key).ok_or(Integrity)?;
+            if entries.insert(hash, Arc::new(entry)).is_some() {
                 return Err(Integrity);
             }
         }
-        Ok(entries)
+        let mut entries = Arc::new(entries);
+        let cursor = changes(&client, &key, page.cursor, &mut entries).await?;
+        Ok(Self::new(Some(client), key, entries, cursor))
+    }
+
+    fn new(client: Option<ReadClient>, key: String, entries: Arc<Entries>, cursor: u64) -> Self {
+        Self {
+            client,
+            key,
+            baseline: entries.clone(),
+            current: ArcSwap::from_pointee(Current {
+                entries,
+                cursor,
+                completed: Instant::now(),
+                status: Ok(()),
+            }),
+            sync: Mutex::new(()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture(key: &str, entries: HashMap<StoreHash, IndexEntry>) -> Self {
+        let entries = entries
+            .into_iter()
+            .map(|(hash, entry)| (hash, Arc::new(entry)))
+            .collect();
+        Self::new(None, key.into(), Arc::new(entries), 0)
     }
 
     pub(super) fn len(&self) -> usize {
-        self.entries.load().len()
+        self.current.load().entries.len()
     }
 
     pub(super) async fn refresh(&self) -> Result<usize, ProxyIndexError> {
-        let latest = Self::load(&self.client, &self.key).await?;
-        let len = latest.len();
-        self.entries.store(latest.into());
-        Ok(len)
+        let Some(client) = &self.client else {
+            return Ok(self.len());
+        };
+        let started = Instant::now();
+        let _guard = self.sync.lock().await;
+        let prior = self.current.load_full();
+        // 一次完整增量能同时回答所有重叠的未命中。结束后的下一次未命中仍然重新查询。
+        if prior.completed >= started {
+            return prior.status.map(|_| prior.entries.len());
+        }
+        let mut entries = prior.entries.clone();
+        let result = changes(client, &self.key, prior.cursor, &mut entries).await;
+        if result.is_err() {
+            entries = prior.entries.clone();
+        }
+        let len = entries.len();
+        self.current.store(Arc::new(Current {
+            entries,
+            cursor: result.unwrap_or(prior.cursor),
+            completed: Instant::now(),
+            status: result.map(|_| ()),
+        }));
+        result.map(|_| len)
     }
 
     pub(super) async fn lookup(
         &self,
         hash: StoreHash,
+        ttl: Duration,
     ) -> Result<Option<IndexEntry>, ProxyIndexError> {
-        if let Some(entry) = self.entries.load().get(&hash) {
-            return Ok(Some(entry.clone()));
+        {
+            let state = self.current.load();
+            if state.status.is_ok()
+                && state.completed.elapsed() < ttl
+                && let Some(entry) = state.entries.get(&hash)
+            {
+                return Ok(Some(entry.as_ref().clone()));
+            }
         }
-        // CI 不缓存未命中。只补查指定路径，查询失败时禁止回源。
-        let Some(artifact) = self
-            .client
-            .lookup(hash.clone())
-            .await
-            .map_err(|_| Unavailable)?
-        else {
-            return Ok(None);
-        };
-        let entry = artifact.entry;
-        if verified_content(&entry, &self.key).ok_or(Integrity)?.0 != hash {
-            return Err(Integrity);
-        }
-        Ok(Some(entry))
+        self.refresh().await?;
+        let state = self.current.load();
+        state.status?;
+        Ok(state.entries.get(&hash).map(|entry| entry.as_ref().clone()))
     }
 }

@@ -99,10 +99,10 @@ test('手动查询将筛选表达式按单个参数原样传递', () => {
   const patterns = '*linux* "$HOME" $(echo abc)';
   const result = spawnSync('bash', ['-eu', '-c', 'nixcache() { printf "%s\\n" "$@"; }\n' + script], {
     encoding: 'utf8',
-    env: { MODE: 'filter', PATTERNS: patterns, SYSTEM: 'all', TAG: 'cache-index', LIMIT: '50', FORMAT: 'table' },
+    env: { MODE: 'filter', PATTERNS: patterns, SYSTEM: 'all', LIMIT: '50', GITHUB_SHA: 'sample', NIXCACHE_INPUT_ID_FILE: '/dev/null' },
   });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(result.stdout.trim().split('\n'), [
-    'list', '--target-tag', 'cache-index', '--limit', '50', '--format', 'table', '--patterns', patterns,
+    'list', '--limit', '50', '--format', 'summary', '--patterns', patterns,
   ]);
 });

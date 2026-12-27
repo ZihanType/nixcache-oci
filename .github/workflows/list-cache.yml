@@ -28,30 +28,15 @@ on:
           - 'x86_64-linux'
           - 'aarch64-linux'
           - 'aarch64-darwin'
-      target_tag:
-        description: 'Target OCI tag (default cache-index)'
-        required: false
-        default: 'cache-index'
-        type: string
       limit:
         description: 'Display Item Limit'
         required: false
         default: '50'
         type: string
-      format:
-        description: 'Console Output Format'
-        required: true
-        default: 'table'
-        type: choice
-        options:
-          - 'table'
-          - 'summary'
-          - 'json'
-          - 'paths'
 
 permissions:
   contents: read
-  packages: read
+  id-token: write
 
 jobs:
   list-cache:
@@ -67,16 +52,17 @@ jobs:
       - name: Execute Query
         env:
           NIXCACHE_REPO: ${{ github.repository }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NIXCACHE_METADATA_URL: ${{ vars.NIXCACHE_METADATA_URL }}
+          NIXCACHE_PUBLIC_KEY: ${{ vars.NIXCACHE_PUBLIC_KEY }}
+          NIXCACHE_INPUT_ID_FILE: ${{ runner.temp }}/input-id
           MODE: ${{ inputs.view_mode }}
           PATTERNS: ${{ inputs.patterns }}
           SYSTEM: ${{ inputs.system }}
-          TAG: ${{ inputs.target_tag || 'cache-index' }}
           LIMIT: ${{ inputs.limit || '50' }}
-          FORMAT: ${{ inputs.format || 'table' }}
         shell: bash
         run: |
-          args=(--target-tag "$TAG" --limit "$LIMIT" --format "$FORMAT")
+          printf '%s' "$GITHUB_SHA" > "$NIXCACHE_INPUT_ID_FILE"
+          args=(--limit "$LIMIT" --format summary)
           if [[ -n "$SYSTEM" && "$SYSTEM" != "all" ]]; then
             args+=(--system "$SYSTEM")
           fi

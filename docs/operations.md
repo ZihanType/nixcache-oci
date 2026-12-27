@@ -131,7 +131,7 @@ Action 通过 `NIXCACHE_BUILD_SESSION` 给出私有会话目录。读取其中 `
 
 捕获时需提供非空的 `input-id-file`，CLI 协调发布时使用 `NIXCACHE_INPUT_ID` 和 `NIXCACHE_EXPECT_SYSTEMS`，并通过 `NIXCACHE_RECEIPT_ATTEMPTS` 核对每份回执的来源尝试。每个参与平台必须恰有一份带构建证据和独立探针的回执，首次发布也一样。工具核对本轮与已发布内容。相同哈希下的完整路径、NAR 散列、未压缩大小或引用集合冲突会拒绝整轮发布。复用早先尝试的回执时额外检查归档。输入变化、回执过时或归档失效时应整轮重建。
 
-生产入口为 `cache-index`。同一 OCI 清单依次引用 v10 根索引、v2 账本层及 32 个逻辑分片中非空的内容层。读取端不下载账本。元数据采用带字段名的 MessagePack 和 Zstandard 压缩，回执仍为 JSON。纯续期不重写未变化的分片。
+代理启动时从 Worker 分页读取完整的 D1 生产索引，追赶读取期间的变更，再保存独立的构建前覆盖率基线。后续未命中、命中过期（默认 300 秒）或显式刷新会同步新增、修改和删除。重叠的未命中共享一次同步，新的查询仍可立即看到新发布的路径。所有变更验签完成后才切换内存索引。服务故障或验签失败都会阻止回源。
 
 提交后，工具按标签读回清单并核对本次写入的 SHA-256。若仍读到上一版或 404，依次等待 1、2、4 秒后重读，不重复写入。持续不一致会报错并列出预期与实读摘要。GC 在确认逻辑移除前不会删除 NAR 版本。若删除后无法确认最终账本，请先用 `gc --dry-run` 检查当前状态。
 
@@ -148,22 +148,34 @@ nixcache verify --receipt receipt.json --to "file://$destination"
 
 ## 个人设备
 
-每台设备在 GitHub 创建独立的经典 PAT，仅授予 `read:packages`，账号需能读目标包。macOS 使用钥匙串，Linux 需要已解锁的 Secret Service 和 `secret-tool`。只在隐藏提示里输入令牌。
+管理员在可信终端登录 `cf`，指定已迁移的 D1 数据库 UUID。为每台设备选择独立名称，用英文字母、数字、点、下划线和连字符，首字符不能是连字符。
+
+```fish
+set -lx NIXCACHE_D1_ID "$database_uuid"
+nixcache device register laptop
+nixcache device list
+```
+
+`register` 在本机生成长期有效的令牌，只在成功登记时输出一次。请私下交给对应设备，避免把输出写进日志。D1 仅保存设备名、登记时间和校验值。令牌遗失时在管理端运行 `nixcache device revoke laptop` 后重新登记。撤销会使该设备后续的 Worker 认证失败，其他设备仍可使用。普通设备无需 `cf` 或数据库权限。
+
+每台设备在 GitHub 创建独立的经典 PAT，仅授予 `read:packages`，账号需能读目标包。核实服务地址和公钥后，只在隐藏提示里依次输入设备令牌和 PAT。两项权限都验证成功后，macOS 使用钥匙串，Linux 使用已解锁的 Secret Service 和 `secret-tool`。更换元数据服务地址后需重新登录。
 
 ```fish
 set -lx NIXCACHE_REPO owner/repo
+set -lx NIXCACHE_METADATA_URL https://metadata.example.org
+set -lx NIXCACHE_PUBLIC_KEY "$trusted_key"
 nixcache auth login
 nixcache auth status
 nixcache proxy --personal --trusted-key "$NIXCACHE_PUBLIC_KEY" --segments disk --partial-dir "$partial_dir" --disk-limit-mib "$limit_mib" --partial-ttl-hours "$ttl_hours"
 ```
 
-通过 `--trusted-key` 提供独立核对的私有缓存公钥。官方上游使用 Nix 官方公钥。索引、分片、签名和分段归档校验失败都会停止，不能选择回源。
+通过 `--trusted-key` 提供独立核对的私有缓存公钥。官方上游使用 Nix 官方公钥。索引、签名和分段归档校验失败都会停止，不能选择回源。
 
 包装器为每次受保护的命令分配独立的回环地址前缀 `/_runs/<标识>`，命令和构建前钩子读取同一个状态。其他命令刷新索引不会清除本次故障。退出时释放本次状态。标识不含凭据，访问仍使用本地认证。原生 CI 代理不使用这项机制。
 
 注销会尝试删除系统凭据、撤销本地会话、清理下载残片。失败时逐项报告，重新运行 `nixcache auth logout` 可重试全部操作。
 
-个人代理仅监听 127.0.0.1。让 Nix 的用户配置使用 `http://127.0.0.1:37515` 和 `netrc-file = /用户主目录/.cache/nixcache-proxy/owner/repo/local-37515.netrc`。仓库名小写。监听时生成的 0600 文件只含本地随机口令。用已知的缓存公钥配置信任，保留签名检查。不要把私有代理配置给所有用户。切换凭据后服务管理器需重启代理。临时代理可以向 `--personal --token-stdin` 传匿名管道，凭据不写入系统凭据库。使用同一用户的 netrc 向 `/_refresh` 发 POST 强制访问生产索引，GET `/_status` 读取会话内的归档字节计数和连接状态。
+个人代理仅监听 127.0.0.1。让 Nix 的用户配置使用 `http://127.0.0.1:37515` 和 `netrc-file = /用户主目录/.cache/nixcache-proxy/owner/repo/local-37515.netrc`。仓库名小写。监听时生成的 0600 文件只含本地随机口令。用已知的缓存公钥配置信任，保留签名检查。不要把私有代理配置给所有用户。切换凭据后服务管理器需重启代理。临时代理可以向 `--personal --token-stdin` 传匿名管道，第一行是设备令牌，第二行是 GHCR PAT，仅供本次进程使用。使用同一用户的 netrc 向 `/_refresh` 发 POST 强制访问生产索引，GET `/_status` 读取会话内的归档字节计数和连接状态。
 
 要禁止某次构建从官方缓存替代，将 Nix 的 `substituters` 整项替换为 `http://127.0.0.1:37515/private`。此入口只查询私有索引，缺包时返回 404，不向上游发送路径哈希或下载归档。Nix 仍可本地编译。也可以给代理传 `--upstream ""`，让普通入口也关闭回源。
 
@@ -171,7 +183,7 @@ nixcache proxy --personal --trusted-key "$NIXCACHE_PUBLIC_KEY" --segments disk -
 
 压缩后至少 8 MiB 的归档每段 2 MiB，单文件最多 8 路，每个进程合计 16 路。每段最多重试 5 次。目录模式按整份压缩归档预留配额，在预留时清理过期残片，并优先回收空闲最久的残片。超过上限、存储不可用或相同内容正在下载时改用进程内存。完整归档校验后删除残片。
 
-`nixcache cache clean` 清理该仓库在本机各目录的闲置残片，跳过正在下载的归档。它不清理 Nix store、索引、凭据或远端缓存。`nixcache auth logout` 注销本机凭据、结束代理会话并清理残片。退役设备还应在 GitHub 撤销对应令牌。两条命令都可以显式传入 `--repo owner/repo`。
+`nixcache cache clean` 清理该仓库在本机各目录的闲置残片，跳过正在下载的归档。它不清理 Nix store、索引、凭据或远端缓存。`nixcache auth logout` 注销本机凭据、结束代理会话并清理残片。退役设备还应在管理端撤销设备授权，并在 GitHub 撤销对应 PAT。两条命令都可以显式传入 `--repo owner/repo`。
 
 ## 历史报告
 
@@ -194,7 +206,7 @@ nixcache list --older-than 7d
 nixcache gc --retention-days 3 --dry-run --report-format human
 ```
 
-`list` 按索引信息筛选，GC 以账本中的最近成功发布时间为准。重复成功发布会续期，读取不续期。超过指定天数才过期，仍有活跃引用的归档会保留。删除失败或超出 `--max-deletions` 的记录留待下次继续。预览结果确认后再移除 `--dry-run`。
+`list` 使用设备令牌读取 Worker 的签名索引。GitHub Actions 使用 OIDC 读取，只输出汇总。GC 以账本中的最近成功发布时间为准。重复成功发布会续期，读取不续期。超过指定天数才过期，仍有活跃引用的归档会保留。删除失败或超出 `--max-deletions` 的记录留待下次继续。预览结果确认后再移除 `--dry-run`。
 
 [GC Action](../actions/gc/action.yml) 默认将 `${{ github.token }}` 传给 CLI 的 `GITHUB_TOKEN`，调用方可省略 `with.github-token`。运行 GC 的任务需要 `packages: write`。要[删除包版本](https://docs.github.com/en/packages/learn-github-packages/deleting-and-restoring-a-package#packages-api-support)，还要在包的 Manage Actions access 中确认调用仓库拥有 Admin 权限。单独传入的 `artifact-key` 用于加密报告和诊断。
 

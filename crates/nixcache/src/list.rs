@@ -1,17 +1,15 @@
 use std::{collections::HashMap, env};
 
 use nixcache_core::{CacheQueryResult, SortBy, SortOrder, evaluate_cache_query};
-use nixcache_ghcr::{RegistryCredentials, create_tokio_reqwest_client};
 use serde::{Deserialize, Serialize};
-use tokio::fs;
+use tokio::{fs::OpenOptions, io::AsyncWriteExt};
 use tracing::info;
 
 use crate::{
     error::BuilderError,
     nix::resolve_flake_output_hashes,
     options::{ListArgs, OutputFormat},
-    progress::Progress,
-    snapshot::Snapshot,
+    server::read_index,
     summary::write_list_step_summary,
 };
 
@@ -60,7 +58,6 @@ pub struct ListItemDto {
 /// 综合列表查询摘要报告
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheListSummaryReport {
-    pub target_tag: String,
     pub registry: String,
     pub repo: String,
     pub total_entries: usize,
@@ -78,8 +75,8 @@ pub fn format_table(
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "\n📦 NixCache Build Cache Inspector: {}/{} [Tag: {}]\n",
-        report.registry, report.repo, report.target_tag
+        "\n📦 NixCache Build Cache Inspector: {}/{}\n",
+        report.registry, report.repo
     ));
     out.push_str(&format!(
         "📊 Total: {} entries ({}) | Matched: {} entries ({})\n",
@@ -162,10 +159,7 @@ pub fn format_table(
 
 pub fn format_summary(report: &CacheListSummaryReport) -> String {
     let mut out = String::new();
-    out.push_str(&format!(
-        "Cache Summary [{} / tag: {}]:\n",
-        report.repo, report.target_tag
-    ));
+    out.push_str(&format!("Cache Summary [{}]:\n", report.repo));
     out.push_str(&format!("- Total Entries: {}\n", report.total_entries));
     out.push_str(&format!(
         "- Total Volume: {} ({} bytes)\n",
@@ -199,38 +193,33 @@ pub fn format_summary(report: &CacheListSummaryReport) -> String {
 async fn append_github_output(key: &str, value: &str) {
     if let Ok(file_path) = env::var("GITHUB_OUTPUT")
         && !file_path.trim().is_empty()
-    {
-        let line = format!("{}={}\n", key, value);
-        let _ = fs::OpenOptions::new()
+        && let Ok(mut file) = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&file_path)
-            .await;
-        let _ = fs::write(&file_path, line).await;
+            .open(file_path)
+            .await
+    {
+        let line = format!("{key}={value}\n");
+        let _ = file.write_all(line.as_bytes()).await;
     }
 }
 
 /// 执行构建缓存查询、列表与统计工作流
-pub async fn run_list(
-    args: &ListArgs,
-    repo: &str,
-    registry: &str,
-    credentials: impl Into<RegistryCredentials>,
-) -> Result<(), BuilderError> {
-    // 在访问 GHCR 或进入整包清理分支前拒绝无效时间。
+pub async fn run_list(args: &ListArgs, repo: &str, registry: &str) -> Result<(), BuilderError> {
+    // 在访问元数据服务前拒绝无效时间。
     args.selector.resolve_time_filter()?;
-    let target_tag = args.resolve_target_tag();
-    let format = args.resolve_format();
+    let ci = env::var_os("GITHUB_ACTIONS").is_some();
+    let format = if ci {
+        OutputFormat::Summary
+    } else {
+        args.resolve_format()
+    };
     let sort_by = args.resolve_sort_by();
     let sort_order = args.resolve_sort_order();
     let limit = args.resolve_limit();
     let details = args.resolve_details();
 
-    let oci = create_tokio_reqwest_client(registry, repo, credentials, true, Default::default())?;
-
-    let all_entries = Snapshot::load(&oci, &target_tag, &Progress::default())
-        .await?
-        .entries;
+    let all_entries = read_index(repo).await?;
 
     // 动态解析 Flake 输出 StoreHash (若有指定)
     let mut extra_hashes = Vec::new();
@@ -317,7 +306,6 @@ pub async fn run_list(
     };
 
     let report = CacheListSummaryReport {
-        target_tag: target_tag.clone(),
         registry: registry.to_string(),
         repo: repo.to_string(),
         total_entries,
@@ -360,6 +348,10 @@ pub async fn run_list(
     append_github_output("total_size_bytes", &total_bytes.to_string()).await;
     append_github_output("matched_count", &matched_entries.to_string()).await;
     append_github_output("matched_size_bytes", &matched_bytes.to_string()).await;
+    if ci {
+        write_list_step_summary(&report, "已隐藏", &[]).await;
+        return Ok(());
+    }
     if let Ok(entries_json) = serde_json::to_string(&displayed_items) {
         append_github_output("entries_json", &entries_json).await;
     }
@@ -398,7 +390,6 @@ mod tests {
         );
 
         let report = CacheListSummaryReport {
-            target_tag: "cache-index".to_string(),
             registry: "ghcr.io".to_string(),
             repo: "owner/repo".to_string(),
             total_entries: 1,

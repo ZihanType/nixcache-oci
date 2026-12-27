@@ -6,6 +6,7 @@ use nixcache::{
     artifact,
     capture::{CaptureOptions, run_capture},
     cli::{Cli, Commands},
+    device,
     init::{check_private_package, initialize_cache},
     inventory::{self, probe},
     list::run_list,
@@ -58,12 +59,18 @@ async fn run() -> Result<(), Box<dyn Error>> {
             | Commands::Publish { .. }
             | Commands::PublishStatus { .. }
             | Commands::PublishClose { .. }
-    ) || (matches!(cli.command, Commands::Proxy(_)) && MetadataClient::configured());
+            | Commands::List(_)
+            | Commands::Probe { .. }
+            | Commands::Proxy(_)
+            | Commands::Auth(_)
+            | Commands::Device(_)
+    );
     if !metadata {
         fmt::init();
     }
     OciTargetArgs::validate_environment()?;
-    if matches!(&cli.command, Commands::Promote(_)) && env::var_os("NIXCACHE_TARGET_TAG").is_some()
+    if matches!(&cli.command, Commands::Promote(_) | Commands::List(_))
+        && env::var_os("NIXCACHE_TARGET_TAG").is_some()
     {
         return Err(CliError::RemovedSetting("NIXCACHE_TARGET_TAG").into());
     }
@@ -85,6 +92,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
 
     match cli.command {
+        Commands::Device(args) => device::run(args)?,
         Commands::Auth(args) => server::authenticate(args).await?,
         Commands::Cache(args) => server::clean(args)?,
         Commands::Artifact(command) => artifact::run(command)?,
@@ -209,9 +217,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
             .await?;
         }
         Commands::List(args) => {
-            let (repo, registry, credentials) = args.oci.authenticated(&args.auth).await?;
+            let (repo, registry) = args.oci.resolve()?;
 
-            if let Err(e) = run_list(&args, &repo, &registry, credentials).await {
+            if let Err(e) = run_list(&args, &repo, &registry).await {
                 eprintln!("Cache list failed: {}", e);
                 process::exit(1);
             }

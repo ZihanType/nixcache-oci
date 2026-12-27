@@ -1,4 +1,4 @@
-use std::{env, path::PathBuf};
+use std::env;
 
 use clap::Args;
 
@@ -19,15 +19,6 @@ pub struct CachePolicyArgs {
         help = "Baseline index TTL in seconds [env: NIXCACHE_BASELINE_TTL, NIXCACHE_INDEX_TTL]"
     )]
     pub baseline_ttl: Option<u64>,
-
-    #[arg(long, help = "Baseline production tag [env: NIXCACHE_BASELINE_TAG]")]
-    pub baseline_tag: Option<String>,
-
-    #[arg(
-        long,
-        help = "Directory to store cache index [env: NIXCACHE_INDEX_DIR]"
-    )]
-    pub index_dir: Option<PathBuf>,
 }
 
 impl CachePolicyArgs {
@@ -53,59 +44,27 @@ impl CachePolicyArgs {
             .or_else(|| Env::parse_first(&["NIXCACHE_BASELINE_TTL", "NIXCACHE_INDEX_TTL"]))
             .unwrap_or(DEFAULT_BASELINE_TTL)
     }
-
-    /// 解析 Baseline 标签
-    pub fn resolve_baseline_tag(&self) -> String {
-        self.baseline_tag
-            .as_deref()
-            .and_then(Env::non_empty_str)
-            .map(|s| s.to_string())
-            .or_else(|| Env::get("NIXCACHE_BASELINE_TAG"))
-            .unwrap_or_else(|| DEFAULT_BASELINE_TAG.to_string())
-    }
-
-    /// 解析快照路径（默认 /tmp/nixcache-snapshot-before.txt）
-    pub fn resolve_index_dir(&self, repo: &str) -> PathBuf {
-        if let Some(dir) = self.index_dir.as_deref().and_then(Env::non_empty_path) {
-            return dir.to_path_buf();
-        }
-        if let Some(dir) = Env::get_path_first(&["NIXCACHE_INDEX_DIR", "CACHE_DIRECTORY"]) {
-            return dir;
-        }
-
-        let home = Env::get_first(&["HOME"]).unwrap_or_else(|| ".".to_string());
-        PathBuf::from(home)
-            .join(".cache")
-            .join("nixcache-proxy")
-            .join(repo.replace('/', "--"))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::env;
 
-    use super::{
-        CachePolicyArgs, DEFAULT_BASELINE_TAG, DEFAULT_BASELINE_TTL, DEFAULT_UPSTREAM_CACHE,
-    };
+    use super::{CachePolicyArgs, DEFAULT_BASELINE_TTL, DEFAULT_UPSTREAM_CACHE};
 
     #[test]
     fn test_cache_policy_defaults_and_env() {
         let empty = CachePolicyArgs::default();
         assert_eq!(empty.resolve_upstream(), DEFAULT_UPSTREAM_CACHE);
         assert_eq!(empty.resolve_baseline_ttl(), DEFAULT_BASELINE_TTL);
-        assert_eq!(empty.resolve_baseline_tag(), DEFAULT_BASELINE_TAG);
         unsafe {
             env::set_var("NIXCACHE_INDEX_TTL", "600");
-            env::set_var("NIXCACHE_BASELINE_TAG", "prod-v1");
         }
 
         assert_eq!(empty.resolve_baseline_ttl(), 600);
-        assert_eq!(empty.resolve_baseline_tag(), "prod-v1");
 
         unsafe {
             env::remove_var("NIXCACHE_INDEX_TTL");
-            env::remove_var("NIXCACHE_BASELINE_TAG");
         }
     }
 }

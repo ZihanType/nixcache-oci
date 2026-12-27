@@ -42,7 +42,7 @@ start_proxy() {
   fi
   umask 077
   set --
-  if [[ -n "${NIXCACHE_BUILD_TARGETS-}" || -n "${NIXCACHE_INPUT_ID_FILE-}" ]]; then
+  if [[ -n "${NIXCACHE_BUILD_TARGETS-}" ]]; then
     if [[ ! -s "${NIXCACHE_BUILD_TARGETS-}" || ! -s "${NIXCACHE_INPUT_ID_FILE-}" ]]; then
       echo '启用构建通知需要同时提供本轮目标清单和输入标识文件。' >&2
       return 1
@@ -52,7 +52,7 @@ start_proxy() {
     set -- --build-targets "$NIXCACHE_BUILD_TARGETS" --build-session "$NIXCACHE_BUILD_SESSION"
   fi
   NIXCACHE_INPUT_ID="${NIXCACHE_INPUT_ID-}" nixcache proxy --repo "$NIXCACHE_REPO" "$@" \
-    --listen 127.0.0.1 --port "$port" --index-dir "$RUNNER_TEMP/nixcache-index" \
+    --listen 127.0.0.1 --port "$port" \
     --upstream "${NIXCACHE_PROXY_UPSTREAM-}" \
     > "$log" 2>&1 &
   backend_pid=$!

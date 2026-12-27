@@ -27,6 +27,7 @@ let
   run = pkgs.writeShellScript "nixcache-serve" ''
     set -eu
     ${lib.optionalString linux "export PATH=${lib.makeBinPath [ pkgs.libsecret ]}:$PATH"}
+    export NIXCACHE_METADATA_URL=${lib.escapeShellArg policy.metadataUrl}
     set -- ${lib.getExe tool} proxy --personal --trusted-key ${lib.escapeShellArg policy.publicKey} --repo ${lib.escapeShellArg repo} --port ${port} --upstream ${
       lib.escapeShellArg (if policy.allowUpstream then upstream else "")
     }
@@ -64,6 +65,7 @@ let
       upstream
       port
       (toString policy.temporaryPort)
+      policy.metadataUrl
     ]
   );
   control = pkgs.writeShellScript "nix-cache-control" ''
@@ -81,6 +83,8 @@ let
     exec ${pkgs.bash}/bin/bash ${./cache-control.sh} --profile-file ${profile} "$@"
   '';
   client = pkgs.writeShellScriptBin "nixcache" ''
+    export NIXCACHE_METADATA_URL=${lib.escapeShellArg policy.metadataUrl}
+    export NIXCACHE_PUBLIC_KEY=${lib.escapeShellArg policy.publicKey}
     case "''${1:-}" in
       exec|exec-temporary) exec ${control} "$@" ;;
       -h|--help)
@@ -107,6 +111,10 @@ in
     repo = lib.mkOption {
       type = lib.types.strMatching "[A-Za-z0-9-]+/[A-Za-z0-9_.-]+";
       description = "具有读取权限的 owner/repo。";
+    };
+    metadataUrl = lib.mkOption {
+      type = lib.types.strMatching "https://[^/?#[:space:]]+/?";
+      description = "提供生产索引的 Worker 地址。";
     };
     publicKey = lib.mkOption {
       type = lib.types.singleLineStr;
@@ -189,7 +197,7 @@ in
         programs.fish.functions = lib.mkIf config.programs.fish.enable {
           nix = lib.mkIf policy.wrapNix { body = "${guardedNix}/bin/nix $argv"; };
           nix_cache_clean.body = "${lib.getExe tool} cache clean --repo ${lib.escapeShellArg repo}";
-          nix_cache_auth.body = "${lib.getExe tool} auth $argv --repo ${lib.escapeShellArg repo}";
+          nix_cache_auth.body = "${lib.getExe client} auth $argv --repo ${lib.escapeShellArg repo}";
         };
       }
       (lib.mkIf linux {

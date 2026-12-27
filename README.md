@@ -34,7 +34,7 @@ and nixcache promote --receipt receipt.json
 
 只有缓存存储格式改变时，才按[操作手册](docs/operations.md#从旧版切换)清空旧包、原名重建。整包删除需要单独预览和确认，`init` 不会清空已有缓存。
 
-在终端中运行 `nixcache proxy --repo owner/repo` 启动前台只读代理。默认地址为 `http://127.0.0.1:37515`。客户端需要信任你配置的 Nix 公钥。
+[个人设备](docs/operations.md#个人设备)设置 `NIXCACHE_REPO`、`NIXCACHE_METADATA_URL` 和 `NIXCACHE_PUBLIC_KEY` 后，运行 `nixcache auth login` 验证并保存本机 Worker 只读令牌和 GHCR 只读 PAT。运行 `nixcache proxy --personal --trusted-key "$NIXCACHE_PUBLIC_KEY" --segments memory` 启动前台代理。默认地址为 `http://127.0.0.1:37515`。客户端需配置信任的缓存公钥和本地 netrc。
 
 ## 工作流
 

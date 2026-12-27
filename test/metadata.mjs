@@ -39,7 +39,7 @@ test('受信作业取得短期身份并读取空索引，只输出条目数', as
   const metadata = await endpoint(t, (req, res) => {
     assert.equal(req.url, '/v1/index');
     assert.equal(req.headers.authorization, 'Bearer ' + token);
-    res.end(JSON.stringify({ entries: [] }));
+    res.end(JSON.stringify({ entries: [], cursor: 0 }));
   });
   const run = await client(t, issuer, metadata);
   assert.deepEqual(await run(), { stdout: '{"entries":0}\n', stderr: '' });

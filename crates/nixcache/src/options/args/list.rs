@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     env::Env,
-    options::{AuthTokenArgs, CacheSelectorArgs, DEFAULT_BASELINE_TAG, OciTargetArgs},
+    options::{CacheSelectorArgs, OciTargetArgs},
 };
 
 /// 输出格式枚举
@@ -26,13 +26,7 @@ pub struct ListArgs {
     pub oci: OciTargetArgs,
 
     #[command(flatten)]
-    pub auth: AuthTokenArgs,
-
-    #[command(flatten)]
     pub selector: CacheSelectorArgs,
-
-    #[arg(long, help = "Target OCI tag to inspect [env: NIXCACHE_TARGET_TAG]")]
-    pub target_tag: Option<String>,
 
     #[arg(
         long,
@@ -65,15 +59,6 @@ pub struct ListArgs {
 }
 
 impl ListArgs {
-    pub fn resolve_target_tag(&self) -> String {
-        self.target_tag
-            .as_deref()
-            .and_then(Env::non_empty_str)
-            .map(|s| s.to_string())
-            .or_else(|| Env::get("NIXCACHE_TARGET_TAG"))
-            .unwrap_or_else(|| DEFAULT_BASELINE_TAG.to_string())
-    }
-
     pub fn resolve_format(&self) -> OutputFormat {
         if let Some(env_fmt) = Env::get("NIXCACHE_OUTPUT_FORMAT") {
             match env_fmt.to_ascii_lowercase().as_str() {
@@ -140,7 +125,6 @@ mod tests {
     #[test]
     fn test_list_args_resolution() {
         let args = ListArgs {
-            target_tag: Some("run-123456".to_string()),
             format: OutputFormat::Json,
             sort_by: Some("size".to_string()),
             sort_order: Some("asc".to_string()),
@@ -149,7 +133,6 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(args.resolve_target_tag(), "run-123456");
         assert_eq!(args.resolve_format(), OutputFormat::Json);
         assert_eq!(args.resolve_sort_by(), SortBy::NarSize);
         assert_eq!(args.resolve_sort_order(), SortOrder::Asc);

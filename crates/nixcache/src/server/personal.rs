@@ -23,17 +23,21 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use clap::{Args, Subcommand};
-use nixcache_ghcr::RegistryCredentials;
+use nixcache_core::metadata::device_verifier;
+use nixcache_ghcr::{
+    OciClient, RegistryCredentials, ReqwestTransport, create_tokio_reqwest_client,
+};
 use ring::rand::{SecureRandom, SystemRandom};
 use rpassword::prompt_password;
 use tempfile::NamedTempFile;
 use tokio::time::sleep;
 use zeroize::Zeroizing;
 
-use super::{CacheIndex, CascadingProxyConfig, ProxyError, ProxyIndexError, partial};
-use crate::{credentials, options::OciTargetArgs};
+use super::{LiveIndex, ProxyError, ProxyIndexError, partial};
+use crate::{credentials, env::Env, metadata::ReadClient, options::OciTargetArgs};
 
-const SERVICE: &str = "org.nixos.nixcache.ghcr";
+const GHCR: &str = "org.nixos.nixcache.ghcr";
+const METADATA: &str = "org.nixos.nixcache.metadata";
 const LOCKED: ProxyError =
     ProxyError::Personal("读取凭据不可用，请解锁系统凭据库或运行 nixcache auth login");
 
@@ -84,31 +88,108 @@ pub fn clean(args: CacheArgs) -> Result<(), ProxyError> {
     Ok(())
 }
 
-fn stored(repo: &str) -> Result<Zeroizing<String>, ProxyError> {
-    let bytes = credentials::load(SERVICE, repo).map_err(|_| LOCKED)?;
-    Ok(Zeroizing::new(
-        str::from_utf8(&bytes)
-            .map_err(|_| LOCKED)?
-            .trim()
-            .to_owned(),
-    ))
+pub(super) fn reader(repo: &str) -> Result<ReadClient, ProxyError> {
+    let token = stored(METADATA, repo)?;
+    if device_verifier(&token).is_none() {
+        return Err(LOCKED);
+    }
+    ReadClient::device(repo, token).map_err(|error| ProxyIndexError::Metadata(error).into())
 }
 
-pub(super) fn read(repo: &str, pipe: bool) -> Result<RegistryCredentials, ProxyError> {
-    let token = if pipe {
+fn stored(service: &str, repo: &str) -> Result<Zeroizing<String>, ProxyError> {
+    let bytes = credentials::load(service, repo).map_err(|_| LOCKED)?;
+    let value = str::from_utf8(&bytes).map_err(|_| LOCKED)?.trim();
+    // 配置切换不能把原设备令牌带给另一个服务。注销仍按仓库名清理旧凭据。
+    let token = if service == METADATA {
+        let (origin, token) = value.split_once('\n').ok_or(LOCKED)?;
+        if origin != worker_address()? {
+            return Err(ProxyError::Personal(
+                "元数据服务地址已变更，请核实后重新登录",
+            ));
+        }
+        token
+    } else {
+        value
+    };
+    Ok(Zeroizing::new(token.to_owned()))
+}
+
+fn worker_address() -> Result<String, ProxyError> {
+    let address = Env::get("NIXCACHE_METADATA_URL").ok_or(LOCKED)?;
+    Ok(address.trim_end_matches('/').to_owned())
+}
+
+pub(super) struct Secrets {
+    worker: Zeroizing<String>,
+    pat: Zeroizing<String>,
+}
+
+impl Secrets {
+    fn validate(self) -> Result<Self, ProxyError> {
+        if device_verifier(&self.worker).is_none() {
+            return Err(ProxyError::Personal("元数据读取令牌格式无效"));
+        }
+        if self.pat.is_empty()
+            || self.pat.starts_with("nco1_")
+            || self.pat.contains(char::is_whitespace)
+        {
+            return Err(ProxyError::Personal("GHCR 只读令牌格式无效"));
+        }
+        Ok(self)
+    }
+
+    pub(super) fn credentials(&self) -> RegistryCredentials {
+        RegistryCredentials::new(self.pat.as_str())
+    }
+
+    pub(super) async fn open(
+        &self,
+        repo: &str,
+        key: String,
+        oci: &OciClient<ReqwestTransport>,
+    ) -> Result<LiveIndex, ProxyError> {
+        let client =
+            ReadClient::device(repo, self.worker.clone()).map_err(ProxyIndexError::Metadata)?;
+        let index = LiveIndex::open(client, key).await?;
+        check_package(oci).await?;
+        Ok(index)
+    }
+}
+
+pub(super) async fn check_package(
+    oci: &OciClient<ReqwestTransport>,
+) -> Result<(), ProxyIndexError> {
+    match oci.manifests().has_initial_marker().await {
+        Ok(true) => Ok(()),
+        Err(error)
+            if matches!(
+                ProxyIndexError::from_read(&error),
+                ProxyIndexError::Integrity
+            ) =>
+        {
+            Err(ProxyIndexError::Integrity)
+        }
+        _ => Err(ProxyIndexError::Archive),
+    }
+}
+
+pub(super) fn read(repo: &str, pipe: bool) -> Result<Secrets, ProxyError> {
+    let input = |service: &str| {
+        if !pipe {
+            return stored(service, repo);
+        }
         if io::stdin().is_terminal() {
             return Err(ProxyError::Personal("临时令牌必须通过管道输入"));
         }
         let mut line = Zeroizing::new(String::new());
         io::stdin().read_line(&mut line).map_err(|_| LOCKED)?;
-        line
-    } else {
-        stored(repo)?
+        Ok(Zeroizing::new(line.trim().to_owned()))
     };
-    if token.trim().is_empty() {
-        return Err(LOCKED);
+    Secrets {
+        worker: input(METADATA)?,
+        pat: input(GHCR)?,
     }
-    Ok(RegistryCredentials::new(token.trim()))
+    .validate()
 }
 
 fn invalidate(index: &Path) -> io::Result<()> {
@@ -160,45 +241,55 @@ pub async fn authenticate(args: AuthArgs) -> Result<(), ProxyError> {
     };
     let (repo, registry) = target.resolve()?;
     if matches!(args.command, Auth::Logout(_)) {
-        let deleted = credentials::delete(SERVICE, &repo).is_ok();
+        let worker = credentials::delete(METADATA, &repo);
+        let pat = credentials::delete(GHCR, &repo);
+        let deleted = worker.is_ok() && pat.is_ok();
         let Ok(index) = directory(&repo) else {
             return logout_result(deleted, false, false);
         };
         let revoked = invalidate(&index).is_ok();
         let cleared = clear_after_logout(&index).await;
         logout_result(deleted, revoked, cleared)?;
-        eprintln!("已注销本机读取凭据并清理残片，远端令牌仍由 GitHub 管理");
+        eprintln!("已注销本机读取凭据并清理残片，未撤销远端设备授权和 GitHub PAT");
         return Ok(());
     }
     let index_dir = directory(&repo)?;
     let login = matches!(args.command, Auth::Login(_));
-    let token = if login {
-        Zeroizing::new(prompt_password("请输入本机 GHCR 只读令牌：").map_err(|_| LOCKED)?)
+    let key = Env::get("NIXCACHE_PUBLIC_KEY").ok_or(ProxyError::Personal("缺少缓存签名公钥"))?;
+    let secrets = if login {
+        Secrets {
+            worker: Zeroizing::new(
+                prompt_password("请输入本机 Worker 只读令牌：").map_err(|_| LOCKED)?,
+            ),
+            pat: Zeroizing::new(prompt_password("请输入本机 GHCR 只读 PAT：").map_err(|_| LOCKED)?),
+        }
+        .validate()?
     } else {
-        stored(&repo)?
+        read(&repo, false)?
     };
-    if token.trim().is_empty() {
-        return Err(LOCKED);
-    }
-    let config = CascadingProxyConfig {
-        repo: repo.clone(),
-        registry,
-        index_dir: index_dir.clone(),
-        ..Default::default()
-    };
-    let index = CacheIndex::with_config(config, RegistryCredentials::new(token.trim()))?;
-    index.force_refresh().await.map_err(|error| match error {
-        ProxyIndexError::Integrity => ProxyError::Index(error),
-        _ => ProxyError::Personal("无法在线读取生产索引，请检查网络、仓库名和 read:packages 权限"),
-    })?;
+    let oci = create_tokio_reqwest_client(
+        &registry,
+        &repo,
+        secrets.credentials(),
+        false,
+        Default::default(),
+    )?;
+    secrets.open(&repo, key, &oci).await?;
     if login {
-        credentials::save(SERVICE, &repo, token.trim().as_bytes()).map_err(|_| LOCKED)?;
-        if stored(&repo)?.as_str() != token.trim() {
-            return Err(LOCKED);
+        for (service, token) in [(METADATA, secrets.worker), (GHCR, secrets.pat)] {
+            let value = if service == METADATA {
+                Zeroizing::new(format!("{}\n{}", worker_address()?, token.as_str()))
+            } else {
+                token.clone()
+            };
+            credentials::save(service, &repo, value.as_bytes()).map_err(|_| LOCKED)?;
+            if stored(service, &repo)? != token {
+                return Err(LOCKED);
+            }
         }
         invalidate(&index_dir).map_err(|_| ProxyError::Personal("旧代理会话撤销失败"))?;
     }
-    eprintln!("{repo} 的生产索引可读");
+    eprintln!("{repo} 的元数据和 GHCR 归档均可读");
     Ok(())
 }
 

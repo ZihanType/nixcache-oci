@@ -34,6 +34,7 @@ use super::{
     download::{Downloads, Source, THRESHOLD},
     error::ProxyIndexError,
     health::ReadHealth,
+    personal::check_package,
 };
 use crate::{receipt::nix32, server::index::CacheIndex};
 
@@ -102,25 +103,12 @@ fn read_failure(health: Option<&Extension<ReadHealth>>, error: &ProxyIndexError)
     StatusCode::BAD_GATEWAY.into_response()
 }
 
-async fn serve_public_key(
-    State(state): State<AppState>,
-    health: Option<Extension<ReadHealth>>,
-) -> impl IntoResponse {
-    let result = match state.index.get_public_key().await {
-        Ok(result) => result,
-        Err(e) => return read_failure(health.as_ref(), &e),
-    };
-    if let Some(pubkey) = result {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("text/x-nix-public-key"),
-        );
-        let body = format!("{}\n", pubkey);
-        (StatusCode::OK, headers, body).into_response()
-    } else {
-        (StatusCode::NOT_FOUND, "No public key configured\n").into_response()
-    }
+async fn serve_public_key(State(state): State<AppState>) -> impl IntoResponse {
+    let key = state.index.public_key();
+    (
+        [(CONTENT_TYPE, "text/x-nix-public-key")],
+        format!("{key}\n"),
+    )
 }
 
 async fn serve_status(
@@ -133,21 +121,20 @@ async fn serve_status(
         .map_or((remote_connected, false), |Extension(h)| {
             (h.connected(remote_connected), h.status().1)
         });
-    let counts = state.index.get_entry_counts().await;
-    let config = state.index.config();
+    let (baseline_entries, total_unique_entries) = state.index.counts();
 
     let status = StatusResponse {
         nar_bytes: traffic.0.load(Ordering::Relaxed),
         remote_connected,
         integrity_error,
         remote_error,
-        registry: state.index.registry().to_string(),
+        registry: state.oci_client.authority().to_string(),
         repo: state.repo.clone(),
-        baseline_entries: counts.baseline_entries,
-        total_unique_entries: counts.total_unique_entries,
-        index_entries: counts.total_unique_entries,
-        index_ttl: config.baseline_ttl.as_secs(),
-        baseline_ttl: config.baseline_ttl.as_secs(),
+        baseline_entries,
+        total_unique_entries,
+        index_entries: total_unique_entries,
+        index_ttl: state.index.ttl.as_secs(),
+        baseline_ttl: state.index.ttl.as_secs(),
         upstream: state.index.upstream_caches().to_vec(),
     };
     (StatusCode::OK, axum::Json(status))
@@ -157,7 +144,15 @@ async fn handle_refresh(
     State(state): State<AppState>,
     health: Option<Extension<ReadHealth>>,
 ) -> impl IntoResponse {
-    match state.index.force_refresh().await {
+    let result = async {
+        let count = state.index.force_refresh().await?;
+        if health.is_some() {
+            check_package(&state.oci_client).await?;
+        }
+        Ok(count)
+    }
+    .await;
+    match result {
         Ok(count) => {
             if let Some(Extension(health)) = health {
                 health.refreshed();
@@ -406,8 +401,12 @@ async fn serve_nar(
         return StatusCode::BAD_GATEWAY.into_response();
     }
 
-    // 回退仅传递范围和条件，不携带客户端凭据。
-    if private.is_some() {
+    // 私有归档文件名含 Store 哈希。即使条目已移除，也不能把旧下载链接转发给上游。
+    if private.is_some()
+        || nar_name
+            .strip_suffix(".nar.zst")
+            .is_some_and(|hash| StoreHash::parse(hash).is_ok())
+    {
         return StatusCode::NOT_FOUND.into_response();
     }
     for cache_url in state.index.upstream_caches() {
@@ -469,17 +468,13 @@ async fn serve_nar(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{collections::HashMap, time::Duration};
 
     use axum::http::Request;
     use http_body_util::BodyExt;
-    use nixcache_core::{
-        CacheIndexRoot, IndexEntry, NarDigest, NarInfoMeta, ShardDataPayload, StoreHash,
-        SystemArch, calculate_shard_id,
-    };
+    use nixcache_core::{IndexEntry, NarDigest, NarInfoMeta, StoreHash, SystemArch};
     use nixcache_ghcr::create_tokio_reqwest_client;
     use serde_json::{Value, from_slice};
-    use tempfile::tempdir;
     use tower::ServiceExt;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -487,21 +482,18 @@ mod tests {
     };
 
     use super::*;
-    use crate::server::index::{CacheIndex, CascadingProxyConfig};
+    use crate::server::{index::CacheIndex, live::LiveIndex};
+
+    fn fixture(upstream: Vec<String>, entries: HashMap<StoreHash, IndexEntry>) -> CacheIndex {
+        CacheIndex::new(
+            LiveIndex::fixture("test-key-1:abcd", entries),
+            upstream,
+            Duration::from_secs(300),
+        )
+    }
 
     async fn personal_router(upstream: String) -> Router {
-        let index = CacheIndex::with_config(
-            CascadingProxyConfig {
-                repo: "test/repo".into(),
-                upstream_caches: vec![upstream],
-                ..Default::default()
-            },
-            "",
-        )
-        .unwrap();
-        index
-            .update_sharded_baseline_in_memory(CacheIndexRoot::new("test/repo", "ghcr.io"), vec![])
-            .await;
+        let index = fixture(vec![upstream], HashMap::new());
         let router = create_router(AppState {
             repo: "test/repo".into(),
             index,
@@ -549,56 +541,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn malformed_root_and_truncated_upstream_reach_the_guard() {
+    async fn truncated_upstream_reaches_the_guard() {
         let server = MockServer::start().await;
-        let dir = tempdir().unwrap();
-        let registry = server.address().to_string();
-        let index = CacheIndex::with_config(
-            CascadingProxyConfig {
-                repo: "test/repo".into(),
-                registry: registry.clone(),
-                index_dir: dir.path().to_owned(),
-                ..Default::default()
-            },
-            "",
-        )
-        .unwrap();
-        let app = ReadHealth::monitor(
-            create_router(AppState {
-                repo: "test/repo".into(),
-                index,
-                oci_client: create_tokio_reqwest_client(
-                    &registry,
-                    "test/repo",
-                    "",
-                    true,
-                    Default::default(),
-                )
-                .unwrap(),
-                http_client: Client::new(),
-            }),
-            "test:key".into(),
-        );
-        Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("invalid manifest"))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let refresh = app
-            .clone()
-            .oneshot(
-                Request::post("/_runs/test/_refresh")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(refresh.status().is_server_error());
-        let state = status(&app, "/_runs/test/_status").await;
-        assert_eq!(state["integrity_error"], true);
-        assert_eq!(state["remote_connected"], false);
-
-        server.reset().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes("short"))
             .expect(1)
@@ -646,19 +590,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_cache_info_endpoint() {
-        let index = CacheIndex::with_config(
-            CascadingProxyConfig {
-                repo: "test/repo".to_string(),
-                upstream_caches: vec!["https://cache.nixos.org".to_string()],
-                ..Default::default()
-            },
-            "",
-        )
-        .unwrap();
-        let mut root = CacheIndexRoot::new("test/repo", "ghcr.io");
-        root.public_key = "test-key-1:abcd".to_string();
-        index.update_sharded_baseline_in_memory(root, vec![]).await;
-
+        let index = fixture(Vec::new(), HashMap::new());
         let state = AppState {
             repo: "test/repo".to_string(),
             index,
@@ -698,20 +630,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_public_key_endpoint_present_and_missing() {
-        let index = CacheIndex::with_config(
-            CascadingProxyConfig {
-                repo: "test/repo".to_string(),
-                upstream_caches: vec![],
-                ..Default::default()
-            },
-            "",
-        )
-        .unwrap();
-        let mut root = CacheIndexRoot::new("test/repo", "ghcr.io");
-        root.public_key = "test-key-1:abcd".to_string();
-        index.update_sharded_baseline_in_memory(root, vec![]).await;
-
+    async fn test_public_key_endpoint() {
+        let index = fixture(Vec::new(), HashMap::new());
         let state = AppState {
             repo: "test/repo".to_string(),
             index: index.clone(),
@@ -743,55 +663,13 @@ mod tests {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let body_str = String::from_utf8_lossy(&body);
         assert_eq!(body_str.trim(), "test-key-1:abcd");
-
-        // Missing key returns 404
-        index
-            .update_sharded_baseline_in_memory(CacheIndexRoot::new("test/repo", "ghcr.io"), vec![])
-            .await;
-        let empty_state = AppState {
-            repo: "test/repo".to_string(),
-            index,
-            oci_client: create_tokio_reqwest_client(
-                "ghcr.io",
-                "test/repo",
-                "",
-                true,
-                Default::default(),
-            )
-            .unwrap(),
-            http_client: Client::new(),
-        };
-        let empty_app = create_router(empty_state);
-
-        let missing_resp = empty_app
-            .oneshot(
-                Request::builder()
-                    .uri("/public-key")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
     async fn test_status_endpoint() {
-        let index = CacheIndex::with_config(
-            CascadingProxyConfig {
-                repo: "test/repo".to_string(),
-                upstream_caches: vec!["https://cache.nixos.org".to_string()],
-                baseline_ttl: Duration::from_secs(300),
-                ..Default::default()
-            },
-            "",
-        )
-        .unwrap();
         let hash1 = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsw").unwrap();
-        let shard_id = calculate_shard_id(&hash1);
-        let mut shard = ShardDataPayload::new(shard_id).unwrap();
-        shard.entries.insert(
+        let mut entries = HashMap::new();
+        entries.insert(
             hash1.clone(),
             IndexEntry {
                 name: "pkg1".to_string(),
@@ -814,11 +692,7 @@ mod tests {
             },
         );
 
-        let root = CacheIndexRoot::new("test/repo", "ghcr.io");
-        index
-            .update_sharded_baseline_in_memory(root, vec![shard])
-            .await;
-
+        let index = fixture(vec!["https://cache.nixos.org".into()], entries);
         let state = AppState {
             repo: "test/repo".to_string(),
             index,
@@ -863,16 +737,6 @@ mod tests {
         let upstream_server = MockServer::start().await;
         let upstream_url = upstream_server.uri();
 
-        let index = CacheIndex::with_config(
-            CascadingProxyConfig {
-                repo: "test/repo".to_string(),
-                upstream_caches: vec![upstream_url],
-                ..Default::default()
-            },
-            "",
-        )
-        .unwrap();
-
         let local_hash = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsw").unwrap();
         let entry = IndexEntry {
             name: "local-pkg".to_string(),
@@ -893,14 +757,10 @@ mod tests {
             origin: None,
         };
         let local_rendered = entry.to_narinfo_string();
-        let shard_id = calculate_shard_id(&local_hash);
-        let mut shard = ShardDataPayload::new(shard_id).unwrap();
-        shard.entries.insert(local_hash.clone(), entry);
-
-        let root = CacheIndexRoot::new("test/repo", "ghcr.io");
-        index
-            .update_sharded_baseline_in_memory(root, vec![shard])
-            .await;
+        let index = fixture(
+            vec![upstream_url],
+            HashMap::from([(local_hash.clone(), entry)]),
+        );
 
         let upstream_narinfo = "StorePath: /nix/store/11111111111111111111111111111111-pkg\nURL: nar/upstream.nar.xz\nNarHash: sha256:000\nNarSize: 10\n";
         Mock::given(method("GET"))
@@ -1005,18 +865,7 @@ mod tests {
     #[tokio::test]
     async fn upstream_failures_are_not_cache_misses() {
         let server = MockServer::start().await;
-        let index = CacheIndex::with_config(
-            CascadingProxyConfig {
-                repo: "test/repo".into(),
-                upstream_caches: vec![server.uri()],
-                ..Default::default()
-            },
-            "",
-        )
-        .unwrap();
-        index
-            .update_sharded_baseline_in_memory(CacheIndexRoot::new("test/repo", "ghcr.io"), vec![])
-            .await;
+        let index = fixture(vec![server.uri()], HashMap::new());
         let app = create_router(AppState {
             repo: "test/repo".into(),
             index,
@@ -1112,22 +961,10 @@ mod tests {
         let upstream_server = MockServer::start().await;
         let upstream_url = upstream_server.uri();
 
-        let index = CacheIndex::with_config(
-            CascadingProxyConfig {
-                registry: oci_host.clone(),
-                repo: "test/repo".to_string(),
-                upstream_caches: vec![upstream_url],
-                ..Default::default()
-            },
-            "",
-        )
-        .unwrap();
-
         let local_hash = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsw").unwrap();
         let digest_str = "3733cd977ff8eb18b987357e22ced99f46097f31ecb239e878ae63760e83e4d5";
-        let shard_id = calculate_shard_id(&local_hash);
-        let mut shard = ShardDataPayload::new(shard_id).unwrap();
-        shard.entries.insert(
+        let mut entries = HashMap::new();
+        entries.insert(
             local_hash.clone(),
             IndexEntry {
                 name: "local-pkg".to_string(),
@@ -1145,10 +982,7 @@ mod tests {
             },
         );
 
-        let root = CacheIndexRoot::new("test/repo", &oci_host);
-        index
-            .update_sharded_baseline_in_memory(root, vec![shard])
-            .await;
+        let index = fixture(vec![upstream_url], entries);
 
         // Mock OCI Blob streaming
         Mock::given(method("GET"))

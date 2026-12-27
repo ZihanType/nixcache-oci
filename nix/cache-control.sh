@@ -14,12 +14,12 @@ ask() {
 }
 credential_help() {
   cat <<'HELP'
-请选择读取私有缓存的凭据方式，GitHub PAT 需要 read:packages 权限。
+请准备本机的 Worker 只读令牌和带 read:packages 权限的 GitHub PAT。
 
-  stored     读取系统凭据库中已保存的 PAT，保留现有代理会话。
-  login      隐藏输入 PAT，验证后写入系统凭据库。
+  stored     读取系统凭据库中已保存的两项凭据，保留现有代理会话。
+  login      隐藏输入两项凭据，验证后写入系统凭据库。
              会撤销旧代理会话，可能中断正在进行的下载。
-  temporary  隐藏输入 PAT，仅供本次临时代理使用，不写入系统凭据库。
+  temporary  隐藏输入两项凭据，仅供本次临时代理使用，不写入系统凭据库。
              常驻代理仍需单独配置凭据。
 HELP
 }
@@ -107,15 +107,16 @@ if [[ -n $profile ]]; then
 else
   [[ -n $config && -f $config ]] || fail '请用 --config 指定缓存配置文件'
   settings=$(run_client eval --raw --file "$config" --apply '
-    c: builtins.concatStringsSep "\n" [ c.repo c.publicKey c.upstream (toString c.port) (toString c.temporaryPort) ]')
+    c: builtins.concatStringsSep "\n" [ c.repo c.publicKey c.upstream (toString c.port) (toString c.temporaryPort) c.metadataUrl ]')
 fi
 {
-  read -r repo; read -r key; read -r official; read -r service_port; read -r temporary_port
+  read -r repo; read -r key; read -r official; read -r service_port; read -r temporary_port; read -r metadata
 } <<< "$settings"
 repo=$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')
 [[ $repo =~ ^[a-z0-9-]+/[a-z0-9_.-]+$ && $repo != */.. && $repo != */. ]] || fail '缓存仓库名无效'
 [[ $service_port =~ ^[0-9]+$ && $temporary_port =~ ^[0-9]+$ && $service_port != "$temporary_port" ]] || fail '回环端口配置无效'
 [[ $official == https://* && -n $key ]] || fail '缺少上游或可信公钥'
+[[ $metadata == https://* ]] || fail '缺少元数据服务地址'
 index="$HOME/.cache/nixcache-proxy/$repo"
 port=$service_port
 pid='' tmp='' active=no
@@ -148,8 +149,18 @@ trap 'exit 130' INT TERM HUP
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/nixcache.XXXXXXXXXXXX")
 run_id=${tmp##*.}
 
+# 代理可能在就绪文件创建前发现签名错误。EX_DATAERR 不能进入允许降级的菜单。
+wait_for_exit() {
+  local code=0
+  wait "$pid" || code=$?
+  pid=
+  [[ $code != 65 ]] || fail '缓存内容校验失败，拒绝回源或编译'
+  return 1
+}
 start_proxy() {
   local -a args
+  local NIXCACHE_METADATA_URL=$metadata NIXCACHE_PUBLIC_KEY=$key
+  export NIXCACHE_METADATA_URL NIXCACHE_PUBLIC_KEY
   args=(proxy --personal --port "$port" --repo "$repo" --trusted-key "$key" --upstream "$official" --segments "$segments")
   if [[ $segments == disk ]]; then
     args+=(--partial-dir "$directory" --disk-limit-mib "$limit" --partial-ttl-hours "$ttl")
@@ -168,20 +179,23 @@ start_proxy() {
       fi ;;
     temporary)
       [[ -t 0 ]] || fail '临时只读令牌须从交互终端隐藏输入'
-      printf '请输入本次部署的只读令牌 ' >&2
-      unset token
-      IFS= read -rs token || exit 1
+      unset worker_token ghcr_pat
+      IFS= read -rsp '请输入本机 Worker 只读令牌 ' worker_token || exit 1
       printf '\n' >&2
-      printf '%s\n' "$token" | "$tmp/nixcache" "${args[@]}" --token-stdin &
+      IFS= read -rsp '请输入本机 GHCR 只读 PAT ' ghcr_pat || exit 1
+      printf '\n' >&2
+      "$tmp/nixcache" "${args[@]}" --token-stdin < <(printf '%s\n%s\n' "$worker_token" "$ghcr_pat") &
       pid=$!
-      unset token ;;
+      unset worker_token ghcr_pat ;;
   esac
   if [[ -z $pid ]]; then "$tmp/nixcache" "${args[@]}" & pid=$!; fi
-  # 留出凭据库解锁及绑定时间，不能接管意外占用端口的服务。
-  for ((i=0;i<100;i++)); do
-    kill -0 "$pid" 2>/dev/null || return 1
+  # 与 CI 刷新超时一致，给完整索引验签留出两分钟。不能接管意外占用端口的服务。
+  for ((i=0;i<1200;i++)); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait_for_exit; return 1
+    fi
     if [[ -f $tmp/ready && -s $netrc ]] && base="$origin" local_request /nix-cache-info >/dev/null; then
-      kill -0 "$pid" 2>/dev/null || return 1
+      kill -0 "$pid" 2>/dev/null || { wait_for_exit; return 1; }
       return 0
     fi
     sleep 0.1

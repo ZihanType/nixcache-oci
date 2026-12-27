@@ -20,10 +20,9 @@ use crate::{
     init::check_private_package,
     nix::filter::NixPathInfoItem,
     options::DEFAULT_BASELINE_TAG,
-    progress::Progress,
     receipt::{check_entry, content, trust},
     retention::{invalid, private_required},
-    snapshot::Snapshot,
+    server::read_index,
 };
 
 // 每页 100 项，沿用历史枚举和同时在途的请求上限。
@@ -45,9 +44,8 @@ pub async fn probe(
     }
     let key = trust(None).await?;
     let system = SystemArch::from(system);
-    let snapshot = Snapshot::load(&oci, DEFAULT_BASELINE_TAG, &Progress::default()).await?;
-    let entry = snapshot
-        .entries
+    let entries = read_index(&repo).await?;
+    let entry = entries
         .values()
         .filter(|e| {
             if e.system != Some(system) {

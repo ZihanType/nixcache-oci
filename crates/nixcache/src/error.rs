@@ -63,6 +63,9 @@ pub enum ProxyDaemonError {
 
 #[derive(Error, Debug)]
 pub enum BuilderError {
+    #[error("{0}")]
+    Read(String),
+
     #[error(transparent)]
     Nix(#[from] NixExecError),
 

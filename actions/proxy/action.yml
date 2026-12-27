@@ -17,7 +17,7 @@ inputs:
     description: 可选，启用本轮构建通知时传入私有目标清单路径
     default: ''
   input-id-file:
-    description: 启用构建通知时传入已核实的本轮输入标识文件路径
+    description: 启动时传入已核实的本轮输入标识文件路径，用于 OIDC 读取
     default: ''
   upstream:
     description: 回退缓存，默认禁用

@@ -66,11 +66,22 @@ class Packages(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         path = unquote(url.path)
         op = self.command
-        if op not in ("HEAD", "GET"):
+        if op not in ("HEAD", "GET") and not path.startswith("/v1/"):
             writes.append((op, path))
         if path in self.official and op == "GET":
             assert not self.headers.get("Authorization")
             return self.reply(200, self.official[path])
+        # 仅旧回执和构建通知夹具用静态签名样本。设备与新发布链始终连接本机真实 Worker。
+        if path == "/issuer" and op == "GET":
+            return self.reply(200, {"value": "local-read"})
+        if path in ("/v1/index", "/v1/changes") and op == "POST":
+            if self.headers.get("Authorization") != "Bearer local-read":
+                return self.reply(401)
+            snapshot = json.loads(Path(env["TEST_READ_FIXTURE"]).read_text())
+            key = snapshot["key"]
+            if path == "/v1/index":
+                return self.reply(200, {"entries": snapshot["entries"], "cursor": 0, "public_key": key})
+            return self.reply(200, {"changes": [], "more": False, "public_key": key})
         if path == "/token":
             if not self.headers.get("Authorization"):
                 if anonymous == "denied" and self.failure != "anonymous":
@@ -80,6 +91,8 @@ class Packages(BaseHTTPRequestHandler):
                 if anonymous == "invalid-token":
                     return self.reply(200, {"token": "invalid\nheader"})
                 return self.reply(200, {"token": "anonymous", "expires_in": 120})
+            if mode == "--personal" and b"invalid-pat" in base64.b64decode(self.headers["Authorization"].split(" ")[1]):
+                return self.reply(401)
             if anonymous == "bad-credentials":
                 return self.reply(401)
             return self.reply(200, {"token": "fixture", "expires_in": 120})
@@ -195,6 +208,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
 
 
     assert "test-ghcr" in subprocess.check_output([binary,"--version"],env=env,text=True)
+    if mode == "--personal":
+        check("init")
+        writes.clear()
+        check_personal_proxy(binary, env, check, writes)
+        assert not writes
+        server.shutdown()
+        sys.exit(0)
     if mode == "--publish-closure":
         from publish_closure import check_publish_closure
         check("init")
@@ -355,6 +375,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     seed_index()
     check("gc", "--retention-days", "3")
     assert not writes
+    legacy = TemporaryDirectory()
+    fixture = Path(legacy.name) / "index.json"
+    local_service = f"http://127.0.0.1:{server.server_port}"
+    env.update(TEST_READ_FIXTURE=str(fixture), ACTIONS_ID_TOKEN_REQUEST_URL=local_service + "/issuer",
+               ACTIONS_ID_TOKEN_REQUEST_TOKEN="local-request", NIXCACHE_METADATA_URL=local_service)
     subprocess.run(["node", Path(__file__).with_name("test-retention.mjs")], env=env, check=True, timeout=240)
     assert not manifests
     # 模拟 public-nix-ci 的首次发布。两个平台共享一个输出，各自必须带独立探针。
@@ -472,9 +497,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         check("publication", "commit", "--input", plan, "--output", record)
         assert tags["cache-index"] == expected != baseline
         writes.clear()
+        fixture.write_text(json.dumps({"key": env["NIXCACHE_PUBLIC_KEY"], "entries": []}))
         check_build_notifications(binary, env)
+        legacy.cleanup()
         assert not writes, "仅核实构建通知不应发起任何注册表写入"
-        check_personal_proxy(binary, env, outputs["dev"], json.loads(manifests[expected])["layers"], blobs)
         writes.clear()
         check("publication", "commit", "--input", plan, "--output", root / "duplicate", success=False)
         assert not writes

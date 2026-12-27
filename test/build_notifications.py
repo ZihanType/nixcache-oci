@@ -62,7 +62,10 @@ def check_build_notifications(binary, env):
         with socket.socket() as port:
             port.bind(("127.0.0.1", 0))
             number = port.getsockname()[1]
-        args = [binary, "proxy", "--index-dir", root / "index", "--port", str(number),
+        identity = root / "input-id"
+        identity.write_text(env["NIXCACHE_INPUT_ID"])
+        env["NIXCACHE_INPUT_ID_FILE"] = str(identity)
+        args = [binary, "proxy", "--port", str(number),
                 "--build-targets", manifest, "--build-session", session]
         def rejected(overrides, plan=registration, extra=()):
             manifest.write_text(json.dumps(plan))
@@ -147,8 +150,6 @@ exec "$REAL_NIX" "$@"
 
         # 再次启动通用 Action 的真实代理会话，先前未实现的产物由本轮 Nix 重新通知。
         action = Path(__file__).resolve().parents[1] / "actions/proxy/session.sh"
-        identity = root / "input-id"
-        identity.write_text(env["NIXCACHE_INPUT_ID"])
         (root / "nixcache").symlink_to(binary)
         wrapper.unlink()
         action_env = dict(env, RUNNER_TEMP=tmp, NIXCACHE_PORT=str(number), NIXCACHE_BUILD_TARGETS=str(manifest),

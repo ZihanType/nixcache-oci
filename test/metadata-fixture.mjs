@@ -78,7 +78,7 @@ export async function localMetadata(t, { sources = [], trustedKey = '', repo = '
     const ready = await fetch(url + '/v1/index').catch(() => null);
     if (ready) {
       await ready.body?.cancel();
-      return { claims, issuer, url, requestToken };
+      return { claims, issuer, url, requestToken, state, database, cwd, cf, env };
     }
     await delay(100);
   }

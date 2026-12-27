@@ -49,8 +49,26 @@ impl BuildIdentity {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+#[serde(untagged)]
+pub enum Reader {
+    Actions(BuildIdentity),
+    Device { repo: String },
+}
+
+/// 256 位随机数的无填充 base64url 正文固定为 43 字符。防止误将 PAT 发给 Worker。
+pub fn device_verifier(token: &str) -> Option<String> {
+    let body = token.strip_prefix("nco1_")?;
+    (body.len() == 43
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+    .then(|| hex(&Sha256::digest(token.as_bytes())))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct IndexRequest {
-    pub identity: BuildIdentity,
+    pub identity: Reader,
     pub after: Option<StoreHash>,
     pub limit: Option<u16>,
 }
@@ -58,11 +76,15 @@ pub struct IndexRequest {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct IndexPage {
+    pub cursor: Option<u64>,
+    pub public_key: Option<String>,
     pub entries: Vec<IndexEntry>,
     pub next: Option<StoreHash>,
 }
 
 pub struct ProductionIndex {
+    pub cursor: u64,
+    pub public_key: Option<String>,
     pub entries: Vec<IndexEntry>,
 }
 
@@ -115,7 +137,7 @@ pub fn verified_content(entry: &IndexEntry, key: &str) -> Option<(StoreHash, Str
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LookupRequest {
-    pub identity: BuildIdentity,
+    pub identity: Reader,
     pub store_hash: StoreHash,
 }
 
@@ -134,6 +156,29 @@ pub struct PrepareRequest {
 pub struct ConflictDiagnostic {
     pub accepted: String,
     pub submitted: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangesRequest {
+    pub identity: Reader,
+    pub after: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Change {
+    pub version: u64,
+    pub store_hash: StoreHash,
+    pub entry: Option<IndexEntry>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangesPage {
+    pub public_key: String,
+    pub changes: Vec<Change>,
+    pub more: bool,
 }
 
 /// 官方签名覆盖的完整材料。两端都从固定公钥验签，验收可在离线环境复验。

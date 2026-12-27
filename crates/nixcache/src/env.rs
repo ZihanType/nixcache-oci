@@ -60,11 +60,6 @@ impl Env {
         Self::get(key).map(PathBuf::from)
     }
 
-    /// 依次尝试读取一组环境变量并转换为 PathBuf
-    pub fn get_path_first<K: AsRef<OsStr>>(keys: &[K]) -> Option<PathBuf> {
-        keys.iter().find_map(Self::get_path)
-    }
-
     /// 读取布尔型环境变量（支持 1/true/yes/on 与 0/false/no/off）
     pub fn get_bool<K: AsRef<OsStr>>(key: K) -> Option<bool> {
         Self::get(key).and_then(|s| match s.to_lowercase().as_str() {
@@ -195,20 +190,13 @@ mod tests {
 
     #[test]
     fn test_get_env_path() {
-        let k1 = "TEST_PATH_ENV_1";
-        let k2 = "TEST_PATH_ENV_2";
+        let key = "TEST_PATH_ENV_2";
         unsafe {
-            env::set_var(k1, "");
-            env::set_var(k2, "/tmp/foo/bar");
+            env::set_var(key, "/tmp/foo/bar");
         }
-        assert_eq!(Env::get_path(k2), Some(PathBuf::from("/tmp/foo/bar")));
-        assert_eq!(
-            Env::get_path_first(&[k1, k2]),
-            Some(PathBuf::from("/tmp/foo/bar"))
-        );
+        assert_eq!(Env::get_path(key), Some(PathBuf::from("/tmp/foo/bar")));
         unsafe {
-            env::remove_var(k1);
-            env::remove_var(k2);
+            env::remove_var(key);
         }
     }
 }

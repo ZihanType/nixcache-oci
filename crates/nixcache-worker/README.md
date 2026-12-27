@@ -41,6 +41,10 @@ env NIXCACHE_BIN="$target/debug/nixcache" npm test
 
 原生 `MetadataClient::from_actions` 保持本轮身份与 HTTP 连接池。`index()` 以 `read` 用途请求短期令牌，向 `POST /v1/index` 发送 Bearer 令牌和 JSON 格式的 `IndexRequest`。请求中的 `identity` 绑定本轮输入，`after` 为不包含在本页中的 Store 哈希游标，`limit` 每页上限为 64。客户端核对顺序并取得完整的 `ProductionIndex`。单路径补查通过 `POST /v1/lookup`，哈希仅放入请求正文。只有 200 和有效响应可用于判断缺包。双方共享 [Rust 类型](../nixcache-core/src/metadata.rs)。
 
+[个人设备](../../docs/operations.md#个人设备)使用独立的长期只读令牌。请求中的 `identity` 只含 `repo`，Worker 通过 `read_devices` 检查校验值。设备不具备写入权限，管理员通过本机 `cf` 直接管理 D1。
+
+代理记录全量首页的 `cursor`，读取完整索引后调用 `POST /v1/changes` 追赶增量。`after` 是已经处理的版本号，每个哈希只保留最后一次变更。删除时条目为 `null`。`more` 为真时按最后版本继续翻页。全部验签通过后代理一次性应用变更并提交游标。
+
 ## 受信 CI 发布单个产物
 
 在已初始化的私有包上，受信工作流设置 `NIXCACHE_METADATA_URL`、`NIXCACHE_INPUT_ID_FILE`、`NIXCACHE_REPO` 和 `NIXCACHE_PUBLIC_KEY`，并把作业包令牌传入 `GITHUB_TOKEN`。发布作业需要 `packages: write`，读取作业只需 `packages: read`。两者分别通过 OIDC 获取所需的元数据身份。
@@ -51,7 +55,7 @@ env NIXCACHE_BIN="$target/debug/nixcache" npm test
 
 带有效官方签名且与本地内容一致的产物免传。仅有第三方签名时，工具匿名查询官方缓存，查询或验签失败继续私有上传。已验签内容冲突会使本轮失败。官方证明由 Worker 用固定公钥复核，运行依赖齐备后可供其他产物引用。它不进入私有生产索引。命令用 `official` 和 `pending` 报告来源与等待状态。可用 `--official-evidence "$private_file"` 将完整路径、未压缩 NAR 散列和大小、引用及签名写入新建私有文件供离线验签。
 
-读取作业以相同元数据配置运行 `nixcache proxy`，无需签名私钥。启动时取得并核对全量索引，未命中时只补查目标路径。使用回环地址的 `/private` 入口只读取私有包。归档始终从 GHCR 直接下载。
+读取作业以相同元数据配置运行 `nixcache proxy`，无需签名私钥。启动时取得并核对全量索引，未命中时合并并发查询并同步增量。使用回环地址的 `/private` 入口只读取私有包。归档始终从 GHCR 直接下载。
 
 全部平台收尾完成或整轮取消时调用 `nixcache publish-close`，重复关闭安全。它使本轮尚未生效的授权立即过期，保留已发布内容。强制停止导致无法关闭时，重跑会封存早先尝试，其他运行也无法接手。等待记录最长保留三天，到期后由后续轮次清理。
 
@@ -64,6 +68,7 @@ env NIXCACHE_BIN="$target/debug/nixcache" npm test
 ```fish
 cargo build --locked -p nixcache --features test-ghcr
 and set target (cargo metadata --locked --no-deps --format-version 1 | jq -r .target_directory)
+and env NIXCACHE_BIN="$target/debug/nixcache" node test/device.mjs
 and env NIXCACHE_BIN="$target/debug/nixcache" node test/publish-one.mjs
 and env NIXCACHE_BIN="$target/debug/nixcache" node test/publish-closure.mjs
 ```

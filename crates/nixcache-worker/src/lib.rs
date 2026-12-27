@@ -2,9 +2,12 @@
 mod oidc;
 mod publication;
 
-use nixcache_core::metadata::{
-    BuildIdentity, IndexPage, IndexRequest, LookupRequest, OfficialRequest, PrepareRequest,
-    PublishRequest,
+use nixcache_core::{
+    StoreHash,
+    metadata::{
+        BuildIdentity, Change, ChangesPage, ChangesRequest, IndexPage, IndexRequest, LookupRequest,
+        OfficialRequest, PrepareRequest, PublishRequest, Reader, device_verifier,
+    },
 };
 use serde::Deserialize;
 use serde_json::{from_slice, from_str};
@@ -28,9 +31,22 @@ struct Row {
     entry: String,
 }
 
+// 游标由主键索引定位。每页最多 64 项，即使单项达到请求上限也至多读取 16 MiB 正文。
+const MAX_ENTRIES: u16 = 64;
+
 async fn index(env: &Env, query: IndexRequest) -> Result<Response> {
-    // 游标由主键索引定位。每页最多 64 项，即使单项达到请求上限也至多读取 16 MiB 正文。
-    const MAX_ENTRIES: u16 = 64;
+    // 在第一页之前记下起点，读取完所有页后补齐期间的变更。
+    let cursor = if query.after.is_none() {
+        Some(
+            env.d1("DB")?
+                .prepare("SELECT COALESCE(MAX(version),0) AS v FROM index_changes")
+                .first::<u64>(Some("v"))
+                .await?
+                .ok_or_else(|| Error::RustError("cursor".into()))?,
+        )
+    } else {
+        None
+    };
     let limit = query.limit.unwrap_or(MAX_ENTRIES).clamp(1, MAX_ENTRIES);
     let after = query.after.as_deref().unwrap_or_default();
     let result = env
@@ -45,6 +61,8 @@ async fn index(env: &Env, query: IndexRequest) -> Result<Response> {
         return Response::error("Unavailable", 503);
     }
     let mut page = IndexPage {
+        cursor,
+        public_key: Some(env.var("NIXCACHE_PUBLIC_KEY")?.to_string()),
         entries: Vec::new(),
         next: None,
     };
@@ -57,6 +75,62 @@ async fn index(env: &Env, query: IndexRequest) -> Result<Response> {
     Response::from_json(&page)
 }
 
+async fn changes(env: &Env, query: ChangesRequest) -> Result<Response, Failure> {
+    #[derive(Deserialize)]
+    struct Updated {
+        version: u64,
+        store_hash: String,
+        entry: Option<String>,
+    }
+    let result = env.d1("DB")?
+        .prepare("SELECT version, store_hash, entry FROM index_changes LEFT JOIN production_index USING(store_hash) WHERE version > ? ORDER BY version LIMIT ?")
+        .bind(&[query.after.to_string().into(), u32::from(MAX_ENTRIES).into()])?
+        .all().await?;
+    if !result.success() {
+        return Err(Service);
+    }
+    let mut changes = Vec::new();
+    for row in result.results::<Updated>()? {
+        changes.push(Change {
+            version: row.version,
+            store_hash: StoreHash::parse(&row.store_hash).map_err(|_| Service)?,
+            entry: row
+                .entry
+                .map(|value| from_str(&value))
+                .transpose()
+                .map_err(|_| Service)?,
+        });
+    }
+    Ok(Response::from_json(&ChangesPage {
+        public_key: env.var("NIXCACHE_PUBLIC_KEY")?.to_string(),
+        more: changes.len() == usize::from(MAX_ENTRIES),
+        changes,
+    })?)
+}
+
+async fn authorize_read(req: &Request, env: &Env, reader: &Reader) -> Result<(), Failure> {
+    match reader {
+        Reader::Actions(identity) => oidc::authorize(req, env, identity, "read").await,
+        Reader::Device { repo } => {
+            if repo.is_empty() || *repo != env.var("NIXCACHE_REPO")?.to_string() {
+                return Err(Denied);
+            }
+            let auth = req.headers().get("Authorization")?.ok_or(Denied)?;
+            let verifier = auth
+                .strip_prefix("Bearer ")
+                .and_then(device_verifier)
+                .ok_or(Denied)?;
+            let device = env
+                .d1("DB")?
+                .prepare("SELECT name FROM read_devices WHERE verifier = ?")
+                .bind(&[verifier.into()])?
+                .first::<String>(Some("name"))
+                .await?;
+            device.map(|_| ()).ok_or(Denied)
+        }
+    }
+}
+
 async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
     if req.method() != Method::Post {
         return Ok(Response::error("Not found", 404)?);
@@ -64,7 +138,9 @@ async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
     // 身份仅含仓库名、轮次、分支与输入摘要。发布另为大型引用集合留出 256 KiB。
     let route = req.path();
     let limit = match route.as_str() {
-        "/v1/index" | "/v1/lookup" | "/v1/publish-status" | "/v1/publish-close" => 4096,
+        "/v1/index" | "/v1/changes" | "/v1/lookup" | "/v1/publish-status" | "/v1/publish-close" => {
+            4096
+        }
         "/v1/publish" | "/v1/prepare" | "/v1/official" => 256 * 1024,
         _ => return Ok(Response::error("Not found", 404)?),
     };
@@ -106,13 +182,18 @@ async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
         oidc::authorize(&req, &env, &body.identity, "publish").await?;
         return publication::publish(&env, body).await;
     }
+    if route == "/v1/changes" {
+        let body: ChangesRequest = from_slice(&bytes).map_err(|_| Denied)?;
+        authorize_read(&req, &env, &body.identity).await?;
+        return changes(&env, body).await;
+    }
     if route == "/v1/lookup" {
         let body: LookupRequest = from_slice(&bytes).map_err(|_| Denied)?;
-        oidc::authorize(&req, &env, &body.identity, "read").await?;
+        authorize_read(&req, &env, &body.identity).await?;
         return publication::lookup_one(&env, body).await;
     }
     let query: IndexRequest = from_slice(&bytes).map_err(|_| Denied)?;
-    oidc::authorize(&req, &env, &query.identity, "read").await?;
+    authorize_read(&req, &env, &query.identity).await?;
     Ok(index(&env, query).await?)
 }
 

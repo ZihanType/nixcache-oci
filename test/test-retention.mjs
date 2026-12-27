@@ -349,7 +349,15 @@ try {
     assert.equal((await registry(`manifests/${narTag(digest)}`)).status, 200);
     assert.equal((await registry(`blobs/${digest}`, { method: 'HEAD' })).status, 200);
   }
-  proxy = spawn(bin, ['proxy', '--repo', repo, '--index-dir', temp, '--upstream', '', '--port', port], { env: childEnv, stdio: ['ignore', 'inherit', 'inherit'] });
+  // 旧 GC 回归仅用回执中已签名的条目提供固定读取样例，不再要求代理读取旧版 GHCR 索引。
+  childEnv.NIXCACHE_INPUT_ID_FILE = join(temp, 'input-id');
+  writeFileSync(childEnv.NIXCACHE_INPUT_ID_FILE, name);
+  const records = [linux, runtime, again].flatMap(({ receipt }) => Object.entries(receipt.outcomes))
+    .filter(([hash, outcome]) => hash !== storeHash(oldRoot) && outcome.kind === 'uploaded')
+    .sort(([a], [b]) => a < b ? -1 : 1).map(([, outcome]) => outcome.entry);
+  assert.equal(records.length, 5);
+  writeFileSync(env.TEST_READ_FIXTURE, JSON.stringify({ key: childEnv.NIXCACHE_PUBLIC_KEY, entries: records }));
+  proxy = spawn(bin, ['proxy', '--repo', repo, '--upstream', '', '--port', port], { env: childEnv, stdio: ['ignore', 'inherit', 'inherit'] });
   let ready = false;
   for (let i = 0; i < 60; i++) {
     try { if ((await fetch(proxyUrl + '/nix-cache-info')).ok) { ready = true; break; } } catch { /* 等待进程监听 */ }

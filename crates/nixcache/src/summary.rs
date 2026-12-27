@@ -87,8 +87,8 @@ pub async fn write_list_step_summary_to(
     let mut md = String::new();
     md.push_str("### 📋 NixCache Build Cache Inspection Report\n\n");
     md.push_str(&format!(
-        "- **Target Repository:** `{}/{}`\n- **Target Tag:** `{}`\n- **Selector Scope:** `{}`\n\n",
-        report.registry, report.repo, report.target_tag, selector_desc
+        "- **Target Repository:** `{}/{}`\n- **Selector Scope:** `{}`\n\n",
+        report.registry, report.repo, selector_desc
     ));
 
     md.push_str("#### 📊 Cache Overview & Statistics\n\n");

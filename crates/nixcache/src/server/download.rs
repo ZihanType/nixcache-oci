@@ -447,6 +447,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn private_resume_reuses_only_segments_matching_the_current_digest() {
+        let server = MockServer::start().await;
+        let client = create_tokio_reqwest_client(
+            &server.address().to_string(),
+            "another/cache",
+            "",
+            false,
+            Default::default(),
+        )
+        .unwrap();
+        let root = tempdir().unwrap();
+        let store =
+            Store::new(root.path(), root.path(), THRESHOLD, Duration::from_secs(60)).unwrap();
+        let data = vec![42; PART as usize + 1];
+        let total = data.len() as u64;
+        // 上次中断留下的首段有效。旧版本的尾段与新版本只有摘要不同，长度相同。
+        let old = vec![7; data.len()];
+        store
+            .reserve(&key(&old), total)
+            .unwrap()
+            .unwrap()
+            .save(PART, &[7])
+            .unwrap();
+        store
+            .reserve(&key(&data), total)
+            .unwrap()
+            .unwrap()
+            .save(0, &data[..PART as usize])
+            .unwrap();
+        Mock::given(method("GET"))
+            .and(header("range", format!("bytes={PART}-{PART}")))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("content-range", format!("bytes {PART}-{PART}/{total}"))
+                    .set_body_bytes([42]),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let digest = ContentDigest::from_bytes(&data);
+        let source = Source::Private(Arc::new(client), digest.as_str().to_owned());
+        let body = Downloads::new(Some(store))
+            .body(source, key(&data), total, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(&body.collect().await.unwrap().to_bytes()[..], &data);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn saved_prefix_can_resume_when_the_upstream_stops_honoring_ranges() {
         let server = MockServer::start().await;
         let data = vec![42; PART as usize + 1];

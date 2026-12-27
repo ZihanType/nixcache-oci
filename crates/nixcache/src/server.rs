@@ -1,7 +1,7 @@
 #[cfg(not(unix))]
 use std::future;
-
 use std::{
+    collections::HashMap,
     error::Error,
     fs::File,
     net::SocketAddr,
@@ -11,18 +11,18 @@ use std::{
 };
 
 use axum::Extension;
+use nixcache_core::{IndexEntry, StoreHash};
 use nixcache_ghcr::{OciClient, ReqwestTransport, create_tokio_reqwest_client};
 use reqwest::{Client, redirect::Policy};
-
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
-
 use tokio::{net::TcpListener, signal::ctrl_c};
 use tracing::{info, warn};
 
 use crate::{
+    BuilderError,
     env::Env,
-    metadata::MetadataClient,
+    metadata::{MetadataClient, ReadClient},
     options::{
         AuthTokenArgs, CachePolicyArgs, DEFAULT_SERVER_LISTEN, DEFAULT_SERVER_PORT, OciTargetArgs,
         ServerBindArgs,
@@ -46,7 +46,7 @@ mod proxy;
 use download::Downloads;
 use error::{ProxyError, ProxyIndexError};
 use health::ReadHealth;
-use index::{CacheIndex, CascadingProxyConfig};
+use index::CacheIndex;
 use live::LiveIndex;
 use partial::Store;
 use personal::Session;
@@ -84,15 +84,15 @@ pub struct Args {
     #[arg(long, requires = "build_targets", conflicts_with = "personal")]
     build_session: Option<PathBuf>,
 
-    /// 仅监听本机，用系统凭据库访问 GHCR，生成独立的本地 netrc
-    #[arg(long,conflicts_with_all=["github_token","index_dir"])]
+    /// 仅监听本机，分别访问 Worker 和 GHCR，生成独立的本地 netrc
+    #[arg(long, conflicts_with = "github_token")]
     personal: bool,
 
     /// 项目独立固定的缓存签名公钥，个人代理在返回元数据前验签
     #[arg(long, requires = "personal", required_if_eq("personal", "true"))]
     trusted_key: Option<String>,
 
-    /// 引导时通过匿名管道临时提供只读令牌
+    /// 引导时通过匿名管道依次提供 Worker 令牌和 GHCR PAT，每行一项
     #[arg(long, requires = "personal")]
     token_stdin: bool,
 
@@ -186,6 +186,36 @@ async fn shutdown_signal() {
     info!("Shutting down...");
 }
 
+fn actions_reader(repo: &str) -> Result<ReadClient, ProxyIndexError> {
+    let input = Env::get_path("NIXCACHE_INPUT_ID_FILE").ok_or(ProxyIndexError::Unavailable)?;
+    let client = MetadataClient::from_actions(&input)?;
+    if client.identity().repo != repo {
+        return Err(ProxyIndexError::Integrity);
+    }
+    Ok(ReadClient::Actions(client))
+}
+
+/// 列表和探针与代理使用同一套完整索引、增量追赶与签名检查。
+pub(crate) async fn read_index(repo: &str) -> Result<HashMap<StoreHash, IndexEntry>, BuilderError> {
+    let open = async {
+        let source = if Env::get_bool("GITHUB_ACTIONS") == Some(true)
+            || Env::get_path("NIXCACHE_INPUT_ID_FILE").is_some()
+        {
+            actions_reader(repo)?
+        } else {
+            personal::reader(repo)?
+        };
+        let key = Env::get("NIXCACHE_PUBLIC_KEY").ok_or(ProxyIndexError::Integrity)?;
+        LiveIndex::open(source, key).await.map_err(ProxyError::from)
+    };
+    let live = open.await.map_err(|e| BuilderError::Read(e.to_string()))?;
+    Ok(live
+        .baseline
+        .iter()
+        .map(|(hash, entry)| (hash.clone(), entry.as_ref().clone()))
+        .collect())
+}
+
 pub async fn run(args: Args) -> Result<(), ProxyError> {
     let directory = args.directory()?;
     let (repo, registry) = args.oci.resolve()?;
@@ -199,31 +229,33 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
     }
     let addr: SocketAddr = format!("{listen}:{port}").parse()?;
     let listener = TcpListener::bind(addr).await.map_err(ProxyError::Bind)?;
-    let index_dir = if args.personal {
-        personal::directory(&repo)?
-    } else {
-        args.cache.resolve_index_dir(&repo)
-    };
-    let session = args
+    let index_dir = args
         .personal
-        .then(|| Session::open(&index_dir, port))
+        .then(|| personal::directory(&repo))
+        .transpose()?;
+    let session = index_dir
+        .as_deref()
+        .map(|dir| Session::open(dir, port))
         .transpose()
         .map_err(|_| ProxyError::Personal("创建本地认证文件失败"))?;
-    let credentials = if args.personal {
-        personal::read(&repo, args.token_stdin)?
+    let secrets = args
+        .personal
+        .then(|| personal::read(&repo, args.token_stdin))
+        .transpose()?;
+    let credentials = if let Some(secrets) = &secrets {
+        secrets.credentials()
     } else {
         args.auth.resolve_credentials().await
     };
     let store = directory.and_then(|directory| {
         let limit = u64::from(directory.limit_mib.get()) * 1024 * 1024;
         let ttl = Duration::from_hours(u64::from(directory.ttl_hours.get()));
-        Store::new(&index_dir, directory.parent, limit, ttl)
+        Store::new(index_dir.as_deref()?, directory.parent, limit, ttl)
             .map_err(|_| warn!("分段目录不可用，仅在进程内重试"))
             .ok()
     });
     let upstream_caches = args.cache.resolve_upstream_list();
     let index_ttl = args.cache.resolve_baseline_ttl();
-    let baseline_tag = args.cache.resolve_baseline_tag();
 
     info!("启动缓存代理，上游数量 {}", upstream_caches.len());
 
@@ -233,7 +265,7 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
         official = official.http1_only();
         let client = Client::builder()
             .http1_only()
-            .https_only(true)
+            .https_only(!cfg!(feature = "test-ghcr"))
             .timeout(Duration::from_secs(120))
             .build()?;
         OciClient::with_transport(
@@ -254,27 +286,14 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
         )?
     };
 
-    let proxy_config = CascadingProxyConfig {
-        repo: repo.clone(),
-        registry,
-        baseline_tag,
-        upstream_caches,
-        baseline_ttl: Duration::from_secs(index_ttl),
-        index_dir,
-    };
-
-    let mut cache_index = CacheIndex::with_config(proxy_config, credentials)?;
-    if !args.personal && MetadataClient::configured() {
-        let input = Env::get_path("NIXCACHE_INPUT_ID_FILE").ok_or(ProxyIndexError::Unavailable)?;
-        let client =
-            MetadataClient::from_actions(&input).map_err(|_| ProxyIndexError::Unavailable)?;
-        if client.identity().repo != repo {
-            return Err(ProxyIndexError::Integrity.into());
-        }
+    let live = if let Some(secrets) = secrets {
+        let key = args.trusted_key.clone().ok_or(ProxyIndexError::Integrity)?;
+        secrets.open(&repo, key, &oci).await?
+    } else {
         let key = Env::get("NIXCACHE_PUBLIC_KEY").ok_or(ProxyIndexError::Integrity)?;
-        cache_index.live = Some(LiveIndex::open(client, key).await?.into());
-        cache_index.set_remote_status(true, None);
-    }
+        LiveIndex::open(actions_reader(&repo)?, key).await?
+    };
+    let cache_index = CacheIndex::new(live, upstream_caches, Duration::from_secs(index_ttl));
 
     let state = AppState {
         repo,
@@ -329,9 +348,8 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
 mod tests {
     use clap::Parser;
 
-    use crate::cli::{Cli, Commands};
-
     use super::Args;
+    use crate::cli::{Cli, Commands};
 
     fn personal(flags: &str) -> Option<Args> {
         let cli = Cli::try_parse_from(

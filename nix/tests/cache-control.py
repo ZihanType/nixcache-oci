@@ -3,9 +3,11 @@
 import json
 import os
 import pty
+import select
 import shutil
 import subprocess
 import tempfile
+import termios
 import unittest
 from pathlib import Path
 
@@ -24,12 +26,12 @@ class CacheControl(unittest.TestCase):
         self.bin.mkdir()
         self.home.mkdir()
         (self.root / "nixcache.nix").write_text(
-            '{ repo="Other/Repo"; publicKey="public-key"; upstream="https://example.invalid"; '
+            '{ repo="Other/Repo"; metadataUrl="https://metadata.invalid"; publicKey="public-key"; upstream="https://example.invalid"; '
             "port=38101; temporaryPort=38102; }"
         )
         self.profile = self.root / "profile"
         self.profile.write_text(
-            "Other/Repo\npublic-key\nhttps://example.invalid\n38101\n38102\n"
+            "Other/Repo\npublic-key\nhttps://example.invalid\n38101\n38102\nhttps://metadata.invalid\n"
         )
         self.env = {
             "HOME": str(self.home),
@@ -118,6 +120,29 @@ esac
     def invoke(self, *args, answer=None, env=None):
         master, slave = pty.openpty()
         try:
+            if isinstance(answer, list):
+                # macOS 的终端在隐藏输入时会清空预先写入的输入，等对应提示再逐行回答。
+                attrs = termios.tcgetattr(slave)
+                attrs[3] &= ~termios.ECHO
+                termios.tcsetattr(slave, termios.TCSANOW, attrs)
+                with subprocess.Popen(["bash", *args], env={**self.env, **(env or {})},
+                                      stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                    output = b""
+                    try:
+                        for prompt, line in answer:
+                            chunk = b""
+                            while prompt.encode() not in chunk:
+                                self.assertTrue(select.select([child.stderr], [], [], 4)[0], prompt)
+                                data = os.read(child.stderr.fileno(), 4096)
+                                self.assertTrue(data)
+                                chunk += data
+                            output += chunk
+                            os.write(master, (line + "\n").encode())
+                        stdout, stderr = child.communicate(timeout=12)
+                    finally:
+                        child.kill()
+                    proc = subprocess.CompletedProcess(args, child.returncode, stdout.decode(), (output + stderr).decode())
+                    return proc, (self.root / "log").read_text()
             if answer:
                 os.write(master, (answer + "\n").encode())
             proc = subprocess.run(
@@ -427,11 +452,15 @@ exit 17
         program = self.program(
             "fixture",
             """
+[[ $NIXCACHE_METADATA_URL == https://metadata.invalid && $NIXCACHE_PUBLIC_KEY == public-key ]]
 echo "fixture $*" >>"$LOG"
+if [[ -n ${CORRUPT_START:-} ]]; then exit 65; fi
 if [[ $1 == auth ]]; then exit "${LOGIN_STATUS:-0}"; fi
 if [[ -n ${BUSY:-} ]]; then sleep 0.15; exit 1; fi
 if [[ $* == *--token-stdin* ]]; then
-  read -r credential
+  read -r worker
+  read -r pat
+  [[ $worker == worker-* && $pat == pat-* ]]
   echo entered >>"$LOG"
 fi
 echo local > "$HOME/.cache/nixcache-proxy/other/repo/local-38102.netrc"
@@ -517,7 +546,13 @@ exec sleep 20
             "nix",
             "build",
             "path:.",
-            answer="wrong\nr\ncorrect",
+            answer=[
+                ("Worker 只读令牌", "worker-wrong"),
+                ("GHCR 只读 PAT", "pat-wrong"),
+                ("输入 r 重试", "r"),
+                ("Worker 只读令牌", "worker-correct"),
+                ("GHCR 只读 PAT", "pat-correct"),
+            ],
             env={"REJECT_FIRST": "1"},
         )
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -583,6 +618,13 @@ exec sleep 20
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(log.count("fixture auth login"), 1)
         self.assertEqual(log.count("fixture proxy"), 2)
+
+    def test_integrity_failure_before_ready_forbids_downgrade(self):
+        _, args = self.temporary_fixture()
+        p, log = self.invoke(*args, "--", "nix", "build", "path:.", answer="b", env={"CORRUPT_START": "1"})
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("校验失败", p.stderr)
+        self.assertNotIn("nix build", log)
 
     def test_occupied_temporary_port_never_adopts_old_session(self):
         _, args = self.temporary_fixture()
