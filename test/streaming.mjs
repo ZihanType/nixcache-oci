@@ -79,6 +79,25 @@ test('甲在 B 构建期间发布 A，乙先未命中再实际复制并验签，
   assert.ok(requests < 38, '仅三个构建输出和十六份源码逐项预检与提交就需要 38 次请求');
 });
 
+test('收尾只从本机 Store 核实已登记路径，证据丢失时拒发回执', async t => {
+  const { secret, trustedKey, issuer, url, requestToken } = await fixture(t);
+  const lookups = [];
+  const upstream = await endpoint(t, (req, res) => {
+    if (req.url === '/nix-cache-info') return res.end('StoreDir: /nix/store\n');
+    lookups.push(req.url);
+    res.writeHead(404).end();
+  });
+  const { stdout } = await execute('python3', ['test/cache-e2e.py', process.env.NIXCACHE_BIN, '--capture-query'], {
+    env: {
+      ...process.env, ACTIONS_ID_TOKEN_REQUEST_URL: issuer + '/token?api-version=2',
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: requestToken, TEST_METADATA: url, TEST_UPSTREAM: upstream,
+      TEST_SIGNING_KEY: secret, TEST_PUBLIC_KEY: trustedKey,
+    },
+  });
+  t.diagnostic(stdout.trim());
+  assert.equal(lookups.length, 0, '收尾不得向替代源查询本机缺失的路径');
+});
+
 test('收尾补齐已知共享依赖，非环产物首次提交即可读，暖轮沿用原归档', async t => {
   const service = await fixture(t);
   const { secret, trustedKey, issuer, url, requestToken, claims } = service;

@@ -29,7 +29,7 @@ use crate::{
     artifact::private_file,
     env::Env,
     metadata::{PUBLICATION_WINDOW, REUSE_WINDOW},
-    nix::{CaptureMode, ClosureEngine, NixCli, filter::NixPathInfoItem},
+    nix::{CaptureMode, ClosureEngine, NixCli, STORE_PATH_BATCH_SIZE, filter::NixPathInfoItem},
     publish::Publication,
     receipt::{
         Capture, Submission, attempt, content, official_signature, valid_retention, verify_private,
@@ -83,31 +83,28 @@ async fn probe(system: SystemArch, run: u64, attempt: u64) -> Result<String, Pro
     Ok(path.to_owned())
 }
 
-// 每个已选输出只读一次。已知本机存在的源码和产物之外，只能沿其 Nix 引用边继续。
+// 每个已选输出只展开一次。仅从本机 Store 读取已登记的路径，沿其 Nix 引用边继续。
 async fn closure(mut pending: Vec<String>) -> Result<Vec<NixPathInfoItem>, ProxyError> {
     let mut paths = HashMap::new();
     while !pending.is_empty() {
         pending.sort_unstable();
         pending.dedup();
-        let items = match NixCli.get_path_infos_typed(&pending).await {
-            Ok(items) => items,
-            Err(_) if pending.len() > 1 => {
-                // 批量 path-info 也会尝试拓扑排序。逐项只取这条路径和它的直接引用。
-                let mut items = Vec::new();
-                for path in pending.chunks(1) {
-                    items.extend(
-                        NixCli
-                            .get_path_infos_typed(path)
-                            .await
-                            .map_err(|_| BuildSession)?,
-                    );
+        let mut batches = pending
+            .chunks(STORE_PATH_BATCH_SIZE)
+            .rev()
+            .collect::<Vec<_>>();
+        let mut items = Vec::with_capacity(pending.len());
+        while let Some(batch) = batches.pop() {
+            match NixCli.local_path_infos(batch).await {
+                Ok(rows) if rows.iter().map(|row| &row.path).eq(batch) => items.extend(rows),
+                Err(_) if batch.len() > 1 => {
+                    // path-info 对同批引用环无法拓扑排序。只拆失败批，保留其他批的结果。
+                    let (left, right) = batch.split_at(batch.len() / 2);
+                    batches.extend([right, left]);
                 }
-                items
+                // 成功却缺项、错项，或单条查询仍失败，都不能签发不完整的回执。
+                _ => return Err(BuildSession),
             }
-            Err(_) => return Err(BuildSession),
-        };
-        if items.iter().map(|item| &item.path).ne(&pending) {
-            return Err(BuildSession);
         }
         pending.clear();
         for item in items {

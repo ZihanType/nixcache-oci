@@ -349,6 +349,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         check_faults(binary, env, Packages, writes)
         server.shutdown()
         sys.exit(0)
+    if mode == "--capture-query":
+        from streaming import check_capture_query
+        check("init")
+        check_capture_query(binary, env, check)
+        server.shutdown()
+        sys.exit(0)
     if mode == "--capture-order":
         from streaming import check_order
         check("init")

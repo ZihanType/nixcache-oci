@@ -65,6 +65,8 @@ steps:
 
 原生入口为 `nixcache capture --build-session "$NIXCACHE_BUILD_SESSION" --build-json build.json --output-receipt receipt.json`。代理排空通知并补齐遗漏，独立生成验收探针。不要提前清理派生或已实现的输出。每轮用新文件保存回执，仅可上传认证加密后的附件。
 
+收尾遍历闭包时，代理用 `nix path-info --offline` 分批读取本机 Store。遇到引用环等导致批量查询失败的情况，只拆分失败的批次，保留已核实的查询结果。单条查询仍失败、返回路径与请求不符或本机元数据缺失时，代理拒发回执。
+
 `actions/capture` 的 `result` 输出为 `complete`、`partial` 或 `empty`。前两者必须成功保存完整回执。图中没有已实现输出时返回 `empty`。上传或校验失败时保留失败结论。
 
 ## 官方缓存查询

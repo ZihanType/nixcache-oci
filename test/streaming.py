@@ -4,6 +4,7 @@ from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
+from shutil import which
 import socket
 import subprocess
 from tempfile import TemporaryDirectory
@@ -228,6 +229,78 @@ def check_streaming(binary, env, downloads, packages):
             assert any(row["queries"] is None for row in costs if not row["retry"])
             print("乙首次查询命中", readable - result["observedAtMs"], "ms，排空",
                   summary["finishedAtMs"] - summary["startedAtMs"], "ms")
+
+
+def check_capture_query(binary, env, check):
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        identity = root / "input-id"
+        identity.write_text("private-local-query")
+        env.update(GITHUB_ACTIONS="true", NIXCACHE_METADATA_URL=env.pop("TEST_METADATA"),
+                   NIXCACHE_INPUT_ID_FILE=str(identity), NIXCACHE_PUBLIC_KEY=env.pop("TEST_PUBLIC_KEY"),
+                   NIXCACHE_INPUT_ID=identity.read_text(), NIXCACHE_SIGNING_KEY_FILE=env.pop("TEST_SIGNING_KEY"),
+                   NIX_REMOTE=f"local?root={root}/isolated")
+
+        def run(*args):
+            return subprocess.check_output(args, env=env, text=True, timeout=30)
+
+        system = env["NIXCACHE_SYSTEM"] = run("nix", "eval", "--raw", "--impure", "--expr", "builtins.currentSystem")
+        expr = '''builtins.derivation {
+          name = "local-query";
+          system = "@system@";
+          builder = "/bin/sh";
+          inputs = builtins.genList (i: builtins.toFile "private-src" (toString i)) 200;
+        }'''.replace("@system@", system)
+        plan = json.loads(run("nix", "build", "--offline", "--dry-run", "--json", "--no-link", "--expr", expr))
+        drv = plan[0]["drvPath"]
+        # 取两组百条基准量级的源码，末尾加入一个二元环，保留最后一条用于模拟丢失。
+        sources = sorted(run("nix-store", "--query", "--references", drv).splitlines())
+        x, y, missing = sources[-3:]
+        for path, ref in ((x, y), (y, x)):
+            record = run("nix-store", "--dump-db", path)
+            prefix, empty = record.rstrip("\n").rsplit("\n", 1)
+            assert empty == "0"
+            subprocess.run(["nix-store", "--load-db"], input=prefix + f"\n1\n{ref}\n",
+                           text=True, env=env, check=True)
+        manifest, report, receipt = root / "targets", root / "report", root / "receipt"
+        manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
+            runAttempt=env["GITHUB_RUN_ATTEMPT"], inputId=identity.read_text(), targets=plan)))
+        report.write_text(json.dumps({"failedBuild": [drv]}))
+        # 统计真实 Nix 查询的进程成本，包括登记后的预读，不约束分批大小与调用顺序。
+        calls = root / "queries"
+        wrapper = root / "nix"
+        wrapper.write_text("""#!/bin/sh
+if [ "$1" = path-info ]; then
+  echo query >> "$QUERIES"
+  for arg in "$@"; do
+    if [ "$arg" = "$FAULT_PATH" ]; then
+      case "$FAULT" in
+        error) exit 1 ;;
+        omitted) exec "$REAL_NIX" path-info --offline --json --stdin </dev/null ;;
+      esac
+    fi
+  done
+fi
+exec "$REAL_NIX" "$@"
+""")
+        wrapper.chmod(0o700)
+        writer = dict(env, NIX_CONFIG=env["NIX_CONFIG"] + f"\nsubstituters = {env['TEST_UPSTREAM']}\n",
+                      PATH=f"{root}:{env['PATH']}", REAL_NIX=which("nix"), QUERIES=str(calls))
+        # 拦截一项查询，分别模拟命令失败和成功却漏项。最后在独立 Store 中模拟登记后 GC。
+        # 即使目标失败，也不能跳过已登记的构建依赖。
+        for fault in ("error", "omitted", "missing"):
+            calls.write_text("")
+            session = root / fault
+            with proxy(binary, dict(writer, FAULT=fault, FAULT_PATH=missing),
+                       "--build-targets", manifest, "--build-session", session):
+                if fault == "missing":
+                    run("nix-store", "--delete", drv, missing)
+                check("capture", "--build-session", session, "--build-json", report,
+                      "--output-receipt", receipt, success=False)
+                assert not receipt.exists()
+            count = len(calls.read_text().splitlines())
+            print(f"故障 {fault}，含二元环的 {len(sources)} 条源码共启动 {count} 次 path-info（含预读）")
+            assert count < len(sources), f"局部故障导致整层退回逐条查询，启动了 {count} 个进程"
 
 
 def check_order(binary, env, check, registry_reads):
