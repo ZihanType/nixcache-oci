@@ -6,6 +6,7 @@ use std::{
     path::Path,
 };
 
+use futures_util::future::join_all;
 use nixcache_core::{metadata::BuildIdentity, validate_store_path};
 use serde::{
     Deserialize, Deserializer,
@@ -170,40 +171,82 @@ fn single_output<'de, D: Deserializer<'de>>(
     deserializer.deserialize_map(Single)
 }
 
+type Selector<'a> = (&'a str, &'a str);
+
+// 每个参数包含 '^' 和结尾的 NUL。另为命令行固定参数和继承的环境留足空间。
+const PREVIEW_BYTES: usize = 64 * 1024;
+const PREVIEW_ITEMS: usize = 512;
+
+fn preview_batches<'a>(
+    mut remaining: &'a [Selector<'a>],
+) -> Result<Vec<&'a [Selector<'a>]>, ProxyError> {
+    let mut batches = Vec::new();
+    while !remaining.is_empty() {
+        let mut bytes = 0;
+        let mut count = 0;
+        for (drv, name) in remaining.iter().take(PREVIEW_ITEMS) {
+            bytes += drv.len() + name.len() + 2;
+            if bytes > PREVIEW_BYTES {
+                break;
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return Err(BuildSession);
+        }
+        let (batch, rest) = remaining.split_at(count);
+        batches.push(batch);
+        remaining = rest;
+    }
+    Ok(batches)
+}
+
+async fn preview(
+    batch: &[Selector<'_>],
+    known: &HashSet<String>,
+) -> Result<HashMap<(String, String), String>, ProxyError> {
+    let result = checked(
+        Command::new("nix")
+            .args(["build", "--offline", "--dry-run", "--json", "--no-link"])
+            .args(batch.iter().map(|(drv, name)| format!("{drv}^{name}"))),
+    )
+    .await?;
+    let items: Vec<Preview> = from_slice(&result.stdout).map_err(|_| BuildSession)?;
+    let mut resolved = HashMap::new();
+    let mut pending: HashSet<_> = batch
+        .iter()
+        .map(|(drv, name)| (drv.to_string(), name.to_string()))
+        .collect();
+    for item in items {
+        let (name, path) = item.outputs;
+        let key = (item.drv_path, name);
+        if !pending.remove(&key) {
+            return Err(BuildSession);
+        }
+        if let Some(path) = path {
+            validate_store_path(&path).map_err(|_| BuildSession)?;
+            if known.contains(&path) {
+                resolved.insert(key, path);
+            }
+        }
+    }
+    if !pending.is_empty() {
+        return Err(BuildSession);
+    }
+    Ok(resolved)
+}
+
 // 每个选择器仍单独指定派生及输出名，避免合并为整项派生时扩大授权。
 // 预演会给未实现的固定输出返回路径，仍须与本轮已实现集合求交。
 async fn resolve(
-    selectors: &[(&str, &str)],
+    selectors: &[Selector<'_>],
     known: &HashSet<String>,
 ) -> Result<HashMap<(String, String), String>, ProxyError> {
     let mut resolved = HashMap::new();
-    for batch in selectors.chunks(STORE_PATH_BATCH_SIZE) {
-        let result = checked(
-            Command::new("nix")
-                .args(["build", "--offline", "--dry-run", "--json", "--no-link"])
-                .args(batch.iter().map(|(drv, name)| format!("{drv}^{name}"))),
-        )
-        .await?;
-        let items: Vec<Preview> = from_slice(&result.stdout).map_err(|_| BuildSession)?;
-        let mut pending: HashSet<_> = batch
-            .iter()
-            .map(|(drv, name)| (drv.to_string(), name.to_string()))
-            .collect();
-        for item in items {
-            let (name, path) = item.outputs;
-            let key = (item.drv_path, name);
-            if !pending.remove(&key) {
-                return Err(BuildSession);
-            }
-            if let Some(path) = path {
-                validate_store_path(&path).map_err(|_| BuildSession)?;
-                if known.contains(&path) {
-                    resolved.insert(key, path);
-                }
-            }
-        }
-        if !pending.is_empty() {
-            return Err(BuildSession);
+    // 两个独立进程并行，同组全部退出且逐批验完后才准许发起下一组。
+    for pair in preview_batches(selectors)?.chunks(2) {
+        for result in join_all(pair.iter().map(|batch| preview(batch, known))).await {
+            resolved.extend(result?);
         }
     }
     Ok(resolved)
@@ -413,5 +456,24 @@ impl Graph {
             .outputs
             .contains(output)
             .then_some(&selected.sources)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PREVIEW_BYTES, preview_batches};
+
+    #[test]
+    fn constrain_preview_arguments_by_count_and_encoded_size() {
+        assert!(preview_batches(&[]).unwrap().is_empty());
+        let short = [("drv", "out"); 513];
+        let batches = preview_batches(&short).unwrap();
+        assert_eq!(batches, [&short[..512], &short[512..]]);
+
+        let exact = "d".repeat(PREVIEW_BYTES - "输出".len() - 2);
+        let mixed = [("a", "b"), (&exact, "输出"), ("c", "d")];
+        let groups = preview_batches(&mixed).unwrap();
+        assert_eq!(groups, [&mixed[..1], &mixed[1..2], &mixed[2..]]);
+        assert!(preview_batches(&[(&exact, "输出x")]).is_err());
     }
 }

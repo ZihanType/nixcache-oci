@@ -313,7 +313,7 @@ exec "$REAL_NIX" "$@"
           inherit payload;
           outputHashAlgo = "sha256";
           outputHash = builtins.hashString "sha256" payload;
-        }) 200'''.replace("@system@", system).replace("@nonce@", root.name)
+        }) 600'''.replace("@system@", system).replace("@nonce@", root.name)
         planned = json.loads(run("nix", "build", "--offline", "--dry-run", "--json", "--no-link", "--expr", expr))
         drvs = [item["drvPath"] for item in planned]
         realised = run("nix", "build", "--offline", "--print-out-paths", "--no-link",
@@ -369,7 +369,7 @@ print(text)
         assert sorted(item["path"] for item in captured["paths"]) == sorted([*realised, captured["probe"]])
         count = len(calls.read_text().splitlines())
         print(f"{len(drvs)} 个固定输出共启动 {count} 次本机预演")
-        assert count < len(drvs), "逐输出预演导致收尾开销随派生数量增长"
+        assert count == 2, "600 个短选择器应可合并为两次有界预演"
 
 
 def check_order(binary, env, check, registry_reads):
