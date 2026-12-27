@@ -1,6 +1,6 @@
 # 缓存操作手册
 
-本文适用于 v13.0.0。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
+本文适用于 v13.0.1。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
 
 [缓存元数据备份与恢复](recovery.md)涵盖独立加密备份、时间点回退、设备重签和维护中验收。
 
@@ -15,7 +15,7 @@
 
 1. 先核对[发行清单](releases.md#验证与发布顺序)。调用方使用单独的 `workflow_dispatch` 工作流，限受信主分支，与构建、GC、备份和初始化共用同一个工作流级互斥组。旧云资源保持原状。部署只需 `contents: read`、`actions: read`、`id-token: write`。管理员令牌只传给部署 Action，构建、维护和备份均不接收。
 2. 首次由管理员确认账号、workers.dev 子域和旧资源，使用锁定的 cf 单独执行 `cf d1 create --name nixcache-metadata`。记录该库 UUID。Worker 和 D1 都叫 `nixcache-metadata`。目标为 `https://nixcache-metadata.<子域>.workers.dev`。旧 Worker、旧域名和旧库不得复用。只允许首迁移使用尚无应用表的新库。库已有内容且服务缺失时停止，先由管理员核对中断原因和备份。
-3. 将[公开绑定](../crates/nixcache-worker/README.md#接入受信工作流)设为部署作业的环境变量。工作流引用须带仓库、文件名和完整分支引用。使用 Node.js 26 和 `ZihanType/nixcache-oci/actions/worker@v13.0.0`，传入 `account-id`、`api-token`。令牌仅限目标账号的 D1 元数据、读写和 Worker 脚本读写。默认 `operation: inspect` 先验证 SHA-256、版本、Wasm 和 SQL，运行 `cf build`、启动检查、禁止建库的预部署和两轮本地迁移，再只读确认远端数据库、服务名、域名、绑定及维护状态。读取成功不能证明写权限。
+3. 将[公开绑定](../crates/nixcache-worker/README.md#接入受信工作流)设为部署作业的环境变量。工作流引用须带仓库、文件名和完整分支引用。使用 Node.js 26 和 `ZihanType/nixcache-oci/actions/worker@v13.0.1`，传入 `account-id`、`api-token`。令牌仅限目标账号的 D1 元数据、读写和 Worker 脚本读写。默认 `operation: inspect` 先验证 SHA-256、版本、Wasm 和 SQL，运行 `cf build`、启动检查、禁止建库的预部署和两轮本地迁移，再只读确认远端数据库、服务名、域名、绑定及维护状态。读取成功不能证明写权限。
 4. 在同一作业内，若输出 `fresh` 为 `false`，须先调用[备份 Action](recovery.md#备份)并等待上传。随后再次调用部署 Action，指定 `operation: deploy`，将首次输出传给 `expected-fresh`，现有库还要把备份的 `artifact-id` 传给 `backup-id`。重跑时重新备份。无法确认备份、存在任何 Worker Secret、恢复会话未结束、库归属或任一绑定不符时中止。
 5. 远端迁移成功后须无待执行脚本，零行更新必须成功以确认 D1 写权限。复核维护标记后运行 `cf deploy --prebuilt --no-provision`。核对正式域名已启用、预览已关闭、绑定和迁移与清单一致。真实匿名读取必须返回 401，同一部署身份的 OIDC 备份读取必须成功。首次部署传入 `nixcache backup --output <临时加密附件> --expect-empty`，以退出状态确认备份中没有路径。任一验证失败均保持调度暂停，禁止继续删包、初始化或发放设备令牌。
 
@@ -39,7 +39,7 @@ permissions:
   packages: write
 steps:
   - name: 初始化缓存
-    uses: ZihanType/nixcache-oci/actions/init@v13.0.0
+    uses: ZihanType/nixcache-oci/actions/init@v13.0.1
     env:
       NIXCACHE_REQUIRE_PRIVATE: 'true'
     with:
@@ -326,7 +326,7 @@ permissions:
   actions: read
   contents: read
 steps:
-  - uses: ZihanType/nixcache-oci/actions/report@v13.0.0
+  - uses: ZihanType/nixcache-oci/actions/report@v13.0.1
     with:
       kind: metrics
       build-prefix: Build

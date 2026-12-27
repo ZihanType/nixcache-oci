@@ -25,7 +25,7 @@ test('安装同版 Wasm 和全部迁移，拒绝损坏、跨版本及迁移不�
   });
   const original = readFileSync(bundle);
   const url = `https://github.com/ZihanType/nixcache-oci/releases/download/bin-${version}/nixcache-worker.json`;
-  const manifest = data => ({ version, release: '13.0.0',
+  const manifest = data => ({ version, release: '13.0.1',
     worker: { url, hash: 'sha256-' + createHash('sha256').update(data).digest('base64') } });
   writeFileSync(join(root, 'fetch.mjs'), `
     import {readFileSync} from 'node:fs';
