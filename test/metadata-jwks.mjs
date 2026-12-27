@@ -33,6 +33,17 @@ export default {
       const measured = new Proxy(statement, {
         get(target, name) {
           if (name === 'bind') return (...args) => observe(target.bind(...args));
+          // 旧版 Worker 使用 first()，其返回值没有 meta。基准在同一条 SQL
+          // 上通过 all() 读取首行和实际计量，保留空结果或按列取值的语义。
+          if (name === 'first' && request.headers.get('x-test-usage') === 'benchmark') return async column => {
+            const result = await target.all();
+            count(result);
+            const row = result.results[0];
+            if (!row) return null;
+            if (column == null) return row;
+            if (!(column in row)) throw new Error('D1 首行缺少指定列');
+            return row[column];
+          };
           if (name === 'all' || name === 'run') return async () => {
             const result = await target[name]();
             count(result);

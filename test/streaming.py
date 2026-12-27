@@ -12,21 +12,21 @@ from threading import Event
 from urllib.request import urlopen
 
 
-def wait_for(predicate, message):
-    deadline = time.monotonic() + 15
+def wait_for(predicate, message, timeout=15):
+    deadline = time.monotonic() + timeout
     while not predicate():
         assert time.monotonic() < deadline, message
         time.sleep(0.025)
 
 
 @contextmanager
-def proxy(binary, env, *args):
+def proxy(binary, env, *args, timeout=None):
     with socket.socket() as vacant:
         vacant.bind(("127.0.0.1", 0))
         port = vacant.getsockname()[1]
 
     def query(path):
-        with closing(HTTPConnection("127.0.0.1", port, timeout=3)) as client:
+        with closing(HTTPConnection("127.0.0.1", port, timeout=timeout or 3)) as client:
             client.request("GET", "/private/" + path)
             return client.getresponse().status
 
@@ -41,7 +41,7 @@ def proxy(binary, env, *args):
                 return False
 
         try:
-            wait_for(ready, "代理未启动")
+            wait_for(ready, "代理未启动", timeout or 15)
             yield f"http://127.0.0.1:{port}/private", query
         finally:
             service.terminate()

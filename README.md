@@ -85,6 +85,8 @@ and env PATH=(dirname "$native_nix")":$PATH" NIXCACHE_BIN="$target/debug/nixcach
 
 Loom 并发测试使用项目专用的 `nixcache_loom`，避免影响 Tokio 的网络模块。代理递归查询和端到端测试需要真实的 Nix。端到端测试用 Node.js 和仅连接回环地址的测试工具模拟 GHCR 与 Packages API，生成临时密钥，覆盖多平台发布、共享归档、续期、回收、签名下载和整包删除。无需 Docker。生产工具拒绝测试端口。
 
+另用 [本机暖构建对照](docs/local-benchmark.md)比较 v12.0.1 与当前版本。通过 `bash test/test-e2e.sh --benchmark` 运行 100 至 10,000 条路径、三种变化和四档延迟，保存可续跑的私有证据。
+
 主入口包含[冷构建隔离演练](test/cold.mjs)。按上例准备好 `NIXCACHE_BIN` 和原生 Nix 后可用 `node test/cold.mjs` 单独复测。演练固定同一临时 Git 提交与锁文件，分轮创建签名密钥、作业身份、Worker、空 D1 和独立 Store。离线官方签名样例和外部文件缓存提供可重现的构建输入。每轮都通过另一个空 Store 复制验签，按原回执冻结快照并完整验收。
 
 - **B 完全冷启动**只连接本轮初始化的回环私有包。构建前确认没有旧路径或索引命中，拒绝读取另一轮的回执。

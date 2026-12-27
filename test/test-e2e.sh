@@ -14,6 +14,10 @@ if head -c 512 "$(type -P nix)" | LC_ALL=C grep -aFq -- '-nix-cache-control --ni
   fi
   export PATH="${native_nix%/*}:$PATH"
 fi
+if [[ ${1:-} == --benchmark ]]; then
+  shift
+  exec python3 test/run-benchmark.py "$@"
+fi
 if [[ -z ${NIXCACHE_BIN:-} ]]; then
   cargo build --locked -p nixcache --features test-ghcr
   target=$(cargo metadata --locked --no-deps --format-version=1 | jq -r .target_directory)

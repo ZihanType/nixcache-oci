@@ -9,8 +9,6 @@ import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
-const cwd = resolve(import.meta.dirname, '../crates/nixcache-worker');
-const cf = join(cwd, 'node_modules/.bin/cf');
 const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
 const buildWorkflow = 'example/ci/.github/workflows/build.yml@refs/heads/main';
 const requestToken = 'private-job-request-token';
@@ -25,7 +23,10 @@ export async function endpoint(t, handler) {
 
 export async function localMetadata(t, {
   sources = [], trustedKey = '', repo = 'example/production', deferMigration, workflow = buildWorkflow,
+  cwd = resolve(import.meta.dirname, '../crates/nixcache-worker'), database = randomUUID(),
+  restoreState, saveState,
 } = {}) {
+  const cf = join(cwd, 'node_modules/.bin/cf');
   const state = await mkdtemp(join(tmpdir(), 'nixcache-d1-'));
   let worker;
   t.after(async () => {
@@ -33,9 +34,11 @@ export async function localMetadata(t, {
       process.kill(-worker.pid, 'SIGTERM');
       await once(worker, 'exit');
     }
+    // 只在本地开发服务完全退出后保存副本，确保 WAL 和库文件来自同一时刻。
+    if (saveState) await cp(state, saveState, {recursive:true});
     await rm(state, { recursive: true, force: true, maxRetries: 3 });
   });
-  const database = randomUUID();
+  if (restoreState) await cp(restoreState, state, {recursive:true});
   const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const key = { ...publicKey.export({ format: 'jwk' }), kid: 'test', alg: 'RS256', use: 'sig' };
   const claims = {};
@@ -80,7 +83,7 @@ export async function localMetadata(t, {
       });
     }
     await migrate(initial);
-  } else {
+  } else if (!restoreState) {
     await migrate();
   }
   const socket = createServer();

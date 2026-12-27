@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -68,6 +69,11 @@ class Packages(BaseHTTPRequestHandler):
         if not isinstance(data, bytes):
             data = json.dumps(data).encode()
             headers["Content-Type"] = "application/json"
+        if mode == "--benchmark":
+            calls.append(dict(start=self.started, end=time.time_ns() // 1_000_000,
+                              op=self.command, path=self.path.split("?")[0], status=status,
+                              sent=int(self.headers.get("Content-Length", 0)),
+                              received=0 if self.command == "HEAD" else len(data)))
         self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
         for key, value in headers.items():
@@ -78,6 +84,10 @@ class Packages(BaseHTTPRequestHandler):
 
     def dispatch(self):
         global uploads
+        if mode == "--benchmark":
+            self.started = time.time_ns() // 1_000_000
+            if self.delay:
+                time.sleep(self.delay)
         url = urlparse(self.path)
         path = unquote(url.path)
         op = self.command
@@ -240,6 +250,13 @@ class Packages(BaseHTTPRequestHandler):
 
 
 downloads = []
+calls = []
+Packages.delay = 0
+if mode == "--benchmark":
+    # 数万次轻量检查需要复用连接，避免并发样本耗尽回环临时端口。
+    Packages.protocol_version = "HTTP/1.1"
+    Packages.disable_nagle_algorithm = True
+    ThreadingHTTPServer.request_queue_size = 256
 with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "NIXCACHE_", "GH_"))}
@@ -251,7 +268,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
                NIX_CONFIG=env.get("NIX_CONFIG", "") + "\nexperimental-features = nix-command flakes\nsubstituters =\nmin-free = 0\n")
 
     def check(*args, success=True, stdout=False):
-        proc = subprocess.run([binary, *args], env=env, capture_output=True, text=True, timeout=40)
+        proc = subprocess.run([binary, *args], env=env, capture_output=True, text=True, timeout=6000 if mode == "--benchmark" else 40)
         assert (proc.returncode == 0) == success, (args, proc.stderr, proc.stdout)
         assert proc.returncode >= 0
         if env.get("GITHUB_ACTIONS") == "true":
@@ -262,6 +279,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         return proc.stdout if stdout else proc.stderr
 
     assert "test-ghcr" in subprocess.check_output([binary,"--version"],env=env,text=True)
+    if mode == "--benchmark":
+        from benchmark import benchmark
+        try:
+            benchmark(binary, env, check, Packages, calls, downloads, blobs, tags, manifests, ids)
+        finally:
+            (Path(env["TEST_OUTPUT"]) / "archive.json").write_text(json.dumps(calls))
+        server.shutdown()
+        sys.exit(0)
     if mode == "--cold":
         from cold import check_cold
         check_cold(binary, env, check, Packages, blobs, tags, manifests, writes, registry_reads)
