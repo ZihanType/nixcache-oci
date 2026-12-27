@@ -6,9 +6,12 @@ use nixcache_core::metadata::{BuildIdentity, MaintenanceIdentity};
 use ring::signature::{RSA_PKCS1_2048_8192_SHA256 as RS256, RsaPublicKeyComponents as RsaKey};
 use serde::Deserialize;
 use serde_json::{from_slice, from_str};
-use worker::{Date, Env, Fetch, Request, Url};
+use worker::{Date, Fetch, Request, Url};
 
-use super::Failure::{self, Denied, Service};
+use super::{
+    Failure::{self, Denied, Service},
+    meter::RequestEnv as Env,
+};
 
 const ISSUER: &str = "https://token.actions.githubusercontent.com";
 const JWKS: &str = "https://token.actions.githubusercontent.com/.well-known/jwks";

@@ -19,7 +19,7 @@ use nixcache_core::{
         SnapshotRequest,
     },
 };
-use nixcache_ghcr::canonical_repository;
+use nixcache_ghcr::{canonical_repository, operations::worker};
 use reqwest::{Client, Response, Url, redirect::Policy};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{from_slice, to_vec};
@@ -29,9 +29,10 @@ use zeroize::Zeroizing;
 
 mod batch;
 
+pub(crate) use batch::PUBLICATION_WINDOW;
+
 use self::{MetadataError::*, batch::Queue};
 use crate::env::Env;
-pub(crate) use batch::PUBLICATION_WINDOW;
 
 #[derive(Clone, Copy, Debug, Error)]
 pub enum MetadataError {
@@ -464,14 +465,12 @@ async fn authorized<T: DeserializeOwned>(
     token: &str,
     payload: &impl Serialize,
 ) -> Result<T, MetadataError> {
-    let response = client
+    let request = client
         .post(service.join(route.into()).map_err(|_| Configuration)?)
         .bearer_auth(token)
         .header("Content-Type", "application/json")
-        .body(to_vec(payload).map_err(|_| Configuration)?)
-        .send()
-        .await
-        .map_err(|_| Unavailable)?;
+        .body(to_vec(payload).map_err(|_| Configuration)?);
+    let response = worker(request, route).await.map_err(|_| Unavailable)?;
     // 202 只代表发布服务已接收等待中的产物，不允许读取端据此误判缺包。
     if response.status().as_u16() == 202 && route.accepts_pending() {
         return from_slice(&response.bytes().await.map_err(|_| Unavailable)?)

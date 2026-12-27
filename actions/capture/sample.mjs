@@ -2,6 +2,7 @@ import { appendFileSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { optional, operations, remoteRows, ms } from '../report/performance.mjs';
 import { formatSize } from '../report/format.mjs';
 
 const hash = path => path.split('/').at(-1).slice(0,32);
@@ -38,7 +39,7 @@ function transfer(events,start,end) {
   return {uploadBytes,overlapMs};
 }
 
-export function sample(raw, baseline, evidence, {uploads,records=[],closedAtMs}={}) {
+export function sample(raw, baseline, evidence, {uploads,records=[],closedAtMs,dir,session}={}) {
   const {capture, outcomes, system, origin} = JSON.parse(raw);
   const runtime = new Set(capture.runtime);
   const before = new Set(evidence?.before);
@@ -81,7 +82,62 @@ export function sample(raw, baseline, evidence, {uploads,records=[],closedAtMs}=
                (copies[item.path] === 'proxy' && kind === 'official')) source = 'other';
     return {id,role,bytes:item.narSize,archive,stored,refs:item.references.map(hash),covered,source};
   });
-  return {system,paths,timing,receipt:'sha256:' + createHash('sha256').update(raw).digest('hex')};
+  const result = {system,paths,timing,receipt:'sha256:' + createHash('sha256').update(raw).digest('hex')};
+  if (dir && capture.attempt) {
+    result.performance = performanceReport(paths,capture,outcomes,evidence,{dir,session,uploads,closedAtMs});
+  }
+  return result;
+}
+
+// 路径指标沿用回执的去重集合，排除探针。不同证据维度允许重叠。
+function performanceReport(paths, capture, outcomes, evidence, {dir,session,uploads,closedAtMs}) {
+  const registration = optional(join(dir,'registration.json'));
+  const proxy = optional(join(dir,'proxy-timing.json'));
+  const drain = optional(join(session,'drained.json'));
+  const reconciliation = optional(join(session,'reconciliation.json'));
+  const items = paths.filter(p=>p.role!=='probe');
+  const sources = (...types) => items.filter(p=>types.includes(p.source)).length;
+  const measured = value => sources('missing') ? null : value;
+  const reconciled = key => {
+    if (!Array.isArray(reconciliation?.[key])) return null;
+    const ids = new Set(reconciliation[key]);
+    return items.filter(item=>ids.has(item.id)).length;
+  };
+  const counts = {
+    total:items.length, local:measured(sources('local')), covered:items.filter(p=>p.covered).length,
+    memory:reconciled('memory'), remote:reconciled('remote'), fallback:reconciled('fallback'),
+    uploaded:items.filter(p=>outcomes[p.id].kind==='uploaded').length,
+    copied:measured(sources('private','crossRunner','rerun','other')),
+    crossRunner:measured(sources('crossRunner')), rerun:measured(sources('rerun')),
+  };
+  // 完全命中候选以无新上传为准，正式比较仍需按受保护记录匹配输入与基线。
+  // 日常增量要求已有私有条目占多数，其余有新上传的轮次作为冷构建样本。
+  const privateCount = items.filter(p=>outcomes[p.id].kind!=='official').length;
+  const scenario = !items.length || capture.partial ? null : !counts.uploaded ? 'hit'
+    : counts.covered*2>privateCount ? 'incremental' : 'cold';
+  const {startedAtMs:start,finishedAtMs:end} = evidence;
+  const remote = operations(process.env.NIXCACHE_OPERATIONS || join(dir,'operations.private'), event=>
+    elapsed(start,end)===null ? 'unknown' : event.at<start ? 'startup' : event.at<end ? 'build' : 'finish');
+  return {attempt:capture.attempt,scenario,counts,status:evidence.status ?? null,
+    startedAtMs:registration?.startedAtMs,closedAtMs,buildStartedAtMs:start,buildFinishedAtMs:end,
+    registrationMs:elapsed(registration?.startedAtMs,registration?.finishedAtMs),
+    evaluationMs:elapsed(registration?.startedAtMs,registration?.evaluatedAtMs),
+    traversalMs:elapsed(evidence.traversalAtMs,start),
+    proxyMs:elapsed(proxy?.startedAtMs,proxy?.finishedAtMs),
+    drainMs:elapsed(drain?.startedAtMs,drain?.finishedAtMs),
+    sentBytes:transfer(uploads,0,Number.MAX_SAFE_INTEGER).uploadBytes,
+    ...remote};
+}
+
+const scenarios = {hit:'完全命中候选',incremental:'日常增量',cold:'冷构建'};
+function performanceSummary(report) {
+  const {counts:c} = report;
+  return ['### 第 '+report.attempt+' 次尝试 · '+(scenarios[report.scenario] ?? '样本待核实'),
+    '目标登记 '+ms(report.registrationMs)+'（含求值 '+ms(report.evaluationMs)+'），代理启动 '+ms(report.proxyMs)+'，本地依赖遍历 '+ms(report.traversalMs)+'，后台排空 '+ms(report.drainMs)+'。',
+    '不含探针共 '+c.total+' 条路径，本地已有 '+(c.local ?? '未知')+'，内存复用 '+(c.memory ?? '未知')+
+    '，远端核对 '+(c.remote ?? '未知')+'，补漏 '+(c.fallback ?? '未知')+'，上传 '+c.uploaded+'，实际复制 '+(c.copied ?? '未知')+'。',
+    '包含探针和重试的实际发送量 '+(valid(report.sentBytes)?formatSize(report.sentBytes):'未知')+'。',
+    remoteRows(report),''].join('\n\n');
 }
 
 export function renderSample({paths,timing}) {
@@ -90,7 +146,6 @@ export function renderSample({paths,timing}) {
   const added = items.length-count('local')-count('missing');
   const cached = count('private')+count('rerun')+count('crossRunner');
   const measured = value => count('missing') ? '未知' : value;
-  const ms = n => valid(n) ? n+' ms' : '未知';
   const latency = timing.latencyMs.toSorted((a,b)=>a-b);
   const median = latency[Math.ceil(latency.length/2)-1];
   const bytes = valid(timing.uploadBytes) ? formatSize(timing.uploadBytes) : '未知';
@@ -110,11 +165,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     let uploads;
     try { uploads = lines(join(dir,'nixcache-uploads','stream.jsonl')); } catch { /* 未知上传量不影响复用率 */ }
-    const result=sample(read(dir,'receipt-'+system+'.json'),JSON.parse(read(session,'reused.json')),
-      JSON.parse(read(dir,'reuse-evidence.json')), {uploads,records:lines(join(session,'stream.jsonl')),
-        closedAtMs:Math.floor(statSync(join(session,'receipt.json')).mtimeMs)});
+    const raw = read(dir,'receipt-'+system+'.json');
+    const evidence = JSON.parse(read(dir,'reuse-evidence.json'));
+    const closedAtMs = Math.floor(statSync(join(session,'receipt.json')).mtimeMs);
+    const result=sample(raw,JSON.parse(read(session,'reused.json')),evidence,
+      {uploads,records:lines(join(session,'stream.jsonl')),closedAtMs,dir,session});
     writeFileSync(join(dir,'sample.json'), JSON.stringify(result),{mode:0o600});
-    if (summary) appendFileSync(summary,renderSample(result));
+    if (summary) appendFileSync(summary,renderSample(result)+(result.performance ? performanceSummary(result.performance) : ''));
     if (result.timing.uploadBytes === null || result.paths.some(p=>p.source==='missing'))
       console.log('::warning::缺少部分计量或构建前基线，保留已核实的观测记录。');
   } catch { process.exitCode = 1; }

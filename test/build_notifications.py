@@ -179,7 +179,7 @@ exec "$REAL_NIX" "$@"
         action = Path(__file__).resolve().parents[1] / "actions/proxy/session.sh"
         (root / "nixcache").symlink_to(binary)
         wrapper.unlink()
-        action_env = dict(env, RUNNER_TEMP=tmp, NIXCACHE_PORT=str(number), NIXCACHE_BUILD_TARGETS=str(manifest),
+        action_env = dict(env, RUNNER_TEMP=tmp, NIXCACHE_OBSERVE="true", NIXCACHE_PORT=str(number), NIXCACHE_BUILD_TARGETS=str(manifest),
                           NIXCACHE_INPUT_ID_FILE=str(identity), PATH=f"{root}:{env['PATH']}")
         del action_env["NIXCACHE_INPUT_ID"]
         action_env["NIXCACHE_PROXY_SIGNING_KEY"] = Path(action_env.pop("NIXCACHE_SIGNING_KEY_FILE")).read_text().strip()
@@ -193,5 +193,8 @@ exec "$REAL_NIX" "$@"
                              capture_output=True, text=True, timeout=45)
         assert run.returncode == 0, "通用代理会话没有交付可用的构建钩子"
         assert json.loads((root / "nixcache-build/drained.json").read_text())["published"] == 1
+        timing = json.loads((root/"proxy-timing.json").read_text())
+        assert timing["startedAtMs"] <= timing["finishedAtMs"]
+        assert (root/"operations.private").stat().st_mode & 0o077 == 0
         paths = (root / "nixcache-build/authorized.jsonl").read_text().splitlines()
         assert [json.loads(line)["path"] for line in paths] == [pending["outputs"]["out"]]

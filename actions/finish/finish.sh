@@ -13,6 +13,9 @@ if (( ROUND < GITHUB_RUN_ATTEMPT )); then
   printf 'retry=true\nsystems=%s\nattempts=%s\n' "$NIXCACHE_EXPECT_SYSTEMS" "$(jq -c . <<< "$NIXCACHE_RECEIPT_ATTEMPTS")" >> "$GITHUB_OUTPUT"
   exit 0
 fi
+# shellcheck source=actions/report/stage.sh
+source "$GITHUB_ACTION_PATH/../report/stage.sh"
+measure_stage renewal
 echo 'retry=false' >> "$GITHUB_OUTPUT"
 download() {
   gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$1" --dir "$2" >/dev/null 2>&1

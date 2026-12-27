@@ -4,6 +4,9 @@ set -euo pipefail
 umask 077
 cd "$RUNNER_TEMP"
 [[ "$ROUND" =~ ^[1-9][0-9]*$ && "$ROUND" -le "$GITHUB_RUN_ATTEMPT" ]] || exit 1
+# shellcheck source=actions/report/stage.sh
+source "$GITHUB_ACTION_PATH/../report/stage.sh"
+measure_stage verify
 VERIFY_START=$(node -p 'Date.now()')
 export VERIFY_START
 mkdir -p verification

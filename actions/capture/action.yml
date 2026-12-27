@@ -69,6 +69,10 @@ runs:
           echo 'result=empty' >> "$GITHUB_OUTPUT"
           exit 0
         fi
+        if [[ "${NIXCACHE_OBSERVE:-}" == true ]]; then
+          env -u NIXCACHE_ARTIFACT_KEY -u NIXCACHE_INPUT_ID node "$GITHUB_ACTION_PATH/../report/stage.mjs" receipt start ||
+            echo '::warning::回执加密传输缺少起点。'
+        fi
         nixcache artifact seal receipt "$NIXCACHE_OUTPUT_RECEIPT" "$RUNNER_TEMP/receipt-$NIXCACHE_SYSTEM.enc"
         jq -er 'if .capture.partial then "result=partial" else "result=complete" end' "$NIXCACHE_OUTPUT_RECEIPT" >> "$GITHUB_OUTPUT"
         if jq -e '.capture.roots | length == 0' "$NIXCACHE_OUTPUT_RECEIPT" >/dev/null; then
@@ -83,6 +87,7 @@ runs:
           fi
         fi
     - name: Upload Build Receipt Artifact
+      id: transfer
       if: steps.capture.outputs.result != 'empty'
       uses: actions/upload-artifact@v7
       with:
@@ -92,6 +97,14 @@ runs:
           ${{ runner.temp }}/sample-${{ inputs.system }}.enc
         retention-days: 2
         if-no-files-found: error
+
+    - name: 汇总加密传输或失败前的远端请求
+      if: always() && env.NIXCACHE_OBSERVE == 'true'
+      continue-on-error: true
+      shell: bash
+      env:
+        RESULT: ${{ steps.transfer.outcome }}
+      run: node "$GITHUB_ACTION_PATH/../report/stage.mjs" receipt end "$RESULT"
 
     - name: 保存加密诊断
       if: failure()

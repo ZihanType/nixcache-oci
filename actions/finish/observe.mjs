@@ -17,12 +17,14 @@ try {
       const digestOf = value => createHash('sha256').update(value).digest('hex');
       const comparable = capture.input && !paths.some(p=>p.source==='missing');
       const baseline = paths.filter(p=>p.role!=='probe').map(p=>[p.id,p.covered,p.source==='local']);
-      platforms.push({system,paths,timing,attempt:capture.attempt,
+      platforms.push({system,paths,timing,performance:sample.performance,attempt:capture.attempt,
         input:capture.input ? digestOf(capture.input) : undefined,
         baseline:comparable ? digestOf(JSON.stringify(baseline)) : undefined});
     } catch { missing.push(system); }
   }
   if (missing.length) console.log('::warning::本次发布有平台缺少匹配的观测记录。');
+  let renewal;
+  try { renewal = read('renewal-timing.json'); } catch { /* 旧材料没有单独计量 */ }
   writeFileSync(join(dir,'observation.json'),JSON.stringify({measuredAt:new Date(renewed_at * 1000).toISOString(),
-    purpose:prewarm === 'true' ? 'prewarm' : 'regular',platforms,missing}),{mode:0o600});
+    purpose:prewarm === 'true' ? 'prewarm' : 'regular',platforms,missing,renewal}),{mode:0o600});
 } catch { process.exitCode = 1; }

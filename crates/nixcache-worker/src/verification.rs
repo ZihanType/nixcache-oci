@@ -1,10 +1,11 @@
 //! 使用 Worker 的时钟和 D1 首次冻结记录裁定窗口。读请求永不登记新轮次或触发续期。
 use nixcache_core::metadata::SnapshotRequest;
 use serde_json::from_slice;
-use worker::{Date, Env, Request, Response};
+use worker::{Date, Request, Response};
 
 use super::{
     Failure::{self, Conflict, Denied},
+    meter::RequestEnv as Env,
     oidc,
 };
 

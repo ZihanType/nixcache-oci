@@ -20,26 +20,46 @@ export default {
     const marker = request.headers.get('x-test-maintenance');
     if (marker) env = { ...env, NIXCACHE_MAINTENANCE: marker };
     if (!request.headers.has('x-test-usage')) return new Metadata(ctx, env).fetch(request);
-    // 只汇总本次本地 D1 批处理返回的计量，绝不记录查询、参数或路径。
-    let read = 0, written = 0, peak = 0;
+    // 对照正式响应，独立汇总 D1 返回的批处理和单条语句计量，不记录查询或参数。
+    let queries = 0, read = 0, written = 0, peak = 0;
+    function count({meta}) {
+      queries++;
+      read += meta.rows_read;
+      written += meta.rows_written;
+      peak = Math.max(peak, meta.rows_written);
+    }
+    const raw = new WeakMap();
+    function observe(statement) {
+      const measured = new Proxy(statement, {
+        get(target, name) {
+          if (name === 'bind') return (...args) => observe(target.bind(...args));
+          if (name === 'all' || name === 'run') return async () => {
+            const result = await target[name]();
+            count(result);
+            return result;
+          };
+          return typeof target[name] === 'function' && name !== 'constructor'
+            ? target[name].bind(target) : target[name];
+        },
+      });
+      raw.set(measured, statement);
+      return measured;
+    }
     const DB = new Proxy(env.DB, {
       get(db, name) {
+        if (name === 'prepare') return sql => observe(db.prepare(sql));
         if (name !== 'batch') return typeof db[name] === 'function' && name !== 'constructor'
           ? db[name].bind(db) : db[name];
         return async statements => {
-          const results = await db.batch(statements);
-          for (const {meta} of results) {
-            read += meta.rows_read;
-            written += meta.rows_written;
-            peak = Math.max(peak, meta.rows_written);
-          }
+          const results = await db.batch(statements.map(s => raw.get(s) ?? s));
+          results.forEach(count);
           return results;
         };
       },
     });
     const result = await new Metadata(ctx, {...env, DB}).fetch(request);
     const response = new Response(result.body, result);
-    response.headers.set('x-test-usage', JSON.stringify({read, written, peak}));
+    response.headers.set('x-test-usage', JSON.stringify({queries, read, written, peak}));
     return response;
   },
 };

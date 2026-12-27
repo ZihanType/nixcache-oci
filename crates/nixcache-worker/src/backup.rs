@@ -6,11 +6,13 @@ use nixcache_core::{
 };
 use serde::Deserialize;
 use serde_json::{from_slice, from_str};
-use worker::{Env, Request, Response};
+use worker::{Request, Response};
 
 use super::{
     Failure::{self, Denied, Service},
-    MAX_ENTRIES, oidc,
+    MAX_ENTRIES,
+    meter::RequestEnv as Env,
+    oidc,
 };
 
 #[derive(Deserialize)]

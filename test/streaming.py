@@ -207,7 +207,7 @@ def check_streaming(binary, env, downloads, packages):
                   summary["finishedAtMs"] - summary["startedAtMs"], "ms")
 
 
-def check_order(binary, env, check):
+def check_order(binary, env, check, registry_reads):
     """不发任何通知，在空库与已有同一批产物时分别核对共享依赖。"""
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -231,36 +231,87 @@ def check_order(binary, env, check):
           inputs = layer "base" [ (builtins.toFile "private-source" "@nonce@") ];
         in layer "root" (layer "lib" inputs)
         '''.replace("@system@", system).replace("@nonce@", root.name)
-        plan = json.loads(subprocess.check_output(
-            ["nix", "build", "--json", "--offline", "--no-link", "--expr", expr], env=env, text=True))
         manifest = root / "targets.json"
         report = root / "report.json"
-        report.write_text(json.dumps(plan))
-        for attempt, label, kind in [("1", "cold", "uploaded"), ("2", "warm", "reused")]:
+        def now():
+            return time.time_ns() // 1_000_000
+
+        for attempt, label, changed in [("1","cold",25), ("2","hit",0), ("3","incremental",1)]:
+            run = root / label
+            run.mkdir()
+            if label == "incremental":
+                # 仅改变一个根，确保其余根和共享依赖仍是同一份输入。
+                expr = expr.replace("name = level + toString i;", 'name = if level == "root" && i == 0 then "changed" else level + toString i;')
+                identity.write_text("private-one-change")
+                env["NIXCACHE_INPUT_ID"] = identity.read_text()
+            command = ["nix","build","--json","--offline","--no-link","--expr",expr]
+            registered = now()
+            plan = json.loads(subprocess.check_output(command + ["--dry-run"], env=env, text=True))
             with urlopen(f"{env['TEST_ROUNDS']}/{attempt}", timeout=5) as response:
                 assert response.status == 200
             env["GITHUB_RUN_ATTEMPT"] = attempt
             manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
                 runAttempt=attempt, inputId=identity.read_text(), targets=plan)))
-            session = root / label
-            receipt = root / f"{label}.json"
+            (run/"registration.json").write_text(json.dumps(dict(startedAtMs=registered,finishedAtMs=now())))
+            session = run / "session"
+            receipt = run / f"receipt-{system}.json"
+            uploads = run / "nixcache-uploads"
+            uploads.mkdir()
+            env.update(NIXCACHE_BUILD_SESSION=str(session),RUNNER_TEMP=str(run),
+                       NIXCACHE_UPLOAD_JOURNAL=str(uploads/"stream.jsonl"),GITHUB_STEP_SUMMARY=str(run/"summary"))
+            operations = root / f"{label}.private"
+            env["NIXCACHE_OPERATIONS"] = str(operations)
+            registry_reads.clear()
+            starting = now()
             with proxy(binary, env, "--build-targets", manifest, "--build-session", session) as (_, query):
-                start = time.monotonic()
+                (run/"proxy-timing.json").write_text(json.dumps(dict(startedAtMs=starting,finishedAtMs=now())))
+                before = subprocess.check_output(["nix-store","--query","--requisites","--include-outputs",
+                      *[target["drvPath"] for target in plan]],env=env,text=True).splitlines()
+                if label == "hit":
+                    # 在两次 Nix 调用之间只查询元数据，不执行复制。
+                    assert query(Path(plan[0]["outputs"]["out"]).name[:32]+".narinfo") == 200
+                start = now()
+                actual = subprocess.check_output(command,env=env,text=True)
+                end = now()
+                report.write_text(actual)
+                (run/"reuse-evidence.json").write_text(json.dumps(dict(before=before,copies={},startedAtMs=start,finishedAtMs=end,status=0)))
                 check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt)
-                print(label, round((time.monotonic() - start) * 1000), "ms")
                 data = json.loads(receipt.read_text())
                 assert len(data["capture"]["runtime"]) == 25
                 assert len(data["outcomes"]) == 26
                 probe = Path(data["capture"]["probe"]).name[:32]
-                # 没有通知，暖轮的本机索引还缺本轮登记与保留依据。两轮探针都需补漏。
+                # 没有通知，暖轮的本机索引还缺本轮登记与保留依据。各轮探针和新路径都需补漏。
                 reconciled = json.loads((session / "reconciliation.json").read_text())
                 assert not reconciled["memory"]
                 assert set(reconciled["remote"]) == set(data["outcomes"])
-                assert set(reconciled["fallback"]) == ({probe} if label == "warm" else set(data["outcomes"]))
+                assert set(reconciled["fallback"]) == {key for key,item in data["outcomes"].items() if item["kind"]=="uploaded"}
                 assert data["outcomes"].pop(probe)["kind"] == "uploaded"
-                assert all(row["kind"] == kind for row in data["outcomes"].values())
+                assert sum(row["kind"] == "uploaded" for row in data["outcomes"].values()) == changed
                 for path in data["capture"]["roots"]:
                     assert query(Path(path).name[:32] + ".narinfo") == 200
+
+            subprocess.run(["node","actions/capture/sample.mjs"], env=env,check=True)
+            sample = json.loads((run/"sample.json").read_text())
+            metrics = sample["performance"]
+            assert metrics["scenario"] == label
+            assert metrics["attempt"] == int(attempt)
+            assert metrics["counts"]["uploaded"] == changed
+            assert metrics["counts"]["covered"] == 25-changed
+            assert metrics["counts"]["local"] == 25-changed + (label == "cold")
+            assert metrics["counts"]["remote"] + metrics["counts"]["memory"] == 25
+            assert metrics["counts"]["copied"] == 0 and metrics["counts"]["fallback"] == changed
+            assert metrics["registrationMs"] >= 0 and metrics["proxyMs"] >= 0 and metrics["drainMs"] >= 0
+            assert metrics["sentBytes"] >= sample["timing"]["uploadBytes"]
+            assert sample["timing"]["finishMs"] == (session/"receipt.json").stat().st_mtime_ns // 1_000_000 - end
+            assert all(token not in (run/"summary").read_text() for token in ["private-", "/nix/store/", "sha256:", env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]])
+            total = metrics["total"]
+            for category, method, prefix in [("manifest", None, "manifests/"), ("head","HEAD","blobs/"), ("download","GET","blobs/")]:
+                expected = [path for op,path in registry_reads if path.startswith(prefix) and (method is None or method==op)]
+                assert total[category] == len(expected) and total[category+"Unique"] == len(set(expected)), category
+            cost = {key:total[key] for key in ("worker","queries","read","written")}
+            assert all(sum(phase[key] for phase in metrics["phases"].values()) == n for key,n in cost.items())
+            print(json.dumps(dict(attempt=attempt,cost=cost,scenario=label,finishMs=sample["timing"]["finishMs"],
+                                  sentBytes=metrics["sentBytes"],manifest=total["manifest"],head=total["head"],download=total["download"])))
 
 
 def check_faults(binary, env, packages, writes):

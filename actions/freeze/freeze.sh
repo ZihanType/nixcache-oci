@@ -4,9 +4,13 @@ set -euo pipefail
 umask 077
 cd "$RUNNER_TEMP"
 [[ "$ROUND" =~ ^[1-9][0-9]*$ ]] || exit 1
+# shellcheck source=actions/report/stage.sh
+source "$GITHUB_ACTION_PATH/../report/stage.sh"
 if [[ "$RETRY" == true && "$ROUND" -lt "$GITHUB_RUN_ATTEMPT" ]]; then
+  measure_stage restore
   bash "$GITHUB_ACTION_PATH/../restore-snapshot.sh" > snapshot-scope.json
 elif [[ "$RETRY" == false && "$ROUND" == "$GITHUB_RUN_ATTEMPT" ]]; then
+  measure_stage freeze
   nixcache snapshot freeze --input round.json --output snapshot.enc --reason "$REASON" --systems "$SYSTEMS"
   nixcache snapshot restore --input snapshot.enc --round "$ROUND" > snapshot-scope.json
 else

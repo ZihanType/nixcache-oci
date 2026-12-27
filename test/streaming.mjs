@@ -84,23 +84,25 @@ test('收尾补齐已知共享依赖，非环产物首次提交即可读，暖�
     res.end();
   });
   let batches = 0, pending = 0, held, advanced = false;
-  const usage = {1:{read:0,written:0,peak:0}, 2:{read:0,written:0,peak:0}};
+  const usage = Object.fromEntries([1,2,3].map(n=>[n,{worker:0,queries:0,read:0,written:0}]));
   const gateway = await endpoint(t, async (req, res) => {
     let text = '';
     for await (const chunk of req) text += chunk;
     const headers = {...req.headers};
-    if (req.url === '/v1/batch') headers['x-test-usage'] = '1';
+    headers['x-test-usage'] = '1';
     const upstream = request(url + req.url, { method: req.method, headers }, async response => {
       let body = '';
       for await (const chunk of response) body += chunk;
+      const total = usage[claims.run_attempt];
+      const {queries, read, written} = JSON.parse(response.headers['x-test-usage']);
+      total.worker++;
+      total.queries += queries;
+      total.read += read;
+      total.written += written;
+      res.setHeader('x-nixcache-d1',response.headers['x-nixcache-d1']);
       if (req.url === '/v1/batch' && response.statusCode === 200) {
         batches++;
         pending += JSON.parse(body).filter(result => result.Ok?.pending).length;
-        const total = usage[claims.run_attempt];
-        const {read, written, peak} = JSON.parse(response.headers['x-test-usage']);
-        total.read += read;
-        total.written += written;
-        total.peak = Math.max(total.peak, peak);
         // 暂扣第一组基础依赖的预检响应，只有独立分支收到回复才能放行。
         if (claims.run_attempt === '1' && JSON.parse(text).items.some(i => i.prepare?.fingerprint.includes('-base'))) {
           if (!held) {
@@ -126,8 +128,13 @@ test('收尾补齐已知共享依赖，非环产物首次提交即可读，暖�
       TEST_SIGNING_KEY: secret, TEST_PUBLIC_KEY: trustedKey,
     },
   });
-  t.diagnostic(`两次收尾共 ${batches} 批，待发布 ${pending} 项。${stdout.trim()}`);
-  t.diagnostic(`本地 D1 发布批次的读写行和单条语句写入峰值 ${JSON.stringify(usage)}`);
+  t.diagnostic(`三次收尾共 ${batches} 批，待发布 ${pending} 项。${stdout.trim()}`);
+  const samples = stdout.trim().split('\n');
+  assert.equal(samples.length,3);
+  for (const line of samples) {
+    const {attempt,cost} = JSON.parse(line);
+    assert.deepEqual(cost, usage[attempt], '正式汇总与回环网关及 D1 的读写计量不符');
+  }
   assert.equal(pending, 0);
   assert.ok(advanced, '一批预检受阻时，独立的基础依赖仍应推进');
 });
@@ -180,7 +187,7 @@ test('平台收尾签发加密回执，整轮统一续期，失败重跑只沿�
         response.resume();
         return res.destroy();
       }
-      res.writeHead(response.statusCode);
+      res.writeHead(response.statusCode,{'x-nixcache-d1':response.headers['x-nixcache-d1']});
       response.pipe(res);
     });
     forward.end(body);

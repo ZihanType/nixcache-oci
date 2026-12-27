@@ -23,6 +23,7 @@ use crate::{
     MetadataCacheStats, OciClient, OciError, OciReadLimits, OciTransport, RegistryCredentials,
     TransportError, check_content_length, collect_limited,
     metadata_cache::{MetadataDiskCache, RequestKind},
+    operations::registry,
     upload_journal::UploadJournal,
 };
 
@@ -205,9 +206,7 @@ impl ReqwestTransport {
         } else {
             self.client.head(url)
         };
-        let resp = request
-            .headers(headers)
-            .send()
+        let resp = registry(request.headers(headers))
             .await
             .map_err(map_reqwest_error)?;
         let status = resp.status();
@@ -361,11 +360,7 @@ impl OciTransport for ReqwestTransport {
         max_bytes: u64,
     ) -> Result<(StatusCode, HeaderMap, Self::BodyStream), TransportError> {
         self.observe_request(RequestKind::Get);
-        let resp = self
-            .client
-            .get(url)
-            .headers(headers)
-            .send()
+        let resp = registry(self.client.get(url).headers(headers))
             .await
             .map_err(map_reqwest_error)?;
         let status = resp.status();
@@ -384,11 +379,7 @@ impl OciTransport for ReqwestTransport {
         headers: HeaderMap,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
         self.observe_request(RequestKind::Write);
-        let resp = self
-            .client
-            .post(url)
-            .headers(headers)
-            .send()
+        let resp = registry(self.client.post(url).headers(headers))
             .await
             .map_err(map_reqwest_error)?;
         Ok((resp.status(), resp.headers().clone()))
@@ -402,14 +393,14 @@ impl OciTransport for ReqwestTransport {
     ) -> Result<StatusCode, TransportError> {
         self.observe_request(RequestKind::Write);
         headers.insert(CONTENT_LENGTH, HeaderValue::from(body.len() as u64));
-        let resp = self
-            .client
-            .put(url)
-            .headers(headers)
-            .body(self.bytes_body(body)?)
-            .send()
-            .await
-            .map_err(map_reqwest_error)?;
+        let resp = registry(
+            self.client
+                .put(url)
+                .headers(headers)
+                .body(self.bytes_body(body)?),
+        )
+        .await
+        .map_err(map_reqwest_error)?;
         Ok(resp.status())
     }
 
@@ -421,24 +412,20 @@ impl OciTransport for ReqwestTransport {
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
         self.observe_request(RequestKind::Write);
         headers.insert(CONTENT_LENGTH, HeaderValue::from(body.len() as u64));
-        let resp = self
-            .client
-            .put(url)
-            .headers(headers)
-            .body(self.bytes_body(body)?)
-            .send()
-            .await
-            .map_err(map_reqwest_error)?;
+        let resp = registry(
+            self.client
+                .put(url)
+                .headers(headers)
+                .body(self.bytes_body(body)?),
+        )
+        .await
+        .map_err(map_reqwest_error)?;
         Ok((resp.status(), resp.headers().clone()))
     }
 
     async fn delete(&self, url: &str, headers: HeaderMap) -> Result<StatusCode, TransportError> {
         self.observe_request(RequestKind::Delete);
-        let resp = self
-            .client
-            .delete(url)
-            .headers(headers)
-            .send()
+        let resp = registry(self.client.delete(url).headers(headers))
             .await
             .map_err(map_reqwest_error)?;
         Ok(resp.status())
@@ -450,11 +437,7 @@ impl OciTransport for ReqwestTransport {
         headers: HeaderMap,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
         self.observe_request(RequestKind::Delete);
-        let resp = self
-            .client
-            .delete(url)
-            .headers(headers)
-            .send()
+        let resp = registry(self.client.delete(url).headers(headers))
             .await
             .map_err(map_reqwest_error)?;
         Ok((resp.status(), resp.headers().clone()))

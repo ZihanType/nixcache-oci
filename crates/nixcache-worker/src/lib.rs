@@ -1,6 +1,7 @@
 //! 只处理经认证的元数据请求，归档始终由客户端直接访问 GHCR。
 mod backup;
 mod gc;
+mod meter;
 mod oidc;
 mod publication;
 mod recovery;
@@ -19,7 +20,10 @@ use serde::Deserialize;
 use serde_json::{from_slice, from_str};
 use worker::{Context, Env, Error, Method, Request, Response, Result, event};
 
-use self::Failure::{Denied, Service};
+use self::{
+    Failure::{Denied, Service},
+    meter::RequestEnv,
+};
 
 enum Failure {
     Denied,
@@ -41,7 +45,7 @@ struct Row {
 // 游标由主键索引定位。每页最多 64 项，即使单项达到请求上限也至多读取 16 MiB 正文。
 const MAX_ENTRIES: u16 = 64;
 
-async fn index(env: &Env, query: IndexRequest) -> Result<Response> {
+async fn index(env: &RequestEnv, query: IndexRequest) -> Result<Response> {
     // 在第一页之前记下起点，读取完所有页后补齐期间的变更。
     let cursor = if query.after.is_none() {
         Some(
@@ -82,7 +86,7 @@ async fn index(env: &Env, query: IndexRequest) -> Result<Response> {
     Response::from_json(&page)
 }
 
-async fn changes(env: &Env, query: ChangesRequest) -> Result<Response, Failure> {
+async fn changes(env: &RequestEnv, query: ChangesRequest) -> Result<Response, Failure> {
     #[derive(Deserialize)]
     struct Updated {
         version: u64,
@@ -115,7 +119,7 @@ async fn changes(env: &Env, query: ChangesRequest) -> Result<Response, Failure> 
     })?)
 }
 
-async fn authorize_read(req: &Request, env: &Env, reader: &Reader) -> Result<(), Failure> {
+async fn authorize_read(req: &Request, env: &RequestEnv, reader: &Reader) -> Result<(), Failure> {
     match reader {
         Reader::Actions(identity) => oidc::authorize(req, env, identity, "read").await,
         Reader::Device { repo } => {
@@ -138,7 +142,7 @@ async fn authorize_read(req: &Request, env: &Env, reader: &Reader) -> Result<(),
     }
 }
 
-async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
+async fn dispatch(mut req: Request, env: RequestEnv) -> Result<Response, Failure> {
     if req.method() != Method::Post {
         return Ok(Response::error("Not found", 404)?);
     }
@@ -251,7 +255,8 @@ async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
 
 #[event(fetch)]
 async fn main(req: Request, env: Env, _: Context) -> Result<Response> {
-    let response = match dispatch(req, env).await {
+    let env = RequestEnv::new(env);
+    let response = match dispatch(req, env.clone()).await {
         Ok(response) => response,
         Err(Denied) => Response::error("Unauthorized", 401)?,
         Err(Service) => Response::error("Unavailable", 503)?,
@@ -260,5 +265,6 @@ async fn main(req: Request, env: Env, _: Context) -> Result<Response> {
     response
         .headers()
         .set("Cache-Control", "private, no-store")?;
+    env.report(&response);
     Ok(response)
 }

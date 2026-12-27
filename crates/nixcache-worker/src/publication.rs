@@ -9,9 +9,12 @@ use nixcache_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{from_str, to_string};
-use worker::{D1Database, D1PreparedStatement, Env, Response, wasm_bindgen::JsValue};
+use worker::{Response, wasm_bindgen::JsValue};
 
-use super::Failure::{self, Denied, Service};
+use super::{
+    Failure::{self, Denied, Service},
+    meter::{Database, RequestEnv as Env, Statement},
+};
 
 #[derive(Deserialize)]
 struct Row {
@@ -32,7 +35,7 @@ impl Row {
     }
 }
 
-fn lookup(db: &D1Database, hash: &StoreHash) -> Result<D1PreparedStatement, Failure> {
+fn lookup(db: &Database, hash: &StoreHash) -> Result<Statement, Failure> {
     Ok(db
         .prepare(
             "SELECT entry, manifest_digest, retained_at, retain_until
@@ -49,12 +52,12 @@ pub(super) async fn lookup_one(env: &Env, request: LookupRequest) -> Result<Resp
 }
 
 fn operation(
-    db: &D1Database,
+    db: &Database,
     identity: &BuildIdentity,
     hash: &StoreHash,
     fingerprint: &str,
     preparing: bool,
-) -> Result<D1PreparedStatement, Failure> {
+) -> Result<Statement, Failure> {
     // 写入和读取处于同一 D1 batch，失败的竞争者只记录诊断，不能覆盖先前版本。
     Ok(db
         .prepare(
@@ -99,12 +102,12 @@ struct Decision {
 }
 
 async fn submit(
-    db: &D1Database,
+    db: &Database,
     identity: &BuildIdentity,
     hash: &StoreHash,
     fingerprint: &str,
     key: &str,
-    mut writes: Vec<D1PreparedStatement>,
+    mut writes: Vec<Statement>,
 ) -> Result<PublicationState, Failure> {
     let preparing = writes.is_empty();
     writes.push(operation(db, identity, hash, fingerprint, preparing)?);

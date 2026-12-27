@@ -48,6 +48,10 @@ def check_observations(binary, env, downloads):
             assert "private-" not in (run/"summary").read_text()
             sample = json.loads((run/"sample.json").read_text())
             row, = [item for item in sample["paths"] if item["role"]!="probe"]
+            counts = sample["performance"]["counts"]
+            assert counts["copied"] == int(bool(evidence["copies"]))
+            assert counts["crossRunner"] == int(bool(evidence["copies"]) and machine["GITHUB_RUN_ATTEMPT"] == "1")
+            assert counts["rerun"] == int(bool(evidence["copies"]) and machine["GITHUB_RUN_ATTEMPT"] == "2")
             stored = json.loads(receipt.read_text())["capture"]["private"][Path(output).name[:32]]
             return row, sample["timing"], stored
 

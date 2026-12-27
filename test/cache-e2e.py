@@ -27,6 +27,7 @@ blobs, tags, manifests, ids = {}, {}, {}, {}
 visibility = "private"
 uploads = 0
 writes = []
+registry_reads = []
 created = {}
 denied = False
 empty_package = False
@@ -117,6 +118,8 @@ class Packages(BaseHTTPRequestHandler):
         if not path.startswith(registry):
             return self.reply(404)
         part = path.removeprefix(registry)
+        if op in ("GET", "HEAD") and part.startswith(("manifests/", "blobs/")):
+            registry_reads.append((op, part))
         if op in ("GET", "HEAD") and part == "manifests/" + marker:
             auth = self.headers.get("Authorization")
             if not auth:
@@ -246,7 +249,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     if mode == "--capture-order":
         from streaming import check_order
         check("init")
-        check_order(binary, env, check)
+        check_order(binary, env, check, registry_reads)
         server.shutdown()
         sys.exit(0)
     if mode == "--streaming":

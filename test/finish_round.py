@@ -125,8 +125,21 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs):
         assert len(data["capture"]["paths"]) == 4
         assert len(data["capture"]["runtime"]) == 3
         assert all(o["kind"] == "uploaded" for o in data["outcomes"].values())
+        def stage(name, event):
+            env["NIXCACHE_OPERATIONS"] = str(root/f"{name}.private")
+            subprocess.run(["node","actions/report/stage.mjs",name,event,"0"],check=True,
+                           env=dict(env,RUNNER_TEMP=tmp,GITHUB_STEP_SUMMARY=str(summary)))
+            if event == "end":
+                del env["NIXCACHE_OPERATIONS"]
+                value = json.loads((root/f"{name}-timing.json").read_text())
+                assert value["elapsedMs"] >= 0
+                assert all(token not in summary.read_text() for token in ["/nix/store/", "sha256:", "private-", env["NIXCACHE_ARTIFACT_KEY"]])
+                return value
+
         encrypted = root / f"receipt-{system}.enc"
+        stage("receipt","start")
         check("artifact", "seal", "receipt", receipt, encrypted)
+        stage("receipt","end")
         assert b"/nix/store" not in encrypted.read_bytes()
         receipt.unlink()
 
@@ -142,7 +155,9 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs):
         while time.time() < previous + 1:
             time.sleep(0.05)
         writes.clear()
+        stage("renewal","start")
         result = finish("one", {system: 1})
+        assert stage("renewal","end")["total"]["written"] > 0
         assert result["renewed_at"] > previous and result["attempts"] == {system: 1}
         assert json.loads(result["receipts"][system]) == data
 
@@ -161,7 +176,12 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs):
                 return json.loads(output)
             assert "重新构建" in output
 
+        stage("freeze","start")
         light = freeze("one", "regular", system)
+        frozen = stage("freeze","end")
+        assert frozen["roundMs"] >= frozen["elapsedMs"]
+        # 回环网关确实丢弃了一次成功响应，不能把重试后拿到的读写行当作完整成本。
+        assert frozen["total"]["failed"] >= 1 and frozen["total"]["written"] is None
         first = restore(light, 1)
         assert first["level"] == "light" and first["complete"] and first["attempts"] == {system: 1}
         assert result["renewed_at"] <= first["frozenAt"] <= time.time()
@@ -185,7 +205,11 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs):
                 return json.loads(output)
             assert "重新构建" in output
 
+        stage("verify","start")
         stats = verify(light, 1)
+        verification = stage("verify","end")
+        assert verification["total"]["download"] == len(downloads)
+        assert verification["total"]["queries"] > 0 and verification["total"]["written"] == 0
         assert stats["privateCount"] == 4 and stats["archives"] == 4 and stats["probeMs"] > 0
         assert stats["runtimeMs"] == 0 and stats["streamBytes"] > 0
         assert set(downloads) == {p["entry"]["nar_digest"] for p in data["capture"]["private"].values()}

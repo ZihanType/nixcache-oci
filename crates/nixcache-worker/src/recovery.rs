@@ -4,11 +4,12 @@ use nixcache_core::{
     metadata::{BATCH_LIMIT, BuildIdentity},
 };
 use serde_json::{from_slice, json, to_string};
-use worker::{Date, Env, Request, Response};
+use worker::{Date, Request, Response};
 
 use super::{
     Failure::{self, Denied, Service},
     backup,
+    meter::RequestEnv as Env,
 };
 
 pub(super) fn marker(env: &Env) -> Option<String> {

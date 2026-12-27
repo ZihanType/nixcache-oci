@@ -43,6 +43,14 @@ wait_for_proxy() {
   return 1
 }
 
+proxy_timing() {
+  if [[ -n "${NIXCACHE_BUILD_TARGETS-}" && "${NIXCACHE_OBSERVE-}" == true ]]; then
+    export NIXCACHE_OPERATIONS="$RUNNER_TEMP/operations.private"
+    env -u GITHUB_TOKEN -u NIXCACHE_INPUT_ID node "$(dirname "$0")/../report/stage.mjs" proxy "$1" 0 ||
+      echo '::warning::无法记录代理启动耗时。'
+  fi
+}
+
 start_proxy() {
   local signing_key=${NIXCACHE_PROXY_SIGNING_KEY-}
   unset NIXCACHE_PROXY_SIGNING_KEY
@@ -69,6 +77,7 @@ start_proxy() {
     echo '只读代理不能接收签名密钥。' >&2
     return 1
   fi
+  proxy_timing start
   REGISTRY_USERNAME="${REGISTRY_USERNAME:-${GITHUB_ACTOR-}}" NIXCACHE_INPUT_ID="${NIXCACHE_INPUT_ID-}" nixcache proxy --repo "$NIXCACHE_REPO" "$@" \
     --listen 127.0.0.1 --port "$port" \
     --upstream "${NIXCACHE_PROXY_UPSTREAM-}" \
@@ -77,6 +86,7 @@ start_proxy() {
   printf '%s\n' "$backend_pid" > "$state"
   if wait_for_proxy "$backend_pid" "$NIXCACHE_PROXY_URL"; then
     if curl --silent --fail --max-time 120 --request POST "$NIXCACHE_PROXY_URL/_refresh" >/dev/null; then
+      proxy_timing end
       return
     fi
     stop_proxy

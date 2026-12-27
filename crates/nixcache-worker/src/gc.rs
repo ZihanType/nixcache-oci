@@ -5,10 +5,11 @@ use nixcache_core::{
 };
 use serde::Deserialize;
 use serde_json::{from_slice, to_string};
-use worker::{Date, Env, Request, Response};
+use worker::{Date, Request, Response};
 
 use super::{
     Failure::{self, Denied, Service},
+    meter::RequestEnv as Env,
     oidc,
 };
 
