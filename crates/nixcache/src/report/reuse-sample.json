@@ -1,0 +1,9 @@
+[
+  {"source":"private", "covered":true},
+  {"source":"crossRunner", "covered":false},
+  {"source":"unknown", "covered":false},
+  {"source":"built", "covered":false},
+  {"source":"rerun", "covered":true},
+  {"source":"unknown", "covered":false},
+  {"source":"private", "covered":false}
+]

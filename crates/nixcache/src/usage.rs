@@ -3,7 +3,8 @@ use std::{collections::HashSet, fs, path::Path, time::Duration};
 
 use nixcache_core::timestamp::{parse, seconds_z};
 use reqwest::{Client, RequestBuilder, redirect::Policy};
-use serde_json::{Value, from_slice, json, to_vec, to_vec_pretty};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use serde_json::{Value, from_slice, from_value, json, to_vec, to_vec_pretty};
 use time::{Time, UtcDateTime};
 
 use crate::env::Env;
@@ -16,6 +17,65 @@ const SINGLE_DB: u64 = 500_000_000;
 const ACCOUNT_DB: u64 = 5_000_000_000;
 // 一个请求最多占用统计作业十分钟预算的 1/20，给其他时间窗和指标留出时间。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+enum Scope {
+    Account,
+    Project,
+}
+
+enum Dataset {
+    Workers,
+    D1,
+}
+
+// 历史附件逐项校验，只保留白名单中的数值。单项格式错误不会抹掉同窗口其他实测结果。
+fn metric<'de, T: DeserializeOwned, D: Deserializer<'de>>(input: D) -> Result<Option<T>, D::Error> {
+    Ok(from_value(Value::deserialize(input)?).ok())
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct Metrics {
+    #[serde(deserialize_with = "metric")]
+    requests: Option<u64>,
+    #[serde(deserialize_with = "metric")]
+    requests_percent: Option<f64>,
+    #[serde(deserialize_with = "metric")]
+    cpu_p50_ms: Option<f64>,
+    #[serde(deserialize_with = "metric")]
+    cpu_p99_ms: Option<f64>,
+    #[serde(deserialize_with = "metric")]
+    rows_read: Option<u64>,
+    #[serde(deserialize_with = "metric")]
+    rows_read_percent: Option<f64>,
+    #[serde(deserialize_with = "metric")]
+    rows_written: Option<u64>,
+    #[serde(deserialize_with = "metric")]
+    rows_written_percent: Option<f64>,
+    #[serde(deserialize_with = "metric")]
+    storage_bytes: Option<u64>,
+    #[serde(deserialize_with = "metric")]
+    storage_percent: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct Usage {
+    #[serde(flatten)]
+    metrics: Metrics,
+    complete: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Window {
+    start: String,
+    end: String,
+    duration_ms: i128,
+    account: Usage,
+    project: Usage,
+    complete: bool,
+}
 
 struct Analytics {
     client: Client,
@@ -99,27 +159,30 @@ impl Analytics {
         Some((total, project))
     }
 
-    async fn metrics(&self, start: &str, end: &str, project: bool, workers: bool) -> Option<Value> {
-        let (dataset, filter, fields) = if workers {
-            (
+    async fn metrics(
+        &self,
+        start: &str,
+        end: &str,
+        scope: Scope,
+        dataset: Dataset,
+    ) -> Option<Value> {
+        let (dataset, filter, fields, resource) = match dataset {
+            Dataset::Workers => (
                 "workersInvocationsAdaptive",
                 "scriptName",
                 "sum { requests } quantiles { cpuTimeP50 cpuTimeP99 }",
-            )
-        } else {
-            (
+                Some(&self.worker),
+            ),
+            Dataset::D1 => (
                 "d1AnalyticsAdaptiveGroups",
                 "databaseId",
                 "sum { rowsRead rowsWritten }",
-            )
+                self.database.as_ref(),
+            ),
         };
         let mut variables = json!({"accountTag":self.account,"start":start,"end":end});
-        let (decl, constraint) = if project {
-            let resource = if workers {
-                &self.worker
-            } else {
-                self.database.as_ref()?
-            };
+        let (decl, constraint) = if matches!(scope, Scope::Project) {
+            let resource = resource?;
             variables["resource"] = json!(resource);
             (", $resource: string!", format!(", {filter}: $resource"))
         } else {
@@ -152,11 +215,11 @@ impl Analytics {
     }
 }
 
-async fn scope(api: Option<&Analytics>, project: bool, start: &str, end: &str) -> Value {
+async fn scope(api: Option<&Analytics>, scope: Scope, start: &str, end: &str) -> Usage {
     let (worker, d1) = if let Some(api) = api {
         tokio::join!(
-            api.metrics(start, end, project, true),
-            api.metrics(start, end, project, false)
+            api.metrics(start, end, scope, Dataset::Workers),
+            api.metrics(start, end, scope, Dataset::D1)
         )
     } else {
         (None, None)
@@ -177,20 +240,37 @@ async fn scope(api: Option<&Analytics>, project: bool, start: &str, end: &str) -
         && read.is_some()
         && written.is_some()
         && (requests == Some(0) || (p50.is_some() && p99.is_some()));
-    json!({"requests":requests,"requestsPercent":percent(requests,REQUESTS),
-           "cpuP50Ms":p50,"cpuP99Ms":p99,"rowsRead":read,"rowsReadPercent":percent(read,ROWS_READ),
-           "rowsWritten":written,"rowsWrittenPercent":percent(written,ROWS_WRITTEN),"complete":complete})
+    Usage {
+        metrics: Metrics {
+            requests,
+            requests_percent: percent(requests, REQUESTS),
+            cpu_p50_ms: p50,
+            cpu_p99_ms: p99,
+            rows_read: read,
+            rows_read_percent: percent(read, ROWS_READ),
+            rows_written: written,
+            rows_written_percent: percent(written, ROWS_WRITTEN),
+            ..Default::default()
+        },
+        complete,
+    }
 }
 
-async fn window(api: Option<&Analytics>, start: UtcDateTime, end: UtcDateTime) -> Value {
-    let duration = (end - start).whole_milliseconds();
+async fn window(api: Option<&Analytics>, start: UtcDateTime, end: UtcDateTime) -> Window {
+    let duration_ms = (end - start).whole_milliseconds();
     let (start, end) = (seconds_z(start), seconds_z(end));
     let (account, project) = tokio::join!(
-        scope(api, false, &start, &end),
-        scope(api, true, &start, &end)
+        scope(api, Scope::Account, &start, &end),
+        scope(api, Scope::Project, &start, &end)
     );
-    let complete = account["complete"] == true && project["complete"] == true;
-    json!({"start":start,"end":end,"durationMs":duration,"account":account,"project":project,"complete":complete})
+    Window {
+        start,
+        end,
+        duration_ms,
+        complete: account.complete && project.complete,
+        account,
+        project,
+    }
 }
 
 pub async fn run(output: &Path, since: Option<&str>) -> Result<(), &'static str> {
@@ -203,23 +283,24 @@ pub async fn run(output: &Path, since: Option<&str>) -> Result<(), &'static str>
         Some(api) => api.storage().await.unwrap_or_default(),
         None => (None, None),
     };
-    for (key, value, limit) in [
-        ("account", total, ACCOUNT_DB),
-        ("project", project, SINGLE_DB),
+    for (usage, value, limit) in [
+        (&mut daily.account, total, ACCOUNT_DB),
+        (&mut daily.project, project, SINGLE_DB),
     ] {
-        daily[key]["storageBytes"] = json!(value);
-        daily[key]["storagePercent"] = json!(percent(value, limit));
+        usage.metrics.storage_bytes = value;
+        usage.metrics.storage_percent = percent(value, limit);
         if value.is_none() {
-            daily[key]["complete"] = json!(false);
-            daily["complete"] = json!(false);
+            usage.complete = false;
+            daily.complete = false;
         }
     }
     let round = if let Some(at) = since.and_then(parse).filter(|at| *at < end) {
-        window(api, at, end).await
+        Some(window(api, at, end).await)
     } else {
-        Value::Null
+        None
     };
-    let complete = daily["complete"] == true && (since.is_none() || round["complete"] == true);
+    let complete =
+        daily.complete && (since.is_none() || round.as_ref().is_some_and(|w| w.complete));
     let report = json!({"measuredAt":seconds_z(end),"cloudflare":{"daily":daily,"round":round,"complete":complete}});
     let error = "无法保存 Cloudflare 用量";
     fs::write(output, to_vec_pretty(&report).map_err(|_| error)?).map_err(|_| error)?;

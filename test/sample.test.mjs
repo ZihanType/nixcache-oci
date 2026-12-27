@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {readFileSync} from 'node:fs';
 import assert from 'node:assert/strict';
 import { renderSample, sample } from '../actions/capture/sample.mjs';
 test('覆盖率不等于复用，已有路径、未知来源、直连外部和探针分列',()=>{
@@ -7,7 +8,7 @@ test('覆盖率不等于复用，已有路径、未知来源、直连外部和�
   const id = p=>p.path.slice(11,43);
   const raw = JSON.stringify({capture:{paths,runtime:[paths[0].path],probe:paths[5].path},
     outcomes:Object.fromEntries(paths.map(p=>[id(p),{kind:'reused'}])),system:'x86_64-linux'});
-  const baseline = Object.fromEntries(paths.map((p,i)=>[id(p),['abc',12,i!==3,true,true]]));
+  const baseline = Object.fromEntries(paths.map((p,i)=>[id(p),{archive:'abc',stored:12,verified:i!==3,covered:true,served:true}]));
   const result = sample(raw,baseline,{before:[paths[0].path],copies:{
     [paths[1].path]:'proxy',[paths[2].path]:'external',[paths[3].path]:'proxy'}});
   assert.deepEqual(result.paths.map(p=>p.source),['local','private','other','unknown','unknown','probe']);
@@ -31,10 +32,10 @@ test('私有下载核对归档和发布者，构建前覆盖与跨机、重跑�
     }
   }}))},outcomes:map(()=>({kind:'reused'}))});
   const evidence = {before:[],copies:Object.fromEntries(paths.filter((_,i)=>i!==2&&i!==3).map(p=>[p.path,'proxy']))};
-  const result = sample(raw,map(i=>['abc',12,true,i===0||i===4,i!==5]),evidence,
+  const result = sample(raw,map(i=>({archive:'abc',stored:12,verified:true,covered:i===0||i===4,served:i!==5})),evidence,
     {records:[{path:paths[3].path,observedAtMs:1,outcome:'reused'}]});
-  assert.deepEqual(result.paths.map(p=>p.covered),[true,false,false,false,true,false,false]);
-  assert.deepEqual(result.paths.map(p=>p.source),['private','crossRunner','unknown','built','rerun','unknown','private']);
+  const expected = JSON.parse(readFileSync('crates/nixcache/src/report/reuse-sample.json','utf8'));
+  assert.deepEqual(result.paths.map(({source,covered})=>({source,covered})),expected);
 });
 
 test('跨构建结束的请求分段计量，并行传输取时间并集，漏通知延迟未知', () => {
@@ -46,7 +47,7 @@ test('跨构建结束的请求分段计量，并行传输取时间并集，漏�
   const uploads = [{event:'journal',version:1}, {event:'begin',id:'a'}, {event:'begin',id:'b'},
     {event:'end',id:'b',body_bytes:80,timeline:[[1030,40],[1060,40]]},
     {event:'end',id:'a',body_bytes:90,timeline:[[1010,30],[1080,20],[1100,40]]}];
-  const sampleRun = () => sample(raw,fields(()=>['abc',12,false,false,false]),{before:[],startedAtMs:1000,finishedAtMs:1100},
+  const sampleRun = () => sample(raw,fields(()=>({archive:'abc',stored:12,verified:false,covered:false,served:false})),{before:[],startedAtMs:1000,finishedAtMs:1100},
     {uploads,records:[{path:paths[0].path,observedAtMs:1025,outcome:'pending'}],closedAtMs:1250});
   const result = sampleRun();
   assert.deepEqual(result.timing,{buildMs:100,uploadBytes:130,overlapMs:90,finishMs:150,

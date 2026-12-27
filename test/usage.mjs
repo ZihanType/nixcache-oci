@@ -110,6 +110,8 @@ test('本地 overview 按尝试保留采样区间和部分额度数据，导出�
   const dir = await mkdtemp(join(tmpdir(),'history-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const cloudflare = await usage(t,'partial');
+  cloudflare.round.project.requests = token;
+  cloudflare.round.project.unexpected = 7;
   const measuredAt = new Date().toISOString();
   const artifacts = [1,2].map(n=>({name:'nixcache-usage-report-attempt-'+n,created_at:measuredAt,expired:false,workflow_run:{id:37}}));
   await writeFile(join(dir,'gh'),`#!/usr/bin/env bash
@@ -125,6 +127,8 @@ fi
   const report = JSON.parse(stdout);
   assert.equal(report.usage.length,2);
   assert.equal(report.usage[0].round.project.rowsRead,5000);
+  assert.equal(report.usage[0].round.project.requests,null);
+  assert.equal(report.usage[0].round.project.unexpected,undefined);
   assert.equal(report.usage[1].daily.account.requests,null);
   assert.ok(!stdout.includes(token));
 });

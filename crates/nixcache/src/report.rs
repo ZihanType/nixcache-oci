@@ -7,6 +7,7 @@ use std::{
     error::Error,
     fs,
     path::PathBuf,
+    result,
 };
 
 use clap::{Args, ValueEnum};
@@ -15,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_value, json, to_string, to_string_pretty};
 use time::{Duration, UtcDateTime};
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+use crate::usage::Metrics;
+
+type Result<T> = result::Result<T, Box<dyn Error>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Kind {
@@ -82,12 +85,27 @@ struct Timing {
     latency_ms: Vec<u64>,
     unknown: u64,
 }
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+enum Source {
+    Local,
+    Missing,
+    Private,
+    CrossRunner,
+    Rerun,
+    Built,
+    Other,
+    Probe,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Deserialize)]
 struct Item {
     id: String,
     role: String,
     bytes: u64,
-    source: String,
+    source: Source,
     covered: bool,
     archive: Option<String>,
     stored: Option<u64>,
@@ -114,24 +132,21 @@ impl Counts {
         if item.covered {
             self.covered += n;
         }
-        match item.source.as_str() {
-            "local" => return,
-            "missing" => {
+        match item.source {
+            Source::Local | Source::Probe => return,
+            Source::Missing => {
                 self.missing += n;
                 return;
             }
-            "private" | "crossRunner" | "rerun" => {
+            Source::Private | Source::CrossRunner | Source::Rerun => {
                 self.private += n;
                 self.cached += n;
-                match item.source.as_str() {
-                    "crossRunner" => self.cross_runner += n,
-                    "rerun" => self.rerun += n,
-                    _ => {}
-                }
+                self.cross_runner += n * u64::from(item.source == Source::CrossRunner);
+                self.rerun += n * u64::from(item.source == Source::Rerun);
             }
-            "built" => self.built += n,
-            "other" => self.cached += n,
-            _ => self.unknown += n,
+            Source::Built => self.built += n,
+            Source::Other => self.cached += n,
+            Source::Unknown => self.unknown += n,
         }
         self.added += n;
     }
@@ -200,7 +215,7 @@ fn group(
             if p.role == "probe" || !seen.insert(&p.id) {
                 continue;
             }
-            if p.source == "missing" {
+            if p.source == Source::Missing {
                 issues.insert(format!("{day} {system} 缺少构建前基线"));
             }
             for purpose in [&obs.purpose[..], "all"] {
@@ -227,25 +242,8 @@ fn window(raw: &Value) -> Option<Value> {
     let mut data = json!({"start":timestamp::seconds_z(start),"end":timestamp::seconds_z(end),
         "durationMs":raw["durationMs"].as_u64()});
     for scope in ["account", "project"] {
-        for key in [
-            "requests",
-            "requestsPercent",
-            "cpuP50Ms",
-            "cpuP99Ms",
-            "rowsRead",
-            "rowsReadPercent",
-            "rowsWritten",
-            "rowsWrittenPercent",
-            "storageBytes",
-            "storagePercent",
-        ] {
-            let n = &raw[scope][key];
-            data[scope][key] = if n.is_number() {
-                n.clone()
-            } else {
-                Value::Null
-            };
-        }
+        let metrics = from_value::<Metrics>(raw[scope].clone()).unwrap_or_default();
+        data[scope] = json!(metrics);
     }
     Some(data)
 }
@@ -437,6 +435,8 @@ pub async fn run(args: ReportArgs) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::from_str;
+
     use super::*;
     #[test]
     fn weighted_groups_exclude_probe_and_local_but_keep_unknown() {
@@ -476,9 +476,14 @@ mod tests {
     #[test]
     fn history_separates_reuse_sources_and_anonymizes_comparable_samples() {
         let now = UtcDateTime::now();
-        let paths = ["crossRunner","rerun","built"].into_iter().map(|source|
-            json!({"id":source,"bytes":10,"role":"build","source":source,"refs":[],"covered":false})
-        ).collect::<Vec<_>>();
+        // 与采集 Action 使用同一份来源和覆盖率样例。
+        let mut paths: Vec<Value> = from_str(include_str!("report/reuse-sample.json")).unwrap();
+        for (i, path) in paths.iter_mut().enumerate() {
+            path["id"] = json!(i.to_string());
+            path["bytes"] = json!(10);
+            path["role"] = json!("build");
+            path["refs"] = json!([]);
+        }
         let row = json!({"measuredAt":timestamp::precise_z(now),"purpose":"regular","missing":[],
             "platforms":[{"system":"x86_64-linux","input":"private-input","baseline":"private-state","paths":paths,
             "timing":{"buildMs":1000,"finishMs":300,"uploadBytes":80,"overlapMs":50,"latencyMs":[200],"unknown":1}}]});
@@ -489,10 +494,11 @@ mod tests {
             &mut BTreeSet::new(),
         );
         let counts = &data["reuse"][0]["paths"]["counts"];
-        assert_eq!(counts["private"], 4);
+        assert_eq!(counts["private"], 8);
+        assert_eq!(counts["covered"], 4);
         assert_eq!(counts["crossRunner"], 2);
         assert_eq!(counts["rerun"], 2);
-        assert_eq!(counts["unknown"], 0);
+        assert_eq!(counts["unknown"], 4);
         assert_eq!(data["timing"][0]["latencyP50Ms"], 200);
         assert_eq!(data["timing"][1]["cacheGroup"], 1);
         assert!(!data.to_string().contains("private-"));

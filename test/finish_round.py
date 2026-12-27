@@ -207,7 +207,7 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs):
             active = json.loads((root / "second" / "reused.json").read_text())
             for item in data["capture"]["runtime"]:
                 key = Path(item).name[:32]
-                assert active[key][3:] == [True, True]
+                assert active[key]["covered"] and active[key]["served"]
                 assert data2["capture"]["private"][key]["entry"]["origin"] == data["origin"]
         assert sorted(o["kind"] for o in data2["outcomes"].values()) == ["reused"] * 3 + ["uploaded"]
         for key, stored in data2["capture"]["private"].items():

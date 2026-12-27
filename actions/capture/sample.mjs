@@ -51,7 +51,7 @@ export function sample(raw, baseline, evidence, {uploads,records=[],closedAtMs}=
     const id = hash(item.path);
     const {kind} = outcomes[id];
     const role = capture.probe === item.path ? 'probe' : runtime.has(item.path) ? 'runtime' : 'build';
-    const [archive,stored,verified,covered=false,served] = baseline[id] ?? [];
+    const {archive,stored,verified,covered=false,served} = baseline[id] ?? {};
     const entry = capture.private?.[id]?.entry;
     const publisher = entry?.origin;
     if (kind !== 'official' && (!archive || !(stored>0))) throw new Error('归档计量缺失');

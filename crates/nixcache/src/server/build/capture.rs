@@ -10,9 +10,10 @@ use std::{
 
 use futures_util::{StreamExt, stream};
 use nixcache_core::{
-    BuildReceipt, IndexEntry, PathOutcome, StoreHash, SystemArch, timestamp::seconds_z,
+    BuildReceipt, IndexEntry, NarDigest, PathOutcome, StoreHash, SystemArch, timestamp::seconds_z,
     validate_store_path,
 };
+use serde::Serialize;
 use serde_json::to_vec;
 use tempfile::tempdir;
 use time::UtcDateTime;
@@ -117,6 +118,15 @@ async fn closure(mut pending: Vec<String>) -> Result<Vec<NixPathInfoItem>, Proxy
 
 type Uploaded = HashMap<String, Box<IndexEntry>>;
 
+#[derive(Serialize)]
+struct Delivery {
+    archive: NarDigest,
+    stored: Option<u64>,
+    verified: bool,
+    covered: bool,
+    served: bool,
+}
+
 async fn reconcile(
     item: &NixPathInfoItem,
     publisher: &Publisher,
@@ -185,13 +195,13 @@ async fn publish(
                 let covered = index.covered(&hash, &expected);
                 baseline.insert(
                     hash.clone(),
-                    (
-                        stored.entry.nar_digest.clone(),
-                        stored.entry.narinfo_meta.file_size,
-                        verify_private(item, &index.key).is_ok(),
+                    Delivery {
+                        archive: stored.entry.nar_digest.clone(),
+                        stored: stored.entry.narinfo_meta.file_size,
+                        verified: verify_private(item, &index.key).is_ok(),
                         covered,
-                        index.delivered(&hash, &stored.entry),
-                    ),
+                        served: index.delivered(&hash, &stored.entry),
+                    },
                 );
                 capture.private.insert(hash.clone(), *stored);
                 match uploaded.remove(&item.path) {

@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use serde_json::{Value, json};
 use time::{Duration, UtcDateTime};
 
-use super::{Item, Observation, local_day};
+use super::{Item, Observation, Source, local_day};
 
 fn replay(rows: &[(UtcDateTime, Observation)], runtime: i64, build: i64) -> Value {
     let mut deadlines = HashMap::new();
@@ -20,7 +20,7 @@ fn replay(rows: &[(UtcDateTime, Observation)], runtime: i64, build: i64) -> Valu
         for p in paths.clone().filter(|p| {
             p.role != "probe"
                 && p.archive.is_some()
-                && !matches!(p.source.as_str(), "local" | "missing")
+                && !matches!(p.source, Source::Local | Source::Missing)
         }) {
             requests += 1;
             if deadlines
