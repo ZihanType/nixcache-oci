@@ -265,8 +265,9 @@ def check_order(binary, env, check, registry_reads):
             starting = now()
             with proxy(binary, env, "--build-targets", manifest, "--build-session", session) as (_, query):
                 (run/"proxy-timing.json").write_text(json.dumps(dict(startedAtMs=starting,finishedAtMs=now())))
-                before = subprocess.check_output(["nix-store","--query","--requisites","--include-outputs",
-                      *[target["drvPath"] for target in plan]],env=env,text=True).splitlines()
+                preparation = json.loads((session/"preparation.json").read_text())
+                before = preparation["before"]
+                assert len(before) == len(set(before))
                 if label == "hit":
                     # 在两次 Nix 调用之间只查询元数据，不执行复制。
                     assert query(Path(plan[0]["outputs"]["out"]).name[:32]+".narinfo") == 200
@@ -301,6 +302,10 @@ def check_order(binary, env, check, registry_reads):
             assert metrics["counts"]["remote"] + metrics["counts"]["memory"] == 25
             assert metrics["counts"]["copied"] == 0 and metrics["counts"]["fallback"] == changed
             assert metrics["registrationMs"] >= 0 and metrics["proxyMs"] >= 0 and metrics["drainMs"] >= 0
+            assert metrics["startupMs"] == start-registered
+            assert 0 <= metrics["indexMs"] <= metrics["proxyMs"]
+            assert 0 <= metrics["traversalMs"] <= metrics["proxyMs"]
+            assert metrics["indexEntries"] == (0 if label == "cold" else 26 if label == "hit" else 27)
             assert metrics["sentBytes"] >= sample["timing"]["uploadBytes"]
             assert sample["timing"]["finishMs"] == (session/"receipt.json").stat().st_mtime_ns // 1_000_000 - end
             assert all(token not in (run/"summary").read_text() for token in ["private-", "/nix/store/", "sha256:", env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]])
@@ -310,7 +315,9 @@ def check_order(binary, env, check, registry_reads):
                 assert total[category] == len(expected) and total[category+"Unique"] == len(set(expected)), category
             cost = {key:total[key] for key in ("worker","queries","read","written")}
             assert all(sum(phase[key] for phase in metrics["phases"].values()) == n for key,n in cost.items())
-            print(json.dumps(dict(attempt=attempt,cost=cost,scenario=label,finishMs=sample["timing"]["finishMs"],
+            print(json.dumps(dict(attempt=attempt,cost=cost,scenario=label,registrationMs=metrics["registrationMs"],
+                                  startupMs=metrics["startupMs"],traversalMs=metrics["traversalMs"],indexMs=metrics["indexMs"],
+                                  proxyMs=metrics["proxyMs"],finishMs=sample["timing"]["finishMs"],
                                   sentBytes=metrics["sentBytes"],manifest=total["manifest"],head=total["head"],download=total["download"])))
 
 

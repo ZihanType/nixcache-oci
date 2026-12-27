@@ -12,8 +12,8 @@ use futures_util::{
     stream::{self, FuturesUnordered},
 };
 use nixcache_core::{
-    BuildReceipt, IndexEntry, NarDigest, PathOutcome, StoreHash, SystemArch,
-    signature::fingerprint, timestamp::seconds_z, validate_store_path,
+    BuildReceipt, IndexEntry, NarDigest, PathOutcome, StoreHash, SystemArch, timestamp::seconds_z,
+    validate_store_path,
 };
 use serde::Serialize;
 use serde_json::to_vec;
@@ -166,16 +166,9 @@ async fn reuse(
         let hash = item.store_hash().ok_or(BuildSession)?;
         let expected = content(item).map_err(|_| BuildSession)?;
         let current = index.current(&hash)?;
-        let known = current.as_ref().is_some_and(|entry| {
-            let meta = &entry.narinfo_meta;
-            fingerprint(
-                &meta.store_path,
-                &meta.nar_hash,
-                entry.nar_size,
-                &meta.references,
-            )
-            .is_some_and(|proof| proof == expected)
-        });
+        let known = current
+            .as_ref()
+            .is_some_and(|entry| LiveIndex::matches(entry, &expected));
         let attempt = summary.attempts.remove(&item.path);
         if let Some(Some(state)) = attempt {
             let matches = match &state {

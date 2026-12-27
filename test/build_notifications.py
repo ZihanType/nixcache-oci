@@ -1,4 +1,5 @@
 """真实 Nix 的构建通知与原生代理会话，仅使用无外部输入的 flake。"""
+from hashlib import sha256
 from http.client import HTTPConnection
 import json
 import os
@@ -82,6 +83,13 @@ def check_build_notifications(binary, env):
         rejected({}, extra=("--personal", "--trusted-key", "key", "--segments", "memory"))
         wrong = [plan[0] | {"outputs": {"out": plan[1]["outputs"]["out"]}}]
         rejected({}, registration | {"targets": wrong})
+        # 清单即使换成真实存在且路径正确的其他输出，也不能借旧登记获得授权。
+        digest = root / "targets.sha256"
+        digest.write_text(sha256(json.dumps(registration).encode()).hexdigest())
+        env["NIXCACHE_BUILD_TARGETS_SHA256_FILE"] = str(digest)
+        extra_output = json.loads(nix("build", "--dry-run", "--offline", "--json", "--no-link",
+                                     "path:.#ci.builds.first^dev"))[0]
+        rejected({}, registration | {"targets": [*registration["targets"], extra_output]})
         manifest.write_text(json.dumps(registration))
         # 只阻塞代理访问本机 Store 的查询，真实构建继续使用系统 Nix。
         gate = root / "release"
@@ -170,10 +178,16 @@ exec "$REAL_NIX" "$@"
             assert submission["outcomes"][key]["kind"] == "uploaded"
             assert scope["private"][key]["entry"]["narinfo_meta"]["store_path"] == path
         # 已登记的选定输出与源码可发布。无关路径、未选定兄弟输出和重放不获得签名。
-        for path in (unrelated["outputs"]["out"],):
+        for path in (unrelated["outputs"]["out"], extra_output["outputs"]["dev"]):
             assert "stream-1:" not in nix("path-info", "--json", path)
         records = [json.loads(line) for line in (session / "stream.jsonl").read_text().splitlines()]
         assert sorted(item["path"] for item in records if item["uploaded"]) == sorted(authorized)
+
+        # 即使条目路径未变，索引中的原始大小也须由签名证明；失败不得交付钩子。
+        env["NIXCACHE_METADATA_URL"] = env.pop("TEST_STARTUP_GATEWAY")
+        damaged = root / "damaged"
+        invalid = subprocess.run([*args[:-1], damaged], env=env, capture_output=True, timeout=15)
+        assert invalid.returncode > 0 and not damaged.exists()
 
         # 再次启动通用 Action 的真实代理会话，先前未实现的产物由本轮 Nix 重新通知。
         action = Path(__file__).resolve().parents[1] / "actions/proxy/session.sh"

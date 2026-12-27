@@ -107,7 +107,9 @@ steps:
 | `runId`、`runAttempt` | 本次作业的 `GITHUB_RUN_ID` 和 `GITHUB_RUN_ATTEMPT` |
 | `inputId` | 从已验证的加密输入恢复的提交及锁文件标识 |
 
-仅在 Runner 私有目录保存清单。启动 `actions/proxy` 时同时传入 `build-targets` 和 `input-id-file`。原生入口为 `nixcache proxy --build-targets <清单> --build-session <新目录>`，通过 `NIXCACHE_INPUT_ID` 接收独立核实的标识。代理使用 `nix derivation show --recursive` 的版本 4 派生图追溯输入边，只接受本轮选定的输出和可证实的依赖。登记失败时不启动构建。
+仅在 Runner 私有目录保存清单。启动 `actions/proxy` 时同时传入 `build-targets` 和 `input-id-file`。原生入口为 `nixcache proxy --build-targets <清单> --build-session <新目录>`，通过 `NIXCACHE_INPUT_ID` 接收独立核实的标识。公共 CI 通过 `NIXCACHE_BUILD_TARGETS_SHA256_FILE` 传入独立保存的清单摘要文件路径，内容为清单原始字节的 SHA-256 小写十六进制字符串，不带换行。设置后摘要缺失或不匹配都会拒绝启动。代理使用 `nix derivation show --recursive` 的版本 4 派生图追溯输入边，只接受本轮选定的输出和可证实的依赖。登记失败时不启动构建。
+
+代理并行核对本地派生图和加载生产索引。向 Worker 取回全量索引后，先追赶增量，所有条目验签成功后固定本平台的覆盖率基线。后续增量只更新当前读取视图。构建前准备总耗时从目标登记开始到 Nix 实际构建开始，包含代理启动。代理私有会话内的 `preparation.json` 记录本机已有路径、依赖遍历耗时、索引加载验签耗时及基线条目数。两项耗时可重叠，不能相加。观测步骤直接复用这些结果，缺失时标未知。
 
 Action 通过 `NIXCACHE_BUILD_SESSION` 给出私有会话目录。读取其中 `hook` 文件的内容作为本次构建的 `--option post-build-hook` 参数。按 [Nix 钩子规则](https://nix.dev/manual/nix/stable/command-ref/conf-file.html#conf-post-build-hook)，调用用户必须受信任，daemon 可用 root 身份运行该入口。只在隔离的 Runner 上启用，保护临时目录和程序文件，禁止让不受信任的代码改写。钩子只发送非阻塞的本机数据报。不要给构建命令传递签名私钥。
 

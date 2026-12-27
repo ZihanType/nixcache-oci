@@ -11,7 +11,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Output,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::Serialize;
@@ -36,6 +36,7 @@ use super::{
     ProxyError::{self, BuildSession},
 };
 use crate::{
+    artifact::write_new,
     metadata::ReadClient,
     nix::{NixCli, STORE_PATH_BATCH_SIZE, filter::NixPathInfoItem},
     options::SigningKeyArgs,
@@ -121,8 +122,55 @@ impl Session {
     }
 }
 
-pub(super) async fn start(
+pub(super) struct Prepared {
+    graph: Graph,
+    traversal_ms: u128,
+    index_ms: u128,
+}
+
+// 派生登记和远端索引加载相互独立。两者都通过后才允许代理交付钩子。
+pub(super) async fn prepare(
     targets: &Path,
+    reader: ReadClient,
+    key: String,
+) -> Result<(LiveIndex, Prepared), ProxyError> {
+    let ReadClient::Actions(client) = &reader else {
+        return Err(BuildSession);
+    };
+    let identity = client.identity().clone();
+    let ((graph, traversal_ms), (index, index_ms)) = try_join!(
+        async {
+            let start = Instant::now();
+            let graph = Graph::load(targets, &identity).await?;
+            Ok::<_, ProxyError>((graph, start.elapsed().as_millis()))
+        },
+        async {
+            let start = Instant::now();
+            let index = LiveIndex::open(reader, key).await?;
+            Ok((index, start.elapsed().as_millis()))
+        }
+    )?;
+    Ok((
+        index,
+        Prepared {
+            graph,
+            traversal_ms,
+            index_ms,
+        },
+    ))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Preparation<'a> {
+    before: &'a HashSet<String>,
+    traversal_ms: u128,
+    index_ms: u128,
+    index_entries: usize,
+}
+
+pub(super) async fn start(
+    plan: Prepared,
     dir: &Path,
     state: &AppState,
     signing_key_stdin: bool,
@@ -130,7 +178,11 @@ pub(super) async fn start(
     let Some(ReadClient::Actions(client)) = &state.index.live.client else {
         return Err(BuildSession);
     };
-    let graph = Graph::load(targets, client.identity()).await?;
+    let Prepared {
+        graph,
+        traversal_ms,
+        index_ms,
+    } = plan;
     // nix store sign 需要文件名。只在本机保留权限为 0600 的临时文件，排空时一并释放。
     let secret = if signing_key_stdin {
         let mut key = NamedTempFile::new().map_err(|_| BuildSession)?;
@@ -154,6 +206,16 @@ pub(super) async fn start(
         .mode(0o700)
         .create(dir)
         .map_err(|_| BuildSession)?;
+    // 观测只接收本机的构建前快照。授权仍来自内存中的登记图，绝不读回观测数据。
+    let preparation = Preparation {
+        before: graph.existing(),
+        traversal_ms,
+        index_ms,
+        index_entries: state.index.live.baseline.len(),
+    };
+    if let Ok(bytes) = to_vec(&preparation) {
+        let _ = write_new(&dir.join("preparation.json"), &bytes);
+    }
     // 每次启动使用独立的随机入口，旧钩子不能把上轮通知交给新代理。
     let endpoint = tempdir().map_err(|_| BuildSession)?;
     let hook = endpoint.path().join(HOOK);

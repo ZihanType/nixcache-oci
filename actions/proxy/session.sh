@@ -85,7 +85,9 @@ start_proxy() {
   backend_pid=$!
   printf '%s\n' "$backend_pid" > "$state"
   if wait_for_proxy "$backend_pid" "$NIXCACHE_PROXY_URL"; then
-    if curl --silent --fail --max-time 120 --request POST "$NIXCACHE_PROXY_URL/_refresh" >/dev/null; then
+    # 构建代理在交付钩子前已经核对全量索引并追赶增量，不重复请求同一游标。
+    if [[ -n "${NIXCACHE_BUILD_TARGETS-}" && -s "$session/hook" ]] ||
+      curl --silent --fail --max-time 120 --request POST "$NIXCACHE_PROXY_URL/_refresh" >/dev/null; then
       proxy_timing end
       return
     fi

@@ -135,8 +135,15 @@ fn full_path(path: &str) -> Result<String, ProxyError> {
 
 impl Graph {
     pub(super) async fn load(targets: &Path, identity: &BuildIdentity) -> Result<Self, ProxyError> {
-        let plan: Plan = from_slice(&read(targets).await.map_err(|_| BuildSession)?)
-            .map_err(|_| BuildSession)?;
+        let bytes = read(targets).await.map_err(|_| BuildSession)?;
+        // 公共 CI 将平台求值产出的清单摘要独立交付。校验后直接解析同一份字节。
+        if let Some(file) = Env::get_path("NIXCACHE_BUILD_TARGETS_SHA256_FILE")
+            && read(file).await.map_err(|_| BuildSession)?
+                != BuildIdentity::input_hash(&bytes).as_bytes()
+        {
+            return Err(BuildSession);
+        }
+        let plan: Plan = from_slice(&bytes).map_err(|_| BuildSession)?;
         if Env::get("GITHUB_ACTIONS").as_deref() != Some("true")
             || identity.repo != plan.repo
             || BuildIdentity::input_hash(plan.input_id.as_bytes()) != identity.input_hash
@@ -323,6 +330,10 @@ impl Graph {
 
     pub(super) fn authorizes(&self, path: &str) -> bool {
         self.authorized.contains(path)
+    }
+
+    pub(super) fn existing(&self) -> &HashSet<String> {
+        &self.existing
     }
 
     pub(super) fn present(&self) -> Vec<String> {

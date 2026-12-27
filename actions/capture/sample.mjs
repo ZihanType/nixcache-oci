@@ -93,6 +93,7 @@ export function sample(raw, baseline, evidence, {uploads,records=[],closedAtMs,d
 function performanceReport(paths, capture, outcomes, evidence, {dir,session,uploads,closedAtMs}) {
   const registration = optional(join(dir,'registration.json'));
   const proxy = optional(join(dir,'proxy-timing.json'));
+  const preparation = optional(join(session,'preparation.json'));
   const drain = optional(join(session,'drained.json'));
   const reconciliation = optional(join(session,'reconciliation.json'));
   const items = paths.filter(p=>p.role!=='probe');
@@ -122,7 +123,10 @@ function performanceReport(paths, capture, outcomes, evidence, {dir,session,uplo
     startedAtMs:registration?.startedAtMs,closedAtMs,buildStartedAtMs:start,buildFinishedAtMs:end,
     registrationMs:elapsed(registration?.startedAtMs,registration?.finishedAtMs),
     evaluationMs:elapsed(registration?.startedAtMs,registration?.evaluatedAtMs),
-    traversalMs:elapsed(evidence.traversalAtMs,start),
+    startupMs:elapsed(registration?.startedAtMs,start),
+    traversalMs:valid(preparation?.traversalMs) ? preparation.traversalMs : elapsed(evidence.traversalAtMs,start),
+    indexMs:valid(preparation?.indexMs) ? preparation.indexMs : null,
+    indexEntries:valid(preparation?.indexEntries) ? preparation.indexEntries : null,
     proxyMs:elapsed(proxy?.startedAtMs,proxy?.finishedAtMs),
     drainMs:elapsed(drain?.startedAtMs,drain?.finishedAtMs),
     sentBytes:transfer(uploads,0,Number.MAX_SAFE_INTEGER).uploadBytes,
@@ -133,7 +137,8 @@ const scenarios = {hit:'完全命中候选',incremental:'日常增量',cold:'冷
 function performanceSummary(report) {
   const {counts:c} = report;
   return ['### 第 '+report.attempt+' 次尝试 · '+(scenarios[report.scenario] ?? '样本待核实'),
-    '目标登记 '+ms(report.registrationMs)+'（含求值 '+ms(report.evaluationMs)+'），代理启动 '+ms(report.proxyMs)+'，本地依赖遍历 '+ms(report.traversalMs)+'，后台排空 '+ms(report.drainMs)+'。',
+    '构建前准备共 '+ms(report.startupMs)+'，目标登记 '+ms(report.registrationMs)+'（含求值 '+ms(report.evaluationMs)+'），代理启动 '+ms(report.proxyMs)+'。'+
+    '代理并行遍历本地依赖 '+ms(report.traversalMs)+' 和加载验签索引 '+ms(report.indexMs)+'（'+(report.indexEntries ?? '未知')+' 条）。后台排空 '+ms(report.drainMs)+'。',
     '不含探针共 '+c.total+' 条路径，本地已有 '+(c.local ?? '未知')+'，内存复用 '+(c.memory ?? '未知')+
     '，远端核对 '+(c.remote ?? '未知')+'，补漏 '+(c.fallback ?? '未知')+'，上传 '+c.uploaded+'，实际复制 '+(c.copied ?? '未知')+'。',
     '包含探针和重试的实际发送量 '+(valid(report.sentBytes)?formatSize(report.sentBytes):'未知')+'。',

@@ -152,13 +152,39 @@ test('传输繁忙时钩子立即返回，短暂故障可重试，持续中断�
 
 test('构建会话只签名已核准的选定输出，Action 交付钩子并在命令退出前排空', async t => {
   const { secret, trustedKey, issuer, url, requestToken } = await fixture(t);
+  // 独立代理先收到签名不匹配的真实索引，然后正常启动。没有新查询的启动阶段
+  // 只提供一次从当前游标追赶的机会，防止就绪探测重复加载元数据。
+  let damaged = false;
+  const cursors = new Set();
+  const gateway = await endpoint(t, async (req, res) => {
+    let payload = '';
+    for await (const chunk of req) payload += chunk;
+    if (req.url === '/v1/changes') {
+      const {after} = JSON.parse(payload);
+      if (cursors.has(after)) return res.writeHead(429).end();
+      cursors.add(after);
+    }
+    const upstream = request(url + req.url, {method:req.method, headers:req.headers}, async response => {
+      let body = '';
+      for await (const chunk of response) body += chunk;
+      if (!damaged && req.url === '/v1/index' && response.statusCode === 200) {
+        const page = JSON.parse(body);
+        page.entries[0].nar_size++;
+        body = JSON.stringify(page);
+        damaged = true;
+      }
+      res.writeHead(response.statusCode).end(body);
+    });
+    upstream.end(payload);
+  });
   await execute('python3', ['test/cache-e2e.py', process.env.NIXCACHE_BIN, '--build-notifications'], {
     env: {
-      ...process.env, ACTIONS_ID_TOKEN_REQUEST_URL: issuer + '/token?api-version=2',
+      ...process.env, TEST_STARTUP_GATEWAY: gateway, ACTIONS_ID_TOKEN_REQUEST_URL: issuer + '/token?api-version=2',
       ACTIONS_ID_TOKEN_REQUEST_TOKEN: requestToken, TEST_METADATA: url,
       TEST_SIGNING_KEY: secret, TEST_PUBLIC_KEY: trustedKey,
     },
   });
+  assert.ok(damaged && cursors.size, '应拒绝已损坏的索引并追赶有效的增量');
 });
 
 test('平台收尾签发加密回执，整轮统一续期，失败重跑只沿用原输入及来源尝试的有效回执', async t => {

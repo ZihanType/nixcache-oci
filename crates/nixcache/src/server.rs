@@ -300,12 +300,29 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
         )?
     };
 
+    #[cfg(unix)]
+    let mut prepared = None;
+
     let mut live = if let Some(secrets) = secrets {
         let key = args.trusted_key.clone().ok_or(ProxyIndexError::Integrity)?;
         secrets.open(&repo, key, &oci).await?
     } else {
         let key = Env::get("NIXCACHE_PUBLIC_KEY").ok_or(ProxyIndexError::Integrity)?;
-        LiveIndex::open(actions_reader(&repo)?, key).await?
+        let client = actions_reader(&repo)?;
+
+        #[cfg(unix)]
+        {
+            if let Some(targets) = &args.build_targets {
+                let (index, plan) = build::prepare(targets, client, key).await?;
+                prepared = Some(plan);
+                index
+            } else {
+                LiveIndex::open(client, key).await?
+            }
+        }
+
+        #[cfg(not(unix))]
+        LiveIndex::open(client, key).await?
     };
     if uploading {
         live.observe_downloads();
@@ -321,9 +338,9 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
     };
 
     #[cfg(unix)]
-    let builds = match (args.build_targets, args.build_session) {
-        (Some(targets), Some(dir)) => {
-            Some(build::start(&targets, &dir, &state, args.signing_key_stdin).await?)
+    let builds = match (prepared, args.build_session) {
+        (Some(plan), Some(dir)) => {
+            Some(build::start(plan, &dir, &state, args.signing_key_stdin).await?)
         }
         _ => None,
     };
