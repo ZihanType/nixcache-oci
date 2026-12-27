@@ -1,6 +1,6 @@
 # 在 Nix 项目中接入本地缓存
 
-将 `nixcache-oci.url = "github:ZihanType/nixcache-oci/v12.0.1";` 加入项目的 Flake 输入。此输入不引入第二套 nixpkgs。可以用 `pkgs.callPackage inputs.nixcache-oci.lib.package { }` 安装单文件工具，也可以使用 `overlays.default`。包使用同版发行清单，按目标平台选择二进制并校验 SHA-256。
+将 `nixcache-oci.url = "github:ZihanType/nixcache-oci/v13.0.0";` 加入项目的 Flake 输入。此输入不引入第二套 nixpkgs。可以用 `pkgs.callPackage inputs.nixcache-oci.lib.package { }` 安装单文件工具，也可以使用 `overlays.default`。包使用同版发行清单，按目标平台选择二进制并校验 SHA-256。
 
 ## Home Manager
 
