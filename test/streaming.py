@@ -51,6 +51,7 @@ def proxy(binary, env, *args):
 
 
 def check_streaming(binary, env, downloads, packages):
+    from finish_round import official_fixture
     # Linux 的 $RUNNER_TEMP 位于独立构建用户无权遍历的私有目录。
     with TemporaryDirectory() as tmp, TemporaryDirectory(dir="/tmp") as gate:
         root = Path(tmp)
@@ -78,6 +79,7 @@ def check_streaming(binary, env, downloads, packages):
             return subprocess.check_output(["nix", *args], env=env, cwd=source, text=True, timeout=30)
 
         system = env["NIXCACHE_SYSTEM"] = nix("eval", "--raw", "--impure", "--expr", "builtins.currentSystem")
+        official, _, _ = official_fixture(nix, packages, env, root)
         (source / "flake.nix").write_text("""
         { outputs = { self }: let
             item = name: script: args: builtins.derivation ({
@@ -87,9 +89,10 @@ def check_streaming(binary, env, downloads, packages):
               builder = "/bin/sh";
               args = [ "-c" script ];
             } // args);
-            a = item "private-early" "echo @nonce@ > $out" {};
+            dep = item "private-library" "echo $file > $out" { file = builtins.storePath "@official@"; };
+            a = item "private-early" "echo @nonce@ $dep > $out" { inherit dep; };
           in { ci.builds = {
-            inherit a;
+            inherit a dep;
             burst = item "private-burst" "echo burst > $out" {
               inputs = builtins.genList (i: builtins.toFile ("private-src-" + toString i)
                 ("@nonce@" + toString i)) 16;
@@ -98,10 +101,13 @@ def check_streaming(binary, env, downloads, packages):
             b = item "private-late" "echo $a > @gate@/running; read line < @gate@/release; exit 1" { inherit a; };
           }; };
         }
-        """.replace("@system@", system).replace("@nonce@", root.name).replace("@gate@", gate))
+        """.replace("@system@", system).replace("@nonce@", root.name).replace("@gate@", gate).replace("@official@", official))
+
+        # 派生输出没有钩子通知，运行时还依赖本地已验签的官方路径。
+        library = nix("build", "--impure", "--offline", "--no-link", "--print-out-paths", "path:.#ci.builds.dep").strip()
 
         def dry(name):
-            return json.loads(nix("build", "--dry-run", "--offline", "--json", "--no-link", "path:.#ci.builds." + name))
+            return json.loads(nix("build", "--impure", "--dry-run", "--offline", "--json", "--no-link", "path:.#ci.builds." + name))
 
         early = dry("a")[0]["outputs"]["out"]
         manifest = root / "targets.json"
@@ -127,16 +133,20 @@ def check_streaming(binary, env, downloads, packages):
                     subprocess.run(["nix", *args, "--option", "trusted-public-keys", key],
                                    env=reader, check=True, timeout=40)
 
-                read("copy", "--from", url, "--to", store, early)
+                nix("copy", "--offline", "--from", (root / "signed-cache").as_uri(), "--to", store, official)
+                # 私有专用端点不会代发官方内容，按依赖次序从各自缓存复制。
+                for path in (library, early):
+                    read("copy", "--no-recursive", "--from", url, "--to", store, path)
+                read("store", "verify", "--store", store, "--sigs-needed", "1", library)
                 read("store", "verify", "--store", store, "--sigs-needed", "1", early)
-                assert (root / label / early.lstrip("/")).read_text().strip() == root.name
+                assert (root / label / early.lstrip("/")).read_text().strip() == f"{root.name} {library}"
                 assert downloads, "读取必须经过 GHCR"
 
             started, resume = Event(), Event()
             packages.pause_upload = (started, resume)
-            nix("build", "--no-link", "--option", "post-build-hook", hook, "path:.#ci.builds.large")
+            nix("build", "--impure", "--no-link", "--option", "post-build-hook", hook, "path:.#ci.builds.large")
             assert started.wait(timeout=10), "大归档没有开始上传"
-            with subprocess.Popen(["nix", "build", "--no-link", "--option", "post-build-hook", hook, "path:.#ci.builds.b"],
+            with subprocess.Popen(["nix", "build", "--impure", "--no-link", "--option", "post-build-hook", hook, "path:.#ci.builds.b"],
                                   env=env, cwd=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as build:
                 try:
                     def executing():
@@ -155,14 +165,16 @@ def check_streaming(binary, env, downloads, packages):
                     build.wait(timeout=15)
                 assert build.returncode > 0
             copy("after")
-            nix("build", "--no-link", "--option", "post-build-hook", hook, "path:.#ci.builds.burst")
+            nix("build", "--impure", "--no-link", "--option", "post-build-hook", hook, "path:.#ci.builds.burst")
             # 返回成功要保证所有已接收的输出都有终态，且会话明细仍可供补漏和保留来源。
             drain = [binary, "build-drain", "--build-session", session]
             subprocess.run(drain, env=env, check=True, timeout=30)
             summary = json.loads((session / "drained.json").read_text())
             entries = [json.loads(row) for row in (session / "stream.jsonl").read_text().splitlines()]
-            assert len(entries) == 19 and summary["rejected"] == summary["deferred"] == 0
-            assert all(entry["outcome"] == "published" and entry["uploaded"] for entry in entries)
+            assert len(entries) == 21 and summary["rejected"] == summary["deferred"] == 0
+            assert all(entry["outcome"] in ("published","pending") and entry["uploaded"]
+                       for entry in entries if entry["path"] != official)
+            assert query(Path(official).name[:32] + ".narinfo") == 404, "官方归档不得进入私有索引"
             assert not any(entry["covered"] for entry in entries), "新发布不能改写启动时的覆盖率基线"
             result, = [entry for entry in entries if entry["path"] == early]
             assert result["observedAtMs"] <= result["startedAtMs"] <= result["uploadedAtMs"] <= result["finishedAtMs"]

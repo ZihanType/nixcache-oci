@@ -43,7 +43,7 @@ export function sample(raw, baseline, evidence, {uploads,records=[],closedAtMs}=
   const runtime = new Set(capture.runtime);
   const before = new Set(evidence?.before);
   const copies = evidence?.copies ?? {};
-  const observed = new Map(records.map(r=>[r.path,r.observedAtMs]));
+  const observed = new Map(records.filter(r=>r.built !== false).map(r=>[r.path,r.observedAtMs]));
   const {startedAtMs:start,finishedAtMs:end} = evidence ?? {};
   const timing = {buildMs:elapsed(start,end),finishMs:elapsed(end,closedAtMs),
     ...transfer(uploads,start,end),latencyMs:[],unknown:0};

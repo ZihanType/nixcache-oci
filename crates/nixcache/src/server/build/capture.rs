@@ -11,10 +11,8 @@ use std::{
 
 use futures_util::{StreamExt, stream};
 use nixcache_core::{
-    BuildReceipt, IndexEntry, PathOutcome, StoreHash, SystemArch,
-    metadata::{PublicationState, verified_content},
-    timestamp::seconds_z,
-    validate_store_path,
+    BuildReceipt, IndexEntry, PathOutcome, StoreHash, SystemArch, metadata::PublicationState,
+    timestamp::seconds_z, validate_store_path,
 };
 use serde_json::to_vec;
 use tempfile::tempdir;
@@ -178,11 +176,7 @@ async fn publish(
         } else {
             let stored = state.published.ok_or(BuildSession)?;
             let expected = content(item).map_err(|_| BuildSession)?;
-            let covered = index
-                .baseline
-                .get(&hash)
-                .and_then(|entry| verified_content(entry, &index.key))
-                .is_some_and(|(_, fingerprint)| fingerprint == expected);
+            let covered = index.covered(&hash, &expected);
             baseline.insert(
                 hash.clone(),
                 (

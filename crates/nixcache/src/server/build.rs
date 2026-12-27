@@ -13,7 +13,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use nixcache_core::metadata::verified_content;
 use serde::Serialize;
 use serde_json::to_vec;
 use tempfile::{NamedTempFile, tempdir};
@@ -199,6 +198,7 @@ struct Notification {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AuthorizedOutput {
+    built: bool,
     observed_at_ms: u128,
     covered: bool,
     #[serde(flatten)]
@@ -284,26 +284,46 @@ async fn authorize(
         }) {
             continue;
         }
-        for item in items {
-            if (item.path == output || sources.contains(&item.path))
-                && let Ok(expected) = content(&item)
-                && seen.insert(item.path.clone())
-            {
-                // 只认读取代理在构建前保存的同一内容，本轮新到达的增量不能改变覆盖率。
-                let covered = item
-                    .store_hash()
-                    .and_then(|hash| index.baseline.get(&hash))
-                    .and_then(|entry| verified_content(entry, &index.key))
-                    .is_some_and(|(_, fingerprint)| fingerprint == expected);
-                verified
-                    .send(AuthorizedOutput {
-                        observed_at_ms,
-                        covered,
-                        item,
-                    })
-                    .await
-                    .map_err(|_| BuildSession)?;
+        // 只沿登记图内、已实现产物的真实运行引用扩展。初始输出先入队，不等待依赖核实。
+        let mut batch = items;
+        let mut requested = paths.into_iter().collect::<HashSet<_>>();
+        loop {
+            let mut next = HashSet::new();
+            for item in batch {
+                if requested.contains(&item.path)
+                    && let Ok(expected) = content(&item)
+                    && seen.insert(item.path.clone())
+                {
+                    next.extend(
+                        item.references
+                            .iter()
+                            .filter(|path| !seen.contains(*path) && graph.authorizes(path))
+                            .cloned(),
+                    );
+                    let covered = item
+                        .store_hash()
+                        .is_some_and(|hash| index.covered(&hash, &expected));
+                    verified
+                        .send(AuthorizedOutput {
+                            built: item.path == output,
+                            observed_at_ms,
+                            covered,
+                            item,
+                        })
+                        .await
+                        .map_err(|_| BuildSession)?;
+                }
             }
+            next.retain(|path| !seen.contains(path));
+            if next.is_empty() {
+                break;
+            }
+            let paths = next.iter().cloned().collect::<Vec<_>>();
+            let Ok(items) = NixCli.get_path_infos_typed(&paths).await else {
+                break;
+            };
+            requested = next;
+            batch = items;
         }
     }
     Ok(())

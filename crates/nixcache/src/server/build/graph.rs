@@ -68,6 +68,7 @@ struct Selected {
 pub(super) struct Graph {
     graph: HashMap<String, Selected>,
     existing: HashSet<String>,
+    authorized: HashSet<String>,
     targets: Vec<Target>,
 }
 
@@ -208,7 +209,12 @@ impl Graph {
                 }
             }
         }
+        let authorized = graph
+            .values()
+            .flat_map(|selection| selection.outputs.iter().chain(&selection.sources).cloned())
+            .collect();
         Ok(Self {
+            authorized,
             graph,
             existing,
             targets,
@@ -298,6 +304,10 @@ impl Graph {
             paths: paths.into_iter().collect(),
             partial,
         })
+    }
+
+    pub(super) fn authorizes(&self, path: &str) -> bool {
+        self.authorized.contains(path)
     }
 
     pub(super) fn sources_for(&self, drv: &str, output: &str) -> Option<&HashSet<String>> {

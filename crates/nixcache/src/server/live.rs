@@ -27,7 +27,7 @@ pub(super) struct LiveIndex {
     pub(super) baseline: Arc<Entries>,
     current: ArcSwap<Current>,
     sync: Mutex<()>,
-    pub(super) downloads: Option<BlockingMutex<HashMap<StoreHash, IndexEntry>>>,
+    downloads: Option<BlockingMutex<HashMap<StoreHash, IndexEntry>>>,
 }
 
 // 每个游标之后的所有页都通过签名校验才会被应用。即使未命中，也必须收到完整的增量。
@@ -64,6 +64,29 @@ async fn changes(
 }
 
 impl LiveIndex {
+    pub(super) fn covered(&self, hash: &StoreHash, expected: &str) -> bool {
+        self.baseline
+            .get(hash)
+            .and_then(|entry| verified_content(entry, &self.key))
+            .is_some_and(|(_, fingerprint)| fingerprint == expected)
+    }
+
+    pub(super) fn observe_downloads(&mut self) {
+        self.downloads = Some(BlockingMutex::default());
+    }
+
+    pub(super) fn observing(&self) -> bool {
+        self.downloads.is_some()
+    }
+
+    pub(super) fn record_delivery(&self, entry: &IndexEntry) {
+        if let Some(hash) = entry.store_hash()
+            && let Some(mut items) = self.downloads.as_ref().and_then(|items| items.lock().ok())
+        {
+            items.insert(hash, entry.clone());
+        }
+    }
+
     pub(super) fn delivered(&self, hash: &StoreHash, entry: &IndexEntry) -> bool {
         self.downloads
             .as_ref()

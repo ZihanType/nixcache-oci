@@ -334,19 +334,15 @@ async fn serve_nar(
         let live = state.index.live.clone();
         // 常驻只读代理不保存复制历史。只有完整正文、匹配的闭包签名与 Nix 复制事件才能共同证明复用。
         let observe = move |response: Response| {
-            if live.downloads.is_none() || response.status() != StatusCode::OK {
+            if !live.observing() || response.status() != StatusCode::OK {
                 return response;
             }
             let (parts, body) = response.into_parts();
             let mut bytes = 0;
             let stream = body.into_data_stream().inspect_ok(move |chunk| {
                 bytes += chunk.len() as u64;
-                if Some(bytes) == size
-                    && let Some(hash) = entry.store_hash()
-                    && let Some(mut items) =
-                        live.downloads.as_ref().and_then(|items| items.lock().ok())
-                {
-                    items.insert(hash, entry.clone());
+                if Some(bytes) == size {
+                    live.record_delivery(&entry);
                 }
             });
             Response::from_parts(parts, Body::from_stream(stream))

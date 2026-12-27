@@ -308,7 +308,7 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
         LiveIndex::open(actions_reader(&repo)?, key).await?
     };
     if uploading {
-        live.downloads = Some(Default::default());
+        live.observe_downloads();
     }
     let cache_index = CacheIndex::new(live, upstream_caches, Duration::from_secs(index_ttl));
 

@@ -45,6 +45,7 @@ enum Outcome {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Record {
+    built: bool,
     path: String,
     covered: bool,
     observed_at_ms: u128,
@@ -173,6 +174,7 @@ async fn publish(event: AuthorizedOutput, publisher: &Publisher) -> Result<Recor
         Err(_) => Outcome::Rejected,
     };
     Ok(Record {
+        built: event.built,
         path,
         observed_at_ms: event.observed_at_ms,
         covered: event.covered,
