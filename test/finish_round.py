@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Event
 import time
 from urllib.request import urlopen
 
@@ -352,9 +353,21 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs):
                                  for row in records.read_text().splitlines()), "已有官方依赖没有及时生效")
             entry, = [json.loads(row) for row in records.read_text().splitlines()]
             assert entry["path"] == official and not entry["built"] and not entry["uploaded"]
-            report.write_text(nix("build", "--json", "--offline", "--impure", "--no-link", "--expr", sample))
+            hook = (root / "official" / "hook").read_text().strip()
+            report.write_text(nix("build", "--json", "--offline", "--impure", "--no-link",
+                                  "--option", "post-build-hook", hook, "--expr", sample))
+            path = plan[0]["outputs"]["out"]
+            wait_for(lambda: any(json.loads(row)["outcome"] == "published"
+                                 for row in records.read_text().splitlines()), "私有产物未在收尾前生效")
+            confirmed = ",".join(Path(p).name[:32] for p in (official, path))
+            with urlopen(f"{env['TEST_ROUNDS']}/9//{confirmed}", timeout=5) as response:
+                assert response.status == 200
             external = capture("official")
+        reconciled = json.loads((root / "official" / "reconciliation.json").read_text())
+        assert set(reconciled["memory"]) == {Path(p).name[:32] for p in (official, path)}
+        assert reconciled["remote"] == reconciled["fallback"] == [Path(external["capture"]["probe"]).name[:32]]
         assert external["outcomes"][Path(official).name[:32]]["kind"] == "official"
+        assert external["outcomes"][Path(path).name[:32]]["kind"] == "uploaded"
         encrypted.unlink()
         check("artifact", "seal", "receipt", receipt, encrypted)
         receipt.unlink()
@@ -422,3 +435,47 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs):
             advance(attempt)
             stats = verify(frozen, 11)
             assert stats["complete"] and stats["archives"] == 3
+
+        # 甲已发完正文但响应丢失，乙在甲重试前先发布同一路径。只用甲的回执做轻量验收。
+        advance(13)
+        sample = '''builtins.derivation {
+          name = "competing";
+          system = "@system@";
+          builder = "/bin/sh";
+          args = [ "-c" "echo race-@nonce@ > $out" ];
+        }'''.replace("@system@", original).replace("@nonce@", root.name)
+        plan = json.loads(nix("build", "--dry-run", "--json", "--offline", "--no-link", "--expr", sample))
+        path = plan[0]["outputs"]["out"]
+        key = Path(path).name[:32]
+        receipt.unlink()
+        with registered("competing"):
+            started, resume = Event(), Event()
+            packages.pause_upload = (started, resume)
+            journal = uploads / "stream.jsonl"
+            offset = journal.stat().st_size
+            try:
+                hook = (root / "competing" / "hook").read_text().strip()
+                report.write_text(nix("build", "--json", "--offline", "--no-link",
+                                      "--option", "post-build-hook", hook, "--expr", sample))
+                assert started.wait(timeout=10)
+                env["NIXCACHE_SYSTEM"] = peer
+                check("publish", "--path", path, "--signing-key-file", secret)
+                packages.failure = "lost-put"
+            finally:
+                env["NIXCACHE_SYSTEM"] = original
+                resume.set()
+            records = root / "competing" / "stream.jsonl"
+            wait_for(lambda: records.stat().st_size, "甲未取得乙发布的结果")
+            sent = sum(json.loads(line).get("body_bytes", 0) for line in journal.read_bytes()[offset:].splitlines())
+            race = capture("competing")
+        winner = race["capture"]["private"][key]["entry"]
+        assert packages.failure is None and winner["system"] == peer
+        assert sent == winner["narinfo_meta"]["file_size"]
+        assert race["outcomes"][key]["kind"] == "uploaded", "响应丢失后命中乙的记录不能抹掉甲的上传"
+        assert race["outcomes"][key]["entry"]["system"] == original
+        encrypted.unlink()
+        check("artifact", "seal", "receipt", receipt, encrypted)
+        finish("race", {original: 13})
+        frozen = freeze("race", "regular", original)
+        stats = verify(frozen, 13)
+        assert stats["archives"] == 2 and downloads.count(winner["nar_digest"]) == 1

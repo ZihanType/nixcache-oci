@@ -48,7 +48,8 @@ def check_observations(binary, env, downloads):
             assert "private-" not in (run/"summary").read_text()
             sample = json.loads((run/"sample.json").read_text())
             row, = [item for item in sample["paths"] if item["role"]!="probe"]
-            return row, sample["timing"]
+            stored = json.loads(receipt.read_text())["capture"]["private"][Path(output).name[:32]]
+            return row, sample["timing"], stored
 
         def build_first(manifest):
             run = root / "writer"
@@ -68,11 +69,12 @@ def check_observations(binary, env, downloads):
                 actual = nix("build","--no-link","--offline","--json","--option","post-build-hook",
                              (session/"hook").read_text().strip(),"--expr",expr)
                 finish = time.time_ns() // 1_000_000
-                row, timing = collect(writer,actual,dict(before=[],copies={},startedAtMs=start,finishedAtMs=finish))
+                row, timing, stored = collect(writer,actual,dict(before=[],copies={},startedAtMs=start,finishedAtMs=finish))
                 assert row["source"] == "built" and not row["covered"]
                 assert timing["unknown"] == 0 and len(timing["latencyMs"]) == 1, timing
                 assert 0 <= timing["latencyMs"][0] <= timing["buildMs"] + timing["finishMs"]
                 assert timing["uploadBytes"] is not None and timing["overlapMs"] <= timing["buildMs"]
+                return stored
 
         for attempt in ["1","2"]:
             if attempt == "2":
@@ -97,7 +99,7 @@ def check_observations(binary, env, downloads):
                 name = Path(output).name[:32]+".narinfo"
                 if attempt == "1":
                     assert query(name)==404
-                    build_first(manifest)
+                    published = build_first(manifest)
                 downloads.clear()
                 assert query(name)==200 and not downloads
                 before = subprocess.check_output(["nix-store","--query","--requisites","--include-outputs",drv],
@@ -115,7 +117,8 @@ def check_observations(binary, env, downloads):
                 destination = copies[0]["fields"][2]
                 assert destination in ("local","local://","daemon","daemon://","auto",""), destination
                 assert any(e["action"]=="stop" and e["id"]==copies[0]["id"] for e in events)
-                row, _ = collect(reader,built.stdout,dict(before=before,copies={output:"proxy"},
+                row, _, stored = collect(reader,built.stdout,dict(before=before,copies={output:"proxy"},
                                  startedAtMs=start,finishedAtMs=finish))
+                assert published == stored, "甲补证后的回执须与乙重新从 Worker 和 GHCR 核实的记录一致"
                 assert row["source"]==("crossRunner" if attempt=="1" else "rerun"), row["source"]
                 assert row["covered"] == (attempt=="2")

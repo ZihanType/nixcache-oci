@@ -117,6 +117,15 @@ pub(crate) fn verify_private(item: &NixPathInfoItem, key: &str) -> Result<(), Bu
     Ok(())
 }
 
+/// 对照 Worker 按整天计算的保留期限。受保护依赖即使已过自身期限也可能仍有效。
+pub(crate) fn valid_retention(stored: &Published) -> bool {
+    stored.retained_at > 0
+        && stored
+            .retained_at
+            .checked_add((RETENTION_DAYS * 86400) as i64)
+            == Some(stored.retain_until)
+}
+
 pub(crate) fn check_entry(
     entry: &IndexEntry,
     expected: &str,
@@ -188,11 +197,7 @@ impl Submission {
                     .get(&hash)
                     .ok_or_else(|| invalid("缺少私有归档身份"))?;
                 if verified_content(&stored.entry, key) != Some((hash.clone(), message.clone()))
-                    || stored.retained_at <= 0
-                    || stored
-                        .retained_at
-                        .checked_add((RETENTION_DAYS * 86400) as i64)
-                        != Some(stored.retain_until)
+                    || !valid_retention(stored)
                 {
                     return Err(invalid("私有归档、签名或三天保留依据不符"));
                 }

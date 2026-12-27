@@ -252,6 +252,11 @@ def check_order(binary, env, check):
                 assert len(data["capture"]["runtime"]) == 25
                 assert len(data["outcomes"]) == 26
                 probe = Path(data["capture"]["probe"]).name[:32]
+                # 没有通知，暖轮的本机索引还缺本轮登记与保留依据。两轮探针都需补漏。
+                reconciled = json.loads((session / "reconciliation.json").read_text())
+                assert not reconciled["memory"]
+                assert set(reconciled["remote"]) == set(data["outcomes"])
+                assert set(reconciled["fallback"]) == ({probe} if label == "warm" else set(data["outcomes"]))
                 assert data["outcomes"].pop(probe)["kind"] == "uploaded"
                 assert all(row["kind"] == kind for row in data["outcomes"].values())
                 for path in data["capture"]["roots"]:

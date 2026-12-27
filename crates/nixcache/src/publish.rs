@@ -7,6 +7,8 @@ use nixcache_core::{
     validate_store_path,
 };
 use nixcache_ghcr::{BlobTransfer, OciClient, OciError, ReqwestTransport};
+#[cfg(feature = "test-ghcr")]
+use nixcache_ghcr::{RegistryCredentials, create_tokio_reqwest_client};
 use serde::Serialize;
 use serde_json::to_writer;
 use thiserror::Error;
@@ -27,11 +29,8 @@ use crate::{
     receipt::{content, trust, verify_private},
     snapshot::archives::verify_uploaded,
 };
-
 #[cfg(feature = "test-ghcr")]
 use crate::{nix::NixCli, options::OciTargetArgs};
-#[cfg(feature = "test-ghcr")]
-use nixcache_ghcr::{RegistryCredentials, create_tokio_reqwest_client};
 
 #[derive(Debug, Error)]
 pub enum PublishError {
@@ -250,10 +249,25 @@ impl Publisher {
         let hash = validate_store_path(&item.path).map_err(|_| Integrity)?;
         let mut items = [item];
         let expected = content(&items[0]).map_err(|_| Integrity)?;
-        if let Some(state) = self.existing(hash, &expected).await? {
-            return Ok((expected, state));
-        }
-        if let Some(evidence) = official::evidence(&items[0], &self.key).await {
+        let existing = self.existing(hash, &expected).await?;
+        // 只有同一份签名内容可以接续未核实的传输。甲发完正文却丢失响应时，乙可能已经
+        // 发布同一路径。仍要按甲的签名和压缩身份重新导出核实，已存在的正文由 HEAD 复用。
+        let sent = self
+            .transfers
+            .lock()
+            .map_err(|_| Integrity)?
+            .get(&expected)
+            .is_some_and(BlobTransfer::sent);
+        if let Some(state) = existing {
+            if !sent
+                || matches!(
+                    state,
+                    PreparedPublication::Existing(Publication::Official(_))
+                )
+            {
+                return Ok((expected, state));
+            }
+        } else if let Some(evidence) = official::evidence(&items[0], &self.key).await {
             return Ok((expected, PreparedPublication::Official(evidence)));
         }
         // 元数据合批不应扩大签名、压缩和发送正文的并发数。
@@ -269,12 +283,11 @@ impl Publisher {
         let item = &items[0];
         verify_private(item, &self.key).map_err(|_| Integrity)?;
         let origin = self.origin()?;
-        // 同一路径的后台重试和收尾补漏共用一份发送事实，响应丢失不能把实际发送改记为复用。
         let transfer = self
             .transfers
             .lock()
             .map_err(|_| Integrity)?
-            .entry(item.path.clone())
+            .entry(expected.clone())
             .or_default()
             .clone();
         let exported = ParallelExporter::export_single_item_stream(
@@ -294,6 +307,11 @@ impl Publisher {
         verify_uploaded(&self.oci, &entry)
             .await
             .map_err(archive_error)?;
+        // 此后由已核实的条目保留上传事实，提交丢包无须再次导出。
+        self.transfers
+            .lock()
+            .map_err(|_| Integrity)?
+            .remove(&expected);
         Ok((
             expected,
             PreparedPublication::Private {
@@ -315,6 +333,7 @@ impl Publisher {
         expected: String,
         prepared: PreparedPublication,
     ) -> Result<Publication, PublishError> {
+        let mut checked = None;
         let state = match prepared {
             PreparedPublication::Existing(state) => return Ok(state),
             PreparedPublication::Official(evidence) => {
@@ -322,9 +341,29 @@ impl Publisher {
             }
             PreparedPublication::Private {
                 entry, manifest, ..
-            } => self.metadata.publish(*entry, manifest).await?,
+            } => {
+                checked = Some((
+                    entry.nar_digest.clone(),
+                    entry.narinfo_meta.file_size,
+                    manifest.clone(),
+                ));
+                self.metadata.publish(*entry, manifest).await?
+            }
         };
-        self.confirm(state, &expected)?.ok_or(Integrity)
+        let state = self.confirm(state, &expected)?.ok_or(Integrity)?;
+        // Worker 可能选中另一台机器的压缩版本。只有正文身份、大小与清单都一致时
+        // 才能沿用提交前的核实结果，否则核实胜出的归档。响应不符时留待补证。
+        if let Publication::Published(stored) = &state
+            && !checked.is_some_and(|(digest, size, manifest)| {
+                digest == stored.entry.nar_digest
+                    && size == stored.entry.narinfo_meta.file_size
+                    && manifest == stored.manifest_digest
+            })
+            && self.verify_archive(&stored.entry).await? != stored.manifest_digest
+        {
+            return Err(MetadataError::Unavailable.into());
+        }
+        Ok(state)
     }
 
     // 未命中仅供预检决定是否上传，提交完成后不能接受空状态。

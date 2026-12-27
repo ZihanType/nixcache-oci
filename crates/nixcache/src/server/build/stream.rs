@@ -1,4 +1,4 @@
-//! 入队只认已核实的内存事件。上传明细供收尾核对来源，不可据此授权路径。
+//! 将后台核实的裁定和实际上传分开保留在本轮内存中。磁盘明细不能授权路径。
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
@@ -32,6 +32,8 @@ pub(super) struct Summary {
     #[serde(skip)]
     pub(super) uploaded: HashMap<String, Box<IndexEntry>>,
     #[serde(skip)]
+    pub(super) attempts: HashMap<String, Option<Publication>>,
+    #[serde(skip)]
     pub(super) rejected_paths: HashSet<String>,
     deferred: usize,
     pending: usize,
@@ -63,6 +65,8 @@ struct Record {
     outcome: Outcome,
     #[serde(skip)]
     entry: Option<Box<IndexEntry>>,
+    #[serde(skip)]
+    confirmed: Option<Publication>,
 }
 
 fn append(file: &mut File, data: &impl Serialize) -> Result<(), ProxyError> {
@@ -78,6 +82,8 @@ async fn record(mut entries: Receiver<Record>, mut file: File) -> Result<Summary
         if let Some(uploaded) = entry.entry {
             summary.uploaded.insert(entry.path.clone(), uploaded);
         }
+        // 保留没有成功裁定的尝试，用于区分补漏与首次登记已有路径。
+        summary.attempts.insert(entry.path.clone(), entry.confirmed);
         match entry.outcome {
             Outcome::Deferred => summary.deferred += 1,
             Outcome::Rejected => {
@@ -182,7 +188,7 @@ async fn publish(event: AuthorizedOutput, publisher: &Publisher) -> Result<Recor
         }
         Err(error) => Err(error),
     };
-    let outcome = match result {
+    let outcome = match &result {
         Ok(Publication::Pending(_)) => Outcome::Pending,
         Ok(Publication::Official(_)) => Outcome::Official,
         Ok(Publication::Published(_)) => Outcome::Published,
@@ -202,5 +208,8 @@ async fn publish(event: AuthorizedOutput, publisher: &Publisher) -> Result<Recor
         finished_at_ms: now()?,
         outcome,
         entry: original,
+        confirmed: result
+            .ok()
+            .filter(|state| !matches!(state, Publication::Pending(_))),
     })
 }

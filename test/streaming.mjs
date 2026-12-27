@@ -157,11 +157,17 @@ test('构建会话只签名已核准的选定输出，Action 交付钩子并在�
 test('平台收尾签发加密回执，整轮统一续期，失败重跑只沿用原输入及来源尝试的有效回执', async t => {
   const { secret, trustedKey, issuer, url, requestToken, claims } = await fixture(t);
   const reads = [];
+  let confirmed = [];
+  const repeated = new Set();
   let time, lost = false;
   const gateway = await endpoint(t, async (req,res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
     if (claims.run_attempt === '10') reads.push(req.url);
+    // 代理收尾时可以同步增量、提交探针。已成功裁定的官方和私有路径无需再次登记。
+    if (['/v1/prepare', '/v1/batch', '/v1/publish', '/v1/official'].includes(req.url)) {
+      for (const hash of confirmed) if (body.includes(hash)) repeated.add(hash);
+    }
     if (['/v1/freeze','/v1/verify'].includes(req.url)) {
       assert.deepEqual(Object.keys(JSON.parse(body)).sort(), ['digest','identity','renewed_at','round']);
       assert.doesNotMatch(body, /private-input|nix\/store|fixture-secret/);
@@ -181,6 +187,7 @@ test('平台收尾签发加密回执，整轮统一续期，失败重跑只沿�
   });
   const rounds = await endpoint(t, (req,res) => {
     [, claims.run_attempt, time] = req.url.split('/');
+    confirmed = req.url.split('/')[3]?.split(',') ?? [];
     delete claims.iat;
     delete claims.nbf;
     delete claims.exp;
@@ -195,11 +202,32 @@ test('平台收尾签发加密回执，整轮统一续期，失败重跑只沿�
     },
   });
   assert.ok(lost, '回环网关应丢弃首次冻结的成功响应');
+  assert.equal(repeated.size, 0, '收尾重复登记了已取得有效裁定的路径');
   assert.deepEqual([...new Set(reads)], ['/v1/verify'], '验收重试只能查询首次冻结记录');
 });
 
-test('从独立 Store 核对构建前未命中、只查询、同轮跨机复制与下一轮复用',async t=>{
+async function checkObservation(t, field) {
   const { secret, trustedKey, issuer, url, requestToken, claims } = await fixture(t);
+  // 只破坏甲首次收到的保留依据或清单摘要。索引仍有正确的签名条目，回执须向 Worker 补证。
+  let damaged = false;
+  const gateway = await endpoint(t, (req,res) => {
+    const upstream = request(url + req.url, {method:req.method,headers:req.headers}, async response => {
+      let body = '';
+      for await (const chunk of response) body += chunk;
+      if (!damaged && req.url === '/v1/batch' && response.statusCode === 200) {
+        const batch = JSON.parse(body);
+        for (const {Ok} of batch) {
+          if (Ok?.published?.entry?.name === 'private-observed') {
+            Ok.published[field] = field === 'retain_until' ? 0 : Ok.published.entry.nar_digest;
+            damaged = true;
+          }
+        }
+        body = JSON.stringify(batch);
+      }
+      res.writeHead(response.statusCode).end(body);
+    });
+    req.pipe(upstream);
+  });
   // 每次换一轮，让隔离 Store 的探针在宿主机上确实不存在。
   claims.run_id = String(Date.now());
   const rounds = await endpoint(t, (req,res) => {
@@ -209,8 +237,13 @@ test('从独立 Store 核对构建前未命中、只查询、同轮跨机复制�
   await execute('python3', ['test/cache-e2e.py', process.env.NIXCACHE_BIN, '--measure'], {
     env: {
       ...process.env, ACTIONS_ID_TOKEN_REQUEST_URL: issuer + '/token?api-version=2',
-      ACTIONS_ID_TOKEN_REQUEST_TOKEN: requestToken, TEST_METADATA: url, TEST_ROUNDS: rounds, TEST_OBSERVATION_RUN: claims.run_id,
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: requestToken, TEST_METADATA: gateway, TEST_ROUNDS: rounds, TEST_OBSERVATION_RUN: claims.run_id,
       TEST_SIGNING_KEY: secret, TEST_PUBLIC_KEY: trustedKey,
     },
   });
-});
+  assert.ok(damaged, '应实际模拟一次不完整的发布依据');
+}
+
+for (const [field, label] of [['retain_until', '保留期限'], ['manifest_digest', '受控清单摘要']]) {
+  test(`从独立 Store 核对${label}异常时的补证、同轮跨机复制与下一轮复用`, t => checkObservation(t, field));
+}

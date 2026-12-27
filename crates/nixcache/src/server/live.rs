@@ -64,6 +64,16 @@ async fn changes(
 }
 
 impl LiveIndex {
+    // 收尾只读最近一次已验签的生产视图，不能以构建前的覆盖率基线代替。
+    pub(super) fn current(
+        &self,
+        hash: &StoreHash,
+    ) -> Result<Option<Arc<IndexEntry>>, ProxyIndexError> {
+        let state = self.current.load();
+        state.status?;
+        Ok(state.entries.get(hash).cloned())
+    }
+
     pub(super) fn covered(&self, hash: &StoreHash, expected: &str) -> bool {
         self.baseline
             .get(hash)

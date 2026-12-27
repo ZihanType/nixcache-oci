@@ -12,8 +12,8 @@ use futures_util::{
     stream::{self, FuturesUnordered},
 };
 use nixcache_core::{
-    BuildReceipt, IndexEntry, NarDigest, PathOutcome, StoreHash, SystemArch, timestamp::seconds_z,
-    validate_store_path,
+    BuildReceipt, IndexEntry, NarDigest, PathOutcome, StoreHash, SystemArch,
+    signature::fingerprint, timestamp::seconds_z, validate_store_path,
 };
 use serde::Serialize;
 use serde_json::to_vec;
@@ -31,7 +31,7 @@ use crate::{
     metadata::PUBLICATION_WINDOW,
     nix::{CaptureMode, ClosureEngine, NixCli, filter::NixPathInfoItem},
     publish::Publication,
-    receipt::{Capture, Submission, attempt, content, verify_private},
+    receipt::{Capture, Submission, attempt, content, valid_retention, verify_private},
 };
 
 fn save(path: &Path, bytes: &[u8]) -> Result<(), ProxyError> {
@@ -120,8 +120,6 @@ async fn closure(mut pending: Vec<String>) -> Result<Vec<NixPathInfoItem>, Proxy
     Ok(items)
 }
 
-type Uploaded = HashMap<String, Box<IndexEntry>>;
-
 #[derive(Serialize)]
 struct Delivery {
     archive: NarDigest,
@@ -147,13 +145,76 @@ async fn reconcile(
     Ok((state, uploaded))
 }
 
+#[derive(Default, Serialize)]
+struct Reconciliation {
+    memory: Vec<StoreHash>,
+    remote: Vec<StoreHash>,
+    fallback: Vec<StoreHash>,
+}
+
+// 同步后的私有索引已验签，只需比较完整内容和生产条目。单有索引无法证明本轮
+// 登记、受控清单与保留依据。官方路径不在私有索引里，须持有已生效的官方证明。
+async fn reuse(
+    paths: &[NixPathInfoItem],
+    summary: &mut Summary,
+    index: &LiveIndex,
+    report: &mut Reconciliation,
+) -> Result<HashMap<String, Publication>, ProxyError> {
+    index.refresh().await?;
+    let mut states = HashMap::new();
+    for item in paths {
+        let hash = item.store_hash().ok_or(BuildSession)?;
+        let expected = content(item).map_err(|_| BuildSession)?;
+        let current = index.current(&hash)?;
+        let known = current.as_ref().is_some_and(|entry| {
+            let meta = &entry.narinfo_meta;
+            fingerprint(
+                &meta.store_path,
+                &meta.nar_hash,
+                entry.nar_size,
+                &meta.references,
+            )
+            .is_some_and(|proof| proof == expected)
+        });
+        let attempt = summary.attempts.remove(&item.path);
+        if let Some(Some(state)) = attempt {
+            let matches = match &state {
+                Publication::Published(stored) => {
+                    known && current.as_deref() == Some(&stored.entry) && valid_retention(stored)
+                }
+                Publication::Official(proof) => {
+                    current.is_none()
+                        && proof
+                            .verify()
+                            .is_some_and(|(_, message)| message == expected)
+                }
+                Publication::Pending(_) => false,
+            };
+            if matches {
+                states.insert(item.path.clone(), state);
+                report.memory.push(hash);
+                continue;
+            }
+        } else if attempt.is_none() && known {
+            report.remote.push(hash);
+            continue;
+        }
+        report.fallback.push(hash.clone());
+        report.remote.push(hash);
+    }
+    Ok(states)
+}
+
 async fn reconcile_all(
     paths: &[NixPathInfoItem],
     publisher: &Publisher,
-    uploaded: &mut Uploaded,
+    summary: &mut Summary,
+    index: &LiveIndex,
+    dir: &Path,
 ) -> Result<HashMap<String, Publication>, ProxyError> {
     let concurrency = PUBLICATION_WINDOW;
-    let mut states = HashMap::new();
+    let mut report = Reconciliation::default();
+    let mut states = reuse(paths, summary, index, &mut report).await?;
     let mut pending = Vec::new();
     let mut order = Order::new(paths);
     let mut work = FuturesUnordered::new();
@@ -162,7 +223,11 @@ async fn reconcile_all(
         while work.len() < concurrency
             && let Some(id) = order.next()
         {
-            work.push(run(id));
+            if states.contains_key(&paths[id].path) {
+                order.complete(id);
+            } else {
+                work.push(run(id));
+            }
         }
         let Some((id, result)) = work.next().await else {
             break;
@@ -174,7 +239,7 @@ async fn reconcile_all(
         order.complete(id);
         let path = &paths[id].path;
         if let Some(entry) = entry {
-            uploaded.insert(path.clone(), entry);
+            summary.uploaded.insert(path.clone(), entry);
         }
         if matches!(state, Publication::Pending(_)) {
             pending.push(id);
@@ -188,12 +253,16 @@ async fn reconcile_all(
         let (state, entry) = result?;
         let path = &paths[id].path;
         if let Some(entry) = entry {
-            uploaded.insert(path.clone(), entry);
+            summary.uploaded.insert(path.clone(), entry);
         }
         states.insert(path.clone(), state);
     }
     if states.len() != paths.len() {
         return Err(BuildSession);
+    }
+    // 观测失败不影响回执。仅在受保护的会话目录记录去重范围，补漏是远端复核的子集。
+    if let Ok(bytes) = to_vec(&report) {
+        let _ = save(&dir.join("reconciliation.json"), &bytes);
     }
     Ok(states)
 }
@@ -201,11 +270,12 @@ async fn reconcile_all(
 async fn publish(
     capture: &mut Capture,
     publisher: &Publisher,
-    mut uploaded: Uploaded,
+    mut summary: Summary,
     index: &LiveIndex,
     dir: &Path,
 ) -> Result<HashMap<StoreHash, PathOutcome>, ProxyError> {
-    let mut states = reconcile_all(&capture.paths, publisher, &mut uploaded).await?;
+    let mut states = reconcile_all(&capture.paths, publisher, &mut summary, index, dir).await?;
+    let mut uploaded = summary.uploaded;
     let mut baseline = HashMap::new();
     let mut outcomes = HashMap::new();
     for item in &mut capture.paths {
@@ -283,7 +353,7 @@ pub(super) async fn finish(
             .filter(|item| !blocked.contains(&item.path))
             .cloned()
             .collect::<Vec<_>>();
-        let _ = reconcile_all(&paths, publisher, &mut summary.uploaded).await;
+        let _ = reconcile_all(&paths, publisher, &mut summary, index, dir).await;
         return Err(BuildSession);
     }
     if scope.paths.is_empty() && scope.partial.is_some() {
@@ -322,7 +392,7 @@ pub(super) async fn finish(
         ..Default::default()
     };
     capture.validate_probe().map_err(|_| BuildSession)?;
-    let outcomes = publish(&mut capture, publisher, summary.uploaded, index, dir).await?;
+    let outcomes = publish(&mut capture, publisher, summary, index, dir).await?;
     let receipt = BuildReceipt::new(
         system,
         Env::get("NIXCACHE_REPO").ok_or(BuildSession)?,
