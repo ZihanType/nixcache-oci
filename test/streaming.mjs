@@ -416,8 +416,18 @@ test('暖平台只登记一次，完全命中、少量变化和失败均由原�
   const service = await fixture(t);
   const { secret, trustedKey, issuer, url, requestToken, claims } = service;
   const samples = new Map();
-  let sealed;
+  let sealed, held, overlapped = false, fault, seen, pending, requests;
   const rounds = await endpoint(t, async (req, res) => {
+    if (req.url === '/release') {
+      pending.resolve();
+      return res.end(String(requests));
+    }
+    if (req.url.startsWith('/index/')) {
+      requests = 0;
+      fault = req.url.split('/').at(-1);
+      seen = new Set();
+      return res.end();
+    }
     if (req.url === '/receipt') {
       if (req.method === 'GET') return res.end(sealed);
       const chunks = [];
@@ -435,8 +445,11 @@ test('暖平台只登记一次，完全命中、少量变化和失败均由原�
     for await (const chunk of req) text += chunk;
     const sample = samples.get(+claims.run_attempt);
     if (req.url === '/v1/publish-close') sample.closed = true;
-    if (sample.closed) sample.round++;
-    else sample.platform++;
+    const injected = fault && claims.run_attempt === '2';
+    if (!injected) {
+      if (sample.closed) sample.round++;
+      else sample.platform++;
+    }
     const body = JSON.parse(text);
     if (['/v1/reuse', '/v1/batch', '/v1/prepare'].includes(req.url)) {
       for (const item of body.items ?? [body]) {
@@ -444,10 +457,50 @@ test('暖平台只登记一次，完全命中、少量变化和失败均由原�
         if (store_hash) sample.checks.push(store_hash);
       }
     }
-    const upstream = request(url + req.url, {method:req.method, headers:req.headers}, async response => {
+    const headers = {...req.headers};
+    const index = injected && req.url === '/v1/index';
+    if (index) {
+      requests++;
+      // 用真实 D1 分页。扣住一页响应，证明互不依赖的范围可以同时读取。
+      text = JSON.stringify({...body, limit:1});
+      headers['content-length'] = Buffer.byteLength(text);
+    }
+    const upstream = request(url + req.url, {method:req.method, headers}, async response => {
       let result = '';
       for await (const chunk of response) result += chunk;
-      if (req.url === '/v1/renew') {
+      if (index && body.after) {
+        if (fault === 'error') {
+          // 仅当客户端已计入另一页的失败，才放行在途的正常响应。
+          if (pending) return res.writeHead(503).end();
+          pending = Promise.withResolvers();
+          await pending.promise;
+        }
+        const page = JSON.parse(result);
+        if (fault === 'key') page.public_key = 'other';
+        if (fault === 'stale') page.next = body.after;
+        // 两路越界重叠时，即使仅一页篡改了条目的名称，内容也不能被另一页覆盖。
+        if (fault === 'conflict') {
+          for (const entry of page.entries) {
+            const key = entry.narinfo_meta.store_path;
+            if (seen.has(key)) entry.name += '-changed';
+            seen.add(key);
+          }
+        }
+        result = JSON.stringify(page);
+        if (fault === 'none') {
+          if (!held) {
+            held = Promise.withResolvers();
+            const deadline = setTimeout(() => held.resolve(), 5000);
+            await held.promise;
+            clearTimeout(deadline);
+            held.closed = true;
+          } else if (!held.closed) {
+            overlapped = true;
+            held.resolve();
+          }
+        }
+      }
+      if (!injected && req.url === '/v1/renew') {
         sample.identity = body.identity;
         sample.renewedAt = JSON.parse(result);
       }
@@ -462,6 +515,7 @@ test('暖平台只登记一次，完全命中、少量变化和失败均由原�
       TEST_SIGNING_KEY: secret, TEST_PUBLIC_KEY: trustedKey,
     },
   });
+  assert.ok(overlapped, '关轮后生产索引的独立范围不应串行等待');
   for (const line of stdout.trim().split('\n')) {
     const row = JSON.parse(line);
     const {platform,round,checks,identity,renewedAt} = samples.get(row.attempt);

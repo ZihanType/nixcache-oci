@@ -3,7 +3,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -400,6 +403,16 @@ impl MetadataClient {
         ReadClient::Actions(self.clone()).index().await
     }
 
+    pub(crate) async fn closed_index(&self) -> Result<ProductionIndex, MetadataError> {
+        // 关轮后不再追加发布。用 32 个字符的 Nix Base32 排序前半区的最大键并行翻页，
+        // 缩短续期前的串行等待，每轮至多额外读取一页，不提高单页内存上限。
+        let boundary =
+            StoreHash::parse("gzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").map_err(|_| Configuration)?;
+        ReadClient::Actions(self.clone())
+            .load_index(Some(boundary))
+            .await
+    }
+
     pub async fn lookup(&self, store_hash: StoreHash) -> Result<Option<Published>, MetadataError> {
         ReadClient::Actions(self.clone()).lookup(store_hash).await
     }
@@ -629,48 +642,91 @@ impl ReadClient {
     }
 
     pub(crate) async fn index(&self) -> Result<ProductionIndex, MetadataError> {
+        self.load_index(None).await
+    }
+
+    async fn load_index(
+        &self,
+        boundary: Option<StoreHash>,
+    ) -> Result<ProductionIndex, MetadataError> {
         let (client, service, token) = self.access().await?;
-        let mut public_key = None;
-        let mut cursor = 0;
-        let mut entries = Vec::new();
-        let mut query = IndexRequest {
-            identity: self.reader(),
-            after: None,
-            limit: None,
-        };
-        loop {
+        let page = async |after: Option<StoreHash>| {
+            let query = IndexRequest {
+                identity: self.reader(),
+                after,
+                limit: None,
+            };
             let page: IndexPage = authorized(client, service, Route::Index, &token, &query).await?;
-            if query.after.is_some() && public_key != page.public_key {
-                return Err(Unavailable);
-            }
-            if query.after.is_none() {
-                cursor = page.cursor.ok_or(Unavailable)?;
-            }
-            public_key = page.public_key;
-            if page.next.is_some() && page.entries.is_empty() {
-                return Err(Unavailable);
-            }
             let mut previous = query.after;
-            for entry in page.entries {
+            for entry in &page.entries {
                 let hash = entry.store_hash().ok_or(Unavailable)?;
                 if previous.as_ref().is_some_and(|prior| prior >= &hash) {
                     return Err(Unavailable);
                 }
                 previous = Some(hash);
-                entries.push(entry);
             }
-            let Some(next) = page.next else {
-                return Ok(ProductionIndex {
-                    cursor,
-                    public_key,
-                    entries,
-                });
-            };
-            if previous.as_ref() != Some(&next) {
+            if page.next.is_some() && (page.entries.is_empty() || page.next != previous) {
                 return Err(Unavailable);
             }
-            query.after = Some(next);
+            Ok(page)
+        };
+        // 首页取得同步起点和公钥。构建代理、设备及单页索引沿用原有的顺序游标。
+        let first = page(None).await?;
+        let mut index = ProductionIndex {
+            cursor: first.cursor.ok_or(Unavailable)?,
+            public_key: first.public_key,
+            entries: first.entries,
+        };
+        let Some(after) = first.next else {
+            return Ok(index);
+        };
+        // 两路由同一任务轮询。单路失败后不再翻页，但已发送的请求仍须收完响应并计量。
+        let stopped = AtomicBool::new(false);
+        let scan = async |mut after: StoreHash, through: Option<&StoreHash>| {
+            let mut entries = Vec::new();
+            loop {
+                let current = page(Some(after))
+                    .await
+                    .and_then(|current| {
+                        if current.public_key == index.public_key {
+                            Ok(current)
+                        } else {
+                            Err(Unavailable)
+                        }
+                    })
+                    .inspect_err(|_| stopped.store(true, Relaxed))?;
+                if stopped.load(Relaxed) {
+                    return Ok((entries, false));
+                }
+                entries.extend(current.entries);
+                let Some(next) = current.next else {
+                    return Ok((entries, true));
+                };
+                if through.is_some_and(|end| &next >= end) {
+                    return Ok((entries, false));
+                }
+                after = next;
+            }
+        };
+        if let Some(mid) = boundary
+            && after < mid
+        {
+            let (left, right) = tokio::join!(scan(after, Some(&mid)), scan(mid.clone(), None));
+            let (mut lower, complete) = left?;
+            let (upper, _) = right?;
+            // 下半区最后一页可越过分界。两路都读到的条目必须逐项一致，末页也必须一致。
+            let split = lower.partition_point(|entry| entry.store_hash().is_some_and(|h| h <= mid));
+            let overlap = &lower[split..];
+            if !upper.starts_with(overlap) || (complete && overlap.len() != upper.len()) {
+                return Err(Unavailable);
+            }
+            lower.truncate(split);
+            index.entries.extend(lower);
+            index.entries.extend(upper);
+        } else {
+            index.entries.extend(scan(after, None).await?.0);
         }
+        Ok(index)
     }
 
     pub(crate) async fn changes(&self, after: u64) -> Result<ChangesPage, MetadataError> {

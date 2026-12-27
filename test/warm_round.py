@@ -1,5 +1,6 @@
 """用同一组 Store 依赖对照平台发布和按原快照轻量验收。"""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ from tempfile import TemporaryDirectory
 import time
 from urllib.request import Request, urlopen
 
-from streaming import proxy
+from streaming import proxy, wait_for
 
 
 def check_warm_round(binary, env, check, packages, reads, downloads, blobs):
@@ -24,6 +25,7 @@ def check_warm_round(binary, env, check, packages, reads, downloads, blobs):
         system = env["NIXCACHE_SYSTEM"] = subprocess.check_output(
             ["nix", "eval", "--raw", "--impure", "--expr", "builtins.currentSystem"], env=env, text=True)
         # 八份不同的运行依赖与共享依赖样例宽度相同。变化只发生在根，失败时只留下依赖。
+        # 两份固定内容的散列分别以 h 和 d 开头，保证生产索引在排序中点两侧都有真实条目。
         deps = 8
         expr = '''builtins.derivation {
           name = "private-root";
@@ -31,7 +33,7 @@ def check_warm_round(binary, env, check, packages, reads, downloads, blobs):
           builder = "/bin/sh";
           args = [ "-c" "@script@" ];
           inputs = builtins.genList (i: builtins.toFile ("private-source-" + toString i)
-            ("@nonce@" + toString i)) @count@;
+            (if i < 2 then "fixed warm sample " + toString i else "@nonce@" + toString i)) @count@;
         }'''.replace("@nonce@", root.name).replace("@system@", system).replace("@count@", str(deps))
 
         def phase():
@@ -145,3 +147,36 @@ def check_warm_round(binary, env, check, packages, reads, downloads, blobs):
                                   registrationMs=registered-start, startupMs=started-start, buildMs=end-started,
                                   finishMs=written-end, transferMs=received-transfer, renewFreezeMs=frozen-received,
                                   verifyMs=verified-frozen, totalMs=verified-start)))
+
+            if scenario == "hit":
+                # 正常命中数据已封存。另读同一轮，故障响应和受控阻塞均单列，不能计入正常请求或用时。
+                env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps({system: attempt})
+                for fault in ("error", "stale", "key", "conflict", "none"):
+                    with urlopen(f"{env['TEST_ROUNDS']}/index/{fault}", timeout=5) as response:
+                        assert response.status == 200
+                    if fault == "none":
+                        check("finish-round", "--receipts-dir", incoming, "--output", run / "again")
+                        assert json.loads((run / "again").read_text()) == verified_round
+                        break
+                    command = ("finish-round", "--receipts-dir", incoming, "--output", run / fault)
+                    if fault == "error":
+                        log = run / "renewal.private"
+                        env["NIXCACHE_OPERATIONS"] = str(log)
+
+                        def events():
+                            return [json.loads(line) for line in log.read_text().splitlines()
+                                    if line.endswith("}")] if log.exists() else []
+
+                        with ThreadPoolExecutor() as pool:
+                            result = pool.submit(check, *command, success=False)
+                            wait_for(lambda: any(e["status"] == 503 for e in events()), "未记录失败页")
+                            with urlopen(env["TEST_ROUNDS"] + "/release", timeout=5) as response:
+                                sent = int(response.read())
+                            result.result()
+                        del env["NIXCACHE_OPERATIONS"]
+                        counted = sum(e["route"] == "/v1/index" for e in events())
+                        assert counted == sent, f"分页失败时已发 {sent} 次，只记录了 {counted} 次"
+                    else:
+                        check(*command, success=False)
+                    assert not (run / fault).exists()
+                del env["NIXCACHE_RECEIPT_ATTEMPTS"]

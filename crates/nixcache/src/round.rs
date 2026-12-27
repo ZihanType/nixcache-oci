@@ -132,7 +132,7 @@ pub async fn finish(
         renewed_at: 0,
         failed,
     };
-    let production = metadata.index().await?;
+    let production = metadata.closed_index().await?;
     if production.public_key.as_ref() != Some(&key) {
         return Err("可信公钥不符".into());
     }
