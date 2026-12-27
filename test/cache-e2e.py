@@ -221,7 +221,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         if env.get("GITHUB_ACTIONS") == "true":
             output = proc.stderr + proc.stdout
             assert "sha256:" not in output and "private-input" not in output, "公开输出包含私有信息"
-            if mode in ("--publish-one", "--publish-closure"):
+            if mode in ("--publish-one", "--publish-closure", "--finish-round"):
                 assert "/nix/store/" not in output and "private-job-request-token" not in output
         return proc.stdout if stdout else proc.stderr
 
@@ -230,7 +230,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     if mode == "--finish-round":
         from finish_round import check_finish
         check("init")
-        check_finish(binary, env, check, Packages, writes)
+        check_finish(binary, env, check, Packages, writes, downloads, blobs)
         server.shutdown()
         sys.exit(0)
     if mode == "--build-notifications":

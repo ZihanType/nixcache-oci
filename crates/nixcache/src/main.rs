@@ -2,10 +2,8 @@ use std::{env, error::Error, process};
 
 use clap::Parser;
 use mimalloc::MiMalloc;
-
 #[cfg(feature = "test-ghcr")]
 use nixcache::publish::{Publisher, save_evidence};
-
 use nixcache::{
     artifact,
     cli::{Cli, Commands},
@@ -16,13 +14,11 @@ use nixcache::{
     metadata::MetadataClient,
     metrics,
     options::{CliError, OciTargetArgs},
-    publication,
     publish::check_round,
     report,
     retention::run_retained_gc,
-    round, server,
+    round, server, snapshot,
     summary::write_package_deletion_summary,
-    verification::verify,
 };
 use nixcache_ghcr::create_tokio_reqwest_client;
 use serde_json::to_string_pretty;
@@ -61,6 +57,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             | Commands::Gc(_)
             | Commands::Capture { .. }
             | Commands::FinishRound { .. }
+            | Commands::Snapshot(_)
             | Commands::PublishStatus { .. }
             | Commands::PublishClose { .. }
             | Commands::List(_)
@@ -123,12 +120,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
             output,
         } => metrics::run(&directory, expected.as_deref(), &output)?,
 
-        Commands::Verify {
-            receipt,
-            from,
-            to,
-            probe_only,
-        } => verify(&receipt, &from, &to, probe_only).await?,
         Commands::Proxy(args) => server::run(args).await?,
         #[cfg(unix)]
         Commands::BuildDrain { build_session } => server::drain(&build_session).await?,
@@ -192,21 +183,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             )
             .await?;
         }
-        Commands::Publication {
-            operation,
-            input,
-            target,
-        } => {
-            let (repo, registry, credentials) = target.oci.authenticated(&target.auth).await?;
-            let oci = create_tokio_reqwest_client(
-                &registry,
-                &repo,
-                credentials,
-                false,
-                Default::default(),
-            )?;
-            publication::run(&oci, operation, &input, &target.output).await?;
-        }
+        Commands::Snapshot(operation) => snapshot::run(operation).await?,
         Commands::List(args) => {
             let (repo, registry) = args.oci.resolve()?;
 

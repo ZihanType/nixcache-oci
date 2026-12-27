@@ -11,16 +11,15 @@ pub mod metadata;
 pub mod nix;
 pub mod options;
 mod progress;
-pub mod publication;
 pub mod publish;
 mod receipt;
 pub mod report;
 pub mod retention;
 pub mod round;
 pub mod server;
-mod snapshot;
+pub mod snapshot;
 pub mod summary;
-pub mod verification;
+mod verification;
 
 pub use error::{
     BuilderError, CompressionError, NarInfoParseError, NixExecError, ProxyDaemonError, SigningError,

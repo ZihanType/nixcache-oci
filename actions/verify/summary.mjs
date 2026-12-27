@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync, statfsSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, statfsSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -63,11 +63,6 @@ export function render(s, totalMs) {
 
 function main(cmd, tmp) {
   const read = file => JSON.parse(readFileSync(join(tmp,file),'utf8'));
-  if (cmd === 'level') {
-    const plan = existsSync(join(tmp,'publication.json')) ? read('publication.json').plan : read('plan.json');
-    appendFileSync(process.env.GITHUB_OUTPUT,'level='+level(plan.verification)+'\n');
-    return;
-  }
   const stats = read('verification/stats.json');
   if (stats.level !== level(stats.reason)) throw Error('验收级别不一致');
   if (cmd === 'space') {
@@ -96,7 +91,7 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   catch {
     console.error(process.argv[2] === 'space' ?
       '::error::验收磁盘空间不足或空间检查失败，未降低验收级别。' :
-      '::error::无法确认验收级别或统计结果，请检查原发布记录和验收步骤。');
+      '::error::无法确认验收级别或统计结果，请检查原验收快照和验收步骤。');
     process.exitCode = 1;
   }
 }

@@ -1,7 +1,6 @@
 //! 由构建代理核实归属后才可签名和发布。单路径协议测试只连接回环夹具。
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-
 use std::{fs::OpenOptions, path::Path};
 
 use nixcache_core::{
@@ -10,14 +9,11 @@ use nixcache_core::{
     validate_store_path,
 };
 use nixcache_ghcr::{OciClient, OciError, ReqwestTransport};
+#[cfg(feature = "test-ghcr")]
+use nixcache_ghcr::{RegistryCredentials, create_tokio_reqwest_client};
 use serde::Serialize;
 use serde_json::to_writer;
 use thiserror::Error;
-
-#[cfg(feature = "test-ghcr")]
-use crate::{nix::NixCli, options::OciTargetArgs};
-#[cfg(feature = "test-ghcr")]
-use nixcache_ghcr::{RegistryCredentials, create_tokio_reqwest_client};
 
 use self::PublishError::{Archive, Configuration, Integrity, PrivatePackage};
 use crate::{
@@ -27,9 +23,11 @@ use crate::{
     metadata::{MetadataClient, MetadataError},
     nix::{ParallelExporter, exporter::transient, filter::NixPathInfoItem, official},
     options::SigningKeyArgs,
-    publication::archives::verify_uploaded,
     receipt::{content, trust, verify_private},
+    snapshot::archives::verify_uploaded,
 };
+#[cfg(feature = "test-ghcr")]
+use crate::{nix::NixCli, options::OciTargetArgs};
 
 #[derive(Debug, Error)]
 pub enum PublishError {

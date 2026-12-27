@@ -1,5 +1,5 @@
 name: 验收已发布的缓存
-description: 按发布记录中冻结的级别只读验收原始快照
+description: 按原构建轮次及其冻结级别只读验收
 inputs:
   artifact-key:
     description: 附件认证加密密钥
@@ -10,8 +10,11 @@ inputs:
   registry-kind:
     description: 已移除，请删除该参数
     default: __unset__
-  systems:
-    description: 逗号分隔的 Nix 平台
+  round:
+    description: 首次冻结的实际构建轮次
+    required: true
+  metadata-url:
+    description: 受信元数据服务
     required: true
   receipt-attempts:
     description: 原发布各参与平台的构建尝试编号，与发布时的 JSON 对象一致
@@ -37,36 +40,15 @@ runs:
       run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
     - shell: bash
       env:
-        SYSTEMS: ${{ inputs.systems }}
+        ROUND: ${{ inputs.round }}
+        NIXCACHE_RECEIPT_ATTEMPTS: ${{ inputs.receipt-attempts }}
+        NIXCACHE_METADATA_URL: ${{ inputs.metadata-url }}
         NIXCACHE_REPO: ${{ inputs.repo }}
         NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
         NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
         GH_TOKEN: ${{ inputs.github-token }}
-        NIXCACHE_EXPECT_SYSTEMS: ${{ inputs.systems }}
-        NIXCACHE_RECEIPT_ATTEMPTS: ${{ inputs.receipt-attempts }}
-        NIXCACHE_METADATA_CACHE_DIR: ${{ runner.temp }}/nixcache-metadata
-      run: |
-        set -euo pipefail
-        : "${NIXCACHE_PUBLIC_KEY:?}" "${SYSTEMS:?}"
-        umask 077
-        VERIFY_START=$(node -p 'Date.now()')
-        export VERIFY_START
-        attempt=$(bash "$GITHUB_ACTION_PATH/../receipt-attempt.sh")
-        gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "nixcache-publication-attempt-$attempt" --dir "$RUNNER_TEMP"
-        nixcache artifact open publication "$RUNNER_TEMP/publication.enc" "$RUNNER_TEMP/publication.json"
-        dir="$RUNNER_TEMP/verification"
-        bash "$GITHUB_ACTION_PATH/../private-run.sh" verify nixcache publication inspect \
-          --input "$RUNNER_TEMP/publication.json" --output "$dir"
-        env -u NIXCACHE_ARTIFACT_KEY -u GITHUB_TOKEN -u GH_TOKEN node "$GITHUB_ACTION_PATH/summary.mjs" space
-        NIXCACHE_BASELINE_TAG=$(cat "$dir/digest")
-        [[ "$NIXCACHE_BASELINE_TAG" =~ ^sha256:[a-f0-9]{64}$ ]]
-        export NIXCACHE_BASELINE_TAG
-        export NIXCACHE_EXPECT_SYSTEMS="$SYSTEMS"
-        export NIXCACHE_PROXY_UPSTREAM=https://cache.nixos.org
-        bash "$GITHUB_ACTION_PATH/../private-run.sh" verify bash "$GITHUB_ACTION_PATH/../proxy/session.sh" run \
-          bash "$GITHUB_ACTION_PATH/download.sh" "$dir"
-        node "$GITHUB_ACTION_PATH/summary.mjs" report
+      run: bash "$GITHUB_ACTION_PATH/download.sh"
     - name: 保存加密诊断
       if: failure()
       uses: actions/upload-artifact@v7

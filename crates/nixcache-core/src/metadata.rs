@@ -23,6 +23,16 @@ pub struct BuildIdentity {
     pub source_ref: Option<String>,
 }
 
+/// 身份是当前作业，round 是首次冻结时的实际构建尝试。重试只发送摘要和原续期时刻。
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotRequest {
+    pub identity: BuildIdentity,
+    pub round: u64,
+    pub digest: String,
+    pub renewed_at: i64,
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

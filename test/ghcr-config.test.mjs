@@ -13,7 +13,7 @@ function check(settings) {
 }
 
 test('在安装工具之前拒绝旧的注册表输入与环境变量', () => {
-  for (const action of ['init', 'capture', 'gc', 'finish', 'proxy', 'report', 'verify']) {
+  for (const action of ['init', 'capture', 'gc', 'finish', 'freeze', 'proxy', 'report', 'verify']) {
     const yaml = readFileSync(`actions/${action}/action.yml`, 'utf8');
     const first = yaml.split('  steps:\n')[1].split('\n    - ')[0];
     assert.match(first, /check-ghcr\.sh/, action);

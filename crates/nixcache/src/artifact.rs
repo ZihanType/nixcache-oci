@@ -69,9 +69,7 @@ pub enum Artifact {
 #[derive(Clone, Copy, Debug, ValueEnum, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Purpose {
     Receipt,
-    Plan,
-    PreparationFailure,
-    Publication,
+    Snapshot,
     Sample,
     Observation,
     Inputs,
@@ -208,6 +206,34 @@ pub(crate) fn open_receipt(path: &Path, system: &str, attempt: u64, input: &str)
         return Err("回执来源尝试、输入或平台不匹配".into());
     }
     Ok(String::from_utf8(body.to_vec())?)
+}
+
+// 独立验收不再有原构建的环境变量。输入和参与平台已经在加密正文中固定。
+fn snapshot_context() -> Result<Context> {
+    let mut context = Context::current(Purpose::Snapshot)?;
+    context.system = None;
+    context.input = None;
+    Ok(context)
+}
+
+pub(crate) fn seal_diagnostic(path: &Path, body: &[u8]) -> Result<()> {
+    write_new(
+        path,
+        &seal(&keys::ci()?, &Context::current(Purpose::Diagnostic)?, body)?,
+    )
+}
+
+pub(crate) fn seal_snapshot(path: &Path, body: &[u8]) -> Result<()> {
+    write_new(path, &seal(&keys::ci()?, &snapshot_context()?, body)?)
+}
+
+pub(crate) fn open_snapshot(path: &Path, round: u64) -> Result<Zeroizing<Vec<u8>>> {
+    let mut bytes = Zeroizing::new(fs::read(path)?);
+    let (context, body) = open_context(&keys::ci()?, &mut bytes)?;
+    if !snapshot_context()?.accepts(&context) || context.attempt != round {
+        return Err("快照附件来源不符".into());
+    }
+    Ok(Zeroizing::new(body.to_vec()))
 }
 
 pub(crate) struct ReportKey(Key);

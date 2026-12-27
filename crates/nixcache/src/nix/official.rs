@@ -6,10 +6,8 @@ use nixcache_core::{NarInfo, StoreHash, metadata::OfficialEvidence, signature::O
 use reqwest::{Client, StatusCode, redirect::Policy, retry};
 
 use super::filter::NixPathInfoItem;
-
 #[cfg(feature = "test-ghcr")]
 use crate::env::Env;
-
 use crate::receipt::{content, fingerprint, official_signature};
 
 // narinfo 是短文本，限制为 1 MiB，兼顾大型引用列表和异常响应的内存上限。
@@ -34,7 +32,7 @@ fn only_third_party(item: &NixPathInfoItem, own_key: Option<&str>) -> bool {
         })
 }
 
-async fn fetch(client: &Client, base: &str, hash: &StoreHash) -> Option<NarInfo> {
+pub(crate) async fn fetch(client: &Client, base: &str, hash: &StoreHash) -> Option<NarInfo> {
     let mut response = client
         .get(format!("{base}/{hash}.narinfo"))
         .send()
@@ -57,18 +55,22 @@ async fn fetch(client: &Client, base: &str, hash: &StoreHash) -> Option<NarInfo>
     NarInfo::parse(std::str::from_utf8(&body).ok()?).ok()
 }
 
+/// 官方来源固定。回环测试构建绝不访问生产缓存。
+pub(crate) fn origin() -> Option<String> {
+    #[cfg(feature = "test-ghcr")]
+    {
+        let port = Env::get("NIXCACHE_TEST_GHCR_PORT")?.parse::<u16>().ok()?;
+        Some(format!("http://127.0.0.1:{port}"))
+    }
+    #[cfg(not(feature = "test-ghcr"))]
+    {
+        Some("https://cache.nixos.org".into())
+    }
+}
+
 /// 只有第三方签名的路径才查询官方缓存。已验签的不同内容也要交给发布服务记录冲突。
 pub(crate) async fn evidence(item: &NixPathInfoItem, key: &str) -> Option<OfficialEvidence> {
-    #[cfg(feature = "test-ghcr")]
-    let base = {
-        let port = Env::get("NIXCACHE_TEST_GHCR_PORT")?.parse::<u16>().ok()?;
-        &format!("http://127.0.0.1:{port}")
-    };
-
-    #[cfg(not(feature = "test-ghcr"))]
-    let base = "https://cache.nixos.org";
-
-    query(item, key, base).await
+    query(item, key, &origin()?).await
 }
 
 async fn query(item: &NixPathInfoItem, key: &str, base: &str) -> Option<OfficialEvidence> {

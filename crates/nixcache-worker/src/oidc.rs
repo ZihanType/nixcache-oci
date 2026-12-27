@@ -142,6 +142,17 @@ pub(super) async fn authorize(
     identity: &BuildIdentity,
     purpose: &str,
 ) -> Result<(), Failure> {
+    authenticate(req, env, identity, purpose).await?;
+    bind_round(env, identity).await
+}
+
+/// 验收时只认证当前作业。不得为仅重试验收的尝试创建新的发布授权。
+pub(super) async fn authenticate(
+    req: &Request,
+    env: &Env,
+    identity: &BuildIdentity,
+    purpose: &str,
+) -> Result<(), Failure> {
     let claims = credentials(req).await?;
     let workflow = env.var("NIXCACHE_WORKFLOW_REF")?.to_string();
     let repo = env.var("NIXCACHE_REPO")?.to_string();
@@ -172,7 +183,7 @@ pub(super) async fn authorize(
     {
         return Err(Denied);
     }
-    bind_round(env, identity).await
+    Ok(())
 }
 
 /// 首次访问和并发重试都读取同一份登记结果。只有工作流、用途和缓存目标通过后方可调用。

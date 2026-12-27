@@ -2,6 +2,7 @@
 mod gc;
 mod oidc;
 mod publication;
+mod verification;
 
 use nixcache_core::{
     StoreHash,
@@ -141,9 +142,8 @@ async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
     // 身份仅含仓库名、轮次、分支与输入摘要。发布和回收为引用集合与受控归档批次留出 256 KiB。
     let route = req.path();
     let limit = match route.as_str() {
-        "/v1/index" | "/v1/changes" | "/v1/lookup" | "/v1/publish-status" | "/v1/publish-close" => {
-            4096
-        }
+        "/v1/freeze" | "/v1/verify" | "/v1/index" | "/v1/changes" | "/v1/lookup"
+        | "/v1/publish-status" | "/v1/publish-close" => 4096,
         "/v1/gc" | "/v1/publish" | "/v1/prepare" | "/v1/official" => 256 * 1024,
         "/v1/batch" => BATCH_LIMIT * 256 * 1024,
         // D1 绑定单个值最大 2 MiB。只传上轮复用路径的去重哈希，不传回执。
@@ -162,6 +162,9 @@ async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
     let bytes = req.bytes().await.map_err(|_| Denied)?;
     if Some(bytes.len()) != length {
         return Err(Denied);
+    }
+    if matches!(route.as_str(), "/v1/freeze" | "/v1/verify") {
+        return verification::handle(&req, &env, &bytes, route == "/v1/freeze").await;
     }
     if route == "/v1/batch" {
         let body: PublicationBatch = from_slice(&bytes).map_err(|_| Denied)?;

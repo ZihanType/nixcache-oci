@@ -1,18 +1,27 @@
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, slice};
 
-use reqwest::Url;
-use serde_json::from_slice;
-use tokio::{fs, process::Command};
+use nixcache_core::signature::OFFICIAL_KEY;
+use tempfile::tempdir;
+use tokio::process::Command;
 
 use crate::{
     BuilderError, NixExecError,
-    env::Env,
     nix::driver::parse_path_info_items_typed,
-    receipt::{Submission, content, trust},
+    receipt::{Submission, content},
     retention::invalid,
 };
 
 async fn run(cmd: &mut Command) -> Result<String, BuilderError> {
+    for key in [
+        "NIXCACHE_ARTIFACT_KEY",
+        "NIXCACHE_SIGNING_KEY_FILE",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+    ] {
+        cmd.env_remove(key);
+    }
     let out = cmd.output().await?;
     if !out.status.success() {
         return Err(NixExecError::ExitFailure {
@@ -25,45 +34,32 @@ async fn run(cmd: &mut Command) -> Result<String, BuilderError> {
     Ok(String::from_utf8_lossy(&out.stdout).into())
 }
 
-pub async fn verify(
-    file: &Path,
+pub(crate) async fn verify(
+    submission: &Submission,
     from: &str,
-    to: &str,
+    key: &str,
     probe_only: bool,
 ) -> Result<(), BuilderError> {
-    let source = Url::parse(from).map_err(|_| invalid("invalid local proxy"))?;
-    if source.scheme() != "http"
-        || source.host_str() != Some("127.0.0.1")
-        || !to.starts_with("file:///")
-    {
-        return Err(invalid(
-            "verification requires a loopback proxy and a fresh file store",
-        ));
-    }
-    let dest = Path::new(
-        to.trim_start_matches("file://")
-            .split('?')
-            .next()
-            .unwrap_or(""),
-    );
-    if dest.exists() && fs::read_dir(dest).await?.next_entry().await?.is_some() {
-        return Err(invalid("destination is not empty"));
-    }
-    let submission: Submission = from_slice(&fs::read(file).await?)?;
-    let key = trust(Env::get("NIXCACHE_SIGNING_KEY_FILE").as_deref()).await?;
-    submission.validate(&key)?;
-    let capture = submission.capture;
-    if !probe_only && capture.runtime.is_empty() {
-        return Err(invalid("no runtime closure in receipt"));
-    }
-    let roots = if probe_only {
-        vec![capture.probe.ok_or_else(|| invalid("missing probe"))?]
+    let capture = &submission.capture;
+    let (roots, paths) = if probe_only {
+        let probe = capture
+            .probe
+            .as_ref()
+            .ok_or_else(|| invalid("缺少独立探针"))?;
+        (slice::from_ref(probe), slice::from_ref(probe))
     } else {
-        capture.roots
+        (capture.roots.as_slice(), capture.runtime.as_slice())
     };
     if roots.is_empty() {
-        return Err(invalid("missing runtime roots"));
+        return Err(invalid("没有可验收的根产物"));
     }
+    // 每个平台的探针和运行时闭包各用独立的空文件缓存，不受本机 Store 和其他平台影响。
+    let dest = tempdir()?;
+    let to = &format!(
+        "file://{}?compression=zstd&compression-level=1",
+        dest.path().display()
+    );
+    let key = format!("{key} {OFFICIAL_KEY}");
     let mut copy = Command::new("nix");
     copy.args([
         "copy",
@@ -72,6 +68,9 @@ pub async fn verify(
         "--to",
         to,
         "--option",
+        "connect-timeout",
+        "120",
+        "--option",
         "narinfo-cache-negative-ttl",
         "0",
     ]);
@@ -79,14 +78,13 @@ pub async fn verify(
     verify.args(["store", "verify", "--store", to, "--recursive"]);
     copy.args(["--extra-trusted-public-keys", &key]);
     verify.args(["--sigs-needed", "1", "--extra-trusted-public-keys", &key]);
-    run(copy.args(&roots)).await?;
-    run(verify.args(&roots)).await?;
+    run(copy.args(roots)).await?;
+    run(verify.args(roots)).await?;
     let json = run(Command::new("nix")
         .args(["path-info", "--store", to, "--recursive", "--json"])
-        .args(&roots))
+        .args(roots))
     .await?;
     let actual = parse_path_info_items_typed(&json)?;
-    let paths = if probe_only { roots } else { capture.runtime };
     let expected = capture
         .paths
         .iter()
@@ -99,7 +97,7 @@ pub async fn verify(
     if found.len() != paths.len() {
         return Err(invalid("closure size mismatch"));
     }
-    for name in &paths {
+    for name in paths {
         let (Some(a), Some(b)) = (expected.get(name), found.get(name)) else {
             return Err(invalid("missing path"));
         };
@@ -107,10 +105,5 @@ pub async fn verify(
             return Err(invalid("downloaded NAR hash, size or references differ"));
         }
     }
-    println!(
-        "{} 已验证 {} 个路径",
-        submission.receipt.system,
-        paths.len()
-    );
     Ok(())
 }

@@ -15,7 +15,7 @@ use nixcache_core::{
         BatchItem, BuildIdentity, ChangesPage, ChangesRequest, ConflictDiagnostic, IndexPage,
         IndexRequest, LookupRequest, MaintenanceIdentity, OfficialEvidence, OfficialRequest,
         PrepareRequest, ProductionIndex, PublicationState, PublishRequest, Published, Reader,
-        RenewRequest,
+        RenewRequest, SnapshotRequest,
     },
 };
 use nixcache_ghcr::canonical_repository;
@@ -178,6 +178,13 @@ impl MaintenanceClient {
 impl MetadataClient {
     pub fn from_actions(input_id_file: &Path) -> Result<Self, MetadataError> {
         let input = fs::read(input_id_file).map_err(|_| Configuration)?;
+        Self::from_input(&input, Env::get("NIXCACHE_SOURCE_REF"))
+    }
+
+    pub(crate) fn from_input(
+        input: &[u8],
+        source_ref: Option<String>,
+    ) -> Result<Self, MetadataError> {
         let service = endpoint("NIXCACHE_METADATA_URL")?;
         if input.is_empty() || service.path() != "/" || service.query().is_some() {
             return Err(Configuration);
@@ -192,8 +199,8 @@ impl MetadataClient {
                     .map_err(|_| Configuration)?,
                 run_id: setting("GITHUB_RUN_ID")?,
                 run_attempt: setting("GITHUB_RUN_ATTEMPT")?,
-                input_hash: BuildIdentity::input_hash(&input),
-                source_ref: Env::get("NIXCACHE_SOURCE_REF"),
+                input_hash: BuildIdentity::input_hash(input),
+                source_ref,
             },
         })
     }
@@ -307,6 +314,29 @@ impl MetadataClient {
             },
         )
         .await
+    }
+
+    pub(crate) async fn snapshot(
+        &self,
+        round: u64,
+        renewed_at: i64,
+        digest: String,
+        freeze: bool,
+    ) -> Result<i64, MetadataError> {
+        let request = SnapshotRequest {
+            identity: self.identity.clone(),
+            round,
+            renewed_at,
+            digest,
+        };
+        if freeze {
+            match self.call("/v1/freeze", "freeze", &request).await {
+                // 冻结响应丢失时只按相同摘要查证，不能重新选级别或重置窗口。
+                Err(Unavailable) => (),
+                result => return result,
+            }
+        }
+        self.call("/v1/verify", "verify", &request).await
     }
 
     pub async fn conflicts(&self) -> Result<Vec<ConflictDiagnostic>, MetadataError> {

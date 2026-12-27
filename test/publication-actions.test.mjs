@@ -128,3 +128,42 @@ test('成功退出但没有明确的空捕获标识时，不能把丢失回执�
   const result=spawnSync('bash',[join(dir,'capture.sh')],{env,encoding:'utf8'});
   assert.notEqual(result.status,0,result.stderr);
 });
+test('部分回执的首次冻结只交付密文，重跑按真实构建轮次取件并恢复级别', t => {
+  const {dir,read,put,env} = runner(t,'freeze');
+  Object.assign(env, {ROUND:'2', RETRY:'false', REASON:'daily', SYSTEMS:'x86_64-linux,aarch64-darwin'});
+  put('round.json','private-input');
+  put('nixcache',`#!/usr/bin/env bash
+set -eu
+case "$1 $2" in
+  "snapshot freeze")
+    [[ "$GITHUB_RUN_ATTEMPT" == 2 && "$*" == *"--reason daily"* ]]
+    test -s round.json
+    echo ciphertext > snapshot.enc;;
+  "snapshot restore")
+    [[ "$*" == *"--round 2"* && "$(cat snapshot.enc)" == ciphertext ]]
+    echo '{"level":"full","attempts":{"x86_64-linux":1},"round":2,"failed":true,"complete":false,"frozenAt":1796054400}';;
+  *) exit 2;;
+esac
+`);
+  put('gh',`#!/usr/bin/env bash
+set -eu
+[[ "$*" == *"--name nixcache-snapshot-attempt-2"* && "$GITHUB_RUN_ATTEMPT" == 3 ]]
+echo ciphertext > snapshot.enc
+`);
+  const run = () => spawnSync('bash',['actions/freeze/freeze.sh'],{env,encoding:'utf8'});
+  const first = run();
+  assert.equal(first.status,0,first.stderr);
+  const expected = read('output');
+  for (const line of ['level=full','systems=x86_64-linux','round=2','attempts={"x86_64-linux":1}',
+    'failed=true','complete=false','frozen-at=1796054400']) assert.ok(expected.split('\n').includes(line),expected);
+  assert.doesNotMatch(expected+first.stdout+first.stderr,/private-input|ciphertext/);
+  rmSync(join(dir,'round.json'));
+  rmSync(join(dir,'snapshot.enc'));
+  put('output','');
+  Object.assign(env,{RETRY:'true',REASON:'',GITHUB_RUN_ATTEMPT:'3'});
+  assert.equal(run().status,0);
+  assert.equal(read('output'),expected);
+  const action = readFileSync('actions/freeze/action.yml','utf8');
+  assert.match(action,/if: .*inputs\.retry != 'true'[\s\S]+upload-artifact@[\s\S]+path: .*snapshot\.enc\n +retention-days: 2/);
+  assert.doesNotMatch(action,/overwrite:|round\.json/);
+});

@@ -1,6 +1,8 @@
 """用已认证的真实回执验证失败补漏、整轮续期和跨尝试选择。"""
 import base64
+import hashlib
 import json
+import lzma
 import os
 from pathlib import Path
 import subprocess
@@ -11,7 +13,38 @@ from urllib.request import urlopen
 from streaming import proxy
 
 
-def check_finish(binary, env, check, packages, writes):
+def official_fixture(nix, packages, env, root):
+    # 固定的官方签名来自此路径的 path-info。正文只有两个空目录，跨平台离线复现。
+    path = "/nix/store/5sc7wjjhx2y9gmmcagai9nkvardf0gg6-libSystem-B"
+    signature = ("cache.nixos.org-1:fFGfj6eZeickwU5RdMOxeb3hdsb3LDmnVMIovajb5jsJZwZmoDX+8mOE4yLOa83X"
+                 "swxjFtIMoExI7xOo5NAVAg==")
+    source = root / "libSystem-B"
+    for name in ("lib", "include"):
+        (source / name).mkdir(parents=True)
+    body = subprocess.check_output(["nix-store", "--dump", source], env=env)
+    size = len(body)
+    assert size == 432
+    packed = lzma.compress(body)
+    file_hash = "sha256:" + hashlib.sha256(packed).hexdigest()
+    raw_hash = nix("hash", "convert", "--to", "nix32", "sha256-ReMsYzigTkqkmwASOY/BUutxCKUHdjL5xe2LJqNJvOw=").strip()
+    archive = "/nar/" + raw_hash + ".nar.xz"
+    info_path = "/" + Path(path).name[:32] + ".narinfo"
+    packages.official[info_path] = (
+        f"StorePath: {path}\nURL: {archive[1:]}\nCompression: xz\n"
+        f"FileHash: {file_hash}\nFileSize: {len(packed)}\nNarHash: sha256:{raw_hash}\n"
+        f"NarSize: {size}\nReferences: \nSig: {signature}\n"
+    ).encode()
+    packages.official[archive] = packed
+    local = root / "signed-cache"
+    (local / "nar").mkdir(parents=True)
+    (local / "nix-cache-info").write_text("StoreDir: /nix/store\n")
+    (local / info_path[1:]).write_bytes(packages.official[info_path])
+    (local / archive[1:]).write_bytes(packed)
+    nix("copy", "--offline", "--from", local.as_uri(), path)
+    return path, archive, info_path
+
+
+def check_finish(binary, env, check, packages, writes, downloads, blobs):
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
         identity = root / "input-id"
@@ -63,8 +96,8 @@ def check_finish(binary, env, check, packages, writes):
                 return None
             return json.loads(receipt.read_text())
 
-        def advance(attempt):
-            with urlopen(f"{env['TEST_ROUNDS']}/{attempt}", timeout=5) as response:
+        def advance(attempt, now=""):
+            with urlopen(f"{env['TEST_ROUNDS']}/{attempt}/{now}", timeout=5) as response:
                 assert response.status == 200
             env["GITHUB_RUN_ATTEMPT"] = str(attempt)
 
@@ -95,6 +128,51 @@ def check_finish(binary, env, check, packages, writes):
         result = finish("one", {system: 1})
         assert result["renewed_at"] > previous and result["attempts"] == {system: 1}
         assert json.loads(result["receipts"][system]) == data
+
+        def freeze(name, reason, systems, ok=True):
+            encrypted = root / f"{name}-{reason}.enc"
+            check("snapshot", "freeze", "--input", root / name, "--output", encrypted,
+                  "--reason", reason, "--systems", systems, success=ok)
+            if ok:
+                assert all(secret not in encrypted.read_bytes() for secret in [b"/nix/store/", b"private-input"])
+            return encrypted
+
+        def restore(encrypted, attempt, ok=True):
+            output = check("snapshot", "restore", "--input", encrypted, "--round", str(attempt),
+                           success=ok, stdout=ok)
+            if ok:
+                return json.loads(output)
+            assert "重新构建" in output
+
+        light = freeze("one", "regular", system)
+        first = restore(light, 1)
+        assert first["level"] == "light" and first["complete"] and first["attempts"] == {system: 1}
+        assert result["renewed_at"] <= first["frozenAt"] <= time.time()
+        freeze("one", "manual", system, False)
+        assert restore(light, 1) == first
+
+        def verify(encrypted, attempt, ok=True):
+            writes.clear()
+            downloads.clear()
+            diagnostics = root / "verify-diagnostic.enc"
+            output = check("snapshot", "verify", "--input", encrypted, "--round", str(attempt),
+                           "--diagnostics", diagnostics, success=ok, stdout=ok)
+            if ok:
+                assert not diagnostics.exists()
+            else:
+                assert diagnostics.read_bytes().startswith(b"nixcache-artifact-v1")
+                assert b"/nix/store/" not in diagnostics.read_bytes()
+                diagnostics.unlink()
+            assert not writes
+            if ok:
+                return json.loads(output)
+            assert "重新构建" in output
+
+        stats = verify(light, 1)
+        assert stats["privateCount"] == 4 and stats["archives"] == 4 and stats["probeMs"] > 0
+        assert stats["runtimeMs"] == 0 and stats["streamBytes"] > 0
+        assert set(downloads) == {p["entry"]["nar_digest"] for p in data["capture"]["private"].values()}
+        assert len(downloads) == 4
         assert not writes
         check("publish", "--path", data["capture"]["roots"][0], "--signing-key-file", secret, success=False)
         advance(2)
@@ -116,6 +194,15 @@ def check_finish(binary, env, check, packages, writes):
         carried = finish("two", {original: 1, system: 2, missing: 2}, False)
         assert carried["failed"] and carried["attempts"] == {original: 1, system: 2}
         assert carried["attempt"] == 2
+        full = freeze("two", "daily", f"{original},{system},{missing}")
+        selection = restore(full, 2)
+        assert selection["level"] == "full" and selection["failed"] and not selection["complete"]
+        assert selection["attempts"] == {original: 1, system: 2}
+        verify(full, 1, False)
+        stats = verify(full, 2)
+        assert stats["runtimeMs"] > 0 and stats["probeMs"] > 0 and stats["streamBytes"] == 0
+        assert stats["archives"] == stats["privateCount"] == 5
+        assert len(set(downloads)) == len(downloads) == 5, len(downloads)
         while time.time() < carried["renewed_at"] + 1:
             time.sleep(0.05)
         assert carried["renewed_at"] == finish("repeat", {original: 1, system: 2, missing: 2}, False)["renewed_at"]
@@ -152,3 +239,119 @@ def check_finish(binary, env, check, packages, writes):
             dependencies = capture("dependencies")
         assert dependencies["capture"]["roots"] == dependencies["capture"]["runtime"] == []
         assert len(dependencies["capture"]["paths"]) == 3 and dependencies["capture"]["partial"]
+        encrypted.unlink()
+        check("artifact", "seal", "receipt", receipt, encrypted)
+        receipt.unlink()
+        finish("only", {system: 7})
+        only = freeze("only", "manual", system)
+        stats = verify(only, 7)
+        assert stats["dependencyOnly"] == [system] and not stats["complete"]
+        assert stats["runtimeMs"] == 0 and stats["archives"] == len(downloads) == 1
+        assert stats["privateCount"] == 3
+        dependency = next(p["entry"]["nar_digest"] for p in dependencies["capture"]["private"].values()
+                          if p["entry"]["name"] != "nixcache-probe")
+        body = blobs.pop(dependency)
+        verify(only, 7, False)
+        assert not downloads
+        blobs[dependency] = body
+
+        # 两条在乙运行时复用的路径，与甲本轮上传的纯构建输入共享同一归档。
+        # 另一份纯构建输入需 HEAD，但两个级别都无需 GET。
+        advance(8)
+        peer = data2["system"]
+        for name in ("peer-a", "peer-b"):
+            path = nix("eval", "--raw", "--impure", "--expr", f'builtins.toFile "{name}" "{root.name}-shared"')
+            check("publish", "--path", path, "--signing-key-file", secret)
+        roles = {}
+        for current, role in [(original, "build"), (peer, "runtime")]:
+            system = env["NIXCACHE_SYSTEM"] = current
+            inputs = ('build = builtins.toFile "build-alias" "@nonce@-shared";'
+                      'pure = builtins.toFile "pure" "@nonce@-pure";' if role == "build" else
+                      'a = builtins.toFile "peer-a" "@nonce@-shared";'
+                      'b = builtins.toFile "peer-b" "@nonce@-shared";')
+            builder = 'echo @nonce@ > $out' if role == "build" else 'echo $a $b > $out'
+            sample = '''builtins.derivation {
+              name = "sample-@role@";
+              system = "@system@";
+              builder = "/bin/sh";
+              args = [ "-c" "@builder@" ];
+              @inputs@
+            }'''.replace("@inputs@", inputs).replace("@builder@", builder).replace(
+                "@role@", role).replace("@nonce@", root.name).replace("@system@", original)
+            plan = json.loads(nix("build", "--dry-run", "--offline", "--json", "--no-link", "--expr", sample))
+            with registered(role):
+                report.write_text(nix("build", "--json", "--offline", "--no-link", "--expr", sample))
+                roles[role] = capture(role)
+            target = root / f"receipt-{system}.enc"
+            target.unlink()
+            check("artifact", "seal", "receipt", receipt, target)
+            receipt.unlink()
+        store = {p["entry"]["name"]: (p["entry"]["nar_digest"], platform["outcomes"][h]["kind"])
+                 for platform in roles.values() for h, p in platform["capture"]["private"].items()}
+        shared, kind = store["build-alias"]
+        assert kind == "uploaded" and store["peer-a"] == store["peer-b"] == (shared, "reused")
+        forged = finish("paired", {original: 8, peer: 8})
+        # 同一归档对应的路径签名不能互换。先尝试伪造，避免被已冻结的摘要提前拒绝。
+        changed = json.loads(forged["receipts"][peer])
+        info = {p["entry"]["name"]: p["entry"]["narinfo_meta"]
+                for p in changed["capture"]["private"].values()}
+        info["peer-a"]["signatures"] = info["peer-b"]["signatures"]
+        forged["receipts"][peer] = json.dumps(changed)
+        (root / "wrong-signature").write_text(json.dumps(forged))
+        freeze("wrong-signature", "regular", f"{original},{peer}", False)
+        paired = freeze("paired", "regular", f"{original},{peer}")
+        stats = verify(paired, 8)
+        assert stats["complete"] and stats["privateCount"] == 6 and stats["archives"] == 5, stats
+        assert downloads.count(shared) == 1 and len(downloads) == 5 and store["pure"][0] not in downloads
+        original_body = blobs[shared]
+        blobs[shared] = original_body[:-1] + bytes([original_body[-1] ^ 1])
+        verify(paired, 8, False)
+        blobs[shared] = original_body
+        # 完整验收只访问冻结时的官方归档，不重查当前元数据。
+        advance(9)
+        system = env["NIXCACHE_SYSTEM"] = original
+        official, archive, info_path = official_fixture(nix, packages, env, root)
+        sample = '''builtins.derivation {
+          name = "needs-official";
+          system = "@system@";
+          builder = "/bin/sh";
+          args = [ "-c" "echo $file @nonce@ > $out" ];
+          file = builtins.storePath "@file@";
+        }'''.replace("@system@", original).replace("@nonce@", root.name).replace("@file@", official)
+        plan = json.loads(nix("build", "--dry-run", "--offline", "--json", "--impure", "--no-link", "--expr", sample))
+        with registered("official"):
+            report.write_text(nix("build", "--json", "--offline", "--impure", "--no-link", "--expr", sample))
+            external = capture("official")
+        assert external["outcomes"][Path(official).name[:32]]["kind"] == "official"
+        encrypted.unlink()
+        check("artifact", "seal", "receipt", receipt, encrypted)
+        receipt.unlink()
+        finish("external", {original: 9})
+        snapshot = freeze("external", "manual", original)
+        del packages.official[info_path]
+        stats = verify(snapshot, 9)
+        assert stats["privateCount"] == 2 and stats["archives"] == 3
+        del packages.official[archive]
+        verify(snapshot, 9, False)
+        # 新轮次已实际发布多个新目标。只重试验收时，移除原输入和所有回执附件。
+        identity.unlink()
+        encrypted.unlink()
+        second.unlink()
+        del env["NIXCACHE_INPUT_ID"], env["NIXCACHE_INPUT_ID_FILE"]
+        advance(10)
+        assert restore(light, 1) == first
+        stats = verify(light, 1)
+        assert stats["frozenAt"] == first["frozenAt"] and stats["level"] == "light"
+        assert set(downloads) == {p["entry"]["nar_digest"] for p in data["capture"]["private"].values()}
+        assert restore(full, 2) == selection
+        restore(full, 1, False)
+        restore(root / "lost.enc", 2, False)
+        broken = root / "broken.enc"
+        raw = full.read_bytes()
+        broken.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+        restore(broken, 2, False)
+        # Worker 测试入口和签发服务使用同一模拟时钟。边界值满 24 小时必须拒绝。
+        advance(10, first["frozenAt"] + 86399)
+        assert restore(light, 1) == first
+        advance(10, first["frozenAt"] + 86400)
+        restore(light, 1, False)

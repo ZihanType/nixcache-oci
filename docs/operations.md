@@ -6,7 +6,7 @@
 
 - `--repo owner/repo` 或 `NIXCACHE_REPO` 接受 GitHub 仓库名。工具统一追加 `/nix-cache`，例如 `owner/nix-cache` 对应 `ghcr.io/owner/nix-cache/nix-cache`。三段式路径会报错。
 - GitHub 令牌可通过 `GITHUB_TOKEN`、`GH_TOKEN` 或已登录的 `gh` 提供。用户名可通过 `REGISTRY_USERNAME` 指定。读取私有包需要读取权限，上传需要写入权限，删除还需要允许管理包的凭据。
-- 捕获时提供 `--signing-key-file` 或 `NIXCACHE_SIGNING_KEY_FILE`。将可信 Nix 公钥独立存放在 `NIXCACHE_PUBLIC_KEY` 中，发布和验收均使用这份配置。读取端也需要配置可信公钥。不要从待验收回执中取出公钥并直接信任。
+- 启动构建代理时传入 `actions/proxy` 的 `signing-key`，原生代理使用 `NIXCACHE_SIGNING_KEY_FILE`。将可信 Nix 公钥独立存放在 `NIXCACHE_PUBLIC_KEY` 中，发布和验收均使用这份配置。读取端也需要配置可信公钥。不要从待验收回执中取出公钥并直接信任。
 - 初始化、捕获、发布和回收始终核实私有性，省略 `NIXCACHE_REQUIRE_PRIVATE` 或设为 `false` 也不能绕过写入保护。
 
 ## 初始化缓存包
@@ -41,20 +41,11 @@ steps:
 
 ## 捕获构建结果
 
-[快速开始](../README.md#从一次构建开始)提供单次构建示例。每次捕获只接受一种输入。
+在受信 CI 中[登记目标并启动本轮代理](#登记-ci-构建通知)。构建返回后、停止代理前，将 `nix build --keep-going --json` 输出文件交给 `actions/capture` 的 `build-json` 输入，另传 `system`、`input-id-file` 和 `artifact-key`。失败且输出为空时，调用方可按已登记目标把 `{"failedBuild":["/nix/store/…-target.drv"]}` 写入文件。工具按原目标查找已实现的输出及构建依赖，不扫描全局 Store。成功根产物仍须验收运行时闭包。
 
-| CLI | Action 输入 | 捕获范围 |
-| --- | --- | --- |
-| `--build-json build.json` | `build-json` | 默认 `runtime-closure`，去重所有返回的输出并纳入运行时闭包 |
-| 增加 `--capture-mode build-closure` | `capture-mode: build-closure` | 额外纳入已实现的构建依赖，要求每条结果都有可用的 `drvPath` |
-| 增加 `--capture-mode roots-only` | `capture-mode: roots-only` | 只捕获根，不适用于完整闭包验收 |
-| 重复传 `--path /nix/store/...` | `paths` 每行一个路径 | 仅支持运行时闭包 |
+原生入口为 `nixcache capture --build-session "$NIXCACHE_BUILD_SESSION" --build-json build.json --output-receipt receipt.json`。代理排空通知并补齐遗漏，独立生成验收探针。不要提前清理派生或已实现的输出。每轮用新文件保存回执，仅可上传认证加密后的附件。
 
-如果 `nix build --keep-going --json` 失败，标准输出可能为空。调用方可以从同一份构建输入取得本轮所有目标的 `drvPath`，把 `{"failedBuild":["/nix/store/…-target.drv"]}` 写入 `build-json` 文件，提供独立探针并选择 `build-closure`。工具只查询这些目标已实现的输出和构建依赖。成功目标仍有运行时闭包，其他产物按构建依赖验收。
-
-`actions/capture` 的 `result` 输出为 `complete`、`partial` 或 `empty`。前两种都必须成功保存完整回执。图中没有已实现输出时返回 `empty`，不上传源码、探针或回执。直接运行 CLI 遇到空捕获会报错。上传错误或校验失败时必须保留失败结论，禁止当作空捕获。
-
-构建由调用方控制。工具不扫描输出链接或构建前后的 store 差集，也不额外实现未返回的输出。需要构建依赖时，避免在捕获前清理 derivation 和已实现的工具。每轮使用独立的 `--output-receipt` 文件，默认写入 `receipt.json`。
+`actions/capture` 的 `result` 输出为 `complete`、`partial` 或 `empty`。前两者必须成功保存完整回执。图中没有已实现输出时返回 `empty`。上传或校验失败时保留失败结论。
 
 ## 官方缓存查询
 
@@ -75,17 +66,16 @@ steps:
 
 其他机器运行 `nixcache artifact import-key /path/to/private/artifact-key.age`，输入密码后即可用 `nixcache artifact decrypt receipt.enc --output receipt.json`。无本地凭据库时，解密命令追加 `--backup /path/to/private/artifact-key.age`，每次交互输入密码。Linux 使用 `secret-tool` 连接凭据库。
 
-在捕获、发布、验证、GC 和存储盘点 Action 传入 `artifact-key: ${{ secrets.NIXCACHE_ARTIFACT_KEY }}`。每个平台只传一份加密回执，保留一天。加密发布计划和发布记录保留两天。GC 明细和失败诊断加密保留七天。上传汇总、加密存储盘点和加密观测记录保留 30 天。传递构建输入时用 `nixcache artifact seal inputs` 与 `nixcache artifact open inputs`，用本地文件传入输入标识，避免在任务输出中暴露内容。附件用途、仓库、运行、尝试和可用的平台、输入与目标必须匹配。计量日志只包含上传计数和字节。
+对涉及私有材料的 Action 传入 `artifact-key: ${{ secrets.NIXCACHE_ARTIFACT_KEY }}`。加密输入和平台回执保留一天，加密验收快照保留两天，GC 明细和失败诊断加密保留七天，上传汇总、加密存储盘点和加密观测记录保留 30 天。用 `nixcache artifact seal inputs` 与 `nixcache artifact open inputs` 传递构建输入，标识仅保存在 Runner 本地文件中。
 
 ## 发布与验收
 
-1. 为初始化、构建、发布、GC 和一致性盘点配置同一个互斥组。主流程需要 `packages: write`，跨任务读取回执需要 `actions: read`。
-2. 每个平台通过 `actions/proxy` 的 `operation: start` 启动本地代理，启动会刷新生产索引并与捕获共用本机的不可变元数据缓存。一次 `nix build --json` 可以接收多个配置。相同依赖在 Runner 的 Nix store 内复用，代理仅读取已发布的条目。在 `if: always()` 步骤中用 `operation: stop` 清理代理。
-3. 每个平台调用 `actions/capture`，传入 `system`、`build-json`、`signing-key`、`public-key`、`input-id-file` 和 `probe`。输入标识应覆盖源码和锁文件，探针使用本轮独立上传的小型无引用路径。回执保留一天。
-4. 在单独发布任务内调用 `actions/promote`，提供 `public-key`、与任务显示名一致的 `publish-job`、逗号分隔的参与平台 `systems` 和各平台生成回执时的尝试编号 `receipt-attempts`，例如 `{"x86_64-linux":2,"aarch64-darwin":1}`。Action 从本轮 `nixcache-inputs` 下载 `input.enc` 并校验平台回执，保存加密计划后提交生产清单。提交成功后保存独立发布记录。
-5. 在只读任务安装 Nix 和匹配版本的工具，给 `actions/verify` 传入相同的 `systems`、`receipt-attempts`、`repo`、`public-key` 和 `artifact-key`。只需 `packages: read` 与 `actions: read`。按原始快照核对私有路径、签名及归档大小，每个平台的独立探针都从空文件缓存验收。仅允许索引中缺失且有可信官方签名的路径从官方缓存下载。
+1. 各平台[登记目标](#登记-ci-构建通知)后启用构建期间发布。构建返回后[捕获结果](#捕获构建结果)，再在 `if: always()` 步骤里用 `actions/proxy` 的 `operation: stop` 清理代理。
+2. 在单独任务中调用 `actions/finish`，传入实际执行过构建的最新尝试编号 `round`、全部预期平台 `systems` 和回执来源 `receipt-attempts`，例如 `{"x86_64-linux":2,"aarch64-darwin":1}`。失败且缺回执的平台也计入构建轮次。
+3. 将 `round`、`systems`、收尾输出 `retry` 和首次选定的 `reason` 传给 `actions/freeze`。首次冻结读取本机 `round.json`。重试直接恢复同一运行中 `nixcache-snapshot-attempt-<实际轮次>` 的密文。
+4. 在独立任务安装 Nix 和匹配版本的工具，将冻结步骤的 `round`、`attempts` 分别传给 `actions/verify` 的 `round` 和 `receipt-attempts`。收尾、冻结和验收都需要 `metadata-url`、`repo`、`public-key`、`artifact-key` 和 `packages: read`、`actions: read`、`id-token: write` 权限，无需 Nix 签名私钥。
 
-重跑构建产生新回执时，按最新构建尝试编号保存一组新的发布凭据。沿用同一输入中未重跑平台的有效回执。只重试发布或验收时传递原编号。仅有构建依赖的平台也要校验独立探针，摘要会明确说明缺少系统根产物。
+已有产物在后续上传或验收失败后仍然可读。缺回执的平台不参加验收，其他完整回执照常冻结。部分验收通过时整轮仍失败，不抵扣首次或每日全平台完整验收。仅有构建依赖的平台单独恢复探针，报告无根产物。
 
 读取 GHCR 元数据或用 HEAD 核对归档大小时，连接中断、超时和 HTTP 502、503、504、522、524 会按 250 毫秒和 500 毫秒的间隔最多重试两次。重试只针对失败的读取。权限、归档缺失和大小冲突仍按原规则处理。使用独立请求预算的盘点不会叠加重试。
 
@@ -107,7 +97,7 @@ Action 通过 `NIXCACHE_BUILD_SESSION` 给出私有会话目录。读取其中 `
 
 ### 选择验收级别
 
-调用方在发布前通过 `actions/promote` 的 `verification-reason` 传入判定原因。直接准备计划时使用 `NIXCACHE_VERIFICATION`。计划与发布记录一同保存该判定，Action 的 `verification` 输出为 `light` 或 `full`。默认完整验收，新包首次发布强制完整验收。
+首次冻结时由工作流选择下表中的 `reason`，默认策略由调用方决定。只读重试沿用原级别，不重新查询历史。
 
 | 原因 | 验收 |
 | --- | --- |
@@ -115,36 +105,25 @@ Action 通过 `NIXCACHE_BUILD_SESSION` 给出私有会话目录。读取其中 `
 | `manual` 手动要求、`bootstrap` 新包、`rollout` 切换未完成 | 完整 |
 | `daily` 当日首次、`catchup` 补验、`history` 历史不可用 | 完整 |
 
-轻量验收合并所有参与发布的回执，只对任一平台标为上传且属于任一平台运行时闭包的归档按原快照去重、流式下载并校验。完整验收从空文件缓存恢复所有运行时闭包，核对内容、引用和签名。两级均不会批量下载纯构建依赖。仅在完整验收预计空间不足时清理一次性 GitHub 托管 Linux Runner 的预装工具。摘要展示级别、原因、分阶段耗时、归档数及下载量。详见 [ADR-0023](adr/0023-tier-cache-verification.md)。
+两级验收均逐路径核对签名、来源与保留依据，并检查私有归档存在性和大小。每个平台的独立探针都从空文件缓存恢复。轻量验收按归档摘要求交集，只下载任一参与平台本轮上传且进入任一参与平台运行时闭包的归档。完整验收还从空缓存恢复每个平台所有成功根产物的运行时闭包，核对内容、引用和签名。仅冻结时已确认官方签名的外部路径可使用原官方归档。两级均不批量下载纯构建依赖。
 
-### 发布或验收中断
+### 冻结和重试
 
-在 Actions 重跑失败任务即可。对同一组回执，发布 Action 按以下顺序恢复。
-
-1. 已有发布记录时直接沿用。验收始终按原清单摘要进行，生产快照提交后的 24 小时窗口不因重试延长。
-2. 只有加密计划时，只读核对原清单和 GHCR 创建时间。能确认原提交已生效时补齐记录。
-3. 两者都没有时，检查这组回执对应的每次发布尝试。作业被跳过或未分配 Runner 时无需凭据。已执行且失败的尝试必须各自具有匹配的加密未提交凭据，才会重新校验输入、回执和归档，准备新计划。原回执仅保留一天。
-
-准备新计划期间失败时，Action 在提交步骤之前保存 `nixcache-preparation-failure-attempt-<尝试编号>`，保留两天。提交或回读阶段失败不会生成该凭据。历史断档、凭据缺失或不匹配、无法确认原提交、快照或必要归档过期时停止。旧运行无法追补凭据。
-
-在互斥的自动化环境中，`nixcache promote --plan plan.json` 只准备不可变层。计划含私有数据，使用 `artifact seal plan` 加密并持久化后，才可执行一次 `nixcache publication commit --input plan.json --output publication.json`。恢复用 `publication recover`，读取材料用 `publication inspect --input publication.json --output new-directory`。这些命令绑定原始 `GITHUB_RUN_ID`。直接调用 `promote --receipt` 适用于不需要跨任务恢复的本机发布。
-
-捕获时需提供非空的 `input-id-file`，CLI 协调发布时使用 `NIXCACHE_INPUT_ID` 和 `NIXCACHE_EXPECT_SYSTEMS`，并通过 `NIXCACHE_RECEIPT_ATTEMPTS` 核对每份回执的来源尝试。每个参与平台必须恰有一份带构建证据和独立探针的回执，首次发布也一样。工具核对本轮与已发布内容。相同哈希下的完整路径、NAR 散列、未压缩大小或引用集合冲突会拒绝整轮发布。复用早先尝试的回执时额外检查归档。输入变化、回执过时或归档失效时应整轮重建。
-
-代理启动时从 Worker 分页读取完整的 D1 生产索引，追赶读取期间的变更，再保存独立的构建前覆盖率基线。后续未命中、命中过期（默认 300 秒）或显式刷新会同步新增、修改和删除。重叠的未命中共享一次同步，新的查询仍可立即看到新发布的路径。所有变更验签完成后才切换内存索引。服务故障或验签失败都会阻止回源。
-
-提交后，工具按标签读回清单并核对本次写入的 SHA-256。若仍读到上一版或 404，依次等待 1、2、4 秒后重读，不重复写入。持续不一致会报错并列出预期与实读摘要。GC 在确认逻辑移除前不会删除 NAR 版本。若删除后无法确认最终账本，请先用 `gc --dry-run` 检查当前状态。
-
-## 下载和验证
-
-保持 `nixcache proxy --upstream https://cache.nixos.org` 在独立终端中运行。另一个终端通过回环代理下载到新的文件缓存。只想验收独立探针时加 `--probe-only`。
+在已配置受信工作流身份和凭据的 Runner 上，以下 fish 示例按实际构建尝试冻结。后两条也可在后续尝试中独立运行，使用原轮次编号和下载的密文。密文与诊断均写入新文件。
 
 ```fish
-set destination (mktemp -d)
-nixcache verify --receipt receipt.json --to "file://$destination"
+cd "$RUNNER_TEMP"
+set actual "$GITHUB_RUN_ATTEMPT"
+nixcache snapshot freeze --input round.json --output snapshot.enc --reason daily --systems x86_64-linux,aarch64-darwin
+and nixcache snapshot restore --input snapshot.enc --round "$actual"
+and nixcache snapshot verify --input snapshot.enc --round "$actual" --diagnostics verify-diagnostic.enc
 ```
 
-本地代理对完整归档校验 SHA-256，续传时核对 206 的范围和长度。
+重试仅从原附件和 D1 首次冻结记录恢复。生产索引变化不影响本次验收。首次冻结后满 24 小时、附件不可恢复或原归档丢失时重新构建。重跑构建会按新轮次冻结有效回执，可沿用输入相同且仍有效的未重跑平台回执。
+
+### 生产索引读取
+
+代理启动时从 Worker 分页读取完整的 D1 生产索引，追赶读取期间的变更，再保存独立的构建前覆盖率基线。后续未命中、命中过期（默认 300 秒）或显式刷新会同步新增、修改和删除。重叠的未命中共享一次同步，新的查询仍可立即看到新发布的路径。所有变更验签完成后才切换内存索引。服务故障或验签失败都会阻止回源。
 
 ## 个人设备
 
@@ -224,11 +203,11 @@ nixcache gc --retention-days 3 --dry-run --report-format human
 4. 对同一目标执行 `nixcache init --repo zihantype/public-nix-ci-private`。通过 `playwright-cli attach` 连接已登录的浏览器，在 GitHub Packages 核对原名包及归属。若包为公开且页面允许修改，将它设为 Private。再对同一目标执行 `nixcache init`，确认 GitHub Packages 返回 Private 且 GHCR 拒绝匿名拉取。无法改为私有或无法核实任一条件时停止，禁止改用其他包名绕过检查。
 5. 用新版工作流从空缓存构建、发布并逐平台验收完整闭包。部署新版读取端，逐平台验证探针后再恢复调度。不要重跑旧工作流或混用两种格式。
 
-移除 `registry`、`registry-kind` 和对应的环境变量，即使配置的就是 GHCR 也会报错。将旧构建 Action 改成显式调用 Nix 后执行 `actions/capture` 与 `actions/promote`。发布只写入 `cache-index`。移除发布用的 `target-tag`、`NIXCACHE_TARGET_TAG` 和 `--track-uploads`。删除 GC 的 `policy` 输入和 `--policy` 参数。
+移除 `registry`、`registry-kind` 和对应环境变量。按[发布与验收](#发布与验收)接入构建通知、收尾、冻结及验收。移除发布用的 `target-tag`、`NIXCACHE_TARGET_TAG` 和 `--track-uploads`。删除 GC 的 `policy` 输入和 `--policy` 参数。
 
 ## 上传计量
 
-给 `init`、`capture`、`promote` 和 `gc` 设置 `metrics: 'true'` 可逐次保存计量。在独立的 `if: always()` 任务中调用 `report`，传入工作流使用的任务名。构建任务名默认形如 `Build x86_64-linux`，前缀可通过 `build-prefix` 配置。
+给 `init`、`capture` 和 `gc` 设置 `metrics: 'true'` 可逐次保存计量。在独立的 `if: always()` 任务中调用 `report`，传入工作流使用的任务名。构建任务名默认形如 `Build x86_64-linux`，前缀可通过 `build-prefix` 配置。
 
 ```yaml
 permissions:

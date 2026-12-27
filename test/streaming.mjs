@@ -99,15 +99,44 @@ test('构建会话只签名已核准的选定输出，Action 交付钩子并在�
 
 test('平台收尾签发加密回执，整轮统一续期，失败重跑只沿用原输入及来源尝试的有效回执', async t => {
   const { secret, trustedKey, issuer, url, requestToken, claims } = await fixture(t);
+  const reads = [];
+  let time, lost = false;
+  const gateway = await endpoint(t, async (req,res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    if (claims.run_attempt === '10') reads.push(req.url);
+    if (['/v1/freeze','/v1/verify'].includes(req.url)) {
+      assert.deepEqual(Object.keys(JSON.parse(body)).sort(), ['digest','identity','renewed_at','round']);
+      assert.doesNotMatch(body, /private-input|nix\/store|fixture-secret/);
+    }
+    const headers = {...req.headers};
+    if (time) headers['x-test-time'] = time;
+    const forward = request(url + req.url, {method:req.method,headers}, response => {
+      if (!lost && req.url === '/v1/freeze' && response.statusCode === 200) {
+        lost = true;
+        response.resume();
+        return res.destroy();
+      }
+      res.writeHead(response.statusCode);
+      response.pipe(res);
+    });
+    forward.end(body);
+  });
   const rounds = await endpoint(t, (req,res) => {
-    claims.run_attempt = req.url.slice(1);
+    [, claims.run_attempt, time] = req.url.split('/');
+    delete claims.iat;
+    delete claims.nbf;
+    delete claims.exp;
+    if (time) Object.assign(claims, {iat:+time,nbf:+time,exp:+time + 300});
     res.end();
   });
   await execute('python3', ['test/cache-e2e.py', process.env.NIXCACHE_BIN, '--finish-round'], {
     env: {
       ...process.env, ACTIONS_ID_TOKEN_REQUEST_URL: issuer + '/token?api-version=2',
-      ACTIONS_ID_TOKEN_REQUEST_TOKEN: requestToken, TEST_METADATA: url, TEST_ROUNDS: rounds,
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: requestToken, TEST_METADATA: gateway, TEST_ROUNDS: rounds,
       TEST_SIGNING_KEY: secret, TEST_PUBLIC_KEY: trustedKey,
     },
   });
+  assert.ok(lost, '回环网关应丢弃首次冻结的成功响应');
+  assert.deepEqual([...new Set(reads)], ['/v1/verify'], '验收重试只能查询首次冻结记录');
 });

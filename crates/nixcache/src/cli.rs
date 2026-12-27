@@ -5,14 +5,13 @@ use nixcache_core::gc::RETENTION_DAYS;
 
 #[cfg(feature = "test-ghcr")]
 use crate::options::SigningKeyArgs;
-
 use crate::{
     artifact::Artifact,
     device::Device,
     options::{AuthTokenArgs, ListArgs, OciTargetArgs, tool_version},
-    publication::Operation,
     report::ReportArgs,
     server,
+    snapshot::Operation,
 };
 
 #[derive(Parser, Debug)]
@@ -71,17 +70,6 @@ pub enum Commands {
         expected: Option<PathBuf>,
         #[arg(long)]
         output: PathBuf,
-    },
-    /// 从回环代理下载到全新文件缓存并验证整个运行时闭包
-    Verify {
-        #[arg(long)]
-        receipt: PathBuf,
-        #[arg(long, default_value = "http://127.0.0.1:37515")]
-        from: String,
-        #[arg(long)]
-        to: String,
-        #[arg(long)]
-        probe_only: bool,
     },
     /// 启动本地读取代理，可通过 CI 专用构建会话启用后台上传
     Proxy(server::Args),
@@ -145,15 +133,9 @@ pub enum Commands {
         #[command(flatten)]
         target: ReadArgs,
     },
-    /// 提取独立验收材料
-    Publication {
-        #[arg(value_enum)]
-        operation: Operation,
-        #[arg(long)]
-        input: PathBuf,
-        #[command(flatten)]
-        target: ReadArgs,
-    },
+    /// 冻结或只读验收一次真实构建
+    #[command(subcommand)]
+    Snapshot(Operation),
     /// 按条件查询缓存
     List(ListArgs),
     /// 根据最近一次成功发布时间回收缓存

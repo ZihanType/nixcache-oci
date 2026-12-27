@@ -1,6 +1,6 @@
 //! 轻量验收只读原快照最终选定的归档，无需复制其引用的旧依赖。
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::Error,
 };
 
@@ -17,7 +17,6 @@ use crate::{
     BuilderError,
     receipt::{Submission, nix32},
     retention::invalid,
-    snapshot::Snapshot,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,7 +67,8 @@ impl Archive {
 // 一个路径在某平台被上传，也可能仅在另一平台的运行时闭包中出现。
 #[derive(Default)]
 pub(super) struct Selection {
-    uploaded: BTreeSet<StoreHash>,
+    uploaded: BTreeSet<NarDigest>,
+    copies: HashMap<NarDigest, usize>,
     runtime: BTreeSet<StoreHash>,
     probes: BTreeSet<StoreHash>,
     pub peak_bytes: u64,
@@ -77,8 +77,15 @@ pub(super) struct Selection {
 impl Selection {
     pub fn include(&mut self, s: &Submission) -> Result<(), BuilderError> {
         for (hash, outcome) in &s.receipt.outcomes {
-            if matches!(outcome, PathOutcome::Uploaded(_)) {
-                self.uploaded.insert(hash.clone());
+            if let PathOutcome::Uploaded(actual) = outcome {
+                // 跨机竞态中，仍要检查生产选定的归档，以及本机上传且被其他路径引用的同一归档。
+                let winner = s
+                    .capture
+                    .private
+                    .get(hash)
+                    .ok_or_else(|| invalid("缺少本轮上传的归档"))?;
+                self.uploaded.insert(actual.nar_digest.clone());
+                self.uploaded.insert(winner.entry.nar_digest.clone());
             }
         }
         if let Some(probe) = &s.capture.probe {
@@ -88,7 +95,14 @@ impl Selection {
         let mut bytes = 0u64;
         for item in &s.capture.paths {
             if runtime.contains(&item.path) {
-                self.runtime.insert(validate_store_path(&item.path)?);
+                let hash = validate_store_path(&item.path)?;
+                if let Some(stored) = s.capture.private.get(&hash) {
+                    *self
+                        .copies
+                        .entry(stored.entry.nar_digest.clone())
+                        .or_default() += 1;
+                }
+                self.runtime.insert(hash);
                 bytes = bytes
                     .checked_add(item.nar_size)
                     .ok_or_else(|| invalid("运行时闭包过大"))?;
@@ -99,36 +113,55 @@ impl Selection {
         Ok(())
     }
 
-    pub fn select(&self, snapshot: &Snapshot, full: bool) -> Result<Downloads, BuilderError> {
+    pub fn select(
+        &self,
+        entries: &HashMap<StoreHash, IndexEntry>,
+        full: bool,
+    ) -> Result<Downloads, BuilderError> {
         let mut selected = Downloads::default();
+        // 私有条目逐路径验签后再按归档聚合。同一正文不能同时声明不同的原始摘要或大小。
+        let mut archives = BTreeMap::new();
+        for entry in entries.values() {
+            let archive = Archive::from_entry(entry)?;
+            if let Some(other) = archives.insert(entry.nar_digest.clone(), archive.clone())
+                && archive != other
+            {
+                return Err(invalid("共享归档的内容元数据不一致"));
+            }
+        }
         for hash in &self.probes {
-            let entry = snapshot
-                .entries
+            let entry = entries
                 .get(hash)
                 .ok_or_else(|| invalid("原快照缺少验收探针"))?;
             selected.private.insert(entry.nar_digest.clone());
         }
         let probes = selected.private.clone();
         for hash in &self.runtime {
-            if !full && !self.uploaded.contains(hash) {
-                continue;
-            }
-            if let Some(entry) = snapshot.entries.get(hash) {
-                let digest = entry.nar_digest.clone();
-                if !full && !probes.contains(&digest) {
-                    let archive = Archive::from_entry(entry)?;
-                    if let Some(other) = selected.stream.insert(digest.clone(), archive.clone())
-                        && archive != other
-                    {
-                        return Err(invalid("共享归档的内容元数据不一致"));
-                    }
+            if let Some(entry) = entries.get(hash) {
+                let digest = &entry.nar_digest;
+                if !full && !self.uploaded.contains(digest) {
+                    continue;
                 }
-                selected.private.insert(digest);
-            } else if self.uploaded.contains(hash) {
-                return Err(invalid("原快照缺少本轮上传的路径"));
-            } else {
-                // inspect 已确认仅官方可替代路径允许回源，按唯一 Store 路径计数。
+                if !full && !probes.contains(digest) {
+                    selected
+                        .stream
+                        .insert(digest.clone(), archives[digest].clone());
+                }
+                selected.private.insert(digest.clone());
+            } else if full {
+                // 回执已离线核实官方签名。
                 selected.official += 1;
+            }
+        }
+        if full {
+            // 完整验收只在不同恢复任务重复使用同一归档时临时保留其压缩副本。
+            for (digest, count) in &self.copies {
+                if *count > 1 {
+                    selected.shared_bytes = selected
+                        .shared_bytes
+                        .checked_add(archives[digest].compressed)
+                        .ok_or_else(|| invalid("跨平台共享归档过大"))?;
+                }
             }
         }
         Ok(selected)
@@ -137,6 +170,7 @@ impl Selection {
 
 #[derive(Default)]
 pub(super) struct Downloads {
+    pub(super) shared_bytes: u64,
     private: BTreeSet<NarDigest>,
     official: usize,
     stream: BTreeMap<NarDigest, Archive>,

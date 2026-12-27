@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { checkSpace, level, render } from '../actions/verify/summary.mjs';
 
@@ -43,43 +43,37 @@ test('摘要只输出筛选后的级别、汇总值和固定原因', () => {
   assert.throws(()=>render({...stats,level:'full'},1));
 });
 
-test('恢复计划沿用冻结级别。轻量只复制双平台探针，完整额外复制两个闭包', t => {
+test('验收只读取原快照的附件和级别，缺件或平台来源变更绝不切换至最新内容', t => {
   const dir = mkdtempSync(join(tmpdir(), 'verify-action-'));
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
-  const data = join(dir,'verification');
-  mkdirSync(data);
   const file = name => join(dir,name);
   const put = (name,body)=>writeFileSync(file(name),body,{mode:0o700});
   const read = name=>readFileSync(file(name),'utf8');
-  const env = {...process.env,PATH:dir+':'+process.env.PATH,RUNNER_TEMP:dir,
-    NIXCACHE_EXPECT_SYSTEMS:'x86_64-linux,aarch64-darwin',NIXCACHE_PROXY_URL:'http://127.0.0.1:37515',
-    GITHUB_OUTPUT:file('out'),GITHUB_STEP_SUMMARY:file('summary'),VERIFY_START:String(Date.now())};
-  put('nixcache','#!/bin/sh\nprintf "%s\\n" "$*" >> "$RUNNER_TEMP/calls"\n');
-  put('curl','#!/bin/sh\necho \'{"nar_bytes":1024}\'\n');
-  const summary = mode=>execFileSync(process.execPath,['actions/verify/summary.mjs',mode],{env});
-  for (const [reason,mode,only] of [
-    ['regular','light',[]],['daily','full',[]],['daily','full',['x86_64-linux']],
-    ['daily','full',['x86_64-linux','aarch64-darwin']],
-  ]) {
-    put('calls','');
-    put('out','');
-    put('summary','');
-    const plan = {verification:reason};
-    if (mode === 'light') put('plan.json',JSON.stringify(plan));
-    else put('publication.json',JSON.stringify({plan}));
-    summary('level');
-    assert.equal(read('out'),'level='+mode+'\n');
-    put('verification/stats.json', JSON.stringify({level:mode,reason,peakBytes:1,archives:2,
-      platforms:2,partialPlatforms:only.length,dependencyOnly:only,
-      privateCount:2,streamMs:1,streamBytes:0,headsMs:1,snapshotMs:1}));
-    // 夹具只执行下载和摘要，绝不清理宿主机。
-    execFileSync('bash',['actions/verify/download.sh',data],{env});
-    const calls = read('calls').trim().split('\n');
-    assert.equal(calls.length,mode === 'light' ? 2 : 4-only.length);
-    for (const system of only) assert.ok(calls.filter(c=>c.includes(system)).every(c=>c.includes('--probe-only')));
-    assert.equal(calls.filter(s=>s.includes('--probe-only')).length,2);
-    assert.equal(new Set(calls.map(c=>c.split('--to ')[1])).size,calls.length);
-    summary('report');
-    assert.match(read('summary'),/1.00 KiB/);
-  }
+  const env = {...process.env,PATH:dir+':'+process.env.PATH,RUNNER_TEMP:dir,ROUND:'2',
+    GITHUB_ACTION_PATH:resolve('actions/verify'),GITHUB_RUN_ATTEMPT:'4',GITHUB_RUN_ID:'123',
+    GITHUB_REPOSITORY:'owner/ci',NIXCACHE_RECEIPT_ATTEMPTS:'{"x86_64-linux":1}',
+    GITHUB_STEP_SUMMARY:file('summary')};
+  put('gh',`#!/usr/bin/env bash
+[[ "$*" == *"--name nixcache-snapshot-attempt-2"* && -z "$MISSING" ]] || exit 2
+echo ciphertext > "$RUNNER_TEMP/snapshot.enc"
+`);
+  put('nixcache',`#!/usr/bin/env bash
+set -eu
+[[ "$1" == snapshot && "$*" == *"--round 2"* ]]
+case "$2" in
+  restore) echo '{"round":2,"attempts":{"x86_64-linux":1},"level":"full","reason":"daily","peakBytes":1,"archives":1,"platforms":1,"partialPlatforms":1,"dependencyOnly":["x86_64-linux"]}';;
+  verify) echo '{"privateCount":2,"streamMs":1,"streamBytes":0,"headsMs":1,"snapshotMs":1,"probeMs":1,"runtimeMs":0,"proxyBytes":1024,"private":"private-input"}';;
+  *) exit 1;;
+esac
+`);
+  const run = extra => execFileSync('bash',['actions/verify/download.sh'],{env:{...env,...extra},stdio:'pipe'});
+  assert.throws(()=>run({MISSING:'1'}));
+  assert.throws(()=>run({NIXCACHE_RECEIPT_ATTEMPTS:'{"x86_64-linux":2}'}));
+  run();
+  assert.match(read('summary'),/1.00 KiB/);
+  assert.match(read('summary'),/没有成功的系统根产物/);
+  assert.doesNotMatch(read('summary'),/private-input|ciphertext/);
+  const action = readFileSync('actions/verify/action.yml','utf8');
+  assert.match(action, /NIXCACHE_RECEIPT_ATTEMPTS: .*inputs.receipt-attempts/);
+  assert.doesNotMatch(action,/BASELINE_TAG|session\.sh|nixcache-inputs|publication inspect/);
 });

@@ -15,19 +15,11 @@ and nixcache --help
 
 ## 从一次构建开始
 
-先配置 GitHub 凭据及一对 Nix 签名密钥，详见[操作手册](docs/operations.md)。在你要缓存的项目目录中运行以下 fish 命令，将 `.#my-package` 换成该项目的构建目标。请替换仓库名和密钥路径，选用有权写入的空缓存。`capture` 会上传真实数据。
+在具备写包权限的受信环境中初始化新缓存。将仓库名替换成实际目标，按[操作手册](docs/operations.md#初始化缓存包)核实包权限。
 
 ```fish
 set -gx NIXCACHE_REPO owner/repo
-set -gx NIXCACHE_PUBLIC_KEY (string trim < /path/to/cache.pub)
-set -gx NIXCACHE_REQUIRE_PRIVATE true
-
-# 每个新缓存只需成功初始化一次。日常使用直接从构建开始。
 nixcache init
-
-nix build --no-link --json .#my-package > build.json
-and nixcache capture --build-json build.json --signing-key-file /path/to/cache.sec --output-receipt receipt.json
-and nixcache promote --receipt receipt.json
 ```
 
 工具自动追加 `/nix-cache`。所有平台读写同一个包 `ghcr.io/owner/repo/nix-cache`。新缓存先执行一次 `nixcache init`。初始化需要写包权限，无需安装 Nix 或提供签名密钥。首次只写固定空标记，重复执行只校验。确认包为 Private 且 GHCR 拒绝匿名拉取后才允许上传私有内容。
@@ -38,16 +30,17 @@ and nixcache promote --receipt receipt.json
 
 ## 工作流
 
-调用方选择构建目标并调用 Nix。同一 Runner 上的多个配置可交给同一次构建，共用 Nix store 中的依赖。受信 CI 可启用[构建期间发布](crates/nixcache-worker/README.md#在构建期间发布)。各平台构建结束后分别核对捕获集合与回执。只读验收任务按发布记录中的清单摘要和验收级别读取原快照。轻量验收验证各平台探针和新上传的运行时归档，完整验收还会恢复所有平台的运行时闭包。重跑验收不会再次发布。
+调用方在受信 CI 里[登记目标并启动代理](docs/operations.md#登记-ci-构建通知)，再调用 Nix 构建。同一 Runner 上的多个配置共用 Nix store 中的依赖。[构建期间发布](crates/nixcache-worker/README.md#在构建期间发布)的产物可以立即被其他平台复用。收尾时只为有效回执冻结验收快照。轻量验收恢复各平台探针并校验新上传的运行时归档，完整验收还会恢复成功根产物的运行时闭包。首次冻结后 24 小时内可按原范围只读重试。
 
 | Action | 职责 |
 | --- | --- |
 | [install](actions/install/action.yml) | 按发行清单校验并复用 `nixcache`，缺失或不匹配时下载 |
 | [init](actions/init/action.yml) | 在独立工作流中建立空标记，核对包的私有性及匿名拉取权限 |
 | [proxy](actions/proxy/action.yml) | 启停 Runner 上的回环代理，按需启用后台上传，构建后排空通知 |
-| [capture](actions/capture/action.yml) | 捕获构建结果或已有路径，上传并保存加密回执 |
-| [promote](actions/promote/action.yml) | 校验所有回执，在同一清单提交全局索引和账本 |
-| [verify](actions/verify/action.yml) | 按发布记录执行轻量或完整验收，展示各阶段耗时和下载量 |
+| [capture](actions/capture/action.yml) | 排空本轮代理的通知，按已登记的目标补漏并保存加密回执 |
+| [finish](actions/finish/action.yml) | 关闭发布授权，核对各平台回执并统一续期 |
+| [freeze](actions/freeze/action.yml) | 冻结实际构建轮次、有效回执及验收级别，重试时只恢复原快照 |
+| [verify](actions/verify/action.yml) | 按原快照只读验收，展示各阶段耗时和下载量 |
 | [gc](actions/gc/action.yml) | 按最近一次成功发布时间回收过期数据 |
 | [report](actions/report/action.yml) | 汇总上传量或盘点 GHCR 占用 |
 

@@ -21,7 +21,10 @@ expect_rejected NIXCACHE_TEST_GHCR_PORT env -u NIXCACHE_TEST_GHCR_PORT "$NIXCACH
 expect_rejected NIXCACHE_TEST_GHCR_PORT env NIXCACHE_TEST_GHCR_PORT=0 "$NIXCACHE_BIN" proxy
 expect_rejected NIXCACHE_TEST_GHCR_PORT env NIXCACHE_TEST_GHCR_PORT=ghcr.io "$NIXCACHE_BIN" proxy
 expect_rejected promote "$NIXCACHE_BIN" promote
-expect_rejected commit "$NIXCACHE_BIN" publication commit
+expect_rejected publication "$NIXCACHE_BIN" publication inspect
+expect_rejected publication "$NIXCACHE_BIN" publication recover
+expect_rejected verify "$NIXCACHE_BIN" verify --receipt old
+expect_rejected --reason "$NIXCACHE_BIN" snapshot verify --round 1 --input encrypted --reason daily
 expect_rejected --path "$NIXCACHE_BIN" capture --path p
 # 已选中架构时仍需在连接回环服务前拒绝错误的时间条件。
 expect_rejected --older-than "$NIXCACHE_BIN" list --system x86_64-linux --older-than 30x
