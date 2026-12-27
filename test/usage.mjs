@@ -537,3 +537,37 @@ test('正式整次运行核对跨日分段，分日数据矛盾或范围有缺�
   cf.initial.days.pop();
   assert.ok((await check(false)).reasons.includes('window'));
 });
+
+test('成本附件只保留本次已完成的回执传输、续期冻结和验收分项，私有字段不公开',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'stage-cost-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const env={...process.env,RUNNER_TEMP:root,GITHUB_RUN_ID:'42',GITHUB_RUN_ATTEMPT:'2',
+    NIXCACHE_SYSTEM:'aarch64-darwin',NIXCACHE_OPERATIONS:join(root,'ops.private')};
+  await writeFile(env.NIXCACHE_OPERATIONS,JSON.stringify({kind:'worker',route:'/v1/index',at:Date.now(),status:200}));
+  const sample=async (stage,details)=>{
+    const name=stage==='build'?'receipt':stage;
+    await writeFile(join(root,name+'-timing.json'),JSON.stringify({attempt:2,elapsedMs:230,success:true,...details}));
+    await execute('node',['actions/report/cost.mjs',stage],{env});
+    const cost=await readFile(join(root,'cost-'+stage+'.json'),'utf8');
+    assert.doesNotMatch(cost,/private-value/);
+    return JSON.parse(cost).timing;
+  };
+  await mkdir(join(root,'verification'));
+  await writeFile(join(root,'verification/download.json'),JSON.stringify({level:'light',paths:['private-value'],
+    headsMs:131,probeMs:29,runtimeMs:-1,streamMs:'private-value',snapshotMs:0,manifestChecks:24,blobChecks:24}));
+  for(const stage of ['build','renewal','freeze']) {
+    assert.deepEqual(await sample(stage,{private:'private-value'}),{elapsedMs:230});
+  }
+  const timing=await sample('verify',{});
+  assert.equal(timing.level,'light');
+  assert.equal(timing.elapsedMs,230);
+  assert.equal(timing.snapshotMs,0);
+  assert.equal(timing.headsMs,131);
+  assert.equal(timing.probeMs,29);
+  assert.equal(timing.streamMs,null);
+  assert.equal(timing.runtimeMs,null);
+  assert.equal(timing.manifestChecks,24);
+  assert.equal(timing.blobChecks,24);
+  assert.equal(await sample('verify',{attempt:1}),null);
+  assert.equal(await sample('build',{success:false}),null);
+});
