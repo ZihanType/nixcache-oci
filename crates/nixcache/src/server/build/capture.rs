@@ -228,6 +228,24 @@ async fn reuse(
     Ok(states)
 }
 
+// 本机或补证获得的官方签名只能改变调度位置。私有条目失效时仍由补漏队列
+// 处理，所有路径继续按实际依赖顺序进入原授权分支，逐项核对和提交。
+fn check_as_reuse(
+    item: &NixPathInfoItem,
+    index: &LiveIndex,
+    fallback: &HashSet<&StoreHash>,
+) -> Result<bool, ProxyError> {
+    let hash = item.store_hash().ok_or(BuildSession)?;
+    if !fallback.contains(&hash) {
+        return Ok(true);
+    }
+    if index.current(&hash)?.is_some() {
+        return Ok(false);
+    }
+    let expected = content(item).map_err(|_| BuildSession)?;
+    Ok(official_signature(&expected, &item.signatures).is_some())
+}
+
 async fn reconcile_all(
     paths: &mut [NixPathInfoItem],
     authorized: &HashSet<String>,
@@ -285,10 +303,10 @@ async fn reconcile_all(
         while let Some(id) = order.next() {
             if states.contains_key(&paths[id].path) {
                 order.complete(id);
-            } else if fallback_hashes.contains(&paths[id].store_hash().ok_or(BuildSession)?) {
-                fallback_queue.push_back(id);
-            } else {
+            } else if check_as_reuse(&paths[id], index, &fallback_hashes)? {
                 proofs.push_back(id);
+            } else {
+                fallback_queue.push_back(id);
             }
         }
         while checking.len() < REUSE_WINDOW
@@ -573,4 +591,35 @@ async fn complete(
         &to_vec(&submission).map_err(|_| BuildSession)?,
     )?;
     Ok(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+
+    use super::{IndexEntry, LiveIndex, NixPathInfoItem, check_as_reuse};
+
+    #[test]
+    fn only_authenticated_official_candidates_share_the_reuse_window() {
+        // 与真实 Nix 回环使用同一份官方签名及原始内容信息。
+        let mut item = NixPathInfoItem {
+            path: "/nix/store/5sc7wjjhx2y9gmmcagai9nkvardf0gg6-libSystem-B".into(),
+            nar_hash: "sha256-ReMsYzigTkqkmwASOY/BUutxCKUHdjL5xe2LJqNJvOw=".into(),
+            nar_size: 432,
+            signatures: vec!["cache.nixos.org-1:fFGfj6eZeickwU5RdMOxeb3hdsb3LDmnVMIovajb5jsJZwZmoDX+8mOE4yLOa83XswxjFtIMoExI7xOo5NAVAg==".into()],
+            ..Default::default()
+        };
+        let hash = item.store_hash().unwrap();
+        let fallback = HashSet::from([&hash]);
+        let missing = LiveIndex::fixture("", HashMap::new());
+        let private =
+            LiveIndex::fixture("", HashMap::from([(hash.clone(), IndexEntry::default())]));
+        assert!(check_as_reuse(&item, &missing, &fallback).unwrap());
+        assert!(!check_as_reuse(&item, &private, &fallback).unwrap());
+        item.nar_size += 1;
+        assert!(!check_as_reuse(&item, &missing, &fallback).unwrap());
+        item.nar_size -= 1;
+        item.signatures.clear();
+        assert!(!check_as_reuse(&item, &missing, &fallback).unwrap());
+    }
 }
