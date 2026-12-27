@@ -1,5 +1,5 @@
-name: 本地读取代理
-description: 管理回环代理并在启动成功后配置 Nix
+name: 本地缓存代理
+description: 管理回环读取代理，可在受信 CI 作业中启用独立的构建通知和后台上传
 inputs:
   registry:
     description: 已移除，请删除该参数
@@ -8,13 +8,22 @@ inputs:
     description: 已移除，请删除该参数
     default: __unset__
   operation:
-    description: start 或 stop
+    description: start、drain 或 stop
     required: true
   repo:
     description: OCI 命名空间
     default: ${{ github.repository }}
   build-targets:
-    description: 可选，启用本轮构建通知时传入私有目标清单路径
+    description: 可选，传入私有目标清单路径和签名密钥以启用后台上传
+    default: ''
+  signing-key:
+    description: 仅启用后台上传时需要的 Nix 签名私钥
+    default: ''
+  metadata-url:
+    description: Worker 元数据服务地址
+    default: ''
+  public-key:
+    description: 受信 Nix 缓存公钥
     default: ''
   input-id-file:
     description: 启动时传入已核实的本轮输入标识文件路径，用于 OIDC 读取
@@ -23,7 +32,7 @@ inputs:
     description: 回退缓存，默认禁用
     default: ''
   github-token:
-    description: 只读注册表凭据
+    description: 作业包凭据，启用后台上传时需写权限
     default: ${{ github.token }}
 runs:
   using: composite
@@ -45,6 +54,9 @@ runs:
         NIXCACHE_REPO: ${{ inputs.repo }}
         NIXCACHE_PROXY_UPSTREAM: ${{ inputs.upstream }}
         NIXCACHE_BUILD_TARGETS: ${{ inputs.build-targets }}
+        NIXCACHE_PROXY_SIGNING_KEY: ${{ inputs.signing-key }}
+        NIXCACHE_METADATA_URL: ${{ inputs.metadata-url || env.NIXCACHE_METADATA_URL }}
+        NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key || env.NIXCACHE_PUBLIC_KEY }}
         NIXCACHE_INPUT_ID_FILE: ${{ inputs.input-id-file }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
@@ -52,7 +64,7 @@ runs:
         if [[ "$OPERATION" == start ]]; then
           {
             printf 'NIX_CONFIG<<NIXCACHE_CI_CONFIG\n%s\n' "${NIX_CONFIG:-}"
-            printf 'extra-substituters = http://127.0.0.1:%s\nconnect-timeout = 120\n' "${NIXCACHE_PORT:-37515}"
+            printf 'extra-substituters = http://127.0.0.1:%s\nconnect-timeout = 120\nnarinfo-cache-negative-ttl = 0\n' "${NIXCACHE_PORT:-37515}"
             printf 'NIXCACHE_CI_CONFIG\n'
           } >> "$GITHUB_ENV"
         fi

@@ -61,6 +61,16 @@ env NIXCACHE_BIN="$target/debug/nixcache" npm test
 
 收尾作业运行 `nixcache publish-status` 核对整轮冲突，冲突时命令以非零状态退出。可加 `--diagnostics "$private_file"` 保存最多 16 组双方指纹。只允许新建私有文件，禁止写入公开日志。需要保存时按诊断附件流程加密。
 
+## 在构建期间发布
+
+[代理 Action](../../actions/proxy/action.yml) 的 `start` 操作需要 `repo`、`input-id-file`、`metadata-url` 和 `public-key`。同时传入 `build-targets` 与 `signing-key` 才启用后台上传。作业需有 `id-token: write` 和 `packages: write`。仍由本机同一个进程提供只读 HTTP 入口，个人代理不接受这些构建参数。
+
+构建作业先在本机以 `nix build --dry-run --offline --no-link --json` 取得每个目标的 `drvPath` 和选定的 `outputs`。将此数组作为 `targets`，与 `repo`、`system`、`runId`、`runAttempt`、`inputId` 写入私有 JSON 文件。其中标识字段使用字符串，输入标识必须与已核实的输入文件内容相同。代理登记派生图，只接受图内实际实现且属于对应派生的选定输出及其源码。已有路径、未能证明归属或未收到通知的路径留待收尾按图核对。
+
+Action 将 `NIXCACHE_BUILD_SESSION` 和禁用未命中缓存的 Nix 配置留给后续步骤。构建调用在同一次 `nix build` 中通过 `--option post-build-hook` 使用会话目录中 `hook` 文件指定的路径。钩子只向独立的本机套接字发送非阻塞通知。Nix 签名私钥从标准输入交给代理，用于签名的临时文件仅限本人读取，排空后删除。
+
+即使构建失败，也应在收尾捕获之前执行 `drain` 操作。它通过独立的本机控制通道等待所有已接收的通知处理完毕，保留 HTTP 读取服务，最后运行 `stop`。暂时故障会重试，持续中断记为待补漏，签名或内容错误使排空失败。私有会话目录中的 `stream.jsonl` 保留每条路径的上传摘要和时间，`drained.json` 汇总排空窗口和各状态数量。待发布不代表已经可读。这些文件不能用于授权路径，禁止公开上传。作业上传字节单独记入 `nixcache-uploads/stream.jsonl`。
+
 ## 本地发布验证
 
 按上文构建本地 Worker 后，在仓库根目录运行以下 fish 命令。它使用真实 Nix、临时签名密钥、回环 GHCR 与本地 D1，验证并发提交、响应丢失、中断、签名与内容冲突，以及独立空 Store 的复制和验签。
@@ -71,6 +81,22 @@ and set target (cargo metadata --locked --no-deps --format-version 1 | jq -r .ta
 and env NIXCACHE_BIN="$target/debug/nixcache" node test/device.mjs
 and env NIXCACHE_BIN="$target/debug/nixcache" node test/publish-one.mjs
 and env NIXCACHE_BIN="$target/debug/nixcache" node test/publish-closure.mjs
+and env NIXCACHE_BIN="$target/debug/nixcache" node test/streaming.mjs
 ```
 
 闭包验证使用独立 Store 测试跨机接手和取消后的读取。Nix 的整组 `copy` 会拒绝引用环，因此环形样例单独登记在临时 Store，逐路径从只读代理验签、下载和恢复。官方样例使用实际签名的路径元数据，查询地址在测试构建中固定为回环服务。
+
+### 构建期间的并发和合批依据
+
+在 Apple Silicon 上运行 `test/streaming.mjs`，使用真实 Nix、调试版原生客户端、本地 Wasm Worker 和 D1、回环 GHCR。每组独立运行一次。共 19 个产物，含一个原始 NAR 超过 8 MiB 的受控阻塞样例、一个需在下个目标结束前取得的依赖，以及一次包含 16 份源码的突发构建。每组都丢弃第一次提交的成功响应。预检和提交逐项发送时共需 38 次请求，尚未计入重试。下表的合批结果含重交。排空从收到本机请求算起，首次可读确认从代理收到依赖通知算到提交结果通过核验，包含本次故障注入的退避时间。
+
+| 普通归档并发 | 合批等待上限 | 预检与提交请求 | 批次往返中位数 | 首次可读确认 | 排空耗时 |
+| --- | --- | --- | --- | --- | --- |
+| 2 | 20 ms | 23 | 10.2 ms | 565 ms | 2223 ms |
+| 3 | 5 ms | 25 | 9.4 ms | 527 ms | 1323 ms |
+| 3 | 20 ms | 21 | 10.0 ms | 561 ms | 1552 ms |
+| 4 | 20 ms | 18 | 11.1 ms | 563 ms | 1300 ms |
+
+普通归档沿用导出器的 CPU 分档，最多四路。原始 NAR 达 8 MiB 的产物使用额外一路，防止单个大包占用小包传输机会。每个阶段的队列沿用一次 Store 查询的 128 条上限。元数据从第一项到达起最多等 20 ms 凑批，四项即发送。Worker 的 `POST /v1/batch` 只认证一次，按项核验和提交，单批含轮次检查最多 26 条 SQL。某项被拒绝不影响其余有效项。客户端在同一作业身份内按读写用途分别复用短期令牌，至少提前一个请求超时窗口重新申请。这些样本的两台代理合计申请三次令牌，写代理只在建立本轮会话时进行一次包私有性检查。
+
+本地样例使用回环网络并刻意阻塞传输。数据仅用于选择初始并发和等待窗口，不能代表生产构建时长、Cloudflare CPU、读写行数或免费额度。

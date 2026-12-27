@@ -83,8 +83,14 @@ pub enum Commands {
         #[arg(long)]
         probe_only: bool,
     },
-    /// 启动本地只读代理
+    /// 启动本地读取代理，可通过 CI 专用构建会话启用后台上传
     Proxy(server::Args),
+    /// 结束本机构建通知并等待已接收的归档和元数据处理完毕，保留读取服务
+    #[cfg(unix)]
+    BuildDrain {
+        #[arg(long, env = "NIXCACHE_BUILD_SESSION", hide_env_values = true)]
+        build_session: PathBuf,
+    },
     /// 首次建立空标记，核实 GHCR 包为私有且拒绝匿名拉取，重复执行只校验
     Init {
         #[command(flatten)]

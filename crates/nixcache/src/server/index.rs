@@ -8,7 +8,7 @@ use super::{error::ProxyIndexError, live::LiveIndex};
 
 #[derive(Clone)]
 pub(super) struct CacheIndex {
-    live: Arc<LiveIndex>,
+    pub(super) live: Arc<LiveIndex>,
     upstream: Vec<String>,
     pub(super) ttl: Duration,
     status: Arc<ArcSwap<(bool, Option<String>)>>,

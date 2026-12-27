@@ -38,13 +38,13 @@ and nixcache promote --receipt receipt.json
 
 ## 工作流
 
-调用方选择构建目标并调用 Nix。同一 Runner 上的多个配置可交给同一次构建，共用 Nix store 中的依赖。各平台分别捕获，在一个任务中统一发布。只读验收任务按发布记录中的清单摘要和验收级别读取原快照。轻量验收验证各平台探针和新上传的运行时归档，完整验收还会恢复所有平台的运行时闭包。重跑验收不会再次发布。
+调用方选择构建目标并调用 Nix。同一 Runner 上的多个配置可交给同一次构建，共用 Nix store 中的依赖。受信 CI 可启用[构建期间发布](crates/nixcache-worker/README.md#在构建期间发布)。各平台构建结束后分别核对捕获集合与回执。只读验收任务按发布记录中的清单摘要和验收级别读取原快照。轻量验收验证各平台探针和新上传的运行时归档，完整验收还会恢复所有平台的运行时闭包。重跑验收不会再次发布。
 
 | Action | 职责 |
 | --- | --- |
 | [install](actions/install/action.yml) | 按发行清单校验并复用 `nixcache`，缺失或不匹配时下载 |
 | [init](actions/init/action.yml) | 在独立工作流中建立空标记，核对包的私有性及匿名拉取权限 |
-| [proxy](actions/proxy/action.yml) | 启动或停止 Runner 上的回环代理 |
+| [proxy](actions/proxy/action.yml) | 启停 Runner 上的回环代理，按需启用后台上传，构建后排空通知 |
 | [capture](actions/capture/action.yml) | 捕获构建结果或已有路径，上传并保存加密回执 |
 | [promote](actions/promote/action.yml) | 校验所有回执，在同一清单提交全局索引和账本 |
 | [verify](actions/verify/action.yml) | 按发布记录执行轻量或完整验收，展示各阶段耗时和下载量 |

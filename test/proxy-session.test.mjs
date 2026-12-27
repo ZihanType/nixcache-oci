@@ -97,6 +97,7 @@ for (const mode of ['run', 'workflow']) {
         const lines = readFileSync(output, 'utf8').trim().split('\n');
         const marker = lines.shift().split('<<')[1];
         assert.equal(lines.pop(), marker);
+        assert.ok(lines.includes('narinfo-cache-negative-ttl = 0'));
         result = spawnSync('nix', args, { env: { ...context.env, NIX_CONFIG: lines.join('\n') }, encoding: 'utf8', timeout: 10000 });
       }
       assert.equal(result.status, 0, result.stderr);

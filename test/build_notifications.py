@@ -148,6 +148,12 @@ exec "$REAL_NIX" "$@"
         assert all(event["observedAtMs"] > 0 and event["narSize"] > 0 and event["narHash"] for event in events)
         assert sorted(authorized) == sorted([src, tool, shared, *selected]), "核准路径与构建图不符"
 
+        # 已登记的选定输出与源码可发布。无关路径、未选定兄弟输出和重放不获得签名。
+        for path in (prior["outputs"]["out"], unrelated["outputs"]["out"]):
+            assert "stream-1:" not in nix("path-info", "--json", path)
+        records = [json.loads(line) for line in (session / "stream.jsonl").read_text().splitlines()]
+        assert sorted(item["path"] for item in records if item["uploaded"]) == sorted(authorized)
+
         # 再次启动通用 Action 的真实代理会话，先前未实现的产物由本轮 Nix 重新通知。
         action = Path(__file__).resolve().parents[1] / "actions/proxy/session.sh"
         (root / "nixcache").symlink_to(binary)
@@ -155,12 +161,16 @@ exec "$REAL_NIX" "$@"
         action_env = dict(env, RUNNER_TEMP=tmp, NIXCACHE_PORT=str(number), NIXCACHE_BUILD_TARGETS=str(manifest),
                           NIXCACHE_INPUT_ID_FILE=str(identity), PATH=f"{root}:{env['PATH']}")
         del action_env["NIXCACHE_INPUT_ID"]
+        action_env["NIXCACHE_PROXY_SIGNING_KEY"] = Path(action_env.pop("NIXCACHE_SIGNING_KEY_FILE")).read_text().strip()
         command = '''set -eu
+          test -z "${NIXCACHE_PROXY_SIGNING_KEY-}${NIXCACHE_SIGNING_KEY_FILE-}"
+          nix config show narinfo-cache-negative-ttl | grep -qx 0
           hook=$(cat "$NIXCACHE_BUILD_SESSION/hook")
           nix build --no-link --option post-build-hook "$hook" path:.#ci.builds.pending
         '''
         run = subprocess.run(["bash", action, "run", "bash", "-c", command], cwd=source, env=action_env,
                              capture_output=True, text=True, timeout=45)
         assert run.returncode == 0, "通用代理会话没有交付可用的构建钩子"
+        assert json.loads((root / "nixcache-build/drained.json").read_text())["published"] == 1
         paths = (root / "nixcache-build/authorized.jsonl").read_text().splitlines()
         assert [json.loads(line)["path"] for line in paths] == [pending["outputs"]["out"]]

@@ -239,6 +239,17 @@ jobs:
           npm ci
           npm run build
           npm test
+      - uses: cachix/install-nix-action@v32
+      - uses: actions/download-artifact@v8
+        with:
+          name: ghcr-e2e-tools
+          path: streaming-tools
+      - name: 用本地 Worker、回环 GHCR 与空 Store 验证构建期间发布
+        env:
+          NIXCACHE_BIN: ${{ github.workspace }}/streaming-tools/nixcache-x86_64-linux
+        run: |
+          chmod +x "$NIXCACHE_BIN"
+          node test/streaming.mjs
 
   ci-success:
     name: 3. CI Success Gate

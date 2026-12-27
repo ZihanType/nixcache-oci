@@ -1,12 +1,18 @@
 //! 短期元数据权限和 GHCR 包权限相互独立。错误不得包含令牌、URL、输入或服务响应。
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use nixcache_core::{
     IndexEntry, NarDigest, StoreHash,
     metadata::{
-        BuildIdentity, ChangesPage, ChangesRequest, ConflictDiagnostic, IndexPage, IndexRequest,
-        LookupRequest, OfficialEvidence, OfficialRequest, PrepareRequest, ProductionIndex,
-        PublicationState, PublishRequest, Published, Reader,
+        BatchItem, BuildIdentity, ChangesPage, ChangesRequest, ConflictDiagnostic, IndexPage,
+        IndexRequest, LookupRequest, OfficialEvidence, OfficialRequest, PrepareRequest,
+        ProductionIndex, PublicationState, PublishRequest, Published, Reader,
     },
 };
 use nixcache_ghcr::canonical_repository;
@@ -14,10 +20,12 @@ use reqwest::{Client, Response, Url, redirect::Policy};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{from_slice, to_vec};
 use thiserror::Error;
-use tokio::time::sleep;
+use tokio::{sync::Mutex, time::sleep};
 use zeroize::Zeroizing;
 
-use self::MetadataError::*;
+mod batch;
+
+use self::{MetadataError::*, batch::Queue};
 use crate::env::Env;
 
 #[derive(Clone, Copy, Debug, Error)]
@@ -37,6 +45,30 @@ pub struct MetadataClient {
     client: Client,
     service: Url,
     identity: BuildIdentity,
+    tokens: Arc<Tokens>,
+    queue: Option<Queue>,
+}
+
+// 只在这份不可变构建身份内复用，读写分别续签，发布端的阻塞不会占用读端的锁。
+#[derive(Default)]
+struct Tokens {
+    read: Mutex<Option<Bearer>>,
+    publish: Mutex<Option<Bearer>>,
+}
+
+struct Bearer {
+    value: Zeroizing<String>,
+    exp: u64,
+}
+
+// 客户端只取过期时间决定何时重新签发，权限、身份与签名每次请求仍由 Worker 核验。
+fn expiration(value: &str) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct Lifetime {
+        exp: u64,
+    }
+    let payload = URL_SAFE_NO_PAD.decode(value.split('.').nth(1)?).ok()?;
+    Some(from_slice::<Lifetime>(&payload).ok()?.exp)
 }
 
 fn setting(name: &str) -> Result<String, MetadataError> {
@@ -87,6 +119,8 @@ impl MetadataClient {
         Ok(Self {
             client: http_client()?,
             service,
+            tokens: Arc::default(),
+            queue: None,
             identity: BuildIdentity {
                 repo: canonical_repository(&setting("NIXCACHE_REPO")?)
                     .map_err(|_| Configuration)?,
@@ -98,7 +132,36 @@ impl MetadataClient {
         })
     }
 
+    pub(crate) fn batched(mut self) -> Self {
+        self.queue = Some(Queue::start(self.clone()));
+        self
+    }
+
     async fn token(&self, purpose: &str) -> Result<String, MetadataError> {
+        let mut slot = match purpose {
+            "read" => self.tokens.read.lock().await,
+            "publish" => self.tokens.publish.lock().await,
+            _ => return self.issue(purpose).await,
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Unavailable)?
+            .as_secs();
+        // 为在途请求至少保留一个完整的元数据超时窗口。
+        if let Some(token) = slot.as_ref()
+            && token.exp > now + 30
+        {
+            return Ok(token.value.to_string());
+        }
+        let value = self.issue(purpose).await?;
+        *slot = expiration(&value).map(|exp| Bearer {
+            value: Zeroizing::new(value.clone()),
+            exp,
+        });
+        Ok(value)
+    }
+
+    async fn issue(&self, purpose: &str) -> Result<String, MetadataError> {
         #[derive(Deserialize)]
         struct Token {
             value: String,
@@ -156,6 +219,15 @@ impl MetadataClient {
         fingerprint: &str,
         public_key: &str,
     ) -> Result<PublicationState, MetadataError> {
+        if let Some(queue) = &self.queue {
+            return queue
+                .send(BatchItem::Prepare {
+                    store_hash,
+                    fingerprint: fingerprint.to_owned(),
+                    public_key: public_key.to_owned(),
+                })
+                .await;
+        }
         self.call(
             "/v1/prepare",
             "publish",
@@ -185,6 +257,14 @@ impl MetadataClient {
         evidence: OfficialEvidence,
         fingerprint: String,
     ) -> Result<PublicationState, MetadataError> {
+        if let Some(queue) = &self.queue {
+            return queue
+                .send(BatchItem::Official {
+                    evidence,
+                    fingerprint,
+                })
+                .await;
+        }
         self.call(
             "/v1/official",
             "publish",
@@ -202,6 +282,14 @@ impl MetadataClient {
         entry: IndexEntry,
         manifest_digest: NarDigest,
     ) -> Result<PublicationState, MetadataError> {
+        if let Some(queue) = &self.queue {
+            return queue
+                .send(BatchItem::Private {
+                    entry: Box::new(entry),
+                    manifest_digest,
+                })
+                .await;
+        }
         let request = PublishRequest {
             identity: self.identity.clone(),
             entry,

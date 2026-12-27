@@ -2,8 +2,9 @@
 use nixcache_core::{
     NarDigest, StoreHash,
     metadata::{
-        BuildIdentity, ConflictDiagnostic, LookupRequest, OfficialEvidence, OfficialRequest,
-        PrepareRequest, PublicationState, PublishRequest, Published, verified_content,
+        BATCH_LIMIT, BatchError, BatchItem, BatchResult, BuildIdentity, ConflictDiagnostic,
+        LookupRequest, OfficialEvidence, OfficialRequest, PrepareRequest, PublicationBatch,
+        PublicationState, PublishRequest, Published, verified_content,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -102,7 +103,7 @@ async fn submit(
     fingerprint: &str,
     key: &str,
     mut writes: Vec<D1PreparedStatement>,
-) -> Result<Response, Failure> {
+) -> Result<PublicationState, Failure> {
     let preparing = writes.is_empty();
     writes.push(operation(db, identity, hash, fingerprint, preparing)?);
     writes.push(lookup(db, hash)?);
@@ -159,21 +160,27 @@ async fn submit(
         || private_content.is_some_and(|(_, old)| old != fingerprint)
         || official_content.is_some_and(|(_, old)| old != fingerprint)
     {
-        return Ok(Response::error("Conflict", 409)?);
+        return Err(Failure::Conflict);
     }
     let pending = decision.pending.is_some();
     if !preparing && !pending && stored.is_none() && official.is_none() {
         return Err(Service);
     }
-    let state = PublicationState {
+    Ok(PublicationState {
         published: stored,
         official,
         pending,
-    };
-    Ok(Response::from_json(&state)?.with_status(if pending { 202 } else { 200 }))
+    })
 }
 
-pub(super) async fn prepare(env: &Env, request: PrepareRequest) -> Result<Response, Failure> {
+pub(super) fn response(state: PublicationState) -> Result<Response, Failure> {
+    Ok(Response::from_json(&state)?.with_status(if state.pending { 202 } else { 200 }))
+}
+
+pub(super) async fn prepare(
+    env: &Env,
+    request: PrepareRequest,
+) -> Result<PublicationState, Failure> {
     let key = env.var("NIXCACHE_PUBLIC_KEY")?.to_string();
     if key.is_empty() || key != request.public_key {
         return Err(Denied);
@@ -211,7 +218,10 @@ pub(super) async fn status(env: &Env, identity: BuildIdentity) -> Result<Respons
     )?)
 }
 
-pub(super) async fn publish(env: &Env, request: PublishRequest) -> Result<Response, Failure> {
+pub(super) async fn publish(
+    env: &Env,
+    request: PublishRequest,
+) -> Result<PublicationState, Failure> {
     let key = env.var("NIXCACHE_PUBLIC_KEY")?.to_string();
     let (hash, fingerprint) = verified_content(&request.entry, &key).ok_or(Denied)?;
     let entry = to_string(&request.entry).map_err(|_| Service)?;
@@ -226,7 +236,10 @@ pub(super) async fn publish(env: &Env, request: PublishRequest) -> Result<Respon
     .await
 }
 
-pub(super) async fn official(env: &Env, request: OfficialRequest) -> Result<Response, Failure> {
+pub(super) async fn official(
+    env: &Env,
+    request: OfficialRequest,
+) -> Result<PublicationState, Failure> {
     let (hash, fingerprint) = request.evidence.verify().ok_or(Denied)?;
     if fingerprint != request.fingerprint {
         // 已验签的官方内容与本地声明不一致。只保存冲突，不能让双方任一内容生效。
@@ -254,7 +267,7 @@ pub(super) async fn official(env: &Env, request: OfficialRequest) -> Result<Resp
         if !result.success() {
             return Err(Service);
         }
-        return Ok(Response::error("Conflict", 409)?);
+        return Err(Failure::Conflict);
     }
     let entry = to_string(&OfficialEntry {
         narinfo_meta: request.evidence,
@@ -270,7 +283,7 @@ async fn stage(
     fingerprint: &str,
     entry: String,
     manifest: Option<NarDigest>,
-) -> Result<Response, Failure> {
+) -> Result<PublicationState, Failure> {
     let key = env.var("NIXCACHE_PUBLIC_KEY")?.to_string();
     let db = env.d1("DB")?;
     let values = [
@@ -330,4 +343,67 @@ pub(super) async fn close(env: &Env, identity: BuildIdentity) -> Result<Response
         return Err(Service);
     }
     Ok(Response::from_json(&())?)
+}
+
+// 同一批只用一份短期身份。各项沿用单独的冲突诊断和生效事务，坏签名不能连累其他项。
+pub(super) async fn batch(env: &Env, request: PublicationBatch) -> Result<Response, Failure> {
+    if !(1..=BATCH_LIMIT).contains(&request.items.len()) {
+        return Err(Denied);
+    }
+    let mut results: Vec<BatchResult> = Vec::with_capacity(request.items.len());
+    for item in request.items {
+        let identity = request.identity.clone();
+        let result = match item {
+            BatchItem::Prepare {
+                store_hash,
+                fingerprint,
+                public_key,
+            } => {
+                prepare(
+                    env,
+                    PrepareRequest {
+                        identity,
+                        store_hash,
+                        fingerprint,
+                        public_key,
+                    },
+                )
+                .await
+            }
+            BatchItem::Private {
+                entry,
+                manifest_digest,
+            } => {
+                publish(
+                    env,
+                    PublishRequest {
+                        identity,
+                        entry: *entry,
+                        manifest_digest,
+                    },
+                )
+                .await
+            }
+            BatchItem::Official {
+                evidence,
+                fingerprint,
+            } => {
+                official(
+                    env,
+                    OfficialRequest {
+                        identity,
+                        evidence,
+                        fingerprint,
+                    },
+                )
+                .await
+            }
+        };
+        results.push(result.map_err(|failure| match failure {
+            Failure::Conflict => BatchError::Conflict,
+            Denied => BatchError::Denied,
+            Service => BatchError::Unavailable,
+        }));
+    }
+    Ok(Response::from_json(&results)?)
 }

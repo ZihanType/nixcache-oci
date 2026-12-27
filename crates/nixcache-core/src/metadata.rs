@@ -229,3 +229,42 @@ pub struct PublicationState {
     pub official: Option<OfficialEvidence>,
     pub pending: bool,
 }
+
+// 每项至多六条 SQL。四项加轮次核对最多 26 条，余量留给其他认证检查及大引用集合。
+pub const BATCH_LIMIT: usize = 4;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationBatch {
+    pub identity: BuildIdentity,
+    pub items: Vec<BatchItem>,
+}
+
+/// 只合并请求，不改变预检、签名核验及单项事务的边界。
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum BatchItem {
+    Prepare {
+        store_hash: StoreHash,
+        fingerprint: String,
+        public_key: String,
+    },
+    Private {
+        entry: Box<IndexEntry>,
+        manifest_digest: NarDigest,
+    },
+    Official {
+        evidence: OfficialEvidence,
+        fingerprint: String,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchError {
+    Conflict,
+    Denied,
+    Unavailable,
+}
+
+pub type BatchResult = Result<PublicationState, BatchError>;

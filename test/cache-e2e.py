@@ -45,6 +45,7 @@ def digest(data):
 class Packages(BaseHTTPRequestHandler):
     failure = None
     official = {}
+    pause_upload = None
 
     def log_message(self, *args):
         pass
@@ -71,7 +72,7 @@ class Packages(BaseHTTPRequestHandler):
         if path in self.official and op == "GET":
             assert not self.headers.get("Authorization")
             return self.reply(200, self.official[path])
-        # 仅旧回执和构建通知夹具用静态签名样本。设备与新发布链始终连接本机真实 Worker。
+        # 仅旧回收夹具用静态签名样本。设备与新发布链始终连接本机真实 Worker。
         if path == "/issuer" and op == "GET":
             return self.reply(200, {"value": "local-read"})
         if path in ("/v1/index", "/v1/changes") and op == "POST":
@@ -148,6 +149,14 @@ class Packages(BaseHTTPRequestHandler):
             data = self.rfile.read(int(self.headers["Content-Length"]))
             key = digest(data)
             if part.startswith("blobs/uploads/"):
+                if self.pause_upload:
+                    started, release = self.pause_upload
+                    type(self).pause_upload = None
+                    started.set()
+                    assert release.wait(timeout=30)
+                if self.failure == "unavailable-once":
+                    type(self).failure = None
+                    return self.reply(503)
                 if self.failure == "interrupt":
                     self.close_connection = True
                     return
@@ -173,6 +182,14 @@ class Packages(BaseHTTPRequestHandler):
         data = (manifests if kind == "manifests" else blobs).get(key)
         if data is None:
             return self.reply(404)
+        if kind == "blobs" and op == "GET" and self.failure == "disconnect-read":
+            type(self).failure = None
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data[:len(data) // 2])
+            self.close_connection = True
+            return
         if kind == "blobs" and self.failure == "corrupt":
             data = data[:-1] + bytes([data[-1] ^ 1])
         if "Range" in self.headers:
@@ -208,6 +225,25 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
 
 
     assert "test-ghcr" in subprocess.check_output([binary,"--version"],env=env,text=True)
+    if mode == "--build-notifications":
+        check("init")
+        env.update(NIXCACHE_METADATA_URL=env.pop("TEST_METADATA"), NIXCACHE_PUBLIC_KEY=env.pop("TEST_PUBLIC_KEY"),
+                   NIXCACHE_SIGNING_KEY_FILE=env.pop("TEST_SIGNING_KEY"))
+        check_build_notifications(binary, env)
+        server.shutdown()
+        sys.exit(0)
+    if mode == "--stream-faults":
+        from streaming import check_faults
+        check("init")
+        check_faults(binary, env, Packages, writes)
+        server.shutdown()
+        sys.exit(0)
+    if mode == "--streaming":
+        from streaming import check_streaming
+        check("init")
+        check_streaming(binary, env, downloads, Packages)
+        server.shutdown()
+        sys.exit(0)
     if mode == "--personal":
         check("init")
         writes.clear()
@@ -496,11 +532,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         assert not record.exists() and not writes
         check("publication", "commit", "--input", plan, "--output", record)
         assert tags["cache-index"] == expected != baseline
-        writes.clear()
-        fixture.write_text(json.dumps({"key": env["NIXCACHE_PUBLIC_KEY"], "entries": []}))
-        check_build_notifications(binary, env)
         legacy.cleanup()
-        assert not writes, "仅核实构建通知不应发起任何注册表写入"
         writes.clear()
         check("publication", "commit", "--input", plan, "--output", root / "duplicate", success=False)
         assert not writes

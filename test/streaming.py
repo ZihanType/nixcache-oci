@@ -1,0 +1,228 @@
+"""用真实 Nix 构建和两个独立的空 Store 观察生产索引与 GHCR。"""
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+from tempfile import TemporaryDirectory
+import time
+from threading import Event
+
+
+def wait_for(predicate, message):
+    deadline = time.monotonic() + 15
+    while not predicate():
+        assert time.monotonic() < deadline, message
+        time.sleep(0.025)
+
+
+@contextmanager
+def proxy(binary, env, *args):
+    with socket.socket() as vacant:
+        vacant.bind(("127.0.0.1", 0))
+        port = vacant.getsockname()[1]
+
+    def query(path):
+        with closing(HTTPConnection("127.0.0.1", port, timeout=3)) as client:
+            client.request("GET", "/private/" + path)
+            return client.getresponse().status
+
+    with subprocess.Popen([binary, "proxy", "--port", str(port), "--upstream", "", *args],
+                          env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as service:
+        def ready():
+            if service.poll() is not None:
+                raise AssertionError(service.stdout.read())
+            try:
+                return query("nix-cache-info") == 200
+            except ConnectionRefusedError:
+                return False
+
+        try:
+            wait_for(ready, "代理未启动")
+            yield f"http://127.0.0.1:{port}/private", query
+        finally:
+            service.terminate()
+            output, _ = service.communicate(timeout=30)
+            assert service.returncode == 0, output
+            for value in ("/nix/store/", "private-", "sha256:", env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]):
+                assert value not in output, "代理泄露私有信息"
+
+
+def check_streaming(binary, env, downloads, packages):
+    # Linux 的 $RUNNER_TEMP 位于独立构建用户无权遍历的私有目录。
+    with TemporaryDirectory() as tmp, TemporaryDirectory(dir="/tmp") as gate:
+        root = Path(tmp)
+        # 独立 Nix 构建用户只可进入控制目录，不接触签名材料与代理会话。
+        os.chmod(gate, 0o711)
+        running, release = Path(gate) / "running", Path(gate) / "release"
+        running.touch()
+        running.chmod(0o622)
+        os.mkfifo(release)
+        release.chmod(0o644)
+        control = os.open(release, os.O_RDWR)
+        identity = root / "input-id"
+        identity.write_text("private-input-07")
+        key = env.pop("TEST_PUBLIC_KEY")
+        secret = env.pop("TEST_SIGNING_KEY")
+        env.update(GITHUB_ACTIONS="true", NIXCACHE_METADATA_URL=env.pop("TEST_METADATA"),
+                   NIXCACHE_INPUT_ID_FILE=str(identity), NIXCACHE_PUBLIC_KEY=key,
+                   NIX_CONFIG=env["NIX_CONFIG"] + "\nsandbox = false\nnarinfo-cache-negative-ttl = 0\n")
+
+        def nix(*args):
+            return subprocess.check_output(["nix", *args], env=env, cwd=root, text=True, timeout=30)
+
+        system = env["NIXCACHE_SYSTEM"] = nix("eval", "--raw", "--impure", "--expr", "builtins.currentSystem")
+        (root / "flake.nix").write_text("""
+        { outputs = { self }: let
+            item = name: script: args: builtins.derivation ({
+              inherit name;
+              system = "@system@";
+              nonce = "@nonce@";
+              builder = "/bin/sh";
+              args = [ "-c" script ];
+            } // args);
+            a = item "private-early" "echo @nonce@ > $out" {};
+          in { ci.builds = {
+            inherit a;
+            burst = item "private-burst" "echo burst > $out" {
+              inputs = builtins.genList (i: builtins.toFile ("private-src-" + toString i)
+                ("@nonce@" + toString i)) 16;
+            };
+            large = item "private-large" "/bin/dd if=/dev/zero bs=1048576 count=8 > $out; echo @nonce@ >> $out" {};
+            b = item "private-late" "echo $a > @gate@/running; read line < @gate@/release; exit 1" { inherit a; };
+          }; };
+        }
+        """.replace("@system@", system).replace("@nonce@", root.name).replace("@gate@", gate))
+
+        def dry(name):
+            return json.loads(nix("build", "--dry-run", "--offline", "--json", "--no-link", "path:.#ci.builds." + name))
+
+        early = dry("a")[0]["outputs"]["out"]
+        manifest = root / "targets.json"
+        manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
+            runAttempt=env["GITHUB_RUN_ATTEMPT"], inputId=identity.read_text(), targets=dry("b") + dry("large") + dry("burst"))))
+        session = root / "session"
+        worker = dict(env, NIXCACHE_SIGNING_KEY_FILE=secret, NIXCACHE_INPUT_ID=identity.read_text())
+        with proxy(binary, env) as (url, query), proxy(binary, worker, "--build-targets", manifest, "--build-session", session):
+            hook = (session / "hook").read_text().strip()
+            name = Path(early).name[:32] + ".narinfo"
+            assert query(name) == 404
+            reader = dict(env, HOME=tmp, XDG_CACHE_HOME=str(root / "cache"))
+
+            missing = subprocess.run(["nix", "path-info", "--store", url, early], env=reader,
+                                     capture_output=True, text=True, timeout=20)
+            assert missing.returncode != 0, "构建之前 Nix 不应能取得 A"
+
+            def copy(label):
+                downloads.clear()
+                store = f"local?root={root}/{label}"
+
+                def read(*args):
+                    subprocess.run(["nix", *args, "--option", "trusted-public-keys", key],
+                                   env=reader, check=True, timeout=40)
+
+                read("copy", "--from", url, "--to", store, early)
+                read("store", "verify", "--store", store, "--sigs-needed", "1", early)
+                assert (root / label / early.lstrip("/")).read_text().strip() == root.name
+                assert downloads, "读取必须经过 GHCR"
+
+            started, resume = Event(), Event()
+            packages.pause_upload = (started, resume)
+            nix("build", "--no-link", "--option", "post-build-hook", hook, "path:.#ci.builds.large")
+            assert started.wait(timeout=10), "大归档没有开始上传"
+            with subprocess.Popen(["nix", "build", "--no-link", "--option", "post-build-hook", hook, "path:.#ci.builds.b"],
+                                  env=env, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as build:
+                try:
+                    def executing():
+                        if build.poll() is not None:
+                            raise AssertionError(build.stderr.read())
+                        return running.read_text().strip() == early
+
+                    wait_for(executing, "后续目标没有继续构建")
+                    wait_for(lambda: query(name) == 200, "B 构建期间 A 仍不可读")
+                    copy("before")
+                    assert build.poll() is None
+                finally:
+                    resume.set()
+                    os.write(control, b"fail\n")
+                    os.close(control)
+                    build.wait(timeout=15)
+                assert build.returncode > 0
+            copy("after")
+            nix("build", "--no-link", "--option", "post-build-hook", hook, "path:.#ci.builds.burst")
+            # 返回成功要保证所有已接收的输出都有终态，且会话明细仍可供补漏和保留来源。
+            drain = [binary, "build-drain", "--build-session", session]
+            subprocess.run(drain, env=env, check=True, timeout=30)
+            summary = json.loads((session / "drained.json").read_text())
+            entries = [json.loads(row) for row in (session / "stream.jsonl").read_text().splitlines()]
+            assert len(entries) == 19 and summary["rejected"] == summary["deferred"] == 0
+            assert all(entry["outcome"] == "published" and entry["uploaded"] for entry in entries)
+            assert not any(entry["covered"] for entry in entries), "新发布不能改写启动时的覆盖率基线"
+            result, = [entry for entry in entries if entry["path"] == early]
+            assert result["observedAtMs"] <= result["startedAtMs"] <= result["uploadedAtMs"] <= result["finishedAtMs"]
+            assert summary["finishedAtMs"] >= max(e["finishedAtMs"] for e in entries)
+            assert query(name) == 200, "收尾后仍能读取生产缓存"
+            print("首次可读确认", result["finishedAtMs"] - result["observedAtMs"], "ms，排空",
+                  summary["finishedAtMs"] - summary["startedAtMs"], "ms")
+
+
+def check_faults(binary, env, packages, writes):
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        identity = root / "input-id"
+        identity.write_text("private-input-faults")
+        env.update(GITHUB_ACTIONS="true", NIXCACHE_METADATA_URL=env.pop("TEST_METADATA"),
+                   NIXCACHE_INPUT_ID_FILE=str(identity), NIXCACHE_PUBLIC_KEY=env.pop("TEST_PUBLIC_KEY"),
+                   NIXCACHE_INPUT_ID=identity.read_text(), NIXCACHE_SIGNING_KEY_FILE=env.pop("TEST_SIGNING_KEY"),
+                   NIX_CONFIG=env["NIX_CONFIG"] + "\nsandbox = false\nnarinfo-cache-negative-ttl = 0\n")
+
+        def nix(*args):
+            return subprocess.check_output(["nix", *args], env=env, cwd=root, text=True, timeout=30)
+
+        system = env["NIXCACHE_SYSTEM"] = nix("eval", "--raw", "--impure", "--expr", "builtins.currentSystem")
+        for failure, outcome in [
+            ("disconnect-read", "published"), ("unavailable-once", "published"),
+            ("interrupt", "deferred"), ("corrupt", "rejected"),
+        ]:
+            expr = """
+            builtins.derivation {
+              name = "private-@name@";
+              system = "@system@";
+              builder = "/bin/sh";
+              args = [ "-c" "echo @nonce@-@name@ > $out" ];
+            }
+            """.replace("@name@", failure).replace("@system@", system).replace("@nonce@", root.name)
+            plan = json.loads(nix("build", "--dry-run", "--offline", "--json", "--no-link", "--expr", expr))
+            manifest = root / "targets.json"
+            manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
+                runAttempt=env["GITHUB_RUN_ATTEMPT"], inputId=identity.read_text(), targets=plan)))
+            session = root / failure
+            packages.failure = None
+            with proxy(binary, env, "--build-targets", manifest, "--build-session", session) as (_, query):
+                hook = (session / "hook").read_text().strip()
+                started, resume = Event(), Event()
+                packages.pause_upload = (started, resume)
+                packages.failure = failure
+                writes.clear()
+                nix("build", "--no-link", "--option", "post-build-hook", hook, "--expr", expr)
+                path = plan[0]["outputs"]["out"]
+                try:
+                    assert started.wait(timeout=10)
+                    # 同一合法输出在归档传输尚未返回时被大量重放，构建钩子必须正常退出。
+                    subprocess.run([hook], env=dict(DRV_PATH=plan[0]["drvPath"], OUT_PATHS=(path + " ") * 1000),
+                                   check=True, timeout=3)
+                finally:
+                    resume.set()
+                result = subprocess.run([binary, "build-drain", "--build-session", session], env=env,
+                                        capture_output=True, text=True, timeout=20)
+                assert (result.returncode != 0) == (outcome == "rejected"), result.stderr
+                assert path not in result.stderr + result.stdout
+                record, = [json.loads(row) for row in (session / "stream.jsonl").read_text().splitlines()]
+                assert record["outcome"] == outcome, record["outcome"]
+                assert query(Path(path).name[:32] + ".narinfo") == (200 if outcome == "published" else 404)
+                if outcome == "deferred":
+                    assert json.loads((session / "drained.json").read_text())["deferred"] == 1
+                if outcome == "rejected":
+                    assert len([p for op, p in writes if op == "PUT" and "/blobs/uploads/" in p]) == 1

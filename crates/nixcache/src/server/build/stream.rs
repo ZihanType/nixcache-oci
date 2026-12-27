@@ -1,0 +1,176 @@
+//! 入队只认已核实的内存事件。上传明细供收尾核对来源，不可据此授权路径。
+use std::{fs::File, io::Write, time::Duration};
+
+use futures_util::{StreamExt, stream};
+use nixcache_core::NarDigest;
+use serde::{Deserialize, Serialize};
+use serde_json::to_vec;
+use tokio::{
+    sync::mpsc::{Receiver, Sender, channel},
+    time::sleep,
+    try_join,
+};
+
+use super::{AuthorizedOutput, BuildSession, ProxyError, now};
+use crate::{
+    metadata::MetadataError,
+    nix::{ParallelExportConfig, STORE_PATH_BATCH_SIZE},
+    publish::{PreparedPublication, PublishError, Publisher},
+};
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Summary {
+    pub(super) started_at_ms: u128,
+    pub(super) finished_at_ms: u128,
+    pub(super) rejected: usize,
+    deferred: usize,
+    pending: usize,
+    published: usize,
+    official: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Outcome {
+    Published,
+    Official,
+    Pending,
+    Deferred,
+    Rejected,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Record {
+    path: String,
+    covered: bool,
+    observed_at_ms: u128,
+    started_at_ms: u128,
+    uploaded_at_ms: Option<u128>,
+    finished_at_ms: u128,
+    uploaded: Option<NarDigest>,
+    outcome: Outcome,
+}
+
+fn append(file: &mut File, data: &impl Serialize) -> Result<(), ProxyError> {
+    let mut line = to_vec(data).map_err(|_| BuildSession)?;
+    line.push(b'\n');
+    file.write_all(&line).map_err(|_| BuildSession)
+}
+
+async fn record(mut entries: Receiver<Record>, mut file: File) -> Result<Summary, ProxyError> {
+    let mut summary = Summary::default();
+    while let Some(entry) = entries.recv().await {
+        append(&mut file, &entry)?;
+        match entry.outcome {
+            Outcome::Deferred => summary.deferred += 1,
+            Outcome::Rejected => summary.rejected += 1,
+            Outcome::Pending => summary.pending += 1,
+            Outcome::Published => summary.published += 1,
+            Outcome::Official => summary.official += 1,
+        }
+    }
+    Ok(summary)
+}
+
+pub(super) async fn consume(
+    mut events: Receiver<AuthorizedOutput>,
+    mut report: File,
+    records: File,
+    publisher: Publisher,
+) -> Result<Summary, ProxyError> {
+    let (small, ordinary) = channel(STORE_PATH_BATCH_SIZE);
+    let (large, bulky) = channel(STORE_PATH_BATCH_SIZE);
+    let (done, results) = channel(STORE_PATH_BATCH_SIZE);
+    let route = async move {
+        while let Some(event) = events.recv().await {
+            append(&mut report, &event)?;
+            // 沿用分段读取的 8 MiB 分界。此处压缩前只有原始大小，保守限制大归档的内存峰值。
+            let queue = if event.item.nar_size >= 8 * 1024 * 1024 {
+                &large
+            } else {
+                &small
+            };
+            queue.send(event).await.map_err(|_| BuildSession)?;
+        }
+        Ok(())
+    };
+    // 每台机器单独给大归档保留一路，不能让它占满全部导出槽位。并发依据见 Worker README。
+    let (_, _, _, summary) = try_join!(
+        route,
+        upload(
+            ordinary,
+            &publisher,
+            ParallelExportConfig::default_concurrency(),
+            done.clone()
+        ),
+        upload(bulky, &publisher, 1, done),
+        record(results, records),
+    )?;
+    Ok(summary)
+}
+
+async fn upload(
+    mut events: Receiver<AuthorizedOutput>,
+    publisher: &Publisher,
+    concurrency: usize,
+    done: Sender<Record>,
+) -> Result<(), ProxyError> {
+    let mut uploads = stream::poll_fn(move |cx| events.poll_recv(cx))
+        .map(|event| publish(event, publisher))
+        .buffer_unordered(concurrency);
+    while let Some(result) = uploads.next().await {
+        done.send(result?).await.map_err(|_| BuildSession)?;
+    }
+    Ok(())
+}
+
+async fn publish(event: AuthorizedOutput, publisher: &Publisher) -> Result<Record, ProxyError> {
+    let started_at_ms = now()?;
+    let path = event.item.path.clone();
+    let mut uploaded = None;
+    let mut uploaded_at_ms = None;
+    // 归档传输只在连接中断、限流和服务故障时重试。与导出器共用两次重试上限。
+    let mut backoff = [2, 4].into_iter();
+    let prepared = loop {
+        let attempt = publisher.prepare_item(event.item.clone()).await;
+        if matches!(attempt, Err(PublishError::Archive))
+            && let Some(seconds) = backoff.next()
+        {
+            sleep(Duration::from_secs(seconds)).await;
+            continue;
+        }
+        break attempt;
+    };
+    let result = match prepared {
+        Ok((expected, item)) => {
+            if let PreparedPublication::Private(entry, _) = &item {
+                // 即使随后提交的响应丢失，也不能将这次上传改记为收尾命中。
+                uploaded = Some(entry.nar_digest.clone());
+                uploaded_at_ms = Some(now()?);
+            }
+            publisher.submit(expected, item).await
+        }
+        Err(error) => Err(error),
+    };
+    let outcome = match result {
+        Ok(state) if state.pending => Outcome::Pending,
+        Ok(state) if state.official.is_some() => Outcome::Official,
+        Ok(_) => Outcome::Published,
+        Err(PublishError::Archive | PublishError::Metadata(MetadataError::Unavailable)) => {
+            Outcome::Deferred
+        }
+        Err(_) => Outcome::Rejected,
+    };
+    Ok(Record {
+        path,
+        observed_at_ms: event.observed_at_ms,
+        covered: event.covered,
+        started_at_ms,
+        uploaded_at_ms,
+        uploaded,
+        finished_at_ms: now()?,
+        outcome,
+    })
+}

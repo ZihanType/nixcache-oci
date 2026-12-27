@@ -10,7 +10,7 @@ use nixcache_core::{
     validate_store_path,
 };
 use nixcache_ghcr::{
-    OciClient, RegistryCredentials, ReqwestTransport, create_tokio_reqwest_client,
+    OciClient, OciError, RegistryCredentials, ReqwestTransport, create_tokio_reqwest_client,
 };
 use serde::Serialize;
 use serde_json::to_writer;
@@ -18,10 +18,11 @@ use thiserror::Error;
 
 use self::PublishError::{Archive, Configuration, Integrity, PrivatePackage};
 use crate::{
+    BuilderError,
     env::Env,
     init::check_private_package,
     metadata::{MetadataClient, MetadataError},
-    nix::{NixCli, ParallelExporter, official},
+    nix::{NixCli, ParallelExporter, exporter::transient, filter::NixPathInfoItem, official},
     options::{OciTargetArgs, SigningKeyArgs},
     publication::archives::verify_uploaded,
     receipt::{content, trust, verify_private},
@@ -39,6 +40,22 @@ pub enum PublishError {
     Integrity,
     #[error(transparent)]
     Metadata(#[from] MetadataError),
+}
+
+fn archive_error(error: BuilderError) -> PublishError {
+    match error {
+        BuilderError::Oci(oci) if transient(&oci) => Archive,
+        // 校验下载时 StreamReader 以 io::Error 包装连接中断。只重试可确认的网络错误。
+        BuilderError::Io(io)
+            if io
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<OciError>())
+                .is_some_and(transient) =>
+        {
+            Archive
+        }
+        _ => Integrity,
+    }
 }
 
 /// 后台任务可立即并发上传，只把核实完成的元数据留给小批提交。
@@ -64,11 +81,6 @@ impl Publisher {
             return Err(Configuration);
         }
         let metadata = MetadataClient::from_actions(input)?;
-        let signing_key = signing.resolve_signing_key_str().ok_or(Configuration)?;
-        let key = trust(Some(&signing_key)).await.map_err(|_| Configuration)?;
-        if Env::get("NIXCACHE_PUBLIC_KEY").as_ref() != Some(&key) {
-            return Err(Configuration);
-        }
         let credentials = RegistryCredentials::with_username(
             Env::get("GITHUB_ACTOR").ok_or(Configuration)?,
             Env::get("GITHUB_TOKEN").ok_or(Configuration)?,
@@ -81,6 +93,22 @@ impl Publisher {
         let oci =
             create_tokio_reqwest_client(&registry, &repo, credentials, true, Default::default())
                 .map_err(|_| Configuration)?;
+        Self::with_clients(metadata, oci, signing).await
+    }
+
+    pub(crate) async fn with_clients(
+        metadata: MetadataClient,
+        oci: OciClient<ReqwestTransport>,
+        signing: &SigningKeyArgs,
+    ) -> Result<Self, PublishError> {
+        if Env::get_bool("GITHUB_ACTIONS") != Some(true) || oci.repo() != metadata.identity().repo {
+            return Err(Configuration);
+        }
+        let signing_key = signing.resolve_signing_key_str().ok_or(Configuration)?;
+        let key = trust(Some(&signing_key)).await.map_err(|_| Configuration)?;
+        if Env::get("NIXCACHE_PUBLIC_KEY").as_ref() != Some(&key) {
+            return Err(Configuration);
+        }
         check_private_package(&oci)
             .await
             .map_err(|_| PrivatePackage)?;
@@ -99,7 +127,7 @@ impl Publisher {
             .retention()
             .ensure_nar(&entry.nar_digest, size, true)
             .await
-            .map_err(|_| Archive)?;
+            .map_err(|err| archive_error(err.into()))?;
         NarDigest::parse(&archive.manifest_digest).map_err(|_| Integrity)
     }
 
@@ -107,7 +135,7 @@ impl Publisher {
         &self,
         path: &str,
     ) -> Result<(String, PreparedPublication), PublishError> {
-        let hash = validate_store_path(path).map_err(|_| Integrity)?;
+        validate_store_path(path).map_err(|_| Integrity)?;
         // 必须在签名和发送归档前通过受信工作流、轮次、缓存包和来源检查。
         let mut items = NixCli
             .get_path_infos_typed(&[path.to_owned()])
@@ -116,6 +144,15 @@ impl Publisher {
         if items.len() != 1 || items[0].path != path {
             return Err(Integrity);
         }
+        self.prepare_item(items.remove(0)).await
+    }
+
+    pub(crate) async fn prepare_item(
+        &self,
+        item: NixPathInfoItem,
+    ) -> Result<(String, PreparedPublication), PublishError> {
+        let hash = validate_store_path(&item.path).map_err(|_| Integrity)?;
+        let mut items = [item];
         let expected = content(&items[0]).map_err(|_| Integrity)?;
         let state = self.metadata.prepare(hash, &expected, &self.key).await?;
         if state.pending || state.published.is_some() || state.official.is_some() {
@@ -152,7 +189,7 @@ impl Publisher {
             Some(origin),
         )
         .await
-        .map_err(|_| Archive)?;
+        .map_err(archive_error)?;
         let entry = exported.index_entry;
         if verified_content(&entry, &self.key).ok_or(Integrity)?.1 != expected {
             return Err(Integrity);
@@ -160,7 +197,7 @@ impl Publisher {
         let manifest = self.verify_archive(&entry).await?;
         verify_uploaded(&self.oci, &entry)
             .await
-            .map_err(|_| Archive)?;
+            .map_err(archive_error)?;
         Ok((
             expected,
             PreparedPublication::Private(Box::new(entry), manifest),
@@ -169,6 +206,14 @@ impl Publisher {
 
     pub async fn publish(&self, path: &str) -> Result<PublicationState, PublishError> {
         let (expected, prepared) = self.prepare_upload(path).await?;
+        self.submit(expected, prepared).await
+    }
+
+    pub(crate) async fn submit(
+        &self,
+        expected: String,
+        prepared: PreparedPublication,
+    ) -> Result<PublicationState, PublishError> {
         let state = match prepared {
             PreparedPublication::Existing(state) => return Ok(*state),
             PreparedPublication::Official(evidence) => {

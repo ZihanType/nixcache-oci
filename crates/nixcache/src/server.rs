@@ -1,5 +1,6 @@
 #[cfg(not(unix))]
 use std::future;
+
 use std::{
     collections::HashMap,
     error::Error,
@@ -14,8 +15,10 @@ use axum::Extension;
 use nixcache_core::{IndexEntry, StoreHash};
 use nixcache_ghcr::{OciClient, ReqwestTransport, create_tokio_reqwest_client};
 use reqwest::{Client, redirect::Policy};
+
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
+
 use tokio::{net::TcpListener, signal::ctrl_c};
 use tracing::{info, warn};
 
@@ -32,7 +35,7 @@ use crate::{
 #[cfg(unix)]
 mod build;
 #[cfg(unix)]
-pub use build::notify_nix_build;
+pub use build::{drain, notify_nix_build};
 
 mod download;
 mod error;
@@ -83,6 +86,11 @@ pub struct Args {
     #[cfg(unix)]
     #[arg(long, requires = "build_targets", conflicts_with = "personal")]
     build_session: Option<PathBuf>,
+
+    /// 仅 CI 会话允许通过标准输入交付签名材料，不放入钩子或构建环境。
+    #[cfg(unix)]
+    #[arg(long, requires = "build_targets", conflicts_with = "personal")]
+    signing_key_stdin: bool,
 
     /// 仅监听本机，分别访问 Worker 和 GHCR，生成独立的本地 netrc
     #[arg(long, conflicts_with = "github_token")]
@@ -259,6 +267,12 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
 
     info!("启动缓存代理，上游数量 {}", upstream_caches.len());
 
+    #[cfg(unix)]
+    let uploading = args.build_targets.is_some();
+
+    #[cfg(not(unix))]
+    let uploading = false;
+
     let mut official = Client::builder().redirect(Policy::none());
     let oci = if args.segments.is_some() {
         // 分段使用独立的 HTTP/1.1 连接，避免 HTTP/2 单连接中断牵连所有分段。
@@ -281,7 +295,7 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
             &registry,
             &repo,
             credentials.clone(),
-            false,
+            uploading,
             Default::default(),
         )?
     };
@@ -305,7 +319,9 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
 
     #[cfg(unix)]
     let builds = match (args.build_targets, args.build_session) {
-        (Some(targets), Some(dir)) => Some(build::start(&targets, &dir, &state.repo).await?),
+        (Some(targets), Some(dir)) => {
+            Some(build::start(&targets, &dir, &state, args.signing_key_stdin).await?)
+        }
         _ => None,
     };
 

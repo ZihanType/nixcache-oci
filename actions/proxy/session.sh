@@ -8,6 +8,16 @@ port=${NIXCACHE_PORT:-37515}
 export NIXCACHE_PROXY_URL="http://127.0.0.1:$port"
 state="$RUNNER_TEMP/nixcache-proxy.pid"
 log="$RUNNER_TEMP/nixcache-proxy.log"
+session="$RUNNER_TEMP/nixcache-build"
+
+drain_proxy() {
+  if [[ -s "$session/drained.json" ]]; then
+    # capture 已排空时不再尝试连接已经关闭的构建通道。
+    jq -e '.rejected == 0' "$session/drained.json" >/dev/null
+  else
+    nixcache build-drain --build-session "$session"
+  fi
+}
 
 stop_proxy() {
   if [[ -f "$state" ]]; then
@@ -24,8 +34,8 @@ stop_proxy() {
 
 wait_for_proxy() {
   local process_id="$1" url="$2"
-  # 启动后最多检查 30 秒，只请求回环地址。
-  for _ in {1..30}; do
+  # 完整基线分页验签与本地派生图登记可能较慢，给冷启动最多五分钟。
+  for _ in {1..300}; do
     if ! kill -0 "$process_id" 2>/dev/null; then break; fi
     if curl --silent --fail --max-time 1 "$url/nix-cache-info" | tr -d '\r' | grep -qx 'StoreDir: /nix/store'; then return; fi
     sleep 1
@@ -34,6 +44,8 @@ wait_for_proxy() {
 }
 
 start_proxy() {
+  local signing_key=${NIXCACHE_PROXY_SIGNING_KEY-}
+  unset NIXCACHE_PROXY_SIGNING_KEY
   : "${GITHUB_TOKEN:?需要 OCI 读取凭据}"
   : "${NIXCACHE_REPO:?需要 OCI 命名空间}"
   if [[ -f "$state" ]] || curl --silent --fail --max-time 1 "$NIXCACHE_PROXY_URL/nix-cache-info" > /dev/null 2>&1; then
@@ -47,14 +59,20 @@ start_proxy() {
       echo '启用构建通知需要同时提供本轮目标清单和输入标识文件。' >&2
       return 1
     fi
+    : "${signing_key:?启用后台上传需要签名密钥}"
     NIXCACHE_INPUT_ID=$(<"$NIXCACHE_INPUT_ID_FILE")
-    export NIXCACHE_BUILD_SESSION="$RUNNER_TEMP/nixcache-build"
-    set -- --build-targets "$NIXCACHE_BUILD_TARGETS" --build-session "$NIXCACHE_BUILD_SESSION"
+    export NIXCACHE_BUILD_SESSION="$session"
+    mkdir -p "$RUNNER_TEMP/nixcache-uploads"
+    export NIXCACHE_UPLOAD_JOURNAL="$RUNNER_TEMP/nixcache-uploads/stream.jsonl"
+    set -- --build-targets "$NIXCACHE_BUILD_TARGETS" --build-session "$session" --signing-key-stdin
+  elif [[ -n "$signing_key" ]]; then
+    echo '只读代理不能接收签名密钥。' >&2
+    return 1
   fi
-  NIXCACHE_INPUT_ID="${NIXCACHE_INPUT_ID-}" nixcache proxy --repo "$NIXCACHE_REPO" "$@" \
+  REGISTRY_USERNAME="${REGISTRY_USERNAME:-${GITHUB_ACTOR-}}" NIXCACHE_INPUT_ID="${NIXCACHE_INPUT_ID-}" nixcache proxy --repo "$NIXCACHE_REPO" "$@" \
     --listen 127.0.0.1 --port "$port" \
     --upstream "${NIXCACHE_PROXY_UPSTREAM-}" \
-    > "$log" 2>&1 &
+    <<< "$signing_key" > "$log" 2>&1 &
   backend_pid=$!
   printf '%s\n' "$backend_pid" > "$state"
   if wait_for_proxy "$backend_pid" "$NIXCACHE_PROXY_URL"; then
@@ -72,7 +90,13 @@ start_proxy() {
 
 case "${1-}" in
   start) start_proxy ;;
-  stop) stop_proxy ;;
+  drain) drain_proxy ;;
+  stop)
+    status=0
+    if [[ -s "$session/hook" && -f "$state" ]]; then drain_proxy || status=$?; fi
+    stop_proxy
+    exit "$status"
+    ;;
   run)
     shift
     [[ $# -gt 0 ]] || { echo '缺少代理会话内执行的命令。' >&2; exit 1; }
@@ -82,8 +106,11 @@ case "${1-}" in
     trap 'exit 143' TERM
     # 递归闭包会同时查询大量元数据，libcurl 将连接队列等待也计入连接超时。
     # 命令会话保留原有配置，给排队连接最多两分钟；并发上限和空闲超时不变。
-    export NIX_CONFIG="${NIX_CONFIG-}"$'\nconnect-timeout = 120'
-    "$@"
+    export NIX_CONFIG="${NIX_CONFIG-}"$'\nconnect-timeout = 120\nnarinfo-cache-negative-ttl = 0'
+    status=0
+    "$@" || status=$?
+    if [[ -n "${NIXCACHE_BUILD_TARGETS-}" ]]; then drain_proxy; fi
+    exit "$status"
     ;;
-  *) echo '用法：proxy-session.sh start|stop|run <命令及参数>' >&2; exit 1 ;;
+  *) echo '用法：proxy-session.sh start|drain|stop|run <命令及参数>' >&2; exit 1 ;;
 esac

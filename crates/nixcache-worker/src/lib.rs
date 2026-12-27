@@ -5,8 +5,9 @@ mod publication;
 use nixcache_core::{
     StoreHash,
     metadata::{
-        BuildIdentity, Change, ChangesPage, ChangesRequest, IndexPage, IndexRequest, LookupRequest,
-        OfficialRequest, PrepareRequest, PublishRequest, Reader, device_verifier,
+        BATCH_LIMIT, BuildIdentity, Change, ChangesPage, ChangesRequest, IndexPage, IndexRequest,
+        LookupRequest, OfficialRequest, PrepareRequest, PublicationBatch, PublishRequest, Reader,
+        device_verifier,
     },
 };
 use serde::Deserialize;
@@ -18,6 +19,7 @@ use self::Failure::{Denied, Service};
 enum Failure {
     Denied,
     Service,
+    Conflict,
 }
 
 impl From<Error> for Failure {
@@ -142,6 +144,7 @@ async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
             4096
         }
         "/v1/publish" | "/v1/prepare" | "/v1/official" => 256 * 1024,
+        "/v1/batch" => BATCH_LIMIT * 256 * 1024,
         _ => return Ok(Response::error("Not found", 404)?),
     };
     let length = req
@@ -157,10 +160,15 @@ async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
     if Some(bytes.len()) != length {
         return Err(Denied);
     }
+    if route == "/v1/batch" {
+        let body: PublicationBatch = from_slice(&bytes).map_err(|_| Denied)?;
+        oidc::authorize(&req, &env, &body.identity, "publish").await?;
+        return publication::batch(&env, body).await;
+    }
     if route == "/v1/prepare" {
         let body: PrepareRequest = from_slice(&bytes).map_err(|_| Denied)?;
         oidc::authorize(&req, &env, &body.identity, "publish").await?;
-        return publication::prepare(&env, body).await;
+        return publication::response(publication::prepare(&env, body).await?);
     }
     if route == "/v1/publish-close" {
         let identity: BuildIdentity = from_slice(&bytes).map_err(|_| Denied)?;
@@ -175,12 +183,12 @@ async fn dispatch(mut req: Request, env: Env) -> Result<Response, Failure> {
     if route == "/v1/official" {
         let body: OfficialRequest = from_slice(&bytes).map_err(|_| Denied)?;
         oidc::authorize(&req, &env, &body.identity, "publish").await?;
-        return publication::official(&env, body).await;
+        return publication::response(publication::official(&env, body).await?);
     }
     if route == "/v1/publish" {
         let body: PublishRequest = from_slice(&bytes).map_err(|_| Denied)?;
         oidc::authorize(&req, &env, &body.identity, "publish").await?;
-        return publication::publish(&env, body).await;
+        return publication::response(publication::publish(&env, body).await?);
     }
     if route == "/v1/changes" {
         let body: ChangesRequest = from_slice(&bytes).map_err(|_| Denied)?;
@@ -203,6 +211,7 @@ async fn main(req: Request, env: Env, _: Context) -> Result<Response> {
         Ok(response) => response,
         Err(Denied) => Response::error("Unauthorized", 401)?,
         Err(Service) => Response::error("Unavailable", 503)?,
+        Err(Failure::Conflict) => Response::error("Conflict", 409)?,
     };
     response
         .headers()

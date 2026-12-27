@@ -126,6 +126,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
             probe_only,
         } => verify(&receipt, &from, &to, probe_only).await?,
         Commands::Proxy(args) => server::run(args).await?,
+        #[cfg(unix)]
+        Commands::BuildDrain { build_session } => server::drain(&build_session).await?,
         Commands::Init { oci, auth } => {
             let (repo, registry, credentials) = oci.authenticated(&auth).await?;
             initialize_cache(&registry, &repo, credentials).await?;

@@ -31,7 +31,7 @@ use crate::{
     },
 };
 
-fn transient(error: &OciError) -> bool {
+pub(crate) fn transient(error: &OciError) -> bool {
     match error {
         OciError::Transport(
             TransportError::Timeout { .. }
@@ -39,6 +39,7 @@ fn transient(error: &OciError) -> bool {
             | TransportError::Io(_),
         ) => true,
         OciError::BlobCheckFailed(status)
+        | OciError::BlobDownloadFailed(status)
         | OciError::BlobUploadFailed(status)
         | OciError::ManifestFetchFailed(status)
         | OciError::ManifestPushFailed(status)

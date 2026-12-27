@@ -22,7 +22,7 @@ struct Current {
 }
 
 pub(super) struct LiveIndex {
-    client: Option<ReadClient>,
+    pub(super) client: Option<ReadClient>,
     pub(super) key: String,
     pub(super) baseline: Arc<Entries>,
     current: ArcSwap<Current>,

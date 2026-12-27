@@ -5,7 +5,7 @@ use std::{
     path::Path,
 };
 
-use nixcache_core::validate_store_path;
+use nixcache_core::{metadata::BuildIdentity, validate_store_path};
 use serde::Deserialize;
 use serde_json::from_slice;
 use tokio::{fs::read, process::Command};
@@ -73,15 +73,16 @@ fn full_path(path: &str) -> Result<String, ProxyError> {
 }
 
 impl Graph {
-    pub(super) async fn load(targets: &Path, repo: &str) -> Result<Self, ProxyError> {
+    pub(super) async fn load(targets: &Path, identity: &BuildIdentity) -> Result<Self, ProxyError> {
         let plan: Plan = from_slice(&read(targets).await.map_err(|_| BuildSession)?)
             .map_err(|_| BuildSession)?;
         if Env::get("GITHUB_ACTIONS").as_deref() != Some("true")
-            || repo != plan.repo
+            || identity.repo != plan.repo
+            || BuildIdentity::input_hash(plan.input_id.as_bytes()) != identity.input_hash
             || Env::get("NIXCACHE_SYSTEM").as_deref() != Some(&plan.system)
             || Env::get("NIXCACHE_INPUT_ID").as_deref() != Some(&plan.input_id)
-            || Env::get("GITHUB_RUN_ID").as_deref() != Some(&plan.run_id)
-            || Env::get("GITHUB_RUN_ATTEMPT").as_deref() != Some(&plan.run_attempt)
+            || identity.run_id != plan.run_id
+            || identity.run_attempt != plan.run_attempt
             || plan.run_id.parse::<u64>().unwrap_or_default() == 0
             || plan.run_attempt.parse::<u64>().unwrap_or_default() == 0
         {

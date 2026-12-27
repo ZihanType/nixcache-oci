@@ -2,43 +2,73 @@
 use std::{
     collections::HashSet,
     env,
-    fs::{DirBuilder, File, rename, write},
-    io::{ErrorKind, Write},
+    fs::{DirBuilder, File, read_to_string, rename, write},
+    io::{ErrorKind, Read, copy, stdin},
     iter::once,
     os::unix::{
         fs::{DirBuilderExt, symlink},
         net::UnixDatagram as Sender,
     },
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use nixcache_core::metadata::verified_content;
 use serde::Serialize;
 use serde_json::to_vec;
-use tempfile::tempdir;
+use tempfile::{NamedTempFile, tempdir};
 use tokio::{
-    net::UnixDatagram,
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixDatagram, UnixListener, UnixStream},
     spawn,
     sync::{
         mpsc::{Receiver, Sender as Queue, channel},
         oneshot,
     },
     task::JoinHandle,
+    time::timeout,
     try_join,
 };
 
-use super::ProxyError::{self, BuildSession};
+use super::{
+    AppState, LiveIndex,
+    ProxyError::{self, BuildSession},
+};
 use crate::{
+    metadata::ReadClient,
     nix::{NixCli, STORE_PATH_BATCH_SIZE, filter::NixPathInfoItem},
+    options::SigningKeyArgs,
+    publish::Publisher,
     receipt::content,
 };
 
 mod graph;
+mod stream;
 
 use graph::Graph;
 
 const HOOK: &str = "post-build-hook";
 const NOTIFY: &str = "notify";
+const DRAIN: &str = "drain";
+
+fn now() -> Result<u128, ProxyError> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| BuildSession)?
+        .as_millis())
+}
+
+/// 私有会话套接字只接受排空请求，不提供路径输入或签名接口。十分钟后拒绝无限期等待。
+pub async fn drain(dir: &Path) -> Result<(), ProxyError> {
+    let hook = PathBuf::from(read_to_string(dir.join("hook")).map_err(|_| BuildSession)?);
+    let mut socket = UnixStream::connect(hook.with_file_name(DRAIN))
+        .await
+        .map_err(|_| BuildSession)?;
+    match timeout(Duration::from_mins(10), socket.read_u8()).await {
+        Ok(Ok(1)) => Ok(()),
+        _ => Err(BuildSession),
+    }
+}
 
 // 在创建 Tokio 运行时、解析命令参数和读取任何凭据之前处理 daemon 的钩子调用。
 // 一个数据报对应一对路径，避免多输出通知超过系统限制。忙碌或失联时由收尾核对补漏。
@@ -77,8 +107,35 @@ impl Session {
     }
 }
 
-pub(super) async fn start(targets: &Path, dir: &Path, repo: &str) -> Result<Session, ProxyError> {
-    let graph = Graph::load(targets, repo).await?;
+pub(super) async fn start(
+    targets: &Path,
+    dir: &Path,
+    state: &AppState,
+    signing_key_stdin: bool,
+) -> Result<Session, ProxyError> {
+    let Some(ReadClient::Actions(client)) = &state.index.live.client else {
+        return Err(BuildSession);
+    };
+    let graph = Graph::load(targets, client.identity()).await?;
+    // nix store sign 需要文件名。只在本机保留权限为 0600 的临时文件，排空时一并释放。
+    let secret = if signing_key_stdin {
+        let mut key = NamedTempFile::new().map_err(|_| BuildSession)?;
+        // Nix Ed25519 密钥为带名称的单行文本，只需预留一个 4 KiB 页面。
+        let size = copy(&mut stdin().take(4097), &mut key).map_err(|_| BuildSession)?;
+        if !(1..=4096).contains(&size) {
+            return Err(BuildSession);
+        }
+        Some(key)
+    } else {
+        None
+    };
+    let signing = SigningKeyArgs {
+        signing_key_file: secret.as_ref().map(|key| key.path().into()),
+    };
+    let publisher =
+        Publisher::with_clients(client.clone().batched(), state.oci_client.clone(), &signing)
+            .await
+            .map_err(|_| BuildSession)?;
     DirBuilder::new()
         .mode(0o700)
         .create(dir)
@@ -86,22 +143,41 @@ pub(super) async fn start(targets: &Path, dir: &Path, repo: &str) -> Result<Sess
     // 每次启动使用独立的随机入口，旧钩子不能把上轮通知交给新代理。
     let endpoint = tempdir().map_err(|_| BuildSession)?;
     let hook = endpoint.path().join(HOOK);
+    let control = UnixListener::bind(endpoint.path().join(DRAIN)).map_err(|_| BuildSession)?;
     let socket = UnixDatagram::bind(endpoint.path().join(NOTIFY)).map_err(|_| BuildSession)?;
     symlink(env::current_exe().map_err(|_| BuildSession)?, &hook).map_err(|_| BuildSession)?;
     let report = File::create_new(dir.join("authorized.jsonl")).map_err(|_| BuildSession)?;
+    let records = File::create_new(dir.join("stream.jsonl")).map_err(|_| BuildSession)?;
+    let dir = dir.to_owned();
     write(dir.join(".hook"), hook.as_os_str().as_encoded_bytes()).map_err(|_| BuildSession)?;
     rename(dir.join(".hook"), dir.join("hook")).map_err(|_| BuildSession)?;
     let (stop, finished) = oneshot::channel();
     // 每个阶段只缓冲一次批量 Store 查询的路径数。钩子在系统数据报缓冲区满时直接返回。
     let (notify, notices) = channel(STORE_PATH_BATCH_SIZE);
     let (verified, events) = channel(STORE_PATH_BATCH_SIZE);
+    let index = state.index.live.clone();
     let work = spawn(async move {
         let _endpoint = endpoint;
-        try_join!(
-            receive(socket, finished, notify),
-            authorize(graph, notices, verified),
-            consume(events, report),
+        let ((reply, started_at_ms), _, mut summary) = try_join!(
+            receive(socket, control, finished, notify),
+            authorize(graph, &index, notices, verified),
+            stream::consume(events, report, records, publisher),
         )?;
+        drop(secret);
+        summary.started_at_ms = started_at_ms;
+        summary.finished_at_ms = now()?;
+        write(
+            dir.join(".drained"),
+            to_vec(&summary).map_err(|_| BuildSession)?,
+        )
+        .map_err(|_| BuildSession)?;
+        rename(dir.join(".drained"), dir.join("drained.json")).map_err(|_| BuildSession)?;
+        if let Some(mut reply) = reply {
+            reply
+                .write_u8(u8::from(summary.rejected == 0))
+                .await
+                .map_err(|_| BuildSession)?;
+        }
         Ok(())
     });
     Ok(Session { stop, work })
@@ -118,29 +194,35 @@ struct Notification {
 #[serde(rename_all = "camelCase")]
 struct AuthorizedOutput {
     observed_at_ms: u128,
+    covered: bool,
     #[serde(flatten)]
     item: NixPathInfoItem,
 }
 
 async fn receive(
     socket: UnixDatagram,
+    control: UnixListener,
     mut finished: oneshot::Receiver<()>,
     queue: Queue<Notification>,
-) -> Result<(), ProxyError> {
+) -> Result<(Option<UnixStream>, u128), ProxyError> {
     // 两个 Nix Store 路径（各自名称上限 211 字节）及分隔符，另留余量以识别截断。
     let mut data = [0u8; 1024];
-    let mut draining = false;
+    let mut drained = None;
     loop {
-        let received = if draining {
+        let received = if drained.is_some() {
             match socket.try_recv(&mut data) {
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return drained.ok_or(BuildSession),
                 result => result,
             }
         } else {
             tokio::select! {
                 result = socket.recv(&mut data) => result,
                 _ = &mut finished => {
-                    draining = true;
+                    drained = Some((None, now()?));
+                    continue;
+                }
+                client = control.accept() => {
+                    drained = Some((Some(client.map_err(|_| BuildSession)?.0), now()?));
                     continue;
                 }
             }
@@ -154,10 +236,7 @@ async fn receive(
             let notification = Notification {
                 drv: drv.into(),
                 output: output.into(),
-                observed_at_ms: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| BuildSession)?
-                    .as_millis(),
+                observed_at_ms: now()?,
             };
             queue.send(notification).await.map_err(|_| BuildSession)?;
         }
@@ -166,6 +245,7 @@ async fn receive(
 
 async fn authorize(
     graph: Graph,
+    index: &LiveIndex,
     mut notices: Receiver<Notification>,
     verified: Queue<AuthorizedOutput>,
 ) -> Result<(), ProxyError> {
@@ -195,31 +275,25 @@ async fn authorize(
         }
         for item in items {
             if (item.path == output || sources.contains(&item.path))
-                && content(&item).is_ok()
+                && let Ok(expected) = content(&item)
                 && seen.insert(item.path.clone())
             {
+                // 只认读取代理在构建前保存的同一内容，本轮新到达的增量不能改变覆盖率。
+                let covered = item
+                    .store_hash()
+                    .and_then(|hash| index.baseline.get(&hash))
+                    .and_then(|entry| verified_content(entry, &index.key))
+                    .is_some_and(|(_, fingerprint)| fingerprint == expected);
                 verified
                     .send(AuthorizedOutput {
                         observed_at_ms,
+                        covered,
                         item,
                     })
                     .await
                     .map_err(|_| BuildSession)?;
             }
         }
-    }
-    Ok(())
-}
-
-// 发布方直接消费已核实的内存事件。明细仅供本次会话核对，不能拿来授权另一轮。
-async fn consume(
-    mut events: Receiver<AuthorizedOutput>,
-    mut report: File,
-) -> Result<(), ProxyError> {
-    while let Some(event) = events.recv().await {
-        let mut line = to_vec(&event).map_err(|_| BuildSession)?;
-        line.push(b'\n');
-        report.write_all(&line).map_err(|_| BuildSession)?;
     }
     Ok(())
 }
