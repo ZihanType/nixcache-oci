@@ -54,6 +54,8 @@ test('甲在 B 构建期间发布 A，乙先未命中再实际复制并验签，
     if (req.url === '/v1/batch') {
       latency.push(performance.now() - start);
       assert.ok(payload.items.every(item => item.prepare || item.private || item.official));
+      assert.ok(!payload.items.some(item => item.prepare?.fingerprint.split(';')[1].endsWith('-unselected')),
+        '图外未签名依赖不能触发预检');
       if (!lost && result.status === 200 && payload.items.some(item => item.private)) {
         lost = text;
         return res.destroy();
@@ -72,7 +74,62 @@ test('甲在 B 构建期间发布 A，乙先未命中再实际复制并验签，
   latency.sort((a,b) => a - b);
   t.diagnostic(`OIDC 签发 ${issued} 次，发布请求 ${requests} 次，批次往返中位数 ${latency[latency.length >> 1]?.toFixed(1)} ms。${stdout.trim()}`);
   assert.ok(replayed, '提交响应丢失后应重交同一批元数据');
-  assert.ok(requests < 38, '19 个产物的预检与提交应能合并');
+  assert.ok(requests < 38, '仅三个构建输出和十六份源码逐项预检与提交就需要 38 次请求');
+});
+
+test('收尾补齐已知共享依赖，非环产物首次提交即可读，暖轮沿用原归档', async t => {
+  const { secret, trustedKey, issuer, url, requestToken, claims } = await fixture(t);
+  const rounds = await endpoint(t, (req, res) => {
+    claims.run_attempt = req.url.slice(1);
+    res.end();
+  });
+  let batches = 0, pending = 0, held, advanced = false;
+  const usage = {1:{read:0,written:0,peak:0}, 2:{read:0,written:0,peak:0}};
+  const gateway = await endpoint(t, async (req, res) => {
+    let text = '';
+    for await (const chunk of req) text += chunk;
+    const headers = {...req.headers};
+    if (req.url === '/v1/batch') headers['x-test-usage'] = '1';
+    const upstream = request(url + req.url, { method: req.method, headers }, async response => {
+      let body = '';
+      for await (const chunk of response) body += chunk;
+      if (req.url === '/v1/batch' && response.statusCode === 200) {
+        batches++;
+        pending += JSON.parse(body).filter(result => result.Ok?.pending).length;
+        const total = usage[claims.run_attempt];
+        const {read, written, peak} = JSON.parse(response.headers['x-test-usage']);
+        total.read += read;
+        total.written += written;
+        total.peak = Math.max(total.peak, peak);
+        // 暂扣第一组基础依赖的预检响应，只有独立分支收到回复才能放行。
+        if (claims.run_attempt === '1' && JSON.parse(text).items.some(i => i.prepare?.fingerprint.includes('-base'))) {
+          if (!held) {
+            held = Promise.withResolvers();
+            const deadline = setTimeout(() => held.resolve(), 5000);
+            await held.promise;
+            clearTimeout(deadline);
+            held.closed = true;
+          } else if (!held.closed) {
+            advanced = true;
+            held.resolve();
+          }
+        }
+      }
+      res.writeHead(response.statusCode).end(body);
+    });
+    upstream.end(text);
+  });
+  const { stdout } = await execute('python3', ['test/cache-e2e.py', process.env.NIXCACHE_BIN, '--capture-order'], {
+    env: {
+      ...process.env, ACTIONS_ID_TOKEN_REQUEST_URL: issuer + '/token?api-version=2',
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: requestToken, TEST_METADATA: gateway, TEST_ROUNDS: rounds,
+      TEST_SIGNING_KEY: secret, TEST_PUBLIC_KEY: trustedKey,
+    },
+  });
+  t.diagnostic(`两次收尾共 ${batches} 批，待发布 ${pending} 项。${stdout.trim()}`);
+  t.diagnostic(`本地 D1 发布批次的读写行和单条语句写入峰值 ${JSON.stringify(usage)}`);
+  assert.equal(pending, 0);
+  assert.ok(advanced, '一批预检受阻时，独立的基础依赖仍应推进');
 });
 
 test('传输繁忙时钩子立即返回，短暂故障可重试，持续中断留待补漏，校验错误必须失败', async t => {

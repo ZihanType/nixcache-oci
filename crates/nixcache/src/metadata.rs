@@ -31,6 +31,7 @@ mod batch;
 
 use self::{MetadataError::*, batch::Queue};
 use crate::env::Env;
+pub(crate) use batch::PUBLICATION_WINDOW;
 
 #[derive(Clone, Copy, Debug, Error)]
 pub enum MetadataError {

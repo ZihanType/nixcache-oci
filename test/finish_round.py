@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import time
 from urllib.request import urlopen
 
-from streaming import proxy
+from streaming import proxy, wait_for
 
 
 def official_fixture(nix, packages, env, root):
@@ -346,6 +346,12 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs):
         }'''.replace("@system@", original).replace("@nonce@", root.name).replace("@file@", official)
         plan = json.loads(nix("build", "--dry-run", "--offline", "--json", "--impure", "--no-link", "--expr", sample))
         with registered("official"):
+            # 官方代换没有构建后钩子。只凭登记图内的本地证据，在收尾前即应完成登记。
+            records = root / "official" / "stream.jsonl"
+            wait_for(lambda: any(json.loads(row)["outcome"] == "official"
+                                 for row in records.read_text().splitlines()), "已有官方依赖没有及时生效")
+            entry, = [json.loads(row) for row in records.read_text().splitlines()]
+            assert entry["path"] == official and not entry["built"] and not entry["uploaded"]
             report.write_text(nix("build", "--json", "--offline", "--impure", "--no-link", "--expr", sample))
             external = capture("official")
         assert external["outcomes"][Path(official).name[:32]]["kind"] == "official"

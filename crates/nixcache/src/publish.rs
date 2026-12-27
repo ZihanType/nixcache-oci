@@ -2,7 +2,7 @@
 use std::{collections::HashMap, path::Path, sync::Mutex};
 
 use nixcache_core::{
-    IndexEntry, NarDigest, OriginMetadata, SystemArch,
+    IndexEntry, NarDigest, OriginMetadata, StoreHash, SystemArch,
     metadata::{BuildIdentity, OfficialEvidence, PublicationState, Published, verified_content},
     validate_store_path,
 };
@@ -10,6 +10,7 @@ use nixcache_ghcr::{BlobTransfer, OciClient, OciError, ReqwestTransport};
 use serde::Serialize;
 use serde_json::to_writer;
 use thiserror::Error;
+use tokio::sync::Semaphore;
 
 use self::PublishError::{Archive, Configuration, Integrity, PrivatePackage};
 use crate::{
@@ -18,7 +19,10 @@ use crate::{
     env::Env,
     init::check_private_package,
     metadata::{MetadataClient, MetadataError},
-    nix::{ParallelExporter, exporter::transient, filter::NixPathInfoItem, official},
+    nix::{
+        ParallelExportConfig, ParallelExporter, exporter::transient, filter::NixPathInfoItem,
+        official,
+    },
     options::SigningKeyArgs,
     receipt::{content, trust, verify_private},
     snapshot::archives::verify_uploaded,
@@ -90,7 +94,12 @@ impl PreparedPublication {
     }
 }
 
+// 沿用分段读取的 8 MiB 分界。按原始 NAR 大小限制并发压缩与归档的内存峰值。
+pub(crate) const LARGE_NAR: u64 = 8 * 1024 * 1024;
+
 pub struct Publisher {
+    small: Semaphore,
+    large: Semaphore,
     transfers: Mutex<HashMap<String, BlobTransfer>>,
     metadata: MetadataClient,
     oci: OciClient<ReqwestTransport>,
@@ -163,6 +172,8 @@ impl Publisher {
             .await
             .map_err(|_| PrivatePackage)?;
         Ok(Self {
+            small: Semaphore::new(ParallelExportConfig::default_concurrency()),
+            large: Semaphore::new(1),
             transfers: Mutex::default(),
             metadata,
             oci,
@@ -200,6 +211,38 @@ impl Publisher {
         self.prepare_item(items.remove(0)).await
     }
 
+    async fn existing(
+        &self,
+        hash: StoreHash,
+        expected: &str,
+    ) -> Result<Option<PreparedPublication>, PublishError> {
+        let state = self.metadata.prepare(hash, expected, &self.key).await?;
+        let Some(state) = self.confirm(state, expected)? else {
+            return Ok(None);
+        };
+        if let Publication::Published(stored) = &state
+            && self.verify_archive(&stored.entry).await? != stored.manifest_digest
+        {
+            return Err(Integrity);
+        }
+        Ok(Some(PreparedPublication::Existing(state)))
+    }
+
+    /// 图外运行引用即便暂时查不到官方证明，也没有退回私有签名和上传的入口。
+    pub(crate) async fn prepare_official(
+        &self,
+        item: &NixPathInfoItem,
+    ) -> Result<(String, PreparedPublication), PublishError> {
+        let hash = item.store_hash().ok_or(Integrity)?;
+        let expected = content(item).map_err(|_| Integrity)?;
+        let evidence = official::local(item, &expected).ok_or(Integrity)?;
+        let item = self
+            .existing(hash, &expected)
+            .await?
+            .unwrap_or(PreparedPublication::Official(evidence));
+        Ok((expected, item))
+    }
+
     pub(crate) async fn prepare_item(
         &self,
         item: NixPathInfoItem,
@@ -207,18 +250,19 @@ impl Publisher {
         let hash = validate_store_path(&item.path).map_err(|_| Integrity)?;
         let mut items = [item];
         let expected = content(&items[0]).map_err(|_| Integrity)?;
-        let state = self.metadata.prepare(hash, &expected, &self.key).await?;
-        if let Some(state) = self.confirm(state, &expected)? {
-            if let Publication::Published(stored) = &state
-                && self.verify_archive(&stored.entry).await? != stored.manifest_digest
-            {
-                return Err(Integrity);
-            }
-            return Ok((expected, PreparedPublication::Existing(state)));
+        if let Some(state) = self.existing(hash, &expected).await? {
+            return Ok((expected, state));
         }
         if let Some(evidence) = official::evidence(&items[0], &self.key).await {
             return Ok((expected, PreparedPublication::Official(evidence)));
         }
+        // 元数据合批不应扩大签名、压缩和发送正文的并发数。
+        let slots = if items[0].nar_size >= LARGE_NAR {
+            &self.large
+        } else {
+            &self.small
+        };
+        let _slot = slots.acquire().await.map_err(|_| Configuration)?;
         ParallelExporter::batch_sign_and_inject_signatures(&mut items, &self.signing_key)
             .await
             .map_err(|_| Integrity)?;

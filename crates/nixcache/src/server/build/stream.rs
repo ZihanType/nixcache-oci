@@ -18,9 +18,9 @@ use tokio::{
 
 use super::{AuthorizedOutput, BuildSession, ProxyError, now};
 use crate::{
-    metadata::MetadataError,
+    metadata::{MetadataError, PUBLICATION_WINDOW},
     nix::{ParallelExportConfig, STORE_PATH_BATCH_SIZE},
-    publish::{Publication, PublishError, Publisher},
+    publish::{LARGE_NAR, Publication, PublishError, Publisher},
 };
 
 #[derive(Default, Serialize, Deserialize)]
@@ -100,12 +100,15 @@ pub(super) async fn consume(
 ) -> Result<Summary, ProxyError> {
     let (small, ordinary) = channel(STORE_PATH_BATCH_SIZE);
     let (large, bulky) = channel(STORE_PATH_BATCH_SIZE);
+    let (proof, proofs) = channel(STORE_PATH_BATCH_SIZE);
     let (done, results) = channel(STORE_PATH_BATCH_SIZE);
     let route = async move {
         while let Some(event) = events.recv().await {
             append(&mut report, &event)?;
-            // 沿用分段读取的 8 MiB 分界。此处压缩前只有原始大小，保守限制大归档的内存峰值。
-            let queue = if event.item.nar_size >= 8 * 1024 * 1024 {
+            // 官方证明无需传输正文，不能让大 NAR 的排队拖延本机已有的证明。
+            let queue = if event.official {
+                &proof
+            } else if event.item.nar_size >= LARGE_NAR {
                 &large
             } else {
                 &small
@@ -115,8 +118,9 @@ pub(super) async fn consume(
         Ok(())
     };
     // 每台机器单独给大归档保留一路，不能让它占满全部导出槽位。并发依据见 Worker README。
-    let (_, _, _, summary) = try_join!(
+    let (_, _, _, _, summary) = try_join!(
         route,
+        upload(proofs, publisher, PUBLICATION_WINDOW, done.clone()),
         upload(
             ordinary,
             publisher,
@@ -153,7 +157,11 @@ async fn publish(event: AuthorizedOutput, publisher: &Publisher) -> Result<Recor
     // 归档传输只在连接中断、限流和服务故障时重试。与导出器共用两次重试上限。
     let mut backoff = [2, 4].into_iter();
     let prepared = loop {
-        let attempt = publisher.prepare_item(event.item.clone()).await;
+        let attempt = if event.official {
+            publisher.prepare_official(&event.item).await
+        } else {
+            publisher.prepare_item(event.item.clone()).await
+        };
         if matches!(attempt, Err(PublishError::Archive))
             && let Some(seconds) = backoff.next()
         {

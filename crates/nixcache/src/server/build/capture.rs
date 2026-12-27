@@ -3,12 +3,14 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{read, read_to_string, write},
     io::Write,
-    mem,
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use futures_util::{StreamExt, stream};
+use futures_util::{
+    StreamExt,
+    stream::{self, FuturesUnordered},
+};
 use nixcache_core::{
     BuildReceipt, IndexEntry, NarDigest, PathOutcome, StoreHash, SystemArch, timestamp::seconds_z,
     validate_store_path,
@@ -20,12 +22,14 @@ use time::UtcDateTime;
 use tokio::{io::AsyncReadExt, net::UnixStream, process::Command, time::timeout};
 
 use super::{
-    BuildSession, CAPTURE, Graph, LiveIndex, ProxyError, Publisher, checked, stream::Summary,
+    BuildSession, CAPTURE, Graph, LiveIndex, ProxyError, Publisher, checked, order::Order,
+    stream::Summary,
 };
 use crate::{
     artifact::private_file,
     env::Env,
-    nix::{CaptureMode, ClosureEngine, NixCli, ParallelExportConfig, filter::NixPathInfoItem},
+    metadata::PUBLICATION_WINDOW,
+    nix::{CaptureMode, ClosureEngine, NixCli, filter::NixPathInfoItem},
     publish::Publication,
     receipt::{Capture, Submission, attempt, content, verify_private},
 };
@@ -143,6 +147,57 @@ async fn reconcile(
     Ok((state, uploaded))
 }
 
+async fn reconcile_all(
+    paths: &[NixPathInfoItem],
+    publisher: &Publisher,
+    uploaded: &mut Uploaded,
+) -> Result<HashMap<String, Publication>, ProxyError> {
+    let concurrency = PUBLICATION_WINDOW;
+    let mut states = HashMap::new();
+    let mut pending = Vec::new();
+    let mut order = Order::new(paths);
+    let mut work = FuturesUnordered::new();
+    let run = |id: usize| async move { (id, reconcile(&paths[id], publisher).await) };
+    loop {
+        while work.len() < concurrency
+            && let Some(id) = order.next()
+        {
+            work.push(run(id));
+        }
+        let Some((id, result)) = work.next().await else {
+            break;
+        };
+        // 异常路径不解锁其引用方，独立分支继续。环内成员提交完毕后才解锁环外路径。
+        let Ok((state, entry)) = result else {
+            continue;
+        };
+        order.complete(id);
+        let path = &paths[id].path;
+        if let Some(entry) = entry {
+            uploaded.insert(path.clone(), entry);
+        }
+        if matches!(state, Publication::Pending(_)) {
+            pending.push(id);
+        } else {
+            states.insert(path.clone(), state);
+        }
+    }
+    // 环内等待者、跨机或构建期间已登记的待发布项仍需复查。
+    let mut checks = stream::iter(pending).map(run).buffer_unordered(concurrency);
+    while let Some((id, result)) = checks.next().await {
+        let (state, entry) = result?;
+        let path = &paths[id].path;
+        if let Some(entry) = entry {
+            uploaded.insert(path.clone(), entry);
+        }
+        states.insert(path.clone(), state);
+    }
+    if states.len() != paths.len() {
+        return Err(BuildSession);
+    }
+    Ok(states)
+}
+
 async fn publish(
     capture: &mut Capture,
     publisher: &Publisher,
@@ -150,36 +205,8 @@ async fn publish(
     index: &LiveIndex,
     dir: &Path,
 ) -> Result<HashMap<StoreHash, PathOutcome>, ProxyError> {
-    let mut states = HashMap::new();
-    let mut failed = false;
+    let mut states = reconcile_all(&capture.paths, publisher, &mut uploaded).await?;
     let mut baseline = HashMap::new();
-    // 先补齐所有可授权路径，再复查等待同一闭包中其他路径的项。单项失败不打断其余产物。
-    let mut pending = capture.paths.clone();
-    for _ in 0..2 {
-        let mut results = stream::iter(mem::take(&mut pending))
-            .map(|item| async move {
-                let result = reconcile(&item, publisher).await;
-                (item, result)
-            })
-            .buffer_unordered(ParallelExportConfig::default_concurrency());
-        while let Some((item, result)) = results.next().await {
-            let Ok((state, entry)) = result else {
-                failed = true;
-                continue;
-            };
-            if let Some(entry) = entry {
-                uploaded.insert(item.path.clone(), entry);
-            }
-            if matches!(state, Publication::Pending(_)) {
-                pending.push(item);
-            } else {
-                states.insert(item.path.clone(), state);
-            }
-        }
-    }
-    if failed || !pending.is_empty() {
-        return Err(BuildSession);
-    }
     let mut outcomes = HashMap::new();
     for item in &mut capture.paths {
         let hash = item.store_hash().ok_or(BuildSession)?;
@@ -228,7 +255,7 @@ pub(super) async fn finish(
     graph: &Graph,
     index: &LiveIndex,
     publisher: &Publisher,
-    summary: Summary,
+    mut summary: Summary,
 ) -> Result<u8, ProxyError> {
     let scope = graph
         .scope(&read(dir.join("report.json")).map_err(|_| BuildSession)?)
@@ -251,14 +278,12 @@ pub(super) async fn finish(
                 queue.extend(users);
             }
         }
-        stream::iter(paths.iter().filter(|item| !blocked.contains(&item.path)))
-            .for_each_concurrent(
-                ParallelExportConfig::default_concurrency(),
-                |item| async move {
-                    let _ = reconcile(item, publisher).await;
-                },
-            )
-            .await;
+        let paths = paths
+            .iter()
+            .filter(|item| !blocked.contains(&item.path))
+            .cloned()
+            .collect::<Vec<_>>();
+        let _ = reconcile_all(&paths, publisher, &mut summary.uploaded).await;
         return Err(BuildSession);
     }
     if scope.paths.is_empty() && scope.partial.is_some() {

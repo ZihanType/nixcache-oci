@@ -325,6 +325,13 @@ impl Graph {
         self.authorized.contains(path)
     }
 
+    pub(super) fn present(&self) -> Vec<String> {
+        self.authorized
+            .intersection(&self.existing)
+            .cloned()
+            .collect()
+    }
+
     pub(super) fn sources_for(&self, drv: &str, output: &str) -> Option<&HashSet<String>> {
         if self.existing.contains(output) {
             return None;

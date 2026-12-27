@@ -23,7 +23,7 @@ use tokio::{
     process::Command,
     spawn,
     sync::{
-        mpsc::{Receiver, Sender as Queue, channel},
+        mpsc::{Receiver, Sender as Queue, channel, error::TryRecvError},
         oneshot,
     },
     task::JoinHandle,
@@ -40,11 +40,12 @@ use crate::{
     nix::{NixCli, STORE_PATH_BATCH_SIZE, filter::NixPathInfoItem},
     options::SigningKeyArgs,
     publish::Publisher,
-    receipt::content,
+    receipt::{content, official_signature},
 };
 
 mod capture;
 mod graph;
+mod order;
 mod stream;
 
 async fn checked(cmd: &mut Command) -> Result<Output, ProxyError> {
@@ -212,6 +213,8 @@ struct AuthorizedOutput {
     built: bool,
     observed_at_ms: u128,
     covered: bool,
+    #[serde(skip)]
+    official: bool,
     #[serde(flatten)]
     item: NixPathInfoItem,
 }
@@ -265,6 +268,47 @@ async fn receive(
     }
 }
 
+// 空闲时只预登记本机已验签且没有外部依赖的官方路径，避免新增待发布记录。
+// 队列繁忙时不挤占新归档的传输机会，遗漏的证明仍由后续运行引用和收尾核实。
+async fn preload(
+    batch: &[String],
+    index: &LiveIndex,
+    seen: &mut HashSet<String>,
+    verified: &Queue<AuthorizedOutput>,
+) -> Result<(), ProxyError> {
+    let Ok(items) = NixCli.local_path_infos(batch).await else {
+        return Ok(());
+    };
+    for item in items {
+        if !batch.contains(&item.path)
+            || seen.contains(&item.path)
+            || item.references.iter().any(|path| path != &item.path)
+        {
+            continue;
+        }
+        let Ok(expected) = content(&item) else {
+            continue;
+        };
+        if official_signature(&expected, &item.signatures).is_none() {
+            continue;
+        }
+        let Ok(slot) = verified.try_reserve() else {
+            break;
+        };
+        seen.insert(item.path.clone());
+        slot.send(AuthorizedOutput {
+            built: false,
+            observed_at_ms: now()?,
+            covered: item
+                .store_hash()
+                .is_some_and(|hash| index.covered(&hash, &expected)),
+            official: true,
+            item,
+        });
+    }
+    Ok(())
+}
+
 async fn authorize(
     graph: &Graph,
     index: &LiveIndex,
@@ -272,12 +316,29 @@ async fn authorize(
     verified: Queue<AuthorizedOutput>,
 ) -> Result<(), ProxyError> {
     let mut seen = HashSet::new();
-    while let Some(Notification {
-        drv,
-        output,
-        observed_at_ms,
-    }) = notices.recv().await
-    {
+    let existing = graph.present();
+    let mut idle = existing.chunks(STORE_PATH_BATCH_SIZE);
+    loop {
+        // 每批本机查询之间优先处理通知。
+        let notice = match notices.try_recv() {
+            Ok(notice) => Some(notice),
+            Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty) => {
+                if let Some(batch) = idle.next() {
+                    preload(batch, index, &mut seen, &verified).await?;
+                    continue;
+                }
+                notices.recv().await
+            }
+        };
+        let Some(Notification {
+            drv,
+            output,
+            observed_at_ms,
+        }) = notice
+        else {
+            break;
+        };
         let Some(sources) = graph.sources_for(&drv, &output) else {
             continue;
         };
@@ -295,7 +356,7 @@ async fn authorize(
         }) {
             continue;
         }
-        // 只沿登记图内、已实现产物的真实运行引用扩展。初始输出先入队，不等待依赖核实。
+        // 从已核准产物沿真实运行引用扩展。初始输出先入队，不等待依赖核实。
         let mut batch = items;
         let mut requested = paths.into_iter().collect::<HashSet<_>>();
         loop {
@@ -303,12 +364,19 @@ async fn authorize(
             for item in batch {
                 if requested.contains(&item.path)
                     && let Ok(expected) = content(&item)
-                    && seen.insert(item.path.clone())
+                    && !seen.contains(&item.path)
                 {
+                    // 运行闭包可能含未在派生输入中直接列出的依赖。图外路径只有本地官方
+                    // 证据通过验签才能登记，不能查询第三方、签名或上传，也不能沿未知路径继续。
+                    let official = official_signature(&expected, &item.signatures).is_some();
+                    if !official && !graph.authorizes(&item.path) {
+                        continue;
+                    }
+                    seen.insert(item.path.clone());
                     next.extend(
                         item.references
                             .iter()
-                            .filter(|path| !seen.contains(*path) && graph.authorizes(path))
+                            .filter(|path| !seen.contains(*path))
                             .cloned(),
                     );
                     let covered = item
@@ -319,6 +387,7 @@ async fn authorize(
                             built: item.path == output,
                             observed_at_ms,
                             covered,
+                            official,
                             item,
                         })
                         .await
@@ -330,7 +399,7 @@ async fn authorize(
                 break;
             }
             let paths = next.iter().cloned().collect::<Vec<_>>();
-            let Ok(items) = NixCli.get_path_infos_typed(&paths).await else {
+            let Ok(items) = NixCli.local_path_infos(&paths).await else {
                 break;
             };
             requested = next;

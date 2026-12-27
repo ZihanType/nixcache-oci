@@ -58,6 +58,14 @@ impl NixCli {
         Self::path_infos(paths, &["path-info", "--json"]).await
     }
 
+    /// 构建期间的运行引用仅允许查询本机 Store，不能为待核实的路径请求代换。
+    pub(crate) async fn local_path_infos(
+        &self,
+        paths: &[String],
+    ) -> Result<Vec<NixPathInfoItem>, BuilderError> {
+        Self::path_infos(paths, &["path-info", "--json", "--offline"]).await
+    }
+
     /// 一次查询根产物及其运行时闭包。
     pub async fn get_recursive_path_infos(
         &self,

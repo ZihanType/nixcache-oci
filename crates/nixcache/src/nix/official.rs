@@ -74,17 +74,25 @@ pub(crate) async fn evidence(item: &NixPathInfoItem, key: &str) -> Option<Offici
     query(item, key, &origin()?).await
 }
 
-async fn query(item: &NixPathInfoItem, key: &str, base: &str) -> Option<OfficialEvidence> {
-    let expected = content(item).ok()?;
-    let local = |signature: &str| OfficialEvidence {
+fn proof(item: &NixPathInfoItem, signature: &str) -> OfficialEvidence {
+    OfficialEvidence {
         store_path: item.path.clone(),
         nar_hash: item.nar_hash.clone(),
         nar_size: item.nar_size,
         references: item.normalized_references(),
         signature: signature.to_owned(),
-    };
-    if let Some(signature) = official_signature(&expected, &item.signatures) {
-        return Some(local(signature));
+    }
+}
+
+/// 本地证明只取自 Store 已有的签名，不发送任何外部请求。
+pub(crate) fn local(item: &NixPathInfoItem, expected: &str) -> Option<OfficialEvidence> {
+    Some(proof(item, official_signature(expected, &item.signatures)?))
+}
+
+async fn query(item: &NixPathInfoItem, key: &str, base: &str) -> Option<OfficialEvidence> {
+    let expected = content(item).ok()?;
+    if let Some(evidence) = local(item, &expected) {
+        return Some(evidence);
     }
     if !only_third_party(item, Some(key)) || item.is_ignored() {
         return None;
@@ -111,7 +119,7 @@ async fn query(item: &NixPathInfoItem, key: &str, base: &str) -> Option<Official
     .ok()?;
     let signature = official_signature(&message, &info.signatures)?;
     if expected == message {
-        return Some(local(signature));
+        return Some(proof(item, signature));
     }
     Some(OfficialEvidence {
         store_path: info.store_path.clone(),

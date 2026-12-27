@@ -9,6 +9,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import time
 from threading import Event
+from urllib.request import urlopen
 
 
 def wait_for(predicate, message):
@@ -80,6 +81,19 @@ def check_streaming(binary, env, downloads, packages):
 
         system = env["NIXCACHE_SYSTEM"] = nix("eval", "--raw", "--impure", "--expr", "builtins.currentSystem")
         official, _, _ = official_fixture(nix, packages, env, root)
+        # 已实现源码只保留运行引用。登记目标没有其派生输入，官方路径需靠引用和签名核实。
+        expr = '''builtins.derivation {
+          name = "private-wrapper";
+          system = "@system@";
+          builder = "/bin/sh";
+          args = [ "-c" "echo $file @nonce@ > $out" ];
+          file = builtins.storePath "@official@";
+        }'''.replace("@system@", system).replace("@nonce@", root.name).replace("@official@", official)
+        wrapper = nix("build", "--impure", "--offline", "--no-link", "--print-out-paths", "--expr", expr).strip()
+        # 同样是运行引用，图外的未签名路径不能借此取得私有签名或进入元数据服务。
+        unsigned = expr.replace(f'builtins.storePath "{official}"', f'builtins.toFile "unselected" "{root.name}"')
+        source_path = nix("build", "--impure", "--offline", "--no-link", "--print-out-paths", "--expr", unsigned).strip()
+        unselected = Path(source_path).read_text().split()[0]
         (source / "flake.nix").write_text("""
         { outputs = { self }: let
             item = name: script: args: builtins.derivation ({
@@ -89,11 +103,12 @@ def check_streaming(binary, env, downloads, packages):
               builder = "/bin/sh";
               args = [ "-c" script ];
             } // args);
-            dep = item "private-library" "echo $file > $out" { file = builtins.storePath "@official@"; };
+            dep = item "private-library" "echo $file > $out" { file = builtins.storePath "@wrapper@"; };
             a = item "private-early" "echo @nonce@ $dep > $out" { inherit dep; };
           in { ci.builds = {
             inherit a dep;
             burst = item "private-burst" "echo burst > $out" {
+              extra = builtins.storePath "@extra@";
               inputs = builtins.genList (i: builtins.toFile ("private-src-" + toString i)
                 ("@nonce@" + toString i)) 16;
             };
@@ -101,7 +116,8 @@ def check_streaming(binary, env, downloads, packages):
             b = item "private-late" "echo $a > @gate@/running; read line < @gate@/release; exit 1" { inherit a; };
           }; };
         }
-        """.replace("@system@", system).replace("@nonce@", root.name).replace("@gate@", gate).replace("@official@", official))
+        """.replace("@system@", system).replace("@nonce@", root.name).replace("@gate@", gate)
+           .replace("@wrapper@", wrapper).replace("@extra@", source_path))
 
         # 派生输出没有钩子通知，运行时还依赖本地已验签的官方路径。
         library = nix("build", "--impure", "--offline", "--no-link", "--print-out-paths", "path:.#ci.builds.dep").strip()
@@ -135,8 +151,9 @@ def check_streaming(binary, env, downloads, packages):
 
                 nix("copy", "--offline", "--from", (root / "signed-cache").as_uri(), "--to", store, official)
                 # 私有专用端点不会代发官方内容，按依赖次序从各自缓存复制。
-                for path in (library, early):
+                for path in (wrapper, library, early):
                     read("copy", "--no-recursive", "--from", url, "--to", store, path)
+                read("store", "verify", "--store", store, "--sigs-needed", "1", wrapper)
                 read("store", "verify", "--store", store, "--sigs-needed", "1", library)
                 read("store", "verify", "--store", store, "--sigs-needed", "1", early)
                 assert (root / label / early.lstrip("/")).read_text().strip() == f"{root.name} {library}"
@@ -156,6 +173,7 @@ def check_streaming(binary, env, downloads, packages):
 
                     wait_for(executing, "后续目标没有继续构建")
                     wait_for(lambda: query(name) == 200, "B 构建期间 A 仍不可读")
+                    readable = time.time_ns() // 1_000_000
                     copy("before")
                     assert build.poll() is None
                 finally:
@@ -171,7 +189,10 @@ def check_streaming(binary, env, downloads, packages):
             subprocess.run(drain, env=env, check=True, timeout=30)
             summary = json.loads((session / "drained.json").read_text())
             entries = [json.loads(row) for row in (session / "stream.jsonl").read_text().splitlines()]
-            assert len(entries) == 21 and summary["rejected"] == summary["deferred"] == 0
+            assert len(entries) == 23 and summary["rejected"] == summary["deferred"] == 0
+            assert all(entry["path"] != unselected for entry in entries)
+            assert "stream-1:" not in nix("path-info", "--json", unselected)
+            assert query(Path(unselected).name[:32] + ".narinfo") == 404
             assert all(entry["outcome"] in ("published","pending") and entry["uploaded"]
                        for entry in entries if entry["path"] != official)
             assert query(Path(official).name[:32] + ".narinfo") == 404, "官方归档不得进入私有索引"
@@ -180,8 +201,61 @@ def check_streaming(binary, env, downloads, packages):
             assert result["observedAtMs"] <= result["startedAtMs"] <= result["uploadedAtMs"] <= result["finishedAtMs"]
             assert summary["finishedAtMs"] >= max(e["finishedAtMs"] for e in entries)
             assert query(name) == 200, "收尾后仍能读取生产缓存"
-            print("首次可读确认", result["finishedAtMs"] - result["observedAtMs"], "ms，排空",
+            # 提交响应可能在依赖尚未补齐时即返回，或因丢包晚于真正可读时间。
+            assert readable >= result["observedAtMs"]
+            print("乙首次查询命中", readable - result["observedAtMs"], "ms，排空",
                   summary["finishedAtMs"] - summary["startedAtMs"], "ms")
+
+
+def check_order(binary, env, check):
+    """不发任何通知，在空库与已有同一批产物时分别核对共享依赖。"""
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        identity = root / "input-id"
+        identity.write_text("private-shared-dependencies")
+        env.update(GITHUB_ACTIONS="true", NIXCACHE_METADATA_URL=env.pop("TEST_METADATA"),
+                   NIXCACHE_INPUT_ID_FILE=str(identity), NIXCACHE_PUBLIC_KEY=env.pop("TEST_PUBLIC_KEY"),
+                   NIXCACHE_INPUT_ID=identity.read_text(), NIXCACHE_SIGNING_KEY_FILE=env.pop("TEST_SIGNING_KEY"),
+                   NIX_CONFIG=env["NIX_CONFIG"] + "\nsandbox = false\n")
+        system = env["NIXCACHE_SYSTEM"] = subprocess.check_output(
+            ["nix", "eval", "--raw", "--impure", "--expr", "builtins.currentSystem"], env=env, text=True)
+        # 每层共享上一层全部运行依赖。各产物正文不同，不能靠复用同一归档缩短补漏。
+        expr = '''let
+          layer = level: inputs: builtins.genList (i: builtins.derivation {
+            inherit inputs;
+            name = level + toString i;
+            system = "@system@";
+            builder = "/bin/sh";
+            args = [ "-c" "echo $name $inputs > $out" ];
+          }) 8;
+          inputs = layer "base" [ (builtins.toFile "private-source" "@nonce@") ];
+        in layer "root" (layer "lib" inputs)
+        '''.replace("@system@", system).replace("@nonce@", root.name)
+        plan = json.loads(subprocess.check_output(
+            ["nix", "build", "--json", "--offline", "--no-link", "--expr", expr], env=env, text=True))
+        manifest = root / "targets.json"
+        report = root / "report.json"
+        report.write_text(json.dumps(plan))
+        for attempt, label, kind in [("1", "cold", "uploaded"), ("2", "warm", "reused")]:
+            with urlopen(f"{env['TEST_ROUNDS']}/{attempt}", timeout=5) as response:
+                assert response.status == 200
+            env["GITHUB_RUN_ATTEMPT"] = attempt
+            manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
+                runAttempt=attempt, inputId=identity.read_text(), targets=plan)))
+            session = root / label
+            receipt = root / f"{label}.json"
+            with proxy(binary, env, "--build-targets", manifest, "--build-session", session) as (_, query):
+                start = time.monotonic()
+                check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt)
+                print(label, round((time.monotonic() - start) * 1000), "ms")
+                data = json.loads(receipt.read_text())
+                assert len(data["capture"]["runtime"]) == 25
+                assert len(data["outcomes"]) == 26
+                probe = Path(data["capture"]["probe"]).name[:32]
+                assert data["outcomes"].pop(probe)["kind"] == "uploaded"
+                assert all(row["kind"] == kind for row in data["outcomes"].values())
+                for path in data["capture"]["roots"]:
+                    assert query(Path(path).name[:32] + ".narinfo") == 200
 
 
 def check_faults(binary, env, packages, writes):
