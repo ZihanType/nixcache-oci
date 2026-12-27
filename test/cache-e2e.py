@@ -45,6 +45,8 @@ class Packages(BaseHTTPRequestHandler):
     failure = None
     official = {}
     pause_upload = None
+    archive_checks = []
+    archive_status = {}
 
     def log_message(self, *args):
         pass
@@ -171,6 +173,11 @@ class Packages(BaseHTTPRequestHandler):
             return self.reply(201, Docker_Content_Digest=key)
         kind, _, ref = part.partition("/")
         key = tags.get(ref, ref)
+        if (op, kind) == ("HEAD", "blobs") or (
+                op == "GET" and kind == "manifests" and ref.startswith("nixcache-nar-")):
+            self.archive_checks.append((op, key))
+        if status := self.archive_status.get((op, key)):
+            return self.reply(status)
         if kind == "blobs" and self.failure == "missing" and key in blobs and blobs[key] != b"{}":
             return self.reply(404)
         if kind == "blobs" and op == "GET":
@@ -230,7 +237,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     if mode == "--finish-round":
         from finish_round import check_finish
         check("init")
-        check_finish(binary, env, check, Packages, writes, downloads, blobs)
+        check_finish(binary, env, check, Packages, writes, downloads, blobs, tags)
         server.shutdown()
         sys.exit(0)
     if mode == "--build-notifications":

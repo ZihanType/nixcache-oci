@@ -4,7 +4,7 @@ use std::{
     io::Error,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -19,9 +19,10 @@ use axum::{
     serve,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use futures_util::{StreamExt, TryStreamExt, stream};
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use nixcache_core::{NarDigest, NarInfo, StoreHash, backup::Saved, validate_store_path};
-use nixcache_ghcr::{OciClient, ReqwestTransport};
+use nixcache_ghcr::{OciClient, OciError, ReqwestTransport};
 use reqwest::{Client, redirect::Policy};
 use ring::digest::{Context, SHA256};
 use serde_json::{Value, json};
@@ -29,7 +30,10 @@ use tempfile::{TempDir, tempdir};
 use tokio::{fs::File, io::AsyncWriteExt, net::TcpListener, sync::OnceCell};
 use tokio_util::io::ReaderStream;
 
-use super::Result as SnapshotResult;
+use super::{
+    Result as SnapshotResult,
+    checks::{Status, classify},
+};
 use crate::{
     backup::Backup,
     nix::official,
@@ -72,8 +76,43 @@ struct Cache {
     http: Client,
     oci: OciClient<ReqwestTransport>,
     bytes: AtomicU64,
+    failures: Mutex<BTreeMap<NarDigest, Status>>,
     shared: HashMap<NarDigest, OnceCell<PathBuf>>,
     dir: TempDir,
+}
+
+impl Cache {
+    fn failed(&self, digest: &NarDigest, status: Status) -> StatusCode {
+        self.failures
+            .lock()
+            .expect("归档诊断锁")
+            .insert(digest.clone(), status);
+        StatusCode::BAD_GATEWAY
+    }
+}
+
+// 复制探针和恢复闭包时，Nix 只能看到代理的响应。保留来自 GHCR 的真实故障类别。
+async fn private_body(
+    cache: Arc<Cache>,
+    digest: NarDigest,
+) -> Result<impl Stream<Item = Result<Bytes, OciError>>, StatusCode> {
+    let response = cache
+        .oci
+        .blobs()
+        .stream(digest.as_str())
+        .await
+        .map_err(|e| cache.failed(&digest, classify(&e)))?;
+    if response.status != StatusCode::OK {
+        return Err(cache.failed(&digest, Status::Conflict));
+    }
+    Ok(response.stream.inspect(move |part| match part {
+        Ok(chunk) => {
+            cache.bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        }
+        Err(error) => {
+            cache.failed(&digest, classify(error));
+        }
+    }))
 }
 
 async fn narinfo(
@@ -99,30 +138,18 @@ async fn archive(
                 let mut file = File::create(&path)
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                let mut response = cache
-                    .oci
-                    .blobs()
-                    .stream(digest.as_str())
-                    .await
-                    .map_err(|_| StatusCode::BAD_GATEWAY)?;
-                if response.status != StatusCode::OK {
-                    return Err(StatusCode::BAD_GATEWAY);
-                }
-                while let Some(bytes) = response
-                    .stream
-                    .try_next()
-                    .await
-                    .map_err(|_| StatusCode::BAD_GATEWAY)?
+                let mut body = private_body(cache.clone(), digest.clone()).await?;
+                while let Some(bytes) =
+                    body.try_next().await.map_err(|_| StatusCode::BAD_GATEWAY)?
                 {
                     file.write_all(&bytes)
                         .await
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                    cache.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 }
                 file.flush()
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                Ok(path)
+                Ok::<_, StatusCode>(path)
             })
             .await?;
         let file = File::open(path)
@@ -130,18 +157,9 @@ async fn archive(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         return Ok(Body::from_stream(ReaderStream::new(file)));
     }
-    let response = cache
-        .oci
-        .blobs()
-        .stream(digest.as_str())
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if response.status != StatusCode::OK {
-        return Err(StatusCode::BAD_GATEWAY);
-    }
-    Ok(Body::from_stream(response.stream.inspect_ok(move |b| {
-        cache.bytes.fetch_add(b.len() as u64, Ordering::Relaxed);
-    })))
+    Ok(Body::from_stream(
+        private_body(cache.clone(), digest.clone()).await?,
+    ))
 }
 
 // 只按冻结的文件名获取正文。压缩表示由冻结的 FileHash 校验，原始内容另由 Nix 验签。
@@ -198,6 +216,7 @@ fn create(
         private: HashMap::new(),
         oci,
         bytes: AtomicU64::default(),
+        failures: Mutex::default(),
         shared: HashMap::new(),
         dir: tempdir()?,
         http: http()?,
@@ -294,6 +313,7 @@ pub(super) async fn recover(
     official: HashMap<StoreHash, NarInfo>,
     oci: OciClient<ReqwestTransport>,
     stats: &mut Value,
+    mut failed: impl FnMut(&NarDigest, Status),
 ) -> SnapshotResult<()> {
     let mut cache = create(official, oci)?;
     let mut seen = HashSet::new();
@@ -339,11 +359,17 @@ pub(super) async fn recover(
         }
         stats["probeMs"] = json!(probe_ms);
         stats["runtimeMs"] = json!(runtime_ms);
-        stats["proxyBytes"] = json!(cache.bytes.load(Ordering::Relaxed));
         Ok(())
     };
-    tokio::select! {
+    let result = tokio::select! {
         _ = serve(listener, router) => Err("冻结验收代理中断".into()),
         result = copy => result,
+    };
+    stats["proxyBytes"] = json!(cache.bytes.load(Ordering::Relaxed));
+    if result.is_err() {
+        for (digest, status) in cache.failures.lock().expect("归档诊断锁").iter() {
+            failed(digest, *status);
+        }
     }
+    result
 }

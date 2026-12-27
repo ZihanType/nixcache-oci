@@ -69,8 +69,8 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         }
     }
 
-    /// 恢复只读取当前受控清单和归档。明确缺失允许移除相关路径，权限或校验失败则中止。
-    pub async fn present_nar(
+    /// 按正文的管理标签取回清单，核对清单字节、管理标记及其唯一归档。缺失时不补写。
+    pub async fn present_manifest(
         &self,
         digest: &NarDigest,
         size: u64,
@@ -82,6 +82,19 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         validate_nar(&manifest, digest, size)?;
         if actual != expected.as_str() {
             return Err(invalid(digest.as_str(), "controlled manifest changed"));
+        }
+        Ok(true)
+    }
+
+    /// 恢复只读取当前受控清单和归档。明确缺失允许移除相关路径，权限或校验失败则中止。
+    pub async fn present_nar(
+        &self,
+        digest: &NarDigest,
+        size: u64,
+        expected: &NarDigest,
+    ) -> Result<bool, OciError> {
+        if !self.present_manifest(digest, size, expected).await? {
+            return Ok(false);
         }
         let Some(actual) = self.client.blobs().head_size(digest.as_str()).await? else {
             return Ok(false);

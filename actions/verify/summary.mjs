@@ -43,18 +43,26 @@ export function render(s, totalMs) {
   const only = number(s.dependencyOnly.length);
   const platforms = number(s.platforms);
   if (!platforms || only > number(s.partialPlatforms) || s.partialPlatforms > platforms) throw Error('验收范围不一致');
+  const f = s.faults;
+  const outcome = f ? [
+    '| **验收失败** | 缺失 '+number(f.missing)+'，鉴权失败 '+number(f.authentication)+
+      '，超时 '+number(f.timeout)+'，服务故障 '+number(f.transient)+'，内容冲突 '+number(f.conflict)+' |',
+  ] : [
+    '| 平台探针验证 | '+time(s.probeMs)+' |',
+    only === platforms ? '| 运行时闭包 | 没有成功的系统根产物，无需恢复 |' :
+    s.level === 'full' ? '| 运行时闭包恢复及验证 | '+time(s.runtimeMs)+' |' :
+      '| 新上传运行时归档验证 | '+time(s.streamMs)+' |',
+    '| 校验归档 | '+number(s.archives)+' 个 |',
+  ];
   return [
     '### 原始快照验收','', '| 项目 | 结果 |','|---|---:|',
     '| 验收级别 | '+(s.level === 'full' ? '完整' : '轻量')+' |',
     '| 选择原因 | '+reasons[s.reason]+' |',
     '| 验收范围 | '+platforms+' 个平台，其中 '+s.partialPlatforms+' 个构建未完成，'+only+' 个仅有构建依赖 |',
     '| 原始快照检查 | '+time(s.snapshotMs)+' |',
-    '| 私有归档存在性检查 | '+number(s.privateCount)+' 个，'+time(s.headsMs)+' |',
-    '| 平台探针验证 | '+time(s.probeMs)+' |',
-    only === platforms ? '| 运行时闭包 | 没有成功的系统根产物，无需恢复 |' :
-    s.level === 'full' ? '| 运行时闭包恢复及验证 | '+time(s.runtimeMs)+' |' :
-      '| 新上传运行时归档验证 | '+time(s.streamMs)+' |',
-    '| 校验归档 | '+number(s.archives)+' 个 |',
+    '| 各平台私有路径合计与归档去重 | '+number(s.privatePaths)+' 条路径，'+number(s.privateCount)+' 份归档 |',
+    '| 私有归档检查 | 正文 '+number(s.blobChecks)+' 次，受控清单 '+number(s.manifestChecks)+' 次，'+time(s.headsMs)+' |',
+    ...outcome,
     '| 归档实际下载量 | '+bytes(number(s.streamBytes)+number(s.proxyBytes))+' |',
     '| 磁盘清理 | '+(s.cleaned ? time(s.cleanupMs) : '已跳过')+' |',
     '| **验收总耗时** | **'+time(totalMs)+'** |',''

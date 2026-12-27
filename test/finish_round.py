@@ -45,7 +45,7 @@ def official_fixture(nix, packages, env, root):
     return path, archive, info_path
 
 
-def check_finish(binary, env, check, packages, writes, downloads, blobs):
+def check_finish(binary, env, check, packages, writes, downloads, blobs, tags):
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
         identity = root / "input-id"
@@ -176,6 +176,14 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs):
                 return json.loads(output)
             assert "重新构建" in output
 
+        # 同一摘要的上传证明不能与实际选定的归档证据冲突。
+        altered = json.loads((root / "one").read_text())
+        changed = json.loads(altered["receipts"][system])
+        uploaded = next(iter(changed["outcomes"].values()))["entry"]
+        uploaded["narinfo_meta"]["file_size"] += 1
+        altered["receipts"][system] = json.dumps(changed)
+        (root / "wrong-upload").write_text(json.dumps(altered))
+        freeze("wrong-upload", "regular", system, False)
         stage("freeze","start")
         light = freeze("one", "regular", system)
         frozen = stage("freeze","end")
@@ -188,19 +196,27 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs):
         freeze("one", "manual", system, False)
         assert restore(light, 1) == first
 
-        def verify(encrypted, attempt, ok=True):
+        def verify(encrypted, attempt, ok=True, evidence=False):
             writes.clear()
             downloads.clear()
+            packages.archive_checks.clear()
             diagnostics = root / "verify-diagnostic.enc"
             output = check("snapshot", "verify", "--input", encrypted, "--round", str(attempt),
-                           "--diagnostics", diagnostics, success=ok, stdout=ok)
+                           "--diagnostics", diagnostics, success=ok, stdout=ok or evidence)
             if ok:
                 assert not diagnostics.exists()
             else:
                 assert diagnostics.read_bytes().startswith(b"nixcache-artifact-v1")
                 assert b"/nix/store/" not in diagnostics.read_bytes()
+                if evidence:
+                    decoded = root / "diagnostic.json"
+                    check("artifact", "open", "diagnostic", diagnostics, decoded)
+                    private = json.loads(decoded.read_text())
+                    decoded.unlink()
                 diagnostics.unlink()
             assert not writes
+            if evidence:
+                return json.loads(output), private
             if ok:
                 return json.loads(output)
             assert "重新构建" in output
@@ -215,6 +231,34 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs):
         assert set(downloads) == {p["entry"]["nar_digest"] for p in data["capture"]["private"].values()}
         assert len(downloads) == 4
         assert not writes
+        # 同一轮中多处失败。清单丢失不能掩盖正文状态，鉴权与服务故障也不得误报缺失。
+        objects = {p["entry"]["nar_digest"]: p for p in data["capture"]["private"].values()}
+        missing, wrong, denied, busy = objects
+        tag = "nixcache-nar-" + missing.removeprefix("sha256:")
+        saved = tags.pop(tag)
+        blobs[wrong] += b"!"
+        packages.archive_status = {("HEAD", denied): 403, ("HEAD", busy): 408,
+                                   ("GET", objects[busy]["manifest_digest"]): 503}
+        failed, evidence = verify(light, 1, False, evidence=True)
+        assert not downloads and failed["blobChecks"] == failed["manifestChecks"] == 4
+        assert failed["faults"] == dict(missing=1, authentication=1, timeout=1, transient=1, conflict=1)
+        assert evidence["repo"] == env["NIXCACHE_REPO"] and evidence["run"] == 123
+        assert evidence["round"] == 1 and evidence["frozen_at"] == first["frozenAt"] and evidence["level"] == "light"
+        # 独立读取快照原文，核实诊断与 D1 使用同一份摘要。
+        del env["NIXCACHE_SYSTEM"], env["NIXCACHE_INPUT_ID"]
+        check("artifact", "open", "snapshot", light, root / "light.json")
+        env.update(NIXCACHE_SYSTEM=system, NIXCACHE_INPUT_ID=identity.read_text())
+        assert evidence["snapshot_digest"] == hashlib.sha256((root / "light.json").read_bytes()).hexdigest()
+        assert set(evidence["faults"]) == set(objects)
+        for digest, body, manifest_status in [(missing, "present", "missing"), (wrong, "conflict", "present"),
+                                              (denied, "authentication", "present"), (busy, "timeout", "transient")]:
+            fault = evidence["faults"][digest]
+            assert (fault["blob"], fault["manifest"]) == (body, manifest_status)
+            assert fault["manifest_digest"] == objects[digest]["manifest_digest"]
+            assert fault["compressed_size"] == objects[digest]["entry"]["narinfo_meta"]["file_size"]
+        packages.archive_status.clear()
+        tags[tag] = saved
+        blobs[wrong] = blobs[wrong][:-1]
         check("publish", "--path", data["capture"]["roots"][0], "--signing-key-file", secret, success=False)
         advance(2)
         # 在相同宿主用不同的已登记平台复用同一批已实现依赖。探针与回执必须各自独立。
@@ -247,6 +291,13 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs):
         carried = finish("two", {original: 1, system: 2, missing: 2}, False)
         assert carried["failed"] and carried["attempts"] == {original: 1, system: 2}
         assert carried["attempt"] == 2
+        # 仅改回执外层的来源尝试不能把原上传冒充成本轮发布。
+        altered = json.loads((root / "two").read_text())
+        old = json.loads(altered["receipts"][original])
+        old["capture"]["attempt"] = altered["attempts"][original] = 2
+        altered["receipts"][original] = json.dumps(old)
+        (root / "wrong-origin").write_text(json.dumps(altered))
+        freeze("wrong-origin", "daily", f"{original},{system},{missing}", False)
         full = freeze("two", "daily", f"{original},{system},{missing}")
         selection = restore(full, 2)
         assert selection["level"] == "full" and selection["failed"] and not selection["complete"]
@@ -255,7 +306,17 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs):
         stats = verify(full, 2)
         assert stats["runtimeMs"] > 0 and stats["probeMs"] > 0 and stats["streamBytes"] == 0
         assert stats["archives"] == stats["privateCount"] == 5
+        assert stats["privatePaths"] == 8 and stats["manifestChecks"] == stats["blobChecks"] == 5
+        assert len(packages.archive_checks) == len(set(packages.archive_checks)) == 10
         assert len(set(downloads)) == len(downloads) == 5, len(downloads)
+        # 存在性检查通过后，跨平台共享正文仍可能在实际 GET 前丢失。
+        shared_runtime = data["capture"]["private"][Path(target).name[:32]]["entry"]["nar_digest"]
+        packages.archive_status = {("GET", shared_runtime): 404}
+        failed, lost = verify(full, 2, False, evidence=True)
+        assert failed["proxyBytes"] > 0 and failed["faults"]["missing"] == 1
+        assert lost["faults"][shared_runtime]["blob"] == "missing"
+        assert lost["faults"][shared_runtime]["manifest"] == "present"
+        packages.archive_status.clear()
         while time.time() < carried["renewed_at"] + 1:
             time.sleep(0.05)
         assert carried["renewed_at"] == finish("repeat", {original: 1, system: 2, missing: 2}, False)["renewed_at"]
@@ -350,13 +411,31 @@ def check_finish(binary, env, check, packages, writes, downloads, blobs):
         forged["receipts"][peer] = json.dumps(changed)
         (root / "wrong-signature").write_text(json.dumps(forged))
         freeze("wrong-signature", "regular", f"{original},{peer}", False)
+        # 签名各自有效也不足以解释同一正文的两种清单身份。
+        forged = json.loads((root / "paired").read_text())
+        changed = json.loads(forged["receipts"][peer])
+        private = {p["entry"]["name"]: p for p in changed["capture"]["private"].values()}
+        private["peer-a"]["manifest_digest"] = private["sample-runtime"]["manifest_digest"]
+        forged["receipts"][peer] = json.dumps(changed)
+        (root / "wrong-manifest").write_text(json.dumps(forged))
+        freeze("wrong-manifest", "regular", f"{original},{peer}", False)
         paired = freeze("paired", "regular", f"{original},{peer}")
         stats = verify(paired, 8)
         assert stats["complete"] and stats["privateCount"] == 6 and stats["archives"] == 5, stats
+        expected = {("HEAD", entry["entry"]["nar_digest"]) for platform in roles.values()
+                    for entry in platform["capture"]["private"].values()}
+        expected |= {("GET", entry["manifest_digest"]) for platform in roles.values()
+                     for entry in platform["capture"]["private"].values()}
+        assert sorted(packages.archive_checks) == sorted(expected)
+        assert stats["privatePaths"] == 8 and stats["manifestChecks"] == stats["blobChecks"] == 6
+        assert stats["streamBytes"] + stats["proxyBytes"] == sum(len(blobs[d]) for d in downloads)
         assert downloads.count(shared) == 1 and len(downloads) == 5 and store["pure"][0] not in downloads
         original_body = blobs[shared]
         blobs[shared] = original_body[:-1] + bytes([original_body[-1] ^ 1])
-        verify(paired, 8, False)
+        failed, corrupted = verify(paired, 8, False, evidence=True)
+        assert corrupted["faults"][shared]["blob"] == "conflict"
+        assert corrupted["faults"][shared]["manifest"] == "present"
+        assert failed["faults"]["conflict"] == 1 and failed["streamBytes"] > 0
         blobs[shared] = original_body
         # 完整验收只访问冻结时的官方归档，不重查当前元数据。
         advance(9)

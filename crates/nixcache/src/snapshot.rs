@@ -10,17 +10,20 @@ use std::{
 
 pub(crate) mod archives;
 pub(crate) mod cache;
+mod checks;
 
 use clap::{Subcommand, ValueEnum};
-use futures_util::{StreamExt, stream};
 use nixcache_core::{
-    IndexEntry, NarInfo, StoreHash, SystemArch, metadata::BuildIdentity, validate_store_path,
+    NarDigest, NarInfo, StoreHash, SystemArch, metadata::BuildIdentity, validate_store_path,
 };
 use nixcache_ghcr::create_tokio_reqwest_client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_slice, from_str, json, to_vec};
 
-use self::archives::{Downloads, Selection};
+use self::{
+    archives::{Downloads, Selection},
+    checks::{Evidence, ManagedArchive},
+};
 use crate::{
     artifact::{open_snapshot, seal_diagnostic, seal_snapshot},
     env::Env,
@@ -28,10 +31,8 @@ use crate::{
     metadata::MetadataClient,
     nix::CaptureMode,
     options::{AuthTokenArgs, OciTargetArgs},
-    progress::Progress,
     receipt::{Submission, check_content, content, fingerprint, official_signature, trust},
-    retention::invalid,
-    round::{Round, VERIFY_CONCURRENCY},
+    round::Round,
 };
 
 type Result<T> = result::Result<T, Box<dyn Error>>;
@@ -105,10 +106,11 @@ struct Snapshot {
     key: String,
     full: bool,
     downloads: Downloads,
-    entries: HashMap<StoreHash, IndexEntry>,
+    archives: BTreeMap<NarDigest, ManagedArchive>,
     submissions: Vec<Submission>,
     official: HashMap<StoreHash, NarInfo>,
     stats: Value,
+    evidence: Evidence,
 }
 
 impl Materials {
@@ -135,6 +137,8 @@ impl Materials {
         }
         let key = trust(None).await?;
         let mut entries = HashMap::new();
+        let mut archives = BTreeMap::new();
+        let mut private_paths = 0;
         let mut incoming = HashMap::new();
         let mut sources = HashMap::new();
         let mut probes = HashSet::new();
@@ -151,6 +155,7 @@ impl Materials {
                 || capture.attempt != Some(attempt)
                 || capture.input.as_ref() != Some(&round.input)
                 || receipt.origin.as_ref().and_then(|o| o.run_id) != Some(round.run)
+                || receipt.origin.as_ref().and_then(|o| o.run_attempt) != Some(attempt)
                 || receipt.system.as_str() != system
                 || receipt.repo != round.repo
                 || capture.build_json_mode != Some(CaptureMode::BuildClosure)
@@ -169,7 +174,18 @@ impl Materials {
                     return Err("不同平台对同一路径指定了不同来源".into());
                 }
             }
+            private_paths += capture.private.len();
             for (hash, stored) in &capture.private {
+                // 同一路径在不同平台的回执可能有不同保留时间，受控清单却必须完全一致。
+                let archive = ManagedArchive {
+                    compressed_size: stored.entry.narinfo_meta.file_size.ok_or("缺少压缩大小")?,
+                    manifest_digest: stored.manifest_digest.clone(),
+                };
+                let digest = &stored.entry.nar_digest;
+                if archives.get(digest).is_some_and(|prior| prior != &archive) {
+                    return Err("共享归档大小或受控清单不一致".into());
+                }
+                archives.insert(digest.clone(), archive);
                 if stored.retained_at > round.renewed_at
                     || entries
                         .insert(hash.clone(), stored.entry.clone())
@@ -226,11 +242,12 @@ impl Materials {
         if let Some(output) = output {
             seal_snapshot(output, &raw)?;
         }
+        let snapshot_digest = BuildIdentity::input_hash(&raw);
         let frozen_at = metadata
             .snapshot(
                 round.attempt,
                 round.renewed_at,
-                BuildIdentity::input_hash(&raw),
+                snapshot_digest.clone(),
                 freeze,
             )
             .await?;
@@ -247,9 +264,10 @@ impl Materials {
             .peak_bytes
             .checked_add(downloads.shared_bytes)
             .ok_or("验收空间估计溢出")?;
+        let level = if full { "full" } else { "light" };
         let stats = json!({
             "reason": self.reason,
-            "level": if full { "full" } else { "light" },
+            "level": level,
             "round": round.attempt,
             "frozenAt": frozen_at,
             "attempts": round.attempts,
@@ -258,6 +276,8 @@ impl Materials {
             "failed": round.failed,
             "peakBytes": peak_bytes,
             "archives": downloads.count(),
+            "privatePaths": private_paths,
+            "privateCount": archives.len(),
             "dependencyOnly": dependency_only,
             "complete": !round.failed && partial == 0 && submissions.len() == self.expected.len(),
         });
@@ -265,7 +285,15 @@ impl Materials {
             key,
             full,
             downloads,
-            entries,
+            archives,
+            evidence: Evidence::new(
+                round.repo.clone(),
+                round.run,
+                round.attempt,
+                snapshot_digest,
+                frozen_at,
+                level,
+            ),
             submissions,
             official,
             stats,
@@ -282,48 +310,41 @@ impl Snapshot {
         let oci =
             create_tokio_reqwest_client(&registry, &repo, credentials, false, Default::default())?;
         check_private_package(&oci).await?;
-        let mut blobs = HashMap::new();
-        for entry in self.entries.values() {
-            let size = entry.narinfo_meta.file_size.ok_or("缺少压缩大小")?;
-            if blobs
-                .insert(entry.nar_digest.clone(), size)
-                .is_some_and(|prior| prior != size)
-            {
-                return Err("共享归档大小不一致".into());
-            }
-        }
         self.stats["snapshotMs"] = json!(start.elapsed().as_millis());
         let head = Instant::now();
-        let private_count = blobs.len();
-        self.stats["privateCount"] = json!(private_count);
-        // 沿用收尾的八路并发。纯构建依赖也逐份核对是否仍可取得。
-        let checks = stream::iter(blobs)
-            .map(|(digest, size)| {
-                let oci = &oci;
-                async move {
-                    if oci.blobs().head_size(digest.as_str()).await? != Some(size) {
-                        return Err(invalid("原快照私有归档缺失或大小不符"));
-                    }
-                    Ok(())
-                }
-            })
-            .buffer_unordered(VERIFY_CONCURRENCY);
-        Progress::default()
-            .collect("核对私有归档", private_count, checks)
-            .await?;
+        self.evidence
+            .inspect(&oci, &self.archives, &mut self.stats)
+            .await;
         self.stats["headsMs"] = json!(head.elapsed().as_millis());
+        self.stats["streamBytes"] = json!(0);
+        self.stats["proxyBytes"] = json!(0);
+        self.evidence.ensure_clean(&mut self.stats)?;
         let download = Instant::now();
-        self.stats["streamBytes"] = json!(self.downloads.verify(&oci).await?);
+        let bytes = self
+            .downloads
+            .verify(&oci, |digest, error| {
+                self.evidence
+                    .download_error(digest, &self.archives[digest], error);
+            })
+            .await?;
+        self.stats["streamBytes"] = json!(bytes);
         self.stats["streamMs"] = json!(download.elapsed().as_millis());
-        cache::recover(
+        self.evidence.ensure_clean(&mut self.stats)?;
+        let result = cache::recover(
             &self.key,
             &self.submissions,
             self.full,
             self.official,
             oci,
             &mut self.stats,
+            |digest, status| {
+                self.evidence
+                    .blob_error(digest, &self.archives[digest], status)
+            },
         )
-        .await?;
+        .await;
+        self.evidence.ensure_clean(&mut self.stats)?;
+        result?;
         Ok(self.stats)
     }
 }
@@ -381,7 +402,11 @@ pub async fn run(operation: Operation) -> Result<()> {
     };
     if let Err(error) = execute(operation).await {
         if let Some(path) = diagnostics {
-            let _ = seal_diagnostic(&path, error.to_string().as_bytes());
+            let body = match error.downcast_ref::<Evidence>() {
+                Some(evidence) => to_vec(evidence)?,
+                None => error.to_string().into_bytes(),
+            };
+            seal_diagnostic(&path, &body).map_err(|_| "验收失败，无法保存加密诊断")?;
         }
         return Err("无法核实原验收快照、归档或 24 小时窗口，材料不可恢复时请重新构建".into());
     }

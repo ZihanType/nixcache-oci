@@ -67,6 +67,7 @@ impl Archive {
 // 一个路径在某平台被上传，也可能仅在另一平台的运行时闭包中出现。
 #[derive(Default)]
 pub(super) struct Selection {
+    archives: BTreeMap<NarDigest, Archive>,
     uploaded: BTreeSet<NarDigest>,
     copies: HashMap<NarDigest, usize>,
     runtime: BTreeSet<StoreHash>,
@@ -75,7 +76,25 @@ pub(super) struct Selection {
 }
 
 impl Selection {
+    // 核实签名后，上传结果与生产最终选定的版本可能压缩方式不同。
+    // 一旦摘要相同，压缩大小、原始摘要和大小必须全部一致。
+    fn include_archive(&mut self, entry: &IndexEntry) -> Result<(), BuilderError> {
+        let archive = Archive::from_entry(entry)?;
+        if self
+            .archives
+            .get(&entry.nar_digest)
+            .is_some_and(|prior| prior != &archive)
+        {
+            return Err(invalid("共享归档的内容元数据不一致"));
+        }
+        self.archives.insert(entry.nar_digest.clone(), archive);
+        Ok(())
+    }
+
     pub fn include(&mut self, s: &Submission) -> Result<(), BuilderError> {
+        for stored in s.capture.private.values() {
+            self.include_archive(&stored.entry)?;
+        }
         for (hash, outcome) in &s.receipt.outcomes {
             if let PathOutcome::Uploaded(actual) = outcome {
                 // 跨机竞态中，仍要检查生产选定的归档，以及本机上传且被其他路径引用的同一归档。
@@ -84,6 +103,7 @@ impl Selection {
                     .private
                     .get(hash)
                     .ok_or_else(|| invalid("缺少本轮上传的归档"))?;
+                self.include_archive(actual)?;
                 self.uploaded.insert(actual.nar_digest.clone());
                 self.uploaded.insert(winner.entry.nar_digest.clone());
             }
@@ -119,16 +139,7 @@ impl Selection {
         full: bool,
     ) -> Result<Downloads, BuilderError> {
         let mut selected = Downloads::default();
-        // 私有条目逐路径验签后再按归档聚合。同一正文不能同时声明不同的原始摘要或大小。
-        let mut archives = BTreeMap::new();
-        for entry in entries.values() {
-            let archive = Archive::from_entry(entry)?;
-            if let Some(other) = archives.insert(entry.nar_digest.clone(), archive.clone())
-                && archive != other
-            {
-                return Err(invalid("共享归档的内容元数据不一致"));
-            }
-        }
+        let archives = &self.archives;
         for hash in &self.probes {
             let entry = entries
                 .get(hash)
@@ -181,11 +192,34 @@ pub(crate) async fn verify_uploaded<T: OciTransport + Clone>(
     oci: &OciClient<T>,
     entry: &IndexEntry,
 ) -> Result<u64, BuilderError> {
-    let mut selected = Downloads::default();
-    selected
-        .stream
-        .insert(entry.nar_digest.clone(), Archive::from_entry(entry)?);
-    selected.verify(oci).await
+    let mut bytes = 0;
+    Archive::from_entry(entry)?
+        .download(oci, &entry.nar_digest, &mut bytes)
+        .await?;
+    Ok(bytes)
+}
+
+impl Archive {
+    async fn download<T: OciTransport + Clone>(
+        &self,
+        oci: &OciClient<T>,
+        digest: &NarDigest,
+        bytes: &mut u64,
+    ) -> Result<(), BuilderError> {
+        let response = oci.blobs().stream(digest.as_str()).await?;
+        if response.status.as_u16() != 200 {
+            return Err(invalid("归档响应不完整"));
+        }
+        let body = response
+            .stream
+            .map_err(Error::other)
+            .inspect_ok(|chunk| *bytes = bytes.saturating_add(chunk.len() as u64));
+        self.verify(StreamReader::new(body)).await?;
+        if *bytes != self.compressed {
+            return Err(invalid("归档压缩大小不匹配"));
+        }
+        Ok(())
+    }
 }
 
 impl Downloads {
@@ -193,34 +227,30 @@ impl Downloads {
         self.private.len() + self.official
     }
 
-    pub async fn verify<T: OciTransport + Clone>(
+    pub(super) async fn verify<T: OciTransport + Clone>(
         self,
         oci: &OciClient<T>,
+        mut failed: impl FnMut(&NarDigest, &BuilderError),
     ) -> Result<u64, BuilderError> {
-        // 限制并行解压的内存和网络开销，同一摘要只读取一次。
+        // 限制并行解压的内存和网络开销，同一摘要只读取一次。失败也要累计已读字节。
         const PARALLEL: usize = 4;
-        stream::iter(self.stream)
+        let mut downloads = stream::iter(self.stream)
             .map(|(digest, archive)| async move {
-                let response = oci.blobs().stream(digest.as_str()).await?;
-                if response.status.as_u16() != 200 {
-                    return Err(invalid("归档响应不完整"));
-                }
-                let mut bytes = 0u64;
-                let body = response
-                    .stream
-                    .map_err(Error::other)
-                    .inspect_ok(|chunk| bytes = bytes.saturating_add(chunk.len() as u64));
-                archive.verify(StreamReader::new(body)).await?;
-                if bytes != archive.compressed {
-                    return Err(invalid("归档压缩大小不匹配"));
-                }
-                Ok(bytes)
+                let mut bytes = 0;
+                let result = archive.download(oci, &digest, &mut bytes).await;
+                (digest, bytes, result)
             })
-            .buffer_unordered(PARALLEL)
-            .try_fold(0u64, |total, n| async move {
-                total.checked_add(n).ok_or_else(|| invalid("下载计量溢出"))
-            })
-            .await
+            .buffer_unordered(PARALLEL);
+        let mut total = 0u64;
+        while let Some((digest, bytes, result)) = downloads.next().await {
+            total = total
+                .checked_add(bytes)
+                .ok_or_else(|| invalid("下载计量溢出"))?;
+            if let Err(error) = result {
+                failed(&digest, &error);
+            }
+        }
+        Ok(total)
     }
 }
 

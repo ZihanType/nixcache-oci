@@ -20,5 +20,9 @@ summary() {
   env -u NIXCACHE_ARTIFACT_KEY -u GITHUB_TOKEN -u GH_TOKEN node "$GITHUB_ACTION_PATH/summary.mjs" "$1"
 }
 summary space
-nixcache snapshot verify --input snapshot.enc --round "$ROUND" --diagnostics verify-diagnostic.enc > verification/download.json
+if ! nixcache snapshot verify --input snapshot.enc --round "$ROUND" --diagnostics verify-diagnostic.enc > verification/download.json; then
+  # 归档故障仍有可公开的分类计量。材料无法还原时没有可信统计。
+  if [[ -s verification/download.json ]]; then summary report; fi
+  exit 1
+fi
 summary report
