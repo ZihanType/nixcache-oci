@@ -1,5 +1,10 @@
 //! 入队只认已核实的内存事件。上传明细供收尾核对来源，不可据此授权路径。
-use std::{collections::HashMap, fs::File, io::Write, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::Write,
+    time::Duration,
+};
 
 use futures_util::{StreamExt, stream};
 use nixcache_core::{IndexEntry, NarDigest};
@@ -26,6 +31,8 @@ pub(super) struct Summary {
     pub(super) rejected: usize,
     #[serde(skip)]
     pub(super) uploaded: HashMap<String, Box<IndexEntry>>,
+    #[serde(skip)]
+    pub(super) rejected_paths: HashSet<String>,
     deferred: usize,
     pending: usize,
     published: usize,
@@ -69,11 +76,14 @@ async fn record(mut entries: Receiver<Record>, mut file: File) -> Result<Summary
     while let Some(entry) = entries.recv().await {
         append(&mut file, &entry)?;
         if let Some(uploaded) = entry.entry {
-            summary.uploaded.insert(entry.path, uploaded);
+            summary.uploaded.insert(entry.path.clone(), uploaded);
         }
         match entry.outcome {
             Outcome::Deferred => summary.deferred += 1,
-            Outcome::Rejected => summary.rejected += 1,
+            Outcome::Rejected => {
+                summary.rejected_paths.insert(entry.path);
+                summary.rejected = summary.rejected_paths.len();
+            }
             Outcome::Pending => summary.pending += 1,
             Outcome::Published => summary.published += 1,
             Outcome::Official => summary.official += 1,

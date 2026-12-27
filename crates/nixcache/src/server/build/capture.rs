@@ -19,7 +19,7 @@ use tempfile::tempdir;
 use time::UtcDateTime;
 use tokio::{io::AsyncReadExt, net::UnixStream, process::Command, time::timeout};
 
-use super::{BuildSession, CAPTURE, Graph, LiveIndex, ProxyError, Publisher};
+use super::{BuildSession, CAPTURE, Graph, LiveIndex, ProxyError, Publisher, stream::Summary};
 use crate::{
     env::Env,
     nix::{CaptureMode, ClosureEngine, NixCli, ParallelExportConfig, filter::NixPathInfoItem},
@@ -211,11 +211,39 @@ pub(super) async fn finish(
     graph: &Graph,
     index: &LiveIndex,
     publisher: &Publisher,
-    uploaded: Uploaded,
+    summary: Summary,
 ) -> Result<u8, ProxyError> {
     let scope = graph
         .scope(&read(dir.join("report.json")).map_err(|_| BuildSession)?)
         .await?;
+    if !summary.rejected_paths.is_empty() {
+        // 永久拒绝向引用方传播。其余路径仍可补漏，无需探针，也不能签发完整回执。
+        let paths = closure(scope.paths).await?;
+        let mut parents = HashMap::<_, Vec<_>>::new();
+        for item in &paths {
+            for dependency in &item.references {
+                parents.entry(dependency).or_default().push(&item.path);
+            }
+        }
+        let mut blocked = HashSet::new();
+        let mut queue = summary.rejected_paths.iter().collect::<Vec<_>>();
+        while let Some(path) = queue.pop() {
+            if blocked.insert(path)
+                && let Some(users) = parents.get(path)
+            {
+                queue.extend(users);
+            }
+        }
+        stream::iter(paths.iter().filter(|item| !blocked.contains(&item.path)))
+            .for_each_concurrent(
+                ParallelExportConfig::default_concurrency(),
+                |item| async move {
+                    let _ = reconcile(item, publisher).await;
+                },
+            )
+            .await;
+        return Err(BuildSession);
+    }
     if scope.paths.is_empty() && scope.partial.is_some() {
         return Ok(2);
     }
@@ -252,7 +280,7 @@ pub(super) async fn finish(
         ..Default::default()
     };
     capture.validate_probe().map_err(|_| BuildSession)?;
-    let outcomes = publish(&mut capture, publisher, uploaded, index, dir).await?;
+    let outcomes = publish(&mut capture, publisher, summary.uploaded, index, dir).await?;
     let receipt = BuildReceipt::new(
         system,
         Env::get("NIXCACHE_REPO").ok_or(BuildSession)?,

@@ -211,6 +211,10 @@ def check_faults(binary, env, packages, writes):
             }
             """.replace("@name@", failure).replace("@system@", system).replace("@nonce@", root.name)
             plan = json.loads(nix("build", "--dry-run", "--offline", "--json", "--no-link", "--expr", expr))
+            if outcome == "rejected":
+                # 独立输出和失败的路径同属该平台，只有失败路径发通知。
+                independent = expr.replace("corrupt", "independent")
+                plan.extend(json.loads(nix("build", "--dry-run", "--offline", "--json", "--no-link", "--expr", independent)))
             manifest = root / "targets.json"
             manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
                 runAttempt=env["GITHUB_RUN_ATTEMPT"], inputId=identity.read_text(), targets=plan)))
@@ -231,13 +235,14 @@ def check_faults(binary, env, packages, writes):
                                    check=True, timeout=3)
                 finally:
                     resume.set()
-                if outcome == "deferred":
-                    # 确认后台已放弃重试，恢复回环服务，收尾必须补齐且仍记为本轮上传。
-                    wait_for(lambda: "deferred" in (session / "stream.jsonl").read_text(), "后台未记入待补漏")
+                if outcome in ("deferred", "rejected"):
+                    wait_for(lambda: outcome in (session / "stream.jsonl").read_text(), "后台未记入失败")
+                    if outcome == "rejected":
+                        nix("build", "--offline", "--no-link", "--expr", independent)
                     packages.failure = None
                     report = root / "result.json"
                     report.write_text(json.dumps(plan))
-                    receipt = root / "receipt.json"
+                    receipt = root / f"{failure}-receipt.json"
                     command = [binary, "capture", "--build-session", session, "--build-json", report,
                                "--output-receipt", receipt]
                 else:
@@ -254,4 +259,6 @@ def check_faults(binary, env, packages, writes):
                     assert json.loads((session / "drained.json").read_text())["deferred"] == 1
                     assert json.loads(receipt.read_text())["outcomes"][Path(path).name[:32]]["kind"] == "uploaded"
                 if outcome == "rejected":
-                    assert len([p for op, p in writes if op == "PUT" and "/blobs/uploads/" in p]) == 1
+                    assert not receipt.exists()
+                    sibling = plan[1]["outputs"]["out"]
+                    assert query(Path(sibling).name[:32] + ".narinfo") == 200, "拒绝一项不能跳过独立产物补漏"

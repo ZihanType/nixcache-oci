@@ -175,8 +175,8 @@ pub(super) async fn start(
         .map_err(|_| BuildSession)?;
         rename(dir.join(".drained"), dir.join("drained.json")).map_err(|_| BuildSession)?;
         let mut status = u8::from(summary.rejected == 0);
-        if reconcile && status == 1 {
-            let result = capture::finish(&dir, &graph, &index, &publisher, summary.uploaded).await;
+        if reconcile {
+            let result = capture::finish(&dir, &graph, &index, &publisher, summary).await;
             status = result.unwrap_or_default();
         }
         drop(secret);
