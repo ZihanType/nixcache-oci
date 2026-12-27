@@ -24,7 +24,7 @@ async function client(t, issuer, metadata, input = privateInput) {
     ACTIONS_ID_TOKEN_REQUEST_TOKEN: secret, GITHUB_RUN_ID: '321', GITHUB_RUN_ATTEMPT: '1',
     NIXCACHE_METADATA_URL: metadata, NIXCACHE_REPO: repo, NIXCACHE_SOURCE_REF: 'refs/heads/feature',
   };
-  return (overrides = {}) => execute(process.env.NIXCACHE_BIN, ['metadata', '--input-id-file', path],
+  return (overrides = {}, operation = 'metadata') => execute(process.env.NIXCACHE_BIN, [operation, '--input-id-file', path],
     { env: { ...env, ...overrides } });
 }
 
@@ -113,11 +113,15 @@ test('public-nix-ci 默认不限制私有来源分支，公共工作流身份保
   await run({ NIXCACHE_SOURCE_REF: 'refs/heads/topic', GITHUB_RUN_ID: claims.run_id });
 });
 
-test('启用通用来源限制后，未提供和未获准的私有来源均不能取得构建权限', async t => {
-  const { issuer, url } = await localMetadata(t, { sources: ['refs/heads/main'] });
+test('来源限制仅约束上传，在绑定同一轮输入后仍允许读取', async t => {
+  const { claims, issuer, url } = await localMetadata(t, { sources: ['refs/heads/main'] });
   const run = await client(t, issuer, url);
-  for (const source of ['', 'main', 'refs/heads/feature', 'refs/heads/main-extra']) {
-    await assert.rejects(run({ NIXCACHE_SOURCE_REF: source }), rejected);
+  for (const source of ['', 'main', 'refs/heads/feature', 'refs/heads/main-extra','refs/heads/main']) {
+    claims.run_id = String(Number(claims.run_id ?? 321) + 1);
+    const env = { NIXCACHE_SOURCE_REF: source, GITHUB_RUN_ID: claims.run_id };
+    await run(env);
+    if (source === 'refs/heads/main') await run(env, 'publish-status');
+    else await assert.rejects(run(env, 'publish-status'), rejected);
+    await assert.rejects(run({ ...env, NIXCACHE_SOURCE_REF: 'refs/heads/other' }), rejected);
   }
-  await run({ NIXCACHE_SOURCE_REF: 'refs/heads/main' });
 });

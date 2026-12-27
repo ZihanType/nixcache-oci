@@ -35,6 +35,23 @@ struct Claims {
     run_attempt: String,
 }
 
+impl Claims {
+    fn matches_run(
+        &self,
+        run_id: &str,
+        attempt: &str,
+        requested: &str,
+        trusted: &str,
+        audience: &str,
+    ) -> bool {
+        self.run_id == run_id
+            && self.run_attempt == attempt
+            && !trusted.is_empty()
+            && requested == trusted
+            && self.aud == audience
+    }
+}
+
 #[derive(Clone, Deserialize)]
 struct Key {
     kty: String,
@@ -140,18 +157,20 @@ pub(super) async fn authorize_maintenance(
         }
         _ => return Err(Denied),
     };
-    let workflow = claims.workflow_ref;
+    let workflow = &claims.workflow_ref;
     let repo = env.var("NIXCACHE_REPO")?.to_string();
     let origin = req.url()?.origin().ascii_serialization();
-    if !workflows.contains(&workflow)
-        || workflow == env.var("NIXCACHE_WORKFLOW_REF")?.to_string()
+    if !workflows.contains(workflow)
+        || *workflow == env.var("NIXCACHE_WORKFLOW_REF")?.to_string()
         || !workflow.starts_with(&format!("{}/.github/workflows/", claims.repository))
         || !matches!(claims.event_name.as_str(), "workflow_dispatch" | "schedule")
-        || claims.run_id != identity.run_id
-        || claims.run_attempt != identity.run_attempt
-        || repo.is_empty()
-        || repo != identity.repo
-        || claims.aud != identity.audience(&origin, purpose)
+        || !claims.matches_run(
+            &identity.run_id,
+            &identity.run_attempt,
+            &identity.repo,
+            &repo,
+            &identity.audience(&origin, purpose),
+        )
     {
         return Err(Denied);
     }
@@ -185,13 +204,19 @@ pub(super) async fn authenticate(
             claims.event_name.as_str(),
             "repository_dispatch" | "workflow_dispatch" | "schedule" | "push"
         )
-        || claims.run_id != identity.run_id
-        || claims.run_attempt != identity.run_attempt
-        || repo.is_empty()
-        || repo != identity.repo
-        || claims.aud != identity.audience(&origin, purpose)
+        || !claims.matches_run(
+            &identity.run_id,
+            &identity.run_attempt,
+            &identity.repo,
+            &repo,
+            &identity.audience(&origin, purpose),
+        )
     {
         return Err(Denied);
+    }
+    // 来源白名单只限制发布及其收尾，读取仍校验轮次绑定，验收另核对冻结快照。
+    if matches!(purpose, "read" | "verify") {
+        return Ok(());
     }
     // GitHub 的 ref 描述公共工作流。私有配置分支来自受信作业核实的输入，
     // 由同一个签名受众约束，不能用公共工作流的默认分支代替。
