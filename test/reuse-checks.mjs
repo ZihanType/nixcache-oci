@@ -258,6 +258,9 @@ async function checkRerun(t,service,old,items) {
 // 重放构建者实际登记的官方和私有指纹，核对隔离是否阻断两种复用入口。
 export async function checkBlocked(service, identity, items) {
   const call = access(service, identity);
+  const proofs = await call('proofs', 'read', {identity, hashes:items.map(item => item.store_hash)});
+  assert.equal(proofs.status, 200);
+  assert.deepEqual(proofs.value, [], '间接依赖缺失归档的官方路径不能提供证明');
   const batch_id = createHash('sha256').update(JSON.stringify(items)).digest('hex');
   const batch = await call('reuse','publish',{identity,batch_id,items});
   const results = batch.value.map(result => result.Ok);

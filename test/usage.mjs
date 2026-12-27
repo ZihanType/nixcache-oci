@@ -326,6 +326,23 @@ test('隔离验收覆盖经过的完整 UTC 日，并继续单独记录实际运
   assert.equal(data.days[0].account.storageSample.latest,'2026-03-03T23:50:00Z');
 });
 
+test('批量查询官方证明的 Worker 与 D1 用量计入索引读取', async t => {
+  const root = await mkdtemp(join(tmpdir(),'proof-cost-'));
+  t.after(() => rm(root,{recursive:true}));
+  const file = join(root,'operations.private');
+  const event = {kind:'worker', at:Date.now(), status:200, d1:{queries:2,read:5,written:0}};
+  await writeFile(file, ['/v1/index','/v1/proofs'].map(route => JSON.stringify({...event,route})).join('\n'));
+  await execute('node', ['actions/report/cost.mjs','build'], {env:{
+    ...process.env, RUNNER_TEMP:root, NIXCACHE_OPERATIONS:file, GITHUB_RUN_ID:'42',
+    GITHUB_RUN_ATTEMPT:'1', NIXCACHE_SYSTEM:'aarch64-darwin',
+  }});
+  const {rows} = JSON.parse(await readFile(join(root,'cost-build.json'),'utf8'));
+  assert.equal(rows.length, 1);
+  const [{group,requests,queries,rowsRead,rowsWritten}] = rows;
+  assert.deepEqual({group,requests,queries,rowsRead,rowsWritten},
+    {group:'index',requests:2,queries:4,rowsRead:10,rowsWritten:0});
+});
+
 async function audit(t,mode='billing') {
   const root=await mkdtemp(join(tmpdir(),'audit-'));
   t.after(()=>rm(root,{recursive:true,force:true}));

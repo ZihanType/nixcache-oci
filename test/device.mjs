@@ -16,15 +16,16 @@ test('管理员可独立登记、列出和撤销设备，读取凭据不会交�
   assert.ok(first.length > 32 && first !== second);
   await assert.rejects(device('register', 'alpha'), { code: 1, stdout: '' });
   assert.equal((await device('list')).stdout, 'alpha\nbeta\n');
-  const read = async (value, route = '/v1/index', repo = 'example/production') => {
+  const read = async (value, route = '/v1/index', repo = 'example/production', query = {}) => {
     const response = await fetch(fixture.url + route, {
       method: 'POST', headers: { authorization: 'Bearer ' + value, 'content-type': 'application/json' },
-      body: JSON.stringify({ identity: { repo } }),
+      body: JSON.stringify({ identity: { repo }, ...query }),
     });
     return response.status;
   };
   assert.equal(await read(first), 200);
   assert.equal(await read(first, '/v1/index', 'other/cache'), 401);
+  assert.equal(await read(first, '/v1/proofs', 'example/production', {hashes:['0'.repeat(32)]}), 401);
   assert.equal(await read(first, '/v1/publish'), 401);
   assert.equal(await read(first, '/v1/device'), 404);
   assert.equal(await read(first, '/v1/reuse-mode'), 404);

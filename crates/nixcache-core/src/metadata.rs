@@ -41,6 +41,8 @@ pub enum Route {
     Changes,
     #[strum(serialize = "/v1/lookup")]
     Lookup,
+    #[strum(serialize = "/v1/proofs")]
+    Proofs,
     #[strum(serialize = "/v1/publish-status")]
     Status,
     #[strum(serialize = "/v1/publish-close")]
@@ -89,6 +91,8 @@ impl Route {
             | Self::Status
             | Self::Close
             | Self::Cancel => 4096,
+            // 身份沿用读取请求的 4 KiB，每个哈希另计 32 字符、引号与分隔符。
+            Self::Proofs => 4096 + PROOF_LIMIT * 35,
             Self::RepairRecovered
             | Self::Repair
             | Self::Gc
@@ -104,7 +108,7 @@ impl Route {
 
     pub fn purpose(self) -> Option<&'static str> {
         Some(match self {
-            Self::Index | Self::Lookup | Self::Changes => "read",
+            Self::Index | Self::Lookup | Self::Changes | Self::Proofs => "read",
             Self::Publish
             | Self::Prepare
             | Self::Official
@@ -402,6 +406,17 @@ pub struct LookupRequest {
     pub store_hash: StoreHash,
 }
 
+/// 沿用索引分页上限，控制单次读取和返回的官方证明总量。
+pub const PROOF_LIMIT: usize = 64;
+
+/// 仅供受信构建查询可用的官方证明，客户端按完整路径和内容逐条验签。
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProofRequest {
+    pub identity: BuildIdentity,
+    pub hashes: Vec<StoreHash>,
+}
+
 /// 受信作业在签名前核对目标和已存在的内容，不接受来自构建钩子的网络调用。
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -480,7 +495,7 @@ pub struct Official {
     pub evidence: OfficialEvidence,
 }
 
-/// 仅受信的发布请求返回待发布状态和官方证据。读取接口只返回已发布的私有条目。
+/// 仅受信的发布请求返回待发布状态。设备读取接口只返回已发布的私有条目。
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublicationState {

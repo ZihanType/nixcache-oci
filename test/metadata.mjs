@@ -146,3 +146,48 @@ test('来源限制仅约束上传，在绑定同一轮输入后仍允许读取',
     await assert.rejects(run({ ...env, NIXCACHE_SOURCE_REF: 'refs/heads/other' }), rejected);
   }
 });
+
+test('受信构建只读查询官方证明，只返回请求中的有效命中', async t => {
+  const service = await localMetadata(t);
+  const identity = {repo, run_id:'321', run_attempt:'1', input_hash:'a'.repeat(64)};
+  const call = access(service, identity);
+  const hashes = ['0'.repeat(32), '1'.repeat(32)];
+  // 与构建前读取索引一样，先绑定本轮输入，单独计量证明读取。
+  assert.equal((await call('index', 'read', {identity})).status, 200);
+  const result = await call('proofs', 'read', {identity, hashes});
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.value, []);
+  assert.equal(result.cost.written, 0);
+
+  // 与 finish_round.py 的离线官方样例相同，使用其 path-info 签名在另一构建中登记。
+  const producer = {...identity, run_id:'320'};
+  const hash = '5sc7wjjhx2y9gmmcagai9nkvardf0gg6';
+  const evidence = {
+    store_path:'/nix/store/' + hash + '-libSystem-B', nar_size:432, references:[],
+    nar_hash:'sha256-ReMsYzigTkqkmwASOY/BUutxCKUHdjL5xe2LJqNJvOw=',
+    signature:'cache.nixos.org-1:fFGfj6eZeickwU5RdMOxeb3hdsb3LDmnVMIovajb5jsJZwZmoDX+8mOE4yLOa83XswxjFtIMoExI7xOo5NAVAg==',
+  };
+  const fingerprint = '1;' + evidence.store_path + ';sha256:1v5w96ijd2zdqpwk4xh7ll473ssjq67kj4h0kfj4lkm071ijrqs5;432;';
+  const saved = await access(service, producer)('official', 'publish', {identity:producer, fingerprint, evidence});
+  assert.equal(saved.status, 200);
+  const mixed = await call('proofs', 'read', {identity, hashes:[...hashes, hash]});
+  assert.deepEqual(mixed.value, [evidence]);
+  assert.equal(mixed.cost.written, 0);
+  assert.deepEqual((await call('proofs', 'read', {identity, hashes})).value, []);
+});
+
+test('官方证明每批接受 1 至 64 个不同的 Store 哈希，拒绝错误用途和轮次输入', async t => {
+  const service = await localMetadata(t);
+  const identity = {repo, run_id:'321', run_attempt:'1', input_hash:'a'.repeat(64)};
+  const call = access(service, identity);
+  const hashes = Array.from({length:64}, (_,i) => String(i).padStart(32,'0'));
+  const query = batch => call('proofs', 'read', {identity, hashes:batch});
+  assert.equal((await query(hashes)).status, 200);
+  assert.equal((await query([hashes[0]])).status, 200);
+  assert.equal((await call('proofs', 'publish', {identity, hashes})).status, 401);
+  const changed = {...identity, input_hash:'b'.repeat(64)};
+  assert.equal((await access(service,changed)('proofs', 'read', {identity:changed, hashes})).status, 401);
+  for (const invalid of [[], [hashes[0], hashes[0]], [...hashes, '1'.repeat(32)], ['invalid']]) {
+    assert.equal((await query(invalid)).status, 401);
+  }
+});

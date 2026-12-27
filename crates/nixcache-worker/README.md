@@ -51,6 +51,8 @@ env NIXCACHE_BIN="$target/debug/nixcache" npm test
 
 原生 `MetadataClient::from_actions` 保持本轮身份与 HTTP 连接池。`index()` 以 `read` 用途请求短期令牌，向 `POST /v1/index` 发送 Bearer 令牌和 JSON 格式的 `IndexRequest`。请求中的 `identity` 绑定本轮输入，`after` 为不包含在本页中的 Store 哈希游标，`limit` 每页上限为 64。客户端核对顺序并取得完整的 `ProductionIndex`。单路径补查通过 `POST /v1/lookup`，哈希仅放入请求正文。只有 200 和有效响应可用于判断缺包。双方共享 [Rust 类型](../nixcache-core/src/metadata.rs)。
 
+受信构建可用 `read` 令牌向 `POST /v1/proofs` 发送 `ProofRequest`，其中 `identity` 绑定本轮输入，`hashes` 包含 1 至 64 个不同的 Store 哈希。响应只含已生效且未隔离的官方证明，全部未命中时返回空数组。客户端须逐项验签并核对本地内容。查询沿用首次读取的身份绑定，不登记复用、不续期，用量计入索引读取。设备不能使用此接口。
+
 [个人设备](../../docs/operations.md#个人设备)使用独立的长期只读令牌。请求中的 `identity` 只含 `repo`，Worker 通过 `read_devices` 检查校验值。设备不具备写入权限，管理员通过本机 `cf` 直接管理 D1。
 
 代理记录全量首页的 `cursor`，读取完整索引后调用 `POST /v1/changes` 追赶增量。`after` 是已经处理的版本号，每个哈希只保留最后一次变更。删除时条目为 `null`。`more` 为真时按最后版本继续翻页。全部验签通过后代理一次性应用变更并提交游标。

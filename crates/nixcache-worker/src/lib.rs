@@ -9,25 +9,25 @@ mod repair;
 mod reuse;
 mod verification;
 
-use std::pin::Pin;
+use std::{collections::BTreeSet, pin::Pin};
 
 use nixcache_core::{
     StoreHash,
     gc::{InventoryRequest, VERSION_BATCH, Version},
     metadata::{
         BuildIdentity, Change, ChangesPage, ChangesRequest, IndexPage, IndexRequest, LookupRequest,
-        OfficialRequest, PrepareRequest, PublicationBatch, PublishRequest, Reader, RenewRequest,
-        ReuseBatch, Route, device_verifier,
+        OfficialRequest, PROOF_LIMIT, PrepareRequest, ProofRequest, PublicationBatch,
+        PublishRequest, Reader, RenewRequest, ReuseBatch, Route, device_verifier,
     },
 };
 use serde::Deserialize;
-use serde_json::{from_slice, from_str};
+use serde_json::{from_slice, from_str, to_string};
 use worker::{Context, Env, Error, Method, Request, Response, Result, event};
 
 use self::{
     Failure::{Denied, Service},
     meter::RequestEnv,
-    publication::Closure,
+    publication::{Closure, OfficialEntry},
 };
 
 enum Failure {
@@ -87,6 +87,30 @@ async fn index(env: &RequestEnv, query: IndexRequest) -> Result<Response> {
         page.next = page.entries.last().and_then(|entry| entry.store_hash());
     }
     Response::from_json(&page)
+}
+
+async fn proofs(env: &RequestEnv, hashes: &[StoreHash]) -> Result<Response, Failure> {
+    // 只读已发布且未被隔离的官方记录。构建端取得签名后仍须与本地内容逐项核对。
+    let result = env
+        .d1("DB")?
+        .prepare(
+            "SELECT entry FROM visible_official WHERE store_hash IN (SELECT value FROM json_each(?))",
+        )
+        .bind(&[to_string(hashes).map_err(|_| Service)?.into()])?
+        .all()
+        .await?;
+    if !result.success() {
+        return Err(Service);
+    }
+    let mut evidence = Vec::new();
+    for row in result.results::<Row>()? {
+        evidence.push(
+            from_str::<OfficialEntry>(&row.entry)
+                .map_err(|_| Service)?
+                .narinfo_meta,
+        );
+    }
+    Ok(Response::from_json(&evidence)?)
 }
 
 async fn changes(env: &RequestEnv, query: ChangesRequest) -> Result<Response, Failure> {
@@ -268,6 +292,16 @@ async fn dispatch(mut req: Request, env: RequestEnv) -> Result<Response, Failure
             let body: LookupRequest = from_slice(&bytes).map_err(|_| Denied)?;
             authorize_read(&req, &env, &body.identity).await?;
             publication::lookup_one(&env, body).await
+        }),
+        Route::Proofs => Box::pin(async {
+            let ProofRequest { identity, hashes } = from_slice(&bytes).map_err(|_| Denied)?;
+            if !(1..=PROOF_LIMIT).contains(&hashes.len())
+                || hashes.iter().collect::<BTreeSet<_>>().len() != hashes.len()
+            {
+                return Err(Denied);
+            }
+            oidc::authorize(&req, &env, &identity, route.purpose().ok_or(Denied)?).await?;
+            proofs(&env, &hashes).await
         }),
         Route::Index => Box::pin(async {
             let query: IndexRequest = from_slice(&bytes).map_err(|_| Denied)?;
