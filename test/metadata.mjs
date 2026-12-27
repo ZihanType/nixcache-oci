@@ -1,0 +1,123 @@
+// 从原生命令观察身份与故障。模拟边界只有 Actions 的签发接口和外部服务故障。
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { endpoint, localMetadata } from './metadata-fixture.mjs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { promisify } from 'node:util';
+
+const execute = promisify(execFile);
+const privateInput = 'a'.repeat(40) + '-' + 'b'.repeat(64);
+const secret = 'private-job-request-token';
+const token = 'private-jwt';
+const repo = 'example/production';
+
+async function client(t, issuer, metadata, input = privateInput) {
+  const directory = await mkdtemp(join(tmpdir(), 'metadata-'));
+  t.after(() => rm(directory, { recursive: true }));
+  const path = join(directory, 'input-id');
+  await writeFile(path, input);
+  const env = {
+    ...process.env, ACTIONS_ID_TOKEN_REQUEST_URL: issuer + '/token?api-version=2',
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN: secret, GITHUB_RUN_ID: '321', GITHUB_RUN_ATTEMPT: '1',
+    NIXCACHE_METADATA_URL: metadata, NIXCACHE_REPO: repo, NIXCACHE_SOURCE_REF: 'refs/heads/feature',
+  };
+  return (overrides = {}) => execute(process.env.NIXCACHE_BIN, ['metadata', '--input-id-file', path],
+    { env: { ...env, ...overrides } });
+}
+
+test('受信作业取得短期身份并读取空索引，只输出条目数', async t => {
+  const issuer = await endpoint(t, (req, res) => {
+    const query = new URL(req.url, 'http://localhost').searchParams;
+    assert.equal(query.get('api-version'), '2');
+    assert.match(query.get('audience'), /^nixcache:read:[a-f0-9]{64}$/);
+    assert.equal(req.headers.authorization, 'Bearer ' + secret);
+    res.end(JSON.stringify({ value: token }));
+  });
+  const metadata = await endpoint(t, (req, res) => {
+    assert.equal(req.url, '/v1/index');
+    assert.equal(req.headers.authorization, 'Bearer ' + token);
+    res.end(JSON.stringify({ entries: [] }));
+  });
+  const run = await client(t, issuer, metadata);
+  assert.deepEqual(await run(), { stdout: '{"entries":0}\n', stderr: '' });
+});
+
+test('身份和服务故障不能伪装为空索引或泄露错误正文', async t => {
+  let status, issuerStatus, data;
+  const issuer = await endpoint(t, (req, res) => {
+    res.writeHead(issuerStatus);
+    res.end(JSON.stringify({ value: token }));
+  });
+  const metadata = await endpoint(t, (req, res) => {
+    res.writeHead(status);
+    res.end(data);
+  });
+  const run = await client(t, issuer, metadata);
+  for (const failure of [401, 403, 429, 503, 404, 302, 200]) {
+    for (const fromIssuer of [false, true]) {
+      if (failure === 200 && fromIssuer) continue;
+      issuerStatus = fromIssuer ? failure : 200;
+      status = fromIssuer ? 200 : failure;
+      data = failure === 200 ? 'invalid ' + privateInput + secret : '{"entries":[]}';
+      const message = [401, 403].includes(failure) ? '元数据身份被拒绝' : '元数据服务不可用';
+      await assert.rejects(run(), { code: 1, stdout: '', stderr: message + '\n' });
+    }
+  }
+});
+
+test('在本地 D1 应用迁移，受信工作流经实际 Worker 读到空索引', async t => {
+  const { issuer, url } = await localMetadata(t);
+  const run = await client(t, issuer, url);
+  assert.deepEqual(await run(), { stdout: '{"entries":0}\n', stderr: '' });
+});
+
+const rejected = { code: 1, stdout: '', stderr: '元数据身份被拒绝\n' };
+
+test('校验签名、工作流、用途、缓存目标、轮次与输入，不信任调用方自报的权限', async t => {
+  const { claims, issuer, url } = await localMetadata(t);
+  const run = await client(t, issuer, url);
+  for (const change of [
+    { iss: 'https://example.invalid' }, { exp: Math.floor(Date.now() / 1000) - 1 },
+    { nbf: Math.floor(Date.now() / 1000) + 600 }, { repository: 'another/ci' },
+    { workflow_ref: 'example/ci/.github/workflows/other.yml@refs/heads/main' },
+    { workflow_ref: 'example/ci/.github/workflows/build.yml@refs/heads/untrusted' },
+    { event_name: 'pull_request_target' }, { run_id: '123' }, { run_attempt: '2' },
+    { aud: 'nixcache:publish:wrong' }, { tamper: true },
+  ]) {
+    Object.assign(claims, change);
+    await assert.rejects(run(), rejected);
+    for (const key of Object.keys(change)) delete claims[key];
+  }
+  await assert.rejects(run({ NIXCACHE_REPO: 'other/cache' }), rejected);
+  const response = await fetch(url + '/v1/index', { method: 'POST', body: '{}' });
+  assert.equal(response.status, 401);
+});
+
+test('同一轮认定首份受信输入，更换输入后即便重新取得有效令牌也失败', async t => {
+  const { issuer, url } = await localMetadata(t);
+  const initial = await client(t, issuer, url);
+  const changed = await client(t, issuer, url, 'c'.repeat(40) + '-' + 'd'.repeat(64));
+  await initial();
+  await assert.rejects(changed(), rejected);
+  await initial();
+});
+
+test('public-nix-ci 默认不限制私有来源分支，公共工作流身份保持不变', async t => {
+  const { claims, issuer, url } = await localMetadata(t);
+  const run = await client(t, issuer, url);
+  await run({ NIXCACHE_SOURCE_REF: 'refs/heads/main' });
+  claims.run_id = '322';
+  await run({ NIXCACHE_SOURCE_REF: 'refs/heads/topic', GITHUB_RUN_ID: claims.run_id });
+});
+
+test('启用通用来源限制后，未提供和未获准的私有来源均不能取得构建权限', async t => {
+  const { issuer, url } = await localMetadata(t, { sources: ['refs/heads/main'] });
+  const run = await client(t, issuer, url);
+  for (const source of ['', 'main', 'refs/heads/feature', 'refs/heads/main-extra']) {
+    await assert.rejects(run({ NIXCACHE_SOURCE_REF: source }), rejected);
+  }
+  await run({ NIXCACHE_SOURCE_REF: 'refs/heads/main' });
+});

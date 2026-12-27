@@ -200,6 +200,46 @@ jobs:
           bash test/test-ghcr-config.sh test-tools/nixcache-x86_64-linux
           python3 test/cache-e2e.py test-tools/nixcache-x86_64-linux test-tools/ledger-fixture
 
+  metadata-access:
+    name: 2. Rust Worker 与本地 D1 验证
+    runs-on: ubuntu-26.04
+    needs: build-ci-binaries
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+      - uses: ./.github/actions/cargo-cache
+        with:
+          task: download
+      - uses: actions/download-artifact@v8
+        with:
+          name: binary-x86_64-unknown-linux-musl
+          path: test-tools
+      - name: 为 Worker 的 ring 编译安装同一发行版的 Clang 和 LLVM
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm
+          /usr/bin/clang --version
+          /usr/bin/llvm-ar --version
+      - name: 构建 Rust Worker 并验证原生工具的短期身份
+        working-directory: crates/nixcache-worker
+        env:
+          AR_wasm32_unknown_unknown: /usr/bin/llvm-ar
+          CC_wasm32_unknown_unknown: /usr/bin/clang
+          NIXCACHE_BIN: ${{ github.workspace }}/test-tools/nixcache-x86_64-linux
+        run: |
+          chmod +x "$NIXCACHE_BIN"
+          cargo install --locked worker-build --version 0.9.0
+          npm ci
+          npm run build
+          npm test
+
   ci-success:
     name: 3. CI Success Gate
     runs-on: ubuntu-26.04
@@ -209,6 +249,7 @@ jobs:
       - loom-concurrency
       - build-ci-binaries
       - global-cache-e2e
+      - metadata-access
     if: always()
     permissions:
       contents: read

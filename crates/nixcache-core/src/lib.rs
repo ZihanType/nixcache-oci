@@ -1,6 +1,7 @@
 pub mod error;
 pub mod filter;
 pub mod lookup;
+pub mod metadata;
 pub mod narinfo;
 pub mod retention;
 pub mod sharding;

@@ -9,6 +9,7 @@ use nixcache::{
     init::initialize_cache,
     inventory::{self, probe},
     list::run_list,
+    metadata::MetadataClient,
     metrics,
     options::{CliError, DEFAULT_BASELINE_TAG, OciTargetArgs},
     promote, publication, report,
@@ -65,6 +66,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Commands::Auth(args) => server::authenticate(args).await?,
         Commands::Cache(args) => server::clean(args)?,
         Commands::Artifact(command) => artifact::run(command)?,
+        Commands::Metadata { input_id_file } => {
+            let index = MetadataClient::from_actions(&input_id_file)?
+                .index()
+                .await?;
+            println!("{{\"entries\":{}}}", index.entries.len());
+        }
         Commands::Inventory {
             read,
             request_budget,

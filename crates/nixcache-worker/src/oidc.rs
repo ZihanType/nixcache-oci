@@ -1,0 +1,190 @@
+//! 只接受 GitHub Actions 的 RS256 身份。公钥地址固定，不跟随令牌提供的地址。
+use std::cell::RefCell;
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use nixcache_core::metadata::BuildIdentity;
+use ring::signature::{RSA_PKCS1_2048_8192_SHA256 as RS256, RsaPublicKeyComponents as RsaKey};
+use serde::Deserialize;
+use serde_json::{from_slice, from_str};
+use worker::{Date, Env, Fetch, Request, Url};
+
+use super::Failure::{self, Denied, Service};
+
+const ISSUER: &str = "https://token.actions.githubusercontent.com";
+const JWKS: &str = "https://token.actions.githubusercontent.com/.well-known/jwks";
+// 每个实例最多缓存五分钟，避免一个作业重复查索引时每次都要访问 GitHub。
+const KEY_TTL: u64 = 300;
+
+#[derive(Deserialize)]
+struct Header {
+    alg: String,
+    kid: String,
+}
+
+#[derive(Deserialize)]
+struct Claims {
+    iss: String,
+    aud: String,
+    iat: u64,
+    nbf: u64,
+    exp: u64,
+    repository: String,
+    workflow_ref: String,
+    event_name: String,
+    run_id: String,
+    run_attempt: String,
+}
+
+#[derive(Clone, Deserialize)]
+struct Key {
+    kty: String,
+    kid: String,
+    alg: String,
+    r#use: String,
+    n: String,
+    e: String,
+}
+
+#[derive(Deserialize)]
+struct Jwks {
+    keys: Vec<Key>,
+}
+
+thread_local! {
+    static KEYS: RefCell<Option<(u64, Jwks)>> = const { RefCell::new(None) };
+}
+
+async fn signing_key(kid: &str, now: u64) -> Result<Key, Failure> {
+    if !KEYS.with_borrow(|value| value.as_ref().is_some_and(|(until, _)| now < *until)) {
+        let mut response = Fetch::Url(Url::parse(JWKS).map_err(|_| Service)?)
+            .send()
+            .await
+            .map_err(|_| Service)?;
+        if response.status_code() != 200 {
+            return Err(Service);
+        }
+        let keys = response.json::<Jwks>().await.map_err(|_| Service)?;
+        if keys.keys.is_empty() {
+            return Err(Service);
+        }
+        KEYS.set(Some((now + KEY_TTL, keys)));
+    }
+    KEYS.with_borrow(|cache| {
+        let (_, keys) = cache.as_ref().ok_or(Service)?;
+        keys.keys
+            .iter()
+            .find(|key| {
+                key.kid == kid && key.kty == "RSA" && key.alg == "RS256" && key.r#use == "sig"
+            })
+            .cloned()
+            .ok_or(Denied)
+    })
+}
+
+fn decode(part: &str) -> Result<Vec<u8>, Failure> {
+    URL_SAFE_NO_PAD.decode(part).map_err(|_| Denied)
+}
+
+async fn verified(token: &str, now: u64) -> Result<Claims, Failure> {
+    let (signed, signature) = token.rsplit_once('.').ok_or(Denied)?;
+    let (header, payload) = signed.split_once('.').ok_or(Denied)?;
+    let header: Header = from_slice(&decode(header)?).map_err(|_| Denied)?;
+    if header.alg != "RS256" || header.kid.is_empty() {
+        return Err(Denied);
+    }
+    let key = signing_key(&header.kid, now).await?;
+    let key = RsaKey {
+        n: decode(&key.n)?,
+        e: decode(&key.e)?,
+    };
+    key.verify(&RS256, signed.as_bytes(), &decode(signature)?)
+        .map_err(|_| Denied)?;
+    let claims: Claims = from_slice(&decode(payload)?).map_err(|_| Denied)?;
+    if claims.iss != ISSUER || now < claims.nbf || now < claims.iat || now >= claims.exp {
+        return Err(Denied);
+    }
+    Ok(claims)
+}
+
+pub(super) async fn authorize(
+    req: &Request,
+    env: &Env,
+    identity: &BuildIdentity,
+    purpose: &str,
+) -> Result<(), Failure> {
+    let auth = req.headers().get("Authorization")?.ok_or(Denied)?;
+    let token = auth.strip_prefix("Bearer ").ok_or(Denied)?;
+    let claims = verified(token, Date::now().as_millis() / 1000).await?;
+    let workflow = env.var("NIXCACHE_WORKFLOW_REF")?.to_string();
+    let repo = env.var("NIXCACHE_REPO")?.to_string();
+    let origin = req.url()?.origin().ascii_serialization();
+    if claims.workflow_ref != workflow
+        || !workflow.starts_with(&format!("{}/.github/workflows/", claims.repository))
+        || !matches!(
+            claims.event_name.as_str(),
+            "repository_dispatch" | "workflow_dispatch" | "schedule" | "push"
+        )
+        || claims.run_id != identity.run_id
+        || claims.run_attempt != identity.run_attempt
+        || repo.is_empty()
+        || repo != identity.repo
+        || claims.aud != identity.audience(&origin, purpose)
+    {
+        return Err(Denied);
+    }
+    // GitHub 的 ref 描述公共工作流。私有配置分支来自受信作业核实的输入，
+    // 由同一个签名受众约束，不能用公共工作流的默认分支代替。
+    let sources: Vec<String> =
+        from_str(&env.var("NIXCACHE_SOURCE_REFS")?.to_string()).map_err(|_| Service)?;
+    if !sources.is_empty()
+        && !identity
+            .source_ref
+            .as_ref()
+            .is_some_and(|source| source.starts_with("refs/heads/") && sources.contains(source))
+    {
+        return Err(Denied);
+    }
+    bind_round(env, identity).await
+}
+
+/// 首次访问和并发重试都读取同一份登记结果。只有工作流、用途和缓存目标通过后方可调用。
+async fn bind_round(env: &Env, identity: &BuildIdentity) -> Result<(), Failure> {
+    #[derive(Deserialize)]
+    struct Round {
+        input_hash: String,
+        source_ref: String,
+    }
+    let db = env.d1("DB")?;
+    let source = identity.source_ref.as_deref().unwrap_or_default();
+    let values = [
+        identity.run_id.as_str().into(),
+        identity.run_attempt.as_str().into(),
+        identity.input_hash.as_str().into(),
+        source.into(),
+    ];
+    let register = db
+        .prepare(
+            "INSERT INTO ci_rounds (run_id, run_attempt, input_hash, source_ref)
+         VALUES (?, ?, ?, ?) ON CONFLICT(run_id, run_attempt) DO NOTHING",
+        )
+        .bind(&values)?;
+    let lookup = db
+        .prepare(
+            "SELECT input_hash, source_ref FROM ci_rounds WHERE run_id = ? AND run_attempt = ?",
+        )
+        .bind(&values[..2])?;
+    let results = db.batch(vec![register, lookup]).await?;
+    if results.iter().any(|result| !result.success()) {
+        return Err(Service);
+    }
+    let round = results
+        .last()
+        .ok_or(Service)?
+        .results::<Round>()?
+        .pop()
+        .ok_or(Service)?;
+    if round.input_hash != identity.input_hash || round.source_ref != source {
+        return Err(Denied);
+    }
+    Ok(())
+}

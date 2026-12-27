@@ -34,6 +34,11 @@ pub enum Commands {
     /// 管理 CI 附件密钥与加密文件
     #[command(subcommand)]
     Artifact(Artifact),
+    /// 使用当前 Actions 作业的短期身份读取生产索引，只显示条目数
+    Metadata {
+        #[arg(long, env = "NIXCACHE_INPUT_ID_FILE", hide_env_values = true)]
+        input_id_file: PathBuf,
+    },
     /// 枚举 GHCR 可读版本并按内容摘要统计实际保存大小
     Inventory {
         #[command(flatten)]

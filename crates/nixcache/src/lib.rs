@@ -7,6 +7,7 @@ pub mod error;
 mod gc_report;
 pub mod init;
 pub mod list;
+pub mod metadata;
 pub mod nix;
 pub mod options;
 mod progress;

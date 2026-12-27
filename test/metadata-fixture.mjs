@@ -1,0 +1,86 @@
+// 用真实 cf、Vite、Wasm 和本地 D1，只在外部签发及公钥查询边界模拟 GitHub。
+import { execFile, spawn } from 'node:child_process';
+import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
+
+const cwd = resolve(import.meta.dirname, '../crates/nixcache-worker');
+const cf = join(cwd, 'node_modules/.bin/cf');
+const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+const workflow = 'example/ci/.github/workflows/build.yml@refs/heads/main';
+const requestToken = 'private-job-request-token';
+
+export async function endpoint(t, handler) {
+  const service = createServer(handler);
+  service.listen(0, '127.0.0.1');
+  await once(service, 'listening');
+  t.after(() => service.close());
+  return 'http://127.0.0.1:' + service.address().port;
+}
+
+export async function localMetadata(t, { sources = [], repo = 'example/production' } = {}) {
+  const state = await mkdtemp(join(tmpdir(), 'nixcache-d1-'));
+  let worker;
+  t.after(async () => {
+    if (worker?.exitCode === null && worker.signalCode === null) {
+      process.kill(-worker.pid, 'SIGTERM');
+      await once(worker, 'exit');
+    }
+    await rm(state, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const database = randomUUID();
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const key = { ...publicKey.export({ format: 'jwk' }), kid: 'test', alg: 'RS256', use: 'sig' };
+  const claims = {};
+  const issuer = await endpoint(t, (req, res) => {
+    if (req.headers.authorization !== 'Bearer ' + requestToken) return res.writeHead(401).end();
+    const now = Math.floor(Date.now() / 1000);
+    const header = encode({ alg: 'RS256', typ: 'JWT', kid: key.kid });
+    const payload = encode({
+      iss: 'https://token.actions.githubusercontent.com',
+      aud: new URL(req.url, 'http://localhost').searchParams.get('audience'),
+      iat: now, nbf: now, exp: now + 300, run_id: '321', run_attempt: '1',
+      repository: 'example/ci', workflow_ref: workflow, ref: 'refs/heads/main',
+      event_name: 'repository_dispatch', ...claims,
+    });
+    const signed = header + '.' + payload;
+    const signature = sign('sha256', Buffer.from(signed), privateKey);
+    if (claims.tamper) signature[0] ^= 1;
+    res.end(JSON.stringify({ value: signed + '.' + signature.toString('base64url') }));
+  });
+  // 仅传递开发工具依赖的变量。真实作业凭据、Cloudflare 环境和用户配置不进入模拟服务。
+  const env = {
+    PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, HOME: state, CI: 'true',
+    NIXCACHE_TEST_STATE: state, NIXCACHE_TEST_JWKS: JSON.stringify({ keys: [key] }),
+    NIXCACHE_D1_ID: database, NIXCACHE_WORKFLOW_REF: workflow, NIXCACHE_REPO: repo,
+    NIXCACHE_SOURCE_REFS: JSON.stringify(sources),
+  };
+  await promisify(execFile)(cf, [
+    'd1', 'migrations', 'apply', database, '--local', '--persist-to', state,
+  ], { cwd, env });
+  const socket = createServer();
+  socket.listen(0, '127.0.0.1');
+  await once(socket, 'listening');
+  const port = socket.address().port;
+  socket.close();
+  const url = 'http://127.0.0.1:' + port;
+  worker = spawn(cf, ['dev', '--mode', 'test', '--', '--port', String(port)],
+    { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let startup = '';
+  for (const pipe of [worker.stdout, worker.stderr]) pipe.on('data', chunk => { startup += chunk; });
+  const deadline = Date.now() + 30_000;
+  while (worker.exitCode === null && Date.now() < deadline) {
+    const ready = await fetch(url + '/v1/index').catch(() => null);
+    if (ready) {
+      await ready.body?.cancel();
+      return { claims, issuer, url, requestToken };
+    }
+    await delay(100);
+  }
+  throw new Error('本地元数据服务未能启动\n' + startup);
+}

@@ -1,0 +1,6 @@
+/.cloudflare/
+/build/
+/.dev.vars
+/.dev.vars.*
+/.env
+/.env.*
