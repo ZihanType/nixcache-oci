@@ -28,6 +28,12 @@ test('cf 实际构建只绑定独立 D1 和公开配置，能离线预检和重�
   assert.deepEqual(config.env.DB, { type: 'd1', name: config.name, id: env.NIXCACHE_D1_ID });
   assert.equal(config.previewUrls, false);
   assert.equal(config.workersDev, true);
+  assert.deepEqual(config.observability, {
+    enabled: true,
+    redactQueryString: true,
+    logs: { enabled: true, headSamplingRate: 1, invocationLogs: true, persist: true },
+    traces: { enabled: true, headSamplingRate: 0.1, persist: true },
+  });
   assert.equal(config.env.NIXCACHE_BACKUP_WORKFLOW_REFS.value, env.NIXCACHE_BACKUP_WORKFLOW_REFS);
   assert.equal(config.env.TEST_JWKS, undefined);
 });

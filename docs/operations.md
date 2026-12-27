@@ -252,6 +252,12 @@ steps:
 
 可用 `inventory --request-budget 60000` 或 `report` Action 的 `request-budget: '60000'` 调整单次统计的 HTTP 请求上限。该值必须是正整数，省略时沿用 30000 次。GHCR 与 Packages 的认证、分页、重定向、重试和最终复核共用预算，一个对象可能消耗多次请求。JSON 中的 `inventory.requests` 和 `inventory.requestBudget` 分别记录已用次数和上限。大型包可按历史用量留出余量，同时调整任务超时。上传计量不受此选项影响。
 
+## Worker 日志与追踪
+
+`nixcache-metadata` 将 [Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/) 的调用日志采样率设为 100%，将 [Workers Traces](https://developers.cloudflare.com/workers/observability/traces/) 的采样率设为 10%。两者都保存在 Cloudflare，隐藏 URL 查询参数，未配置外部接收方。不要将令牌、请求正文、私有路径或签名材料写入日志。追踪用于排查慢请求，不能用采样条数推算精确的 D1 查询或写入量。
+
+部署后，在对应账户下运行 `cf workers get nixcache-metadata`，核对 `observability.logs` 和 `observability.traces` 的 `enabled`、`persist`、`head_sampling_rate`，确认 `redact_query_string` 已开启。旧版部署配置可能覆盖控制台设置。日志和追踪共用[账户观测用量](https://developers.cloudflare.com/observability/pricing/)，与 D1 读写行数分开统计。
+
 ## 构建观测与免费额度
 
 启用 `NIXCACHE_OBSERVE=true`，在构建前按登记图记录已有路径。覆盖率固定在各平台代理启动时，内容以签名指纹核对。只有新增路径同时具备 Nix 复制事件、代理完整传输记录、本机私有签名和相符生产条目，才归入私有复用。同一次运行、同一尝试、不同 Runner 计作同轮跨机，较早尝试计作重跑。只查询、独立构建和来源不明的路径不会提高复用率。沿用旧平台回执只参加续期模拟。

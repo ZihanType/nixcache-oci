@@ -9,6 +9,13 @@ export default defineConfig(({ mode }) => {
       previewUrls: false,
       compatibilityDate: '2026-12-01',
       entrypoint: testing ? '../../test/metadata-jwks.mjs' : './build/worker/shim.mjs',
+      // 记录每次调用，抽取十分之一的链路定位慢请求，控制账户共享的观测用量。
+      observability: testing ? undefined : {
+        enabled: true,
+        redactQueryString: true,
+        logs: { enabled: true, headSamplingRate: 1, invocationLogs: true, persist: true },
+        traces: { enabled: true, headSamplingRate: 0.1, persist: true },
+      },
       env: {
         DB: bindings.d1({ id: process.env.NIXCACHE_D1_ID, name: 'nixcache-metadata' }),
         NIXCACHE_PUBLIC_KEY: bindings.text(process.env.NIXCACHE_PUBLIC_KEY ?? ''),
