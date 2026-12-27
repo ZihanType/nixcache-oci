@@ -258,12 +258,19 @@ if [[ $mode == exec-temporary ]]; then
     release=$(cd "$(dirname "$0")/.." && pwd -P)/release-manifest.json
     installed=
   fi
+  # shellcheck disable=SC2016 # 插值由 Nix 执行。
   asset=$(RELEASE_MANIFEST="$release" SYSTEM_NAME="$system" run_client eval --impure --raw --expr '
     let
       manifest = builtins.fromJSON (builtins.readFile (builtins.getEnv "RELEASE_MANIFEST"));
-      a = builtins.getAttr (builtins.getEnv "SYSTEM_NAME") manifest.nixcache; in a.url + "\n" + a.hash')
-  { read -r url; read -r hash; } <<< "$asset"
-  [[ $url == https://* && $hash == sha256-* ]] || fail '发行清单无效'
+      system = builtins.getEnv "SYSTEM_NAME";
+      a = builtins.getAttr system manifest.nixcache;
+    in
+      assert builtins.match "[0-9a-f]{40}" manifest.version != null;
+      assert builtins.match "[0-9]+[.][0-9]+[.][0-9]+" manifest.release != null;
+      assert a.url == "https://github.com/ZihanType/nixcache-oci/releases/download/bin-${manifest.version}/nixcache-${system}";
+      assert builtins.match "sha256-[A-Za-z0-9+/]{43}=" a.hash != null;
+      builtins.concatStringsSep "\n" [ a.url a.hash manifest.release ]') || fail '发行清单无效'
+  { read -r url; read -r hash; read -r version; } <<< "$asset"
   # 先查 fetchurl 的本地固定输出。原始文件被回收后，包装器仍可能引用同版安装包。
   if [[ -z $binary ]]; then
     if cached=$(nix-store --print-fixed-path sha256 "$hash" "nixcache-$system" 2>/dev/null) &&
@@ -288,9 +295,10 @@ if [[ $mode == exec-temporary ]]; then
     curl --disable --proto '=https' --proto-redir '=https' --retry 3 -fL "$url" -o "$tmp/nixcache"
   fi
   [[ $(run_client hash file --type sha256 --sri "$tmp/nixcache") == "$hash" ]] || fail '临时代理程序 SHA-256 校验失败'
+  chmod 700 "$tmp/nixcache"
+  [[ $("$tmp/nixcache" --version) == "nixcache $version" ]] || fail '临时代理程序版本不符'
   # 使用与声明式 fetchurl 相同的名称和扁平散列，后续安装沿用已校验的二进制。
   run_client store add --mode flat --name "nixcache-$system" "$tmp/nixcache" >/dev/null
-  chmod 700 "$tmp/nixcache"
 fi
 
 origin="http://127.0.0.1:$port"

@@ -9,18 +9,19 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 
 const project = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const release = '12.0.0';
 const tools = ['nixcache'];
 const platforms = { 'linux-x64': 'x86_64-linux', 'linux-arm64': 'aarch64-linux', 'darwin-arm64': 'aarch64-darwin' };
 const checksum = bytes => 'sha256-' + createHash('sha256').update(bytes).digest('base64');
 
-test('发行清单只引用三平台的单文件工具', t => {
+test('发行清单按源码提交交付三平台工具及同版 Worker 和迁移', t => {
   const directory = mkdtempSync(join(tmpdir(), 'nixcache-release-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const revision = 'f'.repeat(40);
-  const repository = 'test-owner/cache-tools';
+  const repository = 'ZihanType/nixcache-oci';
   const files = join(directory, 'artifacts');
   mkdirSync(files);
-  const expected = { version: revision, nixcache: {} };
+  const expected = { version: revision, release, nixcache: {} };
   function artifact(name) {
     writeFileSync(join(files, name), name);
     return {
@@ -29,6 +30,7 @@ test('发行清单只引用三平台的单文件工具', t => {
     };
   }
   for (const system of Object.values(platforms)) expected.nixcache[system] = artifact('nixcache-' + system);
+  expected.worker = artifact('nixcache-worker.json');
   artifact('unrelated');
   execFileSync(process.execPath, [join(project, 'scripts/release-manifest.mjs'), files], {
     cwd: directory, env: { GITHUB_SHA: revision, GITHUB_REPOSITORY: repository },
@@ -42,6 +44,8 @@ function fixture(t, platform = 'linux-x64') {
   const repository = join(directory, 'repository');
   const installer = join(repository, 'actions/install');
   cpSync(join(project, 'actions/install'), installer, { recursive: true });
+  mkdirSync(join(repository, 'crates/nixcache'), { recursive: true });
+  cpSync(join(project, 'crates/nixcache/Cargo.toml'), join(repository, 'crates/nixcache/Cargo.toml'));
   const bin = join(directory, 'bin');
   mkdirSync(bin);
   for (const command of ['bash', 'dirname']) {
@@ -55,13 +59,13 @@ function fixture(t, platform = 'linux-x64') {
 printf '%s\\n' "$@" > "$INSTALL_TEST_NIX_LOG"
 exit 97
 `, { mode: 0o755 });
-  const manifest = { version: 'verified-revision' };
+  const manifest = { version: 'c'.repeat(40), release };
   const responses = {};
   for (const tool of tools) {
     manifest[tool] = {};
     for (const system of Object.values(platforms)) {
-      const bytes = Buffer.from(`#!/usr/bin/env bash\nprintf '%s\\n' '${tool} ${system}'\n`);
-      const url = `https://releases.example.invalid/${tool}-${system}`;
+      const bytes = Buffer.from(`#!/usr/bin/env bash\nif [[ $1 == --version ]]; then echo 'nixcache ${release}'; exit; fi\nprintf '%s\\n' '${tool} ${system}'\n`);
+      const url = `https://github.com/ZihanType/nixcache-oci/releases/download/bin-${manifest.version}/${tool}-${system}`;
       manifest[tool][system] = { url, hash: checksum(bytes) };
       responses[url] = { body: bytes.toString('base64') };
     }
@@ -201,12 +205,15 @@ test('不支持的平台在下载前明确失败', t => {
   f.noNix();
 });
 
-for (const invalid of ['missing', 'http', 'hash']) {
+for (const invalid of ['missing', 'http', 'hash', 'revision', 'release', 'repository']) {
   test(`发行清单 ${invalid} 无效时不下载或构建`, t => {
     const f = fixture(t);
     const target = f.manifest['nixcache']['x86_64-linux'];
     const bytes = Buffer.from(f.network.responses[target.url].body, 'base64');
     writeFileSync(join(f.bin, 'nixcache'), bytes, { mode: 0o755 });
+    if (invalid === 'revision') f.manifest.version = 'a'.repeat(40);
+    if (invalid === 'release') f.manifest.release = '11.1.0';
+    if (invalid === 'repository') target.url = target.url.replace('ZihanType', 'other');
     if (invalid === 'missing') delete f.manifest['nixcache'];
     if (invalid === 'http') target.url = target.url.replace('https:', 'http:');
     if (invalid === 'hash') target.hash = 'invalid';
@@ -237,4 +244,15 @@ test('安装验证检查设备与个人代理入口，不访问未知 GHCR 包',
   assert.equal(run('register --personal'), 0);
   assert.notEqual(run('register'), 0);
   assert.notEqual(run('--personal'), 0);
+});
+
+test('即使摘要匹配，工具版本与发行版不符也不能进入 PATH', t => {
+  const f = fixture(t);
+  const target = f.manifest.nixcache['x86_64-linux'];
+  const other = Buffer.from('#!/usr/bin/env bash\necho "nixcache 11.1.0"\n');
+  f.network.responses[target.url].body = other.toString('base64');
+  target.hash = checksum(other);
+  assert.notEqual(f.run().status, 0);
+  assert.equal(f.output(), '');
+  assert.equal(f.path(), '');
 });

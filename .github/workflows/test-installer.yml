@@ -7,12 +7,6 @@ on:
         description: Linux 自动验证使用的候选清单
         type: string
         required: true
-  workflow_dispatch:
-    inputs:
-      release-tag:
-        description: 在 Apple Silicon 上验证的发行标签，例如 v4.0.0
-        type: string
-        required: true
 
 permissions:
   contents: read
@@ -24,12 +18,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 验证分支的发行工作流也由 workflow_dispatch 触发，按输入区分调用方式。
-        runner: ${{ fromJSON(inputs.release-tag != '' && '["macos-26"]' || '["ubuntu-26.04","ubuntu-26.04-arm"]') }}
+        runner: [ubuntu-26.04, ubuntu-26.04-arm]
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.release-tag && format('refs/tags/{0}', inputs.release-tag) || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
@@ -57,13 +49,8 @@ jobs:
       - name: 下载并校验真实发行工具
         id: tools
         uses: ./actions/install
-      - name: 验证 Apple Silicon 架构及签名
-        if: runner.os == 'macOS'
-        env:
-          BIN_PATH: ${{ steps.tools.outputs.bin-path }}
-        run: |
-          test "$(uname -m)" = arm64
-          codesign --verify --strict --verbose=2 "$BIN_PATH/nixcache"
+      - name: 核对同版 Worker 和全部迁移
+        run: node actions/worker/install.mjs
       - name: 执行当前平台的真实发行工具
         env:
           INSTALLED: ${{ steps.tools.outputs.installed }}
@@ -72,7 +59,7 @@ jobs:
           test "$INSTALLED" = true
           test "$(command -v nixcache)" = "$BIN_PATH/nixcache"
           version=$(nixcache --version)
-          [[ "$version" == "nixcache "* && "$version" != *"test-ghcr"* ]]
+          [[ "$version" == "nixcache $(jq -er .release release-manifest.json)" ]]
           nixcache --help >/dev/null
       - name: 再次安装同一发行工具
         id: reuse

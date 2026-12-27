@@ -4,9 +4,12 @@ let
   system = stdenvNoCC.hostPlatform.system;
   asset = release.nixcache.${system};
 in
+assert release.release == (builtins.fromTOML (builtins.readFile ../crates/nixcache/Cargo.toml)).package.version;
+assert builtins.match "[0-9a-f]{40}" release.version != null;
+assert asset.url == "https://github.com/ZihanType/nixcache-oci/releases/download/bin-${release.version}/nixcache-${system}";
 stdenvNoCC.mkDerivation {
   pname = "nixcache";
-  version = builtins.substring 0 12 release.version;
+  version = release.release;
   src = fetchurl {
     inherit (asset) url hash;
     name = "nixcache-${system}";

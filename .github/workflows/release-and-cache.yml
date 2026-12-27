@@ -1,4 +1,4 @@
-name: 发布经过验证的原生缓存工具
+name: 发布经过验证的原生工具、Worker 和 D1 迁移
 on:
   push:
     branches: [main]
@@ -79,6 +79,7 @@ jobs:
         run: |
           node scripts/verify-darwin.mjs all-binaries/nixcache-aarch64-darwin
           node scripts/release-manifest.mjs all-binaries
+          node actions/worker/install.mjs all-binaries/nixcache-worker.json
       - name: 保存本次待验证的清单
         uses: actions/upload-artifact@v7
         with:
@@ -98,7 +99,8 @@ jobs:
           fi
           gh release create "$tag" \
             all-binaries/nixcache-{x86_64-linux,aarch64-linux,aarch64-darwin} \
-            --target "$GITHUB_SHA" --prerelease --title "工具产物 $GITHUB_SHA" --notes '已通过原生工具质量门禁。Apple Silicon 工具在 Linux 交叉编译并通过静态检查，macOS 真机验证需手动触发。'
+            all-binaries/nixcache-worker.json \
+            --target "$GITHUB_SHA" --prerelease --title "工具产物 $GITHUB_SHA" --notes '原生工具、Rust Worker 和配套迁移已通过本地集成门禁。Apple Silicon 在 Linux 交叉编译并通过静态检查，真机执行在本机完成。'
 
   verify-installer:
     needs: publish

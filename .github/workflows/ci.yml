@@ -230,6 +230,17 @@ jobs:
         run: |
           chmod +x "$NIXCACHE_BIN"
           bash test/test-e2e.sh
+      - name: 用正式入口预检部署并封装实际验证的 Worker 和迁移
+        run: |
+          node test/worker-preflight.mjs
+          node scripts/package-worker.mjs nixcache-worker.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-binary-worker
+          path: nixcache-worker.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
 
   ci-success:
     name: 3. CI Success Gate

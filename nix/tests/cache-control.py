@@ -16,6 +16,11 @@ CONTROL = ROOT / "cache-control.sh"
 TEMPORARY = ROOT / "exec-temporary.sh"
 
 
+RELEASE = "12.0.0"
+REVISION = "c" * 40
+ASSET = f"https://github.com/ZihanType/nixcache-oci/releases/download/bin-{REVISION}/nixcache-x86_64-linux"
+
+
 class CacheControl(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -52,7 +57,7 @@ class CacheControl(unittest.TestCase):
             """
 echo "curl $*" >>"$LOG"
 case $* in
-  *https://example.invalid/fixture*) cp "$ASSET" "${!#}" ;;
+  *https://github.com/ZihanType/nixcache-oci/releases/download/bin-*) cp "$ASSET" "${!#}" ;;
   *public-key*) echo "${KEY:-public-key}" ;;
   *_status*)
     if [[ -e "$LOG.corrupt" ]]; then
@@ -452,6 +457,7 @@ exit 17
         program = self.program(
             "fixture",
             """
+if [[ $1 == --version ]]; then echo "nixcache @release@"; exit; fi
 [[ $NIXCACHE_METADATA_URL == https://metadata.invalid && $NIXCACHE_PUBLIC_KEY == public-key ]]
 echo "fixture $*" >>"$LOG"
 if [[ -n ${CORRUPT_START:-} ]]; then exit 65; fi
@@ -467,7 +473,7 @@ echo local > "$HOME/.cache/nixcache-proxy/other/repo/local-38102.netrc"
 while [[ $1 != --ready-file ]]; do shift; done
 touch "$2"
 exec sleep 20
-""",
+""".replace("@release@", RELEASE),
         )
         hash_value = subprocess.check_output(
             [self.env["REAL"], "hash", "file", "--sri", program],
@@ -479,9 +485,9 @@ exec sleep 20
         scripts.mkdir(parents=True)
         for script in ROOT.glob("*.sh"):
             shutil.copy(script, scripts)
-        asset = {"url": "https://example.invalid/fixture", "hash": hash_value}
+        asset = {"url": ASSET, "hash": hash_value}
         (tool / "release-manifest.json").write_text(
-            json.dumps({"nixcache": {"x86_64-linux": asset}})
+            json.dumps({"version": REVISION, "release": RELEASE, "nixcache": {"x86_64-linux": asset}})
         )
         return program, [
             scripts / "exec-temporary.sh",
@@ -559,6 +565,40 @@ exec sleep 20
         self.assertEqual(log.count("entered"), 2)
         self.assertNotIn("correct", log + p.stderr)
 
+    def test_temporary_rejects_mismatched_version_before_login(self):
+        _, args = self.temporary_fixture()
+        manifest = args[0].parents[1] / "release-manifest.json"
+        original = json.loads(manifest.read_text())
+        # Nix 包对照同仓 Cargo，独立部署对照程序自报版本。两条路径须接受同一批合法清单。
+        tool = manifest.parent
+        shutil.copy(ROOT / "package.nix", tool / "nix")
+        cargo = tool / "crates/nixcache/Cargo.toml"
+        cargo.parent.mkdir(parents=True)
+        cargo.write_text(f'[package]\nversion = "{RELEASE}"\n')
+        expr = """
+          let pkg = import (builtins.toPath (builtins.getEnv "PACKAGE")) {
+            stdenvNoCC = { hostPlatform.system = "x86_64-linux"; mkDerivation = x: x; };
+            fetchurl = x: x;
+          }; in [pkg.version pkg.src.url]
+        """
+        for changed in [{}, {"version": "a" * 40}, {"release": "11.1.0"}]:
+            Path(self.env["LOG"]).write_text("")
+            manifest.write_text(json.dumps(original | changed))
+            package = subprocess.run(
+                [self.env["REAL"], "eval", "--impure", "--offline", "--json", "--expr", expr],
+                env={**self.env, "PACKAGE": str(tool / "nix/package.nix")},
+                capture_output=True, text=True,
+            )
+            p, log = self.invoke(*args, "--", "true")
+            if not changed:
+                self.assertEqual(package.returncode, 0, package.stderr)
+                self.assertEqual(json.loads(package.stdout), [RELEASE, ASSET])
+                self.assertEqual(p.returncode, 0, p.stderr)
+            else:
+                self.assertNotEqual(package.returncode, 0)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertNotIn("fixture proxy", log)
+
     def test_binary_is_downloaded_once_for_two_source_invocations(self):
         program, args = self.temporary_fixture()
         del args[3:5]
@@ -573,7 +613,7 @@ exec sleep 20
         for _ in range(2):
             p, log = self.invoke(*args, "--", "true", env=env)
             self.assertEqual(p.returncode, 0, p.stderr)
-            self.assertEqual(log.count("https://example.invalid/fixture"), 1)
+            self.assertEqual(log.count(ASSET), 1)
 
     def test_installed_binary_used_only_if_digest_matches(self):
         program, args = self.temporary_fixture()
@@ -581,11 +621,11 @@ exec sleep 20
         env = {"INSTALLED": str(program), "ASSET": str(program)}
         p, log = self.invoke(*args, "--", "true", env=env)
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertNotIn("https://example.invalid/fixture", log)
+        self.assertNotIn(ASSET, log)
         env["INSTALLED"] = str(self.program("old", "exit 1"))
         p, log = self.invoke(*args, "--", "true", env=env)
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(log.count("https://example.invalid/fixture"), 1)
+        self.assertEqual(log.count(ASSET), 1)
 
     def test_login_integrity_error_refuses_official_source(self):
         _, args = self.temporary_fixture()

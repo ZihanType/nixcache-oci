@@ -1,10 +1,14 @@
 # 工具发行与消费
 
-发行产物包括三个平台的 `nixcache`。稳定标签指向包含已验证产物清单的提交，`release-manifest.json` 的 `version` 记录编译这些产物的源码提交。
+发行产物包括三个平台的 `nixcache`、Rust Worker 与配套 D1 迁移。稳定标签指向包含已验证产物清单的提交，`release-manifest.json` 的 `version` 记录编译这些产物的源码提交。
 
 ## 变更记录
 
-### 未发行
+### v12.0.0（待发行）
+
+- 切换到独立的 Rust Worker 和 D1。删除旧 GHCR 分片、Merkle 树、在线索引和账本的读写。停写后按[原名重建手册](operations.md#从旧版切换)清空旧包并重新验收，旧云资源保留。
+- 原生代理在构建时上传、验签并发布已就绪的闭包，收尾时校验回执和续期。验收通过冻结的原始快照只读重试。个人设备另需元数据只读令牌。
+- 发行清单同时锁定工具版本、源码提交和 Worker 包。升级时同步固定 Action、原生客户端、Worker 和迁移的版本。
 
 - 增加 [独立加密备份及受控恢复](recovery.md)，两种恢复方式都作废所有旧设备令牌，重签并完成验收后才能开放。
 - 分开统计构建前覆盖、同轮跨机复制和重跑复用，记录构建期间的实际上传量、传输重叠和收尾耗时。存储盘点由 D1 与 GHCR 共同核对，`nixcache usage` 独立报告 Cloudflare 账户与项目的免费额度用量。
@@ -124,18 +128,19 @@
 | x86_64-linux | `nixcache-x86_64-linux` |
 | aarch64-linux | `nixcache-aarch64-linux` |
 | aarch64-darwin | `nixcache-aarch64-darwin` |
+| Rust Worker 与 D1 迁移 | `nixcache-worker.json` |
 
-在工作流中用完整发行标签选择 Action 及其配套工具。`actions/install` 通过 Node.js 20+ 读取同版清单，按当前平台校验 PATH 中的 `nixcache`。SHA-256 匹配时复用并输出 `installed=false`。工具缺失、不可读或校验不符时下载到独立目录，校验通过后才设置执行权限、加入 PATH 并输出 `installed=true`。两种情况都通过 `bin-path` 返回工具目录。安装过程不调用 Nix。
+在工作流中用完整发行标签选择 Action 及其配套工具。`actions/install` 通过 Node.js 26 读取同版清单，按当前平台校验 PATH 中的 `nixcache`。SHA-256 匹配时复用并输出 `installed=false`。工具缺失、不可读或校验不符时下载到独立目录，校验通过后才设置执行权限、加入 PATH 并输出 `installed=true`。两种情况都通过 `bin-path` 返回工具目录。安装过程不调用 Nix。
 
 ## 验证与发布顺序
 
 1. 在维护分支完成格式化、Clippy、依赖更新和功能修复；功能修复与回归测试一同提交。
 2. Rust 检查可以在本机执行。CI 验证原生工具、Loom、安装器和 OCI 集成，并用真实 Nix 检查缓存的读写与签名。
 3. 推送 main 后，[发行工作流](../.github/workflows/release-and-cache.yml) 再次通过质量门禁，在 Linux 上生成全部产物。Linux x86_64 工具复用质量门禁的产物。Apple Silicon 工具必须通过静态检查，构建失败或产物缺失时停止发布。
-4. 发布不可覆盖的 `bin-<源码提交>` 预发行产物。Linux x86_64 和 ARM64 分别读取候选清单，在禁用 Nix 的环境中下载、校验并运行工具。两者都成功后，机器人才提交同一份清单。发行验证只使用独立的 GHCR 测试包。
-5. 确认清单所属源码及发行运行成功后，在清单提交上创建稳定标签和 GitHub Release。发行说明中单独注明 macOS 真机验证状态。
+4. 发布不可覆盖的 `bin-<源码提交>` 预发行产物。清单的 `release` 对应 CLI 版本，`version` 是源码提交，`nixcache` 和 `worker` 记录固定仓库中的 URL 和 SHA-256。Linux x86_64 和 ARM64 分别读取候选清单，在禁用 Nix 的环境中下载、校验并运行工具，核对 Worker 内容、版本和全部迁移。两者都成功后，机器人才提交同一份清单。
+5. 在清单提交上运行 `git diff --exit-code (jq -r .version release-manifest.json) HEAD -- . ':(exclude)release-manifest.json'`。核对发行运行和真实 Apple Silicon 验证成功后，于此提交创建稳定标签和 GitHub Release。任何失败均保留现有稳定标签。
 
-首次提供单文件工具时，先生成包含三个平台工具的清单，再让消费者切换到对应稳定标签。生产发行只使用正式二进制。带 `test-ghcr` 的测试工具和账本测试程序放在独立测试产物中。
+发行验证只操作临时 D1 与回环服务。带 `test-ghcr` 的测试程序不能作为正式工具。部署使用清单中同一源码提交的预编译 Wasm、入口和 SQL，cf 根据部署方的公开绑定构建并预检，禁止自动建库。
 
 ## 在 Linux 构建 Apple Silicon 工具
 
@@ -151,15 +156,18 @@ node scripts/verify-darwin.mjs "$target_dir/aarch64-apple-darwin/release/nixcach
 
 构建后和生成发行清单前都会检查 Mach-O 可执行格式、ARM64 架构、系统库依赖和临时签名的代码页摘要。临时签名用于本机执行，不提供开发者身份认证或 Apple 公证。
 
-## 手动验证 macOS 发行标签
+## 在 Apple Silicon 本机验证候选清单
 
-在 Actions 中选择[验证发行二进制直接安装](../.github/workflows/test-installer.yml)，从 main 手动运行并填入完整发行标签。也可在命令行运行。
+检出清单提交，在本机按清单校验真实发行件。无需生产凭据。无需单独的 macOS Actions 任务。真实 Darwin 配置仍须在 macOS Runner 上构建。
 
 ```fish
-gh workflow run test-installer.yml --ref main -f release-tag=v6.0.1
+set -l check (mktemp -d)
+env RUNNER_TEMP=$check GITHUB_OUTPUT=$check/output bash actions/install/install.sh
+and set -l tool (string replace "bin-path=" "" (string match "bin-path=*" <$check/output))/nixcache
+and codesign --verify --strict "$tool"
+and "$tool" --version
+and "$tool" --help
 ```
-
-`macos-26` Runner 检出该标签，按清单下载工具并核对 SHA-256，执行 `codesign --verify --strict`、`nixcache --version` 和 `nixcache --help`。随后通过 `nixcache list` 匿名读取按运行编号生成的 GHCR 路径。仅接受索引缺失或 `https://ghcr.io/token` 对未知包的匿名令牌请求明确返回 403。其他 HTTP 错误、证书错误和连接失败都会阻止通过。整个任务无需编译工具、访问生产缓存或授予写入权限。此检查独立于自动发行，原因见[架构决策](adr/0013-cross-compile-darwin-on-linux.md)。
 
 ## 依赖更新
 
@@ -183,46 +191,8 @@ main 和临时验证分支在任务成功后用运行编号和尝试编号保存
 
 根清单启用完整 LTO、单个编译单元和 `panic = "abort"`，以更长的链接时间换取较小的产物。原生工具发生 panic 时进程直接退出。Cargo 通过 `strip = "symbols"` 剥离原生工具的符号。
 
-## NAR 清单的大小校验
+## 传输与验收
 
-受控 NAR 清单中的归档描述符按 `OciReadLimits.max_streamed_blob_bytes` 校验，默认上限为 16 GiB；读取清单不会读取或分配归档内容。配置、索引、分片及上传时间账本仍使用 64 MiB 的缓冲上限。这样超过 64 MiB 的 NAR 可以正常复用、发现和回收，同时仍拒绝超过流式预算的描述符。
+受控 NAR 清单的归档描述符按 `OciReadLimits.max_streamed_blob_bytes` 校验，默认上限为 16 GiB。配置和普通元数据仍使用 64 MiB 的缓冲上限。`NIXCACHE_METADATA_CACHE_DIR` 只保存按摘要校验的不可变 OCI 清单副本。可变标签、包版本和 D1 状态实时读取。
 
-## 上传计量
-
-原生写入客户端设置 `NIXCACHE_UPLOAD_JOURNAL=/绝对路径/uploads.jsonl` 后，以 JSONL 记录每个上传请求的开始和结束；父目录须预先创建。只记录匿名请求编号和 HTTP 客户端实际消费的请求体大小，不保存凭据、地址或内容。HEAD 命中已有 blob 时为零；重试、重复清单 PUT 和发布账本均分别计量，不等于存储净增量。未启用时保持原有行为；只读代理不打开计量文件。
-
-计量文件先追加 `journal/version=1`，再为非空请求追加 `begin/id` 和 `end/id/body_bytes`。正常失败或取消按已消费部分结算；进程被强制终止或写文件失败可能缺少结束记录，消费方必须显示统计不完整，不得把缺失量当作零。文件只做逐请求追加，不为每个流分片写入磁盘。原有回执 `stats.total_bytes_uploaded` 是逻辑内容大小，不能用作实际上传量；捕获 Summary 因此不再展示该旧计数。
-
-## 发布进度
-
-`nixcache promote` 默认将进度输出到 stdout，不依赖 `RUST_LOG`。日志显示索引分片读取、回执读取、NAR 受控清单准备、分片写入、账本写入和全局索引原子提交。批处理显示完成数、总数、百分比和耗时，每 100 项或每 15 秒更新一次。计数只在对应操作成功后增加，失败时报告已完成数量；日志写入失败不改变发布结果。所有阶段在原异步任务中执行，不启动后台心跳任务。
-
-输出只含阶段、平台和数量，不输出凭据或内容；NAR 清单准备是复用或建立受控版本，不代表重新上传归档字节。GC 默认保持 stdout 为 JSON 机器结果；显式选择人类日志时显示回收阶段进度。已启动的旧版 CI 不会因代码更新中途改变日志行为。
-
-
-## 回收日志与审计
-
-`nixcache gc` 默认仍逐行输出 JSON；`--report-format human` 显示完整 store 路径、关联归档大小、共享引用、索引移除及每个版本删除请求的结果，同时写入 Actions Summary。`--report-file <路径>`（或 `NIXCACHE_GC_REPORT_FILE`）将同一份结构化事件写成 JSONL；`gc` Action 仅公开汇总数量和大小，通过 `report-file` 输出提供加密文件路径，调用方可使用 `actions/upload-artifact` 保存附件。
-
-大小按 GHCR 实际保存的 NAR 归档表示核算，以内容摘要去重，KB/MB/GB 按 1024 进位。已不存在的版本只确认账本，不重复计入本次删除量；接口已接受删除、最终确认版本消失和后台物理空间回收分别说明。Summary 最多列出 200 条明细，完整列表见步骤日志及报告附件。失败时保留已确认请求，不把尚未完成的计划写成已删除。
-
-待删路径随账本持久化，分批删除或重试时仍可追溯；重新发布活跃内容、或确认归档已删除后移除关联记录。未发布孤立归档没有路径依据时，明确显示未知，不猜测路径。所有平台活跃引用保护和删除数量上限保持生效。
-
-最近上传策略严格按调用方传入的天数判断过期；额外 OCI 标签不构成续期或永久保留理由。确认所有平台无活跃引用并验证受控 NAR 清单后，GHCR 按版本删除，关联标签一同消失。批次上限只限制单轮处理量，剩余内容由后续 GC 继续处理。
-
-
-## 不可变元数据复用
-
-原生命令设置 `NIXCACHE_METADATA_CACHE_DIR=/绝对路径/metadata-cache` 后，将经过摘要校验的 OCI 清单、v9 根索引、分片及时间账本按原始保存形式写入目录。成功写入 GHCR 的元数据也会预热副本，供后续独立进程复用。当前 `promote` 与 GC 在同一 Runner 时直接共享目录；跨 job 可用 `actions/upload-artifact` / `actions/download-artifact` 传递该目录，不包含 NAR 数据流、令牌、认证头或请求地址。
-
-缓存键包含完整资源地址的散列及内容摘要，以区分 registry、仓库和对象。每次仍实时读取可变 tag，依据其当前指向的摘要选择副本；包版本列表、NAR 存在性检查及删除请求也保持实时。缓存命中仍校验摘要、描述符大小和原有结构/Merkle 约束；缺失、损坏或不可读时回源，写副本失败只计入统计，不改变权威操作结果。
-
-目录使用 `v1` 布局，每对象最多 64 MiB，文件先写临时位置再原子替换；目录可随时删除并重新生成。默认关闭，仅原生后端支持本地文件。一次传输计数对应一次客户端传输调用，HTTP 库处理的重定向跳数不单独展开。
-
-### 发布与回收耗时定位
-
-`nixcache promote` 默认显示各阶段及总耗时，GC 使用 `--report-format human` 显示相同的阶段统计。阶段结束或失败时输出毫秒精度的经过时间；启用 `NIXCACHE_METADATA_CACHE_DIR` 后，同时输出该阶段的缓存命中、未命中（含无效副本）、本地写入/写入失败、GET/HEAD/写入/DELETE 调用次数、瞬态错误重试次数及计划退避时间。计数是 transport 接口调用，包含认证和重试，不细分 HTTP 重定向跳数。
-
-GC 单独显示过期路径与存活引用计算、孤立 NAR 扫描、删除权限探测、版本删除和结果确认。索引加载和发布继续细分到全局索引的分片、根索引、账本和顶层提交。没有候选 NAR 时明确跳过删除权限探测。删除阶段的其他显式等待包含 GitHub 连续版本删除间的固定一秒间隔；等待数值是请求的累计延迟，不等同于阶段经过时间，不能相减得出准确的网络耗时。
-
-这些统计直接写入进度日志，不依赖 `RUST_LOG`，不增加 GHCR 请求，也不混入默认 JSON 输出或扩大存储占用 Summary。先比较冷/热索引加载以及各写入阶段，再决定下一轮优化，避免仅凭总耗时猜测瓶颈。
+`NIXCACHE_UPLOAD_JOURNAL` 指定上传请求计量文件，按 HTTP 客户端实际消费的请求体计入重试。HEAD 命中记零，缺失结束记录标记为不完整。上传量与存储净增量分开统计。发布延迟、复用率、回收和用量见[操作手册](operations.md#构建观测与免费额度)。

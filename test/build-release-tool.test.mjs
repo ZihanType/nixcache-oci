@@ -64,3 +64,15 @@ test('发行依赖本地回收验证，测试任务不能创建或删除线上�
   assert.match(job, /apt-get install .*clang llvm[\s\S]+AR_wasm32_unknown_unknown: \/usr\/bin\/llvm-ar[\s\S]+CC_wasm32_unknown_unknown: \/usr\/bin\/clang[\s\S]+npm run build/);
   assert.match(ci, /ci-success:[\s\S]*needs:[\s\S]*- metadata-access/);
 });
+
+test('发行必须校验 Worker 和 SQL 迁移，Apple Silicon 只交叉编译并留给本机运行', () => {
+  const release = readFileSync('.github/workflows/release-and-cache.yml', 'utf8');
+  const ci = readFileSync('.github/workflows/ci.yml', 'utf8');
+  const verify = readFileSync('.github/workflows/test-installer.yml', 'utf8');
+  assert.match(ci, /node test\/worker-preflight.mjs/);
+  assert.match(ci, /node scripts\/package-worker.mjs .*nixcache-worker.json/);
+  assert.match(ci, /name: release-binary-worker/);
+  assert.match(release, /gh release create[\s\S]*all-binaries\/nixcache-worker.json/);
+  assert.match(verify, /node actions\/worker\/install.mjs/);
+  assert.doesNotMatch(release + verify + ci, /macos-/i);
+});

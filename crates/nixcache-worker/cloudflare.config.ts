@@ -5,6 +5,8 @@ export default defineConfig(({ mode }) => {
   return {
     worker: {
       name: 'nixcache-metadata',
+      workersDev: true,
+      previewUrls: false,
       compatibilityDate: '2026-12-01',
       entrypoint: testing ? '../../test/metadata-jwks.mjs' : './build/worker/shim.mjs',
       env: {

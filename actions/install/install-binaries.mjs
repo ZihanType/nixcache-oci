@@ -1,10 +1,12 @@
 // 安装和复用都以当前 Action 的发行清单为准。
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, createReadStream } from 'node:fs';
 import { access, appendFile, chmod, mkdir, mkdtemp, open, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { target as checkTarget } from './release.mjs';
 
 // 为单个下载及其响应体保留两分钟预算。
 const downloadTimeout = 120_000;
@@ -28,7 +30,14 @@ async function matches(path, expected) {
   }
 }
 
-async function download(target) {
+function verifyVersion(path, release) {
+  const result = spawnSync(path, ['--version'], {
+    env: { PATH: process.env.PATH }, encoding: 'utf8', timeout: downloadTimeout,
+  });
+  assert.ok(result.status === 0 && result.stdout.trim() === 'nixcache ' + release, '原生工具版本不符');
+}
+
+async function download(target, release) {
   const root = resolve(process.env.RUNNER_TEMP || tmpdir(), 'nixcache-bin-install');
   await mkdir(root, { recursive: true });
   const directory = await mkdtemp(join(root, 'binary-'));
@@ -50,6 +59,7 @@ async function download(target) {
     }
     assert.equal('sha256-' + hash.digest('base64'), target.hash, 'nixcache 的 SHA-256 校验失败');
     await chmod(path, 0o755);
+    verifyVersion(path, release);
     return bin;
   } catch (error) {
     await rm(directory, { recursive: true, force: true });
@@ -62,14 +72,11 @@ async function install(existing) {
   const system = platforms[platform];
   assert.ok(system, '不支持的预编译工具平台：' + platform);
   const manifest = JSON.parse(await readFile(new URL('../../release-manifest.json', import.meta.url), 'utf8'));
-  assert.ok(typeof manifest.version === 'string' && manifest.version, '发行清单缺少源码版本');
-  const target = manifest.nixcache?.[system];
-  assert.ok(target?.url && target.hash, `发行清单缺少 nixcache 的 ${system} 产物`);
-  assert.equal(new URL(target.url).protocol, 'https:', '发行产物只接受 HTTPS 地址');
-  assert.match(target.hash, /^sha256-[A-Za-z0-9+/]{43}=$/, 'nixcache 的 SHA-256 格式无效');
+  const target = checkTarget(manifest, 'nixcache-' + system, manifest.nixcache?.[system]);
 
   const reuse = await matches(existing, target.hash);
-  const bin = reuse ? dirname(resolve(existing)) : await download(target);
+  if (reuse) verifyVersion(existing, manifest.release);
+  const bin = reuse ? dirname(resolve(existing)) : await download(target, manifest.release);
   assert.doesNotMatch(bin, /[\r\n]/, '工具目录不能包含换行符');
   if (!reuse && process.env.GITHUB_PATH) await appendFile(process.env.GITHUB_PATH, bin + '\n');
   if (process.env.GITHUB_OUTPUT) {
