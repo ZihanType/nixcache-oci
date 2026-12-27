@@ -277,6 +277,7 @@ if [ "$1" = path-info ]; then
       case "$FAULT" in
         error) exit 1 ;;
         omitted) exec "$REAL_NIX" path-info --offline --json --stdin </dev/null ;;
+        missing) NIX_REMOTE="local?root=$EMPTY_STORE" exec "$REAL_NIX" "$@" ;;
       esac
     fi
   done
@@ -285,16 +286,15 @@ exec "$REAL_NIX" "$@"
 """)
         wrapper.chmod(0o700)
         writer = dict(env, NIX_CONFIG=env["NIX_CONFIG"] + f"\nsubstituters = {env['TEST_UPSTREAM']}\n",
-                      PATH=f"{root}:{env['PATH']}", REAL_NIX=which("nix"), QUERIES=str(calls))
-        # 拦截一项查询，分别模拟命令失败和成功却漏项。最后在独立 Store 中模拟登记后 GC。
+                      PATH=f"{root}:{env['PATH']}", REAL_NIX=which("nix"), QUERIES=str(calls),
+                      EMPTY_STORE=str(root / "empty"))
+        # 只让含故障路径的查询遇到命令失败、成功却漏项或空 Store。无需删除 Linux 正在使用的源码。
         # 即使目标失败，也不能跳过已登记的构建依赖。
         for fault in ("error", "omitted", "missing"):
             calls.write_text("")
             session = root / fault
             with proxy(binary, dict(writer, FAULT=fault, FAULT_PATH=missing),
                        "--build-targets", manifest, "--build-session", session):
-                if fault == "missing":
-                    run("nix-store", "--delete", drv, missing)
                 check("capture", "--build-session", session, "--build-json", report,
                       "--output-receipt", receipt, success=False)
                 assert not receipt.exists()

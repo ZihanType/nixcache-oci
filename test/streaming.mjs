@@ -38,11 +38,20 @@ test('甲在 B 构建期间发布 A，乙先未命中再实际复制并验签，
   // 透明转发保留 Host，确保 Worker 自行核对受众。第一次成功提交后中断返回通道。
   let lost, replayed = false, requests = 0, unselected = false;
   const latency = [];
+  // 同一逻辑预检或发布重复执行只计一份逐项成本。响应丢失、重查与重试均计入实际请求。
+  const checks = new Set(), submissions = new Set();
+  let singles = 0, reads = 0;
   const gateway = await endpoint(t, async (req, res) => {
     let text = '';
     for await (const chunk of req) text += chunk;
     const payload = JSON.parse(text);
-    if (['/v1/batch', '/v1/reuse', '/v1/publish', '/v1/prepare'].includes(req.url)) requests++;
+    if (['/v1/batch', '/v1/reuse', '/v1/publish', '/v1/prepare', '/v1/official'].includes(req.url)) {
+      requests++;
+      const group = ['/v1/reuse', '/v1/prepare'].includes(req.url) ? checks : submissions;
+      if (!payload.items) singles++;
+      for (const item of payload.items ?? [payload.item]) group.add(JSON.stringify(item));
+    }
+    if (req.url === '/v1/proofs') reads++;
     const start = performance.now();
     const result = await new Promise((resolve, reject) => {
       const send = request(url + req.url, { method: 'POST', headers: req.headers }, async response => {
@@ -76,7 +85,11 @@ test('甲在 B 构建期间发布 A，乙先未命中再实际复制并验签，
   t.diagnostic(`OIDC 签发 ${issued} 次，发布请求 ${requests} 次，批次往返中位数 ${latency[latency.length >> 1]?.toFixed(1)} ms。${stdout.trim()}`);
   assert.ok(replayed, '提交响应丢失后应重交同一批元数据');
   assert.ok(!unselected, '图外未签名依赖不能触发预检');
-  assert.ok(requests < 38, '仅三个构建输出和十六份源码逐项预检与提交就需要 38 次请求');
+  t.diagnostic(`独立预检 ${checks.size} 项，发布 ${submissions.size} 项，未合批请求 ${singles} 次，只读补证 ${reads} 次。`);
+  assert.equal(singles, 0);
+  assert.equal(checks.size, 24, '预检须覆盖实际观察到的 23 个后台产物及独立探针');
+  assert.equal(submissions.size, checks.size, '本轮均为首次发布，每项按独立提交计一次');
+  assert.ok(requests < checks.size + submissions.size, '计入所有重放后仍需比同一批操作逐项执行更省请求');
 });
 
 test('收尾只从本机 Store 核实已登记路径，证据丢失时拒发回执', async t => {
