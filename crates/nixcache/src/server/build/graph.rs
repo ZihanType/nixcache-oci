@@ -93,10 +93,10 @@ pub(super) struct Scope {
     pub(super) partial: Option<PartialBuild>,
 }
 
-// 常规图用一次查询。Nix 不能拓扑排序引用环时，只检查登记范围内每个固定路径的存在性。
-async fn realised(
+// 常规图用一次查询。Nix 不能拓扑排序引用环时，只核实已选定的候选路径。
+async fn realised<'a>(
     targets: &[Target],
-    authorized: &HashSet<String>,
+    candidates: impl IntoIterator<Item = &'a String>,
 ) -> Result<HashSet<String>, ProxyError> {
     if let Ok(result) = checked(
         Command::new("nix-store")
@@ -111,8 +111,8 @@ async fn realised(
             .map(str::to_owned)
             .collect());
     }
-    let mut known = authorized.clone();
-    let paths = authorized.iter().collect::<Vec<_>>();
+    let mut known: HashSet<_> = candidates.into_iter().map(String::as_str).collect();
+    let paths = known.iter().copied().collect::<Vec<_>>();
     for batch in paths.chunks(STORE_PATH_BATCH_SIZE) {
         let result = checked(
             Command::new("nix-store")
@@ -129,7 +129,7 @@ async fn realised(
             }
         }
     }
-    Ok(known)
+    Ok(known.into_iter().map(str::to_owned).collect())
 }
 
 fn full_path(path: &str) -> Result<String, ProxyError> {
@@ -363,12 +363,8 @@ impl Graph {
     }
 
     pub(super) async fn scope(&self, report: &[u8]) -> Result<Scope, ProxyError> {
-        let known = realised(&self.targets, &self.authorized).await?;
-        let mut paths = BTreeSet::new();
         let mut selectors = Vec::new();
         for (drv, selected) in &self.graph {
-            paths.extend(selected.sources.iter().cloned());
-            paths.extend(selected.outputs.intersection(&known).cloned());
             selectors.extend(
                 selected
                     .dynamic
@@ -376,10 +372,22 @@ impl Graph {
                     .map(|name| (drv.as_str(), name.as_str())),
             );
         }
-        // 预演会给未实现的固定输出返回路径，仍须与本轮已实现集合求交。
-        let mut dynamic = resolve(&selectors).await?;
-        dynamic.retain(|_, path| known.contains(path));
-        paths.extend(dynamic.values().cloned());
+        // 只有收尾时才把精确预演的路径加入回退候选。未实现的固定输出也有预演路径。
+        let dynamic = resolve(&selectors).await?;
+        let candidates = self.authorized.iter().chain(dynamic.values());
+        let known = realised(&self.targets, candidates).await?;
+        let mut paths = BTreeSet::new();
+        for selected in self.graph.values() {
+            paths.extend(selected.sources.iter().cloned());
+            paths.extend(selected.outputs.intersection(&known).cloned());
+        }
+        // 预演得到的未实现根仍是失败目标的证据，只有已实现路径可进入捕获集合。
+        paths.extend(
+            dynamic
+                .values()
+                .filter(|path| known.contains(*path))
+                .cloned(),
+        );
         let mut expected = HashMap::new();
         let mut targets = BTreeSet::new();
         let mut outputs = BTreeSet::new();

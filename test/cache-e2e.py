@@ -364,7 +364,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     if mode == "--capture-query":
         from streaming import check_capture_query
         check("init")
-        check_capture_query(binary, env, check)
+        check_capture_query(binary, env, check, tags)
         server.shutdown()
         sys.exit(0)
     if mode == "--capture-order":

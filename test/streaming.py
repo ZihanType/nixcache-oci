@@ -214,7 +214,7 @@ def check_streaming(binary, env, downloads, packages, tags, manifests, blobs, re
             assert query(name) == 404 and tags["cache-index"] == initial, "收尾失败不能发布或续期"
 
 
-def check_capture_query(binary, env, check):
+def check_capture_query(binary, env, check, tags):
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         identity = root / "input-id"
@@ -282,9 +282,12 @@ exec "$REAL_NIX" "$@"
             print(f"故障 {fault}，含二元环的 {len(sources)} 条源码共启动 {count} 次 path-info（含预读）")
             assert count < len(sources), f"局部故障导致整层退回逐条查询，启动了 {count} 个进程"
 
-        # 两个真实固定输出已实现，其余选择器有预演路径但未实现。失败构建仍需精确捕获。
-        del env["NIX_REMOTE"]
-        env["NIX_CONFIG"] += "\nsandbox = false\n"
+        # macOS 的隔离 Store 无法运行普通构建器。预置两个固定输出，其余仅有预演路径。
+        realised = []
+        for i in range(2):
+            sample = root / f"private-fixed-{i}"
+            sample.write_text(root.name + str(i))
+            realised.append(run("nix-store", "--add-fixed", "sha256", sample).strip())
         expr = '''builtins.genList (i: let payload = "@nonce@" + toString i; in builtins.derivation {
           name = "private-fixed-" + toString i;
           system = "@system@";
@@ -296,8 +299,6 @@ exec "$REAL_NIX" "$@"
         }) 600'''.replace("@system@", system).replace("@nonce@", root.name)
         planned = json.loads(run("nix", "build", "--offline", "--dry-run", "--json", "--no-link", "--expr", expr))
         drvs = [item["drvPath"] for item in planned]
-        realised = run("nix", "build", "--offline", "--print-out-paths", "--no-link",
-                       *(d + "^out" for d in drvs[:2])).splitlines()
         manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
             runAttempt=env["GITHUB_RUN_ATTEMPT"], inputId=identity.read_text(),
             targets=[dict(drvPath=drv, outputs=dict(out=None)) for drv in drvs])))
@@ -340,16 +341,70 @@ print(text)
                 check("capture", "--build-session", session, "--build-json", report,
                       "--output-receipt", receipt, success=False)
                 assert not receipt.exists(), fault
-        calls.write_text("")
-        session = root / "fixed"
-        with proxy(binary, writer, "--build-targets", manifest, "--build-session", session):
-            check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt)
-        captured = json.loads(receipt.read_text())["capture"]
-        assert sorted(captured["roots"]) == sorted(realised)
-        assert sorted(item["path"] for item in captured["paths"]) == sorted([*realised, captured["probe"]])
-        count = len(calls.read_text().splitlines())
-        print(f"{len(drvs)} 个固定输出共启动 {count} 次本机预演")
-        assert count == 2, "600 个短选择器应可合并为两次有界预演"
+        # 模拟 Nix 无法对含环的闭包排序，输出预演和逐批有效性检查仍由真实 Nix 执行。
+        store = root / "nix-store"
+        store.write_text("""#!/bin/sh
+if [ "$FAULT" = fallback ]; then
+  case " $* " in *" --include-outputs "*) exit 1 ;; esac
+fi
+exec "$REAL_STORE" "$@"
+""")
+        store.chmod(0o700)
+        writer["REAL_STORE"] = which("nix-store")
+        for mode in ("normal", "fallback"):
+            calls.write_text("")
+            session, receipt = root / ("fixed-" + mode), root / ("receipt-" + mode)
+            with proxy(binary, dict(writer, FAULT=mode),
+                       "--build-targets", manifest, "--build-session", session):
+                check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt)
+            assert receipt.exists(), f"{mode} 漏掉了已实现的固定输出"
+            captured = json.loads(receipt.read_text())["capture"]
+            assert sorted(captured["roots"]) == sorted(realised)
+            assert sorted(item["path"] for item in captured["paths"]) == sorted([*realised, captured["probe"]])
+            count = len(calls.read_text().splitlines())
+            print(f"{mode} 下 {len(drvs)} 个固定输出共启动 {count} 次本机预演")
+            assert count == 2, "600 个短选择器应可合并为两次有界预演"
+
+        # 只登记第一个输出。回退时也只接受该输出的成功报告，不能换成另一条有效路径。
+        selected = next(item for item in planned if item["outputs"]["out"] == realised[0])
+        registration = json.loads(manifest.read_text())
+        registration["targets"] = [dict(drvPath=selected["drvPath"], outputs=dict(out=None))]
+        manifest.write_text(json.dumps(registration))
+        for path in realised:
+            valid = path == realised[0]
+            report.write_text(json.dumps([dict(drvPath=selected["drvPath"], outputs=dict(out=path))]))
+            session, receipt = root / f"selected-{valid}", root / f"receipt-{valid}"
+            with proxy(binary, dict(writer, FAULT="fallback"),
+                       "--build-targets", manifest, "--build-session", session):
+                check("capture", "--build-session", session, "--build-json", report,
+                      "--output-receipt", receipt, success=valid)
+                assert receipt.exists() == valid
+
+        # 唯一的固定输出根尚未实现。收尾要保留其预演路径作失败证据，只捕获已实现的选定依赖。
+        failed_root = '''builtins.derivation {
+          name = "private-failed-root";
+          system = "@system@";
+          builder = "/bin/sh";
+          dependency = builtins.elemAt (@fixed@) 0;
+          outputHashAlgo = "sha256";
+          outputHash = builtins.hashString "sha256" "unrealised";
+        }'''.replace("@system@", system).replace("@fixed@", expr)
+        target, = json.loads(run("nix", "build", "--offline", "--dry-run", "--json", "--no-link", "--expr", failed_root))
+        expected = target["outputs"]["out"]
+        assert expected
+        registration = json.loads(manifest.read_text())
+        registration["targets"] = [dict(drvPath=target["drvPath"], outputs=dict(out=None))]
+        manifest.write_text(json.dumps(registration))
+        report.write_text(json.dumps({"failedBuild": [target["drvPath"]]}))
+        for mode in ("fallback", "normal"):
+            session, partial = root / ("dep-" + mode), root / ("receipt-dep-" + mode)
+            with proxy(binary, dict(writer, FAULT=mode), "--build-targets", manifest, "--build-session", session):
+                check("capture", "--build-session", session, "--build-json", report, "--output-receipt", partial)
+            captured = json.loads(partial.read_text())["capture"]
+            assert captured["partial"] == dict(derivations=[target["drvPath"]], outputs=[expected])
+            assert captured["roots"] == captured["runtime"] == []
+            assert sorted(item["path"] for item in captured["paths"]) == sorted([realised[0], captured["probe"]])
+            assert not any(tag.startswith("nixcache-path-" + Path(expected).name[:32] + "-") for tag in tags)
 
 
 def check_order(binary, env, check, registry_reads):
