@@ -16,7 +16,7 @@ CONTROL = ROOT / "cache-control.sh"
 TEMPORARY = ROOT / "exec-temporary.sh"
 
 
-RELEASE = "14.0.0"
+RELEASE = "14.0.1"
 REVISION = "c" * 40
 ASSET = f"https://github.com/ZihanType/nixcache-oci/releases/download/bin-{REVISION}/nixcache-x86_64-linux"
 
@@ -611,14 +611,14 @@ exec sleep 20
         shutil.copy(ROOT / "package.nix", tool / "nix")
         cargo = tool / "crates/nixcache/Cargo.toml"
         cargo.parent.mkdir(parents=True)
-        cargo.write_text(f'[package]\nversion = "{RELEASE}"\n')
+        shutil.copy(ROOT.parent / "crates/nixcache/Cargo.toml", cargo)
         expr = """
           let pkg = import (builtins.toPath (builtins.getEnv "PACKAGE")) {
             stdenvNoCC = { hostPlatform.system = "x86_64-linux"; mkDerivation = x: x; };
             fetchurl = x: x;
           }; in [pkg.version pkg.src.url]
         """
-        for changed in [{}, {"version": "a" * 40}, {"release": "12.0.0"}]:
+        for changed in [{}, {"version": "a" * 40}, {"release": "14.0.0"}]:
             Path(self.env["LOG"]).write_text("")
             manifest.write_text(json.dumps(original | changed))
             package = subprocess.run(

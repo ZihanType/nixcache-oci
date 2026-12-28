@@ -4,6 +4,13 @@
 
 ## 变更记录
 
+### v14.0.1
+
+从 v14.0.0 升级时，等旧任务结束后将通用 Action 和原生工具固定到同一版本。沿用现有缓存包、生产索引和上传时间账本，无需重新初始化。
+
+- 后台永久拒绝某条路径或收尾时发现同路径内容冲突后，即使引用它的产物已经上传，代理也能继续为独立路径补漏。捕获集合中仍有路径未通过核验时，代理拒绝签发该平台的构建回执。
+- 捕获失败时，加密诊断记录后台拒绝、索引刷新与归档读取的底层错误链、GHCR 读取和导出各自的重试决定、受影响的路径数量和后续补漏结果。
+
 ### v14.0.0
 
 - 构建代理登记固定输出时，若派生详情只提供哈希，就按派生和选定输出名在本机离线预演。登记路径与预演不一致时拒绝启动，尚未实现的预演路径不能进入回执。
@@ -214,7 +221,7 @@
 ```fish
 set -l revision (jq -er .version release-manifest.json)
 git diff --exit-code "$revision" HEAD -- . ':(exclude)release-manifest.json'
-and jq -e '.release == "14.0.0" and (.nixcache | keys) == ["aarch64-darwin","aarch64-linux","x86_64-linux"]' release-manifest.json
+and jq -e '.release == "14.0.1" and (.nixcache | keys) == ["aarch64-darwin","aarch64-linux","x86_64-linux"]' release-manifest.json
 ```
 
 ## 在 Linux 构建 Apple Silicon 工具
