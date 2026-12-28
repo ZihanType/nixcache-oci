@@ -92,6 +92,13 @@ impl Cause {
         }
     }
 
+    pub(crate) fn queue_full(queue: &'static str) -> Self {
+        Self {
+            operation: Some(queue),
+            ..Self::new("queue", "TrySendError::Full")
+        }
+    }
+
     fn inner(mut self, variant: &'static str) -> Self {
         self.chain.push(variant);
         self

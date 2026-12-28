@@ -764,6 +764,33 @@ exec "$REAL_NIX" "$@"
                 for text in ("fixture-token", "/private-build", "example.invalid", key, protected["NIXCACHE_ARTIFACT_KEY"]):
                     assert text not in opened.read_text(), "诊断不得回显密钥、响应、地址或请求头"
 
+        # 同一 NAR 的首份上传被卡住。133 个同内容输入足以占满 128 个等待位和至多四个上传位。
+        crowded = target("crowded", '''builtins.genList (i: builtins.toFile
+                         ("crowded-" + toString i) "same-content") 133''')
+        session = root / "crowded"
+        report.write_text(json.dumps([crowded]))
+        with proxy(binary, env, "--build-targets", register(crowded), "--build-session", session):
+            started, resume = Event(), Event()
+            packages.pause_upload = (started, resume)
+            try:
+                notify(session, crowded, b"same-content")
+                wait_for(lambda: started.is_set() and "deferred" in (session / "stream.jsonl").read_text(),
+                         "未观察到队列满时推迟上传")
+            finally:
+                resume.set()
+            # 收尾时拒绝加载索引，诊断应能区分队列推迟和未收到通知。
+            packages.read_failure = ("GET", "manifests/cache-index", [403])
+            check("capture", "--build-session", session, "--build-json", report,
+                  "--output-receipt", receipt, success=False)
+            packages.read_failure = None
+            deferred, refresh = json.loads((session / "capture-failure.json").read_text())["errors"]
+            assert refresh["stage"] == "indexRefresh" and refresh["httpStatus"] == 403
+            assert deferred["count"] == json.loads((session / "drained.json").read_text())["deferred"] > 0
+            assert deferred["phase"] == "background" and deferred["stage"] == "queue"
+            assert deferred["operation"] == "small" and deferred["chain"] == ["TrySendError::Full"]
+            assert (deferred["attempt"], deferred["decision"]) == (0, "defer")
+            assert "crowded" in deferred["sample"] and not receipt.exists() and tags["cache-index"] == initial
+
         # 409 只有回读同一合法清单后才可复用。反之，201 后读不到清单必须拒绝。
         for fault, valid in (("concurrent-path-write", True), ("lost-path-write", False)):
             plan = target(fault)

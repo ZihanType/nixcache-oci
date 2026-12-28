@@ -21,7 +21,7 @@ use super::{
         Candidate, Failure, Prepared, Uploader,
     },
 };
-use crate::nix::{STORE_PATH_BATCH_SIZE, exporter::ExportPhase};
+use crate::nix::{STORE_PATH_BATCH_SIZE, diagnostic::Cause, exporter::ExportPhase};
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -103,12 +103,12 @@ pub(super) async fn consume(
         while let Some(event) = events.recv().await {
             append(&mut report, &event)?;
             // 复用登记与官方证明一般无需传输正文，不能让大 NAR 的排队拖延本机已有的证明。
-            let queue = if event.official || event.covered {
-                &proof
+            let (name, queue) = if event.official || event.covered {
+                ("proof", &proof)
             } else {
                 match ArchiveSize::of(&event.item) {
-                    Large => &large,
-                    Small => &small,
+                    Large => ("large", &large),
+                    Small => ("small", &small),
                 }
             };
             // 任何一类排满都只把该路径留给收尾。仍记录来源，不能阻塞其他有空位的队列。
@@ -116,6 +116,14 @@ pub(super) async fn consume(
                 Ok(()) => {}
                 Err(TrySendError::Closed(_)) => return Err(BuildSession),
                 Err(TrySendError::Full(event)) => {
+                    // 排队失败并未消耗导出次数。收尾仍按原预算核实该路径。
+                    uploader.failures.record(
+                        ExportPhase::Background,
+                        0,
+                        "defer",
+                        Cause::queue_full(name),
+                        &event.item.path,
+                    );
                     let deferred = outcome(event, now()?, Err(Failure::Retry))?;
                     overflow.send(deferred).await.map_err(|_| BuildSession)?;
                 }
