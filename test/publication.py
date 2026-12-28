@@ -41,6 +41,24 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         linux, mac = "x86_64-linux", "aarch64-darwin"
         systems = f"{linux},{mac}"
 
+        # 核对失败必须发生在交付钩子之前。即使换成另一个已实现的同内容固定输出也不能授权。
+        other = expr.replace("private-root", "other-root")
+        guard = dict(env, NIXCACHE_INPUT_ID=identity.read_text(), NIXCACHE_SYSTEM=linux,
+                     NIXCACHE_SIGNING_KEY_FILE=secret)
+        for goal in (other, other.replace(f'outputHash = "{sample_hash}";', '')):
+            item, = json.loads(nix("build", "--impure", "--offline", "--dry-run", "--json",
+                                  "--no-link", "--expr", goal))
+            assert item["outputs"]["out"] != path
+            item["outputs"]["out"] = path
+            manifest = root / "forged"
+            manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=linux,
+                runId=env["GITHUB_RUN_ID"], runAttempt=env["GITHUB_RUN_ATTEMPT"],
+                inputId=identity.read_text(), targets=[item])))
+            attempt = subprocess.run([binary, "proxy", "--port", "0", "--upstream", "",
+                                      "--build-targets", manifest, "--build-session", root / "denied"],
+                                     env=guard, timeout=5, capture_output=True)
+            assert attempt.returncode > 0 and not (root / "denied" / "hook").exists()
+
         probe_nonces = set()
 
         def capture(system, failed=False, fixed=None, alias=None, shared_dependency=False, content=None):
@@ -74,8 +92,9 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
             plan = json.loads(nix(*command, "--dry-run"))
             if not failed:
                 assert plan[0]["outputs"]["out"] == expected_path
-                # 固定输出不在 derivation show 的输出中标明路径，由收尾按派生再次求证。
-                plan[0]["outputs"]["out"] = None
+                # Linux 回执保留真实预演路径；另一路覆盖登记时仍未知、到收尾才解析的输出。
+                if system == mac:
+                    plan[0]["outputs"]["out"] = None
             manifest, session = run / "targets", run / "session"
             report, receipt = run / "report", run / "receipt"
             manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system,

@@ -201,10 +201,7 @@ fn preview_batches<'a>(
     Ok(batches)
 }
 
-async fn preview(
-    batch: &[Selector<'_>],
-    known: &HashSet<String>,
-) -> Result<HashMap<(String, String), String>, ProxyError> {
+async fn preview(batch: &[Selector<'_>]) -> Result<HashMap<(String, String), String>, ProxyError> {
     let result = checked(
         Command::new("nix")
             .args(["build", "--offline", "--dry-run", "--json", "--no-link"])
@@ -225,9 +222,7 @@ async fn preview(
         }
         if let Some(path) = path {
             validate_store_path(&path).map_err(|_| BuildSession)?;
-            if known.contains(&path) {
-                resolved.insert(key, path);
-            }
+            resolved.insert(key, path);
         }
     }
     if !pending.is_empty() {
@@ -237,15 +232,13 @@ async fn preview(
 }
 
 // 每个选择器仍单独指定派生及输出名，避免合并为整项派生时扩大授权。
-// 预演会给未实现的固定输出返回路径，仍须与本轮已实现集合求交。
 async fn resolve(
     selectors: &[Selector<'_>],
-    known: &HashSet<String>,
 ) -> Result<HashMap<(String, String), String>, ProxyError> {
     let mut resolved = HashMap::new();
     // 两个独立进程并行，同组全部退出且逐批验完后才准许发起下一组。
     for pair in preview_batches(selectors)?.chunks(2) {
-        for result in join_all(pair.iter().map(|batch| preview(batch, known))).await {
+        for result in join_all(pair.iter().map(|batch| preview(batch))).await {
             resolved.extend(result?);
         }
     }
@@ -293,23 +286,22 @@ impl Graph {
         .await?;
         let Derivations { derivations } = from_slice(&result.stdout).map_err(|_| BuildSession)?;
         drop(result);
+        let mut selectors = HashSet::new();
         for target in &mut targets {
             let drv = derivations
                 .get(target.drv_path.trim_start_matches("/nix/store/"))
                 .ok_or(BuildSession)?;
             for (name, path) in &mut target.outputs {
+                let output = drv.outputs.get(name).ok_or(BuildSession)?;
                 if path.is_none() {
-                    *path = drv
-                        .outputs
-                        .get(name)
-                        .ok_or(BuildSession)?
-                        .path
-                        .as_deref()
-                        .map(full_path)
-                        .transpose()?;
+                    *path = output.path.as_deref().map(full_path).transpose()?;
+                } else if output.path.is_none() {
+                    // 固定输出在派生详情中可能只有哈希。用精确选择器独立预演，不能直接采信登记路径。
+                    selectors.insert((target.drv_path.as_str(), name.as_str()));
                 }
             }
         }
+        let verified = resolve(&selectors.into_iter().collect::<Vec<_>>()).await?;
         // 只查询登记图中已有的路径。旧输出允许本机复用，但不能靠重放通知变成本轮新构建。
         let mut graph: HashMap<String, Selected> = HashMap::new();
         let mut pending = targets.clone();
@@ -339,11 +331,16 @@ impl Graph {
                     .path
                     .as_deref()
                     .map(full_path)
-                    .transpose()?;
+                    .transpose()?
+                    .or_else(|| {
+                        verified
+                            .get(&(target.drv_path.clone(), name.clone()))
+                            .cloned()
+                    });
                 if declared.is_some() && declared != path {
                     return Err(BuildSession);
                 }
-                // 缺少 path 的输出（包括只列哈希的固定输出）推迟至收尾核实。
+                // 登记时仍未知的输出推迟至收尾核实。
                 let selected = graph.entry(target.drv_path.clone()).or_default();
                 if let Some(path) = path {
                     selected.outputs.insert(path);
@@ -379,7 +376,9 @@ impl Graph {
                     .map(|name| (drv.as_str(), name.as_str())),
             );
         }
-        let dynamic = resolve(&selectors, &known).await?;
+        // 预演会给未实现的固定输出返回路径，仍须与本轮已实现集合求交。
+        let mut dynamic = resolve(&selectors).await?;
+        dynamic.retain(|_, path| known.contains(path));
         paths.extend(dynamic.values().cloned());
         let mut expected = HashMap::new();
         let mut targets = BTreeSet::new();
