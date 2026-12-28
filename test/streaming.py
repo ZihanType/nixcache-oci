@@ -3,6 +3,7 @@ import base64
 from contextlib import closing, contextmanager
 from hashlib import sha256
 from http.client import HTTPConnection
+from itertools import count
 import json
 import os
 from pathlib import Path
@@ -199,7 +200,7 @@ def check_streaming(binary, env, downloads, packages, tags, manifests, blobs, re
             assert detail["unproven"] > 0 and detail["failed"] >= detail["unproven"]
             assert detail["selected"] > detail["missing"] and detail["outside"] > 0
             assert not any(value in failure.read_text() for value in (root.name, key))
-            assert any(row["sample"] == unselected and row["chain"] == ["unproven"] for row in detail["errors"])
+            assert any(unselected in row.get("paths", []) and row["httpStatus"] == 404 for row in detail["errors"])
             summary = json.loads((session / "drained.json").read_text())
             entries = [json.loads(row) for row in (session / "stream.jsonl").read_text().splitlines()]
             assert len(entries) == 21 and summary["rejected"] == summary["deferred"] == 0
@@ -638,6 +639,36 @@ def check_faults(binary, env, packages, writes):
                     assert any("nixcache-path-" + Path(sibling).name[:32] in part for _, part in writes), "拒绝一项不能跳过独立产物补漏"
 
 
+# 复用回环测试的两级等待预算。代理可能还需排空后台队列，沿用 proxy 的 30 秒退出上限。
+# 离线解密只读一份本地诊断，沿用小文件 NAR 导出的 10 秒保护时间，防止子进程挂起。
+CAPTURE_DIAGNOSTIC_TIMEOUT = 30
+OPEN_DIAGNOSTIC_TIMEOUT = 10
+
+
+def encrypted_capture_failure(binary, env, session, report, receipt, *, forbidden=()):
+    """复现捕获 Action 的公开输出和密文交付，仅读取本轮解密后的失败诊断。"""
+    root = session.parent
+    protected = dict(env, PATH=f"{root}:{env['PATH']}", RUNNER_TEMP=str(root),
+                     NIXCACHE_BUILD_SESSION=str(session), GITHUB_REPOSITORY="fixture/ci",
+                     NIXCACHE_ARTIFACT_KEY=base64.b64encode(os.urandom(32)).decode())
+    result = subprocess.run(["bash", "actions/private-run.sh", "capture", binary, "capture",
+                             "--build-session", session, "--build-json", report, "--output-receipt", receipt],
+                            env=protected, capture_output=True, timeout=CAPTURE_DIAGNOSTIC_TIMEOUT)
+    assert result.returncode == 1 and not receipt.exists()
+    sealed, opened = root / "capture-diagnostic.enc", session / "diagnostic.log"
+    output = result.stdout + result.stderr + sealed.read_bytes()
+    for text in (b"/nix/store/", b"fixture-token", *forbidden):
+        assert text not in output, "公开日志或附件泄露私有诊断"
+    subprocess.run([binary, "artifact", "open", "diagnostic", sealed, opened],
+                   env=protected, check=True, timeout=OPEN_DIAGNOSTIC_TIMEOUT)
+    sealed.unlink()
+    raw = opened.read_text()
+    for text in ("fixture-token", "/private-build", "example.invalid", env["NIXCACHE_PUBLIC_KEY"],
+                 protected["NIXCACHE_ARTIFACT_KEY"]):
+        assert text not in raw, "诊断不得回显密钥、响应、地址或请求头"
+    return json.loads(raw.splitlines()[-1])["captureFailure"]
+
+
 def check_pressure(binary, env, check, packages, tags):
     """模拟构建端的输出交付，在隔离 Store 和回环 GHCR 之间观察通知、上传和补漏。"""
     with TemporaryDirectory() as tmp:
@@ -760,13 +791,18 @@ exec "$REAL_NIX" "$@"
         outside, user = target("outside"), target("uploaded-user")
         session = root / "unproven"
         report.write_text(json.dumps([user]))
+        packages.lookups.clear()
         with proxy(binary, env, "--build-targets", register(user), "--build-session", session):
-            notify(session, outside, b"outside", send=False)
+            # 收到通知本身不能触发补查，收尾时也只能查实际被登记产物引用的叶子。
+            notify(session, target("not-registered"), b"unrelated")
+            notify(session, outside, b"outside")
             path = outside["outputs"]["out"]
             notify(session, user, path.encode(), [path])
             wait_for(lambda: "prepared" in (session / "stream.jsonl").read_text(), "引用方未上传")
+            assert not packages.lookups
             check("capture", "--build-session", session, "--build-json", report,
                   "--output-receipt", receipt, success=False)
+            assert packages.lookups == ["/" + Path(path).name[:32] + ".narinfo"]
             detail = json.loads((session / "capture-failure.json").read_text())
             assert detail["failed"] == detail["unproven"] == 1 and detail["missing"] == 2
             assert not receipt.exists() and tags["cache-index"] == initial
@@ -779,9 +815,6 @@ exec "$REAL_NIX" "$@"
             denied = target(f"private-denied-{method}")
             session = root / f"denied-{method}"
             report.write_text(json.dumps([denied]))
-            protected = dict(env, PATH=f"{root}:{env['PATH']}", RUNNER_TEMP=str(root),
-                             NIXCACHE_BUILD_SESSION=str(session), GITHUB_REPOSITORY="fixture/ci",
-                             NIXCACHE_ARTIFACT_KEY=base64.b64encode(os.urandom(32)).decode())
             with proxy(binary, env, "--build-targets", register(denied), "--build-session", session):
                 if method == "PUT":
                     packages.failure = "unavailable-then-denied"
@@ -789,20 +822,9 @@ exec "$REAL_NIX" "$@"
                     # HEAD 和回读 GET 在导出内部退避，不能把重读误记为再次导出。
                     packages.read_failure = (method, "blobs/", [503, 403])
                 notify(session, denied, method.encode())
-                result = subprocess.run(["bash", "actions/private-run.sh", "capture", binary, "capture",
-                    "--build-session", session, "--build-json", report, "--output-receipt", receipt],
-                    env=protected, capture_output=True, timeout=30)
+                detail = encrypted_capture_failure(binary, env, session, report, receipt,
+                                                   forbidden=(b"private-denied", stage.encode()))
                 packages.failure = packages.read_failure = None
-                assert result.returncode == 1 and not receipt.exists()
-                sealed = root / "capture-diagnostic.enc"
-                output = result.stdout + result.stderr + sealed.read_bytes()
-                for text in (b"/nix/store/", b"private-denied", stage.encode(), b"fixture-token"):
-                    assert text not in output, "公开日志或附件泄露私有诊断"
-                opened = root / f"opened-{method}"
-                subprocess.run([binary, "artifact", "open", "diagnostic", sealed, opened],
-                               env=protected, check=True, timeout=10)
-                sealed.unlink()
-                detail = json.loads(opened.read_text().splitlines()[-1])["captureFailure"]
                 assert detail["rejected"] == 1 and detail["followup"] == "complete"
                 first, last = detail["errors"]
                 assert (first["attempt"], first["httpStatus"], first["decision"]) == (1, 503, "retry")
@@ -816,8 +838,6 @@ exec "$REAL_NIX" "$@"
                     assert last["attempt"] == first["readAttempt"] == 1
                     assert first["operation"] == ("head blob" if method == "HEAD" else "stream blob")
                     assert first["retryMs"] > 0
-                for text in ("fixture-token", "/private-build", "example.invalid", key, protected["NIXCACHE_ARTIFACT_KEY"]):
-                    assert text not in opened.read_text(), "诊断不得回显密钥、响应、地址或请求头"
 
         # 同一 NAR 的首份上传被卡住。133 个同内容输入足以占满 128 个等待位和至多四个上传位。
         crowded = target("crowded", '''builtins.genList (i: builtins.toFile
@@ -1028,6 +1048,7 @@ def check_proofs(binary, env, check, packages, tags, reads):
         tags["cache-index"] = initial
         official, _, info = official_fixture(nix, packages, env, root)
         key_hash = Path(official).name[:32]
+        signed_info = packages.official[info]
         packages.official.clear()
         expr = """let
           leaf = builtins.storePath "@official@";
@@ -1043,103 +1064,225 @@ def check_proofs(binary, env, check, packages, tags, reads):
         drv = plan[0]["drvPath"]
         output, = subprocess.check_output(["nix-store", "--query", "--references", drv], env=env, text=True).splitlines()
         wrapper, = subprocess.check_output(["nix-store", "--query", "--references", output], env=env, text=True).splitlines()
-        report = root / "build.json"
-        report.write_text(json.dumps({"failedBuild": [drv]}))
         local = root / "signed-cache"
         metadata = local / info[1:]
         metadata.write_text(metadata.read_text().split("Sig:")[0])
-        initial = tags["cache-index"]
-        for attempt in (1, 2, 3, 4, 5):
-            if attempt == 2:
-                # 缺少官方叶子的签名证据时，只有私有候选不能提交。
-                submit = ["snapshot-fixture", "--signing-key-file", secret, "--path", wrapper, "--path", output]
-                assert env["NIX_REMOTE"] == writer
-                check(*submit, success=False)
-                assert tags["cache-index"] == initial
-                check(*submit, "--path", official)
-                assert not any(tag.startswith("nixcache-path-" + key_hash) for tag in tags)
-                assert tags["cache-index"] != initial
-                with proxy(binary, env) as (_, query):
-                    assert query(Path(output).name[:32] + ".narinfo") == 200
-                    assert query(key_hash + ".narinfo") == 404
-            if attempt == 4:
-                tags["cache-index"] = initial
-            reads.clear()
-            env["GITHUB_RUN_ATTEMPT"] = str(attempt)
-            store = f"local?root={root}/local-{attempt}"
-            nix("copy", "--offline", "--no-check-sigs", "--from", local.as_uri(), "--to", store, official)
-            nix("copy", "--offline", "--no-check-sigs", "--to", store, "--no-recursive", wrapper, output, drv)
-            env["NIX_REMOTE"] = store
-            assert not json.loads(nix("path-info", "--json", official))[official].get("signatures")
-            session = root / f"session-{attempt}"
-            manifest = root / "targets"
-            receipt = root / f"receipt-{attempt}"
-            targets = list(plan)
-            if attempt == 3:
-                # 与冲突叶子无关的已实现输入未发通知，只能在收尾时补漏。
-                sibling = empty_expr.replace('builder =', 'input = builtins.toFile "independent" "sample"; builder =')
-                targets += json.loads(nix("build", "--offline", "--json", "--no-link", "--impure",
-                                          "--dry-run", "--expr", sibling))
-                independent = nix("eval", "--raw", "--expr", 'builtins.toFile "independent" "sample"')
-                prefix = "nixcache-path-" + Path(independent).name[:32] + "-"
-                assert not any(tag.startswith(prefix) for tag in tags)
-                baseline = tags["cache-index"]
-            report.write_text(json.dumps({"failedBuild": [t["drvPath"] for t in targets]}))
-            manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
-                runAttempt=str(attempt), inputId=identity.read_text(), targets=targets)))
-            worker = dict(env, NIXCACHE_SIGNING_KEY_FILE=secret)
-            if attempt in (3, 5):
-                # 仅在 Nix 查询边界注入原始大小冲突或带有敏感警告的路径错误，不改写 Store。
-                fake = root / "nix"
-                fake.write_text("""#!/usr/bin/env python3
+
+        # 仅在 Nix 查询边界注入原始大小冲突或带有敏感警告的路径错误，不改写 Store。
+        fake = root / "faults" / "nix"
+        fake.parent.mkdir()
+        fake.write_text("""#!/usr/bin/env python3
 import os, subprocess, sys, json
 args = sys.argv[1:]
 real = os.environ["REAL_NIX"]
 if args[0] != "path-info":
     os.execv(real, [real, *args])
-if os.environ["GITHUB_RUN_ATTEMPT"] == "5" and os.environ["LEAF"] in args:
+if os.environ["FAULT"] == "missing" and os.environ["LEAF"] in args:
     print("warning: fixture-token https://example.invalid/?token=secret", file=sys.stderr)
     print('error: getting status of "' + os.environ["LEAF"] + '": No such file or directory', file=sys.stderr)
     sys.exit(1)
 items = json.loads(subprocess.check_output([real, *args]))
-if os.environ["LEAF"] in items:
+if os.environ["FAULT"] == "size" and os.environ["LEAF"] in items:
     items[os.environ["LEAF"]]["narSize"] += 1
 print(json.dumps(items))
 """)
-                fake.chmod(0o700)
-                worker.update(REAL_NIX=which("nix"), PATH=f"{root}:{env['PATH']}", LEAF=official)
-            with proxy(binary, worker, "--build-targets", manifest, "--build-session", session):
-                check("capture", "--build-session", session, "--build-json", report,
-                      "--output-receipt", receipt, success=attempt == 2)
-            if attempt == 2:
-                data = json.loads(receipt.read_text())
-                assert data["outcomes"][key_hash]["kind"] == "official"
-                assert key_hash not in data["capture"]["private"]
-                assert data["capture"]["runtime"] == [] and data["capture"]["partial"]
+        fake.chmod(0o700)
+
+        # 轮次只用于区分构建身份。每个场景独立声明索引、官方响应和本机查询故障。
+        attempts = count(1)
+        original_attempt = env["GITHUB_RUN_ATTEMPT"]
+
+        @contextmanager
+        def scenario(name, *, expressions=(expr,), index=initial, response=None, fault=None):
+            assert env["NIX_REMOTE"] == writer
+            store = f"local?root={root}/local-{name}"
+            nix("copy", "--offline", "--no-check-sigs", "--from", local.as_uri(), "--to", store, official)
+            nix("copy", "--offline", "--no-check-sigs", "--to", store, "--no-recursive", wrapper, output, drv)
+            env.update(NIX_REMOTE=store, GITHUB_RUN_ATTEMPT=str(next(attempts)))
+            tags["cache-index"] = index
+            reads.clear()
+            packages.lookups.clear()
+            if response is not None:
+                packages.official[info] = response
+            try:
+                assert not json.loads(nix("path-info", "--json", official))[official].get("signatures")
+                targets = []
+                for expression in expressions:
+                    targets.extend(json.loads(nix("build", "--offline", "--json", "--no-link", "--impure",
+                                                  "--dry-run", "--expr", expression)))
+                report.write_text(json.dumps({"failedBuild": [t["drvPath"] for t in targets]}))
+                manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
+                    runAttempt=env["GITHUB_RUN_ATTEMPT"], inputId=identity.read_text(), targets=targets)))
+                worker = dict(env, NIXCACHE_SIGNING_KEY_FILE=secret)
+                if fault:
+                    worker.update(REAL_NIX=which("nix"), PATH=f"{fake.parent}:{env['PATH']}", LEAF=official, FAULT=fault)
+                yield worker, root / f"session-{name}", root / f"receipt-{name}"
+                assert tags["cache-index"] == index
                 assert not any(tag.startswith("nixcache-path-" + key_hash) for tag in tags)
-                for path in [wrapper, output]:
-                    item = data["capture"]["private"][Path(path).name[:32]]
-                    assert not item["staged"]
-                    assert not any("nixcache-path-" + Path(path).name[:32] in resource or
-                                   item["entry"]["nar_digest"] in resource for _, resource in reads)
-            else:
-                assert not receipt.exists() and not (session / "empty").exists()
-                failure = (session / "capture-failure.json").read_text()
-                assert "fixture-token" not in failure and "example.invalid" not in failure
-                detail = json.loads(failure)
-                if attempt == 3:
-                    assert tags["cache-index"] == baseline and any(tag.startswith(prefix) for tag in tags)
-                    assert detail["blocked"] == 3  # 冲突叶子、直接引用方和间接引用方。
-                    assert detail["selected"] == 1  # 仅剩独立输入，失败平台无需上传探针。
-                    assert detail["stage"] == "reuse"
-                    error, = detail["errors"]
-                    assert error["sample"] == official and error["chain"] == ["officialConflict"]
-                    assert (error["expected"], error["actual"]) == ("432", "433")
-                elif attempt == 5:
-                    assert detail["stage"] == "closure"
-                    error, = detail["errors"]
-                    assert error["chain"] == ["BuilderError::Nix", "NixExecError::ExitFailure"]
-                    assert error["stage"] == "pathInfo" and error["sample"] == official and error["exitCode"] == 1
-                    assert error["detail"] == f'error: getting status of "{official}": No such file or directory'
+            finally:
+                packages.official.clear()
+                tags["cache-index"] = initial
+                env.update(NIX_REMOTE=writer, GITHUB_RUN_ATTEMPT=original_attempt)
+
+        def rejected(name, **options):
+            with scenario(name, **options) as (worker, session, receipt):
+                with proxy(binary, worker, "--build-targets", manifest, "--build-session", session):
+                    detail = encrypted_capture_failure(binary, env, session, report, receipt,
+                                                       forbidden=(b"evidence", b"unproven", b"officialConflict"))
+                assert not (session / "empty").exists()
+                assert not json.loads(nix("path-info", "--json", official))[official].get("signatures")
+                return detail
+
+        def accepted(worker, session, receipt, *, lookup):
+            with proxy(binary, worker, "--build-targets", manifest, "--build-session", session):
+                check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt)
+            assert packages.lookups == ([info] if lookup else [])
+            data = json.loads(receipt.read_text())
+            assert data["outcomes"][key_hash]["kind"] == "official"
+            (root / f"receipt-{system}.json").write_bytes(receipt.read_bytes())
+            (root / "reuse-evidence.json").write_text("{}")
+            summary = root / "summary"
+            observe = dict(env, NIXCACHE_BUILD_SESSION=str(session), RUNNER_TEMP=str(root),
+                           GITHUB_STEP_SUMMARY=str(summary))
+            observed = subprocess.run(["node", "actions/capture/sample.mjs"], env=observe,
+                                      check=True, capture_output=True, text=True)
+            sample = json.loads((root / "sample.json").read_text())
+            assert sample["officialLookups"] == ([key_hash] if lookup else [])
+            assert key_hash not in observed.stdout + observed.stderr + summary.read_text()
+            assert key_hash not in data["capture"]["private"]
+            assert data["capture"]["runtime"] == [] and data["capture"]["partial"]
             assert not json.loads(nix("path-info", "--json", official))[official].get("signatures")
-            env["NIX_REMOTE"] = writer
+            return data
+
+        # 两条无签名叶子分别返回 404。同类错误合并计数时仍须保留完整名单。
+        second = 'builtins.toFile "other-leaf" "unsigned"'
+        other = nix("eval", "--raw", "--expr", second)
+        pair = expr.replace("inherit parent;", f'inherit parent; other = builtins.toFile "other-ref" ({second});')
+        detail = rejected("missing", expressions=(pair,))
+        assert detail["failed"] == detail["unproven"] == 2 and detail["missing"] == 5
+        assert sorted(packages.lookups) == sorted([info, "/" + Path(other).name[:32] + ".narinfo"])
+        error, = detail["errors"]
+        assert error["stage"] == "evidence" and error["count"] == 2 and error["httpStatus"] == 404
+        assert set(error["paths"]) == {official, other}
+
+        # 准备可复用的账本。缺少官方叶子的签名证据时，只有私有候选不能提交。
+        submit = ["snapshot-fixture", "--signing-key-file", secret, "--path", wrapper, "--path", output]
+        check(*submit, success=False)
+        assert tags["cache-index"] == initial
+        check(*submit, "--path", official)
+        ledger = tags["cache-index"]
+        assert ledger != initial and not any(tag.startswith("nixcache-path-" + key_hash) for tag in tags)
+        with proxy(binary, env) as (_, query):
+            assert query(Path(output).name[:32] + ".narinfo") == 200
+            assert query(key_hash + ".narinfo") == 404
+
+        with scenario("ledger", index=ledger) as case:
+            data = accepted(*case, lookup=False)
+            for path in (wrapper, output):
+                item = data["capture"]["private"][Path(path).name[:32]]
+                assert not item["staged"]
+                assert not any("nixcache-path-" + Path(path).name[:32] in resource or
+                               item["entry"]["nar_digest"] in resource for _, resource in reads)
+
+        # 与账本冲突叶子无关的已实现输入未发通知，只能在收尾时补漏。
+        sibling = empty_expr.replace('builder =', 'input = builtins.toFile "independent" "sample"; builder =')
+        independent = nix("eval", "--raw", "--expr", 'builtins.toFile "independent" "sample"')
+        prefix = "nixcache-path-" + Path(independent).name[:32] + "-"
+        assert not any(tag.startswith(prefix) for tag in tags)
+        detail = rejected("ledger-conflict", index=ledger, expressions=(expr, sibling), fault="size")
+        assert not packages.lookups and any(tag.startswith(prefix) for tag in tags)
+        assert detail["blocked"] == 3  # 冲突叶子、直接引用方和间接引用方。
+        assert detail["selected"] == 1  # 仅剩独立输入，失败平台无需上传探针。
+        assert detail["stage"] == "reuse"
+        error, = detail["errors"]
+        assert error["stage"] == "reuse" and error["paths"] == [official]
+        assert error["sample"] == official and error["chain"] == ["officialConflict"]
+        assert (error["expected"], error["actual"]) == ("432", "433")
+
+        # 冷启动时登记包装路径，仅对实际运行依赖补查。其他响应测试沿用同一隔离 Store。
+        registered = expr.replace("inherit parent;", "inherit parent wrapper;")
+        with scenario("lookup", expressions=(registered,), response=signed_info) as (worker, session, receipt):
+            accepted(worker, session, receipt, lookup=True)
+            check_official_responses(binary, worker, check, packages, tags, manifest, report, official)
+
+        detail = rejected("path-info", fault="missing")
+        assert not packages.lookups and detail["stage"] == "closure"
+        error, = detail["errors"]
+        assert error["chain"] == ["BuilderError::Nix", "NixExecError::ExitFailure"]
+        assert error["stage"] == "pathInfo" and error["sample"] == official and error["exitCode"] == 1
+        assert error["detail"] == f'error: getting status of "{official}": No such file or directory'
+
+        # 本机的大小与有效的官方签名冲突，既不能改用私有签名，也不能放行引用方。
+        detail = rejected("official-conflict", response=signed_info, fault="size")
+        assert packages.lookups == [info] and detail["missing"] == 3
+        assert detail["unproven"] == detail["failed"] == 1
+        error, = detail["errors"]
+        assert error["paths"] == [official] and error["chain"] == ["officialConflict"]
+        assert (error["expected"], error["actual"]) == ("432", "433")
+
+        # 叶子补查成功，但图外包装路径没有证明，整份回执仍须拒发。
+        detail = rejected("missing-wrapper", response=signed_info)
+        assert packages.lookups == [info, "/" + Path(wrapper).name[:32] + ".narinfo"]
+        assert detail["officialLookups"] == [official] and detail["missing"] == 2
+        error, = detail["errors"]
+        assert error["paths"] == [wrapper] and error["httpStatus"] == 404
+
+
+def check_official_responses(binary, worker, check, packages, tags, manifest, report, official):
+    """只有实际运行引用，分别核实官方故障、错误证明和第三方签名的边界。"""
+    root = manifest.parent
+    key = Path(official).name[:32]
+    info = "/" + key + ".narinfo"
+    valid = packages.official[info]
+    initial = tags["cache-index"]
+
+    def oversize(request):
+        request.send_response(200)
+        request.send_header("Content-Length", str(1024 * 1024 + 1))  # 比官方响应上限多一个字节。
+        request.end_headers()
+
+    cases = [
+        ("denied", 403, "HttpStatus"),
+        ("redirect", lambda req: req.reply(302, Location="/other.narinfo?token=fixture-token"), "HttpStatus"),
+        ("timeout", lambda req: Event().wait(7), "officialTimeout"),  # 超过官方请求的五秒上限。
+        ("transport", lambda req: setattr(req, "close_connection", True), "officialTransport"),
+        ("oversize", oversize, "officialTooLarge"),
+        ("metadata", b"fixture-token https://example.invalid/private", "officialMetadata"),
+        ("hash", Path("crates/nixcache/src/nix/bun.narinfo").read_bytes(), "officialHashMismatch"),
+        ("signature", valid.replace(b"NarSize: 432", b"NarSize: 433"), "officialInvalidSignature"),
+        ("third", valid, None),
+    ]
+    for label, response, reason in cases:
+        if label == "third":
+            # 只在这个隔离 Store 给无签名叶子加临时第三方签名，捕获后应原样保留。
+            store = worker["NIX_REMOTE"]
+            if not store.startswith("local?root=") or Path(store.removeprefix("local?root=")).resolve().parent != root:
+                raise RuntimeError("第三方签名仅允许写入当前场景的隔离 Store")
+            secret = root / "third"
+            subprocess.run(["nix-store", "--generate-binary-cache-key", "third-1", secret, root / "third.pub"],
+                           env=worker, check=True)
+            subprocess.run(["nix", "store", "sign", "--store", store, "--key-file", secret, official],
+                           env=worker, check=True)
+        session, receipt = root / f"response-{label}", root / f"receipt-{label}"
+        packages.official[info] = response
+        packages.lookups.clear()
+        with proxy(binary, worker, "--build-targets", manifest, "--build-session", session):
+            check("capture", "--build-session", session, "--build-json", report,
+                  "--output-receipt", receipt, success=reason is None)
+        assert packages.lookups == [info] and tags["cache-index"] == initial
+        assert not any(tag.startswith("nixcache-path-" + key) for tag in tags)
+        if reason:
+            assert not receipt.exists()
+            raw = (session / "capture-failure.json").read_text()
+            assert "fixture-token" not in raw and "example.invalid" not in raw
+            failure = json.loads(raw)
+            assert failure["unproven"] == failure["failed"] == 1 and failure["missing"] == 3
+            error, = failure["errors"]
+            assert error["paths"] == [official] and error["chain"] == ["unproven", reason], error
+            if label in ("redirect", "denied"):
+                assert error["httpStatus"] == (302 if label == "redirect" else 403)
+        else:
+            assert json.loads(receipt.read_text())["outcomes"][key]["kind"] == "official"
+            item = json.loads(subprocess.check_output(["nix", "path-info", "--json", official], env=worker))[official]
+            signature, = item["signatures"]
+            assert signature.startswith("third-1:")

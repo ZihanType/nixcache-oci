@@ -9,6 +9,7 @@ use nixcache_core::{
     metadata::{BuildIdentity, OfficialEvidence},
 };
 use nixcache_ghcr::{OciClient, ReqwestTransport};
+use reqwest::Client;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 use super::{super::live::Evidence, AppState, BuildSession, Env, LiveIndex, ProxyError};
@@ -54,7 +55,11 @@ impl ArchiveSize {
 
 pub(super) enum Candidate {
     Private(Box<PrivateCandidate>),
-    Official(OfficialEvidence),
+    Official {
+        proof: OfficialEvidence,
+        // 只标记收尾时实际补查成功的图外依赖，用于加密诊断。
+        queried: bool,
+    },
 }
 
 pub(super) struct Prepared {
@@ -78,6 +83,7 @@ pub(super) struct Uploader {
     archives: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     index: Arc<LiveIndex>,
     oci: OciClient<ReqwestTransport>,
+    official: Option<Client>,
     signer: PathSigner,
     system: SystemArch,
     pub(super) origin: OriginMetadata,
@@ -128,6 +134,7 @@ impl Uploader {
             archives: Mutex::default(),
             index,
             oci,
+            official: official::dependency_client(),
             signer,
             system,
             origin,
@@ -145,8 +152,8 @@ impl Uploader {
             self.failures.record(phase, 0, "reject", cause, &item.path);
             Reject
         };
-        let reject = |reason| refuse(Cause::new("evidence", reason));
-        let expected = content(item).map_err(|error| refuse(Cause::project("evidence", &error)))?;
+        let reject = |reason| refuse(Cause::evidence(reason));
+        let expected = content(item).map_err(|error| refuse(Cause::evidence_error(&error)))?;
         let hash = item.store_hash().ok_or_else(|| reject("path"))?;
         let evidence = self.index.evidence(&hash).map_err(|error| {
             let decision = if matches!(phase, ExportPhase::Background) {
@@ -158,7 +165,7 @@ impl Uploader {
                 phase,
                 0,
                 decision,
-                Cause::new("evidence", error.variant()),
+                Cause::evidence(error.variant()),
                 &item.path,
             );
             Retry
@@ -166,7 +173,7 @@ impl Uploader {
         if let Some(Evidence::Private(entry)) = evidence {
             if !LiveIndex::matches(&entry, &expected) {
                 return Err(refuse(
-                    Cause::new("evidence", "privateConflict").sizes(entry.nar_size, item.nar_size),
+                    Cause::evidence("privateConflict").sizes(entry.nar_size, item.nar_size),
                 ));
             }
             return Ok(Prepared {
@@ -183,25 +190,45 @@ impl Uploader {
                 sent: false,
             });
         }
-        // 图外路径不能触发第三方探测、签名或上传。官方签名必须证明完全相同的原始内容。
+        // 收尾才有经登记目标和本机真实引用核实的闭包。通知不能触发图外补查。
+        let mut queried = false;
         let proof = if matches!(evidence, Some(Evidence::Isolated)) {
             // 有官方签名也不能把已知故障的私有归档当成免传项。
+            if !authorized {
+                return Err(reject("isolated"));
+            }
             None
         } else if let Some(Evidence::Official(proof)) = evidence {
             Some(proof)
         } else if authorized {
             official::evidence(item, &self.index.key).await
+        } else if let Some(proof) = official::local(item, &expected) {
+            Some(proof)
+        } else if matches!(phase, ExportPhase::Final) {
+            if item.is_ignored() {
+                return Err(reject("ignoredDerivation"));
+            }
+            let client = self
+                .official
+                .as_ref()
+                .ok_or_else(|| reject("officialClient"))?;
+            queried = true;
+            Some(
+                official::required(client, &hash)
+                    .await
+                    .map_err(|error| refuse(Cause::official(error)))?,
+            )
         } else {
-            official::local(item, &expected)
+            None
         };
         if let Some(proof) = proof {
             if proof.verify() != Some((hash, expected)) {
                 return Err(refuse(
-                    Cause::new("evidence", "officialConflict").sizes(proof.nar_size, item.nar_size),
+                    Cause::evidence("officialConflict").sizes(proof.nar_size, item.nar_size),
                 ));
             }
             return Ok(Prepared {
-                candidate: Candidate::Official(proof),
+                candidate: Candidate::Official { proof, queried },
                 sent: false,
             });
         }

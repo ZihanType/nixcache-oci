@@ -14,7 +14,7 @@ use nixcache_ghcr::{
 use reqwest::StatusCode;
 use serde::Serialize;
 
-use super::exporter::ExportPhase;
+use super::{exporter::ExportPhase, official::LookupError};
 use crate::{BuilderError, CompressionError, NixExecError};
 
 // 导出阶段决定可收录的本地错误说明。字段名调整不能改变脱敏范围。
@@ -53,7 +53,27 @@ pub(crate) struct Cause {
 }
 
 impl Cause {
-    // 同类错误保留首个样本的预期值和实测值，后续只累加次数。
+    // 同一阶段的名称供错误分组、加密诊断及逐项路径保留策略共用。
+    const EVIDENCE: &str = "evidence";
+    const REUSE: &str = "reuse";
+
+    pub(crate) fn evidence(variant: &'static str) -> Self {
+        Self::new(Self::EVIDENCE, variant)
+    }
+
+    pub(crate) fn evidence_error(error: &BuilderError) -> Self {
+        Self::project(Self::EVIDENCE, error)
+    }
+
+    pub(crate) fn reuse(variant: &'static str) -> Self {
+        Self::new(Self::REUSE, variant)
+    }
+
+    fn keep_paths(&self) -> bool {
+        matches!(self.stage, Self::EVIDENCE | Self::REUSE)
+    }
+
+    // 同类错误保留首个样本的预期值和实测值，计数不按样本值拆分。
     fn same_group(&self, other: &Self) -> bool {
         self.stage == other.stage
             && self.chain == other.chain
@@ -97,6 +117,22 @@ impl Cause {
             operation: Some(queue),
             ..Self::new("queue", "TrySendError::Full")
         }
+    }
+
+    pub(crate) fn official(error: LookupError) -> Self {
+        use LookupError::*;
+        let cause = Self::evidence("unproven");
+        let variant = match error {
+            Http(status) => return cause.http("HttpStatus", status.as_u16()),
+            Origin => "officialOrigin",
+            Timeout => "officialTimeout",
+            Transport => "officialTransport",
+            TooLarge => "officialTooLarge",
+            Metadata => "officialMetadata",
+            Hash => "officialHashMismatch",
+            Signature => "officialInvalidSignature",
+        };
+        cause.inner(variant)
     }
 
     fn inner(mut self, variant: &'static str) -> Self {
@@ -380,9 +416,11 @@ pub(crate) struct Group {
     cause: Cause,
     count: usize,
     sample: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    paths: Vec<String>,
 }
 
-// 仅记录失败的尝试，按观察顺序保留每种原因的首个样本。观察器不参与判定或重试。
+// 按观察顺序记录失败尝试，取证失败另保留每项路径。观察器不参与判定或重试。
 #[derive(Default)]
 pub(crate) struct Failures(Mutex<Vec<Group>>);
 
@@ -416,6 +454,9 @@ impl Failures {
             ExportPhase::Final => "reconcile",
         };
         let Ok(mut rows) = self.0.lock() else { return };
+        // 拒发平台回执时没有完整回执可供对照。为每种取证失败保留全部已核实路径，
+        // 仍按相同原因分组计数，单项大小等附加字段仅代表首个样本。
+        let keep_paths = cause.keep_paths();
         if let Some(row) = rows.iter_mut().find(|row| {
             row.phase == phase
                 && row.attempt == attempt
@@ -423,14 +464,19 @@ impl Failures {
                 && row.cause.same_group(&cause)
         }) {
             row.count += 1;
+            if keep_paths {
+                row.paths.extend(sample(path));
+            }
         } else {
+            let sample = sample(path);
             rows.push(Group {
                 phase,
                 attempt,
                 decision,
                 cause,
                 count: 1,
-                sample: sample(path),
+                paths: sample.iter().filter(|_| keep_paths).cloned().collect(),
+                sample,
             });
         }
     }

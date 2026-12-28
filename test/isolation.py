@@ -6,6 +6,7 @@ from urllib.error import HTTPError
 from urllib.request import urlopen
 
 from publication_tools import reader_proxy
+from streaming import proxy
 
 
 def check_isolation(binary, env, check, packages, blobs, writes, tags, manifests,
@@ -141,6 +142,25 @@ def check_isolation(binary, env, check, packages, blobs, writes, tags, manifests
     # 已隔离私有项即使另带第三方签名，也不能在补传前查询官方缓存。
     subprocess.run(["nix", "store", "sign", "--key-file", third, path], env=env, check=True)
     packages.lookups.clear()
+    # 先将同一故障路径仅作为图外引用。不能用官方补查绕过隔离或替它签名。
+    expr = f'''builtins.derivation {{
+      name = "isolated-leaf"; system = builtins.currentSystem; builder = "/bin/sh";
+      input = builtins.toFile "wrapper" (builtins.storePath "{path}");
+    }}'''
+    plan = json.loads(subprocess.check_output(["nix", "build", "--offline", "--impure", "--json",
+                      "--dry-run", "--no-link", "--expr", expr], env=env, text=True))
+    session, targets, report, receipt = (root / f"isolated-{name}" for name in ("session","targets","report","receipt"))
+    input_id = Path(env["NIXCACHE_INPUT_ID_FILE"]).read_text()
+    targets.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=linux, inputId=input_id,
+                                      runId=env["GITHUB_RUN_ID"], runAttempt="1", targets=plan)))
+    report.write_text(json.dumps({"failedBuild": [plan[0]["drvPath"]]}))
+    worker = dict(env, NIXCACHE_SYSTEM=linux, NIXCACHE_INPUT_ID=input_id, NIXCACHE_SIGNING_KEY_FILE=secret)
+    with proxy(binary, worker, "--build-targets", targets, "--build-session", session):
+        check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt, success=False)
+    error, = json.loads((session / "capture-failure.json").read_text())["errors"]
+    assert error["paths"] == [path] and error["chain"] == ["isolated"]
+    assert not packages.lookups and not receipt.exists() and digest not in blobs
+
     repaired = capture(linux, fixed=(parent, parent_file, path))
     assert not packages.lookups, packages.lookups
     assert Path(parent).name[:32] in repaired["capture"]["private"]

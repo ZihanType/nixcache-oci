@@ -86,9 +86,14 @@ class Packages(BaseHTTPRequestHandler):
             writes.append((op, path))
         if path.endswith(".narinfo"):
             self.lookups.append(self.path)
+            if mode == "--stream-proofs":
+                assert op == "GET" and path == self.path
+                assert not any(self.headers.get(k) for k in ("Authorization", "Proxy-Authorization", "Cookie"))
         if path in self.official and op == "GET":
             assert not self.headers.get("Authorization")
             body = self.official[path]
+            if callable(body):
+                return body(self)
             return self.reply(body) if isinstance(body, int) else self.reply(200, body)
         if path == "/token":
             if not self.headers.get("Authorization"):

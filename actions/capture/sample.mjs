@@ -86,17 +86,22 @@ export function sample(raw, baseline, evidence, {uploads,records=[],closedAtMs,d
   });
   const result = {system,paths,timing,receipt:'sha256:' + createHash('sha256').update(raw).digest('hex')};
   if (dir && capture.attempt) {
-    result.performance = performanceReport(paths,capture,outcomes,evidence,{dir,session,preparation,uploads,closedAtMs});
+    const reconciliation = optional(join(session,'reconciliation.json'));
+    // 只在加密的平台样本中标记可与本轮正式回执对照的图外补查，不进入公开计时与汇总。
+    if (Array.isArray(reconciliation?.officialLookups)) {
+      const queried = new Set(reconciliation.officialLookups);
+      result.officialLookups = paths.map(p=>p.id).filter(id=>queried.has(id) && outcomes[id].kind==='official');
+    }
+    result.performance = performanceReport(paths,capture,outcomes,evidence,{dir,session,reconciliation,preparation,uploads,closedAtMs});
   }
   return result;
 }
 
 // 路径指标沿用回执的去重集合，排除探针。不同证据维度允许重叠。
-function performanceReport(paths, capture, outcomes, evidence, {dir,session,preparation,uploads,closedAtMs}) {
+function performanceReport(paths, capture, outcomes, evidence, {dir,session,reconciliation,preparation,uploads,closedAtMs}) {
   const registration = optional(join(dir,'registration.json'));
   const proxy = optional(join(dir,'proxy-timing.json'));
   const drain = optional(join(session,'drained.json'));
-  const reconciliation = optional(join(session,'reconciliation.json'));
   const items = paths.filter(p=>p.role!=='probe');
   const sources = (...types) => items.filter(p=>types.includes(p.source)).length;
   const measured = value => sources('missing') ? null : value;

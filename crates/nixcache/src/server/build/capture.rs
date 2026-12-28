@@ -177,6 +177,7 @@ struct Failure {
     outside: usize,
     failed: usize,
     unproven: usize,
+    official_lookups: Vec<String>,
     missing: usize,
     rejected: usize,
     errors: Vec<Group>,
@@ -210,6 +211,7 @@ struct Reconciliation {
     memory: Vec<StoreHash>,
     remote: Vec<StoreHash>,
     fallback: Vec<StoreHash>,
+    official_lookups: Vec<StoreHash>,
 }
 
 // 拒绝沿反向引用传播。已上传的引用方和引用环也算受阻，每条路径只计一次。
@@ -255,13 +257,13 @@ async fn reuse(
                 ExportPhase::Final,
                 0,
                 "failed",
-                Cause::new("reuse", error.variant()),
+                Cause::reuse(error.variant()),
                 &item.path,
             );
         })?;
         let previous = summary.attempts.remove(&item.path);
         let mut conflict = |reason, size| {
-            let cause = Cause::new("reuse", reason).sizes(size, item.nar_size);
+            let cause = Cause::reuse(reason).sizes(size, item.nar_size);
             failures.record(ExportPhase::Final, 0, "reject", cause, &item.path);
             summary.rejected_paths.insert(item.path.clone());
         };
@@ -291,7 +293,7 @@ async fn reuse(
                         && (stored.staged
                             || current.map(|entry| entry.as_ref()) == Some(&stored.entry))
                 }
-                Candidate::Official(proof) => {
+                Candidate::Official { proof, .. } => {
                     matches!(evidence, Some(Evidence::Official(_)) | None)
                         && proof
                             .verify()
@@ -317,7 +319,7 @@ async fn reuse(
             ExportPhase::Final,
             0,
             "reject",
-            Cause::new("reuse", "unexpectedCandidate"),
+            Cause::reuse("unexpectedCandidate"),
             path,
         );
         return Err(BuildSession);
@@ -408,8 +410,18 @@ async fn reconcile_all(
             continue;
         };
         order.complete(id);
-        if matches!(&state.candidate, Candidate::Private(candidate) if candidate.staged) {
-            report.remote.push(item.store_hash().ok_or(BuildSession)?);
+        match &state.candidate {
+            Candidate::Private(candidate) if candidate.staged => {
+                report.remote.push(item.store_hash().ok_or(BuildSession)?);
+            }
+            Candidate::Official { queried: true, .. } => {
+                // 失败平台没有回执可供对照，需要留下这次实际补齐的依赖全名。
+                failure.official_lookups.push(item.path.clone());
+                let hash = item.store_hash().ok_or(BuildSession)?;
+                report.official_lookups.push(hash.clone());
+                report.remote.push(hash);
+            }
+            _ => {}
         }
         states.insert(item.path.clone(), state);
     }
@@ -442,8 +454,8 @@ fn collect_outcomes(
         let hash = item.store_hash().ok_or(BuildSession)?;
         let state = states.remove(&item.path).ok_or(BuildSession)?;
         let outcome = match state.candidate {
-            Candidate::Official(official) => {
-                item.signatures = vec![official.signature];
+            Candidate::Official { proof, .. } => {
+                item.signatures = vec![proof.signature];
                 PathOutcome::Official
             }
             Candidate::Private(stored) => {

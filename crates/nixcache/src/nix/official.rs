@@ -3,11 +3,9 @@ use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use nixcache_core::{NarInfo, StoreHash, metadata::OfficialEvidence, signature::OFFICIAL_KEY};
-use reqwest::{Client, StatusCode, redirect::Policy, retry};
+use reqwest::{Client, ClientBuilder, StatusCode, redirect::Policy, retry};
 
 use super::filter::NixPathInfoItem;
-#[cfg(feature = "test-ghcr")]
-use crate::env::Env;
 use crate::{
     BuilderError,
     receipt::{content, fingerprint, official_signature},
@@ -36,69 +34,103 @@ fn only_third_party(item: &NixPathInfoItem, own_key: Option<&str>) -> bool {
         })
 }
 
-/// 仅 404 或已完整读到但不能验证的回复代表缺少可信证明。权限、限流和断流不能折成缺失。
-async fn lookup(
-    client: &Client,
-    base: &str,
-    hash: &StoreHash,
-) -> Result<Option<NarInfo>, BuilderError> {
-    let unavailable = |_| invalid("官方缓存请求未完成");
-    let mut response = client
-        .get(format!("{base}/{hash}.narinfo"))
-        .send()
-        .await
-        .map_err(unavailable)?;
-    match response.status() {
-        StatusCode::OK => {}
-        StatusCode::NOT_FOUND => return Ok(None),
-        _ => return Err(invalid("无法核实官方缓存状态")),
+// 只保留可用于诊断的分类。原始网络错误、响应头和正文不得传给日志或回执。
+pub(crate) enum LookupError {
+    Origin,
+    Http(StatusCode),
+    Timeout,
+    Transport,
+    TooLarge,
+    Metadata,
+    Hash,
+    Signature,
+}
+
+impl From<reqwest::Error> for LookupError {
+    fn from(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else {
+            Self::Transport
+        }
+    }
+}
+
+async fn lookup(client: &Client, base: &str, hash: &StoreHash) -> Result<NarInfo, LookupError> {
+    let mut response = client.get(format!("{base}/{hash}.narinfo")).send().await?;
+    if response.status() != StatusCode::OK {
+        return Err(LookupError::Http(response.status()));
     }
     if response
         .content_length()
         .is_some_and(|n| n > MAX_NARINFO_BYTES as u64)
     {
-        return Ok(None);
+        return Err(LookupError::TooLarge);
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(unavailable)? {
+    while let Some(chunk) = response.chunk().await? {
         if chunk.len() > MAX_NARINFO_BYTES - body.len() {
-            return Ok(None);
+            return Err(LookupError::TooLarge);
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(str::from_utf8(&body)
+    str::from_utf8(&body)
         .ok()
-        .and_then(|text| NarInfo::parse(text).ok()))
+        .and_then(|text| NarInfo::parse(text).ok())
+        .ok_or(LookupError::Metadata)
 }
 
 pub(crate) async fn fetch(client: &Client, base: &str, hash: &StoreHash) -> Option<NarInfo> {
-    lookup(client, base, hash).await.ok().flatten()
+    lookup(client, base, hash).await.ok()
 }
 
-pub(crate) fn client() -> Result<Client, BuilderError> {
+fn builder() -> ClientBuilder {
     Client::builder()
         .redirect(Policy::none())
         .retry(retry::never())
         // 官方签名查询统一采用五秒上限，不自动转发请求或凭据。
         .timeout(Duration::from_secs(5))
+}
+
+// 图外补查只允许直连固定官方来源，不继承代理位置或代理凭据。
+pub(crate) fn dependency_client() -> Option<Client> {
+    builder().no_proxy().build().ok()
+}
+
+pub(crate) fn client() -> Result<Client, BuilderError> {
+    builder()
         .build()
         .map_err(|_| invalid("无法初始化官方缓存请求"))
 }
 
+/// 重建可隔离缺证项，但权限、限流和断流必须让重建失败。
 pub(crate) async fn recover(
     client: &Client,
     hash: &StoreHash,
 ) -> Result<Option<OfficialEvidence>, BuilderError> {
-    let base = origin().ok_or_else(|| invalid("缺少官方缓存来源"))?;
-    let Some(info) = lookup(client, &base, hash).await? else {
-        return Ok(None);
-    };
-    Ok(verified(&info, hash))
+    use LookupError::*;
+    match required(client, hash).await {
+        Ok(proof) => Ok(Some(proof)),
+        Err(Http(StatusCode::NOT_FOUND) | TooLarge | Metadata | Hash | Signature) => Ok(None),
+        Err(Origin) => Err(invalid("缺少官方缓存来源")),
+        Err(Http(_)) => Err(invalid("无法核实官方缓存状态")),
+        Err(Timeout | Transport) => Err(invalid("官方缓存请求未完成")),
+    }
 }
 
-fn verified(info: &NarInfo, hash: &StoreHash) -> Option<OfficialEvidence> {
-    if &info.store_hash()? != hash {
-        return None;
+/// 收尾时仅可从固定官方来源补查图外依赖。调用方还须核对本机完整指纹。
+pub(crate) async fn required(
+    client: &Client,
+    hash: &StoreHash,
+) -> Result<OfficialEvidence, LookupError> {
+    let base = origin().ok_or(LookupError::Origin)?;
+    let info = lookup(client, &base, hash).await?;
+    verified(&info, hash)
+}
+
+fn verified(info: &NarInfo, hash: &StoreHash) -> Result<OfficialEvidence, LookupError> {
+    if info.store_hash().as_ref() != Some(hash) {
+        return Err(LookupError::Hash);
     }
     let message = fingerprint(
         &info.store_path,
@@ -106,13 +138,15 @@ fn verified(info: &NarInfo, hash: &StoreHash) -> Option<OfficialEvidence> {
         info.nar_size,
         &info.references,
     )
-    .ok()?;
-    Some(OfficialEvidence {
+    .map_err(|_| LookupError::Metadata)?;
+    Ok(OfficialEvidence {
         store_path: info.store_path.clone(),
         nar_hash: info.nar_hash.clone(),
         nar_size: info.nar_size,
         references: info.references.clone(),
-        signature: official_signature(&message, &info.signatures)?.to_owned(),
+        signature: official_signature(&message, &info.signatures)
+            .ok_or(LookupError::Signature)?
+            .to_owned(),
     })
 }
 
@@ -120,6 +154,8 @@ fn verified(info: &NarInfo, hash: &StoreHash) -> Option<OfficialEvidence> {
 pub(crate) fn origin() -> Option<String> {
     #[cfg(feature = "test-ghcr")]
     {
+        use crate::env::Env;
+
         let port = Env::get("NIXCACHE_TEST_GHCR_PORT")?.parse::<u16>().ok()?;
         Some(format!("http://127.0.0.1:{port}"))
     }
@@ -129,7 +165,7 @@ pub(crate) fn origin() -> Option<String> {
     }
 }
 
-/// 只有第三方签名的路径才查询官方缓存。已验签的不同内容也要交给发布服务记录冲突。
+/// 图内仅第三方签名的路径才查询官方缓存。已验签的不同内容也要交给捕获端核对。
 pub(crate) async fn evidence(item: &NixPathInfoItem, key: &str) -> Option<OfficialEvidence> {
     query(item, key, &origin()?).await
 }
@@ -160,7 +196,7 @@ async fn query(item: &NixPathInfoItem, key: &str, base: &str) -> Option<Official
     let client = client().ok()?;
     let hash = item.store_hash()?;
     let info = fetch(&client, base, &hash).await?;
-    let evidence = verified(&info, &hash)?;
+    let evidence = verified(&info, &hash).ok()?;
     if evidence.verify()?.1 == expected {
         return Some(proof(item, &evidence.signature));
     }
