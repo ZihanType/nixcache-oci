@@ -25,7 +25,7 @@ if [[ -z ${NIXCACHE_BIN:-} ]]; then
 fi
 [[ $("$NIXCACHE_BIN" --version) == *test-ghcr* ]]
 check_build() {
-  for suite in build-notifications streaming stream-faults stream-pressure capture-query capture-order stream-proofs; do
+  for suite in build-notifications streaming stream-faults stream-pressure capture-query capture-order stream-proofs capture-siblings; do
     python3 test/cache-e2e.py "$NIXCACHE_BIN" "--$suite"
   done
 }

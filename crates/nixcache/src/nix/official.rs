@@ -92,7 +92,7 @@ fn builder() -> ClientBuilder {
         .timeout(Duration::from_secs(5))
 }
 
-// 图外补查只允许直连固定官方来源，不继承代理位置或代理凭据。
+// 收尾补查只允许直连固定官方来源，不继承代理位置或代理凭据。
 pub(crate) fn dependency_client() -> Option<Client> {
     builder().no_proxy().build().ok()
 }
@@ -118,7 +118,7 @@ pub(crate) async fn recover(
     }
 }
 
-/// 收尾时仅可从固定官方来源补查图外依赖。调用方还须核对本机完整指纹。
+/// 收尾时仅可从固定官方来源补查依赖。调用方还须核对本机完整指纹。
 pub(crate) async fn required(
     client: &Client,
     hash: &StoreHash,
@@ -183,6 +183,14 @@ fn proof(item: &NixPathInfoItem, signature: &str) -> OfficialEvidence {
 /// 本地证明只取自 Store 已有的签名，不发送任何外部请求。
 pub(crate) fn local(item: &NixPathInfoItem, expected: &str) -> Option<OfficialEvidence> {
     Some(proof(item, official_signature(expected, &item.signatures)?))
+}
+
+/// 同名签名无法用于免传时，区分本机没有官方签名和已有签名验签失败。
+pub(crate) fn claims_official(item: &NixPathInfoItem) -> bool {
+    let name = OFFICIAL_KEY.split_once(':').unwrap().0;
+    item.signatures
+        .iter()
+        .any(|s| s.split_once(':').is_some_and(|(key, _)| key == name))
 }
 
 async fn query(item: &NixPathInfoItem, key: &str, base: &str) -> Option<OfficialEvidence> {

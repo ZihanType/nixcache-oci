@@ -44,7 +44,12 @@ def check_build_notifications(binary, env, check, tags, reads):
             tool = item "private-tool" "echo $src > $out" {
               src = builtins.toFile "private-input" "@nonce@";
             };
-            shared = item "private-shared" "echo $tool > $out" { inherit tool; };
+            # 两个根只选择依赖的 out。实际构建出的 bin 和 lib 由 out 逐级引用。
+            shared = item "private-shared"
+              "echo $tool > $out; echo $bin >> $out; echo $lib > $bin; echo library > $lib" {
+              inherit tool;
+              outputs = [ "out" "bin" "lib" ];
+            };
             # 两个根引用同一依赖，各有独立的归档，均应实际上传。
             target = name: item name "echo $shared > $out; echo $name >> $out; echo extra > $dev" {
               inherit shared;
@@ -180,7 +185,8 @@ exec "$REAL_NIX" "$@"
         roots = [item["outputs"]["out"] for item in result]
         shared, other = [Path(path).read_text().splitlines()[0] for path in roots]
         assert shared == other
-        tool = Path(shared).read_text().strip()
+        tool, executable = Path(shared).read_text().splitlines()
+        library = Path(executable).read_text().strip()
         src = Path(tool).read_text().strip()
         selected = [path for item in result for path in item["outputs"].values()]
         events = [json.loads(line) for line in (session / "authorized.jsonl").read_text().splitlines()]
@@ -192,7 +198,8 @@ exec "$REAL_NIX" "$@"
         submission = json.loads(receipt.read_text())
         scope = submission["capture"]
         paths = [p["path"] for p in scope["paths"]]
-        assert sorted(paths) == sorted([*authorized, prior["outputs"]["out"], scope["probe"]])
+        assert sorted(paths) == sorted([*authorized, executable, library, prior["outputs"]["out"], scope["probe"]])
+        assert {executable, library}.issubset(scope["runtime"])
         assert sorted(scope["roots"]) == sorted([*selected, prior["outputs"]["out"]])
         assert scope["partial"] and scope["attempt"] == 1
         for path in paths:
@@ -200,7 +207,7 @@ exec "$REAL_NIX" "$@"
             expected = "reused" if path == prior["outputs"]["out"] else "uploaded"
             assert submission["outcomes"][key]["kind"] == expected
             assert scope["private"][key]["entry"]["narinfo_meta"]["store_path"] == path
-        # 已登记的选定输出与源码可发布。无关路径、未选定兄弟输出和重放不获得签名。
+        # 无关路径、未被引用的同派生输出和重放不获得签名。
         for path in (unrelated["outputs"]["out"], extra_output["outputs"]["dev"]):
             assert "stream-1:" not in nix("path-info", "--json", path)
         records = [json.loads(line) for line in (session / "stream.jsonl").read_text().splitlines()]

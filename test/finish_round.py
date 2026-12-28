@@ -5,6 +5,13 @@ from pathlib import Path
 import subprocess
 
 
+def invalid_official_signature(metadata):
+    # 保留官方样本的签名，仅把已签名的 NAR 大小增加一字节，触发指纹验签失败。
+    original = b"\nNarSize: 432\n"
+    assert metadata.count(original) == 1
+    return metadata.replace(original, b"\nNarSize: 433\n")
+
+
 def official_fixture(nix, packages, env, root):
     # 固定的官方签名来自此路径的 path-info。正文只有两个空目录，跨平台离线复现。
     path = "/nix/store/5sc7wjjhx2y9gmmcagai9nkvardf0gg6-libSystem-B"

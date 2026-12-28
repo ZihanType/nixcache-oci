@@ -1,5 +1,5 @@
 //! 从明确登记的派生沿输入边追溯到构建工具、源码和中间产物。
-//! 其他分支和未被选中的兄弟输出即使已经实现也不授权。
+//! 同派生的其他静态输出仅保留为收尾候选，不参与后台授权或决定捕获起点。
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt::{self, Formatter},
@@ -38,6 +38,7 @@ struct Plan {
 
 #[derive(Deserialize)]
 struct Derivations {
+    version: Option<u32>,
     derivations: HashMap<String, Derivation>,
 }
 
@@ -59,6 +60,7 @@ struct Inputs {
 
 #[derive(Deserialize)]
 struct Derivation {
+    version: Option<u32>,
     outputs: HashMap<String, Output>,
     inputs: Inputs,
 }
@@ -68,6 +70,7 @@ struct Selected {
     dynamic: HashSet<String>,
     outputs: HashSet<String>,
     sources: HashSet<String>,
+    siblings: HashSet<String>,
 }
 
 pub(super) struct Graph {
@@ -89,8 +92,38 @@ enum Report {
 
 pub(super) struct Scope {
     pub(super) roots: Vec<String>,
-    pub(super) paths: Vec<String>,
+    pub(super) selection: Selection,
     pub(super) partial: Option<PartialBuild>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Role {
+    Selected,
+    Sibling,
+    Outside,
+}
+
+#[derive(Default)]
+pub(super) struct Selection {
+    pub(super) paths: HashSet<String>,
+    // 每个完整候选路径只关联同一派生的已选且已实现的输出，不包含源码。
+    siblings: HashMap<String, HashSet<String>>,
+}
+
+impl Selection {
+    pub(super) fn role(&self, path: &str, reaches: impl Fn(&str) -> bool) -> Role {
+        if self.paths.contains(path) {
+            Role::Selected
+        } else if self
+            .siblings
+            .get(path)
+            .is_some_and(|outputs| outputs.iter().any(|output| reaches(output)))
+        {
+            Role::Sibling
+        } else {
+            Role::Outside
+        }
+    }
 }
 
 // 常规图用一次查询。Nix 不能拓扑排序引用环时，只核实已选定的候选路径。
@@ -284,7 +317,10 @@ impl Graph {
                 .args(targets.iter().map(|target| &target.drv_path)),
         )
         .await?;
-        let Derivations { derivations } = from_slice(&result.stdout).map_err(|_| BuildSession)?;
+        let Derivations {
+            version,
+            derivations,
+        } = from_slice(&result.stdout).map_err(|_| BuildSession)?;
         drop(result);
         let mut selectors = HashSet::new();
         for target in &mut targets {
@@ -317,6 +353,16 @@ impl Graph {
                     });
                 }
                 let selected = graph.entry(target.drv_path.clone()).or_default();
+                // 只有 Nix v4 图中静态声明的路径可供收尾比对。未选择的动态输出不预演。
+                if version == Some(4) && drv.version == Some(4) {
+                    for output in drv.outputs.values() {
+                        if let Some(path) = &output.path
+                            && let Ok(path) = full_path(path)
+                        {
+                            selected.siblings.insert(path);
+                        }
+                    }
+                }
                 for src in &drv.inputs.srcs {
                     if !src.ends_with(".drv") {
                         selected.sources.insert(full_path(src)?);
@@ -343,6 +389,7 @@ impl Graph {
                 // 登记时仍未知的输出推迟至收尾核实。
                 let selected = graph.entry(target.drv_path.clone()).or_default();
                 if let Some(path) = path {
+                    selected.siblings.remove(&path);
                     selected.outputs.insert(path);
                 } else {
                     selected.dynamic.insert(name);
@@ -376,18 +423,30 @@ impl Graph {
         let dynamic = resolve(&selectors).await?;
         let candidates = self.authorized.iter().chain(dynamic.values());
         let known = realised(&self.targets, candidates).await?;
-        let mut paths = BTreeSet::new();
-        for selected in self.graph.values() {
-            paths.extend(selected.sources.iter().cloned());
-            paths.extend(selected.outputs.intersection(&known).cloned());
+        let mut selection = Selection::default();
+        for (drv, selected) in &self.graph {
+            selection.paths.extend(selected.sources.iter().cloned());
+            let resolved = selected
+                .dynamic
+                .iter()
+                .filter_map(|name| dynamic.get(&(drv.clone(), name.clone())));
+            let outputs = selected
+                .outputs
+                .iter()
+                .chain(resolved)
+                .filter(|path| known.contains(*path));
+            for output in outputs {
+                selection.paths.insert(output.clone());
+                for candidate in &selected.siblings {
+                    selection
+                        .siblings
+                        .entry(candidate.clone())
+                        .or_default()
+                        .insert(output.clone());
+                }
+            }
         }
         // 预演得到的未实现根仍是失败目标的证据，只有已实现路径可进入捕获集合。
-        paths.extend(
-            dynamic
-                .values()
-                .filter(|path| known.contains(*path))
-                .cloned(),
-        );
         let mut expected = HashMap::new();
         let mut targets = BTreeSet::new();
         let mut outputs = BTreeSet::new();
@@ -434,7 +493,7 @@ impl Graph {
         };
         Ok(Scope {
             roots: outputs.into_iter().filter(|p| known.contains(p)).collect(),
-            paths: paths.into_iter().collect(),
+            selection,
             partial,
         })
     }

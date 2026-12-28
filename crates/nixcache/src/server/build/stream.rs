@@ -15,7 +15,9 @@ use tokio::{
 };
 
 use super::{
-    AuthorizedOutput, BuildSession, ProxyError, now,
+    AuthorizedOutput, BuildSession, ProxyError,
+    graph::Role,
+    now,
     upload::{
         ArchiveSize::{self, Large, Small},
         Candidate, Failure, Prepared, Uploader,
@@ -159,8 +161,13 @@ async fn upload(
 
 async fn prepare(event: AuthorizedOutput, uploader: &Uploader) -> Result<Record, ProxyError> {
     let started_at_ms = now()?;
+    let role = if event.in_graph {
+        Role::Selected
+    } else {
+        Role::Outside
+    };
     let result = uploader
-        .prepare(&event.item, event.in_graph, ExportPhase::Background)
+        .prepare(&event.item, role, ExportPhase::Background)
         .await;
     outcome(event, started_at_ms, result)
 }

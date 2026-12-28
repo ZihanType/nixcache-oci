@@ -87,10 +87,14 @@ export function sample(raw, baseline, evidence, {uploads,records=[],closedAtMs,d
   const result = {system,paths,timing,receipt:'sha256:' + createHash('sha256').update(raw).digest('hex')};
   if (dir && capture.attempt) {
     const reconciliation = optional(join(session,'reconciliation.json'));
-    // 只在加密的平台样本中标记可与本轮正式回执对照的图外补查，不进入公开计时与汇总。
+    // 补查和同派生新增候选只在加密的平台样本中保留，与回执交叉核对。
     if (Array.isArray(reconciliation?.officialLookups)) {
       const queried = new Set(reconciliation.officialLookups);
       result.officialLookups = paths.map(p=>p.id).filter(id=>queried.has(id) && outcomes[id].kind==='official');
+    }
+    if (Array.isArray(reconciliation?.siblingCandidates)) {
+      const staged = new Set(reconciliation.siblingCandidates);
+      result.siblingCandidates = paths.map(p=>p.id).filter(id=>staged.has(id) && capture.private?.[id]?.staged);
     }
     result.performance = performanceReport(paths,capture,outcomes,evidence,{dir,session,reconciliation,preparation,uploads,closedAtMs});
   }

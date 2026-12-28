@@ -26,6 +26,7 @@ use tokio::{io::AsyncReadExt, net::UnixStream, process::Command, time::timeout};
 use super::{
     super::live::Evidence,
     BuildSession, CAPTURE, Graph, LiveIndex, ProxyError, Uploader, checked,
+    graph::{Role, Selection},
     order::{Order, Ready},
     stream::Summary,
     upload::{
@@ -178,6 +179,8 @@ struct Failure {
     failed: usize,
     unproven: usize,
     official_lookups: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    sibling_candidates: Vec<String>,
     missing: usize,
     rejected: usize,
     errors: Vec<Group>,
@@ -212,6 +215,8 @@ struct Reconciliation {
     remote: Vec<StoreHash>,
     fallback: Vec<StoreHash>,
     official_lookups: Vec<StoreHash>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    sibling_candidates: Vec<StoreHash>,
 }
 
 // 拒绝沿反向引用传播。已上传的引用方和引用环也算受阻，每条路径只计一次。
@@ -240,8 +245,8 @@ fn affected(paths: &[NixPathInfoItem], mut blocked: HashSet<String>) -> HashSet<
 
 // 只复用与本机完整指纹一致的候选。已失效的旧版复用记录必须重新取证。
 // 新上传尚未进生产索引，可以直接沿用已经回读的清单。
-async fn reuse(
-    paths: &[NixPathInfoItem],
+async fn reuse<'a>(
+    paths: impl Iterator<Item = &'a NixPathInfoItem>,
     summary: &mut Summary,
     index: &LiveIndex,
     report: &mut Reconciliation,
@@ -328,8 +333,8 @@ async fn reuse(
 }
 
 async fn reconcile_all(
-    capture: &mut Capture,
-    authorized: &HashSet<String>,
+    capture: &Capture,
+    selection: &Selection,
     uploader: &Uploader,
     summary: &mut Summary,
     index: &LiveIndex,
@@ -343,41 +348,55 @@ async fn reconcile_all(
         ..Default::default()
     };
     let start = Instant::now();
-    let paths = &mut capture.paths;
-    let mut states = reuse(paths, summary, index, &mut report, &uploader.failures).await?;
-    // 收尾才发现的同路径冲突与后台拒绝一样，不能让已上传的引用方绕过依赖检查。
-    let blocked = affected(paths, take(&mut summary.rejected_paths));
+    // 受阻的已选输出仍能证明它实际引用了哪些同派生输出。归属和调度共用完整闭包，
+    // 拒绝只限制可复用和可调度的路径，不能裁掉独立依赖的引用证据。
+    let paths = &capture.paths;
+    let mut order = Order::new(paths);
+    let roles = paths
+        .iter()
+        .enumerate()
+        .map(|(id, item)| selection.role(&item.path, |output| order.reaches(output, id)))
+        .collect::<Vec<_>>();
+    let mut blocked = affected(paths, take(&mut summary.rejected_paths));
     if !blocked.is_empty() {
-        failure.blocked = failure.blocked.map(|count| count + blocked.len());
-        // 此时已无法签发回执，无需上传临时探针。
-        paths.retain(|item| {
-            !blocked.contains(&item.path) && capture.probe.as_ref() != Some(&item.path)
-        });
+        // 排除后台已核实的受阻引用方，其他越界成功项仍由复用检查拒绝。
+        summary.attempts.retain(|path, _| !blocked.contains(path));
+        failure.blocked = Some(blocked.len());
+    }
+    let eligible = paths.iter().filter(|item| !blocked.contains(&item.path));
+    let mut states = reuse(eligible, summary, index, &mut report, &uploader.failures).await?;
+    // 收尾才发现的同路径冲突也要排除全部引用方。失败平台无需上传临时探针。
+    let conflict = !summary.rejected_paths.is_empty();
+    if conflict {
+        blocked.extend(affected(paths, take(&mut summary.rejected_paths)));
+        failure.blocked = Some(blocked.len());
+        blocked.extend(capture.probe.iter().cloned());
         states.retain(|path, _| !blocked.contains(path));
     }
-    failure.selected = paths.len();
-    failure.outside = paths
-        .iter()
-        .filter(|item| !authorized.contains(&item.path))
-        .count();
-    let paths = &*paths;
     failure.stage = "reconcile";
     let mut failed = HashSet::new();
-    let mut order = Order::new(paths);
+    for (item, &role) in paths.iter().zip(&roles) {
+        if !blocked.contains(&item.path) {
+            failure.selected += 1;
+            failure.outside += usize::from(role == Role::Outside);
+        }
+    }
     // 与后台相同，独立保留大归档传输槽。异常依赖不解锁其引用方，独立分支可继续。
     let (mut small, mut large) = (Ready::default(), Ready::default());
     let (mut checking, mut resolving) = (FuturesUnordered::new(), FuturesUnordered::new());
+    let roles = &roles;
     let run = |id: usize| async move {
         let item = &paths[id];
         (
             id,
-            uploader
-                .prepare(item, authorized.contains(&item.path), ExportPhase::Final)
-                .await,
+            uploader.prepare(item, roles[id], ExportPhase::Final).await,
         )
     };
     loop {
         while let Some(id) = order.next() {
+            if blocked.contains(&paths[id].path) {
+                continue;
+            }
             if states.contains_key(&paths[id].path) {
                 order.complete(id);
             } else {
@@ -404,7 +423,7 @@ async fn reconcile_all(
         let Ok(state) = result else {
             failure.failed += 1;
             failed.insert(item.path.clone());
-            if !authorized.contains(&item.path) {
+            if roles[id] == Role::Outside {
                 failure.unproven += 1;
             }
             continue;
@@ -412,7 +431,12 @@ async fn reconcile_all(
         order.complete(id);
         match &state.candidate {
             Candidate::Private(candidate) if candidate.staged => {
-                report.remote.push(item.store_hash().ok_or(BuildSession)?);
+                let hash = item.store_hash().ok_or(BuildSession)?;
+                if roles[id] == Role::Sibling {
+                    failure.sibling_candidates.push(item.path.clone());
+                    report.sibling_candidates.push(hash.clone());
+                }
+                report.remote.push(hash);
             }
             Candidate::Official { queried: true, .. } => {
                 // 失败平台没有回执可供对照，需要留下这次实际补齐的依赖全名。
@@ -426,12 +450,12 @@ async fn reconcile_all(
         states.insert(item.path.clone(), state);
     }
     report.reconcile_ms = start.elapsed().as_millis();
-    if states.len() != paths.len() {
+    if states.len() != failure.selected {
         // states 含预先复用的后台结果。失败的依赖也会阻断这些已上传的引用方。
-        failure.missing = affected(paths, failed).len();
+        failure.missing = affected(paths, failed).difference(&blocked).count();
         return Err(BuildSession);
     }
-    if !blocked.is_empty() {
+    if conflict {
         failure.stage = "reuse";
         return Err(BuildSession);
     }
@@ -527,24 +551,19 @@ async fn complete(
         .await?;
     failure.scope_ms = start.elapsed().as_millis();
     failure.stage = "rejected";
-    // 只有派生图选定的输入、已实现的输出和本轮代理自行生成的探针可以签名或上传。
-    let mut authorized = scope.paths.iter().cloned().collect::<HashSet<_>>();
+    // 收尾候选不参与扩展起点。先查选定输入与已实现输出，取得实际引用后才核实同派生关系。
+    let mut selection = scope.selection;
+    let mut inputs = selection.paths.iter().cloned().collect::<Vec<_>>();
     if !summary.rejected_paths.is_empty() {
         // 永久拒绝向引用方传播。其余路径仍可补漏，无需探针，也不能签发完整回执。
         failure.followup = Some("closure");
-        let mut paths = failure.closure(scope.paths, &uploader.failures).await?;
-        let blocked = affected(&paths, take(&mut summary.rejected_paths));
-        // 后台可能已核实引用方本身。与受阻路径一并排除其结果，否则复用检查会将
-        // 它误判为范围外的成功项，导致独立分支也无法补漏。其他越界结果仍须拒绝。
-        summary.attempts.retain(|path, _| !blocked.contains(path));
-        failure.blocked = Some(blocked.len());
-        paths.retain(|item| !blocked.contains(&item.path));
+        let paths = failure.closure(inputs, &uploader.failures).await?;
         let followup = reconcile_all(
-            &mut Capture {
+            &Capture {
                 paths,
                 ..Default::default()
             },
-            &authorized,
+            &selection,
             uploader,
             &mut summary,
             index,
@@ -561,7 +580,7 @@ async fn complete(
         failure.stage = "rejected";
         return Err(BuildSession);
     }
-    if scope.paths.is_empty() && scope.partial.is_some() {
+    if inputs.is_empty() && scope.partial.is_some() {
         // 空捕获也必须确认生产视图可读，不能掩盖本轮发生的授权或完整性错误。
         failure.stage = "reuse";
         index.refresh_for(ExportPhase::Final).await?;
@@ -579,8 +598,7 @@ async fn complete(
     let attempt = attempt().map_err(|_| BuildSession)?.ok_or(BuildSession)?;
     let system = SystemArch::from(Env::get("NIXCACHE_SYSTEM").ok_or(BuildSession)?.as_str());
     let probe = probe(system, run, attempt).await?;
-    let mut inputs = scope.paths;
-    if !authorized.insert(probe.clone()) {
+    if !selection.paths.insert(probe.clone()) {
         return Err(BuildSession);
     }
     inputs.push(probe.clone());
@@ -623,8 +641,8 @@ async fn complete(
         .validate_probe()
         .map_err(|e| invalid("validateProbe", e))?;
     let states = reconcile_all(
-        &mut capture,
-        &authorized,
+        &capture,
+        &selection,
         uploader,
         &mut summary,
         index,

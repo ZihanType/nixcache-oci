@@ -9,10 +9,12 @@ use nixcache_core::{
     metadata::{BuildIdentity, OfficialEvidence},
 };
 use nixcache_ghcr::{OciClient, ReqwestTransport};
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
-use super::{super::live::Evidence, AppState, BuildSession, Env, LiveIndex, ProxyError};
+use super::{
+    super::live::Evidence, AppState, BuildSession, Env, LiveIndex, ProxyError, graph::Role,
+};
 use crate::{
     init::check_scheduling,
     nix::{
@@ -20,7 +22,7 @@ use crate::{
         diagnostic::{Cause, Failures},
         exporter::{ExportAttempts, ExportPhase, retryable},
         filter::NixPathInfoItem,
-        official,
+        official::{self, LookupError},
         signing::PathSigner,
     },
     options::SigningKeyArgs,
@@ -57,7 +59,7 @@ pub(super) enum Candidate {
     Private(Box<PrivateCandidate>),
     Official {
         proof: OfficialEvidence,
-        // 只标记收尾时实际补查成功的图外依赖，用于加密诊断。
+        // 只标记收尾时实际补查成功的依赖，用于加密诊断。
         queried: bool,
     },
 }
@@ -144,7 +146,7 @@ impl Uploader {
     pub(super) async fn prepare(
         &self,
         item: &NixPathInfoItem,
-        authorized: bool,
+        role: Role,
         phase: ExportPhase,
     ) -> Result<Prepared, Failure> {
         // 尚未进入导出器的裁定不消耗上传次数，以第 0 次标记。
@@ -194,16 +196,18 @@ impl Uploader {
         let mut queried = false;
         let proof = if matches!(evidence, Some(Evidence::Isolated)) {
             // 有官方签名也不能把已知故障的私有归档当成免传项。
-            if !authorized {
+            if role != Role::Selected {
                 return Err(reject("isolated"));
             }
             None
         } else if let Some(Evidence::Official(proof)) = evidence {
             Some(proof)
-        } else if authorized {
+        } else if role == Role::Selected {
             official::evidence(item, &self.index.key).await
         } else if let Some(proof) = official::local(item, &expected) {
             Some(proof)
+        } else if role == Role::Sibling && official::claims_official(item) {
+            return Err(refuse(Cause::official(LookupError::Signature)));
         } else if matches!(phase, ExportPhase::Final) {
             if item.is_ignored() {
                 return Err(reject("ignoredDerivation"));
@@ -212,14 +216,17 @@ impl Uploader {
                 .official
                 .as_ref()
                 .ok_or_else(|| reject("officialClient"))?;
-            queried = true;
-            Some(
-                official::required(client, &hash)
-                    .await
-                    .map_err(|error| refuse(Cause::official(error)))?,
-            )
+            match official::required(client, &hash).await {
+                Ok(proof) => {
+                    queried = true;
+                    Some(proof)
+                }
+                // 同派生且有真实引用的其他输出仅在官方明确缺失时可转入私有上传。
+                Err(LookupError::Http(StatusCode::NOT_FOUND)) if role == Role::Sibling => None,
+                Err(error) => return Err(refuse(Cause::official(error))),
+            }
         } else {
-            None
+            return Err(reject("unproven"));
         };
         if let Some(proof) = proof {
             if proof.verify() != Some((hash, expected)) {
@@ -231,9 +238,6 @@ impl Uploader {
                 candidate: Candidate::Official { proof, queried },
                 sent: false,
             });
-        }
-        if !authorized {
-            return Err(reject("unproven"));
         }
         let slots = match ArchiveSize::of(item) {
             Large => &self.large,

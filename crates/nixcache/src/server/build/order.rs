@@ -1,6 +1,6 @@
 //! 已核实的运行引用决定交付顺序。先合并引用环，再按实际完成事件唤醒引用方。
 use std::{
-    collections::{BinaryHeap, HashMap},
+    collections::{BinaryHeap, HashMap, HashSet},
     mem,
 };
 
@@ -15,7 +15,8 @@ struct Group {
     depth: usize,
 }
 
-pub(super) struct Order {
+pub(super) struct Order<'a> {
+    ids: HashMap<&'a str, usize>,
     group_of: Vec<usize>,
     groups: Vec<Group>,
     ready: Vec<usize>,
@@ -35,17 +36,17 @@ impl Ready {
     }
 }
 
-impl Order {
-    pub(super) fn new(items: &[NixPathInfoItem]) -> Self {
+impl<'a> Order<'a> {
+    pub(super) fn new(items: &'a [NixPathInfoItem]) -> Self {
         let ids: HashMap<_, _> = items
             .iter()
             .enumerate()
-            .map(|(i, p)| (&p.path, i))
+            .map(|(i, p)| (p.path.as_str(), i))
             .collect();
         let mut users = vec![Vec::new(); items.len()];
         for (i, item) in items.iter().enumerate() {
             for dependency in &item.references {
-                if let Some(&id) = ids.get(dependency) {
+                if let Some(&id) = ids.get(dependency.as_str()) {
                     users[id].push(i);
                 }
             }
@@ -64,7 +65,7 @@ impl Order {
                     seen[id] = true;
                     stack.push((id, true));
                     for path in &items[id].references {
-                        if let Some(&next) = ids.get(path) {
+                        if let Some(&next) = ids.get(path.as_str()) {
                             stack.push((next, false));
                         }
                     }
@@ -122,10 +123,34 @@ impl Order {
             }
         }
         Self {
+            ids,
             group_of,
             groups,
             ready,
         }
+    }
+
+    // 两条不同路径同属一个引用环时彼此可达。其余情况从候选沿反向引用
+    // 查找选定输出，复用现有的强连通分量图，跳过编号已小于起点的分支。
+    pub(super) fn reaches(&self, output: &str, candidate: usize) -> bool {
+        let Some(&output) = self.ids.get(output) else {
+            return false;
+        };
+        if output == candidate {
+            return false;
+        }
+        let target = self.group_of[output];
+        let mut pending = vec![self.group_of[candidate]];
+        let mut seen = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if id == target {
+                return true;
+            }
+            if id > target && seen.insert(id) {
+                pending.extend(&self.groups[id].parents);
+            }
+        }
+        false
     }
 
     pub(super) fn next(&mut self) -> Option<usize> {
@@ -170,6 +195,16 @@ mod tests {
             item("root", &["parent"]),
         ];
         let mut order = Order::new(&items);
+        assert!(order.reaches("root", 0), "多级引用可达");
+        assert!(
+            order.reaches("left", 2) && order.reaches("right", 1),
+            "引用环内互相可达"
+        );
+        assert!(
+            !order.reaches("leaf", 4) && !order.reaches("independent", 0),
+            "反向引用和独立分支无效"
+        );
+        assert!(!order.reaches("leaf", 0), "自身不提供额外权限");
         let mut queue = Ready::default();
         let mut issued = Vec::new();
         while let Some(id) = order.next() {

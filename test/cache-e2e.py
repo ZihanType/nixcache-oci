@@ -86,7 +86,7 @@ class Packages(BaseHTTPRequestHandler):
             writes.append((op, path))
         if path.endswith(".narinfo"):
             self.lookups.append(self.path)
-            if mode == "--stream-proofs":
+            if mode in ("--stream-proofs", "--capture-siblings"):
                 assert op == "GET" and path == self.path
                 assert not any(self.headers.get(k) for k in ("Authorization", "Proxy-Authorization", "Cookie"))
         if path in self.official and op == "GET":
@@ -376,6 +376,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         from streaming import check_order
         check("init")
         check_order(binary, env, check, registry_reads)
+        server.shutdown()
+        sys.exit(0)
+    if mode == "--capture-siblings":
+        from capture_siblings import check_siblings
+        check("init")
+        check_siblings(binary, env, check, Packages, tags, blobs)
         server.shutdown()
         sys.exit(0)
     if mode == "--stream-proofs":

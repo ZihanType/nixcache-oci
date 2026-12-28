@@ -1230,6 +1230,8 @@ print(json.dumps(items))
 
 def check_official_responses(binary, worker, check, packages, tags, manifest, report, official):
     """只有实际运行引用，分别核实官方故障、错误证明和第三方签名的边界。"""
+    from finish_round import invalid_official_signature
+
     root = manifest.parent
     key = Path(official).name[:32]
     info = "/" + key + ".narinfo"
@@ -1249,7 +1251,7 @@ def check_official_responses(binary, worker, check, packages, tags, manifest, re
         ("oversize", oversize, "officialTooLarge"),
         ("metadata", b"fixture-token https://example.invalid/private", "officialMetadata"),
         ("hash", Path("crates/nixcache/src/nix/bun.narinfo").read_bytes(), "officialHashMismatch"),
-        ("signature", valid.replace(b"NarSize: 432", b"NarSize: 433"), "officialInvalidSignature"),
+        ("signature", invalid_official_signature(valid), "officialInvalidSignature"),
         ("third", valid, None),
     ]
     for label, response, reason in cases:
