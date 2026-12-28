@@ -1,6 +1,7 @@
 //! 全局生产快照。所有读取和后续写入都以同一份已提交的 OCI 清单为准。
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    slice::from_ref,
     sync::Arc,
 };
 
@@ -11,7 +12,7 @@ use nixcache_core::{
     metadata::OfficialEvidence,
     partition_entries_by_shard,
     retention::{Isolation, ManagedArchive},
-    signature::nix32,
+    signature::{nix32, verify_signature},
     timestamp::precise_offset,
     validate_store_path,
 };
@@ -138,6 +139,11 @@ impl Production {
                     .is_none_or(|m| m.digest != uploaded.manifest_digest)
             {
                 return Err(invalid("上传范围、清单或压缩大小不符"));
+            }
+            if let Some(proof) = ledger.missing_content.remove(&hash)
+                && entry.fingerprint().as_ref() != Some(&proof.fingerprint)
+            {
+                return Err(invalid("修复候选与原始签名内容或引用冲突"));
             }
             if let Some(existing) = entries.get(&hash) {
                 if existing.fingerprint() != entry.fingerprint() {
@@ -413,6 +419,12 @@ pub(crate) async fn read_contents<T: OciTransport + Clone>(
         .read_ledger(manifest)
         .await?
         .ok_or_else(|| invalid("缺少上传时间账本"))?;
+    if let Some(key) = key {
+        for proof in ledger.missing_content.values() {
+            verify_signature(key, &proof.fingerprint, from_ref(&proof.signature))
+                .ok_or_else(|| invalid("缺失正文的原始签名不符"))?;
+        }
+    }
     let mut entries = HashMap::new();
     let nonempty = root
         .shards

@@ -5,7 +5,7 @@ use mimalloc::MiMalloc;
 use nixcache::{
     artifact,
     cli::{Cli, Commands},
-    init::{check_scheduling, initialize_cache},
+    init::{self, check_scheduling, initialize_cache},
     inventory::{self, probe},
     list::run_list,
     metrics,
@@ -122,7 +122,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Commands::Proxy(args) => server::run(args).await?,
         #[cfg(unix)]
         Commands::BuildDrain { build_session } => server::drain(&build_session).await?,
-        Commands::CheckScheduling { oci, auth } => {
+        Commands::CheckScheduling {
+            oci,
+            auth,
+            rebuilt_at,
+        } => {
             let (repo, registry, credentials) = oci.authenticated(&auth).await?;
             let oci = create_tokio_reqwest_client(
                 &registry,
@@ -134,6 +138,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
             check_scheduling(&oci)
                 .await
                 .map_err(|_| "当前无法确认调度已开放")?;
+            if rebuilt_at {
+                let at = init::rebuilt_at(&oci)
+                    .await
+                    .map_err(|_| "无法核实重建时间")?;
+                println!("{}", to_string_pretty(&at)?);
+            }
         }
         Commands::RebuildIndex { oci, auth } => rebuild::run(oci, auth).await?,
         Commands::Init { oci, auth } => {

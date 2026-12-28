@@ -52,6 +52,23 @@ pub async fn check_scheduling<T: OciTransport + Clone>(
     Ok(())
 }
 
+/// 在调度开放后取验收时间下限。只读取当前生产清单和账本，避免重复加载所有分片。
+pub async fn rebuilt_at<T: OciTransport + Clone>(
+    oci: &OciClient<T>,
+) -> Result<Option<String>, BuilderError> {
+    let (manifest, _) = oci
+        .indexes()
+        .get_image_manifest(BASELINE_TAG)
+        .await?
+        .ok_or_else(|| invalid("缺少生产清单"))?;
+    let ledger = oci
+        .retention()
+        .read_ledger(&manifest)
+        .await?
+        .ok_or_else(|| invalid("缺少生产账本"))?;
+    Ok(ledger.rebuilt_at)
+}
+
 async fn check_anonymous<T: OciTransport + Clone>(oci: &OciClient<T>) -> Result<(), BuilderError> {
     if !matches!(
         oci.manifests().anonymous_pull_denied(MARKER).await,

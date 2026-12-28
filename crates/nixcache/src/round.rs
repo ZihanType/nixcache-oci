@@ -279,8 +279,15 @@ async fn prepare(
             let hash = validate_store_path(&item.path)?;
             let message = content(item)?;
             check_content(&mut incoming, &hash, &message)?;
-            if let Some(existing) = production.entries.get(&hash)
-                && existing.fingerprint().as_ref() != Some(&message)
+            if production
+                .entries
+                .get(&hash)
+                .is_some_and(|entry| entry.fingerprint().as_ref() != Some(&message))
+                || production
+                    .ledger
+                    .missing_content
+                    .get(&hash)
+                    .is_some_and(|proof| proof.fingerprint != message)
             {
                 return Err("生产内容与回执冲突".into());
             }
@@ -390,6 +397,11 @@ fn remaining_isolation(
     let mut ledger = production.ledger.clone();
     let mut restored = HashSet::new();
     for (hash, upload) in uploads {
+        if ledger.unverified.remove(hash) {
+            ledger
+                .unresolved
+                .remove(&upload.index_entry.narinfo_meta.store_path);
+        }
         if matches!(
             ledger.isolated.get(hash),
             Some(Isolation::Archive | Isolation::Manifest)

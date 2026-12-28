@@ -414,4 +414,33 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         assert restore(record4, 4)["frozenAt"] == result["frozenAt"]
         env["NIXCACHE_TEST_VERIFY_AT"] = str(result["frozenAt"] + 24 * 3600)
         assert verify(record4, 4, False) is None and not reads
+        del env["NIXCACHE_TEST_VERIFY_AT"]
+        # 同一路径与压缩正文，仅附加签名不同。让无标签清单排在前面，重建后完整验收仍应通过。
+        env["GITHUB_RUN_ATTEMPT"] = "6"
+        alias = "extra-signature"
+        source = root / alias
+        source.write_text(root.name)
+        extra = subprocess.check_output(["nix-store", "--add-fixed", "sha256", source],
+                                        env=env, text=True, timeout=30).strip()
+        def stage():
+            check("snapshot-fixture", "--signing-key-file", secret, "--prepare-only", "--path", extra)
+            label, = [tag for tag in tags if tag.startswith("nixcache-path-" + Path(extra).name[:32])]
+            return label, tags.pop(label)
+
+        label, first_version = stage()
+        assert env["NIX_REMOTE"] == f"local?root={root}/writer"
+        subprocess.run(["nix-store", "--generate-binary-cache-key", "extra-1", root / "extra", root / "extra.pub"],
+                       env=env, check=True, timeout=15)
+        nix("store", "sign", "--key-file", root / "extra", extra)
+        other_label, second_version = stage()
+        assert label == other_label and first_version != second_version
+        tags[label] = max(first_version, second_version)
+        check("rebuild-index")
+        for system in (mac, linux):
+            capture(system, alias=alias)
+        env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps({linux:6, mac:6})
+        check("publication", "prepare", "--receipts-dir", root, "--output", root / "plan6",
+              "--reason", "rollout", "--round", "6")
+        check("publication", "commit", "--input", root / "plan6", "--output", root / "record6", "--round", "6")
+        assert verify(root / "record6", 6)["level"] == "full"
         print("双平台统一发布、跨尝试回执、冲突拒绝、官方证明、丢响应及部分提交恢复通过。")

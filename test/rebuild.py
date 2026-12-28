@@ -74,6 +74,17 @@ def check_rebuild(binary, env, check, packages, blobs, writes, tags, manifests, 
                 with urlopen(f"{url}/{Path(path).name[:32]}.narinfo", timeout=5) as response:
                     assert response.read().decode().startswith("StorePath: " + path + "\n")
 
+        # 恢复调度已经生效，即使最后的回读失败，验收也要以已提交的账本为准。
+        packages.failure = "lost-resume"
+        env["NIXCACHE_TEST_TIME"] = "1800000000"
+        rebuild(ok=False)
+        del env["NIXCACHE_TEST_TIME"]
+        assert not packages.failure
+        reads.clear()
+        assert json.loads(check("check-scheduling", "--rebuilt-at", stdout=True)) == "2027-01-15T08:00:00+00:00"
+        ledger = json.loads(manifests[tags["cache-index"]])["layers"][1]["digest"]
+        assert [item for op, item in reads if op == "GET" and item.startswith("blobs/")] == ["blobs/" + ledger]
+
         # 不允许从旧索引推断信任根。已取得写权限却没有独立公钥时仍应保持暂停。
         del env["NIXCACHE_PUBLIC_KEY"]
         before = tags["cache-index"]

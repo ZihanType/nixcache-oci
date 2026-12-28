@@ -90,6 +90,9 @@ pub enum Commands {
     },
     /// 在派发平台作业之前确认缓存未因索引重建而暂停
     CheckScheduling {
+        /// 以 JSON 返回生产账本的最近重建时刻，从未重建时返回 null
+        #[arg(long)]
+        rebuilt_at: bool,
         #[command(flatten)]
         oci: OciTargetArgs,
         #[command(flatten)]

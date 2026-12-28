@@ -219,6 +219,8 @@ class Packages(BaseHTTPRequestHandler):
                 tags[tag] = key
                 if mode == "--retention":
                     created.setdefault(key, datetime.now(timezone.utc).isoformat())
+                if tag == "nixcache-scheduling" and b"rebuild-complete" in data and self.failure == "lost-resume":
+                    type(self).failure = "resume-unconfirmed"
                 if tag == "cache-index" and self.failure == "lost-publication":
                     type(self).failure = None
                     self.close_connection = True
@@ -227,6 +229,9 @@ class Packages(BaseHTTPRequestHandler):
                 return self.reply(400)
             return self.reply(201, Docker_Content_Digest=key)
         kind, _, ref = part.partition("/")
+        if ref == "nixcache-scheduling" and self.failure == "resume-unconfirmed":
+            type(self).failure = None
+            return self.reply(403)
         key = tags.get(ref, ref)
         if status := self.archive_status.get((op, key)):
             return self.reply(status)

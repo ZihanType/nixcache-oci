@@ -14,12 +14,13 @@ use nixcache_core::{
 };
 use nixcache_ghcr::{
     ContentDigest, OciClient, ReqwestTransport,
-    client::{PathCandidate, SCHEDULING},
+    client::{PATH_PREFIX, PathCandidate, SCHEDULING},
     create_tokio_reqwest_client,
     manifest::INITIAL_MARKER,
 };
 use serde::Serialize;
 use serde_json::to_string;
+use time::UtcDateTime;
 
 use crate::{
     BuilderError,
@@ -167,12 +168,22 @@ async fn select(
             rejected.insert(hash);
             continue;
         }
-        // 独立清单还可能带不同的附加签名，最后以清单摘要消除差异，避免依赖分页顺序。
+        // candidate 已核实所有路径标签。压缩版相同时优先选规范标签指向的原件，
+        // 避免仅有附加签名差异的无标签清单在下次验收时被判为缺失。
+        let untagged = |entry: &IndexEntry| {
+            entry.manifest.as_ref().is_none_or(|m| {
+                !versions[&m.digest]
+                    .1
+                    .iter()
+                    .any(|t| t.starts_with(PATH_PREFIX))
+            })
+        };
         candidates.sort_unstable_by(|a, b| {
             let rank = |entry: &IndexEntry| (damaged(entry), entry.narinfo_meta.file_size);
             rank(a)
                 .cmp(&rank(b))
                 .then(a.nar_digest.cmp(&b.nar_digest))
+                .then_with(|| untagged(a).cmp(&untagged(b)))
                 .then_with(|| {
                     a.manifest
                         .as_ref()
@@ -251,22 +262,16 @@ async fn dependencies(entries: &Entries, ledger: &mut UploadLedger) -> Result<()
     Ok(())
 }
 
-async fn rebuild(oci: &Registry) -> Result<(), BuilderError> {
-    check_private_package(oci).await?;
-    oci.manifests().set_paused(true).await?;
-    let key = trust(None).await?;
-    let versions = inventory(oci).await?;
-    let mut report = Report {
-        versions: versions.len(),
-        ..Report::default()
-    };
-    let (entries, mut ledger) = select(oci, &key, &versions, &mut report).await?;
-    dependencies(&entries, &mut ledger).await?;
-    let hidden = isolated(&entries, &ledger)?;
-    let now = publication_time();
+/// 首次导入和无索引重建共享同一保留起点，隔离范围只决定可读性。
+fn renew(
+    entries: &Entries,
+    ledger: &mut UploadLedger,
+    hidden: &HashSet<StoreHash>,
+    now: UtcDateTime,
+) -> Result<(), BuilderError> {
     ledger.updated = precise_offset(now);
     ledger.rebuilt_at = Some(ledger.updated.clone());
-    for (hash, entry) in &entries {
+    for (hash, entry) in entries {
         ledger.uploads.insert(hash.clone(), ledger.updated.clone());
         ledger.manifests.insert(
             entry
@@ -285,13 +290,42 @@ async fn rebuild(oci: &Registry) -> Result<(), BuilderError> {
         );
     }
     ledger.track_publication();
-    check_ledger_and_references(&ledger, &entries)?;
+    check_ledger_and_references(ledger, entries)?;
     if !entries
         .iter()
         .any(|(hash, e)| !hidden.contains(hash) && is_probe(e))
     {
         return Err(invalid("没有可用探针"));
     }
+    Ok(())
+}
+
+async fn verify_probe(oci: &Registry, recovered: &Production) -> Result<(), BuilderError> {
+    let probe = recovered
+        .entries
+        .iter()
+        .filter(|(hash, e)| !recovered.is_isolated(hash) && is_probe(e))
+        .map(|(_, e)| e)
+        .min_by_key(|e| &e.narinfo_meta.store_path)
+        .ok_or_else(|| invalid("无法回读探针"))?;
+    verify_uploaded(oci, probe).await?;
+    Ok(())
+}
+
+async fn rebuild(oci: &Registry) -> Result<(), BuilderError> {
+    check_private_package(oci).await?;
+    oci.manifests().set_paused(true).await?;
+    let key = trust(None).await?;
+    let versions = inventory(oci).await?;
+    let mut report = Report {
+        versions: versions.len(),
+        ..Report::default()
+    };
+    let (entries, mut ledger) = select(oci, &key, &versions, &mut report).await?;
+    dependencies(&entries, &mut ledger).await?;
+    let hidden = isolated(&entries, &ledger)?;
+    let now = publication_time();
+    renew(&entries, &mut ledger, &hidden, now)?;
     let mut root = CacheIndexRoot::new(oci.repo(), oci.authority());
     let dirty = entries
         .keys()
@@ -318,14 +352,7 @@ async fn rebuild(oci: &Registry) -> Result<(), BuilderError> {
     if recovered.digest() != ContentDigest::from_bytes(body.as_bytes()).as_str() {
         return Err(invalid("回读的生产入口已变更"));
     }
-    let probe = recovered
-        .entries
-        .iter()
-        .filter(|(hash, e)| !recovered.is_isolated(hash) && is_probe(e))
-        .map(|(_, e)| e)
-        .min_by_key(|e| &e.narinfo_meta.store_path)
-        .ok_or_else(|| invalid("无法回读探针"))?;
-    verify_uploaded(oci, probe).await?;
+    verify_probe(oci, &recovered).await?;
     if oci
         .manifests()
         .get_with_digest(TAG)

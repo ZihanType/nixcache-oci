@@ -17,6 +17,13 @@ pub struct ManagedArchive {
     pub compressed_size: u64,
 }
 
+/// 已有可信 Nix 签名但缺少正文，不能据此补签压缩绑定或提供读取。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedFingerprint {
+    pub fingerprint: String,
+    pub signature: String,
+}
+
 /// 保存直接故障。依赖方的隔离由当前引用图推导，避免部分修复提前放行。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -61,6 +68,9 @@ pub struct UploadLedger {
     // 能识别哈希但没有可信清单的私有路径不生成伪造的索引条目，也不能改用官方证明。
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub unverified: BTreeSet<StoreHash>,
+    // 缺失正文但原始内容仍有签名依据。修复时允许重压缩，不允许更换 NAR 或引用。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub missing_content: BTreeMap<StoreHash, SignedFingerprint>,
     pub uploads: BTreeMap<StoreHash, String>,
     // 冻结时未知服务端提交时刻。按同一批次的时间关联生产清单，None 指包含本账本的清单。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -105,6 +115,7 @@ impl UploadLedger {
             rebuilt_at: None,
             unresolved: BTreeSet::new(),
             unverified: BTreeSet::new(),
+            missing_content: BTreeMap::new(),
             uploads: BTreeMap::new(),
             pending_commits: BTreeMap::new(),
             official: BTreeMap::new(),
@@ -128,6 +139,20 @@ impl UploadLedger {
                 .is_some_and(|at| timestamp::parse(at).is_none())
         {
             return Err(invalid("invalid upload ledger header"));
+        }
+        for (hash, proof) in &self.missing_content {
+            let path = proof
+                .fingerprint
+                .strip_prefix("1;")
+                .and_then(|rest| rest.split_once(';'))
+                .ok_or_else(|| invalid("缺少原始 Nix 指纹"))?
+                .0;
+            if proof.signature.is_empty()
+                || !self.unverified.contains(hash)
+                || validate_store_path(path)? != *hash
+            {
+                return Err(invalid("缺失正文的指纹与隔离范围不符"));
+            }
         }
         for path in &self.unresolved {
             validate_store_path(path)?;
@@ -336,6 +361,29 @@ mod tests {
         }
         ledger
     }
+    #[test]
+    fn missing_content_requires_a_signature_and_the_same_unverified_path() {
+        let mut ledger = ledger(&[]);
+        let (hash, entry) = entry(1, &[2]);
+        ledger.missing_content.insert(
+            hash.clone(),
+            SignedFingerprint {
+                fingerprint: entry.fingerprint().unwrap(),
+                signature: "fixture:signature".into(),
+            },
+        );
+        assert!(ledger.validate().is_err());
+        ledger.unverified.insert(hash.clone());
+        assert!(ledger.validate().is_ok());
+        ledger
+            .missing_content
+            .get_mut(&hash)
+            .unwrap()
+            .signature
+            .clear();
+        assert!(ledger.validate().is_err());
+    }
+
     #[test]
     fn conflicting_official_path_blocks_refresh_and_collection() {
         let entries = vec![entry(1, &[2]), entry(2, &[])];
