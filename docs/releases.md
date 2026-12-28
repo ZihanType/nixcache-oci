@@ -4,6 +4,13 @@
 
 ## 变更记录
 
+### v14.0.3
+
+从 v14.0.2 升级时，等旧任务结束后将通用 Action 和原生工具固定到同一版本。沿用现有缓存包、生产索引和上传时间账本，无需重新初始化。
+
+- 构建前，代理将已选派生声明的其余输出记为候选，仅限登记时已知完整路径的输出，不主动构建。收尾时须确认同一派生中已实现的选定输出直接或间接引用了候选，且候选已在本机实现、完整路径与登记值精确匹配。
+- 优先复用当前私有条目。已有可信官方证明的候选免传。缺证时只向 `cache.nixos.org` 发送路径哈希，核实官方签名和完整指纹后免传。只有官方明确返回 HTTP 404，代理才可为符合上述条件的候选签名并补传到私有缓存。超时、响应无效、内容冲突或路径被隔离都会阻止签发平台回执。其他图外依赖即使收到 404 也不能私有签名或上传。
+
 ### v14.0.2
 
 从 v14.0.1 升级时，等旧任务结束后将通用 Action 和原生工具固定到同一版本。沿用现有缓存包、生产索引和上传时间账本，无需重新初始化。
@@ -229,7 +236,7 @@
 ```fish
 set -l revision (jq -er .version release-manifest.json)
 git diff --exit-code "$revision" HEAD -- . ':(exclude)release-manifest.json'
-and jq -e '.release == "14.0.2" and (.nixcache | keys) == ["aarch64-darwin","aarch64-linux","x86_64-linux"]' release-manifest.json
+and jq -e '.release == "14.0.3" and (.nixcache | keys) == ["aarch64-darwin","aarch64-linux","x86_64-linux"]' release-manifest.json
 ```
 
 ## 在 Linux 构建 Apple Silicon 工具
