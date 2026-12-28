@@ -679,6 +679,43 @@ def check_pressure(binary, env, check, packages, tags):
             for sensitive in (str(root), "http:", key, env["GITHUB_TOKEN"]):
                 assert sensitive not in failure.read_text(), "诊断不应泄露凭据、上传地址或临时目录"
 
+        # 后台已拒绝，收尾却无法再查询完整闭包，此时受阻总数未知。
+        unreadable = target("unreadable")
+        session = root / "no-closure"
+        report.write_text(json.dumps([unreadable]))
+        fake = root / "nix"
+        fake.write_text("""#!/bin/sh
+if [ "$1" = path-info ] && [ "$3" = --offline ]; then exit 1; fi
+exec "$REAL_NIX" "$@"
+""")
+        fake.chmod(0o700)
+        worker = dict(env, REAL_NIX=which("nix"), PATH=f"{root}:{env['PATH']}")
+        with proxy(binary, worker, "--build-targets", register(unreadable), "--build-session", session):
+            packages.failure = "denied-upload"
+            notify(session, unreadable, b"unreadable")
+            wait_for(lambda: "rejected" in (session / "stream.jsonl").read_text(), "上传未被拒绝")
+            packages.failure = None
+            check("capture", "--build-session", session, "--build-json", report,
+                  "--output-receipt", receipt, success=False)
+            detail = json.loads((session / "capture-failure.json").read_text())
+            assert detail["followup"] == "closure" and detail["rejected"] == 1 and detail["blocked"] is None
+        fake.unlink()
+
+        # 图外叶子缺少证据。即使引用方已经上传，也必须与该叶子一同计入缺口。
+        outside, user = target("outside"), target("uploaded-user")
+        session = root / "unproven"
+        report.write_text(json.dumps([user]))
+        with proxy(binary, env, "--build-targets", register(user), "--build-session", session):
+            notify(session, outside, b"outside", send=False)
+            path = outside["outputs"]["out"]
+            notify(session, user, path.encode(), [path])
+            wait_for(lambda: "prepared" in (session / "stream.jsonl").read_text(), "引用方未上传")
+            check("capture", "--build-session", session, "--build-json", report,
+                  "--output-receipt", receipt, success=False)
+            detail = json.loads((session / "capture-failure.json").read_text())
+            assert detail["failed"] == detail["unproven"] == 1 and detail["missing"] == 2
+            assert not receipt.exists() and tags["cache-index"] == initial
+
         # 同一路径先遇临时错误再被拒绝，首错和最终决策都只出现在加密附件。
         denied = target("private-denied")
         session = root / "denied"
@@ -917,8 +954,19 @@ def check_proofs(binary, env, check, packages, tags, reads):
             session = root / f"session-{attempt}"
             manifest = root / "targets"
             receipt = root / f"receipt-{attempt}"
+            targets = list(plan)
+            if attempt == 3:
+                # 与冲突叶子无关的已实现输入未发通知，只能在收尾时补漏。
+                sibling = empty_expr.replace('builder =', 'input = builtins.toFile "independent" "sample"; builder =')
+                targets += json.loads(nix("build", "--offline", "--json", "--no-link", "--impure",
+                                          "--dry-run", "--expr", sibling))
+                independent = nix("eval", "--raw", "--expr", 'builtins.toFile "independent" "sample"')
+                prefix = "nixcache-path-" + Path(independent).name[:32] + "-"
+                assert not any(tag.startswith(prefix) for tag in tags)
+                baseline = tags["cache-index"]
+            report.write_text(json.dumps({"failedBuild": [t["drvPath"] for t in targets]}))
             manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
-                runAttempt=str(attempt), inputId=identity.read_text(), targets=plan)))
+                runAttempt=str(attempt), inputId=identity.read_text(), targets=targets)))
             worker = dict(env, NIXCACHE_SIGNING_KEY_FILE=secret)
             if attempt in (3, 5):
                 # 仅在 Nix 查询边界注入原始大小冲突或带有敏感警告的路径错误，不改写 Store。
@@ -960,6 +1008,9 @@ print(json.dumps(items))
                 assert "fixture-token" not in failure and "example.invalid" not in failure
                 detail = json.loads(failure)
                 if attempt == 3:
+                    assert tags["cache-index"] == baseline and any(tag.startswith(prefix) for tag in tags)
+                    assert detail["blocked"] == 3  # 冲突叶子、直接引用方和间接引用方。
+                    assert detail["selected"] == 1  # 仅剩独立输入，失败平台无需上传探针。
                     assert detail["stage"] == "reuse"
                     error, = detail["errors"]
                     assert error["sample"] == official and error["chain"] == ["officialConflict"]

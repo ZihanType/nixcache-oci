@@ -104,7 +104,7 @@ SSH 验证用 `nixcache artifact decrypt --non-interactive receipt.enc --output 
 
 - `errors` 按首次观察顺序列出后台和补漏的失败尝试。按阶段、操作、尝试次序、处理方式及错误类别统计 `count`。每组保留首条已核实的 Store 路径样本 `sample`、错误类型链 `chain`，并按可用信息附 HTTP 状态、进程退出码、I/O 类别、预期和实测大小或摘要。错误说明仅取已知本地检查、标准 HTTP 短语、Zstandard 的固定解码错误及与查询路径一致的固定 Nix 报错，排除原始地址、凭据、任意响应和其他进程输出。仅知道阶段时，错误列表可为空。
 - `phase` 区分 `background` 和 `reconcile`。`attempt` 为同一路径跨阶段的导出次数，从 1 开始，0 表示不消耗导出机会的检查。`decision` 区分重试 `retry`、留待补漏 `defer`、次数用尽 `exhausted`、永久拒绝 `reject` 和检查失败 `failed`。先前的临时错误可能已恢复。
-- `stage=rejected` 表示后台永久拒绝了 `rejected` 条路径。收尾排除这些路径及所有引用方，共计 `blocked` 条，再对独立分支补漏。`followup` 记录后续停在哪一步，`complete` 只说明独立分支补齐。该平台仍不能提交回执。`stop` 会沿用同一拒绝结果。
+- `stage=rejected` 表示后台永久拒绝了 `rejected` 条路径。`followup` 记录后续停在哪一步，`complete` 只说明独立分支补齐。收尾排除后台拒绝的路径、复用时才发现的同路径冲突及所有引用方，共计 `blocked` 条。闭包尚未查全时该值为 `null`。即使独立分支补齐，该平台仍不能提交回执。`stop` 会沿用同一拒绝结果。
 - `selected` 和 `outside` 统计参加补漏的路径数和其中派生图外的路径数。图外路径有可信证明时可复用。补漏中实际失败的路径计入 `failed`，其中缺少可信证明的图外项计入 `unproven`。未补齐的路径及受影响的引用方计入 `missing`。补漏前便停止时，这些计数为零也不能证明整个捕获集合已核实。
 
 对涉及私有材料的 Action 传入 `artifact-key: ${{ secrets.NIXCACHE_ARTIFACT_KEY }}`。构建输入、平台回执、发布计划、未提交凭据和发布记录均加密保留两天，GC 明细和失败诊断加密保留七天，公开上传汇总、加密存储盘点和加密观测记录保留 30 天。用 `nixcache artifact seal inputs` 与 `nixcache artifact open inputs` 传递构建输入，标识仅保存在 Runner 本地文件中。构建及统一发布的请求体身份和消费时间只进入加密计量日志。远端操作明细留在 Runner 的私有文件中。
