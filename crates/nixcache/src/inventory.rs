@@ -1,16 +1,16 @@
-// 独立核对 D1 活跃归档与 Packages 可读版本，始终通过 HEAD 核实归档，不下载 NAR。
+// 独立核对 已验签的生产快照与 Packages 可读版本，始终通过 HEAD 核实归档，不下载 NAR。
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     num::NonZeroUsize,
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use nixcache_core::{SystemArch, gc::Version, timestamp};
+use nixcache_core::{SystemArch, timestamp};
 use nixcache_ghcr::{
     ContentDigest, OciClient, OciError, ReqwestTransport, TransportError,
-    create_tokio_reqwest_client, validate_nar,
+    create_tokio_reqwest_client,
 };
-use serde_json::{Value, from_slice, from_value, json, to_vec_pretty};
+use serde_json::{Value, from_slice, json, to_vec_pretty};
 use time::UtcDateTime;
 use tokio::fs;
 
@@ -18,8 +18,9 @@ use crate::{
     BuilderError,
     cli::ReadArgs,
     init::check_private_package,
-    metadata::MaintenanceClient,
     nix::filter::NixPathInfoItem,
+    options::DEFAULT_BASELINE_TAG as TAG,
+    production::Production,
     receipt::{check_entry, content, trust},
     retention::{invalid, private_required},
     server::read_index,
@@ -90,7 +91,6 @@ type Task = (Kind, String);
 #[derive(Default)]
 struct Scan {
     objects: HashMap<String, Object>,
-    active: HashMap<String, Version>,
     queued: HashSet<Task>,
     pending: VecDeque<Task>,
     required: HashSet<String>,
@@ -245,21 +245,27 @@ impl Scan {
         Ok(())
     }
 
-    fn production(&mut self, versions: &[Version]) {
-        for row in versions {
-            let digest = row.digest.as_str();
-            self.remember(digest, row.compressed_size, true, true, false);
-            self.objects.get_mut(digest).expect("已登记归档").active = true;
-            let manifest = row.manifest_digest.as_str();
-            if self
-                .active
-                .insert(manifest.to_owned(), row.clone())
-                .is_some()
-            {
-                self.failure("同一清单对应多份归档", "manifest", manifest, true);
-            }
-            self.enqueue(Kind::Manifest, manifest, true);
+    fn production(&mut self, snapshot: &Production) -> Result<(), BuilderError> {
+        self.enqueue(Kind::Manifest, snapshot.digest(), true);
+        for entry in snapshot.entries.values() {
+            // 快照加载已复算签名、唯一归档层和清单摘要。读取实物时按该摘要核对全部字节。
+            let manifest = entry
+                .manifest
+                .as_ref()
+                .ok_or_else(|| invalid("缺少路径清单"))?;
+            let size = entry
+                .narinfo_meta
+                .file_size
+                .ok_or_else(|| invalid("缺少压缩大小"))?;
+            self.archive(entry.nar_digest.as_str(), size, manifest.digest.as_str());
         }
+        Ok(())
+    }
+
+    fn archive(&mut self, digest: &str, size: u64, manifest: &str) {
+        self.remember(digest, size, true, true, false);
+        self.objects.get_mut(digest).expect("已登记归档").active = true;
+        self.enqueue(Kind::Manifest, manifest, true);
     }
 
     fn accept(
@@ -289,14 +295,6 @@ impl Scan {
         let outcome = match record {
             Ok(Some((size, data))) => {
                 self.remember(&id, size, current, false, true);
-                if let Some(row) = self.active.get(&id) {
-                    let valid = from_value(data.clone()).is_ok_and(|manifest| {
-                        validate_nar(&manifest, &row.digest, row.compressed_size).is_ok()
-                    });
-                    if !valid {
-                        self.failure("生产清单与归档身份不符", "manifest", &id, true);
-                    }
-                }
                 self.manifest(&data, current)
             }
             Ok(None) => {
@@ -362,7 +360,7 @@ impl Scan {
         let mut categories = [
             ("A", "当前生产索引引用的 NAR", 0u64, 0usize),
             ("B", "其他可读取 NAR（历史、待删除或尚未发布）", 0, 0),
-            ("C", "当前归档的受控清单与配置", 0, 0),
+            ("C", "生产快照、受控清单与配置", 0, 0),
             ("D", "历史及其他可枚举内容与元数据", 0, 0),
         ];
         for obj in self.objects.values().filter(|o| o.exact) {
@@ -418,16 +416,18 @@ pub async fn run(args: ReadArgs, request_budget: NonZeroUsize) -> Result<(), Bui
     let started = timestamp::precise_z(UtcDateTime::now());
     let api = oci.github()?;
     let mut scan = Scan::default();
-    let baseline = async || -> Result<_, BuilderError> {
-        Ok(Some(MaintenanceClient::new(&repo)?.inventory().await?))
+    let key = trust(None).await?;
+    let initial = match Production::load(&oci, &key, None).await {
+        Ok(snapshot) => {
+            scan.production(&snapshot)?;
+            scan.drain(&oci, true).await;
+            Some(snapshot.digest().to_owned())
+        }
+        Err(error) => {
+            scan.log_failure("生产快照不可读", "inventory", TAG, true, Some(&error));
+            None
+        }
     };
-    let initial = baseline().await.ok().flatten();
-    if let Some(rows) = &initial {
-        scan.production(rows);
-        scan.drain(&oci, true).await;
-    } else {
-        scan.failure("D1 生产归档不可读", "inventory", "", true)
-    }
     let current_manifests = scan.required.clone();
     let page = async |number| -> Result<Vec<String>, BuilderError> {
         let items = api
@@ -485,8 +485,14 @@ pub async fn run(args: ReadArgs, request_budget: NonZeroUsize) -> Result<(), Bui
             current_manifests.contains(&id),
         )
     }
-    if let Some(rows) = initial {
-        scan.check_snapshot(&rows, baseline().await, "D1");
+    if let Some(digest) = initial {
+        let latest = oci
+            .manifests()
+            .get_with_digest(TAG)
+            .await
+            .map(|response| response.map(|(_, digest)| digest))
+            .map_err(BuilderError::from);
+        scan.check_snapshot(&digest, latest, TAG);
     }
     if let Some(items) = first {
         scan.check_snapshot(&items, page(1).await.map(Some), "1");
@@ -602,10 +608,7 @@ mod tests {
         let id = format!("sha256:{}", "a".repeat(64));
         let old = format!("sha256:{}", "b".repeat(64));
         let mut scan = Scan::default();
-        scan.production(&[from_value(
-            json!({"digest":id,"compressed_size":20,"manifest_digest":old}),
-        )
-        .unwrap()]);
+        scan.archive(&id, 20, &old);
         scan.accept((Kind::Head, id.clone()), Ok(Some((20, Value::Null))), true);
         scan.remember(&old, 100, false, true, false);
         scan.accept((Kind::Head, old.clone()), Ok(None), false);

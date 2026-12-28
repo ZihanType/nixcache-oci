@@ -54,8 +54,6 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '26'
-      - name: 核对匿名用量阶段与附件策略
-        run: node actions/report/cost-steps.mjs --check
       - run: node --test test/*.test.mjs
       - name: Run ActionLint
         uses: raven-actions/actionlint@v2
@@ -182,67 +180,28 @@ jobs:
   # =========================================================================
   # 阶段 2: 全套集成与端到端测试 (完全自闭环)
   # =========================================================================
-  metadata-access:
-    name: 2. Rust Worker 与本地 D1 验证
+  ghcr-integration:
+    name: 2. 真实 Nix 与回环 GHCR 验证
     runs-on: ubuntu-26.04
     needs: build-ci-binaries
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: '26'
-      - uses: ./.github/actions/cargo-cache
-        with:
-          task: download
-      - uses: actions/download-artifact@v8
-        with:
-          name: binary-x86_64-unknown-linux-musl
-          path: test-tools
-      - name: 为 Worker 的 ring 编译安装同一发行版的 Clang 和 LLVM
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang llvm
-          /usr/bin/clang --version
-          /usr/bin/llvm-ar --version
-      - name: 构建 Rust Worker 并验证原生工具的短期身份
-        working-directory: crates/nixcache-worker
-        env:
-          AR_wasm32_unknown_unknown: /usr/bin/llvm-ar
-          CC_wasm32_unknown_unknown: /usr/bin/clang
-          NIXCACHE_BIN: ${{ github.workspace }}/test-tools/nixcache-x86_64-linux
-        run: |
-          chmod +x "$NIXCACHE_BIN"
-          cargo install --locked worker-build --version 0.9.0
-          npm ci
-          npm run build
-          npm test
       - uses: cachix/install-nix-action@v32
       - uses: actions/download-artifact@v8
         with:
           name: ghcr-e2e-tools
           path: loopback
-      - name: 用真实 Nix、本地 Worker、D1 与回环归档服务验证构建期间发布和回收
+      - name: 验证构建、统一发布、读取、隔离、回收和重建
         env:
           NIXCACHE_BIN: ${{ github.workspace }}/loopback/nixcache-x86_64-linux
         run: |
           chmod +x "$NIXCACHE_BIN"
           bash test/test-e2e.sh
-      - name: 用正式入口预检部署并封装实际验证的 Worker 和迁移
-        run: |
-          node test/worker-preflight.mjs
-          node scripts/package-worker.mjs nixcache-worker.json
-      - uses: actions/upload-artifact@v7
-        with:
-          name: release-binary-worker
-          path: nixcache-worker.json
-          if-no-files-found: error
-          retention-days: 1
-          overwrite: true
 
   ci-success:
     name: 3. CI Success Gate
@@ -252,7 +211,7 @@ jobs:
       - cargo-unit-tests
       - loom-concurrency
       - build-ci-binaries
-      - metadata-access
+      - ghcr-integration
     if: always()
     permissions:
       contents: read

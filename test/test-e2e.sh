@@ -14,14 +14,14 @@ if head -c 512 "$(type -P nix)" | LC_ALL=C grep -aFq -- '-nix-cache-control --ni
   fi
   export PATH="${native_nix%/*}:$PATH"
 fi
-if [[ ${1:-} == --benchmark ]]; then
-  shift
-  exec python3 test/run-benchmark.py "$@"
-fi
 if [[ -z ${NIXCACHE_BIN:-} ]]; then
   cargo build --locked -p nixcache --features test-ghcr
   target=$(cargo metadata --locked --no-deps --format-version=1 | jq -r .target_directory)
-  export NIXCACHE_BIN="$target/debug/nixcache"
+  # 多个工作树共享编译目录，整轮测试固定使用刚构建的独立副本。
+  tool_dir=$(mktemp -d)
+  export NIXCACHE_BIN="$tool_dir/nixcache"
+  cp "$target/debug/nixcache" "$NIXCACHE_BIN"
+  trap 'rm -f "$NIXCACHE_BIN" && rmdir "$tool_dir"' EXIT
 fi
 [[ $("$NIXCACHE_BIN" --version) == *test-ghcr* ]]
 check_build() {
@@ -29,25 +29,16 @@ check_build() {
     python3 test/cache-e2e.py "$NIXCACHE_BIN" "--$suite"
   done
 }
-if [[ ${1:-} == --rebuild ]]; then
-  exec python3 test/cache-e2e.py "$NIXCACHE_BIN" --rebuild
-fi
-if [[ ${1:-} == --isolation ]]; then
-  exec python3 test/cache-e2e.py "$NIXCACHE_BIN" --isolation
-fi
-if [[ ${1:-} == --retention ]]; then
-  exec python3 test/cache-e2e.py "$NIXCACHE_BIN" --retention
-fi
-if [[ ${1:-} == --publication ]]; then
-  exec python3 test/cache-e2e.py "$NIXCACHE_BIN" --publication
-fi
-if [[ ${1:-} == --build ]]; then
-  check_build
-  exit 0
-fi
-if [[ ${1:-} == --personal ]]; then
-  exec python3 test/cache-e2e.py "$NIXCACHE_BIN" --personal
-fi
+case ${1:-} in
+  --rebuild|--isolation|--retention|--publication|--personal)
+    python3 test/cache-e2e.py "$NIXCACHE_BIN" "$1"
+    exit 0 ;;
+  --build)
+    check_build
+    exit 0 ;;
+  --ghcr-snapshot|'') ;;
+  *) echo "未知的回环测试组" >&2; exit 2 ;;
+esac
 bash test/test-ghcr-config.sh "$NIXCACHE_BIN"
 python3 test/cache-e2e.py "$NIXCACHE_BIN" --package-only
 python3 test/cache-e2e.py "$NIXCACHE_BIN" --ghcr-snapshot

@@ -110,3 +110,24 @@ test('复用报告按平台排除探针与本地已有路径，未知来源保�
   assert.doesNotMatch(summary,/private-value/);
   assert.throws(()=>renderReuse({platforms:[{...row,system:'private-name'}],missing:[]}));
 });
+
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { operations } from '../actions/report/performance.mjs';
+
+test('阶段汇总只公开 GHCR 请求、不同资源数、实际重试和等待，不保留资源标识', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'nixcache-operations-'));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const file = join(dir, 'requests.private');
+  writeFileSync(file, [
+    {at:1,kind:'manifest',key:'private',status:200},
+    {at:2,kind:'head',key:'private',status:503},
+    {at:3,kind:'wait',retry:true,ms:250},
+    {at:4,kind:'head',key:'private',status:200},
+    {at:5,kind:'wait',retry:false,ms:50},
+  ].map(row=>JSON.stringify(row)).join('\n'));
+  const totals = {manifest:1,manifestUnique:1,head:2,headUnique:1,download:0,downloadUnique:0,
+    failed:1,write:0,retries:1,waitMs:300};
+  assert.deepEqual(operations(file, ()=>'build'), {total:totals,phases:{build:totals}});
+});

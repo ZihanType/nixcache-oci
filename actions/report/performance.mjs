@@ -14,19 +14,14 @@ export function operations(file, phase) {
   let events;
   try {
     events = readFileSync(file,'utf8').trimEnd().split('\n').map(line=>JSON.parse(line));
-    if (events.some(e=>!valid(e.at) || !['worker','manifest','head','download','write','wait'].includes(e.kind) || (e.kind==='wait' && !valid(e.ms)))) return null;
+    if (events.some(e=>!valid(e.at) || !['manifest','head','download','write','wait'].includes(e.kind) || (e.kind==='wait' && !valid(e.ms)))) return null;
   } catch { return null; }
   function summary(items) {
     const waits = items.filter(e=>e.kind==='wait');
-    const requests = items.filter(e=>e.kind==='worker');
-    const known = requests.filter(e=>valid(e.d1?.queries) && valid(e.d1?.read) && valid(e.d1?.written));
-    const total = {worker:requests.length, missing:requests.length-known.length,
+    const total = {
       failed:items.filter(e=>e.kind!=='wait' && (!valid(e.status) || e.status>=400)).length,
       retries:waits.filter(e=>e.retry===true).length,waitMs:waits.reduce((n,e)=>n+e.ms,0),
       write:items.filter(e=>e.kind==='write').length};
-    for (const key of ['queries','read','written']) {
-      total[key] = total.missing ? null : known.reduce((n,e)=>n+e.d1[key],0);
-    }
     for (const kind of ['manifest','head','download']) {
       const keys = items.filter(e=>e.kind===kind).map(e=>e.key);
       total[kind] = keys.length;
@@ -35,15 +30,7 @@ export function operations(file, phase) {
     return total;
   }
   const phases = Object.entries(Object.groupBy(events,phase)).map(([k,v])=>[k,summary(v)]);
-  // 分项已经计入原阶段和总数，按真实请求归类，保留每次重放的身份与登记开销。
-  const byOperation = {};
-  for (const [key,routes] of Object.entries({
-    reuse:['/v1/reuse','/v1/prepare'], renew:['/v1/renew'],
-  })) {
-    const requests = events.filter(e=>e.kind==='worker' && routes.includes(e.route));
-    if (requests.length) byOperation[key] = summary(requests);
-  }
-  return {total:summary(events),phases:Object.fromEntries(phases),byOperation};
+  return {total:summary(events),phases:Object.fromEntries(phases)};
 }
 
 const labels = {startup:'代理准备',build:'Nix 构建',finish:'收尾',unknown:'时间边界未知',

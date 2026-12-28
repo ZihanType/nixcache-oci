@@ -2,7 +2,7 @@
 
 `nixcache` 在构建期间将签名归档直接上传至 GHCR。只读代理、`list` 和 `metadata` 从 GHCR 的[生产清单](docs/adr/0038-return-to-ghcr-publication.md)读取分片索引和上传时间账本。个人设备可通过本地代理读取私有缓存和官方上游，CI 按任务临时启动代理。
 
-本页的 GHCR 统一发布和静默读取功能以当前源码为准。正式部署要等工具、Action 和 [Nix 入口](nix/README.md)同步切换。[本地验证](#本地验证)使用模拟凭据与回环 GHCR。
+将工作流、工具和 [Nix 入口](nix/README.md)固定到同一发行版本。部署前核对[发行清单](docs/releases.md#验证与发布顺序)，[本地验证](#本地验证)使用模拟凭据与回环 GHCR。
 
 ## 构建和安装
 
@@ -26,7 +26,7 @@ nixcache init
 
 新版私有包的索引格式升级和可变元数据意外丢失都可在独立的 Linux 作业中运行 [`nixcache rebuild-index`](docs/operations.md#从路径清单重建索引)。只需受控路径清单、归档和独立信任配置。回读并下载探针验签通过后才恢复调度。
 
-已有 D1 部署需先完成[迁移与验收](docs/adr/0038-return-to-ghcr-publication.md#首次切换)再切换代理。`init` 不会迁移元数据或清空已有缓存。
+已有缓存先核对[首次迁移条件](docs/operations.md#从旧版切换)。`init` 不会迁移元数据或清空已有缓存。
 
 个人设备设置 `NIXCACHE_REPO` 和 `NIXCACHE_PUBLIC_KEY` 后，运行 `nixcache auth login` 验证并保存 GHCR 只读 PAT。运行 `nixcache proxy --personal --trusted-key "$NIXCACHE_PUBLIC_KEY" --segments memory` 启动前台代理。默认地址为 `http://127.0.0.1:37515`。客户端需配置信任的缓存公钥和本地 netrc。
 
@@ -41,17 +41,15 @@ SSH 下给 `proxy --personal`、`auth status`、`metadata`、`list` 和 `artifac
 | Action | 职责 |
 | --- | --- |
 | [install](actions/install/action.yml) | 按发行清单校验并复用 `nixcache`，缺失或不匹配时下载 |
-| [worker](actions/worker/action.yml) | [预检并部署](docs/operations.md#部署元数据服务)固定版本的 Worker，核对独立 D1、维护标记与迁移 |
-| [backup](actions/backup/action.yml) | 以独立 OIDC 身份备份已发布的元数据，上传 30 天加密附件 |
 | [init](actions/init/action.yml) | 在独立工作流中建立空标记，核对包的私有性及匿名拉取权限后创建空快照 |
 | [proxy](actions/proxy/action.yml) | 启停 Runner 上的回环代理，按需启用后台上传，构建后排空通知 |
 | [capture](actions/capture/action.yml) | 排空本轮代理的通知，按已登记的目标补漏并保存加密回执 |
 | [finish](actions/finish/action.yml) | 汇总有效回执并一次提交生产索引与账本，冻结验收范围。已提交的重试只读原快照 |
 | [verify](actions/verify/action.yml) | 按原快照只读验收，展示各阶段耗时和下载量 |
 | [gc](actions/gc/action.yml) | 按最近一次成功发布时间回收过期数据 |
-| [report](actions/report/action.yml) | 汇总实际上传量，盘点 GHCR 存储，分别报告 Cloudflare 账户和项目用量 |
+| [report](actions/report/action.yml) | 按原平台回执汇总实际上传量与复用率，独立盘点 GHCR 存储 |
 
-工作流仍固定 `v13.0.4`，该发行版不支持 `preload`、`ready` 和统一发布。切换前可在源码根目录用 `node --test test/proxy-session.test.mjs test/publication-actions.test.mjs` 验证本版操作。详见[发布与验收](docs/operations.md#发布与验收)、[发行说明](docs/releases.md)。
+两平台并行启动 `preload` 和目标求值，`ready` 通过后各自执行构建。`capture` 收尾，`finish` 统一发布并冻结快照。`verify` 和 `report` 并行使用同一发布记录。初始化、发布、修复、重建和回收按包互斥。详见[发布与验收](docs/operations.md#发布与验收)。
 
 ## 历史查询
 
@@ -59,7 +57,7 @@ SSH 下给 `proxy --personal`、`auth status`、`metadata`、`list` 和 `artifac
 nixcache report overview --days 14 --html cache.html
 ```
 
-总览通过已登录的 GitHub CLI 读取工作流附件。按运行、尝试和平台对照[构建复用、收尾耗时与免费额度](docs/operations.md#构建观测与免费额度)。单独查询 `uploads`、`reuse` 和 `retention` 只需 GitHub 侧的访问权限和相应的附件密钥。加 `--json` 可输出汇总数据。配置、数据范围和失败处理见[历史报告](docs/operations.md#历史报告)。
+总览通过已登录的 GitHub CLI 读取工作流附件。按运行、尝试和平台对照[构建复用与收尾耗时](docs/operations.md#构建观测)。单独查询 `uploads`、`reuse` 和 `retention` 只需 GitHub 侧的访问权限和相应的附件密钥。加 `--json` 可输出汇总数据。配置、数据范围和失败处理见[历史报告](docs/operations.md#历史报告)。
 
 ## 本地验证
 
@@ -67,7 +65,7 @@ nixcache report overview --days 14 --html cache.html
 
 运行 `bash test/test-e2e.sh --personal` 单独核对个人代理。测试使用模拟系统凭据、独立伪终端、回环 GHCR 和动态端口，向空 Store 复制并验签。覆盖无交互拒绝、附件解密、指定快照、分段重试和跨进程续传。运行 `python3 nix/tests/cache-control.py` 测试 Nix 包装器。两个入口均不访问真实钥匙串。正式发行件按[本机验证候选清单](docs/releases.md#在-apple-silicon-本机验证候选清单)核对。
 
-运行 `bash test/test-e2e.sh --ghcr-snapshot` 单独核对 GHCR 快照。该测试用本机原生 Nix 离线构建三个小型派生，在隔离 Store 中签名并上传到回环注册表。独立代理按摘要将归档复制到空 Store 验签，同时检查仅续期、分片变更、未提交内容不可见和损坏时拒绝读取。两个路径共享正文时会分别核对清单和代理返回的 narinfo，重压缩后还要从旧快照取回原版。无需启动 Worker 或提供真实凭据。
+运行 `bash test/test-e2e.sh --ghcr-snapshot` 单独核对 GHCR 快照。该测试用本机原生 Nix 离线构建三个小型派生，在隔离 Store 中签名并上传到回环注册表。独立代理按摘要将归档复制到空 Store 验签，同时检查仅续期、分片变更、未提交内容不可见和损坏时拒绝读取。两个路径共享正文时会分别核对清单和代理返回的 narinfo，重压缩后还要从旧快照取回原版。存储盘点按正文去重，检查归档缺失时的部分报告。
 
 运行 `bash test/test-e2e.sh --rebuild` 在回环注册表删除全部生产索引、历史快照和账本。重建时隐藏 Nix 和原 Store，核对无标签版本、取消前上传、压缩选择、签名故障、官方递归引用、隔离范围、枚举中断和探针验签。
 
@@ -86,7 +84,6 @@ cargo nextest run --locked --workspace
 cargo test --locked --workspace --doc
 env RUSTFLAGS="--cfg nixcache_loom" cargo nextest run --locked -p nixcache-ghcr --features loom --test token_loom
 node --test test/*.test.mjs
-node test/worker-preflight.mjs
 bash test/test-e2e.sh
 ```
 
@@ -97,14 +94,10 @@ cargo build --locked -p nixcache --features test-ghcr
 and set target (cargo metadata --locked --no-deps --format-version 1 | jq -r .target_directory)
 and set native_nix (nix eval --offline --impure --raw --expr 'builtins.getEnv "NIXCACHE_REAL_NIX"')
 and test -x "$native_nix"
-and env PATH=(dirname "$native_nix")":$PATH" NIXCACHE_BIN="$target/debug/nixcache" node test/recovery.mjs
+and env PATH=(dirname "$native_nix")":$PATH" NIXCACHE_BIN="$target/debug/nixcache" bash test/test-e2e.sh --rebuild
 ```
 
-Loom 并发测试使用项目专用的 `nixcache_loom`，避免影响 Tokio 的网络模块。代理递归查询和端到端测试需要真实的 Nix。端到端测试用 Node.js 和仅连接回环地址的测试工具模拟 GHCR 与 Packages API，生成临时密钥，覆盖多平台发布、共享归档、续期、回收、签名下载和整包删除。无需 Docker。生产工具拒绝测试端口。
-
-另用 [本机暖构建对照](docs/local-benchmark.md)比较 v12.0.1 与当前版本。通过 `bash test/test-e2e.sh --benchmark` 运行 100 至 10,000 条路径、三种变化和四档延迟，保存可续跑的私有证据。
-
-[云端元数据基准](docs/cloud-benchmark.md)使用独立的临时 Worker、D1 和 Linux Actions 身份。分开核对真实 CPU、请求、D1、追踪及观测参考量，归档和官方缓存仍走回环。
+Loom 并发测试使用项目专用的 `nixcache_loom`，避免影响 Tokio 的网络模块。代理递归查询和端到端测试需要真实的 Nix。端到端测试用 Python 和仅连接回环地址的测试工具模拟 GHCR 与 Packages API，生成临时密钥，覆盖多平台发布、共享归档、续期、回收、签名下载和整包删除。无需 Docker。生产工具拒绝测试端口。
 
 单独核对缓存包初始化、匿名拉取和原名重建无需 Nix。以下命令只操作回环模拟包。
 
@@ -114,4 +107,4 @@ and set target (cargo metadata --no-deps --format-version=1 | python3 -c 'import
 and python3 test/cache-e2e.py "$target/debug/nixcache" --package-only
 ```
 
-术语见 [GLOSSARY.md](GLOSSARY.md)。[元数据存储](docs/adr/0028-store-cache-metadata-in-d1.md)和[构建期间发布](docs/adr/0029-publish-ready-outputs-during-build.md)记录了数据格式和入口的取舍。性能测量和预热实验见[v6 重构与验收](docs/refactoring.md)。
+术语见 [GLOSSARY.md](GLOSSARY.md)。[统一发布](docs/adr/0038-return-to-ghcr-publication.md)和[按路径保存清单](docs/adr/0039-store-narinfo-per-path.md)记录了数据格式和入口的取舍。

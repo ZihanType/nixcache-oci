@@ -1,4 +1,3 @@
-pub mod backup;
 pub mod error;
 pub mod filter;
 pub mod gc;
@@ -20,7 +19,7 @@ pub use lookup::{
     build_nar_lookup_map, extract_nar_basename, extract_store_hash, extract_store_hash_str,
 };
 pub use narinfo::NarInfo;
-pub use retention::{NarArtifact, UploadLedger};
+pub use retention::UploadLedger;
 pub use sharding::{
     NIX_BASE32_ALPHABET, calculate_shard_id, calculate_shard_id_from_str, compute_merkle_root,
     compute_shard_merkle_hash, diff_shard_descriptors, nix_base32_char, nix_base32_val,

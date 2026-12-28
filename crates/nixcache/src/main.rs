@@ -3,19 +3,17 @@ use std::{env, error::Error, process};
 use clap::Parser;
 use mimalloc::MiMalloc;
 use nixcache::{
-    artifact, backup,
+    artifact,
     cli::{Cli, Commands},
-    device,
     init::{check_scheduling, initialize_cache},
     inventory::{self, probe},
     list::run_list,
     metrics,
     options::{CliError, OciTargetArgs},
-    rebuild, recovery, report,
+    rebuild, report,
     retention::run_retained_gc,
-    reuse_mode, round, server, snapshot,
+    round, server, snapshot,
     summary::write_package_deletion_summary,
-    usage,
 };
 use nixcache_ghcr::create_tokio_reqwest_client;
 use serde_json::to_string_pretty;
@@ -53,13 +51,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
     // 元数据请求的底层跟踪可能包含 URL、Store 路径和头部，公开 CI 只输出显式的汇总或错误类别。
     let metadata = matches!(
         cli.command,
-        Commands::Backup { .. }
-            | Commands::RebuildIndex { .. }
+        Commands::RebuildIndex { .. }
             | Commands::CheckScheduling { .. }
-            | Commands::Recover(_)
             | Commands::Metadata { .. }
             | Commands::Inventory { .. }
-            | Commands::Usage(_)
             | Commands::Gc(_)
             | Commands::Capture { .. }
             | Commands::Publication(_)
@@ -68,8 +63,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
             | Commands::Probe { .. }
             | Commands::Proxy(_)
             | Commands::Auth(_)
-            | Commands::Device(_)
-            | Commands::ReuseMode(_)
     );
     #[cfg(feature = "test-ghcr")]
     let metadata = metadata || matches!(cli.command, Commands::SnapshotFixture { .. });
@@ -98,13 +91,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
 
     match cli.command {
-        Commands::Backup {
-            output,
-            expect_empty,
-        } => backup::run(&output, expect_empty).await?,
-        Commands::Recover(args) => recovery::run(args).await?,
-        Commands::Device(args) => device::run(args)?,
-        Commands::ReuseMode(args) => reuse_mode::run(args)?,
         Commands::Auth(args) => server::authenticate(args).await?,
         Commands::Cache(args) => server::clean(args)?,
         Commands::Artifact(command) => artifact::run(command)?,
@@ -116,7 +102,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let index = server::list_index(&repo, &registry, non_interactive).await?;
             println!("{{\"entries\":{}}}", index.len());
         }
-        Commands::Usage(args) => usage::run(args).await?,
         Commands::Inventory {
             read,
             request_budget,

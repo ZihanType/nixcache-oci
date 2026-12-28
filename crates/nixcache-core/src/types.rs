@@ -884,7 +884,7 @@ pub struct PathManifest {
 /// 强类型 IndexEntry，定义单个 Nix Store 产物及其 NAR 存储元数据
 #[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct IndexEntry {
-    /// 未上传的候选与迁移前的 D1 记录尚无路径清单。生产索引必须核验此字段。
+    /// 未上传的候选尚无路径清单。生产索引必须核验此字段。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest: Option<PathManifest>,
     pub name: String,

@@ -1,7 +1,6 @@
 """仅连接测试用代理和临时 Store，信任指定的本地签名密钥。"""
 from contextlib import contextmanager
 from http.client import HTTPConnection
-import json
 import socket
 import subprocess
 import time
@@ -26,20 +25,9 @@ def reader_proxy(binary, env, *args, upstream=""):
                     assert client.getresponse().status == 200
                     client.close()
                     break
-                except ConnectionRefusedError:
+                except (ConnectionRefusedError, ConnectionResetError):
                     time.sleep(0.05)
             yield f"http://127.0.0.1:{port}/private"
         finally:
             proxy.terminate()
             proxy.wait(timeout=10)
-
-
-def publication_tools(env, key, check, secret):
-    def nix(*args):
-        return subprocess.check_output(["nix", *args, "--option", "trusted-public-keys", key],
-                                       env=env, text=True, timeout=40).strip()
-
-    def publish(path):
-        return json.loads(check("publish", "--path", path, "--signing-key-file", secret, stdout=True))
-
-    return nix, publish

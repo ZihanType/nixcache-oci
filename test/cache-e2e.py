@@ -7,7 +7,6 @@ import os
 import subprocess
 import sys
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,8 +20,6 @@ from personal_proxy import check_personal_proxy
 binary, mode = sys.argv[1:]
 binary = str(Path(binary).resolve())
 name = "local-cache/nix-cache"
-if mode == "--cold":
-    name = os.environ["TEST_REPO"].removeprefix("fixture/") + "/nix-cache"
 repo = "fixture/" + name
 registry = "/v2/" + repo + "/"
 api = "/users/fixture/packages/container/" + name
@@ -45,35 +42,15 @@ def digest(data):
 
 
 class Packages(BaseHTTPRequestHandler):
-    overlay = None
-    foreign_requests = []
     received_sizes = []
     failure = None
     official = {}
     lookups = []
     pause_upload = None
     pause_manifest = None
-    wait_for_manifests = None
     archive_puts = []
-    archive_checks = []
     archive_status = {}
     personal_calls = []
-
-    # 基准起点与本轮共用同一回环包格式，原始字节和受控清单按摘要保存。
-    @staticmethod
-    def restore_registry(path):
-        state = json.loads(path.read_text())
-        for mapping, key in ((blobs, "blobs"), (manifests, "manifests")):
-            mapping.update({k: base64.b64decode(v) for k, v in state[key].items()})
-        tags.update(state["tags"])
-        ids.update(state["ids"])
-
-    @staticmethod
-    def save_registry(path):
-        def encoded(mapping):
-            return {k: base64.b64encode(v).decode() for k, v in mapping.items()}
-
-        path.write_text(json.dumps({"blobs": encoded(blobs), "tags": tags, "manifests": encoded(manifests), "ids": ids}))
 
     @staticmethod
     def remove_manifest(tag):
@@ -89,11 +66,6 @@ class Packages(BaseHTTPRequestHandler):
         if not isinstance(data, bytes):
             data = json.dumps(data).encode()
             headers["Content-Type"] = "application/json"
-        if mode == "--benchmark":
-            calls.append(dict(start=self.started, end=time.time_ns() // 1_000_000,
-                              op=self.command, path=self.path.split("?")[0], status=status,
-                              sent=int(self.headers.get("Content-Length", 0)),
-                              received=0 if self.command == "HEAD" else len(data)))
         self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
         for key, value in headers.items():
@@ -104,10 +76,6 @@ class Packages(BaseHTTPRequestHandler):
 
     def dispatch(self):
         global uploads
-        if mode == "--benchmark":
-            self.started = time.time_ns() // 1_000_000
-            if self.delay:
-                time.sleep(self.delay)
         url = urlparse(self.path)
         path = unquote(url.path)
         op = self.command
@@ -185,13 +153,9 @@ class Packages(BaseHTTPRequestHandler):
             offset = (int(parse_qs(url.query).get("page", ["1"])[0]) - 1) * 100
             return self.reply(200, rows[offset:offset + 100])
         if not path.startswith(registry):
-            if path.startswith("/v2/"):
-                self.foreign_requests.append((op, path))
             return self.reply(404)
         part = path.removeprefix(registry)
         if op in ("GET", "HEAD") and part.startswith(("manifests/", "blobs/")):
-            if self.overlay and self.overlay.read(self, part):
-                return
             registry_reads.append((op, part))
         if op in ("GET", "HEAD") and part == "manifests/" + marker:
             auth = self.headers.get("Authorization")
@@ -245,10 +209,7 @@ class Packages(BaseHTTPRequestHandler):
                 if self.headers.get("If-None-Match") == "*" and tag in tags:
                     return self.reply(412)
                 manifest = json.loads(data)
-                # A 的隔离层可单独保存清单，所指的正文必须已从模拟生产源按摘要核实。
-                if any(layer["digest"] not in blobs and not (
-                        self.overlay and self.overlay.pinned.get("blobs/" + layer["digest"]) == "live")
-                       for layer in manifest["layers"] + [manifest["config"]]):
+                if any(layer["digest"] not in blobs for layer in manifest["layers"] + [manifest["config"]]):
                     return self.reply(400)
                 # 回环注册表接受上传，随后按标签读取不到。仅有 PUT 回执不能发布。
                 if self.failure == "lost-manifest" or (self.failure == "lost-path-write" and tag.startswith("nixcache-path-")):
@@ -267,17 +228,6 @@ class Packages(BaseHTTPRequestHandler):
             return self.reply(201, Docker_Content_Digest=key)
         kind, _, ref = part.partition("/")
         key = tags.get(ref, ref)
-        if (op, kind) == ("HEAD", "blobs") or (
-                op == "GET" and kind == "manifests" and ref.startswith("nixcache-nar-")):
-            self.archive_checks.append((op, key))
-            if self.wait_for_manifests:
-                pending, ready, blocked = self.wait_for_manifests
-                if op == "GET":
-                    pending.discard(key)
-                    if not pending:
-                        ready.set()
-                elif not ready.wait(timeout=5):
-                    blocked.set()
         if status := self.archive_status.get((op, key)):
             return self.reply(status)
         if kind == "blobs" and self.failure == "missing" and key in blobs and blobs[key] != b"{}":
@@ -315,17 +265,7 @@ class Packages(BaseHTTPRequestHandler):
 
 
 downloads = []
-calls = []
-Packages.delay = 0
 command_timeout = 40  # 既有回环正确性检查的单命令保护时间（秒）。
-if mode == "--benchmark":
-    # 数万次轻量检查需要复用连接，避免并发样本耗尽回环临时端口。
-    Packages.protocol_version = "HTTP/1.1"
-    Packages.disable_nagle_algorithm = True
-    # 取单组 100 份归档的正文和清单两类请求数，向上取二次幂，为突发建连留余量。
-    ThreadingHTTPServer.request_queue_size = 256
-    # 最大矩阵 10,000 条，按每条三次串行的 200 ms 附加往返给单命令留出 6,000 秒。
-    command_timeout = 6000
 with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "NIXCACHE_", "GH_"))}
@@ -343,36 +283,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         if env.get("GITHUB_ACTIONS") == "true":
             output = proc.stderr + proc.stdout
             assert "sha256:" not in output and "private-input" not in output, "公开输出包含私有信息"
-            if mode in ("--publish-one", "--publish-closure", "--finish-round", "--warm-round", "--cold"):
-                assert "/nix/store/" not in output and "private-job-request-token" not in output
         return proc.stdout if stdout else proc.stderr
 
     # 即使 Python 开启优化、移除断言，也不能让凭据测试运行正式程序。
     if "test-ghcr" not in subprocess.check_output([binary, "--version"], env=env, text=True):
         raise SystemExit("回环测试只允许使用 test-ghcr 工具")
-    if mode == "--benchmark":
-        from benchmark import benchmark
-        try:
-            benchmark(binary, env, check, Packages, calls, downloads)
-        finally:
-            (Path(env["TEST_OUTPUT"]) / "archive.json").write_text(json.dumps(calls))
-        server.shutdown()
-        sys.exit(0)
     if mode == "--ghcr-snapshot":
         from ghcr_snapshot import check_snapshot
         check("init")
         check_snapshot(binary, env, check, Packages, blobs, tags, manifests, writes, registry_reads)
-        server.shutdown()
-        sys.exit(0)
-    if mode == "--cold":
-        from cold import check_cold
-        check_cold(binary, env, check, Packages, blobs, tags, manifests, writes, registry_reads)
-        server.shutdown()
-        sys.exit(0)
-    if mode == "--measure":
-        from observations import check_observations
-        check("init")
-        check_observations(binary, env, downloads)
         server.shutdown()
         sys.exit(0)
     if mode == "--rebuild":
@@ -387,22 +306,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         check_publication(binary, env, check, Packages, writes, tags, manifests, registry_reads, blobs)
         server.shutdown()
         sys.exit(0)
-    if mode == "--warm-round":
-        from warm_round import check_warm_round
-        check("init")
-        check_warm_round(binary, env, check, Packages, registry_reads, downloads, blobs)
-        server.shutdown()
-        sys.exit(0)
     if mode == "--publication":
         from publication import check_publication
         check("init")
         check_publication(binary, env, check, Packages, writes, tags, manifests, registry_reads)
-        server.shutdown()
-        sys.exit(0)
-    if mode == "--finish-round":
-        from finish_round import check_finish
-        check("init")
-        check_finish(binary, env, check, Packages, writes, downloads, blobs, tags)
         server.shutdown()
         sys.exit(0)
     if mode == "--build-notifications":
@@ -448,12 +355,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         check_streaming(binary, env, downloads, Packages, tags, manifests, blobs, registry_reads)
         server.shutdown()
         sys.exit(0)
-    if mode == "--recovery":
-        from recovery import check_recovery
-        check("init")
-        check_recovery(binary, env, check, Packages, writes, tags, blobs, downloads, created)
-        server.shutdown()
-        sys.exit(0)
     if mode == "--retention":
         from retention import check_retention
         check("init")
@@ -467,19 +368,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         assert not writes
         server.shutdown()
         sys.exit(0)
-    if mode == "--publish-closure":
-        from publish_closure import check_publish_closure
-        check("init")
-        check_publish_closure(binary, env, check, Packages, writes)
-        server.shutdown()
-        sys.exit(0)
-    if mode == "--publish-one":
-        from publish_one import check_publish_one
-        check("init")
-        check_publish_one(binary, env, check, tags, manifests, downloads, Packages, writes)
-        server.shutdown()
-        sys.exit(0)
-
     assert mode == "--package-only", mode
     for args in [("gc", "--check-permissions"), ("gc", "--dry-run"), ("delete-package", "--confirm"), ("gc", "--policy", "reachable")]:
         check(*args, success=False)

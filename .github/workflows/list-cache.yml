@@ -36,7 +36,7 @@ on:
 
 permissions:
   contents: read
-  id-token: write
+  packages: read
 
 jobs:
   list-cache:
@@ -52,16 +52,15 @@ jobs:
       - name: Execute Query
         env:
           NIXCACHE_REPO: ${{ github.repository }}
-          NIXCACHE_METADATA_URL: ${{ vars.NIXCACHE_METADATA_URL }}
+          GITHUB_TOKEN: ${{ github.token }}
+          NIXCACHE_REQUIRE_PRIVATE: 'true'
           NIXCACHE_PUBLIC_KEY: ${{ vars.NIXCACHE_PUBLIC_KEY }}
-          NIXCACHE_INPUT_ID_FILE: ${{ runner.temp }}/input-id
           MODE: ${{ inputs.view_mode }}
           PATTERNS: ${{ inputs.patterns }}
           SYSTEM: ${{ inputs.system }}
           LIMIT: ${{ inputs.limit || '50' }}
         shell: bash
         run: |
-          printf '%s' "$GITHUB_SHA" > "$NIXCACHE_INPUT_ID_FILE"
           args=(--limit "$LIMIT" --format summary)
           if [[ -n "$SYSTEM" && "$SYSTEM" != "all" ]]; then
             args+=(--system "$SYSTEM")

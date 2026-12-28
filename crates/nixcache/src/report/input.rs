@@ -43,9 +43,6 @@ fn classify(name: &str, kind: Kind) -> Option<(&'static str, u64, Option<Purpose
         }
     }
     if matches!(kind, Kind::Uploads | Kind::Overview) {
-        if let Some(n) = name.strip_prefix("nixcache-usage-report-attempt-") {
-            return Some(("usage-report.json", n.parse().ok()?, None));
-        }
         if let Some(n) = name.strip_prefix("nixcache-upload-report-attempt-") {
             return Some(("upload-report.json", n.parse().ok()?, None));
         }
@@ -106,7 +103,7 @@ pub(super) async fn actions(
             if item.expired {
                 continue;
             }
-            // 只有上传报告已经跨尝试累计。用量和观测记录分别保留各轮的实际窗口。
+            // 只有上传报告已经跨尝试累计。盘点和观测记录分别保留各轮的实际窗口。
             let round = if file == "upload-report.json" {
                 0
             } else {
@@ -159,12 +156,7 @@ pub(super) async fn actions(
                 key?.read(bytes, purpose, repo, id).ok()?
             } else {
                 let value: Value = from_slice(&bytes).ok()?;
-                let section = if file == "usage-report.json" {
-                    "cloudflare"
-                } else {
-                    "uploads"
-                };
-                value.get(section)?;
+                value.get("uploads")?;
                 value
             };
             value.as_object_mut()?.insert("_run".into(), id.into());

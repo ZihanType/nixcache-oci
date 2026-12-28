@@ -49,8 +49,6 @@ jobs:
       - name: 下载并校验真实发行工具
         id: tools
         uses: ./actions/install
-      - name: 核对同版 Worker 和全部迁移
-        run: node actions/worker/install.mjs
       - name: 执行当前平台的真实发行工具
         env:
           INSTALLED: ${{ steps.tools.outputs.installed }}
@@ -72,7 +70,10 @@ jobs:
         run: |
           test "$INSTALLED" = false
           test "$BIN_PATH" = "$FIRST_BIN_PATH"
-      - name: 验证设备与代理入口已安装
+      - name: 验证个人代理与无交互解密入口
         run: |
-          nixcache device --help | grep -q register
-          nixcache proxy --help | grep -q -- --personal
+          help=$(nixcache proxy --help)
+          for option in --personal --snapshot-digest --non-interactive; do
+            grep -q -- "$option" <<< "$help"
+          done
+          nixcache artifact decrypt --help | grep -q -- --non-interactive

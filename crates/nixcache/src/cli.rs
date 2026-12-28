@@ -5,15 +5,11 @@ use nixcache_core::gc::RETENTION_DAYS;
 
 use crate::{
     artifact::Artifact,
-    device::Device,
     options::{AuthTokenArgs, ListArgs, OciTargetArgs, tool_version},
-    recovery::Recover,
     report::ReportArgs,
-    reuse_mode::ReuseMode,
     round::Publication,
     server,
     snapshot::Operation,
-    usage::UsageArgs,
 };
 
 #[derive(Parser, Debug)]
@@ -32,20 +28,6 @@ use crate::options::SigningKeyArgs;
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// 使用维护工作流的短期身份备份生产元数据，输出独立加密附件
-    Backup {
-        #[arg(long)]
-        output: PathBuf,
-        /// 首次部署必须读到空库，发现已有条目则拒绝生成附件
-        #[arg(long)]
-        expect_empty: bool,
-    },
-    /// 管理员在本机隔离读写，恢复缓存并验收
-    Recover(Recover),
-    /// 管理员通过本机 cf 登记、列出或撤销设备
-    Device(Device),
-    /// 管理员通过本机 cf 查询或切换复用登记模式
-    ReuseMode(ReuseMode),
     /// 管理个人机器的 GHCR 只读凭据
     Auth(server::AuthArgs),
     /// 清理本机下载残片
@@ -61,8 +43,6 @@ pub enum Commands {
         #[arg(long)]
         non_interactive: bool,
     },
-    /// 只读查询 Cloudflare 账户与项目的免费额度消耗
-    Usage(UsageArgs),
     /// 枚举 GHCR 可读版本并按内容摘要统计实际保存大小
     Inventory {
         #[command(flatten)]
@@ -262,6 +242,23 @@ mod tests {
         };
         assert_eq!(request_budget.get(), 30_000);
         assert!(Cli::try_parse_from(args.into_iter().chain(["--request-budget", "0"])).is_err());
+    }
+
+    #[test]
+    fn only_ghcr_maintenance_commands_are_available() {
+        let cli = Cli::command();
+        for name in [
+            "inventory",
+            "gc",
+            "rebuild-index",
+            "publication",
+            "snapshot",
+        ] {
+            assert!(cli.find_subcommand(name).is_some(), "{name}");
+        }
+        for name in ["backup", "recover", "device", "reuse-mode", "usage"] {
+            assert!(cli.find_subcommand(name).is_none(), "{name}");
+        }
     }
 
     #[test]

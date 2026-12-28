@@ -264,6 +264,29 @@ def check_snapshot(binary, env, check, packages, blobs, tags, manifests, writes,
                 with urlopen(f"{url}/{h}.narinfo", timeout=5) as response:
                     assert response.read().decode() == info
             nix("copy", "--from", url, "--to", store, "--option", "trusted-public-keys", key, sibling)
+        # 盘点只依赖已验签的生产快照。共享正文只按摘要计一次，两份清单均须可读。
+        report = root / "inventory.json"
+        reads.clear()
+        writes.clear()
+        check("inventory", "--output", report)
+        inventory = json.loads(report.read_text())["inventory"]
+        active, history, metadata, _ = inventory["categories"]
+        assert inventory["complete"] and active["objects"] == 2 and history["objects"] == 0
+        parent_id, = [v for t, v in tags.items() if t.startswith("nixcache-path-" + parent_hash)]
+        parent_blob = json.loads(manifests[parent_id])["layers"][0]["digest"]
+        assert active["bytes"] == len(saved) + len(blobs[parent_blob])
+        assert reads.count(("HEAD", "blobs/" + digest)) == 1
+        assert ("GET", "blobs/" + digest) not in reads
+        assert metadata["objects"] >= len(changed_layers) + 4  # 生产清单、索引层和三份路径清单。
+        assert ("GET", "manifests/" + tags[twin_tag]) in reads
+        assert ("GET", "manifests/" + tags[tag]) in reads
+        assert not writes
+        del blobs[digest]
+        check("inventory", "--output", report, success=False)
+        incomplete = json.loads(report.read_text())["inventory"]
+        assert not incomplete["complete"] and any(
+            issue["current"] and issue["reference"] == digest for issue in incomplete["failures"])
+        blobs[digest] = saved
         # 回环包重新从空入口提交同一路径的另一种压缩版本，旧快照必须继续指向原清单和正文。
         tags["cache-index"] = baseline
         env["NIXCACHE_TEST_FAST_ZSTD"] = "true"

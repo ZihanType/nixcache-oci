@@ -1,4 +1,4 @@
-//! 原生客户端和 Worker 共用 Nix 指纹与 Ed25519 校验，信任根由各端独立配置。
+//! Nix 指纹与 Ed25519 校验，可信公钥由调用方独立配置。
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::signature::{ED25519, UnparsedPublicKey};
 

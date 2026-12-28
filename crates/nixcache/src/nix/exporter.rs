@@ -143,7 +143,7 @@ where
 /// 并行导出与上传配置
 #[derive(Clone, Debug)]
 pub struct ParallelExportConfig {
-    /// 最大并发 Worker 数
+    /// 最大并发导出任务数
     pub concurrency: usize,
     /// 签名私钥文件路径
     pub signing_key_file: Option<String>,

@@ -16,8 +16,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_value, json, to_string, to_string_pretty};
 use time::{Duration, UtcDateTime};
 
-use crate::usage::Metrics;
-
 type Result<T> = result::Result<T, Box<dyn Error>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -235,19 +233,6 @@ fn local_day(at: UtcDateTime) -> String {
     (at + Duration::hours(8)).date().to_string()
 }
 
-// 公共附件即使被替换，导出也只接受数值和通过解析的时刻。
-fn window(raw: &Value) -> Option<Value> {
-    let start = timestamp::parse(raw["start"].as_str()?)?;
-    let end = timestamp::parse(raw["end"].as_str()?)?;
-    let mut data = json!({"start":timestamp::seconds_z(start),"end":timestamp::seconds_z(end),
-        "durationMs":raw["durationMs"].as_u64()});
-    for scope in ["account", "project"] {
-        let metrics = from_value::<Metrics>(raw[scope].clone()).unwrap_or_default();
-        data[scope] = json!(metrics);
-    }
-    Some(data)
-}
-
 fn summarize(
     mut rows: Vec<Value>,
     kind: Kind,
@@ -259,7 +244,6 @@ fn summarize(
     let mut inventory = BTreeMap::<String, (UtcDateTime, u64, bool)>::new();
     let mut groups = Groups::new();
     let mut samples = Samples::default();
-    let mut usage = Vec::new();
     let mut runs = BTreeMap::new();
     rows.sort_by_key(|r| r["measuredAt"].as_str().and_then(timestamp::parse));
     for mut row in rows {
@@ -273,17 +257,7 @@ fn summarize(
         let day = local_day(at);
         let next = runs.len() + 1;
         let run = *runs.entry(row["_run"].as_u64()).or_insert(next);
-        if let Some(cf) = row.get("cloudflare") {
-            let daily = window(&cf["daily"]);
-            let round = window(&cf["round"]);
-            if cf["complete"] != true || daily.is_none() {
-                issues.insert(format!("{day} Cloudflare 用量不完整"));
-            }
-            usage.push(
-                json!({"day":day,"run":run,"attempt":row["_attempt"].as_u64(),
-                "daily":daily,"round":round,"fullRun":window(&cf["run"])}),
-            );
-        } else if row.get("uploads").is_some() {
+        if row.get("uploads").is_some() {
             let u = &row["uploads"];
             let Some(bytes) = u["bytes"].as_u64() else {
                 issues.insert(format!("{day} 上传量缺失"));
@@ -335,7 +309,7 @@ fn summarize(
         .into_iter()
         .map(|(day, (_, bytes, complete))| json!({"day":day,"bytes":bytes,"complete":complete}))
         .collect::<Vec<_>>();
-    json!({"reuse":reuse,"retention":retention,"uploads":uploads,"inventory":inventory,"usage":usage,"timing":samples.timing})
+    json!({"reuse":reuse,"retention":retention,"uploads":uploads,"inventory":inventory,"timing":samples.timing})
 }
 
 fn percent(value: &Value) -> String {
@@ -355,11 +329,7 @@ pub async fn run(args: ReportArgs) -> Result<()> {
     let mut report = summarize(rows, args.kind, since, &mut issues);
     let mut expected = Vec::new();
     if matches!(args.kind, Kind::Overview | Kind::Uploads) {
-        expected.extend([
-            ("uploads", "上传量"),
-            ("inventory", "存储盘点"),
-            ("usage", "Cloudflare 用量"),
-        ]);
+        expected.extend([("uploads", "上传量"), ("inventory", "存储盘点")]);
     }
     if matches!(args.kind, Kind::Overview | Kind::Reuse | Kind::Retention) {
         expected.push(("reuse", "复用统计"));
@@ -418,7 +388,6 @@ pub async fn run(args: ReportArgs) -> Result<()> {
         for (name, label) in [
             ("uploads", "上传"),
             ("inventory", "存储"),
-            ("usage", "Cloudflare 用量"),
             ("timing", "平台样本（null 表示未知）"),
             ("retention", "保留模拟"),
         ] {

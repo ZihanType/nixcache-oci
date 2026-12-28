@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { renderReport, renderUploadReport, renderUsage } from './format.mjs';
+import { renderReport, renderUploadReport } from './format.mjs';
 
 // 仅允许 Nix 平台名，避免把构建配置、摘要或自定义附件名称回显到公开报告。
 const platform = /^(x86_64|aarch64|i686|armv[67]l|riscv64|mips64el|powerpc64le|s390x|wasm32)-(linux|darwin|freebsd|netbsd|openbsd|wasi)$/;
@@ -74,8 +74,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     }
     writeFileSync(output, JSON.stringify(Object.fromEntries(sources.map(({key,label}) => [key,label]))));
   } else {
-    const summary = data.cloudflare ? renderUsage(data) : data.inventory ? renderReport(data) : renderUploadReport(data);
-    if (data.cloudflare && !data.cloudflare.complete) console.log('::warning::Cloudflare 用量不完整，已保留可核实的指标。');
+    const summary = data.inventory ? renderReport(data) : renderUploadReport(data);
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
     if (data.uploads && !data.uploads.complete) console.log('::warning::上传计量不完整，请查看运行摘要。');
   }

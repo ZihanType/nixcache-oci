@@ -1,4 +1,4 @@
-// Linux 发版只接受 Zig 为 nixcache 生成的单架构 Mach-O。实际启动另由 macOS 工作流验证。
+// Linux 发版只接受 Zig 为 nixcache 生成的单架构 Mach-O。在 Apple Silicon 本机验证实际启动。
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';

@@ -67,18 +67,16 @@ test('发行依赖回环快照、个人代理与构建验证，测试任务不�
   assert.doesNotMatch(entry, /node test\/(?:publish-one|publish-closure|streaming|test-retention)\.mjs/);
   assert.match(job, /cachix\/install-nix-action@/);
   assert.match(job, /name: ghcr-e2e-tools/);
-  assert.match(job, /apt-get install .*clang llvm[\s\S]+AR_wasm32_unknown_unknown: \/usr\/bin\/llvm-ar[\s\S]+CC_wasm32_unknown_unknown: \/usr\/bin\/clang[\s\S]+npm run build/);
-  assert.match(ci, /ci-success:[\s\S]*needs:[\s\S]*- metadata-access/);
+  assert.match(entry, /--rebuild/);
+  assert.match(ci, /ci-success:[\s\S]*needs:[\s\S]*- ghcr-integration/);
 });
 
-test('发行必须校验 Worker 和 SQL 迁移，Apple Silicon 只交叉编译并留给本机运行', () => {
+test('只发布三平台源码产物，Apple Silicon 交叉编译后留给本机运行', () => {
   const release = readFileSync('.github/workflows/release-and-cache.yml', 'utf8');
   const ci = readFileSync('.github/workflows/ci.yml', 'utf8');
   const verify = readFileSync('.github/workflows/test-installer.yml', 'utf8');
-  assert.match(ci, /node test\/worker-preflight.mjs/);
-  assert.match(ci, /node scripts\/package-worker.mjs .*nixcache-worker.json/);
-  assert.match(ci, /name: release-binary-worker/);
-  assert.match(release, /gh release create[\s\S]*all-binaries\/nixcache-worker.json/);
-  assert.match(verify, /node actions\/worker\/install.mjs/);
-  assert.doesNotMatch(release + verify + ci, /macos-/i);
+  assert.match(release, /gh release create[\s\S]*nixcache-\{x86_64-linux,aarch64-linux,aarch64-darwin\}/);
+  assert.match(release, /node scripts\/verify-darwin.mjs all-binaries\/nixcache-aarch64-darwin/);
+  assert.match(verify, /runner: \[ubuntu-26.04, ubuntu-26.04-arm\]/);
+  assert.doesNotMatch(release + verify + ci, /macos-|worker|\bD1\b|cloudflare/i);
 });

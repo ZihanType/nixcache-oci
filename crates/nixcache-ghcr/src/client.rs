@@ -16,7 +16,7 @@ pub use deletion::{DeletionClient, PackageDeletionPreview};
 pub use index::IndexClient;
 pub use manifest::{FetchedOciArtifact, ManifestClient, SCHEDULING, TagList};
 pub use path::{PATH_PREFIX, PathCandidate, PathClient};
-pub use retention::{NarReclaimReport, NarReclaimStatus, RetentionClient, validate_nar};
+pub use retention::RetentionClient;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{

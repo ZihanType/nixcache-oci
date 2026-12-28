@@ -12,12 +12,6 @@ use crate::{
 pub const UPLOAD_LEDGER_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct NarArtifact {
-    pub manifest_digest: String,
-    pub compressed_size: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ManagedArchive {
     pub nar_digest: NarDigest,
     pub compressed_size: u64,

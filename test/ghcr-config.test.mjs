@@ -95,6 +95,18 @@ test('发布前拒绝已移除的目标标签，避免意外覆盖全局索引',
   assert.equal(check({ REMOVED_TARGET_TAG: '__unset__', NIXCACHE_TARGET_TAG: '' }).status, 1);
 });
 
+test('手动查询与存储盘点只使用 GHCR 只读身份', () => {
+  const yaml = readFileSync('.github/workflows/list-cache.yml', 'utf8');
+  assert.match(yaml, /packages: read/);
+  assert.match(yaml, /GITHUB_TOKEN: .*github.token/);
+  assert.doesNotMatch(yaml, /id-token|NIXCACHE_METADATA_URL/);
+  const report = readFileSync('actions/report/action.yml', 'utf8');
+  const inventory = report.split('        KIND: ')[1].split('inventory)')[0];
+  assert.match(inventory, /NIXCACHE_PUBLIC_KEY: .*inputs.public-key/);
+  assert.match(inventory, /NIXCACHE_REQUIRE_PRIVATE: 'true'/);
+  assert.doesNotMatch(inventory, /NIXCACHE_METADATA_URL/);
+});
+
 test('手动查询将筛选表达式按单个参数原样传递', () => {
   const yaml = readFileSync('.github/workflows/list-cache.yml', 'utf8');
   const script = yaml.split('      - name: Execute Query\n')[1].split('        run: |\n')[1];
@@ -102,7 +114,7 @@ test('手动查询将筛选表达式按单个参数原样传递', () => {
   const patterns = '*linux* "$HOME" $(echo abc)';
   const result = spawnSync('bash', ['-eu', '-c', 'nixcache() { printf "%s\\n" "$@"; }\n' + script], {
     encoding: 'utf8',
-    env: { MODE: 'filter', PATTERNS: patterns, SYSTEM: 'all', LIMIT: '50', GITHUB_SHA: 'sample', NIXCACHE_INPUT_ID_FILE: '/dev/null' },
+    env: { MODE: 'filter', PATTERNS: patterns, SYSTEM: 'all', LIMIT: '50' },
   });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(result.stdout.trim().split('\n'), [

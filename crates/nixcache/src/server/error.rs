@@ -3,7 +3,7 @@ use std::{io, net::AddrParseError};
 use nixcache_ghcr::OciError;
 use thiserror::Error;
 
-use crate::{metadata::MetadataError, options::CliError};
+use crate::options::CliError;
 
 #[derive(Clone, Copy, Error, Debug)]
 pub enum ProxyIndexError {
@@ -11,9 +11,6 @@ pub enum ProxyIndexError {
     Isolated,
     #[error("缓存索引校验失败，拒绝继续")]
     Integrity,
-
-    #[error(transparent)]
-    Metadata(#[from] MetadataError),
 
     #[error("GHCR 只读权限不可用，请核对初始化标记、网络和 read:packages 授权")]
     Archive,

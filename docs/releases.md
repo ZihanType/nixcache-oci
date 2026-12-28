@@ -1,8 +1,15 @@
 # 工具发行与消费
 
-发行产物包括三个平台的 `nixcache`、Rust Worker 与配套 D1 迁移。稳定标签指向包含已验证产物清单的提交，`release-manifest.json` 的 `version` 记录编译这些产物的源码提交。
+发行产物包括三个平台的 `nixcache`。稳定标签指向包含已验证产物清单的提交，`release-manifest.json` 的 `version` 记录编译这些产物的源码提交。
 
 ## 变更记录
+
+### v14.0.0
+
+- 构建期间向私有 GHCR 上传归档和路径清单。每个平台交付加密回执，统一提交分片索引和上传时间账本。增量或完整验收与上传、复用报告并行，共用冻结的发布记录。
+- 个人代理只需独立的 GHCR 只读 PAT 和缓存签名公钥。支持固定快照、无交互读取凭据、分段下载和断点续传。存储盘点也直接核实 GHCR 生产快照。
+- 单台 Linux Runner 可从路径清单重建索引并统一续期三天。私有归档故障按共享正文或单独清单隔离，回收保护所有平台的有效引用。
+- 移除 Worker、D1、设备注册、旧元数据备份、复用登记模式和 Cloudflare 用量统计。旧部署须先按[首次切换](adr/0038-return-to-ghcr-publication.md#首次切换)执行独立迁移和双平台完整验收。仅一次性导出调用 v13.0.4，不能直接用新工具重置旧包。
 
 ### v13.0.4
 
@@ -39,24 +46,24 @@
 
 从 v12.0.1 升级时先排空旧工作流，确认本轮独立加密备份可用，再原地应用迁移 0013 至 0020。同步固定通用 Action、Worker 和原生工具，避免混用不同版本的回执和快照。保留现有归档、时间账本和个人设备授权。批量登记回归时用 `nixcache reuse-mode` 切回逐项处理，勿降级到无法识别隔离状态的旧版。
 
-- 私有复用预检在途上限从两批调至四批，每批六项、首项等待上限 5 ms。即时发布保持两批上限。见[云端对照](../crates/nixcache-worker/README.md#云端登记参数)。
-- 应用 D1 迁移 `0020_recovered_faults.sql` 并同步更新工具、Worker 和独立修复工作流，支持[维护结束后手动补建清单](recovery.md#重新开放后补建清单)，保留原时间账本和隔离证据。
+- 私有复用预检在途上限从两批调至四批，每批六项、首项等待上限 5 ms。即时发布保持两批上限。见[云端对照](https://github.com/ZihanType/nixcache-oci/blob/v13.0.4/crates/nixcache-worker/README.md#云端登记参数)。
+- 应用 D1 迁移 `0020_recovered_faults.sql` 并同步更新工具、Worker 和独立修复工作流，支持[维护结束后手动补建清单](https://github.com/ZihanType/nixcache-oci/blob/v13.0.4/docs/recovery.md#重新开放后补建清单)，保留原时间账本和隔离证据。
 - 新产物与探针在发布前复用导出时核实的受控清单，完整下载并验签后无需额外 HEAD。修复清单写入成功但按标签不可读时仍可能发布的问题。当前尝试的已有依赖由快照统一核对，旧回执仍在沿用前实际检查归档。
-- 管理员可用 [`nixcache reuse-mode`](operations.md#在线切换复用登记) 在线查询、关闭和恢复批量登记。先应用 `0018_reuse_policy.sql` 并同步更新 Worker 与工具。
+- 管理员可用 [`nixcache reuse-mode`](https://github.com/ZihanType/nixcache-oci/blob/v13.0.4/docs/operations.md#在线切换复用登记) 在线查询、关闭和恢复批量登记。先应用 `0018_reuse_policy.sql` 并同步更新 Worker 与工具。
 - 整轮取消时使用 `nixcache publish-close --cancel`，拒绝迟到的续期。正常关轮保留未交付回执平台的有效发布和登记，重跑时按原尝试核实旧回执。部署前应用 D1 迁移 `0015_cancel_round.sql`，同步更新客户端、Worker 和收尾 Action。
-- [免费额度报告](usage.md)按整次运行、尝试和 UTC 日对照匿名阶段成本与 GraphQL 实测。独立验收支持固定截止时间、延迟复查和单独的只读账单核对。部署完成后回读日志、追踪和外发设置。
-- 应用 D1 迁移 `0017_archive_restore.sql` 并同步更新原生工具和 Worker 后，受信构建可以[补传确证缺失的正文](../crates/nixcache-worker/README.md#受信构建补传正文)。重新压缩的不同归档独立发布，原验收快照不变。
+- [免费额度报告](https://github.com/ZihanType/nixcache-oci/blob/v13.0.4/docs/usage.md)按整次运行、尝试和 UTC 日对照匿名阶段成本与 GraphQL 实测。独立验收支持固定截止时间、延迟复查和单独的只读账单核对。部署完成后回读日志、追踪和外发设置。
+- 应用 D1 迁移 `0017_archive_restore.sql` 并同步更新原生工具和 Worker 后，受信构建可以[补传确证缺失的正文](https://github.com/ZihanType/nixcache-oci/blob/v13.0.4/crates/nixcache-worker/README.md#受信构建补传正文)。重新压缩的不同归档独立发布，原验收快照不变。
 - D1 迁移 `0016_dependency_isolation.sql` 将已有和新增的归档隔离扩展到所有平台的直接及间接引用方，按剩余缺口逐步恢复可见性。同步升级 Worker 和原生客户端。代理下载遇到缺失时立即刷新，内存命中期限仍默认 300 秒。
-- [独立修复工作流](operations.md#独立复核缺失归档)核实加密诊断、原快照及现有归档，隔离共用缺失归档的路径。部署时配置独立的 `NIXCACHE_REPAIR_WORKFLOW_REF` 并应用 D1 迁移 `0014`。
+- [独立修复工作流](https://github.com/ZihanType/nixcache-oci/blob/v13.0.4/docs/operations.md#独立复核缺失归档)核实加密诊断、原快照及现有归档，隔离共用缺失归档的路径。部署时配置独立的 `NIXCACHE_REPAIR_WORKFLOW_REF` 并应用 D1 迁移 `0014`。
 - `nixcache snapshot repair` 验证原正文后自动补建缺失的受控清单。独立修复作业需要 `packages: write`，验收仍只读。补建不发送 NAR，不更改归档身份和保留期限。
-- 应用迁移 `0019_snapshot_retry.sql` 并同步升级 Worker、原生工具及工作流，允许相同归档身份恢复后在原冻结窗口内[自动只读复验一次](operations.md#修复后自动复验)。新压缩身份须在新一轮构建中验收。
+- 应用迁移 `0019_snapshot_retry.sql` 并同步升级 Worker、原生工具及工作流，允许相同归档身份恢复后在原冻结窗口内[自动只读复验一次](https://github.com/ZihanType/nixcache-oci/blob/v13.0.4/docs/operations.md#修复后自动复验)。新压缩身份须在新一轮构建中验收。
 - 构建代理在构建期间批量登记私有复用和官方证明，整轮续期采用已核实的批次。新归档仍即时核实和发布，已有归档在快照验收时集中核对。先应用增量迁移 `0013_reuse_batches.sql`，同步更新原生客户端和 Worker。保留现有条目、归档和设备令牌。
-- [独立加密备份](recovery.md)保留隔离范围、原始期限和故障依据。恢复时重新核实存活归档和引用，缺失的归档及其引用方保持隔离。旧备份也执行相同检查。同步更新 Worker 与原生恢复工具。
-- CI 代理在[登记目标](operations.md#登记-ci-构建通知)时核对清单摘要，并行遍历派生图和加载验签索引。复用本机已有路径及已验签的覆盖率基线，分别报告构建前准备总耗时、遍历和加载耗时。
+- [独立加密备份](https://github.com/ZihanType/nixcache-oci/blob/v13.0.4/docs/recovery.md)保留隔离范围、原始期限和故障依据。恢复时重新核实存活归档和引用，缺失的归档及其引用方保持隔离。旧备份也执行相同检查。同步更新 Worker 与原生恢复工具。
+- CI 代理在[登记目标](https://github.com/ZihanType/nixcache-oci/blob/v13.0.4/docs/operations.md#登记-ci-构建通知)时核对清单摘要，并行遍历派生图和加载验签索引。复用本机已有路径及已验签的覆盖率基线，分别报告构建前准备总耗时、遍历和加载耗时。
 - 两级验收按压缩摘要合并各平台的私有归档，逐路径验签，分别核对正文和受控清单。公开摘要报告检查量、实际下载量和故障分类，加密诊断绑定原快照及故障归档。
-- Worker 部署配置保留调用日志和 10% 的请求追踪，隐藏 URL 查询参数。采样设置及核对方法见[运行手册](operations.md#worker-日志与追踪)。
+- Worker 部署配置保留调用日志和 10% 的请求追踪，隐藏 URL 查询参数。采样设置及核对方法见[运行手册](https://github.com/ZihanType/nixcache-oci/blob/v13.0.4/docs/operations.md#worker-日志与追踪)。
 - 构建代理在收尾时沿用本轮已核实的私有发布和官方证明，同时检查完整捕获集合。修复归档上传响应丢失且另一平台抢先发布时，本机上传被误计为复用、轻量验收漏下载的问题。
-- 增加[构建阶段和远端操作计量](operations.md#构建观测与免费额度)。随 Worker 响应汇总 D1 实际查询及读写行，按请求记录 GHCR 清单、正文检查与下载，分列探针之外的上传、补漏与实际复制。缺失计量标未知，无需迁移。
+- 增加[构建阶段和远端操作计量](https://github.com/ZihanType/nixcache-oci/blob/v13.0.4/docs/operations.md#构建观测与免费额度)。随 Worker 响应汇总 D1 实际查询及读写行，按请求记录 GHCR 清单、正文检查与下载，分列探针之外的上传、补漏与实际复制。缺失计量标未知，无需迁移。
 
 ### v12.0.1
 
@@ -67,11 +74,11 @@
 
 ### v12.0.0
 
-- 切换到独立的 Rust Worker 和 D1。删除旧 GHCR 分片、Merkle 树、在线索引和账本的读写。停写后按[原名重建手册](operations.md#从旧版切换)清空旧包并重新验收，旧云资源保留。
+- 切换到独立的 Rust Worker 和 D1。删除旧 GHCR 分片、Merkle 树、在线索引和账本的读写。停写后按[原名重建手册](https://github.com/ZihanType/nixcache-oci/blob/v13.0.4/docs/operations.md#从旧版切换)清空旧包并重新验收，旧云资源保留。
 - 原生代理在构建时上传、验签并发布已就绪的闭包，收尾时校验回执和续期。验收通过冻结的原始快照只读重试。个人设备另需元数据只读令牌。
 - 发行清单同时锁定工具版本、源码提交和 Worker 包。升级时同步固定 Action、原生客户端、Worker 和迁移的版本。
 
-- 增加 [独立加密备份及受控恢复](recovery.md)，两种恢复方式都作废所有旧设备令牌，重签并完成验收后才能开放。
+- 增加 [独立加密备份及受控恢复](https://github.com/ZihanType/nixcache-oci/blob/v13.0.4/docs/recovery.md)，两种恢复方式都作废所有旧设备令牌，重签并完成验收后才能开放。
 - 分开统计构建前覆盖、同轮跨机复制和重跑复用，记录构建期间的实际上传量、传输重叠和收尾耗时。存储盘点由 D1 与 GHCR 共同核对，`nixcache usage` 独立报告 Cloudflare 账户与项目的免费额度用量。
 - `nixcache init` 仅向 GHCR 写入固定空标记。初始化和发布都要核实包归属、私有可见性和匿名拉取遭拒。关闭 `NIXCACHE_REQUIRE_PRIVATE` 不能跳过写入保护。
 - 原名重建的 `delete-package --dry-run` 在本机列出版本和标签。执行时必须提供同一份预览的确认值，目标或范围变化时停止，空包跳过删除。
@@ -153,7 +160,7 @@
 
 ### v6.0.0
 
-- 索引升级为 v10，按 32 片存储。一次提交根索引、独立账本层和内容分片。按[切换流程](operations.md#从旧版切换)清空旧包、原名重建，所有调用方和 Worker 一起升级。
+- 索引升级为 v10，按 32 片存储。一次提交根索引、独立账本层和内容分片。按[切换流程](https://github.com/ZihanType/nixcache-oci/blob/v13.0.4/docs/operations.md#从旧版切换)清空旧包、原名重建，所有调用方和 Worker 一起升级。
 - 新增 `nixcache artifact`，支持加密回执、报告和诊断，使用本地凭据库和密码加密备份。Action 通过 `artifact-key` 和 `input-id-file` 接收密钥与输入文件，上传计量按任务匹配。
 - 代理启动时刷新索引，同机捕获复用元数据。Worker 按目标和凭据复用客户端，仅在明确缺失时向官方缓存回源。
 - 无变化的 GC 跳过提交。超过 72 小时的受控无标签历史版本和 NAR 共用删除上限。盘点按请求完成顺序补入工作。
@@ -170,7 +177,7 @@
 ### v5.0.0
 
 - 新增 `nixcache init` 和 `actions/init`。新缓存包首次使用前单独初始化一次，重复执行保留现有索引和账本。v4 缓存无需迁移或清空。
-- 移除 `capture --prepare-private` 和普通捕获时的隐式建包。调用方移除逐次准备任务，新包按[初始化手册](operations.md#初始化缓存包)操作。初始化计量在独立工作流里沿用 `report` 的 `prepare-step`。
+- 移除 `capture --prepare-private` 和普通捕获时的隐式建包。调用方移除逐次准备任务，新包按[初始化手册](https://github.com/ZihanType/nixcache-oci/blob/v13.0.4/docs/operations.md#初始化缓存包)操作。初始化计量在独立工作流里沿用 `report` 的 `prepare-step`。
 - Worker 本地开发和 CI 运行时验证改用 Cloudflare CLI 的 `cf dev` 和 Cloudflare Vite 插件。发行包仍包含 `worker-build` 生成的 `build/` 目录。
 - 工具和 Worker 共用仓库根目录的 [`release-manifest.json`](../release-manifest.json)。安装验收和清单提交都会核对候选清单的源码提交。
 - 移除 Nix 打包、示例和手动查询本仓库构建结果的 `outputs` 选项。其他项目仍可使用 `nixcache list --flake-path` 配合 `--attributes` 查询构建结果。
@@ -178,7 +185,7 @@
 
 ### v4.0.0
 
-- 各平台共用一个生产索引。新格式不读取旧版缓存，也不会自动删除旧数据，详见[操作手册](operations.md#从旧版切换)。
+- 各平台共用一个生产索引。新格式不读取旧版缓存，也不会自动删除旧数据，详见[操作手册](https://github.com/ZihanType/nixcache-oci/blob/v13.0.4/docs/operations.md#从旧版切换)。
 - 将 `nixcache-builder` 和 `nixcache-proxy` 合并为 `nixcache`。Nix 软件包统一为 `nixcache` 和 `nixcache-bin`。
 - 将 Action 集中到 `actions/<名称>/`，移除根 Action 和 `build`、`setup`、`list`、`purge` 四个入口。命令行保留 `nixcache list` 条件查询。
 
@@ -189,7 +196,6 @@
 | x86_64-linux | `nixcache-x86_64-linux` |
 | aarch64-linux | `nixcache-aarch64-linux` |
 | aarch64-darwin | `nixcache-aarch64-darwin` |
-| Rust Worker 与 D1 迁移 | `nixcache-worker.json` |
 
 在工作流中用完整发行标签选择 Action 及其配套工具。`actions/install` 通过 Node.js 26 读取同版清单，按当前平台校验 PATH 中的 `nixcache`。SHA-256 匹配时复用并输出 `installed=false`。工具缺失、不可读或校验不符时下载到独立目录，校验通过后才设置执行权限、加入 PATH 并输出 `installed=true`。两种情况都通过 `bin-path` 返回工具目录。安装过程不调用 Nix。
 
@@ -198,10 +204,17 @@
 1. 在维护分支完成格式化、Clippy、依赖更新和功能修复；功能修复与回归测试一同提交。
 2. Rust 检查可以在本机执行。CI 验证原生工具、Loom、安装器和 OCI 集成，并用真实 Nix 检查缓存的读写与签名。
 3. 推送 main 后，[发行工作流](../.github/workflows/release-and-cache.yml) 再次通过质量门禁，在 Linux 上生成全部产物。Linux x86_64 工具复用质量门禁的产物。Apple Silicon 工具必须通过静态检查，构建失败或产物缺失时停止发布。
-4. 发布不可覆盖的 `bin-<源码提交>` 预发行产物。清单的 `release` 对应 CLI 版本，`version` 是源码提交，`nixcache` 和 `worker` 记录固定仓库中的 URL 和 SHA-256。Linux x86_64 和 ARM64 分别读取候选清单，在禁用 Nix 的环境中下载、校验并运行工具，核对 Worker 内容、版本和全部迁移。两者都成功后，机器人才提交同一份清单。
-5. 在清单提交上运行 `git diff --exit-code (jq -r .version release-manifest.json) HEAD -- . ':(exclude)release-manifest.json'`。核对发行运行和真实 Apple Silicon 验证成功后，于此提交创建稳定标签和 GitHub Release。任何失败均保留现有稳定标签。
+4. 发布不可覆盖的 `bin-<源码提交>` 预发行。机器人从三份真实资产生成候选清单。`release` 是 CLI 版本，`version` 是 40 位源码提交，`nixcache` 按平台记录 URL 和 SHA-256 SRI。Linux x86_64 和 ARM64 分别在禁用 Nix 的环境中下载、校验并运行工具，两者通过后才能将清单单独提交到 main。
+5. 核对清单和源码提交之间只有该文件变化。重新下载全部三份资产并复算摘要，在 Apple Silicon 本机按下文运行实际发行件。全部通过后，才在清单提交创建稳定标签和 GitHub Release。预发行和带 `[skip ci]` 的清单提交不会自动创建稳定发行。
+6. 公共工作流的 Action 与私有配置的 Flake 输入固定到同一稳定标签。仅更新对应的锁节点，核实锁定提交等于清单提交。首次切换前维持旧版服务，等迁移和验收完成再恢复新调度。
 
-发行验证只操作临时 D1 与回环服务。带 `test-ghcr` 的测试程序不能作为正式工具。部署使用清单中同一源码提交的预编译 Wasm、入口和 SQL，cf 根据部署方的公开绑定构建并预检，禁止自动建库。
+在真实资产可用前，源码版本可以领先仓库中上次生成的清单。此时使用源码构建验证，不能拿旧清单安装新版，不能用测试版或手填摘要替代实际发行件。标签发布前在清单提交核对以下条件。
+
+```fish
+set -l revision (jq -er .version release-manifest.json)
+git diff --exit-code "$revision" HEAD -- . ':(exclude)release-manifest.json'
+and jq -e '.release == "14.0.0" and (.nixcache | keys) == ["aarch64-darwin","aarch64-linux","x86_64-linux"]' release-manifest.json
+```
 
 ## 在 Linux 构建 Apple Silicon 工具
 
@@ -258,6 +271,6 @@ main 和临时验证分支在任务成功后用运行编号和尝试编号保存
 
 ## 传输与验收
 
-受控 NAR 清单的归档描述符按 `OciReadLimits.max_streamed_blob_bytes` 校验，默认上限为 16 GiB。配置和普通元数据仍使用 64 MiB 的缓冲上限。`NIXCACHE_METADATA_CACHE_DIR` 只保存按摘要校验的不可变 OCI 清单副本。可变标签、包版本和 D1 状态实时读取。
+受控 NAR 清单的归档描述符按 `OciReadLimits.max_streamed_blob_bytes` 校验，默认上限为 16 GiB。配置和普通元数据仍使用 64 MiB 的缓冲上限。`NIXCACHE_METADATA_CACHE_DIR` 只保存按摘要校验的不可变 OCI 清单副本。可变标签和包版本实时读取。
 
-`NIXCACHE_UPLOAD_JOURNAL` 指定上传请求计量文件，按 HTTP 客户端实际消费的请求体计入重试。HEAD 命中记零，缺失结束记录标记为不完整。上传量与存储净增量分开统计。发布延迟、复用率、回收和用量见[操作手册](operations.md#构建观测与免费额度)。
+`NIXCACHE_UPLOAD_JOURNAL` 指定上传请求计量文件，按 HTTP 客户端实际消费的请求体计入重试。HEAD 命中记零，缺失结束记录标记为不完整。上传量与存储净增量分开统计。候选核实延迟、复用率和实际请求见[操作手册](operations.md#构建观测)。

@@ -19,7 +19,6 @@ const systems = ['x86_64-linux', 'aarch64-linux', 'aarch64-darwin'];
 const manifest = {
   version: revision,
   release,
-  worker: entry('nixcache-worker.json'),
   nixcache: Object.fromEntries(systems.map(system => [system, entry('nixcache-' + system)])),
 };
 writeFileSync('release-manifest.json', JSON.stringify(manifest, null, 2) + '\n');

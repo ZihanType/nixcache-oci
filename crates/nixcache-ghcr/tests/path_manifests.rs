@@ -1,6 +1,9 @@
+use std::collections::BTreeSet;
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use nixcache_ghcr::{
     ContentDigest, IndexEntry, MockRouterTransport, NarDigest, NarInfoMeta, OciClient, ZstdCodec,
+    client::PathCandidate,
 };
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{Value, from_str, json, to_string};
@@ -71,33 +74,30 @@ async fn recovers_long_signed_narinfo_without_any_index_or_ledger() {
 }
 
 #[tokio::test]
-async fn legacy_manifests_are_read_only_and_cannot_claim_path_bindings() {
+async fn legacy_manifest_cannot_supply_path_metadata_or_trigger_a_write() {
     let router = MockRouterTransport::default();
     let oci = client("test/cache", router.clone());
-    let digest = NarDigest::new_sha256(&"1".repeat(64)).unwrap();
-    let legacy = oci
-        .retention()
-        .ensure_nar(&digest, 42, false)
-        .await
-        .unwrap();
-    let expected = NarDigest::parse(&legacy.manifest_digest).unwrap();
-    assert!(
-        oci.retention()
-            .present_manifest(&digest, 42, &expected)
-            .await
-            .unwrap()
-    );
-    let tag = format!("nixcache-nar-{}", "1".repeat(64));
+    // 旧版按压缩摘要共享清单，没有 Store 路径或归属签名。
+    let hex = "1".repeat(64);
+    let tag = format!("nixcache-nar-{hex}");
+    let raw = json!({
+        "schemaVersion": 2,
+        "mediaType":"application/vnd.oci.image.manifest.v1+json",
+        "config":{"mediaType":"application/vnd.oci.image.config.v1+json",
+                  "digest":ContentDigest::from_bytes(b"{}").to_string(),"size":2},
+        "annotations":{"org.nixos.nixcache.managed":"nar-v1"},
+        "layers":[{"mediaType":"application/vnd.nixcache.nar.v1",
+                   "digest":format!("sha256:{hex}"),"size":42}]
+    })
+    .to_string();
+    for tags in [BTreeSet::new(), BTreeSet::from([tag.clone()])] {
+        assert!(matches!(
+            oci.paths().candidate(&raw, &tags, "fixture:unused"),
+            PathCandidate::Other
+        ));
+    }
     assert!(oci.paths().read(&tag, "fixture:unused").await.is_err());
-    router.stored_manifests.remove_sync(&tag);
-    let puts = router.put_requests.len();
-    assert!(
-        oci.retention()
-            .restore_manifest(&digest, 42, &expected)
-            .await
-            .is_err()
-    );
-    assert_eq!(router.put_requests.len(), puts, "旧清单丢失时禁止重建");
+    assert!(router.put_requests.is_empty() && router.delete_requests.is_empty());
 }
 
 #[tokio::test]

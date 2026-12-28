@@ -39,8 +39,8 @@ pub use backend::{
     canonical_repository,
 };
 pub use client::{
-    BlobClient, DeletionClient, FetchedOciArtifact, IndexClient, ManifestClient, NarReclaimReport,
-    NarReclaimStatus, OciClient, PackageDeletionPreview, RetentionClient, TagList, validate_nar,
+    BlobClient, DeletionClient, FetchedOciArtifact, IndexClient, ManifestClient, OciClient,
+    PackageDeletionPreview, RetentionClient, TagList,
 };
 pub use codec::{DEFAULT_ZSTD_COMPRESSION_LEVEL, DecodedIndex, IndexCodec};
 pub use error::{OciError, TokenError, TransportError};

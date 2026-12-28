@@ -22,7 +22,6 @@ async fn run(cmd: &mut Command) -> Result<String, BuilderError> {
 
 async fn run_to(cmd: &mut Command, stdout: Stdio) -> Result<String, BuilderError> {
     for key in [
-        "CLOUDFLARE_API_TOKEN",
         "NIXCACHE_ARTIFACT_KEY",
         "NIXCACHE_SIGNING_KEY_FILE",
         "GITHUB_TOKEN",
@@ -279,22 +278,3 @@ pub(crate) async fn verify(
 
 // 沿用生产索引分页上限，避免全库路径超过命令行参数长度。
 const VERIFY_BATCH: usize = 64;
-
-/// 灾后没有可复用的回执和探针，要求重新取得所有存活路径的正文并通过 Nix 验签。
-pub(crate) async fn verify_paths(
-    paths: &[String],
-    individual: &[String],
-    from: &str,
-    key: &str,
-) -> Result<(), BuilderError> {
-    let dest = tempdir()?;
-    let to = &destination(&dest);
-    let key = format!("{key} {OFFICIAL_KEY}");
-    for path in individual {
-        restore_one(from, &key, path).await?;
-    }
-    for batch in paths.chunks(VERIFY_BATCH) {
-        copy_batch(batch, from, to, &key, false).await?;
-    }
-    Ok(())
-}

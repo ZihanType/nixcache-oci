@@ -72,38 +72,13 @@ function render(){
       const panel=add(main,'article');
       add(panel,'b',sample(r)+' · '+r.platform+' · 输入组 '+fmt(r.inputGroup)+' · 缓存组 '+fmt(r.cacheGroup));
       add(panel,'p','构建 '+ms(r.buildMs)+'，期间上传 '+fmt(r.uploadBytes,bytes)+'，传输重叠 '+ms(r.overlapMs)+'，收尾 '+ms(r.finishMs));
-      add(panel,'p','可读延迟 P50 / P99　'+ms(r.latencyP50Ms)+' / '+ms(r.latencyP99Ms)+'，已知 '+r.known+'，未知 '+r.unknown);
+      add(panel,'p','候选核实延迟 P50 / P99　'+ms(r.latencyP50Ms)+' / '+ms(r.latencyP99Ms)+'，已知 '+r.known+'，未知 '+r.unknown);
     }
   }
   if(data.uploads.length||data.inventory.length){
     const g=group('全局传输与存储');
     graph(g,data.uploads.filter(between),'每日上传量',r=>r.bytes,bytes,blue);
     graph(g,data.inventory.filter(between),'每日最近可核算占用',r=>r.bytes,bytes,teal);
-  }
-  if(data.usage?.some(between)){
-    add(main,'h2','Cloudflare 免费额度');
-    add(main,'p','按每日 100000 请求、5000000 读行、100000 写行和 500 MB 账户观测摄入折算，摄入日常目标 250 MB。整次运行、尝试和自然日可能重叠。CPU 分位数不能保证每次调用都在 10 ms 内。D1 存储按账户 5 GB 和项目单库 500 MB 折算，汇总近 24 小时各观测库的最新样本。采样可能延迟，实时总量和剩余额度未知。');
-    const quota=(n,p,f)=>fmt(n,f)+' ('+fmt(p,v=>v>0&&v<0.01?'<0.01%':rate(v))+')';
-    const storage=s=>{
-      if(!s)return '未知';
-      const when=s.earliest===s.latest?s.latest:s.earliest+' 至 '+s.latest;
-      return quota(s.bytes,s.percent,bytes)+'，'+s.databases+' 库，采样于 '+when;
-    };
-    for(const r of data.usage.filter(between)){
-      const panel=add(main,'article');
-      add(panel,'b',sample(r));
-      for(const [label,w] of [['整次运行',r.fullRun],['本次尝试',r.round],['UTC 当日',r.daily]]){
-        if(!w)continue;
-        add(panel,'p',label+'　'+w.start+' 至 '+w.end+' · '+ms(w.durationMs));
-        for(const [name,x] of [['账户',w.account],['项目',w.project]]){
-          const cpu=x.requests===0?'无样本':ms(x.cpuP50Ms)+' / '+ms(x.cpuP99Ms);
-          add(panel,'p',name+'　请求 '+quota(x.requests,x.requestsPercent)+'，CPU P50 / P99 '+cpu+
-            '，D1 查询 '+fmt(x.queries)+'，读 '+quota(x.rowsRead,x.rowsReadPercent)+'，写 '+quota(x.rowsWritten,x.rowsWrittenPercent)+
-            (w===r.daily?'，D1 存储样本 '+storage(x.storageSample):''));
-          if (w===r.daily && name==='账户') add(panel,'p','账户共享观测摄入 '+quota(x.ingestionBytes,x.ingestionPercent,bytes));
-        }
-      }
-    }
   }
   if(!main.childElementCount && !data.retention.length)add(main,'p','当前查询范围内没有可用的观测记录。');
   if(data.retention.length){

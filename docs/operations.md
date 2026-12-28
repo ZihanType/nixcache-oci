@@ -1,8 +1,8 @@
 # 缓存操作手册
 
-本文适用于 v13.0.4。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
+本文适用于 v14.0.0。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
 
-[缓存元数据备份与恢复](recovery.md)涵盖独立加密备份、时间点回退、设备重签和维护中验收。
+按[恢复手册](recovery.md)区分提交中断、单个归档损坏、索引丢失和首次迁移。
 
 ## 配置目标和签名
 
@@ -11,23 +11,13 @@
 - 启动构建代理时传入 `actions/proxy` 的 `signing-key`，原生代理使用 `NIXCACHE_SIGNING_KEY_FILE`。将可信 Nix 公钥独立存放在 `NIXCACHE_PUBLIC_KEY` 中，发布和验收均使用这份配置。读取端也需要配置可信公钥。不要从待验收回执中取出公钥并直接信任。
 - 初始化、捕获、发布和回收始终核实私有性，省略 `NIXCACHE_REQUIRE_PRIVATE` 或设为 `false` 也不能绕过写入保护。
 
-## 部署元数据服务
+## 配置工作流
 
-1. 先核对[发行清单](releases.md#验证与发布顺序)。调用方使用单独的 `workflow_dispatch` 工作流，限受信主分支，与构建、GC、备份和初始化共用同一个工作流级互斥组。旧云资源保持原状。部署只需 `contents: read`、`actions: read`、`id-token: write`。管理员令牌只传给部署 Action，构建、维护和备份均不接收。
-2. 首次由管理员确认账号、workers.dev 子域和旧资源，使用锁定的 cf 单独执行 `cf d1 create --name nixcache-metadata`。记录该库 UUID。Worker 和 D1 都叫 `nixcache-metadata`。目标为 `https://nixcache-metadata.<子域>.workers.dev`。旧 Worker、旧域名和旧库不得复用。只允许首迁移使用尚无应用表的新库。库已有内容且服务缺失时停止，先由管理员核对中断原因和备份。
-3. 将[公开绑定](../crates/nixcache-worker/README.md#接入受信工作流)设为部署作业的环境变量。工作流引用须带仓库、文件名和完整分支引用。使用 Node.js 26 和 `ZihanType/nixcache-oci/actions/worker@v13.0.4`，传入 `account-id`、`api-token`。令牌仅限目标账号的 D1 元数据、读写和 Worker 脚本读写。默认 `operation: inspect` 先验证 SHA-256、版本、Wasm 和 SQL，运行 `cf build`、启动检查、禁止建库的预部署和两轮本地迁移，再只读确认远端数据库、服务名、域名、绑定及维护状态。读取成功不能证明写权限。
-4. 在同一作业内，若输出 `fresh` 为 `false`，须先调用[备份 Action](recovery.md#备份)并等待上传。随后再次调用部署 Action，指定 `operation: deploy`，将首次输出传给 `expected-fresh`，现有库还要把备份的 `artifact-id` 传给 `backup-id`。重跑时重新备份。无法确认备份、存在任何 Worker Secret、恢复会话未结束、库归属或任一绑定不符时中止。
-5. 远端迁移成功后须无待执行脚本，零行更新必须成功以确认 D1 写权限。复核维护标记后运行 `cf deploy --prebuilt --no-provision`。核对正式域名已启用、预览已关闭、绑定和迁移与清单一致。真实匿名读取必须返回 401，同一部署身份的 OIDC 备份读取必须成功。首次部署传入 `nixcache backup --output <临时加密附件> --expect-empty`，以退出状态确认备份中没有路径。任一验证失败均保持调度暂停，禁止继续删包、初始化或发放设备令牌。
+先核对[发行清单](releases.md#验证与发布顺序)。构建、预热、迁移、修复、回收和重建共享工作流级互斥组。按仓库授权触发来源，核对受信工作流、调用者、输入身份和运行尝试。需要限制分支时，在调用方按远程引用核对，勿把私有分支名写入公开载荷。构建前运行 `nixcache check-scheduling`，调度暂停时停止。
 
-### 本机管理员部署
+两个平台在各自 Runner 并行构建。每个平台一次登记同机全部配置，共用 Store。普通提交、私有派发、手动执行和每四小时预热都走同一发布流程。定时任务还需检查当日完整验收是否成功，按[验收规则](#选择验收级别)补验。
 
-若 CI 的 Cloudflare 令牌缺少权限，先关闭调度并排空旧任务，确认仅一名管理员在操作。检出已验证的工具发行标签，设置相同的公开绑定和 `CLOUDFLARE_ACCOUNT_ID`，使用本机已授权的 cf 登录。不要导出 OAuth 凭据或覆盖 API 地址。以下入口同样校验正式发行件并执行临时迁移和远端预检。
-
-```fish
-bash actions/worker/admin.sh inspect
-```
-
-仅当检查确认为独立空库时执行 `env EXPECTED_FRESH=true bash actions/worker/admin.sh deploy`。已有库须在停写后单独执行受信主分支的手动备份，等上传成功并核对本次附件。设置备份来源 `GITHUB_REPOSITORY`、`GITHUB_RUN_ID`、`GITHUB_RUN_ATTEMPT` 和 `BACKUP_ID`，在一小时内执行 `env EXPECTED_FRESH=false bash actions/worker/admin.sh deploy`。使用已登录的 `gh` 核对来源。完成后单独核实匿名拒绝和手动备份读取，禁止跳过线上验收或手动清除维护标记。
+只给构建代理签名私钥。发布、初始化、修复与回收按操作分配包写入权限。验收和独立盘点只读包，上传与复用报告只需读取运行及加密附件。密钥和执行凭据仅传给实际使用的步骤。
 
 ## 初始化缓存包
 
@@ -39,7 +29,7 @@ permissions:
   packages: write
 steps:
   - name: 初始化缓存
-    uses: ZihanType/nixcache-oci/actions/init@v13.0.4
+    uses: ZihanType/nixcache-oci/actions/init@v14.0.0
     env:
       NIXCACHE_REQUIRE_PRIVATE: 'true'
     with:
@@ -47,9 +37,9 @@ steps:
       metrics: 'true'
 ```
 
-普通构建不负责建包。遇到缺包或缺初始化标记，先确认目标和权限。只有确认是新缓存或初始化未完成，才运行 [init](../actions/init/action.yml)。详见 [ADR-0028](adr/0028-store-cache-metadata-in-d1.md)。
+普通构建不负责建包。遇到缺包或缺初始化标记，先确认目标和权限。只有确认是新缓存或初始化未完成，才运行 [init](../actions/init/action.yml)。详见 [ADR-0038](adr/0038-return-to-ghcr-publication.md#空包初始化与提交)。
 
-首次建包只写入 `nixcache-initialized` 标记。它的配置和唯一的内容层都引用 `{}`，不含仓库来源、构建信息、索引或账本。已有标记只做校验。若已有版本且没有新标记，请先核对是否尚未完成原名重建。禁止覆盖或清空旧数据。
+首次建包先写入 `nixcache-initialized` 标记。它的配置和唯一的内容层都引用 `{}`，不含仓库来源或构建信息。确认包私有、拒绝匿名拉取且仅有该标记后，创建空索引和账本。已有生产快照只做校验，缺少索引层或账本时按[恢复手册](recovery.md)处理。禁止覆盖或清空旧数据。
 
 工具从 GitHub Packages 核对归属、包名、类型和 Private 可见性，再用当前凭据读取标记、用独立匿名客户端尝试同一次拉取。首次收到 Bearer 认证质询时仍须尝试匿名获取令牌。匿名可读、认证服务故障、未知可见性、标记损坏或缺失都会阻止上传。初始化成功后，发布方仍会重新检查。
 
@@ -112,7 +102,7 @@ SSH 验证用 `nixcache artifact decrypt --non-interactive receipt.enc --output 
 
 构建代理收尾失败时，受保护的会话文件 `capture-failure.json` 记录失败阶段、排空及本地查询耗时、核实缺口和未匹配上传数量。捕获 Action 仅在加密诊断中追加 `captureFailure` 对象，不在公开日志输出。缺少本地证明的图外项计入 `unproven`，受影响的引用方也计入 `missing`。`proofs` 另列查询数量、验签通过数、不可用数、无效证明和内容冲突数。没有完整回执时，仍核对独立分支和整轮续期。
 
-对涉及私有材料的 Action 传入 `artifact-key: ${{ secrets.NIXCACHE_ARTIFACT_KEY }}`。构建输入、平台回执、发布计划、未提交凭据和发布记录均加密保留两天，GC 明细和失败诊断加密保留七天，公开用量和上传汇总、加密存储盘点和加密观测记录保留 30 天。用 `nixcache artifact seal inputs` 与 `nixcache artifact open inputs` 传递构建输入，标识仅保存在 Runner 本地文件中。构建及统一发布的请求体身份和消费时间只进入加密计量日志。远端操作明细留在 Runner 的私有文件中。
+对涉及私有材料的 Action 传入 `artifact-key: ${{ secrets.NIXCACHE_ARTIFACT_KEY }}`。构建输入、平台回执、发布计划、未提交凭据和发布记录均加密保留两天，GC 明细和失败诊断加密保留七天，公开上传汇总、加密存储盘点和加密观测记录保留 30 天。用 `nixcache artifact seal inputs` 与 `nixcache artifact open inputs` 传递构建输入，标识仅保存在 Runner 本地文件中。构建及统一发布的请求体身份和消费时间只进入加密计量日志。远端操作明细留在 Runner 的私有文件中。
 
 ## 发布与验收
 
@@ -137,7 +127,7 @@ SSH 验证用 `nixcache artifact decrypt --non-interactive receipt.enc --output 
 
 仅在 Runner 私有目录保存清单。启动 `actions/proxy` 时同时传入 `build-targets` 和 `input-id-file`。原生入口为 `nixcache proxy --build-targets <清单> --build-session <新目录>`，通过 `NIXCACHE_INPUT_ID` 接收独立核实的标识。公共 CI 通过 `NIXCACHE_BUILD_TARGETS_SHA256_FILE` 传入独立保存的清单摘要文件路径，内容为清单原始字节的 SHA-256 小写十六进制字符串，不带换行。设置后摘要缺失或不匹配都会拒绝启动。代理使用 `nix derivation show --recursive` 的版本 4 派生图追溯输入边，只接受本轮选定的输出和可证实的依赖。登记失败时不启动构建。
 
-先用 `actions/proxy` 的 `operation: preload` 启动代理并传入签名材料，代理从 GHCR 加载生产索引并等待登记。与此同时独立求值，先写摘要，再原子交付目标清单。调用 `operation: ready` 等待派生图和索引验签全部通过。代理再次读取 `cache-index`，变化时重载并确认最新摘要，才固定本平台的覆盖率基线。代理只在 `$RUNNER_TEMP/nixcache-metadata` 中复用已核实的不可变层，每次刷新仍从 GHCR 读取可变入口。正式构建直接使用登记的派生和输出选择器。只有代理接收包令牌和签名私钥，构建不需 Worker 地址或 OIDC。
+先用 `actions/proxy` 的 `operation: preload` 启动代理并传入签名材料，代理从 GHCR 加载生产索引并等待登记。与此同时独立求值，先写摘要，再原子交付目标清单。调用 `operation: ready` 等待派生图和索引验签全部通过。代理再次读取 `cache-index`，变化时重载并确认最新摘要，才固定本平台的覆盖率基线。代理只在 `$RUNNER_TEMP/nixcache-metadata` 中复用已核实的不可变层，每次刷新仍从 GHCR 读取可变入口。正式构建直接使用登记的派生和输出选择器。只有代理接收包令牌和签名私钥。
 
 代理空闲时分批核对本机已实现的登记路径，优先处理新通知。大小归档使用独立传输槽。队列已满时将溢出路径留到收尾补漏，不阻塞其他队列。每条路径的上传首次立即执行，临时故障时分别等待 2 秒和 4 秒再试，后台与收尾合计最多三次。后台保留最后一次给收尾，权限或校验错误直接拒绝。相同正文可复用，每条新路径仍须有自己的清单和两份签名。导出器在内存中签名，保留本机 Store 的原始签名。
 
@@ -211,33 +201,6 @@ nixcache snapshot repair --claim-retry --input snapshot.enc --diagnostics verify
 
 全部原故障已复核通过且原快照尚未领取时，工具将一次领取记入生产账本并返回 `retry` 为真。无候选或重复领取均不写入。释放互斥组后，独立调度作业仅以 `contents: read` 和 `actions: write` 重跑原验收。调度中断、结果不明或再次失败均不自动重发。验收只读原快照，沿用级别、回执来源和首次冻结时刻。满 24 小时、材料丢失或归档身份变化时须重新构建。
 
-### 在线切换复用登记
-
-管理员先在可信终端核对所登录的 `cf` 账户、目标 Worker 的 `DB` 绑定和 D1 UUID。部署包含 `0018_reuse_policy.sql` 的版本后，每个库默认使用 `batch`。查询需要目标库读取权限，切换还需写权限。不要把管理凭据交给构建代理。Worker 无管理路由，设备令牌和工作流 OIDC 均不能改模式。
-
-```fish
-set -lx NIXCACHE_D1_ID "$database_uuid"
-nixcache reuse-mode
-```
-
-严重回归时切到逐项登记，两次输出都应为 `single`。如命令中断或无法确认结果，先只读重查。
-
-```fish
-nixcache reuse-mode single
-and nixcache reuse-mode
-```
-
-排除故障后恢复批量，两次输出都应为 `batch`。
-
-```fish
-nixcache reuse-mode batch
-and nixcache reuse-mode
-```
-
-Worker 每次收到已授权的 `/v1/reuse` 都从 D1 核对模式。切换时已经取到模式的请求可以按原选择完成。逐项模式下新批次返回逐项复核提示，代理随后按路径请求 `/v1/prepare`。已提交的批次仍按原身份复查当前证据。恢复批量后，已经收到逐项复核提示的同一轮次和有序请求仍在逐项入口去重，新的请求按当前模式处理。两条路径都检查权限、关闭状态、内容和隔离，关轮后按已登记的有效版本统一续期。
-
-在受保护的操作日志中核对同一输入的暖轮。逐项时可见每条路径的 `/v1/prepare`，恢复批量后新批次可在一次 `/v1/reuse` 中完成多项登记。对比回执中的复用路径、探针上传和续期结果，示例见 [Worker 本地测量](../crates/nixcache-worker/README.md#批量登记的本地测量)。无需重启构建代理、重新部署 Worker、降级工具或回退 D1。新产物继续即时发布，设备授权、隔离与修复规则、每四小时预热均保持不变。
-
 ### 生产索引读取
 
 代理启动时读取 GHCR 生产清单及其索引、分片和账本，核对签名、引用与隔离状态，保留构建前覆盖率基线。刷新成功后整体替换当前视图。读取归档时发现缺失会重新核对生产索引，确认撤下后返回未命中。隔离路径在常规和私有入口均返回 404，禁止回源。权限、服务或完整性错误不会绕过核验。个人代理不提交隔离或修复请求。
@@ -305,8 +268,9 @@ nixcache gc --retention-days 3 --dry-run --report-format human
 
 `gc --dry-run` 只预览。正式执行先核实当前索引、账本、版本归属和完整分页，再通过同一生产入口提交过期路径退出和待回收记录。有效依赖、仍在共享的正文、额外标签、旧格式和归属不明的版本均受保护。未登记的路径清单须验签并且自服务端创建已超过三天。历史元数据须有账本中被替换的摘要记录，已无标签、创建超过 72 小时且完整核验通过。历史快照不会延长正文的保留期。
 
-只按版本 ID 删除，不删除包或 Blob。每次默认最多处理 100 个版本，`--max-deletions` 可调整。历史快照预留一成名额，两类可互用余量。完整版本列表已无原 ID 和摘要，且按摘要实时 HEAD 返回 404 时才提交删除检查点。此项复核绕过本地元数据缓存。中断后按现状重试，已不存在的版本不重复计入本次删除量。公开日志只展示汇总，完整路径、摘要与诊断仅保存在加密附件。
+遇到旧版 `nar-v1` 归档时，常规 GC 跳过有标签和无标签的清单。当前客户端不会为这类归档补建清单或执行删除。
 
+只按版本 ID 删除，不删除包或 Blob。每次默认最多处理 100 个版本，`--max-deletions` 可调整。历史快照预留一成名额，两类可互用余量。完整版本列表已无原 ID 和摘要，且按摘要实时 HEAD 返回 404 时才提交删除检查点。此项复核绕过本地元数据缓存。中断后按现状重试，已不存在的版本不重复计入本次删除量。公开日志只展示汇总，完整路径、摘要与诊断仅保存在加密附件。
 
 GC Action 分别记录索引与账本读取、版本枚举、候选核实、过期路径退出、删除与复核、检查点提交的用时及传输计量。删除请求串行执行，间隔一秒计入显式等待。中断时保留失败阶段的计量。
 
@@ -314,17 +278,16 @@ GC Action 分别记录索引与账本读取、版本枚举、候选核实、过�
 
 ## 从旧版切换
 
-按 [ADR-0037](adr/0037-reuse-archives-across-metadata-upgrades.md) 分别核对 D1 元数据和 GHCR 归档。升级前核实目标，等待旧工作流退出，避免混用不同版本的回执。
+已有按路径签名的受控清单时，保留归档和生产入口。格式升级按[重建索引](#从路径清单重建索引)处理。只有按正文共享的旧清单时，须按[首次切换](adr/0038-return-to-ghcr-publication.md#首次切换)独立迁移。
 
-1. 先[备份元数据](recovery.md)，再按[部署步骤](#部署元数据服务)应用 D1 迁移，保留已有归档和受控清单。只更换工具版本无需重新初始化缓存包。
-2. 缺少可用迁移时，保留原库和归档，暂停 GC。根据目标格式准备可信备份的转换方案，或由受信构建重新登记能够核实的产物。受控清单无法单独重建生产索引。需要执行数据库灾难恢复时，按[恢复手册](recovery.md)处理设备授权。
-3. 压缩格式改变时按需发布新归档。核对生产索引、上传时间账本、跨平台引用及归档可用性，完成验收后再恢复 GC。无引用的旧归档由正常回收流程处理。
-
-从旧 GHCR 索引版本切换时，移除 `registry`、`registry-kind` 和对应环境变量。按[发布与验收](#发布与验收)接入构建通知、收尾、冻结及验收。移除发布用的 `target-tag`、`NIXCACHE_TARGET_TAG` 和 `--track-uploads`。删除 GC 的 `policy` 输入和 `--policy` 参数。
+1. 暂停调度并排空旧任务，核对仓库、包、公钥和新旧工具版本。仅用固定的 `v13.0.4` 导出旧元数据。保留旧服务和全部归档，暂停 GC。
+2. 一次性导入逐路径核实原记录、隔离依据、官方引用、正文和新清单。纳入当前配置以外的路径。已有正文直接复用，统一提交索引与账本，回读并核对原始添加时间和续期。
+3. 用真实配置完成双平台构建和完整验收。本机用新版只读代理核实同一轮探针，再由迁移工作流专门核验和清理已替换的旧清单。保留新清单、共享正文和无法证明归属的版本。常规回收和整包删除均不能代替此步骤。
+4. 统一切换工作流、工具和个人代理。保留迁移证据，核实预热、补验、复用、统计和回收。旧云资源的处置单独确认。
 
 ### 明确要求销毁整个缓存包时
 
-仅在针对当前目标明确要求销毁时执行。整包删除覆盖全部平台和无标签历史版本，无法用 D1 备份恢复归档正文。`delete-package` 只操作 GHCR，不能清空 D1。销毁前须另行安排元数据处理，避免仍向读取方提供失效路径。首次切换到 D1 的删包授权已使用。
+仅在针对当前目标明确要求销毁时执行。整包删除覆盖全部平台、历史版本和归档正文。执行前确认已安排读取中断和数据处置。常规升级、首次迁移和索引重建均须保留缓存包。
 
 1. 安排读取中断，停止相关读写和 GC，排空运行中和排队的任务，核对目标及授权范围。
 2. 在本机执行 `nixcache delete-package --repo owner/repo --dry-run`，核对 `target`、`owner`、包 ID、可见性、版本总数和 `versionsById` 中每个版本的标签。空列表表示该版本没有标签。标签可能包含私有对象摘要，预览内容请保留在本机，GitHub Actions 只展示统计。出现 404、归属不明、版本清单不完整或目标不符时停止。零版本或只有新初始化标记时 `confirmation` 为 `null`，跳过删除。
@@ -340,7 +303,7 @@ permissions:
   actions: read
   contents: read
 steps:
-  - uses: ZihanType/nixcache-oci/actions/report@v13.0.4
+  - uses: ZihanType/nixcache-oci/actions/report@v14.0.0
     with:
       kind: metrics
       build-prefix: Build
@@ -362,23 +325,17 @@ steps:
 
 ## 存储盘点
 
-`nixcache inventory --output storage.json` 通过独立的 Actions OIDC 身份读取 Worker 的 D1 活跃归档，核对 GHCR 可枚举版本和受控清单。Worker 绑定 `NIXCACHE_REPORT_WORKFLOW_REF`，与构建和回收身份分别配置。工作流授予 `id-token: write` 与 `packages: read`，向 `report` Action 提供 `kind: inventory`、`metadata-url`、`repo` 和 `artifact-key`。
+`nixcache inventory --output storage.json` 使用独立配置的签名公钥核实 GHCR 生产快照，按摘要核对路径清单及可枚举版本。工作流授予 `packages: read`，向 `report` Action 提供 `kind: inventory`、`public-key`、`repo` 和 `artifact-key`。盘点包含生产索引中的隔离路径，以便核实故障影响。
 
-归档只发 HEAD，按压缩后摘要去重。单列生产 NAR、其他可读 NAR、生产归档的清单与配置、其他可枚举内容。无引用孤立对象、服务端后台保留和上传中间数据不在可观测范围。明细作为 `ghcr-storage-report-attempt-*` 加密保留 30 天。
+归档只发 HEAD，按压缩后摘要去重。单列生产 NAR、其他可读 NAR、生产快照和受控清单及配置、其他可枚举内容。无引用孤立对象、服务端后台保留和上传中间数据不在可观测范围。明细作为 `ghcr-storage-report-attempt-*` 加密保留 30 天。
 
 读取最多并发八项，最多枚举两百页，每页一百个版本。单次尝试最长九十秒，临时错误额外重读至多两次。报告开始和结束时核对生产入口与版本首页。预算耗尽、对象校验失败或扫描期间版本变化都会保存部分报告并退出失败。只有读取成功且内容不同时才报告变化。
 
 可用 `inventory --request-budget 60000` 或 `report` Action 的 `request-budget: '60000'` 调整单次统计的 HTTP 请求上限。该值必须是正整数，省略时沿用 30000 次。GHCR 与 Packages 的认证、分页、重定向、重试和最终复核共用预算，一个对象可能消耗多次请求。JSON 中的 `inventory.requests` 和 `inventory.requestBudget` 分别记录已用次数和上限。大型包可按历史用量留出余量，同时调整任务超时。上传计量不受此选项影响。
 
-## Worker 日志与追踪
+## 构建观测
 
-`nixcache-metadata` 将 [Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/) 的调用日志采样率设为 100%，将 [Workers Traces](https://developers.cloudflare.com/workers/observability/traces/) 的采样率设为 10%。两者都保存在 Cloudflare，隐藏 URL 查询参数，未配置外部接收方。不要将令牌、请求正文、私有路径或签名材料写入日志。追踪用于排查慢请求，不能用采样条数推算精确的 D1 查询或写入量。
-
-部署完成后，Action 通过 [cf 回读 Worker](https://developers.cloudflare.com/api/workers/methods/get/)，检查采样、持久化、调用日志、查询参数隐藏及外发目的地，记录生产目标和 UTC 核对时间。调整采样前应保留旧值、目标、版本、生效起止时间，修改正式配置及同版本的回读断言。人工核对时，在对应账户下运行 `cf workers get nixcache-metadata`，核对 `observability.logs` 和 `observability.traces` 的 `enabled`、`persist`、`head_sampling_rate`，确认 `redact_query_string` 已开启。旧版部署配置可能覆盖控制台设置。日志和追踪共用[账户观测用量](https://developers.cloudflare.com/observability/pricing/)，与 D1 读写行数分开统计。
-
-## 构建观测与免费额度
-
-启用 `NIXCACHE_OBSERVE=true`，在构建前按登记图记录已有路径。覆盖率固定在各平台代理启动时，内容以签名指纹核对。只有新增路径同时具备 Nix 复制事件、代理完整传输记录、本机私有签名和相符生产条目，才归入私有复用。同一次运行、同一尝试、不同 Runner 计作同轮跨机，较早尝试计作重跑。只查询、独立构建和来源不明的路径不会提高复用率。沿用旧平台回执只参加续期模拟。
+启用 `NIXCACHE_OBSERVE=true`，在构建前按登记图记录已有路径。覆盖率固定在各平台 `ready` 成功时，内容以签名指纹核对。只有新增路径同时具备 Nix 复制事件、代理完整传输记录、本机私有签名和相符生产条目，才归入私有复用。同一次运行、同一尝试、不同 Runner 计作同轮跨机，较早尝试计作重跑。只查询、独立构建和来源不明的路径不会提高复用率。沿用旧平台回执只参加续期模拟。
 
 构建期间上传量按 HTTP 客户端消费请求体的毫秒时间与 Nix 构建区间求交，包含失败和重试。传输重叠时间取各请求首尾正文分块区间的并集，精度为毫秒。单个分块可贡献字节却没有可测时长。压缩、等待响应、回读和提交元数据均不计入正文传输时间。收尾等待从构建进程退出到平台回执生成，包括排空和补漏。
 
@@ -386,22 +343,12 @@ steps:
 
 平台 Summary 和加密观测记录的 `platforms[].performance` 分别列目标登记（含求值）、代理启动、本机已有路径遍历、Nix 运行、排空和收尾。收尾以 Nix 子进程退出和代理写成 `receipt.json` 为界，包含验收探针。回执加密到平台上传动作结束另外计时，包含随附样本处理。核对回执与统一续期、冻结、只读恢复和验收在各自动作中显示。整轮续期及冻结从取回材料开始，到本轮冻结核对完成，包含两者之间的串行等待。重跑只恢复快照时不重算续期。调度方从 Actions 的作业起止时间取并行区间与整轮用时，排队单列。
 
-路径数排除探针。内存复用指无需重新请求 Worker 裁定，远端核对指仍需向 Worker 补证，补漏是远端核对中需重新处理的子集。实际复制、构建前覆盖、本地已有和上传可以重叠。完整回执没有新上传时作为完全命中候选，有新上传且构建前覆盖过半私有路径时归为日常增量，其余有新上传的样本归为冷构建。该分组只描述工作量，比较完全命中时仍须以受保护记录核实输入相同。部分回执和没有业务路径的样本不分组。
+路径数排除探针。实际复制、构建前覆盖、本地已有和上传可以重叠。完整回执没有新上传时作为完全命中候选，有新上传且构建前覆盖过半私有路径时归为日常增量，其余有新上传的样本归为冷构建。该分组只描述工作量，比较完全命中时仍须以受保护记录核实输入相同。部分回执和没有业务路径的样本不分组。
 
-远端操作以原生客户端开始发送请求的时间归入阶段。重试按实际退避次数统计。显式等待汇总读取、上传重试及标签可见性等待，各请求用时相加，可能相互重叠。Worker 随响应在 `x-nixcache-d1` 返回本请求 D1 语句数及 `meta.rows_read`、`meta.rows_written` 之和，包含认证和批处理中的各条语句。不增加查询或观测写入。丢失响应或元数据时保留客户端请求数和缺项数，该阶段 D1 合计标未知。客户端尝试次数可以和实际到达 Worker 的次数不同。生产账单仍需独立核对。
+远端操作以原生客户端开始发送请求的时间归入阶段。重试按实际退避次数统计。显式等待汇总读取、上传重试及标签可见性等待，各请求用时相加，可能相互重叠。
 
 GHCR 清单读取、正文 HEAD 和正文下载分别记录请求总数和不同资源数，包含初始化标记、配置对象与分段读取。计数在 OCI 客户端请求边界进行，客户端内部跟随重定向只算一次。另列写请求，实际发送字节来自上传日志。读取权限签发、Packages API 和官方缓存不计入上述三类。每个平台及阶段的资源分别去重，不能把这些去重数相加当作整轮唯一归档数。实际验收按快照归档身份另行核对。
 
-原生工具在设置 `NIXCACHE_OPERATIONS` 后将请求类别、接口、资源名散列、响应状态、耗时和可取得的 D1 成本追加到指定私有日志。不要上传此文件、`reconciliation.json` 或明文样本。`byOperation` 按接口单列复用登记（含未命中预检与逐项回退）和统一续期请求的 D1 读写，含每次请求的身份核对。它们已经计入阶段和请求总数。GC 的操作明细清理只计封存过期轮次和删除对应登记的语句及触发器。计量缺失时显示未知。平台汇总与回执绑定后随加密观测记录保留，统一续期计量保存在同一记录的 `renewal` 字段。传输、冻结和验收的汇总见相应作业 Summary。复跑[本机端到端测试](../README.md#本地验证)可取得冷构建、完全命中、日常增量三类带真实请求核对的样本。
+设置 `NIXCACHE_OPERATIONS` 后，原生工具将请求类别、资源名散列、响应状态、耗时和显式等待追加到 Runner 私有日志。禁止上传此文件和明文样本。平台汇总与回执摘要绑定后随加密观测记录保留。传输、冻结和验收的汇总见相应作业 Summary。
 
-`nixcache report overview --days 14 --html cache.html` 同时显示用途、平台、路径数、未压缩字节、时间分位数、上传量、存储和额度。使用相同报告内的运行与尝试编号匹配本轮窗口，按同一平台、输入组和缓存组对照多轮样本。缓存组核对捕获范围内的构建前覆盖和本地已有路径。分组序号仅在当前报告内有效。评估并发、合批和最大等待时间时同时核对样本数、整轮耗时与账户余量。
-
-独立统计作业向 `actions/report` 传入 `kind: usage`、`analytics-token`、`account-id`、`database-id` 和可选的 `worker-name`，对应原生命令 `nixcache usage --output usage-report.json` 的 `NIXCACHE_ANALYTICS_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`、`NIXCACHE_D1_ID`、`NIXCACHE_WORKER_NAME`。Worker 默认名为 `nixcache-metadata`。令牌只对目标账户授予 [Account Analytics Read](https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/api-token-auth/)。日常统计只查询 GraphQL，无需 D1 数据库清单或 SQL 权限。构建附带统计在验收后的独立作业启用 `measure-round: 'true'` 和 `continue-on-error: true`，使用 `actions: read` 读取首次和当前尝试起点，相当于传入 `--run-since` 与 `--since`。时间范围截止到统计开始，按秒查询，可能包含排队和并行请求。独立统计发生采集失败时保留部分报告并返回非零。
-
-使用 [Workers Analytics](https://developers.cloudflare.com/cloudflare-for-platforms/workers-for-platforms/configuration/observability/#analytics) 的 `workersInvocationsAdaptive` 请求总数及 CPU P50、P99（微秒转毫秒），[D1 Analytics](https://developers.cloudflare.com/d1/observability/metrics-analytics/) 的 `d1AnalyticsAdaptiveGroups` 读写查询数与读写行数。账户查询不加项目筛选，项目分别按脚本名和数据库 UUID 查询。UTC 当日和构建窗口独立展示，数据可能有[采样](https://developers.cloudflare.com/analytics/graphql-api/sampling/)、延迟和同窗口内其他访问。缺字段、空响应、权限不足均标未知，明确的零请求无 CPU 样本。
-
-D1 存储从统计开始时刻往前查 24 小时，跨 UTC 零点也能取到最近样本。`d1StorageAdaptiveGroups` 按库和采样时刻分组，每库仅取最新一组的 `max.databaseSizeBytes`。账户汇总观测到的各库，项目仅计指定 UUID 的库。各库采样时间可能不同，可能漏掉新库或包含已删除的库。实时总量和剩余额度未知。
-
-附件的 `cloudflare.daily.account.storageSample` 和 `cloudflare.daily.project.storageSample` 记录字节数、相对存储上限的百分比、观测库数及入选样本的最早和最晚 UTC 时刻。整轮窗口不重复统计存储。`complete` 只表示已取得所列指标。查不到项目库、同库同刻数值冲突、响应无效或达到当前账户的[单页上限](https://developers.cloudflare.com/analytics/graphql-api/features/discovery/settings/)（10000 条，可能截断）时，存储标为 `null`，独立统计失败。明确返回的零字节是有效样本。
-
-[Workers Free](https://developers.cloudflare.com/workers/platform/limits/) 每日 100000 请求，单次 CPU 上限 10 ms。[D1 Free](https://developers.cloudflare.com/d1/platform/pricing/) 每日读取 500 万行、写入 10 万行。[存储上限](https://developers.cloudflare.com/d1/platform/limits/) 为单库 500 MB、账户 5 GB，按十进制字节折算。窗口流量百分比以一天额度作参照，跨 UTC 零点时不能视为某天的实际占比。项目数据不代表账户余额。用量附件只保留公开分组和汇总，保留 30 天。固定窗口、复查、成本估算、共享摄入与独立验收见[免费额度核对](usage.md)。
+`nixcache report overview --days 14 --html cache.html` 同时显示用途、平台、路径数、未压缩字节、时间分位数、上传量和存储。使用相同报告内的运行与尝试编号匹配本轮窗口，按同一平台、输入组和缓存组对照多轮样本。缓存组核对捕获范围内的构建前覆盖和本地已有路径。分组序号仅在当前报告内有效。评估并发、合批和最大等待时间时同时核对样本数和整轮耗时。

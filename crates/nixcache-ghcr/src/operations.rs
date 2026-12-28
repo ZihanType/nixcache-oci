@@ -9,9 +9,8 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http::Method;
-use nixcache_core::metadata::{D1_HEADER, D1Cost, Route};
 use reqwest::{Error, RequestBuilder, Response};
-use serde_json::{Value, from_slice, json, to_vec};
+use serde_json::{Value, json, to_vec};
 use sha2::{Digest, Sha256};
 use tokio::time::sleep;
 
@@ -38,19 +37,7 @@ fn journal() -> Option<&'static Mutex<File>> {
         .as_ref()
 }
 
-pub async fn worker(request: RequestBuilder, route: Route, retry: bool) -> Result<Response, Error> {
-    send(request, Some(route.into()), retry).await
-}
-
-pub(super) async fn registry(request: RequestBuilder) -> Result<Response, Error> {
-    send(request, None, false).await
-}
-
-async fn send(
-    builder: RequestBuilder,
-    route: Option<&str>,
-    retry: bool,
-) -> Result<Response, Error> {
+pub(super) async fn registry(builder: RequestBuilder) -> Result<Response, Error> {
     let Some(file) = journal() else {
         return builder.send().await;
     };
@@ -58,9 +45,7 @@ async fn send(
     let request = request?;
     // 仅以 OCI 资源名的散列去重。不得记录 URL、认证参数、仓库名或原始摘要。
     let path = request.url().path();
-    let (kind, resource) = if route.is_some() {
-        ("worker", None)
-    } else if matches!(*request.method(), Method::GET | Method::HEAD) {
+    let (kind, resource) = if matches!(*request.method(), Method::GET | Method::HEAD) {
         if let Some((_, name)) = path.rsplit_once("/manifests/") {
             ("manifest", Some(name))
         } else if let Some((_, name)) = path.rsplit_once("/blobs/") {
@@ -84,11 +69,7 @@ async fn send(
     let clock = Instant::now();
     let result = client.execute(request).await;
     let status = result.as_ref().ok().map(|r| r.status().as_u16());
-    let d1 = route.and_then(|_| {
-        let header = result.as_ref().ok()?.headers().get(D1_HEADER)?;
-        from_slice::<D1Cost>(header.as_bytes()).ok()
-    });
-    let event = json!({"at":started, "ms":clock.elapsed().as_millis(), "kind":kind, "route":route, "retry":retry, "key":key, "status":status, "d1":d1});
+    let event = json!({"at":started, "ms":clock.elapsed().as_millis(), "kind":kind, "key":key, "status":status});
     write(file, event);
     result
 }

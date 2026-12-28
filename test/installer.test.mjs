@@ -9,12 +9,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 
 const project = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const release = '13.0.4';
+const release = '14.0.0';
 const tools = ['nixcache'];
 const platforms = { 'linux-x64': 'x86_64-linux', 'linux-arm64': 'aarch64-linux', 'darwin-arm64': 'aarch64-darwin' };
 const checksum = bytes => 'sha256-' + createHash('sha256').update(bytes).digest('base64');
 
-test('发行清单按源码提交交付三平台工具及同版 Worker 和迁移', t => {
+test('发行清单按源码提交交付三平台工具', t => {
   const directory = mkdtempSync(join(tmpdir(), 'nixcache-release-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const revision = 'f'.repeat(40);
@@ -30,7 +30,6 @@ test('发行清单按源码提交交付三平台工具及同版 Worker 和迁移
     };
   }
   for (const system of Object.values(platforms)) expected.nixcache[system] = artifact('nixcache-' + system);
-  expected.worker = artifact('nixcache-worker.json');
   artifact('unrelated');
   execFileSync(process.execPath, [join(project, 'scripts/release-manifest.mjs'), files], {
     cwd: directory, env: { GITHUB_SHA: revision, GITHUB_REPOSITORY: repository },
@@ -231,19 +230,25 @@ test('旧安装模式环境变量不能启用源码构建', t => {
   f.noNix();
 });
 
-test('安装验证检查设备与个人代理入口，不访问未知 GHCR 包', () => {
+test('安装验证检查个人代理的固定快照和无交互解密，无需访问缓存包或本机凭据', () => {
   const workflow = readFileSync(join(project, '.github/workflows/test-installer.yml'), 'utf8');
-  const script = workflow.split('验证设备与代理入口已安装')[1].split('run: |\n')[1];
-  const run = (help) => spawnSync('bash', ['-e', '-c', `
+  const script = workflow.split('验证个人代理与无交互解密入口')[1].split('run: |\n')[1];
+  const run = (proxy, decrypt) => spawnSync('bash', ['-e', '-c', `
     nixcache() {
-      [[ "$2" == --help ]] || return 1
-      echo "$HELP"
+      case "$*" in
+        'proxy --help') echo "$PROXY" ;;
+        'artifact decrypt --help') echo "$DECRYPT" ;;
+        *) return 1 ;;
+      esac
     }
     ${script}
-  `], { env: { HELP: help } }).status;
-  assert.equal(run('register --personal'), 0);
-  assert.notEqual(run('register'), 0);
-  assert.notEqual(run('--personal'), 0);
+  `], { env: { PROXY: proxy, DECRYPT: decrypt } }).status;
+  const options = ['--personal', '--non-interactive', '--snapshot-digest'];
+  assert.equal(run(options.join(' '), '--non-interactive'), 0);
+  for (const option of options) {
+    assert.notEqual(run(options.filter(v=>v!==option).join(' '), '--non-interactive'), 0);
+  }
+  assert.notEqual(run(options.join(' '), ''), 0);
 });
 
 test('即使摘要匹配，工具版本与发行版不符也不能进入 PATH', t => {

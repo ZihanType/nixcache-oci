@@ -42,7 +42,7 @@ pub(super) fn classify(error: &OciError) -> Status {
         | Token(TokenError::ExchangeFailed { status, .. })
         | Transport(TransportError::HttpStatus { status, .. }) => match status.as_u16() {
             401 | 403 => Authentication,
-            // HTTP 请求超时、网关超时和 Cloudflare 的连接、响应超时。
+            // HTTP 请求超时、网关超时和上游连接、响应超时。
             408 | 504 | 522 | 524 => Timeout,
             _ => Transient,
         },

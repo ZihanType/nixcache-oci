@@ -1,5 +1,5 @@
 name: 缓存统计
-description: 汇总上传量，只读统计 GHCR 可核算存储和 Cloudflare 用量
+description: 汇总上传量，只读统计 GHCR 可核算存储
 inputs:
   registry:
     description: 已移除，请删除该参数
@@ -8,26 +8,8 @@ inputs:
     description: 已移除，请删除该参数
     default: __unset__
   kind:
-    description: metrics、inventory 或 usage
+    description: metrics 或 inventory
     required: true
-  metadata-url:
-    description: inventory 使用的元数据服务地址
-    default: ''
-  analytics-token:
-    description: usage 使用的独立 Cloudflare 令牌，仅授予目标账户的 Account Analytics Read
-    default: ''
-  account-id:
-    description: Cloudflare 账户标识
-    default: ''
-  database-id:
-    description: 本项目 D1 UUID
-    default: ''
-  worker-name:
-    description: 本项目 Worker 名称
-    default: nixcache-metadata
-  measure-round:
-    description: 附加从当前尝试开始的观测窗口
-    default: 'false'
   request-budget:
     description: 仅 inventory 使用的 HTTP 请求上限，留空沿用工具默认的 30000 次
     default: ''
@@ -47,7 +29,7 @@ inputs:
     description: 参与验收的平台及各自构建尝试
     default: ''
   public-key:
-    description: 核对原发布记录的可信公钥
+    description: 盘点生产索引或核对原发布记录的可信公钥
     default: ''
   publish-job:
     description: 统一发布任务名称，按执行尝试核对加密计量
@@ -96,42 +78,10 @@ runs:
         KIND: ${{ inputs.kind }}
         NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
         REQUEST_BUDGET: ${{ inputs.request-budget }}
-        NIXCACHE_METADATA_URL: ${{ inputs.metadata-url }}
-        NIXCACHE_ANALYTICS_TOKEN: ${{ inputs.analytics-token }}
-        CLOUDFLARE_ACCOUNT_ID: ${{ inputs.account-id }}
-        NIXCACHE_D1_ID: ${{ inputs.database-id }}
-        NIXCACHE_WORKER_NAME: ${{ inputs.worker-name }}
-        MEASURE_ROUND: ${{ inputs.measure-round }}
+        NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
+        NIXCACHE_REQUIRE_PRIVATE: 'true'
       run: |
         case "$KIND" in
-          usage)
-            args=()
-            costs="$RUNNER_TEMP/nixcache-costs"
-            report="$RUNNER_TEMP/usage-report.json"
-            if [[ "$MEASURE_ROUND" == true ]]; then
-              github=(env -u NIXCACHE_ANALYTICS_TOKEN -u CLOUDFLARE_ACCOUNT_ID -u NIXCACHE_D1_ID -u NIXCACHE_BILLING_TOKEN gh)
-              attempts="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts"
-              start=$("${github[@]}" api "$attempts/$GITHUB_RUN_ATTEMPT" --jq .run_started_at 2>/dev/null || true)
-              first="$start"
-              if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
-                first=$("${github[@]}" api "$attempts/1" --jq .run_started_at 2>/dev/null || true)
-              fi
-              args+=(--since "$start" --run-since "$first")
-              mkdir -p "$costs"
-              "${github[@]}" run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
-                --pattern 'nixcache-cost-*-attempt-*' --dir "$costs" >/dev/null 2>&1 ||
-                echo '::warning::未取得全部阶段成本。'
-            fi
-            status=0
-            env -u GITHUB_TOKEN nixcache usage "${args[@]}" --output "$report" || status=$?
-            if [[ "$MEASURE_ROUND" == true ]]; then
-              if (( status )); then echo '::warning::附带用量不完整。'; fi
-              env -u GITHUB_TOKEN -u NIXCACHE_ANALYTICS_TOKEN -u NIXCACHE_BILLING_TOKEN \
-                node "$GITHUB_ACTION_PATH/reconcile.mjs" "$report" "$costs" ||
-                echo '::warning::未能核对阶段成本。'
-            else
-              exit "$status"
-            fi ;;
           inventory)
             args=()
             if [[ -n "$REQUEST_BUDGET" ]]; then
@@ -153,13 +103,13 @@ runs:
     - if: always()
       shell: bash
       env:
-        FILE: ${{ inputs.kind == 'inventory' && 'ghcr-storage-report' || inputs.kind == 'usage' && 'usage-report' || 'upload-report' }}
+        FILE: ${{ inputs.kind == 'inventory' && 'ghcr-storage-report' || 'upload-report' }}
       run: node "$GITHUB_ACTION_PATH/summary.mjs" render "$RUNNER_TEMP/$FILE.json"
     - if: always()
       uses: actions/upload-artifact@v7
       with:
-        name: ${{ inputs.kind == 'inventory' && 'ghcr-storage-report' || inputs.kind == 'usage' && 'nixcache-usage-report' || 'nixcache-upload-report' }}-attempt-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/${{ inputs.kind == 'inventory' && 'ghcr-storage-report.enc' || inputs.kind == 'usage' && 'usage-report.json' || 'upload-report.json' }}
+        name: ${{ inputs.kind == 'inventory' && 'ghcr-storage-report' || 'nixcache-upload-report' }}-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/${{ inputs.kind == 'inventory' && 'ghcr-storage-report.enc' || 'upload-report.json' }}
         retention-days: 30
         if-no-files-found: error
     - if: failure() && inputs.kind == 'inventory'
@@ -192,23 +142,3 @@ runs:
         path: ${{ runner.temp }}/observation.enc
         retention-days: 30
         if-no-files-found: warn
-
-    # 以下步骤由 actions/report/cost-steps.mjs 生成
-    - name: 汇总本阶段的匿名成本
-      id: cost
-      if: always() && inputs.kind == 'inventory'
-      continue-on-error: true
-      shell: bash
-      env:
-        COST_STAGE: inventory
-      run: node "$GITHUB_ACTION_PATH/../report/cost.mjs" "$COST_STAGE"
-    - name: 保存用量核对依据
-      if: always() && steps.cost.outcome == 'success'
-      continue-on-error: true
-      uses: actions/upload-artifact@v7
-      with:
-        name: nixcache-cost-inventory-attempt-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/cost-inventory.json
-        retention-days: 30
-        if-no-files-found: warn
-    # 生成步骤结束
