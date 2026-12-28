@@ -1,0 +1,64 @@
+name: GHCR 隔离验证
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  proof:
+    if: github.repository == 'ZihanType/nixcache-oci' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - name: 回环验证隔离范围和失败处理
+        run: node --test test/registry-proof.test.mjs
+      - name: 写入合成样本、回读并清理
+        id: proof
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          OWNER_TYPE: ${{ github.event.repository.owner.type }}
+        run: node scripts/registry-proof.mjs
+      - name: 核实本轮隔离包（${{ steps.proof.outputs.setup || '未执行' }}）
+        if: always()
+        env:
+          RESULT: ${{ steps.proof.outputs.setup }}
+        run: test "$RESULT" = 通过
+      - name: 按编号删除旧版，回读两份路径清单并重新下载共享正文（${{ steps.proof.outputs.shared || '未执行' }}）
+        if: always()
+        env:
+          RESULT: ${{ steps.proof.outputs.shared }}
+        run: test "$RESULT" = 通过
+      - name: 16 KiB 注解按标签和摘要逐字节回读（${{ steps.proof.outputs.k16 || '未执行' }}）
+        if: always()
+        env:
+          RESULT: ${{ steps.proof.outputs.k16 }}
+        run: test "$RESULT" = 通过
+      - name: 64 KiB 注解按标签和摘要逐字节回读（${{ steps.proof.outputs.k64 || '未执行' }}）
+        if: always()
+        env:
+          RESULT: ${{ steps.proof.outputs.k64 }}
+        run: test "$RESULT" = 通过
+      - name: 256 KiB 注解按标签和摘要逐字节回读（${{ steps.proof.outputs.k256 || '未执行' }}）
+        if: always()
+        env:
+          RESULT: ${{ steps.proof.outputs.k256 }}
+        run: test "$RESULT" = 通过
+      - name: 1 MiB 注解按标签和摘要逐字节回读（${{ steps.proof.outputs.k1024 || '未执行' }}）
+        if: always()
+        env:
+          RESULT: ${{ steps.proof.outputs.k1024 }}
+        run: test "$RESULT" = 通过
+      - name: 删除本轮隔离包并复查（${{ steps.proof.outputs.cleanup || '未执行' }}）
+        if: always()
+        env:
+          RESULT: ${{ steps.proof.outputs.cleanup }}
+        run: test "$RESULT" = 通过
