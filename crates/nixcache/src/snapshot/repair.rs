@@ -16,7 +16,6 @@ use serde_json::{from_slice, to_string};
 use super::{
     AuthTokenArgs, Env, Evidence, ManagedArchive, Materials, OciTargetArgs, Result,
     archives::verify_uploaded,
-    check_private_package,
     checks::{
         Status::{self, *},
         download_status,
@@ -25,6 +24,7 @@ use super::{
 };
 use crate::{
     artifact::{Purpose, open_repair},
+    init::check_scheduling,
     production::{Production, publication_time},
 };
 
@@ -46,7 +46,7 @@ async fn connect(auth: AuthTokenArgs, write: bool) -> Result<Registry> {
     let (repo, registry, credentials) = target.authenticated(&auth).await?;
     let oci =
         create_tokio_reqwest_client(&registry, &repo, credentials, write, Default::default())?;
-    check_private_package(&oci).await?;
+    check_scheduling(&oci).await?;
     Ok(oci)
 }
 

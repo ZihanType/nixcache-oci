@@ -23,6 +23,8 @@ use crate::{
     transport::{OciTransport, parse_content_length},
 };
 
+pub const SCHEDULING: &str = "nixcache-scheduling";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchedOciArtifact {
     pub manifest: OciArtifactManifest,
@@ -147,9 +149,13 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
     }
 
     fn initial_marker() -> Result<String, OciError> {
+        Self::marker("initialized")
+    }
+
+    fn marker(kind: &str) -> Result<String, OciError> {
         // 空配置和唯一的空层都引用 {}，只保留固定用途，不能带入仓库和创建时间。
         let mut manifest = artifact_manifest(
-            "initialized",
+            kind,
             "application/vnd.nixcache.empty.v1+json",
             EMPTY_CONFIG_DIGEST,
             EMPTY_CONFIG_SIZE,
@@ -158,6 +164,29 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             annotations.retain(|key, _| key == MANAGED_KIND);
         }
         Ok(manifest.to_json_string()?)
+    }
+
+    /// 独立于索引的固定空标记。仅重建任务在写入互斥区内切换，失败或取消后暂停仍然有效。
+    pub async fn set_paused(&self, paused: bool) -> Result<(), OciError> {
+        let kind = if paused {
+            "rebuild-paused"
+        } else {
+            "rebuild-complete"
+        };
+        let body = Self::marker(kind)?;
+        self.client
+            .indexes()
+            .commit_prepared(SCHEDULING, &body)
+            .await
+    }
+
+    /// 从未执行过重建的包没有调度标记。未知内容与读取错误均不能放行。
+    pub async fn scheduling_enabled(&self) -> Result<bool, OciError> {
+        let complete = Self::marker("rebuild-complete")?;
+        Ok(self
+            .get(SCHEDULING)
+            .await?
+            .is_none_or(|raw| raw == complete))
     }
 
     pub fn initial_marker_digest(&self) -> Result<String, OciError> {

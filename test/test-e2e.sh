@@ -29,6 +29,9 @@ check_build() {
     python3 test/cache-e2e.py "$NIXCACHE_BIN" "--$suite"
   done
 }
+if [[ ${1:-} == --rebuild ]]; then
+  exec python3 test/cache-e2e.py "$NIXCACHE_BIN" --rebuild
+fi
 if [[ ${1:-} == --isolation ]]; then
   exec python3 test/cache-e2e.py "$NIXCACHE_BIN" --isolation
 fi
@@ -56,3 +59,4 @@ check_build
 python3 test/cache-e2e.py "$NIXCACHE_BIN" --publication
 python3 test/cache-e2e.py "$NIXCACHE_BIN" --retention
 python3 test/cache-e2e.py "$NIXCACHE_BIN" --isolation
+python3 test/cache-e2e.py "$NIXCACHE_BIN" --rebuild

@@ -24,7 +24,7 @@ use crate::{
     cli::{GcArgs, GcReportFormat},
     error::BuilderError,
     gc_report::GcReport,
-    init::check_private_package,
+    init::check_scheduling,
     options::DEFAULT_BASELINE_TAG as TAG,
     production::{Production, publication_time},
     progress::Progress,
@@ -74,7 +74,7 @@ async fn retained_gc(
         return Err(invalid("回收上限必须为正，保留期固定为三天"));
     }
     let oci = create_tokio_reqwest_client(registry, repo, credentials, true, Default::default())?;
-    check_private_package(&oci).await?;
+    check_scheduling(&oci).await?;
     let key = trust(None).await?;
     let progress = if args.report_format == GcReportFormat::Human {
         Progress::gc_stdout().with_transport(oci.transport().clone())
@@ -171,7 +171,7 @@ pub(crate) fn invalid(details: &str) -> BuilderError {
 type Registry = OciClient<ReqwestTransport>;
 type Versions = BTreeMap<NarDigest, GitHubPackageVersion>;
 
-fn tags(version: &GitHubPackageVersion) -> &[String] {
+pub(crate) fn tags(version: &GitHubPackageVersion) -> &[String] {
     version
         .metadata
         .as_ref()
@@ -236,6 +236,11 @@ async fn candidates(
         .values()
         .map(|e| e.nar_digest.clone())
         .collect::<HashSet<_>>();
+    let renewed = ledger
+        .rebuilt_at
+        .as_deref()
+        .and_then(timestamp::parse)
+        .is_some_and(|at| at >= cutoff);
     let mut owned = Vec::new();
     for (digest, version) in versions {
         let old = version
@@ -277,7 +282,7 @@ async fn candidates(
             if retired != &path || ledger.manifests.get(digest) != Some(&archive) {
                 return Err(invalid("待回收记录与路径清单不符"));
             }
-        } else if !old {
+        } else if renewed || !old {
             live.insert(archive.nar_digest);
             continue;
         } else {
@@ -348,7 +353,7 @@ impl Plan {
         let mut deleted = 0;
         let mut snapshots = 0;
         if n + h != 0 {
-            check_private_package(oci).await?;
+            check_scheduling(oci).await?;
             let api = oci.github()?;
             let versions = inventory(oci, &api, production.digest()).await?;
             let mut requests = 0;

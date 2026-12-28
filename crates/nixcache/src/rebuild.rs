@@ -1,0 +1,356 @@
+//! 从包内留存的不可变版本重建。旧生产清单只用于检测并发变化，不读取其中任何层。
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    sync::Arc,
+};
+
+use futures_util::{StreamExt, TryStreamExt, stream};
+use nixcache_core::{
+    CacheIndexRoot, IndexEntry, NarDigest, StoreHash, UploadLedger,
+    retention::{Isolation, ManagedArchive},
+    signature::nix32,
+    timestamp::precise_offset,
+    validate_store_path,
+};
+use nixcache_ghcr::{
+    ContentDigest, OciClient, ReqwestTransport,
+    client::{PathCandidate, SCHEDULING},
+    create_tokio_reqwest_client,
+    manifest::INITIAL_MARKER,
+};
+use serde::Serialize;
+use serde_json::to_string;
+
+use crate::{
+    BuilderError,
+    init::check_private_package,
+    nix::official,
+    options::{AuthTokenArgs, DEFAULT_BASELINE_TAG as TAG, OciTargetArgs},
+    production::{
+        Entries, Production, check_ledger_and_references, isolated, publication_time, write_shards,
+    },
+    receipt::trust,
+    retention::{invalid, tags},
+    round::VERIFY_CONCURRENCY,
+    snapshot::archives::verify_uploaded,
+};
+
+type Registry = OciClient<ReqwestTransport>;
+
+pub async fn run(target: OciTargetArgs, auth: AuthTokenArgs) -> Result<(), BuilderError> {
+    let (repo, registry, credentials) = target.authenticated(&auth).await?;
+    let oci = create_tokio_reqwest_client(&registry, &repo, credentials, true, Default::default())?;
+    // 注册表错误可能包含私有路径、URL 和清单摘要，CI 只显示阶段和计数。
+    rebuild(&oci)
+        .await
+        .map_err(|_| invalid("重建未通过，请核实包版本、归档及探针"))
+}
+
+type Versions = BTreeMap<NarDigest, (u64, BTreeSet<String>)>;
+
+async fn inventory(oci: &Registry) -> Result<Versions, BuilderError> {
+    let mut versions = Versions::new();
+    for row in oci.github()?.verified_versions().await? {
+        versions.insert(
+            NarDigest::parse(&row.name)?,
+            (row.id, tags(&row).iter().cloned().collect()),
+        );
+    }
+    // Packages 列表与 Registry 标签各自可见时间不同。不能在尚未收敛时覆盖旧入口。
+    for name in [TAG, INITIAL_MARKER, SCHEDULING] {
+        let listed = versions
+            .iter()
+            .find(|(_, (_, tags))| tags.contains(name))
+            .map(|(digest, _)| digest.as_str());
+        let actual = oci.manifests().get_with_digest(name).await?;
+        if listed != actual.as_ref().map(|(_, digest)| digest.as_str())
+            || (name != TAG && listed.is_none())
+        {
+            return Err(invalid("注册表标签与枚举结果不符"));
+        }
+    }
+    Ok(versions)
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Report {
+    versions: usize,
+    archives: usize,
+    invalid_archives: usize,
+    invalid_manifests: usize,
+    conflicts: usize,
+    paths: usize,
+    official: usize,
+    unresolved: usize,
+    isolated: usize,
+    probe_verified: bool,
+}
+
+async fn select(
+    oci: &Registry,
+    key: &str,
+    versions: &Versions,
+    report: &mut Report,
+) -> Result<(Entries, UploadLedger), BuilderError> {
+    let mut items = stream::iter(versions)
+        .map(|(digest, (_, labels))| async move {
+            let raw = oci
+                .manifests()
+                .get(digest.as_str())
+                .await?
+                .ok_or_else(|| invalid("枚举版本已不可读"))?;
+            Ok::<_, BuilderError>(oci.paths().candidate(&raw, labels, key))
+        })
+        .buffer_unordered(VERIFY_CONCURRENCY);
+    let mut grouped = BTreeMap::<StoreHash, Vec<IndexEntry>>::new();
+    let mut digests = HashSet::new();
+    let mut rejected = BTreeSet::new();
+    while let Some(item) = items.try_next().await? {
+        match item {
+            PathCandidate::Verified(hash, entry) => {
+                digests.insert(entry.nar_digest.clone());
+                grouped.entry(hash).or_default().push(*entry);
+            }
+            PathCandidate::Damaged(hashes) => {
+                report.invalid_manifests += 1;
+                rejected.extend(hashes);
+            }
+            PathCandidate::Other => {}
+        }
+    }
+    let sizes = stream::iter(digests)
+        .map(|digest| async move {
+            let size = oci.blobs().head_size(digest.as_str()).await?;
+            Ok::<_, BuilderError>((digest, size))
+        })
+        .buffer_unordered(VERIFY_CONCURRENCY)
+        .try_collect::<BTreeMap<_, _>>()
+        .await?;
+    report.archives = sizes.len();
+    let mut entries = Entries::new();
+    let mut ledger = UploadLedger::new(
+        oci.repo().into(),
+        oci.authority().into(),
+        publication_time(),
+    );
+    let damaged = |entry: &IndexEntry| sizes[&entry.nar_digest] != entry.narinfo_meta.file_size;
+    // 先排除与可用副本声明相矛盾的坏版本。没有可用副本且声明一致时，
+    // 仍保留可信清单以待归档修复。同一摘要不能为两份不同原始 NAR 作证。
+    let usable = grouped
+        .values()
+        .flatten()
+        .filter(|entry| !damaged(entry))
+        .map(|e| e.nar_digest.clone())
+        .collect::<HashSet<_>>();
+    let superseded = |entry: &IndexEntry| damaged(entry) && usable.contains(&entry.nar_digest);
+    let mut identities = BTreeMap::new();
+    let mut ambiguous = BTreeSet::new();
+    for entry in grouped.values().flatten().filter(|e| !superseded(e)) {
+        let raw = (
+            entry.narinfo_meta.file_size,
+            entry.nar_size,
+            nix32(&entry.narinfo_meta.nar_hash),
+        );
+        if identities
+            .insert(entry.nar_digest.clone(), raw.clone())
+            .is_some_and(|prior| prior != raw)
+        {
+            ambiguous.insert(entry.nar_digest.clone());
+        }
+    }
+    report.conflicts += ambiguous.len();
+    for (hash, mut candidates) in grouped {
+        report.invalid_archives += candidates.iter().filter(|item| damaged(item)).count();
+        candidates.retain(|entry| !superseded(entry) && !ambiguous.contains(&entry.nar_digest));
+        if candidates.is_empty() {
+            rejected.insert(hash);
+            continue;
+        }
+        // 独立清单还可能带不同的附加签名，最后以清单摘要消除差异，避免依赖分页顺序。
+        candidates.sort_unstable_by(|a, b| {
+            let rank = |entry: &IndexEntry| (damaged(entry), entry.narinfo_meta.file_size);
+            rank(a)
+                .cmp(&rank(b))
+                .then(a.nar_digest.cmp(&b.nar_digest))
+                .then_with(|| {
+                    a.manifest
+                        .as_ref()
+                        .map(|m| &m.digest)
+                        .cmp(&b.manifest.as_ref().map(|m| &m.digest))
+                })
+        });
+        let entry = &candidates[0];
+        if damaged(entry) {
+            ledger.isolated.insert(hash.clone(), Isolation::Archive);
+        } else if candidates
+            .iter()
+            .skip(1)
+            .any(|other| !damaged(other) && other.fingerprint() != entry.fingerprint())
+        {
+            ledger.isolated.insert(hash.clone(), Isolation::Conflict);
+            report.conflicts += 1;
+        }
+        entries.insert(hash, Arc::new(candidates.swap_remove(0)));
+    }
+    rejected.retain(|hash| !entries.contains_key(hash));
+    ledger.unverified = rejected;
+    Ok((entries, ledger))
+}
+
+/// 以哈希合并网络请求，逐条完整路径校验引用。失败的单条边只隔离其引用方。
+async fn dependencies(entries: &Entries, ledger: &mut UploadLedger) -> Result<(), BuilderError> {
+    let client = official::client()?;
+    let mut fetched = BTreeMap::new();
+    let mut pending = entries
+        .values()
+        .flat_map(|e| e.narinfo_meta.references.clone())
+        .collect::<Vec<_>>();
+    while !pending.is_empty() {
+        let mut unknown = BTreeSet::new();
+        let mut edges = Vec::new();
+        for reference in pending.drain(..) {
+            let path = format!("/nix/store/{reference}");
+            let hash = validate_store_path(&path)?;
+            if let Some(entry) = entries.get(&hash) {
+                if entry.narinfo_meta.store_path != path {
+                    ledger.unresolved.insert(path);
+                }
+            } else if ledger.unverified.contains(&hash) {
+                ledger.unresolved.insert(path);
+            } else {
+                if !fetched.contains_key(&hash) {
+                    unknown.insert(hash.clone());
+                }
+                edges.push((hash, path));
+            }
+        }
+        let mut responses = stream::iter(unknown)
+            .map(|hash| {
+                let client = &client;
+                async move {
+                    let proof = official::recover(client, &hash).await?;
+                    Ok::<_, BuilderError>((hash, proof))
+                }
+            })
+            .buffer_unordered(VERIFY_CONCURRENCY);
+        while let Some((hash, proof)) = responses.try_next().await? {
+            fetched.insert(hash, proof);
+        }
+        for (hash, path) in edges {
+            if let Some(proof) = fetched[&hash].as_ref().filter(|p| p.store_path == path) {
+                ledger.official.entry(hash).or_insert_with(|| {
+                    pending.extend(proof.references.iter().cloned());
+                    proof.clone()
+                });
+            } else {
+                ledger.unresolved.insert(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn rebuild(oci: &Registry) -> Result<(), BuilderError> {
+    check_private_package(oci).await?;
+    oci.manifests().set_paused(true).await?;
+    let key = trust(None).await?;
+    let versions = inventory(oci).await?;
+    let mut report = Report {
+        versions: versions.len(),
+        ..Report::default()
+    };
+    let (entries, mut ledger) = select(oci, &key, &versions, &mut report).await?;
+    dependencies(&entries, &mut ledger).await?;
+    let hidden = isolated(&entries, &ledger)?;
+    let now = publication_time();
+    ledger.updated = precise_offset(now);
+    ledger.rebuilt_at = Some(ledger.updated.clone());
+    for (hash, entry) in &entries {
+        ledger.uploads.insert(hash.clone(), ledger.updated.clone());
+        ledger.manifests.insert(
+            entry
+                .manifest
+                .as_ref()
+                .ok_or_else(|| invalid("缺少清单"))?
+                .digest
+                .clone(),
+            ManagedArchive {
+                nar_digest: entry.nar_digest.clone(),
+                compressed_size: entry
+                    .narinfo_meta
+                    .file_size
+                    .ok_or_else(|| invalid("缺少压缩大小"))?,
+            },
+        );
+    }
+    check_ledger_and_references(&ledger, &entries)?;
+    if !entries
+        .iter()
+        .any(|(hash, e)| !hidden.contains(hash) && is_probe(e))
+    {
+        return Err(invalid("没有可用探针"));
+    }
+    let mut root = CacheIndexRoot::new(oci.repo(), oci.authority());
+    let dirty = entries
+        .keys()
+        .map(StoreHash::shard_id)
+        .collect::<HashSet<_>>();
+    write_shards(oci, &mut root, entries, dirty, key.clone(), now).await?;
+    let layer = oci.retention().write_ledger(&ledger).await?;
+    let body = oci.indexes().prepare(TAG, &root, &layer).await?;
+    check_private_package(oci).await?;
+    if versions != inventory(oci).await? {
+        return Err(invalid("枚举期间包版本发生变化"));
+    }
+    // 响应丢失时只通过原始清单摘要判定提交结果，不能重放 PUT。
+    let indexes = oci.indexes();
+    let submitted = if versions.values().any(|(_, tags)| tags.contains(TAG)) {
+        indexes.commit_prepared(TAG, &body).await.map(|_| true)
+    } else {
+        indexes.create(TAG, &body).await
+    };
+    if matches!(submitted, Ok(false)) {
+        return Err(invalid("生产入口已由其他任务创建"));
+    }
+    let recovered = Production::load(oci, &key, None).await?;
+    if recovered.digest() != ContentDigest::from_bytes(body.as_bytes()).as_str() {
+        return Err(invalid("回读的生产入口已变更"));
+    }
+    let probe = recovered
+        .entries
+        .iter()
+        .filter(|(hash, e)| !recovered.is_isolated(hash) && is_probe(e))
+        .map(|(_, e)| e)
+        .min_by_key(|e| &e.narinfo_meta.store_path)
+        .ok_or_else(|| invalid("无法回读探针"))?;
+    verify_uploaded(oci, probe).await?;
+    if oci
+        .manifests()
+        .get_with_digest(TAG)
+        .await?
+        .is_none_or(|(_, digest)| digest != recovered.digest())
+    {
+        return Err(invalid("探针校验期间生产入口已改变"));
+    }
+    oci.manifests().set_paused(false).await?;
+    report.official = recovered.ledger.official.len();
+    report.unresolved = recovered.ledger.unresolved.len();
+    report.paths = recovered.entries.len();
+    report.isolated = hidden.len();
+    report.probe_verified = true;
+    println!("{}", to_string(&report)?);
+    Ok(())
+}
+
+fn is_probe(entry: &IndexEntry) -> bool {
+    // 独立探针只有平台和轮次两段文本。两个 4 KiB 页足以容纳 NAR 包装与压缩开销。
+    const LIMIT: u64 = 8192;
+    entry.name == "nixcache-probe"
+        && entry.narinfo_meta.references.is_empty()
+        && entry.nar_size <= LIMIT
+        && entry
+            .narinfo_meta
+            .file_size
+            .is_some_and(|size| size <= LIMIT)
+}

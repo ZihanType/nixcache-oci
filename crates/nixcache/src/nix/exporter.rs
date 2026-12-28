@@ -394,14 +394,14 @@ impl ParallelExporter {
         let (reader, writer) = tokio::io::duplex(DUPLEX_BUFFER_SIZE);
 
         let compress_handle = tokio::spawn(async move {
-            // 正常使用 Zstd 的默认压缩级别 3。回环测试用快速模式模拟压缩版本变化。
+            // 正常使用 Zstd 的默认压缩级别 3。回环测试用级别 1 模拟同大小或不同大小的替代压缩版本。
             let level = Level::Precise(3);
             #[cfg(feature = "test-ghcr")]
             let level = {
                 use crate::env::Env;
 
                 if Env::get_bool("NIXCACHE_TEST_FAST_ZSTD") == Some(true) {
-                    Level::Precise(-5)
+                    Level::Precise(1)
                 } else {
                     level
                 }

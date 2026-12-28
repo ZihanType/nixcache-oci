@@ -58,6 +58,15 @@ pub struct UploadLedger {
     pub repo: String,
     pub registry: String,
     pub updated: String,
+    // 重建时剩余压缩版本和冲突副本也享有完整保留期，不以原始创建时间提前回收。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuilt_at: Option<String>,
+    // 只记录恢复时无法核实的完整引用。缺边的直接与间接依赖方均禁止读取。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unresolved: BTreeSet<String>,
+    // 能识别哈希但没有可信清单的私有路径不生成伪造的索引条目，也不能改用官方证明。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unverified: BTreeSet<StoreHash>,
     pub uploads: BTreeMap<StoreHash, String>,
     // 私有路径递归引用的官方证明与账本一同切换，不占私有归档或保留时间。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -96,6 +105,9 @@ impl UploadLedger {
             repo,
             registry,
             updated: timestamp::precise_offset(now),
+            rebuilt_at: None,
+            unresolved: BTreeSet::new(),
+            unverified: BTreeSet::new(),
             uploads: BTreeMap::new(),
             official: BTreeMap::new(),
             manifests: BTreeMap::new(),
@@ -112,8 +124,15 @@ impl UploadLedger {
             || self.repo.is_empty()
             || self.registry.is_empty()
             || timestamp::parse(&self.updated).is_none()
+            || self
+                .rebuilt_at
+                .as_deref()
+                .is_some_and(|at| timestamp::parse(at).is_none())
         {
             return Err(invalid("invalid upload ledger header"));
+        }
+        for path in &self.unresolved {
+            validate_store_path(path)?;
         }
         for timestamp in self.uploads.values() {
             timestamp::parse(timestamp).ok_or_else(|| invalid("invalid upload timestamp"))?;

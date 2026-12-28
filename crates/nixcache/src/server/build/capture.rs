@@ -182,7 +182,7 @@ async fn reuse(
             {
                 None
             }
-            None => None,
+            Some(Evidence::Isolated) | None => None,
             _ => return Err(BuildSession),
         };
         if let Some(Some(state)) = summary.attempts.remove(&item.path) {
@@ -193,7 +193,7 @@ async fn reuse(
                             || current.map(|entry| entry.as_ref()) == Some(&stored.entry))
                 }
                 Candidate::Official(proof) => {
-                    current.is_none()
+                    matches!(evidence, Some(Evidence::Official(_)) | None)
                         && proof
                             .verify()
                             .is_some_and(|(h, msg)| h == hash && msg == expected)
@@ -205,7 +205,9 @@ async fn reuse(
                 continue;
             }
         }
-        if evidence.is_some() || official_signature(&expected, &item.signatures).is_some() {
+        if !matches!(evidence, Some(Evidence::Isolated))
+            && (evidence.is_some() || official_signature(&expected, &item.signatures).is_some())
+        {
             report.memory.push(hash);
         } else {
             report.fallback.push(hash);

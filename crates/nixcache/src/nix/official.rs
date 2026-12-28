@@ -6,10 +6,13 @@ use nixcache_core::{NarInfo, StoreHash, metadata::OfficialEvidence, signature::O
 use reqwest::{Client, StatusCode, redirect::Policy, retry};
 
 use super::filter::NixPathInfoItem;
-use crate::receipt::{content, fingerprint, official_signature};
-
 #[cfg(feature = "test-ghcr")]
 use crate::env::Env;
+use crate::{
+    BuilderError,
+    receipt::{content, fingerprint, official_signature},
+    retention::invalid,
+};
 
 // narinfo 是短文本，限制为 1 MiB，兼顾大型引用列表和异常响应的内存上限。
 const MAX_NARINFO_BYTES: usize = 1024 * 1024;
@@ -33,27 +36,84 @@ fn only_third_party(item: &NixPathInfoItem, own_key: Option<&str>) -> bool {
         })
 }
 
-pub(crate) async fn fetch(client: &Client, base: &str, hash: &StoreHash) -> Option<NarInfo> {
+/// 仅 404 或已完整读到但不能验证的回复代表缺少可信证明。权限、限流和断流不能折成缺失。
+async fn lookup(
+    client: &Client,
+    base: &str,
+    hash: &StoreHash,
+) -> Result<Option<NarInfo>, BuilderError> {
+    let unavailable = |_| invalid("官方缓存请求未完成");
     let mut response = client
         .get(format!("{base}/{hash}.narinfo"))
         .send()
         .await
-        .ok()?;
-    if response.status() != StatusCode::OK
-        || response
-            .content_length()
-            .is_some_and(|n| n > MAX_NARINFO_BYTES as u64)
+        .map_err(unavailable)?;
+    match response.status() {
+        StatusCode::OK => {}
+        StatusCode::NOT_FOUND => return Ok(None),
+        _ => return Err(invalid("无法核实官方缓存状态")),
+    }
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_NARINFO_BYTES as u64)
     {
-        return None;
+        return Ok(None);
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
+    while let Some(chunk) = response.chunk().await.map_err(unavailable)? {
         if chunk.len() > MAX_NARINFO_BYTES - body.len() {
-            return None;
+            return Ok(None);
         }
         body.extend_from_slice(&chunk);
     }
-    NarInfo::parse(std::str::from_utf8(&body).ok()?).ok()
+    Ok(str::from_utf8(&body)
+        .ok()
+        .and_then(|text| NarInfo::parse(text).ok()))
+}
+
+pub(crate) async fn fetch(client: &Client, base: &str, hash: &StoreHash) -> Option<NarInfo> {
+    lookup(client, base, hash).await.ok().flatten()
+}
+
+pub(crate) fn client() -> Result<Client, BuilderError> {
+    Client::builder()
+        .redirect(Policy::none())
+        .retry(retry::never())
+        // 官方签名查询统一采用五秒上限，不自动转发请求或凭据。
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|_| invalid("无法初始化官方缓存请求"))
+}
+
+pub(crate) async fn recover(
+    client: &Client,
+    hash: &StoreHash,
+) -> Result<Option<OfficialEvidence>, BuilderError> {
+    let base = origin().ok_or_else(|| invalid("缺少官方缓存来源"))?;
+    let Some(info) = lookup(client, &base, hash).await? else {
+        return Ok(None);
+    };
+    Ok(verified(&info, hash))
+}
+
+fn verified(info: &NarInfo, hash: &StoreHash) -> Option<OfficialEvidence> {
+    if &info.store_hash()? != hash {
+        return None;
+    }
+    let message = fingerprint(
+        &info.store_path,
+        &info.nar_hash,
+        info.nar_size,
+        &info.references,
+    )
+    .ok()?;
+    Some(OfficialEvidence {
+        store_path: info.store_path.clone(),
+        nar_hash: info.nar_hash.clone(),
+        nar_size: info.nar_size,
+        references: info.references.clone(),
+        signature: official_signature(&message, &info.signatures)?.to_owned(),
+    })
 }
 
 /// 官方来源固定。回环测试构建绝不访问生产缓存。
@@ -97,37 +157,14 @@ async fn query(item: &NixPathInfoItem, key: &str, base: &str) -> Option<Official
     if !only_third_party(item, Some(key)) || item.is_ignored() {
         return None;
     }
-    let client = Client::builder()
-        .redirect(Policy::none())
-        .retry(retry::never())
-        // 单项请求沿用五秒上限，故障时按需上传。
-        .timeout(Duration::from_secs(5))
-        .build()
-        .ok()?;
+    let client = client().ok()?;
     let hash = item.store_hash()?;
     let info = fetch(&client, base, &hash).await?;
-    // 其他哈希不构成证据。同哈希异名须先验签，调用方须比对完整指纹并拒绝冲突。
-    if info.store_hash()? != hash {
-        return None;
+    let evidence = verified(&info, &hash)?;
+    if evidence.verify()?.1 == expected {
+        return Some(proof(item, &evidence.signature));
     }
-    let message = fingerprint(
-        &info.store_path,
-        &info.nar_hash,
-        info.nar_size,
-        &info.references,
-    )
-    .ok()?;
-    let signature = official_signature(&message, &info.signatures)?;
-    if expected == message {
-        return Some(proof(item, signature));
-    }
-    Some(OfficialEvidence {
-        store_path: info.store_path.clone(),
-        nar_hash: info.nar_hash.clone(),
-        nar_size: info.nar_size,
-        references: info.references.clone(),
-        signature: signature.to_owned(),
-    })
+    Some(evidence)
 }
 
 #[cfg(test)]

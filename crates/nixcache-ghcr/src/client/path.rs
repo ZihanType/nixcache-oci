@@ -1,11 +1,14 @@
 //! 受控清单只描述一条私有路径。根据同一份 narinfo 重建清单，可离线核对索引中的身份。
-use std::{collections::HashMap, slice::from_ref};
+use std::{
+    collections::{BTreeSet, HashMap},
+    slice::from_ref,
+};
 
 use nixcache_core::{
     IndexEntry, NarDigest, NarInfo, PathManifest, StoreHash, metadata::verified_content,
-    signature::verify_signature, timestamp,
+    signature::verify_signature, timestamp, validate_store_path,
 };
-use serde_json::{from_str, to_value};
+use serde_json::{Value, from_str, to_value};
 use time::UtcDateTime;
 
 use super::{
@@ -21,6 +24,12 @@ pub const PATH_PREFIX: &str = "nixcache-path-";
 const PATH_KIND: &str = "path-v1";
 const NARINFO: &str = "org.nixos.nixcache.narinfo";
 const BINDING: &str = "org.nixos.nixcache.binding";
+
+pub enum PathCandidate {
+    Verified(StoreHash, Box<IndexEntry>),
+    Damaged(BTreeSet<StoreHash>),
+    Other,
+}
 
 pub struct PathClient<'a, T: OciTransport> {
     client: &'a OciClient<T>,
@@ -97,10 +106,17 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         expected: &NarDigest,
         key: &str,
     ) -> Result<bool, OciError> {
-        let stored = self.read(&tag(hash, archive), key).await?;
-        Ok(stored
-            .and_then(|entry| entry.manifest)
-            .is_some_and(|proof| proof.digest == *expected))
+        if let Some(stored) = self.read(&tag(hash, archive), key).await? {
+            return Ok(stored
+                .manifest
+                .is_some_and(|proof| proof.digest == *expected));
+        }
+        // 重建可选中已失去标签的版本。只在标签明确不存在时按冻结摘要复验原件。
+        let Some(raw) = self.client.manifests().get(expected.as_str()).await? else {
+            return Ok(false);
+        };
+        let (actual, entry) = self.decode(&raw, key)?;
+        Ok(actual == *hash && entry.nar_digest == *archive)
     }
 
     /// 重建时只依赖注册表和独立的信任根。不能凭清单推断原发布时刻、来源平台或保留期。
@@ -115,11 +131,65 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         if reference != tag(&hash, &digest) {
             return Err(invalid("路径清单标签不规范"));
         }
-        let Some((raw, actual)) = self.client.manifests().get_with_digest(reference).await? else {
+        let Some(raw) = self.client.manifests().get(reference).await? else {
             return Ok(None);
         };
-        let manifest: OciImageManifest = from_str(&raw).map_err(|_| invalid("路径清单格式错误"))?;
+        let (actual, entry) = self.decode(&raw, key)?;
+        if actual != hash || entry.nar_digest != digest {
+            return Err(invalid("清单与标签路径或归档不匹配"));
+        }
+        Ok(Some(entry))
+    }
+
+    /// 同一受控清单可能已经没有标签。不能从损坏清单接受任何内容，只保留可识别的路径哈希来阻断回源。
+    pub fn candidate(&self, raw: &str, labels: &BTreeSet<String>, key: &str) -> PathCandidate {
+        let tags = labels.iter().filter(|name| name.starts_with(PATH_PREFIX));
+        if let Ok((hash, entry)) = self.decode(raw, key) {
+            let expected = tag(&hash, &entry.nar_digest);
+            if tags.clone().all(|name| *name == expected) {
+                return PathCandidate::Verified(hash, Box::new(entry));
+            }
+        }
+        let parsed = from_str::<Value>(raw).ok();
+        let notes = parsed.as_ref().and_then(|m| m.get("annotations"));
+        let info = notes.and_then(|n| n.get(NARINFO)).and_then(Value::as_str);
+        if info.is_none()
+            && notes
+                .and_then(|n| n.get(MANAGED_KIND))
+                .and_then(Value::as_str)
+                != Some(PATH_KIND)
+            && tags.clone().next().is_none()
+        {
+            return PathCandidate::Other;
+        }
+        let mut hashes = BTreeSet::new();
+        for name in tags {
+            if let Some((hash, _)) = name[PATH_PREFIX.len()..].split_once('-')
+                && let Ok(hash) = StoreHash::parse(hash)
+            {
+                hashes.insert(hash);
+            }
+        }
+        if let Some(info) = info {
+            for line in info.lines() {
+                if let Some(path) = line.trim().strip_prefix("StorePath:")
+                    && let Ok(hash) = validate_store_path(path.trim())
+                {
+                    hashes.insert(hash);
+                }
+            }
+        }
+        PathCandidate::Damaged(hashes)
+    }
+
+    /// 完整枚举可能包含无标签版本。只从经传输校验的原文读取，仍按本包身份验证规范字节。
+    fn decode(&self, raw: &str, key: &str) -> Result<(StoreHash, IndexEntry), OciError> {
+        let manifest: OciImageManifest = from_str(raw).map_err(|_| invalid("路径清单格式错误"))?;
         manifest.validate_for(self.client.limits(), PATH_KIND)?;
+        let [layer] = manifest.layers.as_slice() else {
+            return Err(invalid("路径清单必须有唯一归档层"));
+        };
+        let digest = NarDigest::parse(&layer.digest)?;
         let notes = manifest
             .annotations
             .ok_or_else(|| invalid("缺少路径清单注解"))?;
@@ -138,7 +208,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
             nar_size: info.nar_size,
             nar_digest: digest,
             manifest: Some(PathManifest {
-                digest: NarDigest::parse(&actual)?,
+                digest: NarDigest::parse(ContentDigest::from_bytes(raw.as_bytes()).as_str())?,
                 binding: binding.clone(),
             }),
             added: timestamp::seconds_z(UtcDateTime::now()),
@@ -146,10 +216,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
             origin: None,
         };
         // 用唯一的规范清单对照原始字节摘要，连同管理标记、空配置、唯一层和末尾换行一起核对。
-        if self.verify(&entry, key)? != hash {
-            return Err(invalid("清单与标签路径不匹配"));
-        }
-        Ok(Some(entry))
+        Ok((self.verify(&entry, key)?, entry))
     }
 
     /// 仅复用已验签的原始绑定重建同一清单；调用方须先下载并核验正文。

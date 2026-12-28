@@ -50,6 +50,7 @@ class Packages(BaseHTTPRequestHandler):
     received_sizes = []
     failure = None
     official = {}
+    lookups = []
     pause_upload = None
     pause_manifest = None
     wait_for_manifests = None
@@ -114,9 +115,12 @@ class Packages(BaseHTTPRequestHandler):
             self.personal_calls.append((op, path, self.headers.get("Range")))
         if op not in ("HEAD", "GET"):
             writes.append((op, path))
+        if path.endswith(".narinfo"):
+            self.lookups.append(self.path)
         if path in self.official and op == "GET":
             assert not self.headers.get("Authorization")
-            return self.reply(200, self.official[path])
+            body = self.official[path]
+            return self.reply(body) if isinstance(body, int) else self.reply(200, body)
         if path == "/token":
             if not self.headers.get("Authorization"):
                 if anonymous == "denied" and self.failure != "anonymous":
@@ -161,6 +165,13 @@ class Packages(BaseHTTPRequestHandler):
                 return self.reply(404)
             if self.failure == "missing-page":
                 return self.reply(404)
+            if self.failure == "swap-versions":
+                # 列表总数不变，第二次枚举的版本 ID 被替换。
+                type(self).failure = "swapped"
+            elif self.failure == "swapped":
+                key = tags["nixcache-initialized"]
+                ids[key] = max(ids.values()) + 1
+                type(self).failure = None
             rows = [{"name": key, "id": number, "created_at": created.get(key, "2020-01-01T00:00:00Z"),
                      "metadata": {"container": {"tags": [t for t, v in tags.items() if v == key]}}}
                     for key, number in reversed(list(ids.items()))]
@@ -362,6 +373,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         from observations import check_observations
         check("init")
         check_observations(binary, env, downloads)
+        server.shutdown()
+        sys.exit(0)
+    if mode == "--rebuild":
+        from rebuild import check_rebuild
+        check("init")
+        check_rebuild(binary, env, check, Packages, blobs, writes, tags, manifests, ids, registry_reads)
         server.shutdown()
         sys.exit(0)
     if mode == "--isolation":

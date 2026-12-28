@@ -13,7 +13,7 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 use super::{super::live::Evidence, AppState, BuildSession, Env, LiveIndex, ProxyError};
 use crate::{
-    init::check_private_package,
+    init::check_scheduling,
     nix::{
         ParallelExportConfig,
         exporter::{ExportAttempts, ExportPhase, retryable},
@@ -97,9 +97,7 @@ impl Uploader {
         if key != index.key || oci.repo() != id.repo {
             return Err(BuildSession);
         }
-        check_private_package(&oci)
-            .await
-            .map_err(|_| BuildSession)?;
+        check_scheduling(&oci).await.map_err(|_| BuildSession)?;
         let signer = PathSigner::load(&signing_key)
             .await
             .map_err(|_| BuildSession)?;
@@ -152,7 +150,10 @@ impl Uploader {
             });
         }
         // 图外路径不能触发第三方探测、签名或上传。官方签名必须证明完全相同的原始内容。
-        let proof = if let Some(Evidence::Official(proof)) = evidence {
+        let proof = if matches!(evidence, Some(Evidence::Isolated)) {
+            // 有官方签名也不能把已知故障的私有归档当成免传项。
+            None
+        } else if let Some(Evidence::Official(proof)) = evidence {
             Some(proof)
         } else if authorized {
             official::evidence(item, &self.index.key).await

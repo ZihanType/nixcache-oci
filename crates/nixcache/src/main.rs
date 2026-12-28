@@ -6,12 +6,12 @@ use nixcache::{
     artifact, backup,
     cli::{Cli, Commands},
     device,
-    init::{check_private_package, initialize_cache},
+    init::{check_scheduling, initialize_cache},
     inventory::{self, probe},
     list::run_list,
     metrics,
     options::{CliError, OciTargetArgs},
-    recovery, report,
+    rebuild, recovery, report,
     retention::run_retained_gc,
     reuse_mode, round, server, snapshot,
     summary::write_package_deletion_summary,
@@ -54,6 +54,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let metadata = matches!(
         cli.command,
         Commands::Backup { .. }
+            | Commands::RebuildIndex { .. }
+            | Commands::CheckScheduling { .. }
             | Commands::Recover(_)
             | Commands::Metadata { .. }
             | Commands::Inventory { .. }
@@ -135,6 +137,20 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Commands::Proxy(args) => server::run(args).await?,
         #[cfg(unix)]
         Commands::BuildDrain { build_session } => server::drain(&build_session).await?,
+        Commands::CheckScheduling { oci, auth } => {
+            let (repo, registry, credentials) = oci.authenticated(&auth).await?;
+            let oci = create_tokio_reqwest_client(
+                &registry,
+                &repo,
+                credentials,
+                false,
+                Default::default(),
+            )?;
+            check_scheduling(&oci)
+                .await
+                .map_err(|_| "当前无法确认调度已开放")?;
+        }
+        Commands::RebuildIndex { oci, auth } => rebuild::run(oci, auth).await?,
         Commands::Init { oci, auth } => {
             let (repo, registry, credentials) = oci.authenticated(&auth).await?;
             initialize_cache(&registry, &repo, credentials).await?;
@@ -189,7 +205,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     true,
                     Default::default(),
                 )?;
-                check_private_package(&oci).await?;
+                check_scheduling(&oci).await?;
                 oci.retention().check_delete_permission().await?;
             } else {
                 run_retained_gc(&args, &repo, &registry, credentials).await?;

@@ -14,8 +14,8 @@ use std::{convert::TryFrom, sync::Arc};
 pub use blob::BlobClient;
 pub use deletion::{DeletionClient, PackageDeletionPreview};
 pub use index::IndexClient;
-pub use manifest::{FetchedOciArtifact, ManifestClient, TagList};
-pub use path::{PATH_PREFIX, PathClient};
+pub use manifest::{FetchedOciArtifact, ManifestClient, SCHEDULING, TagList};
+pub use path::{PATH_PREFIX, PathCandidate, PathClient};
 pub use retention::{NarReclaimReport, NarReclaimStatus, RetentionClient, validate_nar};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 

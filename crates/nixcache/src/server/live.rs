@@ -26,6 +26,7 @@ struct Current {
 }
 
 pub(super) enum Evidence {
+    Isolated,
     Private(Arc<IndexEntry>),
     Official(OfficialEvidence),
 }
@@ -67,7 +68,10 @@ impl LiveIndex {
         if let Some(entry) = state.entries.get(hash) {
             return Ok(Some(Evidence::Private(entry.clone())));
         }
-        Ok(state.official.get(hash).cloned().map(Evidence::Official))
+        if let Some(proof) = state.official.get(hash) {
+            return Ok(Some(Evidence::Official(proof.clone())));
+        }
+        Ok(state.isolated.contains(hash).then_some(Evidence::Isolated))
     }
 
     // 只有完整验签的条目才进入这两个不可变视图。复用时比较全部内容指纹，

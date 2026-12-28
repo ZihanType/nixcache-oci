@@ -24,6 +24,8 @@ nixcache init
 
 工具自动追加 `/nix-cache`。所有平台读写同一个包 `ghcr.io/owner/repo/nix-cache`。新缓存先执行一次 `nixcache init`。初始化需要写包权限，无需安装 Nix 或提供签名密钥。先写固定空标记，核实包为 Private、GHCR 拒绝匿名拉取且包内只有该标记后，创建空索引和账本。重复执行只校验，任一层缺失或损坏都不会重建。
 
+新版私有包的索引格式升级和可变元数据意外丢失都可在独立的 Linux 作业中运行 [`nixcache rebuild-index`](docs/operations.md#从路径清单重建索引)。只需受控路径清单、归档和独立信任配置。回读并下载探针验签通过后才恢复调度。
+
 已有 D1 部署需先完成[迁移与验收](docs/adr/0038-return-to-ghcr-publication.md#首次切换)再切换代理。`init` 不会迁移元数据或清空已有缓存。
 
 个人设备设置 `NIXCACHE_REPO` 和 `NIXCACHE_PUBLIC_KEY` 后，运行 `nixcache auth login` 验证并保存 GHCR 只读 PAT。运行 `nixcache proxy --personal --trusted-key "$NIXCACHE_PUBLIC_KEY" --segments memory` 启动前台代理。默认地址为 `http://127.0.0.1:37515`。客户端需配置信任的缓存公钥和本地 netrc。
@@ -66,6 +68,8 @@ nixcache report overview --days 14 --html cache.html
 运行 `bash test/test-e2e.sh --personal` 单独核对个人代理。测试使用模拟系统凭据、独立伪终端、回环 GHCR 和动态端口，向空 Store 复制并验签。覆盖无交互拒绝、附件解密、指定快照、分段重试和跨进程续传。运行 `python3 nix/tests/cache-control.py` 测试 Nix 包装器。两个入口均不访问真实钥匙串。正式发行件按[本机验证候选清单](docs/releases.md#在-apple-silicon-本机验证候选清单)核对。
 
 运行 `bash test/test-e2e.sh --ghcr-snapshot` 单独核对 GHCR 快照。该测试用本机原生 Nix 离线构建三个小型派生，在隔离 Store 中签名并上传到回环注册表。独立代理按摘要将归档复制到空 Store 验签，同时检查仅续期、分片变更、未提交内容不可见和损坏时拒绝读取。两个路径共享正文时会分别核对清单和代理返回的 narinfo，重压缩后还要从旧快照取回原版。无需启动 Worker 或提供真实凭据。
+
+运行 `bash test/test-e2e.sh --rebuild` 在回环注册表删除全部生产索引、历史快照和账本。重建时隐藏 Nix 和原 Store，核对无标签版本、取消前上传、压缩选择、签名故障、官方递归引用、隔离范围、枚举中断和探针验签。
 
 运行 `bash test/test-e2e.sh --isolation` 验证故障复核、清单补建、跨官方引用的传递隔离、受信补传和原快照一次复验。
 

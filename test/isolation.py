@@ -138,7 +138,11 @@ def check_isolation(binary, env, check, packages, blobs, writes, tags, manifests
     # 仅后续受信构建的捕获集合允许补传。新增探针和直接修复计入本轮变化。
     env.update(GITHUB_RUN_ID="124", GITHUB_RUN_ATTEMPT="1")
     # 构建范围含直接补传的子路径和间接恢复的父路径，后者不应计入本轮变化。
+    # 已隔离私有项即使另带第三方签名，也不能在补传前查询官方缓存。
+    subprocess.run(["nix", "store", "sign", "--key-file", third, path], env=env, check=True)
+    packages.lookups.clear()
     repaired = capture(linux, fixed=(parent, parent_file, path))
+    assert not packages.lookups, packages.lookups
     assert Path(parent).name[:32] in repaired["capture"]["private"]
     assert repaired["capture"]["private"][h]["staged"] and blobs[digest] == saved
     env.update(NIXCACHE_RECEIPT_ATTEMPTS=json.dumps({linux: 1}), NIXCACHE_EXPECT_SYSTEMS=linux)
@@ -175,3 +179,56 @@ def check_isolation(binary, env, check, packages, blobs, writes, tags, manifests
     blobs[digest] = saved
     check("snapshot", "repair-recovered")
     visible([path, parent, top, sibling], [])
+
+    # 真实官方签名与第三方签名并存。离线还原 Nix 2.35.6+1 的纯符号链接输出，
+    # 在隔离 Store 注册公开的 NAR 身份和引用。既不执行链接，也不复制宿主软件。
+    mixed = "/nix/store/s9iwi9g0rw4i0mv4x3lahdi6m51jvl8j-nix-2.35.6+1"
+    target = "/nix/store/ny4d5fwakzlx2kzr56wslgf857wc22an-nix-2.35.6+1"
+    files = [
+        "Library/LaunchDaemons/org.nixos.nix-daemon.plist", "bin/nix",
+        "etc/profile.d/nix-daemon.fish", "etc/profile.d/nix-daemon.sh",
+        "etc/profile.d/nix.fish", "etc/profile.d/nix.sh",
+        "share/bash-completion/completions/nix", "share/fish/vendor_completions.d/nix.fish",
+        "share/zsh/site-functions/_nix", "share/zsh/site-functions/run-help-nix",
+    ]
+    links = {name: target + "/" + name for name in files}
+    tools = ["build", "channel", "collect-garbage", "copy-closure", "daemon", "env",
+             "hash", "instantiate", "prefetch-url", "shell", "store"]
+    links.update({"bin/nix-" + name: "nix" for name in tools})
+    links["libexec/nix/build-remote"] = "../../bin/nix"
+    for name, dest in links.items():
+        symlink = root / "writer" / mixed[1:] / name
+        symlink.parent.mkdir(exist_ok=True, parents=True)
+        symlink.symlink_to(dest)
+    (root / "writer" / target[1:]).write_bytes((root / "writer" / sibling[1:]).read_bytes())
+    raw = subprocess.check_output(["nix-store", "--dump-db", sibling], env=env, text=True)
+    subprocess.run(["nix-store", "--load-db"], input=raw.replace(sibling, target), env=env, text=True, check=True)
+    nar_hash = "sha256:0n99zd8ark1dxqanhg9z2p1fpwklvcjl9yzm851zdfa5gbb321iw"
+    raw_hash = subprocess.check_output(["nix", "hash", "convert", "--to", "base16", nar_hash],
+                                       env=env, text=True).strip()
+    raw = "\n".join([mixed, raw_hash, "7688", "", "1", target, ""])
+    subprocess.run(["nix-store", "--load-db"], input=raw, env=env, text=True, check=True)
+    check("snapshot-fixture", "--signing-key-file", secret, "--path", target, "--path", mixed)
+    h = Path(mixed).name[:32]
+    tag, = [t for t in tags if t.startswith("nixcache-path-" + h)]
+    archive = json.loads(manifests[tags[tag]])["layers"][0]["digest"]
+    raw = blobs.pop(archive)
+    check("rebuild-index")
+    cache = root / "official-sigs"
+    cache.mkdir()
+    (cache / "nix-cache-info").write_text("StoreDir: /nix/store\n")
+    signature = "cache.nixos.org-1:C+CrR1oUNn0j85GM67gtNWG5OzZLHBl6ZPPi53qtjnWirxIXAydrQPKhqzaf3DKZvtKGVlgZTeWLupDxgu7gAw=="
+    (cache / (h + ".narinfo")).write_text(
+        f"StorePath: {mixed}\nURL: nar/public.nar\nCompression: none\nNarHash: {nar_hash}\n"
+        f"NarSize: 7688\nReferences: {Path(target).name}\nSig: {signature}\n")
+    subprocess.run(["nix", "store", "copy-sigs", "--store", writer, "--substituter", cache.as_uri(), mixed],
+                   env=env, check=True, timeout=30)
+    subprocess.run(["nix", "store", "sign", "--store", writer, "--key-file", third, mixed], env=env, check=True)
+    actual = subprocess.check_output(["nix", "path-info", "--json", mixed], env=env, text=True)
+    assert signature in actual and "third-1:" in actual
+    parent_file.write_text(mixed)
+    fresh = subprocess.check_output(["nix-store", "--add-fixed", "sha256", parent_file],
+                                    env=env, text=True).strip()
+    refs(fresh, mixed)
+    new = capture(linux, fixed=(fresh, parent_file, mixed))
+    assert new["capture"]["private"][h]["staged"] and blobs[archive] == raw

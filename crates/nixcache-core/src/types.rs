@@ -1387,7 +1387,10 @@ impl ShardDataPayload {
                     details: format!("entry {hash} belongs to another shard"),
                 });
             }
-            if entry.system.is_none_or(|system| !system.is_known()) {
+            // 仅凭受控清单重建时没有原始构建来源，不能把恢复机器当成来源平台。
+            if entry.system.is_some_and(|system| !system.is_known())
+                || (entry.system.is_none() && (entry.origin.is_some() || entry.manifest.is_none()))
+            {
                 return Err(CoreError::InvalidShard {
                     details: format!("entry {hash} has an unknown or missing system"),
                 });

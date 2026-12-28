@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use time::UtcDateTime;
 
 use crate::{
-    BuilderError, init::check_private_package, nix::exporter::ExportedStorePath,
+    BuilderError, init::check_scheduling, nix::exporter::ExportedStorePath,
     options::DEFAULT_BASELINE_TAG as TAG, retention::invalid, snapshot::archives::verify_uploaded,
 };
 
@@ -97,10 +97,8 @@ impl Production {
     pub(crate) fn into_views(mut self) -> (Arc<Entries>, Proofs, HashSet<StoreHash>) {
         if !self.isolated.is_empty() {
             Arc::make_mut(&mut self.entries).retain(|hash, _| !self.isolated.contains(hash));
-            self.ledger
-                .official
-                .retain(|hash, _| !self.isolated.contains(hash));
         }
+        // 构建仍需区分官方依赖与故障私有项。代理按隔离集合拒绝两者的读取和回源。
         (self.entries, self.ledger.official, self.isolated)
     }
 
@@ -112,7 +110,7 @@ impl Production {
         observed: &HashSet<StoreHash>,
         official: Vec<OfficialEvidence>,
     ) -> Result<Prepared, BuilderError> {
-        check_private_package(oci).await?;
+        check_scheduling(oci).await?;
         let entries = Arc::make_mut(&mut self.entries);
         let key = &self.key;
         let ledger = &mut self.ledger;
@@ -172,6 +170,7 @@ impl Production {
             ledger.retired_paths.remove(&uploaded.manifest_digest);
             dirty.insert(hash.shard_id());
             changed.insert(hash.clone());
+            ledger.unverified.remove(&hash);
             entries.insert(hash, Arc::new(entry));
         }
 
@@ -192,6 +191,9 @@ impl Production {
         }
         for proof in official {
             let (hash, message) = proof.verify().ok_or_else(|| invalid("官方签名失效"))?;
+            if ledger.unverified.contains(&hash) {
+                return Err(invalid("私有清单未核实，不接受同路径的官方免传证明"));
+            }
             if let Some(old) = ledger.official.insert(hash, proof)
                 && old.verify().is_none_or(|(_, prior)| prior != message)
             {
@@ -208,7 +210,10 @@ impl Production {
                 return Err(invalid("私有与官方路径的原始内容或引用冲突"));
             }
         }
-        let required = official_closure(entries, &ledger.official)?;
+        ledger
+            .unresolved
+            .retain(|path| !resolved(path, entries, &ledger.official));
+        let required = official_closure(entries, ledger)?;
         ledger.official.retain(|hash, _| required.contains(hash));
         let hidden = isolated(entries, ledger)?;
         if observed.iter().any(|hash| hidden.contains(hash)) {
@@ -282,7 +287,7 @@ impl Production {
             ..
         } = self;
         let entries = Arc::unwrap_or_clone(entries);
-        let required = official_closure(&entries, &ledger.official)?;
+        let required = official_closure(&entries, &ledger)?;
         ledger.official.retain(|hash, _| required.contains(hash));
         check_ledger_and_references(&ledger, &entries)?;
         ledger.history.insert(NarDigest::parse(&digest)?);
@@ -300,40 +305,7 @@ impl Production {
             }
             manifest.to_json_string()?
         } else {
-            // 先清除变化分片的旧描述，最后一条路径退出的分片不会再生成新层。
-            for id in &dirty {
-                root.shards[usize::from(*id)] = ShardDescriptor::empty(*id)?;
-            }
-            let changed = entries
-                .into_iter()
-                .filter(|(hash, _)| dirty.contains(&hash.shard_id()))
-                .map(|(hash, entry)| (hash, Arc::unwrap_or_clone(entry)))
-                .collect();
-            let changes = partition_entries_by_shard(changed);
-            let updates = stream::iter(changes)
-                .map(|(id, entries)| async move {
-                    let payload = ShardDataPayload::with_entries(id, entries)?;
-                    let (digest, compressed, uncompressed) =
-                        oci.indexes().push_shard_data(&payload).await?;
-                    Ok::<_, BuilderError>(ShardDescriptor::new(
-                        payload.shard_id,
-                        digest,
-                        compressed,
-                        uncompressed,
-                        payload.len(),
-                        payload.compute_merkle_hash()?,
-                    )?)
-                })
-                .buffer_unordered(CONCURRENCY)
-                .try_collect::<Vec<_>>()
-                .await?;
-            for descriptor in updates {
-                let id = usize::from(descriptor.shard_id);
-                root.shards[id] = descriptor;
-            }
-            root.recalculate_merkle_root()?;
-            root.generated = precise_offset(now);
-            root.public_key = key;
+            write_shards(oci, &mut root, entries, dirty, key, now).await?;
             oci.indexes().prepare(TAG, &root, &ledger).await?
         };
         Ok(Prepared {
@@ -347,13 +319,59 @@ impl Production {
     }
 }
 
+/// 普通发布替换变化分片，重建从新根写入所有分片。两者只在层完整就绪后才提交。
+pub(crate) async fn write_shards<T: OciTransport + Clone>(
+    oci: &OciClient<T>,
+    root: &mut CacheIndexRoot,
+    entries: Entries,
+    dirty: HashSet<u16>,
+    key: String,
+    now: UtcDateTime,
+) -> Result<(), BuilderError> {
+    // 先清除变化分片的旧描述，最后一条路径退出的分片不会再生成新层。
+    for id in &dirty {
+        root.shards[usize::from(*id)] = ShardDescriptor::empty(*id)?;
+    }
+    let changed = entries
+        .into_iter()
+        .filter(|(hash, _)| dirty.contains(&hash.shard_id()))
+        .map(|(hash, entry)| (hash, Arc::unwrap_or_clone(entry)))
+        .collect();
+    let changes = partition_entries_by_shard(changed);
+    let updates = stream::iter(changes)
+        .map(|(id, entries)| async move {
+            let payload = ShardDataPayload::with_entries(id, entries)?;
+            let (digest, compressed, uncompressed) =
+                oci.indexes().push_shard_data(&payload).await?;
+            Ok::<_, BuilderError>(ShardDescriptor::new(
+                payload.shard_id,
+                digest,
+                compressed,
+                uncompressed,
+                payload.len(),
+                payload.compute_merkle_hash()?,
+            )?)
+        })
+        .buffer_unordered(CONCURRENCY)
+        .try_collect::<Vec<_>>()
+        .await?;
+    for descriptor in updates {
+        let id = usize::from(descriptor.shard_id);
+        root.shards[id] = descriptor;
+    }
+    root.recalculate_merkle_root()?;
+    root.generated = precise_offset(now);
+    root.public_key = key;
+    Ok(())
+}
+
 impl Prepared {
     /// 写任务在工作流中互斥。提交前再次确认当前生产入口，防止使用过期的计划覆盖新发布。
     pub(crate) async fn commit<T: OciTransport + Clone>(
         &self,
         oci: &OciClient<T>,
     ) -> Result<(), BuilderError> {
-        check_private_package(oci).await?;
+        check_scheduling(oci).await?;
         let current = oci.manifests().get_with_digest(TAG).await?;
         if current.is_none_or(|(_, digest)| digest != self.previous) {
             return Err(invalid("生产快照已改变，拒绝覆盖"));
@@ -441,20 +459,28 @@ pub(crate) fn isolated(
     entries: &Entries,
     ledger: &UploadLedger,
 ) -> Result<HashSet<StoreHash>, BuilderError> {
-    if ledger.isolated.is_empty() {
+    if ledger.isolated.is_empty() && ledger.unresolved.is_empty() && ledger.unverified.is_empty() {
         return Ok(HashSet::new());
     }
     let mut parents: HashMap<StoreHash, Vec<&StoreHash>> = HashMap::new();
     let private = entries.iter().map(|(h, e)| (h, &e.narinfo_meta.references));
     let official = ledger.official.iter().map(|(h, p)| (h, &p.references));
+    let mut stack = ledger
+        .isolated
+        .keys()
+        .chain(&ledger.unverified)
+        .collect::<Vec<_>>();
     for (hash, refs) in private.chain(official) {
         for name in refs {
-            let child = validate_store_path(&format!("/nix/store/{name}"))?;
+            let path = format!("/nix/store/{name}");
+            let child = validate_store_path(&path)?;
+            if ledger.unresolved.contains(&path) {
+                stack.push(hash);
+            }
             parents.entry(child).or_default().push(hash);
         }
     }
     let mut disabled = HashSet::new();
-    let mut stack = ledger.isolated.keys().collect::<Vec<_>>();
     while let Some(hash) = stack.pop() {
         if disabled.insert(hash.clone())
             && let Some(next) = parents.remove(hash)
@@ -465,7 +491,7 @@ pub(crate) fn isolated(
     Ok(disabled)
 }
 
-fn check_ledger_and_references(
+pub(crate) fn check_ledger_and_references(
     ledger: &UploadLedger,
     entries: &Entries,
 ) -> Result<(), BuilderError> {
@@ -474,6 +500,10 @@ fn check_ledger_and_references(
         .keys()
         .chain(&ledger.repaired)
         .any(|hash| !entries.contains_key(hash))
+        || ledger
+            .unverified
+            .iter()
+            .any(|hash| entries.contains_key(hash) || ledger.official.contains_key(hash))
         || ledger.uploads.len() != entries.len()
         || ledger.manifests.len() != entries.len() + ledger.retired_paths.len()
     {
@@ -503,17 +533,28 @@ fn check_ledger_and_references(
             return Err(invalid("生产条目缺少对应的上传时间或受控归档"));
         }
     }
-    if official_closure(entries, &ledger.official)?.len() != ledger.official.len() {
+    if official_closure(entries, ledger)?.len() != ledger.official.len() {
         return Err(invalid("生产快照含有不可达的官方证明"));
     }
     Ok(())
 }
 
+fn resolved(path: &str, entries: &Entries, proofs: &Proofs) -> bool {
+    let Ok(hash) = validate_store_path(path) else {
+        return false;
+    };
+    entries
+        .get(&hash)
+        .is_some_and(|e| e.narinfo_meta.store_path == path)
+        || proofs.get(&hash).is_some_and(|p| p.store_path == path)
+}
+
 // 覆盖每条私有边和可达的官方边。完整路径必须逐边检查，只有遍历子图时才按哈希去重。
 fn official_closure(
     entries: &Entries,
-    proofs: &Proofs,
+    ledger: &UploadLedger,
 ) -> Result<HashSet<StoreHash>, BuilderError> {
+    let proofs = &ledger.official;
     let mut visited = HashSet::new();
     let mut pending = entries
         .values()
@@ -523,6 +564,10 @@ fn official_closure(
         for reference in references {
             let path = format!("/nix/store/{reference}");
             let hash = validate_store_path(&path)?;
+            if ledger.unresolved.contains(&path) && !resolved(&path, entries, proofs) {
+                // 缺边在 isolated 中逐条传播，未登记为缺边的可读子图仍须完整复验。
+                continue;
+            }
             if let Some(dep) = entries.get(&hash) {
                 if dep.narinfo_meta.store_path != path {
                     return Err(invalid("私有依赖完整路径不符"));
@@ -567,7 +612,7 @@ pub async fn fixture(
 
     let signing_key_file = signing.resolve_signing_key_str();
     let key = trust(signing_key_file.as_deref()).await?;
-    check_private_package(oci).await?;
+    check_scheduling(oci).await?;
     let snapshot = Production::load(oci, &key, None).await?;
     let mut observed = HashSet::new();
     let mut added = Vec::new();

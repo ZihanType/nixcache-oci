@@ -39,6 +39,19 @@ pub async fn check_private_package<T: OciTransport + Clone>(
     check_anonymous(oci).await
 }
 
+/// 正常写入共用同一门槛。恢复任务始终允许从上次中断的暂停状态重新枚举。
+pub async fn check_scheduling<T: OciTransport + Clone>(
+    oci: &OciClient<T>,
+) -> Result<(), BuilderError> {
+    let (_, enabled) = tokio::try_join!(check_private_package(oci), async {
+        Ok::<_, BuilderError>(oci.manifests().scheduling_enabled().await?)
+    })?;
+    if !enabled {
+        return Err(invalid("索引重建尚未验收，构建、发布、修复和回收已暂停"));
+    }
+    Ok(())
+}
+
 async fn check_anonymous<T: OciTransport + Clone>(oci: &OciClient<T>) -> Result<(), BuilderError> {
     if !matches!(
         oci.manifests().anonymous_pull_denied(MARKER).await,

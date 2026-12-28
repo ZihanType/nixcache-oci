@@ -108,6 +108,20 @@ pub enum Commands {
         #[command(flatten)]
         auth: AuthTokenArgs,
     },
+    /// 在派发平台作业之前确认缓存未因索引重建而暂停
+    CheckScheduling {
+        #[command(flatten)]
+        oci: OciTargetArgs,
+        #[command(flatten)]
+        auth: AuthTokenArgs,
+    },
+    /// 从全部不可变路径清单重建索引、续期三天并实际下载探针
+    RebuildIndex {
+        #[command(flatten)]
+        oci: OciTargetArgs,
+        #[command(flatten)]
+        auth: AuthTokenArgs,
+    },
     /// 仅用测试签名和本地路径驱动正式快照写入，不能连接生产 GHCR。
     #[cfg(feature = "test-ghcr")]
     SnapshotFixture {

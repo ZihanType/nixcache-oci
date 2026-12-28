@@ -19,7 +19,7 @@ use crate::{
     artifact::{Purpose, open_receipt, open_round, seal_round},
     cli::ReadArgs,
     env::Env,
-    init::check_private_package,
+    init::check_scheduling,
     nix::{CaptureMode, exporter::ExportedStorePath, official},
     production::{Prepared, Production},
     receipt::{Submission, check_content, content, trust},
@@ -358,7 +358,7 @@ async fn execute(operation: Publication) -> Result<()> {
     let recover = matches!(operation, Publication::Recover { .. });
     let oci =
         create_tokio_reqwest_client(&registry, &repo, credentials, !recover, Default::default())?;
-    check_private_package(&oci).await?;
+    check_scheduling(&oci).await?;
     let key = trust(None).await?;
     match &operation {
         Publication::Prepare {
