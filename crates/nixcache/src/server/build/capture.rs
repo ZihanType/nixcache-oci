@@ -30,7 +30,7 @@ use super::{
     stream::Summary,
     upload::{
         ArchiveSize::{self, Large, Small},
-        Candidate, Prepared, index_cause,
+        Candidate, Prepared,
     },
 };
 use crate::{
@@ -212,19 +212,6 @@ struct Reconciliation {
     fallback: Vec<StoreHash>,
 }
 
-async fn refresh(index: &LiveIndex, failures: &Failures) -> Result<(), ProxyError> {
-    index.refresh().await.inspect_err(|&error| {
-        failures.record(
-            ExportPhase::Final,
-            0,
-            "failed",
-            index_cause("indexRefresh", error),
-            "",
-        );
-    })?;
-    Ok(())
-}
-
 // 拒绝沿反向引用传播。已上传的引用方和引用环也算受阻，每条路径只计一次。
 fn affected(paths: &[NixPathInfoItem], mut blocked: HashSet<String>) -> HashSet<String> {
     if blocked.is_empty() {
@@ -258,7 +245,7 @@ async fn reuse(
     report: &mut Reconciliation,
     failures: &Failures,
 ) -> Result<HashMap<String, Prepared>, ProxyError> {
-    refresh(index, failures).await?;
+    index.refresh_for(ExportPhase::Final).await?;
     let mut states = HashMap::new();
     for item in paths {
         let hash = item.store_hash().ok_or(BuildSession)?;
@@ -268,7 +255,7 @@ async fn reuse(
                 ExportPhase::Final,
                 0,
                 "failed",
-                index_cause("reuse", error),
+                Cause::new("reuse", error.variant()),
                 &item.path,
             );
         })?;
@@ -565,7 +552,7 @@ async fn complete(
     if scope.paths.is_empty() && scope.partial.is_some() {
         // 空捕获也必须确认生产视图可读，不能掩盖本轮发生的授权或完整性错误。
         failure.stage = "reuse";
-        refresh(index, &uploader.failures).await?;
+        index.refresh_for(ExportPhase::Final).await?;
         if !index
             .build_health
             .as_ref()

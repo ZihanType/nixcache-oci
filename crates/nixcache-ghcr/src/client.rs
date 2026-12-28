@@ -16,6 +16,7 @@ pub use deletion::{DeletionClient, PackageDeletionPreview};
 pub use index::IndexClient;
 pub use manifest::{FetchedOciArtifact, ManifestClient, SCHEDULING, TagList};
 pub use path::{PATH_PREFIX, PathCandidate, PathClient};
+pub use request::{ReadFailure, ReadRetry};
 pub use retention::RetentionClient;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -36,6 +37,7 @@ pub struct OciClient<T: OciTransport> {
     transport: T,
     limits: OciReadLimits,
     buffered_read_semaphore: Arc<Semaphore>,
+    read_retry: Option<Arc<dyn Fn(ReadRetry) + Send + Sync>>,
 }
 
 impl<T: OciTransport + Clone> OciClient<T> {
@@ -57,6 +59,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
             endpoint,
             token_manager,
             transport,
+            read_retry: None,
             buffered_read_semaphore: Arc::new(Semaphore::new(
                 usize::try_from(limits.max_parallel_reads())
                     .expect("validated parallel read limit must fit usize"),

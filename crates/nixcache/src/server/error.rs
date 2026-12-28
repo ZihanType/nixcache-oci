@@ -20,6 +20,15 @@ pub enum ProxyIndexError {
 }
 
 impl ProxyIndexError {
+    pub(super) fn variant(self) -> &'static str {
+        match self {
+            Self::Isolated => "ProxyIndexError::Isolated",
+            Self::Integrity => "ProxyIndexError::Integrity",
+            Self::Archive => "ProxyIndexError::Archive",
+            Self::Unavailable => "ProxyIndexError::Unavailable",
+        }
+    }
+
     // 只把错误类别交给个人客户端，不回显含签名地址的底层错误。
     pub(super) fn from_read(error: &OciError) -> Self {
         match error {

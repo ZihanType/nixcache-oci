@@ -35,7 +35,11 @@ use super::{
     error::ProxyIndexError,
     health::ReadHealth,
 };
-use crate::{receipt::nix32, server::index::CacheIndex};
+use crate::{
+    nix::{diagnostic::Cause, exporter::ExportPhase},
+    receipt::nix32,
+    server::index::CacheIndex,
+};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -329,6 +333,13 @@ async fn serve_nar(
         let digest = entry.nar_digest.clone();
         let size = entry.narinfo_meta.file_size;
         let live = state.index.live.clone();
+        // 只有构建代理保留读取故障。样本来自已验签的索引条目，不回显客户端请求路径。
+        let diagnostic = health.as_ref().and_then(|health| {
+            Some((
+                health.failures.clone()?,
+                entry.narinfo_meta.store_path.clone(),
+            ))
+        });
         // 常驻只读代理不保存复制历史。只有完整正文、匹配的闭包签名与 Nix 复制事件才能共同证明复用。
         let observe = move |response: Response| {
             if !live.observing() || response.status() != StatusCode::OK {
@@ -369,12 +380,24 @@ async fn serve_nar(
                 .await,
             );
         }
-        match state
-            .oci_client
-            .blobs()
-            .stream_range(digest.as_str(), &request)
-            .await
-        {
+        let observed = diagnostic.as_ref().map(|(failures, path)| {
+            failures.observe(
+                &state.oci_client,
+                "archiveRead",
+                ExportPhase::Background,
+                0,
+                path,
+            )
+        });
+        let failed = move |error: &OciError| {
+            if let Some((failures, path)) = &diagnostic {
+                let outer = ProxyIndexError::from_read(error);
+                let cause = Cause::new("archiveRead", outer.variant()).oci(error);
+                failures.record(ExportPhase::Background, 0, "failed", cause, path);
+            }
+        };
+        let client = observed.as_ref().unwrap_or(&state.oci_client);
+        match client.blobs().stream_range(digest.as_str(), &request).await {
             Ok(resp) if resp.status.is_success() => {
                 state.index.set_remote_status(true, None);
                 let content_len = resp.content_length();
@@ -392,21 +415,26 @@ async fn serve_nar(
                 }
 
                 copy_validators(&resp.headers, &mut headers);
-                let body = Body::from_stream(resp.stream.inspect_ok(move |b| {
-                    traffic.0.fetch_add(b.len() as u64, Ordering::Relaxed);
-                }));
+                let body =
+                    Body::from_stream(resp.stream.inspect_err(failed).inspect_ok(move |b| {
+                        traffic.0.fetch_add(b.len() as u64, Ordering::Relaxed);
+                    }));
                 return observe((resp.status, headers, body).into_response());
             }
-            Err(OciError::BlobNotFound { .. }) => {
+            Err(missing @ OciError::BlobNotFound { .. }) => {
                 return match state.index.confirm_missing(&nar_name).await {
                     Ok(()) => StatusCode::NOT_FOUND.into_response(),
-                    Err(error) => read_failure(health.as_ref(), &error),
+                    Err(error) => {
+                        failed(&missing);
+                        read_failure(health.as_ref(), &error)
+                    }
                 };
             }
             Err(OciError::BlobDownloadFailed(StatusCode::RANGE_NOT_SATISFIABLE)) => {
                 return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
             }
             Err(error) => {
+                failed(&error);
                 if let Some(Extension(health)) = &health {
                     health.failed(&ProxyIndexError::from_read(&error));
                 }

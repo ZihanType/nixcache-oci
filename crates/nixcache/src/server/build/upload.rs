@@ -11,10 +11,7 @@ use nixcache_core::{
 use nixcache_ghcr::{OciClient, ReqwestTransport};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
-use super::{
-    super::{ProxyIndexError, live::Evidence},
-    AppState, BuildSession, Env, LiveIndex, ProxyError,
-};
+use super::{super::live::Evidence, AppState, BuildSession, Env, LiveIndex, ProxyError};
 use crate::{
     init::check_scheduling,
     nix::{
@@ -73,16 +70,6 @@ pub(super) enum Failure {
 use ArchiveSize::{Large, Small};
 use Failure::{Reject, Retry};
 
-pub(super) fn index_cause(stage: &'static str, error: ProxyIndexError) -> Cause {
-    let variant = match error {
-        ProxyIndexError::Isolated => "ProxyIndexError::Isolated",
-        ProxyIndexError::Integrity => "ProxyIndexError::Integrity",
-        ProxyIndexError::Archive => "ProxyIndexError::Archive",
-        ProxyIndexError::Unavailable => "ProxyIndexError::Unavailable",
-    };
-    Cause::new(stage, variant)
-}
-
 pub(super) struct Uploader {
     small: Semaphore,
     large: Semaphore,
@@ -133,7 +120,11 @@ impl Uploader {
             small: Semaphore::new(Small.concurrency()),
             large: Semaphore::new(Large.concurrency()),
             transfers: Mutex::default(),
-            failures: Arc::default(),
+            failures: index
+                .build_health
+                .as_ref()
+                .and_then(|health| health.failures.clone())
+                .unwrap_or_default(),
             archives: Mutex::default(),
             index,
             oci,
@@ -167,7 +158,7 @@ impl Uploader {
                 phase,
                 0,
                 decision,
-                index_cause("evidence", error),
+                Cause::new("evidence", error.variant()),
                 &item.path,
             );
             Retry

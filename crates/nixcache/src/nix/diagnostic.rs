@@ -1,9 +1,16 @@
 //! 失败诊断只投影固定的操作、错误变体和安全字段。错误的 Display、Debug 及远端正文
 //! 都可能包含上传地址或凭据。仅在受保护的诊断文件中附上经核验的 Store 路径样本。
-use std::{io, mem::take, sync::Mutex};
+use std::{
+    io,
+    mem::take,
+    sync::{Arc, Mutex},
+};
 
 use nixcache_core::{CoreError, validate_store_path};
-use nixcache_ghcr::{ContentDigest, OciError, TokenError, TransportError};
+use nixcache_ghcr::{
+    ContentDigest, OciClient, OciError, ReqwestTransport, TokenError, TransportError,
+    client::{ReadFailure, ReadRetry},
+};
 use reqwest::StatusCode;
 use serde::Serialize;
 
@@ -26,6 +33,12 @@ pub(crate) struct Cause {
     stage: &'static str,
     chain: Vec<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    operation: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read_attempt: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_ms: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     http_status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     exit_code: Option<i32>,
@@ -40,6 +53,37 @@ pub(crate) struct Cause {
 }
 
 impl Cause {
+    // 同类错误保留首个样本的预期值和实测值，后续只累加次数。
+    fn same_group(&self, other: &Self) -> bool {
+        self.stage == other.stage
+            && self.chain == other.chain
+            && self.operation == other.operation
+            && self.read_attempt == other.read_attempt
+            && self.retry_ms == other.retry_ms
+            && self.http_status == other.http_status
+            && self.io_kind == other.io_kind
+            && self.detail == other.detail
+            && self.exit_code == other.exit_code
+    }
+
+    fn retry(stage: &'static str, retry: ReadRetry) -> Self {
+        let mut cause = match retry.reason {
+            ReadFailure::Http(status) => Self {
+                stage,
+                ..Self::default()
+            }
+            .http("HttpStatus", status),
+            ReadFailure::Timeout => Self::new(stage, "TransportError::Timeout"),
+            ReadFailure::ConnectionFailed(kind) => {
+                Self::new(stage, "TransportError::ConnectionFailed").io(&kind.into())
+            }
+        };
+        cause.operation = Some(retry.operation);
+        cause.read_attempt = Some(retry.attempt);
+        cause.retry_ms = Some(retry.delay.as_millis());
+        cause
+    }
+
     pub(crate) fn new(stage: &'static str, variant: &'static str) -> Self {
         Self {
             stage,
@@ -50,6 +94,11 @@ impl Cause {
 
     fn inner(mut self, variant: &'static str) -> Self {
         self.chain.push(variant);
+        self
+    }
+
+    pub(crate) fn context(mut self, variant: &'static str) -> Self {
+        self.chain.insert(0, variant);
         self
     }
 
@@ -87,7 +136,7 @@ impl Cause {
         cause
     }
 
-    pub(crate) fn io(mut self, error: &io::Error) -> Self {
+    fn io(mut self, error: &io::Error) -> Self {
         // 流式读取把 OCI 错误嵌在 io::Error 内，不能只报告 Other。
         if let Some(source) = error.get_ref().and_then(|e| e.downcast_ref::<OciError>()) {
             return self.oci(source);
@@ -177,7 +226,7 @@ impl Cause {
         self.inner(kind)
     }
 
-    fn oci(mut self, error: &OciError) -> Self {
+    pub(crate) fn oci(mut self, error: &OciError) -> Self {
         use OciError::*;
         let kind = match error {
             BlobCheckFailed(s) => return self.http("OciError::BlobCheckFailed", s.as_u16()),
@@ -269,6 +318,7 @@ impl Cause {
 // 同一错误变体覆盖多处检查。只匹配本地固定短语，永不回显输入字符串或动态拼接的 details。
 fn safe_detail(details: &str) -> Option<&'static str> {
     [
+        "缺少指定生产快照，请核实访问权限和包状态",
         "归档解压后超长",
         "归档原始内容与签名元数据不符",
         "归档响应不完整",
@@ -321,6 +371,22 @@ pub(crate) struct Group {
 pub(crate) struct Failures(Mutex<Vec<Group>>);
 
 impl Failures {
+    // 每次导出拥有自己的路径、阶段和次数，内部读取重试不增加导出次数。
+    pub(crate) fn observe(
+        self: &Arc<Self>,
+        client: &OciClient<ReqwestTransport>,
+        stage: &'static str,
+        phase: ExportPhase,
+        attempt: usize,
+        path: &str,
+    ) -> OciClient<ReqwestTransport> {
+        let failures = self.clone();
+        let path = path.to_owned();
+        client.observe_read_retries(move |retry| {
+            failures.record(phase, attempt, "retry", Cause::retry(stage, retry), &path);
+        })
+    }
+
     pub(crate) fn record(
         &self,
         phase: ExportPhase,
@@ -338,12 +404,7 @@ impl Failures {
             row.phase == phase
                 && row.attempt == attempt
                 && row.decision == decision
-                && row.cause.stage == cause.stage
-                && row.cause.chain == cause.chain
-                && row.cause.http_status == cause.http_status
-                && row.cause.io_kind == cause.io_kind
-                && row.cause.detail == cause.detail
-                && row.cause.exit_code == cause.exit_code
+                && row.cause.same_group(&cause)
         }) {
             row.count += 1;
         } else {

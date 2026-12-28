@@ -115,9 +115,12 @@ impl ExportAttempts {
                 pause(Duration::from_secs(delay), true).await;
             }
             self.used += 1;
+            let observed = self.failures.as_ref().map(|failures| {
+                failures.observe(client, "registryRead", phase, self.used, &item.path)
+            });
             let result = ParallelExporter::export_single_item_stream(
                 item,
-                client,
+                observed.as_ref().unwrap_or(client),
                 system,
                 origin.clone(),
                 self,

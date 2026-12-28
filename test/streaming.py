@@ -717,37 +717,52 @@ exec "$REAL_NIX" "$@"
             assert not receipt.exists() and tags["cache-index"] == initial
 
         # 同一路径先遇临时错误再被拒绝，首错和最终决策都只出现在加密附件。
-        denied = target("private-denied")
-        session = root / "denied"
-        report.write_text(json.dumps([denied]))
         (root / "nixcache").symlink_to(binary)
-        protected = dict(env, PATH=f"{root}:{env['PATH']}", RUNNER_TEMP=str(root),
-                         NIXCACHE_BUILD_SESSION=str(session), GITHUB_REPOSITORY="fixture/ci",
-                         NIXCACHE_ARTIFACT_KEY=base64.b64encode(os.urandom(32)).decode())
-        with proxy(binary, env, "--build-targets", register(denied), "--build-session", session):
-            packages.failure = "unavailable-then-denied"
-            notify(session, denied, b"forbidden")
-            result = subprocess.run(["bash", "actions/private-run.sh", "capture", binary, "capture",
-                "--build-session", session, "--build-json", report, "--output-receipt", receipt],
-                env=protected, capture_output=True, timeout=30)
-            packages.failure = None
-            assert result.returncode == 1 and not receipt.exists()
-            sealed = root / "capture-diagnostic.enc"
-            output = result.stdout + result.stderr + sealed.read_bytes()
-            for text in (b"/nix/store/", b"private-denied", b"archiveUpload", b"fixture-token"):
-                assert text not in output, "公开日志或附件泄露私有诊断"
-            opened = root / "opened"
-            subprocess.run([binary, "artifact", "open", "diagnostic", sealed, opened],
-                           env=protected, check=True, timeout=10)
-            detail = json.loads(opened.read_text().splitlines()[-1])["captureFailure"]
-            assert detail["rejected"] == 1 and detail["followup"] == "complete"
-            assert [(e["attempt"], e["httpStatus"], e["decision"]) for e in detail["errors"]] == [
-                (1, 503, "retry"), (2, 403, "reject")]
-            for error in detail["errors"]:
-                assert error["chain"] == ["BuilderError::Oci", "OciError::BlobUploadFailed"]
-                assert error["stage"] == "archiveUpload" and error["sample"] == denied["outputs"]["out"]
-            for text in ("fixture-token", "/private-build", "example.invalid", key, protected["NIXCACHE_ARTIFACT_KEY"]):
-                assert text not in opened.read_text(), "诊断不得回显密钥、响应、地址或请求头"
+        for method, stage, variant in (("HEAD", "archiveUpload", "BlobCheckFailed"),
+                                       ("GET", "archiveVerify", "BlobDownloadFailed"),
+                                       ("PUT", "archiveUpload", "BlobUploadFailed")):
+            denied = target(f"private-denied-{method}")
+            session = root / f"denied-{method}"
+            report.write_text(json.dumps([denied]))
+            protected = dict(env, PATH=f"{root}:{env['PATH']}", RUNNER_TEMP=str(root),
+                             NIXCACHE_BUILD_SESSION=str(session), GITHUB_REPOSITORY="fixture/ci",
+                             NIXCACHE_ARTIFACT_KEY=base64.b64encode(os.urandom(32)).decode())
+            with proxy(binary, env, "--build-targets", register(denied), "--build-session", session):
+                if method == "PUT":
+                    packages.failure = "unavailable-then-denied"
+                else:
+                    # HEAD 和回读 GET 在导出内部退避，不能把重读误记为再次导出。
+                    packages.read_failure = (method, "blobs/", [503, 403])
+                notify(session, denied, method.encode())
+                result = subprocess.run(["bash", "actions/private-run.sh", "capture", binary, "capture",
+                    "--build-session", session, "--build-json", report, "--output-receipt", receipt],
+                    env=protected, capture_output=True, timeout=30)
+                packages.failure = packages.read_failure = None
+                assert result.returncode == 1 and not receipt.exists()
+                sealed = root / "capture-diagnostic.enc"
+                output = result.stdout + result.stderr + sealed.read_bytes()
+                for text in (b"/nix/store/", b"private-denied", stage.encode(), b"fixture-token"):
+                    assert text not in output, "公开日志或附件泄露私有诊断"
+                opened = root / f"opened-{method}"
+                subprocess.run([binary, "artifact", "open", "diagnostic", sealed, opened],
+                               env=protected, check=True, timeout=10)
+                sealed.unlink()
+                detail = json.loads(opened.read_text().splitlines()[-1])["captureFailure"]
+                assert detail["rejected"] == 1 and detail["followup"] == "complete"
+                first, last = detail["errors"]
+                assert (first["attempt"], first["httpStatus"], first["decision"]) == (1, 503, "retry")
+                assert (last["httpStatus"], last["decision"]) == (403, "reject")
+                assert first["sample"] == last["sample"] == denied["outputs"]["out"]
+                assert last["stage"] == stage and last["chain"] == ["BuilderError::Oci", f"OciError::{variant}"]
+                if method == "PUT":
+                    assert last["attempt"] == 2 and first["chain"] == last["chain"]
+                    assert first["stage"] == stage and "readAttempt" not in first
+                else:
+                    assert last["attempt"] == first["readAttempt"] == 1
+                    assert first["operation"] == ("head blob" if method == "HEAD" else "stream blob")
+                    assert first["retryMs"] > 0
+                for text in ("fixture-token", "/private-build", "example.invalid", key, protected["NIXCACHE_ARTIFACT_KEY"]):
+                    assert text not in opened.read_text(), "诊断不得回显密钥、响应、地址或请求头"
 
         # 409 只有回读同一合法清单后才可复用。反之，201 后读不到清单必须拒绝。
         for fault, valid in (("concurrent-path-write", True), ("lost-path-write", False)):
@@ -855,22 +870,34 @@ def check_proofs(binary, env, check, packages, tags, reads):
         manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
             runAttempt=env["GITHUB_RUN_ATTEMPT"], inputId=identity.read_text(), targets=plan)))
         report.write_text(json.dumps({"failedBuild": [plan[0]["drvPath"]]}))
-        for healthy in (True, False):
-            session, receipt = root / f"empty-{healthy}", root / "no-receipt"
+        # 同一个空捕获分别遇到索引缺失、权限拒绝和持续网关故障。后者耗尽两次读取退避。
+        for status in (200, 404, 403, 503):
+            healthy = status == 200
+            session, receipt = root / f"empty-{status}", root / "no-receipt"
             with proxy(binary, dict(env, NIXCACHE_SIGNING_KEY_FILE=secret),
                        "--build-targets", manifest, "--build-session", session):
-                saved = tags["cache-index"]
                 if not healthy:
-                    del tags["cache-index"]
+                    packages.read_failure = ("GET", "manifests/cache-index", [status] * 3)
                 try:
                     check("capture", "--build-session", session, "--build-json", report,
                           "--output-receipt", receipt, success=healthy)
                     assert (session / "empty").exists() == healthy and not receipt.exists()
                     if not healthy:
-                        error, = json.loads((session / "capture-failure.json").read_text())["errors"]
-                        assert error["stage"] == "indexRefresh" and error["chain"][0].startswith("ProxyIndexError::")
+                        raw = (session / "capture-failure.json").read_text()
+                        assert "fixture-token" not in raw and "example.invalid" not in raw
+                        *retries, error = json.loads(raw)["errors"]
+                        assert error["stage"] == "indexRefresh" and error["decision"] == "failed"
+                        if status == 404:
+                            assert error["chain"] == ["ProxyIndexError::Integrity", "BuilderError::Core", "CoreError::InvalidIndex"]
+                            assert error["detail"] == "缺少指定生产快照，请核实访问权限和包状态"
+                        else:
+                            assert error["chain"] == ["ProxyIndexError::Unavailable", "BuilderError::Oci", "OciError::ManifestFetchFailed"]
+                            assert error["httpStatus"] == status
+                        assert [e["readAttempt"] for e in retries] == ([1, 2] if status == 503 else [])
+                        assert all(e["httpStatus"] == 503 and e["operation"] == "get manifest"
+                                   and e["decision"] == "retry" and e["attempt"] == 0 for e in retries)
                 finally:
-                    tags["cache-index"] = saved
+                    packages.read_failure = None
         # 生产索引始终可读，唯一被拒的是归档下载。后续成功查询不能清除本轮故障。
         initial = tags["cache-index"]
         sample = root / "private-read"
@@ -905,6 +932,10 @@ def check_proofs(binary, env, check, packages, tags, reads):
             check("capture", "--build-session", session, "--build-json", report,
                   "--output-receipt", receipt, success=False)
             assert not (session / "empty").exists() and not receipt.exists()
+            denied, = json.loads((session / "capture-failure.json").read_text())["errors"]
+            assert (denied["phase"], denied["stage"], denied["httpStatus"]) == ("background", "archiveRead", 403)
+            assert denied["chain"] == ["ProxyIndexError::Unavailable", "OciError::BlobDownloadFailed"]
+            assert denied["sample"] == path and denied["attempt"] == 0 and denied["decision"] == "failed"
         tags["cache-index"] = initial
         official, _, info = official_fixture(nix, packages, env, root)
         key_hash = Path(official).name[:32]

@@ -13,6 +13,7 @@ use tokio::sync::Mutex;
 use super::{error::ProxyIndexError, health::ReadHealth, personal::check_package};
 use crate::{
     BuilderError,
+    nix::{diagnostic::Cause, exporter::ExportPhase},
     production::{Entries, Production, Proofs},
 };
 
@@ -43,9 +44,9 @@ pub(super) struct LiveIndex {
     downloads: Option<BlockingMutex<HashMap<StoreHash, IndexEntry>>>,
 }
 
-fn read_error(error: BuilderError) -> ProxyIndexError {
+fn read_error(error: &BuilderError) -> ProxyIndexError {
     match error {
-        BuilderError::Oci(error) => ProxyIndexError::from_read(&error),
+        BuilderError::Oci(error) => ProxyIndexError::from_read(error),
         _ => ProxyIndexError::Integrity,
     }
 }
@@ -128,7 +129,7 @@ impl LiveIndex {
     ) -> Result<Self, ProxyIndexError> {
         let snapshot = Production::load(&client, &key, pinned.as_ref())
             .await
-            .map_err(read_error)?;
+            .map_err(|error| read_error(&error))?;
         let digest = snapshot.digest().to_owned();
         let (entries, proofs, isolated) = snapshot.into_views();
         Ok(Self::new(
@@ -193,6 +194,10 @@ impl LiveIndex {
     }
 
     pub(super) async fn refresh(&self) -> Result<usize, ProxyIndexError> {
+        self.refresh_for(ExportPhase::Background).await
+    }
+
+    pub(super) async fn refresh_for(&self, phase: ExportPhase) -> Result<usize, ProxyIndexError> {
         let Some(client) = &self.client else {
             return Ok(self.len());
         };
@@ -208,9 +213,23 @@ impl LiveIndex {
             if self.personal {
                 check_package(client).await?;
             }
-            Production::load(client, &self.key, self.pinned.as_ref())
-                .await
-                .map_err(read_error)
+            // 在合并并发刷新、对外简化错误之前记录实际请求及原始错误链。
+            let failures = self.build_health.as_ref().and_then(|h| h.failures.as_ref());
+            let observed = failures.map(|f| f.observe(client, "indexRefresh", phase, 0, ""));
+            Production::load(
+                observed.as_ref().unwrap_or(client),
+                &self.key,
+                self.pinned.as_ref(),
+            )
+            .await
+            .map_err(|error| {
+                let outer = read_error(&error);
+                if let Some(failures) = failures {
+                    let cause = Cause::project("indexRefresh", &error).context(outer.variant());
+                    failures.record(phase, 0, "failed", cause, "");
+                }
+                outer
+            })
         }
         .await;
         let (entries, official, isolated, digest, status) = match result {

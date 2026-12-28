@@ -50,6 +50,7 @@ class Packages(BaseHTTPRequestHandler):
     pause_manifest = None
     archive_puts = []
     archive_status = {}
+    read_failure = None
     personal_calls = []
 
     @staticmethod
@@ -157,6 +158,11 @@ class Packages(BaseHTTPRequestHandler):
         part = path.removeprefix(registry)
         if op in ("GET", "HEAD") and part.startswith(("manifests/", "blobs/")):
             registry_reads.append((op, part))
+            if self.read_failure:
+                method, prefix, statuses = self.read_failure
+                if op == method and part.startswith(prefix) and statuses:
+                    return self.reply(statuses.pop(0), {"message": "fixture-token /private-build"},
+                                      Location="https://example.invalid/upload?token=fixture-token")
         if op in ("GET", "HEAD") and part == "manifests/" + marker:
             auth = self.headers.get("Authorization")
             if not auth:

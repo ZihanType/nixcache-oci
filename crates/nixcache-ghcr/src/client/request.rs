@@ -1,6 +1,6 @@
 //! Authenticated request primitives shared by all domain clients.
 
-use std::{sync::Arc, time::Duration};
+use std::{io::ErrorKind, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode};
@@ -15,17 +15,65 @@ use crate::{
 // 沿用 GHCR 元数据和流式读取的两次退避。连接中断和临时 HTTP 错误共享次数上限。
 const READ_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration::from_millis(500)];
 
-fn transient_read_failure<B>(result: &Result<(StatusCode, HeaderMap, B), TransportError>) -> bool {
+/// 只传递固定原因，不把连接地址、认证头或响应正文交给诊断观察器。
+pub enum ReadFailure {
+    Http(u16),
+    ConnectionFailed(ErrorKind),
+    Timeout,
+}
+
+/// 同一次 GET 或 HEAD 内部的读取次数从 1 开始，独立于整条归档的导出次数。
+pub struct ReadRetry {
+    pub operation: &'static str,
+    pub attempt: usize,
+    pub delay: Duration,
+    pub reason: ReadFailure,
+}
+
+fn transient_read_failure<B>(
+    result: &Result<(StatusCode, HeaderMap, B), TransportError>,
+) -> Option<ReadFailure> {
     match result {
-        Ok((status, _, _)) => matches!(status.as_u16(), 502..=504 | 522 | 524),
-        Err(error) => matches!(
-            error,
-            TransportError::ConnectionFailed { .. } | TransportError::Timeout { .. }
-        ),
+        Ok((status, _, _)) if matches!(status.as_u16(), 502..=504 | 522 | 524) => {
+            Some(ReadFailure::Http(status.as_u16()))
+        }
+        Err(TransportError::ConnectionFailed { source, .. }) => {
+            Some(ReadFailure::ConnectionFailed(source.kind()))
+        }
+        Err(TransportError::Timeout { .. }) => Some(ReadFailure::Timeout),
+        _ => None,
     }
 }
 
 impl<T: OciTransport + Clone> OciClient<T> {
+    /// 仅当前客户端副本追踪重读，避免并发导出不同路径时混用诊断。
+    pub fn observe_read_retries(
+        &self,
+        observe: impl Fn(ReadRetry) + Send + Sync + 'static,
+    ) -> Self {
+        let mut client = self.clone();
+        client.read_retry = Some(Arc::new(observe));
+        client
+    }
+
+    async fn retry_read(
+        &self,
+        operation: &'static str,
+        attempt: usize,
+        delay: Duration,
+        reason: ReadFailure,
+    ) {
+        if let Some(observe) = &self.read_retry {
+            observe(ReadRetry {
+                operation,
+                attempt,
+                delay,
+                reason,
+            });
+        }
+        self.transport.retry_after(delay).await;
+    }
+
     pub async fn get_token(&self, challenge: &BearerChallenge) -> Result<Arc<str>, OciError> {
         self.token_manager
             .get_token(&self.transport, challenge)
@@ -100,6 +148,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
     async fn request_metadata_with_transient_retry(
         &self,
         url: &str,
+        operation: &'static str,
         headers: HeaderMap,
         max_bytes: Option<u64>,
     ) -> Result<(StatusCode, HeaderMap, Bytes), OciError> {
@@ -107,7 +156,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
             Some(_) => self.transport.retries_get_internally(),
             None => self.transport.retries_head_internally(),
         };
-        let mut delays = READ_RETRY_DELAYS.into_iter();
+        let mut delays = READ_RETRY_DELAYS.into_iter().enumerate();
         loop {
             let result = match max_bytes {
                 Some(limit) => self.transport.get(url, headers.clone(), limit).await,
@@ -118,11 +167,11 @@ impl<T: OciTransport + Clone> OciClient<T> {
                     .map(|(status, headers)| (status, headers, Bytes::new())),
             };
             if !retries_internally
-                && transient_read_failure(&result)
-                && let Some(delay) = delays.next()
+                && let Some(reason) = transient_read_failure(&result)
+                && let Some((attempt, delay)) = delays.next()
             {
                 drop(result);
-                self.transport.retry_after(delay).await;
+                self.retry_read(operation, attempt + 1, delay, reason).await;
             } else {
                 return Ok(result?);
             }
@@ -137,7 +186,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
     ) -> Result<(StatusCode, HeaderMap, Bytes), OciError> {
         let headers = self.get_auth_headers().await?;
         let first = self
-            .request_metadata_with_transient_retry(url, headers, max_bytes)
+            .request_metadata_with_transient_retry(url, operation, headers, max_bytes)
             .await?;
         if first.0 != StatusCode::UNAUTHORIZED {
             return Ok(first);
@@ -146,7 +195,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
             .request_challenge_for_response(operation, first.0, &first.1)
             .await?;
         let second = self
-            .request_metadata_with_transient_retry(url, retry_headers, max_bytes)
+            .request_metadata_with_transient_retry(url, operation, retry_headers, max_bytes)
             .await?;
         if second.0 == StatusCode::UNAUTHORIZED {
             return Err(Self::request_auth_error(
@@ -270,17 +319,18 @@ impl<T: OciTransport + Clone> OciClient<T> {
     async fn open_stream(
         &self,
         url: &str,
+        operation: &'static str,
         headers: HeaderMap,
         max_bytes: u64,
     ) -> Result<(StatusCode, HeaderMap, T::BodyStream), OciError> {
-        let mut delays = READ_RETRY_DELAYS.into_iter();
+        let mut delays = READ_RETRY_DELAYS.into_iter().enumerate();
         loop {
             let result = self.transport.stream(url, headers.clone(), max_bytes).await;
-            if transient_read_failure(&result)
-                && let Some(delay) = delays.next()
+            if let Some(reason) = transient_read_failure(&result)
+                && let Some((attempt, delay)) = delays.next()
             {
                 drop(result);
-                self.transport.retry_after(delay).await;
+                self.retry_read(operation, attempt + 1, delay, reason).await;
             } else {
                 return Ok(result?);
             }
@@ -296,7 +346,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
     ) -> Result<(StatusCode, HeaderMap, T::BodyStream), OciError> {
         let mut headers = self.get_auth_headers().await?;
         headers.extend(range.clone());
-        let first = self.open_stream(url, headers, max_bytes).await?;
+        let first = self.open_stream(url, operation, headers, max_bytes).await?;
         if first.0 != StatusCode::UNAUTHORIZED {
             return Ok(first);
         }
@@ -304,7 +354,9 @@ impl<T: OciTransport + Clone> OciClient<T> {
             .request_challenge_for_response(operation, first.0, &first.1)
             .await?;
         retry_headers.extend(range);
-        let second = self.open_stream(url, retry_headers, max_bytes).await?;
+        let second = self
+            .open_stream(url, operation, retry_headers, max_bytes)
+            .await?;
         if second.0 == StatusCode::UNAUTHORIZED {
             return Err(Self::request_auth_error(
                 operation,

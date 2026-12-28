@@ -23,7 +23,13 @@ use nixcache_ghcr::OciError;
 use scc::HashMap;
 
 use super::error::ProxyIndexError;
-use crate::receipt::{fingerprint, nix32, verify_signature};
+use crate::{
+    nix::{
+        diagnostic::{Cause, Failures},
+        exporter::ExportPhase,
+    },
+    receipt::{fingerprint, nix32, verify_signature},
+};
 
 // 只允许显式刷新成功后恢复。校验错误优先于普通断连，不能转为回源提示。
 const HEALTHY: u8 = 0;
@@ -32,6 +38,8 @@ const CORRUPT: u8 = 2;
 
 #[derive(Clone, Default)]
 pub(super) struct ReadHealth {
+    // 构建代理的并发读取、后台导出与收尾共用一份私有诊断，个人代理不收集。
+    pub(super) failures: Option<Arc<Failures>>,
     fault: Arc<AtomicU8>,
     private_key: Arc<str>,
     scoped: bool,
@@ -45,6 +53,7 @@ impl ReadHealth {
     // 本轮代理的所有读取共用一份状态，不允许通过手动刷新或其他地址前缀重置。
     pub(super) fn build(key: &str) -> Self {
         Self {
+            failures: Some(Arc::default()),
             private_key: key.into(),
             scoped: true,
             ..Self::default()
@@ -97,6 +106,19 @@ impl ReadHealth {
         self.fault.fetch_max(fault, Ordering::Relaxed);
     }
 
+    // 没有可投影的 OCI 来源时，仍要解释空捕获为何被整轮读取健康检查拒绝。
+    fn failed_read(&self, reason: &'static str) {
+        if let Some(failures) = &self.failures {
+            failures.record(
+                ExportPhase::Background,
+                0,
+                "failed",
+                Cause::new("readHealth", reason),
+                "",
+            );
+        }
+    }
+
     // Nix 可能把无效签名当作没有替代品。提前将它记为不可降级的故障。
     pub(super) fn verify(&self, hash: &str, body: &str, private: bool) -> Option<String> {
         let key = if private {
@@ -126,6 +148,7 @@ impl ReadHealth {
             Some(info.to_narinfo_string())
         });
         if verified.is_none() {
+            self.failed_read("narinfoVerification");
             self.fault.store(CORRUPT, Ordering::Relaxed);
         }
         verified
@@ -133,6 +156,9 @@ impl ReadHealth {
 
     fn observe(&self, response: Response) -> Response {
         if response.status().is_server_error() {
+            if self.status().0 {
+                self.failed_read("serverError");
+            }
             self.fault.fetch_max(UNAVAILABLE, Ordering::Relaxed);
         }
         if !response.status().is_success() {
