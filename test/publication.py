@@ -30,16 +30,17 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         sample.write_text(root.name)
         path = subprocess.check_output(["nix-store", "--add-fixed", "sha256", sample],
                                        env=env, text=True, timeout=30).strip()
+        sample_hash = nix("hash", "file", "--type", "sha256", sample).strip()
         expr = '''builtins.derivation {
           name = "private-root";
           system = builtins.currentSystem;
           builder = "/bin/sh";
           outputHash = "@hash@";
-        }'''.replace("@hash@", nix("hash", "file", "--type", "sha256", sample).strip())
+        }'''.replace("@hash@", sample_hash)
         linux, mac = "x86_64-linux", "aarch64-darwin"
         systems = f"{linux},{mac}"
 
-        def capture(system, failed=False, fixed=None, alias=None):
+        def capture(system, failed=False, fixed=None, alias=None, shared_dependency=False, content=None):
             env.pop("NIXCACHE_RECEIPT_ATTEMPTS", None)
             run = Path(mkdtemp(dir=root, prefix=system))
             goal = expr
@@ -47,20 +48,24 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
             if alias:
                 # 固定输出新路径保留原内容，分别创建路径清单，均复用首轮正文。
                 renamed = root / alias
-                renamed.write_text(root.name)
+                renamed.write_text(content or root.name)
                 expected_path = subprocess.check_output(["nix-store", "--add-fixed", "sha256", renamed],
                                                    env=env, text=True, timeout=30).strip()
                 goal = expr.replace("private-root", alias)
+                if content:
+                    goal = goal.replace(sample_hash, nix("hash", "file", "--type", "sha256", renamed).strip())
             if fixed:
                 expected_path, source_file, dep = fixed
                 goal = ('builtins.derivation {name="parent"; system=builtins.currentSystem; builder="/bin/sh"; '
                         'outputHash="' + nix("hash", "file", "--type", "sha256", source_file).strip()
                         + '"; dep=builtins.storePath "' + dep + '";}')
             if failed:
+                content = json.dumps(root.name)
+                if not shared_dependency:
+                    content = f'({content} + builtins.storePath "{official}")'
                 goal = (
                     'builtins.derivation {name="private-unbuilt"; system=builtins.currentSystem; '
-                    'builder="/bin/sh"; dep=builtins.toFile "private-parent" ("' + root.name +
-                    '" + builtins.storePath "' + official + '");}'
+                    'builder="/bin/sh"; dep=builtins.toFile "private-parent" ' + content + ';}'
                 )
             command = ("build", "--impure", "--offline", "--json", "--no-link", "--expr", goal)
             plan = json.loads(nix(*command, "--dry-run"))
@@ -168,6 +173,7 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         incomplete = json.loads(report.read_text())["uploads"]
         assert not incomplete["complete"] and incomplete["bytes"] == total
         assert incomplete["duplicateBytes"] is None and incomplete["distinctBodies"] is None
+        assert incomplete["indexBytes"] is None
         published_metrics.write_bytes(original_publish)
         assert b"/nix/store/" not in record.read_bytes()
         historic = tags["cache-index"]
@@ -220,6 +226,12 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
             assert destination.exists() == success
             return destination
 
+        # 重跑平台未交新件，或交付附件被核验排除时，均不能只拿另一平台旧件续期。
+        writes.clear()
+        prepare(2, {mac: 1}, "only-previous", False)
+        prepare(2, {linux: 2, mac: 1}, "rejected-rerun", False)
+        env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps({linux: 1, mac: 1})
+        assert not writes and tags["cache-index"] == historic and restore(record, 1) == frozen
         third = capture(linux)
         assert not third["capture"]["private"][root_hash]["staged"]
         # 未重跑的平台必须重新核对实际清单和正文，缺失只排除此平台。
@@ -356,6 +368,31 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
             removed = manifests.pop(version)
             assert verify(record4, 4, False)["faults"]["missing"] == 1
             manifests[version] = removed
+        # 每个清单各算一次，共享正文只算一次，包括下载阶段的故障。
+        packages.archive_status["HEAD", stored_bytes] = 404
+        assert verify(record4, 4, False)["faults"]["missing"] == 1
+        removed = manifests.pop(versions[0])
+        assert verify(record4, 4, False)["faults"]["missing"] == 2
+        manifests[versions[0]] = removed
+        packages.archive_status.clear()
+        packages.archive_status["GET", stored_bytes] = 404
+        assert verify(record4, 4, False)["faults"]["missing"] == 1
+        packages.archive_status.clear()
+        # Linux 新增的纯构建依赖与 Darwin 未变化的根共用正文。交集按摘要而非路径计算。
+        env["GITHUB_RUN_ATTEMPT"] = "5"
+        build_dep = capture(linux, failed=True, shared_dependency=True)
+        unchanged = capture(mac)
+        assert not unchanged["capture"]["private"][root_hash]["staged"]
+        assert not build_dep["capture"]["roots"]
+        assert any(item["entry"]["nar_digest"] == stored_bytes and item["staged"]
+                   for item in build_dep["capture"]["private"].values())
+        plan5 = prepare(5, {linux: 5, mac: 5}, "plan5")
+        record5 = root / "record5"
+        check("publication", "commit", "--input", plan5, "--output", record5, "--round", "5")
+        mixed = verify(record5, 5)
+        assert mixed["level"] == "incremental" and mixed["manifestChecks"] == 3
+        assert reads.count(("GET", "blobs/" + stored_bytes)) == 1 and mixed["streamBytes"] > 0
+        env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps({linux: 4, mac: 4})
         # 测试工具的时钟只前移验收，不改提交时间，拒绝满 24 小时的原快照。
         env["NIXCACHE_TEST_VERIFY_AT"] = str(result["frozenAt"] + 24 * 3600 - 1)
         assert restore(record4, 4)["frozenAt"] == result["frozenAt"]

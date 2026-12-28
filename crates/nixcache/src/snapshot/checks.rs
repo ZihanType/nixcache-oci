@@ -214,14 +214,21 @@ impl Evidence {
         }
     }
 
-    pub(super) fn ensure_clean(&self, stats: &mut Value) -> Result<(), Self> {
+    pub(super) fn ensure_clean(&self, entries: &Entries, stats: &mut Value) -> Result<(), Self> {
         if self.faults.is_empty() {
             return Ok(());
         }
+        // 诊断逐路径保留。公开计量按正文摘要和路径清单两个独立范围统计。
+        let bodies: BTreeMap<_, _> = self
+            .faults
+            .iter()
+            .map(|(hash, fault)| (&entries[hash].nar_digest, fault.blob))
+            .collect();
         let count = |status| {
-            self.faults
+            bodies
                 .values()
-                .flat_map(|fault| [fault.blob, fault.manifest])
+                .copied()
+                .chain(self.faults.values().map(|fault| fault.manifest))
                 .filter(|s| *s == status)
                 .count()
         };

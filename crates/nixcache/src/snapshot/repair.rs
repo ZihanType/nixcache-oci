@@ -35,6 +35,7 @@ struct Summary {
     released: usize,
     restored: usize,
     skipped: usize,
+    uncertain: usize,
 }
 
 type Registry = OciClient<ReqwestTransport>;
@@ -165,9 +166,14 @@ pub(super) async fn confirm(
         let body = if let Some(status) = bodies.get(&entry.nar_digest) {
             *status
         } else {
-            let status = inspect(&oci, entry, &fault.expected).await?;
+            // 每个摘要单独复核。状态不明的正文及共享路径保留原状，不影响其他已核实的故障。
+            let status = inspect(&oci, entry, &fault.expected).await.ok();
             bodies.insert(entry.nar_digest.clone(), status);
             status
+        };
+        let Some(body) = body else {
+            summary.uncertain += 1;
+            continue;
         };
         if claim_retry {
             if current.is_isolated(hash) || body != Present || manifest != Present {
@@ -206,11 +212,11 @@ pub(super) async fn confirm(
         } else if body == Present && manifest == Present {
             affected.insert(hash.clone());
         } else {
-            return Err("无法确认故障依据".into());
+            summary.uncertain += 1;
         }
     }
     if claim_retry {
-        if summary.skipped == 0 && ticket.active(publication_time()) {
+        if summary.skipped == 0 && summary.uncertain == 0 && ticket.active(publication_time()) {
             current.ledger.retries.insert(
                 token.clone(),
                 Retry {
@@ -221,8 +227,7 @@ pub(super) async fn confirm(
             commit(&oci, current).await?;
             summary.retry = true;
         }
-        println!("{}", to_string(&summary)?);
-        return Ok(());
+        return summary.finish();
     }
     if old != current.ledger.isolated {
         // 不重复登记已经领取过的轮次。重跑产生的新失败不授予第二次自动调度。
@@ -239,8 +244,17 @@ pub(super) async fn confirm(
         }
     }
     release(&oci, key, current, affected, &mut summary).await?;
-    println!("{}", to_string(&summary)?);
-    Ok(())
+    summary.finish()
+}
+
+impl Summary {
+    fn finish(&self) -> Result<()> {
+        println!("{}", to_string(self)?);
+        if self.uncertain != 0 {
+            return Err("部分故障无法确认，保留其原有状态".into());
+        }
+        Ok(())
+    }
 }
 
 async fn release(

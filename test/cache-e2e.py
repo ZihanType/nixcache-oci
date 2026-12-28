@@ -378,7 +378,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     if mode == "--rebuild":
         from rebuild import check_rebuild
         check("init")
-        check_rebuild(binary, env, check, Packages, blobs, writes, tags, manifests, ids, registry_reads)
+        check_rebuild(binary, env, check, Packages, blobs, writes, tags, manifests, ids, registry_reads, created)
         server.shutdown()
         sys.exit(0)
     if mode == "--isolation":

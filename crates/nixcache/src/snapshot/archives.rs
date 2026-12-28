@@ -142,10 +142,15 @@ impl Selection {
             selected.private.insert(entry.nar_digest.clone());
         }
         let probes = selected.private.clone();
+        // 构建依赖的新路径和另一平台未变化的运行时路径可以共用同一压缩归档。
+        let changed_bodies: BTreeSet<_> = changed
+            .iter()
+            .filter_map(|hash| entries.get(hash).map(|entry| &entry.nar_digest))
+            .collect();
         for hash in &self.runtime {
             if let Some(entry) = entries.get(hash) {
                 let digest = &entry.nar_digest;
-                if !full && !changed.contains(hash) {
+                if !full && !changed_bodies.contains(digest) {
                     continue;
                 }
                 if !full && !probes.contains(digest) {

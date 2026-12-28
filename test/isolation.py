@@ -169,16 +169,96 @@ def check_isolation(binary, env, check, packages, blobs, writes, tags, manifests
     # 另一轮探针正常，下载发现同样大小的归档已损坏。触发范围跨所有共享使用方。
     env["GITHUB_RUN_ID"] = "124"
     blobs[digest] = saved[:-1] + bytes([saved[-1] ^ 1])
-    diagnostic_file = root / "corrupt"
-    check("snapshot", "verify", "--input", current, "--round", "1", "--diagnostics", diagnostic_file,
-          success=False)
+    # 只在附件下载边界用本地密文替代 Actions 服务，验收、摘要和交付走真实脚本。
+    runner = root / "verification-runner"
+    runner.mkdir()
+    action = runner / "verify"
+    action.mkdir()
+    (runner / "nixcache").symlink_to(binary)
+    (runner / "report").symlink_to(Path("actions/report").resolve())
+    (action / "summary.mjs").symlink_to(Path("actions/verify/summary.mjs").resolve())
+    (runner / "restore-snapshot.sh").write_text('exec nixcache snapshot restore --input snapshot.enc --round "$ROUND"\n')
+    (runner / "snapshot.enc").write_bytes(current.read_bytes())
+    worker = dict(env, PATH=f'{runner}:{env["PATH"]}', GITHUB_ACTION_PATH=str(action),
+                  RUNNER_TEMP=str(runner), GITHUB_STEP_SUMMARY=str(runner / "summary"),
+                  ROUND="1", NIXCACHE_RECEIPT_ATTEMPTS=json.dumps({linux: 1}))
+    def verify_failure():
+        (runner / "verify-diagnostic.enc").unlink(missing_ok=True)
+        result = subprocess.run(["bash", "actions/verify/download.sh"], env=worker, timeout=60,
+                                capture_output=True)
+        assert result.returncode == 1
+        assert (runner / "verify-diagnostic.enc").stat().st_size > 0
+        return json.loads((runner / "verification/download.json").read_text())["faults"]
+
+    for status, reason in [(403, "authentication"), (429, "transient"), (504, "timeout")]:
+        packages.archive_status["HEAD", digest] = status
+        assert verify_failure()[reason] == 1 and not (runner / "repair").exists()
+    packages.archive_status.clear()
+    faults = verify_failure()
+    assert faults["missing"] == 0 and faults["conflict"] == 1
+    delivered = runner / "repair/snapshot.enc"
+    diagnostic_file = runner / "repair/verify-diagnostic.enc"
+    assert delivered.read_bytes() == current.read_bytes()
     env["GITHUB_RUN_ID"] = "456"
-    check("snapshot", "repair", "--input", current, "--diagnostics", diagnostic_file,
+    check("snapshot", "repair", "--input", delivered, "--diagnostics", diagnostic_file,
           "--source-run", "124", "--source-attempt", "1")
     visible([probe], [path, parent, top, sibling])
     blobs[digest] = saved
     check("snapshot", "repair-recovered")
     visible([path, parent, top, sibling], [])
+
+    # 同一诊断的两份独立正文分别缺失和限流。互换故障，覆盖两种复核顺序。
+    probe_entry = first["capture"]["private"][Path(probe).name[:32]]["entry"]
+    probe_digest = probe_entry["nar_digest"]
+    for uncertain, readable, hidden in [
+        (probe_digest, [probe], [path, sibling, parent, top]),
+        (digest, [path, sibling, parent, top], [probe]),
+    ]:
+        absent = {key: blobs.pop(key) for key in (probe_digest, digest)}
+        evidence = diagnostic("mixed-" + uncertain)
+        packages.archive_status["HEAD", uncertain] = 429
+        partial = repair(evidence, ok=False)
+        packages.archive_status.clear()
+        blobs.update(absent)
+        visible(readable, hidden)
+        assert partial["isolated"] > 0 and partial["uncertain"] == 1 and not partial["retry"]
+        check("snapshot", "repair-recovered")
+        visible(readable + hidden, [])
+
+    # Linux 旧回执只复用 X。X 随后隔离，仍有独立有效新回执的 Darwin 应单独提交。
+    env.update(GITHUB_RUN_ID="125", GITHUB_RUN_ATTEMPT="1")
+    old = capture(linux)
+    assert not old["capture"]["private"][h]["staged"]
+    blobs[digest] = saved[:-1] + bytes([saved[-1] ^ 1])
+    env["GITHUB_RUN_ID"] = "456"
+    check("snapshot", "repair", "--input", delivered, "--diagnostics", diagnostic_file,
+          "--source-run", "124", "--source-attempt", "1")
+    visible([probe], [path])
+    mac = "aarch64-darwin"
+    env.update(GITHUB_RUN_ID="125", GITHUB_RUN_ATTEMPT="2")
+    good = capture(mac, alias="healthy", content="independent")
+    env.update(NIXCACHE_RECEIPT_ATTEMPTS=json.dumps({linux: 1, mac: 2}),
+               NIXCACHE_EXPECT_SYSTEMS=linux + "," + mac)
+    plan, result = root / "healthy-plan", root / "healthy-record"
+    check("publication", "prepare", "--receipts-dir", root, "--output", plan,
+          "--reason", "regular", "--round", "2")
+    check("publication", "commit", "--input", plan, "--output", result, "--round", "2")
+    scope = restore(result, 2)
+    assert scope["failed"] and not scope["complete"] and scope["attempts"] == {mac: 2}
+    visible(good["capture"]["roots"], [path, parent, top])
+
+    # 新平台真实补传相同路径后，旧回执重新核验通过，两个平台均能参加新一轮。
+    del blobs[digest]
+    env["GITHUB_RUN_ATTEMPT"] = "3"
+    fresh = capture(mac)
+    assert fresh["capture"]["private"][h]["staged"] and blobs[digest] == saved
+    env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps({linux: 1, mac: 3})
+    plan, result = root / "both-plan", root / "both-record"
+    check("publication", "prepare", "--receipts-dir", root, "--output", plan,
+          "--reason", "regular", "--round", "3")
+    check("publication", "commit", "--input", plan, "--output", result, "--round", "3")
+    assert restore(result, 3)["complete"]
+    visible([path, parent, top], [])
 
     # 真实官方签名与第三方签名并存。离线还原 Nix 2.35.6+1 的纯符号链接输出，
     # 在隔离 Store 注册公开的 NAR 身份和引用。既不执行链接，也不复制宿主软件。

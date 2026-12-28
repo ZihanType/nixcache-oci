@@ -29,13 +29,36 @@ def check_retention(binary, env, check, packages, writes, tags, manifests, creat
             if pending:
                 args.append("--prepare-only")
             check("snapshot-fixture", "--signing-key-file", secret, *args)
+            if not pending:
+                # 模拟服务端记录的生产清单创建时间，后续可单独推迟该时刻。
+                created[tags["cache-index"]] = datetime.fromtimestamp(at, timezone.utc).isoformat()
 
-        def gc(at, *args, failure=False):
+        def gc(at, *args, failure=False, measure=False):
             env.update(NIXCACHE_TEST_TIME=str(at))
             audit = root / "gc.jsonl"
-            test = subprocess.run([binary, "gc", "--report-file", audit, *args], env=env,
+            # GC Action 在同一作业内启用不可变元数据缓存，删除确认仍需查询注册表。
+            worker = dict(env, NIXCACHE_METADATA_CACHE_DIR=str(root / "metadata"))
+            if measure:
+                progress = root / "progress"
+                progress.write_text("")
+                worker["NIXCACHE_PROGRESS_FILE"] = str(progress)
+                args = (*args, "--report-format", "human")
+            test = subprocess.run([binary, "gc", "--report-file", audit, *args], env=worker,
                                   capture_output=True, text=True, timeout=40)
             assert (test.returncode == 0) != failure, (test.stderr, test.stdout)
+            if measure:
+                public = subprocess.check_output(["node", "actions/progress.mjs", progress], text=True)
+                assert "sha256:" not in public and "/nix/store/" not in public
+                stages = {row["stage"]: row for row in map(json.loads, progress.read_text().splitlines())}
+                assert stages["核实回收候选"]["status"] == "完成"
+                assert stages["提交过期路径退出"]["writes"] > 0
+                deletion = stages["删除版本并复核"]["deletes"]
+                if failure:
+                    assert deletion > 0 and stages["删除版本并复核"]["status"] == "失败"
+                    assert "提交回收检查点" not in stages
+                else:
+                    assert deletion >= 2 and stages["删除版本并复核"]["waitMs"] == 1000 * (deletion - 1)
+                    assert stages["提交回收检查点"]["writes"] > 0
             return [json.loads(line) for line in audit.read_text().splitlines()]
 
         def listed():
@@ -47,7 +70,6 @@ def check_retention(binary, env, check, packages, writes, tags, manifests, creat
         publish(t0, old)
         past = tags["cache-index"]
         created[baseline] = datetime.fromtimestamp(t0, timezone.utc).isoformat()
-        created[past] = datetime.fromtimestamp(t0 + 1, timezone.utc).isoformat()
         tags["protected"] = past
         env["NIXCACHE_SYSTEM"] = "aarch64-darwin"
         publish(t0 + 1, new)
@@ -80,7 +102,7 @@ def check_retention(binary, env, check, packages, writes, tags, manifests, creat
         gc(end + 2, failure=True)
         assert not writes
         packages.failure = "deny-nar-delete"
-        first = gc(end + 2, failure=True)
+        first = gc(end + 2, failure=True, measure=True)
         assert any(row.get("event") == "indexCommitted" for row in first) and not listed()
         assert shared.issubset(tags)
         writes.clear()
@@ -96,8 +118,12 @@ def check_retention(binary, env, check, packages, writes, tags, manifests, creat
         assert retry["pendingNarVersions"] == 0 and not shared.intersection(tags)
         assert past in manifests and old_format in tags and waiting_tag in tags
         del tags["protected"]
-        gc(end + 2)
+        # 删除请求成功且列表已不含此版本，远端清单状态仍待 HEAD 确认。
+        packages.archive_status["HEAD", past] = 403
+        gc(end + 2, failure=True)
         assert past not in manifests
+        packages.archive_status.clear()
+        assert gc(end + 2)[-1]["pendingSnapshots"] == 0
         tags["unrelated"] = tags[waiting_tag]
         gc(end + 3 * DAY + 2)
         assert waiting_tag in tags
@@ -145,4 +171,19 @@ def check_retention(binary, env, check, packages, writes, tags, manifests, creat
         assert listed() == {x, y, leaf, bridge}
         publish(t0 + 1, bridge)
         assert gc(end + 1, "--dry-run")[0]["expiredEntries"] == 0
-        assert gc(end + 2)[-1]["deletedNarVersions"] == 4 and not listed()
+        assert gc(end + 2, measure=True)[-1]["deletedNarVersions"] == 4 and not listed()
+
+        # 计划在 03:15 冻结，03:20 才提交。之后另一次发布替换入口，三日后 03:17 仍须保留。
+        delayed = output("delayed", "delayed")
+        publish(t0, delayed)
+        original = tags["cache-index"]
+        created[original] = datetime.fromtimestamp(t0 + 300, timezone.utc).isoformat()
+        later = output("later", "later")
+        publish(t0 + 600, later)
+        assert gc(end + 120, "--dry-run")[0]["expiredEntries"] == 0
+        assert gc(end + 300, "--dry-run")[0]["expiredEntries"] == 0
+        assert gc(end + 301, "--dry-run")[0]["expiredPaths"][0]["storePath"] == delayed
+        created[original] = None
+        writes.clear()
+        gc(end + 301, failure=True)
+        assert not writes and listed() == {delayed, later}

@@ -284,6 +284,7 @@ async fn rebuild(oci: &Registry) -> Result<(), BuilderError> {
             },
         );
     }
+    ledger.track_publication();
     check_ledger_and_references(&ledger, &entries)?;
     if !entries
         .iter()

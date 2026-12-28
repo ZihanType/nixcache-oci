@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 const stages = new Set(('计算捕获闭包|核对官方缓存|上传缺失归档|校验并准备 NAR 受控清单|读取索引和账本|' +
   '读取全局生产索引|读取全局分片|写入变更分片|读取上传时间账本|写入上传时间账本|提交全局索引和账本|' +
   '扫描未登记的孤立 NAR|检查包版本删除权限|删除 NAR 版本并确认结果|' +
+  '核实回收候选|提交过期路径退出|删除版本并复核|提交回收检查点|' +
   '计算过期路径及存活引用|核对包可见性|校验平台回执|解码生产索引|复核包可见性|冻结生产清单|枚举缓存包版本').split('|'));
 const numbers = 'finished total ms hits misses invalid stored writeErrors get head writes deletes retries retryMs waitMs'.split(' ');
 export function formatProgress(e) {

@@ -74,7 +74,16 @@ impl Production {
             .get_image_manifest(reference)
             .await?
             .ok_or_else(|| invalid("缺少指定生产快照，请核实访问权限和包状态"))?;
-        let (root, entries, ledger) = read_contents(oci, &manifest, reference, Some(key)).await?;
+        let (root, entries, mut ledger) =
+            read_contents(oci, &manifest, reference, Some(key)).await?;
+        // 清单摘要依赖账本字节，只能在回读时绑定。后续替换生产入口时保留首次提交的摘要。
+        for (at, source) in &mut ledger.pending_commits {
+            match source {
+                None if *at == ledger.updated => *source = Some(NarDigest::parse(&digest)?),
+                Some(prior) if ledger.history.contains(prior) => {}
+                _ => return Err(invalid("续期批次与生产清单不符")),
+            }
+        }
         Ok(Self {
             digest,
             manifest,
@@ -230,6 +239,7 @@ impl Production {
             observed,
             now,
         )?;
+        ledger.track_publication();
         let selected = observed
             .iter()
             .map(|hash| {

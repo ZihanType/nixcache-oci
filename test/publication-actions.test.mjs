@@ -6,6 +6,8 @@ import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from 'no
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
+const frozen = (body,attempt) => ({body,attempt,digest:'sha256:'+createHash('sha256').update(body).digest('hex')});
+
 function runner(t, action) {
   const dir = mkdtempSync(join(tmpdir(), 'publication-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -17,7 +19,7 @@ function runner(t, action) {
     GITHUB_RUN_ID:'101', GITHUB_RUN_ATTEMPT:'2', GITHUB_ACTION_PATH:resolve('actions',action),
     NIXCACHE_EXPECT_SYSTEMS:'x86_64-linux', NIXCACHE_OBSERVE:'true',
     PUBLISH_JOB:'统一发布', ROUND:'2', INPUT_ATTEMPT:'1', REASON:'daily',
-    GITHUB_STEP_SUMMARY:join(dir,'summary'), METRICS:'true',NIXCACHE_RECEIPT_ATTEMPTS:'{"x86_64-linux":1}'
+    GITHUB_STEP_SUMMARY:join(dir,'summary'), METRICS:'true',NIXCACHE_RECEIPT_ATTEMPTS:'{"x86_64-linux":2}'
   };
   put('output','');
   put('nixcache',`#!/usr/bin/env bash
@@ -46,7 +48,7 @@ case "$1 \${2-}" in
     cp plan.enc snapshot.enc;;
   "snapshot restore")
     [[ "$*" == *"--round 2"* && "$(cat snapshot.enc)" == private ]]
-    echo '{"level":"full","attempts":{"x86_64-linux":1},"round":2,"failed":true,"complete":false,"frozenAt":1796054400}';;
+    echo '{"level":"full","attempts":{"x86_64-linux":2},"round":2,"failed":true,"complete":false,"frozenAt":1796054400}';;
   *) exit 2;;
 esac
 `);
@@ -55,8 +57,8 @@ set -eu
 case "$*" in
   *api*artifacts*) echo '[{"total_count":0,"artifacts":[]}]';;
   *--name*nixcache-inputs-attempt-1*) echo input > "$RUNNER_TEMP/input.enc";;
-  *--name*nixcache-receipt-x86_64-linux-attempt-1*) echo '{}' > "$RUNNER_TEMP/x86_64-linux/receipt-x86_64-linux.enc";;
-  *--name*nixcache-receipt-aarch64-darwin-attempt-2*) exit 1;;
+  *--name*nixcache-receipt-x86_64-linux-attempt-2*) echo '{}' > "$RUNNER_TEMP/x86_64-linux/receipt-x86_64-linux.enc";;
+  *--name*nixcache-receipt-aarch64-darwin-attempt-1*) exit 1;;
   *) exit 2;;
 esac
 `);
@@ -68,7 +70,7 @@ test('收尾按各自原尝试取附件，丢失平台不阻止有效回执传�
   const startedAtMs = Date.now()-750;
   put('publication-start.json',JSON.stringify({attempt:2,startedAtMs}));
   env.ROUND = '2';
-  env.NIXCACHE_RECEIPT_ATTEMPTS = '{"x86_64-linux":1,"aarch64-darwin":2}';
+  env.NIXCACHE_RECEIPT_ATTEMPTS = '{"x86_64-linux":2,"aarch64-darwin":1}';
   env.NIXCACHE_EXPECT_SYSTEMS = 'x86_64-linux,aarch64-darwin';
   const ready=spawnSync('bash',['actions/finish/prepare.sh'],{env,encoding:'utf8'});
   assert.equal(ready.status,0,ready.stderr);
@@ -80,7 +82,7 @@ test('收尾按各自原尝试取附件，丢失平台不阻止有效回执传�
   const phase=JSON.parse(read('freeze-timing.json'));
   assert.equal(phase.roundMs,phase.finishedAtMs-startedAtMs);
   assert.match(read('output'),/^systems=x86_64-linux$/m);
-  assert.match(read('output'),/^attempts=\{"x86_64-linux":1\}$/m);
+  assert.match(read('output'),/^attempts=\{"x86_64-linux":2\}$/m);
   assert.match(read('output'),/^failed=true$/m);
   assert.doesNotMatch(read('output')+read('summary')+result.stdout+result.stderr,/private|D1|Worker/);
   const action=readFileSync('actions/finish/action.yml','utf8');
@@ -93,7 +95,7 @@ for (const outcome of ['complete','partial','empty']) {
     const {dir,read,put,env} = runner(t,'capture');
     const observe = outcome === 'complete';
     const partial = outcome === 'partial' ? {derivations:['fixture'],outputs:['missing']} : undefined;
-    const capture = {paths:[],runtime:[],partial,restores:{private:'private-original'},
+    const capture = {attempt:2,paths:[],runtime:[],partial,restores:{private:'private-original'},
       private:{private:{entry:{nar_digest:partial?'private-replacement':'private-original'}}}};
     const raw=JSON.stringify({system:'x86_64-linux',capture,outcomes:{}});
     if (outcome === 'empty') put('empty-fixture','');
@@ -122,14 +124,17 @@ for (const outcome of ['complete','partial','empty']) {
     assert.doesNotMatch(read('summary'),/private/);
     assert.equal(existsSync(join(dir,'sample-x86_64-linux.enc')),observe);
     if (!observe) return assert.match(result.stdout,/::warning::/);
-    put('snapshot.enc',JSON.stringify({round:{receipts:{'x86_64-linux':raw}},prepared:{frozen_at:1796054400}}));
+    put('snapshot.enc',JSON.stringify({round:{receipts:{'x86_64-linux':frozen(raw,2)}},prepared:{frozen_at:1796054400}}));
     env.GITHUB_ACTION_PATH=resolve('actions/finish');
     env.NIXCACHE_PREWARM='true';
     const record=spawnSync('bash',['actions/finish/observe.sh'],{env,encoding:'utf8'});
     assert.equal(record.status,0,record.stderr);
-    assert.deepEqual(JSON.parse(read('observation.enc')),{
+    const observation = JSON.parse(read('observation.enc'));
+    const {performance,...observed} = observation.platforms[0];
+    assert.equal(performance.attempt,2);
+    assert.deepEqual({...observation,platforms:[observed]},{
       measuredAt:'2026-11-30T16:00:00.000Z',purpose:'prewarm',
-      platforms:[{system:'x86_64-linux',paths:[],timing:{buildMs:null,finishMs:null,uploadBytes:null,
+      platforms:[{system:'x86_64-linux',attempt:2,paths:[],timing:{buildMs:null,finishMs:null,uploadBytes:null,
         overlapMs:null,latencyMs:[],unknown:0}}],missing:[]});
   });
 }
@@ -178,7 +183,7 @@ esac
     assert.equal(read('output'),'operation='+op+'\n');
     const retry = run('finish');
     assert.equal(retry.status,0,retry.stderr);
-    for (const line of ['level=full','systems=x86_64-linux','round=2','attempts={"x86_64-linux":1}',
+    for (const line of ['level=full','systems=x86_64-linux','round=2','attempts={"x86_64-linux":2}',
       'failed=true','complete=false','frozen-at=1796054400']) assert.ok(read('output').split('\n').includes(line));
   }
 });
@@ -202,9 +207,9 @@ case "$*" in
   *--name*nixcache-preparation-failure-attempt-*)
     n=2
     if [[ "$*" == *attempt-3* ]]; then n=3; fi
-    jq -ncS --argjson n "$n" '{attempt:${variant==='foreign'?2:'$n'},input:1,round:2,systems:"x86_64-linux",job:"统一发布",receipts:{"x86_64-linux":1}}' > preparation-$n.enc;;
+    jq -ncS --argjson n "$n" '{attempt:${variant==='foreign'?2:'$n'},input:1,round:2,systems:"x86_64-linux",job:"统一发布",receipts:{"x86_64-linux":2}}' > preparation-$n.enc;;
   *--name*nixcache-inputs-attempt-1*) echo input > input.enc;;
-  *--name*nixcache-receipt-x86_64-linux-attempt-1*) echo '{}' > x86_64-linux/receipt-x86_64-linux.enc;;
+  *--name*nixcache-receipt-x86_64-linux-attempt-2*) echo '{}' > x86_64-linux/receipt-x86_64-linux.enc;;
   *) exit 2;;
 esac
 `);
@@ -217,8 +222,10 @@ esac
 
 test('复用报告仅汇总已冻结平台的原尝试，避免把旧样本或私有标识放入公开输出', t => {
   const {dir,read,env,put}=runner(t,'report');
+  env.NIXCACHE_RECEIPT_ATTEMPTS = '{"x86_64-linux":1,"aarch64-darwin":2}';
+  const other=JSON.stringify({system:'aarch64-darwin',capture:{attempt:2}});
   const receipt=JSON.stringify({system:'x86_64-linux',capture:{attempt:1,input:'private-input'}});
-  put('snapshot-source',JSON.stringify({round:{receipts:{'x86_64-linux':receipt}},prepared:{frozen_at:1796054400}}));
+  put('snapshot-source',JSON.stringify({round:{receipts:{'aarch64-darwin':frozen(other,2),'x86_64-linux':frozen(receipt,1)}},prepared:{frozen_at:1796054400}}));
   put('gh',`#!/usr/bin/env bash
 set -eu
 case "$*" in
@@ -230,7 +237,7 @@ esac
   put('nixcache',`#!/usr/bin/env bash
 set -eu
 case "$1 $2" in
-  "snapshot restore") echo '{"attempts":{"x86_64-linux":1},"round":2}';;
+  "snapshot restore") echo '{"attempts":{"x86_64-linux":1,"aarch64-darwin":2},"round":2}';;
   "artifact open"|"artifact seal") cp "$4" "$5";;
   *) exit 2;;
 esac
@@ -244,4 +251,8 @@ esac
   assert.match(read('summary'),/x86_64-linux.*100.00%/);
   assert.doesNotMatch(read('summary')+result.stdout+result.stderr,/private-value|private-input|sha256/);
   assert.equal(JSON.parse(read('observation.enc')).platforms[0].attempt,1);
+  const mismatched = frozen(receipt,2);
+  put('snapshot-source',JSON.stringify({round:{receipts:{'aarch64-darwin':frozen(other,2),'x86_64-linux':mismatched}},prepared:{frozen_at:1796054400}}));
+  assert.equal(run().status,0);
+  assert.deepEqual(JSON.parse(read('observation.enc')).missing,['aarch64-darwin','x86_64-linux']);
 });

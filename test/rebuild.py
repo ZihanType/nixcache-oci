@@ -1,4 +1,5 @@
 """只保留 GHCR 路径版本和归档，在独立信任配置下做无索引恢复。"""
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -11,7 +12,7 @@ from publication_tools import reader_proxy
 from streaming import signing_keys
 
 
-def check_rebuild(binary, env, check, packages, blobs, writes, tags, manifests, ids, reads):
+def check_rebuild(binary, env, check, packages, blobs, writes, tags, manifests, ids, reads, created):
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         writer = f"local?root={root}/writer"
@@ -175,6 +176,12 @@ def check_rebuild(binary, env, check, packages, blobs, writes, tags, manifests, 
             old, pending, probe, x, y, *packed}
         # 不得立即回收旧目标、冲突副本和未选中的压缩版本。
         env["NIXCACHE_TEST_TIME"] = str(1800000000 + 3 * 86400)
+        plan = json.loads(check("gc", "--dry-run", stdout=True).splitlines()[0])
+        assert plan["expiredEntries"] == plan["candidateNarVersions"] == 0, plan
+
+        # 模拟重建从冻结到实际提交间隔五分钟，三天保护也覆盖未选中的压缩版本。
+        created[tags["cache-index"]] = datetime.fromtimestamp(1800000000 + 300, timezone.utc).isoformat()
+        env["NIXCACHE_TEST_TIME"] = str(1800000000 + 3 * 86400 + 300)
         plan = json.loads(check("gc", "--dry-run", stdout=True).splitlines()[0])
         assert plan["expiredEntries"] == plan["candidateNarVersions"] == 0, plan
 

@@ -63,7 +63,7 @@ nixcache report overview --days 14 --html cache.html
 
 ## 本地验证
 
-运行 `bash test/test-e2e.sh --publication` 单独核对统一发布及两级验收。测试在隔离 Store 中生成两份平台回执，核对增量验收只检查变化和探针、共享正文只下载一次、完整验收能发现旧清单缺失，以及切换生产入口和满 24 小时后的只读重试行为。
+运行 `bash test/test-e2e.sh --publication` 核对统一发布及两级验收。测试用临时签名密钥、隔离 Store 中的合成固定输出、两个平台身份和回环服务，核验完整回执、部分发布、跨尝试复用、绑定冲突、提交响应丢失及重试零写入。重跑平台没有有效新回执时保留原快照。验收覆盖增量只检查变化和探针、共享正文只下载一次、完整验收发现旧清单缺失，以及切换生产入口和满 24 小时后的只读重试行为。
 
 运行 `bash test/test-e2e.sh --personal` 单独核对个人代理。测试使用模拟系统凭据、独立伪终端、回环 GHCR 和动态端口，向空 Store 复制并验签。覆盖无交互拒绝、附件解密、指定快照、分段重试和跨进程续传。运行 `python3 nix/tests/cache-control.py` 测试 Nix 包装器。两个入口均不访问真实钥匙串。正式发行件按[本机验证候选清单](docs/releases.md#在-apple-silicon-本机验证候选清单)核对。
 
@@ -74,8 +74,6 @@ nixcache report overview --days 14 --html cache.html
 运行 `bash test/test-e2e.sh --isolation` 验证故障复核、清单补建、跨官方引用的传递隔离、受信补传和原快照一次复验。
 
 运行 `bash test/test-e2e.sh --retention` 验证三天边界、跨平台共享正文、官方引用和相互引用的过期路径。回环注册表同时模拟历史快照、额外标签、分页异常、删除中断和重试，无需线上权限。
-
-运行 `bash test/test-e2e.sh --publication` 单独验证统一发布。测试用临时签名密钥、隔离 Store 中的合成固定输出、两个平台身份和回环服务，核验完整回执、部分发布、跨尝试复用、绑定冲突、提交响应丢失及重试零写入。
 
 运行 `bash test/test-e2e.sh --build`，在真实 Nix 构建中检查预加载与求值重叠、大小归档并发、通知授权和丢失、故障重试、补漏及平台回执。混合闭包用隔离 Store 还原官方签名样本，检查有证免传、缺证拒绝和私有父项可读性。主入口 `bash test/test-e2e.sh` 编译原生测试工具，也可用 `NIXCACHE_BIN` 指定其绝对路径。
 

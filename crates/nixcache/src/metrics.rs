@@ -190,6 +190,7 @@ pub fn run(directory: &Path, expected: Option<&Path>, output: &Path) -> Result<(
         .is_empty()
         .then(|| private_bytes - objects.values().sum::<u64>());
     let count = issues.is_empty().then_some(objects.len());
+    let index_bytes = issues.is_empty().then_some(index_bytes);
     let report = json!({"measuredAt":timestamp::precise_z(UtcDateTime::now()),"uploads":{"bytes":total,"indexBytes":index_bytes,"duplicateBytes":duplicates,"distinctBodies":count,"sources":sources,"unassigned":unassigned,"issues":issues,"complete":issues.is_empty()}});
     fs::write(output, to_vec_pretty(&report)?)?;
     if !issues.is_empty() {

@@ -152,9 +152,7 @@ impl Materials {
                     |e| e.round,
                 )
             || round.input.is_empty()
-            || round.receipts.is_empty()
-            || round.receipts.keys().ne(round.attempts.keys())
-            || round.receipts.keys().ne(round.digests.keys())
+            || !round.has_current_receipt()
             || self.prepared.digest != digest(&self.prepared.body)
             || self.prepared.digest == self.prepared.previous
             || self
@@ -170,15 +168,17 @@ impl Materials {
         let mut incoming = HashMap::new();
         let mut probes = HashSet::new();
         let mut submissions = Vec::new();
-        for (system, body) in &round.receipts {
-            let attempt = round.attempts[system];
+        let mut attempts = BTreeMap::new();
+        for (system, receipt) in &round.receipts {
+            let attempt = receipt.attempt;
             if !self.expected.contains(system)
                 || self.selection.get(system) != Some(&attempt)
-                || round.digests[system] != digest(body)
+                || receipt.digest != digest(&receipt.body)
             {
                 return Err("回执摘要或选择范围不符".into());
             }
-            let mut submission = round.submission(system, attempt, body, &key)?;
+            let mut submission = round.submission(system, attempt, &receipt.body, &key)?;
+            attempts.insert(system, attempt);
             let capture = &mut submission.capture;
             if !probes.insert(capture.probe.clone().ok_or("缺少验收探针")?) {
                 return Err("验收探针重复".into());
@@ -290,7 +290,7 @@ impl Materials {
             "level": level,
             "round": round.attempt,
             "frozenAt": frozen_at,
-            "attempts": round.attempts,
+            "attempts": attempts,
             "platforms": submissions.len(),
             "partialPlatforms": partial,
             "failed": round.failed,
@@ -363,7 +363,8 @@ impl Snapshot {
         self.stats["headsMs"] = json!(head.elapsed().as_millis());
         self.stats["streamBytes"] = json!(0);
         self.stats["proxyBytes"] = json!(0);
-        self.evidence.ensure_clean(&mut self.stats)?;
+        self.evidence
+            .ensure_clean(&published.entries, &mut self.stats)?;
         let download = Instant::now();
         let bytes = self
             .downloads
@@ -374,7 +375,8 @@ impl Snapshot {
             .await?;
         self.stats["streamBytes"] = json!(bytes);
         self.stats["streamMs"] = json!(download.elapsed().as_millis());
-        self.evidence.ensure_clean(&mut self.stats)?;
+        self.evidence
+            .ensure_clean(&published.entries, &mut self.stats)?;
         let result = cache::recover(
             &self.key,
             &self.submissions,
@@ -388,7 +390,8 @@ impl Snapshot {
             },
         )
         .await;
-        self.evidence.ensure_clean(&mut self.stats)?;
+        self.evidence
+            .ensure_clean(&published.entries, &mut self.stats)?;
         result?;
         Ok(self.stats)
     }

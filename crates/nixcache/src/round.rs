@@ -9,7 +9,7 @@ use std::{
 
 use clap::Subcommand;
 use futures_util::{StreamExt, TryStreamExt, stream};
-use nixcache_core::{StoreHash, SystemArch, timestamp, validate_store_path};
+use nixcache_core::{StoreHash, SystemArch, retention::Isolation, timestamp, validate_store_path};
 use nixcache_ghcr::{ContentDigest, OciClient, ReqwestTransport, create_tokio_reqwest_client};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, from_str, to_vec};
@@ -21,7 +21,7 @@ use crate::{
     env::Env,
     init::check_scheduling,
     nix::{CaptureMode, exporter::ExportedStorePath, official},
-    production::{Prepared, Production},
+    production::{Prepared, Production, isolated},
     receipt::{Submission, check_content, content, trust},
     snapshot::{Reason, cache::official_archives},
 };
@@ -68,14 +68,20 @@ pub enum Publication {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct FrozenReceipt {
+    pub(crate) attempt: u64,
+    pub(crate) body: String,
+    pub(crate) digest: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Round {
     pub(crate) repo: String,
     pub(crate) run: u64,
     pub(crate) attempt: u64,
     pub(crate) input: String,
-    pub(crate) attempts: BTreeMap<String, u64>,
-    pub(crate) receipts: BTreeMap<String, String>,
-    pub(crate) digests: BTreeMap<String, String>,
+    pub(crate) receipts: BTreeMap<String, FrozenReceipt>,
     pub(crate) failed: bool,
 }
 
@@ -120,6 +126,12 @@ fn selection(round: u64) -> Result<(BTreeSet<String>, BTreeMap<String, u64>)> {
 }
 
 impl Round {
+    pub(crate) fn has_current_receipt(&self) -> bool {
+        self.receipts
+            .values()
+            .any(|receipt| receipt.attempt == self.attempt)
+    }
+
     pub(crate) fn submission(
         &self,
         system: &str,
@@ -239,9 +251,7 @@ async fn prepare(
         repo: oci.repo().into(),
         attempt,
         input: read_to_string(input)?,
-        attempts: BTreeMap::new(),
         receipts: BTreeMap::new(),
-        digests: BTreeMap::new(),
         failed: false,
     };
     if round.input.trim().is_empty() {
@@ -254,6 +264,7 @@ async fn prepare(
     let mut observed = HashSet::new();
     let mut proofs = BTreeMap::new();
     let mut runtime = BTreeSet::new();
+    let mut received = Vec::new();
     for (system, &source) in &selection {
         let Ok((body, submission)) = round
             .receive(dir, system, source, oci, key, &production)
@@ -263,8 +274,38 @@ async fn prepare(
             eprintln!("{system} 回执缺失或核验失败，已排除此平台");
             continue;
         };
-        // 只有独立验证可以排除单个平台。这里的任一冲突必须阻止整轮提交和续期。
+        // 先检查所有有效回执的内容。隔离不能掩盖同一路径的冲突。
+        for item in &submission.capture.paths {
+            let hash = validate_store_path(&item.path)?;
+            let message = content(item)?;
+            check_content(&mut incoming, &hash, &message)?;
+            if let Some(existing) = production.entries.get(&hash)
+                && existing.fingerprint().as_ref() != Some(&message)
+            {
+                return Err("生产内容与回执冲突".into());
+            }
+        }
+        received.push((system, source, body, submission));
+    }
+    // 先采纳本轮修复候选。旧件只能跟随核实可恢复的路径，不能用隔离前的上传授权解除隔离。
+    received.sort_by_key(|(_, source, _, _)| *source != attempt);
+    let mut remaining = None;
+    for (system, source, body, submission) in received {
         let capture = submission.capture;
+        if source != attempt {
+            if remaining.is_none() {
+                remaining = Some(remaining_isolation(&production, &uploads)?);
+            }
+            if let Some(hidden) = &remaining
+                && capture.paths.iter().any(|item| {
+                    validate_store_path(&item.path).is_ok_and(|hash| hidden.contains(&hash))
+                })
+            {
+                round.failed = true;
+                eprintln!("{system} 原回执包含仍隔离的路径，已排除此平台");
+                continue;
+            }
+        }
         if !probes.insert(capture.probe.ok_or("缺少探针")?) {
             return Err("验收探针重复".into());
         }
@@ -273,18 +314,13 @@ async fn prepare(
         }
         for item in capture.paths {
             let hash = validate_store_path(&item.path)?;
-            let message = content(&item)?;
-            check_content(&mut incoming, &hash, &message)?;
-            if let Some(existing) = production.entries.get(&hash) {
-                if existing.fingerprint().as_ref() != Some(&message) {
-                    return Err("生产内容与回执冲突".into());
-                }
+            if production.entries.contains_key(&hash) {
                 observed.insert(hash.clone());
             }
             if !capture.private.contains_key(&hash) {
                 proofs.insert(
-                    hash,
-                    official::local(&item, &message).ok_or("缺少官方证明")?,
+                    hash.clone(),
+                    official::local(&item, &incoming[&hash]).ok_or("缺少官方证明")?,
                 );
             }
         }
@@ -303,12 +339,17 @@ async fn prepare(
                 });
             }
         }
-        round.attempts.insert(system.clone(), source);
-        round.digests.insert(system.clone(), digest(&body));
-        round.receipts.insert(system.clone(), body);
+        round.receipts.insert(
+            system.clone(),
+            FrozenReceipt {
+                attempt: source,
+                digest: digest(&body),
+                body,
+            },
+        );
     }
-    if round.receipts.is_empty() {
-        return Err("没有可核实的回执".into());
+    if !round.has_current_receipt() {
+        return Err("本轮缺少有效新回执，保留原快照".into());
     }
     let reason = if production.entries.is_empty() && !reason.full() {
         Reason::Bootstrap
@@ -339,6 +380,28 @@ async fn prepare(
         publisher: Env::parse("GITHUB_RUN_ATTEMPT").ok_or("缺少发布尝试")?,
         source_ref: Env::get("NIXCACHE_SOURCE_REF"),
     })
+}
+
+// 仅预测旧回执能否参与。实际解除隔离仍须由 Production 复核清单、正文和完整引用图。
+fn remaining_isolation(
+    production: &Production,
+    uploads: &BTreeMap<StoreHash, ExportedStorePath>,
+) -> Result<HashSet<StoreHash>> {
+    let mut ledger = production.ledger.clone();
+    let mut restored = HashSet::new();
+    for (hash, upload) in uploads {
+        if matches!(
+            ledger.isolated.get(hash),
+            Some(Isolation::Archive | Isolation::Manifest)
+        ) {
+            ledger.isolated.remove(hash);
+            restored.insert(&upload.index_entry.nar_digest);
+        }
+    }
+    ledger.isolated.retain(|hash, reason| {
+        *reason != Isolation::Archive || !restored.contains(&production.entries[hash].nar_digest)
+    });
+    Ok(isolated(&production.entries, &ledger)?)
 }
 
 async fn execute(operation: Publication) -> Result<()> {

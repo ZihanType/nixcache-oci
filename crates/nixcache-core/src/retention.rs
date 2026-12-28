@@ -68,6 +68,9 @@ pub struct UploadLedger {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub unverified: BTreeSet<StoreHash>,
     pub uploads: BTreeMap<StoreHash, String>,
+    // 冻结时未知服务端提交时刻。按同一批次的时间关联生产清单，None 指包含本账本的清单。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_commits: BTreeMap<String, Option<NarDigest>>,
     // 私有路径递归引用的官方证明与账本一同切换，不占私有归档或保留时间。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub official: BTreeMap<StoreHash, OfficialEvidence>,
@@ -109,6 +112,7 @@ impl UploadLedger {
             unresolved: BTreeSet::new(),
             unverified: BTreeSet::new(),
             uploads: BTreeMap::new(),
+            pending_commits: BTreeMap::new(),
             official: BTreeMap::new(),
             manifests: BTreeMap::new(),
             retired_paths: BTreeMap::new(),
@@ -151,6 +155,35 @@ impl UploadLedger {
         Ok(())
     }
 
+    /// 仅发布和重建登记批次。已被更新覆盖的时间无需追踪，避免随历史提交数增长。
+    pub fn track_publication(&mut self) {
+        let referenced = self
+            .uploads
+            .values()
+            .chain(&self.rebuilt_at)
+            .collect::<HashSet<_>>();
+        self.pending_commits.insert(self.updated.clone(), None);
+        self.pending_commits.retain(|at, _| referenced.contains(at));
+    }
+
+    fn add_official_edges<Edges: FromIterator<StoreHash>>(
+        &self,
+        graph: &mut HashMap<StoreHash, Edges>,
+    ) -> Result<(), CoreError> {
+        // 官方节点自身不续期，但引用链可能再次进入私有缓存。
+        for (hash, proof) in &self.official {
+            let children = proof
+                .references
+                .iter()
+                .map(|name| validate_store_path(&format!("/nix/store/{name}")))
+                .collect::<Result<_, _>>()?;
+            if graph.insert(hash.clone(), children).is_some() {
+                return Err(invalid("official path also in private index"));
+            }
+        }
+        Ok(())
+    }
+
     /// 新上传与复用条目一并刷新，并沿所有平台的私有引用图覆盖依赖。
     pub fn refresh_closure<'a>(
         &mut self,
@@ -170,17 +203,7 @@ impl UploadLedger {
                 "observed cache entry disappeared; capture again before publishing",
             ));
         }
-        // 官方节点自身不续期，但引用链可能再次进入私有缓存。
-        for (hash, proof) in &self.official {
-            let children = proof
-                .references
-                .iter()
-                .map(|name| validate_store_path(&format!("/nix/store/{name}")))
-                .collect::<Result<_, _>>()?;
-            if graph.insert(hash.clone(), children).is_some() {
-                return Err(invalid("official path also in private index"));
-            }
-        }
+        self.add_official_edges(&mut graph)?;
         let mut visited = HashSet::new();
         let mut queue: VecDeque<_> = observed.iter().cloned().collect();
         while let Some(hash) = queue.pop_front() {
@@ -246,14 +269,7 @@ impl UploadLedger {
             graph.insert(hash.clone(), entry.narinfo_meta.reference_hashes()?);
         }
         // 从全部有效路径出发，包括途经官方证明又回到私有路径的边。仅旧环没有有效入口。
-        for (hash, proof) in &self.official {
-            let children = proof
-                .references
-                .iter()
-                .map(|name| validate_store_path(&format!("/nix/store/{name}")))
-                .collect::<Result<_, _>>()?;
-            graph.insert(hash.clone(), children);
-        }
+        self.add_official_edges(&mut graph)?;
         while let Some(hash) = pending.pop() {
             expired.remove(&hash);
             if let Some(children) = graph.remove(&hash) {
@@ -326,6 +342,30 @@ mod tests {
         }
         ledger
     }
+    #[test]
+    fn conflicting_official_path_blocks_refresh_and_collection() {
+        let entries = vec![entry(1, &[2]), entry(2, &[])];
+        let mut ledger = ledger(&entries);
+        // 同一哈希的官方记录不可覆盖私有引用边，避免回收时误删仍被保护的依赖。
+        ledger.official.insert(
+            hash(1),
+            OfficialEvidence {
+                store_path: entries[0].1.narinfo_meta.store_path.clone(),
+                nar_hash: entries[0].1.narinfo_meta.nar_hash.clone(),
+                nar_size: entries[0].1.nar_size,
+                references: vec![],
+                signature: "fixture:conflict".into(),
+            },
+        );
+        let graph = || entries.iter().map(|(hash, entry)| (hash, entry));
+        assert!(ledger.expired_hashes(graph(), 3, time(9)).is_err());
+        assert!(
+            ledger
+                .refresh_closure(graph(), &HashSet::from([hash(1)]), time(9))
+                .is_err()
+        );
+    }
+
     #[test]
     fn reusing_a_root_refreshes_private_dependencies_without_changing_content() {
         let entries = vec![entry(1, &[2]), entry(2, &[]), entry(3, &[])];

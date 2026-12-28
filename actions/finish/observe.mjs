@@ -7,10 +7,11 @@ const read = name => JSON.parse(readFileSync(join(dir,name)));
 try {
   const {round:{receipts},prepared:{frozen_at}} = read('publication.json');
   const platforms = [], missing = [];
-  for (const raw of Object.values(receipts)) {
-    const digest='sha256:'+createHash('sha256').update(raw).digest('hex');
-    const {system,capture} = JSON.parse(raw);
+  for (const [system,{body,attempt,digest}] of Object.entries(receipts)) {
+    const {system:source,capture} = JSON.parse(body);
     try {
+      if (source !== system || capture.attempt !== attempt ||
+          digest !== 'sha256:'+createHash('sha256').update(body).digest('hex')) throw new Error();
       const sample = read('sample-'+system+'.json');
       if (sample.system !== system || sample.receipt !== digest) throw new Error();
       const {paths,timing} = sample;

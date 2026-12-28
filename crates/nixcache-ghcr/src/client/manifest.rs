@@ -259,6 +259,20 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         ))
     }
 
+    /// 回收确认必须实时检查。200 即使没有摘要头也表示清单仍存在，只有 404 表示缺失。
+    pub async fn exists_remote(&self, digest: &str) -> Result<bool, OciError> {
+        let url = manifest_url(self.client.endpoint(), self.client.repo(), digest);
+        let (status, _) = self
+            .client
+            .request_head_with_auth_retry(&url, "head manifest")
+            .await?;
+        match status {
+            StatusCode::OK => Ok(true),
+            StatusCode::NOT_FOUND => Ok(false),
+            _ => Err(OciError::ManifestFetchFailed(status)),
+        }
+    }
+
     pub async fn head(&self, tag: &str) -> Result<Option<String>, OciError> {
         let url = manifest_url(self.client.endpoint(), self.client.repo(), tag);
         let (status, response_headers) = self
