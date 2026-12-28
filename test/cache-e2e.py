@@ -257,6 +257,16 @@ class Packages(BaseHTTPRequestHandler):
         data = (manifests if kind == "manifests" else blobs).get(key)
         if data is None:
             return self.reply(404)
+        # 模拟读回已由其他写入者损坏的路径清单。传输摘要正确，失败发生在清单结构核验。
+        if part.startswith("manifests/nixcache-path-") and self.failure in (
+                "no-narinfo", "no-binding", "no-layer"):
+            manifest = json.loads(data)
+            if self.failure == "no-layer":
+                manifest["layers"] = []
+            else:
+                del manifest["annotations"]["org.nixos.nixcache." + self.failure.removeprefix("no-")]
+            data = json.dumps(manifest).encode()
+            key = digest(data)
         if kind == "blobs" and op == "GET" and self.failure == "disconnect-read":
             type(self).failure = None
             self.send_response(200)

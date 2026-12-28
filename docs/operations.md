@@ -106,6 +106,7 @@ SSH 验证用 `nixcache artifact decrypt --non-interactive receipt.enc --output 
 - `phase` 区分 `background` 和 `reconcile`。`attempt` 为同一路径跨阶段的导出次数，从 1 开始，0 表示不消耗导出机会的检查。`decision` 区分重试 `retry`、留待补漏 `defer`、次数用尽 `exhausted`、永久拒绝 `reject` 和检查失败 `failed`。先前的临时错误可能已恢复。
 - GHCR 读取在同一次导出内重试时，`operation` 标明读取操作，`readAttempt` 为该次读取从 1 开始的尝试序号，`retryMs` 为下一次读取前计划等待的毫秒数。这些重试不增加 `attempt`。检查空捕获被拒时，留意 `indexRefresh`、`archiveRead` 和 `readHealth` 中的索引、归档及整轮读取故障。
 - `stage=queue` 和 `decision=defer` 表示后台排队时已满，留给收尾处理。此时 `operation` 标明复用与官方证明队列 `proof`、大归档队列 `large` 或小归档队列 `small`，`attempt` 为 0。
+- `stage=pathManifest` 表示核实受控清单时失败。`detail` 可区分缺少 narinfo、独立绑定签名或归档层等本地检查失败原因，不含远端清单原文。
 - `stage=rejected` 表示后台永久拒绝了 `rejected` 条路径。`followup` 记录后续停在哪一步，`complete` 只说明独立分支补齐。收尾排除后台拒绝的路径、复用时才发现的同路径冲突及所有引用方，共计 `blocked` 条。闭包尚未查全时该值为 `null`。即使独立分支补齐，该平台仍不能提交回执。`stop` 会沿用同一拒绝结果。
 - `selected` 和 `outside` 统计参加补漏的路径数和其中派生图外的路径数。图外路径有可信证明时可复用。补漏中实际失败的路径计入 `failed`，其中缺少可信证明的图外项计入 `unproven`。未补齐的路径及受影响的引用方计入 `missing`。补漏前便停止时，这些计数为零也不能证明整个捕获集合已核实。
 

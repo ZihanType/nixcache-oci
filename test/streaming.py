@@ -792,7 +792,14 @@ exec "$REAL_NIX" "$@"
             assert "crowded" in deferred["sample"] and not receipt.exists() and tags["cache-index"] == initial
 
         # 409 只有回读同一合法清单后才可复用。反之，201 后读不到清单必须拒绝。
-        for fault, valid in (("concurrent-path-write", True), ("lost-path-write", False)):
+        for fault, reason in (
+            ("concurrent-path-write", None),
+            ("lost-path-write", "无法回读新路径清单"),
+            ("no-narinfo", "缺少 narinfo"),
+            ("no-binding", "缺少独立绑定签名"),
+            ("no-layer", "路径清单必须有唯一归档层"),
+        ):
+            valid = reason is None
             plan = target(fault)
             session, receipt = root / fault, root / f"receipt-{fault}"
             report.write_text(json.dumps([plan]))
@@ -807,7 +814,7 @@ exec "$REAL_NIX" "$@"
                     error, = json.loads((session / "capture-failure.json").read_text())["errors"]
                     assert error["stage"] == "pathManifest" and error["decision"] == "reject"
                     assert error["chain"] == ["BuilderError::Oci", "OciError::InvalidDescriptor"]
-                    assert error["detail"] == "无法回读新路径清单"
+                    assert error["detail"] == reason
 
         # 8 MiB 达到大归档阈值。一个输出和 129 个不同名的同内容输入填满 128 个等待名额，
         # 另一路小任务在首个大归档被卡住时仍应完成。独立 Store 用硬链接复用相同文件。
