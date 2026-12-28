@@ -42,6 +42,9 @@ impl CacheIndex {
     ) -> Result<Option<IndexEntry>, ProxyIndexError> {
         let hash = StoreHash::parse(store_hash).map_err(|_| ProxyIndexError::Integrity)?;
         let result = self.live.lookup(hash, self.ttl).await;
+        if matches!(result, Err(ProxyIndexError::Isolated)) {
+            return result;
+        }
         self.set_remote_status(
             result.is_ok(),
             result.as_ref().err().map(ToString::to_string),

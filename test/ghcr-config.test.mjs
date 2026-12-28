@@ -62,8 +62,8 @@ test('旧清理参数会失败，非清理入口不受影响', () => {
 test('GC Action 权限探测与试运行互斥', () => {
   const yaml = readFileSync('actions/gc/action.yml', 'utf8');
   assert.match(yaml, /retention-days:\n(?:.*\n)*?    default: '3'/);
-  assert.match(yaml, /NIXCACHE_METADATA_URL: .*inputs.metadata-url/);
-  assert.doesNotMatch(yaml, /HistoryVersions|历史快照/);
+  assert.match(yaml, /NIXCACHE_PUBLIC_KEY: .*inputs.public-key/);
+  assert.match(yaml, /deletedSnapshots/);
   const command = yaml.split('    - name: Run Garbage Collection\n')[1]
     .split('\n    - name:')[0].split('      run: |\n')[1];
   function run(checkPermissions, dryRun) {

@@ -1,8 +1,8 @@
 name: 'NixCache OCI Garbage Collector'
 description: 按三天保留期递归保护依赖，回收所有平台均已解除引用的受控 NAR 版本
 inputs:
-  metadata-url:
-    description: 独立授权 GC 工作流的元数据 Worker 地址
+  public-key:
+    description: 生产索引和受控路径清单的可信公钥
     required: true
   artifact-key:
     description: 附件认证加密密钥
@@ -26,7 +26,7 @@ inputs:
     description: 记录请求正文并上传本次尝试的计量
     default: 'false'
   max-deletions:
-    description: 每次最多处理的受控 NAR 版本数
+    description: 每次最多处理的路径清单和历史快照总数
     required: false
     default: '100'
   check-permissions:
@@ -34,7 +34,7 @@ inputs:
     required: false
     default: 'false'
   retention-days:
-    description: '与 D1 保留期限一致，固定为三天'
+    description: '最近成功发布或续期后固定保留三天'
     required: false
     default: '3'
   dry-run:
@@ -78,8 +78,7 @@ runs:
       env:
         METRICS: ${{ inputs.metrics }}
         NIXCACHE_METADATA_CACHE_DIR: ${{ runner.temp }}/nixcache-metadata
-        NIXCACHE_METADATA_URL: ${{ inputs.metadata-url }}
-        NIXCACHE_OPERATIONS: ${{ runner.temp }}/gc.private
+        NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
         NIXCACHE_MAX_DELETIONS: ${{ inputs.max-deletions }}
         NIXCACHE_CHECK_PERMISSIONS: ${{ inputs.check-permissions }}
         DRY_RUN_INPUT: ${{ inputs.dry-run }}
@@ -123,13 +122,11 @@ runs:
           nixcache artifact seal gc "$report" "$report.enc"
           printf 'report-file=%s.enc\n' "$report" >> "$GITHUB_OUTPUT"
           jq -sr '
-            (.[] | select(.event == "operationCleanup") |
-             "过期轮次与登记明细清理，D1 读行 \(.cost.read // "未知")，写行 \(.cost.written // "未知")。"),
             (.[-1] |
             if .dryRun and .policy == "last-uploaded" then
-              "试运行，计划移除 \(.expiredEntries) 条路径，候选 NAR 版本 \(.candidateNarVersions) 个"
+              "试运行，计划移除 \(.expiredEntries) 条路径，候选清单 \(.candidateNarVersions) 个，历史快照 \(.candidateSnapshots) 个"
             else
-              "删除 NAR 版本 \(.deletedNarVersions // "未确认")，此前已不存在 \(.alreadyAbsentNarVersions // "未确认")，待回收 \(.pendingNarVersions // "未确认")，已删除归档字节 \(.deletedStoredBytes // "未确认")"
+              "删除历史快照 \(.deletedSnapshots // "未确认")，路径清单 \(.deletedNarVersions // "未确认")，此前已不存在 \(.alreadyAbsentNarVersions // "未确认")，待回收 \(.pendingNarVersions // "未确认")，涉及去重归档字节 \(.deletedStoredBytes // "未确认")"
             end)
           ' "$report" >> "$GITHUB_STEP_SUMMARY"
         fi
@@ -152,23 +149,3 @@ runs:
         path: ${{ runner.temp }}/nixcache-uploads/*.jsonl
         retention-days: 7
         if-no-files-found: warn
-
-    # 以下步骤由 actions/report/cost-steps.mjs 生成
-    - name: 汇总本阶段的匿名成本
-      id: cost
-      if: always() && inputs.check-permissions != 'true'
-      continue-on-error: true
-      shell: bash
-      env:
-        COST_STAGE: gc
-      run: node "$GITHUB_ACTION_PATH/../report/cost.mjs" "$COST_STAGE"
-    - name: 保存用量核对依据
-      if: always() && steps.cost.outcome == 'success'
-      continue-on-error: true
-      uses: actions/upload-artifact@v7
-      with:
-        name: nixcache-cost-gc-attempt-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/cost-gc.json
-        retention-days: 30
-        if-no-files-found: warn
-    # 生成步骤结束

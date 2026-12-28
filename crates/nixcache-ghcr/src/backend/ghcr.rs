@@ -1,4 +1,7 @@
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::{
+    collections::HashSet,
+    sync::atomic::{AtomicU8, Ordering},
+};
 
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -72,18 +75,18 @@ pub fn canonical_repository(repo: &str) -> Result<String, OciError> {
     Err(OciError::InvalidRepository)
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
 pub struct GitHubContainerMetadata {
     pub tags: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
 pub struct GitHubPackageVersionMetadata {
     #[serde(default)]
     pub container: Option<GitHubContainerMetadata>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
 pub struct GitHubPackageVersion {
     pub id: u64,
     #[serde(default)]
@@ -284,6 +287,53 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
         }
     }
 
+    /// 维护任务不能用首页 404、缺页或分页重复证明某个版本已不存在。
+    pub async fn verified_versions(&self) -> Result<Vec<GitHubPackageVersion>, OciError> {
+        let package = self
+            .package()
+            .await?
+            .filter(|p| p.visibility == Visibility::Private)
+            .ok_or(OciError::PackageUnverified)?;
+        let mut all = Vec::new();
+        let mut seen = HashSet::new();
+        let mut tags = HashSet::new();
+        let mut digests = HashSet::new();
+        for page in 1.. {
+            let rows = self
+                .version_page(page)
+                .await?
+                .ok_or(OciError::PackageUnverified)?;
+            // 与 version_page 请求的每页 100 条一致。
+            let done = rows.len() < 100;
+            for row in rows {
+                let names = row
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.container.as_ref())
+                    .and_then(|c| c.tags.as_ref())
+                    .ok_or(OciError::PackageUnverified)?;
+                if row.id == 0
+                    || !seen.insert(row.id)
+                    || row.name.is_empty()
+                    || !digests.insert(row.name.clone())
+                    || names
+                        .iter()
+                        .any(|name| name.is_empty() || !tags.insert(name.clone()))
+                {
+                    return Err(OciError::PackageUnverified);
+                }
+                all.push(row);
+            }
+            if done {
+                break;
+            }
+        }
+        if all.len() != package.version_count || self.package().await?.as_ref() != Some(&package) {
+            return Err(OciError::PackageUnverified);
+        }
+        Ok(all)
+    }
+
     pub async fn list_package_versions(&self) -> Result<Vec<GitHubPackageVersion>, OciError> {
         let mut all = Vec::new();
         for page in 1.. {
@@ -327,6 +377,27 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
         self.delete_package_version_status(version_id)
             .await
             .map(|_| ())
+    }
+
+    /// 删除前按 ID 再核对摘要、创建时间及全部标签，只接受已核实的包归属。
+    pub async fn delete_verified_version(
+        &self,
+        expected: &GitHubPackageVersion,
+    ) -> Result<bool, OciError> {
+        let org = match self.owner_type.load(Ordering::Relaxed) {
+            1 => true,
+            2 => false,
+            _ => return Err(OciError::PackageUnverified),
+        };
+        let target = self.format_url(org, &format!("/versions/{}", expected.id));
+        let (status, _, raw) = self
+            .transport
+            .get(&target, self.get_headers(), MAX_GITHUB_API_RESPONSE_BYTES)
+            .await?;
+        if !status.is_success() || &from_slice::<GitHubPackageVersion>(&raw)? != expected {
+            return Err(OciError::PackageUnverified);
+        }
+        Ok(self.delete_package_version_status(expected.id).await? != StatusCode::NOT_FOUND)
     }
 
     /// 保留 404，区分本次删除请求成功与此前或并发删除导致的已不存在。

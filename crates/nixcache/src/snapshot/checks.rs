@@ -1,15 +1,18 @@
 //! 同一正文的 HEAD 和受控清单的 GET 互不替代。只有明确的缺失能作为后续复核依据。
-use std::{collections::BTreeMap, convert::Infallible};
+use std::{
+    collections::{BTreeMap, HashSet},
+    convert::Infallible,
+};
 
 use futures_util::{StreamExt, stream};
-use nixcache_core::NarDigest;
+use nixcache_core::{NarDigest, StoreHash};
 use nixcache_ghcr::{OciClient, OciError, ReqwestTransport, TokenError, TransportError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
 use self::Status::*;
-use crate::{BuilderError, progress::Progress, round::VERIFY_CONCURRENCY};
+use crate::{BuilderError, production::Entries, progress::Progress, round::VERIFY_CONCURRENCY};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub(super) struct ManagedArchive {
@@ -79,50 +82,39 @@ pub(super) struct Evidence {
     pub snapshot_digest: String,
     pub frozen_at: i64,
     pub level: String,
-    pub faults: BTreeMap<NarDigest, Fault>,
-}
-
-#[derive(Clone, Copy)]
-enum Check {
-    Blob,
-    Manifest,
+    pub faults: BTreeMap<StoreHash, Fault>,
 }
 
 impl ManagedArchive {
-    async fn check(
+    pub(super) async fn blob(
         &self,
         oci: &OciClient<ReqwestTransport>,
         digest: &NarDigest,
-        check: Check,
     ) -> Status {
-        match check {
-            Check::Blob => match oci.blobs().head_size(digest.as_str()).await {
-                Ok(Some(actual)) if actual == self.compressed_size => Present,
-                Ok(Some(_)) => Conflict,
-                Ok(None) => Missing,
-                Err(error) => classify(&error),
-            },
-            Check::Manifest => match oci
-                .retention()
-                .present_manifest(digest, self.compressed_size, &self.manifest_digest)
-                .await
-            {
-                Ok(true) => Present,
-                Ok(false) => Missing,
-                Err(error) => classify(&error),
-            },
+        match oci.blobs().head_size(digest.as_str()).await {
+            Ok(Some(actual)) if actual == self.compressed_size => Present,
+            Ok(Some(_)) => Conflict,
+            Ok(None) => Missing,
+            Err(error) => classify(&error),
         }
     }
 
-    pub(super) async fn inspect(
+    pub(super) async fn manifest(
         &self,
         oci: &OciClient<ReqwestTransport>,
+        hash: &StoreHash,
         digest: &NarDigest,
-    ) -> (Status, Status) {
-        tokio::join!(
-            self.check(oci, digest, Check::Blob),
-            self.check(oci, digest, Check::Manifest)
-        )
+        key: &str,
+    ) -> Status {
+        match oci
+            .paths()
+            .present(hash, digest, &self.manifest_digest, key)
+            .await
+        {
+            Ok(true) => Present,
+            Ok(false) => Missing,
+            Err(error) => classify(&error),
+        }
     }
 }
 
@@ -149,70 +141,77 @@ impl Evidence {
     pub(super) async fn inspect(
         &mut self,
         oci: &OciClient<ReqwestTransport>,
-        archives: &BTreeMap<NarDigest, ManagedArchive>,
+        key: &str,
+        archives: &BTreeMap<StoreHash, ManagedArchive>,
+        entries: &Entries,
         stats: &mut Value,
     ) {
-        // 每份归档仍有两项独立检查，共享原来的在途请求预算。慢响应只占一个槽，
-        // 不再阻塞下一份归档的独立检查。任一失败仍须收完全部结果。
-        let kinds = [Check::Blob, Check::Manifest];
-        let total = archives.len() * kinds.len();
-        let checks = stream::iter(archives.iter().flat_map(|(digest, expected)| {
-            kinds.map(|kind| async move {
-                let status = expected.check(oci, digest, kind).await;
-                Ok::<_, Infallible>((digest, expected, kind, status))
-            })
+        // 两组请求独立推进，慢速 HEAD 不能阻塞逐路径验签。即使失败仍收齐两类诊断。
+        let mut seen = HashSet::new();
+        let blobs = stream::iter(archives.iter().filter_map(|(hash, expected)| {
+            let digest = &entries[hash].nar_digest;
+            seen.insert(digest).then_some((digest, expected))
         }))
-        .buffer_unordered(VERIFY_CONCURRENCY * kinds.len());
-        let Ok(completed) = Progress::default()
-            .collect("核对私有归档与受控清单", total, checks)
-            .await;
-        let mut blobs = 0;
-        let mut manifests = 0;
-        for (digest, expected, kind, status) in completed {
-            match kind {
-                Check::Blob => blobs += 1,
-                Check::Manifest => manifests += 1,
-            }
-            if status != Present {
-                let fault = self.faults.entry(digest.clone()).or_insert_with(|| Fault {
-                    expected: expected.clone(),
-                    blob: Present,
-                    manifest: Present,
-                });
-                match kind {
-                    Check::Blob => fault.blob = status,
-                    Check::Manifest => fault.manifest = status,
-                }
+        .map(|(digest, expected)| async move { (digest, expected.blob(oci, digest).await) })
+        .buffer_unordered(VERIFY_CONCURRENCY)
+        .collect::<BTreeMap<_, _>>();
+        let manifests = stream::iter(archives)
+            .map(|(hash, expected)| async move {
+                let digest = &entries[hash].nar_digest;
+                Ok::<_, Infallible>((hash, expected.manifest(oci, hash, digest, key).await))
+            })
+            .buffer_unordered(VERIFY_CONCURRENCY);
+        let progress = Progress::default();
+        let (blobs, Ok(manifests)) = tokio::join!(
+            blobs,
+            progress.collect("逐路径核对受控清单", archives.len(), manifests)
+        );
+        stats["blobChecks"] = json!(blobs.len());
+        stats["manifestChecks"] = json!(manifests.len());
+        for (hash, manifest) in manifests {
+            let blob = blobs[&entries[hash].nar_digest];
+            if blob != Present || manifest != Present {
+                self.faults.insert(
+                    hash.clone(),
+                    Fault {
+                        expected: archives[hash].clone(),
+                        blob,
+                        manifest,
+                    },
+                );
             }
         }
-        stats["blobChecks"] = json!(blobs);
-        stats["manifestChecks"] = json!(manifests);
     }
 
     pub(super) fn download_error(
         &mut self,
         digest: &NarDigest,
-        expected: &ManagedArchive,
+        archives: &BTreeMap<StoreHash, ManagedArchive>,
+        entries: &Entries,
         error: &BuilderError,
     ) {
-        let blob = download_status(error);
-        self.blob_error(digest, expected, blob);
+        self.blob_error(digest, archives, entries, download_status(error));
     }
 
     pub(super) fn blob_error(
         &mut self,
         digest: &NarDigest,
-        expected: &ManagedArchive,
+        archives: &BTreeMap<StoreHash, ManagedArchive>,
+        entries: &Entries,
         blob: Status,
     ) {
-        self.faults.insert(
-            digest.clone(),
-            Fault {
-                expected: expected.clone(),
-                blob,
-                manifest: Present,
-            },
-        );
+        for (hash, expected) in archives {
+            if entries[hash].nar_digest == *digest {
+                self.faults.insert(
+                    hash.clone(),
+                    Fault {
+                        expected: expected.clone(),
+                        blob,
+                        manifest: Present,
+                    },
+                );
+            }
+        }
     }
 
     pub(super) fn ensure_clean(&self, stats: &mut Value) -> Result<(), Self> {

@@ -172,7 +172,7 @@ pub struct GcArgs {
     #[arg(long, env = "NIXCACHE_GC_REPORT_FILE")]
     pub report_file: Option<PathBuf>,
 
-    /// 每次最多删除 100 个 NAR 包版本，为 GitHub REST 配额预留余量。
+    /// 每次最多删除 100 个路径清单与历史快照，为 GitHub REST 配额预留余量。
     #[arg(long, default_value_t = 100)]
     pub max_deletions: usize,
 
@@ -189,7 +189,7 @@ pub struct GcArgs {
     #[arg(
         long,
         env = "NIXCACHE_RETENTION_DAYS",
-        help = "与 D1 一致，保留期固定为三天 [环境变量 NIXCACHE_RETENTION_DAYS]"
+        help = "保留期固定为三天 [环境变量 NIXCACHE_RETENTION_DAYS]"
     )]
     pub retention_days: Option<u64>,
 

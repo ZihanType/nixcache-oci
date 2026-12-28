@@ -149,17 +149,28 @@ class Packages(BaseHTTPRequestHandler):
             if op == "DELETE":
                 for key, number in list(ids.items()):
                     if path == f"{api}/versions/{number}":
-                        if self.failure == "deny-nar-delete" and b"nar-v1" in manifests[key]:
+                        if self.failure == "deny-nar-delete" and b"path-v1" in manifests[key]:
                             return self.reply(403)
                         del ids[key], manifests[key]
                         for tag, value in list(tags.items()):
                             if value == key:
                                 del tags[tag]
+                        if self.failure == "lost-delete":
+                            type(self).failure = "missing-page"
                         return self.reply(204)
+                return self.reply(404)
+            if self.failure == "missing-page":
                 return self.reply(404)
             rows = [{"name": key, "id": number, "created_at": created.get(key, "2020-01-01T00:00:00Z"),
                      "metadata": {"container": {"tags": [t for t, v in tags.items() if v == key]}}}
                     for key, number in reversed(list(ids.items()))]
+            if path.startswith(api + "/versions/"):
+                for row in rows:
+                    if path == f"{api}/versions/{row['id']}":
+                        if self.failure == "retag":
+                            row["metadata"]["container"]["tags"].append("unexpected")
+                        return self.reply(200, row)
+                return self.reply(404)
             offset = (int(parse_qs(url.query).get("page", ["1"])[0]) - 1) * 100
             return self.reply(200, rows[offset:offset + 100])
         if not path.startswith(registry):
@@ -229,11 +240,13 @@ class Packages(BaseHTTPRequestHandler):
                        for layer in manifest["layers"] + [manifest["config"]]):
                     return self.reply(400)
                 # 回环注册表接受上传，随后按标签读取不到。仅有 PUT 回执不能发布。
-                if self.failure == "lost-manifest":
+                if self.failure == "lost-manifest" or (self.failure == "lost-path-write" and tag.startswith("nixcache-path-")):
                     return self.reply(201, Docker_Content_Digest=key)
                 manifests[key] = data
                 ids.setdefault(key, max(ids.values(), default=0) + 1)
                 tags[tag] = key
+                if mode == "--retention":
+                    created.setdefault(key, datetime.now(timezone.utc).isoformat())
                 if tag == "cache-index" and self.failure == "lost-publication":
                     type(self).failure = None
                     self.close_connection = True
@@ -352,9 +365,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         server.shutdown()
         sys.exit(0)
     if mode == "--isolation":
-        from isolation import check_isolation
+        from publication import check_publication
         check("init")
-        check_isolation(binary, env, check, Packages, blobs, writes)
+        check_publication(binary, env, check, Packages, writes, tags, manifests, registry_reads, blobs)
         server.shutdown()
         sys.exit(0)
     if mode == "--warm-round":

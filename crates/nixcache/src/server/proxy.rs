@@ -97,6 +97,9 @@ async fn serve_cache_info() -> impl IntoResponse {
 }
 
 fn read_failure(health: Option<&Extension<ReadHealth>>, error: &ProxyIndexError) -> Response {
+    if matches!(error, ProxyIndexError::Isolated) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     if let Some(Extension(health)) = health {
         health.failed(error);
     }

@@ -6,9 +6,14 @@ use std::{
 
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{
-    CacheIndexRoot, IndexEntry, ShardDataPayload, ShardDescriptor, StoreHash, UploadLedger,
-    metadata::OfficialEvidence, partition_entries_by_shard, retention::ManagedArchive,
-    signature::nix32, timestamp::precise_offset, validate_store_path,
+    CacheIndexRoot, IndexEntry, NarDigest, ShardDataPayload, ShardDescriptor, StoreHash,
+    UploadLedger,
+    metadata::OfficialEvidence,
+    partition_entries_by_shard,
+    retention::{Isolation, ManagedArchive},
+    signature::nix32,
+    timestamp::precise_offset,
+    validate_store_path,
 };
 use nixcache_ghcr::{ContentDigest, OciClient, OciImageManifest, OciTransport};
 use serde::{Deserialize, Serialize};
@@ -16,7 +21,7 @@ use time::UtcDateTime;
 
 use crate::{
     BuilderError, init::check_private_package, nix::exporter::ExportedStorePath,
-    options::DEFAULT_BASELINE_TAG as TAG, retention::invalid,
+    options::DEFAULT_BASELINE_TAG as TAG, retention::invalid, snapshot::archives::verify_uploaded,
 };
 
 // 索引层并发占用默认 OCI 缓冲读取额度的一半，其余名额供并行读取使用。
@@ -31,7 +36,8 @@ pub(crate) struct Production {
     key: String,
     root: CacheIndexRoot,
     pub(crate) entries: Arc<Entries>,
-    ledger: UploadLedger,
+    pub(crate) ledger: UploadLedger,
+    isolated: HashSet<StoreHash>,
 }
 
 /// 计划与验收快照持有同一份生产清单，不在提交或重试时重选归档。
@@ -44,6 +50,15 @@ pub(crate) struct Prepared {
     pub(crate) frozen_at: i64,
     pub(crate) selected: BTreeMap<StoreHash, IndexEntry>,
     pub(crate) changed: BTreeSet<StoreHash>,
+}
+
+pub(crate) fn publication_time() -> UtcDateTime {
+    // 仅回环测试可冻结时钟，精确检查截止秒。
+    #[cfg(feature = "test-ghcr")]
+    if let Some(at) = Env::parse("NIXCACHE_TEST_TIME") {
+        return UtcDateTime::from_unix_timestamp(at).expect("有效测试时间");
+    }
+    UtcDateTime::now()
 }
 
 impl Production {
@@ -65,6 +80,7 @@ impl Production {
             manifest,
             root,
             key: key.into(),
+            isolated: isolated(&entries, &ledger)?,
             entries: Arc::new(entries),
             ledger,
         })
@@ -74,34 +90,39 @@ impl Production {
         &self.digest
     }
 
-    pub(crate) fn into_views(self) -> (Arc<Entries>, Proofs) {
-        (self.entries, self.ledger.official)
+    pub(crate) fn is_isolated(&self, hash: &StoreHash) -> bool {
+        self.isolated.contains(hash)
+    }
+
+    pub(crate) fn into_views(mut self) -> (Arc<Entries>, Proofs, HashSet<StoreHash>) {
+        if !self.isolated.is_empty() {
+            Arc::make_mut(&mut self.entries).retain(|hash, _| !self.isolated.contains(hash));
+            self.ledger
+                .official
+                .retain(|hash, _| !self.isolated.contains(hash));
+        }
+        (self.entries, self.ledger.official, self.isolated)
     }
 
     /// 接受已核准范围内的上传和续期集合。旧版压缩归档仍有效时沿用该版本。
     pub(crate) async fn prepare<T: OciTransport + Clone>(
-        self,
+        mut self,
         oci: &OciClient<T>,
         uploads: Vec<ExportedStorePath>,
         observed: &HashSet<StoreHash>,
         official: Vec<OfficialEvidence>,
     ) -> Result<Prepared, BuilderError> {
         check_private_package(oci).await?;
-        let Self {
-            digest,
-            mut manifest,
-            key,
-            mut root,
-            entries,
-            mut ledger,
-        } = self;
-        let mut entries = Arc::unwrap_or_clone(entries);
+        let entries = Arc::make_mut(&mut self.entries);
+        let key = &self.key;
+        let ledger = &mut self.ledger;
         let mut dirty = HashSet::new();
         let mut changed = BTreeSet::new();
+        let mut restored = HashSet::new();
         for uploaded in uploads {
             let hash = uploaded.store_hash;
-            let entry = uploaded.index_entry;
-            verify_entry(oci, &hash, &entry, &key)?;
+            let mut entry = uploaded.index_entry;
+            verify_entry(oci, &hash, &entry, key)?;
             if !observed.contains(&hash)
                 || entry.narinfo_meta.file_size != Some(uploaded.file_size)
                 || entry
@@ -115,7 +136,27 @@ impl Production {
                 if existing.fingerprint() != entry.fingerprint() {
                     return Err(invalid("同一路径的原始内容或引用冲突"));
                 }
-                continue;
+                // 已隔离的归档只能由相同原始内容的受信候选替代。沿用原条目的添加时间。
+                if !matches!(
+                    ledger.isolated.get(&hash),
+                    Some(Isolation::Archive | Isolation::Manifest)
+                ) {
+                    continue;
+                }
+                entry.added = existing.added.clone();
+                ledger.isolated.remove(&hash);
+                restored.insert(entry.nar_digest.clone());
+                changed.insert(hash.clone());
+                if existing.manifest == entry.manifest {
+                    continue;
+                }
+                let old = existing
+                    .manifest
+                    .as_ref()
+                    .ok_or_else(|| invalid("原清单缺失"))?;
+                ledger
+                    .retired_paths
+                    .insert(old.digest.clone(), existing.narinfo_meta.store_path.clone());
             }
             let artifact = ManagedArchive {
                 nar_digest: entry.nar_digest.clone(),
@@ -134,6 +175,21 @@ impl Production {
             entries.insert(hash, Arc::new(entry));
         }
 
+        // 共享正文恢复后逐条核对清单；缺少独立清单的同正文路径仍不可读。
+        if !restored.is_empty() {
+            for (hash, entry) in entries.iter() {
+                if ledger.isolated.get(hash) == Some(&Isolation::Archive)
+                    && restored.contains(&entry.nar_digest)
+                {
+                    if present(oci, key, hash, entry).await? {
+                        ledger.isolated.remove(hash);
+                        ledger.repaired.insert(hash.clone());
+                    } else {
+                        ledger.isolated.insert(hash.clone(), Isolation::Manifest);
+                    }
+                }
+            }
+        }
         for proof in official {
             let (hash, message) = proof.verify().ok_or_else(|| invalid("官方签名失效"))?;
             if let Some(old) = ledger.official.insert(hash, proof)
@@ -152,15 +208,23 @@ impl Production {
                 return Err(invalid("私有与官方路径的原始内容或引用冲突"));
             }
         }
-        let required = official_closure(&entries, &ledger.official)?;
+        let required = official_closure(entries, &ledger.official)?;
         ledger.official.retain(|hash, _| required.contains(hash));
-        let now = UtcDateTime::now();
+        let hidden = isolated(entries, ledger)?;
+        if observed.iter().any(|hash| hidden.contains(hash)) {
+            return Err(invalid("不能发布或续期仍隔离的路径"));
+        }
+        for hash in observed {
+            if ledger.repaired.remove(hash) {
+                changed.insert(hash.clone());
+            }
+        }
+        let now = publication_time();
         ledger.refresh_closure(
             entries.iter().map(|(hash, entry)| (hash, entry.as_ref())),
             observed,
             now,
         )?;
-        check_ledger_and_references(&ledger, &entries)?;
         let selected = observed
             .iter()
             .map(|hash| {
@@ -170,6 +234,60 @@ impl Production {
                 Ok::<_, BuilderError>((hash.clone(), entry.as_ref().clone()))
             })
             .collect::<Result<_, _>>()?;
+        self.verify_releases(oci).await?;
+        let mut prepared = self.stage(oci, dirty, now).await?;
+        prepared.selected = selected;
+        prepared.changed = changed;
+        Ok(prepared)
+    }
+
+    /// 解除隔离前逐路径重验两种签名、完整清单及引用。共享正文和原始 NAR 只下载一次。
+    pub(crate) async fn verify_releases<T: OciTransport + Clone>(
+        &self,
+        oci: &OciClient<T>,
+    ) -> Result<(), BuilderError> {
+        if self.isolated.is_empty() {
+            return Ok(());
+        }
+        let still = isolated(&self.entries, &self.ledger)?;
+        let mut verified = HashSet::new();
+        for hash in self.isolated.difference(&still) {
+            let Some(entry) = self.entries.get(hash) else {
+                continue;
+            };
+            if !present(oci, &self.key, hash, entry).await? {
+                return Err(invalid("解除隔离前路径清单未核实"));
+            }
+            if verified.insert(&entry.nar_digest) {
+                verify_uploaded(oci, entry).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 发布、回收和隔离都通过生产标签一次提交。维护操作不得刷新条目保留期限。
+    pub(crate) async fn stage<T: OciTransport + Clone>(
+        self,
+        oci: &OciClient<T>,
+        dirty: HashSet<u16>,
+        now: UtcDateTime,
+    ) -> Result<Prepared, BuilderError> {
+        let Self {
+            digest,
+            mut manifest,
+            key,
+            mut root,
+            entries,
+            mut ledger,
+            ..
+        } = self;
+        let entries = Arc::unwrap_or_clone(entries);
+        let required = official_closure(&entries, &ledger.official)?;
+        ledger.official.retain(|hash, _| required.contains(hash));
+        check_ledger_and_references(&ledger, &entries)?;
+        ledger.history.insert(NarDigest::parse(&digest)?);
+        ledger.retries.retain(|_, retry| retry.active(now));
+        ledger.updated = precise_offset(now);
         let ledger = oci.retention().write_ledger(&ledger).await?;
         let body = if dirty.is_empty() {
             // 保留原始描述符，纯续期不会因编码器或压缩实现更新而重写任何索引层。
@@ -182,7 +300,10 @@ impl Production {
             }
             manifest.to_json_string()?
         } else {
-            // 只为本轮有新增路径的分片重新编码，避免复制未变化的签名及引用。
+            // 先清除变化分片的旧描述，最后一条路径退出的分片不会再生成新层。
+            for id in &dirty {
+                root.shards[usize::from(*id)] = ShardDescriptor::empty(*id)?;
+            }
             let changed = entries
                 .into_iter()
                 .filter(|(hash, _)| dirty.contains(&hash.shard_id()))
@@ -219,8 +340,8 @@ impl Production {
             previous: digest,
             digest: ContentDigest::from_bytes(body.as_bytes()).to_string(),
             frozen_at: now.unix_timestamp(),
-            selected,
-            changed,
+            selected: BTreeMap::new(),
+            changed: BTreeSet::new(),
             body,
         })
     }
@@ -287,6 +408,22 @@ pub(crate) async fn read_contents<T: OciTransport + Clone>(
     Ok((root, entries, ledger))
 }
 
+async fn present<T: OciTransport + Clone>(
+    oci: &OciClient<T>,
+    key: &str,
+    hash: &StoreHash,
+    entry: &IndexEntry,
+) -> Result<bool, BuilderError> {
+    let proof = entry
+        .manifest
+        .as_ref()
+        .ok_or_else(|| invalid("缺少路径清单身份"))?;
+    Ok(oci
+        .paths()
+        .present(hash, &entry.nar_digest, &proof.digest, key)
+        .await?)
+}
+
 fn verify_entry<T: OciTransport + Clone>(
     oci: &OciClient<T>,
     hash: &StoreHash,
@@ -299,11 +436,45 @@ fn verify_entry<T: OciTransport + Clone>(
     Ok(())
 }
 
+/// 反向遍历私有及官方引用，使用访问集合处理循环和多个独立故障。
+pub(crate) fn isolated(
+    entries: &Entries,
+    ledger: &UploadLedger,
+) -> Result<HashSet<StoreHash>, BuilderError> {
+    if ledger.isolated.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut parents: HashMap<StoreHash, Vec<&StoreHash>> = HashMap::new();
+    let private = entries.iter().map(|(h, e)| (h, &e.narinfo_meta.references));
+    let official = ledger.official.iter().map(|(h, p)| (h, &p.references));
+    for (hash, refs) in private.chain(official) {
+        for name in refs {
+            let child = validate_store_path(&format!("/nix/store/{name}"))?;
+            parents.entry(child).or_default().push(hash);
+        }
+    }
+    let mut disabled = HashSet::new();
+    let mut stack = ledger.isolated.keys().collect::<Vec<_>>();
+    while let Some(hash) = stack.pop() {
+        if disabled.insert(hash.clone())
+            && let Some(next) = parents.remove(hash)
+        {
+            stack.extend(next);
+        }
+    }
+    Ok(disabled)
+}
+
 fn check_ledger_and_references(
     ledger: &UploadLedger,
     entries: &Entries,
 ) -> Result<(), BuilderError> {
-    if ledger.uploads.len() != entries.len()
+    if ledger
+        .isolated
+        .keys()
+        .chain(&ledger.repaired)
+        .any(|hash| !entries.contains_key(hash))
+        || ledger.uploads.len() != entries.len()
         || ledger.manifests.len() != entries.len() + ledger.retired_paths.len()
     {
         return Err(invalid("生产索引与上传时间账本范围不符"));
@@ -376,7 +547,11 @@ fn official_closure(
 }
 
 #[cfg(feature = "test-ghcr")]
-use {crate::options::SigningKeyArgs, nixcache_core::SystemArch, nixcache_ghcr::ReqwestTransport};
+use {
+    crate::{env::Env, options::SigningKeyArgs},
+    nixcache_core::SystemArch,
+    nixcache_ghcr::ReqwestTransport,
+};
 
 #[cfg(feature = "test-ghcr")]
 pub async fn fixture(
@@ -386,7 +561,6 @@ pub async fn fixture(
     prepare_only: bool,
 ) -> Result<(), BuilderError> {
     use crate::{
-        env::Env,
         nix::{NixCli, ParallelExportConfig, ParallelExporter, official},
         receipt::{content, trust},
     };
@@ -398,17 +572,23 @@ pub async fn fixture(
     let mut observed = HashSet::new();
     let mut added = Vec::new();
     let mut official = Vec::new();
-    for item in NixCli.local_path_infos(&paths).await? {
+    // Nix 无法对相互引用的整组路径拓扑排序，隔离测试逐条取证后统一提交。
+    for path in paths {
+        let item = NixCli
+            .local_path_infos(&[path])
+            .await?
+            .pop()
+            .ok_or_else(|| invalid("缺少测试路径"))?;
         let hash = validate_store_path(&item.path)?;
         if let Some(entry) = snapshot.entries.get(&hash) {
             if entry.fingerprint() != Some(content(&item)?) {
                 return Err(invalid("复用内容不符"));
             }
-        } else if let Some(proof) = official::local(&item, &content(&item)?) {
+        } else if let Some(proof) = official::evidence(&item, &key).await {
             official.push(proof);
             continue;
         } else {
-            added.push(item.path);
+            added.push(item);
         }
         observed.insert(hash);
     }
@@ -422,7 +602,8 @@ pub async fn fixture(
         strict: true,
         ..Default::default()
     };
-    let report = ParallelExporter::export_and_upload_paths(&added, oci, &config).await?;
+    let report =
+        ParallelExporter::export_and_upload_paths_with_preinfo(&added, oci, &config).await?;
     let plan = snapshot
         .prepare(oci, report.successful, &observed, official)
         .await?;

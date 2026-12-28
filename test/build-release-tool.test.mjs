@@ -59,7 +59,11 @@ test('发行依赖回环快照、个人代理与构建验证，测试任务不�
   const [job] = ci.split(/\n  (?=[a-z-]+:\n)/).filter(section => section.includes('bash test/test-e2e.sh'));
   const entry = readFileSync('test/test-e2e.sh', 'utf8');
   assert.match(entry, /--ghcr-snapshot[\s\S]+--personal\ncheck_build/);
-  assert.match(entry, /for suite in build-notifications streaming stream-faults capture-query capture-order stream-proofs/);
+  assert.match(entry, /check_build\npython3 .*--publication\npython3 .*--retention\npython3 .*--isolation/);
+  const gc = readFileSync('actions/gc/action.yml', 'utf8');
+  assert.match(gc, /NIXCACHE_PUBLIC_KEY: .*inputs.public-key/);
+  assert.doesNotMatch(gc, /METADATA_URL|metadata-url|actions\/report\/cost|D1/);
+  assert.match(entry, /for suite in build-notifications streaming stream-faults stream-pressure capture-query capture-order stream-proofs/);
   assert.doesNotMatch(entry, /node test\/(?:publish-one|publish-closure|streaming|test-retention)\.mjs/);
   assert.match(job, /cachix\/install-nix-action@/);
   assert.match(job, /name: ghcr-e2e-tools/);

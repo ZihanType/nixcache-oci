@@ -7,6 +7,8 @@ use crate::{metadata::MetadataError, options::CliError};
 
 #[derive(Clone, Copy, Error, Debug)]
 pub enum ProxyIndexError {
+    #[error("路径已隔离")]
+    Isolated,
     #[error("缓存索引校验失败，拒绝继续")]
     Integrity,
 

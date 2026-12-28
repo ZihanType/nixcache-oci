@@ -1,4 +1,4 @@
-//! 轻量验收只读原快照最终选定的归档，无需复制其引用的旧依赖。
+//! 增量验收只读原快照最终选定的归档，无需复制其引用的旧依赖。
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io::Error,
@@ -7,7 +7,7 @@ use std::{
 use async_compression::tokio::bufread::ZstdDecoder;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, TryStreamExt, stream};
-use nixcache_core::{IndexEntry, NarDigest, PathOutcome, StoreHash, validate_store_path};
+use nixcache_core::{IndexEntry, NarDigest, StoreHash, validate_store_path};
 use nixcache_ghcr::{OciClient, OciTransport};
 use ring::digest::{Context, SHA256};
 use tokio::io::{AsyncBufRead, AsyncReadExt};
@@ -68,7 +68,6 @@ impl Archive {
 #[derive(Default)]
 pub(super) struct Selection {
     archives: BTreeMap<NarDigest, Archive>,
-    uploaded: BTreeSet<NarDigest>,
     copies: HashMap<NarDigest, usize>,
     runtime: BTreeSet<StoreHash>,
     probes: BTreeSet<StoreHash>,
@@ -91,22 +90,17 @@ impl Selection {
         Ok(())
     }
 
+    pub fn is_probe(&self, hash: &StoreHash) -> bool {
+        self.probes.contains(hash)
+    }
+
+    pub fn archive_count(&self) -> usize {
+        self.archives.len()
+    }
+
     pub fn include(&mut self, s: &Submission) -> Result<(), BuilderError> {
         for stored in s.capture.private.values() {
             self.include_archive(&stored.entry)?;
-        }
-        for (hash, outcome) in &s.receipt.outcomes {
-            if let PathOutcome::Uploaded(actual) = outcome {
-                // 跨机竞态中，仍要检查生产选定的归档，以及本机上传且被其他路径引用的同一归档。
-                let winner = s
-                    .capture
-                    .private
-                    .get(hash)
-                    .ok_or_else(|| invalid("缺少本轮上传的归档"))?;
-                self.include_archive(actual)?;
-                self.uploaded.insert(actual.nar_digest.clone());
-                self.uploaded.insert(winner.entry.nar_digest.clone());
-            }
         }
         if let Some(probe) = &s.capture.probe {
             self.probes.insert(validate_store_path(probe)?);
@@ -136,6 +130,7 @@ impl Selection {
     pub fn select(
         &self,
         entries: &BTreeMap<StoreHash, IndexEntry>,
+        changed: &BTreeSet<StoreHash>,
         full: bool,
     ) -> Result<Downloads, BuilderError> {
         let mut selected = Downloads::default();
@@ -150,7 +145,7 @@ impl Selection {
         for hash in &self.runtime {
             if let Some(entry) = entries.get(hash) {
                 let digest = &entry.nar_digest;
-                if !full && !self.uploaded.contains(digest) {
+                if !full && !changed.contains(hash) {
                     continue;
                 }
                 if !full && !probes.contains(digest) {

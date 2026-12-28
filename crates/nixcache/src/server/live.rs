@@ -1,6 +1,6 @@
 //! 启动时冻结覆盖率基线。新快照的索引、账本和签名全都核实后才一次替换当前视图。
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex as BlockingMutex},
     time::{Duration, Instant},
 };
@@ -18,6 +18,7 @@ use crate::{
 
 struct Current {
     official: Arc<Proofs>,
+    isolated: Arc<HashSet<StoreHash>>,
     entries: Arc<Entries>,
     digest: String,
     completed: Instant,
@@ -125,12 +126,13 @@ impl LiveIndex {
             .await
             .map_err(read_error)?;
         let digest = snapshot.digest().to_owned();
-        let (entries, proofs) = snapshot.into_views();
+        let (entries, proofs, isolated) = snapshot.into_views();
         Ok(Self::new(
             Some(client),
             key,
             entries,
             proofs,
+            isolated,
             digest,
             pinned,
         ))
@@ -141,6 +143,7 @@ impl LiveIndex {
         key: String,
         entries: Arc<Entries>,
         proofs: Proofs,
+        isolated: HashSet<StoreHash>,
         digest: String,
         pinned: Option<ContentDigest>,
     ) -> Self {
@@ -152,6 +155,7 @@ impl LiveIndex {
             baseline: entries.clone(),
             current: ArcSwap::from_pointee(Current {
                 official: Arc::new(proofs),
+                isolated: Arc::new(isolated),
                 entries,
                 digest,
                 completed: Instant::now(),
@@ -174,6 +178,7 @@ impl LiveIndex {
             key.into(),
             Arc::new(entries),
             Proofs::new(),
+            HashSet::new(),
             String::new(),
             None,
         )
@@ -204,15 +209,22 @@ impl LiveIndex {
                 .map_err(read_error)
         }
         .await;
-        let (entries, official, digest, status) = match result {
+        let (entries, official, isolated, digest, status) = match result {
             Ok(snapshot) => {
                 let digest = snapshot.digest().to_owned();
-                let (entries, proofs) = snapshot.into_views();
-                (entries, Arc::new(proofs), digest, Ok(()))
+                let (entries, proofs, isolated) = snapshot.into_views();
+                (
+                    entries,
+                    Arc::new(proofs),
+                    Arc::new(isolated),
+                    digest,
+                    Ok(()),
+                )
             }
             Err(error) => (
                 prior.entries.clone(),
                 prior.official.clone(),
+                prior.isolated.clone(),
                 prior.digest.clone(),
                 Err(error),
             ),
@@ -220,6 +232,7 @@ impl LiveIndex {
         let len = entries.len();
         self.current.store(Arc::new(Current {
             official,
+            isolated,
             entries,
             digest,
             completed: Instant::now(),
@@ -248,6 +261,11 @@ impl LiveIndex {
         ttl: Duration,
     ) -> Result<Option<IndexEntry>, ProxyIndexError> {
         self.ensure_current(ttl).await?;
-        Ok(self.current(&hash)?.as_deref().cloned())
+        let state = self.current.load();
+        state.status?;
+        if state.isolated.contains(&hash) {
+            return Err(ProxyIndexError::Isolated);
+        }
+        Ok(state.entries.get(&hash).map(|e| e.as_ref().clone()))
     }
 }

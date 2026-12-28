@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory, mkdtemp
 from streaming import proxy, signing_keys
 
 
-def check_publication(binary, env, check, packages, writes, tags, manifests, reads):
+def check_publication(binary, env, check, packages, writes, tags, manifests, reads, isolation=None):
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         identity = root / "input"
@@ -39,10 +39,15 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         linux, mac = "x86_64-linux", "aarch64-darwin"
         systems = f"{linux},{mac}"
 
-        def capture(system, failed=False):
+        def capture(system, failed=False, fixed=None):
             env.pop("NIXCACHE_RECEIPT_ATTEMPTS", None)
             run = Path(mkdtemp(dir=root, prefix=system))
-            goal = expr
+            goal, expected_path = expr, path
+            if fixed:
+                expected_path, source_file, dep = fixed
+                goal = ('builtins.derivation {name="parent"; system=builtins.currentSystem; builder="/bin/sh"; '
+                        'outputHash="' + nix("hash", "file", "--type", "sha256", source_file).strip()
+                        + '"; dep=builtins.storePath "' + dep + '";}')
             if failed:
                 goal = (
                     'builtins.derivation {name="private-unbuilt"; system=builtins.currentSystem; '
@@ -52,7 +57,7 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
             command = ("build", "--impure", "--offline", "--json", "--no-link", "--expr", goal)
             plan = json.loads(nix(*command, "--dry-run"))
             if not failed:
-                assert plan[0]["outputs"]["out"] == path
+                assert plan[0]["outputs"]["out"] == expected_path
                 # 固定输出不在 derivation show 的输出中标明路径，由收尾按派生再次求证。
                 plan[0]["outputs"]["out"] = None
             manifest, session = run / "targets", run / "session"
@@ -127,6 +132,26 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         assert frozen["complete"] and frozen["changed"] == frozen["privatePaths"] == 3
         assert frozen["attempts"] == {mac: 1, linux: 1}
         assert frozen["frozenAt"] > 0
+        def verify(artifact, attempt, success=True):
+            reads.clear()
+            writes.clear()
+            stats = check("snapshot", "verify", "--input", artifact, "--round",
+                          str(attempt), stdout=True, success=success)
+            assert not writes and ("GET", "manifests/cache-index") not in reads
+            return json.loads(stats) if stats else None
+
+        if isolation is not None:
+            from isolation import check_isolation
+            return check_isolation(binary, env, check, packages, isolation, writes, tags, manifests,
+                                   root, secret, first, record, capture, linux, restore)
+        full = verify(record, 1)
+        assert ("GET", "manifests/" + historic) in reads
+        assert full["manifestChecks"] == full["blobChecks"] == full["archives"] == 3
+        assert full["proxyBytes"] > 0 and full["streamBytes"] == 0
+        for item in (first, second):
+            for stored in item["capture"]["private"].values():
+                blob = "blobs/" + stored["entry"]["nar_digest"]
+                assert reads.count(("GET", blob)) == reads.count(("HEAD", blob)) == 1
         # 只读恢复使用第一次提交的原始字节。后来一轮替换了入口也不能改验最新版本。
         env["GITHUB_RUN_ATTEMPT"] = "2"
         writes.clear()
@@ -165,6 +190,20 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         assert result["failed"] and not result["complete"] and result["attempts"] == {linux:2}
         assert result["level"] == "incremental" and result["changed"] == 1
 
+        # 暖构建只检查探针，未变化的受控清单即使暂时缺失也只由完整验收发现。
+        root_entry = first["capture"]["private"][root_hash]
+        root_manifest = manifests.pop(root_entry["manifest_digest"])
+        stats = verify(record2, 2)
+        assert stats["manifestChecks"] == stats["blobChecks"] == stats["archives"] == 1
+        assert stats["privatePaths"] == 2 and stats["streamBytes"] == 0
+        assert not any(root_hash in url or root_entry["entry"]["nar_digest"] in url for _, url in reads)
+        env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps({mac:1, linux:1})
+        assert verify(record, 1, False)["faults"]["missing"] == 1
+        manifests[root_entry["manifest_digest"]] = root_manifest
+        assert verify(record, 1)["proxyBytes"] == full["proxyBytes"]
+        assert ("GET", "manifests/" + historic) in reads
+        env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps({linux:2, mac:1})
+
         # 发布重试只能补写原始记录，历史清单缺失时不能重新续期。
         saved = root / "partial-retry.enc"
         env["GITHUB_RUN_ATTEMPT"] = "3"
@@ -177,6 +216,7 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         check("publication", "recover", "--input", plan, "--output", recovered_again, "--round", "1")
         assert restore(recovered_again, 1) == frozen
         old = manifests.pop(historic)
+        assert verify(record, 1, False) is None
         check("publication", "recover", "--input", plan, "--output", pending, "--round", "1", success=False)
         manifests[historic] = old
         check("publication", "commit", "--input", plan, "--output", pending, "--round", "1", success=False)

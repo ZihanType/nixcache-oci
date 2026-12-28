@@ -4,11 +4,8 @@ use std::time::Duration;
 use nixcache_core::{
     StoreHash,
     backup::{BackupPage, BackupRequest},
-    gc::{GcOperation, GcRequest, InventoryRequest, VERSION_BATCH, Version},
-    metadata::{
-        MaintenanceIdentity, RecoveredOperation, RecoveredRequest, RepairReport, RepairRequest,
-        Route, SnapshotRetry,
-    },
+    gc::{InventoryRequest, VERSION_BATCH, Version},
+    metadata::{MaintenanceIdentity, Route},
 };
 use nixcache_ghcr::operations::worker;
 use reqwest::{Client, Response, Url, redirect::Policy};
@@ -117,44 +114,6 @@ impl MaintenanceClient {
         })
     }
 
-    pub(crate) async fn repair(&self, report: RepairReport) -> Result<bool, MetadataError> {
-        let request = RepairRequest {
-            identity: self.identity.clone(),
-            report,
-        };
-        self.repair_request(Route::Repair, &request).await
-    }
-
-    pub(crate) async fn retries(&self) -> Result<Vec<SnapshotRetry>, MetadataError> {
-        self.repair_request(Route::Retries, &self.identity).await
-    }
-
-    pub(crate) async fn recovered<T: DeserializeOwned>(
-        &self,
-        operation: RecoveredOperation,
-    ) -> Result<T, MetadataError> {
-        self.repair_request(
-            Route::RepairRecovered,
-            &RecoveredRequest {
-                identity: self.identity.clone(),
-                operation,
-            },
-        )
-        .await
-    }
-
-    async fn repair_request<T: DeserializeOwned>(
-        &self,
-        route: Route,
-        request: &impl Serialize,
-    ) -> Result<T, MetadataError> {
-        let origin = self.service.origin().ascii_serialization();
-        let encoded = to_vec(request).map_err(|_| Configuration)?;
-        let token =
-            actions_token(&self.client, &RepairRequest::audience(&origin, &encoded)).await?;
-        authorized(&self.client, &self.service, route, &token, request).await
-    }
-
     pub(crate) async fn backup(
         &self,
         after: Option<StoreHash>,
@@ -220,31 +179,6 @@ impl MaintenanceClient {
                 return Ok(active);
             }
         }
-    }
-
-    pub(crate) async fn gc<T: DeserializeOwned>(
-        &self,
-        operation: GcOperation,
-    ) -> Result<T, MetadataError> {
-        let origin = self.service.origin().ascii_serialization();
-        let token = actions_token(
-            &self.client,
-            &self
-                .identity
-                .audience(&origin, Route::Gc.purpose().ok_or(Configuration)?),
-        )
-        .await?;
-        authorized(
-            &self.client,
-            &self.service,
-            Route::Gc,
-            &token,
-            &GcRequest {
-                identity: self.identity.clone(),
-                operation,
-            },
-        )
-        .await
     }
 }
 

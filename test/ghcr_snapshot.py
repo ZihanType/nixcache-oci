@@ -53,7 +53,7 @@ def check_snapshot(binary, env, check, packages, blobs, tags, manifests, writes,
         submit = ("snapshot-fixture", "--signing-key-file", secret, "--path", path)
         baseline = tags["cache-index"]
         writes.clear()
-        assert "旧格式清单只读" in check("gc", success=False)
+        check("gc", "--retention-days", "4", success=False)
         assert not writes
         for packages.failure in ("public", "anonymous", "wrong-package"):
             check(*submit, success=False)

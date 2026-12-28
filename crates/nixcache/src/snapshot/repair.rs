@@ -1,13 +1,13 @@
-//! 诊断只能选择需要复核的归档。授权来自当前修复作业，归档身份来自核实后的原始快照。
-use std::{collections::HashMap, path::Path};
+//! 验收诊断只决定复核范围。用原快照和当前生产索引双重核对写入依据。
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use nixcache_core::{
-    IndexEntry, NarDigest,
-    metadata::{
-        ArchiveProof, BuildIdentity, Private, RecoveredOperation as Recheck,
-        RepairOperation::{Check, ClaimRetry, Isolate, Release},
-        RepairReport, SnapshotRequest, verified_content,
-    },
+    IndexEntry, StoreHash,
+    metadata::SnapshotRetry,
+    retention::{Isolation, Retry},
 };
 use nixcache_ghcr::{OciClient, ReqwestTransport};
 use serde::Serialize;
@@ -19,13 +19,13 @@ use super::{
     check_private_package,
     checks::{
         Status::{self, *},
-        classify, download_status,
+        download_status,
     },
     create_tokio_reqwest_client, trust,
 };
 use crate::{
     artifact::{Purpose, open_repair},
-    metadata::MaintenanceClient,
+    production::{Production, publication_time},
 };
 
 #[derive(Default, Serialize)]
@@ -35,79 +35,53 @@ struct Summary {
     released: usize,
     restored: usize,
     skipped: usize,
-    authentication: usize,
-    timeout: usize,
-    transient: usize,
-    conflict: usize,
 }
 
 type Registry = OciClient<ReqwestTransport>;
 
-impl Summary {
-    async fn inspect(
-        &mut self,
-        oci: &Registry,
-        entry: &IndexEntry,
-        expected: &ManagedArchive,
-    ) -> Option<(Status, Status)> {
-        let (head, manifest) = expected.inspect(oci, &entry.nar_digest).await;
-        if self.uncertain(head) | self.uncertain(manifest) {
-            return None;
-        }
-        // 复核压缩与原始内容。HEAD 和实际下载结果必须一致。
-        let body = match verify_uploaded(oci, entry).await {
-            Ok(_) => Present,
-            Err(error) => download_status(&error),
-        };
-        if self.uncertain(body) {
-            return None;
-        }
-        if head != body {
-            self.transient += 1;
-            return None;
-        }
-        Some((body, manifest))
-    }
+async fn connect(auth: AuthTokenArgs, write: bool) -> Result<Registry> {
+    let target = OciTargetArgs {
+        repo: Env::get("NIXCACHE_REPO"),
+    };
+    let (repo, registry, credentials) = target.authenticated(&auth).await?;
+    let oci =
+        create_tokio_reqwest_client(&registry, &repo, credentials, write, Default::default())?;
+    check_private_package(&oci).await?;
+    Ok(oci)
+}
 
-    async fn restore(
-        &mut self,
-        oci: &Registry,
-        digest: &NarDigest,
-        expected: &ManagedArchive,
-    ) -> bool {
-        match oci
-            .retention()
-            .restore_manifest(digest, expected.compressed_size, &expected.manifest_digest)
-            .await
-        {
-            Ok(created) => {
-                self.restored += usize::from(created);
-                true
-            }
-            Err(error) => {
-                self.uncertain(classify(&error));
-                false
-            }
-        }
-    }
+async fn commit(oci: &Registry, production: Production) -> Result<String> {
+    let staged = production
+        .stage(oci, HashSet::new(), publication_time())
+        .await?;
+    staged.commit(oci).await?;
+    Ok(staged.digest)
+}
 
-    fn finish(self) -> Result<()> {
-        println!("{}", to_string(&self)?);
-        if self.authentication + self.timeout + self.transient + self.conflict > 0 {
-            return Err("归档复核未全部通过".into());
-        }
-        Ok(())
-    }
+fn expected(entry: &IndexEntry) -> Result<ManagedArchive> {
+    Ok(ManagedArchive {
+        compressed_size: entry.narinfo_meta.file_size.ok_or("缺少压缩大小")?,
+        manifest_digest: entry
+            .manifest
+            .as_ref()
+            .ok_or("缺少路径清单")?
+            .digest
+            .clone(),
+    })
+}
 
-    fn uncertain(&mut self, status: Status) -> bool {
-        match status {
-            Present | Missing => return false,
-            Authentication => self.authentication += 1,
-            Timeout => self.timeout += 1,
-            Transient => self.transient += 1,
-            Conflict => self.conflict += 1,
-        }
-        true
+async fn inspect(oci: &Registry, entry: &IndexEntry, expected: &ManagedArchive) -> Result<Status> {
+    let head = expected.blob(oci, &entry.nar_digest).await;
+    if !matches!(head, Present | Missing | Conflict) {
+        return Err("无法确认归档状态".into());
+    }
+    let body = match verify_uploaded(oci, entry).await {
+        Ok(_) => Present,
+        Err(error) => download_status(&error),
+    };
+    match (head, body) {
+        (Present, Present | Conflict) | (Conflict, Conflict) | (Missing, Missing) => Ok(body),
+        _ => Err("正文检查结果不确定".into()),
     }
 }
 
@@ -130,15 +104,6 @@ pub(super) async fn confirm(
     }
     let raw = open_repair(input, Purpose::Snapshot, run, evidence.round)?;
     let materials: Materials = from_slice(&raw)?;
-    let round = &materials.round;
-    let identity = BuildIdentity {
-        repo: round.repo.clone(),
-        run_id: run.to_string(),
-        run_attempt: attempt.to_string(),
-        input_hash: BuildIdentity::input_hash(round.input.as_bytes()),
-        source_ref: materials.source_ref.clone(),
-    };
-    let renewed_at = materials.prepared.frozen_at;
     let snapshot = materials.check(Some(&evidence)).await?;
     if evidence.repo != snapshot.evidence.repo
         || evidence.level != snapshot.evidence.level
@@ -150,161 +115,193 @@ pub(super) async fn confirm(
     {
         return Err("诊断归档与原快照不符".into());
     }
-    let target = OciTargetArgs {
-        repo: Env::get("NIXCACHE_REPO"),
-    };
-    let (repo, registry, credentials) = target.authenticated(&auth).await?;
-    let oci = create_tokio_reqwest_client(
-        &registry,
-        &repo,
-        credentials,
-        !claim_retry,
-        Default::default(),
-    )?;
-    check_private_package(&oci).await?;
-    let client = MaintenanceClient::new(&evidence.repo)?;
+    let oci = connect(auth, true).await?;
+    let key = &snapshot.key;
+    let frozen = Production::load(&oci, key, Some(&snapshot.digest)).await?;
+    let mut current = Production::load(&oci, key, None).await?;
     let mut summary = Summary::default();
-    let mut claim = None;
-    let mut remaining = evidence.faults.len();
-    // 快照已经按摘要核对跨平台归档的一致性。只为故障项保留一个代表条目。
-    let mut originals = HashMap::with_capacity(remaining);
-    for stored in snapshot
-        .submissions
-        .iter()
-        .flat_map(|s| s.capture.private.values())
-    {
-        let digest = &stored.entry.nar_digest;
-        if evidence.faults.contains_key(digest) {
-            originals.entry(digest).or_insert(stored);
-        }
+    let token = &evidence.snapshot_digest;
+    let ticket = Retry {
+        run,
+        round: evidence.round,
+        attempt,
+        frozen_at: evidence.frozen_at,
+        claimed: false,
+    };
+    if claim_retry && current.ledger.retries.get(token) != Some(&ticket) {
+        println!("{}", to_string(&summary)?);
+        return Ok(());
     }
-    for (digest, fault) in evidence.faults {
-        // 写入必须有明确的原缺失依据。只读领取需重查全部故障，包括原先状态不明的归档。
-        if !claim_retry
-            && !matches!(
-                (fault.blob, fault.manifest),
-                (Missing, Missing | Present) | (Present, Missing)
-            )
+    let old = current.ledger.isolated.clone();
+    let mut affected = HashSet::new();
+    let mut bodies = HashMap::new();
+    for (hash, fault) in &evidence.faults {
+        let original = frozen.entries.get(hash).ok_or("原快照缺少路径")?;
+        if frozen.is_isolated(hash)
+            || materials.prepared.selected.get(hash) != Some(original.as_ref())
+            || expected(original)? != fault.expected
         {
-            continue;
+            return Err("原始故障依据不符".into());
         }
-        let stored = originals.get(&digest).ok_or("缺少原始归档")?;
-        let expected = &fault.expected;
-        let report = |operation| RepairReport {
-            source: SnapshotRequest {
-                identity: identity.clone(),
-                round: evidence.round,
-                digest: evidence.snapshot_digest.clone(),
-                renewed_at,
-            },
-            frozen_at: evidence.frozen_at,
-            archive: Private {
-                entry: Box::new(stored.entry.clone()),
-                manifest_digest: expected.manifest_digest.clone(),
-            },
-            operation,
+        let Some(entry) = current
+            .entries
+            .get(hash)
+            .filter(|entry| entry.manifest == original.manifest)
+        else {
+            summary.skipped += 1;
+            continue;
         };
-        if !client.repair(report(Check)).await? {
+        if !claim_retry
+            && !matches!(fault.blob, Missing | Conflict)
+            && !matches!(fault.manifest, Missing | Conflict)
+        {
             summary.skipped += 1;
             continue;
         }
-        let Some((body, manifest)) = summary.inspect(&oci, &stored.entry, expected).await else {
-            continue;
+        let manifest = fault
+            .expected
+            .manifest(&oci, hash, &entry.nar_digest, key)
+            .await;
+        let body = if let Some(status) = bodies.get(&entry.nar_digest) {
+            *status
+        } else {
+            let status = inspect(&oci, entry, &fault.expected).await?;
+            bodies.insert(entry.nar_digest.clone(), status);
+            status
         };
         if claim_retry {
-            if body == Present && manifest == Present {
-                remaining -= 1;
-                claim = Some(report(ClaimRetry));
+            if current.is_isolated(hash) || body != Present || manifest != Present {
+                summary.skipped += 1;
             }
             continue;
         }
-        if body == Present && manifest == Missing && fault.manifest != Missing {
-            // 原诊断只有正文缺失，不能据此写入其他清单。
-            summary.skipped += 1;
-            continue;
-        }
-        if body == Missing || manifest == Missing {
-            let isolated = client
-                .repair(report(Isolate {
-                    blob_missing: body == Missing,
-                    manifest_missing: manifest == Missing,
-                }))
-                .await?;
-            if isolated {
-                summary.isolated += 1;
+        if matches!(body, Missing | Conflict) && matches!(fault.blob, Missing | Conflict) {
+            for (other, _) in current
+                .entries
+                .iter()
+                .filter(|(_, e)| e.nar_digest == entry.nar_digest)
+            {
+                if !matches!(
+                    current.ledger.isolated.get(other),
+                    Some(Isolation::Conflict | Isolation::Dependency)
+                ) {
+                    current
+                        .ledger
+                        .isolated
+                        .insert(other.clone(), Isolation::Archive);
+                }
             }
-            // 正文缺失须由后续受信构建补传。重复隔离和当前条目已变化都返回 false，
-            // 后者不能授权写入，故重交时再次核对现行记录和原冻结窗口。
-            if body == Missing || (!isolated && !client.repair(report(Check)).await?) {
-                summary.skipped += usize::from(!isolated);
-                continue;
+        } else if body == Present
+            && matches!(manifest, Missing | Conflict)
+            && matches!(fault.manifest, Missing | Conflict)
+        {
+            current
+                .ledger
+                .isolated
+                .entry(hash.clone())
+                .or_insert(Isolation::Manifest);
+            if manifest == Missing {
+                affected.insert(hash.clone());
             }
-            if !summary.restore(&oci, &digest, expected).await {
-                continue;
-            }
-        }
-        // 原受控清单、压缩正文和原始 NAR 都已核实，其他仍未修复的依赖继续隔离。
-        if client.repair(report(Release)).await? {
-            summary.released += 1;
+        } else if body == Present && manifest == Present {
+            affected.insert(hash.clone());
         } else {
-            summary.skipped += 1;
+            return Err("无法确认故障依据".into());
         }
     }
-    if remaining == 0
-        && let Some(request) = claim
-    {
-        summary.retry = client.repair(request).await?;
+    if claim_retry {
+        if summary.skipped == 0 && ticket.active(publication_time()) {
+            current.ledger.retries.insert(
+                token.clone(),
+                Retry {
+                    claimed: true,
+                    ..ticket
+                },
+            );
+            commit(&oci, current).await?;
+            summary.retry = true;
+        }
+        println!("{}", to_string(&summary)?);
+        return Ok(());
     }
-    summary.finish()
+    if old != current.ledger.isolated {
+        // 不重复登记已经领取过的轮次。重跑产生的新失败不授予第二次自动调度。
+        current
+            .ledger
+            .retries
+            .entry(token.clone())
+            .or_insert(ticket);
+        summary.isolated = current.ledger.isolated.len().saturating_sub(old.len());
+        let digest = commit(&oci, current).await?;
+        current = Production::load(&oci, key, None).await?;
+        if current.digest() != digest {
+            return Err("生产索引已变更，拒绝继续修复".into());
+        }
+    }
+    release(&oci, key, current, affected, &mut summary).await?;
+    println!("{}", to_string(&summary)?);
+    Ok(())
 }
 
-/// 维护结束后重新领取现行故障。旧快照不再授权，正文缺失仅交给后续图内构建。
-pub(super) async fn recovered(auth: AuthTokenArgs) -> Result<()> {
-    let target = OciTargetArgs {
-        repo: Env::get("NIXCACHE_REPO"),
-    };
-    let client = MaintenanceClient::new(target.repo.as_deref().ok_or("缺少目标仓库")?)?;
-    let key = trust(None).await?;
-    let (repo, registry, credentials) = target.authenticated(&auth).await?;
-    let oci = create_tokio_reqwest_client(&registry, &repo, credentials, true, Default::default())?;
-    check_private_package(&oci).await?;
-    let mut summary = Summary::default();
-    let mut after = None;
-    while let Some(proof) = client
-        .recovered::<Option<ArchiveProof>>(Recheck::Next { after })
-        .await?
-    {
-        let entry = &proof.archive.entry;
-        verified_content(entry, &key).ok_or("灾备归档签名不符")?;
-        let digest = &entry.nar_digest;
-        after = Some(digest.clone());
-        let expected = ManagedArchive {
-            compressed_size: entry.narinfo_meta.file_size.ok_or("缺少归档大小")?,
-            manifest_digest: proof.archive.manifest_digest.clone(),
-        };
-        let Some((body, manifest)) = summary.inspect(&oci, entry, &expected).await else {
-            continue;
-        };
-        if body == Missing {
-            let upgraded: bool = client.recovered(Recheck::Missing(proof)).await?;
-            summary.isolated += usize::from(upgraded);
+async fn release(
+    oci: &Registry,
+    key: &str,
+    mut current: Production,
+    affected: HashSet<StoreHash>,
+    summary: &mut Summary,
+) -> Result<()> {
+    for hash in affected {
+        if !matches!(
+            current.ledger.isolated.get(&hash),
+            Some(Isolation::Manifest | Isolation::Archive)
+        ) {
             continue;
         }
-        if manifest == Missing {
-            if !client
-                .recovered::<bool>(Recheck::Check(proof.clone()))
-                .await?
-            {
-                summary.skipped += 1;
-                continue;
-            }
-            if !summary.restore(&oci, digest, &expected).await {
-                continue;
-            }
+        let entry = &current.entries[&hash];
+        let expected = expected(entry)?;
+        if inspect(oci, entry, &expected).await? != Present {
+            continue;
         }
-        let released: bool = client.recovered(Recheck::Release(proof)).await?;
-        summary.released += usize::from(released);
-        summary.skipped += usize::from(!released);
+        summary.restored += usize::from(oci.paths().restore(entry, key).await?);
+        current.ledger.isolated.remove(&hash);
+        current.ledger.repaired.insert(hash);
+        summary.released += 1;
     }
-    summary.finish()
+    if summary.released > 0 {
+        current.verify_releases(oci).await?;
+        commit(oci, current).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn recovered(auth: AuthTokenArgs) -> Result<()> {
+    let oci = connect(auth, true).await?;
+    let key = trust(None).await?;
+    let current = Production::load(&oci, &key, None).await?;
+    let mut summary = Summary::default();
+    let affected = current.ledger.isolated.keys().cloned().collect();
+    release(&oci, &key, current, affected, &mut summary).await?;
+    println!("{}", to_string(&summary)?);
+    Ok(())
+}
+
+pub(super) async fn retries(auth: AuthTokenArgs) -> Result<()> {
+    let oci = connect(auth, false).await?;
+    let key = trust(None).await?;
+    let current = Production::load(&oci, &key, None).await?;
+    let now = publication_time();
+    let plans = current
+        .ledger
+        .retries
+        .values()
+        .filter(|ticket| !ticket.claimed && ticket.active(now))
+        .map(|ticket| SnapshotRetry {
+            run: ticket.run.to_string(),
+            round: ticket.round.to_string(),
+            attempt: ticket.attempt.to_string(),
+            frozen_at: ticket.frozen_at,
+        })
+        .collect::<Vec<_>>();
+    println!("{}", to_string(&plans)?);
+    Ok(())
 }

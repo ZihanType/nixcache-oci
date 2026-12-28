@@ -1,5 +1,5 @@
 // 上传时间与内容分片分开记录；仅成功发布刷新，GC 不依赖永久保留根。
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use time::{SignedDuration, UtcDateTime};
@@ -23,6 +23,35 @@ pub struct ManagedArchive {
     pub compressed_size: u64,
 }
 
+/// 保存直接故障。依赖方的隔离由当前引用图推导，避免部分修复提前放行。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Isolation {
+    Manifest,
+    Archive,
+    Conflict,
+    Dependency,
+}
+
+/// 同一冻结快照只能领取一次自动复验，领取和隔离都不刷新保留期。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Retry {
+    pub run: u64,
+    pub round: u64,
+    pub attempt: u64,
+    pub frozen_at: i64,
+    pub claimed: bool,
+}
+
+impl Retry {
+    pub fn active(&self, now: UtcDateTime) -> bool {
+        let Ok(start) = UtcDateTime::from_unix_timestamp(self.frozen_at) else {
+            return false;
+        };
+        now >= start && now - start < SignedDuration::DAY
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UploadLedger {
     pub version: u32,
@@ -38,6 +67,16 @@ pub struct UploadLedger {
     // 只保留已退出索引、待确认删除归档的路径，供后续批次和失败重试追溯。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub retired_paths: BTreeMap<NarDigest, String>,
+    // 仅替换生产入口时添加原摘要。无标签不能证明曾经生效过。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub history: BTreeSet<NarDigest>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub isolated: BTreeMap<StoreHash, Isolation>,
+    // 独立任务直接修复后，首次参与统一发布仍须做实物验收。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub repaired: BTreeSet<StoreHash>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retries: BTreeMap<String, Retry>,
 }
 
 /// 清理索引与回收孤立 NAR 共用相同的保留期限和溢出校验。
@@ -61,6 +100,10 @@ impl UploadLedger {
             official: BTreeMap::new(),
             manifests: BTreeMap::new(),
             retired_paths: BTreeMap::new(),
+            history: BTreeSet::new(),
+            isolated: BTreeMap::new(),
+            repaired: BTreeSet::new(),
+            retries: BTreeMap::new(),
         }
     }
 
@@ -151,15 +194,17 @@ impl UploadLedger {
         Ok(())
     }
 
-    pub fn expired_hashes(
+    pub fn expired_hashes<'a>(
         &self,
-        entries: &[(StoreHash, IndexEntry)],
+        entries: impl IntoIterator<Item = (&'a StoreHash, &'a IndexEntry)>,
         days: u64,
         now: UtcDateTime,
     ) -> Result<HashSet<StoreHash>, CoreError> {
         self.validate()?;
         let cutoff = retention_cutoff(now, days)?;
         let mut expired = HashSet::new();
+        let mut graph = HashMap::new();
+        let mut pending = Vec::new();
         for (hash, entry) in entries {
             let timestamp = self
                 .uploads
@@ -176,20 +221,24 @@ impl UploadLedger {
                 < cutoff
             {
                 expired.insert(hash.clone());
+            } else {
+                pending.push(hash.clone());
             }
+            graph.insert(hash.clone(), entry.narinfo_meta.reference_hashes()?);
         }
-        // 不发布带私有悬空引用的索引；外部官方缓存提供的引用允许不在私有索引中。
-        for (hash, entry) in entries {
-            if !expired.contains(hash)
-                && entry
-                    .narinfo_meta
-                    .reference_hashes()?
-                    .iter()
-                    .any(|dep| expired.contains(dep))
-            {
-                return Err(invalid(
-                    "retention would remove a dependency of a retained entry; republish its closure",
-                ));
+        // 从全部有效路径出发，包括途经官方证明又回到私有路径的边。仅旧环没有有效入口。
+        for (hash, proof) in &self.official {
+            let children = proof
+                .references
+                .iter()
+                .map(|name| validate_store_path(&format!("/nix/store/{name}")))
+                .collect::<Result<_, _>>()?;
+            graph.insert(hash.clone(), children);
+        }
+        while let Some(hash) = pending.pop() {
+            expired.remove(&hash);
+            if let Some(children) = graph.remove(&hash) {
+                pending.extend(children);
             }
         }
         Ok(expired)
@@ -271,7 +320,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            ledger.expired_hashes(&entries, 7, time(9)).unwrap(),
+            ledger
+                .expired_hashes(
+                    entries.iter().map(|(hash, entry)| (hash, entry)),
+                    7,
+                    time(9)
+                )
+                .unwrap(),
             HashSet::from([hash(3)])
         );
         assert_eq!(entries, before);
@@ -285,18 +340,32 @@ mod tests {
         let boundary = timestamp::parse("2026-12-08T00:00:00.123400Z").unwrap();
         assert!(
             ledger
-                .expired_hashes(&entries, 7, boundary)
+                .expired_hashes(
+                    entries.iter().map(|(hash, entry)| (hash, entry)),
+                    7,
+                    boundary
+                )
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(ledger.uploads[&hash(1)], original);
         let later = boundary + SignedDuration::NANOSECOND;
         assert_eq!(
-            ledger.expired_hashes(&entries, 7, later).unwrap(),
+            ledger
+                .expired_hashes(entries.iter().map(|(hash, entry)| (hash, entry)), 7, later)
+                .unwrap(),
             HashSet::from([hash(1)])
         );
         for days in [0, u64::MAX, i32::MAX as u64] {
-            assert!(ledger.expired_hashes(&entries, days, boundary).is_err());
+            assert!(
+                ledger
+                    .expired_hashes(
+                        entries.iter().map(|(hash, entry)| (hash, entry)),
+                        days,
+                        boundary
+                    )
+                    .is_err()
+            );
         }
     }
 
@@ -306,12 +375,22 @@ mod tests {
         let mut ledger = ledger(&entries);
         assert!(
             ledger
-                .expired_hashes(&entries, 7, time(8))
+                .expired_hashes(
+                    entries.iter().map(|(hash, entry)| (hash, entry)),
+                    7,
+                    time(8)
+                )
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
-            ledger.expired_hashes(&entries, 7, time(9)).unwrap(),
+            ledger
+                .expired_hashes(
+                    entries.iter().map(|(hash, entry)| (hash, entry)),
+                    7,
+                    time(9)
+                )
+                .unwrap(),
             HashSet::from([hash(1)])
         );
         ledger
@@ -329,7 +408,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ledger.uploads[&hash(1)], timestamp::precise_offset(time(9)));
-        assert!(ledger.expired_hashes(&entries, 0, time(9)).is_err());
+        assert!(
+            ledger
+                .expired_hashes(
+                    entries.iter().map(|(hash, entry)| (hash, entry)),
+                    0,
+                    time(9)
+                )
+                .is_err()
+        );
     }
     #[test]
     fn corrupted_or_incomplete_ledger_cannot_authorize_collection() {
@@ -338,9 +425,26 @@ mod tests {
         ledger
             .uploads
             .insert(hash(1), timestamp::precise_offset(time(9)));
-        assert!(ledger.expired_hashes(&entries, 7, time(9)).is_err());
+        assert!(
+            ledger
+                .expired_hashes(
+                    entries.iter().map(|(hash, entry)| (hash, entry)),
+                    7,
+                    time(9)
+                )
+                .unwrap()
+                .is_empty()
+        );
         ledger.uploads.remove(&hash(2));
-        assert!(ledger.expired_hashes(&entries, 7, time(9)).is_err());
+        assert!(
+            ledger
+                .expired_hashes(
+                    entries.iter().map(|(hash, entry)| (hash, entry)),
+                    7,
+                    time(9)
+                )
+                .is_err()
+        );
         assert!(
             ledger
                 .refresh_closure(

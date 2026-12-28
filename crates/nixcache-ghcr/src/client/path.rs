@@ -152,6 +152,25 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         Ok(Some(entry))
     }
 
+    /// 仅复用已验签的原始绑定重建同一清单；调用方须先下载并核验正文。
+    pub async fn restore(&self, entry: &IndexEntry, key: &str) -> Result<bool, OciError> {
+        let hash = self.verify(entry, key)?;
+        let proof = entry.manifest.as_ref().ok_or_else(|| invalid("缺少绑定"))?;
+        let tag = tag(&hash, &entry.nar_digest);
+        let mut created = false;
+        if self.read(&tag, key).await?.is_none() {
+            let body = self.body(entry, &proof.binding)?;
+            created = self.client.manifests().create(&tag, &body).await?;
+        }
+        if !self
+            .present(&hash, &entry.nar_digest, &proof.digest, key)
+            .await?
+        {
+            return Err(invalid("补建后未能核实原清单"));
+        }
+        Ok(created)
+    }
+
     /// 只允许受信上传者在核实正文后签署路径清单。标签冲突时回读，禁止覆盖。
     pub async fn publish(
         &self,

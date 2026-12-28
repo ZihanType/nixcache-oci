@@ -13,10 +13,8 @@ mod checks;
 mod repair;
 
 use clap::{Subcommand, ValueEnum};
-use nixcache_core::{
-    NarDigest, NarInfo, StoreHash, SystemArch, metadata::BuildIdentity, validate_store_path,
-};
-use nixcache_ghcr::create_tokio_reqwest_client;
+use nixcache_core::{NarInfo, StoreHash, SystemArch, metadata::BuildIdentity, validate_store_path};
+use nixcache_ghcr::{ContentDigest, create_tokio_reqwest_client};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_slice, json, to_vec};
 use time::{Duration, UtcDateTime};
@@ -29,8 +27,8 @@ use crate::{
     artifact::{Purpose, open_round, seal_diagnostic},
     env::Env,
     init::check_private_package,
-    metadata::MaintenanceClient,
     options::{AuthTokenArgs, OciTargetArgs},
+    production::Production,
     receipt::{
         PrivateCandidate, Submission, check_content, check_entry, content, fingerprint,
         official_signature, trust,
@@ -71,7 +69,10 @@ pub enum Operation {
         auth: AuthTokenArgs,
     },
     /// 以修复身份列出仍在窗口内、已解除隔离的原运行
-    Retries,
+    Retries {
+        #[command(flatten)]
+        auth: AuthTokenArgs,
+    },
     /// 手动复核灾备后的清单故障，不接受旧快照或任务
     RepairRecovered {
         #[command(flatten)]
@@ -109,7 +110,8 @@ struct Snapshot {
     key: String,
     full: bool,
     downloads: Downloads,
-    archives: BTreeMap<NarDigest, ManagedArchive>,
+    digest: ContentDigest,
+    archives: BTreeMap<StoreHash, ManagedArchive>,
     submissions: Vec<Submission>,
     official: HashMap<StoreHash, NarInfo>,
     stats: Value,
@@ -187,15 +189,7 @@ impl Materials {
                         compressed_size: entry.narinfo_meta.file_size.ok_or("缺少压缩大小")?,
                         manifest_digest: proof.digest.clone(),
                     };
-                    if archives
-                        .get(&entry.nar_digest)
-                        .is_some_and(|prior: &ManagedArchive| {
-                            prior.compressed_size != archive.compressed_size
-                        })
-                    {
-                        return Err("共享归档大小不符".into());
-                    }
-                    archives.insert(entry.nar_digest.clone(), archive);
+                    archives.insert(hash.clone(), archive);
                     let staged = self.prepared.changed.contains(&hash);
                     capture.private.insert(
                         hash,
@@ -225,7 +219,12 @@ impl Materials {
             selection.include(submission)?;
         }
         let full = self.reason.full();
-        let downloads = selection.select(entries, full)?;
+        let changed = &self.prepared.changed;
+        // 原快照仍逐路径核实选定版本；增量只为变化和各平台探针读取远端实物。
+        if !full {
+            archives.retain(|hash, _| changed.contains(hash) || selection.is_probe(hash));
+        }
+        let downloads = selection.select(entries, changed, full)?;
         let mut official = HashMap::new();
         let mut required = BTreeSet::new();
         if full {
@@ -293,7 +292,7 @@ impl Materials {
             "archives": downloads.count(),
             "privatePaths": entries.len(),
             "changed": self.prepared.changed.len(),
-            "privateCount": archives.len(),
+            "privateCount": selection.archive_count(),
             "dependencyOnly": dependency_only,
             "complete": !round.failed && partial == 0 && submissions.len() == self.expected.len(),
         });
@@ -302,6 +301,7 @@ impl Materials {
             full,
             downloads,
             archives,
+            digest: ContentDigest::parse(&self.prepared.digest)?,
             evidence: Evidence::new(
                 round.repo.clone(),
                 round.run,
@@ -326,10 +326,31 @@ impl Snapshot {
         let oci =
             create_tokio_reqwest_client(&registry, &repo, credentials, false, Default::default())?;
         check_private_package(&oci).await?;
+        // 即使生产标签已切换，也只读取首次冻结的生产清单，核实全部分片、账本及捕获路径。
+        let published = Production::load(&oci, &self.key, Some(&self.digest)).await?;
+        if published.digest() != self.digest.as_str() {
+            return Err("生产快照摘要不符".into());
+        }
+        for submission in &self.submissions {
+            let capture = &submission.capture;
+            for item in &capture.paths {
+                let hash = validate_store_path(&item.path)?;
+                let selected = capture.private.get(&hash).map(|stored| &stored.entry);
+                if published.entries.get(&hash).map(AsRef::as_ref) != selected {
+                    return Err("原生产快照选定路径或归档不符".into());
+                }
+            }
+        }
         self.stats["snapshotMs"] = json!(start.elapsed().as_millis());
         let head = Instant::now();
         self.evidence
-            .inspect(&oci, &self.archives, &mut self.stats)
+            .inspect(
+                &oci,
+                &self.key,
+                &self.archives,
+                &published.entries,
+                &mut self.stats,
+            )
             .await;
         self.stats["headsMs"] = json!(head.elapsed().as_millis());
         self.stats["streamBytes"] = json!(0);
@@ -340,7 +361,7 @@ impl Snapshot {
             .downloads
             .verify(&oci, |digest, error| {
                 self.evidence
-                    .download_error(digest, &self.archives[digest], error);
+                    .download_error(digest, &self.archives, &published.entries, error);
             })
             .await?;
         self.stats["streamBytes"] = json!(bytes);
@@ -355,7 +376,7 @@ impl Snapshot {
             &mut self.stats,
             |digest, status| {
                 self.evidence
-                    .blob_error(digest, &self.archives[digest], status)
+                    .blob_error(digest, &self.archives, &published.entries, status)
             },
         )
         .await;
@@ -402,11 +423,7 @@ async fn execute(operation: Operation) -> Result<()> {
             )
             .await?;
         }
-        Operation::Retries => {
-            let repo = Env::get("NIXCACHE_REPO").ok_or("缺少目标仓库")?;
-            let retries = MaintenanceClient::new(&repo)?.retries().await?;
-            println!("{}", json!(retries));
-        }
+        Operation::Retries { auth } => repair::retries(auth).await?,
         Operation::RepairRecovered { auth } => repair::recovered(auth).await?,
         Operation::Restore { input, round } => {
             let snapshot = restore(&input, round).await?;
