@@ -581,7 +581,7 @@ def check_faults(binary, env, packages, writes):
                     assert any("nixcache-path-" + Path(sibling).name[:32] in part for _, part in writes), "拒绝一项不能跳过独立产物补漏"
 
 
-def check_pressure(binary, env, check, packages):
+def check_pressure(binary, env, check, packages, tags):
     """模拟构建端的输出交付，在隔离 Store 和回环 GHCR 之间观察通知、上传和补漏。"""
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
@@ -607,7 +607,7 @@ def check_pressure(binary, env, check, packages):
             plan, = json.loads(nix("build", "--impure", "--offline", "--dry-run", "--json", "--no-link", "--expr", expr))
             return plan
 
-        def notify(session, plan, payload):
+        def notify(session, plan, payload, references=(), *, send=True):
             # macOS 不支持在隔离 Store 中构建。用真实 NAR 和预演的 Deriver 导入该 Store，
             # 只向受信代理发送正常钩子会发出的两个路径。导入端不接触宿主 Store。
             assert env["NIX_REMOTE"] == store
@@ -623,16 +623,42 @@ def check_pressure(binary, env, check, packages):
             (cache / (Path(output).name[:32] + ".narinfo")).write_text(
                 f"StorePath: {output}\nURL: {digest}.nar\nCompression: none\n"
                 f"FileHash: sha256:{digest}\nFileSize: {len(body)}\nNarHash: sha256:{digest}\n"
-                f"NarSize: {len(body)}\nReferences: \nDeriver: {Path(drv).name}\n")
+                f"NarSize: {len(body)}\nReferences: {' '.join(Path(r).name for r in references)}\n"
+                f"Deriver: {Path(drv).name}\n")
             nix("copy", "--offline", "--no-check-sigs", "--from", cache.as_uri(), "--to", store, output)
-            hook = (session / "hook").read_text().strip()
-            subprocess.run([hook], env=dict(DRV_PATH=drv, OUT_PATHS=output), check=True, timeout=3)
+            if send:
+                hook = (session / "hook").read_text().strip()
+                subprocess.run([hook], env=dict(DRV_PATH=drv, OUT_PATHS=output), check=True, timeout=3)
 
         def register(*plans):
             manifest = root / "targets"
             manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
                 runAttempt=env["GITHUB_RUN_ATTEMPT"], inputId=identity.read_text(), targets=plans)))
             return manifest
+
+        # 被拒绝的依赖阻断引用方。即使引用方已经上传，漏掉通知的独立根也应补齐。
+        leaf = target("leaf")
+        parent = target("parent", f'''builtins.derivation {{
+          name = "leaf"; system = "{system}"; builder = "/bin/sh"; inputs = [];
+        }}''')
+        independent = target("independent")
+        session, report, receipt = root / "rejected", root / "report", root / "receipt-rejected"
+        report.write_text(json.dumps([parent, independent]))
+        initial = tags["cache-index"]
+        with proxy(binary, env, "--build-targets", register(parent, independent), "--build-session", session):
+            packages.failure = "corrupt"
+            notify(session, leaf, b"leaf")
+            wait_for(lambda: "rejected" in (session / "stream.jsonl").read_text(), "归档损坏未被拒绝")
+            packages.failure = None
+            path = leaf["outputs"]["out"]
+            notify(session, parent, path.encode(), [path])
+            notify(session, independent, b"independent", send=False)
+            check("capture", "--build-session", session, "--build-json", report,
+                  "--output-receipt", receipt, success=False)
+            assert not receipt.exists() and tags["cache-index"] == initial
+            for plan, expected in [(leaf, False), (parent, True), (independent, True)]:
+                prefix = "nixcache-path-" + Path(plan["outputs"]["out"]).name[:32] + "-"
+                assert any(tag.startswith(prefix) for tag in tags) == expected, "独立根必须补漏，拒绝项不能签名"
 
         # 8 MiB 达到大归档阈值。一个输出和 129 个不同名的同内容输入填满 128 个等待名额，
         # 另一路小任务在首个大归档被卡住时仍应完成。独立 Store 用硬链接复用相同文件。

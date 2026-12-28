@@ -420,6 +420,9 @@ async fn complete(
                 queue.extend(users);
             }
         }
+        // 后台可能已核实引用方本身。与受阻路径一并排除其结果，否则复用检查会将
+        // 它误判为范围外的成功项，导致独立分支也无法补漏。其他越界结果仍须拒绝。
+        summary.attempts.retain(|path, _| !blocked.contains(path));
         let mut paths = paths
             .iter()
             .filter(|item| !blocked.contains(&item.path))

@@ -327,7 +327,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         command_timeout = 180
         from streaming import check_pressure
         check("init")
-        check_pressure(binary, env, check, Packages)
+        check_pressure(binary, env, check, Packages, tags)
         server.shutdown()
         sys.exit(0)
     if mode == "--stream-faults":
