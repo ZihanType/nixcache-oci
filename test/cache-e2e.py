@@ -188,6 +188,12 @@ class Packages(BaseHTTPRequestHandler):
                 if self.failure == "unavailable-once":
                     type(self).failure = None
                     return self.reply(503)
+                if self.failure == "unavailable-then-denied":
+                    type(self).failure = "denied-upload"
+                    return self.reply(503)
+                if self.failure == "denied-upload":
+                    return self.reply(403, {"message": "fixture-token /private-build"},
+                                      Location="https://example.invalid/upload?token=fixture-token")
                 if self.failure == "interrupt":
                     self.close_connection = True
                     return
@@ -217,6 +223,9 @@ class Packages(BaseHTTPRequestHandler):
                 manifests[key] = data
                 ids.setdefault(key, max(ids.values(), default=0) + 1)
                 tags[tag] = key
+                if self.failure == "concurrent-path-write" and tag.startswith("nixcache-path-"):
+                    # 另一台机器抢先提交相同的合法清单，条件写入收到冲突，须按标签复核。
+                    return self.reply(409)
                 if mode == "--retention":
                     created.setdefault(key, datetime.now(timezone.utc).isoformat())
                 if tag == "nixcache-scheduling" and b"rebuild-complete" in data and self.failure == "lost-resume":

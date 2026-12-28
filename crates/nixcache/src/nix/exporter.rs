@@ -2,6 +2,7 @@ use std::{
     io,
     path::Path,
     process::Stdio,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -23,7 +24,12 @@ use tracing::info;
 
 use crate::{
     error::{BuilderError, CompressionError, NarInfoParseError, NixExecError},
-    nix::{driver::parse_path_info_items_typed, filter::NixPathInfoItem, signing::PathSigner},
+    nix::{
+        diagnostic::{Cause, Failures, Step},
+        driver::parse_path_info_items_typed,
+        filter::NixPathInfoItem,
+        signing::PathSigner,
+    },
     receipt::{content, verify_private},
     retention::invalid,
     snapshot::archives::verify_uploaded,
@@ -60,6 +66,7 @@ pub(crate) fn retryable(error: &BuilderError) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum ExportPhase {
     Background,
     Final,
@@ -71,9 +78,19 @@ pub(crate) enum ExportPhase {
 pub(crate) struct ExportAttempts {
     used: usize,
     transfer: BlobTransfer,
+    // 只暴露最近一次尝试的固定阶段，原始错误可能携带上传地址和私有路径。
+    stage: Step,
+    failures: Option<Arc<Failures>>,
 }
 
 impl ExportAttempts {
+    pub(crate) fn observed(failures: Arc<Failures>) -> Self {
+        Self {
+            failures: Some(failures),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn sent(&self) -> bool {
         self.transfer.sent()
     }
@@ -103,11 +120,33 @@ impl ExportAttempts {
                 client,
                 system,
                 origin.clone(),
-                self.transfer.clone(),
+                self,
                 signer,
             )
             .await;
-            if self.used == limit || !result.as_ref().is_err_and(retryable) {
+            let Err(error) = &result else {
+                return result;
+            };
+            let transient = retryable(error);
+            if let Some(failures) = &self.failures {
+                let decision = if !transient {
+                    "reject"
+                } else if self.used < limit {
+                    "retry"
+                } else if matches!(phase, ExportPhase::Background) {
+                    "defer"
+                } else {
+                    "exhausted"
+                };
+                failures.record(
+                    phase,
+                    self.used,
+                    decision,
+                    Cause::export(self.stage, error),
+                    &item.path,
+                );
+            }
+            if self.used == limit || !transient {
                 return result;
             }
         }
@@ -356,9 +395,10 @@ impl ParallelExporter {
         oci_client: &OciClient<ReqwestTransport>,
         system: SystemArch,
         origin: Option<OriginMetadata>,
-        transfer: BlobTransfer,
+        attempts: &mut ExportAttempts,
         signer: &PathSigner,
     ) -> Result<ExportedStorePath, BuilderError> {
+        attempts.stage = Step::Export;
         let expected = content(item)?;
         let store_path = &item.path;
         let file_name = Path::new(store_path)
@@ -422,11 +462,13 @@ impl ParallelExporter {
         let reader_stream = ReaderStream::new(reader);
         let oci_stream = Box::pin(reader_stream.map_err(TransportError::Io));
 
+        attempts.stage = Step::Upload;
         let (nar_digest, nar_size) = oci_client
             .blobs()
-            .push_tracked_stream(oci_stream, transfer)
+            .push_tracked_stream(oci_stream, attempts.transfer.clone())
             .await?;
 
+        attempts.stage = Step::Export;
         match compress_handle.await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(e.into()),
@@ -491,7 +533,9 @@ impl ParallelExporter {
             origin,
         };
         // 新建路径清单后即可用于无索引恢复，须先回读核对压缩摘要、解压内容和两种大小。
+        attempts.stage = Step::Verify;
         verify_uploaded(oci_client, &index_entry).await?;
+        attempts.stage = Step::Manifest;
         // 标准 Nix 签名和清单绑定使用同一已核实的密钥。仅对回读通过的正文签名，
         // 不能把测试或构建用签名写回本机 Store，也不能让它成为后续构建的复用依据。
         if verify_private(item, &signer.public_key).is_err() {

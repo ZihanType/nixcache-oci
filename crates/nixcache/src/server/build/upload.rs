@@ -11,11 +11,15 @@ use nixcache_core::{
 use nixcache_ghcr::{OciClient, ReqwestTransport};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
-use super::{super::live::Evidence, AppState, BuildSession, Env, LiveIndex, ProxyError};
+use super::{
+    super::{ProxyIndexError, live::Evidence},
+    AppState, BuildSession, Env, LiveIndex, ProxyError,
+};
 use crate::{
     init::check_scheduling,
     nix::{
         ParallelExportConfig,
+        diagnostic::{Cause, Failures},
         exporter::{ExportAttempts, ExportPhase, retryable},
         filter::NixPathInfoItem,
         official,
@@ -69,6 +73,16 @@ pub(super) enum Failure {
 use ArchiveSize::{Large, Small};
 use Failure::{Reject, Retry};
 
+pub(super) fn index_cause(stage: &'static str, error: ProxyIndexError) -> Cause {
+    let variant = match error {
+        ProxyIndexError::Isolated => "ProxyIndexError::Isolated",
+        ProxyIndexError::Integrity => "ProxyIndexError::Integrity",
+        ProxyIndexError::Archive => "ProxyIndexError::Archive",
+        ProxyIndexError::Unavailable => "ProxyIndexError::Unavailable",
+    };
+    Cause::new(stage, variant)
+}
+
 pub(super) struct Uploader {
     small: Semaphore,
     large: Semaphore,
@@ -80,6 +94,7 @@ pub(super) struct Uploader {
     signer: PathSigner,
     system: SystemArch,
     pub(super) origin: OriginMetadata,
+    pub(super) failures: Arc<Failures>,
 }
 
 impl Uploader {
@@ -118,6 +133,7 @@ impl Uploader {
             small: Semaphore::new(Small.concurrency()),
             large: Semaphore::new(Large.concurrency()),
             transfers: Mutex::default(),
+            failures: Arc::default(),
             archives: Mutex::default(),
             index,
             oci,
@@ -133,16 +149,43 @@ impl Uploader {
         authorized: bool,
         phase: ExportPhase,
     ) -> Result<Prepared, Failure> {
-        let expected = content(item).map_err(|_| Reject)?;
-        let hash = item.store_hash().ok_or(Reject)?;
-        let evidence = self.index.evidence(&hash).map_err(|_| Retry)?;
+        // 尚未进入导出器的裁定不消耗上传次数，以第 0 次标记。
+        let refuse = |cause| {
+            self.failures.record(phase, 0, "reject", cause, &item.path);
+            Reject
+        };
+        let reject = |reason| refuse(Cause::new("evidence", reason));
+        let expected = content(item).map_err(|error| refuse(Cause::project("evidence", &error)))?;
+        let hash = item.store_hash().ok_or_else(|| reject("path"))?;
+        let evidence = self.index.evidence(&hash).map_err(|error| {
+            let decision = if matches!(phase, ExportPhase::Background) {
+                "defer"
+            } else {
+                "failed"
+            };
+            self.failures.record(
+                phase,
+                0,
+                decision,
+                index_cause("evidence", error),
+                &item.path,
+            );
+            Retry
+        })?;
         if let Some(Evidence::Private(entry)) = evidence {
             if !LiveIndex::matches(&entry, &expected) {
-                return Err(Reject);
+                return Err(refuse(
+                    Cause::new("evidence", "privateConflict").sizes(entry.nar_size, item.nar_size),
+                ));
             }
             return Ok(Prepared {
                 candidate: Candidate::Private(Box::new(PrivateCandidate {
-                    manifest_digest: entry.manifest.as_ref().ok_or(Reject)?.digest.clone(),
+                    manifest_digest: entry
+                        .manifest
+                        .as_ref()
+                        .ok_or_else(|| reject("privateManifest"))?
+                        .digest
+                        .clone(),
                     entry: entry.as_ref().clone(),
                     staged: false,
                 })),
@@ -162,7 +205,9 @@ impl Uploader {
         };
         if let Some(proof) = proof {
             if proof.verify() != Some((hash, expected)) {
-                return Err(Reject);
+                return Err(refuse(
+                    Cause::new("evidence", "officialConflict").sizes(proof.nar_size, item.nar_size),
+                ));
             }
             return Ok(Prepared {
                 candidate: Candidate::Official(proof),
@@ -170,17 +215,20 @@ impl Uploader {
             });
         }
         if !authorized {
-            return Err(Reject);
+            return Err(reject("unproven"));
         }
         let slots = match ArchiveSize::of(item) {
             Large => &self.large,
             Small => &self.small,
         };
-        let _slot = slots.acquire().await.map_err(|_| Reject)?;
+        let _slot = slots
+            .acquire()
+            .await
+            .map_err(|_| refuse(Cause::new("export", "AcquireError")))?;
         let archive = self
             .archives
             .lock()
-            .map_err(|_| Reject)?
+            .map_err(|_| refuse(Cause::new("export", "PoisonError")))?
             .entry(item.nar_hash.clone())
             .or_default()
             .clone();
@@ -188,9 +236,9 @@ impl Uploader {
         let mut attempts = self
             .transfers
             .lock()
-            .map_err(|_| Reject)?
+            .map_err(|_| refuse(Cause::new("export", "PoisonError")))?
             .remove(&item.path)
-            .unwrap_or_default();
+            .unwrap_or_else(|| ExportAttempts::observed(self.failures.clone()));
         let exported = match attempts
             .export(
                 phase,
@@ -206,7 +254,7 @@ impl Uploader {
             Err(error) if retryable(&error) => {
                 self.transfers
                     .lock()
-                    .map_err(|_| Reject)?
+                    .map_err(|_| refuse(Cause::new("export", "PoisonError")))?
                     .insert(item.path.clone(), attempts);
                 return Err(Retry);
             }
@@ -214,7 +262,7 @@ impl Uploader {
         };
         // 导出器已回读正文、两种摘要和路径清单。不能因复用相同 Blob 而遗漏新路径。
         if !LiveIndex::matches(&exported.index_entry, &expected) {
-            return Err(Reject);
+            return Err(refuse(Cause::new("pathManifest", "contentConflict")));
         }
         Ok(Prepared {
             candidate: Candidate::Private(Box::new(PrivateCandidate {

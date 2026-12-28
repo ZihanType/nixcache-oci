@@ -1,4 +1,5 @@
 pub mod closure;
+pub(crate) mod diagnostic;
 pub mod discovery;
 pub mod driver;
 pub mod exporter;
