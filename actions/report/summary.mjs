@@ -8,7 +8,7 @@ const platform = /^(x86_64|aarch64|i686|armv[67]l|riscv64|mips64el|powerpc64le|s
 
 export function uploadNames(pages) {
   const names = pages.flatMap(page=>page.artifacts.map(a=>a.name)).filter(name=>{
-    const m = /^nixcache-upload-(?:build-(.+)|prepare|gc)-attempt-[0-9]+$/.exec(name);
+    const m = /^nixcache-upload-(?:build-(.+)|prepare|publish|gc)-attempt-[0-9]+$/.exec(name);
     return m && (!m[1] || platform.test(m[1]));
   });
   return [...new Set(names)].sort();
@@ -20,7 +20,7 @@ export function unassigned(job) {
     Array.isArray(job.steps) && job.steps.length === 0 && job.runner_id === 0 && !job.runner_name;
 }
 
-export function expectedUploadSources(jobs, { prepareJob, gcJob, buildPrefix }, skipped = []) {
+export function expectedUploadSources(jobs, { prepareJob, publishJob, gcJob, buildPrefix }, skipped = []) {
   const sources = new Map(), executions = new Map();
   for (const job of jobs) {
     assert.ok(Number.isSafeInteger(job.run_attempt) && job.run_attempt > 0, '任务缺少重跑次数，无法完整统计');
@@ -37,6 +37,9 @@ export function expectedUploadSources(jobs, { prepareJob, gcJob, buildPrefix }, 
     if (prepareJob && job.name === prepareJob) {
       key = `nixcache-upload-prepare-attempt-${attempt}`;
       label = `缓存初始化（第 ${attempt} 次运行）`;
+    } else if (publishJob && job.name === publishJob) {
+      key = `nixcache-upload-publish-attempt-${attempt}`;
+      label = `索引与账本（第 ${attempt} 次运行）`;
     } else if (buildPrefix && job.name.startsWith(buildPrefix + ' ')) {
       const system = job.name.slice(buildPrefix.length).trim();
       assert.ok(platform.test(system), '未知构建平台');
@@ -61,7 +64,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   } else if (mode === 'expected') {
     const skipped = [];
     const sources = expectedUploadSources(data, {
-      prepareJob:process.env.PREPARE_JOB,
+      prepareJob:process.env.PREPARE_JOB, publishJob:process.env.PUBLISH_JOB,
       gcJob:process.env.GC_JOB, buildPrefix:process.env.BUILD_PREFIX,
     }, skipped);
     if (skipped.length) {

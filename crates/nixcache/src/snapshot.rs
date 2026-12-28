@@ -128,6 +128,12 @@ impl Materials {
         let frozen_at = self.prepared.frozen_at;
         let start = UtcDateTime::from_unix_timestamp(frozen_at)?;
         let now = UtcDateTime::now();
+        // 仅回环测试可快进验收时钟，不能倒退或更改实际冻结时刻。
+        #[cfg(feature = "test-ghcr")]
+        let now = match Env::parse("NIXCACHE_TEST_VERIFY_AT") {
+            Some(at) => now.max(UtcDateTime::from_unix_timestamp(at)?),
+            None => now,
+        };
         // 独立验收只在第一次冻结后的 24 小时内有效，补写记录不会更改这个时间。
         if now < start || now - start >= Duration::hours(24) {
             return Err("验收窗口已过期".into());
@@ -336,8 +342,10 @@ impl Snapshot {
             for item in &capture.paths {
                 let hash = validate_store_path(&item.path)?;
                 let selected = capture.private.get(&hash).map(|stored| &stored.entry);
-                if published.entries.get(&hash).map(AsRef::as_ref) != selected {
-                    return Err("原生产快照选定路径或归档不符".into());
+                if published.is_isolated(&hash)
+                    || published.entries.get(&hash).map(AsRef::as_ref) != selected
+                {
+                    return Err("原生产快照路径已隔离或选定归档不符".into());
                 }
             }
         }

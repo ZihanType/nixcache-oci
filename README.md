@@ -61,6 +61,8 @@ nixcache report overview --days 14 --html cache.html
 
 ## 本地验证
 
+运行 `bash test/test-e2e.sh --publication` 单独核对统一发布及两级验收。测试在隔离 Store 中生成两份平台回执，核对增量验收只检查变化和探针、共享正文只下载一次、完整验收能发现旧清单缺失，以及切换生产入口和满 24 小时后的只读重试行为。
+
 运行 `bash test/test-e2e.sh --personal` 单独核对个人代理。测试使用模拟系统凭据、独立伪终端、回环 GHCR 和动态端口，向空 Store 复制并验签。覆盖无交互拒绝、附件解密、指定快照、分段重试和跨进程续传。运行 `python3 nix/tests/cache-control.py` 测试 Nix 包装器。两个入口均不访问真实钥匙串。正式发行件按[本机验证候选清单](docs/releases.md#在-apple-silicon-本机验证候选清单)核对。
 
 运行 `bash test/test-e2e.sh --ghcr-snapshot` 单独核对 GHCR 快照。该测试用本机原生 Nix 离线构建三个小型派生，在隔离 Store 中签名并上传到回环注册表。独立代理按摘要将归档复制到空 Store 验签，同时检查仅续期、分片变更、未提交内容不可见和损坏时拒绝读取。两个路径共享正文时会分别核对清单和代理返回的 narinfo，重压缩后还要从旧快照取回原版。无需启动 Worker 或提供真实凭据。

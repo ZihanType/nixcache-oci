@@ -10,12 +10,13 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{
     IndexEntry, NarDigest, NarInfoMeta, OriginMetadata, StoreHash, SystemArch, timestamp,
 };
-use nixcache_ghcr::{BlobTransfer, OciClient, OciError, ReqwestTransport, TransportError};
+use nixcache_ghcr::{
+    BlobTransfer, OciClient, OciError, ReqwestTransport, TransportError, operations::pause,
+};
 use time::UtcDateTime;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::Command,
-    time::sleep,
 };
 use tokio_util::io::ReaderStream;
 use tracing::info;
@@ -94,7 +95,7 @@ impl ExportAttempts {
         while self.used < limit {
             let delay = DELAYS[self.used];
             if delay > 0 {
-                sleep(Duration::from_secs(delay)).await;
+                pause(Duration::from_secs(delay), true).await;
             }
             self.used += 1;
             let result = ParallelExporter::export_single_item_stream(

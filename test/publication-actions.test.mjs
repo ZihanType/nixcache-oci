@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -63,7 +64,9 @@ esac
 }
 
 test('收尾按各自原尝试取附件，丢失平台不阻止有效回执传给验收', t => {
-  const {read,env} = runner(t,'finish');
+  const {read,put,env} = runner(t,'finish');
+  const startedAtMs = Date.now()-750;
+  put('publication-start.json',JSON.stringify({attempt:2,startedAtMs}));
   env.ROUND = '2';
   env.NIXCACHE_RECEIPT_ATTEMPTS = '{"x86_64-linux":1,"aarch64-darwin":2}';
   env.NIXCACHE_EXPECT_SYSTEMS = 'x86_64-linux,aarch64-darwin';
@@ -74,6 +77,8 @@ test('收尾按各自原尝试取附件，丢失平台不阻止有效回执传�
   env.OPERATION='commit';
   const result=spawnSync('bash',['actions/finish/finish.sh'],{env,encoding:'utf8'});
   assert.equal(result.status,0,result.stderr);
+  const phase=JSON.parse(read('freeze-timing.json'));
+  assert.equal(phase.roundMs,phase.finishedAtMs-startedAtMs);
   assert.match(read('output'),/^systems=x86_64-linux$/m);
   assert.match(read('output'),/^attempts=\{"x86_64-linux":1\}$/m);
   assert.match(read('output'),/^failed=true$/m);
@@ -208,4 +213,35 @@ esac
     assert.equal(existsSync(join(dir,'preparation-4.json')),variant==='ok');
     assert.equal(read('output'),variant==='ok'?'operation=commit\n':'');
   }
+});
+
+test('复用报告仅汇总已冻结平台的原尝试，避免把旧样本或私有标识放入公开输出', t => {
+  const {dir,read,env,put}=runner(t,'report');
+  const receipt=JSON.stringify({system:'x86_64-linux',capture:{attempt:1,input:'private-input'}});
+  put('snapshot-source',JSON.stringify({round:{receipts:{'x86_64-linux':receipt}},prepared:{frozen_at:1796054400}}));
+  put('gh',`#!/usr/bin/env bash
+set -eu
+case "$*" in
+  *--name*nixcache-snapshot-attempt-2*) cp "$RUNNER_TEMP/snapshot-source" "$RUNNER_TEMP/snapshot.enc";;
+  *--name*nixcache-receipt-x86_64-linux-attempt-1*) cp "$RUNNER_TEMP/fixture" "$RUNNER_TEMP/sample-x86_64-linux.enc";;
+  *) exit 2;;
+esac
+`);
+  put('nixcache',`#!/usr/bin/env bash
+set -eu
+case "$1 $2" in
+  "snapshot restore") echo '{"attempts":{"x86_64-linux":1},"round":2}';;
+  "artifact open"|"artifact seal") cp "$4" "$5";;
+  *) exit 2;;
+esac
+`);
+  put('fixture',JSON.stringify({system:'x86_64-linux',receipt:'sha256:'+createHash('sha256').update(receipt).digest('hex'),
+    paths:[{id:'private-value',role:'build',bytes:10,source:'private',covered:true}]}));
+  const run = options=>spawnSync('bash',['actions/report/reuse.sh'],{env:{...env,...options},encoding:'utf8'});
+  assert.notEqual(run({NIXCACHE_RECEIPT_ATTEMPTS:'{"x86_64-linux":2}'}).status,0);
+  const result=run();
+  assert.equal(result.status,0,result.stderr);
+  assert.match(read('summary'),/x86_64-linux.*100.00%/);
+  assert.doesNotMatch(read('summary')+result.stdout+result.stderr,/private-value|private-input|sha256/);
+  assert.equal(JSON.parse(read('observation.enc')).platforms[0].attempt,1);
 });

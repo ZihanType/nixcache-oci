@@ -147,6 +147,9 @@ def check_isolation(binary, env, check, packages, blobs, writes, tags, manifests
           "--reason", "regular", "--round", "1")
     check("publication", "commit", "--input", plan, "--output", current, "--round", "1")
     assert restore(current, 1)["changed"] == 2
+    verified = json.loads(check("snapshot", "verify", "--input", current, "--round", "1", stdout=True))
+    assert verified["manifestChecks"] == verified["blobChecks"] == verified["archives"] == 2
+    assert verified["streamBytes"] == len(saved)
     visible([path, parent, top, sibling], [])
 
     # 运行恢复后只能领取一次原快照；领取不重发路径，不延长 24 小时窗口。

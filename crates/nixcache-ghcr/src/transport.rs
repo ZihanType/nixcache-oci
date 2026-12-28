@@ -430,7 +430,9 @@ pub trait OciTransport: 'static {
         None
     }
 
-    fn metadata_retry(&self, _delay: Duration) {}
+    async fn retry_after(&self, delay: Duration) {
+        self.sleep(delay).await;
+    }
 
     /// 已在传输层处理 GET 重试的实现可关闭客户端的额外重试。
     fn retries_get_internally(&self) -> bool {

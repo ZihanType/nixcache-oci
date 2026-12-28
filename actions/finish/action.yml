@@ -151,31 +151,20 @@ runs:
         path: ${{ runner.temp }}/snapshot.enc
         retention-days: 2
         if-no-files-found: error
-    - name: 汇总本轮统计
-      id: observe
-      if: env.NIXCACHE_OBSERVE == 'true' && steps.plan.outputs.operation == 'commit'
-      shell: bash
+    - name: 加密发布计量
+      if: always() && env.NIXCACHE_OBSERVE == 'true'
       continue-on-error: true
+      shell: bash
       env:
-        NIXCACHE_EXPECT_SYSTEMS: ${{ steps.finish.outputs.systems }}
         NIXCACHE_REPO: ${{ inputs.repo }}
         NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
-      run: bash "$GITHUB_ACTION_PATH/observe.sh"
-    - name: 保存加密观测记录
-      if: steps.observe.outcome == 'success'
-      continue-on-error: true
-      uses: actions/upload-artifact@v7
-      with:
-        name: nixcache-observation-attempt-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/observation.enc
-        retention-days: 30
-        if-no-files-found: warn
+      run: nixcache artifact seal metrics "$RUNNER_TEMP/nixcache-uploads/publish.jsonl" "$RUNNER_TEMP/metrics.enc"
     - name: 保存索引与账本上传计量
       if: always() && env.NIXCACHE_OBSERVE == 'true'
       continue-on-error: true
       uses: actions/upload-artifact@v7
       with:
         name: nixcache-upload-publish-attempt-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/nixcache-uploads/publish.jsonl
+        path: ${{ runner.temp }}/metrics.enc
         retention-days: 7
         if-no-files-found: warn

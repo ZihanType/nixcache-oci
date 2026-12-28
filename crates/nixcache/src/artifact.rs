@@ -78,6 +78,7 @@ pub enum Purpose {
     Snapshot,
     Backup,
     Sample,
+    Metrics,
     Observation,
     Inputs,
     Gc,
@@ -213,6 +214,24 @@ pub(crate) fn open_receipt(path: &Path, system: &str, attempt: u64, input: &str)
         return Err("回执来源尝试、输入或平台不匹配".into());
     }
     Ok(String::from_utf8(body.to_vec())?)
+}
+
+// 计量可以覆盖同一次运行的多次尝试。附件名、平台、尝试和目标均须与密文相符。
+pub(crate) fn open_metrics<'a>(name: &str, bytes: &'a mut [u8]) -> Result<&'a [u8]> {
+    let (context, body) = open_context(&keys::ci()?, bytes)?;
+    let mut expected = Context::current(Purpose::Metrics)?;
+    expected.system = context.system.clone();
+    let stage = context
+        .system
+        .as_ref()
+        .map_or_else(|| "publish".into(), |s| format!("build-{s}"));
+    if expected.target.is_none()
+        || !expected.accepts(&context)
+        || name != format!("nixcache-upload-{stage}-attempt-{}", context.attempt)
+    {
+        return Err("计量来源与任务不符".into());
+    }
+    Ok(body)
 }
 
 // 独立验收不再有原构建的环境变量。输入和参与平台已经在加密正文中固定。

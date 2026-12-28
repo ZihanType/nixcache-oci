@@ -14,13 +14,15 @@ export function operations(file, phase) {
   let events;
   try {
     events = readFileSync(file,'utf8').trimEnd().split('\n').map(line=>JSON.parse(line));
-    if (events.some(e=>!valid(e.at) || !['worker','manifest','head','download','write'].includes(e.kind))) return null;
+    if (events.some(e=>!valid(e.at) || !['worker','manifest','head','download','write','wait'].includes(e.kind) || (e.kind==='wait' && !valid(e.ms)))) return null;
   } catch { return null; }
   function summary(items) {
+    const waits = items.filter(e=>e.kind==='wait');
     const requests = items.filter(e=>e.kind==='worker');
     const known = requests.filter(e=>valid(e.d1?.queries) && valid(e.d1?.read) && valid(e.d1?.written));
     const total = {worker:requests.length, missing:requests.length-known.length,
-      failed:items.filter(e=>!valid(e.status) || e.status>=400).length,
+      failed:items.filter(e=>e.kind!=='wait' && (!valid(e.status) || e.status>=400)).length,
+      retries:waits.filter(e=>e.retry===true).length,waitMs:waits.reduce((n,e)=>n+e.ms,0),
       write:items.filter(e=>e.kind==='write').length};
     for (const key of ['queries','read','written']) {
       total[key] = total.missing ? null : known.reduce((n,e)=>n+e.d1[key],0);
@@ -49,11 +51,11 @@ const labels = {startup:'代理准备',build:'Nix 构建',finish:'收尾',unknow
 // 构建作业只汇总回环代理实际访问 GHCR 的请求，缺失记录不能用零代替。
 export function ghcrRows(report) {
   if (!report?.total) return 'GHCR 请求计量未知。';
-  const rows = ['|阶段|清单|正文检查|下载|写请求|非成功响应|', '|---|---:|---:|---:|---:|---:|'];
+  const rows = ['|阶段|清单|正文检查|下载|写请求|非成功响应|重试次数|显式等待|', '|---|---:|---:|---:|---:|---:|---:|---:|'];
   for (const [phase,row] of [...Object.entries(report.phases),['total',report.total]]) {
     const pair = kind => number(row[kind])+'/'+number(row[kind+'Unique']);
     rows.push('|'+[phase==='total'?'总计':labels[phase] ?? '未知',
-      pair('manifest'),pair('head'),pair('download'),number(row.write),number(row.failed)].join('|')+'|');
+      pair('manifest'),pair('head'),pair('download'),number(row.write),number(row.failed),number(row.retries),ms(row.waitMs)].join('|')+'|');
   }
-  return rows.join('\n')+'\n\n清单、正文检查和下载分别列请求次数 / 不同资源数。包含重试及未命中的响应。';
+  return rows.join('\n')+'\n\n清单、正文检查和下载分别列请求次数 / 不同资源数。重试按实际退避次数计，显式等待按请求累加，含标签回读等待。';
 }

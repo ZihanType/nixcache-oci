@@ -122,8 +122,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
                 && let Some(delay) = delays.next()
             {
                 drop(result);
-                self.transport.metadata_retry(delay);
-                self.transport.sleep(delay).await;
+                self.transport.retry_after(delay).await;
             } else {
                 return Ok(result?);
             }
@@ -281,7 +280,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
                 && let Some(delay) = delays.next()
             {
                 drop(result);
-                self.transport.sleep(delay).await;
+                self.transport.retry_after(delay).await;
             } else {
                 return Ok(result?);
             }

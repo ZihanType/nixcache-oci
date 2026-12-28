@@ -13,5 +13,5 @@ for system in "${systems[@]}"; do
     echo '::warning::缺少经过认证的平台统计。'
   fi
 done
-node "$GITHUB_ACTION_PATH/observe.mjs"
+env -u NIXCACHE_ARTIFACT_KEY node "$(dirname "$0")/observe.mjs"
 nixcache artifact seal observation "$RUNNER_TEMP/observation.json" "$RUNNER_TEMP/observation.enc"

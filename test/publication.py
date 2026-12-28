@@ -39,10 +39,18 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         linux, mac = "x86_64-linux", "aarch64-darwin"
         systems = f"{linux},{mac}"
 
-        def capture(system, failed=False, fixed=None):
+        def capture(system, failed=False, fixed=None, alias=None):
             env.pop("NIXCACHE_RECEIPT_ATTEMPTS", None)
             run = Path(mkdtemp(dir=root, prefix=system))
-            goal, expected_path = expr, path
+            goal = expr
+            expected_path = path
+            if alias:
+                # 固定输出新路径保留原内容，分别创建路径清单，均复用首轮正文。
+                renamed = root / alias
+                renamed.write_text(root.name)
+                expected_path = subprocess.check_output(["nix-store", "--add-fixed", "sha256", renamed],
+                                                   env=env, text=True, timeout=30).strip()
+                goal = expr.replace("private-root", alias)
             if fixed:
                 expected_path, source_file, dep = fixed
                 goal = ('builtins.derivation {name="parent"; system=builtins.currentSystem; builder="/bin/sh"; '
@@ -80,7 +88,33 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
             return json.loads(receipt.read_text())
 
         before = tags["cache-index"]
+        # 回环注册表收到正文后首次拒绝。实际发送量应包含重试，重复字节不能算成净增量。
+        packages.received_sizes.clear()
+        packages.failure = "unavailable-once"
+        journal = root / "upload.jsonl"
+        env.update(NIXCACHE_PRIVATE_METRICS="true", NIXCACHE_UPLOAD_JOURNAL=str(journal))
+        env["NIXCACHE_OPERATIONS"] = str(root / "operations.private")
         first = capture(linux)
+        del env["NIXCACHE_OPERATIONS"]
+        # 首次上传失败恰好触发一次两秒退避，不把准备和重试算作两个失败响应。
+        perf = json.loads(subprocess.check_output(["node", "--input-type=module", "-e",
+            "import {operations} from './actions/report/performance.mjs';" +
+            "console.log(JSON.stringify(operations(process.argv[1], () => 'build').total))",
+            root / "operations.private"], env=env, text=True))
+        assert perf["retries"] == 1 and perf["waitMs"] >= 2000
+        assert not packages.failure
+        total = sum(packages.received_sizes)
+        repeated = packages.received_sizes[0]
+        metrics = root / "metrics"
+        def seal_metrics(label):
+            dest = metrics / f"nixcache-upload-{label}-attempt-1"
+            dest.mkdir(parents=True)
+            check("artifact", "seal", "metrics", journal, dest / "metrics.enc")
+            journal.unlink()
+
+        env["NIXCACHE_SYSTEM"] = linux
+        seal_metrics("build-" + linux)
+        del env["NIXCACHE_SYSTEM"], env["NIXCACHE_UPLOAD_JOURNAL"]
         # 在另一个隔离 Store 导入同路径的不同 NAR，双方均由真实 Nix 独立签名。
         writer = env["NIX_REMOTE"]
         other = root / "variant"
@@ -111,10 +145,30 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         env["NIXCACHE_EXPECT_SYSTEMS"] = systems
         plan, record = root / "plan.enc", root / "snapshot.enc"
         writes.clear()
+        env["NIXCACHE_UPLOAD_JOURNAL"] = str(journal)
+        packages.received_sizes.clear()
         check("publication", "prepare", "--receipts-dir", root, "--output", plan,
               "--reason", "regular", "--round", "1")
         assert b"private-input" not in plan.read_bytes() and tags["cache-index"] == before
         check("publication", "commit", "--input", plan, "--output", record, "--round", "1")
+        seal_metrics("publish")
+        del env["NIXCACHE_PRIVATE_METRICS"], env["NIXCACHE_UPLOAD_JOURNAL"]
+        overhead = sum(packages.received_sizes)
+        report = root / "uploads.json"
+        check("metrics", "--directory", metrics, "--output", report)
+        uploads = json.loads(report.read_text())["uploads"]
+        assert uploads["complete"] and uploads["bytes"] == total + overhead
+        assert uploads["indexBytes"] == overhead > 0 and uploads["duplicateBytes"] == repeated > 0
+        assert "sha256:" not in report.read_text() and "private-root" not in report.read_text()
+        # 即使密文来自同轮，不能把构建上传冒充索引写入，或据此声称重复量为零。
+        published_metrics = metrics / "nixcache-upload-publish-attempt-1" / "metrics.enc"
+        original_publish = published_metrics.read_bytes()
+        published_metrics.write_bytes((metrics / f"nixcache-upload-build-{linux}-attempt-1" / "metrics.enc").read_bytes())
+        check("metrics", "--directory", metrics, "--output", report, success=False)
+        incomplete = json.loads(report.read_text())["uploads"]
+        assert not incomplete["complete"] and incomplete["bytes"] == total
+        assert incomplete["duplicateBytes"] is None and incomplete["distinctBodies"] is None
+        published_metrics.write_bytes(original_publish)
         assert b"/nix/store/" not in record.read_bytes()
         historic = tags["cache-index"]
         assert historic != before
@@ -267,9 +321,44 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         result = restore(record3, 3)
         assert not result["complete"] and result["dependencyOnly"] == [mac]
         assert result["attempts"] == {linux: 2, mac: 3} and result["partialPlatforms"] == 1
+        # 纯构建依赖有清单和 HEAD，但不下载，另一个平台未变的根也不远程复查。
+        result = verify(record3, 3)
+        assert result["manifestChecks"] == result["blobChecks"] == 3
+        assert result["streamBytes"] == 0 and result["archives"] == 2
         packages.official.clear()
         with proxy(binary, env) as (_, query):
             for h in dependency_only["capture"]["private"]:
                 assert query(h + ".narinfo") == 200
             assert query(official_hash + ".narinfo") == 404
+        env["GITHUB_RUN_ATTEMPT"] = "4"
+        aliases = [capture(linux, alias="private-a"), capture(mac, alias="private-b")]
+        stored_bytes = root_entry["entry"]["nar_digest"]
+        versions = []
+        for submission in aliases:
+            captured = submission["capture"]
+            h = Path(captured["roots"][0]).name[:32]
+            stored = captured["private"][h]
+            assert stored["entry"]["nar_digest"] == stored_bytes and stored["staged"]
+            assert submission["outcomes"][h]["kind"] == "reused"
+            versions.append(stored["manifest_digest"])
+        assert len(set(versions)) == 2
+        plan4 = prepare(4, {linux: 4, mac: 4}, "plan4")
+        record4 = root / "record4"
+        check("publication", "commit", "--input", plan4, "--output", record4, "--round", "4")
+        result = verify(record4, 4)
+        assert result["level"] == "incremental" and result["complete"]
+        assert result["changed"] == result["manifestChecks"] == 4
+        assert result["blobChecks"] == result["archives"] == 3
+        assert result["streamBytes"] == root_entry["entry"]["narinfo_meta"]["file_size"]
+        assert reads.count(("GET", "blobs/" + stored_bytes)) == 1
+        assert reads.count(("HEAD", "blobs/" + stored_bytes)) == 1
+        for version in versions:
+            removed = manifests.pop(version)
+            assert verify(record4, 4, False)["faults"]["missing"] == 1
+            manifests[version] = removed
+        # 测试工具的时钟只前移验收，不改提交时间，拒绝满 24 小时的原快照。
+        env["NIXCACHE_TEST_VERIFY_AT"] = str(result["frozenAt"] + 24 * 3600 - 1)
+        assert restore(record4, 4)["frozenAt"] == result["frozenAt"]
+        env["NIXCACHE_TEST_VERIFY_AT"] = str(result["frozenAt"] + 24 * 3600)
+        assert verify(record4, 4, False) is None and not reads
         print("双平台统一发布、跨尝试回执、冲突拒绝、官方证明、丢响应及部分提交恢复通过。")

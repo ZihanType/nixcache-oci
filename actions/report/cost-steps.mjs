@@ -1,12 +1,10 @@
 // 发行版内部不能动态引用同标签的另一个 Action。统一生成计量和上传步骤，保留各入口的执行条件。
 import { readFileSync, writeFileSync } from 'node:fs';
 
-const observe = "env.NIXCACHE_OBSERVE == 'true'";
 const rules = {
   backup: ['backup'],
   cost: ['${{ inputs.stage }}'],
   report: ['inventory', "inputs.kind == 'inventory'"],
-  verify: ['verify', observe],
 };
 const marker = '    # 以下步骤由 actions/report/cost-steps.mjs 生成';
 const end = '    # 生成步骤结束';

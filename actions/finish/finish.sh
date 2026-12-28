@@ -7,7 +7,7 @@ cd "$RUNNER_TEMP"
 # shellcheck source=actions/report/stage.sh
 source "$GITHUB_ACTION_PATH/../report/stage.sh"
 if [[ "${NIXCACHE_OBSERVE:-}" == true ]]; then
-  export NIXCACHE_UPLOAD_JOURNAL="$RUNNER_TEMP/nixcache-uploads/publish.jsonl"
+  export NIXCACHE_PRIVATE_METRICS=true NIXCACHE_UPLOAD_JOURNAL="$RUNNER_TEMP/nixcache-uploads/publish.jsonl"
 fi
 case "$OPERATION" in
   commit) measure_stage freeze ;;

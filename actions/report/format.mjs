@@ -38,6 +38,12 @@ export function renderUploadReport({uploads}) {
   let out = '## 本次实际上传量\n\n';
   out += `**${uploads.complete ? '' : '至少 '}${formatSize(uploads.bytes)}**${uploads.complete ? '' : '（不完整）'}\n\n`;
   if (!uploads.complete) out += `> ⚠️ **上传计量不完整：** ${[...new Set(uploads.issues)].map(escape).join('；')}。\n\n`;
+  if (uploads.sources.some(s => /^nixcache-upload-(build-|publish-)/.test(s.key))) {
+    const duplicates = uploads.complete && Number.isSafeInteger(uploads.duplicateBytes) ? formatSize(uploads.duplicateBytes) : '未知';
+    const count = uploads.complete && Number.isSafeInteger(uploads.distinctBodies) ? uploads.distinctBodies : '未知';
+    const overhead = uploads.complete && Number.isSafeInteger(uploads.indexBytes) ? formatSize(uploads.indexBytes) : '未知';
+    out += `构建与发布的请求体去重后 ${count} 份，重复发送 ${duplicates}，索引与账本 ${overhead}。重复发送和索引开销已计入总量。\n\n`;
+  }
   out += '|上传来源|本次上传|\n|---|---:|\n';
   for (const source of uploads.sources) out += `|${escape(source.label)}|${source.complete ? '' : '至少 '}${formatSize(source.bytes)}${source.complete ? '' : '（不完整）'}|\n`;
   out += '\n<sub>上传量记录 HTTP 客户端实际消费的请求体，包含失败重试，不含 HTTP/TLS 开销，不等于存储净增量；仅覆盖本工作流运行已取得记录的各次运行尝试。KB、MB、GB 按 1024 进位。</sub>\n';
@@ -135,4 +141,31 @@ function renderCosts(result) {
     }
   }
   return out;
+}
+
+// 平台内按去重后的捕获路径计数。覆盖率包括本地路径，实际复用率只看本机新增路径。
+export function renderReuse({platforms,missing}) {
+  const rows = ['## 原发布快照的缓存复用', '',
+    '| 平台 | 构建前私有覆盖 | 私有实际复用 | 全部缓存实际复用 | 来源未知 |',
+    '|---|---:|---:|---:|---:|'];
+  for (const {system,paths} of platforms) {
+    assert.ok(/^(?:aarch64-darwin|x86_64-linux)$/.test(system));
+    const items = paths.filter(p=>p.role!=='probe');
+    assert.ok(items.every(p=>Number.isSafeInteger(p.bytes) && p.bytes>=0));
+    const added = items.filter(p=>p.source!=='local');
+    const known = !added.some(p=>p.source==='missing');
+    const cached = p=>['private','rerun','crossRunner'].includes(p.source);
+    const rate = (a,b) => b ? (100*a/b).toFixed(2)+'%' : '未知';
+    const bytes = entries => entries.reduce((n,p)=>n+p.bytes,0);
+    function pair(all, selected) {
+      const subset = all.filter(selected);
+      return rate(subset.length,all.length)+' / '+rate(bytes(subset),bytes(all));
+    }
+    rows.push('|'+[system,pair(items,p=>p.covered),known?pair(added,cached):'未知',
+      known?pair(added,p=>cached(p)||p.source==='other'):'未知',
+      known?added.filter(p=>p.source==='unknown').length:'未知'].join('|')+'|');
+  }
+  rows.push('', '分别按路径数 / 未压缩 NAR 字节计算。排除独立探针。实际复用率仅统计新增路径，来源未知仍计入分母。');
+  if (missing.length) rows.push('缺少已认证观测记录的平台数为 '+missing.length+'。');
+  return rows.join('\n')+'\n\n';
 }

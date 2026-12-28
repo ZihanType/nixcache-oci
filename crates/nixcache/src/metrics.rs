@@ -6,15 +6,19 @@ use std::{
 };
 
 use nixcache_core::timestamp;
+use nixcache_ghcr::ContentDigest;
 use serde_json::{Value, from_slice, json, to_vec_pretty};
 use time::UtcDateTime;
 
-use crate::{BuilderError, retention::invalid};
+use crate::{BuilderError, artifact::open_metrics, retention::invalid};
 
 // 单个计量产物最大 16 MiB，损坏的日志不能无限分配内存。
 const JOURNAL_LIMIT: u64 = 16 * 1024 * 1024;
 
-fn journal(data: &[u8]) -> (u64, BTreeSet<&'static str>) {
+fn journal(
+    data: &[u8],
+    mut objects: Option<&mut HashMap<ContentDigest, u64>>,
+) -> (u64, BTreeSet<&'static str>) {
     let mut issues = BTreeSet::new();
     let mut requests = HashMap::new();
     let mut initialized = false;
@@ -39,12 +43,26 @@ fn journal(data: &[u8]) -> (u64, BTreeSet<&'static str>) {
         };
         match (value["event"].as_str(), requests.entry(id.to_owned())) {
             (Some("begin"), Entry::Vacant(e)) => {
-                e.insert(None);
+                let object = value["object"]
+                    .as_str()
+                    .and_then(|raw| ContentDigest::parse(raw).ok());
+                if objects.is_some() && object.is_none() {
+                    issues.insert("缺少请求体身份");
+                }
+                e.insert((object, None));
             }
             (Some("end"), Entry::Occupied(mut e))
-                if e.get().is_none() && value["body_bytes"].is_u64() =>
+                if e.get().1.is_none() && value["body_bytes"].is_u64() =>
             {
-                e.insert(value["body_bytes"].as_u64());
+                let size = value["body_bytes"].as_u64();
+                e.get_mut().1 = size;
+                if let (Some(objects), Some(object), Some(bytes)) =
+                    (objects.as_mut(), &e.get().0, size)
+                {
+                    // 失败请求和重试都从正文起点发送。最长已发送前缀只算一次，其余均为重复字节。
+                    let longest = objects.entry(object.clone()).or_default();
+                    *longest = (*longest).max(bytes);
+                }
             }
             _ => {
                 issues.insert("计量编号重复、顺序或格式无效");
@@ -54,12 +72,12 @@ fn journal(data: &[u8]) -> (u64, BTreeSet<&'static str>) {
     if !initialized {
         issues.insert("缺少计量初始化记录");
     }
-    if requests.values().any(Option::is_none) {
+    if requests.values().any(|(_, size)| size.is_none()) {
         issues.insert("部分请求中断");
     }
     let bytes = requests
         .into_values()
-        .flatten()
+        .filter_map(|(_, size)| size)
         .try_fold(0u64, u64::checked_add)
         .unwrap_or_else(|| {
             issues.insert("计量溢出");
@@ -89,6 +107,9 @@ pub fn run(directory: &Path, expected: Option<&Path>, output: &Path) -> Result<(
     }
     let mut sources = Vec::new();
     let mut total = 0u64;
+    let mut objects = HashMap::new();
+    let mut index_bytes = 0u64;
+    let mut private_bytes = 0u64;
     for (name, label) in names {
         if name.is_empty()
             || !name
@@ -97,6 +118,8 @@ pub fn run(directory: &Path, expected: Option<&Path>, output: &Path) -> Result<(
         {
             return Err(invalid("invalid metrics source"));
         }
+        let publication = name.starts_with("nixcache-upload-publish-attempt-");
+        let private = publication || name.starts_with("nixcache-upload-build-");
         let mut errors = BTreeSet::new();
         let mut bytes = 0u64;
         let mut files = 0;
@@ -110,15 +133,24 @@ pub fn run(directory: &Path, expected: Option<&Path>, output: &Path) -> Result<(
                     continue;
                 };
                 let path = file.path();
-                if !path.extension().is_some_and(|ext| ext == "jsonl") {
+                let extension = if private { "enc" } else { "jsonl" };
+                if !path.extension().is_some_and(|ext| ext == extension) {
                     continue;
                 }
                 files += 1;
                 if file.file_type().is_ok_and(|t| t.is_file())
                     && file.metadata().is_ok_and(|m| m.len() <= JOURNAL_LIMIT)
-                    && let Ok(data) = fs::read(path)
+                    && let Ok(mut data) = fs::read(path)
                 {
-                    let (count, problems) = journal(&data);
+                    let (count, problems) = if private {
+                        let Ok(raw) = open_metrics(&name, &mut data) else {
+                            errors.insert("计量附件认证失败");
+                            continue;
+                        };
+                        journal(raw, Some(&mut objects))
+                    } else {
+                        journal(&data, None)
+                    };
                     bytes = bytes
                         .checked_add(count)
                         .ok_or_else(|| invalid("metrics overflow"))?;
@@ -128,6 +160,10 @@ pub fn run(directory: &Path, expected: Option<&Path>, output: &Path) -> Result<(
                 }
             }
         }
+        if private && files > 1 {
+            errors.insert("计量附件重复");
+            bytes = 0;
+        }
         if files == 0 {
             errors.insert("缺少计量文件");
         }
@@ -135,6 +171,12 @@ pub fn run(directory: &Path, expected: Option<&Path>, output: &Path) -> Result<(
         total = total
             .checked_add(bytes)
             .ok_or_else(|| invalid("metrics overflow"))?;
+        if private {
+            private_bytes += bytes;
+            if publication {
+                index_bytes += bytes;
+            }
+        }
         issues.extend(errors.into_iter().map(|issue| format!("{label} {issue}")));
     }
     let unassigned: Vec<String> = expected
@@ -144,7 +186,11 @@ pub fn run(directory: &Path, expected: Option<&Path>, output: &Path) -> Result<(
     if sources.is_empty() && unassigned.is_empty() {
         issues.insert("没有可核对的计量来源".into());
     }
-    let report = json!({"measuredAt":timestamp::precise_z(UtcDateTime::now()),"uploads":{"bytes":total,"sources":sources,"unassigned":unassigned,"issues":issues,"complete":issues.is_empty()}});
+    let duplicates = issues
+        .is_empty()
+        .then(|| private_bytes - objects.values().sum::<u64>());
+    let count = issues.is_empty().then_some(objects.len());
+    let report = json!({"measuredAt":timestamp::precise_z(UtcDateTime::now()),"uploads":{"bytes":total,"indexBytes":index_bytes,"duplicateBytes":duplicates,"distinctBodies":count,"sources":sources,"unassigned":unassigned,"issues":issues,"complete":issues.is_empty()}});
     fs::write(output, to_vec_pretty(&report)?)?;
     if !issues.is_empty() {
         return Err(invalid("incomplete upload metrics; partial report saved"));
@@ -162,12 +208,12 @@ mod tests {
 {"event":"end","id":"first","body_bytes":12}
 {"event":"begin","id":"retry"}
 {"event":"end","id":"retry","body_bytes":25}"#;
-        assert_eq!(journal(data), (37, BTreeSet::new()));
-        let (bytes, issues) = journal(&data[..data.len() - 1]);
+        assert_eq!(journal(data, None), (37, BTreeSet::new()));
+        let (bytes, issues) = journal(&data[..data.len() - 1], None);
         assert_eq!(bytes, 12);
         assert_eq!(issues.len(), 2);
         assert!(
-            !journal(&[data.as_slice(), b"\n", data].concat())
+            !journal(&[data.as_slice(), b"\n", data].concat(), None)
                 .1
                 .is_empty()
         );

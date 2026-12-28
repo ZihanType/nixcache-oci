@@ -35,10 +35,22 @@ inputs:
     description: GHCR 命名空间，统计存储时使用
     default: ${{ github.repository }}
   artifact-key:
-    description: inventory 必填，用于加密报告与失败诊断
+    description: 盘点存储和汇总构建上传量时必填，用于认证及加密私有材料
     default: ''
   prepare-job:
     description: 调用 init 的任务名称
+    default: ''
+  round:
+    description: 已提交的构建轮次，提供时核对原快照并汇总复用率
+    default: ''
+  receipt-attempts:
+    description: 参与验收的平台及各自构建尝试
+    default: ''
+  public-key:
+    description: 核对原发布记录的可信公钥
+    default: ''
+  publish-job:
+    description: 统一发布任务名称，按执行尝试核对加密计量
     default: ''
   gc-job:
     description: 调用 gc 的任务名称
@@ -67,6 +79,7 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.github-token }}
         NIXCACHE_UPLOADS_DIR: ${{ runner.temp }}/upload-metrics
+        PUBLISH_JOB: ${{ inputs.publish-job }}
         PREPARE_JOB: ${{ inputs.prepare-job }}
         GC_JOB: ${{ inputs.gc-job }}
         BUILD_PREFIX: ${{ inputs.build-prefix }}
@@ -156,6 +169,29 @@ runs:
         path: ${{ runner.temp }}/inventory-diagnostic.enc
         retention-days: 7
         if-no-files-found: ignore
+
+    - name: 按原快照汇总参与平台的实际复用率
+      id: reuse
+      if: always() && inputs.kind == 'metrics' && inputs.round != '' && inputs.receipt-attempts != ''
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        ROUND: ${{ inputs.round }}
+        NIXCACHE_RECEIPT_ATTEMPTS: ${{ inputs.receipt-attempts }}
+        NIXCACHE_REPO: ${{ inputs.repo }}
+        NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
+        NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
+      run: bash "$GITHUB_ACTION_PATH/reuse.sh"
+    - name: 保存加密观测记录
+      if: always() && steps.reuse.outcome == 'success'
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-observation-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/observation.enc
+        retention-days: 30
+        if-no-files-found: warn
 
     # 以下步骤由 actions/report/cost-steps.mjs 生成
     - name: 汇总本阶段的匿名成本

@@ -1,4 +1,5 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { renderReuse } from '../report/format.mjs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 const { RUNNER_TEMP:dir, NIXCACHE_PREWARM:prewarm } = process.env;
@@ -23,8 +24,7 @@ try {
     } catch { missing.push(system); }
   }
   if (missing.length) console.log('::warning::本次发布有平台缺少匹配的观测记录。');
-  let renewal;
-  try { renewal = read('renewal-timing.json'); } catch { /* 旧材料没有单独计量 */ }
+  if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY,renderReuse({platforms,missing}));
   writeFileSync(join(dir,'observation.json'),JSON.stringify({measuredAt:new Date(frozen_at * 1000).toISOString(),
-    purpose:prewarm === 'true' ? 'prewarm' : 'regular',platforms,missing,renewal}),{mode:0o600});
+    purpose:prewarm === 'true' ? 'prewarm' : 'regular',platforms,missing}),{mode:0o600});
 } catch { process.exitCode = 1; }

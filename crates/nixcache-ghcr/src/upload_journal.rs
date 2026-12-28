@@ -1,6 +1,6 @@
 //! 按 HTTP 客户端实际消费的请求体计量；复用已有 blob 不产生记录，重试分别计量。
 use std::{
-    fmt,
+    env, fmt,
     fs::OpenOptions,
     io::{self, Write},
     path::Path,
@@ -17,7 +17,7 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream::BoxStream};
 use serde_json::to_string;
 
-use crate::TransportError;
+use crate::{ContentDigest, TransportError};
 
 #[derive(Clone)]
 pub(super) struct UploadJournal(Arc<Inner>);
@@ -70,14 +70,18 @@ impl UploadJournal {
     pub(super) fn wrap(
         &self,
         inner: BoxStream<'static, Result<Bytes, TransportError>>,
+        identity: Option<ContentDigest>,
     ) -> io::Result<BoxStream<'static, Result<Bytes, TransportError>>> {
         let id = format!(
             "{}-{}",
             self.0.prefix,
             self.0.sequence.fetch_add(1, Ordering::Relaxed)
         );
+        let extra = identity
+            .map(|digest| format!(r#","object":"{digest}""#))
+            .unwrap_or_default();
         if self
-            .write(&format!("{{\"event\":\"begin\",\"id\":\"{id}\"}}\n"))
+            .write(&format!("{{\"event\":\"begin\",\"id\":\"{id}\"{extra}}}\n"))
             .is_err()
         {
             eprintln!("警告：无法记录上传开始时间");
@@ -98,6 +102,9 @@ impl UploadJournal {
         &self,
         bytes: Bytes,
     ) -> io::Result<BoxStream<'static, Result<Bytes, TransportError>>> {
+        // 仅构建和统一发布显式启用。完整请求体的身份只允许写入随后加密的计量附件。
+        let identity = (env::var("NIXCACHE_PRIVATE_METRICS").as_deref() == Ok("true"))
+            .then(|| ContentDigest::from_bytes(&bytes));
         // 以 64 KB 切片，避免连接失败时把整块尚未消费的 NAR 误算为已交给 HTTP 客户端。
         let chunks = futures_util::stream::unfold((bytes, 0), |(bytes, offset)| async move {
             if offset == bytes.len() {
@@ -106,7 +113,7 @@ impl UploadJournal {
             let end = (offset + 64 * 1024).min(bytes.len());
             Some((Ok(bytes.slice(offset..end)), (bytes, end)))
         });
-        self.wrap(chunks.boxed())
+        self.wrap(chunks.boxed(), identity)
     }
 }
 struct CountingStream {
@@ -235,7 +242,7 @@ mod tests {
             Err(io::Error::other("断流").into()),
         ])
         .boxed();
-        let mut stream = journal.wrap(stream).unwrap();
+        let mut stream = journal.wrap(stream, None).unwrap();
         assert!(stream.next().await.unwrap().is_ok());
         assert!(stream.next().await.unwrap().is_err());
         drop(stream);

@@ -79,7 +79,7 @@ start_proxy() {
     NIXCACHE_INPUT_ID=$(<"$NIXCACHE_INPUT_ID_FILE")
     export NIXCACHE_BUILD_SESSION="$session"
     mkdir -p "$RUNNER_TEMP/nixcache-uploads"
-    export NIXCACHE_UPLOAD_JOURNAL="$RUNNER_TEMP/nixcache-uploads/stream.jsonl"
+    export NIXCACHE_PRIVATE_METRICS=true NIXCACHE_UPLOAD_JOURNAL="$RUNNER_TEMP/nixcache-uploads/stream.jsonl"
     set -- --build-targets "$NIXCACHE_BUILD_TARGETS" --build-session "$session" --signing-key-stdin
   elif [[ -n "$signing_key" ]]; then
     echo '只读代理不能接收签名密钥。' >&2

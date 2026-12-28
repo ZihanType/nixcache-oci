@@ -25,7 +25,7 @@ has() {
 }
 if [[ "${NIXCACHE_OBSERVE:-}" == true ]]; then
   mkdir -p nixcache-uploads
-  export NIXCACHE_UPLOAD_JOURNAL="$RUNNER_TEMP/nixcache-uploads/publish.jsonl"
+  export NIXCACHE_PRIVATE_METRICS=true NIXCACHE_UPLOAD_JOURNAL="$RUNNER_TEMP/nixcache-uploads/publish.jsonl"
   printf '{"event":"journal","version":1}\n' > "$NIXCACHE_UPLOAD_JOURNAL"
 fi
 if has "$record"; then
@@ -84,7 +84,6 @@ while read -r system; do
   mkdir "$system"
   if download "nixcache-receipt-$system-attempt-$attempt" "$RUNNER_TEMP/$system"; then
     if [[ -f $system/receipt-$system.enc ]]; then mv "$system/receipt-$system.enc" receipts/; fi
-    if [[ -f $system/sample-$system.enc ]]; then mv "$system/sample-$system.enc" .; fi
   fi
 done < <(jq -r 'keys[]' <<< "$NIXCACHE_RECEIPT_ATTEMPTS")
 nixcache publication prepare --receipts-dir receipts --output plan.enc --reason "$REASON" --round "$ROUND"

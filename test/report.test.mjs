@@ -83,3 +83,30 @@ test('公开上传报告拒绝把构建任务名中的配置或摘要当平台',
       {message:'未知构建平台'});
   }
 });
+
+test('统一发布和构建日志按实际尝试分别汇总，报告重复字节及生产快照开销', () => {
+  const name = 'nixcache-upload-publish-attempt-2';
+  assert.deepEqual(uploadNames([{artifacts:[{name}]}]),[name]);
+  const sources = expectedUploadSources([{name:'发布',run_attempt:2,conclusion:'success'}],{publishJob:'发布'});
+  assert.equal(sources[0].key,name);
+  const uploads = {bytes:8192,duplicateBytes:1024,indexBytes:2048,distinctBodies:3,
+    complete:true,issues:[],sources:[{...sources[0],complete:true,bytes:2048}]};
+  const report = renderUploadReport({uploads});
+  assert.match(report,/重复发送 1.00 KB/);
+  assert.match(report,/索引与账本 2.00 KB/);
+  assert.match(report,/去重后 3/);
+  assert.match(renderUploadReport({uploads:{...uploads,complete:false,duplicateBytes:null}}),/重复发送 未知/);
+});
+
+test('复用报告按平台排除探针与本地已有路径，未知来源保留在分母，空分母留空', async () => {
+  const { renderReuse } = await import('../actions/report/format.mjs');
+  const paths = ['private','local','other','unknown','probe'].map((source,i)=>({
+    id:'private-value-'+i, source, covered:i<=1, role:source==='probe'?'probe':'runtime', bytes:(i+1)*100
+  }));
+  const row = {system:'x86_64-linux',paths};
+  const summary = renderReuse({platforms:[row,{system:'aarch64-darwin',paths:paths.slice(4)}],missing:[]});
+  assert.match(summary,/x86_64-linux.*50.00%.*30.00%.*33.33%.*12.50%.*66.67%.*50.00%.*1/);
+  assert.match(summary,/aarch64-darwin.*未知/);
+  assert.doesNotMatch(summary,/private-value/);
+  assert.throws(()=>renderReuse({platforms:[{...row,system:'private-name'}],missing:[]}));
+});

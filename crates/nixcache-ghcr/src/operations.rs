@@ -4,15 +4,16 @@ use std::{
     fs::{File, OpenOptions},
     io::Write,
     sync::{Mutex, OnceLock},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http::Method;
 use nixcache_core::metadata::{D1_HEADER, D1Cost, Route};
 use reqwest::{Error, RequestBuilder, Response};
-use serde_json::{from_slice, json, to_vec};
+use serde_json::{Value, from_slice, json, to_vec};
 use sha2::{Digest, Sha256};
+use tokio::time::sleep;
 
 fn journal() -> Option<&'static Mutex<File>> {
     static JOURNAL: OnceLock<Option<Mutex<File>>> = OnceLock::new();
@@ -88,6 +89,27 @@ async fn send(
         from_slice::<D1Cost>(header.as_bytes()).ok()
     });
     let event = json!({"at":started, "ms":clock.elapsed().as_millis(), "kind":kind, "route":route, "retry":retry, "key":key, "status":status, "d1":d1});
+    write(file, event);
+    result
+}
+
+// 只有真正等待后才计入退避，区分重试和等待已提交标签可见等其他显式等待。
+pub async fn pause(delay: Duration, retry: bool) {
+    let at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|t| t.as_millis());
+    let clock = Instant::now();
+    sleep(delay).await;
+    if let Some(file) = journal() {
+        write(
+            file,
+            json!({"at":at, "ms":clock.elapsed().as_millis(), "kind":"wait", "retry":retry}),
+        );
+    }
+}
+
+fn write(file: &Mutex<File>, event: Value) {
     if let Ok(mut bytes) = to_vec(&event) {
         bytes.push(b'\n');
         if !file
@@ -97,5 +119,4 @@ async fn send(
             eprintln!("警告：远端计量不完整");
         }
     }
-    result
 }

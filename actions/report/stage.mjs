@@ -23,7 +23,8 @@ try {
     const rows = ['### '+names[stage]+' · 第 '+metric.attempt+' 次尝试',
       (metric.success?'用时 ':'未成功，已用时 ')+ms(metric.elapsedMs)+'。'];
     if (stage==='freeze') {
-      const renewal = optional(join(dir,'renewal-timing.json'));
+      // 公共工作流在首次汇总平台作业前记录边界，含策略查询、交付计划和回读提交。
+      const renewal = optional(join(dir,'publication-start.json'));
       metric.roundMs = duration(renewal?.attempt===metric.attempt ? renewal.startedAtMs : null,now);
       rows.push('统一发布 '+ms(metric.roundMs)+'。');
     }

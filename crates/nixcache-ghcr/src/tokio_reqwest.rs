@@ -17,13 +17,12 @@ use futures_util::{
 };
 use http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_LENGTH};
 use reqwest::{Body, Client, redirect::Policy};
-use tokio::time::sleep;
 
 use crate::{
     MetadataCacheStats, OciClient, OciError, OciReadLimits, OciTransport, RegistryCredentials,
     TransportError, check_content_length, collect_limited,
     metadata_cache::{MetadataDiskCache, RequestKind},
-    operations::registry,
+    operations::{pause, registry},
     upload_journal::UploadJournal,
 };
 
@@ -191,7 +190,7 @@ impl ReqwestTransport {
                 _ => return result,
             };
             // 临时错误最多重读两次，Retry-After 以秒计并限制为十秒。
-            sleep(Duration::from_secs(wait)).await;
+            pause(Duration::from_secs(wait), true).await;
         }
     }
 
@@ -314,10 +313,12 @@ impl OciTransport for ReqwestTransport {
         self.metadata_cache.as_ref().map(|cache| cache.stats())
     }
 
-    fn metadata_retry(&self, delay: Duration) {
+    async fn retry_after(&self, delay: Duration) {
         if let Some(cache) = &self.metadata_cache {
             cache.retry(delay);
+            cache.wait(delay);
         }
+        pause(delay, true).await;
     }
 
     fn retries_get_internally(&self) -> bool {
@@ -447,7 +448,7 @@ impl OciTransport for ReqwestTransport {
         if let Some(cache) = &self.metadata_cache {
             cache.wait(duration);
         }
-        sleep(duration).await;
+        pause(duration, false).await;
     }
 }
 
