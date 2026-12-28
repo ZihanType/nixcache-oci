@@ -13,7 +13,6 @@ pub mod nix;
 pub mod options;
 pub mod production;
 mod progress;
-pub mod publish;
 mod receipt;
 pub mod recovery;
 pub mod report;

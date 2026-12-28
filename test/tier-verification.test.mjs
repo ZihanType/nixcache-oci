@@ -6,18 +6,18 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { checkSpace, level, render } from '../actions/verify/summary.mjs';
 
-test('只有普通和当天已验收的发布可以走轻量', () => {
+test('只有普通和当天已验收的发布可以走增量', () => {
   for (const reason of ['manual','rollout','bootstrap','history','catchup','daily']) {
     assert.equal(level(reason),'full');
   }
-  for (const reason of ['regular','covered']) assert.equal(level(reason),'light');
+  for (const reason of ['regular','covered']) assert.equal(level(reason),'incremental');
   for (const reason of [null,'skip','constructor']) assert.throws(()=>level(reason));
 });
 
-test('轻量不清盘，完整仅在估算不足时清理并复查', () => {
+test('增量不清盘，完整仅在估算不足时清理并复查', () => {
   let count = 0;
   const clean = () => { count++; };
-  assert.equal(checkSpace('light',100,()=>1,clean),false);
+  assert.equal(checkSpace('incremental',100,()=>1,clean),false);
   assert.equal(checkSpace('full',100,()=>2**32,clean),false);
   assert.equal(count,0);
   assert.equal(checkSpace('full',100,()=>count ? 2**32 : 0,clean),true);
@@ -27,7 +27,7 @@ test('轻量不清盘，完整仅在估算不足时清理并复查', () => {
 });
 
 test('摘要只输出筛选后的级别、汇总值和固定原因', () => {
-  const stats = { level:'light',reason:'covered',archives:2,privateCount:6,snapshotMs:1,
+  const stats = { level:'incremental',reason:'covered',archives:2,privateCount:6,snapshotMs:1,
     privatePaths:8,blobChecks:6,manifestChecks:6,
     platforms:2,partialPlatforms:0,dependencyOnly:[],
     headsMs:3,streamMs:8,streamBytes:1024,probeMs:6,runtimeMs:0,proxyBytes:1024,
@@ -36,7 +36,7 @@ test('摘要只输出筛选后的级别、汇总值和固定原因', () => {
   assert.match(summary,/2.00 KiB/);
   assert.match(summary,/8 条路径，6 份归档/);
   assert.match(summary,/正文 6 次，受控清单 6 次/);
-  assert.match(summary,/轻量/);
+  assert.match(summary,/增量/);
   assert.match(summary,/1.23 秒/);
   assert.doesNotMatch(summary,/private-marker/);
   const partial = {...stats,partialPlatforms:2,dependencyOnly:['linux','darwin']};

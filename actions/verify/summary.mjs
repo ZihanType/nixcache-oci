@@ -12,7 +12,7 @@ const reasons = {
 
 export function level(reason) {
   if (!Object.hasOwn(reasons, reason)) throw Error('无法确认原验收级别');
-  return ['regular','covered'].includes(reason) ? 'light' : 'full';
+  return ['regular','covered'].includes(reason) ? 'incremental' : 'full';
 }
 
 function number(n) {
@@ -21,7 +21,7 @@ function number(n) {
 }
 
 export function checkSpace(mode, peak, free, clean) {
-  if (mode === 'light') return false;
+  if (mode === 'incremental') return false;
   if (mode !== 'full') throw Error('无效验收级别');
   // 平台串行，以最大未压缩闭包估算，并为临时文件和元数据预留 1 GiB。
   const needed = number(peak) + 1024**3;
@@ -51,16 +51,16 @@ export function render(s, totalMs) {
     '| 平台探针验证 | '+time(s.probeMs)+' |',
     only === platforms ? '| 运行时闭包 | 没有成功的系统根产物，无需恢复 |' :
     s.level === 'full' ? '| 运行时闭包恢复及验证 | '+time(s.runtimeMs)+' |' :
-      '| 新上传运行时归档验证 | '+time(s.streamMs)+' |',
+      '| 运行时变化归档验证 | '+time(s.streamMs)+' |',
     '| 校验归档 | '+number(s.archives)+' 个 |',
   ];
   return [
     '### 原始快照验收','', '| 项目 | 结果 |','|---|---:|',
-    '| 验收级别 | '+(s.level === 'full' ? '完整' : '轻量')+' |',
+    '| 验收级别 | '+(s.level === 'full' ? '完整' : '增量')+' |',
     '| 选择原因 | '+reasons[s.reason]+' |',
     '| 验收范围 | '+platforms+' 个平台，其中 '+s.partialPlatforms+' 个构建未完成，'+only+' 个仅有构建依赖 |',
     '| 原始快照检查 | '+time(s.snapshotMs)+' |',
-    '| 各平台私有路径合计与归档去重 | '+number(s.privatePaths)+' 条路径，'+number(s.privateCount)+' 份归档 |',
+    '| 去重后的私有路径与归档 | '+number(s.privatePaths)+' 条路径，'+number(s.privateCount)+' 份归档 |',
     '| 私有归档检查 | 正文 '+number(s.blobChecks)+' 次，受控清单 '+number(s.manifestChecks)+' 次，'+time(s.headsMs)+' |',
     ...outcome,
     '| 归档实际下载量 | '+bytes(number(s.streamBytes)+number(s.proxyBytes))+' |',

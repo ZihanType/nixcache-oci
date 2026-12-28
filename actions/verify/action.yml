@@ -13,9 +13,6 @@ inputs:
   round:
     description: 首次冻结的实际构建轮次
     required: true
-  metadata-url:
-    description: 受信元数据服务
-    required: true
   receipt-attempts:
     description: 原发布各参与平台的构建尝试编号，与发布时的 JSON 对象一致
     required: true
@@ -42,7 +39,6 @@ runs:
       env:
         ROUND: ${{ inputs.round }}
         NIXCACHE_RECEIPT_ATTEMPTS: ${{ inputs.receipt-attempts }}
-        NIXCACHE_METADATA_URL: ${{ inputs.metadata-url }}
         NIXCACHE_REPO: ${{ inputs.repo }}
         NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
         NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}

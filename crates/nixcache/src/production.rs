@@ -1,6 +1,6 @@
 //! 全局生产快照。所有读取和后续写入都以同一份已提交的 OCI 清单为准。
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -11,6 +11,7 @@ use nixcache_core::{
     signature::nix32, timestamp::precise_offset, validate_store_path,
 };
 use nixcache_ghcr::{ContentDigest, OciClient, OciImageManifest, OciTransport};
+use serde::{Deserialize, Serialize};
 use time::UtcDateTime;
 
 use crate::{
@@ -33,9 +34,16 @@ pub struct Production {
     ledger: UploadLedger,
 }
 
+/// 计划与验收快照持有同一份生产清单，不在提交或重试时重选归档。
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Prepared {
-    previous: String,
-    body: String,
+    pub(crate) previous: String,
+    pub(crate) body: String,
+    pub(crate) digest: String,
+    pub(crate) frozen_at: i64,
+    pub(crate) selected: BTreeMap<StoreHash, IndexEntry>,
+    pub(crate) changed: BTreeSet<StoreHash>,
 }
 
 impl Production {
@@ -89,6 +97,7 @@ impl Production {
         } = self;
         let mut entries = Arc::unwrap_or_clone(entries);
         let mut dirty = HashSet::new();
+        let mut changed = BTreeSet::new();
         for uploaded in uploads {
             let hash = uploaded.store_hash;
             let entry = uploaded.index_entry;
@@ -121,6 +130,7 @@ impl Production {
             }
             ledger.retired_paths.remove(&uploaded.manifest_digest);
             dirty.insert(hash.shard_id());
+            changed.insert(hash.clone());
             entries.insert(hash, Arc::new(entry));
         }
 
@@ -151,6 +161,15 @@ impl Production {
             now,
         )?;
         check_ledger_and_references(&ledger, &entries)?;
+        let selected = observed
+            .iter()
+            .map(|hash| {
+                let entry = entries
+                    .get(hash)
+                    .ok_or_else(|| invalid("续期路径缺少已选归档"))?;
+                Ok::<_, BuilderError>((hash.clone(), entry.as_ref().clone()))
+            })
+            .collect::<Result<_, _>>()?;
         let ledger = oci.retention().write_ledger(&ledger).await?;
         let body = if dirty.is_empty() {
             // 保留原始描述符，纯续期不会因编码器或压缩实现更新而重写任何索引层。
@@ -198,6 +217,10 @@ impl Production {
         };
         Ok(Prepared {
             previous: digest,
+            digest: ContentDigest::from_bytes(body.as_bytes()).to_string(),
+            frozen_at: now.unix_timestamp(),
+            selected,
+            changed,
             body,
         })
     }
@@ -206,7 +229,7 @@ impl Production {
 impl Prepared {
     /// 写任务在工作流中互斥。提交前再次确认当前生产入口，防止使用过期的计划覆盖新发布。
     pub async fn commit<T: OciTransport + Clone>(
-        self,
+        &self,
         oci: &OciClient<T>,
     ) -> Result<(), BuilderError> {
         check_private_package(oci).await?;

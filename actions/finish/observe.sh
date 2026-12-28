@@ -2,6 +2,9 @@
 set -euo pipefail
 umask 077
 trap 'echo "::warning::观测记录不完整，不影响发布结果。"' ERR
+unset NIXCACHE_SYSTEM NIXCACHE_INPUT_ID
+trap 'rm -f "$RUNNER_TEMP/publication.json"' EXIT
+nixcache artifact open snapshot "$RUNNER_TEMP/snapshot.enc" "$RUNNER_TEMP/publication.json"
 IFS=, read -ra systems <<< "$NIXCACHE_EXPECT_SYSTEMS"
 for system in "${systems[@]}"; do
   [[ "$system" =~ ^[a-z0-9_]+-[a-z0-9_]+$ ]]

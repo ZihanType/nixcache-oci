@@ -1,12 +1,12 @@
 // 计量只读可信 Runner 上的本次事件，缺少边界时保留未知，不影响缓存操作。
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { duration, ms, operations, optional, ghcrRows, remoteRows } from './performance.mjs';
+import { duration, ms, operations, optional, ghcrRows } from './performance.mjs';
 
 const [, , stage, operation, status] = process.argv;
 const { RUNNER_TEMP:dir, GITHUB_STEP_SUMMARY:summary, GITHUB_RUN_ATTEMPT:attempt } = process.env;
-const names = {proxy:'代理启动',receipt:'回执加密和上传',renewal:'回执核对和统一续期',
-  freeze:'冻结快照',restore:'只读恢复快照',verify:'验收'};
+const names = {proxy:'代理启动',receipt:'回执加密和上传',renewal:'回执核对和发布准备',
+  freeze:'提交生产快照',restore:'只读恢复快照',verify:'验收'};
 const now = Date.now();
 try {
   if (!Object.hasOwn(names,stage)) throw new Error();
@@ -25,9 +25,9 @@ try {
     if (stage==='freeze') {
       const renewal = optional(join(dir,'renewal-timing.json'));
       metric.roundMs = duration(renewal?.attempt===metric.attempt ? renewal.startedAtMs : null,now);
-      rows.push('整轮续期及冻结 '+ms(metric.roundMs)+'。');
+      rows.push('统一发布 '+ms(metric.roundMs)+'。');
     }
-    if (remote) rows.push(remoteRows(metric));
+    if (remote) rows.push(ghcrRows(metric));
     if (stage==='receipt') {
       const build = optional(join(dir,'reuse-evidence.json'));
       metric.deliveryMs = metric.success ? duration(build?.finishedAtMs,now) : null;

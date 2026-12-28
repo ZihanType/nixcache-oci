@@ -73,6 +73,8 @@ pub enum Artifact {
 #[derive(Clone, Copy, Debug, ValueEnum, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Purpose {
     Receipt,
+    Plan,
+    PreparationFailure,
     Snapshot,
     Backup,
     Sample,
@@ -294,14 +296,22 @@ pub(crate) fn open_backup(
     Ok(Zeroizing::new(body.to_vec()))
 }
 
-pub(crate) fn seal_snapshot(path: &Path, body: &[u8]) -> Result<()> {
-    write_new(path, &seal(&keys::ci()?, &snapshot_context()?, body)?)
+pub(crate) fn seal_round(path: &Path, purpose: Purpose, round: u64, body: &[u8]) -> Result<()> {
+    let mut context = snapshot_context()?;
+    if context.target.is_none() || round == 0 || round > context.attempt {
+        return Err("轮次或仓库不符".into());
+    }
+    context.purpose = purpose;
+    context.attempt = round;
+    write_new(path, &seal(&keys::ci()?, &context, body)?)
 }
 
-pub(crate) fn open_snapshot(path: &Path, round: u64) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn open_round(path: &Path, purpose: Purpose, round: u64) -> Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(fs::read(path)?);
     let (context, body) = open_context(&keys::ci()?, &mut bytes)?;
-    if !snapshot_context()?.accepts(&context) || context.attempt != round {
+    let mut expected = snapshot_context()?;
+    expected.purpose = purpose;
+    if expected.target.is_none() || !expected.accepts(&context) || context.attempt != round {
         return Err("快照附件来源不符".into());
     }
     Ok(Zeroizing::new(body.to_vec()))
@@ -378,6 +388,9 @@ pub fn run(command: Artifact) -> Result<()> {
             input,
             output,
         } => {
+            if matches!(purpose, Purpose::Plan | Purpose::Snapshot) {
+                return Err("计划和发布记录只能由统一发布任务生成".into());
+            }
             let bytes = Zeroizing::new(fs::read(input)?);
             write_new(
                 &output,

@@ -9,10 +9,8 @@ use nixcache::{
     init::{check_private_package, initialize_cache},
     inventory::{self, probe},
     list::run_list,
-    metadata::MetadataClient,
     metrics,
     options::{CliError, OciTargetArgs},
-    publish::check_round,
     recovery, report,
     retention::run_retained_gc,
     reuse_mode, round, server, snapshot,
@@ -62,10 +60,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
             | Commands::Usage(_)
             | Commands::Gc(_)
             | Commands::Capture { .. }
-            | Commands::FinishRound { .. }
+            | Commands::Publication(_)
             | Commands::Snapshot(_)
-            | Commands::PublishStatus { .. }
-            | Commands::PublishClose { .. }
             | Commands::List(_)
             | Commands::Probe { .. }
             | Commands::Proxy(_)
@@ -140,20 +136,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let (repo, registry, credentials) = oci.authenticated(&auth).await?;
             initialize_cache(&registry, &repo, credentials).await?;
         }
-        Commands::PublishClose {
-            input_id_file,
-            cancel,
-        } => {
-            MetadataClient::from_actions(&input_id_file)?
-                .close_round(cancel)
-                .await?;
-        }
-        Commands::PublishStatus {
-            input_id_file,
-            diagnostics,
-        } => {
-            check_round(&input_id_file, diagnostics.as_deref()).await?;
-        }
         #[cfg(feature = "test-ghcr")]
         Commands::SnapshotFixture {
             oci,
@@ -180,20 +162,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         } => {
             server::capture(&build_session, &build_json, &output_receipt).await?;
         }
-        Commands::FinishRound {
-            input_id_file,
-            receipts_dir,
-            diagnostics,
-            target,
-        } => {
-            round::finish(
-                &input_id_file,
-                &receipts_dir,
-                diagnostics.as_deref(),
-                target,
-            )
-            .await?;
-        }
+        Commands::Publication(operation) => round::run(operation).await?,
         Commands::Snapshot(operation) => snapshot::run(operation).await?,
         Commands::List(args) => {
             let (repo, registry) = args.oci.resolve()?;

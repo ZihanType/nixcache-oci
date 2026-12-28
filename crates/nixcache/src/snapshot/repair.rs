@@ -4,7 +4,7 @@ use std::{collections::HashMap, path::Path};
 use nixcache_core::{
     IndexEntry, NarDigest,
     metadata::{
-        ArchiveProof, Private, RecoveredOperation as Recheck,
+        ArchiveProof, BuildIdentity, Private, RecoveredOperation as Recheck,
         RepairOperation::{Check, ClaimRetry, Isolate, Release},
         RepairReport, SnapshotRequest, verified_content,
     },
@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{from_slice, to_string};
 
 use super::{
-    AuthTokenArgs, Env, Evidence, ManagedArchive, Materials, MetadataClient, OciTargetArgs, Result,
+    AuthTokenArgs, Env, Evidence, ManagedArchive, Materials, OciTargetArgs, Result,
     archives::verify_uploaded,
     check_private_package,
     checks::{
@@ -131,14 +131,15 @@ pub(super) async fn confirm(
     let raw = open_repair(input, Purpose::Snapshot, run, evidence.round)?;
     let materials: Materials = from_slice(&raw)?;
     let round = &materials.round;
-    let mut identity =
-        MetadataClient::from_input(round.input.as_bytes(), materials.source_ref.clone())?
-            .identity()
-            .clone();
-    identity.run_id = run.to_string();
-    identity.run_attempt = attempt.to_string();
-    let renewed_at = round.renewed_at;
-    let snapshot = materials.check(None, Some(&evidence)).await?;
+    let identity = BuildIdentity {
+        repo: round.repo.clone(),
+        run_id: run.to_string(),
+        run_attempt: attempt.to_string(),
+        input_hash: BuildIdentity::input_hash(round.input.as_bytes()),
+        source_ref: materials.source_ref.clone(),
+    };
+    let renewed_at = materials.prepared.frozen_at;
+    let snapshot = materials.check(Some(&evidence)).await?;
     if evidence.repo != snapshot.evidence.repo
         || evidence.level != snapshot.evidence.level
         || evidence.faults.is_empty()

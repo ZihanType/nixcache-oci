@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 const { RUNNER_TEMP:dir, NIXCACHE_PREWARM:prewarm } = process.env;
 const read = name => JSON.parse(readFileSync(join(dir,name)));
 try {
-  const {receipts,renewed_at} = read('round.json');
+  const {round:{receipts},prepared:{frozen_at}} = read('publication.json');
   const platforms = [], missing = [];
   for (const raw of Object.values(receipts)) {
     const digest='sha256:'+createHash('sha256').update(raw).digest('hex');
@@ -25,6 +25,6 @@ try {
   if (missing.length) console.log('::warning::本次发布有平台缺少匹配的观测记录。');
   let renewal;
   try { renewal = read('renewal-timing.json'); } catch { /* 旧材料没有单独计量 */ }
-  writeFileSync(join(dir,'observation.json'),JSON.stringify({measuredAt:new Date(renewed_at * 1000).toISOString(),
+  writeFileSync(join(dir,'observation.json'),JSON.stringify({measuredAt:new Date(frozen_at * 1000).toISOString(),
     purpose:prewarm === 'true' ? 'prewarm' : 'regular',platforms,missing,renewal}),{mode:0o600});
 } catch { process.exitCode = 1; }

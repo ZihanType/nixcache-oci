@@ -1,8 +1,7 @@
-//! 冻结后的验收来源是经过附件认证、D1 摘要和逐路径签名核对的原始回执。
+//! 冻结后的验收来源是经过附件认证、原生产清单摘要和逐路径签名核对的原始回执。
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     error::Error,
-    fs,
     path::{Path, PathBuf},
     result,
     time::Instant,
@@ -19,39 +18,30 @@ use nixcache_core::{
 };
 use nixcache_ghcr::create_tokio_reqwest_client;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, from_slice, from_str, json, to_vec};
+use serde_json::{Value, from_slice, json, to_vec};
+use time::{Duration, UtcDateTime};
 
 use self::{
     archives::{Downloads, Selection},
     checks::{Evidence, ManagedArchive},
 };
 use crate::{
-    artifact::{open_snapshot, seal_diagnostic, seal_snapshot},
+    artifact::{Purpose, open_round, seal_diagnostic},
     env::Env,
     init::check_private_package,
-    metadata::{MaintenanceClient, MetadataClient},
-    nix::CaptureMode,
+    metadata::MaintenanceClient,
     options::{AuthTokenArgs, OciTargetArgs},
-    receipt::{Submission, check_content, content, fingerprint, official_signature, trust},
-    round::Round,
+    receipt::{
+        PrivateCandidate, Submission, check_content, check_entry, content, fingerprint,
+        official_signature, trust,
+    },
+    round::{Plan as Materials, digest},
 };
 
 type Result<T> = result::Result<T, Box<dyn Error>>;
 
 #[derive(Debug, Subcommand)]
 pub enum Operation {
-    /// 冻结已续期的轮次，保存独立加密的验收附件
-    Freeze {
-        #[arg(long)]
-        input: PathBuf,
-        #[arg(long)]
-        output: PathBuf,
-        #[arg(long)]
-        reason: Reason,
-        /// 所有预期平台。无完整回执的仍算入整轮失败判定
-        #[arg(long, value_delimiter = ',')]
-        systems: Vec<String>,
-    },
     /// 从原始快照只读验收，摘要仅输出统计值
     Verify {
         #[arg(long)]
@@ -110,20 +100,9 @@ pub enum Reason {
 }
 
 impl Reason {
-    fn full(self) -> bool {
+    pub(crate) fn full(self) -> bool {
         !matches!(self, Self::Regular | Self::Covered)
     }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Materials {
-    round: Round,
-    source_ref: Option<String>,
-    expected: BTreeSet<String>,
-    reason: Reason,
-    // 完整验收还要固定官方路径的压缩归档身份，重试不能重新选择 narinfo。
-    official: BTreeMap<StoreHash, String>,
 }
 
 struct Snapshot {
@@ -138,20 +117,38 @@ struct Snapshot {
 }
 
 impl Materials {
-    async fn check(mut self, output: Option<&Path>, repair: Option<&Evidence>) -> Result<Snapshot> {
-        let freeze = output.is_some();
+    pub(crate) async fn validate(&self) -> Result<()> {
+        self.check(None).await.map(drop)
+    }
+
+    async fn check(&self, repair: Option<&Evidence>) -> Result<Snapshot> {
         let round = &self.round;
-        let metadata = MetadataClient::from_input(round.input.as_bytes(), self.source_ref.clone())?;
-        let id = metadata.identity();
-        if id.repo != round.repo
+        let frozen_at = self.prepared.frozen_at;
+        let start = UtcDateTime::from_unix_timestamp(frozen_at)?;
+        let now = UtcDateTime::now();
+        // 独立验收只在第一次冻结后的 24 小时内有效，补写记录不会更改这个时间。
+        if now < start || now - start >= Duration::hours(24) {
+            return Err("验收窗口已过期".into());
+        }
+        if Env::get("NIXCACHE_REPO").is_none_or(|repo| !repo.eq_ignore_ascii_case(&round.repo))
             || round.run == 0
-            || round.run != repair.map_or(id.run_id.parse()?, |e| e.run)
+            || round.run
+                != repair.map_or(
+                    Env::parse("GITHUB_RUN_ID").ok_or("缺少运行编号")?,
+                    |e| e.run,
+                )
             || round.attempt == 0
-            || round.attempt > repair.map_or(id.run_attempt.parse()?, |e| e.round)
-            || (freeze && round.attempt.to_string() != id.run_attempt)
-            || round.renewed_at <= 0
+            || round.attempt
+                > repair.map_or(
+                    Env::parse("GITHUB_RUN_ATTEMPT").ok_or("缺少尝试编号")?,
+                    |e| e.round,
+                )
+            || round.input.is_empty()
             || round.receipts.is_empty()
             || round.receipts.keys().ne(round.attempts.keys())
+            || round.receipts.keys().ne(round.digests.keys())
+            || self.prepared.digest != digest(&self.prepared.body)
+            || self.prepared.digest == self.prepared.previous
             || self
                 .expected
                 .iter()
@@ -160,71 +157,75 @@ impl Materials {
             return Err("轮次、来源或平台不符".into());
         }
         let key = trust(None).await?;
-        let mut entries = HashMap::new();
+        let entries = &self.prepared.selected;
         let mut archives = BTreeMap::new();
-        let mut private_paths = 0;
         let mut incoming = HashMap::new();
-        let mut sources = HashMap::new();
         let mut probes = HashSet::new();
         let mut submissions = Vec::new();
         for (system, body) in &round.receipts {
-            let submission: Submission = from_str(body)?;
-            submission.validate(&key)?;
-            let receipt = &submission.receipt;
-            let capture = &submission.capture;
             let attempt = round.attempts[system];
             if !self.expected.contains(system)
-                || attempt == 0
-                || attempt > round.attempt
-                || capture.attempt != Some(attempt)
-                || capture.input.as_ref() != Some(&round.input)
-                || receipt.origin.as_ref().and_then(|o| o.run_id) != Some(round.run)
-                || receipt.origin.as_ref().and_then(|o| o.run_attempt) != Some(attempt)
-                || receipt.system.as_str() != system
-                || receipt.repo != round.repo
-                || capture.build_json_mode != Some(CaptureMode::BuildClosure)
-                || !probes.insert(capture.probe.clone().ok_or("缺少验收探针")?)
+                || self.selection.get(system) != Some(&attempt)
+                || round.digests[system] != digest(body)
             {
-                return Err("回执来源或探针不符".into());
+                return Err("回执摘要或选择范围不符".into());
             }
+            let mut submission = round.submission(system, attempt, body, &key)?;
+            let capture = &mut submission.capture;
+            if !probes.insert(capture.probe.clone().ok_or("缺少验收探针")?) {
+                return Err("验收探针重复".into());
+            }
+            // 加密原件保留各平台实际上传结果，验收只使用统一提交选中的路径和归档。
             for item in &capture.paths {
                 let hash = validate_store_path(&item.path)?;
-                check_content(&mut incoming, &hash, &content(item)?)?;
-                let private = capture.private.contains_key(&hash);
-                if sources
-                    .insert(hash, private)
-                    .is_some_and(|was| was != private)
-                {
-                    return Err("不同平台对同一路径指定了不同来源".into());
-                }
-            }
-            private_paths += capture.private.len();
-            for (hash, stored) in &capture.private {
-                // 同一路径在不同平台的回执可能有不同保留时间，受控清单却必须完全一致。
-                let archive = ManagedArchive {
-                    compressed_size: stored.entry.narinfo_meta.file_size.ok_or("缺少压缩大小")?,
-                    manifest_digest: stored.manifest_digest.clone(),
-                };
-                let digest = &stored.entry.nar_digest;
-                if archives.get(digest).is_some_and(|prior| prior != &archive) {
-                    return Err("共享归档大小或受控清单不一致".into());
-                }
-                archives.insert(digest.clone(), archive);
-                if entries
-                    .insert(hash.clone(), stored.entry.clone())
-                    .is_some_and(|old| old != stored.entry)
-                {
-                    return Err("原始私有归档不一致".into());
+                let message = content(item)?;
+                check_content(&mut incoming, &hash, &message)?;
+                if let Some(entry) = entries.get(&hash) {
+                    check_entry(entry, &message, &key, submission.receipt.system)?;
+                    let proof = entry.manifest.as_ref().ok_or("缺少受控清单")?;
+                    let archive = ManagedArchive {
+                        compressed_size: entry.narinfo_meta.file_size.ok_or("缺少压缩大小")?,
+                        manifest_digest: proof.digest.clone(),
+                    };
+                    if archives
+                        .get(&entry.nar_digest)
+                        .is_some_and(|prior: &ManagedArchive| {
+                            prior.compressed_size != archive.compressed_size
+                        })
+                    {
+                        return Err("共享归档大小不符".into());
+                    }
+                    archives.insert(entry.nar_digest.clone(), archive);
+                    let staged = self.prepared.changed.contains(&hash);
+                    capture.private.insert(
+                        hash,
+                        PrivateCandidate {
+                            entry: entry.clone(),
+                            manifest_digest: proof.digest.clone(),
+                            staged,
+                        },
+                    );
+                } else if capture.private.contains_key(&hash) {
+                    return Err("原提交缺少私有路径".into());
                 }
             }
             submissions.push(submission);
+        }
+        if entries.keys().any(|hash| !incoming.contains_key(hash))
+            || self
+                .prepared
+                .changed
+                .iter()
+                .any(|hash| !entries.contains_key(hash))
+        {
+            return Err("选定归档超出捕获范围".into());
         }
         let mut selection = Selection::default();
         for submission in &submissions {
             selection.include(submission)?;
         }
         let full = self.reason.full();
-        let downloads = selection.select(&entries, full)?;
+        let downloads = selection.select(entries, full)?;
         let mut official = HashMap::new();
         let mut required = BTreeSet::new();
         if full {
@@ -236,9 +237,6 @@ impl Materials {
                     }
                 }
             }
-        }
-        if freeze {
-            self.official = cache::official_archives(&required).await?;
         }
         if required.iter().ne(self.official.keys()) {
             return Err("官方归档范围不符".into());
@@ -260,28 +258,14 @@ impl Materials {
             }
             official.insert(hash.clone(), info);
         }
-        // 原回执保存完整字节，其他映射使用固定的排序，重交相同材料具有相同摘要。
-        let raw = to_vec(&self)?;
-        if let Some(output) = output {
-            seal_snapshot(output, &raw)?;
+        let snapshot_digest = BuildIdentity::input_hash(&to_vec(self)?);
+        if repair.is_some_and(|e| {
+            e.snapshot_digest != snapshot_digest
+                || e.round != round.attempt
+                || e.frozen_at != frozen_at
+        }) {
+            return Err("诊断与快照不符".into());
         }
-        let snapshot_digest = BuildIdentity::input_hash(&raw);
-        // 修复身份不申请构建令牌。Worker 在处理修复请求时独立核实原轮次、摘要和窗口。
-        let frozen_at = if let Some(evidence) = repair {
-            if evidence.snapshot_digest != snapshot_digest || evidence.round != round.attempt {
-                return Err("诊断与快照不符".into());
-            }
-            evidence.frozen_at
-        } else {
-            metadata
-                .snapshot(
-                    round.attempt,
-                    round.renewed_at,
-                    snapshot_digest.clone(),
-                    freeze,
-                )
-                .await?
-        };
         let partial = submissions
             .iter()
             .filter(|s| s.capture.partial.is_some())
@@ -295,7 +279,7 @@ impl Materials {
             .peak_bytes
             .checked_add(downloads.shared_bytes)
             .ok_or("验收空间估计溢出")?;
-        let level = if full { "full" } else { "light" };
+        let level = if full { "full" } else { "incremental" };
         let stats = json!({
             "reason": self.reason,
             "level": level,
@@ -307,7 +291,8 @@ impl Materials {
             "failed": round.failed,
             "peakBytes": peak_bytes,
             "archives": downloads.count(),
-            "privatePaths": private_paths,
+            "privatePaths": entries.len(),
+            "changed": self.prepared.changed.len(),
             "privateCount": archives.len(),
             "dependencyOnly": dependency_only,
             "complete": !round.failed && partial == 0 && submissions.len() == self.expected.len(),
@@ -381,35 +366,16 @@ impl Snapshot {
 }
 
 async fn restore(input: &Path, round: u64) -> Result<Snapshot> {
-    let raw = open_snapshot(input, round)?;
+    let raw = open_round(input, Purpose::Snapshot, round)?;
     let materials: Materials = from_slice(&raw)?;
     if materials.round.attempt != round {
         return Err("快照轮次不符".into());
     }
-    materials.check(None, None).await
+    materials.check(None).await
 }
 
 async fn execute(operation: Operation) -> Result<()> {
     match operation {
-        Operation::Freeze {
-            input,
-            output,
-            reason,
-            systems,
-        } => {
-            let expected = systems.iter().cloned().collect::<BTreeSet<_>>();
-            if expected.len() != systems.len() {
-                return Err("重复平台".into());
-            }
-            let materials = Materials {
-                round: from_slice(&fs::read(input)?)?,
-                expected,
-                source_ref: Env::get("NIXCACHE_SOURCE_REF"),
-                reason,
-                official: BTreeMap::new(),
-            };
-            materials.check(Some(&output), None).await?;
-        }
         Operation::Verify {
             input, round, auth, ..
         } => {

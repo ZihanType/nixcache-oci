@@ -29,6 +29,9 @@ check_build() {
     python3 test/cache-e2e.py "$NIXCACHE_BIN" "--$suite"
   done
 }
+if [[ ${1:-} == --publication ]]; then
+  exec python3 test/cache-e2e.py "$NIXCACHE_BIN" --publication
+fi
 if [[ ${1:-} == --build ]]; then
   check_build
   exit 0
@@ -44,3 +47,4 @@ if [[ ${1:-} == --ghcr-snapshot ]]; then
 fi
 python3 test/cache-e2e.py "$NIXCACHE_BIN" --personal
 check_build
+python3 test/cache-e2e.py "$NIXCACHE_BIN" --publication

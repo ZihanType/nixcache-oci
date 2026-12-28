@@ -15,6 +15,7 @@ function runner(t, action) {
     GITHUB_OUTPUT:join(dir,'output'), GITHUB_REPOSITORY:'owner/test',
     GITHUB_RUN_ID:'101', GITHUB_RUN_ATTEMPT:'2', GITHUB_ACTION_PATH:resolve('actions',action),
     NIXCACHE_EXPECT_SYSTEMS:'x86_64-linux', NIXCACHE_OBSERVE:'true',
+    PUBLISH_JOB:'统一发布', ROUND:'2', INPUT_ATTEMPT:'1', REASON:'daily',
     GITHUB_STEP_SUMMARY:join(dir,'summary'), METRICS:'true',NIXCACHE_RECEIPT_ATTEMPTS:'{"x86_64-linux":1}'
   };
   put('output','');
@@ -33,19 +34,26 @@ case "$1 \${2-}" in
     else
       cp "$RUNNER_TEMP/raw" "$NIXCACHE_OUTPUT_RECEIPT"
     fi;;
-  "publish-close " | "publish-close --input-id-file") ;;
-  "finish-round --receipts-dir")
+  "publication prepare")
+    [[ "$*" == *"--round 2"* && "$*" == *"--reason daily"* ]]
+    test -s "$RUNNER_TEMP/input-id"
     test -f "$RUNNER_TEMP/receipts/receipt-x86_64-linux.enc"
     test ! -f "$RUNNER_TEMP/receipts/receipt-aarch64-darwin.enc"
-    echo '{"attempt":2,"failed":true,"attempts":{"x86_64-linux":1},"receipts":{"x86_64-linux":"private"}}' > "$RUNNER_TEMP/round.json"
-    exit 1;;
+    echo private > "$RUNNER_TEMP/plan.enc";;
+  "publication commit" | "publication recover")
+    [[ "$*" == *"--round 2"* && "$(cat plan.enc)" == private ]]
+    cp plan.enc snapshot.enc;;
+  "snapshot restore")
+    [[ "$*" == *"--round 2"* && "$(cat snapshot.enc)" == private ]]
+    echo '{"level":"full","attempts":{"x86_64-linux":1},"round":2,"failed":true,"complete":false,"frozenAt":1796054400}';;
   *) exit 2;;
 esac
 `);
   put('gh',`#!/usr/bin/env bash
 set -eu
 case "$*" in
-  *--name*nixcache-inputs*) echo input > "$RUNNER_TEMP/input.enc";;
+  *api*artifacts*) echo '[{"total_count":0,"artifacts":[]}]';;
+  *--name*nixcache-inputs-attempt-1*) echo input > "$RUNNER_TEMP/input.enc";;
   *--name*nixcache-receipt-x86_64-linux-attempt-1*) echo '{}' > "$RUNNER_TEMP/x86_64-linux/receipt-x86_64-linux.enc";;
   *--name*nixcache-receipt-aarch64-darwin-attempt-2*) exit 1;;
   *) exit 2;;
@@ -59,12 +67,20 @@ test('收尾按各自原尝试取附件，丢失平台不阻止有效回执传�
   env.ROUND = '2';
   env.NIXCACHE_RECEIPT_ATTEMPTS = '{"x86_64-linux":1,"aarch64-darwin":2}';
   env.NIXCACHE_EXPECT_SYSTEMS = 'x86_64-linux,aarch64-darwin';
+  const ready=spawnSync('bash',['actions/finish/prepare.sh'],{env,encoding:'utf8'});
+  assert.equal(ready.status,0,ready.stderr);
+  assert.match(read('output'),/^operation=commit$/m);
+  assert.equal(read('plan.enc').trim(),'private');
+  env.OPERATION='commit';
   const result=spawnSync('bash',['actions/finish/finish.sh'],{env,encoding:'utf8'});
   assert.equal(result.status,0,result.stderr);
   assert.match(read('output'),/^systems=x86_64-linux$/m);
   assert.match(read('output'),/^attempts=\{"x86_64-linux":1\}$/m);
   assert.match(read('output'),/^failed=true$/m);
-  assert.doesNotMatch(read('output')+read('summary')+result.stdout+result.stderr,/private/);
+  assert.doesNotMatch(read('output')+read('summary')+result.stdout+result.stderr,/private|D1|Worker/);
+  const action=readFileSync('actions/finish/action.yml','utf8');
+  assert.match(action,/name: nixcache-plan-attempt-.*\n +path: .*plan\.enc\n +retention-days: 2[\s\S]*steps\.save-plan\.outcome == 'success'[\s\S]+finish\.sh[\s\S]+name: nixcache-snapshot-attempt-.*\n +path: .*snapshot\.enc\n +retention-days: 2/);
+  assert.doesNotMatch(action,/overwrite:|metadata-url|NIXCACHE_METADATA_URL/);
 });
 
 for (const outcome of ['complete','partial','empty']) {
@@ -101,7 +117,7 @@ for (const outcome of ['complete','partial','empty']) {
     assert.doesNotMatch(read('summary'),/private/);
     assert.equal(existsSync(join(dir,'sample-x86_64-linux.enc')),observe);
     if (!observe) return assert.match(result.stdout,/::warning::/);
-    put('round.json',JSON.stringify({receipts:{'x86_64-linux':raw},renewed_at:1796054400}));
+    put('snapshot.enc',JSON.stringify({round:{receipts:{'x86_64-linux':raw}},prepared:{frozen_at:1796054400}}));
     env.GITHUB_ACTION_PATH=resolve('actions/finish');
     env.NIXCACHE_PREWARM='true';
     const record=spawnSync('bash',['actions/finish/observe.sh'],{env,encoding:'utf8'});
@@ -112,16 +128,6 @@ for (const outcome of ['complete','partial','empty']) {
         overlapMs:null,latencyMs:[],unknown:0}}],missing:[]});
   });
 }
-
-test('仅重试验收不下载构建输入，不开启新一轮发布或续期', t => {
-  const {read,put,env}=runner(t,'finish');
-  env.ROUND='1';
-  put('gh','#!/bin/sh\nexit 1\n');
-  put('nixcache','#!/bin/sh\nexit 1\n');
-  const result=spawnSync('bash',['actions/finish/finish.sh'],{env,encoding:'utf8'});
-  assert.equal(result.status,0,result.stderr);
-  assert.match(read('output'),/^retry=true$/m);
-});
 
 test('成功退出但没有明确的空捕获标识时，不能把丢失回执解释为没有产物', t => {
   const {dir,put,env}=runner(t,'capture');
@@ -135,65 +141,6 @@ test('成功退出但没有明确的空捕获标识时，不能把丢失回执�
   const result=spawnSync('bash',[join(dir,'capture.sh')],{env,encoding:'utf8'});
   assert.notEqual(result.status,0,result.stderr);
 });
-test('部分回执的首次冻结只交付密文，重跑按真实构建轮次取件并恢复级别', t => {
-  const {dir,read,put,env} = runner(t,'freeze');
-  Object.assign(env, {ROUND:'2', RETRY:'false', REASON:'daily', SYSTEMS:'x86_64-linux,aarch64-darwin'});
-  put('round.json','private-input');
-  put('nixcache',`#!/usr/bin/env bash
-set -eu
-case "$1 $2" in
-  "snapshot freeze")
-    [[ "$GITHUB_RUN_ATTEMPT" == 2 && "$*" == *"--reason daily"* ]]
-    test -s round.json
-    echo ciphertext > snapshot.enc;;
-  "snapshot restore")
-    [[ "$*" == *"--round 2"* && "$(cat snapshot.enc)" == ciphertext ]]
-    echo '{"level":"full","attempts":{"x86_64-linux":1},"round":2,"failed":true,"complete":false,"frozenAt":1796054400}';;
-  *) exit 2;;
-esac
-`);
-  put('gh',`#!/usr/bin/env bash
-set -eu
-[[ "$*" == *"--name nixcache-snapshot-attempt-2"* && "$GITHUB_RUN_ATTEMPT" == 3 ]]
-echo ciphertext > snapshot.enc
-`);
-  const run = () => spawnSync('bash',['actions/freeze/freeze.sh'],{env,encoding:'utf8'});
-  const first = run();
-  assert.equal(first.status,0,first.stderr);
-  const expected = read('output');
-  for (const line of ['level=full','systems=x86_64-linux','round=2','attempts={"x86_64-linux":1}',
-    'failed=true','complete=false','frozen-at=1796054400']) assert.ok(expected.split('\n').includes(line),expected);
-  assert.doesNotMatch(expected+first.stdout+first.stderr,/private-input|ciphertext/);
-  rmSync(join(dir,'round.json'));
-  rmSync(join(dir,'snapshot.enc'));
-  put('output','');
-  Object.assign(env,{RETRY:'true',REASON:'',GITHUB_RUN_ATTEMPT:'3'});
-  assert.equal(run().status,0);
-  assert.equal(read('output'),expected);
-  const action = readFileSync('actions/freeze/action.yml','utf8');
-  assert.match(action,/if: .*inputs\.retry != 'true'[\s\S]+upload-artifact@[\s\S]+path: .*snapshot\.enc\n +retention-days: 2/);
-  assert.doesNotMatch(action,/overwrite:|round\.json/);
-});
-
-test('回执核对与续期分开计量，复用重试缺失读写值时只标该项和总量未知', t => {
-  const {dir,read,put,env}=runner(t,'finish');
-  const reuse = {kind:'worker',at:1,status:200,route:'/v1/reuse',d1:{queries:5,read:16,written:1}};
-  const renew = {...reuse,route:'/v1/renew',d1:{queries:6,read:13,written:4}};
-  put('renewal.private',[reuse,{...reuse,status:null,d1:null},renew,{...reuse,route:'/v1/index'}]
-    .map(row=>JSON.stringify(row)).join('\n'));
-  const result=spawnSync('node',['actions/report/stage.mjs','renewal','end','0'],{env,encoding:'utf8'});
-  assert.equal(result.status,0,result.stderr);
-  const report=JSON.parse(read('renewal-timing.json'));
-  assert.equal(report.total.worker,4);
-  assert.equal(report.total.written,null);
-  assert.equal(report.byOperation.reuse.worker,2);
-  assert.equal(report.byOperation.reuse.read,null);
-  assert.equal(report.byOperation.renew.written,4);
-  assert.match(read('summary'),/复用登记\|2\|未知\|未知\|未知/);
-  assert.match(read('summary'),/统一续期\|1\|6\|13\|4/);
-  assert.doesNotMatch(read('summary'),/\/v1\//);
-});
-
 test('收尾错误的代理阶段和缺口计数只交给加密诊断', t => {
   const {dir,read,put,env}=runner(t,'capture');
   env.NIXCACHE_BUILD_SESSION=dir;
@@ -203,4 +150,62 @@ test('收尾错误的代理阶段和缺口计数只交给加密诊断', t => {
   assert.equal(result.status,1);
   assert.doesNotMatch(result.stdout+result.stderr+read('output'),/reconcile|unproven/);
   assert.deepEqual(JSON.parse(read('capture-diagnostic.enc').trim()).captureFailure,detail);
+});
+
+test('只读重试优先使用原始发布记录，记录缺失只能从原计划查证，禁止下载旧回执重发', t => {
+  for (const op of ['published','recover']) {
+    const {env,put,read} = runner(t,'finish');
+    Object.assign(env,{GITHUB_RUN_ATTEMPT:'3',OPERATION:op});
+    const names = ['nixcache-plan-attempt-2'];
+    if (op==='published') names.push('nixcache-snapshot-attempt-2');
+    const artifact = op==='published' ? 'snapshot' : 'plan';
+    put('gh',`#!/usr/bin/env bash
+set -eu
+case "$*" in
+  *api*artifacts*) echo '${JSON.stringify([{total_count:names.length,artifacts:names.map(name=>({name}))}])}';;
+  *--name*nixcache-${artifact}-attempt-2*) echo private > ${artifact}.enc;;
+  *) exit 2;;
+esac
+`);
+    const run = script => spawnSync('bash',['actions/finish/'+script+'.sh'],{env,encoding:'utf8'});
+    const ready = run('prepare');
+    assert.equal(ready.status,0,ready.stderr);
+    assert.equal(read('output'),'operation='+op+'\n');
+    const retry = run('finish');
+    assert.equal(retry.status,0,retry.stderr);
+    for (const line of ['level=full','systems=x86_64-linux','round=2','attempts={"x86_64-linux":1}',
+      'failed=true','complete=false','frozen-at=1796054400']) assert.ok(read('output').split('\n').includes(line));
+  }
+});
+
+test('没有记录或计划时逐次核实发布未进入提交，缺一份、错用或不完整历史都须停止', t => {
+  for (const variant of ['ok','missing','foreign','gap','unknown','truncated']) {
+    const {env,put,read,dir} = runner(t,'finish');
+    Object.assign(env,{GITHUB_RUN_ATTEMPT:'4'});
+    const jobs = [2,3].map(run_attempt=>({run_attempt, name:env.PUBLISH_JOB,runner_id:1,
+      status:'completed',conclusion:'failure'}));
+    if (variant==='gap') jobs.shift();
+    if (variant==='unknown') jobs[0].conclusion='success';
+    const files = [2,3].map(n=>({name:'nixcache-preparation-failure-attempt-'+n}));
+    if (variant==='missing') files.shift();
+    const total_count = files.length + Number(variant==='truncated');
+    put('gh',`#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  *api*artifacts*) echo '${JSON.stringify([{total_count,artifacts:files}])}';;
+  *api*jobs*) echo '${JSON.stringify([{jobs}])}';;
+  *--name*nixcache-preparation-failure-attempt-*)
+    n=2
+    if [[ "$*" == *attempt-3* ]]; then n=3; fi
+    jq -ncS --argjson n "$n" '{attempt:${variant==='foreign'?2:'$n'},input:1,round:2,systems:"x86_64-linux",job:"统一发布",receipts:{"x86_64-linux":1}}' > preparation-$n.enc;;
+  *--name*nixcache-inputs-attempt-1*) echo input > input.enc;;
+  *--name*nixcache-receipt-x86_64-linux-attempt-1*) echo '{}' > x86_64-linux/receipt-x86_64-linux.enc;;
+  *) exit 2;;
+esac
+`);
+    const result=spawnSync('bash',['actions/finish/prepare.sh'],{env,encoding:'utf8'});
+    assert.equal(result.status===0,variant==='ok',variant+result.stderr);
+    assert.equal(existsSync(join(dir,'preparation-4.json')),variant==='ok');
+    assert.equal(read('output'),variant==='ok'?'operation=commit\n':'');
+  }
 });

@@ -34,7 +34,7 @@ SSH 下给 `proxy --personal`、`auth status` 和 `artifact decrypt` 加 `--non-
 
 ## 工作流
 
-在受信 CI 里[并行启动代理和登记目标](docs/operations.md#登记-ci-构建通知)。同一平台的配置共用一次 Nix 构建和本机依赖。构建过程中，代理按实际派生核对每条输出，在后台准备并回读 GHCR 归档和路径清单。收尾时按登记范围补漏，再将平台回执加密交付。统一提交前，其他读者仍使用上一份生产索引。取消不会发布或续期。
+在受信 CI 里[并行启动代理和登记目标](docs/operations.md#登记-ci-构建通知)。同一平台的配置共用一次 Nix 构建和本机依赖。构建过程中，代理按实际派生核对每条输出，在后台准备并回读 GHCR 归档和路径清单。收尾时按登记范围补漏，再将平台回执加密交付。统一提交前，其他读者仍使用上一份生产索引。提交前取消不会发布或续期。
 
 | Action | 职责 |
 | --- | --- |
@@ -44,8 +44,7 @@ SSH 下给 `proxy --personal`、`auth status` 和 `artifact decrypt` 加 `--non-
 | [init](actions/init/action.yml) | 在独立工作流中建立空标记，核对包的私有性及匿名拉取权限后创建空快照 |
 | [proxy](actions/proxy/action.yml) | 启停 Runner 上的回环代理，按需启用后台上传，构建后排空通知 |
 | [capture](actions/capture/action.yml) | 排空本轮代理的通知，按已登记的目标补漏并保存加密回执 |
-| [finish](actions/finish/action.yml) | 关闭发布授权，核对各平台回执并统一续期 |
-| [freeze](actions/freeze/action.yml) | 冻结实际构建轮次、有效回执及验收级别，重试时只恢复原快照 |
+| [finish](actions/finish/action.yml) | 汇总有效回执并一次提交生产索引与账本，冻结验收范围。已提交的重试只读原快照 |
 | [verify](actions/verify/action.yml) | 按原快照只读验收，展示各阶段耗时和下载量 |
 | [gc](actions/gc/action.yml) | 按最近一次成功发布时间回收过期数据 |
 | [report](actions/report/action.yml) | 汇总实际上传量，盘点 GHCR 存储，分别报告 Cloudflare 账户和项目用量 |
@@ -65,6 +64,8 @@ nixcache report overview --days 14 --html cache.html
 运行 `bash test/test-e2e.sh --personal` 单独核对个人代理。测试使用模拟系统凭据、独立伪终端、回环 GHCR 和动态端口，向空 Store 复制并验签。覆盖无交互拒绝、附件解密、指定快照、分段重试和跨进程续传。运行 `python3 nix/tests/cache-control.py` 测试 Nix 包装器。两个入口均不访问真实钥匙串。正式发行件按[本机验证候选清单](docs/releases.md#在-apple-silicon-本机验证候选清单)核对。
 
 运行 `bash test/test-e2e.sh --ghcr-snapshot` 单独核对 GHCR 快照。该测试用本机原生 Nix 离线构建三个小型派生，在隔离 Store 中签名并上传到回环注册表。独立代理按摘要将归档复制到空 Store 验签，同时检查仅续期、分片变更、未提交内容不可见和损坏时拒绝读取。两个路径共享正文时会分别核对清单和代理返回的 narinfo，重压缩后还要从旧快照取回原版。无需启动 Worker 或提供真实凭据。
+
+运行 `bash test/test-e2e.sh --publication` 单独验证统一发布。测试用临时签名密钥、隔离 Store 中的合成固定输出、两个平台身份和回环服务，核验完整回执、部分发布、跨尝试复用、绑定冲突、提交响应丢失及重试零写入。
 
 运行 `bash test/test-e2e.sh --build`，在真实 Nix 构建中检查预加载与求值重叠、大小归档并发、通知授权和丢失、故障重试、补漏及平台回执。混合闭包用隔离 Store 还原官方签名样本，检查有证免传、缺证拒绝和私有父项可读性。主入口 `bash test/test-e2e.sh` 编译原生测试工具，也可用 `NIXCACHE_BIN` 指定其绝对路径。
 

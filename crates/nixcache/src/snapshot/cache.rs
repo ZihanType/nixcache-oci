@@ -50,7 +50,7 @@ fn http() -> SnapshotResult<Client> {
         .build()?)
 }
 
-pub(super) async fn official_archives(
+pub(crate) async fn official_archives(
     required: &BTreeSet<StoreHash>,
 ) -> SnapshotResult<BTreeMap<StoreHash, String>> {
     let client = &http()?;

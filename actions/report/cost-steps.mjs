@@ -5,8 +5,6 @@ const observe = "env.NIXCACHE_OBSERVE == 'true'";
 const rules = {
   backup: ['backup'],
   cost: ['${{ inputs.stage }}'],
-  finish: ['renewal', observe+" && steps.finish.outputs.retry != 'true'"],
-  freeze: ["${{ inputs.retry == 'true' && 'restore' || 'freeze' }}", observe],
   gc: ['gc', "inputs.check-permissions != 'true'"],
   report: ['inventory', "inputs.kind == 'inventory'"],
   verify: ['verify', observe],

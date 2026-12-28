@@ -232,6 +232,10 @@ class Packages(BaseHTTPRequestHandler):
                 manifests[key] = data
                 ids.setdefault(key, max(ids.values(), default=0) + 1)
                 tags[tag] = key
+                if tag == "cache-index" and self.failure == "lost-publication":
+                    type(self).failure = None
+                    self.close_connection = True
+                    return
             else:
                 return self.reply(400)
             return self.reply(201, Docker_Content_Digest=key)
@@ -355,6 +359,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         from warm_round import check_warm_round
         check("init")
         check_warm_round(binary, env, check, Packages, registry_reads, downloads, blobs)
+        server.shutdown()
+        sys.exit(0)
+    if mode == "--publication":
+        from publication import check_publication
+        check("init")
+        check_publication(binary, env, check, Packages, writes, tags, manifests, registry_reads)
         server.shutdown()
         sys.exit(0)
     if mode == "--finish-round":

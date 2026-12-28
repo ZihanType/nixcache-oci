@@ -10,6 +10,7 @@ use crate::{
     recovery::Recover,
     report::ReportArgs,
     reuse_mode::ReuseMode,
+    round::Publication,
     server,
     snapshot::Operation,
     usage::UsageArgs,
@@ -104,22 +105,6 @@ pub enum Commands {
         #[command(flatten)]
         auth: AuthTokenArgs,
     },
-    /// 全部作业结束或整轮取消后关闭本轮发布授权，保留已发布内容
-    PublishClose {
-        /// 取消整轮，拒绝迟到的统一续期请求
-        #[arg(long)]
-        cancel: bool,
-        #[arg(long, env = "NIXCACHE_INPUT_ID_FILE", hide_env_values = true)]
-        input_id_file: PathBuf,
-    },
-    /// 核对本轮发布冲突，遇到冲突时以非零状态退出
-    PublishStatus {
-        #[arg(long, env = "NIXCACHE_INPUT_ID_FILE", hide_env_values = true)]
-        input_id_file: PathBuf,
-        /// 将私有诊断样本写入新文件，禁止公开输出
-        #[arg(long)]
-        diagnostics: Option<PathBuf>,
-    },
     /// 仅用测试签名和本地路径驱动正式快照写入，不能连接生产 GHCR。
     #[cfg(feature = "test-ghcr")]
     SnapshotFixture {
@@ -144,17 +129,9 @@ pub enum Commands {
         #[arg(long, env = "NIXCACHE_OUTPUT_RECEIPT", hide_env_values = true)]
         output_receipt: PathBuf,
     },
-    /// 关闭整轮发布授权，核对各平台回执，统一续期后保存可供验收的材料
-    FinishRound {
-        #[arg(long, env = "NIXCACHE_INPUT_ID_FILE", hide_env_values = true)]
-        input_id_file: PathBuf,
-        #[arg(long)]
-        receipts_dir: PathBuf,
-        #[arg(long)]
-        diagnostics: Option<PathBuf>,
-        #[command(flatten)]
-        target: ReadArgs,
-    },
+    /// 准备加密计划，按原字节提交一次，或只读恢复已提交的发布记录
+    #[command(subcommand)]
+    Publication(Publication),
     /// 冻结或只读验收一次真实构建
     #[command(subcommand)]
     Snapshot(Operation),

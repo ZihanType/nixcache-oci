@@ -1,34 +1,20 @@
 //! 短期元数据权限和 GHCR 包权限相互独立。错误不得包含令牌、URL、输入或服务响应。
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering::Relaxed},
-    },
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::time::Duration;
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use nixcache_core::{
     StoreHash,
     backup::{BackupPage, BackupRequest},
     gc::{GcOperation, GcRequest, InventoryRequest, VERSION_BATCH, Version},
     metadata::{
-        BuildIdentity, ConflictDiagnostic, IndexPage, IndexRequest, LookupRequest,
-        MaintenanceIdentity, ProductionIndex, Published, Reader, RecoveredOperation,
-        RecoveredRequest, RenewRequest, RepairReport, RepairRequest, Route, SnapshotRequest,
-        SnapshotRetry,
+        MaintenanceIdentity, RecoveredOperation, RecoveredRequest, RepairReport, RepairRequest,
+        Route, SnapshotRetry,
     },
 };
-use nixcache_ghcr::{canonical_repository, operations::worker};
+use nixcache_ghcr::operations::worker;
 use reqwest::{Client, Response, Url, redirect::Policy};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{from_slice, to_vec};
 use thiserror::Error;
-use tokio::{sync::Mutex, time::sleep};
-use zeroize::Zeroizing;
 
 use self::MetadataError::*;
 use crate::env::Env;
@@ -43,36 +29,6 @@ pub enum MetadataError {
     Conflict,
     #[error("元数据服务不可用")]
     Unavailable,
-}
-
-#[derive(Clone)]
-pub struct MetadataClient {
-    client: Client,
-    service: Url,
-    identity: BuildIdentity,
-    tokens: Arc<Tokens>,
-}
-
-// 只在这份不可变构建身份内复用，读写分别续签，发布端的阻塞不会占用读端的锁。
-#[derive(Default)]
-struct Tokens {
-    read: Mutex<Option<Bearer>>,
-    publish: Mutex<Option<Bearer>>,
-}
-
-struct Bearer {
-    value: Zeroizing<String>,
-    exp: u64,
-}
-
-// 客户端只取过期时间决定何时重新签发，权限、身份与签名每次请求仍由 Worker 核验。
-fn expiration(value: &str) -> Option<u64> {
-    #[derive(Deserialize)]
-    struct Lifetime {
-        exp: u64,
-    }
-    let payload = URL_SAFE_NO_PAD.decode(value.split('.').nth(1)?).ok()?;
-    Some(from_slice::<Lifetime>(&payload).ok()?.exp)
 }
 
 fn setting(name: &str) -> Result<String, MetadataError> {
@@ -292,171 +248,6 @@ impl MaintenanceClient {
     }
 }
 
-impl MetadataClient {
-    pub fn from_actions(input_id_file: &Path) -> Result<Self, MetadataError> {
-        let input = fs::read(input_id_file).map_err(|_| Configuration)?;
-        Self::from_input(&input, Env::get("NIXCACHE_SOURCE_REF"))
-    }
-
-    pub(crate) fn from_input(
-        input: &[u8],
-        source_ref: Option<String>,
-    ) -> Result<Self, MetadataError> {
-        let service = service_root()?;
-        if input.is_empty() {
-            return Err(Configuration);
-        }
-        Ok(Self {
-            client: http_client()?,
-            service,
-            tokens: Arc::default(),
-            identity: BuildIdentity {
-                repo: canonical_repository(&setting("NIXCACHE_REPO")?)
-                    .map_err(|_| Configuration)?,
-                run_id: setting("GITHUB_RUN_ID")?,
-                run_attempt: setting("GITHUB_RUN_ATTEMPT")?,
-                input_hash: BuildIdentity::input_hash(input),
-                source_ref,
-            },
-        })
-    }
-
-    async fn token(&self, purpose: &str) -> Result<String, MetadataError> {
-        let mut slot = match purpose {
-            "read" => self.tokens.read.lock().await,
-            "publish" => self.tokens.publish.lock().await,
-            _ => return self.issue(purpose).await,
-        };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| Unavailable)?
-            .as_secs();
-        // 为在途请求至少保留一个完整的元数据超时窗口。
-        if let Some(token) = slot.as_ref()
-            && token.exp > now + 30
-        {
-            return Ok(token.value.to_string());
-        }
-        let value = self.issue(purpose).await?;
-        *slot = expiration(&value).map(|exp| Bearer {
-            value: Zeroizing::new(value.clone()),
-            exp,
-        });
-        Ok(value)
-    }
-
-    async fn issue(&self, purpose: &str) -> Result<String, MetadataError> {
-        let origin = self.service.origin().ascii_serialization();
-        actions_token(&self.client, &self.identity.audience(&origin, purpose)).await
-    }
-
-    pub(crate) fn identity(&self) -> &BuildIdentity {
-        &self.identity
-    }
-
-    async fn call<T: DeserializeOwned>(
-        &self,
-        route: Route,
-        payload: &impl Serialize,
-    ) -> Result<T, MetadataError> {
-        let submit = async |retry| {
-            let token = self.token(route.purpose().ok_or(Configuration)?).await?;
-            attempt(&self.client, &self.service, route, &token, payload, retry).await
-        };
-        // 仅重放已保证幂等的原请求。沿用首次 250 ms 退避，不重复导出归档或重算续期集合。
-        match submit(false).await {
-            Err(Unavailable)
-                if matches!(
-                    route,
-                    Route::Publish
-                        | Route::Batch
-                        | Route::Proofs
-                        | Route::Reuse
-                        | Route::Prepare
-                        | Route::Close
-                        | Route::Cancel
-                        | Route::Renew
-                ) =>
-            {
-                sleep(Duration::from_millis(250)).await;
-                submit(true).await
-            }
-            result => result,
-        }
-    }
-
-    pub(crate) async fn closed_index(&self) -> Result<ProductionIndex, MetadataError> {
-        // 关轮后不再追加发布。用 32 个字符的 Nix Base32 排序前半区的最大键并行翻页，
-        // 缩短续期前的串行等待，每轮至多额外读取一页，不提高单页内存上限。
-        let boundary =
-            StoreHash::parse("gzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").map_err(|_| Configuration)?;
-        self.load_index(Some(boundary)).await
-    }
-
-    /// 全部作业收尾或整轮取消时封存授权。关闭后仍可查询生产索引和冲突诊断。
-    pub async fn close_round(&self, cancel: bool) -> Result<i64, MetadataError> {
-        let route = if cancel { Route::Cancel } else { Route::Close };
-        self.call(route, &self.identity).await
-    }
-
-    /// 沿用旧回执前按平台核实原登记，避免把其他平台或新轮次的证明用于该回执。
-    pub(crate) async fn registered(
-        &self,
-        attempt: u64,
-        paths: BTreeSet<StoreHash>,
-    ) -> Result<bool, MetadataError> {
-        self.call(
-            Route::Registered,
-            &RenewRequest {
-                identity: self.identity.clone(),
-                carried: BTreeMap::from([(attempt, paths)]),
-            },
-        )
-        .await
-    }
-
-    pub(crate) async fn renew(
-        &self,
-        carried: BTreeMap<u64, BTreeSet<StoreHash>>,
-    ) -> Result<i64, MetadataError> {
-        self.call(
-            Route::Renew,
-            &RenewRequest {
-                identity: self.identity.clone(),
-                carried,
-            },
-        )
-        .await
-    }
-
-    pub(crate) async fn snapshot(
-        &self,
-        round: u64,
-        renewed_at: i64,
-        digest: String,
-        freeze: bool,
-    ) -> Result<i64, MetadataError> {
-        let request = SnapshotRequest {
-            identity: self.identity.clone(),
-            round,
-            renewed_at,
-            digest,
-        };
-        if freeze {
-            match self.call(Route::Freeze, &request).await {
-                // 冻结响应丢失时只按相同摘要查证，不能重新选级别或重置窗口。
-                Err(Unavailable) => (),
-                result => return result,
-            }
-        }
-        self.call(Route::Verify, &request).await
-    }
-
-    pub(crate) async fn conflicts(&self) -> Result<Vec<ConflictDiagnostic>, MetadataError> {
-        self.call(Route::Status, &self.identity).await
-    }
-}
-
 pub(crate) async fn recover<T: DeserializeOwned>(
     proof: &str,
     operation: &impl Serialize,
@@ -498,113 +289,4 @@ async fn attempt<T: DeserializeOwned>(
             .map_err(|_| Unavailable);
     }
     decode(response).await
-}
-
-impl MetadataClient {
-    async fn access(&self) -> Result<(&Client, &Url, Zeroizing<String>), MetadataError> {
-        Ok((
-            &self.client,
-            &self.service,
-            Zeroizing::new(self.token("read").await?),
-        ))
-    }
-
-    async fn load_index(
-        &self,
-        boundary: Option<StoreHash>,
-    ) -> Result<ProductionIndex, MetadataError> {
-        let (client, service, token) = self.access().await?;
-        let page = async |after: Option<StoreHash>| {
-            let query = IndexRequest {
-                identity: Reader::Actions(self.identity.clone()),
-                after,
-                limit: None,
-            };
-            let page: IndexPage = authorized(client, service, Route::Index, &token, &query).await?;
-            let mut previous = query.after;
-            for entry in &page.entries {
-                let hash = entry.store_hash().ok_or(Unavailable)?;
-                if previous.as_ref().is_some_and(|prior| prior >= &hash) {
-                    return Err(Unavailable);
-                }
-                previous = Some(hash);
-            }
-            if page.next.is_some() && (page.entries.is_empty() || page.next != previous) {
-                return Err(Unavailable);
-            }
-            Ok(page)
-        };
-        // 首页取得同步起点和公钥。
-        let first = page(None).await?;
-        let mut index = ProductionIndex {
-            cursor: first.cursor.ok_or(Unavailable)?,
-            public_key: first.public_key,
-            entries: first.entries,
-        };
-        let Some(after) = first.next else {
-            return Ok(index);
-        };
-        // 两路由同一任务轮询。单路失败后不再翻页，但已发送的请求仍须收完响应并计量。
-        let stopped = AtomicBool::new(false);
-        let scan = async |mut after: StoreHash, through: Option<&StoreHash>| {
-            let mut entries = Vec::new();
-            loop {
-                let current = page(Some(after))
-                    .await
-                    .and_then(|current| {
-                        if current.public_key == index.public_key {
-                            Ok(current)
-                        } else {
-                            Err(Unavailable)
-                        }
-                    })
-                    .inspect_err(|_| stopped.store(true, Relaxed))?;
-                if stopped.load(Relaxed) {
-                    return Ok((entries, false));
-                }
-                entries.extend(current.entries);
-                let Some(next) = current.next else {
-                    return Ok((entries, true));
-                };
-                if through.is_some_and(|end| &next >= end) {
-                    return Ok((entries, false));
-                }
-                after = next;
-            }
-        };
-        if let Some(mid) = boundary
-            && after < mid
-        {
-            let (left, right) = tokio::join!(scan(after, Some(&mid)), scan(mid.clone(), None));
-            let (mut lower, complete) = left?;
-            let (upper, _) = right?;
-            // 下半区最后一页可越过分界。两路都读到的条目必须逐项一致，末页也必须一致。
-            let split = lower.partition_point(|entry| entry.store_hash().is_some_and(|h| h <= mid));
-            let overlap = &lower[split..];
-            if !upper.starts_with(overlap) || (complete && overlap.len() != upper.len()) {
-                return Err(Unavailable);
-            }
-            lower.truncate(split);
-            index.entries.extend(lower);
-            index.entries.extend(upper);
-        } else {
-            index.entries.extend(scan(after, None).await?.0);
-        }
-        Ok(index)
-    }
-
-    pub async fn lookup(&self, store_hash: StoreHash) -> Result<Option<Published>, MetadataError> {
-        let (client, service, token) = self.access().await?;
-        authorized(
-            client,
-            service,
-            Route::Lookup,
-            &token,
-            &LookupRequest {
-                identity: Reader::Actions(self.identity.clone()),
-                store_hash,
-            },
-        )
-        .await
-    }
 }

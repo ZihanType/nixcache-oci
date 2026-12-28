@@ -135,7 +135,7 @@ impl Selection {
 
     pub fn select(
         &self,
-        entries: &HashMap<StoreHash, IndexEntry>,
+        entries: &BTreeMap<StoreHash, IndexEntry>,
         full: bool,
     ) -> Result<Downloads, BuilderError> {
         let mut selected = Downloads::default();

@@ -89,6 +89,20 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         Ok(hash)
     }
 
+    /// 按原路径和压缩版本重读标签，禁止用同一正文的另一份路径清单替代。
+    pub async fn present(
+        &self,
+        hash: &StoreHash,
+        archive: &NarDigest,
+        expected: &NarDigest,
+        key: &str,
+    ) -> Result<bool, OciError> {
+        let stored = self.read(&tag(hash, archive), key).await?;
+        Ok(stored
+            .and_then(|entry| entry.manifest)
+            .is_some_and(|proof| proof.digest == *expected))
+    }
+
     /// 重建时只依赖注册表和独立的信任根。不能凭清单推断原发布时刻、来源平台或保留期。
     /// 此处只验证清单，调用方还须按摘要去重核实正文存在性和大小。
     pub async fn read(&self, reference: &str, key: &str) -> Result<Option<IndexEntry>, OciError> {
