@@ -1,6 +1,6 @@
 # 在 Nix 项目中接入本地缓存
 
-将 Flake 输入固定到与工作流相同的 `v14.0.1` 发行标签。安装程序会核对清单、版本和下载摘要。真实发行清单生成前可在工具源码根目录用 `python3 nix/tests/cache-control.py` 和 `bash test/test-e2e.sh --personal` 验证包装器与代理。两者都使用模拟凭据。
+将 Flake 输入固定到与工作流相同的 `v14.0.2` 发行标签。安装程序会核对清单、版本和下载摘要。真实发行清单生成前可在工具源码根目录用 `python3 nix/tests/cache-control.py` 和 `bash test/test-e2e.sh --personal` 验证包装器与代理。两者都使用模拟凭据。
 
 部署时将同版发行标签的 `github:ZihanType/nixcache-oci/<发行标签>` 加入项目的 Flake 输入，命名为 `nixcache-oci`。此输入不引入第二套 nixpkgs。可以用 `pkgs.callPackage inputs.nixcache-oci.lib.package { }` 安装单文件工具，也可以使用 `overlays.default`。包使用同版发行清单，按目标平台选择二进制并校验 SHA-256。
 

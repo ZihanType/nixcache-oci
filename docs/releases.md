@@ -4,6 +4,14 @@
 
 ## 变更记录
 
+### v14.0.2
+
+从 v14.0.1 升级时，等旧任务结束后将通用 Action 和原生工具固定到同一版本。沿用现有缓存包、生产索引和上传时间账本，无需重新初始化。
+
+- 收尾时若 Nix 闭包查询失败，构建代理会同时核实登记路径和按派生及输出名离线预演得到的路径，避免漏掉本轮选定且已实现的固定输出。仅依赖成功时，未实现根的预演路径只作为失败证据保留，不纳入捕获集合。代理仍会拒绝用构建报告中的其他路径替换选定输出。
+- 受信 CI 收尾时，只向 `cache.nixos.org` 发送已登记产物实际引用、缺少可信证明的图外运行依赖的路径哈希。完整指纹及官方签名一致才免传。图外路径不得私有签名或上传，缺证、隔离或冲突仍会阻止该平台签发回执。
+- 加密捕获诊断按取证失败原因保留逐项路径和计数，另列图外补查成功的路径。开启观测后，可从加密平台样本和回执对照成功补查的依赖。
+
 ### v14.0.1
 
 从 v14.0.0 升级时，等旧任务结束后将通用 Action 和原生工具固定到同一版本。沿用现有缓存包、生产索引和上传时间账本，无需重新初始化。
@@ -221,7 +229,7 @@
 ```fish
 set -l revision (jq -er .version release-manifest.json)
 git diff --exit-code "$revision" HEAD -- . ':(exclude)release-manifest.json'
-and jq -e '.release == "14.0.1" and (.nixcache | keys) == ["aarch64-darwin","aarch64-linux","x86_64-linux"]' release-manifest.json
+and jq -e '.release == "14.0.2" and (.nixcache | keys) == ["aarch64-darwin","aarch64-linux","x86_64-linux"]' release-manifest.json
 ```
 
 ## 在 Linux 构建 Apple Silicon 工具
