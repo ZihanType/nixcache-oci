@@ -66,11 +66,6 @@ impl IndexCodec {
             uncompressed_size,
         })
     }
-
-    /// 探测并校验 Zstd Magic Number
-    pub fn is_valid_zstd_magic(bytes: &[u8]) -> bool {
-        ZstdCodec::is_valid_magic(bytes)
-    }
 }
 
 #[cfg(test)]
@@ -78,7 +73,7 @@ mod tests {
     use serde::{Deserialize, Serialize};
 
     use super::IndexCodec;
-    use crate::{CompressionError, error::OciError, manifest::CacheLayerMediaType};
+    use crate::{CompressionError, ZstdCodec, error::OciError, manifest::CacheLayerMediaType};
 
     #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
     struct SampleData {
@@ -124,7 +119,7 @@ mod tests {
         };
 
         let encoded = IndexCodec::encode_zstd(&original, 3).expect("Encoding should succeed");
-        assert!(IndexCodec::is_valid_zstd_magic(&encoded));
+        assert!(ZstdCodec::is_valid_magic(&encoded));
 
         let decoded =
             IndexCodec::decode_zstd(&encoded, CacheLayerMediaType::ROOT_INDEX_V10_ZSTD, 1024)

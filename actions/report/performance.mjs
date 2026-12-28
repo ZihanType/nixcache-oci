@@ -57,21 +57,3 @@ export function ghcrRows(report) {
   }
   return rows.join('\n')+'\n\n清单、正文检查和下载分别列请求次数 / 不同资源数。包含重试及未命中的响应。';
 }
-
-export function remoteRows(report) {
-  if (!report?.total) return '远端请求及 D1 计量未知。';
-  const rows = ['|阶段|Worker|D1 查询|读行|写行|清单|正文检查|下载|写请求|非成功响应|缺 D1|',
-    '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|'];
-  for (const [phase,row] of [...Object.entries(report.phases),['total',report.total]]) {
-    const pair = kind => number(row[kind])+'/'+number(row[kind+'Unique']);
-    rows.push('|'+[phase==='total'?'总计':labels[phase] ?? '未知', ...['worker','queries','read','written'].map(k=>number(row[k])),
-      pair('manifest'),pair('head'),pair('download'),number(row.write),number(row.failed),number(row.missing)].join('|')+'|');
-  }
-  const names = {reuse:'复用登记',renew:'统一续期'};
-  for (const [key,name] of Object.entries(names)) {
-    const row = report.byOperation?.[key];
-    if (row) rows.push('|其中'+name+'|'+['worker','queries','read','written'].map(k=>number(row[k])).join('|')+
-      '|—|—|—|—|'+number(row.failed)+'|'+number(row.missing)+'|');
-  }
-  return rows.join('\n')+'\n\n清单、正文检查和下载分别列请求次数 / 不同资源数。包含重试及未命中的响应。';
-}

@@ -1,4 +1,4 @@
-//! 个人代理保留一次读取过程中的故障，防止并行请求的成功掩盖失败。
+//! 个人代理按调用、构建代理按整轮保留读取故障，防止并行请求的成功掩盖失败。
 use std::{
     error::Error,
     io::{self, ErrorKind},
@@ -42,6 +42,25 @@ pub(super) struct ReadHealth {
 struct Runs(Arc<HashMap<String, ReadHealth>>);
 
 impl ReadHealth {
+    // 本轮代理的所有读取共用一份状态，不允许通过手动刷新或其他地址前缀重置。
+    pub(super) fn build(key: &str) -> Self {
+        Self {
+            private_key: key.into(),
+            scoped: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn monitor_build(&self, router: Router) -> Router {
+        let health = self.clone();
+        router
+            .layer(middleware::map_response(move |response: Response| {
+                let observed = health.observe(response);
+                async move { observed }
+            }))
+            .layer(Extension(self.clone()))
+    }
+
     pub(super) fn monitor(router: Router, key: String) -> Router {
         Router::new()
             .fallback_service(router)

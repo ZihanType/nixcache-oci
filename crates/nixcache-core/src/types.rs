@@ -27,7 +27,6 @@ pub const NUM_SHARDS: usize = 32;
 
 pub trait IndexValidationLimits {
     fn max_shard_entries(&self) -> u64;
-    fn max_gc_roots(&self) -> u64;
     fn max_uncompressed_bytes(&self) -> u64;
     fn max_nar_size(&self) -> u64;
 }
@@ -135,7 +134,7 @@ impl<'de> Deserialize<'de> for StoreHash {
         D: Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
-        Self::parse(&s).map_err(serde::de::Error::custom)
+        Self::parse(&s).map_err(DeError::custom)
     }
 }
 
@@ -255,7 +254,7 @@ impl<'de> Deserialize<'de> for NarDigest {
         D: Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
-        Self::parse(&s).map_err(serde::de::Error::custom)
+        Self::parse(&s).map_err(DeError::custom)
     }
 }
 
@@ -761,9 +760,7 @@ impl<'de> Deserialize<'de> for NarInfoMeta {
             signatures: wire.signatures,
             ca: wire.ca,
         };
-        value
-            .validate_structure()
-            .map_err(serde::de::Error::custom)?;
+        value.validate_structure().map_err(DeError::custom)?;
         Ok(value)
     }
 }
@@ -871,9 +868,7 @@ impl<'de> Deserialize<'de> for OriginMetadata {
             runner_id: wire.runner_id,
             job_id: wire.job_id,
         };
-        origin
-            .validate_structure()
-            .map_err(serde::de::Error::custom)?;
+        origin.validate_structure().map_err(DeError::custom)?;
         Ok(origin)
     }
 }
@@ -991,9 +986,7 @@ impl<'de> Deserialize<'de> for IndexEntry {
             added: wire.added,
             origin: wire.origin.0,
         };
-        value
-            .validate_structure()
-            .map_err(serde::de::Error::custom)?;
+        value.validate_structure().map_err(DeError::custom)?;
         Ok(value)
     }
 }
@@ -1128,9 +1121,7 @@ impl<'de> Deserialize<'de> for ShardDescriptor {
             entry_count: wire.entry_count,
             merkle_hash: wire.merkle_hash,
         };
-        value
-            .validate_structure()
-            .map_err(serde::de::Error::custom)?;
+        value.validate_structure().map_err(DeError::custom)?;
         Ok(value)
     }
 }
@@ -1319,9 +1310,7 @@ impl<'de> Deserialize<'de> for CacheIndexRoot {
             merkle_root: wire.merkle_root,
             last_promoted_run: wire.last_promoted_run,
         };
-        value
-            .validate_structure()
-            .map_err(serde::de::Error::custom)?;
+        value.validate_structure().map_err(DeError::custom)?;
         Ok(value)
     }
 }
@@ -1477,9 +1466,7 @@ impl<'de> Deserialize<'de> for ShardDataPayload {
             prefix: wire.prefix,
             entries: wire.entries,
         };
-        value
-            .validate_structure()
-            .map_err(serde::de::Error::custom)?;
+        value.validate_structure().map_err(DeError::custom)?;
         Ok(value)
     }
 }
@@ -1644,9 +1631,7 @@ impl<'de> Deserialize<'de> for BuildReceipt {
             outcomes: wire.outcomes,
             active_gc_roots: wire.active_gc_roots,
         };
-        receipt
-            .validate_structure()
-            .map_err(serde::de::Error::custom)?;
+        receipt.validate_structure().map_err(DeError::custom)?;
         Ok(receipt)
     }
 }

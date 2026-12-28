@@ -62,6 +62,9 @@ start_proxy() {
     exit 1
   fi
   umask 077
+  # start、preload 和单命令会话都只在本作业的私有目录复用验过摘要的不可变层。
+  export NIXCACHE_METADATA_CACHE_DIR="$RUNNER_TEMP/nixcache-metadata"
+  mkdir -p "$NIXCACHE_METADATA_CACHE_DIR"
   set --
   if [[ -n "${NIXCACHE_BUILD_TARGETS-}" ]]; then
     if [[ "$mode" == preload ]]; then

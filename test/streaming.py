@@ -1,5 +1,6 @@
 """用真实 Nix 构建和两个独立的空 Store 观察生产索引与 GHCR。"""
 from contextlib import closing, contextmanager
+from hashlib import sha256
 from http.client import HTTPConnection
 import json
 import os
@@ -53,7 +54,7 @@ def proxy(binary, env, *args, timeout=None):
             yield f"http://127.0.0.1:{port}/private", query
         finally:
             service.terminate()
-            output, _ = service.communicate(timeout=30)
+            output, _ = service.communicate(timeout=timeout or 30)
             assert service.returncode == 0, output
             for value in ("/nix/store/", "private-", "sha256:", env["GITHUB_TOKEN"]):
                 assert value not in output, "代理泄露私有信息"
@@ -570,12 +571,117 @@ def check_faults(binary, env, packages, writes):
                 assert query(Path(path).name[:32] + ".narinfo") == 404
                 if outcome == "deferred":
                     assert json.loads((session / "drained.json").read_text())["deferred"] == 1
+                    digest = json.loads(receipt.read_text())["capture"]["private"][Path(path).name[:32]]["entry"]["nar_digest"]
+                    assert packages.archive_puts.count(digest) == 3, "后台和补漏合计最多三次正文上传"
                     assert json.loads(receipt.read_text())["outcomes"][Path(path).name[:32]]["kind"] == "uploaded"
                 if outcome == "rejected":
                     assert not receipt.exists()
                     sibling = plan[1]["outputs"]["out"]
                     assert query(Path(sibling).name[:32] + ".narinfo") == 404
                     assert any("nixcache-path-" + Path(sibling).name[:32] in part for _, part in writes), "拒绝一项不能跳过独立产物补漏"
+
+
+def check_pressure(binary, env, check, packages):
+    """模拟构建端的输出交付，在隔离 Store 和回环 GHCR 之间观察通知、上传和补漏。"""
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        identity = root / "input"
+        identity.write_text("private-input-pressure")
+        key, secret = signing_keys(env, root)
+        store = f"local?root={root}/store"
+        env.update(GITHUB_ACTIONS="true", NIX_REMOTE=store, NIXCACHE_INPUT_ID_FILE=str(identity),
+                   NIXCACHE_PUBLIC_KEY=key, NIXCACHE_INPUT_ID=identity.read_text(), NIXCACHE_SIGNING_KEY_FILE=secret)
+
+        def nix(*args):
+            return subprocess.check_output(["nix", *args], env=env, text=True, timeout=40)
+
+        system = env["NIXCACHE_SYSTEM"] = nix("eval", "--raw", "--impure", "--expr", "builtins.currentSystem")
+
+        def target(name, inputs="[]"):
+            expr = f"""builtins.derivation {{
+              name = "{name}";
+              system = "{system}";
+              builder = "/bin/sh";
+              inputs = {inputs};
+            }}"""
+            plan, = json.loads(nix("build", "--impure", "--offline", "--dry-run", "--json", "--no-link", "--expr", expr))
+            return plan
+
+        def notify(session, plan, payload):
+            # macOS 不支持在隔离 Store 中构建。用真实 NAR 和预演的 Deriver 导入该 Store，
+            # 只向受信代理发送正常钩子会发出的两个路径。导入端不接触宿主 Store。
+            assert env["NIX_REMOTE"] == store
+            cache = root / "cache"
+            cache.mkdir(exist_ok=True)
+            (cache / "nix-cache-info").write_text("StoreDir: /nix/store\n")
+            source = root / "payload"
+            source.write_bytes(payload)
+            body = subprocess.check_output(["nix-store", "--dump", source], env=env, timeout=10)
+            digest = sha256(body).hexdigest()
+            (cache / f"{digest}.nar").write_bytes(body)
+            output, drv = plan["outputs"]["out"], plan["drvPath"]
+            (cache / (Path(output).name[:32] + ".narinfo")).write_text(
+                f"StorePath: {output}\nURL: {digest}.nar\nCompression: none\n"
+                f"FileHash: sha256:{digest}\nFileSize: {len(body)}\nNarHash: sha256:{digest}\n"
+                f"NarSize: {len(body)}\nReferences: \nDeriver: {Path(drv).name}\n")
+            nix("copy", "--offline", "--no-check-sigs", "--from", cache.as_uri(), "--to", store, output)
+            hook = (session / "hook").read_text().strip()
+            subprocess.run([hook], env=dict(DRV_PATH=drv, OUT_PATHS=output), check=True, timeout=3)
+
+        def register(*plans):
+            manifest = root / "targets"
+            manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
+                runAttempt=env["GITHUB_RUN_ATTEMPT"], inputId=identity.read_text(), targets=plans)))
+            return manifest
+
+        # 8 MiB 达到大归档阈值。一个输出和 129 个不同名的同内容输入填满 128 个等待名额，
+        # 另一路小任务在首个大归档被卡住时仍应完成。独立 Store 用硬链接复用相同文件。
+        env["NIX_CONFIG"] += "\nauto-optimise-store = true\n"
+        large = bytes(8 * 1024 * 1024)
+        source = root / "large"
+        source.write_bytes(large)
+        bulky = target("bulky", f"""builtins.genList (i: builtins.path {{
+          path = {source}; name = "large-" + toString i;
+        }}) 129""")
+        small = target("small")
+        session = root / "busy"
+        with proxy(binary, env, "--build-targets", register(bulky, small), "--build-session", session, timeout=180):
+            started, resume = Event(), Event()
+            packages.pause_upload = (started, resume)
+            try:
+                notify(session, bulky, large)
+                assert started.wait(timeout=10)
+                notify(session, small, b"small")
+                wait_for(lambda: small["outputs"]["out"] in (session / "stream.jsonl").read_text(),
+                         "大归档等待队列已满，后续小任务被阻塞", timeout=8)
+                prepared, = [json.loads(line) for line in (session / "stream.jsonl").read_text().splitlines()
+                             if json.loads(line)["path"] == small["outputs"]["out"]]
+                assert prepared["outcome"] == "prepared" and prepared["uploaded"]
+            finally:
+                resume.set()
+            report, receipt = root / "report", root / "receipt-busy"
+            report.write_text(json.dumps([bulky, small]))
+            check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt)
+            assert len(json.loads(receipt.read_text())["outcomes"]) == 132  # 两个根、129 个输入和探针
+
+        for recover in (True, False):
+            plan = target(f"retry-{recover}")
+            session = root / f"retry-{recover}"
+            report, receipt = root / "report", root / f"receipt-{recover}"
+            report.write_text(json.dumps([plan]))
+            with proxy(binary, env, "--build-targets", register(plan), "--build-session", session):
+                packages.archive_puts.clear()
+                packages.failure = "interrupt"
+                notify(session, plan, str(recover).encode())
+                wait_for(lambda: "deferred" in (session / "stream.jsonl").read_text(), "中断后没有等待补漏")
+                digest = packages.archive_puts[0]
+                if recover:
+                    packages.failure = None
+                check("capture", "--build-session", session, "--build-json", report,
+                      "--output-receipt", receipt, success=recover)
+                assert receipt.exists() == recover
+                assert packages.archive_puts.count(digest) == 3, "后台和补漏合计最多三次正文上传"
+                packages.failure = None
 
 
 def check_proofs(binary, env, check, packages, tags, reads):
@@ -622,6 +728,41 @@ def check_proofs(binary, env, check, packages, tags, reads):
                     assert (session / "empty").exists() == healthy and not receipt.exists()
                 finally:
                     tags["cache-index"] = saved
+        # 生产索引始终可读，唯一被拒的是归档下载。后续成功查询不能清除本轮故障。
+        initial = tags["cache-index"]
+        sample = root / "private-read"
+        sample.write_text(root.name)
+        path = subprocess.check_output(["nix-store", "--add", sample], env=env, text=True, timeout=20).strip()
+        check("snapshot-fixture", "--signing-key-file", secret, "--path", path)
+        # Action 启动后会强制刷新不变快照，应再次读入口并复用全部已校验层。
+        with socket.socket() as vacant:
+            vacant.bind(("127.0.0.1", 0))
+            port = vacant.getsockname()[1]
+        (root / "nixcache").symlink_to(binary)
+        reads.clear()
+        action = dict(env, RUNNER_TEMP=str(root), PATH=f"{root}:{env['PATH']}", NIXCACHE_PORT=str(port))
+        subprocess.run(["bash", "actions/proxy/session.sh", "run", "true"], env=action, check=True, timeout=20)
+        assert reads.count(("GET", "manifests/cache-index")) == 2
+        layers = [resource for op, resource in reads if op == "GET" and resource.startswith("blobs/")]
+        assert layers and len(layers) == len(set(layers)), "代理刷新不应重复下载相同元数据层"
+
+        session = root / "empty-denied"
+        with proxy(binary, dict(env, NIXCACHE_SIGNING_KEY_FILE=secret),
+                   "--build-targets", manifest, "--build-session", session) as (url, query):
+            from urllib.request import urlopen
+            info = Path(path).name[:32] + ".narinfo"
+            with urlopen(f"{url}/{info}", timeout=5) as response:
+                metadata = response.read().decode().splitlines()
+            nar = next(line[5:] for line in metadata if line.startswith("URL: "))
+            digest = next(line[10:] for line in metadata if line.startswith("FileHash: "))
+            packages.archive_status["GET", digest] = 403
+            assert query(nar) == 502
+            del packages.archive_status["GET", digest]
+            assert query(info) == 200
+            check("capture", "--build-session", session, "--build-json", report,
+                  "--output-receipt", receipt, success=False)
+            assert not (session / "empty").exists() and not receipt.exists()
+        tags["cache-index"] = initial
         official, _, info = official_fixture(nix, packages, env, root)
         key_hash = Path(official).name[:32]
         packages.official.clear()

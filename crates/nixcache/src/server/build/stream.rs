@@ -10,15 +10,18 @@ use nixcache_core::NarDigest;
 use serde::{Deserialize, Serialize};
 use serde_json::to_vec;
 use tokio::{
-    sync::mpsc::{Receiver, Sender, channel},
+    sync::mpsc::{Receiver, Sender, channel, error::TrySendError},
     try_join,
 };
 
 use super::{
     AuthorizedOutput, BuildSession, ProxyError, now,
-    upload::{Candidate, Failure, LARGE_NAR, Prepared, Uploader},
+    upload::{
+        ArchiveSize::{self, Large, Small},
+        Candidate, Failure, Prepared, Uploader,
+    },
 };
-use crate::nix::{ParallelExportConfig, STORE_PATH_BATCH_SIZE};
+use crate::nix::{STORE_PATH_BATCH_SIZE, exporter::ExportPhase};
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -95,18 +98,28 @@ pub(super) async fn consume(
     let (large, bulky) = channel(STORE_PATH_BATCH_SIZE);
     let (proof, proofs) = channel(STORE_PATH_BATCH_SIZE);
     let (done, results) = channel(STORE_PATH_BATCH_SIZE);
+    let overflow = done.clone();
     let route = async move {
         while let Some(event) = events.recv().await {
             append(&mut report, &event)?;
             // 复用登记与官方证明一般无需传输正文，不能让大 NAR 的排队拖延本机已有的证明。
             let queue = if event.official || event.covered {
                 &proof
-            } else if event.item.nar_size >= LARGE_NAR {
-                &large
             } else {
-                &small
+                match ArchiveSize::of(&event.item) {
+                    Large => &large,
+                    Small => &small,
+                }
             };
-            queue.send(event).await.map_err(|_| BuildSession)?;
+            // 任何一类排满都只把该路径留给收尾。仍记录来源，不能阻塞其他有空位的队列。
+            match queue.try_send(event) {
+                Ok(()) => {}
+                Err(TrySendError::Closed(_)) => return Err(BuildSession),
+                Err(TrySendError::Full(event)) => {
+                    let deferred = outcome(event, now()?, Err(Failure::Retry))?;
+                    overflow.send(deferred).await.map_err(|_| BuildSession)?;
+                }
+            }
         }
         Ok(())
     };
@@ -114,13 +127,8 @@ pub(super) async fn consume(
     let (_, _, _, _, summary) = try_join!(
         route,
         upload(proofs, uploader, STORE_PATH_BATCH_SIZE, done.clone()),
-        upload(
-            ordinary,
-            uploader,
-            ParallelExportConfig::default_concurrency(),
-            done.clone()
-        ),
-        upload(bulky, uploader, 1, done),
+        upload(ordinary, uploader, Small.concurrency(), done.clone()),
+        upload(bulky, uploader, Large.concurrency(), done),
         record(results, records),
     )?;
     Ok(summary)
@@ -143,8 +151,17 @@ async fn upload(
 
 async fn prepare(event: AuthorizedOutput, uploader: &Uploader) -> Result<Record, ProxyError> {
     let started_at_ms = now()?;
-    let path = event.item.path.clone();
-    let result = uploader.prepare(&event.item, event.in_graph).await;
+    let result = uploader
+        .prepare(&event.item, event.in_graph, ExportPhase::Background)
+        .await;
+    outcome(event, started_at_ms, result)
+}
+
+fn outcome(
+    event: AuthorizedOutput,
+    started_at_ms: u128,
+    result: Result<Prepared, Failure>,
+) -> Result<Record, ProxyError> {
     let mut uploaded = None;
     let outcome = match &result {
         Ok(Prepared {
@@ -162,7 +179,7 @@ async fn prepare(event: AuthorizedOutput, uploader: &Uploader) -> Result<Record,
     };
     Ok(Record {
         built: event.built,
-        path,
+        path: event.item.path,
         observed_at_ms: event.observed_at_ms,
         covered: event.covered,
         started_at_ms,

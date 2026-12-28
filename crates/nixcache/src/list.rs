@@ -219,7 +219,7 @@ pub async fn run_list(args: &ListArgs, repo: &str, registry: &str) -> Result<(),
     let limit = args.resolve_limit();
     let details = args.resolve_details();
 
-    let all_entries = list_index(repo, registry).await?;
+    let all_entries = list_index(repo, registry, args.non_interactive).await?;
 
     // 动态解析 Flake 输出 StoreHash (若有指定)
     let mut extra_hashes = Vec::new();

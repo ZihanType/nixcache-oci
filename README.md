@@ -2,7 +2,7 @@
 
 `nixcache` 在构建期间将签名归档直接上传至 GHCR。只读代理、`list` 和 `metadata` 从 GHCR 的[生产清单](docs/adr/0038-return-to-ghcr-publication.md)读取分片索引和上传时间账本。个人设备可通过本地代理读取私有缓存和官方上游，CI 按任务临时启动代理。
 
-Nix 项目可直接使用[发行包、Home Manager 用户服务和首次部署入口](nix/README.md)。
+本页的 GHCR 统一发布和静默读取功能以当前源码为准。正式部署要等工具、Action 和 [Nix 入口](nix/README.md)同步切换。[本地验证](#本地验证)使用模拟凭据与回环 GHCR。
 
 ## 构建和安装
 
@@ -30,7 +30,7 @@ nixcache init
 
 代理默认跟随 `cache-index` 标签。要复验指定快照，给 `proxy` 增加 `--snapshot-digest sha256:…`，从 `/_status` 的 `snapshot_digest` 核对实际摘要。刷新时仍使用指定摘要。访问 `/private` 下的 Nix 缓存只查私有归档。
 
-SSH 下给 `proxy --personal`、`auth status` 和 `artifact decrypt` 加 `--non-interactive`。无法确认可静默访问系统凭据时立即停止，详见[个人设备](docs/operations.md#个人设备)。
+SSH 下给 `proxy --personal`、`auth status`、`metadata`、`list` 和 `artifact decrypt` 加 `--non-interactive`。无法确认可静默访问系统凭据时立即停止，详见[个人设备](docs/operations.md#个人设备)。
 
 ## 工作流
 
@@ -49,7 +49,7 @@ SSH 下给 `proxy --personal`、`auth status` 和 `artifact decrypt` 加 `--non-
 | [gc](actions/gc/action.yml) | 按最近一次成功发布时间回收过期数据 |
 | [report](actions/report/action.yml) | 汇总实际上传量，盘点 GHCR 存储，分别报告 Cloudflare 账户和项目用量 |
 
-工作流使用 `ZihanType/nixcache-oci/actions/<名称>@v13.0.4`，例如 `ZihanType/nixcache-oci/actions/install@v13.0.4`。详见[发布与验收](docs/operations.md#发布与验收)、[发行说明](docs/releases.md)。
+工作流仍固定 `v13.0.4`，该发行版不支持 `preload`、`ready` 和统一发布。切换前可在源码根目录用 `node --test test/proxy-session.test.mjs test/publication-actions.test.mjs` 验证本版操作。详见[发布与验收](docs/operations.md#发布与验收)、[发行说明](docs/releases.md)。
 
 ## 历史查询
 

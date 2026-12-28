@@ -2,33 +2,54 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 use nixcache_core::{
     OriginMetadata, SystemArch,
     metadata::{BuildIdentity, OfficialEvidence},
 };
-use nixcache_ghcr::{BlobTransfer, OciClient, OciError, ReqwestTransport};
-use tokio::{
-    sync::{Mutex as AsyncMutex, Semaphore},
-    time::sleep,
-};
+use nixcache_ghcr::{OciClient, ReqwestTransport};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 use super::{super::live::Evidence, AppState, BuildSession, Env, LiveIndex, ProxyError};
 use crate::{
-    BuilderError,
     init::check_private_package,
     nix::{
-        ParallelExportConfig, ParallelExporter, exporter::transient, filter::NixPathInfoItem,
-        official, signing::PathSigner,
+        ParallelExportConfig,
+        exporter::{ExportAttempts, ExportPhase, retryable},
+        filter::NixPathInfoItem,
+        official,
+        signing::PathSigner,
     },
     options::SigningKeyArgs,
     receipt::{PrivateCandidate, content, trust},
 };
 
 // 与分段传输相同的 8 MiB 分界。按原始大小限制并发压缩和传输占用。
-pub(super) const LARGE_NAR: u64 = 8 * 1024 * 1024;
+const LARGE_NAR: u64 = 8 * 1024 * 1024;
+
+pub(super) enum ArchiveSize {
+    Small,
+    Large,
+}
+
+impl ArchiveSize {
+    pub(super) fn of(item: &NixPathInfoItem) -> Self {
+        if item.nar_size >= LARGE_NAR {
+            Self::Large
+        } else {
+            Self::Small
+        }
+    }
+
+    pub(super) fn concurrency(self) -> usize {
+        match self {
+            Self::Small => ParallelExportConfig::default_concurrency(),
+            // 每台构建机保留独立的一路大归档传输，限制并行压缩和内存占用。
+            Self::Large => 1,
+        }
+    }
+}
 
 pub(super) enum Candidate {
     Private(Box<PrivateCandidate>),
@@ -45,28 +66,13 @@ pub(super) enum Failure {
     Reject,
 }
 
+use ArchiveSize::{Large, Small};
 use Failure::{Reject, Retry};
-
-fn classify(error: BuilderError) -> Failure {
-    match error {
-        BuilderError::Oci(oci) if transient(&oci) => Retry,
-        // 校验下载时 StreamReader 以 io::Error 包装连接中断。
-        BuilderError::Io(io)
-            if io
-                .get_ref()
-                .and_then(|source| source.downcast_ref::<OciError>())
-                .is_some_and(transient) =>
-        {
-            Retry
-        }
-        _ => Reject,
-    }
-}
 
 pub(super) struct Uploader {
     small: Semaphore,
     large: Semaphore,
-    transfers: Mutex<HashMap<String, BlobTransfer>>,
+    transfers: Mutex<HashMap<String, ExportAttempts>>,
     // 同一份原始 NAR 的不同路径串行核对正文，后到者由 GHCR 按压缩摘要复用。
     archives: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     index: Arc<LiveIndex>,
@@ -111,8 +117,8 @@ impl Uploader {
             job_id: Env::get("GITHUB_JOB"),
         };
         Ok(Self {
-            small: Semaphore::new(ParallelExportConfig::default_concurrency()),
-            large: Semaphore::new(1),
+            small: Semaphore::new(Small.concurrency()),
+            large: Semaphore::new(Large.concurrency()),
             transfers: Mutex::default(),
             archives: Mutex::default(),
             index,
@@ -127,6 +133,7 @@ impl Uploader {
         &self,
         item: &NixPathInfoItem,
         authorized: bool,
+        phase: ExportPhase,
     ) -> Result<Prepared, Failure> {
         let expected = content(item).map_err(|_| Reject)?;
         let hash = item.store_hash().ok_or(Reject)?;
@@ -164,10 +171,9 @@ impl Uploader {
         if !authorized {
             return Err(Reject);
         }
-        let slots = if item.nar_size >= LARGE_NAR {
-            &self.large
-        } else {
-            &self.small
+        let slots = match ArchiveSize::of(item) {
+            Large => &self.large,
+            Small => &self.small,
         };
         let _slot = slots.acquire().await.map_err(|_| Reject)?;
         let archive = self
@@ -178,45 +184,44 @@ impl Uploader {
             .or_default()
             .clone();
         let _guard = archive.lock().await;
-        let transfer = self
+        let mut attempts = self
             .transfers
             .lock()
             .map_err(|_| Reject)?
-            .entry(expected.clone())
-            .or_default()
-            .clone();
-        // 仅对短暂网络故障、限流和服务错误退避重试，沿用导出器的两次重试上限。
-        let mut backoff = [2, 4].into_iter();
-        let exported = loop {
-            let result = ParallelExporter::export_single_item_stream(
+            .remove(&item.path)
+            .unwrap_or_default();
+        let exported = match attempts
+            .export(
+                phase,
                 item,
                 &self.oci,
                 self.system,
                 Some(self.origin.clone()),
-                transfer.clone(),
                 &self.signer,
             )
             .await
-            .map_err(classify);
-            match result {
-                Err(Retry) if let Some(seconds) = backoff.next() => {
-                    sleep(Duration::from_secs(seconds)).await
-                }
-                other => break other?,
+        {
+            Ok(exported) => exported,
+            Err(error) if retryable(&error) => {
+                self.transfers
+                    .lock()
+                    .map_err(|_| Reject)?
+                    .insert(item.path.clone(), attempts);
+                return Err(Retry);
             }
+            Err(_) => return Err(Reject),
         };
         // 导出器已回读正文、两种摘要和路径清单。不能因复用相同 Blob 而遗漏新路径。
         if !LiveIndex::matches(&exported.index_entry, &expected) {
             return Err(Reject);
         }
-        self.transfers.lock().map_err(|_| Reject)?.remove(&expected);
         Ok(Prepared {
             candidate: Candidate::Private(Box::new(PrivateCandidate {
                 entry: exported.index_entry,
                 manifest_digest: exported.manifest_digest,
                 staged: true,
             })),
-            sent: transfer.sent(),
+            sent: attempts.sent(),
         })
     }
 }

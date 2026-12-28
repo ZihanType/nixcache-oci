@@ -17,7 +17,6 @@ pub struct OciReadLimits {
     max_image_index_descriptors: u64,
     max_manifest_layers: u64,
     max_shard_entries: u64,
-    max_gc_roots: u64,
     max_parallel_reads: u64,
 }
 
@@ -40,9 +39,8 @@ impl Default for OciReadLimits {
             max_image_index_descriptors: 1024,
             // v10 的根索引、独立账本各占一层，另有全部非空分片。
             max_manifest_layers: NUM_SHARDS as u64 + 2,
-            // 沿用全局索引对单分片条目和回执保留根数量的上限，避免异常输入耗尽内存。
+            // 沿用全局索引对单分片条目数量的上限，避免异常输入耗尽内存。
             max_shard_entries: 500_000,
-            max_gc_roots: 500_000,
             max_parallel_reads: 16,
         }
     }
@@ -60,7 +58,6 @@ impl OciReadLimits {
         max_image_index_descriptors: u64,
         max_manifest_layers: u64,
         max_shard_entries: u64,
-        max_gc_roots: u64,
         max_parallel_reads: u64,
     ) -> Result<Self, ReadLimitsError> {
         let limits = Self {
@@ -71,7 +68,6 @@ impl OciReadLimits {
             max_image_index_descriptors,
             max_manifest_layers,
             max_shard_entries,
-            max_gc_roots,
             max_parallel_reads,
         };
         limits.validate()?;
@@ -92,7 +88,6 @@ impl OciReadLimits {
             ),
             ("max_manifest_layers", self.max_manifest_layers),
             ("max_shard_entries", self.max_shard_entries),
-            ("max_gc_roots", self.max_gc_roots),
             ("max_parallel_reads", self.max_parallel_reads),
         ];
         for (field, value) in values {
@@ -137,10 +132,6 @@ impl OciReadLimits {
         self.max_shard_entries
     }
 
-    pub fn max_gc_roots(&self) -> u64 {
-        self.max_gc_roots
-    }
-
     pub fn max_parallel_reads(&self) -> u64 {
         self.max_parallel_reads
     }
@@ -154,7 +145,6 @@ impl OciReadLimits {
             self.max_image_index_descriptors,
             self.max_manifest_layers,
             self.max_shard_entries,
-            self.max_gc_roots,
             self.max_parallel_reads,
         )
     }
@@ -168,7 +158,6 @@ impl OciReadLimits {
             self.max_image_index_descriptors,
             self.max_manifest_layers,
             self.max_shard_entries,
-            self.max_gc_roots,
             self.max_parallel_reads,
         )
     }
@@ -182,7 +171,6 @@ impl OciReadLimits {
             self.max_image_index_descriptors,
             self.max_manifest_layers,
             self.max_shard_entries,
-            self.max_gc_roots,
             self.max_parallel_reads,
         )
     }
@@ -196,7 +184,6 @@ impl OciReadLimits {
             self.max_image_index_descriptors,
             self.max_manifest_layers,
             self.max_shard_entries,
-            self.max_gc_roots,
             self.max_parallel_reads,
         )
     }
@@ -210,7 +197,6 @@ impl OciReadLimits {
             value,
             self.max_manifest_layers,
             self.max_shard_entries,
-            self.max_gc_roots,
             self.max_parallel_reads,
         )
     }
@@ -224,7 +210,6 @@ impl OciReadLimits {
             self.max_image_index_descriptors,
             value,
             self.max_shard_entries,
-            self.max_gc_roots,
             self.max_parallel_reads,
         )
     }
@@ -237,21 +222,6 @@ impl OciReadLimits {
             self.max_index_uncompressed_bytes,
             self.max_image_index_descriptors,
             self.max_manifest_layers,
-            value,
-            self.max_gc_roots,
-            self.max_parallel_reads,
-        )
-    }
-
-    pub fn with_max_gc_roots(self, value: u64) -> Result<Self, ReadLimitsError> {
-        Self::try_new(
-            self.max_manifest_bytes,
-            self.max_buffered_blob_bytes,
-            self.max_streamed_blob_bytes,
-            self.max_index_uncompressed_bytes,
-            self.max_image_index_descriptors,
-            self.max_manifest_layers,
-            self.max_shard_entries,
             value,
             self.max_parallel_reads,
         )
@@ -266,7 +236,6 @@ impl OciReadLimits {
             self.max_image_index_descriptors,
             self.max_manifest_layers,
             self.max_shard_entries,
-            self.max_gc_roots,
             value,
         )
     }
@@ -275,10 +244,6 @@ impl OciReadLimits {
 impl IndexValidationLimits for OciReadLimits {
     fn max_shard_entries(&self) -> u64 {
         self.max_shard_entries()
-    }
-
-    fn max_gc_roots(&self) -> u64 {
-        self.max_gc_roots()
     }
 
     fn max_uncompressed_bytes(&self) -> u64 {

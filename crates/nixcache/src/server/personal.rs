@@ -33,7 +33,9 @@ use tokio::time::sleep;
 use zeroize::Zeroizing;
 
 use super::{LiveIndex, ProxyError, ProxyIndexError, partial};
-use crate::{credentials, env::Env, options::OciTargetArgs};
+use crate::{
+    BuilderError, credentials, env::Env, init::check_private_package, options::OciTargetArgs,
+};
 
 const GHCR: &str = "org.nixos.nixcache.ghcr";
 const LOCKED: ProxyError =
@@ -129,9 +131,9 @@ impl Secrets {
 pub(super) async fn check_package(
     oci: &OciClient<ReqwestTransport>,
 ) -> Result<(), ProxyIndexError> {
-    match oci.manifests().has_initial_marker().await {
-        Ok(true) => Ok(()),
-        Err(error)
+    match check_private_package(oci).await {
+        Ok(()) => Ok(()),
+        Err(BuilderError::Oci(error))
             if matches!(
                 ProxyIndexError::from_read(&error),
                 ProxyIndexError::Integrity
@@ -237,8 +239,7 @@ pub async fn authenticate(args: AuthArgs) -> Result<(), ProxyError> {
         false,
         Default::default(),
     )?;
-    check_package(&oci).await?;
-    LiveIndex::open(oci, key, None).await?;
+    LiveIndex::open_personal(oci, key, None).await?;
     if login {
         credentials::save(GHCR, &repo, secrets.pat.as_bytes()).map_err(|_| LOCKED)?;
         if stored(&repo, false)?.pat != secrets.pat {

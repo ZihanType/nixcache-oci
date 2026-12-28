@@ -26,13 +26,16 @@ use super::{
     BuildSession, CAPTURE, Graph, LiveIndex, ProxyError, Uploader, checked,
     order::{Order, Ready},
     stream::Summary,
-    upload::{Candidate, LARGE_NAR, Prepared},
+    upload::{
+        ArchiveSize::{self, Large, Small},
+        Candidate, Prepared,
+    },
 };
 use crate::{
     artifact::private_file,
     env::Env,
     nix::{
-        CaptureMode, ClosureEngine, NixCli, ParallelExportConfig, STORE_PATH_BATCH_SIZE,
+        CaptureMode, ClosureEngine, NixCli, STORE_PATH_BATCH_SIZE, exporter::ExportPhase,
         filter::NixPathInfoItem,
     },
     receipt::{Capture, Submission, attempt, content, official_signature, verify_private},
@@ -247,7 +250,7 @@ async fn reconcile_all(
         (
             id,
             uploader
-                .prepare(item, authorized.contains(&item.path))
+                .prepare(item, authorized.contains(&item.path), ExportPhase::Final)
                 .await,
         )
     };
@@ -255,18 +258,19 @@ async fn reconcile_all(
         while let Some(id) = order.next() {
             if states.contains_key(&paths[id].path) {
                 order.complete(id);
-            } else if paths[id].nar_size >= LARGE_NAR {
-                large.push(&order, id);
             } else {
-                small.push(&order, id);
+                match ArchiveSize::of(&paths[id]) {
+                    Large => large.push(&order, id),
+                    Small => small.push(&order, id),
+                }
             }
         }
-        while checking.len() < ParallelExportConfig::default_concurrency()
+        while checking.len() < Small.concurrency()
             && let Some(id) = small.pop()
         {
             checking.push(run(id));
         }
-        if resolving.is_empty()
+        while resolving.len() < Large.concurrency()
             && let Some(id) = large.pop()
         {
             resolving.push(run(id));
@@ -301,26 +305,12 @@ async fn reconcile_all(
     Ok(states)
 }
 
-async fn publish(
+fn collect_outcomes(
     capture: &mut Capture,
-    authorized: &HashSet<String>,
-    uploader: &Uploader,
-    mut summary: Summary,
+    mut states: HashMap<String, Prepared>,
     index: &LiveIndex,
     dir: &Path,
-    failure: &mut Failure,
 ) -> Result<HashMap<StoreHash, PathOutcome>, ProxyError> {
-    let mut states = reconcile_all(
-        &mut capture.paths,
-        authorized,
-        uploader,
-        &mut summary,
-        index,
-        dir,
-        failure,
-    )
-    .await?;
-    failure.stage = "publication";
     let mut baseline = HashMap::new();
     let mut outcomes = HashMap::new();
     for item in &mut capture.paths {
@@ -440,6 +430,13 @@ async fn complete(
         // 空捕获也必须确认生产视图可读，不能掩盖本轮发生的授权或完整性错误。
         failure.stage = "reuse";
         index.refresh().await?;
+        if !index
+            .build_health
+            .as_ref()
+            .is_some_and(|health| health.status().0)
+        {
+            return Err(BuildSession);
+        }
         return Ok(2);
     }
     failure.stage = "probe";
@@ -480,16 +477,18 @@ async fn complete(
         ..Default::default()
     };
     capture.validate_probe().map_err(|_| BuildSession)?;
-    let outcomes = publish(
-        &mut capture,
+    let states = reconcile_all(
+        &mut capture.paths,
         &authorized,
         uploader,
-        summary,
+        &mut summary,
         index,
         dir,
         failure,
     )
     .await?;
+    failure.stage = "outcomes";
+    let outcomes = collect_outcomes(&mut capture, states, index, dir)?;
     failure.stage = "receipt";
     let receipt = BuildReceipt::new(
         system,

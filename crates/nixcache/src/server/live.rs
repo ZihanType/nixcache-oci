@@ -10,7 +10,7 @@ use nixcache_core::{IndexEntry, StoreHash, metadata::OfficialEvidence};
 use nixcache_ghcr::{ContentDigest, OciClient, ReqwestTransport};
 use tokio::sync::Mutex;
 
-use super::error::ProxyIndexError;
+use super::{error::ProxyIndexError, health::ReadHealth, personal::check_package};
 use crate::{
     BuilderError,
     production::{Entries, Production, Proofs},
@@ -32,10 +32,12 @@ pub(super) enum Evidence {
 pub(super) struct LiveIndex {
     client: Option<OciClient<ReqwestTransport>>,
     pinned: Option<ContentDigest>,
+    personal: bool,
     pub(super) key: String,
     pub(super) baseline: Arc<Entries>,
     current: ArcSwap<Current>,
     sync: Mutex<()>,
+    pub(super) build_health: Option<ReadHealth>,
     downloads: Option<BlockingMutex<HashMap<StoreHash, IndexEntry>>>,
 }
 
@@ -80,6 +82,7 @@ impl LiveIndex {
     }
 
     pub(super) fn observe_downloads(&mut self) {
+        self.build_health = Some(ReadHealth::build(&self.key));
         self.downloads = Some(BlockingMutex::default());
     }
 
@@ -100,6 +103,17 @@ impl LiveIndex {
             .as_ref()
             .and_then(|items| items.lock().ok())
             .is_some_and(|items| items.get(hash) == Some(entry))
+    }
+
+    pub(super) async fn open_personal(
+        client: OciClient<ReqwestTransport>,
+        key: String,
+        pinned: Option<ContentDigest>,
+    ) -> Result<Self, ProxyIndexError> {
+        check_package(&client).await?;
+        let mut live = Self::open(client, key, pinned).await?;
+        live.personal = true;
+        Ok(live)
     }
 
     pub(super) async fn open(
@@ -131,6 +145,7 @@ impl LiveIndex {
         pinned: Option<ContentDigest>,
     ) -> Self {
         Self {
+            personal: false,
             client,
             pinned,
             key,
@@ -143,6 +158,7 @@ impl LiveIndex {
                 status: Ok(()),
             }),
             sync: Mutex::new(()),
+            build_health: None,
             downloads: None,
         }
     }
@@ -178,9 +194,16 @@ impl LiveIndex {
         if prior.completed >= started {
             return prior.status.map(|_| prior.entries.len());
         }
-        let result = Production::load(client, &self.key, self.pinned.as_ref())
-            .await
-            .map_err(read_error);
+        // 个人代理手动、定时和缺失确认都要复核包。核验和快照共用一次原子切换。
+        let result = async {
+            if self.personal {
+                check_package(client).await?;
+            }
+            Production::load(client, &self.key, self.pinned.as_ref())
+                .await
+                .map_err(read_error)
+        }
+        .await;
         let (entries, official, digest, status) = match result {
             Ok(snapshot) => {
                 let digest = snapshot.digest().to_owned();
@@ -209,20 +232,22 @@ impl LiveIndex {
         self.current.load().digest.clone()
     }
 
+    pub(super) async fn ensure_current(&self, ttl: Duration) -> Result<(), ProxyIndexError> {
+        {
+            let state = self.current.load();
+            if state.status.is_ok() && (self.pinned.is_some() || state.completed.elapsed() < ttl) {
+                return Ok(());
+            }
+        }
+        self.refresh().await.map(|_| ())
+    }
+
     pub(super) async fn lookup(
         &self,
         hash: StoreHash,
         ttl: Duration,
     ) -> Result<Option<IndexEntry>, ProxyIndexError> {
-        {
-            let state = self.current.load();
-            if state.status.is_ok() && (self.pinned.is_some() || state.completed.elapsed() < ttl) {
-                return Ok(state.entries.get(&hash).map(|entry| entry.as_ref().clone()));
-            }
-        }
-        self.refresh().await?;
-        let state = self.current.load();
-        state.status?;
-        Ok(state.entries.get(&hash).map(|entry| entry.as_ref().clone()))
+        self.ensure_current(ttl).await?;
+        Ok(self.current(&hash)?.as_deref().cloned())
     }
 }

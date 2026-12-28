@@ -18,7 +18,7 @@ use tokio::{
     time::sleep,
 };
 use tokio_util::io::ReaderStream;
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::{
     error::{BuilderError, CompressionError, NarInfoParseError, NixExecError},
@@ -28,7 +28,7 @@ use crate::{
     snapshot::archives::verify_uploaded,
 };
 
-pub(crate) fn transient(error: &OciError) -> bool {
+fn transient(error: &OciError) -> bool {
     match error {
         OciError::Transport(
             TransportError::Timeout { .. }
@@ -44,6 +44,73 @@ pub(crate) fn transient(error: &OciError) -> bool {
             status.is_server_error() || status.as_u16() == 429
         }
         _ => false,
+    }
+}
+
+pub(crate) fn retryable(error: &BuilderError) -> bool {
+    match error {
+        BuilderError::Oci(oci) => transient(oci),
+        // 校验下载时 StreamReader 以 io::Error 包装连接中断。
+        BuilderError::Io(io) => io
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<OciError>())
+            .is_some_and(transient),
+        _ => false,
+    }
+}
+
+pub(crate) enum ExportPhase {
+    Background,
+    Final,
+}
+
+// 每条路径最多尝试三次。首次立即执行，两次重试分别等待两秒和四秒。
+// 后台留最后一次给收尾，发送记录也跨阶段保留，避免把响应丢失误报成免传。
+#[derive(Default)]
+pub(crate) struct ExportAttempts {
+    used: usize,
+    transfer: BlobTransfer,
+}
+
+impl ExportAttempts {
+    pub(crate) fn sent(&self) -> bool {
+        self.transfer.sent()
+    }
+
+    pub(crate) async fn export(
+        &mut self,
+        phase: ExportPhase,
+        item: &NixPathInfoItem,
+        client: &OciClient<ReqwestTransport>,
+        system: SystemArch,
+        origin: Option<OriginMetadata>,
+        signer: &PathSigner,
+    ) -> Result<ExportedStorePath, BuilderError> {
+        const DELAYS: [u64; 3] = [0, 2, 4];
+        let limit = match phase {
+            ExportPhase::Background => DELAYS.len() - 1,
+            ExportPhase::Final => DELAYS.len(),
+        };
+        while self.used < limit {
+            let delay = DELAYS[self.used];
+            if delay > 0 {
+                sleep(Duration::from_secs(delay)).await;
+            }
+            self.used += 1;
+            let result = ParallelExporter::export_single_item_stream(
+                item,
+                client,
+                system,
+                origin.clone(),
+                self.transfer.clone(),
+                signer,
+            )
+            .await;
+            if self.used == limit || !result.as_ref().is_err_and(retryable) {
+                return result;
+            }
+        }
+        Err(invalid("本轮上传尝试次数已耗尽"))
     }
 }
 
@@ -185,30 +252,18 @@ impl ParallelExporter {
             let origin = config.origin.clone();
 
             async move {
-                // 只重试当前失败路径，首次失败后分别等待两秒和四秒。
-                let mut delays = [2, 4].into_iter();
-                let transfer = BlobTransfer::default();
-                let res = loop {
-                    let result = Self::export_single_item_stream(
+                let mut attempts = ExportAttempts::default();
+                let res = attempts
+                    .export(
+                        ExportPhase::Final,
                         &item,
                         &oci_client,
                         system,
-                        origin.clone(),
-                        transfer.clone(),
+                        origin,
                         signer,
                     )
                     .await;
-                    if let Err(BuilderError::Oci(error)) = &result
-                        && transient(error)
-                        && let Some(seconds) = delays.next()
-                    {
-                        warn!("重试 {}，等待 {seconds} 秒", item.path);
-                        sleep(Duration::from_secs(seconds)).await;
-                        continue;
-                    }
-                    break result;
-                };
-                (item.path.clone(), res, transfer.sent())
+                (item.path, res, attempts.sent())
             }
         }));
 
@@ -295,7 +350,7 @@ impl ParallelExporter {
     }
 
     /// 执行强类型单个产物端到端无盘流式导出并推送到 OCI Registry
-    pub(crate) async fn export_single_item_stream(
+    async fn export_single_item_stream(
         item: &NixPathInfoItem,
         oci_client: &OciClient<ReqwestTransport>,
         system: SystemArch,

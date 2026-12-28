@@ -1,12 +1,6 @@
 use std::io::Read;
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::io::Write;
-
 use bytes::Bytes;
-
-#[cfg(target_arch = "wasm32")]
-use ruzstd::decoding::StreamingDecoder;
 
 use crate::compression_error::CompressionError;
 
@@ -33,7 +27,11 @@ impl ZstdCodec {
     pub fn compress(data: &[u8], level: i32) -> Result<Bytes, CompressionError> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let mut encoder = zstd::stream::Encoder::new(Vec::with_capacity(data.len() / 4), level)
+            use std::io::Write;
+
+            use zstd::stream::Encoder;
+
+            let mut encoder = Encoder::new(Vec::with_capacity(data.len() / 4), level)
                 .map_err(CompressionError::Io)?;
             // 显式限制最大窗口尺寸为 8MB (23 bits)，确保 Wasm ruzstd 100% 安全解压
             encoder.window_log(23).map_err(CompressionError::Io)?;
@@ -71,39 +69,32 @@ impl ZstdCodec {
         }
 
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            let decoder = zstd::stream::Decoder::new(raw_bytes).map_err(CompressionError::Io)?;
-            let mut uncompressed = Vec::new();
-            decoder
-                .take(max_output_bytes.saturating_add(1))
-                .read_to_end(&mut uncompressed)
-                .map_err(CompressionError::Io)?;
-            if uncompressed.len() as u64 > max_output_bytes {
-                return Err(CompressionError::OutputLimitExceeded {
-                    limit: max_output_bytes,
-                    actual: uncompressed.len() as u64,
-                });
-            }
-            Ok(uncompressed)
-        }
+        let decoder = {
+            use zstd::stream::Decoder;
+
+            Decoder::new(raw_bytes).map_err(CompressionError::Io)?
+        };
 
         #[cfg(target_arch = "wasm32")]
-        {
-            let decoder = StreamingDecoder::new(raw_bytes)
-                .map_err(|_| CompressionError::ZstdDecompress { code: 1 })?;
-            let mut uncompressed = Vec::new();
-            decoder
-                .take(max_output_bytes.saturating_add(1))
-                .read_to_end(&mut uncompressed)
-                .map_err(CompressionError::Io)?;
-            if uncompressed.len() as u64 > max_output_bytes {
-                return Err(CompressionError::OutputLimitExceeded {
-                    limit: max_output_bytes,
-                    actual: uncompressed.len() as u64,
-                });
-            }
-            Ok(uncompressed)
+        let decoder = {
+            use ruzstd::decoding::StreamingDecoder;
+
+            StreamingDecoder::new(raw_bytes)
+                .map_err(|_| CompressionError::ZstdDecompress { code: 1 })?
+        };
+
+        let mut uncompressed = Vec::new();
+        decoder
+            .take(max_output_bytes.saturating_add(1))
+            .read_to_end(&mut uncompressed)
+            .map_err(CompressionError::Io)?;
+        if uncompressed.len() as u64 > max_output_bytes {
+            return Err(CompressionError::OutputLimitExceeded {
+                limit: max_output_bytes,
+                actual: uncompressed.len() as u64,
+            });
         }
+        Ok(uncompressed)
     }
 }
 

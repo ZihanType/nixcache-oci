@@ -314,7 +314,14 @@ impl Downloads {
             })
             .buffered(WINDOW)
             .map(|result| result.map(|(data, _permit)| data));
-        Ok(verified_body(parts, expected, total, archive, progress))
+        // 在组合分段和完整性检查之间擦除流类型，限制嵌套异步刷新带来的类型深度。
+        Ok(verified_body(
+            parts.boxed(),
+            expected,
+            total,
+            archive,
+            progress,
+        ))
     }
 }
 

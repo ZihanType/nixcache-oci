@@ -106,9 +106,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Commands::Auth(args) => server::authenticate(args).await?,
         Commands::Cache(args) => server::clean(args)?,
         Commands::Artifact(command) => artifact::run(command)?,
-        Commands::Metadata { oci } => {
+        Commands::Metadata {
+            oci,
+            non_interactive,
+        } => {
             let (repo, registry) = oci.resolve()?;
-            let index = server::list_index(&repo, &registry).await?;
+            let index = server::list_index(&repo, &registry, non_interactive).await?;
             println!("{{\"entries\":{}}}", index.len());
         }
         Commands::Usage(args) => usage::run(args).await?,

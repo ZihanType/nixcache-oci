@@ -57,6 +57,9 @@ pub enum Commands {
     Metadata {
         #[command(flatten)]
         oci: OciTargetArgs,
+        /// 仅在可保证无交互时读取系统凭据
+        #[arg(long)]
+        non_interactive: bool,
     },
     /// 只读查询 Cloudflare 账户与项目的免费额度消耗
     Usage(UsageArgs),

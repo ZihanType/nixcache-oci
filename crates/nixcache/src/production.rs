@@ -25,7 +25,7 @@ const CONCURRENCY: usize = 8;
 pub(crate) type Proofs = BTreeMap<StoreHash, OfficialEvidence>;
 pub(crate) type Entries = HashMap<StoreHash, Arc<IndexEntry>>;
 
-pub struct Production {
+pub(crate) struct Production {
     digest: String,
     manifest: OciImageManifest,
     key: String,
@@ -37,7 +37,7 @@ pub struct Production {
 /// 计划与验收快照持有同一份生产清单，不在提交或重试时重选归档。
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Prepared {
+pub(crate) struct Prepared {
     pub(crate) previous: String,
     pub(crate) body: String,
     pub(crate) digest: String,
@@ -48,7 +48,7 @@ pub struct Prepared {
 
 impl Production {
     /// 信任根来自调用方。即使索引为空，曾发布过的包也不能自行更换签名密钥。
-    pub async fn load<T: OciTransport + Clone>(
+    pub(crate) async fn load<T: OciTransport + Clone>(
         oci: &OciClient<T>,
         key: &str,
         digest: Option<&ContentDigest>,
@@ -70,7 +70,7 @@ impl Production {
         })
     }
 
-    pub fn digest(&self) -> &str {
+    pub(crate) fn digest(&self) -> &str {
         &self.digest
     }
 
@@ -79,7 +79,7 @@ impl Production {
     }
 
     /// 接受已核准范围内的上传和续期集合。旧版压缩归档仍有效时沿用该版本。
-    pub async fn prepare<T: OciTransport + Clone>(
+    pub(crate) async fn prepare<T: OciTransport + Clone>(
         self,
         oci: &OciClient<T>,
         uploads: Vec<ExportedStorePath>,
@@ -228,7 +228,7 @@ impl Production {
 
 impl Prepared {
     /// 写任务在工作流中互斥。提交前再次确认当前生产入口，防止使用过期的计划覆盖新发布。
-    pub async fn commit<T: OciTransport + Clone>(
+    pub(crate) async fn commit<T: OciTransport + Clone>(
         &self,
         oci: &OciClient<T>,
     ) -> Result<(), BuilderError> {

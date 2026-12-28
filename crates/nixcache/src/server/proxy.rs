@@ -34,7 +34,6 @@ use super::{
     download::{Downloads, Source, THRESHOLD},
     error::ProxyIndexError,
     health::ReadHealth,
-    personal::check_package,
 };
 use crate::{receipt::nix32, server::index::CacheIndex};
 
@@ -146,15 +145,7 @@ async fn handle_refresh(
     State(state): State<AppState>,
     health: Option<Extension<ReadHealth>>,
 ) -> impl IntoResponse {
-    let result = async {
-        let count = state.index.force_refresh().await?;
-        if health.is_some() {
-            check_package(&state.oci_client).await?;
-        }
-        Ok(count)
-    }
-    .await;
-    match result {
+    match state.index.force_refresh().await {
         Ok(count) => {
             if let Some(Extension(health)) = health {
                 health.refreshed();

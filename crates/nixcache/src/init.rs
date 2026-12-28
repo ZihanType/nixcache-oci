@@ -26,7 +26,7 @@ fn check_visibility(repo: &str, visibility: Option<Visibility>) -> Result<(), Bu
     }
 }
 
-/// 每次发布前复核私有性，不能沿用初始化命令或之前任务的结论。
+/// 每次发布或个人读取前复核私有性，不能沿用初始化命令或之前任务的结论。
 pub async fn check_private_package<T: OciTransport + Clone>(
     oci: &OciClient<T>,
 ) -> Result<(), BuilderError> {
@@ -44,7 +44,7 @@ async fn check_anonymous<T: OciTransport + Clone>(oci: &OciClient<T>) -> Result<
         oci.manifests().anonymous_pull_denied(MARKER).await,
         Ok(true)
     ) {
-        return Err(invalid("无法确认 GHCR 已拒绝匿名拉取，停止上传"));
+        return Err(invalid("无法确认 GHCR 已拒绝匿名拉取，停止访问"));
     }
     Ok(())
 }

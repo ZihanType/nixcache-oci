@@ -165,12 +165,22 @@ exit 1
                 assert "enable" not in calls.read_text()
             assert "fixture-" not in result.stdout + result.stderr
 
+        # 命令行元数据检查与列表查询同样要能明确禁止凭据交互。
+        for command in (["metadata"], ["list", "--all"]):
+            calls.write_text("")
+            result = subprocess.run([binary, *command, "--non-interactive"],
+                                    env={**reader, "FAULT": "disable"}, stdin=subprocess.DEVNULL,
+                                    timeout=10, capture_output=True, text=True)
+            assert result.returncode == 1 and "凭据" in result.stderr, result
+            assert lookup not in calls.read_text() and not (root / "prompted").exists()
+            assert not packages.personal_calls
         # 附件使用独立凭据。即使 CI 环境遗留了正确的密钥，静默读取失败也不能改用它。
         original, sealed, output = root / "original", root / "sealed", root / "output"
         original.write_text("fixture-private-input")
         key = b64encode(bytes(range(32))).decode()
         env.update(GITHUB_REPOSITORY=repo, NIXCACHE_ARTIFACT_KEY=key)
-        check("artifact", "seal", "snapshot", original, sealed)
+        # 发布记录只能由统一发布任务创建，静默解密使用普通加密诊断附件。
+        check("artifact", "seal", "diagnostic", original, sealed)
         decrypt = [binary, "artifact", "decrypt", sealed, "--output", output, "--non-interactive"]
         for failure, flags, code in [("authorization", [], 1), ("backup", ["--backup", sealed], 2),
                                      ("artifact", [], 0)]:
@@ -222,6 +232,18 @@ exit 1
             nar = next(line[5:] for line in meta.splitlines() if line.startswith("URL: "))
             digest = next(line[10:] for line in meta.splitlines() if line.startswith("FileHash: "))
             assert read("/private/" + nar, 206, Range="bytes=1-7") == blobs[digest][1:8]
+            # 固定摘要仍需核验初始化标记。刷新失败时既不能读取私有命中，也不能回源。
+            marker = tags.pop("nixcache-initialized")
+            read("/_refresh", 500, method="POST")
+            packages.personal_calls.clear()
+            read("/private/" + archive, 502)
+            read("/private/" + nar, 502, Range="bytes=1-7")
+            missing = "/" + "0" * 32 + ".narinfo"
+            read(missing, 502)
+            assert not any(path == missing for _, path, _ in packages.personal_calls)
+            tags["nixcache-initialized"] = marker
+            read("/_refresh", method="POST")
+            assert read("/private/" + archive).decode() == meta
             store = f"local?root={root}/reader"
             client = ["nix", "--option", "netrc-file", netrc, "--option", "trusted-public-keys", trusted]
             subprocess.run([*client, "copy", "--from", url, "--to", store, path], env=reader, timeout=40, check=True)
@@ -235,6 +257,17 @@ exit 1
         ordinary = {**reader, "FAULT": "login"}
         login(binary, ordinary, "invalid-pat", False)
         assert not (root / "saved").exists()
+        # 初始化后改变包可见性或匿名访问权限，个人入口必须重新核对，不能保存 PAT 或就绪。
+        for packages.failure in ("public", "anonymous", "wrong-package"):
+            login(binary, ordinary, token, False)
+            assert not (root / "saved").exists()
+            for args in (["auth", "status"], ["proxy", "--personal", "--trusted-key", trusted,
+                                             "--port", str(free_port()), "--ready-file", ready, "--segments", "memory"]):
+                result = subprocess.run([binary, *args, "--non-interactive"], env=reader,
+                                        timeout=10, capture_output=True, text=True)
+                assert result.returncode and "GHCR" in result.stderr
+                assert not ready.exists() and not list(directory.glob("local-*.netrc"))
+        packages.failure = None
         login(binary, ordinary, token, True)
         assert (root / "saved").exists()
         subprocess.run([binary, "auth", "status"], env=ordinary, timeout=10, check=True)

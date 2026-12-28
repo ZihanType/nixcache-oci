@@ -52,6 +52,8 @@ impl CacheIndex {
     pub(super) async fn find_nar(&self, name: &str) -> Result<Option<IndexEntry>, ProxyIndexError> {
         let request = NarRequest::new(name);
         let Some(hash) = request.hash() else {
+            // 官方归档名可能不含 Store 哈希，刷新失败时同样禁止回源。
+            self.live.ensure_current(self.ttl).await?;
             return Ok(None);
         };
         Ok(self

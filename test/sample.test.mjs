@@ -46,12 +46,25 @@ test('本机候选路径即使复用已有正文也计算核实延迟，覆盖�
     private:rows(i=>({staged:i!==2,entry:{origin:i===1 ? {...origin,runner_id:'other'} : origin,added:'1970-01-01T00:00:01.200Z'}}))},
     outcomes:rows(()=>({kind:'reused'}))});
   const baseline = rows(i=>({archive:'existing',stored:12,verified:true,covered:i===2,served:false}));
-  const records = paths.map(item=>({path:item.path,built:true,observedAtMs:1100,finishedAtMs:1200}));
+  const records = paths.map(item=>({path:item.path,built:true,outcome:'prepared',observedAtMs:1100,finishedAtMs:1200}));
   const {timing} = sample(raw,baseline,{before:[],startedAtMs:1000,finishedAtMs:1200},
     {records,closedAtMs:1300,uploads:[{event:'journal',version:1}]});
   assert.deepEqual(timing.latencyMs,[100]);
   assert.equal(timing.unknown,0);
   assert.equal(timing.uploadBytes,0);
+});
+
+test('后台准备失败后才补漏的产物保留构建来源，核实时间未知', () => {
+  const id = '1'.repeat(32);
+  const path = '/nix/store/' + id + '-retry';
+  const origin = {run_id:7,run_attempt:1,runner_id:'a'};
+  const raw = JSON.stringify({origin,capture:{runtime:[],paths:[{path,narSize:10,references:[]}],
+    private:{[id]:{staged:true,entry:{origin}}}},outcomes:{[id]:{kind:'uploaded'}}});
+  const result = sample(raw,{[id]:{archive:'abc',stored:12}},{before:[],startedAtMs:0,finishedAtMs:1200},
+    {records:[{path,built:true,outcome:'deferred',observedAtMs:100,finishedAtMs:400}],closedAtMs:1400});
+  assert.equal(result.paths[0].source,'built');
+  assert.deepEqual(result.timing.latencyMs,[]);
+  assert.equal(result.timing.unknown,1);
 });
 
 test('跨构建结束的请求分段计量，并行传输取时间并集，漏通知延迟未知', () => {

@@ -53,6 +53,7 @@ class Packages(BaseHTTPRequestHandler):
     pause_upload = None
     pause_manifest = None
     wait_for_manifests = None
+    archive_puts = []
     archive_checks = []
     archive_status = {}
     personal_calls = []
@@ -192,6 +193,7 @@ class Packages(BaseHTTPRequestHandler):
             self.received_sizes.append(len(data))
             key = digest(data)
             if part.startswith("blobs/uploads/"):
+                self.archive_puts.append(key)
                 if self.pause_upload:
                     started, release = self.pause_upload
                     type(self).pause_upload = None
@@ -376,6 +378,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     if mode == "--build-notifications":
         check("init")
         check_build_notifications(binary, env, check, tags, registry_reads)
+        server.shutdown()
+        sys.exit(0)
+    if mode == "--stream-pressure":
+        # 需排空 130 份 8 MiB 原始 NAR，慢速 Runner 最多等待三分钟。
+        command_timeout = 180
+        from streaming import check_pressure
+        check("init")
+        check_pressure(binary, env, check, Packages)
         server.shutdown()
         sys.exit(0)
     if mode == "--stream-faults":

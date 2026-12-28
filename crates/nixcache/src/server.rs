@@ -1,5 +1,3 @@
-#[cfg(not(unix))]
-use std::future;
 use std::{
     collections::HashMap,
     error::Error,
@@ -14,8 +12,6 @@ use axum::Extension;
 use nixcache_core::{IndexEntry, StoreHash};
 use nixcache_ghcr::{ContentDigest, OciClient, ReqwestTransport, create_tokio_reqwest_client};
 use reqwest::{Client, redirect::Policy};
-#[cfg(unix)]
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::{net::TcpListener, signal::ctrl_c};
 use tracing::{info, warn};
 
@@ -175,6 +171,12 @@ impl Args {
 }
 
 async fn shutdown_signal() {
+    #[cfg(not(unix))]
+    use std::future;
+
+    #[cfg(unix)]
+    use tokio::signal::unix::{SignalKind, signal};
+
     let ctrl_c = async {
         ctrl_c().await.expect("failed to install Ctrl+C handler");
     };
@@ -216,17 +218,21 @@ pub(crate) async fn read_index(
 pub async fn list_index(
     repo: &str,
     registry: &str,
+    non_interactive: bool,
 ) -> Result<HashMap<StoreHash, IndexEntry>, BuilderError> {
     let key = Env::get("NIXCACHE_PUBLIC_KEY")
         .ok_or_else(|| BuilderError::Read("缺少缓存签名公钥".into()))?;
     let credentials = if let Some(token) = Env::get_first(&["GITHUB_TOKEN", "GH_TOKEN"]) {
         AuthTokenArgs::default().credentials_from_token(token)
     } else {
-        personal::stored(repo, false)
+        personal::stored(repo, non_interactive)
             .map_err(|error| BuilderError::Read(error.to_string()))?
             .credentials()
     };
     let oci = create_tokio_reqwest_client(registry, repo, credentials, false, Default::default())?;
+    personal::check_package(&oci)
+        .await
+        .map_err(|error| BuilderError::Read(error.to_string()))?;
     read_index(&oci, key).await
 }
 
@@ -311,7 +317,6 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
     let mut prepared = None;
 
     let key = if args.personal {
-        personal::check_package(&oci).await?;
         args.trusted_key.clone().ok_or(ProxyIndexError::Integrity)?
     } else {
         Env::get("NIXCACHE_PUBLIC_KEY").ok_or(ProxyIndexError::Integrity)?
@@ -321,6 +326,8 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
         let (index, plan) = build::prepare(targets, &repo, oci.clone(), key).await?;
         prepared = Some(plan);
         index
+    } else if args.personal {
+        LiveIndex::open_personal(oci.clone(), key, pinned).await?
     } else {
         LiveIndex::open(oci.clone(), key, pinned).await?
     };
@@ -349,7 +356,11 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
         _ => None,
     };
 
+    let build_health = state.index.live.build_health.clone();
     let mut app = create_router(state);
+    if let Some(health) = build_health {
+        app = health.monitor_build(app);
+    }
     if args.segments.is_some() {
         app = app.layer(Extension(Downloads::new(store)))
     }

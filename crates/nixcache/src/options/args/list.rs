@@ -25,6 +25,10 @@ pub struct ListArgs {
     #[command(flatten)]
     pub oci: OciTargetArgs,
 
+    /// 仅在可保证无交互时读取系统凭据
+    #[arg(long)]
+    pub non_interactive: bool,
+
     #[command(flatten)]
     pub selector: CacheSelectorArgs,
 

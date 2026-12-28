@@ -63,7 +63,8 @@ export function sample(raw, baseline, evidence, {uploads,records=[],closedAtMs,d
     const reusedBody = kind === 'reused' && capture.private?.[id]?.staged && mine;
     if (role !== 'probe' && (kind === 'uploaded' || reusedBody)) {
       const record = observed.get(item.path);
-      const delay = mine ? elapsed(record?.observedAtMs,record?.finishedAtMs) : null;
+      // 补漏后成功的路径仍可从通知判断构建来源，失败尝试的结束时间不能当成核实时间。
+      const delay = mine && record?.outcome === 'prepared' ? elapsed(record.observedAtMs,record.finishedAtMs) : null;
       if (delay === null) timing.unknown++;
       else timing.latencyMs.push(delay);
     }
