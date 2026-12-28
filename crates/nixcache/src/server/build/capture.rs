@@ -15,6 +15,7 @@ use nixcache_core::{
     BuildReceipt, NarDigest, PathOutcome, StoreHash, SystemArch, timestamp::seconds_z,
     validate_store_path,
 };
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
 use serde_json::to_vec;
 use tempfile::tempdir;
@@ -76,10 +77,19 @@ pub async fn capture(dir: &Path, report: &Path, output: &Path) -> Result<(), Pro
 }
 
 async fn probe(system: SystemArch, run: u64, attempt: u64) -> Result<String, ProxyError> {
-    // 探针内容仅由本轮可信身份生成，不接受来自工作区的任意文件、路径或符号链接。
+    // 保留平台与轮次，另加每次捕获独立的 256 位随机值，供迁移端验证确实读到了探针。
+    // 随机值只写入探针正文，不能进入回执或日志。
+    let mut bytes = [0; 32];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| BuildSession)?;
+    let nonce: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     let dir = tempdir().map_err(|_| BuildSession)?;
     let file = dir.path().join("nixcache-probe");
-    save(&file, format!("{system} {run}.{attempt}\n").as_bytes())?;
+    save(
+        &file,
+        format!("{system} {run}.{attempt}\n{nonce}\n").as_bytes(),
+    )?;
     let result = checked(Command::new("nix-store").arg("--add").arg(file)).await?;
     let path = str::from_utf8(&result.stdout)
         .map_err(|_| BuildSession)?

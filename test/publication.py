@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory, mkdtemp
 
@@ -39,6 +40,8 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         }'''.replace("@hash@", sample_hash)
         linux, mac = "x86_64-linux", "aarch64-darwin"
         systems = f"{linux},{mac}"
+
+        probe_nonces = set()
 
         def capture(system, failed=False, fixed=None, alias=None, shared_dependency=False, content=None):
             env.pop("NIXCACHE_RECEIPT_ATTEMPTS", None)
@@ -85,12 +88,25 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
                     report.write_text(json.dumps({"failedBuild": [plan[0]["drvPath"]]}))
                 else:
                     report.write_text(nix(*command))
-                check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt)
+                log = check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt)
+            # 同一平台和尝试重新捕获也必须生成独立的实读证明。只从隔离 Store 读取探针。
+            captured = json.loads(receipt.read_text())
+            store = Path(env["NIX_REMOTE"].removeprefix("local?root="))
+            probe = store / Path(captured["capture"]["probe"]).relative_to("/")
+            header = f"{system} {env['GITHUB_RUN_ID']}.{env['GITHUB_RUN_ATTEMPT']}\n"
+            data = probe.read_bytes()
+            assert data.startswith(header.encode())
+            nonce = data[len(header):]
+            assert re.fullmatch(rb"[0-9a-f]{64}\n", nonce)
+            assert nonce not in probe_nonces
+            probe_nonces.add(nonce)
+            assert nonce.strip() not in receipt.read_bytes() and nonce.strip() not in log.encode()
             sealed = root / f"receipt-{system}.enc"
             sealed.unlink(missing_ok=True)
             check("artifact", "seal", "receipt", receipt, sealed)
             del env["NIXCACHE_INPUT_ID"], env["NIXCACHE_SYSTEM"]
-            return json.loads(receipt.read_text())
+            assert nonce.strip() not in sealed.read_bytes()
+            return captured
 
         before = tags["cache-index"]
         # 回环注册表收到正文后首次拒绝。实际发送量应包含重试，重复字节不能算成净增量。
