@@ -50,7 +50,7 @@ test('GHCR 测试工具与正式工具共用编译环境，测试功能只用于
   ]);
 });
 
-test('发行依赖本地回收验证，测试任务不能创建或删除线上包', () => {
+test('发行依赖回环快照、个人代理与构建验证，测试任务不能创建或删除线上包', () => {
   const release = readFileSync('.github/workflows/release-and-cache.yml', 'utf8');
   const ci = readFileSync('.github/workflows/ci.yml', 'utf8');
   assert.doesNotMatch(release + ci, /packages: write|gh api --method DELETE|retention-ghcr/);
@@ -58,7 +58,9 @@ test('发行依赖本地回收验证，测试任务不能创建或删除线上�
   assert.match(release, /^  publish:\n(?: .*\n)*?    needs: \[quality,/m);
   const [job] = ci.split(/\n  (?=[a-z-]+:\n)/).filter(section => section.includes('bash test/test-e2e.sh'));
   const entry = readFileSync('test/test-e2e.sh', 'utf8');
-  assert.match(entry, /node test\/test-retention.mjs/);
+  assert.match(entry, /--ghcr-snapshot[\s\S]+--personal\ncheck_build/);
+  assert.match(entry, /for suite in build-notifications streaming stream-faults capture-query capture-order stream-proofs/);
+  assert.doesNotMatch(entry, /node test\/(?:publish-one|publish-closure|streaming|test-retention)\.mjs/);
   assert.match(job, /cachix\/install-nix-action@/);
   assert.match(job, /name: ghcr-e2e-tools/);
   assert.match(job, /apt-get install .*clang llvm[\s\S]+AR_wasm32_unknown_unknown: \/usr\/bin\/llvm-ar[\s\S]+CC_wasm32_unknown_unknown: \/usr\/bin\/clang[\s\S]+npm run build/);

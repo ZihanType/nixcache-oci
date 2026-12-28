@@ -90,7 +90,7 @@ for (const mode of ['run', 'workflow']) {
         const started = context.invoke('start');
         assert.equal(started.status, 0, started.stderr);
         const workflow = readFileSync(new URL('../actions/proxy/action.yml', import.meta.url), 'utf8');
-        const enable = workflow.split('        if [[ "$OPERATION" == start ]]; then')[1].split('        fi')[0];
+        const enable = workflow.split('        if [[ "$OPERATION" == start || "$OPERATION" == ready ]]; then')[1].split('        fi')[0];
         const output = join(context.directory, 'github-env');
         const enabled = spawnSync('bash', ['-c', enable], { env: { ...context.env, GITHUB_ENV: output }, encoding: 'utf8' });
         assert.equal(enabled.status, 0, enabled.stderr);

@@ -48,6 +48,9 @@ pub enum Artifact {
         input: PathBuf,
         #[arg(long)]
         backup: Option<PathBuf>,
+        /// 只从可无交互读取的本机凭据库获取密钥，禁止询问备份密码
+        #[arg(long, conflicts_with = "backup")]
+        non_interactive: bool,
         #[arg(long)]
         output: Option<PathBuf>,
     },
@@ -395,10 +398,15 @@ pub fn run(command: Artifact) -> Result<()> {
         Artifact::Decrypt {
             input,
             backup,
+            non_interactive,
             output,
         } => {
             let mut bytes = Zeroizing::new(fs::read(input)?);
-            let key = keys::local(backup.as_deref())?;
+            let key = if non_interactive {
+                keys::silent()?
+            } else {
+                keys::local(backup.as_deref())?
+            };
             let body = open(&key, None, &mut bytes)?;
             if let Some(path) = output {
                 write_new(&path, body)

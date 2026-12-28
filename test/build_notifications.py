@@ -1,4 +1,5 @@
 """真实 Nix 的构建通知与原生代理会话，仅使用无外部输入的 flake。"""
+import base64
 import fcntl
 from hashlib import sha256
 from http.client import HTTPConnection
@@ -12,11 +13,17 @@ from tempfile import TemporaryDirectory
 import time
 
 
-def check_build_notifications(binary, env):
+def check_build_notifications(binary, env, check, tags, reads):
     env = dict(env, NIX_CONFIG=env["NIX_CONFIG"] + "\nsandbox = false\nsubstituters =\n",
                NIXCACHE_INPUT_ID="private-input-03", GITHUB_ACTIONS="true")
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
+        secret, public = root / "secret", root / "public"
+        env.update(HOME=tmp, NIX_USER_CONF_FILES="/dev/null")
+        subprocess.run(["nix-store", "--generate-binary-cache-key", "stream-1", secret, public],
+                       env=env, check=True, timeout=15)
+        env.update(NIXCACHE_SIGNING_KEY_FILE=str(secret), NIXCACHE_PUBLIC_KEY=public.read_text().strip())
+        initial = tags["cache-index"]
         source = root / "flake"
         source.mkdir()
 
@@ -46,7 +53,7 @@ def check_build_notifications(binary, env):
           in { ci.builds = {
             first = target "private-first";
             second = target "private-second";
-            prior = item "private-prior" "echo old > $out" {};
+            prior = item "private-prior" "echo extra > $out" {};
             pending = item "private-pending" "echo later > $out" {};
             unrelated = item "private-unrelated" "echo unrelated > $out" {};
           }; };
@@ -102,6 +109,7 @@ def check_build_notifications(binary, env):
         wrapper.write_text("""#!/bin/sh
 if [ "$1" = path-info ] && [ ! -f "$GATE.released" ]; then
   python3 - "$GATE" "$@" <<'BLOCK' || exit 1
+import base64
 import fcntl
 from pathlib import Path
 import sys
@@ -189,7 +197,8 @@ exec "$REAL_NIX" "$@"
         assert scope["partial"] and scope["attempt"] == 1
         for path in paths:
             key = Path(path).name[:32]
-            assert submission["outcomes"][key]["kind"] == "uploaded"
+            expected = "reused" if path == prior["outputs"]["out"] else "uploaded"
+            assert submission["outcomes"][key]["kind"] == expected
             assert scope["private"][key]["entry"]["narinfo_meta"]["store_path"] == path
         # 已登记的选定输出与源码可发布。无关路径、未选定兄弟输出和重放不获得签名。
         for path in (unrelated["outputs"]["out"], extra_output["outputs"]["dev"]):
@@ -197,40 +206,78 @@ exec "$REAL_NIX" "$@"
         records = [json.loads(line) for line in (session / "stream.jsonl").read_text().splitlines()]
         assert sorted(item["path"] for item in records if item["uploaded"]) == sorted(authorized)
 
-        # 即使条目路径未变，索引中的原始大小也须由签名证明；失败不得交付钩子。
-        env["NIXCACHE_METADATA_URL"] = env.pop("TEST_STARTUP_GATEWAY")
-        damaged = root / "damaged"
-        invalid = subprocess.run([*args[:-1], damaged], env=env, capture_output=True, timeout=15)
-        assert invalid.returncode > 0 and not damaged.exists()
+        assert tags["cache-index"] == initial, "仅捕获不得发布或续期"
+        assert all(item["staged"] and item["manifest_digest"] in tags.values()
+                   for item in scope["private"].values())
 
-        # 再次启动通用 Action 的真实代理会话，先前未实现的产物由本轮 Nix 重新通知。
+        # 同一正文对应两份可独立核实的路径候选，但仅传输一次正文。
+        candidates = [item for item in scope["private"].values()
+                      if item["entry"]["narinfo_meta"]["store_path"] in (prior["outputs"]["out"], result[1]["outputs"]["dev"])]
+        assert len(candidates) == 2
+        assert len({c["entry"]["nar_digest"] for c in candidates}) == 1
+        assert len({c["manifest_digest"] for c in candidates}) == 2
+        protected = dict(env, GITHUB_REPOSITORY="fixture/ci",
+                         NIXCACHE_ARTIFACT_KEY=base64.b64encode(os.urandom(32)).decode())
+        sealed = root / "receipt.enc"
+        subprocess.run([binary, "artifact", "seal", "receipt", receipt, sealed],
+                       env=protected, check=True, timeout=10)
+        assert b"/nix/store/" not in sealed.read_bytes()
+        opened = root / "opened"
+        for name, value in (("GITHUB_RUN_ID", "9"), ("NIXCACHE_REPO", "fixture/other"),
+                            ("NIXCACHE_SYSTEM", "wrong"), ("NIXCACHE_INPUT_ID", "another")):
+            result = subprocess.run([binary, "artifact", "open", "receipt", sealed, opened],
+                                    env=protected | {name: value}, capture_output=True, timeout=10)
+            assert result.returncode != 0 and not opened.exists()
+        subprocess.run([binary, "artifact", "open", "receipt", sealed, opened],
+                       env=protected, check=True, timeout=10)
+        assert opened.read_bytes() == receipt.read_bytes()
+
+        # 代理开始加载后才交付登记清单。期间插入另一版生产标签，钩子必须采用新基线。
         action = Path(__file__).resolve().parents[1] / "actions/proxy/session.sh"
         (root / "nixcache").symlink_to(binary)
         wrapper.unlink()
-        action_env = dict(env, RUNNER_TEMP=tmp, NIXCACHE_OBSERVE="true", NIXCACHE_PORT=str(number), NIXCACHE_BUILD_TARGETS=str(manifest),
-                          NIXCACHE_INPUT_ID_FILE=str(identity), PATH=f"{root}:{env['PATH']}")
+        manifest.unlink()
+        digest.unlink()
+        reads.clear()
+        action_env = dict(env, RUNNER_TEMP=tmp, NIXCACHE_OBSERVE="true", NIXCACHE_PORT=str(number),
+                          NIXCACHE_BUILD_TARGETS=str(manifest), PATH=f"{root}:{env['PATH']}")
         del action_env["NIXCACHE_INPUT_ID"]
         action_env["NIXCACHE_PROXY_SIGNING_KEY"] = Path(action_env.pop("NIXCACHE_SIGNING_KEY_FILE")).read_text().strip()
-        command = '''set -eu
-          test -z "${NIXCACHE_PROXY_SIGNING_KEY-}${NIXCACHE_SIGNING_KEY_FILE-}"
-          nix config show narinfo-cache-negative-ttl | grep -qx 0
-          hook=$(cat "$NIXCACHE_BUILD_SESSION/hook")
-          nix build --no-link --option post-build-hook "$hook" path:.#ci.builds.pending
-        '''
-        run = subprocess.run(["bash", action, "run", "bash", "-c", command], cwd=source, env=action_env,
-                             capture_output=True, text=True, timeout=45)
-        assert run.returncode == 0, "通用代理会话没有交付可用的构建钩子"
-        # 新构建仍只有 pending。原图内已有的私有路径在后台登记，不得重复上传。
+
+        def operate(step):
+            result = subprocess.run(["bash", action, step], cwd=source, env=action_env,
+                                    capture_output=True, text=True, timeout=30)
+            assert result.returncode == 0, result.stderr
+
         build = root / "nixcache-build"
-        summary = json.loads((build / "drained.json").read_text())
+        operate("preload")
+        del action_env["NIXCACHE_PROXY_SIGNING_KEY"]
+        try:
+            deadline = time.monotonic() + 5
+            while not any(part.startswith("blobs/") for _, part in reads):
+                assert time.monotonic() < deadline, "求值完成之前应开始读取生产索引"
+                time.sleep(0.02)
+            assert not (build/"hook").exists()
+            check("snapshot-fixture", "--signing-key-file", secret, "--path", prior["outputs"]["out"])
+            assert tags["cache-index"] != initial
+            current = tags["cache-index"]
+            digest.write_text(sha256(json.dumps(registration).encode()).hexdigest())
+            manifest.write_text(json.dumps(registration))
+            operate("ready")
+            hook = (build/"hook").read_text().strip()
+            preparation = json.loads((build/"preparation.json").read_text())
+            assert preparation["indexEntries"] == 1
+            nix("build", "--no-link", "--option", "post-build-hook", hook, "path:.#ci.builds.pending")
+        finally:
+            operate("stop")
+        assert tags["cache-index"] == current, "取消构建不得续期或提交新路径"
+        summary = json.loads((build/"drained.json").read_text())
         timing = json.loads((root/"proxy-timing.json").read_text())
         assert timing["startedAtMs"] <= timing["finishedAtMs"]
-        assert (root/"operations.private").stat().st_mode & 0o077 == 0
         events = [json.loads(line) for line in (build / "authorized.jsonl").read_text().splitlines()]
         fresh = pending["outputs"]["out"]
         assert [event["path"] for event in events if event["built"]] == [fresh]
-        existing = [*authorized, prior["outputs"]["out"]]
-        assert sorted(event["path"] for event in events if event["covered"]) == sorted(existing)
-        assert summary["published"] == len(events) == len(existing) + 1
+        assert [event["path"] for event in events if event["covered"]] == [prior["outputs"]["out"]]
+        assert summary["prepared"] == len(events) == 2
         records = [json.loads(line) for line in (build / "stream.jsonl").read_text().splitlines()]
         assert [record["path"] for record in records if record["uploaded"]] == [fresh]

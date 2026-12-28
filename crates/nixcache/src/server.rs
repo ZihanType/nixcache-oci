@@ -1,6 +1,5 @@
 #[cfg(not(unix))]
 use std::future;
-
 use std::{
     collections::HashMap,
     error::Error,
@@ -13,19 +12,16 @@ use std::{
 
 use axum::Extension;
 use nixcache_core::{IndexEntry, StoreHash};
-use nixcache_ghcr::{OciClient, ReqwestTransport, create_tokio_reqwest_client};
+use nixcache_ghcr::{ContentDigest, OciClient, ReqwestTransport, create_tokio_reqwest_client};
 use reqwest::{Client, redirect::Policy};
-
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
-
 use tokio::{net::TcpListener, signal::ctrl_c};
 use tracing::{info, warn};
 
 use crate::{
     BuilderError,
     env::Env,
-    metadata::{MetadataClient, ReadClient},
     options::{
         AuthTokenArgs, CachePolicyArgs, DEFAULT_SERVER_LISTEN, DEFAULT_SERVER_PORT, OciTargetArgs,
         ServerBindArgs,
@@ -79,7 +75,7 @@ pub struct Args {
 
     /// CI 的本轮构建目标清单，启动时按本机派生图核对选定输出。
     #[cfg(unix)]
-    #[arg(long, requires = "build_session", conflicts_with = "personal")]
+    #[arg(long, requires = "build_session", conflicts_with_all = ["personal", "snapshot_digest"])]
     build_targets: Option<PathBuf>,
 
     /// CI 的新建私有目录，保存钩子入口与已核准路径明细。
@@ -92,7 +88,11 @@ pub struct Args {
     #[arg(long, requires = "build_targets", conflicts_with = "personal")]
     signing_key_stdin: bool,
 
-    /// 仅监听本机，分别访问 Worker 和 GHCR，生成独立的本地 netrc
+    /// 固定生产清单摘要。刷新只重新核实原快照，不跟随最新标签。
+    #[arg(long)]
+    snapshot_digest: Option<String>,
+
+    /// 仅监听本机，使用个人 GHCR 只读凭据，生成独立的本地 netrc
     #[arg(long, conflicts_with = "github_token")]
     personal: bool,
 
@@ -100,9 +100,13 @@ pub struct Args {
     #[arg(long, requires = "personal", required_if_eq("personal", "true"))]
     trusted_key: Option<String>,
 
-    /// 引导时通过匿名管道依次提供 Worker 令牌和 GHCR PAT，每行一项
+    /// 引导时通过匿名管道提供一行 GHCR 只读 PAT
     #[arg(long, requires = "personal")]
     token_stdin: bool,
+
+    /// 仅在可保证无交互时读取系统凭据，授权失败立即退出
+    #[arg(long, requires = "personal")]
+    non_interactive: bool,
 
     /// 启动脚本为本次调用指定的就绪文件，在绑定并取得凭据后独占创建
     #[arg(long, requires = "personal")]
@@ -194,29 +198,14 @@ async fn shutdown_signal() {
     info!("Shutting down...");
 }
 
-fn actions_reader(repo: &str) -> Result<ReadClient, ProxyIndexError> {
-    let input = Env::get_path("NIXCACHE_INPUT_ID_FILE").ok_or(ProxyIndexError::Unavailable)?;
-    let client = MetadataClient::from_actions(&input)?;
-    if client.identity().repo != repo {
-        return Err(ProxyIndexError::Integrity);
-    }
-    Ok(ReadClient::Actions(client))
-}
-
-/// 列表和探针与代理使用同一套完整索引、增量追赶与签名检查。
-pub(crate) async fn read_index(repo: &str) -> Result<HashMap<StoreHash, IndexEntry>, BuilderError> {
-    let open = async {
-        let source = if Env::get_bool("GITHUB_ACTIONS") == Some(true)
-            || Env::get_path("NIXCACHE_INPUT_ID_FILE").is_some()
-        {
-            actions_reader(repo)?
-        } else {
-            personal::reader(repo)?
-        };
-        let key = Env::get("NIXCACHE_PUBLIC_KEY").ok_or(ProxyIndexError::Integrity)?;
-        LiveIndex::open(source, key).await.map_err(ProxyError::from)
-    };
-    let live = open.await.map_err(|e| BuilderError::Read(e.to_string()))?;
+/// 列表和探针与代理核对同一份完整生产快照。
+pub(crate) async fn read_index(
+    oci: &OciClient<ReqwestTransport>,
+    key: String,
+) -> Result<HashMap<StoreHash, IndexEntry>, BuilderError> {
+    let live = LiveIndex::open(oci.clone(), key, None)
+        .await
+        .map_err(|e| BuilderError::Read(e.to_string()))?;
     Ok(live
         .baseline
         .iter()
@@ -224,8 +213,31 @@ pub(crate) async fn read_index(repo: &str) -> Result<HashMap<StoreHash, IndexEnt
         .collect())
 }
 
+pub async fn list_index(
+    repo: &str,
+    registry: &str,
+) -> Result<HashMap<StoreHash, IndexEntry>, BuilderError> {
+    let key = Env::get("NIXCACHE_PUBLIC_KEY")
+        .ok_or_else(|| BuilderError::Read("缺少缓存签名公钥".into()))?;
+    let credentials = if let Some(token) = Env::get_first(&["GITHUB_TOKEN", "GH_TOKEN"]) {
+        AuthTokenArgs::default().credentials_from_token(token)
+    } else {
+        personal::stored(repo, false)
+            .map_err(|error| BuilderError::Read(error.to_string()))?
+            .credentials()
+    };
+    let oci = create_tokio_reqwest_client(registry, repo, credentials, false, Default::default())?;
+    read_index(&oci, key).await
+}
+
 pub async fn run(args: Args) -> Result<(), ProxyError> {
     let directory = args.directory()?;
+    let pinned = args
+        .snapshot_digest
+        .as_deref()
+        .map(ContentDigest::parse)
+        .transpose()
+        .map_err(|_| ProxyIndexError::Integrity)?;
     let (repo, registry) = args.oci.resolve()?;
     let (listen, port) = args
         .bind
@@ -241,17 +253,12 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
         .personal
         .then(|| personal::directory(&repo))
         .transpose()?;
-    let session = index_dir
-        .as_deref()
-        .map(|dir| Session::open(dir, port))
-        .transpose()
-        .map_err(|_| ProxyError::Personal("创建本地认证文件失败"))?;
-    let secrets = args
-        .personal
-        .then(|| personal::read(&repo, args.token_stdin))
-        .transpose()?;
-    let credentials = if let Some(secrets) = &secrets {
-        secrets.credentials()
+    let credentials = if args.personal {
+        if args.token_stdin {
+            personal::from_pipe()?.credentials()
+        } else {
+            personal::stored(&repo, args.non_interactive)?.credentials()
+        }
     } else {
         args.auth.resolve_credentials().await
     };
@@ -303,27 +310,24 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
     #[cfg(unix)]
     let mut prepared = None;
 
-    let mut live = if let Some(secrets) = secrets {
-        let key = args.trusted_key.clone().ok_or(ProxyIndexError::Integrity)?;
-        secrets.open(&repo, key, &oci).await?
+    let key = if args.personal {
+        personal::check_package(&oci).await?;
+        args.trusted_key.clone().ok_or(ProxyIndexError::Integrity)?
     } else {
-        let key = Env::get("NIXCACHE_PUBLIC_KEY").ok_or(ProxyIndexError::Integrity)?;
-        let client = actions_reader(&repo)?;
-
-        #[cfg(unix)]
-        {
-            if let Some(targets) = &args.build_targets {
-                let (index, plan) = build::prepare(targets, client, key).await?;
-                prepared = Some(plan);
-                index
-            } else {
-                LiveIndex::open(client, key).await?
-            }
-        }
-
-        #[cfg(not(unix))]
-        LiveIndex::open(client, key).await?
+        Env::get("NIXCACHE_PUBLIC_KEY").ok_or(ProxyIndexError::Integrity)?
     };
+    #[cfg(unix)]
+    let mut live = if let Some(targets) = &args.build_targets {
+        let (index, plan) = build::prepare(targets, &repo, oci.clone(), key).await?;
+        prepared = Some(plan);
+        index
+    } else {
+        LiveIndex::open(oci.clone(), key, pinned).await?
+    };
+
+    #[cfg(not(unix))]
+    let mut live = LiveIndex::open(oci.clone(), key, pinned).await?;
+
     if uploading {
         live.observe_downloads();
     }
@@ -349,6 +353,12 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
     if args.segments.is_some() {
         app = app.layer(Extension(Downloads::new(store)))
     }
+    // 读取权限和完整快照核实之前，不能建立或覆盖本地会话。
+    let session = index_dir
+        .as_deref()
+        .map(|dir| Session::open(dir, port))
+        .transpose()
+        .map_err(|_| ProxyError::Personal("创建本地认证文件失败"))?;
     if let Some(session) = &session {
         let key = args
             .trusted_key

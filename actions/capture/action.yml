@@ -76,7 +76,7 @@ runs:
         nixcache artifact seal receipt "$NIXCACHE_OUTPUT_RECEIPT" "$RUNNER_TEMP/receipt-$NIXCACHE_SYSTEM.enc"
         jq -er 'if .capture.partial then "result=partial" else "result=complete" end' "$NIXCACHE_OUTPUT_RECEIPT" >> "$GITHUB_OUTPUT"
         if jq -e '.capture.roots | length == 0' "$NIXCACHE_OUTPUT_RECEIPT" >/dev/null; then
-          echo '本平台已发布可用依赖，没有成功根产物可恢复。' >> "$GITHUB_STEP_SUMMARY"
+          echo '本平台已捕获可用依赖，没有成功根产物可恢复。' >> "$GITHUB_STEP_SUMMARY"
         fi
         if jq -e '.capture as $c | any(($c.restores // {} | to_entries)[];
           $c.private[.key].entry.nar_digest != .value)' "$NIXCACHE_OUTPUT_RECEIPT" >/dev/null; then

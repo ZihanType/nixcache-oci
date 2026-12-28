@@ -44,7 +44,7 @@ pub async fn probe(
     }
     let key = trust(None).await?;
     let system = SystemArch::from(system);
-    let entries = read_index(&repo).await?;
+    let entries = read_index(&oci, key.clone()).await?;
     let entry = entries
         .values()
         .filter(|e| {

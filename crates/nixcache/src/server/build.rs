@@ -16,6 +16,8 @@ use std::{
 };
 
 use futures_util::{Stream, StreamExt, stream::iter};
+use nixcache_core::metadata::BuildIdentity;
+use nixcache_ghcr::{OciClient, ReqwestTransport};
 use serde::Serialize;
 use serde_json::to_vec;
 use tempfile::{NamedTempFile, tempdir};
@@ -29,7 +31,7 @@ use tokio::{
         oneshot,
     },
     task::JoinHandle,
-    time::timeout,
+    time::{sleep, timeout},
     try_join,
 };
 
@@ -39,10 +41,9 @@ use super::{
 };
 use crate::{
     artifact::write_new,
-    metadata::ReadClient,
+    env::Env,
     nix::{NixCli, STORE_PATH_BATCH_SIZE, filter::NixPathInfoItem},
-    options::SigningKeyArgs,
-    publish::Publisher,
+    options::{DEFAULT_BASELINE_TAG, SigningKeyArgs},
     receipt::{content, official_signature},
 };
 
@@ -50,6 +51,8 @@ mod capture;
 mod graph;
 mod order;
 mod stream;
+mod upload;
+use upload::Uploader;
 
 async fn checked(cmd: &mut Command) -> Result<Output, ProxyError> {
     let result = cmd.output().await.map_err(|_| BuildSession)?;
@@ -125,6 +128,7 @@ impl Session {
 }
 
 pub(super) struct Prepared {
+    identity: BuildIdentity,
     graph: Graph,
     traversal_ms: u128,
     index_ms: u128,
@@ -133,33 +137,81 @@ pub(super) struct Prepared {
 // 派生登记和远端索引加载相互独立。两者都通过后才允许代理交付钩子。
 pub(super) async fn prepare(
     targets: &Path,
-    reader: ReadClient,
+    repo: &str,
+    oci: OciClient<ReqwestTransport>,
     key: String,
 ) -> Result<(LiveIndex, Prepared), ProxyError> {
-    let ReadClient::Actions(client) = &reader else {
+    let input = Env::get_path("NIXCACHE_INPUT_ID_FILE").ok_or(BuildSession)?;
+    let input = read_to_string(input).map_err(|_| BuildSession)?;
+    if input.is_empty()
+        || Env::get("NIXCACHE_INPUT_ID").as_ref() != Some(&input)
+        || Env::get("GITHUB_ACTIONS").as_deref() != Some("true")
+        || Env::get("NIXCACHE_REPO").is_none_or(|target| !repo.eq_ignore_ascii_case(&target))
+    {
         return Err(BuildSession);
+    }
+    let identity = BuildIdentity {
+        repo: repo.to_owned(),
+        input_hash: BuildIdentity::input_hash(input.as_bytes()),
+        run_id: Env::get("GITHUB_RUN_ID").ok_or(BuildSession)?,
+        run_attempt: Env::get("GITHUB_RUN_ATTEMPT").ok_or(BuildSession)?,
+        source_ref: Env::get("NIXCACHE_SOURCE_REF"),
     };
-    let identity = client.identity().clone();
     let ((graph, traversal_ms), (index, index_ms)) = try_join!(
         async {
+            // preload 与平台求值并行，公共工作流最后原子交付目标文件。等待上限与代理启动一致。
+            if Env::get_path("NIXCACHE_BUILD_TARGETS_SHA256_FILE").is_some() {
+                timeout(Duration::from_mins(5), async {
+                    while !targets.try_exists().map_err(|_| BuildSession)? {
+                        // 轮询只等待本机文件，最多额外等待十分之一秒。
+                        sleep(Duration::from_millis(100)).await;
+                    }
+                    Ok::<_, ProxyError>(())
+                })
+                .await
+                .map_err(|_| BuildSession)??;
+            }
             let start = Instant::now();
             let graph = Graph::load(targets, &identity).await?;
             Ok::<_, ProxyError>((graph, start.elapsed().as_millis()))
         },
         async {
             let start = Instant::now();
-            let index = LiveIndex::open(reader, key).await?;
+            let index = LiveIndex::open(oci.clone(), key.clone(), None).await?;
             Ok((index, start.elapsed().as_millis()))
         }
     )?;
+    // 交付钩子前核实可变标签。相同摘要沿用整份已验签视图，变化时重载并重设基线。
+    let start = Instant::now();
+    let index = if current(&oci, &index).await? {
+        index
+    } else {
+        let next = LiveIndex::open(oci.clone(), key, None).await?;
+        if !current(&oci, &next).await? {
+            return Err(BuildSession);
+        }
+        next
+    };
+    let index_ms = index_ms + start.elapsed().as_millis();
     Ok((
         index,
         Prepared {
+            identity,
             graph,
             traversal_ms,
             index_ms,
         },
     ))
+}
+
+async fn current(oci: &OciClient<ReqwestTransport>, index: &LiveIndex) -> Result<bool, ProxyError> {
+    let (_, digest) = oci
+        .manifests()
+        .get_with_digest(DEFAULT_BASELINE_TAG)
+        .await
+        .map_err(|_| BuildSession)?
+        .ok_or(BuildSession)?;
+    Ok(digest == index.digest())
 }
 
 #[derive(Serialize)]
@@ -177,15 +229,13 @@ pub(super) async fn start(
     state: &AppState,
     signing_key_stdin: bool,
 ) -> Result<Session, ProxyError> {
-    let Some(ReadClient::Actions(client)) = &state.index.live.client else {
-        return Err(BuildSession);
-    };
     let Prepared {
+        identity,
         graph,
         traversal_ms,
         index_ms,
     } = plan;
-    // nix store sign 需要文件名。只在本机保留权限为 0600 的临时文件，排空时一并释放。
+    // 只有受信代理能打开签名材料，加载到内存后立即释放 0600 临时文件。
     let secret = if signing_key_stdin {
         let mut key = NamedTempFile::new().map_err(|_| BuildSession)?;
         // Nix Ed25519 密钥为带名称的单行文本，只需预留一个 4 KiB 页面。
@@ -200,10 +250,8 @@ pub(super) async fn start(
     let signing = SigningKeyArgs {
         signing_key_file: secret.as_ref().map(|key| key.path().into()),
     };
-    let mut publisher =
-        Publisher::with_clients(client.clone().batched(), state.oci_client.clone(), &signing)
-            .await
-            .map_err(|_| BuildSession)?;
+    let uploader = Uploader::new(identity, state, &signing).await?;
+    drop(secret);
     DirBuilder::new()
         .mode(0o700)
         .create(dir)
@@ -240,7 +288,7 @@ pub(super) async fn start(
         let ((reply, started_at_ms, reconcile), _, mut summary) = try_join!(
             receive(socket, control, finalize, finished, notify),
             authorize(&graph, &index, notices, verified),
-            stream::consume(events, report, records, &publisher),
+            stream::consume(events, report, records, &uploader),
         )?;
         summary.started_at_ms = started_at_ms;
         summary.finished_at_ms = now()?;
@@ -252,15 +300,9 @@ pub(super) async fn start(
         rename(dir.join(".drained"), dir.join("drained.json")).map_err(|_| BuildSession)?;
         let mut status = u8::from(summary.rejected == 0);
         if reconcile {
-            publisher.begin_capture();
-            let result = capture::finish(&dir, &graph, &index, &publisher, summary).await;
+            let result = capture::finish(&dir, &graph, &index, &uploader, summary).await;
             status = result.unwrap_or_default();
         }
-        // 失败时没有完整回执，仍保存补传经过。诊断写入不改变构建结果。
-        if publisher.save_restores(&dir).is_err() {
-            eprintln!("警告：无法保存补传诊断");
-        }
-        drop(secret);
         if let Some(mut reply) = reply {
             reply.write_u8(status).await.map_err(|_| BuildSession)?;
         }

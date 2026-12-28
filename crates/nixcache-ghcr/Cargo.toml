@@ -12,6 +12,7 @@ loom = ["dep:loom"]
 [dependencies]
 # Workspace crates
 nixcache-core = { workspace = true }
+rmp-serde = { workspace = true }
 
 # Async & networking
 bytes = { workspace = true, features = ["std"] }
@@ -41,12 +42,18 @@ web-time = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 reqwest = { workspace = true, features = ["rustls", "stream"] }
 tokio = { workspace = true, features = ["fs", "io-util", "time", "sync"] }
+zstd = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ruzstd = { workspace = true, features = ["std", "hash"] }
 
 [dev-dependencies]
+ring = { workspace = true, features = ["alloc"] }
 # 仅在开发目标中允许回环注册表，单独测试本成员时也不依赖其他成员启用该功能。
 nixcache-ghcr = { workspace = true, features = ["test-ghcr"] }
 tempfile = { workspace = true, features = ["getrandom"] }
 wiremock = { workspace = true }
+ruzstd = { workspace = true, features = ["std", "hash"] }
 loom = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 static_assertions = { workspace = true }

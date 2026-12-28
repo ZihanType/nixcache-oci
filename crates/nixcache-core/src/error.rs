@@ -111,11 +111,33 @@ pub enum CoreError {
     #[error("Serialization / Deserialization error: {0}")]
     Json(String),
 
-    #[error("Invalid production index: {details}")]
+    #[error("Invalid Schema v10 root index: {details}")]
     InvalidIndex { details: String },
 
-    #[error("Invalid index entry or metadata: {details}")]
+    #[error("Invalid Schema v10 shard payload: {details}")]
+    InvalidShard { details: String },
+
+    #[error("Invalid Schema v10 index entry or metadata: {details}")]
     InvalidEntry { details: String },
+
+    #[error("Invalid Schema v10 Merkle structure: {details}")]
+    InvalidMerkle { details: String },
+
+    #[error("Invalid Schema v10 shard descriptor set: {details}")]
+    InvalidShardSet { details: String },
+
+    #[error("Invalid canonical digest in {field}: {details}")]
+    InvalidCanonicalDigest {
+        field: &'static str,
+        details: String,
+    },
+
+    #[error("Schema v10 {target} exceeds limit {limit} (actual {actual})")]
+    LimitExceeded {
+        target: &'static str,
+        limit: u64,
+        actual: u64,
+    },
 
     #[error("Build receipt origin mismatch for entry {hash}: expected {expected}, got {actual}")]
     ReceiptOriginMismatch {

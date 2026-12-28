@@ -38,6 +38,10 @@ pub async fn run_retained_gc(
     registry: &str,
     credentials: impl Into<RegistryCredentials>,
 ) -> Result<(), BuilderError> {
+    // D1 的旧归档清单不能依据日常回收计划删除。须在任何元数据写入和权限探测前拒绝。
+    if !args.dry_run {
+        return Err(invalid("旧格式清单只读，禁止执行旧版回收"));
+    }
     let started = Instant::now();
     let mut report = GcReport::new(args.report_format, args.report_file.as_deref())?;
     if args.report_format == GcReportFormat::Human {

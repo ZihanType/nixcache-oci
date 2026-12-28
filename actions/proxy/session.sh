@@ -34,7 +34,7 @@ stop_proxy() {
 
 wait_for_proxy() {
   local process_id="$1" url="$2"
-  # 完整基线分页验签与本地派生图登记可能较慢，给冷启动最多五分钟。
+  # 生产快照验签与本地派生图登记可能较慢，给冷启动最多五分钟。
   for _ in {1..300}; do
     if ! kill -0 "$process_id" 2>/dev/null; then break; fi
     if curl --silent --fail --max-time 1 "$url/nix-cache-info" | tr -d '\r' | grep -qx 'StoreDir: /nix/store'; then return; fi
@@ -52,6 +52,7 @@ proxy_timing() {
 }
 
 start_proxy() {
+  local mode=${1:-start}
   local signing_key=${NIXCACHE_PROXY_SIGNING_KEY-}
   unset NIXCACHE_PROXY_SIGNING_KEY
   : "${GITHUB_TOKEN:?需要 OCI 读取凭据}"
@@ -63,7 +64,11 @@ start_proxy() {
   umask 077
   set --
   if [[ -n "${NIXCACHE_BUILD_TARGETS-}" ]]; then
-    if [[ ! -s "${NIXCACHE_BUILD_TARGETS-}" || ! -s "${NIXCACHE_INPUT_ID_FILE-}" ]]; then
+    if [[ "$mode" == preload ]]; then
+      : "${NIXCACHE_BUILD_TARGETS_SHA256_FILE:?预加载需要目标清单摘要文件路径}"
+      [[ ! -e "$NIXCACHE_BUILD_TARGETS" && ! -e "$NIXCACHE_BUILD_TARGETS_SHA256_FILE" ]] || return 1
+    fi
+    if [[ ( "$mode" != preload && ! -s "$NIXCACHE_BUILD_TARGETS" ) || ! -s "${NIXCACHE_INPUT_ID_FILE-}" ]]; then
       echo '启用构建通知需要同时提供本轮目标清单和输入标识文件。' >&2
       return 1
     fi
@@ -84,10 +89,19 @@ start_proxy() {
     <<< "$signing_key" > "$log" 2>&1 &
   backend_pid=$!
   printf '%s\n' "$backend_pid" > "$state"
+  if [[ "$mode" == preload ]]; then return 0; fi
+  ready_proxy
+}
+
+ready_proxy() {
+  local backend_pid
+  backend_pid=$(<"$state")
+  [[ "$backend_pid" =~ ^[0-9]+$ ]] || return 1
   if wait_for_proxy "$backend_pid" "$NIXCACHE_PROXY_URL"; then
-    # 构建代理在交付钩子前已经核对全量索引并追赶增量，不重复请求同一游标。
+    # 构建代理已复核快照，不能用普通代理的刷新结果替代钩子。
     if [[ -n "${NIXCACHE_BUILD_TARGETS-}" && -s "$session/hook" ]] ||
-      curl --silent --fail --max-time 120 --request POST "$NIXCACHE_PROXY_URL/_refresh" >/dev/null; then
+      { [[ -z "${NIXCACHE_BUILD_TARGETS-}" ]] &&
+        curl --silent --fail --max-time 120 --request POST "$NIXCACHE_PROXY_URL/_refresh" >/dev/null; }; then
       proxy_timing end
       return
     fi
@@ -101,6 +115,8 @@ start_proxy() {
 }
 
 case "${1-}" in
+  preload) : "${NIXCACHE_BUILD_TARGETS:?}"; start_proxy preload ;;
+  ready) : "${NIXCACHE_BUILD_TARGETS:?}"; ready_proxy ;;
   start) start_proxy ;;
   drain) drain_proxy ;;
   stop)
@@ -120,9 +136,9 @@ case "${1-}" in
     # 命令会话保留原有配置，给排队连接最多两分钟；并发上限和空闲超时不变。
     export NIX_CONFIG="${NIX_CONFIG-}"$'\nconnect-timeout = 120\nnarinfo-cache-negative-ttl = 0'
     status=0
-    "$@" || status=$?
+    env -u GITHUB_TOKEN -u GH_TOKEN -u NIXCACHE_SIGNING_KEY_FILE "$@" || status=$?
     if [[ -n "${NIXCACHE_BUILD_TARGETS-}" ]]; then drain_proxy; fi
     exit "$status"
     ;;
-  *) echo '用法：proxy-session.sh start|drain|stop|run <命令及参数>' >&2; exit 1 ;;
+  *) echo '用法：proxy-session.sh preload|ready|start|drain|stop|run <命令及参数>' >&2; exit 1 ;;
 esac

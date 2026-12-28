@@ -45,17 +45,17 @@ pub enum Commands {
     Device(Device),
     /// 管理员通过本机 cf 查询或切换复用登记模式
     ReuseMode(ReuseMode),
-    /// 管理个人机器的两项只读凭据
+    /// 管理个人机器的 GHCR 只读凭据
     Auth(server::AuthArgs),
     /// 清理本机下载残片
     Cache(server::CacheArgs),
     /// 管理 CI 附件密钥与加密文件
     #[command(subcommand)]
     Artifact(Artifact),
-    /// 使用当前 Actions 作业的短期身份读取生产索引，只显示条目数
+    /// 核实 GHCR 生产索引和上传时间账本，仅显示条目数
     Metadata {
-        #[arg(long, env = "NIXCACHE_INPUT_ID_FILE", hide_env_values = true)]
-        input_id_file: PathBuf,
+        #[command(flatten)]
+        oci: OciTargetArgs,
     },
     /// 只读查询 Cloudflare 账户与项目的免费额度消耗
     Usage(UsageArgs),
@@ -97,7 +97,7 @@ pub enum Commands {
         #[arg(long, env = "NIXCACHE_BUILD_SESSION", hide_env_values = true)]
         build_session: PathBuf,
     },
-    /// 首次建立空标记，核实 GHCR 包为私有且拒绝匿名拉取，重复执行只校验
+    /// 确认 GHCR 私有且拒绝匿名拉取后创建空索引和账本，重复执行只校验
     Init {
         #[command(flatten)]
         oci: OciTargetArgs,
@@ -120,18 +120,19 @@ pub enum Commands {
         #[arg(long)]
         diagnostics: Option<PathBuf>,
     },
-    /// 仅供回环 GHCR 夹具验证单项发布协议
+    /// 仅用测试签名和本地路径驱动正式快照写入，不能连接生产 GHCR。
     #[cfg(feature = "test-ghcr")]
-    Publish {
-        #[arg(long, env = "NIXCACHE_INPUT_ID_FILE", hide_env_values = true)]
-        input_id_file: PathBuf,
-        #[arg(long)]
-        path: String,
-        /// 使用官方替代路径时，将已验证的证据保存到新建的私有文件
-        #[arg(long)]
-        official_evidence: Option<PathBuf>,
+    SnapshotFixture {
+        #[command(flatten)]
+        oci: OciTargetArgs,
+        #[command(flatten)]
+        auth: AuthTokenArgs,
         #[command(flatten)]
         signing: SigningKeyArgs,
+        #[arg(long, required = true)]
+        path: Vec<String>,
+        #[arg(long)]
+        prepare_only: bool,
     },
     /// 结束当前 CI 代理的通知并按内存中登记的目标补漏，成功后生成回执
     #[cfg(unix)]

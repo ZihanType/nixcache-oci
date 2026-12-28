@@ -10,7 +10,14 @@ import subprocess
 from tempfile import TemporaryDirectory
 import time
 from threading import Event
-from urllib.request import urlopen
+
+
+def signing_keys(env, root):
+    secret, public = root / "secret", root / "public"
+    env.update(HOME=str(root), NIX_USER_CONF_FILES="/dev/null")
+    subprocess.run(["nix-store", "--generate-binary-cache-key", "stream-1", secret, public],
+                   env=env, check=True, timeout=15)
+    return public.read_text().strip(), str(secret)
 
 
 def wait_for(predicate, message, timeout=15):
@@ -48,14 +55,14 @@ def proxy(binary, env, *args, timeout=None):
             service.terminate()
             output, _ = service.communicate(timeout=30)
             assert service.returncode == 0, output
-            for value in ("/nix/store/", "private-", "sha256:", env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]):
+            for value in ("/nix/store/", "private-", "sha256:", env["GITHUB_TOKEN"]):
                 assert value not in output, "代理泄露私有信息"
 
 
-def check_streaming(binary, env, downloads, packages):
-    from finish_round import official_fixture
+def check_streaming(binary, env, downloads, packages, tags, manifests, blobs, reads):
+    initial = tags["cache-index"]
     # Linux 的 $RUNNER_TEMP 位于独立构建用户无权遍历的私有目录。
-    with TemporaryDirectory() as tmp, TemporaryDirectory(dir="/tmp") as gate:
+    with TemporaryDirectory() as tmp, TemporaryDirectory(dir=env.get("TEST_GATE_DIR", "/tmp")) as gate:
         root = Path(tmp)
         # 独立 Nix 构建用户只可进入控制目录，不接触签名材料与代理会话。
         os.chmod(gate, 0o711)
@@ -67,9 +74,8 @@ def check_streaming(binary, env, downloads, packages):
         control = os.open(release, os.O_RDWR)
         identity = root / "input-id"
         identity.write_text("private-input-07")
-        key = env.pop("TEST_PUBLIC_KEY")
-        secret = env.pop("TEST_SIGNING_KEY")
-        env.update(GITHUB_ACTIONS="true", NIXCACHE_METADATA_URL=env.pop("TEST_METADATA"),
+        key, secret = signing_keys(env, root)
+        env.update(GITHUB_ACTIONS="true",
                    NIXCACHE_INPUT_ID_FILE=str(identity), NIXCACHE_PUBLIC_KEY=key,
                    NIX_CONFIG=env["NIX_CONFIG"] + "\nsandbox = false\nnarinfo-cache-negative-ttl = 0\n")
 
@@ -81,19 +87,15 @@ def check_streaming(binary, env, downloads, packages):
             return subprocess.check_output(["nix", *args], env=env, cwd=source, text=True, timeout=30)
 
         system = env["NIXCACHE_SYSTEM"] = nix("eval", "--raw", "--impure", "--expr", "builtins.currentSystem")
-        official, _, _ = official_fixture(nix, packages, env, root)
-        # 已实现源码只保留运行引用。登记目标没有其派生输入，官方路径需靠引用和签名核实。
+        # 正常依赖在登记图内。只有未选中的相邻路径会触发图外证明检查。
         expr = '''builtins.derivation {
           name = "private-wrapper";
           system = "@system@";
           builder = "/bin/sh";
           args = [ "-c" "echo $file @nonce@ > $out" ];
-          file = builtins.storePath "@official@";
-        }'''.replace("@system@", system).replace("@nonce@", root.name).replace("@official@", official)
-        wrapper = nix("build", "--impure", "--offline", "--no-link", "--print-out-paths", "--expr", expr).strip()
-        # 同样是运行引用，图外的未签名路径不能借此取得私有签名或进入发布预检。
-        unsigned = expr.replace(f'builtins.storePath "{official}"', f'builtins.toFile "unselected" "{root.name}"')
-        source_path = nix("build", "--impure", "--offline", "--no-link", "--print-out-paths", "--expr", unsigned).strip()
+          file = builtins.toFile "unselected" "@nonce@";
+        }'''.replace("@system@", system).replace("@nonce@", root.name)
+        source_path = nix("build", "--impure", "--offline", "--no-link", "--print-out-paths", "--expr", expr).strip()
         unselected = Path(source_path).read_text().split()[0]
         (source / "flake.nix").write_text("""
         { outputs = { self }: let
@@ -104,7 +106,7 @@ def check_streaming(binary, env, downloads, packages):
               builder = "/bin/sh";
               args = [ "-c" script ];
             } // args);
-            dep = item "private-library" "echo $file > $out" { file = builtins.storePath "@wrapper@"; };
+            dep = item "private-library" "echo @nonce@ > $out" {};
             a = item "private-early" "echo @nonce@ $dep > $out" { inherit dep; };
           in { ci.builds = {
             inherit a dep;
@@ -118,9 +120,9 @@ def check_streaming(binary, env, downloads, packages):
           }; };
         }
         """.replace("@system@", system).replace("@nonce@", root.name).replace("@gate@", gate)
-           .replace("@wrapper@", wrapper).replace("@extra@", source_path))
+           .replace("@extra@", source_path))
 
-        # 派生输出没有钩子通知，运行时还依赖本地已验签的官方路径。
+        # 缺少钩子通知的已实现依赖仍须从真实引用核实。
         library = nix("build", "--impure", "--offline", "--no-link", "--print-out-paths", "path:.#ci.builds.dep").strip()
 
         def dry(name):
@@ -143,23 +145,17 @@ def check_streaming(binary, env, downloads, packages):
                                      capture_output=True, text=True, timeout=20)
             assert missing.returncode != 0, "构建之前 Nix 不应能取得 A"
 
-            def copy(label):
-                downloads.clear()
-                store = f"local?root={root}/{label}"
-
-                def read(*args):
-                    subprocess.run(["nix", *args, "--option", "trusted-public-keys", key],
-                                   env=reader, check=True, timeout=40)
-
-                nix("copy", "--offline", "--from", (root / "signed-cache").as_uri(), "--to", store, official)
-                # 私有专用端点不会代发官方内容，按依赖次序从各自缓存复制。
-                for path in (wrapper, library, early):
-                    read("copy", "--no-recursive", "--from", url, "--to", store, path)
-                read("store", "verify", "--store", store, "--sigs-needed", "1", wrapper)
-                read("store", "verify", "--store", store, "--sigs-needed", "1", library)
-                read("store", "verify", "--store", store, "--sigs-needed", "1", early)
-                assert (root / label / early.lstrip("/")).read_text().strip() == f"{root.name} {library}"
-                assert downloads, "读取必须经过 GHCR"
+            prefix = "nixcache-path-" + Path(early).name[:32] + "-"
+            def early_uploaded():
+                for tag in list(tags):
+                    if tag.startswith(prefix):
+                        manifest = json.loads(manifests[tags[tag]])
+                        layer, = manifest["layers"]
+                        assert len(blobs[layer["digest"]]) == layer["size"]
+                        assert layer["digest"] in downloads
+                        assert manifest["annotations"]["org.nixos.nixcache.narinfo"].startswith(f"StorePath: {early}\n")
+                        return ("GET", "manifests/" + tag) in reads
+                return False
 
             started, resume = Event(), Event()
             packages.pause_upload = (started, resume)
@@ -174,9 +170,8 @@ def check_streaming(binary, env, downloads, packages):
                         return running.read_text().strip() == early
 
                     wait_for(executing, "后续目标没有继续构建")
-                    wait_for(lambda: query(name) == 200, "B 构建期间 A 仍不可读")
-                    readable = time.time_ns() // 1_000_000
-                    copy("before")
+                    wait_for(early_uploaded, "后续目标未退出且大归档仍阻塞时，应已核实小归档及受控清单")
+                    assert query(name) == 404 and tags["cache-index"] == initial
                     assert build.poll() is None
                 finally:
                     resume.set()
@@ -184,7 +179,7 @@ def check_streaming(binary, env, downloads, packages):
                     os.close(control)
                     build.wait(timeout=15)
                 assert build.returncode > 0
-            copy("after")
+            assert query(name) == 404
             nix("build", "--impure", "--no-link", "--option", "post-build-hook", hook, "path:.#ci.builds.burst")
             # 返回成功要保证所有已接收的输出都有终态，且会话明细仍可供补漏和保留来源。
             # 正式收尾会扩展运行闭包，未授权的相邻路径不能因进入闭包而获得签名。
@@ -204,31 +199,16 @@ def check_streaming(binary, env, downloads, packages):
             assert not any(value in failure.read_text() for value in ("/nix/store/", root.name, key))
             summary = json.loads((session / "drained.json").read_text())
             entries = [json.loads(row) for row in (session / "stream.jsonl").read_text().splitlines()]
-            assert len(entries) == 23 and summary["rejected"] == summary["deferred"] == 0
+            assert len(entries) == 21 and summary["rejected"] == summary["deferred"] == 0
             assert all(entry["path"] != unselected for entry in entries)
             assert "stream-1:" not in nix("path-info", "--json", unselected)
             assert query(Path(unselected).name[:32] + ".narinfo") == 404
-            assert all(entry["outcome"] in ("published","pending") and entry["uploaded"]
-                       for entry in entries if entry["path"] != official)
-            assert query(Path(official).name[:32] + ".narinfo") == 404, "官方归档不得进入私有索引"
-            assert not any(entry["covered"] for entry in entries), "新发布不能改写启动时的覆盖率基线"
+            assert all(entry["outcome"] == "prepared" and entry["uploaded"] for entry in entries)
+            assert not any(entry["covered"] for entry in entries)
             result, = [entry for entry in entries if entry["path"] == early]
             assert result["observedAtMs"] <= result["startedAtMs"] <= result["uploadedAtMs"] <= result["finishedAtMs"]
             assert summary["finishedAtMs"] >= max(e["finishedAtMs"] for e in entries)
-            assert query(name) == 200, "收尾后仍能读取生产缓存"
-            # 提交响应可能在依赖尚未补齐时即返回，或因丢包晚于真正可读时间。
-            assert readable >= result["observedAtMs"]
-            subprocess.run(["node", "actions/report/cost.mjs", "build"], env=worker, check=True)
-            public = (root / "cost-build.json").read_text()
-            assert all(v not in public for v in ("/nix/store/", "private-", "sha256:", worker["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]))
-            costs = json.loads(public)["rows"]
-            # 同一份提交丢失一次响应。回复未知，实际的重发和初次成本不得相互覆盖。
-            assert sum(row["requests"] for row in costs if row["retry"]) == 1
-            assert any(row["group"] == "publish" and row["retry"] for row in costs)
-            assert any(row["group"] == "index" for row in costs)
-            assert any(row["queries"] is None for row in costs if not row["retry"])
-            print("乙首次查询命中", readable - result["observedAtMs"], "ms，排空",
-                  summary["finishedAtMs"] - summary["startedAtMs"], "ms")
+            assert query(name) == 404 and tags["cache-index"] == initial, "收尾失败不能发布或续期"
 
 
 def check_capture_query(binary, env, check):
@@ -236,9 +216,10 @@ def check_capture_query(binary, env, check):
         root = Path(tmp).resolve()
         identity = root / "input-id"
         identity.write_text("private-local-query")
-        env.update(GITHUB_ACTIONS="true", NIXCACHE_METADATA_URL=env.pop("TEST_METADATA"),
-                   NIXCACHE_INPUT_ID_FILE=str(identity), NIXCACHE_PUBLIC_KEY=env.pop("TEST_PUBLIC_KEY"),
-                   NIXCACHE_INPUT_ID=identity.read_text(), NIXCACHE_SIGNING_KEY_FILE=env.pop("TEST_SIGNING_KEY"),
+        key, secret = signing_keys(env, root)
+        env.update(GITHUB_ACTIONS="true",
+                   NIXCACHE_INPUT_ID_FILE=str(identity), NIXCACHE_PUBLIC_KEY=key,
+                   NIXCACHE_INPUT_ID=identity.read_text(), NIXCACHE_SIGNING_KEY_FILE=secret,
                    NIX_REMOTE=f"local?root={root}/isolated")
 
         def run(*args):
@@ -256,12 +237,6 @@ def check_capture_query(binary, env, check):
         # 取两组百条基准量级的源码，末尾加入一个二元环，保留最后一条用于模拟丢失。
         sources = sorted(run("nix-store", "--query", "--references", drv).splitlines())
         x, y, missing = sources[-3:]
-        for path, ref in ((x, y), (y, x)):
-            record = run("nix-store", "--dump-db", path)
-            prefix, empty = record.rstrip("\n").rsplit("\n", 1)
-            assert empty == "0"
-            subprocess.run(["nix-store", "--load-db"], input=prefix + f"\n1\n{ref}\n",
-                           text=True, env=env, check=True)
         manifest, report, receipt = root / "targets", root / "report", root / "receipt"
         manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
             runAttempt=env["GITHUB_RUN_ATTEMPT"], inputId=identity.read_text(), targets=plan)))
@@ -272,6 +247,8 @@ def check_capture_query(binary, env, check):
         wrapper.write_text("""#!/bin/sh
 if [ "$1" = path-info ]; then
   echo query >> "$QUERIES"
+  # 模拟 path-info 无法将同一批内的引用环拓扑排序，不写入任何 Store 元数据。
+  case " $* " in *" $LEFT "*" $RIGHT "*) exit 1 ;; esac
   for arg in "$@"; do
     if [ "$arg" = "$FAULT_PATH" ]; then
       case "$FAULT" in
@@ -285,9 +262,9 @@ fi
 exec "$REAL_NIX" "$@"
 """)
         wrapper.chmod(0o700)
-        writer = dict(env, NIX_CONFIG=env["NIX_CONFIG"] + f"\nsubstituters = {env['TEST_UPSTREAM']}\n",
+        writer = dict(env,
                       PATH=f"{root}:{env['PATH']}", REAL_NIX=which("nix"), QUERIES=str(calls),
-                      EMPTY_STORE=str(root / "empty"))
+                      EMPTY_STORE=str(root / "empty"), LEFT=x, RIGHT=y)
         # 只让含故障路径的查询遇到命令失败、成功却漏项或空 Store。无需删除 Linux 正在使用的源码。
         # 即使目标失败，也不能跳过已登记的构建依赖。
         for fault in ("error", "omitted", "missing"):
@@ -352,7 +329,7 @@ if fault == "repeated":
     text = text.replace('"out":', '"out":null, "out":', 1)
 print(text)
 """)
-        writer = dict(env, NIX_CONFIG=env["NIX_CONFIG"] + f"substituters = {env['TEST_UPSTREAM']}\n",
+        writer = dict(env,
                       PATH=f"{root}:{env['PATH']}", REAL_NIX=which("nix"), QUERIES=str(calls))
         for fault in ("error", "duplicate", "omitted", "extra", "wrong", "invalid", "repeated"):
             session = root / ("fixed-" + fault)
@@ -378,9 +355,10 @@ def check_order(binary, env, check, registry_reads):
         root = Path(tmp)
         identity = root / "input-id"
         identity.write_text("private-shared-dependencies")
-        env.update(GITHUB_ACTIONS="true", NIXCACHE_METADATA_URL=env.pop("TEST_METADATA"),
-                   NIXCACHE_INPUT_ID_FILE=str(identity), NIXCACHE_PUBLIC_KEY=env.pop("TEST_PUBLIC_KEY"),
-                   NIXCACHE_INPUT_ID=identity.read_text(), NIXCACHE_SIGNING_KEY_FILE=env.pop("TEST_SIGNING_KEY"),
+        key, secret = signing_keys(env, root)
+        env.update(GITHUB_ACTIONS="true",
+                   NIXCACHE_INPUT_ID_FILE=str(identity), NIXCACHE_PUBLIC_KEY=key,
+                   NIXCACHE_INPUT_ID=identity.read_text(), NIXCACHE_SIGNING_KEY_FILE=secret,
                    NIX_CONFIG=env["NIX_CONFIG"] + "\nsandbox = false\n")
         system = env["NIXCACHE_SYSTEM"] = subprocess.check_output(
             ["nix", "eval", "--raw", "--impure", "--expr", "builtins.currentSystem"], env=env, text=True)
@@ -401,7 +379,7 @@ def check_order(binary, env, check, registry_reads):
         def now():
             return time.time_ns() // 1_000_000
 
-        # 三次完全命中使用同一输入。回环管理端在两次构建之间切换登记模式。
+        # 三次完全命中使用同一输入，每次构建后由独立快照夹具统一提交。
         warm = None
         for attempt, label, changed in [("1","cold",25), ("2","hit",0), ("3","hit",0),
                                         ("4","hit",0), ("5","incremental",1)]:
@@ -413,9 +391,6 @@ def check_order(binary, env, check, registry_reads):
                 identity.write_text("private-one-change")
                 env["NIXCACHE_INPUT_ID"] = identity.read_text()
             command = ["nix","build","--json","--offline","--no-link","--expr",expr]
-            # 管理员操作发生在构建之间，不计入本轮的目标登记时间。
-            with urlopen(f"{env['TEST_ROUNDS']}/{attempt}", timeout=30) as response:
-                assert response.status == 200
             registered = now()
             plan = json.loads(subprocess.check_output(command + ["--dry-run"], env=env, text=True))
             env["GITHUB_RUN_ATTEMPT"] = attempt
@@ -468,7 +443,7 @@ def check_order(binary, env, check, registry_reads):
                     stored = data["capture"]["private"][key]
                     digest = stored["entry"]["nar_digest"]
                     blob = "blobs/" + digest
-                    tag = "manifests/nixcache-nar-" + digest.removeprefix("sha256:")
+                    tag = "manifests/nixcache-path-" + key + "-" + digest.removeprefix("sha256:")
                     if outcome["kind"] == "reused":
                         assert not any(path in (blob, tag, "manifests/" + stored["manifest_digest"])
                                        for _, path in registry_reads)
@@ -481,9 +456,9 @@ def check_order(binary, env, check, registry_reads):
                     current = (data["outcomes"], {k:v for k,v in data["capture"]["private"].items() if k != probe})
                     if warm is None:
                         warm = current
-                    assert current == warm, "切换模式不能改变复用回执、原归档身份或保留时间"
+                    assert current == warm, "续期不能改变原归档身份"
                 for path in data["capture"]["roots"]:
-                    assert query(Path(path).name[:32] + ".narinfo") == 200
+                    assert query(Path(path).name[:32] + ".narinfo") == (404 if data["capture"]["private"][Path(path).name[:32]]["staged"] else 200)
 
             subprocess.run(["node","actions/capture/sample.mjs"], env=env,check=True)
             sample = json.loads((run/"sample.json").read_text())
@@ -497,7 +472,13 @@ def check_order(binary, env, check, registry_reads):
             assert metrics["counts"]["copied"] == 0 and metrics["counts"]["fallback"] == changed
             assert metrics["registrationMs"] >= 0 and metrics["proxyMs"] >= 0 and metrics["drainMs"] >= 0
             # 只对成功收尾单列范围及闭包核实耗时，主计时仍含排空、探针和补漏。
-            assert metrics["scopeMs"] >= 0 and metrics["closureMs"] >= 0
+            assert metrics["scopeMs"] >= 0 and metrics["closureMs"] >= 0 and metrics["reconcileMs"] >= 0
+            subprocess.run(["node", "actions/report/stage.mjs", "receipt", "start"], env=env, check=True)
+            subprocess.run(["node", "actions/report/stage.mjs", "receipt", "end", "success"], env=env, check=True)
+            delivery = json.loads((run / "receipt-timing.json").read_text())
+            assert delivery["deliveryMs"] == delivery["finishedAtMs"] - end
+            assert delivery["deliveryMs"] >= sample["timing"]["finishMs"]
+            assert "D1" not in (run / "summary").read_text()
             assert metrics["scopeMs"] + metrics["closureMs"] <= sample["timing"]["finishMs"]
             assert metrics["startupMs"] == start-registered
             assert 0 <= metrics["indexMs"] <= metrics["proxyMs"]
@@ -506,25 +487,13 @@ def check_order(binary, env, check, registry_reads):
             assert metrics["indexEntries"] == (0 if label == "cold" else 25 + int(attempt) - 1)
             assert metrics["sentBytes"] >= sample["timing"]["uploadBytes"]
             assert sample["timing"]["finishMs"] == (session/"receipt.json").stat().st_mtime_ns // 1_000_000 - end
-            assert all(token not in (run/"summary").read_text() for token in ["private-", "/nix/store/", "sha256:", env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]])
+            assert all(token not in (run/"summary").read_text() for token in ["private-", "/nix/store/", "sha256:", env["GITHUB_TOKEN"]])
             total = metrics["total"]
             for category, method, prefix in [("manifest", None, "manifests/"), ("head","HEAD","blobs/"), ("download","GET","blobs/")]:
                 expected = [path for op,path in registry_reads if path.startswith(prefix) and (method is None or method==op)]
                 assert total[category] == len(expected) and total[category+"Unique"] == len(set(expected)), category
-            subprocess.run(["node", "actions/report/cost.mjs", "build"], env=env, check=True)
-            rows = json.loads((run/"cost-build.json").read_text())["rows"]
-            # 把对外汇总交给回环网关，按每次真实尝试逐项比对，取值不依赖分批方案。
-            cost = {key:sum(row[field] for row in rows) for key,field in
-                    [("worker","requests"), ("queries","queries"), ("read","rowsRead"), ("written","rowsWritten")]}
-            assert all(n == total[key] for key,n in cost.items())
-            if label == "hit":
-                assert any(row["group"]=="reuse" and row["rowsWritten"]>0 for row in rows)
-            assert all(sum(phase[key] for phase in metrics["phases"].values()) == n for key,n in cost.items())
-            registration_cost = {key: metrics["byOperation"]["reuse"][key] for key in cost}
-            print(json.dumps(dict(attempt=attempt,cost=cost,registrationCost=registration_cost,scenario=label,registrationMs=metrics["registrationMs"],
-                                  startupMs=metrics["startupMs"],traversalMs=metrics["traversalMs"],indexMs=metrics["indexMs"],
-                                  proxyMs=metrics["proxyMs"],finishMs=sample["timing"]["finishMs"],
-                                  sentBytes=metrics["sentBytes"],manifest=total["manifest"],head=total["head"],download=total["download"])))
+            submit = [arg for path in data["capture"]["paths"] for arg in ("--path", path["path"])]
+            check("snapshot-fixture", "--signing-key-file", secret, *submit)
 
 
 def check_faults(binary, env, packages, writes):
@@ -532,9 +501,10 @@ def check_faults(binary, env, packages, writes):
         root = Path(tmp)
         identity = root / "input-id"
         identity.write_text("private-input-faults")
-        env.update(GITHUB_ACTIONS="true", NIXCACHE_METADATA_URL=env.pop("TEST_METADATA"),
-                   NIXCACHE_INPUT_ID_FILE=str(identity), NIXCACHE_PUBLIC_KEY=env.pop("TEST_PUBLIC_KEY"),
-                   NIXCACHE_INPUT_ID=identity.read_text(), NIXCACHE_SIGNING_KEY_FILE=env.pop("TEST_SIGNING_KEY"),
+        key, secret = signing_keys(env, root)
+        env.update(GITHUB_ACTIONS="true",
+                   NIXCACHE_INPUT_ID_FILE=str(identity), NIXCACHE_PUBLIC_KEY=key,
+                   NIXCACHE_INPUT_ID=identity.read_text(), NIXCACHE_SIGNING_KEY_FILE=secret,
                    NIX_CONFIG=env["NIX_CONFIG"] + "\nsandbox = false\nnarinfo-cache-negative-ttl = 0\n")
 
         def nix(*args):
@@ -542,7 +512,7 @@ def check_faults(binary, env, packages, writes):
 
         system = env["NIXCACHE_SYSTEM"] = nix("eval", "--raw", "--impure", "--expr", "builtins.currentSystem")
         for failure, outcome in [
-            ("disconnect-read", "published"), ("unavailable-once", "published"), ("lost-put", "published"),
+            ("disconnect-read", "prepared"), ("unavailable-once", "prepared"), ("lost-put", "prepared"),
             ("interrupt", "deferred"), ("corrupt", "rejected"),
         ]:
             expr = """
@@ -597,25 +567,26 @@ def check_faults(binary, env, packages, writes):
                 assert record["outcome"] == outcome, record["outcome"]
                 if failure in ("lost-put", "disconnect-read"):
                     assert record["uploaded"], "响应丢失后的 HEAD 命中仍须保留本轮发送记录"
-                assert query(Path(path).name[:32] + ".narinfo") == (404 if outcome == "rejected" else 200)
+                assert query(Path(path).name[:32] + ".narinfo") == 404
                 if outcome == "deferred":
                     assert json.loads((session / "drained.json").read_text())["deferred"] == 1
                     assert json.loads(receipt.read_text())["outcomes"][Path(path).name[:32]]["kind"] == "uploaded"
                 if outcome == "rejected":
                     assert not receipt.exists()
                     sibling = plan[1]["outputs"]["out"]
-                    assert query(Path(sibling).name[:32] + ".narinfo") == 200, "拒绝一项不能跳过独立产物补漏"
+                    assert query(Path(sibling).name[:32] + ".narinfo") == 404
+                    assert any("nixcache-path-" + Path(sibling).name[:32] in part for _, part in writes), "拒绝一项不能跳过独立产物补漏"
 
 
-def check_proofs(binary, env, check, packages):
+def check_proofs(binary, env, check, packages, tags, reads):
     """同一官方路径在另一个 Store 没有本地签名，且仅能从运行引用到达。"""
     from finish_round import official_fixture
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         identity = root / "input"
         identity.write_text("private-input-proofs")
-        key, secret = env.pop("TEST_PUBLIC_KEY"), env.pop("TEST_SIGNING_KEY")
-        env.update(GITHUB_ACTIONS="true", NIXCACHE_METADATA_URL=env.pop("TEST_METADATA"),
+        key, secret = signing_keys(env, root)
+        env.update(GITHUB_ACTIONS="true",
                    NIXCACHE_INPUT_ID_FILE=str(identity), NIXCACHE_INPUT_ID=identity.read_text(),
                    NIXCACHE_PUBLIC_KEY=key, NIX_CONFIG=env["NIX_CONFIG"] + "\nsandbox = false\n")
 
@@ -623,63 +594,117 @@ def check_proofs(binary, env, check, packages):
             return subprocess.check_output(["nix", *args], env=env, text=True, timeout=30)
 
         system = env["NIXCACHE_SYSTEM"] = nix("eval", "--raw", "--impure", "--expr", "builtins.currentSystem")
+        # 所有官方样本只在隔离 Store 导入。macOS 不支持隔离 Store 执行构建，
+        # 用真实源码引用和一个未完成的派生验证依赖型部分回执，宿主无需安装这些路径。
+        writer = f"local?root={root}/writer"
+        env["NIX_REMOTE"] = writer
+        # 同一个零产物失败图只在生产入口仍有效时才算空捕获。
+        empty_expr = """builtins.derivation {
+          name = "empty-proof";
+          system = builtins.currentSystem;
+          builder = "/bin/sh";
+        }"""
+        plan = json.loads(nix("build", "--offline", "--json", "--no-link", "--impure", "--dry-run", "--expr", empty_expr))
+        manifest, report = root / "targets", root / "build.json"
+        manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
+            runAttempt=env["GITHUB_RUN_ATTEMPT"], inputId=identity.read_text(), targets=plan)))
+        report.write_text(json.dumps({"failedBuild": [plan[0]["drvPath"]]}))
+        for healthy in (True, False):
+            session, receipt = root / f"empty-{healthy}", root / "no-receipt"
+            with proxy(binary, dict(env, NIXCACHE_SIGNING_KEY_FILE=secret),
+                       "--build-targets", manifest, "--build-session", session):
+                saved = tags["cache-index"]
+                if not healthy:
+                    del tags["cache-index"]
+                try:
+                    check("capture", "--build-session", session, "--build-json", report,
+                          "--output-receipt", receipt, success=healthy)
+                    assert (session / "empty").exists() == healthy and not receipt.exists()
+                finally:
+                    tags["cache-index"] = saved
         official, _, info = official_fixture(nix, packages, env, root)
         key_hash = Path(official).name[:32]
-        response = check("publish", "--path", official, "--signing-key-file", secret, stdout=True)
-        assert json.loads(response)["official"]
         packages.official.clear()
-
-        def target(name, path):
-            expr = '''builtins.derivation {
-              name = "@name@";
-              system = "@system@";
-              builder = "/bin/sh";
-              args = [ "-c" "echo $file @nonce@ > $out" ];
-              file = builtins.storePath "@path@";
-            }'''.replace("@system@", system).replace("@nonce@", root.name).replace("@name@", name).replace("@path@", path)
-            return json.loads(nix("build", "--offline", "--json", "--no-link", "--impure", "--expr", expr))
-
-        wrapper = target("private-wrapper", official)[0]["outputs"]["out"]
-        plan = target("private-target", wrapper)
-        output = plan[0]["outputs"]["out"]
+        expr = """let
+          leaf = builtins.storePath "@official@";
+          wrapper = builtins.toFile "private-wrapper" ("@nonce@" + leaf);
+          parent = builtins.toFile "private-parent" ("@nonce@" + wrapper);
+        in builtins.derivation {
+          name = "private-target";
+          system = builtins.currentSystem;
+          builder = "/bin/sh";
+          inherit parent;
+        }""".replace("@official@", official).replace("@nonce@", root.name)
+        plan = json.loads(nix("build", "--offline", "--json", "--no-link", "--impure", "--dry-run", "--expr", expr))
+        drv = plan[0]["drvPath"]
+        output, = subprocess.check_output(["nix-store", "--query", "--references", drv], env=env, text=True).splitlines()
+        wrapper, = subprocess.check_output(["nix-store", "--query", "--references", output], env=env, text=True).splitlines()
         report = root / "build.json"
-        report.write_text(json.dumps(plan))
+        report.write_text(json.dumps({"failedBuild": [drv]}))
         local = root / "signed-cache"
         metadata = local / info[1:]
         metadata.write_text(metadata.read_text().split("Sig:")[0])
-        for attempt in (2, 3, 4):
-            with urlopen(f"{env['TEST_ROUNDS']}/{attempt}", timeout=5) as response:
-                assert response.status == 200
+        initial = tags["cache-index"]
+        for attempt in (1, 2, 3, 4):
+            if attempt == 2:
+                # 缺少官方叶子的签名证据时，只有私有候选不能提交。
+                submit = ["snapshot-fixture", "--signing-key-file", secret, "--path", wrapper, "--path", output]
+                assert env["NIX_REMOTE"] == writer
+                check(*submit, success=False)
+                assert tags["cache-index"] == initial
+                check(*submit, "--path", official)
+                assert not any(tag.startswith("nixcache-path-" + key_hash) for tag in tags)
+                assert tags["cache-index"] != initial
+                with proxy(binary, env) as (_, query):
+                    assert query(Path(output).name[:32] + ".narinfo") == 200
+                    assert query(key_hash + ".narinfo") == 404
+            if attempt == 4:
+                tags["cache-index"] = initial
+            reads.clear()
             env["GITHUB_RUN_ATTEMPT"] = str(attempt)
             store = f"local?root={root}/local-{attempt}"
             nix("copy", "--offline", "--no-check-sigs", "--from", local.as_uri(), "--to", store, official)
-            nix("copy", "--offline", "--no-check-sigs", "--to", store, "--no-recursive",
-                wrapper, output, plan[0]["drvPath"])
+            nix("copy", "--offline", "--no-check-sigs", "--to", store, "--no-recursive", wrapper, output, drv)
             env["NIX_REMOTE"] = store
-            if attempt == 3:
-                # 本地声明与官方签名内容不一致。仅在独立测试 Store 改动元数据。
-                raw = subprocess.check_output(["nix-store", "--dump-db", official], env=env, text=True)
-                changed = raw.replace("\n432\n", "\n433\n")
-                assert changed != raw
-                subprocess.run(["nix-store", "--load-db"], input=changed, env=env, text=True, check=True)
             assert not json.loads(nix("path-info", "--json", official))[official].get("signatures")
             session = root / f"session-{attempt}"
             manifest = root / "targets"
             receipt = root / f"receipt-{attempt}"
             manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
                 runAttempt=str(attempt), inputId=identity.read_text(), targets=plan)))
-            with proxy(binary, dict(env, NIXCACHE_SIGNING_KEY_FILE=secret), "--build-targets", manifest,
-                       "--build-session", session):
+            worker = dict(env, NIXCACHE_SIGNING_KEY_FILE=secret)
+            if attempt == 3:
+                # 只在 Nix 查询边界注入同哈希、不同原始大小的冲突，不改写 Store。
+                fake = root / "nix"
+                fake.write_text("""#!/usr/bin/env python3
+import os, subprocess, sys, json
+args = sys.argv[1:]
+real = os.environ["REAL_NIX"]
+if args[0] != "path-info":
+    os.execv(real, [real, *args])
+items = json.loads(subprocess.check_output([real, *args]))
+if os.environ["LEAF"] in items:
+    items[os.environ["LEAF"]]["narSize"] += 1
+print(json.dumps(items))
+""")
+                fake.chmod(0o700)
+                worker.update(REAL_NIX=which("nix"), PATH=f"{root}:{env['PATH']}", LEAF=official)
+            with proxy(binary, worker, "--build-targets", manifest, "--build-session", session):
                 check("capture", "--build-session", session, "--build-json", report,
                       "--output-receipt", receipt, success=attempt == 2)
             if attempt == 2:
                 data = json.loads(receipt.read_text())
                 assert data["outcomes"][key_hash]["kind"] == "official"
                 assert key_hash not in data["capture"]["private"]
-                assert official in data["capture"]["runtime"]
+                assert data["capture"]["runtime"] == [] and data["capture"]["partial"]
+                assert not any(tag.startswith("nixcache-path-" + key_hash) for tag in tags)
+                for path in [wrapper, output]:
+                    item = data["capture"]["private"][Path(path).name[:32]]
+                    assert not item["staged"]
+                    assert not any("nixcache-path-" + Path(path).name[:32] in resource or
+                                   item["entry"]["nar_digest"] in resource for _, resource in reads)
             else:
-                assert not receipt.exists()
-                diagnostic = json.loads((session / "capture-failure.json").read_text())
-                assert diagnostic["proofs"]["conflicts" if attempt == 3 else "invalid"] == 1
+                assert not receipt.exists() and not (session / "empty").exists()
+                assert (session / "capture-failure.json").exists()
             assert not json.loads(nix("path-info", "--json", official))[official].get("signatures")
-            del env["NIX_REMOTE"]
+            env["NIX_REMOTE"] = writer

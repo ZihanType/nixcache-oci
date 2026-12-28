@@ -1,8 +1,10 @@
 mod blob;
 mod deletion;
 mod endpoint;
+mod index;
 mod manifest;
 mod metadata;
+mod path;
 mod request;
 mod retention;
 mod upload;
@@ -11,7 +13,9 @@ use std::{convert::TryFrom, sync::Arc};
 
 pub use blob::BlobClient;
 pub use deletion::{DeletionClient, PackageDeletionPreview};
+pub use index::IndexClient;
 pub use manifest::{FetchedOciArtifact, ManifestClient, TagList};
+pub use path::{PATH_PREFIX, PathClient};
 pub use retention::{NarReclaimReport, NarReclaimStatus, RetentionClient, validate_nar};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -114,6 +118,10 @@ impl<T: OciTransport + Clone> OciClient<T> {
             .expect("OCI buffered read semaphore is never closed")
     }
 
+    pub fn paths(&self) -> PathClient<'_, T> {
+        PathClient::new(self)
+    }
+
     pub fn retention(&self) -> RetentionClient<'_, T> {
         RetentionClient::new(self)
     }
@@ -124,6 +132,10 @@ impl<T: OciTransport + Clone> OciClient<T> {
 
     pub fn manifests(&self) -> ManifestClient<'_, T> {
         ManifestClient::new(self)
+    }
+
+    pub fn indexes(&self) -> IndexClient<'_, T> {
+        IndexClient::new(self)
     }
 
     pub fn deletion(&self) -> DeletionClient<'_, T> {

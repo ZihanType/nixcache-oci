@@ -38,15 +38,15 @@ test('私有下载核对归档和发布者，构建前覆盖与跨机、重跑�
   assert.deepEqual(result.paths.map(({source,covered})=>({source,covered})),expected);
 });
 
-test('本机新发布路径即使复用已有正文也计算可读延迟，覆盖与跨机命中不混入', () => {
+test('本机候选路径即使复用已有正文也计算核实延迟，覆盖与跨机命中不混入', () => {
   const paths = [1,2,3].map(n=>({path:'/nix/store/'+String(n).repeat(32)+'-item', narSize:10, references:[]}));
   const rows = f => Object.fromEntries(paths.map((p,i)=>[p.path.slice(11,43), f(i)]));
   const origin = {run_id:7,run_attempt:1,runner_id:'writer'};
   const raw = JSON.stringify({origin,system:'x86_64-linux',capture:{runtime:[],paths,
-    private:rows(i=>({entry:{origin:i===1 ? {...origin,runner_id:'other'} : origin,added:'1970-01-01T00:00:01.200Z'}}))},
+    private:rows(i=>({staged:i!==2,entry:{origin:i===1 ? {...origin,runner_id:'other'} : origin,added:'1970-01-01T00:00:01.200Z'}}))},
     outcomes:rows(()=>({kind:'reused'}))});
   const baseline = rows(i=>({archive:'existing',stored:12,verified:true,covered:i===2,served:false}));
-  const records = paths.map(item=>({path:item.path,built:true,observedAtMs:1100}));
+  const records = paths.map(item=>({path:item.path,built:true,observedAtMs:1100,finishedAtMs:1200}));
   const {timing} = sample(raw,baseline,{before:[],startedAtMs:1000,finishedAtMs:1200},
     {records,closedAtMs:1300,uploads:[{event:'journal',version:1}]});
   assert.deepEqual(timing.latencyMs,[100]);
@@ -64,7 +64,7 @@ test('跨构建结束的请求分段计量，并行传输取时间并集，漏�
     {event:'end',id:'b',body_bytes:80,timeline:[[1030,40],[1060,40]]},
     {event:'end',id:'a',body_bytes:90,timeline:[[1010,30],[1080,20],[1100,40]]}];
   const sampleRun = () => sample(raw,fields(()=>({archive:'abc',stored:12,verified:false,covered:false,served:false})),{before:[],startedAtMs:1000,finishedAtMs:1100},
-    {uploads,records:[{path:paths[0].path,observedAtMs:1025,outcome:'pending'}],closedAtMs:1250});
+    {uploads,records:[{path:paths[0].path,observedAtMs:1025,finishedAtMs:1125,outcome:'prepared'}],closedAtMs:1250});
   const result = sampleRun();
   assert.deepEqual(result.timing,{buildMs:100,uploadBytes:130,overlapMs:90,finishMs:150,
     latencyMs:[100],unknown:1});

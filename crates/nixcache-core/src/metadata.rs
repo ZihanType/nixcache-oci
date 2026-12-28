@@ -457,7 +457,7 @@ pub struct ChangesPage {
 }
 
 /// 官方签名覆盖的完整材料。两端都从固定公钥验签，验收可在离线环境复验。
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OfficialEvidence {
     pub store_path: String,

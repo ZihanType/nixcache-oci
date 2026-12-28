@@ -1,6 +1,6 @@
 # nixcache-oci
 
-`nixcache` 在构建期间将签名归档直接上传至 GHCR。Rust Worker 通过 Cloudflare D1 管理可读的生产索引、引用关系与保留期限。个人设备通过[本地代理](docs/operations.md#个人设备)读取私有缓存和官方上游，CI 按任务临时启动代理。
+`nixcache` 在构建期间将签名归档直接上传至 GHCR。只读代理、`list` 和 `metadata` 从 GHCR 的[生产清单](docs/adr/0038-return-to-ghcr-publication.md)读取分片索引和上传时间账本。个人设备可通过本地代理读取私有缓存和官方上游，CI 按任务临时启动代理。
 
 Nix 项目可直接使用[发行包、Home Manager 用户服务和首次部署入口](nix/README.md)。
 
@@ -22,22 +22,26 @@ set -gx NIXCACHE_REPO owner/repo
 nixcache init
 ```
 
-工具自动追加 `/nix-cache`。所有平台读写同一个包 `ghcr.io/owner/repo/nix-cache`。新缓存先执行一次 `nixcache init`。初始化需要写包权限，无需安装 Nix 或提供签名密钥。首次只写固定空标记，重复执行只校验。确认包为 Private 且 GHCR 拒绝匿名拉取后才允许上传私有内容。
+工具自动追加 `/nix-cache`。所有平台读写同一个包 `ghcr.io/owner/repo/nix-cache`。新缓存先执行一次 `nixcache init`。初始化需要写包权限，无需安装 Nix 或提供签名密钥。先写固定空标记，核实包为 Private、GHCR 拒绝匿名拉取且包内只有该标记后，创建空索引和账本。重复执行只校验，任一层缺失或损坏都不会重建。
 
-[升级时](docs/operations.md#从旧版切换)优先迁移 D1 元数据，保留可复用的 GHCR 归档。只有明确要求销毁整个缓存包时才单独预览并确认删除。`init` 不会清空已有缓存。
+已有 D1 部署需先完成[迁移与验收](docs/adr/0038-return-to-ghcr-publication.md#首次切换)再切换代理。`init` 不会迁移元数据或清空已有缓存。
 
-[个人设备](docs/operations.md#个人设备)设置 `NIXCACHE_REPO`、`NIXCACHE_METADATA_URL` 和 `NIXCACHE_PUBLIC_KEY` 后，运行 `nixcache auth login` 验证并保存本机 Worker 只读令牌和 GHCR 只读 PAT。运行 `nixcache proxy --personal --trusted-key "$NIXCACHE_PUBLIC_KEY" --segments memory` 启动前台代理。默认地址为 `http://127.0.0.1:37515`。客户端需配置信任的缓存公钥和本地 netrc。
+个人设备设置 `NIXCACHE_REPO` 和 `NIXCACHE_PUBLIC_KEY` 后，运行 `nixcache auth login` 验证并保存 GHCR 只读 PAT。运行 `nixcache proxy --personal --trusted-key "$NIXCACHE_PUBLIC_KEY" --segments memory` 启动前台代理。默认地址为 `http://127.0.0.1:37515`。客户端需配置信任的缓存公钥和本地 netrc。
+
+代理默认跟随 `cache-index` 标签。要复验指定快照，给 `proxy` 增加 `--snapshot-digest sha256:…`，从 `/_status` 的 `snapshot_digest` 核对实际摘要。刷新时仍使用指定摘要。访问 `/private` 下的 Nix 缓存只查私有归档。
+
+SSH 下给 `proxy --personal`、`auth status` 和 `artifact decrypt` 加 `--non-interactive`。无法确认可静默访问系统凭据时立即停止，详见[个人设备](docs/operations.md#个人设备)。
 
 ## 工作流
 
-调用方在受信 CI 里[登记目标并启动代理](docs/operations.md#登记-ci-构建通知)，再调用 Nix 构建。同一 Runner 上的多个配置共用 Nix store 中的依赖。[构建期间发布](crates/nixcache-worker/README.md#在构建期间发布)的产物可以立即被其他平台复用。收尾时只为有效回执冻结验收快照。轻量验收恢复各平台探针并校验新上传的运行时归档，完整验收还会恢复成功根产物的运行时闭包。首次冻结后 24 小时内可按原范围只读重试。
+在受信 CI 里[并行启动代理和登记目标](docs/operations.md#登记-ci-构建通知)。同一平台的配置共用一次 Nix 构建和本机依赖。构建过程中，代理按实际派生核对每条输出，在后台准备并回读 GHCR 归档和路径清单。收尾时按登记范围补漏，再将平台回执加密交付。统一提交前，其他读者仍使用上一份生产索引。取消不会发布或续期。
 
 | Action | 职责 |
 | --- | --- |
 | [install](actions/install/action.yml) | 按发行清单校验并复用 `nixcache`，缺失或不匹配时下载 |
 | [worker](actions/worker/action.yml) | [预检并部署](docs/operations.md#部署元数据服务)固定版本的 Worker，核对独立 D1、维护标记与迁移 |
 | [backup](actions/backup/action.yml) | 以独立 OIDC 身份备份已发布的元数据，上传 30 天加密附件 |
-| [init](actions/init/action.yml) | 在独立工作流中建立空标记，核对包的私有性及匿名拉取权限 |
+| [init](actions/init/action.yml) | 在独立工作流中建立空标记，核对包的私有性及匿名拉取权限后创建空快照 |
 | [proxy](actions/proxy/action.yml) | 启停 Runner 上的回环代理，按需启用后台上传，构建后排空通知 |
 | [capture](actions/capture/action.yml) | 排空本轮代理的通知，按已登记的目标补漏并保存加密回执 |
 | [finish](actions/finish/action.yml) | 关闭发布授权，核对各平台回执并统一续期 |
@@ -58,7 +62,11 @@ nixcache report overview --days 14 --html cache.html
 
 ## 本地验证
 
-[元数据 Worker 的本地验证](crates/nixcache-worker/README.md#验证本地读取)使用真实的 Rust Wasm、Cloudflare Vite 插件、cf 和隔离的本地 D1。测试按次生成签发密钥，无需远端资源。先按上述步骤在本工作树构建 Worker 并安装锁定的 Node 依赖。主入口 `bash test/test-e2e.sh` 编译隔离的原生测试工具，也可用 `NIXCACHE_BIN` 指定其绝对路径。它逐项启动本地 Worker，配合回环 GHCR、Packages 和独立空 Store 核对真实 Nix 复制、验签、回收及恢复。
+运行 `bash test/test-e2e.sh --personal` 单独核对个人代理。测试使用模拟系统凭据、独立伪终端、回环 GHCR 和动态端口，向空 Store 复制并验签。覆盖无交互拒绝、附件解密、指定快照、分段重试和跨进程续传。运行 `python3 nix/tests/cache-control.py` 测试 Nix 包装器。两个入口均不访问真实钥匙串。正式发行件按[本机验证候选清单](docs/releases.md#在-apple-silicon-本机验证候选清单)核对。
+
+运行 `bash test/test-e2e.sh --ghcr-snapshot` 单独核对 GHCR 快照。该测试用本机原生 Nix 离线构建三个小型派生，在隔离 Store 中签名并上传到回环注册表。独立代理按摘要将归档复制到空 Store 验签，同时检查仅续期、分片变更、未提交内容不可见和损坏时拒绝读取。两个路径共享正文时会分别核对清单和代理返回的 narinfo，重压缩后还要从旧快照取回原版。无需启动 Worker 或提供真实凭据。
+
+运行 `bash test/test-e2e.sh --build`，在真实 Nix 构建中检查预加载与求值重叠、大小归档并发、通知授权和丢失、故障重试、补漏及平台回执。混合闭包用隔离 Store 还原官方签名样本，检查有证免传、缺证拒绝和私有父项可读性。主入口 `bash test/test-e2e.sh` 编译原生测试工具，也可用 `NIXCACHE_BIN` 指定其绝对路径。
 
 ```fish
 python3 test/test-workspace-deps.py
@@ -88,13 +96,6 @@ Loom 并发测试使用项目专用的 `nixcache_loom`，避免影响 Tokio 的�
 另用 [本机暖构建对照](docs/local-benchmark.md)比较 v12.0.1 与当前版本。通过 `bash test/test-e2e.sh --benchmark` 运行 100 至 10,000 条路径、三种变化和四档延迟，保存可续跑的私有证据。
 
 [云端元数据基准](docs/cloud-benchmark.md)使用独立的临时 Worker、D1 和 Linux Actions 身份。分开核对真实 CPU、请求、D1、追踪及观测参考量，归档和官方缓存仍走回环。
-
-主入口包含[冷构建隔离演练](test/cold.mjs)。按上例准备好 `NIXCACHE_BIN` 和原生 Nix 后可用 `node test/cold.mjs` 单独复测。演练固定同一临时 Git 提交与锁文件，分轮创建签名密钥、作业身份、Worker、空 D1 和独立 Store。离线官方签名样例和外部文件缓存提供可重现的构建输入。每轮都通过另一个空 Store 复制验签，按原回执冻结快照并完整验收。
-
-- **B 完全冷启动**只连接本轮初始化的回环私有包。构建前确认没有旧路径或索引命中，拒绝读取另一轮的回执。
-- **A 元数据重建**仅允许按正文摘要和对应受控标签读取模拟生产源。临时写入层分别固定正文与清单的来源，核对两者均有、只缺清单、只缺正文及两者均缺的情况。摘要检查与来源记录覆盖发布、跨 Store 下载和只读验收。来源失效即报错。
-
-演练不会访问真实 GHCR、创建云资源或发放生产设备令牌。结果仅用于验证[隔离边界](docs/adr/0036-benchmark-cloud-metadata-before-production.md)，真实双平台构建与免费额度仍须另行实测。
 
 单独核对缓存包初始化、匿名拉取和原名重建无需 Nix。以下命令只操作回环模拟包。
 

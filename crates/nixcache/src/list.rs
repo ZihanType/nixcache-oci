@@ -9,7 +9,7 @@ use crate::{
     error::BuilderError,
     nix::resolve_flake_output_hashes,
     options::{ListArgs, OutputFormat},
-    server::read_index,
+    server::list_index,
     summary::write_list_step_summary,
 };
 
@@ -219,7 +219,7 @@ pub async fn run_list(args: &ListArgs, repo: &str, registry: &str) -> Result<(),
     let limit = args.resolve_limit();
     let details = args.resolve_details();
 
-    let all_entries = read_index(repo).await?;
+    let all_entries = list_index(repo, registry).await?;
 
     // 动态解析 Flake 输出 StoreHash (若有指定)
     let mut extra_hashes = Vec::new();

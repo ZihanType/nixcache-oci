@@ -12,15 +12,14 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use nixcache_core::{
-    IndexEntry, NarDigest, StoreHash,
+    StoreHash,
     backup::{BackupPage, BackupRequest},
     gc::{GcOperation, GcRequest, InventoryRequest, VERSION_BATCH, Version},
     metadata::{
-        BatchItem, BuildIdentity, ChangesPage, ChangesRequest, ConflictDiagnostic, IndexPage,
-        IndexRequest, LookupRequest, MaintenanceIdentity, Official, OfficialEvidence, Prepare,
-        ProductionIndex, ProofRequest, PublicationState, Published, Reader, RecoveredOperation,
-        RecoveredRequest, RenewRequest, RepairReport, RepairRequest, Restore, Route, Single,
-        SnapshotRequest, SnapshotRetry, Upload,
+        BuildIdentity, ConflictDiagnostic, IndexPage, IndexRequest, LookupRequest,
+        MaintenanceIdentity, ProductionIndex, Published, Reader, RecoveredOperation,
+        RecoveredRequest, RenewRequest, RepairReport, RepairRequest, Route, SnapshotRequest,
+        SnapshotRetry,
     },
 };
 use nixcache_ghcr::{canonical_repository, operations::worker};
@@ -31,17 +30,11 @@ use thiserror::Error;
 use tokio::{sync::Mutex, time::sleep};
 use zeroize::Zeroizing;
 
-mod batch;
-
-pub(crate) use batch::{CAPTURE_WINDOW, PUBLICATION_WINDOW, REUSE_WINDOW};
-
-use self::{MetadataError::*, batch::Queue};
+use self::MetadataError::*;
 use crate::env::Env;
 
 #[derive(Clone, Copy, Debug, Error)]
 pub enum MetadataError {
-    #[error("复用依据已变化，需单独复核")]
-    Recheck,
     #[error("元数据访问配置无效")]
     Configuration,
     #[error("元数据身份被拒绝")]
@@ -58,7 +51,6 @@ pub struct MetadataClient {
     service: Url,
     identity: BuildIdentity,
     tokens: Arc<Tokens>,
-    queue: Option<Queue>,
 }
 
 // 只在这份不可变构建身份内复用，读写分别续签，发布端的阻塞不会占用读端的锁。
@@ -318,7 +310,6 @@ impl MetadataClient {
             client: http_client()?,
             service,
             tokens: Arc::default(),
-            queue: None,
             identity: BuildIdentity {
                 repo: canonical_repository(&setting("NIXCACHE_REPO")?)
                     .map_err(|_| Configuration)?,
@@ -328,18 +319,6 @@ impl MetadataClient {
                 source_ref,
             },
         })
-    }
-
-    pub(crate) fn batched(mut self) -> Self {
-        self.queue = Some(Queue::start(self.clone()));
-        self
-    }
-
-    pub(crate) fn begin_capture(&mut self) {
-        if let Some(mut queue) = self.queue.take() {
-            queue.capture(self.clone());
-            self.queue = Some(queue);
-        }
     }
 
     async fn token(&self, purpose: &str) -> Result<String, MetadataError> {
@@ -406,55 +385,12 @@ impl MetadataClient {
         }
     }
 
-    pub async fn index(&self) -> Result<ProductionIndex, MetadataError> {
-        ReadClient::Actions(self.clone()).index().await
-    }
-
     pub(crate) async fn closed_index(&self) -> Result<ProductionIndex, MetadataError> {
         // 关轮后不再追加发布。用 32 个字符的 Nix Base32 排序前半区的最大键并行翻页，
         // 缩短续期前的串行等待，每轮至多额外读取一页，不提高单页内存上限。
         let boundary =
             StoreHash::parse("gzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").map_err(|_| Configuration)?;
-        ReadClient::Actions(self.clone())
-            .load_index(Some(boundary))
-            .await
-    }
-
-    pub async fn lookup(&self, store_hash: StoreHash) -> Result<Option<Published>, MetadataError> {
-        ReadClient::Actions(self.clone()).lookup(store_hash).await
-    }
-
-    pub(crate) async fn proofs(
-        &self,
-        hashes: &[StoreHash],
-    ) -> Result<Vec<OfficialEvidence>, MetadataError> {
-        let request = ProofRequest {
-            identity: self.identity.clone(),
-            hashes: hashes.to_vec(),
-        };
-        self.call(Route::Proofs, &request).await
-    }
-
-    pub(crate) async fn prepare(
-        &self,
-        store_hash: StoreHash,
-        fingerprint: &str,
-        public_key: &str,
-    ) -> Result<PublicationState, MetadataError> {
-        let prepare = || Prepare {
-            store_hash: store_hash.clone(),
-            fingerprint: fingerprint.to_owned(),
-            public_key: public_key.to_owned(),
-        };
-        if let Some(queue) = &self.queue {
-            match queue.reuse.send(prepare()).await {
-                Err(Recheck) => {}
-                result => return result,
-            }
-        }
-        let item = prepare();
-        let identity = self.identity.clone();
-        self.call(Route::Prepare, &Single { identity, item }).await
+        self.load_index(Some(boundary)).await
     }
 
     /// 全部作业收尾或整轮取消时封存授权。关闭后仍可查询生产索引和冲突诊断。
@@ -519,45 +455,6 @@ impl MetadataClient {
     pub(crate) async fn conflicts(&self) -> Result<Vec<ConflictDiagnostic>, MetadataError> {
         self.call(Route::Status, &self.identity).await
     }
-
-    pub(crate) async fn official(
-        &self,
-        evidence: OfficialEvidence,
-        fingerprint: String,
-    ) -> Result<PublicationState, MetadataError> {
-        self.submit(BatchItem::Official(Official {
-            evidence,
-            fingerprint,
-        }))
-        .await
-    }
-
-    pub(crate) async fn publish(
-        &self,
-        entry: IndexEntry,
-        manifest_digest: NarDigest,
-        restore: Option<Restore>,
-    ) -> Result<PublicationState, MetadataError> {
-        self.submit(BatchItem::Private(Upload {
-            entry: Box::new(entry),
-            manifest_digest,
-            restore,
-        }))
-        .await
-    }
-
-    async fn submit(&self, item: BatchItem) -> Result<PublicationState, MetadataError> {
-        if let Some(queue) = &self.queue {
-            return queue.publish.send(item).await;
-        }
-        let identity = self.identity.clone();
-        match item {
-            BatchItem::Official(item) => {
-                self.call(Route::Official, &Single { identity, item }).await
-            }
-            BatchItem::Private(item) => self.call(Route::Publish, &Single { identity, item }).await,
-        }
-    }
 }
 
 pub(crate) async fn recover<T: DeserializeOwned>(
@@ -603,53 +500,13 @@ async fn attempt<T: DeserializeOwned>(
     decode(response).await
 }
 
-/// 设备只能取得只读接口。发布和签发 OIDC 的方法只属于 Actions 客户端。
-pub(crate) enum ReadClient {
-    Actions(MetadataClient),
-    Device {
-        client: Client,
-        service: Url,
-        repo: String,
-        token: Zeroizing<String>,
-    },
-}
-
-impl ReadClient {
-    pub(crate) fn device(repo: &str, token: Zeroizing<String>) -> Result<Self, MetadataError> {
-        let service = service_root()?;
-        Ok(Self::Device {
-            client: http_client()?,
-            service,
-            repo: repo.to_string(),
-            token,
-        })
-    }
-
+impl MetadataClient {
     async fn access(&self) -> Result<(&Client, &Url, Zeroizing<String>), MetadataError> {
-        match self {
-            Self::Actions(ci) => Ok((
-                &ci.client,
-                &ci.service,
-                Zeroizing::new(ci.token("read").await?),
-            )),
-            Self::Device {
-                client,
-                service,
-                token,
-                ..
-            } => Ok((client, service, token.clone())),
-        }
-    }
-
-    fn reader(&self) -> Reader {
-        match self {
-            Self::Actions(ci) => Reader::Actions(ci.identity.clone()),
-            Self::Device { repo, .. } => Reader::Device { repo: repo.clone() },
-        }
-    }
-
-    pub(crate) async fn index(&self) -> Result<ProductionIndex, MetadataError> {
-        self.load_index(None).await
+        Ok((
+            &self.client,
+            &self.service,
+            Zeroizing::new(self.token("read").await?),
+        ))
     }
 
     async fn load_index(
@@ -659,7 +516,7 @@ impl ReadClient {
         let (client, service, token) = self.access().await?;
         let page = async |after: Option<StoreHash>| {
             let query = IndexRequest {
-                identity: self.reader(),
+                identity: Reader::Actions(self.identity.clone()),
                 after,
                 limit: None,
             };
@@ -677,7 +534,7 @@ impl ReadClient {
             }
             Ok(page)
         };
-        // 首页取得同步起点和公钥。构建代理、设备及单页索引沿用原有的顺序游标。
+        // 首页取得同步起点和公钥。
         let first = page(None).await?;
         let mut index = ProductionIndex {
             cursor: first.cursor.ok_or(Unavailable)?,
@@ -736,25 +593,7 @@ impl ReadClient {
         Ok(index)
     }
 
-    pub(crate) async fn changes(&self, after: u64) -> Result<ChangesPage, MetadataError> {
-        let (client, service, token) = self.access().await?;
-        authorized(
-            client,
-            service,
-            Route::Changes,
-            &token,
-            &ChangesRequest {
-                identity: self.reader(),
-                after,
-            },
-        )
-        .await
-    }
-
-    pub(crate) async fn lookup(
-        &self,
-        store_hash: StoreHash,
-    ) -> Result<Option<Published>, MetadataError> {
+    pub async fn lookup(&self, store_hash: StoreHash) -> Result<Option<Published>, MetadataError> {
         let (client, service, token) = self.access().await?;
         authorized(
             client,
@@ -762,7 +601,7 @@ impl ReadClient {
             Route::Lookup,
             &token,
             &LookupRequest {
-                identity: self.reader(),
+                identity: Reader::Actions(self.identity.clone()),
                 store_hash,
             },
         )

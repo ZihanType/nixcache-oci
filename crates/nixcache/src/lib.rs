@@ -11,6 +11,7 @@ pub mod list;
 pub mod metadata;
 pub mod nix;
 pub mod options;
+pub mod production;
 mod progress;
 pub mod publish;
 mod receipt;

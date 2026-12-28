@@ -61,6 +61,7 @@ struct StatusResponse {
     baseline_entries: usize,
     total_unique_entries: usize,
     index_entries: usize,
+    snapshot_digest: String,
     index_ttl: u64,
     baseline_ttl: u64,
     upstream: Vec<String>,
@@ -133,6 +134,7 @@ async fn serve_status(
         baseline_entries,
         total_unique_entries,
         index_entries: total_unique_entries,
+        snapshot_digest: state.index.live.digest(),
         index_ttl: state.index.ttl.as_secs(),
         baseline_ttl: state.index.ttl.as_secs(),
         upstream: state.index.upstream_caches().to_vec(),
@@ -701,6 +703,7 @@ mod tests {
         entries.insert(
             hash1.clone(),
             IndexEntry {
+                manifest: None,
                 name: "pkg1".to_string(),
                 system: Some(SystemArch::X86_64Linux),
                 narinfo_meta: NarInfoMeta {
@@ -768,6 +771,7 @@ mod tests {
 
         let local_hash = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsw").unwrap();
         let entry = IndexEntry {
+            manifest: None,
             name: "local-pkg".to_string(),
             system: Some(SystemArch::X86_64Linux),
             narinfo_meta: NarInfoMeta {
@@ -996,6 +1000,7 @@ mod tests {
         entries.insert(
             local_hash.clone(),
             IndexEntry {
+                manifest: None,
                 name: "local-pkg".to_string(),
                 system: Some(SystemArch::X86_64Linux),
                 narinfo_meta: NarInfoMeta {

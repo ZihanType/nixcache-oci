@@ -1,7 +1,7 @@
 // 计量只读可信 Runner 上的本次事件，缺少边界时保留未知，不影响缓存操作。
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { duration, ms, operations, optional, remoteRows } from './performance.mjs';
+import { duration, ms, operations, optional, ghcrRows, remoteRows } from './performance.mjs';
 
 const [, , stage, operation, status] = process.argv;
 const { RUNNER_TEMP:dir, GITHUB_STEP_SUMMARY:summary, GITHUB_RUN_ATTEMPT:attempt } = process.env;
@@ -28,8 +28,13 @@ try {
       rows.push('整轮续期及冻结 '+ms(metric.roundMs)+'。');
     }
     if (remote) rows.push(remoteRows(metric));
+    if (stage==='receipt') {
+      const build = optional(join(dir,'reuse-evidence.json'));
+      metric.deliveryMs = metric.success ? duration(build?.finishedAtMs,now) : null;
+      rows.push('Nix 退出至加密回执交付 '+ms(metric.deliveryMs)+'。');
+    }
     if (stage==='receipt' && !optional(join(dir,'sample.json'))?.performance) {
-      rows.push('本平台缺少完整样本，保留已记录的请求。', remoteRows(operations(join(dir,'operations.private'),()=> 'unknown')));
+      rows.push('本平台缺少完整样本，保留已记录的请求。', ghcrRows(operations(join(dir,'operations.private'),()=> 'unknown')));
     }
     if (summary && stage!=='proxy') appendFileSync(summary,rows.join('\n\n')+'\n\n');
   }

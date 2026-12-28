@@ -210,12 +210,11 @@ impl Materials {
                     return Err("共享归档大小或受控清单不一致".into());
                 }
                 archives.insert(digest.clone(), archive);
-                if stored.retained_at > round.renewed_at
-                    || entries
-                        .insert(hash.clone(), stored.entry.clone())
-                        .is_some_and(|old| old != stored.entry)
+                if entries
+                    .insert(hash.clone(), stored.entry.clone())
+                    .is_some_and(|old| old != stored.entry)
                 {
-                    return Err("原始私有归档或保留依据不一致".into());
+                    return Err("原始私有归档不一致".into());
                 }
             }
             submissions.push(submission);

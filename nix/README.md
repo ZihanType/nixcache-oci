@@ -46,9 +46,13 @@ nixcache exec-temporary --segments memory --credentials stored -- nix build "pat
 `exec` 使用常驻代理，`exec-temporary` 启动临时代理并在命令结束后关闭它。两者只处理 `--` 前的缓存参数。后面的命令按原始参数执行，子进程通过 `NIX_CONFIG` 使用选定的缓存。失败时保留退出码。缓存连接中断时先停下，只有明确选择重试或回源才会重新执行整个命令，请确认重复执行是安全的。
 
 - `--private-only` 限制代理只查私有源，故障时只允许重试或退出。
+- `--non-interactive` 禁止授权提示和故障菜单。临时代理必须指定 `--credentials stored`，无法保证静默读取时停止。常驻模式只检查已有服务。配合 `--sudo` 时使用 `sudo -n`。自行启动的命令需另行禁用交互。
+- `--snapshot-digest sha256:…` 仅用于 `exec-temporary`，要求新代理固定生产清单并在命令前后核对摘要。验证私有缓存时同时指定 `--private-only --non-interactive`，用独立空 Store 接收产物。
 - `--sudo` 只提升命令及预取操作的权限，代理与凭据操作仍由当前用户执行。仅用于受信任的命令。
 - `--require 构建目标` 可重复指定。在故障时选择仅从官方缓存复制，工具会先确认所列的 Nix 输出闭包完整，缺失则停止。构建限制适用于继承配置的 Nix 调用，其他程序自行管理其操作。
 - `--wait-for-service` 仅用于 `exec-temporary`，要求命令成功后验证常驻代理，适用于命令本身会安装并启动服务的情况。
+
+通过 SSH 核验部署时，只用 `exec-temporary --segments memory --credentials stored --non-interactive --private-only --snapshot-digest "$digest"` 启动本次专用代理。不要在这一步激活或重启可能请求授权的常驻服务，也不要加 `--wait-for-service`。若凭据不可用，停止本机验证和后续清理，在本机交互会话处理授权后再继续。
 
 ## 从源码运行临时代理
 
@@ -68,4 +72,4 @@ bash nix/exec-temporary.sh --config "$cache_config" --segments memory --credenti
 
 源码入口按本机平台和发行清单的 SHA-256 定位 Nix store 中的固定输出。若已回收该文件，继续检查已安装的包装器提供的原生程序和 PATH 上的单文件程序。没有匹配版本时才下载。显式指定 `--binary` 时只检查指定文件。所有来源都要在执行前校验临时副本。
 
-临时代理在绑定端口、创建认证文件并取得凭据后，才创建本次调用专用的就绪文件。端口冲突时不会使用旧会话。`login` 成功后，同一次调用内的重试直接读取已保存的凭据。`temporary` 每次重试都重新提示。
+临时代理绑定端口并核对凭据和索引后，才写入认证文件和本次调用专用的就绪文件。端口冲突时不会使用旧会话。`login` 成功后，同一次调用内的重试直接读取已保存的凭据。`temporary` 每次重试都重新提示。

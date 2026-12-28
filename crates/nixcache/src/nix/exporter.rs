@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     io,
     path::Path,
     process::Stdio,
@@ -14,7 +13,6 @@ use nixcache_core::{
 use nixcache_ghcr::{BlobTransfer, OciClient, OciError, ReqwestTransport, TransportError};
 use time::UtcDateTime;
 use tokio::{
-    fs::read_to_string,
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::Command,
     time::sleep,
@@ -23,12 +21,11 @@ use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
 use crate::{
-    error::{BuilderError, CompressionError, NarInfoParseError, NixExecError, SigningError},
-    nix::{
-        STORE_PATH_BATCH_SIZE,
-        driver::{NixCli, parse_path_info_items_typed},
-        filter::NixPathInfoItem,
-    },
+    error::{BuilderError, CompressionError, NarInfoParseError, NixExecError},
+    nix::{driver::parse_path_info_items_typed, filter::NixPathInfoItem, signing::PathSigner},
+    receipt::{content, verify_private},
+    retention::invalid,
+    snapshot::archives::verify_uploaded,
 };
 
 pub(crate) fn transient(error: &OciError) -> bool {
@@ -150,18 +147,10 @@ impl ParallelExporter {
             return Ok(ParallelExportReport::default());
         }
 
-        // 1. 批量签名 (按批次调用，防止超出命令行长度限制)
-        if let Some(ref key) = config.signing_key_file {
-            Self::batch_sign_paths(paths, key).await?;
-        }
-
-        // 2. 批量预查强类型元数据
         let items = Self::batch_fetch_path_infos_typed(paths, 128).await?;
 
-        // 3. 执行流式无盘并发池
-        let mut modified_config = config.clone();
-        modified_config.signing_key_file = None;
-        Self::export_and_upload_paths_with_preinfo(&items, oci_client, &modified_config).await
+        // 只在内存签署已核实的内容，不修改 Store 签名。
+        Self::export_and_upload_paths_with_preinfo(&items, oci_client, config).await
     }
 
     /// 消费过滤后的强类型 NixPathInfoItem，端到端无盘流式并行导出并上传
@@ -182,14 +171,16 @@ impl ParallelExporter {
             config.strict
         );
 
-        if let Some(ref key) = config.signing_key_file {
-            let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
-            Self::batch_sign_paths(&paths, key).await?;
-        }
+        let key_file = config
+            .signing_key_file
+            .as_deref()
+            .ok_or_else(|| invalid("路径清单需要签名密钥"))?;
+        let signer = PathSigner::load(key_file).await?;
 
         let concurrency = config.concurrency.max(1);
         let items_stream = stream::iter(items.iter().cloned().map(|item| {
             let oci_client = oci_client.clone();
+            let signer = &signer;
             let system = config.system;
             let origin = config.origin.clone();
 
@@ -204,6 +195,7 @@ impl ParallelExporter {
                         system,
                         origin.clone(),
                         transfer.clone(),
+                        signer,
                     )
                     .await;
                     if let Err(BuilderError::Oci(error)) = &result
@@ -303,13 +295,15 @@ impl ParallelExporter {
     }
 
     /// 执行强类型单个产物端到端无盘流式导出并推送到 OCI Registry
-    pub async fn export_single_item_stream(
+    pub(crate) async fn export_single_item_stream(
         item: &NixPathInfoItem,
         oci_client: &OciClient<ReqwestTransport>,
         system: SystemArch,
         origin: Option<OriginMetadata>,
         transfer: BlobTransfer,
+        signer: &PathSigner,
     ) -> Result<ExportedStorePath, BuilderError> {
+        let expected = content(item)?;
         let store_path = &item.path;
         let file_name = Path::new(store_path)
             .file_name()
@@ -429,7 +423,8 @@ impl ParallelExporter {
             .map(|x| x.1.to_string())
             .ok_or_else(|| NarInfoParseError::InvalidStorePath(store_path.clone()))?;
 
-        let index_entry = IndexEntry {
+        let mut index_entry = IndexEntry {
+            manifest: None,
             name,
             system: Some(system),
             narinfo_meta,
@@ -439,70 +434,35 @@ impl ParallelExporter {
             added: timestamp::seconds_z(UtcDateTime::now()),
             origin,
         };
-        index_entry.validate_structure()?;
-        // GHCR 原始 blob 没有可删除的包版本；为每个 NAR 建立受控单层清单。
-        let archive = oci_client
-            .retention()
-            .ensure_nar(&index_entry.nar_digest, nar_size, false)
+        // 新建路径清单后即可用于无索引恢复，须先回读核对压缩摘要、解压内容和两种大小。
+        verify_uploaded(oci_client, &index_entry).await?;
+        // 标准 Nix 签名和清单绑定使用同一已核实的密钥。仅对回读通过的正文签名，
+        // 不能把测试或构建用签名写回本机 Store，也不能让它成为后续构建的复用依据。
+        if verify_private(item, &signer.public_key).is_err() {
+            index_entry
+                .narinfo_meta
+                .signatures
+                .push(signer.sign(&expected));
+        }
+        oci_client
+            .paths()
+            .publish(&mut index_entry, &signer.public_key, |message| {
+                signer.sign(message)
+            })
             .await?;
+        let manifest_digest = index_entry
+            .manifest
+            .as_ref()
+            .ok_or_else(|| invalid("缺少清单摘要"))?
+            .digest
+            .clone();
 
         Ok(ExportedStorePath {
             store_hash,
             index_entry,
-            manifest_digest: NarDigest::parse(&archive.manifest_digest)?,
+            manifest_digest,
             file_size: nar_size,
         })
-    }
-
-    /// 批量签名并将新生成的签名实时注入到内存中的 NixPathInfoItem 结构中
-    pub async fn batch_sign_and_inject_signatures(
-        items: &mut [NixPathInfoItem],
-        signing_key_file: &str,
-    ) -> Result<(), BuilderError> {
-        if items.is_empty() {
-            return Ok(());
-        }
-
-        let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
-        // 1. 调用 nix store sign 执行底层签名
-        Self::batch_sign_paths(&paths, signing_key_file).await?;
-
-        // 2. 读取私钥文件校验其存在性
-        let _key_content = read_to_string(signing_key_file)
-            .await
-            .map_err(SigningError::Io)?;
-
-        // 3. 一次性获取签名后的最新 sigs 并直接在内存结构中更新
-        let updated_infos = NixCli.get_path_infos_typed(&paths).await?;
-        let sig_map: HashMap<String, Vec<String>> = updated_infos
-            .into_iter()
-            .map(|info| (info.path, info.signatures))
-            .collect();
-
-        for item in items.iter_mut() {
-            if let Some(sigs) = sig_map.get(&item.path) {
-                item.signatures = sigs.clone();
-            }
-        }
-
-        Ok(())
-    }
-
-    /// 分批执行 `nix store sign` 签名
-    pub async fn batch_sign_paths(paths: &[String], key_file: &str) -> Result<(), BuilderError> {
-        info!("Batch signing {} store paths", paths.len());
-        for chunk in paths.chunks(STORE_PATH_BATCH_SIZE) {
-            let mut cmd = Command::new("nix");
-            cmd.args(["store", "sign", "--key-file", key_file]);
-            for p in chunk {
-                cmd.arg(p);
-            }
-            let status = cmd.output().await?.status;
-            if !status.success() {
-                return Err(NixExecError::Execution("nix store sign failed".to_string()).into());
-            }
-        }
-        Ok(())
     }
 }
 
@@ -521,12 +481,18 @@ mod tests {
         IndexEntry, NarDigest, NarInfoMeta, OriginMetadata, StoreHash, SystemArch,
     };
     use nixcache_ghcr::create_tokio_reqwest_client;
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
+    use tempfile::tempdir;
+    use tokio::{
+        io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf},
+        process::Command,
+    };
     use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
 
     use super::{
-        ExportedStorePath, ParallelExporter, copy_nar_stream, parse_path_info_items_typed,
+        ExportedStorePath, ParallelExportConfig, ParallelExporter, PathSigner, copy_nar_stream,
+        parse_path_info_items_typed,
     };
+    use crate::receipt::content;
 
     #[test]
     fn test_parse_path_info_json_array_and_object() {
@@ -603,6 +569,7 @@ mod tests {
         };
 
         let index_entry = IndexEntry {
+            manifest: None,
             name: "test".to_string(),
             system: Some(SystemArch::from("x86_64-linux")),
             narinfo_meta: meta,
@@ -720,26 +687,26 @@ mod tests {
         assert_eq!(report.total_bytes_uploaded, 0);
     }
 
-    // 导出后按原标签回读受控清单。保留真实请求体，避免伪造摘要或在内存中复制 NAR。
+    // 导出后按摘要回读正文、按标签回读清单。保留实际请求体，不伪造签名或摘要。
     async fn accept_uploads(server: &MockServer) {
-        let manifests = Arc::new(Mutex::new(HashMap::new()));
-        let saved = manifests.clone();
+        let bodies = Arc::new(Mutex::new(HashMap::new()));
+        let saved = bodies.clone();
         Mock::given(method("PUT"))
             .respond_with(move |request: &Request| {
-                let path = request.url.path();
-                if path.contains("/manifests/") {
-                    saved
-                        .lock()
-                        .unwrap()
-                        .insert(path.to_owned(), request.body.clone());
-                }
+                let path = request
+                    .url
+                    .query_pairs()
+                    .find(|(name, _)| name == "digest")
+                    .map(|(_, digest)| format!("/v2/test/repo/nix-cache/blobs/{digest}"))
+                    .unwrap_or_else(|| request.url.path().into());
+                saved.lock().unwrap().insert(path, request.body.clone());
                 ResponseTemplate::new(201)
             })
             .mount(server)
             .await;
         Mock::given(method("GET"))
             .respond_with(move |request: &Request| {
-                match manifests.lock().unwrap().get(request.url.path()) {
+                match bodies.lock().unwrap().get(request.url.path()) {
                     Some(body) => ResponseTemplate::new(200).set_body_bytes(body.clone()),
                     None => ResponseTemplate::new(404),
                 }
@@ -748,160 +715,96 @@ mod tests {
             .await;
     }
 
-    #[tokio::test]
-    async fn test_parallel_exporter_real_store_mock_oci() {
-        let nix_store_available = tokio::process::Command::new("nix-store")
+    async fn check_signed_exports(patch_status: u16, concurrency: usize) {
+        if !Command::new("nix-store")
             .arg("--version")
             .output()
             .await
-            .is_ok_and(|o| o.status.success());
-
-        if !nix_store_available {
+            .is_ok_and(|o| o.status.success())
+        {
             return;
         }
-
+        // 只导出测试生成的小样本，在内存中附上测试签名，宿主已有路径和信任配置保持不变。
+        let dir = tempdir().unwrap();
+        let key = dir.path().join("secret");
+        let status = Command::new("nix-store")
+            .args(["--generate-binary-cache-key", "fixture-1"])
+            .arg(&key)
+            .arg(dir.path().join("public"))
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        let signer = PathSigner::load(key.to_str().unwrap()).await.unwrap();
         let mut paths = Vec::new();
-        if let Ok(mut entries) = tokio::fs::read_dir("/nix/store").await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                if let Some(name) = entry.file_name().to_str()
-                    && !name.ends_with(".drv")
-                    && !name.ends_with(".lock")
-                {
-                    paths.push(format!("/nix/store/{}", name));
-                    if paths.len() >= 3 {
-                        break;
-                    }
-                }
-            }
+        for i in 0..3 {
+            let output = Command::new("nix")
+                .args(["eval", "--offline", "--impure", "--raw", "--expr"])
+                .arg(format!(
+                    r#"builtins.toFile "nixcache-sample-{i}" "sample {i}""#
+                ))
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success());
+            paths.push(String::from_utf8(output.stdout).unwrap());
+        }
+        let mut items = ParallelExporter::batch_fetch_path_infos_typed(&paths, paths.len())
+            .await
+            .unwrap();
+        for item in &mut items {
+            item.signatures = vec![signer.sign(&content(item).unwrap())];
         }
 
-        if paths.is_empty() {
-            return;
-        }
-
-        let server = wiremock::MockServer::start().await;
-        let host = server.address().to_string();
-
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .and(wiremock::matchers::path(
-                "/v2/test/repo/nix-cache/blobs/uploads/",
-            ))
-            .respond_with(wiremock::ResponseTemplate::new(202).insert_header(
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(202).insert_header(
                 "Location",
                 "/v2/test/repo/nix-cache/blobs/uploads/session-mock",
             ))
             .mount(&server)
             .await;
-
         accept_uploads(&server).await;
-
-        wiremock::Mock::given(wiremock::matchers::method("PATCH"))
-            .respond_with(wiremock::ResponseTemplate::new(202).insert_header("Range", "0-1048575"))
+        Mock::given(method("PATCH"))
+            .respond_with(ResponseTemplate::new(patch_status))
             .mount(&server)
             .await;
-
-        let oci =
-            create_tokio_reqwest_client(&host, "test/repo", "", true, Default::default()).unwrap();
-        let config = super::ParallelExportConfig {
-            concurrency: 4,
-            signing_key_file: None,
+        let oci = create_tokio_reqwest_client(
+            &server.address().to_string(),
+            "test/repo",
+            "",
+            true,
+            Default::default(),
+        )
+        .unwrap();
+        let config = ParallelExportConfig {
+            concurrency,
+            signing_key_file: Some(key.to_str().unwrap().into()),
             strict: true,
-            system: SystemArch::from("x86_64-linux"),
+            system: SystemArch::X86_64Linux,
             origin: Some(OriginMetadata {
                 run_id: Some(42),
                 job_id: Some("test".to_string()),
                 ..Default::default()
             }),
         };
-
-        let report = ParallelExporter::export_and_upload_paths(&paths, &oci, &config)
+        let report = ParallelExporter::export_and_upload_paths_with_preinfo(&items, &oci, &config)
             .await
-            .expect("Parallel export should succeed");
-
+            .unwrap();
         assert_eq!(report.successful.len(), paths.len());
         assert!(report.failed.is_empty());
         assert!(report.total_bytes_uploaded > 0);
     }
 
     #[tokio::test]
+    async fn test_parallel_exporter_real_store_mock_oci() {
+        check_signed_exports(202, 4).await;
+    }
+
+    #[tokio::test]
     async fn test_parallel_exporter_prevents_ghcr_416_regression() {
-        let nix_store_available = tokio::process::Command::new("nix-store")
-            .arg("--version")
-            .output()
-            .await
-            .is_ok_and(|o| o.status.success());
-
-        if !nix_store_available {
-            return;
-        }
-
-        let mut paths = Vec::new();
-        if let Ok(mut entries) = tokio::fs::read_dir("/nix/store").await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                if let Some(name) = entry.file_name().to_str()
-                    && !name.ends_with(".drv")
-                    && !name.ends_with(".lock")
-                {
-                    paths.push(format!("/nix/store/{}", name));
-                    if paths.len() >= 2 {
-                        break;
-                    }
-                }
-            }
-        }
-
-        if paths.is_empty() {
-            return;
-        }
-
-        let server = wiremock::MockServer::start().await;
-        let host = server.address().to_string();
-
-        wiremock::Mock::given(wiremock::matchers::method("HEAD"))
-            .respond_with(wiremock::ResponseTemplate::new(404))
-            .mount(&server)
-            .await;
-
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .and(wiremock::matchers::path(
-                "/v2/test/repo/nix-cache/blobs/uploads/",
-            ))
-            .respond_with(wiremock::ResponseTemplate::new(202).insert_header(
-                "Location",
-                "/v2/test/repo/nix-cache/blobs/uploads/session-mock",
-            ))
-            .mount(&server)
-            .await;
-
-        accept_uploads(&server).await;
-
-        // 模拟 GHCR 对所有 PATCH 请求返回 416
-        wiremock::Mock::given(wiremock::matchers::method("PATCH"))
-            .respond_with(wiremock::ResponseTemplate::new(416))
-            .mount(&server)
-            .await;
-
-        let oci =
-            create_tokio_reqwest_client(&host, "test/repo", "", true, Default::default()).unwrap();
-        let config = super::ParallelExportConfig {
-            concurrency: 2,
-            signing_key_file: None,
-            strict: true,
-            system: SystemArch::from("x86_64-linux"),
-            origin: Some(OriginMetadata {
-                run_id: Some(42),
-                job_id: Some("test".to_string()),
-                ..Default::default()
-            }),
-        };
-
-        let report = ParallelExporter::export_and_upload_paths(&paths, &oci, &config)
-            .await
-            .expect("Parallel export must succeed without failing on GHCR 416");
-
-        assert_eq!(report.successful.len(), paths.len());
-        assert!(report.failed.is_empty());
-        assert!(report.total_bytes_uploaded > 0);
+        // 即使 GHCR 拒绝 PATCH，完整 PUT 也应成功。
+        check_signed_exports(416, 2).await;
     }
 
     #[test]
@@ -914,14 +817,5 @@ mod tests {
             _ => 4,
         };
         assert_eq!(config.concurrency, expected);
-    }
-
-    #[tokio::test]
-    async fn test_batch_sign_and_inject_signatures_empty() {
-        let mut items = Vec::new();
-        let res =
-            ParallelExporter::batch_sign_and_inject_signatures(&mut items, "/non/existent/key")
-                .await;
-        assert!(res.is_ok());
     }
 }

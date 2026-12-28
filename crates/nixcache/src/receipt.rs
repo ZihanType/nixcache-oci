@@ -4,8 +4,7 @@ use std::collections::{HashMap, HashSet};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use nixcache_core::{
     BuildReceipt, IndexEntry, NarDigest, PathOutcome, StoreHash, SystemArch,
-    gc::RETENTION_DAYS,
-    metadata::{Published, verified_content},
+    metadata::verified_content,
     signature::{self, OFFICIAL_KEY},
     validate_store_path,
 };
@@ -26,6 +25,15 @@ pub(crate) struct Submission {
     pub capture: Capture,
 }
 
+/// 新清单即使共用已有正文也属于待发布产物。实际发送字节另由上传日志计量。
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PrivateCandidate {
+    pub entry: IndexEntry,
+    pub manifest_digest: NarDigest,
+    pub staged: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub(crate) struct Capture {
     /// 仅由 --build-json 产生，发布时据此检查捕获范围和保留根。
@@ -38,9 +46,9 @@ pub(crate) struct Capture {
     pub attempt: Option<u64>,
     pub probe: Option<String>,
     pub paths: Vec<NixPathInfoItem>,
-    /// 包括复用路径的私有归档、签名和签发回执时的保留依据。
+    /// 包括复用路径的私有归档、签名和受控清单身份。
     #[serde(default)]
-    pub private: HashMap<StoreHash, Published>,
+    pub private: HashMap<StoreHash, PrivateCandidate>,
     /// 按路径记录本次补传前的归档摘要。仅供诊断，不参与验收归档选择。
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub restores: HashMap<StoreHash, NarDigest>,
@@ -120,15 +128,6 @@ pub(crate) fn verify_private(item: &NixPathInfoItem, key: &str) -> Result<(), Bu
     Ok(())
 }
 
-/// 对照 Worker 按整天计算的保留期限。受保护依赖即使已过自身期限也可能仍有效。
-pub(crate) fn valid_retention(stored: &Published) -> bool {
-    stored.retained_at > 0
-        && stored
-            .retained_at
-            .checked_add((RETENTION_DAYS * 86400) as i64)
-            == Some(stored.retain_until)
-}
-
 pub(crate) fn check_entry(
     entry: &IndexEntry,
     expected: &str,
@@ -200,9 +199,13 @@ impl Submission {
                     .get(&hash)
                     .ok_or_else(|| invalid("缺少私有归档身份"))?;
                 if verified_content(&stored.entry, key) != Some((hash.clone(), message.clone()))
-                    || !valid_retention(stored)
+                    || stored
+                        .entry
+                        .manifest
+                        .as_ref()
+                        .is_none_or(|proof| proof.digest != stored.manifest_digest)
                 {
-                    return Err(invalid("私有归档、签名或三天保留依据不符"));
+                    return Err(invalid("私有归档、签名或清单身份不符"));
                 }
             }
             match r.outcomes.get(&hash) {
@@ -211,7 +214,11 @@ impl Submission {
                         .ok_or_else(|| invalid("missing official evidence"))?;
                 }
                 Some(PathOutcome::Uploaded(entry)) => {
-                    if entry.system != Some(r.system) {
+                    if entry.system != Some(r.system)
+                        || c.private
+                            .get(&hash)
+                            .is_none_or(|candidate| !candidate.staged || candidate.entry != **entry)
+                    {
                         return Err(invalid("unexpected source platform"));
                     }
                     check_entry(entry, &message, key, r.system)?;
@@ -230,12 +237,12 @@ impl Submission {
         }
         c.validate_probe()?;
         if let Some(probe) = &c.probe
-            && !matches!(
-                r.outcomes.get(&validate_store_path(probe)?),
-                Some(PathOutcome::Uploaded(_))
-            )
+            && !c
+                .private
+                .get(&validate_store_path(probe)?)
+                .is_some_and(|candidate| candidate.staged)
         {
-            return Err(invalid("probe must be newly uploaded"));
+            return Err(invalid("探针必须是本轮独立的私有候选"));
         }
         c.validate_closure(&r.active_gc_roots)
     }

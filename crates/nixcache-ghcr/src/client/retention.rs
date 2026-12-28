@@ -6,7 +6,7 @@ use std::{
 
 use http::StatusCode;
 use nixcache_core::{
-    NarArtifact, NarDigest,
+    NarArtifact, NarDigest, UploadLedger,
     timestamp::{parse as parse_timestamp, precise_offset},
 };
 use serde_json::{Value, to_value};
@@ -14,7 +14,8 @@ use time::UtcDateTime;
 
 use super::{OciClient, endpoint::compute_sha256_digest};
 use crate::{
-    GitHubPackageVersion,
+    GitHubPackageVersion, ZstdCodec,
+    codec::decode_metadata,
     error::OciError,
     integrity::verify_size,
     manifest::{
@@ -24,6 +25,8 @@ use crate::{
     transport::OciTransport,
 };
 
+pub(super) const INDEX_KIND: &str = "global-index-v10";
+pub(super) const LEDGER_MEDIA_TYPE: &str = "application/vnd.nixcache.upload-ledger.v3+msgpack+zstd";
 pub const MANAGED_KIND: &str = "org.nixos.nixcache.managed";
 const NAR_KIND: &str = "nar-v1";
 const CHECK_TAG: &str = "nixcache-retention-permission-check";
@@ -69,6 +72,47 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         }
     }
 
+    pub async fn read_ledger(
+        &self,
+        index: &OciImageManifest,
+    ) -> Result<Option<UploadLedger>, OciError> {
+        let Some(layer) = index.layers.get(1) else {
+            return Ok(None);
+        };
+        if layer.media_type != LEDGER_MEDIA_TYPE {
+            return Err(invalid("ledger", "unexpected ledger layer media type"));
+        }
+        let bytes = self.client.blobs().get_metadata_descriptor(layer).await?;
+        let raw = ZstdCodec::decompress_limited(
+            &bytes,
+            self.client.limits().max_index_uncompressed_bytes(),
+        )?;
+        let ledger: UploadLedger = decode_metadata(&raw)?;
+        ledger.validate()?;
+        if ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
+            return Err(invalid(
+                &layer.digest,
+                "upload ledger belongs to another cache",
+            ));
+        }
+        Ok(Some(ledger))
+    }
+
+    pub async fn write_ledger(&self, ledger: &UploadLedger) -> Result<OciDescriptor, OciError> {
+        ledger.validate()?;
+        if ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
+            return Err(invalid("ledger", "upload ledger belongs to another cache"));
+        }
+        let (digest, size, _) = self.client.blobs().push_zstd_metadata(ledger).await?;
+        Ok(OciDescriptor {
+            media_type: LEDGER_MEDIA_TYPE.into(),
+            digest: digest.as_str().into(),
+            size,
+            platform: None,
+            annotations: None,
+        })
+    }
+
     /// 按正文的管理标签取回清单，核对清单字节、管理标记及其唯一归档。缺失时不补写。
     pub async fn present_manifest(
         &self,
@@ -103,89 +147,18 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         Ok(true)
     }
 
-    /// 刚完成上传时无需再次 HEAD；迁移或恢复时必须验证 payload 仍存在。
-    pub async fn ensure_nar(
-        &self,
-        digest: &NarDigest,
-        size: u64,
-        verify_blob: bool,
-    ) -> Result<NarArtifact, OciError> {
-        if size == 0 {
-            return Err(invalid(
-                digest.as_str(),
-                "NAR compressed size must be positive",
-            ));
-        }
-        if verify_blob {
-            let actual = self
-                .client
-                .blobs()
-                .head_size(digest.as_str())
-                .await?
-                .ok_or_else(|| OciError::BlobNotFound {
-                    digest: digest.to_string(),
-                })?;
-            verify_size(digest.as_str(), size, actual)?;
-        }
-        let tag = nar_tag(digest);
-        if let Some((manifest, manifest_digest)) = self.manifest(&tag).await? {
-            validate_nar(&manifest, digest, size)?;
-            return Ok(NarArtifact {
-                manifest_digest,
-                compressed_size: size,
-            });
-        }
-        let json = self.nar_manifest(digest, size)?;
-        self.client.manifests().put(&tag, &json).await?;
-        // PUT 成功不代表标签已可读。只在首次创建后回读，已有清单在上面已核实。
-        let manifest_digest = compute_sha256_digest(json.as_bytes());
-        let expected = NarDigest::parse(&manifest_digest)?;
-        if !self.present_manifest(digest, size, &expected).await? {
-            return Err(invalid(digest.as_str(), "missing uploaded manifest"));
-        }
-        Ok(NarArtifact {
-            manifest_digest,
-            compressed_size: size,
-        })
-    }
-
-    fn nar_manifest(&self, digest: &NarDigest, size: u64) -> Result<String, OciError> {
-        let mut manifest = artifact_manifest(NAR_KIND, NAR_MEDIA_TYPE, digest.as_str(), size);
-        manifest.validate_for(self.client.limits(), &nar_tag(digest))?;
-        // 清单仅由内容决定。两个上传者同时看到 tag 缺失，也只能创建同一个版本。
-        // GHCR 孤立版本的年龄使用服务端 created_at，不把当前时间或运行仓库写入清单。
-        manifest.annotations = Some(HashMap::from([(MANAGED_KIND.into(), NAR_KIND.into())]));
-        Ok(canonical_json(&to_value(&manifest)?))
-    }
-
-    /// 调用方已实际下载并校验正文。补建只能恢复原清单，不接受新的内容身份。
+    /// 旧 D1 修复流程只能认领已存在的原版，禁止补建按正文共享的旧清单。
     pub async fn restore_manifest(
         &self,
         digest: &NarDigest,
         size: u64,
         expected: &NarDigest,
     ) -> Result<bool, OciError> {
-        let json = self.nar_manifest(digest, size)?;
-        if compute_sha256_digest(json.as_bytes()) != expected.as_str() {
-            return Err(invalid(
-                digest.as_str(),
-                "cannot reproduce original manifest",
-            ));
-        }
-        // 下载大归档期间清单可能已经恢复。已有版本必须按原摘要核对。
         if self.present_manifest(digest, size, expected).await? {
-            return Ok(false);
+            Ok(false)
+        } else {
+            Err(invalid(NAR_KIND, "旧格式清单只读，禁止补建"))
         }
-        let created = self
-            .client
-            .manifests()
-            .create(&nar_tag(digest), &json)
-            .await?;
-        // 即使服务接受写入或返回并发冲突，也须从实际标签读取并核对原清单和归档。
-        if !self.present_nar(digest, size, expected).await? {
-            return Err(invalid(digest.as_str(), "missing restored manifest"));
-        }
-        Ok(created)
     }
 
     /// 只创建并删除固定的权限探测产物，不引用任何缓存 NAR。
@@ -269,6 +242,9 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         max_deletions: usize,
         mut observe: impl FnMut(&NarDigest, NarReclaimStatus),
     ) -> Result<NarReclaimReport, OciError> {
+        if !cfg!(feature = "test-ghcr") {
+            return Err(invalid(NAR_KIND, "旧格式清单只读，禁止日常回收"));
+        }
         let mut report = NarReclaimReport::default();
         let candidates: Vec<_> = artifacts
             .iter()
@@ -421,7 +397,20 @@ pub fn validate_nar(
 ) -> Result<(), OciError> {
     validate_kind(manifest, NAR_KIND, digest.as_str())?;
     let layer = &manifest.layers[0];
-    if layer.digest != digest.as_str() || layer.size != size || layer.media_type != NAR_MEDIA_TYPE {
+    if manifest.config.size != EMPTY_CONFIG_SIZE
+        || manifest.config.platform.is_some()
+        || manifest.config.annotations.is_some()
+        || manifest
+            .annotations
+            .as_ref()
+            .is_none_or(|notes| notes.len() != 1)
+        || layer.annotations.is_some()
+        || layer.platform.is_some()
+        || size == 0
+        || layer.digest != digest.as_str()
+        || layer.size != size
+        || layer.media_type != NAR_MEDIA_TYPE
+    {
         return Err(invalid(
             digest.as_str(),
             "NAR artifact does not match the payload",
@@ -469,7 +458,7 @@ pub(super) fn artifact_manifest(
 }
 
 // 对象键排序，避免 HashMap 的随机顺序产生同一产物的多个清单版本。
-fn canonical_json(value: &Value) -> String {
+pub(super) fn canonical_json(value: &Value) -> String {
     match value {
         Value::Object(values) => {
             let sorted: BTreeMap<_, _> = values.iter().collect();
@@ -502,5 +491,67 @@ fn invalid(target: &str, details: &str) -> OciError {
     OciError::InvalidDescriptor {
         target: target.into(),
         details: details.into(),
+    }
+}
+
+#[cfg(feature = "test-ghcr")]
+use crate::MockRouterTransport;
+
+// v13 样本只能写到内存注册表。正式客户端没有旧清单创建入口。
+#[cfg(feature = "test-ghcr")]
+impl RetentionClient<'_, MockRouterTransport> {
+    /// 刚完成上传时无需再次 HEAD；迁移或恢复时必须验证 payload 仍存在。
+    pub async fn ensure_nar(
+        &self,
+        digest: &NarDigest,
+        size: u64,
+        verify_blob: bool,
+    ) -> Result<NarArtifact, OciError> {
+        if size == 0 {
+            return Err(invalid(
+                digest.as_str(),
+                "NAR compressed size must be positive",
+            ));
+        }
+        if verify_blob {
+            let actual = self
+                .client
+                .blobs()
+                .head_size(digest.as_str())
+                .await?
+                .ok_or_else(|| OciError::BlobNotFound {
+                    digest: digest.to_string(),
+                })?;
+            verify_size(digest.as_str(), size, actual)?;
+        }
+        let tag = nar_tag(digest);
+        if let Some((manifest, manifest_digest)) = self.manifest(&tag).await? {
+            validate_nar(&manifest, digest, size)?;
+            return Ok(NarArtifact {
+                manifest_digest,
+                compressed_size: size,
+            });
+        }
+        let json = self.nar_manifest(digest, size)?;
+        self.client.manifests().put(&tag, &json).await?;
+        // PUT 成功不代表标签已可读。只在首次创建后回读，已有清单在上面已核实。
+        let manifest_digest = compute_sha256_digest(json.as_bytes());
+        let expected = NarDigest::parse(&manifest_digest)?;
+        if !self.present_manifest(digest, size, &expected).await? {
+            return Err(invalid(digest.as_str(), "missing uploaded manifest"));
+        }
+        Ok(NarArtifact {
+            manifest_digest,
+            compressed_size: size,
+        })
+    }
+
+    fn nar_manifest(&self, digest: &NarDigest, size: u64) -> Result<String, OciError> {
+        let mut manifest = artifact_manifest(NAR_KIND, NAR_MEDIA_TYPE, digest.as_str(), size);
+        manifest.validate_for(self.client.limits(), &nar_tag(digest))?;
+        // 清单仅由内容决定。两个上传者同时看到 tag 缺失，也只能创建同一个版本。
+        // GHCR 孤立版本的年龄使用服务端 created_at，不把当前时间或运行仓库写入清单。
+        manifest.annotations = Some(HashMap::from([(MANAGED_KIND.into(), NAR_KIND.into())]));
+        Ok(canonical_json(&to_value(&manifest)?))
     }
 }

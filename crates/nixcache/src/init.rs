@@ -1,13 +1,18 @@
-//! 唯一建包入口。初始化只允许写入独立的空标记，索引及账本由 D1 管理。
+//! 唯一建包入口。只在核实私有空包之后提交第一份全局生产索引和账本。
 use std::time::Duration;
 
+use nixcache_core::{CacheIndexRoot, UploadLedger};
 use nixcache_ghcr::{
     OciClient, OciTransport, RegistryCredentials, Visibility, create_tokio_reqwest_client,
     manifest::INITIAL_MARKER as MARKER,
 };
+use time::UtcDateTime;
 use tokio::time::sleep;
 
-use crate::{error::BuilderError, retention::invalid};
+use crate::{
+    env::Env, error::BuilderError, options::DEFAULT_BASELINE_TAG as BASELINE_TAG,
+    production::read_contents, retention::invalid,
+};
 
 // GHCR 新建的包可能稍后才在 Packages API 可见。立即查询一次，再指数退避。
 const VISIBILITY_DELAYS_SECS: [u64; 4] = [0, 1, 2, 4];
@@ -78,6 +83,48 @@ pub async fn initialize_cache(
     }
     check_visibility(repo, visibility)?;
     check_anonymous(&oci).await?;
-    println!("已核实私有缓存包 {repo}/nix-cache。");
+    let indexes = oci.indexes();
+    if let Some((manifest, _)) = indexes.get_image_manifest(BASELINE_TAG).await? {
+        let key = Env::get("NIXCACHE_PUBLIC_KEY");
+        read_contents(&oci, &manifest, BASELINE_TAG, key.as_deref()).await?;
+        println!("已核实私有缓存包 {repo}/nix-cache，沿用现有索引和账本。");
+        return Ok(());
+    }
+
+    // 旧包或生产入口丢失时不得重置。只允许初始化标记本身出现在版本列表中。
+    let marker = manifests.initial_marker_digest()?;
+    let mut verified = false;
+    for delay in VISIBILITY_DELAYS_SECS {
+        sleep(Duration::from_secs(delay)).await;
+        let rows = api
+            .version_page(1)
+            .await?
+            .ok_or_else(|| invalid("无法核实空缓存包"))?;
+        if rows.is_empty() {
+            continue;
+        }
+        if rows.len() != 1 || rows[0].name != marker {
+            return Err(invalid("缓存包中已有其他版本，不能重置生产索引"));
+        }
+        verified = true;
+        break;
+    }
+    if !verified {
+        return Err(invalid("无法核实初始化标记版本"));
+    }
+    let ledger = oci
+        .retention()
+        .write_ledger(&UploadLedger::new(
+            oci.repo().into(),
+            oci.authority().into(),
+            UtcDateTime::now(),
+        ))
+        .await?;
+    let root = CacheIndexRoot::new(oci.repo(), oci.authority());
+    let body = indexes.prepare(BASELINE_TAG, &root, &ledger).await?;
+    if !indexes.create(BASELINE_TAG, &body).await? {
+        return Err(invalid("生产入口已被其他任务初始化"));
+    }
+    println!("已初始化私有缓存包 {repo}/nix-cache。");
     Ok(())
 }

@@ -4,6 +4,7 @@ pub mod driver;
 pub mod exporter;
 pub mod filter;
 pub(crate) mod official;
+pub(crate) mod signing;
 
 pub use closure::{CaptureMode, ClosureEngine};
 pub use discovery::resolve_flake_output_hashes;

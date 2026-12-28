@@ -69,20 +69,20 @@ steps:
 
 收尾遍历闭包时，代理用 `nix path-info --offline` 分批读取本机 Store。遇到引用环等导致批量查询失败的情况，只拆分失败的批次，保留已核实的查询结果。单条查询仍失败、返回路径与请求不符或本机元数据缺失时，代理拒发回执。
 
-`actions/capture` 的 `result` 输出为 `complete`、`partial` 或 `empty`。前两者必须成功保存完整回执。图中没有已实现输出时返回 `empty`。上传或校验失败时保留失败结论。
+`actions/capture` 的 `result` 输出为 `complete`、`partial` 或 `empty`。前两者必须成功保存完整回执。仅当构建失败、图中没有已实现的路径且生产视图通过复核时返回 `empty`。授权、上传或校验失败时保留失败结论。
 
 ## 官方缓存查询
 
-构建代理在后台发布和收尾补漏时核实官方证据。生产索引命中的路径仍先核对内容和签名，继续复用和续期。其余路径按以下规则处理。
+构建代理在后台上传和收尾补漏时核实官方证据。生产索引命中的私有路径先核对内容和签名，复用后写入回执，等待整轮提交。其余路径按以下规则处理。
 
 - 已有官方签名时，使用 [Nix 默认的官方公钥](https://nix.dev/manual/nix/stable/command-ref/conf-file.html#conf-trusted-public-keys) 在本地验签。验签通过即可免上传。只有签名名称相同无法通过验证。
 - 仅有第三方签名时，向 `https://cache.nixos.org/<路径哈希>.narinfo` 发起匿名 GET。查询只发送路径哈希，不携带注册表凭据，不跟随重定向，不下载或探测 NAR。无签名、含本仓库签名、已有官方签名、探针及忽略的文件均不触发查询。
-- 只有当官方 Ed25519 签名有效，且完整路径、NAR 散列、未压缩大小和引用集合与本地一致时才跳过上传。压缩方式可以不同。同一哈希的官方签名有效但完整路径或内容不同，Worker 保存冲突诊断，停止相关发布。独立产物仍可补漏，平台和整轮失败。404、超时、签名无效、元数据格式错误或响应超过 1 MiB 时，保留本地上传流程。
+- 只有当官方 Ed25519 签名有效，且完整路径、NAR 散列、未压缩大小和引用集合与本地一致时才跳过上传。压缩方式可以不同。同一哈希的官方签名有效但完整路径或内容不同，代理拒绝签发平台回执。404、超时、签名无效、元数据格式错误或响应超过 1 MiB 时，仅对登记图内已核实归属的路径保留私有上传流程。
 - 每次网络查询最多 5 秒。当前没有关闭此查询的参数或环境变量。使用上传会话前须确认允许向官方服务发送这些候选路径的哈希。
 
-收尾完成私有索引同步后，派生图外没有本地官方签名、也未命中私有索引的运行依赖，只能通过受信构建的只读接口 `/v1/proofs` 按哈希分批取得已有官方证明。客户端复验官方签名、完整路径、原始 NAR 散列、大小和引用，全部一致才进入预检。只读取证不登记复用，不替代正常的预检。缺少证明、签名错误或内容不符时，该路径及其引用方不能完成收尾。图外路径不能取得私有签名或上传资格。
+收尾重新核实生产索引。派生图外的运行依赖只能复用当前已核实的私有条目，或使用本机和当前账本里可信的官方证明。客户端复验官方签名、完整路径、原始 NAR 散列、大小和引用，全部一致才接受。缺证或内容不符会阻止回执签发。图外路径不能触发外部查询、私有签名或上传。
 
-运行依赖就绪后，无当前私有条目且本机官方签名有效的补漏项与普通复用项共用预检窗口。补证取得的官方签名也须复验。复用和补漏分别优先核对仍有最长引用链在等待的已就绪项。互相引用的路径按同一组调度，整组完成后才解锁外部引用方。此调度不改变补漏计数、图外只读限制、授权、冲突判定或发布前检查。
+收尾优先核对仍有最长引用链在等待的已就绪项。互相引用的路径按同一组调度，整组完成后才解锁外部引用方。
 
 官方可替代路径仍在捕获集合中，在回执中标记为 `official`，不计入新增上传或私有缓存续期。回执保留官方签名，发布和验收会离线复核。查询只确认官方签名的元数据，读取方仍需能从官方缓存取得对应归档。完整验收会实际下载运行时闭包。详见 [ADR-0006](adr/0006-verify-official-substitutes.md)。
 
@@ -92,6 +92,8 @@ steps:
 
 其他机器运行 `nixcache artifact import-key /path/to/private/artifact-key.age`，输入密码后即可用 `nixcache artifact decrypt receipt.enc --output receipt.json`。无本地凭据库时，解密命令追加 `--backup /path/to/private/artifact-key.age`，每次交互输入密码。Linux 使用 `secret-tool` 连接凭据库。
 
+SSH 验证用 `nixcache artifact decrypt --non-interactive receipt.enc --output receipt.json`。只查询独立保存的本机附件密钥。禁止同时指定 `--backup`，也不会改读环境中的 CI 密钥。系统不能保证静默访问、需要授权或密钥不匹配时，命令失败且不创建输出。解密结果含私有信息，请在受保护的临时目录使用。
+
 成功时平台观测另列本机登记范围核实耗时 `scopeMs` 和闭包查询耗时 `closureMs`，缺少观测时标为未知。两项均已包含在从 Nix 退出至本机签发回执的 `finishMs` 中。
 
 构建代理收尾失败时，受保护的会话文件 `capture-failure.json` 记录失败阶段、排空及本地查询耗时、核实缺口和未匹配上传数量。捕获 Action 仅在加密诊断中追加 `captureFailure` 对象，不在公开日志输出。缺少本地证明的图外项计入 `unproven`，受影响的引用方也计入 `missing`。`proofs` 另列查询数量、验签通过数、不可用数、无效证明和内容冲突数。没有完整回执时，仍核对独立分支和整轮续期。
@@ -100,7 +102,7 @@ steps:
 
 ## 发布与验收
 
-1. 各平台[登记目标](#登记-ci-构建通知)后启用构建期间发布。构建返回后[捕获结果](#捕获构建结果)，再在 `if: always()` 步骤里用 `actions/proxy` 的 `operation: stop` 清理代理。
+1. 各平台[登记目标](#登记-ci-构建通知)后启用构建期间后台上传。构建返回后[捕获结果](#捕获构建结果)，再在 `if: always()` 步骤里用 `actions/proxy` 的 `operation: stop` 清理代理。
 2. 在单独任务中调用 `actions/finish`，传入实际执行过构建的最新尝试编号 `round`、全部预期平台 `systems` 和回执来源 `receipt-attempts`，例如 `{"x86_64-linux":2,"aarch64-darwin":1}`。失败且缺回执的平台也计入构建轮次。
 3. 将 `round`、`systems`、收尾输出 `retry` 和首次选定的 `reason` 传给 `actions/freeze`。首次冻结读取本机 `round.json`。重试直接恢复同一运行中 `nixcache-snapshot-attempt-<实际轮次>` 的密文。
 4. 在独立任务安装 Nix 和匹配版本的工具，将冻结步骤的 `round`、`attempts` 分别传给 `actions/verify` 的 `round` 和 `receipt-attempts`。收尾、冻结和验收都需要 `metadata-url`、`repo`、`public-key`、`artifact-key` 和 `packages: read`、`actions: read`、`id-token: write` 权限，无需 Nix 签名私钥。
@@ -123,13 +125,13 @@ steps:
 
 仅在 Runner 私有目录保存清单。启动 `actions/proxy` 时同时传入 `build-targets` 和 `input-id-file`。原生入口为 `nixcache proxy --build-targets <清单> --build-session <新目录>`，通过 `NIXCACHE_INPUT_ID` 接收独立核实的标识。公共 CI 通过 `NIXCACHE_BUILD_TARGETS_SHA256_FILE` 传入独立保存的清单摘要文件路径，内容为清单原始字节的 SHA-256 小写十六进制字符串，不带换行。设置后摘要缺失或不匹配都会拒绝启动。代理使用 `nix derivation show --recursive` 的版本 4 派生图追溯输入边，只接受本轮选定的输出和可证实的依赖。登记失败时不启动构建。
 
-代理并行核对本地派生图和加载生产索引。向 Worker 取回全量索引后，先追赶增量，所有条目验签成功后固定本平台的覆盖率基线。后续增量只更新当前读取视图。构建前准备总耗时从目标登记开始到 Nix 实际构建开始，包含代理启动。代理私有会话内的 `preparation.json` 记录本机已有路径、依赖遍历耗时、索引加载验签耗时及基线条目数。两项耗时可重叠，不能相加。观测步骤直接复用这些结果，缺失时标未知。
+先用 `actions/proxy` 的 `operation: preload` 启动代理并传入签名材料，代理从 GHCR 加载生产索引并等待登记。与此同时独立求值，先写摘要，再原子交付目标清单。调用 `operation: ready` 等待派生图和索引验签全部通过。代理再次读取 `cache-index`，变化时重载并确认最新摘要，才固定本平台的覆盖率基线。正式构建直接使用登记的派生和输出选择器。只有代理接收包令牌和签名私钥，构建不需 Worker 地址或 OIDC。
 
-构建期间没有新通知时，代理从本机已实现的登记路径中分批预检。只接受与已验签索引内容一致的产物，或本机验签通过且无外部依赖的官方产物。队列已满时保留本批剩余候选，有空位再继续。构建通知优先，收到排空请求即结束预登记，尚未处理的路径由收尾完整复核。
+代理空闲时分批核对本机已实现的登记路径，优先处理新通知。大小归档使用独立传输槽。相同正文可复用，每条新路径仍须有自己的清单和两份签名。导出器在内存中签名，保留本机 Store 的原始签名。
 
 Action 通过 `NIXCACHE_BUILD_SESSION` 给出私有会话目录。读取其中 `hook` 文件的内容作为本次构建的 `--option post-build-hook` 参数。按 [Nix 钩子规则](https://nix.dev/manual/nix/stable/command-ref/conf-file.html#conf-post-build-hook)，调用用户必须受信任，daemon 可用 root 身份运行该入口。只在隔离的 Runner 上启用，保护临时目录和程序文件，禁止让不受信任的代码改写。钩子只发送非阻塞的本机数据报。不要给构建命令传递签名私钥。
 
-代理对照 Store 中的实际派生、路径和 NAR 元数据，按路径去重。会话内的 `authorized.jsonl` 保存已核准的路径和首次观察时间，仅用于本机核对，禁止公开上传或作为以后构建的授权。空闲时代理[批量登记复用](../crates/nixcache-worker/README.md#在构建期间发布)，核对与本机内容一致的已验签私有条目及不依赖其他路径的官方证明。已有私有归档的正文和清单集中到验收时检查，新归档仍在发布前核实。沿实际运行引用遇到派生图外的路径时，只有本地官方验签通过才提前登记证明，不对其发起外部查询或私有签名。原有输出、动态输出及漏通知路径在收尾按目标和实际引用复核，先补依赖再补引用方。HTTP 读取入口不接收构建通知，个人代理不能开启本模式。
+代理对照 Store 中的实际派生、路径和 NAR 元数据，按路径去重。会话内的 `authorized.jsonl` 保存已核准的路径和首次观察时间，仅用于本机核对，禁止公开上传或作为以后构建的授权。收尾重新遍历登记目标和真实闭包，按完整指纹复核内存候选，补齐原有输出、下载路径及丢失的通知。已核实的候选只进入平台回执，直到汇总提交才对读者可见。HTTP 读取入口不接收构建通知，个人代理不能开启本模式。
 
 ### 选择验收级别
 
@@ -244,21 +246,10 @@ Worker 每次收到已授权的 `/v1/reuse` 都从 D1 核对模式。切换时�
 
 ## 个人设备
 
-管理员在可信终端登录 `cf`，指定已迁移的 D1 数据库 UUID。为每台设备选择独立名称，用英文字母、数字、点、下划线和连字符，首字符不能是连字符。
-
-```fish
-set -lx NIXCACHE_D1_ID "$database_uuid"
-nixcache device register laptop
-nixcache device list
-```
-
-`register` 在本机生成长期有效的令牌，只在成功登记时输出一次。请私下交给对应设备，避免把输出写进日志。D1 仅保存设备名、登记时间和校验值。令牌遗失时在管理端运行 `nixcache device revoke laptop` 后重新登记。撤销会使该设备后续的 Worker 认证失败，其他设备仍可使用。普通设备无需 `cf` 或数据库权限。
-
-每台设备在 GitHub 创建独立的经典 PAT，仅授予 `read:packages`，账号需能读目标包。核实服务地址和公钥后，只在隐藏提示里依次输入设备令牌和 PAT。两项权限都验证成功后，macOS 使用钥匙串，Linux 使用已解锁的 Secret Service 和 `secret-tool`。更换元数据服务地址后需重新登录。
+每台设备使用独立的 GitHub 经典 PAT，仅授予 `read:packages`，账号需能读目标包。核实仓库和公钥后，在隐藏提示里输入一次 PAT。登录时会核对包的初始化标记和生产索引，通过后才将 PAT 保存到 macOS 钥匙串或 Linux Secret Service。Linux 需安装 `secret-tool`。同一份凭据用于读取 GHCR 的生产索引和归档。
 
 ```fish
 set -lx NIXCACHE_REPO owner/repo
-set -lx NIXCACHE_METADATA_URL https://metadata.example.org
 set -lx NIXCACHE_PUBLIC_KEY "$trusted_key"
 nixcache auth login
 nixcache auth status
@@ -271,7 +262,13 @@ nixcache proxy --personal --trusted-key "$NIXCACHE_PUBLIC_KEY" --segments disk -
 
 注销会尝试删除系统凭据、撤销本地会话、清理下载残片。失败时逐项报告，重新运行 `nixcache auth logout` 可重试全部操作。
 
-个人代理仅监听 127.0.0.1。让 Nix 的用户配置使用 `http://127.0.0.1:37515` 和 `netrc-file = /用户主目录/.cache/nixcache-proxy/owner/repo/local-37515.netrc`。仓库名小写。监听时生成的 0600 文件只含本地随机口令。用已知的缓存公钥配置信任，保留签名检查。不要把私有代理配置给所有用户。切换凭据后服务管理器需重启代理。临时代理可以向 `--personal --token-stdin` 传匿名管道，第一行是设备令牌，第二行是 GHCR PAT，仅供本次进程使用。使用同一用户的 netrc 向 `/_refresh` 发 POST 强制访问生产索引，GET `/_status` 读取会话内的归档字节计数和连接状态。
+个人代理仅监听 127.0.0.1。让 Nix 的用户配置使用 `http://127.0.0.1:37515` 和 `netrc-file = /用户主目录/.cache/nixcache-proxy/owner/repo/local-37515.netrc`。仓库名小写。通过读取权限和快照检查后，代理才生成 0600 文件，里面只有本地随机口令。指定其他端口时，Nix 的地址和文件名都要改用同一端口。请保留签名检查，不要把私有代理配置给所有用户。切换凭据后服务管理器需重启代理。临时代理也可以向 `--personal --token-stdin` 传匿名管道，只输入一行 GHCR PAT，仅供本次进程使用。使用同一用户的 netrc 向 `/_refresh` 发 POST 强制访问生产索引，GET `/_status` 读取快照摘要、归档字节计数和连接状态。
+
+远程维护时给 `auth status`、`proxy --personal` 和 `artifact decrypt` 分别加 `--non-interactive`。该选项在有终端时也生效。macOS 先禁止本进程的钥匙串交互并复查状态，再按服务名与账号查找一次，最后恢复原交互状态。不会解锁钥匙串或更改访问控制。Linux 的 `secret-tool` 无法保证不请求桌面授权，静默模式直接停止。显式传入 `--token-stdin` 的代理无需访问系统凭据库。
+
+远程部署验收只启动受控的[临时代理](../nix/README.md#在缓存环境中执行命令)，明确指定 `--non-interactive`、固定生产清单摘要和仅私有入口。不要在 SSH 会话下激活、重启或等待接管常驻服务。常驻服务仍可请求系统授权，手动登录和恢复授权留到本机交互会话进行。
+
+直接使用原生程序时，给 `proxy --personal` 加 `--non-interactive --snapshot-digest "$digest" --upstream "" --port "$port" --ready-file "$ready"`，其中 `$ready` 是本次私有临时目录下尚不存在的文件。只在新进程就绪后通过它的 netrc 核对 `/_status` 中的 `snapshot_digest`，然后用同一端口的 `/private` 入口复制到独立空 Store 并验签。凭据不可用、端口冲突或摘要不符时停止，不沿用常驻服务。外部派发程序需自行禁用交互。
 
 要禁止某次构建从官方缓存替代，将 Nix 的 `substituters` 整项替换为 `http://127.0.0.1:37515/private`。此入口只查询私有索引，缺包时返回 404，不向上游发送路径哈希或下载归档。Nix 仍可本地编译。也可以给代理传 `--upstream ""`，让普通入口也关闭回源。
 
@@ -279,7 +276,7 @@ nixcache proxy --personal --trusted-key "$NIXCACHE_PUBLIC_KEY" --segments disk -
 
 压缩后至少 8 MiB 的归档每段 2 MiB，单文件最多 8 路，每个进程合计 16 路。每段最多重试 5 次。目录模式按整份压缩归档预留配额，在预留时清理过期残片，并优先回收空闲最久的残片。超过上限、存储不可用或相同内容正在下载时改用进程内存。完整归档校验后删除残片。
 
-`nixcache cache clean` 清理该仓库在本机各目录的闲置残片，跳过正在下载的归档。它不清理 Nix store、索引、凭据或远端缓存。`nixcache auth logout` 注销本机凭据、结束代理会话并清理残片。退役设备还应在管理端撤销设备授权，并在 GitHub 撤销对应 PAT。两条命令都可以显式传入 `--repo owner/repo`。
+`nixcache cache clean` 清理该仓库在本机各目录的闲置残片，跳过正在下载的归档。它不清理 Nix store、索引、凭据或远端缓存。`nixcache auth logout` 注销本机凭据、结束代理会话并清理残片。退役设备还应在 GitHub 撤销对应 PAT。两条命令都可以显式传入 `--repo owner/repo`。
 
 ## 历史报告
 
@@ -302,7 +299,7 @@ nixcache list --older-than 7d
 nixcache gc --retention-days 3 --dry-run --report-format human
 ```
 
-`list` 使用设备令牌读取 Worker 的签名索引。GitHub Actions 使用 OIDC 读取，只输出汇总。GC 使用 D1 上传时间账本，从新增或最近续期起保留三天。恰好到期仍保留，超过期限后，仍被有效产物直接或间接引用的私有依赖继续受保护，包括相互引用的产物。保护不改写时间。下载与验收重试均不续期。
+`list` 从 GHCR 读取签名索引，优先使用 `GITHUB_TOKEN` 或 `GH_TOKEN`，均未设置时使用个人设备已保存的 PAT。GitHub Actions 只输出汇总。GC 使用上传时间账本，从新增或最近续期起保留三天。恰好到期仍保留，超过期限后，仍被有效产物直接或间接引用的私有依赖继续受保护，包括相互引用的产物。保护不改写时间。下载与验收重试均不续期。
 
 在独立的手动或定时工作流调用 [GC Action](../actions/gc/action.yml)，与构建和备份共用同一个工作流级互斥组。Worker 的 `NIXCACHE_GC_WORKFLOW_REF` 固定到该工作流在受信分支上的完整引用。作业需要 `id-token: write` 与 `packages: write`，并在包的 Manage Actions access 中确认调用仓库拥有 Admin 权限。向 Action 传入 `metadata-url`、`repo` 和 `artifact-key`。原生命令使用 `NIXCACHE_METADATA_URL`、`NIXCACHE_REPO`、Actions OIDC 和默认的 `GITHUB_TOKEN`。GC 不需要构建输入、签名密钥或 Cloudflare 管理凭据。
 
@@ -370,7 +367,7 @@ steps:
 
 构建期间上传量按 HTTP 客户端消费请求体的毫秒时间与 Nix 构建区间求交，包含失败和重试。传输重叠时间取各请求首尾正文分块区间的并集，精度为毫秒。单个分块可贡献字节却没有可测时长。压缩、等待响应、回读和提交元数据均不计入正文传输时间。收尾等待从构建进程退出到平台回执生成，包括排空和补漏。
 
-可读延迟从构建完成通知算到 D1 生产索引生效。除实际上传的产物外，构建前未覆盖、收到构建通知且由本机在本次尝试首次发布的路径即使复用了已有正文，也纳入延迟样本。复用正文不增加上传量。漏通知、时钟倒退或无法归因的上传计入未知样本。探针不计入复用和延迟。
+分别记录目标发现、平台求值、输出选择、依赖遍历、索引加载验签、正式构建、排空、补漏及回执交付。可重叠阶段耗时不能相加。回执交付从 Nix 退出计至加密附件上传成功。构建通知延迟计算到本机核实候选为止，新路径复用已有正文时计入延迟，上传字节保持为零。漏通知、时钟倒退或无法归因的上传计入未知样本。探针不计入复用和延迟。
 
 平台 Summary 和加密观测记录的 `platforms[].performance` 分别列目标登记（含求值）、代理启动、本机已有路径遍历、Nix 运行、排空和收尾。收尾以 Nix 子进程退出和代理写成 `receipt.json` 为界，包含验收探针。回执加密到平台上传动作结束另外计时，包含随附样本处理。核对回执与统一续期、冻结、只读恢复和验收在各自动作中显示。整轮续期及冻结从取回材料开始，到本轮冻结核对完成，包含两者之间的串行等待。重跑只恢复快照时不重算续期。调度方从 Actions 的作业起止时间取并行区间与整轮用时，排队单列。
 

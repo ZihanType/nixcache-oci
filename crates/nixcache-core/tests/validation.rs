@@ -30,6 +30,7 @@ fn meta(hash: &StoreHash, name: &str) -> NarInfoMeta {
 
 fn entry(hash: &StoreHash, name: &str) -> IndexEntry {
     IndexEntry {
+        manifest: None,
         name: name.to_string(),
         system: Some(SystemArch::X86_64Linux),
         narinfo_meta: meta(hash, name),

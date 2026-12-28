@@ -10,8 +10,8 @@ use std::{
 
 use bytes::Bytes;
 use nixcache_ghcr::{
-    ContentDigest, OciClient, OciDescriptor, OciError, OciReadLimits, OciTransport,
-    ReqwestTransport, TransportError, build_image_index,
+    CacheLayerMediaTypeV10, ContentDigest, OciClient, OciDescriptor, OciError, OciReadLimits,
+    OciTransport, ReqwestTransport, TransportError, build_image_index,
 };
 use serde_json::to_vec;
 use tempfile::tempdir;
@@ -62,12 +62,117 @@ fn files(directory: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+fn copy_tree(source: &Path, destination: &Path) {
+    fs::create_dir_all(destination).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let target = destination.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_tree(&entry.path(), &target)
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
 async fn serve_blob(server: &MockServer, bytes: &[u8]) {
     Mock::given(method("GET"))
         .and(path_regex(".*/blobs/.*"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.to_vec()))
         .mount(server)
         .await;
+}
+
+#[tokio::test]
+async fn immutable_metadata_survives_new_clients_and_artifact_directory_copy() {
+    let server = MockServer::start().await;
+    let original = tempdir().unwrap();
+    let transferred = tempdir().unwrap();
+    let bytes = b"only verified index metadata";
+    serve_blob(&server, bytes).await;
+    let mut object = descriptor(bytes);
+    object.media_type = CacheLayerMediaTypeV10::SHARD_DATA_V10_ZSTD.into();
+    let first = client(&server, original.path(), "test/cache");
+    assert_eq!(
+        first
+            .blobs()
+            .get_metadata_descriptor(&object)
+            .await
+            .unwrap(),
+        bytes.as_slice()
+    );
+    assert_eq!(first.transport().metadata_cache_stats().unwrap().misses, 1);
+    copy_tree(original.path(), transferred.path());
+    let next = client(&server, transferred.path(), "test/cache");
+    assert_eq!(
+        next.blobs().get_metadata_descriptor(&object).await.unwrap(),
+        bytes.as_slice()
+    );
+    let stats = next.transport().metadata_cache_stats().unwrap();
+    assert_eq!(stats.hits, 1);
+    assert_eq!(stats.get_requests, 0);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    // 目录只包含原始元数据，不保存请求头、令牌或副本来源地址。
+    for path in files(transferred.path()) {
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    let another_repo = client(&server, transferred.path(), "other/cache");
+    another_repo
+        .blobs()
+        .get_metadata_descriptor(&object)
+        .await
+        .unwrap();
+    assert_eq!(
+        another_repo
+            .transport()
+            .metadata_cache_stats()
+            .unwrap()
+            .misses,
+        1
+    );
+    let another_registry = MockServer::start().await;
+    serve_blob(&another_registry, bytes).await;
+    client(&another_registry, transferred.path(), "test/cache")
+        .blobs()
+        .get_metadata_descriptor(&object)
+        .await
+        .unwrap();
+    assert_eq!(another_registry.received_requests().await.unwrap().len(), 1);
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn corrupt_or_wrong_sized_cache_refetches_and_repairs_the_file() {
+    let server = MockServer::start().await;
+    let directory = tempdir().unwrap();
+    let bytes = b"authentic metadata";
+    serve_blob(&server, bytes).await;
+    let mut object = descriptor(bytes);
+    object.media_type = CacheLayerMediaTypeV10::SHARD_DATA_V10_ZSTD.into();
+    client(&server, directory.path(), "test/cache")
+        .blobs()
+        .get_metadata_descriptor(&object)
+        .await
+        .unwrap();
+    let file = files(directory.path()).pop().unwrap();
+    for replacement in [
+        b"bad".to_vec(),
+        vec![b'x'; bytes.len()],
+        vec![b'x'; bytes.len() + 1],
+    ] {
+        fs::write(&file, replacement).unwrap();
+        let next = client(&server, directory.path(), "test/cache");
+        assert_eq!(
+            next.blobs().get_metadata_descriptor(&object).await.unwrap(),
+            bytes.as_slice()
+        );
+        let stats = next.transport().metadata_cache_stats().unwrap();
+        assert_eq!(stats.invalid, 1);
+        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.get_requests, 1);
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
 }
 
 #[tokio::test]

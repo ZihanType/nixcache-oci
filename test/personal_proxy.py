@@ -1,250 +1,335 @@
-"""回环 Worker 与 GHCR 独立授权。两个代理使用各自的本地会话。"""
+"""回环 GHCR 和模拟凭据库。测试工具只允许访问显式指定的模拟程序。"""
 from base64 import b64encode
 from contextlib import contextmanager
-from concurrent.futures import ThreadPoolExecutor
-from urllib.request import urlopen
-from http.client import HTTPConnection
+from http.client import HTTPConnection, IncompleteRead, RemoteDisconnected
 import json
-from pathlib import Path
 import os
+from pathlib import Path
 import pty
 import select
 import socket
-import sys
 import subprocess
 from tempfile import TemporaryDirectory
 import time
 
 
-def check_personal_proxy(binary, env, check, writes, packages):
-    first, second = env.pop("TEST_FIRST"), env.pop("TEST_SECOND")
-    key = env.pop("TEST_PUBLIC_KEY")
-    metadata = env.pop("TEST_METADATA")
-    repo = env["NIXCACHE_REPO"]
-    control = env.pop("TEST_CONTROL")
-    upstream = env.pop("TEST_UPSTREAM")
-    service = env.pop("TEST_SERVICE")
-    secret = env.pop("TEST_SECRET")
+def free_port():
+    with socket.socket() as vacant:
+        vacant.bind(("127.0.0.1", 0))
+        return vacant.getsockname()[1]
 
-    def action(name):
-        with urlopen(control + "/" + name, timeout=10) as res:
-            return json.load(res)
 
+def login(binary, reader, pat, success):
+    # rpassword 读取控制终端，使用独立伪终端，不接触运行测试的真实终端。
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execve(binary, [binary, "auth", "login"], reader)
+    output = b""
+    try:
+        while "：".encode() not in output:
+            assert select.select([fd], [], [], 10)[0]
+            data = os.read(fd, 1024)
+            assert data and pat.encode() not in output, output
+            output += data
+        assert "GHCR 只读 PAT".encode() in output
+        os.write(fd, (pat + "\n").encode())
+        while select.select([fd], [], [], 10)[0]:
+            try:
+                data = os.read(fd, 1024)
+            except OSError:
+                break
+            if not data:
+                break
+            output += data
+        assert pat.encode() not in output
+    finally:
+        os.close(fd)
+        _, status = os.waitpid(pid, 0)
+    assert (status == 0) == success
+
+
+@contextmanager
+def proxy(binary, reader, root, *extra, token=None):
+    port = free_port()
+    netrc = root / ".cache/nixcache-proxy" / reader["NIXCACHE_REPO"] / f"local-{port}.netrc"
+    ready = root / f"ready-{port}"
+    upstream = "http://127.0.0.1:" + reader["NIXCACHE_TEST_GHCR_PORT"]
+    args = [binary, "proxy", "--personal", "--trusted-key", reader["NIXCACHE_PUBLIC_KEY"],
+            "--port", str(port), "--ready-file", ready, "--upstream", upstream, *extra]
+    if token:
+        args.append("--token-stdin")
+    with subprocess.Popen(args, env=reader, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+        try:
+            if token:
+                process.stdin.write((token + "\n").encode())
+            process.stdin.close()
+            deadline = time.monotonic() + 20
+            while not ready.exists() and process.poll() is None:
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            assert ready.exists(), process.stdout.read().decode()
+            password = netrc.read_text().split()[-1]
+            assert netrc.stat().st_mode & 0o777 == 0o600 and "fixture-" not in password
+            auth = b64encode(f"nixcache:{password}".encode()).decode()
+
+            def request(path, status=200, method="GET", **headers):
+                client = HTTPConnection("127.0.0.1", port, timeout=15)
+                try:
+                    client.request(method, path, headers={"Authorization": "Basic " + auth, **headers})
+                    response = client.getresponse()
+                    data = response.read()
+                    assert response.status == status, (path, response.status, data[:80])
+                    return data
+                finally:
+                    client.close()
+
+            yield request, f"http://127.0.0.1:{port}/private", netrc
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+            assert "fixture-pat" not in process.stdout.read().decode()
+            assert not netrc.exists()
+
+
+def check_personal_proxy(binary, env, check, writes, packages, reads, tags, blobs):
     with TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        reader = {k: v for k, v in env.items() if not k.startswith(("GITHUB_", "ACTIONS_"))}
-        reader.update(HOME=tmp, NIXCACHE_METADATA_URL=metadata)
+        root = Path(tmp).resolve()
+        repo = env["NIXCACHE_REPO"]
         directory = root / ".cache/nixcache-proxy" / repo
-        # 模拟系统凭据 API。令牌只保存在测试服务内存中，绝不访问宿主凭据库。
-        vault = root / "secret-tool"
-        vault.write_text(f"#!{sys.executable}\n" + """
-import os, sys, json
-from urllib.request import urlopen
-from urllib.error import HTTPError
-operation = sys.argv[1]
-service = sys.argv[sys.argv.index('service')+1]
-secret = sys.stdin.read() if operation == 'store' else None
-try:
-    data = json.dumps(dict(operation=operation, service=service, secret=secret)).encode()
-    with urlopen(os.environ['TEST_VAULT'], data=data, timeout=8) as response:
-        sys.stdout.buffer.write(response.read())
-except HTTPError:
-    sys.exit(1)
+        vault, calls = root / "secret-tool", root / "calls"
+        vault.write_text("""#!/bin/sh
+set -eu
+cd "$HOME"
+echo "$*" >>calls
+for file in .cache/nixcache-proxy/*/*/local-*.netrc; do
+  if [ -e "$file" ]; then touch premature; fi
+done
+case "$1" in
+  store) [ "$(cat)" = fixture-pat ]; touch saved; exit ;;
+  clear) rm saved; exit ;;
+  interaction) [ "$FAULT" != query ]; cat state; exit ;;
+  disable)
+    [ "$FAULT" != disable ]
+    if [ "$FAULT" != ignored ]; then echo no >state; fi
+    exit ;;
+  enable) [ "$FAULT" != restore ]; echo yes >state; exit ;;
+  lookup)
+    if [ "$FAULT" = login ]; then [ -f saved ]; echo fixture-pat; exit; fi
+    if [ "$(cat state)" != no ]; then touch prompted; fi
+    if [ "$FAULT" = artifact ]; then echo "$TEST_KEY"; exit; fi
+    if [ "$FAULT" = restore ] || [ "$FAULT" = success ]; then echo fixture-pat; exit; fi ;;
+esac
+echo fixture-secret >&2
+exit 1
 """)
         vault.chmod(0o700)
-        reader.update(PATH=tmp + ":" + reader["PATH"], TEST_VAULT=control + "/vault", NIXCACHE_PUBLIC_KEY=key)
+        state = root / "state"
+        state.write_text("yes")
+        reader = {k: v for k, v in env.items() if not k.startswith(("GITHUB_", "ACTIONS_"))}
+        reader.update(HOME=str(root), PATH=f"{root}:" + reader["PATH"],
+                      NIXCACHE_TEST_VAULT=str(vault), NIXCACHE_PUBLIC_KEY="fixture-public",
+                      NIX_USER_CONF_FILES="/dev/null", FAULT="authorization")
+        reads.clear()
+        packages.personal_calls.clear()
+        ready = root / "ready"
+        result = subprocess.run([binary, "proxy", "--personal", "--trusted-key", reader["NIXCACHE_PUBLIC_KEY"],
+                                 "--port", str(free_port()), "--ready-file", ready, "--segments", "memory",
+                                 "--non-interactive"], env=reader, stdin=subprocess.DEVNULL, timeout=10,
+                                capture_output=True, text=True)
+        output = result.stdout + result.stderr
+        assert result.returncode == 1 and "凭据" in output, output
+        assert "fixture-secret" not in output
+        assert not ready.exists() and not list(directory.glob("local-*.netrc"))
+        assert not (root / "premature").exists()
+        assert not writes and not reads and not packages.personal_calls
+        lookup = f"lookup service org.nixos.nixcache.ghcr account {repo}"
+        assert calls.read_text().count(lookup) == 1 and state.read_text().strip() == "yes"
 
-        def login(worker, pat, success=True):
-            pid, fd = pty.fork()
-            if pid == 0:
-                os.execve(binary, [binary, "auth", "login"], reader)
-            try:
-                output = b""
-                for item in (worker, pat):
-                    while "：".encode() not in output:
-                        assert select.select([fd], [], [], 12)[0]
-                        data = os.read(fd, 1024)
-                        assert data
-                        output += data
-                    output = b""
-                    os.write(fd, (item + "\n").encode())
-                # 退出前读完终端输出，避免 macOS 伪终端等待消费最后一条提示。
-                while select.select([fd], [], [], 10)[0]:
-                    try:
-                        data = os.read(fd, 1024)
-                    except OSError:
-                        break
-                    if not data:
-                        break
-                _, status = os.waitpid(pid, 0)
-                assert (status == 0) == success
-            finally:
-                os.close(fd)
+        # 静默状态不可知或未能成功禁止时不能查找。原本禁用时不能意外打开交互。
+        for failure, original, attempts in [
+            ("query", "yes", 0), ("disable", "yes", 0), ("ignored", "yes", 0),
+            ("restore", "yes", 1), ("missing", "no", 1), ("denied", "yes", 1),
+        ]:
+            calls.write_text("")
+            state.write_text(original)
+            result = subprocess.run([binary, "auth", "status", "--non-interactive"],
+                                    env={**reader, "FAULT": failure}, stdin=subprocess.DEVNULL,
+                                    timeout=10, capture_output=True, text=True)
+            assert result.returncode == 1 and "凭据" in result.stderr, result
+            assert not packages.personal_calls and not (root / "prompted").exists()
+            assert calls.read_text().count(lookup) == attempts
+            if failure != "restore":
+                assert state.read_text().strip() == original
+            if original == "no":
+                assert "enable" not in calls.read_text()
+            assert "fixture-" not in result.stdout + result.stderr
 
-        identity = root / "input"
-        identity.write_text("private-input")
-        env.update(GITHUB_ACTIONS="true", NIXCACHE_METADATA_URL=service,
-                   NIXCACHE_INPUT_ID_FILE=str(identity), NIXCACHE_PUBLIC_KEY=key)
-
-        def produce(name):
-            source = root / name
-            if name == "beta":
-                # 让压缩结果超过分段阈值 8 MiB，同一 URL 同时测普通 Range 与自动分段。
-                source.write_bytes(os.urandom(9 * 1024 * 1024))
+        # 附件使用独立凭据。即使 CI 环境遗留了正确的密钥，静默读取失败也不能改用它。
+        original, sealed, output = root / "original", root / "sealed", root / "output"
+        original.write_text("fixture-private-input")
+        key = b64encode(bytes(range(32))).decode()
+        env.update(GITHUB_REPOSITORY=repo, NIXCACHE_ARTIFACT_KEY=key)
+        check("artifact", "seal", "snapshot", original, sealed)
+        decrypt = [binary, "artifact", "decrypt", sealed, "--output", output, "--non-interactive"]
+        for failure, flags, code in [("authorization", [], 1), ("backup", ["--backup", sealed], 2),
+                                     ("artifact", [], 0)]:
+            calls.write_text("")
+            result = subprocess.run([*decrypt, *flags], stdin=subprocess.DEVNULL, timeout=10,
+                                    env={**reader, "FAULT": failure, "TEST_KEY": key, "NIXCACHE_ARTIFACT_KEY": key},
+                                    capture_output=True, text=True)
+            assert result.returncode == code, result
+            assert not (root / "prompted").exists() and not reads and not writes
+            assert all(text not in result.stdout + result.stderr for text in (key, "fixture-"))
+            if flags:
+                assert not calls.read_text() and "--backup" in result.stderr
             else:
-                source.write_text(root.name + name)
-            return subprocess.check_output(["nix-store", "--add", source], env=env, text=True).strip()
+                assert calls.read_text().count("lookup service org.nixos.nixcache.artifacts account NIXCACHE_ARTIFACT_KEY") == 1
+            if code:
+                assert not output.exists()
+            else:
+                assert output.read_bytes() == original.read_bytes()
 
-        def publish(path):
-            check("publish", "--path", path, "--signing-key-file", secret)
-            writes.clear()
+        # 由模拟发布端在自己的 Store 内签名。个人设备只有公钥和一份只读 PAT。
+        secret, public = root / "secret", root / "public"
+        env.update(HOME=str(root), NIX_USER_CONF_FILES="/dev/null", NIX_REMOTE=f"local?root={root}/writer")
+        subprocess.run(["nix-store", "--generate-binary-cache-key", "reader-1", secret, public],
+                       env=env, timeout=30, check=True)
+        trusted = public.read_text().strip()
+        env.update(NIXCACHE_PUBLIC_KEY=trusted)
+        reader.update(NIXCACHE_PUBLIC_KEY=trusted, FAULT="success", XDG_CACHE_HOME=str(root / "reader-cache"))
+        empty = tags["cache-index"]
+        # 不可压缩的 9 MiB 样本超过个人代理分段阈值（8 MiB）。
+        sample = root / "sample"
+        sample.write_bytes(os.urandom(9 * 1024 * 1024))
+        path = subprocess.check_output(["nix-store", "--add", sample], env=env, text=True, timeout=30).strip()
+        check("snapshot-fixture", "--path", path, "--signing-key-file", secret)
+        pinned = tags["cache-index"]
+        assert pinned != empty
+        tags["cache-index"] = empty
+        writes.clear()
+        reads.clear()
+        calls.write_text("")
+        archive = Path(path).name[:32] + ".narinfo"
+        with proxy(binary, reader, root, "--segments", "memory", "--snapshot-digest", pinned,
+                   "--non-interactive") as (read, url, netrc):
+            assert calls.read_text().count(lookup) == 1 and state.read_text().strip() == "yes"
+            assert not (root / "prompted").exists()
+            read("/_refresh", method="POST")
+            assert json.loads(read("/_status"))["snapshot_digest"] == pinned
+            meta = read("/private/" + archive).decode()
+            assert f"StorePath: {path}\n" in meta and "Sig: reader-1:" in meta
+            nar = next(line[5:] for line in meta.splitlines() if line.startswith("URL: "))
+            digest = next(line[10:] for line in meta.splitlines() if line.startswith("FileHash: "))
+            assert read("/private/" + nar, 206, Range="bytes=1-7") == blobs[digest][1:8]
+            store = f"local?root={root}/reader"
+            client = ["nix", "--option", "netrc-file", netrc, "--option", "trusted-public-keys", trusted]
+            subprocess.run([*client, "copy", "--from", url, "--to", store, path], env=reader, timeout=40, check=True)
+            subprocess.run([*client, "store", "verify", "--store", store, "--sigs-needed", "1", path],
+                           env=reader, timeout=40, check=True)
+        assert ("GET", "manifests/cache-index") not in reads
+        assert not writes
 
-        a_path, b_path = produce("alpha"), produce("beta")
-        ha, hb = [Path(path).name[:32] for path in (a_path, b_path)]
-        publish(a_path)
-        # 升级前已登记两台设备及一份私有产物。升级、重复迁移后沿用原令牌读取和下载。
-        action("upgrade")
-
-        @contextmanager
-        def proxy(token, pat="fixture-pat", expect=None):
-            with socket.socket() as vacant:
-                vacant.bind(("127.0.0.1", 0))
-                port = vacant.getsockname()[1]
-            ready = root / f"ready-{port}"
-            args = [binary, "proxy", "--personal", *(["--token-stdin"] if token else []), "--trusted-key", key,
-                    "--port", str(port), "--segments", "memory", "--ready-file", ready, "--upstream", upstream]
-            with subprocess.Popen(args, env=reader, stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
-                try:
-                    if token:
-                        process.stdin.write((token + "\n" + pat + "\n").encode())
-                    process.stdin.close()
-                    deadline = time.monotonic() + 25
-                    while not ready.exists() and process.poll() is None:
-                        assert time.monotonic() < deadline
-                        time.sleep(0.02)
-                    if expect:
-                        assert not ready.exists(), "未通过读取权限核对就开放了代理"
-                        result = process.stdout.read().decode()
-                        assert process.returncode and expect in result, result
-                        assert token not in result and pat not in result
-                        yield
-                        return
-                    assert ready.exists(), process.stdout.read().decode()
-                    netrc = directory / f"local-{port}.netrc"
-                    password = netrc.read_text().split()[-1]
-                    auth = b64encode(f"nixcache:{password}".encode()).decode()
-
-                    def request(path, status=200, method="GET", **headers):
-                        client = HTTPConnection("127.0.0.1", port, timeout=10)
-                        client.request(method, path, headers={"Authorization": "Basic " + auth, **headers})
-                        response = client.getresponse()
-                        data = response.read()
-                        client.close()
-                        assert response.status == status, (path, response.status, data[:80])
-                        return data
-
-                    yield request
-                finally:
-                    process.terminate()
-                    process.wait(timeout=10)
-
-        with proxy("nco1_" + "a" * 43, expect="元数据"):
-            pass
-        with proxy(first, "invalid-pat", "GHCR"):
-            pass
-        assert action("observe")["credentials"] == 0
-        login(first, "invalid-pat", False)
-        assert action("observe")["credentials"] == 0
-        login(first, "fixture-pat")
-        assert action("observe")["credentials"] == 2
-        subprocess.run([binary, "auth", "status"], env=reader, timeout=10, check=True)
-        # 两个地址通向同一数据库。地址变化后，不能将持久令牌发送到新地址。
-        other = {**reader, "NIXCACHE_METADATA_URL": service}
-        assert subprocess.run([binary, "auth", "status"], env=other, timeout=10).returncode != 0
-        listing = subprocess.check_output([binary, "list", "--all", "--format", "paths"], env=reader, text=True)
-        assert listing.strip() == a_path
+        tags["cache-index"] = pinned
+        token = "fixture-pat"
+        ordinary = {**reader, "FAULT": "login"}
+        login(binary, ordinary, "invalid-pat", False)
+        assert not (root / "saved").exists()
+        login(binary, ordinary, token, True)
+        assert (root / "saved").exists()
+        subprocess.run([binary, "auth", "status"], env=ordinary, timeout=10, check=True)
+        listing = subprocess.check_output([binary, "list", "--all", "--format", "paths"],
+                                          env=ordinary, text=True, timeout=10)
+        assert listing.strip() == path
         results = root / "github-output"
-        env["GITHUB_OUTPUT"] = str(results)
+        env.update(GITHUB_OUTPUT=str(results), GITHUB_ACTIONS="true")
         summary = check("list", "--all", "--format", "paths", stdout=True)
-        del env["GITHUB_OUTPUT"]
-        assert "Total Entries: 1" in summary and a_path not in summary
-        output = results.read_text()
-        assert "total_count=1" in output and "matched_count=1" in output and a_path not in output
-        with proxy(None) as resident:
+        assert "Total Entries: 1" in summary and path not in summary
+        assert "total_count=1" in results.read_text() and "matched_count=1" in results.read_text()
+        assert path not in results.read_text()
+        with proxy(binary, ordinary, root, "--segments", "memory") as (_, _, netrc):
+            subprocess.run([binary, "auth", "logout"], env=ordinary, timeout=10, check=True)
+            assert not (root / "saved").exists() and not netrc.exists()
+        disk = ("--segments", "disk", "--partial-dir", root / "partials",
+                "--disk-limit-mib", "20", "--partial-ttl-hours", "1")
+
+        def interrupted(read):
+            try:
+                read("/private/" + nar)
+            except (IncompleteRead, RemoteDisconnected, ConnectionResetError):
+                return
+            raise AssertionError("错误的归档仍然完整交付")
+
+        def ranges():
+            return [span for op, path, span in packages.personal_calls
+                    if op == "GET" and path.endswith("/blobs/" + digest)]
+
+        # 在首段完成后模拟正文丢失，后续请求重新确认索引；跨进程只重取缺少的分段。
+        calls.write_text("")
+        packages.personal_calls.clear()
+        packages.failure = "missing-tail"
+        with proxy(binary, reader, root, *disk, token=token) as (read, _, _):
+            interrupted(read)
+            assert not json.loads(read("/_status"))["remote_connected"]
+        first_piece = "bytes=0-2097151"  # 2 MiB 的首段
+        assert ranges().count(first_piece) == 1
+        packages.personal_calls.clear()
+        packages.failure = "retry-tail"
+        with proxy(binary, reader, root, *disk, token=token) as (read, _, _):
+            assert read("/private/" + nar) == blobs[digest]
+        requested = ranges()
+        assert first_piece not in requested and len(requested) == len(set(requested)) + 1, requested
+        assert not calls.read_text() and not writes
+
+        # 同一台个人设备的常驻与临时会话共用索引，但各自的 netrc 不能跨端口。
+        memory = ("--segments", "memory")
+        official = "/rp0k8bjpf5j3pqq5k0pw5kymqmp4fyql.narinfo"
+        packages.official[official] = (Path(__file__).resolve().parents[1] /
+                                       "crates/nixcache/src/nix/bun.narinfo").read_bytes()
+        with proxy(binary, reader, root, *memory, "--non-interactive") as (resident, _, netrc), \
+                proxy(binary, reader, root, *memory, token=token) as (temporary, _, second):
+            assert netrc.read_bytes() != second.read_bytes()
+            for read in (resident, temporary):
+                read("/private/" + archive, 401, Authorization="Basic invalid")
+                read("/private/" + archive, 405, method="PUT")
+                read("/private/" + nar, 405, method="DELETE")
+                packages.personal_calls.clear()
+                read("/private" + official, 404)
+                assert not packages.personal_calls
+                assert b"Sig: cache.nixos.org-1:" in read(official)
+                assert packages.personal_calls == [("GET", official, None)]
+            # 正文等长损坏必须停止传输，且其他命令不能通过刷新清除这次完整性错误。
+            data = blobs[digest]
+            blobs[digest] = data[:-1] + bytes([data[-1] ^ 1])
+            interrupted(temporary)
+            assert json.loads(temporary("/_status"))["integrity_error"]
+            blobs[digest] = data
+            # 已确认隔离的条目从生产索引撤下。旧归档链接不再提供，也不发往上游。
+            tags["cache-index"] = empty
+            removed = blobs.pop(digest)
+            resident("/private/" + nar, 404, Range="bytes=0-3")
+            assert json.loads(resident("/_status"))["snapshot_digest"] == empty
+            resident("/private/" + archive, 404)
+            resident("/" + nar, 404)
+            assert not any(path.endswith(nar) for _, path, _ in packages.personal_calls)
+            blobs[digest] = removed
+            tags["cache-index"] = pinned
             resident("/_refresh", method="POST")
-            subprocess.run([binary, "auth", "logout"], env=reader, timeout=10, check=True)
-            assert not list(directory.glob("local-*.netrc"))
-        assert action("observe")["credentials"] == 0
-        # 本机注销未撤销远端令牌。
-        with proxy(first) as a, proxy(second) as b:
-            for read in (a, b):
-                state = json.loads(read("/_status"))
-                assert state["remote_connected"] and state["baseline_entries"] == 1
-                assert state["index_ttl"] == 300
-                assert a_path.encode() in read("/private/" + ha + ".narinfo")
-            missing = "/private/" + hb + ".narinfo"
-            action("hold")
-            with ThreadPoolExecutor(max_workers=8) as pool:
-                pending = [pool.submit(a, missing, 404) for _ in range(8)]
-                while not action("observe")["calls"]:
-                    assert not any(f.done() for f in pending)
-                action("release")
-                for task in pending:
-                    task.result()
-            assert len(action("observe")["calls"]) == 1, "并发未命中未合并"
-            publish(b_path)
-            assert b_path.encode() in a(missing)
-            b("/_refresh", method="POST")
-            assert b_path.encode() in b(missing)
-            action("change/" + hb)
-            for read in (a, b):
-                read("/_refresh", method="POST")
-                assert b"other-1:fixture" in read(missing)
-                state = json.loads(read("/_status"))
-                assert state["baseline_entries"] == 1 and state["total_unique_entries"] == 2
-            # 即使尚在 300 秒内，下载发现归档缺失也要立即追赶索引。
-            # 仍在提供的归档遇到故障必须报错，仅在确认撤下后沿用未命中策略。
-            nar = "/private/nar/" + hb + ".nar.zst"
-            packages.failure = "missing"
-            seen = len(action("observe")["calls"])
-            a(nar, 502, Range="bytes=0-1")
-            assert len(action("observe")["calls"]) > seen
-            action("delete/" + hb)
-            for read, headers in ((a, {"Range": "bytes=0-1"}), (b, {})):
-                read(nar, 404, **headers)
-                assert json.loads(read("/_status"))["index_entries"] == 1
-            packages.failure = None
-            assert not writes and action("observe")["misses"] == 0
-            assert set(action("observe")["calls"]) == {"/v1/changes"}
-            for read in (a, b):
-                read("/_refresh", method="POST")
-                read(missing, 404)
-                read("/private/nar/" + hb + ".nar.zst", 404)
-            assert "/v1/index" not in action("observe")["calls"]
-            a("/nar/" + hb + ".nar.zst", 404)
-            assert action("observe")["misses"] == 0
-            a("/" + hb + ".narinfo", 404)
-            assert action("observe")["misses"] == 1
-            # 已确认缺失才能回源。服务故障只影响当前命令，刷新其他命令也不能清除。
-            a("/_runs/first/_refresh", method="POST")
-            action("limit")
-            a("/_runs/first/" + hb + ".narinfo", 502)
-            assert action("resume")["misses"] == 1
-            a("/_runs/second/_refresh", method="POST")
-            assert json.loads(a("/_runs/second/_status"))["remote_connected"]
-            assert not json.loads(a("/_runs/first/_status"))["remote_connected"]
-            action("revoke")
-            a("/_refresh", 500, "POST")
-            a("/" + ha + ".narinfo", 502)
-            b("/_refresh", method="POST")
-            assert b("/nar/" + ha + ".nar.zst")
-            action("corrupt/" + ha)
-            b("/_refresh", 500, "POST")
-            assert json.loads(b("/_status"))["integrity_error"]
-            b("/" + ha + ".narinfo", 502)
-            assert action("observe")["misses"] == 1
-            for file in root.rglob("*"):
-                if file.is_file():
-                    for secret in (first, second, "fixture-pat"):
-                        assert secret.encode() not in file.read_bytes()
+            assert resident("/private/" + archive).decode() == meta
+            assert json.loads(temporary("/_status"))["integrity_error"]
+        assert not writes
+
+        # 系统凭据和终端仅供选择一种，坏令牌不能回退到已存凭据、旧会话或上游。
+        for value, requests in (("invalid-pat", 1), ("nco1_" + "x" * 43, 0), ("", 0)):
+            calls.write_text("")
+            packages.personal_calls.clear()
+            result = subprocess.run([binary, "proxy", "--personal", "--trusted-key", trusted,
+                                     "--port", str(free_port()), "--ready-file", ready, *memory,
+                                     "--non-interactive", "--token-stdin"], input=value + "\n",
+                                    env=reader, timeout=10, capture_output=True, text=True)
+            assert result.returncode == 1 and "GHCR" in result.stderr
+            assert not value or value not in result.stderr + result.stdout
+            assert not calls.read_text() and not ready.exists() and not list(directory.glob("local-*.netrc"))
+            assert sum(path == "/token" for _, path, _ in packages.personal_calls) == requests
+            assert not writes
+        print("个人代理单 PAT、无交互凭据、附件解密、指定快照、空缓存验签和分段续传通过。")

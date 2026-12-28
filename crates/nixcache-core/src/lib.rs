@@ -6,6 +6,7 @@ pub mod lookup;
 pub mod metadata;
 pub mod narinfo;
 pub mod retention;
+pub mod sharding;
 pub mod signature;
 pub mod timestamp;
 pub mod types;
@@ -19,10 +20,18 @@ pub use lookup::{
     build_nar_lookup_map, extract_nar_basename, extract_store_hash, extract_store_hash_str,
 };
 pub use narinfo::NarInfo;
-pub use retention::NarArtifact;
+pub use retention::{NarArtifact, UploadLedger};
+pub use sharding::{
+    NIX_BASE32_ALPHABET, calculate_shard_id, calculate_shard_id_from_str, compute_merkle_root,
+    compute_shard_merkle_hash, diff_shard_descriptors, nix_base32_char, nix_base32_val,
+    partition_entries_by_shard, partition_hashes_by_shard, shard_id_to_prefix,
+    shard_id_to_prefix_bytes,
+};
 pub use types::{
-    BuildReceipt, IndexEntry, NIX_BASE32_ALPHABET, NarDigest, NarInfoMeta, OriginMetadata,
-    PathOutcome, RECEIPT_VERSION, StoreHash, SystemArch, validate_store_path,
+    BuildReceipt, CACHE_INDEX_VERSION, CacheIndexRoot, IndexEntry, IndexValidationLimits,
+    NUM_SHARDS, NarDigest, NarInfoMeta, OriginMetadata, PathManifest, PathOutcome, RECEIPT_VERSION,
+    SCHEMA_VERSION_V10, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch,
+    validate_store_path,
 };
 
 #[cfg(test)]
@@ -212,6 +221,7 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         entries.insert(
             hash1,
             IndexEntry {
+                manifest: None,
                 name: "pkg1".to_string(),
                 system: Some(SystemArch::X86_64Linux),
                 narinfo_meta: NarInfoMeta {
@@ -228,6 +238,7 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         entries.insert(
             hash2,
             IndexEntry {
+                manifest: None,
                 name: "pkg2".to_string(),
                 system: Some(SystemArch::X86_64Linux),
                 narinfo_meta: NarInfoMeta {
@@ -292,6 +303,7 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         entries.insert(
             hash1.clone(),
             IndexEntry {
+                manifest: None,
                 name: "rust-1.80".to_string(),
                 system: Some(SystemArch::X86_64Linux),
                 narinfo_meta: NarInfoMeta {
@@ -308,6 +320,7 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         entries.insert(
             hash2.clone(),
             IndexEntry {
+                manifest: None,
                 name: "llvm-18".to_string(),
                 system: Some(SystemArch::Aarch64Linux),
                 narinfo_meta: NarInfoMeta {
@@ -417,6 +430,7 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         let hash_12 = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsw").unwrap();
         let hash_112 = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsa").unwrap();
         let make_entry = |hash: &StoreHash, origin: Option<OriginMetadata>| IndexEntry {
+            manifest: None,
             name: "pkg".to_string(),
             system: Some(SystemArch::X86_64Linux),
             narinfo_meta: NarInfoMeta {

@@ -46,6 +46,18 @@ export function operations(file, phase) {
 
 const labels = {startup:'代理准备',build:'Nix 构建',finish:'收尾',unknown:'时间边界未知',
   renewal:'回执核对及续期',freeze:'冻结',verify:'验收',restore:'只读恢复'};
+// 构建作业只汇总回环代理实际访问 GHCR 的请求，缺失记录不能用零代替。
+export function ghcrRows(report) {
+  if (!report?.total) return 'GHCR 请求计量未知。';
+  const rows = ['|阶段|清单|正文检查|下载|写请求|非成功响应|', '|---|---:|---:|---:|---:|---:|'];
+  for (const [phase,row] of [...Object.entries(report.phases),['total',report.total]]) {
+    const pair = kind => number(row[kind])+'/'+number(row[kind+'Unique']);
+    rows.push('|'+[phase==='total'?'总计':labels[phase] ?? '未知',
+      pair('manifest'),pair('head'),pair('download'),number(row.write),number(row.failed)].join('|')+'|');
+  }
+  return rows.join('\n')+'\n\n清单、正文检查和下载分别列请求次数 / 不同资源数。包含重试及未命中的响应。';
+}
+
 export function remoteRows(report) {
   if (!report?.total) return '远端请求及 D1 计量未知。';
   const rows = ['|阶段|Worker|D1 查询|读行|写行|清单|正文检查|下载|写请求|非成功响应|缺 D1|',

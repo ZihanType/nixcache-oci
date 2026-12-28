@@ -12,7 +12,7 @@ use futures_util::{
     stream::{self, FuturesUnordered},
 };
 use nixcache_core::{
-    BuildReceipt, IndexEntry, NarDigest, PathOutcome, StoreHash, SystemArch, timestamp::seconds_z,
+    BuildReceipt, NarDigest, PathOutcome, StoreHash, SystemArch, timestamp::seconds_z,
     validate_store_path,
 };
 use serde::Serialize;
@@ -22,19 +22,20 @@ use time::UtcDateTime;
 use tokio::{io::AsyncReadExt, net::UnixStream, process::Command, time::timeout};
 
 use super::{
-    BuildSession, CAPTURE, Graph, LiveIndex, ProxyError, Publisher, checked,
+    super::live::Evidence,
+    BuildSession, CAPTURE, Graph, LiveIndex, ProxyError, Uploader, checked,
     order::{Order, Ready},
     stream::Summary,
+    upload::{Candidate, LARGE_NAR, Prepared},
 };
 use crate::{
     artifact::private_file,
     env::Env,
-    metadata::{CAPTURE_WINDOW, PUBLICATION_WINDOW},
-    nix::{CaptureMode, ClosureEngine, NixCli, STORE_PATH_BATCH_SIZE, filter::NixPathInfoItem},
-    publish::{ProofCounts, Publication},
-    receipt::{
-        Capture, Submission, attempt, content, official_signature, valid_retention, verify_private,
+    nix::{
+        CaptureMode, ClosureEngine, NixCli, ParallelExportConfig, STORE_PATH_BATCH_SIZE,
+        filter::NixPathInfoItem,
     },
+    receipt::{Capture, Submission, attempt, content, official_signature, verify_private},
 };
 
 fn save(path: &Path, bytes: &[u8]) -> Result<(), ProxyError> {
@@ -129,32 +130,6 @@ struct Delivery {
     served: bool,
 }
 
-async fn reconcile(
-    item: &NixPathInfoItem,
-    publisher: &Publisher,
-    authorized: &HashSet<String>,
-    index: &LiveIndex,
-) -> Result<(Publication, Option<Box<IndexEntry>>), ProxyError> {
-    let (expected, prepared) = if authorized.contains(&item.path) {
-        publisher.prepare_item(item.clone(), true).await
-    } else if index
-        .current(&item.store_hash().ok_or(BuildSession)?)?
-        .is_some()
-    {
-        // 运行闭包里的现有私有路径仅可复用，预检时条目已失效也不得签名。
-        publisher.prepare_item(item.clone(), false).await
-    } else {
-        publisher.prepare_official(item).await
-    }
-    .map_err(|_| BuildSession)?;
-    let uploaded = prepared.uploaded();
-    let state = publisher
-        .submit(expected, prepared)
-        .await
-        .map_err(|_| BuildSession)?;
-    Ok((state, uploaded))
-}
-
 // 失败时仅保留固定阶段名、计数和耗时。授权与回执不读取诊断，也不记录路径或原始错误。
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -165,12 +140,9 @@ struct Failure {
     closure_ms: u128,
     selected: usize,
     outside: usize,
-    proofs: ProofCounts,
     failed: usize,
     unproven: usize,
     missing: usize,
-    pending: usize,
-    unmatched_uploads: usize,
 }
 
 #[derive(Default, Serialize)]
@@ -178,84 +150,79 @@ struct Failure {
 struct Reconciliation {
     scope_ms: u128,
     closure_ms: u128,
+    reconcile_ms: u128,
     memory: Vec<StoreHash>,
     remote: Vec<StoreHash>,
     fallback: Vec<StoreHash>,
 }
 
-// 同步后的私有索引已验签，只需比较完整内容和生产条目。单有索引无法证明本轮
-// 登记、受控清单与保留依据。官方路径不在私有索引里，须持有已生效的官方证明。
+// 只复用与本机完整指纹一致的候选。已失效的旧版复用记录必须重新取证。
+// 新上传尚未进生产索引，可以直接沿用已经回读的清单。
 async fn reuse(
     paths: &[NixPathInfoItem],
     summary: &mut Summary,
     index: &LiveIndex,
     report: &mut Reconciliation,
-) -> Result<HashMap<String, Publication>, ProxyError> {
+) -> Result<HashMap<String, Prepared>, ProxyError> {
     index.refresh().await?;
     let mut states = HashMap::new();
     for item in paths {
         let hash = item.store_hash().ok_or(BuildSession)?;
         let expected = content(item).map_err(|_| BuildSession)?;
-        let current = index.current(&hash)?;
-        let known = current
-            .as_ref()
-            .is_some_and(|entry| LiveIndex::matches(entry, &expected));
-        let attempt = summary.attempts.remove(&item.path);
-        if let Some(Some(state)) = attempt {
-            let matches = match &state {
-                Publication::Published(stored) => {
-                    known && current.as_deref() == Some(&stored.entry) && valid_retention(stored)
+        let evidence = index.evidence(&hash)?;
+        let current = match &evidence {
+            Some(Evidence::Private(entry)) if LiveIndex::matches(entry, &expected) => Some(entry),
+            Some(Evidence::Official(proof))
+                if proof
+                    .verify()
+                    .is_some_and(|(h, msg)| h == hash && msg == expected) =>
+            {
+                None
+            }
+            None => None,
+            _ => return Err(BuildSession),
+        };
+        if let Some(Some(state)) = summary.attempts.remove(&item.path) {
+            let valid = match &state.candidate {
+                Candidate::Private(stored) => {
+                    LiveIndex::matches(&stored.entry, &expected)
+                        && (stored.staged
+                            || current.map(|entry| entry.as_ref()) == Some(&stored.entry))
                 }
-                Publication::Official(proof) => {
+                Candidate::Official(proof) => {
                     current.is_none()
                         && proof
                             .verify()
-                            .is_some_and(|(_, message)| message == expected)
+                            .is_some_and(|(h, msg)| h == hash && msg == expected)
                 }
-                Publication::Pending(_) => false,
             };
-            if matches {
+            if valid {
                 states.insert(item.path.clone(), state);
                 report.memory.push(hash);
                 continue;
             }
-        } else if attempt.is_none() && known {
-            report.remote.push(hash);
-            continue;
         }
-        report.fallback.push(hash.clone());
-        report.remote.push(hash);
+        if evidence.is_some() || official_signature(&expected, &item.signatures).is_some() {
+            report.memory.push(hash);
+        } else {
+            report.fallback.push(hash);
+        }
+    }
+    if summary.attempts.values().any(Option::is_some) {
+        return Err(BuildSession);
     }
     Ok(states)
-}
-
-// 本机或补证获得的官方签名只能改变调度位置。私有条目失效时仍由补漏队列
-// 处理，所有路径继续按实际依赖顺序进入原授权分支，逐项核对和提交。
-fn check_as_reuse(
-    item: &NixPathInfoItem,
-    index: &LiveIndex,
-    fallback: &HashSet<&StoreHash>,
-) -> Result<bool, ProxyError> {
-    let hash = item.store_hash().ok_or(BuildSession)?;
-    if !fallback.contains(&hash) {
-        return Ok(true);
-    }
-    if index.current(&hash)?.is_some() {
-        return Ok(false);
-    }
-    let expected = content(item).map_err(|_| BuildSession)?;
-    Ok(official_signature(&expected, &item.signatures).is_some())
 }
 
 async fn reconcile_all(
     paths: &mut [NixPathInfoItem],
     authorized: &HashSet<String>,
-    publisher: &Publisher,
+    uploader: &Uploader,
     summary: &mut Summary,
     index: &LiveIndex,
     dir: &Path,
     failure: &mut Failure,
-) -> Result<HashMap<String, Publication>, ProxyError> {
+) -> Result<HashMap<String, Prepared>, ProxyError> {
     failure.stage = "reuse";
     failure.selected = paths.len();
     failure.outside = paths
@@ -267,108 +234,67 @@ async fn reconcile_all(
         closure_ms: failure.closure_ms,
         ..Default::default()
     };
+    let start = Instant::now();
     let mut states = reuse(paths, summary, index, &mut report).await?;
-    // 图外仅允许复用可信内容。无本地官方签名时只按哈希批量读取已生效的官方证明，
-    // 不把未授权路径或指纹送入预检，不对图外产物发起签名、上传或归档补传。
-    failure.stage = "proofs";
-    let mut candidates = HashMap::new();
-    for (position, item) in paths.iter().enumerate() {
-        if authorized.contains(&item.path) || states.contains_key(&item.path) {
-            continue;
-        }
-        let hash = item.store_hash().ok_or(BuildSession)?;
-        if index.current(&hash)?.is_none()
-            && official_signature(&content(item).map_err(|_| BuildSession)?, &item.signatures)
-                .is_none()
-        {
-            candidates.insert(hash, position);
-        }
-    }
-    failure.proofs = publisher.supplement_official(paths, candidates).await;
     let paths = &*paths;
     failure.stage = "reconcile";
-    let mut pending = Vec::new();
     let mut order = Order::new(paths);
-    // 收尾补漏包括未命中、先前失败和证据失效。单独排队让其余路径继续合批核对。
-    // 两组都要满足依赖就绪与授权条件，真正的导出仍受 Publisher 的传输槽限制。
-    let fallback_hashes: HashSet<_> = report.fallback.iter().collect();
-    let (mut proofs, mut fallback_queue) = (Ready::default(), Ready::default());
+    // 与后台相同，独立保留大归档传输槽。异常依赖不解锁其引用方，独立分支可继续。
+    let (mut small, mut large) = (Ready::default(), Ready::default());
     let (mut checking, mut resolving) = (FuturesUnordered::new(), FuturesUnordered::new());
     let run = |id: usize| async move {
+        let item = &paths[id];
         (
             id,
-            reconcile(&paths[id], publisher, authorized, index).await,
+            uploader
+                .prepare(item, authorized.contains(&item.path))
+                .await,
         )
     };
     loop {
         while let Some(id) = order.next() {
             if states.contains_key(&paths[id].path) {
                 order.complete(id);
-            } else if check_as_reuse(&paths[id], index, &fallback_hashes)? {
-                proofs.push(&order, id);
+            } else if paths[id].nar_size >= LARGE_NAR {
+                large.push(&order, id);
             } else {
-                fallback_queue.push(&order, id);
+                small.push(&order, id);
             }
         }
-        while checking.len() < CAPTURE_WINDOW
-            && let Some(id) = proofs.pop()
+        while checking.len() < ParallelExportConfig::default_concurrency()
+            && let Some(id) = small.pop()
         {
             checking.push(run(id));
         }
-        while resolving.len() < PUBLICATION_WINDOW
-            && let Some(id) = fallback_queue.pop()
+        if resolving.is_empty()
+            && let Some(id) = large.pop()
         {
             resolving.push(run(id));
         }
         let Some((id, result)) = stream::select(&mut checking, &mut resolving).next().await else {
             break;
         };
-        // 异常路径不解锁其引用方，独立分支继续。环内成员提交完毕后才解锁环外路径。
-        let Ok((state, entry)) = result else {
+        let item = &paths[id];
+        let Ok(state) = result else {
             failure.failed += 1;
-            let item = &paths[id];
-            if !authorized.contains(&item.path)
-                && item
-                    .store_hash()
-                    .is_some_and(|hash| matches!(index.current(&hash), Ok(None)))
-                && content(item)
-                    .is_ok_and(|expected| official_signature(&expected, &item.signatures).is_none())
-            {
+            if !authorized.contains(&item.path) {
                 failure.unproven += 1;
             }
             continue;
         };
         order.complete(id);
-        let path = &paths[id].path;
-        if let Some(entry) = entry {
-            summary.uploaded.insert(path.clone(), entry);
+        if matches!(&state.candidate, Candidate::Private(candidate) if candidate.staged) {
+            report.remote.push(item.store_hash().ok_or(BuildSession)?);
         }
-        if matches!(state, Publication::Pending(_)) {
-            pending.push(id);
-        } else {
-            states.insert(path.clone(), state);
-        }
+        states.insert(item.path.clone(), state);
     }
-    // 环内等待者、跨机或构建期间已登记的待发布项仍需复查。
-    failure.stage = "pending";
-    failure.pending = pending.len();
-    let mut checks = stream::iter(pending)
-        .map(run)
-        .buffer_unordered(PUBLICATION_WINDOW);
-    while let Some((id, result)) = checks.next().await {
-        let (state, entry) = result?;
-        let path = &paths[id].path;
-        if let Some(entry) = entry {
-            summary.uploaded.insert(path.clone(), entry);
-        }
-        states.insert(path.clone(), state);
-    }
+    report.reconcile_ms = start.elapsed().as_millis();
     if states.len() != paths.len() {
         failure.stage = "reconcile";
         failure.missing = paths.len().saturating_sub(states.len());
         return Err(BuildSession);
     }
-    // 观测失败不影响回执。仅在受保护的会话目录记录去重范围，补漏是远端复核的子集。
+    // 观测失败不影响回执。仅在受保护的会话目录记录去重范围。
     if let Ok(bytes) = to_vec(&report) {
         let _ = save(&dir.join("reconciliation.json"), &bytes);
     }
@@ -378,7 +304,7 @@ async fn reconcile_all(
 async fn publish(
     capture: &mut Capture,
     authorized: &HashSet<String>,
-    publisher: &Publisher,
+    uploader: &Uploader,
     mut summary: Summary,
     index: &LiveIndex,
     dir: &Path,
@@ -387,7 +313,7 @@ async fn publish(
     let mut states = reconcile_all(
         &mut capture.paths,
         authorized,
-        publisher,
+        uploader,
         &mut summary,
         index,
         dir,
@@ -395,22 +321,17 @@ async fn publish(
     )
     .await?;
     failure.stage = "publication";
-    let mut uploaded = summary.uploaded;
     let mut baseline = HashMap::new();
     let mut outcomes = HashMap::new();
     for item in &mut capture.paths {
         let hash = item.store_hash().ok_or(BuildSession)?;
         let state = states.remove(&item.path).ok_or(BuildSession)?;
-        let outcome = match state {
-            Publication::Pending(_) => {
-                failure.stage = "pending";
-                return Err(BuildSession);
-            }
-            Publication::Official(official) => {
+        let outcome = match state.candidate {
+            Candidate::Official(official) => {
                 item.signatures = vec![official.signature];
                 PathOutcome::Official
             }
-            Publication::Published(stored) => {
+            Candidate::Private(stored) => {
                 let expected = content(item).map_err(|_| BuildSession)?;
                 let covered = index.covered(&hash, &expected);
                 baseline.insert(
@@ -423,25 +344,19 @@ async fn publish(
                         served: index.delivered(&hash, &stored.entry),
                     },
                 );
+                let outcome = if state.sent {
+                    PathOutcome::Uploaded(Box::new(stored.entry.clone()))
+                } else {
+                    PathOutcome::Reused
+                };
                 capture.private.insert(hash.clone(), *stored);
-                match uploaded.remove(&item.path) {
-                    Some(entry) => PathOutcome::Uploaded(entry),
-                    None => PathOutcome::Reused,
-                }
+                outcome
             }
         };
         if outcomes.insert(hash, outcome).is_some() {
             return Err(BuildSession);
         }
     }
-    failure.unmatched_uploads = uploaded.len();
-    if !uploaded.is_empty() {
-        return Err(BuildSession);
-    }
-    failure.stage = "restores";
-    capture.restores = publisher
-        .restored(&capture.private)
-        .map_err(|_| BuildSession)?;
     if let Ok(bytes) = to_vec(&baseline) {
         let _ = write(dir.join("reused.json"), bytes);
     }
@@ -452,7 +367,7 @@ pub(super) async fn finish(
     dir: &Path,
     graph: &Graph,
     index: &LiveIndex,
-    publisher: &Publisher,
+    uploader: &Uploader,
     summary: Summary,
 ) -> Result<u8, ProxyError> {
     let mut failure = Failure {
@@ -460,7 +375,7 @@ pub(super) async fn finish(
         drain_ms: summary.finished_at_ms.saturating_sub(summary.started_at_ms),
         ..Default::default()
     };
-    let result = complete(dir, graph, index, publisher, summary, &mut failure).await;
+    let result = complete(dir, graph, index, uploader, summary, &mut failure).await;
     if result.is_err()
         && let Ok(bytes) = to_vec(&failure)
     {
@@ -473,7 +388,7 @@ async fn complete(
     dir: &Path,
     graph: &Graph,
     index: &LiveIndex,
-    publisher: &Publisher,
+    uploader: &Uploader,
     mut summary: Summary,
     failure: &mut Failure,
 ) -> Result<u8, ProxyError> {
@@ -511,7 +426,7 @@ async fn complete(
         let _ = reconcile_all(
             &mut paths,
             &authorized,
-            publisher,
+            uploader,
             &mut summary,
             index,
             dir,
@@ -522,6 +437,9 @@ async fn complete(
         return Err(BuildSession);
     }
     if scope.paths.is_empty() && scope.partial.is_some() {
+        // 空捕获也必须确认生产视图可读，不能掩盖本轮发生的授权或完整性错误。
+        failure.stage = "reuse";
+        index.refresh().await?;
         return Ok(2);
     }
     failure.stage = "probe";
@@ -565,7 +483,7 @@ async fn complete(
     let outcomes = publish(
         &mut capture,
         &authorized,
-        publisher,
+        uploader,
         summary,
         index,
         dir,
@@ -580,7 +498,7 @@ async fn complete(
         Some(index.key.clone()),
         outcomes,
         active,
-        Some(publisher.origin().map_err(|_| BuildSession)?),
+        Some(uploader.origin.clone()),
     )
     .map_err(|_| BuildSession)?;
     let submission = Submission { receipt, capture };
@@ -592,35 +510,4 @@ async fn complete(
         &to_vec(&submission).map_err(|_| BuildSession)?,
     )?;
     Ok(1)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::{HashMap, HashSet};
-
-    use super::{IndexEntry, LiveIndex, NixPathInfoItem, check_as_reuse};
-
-    #[test]
-    fn only_authenticated_official_candidates_share_the_reuse_window() {
-        // 与真实 Nix 回环使用同一份官方签名及原始内容信息。
-        let mut item = NixPathInfoItem {
-            path: "/nix/store/5sc7wjjhx2y9gmmcagai9nkvardf0gg6-libSystem-B".into(),
-            nar_hash: "sha256-ReMsYzigTkqkmwASOY/BUutxCKUHdjL5xe2LJqNJvOw=".into(),
-            nar_size: 432,
-            signatures: vec!["cache.nixos.org-1:fFGfj6eZeickwU5RdMOxeb3hdsb3LDmnVMIovajb5jsJZwZmoDX+8mOE4yLOa83XswxjFtIMoExI7xOo5NAVAg==".into()],
-            ..Default::default()
-        };
-        let hash = item.store_hash().unwrap();
-        let fallback = HashSet::from([&hash]);
-        let missing = LiveIndex::fixture("", HashMap::new());
-        let private =
-            LiveIndex::fixture("", HashMap::from([(hash.clone(), IndexEntry::default())]));
-        assert!(check_as_reuse(&item, &missing, &fallback).unwrap());
-        assert!(!check_as_reuse(&item, &private, &fallback).unwrap());
-        item.nar_size += 1;
-        assert!(!check_as_reuse(&item, &missing, &fallback).unwrap());
-        item.nar_size -= 1;
-        item.signatures.clear();
-        assert!(!check_as_reuse(&item, &missing, &fallback).unwrap());
-    }
 }

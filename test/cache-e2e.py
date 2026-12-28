@@ -55,6 +55,7 @@ class Packages(BaseHTTPRequestHandler):
     wait_for_manifests = None
     archive_checks = []
     archive_status = {}
+    personal_calls = []
 
     # 基准起点与本轮共用同一回环包格式，原始字节和受控清单按摘要保存。
     @staticmethod
@@ -108,6 +109,8 @@ class Packages(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         path = unquote(url.path)
         op = self.command
+        if mode == "--personal":
+            self.personal_calls.append((op, path, self.headers.get("Range")))
         if op not in ("HEAD", "GET"):
             writes.append((op, path))
         if path in self.official and op == "GET":
@@ -267,6 +270,13 @@ class Packages(BaseHTTPRequestHandler):
         if "Range" in self.headers:
             start, end = self.headers["Range"][6:].split("-")
             low, high = int(start), int(end) if end else len(data) - 1
+            if mode == "--personal" and low:
+                if self.failure == "missing-tail":
+                    return self.reply(404)
+                if self.failure == "retry-tail":
+                    type(self).failure = None
+                    # 一次临时网关故障，客户端须重取这一段。
+                    return self.reply(503)
             return self.reply(206, data[low:high+1], Content_Range=f"bytes {low}-{high}/{len(data)}")
         media = json.loads(data)["mediaType"] if kind == "manifests" else "application/octet-stream"
         self.reply(200, data, Docker_Content_Digest=key, Content_Type=media)
@@ -307,13 +317,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
                 assert "/nix/store/" not in output and "private-job-request-token" not in output
         return proc.stdout if stdout else proc.stderr
 
-    assert "test-ghcr" in subprocess.check_output([binary,"--version"],env=env,text=True)
+    # 即使 Python 开启优化、移除断言，也不能让凭据测试运行正式程序。
+    if "test-ghcr" not in subprocess.check_output([binary, "--version"], env=env, text=True):
+        raise SystemExit("回环测试只允许使用 test-ghcr 工具")
     if mode == "--benchmark":
         from benchmark import benchmark
         try:
             benchmark(binary, env, check, Packages, calls, downloads)
         finally:
             (Path(env["TEST_OUTPUT"]) / "archive.json").write_text(json.dumps(calls))
+        server.shutdown()
+        sys.exit(0)
+    if mode == "--ghcr-snapshot":
+        from ghcr_snapshot import check_snapshot
+        check("init")
+        check_snapshot(binary, env, check, Packages, blobs, tags, manifests, writes, registry_reads)
         server.shutdown()
         sys.exit(0)
     if mode == "--cold":
@@ -347,9 +365,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         sys.exit(0)
     if mode == "--build-notifications":
         check("init")
-        env.update(NIXCACHE_METADATA_URL=env.pop("TEST_METADATA"), NIXCACHE_PUBLIC_KEY=env.pop("TEST_PUBLIC_KEY"),
-                   NIXCACHE_SIGNING_KEY_FILE=env.pop("TEST_SIGNING_KEY"))
-        check_build_notifications(binary, env)
+        check_build_notifications(binary, env, check, tags, registry_reads)
         server.shutdown()
         sys.exit(0)
     if mode == "--stream-faults":
@@ -373,13 +389,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     if mode == "--stream-proofs":
         from streaming import check_proofs
         check("init")
-        check_proofs(binary, env, check, Packages)
+        check_proofs(binary, env, check, Packages, tags, registry_reads)
         server.shutdown()
         sys.exit(0)
     if mode == "--streaming":
         from streaming import check_streaming
         check("init")
-        check_streaming(binary, env, downloads, Packages)
+        check_streaming(binary, env, downloads, Packages, tags, manifests, blobs, registry_reads)
         server.shutdown()
         sys.exit(0)
     if mode == "--recovery":
@@ -397,7 +413,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     if mode == "--personal":
         check("init")
         writes.clear()
-        check_personal_proxy(binary, env, check, writes, Packages)
+        check_personal_proxy(binary, env, check, writes, Packages, registry_reads, tags, blobs)
         assert not writes
         server.shutdown()
         sys.exit(0)
@@ -418,7 +434,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     for args in [("gc", "--check-permissions"), ("gc", "--dry-run"), ("delete-package", "--confirm"), ("gc", "--policy", "reachable")]:
         check(*args, success=False)
     assert not writes
-    # 新包只保存固定空标记，不能含索引、账本或当前运行的来源信息。
+    # 未证实私有性前只写固定空标记，不能暴露索引、账本或当前运行的来源信息。
     env.update(GITHUB_REPOSITORY="fixture/private-input", NIXCACHE_REQUIRE_PRIVATE="false")
     for visibility in ("public", "internal"):
         error = check("init", success=False)
@@ -440,8 +456,24 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     assert "仓库名" in error and "读取权限" in error and "重新运行 nixcache init" in error, error
     assert "当前为" not in error and "Package settings" not in error, error
     denied = False
+    # 只有核实私有性之后才允许创建空生产入口。空索引和账本共用一次可回读的提交。
+    anonymous = "readable"
+    check("init", success=False)
+    assert not writes and list(tags) == [marker]
+    anonymous = "denied"
     check("init")
+    assert set(tags) == {marker, "cache-index"}, tags
+    baseline = tags["cache-index"]
+    layers = json.loads(manifests[baseline])["layers"]
+    assert len(layers) == 2 and "ledger" in layers[1]["mediaType"]
+    assert writes.count(("PUT", registry + "manifests/cache-index")) == 1
+    assert ("GET", "manifests/cache-index") in registry_reads
+    writes.clear()
     check("init")
+    for layer in layers:
+        content = blobs.pop(layer["digest"])
+        check("init", success=False)
+        blobs[layer["digest"]] = content
     assert not writes
     # 公开包也会先发出 Bearer challenge。必须验证匿名换取的令牌确实无法读取。
     anonymous = "readable"
@@ -464,7 +496,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         check("init", success=False)
         assert not writes
     package["owner"] = owner
-    package["version_count"] = 2
+    package["version_count"] = 3
     check(*delete, "--dry-run", success=False)
     del package["version_count"]
     assert not writes
@@ -493,8 +525,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         assert not journal.exists()
         del env["NIXCACHE_UPLOAD_JOURNAL"]
     assert preview["target"] == f"ghcr.io/{repo}" and preview["owner"] == owner
-    assert preview["versions"] == 2 and preview["tags"] == 1
-    assert preview["versionsById"] == {"1": [marker], "100": []}
+    assert preview["versions"] == 3 and preview["tags"] == 2
+    assert preview["versionsById"] == {"1": [marker], "2": ["cache-index"], "100": []}
     assert old in manifests and not writes
     # 裸确认或预览后发生任何变化都必须中止。修改标签不会增加版本数量。
     check(*delete, "--confirm", success=False)
@@ -505,7 +537,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     tags["cache-index"] = old
     check(*confirm, success=False)
     assert old in manifests and not writes
-    del tags["cache-index"]
+    tags["cache-index"] = baseline
     env["GITHUB_ACTIONS"] = "true"
     tags["private-input"] = old
     check(*delete, "--dry-run")
@@ -523,7 +555,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     assert not writes
     empty_package = False
     env["GITHUB_ACTIONS"] = "true"
-    check("init")
+    anonymous = "readable"
+    check("init", success=False)
+    anonymous = "denied"
     del env["GITHUB_ACTIONS"]
     assert list(tags) == [marker] and list(blobs.values()) == [b"{}"]
     writes.clear()

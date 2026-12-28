@@ -30,6 +30,8 @@ impl ProxyIndexError {
             | OciError::SizeMismatch { .. }
             | OciError::SizeLimitExceeded { .. }
             | OciError::InvalidUtf8Manifest(_)
+            | OciError::Compression(_)
+            | OciError::UnsupportedMediaType(_)
             | OciError::Core(_)
             | OciError::Json(_) => Self::Integrity,
             _ => Self::Unavailable,

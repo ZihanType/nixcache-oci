@@ -2,7 +2,7 @@ import { appendFileSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { duration as elapsed, optional, operations, remoteRows, ms, valid } from '../report/performance.mjs';
+import { duration as elapsed, optional, operations, ghcrRows, ms, valid } from '../report/performance.mjs';
 import { formatSize } from '../report/format.mjs';
 
 const hash = path => path.split('/').at(-1).slice(0,32);
@@ -45,7 +45,7 @@ export function sample(raw, baseline, evidence, {uploads,records=[],closedAtMs,d
   const initial = session ? preparation?.before : evidence?.before;
   const before = Array.isArray(initial) ? new Set(initial) : null;
   const copies = evidence?.copies ?? {};
-  const observed = new Map(records.filter(r=>r.built !== false).map(r=>[r.path,r.observedAtMs]));
+  const observed = new Map(records.filter(r=>r.built !== false).map(r=>[r.path,r]));
   const {startedAtMs:start,finishedAtMs:end} = evidence ?? {};
   const timing = {buildMs:elapsed(start,end),finishMs:elapsed(end,closedAtMs),
     ...transfer(uploads,start,end),latencyMs:[],unknown:0};
@@ -59,11 +59,11 @@ export function sample(raw, baseline, evidence, {uploads,records=[],closedAtMs,d
     if (kind !== 'official' && (!archive || !(stored>0))) throw new Error('归档计量缺失');
     const mine = publisher?.runner_id && publisher.runner_id === origin?.runner_id &&
       publisher.run_id === origin.run_id && publisher.run_attempt === origin.run_attempt;
-    // 同一归档可对应多个新路径。仅复用正文时也按本机新路径的索引生效时间计量，
-    // 不增加上传字节。构建前已有的路径与其他机器先发布的路径没有本机发布延迟。
-    const reusedBody = kind === 'reused' && !covered && mine && observed.has(item.path);
+    // 同一归档可对应多个新路径。只统计本机从通知到核实候选的延迟，不能将其当成可读时间。
+    const reusedBody = kind === 'reused' && capture.private?.[id]?.staged && mine;
     if (role !== 'probe' && (kind === 'uploaded' || reusedBody)) {
-      const delay = mine ? elapsed(observed.get(item.path),Date.parse(entry.added)) : null;
+      const record = observed.get(item.path);
+      const delay = mine ? elapsed(record?.observedAtMs,record?.finishedAtMs) : null;
       if (delay === null) timing.unknown++;
       else timing.latencyMs.push(delay);
     }
@@ -117,18 +117,22 @@ function performanceReport(paths, capture, outcomes, evidence, {dir,session,prep
   const scenario = !items.length || capture.partial ? null : !counts.uploaded ? 'hit'
     : counts.covered*2>privateCount ? 'incremental' : 'cold';
   const {startedAtMs:start,finishedAtMs:end} = evidence;
+  const began = [registration?.startedAtMs, proxy?.startedAtMs].filter(valid).toSorted((a,b)=>a-b)[0];
   const remote = operations(process.env.NIXCACHE_OPERATIONS || join(dir,'operations.private'), event=>
     elapsed(start,end)===null ? 'unknown' : event.at<start ? 'startup' : event.at<end ? 'build' : 'finish');
   return {attempt:capture.attempt,scenario,counts,status:evidence.status ?? null,
-    startedAtMs:registration?.startedAtMs,closedAtMs,buildStartedAtMs:start,buildFinishedAtMs:end,
+    startedAtMs:began,closedAtMs,buildStartedAtMs:start,buildFinishedAtMs:end,
     registrationMs:elapsed(registration?.startedAtMs,registration?.finishedAtMs),
-    evaluationMs:elapsed(registration?.startedAtMs,registration?.evaluatedAtMs),
-    startupMs:elapsed(registration?.startedAtMs,start),
+    discoveryMs:elapsed(registration?.discoveryAtMs,registration?.discoveredAtMs),
+    evaluationMs:elapsed(registration?.discoveredAtMs,registration?.evaluatedAtMs),
+    selectionMs:elapsed(registration?.evaluatedAtMs,registration?.selectedAtMs),
+    startupMs:elapsed(began,start),
     traversalMs:valid(preparation?.traversalMs) ? preparation.traversalMs : elapsed(evidence.traversalAtMs,start),
     indexMs:valid(preparation?.indexMs) ? preparation.indexMs : null,
     indexEntries:valid(preparation?.indexEntries) ? preparation.indexEntries : null,
     proxyMs:elapsed(proxy?.startedAtMs,proxy?.finishedAtMs),
     drainMs:elapsed(drain?.startedAtMs,drain?.finishedAtMs),
+    reconcileMs:valid(reconciliation?.reconcileMs) ? reconciliation.reconcileMs : null,
     scopeMs:valid(reconciliation?.scopeMs) ? reconciliation.scopeMs : null,
     closureMs:valid(reconciliation?.closureMs) ? reconciliation.closureMs : null,
     sentBytes:transfer(uploads,0,Number.MAX_SAFE_INTEGER).uploadBytes,
@@ -139,13 +143,13 @@ const scenarios = {hit:'完全命中候选',incremental:'日常增量',cold:'冷
 function performanceSummary(report) {
   const {counts:c} = report;
   return ['### 第 '+report.attempt+' 次尝试 · '+(scenarios[report.scenario] ?? '样本待核实'),
-    '构建前准备共 '+ms(report.startupMs)+'，目标登记 '+ms(report.registrationMs)+'（含求值 '+ms(report.evaluationMs)+'），代理启动 '+ms(report.proxyMs)+'。'+
+    '构建前准备共 '+ms(report.startupMs)+'，目标登记 '+ms(report.registrationMs)+'（发现目标 '+ms(report.discoveryMs)+'，求值 '+ms(report.evaluationMs)+'，核对选定输出 '+ms(report.selectionMs)+'），代理启动 '+ms(report.proxyMs)+'。'+
     '代理并行遍历本地依赖 '+ms(report.traversalMs)+' 和加载验签索引 '+ms(report.indexMs)+'（'+(report.indexEntries ?? '未知')+' 条）。后台排空 '+ms(report.drainMs)+'。',
-    '收尾核实登记范围 '+ms(report.scopeMs)+'，查询本机闭包 '+ms(report.closureMs)+'。',
+    '收尾核实登记范围 '+ms(report.scopeMs)+'，查询本机闭包 '+ms(report.closureMs)+'，核对与补漏 '+ms(report.reconcileMs)+'。',
     '不含探针共 '+c.total+' 条路径，本地已有 '+(c.local ?? '未知')+'，内存复用 '+(c.memory ?? '未知')+
     '，远端核对 '+(c.remote ?? '未知')+'，补漏 '+(c.fallback ?? '未知')+'，上传 '+c.uploaded+'，实际复制 '+(c.copied ?? '未知')+'。',
     '包含探针和重试的实际发送量 '+(valid(report.sentBytes)?formatSize(report.sentBytes):'未知')+'。',
-    remoteRows(report),''].join('\n\n');
+    ghcrRows(report),''].join('\n\n');
 }
 
 export function renderSample({paths,timing}) {
@@ -158,11 +162,11 @@ export function renderSample({paths,timing}) {
   const median = latency[Math.ceil(latency.length/2)-1];
   const bytes = valid(timing.uploadBytes) ? formatSize(timing.uploadBytes) : '未知';
   return [
-    '### 构建复用与发布耗时',
+    '### 构建复用与上传耗时',
     '构建前覆盖 '+items.filter(p=>p.covered).length+' / '+items.length+'，新增路径中私有复制 '+
       measured(cached+' / '+added)+'，其中同轮跨机 '+measured(count('crossRunner'))+'，重跑 '+measured(count('rerun'))+'。',
     '构建 '+ms(timing.buildMs)+'，期间上传 '+bytes+'，传输与构建重叠 '+ms(timing.overlapMs)+'，收尾等待 '+ms(timing.finishMs)+'。',
-    '完成至可读延迟中位数 '+ms(median)+'，已知 '+latency.length+' 个，未知 '+timing.unknown+' 个。',''
+    '通知至候选核实延迟中位数 '+ms(median)+'，已知 '+latency.length+' 个，未知 '+timing.unknown+' 个。',''
   ].join('\n\n');
 }
 

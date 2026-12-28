@@ -31,15 +31,16 @@ class CacheControl(unittest.TestCase):
         self.bin.mkdir()
         self.home.mkdir()
         (self.root / "nixcache.nix").write_text(
-            '{ repo="Other/Repo"; metadataUrl="https://metadata.invalid"; publicKey="public-key"; upstream="https://example.invalid"; '
+            '{ repo="Other/Repo"; publicKey="public-key"; upstream="https://example.invalid"; '
             "port=38101; temporaryPort=38102; }"
         )
         self.profile = self.root / "profile"
         self.profile.write_text(
-            "Other/Repo\npublic-key\nhttps://example.invalid\n38101\n38102\nhttps://metadata.invalid\n"
+            "Other/Repo\npublic-key\nhttps://example.invalid\n38101\n38102\n"
         )
         self.env = {
             "HOME": str(self.home),
+            "TMPDIR": str(self.root),
             "PATH": f"{self.bin}:{os.environ['PATH']}",
             "NIX_CONFIG": "experimental-features = nix-command flakes",
             "NIX_CONF_DIR": str(self.root),
@@ -60,7 +61,9 @@ case $* in
   *https://github.com/ZihanType/nixcache-oci/releases/download/bin-*) cp "$ASSET" "${!#}" ;;
   *public-key*) echo "${KEY:-public-key}" ;;
   *_status*)
-    if [[ -e "$LOG.corrupt" ]]; then
+    if [[ -n ${SNAPSHOT:-} ]]; then
+      printf '{"remote_connected":true,"snapshot_digest":"%s"}' "$SNAPSHOT"
+    elif [[ -e "$LOG.corrupt" ]]; then
       echo '{"remote_connected":false,"integrity_error":true}'
     elif [[ -e "$LOG.lost" || -e "$LOG.metadata" ]]; then
       echo '{"remote_connected":false}'
@@ -458,15 +461,14 @@ exit 17
             "fixture",
             """
 if [[ $1 == --version ]]; then echo "nixcache @release@"; exit; fi
-[[ $NIXCACHE_METADATA_URL == https://metadata.invalid && $NIXCACHE_PUBLIC_KEY == public-key ]]
+[[ -z ${NIXCACHE_METADATA_URL:-} && $NIXCACHE_PUBLIC_KEY == public-key ]]
 echo "fixture $*" >>"$LOG"
 if [[ -n ${CORRUPT_START:-} ]]; then exit 65; fi
 if [[ $1 == auth ]]; then exit "${LOGIN_STATUS:-0}"; fi
 if [[ -n ${BUSY:-} ]]; then sleep 0.15; exit 1; fi
 if [[ $* == *--token-stdin* ]]; then
-  read -r worker
   read -r pat
-  [[ $worker == worker-* && $pat == pat-* ]]
+  [[ $pat == pat-* ]] && ! read -r extra || exit 1
   echo entered >>"$LOG"
 fi
 echo local > "$HOME/.cache/nixcache-proxy/other/repo/local-38102.netrc"
@@ -553,10 +555,8 @@ exec sleep 20
             "build",
             "path:.",
             answer=[
-                ("Worker 只读令牌", "worker-wrong"),
                 ("GHCR 只读 PAT", "pat-wrong"),
                 ("输入 r 重试", "r"),
-                ("Worker 只读令牌", "worker-correct"),
                 ("GHCR 只读 PAT", "pat-correct"),
             ],
             env={"REJECT_FIRST": "1"},
@@ -564,6 +564,43 @@ exec sleep 20
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(log.count("entered"), 2)
         self.assertNotIn("correct", log + p.stderr)
+
+    def test_non_interactive_snapshot_is_pinned_before_running_command(self):
+        _, args = self.temporary_fixture()
+        digest = "sha256:" + "e" * 64
+        args += ["--private-only", "--non-interactive", "--snapshot-digest", digest, "--",
+                 "nix", "copy", "--to", "empty"]
+        for snapshot, success in (("sha256:" + "f" * 64, False), ("", False), (digest, True)):
+            Path(self.env["LOG"]).write_text("")
+            p, log = self.invoke(*args, answer="b", env={"SNAPSHOT": snapshot})
+            self.assertEqual(p.returncode == 0, success, p.stderr)
+            self.assertEqual("nix copy" in log, success)
+            self.assertNotIn("38101", log)
+            self.assertIn("--non-interactive", log)
+            self.assertIn("--snapshot-digest " + digest, log)
+            if success:
+                self.assertRegex(log, r"substituters = http://127.0.0.1:38102/_runs/[a-zA-Z0-9]+/private")
+
+    def test_non_interactive_refuses_prompts_retries_and_fallback_even_on_tty(self):
+        _, args = self.temporary_fixture()
+        for flags in (["--credentials", "login"], ["--credentials", "temporary"], [],
+                      ["--credentials", "stored"]):
+            Path(self.env["LOG"]).write_text("")
+            p, log = self.invoke(*args[:-2], *flags, "--non-interactive", "--", "nix", "build", "path:.",
+                                 answer="b", env={"BUSY": "1"})
+            self.assertNotEqual(p.returncode, 0)
+            self.assertNotIn("fixture auth", log)
+            self.assertNotIn("nix build", log)
+            self.assertNotIn("请输入", p.stderr)
+            self.assertNotIn("输入 r 重试", p.stderr)
+            self.assertEqual(log.count("fixture proxy"), int("stored" in flags))
+
+    def test_non_interactive_does_not_accept_success_after_proxy_failure(self):
+        program = self.program("ended", 'touch "$LOG.lost"')
+        p, log = self.execute("--non-interactive", "--", program)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(log.count("/_refresh"), 1)
+        self.assertNotIn("输入 r 重试", p.stderr)
 
     def test_temporary_rejects_mismatched_version_before_login(self):
         _, args = self.temporary_fixture()

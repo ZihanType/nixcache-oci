@@ -8,16 +8,29 @@ use serde::{
     de::{Error as DeError, MapAccess, Visitor, value::MapAccessDeserializer},
 };
 use strum::{EnumIter, IntoEnumIterator, VariantArray};
+use time::UtcDateTime;
 
 use crate::{
     error::{CoreError, TypeError},
+    sharding::{
+        calculate_shard_id, compute_merkle_root, compute_shard_merkle_hash, shard_id_to_prefix,
+    },
     signature::fingerprint,
     timestamp,
 };
 
-/// Nix Base32 编码字符集，用于校验及生成 NAR 哈希。
-pub const NIX_BASE32_ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
+pub const SCHEMA_VERSION_V10: u32 = 10;
+pub const CACHE_INDEX_VERSION: u32 = SCHEMA_VERSION_V10;
 pub const RECEIPT_VERSION: u32 = 10;
+/// v10 使用 StoreHash 的首个 Nix Base32 字符定位分片。
+pub const NUM_SHARDS: usize = 32;
+
+pub trait IndexValidationLimits {
+    fn max_shard_entries(&self) -> u64;
+    fn max_gc_roots(&self) -> u64;
+    fn max_uncompressed_bytes(&self) -> u64;
+    fn max_nar_size(&self) -> u64;
+}
 
 /// Nix 32 字符 Base32 散列值 (例如: `s66mzxpvicwk07gjbjfw9izjfa797vsw`)
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -50,6 +63,10 @@ impl StoreHash {
 
     pub fn into_inner(self) -> String {
         self.0
+    }
+
+    pub fn shard_id(&self) -> u16 {
+        calculate_shard_id(self)
     }
 }
 
@@ -861,9 +878,20 @@ impl<'de> Deserialize<'de> for OriginMetadata {
     }
 }
 
+/// 路径清单的 OCI 摘要和独立绑定签名。正文摘要由 IndexEntry 单独记录，可被多条路径共享。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PathManifest {
+    pub digest: NarDigest,
+    pub binding: String,
+}
+
 /// 强类型 IndexEntry，定义单个 Nix Store 产物及其 NAR 存储元数据
 #[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct IndexEntry {
+    /// 未上传的候选与迁移前的 D1 记录尚无路径清单。生产索引必须核验此字段。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<PathManifest>,
     pub name: String,
     pub system: Option<SystemArch>,
     /// 强类型结构化 NarInfo 元数据
@@ -937,6 +965,7 @@ impl IndexEntry {
 
 #[derive(Deserialize)]
 struct IndexEntryWire {
+    manifest: Option<PathManifest>,
     name: String,
     system: Option<SystemArch>,
     narinfo_meta: NarInfoMeta,
@@ -953,6 +982,7 @@ impl<'de> Deserialize<'de> for IndexEntry {
     {
         let wire = IndexEntryWire::deserialize(deserializer)?;
         let value = Self {
+            manifest: wire.manifest,
             name: wire.name,
             system: wire.system,
             narinfo_meta: wire.narinfo_meta,
@@ -966,6 +996,511 @@ impl<'de> Deserialize<'de> for IndexEntry {
             .map_err(serde::de::Error::custom)?;
         Ok(value)
     }
+}
+
+/// 单个分片描述符 (Schema v10 Merkle Tree 叶子节点)
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct ShardDescriptor {
+    /// 分片前缀编号 (0..31)
+    pub shard_id: u16,
+    /// 对应的单字符 Nix Base32 前缀 (如 "0", "s")
+    pub prefix: String,
+    /// 该分片的数据 Blob OCI 内容寻址散列
+    pub blob_digest: String,
+    /// 压缩后大小 (Bytes)
+    pub compressed_size: u64,
+    /// 解压后大小 (Bytes)
+    pub uncompressed_size: u64,
+    /// 该分片包含的条目总数
+    pub entry_count: usize,
+    /// 该分片条目的 Merkle 散列校验值
+    pub merkle_hash: String,
+}
+
+impl ShardDescriptor {
+    pub fn validate_structure(&self) -> Result<(), CoreError> {
+        if self.shard_id >= NUM_SHARDS as u16 {
+            return Err(CoreError::InvalidIndex {
+                details: format!("shard id {} is out of range", self.shard_id),
+            });
+        }
+        let expected_prefix = shard_id_to_prefix(self.shard_id);
+        if self.prefix != expected_prefix {
+            return Err(CoreError::InvalidIndex {
+                details: format!("shard {} has an invalid prefix", self.shard_id),
+            });
+        }
+        if self.is_empty() {
+            let expected_merkle_hash = compute_shard_merkle_hash(self.shard_id, &HashMap::new())?;
+            if !self.blob_digest.is_empty()
+                || self.compressed_size != 0
+                || self.uncompressed_size != 0
+                || self.merkle_hash != expected_merkle_hash
+            {
+                return Err(CoreError::InvalidIndex {
+                    details: format!("empty shard {} has non-empty metadata", self.shard_id),
+                });
+            }
+        } else {
+            validate_sha256(&self.blob_digest).map_err(|details| CoreError::InvalidIndex {
+                details: format!("shard {} digest: {details}", self.shard_id),
+            })?;
+            if self.compressed_size == 0 || self.uncompressed_size == 0 {
+                return Err(CoreError::InvalidIndex {
+                    details: format!("non-empty shard {} has zero size", self.shard_id),
+                });
+            }
+            if self.entry_count == 0 {
+                return Err(CoreError::InvalidIndex {
+                    details: format!("non-empty shard {} has zero entries", self.shard_id),
+                });
+            }
+            validate_sha256(&self.merkle_hash).map_err(|details| CoreError::InvalidIndex {
+                details: format!("shard {} Merkle hash: {details}", self.shard_id),
+            })?;
+        }
+        Ok(())
+    }
+
+    /// 创建一个空的初始分片描述符
+    pub fn empty(shard_id: u16) -> Result<Self, CoreError> {
+        let merkle_hash = compute_shard_merkle_hash(shard_id, &HashMap::new())?;
+        Ok(Self {
+            shard_id,
+            prefix: shard_id_to_prefix(shard_id),
+            blob_digest: String::new(),
+            compressed_size: 0,
+            uncompressed_size: 0,
+            entry_count: 0,
+            merkle_hash,
+        })
+    }
+
+    pub fn new(
+        shard_id: u16,
+        blob_digest: impl Into<String>,
+        compressed_size: u64,
+        uncompressed_size: u64,
+        entry_count: usize,
+        merkle_hash: impl Into<String>,
+    ) -> Result<Self, CoreError> {
+        let value = Self {
+            shard_id,
+            prefix: shard_id_to_prefix(shard_id),
+            blob_digest: blob_digest.into(),
+            compressed_size,
+            uncompressed_size,
+            entry_count,
+            merkle_hash: merkle_hash.into(),
+        };
+        value.validate_structure()?;
+        Ok(value)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entry_count == 0
+    }
+}
+
+#[derive(Deserialize)]
+struct ShardDescriptorWire {
+    shard_id: u16,
+    prefix: String,
+    blob_digest: String,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    entry_count: usize,
+    merkle_hash: String,
+}
+
+impl<'de> Deserialize<'de> for ShardDescriptor {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = ShardDescriptorWire::deserialize(deserializer)?;
+        let value = Self {
+            shard_id: wire.shard_id,
+            prefix: wire.prefix,
+            blob_digest: wire.blob_digest,
+            compressed_size: wire.compressed_size,
+            uncompressed_size: wire.uncompressed_size,
+            entry_count: wire.entry_count,
+            merkle_hash: wire.merkle_hash,
+        };
+        value
+            .validate_structure()
+            .map_err(serde::de::Error::custom)?;
+        Ok(value)
+    }
+}
+
+/// 全局分片索引根目录 (Schema v10 Root)
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct CacheIndexRoot {
+    pub version: u32,
+    pub repo: String,
+    pub registry: String,
+    pub generated: String,
+    pub public_key: String,
+    /// 32 个分片描述符列表
+    pub shards: Vec<ShardDescriptor>,
+    /// 全局 Merkle 根摘要
+    pub merkle_root: String,
+    pub last_promoted_run: Option<u64>,
+}
+
+impl CacheIndexRoot {
+    /// 创建一个全新的 Schema v10 全局分片索引根目录 (包含 32 个空分片描述符)
+    pub fn new(repo: impl Into<String>, registry: impl Into<String>) -> Self {
+        let mut shards = Vec::with_capacity(NUM_SHARDS);
+        for id in 0..NUM_SHARDS {
+            shards.push(
+                ShardDescriptor::empty(id as u16)
+                    .expect("the fixed v10 shard range must always be valid"),
+            );
+        }
+        let merkle_root = compute_merkle_root(&shards)
+            .expect("a freshly created complete shard set must have a valid Merkle root");
+
+        Self {
+            version: SCHEMA_VERSION_V10,
+            repo: repo.into(),
+            registry: registry.into(),
+            generated: timestamp::seconds_z(UtcDateTime::now()),
+            public_key: String::new(),
+            shards,
+            merkle_root,
+            last_promoted_run: None,
+        }
+    }
+
+    /// 根据 StoreHash 快速定位其所属分片的描述符
+    pub fn find_shard(&self, hash: &StoreHash) -> Option<&ShardDescriptor> {
+        let shard_id = calculate_shard_id(hash);
+        self.shards.get(shard_id as usize)
+    }
+
+    /// 根据分片 ID (0..31) 获取描述符
+    pub fn find_shard_by_id(&self, shard_id: u16) -> Option<&ShardDescriptor> {
+        self.shards.get(shard_id as usize)
+    }
+
+    /// 根据 StoreHash 快速定位其所属分片的可变描述符
+    pub fn find_shard_mut(&mut self, hash: &StoreHash) -> Option<&mut ShardDescriptor> {
+        let shard_id = calculate_shard_id(hash);
+        self.shards.get_mut(shard_id as usize)
+    }
+
+    /// 根据分片 ID (0..31) 获取可变描述符
+    pub fn find_shard_by_id_mut(&mut self, shard_id: u16) -> Option<&mut ShardDescriptor> {
+        self.shards.get_mut(shard_id as usize)
+    }
+
+    /// 获取所有分片的条目总数
+    pub fn total_entries(&self) -> usize {
+        self.shards.iter().map(|s| s.entry_count).sum()
+    }
+
+    /// 重新计算并更新全局 Merkle Root Hash
+    pub fn recalculate_merkle_root(&mut self) -> Result<(), CoreError> {
+        self.merkle_root = compute_merkle_root(&self.shards)?;
+        Ok(())
+    }
+
+    /// 直接判断 StoreHash 所在的分片是否为空 (O(1) 确定性硬件级零误杀硬过滤)
+    pub fn is_shard_empty(&self, hash: &StoreHash) -> bool {
+        match self.find_shard(hash) {
+            Some(shard) => shard.is_empty(),
+            None => true,
+        }
+    }
+
+    pub fn validate_structure(&self) -> Result<(), CoreError> {
+        if self.version != SCHEMA_VERSION_V10 {
+            return Err(CoreError::InvalidIndex {
+                details: format!("version must be {SCHEMA_VERSION_V10}"),
+            });
+        }
+        if self.repo.trim().is_empty() || self.registry.trim().is_empty() {
+            return Err(CoreError::InvalidIndex {
+                details: "root repository and registry must not be empty".to_string(),
+            });
+        }
+        if self.generated.trim().is_empty() || timestamp::parse(&self.generated).is_none() {
+            return Err(CoreError::InvalidIndex {
+                details: "root generated must be a valid RFC3339 timestamp".to_string(),
+            });
+        }
+        if self.shards.len() != NUM_SHARDS {
+            return Err(CoreError::InvalidIndex {
+                details: format!("expected exactly {NUM_SHARDS} shard descriptors"),
+            });
+        }
+        for (index, shard) in self.shards.iter().enumerate() {
+            let expected_id = index as u16;
+            if shard.shard_id != expected_id {
+                return Err(CoreError::InvalidIndex {
+                    details: format!("shard descriptor at index {index} has wrong id"),
+                });
+            }
+            shard.validate_structure()?;
+        }
+        validate_sha256(&self.merkle_root).map_err(|details| CoreError::InvalidIndex {
+            details: format!("root Merkle hash: {details}"),
+        })?;
+        if compute_merkle_root(&self.shards)? != self.merkle_root {
+            return Err(CoreError::InvalidIndex {
+                details: "root Merkle hash does not match shard descriptors".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn validate_for<L: IndexValidationLimits>(
+        &self,
+        repo: &str,
+        registry: &str,
+        limits: &L,
+    ) -> Result<(), CoreError> {
+        self.validate_structure()?;
+        if self.repo != repo || self.registry != registry {
+            return Err(CoreError::InvalidIndex {
+                details: "root repository or registry does not match the client target".to_string(),
+            });
+        }
+        for shard in &self.shards {
+            if !shard.is_empty() {
+                if shard.uncompressed_size > limits.max_uncompressed_bytes() {
+                    return Err(CoreError::LimitExceeded {
+                        target: "shard uncompressed bytes",
+                        limit: limits.max_uncompressed_bytes(),
+                        actual: shard.uncompressed_size,
+                    });
+                }
+                if shard.entry_count as u64 > limits.max_shard_entries() {
+                    return Err(CoreError::LimitExceeded {
+                        target: "shard entries",
+                        limit: limits.max_shard_entries(),
+                        actual: shard.entry_count as u64,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct CacheIndexRootWire {
+    version: u32,
+    repo: String,
+    registry: String,
+    generated: String,
+    public_key: String,
+    shards: Vec<ShardDescriptor>,
+    merkle_root: String,
+    last_promoted_run: Option<u64>,
+}
+
+impl<'de> Deserialize<'de> for CacheIndexRoot {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = CacheIndexRootWire::deserialize(deserializer)?;
+        let value = Self {
+            version: wire.version,
+            repo: wire.repo,
+            registry: wire.registry,
+            generated: wire.generated,
+            public_key: wire.public_key,
+            shards: wire.shards,
+            merkle_root: wire.merkle_root,
+            last_promoted_run: wire.last_promoted_run,
+        };
+        value
+            .validate_structure()
+            .map_err(serde::de::Error::custom)?;
+        Ok(value)
+    }
+}
+
+/// 单个分片内部的实际数据 Payload (独立 Zstd 压缩存储)
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct ShardDataPayload {
+    pub version: u32,
+    pub shard_id: u16,
+    pub prefix: String,
+    pub entries: HashMap<StoreHash, IndexEntry>,
+}
+
+impl ShardDataPayload {
+    pub fn new(shard_id: u16) -> Result<Self, CoreError> {
+        if shard_id >= NUM_SHARDS as u16 {
+            return Err(CoreError::InvalidShard {
+                details: format!("shard id {shard_id} is out of range"),
+            });
+        }
+        Ok(Self {
+            version: SCHEMA_VERSION_V10,
+            shard_id,
+            prefix: shard_id_to_prefix(shard_id),
+            entries: HashMap::new(),
+        })
+    }
+
+    pub fn with_entries(
+        shard_id: u16,
+        entries: HashMap<StoreHash, IndexEntry>,
+    ) -> Result<Self, CoreError> {
+        let mut payload = Self::new(shard_id)?;
+        payload.entries = entries;
+        Ok(payload)
+    }
+
+    pub fn compute_merkle_hash(&self) -> Result<String, CoreError> {
+        compute_shard_merkle_hash(self.shard_id, &self.entries)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn validate_structure(&self) -> Result<(), CoreError> {
+        if self.version != SCHEMA_VERSION_V10 {
+            return Err(CoreError::InvalidShard {
+                details: format!("version must be {SCHEMA_VERSION_V10}"),
+            });
+        }
+        if self.shard_id >= NUM_SHARDS as u16 {
+            return Err(CoreError::InvalidShard {
+                details: format!("shard id {} is out of range", self.shard_id),
+            });
+        }
+        if self.prefix != shard_id_to_prefix(self.shard_id) {
+            return Err(CoreError::InvalidShard {
+                details: "payload prefix does not match shard id".to_string(),
+            });
+        }
+        for (hash, entry) in &self.entries {
+            entry
+                .validate_structure()
+                .map_err(|error| CoreError::InvalidShard {
+                    details: format!("entry {hash}: {error}"),
+                })?;
+            if hash.shard_id() != self.shard_id {
+                return Err(CoreError::InvalidShard {
+                    details: format!("entry {hash} belongs to another shard"),
+                });
+            }
+            if entry.system.is_none_or(|system| !system.is_known()) {
+                return Err(CoreError::InvalidShard {
+                    details: format!("entry {hash} has an unknown or missing system"),
+                });
+            }
+            if entry.store_hash().as_ref() != Some(hash) {
+                return Err(CoreError::InvalidShard {
+                    details: format!("entry {hash} StorePath does not match map key"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_for<L: IndexValidationLimits>(
+        &self,
+        shard_id: u16,
+        limits: &L,
+    ) -> Result<(), CoreError> {
+        self.validate_structure()?;
+        if shard_id >= NUM_SHARDS as u16 || self.shard_id != shard_id {
+            return Err(CoreError::InvalidShard {
+                details: "payload shard id is invalid or does not match the descriptor".to_string(),
+            });
+        }
+        if self.prefix != shard_id_to_prefix(shard_id) {
+            return Err(CoreError::InvalidShard {
+                details: "payload prefix does not match shard id".to_string(),
+            });
+        }
+        if self.entries.len() as u64 > limits.max_shard_entries() {
+            return Err(CoreError::LimitExceeded {
+                target: "shard entries",
+                limit: limits.max_shard_entries(),
+                actual: self.entries.len() as u64,
+            });
+        }
+        for entry in self.entries.values() {
+            if entry.nar_size > limits.max_nar_size() {
+                return Err(CoreError::LimitExceeded {
+                    target: "NAR size",
+                    limit: limits.max_nar_size(),
+                    actual: entry.nar_size,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_merkle_hash(&self, expected: &str) -> Result<(), CoreError> {
+        if self.compute_merkle_hash()? != expected {
+            return Err(CoreError::InvalidShard {
+                details: "payload Merkle hash does not match root descriptor".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct ShardDataPayloadWire {
+    version: u32,
+    shard_id: u16,
+    prefix: String,
+    entries: HashMap<StoreHash, IndexEntry>,
+}
+
+impl<'de> Deserialize<'de> for ShardDataPayload {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = ShardDataPayloadWire::deserialize(deserializer)?;
+        let value = Self {
+            version: wire.version,
+            shard_id: wire.shard_id,
+            prefix: wire.prefix,
+            entries: wire.entries,
+        };
+        value
+            .validate_structure()
+            .map_err(serde::de::Error::custom)?;
+        Ok(value)
+    }
+}
+
+fn validate_sha256(value: &str) -> Result<(), String> {
+    if is_sha256(value) {
+        Ok(())
+    } else {
+        Err(
+            "expected canonical sha256: followed by 64 lowercase hexadecimal characters"
+                .to_string(),
+        )
+    }
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 71
+        && value.starts_with("sha256:")
+        && value[7..]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// 每个捕获路径恰有一种处理结果。只有新上传的路径携带新索引条目。

@@ -1,11 +1,11 @@
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 
-use super::{OciClient, endpoint};
+use super::{OciClient, endpoint, retention::LEDGER_MEDIA_TYPE};
 use crate::{
     error::OciError,
     integrity::{ContentDigest, verify_buffered_body},
-    manifest::OciDescriptor,
+    manifest::{CacheLayerMediaTypeV10, OciDescriptor},
     range::{range_headers, validate_partial},
     transport::{OciBlobStream, OciTransport, VerifiedBlobStream, parse_content_length},
 };
@@ -55,7 +55,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
     }
 
     pub async fn get(&self, digest: &str) -> Result<Bytes, OciError> {
-        self.get_verified(digest, None).await
+        self.get_verified(digest, None, false).await
     }
 
     /// 按完整 OCI descriptor 读取 blob；descriptor 的 size 是完整性上下文的一部分。
@@ -64,7 +64,28 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
             "blob descriptor",
             self.client.limits().max_buffered_blob_bytes(),
         )?;
-        self.get_verified(&descriptor.digest, Some(descriptor.size))
+        self.get_verified(&descriptor.digest, Some(descriptor.size), false)
+            .await
+    }
+
+    /// 只有根索引、分片和账本可复用缓存；NAR 读取保持原有校验和网络行为。
+    pub async fn get_metadata_descriptor(
+        &self,
+        descriptor: &OciDescriptor,
+    ) -> Result<Bytes, OciError> {
+        if !matches!(
+            descriptor.media_type.as_str(),
+            CacheLayerMediaTypeV10::ROOT_INDEX_V10_ZSTD
+                | CacheLayerMediaTypeV10::SHARD_DATA_V10_ZSTD
+                | LEDGER_MEDIA_TYPE
+        ) {
+            return self.get_descriptor(descriptor).await;
+        }
+        descriptor.validate_for(
+            "metadata descriptor",
+            self.client.limits().max_buffered_blob_bytes(),
+        )?;
+        self.get_verified(&descriptor.digest, Some(descriptor.size), true)
             .await
     }
 
@@ -76,10 +97,24 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         &self,
         digest: &str,
         expected_size: Option<u64>,
+        metadata: bool,
     ) -> Result<Bytes, OciError> {
         let _permit = self.client.acquire_buffered_read().await;
         ContentDigest::parse(digest)?;
         let url = endpoint::blob_url(self.client.endpoint(), self.client.repo(), digest);
+        if metadata
+            && let Some(bytes) = self
+                .client
+                .cached_metadata(
+                    &url,
+                    digest,
+                    expected_size,
+                    self.client.limits().max_buffered_blob_bytes(),
+                )
+                .await
+        {
+            return Ok(bytes);
+        }
         let (status, response_headers, bytes) = self
             .client
             .request_get_with_auth_retry(
@@ -100,6 +135,11 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
                 content_length,
                 &bytes,
             )?;
+            if metadata {
+                self.client
+                    .cache_metadata(&url, digest, bytes.clone())
+                    .await;
+            }
             Ok(bytes)
         } else if status == StatusCode::NOT_FOUND {
             Err(OciError::BlobNotFound {

@@ -1,4 +1,4 @@
-//! 只从 Worker 同步生产索引。归档始终按签名条目的完整文件名匹配。
+//! 只从 GHCR 同步已提交的全局生产索引。归档始终按签名条目的完整文件名匹配。
 use std::{sync::Arc, time::Duration};
 
 use arc_swap::ArcSwap;

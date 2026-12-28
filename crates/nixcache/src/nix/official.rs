@@ -106,7 +106,7 @@ async fn query(item: &NixPathInfoItem, key: &str, base: &str) -> Option<Official
         .ok()?;
     let hash = item.store_hash()?;
     let info = fetch(&client, base, &hash).await?;
-    // 其他哈希不构成证据。同哈希异名须先验签，交给 Worker 记录完整指纹冲突。
+    // 其他哈希不构成证据。同哈希异名须先验签，调用方须比对完整指纹并拒绝冲突。
     if info.store_hash()? != hash {
         return None;
     }

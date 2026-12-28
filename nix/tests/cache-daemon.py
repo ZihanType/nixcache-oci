@@ -84,7 +84,7 @@ def main():
         )
         profile = root / "profile"
         profile.write_text(
-            f"another/fixture\n{KEY}\nhttps://example.invalid\n{port}\n{public}\nhttps://metadata.invalid\n"
+            f"another/fixture\n{KEY}\nhttps://example.invalid\n{port}\n{public}\n"
         )
         netrc = root / f".cache/nixcache-proxy/another/fixture/local-{port}.netrc"
         netrc.parent.mkdir(parents=True)

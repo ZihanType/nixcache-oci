@@ -43,7 +43,10 @@ def official_fixture(nix, packages, env, root):
     (local / "nix-cache-info").write_text("StoreDir: /nix/store\n")
     (local / info_path[1:]).write_bytes(packages.official[info_path])
     (local / archive[1:]).write_bytes(packed)
-    nix("copy", "--offline", "--from", local.as_uri(), path)
+    writer = f"local?root={root.resolve()}/writer"
+    if env.get("NIX_REMOTE") != writer:
+        raise RuntimeError("官方样本只允许写入临时目录中的隔离 Store")
+    nix("copy", "--offline", "--from", local.as_uri(), "--to", writer, path)
     return path, archive, info_path
 
 

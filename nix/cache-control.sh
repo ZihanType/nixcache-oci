@@ -7,19 +7,19 @@ run_client() { "$nix_bin" "$@"; }
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 ask() {
-  [[ -t 0 ]] || fail "非交互模式缺少参数或缓存不可用，已停止。$1"
+  [[ $non_interactive == no && -t 0 ]] || fail "非交互模式缺少参数或缓存不可用，已停止。$1"
   printf '%s ' "$1" >&2
   IFS= read -r answer || exit 1
   [[ -n "$answer" ]] || exit 1
 }
 credential_help() {
   cat <<'HELP'
-请准备本机的 Worker 只读令牌和带 read:packages 权限的 GitHub PAT。
+请准备本机独立的 GitHub PAT，只授予 read:packages 权限。
 
-  stored     读取系统凭据库中已保存的两项凭据，保留现有代理会话。
-  login      隐藏输入两项凭据，验证后写入系统凭据库。
+  stored     读取系统凭据库中已保存的 PAT，保留现有代理会话。
+  login      隐藏输入 PAT，验证后写入系统凭据库。
              会撤销旧代理会话，可能中断正在进行的下载。
-  temporary  隐藏输入两项凭据，仅供本次临时代理使用，不写入系统凭据库。
+  temporary  隐藏输入 PAT，仅供本次临时代理使用，不写入系统凭据库。
              常驻代理仍需单独配置凭据。
 HELP
 }
@@ -32,13 +32,15 @@ usage() {
   临时代理自动复用与发行清单匹配的本地程序，也可用 --binary 指定。
   --wait-for-service 在完成后检查常驻服务。
   --private-only 禁止官方回源，故障时只能重试或退出。
+  --non-interactive 禁止交互授权和故障菜单，临时代理只允许 --credentials stored。
+  --snapshot-digest sha256:... 仅用于临时代理，固定生产清单并核对代理状态。
   其他参数有 --sudo、--require 构建目标（仅复制模式下预取，可重复）。
   交互时可逐项填写，输入留空即停止。
 HELP
   credential_help
 }
 mode='' segments='' directory='' limit='' ttl='' credentials='' binary='' profile='' config=''
-private_only=no privileged=no wait_for_service=no
+private_only=no privileged=no wait_for_service=no non_interactive=no snapshot_digest=''
 required=()
 while (( $# )); do
   case $1 in
@@ -56,6 +58,8 @@ while (( $# )); do
     --credentials) credentials=${2:?缺少凭据方式}; shift ;;
     --wait-for-service) wait_for_service=yes ;;
     --private-only) private_only=yes ;;
+    --non-interactive) non_interactive=yes ;;
+    --snapshot-digest) snapshot_digest=${2:?缺少生产清单摘要}; shift ;;
     --sudo) privileged=yes ;;
     --require) required+=("${2:?缺少构建目标}"); shift ;;
     --nix) [[ -z $mode ]] || fail '操作冲突'; mode=raw; shift; break ;;
@@ -67,8 +71,12 @@ done
 [[ -n $mode ]] || fail '缺少操作'
 if [[ $mode != raw ]]; then
   [[ -n ${1:-} ]] || fail '请在 -- 后指定命令'
-  if [[ $mode != exec-temporary && ( -n $segments$directory$limit$ttl$credentials$binary || $wait_for_service == yes ) ]]; then
+  if [[ $mode != exec-temporary && ( -n $segments$directory$limit$ttl$credentials$binary$snapshot_digest || $wait_for_service == yes ) ]]; then
     fail '临时代理参数仅用于 exec-temporary'
+  fi
+  [[ -z $snapshot_digest || $snapshot_digest =~ ^sha256:[0-9a-f]{64}$ ]] || fail '生产清单摘要无效'
+  if [[ $non_interactive == yes && $mode == exec-temporary && $credentials != stored ]]; then
+    fail '无交互临时代理只允许 --credentials stored'
   fi
 fi
 
@@ -107,16 +115,15 @@ if [[ -n $profile ]]; then
 else
   [[ -n $config && -f $config ]] || fail '请用 --config 指定缓存配置文件'
   settings=$(run_client eval --raw --file "$config" --apply '
-    c: builtins.concatStringsSep "\n" [ c.repo c.publicKey c.upstream (toString c.port) (toString c.temporaryPort) c.metadataUrl ]')
+    c: builtins.concatStringsSep "\n" [ c.repo c.publicKey c.upstream (toString c.port) (toString c.temporaryPort) ]')
 fi
 {
-  read -r repo; read -r key; read -r official; read -r service_port; read -r temporary_port; read -r metadata
+  read -r repo; read -r key; read -r official; read -r service_port; read -r temporary_port
 } <<< "$settings"
 repo=$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')
 [[ $repo =~ ^[a-z0-9-]+/[a-z0-9_.-]+$ && $repo != */.. && $repo != */. ]] || fail '缓存仓库名无效'
 [[ $service_port =~ ^[0-9]+$ && $temporary_port =~ ^[0-9]+$ && $service_port != "$temporary_port" ]] || fail '回环端口配置无效'
 [[ $official == https://* && -n $key ]] || fail '缺少上游或可信公钥'
-[[ $metadata == https://* ]] || fail '缺少元数据服务地址'
 index="$HOME/.cache/nixcache-proxy/$repo"
 port=$service_port
 pid='' tmp='' active=no
@@ -159,9 +166,11 @@ wait_for_exit() {
 }
 start_proxy() {
   local -a args
-  local NIXCACHE_METADATA_URL=$metadata NIXCACHE_PUBLIC_KEY=$key
-  export NIXCACHE_METADATA_URL NIXCACHE_PUBLIC_KEY
+  local NIXCACHE_PUBLIC_KEY=$key
+  export NIXCACHE_PUBLIC_KEY
   args=(proxy --personal --port "$port" --repo "$repo" --trusted-key "$key" --upstream "$official" --segments "$segments")
+  if [[ $non_interactive == yes ]]; then args+=(--non-interactive); fi
+  if [[ -n $snapshot_digest ]]; then args+=(--snapshot-digest "$snapshot_digest"); fi
   if [[ $segments == disk ]]; then
     args+=(--partial-dir "$directory" --disk-limit-mib "$limit" --partial-ttl-hours "$ttl")
   fi
@@ -179,14 +188,12 @@ start_proxy() {
       fi ;;
     temporary)
       [[ -t 0 ]] || fail '临时只读令牌须从交互终端隐藏输入'
-      unset worker_token ghcr_pat
-      IFS= read -rsp '请输入本机 Worker 只读令牌 ' worker_token || exit 1
-      printf '\n' >&2
+      unset ghcr_pat
       IFS= read -rsp '请输入本机 GHCR 只读 PAT ' ghcr_pat || exit 1
       printf '\n' >&2
-      "$tmp/nixcache" "${args[@]}" --token-stdin < <(printf '%s\n%s\n' "$worker_token" "$ghcr_pat") &
+      "$tmp/nixcache" "${args[@]}" --token-stdin < <(printf '%s\n' "$ghcr_pat") &
       pid=$!
-      unset worker_token ghcr_pat ;;
+      unset ghcr_pat ;;
   esac
   if [[ -z $pid ]]; then "$tmp/nixcache" "${args[@]}" & pid=$!; fi
   # 与 CI 刷新超时一致，给完整索引验签留出两分钟。不能接管意外占用端口的服务。
@@ -208,6 +215,9 @@ local_request() {
 read_status() {
   state=$(local_request /_status) || return 1
   [[ $state != *'"integrity_error":true'* ]] || fail '缓存内容校验失败，拒绝回源或编译'
+  if [[ -n $snapshot_digest ]]; then
+    [[ $state == *"\"snapshot_digest\":\"$snapshot_digest\""* ]] || fail '代理未使用指定的生产清单，已停止'
+  fi
   [[ $state == *'"remote_connected":true'* ]]
 }
 check_proxy() {
@@ -224,6 +234,9 @@ check_proxy() {
     return 1
   fi
   [[ $remote_key == "$key" ]] || fail '生产公钥与项目信任不符，拒绝继续'
+  if [[ -n $snapshot_digest ]]; then
+    read_status || return 1
+  fi
 }
 # 与原生程序的 NonZeroU32 一致，先限制位数再作整数比较。
 positive_u32() {
@@ -328,7 +341,7 @@ prepare_hook() {
 decision=proxy
 choose() {
   printf '本地代理或私有索引不可用，已停止。请检查服务、凭据和网络。\n' >&2
-  [[ -t 0 ]] || exit 1
+  [[ $non_interactive == no && -t 0 ]] || exit 1
   if [[ $private_only == yes ]]; then
     ask '输入 r 重试私有缓存，其他输入退出'
     [[ $answer == r ]] || exit 1
@@ -391,7 +404,11 @@ pre-build-hook = /usr/bin/false"
 # 仅显式选择提权时使用 sudo，避免把调用者的其他 Nix 配置和凭据交给 root。
 run_command() {
   if [[ $privileged == yes ]]; then
-    sudo env "NIX_CONFIG=$options" "$@"
+    if [[ $non_interactive == yes ]]; then
+      sudo -n env "NIX_CONFIG=$options" "$@"
+    else
+      sudo env "NIX_CONFIG=$options" "$@"
+    fi
   else
     NIX_CONFIG="${NIX_CONFIG:-}
 $options" "$@"
@@ -449,7 +466,9 @@ while true; do
   if [[ $decision == copy ]]; then prepare_copy; fi
   if run_command "$@"; then
     # 切换可重启常驻服务。成功命令不因旧服务关闭而重放，但已知校验错误必须停止。
-    if [[ $decision == proxy ]]; then read_status || true; fi
+    if [[ $decision == proxy ]] && ! read_status; then
+      [[ $non_interactive == no && -z $snapshot_digest ]] || fail '命令已结束，无法核实本次代理状态'
+    fi
     break
   else
     status=$?

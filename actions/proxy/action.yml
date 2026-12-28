@@ -8,7 +8,7 @@ inputs:
     description: 已移除，请删除该参数
     default: __unset__
   operation:
-    description: start、drain 或 stop
+    description: start，或构建时依次 preload 和 ready。结束用 drain 或 stop
     required: true
   repo:
     description: OCI 命名空间
@@ -19,14 +19,11 @@ inputs:
   signing-key:
     description: 仅启用后台上传时需要的 Nix 签名私钥
     default: ''
-  metadata-url:
-    description: Worker 元数据服务地址
-    default: ''
   public-key:
     description: 受信 Nix 缓存公钥
     default: ''
   input-id-file:
-    description: 启动时传入已核实的本轮输入标识文件路径，用于 OIDC 读取
+    description: 启动时传入已核实的本轮输入标识文件路径，用于核实本轮归属
     default: ''
   upstream:
     description: 回退缓存，默认禁用
@@ -44,50 +41,28 @@ runs:
         REMOVED_REGISTRY: ${{ inputs.registry }}
         REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
       run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
-    - if: inputs.operation == 'start'
+    - if: inputs.operation == 'start' || inputs.operation == 'preload'
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/../install/install.sh"
     - shell: bash
       env:
-        NIXCACHE_METADATA_CACHE_DIR: ${{ runner.temp }}/nixcache-metadata
         OPERATION: ${{ inputs.operation }}
         NIXCACHE_REPO: ${{ inputs.repo }}
         NIXCACHE_PROXY_UPSTREAM: ${{ inputs.upstream }}
         NIXCACHE_BUILD_TARGETS: ${{ inputs.build-targets }}
         NIXCACHE_PROXY_SIGNING_KEY: ${{ inputs.signing-key }}
-        NIXCACHE_METADATA_URL: ${{ inputs.metadata-url || env.NIXCACHE_METADATA_URL }}
         NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key || env.NIXCACHE_PUBLIC_KEY }}
         NIXCACHE_INPUT_ID_FILE: ${{ inputs.input-id-file }}
-        GITHUB_TOKEN: ${{ inputs.github-token }}
+        GITHUB_TOKEN: ${{ (inputs.operation == 'start' || inputs.operation == 'preload') && inputs.github-token || '' }}
       run: |
         bash "$GITHUB_ACTION_PATH/session.sh" "$OPERATION"
-        if [[ "$OPERATION" == start ]]; then
+        if [[ "$OPERATION" == start || "$OPERATION" == ready ]]; then
           {
             printf 'NIX_CONFIG<<NIXCACHE_CI_CONFIG\n%s\n' "${NIX_CONFIG:-}"
             printf 'extra-substituters = http://127.0.0.1:%s\nconnect-timeout = 120\nnarinfo-cache-negative-ttl = 0\n' "${NIXCACHE_PORT:-37515}"
             printf 'NIXCACHE_CI_CONFIG\n'
           } >> "$GITHUB_ENV"
         fi
-        if [[ "$OPERATION" == start && -n "$NIXCACHE_BUILD_TARGETS" ]]; then
+        if [[ ( "$OPERATION" == start || "$OPERATION" == ready ) && -n "$NIXCACHE_BUILD_TARGETS" ]]; then
           printf 'NIXCACHE_BUILD_SESSION=%s/nixcache-build\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
         fi
-
-    # 以下步骤由 actions/report/cost-steps.mjs 生成
-    - name: 汇总本阶段的匿名成本
-      id: cost
-      if: always() && inputs.operation == 'stop' && env.NIXCACHE_OBSERVE == 'true' && env.NIXCACHE_SYSTEM != ''
-      continue-on-error: true
-      shell: bash
-      env:
-        COST_STAGE: build
-      run: node "$GITHUB_ACTION_PATH/../report/cost.mjs" "$COST_STAGE"
-    - name: 保存用量核对依据
-      if: always() && steps.cost.outcome == 'success'
-      continue-on-error: true
-      uses: actions/upload-artifact@v7
-      with:
-        name: nixcache-cost-build-${{ env.NIXCACHE_SYSTEM }}-attempt-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/cost-build.json
-        retention-days: 30
-        if-no-files-found: warn
-    # 生成步骤结束

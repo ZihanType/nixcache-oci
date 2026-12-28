@@ -8,7 +8,6 @@ const rules = {
   finish: ['renewal', observe+" && steps.finish.outputs.retry != 'true'"],
   freeze: ["${{ inputs.retry == 'true' && 'restore' || 'freeze' }}", observe],
   gc: ['gc', "inputs.check-permissions != 'true'"],
-  proxy: ['build', "inputs.operation == 'stop' && "+observe+" && env.NIXCACHE_SYSTEM != ''"],
   report: ['inventory', "inputs.kind == 'inventory'"],
   verify: ['verify', observe],
 };

@@ -1,6 +1,7 @@
 //! 只有 age 密文进入私有配置仓库。备份口令始终由用户在本机输入。
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
 use std::io::{IsTerminal, stdin};
+
 use std::{
     env, fs,
     io::Write,
@@ -43,7 +44,7 @@ pub(super) fn ci() -> Result<Key> {
 }
 
 fn password(confirm: bool) -> Result<SecretString> {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
     if !stdin().is_terminal() {
         // macOS 无控制终端时用系统隐藏对话框，结果只进入此进程的匿名管道。
         let script = r#"on run argv
@@ -109,6 +110,12 @@ fn save(key: &Key) -> Result<()> {
 fn load() -> Result<Key> {
     let value = credentials::load(SERVICE, KEY_NAME)
         .map_err(|_| "无法访问本机密钥，请用 --backup 指定加密备份")?;
+    decode(&value)
+}
+
+pub(super) fn silent() -> Result<Key> {
+    let value = credentials::load_silently(SERVICE, KEY_NAME)
+        .map_err(|_| "无法无交互读取本机附件密钥，已停止")?;
     decode(&value)
 }
 

@@ -160,6 +160,10 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         Ok(manifest.to_json_string()?)
     }
 
+    pub fn initial_marker_digest(&self) -> Result<String, OciError> {
+        Ok(ContentDigest::from_bytes(Self::initial_marker()?.as_bytes()).to_string())
+    }
+
     pub async fn has_initial_marker(&self) -> Result<bool, OciError> {
         let Some(body) = self.get(INITIAL_MARKER).await? else {
             return Ok(false);

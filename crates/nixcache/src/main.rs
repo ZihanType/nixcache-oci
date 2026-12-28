@@ -27,7 +27,7 @@ use tracing_subscriber::fmt;
 static GLOBAL: MiMalloc = MiMalloc;
 
 #[cfg(feature = "test-ghcr")]
-use nixcache::publish::{Publication, Publisher, save_evidence};
+use nixcache::production::fixture;
 
 fn main() {
     #[cfg(unix)]
@@ -74,7 +74,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             | Commands::ReuseMode(_)
     );
     #[cfg(feature = "test-ghcr")]
-    let metadata = metadata || matches!(cli.command, Commands::Publish { .. });
+    let metadata = metadata || matches!(cli.command, Commands::SnapshotFixture { .. });
     if !metadata {
         fmt::init();
     }
@@ -110,11 +110,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Commands::Auth(args) => server::authenticate(args).await?,
         Commands::Cache(args) => server::clean(args)?,
         Commands::Artifact(command) => artifact::run(command)?,
-        Commands::Metadata { input_id_file } => {
-            let index = MetadataClient::from_actions(&input_id_file)?
-                .index()
-                .await?;
-            println!("{{\"entries\":{}}}", index.entries.len());
+        Commands::Metadata { oci } => {
+            let (repo, registry) = oci.resolve()?;
+            let index = server::list_index(&repo, &registry).await?;
+            println!("{{\"entries\":{}}}", index.len());
         }
         Commands::Usage(args) => usage::run(args).await?,
         Commands::Inventory {
@@ -156,28 +155,22 @@ async fn run() -> Result<(), Box<dyn Error>> {
             check_round(&input_id_file, diagnostics.as_deref()).await?;
         }
         #[cfg(feature = "test-ghcr")]
-        Commands::Publish {
-            input_id_file,
-            path,
-            official_evidence,
+        Commands::SnapshotFixture {
+            oci,
+            auth,
             signing,
+            path,
+            prepare_only,
         } => {
-            let publisher = Publisher::from_actions(&input_id_file, &signing).await?;
-            let state = publisher.publish(&path).await?;
-            let pending = matches!(state, Publication::Pending(_));
-            match state {
-                Publication::Published(published) => println!(
-                    "{{\"retained_at\":{},\"retain_until\":{}}}",
-                    published.retained_at, published.retain_until
-                ),
-                Publication::Official(official) | Publication::Pending(Some(official)) => {
-                    if let Some(path) = official_evidence {
-                        save_evidence(&path, &official)?;
-                    }
-                    println!("{{\"official\":true,\"pending\":{pending}}}");
-                }
-                Publication::Pending(None) => println!("{{\"pending\":true}}"),
-            }
+            let (repo, registry, credentials) = oci.authenticated(&auth).await?;
+            let oci = create_tokio_reqwest_client(
+                &registry,
+                &repo,
+                credentials,
+                true,
+                Default::default(),
+            )?;
+            fixture(&oci, &signing, path, prepare_only).await?;
         }
         #[cfg(unix)]
         Commands::Capture {
