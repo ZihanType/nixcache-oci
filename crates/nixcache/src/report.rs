@@ -4,6 +4,7 @@ mod simulate;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt::{self, Display, Formatter},
     fs, io,
     num::NonZeroU64,
     path::PathBuf,
@@ -44,12 +45,16 @@ pub enum ReportError {
     Json(#[from] JsonError),
     #[error("观测平台重复")]
     DuplicateSystem,
+    #[error("同一平台的同一路径有相互冲突的观测")]
+    ConflictingPath(StoreHash),
     #[error("观测尝试编号 {0} 晚于附件尝试编号 {1}")]
     FutureAttempt(RunAttempt, RunAttempt),
     #[error("观测未列出参与平台")]
     NoPlatforms,
     #[error("无法确定报告起始日期")]
     Date(#[from] ComponentRange),
+    #[error("{day} 的上传字节总量超过 u128 范围")]
+    UploadOverflow { day: String },
 }
 
 #[derive(Clone, Debug)]
@@ -127,12 +132,12 @@ impl<T: Serialize> Serialize for Group<T> {
     }
 }
 
-impl System {
-    fn label(self) -> &'static str {
-        match self {
+impl Display for System {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
             Self::Linux => "Linux",
             Self::Mac => "macOS",
-        }
+        })
     }
 }
 
@@ -156,9 +161,9 @@ enum Issue {
     #[error("{0} 缺少部分平台数据")]
     Platform(String),
     #[error("{day} {system} 缺少构建耗时")]
-    Timing { day: String, system: &'static str },
+    Timing { day: String, system: System },
     #[error("{day} {system} 缺少构建前基线")]
-    Baseline { day: String, system: &'static str },
+    Baseline { day: String, system: System },
     #[error("{0} 上传量仅为下限")]
     Uploads(String),
     #[error("{0} 存储盘点不完整")]
@@ -179,21 +184,18 @@ impl Serialize for Issue {
     }
 }
 
-#[derive(Deserialize)]
+#[must_use]
 struct Observation {
     purpose: Purpose,
     platforms: Vec<Platform>,
     missing: Vec<System>,
 }
 
-#[derive(Deserialize)]
 struct Platform {
     system: System,
-    paths: Vec<Item>,
+    paths: input::Paths,
     attempt: RunAttempt,
-    #[serde(default, deserialize_with = "input::present")]
     input: Option<InputHash>,
-    #[serde(default, deserialize_with = "input::present")]
     baseline: Option<BaselineHash>,
     timing: Option<Timing>,
 }
@@ -230,7 +232,7 @@ impl TryFrom<String> for BaselineHash {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Timing {
     build_ms: Option<u64>,
     finish_ms: Option<u64>,
@@ -239,7 +241,7 @@ struct Timing {
     latency_ms: Vec<u64>,
     unknown: u64,
 }
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 enum Source {
     Local,
@@ -261,12 +263,11 @@ enum Role {
     Probe,
 }
 
-#[derive(Deserialize)]
-#[serde(try_from = "input::PathRecord")]
+#[derive(PartialEq, Eq)]
 struct Item {
     id: StoreHash,
     role: Role,
-    bytes: u64,
+    bytes: NonZeroU64,
     source: Source,
     covered: bool,
     archive: Option<(NarDigest, NonZeroU64)>,
@@ -429,13 +430,12 @@ fn group(
         } else {
             issues.push(Issue::Timing {
                 day: day.into(),
-                system: system.label(),
+                system,
             });
         }
-        let mut seen = BTreeSet::new();
         let mut missing = false;
-        for p in &platform.paths {
-            if p.role == Role::Probe || !seen.insert(&p.id) {
+        for p in platform.paths.iter() {
+            if p.role == Role::Probe {
                 continue;
             }
             missing |= p.source == Source::Missing;
@@ -444,14 +444,14 @@ fn group(
                     let (paths, bytes) =
                         groups.entry((day.to_owned(), label, purpose)).or_default();
                     paths.add(p, 1);
-                    bytes.add(p, u128::from(p.bytes));
+                    bytes.add(p, u128::from(p.bytes.get()));
                 }
             }
         }
         if missing {
             issues.push(Issue::Baseline {
                 day: day.into(),
-                system: system.label(),
+                system,
             });
         }
     }
@@ -501,7 +501,7 @@ fn summarize(
     since: UtcDateTime,
     now: UtcDateTime,
     mut issues: Vec<Issue>,
-) -> Report {
+) -> Result<Report, ReportError> {
     let mut observations = Vec::new();
     let mut uploads = BTreeMap::new();
     let mut inventory = BTreeMap::new();
@@ -532,7 +532,12 @@ fn summarize(
                     bytes: 0,
                     complete: true,
                 });
-                item.bytes += bytes;
+                item.bytes =
+                    item.bytes
+                        .checked_add(bytes)
+                        .ok_or_else(|| ReportError::UploadOverflow {
+                            day: item.day.clone(),
+                        })?;
                 item.complete &= complete;
             }
             Record::Inventory { bytes, complete } => {
@@ -576,7 +581,7 @@ fn summarize(
             bytes: bytes.into(),
         })
         .collect();
-    Report {
+    Ok(Report {
         start: local_day(since),
         end: local_day(now),
         reuse,
@@ -585,7 +590,7 @@ fn summarize(
         inventory: inventory.into_values().collect(),
         timing: samples.timing,
         issues,
-    }
+    })
 }
 
 fn percent(value: Option<f64>) -> String {
@@ -609,7 +614,7 @@ pub async fn run(args: ReportArgs, ctx: &Inputs) -> Result<(), BuilderError> {
     .map_err(ReportError::Date)?;
     let mut issues = Vec::new();
     let rows = input::actions(&args, since, &mut issues, ctx).await?;
-    let mut report = summarize(rows, args.kind, since, now, issues);
+    let mut report = summarize(rows, args.kind, since, now, issues)?;
     let mut check = |label: &'static str, days: usize| {
         if days < usize::from(args.days) {
             report.issues.push(Issue::Coverage {

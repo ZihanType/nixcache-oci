@@ -1,18 +1,21 @@
 //! 只下载统计附件。上传报告跨尝试累计，盘点和观测独立记录每轮结果。
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fs,
     num::NonZeroU64,
 };
 
 use futures_util::{StreamExt, stream};
 use nixcache_core::{NarDigest, RunAttempt, RunId, StoreHash, json::from_slice, timestamp};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, de::IgnoredAny};
 use tempfile::tempdir;
 use time::UtcDateTime;
 use tokio::process::Command;
 
-use super::{Issue, Item, Kind, Observation, Record, ReportArgs, ReportError, Role, Row, Source};
+use super::{
+    BaselineHash, InputHash, Issue, Item, Kind, Observation, Platform, Purpose as SamplePurpose,
+    Record, ReportArgs, ReportError, Role, Row, Source, System, Timing,
+};
 use crate::{
     BuilderError,
     artifact::{Purpose, ReportKey},
@@ -30,10 +33,11 @@ where
 }
 
 #[derive(Deserialize)]
-pub(super) struct PathRecord {
+#[serde(deny_unknown_fields)]
+struct PathRecord {
     id: StoreHash,
     role: Role,
-    bytes: u64,
+    bytes: NonZeroU64,
     source: Source,
     covered: bool,
     #[serde(default, deserialize_with = "present")]
@@ -140,6 +144,7 @@ impl TryFrom<String> for Measured {
     }
 }
 
+// 上传量与盘点仅投影采集时间、总字节和完整性。其余作业明细由各自报告负责。
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UploadReport {
@@ -164,11 +169,99 @@ struct Inventory {
     complete: bool,
 }
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SampleReport {
     measured_at: Measured,
-    #[serde(flatten)]
-    observation: Observation,
+    purpose: SamplePurpose,
+    platforms: Vec<PlatformRecord>,
+    missing: Vec<System>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlatformRecord {
+    system: System,
+    paths: Vec<PathRecord>,
+    attempt: RunAttempt,
+    #[serde(default, deserialize_with = "present")]
+    input: Option<InputHash>,
+    #[serde(default, deserialize_with = "present")]
+    baseline: Option<BaselineHash>,
+    timing: Option<Timing>,
+    // performance 属于 Action 生成的独立性能报告，历史统计只消费上面的计时与路径。
+    #[serde(rename = "performance")]
+    _performance: Option<IgnoredAny>,
+}
+
+/// 去重仅限单个平台的本次观测。两个统计不能分别挑选冲突记录。
+#[must_use]
+pub(super) struct Paths(Vec<Item>);
+
+impl Paths {
+    pub(super) fn iter(&self) -> std::slice::Iter<'_, Item> {
+        self.0.iter()
+    }
+}
+
+impl TryFrom<Vec<PathRecord>> for Paths {
+    type Error = ReportError;
+    fn try_from(records: Vec<PathRecord>) -> Result<Self, Self::Error> {
+        let mut paths = BTreeMap::new();
+        for record in records {
+            let item = Item::try_from(record)?;
+            match paths.entry(item.id.clone()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(item);
+                }
+                Entry::Occupied(slot) if slot.get() != &item => {
+                    return Err(ReportError::ConflictingPath(item.id));
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
+        Ok(Self(paths.into_values().collect()))
+    }
+}
+
+impl SampleReport {
+    fn into_row(self, run: RunId, attempt: RunAttempt) -> Result<Row, ReportError> {
+        let mut systems = BTreeSet::new();
+        for &system in &self.missing {
+            if !systems.insert(system) {
+                return Err(ReportError::DuplicateSystem);
+            }
+        }
+        let mut platforms = Vec::new();
+        for record in self.platforms {
+            if record.attempt > attempt {
+                return Err(ReportError::FutureAttempt(record.attempt, attempt));
+            }
+            if !systems.insert(record.system) {
+                return Err(ReportError::DuplicateSystem);
+            }
+            platforms.push(Platform {
+                system: record.system,
+                paths: record.paths.try_into()?,
+                attempt: record.attempt,
+                input: record.input,
+                baseline: record.baseline,
+                timing: record.timing,
+            });
+        }
+        if systems.is_empty() {
+            return Err(ReportError::NoPlatforms);
+        }
+        Ok(Row {
+            at: self.measured_at.0,
+            run,
+            attempt,
+            record: Record::Observation(Observation {
+                purpose: self.purpose,
+                platforms,
+                missing: self.missing,
+            }),
+        })
+    }
 }
 
 pub(super) fn parse(
@@ -202,30 +295,7 @@ pub(super) fn parse(
                 },
             )
         }
-        File::Observation => {
-            let SampleReport {
-                measured_at,
-                observation,
-            } = from_slice(bytes)?;
-            let mut systems = BTreeSet::new();
-            for &system in &observation.missing {
-                if !systems.insert(system) {
-                    return Err(ReportError::DuplicateSystem);
-                }
-            }
-            for platform in &observation.platforms {
-                if platform.attempt > attempt {
-                    return Err(ReportError::FutureAttempt(platform.attempt, attempt));
-                }
-                if !systems.insert(platform.system) {
-                    return Err(ReportError::DuplicateSystem);
-                }
-            }
-            if systems.is_empty() {
-                return Err(ReportError::NoPlatforms);
-            }
-            (measured_at, Record::Observation(observation))
-        }
+        File::Observation => return from_slice::<SampleReport>(bytes)?.into_row(run, attempt),
     };
     Ok(Row {
         at,

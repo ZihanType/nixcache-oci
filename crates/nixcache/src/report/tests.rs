@@ -9,7 +9,7 @@ fn at(day: i64) -> UtcDateTime {
     timestamp::parse("2026-11-30T16:01:00Z").unwrap() + Duration::days(day)
 }
 
-fn row(day: i64, purpose: &str, paths: &str) -> Result<Row, ReportError> {
+pub(super) fn row(day: i64, purpose: &str, paths: &str) -> Result<Row, ReportError> {
     let date = timestamp::precise_z(at(day));
     let input = "a".repeat(64);
     let baseline = "b".repeat(64);
@@ -48,7 +48,7 @@ fn weighted_groups_exclude_probe_and_local_but_keep_unknown() {
         let probe = item(2, "probe", "probe", 10, false);
         row(0, purpose, &format!("{path},{path},{probe}")).unwrap()
     });
-    let report = summarize(rows.into(), Kind::Reuse, at(0), at(1), Vec::new());
+    let report = summarize(rows.into(), Kind::Reuse, at(0), at(1), Vec::new()).unwrap();
     let all = report
         .reuse
         .iter()
@@ -88,7 +88,7 @@ fn history_separates_sources_and_anonymizes_comparable_samples() {
         .collect::<Vec<_>>()
         .join(",");
     let rows = (0..2).map(|_| row(0, "regular", &paths).unwrap()).collect();
-    let data = summarize(rows, Kind::Overview, at(0), at(1), Vec::new());
+    let data = summarize(rows, Kind::Overview, at(0), at(1), Vec::new()).unwrap();
     let counts = &data.reuse[0].paths.counts;
     assert_eq!(counts.private, 8);
     assert_eq!(counts.covered, 4);
@@ -123,7 +123,7 @@ fn unknown_is_valid_but_undefined_source_cannot_complete_fourteen_days() {
             .collect();
         let mut issues = Vec::new();
         let rows = collect(jobs, &mut issues);
-        let report = summarize(rows, Kind::Overview, at(0), at(14), issues);
+        let report = summarize(rows, Kind::Overview, at(0), at(14), issues).unwrap();
         if invalid {
             assert!(matches!(
                 report.issues.as_slice(),
@@ -152,6 +152,8 @@ fn duplicate_and_contradictory_fields_are_rejected() {
         raw.replace("\"build\"", "\"probe\""),
         raw.replace("\"refs\"", "\"stored\":1,\"refs\""),
         raw.replace("\"private\"", "null"),
+        raw.replace("\"refs\"", "\"extra\":true,\"refs\""),
+        raw.replace("\"bytes\":10", "\"bytes\":0"),
     ] {
         assert!(row(0, "regular", &bad).is_err());
     }
@@ -167,7 +169,7 @@ fn uploads_sum_and_last_inventory_wins_without_mistaking_missing_for_zero() {
         (File::Inventory,r#"{"measuredAt":"2026-12-01T00:21:00Z","inventory":{"totalBytes":20,"complete":true}}"#),
         (File::Inventory,r#"{"measuredAt":"2026-12-01T00:20:00Z","inventory":{"totalBytes":22,"complete":true}}"#),
     ].map(|(file,raw)|parse(raw.as_bytes(),file,run,attempt).unwrap());
-    let data = summarize(rows.into(), Kind::Uploads, at(0), at(1), Vec::new());
+    let data = summarize(rows.into(), Kind::Uploads, at(0), at(1), Vec::new()).unwrap();
     assert_eq!(data.uploads[0].bytes, 15);
     assert!(!data.uploads[0].complete);
     assert_eq!(data.inventory[0].bytes, 20);
@@ -186,4 +188,90 @@ fn comparable_hashes_must_be_canonical() {
             Err(ReportError::InvalidHash)
         ));
     }
+}
+
+#[test]
+fn conflicting_paths_disqualify_the_attachment_in_either_order() {
+    let a = item(1, "private", "build", 10, true);
+    let b = item(1, "unknown", "build", 55, false);
+    for paths in [format!("{a},{b}"), format!("{b},{a}")] {
+        let jobs = (0..14)
+            .map(|day| {
+                (
+                    File::Observation,
+                    row(day, "regular", if day == 1 { &paths } else { &a }),
+                )
+            })
+            .collect();
+        let mut issues = Vec::new();
+        let rows = collect(jobs, &mut issues);
+        let report = summarize(rows, Kind::Overview, at(0), at(14), issues).unwrap();
+        assert_eq!(report.timing.len(), 13);
+        assert!(report.retention.is_empty());
+        assert!(matches!(
+            report.issues.as_slice(),
+            [
+                Issue::Attachment {
+                    index: 2,
+                    source: ReportError::ConflictingPath(_),
+                    ..
+                },
+                Issue::Insufficient
+            ]
+        ));
+        assert!(!to_string(&report).unwrap().contains(&format!("{:032}", 1)));
+    }
+}
+
+#[test]
+fn deduplicates_only_within_a_platform_before_reuse_and_replay() {
+    #[derive(Deserialize)]
+    struct Totals {
+        requests: u64,
+    }
+    let a = item(1, "private", "build", 10, true).replace(
+        "\"refs\"",
+        &format!(r#""archive":"sha256:{}","stored":8,"refs""#, "a".repeat(64)),
+    );
+    let platform = |name: &str| {
+        format!(
+            r#"{{"system":"{name}","attempt":1,"paths":[{a},{a}],"performance":{{"scenario":"hit"}}}}"#
+        )
+    };
+    let linux = platform("x86_64-linux");
+    let mac = platform("aarch64-darwin");
+    for (records, expected) in [(linux.clone(), 14_u64), (format!("{linux},{mac}"), 28)] {
+        let rows=(0..14).map(|day|{
+            let date=timestamp::precise_z(at(day));
+            let raw=format!(r#"{{"measuredAt":"{date}","purpose":"regular","missing":[],"platforms":[{records}]}}"#);
+            parse(raw.as_bytes(),File::Observation,RunId::try_from(9).unwrap(),RunAttempt::try_from(1).unwrap()).unwrap()
+        }).collect();
+        let report = summarize(rows, Kind::Overview, at(0), at(14), vec![]).unwrap();
+        let simulation: Totals = from_str(&to_string(&report.retention[0]).unwrap()).unwrap();
+        let reuse = report
+            .reuse
+            .iter()
+            .filter(|g| g.purpose == Group::All && g.platform == Group::All)
+            .map(|g| g.paths.counts.needed)
+            .sum::<u128>();
+        assert_eq!(reuse, u128::from(expected));
+        assert_eq!(simulation.requests, expected);
+    }
+}
+
+#[test]
+fn upload_totals_cannot_wrap_around() {
+    let rows = [u128::MAX, 1].map(|bytes| Row {
+        at: at(0),
+        run: RunId::try_from(5).unwrap(),
+        attempt: RunAttempt::try_from(2).unwrap(),
+        record: Record::Uploads {
+            bytes,
+            complete: true,
+        },
+    });
+    assert!(matches!(
+        summarize(rows.into(), Kind::Uploads, at(0), at(1), Vec::new()),
+        Err(ReportError::UploadOverflow { day }) if day == "2026-12-01"
+    ));
 }

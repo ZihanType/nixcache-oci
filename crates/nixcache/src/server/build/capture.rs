@@ -38,7 +38,7 @@ use super::{
     stream::Summary,
     upload::{
         ArchiveSize::{self, Large, Small},
-        Candidate, Prepared,
+        Prepared,
     },
 };
 use crate::{
@@ -427,13 +427,15 @@ async fn reuse<'a>(
             }
         };
         if let Some(Some(state)) = previous {
-            let valid = match &state.candidate {
-                Candidate::Private(stored) => {
+            let valid = match &state {
+                Prepared::Private {
+                    candidate: stored, ..
+                } => {
                     LiveIndex::matches(&stored.entry, &expected)
                         && (stored.staged
                             || current.map(|entry| entry.as_ref()) == Some(&stored.entry))
                 }
-                Candidate::Official { proof, .. } => {
+                Prepared::Official { proof, .. } => {
                     matches!(evidence, Some(Evidence::Official(_)) | None)
                         && proof
                             .verify()
@@ -568,8 +570,8 @@ async fn reconcile_all(
             continue;
         };
         order.complete(id);
-        match &state.candidate {
-            Candidate::Private(candidate) if candidate.staged => {
+        match &state {
+            Prepared::Private { candidate, .. } if candidate.staged => {
                 let hash = item.store_hash().ok_or(BuildError::InvalidPath)?;
                 if roles[id] == Role::Sibling {
                     failure.sibling_candidates.push(item.path.clone());
@@ -577,14 +579,14 @@ async fn reconcile_all(
                 }
                 report.remote.push(hash);
             }
-            Candidate::Official { queried: true, .. } => {
+            Prepared::Official { queried: true, .. } => {
                 // 失败平台没有回执可供对照，需要留下这次实际补齐的依赖全名。
                 failure.official_lookups.push(item.path.clone());
                 let hash = item.store_hash().ok_or(BuildError::InvalidPath)?;
                 report.official_lookups.push(hash.clone());
                 report.remote.push(hash);
             }
-            Candidate::Private(_) | Candidate::Official { queried: false, .. } => {}
+            Prepared::Private { .. } | Prepared::Official { queried: false, .. } => {}
         }
         states.insert(item.path.clone(), state);
     }
@@ -618,12 +620,15 @@ fn collect_outcomes(
         let state = states
             .remove(&item.path)
             .ok_or(BuildError::MissingOutcome)?;
-        let outcome = match state.candidate {
-            Candidate::Official { proof, .. } => {
+        let outcome = match state {
+            Prepared::Official { proof, .. } => {
                 item.set_signatures(vec![proof.signature.clone()]);
                 PathOutcome::Official
             }
-            Candidate::Private(stored) => {
+            Prepared::Private {
+                candidate: stored,
+                sent,
+            } => {
                 let expected = content(item)?;
                 let covered = index.covered(&hash, &expected);
                 baseline.insert(
@@ -636,7 +641,7 @@ fn collect_outcomes(
                         served: index.delivered(&hash, &stored.entry),
                     },
                 );
-                let outcome = if state.sent {
+                let outcome = if sent {
                     PathOutcome::Uploaded(Box::new(stored.entry.clone()))
                 } else {
                     PathOutcome::Reused

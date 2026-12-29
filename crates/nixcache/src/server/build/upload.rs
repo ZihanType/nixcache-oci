@@ -57,18 +57,17 @@ impl ArchiveSize {
     }
 }
 
-pub(super) enum Candidate {
-    Private(Box<PrivateCandidate>),
+#[must_use]
+pub(super) enum Prepared {
+    Private {
+        candidate: Box<PrivateCandidate>,
+        sent: bool,
+    },
     Official {
         proof: OfficialEvidence,
         // 只标记收尾时实际补查成功的依赖，用于加密诊断。
         queried: bool,
     },
-}
-
-pub(super) struct Prepared {
-    pub(super) candidate: Candidate,
-    pub(super) sent: bool,
 }
 
 pub(super) enum Failure {
@@ -196,8 +195,8 @@ impl Uploader {
                         .sizes(entry.nar_size, item.nar_size),
                 ));
             }
-            return Ok(Prepared {
-                candidate: Candidate::Private(Box::new(PrivateCandidate {
+            return Ok(Prepared::Private {
+                candidate: Box::new(PrivateCandidate {
                     manifest_digest: entry
                         .manifest
                         .as_ref()
@@ -206,7 +205,7 @@ impl Uploader {
                         .clone(),
                     entry: entry.as_ref().clone(),
                     staged: false,
-                })),
+                }),
                 sent: false,
             });
         }
@@ -253,10 +252,7 @@ impl Uploader {
                         .sizes(proof.nar_size, item.nar_size),
                 ));
             }
-            return Ok(Prepared {
-                candidate: Candidate::Official { proof, queried },
-                sent: false,
-            });
+            return Ok(Prepared::Official { proof, queried });
         }
         let slots = match ArchiveSize::of(item) {
             Large => &self.large,
@@ -308,12 +304,12 @@ impl Uploader {
                 ServerCause::ContentConflict,
             )));
         }
-        Ok(Prepared {
-            candidate: Candidate::Private(Box::new(PrivateCandidate {
+        Ok(Prepared::Private {
+            candidate: Box::new(PrivateCandidate {
                 entry: exported.index_entry,
                 manifest_digest: exported.manifest_digest,
                 staged: true,
-            })),
+            }),
             sent: attempts.sent(),
         })
     }

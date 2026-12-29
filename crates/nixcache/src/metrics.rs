@@ -60,6 +60,10 @@ enum Problem {
     },
     #[error("第 {0} 行计量版本无效")]
     Version(usize),
+    #[error("第 {0} 行时间顺序无效")]
+    TimeOrder(usize),
+    #[error("第 {0} 行分块与实际字节数不符")]
+    TimelineSize(usize),
     #[error("第 {0} 行缺少请求体身份")]
     Identity(usize),
     #[error("第 {0} 行请求编号重复或顺序无效")]
@@ -194,7 +198,7 @@ impl TryFrom<String> for RequestId {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "event", rename_all = "lowercase")]
+#[serde(tag = "event", rename_all = "lowercase", deny_unknown_fields)]
 enum Event {
     Journal {
         version: u32,
@@ -206,6 +210,7 @@ enum Event {
     End {
         id: RequestId,
         body_bytes: u64,
+        timeline: Vec<(u64, u64)>,
     },
 }
 
@@ -239,7 +244,11 @@ fn journal(
         };
         match event {
             Event::Journal { version: 1 } => initialized = true,
-            Event::Journal { .. } => issues.push(Problem::Version(line)),
+            Event::Journal { .. } => {
+                initialized = false;
+                issues.push(Problem::Version(line));
+            }
+            _ if !initialized => issues.push(Problem::Order(line)),
             Event::Begin { id, object } => {
                 if objects.is_some() && object.is_none() {
                     issues.push(Problem::Identity(line));
@@ -250,7 +259,22 @@ fn journal(
                     issues.push(Problem::Order(line));
                 }
             }
-            Event::End { id, body_bytes } => {
+            Event::End {
+                id,
+                body_bytes,
+                timeline,
+            } => {
+                // 与 capture/sample.mjs 使用相同的分块约束。损坏请求不能贡献上传字节。
+                if !timeline.is_sorted_by_key(|&(at, _)| at) {
+                    issues.push(Problem::TimeOrder(line));
+                    continue;
+                }
+                if timeline.iter().map(|&(_, n)| u128::from(n)).sum::<u128>()
+                    != u128::from(body_bytes)
+                {
+                    issues.push(Problem::TimelineSize(line));
+                    continue;
+                }
                 let Some(request @ Request::Started { .. }) = requests.get_mut(&id) else {
                     issues.push(Problem::Order(line));
                     continue;
@@ -546,12 +570,36 @@ mod tests {
     }
 
     #[test]
+    fn rejects_extensions_corrupt_timelines_and_unknown_versions() {
+        let data = br#"{"event":"journal","version":1,"extra":true}
+{"event":"journal","version":2}
+{"event":"begin","id":"bad"}
+{"event":"journal","version":1}
+{"event":"begin","id":"a"}
+{"event":"end","id":"a","body_bytes":2,"timeline":[[2,1],[1,1]]}
+{"event":"end","id":"a","body_bytes":0,"timeline":[[1,18446744073709551615],[2,1]]}
+{"event":"end","id":"a","body_bytes":2,"timeline":[[1,1],[2,1]]}"#;
+        let (total, issues) = journal(data, None);
+        assert_eq!(total, 2);
+        assert!(matches!(
+            issues.as_slice(),
+            [
+                Problem::Record { line: 1, .. },
+                Problem::Version(2),
+                Problem::Order(3),
+                Problem::TimeOrder(6),
+                Problem::TimelineSize(7)
+            ]
+        ));
+    }
+
+    #[test]
     fn retries_and_truncated_records() {
         let data = br#"{"event":"journal","version":1}
 {"event":"begin","id":"first"}
-{"event":"end","id":"first","body_bytes":12}
+{"event":"end","id":"first","body_bytes":12,"timeline":[[20,12]]}
 {"event":"begin","id":"retry"}
-{"event":"end","id":"retry","body_bytes":25}"#;
+{"event":"end","id":"retry","body_bytes":25,"timeline":[[20,25]]}"#;
         let (bytes, issues) = journal(data, None);
         assert_eq!(bytes, 37);
         assert!(issues.is_empty());
@@ -571,7 +619,7 @@ mod tests {
 {"event":"begin","id":"first"}
 {"event":"begin","id":"second"}
 {"event":"end","id":"first","body_bytes":2,"body_bytes":20}
-{"event":"end","id":"second","body_bytes":4}
+{"event":"end","id":"second","body_bytes":4,"timeline":[[20,4]]}
 {"event":"future","id":"private-name"}"#;
         let (bytes, issues) = journal(data, None);
         assert_eq!(bytes, 4);

@@ -31,7 +31,7 @@ fn replay(rows: &[(UtcDateTime, Observation)], runtime: i64, build: i64) -> Simu
     let mut end = 0u128;
     let mut sum = 0u128;
     for (now, observation) in rows {
-        let paths = observation.platforms.iter().flat_map(|p| &p.paths);
+        let paths = observation.platforms.iter().flat_map(|p| p.paths.iter());
         // 各平台同时读取旧快照，先核对可复用路径，再更新本轮全部用途。
         for p in paths.clone().filter(|p| {
             p.role != Role::Probe
@@ -114,17 +114,17 @@ pub(super) fn compare(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Record, tests::row};
     use super::*;
-    use nixcache_core::json::from_str;
 
     #[test]
     fn replay_keeps_shared_dependencies_without_double_counting() {
         let now = UtcDateTime::now();
         let observation = |paths: &str| {
-            let raw = format!(
-                r#"{{"purpose":"regular","missing":[],"platforms":[{{"system":"x86_64-linux","attempt":1,"paths":[{paths}]}}]}}"#
-            );
-            from_str::<Observation>(&raw).unwrap()
+            let Record::Observation(value) = row(0, "regular", paths).unwrap().record else {
+                unreachable!()
+            };
+            value
         };
         let path = |id: u32, role: &str, dependency: u32| {
             format!(

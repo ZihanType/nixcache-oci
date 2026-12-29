@@ -1,4 +1,6 @@
 Status: ready-for-agent
+Resolution: resolved
+Resolved on: 2026-12-29
 
 # 统一历史观测的路径去重与计量解析
 
@@ -13,3 +15,5 @@ Status: ready-for-agent
 ## Comments
 
 见[规格](../spec.md)与[类型约束](../../../docs/adr/0041-typed-values-and-errors.md)。
+
+同平台重复 14 天的样本，复用和回放各计 14 次。另一平台独立请求后各计 28 次。冲突交换顺序仍拒绝整份附件，其他 13 天保留。计量核对版本、事件顺序和时间分块，上传日志只从实际结果生成。上传量、盘点只投影时间、总量、完整性，观测中的 performance 由 Action 独立消费。见 [报表测试](../../../crates/nixcache/src/report/tests.rs)与[计量测试](../../../crates/nixcache/src/metrics.rs)。

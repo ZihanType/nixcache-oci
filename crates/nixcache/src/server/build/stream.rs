@@ -9,7 +9,7 @@ use std::{
 
 use futures_util::{StreamExt, stream};
 use nixcache_core::NarDigest;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::to_vec;
 use tokio::{
     sync::mpsc::{Receiver, Sender, channel, error::TrySendError},
@@ -22,12 +22,12 @@ use super::{
     now,
     upload::{
         ArchiveSize::{self, Large, Small},
-        Candidate, Failure, Prepared, Uploader,
+        Failure, Prepared, Uploader,
     },
 };
 use crate::nix::{STORE_PATH_BATCH_SIZE, diagnostic::Cause, exporter::ExportPhase};
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Summary {
     pub(super) started_at_ms: u128,
@@ -42,7 +42,7 @@ pub(super) struct Summary {
     official: usize,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 enum Outcome {
     Prepared,
@@ -51,20 +51,54 @@ enum Outcome {
     Rejected,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+// 进程内只保留实际裁定。上传时间、摘要和日志标签从同一次裁定派生。
 struct Record {
     built: bool,
     path: String,
     covered: bool,
     observed_at_ms: u128,
     started_at_ms: u128,
-    uploaded_at_ms: Option<u128>,
     finished_at_ms: u128,
-    uploaded: Option<NarDigest>,
+    result: Result<Prepared, Failure>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LogEntry<'a> {
+    built: bool,
+    path: &'a str,
+    covered: bool,
+    observed_at_ms: u128,
+    started_at_ms: u128,
+    finished_at_ms: u128,
+    uploaded_at_ms: Option<u128>,
+    uploaded: Option<&'a NarDigest>,
     outcome: Outcome,
-    #[serde(skip)]
-    confirmed: Option<Prepared>,
+}
+
+impl Record {
+    fn log(&self) -> LogEntry<'_> {
+        let (outcome, uploaded) = match &self.result {
+            Ok(Prepared::Private { candidate, sent }) => (
+                Outcome::Prepared,
+                sent.then_some(&candidate.entry.nar_digest),
+            ),
+            Ok(Prepared::Official { .. }) => (Outcome::Official, None),
+            Err(Failure::Retry) => (Outcome::Deferred, None),
+            Err(Failure::Reject) => (Outcome::Rejected, None),
+        };
+        LogEntry {
+            built: self.built,
+            path: &self.path,
+            covered: self.covered,
+            observed_at_ms: self.observed_at_ms,
+            started_at_ms: self.started_at_ms,
+            finished_at_ms: self.finished_at_ms,
+            uploaded_at_ms: uploaded.map(|_| self.finished_at_ms),
+            uploaded,
+            outcome,
+        }
+    }
 }
 
 fn append(file: &mut File, data: &impl Serialize) -> Result<(), ProxyError> {
@@ -76,10 +110,14 @@ fn append(file: &mut File, data: &impl Serialize) -> Result<(), ProxyError> {
 async fn record(mut entries: Receiver<Record>, mut file: File) -> Result<Summary, ProxyError> {
     let mut summary = Summary::default();
     while let Some(entry) = entries.recv().await {
-        append(&mut file, &entry)?;
+        let log = entry.log();
+        append(&mut file, &log)?;
+        let outcome = log.outcome;
         // 保留没有成功裁定的尝试，用于区分补漏与首次登记已有路径。
-        summary.attempts.insert(entry.path.clone(), entry.confirmed);
-        match entry.outcome {
+        summary
+            .attempts
+            .insert(entry.path.clone(), entry.result.ok());
+        match outcome {
             Outcome::Deferred => summary.deferred += 1,
             Outcome::Rejected => {
                 summary.rejected_paths.insert(entry.path);
@@ -184,34 +222,35 @@ fn outcome(
     started_at_ms: u128,
     result: Result<Prepared, Failure>,
 ) -> Result<Record, ProxyError> {
-    let mut uploaded = None;
-    let outcome = match &result {
-        Ok(Prepared {
-            candidate: Candidate::Private(stored),
-            sent,
-        }) => {
-            if *sent {
-                uploaded = Some(stored.entry.nar_digest.clone());
-            }
-            Outcome::Prepared
-        }
-        Ok(Prepared {
-            candidate: Candidate::Official { .. },
-            ..
-        }) => Outcome::Official,
-        Err(Failure::Retry) => Outcome::Deferred,
-        Err(Failure::Reject) => Outcome::Rejected,
-    };
     Ok(Record {
         built: event.built,
         path: event.item.path.clone(),
         observed_at_ms: event.observed_at_ms,
         covered: event.covered,
         started_at_ms,
-        uploaded_at_ms: uploaded.as_ref().map(|_| now()).transpose()?,
-        uploaded,
         finished_at_ms: now()?,
-        outcome,
-        confirmed: result.ok(),
+        result,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn an_unsuccessful_attempt_never_records_an_upload() {
+        for failure in [Failure::Reject, Failure::Retry] {
+            let record = Record {
+                built: true,
+                path: format!("/nix/store/{}-example", "0".repeat(32)),
+                covered: false,
+                observed_at_ms: 1,
+                started_at_ms: 2,
+                finished_at_ms: 3,
+                result: Err(failure),
+            };
+            let log = record.log();
+            assert!(matches!(log.outcome, Outcome::Deferred | Outcome::Rejected));
+            assert!(log.uploaded.is_none() && log.uploaded_at_ms.is_none());
+        }
+    }
 }
