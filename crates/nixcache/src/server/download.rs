@@ -1,5 +1,5 @@
 //! 大归档按范围重试并顺序交付。每个待交付分段都占一个全局名额。
-use std::{sync::Arc, time::Duration};
+use std::{fmt, num::NonZeroU64, sync::Arc, time::Duration};
 
 use axum::http::{HeaderMap, StatusCode, header::RANGE};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -9,6 +9,7 @@ use nixcache_core::{NarDigest, signature::nix32};
 use nixcache_ghcr::{OciClient, OciError, ReqwestTransport, range::validate_partial};
 use reqwest::Client;
 use ring::digest::{Context, SHA256};
+use thiserror::Error;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     task::spawn_blocking,
@@ -30,6 +31,44 @@ const GLOBAL: usize = 16;
 // 故障最多再试五次，沿用注册表读取的超时，先等 250 ms 再逐次翻倍。
 const RETRIES: u32 = 5;
 const TIMEOUT: Duration = Duration::from_secs(120);
+
+/// 私有索引和上游 URL 使用不同摘要编码。比较和残片目录统一使用规范的 Nix base32。
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[must_use]
+pub(super) struct ArchiveHash(String);
+impl ArchiveHash {
+    pub(super) fn parse(text: &str) -> Option<Self> {
+        nix32(text).map(Self)
+    }
+    pub(super) fn from_directory(text: &str) -> Option<Self> {
+        Self::parse(&format!("sha256:{text}")).filter(|hash| hash.0 == text)
+    }
+}
+impl fmt::Display for ArchiveHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// 只在注册表已返回 BlobNotFound 时构造，保留来源供诊断。
+#[derive(Debug, Error)]
+#[error("注册表缺少归档")]
+pub(super) struct MissingBlob(#[source] OciError);
+
+#[derive(Debug, Error)]
+#[error("预期 {expected} 字节，收到 {actual} 字节")]
+pub(super) struct LengthMismatch {
+    expected: u64,
+    actual: u64,
+}
+impl LengthMismatch {
+    fn between(expected: u64, actual: u64) -> Option<Self> {
+        (expected != actual).then_some(Self { expected, actual })
+    }
+    pub(super) fn is_short(&self) -> bool {
+        self.actual < self.expected
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Downloads {
@@ -88,9 +127,8 @@ impl PartError {
             | Self::OfficialBody(_)
             | Self::Status(_)
             | Self::PartialHeaders(_)
-            | Self::TotalChanged { .. }
-            | Self::ShortPart { .. }
-            | Self::LongPart { .. } => Disposition::Retry(ProxyIndexError::Unavailable),
+            | Self::TotalChanged(_)
+            | Self::PartLength(_) => Disposition::Retry(ProxyIndexError::Unavailable),
         }
     }
 }
@@ -111,9 +149,7 @@ impl DownloadError {
             Self::Slot(_) | Self::Probe(_) | Self::DigestEncoding | Self::UnexpectedFull { .. } => {
                 Disposition::Unavailable
             }
-            Self::ShortArchive { .. } | Self::LongArchive { .. } | Self::DigestMismatch { .. } => {
-                Disposition::Integrity
-            }
+            Self::ArchiveLength(_) | Self::DigestMismatch { .. } => Disposition::Integrity,
         }
     }
 }
@@ -133,6 +169,7 @@ impl Source {
                     Ok(response) => response,
                     // 后续分段也要刷新。若已交付响应头，只能中断当前流，下次请求按新索引处理。
                     Err(missing @ OciError::BlobNotFound { .. }) => {
+                        let missing = MissingBlob(missing);
                         return Err(match index.confirm_missing(name).await {
                             Ok(()) => PartError::Removed(missing),
                             Err(reason) => PartError::ConfirmMissing { missing, reason },
@@ -188,28 +225,19 @@ async fn collect(
         other => return Err(PartError::Status(other)),
     }
     let actual = validate_partial(request, headers).map_err(PartError::PartialHeaders)?;
-    if actual != total {
-        return Err(PartError::TotalChanged {
-            expected: total,
-            actual,
-        });
+    if let Some(mismatch) = LengthMismatch::between(total, actual) {
+        return Err(PartError::TotalChanged(mismatch));
     }
     let mut data = Vec::with_capacity(len as usize);
     while let Some(chunk) = stream.try_next().await? {
         let actual = data.len() as u64 + chunk.len() as u64;
-        if actual > len {
-            return Err(PartError::LongPart {
-                expected: len,
-                actual,
-            });
+        if let Some(mismatch) = LengthMismatch::between(len, actual).filter(|m| !m.is_short()) {
+            return Err(PartError::PartLength(mismatch));
         }
         data.extend_from_slice(&chunk);
     }
-    if data.len() as u64 != len {
-        return Err(PartError::ShortPart {
-            expected: len,
-            actual: data.len() as u64,
-        });
+    if let Some(mismatch) = LengthMismatch::between(len, data.len() as u64) {
+        return Err(PartError::PartLength(mismatch));
     }
     Ok(Payload::Range(data.into()))
 }
@@ -281,13 +309,14 @@ impl Downloads {
     pub(super) async fn stream(
         &self,
         source: Source,
-        expected: String,
-        total: u64,
+        expected: ArchiveHash,
+        size: NonZeroU64,
         progress: impl Fn(u64) + Send + 'static,
     ) -> Result<DownloadStream, DownloadError> {
+        let total = size.get();
         let archive = if let Some(store) = self.store.clone() {
             let key = expected.clone();
-            match spawn_blocking(move || store.reserve(&key, total)).await {
+            match spawn_blocking(move || store.reserve(&key, size)).await {
                 Ok(Ok(Some(archive))) => Some(Arc::new(archive)),
                 Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
                     warn!("无法预留残片空间或归档忙，本次仅用进程内存");
@@ -367,7 +396,7 @@ impl Downloads {
 
 fn verified_stream(
     parts: impl Stream<Item = Result<Bytes, DownloadError>> + Send + 'static,
-    expected: String,
+    expected: ArchiveHash,
     total: u64,
     archive: Option<Arc<Archive>>,
     progress: impl Fn(u64) + Send + 'static,
@@ -378,26 +407,21 @@ fn verified_stream(
     let end = stream::once(async { Ok(None) });
     let verified = parts.map_ok(Some).chain(end).map(move |result| {
         let Some(data) = result? else {
-            return if delivered == total {
-                Ok(Bytes::new())
-            } else {
-                Err(DownloadError::ShortArchive {
-                    expected: total,
-                    actual: delivered,
-                })
+            return match LengthMismatch::between(total, delivered) {
+                None => Ok(Bytes::new()),
+                Some(mismatch) => Err(DownloadError::ArchiveLength(mismatch)),
             };
         };
-        if data.len() as u64 > total - delivered {
-            return Err(DownloadError::LongArchive {
-                expected: total,
-                actual: delivered.saturating_add(data.len() as u64),
-            });
+        let length = delivered.saturating_add(data.len() as u64);
+        if let Some(mismatch) = LengthMismatch::between(total, length).filter(|m| !m.is_short()) {
+            return Err(DownloadError::ArchiveLength(mismatch));
         }
         sha.update(&data);
         delivered += data.len() as u64;
         if delivered == total {
-            let actual = nix32(&format!("sha256-{}", STANDARD.encode(sha.clone().finish())))
-                .ok_or(DownloadError::DigestEncoding)?;
+            let actual =
+                ArchiveHash::parse(&format!("sha256-{}", STANDARD.encode(sha.clone().finish())))
+                    .ok_or(DownloadError::DigestEncoding)?;
             if let Some(archive) = &archive
                 && archive.discard().is_err()
             {
@@ -460,8 +484,8 @@ mod tests {
         }
     }
 
-    fn key(data: &[u8]) -> String {
-        nix32(&format!(
+    fn key(data: &[u8]) -> ArchiveHash {
+        ArchiveHash::parse(&format!(
             "sha256-{}",
             STANDARD.encode(digest(&SHA256, data))
         ))
@@ -484,7 +508,7 @@ mod tests {
         let total = data.len() as u64;
         let bytes = data.clone();
         store
-            .reserve(&expected, total)
+            .reserve(&expected, NonZeroU64::new(total).unwrap())
             .unwrap()
             .unwrap()
             .save(PART, &data[PART as usize..(2 * PART) as usize])
@@ -510,7 +534,7 @@ mod tests {
         let downloads = Downloads::new(Some(store));
         let source = Source::Official(Client::new(), server.uri());
         let body = downloads
-            .stream(source, expected, total, |_| {})
+            .stream(source, expected, NonZeroU64::new(total).unwrap(), |_| {})
             .await
             .unwrap();
         assert_eq!(
@@ -548,7 +572,7 @@ mod tests {
             .mount(&server)
             .await;
         let body = Downloads::new(None)
-            .stream(source, key(&data), total, |_| {})
+            .stream(source, key(&data), NonZeroU64::new(total).unwrap(), |_| {})
             .await
             .unwrap();
         assert_eq!(
@@ -568,13 +592,13 @@ mod tests {
         // 上次中断留下的首段有效。旧版本的尾段与新版本只有摘要不同，长度相同。
         let old = vec![7; data.len()];
         store
-            .reserve(&key(&old), total)
+            .reserve(&key(&old), NonZeroU64::new(total).unwrap())
             .unwrap()
             .unwrap()
             .save(PART, &[7])
             .unwrap();
         store
-            .reserve(&key(&data), total)
+            .reserve(&key(&data), NonZeroU64::new(total).unwrap())
             .unwrap()
             .unwrap()
             .save(0, &data[..PART as usize])
@@ -592,7 +616,7 @@ mod tests {
         let digest = ContentDigest::from_bytes(&data);
         let source = private(&server, digest);
         let body = Downloads::new(Some(store))
-            .stream(source, key(&data), total, |_| {})
+            .stream(source, key(&data), NonZeroU64::new(total).unwrap(), |_| {})
             .await
             .unwrap();
         assert_eq!(
@@ -611,7 +635,7 @@ mod tests {
         let store =
             Store::new(root.path(), root.path(), THRESHOLD, Duration::from_secs(60)).unwrap();
         store
-            .reserve(&expected, PART + 1)
+            .reserve(&expected, NonZeroU64::new(PART + 1).unwrap())
             .unwrap()
             .unwrap()
             .save(0, &data[..PART as usize])
@@ -625,7 +649,7 @@ mod tests {
         let downloads = Downloads::new(Some(store));
         let source = Source::Official(Client::new(), server.uri());
         let body = downloads
-            .stream(source, expected, PART + 1, |_| {})
+            .stream(source, expected, NonZeroU64::new(PART + 1).unwrap(), |_| {})
             .await
             .unwrap();
         assert_eq!(downloads.slots.available_permits(), GLOBAL - 1);
@@ -647,7 +671,12 @@ mod tests {
             .mount(&server)
             .await;
         let body = downloads
-            .stream(source.clone(), key(b"abc"), 3, |_| {})
+            .stream(
+                source.clone(),
+                key(b"abc"),
+                NonZeroU64::new(3).unwrap(),
+                |_| {},
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -655,7 +684,12 @@ mod tests {
             "abc"
         );
         let body = downloads
-            .stream(source.clone(), key(b"bad"), 3, |_| {})
+            .stream(
+                source.clone(),
+                key(b"bad"),
+                NonZeroU64::new(3).unwrap(),
+                |_| {},
+            )
             .await
             .unwrap();
         assert!(matches!(
@@ -672,7 +706,7 @@ mod tests {
             .mount(&server)
             .await;
         let body = downloads
-            .stream(source, key(b"abc"), 3, |_| {})
+            .stream(source, key(b"abc"), NonZeroU64::new(3).unwrap(), |_| {})
             .await
             .unwrap();
         assert!(matches!(
@@ -691,15 +725,15 @@ mod tests {
             .await;
         let source = Source::Official(Client::new(), server.uri());
         let body = Downloads::new(None)
-            .stream(source, key(b"abc"), 3, |_| {})
+            .stream(source, key(b"abc"), NonZeroU64::new(3).unwrap(), |_| {})
             .await
             .unwrap();
         assert!(matches!(
             body.try_collect::<Vec<_>>().await,
-            Err(DownloadError::ShortArchive {
+            Err(DownloadError::ArchiveLength(LengthMismatch {
                 expected: 3,
                 actual: 2
-            })
+            }))
         ));
     }
 
@@ -730,7 +764,12 @@ mod tests {
         let downloads = Downloads::new(None);
         let source = private(&server, ContentDigest::from_bytes(b"abc"));
         let result = downloads
-            .stream(source.clone(), key(b"abc"), 3, |_| {})
+            .stream(
+                source.clone(),
+                key(b"abc"),
+                NonZeroU64::new(3).unwrap(),
+                |_| {},
+            )
             .await;
         let Err(error) = result else {
             panic!("已撤下的归档不应交付正文")
@@ -740,7 +779,7 @@ mod tests {
             error,
             DownloadError::Part {
                 offset: 0,
-                source: PartError::Removed(OciError::BlobNotFound { .. })
+                source: PartError::Removed(MissingBlob(OciError::BlobNotFound { .. }))
             }
         ));
 
@@ -750,7 +789,14 @@ mod tests {
             unreachable!()
         };
         *name = "archive.nar.zst".into();
-        let result = downloads.stream(unconfirmed, key(b"abc"), 3, |_| {}).await;
+        let result = downloads
+            .stream(
+                unconfirmed,
+                key(b"abc"),
+                NonZeroU64::new(3).unwrap(),
+                |_| {},
+            )
+            .await;
         let Err(error) = result else {
             panic!("没有确认索引状态却返回了正文")
         };
@@ -760,7 +806,7 @@ mod tests {
             DownloadError::Part {
                 offset: 0,
                 source: PartError::ConfirmMissing {
-                    missing: OciError::BlobNotFound { .. },
+                    missing: MissingBlob(OciError::BlobNotFound { .. }),
                     reason: ProxyIndexError::Integrity
                 }
             }
@@ -777,7 +823,7 @@ mod tests {
             .await;
         let source = private(&server, ContentDigest::from_bytes(b"abc"));
         let result = Downloads::new(None)
-            .stream(source, key(b"abc"), 3, |_| {})
+            .stream(source, key(b"abc"), NonZeroU64::new(3).unwrap(), |_| {})
             .await;
         let Err(error) = result else {
             panic!("缺少 Content-Range 却开始交付")
@@ -802,7 +848,7 @@ mod tests {
         // 归档自己的摘要正确，注册表在流尾发现响应与请求的 OCI 摘要不同。
         let source = private(&server, ContentDigest::from_bytes(b"bad"));
         let stream = Downloads::new(None)
-            .stream(source, key(b"abc"), 3, |_| {})
+            .stream(source, key(b"abc"), NonZeroU64::new(3).unwrap(), |_| {})
             .await
             .unwrap();
         let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
@@ -837,10 +883,10 @@ mod tests {
     async fn distinguishes_changed_total_bad_headers_and_wrong_body_length() {
         assert!(matches!(
             invalid_part("bytes 0-2/4", b"abc").await,
-            PartError::TotalChanged {
+            PartError::TotalChanged(LengthMismatch {
                 expected: 3,
                 actual: 4
-            }
+            })
         ));
         assert!(matches!(
             invalid_part("bytes 1-3/4", b"abc").await,
@@ -848,17 +894,17 @@ mod tests {
         ));
         assert!(matches!(
             invalid_part("bytes 0-2/3", b"ab").await,
-            PartError::ShortPart {
+            PartError::PartLength(LengthMismatch {
                 expected: 3,
                 actual: 2
-            }
+            })
         ));
         assert!(matches!(
             invalid_part("bytes 0-2/3", b"abcd").await,
-            PartError::LongPart {
+            PartError::PartLength(LengthMismatch {
                 expected: 3,
                 actual: 4
-            }
+            })
         ));
     }
 }

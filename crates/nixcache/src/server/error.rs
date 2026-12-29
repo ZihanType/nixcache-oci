@@ -14,6 +14,7 @@ use tempfile::PersistError;
 use thiserror::Error;
 use tokio::{sync::AcquireError, task::JoinError, time::error::Elapsed};
 
+use super::download::{ArchiveHash, LengthMismatch, MissingBlob};
 use crate::{BuilderError, credentials::CredentialError, options::CliError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -150,11 +151,11 @@ impl ProxyIndexError {
 #[derive(Debug, Error)]
 pub(super) enum PartError {
     #[error("归档已撤下")]
-    Removed(#[source] OciError),
+    Removed(#[source] MissingBlob),
     #[error("无法确认归档状态，{reason}")]
     ConfirmMissing {
         #[source]
-        missing: OciError,
+        missing: MissingBlob,
         reason: ProxyIndexError,
     },
     #[error("请求私有归档失败")]
@@ -169,12 +170,10 @@ pub(super) enum PartError {
     Status(StatusCode),
     #[error("分段响应头无效")]
     PartialHeaders(#[source] OciError),
-    #[error("分段响应中的归档大小已变，预期 {expected} 字节，收到 {actual} 字节")]
-    TotalChanged { expected: u64, actual: u64 },
-    #[error("分段正文过短，预期 {expected} 字节，收到 {actual} 字节")]
-    ShortPart { expected: u64, actual: u64 },
-    #[error("分段正文过长，预期 {expected} 字节，已收到 {actual} 字节")]
-    LongPart { expected: u64, actual: u64 },
+    #[error("分段响应中的归档大小已变，{0}")]
+    TotalChanged(#[source] LengthMismatch),
+    #[error("分段正文过{kind}，{0}",kind=if .0.is_short(){"短"}else{"长"})]
+    PartLength(#[source] LengthMismatch),
 }
 
 /// 代理内部保留来源。HTTP 响应只传递状态，不能回显上游地址或错误详情。
@@ -198,14 +197,15 @@ pub(super) enum DownloadError {
     },
     #[error("开始分段交付后收到整包响应，偏移量 {offset}")]
     UnexpectedFull { offset: u64 },
-    #[error("归档过短，预期 {expected} 字节，收到 {actual} 字节")]
-    ShortArchive { expected: u64, actual: u64 },
-    #[error("归档过长，预期 {expected} 字节，已收到 {actual} 字节")]
-    LongArchive { expected: u64, actual: u64 },
+    #[error("归档过{kind}，{0}",kind=if .0.is_short(){"短"}else{"长"})]
+    ArchiveLength(#[source] LengthMismatch),
     #[error("编码归档摘要失败")]
     DigestEncoding,
     #[error("归档摘要不符，预期 {expected}，实际 {actual}")]
-    DigestMismatch { expected: String, actual: String },
+    DigestMismatch {
+        expected: ArchiveHash,
+        actual: ArchiveHash,
+    },
 }
 
 #[derive(Debug, Error, EnumDiscriminants)]

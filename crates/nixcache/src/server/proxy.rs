@@ -1,5 +1,6 @@
 use std::{
     error::Error,
+    num::NonZeroU64,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -31,7 +32,7 @@ use tokio::time::sleep;
 use tracing::error;
 
 use super::{
-    download::{Disposition, Downloads, Source, THRESHOLD},
+    download::{ArchiveHash, Disposition, Downloads, Source, THRESHOLD},
     error::{DownloadError, ProxyIndexError},
     health::ReadHealth,
 };
@@ -40,7 +41,6 @@ use crate::{
         diagnostic::{Cause, Decision, Stage},
         exporter::ExportPhase,
     },
-    receipt::nix32,
     server::index::CacheIndex,
 };
 
@@ -300,12 +300,22 @@ fn monitored_body<E: Error + Send + Sync + 'static>(
     }))
 }
 
+// 首个缺段失败时还可以改变响应码。重试策略不能覆盖最终故障的原因。
+fn download_failure(health: Option<&Extension<ReadHealth>>, failure: Disposition) -> Response {
+    match failure {
+        Disposition::NotFound => StatusCode::NOT_FOUND.into_response(),
+        Disposition::Integrity => read_failure(health, &ProxyIndexError::Integrity),
+        Disposition::Retry(reason) => read_failure(health, &reason),
+        Disposition::Unavailable => read_failure(health, &ProxyIndexError::Unavailable),
+    }
+}
+
 async fn segmented(
     downloads: &Downloads,
     health: Option<&Extension<ReadHealth>>,
     source: Source,
-    expected: String,
-    total: u64,
+    expected: ArchiveHash,
+    total: NonZeroU64,
     traffic: NarTraffic,
     content_type: &'static str,
 ) -> Response {
@@ -316,20 +326,12 @@ async fn segmented(
         .await;
     let body = match result {
         Ok(stream) => monitored_body(health, stream, DownloadError::stream_failure),
-        Err(error) => {
-            return match error.disposition() {
-                Disposition::NotFound => StatusCode::NOT_FOUND.into_response(),
-                Disposition::Integrity => read_failure(health, &ProxyIndexError::Integrity),
-                Disposition::Retry(_) | Disposition::Unavailable => {
-                    StatusCode::BAD_GATEWAY.into_response()
-                }
-            };
-        }
+        Err(error) => return download_failure(health, error.disposition()),
     };
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    headers.insert(CONTENT_LENGTH, HeaderValue::from(total));
+    headers.insert(CONTENT_LENGTH, HeaderValue::from(total.get()));
     (headers, body).into_response()
 }
 
@@ -393,8 +395,10 @@ async fn serve_nar(
         // 私有索引已记录压缩大小，无需为探测大小额外打开整包下载。
         if let Some(Extension(downloads)) = &downloads
             && !request.contains_key("range")
-            && let Some(total) = size.filter(|len| *len >= THRESHOLD)
-            && let Ok(expected) = nix32(digest.as_str())
+            && let Some(total) = size
+                .and_then(NonZeroU64::new)
+                .filter(|len| len.get() >= THRESHOLD)
+            && let Some(expected) = ArchiveHash::parse(digest.as_str())
         {
             let source = Source::Private {
                 client: Arc::new(state.oci_client.clone()),
@@ -501,8 +505,8 @@ async fn serve_nar(
         let upstream_url = format!("{}/nar/{}", cache_url, nar_name);
         if let Some(Extension(downloads)) = &downloads
             && !request.contains_key("range")
-            && file_size >= THRESHOLD
-            && let Ok(expected) = nix32(&format!("sha256:{file_digest}"))
+            && let Some(total) = NonZeroU64::new(file_size).filter(|len| len.get() >= THRESHOLD)
+            && let Some(expected) = ArchiveHash::parse(&format!("sha256:{file_digest}"))
         {
             let source = Source::Official(state.http_client.clone(), upstream_url);
             return segmented(
@@ -510,7 +514,7 @@ async fn serve_nar(
                 health.as_ref(),
                 source,
                 expected,
-                file_size,
+                total,
                 traffic,
                 content_type_str,
             )
@@ -573,6 +577,26 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn exhausted_segment_retries_keep_the_health_reason_before_headers() {
+        for (reason, expected) in [
+            (ProxyIndexError::Unavailable, (false, false)),
+            (ProxyIndexError::Integrity, (false, true)),
+        ] {
+            let health = Extension(ReadHealth::default());
+            let response = download_failure(Some(&health), Disposition::Retry(reason));
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(health.status(), expected);
+        }
+        let health = Extension(ReadHealth::default());
+        assert_eq!(
+            download_failure(Some(&health), Disposition::NotFound).status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(health.status(), (true, false));
+    }
+
     use crate::server::{index::CacheIndex, live::LiveIndex};
 
     fn fixture(upstream: Vec<String>, entries: HashMap<StoreHash, IndexEntry>) -> CacheIndex {

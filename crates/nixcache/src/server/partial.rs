@@ -3,6 +3,7 @@ use std::{
     ffi::OsString,
     fs::{self, File},
     io::{self, Write},
+    num::NonZeroU64,
     os::unix::{
         ffi::OsStringExt,
         fs::{DirBuilderExt, MetadataExt, PermissionsExt},
@@ -14,7 +15,7 @@ use std::{
 use nixcache_ghcr::ContentDigest;
 use tempfile::NamedTempFile;
 
-use super::error::PartialError;
+use super::{download::ArchiveHash, error::PartialError};
 
 pub(super) fn private(path: &Path, uid: u32) -> Result<(), PartialError> {
     fs::DirBuilder::new()
@@ -95,7 +96,12 @@ impl Store {
         })
     }
 
-    pub(super) fn reserve(&self, hash: &str, size: u64) -> Result<Option<Archive>, PartialError> {
+    pub(super) fn reserve(
+        &self,
+        hash: &ArchiveHash,
+        size: NonZeroU64,
+    ) -> Result<Option<Archive>, PartialError> {
+        let size = size.get();
         if size > self.limit {
             return Ok(None);
         }
@@ -184,9 +190,9 @@ fn has_segments(dir: &Path) -> io::Result<bool> {
 
 fn archive_size(path: &Path) -> Option<u64> {
     let (hash, size) = path.file_name()?.to_str()?.split_once('-')?;
-    // SHA-256 的 Nix base32 表示固定长 52 字符。
-    (hash.len() == 52 && hash.bytes().all(|b| b.is_ascii_alphanumeric()))
-        .then(|| size.parse().ok())?
+    let key = ArchiveHash::from_directory(hash)?;
+    let bytes = size.parse::<NonZeroU64>().ok()?;
+    (format!("{key}-{bytes}") == path.file_name()?.to_str()?).then_some(bytes.get())
 }
 
 // 所有配置过的位置共享同一把配额锁，改目录不会得到额外的预算。
@@ -270,6 +276,23 @@ mod tests {
 
     use super::*;
 
+    fn hash(digit: &str) -> ArchiveHash {
+        ArchiveHash::parse(&format!("sha256:{}", digit.repeat(64))).unwrap()
+    }
+
+    #[test]
+    fn invalid_or_empty_archives_are_not_reservations() {
+        let key = hash("b");
+        assert_eq!(archive_size(Path::new(&format!("{key}-1"))), Some(1));
+        for text in [
+            format!("{key}-0"),
+            format!("{key}-01"),
+            format!("{}-1", "x".repeat(52)),
+        ] {
+            assert!(archive_size(Path::new(&text)).is_none());
+        }
+    }
+
     #[test]
     fn distinguishes_wrong_owner_from_symlink() {
         use std::os::unix::fs::symlink;
@@ -292,22 +315,51 @@ mod tests {
         let index = tempdir().unwrap();
         let parent = tempdir().unwrap();
         let store = Store::new(index.path(), parent.path(), 10, Duration::from_secs(60)).unwrap();
-        let a = "a".repeat(52);
-        let b = "b".repeat(52);
-        let first = store.reserve(&a, 6).unwrap().unwrap();
+        let a = hash("a");
+        let b = hash("b");
+        let first = store
+            .reserve(&a, NonZeroU64::new(6).unwrap())
+            .unwrap()
+            .unwrap();
         first.save(0, b"abc").unwrap();
-        assert!(store.reserve(&b, 5).unwrap().is_none());
+        assert!(
+            store
+                .reserve(&b, NonZeroU64::new(5).unwrap())
+                .unwrap()
+                .is_none()
+        );
         let other = Store::new(index.path(), index.path(), 10, Duration::from_secs(60)).unwrap();
-        assert!(other.reserve(&b, 5).unwrap().is_none());
-        assert!(store.reserve(&a, 6).unwrap().is_none());
+        assert!(
+            other
+                .reserve(&b, NonZeroU64::new(5).unwrap())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .reserve(&a, NonZeroU64::new(6).unwrap())
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(clear(index.path()).unwrap(), (0, 1));
         drop(first);
-        let second = store.reserve(&a, 6).unwrap().unwrap();
+        let second = store
+            .reserve(&a, NonZeroU64::new(6).unwrap())
+            .unwrap()
+            .unwrap();
         assert_eq!(second.read(0, 3).unwrap(), b"abc");
         assert!(second.read(0, 4).is_none());
         drop(second);
-        assert!(store.reserve(&b, 11).unwrap().is_none());
-        let next = store.reserve(&b, 5).unwrap().unwrap();
+        assert!(
+            store
+                .reserve(&b, NonZeroU64::new(11).unwrap())
+                .unwrap()
+                .is_none()
+        );
+        let next = store
+            .reserve(&b, NonZeroU64::new(5).unwrap())
+            .unwrap()
+            .unwrap();
         assert!(!store.root.join(format!("{a}-6")).exists());
         drop(next);
         assert_eq!(clear(index.path()).unwrap(), (1, 0));
@@ -317,36 +369,52 @@ mod tests {
     fn impossible_reservation_preserves_idle_downloads_and_lost_mount_is_not_recreated() {
         let index = tempdir().unwrap();
         let store = Store::new(index.path(), index.path(), 10, Duration::from_secs(60)).unwrap();
-        let active = store.reserve(&"a".repeat(52), 8).unwrap().unwrap();
-        let idle = "b".repeat(52);
+        let active = store
+            .reserve(&hash("a"), NonZeroU64::new(8).unwrap())
+            .unwrap()
+            .unwrap();
+        let idle = hash("b");
         store
-            .reserve(&idle, 1)
+            .reserve(&idle, NonZeroU64::new(1).unwrap())
             .unwrap()
             .unwrap()
             .save(0, b"x")
             .unwrap();
-        assert!(store.reserve(&"c".repeat(52), 4).unwrap().is_none());
+        assert!(
+            store
+                .reserve(&hash("c"), NonZeroU64::new(4).unwrap())
+                .unwrap()
+                .is_none()
+        );
         assert!(store.root.join(format!("{idle}-1/0")).exists());
         drop(active);
         fs::rename(&store.root, index.path().join("old")).unwrap();
-        assert!(store.reserve(&idle, 1).is_err());
+        assert!(store.reserve(&idle, NonZeroU64::new(1).unwrap()).is_err());
         assert!(!store.root.exists());
         fs::create_dir(&store.root).unwrap();
-        assert!(store.reserve(&idle, 1).unwrap().is_none());
+        assert!(
+            store
+                .reserve(&idle, NonZeroU64::new(1).unwrap())
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
     fn stale_segments_are_removed() {
         let index = tempdir().unwrap();
         let store = Store::new(index.path(), index.path(), 10, Duration::ZERO).unwrap();
-        let key = "a".repeat(52);
+        let key = hash("a");
         store
-            .reserve(&key, 6)
+            .reserve(&key, NonZeroU64::new(6).unwrap())
             .unwrap()
             .unwrap()
             .save(0, b"abc")
             .unwrap();
-        let next = store.reserve(&key, 6).unwrap().unwrap();
+        let next = store
+            .reserve(&key, NonZeroU64::new(6).unwrap())
+            .unwrap()
+            .unwrap();
         assert!(next.read(0, 3).is_none());
         next.discard().unwrap();
         assert_eq!(clear(index.path()).unwrap(), (0, 0));
