@@ -1,13 +1,16 @@
 use std::{
-    fmt, io, net::AddrParseError, process::ExitStatus, str::Utf8Error, time::SystemTimeError,
+    fmt, fs::TryLockError, io, net::AddrParseError, process::ExitStatus, str::Utf8Error,
+    time::SystemTimeError,
 };
 
 use axum::http::StatusCode;
 use nixcache_core::{CoreError, TypeError, json::JsonError};
 use nixcache_ghcr::OciError;
+use ring::error::Unspecified;
 use serde::Serialize;
 use serde_json::Error as EncodeError;
 use strum::EnumDiscriminants;
+use tempfile::PersistError;
 use thiserror::Error;
 use tokio::{sync::AcquireError, task::JoinError, time::error::Elapsed};
 
@@ -331,6 +334,28 @@ impl Failures {
     }
 }
 
+#[derive(Debug, Error)]
+pub enum SessionError {
+    #[error("无法生成本地口令")]
+    Random(#[from] Unspecified),
+    #[error("无法保存本地认证文件，{0}")]
+    Persist(#[from] PersistError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+#[derive(Debug, Error)]
+pub enum PartialError {
+    #[error("分段目录必须是实际目录")]
+    NotDirectory,
+    #[error("分段目录必须由当前用户持有，预期 UID {expected}，实际 UID {actual}")]
+    Owner { expected: u32, actual: u32 },
+    #[error("无法锁定归档残片，{0}")]
+    Lock(#[from] TryLockError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
 #[derive(Error, Debug, EnumDiscriminants)]
 #[strum_discriminants(name(ProxyKind), derive(Serialize))]
 pub enum ProxyError {
@@ -351,7 +376,7 @@ pub enum ProxyError {
     #[error("标准输入只能用于一种凭据")]
     DuplicateStdin,
     #[error("创建本地认证文件失败：{0}")]
-    SessionFile(#[source] io::Error),
+    SessionFile(#[source] SessionError),
     #[error("无法创建临时代理就绪文件：{0}")]
     ReadyFile(#[source] io::Error),
     #[error("本地代理会话已撤销")]
@@ -359,9 +384,9 @@ pub enum ProxyError {
     #[error("未找到绝对路径的个人主目录")]
     Home,
     #[error("个人代理目录不可用：{0}")]
-    Directory(#[source] io::Error),
+    Directory(#[source] PartialError),
     #[error("残片清理失败：{0}")]
-    Clear(#[source] io::Error),
+    Clear(#[source] PartialError),
     #[error("仍有 {0} 个归档残片正在使用")]
     Busy(usize),
     #[error("无法无交互读取 GHCR 凭据，已停止")]

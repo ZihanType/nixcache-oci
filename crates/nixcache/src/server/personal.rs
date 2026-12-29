@@ -32,7 +32,11 @@ use tempfile::NamedTempFile;
 use tokio::time::sleep;
 use zeroize::Zeroizing;
 
-use super::{LiveIndex, ProxyError, ProxyIndexError, error::Failures, partial};
+use super::{
+    LiveIndex, ProxyError, ProxyIndexError,
+    error::{Failures, SessionError},
+    partial,
+};
 use crate::{credentials, init::check_private_package, inputs::Inputs, options::OciTargetArgs};
 
 const GHCR: &str = "org.nixos.nixcache.ghcr";
@@ -78,7 +82,9 @@ pub(super) fn directory(repo: &str) -> Result<PathBuf, ProxyError> {
     let index = home.join(".cache/nixcache-proxy").join(repo);
     partial::private(
         &index,
-        home.metadata().map_err(ProxyError::Directory)?.uid(),
+        home.metadata()
+            .map_err(|error| ProxyError::Directory(error.into()))?
+            .uid(),
     )
     .map_err(ProxyError::Directory)?;
     Ok(index)
@@ -248,12 +254,10 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn open(index: &Path, port: u16) -> io::Result<Self> {
+    pub(super) fn open(index: &Path, port: u16) -> Result<Self, SessionError> {
         // 每次监听成功后生成独立的 256 位口令，防止旧端口的口令被复用。
         let mut secret = [0; 32];
-        SystemRandom::new()
-            .fill(&mut secret)
-            .map_err(|_| io::Error::other("无法生成本地口令"))?;
+        SystemRandom::new().fill(&mut secret)?;
         let password = URL_SAFE_NO_PAD.encode(secret);
         let path = index.join(format!("local-{port}.netrc"));
         let mut tmp = NamedTempFile::new_in(index)?;
@@ -323,10 +327,12 @@ mod tests {
     fn logout_reports_every_failure() {
         let message = logout_result([
             Err(ProxyError::DeleteSecret(credentials::CredentialError::Io(
-                io::Error::other("测试"),
+                io::ErrorKind::PermissionDenied.into(),
             ))),
-            Err(ProxyError::Revoke(io::Error::other("测试"))),
-            Err(ProxyError::Clear(io::Error::other("测试"))),
+            Err(ProxyError::Revoke(io::ErrorKind::PermissionDenied.into())),
+            Err(ProxyError::Clear(
+                io::Error::from(io::ErrorKind::PermissionDenied).into(),
+            )),
         ])
         .unwrap_err()
         .to_string();

@@ -22,7 +22,7 @@ mimalloc = { workspace = true }
 nixcache-core = { workspace = true }
 num_cpus = { workspace = true }
 reqwest = { workspace = true, features = ["rustls", "stream"] }
-ring = { workspace = true }
+ring = { workspace = true, features = ["std"] }
 scc = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }

@@ -14,16 +14,25 @@ use std::{
 use nixcache_ghcr::ContentDigest;
 use tempfile::NamedTempFile;
 
-pub(super) fn private(path: &Path, uid: u32) -> io::Result<()> {
+use super::error::PartialError;
+
+pub(super) fn private(path: &Path, uid: u32) -> Result<(), PartialError> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(path)?;
     let meta = path.symlink_metadata()?;
-    if !meta.is_dir() || meta.uid() != uid {
-        return Err(io::Error::other("分段目录必须由当前用户持有"));
+    if !meta.is_dir() {
+        return Err(PartialError::NotDirectory);
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    if meta.uid() != uid {
+        return Err(PartialError::Owner {
+            expected: uid,
+            actual: meta.uid(),
+        });
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -56,7 +65,12 @@ fn namespace(index: &Path) -> String {
 }
 
 impl Store {
-    pub(super) fn new(index: &Path, parent: &Path, limit: u64, ttl: Duration) -> io::Result<Self> {
+    pub(super) fn new(
+        index: &Path,
+        parent: &Path,
+        limit: u64,
+        ttl: Duration,
+    ) -> Result<Self, PartialError> {
         let root = parent.join(namespace(index));
         let uid = index.metadata()?.uid();
         private(&root, uid)?;
@@ -81,7 +95,7 @@ impl Store {
         })
     }
 
-    pub(super) fn reserve(&self, hash: &str, size: u64) -> io::Result<Option<Archive>> {
+    pub(super) fn reserve(&self, hash: &str, size: u64) -> Result<Option<Archive>, PartialError> {
         if size > self.limit {
             return Ok(None);
         }
@@ -176,7 +190,7 @@ fn archive_size(path: &Path) -> Option<u64> {
 }
 
 // 所有配置过的位置共享同一把配额锁，改目录不会得到额外的预算。
-fn locations(index: &Path) -> io::Result<Vec<PathBuf>> {
+fn locations(index: &Path) -> Result<Vec<PathBuf>, PartialError> {
     let roots = index.join("partial-roots");
     let mut result = Vec::new();
     if roots.try_exists()? {
@@ -191,7 +205,7 @@ fn locations(index: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(result)
 }
 
-pub(super) fn clear(index: &Path) -> io::Result<(usize, usize)> {
+pub(super) fn clear(index: &Path) -> Result<(usize, usize), PartialError> {
     let mut removed = 0;
     let mut busy = 0;
     let guard = lock(&index.join(".quota"))?;
@@ -255,6 +269,23 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn distinguishes_wrong_owner_from_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempdir().unwrap();
+        let uid = root.path().metadata().unwrap().uid();
+        let wrong = uid.wrapping_add(1);
+        assert!(matches!(private(root.path(), wrong),
+            Err(PartialError::Owner { expected, actual }) if expected == wrong && actual == uid));
+        let link = root.path().join("link");
+        symlink(root.path(), &link).unwrap();
+        assert!(matches!(
+            private(&link, uid),
+            Err(PartialError::NotDirectory)
+        ));
+    }
 
     #[test]
     fn resume_quota_and_clear_skip_active() {
