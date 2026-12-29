@@ -2,8 +2,8 @@ use std::collections::HashSet;
 
 use clap::Args;
 use nixcache_core::{
-    CacheSelector, CascadeMode, FilterPredicates, JobId, RunId, SelectionScope, SizeFilter,
-    StoreHash, SystemArch, TimeFilter, timestamp,
+    CacheSelector, CascadeMode, FilterPredicates, JobId, Pattern, RunId, SizeFilter, StoreHash,
+    SystemArch, TimeFilter, timestamp,
 };
 use time::{SignedDuration, UtcDateTime};
 
@@ -19,7 +19,7 @@ pub struct CacheSelectorArgs {
     pub hashes: Option<String>,
 
     #[arg(long, help = "Name/Path glob or substring patterns")]
-    pub patterns: Vec<String>,
+    pub patterns: Vec<Pattern>,
 
     #[arg(long,value_parser=SystemArch::parse_strict, help = "Filter by target system architecture(s)")]
     pub system: Vec<SystemArch>,
@@ -147,7 +147,7 @@ impl CacheSelectorArgs {
             .collect()
     }
 
-    pub fn resolve_patterns(&self) -> Vec<String> {
+    pub fn resolve_patterns(&self) -> Vec<Pattern> {
         self.patterns.clone()
     }
 
@@ -216,9 +216,7 @@ impl CacheSelectorArgs {
         extra_hashes: &[StoreHash],
     ) -> Result<FilterPredicates, CliError> {
         let mut store_hashes: HashSet<StoreHash> = self.resolve_hashes()?.into_iter().collect();
-        if (self.hashes.is_some() && store_hashes.is_empty())
-            || self.patterns.iter().any(|p| p.trim().is_empty())
-        {
+        if self.hashes.is_some() && store_hashes.is_empty() {
             return Err(CliError::EmptySelection);
         }
         let has_flake = self.flake_path.is_some() || self.attributes.is_some();
@@ -253,24 +251,19 @@ impl CacheSelectorArgs {
         Ok(self.selector(predicates))
     }
     pub(crate) fn selector(&self, predicates: FilterPredicates) -> CacheSelector {
-        let systems = predicates.systems.clone();
-
-        let scope = if self.all || predicates.is_empty() {
-            SelectionScope::All { systems }
+        let selector = if self.all || predicates.is_empty() {
+            CacheSelector::all(predicates.systems)
         } else {
-            SelectionScope::Filtered(Box::new(predicates))
+            CacheSelector::filtered(predicates)
         };
-
-        CacheSelector {
-            scope,
-            cascade_mode: self.resolve_cascade(CascadeMode::Exact),
-        }
+        selector.with_cascade(self.resolve_cascade(CascadeMode::Exact))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nixcache_core::SelectionScope;
 
     #[test]
     fn explicit_bounds_cannot_widen_a_query() {
@@ -357,7 +350,7 @@ mod tests {
             hashes: Some(
                 "s66mzxpvicwk07gjbjfw9izjfa797vsw,00000000000000000000000000000001".to_string(),
             ),
-            patterns: vec!["*chromium*".to_string()],
+            patterns: vec!["*chromium*".parse().unwrap()],
             system: vec![SystemArch::X86_64Linux],
             older_than: Some("7d".to_string()),
             newer_than: Some("30d".to_string()),
@@ -371,7 +364,7 @@ mod tests {
 
         assert!(!args.resolve_all());
         assert_eq!(args.resolve_hashes().unwrap().len(), 2);
-        assert_eq!(args.resolve_patterns(), vec!["*chromium*"]);
+        assert_eq!(args.resolve_patterns()[0].as_str(), "*chromium*");
         assert_eq!(args.resolve_systems(), vec![SystemArch::X86_64Linux]);
         assert!(args.resolve_time_filter().unwrap().is_some());
         assert_eq!(

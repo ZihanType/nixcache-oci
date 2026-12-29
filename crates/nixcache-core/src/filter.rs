@@ -1,11 +1,17 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fmt,
+    ops::Deref,
+    str::FromStr,
+};
+use thiserror::Error;
 
 use crate::{JobId, RunId};
 use strum::EnumString;
 use time::UtcDateTime;
 
 use crate::{
-    error::CoreError,
+    error::{CoreError, ShardError},
     timestamp,
     types::{IndexEntry, StoreHash, SystemArch},
 };
@@ -106,13 +112,43 @@ pub enum MatchReason {
     Run,
 }
 
+/// 空模式会匹配所有名称，只有显式全选才允许省略过滤条件。
+///
+/// ```compile_fail
+/// use nixcache_core::FilterPredicates;
+/// let mut selectors = FilterPredicates::default();
+/// selectors.patterns.push(String::new());
+/// ```
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pattern(String);
+
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("筛选模式不能为空")]
+pub struct EmptyPattern;
+
+impl FromStr for Pattern {
+    type Err = EmptyPattern;
+    fn from_str(pattern: &str) -> Result<Self, Self::Err> {
+        if pattern.trim().is_empty() {
+            return Err(EmptyPattern);
+        }
+        Ok(Self(pattern.to_owned()))
+    }
+}
+impl Pattern {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// 统一的纯过滤谓词集合容器
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FilterPredicates {
     /// 显式匹配的 StoreHash 集合
     pub store_hashes: HashSet<StoreHash>,
     /// 名称、StorePath 或 NarBasename 匹配模式 (Glob / Substring)
-    pub patterns: Vec<String>,
+    pub patterns: Vec<Pattern>,
     /// 目标系统架构过滤
     pub systems: HashSet<SystemArch>,
     /// 时间范围条件
@@ -151,7 +187,7 @@ impl FilterPredicates {
 
     /// 评估单个条目是否命中本谓词条件集合
     /// 返回命中时的匹配原因列表（若未命中返回 None）
-    pub fn evaluate_entry(&self, hash: &StoreHash, entry: &IndexEntry) -> Option<Vec<MatchReason>> {
+    pub fn evaluate_entry(&self, hash: &StoreHash, entry: &IndexEntry) -> Option<MatchReasons> {
         // 1. 系统架构前置过滤
         if !self.systems.is_empty() {
             if let Some(sys) = &entry.system {
@@ -164,8 +200,11 @@ impl FilterPredicates {
         }
 
         // 若仅指定了架构过滤，没有其他具体条件，则直接算作架构匹配成功
+        if self.is_empty() {
+            return None;
+        }
         if !self.has_item_filters() {
-            return Some(vec![MatchReason::System]);
+            return Some(MatchReasons(vec![MatchReason::System]));
         }
 
         let mut reasons = Vec::new();
@@ -229,7 +268,7 @@ impl FilterPredicates {
         if reasons.is_empty() {
             None
         } else {
-            Some(reasons)
+            Some(MatchReasons(reasons))
         }
     }
 
@@ -240,7 +279,14 @@ impl FilterPredicates {
             parts.push(format!("hashes=[{} items]", self.store_hashes.len()));
         }
         if !self.patterns.is_empty() {
-            parts.push(format!("patterns=[{}]", self.patterns.join(", ")));
+            parts.push(format!(
+                "patterns=[{}]",
+                self.patterns
+                    .iter()
+                    .map(Pattern::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
         if !self.systems.is_empty() {
             let mut sys_names: Vec<_> = self.systems.iter().map(|s| s.as_str()).collect();
@@ -285,13 +331,23 @@ impl FilterPredicates {
     }
 }
 
+/// 条件选择必须至少指定一项条件，构造后只允许借用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conditions(Box<FilterPredicates>);
+impl Deref for Conditions {
+    type Target = FilterPredicates;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// 声明式缓存选择作用域
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SelectionScope {
     /// 全选模式：匹配所有条目（可限制在特定系统架构集合内）
     All { systems: HashSet<SystemArch> },
     /// 条件过滤模式：基于多维谓词集合进行筛选
-    Filtered(Box<FilterPredicates>),
+    Filtered(Conditions),
     /// 空选择模式：不匹配任何条目（用于未指定条件的默认保护状态）
     #[default]
     None,
@@ -318,7 +374,11 @@ impl CacheSelector {
     /// 构造基于谓词过滤的选择器
     pub fn filtered(predicates: FilterPredicates) -> Self {
         Self {
-            scope: SelectionScope::Filtered(Box::new(predicates)),
+            scope: if predicates.is_empty() {
+                SelectionScope::None
+            } else {
+                SelectionScope::Filtered(Conditions(Box::new(predicates)))
+            },
             cascade_mode: CascadeMode::Exact,
         }
     }
@@ -391,23 +451,95 @@ impl CacheSelector {
     }
 }
 
-/// 统一的查询评估结果
+/// 直接命中至少有一项依据。
+///
+/// ```compile_fail
+/// use nixcache_core::QueryReason;
+/// let invalid = QueryReason::Direct(Vec::new());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub struct MatchReasons(Vec<MatchReason>);
+
+impl MatchReasons {
+    pub fn as_slice(&self) -> &[MatchReason] {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryReason {
+    All,
+    Direct(MatchReasons),
+    Dependent(StoreHash),
+    Dependency(StoreHash),
+}
+impl fmt::Display for QueryReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::All => f.write_str("Select All"),
+            Self::Direct(reasons) => f.write_str(
+                &reasons
+                    .as_slice()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+            Self::Dependent(hash) => write!(f, "Cascade dependent of {hash}"),
+            Self::Dependency(hash) => write!(f, "Cascade transitive dependency of {hash}"),
+        }
+    }
+}
+/// 查询结果只读，避免结果集合与命中原因、字节数失去对应关系。
+///
+/// ```compile_fail
+/// use nixcache_core::CacheQueryResult;
+/// fn alter(result: &mut CacheQueryResult) {
+///     result.matched_entries().clear();
+/// }
+/// ```
+#[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheQueryResult {
     /// 匹配命中的缓存条目集合 (按 Hash 索引)
-    pub matched_entries: HashMap<StoreHash, IndexEntry>,
+    matched_entries: HashMap<StoreHash, IndexEntry>,
     /// 未命中的保留条目集合
-    pub unmatched_entries: HashMap<StoreHash, IndexEntry>,
+    unmatched_entries: HashMap<StoreHash, IndexEntry>,
     /// 初始命中的 StoreHash 列表（未展开级联前）
-    pub initial_matched_hashes: Vec<StoreHash>,
+    initial_matched_hashes: Vec<StoreHash>,
     /// 最终匹配的 StoreHash 列表（已展开级联）
-    pub final_matched_hashes: Vec<StoreHash>,
-    /// 命中匹配的原因映射表 (StoreHash -> 命中理由字符串)
-    pub reason_map: HashMap<StoreHash, String>,
+    final_matched_hashes: Vec<StoreHash>,
+    /// 命中匹配的原因映射表 (StoreHash -> 命中理由)
+    reason_map: HashMap<StoreHash, QueryReason>,
     /// 匹配命中的总 NAR 体积 (字节)
-    pub matched_bytes: u64,
+    matched_bytes: u128,
     /// 未命中的总 NAR 体积 (字节)
-    pub unmatched_bytes: u64,
+    unmatched_bytes: u128,
+}
+
+impl CacheQueryResult {
+    pub fn matched_entries(&self) -> &HashMap<StoreHash, IndexEntry> {
+        &self.matched_entries
+    }
+    pub fn unmatched_entries(&self) -> &HashMap<StoreHash, IndexEntry> {
+        &self.unmatched_entries
+    }
+    pub fn initial_matched_hashes(&self) -> &[StoreHash] {
+        &self.initial_matched_hashes
+    }
+    pub fn final_matched_hashes(&self) -> &[StoreHash] {
+        &self.final_matched_hashes
+    }
+    pub fn reason_map(&self) -> &HashMap<StoreHash, QueryReason> {
+        &self.reason_map
+    }
+    pub fn matched_bytes(&self) -> u128 {
+        self.matched_bytes
+    }
+    pub fn unmatched_bytes(&self) -> u128 {
+        self.unmatched_bytes
+    }
 }
 
 fn wildcard_match(pattern: &str, text: &str) -> bool {
@@ -443,7 +575,8 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     p_idx == p_len
 }
 
-pub fn matches_pattern(pattern: &str, text: &str) -> bool {
+pub fn matches_pattern(pattern: &Pattern, text: &str) -> bool {
+    let pattern = pattern.as_str();
     if pattern.contains('*') || pattern.contains('?') {
         wildcard_match(pattern, text)
     } else {
@@ -461,7 +594,20 @@ pub fn evaluate_cache_query(
     let mut reverse_graph: HashMap<StoreHash, Vec<StoreHash>> = HashMap::new();
 
     for (hash, entry) in entries {
-        let deps = entry.narinfo_meta.reference_hashes()?;
+        if entry.store_hash().as_ref() != Some(hash) {
+            return Err(CoreError::InvalidShard {
+                details: ShardError::Path {
+                    hash: hash.clone(),
+                    path: entry.narinfo_meta.store_path.clone(),
+                },
+            });
+        }
+        let deps = entry
+            .narinfo_meta
+            .reference_hashes()?
+            .into_iter()
+            .filter(|dep| entries.contains_key(dep))
+            .collect::<Vec<_>>();
         for dep in &deps {
             reverse_graph
                 .entry(dep.clone())
@@ -474,7 +620,7 @@ pub fn evaluate_cache_query(
     // 3. 第 1 轮初筛：根据 SelectionScope 匹配初始命中目标 (Initial Matches)
     let mut initial_matched: HashSet<StoreHash> = HashSet::new();
     let mut initial_matched_hashes: Vec<StoreHash> = Vec::new();
-    let mut reason_map: HashMap<StoreHash, String> = HashMap::new();
+    let mut reason_map: HashMap<StoreHash, QueryReason> = HashMap::new();
 
     for (hash, entry) in entries {
         match &selector.scope {
@@ -490,21 +636,14 @@ pub fn evaluate_cache_query(
                 }
                 initial_matched.insert(hash.clone());
                 initial_matched_hashes.push(hash.clone());
-                let reason = "Select All".to_string();
+                let reason = QueryReason::All;
                 reason_map.insert(hash.clone(), reason);
             }
             SelectionScope::Filtered(predicates) => {
                 if let Some(reasons) = predicates.evaluate_entry(hash, entry) {
                     initial_matched.insert(hash.clone());
                     initial_matched_hashes.push(hash.clone());
-                    reason_map.insert(
-                        hash.clone(),
-                        reasons
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    );
+                    reason_map.insert(hash.clone(), QueryReason::Direct(reasons));
                 }
             }
             SelectionScope::None => {
@@ -529,8 +668,7 @@ pub fn evaluate_cache_query(
                 if let Some(dependents) = reverse_graph.get(&curr) {
                     for dep in dependents {
                         if total_matched.insert(dep.clone()) {
-                            reason_map
-                                .insert(dep.clone(), format!("Cascade dependent of {}", curr));
+                            reason_map.insert(dep.clone(), QueryReason::Dependent(curr.clone()));
                             queue.push_back(dep.clone());
                         }
                     }
@@ -544,10 +682,7 @@ pub fn evaluate_cache_query(
                 if let Some(deps) = forward_graph.get(&curr) {
                     for dep in deps {
                         if total_matched.insert(dep.clone()) {
-                            reason_map.insert(
-                                dep.clone(),
-                                format!("Cascade transitive dependency of {}", curr),
-                            );
+                            reason_map.insert(dep.clone(), QueryReason::Dependency(curr.clone()));
                             queue.push_back(dep.clone());
                         }
                     }
@@ -561,8 +696,7 @@ pub fn evaluate_cache_query(
                 if let Some(dependents) = reverse_graph.get(&curr) {
                     for dep in dependents {
                         if total_matched.insert(dep.clone()) {
-                            reason_map
-                                .insert(dep.clone(), format!("Cascade dependent of {}", curr));
+                            reason_map.insert(dep.clone(), QueryReason::Dependent(curr.clone()));
                             queue.push_back(dep.clone());
                         }
                     }
@@ -570,10 +704,7 @@ pub fn evaluate_cache_query(
                 if let Some(deps) = forward_graph.get(&curr) {
                     for dep in deps {
                         if total_matched.insert(dep.clone()) {
-                            reason_map.insert(
-                                dep.clone(),
-                                format!("Cascade transitive dependency of {}", curr),
-                            );
+                            reason_map.insert(dep.clone(), QueryReason::Dependency(curr.clone()));
                             queue.push_back(dep.clone());
                         }
                     }
@@ -586,17 +717,17 @@ pub fn evaluate_cache_query(
     let mut matched_entries = HashMap::new();
     let mut unmatched_entries = HashMap::new();
     let mut final_matched_hashes = Vec::new();
-    let mut matched_bytes = 0u64;
-    let mut unmatched_bytes = 0u64;
+    let mut matched_bytes = 0u128;
+    let mut unmatched_bytes = 0u128;
 
     for (hash, entry) in entries {
         if total_matched.contains(hash) {
             matched_entries.insert(hash.clone(), entry.clone());
             final_matched_hashes.push(hash.clone());
-            matched_bytes += entry.nar_size;
+            matched_bytes += u128::from(entry.nar_size);
         } else {
             unmatched_entries.insert(hash.clone(), entry.clone());
-            unmatched_bytes += entry.nar_size;
+            unmatched_bytes += u128::from(entry.nar_size);
         }
     }
 
@@ -619,6 +750,31 @@ mod tests {
     use crate::fixtures::fields;
     use time::SignedDuration;
 
+    #[test]
+    fn empty_filters_are_never_a_wildcard_and_totals_fit_two_maximal_entries() {
+        for raw in ["", "  ", "\t"] {
+            assert_eq!(raw.parse::<Pattern>(), Err(EmptyPattern));
+        }
+        let entries = [("0", u64::MAX), ("1", 1)]
+            .into_iter()
+            .map(|(id, n)| {
+                let hash = StoreHash::parse(&id.repeat(32)).unwrap();
+                let mut data = fields(&hash, "pkg");
+                data.nar_size = n;
+                (hash, IndexEntry::try_from(data).unwrap())
+            })
+            .collect();
+        let query = evaluate_cache_query(
+            &entries,
+            &CacheSelector::filtered(FilterPredicates::default()),
+        )
+        .unwrap();
+        assert!(query.matched_entries().is_empty());
+        assert_eq!(query.unmatched_bytes(), u128::from(u64::MAX) + 1);
+        let query = evaluate_cache_query(&entries, &CacheSelector::all(HashSet::new())).unwrap();
+        assert_eq!(query.matched_bytes(), u128::from(u64::MAX) + 1);
+        assert_eq!(query.reason_map().len(), 2);
+    }
     #[test]
     fn exact_size_endpoints_and_strict_time_bounds() {
         let hash = StoreHash::parse(&"0".repeat(32)).unwrap();

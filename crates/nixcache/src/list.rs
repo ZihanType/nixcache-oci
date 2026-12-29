@@ -14,11 +14,11 @@ use crate::{
     summary::write_list_step_summary,
 };
 
-pub fn format_bytes(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = 1024 * KB;
-    const GB: u64 = 1024 * MB;
-    const TB: u64 = 1024 * GB;
+pub fn format_bytes(bytes: u128) -> String {
+    const KB: u128 = 1024;
+    const MB: u128 = 1024 * KB;
+    const GB: u128 = 1024 * MB;
+    const TB: u128 = 1024 * GB;
 
     if bytes >= TB {
         format!("{:.2} TiB", bytes as f64 / TB as f64)
@@ -37,7 +37,7 @@ pub fn format_bytes(bytes: u64) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchStat {
     pub count: usize,
-    pub bytes: u64,
+    pub bytes: u128,
 }
 
 /// 单个列表条目传输对象
@@ -62,9 +62,9 @@ pub struct CacheListSummaryReport {
     pub registry: String,
     pub repo: String,
     pub total_entries: usize,
-    pub total_bytes: u64,
+    pub total_bytes: u128,
     pub matched_entries: usize,
-    pub matched_bytes: u64,
+    pub matched_bytes: u128,
     pub arch_breakdown: HashMap<String, ArchStat>,
     pub items: Vec<ListItemDto>,
 }
@@ -242,9 +242,9 @@ pub async fn run_list(
     let query_res: CacheQueryResult = evaluate_cache_query(&all_entries, &selector)?;
 
     let total_entries = all_entries.len();
-    let total_bytes: u64 = all_entries.values().map(|e| e.nar_size).sum();
-    let matched_entries = query_res.matched_entries.len();
-    let matched_bytes = query_res.matched_bytes;
+    let total_bytes = query_res.matched_bytes() + query_res.unmatched_bytes();
+    let matched_entries = query_res.matched_entries().len();
+    let matched_bytes = query_res.matched_bytes();
 
     // 统计架构分布
     let mut arch_breakdown: HashMap<String, ArchStat> = HashMap::new();
@@ -257,19 +257,15 @@ pub async fn run_list(
             .entry(sys_name)
             .or_insert(ArchStat { count: 0, bytes: 0 });
         stat.count += 1;
-        stat.bytes += entry.nar_size;
+        stat.bytes += u128::from(entry.nar_size);
     }
 
     // 构造条目 DTO 列表
     let mut items: Vec<ListItemDto> = query_res
-        .matched_entries
+        .matched_entries()
         .iter()
         .map(|(hash, entry)| {
-            let reason = query_res
-                .reason_map
-                .get(hash)
-                .cloned()
-                .unwrap_or_else(|| "Match".to_string());
+            let reason = query_res.reason_map()[hash].to_string();
             ListItemDto {
                 hash: hash.to_string(),
                 name: entry.name.clone(),
@@ -280,7 +276,7 @@ pub async fn run_list(
                 store_path: entry.narinfo_meta.store_path.clone(),
                 nar_basename: entry.narinfo_meta.nar_basename.clone(),
                 nar_size: entry.nar_size,
-                nar_size_human: format_bytes(entry.nar_size),
+                nar_size_human: format_bytes(u128::from(entry.nar_size)),
                 added: entry.added.clone(),
                 reason,
                 references: entry.narinfo_meta.references.clone(),

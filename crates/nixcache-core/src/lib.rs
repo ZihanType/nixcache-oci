@@ -45,9 +45,9 @@ pub use error::{
     ShardError, TypeError, ValidationErrors,
 };
 pub use filter::{
-    CacheQueryResult, CacheSelector, CascadeMode, FilterPredicates, MatchReason, SelectionScope,
-    SizeFilter, SizeRange, SortBy, SortOrder, TimeFilter, TimeRange, evaluate_cache_query,
-    matches_pattern,
+    CacheQueryResult, CacheSelector, CascadeMode, Conditions, EmptyPattern, FilterPredicates,
+    MatchReason, MatchReasons, Pattern, QueryReason, SelectionScope, SizeFilter, SizeRange, SortBy,
+    SortOrder, TimeFilter, TimeRange, evaluate_cache_query, matches_pattern,
 };
 pub use identity::{JobId, OriginMetadata, RunAttempt, RunId, RunnerId};
 pub use lookup::{
@@ -287,17 +287,23 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
 
     #[test]
     fn test_pattern_wildcard_matching() {
-        assert!(matches_pattern("*chromium*", "chromium-120.0"));
         assert!(matches_pattern(
-            "*chromium*",
+            &"*chromium*".parse().unwrap(),
+            "chromium-120.0"
+        ));
+        assert!(matches_pattern(
+            &"*chromium*".parse().unwrap(),
             "/nix/store/hash-chromium-120"
         ));
-        assert!(matches_pattern("*-debug", "app-debug"));
-        assert!(!matches_pattern("*-debug", "app-release"));
-        assert!(matches_pattern("linux-6.1.*", "linux-6.1.100"));
-        assert!(matches_pattern("libA", "libA.so"));
-        assert!(matches_pattern("?", "a"));
-        assert!(!matches_pattern("?", "ab"));
+        assert!(matches_pattern(&"*-debug".parse().unwrap(), "app-debug"));
+        assert!(!matches_pattern(&"*-debug".parse().unwrap(), "app-release"));
+        assert!(matches_pattern(
+            &"linux-6.1.*".parse().unwrap(),
+            "linux-6.1.100"
+        ));
+        assert!(matches_pattern(&"libA".parse().unwrap(), "libA.so"));
+        assert!(matches_pattern(&"?".parse().unwrap(), "a"));
+        assert!(!matches_pattern(&"?".parse().unwrap(), "ab"));
     }
 
     #[test]
@@ -317,15 +323,15 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         }
 
         let selector = CacheSelector::filtered(FilterPredicates {
-            patterns: vec!["*rust*".to_string()],
+            patterns: vec!["*rust*".parse().unwrap()],
             ..Default::default()
         });
         let query_res: CacheQueryResult = evaluate_cache_query(&entries, &selector).unwrap();
-        assert_eq!(query_res.matched_entries.len(), 1);
-        assert_eq!(query_res.unmatched_entries.len(), 1);
-        assert_eq!(query_res.matched_bytes, 1000);
-        assert_eq!(query_res.unmatched_bytes, 2000);
-        assert_eq!(query_res.final_matched_hashes, vec![hash1.clone()]);
+        assert_eq!(query_res.matched_entries().len(), 1);
+        assert_eq!(query_res.unmatched_entries().len(), 1);
+        assert_eq!(query_res.matched_bytes(), 1000);
+        assert_eq!(query_res.unmatched_bytes(), 2000);
+        assert_eq!(query_res.final_matched_hashes(), vec![hash1.clone()]);
     }
 
     #[test]
@@ -339,7 +345,7 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
 
         let predicates = FilterPredicates {
             store_hashes: hashes,
-            patterns: vec!["*foo*".to_string()],
+            patterns: vec!["*foo*".parse().unwrap()],
             systems: systems.clone(),
             time_filter: Some(TimeFilter::Before(
                 timestamp::parse("2026-08-01T00:00:00Z").unwrap(),
