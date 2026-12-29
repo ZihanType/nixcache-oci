@@ -56,15 +56,7 @@ fn transient(error: &OciError) -> bool {
 }
 
 pub(crate) fn retryable(error: &BuilderError) -> bool {
-    match error {
-        BuilderError::Oci(oci) => transient(oci),
-        // 校验下载时 StreamReader 以 io::Error 包装连接中断。
-        BuilderError::Io(io) => io
-            .get_ref()
-            .and_then(|source| source.downcast_ref::<OciError>())
-            .is_some_and(transient),
-        _ => false,
-    }
+    matches!(error, BuilderError::Oci(oci) if transient(oci))
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, serde::Serialize)]

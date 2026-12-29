@@ -302,13 +302,35 @@ impl Evidence {
 }
 
 pub(super) fn download_status(error: &BuilderError) -> Status {
-    // StreamReader 用 io::Error 包装底层 OCI 故障，解压或原始内容校验失败单列冲突。
+    use BuilderError::*;
+    // 解压器的 I/O 错误表示内容冲突。上游传输错误始终保留 OCI 类型。
     match error {
-        BuilderError::Oci(error) => classify(error),
-        BuilderError::Io(error) => error
-            .get_ref()
-            .and_then(|cause| cause.downcast_ref::<OciError>())
-            .map_or(Conflict, classify),
-        _ => Conflict,
+        Oci(error) => classify(error),
+        Io(_)
+        | Archive(_)
+        | Receipt(_)
+        | Production(_)
+        | Retention(_)
+        | Initialization(_)
+        | Rebuild(_)
+        | Verification(_)
+        | Export(_)
+        | Artifact(_)
+        | Inventory(_)
+        | Report(_)
+        | Metrics(_)
+        | Flake(_)
+        | Server(_)
+        | Nix(_)
+        | NarInfo(_)
+        | Compression(_)
+        | Signing(_)
+        | Core(_)
+        | Cli(_)
+        | InitPackagePublic { .. }
+        | InitPackageInternal { .. }
+        | InitVisibilityUnavailable { .. }
+        | Join(_)
+        | Json(_) => Conflict,
     }
 }

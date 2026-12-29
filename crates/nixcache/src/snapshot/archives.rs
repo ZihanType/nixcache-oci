@@ -1,14 +1,15 @@
 //! 增量验收只读原快照最终选定的归档，无需复制其引用的旧依赖。
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    io::Error,
+    io::ErrorKind,
 };
 
 use async_compression::tokio::bufread::ZstdDecoder;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use futures_util::{StreamExt, TryStreamExt, stream};
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use nixcache_core::{IndexEntry, NarDigest, StoreHash, validate_store_path};
-use nixcache_ghcr::{OciClient, OciTransport};
+use nixcache_ghcr::{OciClient, OciError, OciTransport};
 use ring::digest::{Context, SHA256};
 use tokio::io::{AsyncBufRead, AsyncReadExt};
 use tokio_util::io::StreamReader;
@@ -210,11 +211,27 @@ impl Archive {
         if response.status.as_u16() != 200 {
             return Err(BuilderError::Archive(ArchiveError::Truncated));
         }
-        let body = response
-            .stream
-            .map_err(Error::other)
+        self.verify_stream(response.stream, bytes).await
+    }
+
+    async fn verify_stream(
+        &self,
+        stream: impl Stream<Item = Result<Bytes, OciError>> + Unpin,
+        bytes: &mut u64,
+    ) -> Result<(), BuilderError> {
+        // AsyncRead 只能用 I/O 错误中断解压。单独保留上游错误，避免把断流误判为归档损坏。
+        let mut upstream = None;
+        let body = stream
+            .map_err(|error| {
+                upstream = Some(error);
+                ErrorKind::UnexpectedEof
+            })
             .inspect_ok(|chunk| *bytes = bytes.saturating_add(chunk.len() as u64));
-        self.verify(StreamReader::new(body)).await?;
+        let verified = self.verify(StreamReader::new(body)).await;
+        if let Some(error) = upstream {
+            return Err(BuilderError::Oci(error));
+        }
+        verified?;
         if *bytes != self.compressed {
             return Err(BuilderError::Archive(ArchiveError::SizeConflict));
         }
@@ -275,6 +292,19 @@ mod tests {
             hash: nix32(&format!("sha256-{raw}")).unwrap(),
         };
         expected.verify(bytes.as_slice()).await.unwrap();
+        // 解压已成功，流尾仍可能返回注册表的校验错误，且要计入已读字节。
+        let body = stream::iter([
+            Ok(Bytes::copy_from_slice(&bytes)),
+            Err(OciError::SizeMismatch {
+                target: "archive".into(),
+                expected: expected.compressed + 1,
+                actual: expected.compressed,
+            }),
+        ]);
+        let mut received = 0;
+        assert!(matches!(expected.verify_stream(body, &mut received).await,
+            Err(BuilderError::Oci(OciError::SizeMismatch { actual, .. })) if actual == expected.compressed));
+        assert_eq!(received, expected.compressed);
         expected.raw = 4;
         assert!(expected.verify(bytes.as_slice()).await.is_err());
         expected.raw = 3;

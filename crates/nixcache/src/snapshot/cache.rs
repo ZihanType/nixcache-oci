@@ -1,7 +1,6 @@
 //! 只给本次验收的 Nix 子进程提供授权路径。这个回环服务没有生产索引、刷新或透传入口。
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    io::Error,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -22,12 +21,14 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryStreamExt, stream};
-use nixcache_core::NarInfoMeta;
-use nixcache_core::{NarDigest, NarInfo, StoreHash, validate_store_path};
+use nixcache_core::{
+    NarDigest, NarInfo, NarInfoMeta, StoreHash, signature::nix32, validate_store_path,
+};
 use nixcache_ghcr::{OciClient, OciError, ReqwestTransport};
 use reqwest::{Client, redirect::Policy};
 use ring::digest::{Context, SHA256};
 use tempfile::{TempDir, tempdir};
+use thiserror::Error;
 use tokio::{fs::File, io::AsyncWriteExt, net::TcpListener, sync::OnceCell};
 use tokio_util::io::ReaderStream;
 
@@ -35,12 +36,7 @@ use super::{
     Result as SnapshotResult,
     checks::{Status, classify},
 };
-use crate::{
-    nix::official,
-    receipt::{Submission, nix32},
-    round::VERIFY_CONCURRENCY,
-    verification::verify,
-};
+use crate::{nix::official, receipt::Submission, round::VERIFY_CONCURRENCY, verification::verify};
 
 fn http() -> SnapshotResult<Client> {
     // 只连接官方来源，停滞 30 秒按临时读取失败处理。
@@ -127,7 +123,9 @@ async fn archive(
     Path(name): Path<String>,
 ) -> Result<Body, StatusCode> {
     if let Some(info) = cache.official.get(&name) {
-        return official_body(cache.clone(), info).await;
+        return official_body(cache.clone(), info)
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY);
     }
     let digest = cache.private.get(&name).ok_or(StatusCode::NOT_FOUND)?;
     // 只为跨平台或跨路径重复的归档保留压缩正文。校验流完整结束后才允许第二个读取方复用。
@@ -162,49 +160,114 @@ async fn archive(
     ))
 }
 
+#[derive(Debug, Error)]
+enum OfficialBodyError {
+    #[error("官方归档来源不可用")]
+    Origin,
+    #[error("请求官方归档失败")]
+    Request(#[source] reqwest::Error),
+    #[error("官方归档缺少大小")]
+    MissingSize,
+    #[error("官方归档缺少文件摘要")]
+    MissingDigest,
+    #[error("官方归档文件摘要无效")]
+    InvalidDigest,
+    #[error("官方归档响应状态异常，收到 {0}")]
+    Status(StatusCode),
+    #[error("官方归档声明的大小不符，预期 {expected} 字节，实际 {actual} 字节")]
+    ContentLength { expected: u64, actual: u64 },
+    #[error("读取官方归档正文失败")]
+    Read(#[source] reqwest::Error),
+    #[error("官方归档过长，预期 {expected} 字节，已收到 {actual} 字节")]
+    Long { expected: u64, actual: u64 },
+    #[error("官方归档过短，预期 {expected} 字节，收到 {actual} 字节")]
+    Short { expected: u64, actual: u64 },
+    #[error("编码官方归档摘要失败")]
+    DigestEncoding,
+    #[error("官方归档摘要不符，预期 {expected}，实际 {actual}")]
+    DigestMismatch { expected: String, actual: String },
+}
+
 // 只按冻结的文件名获取正文。压缩表示由冻结的 FileHash 校验，原始内容另由 Nix 验签。
-async fn official_body(cache: Arc<Cache>, info: &NarInfo) -> Result<Body, StatusCode> {
-    let base = official::origin().ok_or(StatusCode::BAD_GATEWAY)?;
+async fn official_body(cache: Arc<Cache>, info: &NarInfo) -> Result<Body, OfficialBodyError> {
+    let base = official::origin().ok_or(OfficialBodyError::Origin)?;
+    let size = info.file_size.ok_or(OfficialBodyError::MissingSize)?;
+    let hash = info
+        .file_hash
+        .as_deref()
+        .ok_or(OfficialBodyError::MissingDigest)?;
+    let expected = nix32(hash).ok_or(OfficialBodyError::InvalidDigest)?;
     let response = cache
         .http
         .get(format!("{base}/{}", info.url()))
         .send()
         .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let size = info.file_size.ok_or(StatusCode::BAD_GATEWAY)?;
-    let expected = nix32(info.file_hash.as_deref().ok_or(StatusCode::BAD_GATEWAY)?)
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if response.status() != StatusCode::OK || response.content_length().is_some_and(|n| n != size) {
-        return Err(StatusCode::BAD_GATEWAY);
+        .map_err(|error| OfficialBodyError::Request(error.without_url()))?;
+    if response.status() != StatusCode::OK {
+        return Err(OfficialBodyError::Status(response.status()));
     }
-    let initial = (
+    if let Some(actual) = response.content_length()
+        && actual != size
+    {
+        return Err(OfficialBodyError::ContentLength {
+            expected: size,
+            actual,
+        });
+    }
+    Ok(Body::from_stream(official_stream(
         response.bytes_stream(),
         size,
-        Context::new(&SHA256),
         expected,
-        cache,
-    );
-    Ok(Body::from_stream(stream::try_unfold(
+        move |n| {
+            cache.bytes.fetch_add(n, Ordering::Relaxed);
+        },
+    )))
+}
+
+fn official_stream(
+    stream: impl Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
+    size: u64,
+    expected: String,
+    progress: impl Fn(u64),
+) -> impl Stream<Item = Result<Bytes, OfficialBodyError>> {
+    let initial = (stream, 0u64, Context::new(&SHA256), expected, progress);
+    stream::try_unfold(
         initial,
-        |(mut stream, remaining, mut sha, expected, cache)| async move {
-            if let Some(bytes) = stream.try_next().await.map_err(Error::other)? {
+        move |(mut stream, received, mut sha, expected, progress)| async move {
+            if let Some(bytes) = stream
+                .try_next()
+                .await
+                .map_err(|error| OfficialBodyError::Read(error.without_url()))?
+            {
                 let n = bytes.len() as u64;
-                let remaining = remaining
-                    .checked_sub(n)
-                    .ok_or_else(|| Error::other("官方归档超长"))?;
+                if n > size - received {
+                    return Err(OfficialBodyError::Long {
+                        expected: size,
+                        actual: received.saturating_add(n),
+                    });
+                }
                 sha.update(&bytes);
-                cache.bytes.fetch_add(n, Ordering::Relaxed);
-                Ok(Some((bytes, (stream, remaining, sha, expected, cache))))
+                progress(n);
+                Ok(Some((
+                    bytes,
+                    (stream, received + n, sha, expected, progress),
+                )))
             } else {
+                if received != size {
+                    return Err(OfficialBodyError::Short {
+                        expected: size,
+                        actual: received,
+                    });
+                }
                 let actual = nix32(&format!("sha256-{}", STANDARD.encode(sha.finish())))
-                    .map_err(Error::other)?;
-                if remaining != 0 || actual != expected {
-                    return Err(Error::other("官方归档摘要或大小不符"));
+                    .ok_or(OfficialBodyError::DigestEncoding)?;
+                if actual != expected {
+                    return Err(OfficialBodyError::DigestMismatch { expected, actual });
                 }
                 Ok(None)
             }
         },
-    )))
+    )
 }
 
 fn create(
@@ -316,4 +379,36 @@ pub(super) async fn recover(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn official_body_distinguishes_size_and_digest_errors() {
+        let check = |size| {
+            let data = stream::iter([Ok(Bytes::from_static(b"abc"))]);
+            let expected = nix32(&format!("sha256-{}", STANDARD.encode([0; 32]))).unwrap();
+            official_stream(data, size, expected, |_| {}).try_collect::<Vec<_>>()
+        };
+        assert!(matches!(
+            check(4).await,
+            Err(OfficialBodyError::Short {
+                expected: 4,
+                actual: 3
+            })
+        ));
+        assert!(matches!(
+            check(2).await,
+            Err(OfficialBodyError::Long {
+                expected: 2,
+                actual: 3
+            })
+        ));
+        assert!(matches!(
+            check(3).await,
+            Err(OfficialBodyError::DigestMismatch { .. })
+        ));
+    }
 }

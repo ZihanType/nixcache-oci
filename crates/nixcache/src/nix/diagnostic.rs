@@ -440,10 +440,6 @@ impl Cause {
     }
 
     fn io(self, error: &io::Error) -> Self {
-        // 流式读取把 OCI 错误嵌在 io::Error 内，不能只报告 Other。
-        if let Some(source) = error.get_ref().and_then(|e| e.downcast_ref::<OciError>()) {
-            return self.oci(source);
-        }
         self.with_io_kind(Some(error.kind()))
     }
 
@@ -461,12 +457,8 @@ impl Cause {
         };
         let mut cause = Self::project(stage, error);
         // zstd 在完成摘要校验前就可能拒绝损坏的帧，只返回 io::ErrorKind::Other。
-        // 与 libzstd 的 ZSTD_getErrorName 固定短语精确匹配，排除传输层包装的动态错误。
-        if let (Step::Verify, BuilderError::Io(error)) = (step, error)
-            && !error
-                .get_ref()
-                .is_some_and(|source| source.is::<OciError>())
-        {
+        // 与 libzstd 的 ZSTD_getErrorName 固定短语精确匹配。传输故障由 Oci 分支处理。
+        if let (Step::Verify, BuilderError::Io(error)) = (step, error) {
             let text = error.to_string();
             cause.detail = [
                 "Unknown frame descriptor",
