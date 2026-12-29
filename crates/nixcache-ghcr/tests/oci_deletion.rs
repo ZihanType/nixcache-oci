@@ -1,8 +1,8 @@
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
-use nixcache_ghcr::RegistryCredentials;
 use nixcache_ghcr::Visibility;
 use nixcache_ghcr::{MockResponse, MockRouterTransport, OciClient};
+use nixcache_ghcr::{OciError, RegistryCredentials, error::DeletionError};
 use serde::Serialize;
 use serde_json::to_string;
 
@@ -79,6 +79,23 @@ async fn preview_includes_untagged_history_without_reading_the_index() {
     assert_eq!(summary.tags(), 2);
     assert_eq!(summary.untagged_versions(), 100);
     assert!(transport.delete_requests.pop().is_none());
+
+    // 范围数量不变，但第二页更换了无标签版本。执行时必须重新取到这一页。
+    let confirmation = summary.confirmation().unwrap();
+    transport.add_route(
+        "GET",
+        &format!("{PACKAGE}/versions?per_page=100&page=2"),
+        response(to_string(&[untagged(102)]).unwrap()),
+    );
+    let result = client.deletion().delete_entire_package(confirmation).await;
+    assert!(matches!(
+        result,
+        Err(OciError::DeletionVerificationFailed {
+            details: DeletionError::Confirmation,
+            ..
+        })
+    ));
+    assert!(transport.delete_requests.is_empty());
 }
 
 #[tokio::test]
