@@ -105,7 +105,7 @@ impl Uploader {
         input: String,
     ) -> Result<Self, ProxyError> {
         let signing_key = signing
-            .resolve_signing_key_str()
+            .resolve_signing_key_file()
             .ok_or(BuildError::SigningKey)?;
         let key = ctx.public_key()?;
         let index = state.index.live.clone();
@@ -134,7 +134,7 @@ impl Uploader {
         };
         check_scheduling(&oci).await?;
         let signer = PathSigner::load(&signing_key).await?;
-        if signer.public_key != index.key {
+        if signer.public_key() != index.key {
             return Err(BuildError::WrongKey.into());
         }
         Ok(Self {

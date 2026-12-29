@@ -14,12 +14,6 @@ impl SigningKeyArgs {
     pub fn resolve_signing_key_file(&self) -> Option<PathBuf> {
         self.signing_key_file.clone()
     }
-
-    /// 解析为字符串形式（用于向下游传递）
-    pub fn resolve_signing_key_str(&self) -> Option<String> {
-        self.resolve_signing_key_file()
-            .map(|p| p.to_string_lossy().to_string())
-    }
 }
 
 #[cfg(test)]
@@ -27,6 +21,17 @@ mod tests {
     use std::path::PathBuf;
 
     use super::SigningKeyArgs;
+
+    #[cfg(unix)]
+    #[test]
+    fn signing_paths_keep_non_utf8_bytes() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let path = PathBuf::from(OsString::from_vec(b"/tmp/key-\xff".to_vec()));
+        let args = SigningKeyArgs {
+            signing_key_file: Some(path.clone()),
+        };
+        assert_eq!(args.resolve_signing_key_file(), Some(path));
+    }
 
     #[test]
     fn test_signing_key_resolution() {

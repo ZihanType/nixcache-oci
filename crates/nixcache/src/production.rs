@@ -824,9 +824,9 @@ pub async fn fixture(
         receipt::content,
     };
 
-    let signing_key_file = signing.resolve_signing_key_str();
+    let signing_key_file = signing.resolve_signing_key_file();
     if let Some(path) = &signing_key_file
-        && PathSigner::load(path).await?.public_key != public_key
+        && PathSigner::load(path).await?.public_key() != public_key
     {
         return Err(BuilderError::Production(ProductionError::SigningKey));
     }

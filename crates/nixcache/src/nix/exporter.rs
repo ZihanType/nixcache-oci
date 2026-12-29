@@ -2,7 +2,7 @@ use crate::error::NixCommand;
 use std::{
     io,
     num::{NonZeroU64, NonZeroUsize},
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
     time::{Duration, Instant},
@@ -188,7 +188,7 @@ pub struct ParallelExportConfig {
     /// 最大并发导出任务数
     pub concurrency: NonZeroUsize,
     /// 签名私钥文件路径
-    signing_key_file: Option<String>,
+    signing_key_file: Option<PathBuf>,
     /// 是否在遇到单个产物导出失败时立即中止退出
     pub strict: bool,
     /// 目标平台系统架构
@@ -209,9 +209,12 @@ impl ParallelExportConfig {
 
     pub fn try_new(
         system: SystemArch,
-        signing_key_file: Option<String>,
+        signing_key_file: Option<PathBuf>,
     ) -> Result<Self, ExportError> {
-        if signing_key_file.as_ref().is_some_and(String::is_empty) {
+        if signing_key_file
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
             return Err(ExportError::MissingKey);
         }
         Ok(Self {
@@ -604,16 +607,16 @@ impl ParallelExporter {
         attempts.stage = Step::Manifest;
         // 标准 Nix 签名和清单绑定使用同一已核实的密钥。仅对回读通过的正文签名，
         // 不能把测试或构建用签名写回本机 Store，也不能让它成为后续构建的复用依据。
-        if verify_private(item, &signer.public_key).is_err() {
+        if verify_private(item, signer.public_key()).is_err() {
             index_entry.add_signature(signer.sign(&expected))?;
         }
         oci_client
             .paths()
-            .publish(&mut index_entry, &signer.public_key, |message| {
+            .publish(&mut index_entry, signer.public_key(), |message| {
                 signer.sign(message)
             })
             .await?;
-        ExportedStorePath::verify(oci_client, index_entry, &signer.public_key)
+        ExportedStorePath::verify(oci_client, index_entry, signer.public_key())
     }
 }
 
@@ -622,6 +625,7 @@ mod tests {
     use std::{
         collections::HashMap,
         io::{self},
+        path::PathBuf,
         pin::Pin,
         sync::{Arc, Mutex},
         task::{Context, Poll},
@@ -704,7 +708,7 @@ mod tests {
     #[test]
     fn export_config_rejects_an_explicit_empty_key() {
         assert!(
-            ParallelExportConfig::try_new(SystemArch::X86_64Linux, Some(String::new())).is_err()
+            ParallelExportConfig::try_new(SystemArch::X86_64Linux, Some(PathBuf::new())).is_err()
         );
     }
 
@@ -849,7 +853,7 @@ mod tests {
             .await
             .unwrap();
         assert!(status.success());
-        let signer = PathSigner::load(key.to_str().unwrap()).await.unwrap();
+        let signer = PathSigner::load(&key).await.unwrap();
         let mut paths = Vec::new();
         for i in 0..3 {
             let output = Command::new("nix")
@@ -893,7 +897,7 @@ mod tests {
         .unwrap();
         let config = ParallelExportConfig {
             concurrency: concurrency.try_into().unwrap(),
-            signing_key_file: Some(key.to_str().unwrap().into()),
+            signing_key_file: Some(key.clone()),
             strict: true,
             system: SystemArch::X86_64Linux,
             origin: Some(OriginMetadata {

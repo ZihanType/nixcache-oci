@@ -1,6 +1,7 @@
 //! 使用已有的 Nix 缓存签名密钥签署独立路径绑定，私钥内容不进入回执或错误信息。
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::signature::{Ed25519KeyPair, KeyPair};
+use std::path::Path;
 use tokio::fs::read_to_string;
 use zeroize::Zeroizing;
 
@@ -9,16 +10,24 @@ use crate::{BuilderError, validation::ExportError};
 pub(crate) struct PathSigner {
     name: String,
     pair: Ed25519KeyPair,
-    pub(crate) public_key: String,
+    public_key: String,
 }
 
 impl PathSigner {
-    pub(crate) async fn load(file: &str) -> Result<Self, BuilderError> {
+    pub(crate) fn public_key(&self) -> &str {
+        &self.public_key
+    }
+
+    pub(crate) async fn load(file: &Path) -> Result<Self, BuilderError> {
         let secret = Zeroizing::new(read_to_string(file).await?);
         let (name, encoded) = secret
             .trim()
             .split_once(':')
-            .filter(|(name, _)| !name.is_empty() && !name.contains(char::is_control))
+            .filter(|(name, _)| {
+                !name.is_empty()
+                    && !name.contains(char::is_control)
+                    && !name.contains(char::is_whitespace)
+            })
             .ok_or(BuilderError::Export(ExportError::PrivateKeyFormat))?;
         let bytes = Zeroizing::new(STANDARD.decode(encoded)?);
         // Nix 的 Ed25519 私钥由 32 字节种子和 32 字节公钥拼接，必须核实两者匹配。
