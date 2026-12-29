@@ -494,7 +494,9 @@ with TemporaryDirectory() as credentials, ThreadingHTTPServer(("127.0.0.1", 0), 
     # 运行身份必须与当前作业一致，旧业务变量不参与交叉校验。
     worker = dict(env, GITHUB_ACTIONS="true", GITHUB_REPOSITORY="fixture/ci")
     error = check("init", "--run-id", "124", worker=worker, success=False)
-    assert "当前作业" in error
+    assert error.strip() == "显式运行信息与当前作业不符", error
+    error = check("init", "--repo", "private-input", worker=worker, success=False)
+    assert error.strip() == "命令行参数无效", error
     for layer in layers:
         content = blobs.pop(layer["digest"])
         check("init", success=False)

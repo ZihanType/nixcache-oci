@@ -65,6 +65,7 @@ impl AppError {
             Self::Build(BuilderError::Inventory(_)) => "GHCR 存储盘点失败，请核对加密报告",
             Self::Build(BuilderError::Metrics(_)) => "上传计量失败，请核对计量报告",
             Self::Build(_) => "GHCR 缓存操作失败",
+            Self::Cli(CliError::RunMismatch(_)) => "显式运行信息与当前作业不符",
             Self::Cli(_) => "参数或凭据无效",
             Self::Artifact(_) => "附件或凭据操作失败",
             Self::Oci(_) => "GHCR 请求失败",
@@ -110,7 +111,14 @@ async fn run_cli() {
 }
 
 async fn run() -> Result<(), AppError> {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        // clap 的详细诊断可能包含原始参数、路径和派生出的建议值。
+        if in_actions() && error.use_stderr() {
+            eprintln!("命令行参数无效");
+            process::exit(error.exit_code());
+        }
+        error.exit()
+    });
     #[cfg(feature = "test-ghcr")]
     fixtures::install(cli.fixtures);
     let ctx = &cli.inputs;
