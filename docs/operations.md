@@ -1,8 +1,8 @@
 # 缓存操作手册
 
-本文适用于 v14.0.3。所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
+所有写入、发布与 GC 都以同一 GHCR 包为单位。使用方需要保证同一个包只有一个发布者，并让维护和发布互斥。
 
-按[恢复手册](recovery.md)区分提交中断、单个归档损坏、索引丢失和首次迁移。
+按[恢复手册](recovery.md)区分提交中断、单个归档损坏、索引丢失和格式不兼容。
 
 ## 配置目标和签名
 
@@ -13,7 +13,7 @@
 
 ## 配置工作流
 
-先核对[发行清单](releases.md#验证与发布顺序)。构建、预热、迁移、修复、回收和重建共享工作流级互斥组。按仓库授权触发来源，核对受信工作流、调用者、输入身份和运行尝试。需要限制分支时，在调用方按远程引用核对，勿把私有分支名写入公开载荷。构建前运行 `nixcache check-scheduling`，调度暂停时停止。
+示例中的 `@<发行标签>` 需替换为与工具一致的完整稳定标签，先核对[发行清单](releases.md#验证与发布顺序)。构建、预热、修复、回收和重建共享工作流级互斥组。按仓库授权触发来源，核对受信工作流、调用者、输入身份和运行尝试。需要限制分支时，在调用方按远程引用核对，勿把私有分支名写入公开载荷。构建前运行 `nixcache check-scheduling`，调度暂停时停止。
 
 两个平台在各自 Runner 并行构建。每个平台一次登记同机全部配置，共用 Store。普通提交、私有派发、手动执行和每四小时预热都走同一发布流程。定时任务还需检查当日完整验收是否成功，按[验收规则](#选择验收级别)补验。
 
@@ -29,7 +29,7 @@ permissions:
   packages: write
 steps:
   - name: 初始化缓存
-    uses: ZihanType/nixcache-oci/actions/init@v14.0.3
+    uses: ZihanType/nixcache-oci/actions/init@<发行标签>
     env:
       NIXCACHE_REQUIRE_PRIVATE: 'true'
     with:
@@ -51,9 +51,9 @@ steps:
 
 ## 从路径清单重建索引
 
-适用于已经保存新版受控清单的私有包。计划内索引格式变更和可变元数据意外丢失都走同一入口。保留 `nixcache-initialized`、受控路径清单和正文。无需预删旧生产入口，勿用 `init` 重置。只有旧格式归档清单时先执行[首次迁移](adr/0038-return-to-ghcr-publication.md#首次切换)。
+适用于保存受控路径清单的私有包。索引格式不兼容和可变元数据意外丢失都走同一入口。保留 `nixcache-initialized`、受控路径清单和正文。无需预删旧生产入口，勿用 `init` 重置。
 
-在与构建、发布、修复、迁移和回收互斥的 Linux 写作业运行 `nixcache rebuild-index`。使用目标 `NIXCACHE_REPO`、独立配置的 `NIXCACHE_PUBLIC_KEY` 和作业的 `GITHUB_TOKEN`，授予 `packages: write`。不读取签名私钥、旧账本、快照、私有配置或构建材料。不需安装 Nix 或构建系统。
+在与构建、发布、修复和回收互斥的 Linux 写作业运行 `nixcache rebuild-index`。使用目标 `NIXCACHE_REPO`、独立配置的 `NIXCACHE_PUBLIC_KEY` 和作业的 `GITHUB_TOKEN`，授予 `packages: write`。不读取签名私钥、旧账本、快照、私有配置或构建材料。不需安装 Nix 或构建系统。
 
 1. 核准私有包、初始化标记和匿名拒绝后，工具把 `nixcache-scheduling` 标签切到独立空标记表示暂停。调度方在检出构建输入前先用只读命令 `nixcache check-scheduling` 复核。写命令也会核对，个人代理仍可读可用快照。
 2. 按版本枚举，含无标签版本、旧目标以及取消前完成的上传。核验清单归属、Nix 签名、压缩绑定和唯一归档层。每个压缩摘要只查一次存在性和大小。仅缺少私有记录的引用才按路径哈希向官方缓存请求签名证明，递归核实完整路径，支持自引用和环。
@@ -129,7 +129,7 @@ SSH 验证用 `nixcache artifact decrypt --non-interactive receipt.enc --output 
 ## 发布与验收
 
 1. 各平台[登记目标](#登记-ci-构建通知)后启用构建期间后台上传。构建返回后[捕获结果](#捕获构建结果)，再在 `if: always()` 步骤里用 `actions/proxy` 的 `operation: stop` 清理代理。
-2. 由一个与回收、迁移及恢复互斥的任务调用 `actions/finish`。传入实际构建轮次 `round`、全部预期平台 `systems`、输入来源尝试 `input-attempt`、发布任务名 `publish-job`、验收原因 `reason` 和 `receipt-attempts`，例如 `{"x86_64-linux":2,"aarch64-darwin":1}`。重跑平台即使没有生成新回执也会改变构建轮次。只有本次构建工作流核实过的回执尝试才能参加发布。
+2. 由一个与回收及恢复互斥的任务调用 `actions/finish`。传入实际构建轮次 `round`、全部预期平台 `systems`、输入来源尝试 `input-attempt`、发布任务名 `publish-job`、验收原因 `reason` 和 `receipt-attempts`，例如 `{"x86_64-linux":2,"aarch64-darwin":1}`。重跑平台即使没有生成新回执也会改变构建轮次。只有本次构建工作流核实过的回执尝试才能参加发布。
 3. 发布任务需要 `packages: write` 和 `actions: read`，配置 `repo`、`artifact-key` 与独立的 `public-key`。发布端核验包私有性、拒绝匿名读取、回执来源、输入、签名及闭包。无需签名私钥。集合为空时停止。同一路径的原始内容或引用冲突时整轮停止。仅压缩版本不同时优先沿用当前有效版本。
 4. 在独立的只读验收任务安装 Nix 和匹配版本的工具，将发布步骤的 `round`、`attempts` 分别传给 `actions/verify` 的 `round` 和 `receipt-attempts`。
 
@@ -299,7 +299,7 @@ nixcache gc --retention-days 3 --snapshot-retention-days 7 --dry-run --report-fo
 
 `list` 从 GHCR 读取签名索引，优先使用 `GITHUB_TOKEN` 或 `GH_TOKEN`，均未设置时使用个人设备已保存的 PAT。GitHub Actions 只输出汇总。超过产物保留期后，仍被有效产物直接或间接引用的私有依赖继续受保护，包括相互引用的产物。保护不改写时间。官方与私有记录占用同一路径哈希时，续期与回收都拒绝覆盖依赖关系。下载与验收重试均不续期。
 
-在独立的手动或定时工作流调用 [GC Action](../actions/gc/action.yml)。与构建、迁移、恢复和修复共用工作流级互斥组，覆盖上传、发布和回收全程。作业需要 `packages: write` 和包的 Admin 权限。向 Action 提供 `repo`、`public-key`、`artifact-key`、`retention-days` 和 `snapshot-retention-days`。命令行使用 `NIXCACHE_REPO`、`NIXCACHE_PUBLIC_KEY` 和作业的 `GITHUB_TOKEN`。
+在独立的手动或定时工作流调用 [GC Action](../actions/gc/action.yml)。与构建、恢复和修复共用工作流级互斥组，覆盖上传、发布和回收全程。作业需要 `packages: write` 和包的 Admin 权限。向 Action 提供 `repo`、`public-key`、`artifact-key`、`retention-days` 和 `snapshot-retention-days`。命令行使用 `NIXCACHE_REPO`、`NIXCACHE_PUBLIC_KEY` 和作业的 `GITHUB_TOKEN`。
 
 `gc --dry-run` 只预览。正式执行先核实当前索引、账本、版本归属和完整分页，再通过同一生产入口提交过期路径退出和待回收记录。有效依赖、仍在共享的正文、额外标签、格式无法识别和归属不明的版本均受保护。未登记的路径清单须验签并且超过产物保留期。历史元数据须有账本中被替换的摘要记录，已无标签、超过快照保留期且完整核验通过。历史快照不会延长正文的保留期。
 
@@ -309,18 +309,9 @@ GC Action 分别记录索引与账本读取、版本枚举、候选核实、过�
 
 `nixcache gc --check-permissions` 只创建并删除空探测版本，不执行常规清理。它不能与 `--dry-run` 同用。
 
-## 从旧版切换
+## 明确要求销毁整个缓存包时
 
-已有按路径签名的受控清单时，保留归档和生产入口。格式升级按[重建索引](#从路径清单重建索引)处理。只有按正文共享的旧清单时，须按[首次切换](adr/0038-return-to-ghcr-publication.md#首次切换)独立迁移。
-
-1. 暂停调度并排空旧任务，核对仓库、包、公钥和新旧工具版本。仅用固定的 `v13.0.4` 导出旧元数据。保留旧服务和全部归档，暂停 GC。
-2. 一次性导入逐路径核实原记录、隔离依据、官方引用、正文和新清单。纳入当前配置以外的路径。已有正文直接复用，统一提交索引与账本，回读并核对原始添加时间和续期。
-3. 用真实配置完成双平台构建和完整验收。本机用新版只读代理核实同一轮探针，再由迁移工作流专门核验和清理已替换的旧清单。保留新清单、共享正文和无法证明归属的版本。常规回收和整包删除均不能代替此步骤。
-4. 统一切换工作流、工具和个人代理。保留迁移证据，核实预热、补验、复用、统计和回收。旧云资源的处置单独确认。
-
-### 明确要求销毁整个缓存包时
-
-仅在针对当前目标明确要求销毁时执行。整包删除覆盖全部平台、历史版本和归档正文。执行前确认已安排读取中断和数据处置。常规升级、首次迁移和索引重建均须保留缓存包。
+仅在针对当前目标明确要求销毁时执行。整包删除覆盖全部平台、历史版本和归档正文。执行前确认已安排读取中断和数据处置。常规升级和索引重建均须保留缓存包。
 
 1. 安排读取中断，停止相关读写和 GC，排空运行中和排队的任务，核对目标及授权范围。
 2. 在本机执行 `nixcache delete-package --repo owner/repo --dry-run`，核对 `target`、`owner`、包 ID、可见性、版本总数和 `versionsById` 中每个版本的标签。空列表表示该版本没有标签。标签可能包含私有对象摘要，预览内容请保留在本机，GitHub Actions 只展示统计。出现 404、归属不明、版本清单不完整或目标不符时停止。零版本或只有新初始化标记时 `confirmation` 为 `null`，跳过删除。
@@ -336,7 +327,7 @@ permissions:
   actions: read
   contents: read
 steps:
-  - uses: ZihanType/nixcache-oci/actions/report@v14.0.3
+  - uses: ZihanType/nixcache-oci/actions/report@<发行标签>
     with:
       kind: metrics
       build-prefix: Build

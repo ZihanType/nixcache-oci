@@ -24,9 +24,7 @@ nixcache init
 
 工具自动追加 `/nix-cache`。所有平台读写同一个包 `ghcr.io/owner/repo/nix-cache`。新缓存先执行一次 `nixcache init`。初始化需要写包权限，无需安装 Nix 或提供签名密钥。先写固定空标记，核实包为 Private、GHCR 拒绝匿名拉取且包内只有该标记后，创建空索引和账本。重复执行只校验，任一层缺失或损坏都不会重建。
 
-新版私有包的索引格式升级和可变元数据意外丢失都可在独立的 Linux 作业中运行 [`nixcache rebuild-index`](docs/operations.md#从路径清单重建索引)。只需受控路径清单、归档和独立信任配置。回读并下载探针验签通过后才恢复调度。
-
-已有缓存先核对[首次迁移条件](docs/operations.md#从旧版切换)。`init` 不会迁移元数据或清空已有缓存。
+受控路径清单完整时，不兼容的索引格式变更和可变元数据意外丢失都可在独立的 Linux 作业中运行 [`nixcache rebuild-index`](docs/operations.md#从路径清单重建索引)。只需受控路径清单、归档和独立信任配置。回读并下载探针验签通过后才恢复调度。
 
 个人设备设置 `NIXCACHE_REPO` 和 `NIXCACHE_PUBLIC_KEY` 后，运行 `nixcache auth login` 验证并保存 GHCR 只读 PAT。运行 `nixcache proxy --personal --trusted-key "$NIXCACHE_PUBLIC_KEY" --segments memory` 启动前台代理。默认地址为 `http://127.0.0.1:37515`。客户端需配置信任的缓存公钥和本地 netrc。
 
@@ -101,7 +99,7 @@ and env PATH=(dirname "$native_nix")":$PATH" NIXCACHE_BIN="$target/debug/nixcach
 
 Loom 并发测试使用项目专用的 `nixcache_loom`，避免影响 Tokio 的网络模块。代理递归查询和端到端测试需要真实的 Nix。端到端测试用 Python 和仅连接回环地址的测试工具模拟 GHCR 与 Packages API，生成临时密钥，覆盖多平台发布、共享归档、续期、回收、签名下载和整包删除。无需 Docker。生产工具拒绝测试端口。
 
-单独核对缓存包初始化、匿名拉取和原名重建无需 Nix。以下命令只操作回环模拟包。
+单独核对缓存包初始化、匿名拉取限制和整包删除保护无需 Nix。以下命令只操作回环模拟包。
 
 ```fish
 cargo build --locked -p nixcache --features test-ghcr
