@@ -2,7 +2,6 @@
 # 常驻代理和临时代理共用同一套故障决策。兼容 macOS 自带 Bash 3.2。
 set -euo pipefail
 set +x
-nix_bin=${NIXCACHE_REAL_NIX:-$(command -v nix)}
 run_client() { "$nix_bin" "$@"; }
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
@@ -28,6 +27,7 @@ usage() {
   nixcache exec [缓存参数] -- 命令 [参数...]
   nixcache exec-temporary [缓存参数] --segments memory|disk --credentials stored|login|temporary -- 命令 [参数...]
   未安装用户模块时用 bash nix/exec-temporary.sh --config /绝对路径/缓存配置.nix 代替 nixcache exec-temporary。
+  源码入口可用 --native-nix 指定原生 Nix 可执行文件的绝对路径。
   磁盘模式还要指定 --partial-dir 绝对路径 --disk-limit-mib 总上限 --partial-ttl-hours 闲置保留小时数。
   临时代理自动复用与发行清单匹配的本地程序，也可用 --binary 指定。
   --wait-for-service 在完成后检查常驻服务。
@@ -40,6 +40,7 @@ HELP
   credential_help
 }
 mode='' segments='' directory='' limit='' ttl='' credentials='' binary='' profile='' config=''
+nix_bin='' installed=''
 private_only=no privileged=no wait_for_service=no non_interactive=no snapshot_digest=''
 required=()
 while (( $# )); do
@@ -50,12 +51,17 @@ while (( $# )); do
       [[ -z $profile && -z $config ]] || fail '只能指定一份缓存配置'
       if [[ $1 == --config ]]; then config=${2:?缺少缓存配置}; else profile=${2:?缺少配置文件}; fi
       shift ;;
+    --native-nix)
+      [[ -z $nix_bin ]] || fail '只能指定一个原生 Nix'
+      nix_bin=${2:?缺少原生 Nix 路径}; shift ;;
     --segments) segments=${2:?缺少分段方式}; shift ;;
     --partial-dir) directory=${2:?缺少分段目录}; shift ;;
     --disk-limit-mib) limit=${2:?缺少磁盘配额}; shift ;;
     --partial-ttl-hours) ttl=${2:?缺少保留时间}; shift ;;
     --binary) binary=${2:?缺少程序路径}; shift ;;
-    --credentials) credentials=${2:?缺少凭据方式}; shift ;;
+    --credentials)
+      [[ -z $credentials ]] || fail '只能指定一种凭据方式'
+      credentials=${2:?缺少凭据方式}; shift ;;
     --wait-for-service) wait_for_service=yes ;;
     --private-only) private_only=yes ;;
     --non-interactive) non_interactive=yes ;;
@@ -79,6 +85,23 @@ if [[ $mode != raw ]]; then
     fail '无交互临时代理只允许 --credentials stored'
   fi
 fi
+
+# 用户模块将当前代次的公开配置和工具路径写入同一份文件。源码入口从本次源码取清单与钩子。
+if [[ -n $profile ]]; then
+  [[ -z $nix_bin ]] || fail '--native-nix 仅用于源码入口'
+  settings=$(cat "$profile")
+  {
+    read -r repo; read -r key; read -r official; read -r service_port; read -r temporary_port
+    read -r nix_bin; read -r release; read -r hook_source; read -r installed
+  } <<< "$settings"
+else
+  [[ -n $config && -f $config ]] || fail '请用 --config 指定缓存配置文件'
+  dir=$(cd "$(dirname "$0")" && pwd -P)
+  release=$dir/../release-manifest.json
+  hook_source=$dir/before-build.sh
+  if [[ -z $nix_bin ]]; then nix_bin=$(bash "$dir/native-nix.sh"); fi
+fi
+[[ $nix_bin == /* && -f $nix_bin && -x $nix_bin ]] || fail '原生 Nix 必须是可执行文件的绝对路径'
 
 # 常用的构建、开发与运行命令走保护入口，其他子命令直接交还给 Nix。
 if [[ $mode == raw ]]; then
@@ -110,16 +133,13 @@ if [[ $mode == raw ]]; then
   esac
 fi
 # 只读取缓存连接与信任信息。命令及其参数保持原有边界，禁止拼接成脚本文本。
-if [[ -n $profile ]]; then
-  settings=$(cat "$profile")
-else
-  [[ -n $config && -f $config ]] || fail '请用 --config 指定缓存配置文件'
+if [[ -z $profile ]]; then
   settings=$(run_client eval --raw --file "$config" --apply '
     c: builtins.concatStringsSep "\n" [ c.repo c.publicKey c.upstream (toString c.port) (toString c.temporaryPort) ]')
+  {
+    read -r repo; read -r key; read -r official; read -r service_port; read -r temporary_port
+  } <<< "$settings"
 fi
-{
-  read -r repo; read -r key; read -r official; read -r service_port; read -r temporary_port
-} <<< "$settings"
 repo=$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')
 [[ $repo =~ ^[a-z0-9-]+/[a-z0-9_.-]+$ && $repo != */.. && $repo != */. ]] || fail '缓存仓库名无效'
 [[ $service_port =~ ^[0-9]+$ && $temporary_port =~ ^[0-9]+$ && $service_port != "$temporary_port" ]] || fail '回环端口配置无效'
@@ -166,9 +186,7 @@ wait_for_exit() {
 }
 start_proxy() {
   local -a args
-  local NIXCACHE_PUBLIC_KEY=$key
-  export NIXCACHE_PUBLIC_KEY
-  args=(proxy --personal --port "$port" --repo "$repo" --trusted-key "$key" --upstream "$official" --segments "$segments")
+  args=(proxy --personal --port "$port" --repo "$repo" --public-key "$key" --upstream "$official" --segments "$segments")
   if [[ $non_interactive == yes ]]; then args+=(--non-interactive); fi
   if [[ -n $snapshot_digest ]]; then args+=(--snapshot-digest "$snapshot_digest"); fi
   if [[ $segments == disk ]]; then
@@ -178,7 +196,7 @@ start_proxy() {
   args+=(--ready-file "$tmp/ready")
   case $credentials in
     login)
-      if "$tmp/nixcache" auth login --repo "$repo"; then
+      if "$tmp/nixcache" auth login --repo "$repo" --public-key "$key"; then
         # 已保存的凭据可直接重试，避免再次撤销其他客户端会话。
         credentials=stored
       else
@@ -191,11 +209,11 @@ start_proxy() {
       unset ghcr_pat
       IFS= read -rsp '请输入本机 GHCR 只读 PAT ' ghcr_pat || exit 1
       printf '\n' >&2
-      "$tmp/nixcache" "${args[@]}" --token-stdin < <(printf '%s\n' "$ghcr_pat") &
+      "$tmp/nixcache" "${args[@]}" --github-token-stdin < <(printf '%s\n' "$ghcr_pat") &
       pid=$!
       unset ghcr_pat ;;
   esac
-  if [[ -z $pid ]]; then "$tmp/nixcache" "${args[@]}" & pid=$!; fi
+  if [[ -z $pid ]]; then "$tmp/nixcache" "${args[@]}" --github-token-stored & pid=$!; fi
   # 与 CI 刷新超时一致，给完整索引验签留出两分钟。不能接管意外占用端口的服务。
   for ((i=0;i<1200;i++)); do
     if ! kill -0 "$pid" 2>/dev/null; then
@@ -263,27 +281,20 @@ if [[ $mode == exec-temporary ]]; then
   fi
   case $credentials in stored|login|temporary) ;; *) fail '凭据方式无效' ;; esac
   port=$temporary_port
-  system=$(run_client eval --raw --impure --expr builtins.currentSystem)
-  if [[ -n $profile ]]; then
-    release=${NIXCACHE_MANIFEST:?缺少发行清单}
-    installed=${NIXCACHE_LOCAL_BINARY:-}
-  else
-    release=$(cd "$(dirname "$0")/.." && pwd -P)/release-manifest.json
-    installed=
-  fi
-  # shellcheck disable=SC2016 # 插值由 Nix 执行。
-  asset=$(RELEASE_MANIFEST="$release" SYSTEM_NAME="$system" run_client eval --impure --raw --expr '
+  [[ -f $release && -r $release ]] || fail '发行清单不可读'
+  # shellcheck disable=SC2016 # 插值由 Nix 执行，-I 显式提供当前版本的清单路径。
+  asset=$(run_client eval --impure --raw -I "nixcache-manifest=$release" --expr '
     let
-      manifest = builtins.fromJSON (builtins.readFile (builtins.getEnv "RELEASE_MANIFEST"));
-      system = builtins.getEnv "SYSTEM_NAME";
+      manifest = builtins.fromJSON (builtins.readFile <nixcache-manifest>);
+      system = builtins.currentSystem;
       a = builtins.getAttr system manifest.nixcache;
     in
       assert builtins.match "[0-9a-f]{40}" manifest.version != null;
       assert builtins.match "[0-9]+[.][0-9]+[.][0-9]+" manifest.release != null;
       assert a.url == "https://github.com/ZihanType/nixcache-oci/releases/download/bin-${manifest.version}/nixcache-${system}";
       assert builtins.match "sha256-[A-Za-z0-9+/]{43}=" a.hash != null;
-      builtins.concatStringsSep "\n" [ a.url a.hash manifest.release ]') || fail '发行清单无效'
-  { read -r url; read -r hash; read -r version; } <<< "$asset"
+      builtins.concatStringsSep "\n" [ system a.url a.hash manifest.release ]') || fail '发行清单无效'
+  { read -r system; read -r url; read -r hash; read -r version; } <<< "$asset"
   # 先查 fetchurl 的本地固定输出。原始文件被回收后，包装器仍可能引用同版安装包。
   if [[ -z $binary ]]; then
     if cached=$(nix-store --print-fixed-path sha256 "$hash" "nixcache-$system" 2>/dev/null) &&
@@ -291,8 +302,8 @@ if [[ $mode == exec-temporary ]]; then
       binary=$cached
     else
       if [[ -z $profile ]]; then
-        # PATH 上的包装器可以给出原生程序位置，独立 Nix 返回空值。
-        installed=$(NIXCACHE_LOCAL_BINARY='' nix eval --offline --impure --raw --expr 'builtins.getEnv "NIXCACHE_LOCAL_BINARY"') || installed=
+        # 仅将包装器提供的路径作为候选，仍需核对发行清单。
+        installed=$(nix --nixcache-tool-path 2>/dev/null) || installed=
       fi
       for candidate in "$installed" "$(command -v nixcache || true)"; do
         if [[ -f $candidate ]] && [[ $(run_client hash file --type sha256 --sri "$candidate") == "$hash" ]]; then
@@ -314,6 +325,9 @@ if [[ $mode == exec-temporary ]]; then
   run_client store add --mode flat --name "nixcache-$system" "$tmp/nixcache" >/dev/null
 fi
 
+# 源码入口下 -- 后的命令也应解析到原生 Nix，避免重新经过常驻代理。
+export PATH="${nix_bin%/*}:$PATH"
+
 origin="http://127.0.0.1:$port"
 base="$origin/_runs/$run_id"
 netrc="$index/local-$port.netrc"
@@ -322,16 +336,10 @@ if [[ $private_only == yes ]]; then substituter="$base/private"; fi
 
 # 构建钩子由 daemon 执行，只固化本次命令的公开地址、程序及认证文件路径。
 prepare_hook() {
-  local source
-  if [[ -n $profile ]]; then
-    source=${NIXCACHE_HOOK_SOURCE:?缺少构建钩子}
-  else
-    source=$(dirname "$0")/before-build.sh
-  fi
   {
     printf '#!%s\nset -eu\n' "$BASH"
     printf 'set -- %q %q %q\n' "$(command -v curl)" "$netrc" "$base/_status"
-    cat "$source"
+    cat "$hook_source"
   } > "$tmp/nixcache-before-build"
   chmod 700 "$tmp/nixcache-before-build"
   hook=$(run_client store add --mode nar "$tmp/nixcache-before-build")

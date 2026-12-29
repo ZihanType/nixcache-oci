@@ -20,7 +20,17 @@
 }
 ```
 
-宿主管理员需要把该用户加入 Nix 的 `trusted-users`，保证 daemon 接受用户指定的代理和 netrc。受信任用户具有接近 root 的权限。避免信任所有用户。模块为当前用户写入 `nix/nix.conf`，只使用本地替代源。Linux 使用 systemd 用户服务和 Secret Service，macOS 使用 launchd 用户代理和钥匙串。激活后执行 `nixcache auth login --repo owner/repository`，凭据更新后服务会重启。详细命令见[个人设备](../docs/operations.md#个人设备)。
+宿主管理员需要把该用户加入 Nix 的 `trusted-users`，保证 daemon 接受用户指定的代理和 netrc。受信任用户具有接近 root 的权限。避免信任所有用户。模块为当前用户写入 `nix/nix.conf`，只使用本地替代源。Linux 使用 systemd 用户服务和 Secret Service，macOS 使用 launchd 用户代理和钥匙串。激活后执行 `nixcache auth login`，在隐藏提示中输入本机的只读 PAT。凭据更新后服务会重启。
+
+Home Manager 将声明的仓库和公钥一起传给常驻代理、临时代理、`auth login` 和 `auth status`。日常的 `list` 与 `metadata` 也使用这组配置，默认通过 `--github-token-stored` 读取系统凭据库。指定其他凭据来源时只使用所选来源。临时代理的凭据方式另行指定。
+
+```fish
+nixcache auth status --non-interactive
+nixcache list --limit 10
+nixcache metadata
+```
+
+只要写出 `--repo`，即使与配置相同，也要自行传入配套公钥和该命令需要的凭据来源。例如查询另一个仓库时运行 `nixcache metadata --repo other/project --public-key "$other_key" --github-token-file "$token_file"`。管理命令、手动启动的 `proxy` 和附件命令按原样转交原生程序。原生程序的参数见[个人设备](../docs/operations.md#个人设备)。
 
 在设置了用户会话 PATH 的环境里，`nix build`、`nix develop` 等命令先核对私有索引与公钥。代理不可用时停止，交互用户可重试、只使用官方缓存或同时允许本地编译。无交互终端时退出。正在运行的任务无法由构建前钩子撤回。直接调用原生程序的绝对路径会绕过包装。设置 `wrapNix = false;` 可只启用服务和用户配置。
 
@@ -37,7 +47,7 @@
 
 ## 在缓存环境中执行命令
 
-Home Manager 安装的 `nixcache` 提供 `exec` 和 `exec-temporary`，其他子命令转交原生程序。可用 `lib.getExe config.services.nixcache.client` 在 Nix 模块中取得该入口的绝对路径。独立发行的原生程序和 CI 使用原有命令。
+Home Manager 安装的 `nixcache` 还提供 `exec` 和 `exec-temporary`。可用 `lib.getExe config.services.nixcache.client` 在 Nix 模块中取得该入口的绝对路径。
 
 ```fish
 nixcache exec -- nix build "path:.#default"
@@ -72,6 +82,13 @@ bash nix/exec-temporary.sh --config "$cache_config" --segments memory --credenti
 - `login` 隐藏输入 PAT，验证后写入系统凭据库，并撤销旧代理会话，可能中断其他下载。
 - `temporary` 隐藏输入 PAT，只通过匿名管道临时传入。常驻代理仍需单独配置凭据。
 
-源码入口按本机平台和发行清单的 SHA-256 定位 Nix store 中的固定输出。若已回收该文件，继续检查已安装的包装器提供的原生程序和 PATH 上的单文件程序。没有匹配版本时才下载。显式指定 `--binary` 时只检查指定文件。所有来源都要在执行前校验临时副本。
+源码入口调用 `bash nix/native-nix.sh` 获取原生 Nix 路径。它先查询包装器的 `nix --nixcache-native-path`，普通安装使用 `nix-store` 同目录的 Nix 或 PATH 中的 Nix。部署脚本需要提权时，执行一次查询，将同一绝对路径传给 `--native-nix` 和 `--` 后面的命令，确保预取与部署使用同一个程序。
+
+```fish
+set -l native_nix (bash nix/native-nix.sh)
+and bash nix/exec-temporary.sh --config "$cache_config" --native-nix "$native_nix" --segments memory --credentials stored --sudo -- "$native_nix" build "path:.#default"
+```
+
+源码入口按本机平台和发行清单的 SHA-256 定位 Nix store 中的固定输出。若已回收该文件，继续检查已安装的包装器通过 `nix --nixcache-tool-path` 提供的原生程序和 PATH 上的单文件程序。没有匹配版本时才下载。显式指定 `--binary` 时只检查指定文件。所有来源都要在执行前校验临时副本。
 
 临时代理绑定端口并核对凭据和索引后，才写入认证文件和本次调用专用的就绪文件。端口冲突时不会使用旧会话。`login` 成功后，同一次调用内的重试直接读取已保存的凭据。`temporary` 每次重试都重新提示。

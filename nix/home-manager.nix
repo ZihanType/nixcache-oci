@@ -27,7 +27,7 @@ let
   run = pkgs.writeShellScript "nixcache-serve" ''
     set -eu
     ${lib.optionalString linux "export PATH=${lib.makeBinPath [ pkgs.libsecret ]}:$PATH"}
-    set -- ${lib.getExe tool} proxy --personal --trusted-key ${lib.escapeShellArg policy.publicKey} --repo ${lib.escapeShellArg repo} --port ${port} --upstream ${
+    set -- ${lib.getExe tool} proxy --personal --github-token-stored --public-key ${lib.escapeShellArg policy.publicKey} --repo ${lib.escapeShellArg repo} --port ${port} --upstream ${
       lib.escapeShellArg (if policy.allowUpstream then upstream else "")
     }
     ${lib.optionalString (disk && policy.requireTmpfs) ''
@@ -64,6 +64,10 @@ let
       upstream
       port
       (toString policy.temporaryPort)
+      (lib.getExe policy.nixPackage)
+      "${../release-manifest.json}"
+      "${./before-build.sh}"
+      (lib.getExe tool)
     ]
   );
   control = pkgs.writeShellScript "nix-cache-control" ''
@@ -74,23 +78,25 @@ let
         pkgs.curl
       ]
     }:$PATH
-    export NIXCACHE_MANIFEST=${../release-manifest.json}
-    export NIXCACHE_HOOK_SOURCE=${./before-build.sh}
-    export NIXCACHE_LOCAL_BINARY=${lib.getExe tool}
-    export NIXCACHE_REAL_NIX=${lib.getExe policy.nixPackage}
     exec ${pkgs.bash}/bin/bash ${./cache-control.sh} --profile-file ${profile} "$@"
   '';
   client = pkgs.writeShellScriptBin "nixcache" ''
-    export NIXCACHE_PUBLIC_KEY=${lib.escapeShellArg policy.publicKey}
-    case "''${1:-}" in
-      exec|exec-temporary) exec ${control} "$@" ;;
-      -h|--help)
-        ${lib.getExe tool} --help
-        exec ${control} --help ;;
-      *) exec ${lib.getExe tool} "$@" ;;
-    esac
+    exec ${pkgs.bash}/bin/bash ${./client.sh} ${
+      lib.escapeShellArgs [
+        (lib.getExe tool)
+        control
+        repo
+        policy.publicKey
+      ]
+    } "$@"
   '';
   guardedNix = pkgs.writeShellScriptBin "nix" ''
+    if [[ $# == 1 ]]; then
+      case "$1" in
+        --nixcache-native-path) printf '%s\n' ${lib.getExe policy.nixPackage}; exit ;;
+        --nixcache-tool-path) printf '%s\n' ${lib.getExe tool}; exit ;;
+      esac
+    fi
     exec ${control} --nix "$@"
   '';
 in
@@ -190,7 +196,13 @@ in
         programs.fish.functions = lib.mkIf config.programs.fish.enable {
           nix = lib.mkIf policy.wrapNix { body = "${guardedNix}/bin/nix $argv"; };
           nix_cache_clean.body = "${lib.getExe tool} cache clean --repo ${lib.escapeShellArg repo}";
-          nix_cache_auth.body = "${lib.getExe client} auth $argv --repo ${lib.escapeShellArg repo}";
+          nix_cache_auth.body = ''
+            if test "$argv[1]" = logout
+              ${lib.getExe client} auth $argv --repo ${lib.escapeShellArg repo}
+            else
+              ${lib.getExe client} auth $argv
+            end
+          '';
         };
       }
       (lib.mkIf linux {

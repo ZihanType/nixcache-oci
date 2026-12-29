@@ -15,6 +15,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CONTROL = ROOT / "cache-control.sh"
 TEMPORARY = ROOT / "exec-temporary.sh"
+NATIVE = ROOT / "native-nix.sh"
+CLIENT = ROOT / "client.sh"
 
 
 with (ROOT.parent / "crates/nixcache/Cargo.toml").open("rb") as cargo:
@@ -41,6 +43,7 @@ class CacheControl(unittest.TestCase):
         self.profile = self.root / "profile"
         self.profile.write_text(
             "Other/Repo\npublic-key\nhttps://example.invalid\n38101\n38102\n"
+            f"{self.bin}/nix\n{self.root}/tool/release-manifest.json\n{ROOT}/before-build.sh\n{self.bin}/fixture\n"
         )
         self.env = {
             "HOME": str(self.home),
@@ -49,13 +52,21 @@ class CacheControl(unittest.TestCase):
             "NIX_CONFIG": "experimental-features = nix-command flakes",
             "NIX_CONF_DIR": str(self.root),
             "NIX_USER_CONF_FILES": "/dev/null",
+            "NIX_PATH": f"nixcache-manifest={self.profile}",
             "LOG": str(self.root / "log"),
-            "REAL": shutil.which("nix"),
-            "NIXCACHE_HOOK_SOURCE": str(ROOT / "before-build.sh"),
+            "REAL": subprocess.check_output(["bash", NATIVE], text=True).strip(),
+            # 继承的业务变量和路径均不能替代本次显式输入。
+            "NIXCACHE_REPO": "unrelated/target",
+            "NIXCACHE_PUBLIC_KEY": "unrelated-key",
+            "NIXCACHE_REAL_NIX": "/unused",
+            "NIXCACHE_MANIFEST": "/unused",
+            "NIXCACHE_HOOK_SOURCE": "/unused",
+            "NIXCACHE_LOCAL_BINARY": "/unused",
         }
         self.netrc = self.home / ".cache/nixcache-proxy/other/repo/local-38101.netrc"
         self.netrc.parent.mkdir(parents=True)
         self.netrc.write_text("local")
+        (self.bin / "nix-store").symlink_to(shutil.which("nix-store"))
         self.program("sudo", 'echo elevated >>"$LOG"; exec "$@"')
         self.program(
             "curl",
@@ -85,6 +96,10 @@ esac
         self.program(
             "nix",
             """
+case $1 in
+  --nixcache-tool-path) printf '%s' "${INSTALLED:-}"; exit ;;
+  --nixcache-native-path) exit 1 ;;
+esac
 case "$1 $2" in
   'store info')
     if [[ $* == *'--store rejected'* || -n ${UNTRUSTED:-} ]]; then
@@ -95,14 +110,13 @@ case "$1 $2" in
   'store add'|'path-info --offline')
     if [[ -n ${FIXED:-} ]]; then exec "$REAL" "$@"; fi
     echo /nix/store/test-hook ;;
-  'eval --offline') printf '%s' "${INSTALLED:-}" ;;
   'eval --impure'|'eval --raw'|'hash file')
     if [[ $* == *'d: d.outPath'* ]]; then
       echo "require $3" >>"$LOG"
       [[ $3 != *missing* ]] || exit 1
       echo /nix/store/fixture
     elif [[ $* == *builtins.currentSystem* ]]; then
-      echo x86_64-linux
+      exec "$REAL" --option system x86_64-linux "$@"
     else
       exec "$REAL" "$@"
     fi ;;
@@ -176,6 +190,61 @@ esac
         return self.invoke(
             CONTROL, "--profile-file", self.profile, "--nix", *args, **kwargs
         )
+
+    def test_home_manager_client_binds_only_personal_reads(self):
+        tool = self.program("record", "printf '%s\\n' \"$@\"")
+        trusted = ["--repo", "Other/Repo", "--public-key", "public-key"]
+        stored = ["--github-token-stored"]
+        for args, extra in [
+            (["auth", "login"], trusted),
+            (["auth", "status", "--non-interactive"], trusted),
+            (["list", "--limit", "5"], trusted + stored),
+            (["metadata", "--non-interactive"], trusted + stored),
+            (["metadata", "--github-token-stdin"], trusted),
+            (["list", "--github-token-file=path with spaces"], trusted),
+            (["list", "--public-key=override"], trusted[:2] + stored),
+            (["auth", "login", "--repo", "another/repo"], []),
+            (["auth", "status", "--repo=another/repo"], []),
+            (["list", "--repo", "Other/Repo"], []),
+            (["metadata", "--repo=another/repo"], []),
+            (["auth", "logout"], []),
+            (["cache", "clean"], []),
+            (["proxy", "--personal"], []),
+            (["artifact", "decrypt", "input"], []),
+            (["init"], []),
+            (["publication", "commit"], []),
+            (["gc", "--dry-run"], []),
+            (["delete-package", "--dry-run"], []),
+            (["rebuild-index"], []),
+        ]:
+            with self.subTest(args=args):
+                p, _ = self.invoke(CLIENT, tool, "/unused", "Other/Repo", "public-key", *args)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(p.stdout.splitlines(), args + extra)
+
+    def test_native_path_is_explicit_and_cannot_reenter_the_wrapper(self):
+        wrapper = self.program("nix", 'printf "%s\\n" "$TEST_NATIVE"')
+        for path in ("", "nix", "/missing/nix", str(wrapper), self.env["REAL"]):
+            p, _ = self.invoke(NATIVE, env={"TEST_NATIVE": path})
+            self.assertEqual(p.returncode == 0, path == self.env["REAL"], p.stderr)
+            if not p.returncode:
+                self.assertEqual(p.stdout.strip(), path)
+
+    def test_source_entry_uses_the_supplied_native_path(self):
+        _, args = self.temporary_fixture()
+        native = self.root / "native tools" / "nix"
+        native.parent.mkdir()
+        shutil.copy(self.bin / "nix", native)
+        self.program("nix", "exit 1")
+        p, log = self.invoke(*args, "--native-nix", native, "--", "nix", "build", "path:.")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("nix build path:.", log)
+
+    def test_rejects_repeated_credentials_before_starting_temporary_proxy(self):
+        _, args = self.temporary_fixture()
+        p, log = self.invoke(*args, "--credentials", "login", "--", "true")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertNotIn("fixture", log)
 
     def test_normal_build_uses_only_proxy(self):
         p, log = self.raw("build", "path:.#example")
@@ -411,7 +480,7 @@ exit 17
         self.assertNotIn("nix build", log)
 
     def test_exec_temporary_from_installed_profile(self):
-        program, args = self.temporary_fixture()
+        self.temporary_fixture()
         p, log = self.invoke(
             CONTROL,
             "--profile-file",
@@ -425,11 +494,6 @@ exit 17
             "nix",
             "build",
             "path:.",
-            env={
-                "NIXCACHE_MANIFEST": str(args[0].parents[1] / "release-manifest.json"),
-                "NIXCACHE_HOOK_SOURCE": str(ROOT / "before-build.sh"),
-                "NIXCACHE_LOCAL_BINARY": str(program),
-            },
         )
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("--segments memory", log)
@@ -465,15 +529,19 @@ exit 17
             "fixture",
             """
 if [[ $1 == --version ]]; then echo "nixcache @release@"; exit; fi
-[[ -z ${NIXCACHE_METADATA_URL:-} && $NIXCACHE_PUBLIC_KEY == public-key ]]
+[[ $NIXCACHE_PUBLIC_KEY == unrelated-key ]]
+[[ $* == *'--repo other/repo --public-key public-key'* ]]
 echo "fixture $*" >>"$LOG"
 if [[ -n ${CORRUPT_START:-} ]]; then exit 65; fi
 if [[ $1 == auth ]]; then exit "${LOGIN_STATUS:-0}"; fi
 if [[ -n ${BUSY:-} ]]; then sleep 0.15; exit 1; fi
-if [[ $* == *--token-stdin* ]]; then
+if [[ $* == *--github-token-stdin* ]]; then
   read -r pat
   [[ $pat == pat-* ]] && ! read -r extra || exit 1
+  [[ $* != *--github-token-stored* ]]
   echo entered >>"$LOG"
+else
+  [[ $* == *--github-token-stored* ]]
 fi
 echo local > "$HOME/.cache/nixcache-proxy/other/repo/local-38102.netrc"
 while [[ $1 != --ready-file ]]; do shift; done
@@ -529,7 +597,7 @@ exec sleep 20
         self.assertIn("不写入系统凭据库", menu)
         self.assertIn("常驻代理仍需单独配置凭据", menu)
         self.assertNotIn("auth login", log)
-        self.assertNotIn("--token-stdin", log)
+        self.assertNotIn("--github-token-stdin", log)
 
     def test_directory_never_uses_implicit_settings(self):
         _, args = self.temporary_fixture()
@@ -617,7 +685,7 @@ exec sleep 20
         cargo.parent.mkdir(parents=True)
         shutil.copy(ROOT.parent / "crates/nixcache/Cargo.toml", cargo)
         expr = """
-          let pkg = import (builtins.toPath (builtins.getEnv "PACKAGE")) {
+          let pkg = import <nixcache-package> {
             stdenvNoCC = { hostPlatform.system = "x86_64-linux"; mkDerivation = x: x; };
             fetchurl = x: x;
           }; in [pkg.version pkg.src.url]
@@ -626,8 +694,10 @@ exec sleep 20
             Path(self.env["LOG"]).write_text("")
             manifest.write_text(json.dumps(original | changed))
             package = subprocess.run(
-                [self.env["REAL"], "eval", "--impure", "--offline", "--json", "--expr", expr],
-                env={**self.env, "PACKAGE": str(tool / "nix/package.nix")},
+                [self.env["REAL"], "eval", "--impure", "--offline", "--json",
+                 "-I", f"nixcache-package={tool}/nix/package.nix", "--expr", expr],
+                env=self.env,
+                check=False,
                 capture_output=True, text=True,
             )
             p, log = self.invoke(*args, "--", "true")
@@ -697,7 +767,7 @@ exec sleep 20
         args[-1] = "login"
         p, log = self.invoke(*args, "--", "true", answer="r", env={"REJECT_FIRST": "1"})
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(log.count("fixture auth login"), 1)
+        self.assertEqual(log.count("fixture auth login --repo other/repo --public-key public-key"), 1)
         self.assertEqual(log.count("fixture proxy"), 2)
 
     def test_integrity_failure_before_ready_forbids_downgrade(self):
@@ -734,7 +804,8 @@ exec sleep 20
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("fixture proxy --personal --port 38102 --repo other/repo", log)
         self.assertIn("--disk-limit-mib 25 --partial-ttl-hours 7", log)
-        self.assertIn("--trusted-key public-key", log)
+        self.assertIn("--public-key public-key", log)
+        self.assertIn("--github-token-stored", log)
         self.assertIn("extra-experimental-features = nix-command flakes", log)
         self.assertIn("nix run path:.#demo -- --help", log)
         self.assertIn("elevated", log)

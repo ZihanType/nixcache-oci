@@ -4,7 +4,6 @@ import base64
 import contextlib
 import os
 import pwd
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -64,7 +63,7 @@ def main():
         root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         public = serve("public", stack)
         port = serve("local", stack)
-        nix = os.environ.get("NIXCACHE_REAL_NIX") or shutil.which("nix")
+        nix = subprocess.check_output(["bash", CONTROL.parent / "native-nix.sh"], text=True).strip()
         daemon = os.environ.get("NIX_DAEMON_BIN", nix)
         socket = root / "socket"
         env = {
@@ -75,7 +74,6 @@ def main():
             "NIX_STATE_DIR": str(root / "state"),
             "NIX_LOG_DIR": str(root / "log"),
             "NIX_DAEMON_SOCKET_PATH": str(socket),
-            "NIXCACHE_REAL_NIX": nix,
         }
         (root / "nix.conf").write_text(
             "experimental-features = nix-command flakes\n"
@@ -83,15 +81,16 @@ def main():
             f"build-users-group =\nsubstituters = http://127.0.0.1:{public}\n"
         )
         profile = root / "profile"
+        client = root / "nix"
         profile.write_text(
             f"another/fixture\n{KEY}\nhttps://example.invalid\n{port}\n{public}\n"
+            f"{client}\n/unused\n{CONTROL.parent}/before-build.sh\n/unused\n"
         )
         netrc = root / f".cache/nixcache-proxy/another/fixture/local-{port}.netrc"
         netrc.parent.mkdir(parents=True)
         netrc.write_text("machine 127.0.0.1 login client password example\n")
         netrc.chmod(0o600)
         # 钩子写入独立的本地 store，使守护进程可以从宿主文件系统执行它。
-        client = root / "nix"
         client.write_text(
             "#!/bin/sh\n"
             'if [ "$1 $2" = "store add" ]; then\n'
@@ -128,11 +127,7 @@ def main():
                     ),
                     "--impure",
                 ],
-                env={
-                    **env,
-                    "NIXCACHE_REAL_NIX": str(client),
-                    "NIXCACHE_HOOK_SOURCE": str(CONTROL.parent / "before-build.sh"),
-                },
+                env=env,
                 check=False,
                 capture_output=True,
                 text=True,
