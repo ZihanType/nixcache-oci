@@ -1,4 +1,6 @@
 Status: ready-for-agent
+Resolution: resolved
+Resolved on: 2026-12-29
 
 # 解析结果贯穿业务流程
 
@@ -25,3 +27,7 @@ Status: ready-for-agent
 7. [统一历史观测的路径去重与计量解析](issues/07-observations.md)
 8. [让错误原因决定上下文](issues/08-errors.md)
 9. [验证业务类型的构造和使用](issues/09-verification.md)
+
+## Comments
+
+分项结论、反例和测试入口分别保留在上述工单。受信路径清单和归档身份由固定样本核对。发布计划中的验收选择、拒收诊断和修复证据由同版工具生产和读取，不提供旧格式回退。

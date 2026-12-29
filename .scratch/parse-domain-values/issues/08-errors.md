@@ -1,5 +1,7 @@
 Status: ready-for-agent
 Blocked by: 03
+Resolution: resolved
+Resolved on: 2026-12-29
 
 # 让错误原因决定上下文
 
@@ -14,3 +16,7 @@ Blocked by: 03
 ## Comments
 
 对部分响应跳过整包摘要比较，因此首段收到完整摘要不符的推断缺少依据。分开验证长度和流尾错误。
+
+[响应头与分段](../../../crates/nixcache-ghcr/src/range.rs)区分不可读、重复、语法错误、范围和长度。摘要缺失与不匹配分别处理。[代理测试](../../../crates/nixcache/src/server/download.rs)分别触发读前故障、重试耗尽、流尾错误和归档正文变化，断言具体错误来源。`io::Error::other` 可保留动态来源，但会失去按原枚举穷尽匹配的接口，下载路径直接传递类型化错误。
+
+[拒收诊断](../../../crates/nixcache/src/round/rejection.rs)按原因保留平台、归档和实际读到的长度，拒绝空诊断与相等的预期和实际长度。权限探测与回收逐项保留已确认的失败。外部命令的原始错误输出不进入公开日志。
