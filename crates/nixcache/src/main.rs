@@ -114,7 +114,7 @@ async fn run() -> Result<(), AppError> {
     match cli.command {
         Commands::Auth(args) => server::authenticate(args, ctx).await?,
         Commands::Cache(args) => server::clean(args)?,
-        Commands::Artifact(command) => artifact::run(command, ctx)?,
+        Commands::Artifact(command) => artifact::run(command, ctx).await?,
         Commands::Metadata {
             oci,
             auth,

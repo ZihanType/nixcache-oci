@@ -44,6 +44,9 @@ tracing-subscriber = { version = "0.3.24", default-features = false }
 age = { version = "0.13.0", default-features = false }
 rpassword = { version = "8.0.0", default-features = false }
 security-framework = { version = "3.7.0", default-features = false }
+security-framework-sys = { version = "2.17.0", default-features = false }
+core-foundation = { version = "0.10.1", default-features = false }
+secret-service = { version = "6.0.0", default-features = false }
 zeroize = { version = "1.9.2", default-features = false }
 
 # Utilities & Error handling

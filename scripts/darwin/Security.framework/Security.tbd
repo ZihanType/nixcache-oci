@@ -22,10 +22,18 @@ exports:
                _SecTrustSetAnchorCertificatesOnly,
                _SecTrustSetOCSPResponse,
                _SecTrustSetVerifyDate,
+               _kSecAttrAccessGroup,
                _kSecAttrAccount,
+               _kSecAttrComment,
+               _kSecAttrDescription,
+               _kSecAttrLabel,
                _kSecAttrService,
                _kSecClass,
+               _kSecClassCertificate,
                _kSecClassGenericPassword,
+               _kSecClassKey,
                _kSecReturnData,
-               _kSecValueData ]
+               _kSecUseKeychain,
+               _kSecValueData,
+               _kSecValueRef ]
 ...

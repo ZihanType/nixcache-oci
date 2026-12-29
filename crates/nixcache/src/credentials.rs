@@ -1,6 +1,11 @@
 //! 读取令牌与附件密钥使用不同的服务名。秘密只经过系统 API 或匿名管道。
 //! 回环测试工具只允许使用显式注入的模拟程序，禁止在 PATH 中搜索系统凭据库。
-use std::{io, result};
+pub(crate) mod attachment;
+
+use std::{fs::TryLockError, io, result};
+
+#[cfg(all(not(target_os = "macos"), not(feature = "test-ghcr")))]
+use secret_service::Error as ServiceError;
 use thiserror::Error;
 
 #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
@@ -34,6 +39,15 @@ static ACCESS: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Error)]
 pub enum CredentialError {
+    #[error("无法取得当前用户的主目录")]
+    Home,
+    #[error("无法独占本机附件密钥写入，{0}")]
+    Busy(#[source] TryLockError),
+    #[error("凭据库已有同名或多条匹配记录")]
+    Duplicate,
+    #[cfg(all(not(target_os = "macos"), not(feature = "test-ghcr")))]
+    #[error("Secret Service 操作失败")]
+    Service(#[from] ServiceError),
     #[error(transparent)]
     Io(#[from] io::Error),
     #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]

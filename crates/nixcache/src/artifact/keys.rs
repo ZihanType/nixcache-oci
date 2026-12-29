@@ -20,7 +20,11 @@ use rpassword::prompt_password;
 use zeroize::Zeroizing;
 
 use super::{ArtifactError, KEY_NAME, Key, Result, random, write_new};
-use crate::{credentials, inputs::Inputs, options::args::auth::github};
+use crate::{
+    credentials::{self, CredentialError, attachment::LockedVault},
+    inputs::Inputs,
+    options::args::auth::github,
+};
 
 const SERVICE: &str = "org.nixos.nixcache.artifacts";
 
@@ -108,9 +112,54 @@ fn pipe(mut command: Command, key: &Key) -> Result<()> {
     Ok(())
 }
 
-fn save(key: &Key) -> Result<()> {
-    let encoded = Zeroizing::new(STANDARD.encode(key.as_ref()));
-    credentials::save(SERVICE, KEY_NAME, encoded.as_bytes()).map_err(ArtifactError::from)
+trait KeyStore {
+    async fn read(&self) -> Result<Option<Key>>;
+    async fn insert_only(&self, key: &Key) -> Result<()>;
+}
+
+impl KeyStore for LockedVault {
+    async fn read(&self) -> Result<Option<Key>> {
+        self.lookup(SERVICE, KEY_NAME)
+            .await
+            .map_err(ArtifactError::Load)?
+            .map(|raw| decode(&raw))
+            .transpose()
+    }
+
+    async fn insert_only(&self, key: &Key) -> Result<()> {
+        let encoded = Zeroizing::new(STANDARD.encode(key.as_ref()));
+        self.insert(SERVICE, KEY_NAME, encoded.as_bytes()).await?;
+        Ok(())
+    }
+}
+
+/// 只有确认不存在才调用生成函数。导入相同的备份时保留本地条目的访问控制。
+enum Install<'a> {
+    Initialize(&'a Path),
+    Import(Key),
+}
+
+async fn install(store: &impl KeyStore, operation: Install<'_>) -> Result<Key> {
+    let initializing = matches!(operation, Install::Initialize(_));
+    let existing = store.read().await?;
+    let key = match (operation, existing) {
+        (Install::Initialize(_), Some(_)) => return Err(ArtifactError::BackupExists),
+        (Install::Initialize(backup), None) => make_backup(backup)?,
+        (Install::Import(key), Some(current)) if current == key => return Ok(current),
+        (Install::Import(_), Some(_)) => return Err(ArtifactError::VaultConflict),
+        (Install::Import(key), None) => key,
+    };
+    let duplicate = match store.insert_only(&key).await {
+        Ok(()) => false,
+        Err(ArtifactError::Vault(CredentialError::Duplicate)) => true,
+        Err(error) => return Err(error),
+    };
+    match store.read().await? {
+        _ if initializing && duplicate => Err(ArtifactError::BackupExists),
+        Some(current) if current == key => Ok(current),
+        _ if duplicate => Err(ArtifactError::VaultConflict),
+        _ => Err(ArtifactError::VaultMismatch),
+    }
 }
 
 fn load() -> Result<Key> {
@@ -150,9 +199,8 @@ fn from_backup(data: &[u8], password: SecretString) -> Result<Key> {
     decode(&decoded)
 }
 
-pub(super) fn initialize(repo: &str, backup: &Path, token: &str) -> Result<()> {
-    canonical_repository(repo)?;
-    if backup.try_exists()? || load().is_ok() {
+fn make_backup(backup: &Path) -> Result<Key> {
+    if backup.try_exists()? {
         return Err(ArtifactError::BackupExists);
     }
     let password = password(true)?;
@@ -164,12 +212,15 @@ pub(super) fn initialize(repo: &str, backup: &Path, token: &str) -> Result<()> {
         return Err(ArtifactError::BackupMismatch);
     }
     eprintln!("加密备份已回读验证。");
-    save(&key)?;
-    if load()? != key {
-        return Err(ArtifactError::VaultMismatch);
-    }
+    Ok(key)
+}
+
+pub(super) async fn initialize(repo: &str, backup: &Path, token: &str) -> Result<()> {
+    let repo = canonical_repository(repo)?;
+    let store = LockedVault::acquire().await?;
+    let key = install(&store, Install::Initialize(backup)).await?;
     eprintln!("本机凭据已回读验证。");
-    publish(repo, &key, token)?;
+    publish(&repo, &key, token)?;
     eprintln!("已写入目标仓库的附件 Secret。");
     Ok(())
 }
@@ -181,14 +232,10 @@ pub(super) fn local(backup: Option<&Path>) -> Result<Key> {
     }
 }
 
-pub(super) fn import(backup: &Path, publish_to: Option<(&str, &str)>) -> Result<()> {
+pub(super) async fn import(backup: &Path, publish_to: Option<(&str, &str)>) -> Result<()> {
     let key = local(Some(backup))?;
-    if let Ok(existing) = load()
-        && existing != key
-    {
-        return Err(ArtifactError::VaultConflict);
-    }
-    save(&key)?;
+    let store = LockedVault::acquire().await?;
+    let key = install(&store, Install::Import(key)).await?;
     if let Some((repo, token)) = publish_to {
         publish(repo, &key, token)?;
     }
@@ -197,7 +244,106 @@ pub(super) fn import(backup: &Path, publish_to: Option<(&str, &str)>) -> Result<
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        cell::{Cell, RefCell},
+        collections::VecDeque,
+        io,
+    };
+
     use super::*;
+
+    struct Fake {
+        reads: RefCell<VecDeque<Result<Option<Key>>>>,
+        calls: RefCell<Vec<&'static str>>,
+        duplicate: Cell<bool>,
+    }
+    impl Fake {
+        fn new(reads: impl IntoIterator<Item = Result<Option<Key>>>) -> Self {
+            Self {
+                reads: RefCell::new(reads.into_iter().collect()),
+                calls: RefCell::default(),
+                duplicate: Cell::default(),
+            }
+        }
+    }
+    impl KeyStore for Fake {
+        async fn read(&self) -> Result<Option<Key>> {
+            self.calls.borrow_mut().push("read");
+            self.reads.borrow_mut().pop_front().expect("意外的读取")
+        }
+        async fn insert_only(&self, _: &Key) -> Result<()> {
+            self.calls.borrow_mut().push("insert");
+            if self.duplicate.get() {
+                return Err(CredentialError::Duplicate.into());
+            }
+            Ok(())
+        }
+    }
+    fn fixture() -> Key {
+        Key::new([11; 32])
+    }
+
+    #[tokio::test]
+    async fn reading_errors_never_authorize_a_write() {
+        for action in [
+            Install::Initialize(Path::new("unused")),
+            Install::Import(fixture()),
+        ] {
+            let store = Fake::new([Err(ArtifactError::Load(
+                io::Error::from(io::ErrorKind::PermissionDenied).into(),
+            ))]);
+            assert!(matches!(
+                install(&store, action).await,
+                Err(ArtifactError::Load(_))
+            ));
+            assert_eq!(store.calls.into_inner(), ["read"]);
+        }
+        let invalid = decode(b"not a base64 key!").map(Some);
+        let store = Fake::new([invalid]);
+        assert!(matches!(
+            install(&store, Install::Import(fixture())).await,
+            Err(ArtifactError::Encoding(_))
+        ));
+        assert_eq!(store.calls.into_inner(), ["read"]);
+    }
+
+    #[tokio::test]
+    async fn only_confirmed_absence_permits_creation() {
+        let store = Fake::new([Ok(Some(fixture()))]);
+        assert!(matches!(
+            install(&store, Install::Initialize(Path::new("unused"))).await,
+            Err(ArtifactError::BackupExists)
+        ));
+        assert_eq!(store.calls.into_inner(), ["read"]);
+        for same in [true, false] {
+            let store = Fake::new([Ok(Some(if same { fixture() } else { Key::new([8; 32]) }))]);
+            let result = install(&store, Install::Import(fixture())).await;
+            if same {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(result, Err(ArtifactError::VaultConflict)));
+            }
+            assert_eq!(store.calls.into_inner(), ["read"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn creation_and_conflicts_require_rereading_the_same_identity() {
+        for duplicate in [false, true] {
+            for current in [Some(fixture()), Some(Key::new([9; 32])), None] {
+                let same = current.as_ref() == Some(&fixture());
+                let store = Fake::new([Ok(None), Ok(current)]);
+                store.duplicate.set(duplicate);
+                let result = install(&store, Install::Import(fixture())).await;
+                assert_eq!(store.calls.into_inner(), ["read", "insert", "read"]);
+                match (same, duplicate) {
+                    (true, _) => assert!(result.is_ok()),
+                    (false, true) => assert!(matches!(result, Err(ArtifactError::VaultConflict))),
+                    (false, false) => assert!(matches!(result, Err(ArtifactError::VaultMismatch))),
+                }
+            }
+        }
+    }
 
     #[test]
     fn age_backup_requires_the_original_password() {

@@ -104,9 +104,13 @@ steps:
 
 ## 加密附件
 
+初始化只在确认本机没有附件密钥时继续。导入相同密钥时沿用已有条目，导入不同密钥时停止。若凭据库不可读、内容无效或存在多条匹配记录，先恢复凭据库访问并核实备份，避免删除或覆盖已有条目。Linux 写入时需要用户会话的 Secret Service 和可用的默认集合。
+
+同一用户的初始化与导入在本机互斥，写入只允许新增，回读一致后才能补发。其他客户端不受本机锁约束。远端先检查同名 Secret 再写入，检查和写入是两次请求。避免从多台设备同时配置同一仓库。
+
 首次配置时运行 `nixcache artifact init-key --repo owner/ci --github-token-file "$token_file" --backup /path/to/private/artifact-key.age`。按提示输入备份密码。工具生成密钥，保存到当前用户的 macOS 钥匙串或 Linux Secret Service，并设置指定仓库的 `NIXCACHE_ARTIFACT_KEY`。妥善保管密码。只有加密备份可以提交到私有配置仓库，避免把明文密钥交给 Git、Nix 或命令行参数。使用 `import-key --publish-to owner/ci` 补写仓库密钥时也须显式提供令牌。
 
-其他机器运行 `nixcache artifact import-key /path/to/private/artifact-key.age`，输入密码后即可用 `nixcache artifact decrypt --artifact-key-stored receipt.enc --output receipt.json`。无本地凭据库时，将 `--artifact-key-stored` 替换成 `--backup /path/to/private/artifact-key.age`，每次交互输入密码。Linux 使用 `secret-tool` 连接凭据库。
+其他机器运行 `nixcache artifact import-key /path/to/private/artifact-key.age`，输入密码后即可用 `nixcache artifact decrypt --artifact-key-stored receipt.enc --output receipt.json`。无本地凭据库时，将 `--artifact-key-stored` 替换成 `--backup /path/to/private/artifact-key.age`，每次交互输入密码。Linux 的初始化和导入通过 Secret Service 接口区分未找到和读取失败。日常读取仍需安装 `secret-tool`。
 
 SSH 验证用 `nixcache artifact decrypt --artifact-key-stored --non-interactive receipt.enc --output receipt.json`。只查询独立保存的本机附件密钥。禁止同时指定 `--backup`，也不会改读环境中的 CI 密钥。系统不能保证静默访问、需要授权或密钥不匹配时，命令失败且不创建输出。解密结果含私有信息，请在受保护的临时目录使用。
 

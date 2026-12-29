@@ -1,4 +1,6 @@
 Status: ready-for-agent
+Resolution: resolved
+Resolved on: 2026-12-29
 
 # 区分附件密钥不存在与读取失败
 
@@ -16,3 +18,5 @@ Status: ready-for-agent
 ## Comments
 
 此项优先独立交付。模拟后端的缺失和拒绝访问都可能以状态 1 退出。只凭该状态无法判定条目缺失。允许为区分读取状态引入必要的 Rust 依赖。
+
+模拟后端覆盖拒绝访问、损坏值、同值、异值及新增冲突，锁测试验证持有者退出后可再获取。临时分支 [CI](https://github.com/ZihanType/nixcache-oci/actions/runs/52528690195) 已通过两种 Linux 架构构建和 Apple Silicon 交叉编译检查。未读取或写入实际凭据。

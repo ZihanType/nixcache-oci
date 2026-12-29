@@ -549,10 +549,10 @@ pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn run(command: Artifact, ctx: &Inputs) -> Result<()> {
+pub async fn run(command: Artifact, ctx: &Inputs) -> Result<()> {
     match command {
         Artifact::InitKey { auth, repo, backup } => {
-            keys::initialize(&repo, &backup, &auth.resolve_token()?)
+            keys::initialize(&repo, &backup, &auth.resolve_token()?).await
         }
         Artifact::ImportKey {
             auth,
@@ -569,6 +569,7 @@ pub fn run(command: Artifact, ctx: &Inputs) -> Result<()> {
                     .as_deref()
                     .zip(token.as_deref().map(String::as_str)),
             )
+            .await
         }
         Artifact::CheckKey => keys::selected(ctx, None, false).map(drop),
         Artifact::Seal {
