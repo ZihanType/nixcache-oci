@@ -53,7 +53,8 @@ def check_snapshot(binary, env, check, packages, blobs, tags, manifests, writes,
         submit = ("snapshot-fixture", "--signing-key-file", secret, "--path", path)
         baseline = tags["cache-index"]
         writes.clear()
-        check("gc", "--retention-days", "4", success=False)
+        for days, snapshots in [("0", "4"), ("7", "0"), (str(2**63), "1"), ("2", str(2**63))]:
+            check("gc", "--retention-days", days, "--snapshot-retention-days", snapshots, success=False)
         assert not writes
         for packages.failure in ("public", "anonymous", "wrong-package"):
             check(*submit, success=False)

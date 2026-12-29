@@ -13,7 +13,7 @@
 
 在与日常操作共用互斥组的受信作业运行 `nixcache rebuild-index`。该命令不需要私有配置、签名私钥或本地 Nix。写入暂停标记后中断时，排除故障并重跑同一工作流。若最初就无法写入标记，继续由工作流保持停写。
 
-核对输出的 `probeVerified`、`isolated`、`conflicts`、`invalidManifests`、`invalidArchives` 和 `unresolved`。探针通过后用 `nixcache check-scheduling` 确认调度恢复。恢复提交统一续期三天，隔离项仍不可读。重建仅核对普通归档的存在性与大小，等长损坏须在后续实际下载时发现。首次恢复后的构建使用完整验收，覆盖本次捕获和成功根的运行时闭包。
+核对输出的 `probeVerified`、`isolated`、`conflicts`、`invalidManifests`、`invalidArchives` 和 `unresolved`。探针通过后用 `nixcache check-scheduling` 确认调度恢复。重建写入统一续期时间，后续 GC 按[产物保留期](operations.md#查询与回收)计算，隔离项仍不可读。重建仅核对普通归档的存在性与大小，等长损坏须在后续实际下载时发现。首次恢复后的构建使用完整验收，覆盖本次捕获和成功根的运行时闭包。
 
 同一路径和压缩正文允许有不同的附加签名。重建时优先沿用规范标签指向的有效清单。仅剩无标签版本时按清单摘要确定顺序，后续按冻结摘要复验。
 

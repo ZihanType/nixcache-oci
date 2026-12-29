@@ -48,7 +48,7 @@ SSH 下给 `proxy --personal`、`auth status`、`metadata`、`list` 和 `artifac
 | [capture](actions/capture/action.yml) | 排空本轮代理的通知，按已登记的目标补漏并保存加密回执 |
 | [finish](actions/finish/action.yml) | 汇总有效回执并一次提交生产索引与账本，冻结验收范围。已提交的重试只读原快照 |
 | [verify](actions/verify/action.yml) | 按原快照只读验收，展示各阶段耗时和下载量 |
-| [gc](actions/gc/action.yml) | 按最近一次成功发布时间回收过期数据 |
+| [gc](actions/gc/action.yml) | 分别指定[产物与历史元数据快照的保留天数](docs/operations.md#查询与回收)，预览或执行回收 |
 | [report](actions/report/action.yml) | 按原平台回执汇总实际上传量与复用率，独立盘点 GHCR 存储 |
 
 两平台并行启动 `preload` 和目标求值，`ready` 通过后各自执行构建。`capture` 收尾，`finish` 统一发布并冻结快照。`verify` 和 `report` 并行使用同一发布记录。初始化、发布、修复、重建和回收按包互斥。详见[发布与验收](docs/operations.md#发布与验收)。
@@ -73,7 +73,7 @@ nixcache report overview --days 14 --html cache.html
 
 运行 `bash test/test-e2e.sh --isolation` 验证故障复核、清单补建、跨官方引用的传递隔离、受信补传和原快照一次复验。
 
-运行 `bash test/test-e2e.sh --retention` 验证三天边界、跨平台共享正文、官方引用和相互引用的过期路径。回环注册表同时模拟历史快照、额外标签、分页异常、删除中断和重试，无需线上权限。
+运行 `bash test/test-e2e.sh --retention` 验证两种保留期限的独立配置、到期边界、跨平台共享正文、官方引用和相互引用的过期路径。回环注册表同时模拟历史快照、额外标签、分页异常、删除中断和重试，无需线上权限。
 
 运行 `bash test/test-e2e.sh --build`，在真实 Nix 构建中检查预加载与求值重叠、大小归档并发、通知授权和丢失、故障重试、补漏及平台回执。混合闭包用隔离 Store 还原官方签名样本，检查有证免传、缺证拒绝和私有父项可读性。主入口 `bash test/test-e2e.sh` 编译原生测试工具，也可用 `NIXCACHE_BIN` 指定其绝对路径。
 

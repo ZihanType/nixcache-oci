@@ -1,7 +1,6 @@
 use std::{num::NonZeroUsize, path::PathBuf};
 
-use clap::{Parser, Subcommand, ValueEnum};
-use nixcache_core::gc::RETENTION_DAYS;
+use clap::{Parser, Subcommand, ValueEnum, value_parser};
 
 use crate::{
     artifact::Artifact,
@@ -47,7 +46,7 @@ pub enum Commands {
     Inventory {
         #[command(flatten)]
         read: ReadArgs,
-        /// 单次统计的 HTTP 请求上限，沿用原预算，包含认证、分页、重试与重定向
+        /// 单次统计的 HTTP 请求上限，包含认证、分页、重试与重定向
         #[arg(long, default_value = "30000")]
         request_budget: NonZeroUsize,
     },
@@ -98,7 +97,7 @@ pub enum Commands {
         #[command(flatten)]
         auth: AuthTokenArgs,
     },
-    /// 从全部不可变路径清单重建索引、续期三天并实际下载探针
+    /// 从全部不可变路径清单重建索引、从重建时续期并实际下载探针
     RebuildIndex {
         #[command(flatten)]
         oci: OciTargetArgs,
@@ -137,9 +136,11 @@ pub enum Commands {
     Snapshot(Operation),
     /// 按条件查询缓存
     List(ListArgs),
-    /// 根据最近一次成功发布时间回收缓存
+    /// 按产物和历史元数据快照各自的保留期回收缓存
+    ///
+    /// 常规回收和 --dry-run 均须提供两个正整数天数，只有 --check-permissions 可省略。
     Gc(GcArgs),
-    /// 原名重建专用。用 --dry-run 核对目标及全部版本，再单独传入本次预览的 confirmation
+    /// 销毁指定缓存包。用 --dry-run 核对目标及全部版本，再单独传入本次预览的 confirmation
     DeletePackage {
         #[arg(long)]
         repo: String,
@@ -169,7 +170,7 @@ pub struct GcArgs {
     #[arg(long, env = "NIXCACHE_GC_REPORT_FILE")]
     pub report_file: Option<PathBuf>,
 
-    /// 每次最多删除 100 个路径清单与历史快照，为 GitHub REST 配额预留余量。
+    /// 单次删除路径清单与历史快照的总数上限，为 GitHub REST 配额预留余量。
     #[arg(long, default_value_t = 100)]
     pub max_deletions: usize,
 
@@ -183,41 +184,31 @@ pub struct GcArgs {
     #[command(flatten)]
     pub auth: AuthTokenArgs,
 
+    /// 已发布产物和未登记归档的保留天数。
     #[arg(
         long,
         env = "NIXCACHE_RETENTION_DAYS",
-        help = "保留期固定为三天 [环境变量 NIXCACHE_RETENTION_DAYS]"
+        required_unless_present = "check_permissions",
+        value_parser = value_parser!(u64).range(1..)
     )]
     pub retention_days: Option<u64>,
+
+    /// 历史元数据快照自创建起的保留天数。
+    #[arg(
+        long,
+        env = "NIXCACHE_SNAPSHOT_RETENTION_DAYS",
+        required_unless_present = "check_permissions",
+        value_parser = value_parser!(u64).range(1..)
+    )]
+    pub snapshot_retention_days: Option<u64>,
 
     #[arg(
         long,
         conflicts_with = "check_permissions",
         env = "NIXCACHE_DRY_RUN",
-        help = "只预览回收结果 [环境变量 NIXCACHE_DRY_RUN]"
+        help = "只预览回收结果"
     )]
     pub dry_run: bool,
-}
-
-impl Default for GcArgs {
-    fn default() -> Self {
-        Self {
-            report_format: GcReportFormat::Json,
-            report_file: None,
-            max_deletions: 100,
-            check_permissions: false,
-            oci: OciTargetArgs::default(),
-            auth: AuthTokenArgs::default(),
-            retention_days: None,
-            dry_run: false,
-        }
-    }
-}
-
-impl GcArgs {
-    pub fn resolve_retention_days(&self) -> u64 {
-        self.retention_days.unwrap_or(RETENTION_DAYS)
-    }
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -282,7 +273,13 @@ mod tests {
             "delete-package --repo team/cache",
             "delete-package --confirm",
             "delete-package --repo team/cache --confirm",
-            "gc --all",
+            "gc",
+            "gc --dry-run",
+            "gc --retention-days 7",
+            "gc --snapshot-retention-days 1 --dry-run",
+            "gc --retention-days 0 --snapshot-retention-days 3",
+            "gc --retention-days 7 --snapshot-retention-days 0",
+            "gc --retention-days 3 --snapshot-retention-days invalid",
             "gc --check-permissions --dry-run",
             "gc --policy reachable",
             "build",
@@ -297,6 +294,9 @@ mod tests {
             );
         }
         for args in [
+            "gc --check-permissions",
+            "gc --retention-days 1 --snapshot-retention-days 7 --dry-run",
+            "gc --retention-days 7 --snapshot-retention-days 2",
             "init --repo owner/repo",
             "capture --build-session s --build-json b --output-receipt r",
             "delete-package --repo team/cache --dry-run",

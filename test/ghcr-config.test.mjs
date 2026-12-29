@@ -65,22 +65,31 @@ test('在写入或删除前拒绝会改变操作范围的环境配置', () => {
 
 test('GC Action 权限探测与试运行互斥', () => {
   const yaml = readFileSync('actions/gc/action.yml', 'utf8');
-  assert.match(yaml, /retention-days:\n(?:.*\n)*?    default: '3'/);
+  for (const name of ['retention-days', 'snapshot-retention-days']) {
+    assert.match(yaml, new RegExp('^  ' + name + ':\\n    description: .*\\n    required: true$', 'm'));
+  }
   assert.match(yaml, /NIXCACHE_PUBLIC_KEY: .*inputs.public-key/);
   assert.match(yaml, /deletedSnapshots/);
   const command = yaml.split('    - name: Run Garbage Collection\n')[1]
     .split('\n    - name:')[0].split('      run: |\n')[1];
-  function run(checkPermissions, dryRun) {
+  function run(checkPermissions, dryRun, days = '1', snapshots = '7') {
     return spawnSync('bash', ['-eu', '-c', 'bash() { shift 3; echo "called $*"; }\n' + command], {
       encoding: 'utf8',
       env: {
         PATH: process.env.PATH, GITHUB_ACTION_PATH: 'actions/gc', METRICS: 'false', NIXCACHE_METADATA_CACHE_DIR: '.',
-        RUNNER_TEMP: process.env.TMPDIR || "/tmp", GITHUB_OUTPUT: "/dev/null", NIXCACHE_MAX_DELETIONS: '100', NIXCACHE_RETENTION_DAYS: '3',
+        RUNNER_TEMP: process.env.TMPDIR || "/tmp", GITHUB_OUTPUT: "/dev/null", NIXCACHE_MAX_DELETIONS: '100', PATH_DAYS: days, SNAPSHOT_DAYS: snapshots,
         NIXCACHE_CHECK_PERMISSIONS: checkPermissions, DRY_RUN_INPUT: dryRun,
       },
     });
   }
-  const probe = run('true', 'false');
+  const probe = run('true', 'false', '', '');
+  for (const [days, snapshots] of [['', '3'], ['2', ''], ['0', '3'], ['3', '-1'], ['two', '3']]) {
+    for (const dry of ['true', 'false']) {
+      const result = run('false', dry, days, snapshots);
+      assert.equal(result.status, 1);
+      assert.doesNotMatch(result.stdout, /called gc/);
+    }
+  }
   assert.equal(probe.status, 0);
   assert.match(probe.stdout, /^called gc --max-deletions .* --check-permissions\n$/);
   for (const [check, dry] of [['true', 'true'], ['typo', 'false'], ['false', 'typo']]) {
@@ -88,9 +97,13 @@ test('GC Action 权限探测与试运行互斥', () => {
     assert.equal(invalid.status, 1);
     assert.doesNotMatch(invalid.stdout, /called gc/);
   }
-  assert.match(run('false', 'true').stdout, /^called gc --max-deletions .* --dry-run\n$/);
+  for (const dry of ['true', 'false']) {
+    const result = run('false', dry);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /called gc --max-deletions 100 --retention-days 1 --snapshot-retention-days 7 /);
+    assert.equal(result.stdout.includes('--dry-run'), dry === 'true');
+  }
 });
-
 
 test('手动查询与存储盘点只使用 GHCR 只读身份', () => {
   const yaml = readFileSync('.github/workflows/list-cache.yml', 'utf8');

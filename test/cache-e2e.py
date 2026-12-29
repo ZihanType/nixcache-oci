@@ -410,7 +410,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         server.shutdown()
         sys.exit(0)
     assert mode == "--package-only", mode
-    for args in [("gc", "--check-permissions"), ("gc", "--dry-run"), ("delete-package", "--confirm"), ("gc", "--policy", "reachable")]:
+    for args in [
+        ("gc", "--check-permissions"),
+        ("gc", "--dry-run", "--retention-days", "3", "--snapshot-retention-days", "7"),
+        ("delete-package", "--confirm"),
+    ]:
         check(*args, success=False)
     assert not writes
     # 未证实私有性前只写固定空标记，不能暴露索引、账本或当前运行的来源信息。

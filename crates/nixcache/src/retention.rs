@@ -8,7 +8,6 @@ use std::{
 
 use nixcache_core::{
     CoreError, NarDigest, UploadLedger,
-    gc::RETENTION_DAYS,
     retention::{ManagedArchive, retention_cutoff},
     timestamp,
 };
@@ -48,7 +47,7 @@ pub async fn run_retained_gc(
     let started = Instant::now();
     let mut report = GcReport::new(args.report_format, args.report_file.as_deref())?;
     if args.report_format == GcReportFormat::Human {
-        report.emit(json!({"event":"started", "retentionDays":args.resolve_retention_days(), "dryRun":args.dry_run}));
+        report.emit(json!({"event":"started", "retentionDays":args.retention_days, "snapshotRetentionDays":args.snapshot_retention_days, "dryRun":args.dry_run}));
     }
     let result = retained_gc(args, repo, registry, credentials.into(), &mut report).await;
     if args.report_format == GcReportFormat::Human {
@@ -69,9 +68,19 @@ async fn retained_gc(
     credentials: RegistryCredentials,
     output: &mut GcReport,
 ) -> Result<(), BuilderError> {
-    if args.max_deletions == 0 || args.resolve_retention_days() != RETENTION_DAYS {
-        return Err(invalid("回收上限必须为正，保留期固定为三天"));
+    if args.max_deletions == 0 {
+        return Err(invalid("回收上限必须为正"));
     }
+    let days = args
+        .retention_days
+        .ok_or_else(|| invalid("缺少产物保留天数"))?;
+    let snapshot_days = args
+        .snapshot_retention_days
+        .ok_or_else(|| invalid("缺少历史快照保留天数"))?;
+    // 预览与执行均在访问注册表前核对两个期限，整轮使用同一时刻。
+    let now = publication_time();
+    let cutoff = retention_cutoff(now, days)?;
+    let snapshot_cutoff = retention_cutoff(now, snapshot_days)?;
     let oci = create_tokio_reqwest_client(registry, repo, credentials, true, Default::default())?;
     check_scheduling(&oci).await?;
     let key = trust(None).await?;
@@ -89,13 +98,12 @@ async fn retained_gc(
             inventory(&oci, &oci.github()?, production.digest()),
         )
         .await?;
-    let now = publication_time();
     let ledger = &mut production.ledger;
     let corrected = confirm_publications(ledger, &versions)?;
     let entries = Arc::make_mut(&mut production.entries);
     let expired = ledger.expired_hashes(
         entries.iter().map(|(hash, entry)| (hash, entry.as_ref())),
-        RETENTION_DAYS,
+        days,
         now,
     )?;
     let mut dirty = HashSet::new();
@@ -125,11 +133,17 @@ async fn retained_gc(
         "storePath":entry.narinfo_meta.store_path,"narDigest":entry.nar_digest,
         "storedBytes":entry.narinfo_meta.file_size, "shared":live.contains(&entry.nar_digest),
     })).collect::<Vec<_>>();
-    let cutoff = retention_cutoff(now, RETENTION_DAYS)?;
     let plan = progress
         .wait(
             "核实回收候选",
-            candidates(&oci, &key, &mut production, &versions, cutoff),
+            candidates(
+                &oci,
+                &key,
+                &mut production,
+                &versions,
+                cutoff,
+                snapshot_cutoff,
+            ),
         )
         .await?;
     let size = plan
@@ -145,7 +159,7 @@ async fn retained_gc(
         .values()
         .sum::<u64>();
     output.emit(
-        json!({"policy":"last-uploaded","retentionDays":RETENTION_DAYS,
+        json!({"policy":"last-uploaded","retentionDays":days,"snapshotRetentionDays":snapshot_days,
         "expiredEntries":paths.len(),"expiredPaths":paths,"candidateNarVersions":plan.paths.len(),
         "eligibleCompressedBytes":size, "candidateSnapshots":plan.history.len(),
         "dryRun":args.dry_run,"maxDeletions":args.max_deletions}),
@@ -267,13 +281,14 @@ struct Plan {
     orphans: bool,
 }
 
-/// 未登记的路径先等满三天。额外标签、未验签的清单及现行生产引用不给予删除资格。
+/// 未登记的路径受产物保留期限保护。额外标签、未验签的清单及现行生产引用不给予删除资格。
 async fn candidates(
     oci: &Registry,
     key: &str,
     production: &mut Production,
     versions: &Versions,
     cutoff: UtcDateTime,
+    snapshot_cutoff: UtcDateTime,
 ) -> Result<Plan, BuilderError> {
     let mut plan = Plan::default();
     let ledger = &mut production.ledger;
@@ -364,7 +379,7 @@ async fn candidates(
                     .created_at
                     .as_deref()
                     .and_then(timestamp::parse)
-                    .is_none_or(|date| date >= cutoff)
+                    .is_none_or(|date| date >= snapshot_cutoff)
             {
                 continue;
             }

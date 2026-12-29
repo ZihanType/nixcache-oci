@@ -1,5 +1,5 @@
 name: 'NixCache OCI Garbage Collector'
-description: 按三天保留期递归保护依赖，回收所有平台均已解除引用的受控 NAR 版本
+description: 按指定的产物和历史快照保留期递归保护依赖，回收所有平台均已解除引用的受控 NAR 版本
 inputs:
   public-key:
     description: 生产索引和受控路径清单的可信公钥
@@ -19,9 +19,11 @@ inputs:
     required: false
     default: 'false'
   retention-days:
-    description: '最近成功发布或续期后固定保留三天'
-    required: false
-    default: '3'
+    description: 最近成功发布或续期后的保留天数，正整数，仅探测权限时可省略
+    required: true
+  snapshot-retention-days:
+    description: 历史元数据快照自创建起的保留天数，正整数，仅探测权限时可省略
+    required: true
   dry-run:
     description: 'Dry run mode (show what would be deleted without deleting)'
     required: false
@@ -43,7 +45,7 @@ runs:
   steps:
     # Runner 补齐所有声明的输入。下标等于声明数，存在该项就说明多传了输入。
     - name: 拒绝未声明的输入
-      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[9]) != 'null' }}
+      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[10]) != 'null' }}
       shell: bash
       run: |
         echo "::error::Action 收到了未声明的输入，请检查 with 中的参数名。"
@@ -70,7 +72,8 @@ runs:
         NIXCACHE_MAX_DELETIONS: ${{ inputs.max-deletions }}
         NIXCACHE_CHECK_PERMISSIONS: ${{ inputs.check-permissions }}
         DRY_RUN_INPUT: ${{ inputs.dry-run }}
-        NIXCACHE_RETENTION_DAYS: ${{ inputs.retention-days }}
+        PATH_DAYS: ${{ inputs.retention-days }}
+        SNAPSHOT_DAYS: ${{ inputs.snapshot-retention-days }}
         NIXCACHE_REPO: ${{ inputs.repo }}
         NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
@@ -92,6 +95,11 @@ runs:
         fi
         EXTRA_ARGS=()
         if [[ "$NIXCACHE_CHECK_PERMISSIONS" != "true" ]]; then
+          if [[ ! "$PATH_DAYS" =~ ^[1-9][0-9]*$ || ! "$SNAPSHOT_DAYS" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::retention-days 和 snapshot-retention-days 均须为正整数"
+            exit 1
+          fi
+          EXTRA_ARGS+=(--retention-days "$PATH_DAYS" --snapshot-retention-days "$SNAPSHOT_DAYS")
           umask 077
           report=$(mktemp "$RUNNER_TEMP/nixcache-gc-report.XXXXXX")
           trap 'rm -f "$report"' EXIT
@@ -105,7 +113,7 @@ runs:
         fi
 
         status=0
-        bash "$GITHUB_ACTION_PATH/../private-run.sh" gc nixcache gc --max-deletions "$NIXCACHE_MAX_DELETIONS" --retention-days "$NIXCACHE_RETENTION_DAYS" "${EXTRA_ARGS[@]}" || status=$?
+        bash "$GITHUB_ACTION_PATH/../private-run.sh" gc nixcache gc --max-deletions "$NIXCACHE_MAX_DELETIONS" "${EXTRA_ARGS[@]}" || status=$?
         if [[ -s "${report:-}" ]]; then
           nixcache artifact seal gc "$report" "$report.enc"
           printf 'report-file=%s.enc\n' "$report" >> "$GITHUB_OUTPUT"

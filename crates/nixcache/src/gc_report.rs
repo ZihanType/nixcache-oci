@@ -136,8 +136,9 @@ fn human_lines(event: &Value) -> Vec<String> {
     let mut lines = Vec::new();
     match event["event"].as_str() {
         Some("started") => lines.push(format!(
-            "[GC] 保留期限：{} 天，{}",
+            "[GC] 产物保留 {} 天，历史快照保留 {} 天，{}",
             count(event, "retentionDays"),
+            count(event, "snapshotRetentionDays"),
             if event["dryRun"] == true {
                 "试运行"
             } else {
@@ -249,7 +250,7 @@ fn render_summary(events: &[Value], success: bool) -> String {
         .filter(|row| row["shared"] == true)
         .collect();
     out.push_str("|项目|结果|\n|---|---:|\n");
-    out.push_str(&format!("|保留期限|{} 天|\n|{}路径|{} 条|\n|这些路径涉及的去重归档|{}|\n|其中仍被共享引用的归档|{}|\n", count(plan,"retentionDays"), if committed {"已退出索引的"} else {"计划退出索引的"}, count(plan,"expiredEntries"), unique_size(rows(plan,"expiredPaths")), unique_size(shared.into_iter())));
+    out.push_str(&format!("|产物保留期限|{} 天|\n|历史快照保留期限|{} 天|\n|{}路径|{} 条|\n|这些路径涉及的去重归档|{}|\n|其中仍被共享引用的归档|{}|\n", count(plan,"retentionDays"), count(plan,"snapshotRetentionDays"), if committed {"已退出索引的"} else {"计划退出索引的"}, count(plan,"expiredEntries"), unique_size(rows(plan,"expiredPaths")), unique_size(shared.into_iter())));
     if let Some(result) = result {
         out.push_str(&format!("|已确认删除 NAR 版本|{} 个|\n|对应归档存储大小|{}|\n|此前已不存在，本次不重复计算|{} 个|\n|待后续批次处理|{} 个|\n", count(result,"deletedNarVersions"), size(result,"deletedStoredBytes"), count(result,"alreadyAbsentNarVersions"), count(result,"pendingNarVersions")));
     } else if dry {
@@ -332,7 +333,7 @@ mod tests {
 
     #[test]
     fn shared_paths_are_deduplicated_and_removed_paths_are_not_claimed_before_commit() {
-        let plan = json!({"policy":"last-uploaded","retentionDays":3,"expiredEntries":2,"expiredPaths":[{"storePath":"/nix/store/a","narDigest":"one","storedBytes":1024,"shared":true},{"storePath":"/nix/store/b","narDigest":"one","storedBytes":1024,"shared":true}],"candidateNarVersions":0,"eligibleCompressedBytes":0,"maxDeletions":100,"dryRun":false});
+        let plan = json!({"policy":"last-uploaded","retentionDays":3,"snapshotRetentionDays":7,"expiredEntries":2,"expiredPaths":[{"storePath":"/nix/store/a","narDigest":"one","storedBytes":1024,"shared":true},{"storePath":"/nix/store/b","narDigest":"one","storedBytes":1024,"shared":true}],"candidateNarVersions":0,"eligibleCompressedBytes":0,"maxDeletions":100,"dryRun":false});
         let summary = render_summary(from_ref(&plan), false);
         assert!(summary.contains("计划退出索引的"));
         assert!(summary.contains("|这些路径涉及的去重归档|1.00 KB|"));
@@ -357,7 +358,7 @@ mod tests {
 
     #[test]
     fn absent_versions_and_partial_failures_never_fake_reclaimed_space() {
-        let plan = json!({"policy":"last-uploaded","retentionDays":3,"expiredEntries":0,"expiredPaths":[],"candidateNarVersions":2,"dryRun":false});
+        let plan = json!({"policy":"last-uploaded","retentionDays":3,"snapshotRetentionDays":7,"expiredEntries":0,"expiredPaths":[],"candidateNarVersions":2,"dryRun":false});
         let summary = render_summary(
             &[
                 plan,

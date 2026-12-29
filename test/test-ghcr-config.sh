@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# 旧配置必须在任何网络请求前报错，包括显式指定了 GHCR 的调用。
+# 不支持的目标和回收配置必须在任何网络请求前报错。
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR/.."
 NIXCACHE_BIN="$1"
 [[ "$("$NIXCACHE_BIN" --version)" == *" test-ghcr" ]] || exit 1
 export NIXCACHE_TEST_GHCR_PORT=1
+export NIXCACHE_RETENTION_DAYS=7 NIXCACHE_SNAPSHOT_RETENTION_DAYS=2
 export GITHUB_TOKEN=fixture NIXCACHE_REPO=fixture/cache
 
 expect_rejected() {

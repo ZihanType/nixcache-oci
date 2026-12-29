@@ -33,11 +33,12 @@ def check_retention(binary, env, check, packages, writes, tags, manifests, creat
                 # 模拟服务端记录的生产清单创建时间，后续可单独推迟该时刻。
                 created[tags["cache-index"]] = datetime.fromtimestamp(at, timezone.utc).isoformat()
 
-        def gc(at, *args, failure=False, measure=False):
+        def gc(at, *args, failure=False, measure=False, days=3, snapshots=3):
             env.update(NIXCACHE_TEST_TIME=str(at))
             audit = root / "gc.jsonl"
             # GC Action 在同一作业内启用不可变元数据缓存，删除确认仍需查询注册表。
             worker = dict(env, NIXCACHE_METADATA_CACHE_DIR=str(root / "metadata"))
+            worker.update(NIXCACHE_RETENTION_DAYS=str(days), NIXCACHE_SNAPSHOT_RETENTION_DAYS=str(snapshots))
             if measure:
                 progress = root / "progress"
                 progress.write_text("")
@@ -78,7 +79,15 @@ def check_retention(binary, env, check, packages, writes, tags, manifests, creat
         assert len(shared) == 2
         end = t0 + 3 * DAY
         writes.clear()
-        assert gc(end, "--dry-run")[0]["expiredEntries"] == 0
+        # 历史快照和产物各自按连续 24 小时计天，恰满保留期仍受保护。
+        boundary = gc(end, "--dry-run")[0]
+        assert boundary["expiredEntries"] == boundary["candidateSnapshots"] == 0
+        early = gc(t0 + DAY + 1, "--dry-run", days=1, snapshots=7)[0]
+        assert early["expiredEntries"] == 1 and early["candidateSnapshots"] == 0
+        assert early["retentionDays"] == 1 and early["snapshotRetentionDays"] == 7
+        late = gc(end + 1, "--dry-run", "--retention-days", "7", "--snapshot-retention-days", "1")[0]
+        assert late["expiredEntries"] == 0 and late["candidateSnapshots"] == 1
+        assert late["retentionDays"] == 7 and late["snapshotRetentionDays"] == 1
         plan = gc(end + 1, "--dry-run")[0]
         assert plan["expiredEntries"] == 1 and plan["candidateNarVersions"] == 0
         assert plan["expiredPaths"][0]["storePath"] == old and plan["expiredPaths"][0]["shared"]
@@ -88,8 +97,8 @@ def check_retention(binary, env, check, packages, writes, tags, manifests, creat
 
         assert baseline not in manifests and past in manifests
         # 未知版本、额外标签与在途上传一概不得回收。
-        old_format = "nixcache-nar-" + "0" * 64
-        tags[old_format] = tags["nixcache-initialized"]
+        unmanaged = "unmanaged-manifest"
+        tags[unmanaged] = tags["nixcache-initialized"]
         waiting = output("waiting", root.name + "-waiting")
         publish(end + 1, waiting, pending=True)
         waiting_tag, = set(tag for tag in tags if tag.startswith("nixcache-path-")) - shared
@@ -116,7 +125,7 @@ def check_retention(binary, env, check, packages, writes, tags, manifests, creat
         retry = gc(end + 2)[-1]
         assert retry["alreadyAbsentNarVersions"] == retry["deletedNarVersions"] == 1
         assert retry["pendingNarVersions"] == 0 and not shared.intersection(tags)
-        assert past in manifests and old_format in tags and waiting_tag in tags
+        assert past in manifests and unmanaged in tags and waiting_tag in tags
         del tags["protected"]
         # 删除请求成功且列表已不含此版本，远端清单状态仍待 HEAD 确认。
         packages.archive_status["HEAD", past] = 403
@@ -129,7 +138,7 @@ def check_retention(binary, env, check, packages, writes, tags, manifests, creat
         assert waiting_tag in tags
         del tags["unrelated"]
         gc(end + 3 * DAY + 2)
-        assert waiting_tag not in tags and old_format in tags
+        assert waiting_tag not in tags and unmanaged in tags
         assert all("/versions/" in path for op, path in writes if op == "DELETE")
 
         # 在隔离 Store 写入环。续期一个根会穿过官方路径，保住整个私有环。
