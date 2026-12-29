@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import termios
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -16,7 +17,10 @@ CONTROL = ROOT / "cache-control.sh"
 TEMPORARY = ROOT / "exec-temporary.sh"
 
 
-RELEASE = "14.0.3"
+with (ROOT.parent / "crates/nixcache/Cargo.toml").open("rb") as cargo:
+    RELEASE = tomllib.load(cargo)["package"]["version"]
+prefix, _, patch = RELEASE.rpartition(".")
+OTHER_RELEASE = f"{prefix}.{int(patch) + 1}"
 REVISION = "c" * 40
 ASSET = f"https://github.com/ZihanType/nixcache-oci/releases/download/bin-{REVISION}/nixcache-x86_64-linux"
 
@@ -618,7 +622,7 @@ exec sleep 20
             fetchurl = x: x;
           }; in [pkg.version pkg.src.url]
         """
-        for changed in [{}, {"version": "a" * 40}, {"release": "14.0.2"}]:
+        for changed in [{}, {"version": "a" * 40}, {"release": OTHER_RELEASE}]:
             Path(self.env["LOG"]).write_text("")
             manifest.write_text(json.dumps(original | changed))
             package = subprocess.run(

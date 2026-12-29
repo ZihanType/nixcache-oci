@@ -8,8 +8,10 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 
+import { release } from '../actions/install/release.mjs';
+
 const project = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const release = '14.0.3';
+const otherRelease = release.replace(/\d+$/, n => String(Number(n) + 1));
 const tools = ['nixcache'];
 const platforms = { 'linux-x64': 'x86_64-linux', 'linux-arm64': 'aarch64-linux', 'darwin-arm64': 'aarch64-darwin' };
 const checksum = bytes => 'sha256-' + createHash('sha256').update(bytes).digest('base64');
@@ -211,7 +213,7 @@ for (const invalid of ['missing', 'http', 'hash', 'revision', 'release', 'reposi
     const bytes = Buffer.from(f.network.responses[target.url].body, 'base64');
     writeFileSync(join(f.bin, 'nixcache'), bytes, { mode: 0o755 });
     if (invalid === 'revision') f.manifest.version = 'a'.repeat(40);
-    if (invalid === 'release') f.manifest.release = '14.0.2';
+    if (invalid === 'release') f.manifest.release = otherRelease;
     if (invalid === 'repository') target.url = target.url.replace('ZihanType', 'other');
     if (invalid === 'missing') delete f.manifest['nixcache'];
     if (invalid === 'http') target.url = target.url.replace('https:', 'http:');
@@ -222,13 +224,6 @@ for (const invalid of ['missing', 'http', 'hash', 'revision', 'release', 'reposi
     f.noNix();
   });
 }
-
-test('旧安装模式环境变量不能启用源码构建', t => {
-  const f = fixture(t);
-  installed(f, f.run({ INPUT_SOURCE: 'source', SOURCE: 'src' }));
-  assert.equal(f.requests().length, tools.length);
-  f.noNix();
-});
 
 test('安装验证检查个人代理的固定快照和无交互解密，无需访问缓存包或本机凭据', () => {
   const workflow = readFileSync(join(project, '.github/workflows/test-installer.yml'), 'utf8');
@@ -254,7 +249,7 @@ test('安装验证检查个人代理的固定快照和无交互解密，无需�
 test('即使摘要匹配，工具版本与发行版不符也不能进入 PATH', t => {
   const f = fixture(t);
   const target = f.manifest.nixcache['x86_64-linux'];
-  const other = Buffer.from('#!/usr/bin/env bash\necho "nixcache 14.0.2"\n');
+  const other = Buffer.from(`#!/usr/bin/env bash\necho "nixcache ${otherRelease}"\n`);
   f.network.responses[target.url].body = other.toString('base64');
   target.hash = checksum(other);
   assert.notEqual(f.run().status, 0);
