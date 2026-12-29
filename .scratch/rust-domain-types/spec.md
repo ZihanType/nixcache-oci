@@ -1,4 +1,6 @@
 Status: ready-for-agent
+Resolution: resolved
+Resolved on: 2026-12-29
 
 # Rust 业务类型与错误
 
@@ -40,3 +42,5 @@ Status: ready-for-agent
 ## Comments
 
 第二轮明确所有旧产物都无兼容要求，取代首轮关于保留现有格式的约束。已确认严格解析来源、统一验收诊断和修复证据、允许原样加密外部日志。
+
+完整来源使用不同类型表示运行、尝试、作业和执行者。变更后的根索引拒绝未声明的字段。对照离线生成的受控路径清单固定样本，验证了原文字节、签名、摘要与直接复用。回环测试覆盖多平台回执原文、跨尝试复用、隔离、修复、重建与回收。验收方法见 [README](../../README.md#本地验证) 和 [ADR 0041](../../docs/adr/0041-typed-values-and-errors.md)。

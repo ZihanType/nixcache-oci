@@ -85,6 +85,7 @@ nixcache report overview --repo owner/ci --github-token-file "$token_file" --art
 
 ```fish
 python3 test/test-workspace-deps.py
+python3 test/test-rust-types.py
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo nextest run --locked -p nixcache-ghcr

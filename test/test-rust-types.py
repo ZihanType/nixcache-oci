@@ -1,0 +1,32 @@
+"""约束整个工作区的 JSON 接收入口和错误返回类型，包含 Rust 测试。"""
+
+from pathlib import Path
+import re
+
+ROOT = Path(__file__).resolve().parents[1]
+JSON = ROOT / "crates/nixcache-core/src/json.rs"
+RULES = {
+    "已知 JSON 必须使用类型": r"\bjson!\s*[(\[{]|\b(?:from_value|to_value)\b|serde_json::(?:\{[^}]*\b)?Value\b",
+    "不得擦除错误类型": r"\b(?:anyhow::Error|Box\s*<\s*dyn\s+(?:[\w:]+::)?Error\b)",
+    "转换错误必须能按类型匹配": r"\btype\s+(?:Err|Error)\s*=\s*(?:String|&'static str)\s*;",
+    "不得提供未校验的业务构造入口": r"\bfn\s+(?:new_unchecked|from_unchecked)\s*\(",
+}
+DECODER = r"serde_json::(?:\{[^}]*\b)?(?:from_reader|from_str|from_slice|Deserializer)\b"
+
+
+def violations():
+    for path in sorted((ROOT / "crates").rglob("*.rs")):
+        text = path.read_text()
+        rules = RULES.copy()
+        if path != JSON:
+            rules["JSON 输入必须先校验重复键"] = DECODER
+        for reason, pattern in rules.items():
+            for match in re.finditer(pattern, text):
+                line = text.count("\n", 0, match.start()) + 1
+                yield f"{path.relative_to(ROOT)}:{line} {reason}"
+
+
+if __name__ == "__main__":
+    problems = list(violations())
+    if problems:
+        raise SystemExit("\n".join(problems))
