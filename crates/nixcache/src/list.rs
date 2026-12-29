@@ -1,7 +1,7 @@
 use std::{collections::HashMap, env};
 
 use nixcache_core::{CacheQueryResult, SortBy, SortOrder, evaluate_cache_query};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::{fs::OpenOptions, io::AsyncWriteExt};
 use tracing::info;
 
@@ -34,14 +34,14 @@ pub fn format_bytes(bytes: u128) -> String {
 }
 
 /// 架构统计明细
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ArchStat {
     pub count: usize,
     pub bytes: u128,
 }
 
 /// 单个列表条目传输对象
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ListItemDto {
     pub hash: String,
     pub name: String,
@@ -57,7 +57,7 @@ pub struct ListItemDto {
 }
 
 /// 综合列表查询摘要报告
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CacheListSummaryReport {
     pub registry: String,
     pub repo: String,
@@ -100,19 +100,15 @@ pub fn format_table(
         out.push('\n');
 
         for (idx, item) in displayed_items.iter().enumerate() {
-            let name_display = if item.name.len() > 32 {
-                format!("{}...", &item.name[..29])
+            let name_display = if item.name.chars().count() > 32 {
+                format!("{:.29}...", item.name)
             } else if item.name.is_empty() {
                 item.hash.clone()
             } else {
                 item.name.clone()
             };
 
-            let added_display = if item.added.len() >= 19 {
-                &item.added[..19]
-            } else {
-                &item.added
-            };
+            let added_display = item.added.get(..19).unwrap_or(&item.added);
 
             out.push_str(&format!(
                 "{:<4} {:<34} {:<16} {:<10} {:<20} {}\n",
@@ -389,7 +385,7 @@ mod tests {
             },
         );
 
-        let report = CacheListSummaryReport {
+        let mut report = CacheListSummaryReport {
             registry: "ghcr.io".to_string(),
             repo: "owner/repo".to_string(),
             total_entries: 1,
@@ -419,5 +415,10 @@ mod tests {
 
         let summary = format_summary(&report);
         assert!(summary.contains("Total Entries: 1"));
+        report.items[0].name = "测试".repeat(20);
+        assert!(
+            format_table(&report, &report.items, false)
+                .contains(&format!("{}...", "测".to_owned() + &"试测".repeat(14)))
+        );
     }
 }
