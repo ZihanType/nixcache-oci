@@ -7,84 +7,57 @@ use nixcache_core::{
 };
 use time::{SignedDuration, UtcDateTime};
 
-use crate::{env::Env, options::error::CliError};
+use crate::options::error::CliError;
 
 /// 统一构建缓存过滤与选择器参数组
 #[derive(Args, Debug, Clone, Default)]
 pub struct CacheSelectorArgs {
-    #[arg(long, help = "Match all cache entries [env: NIXCACHE_FILTER_ALL]")]
+    #[arg(long, help = "Match all cache entries")]
     pub all: bool,
 
-    #[arg(
-        long,
-        help = "Specific store hashes (comma/space separated) [env: NIXCACHE_FILTER_HASHES]"
-    )]
+    #[arg(long, help = "Specific store hashes (comma/space separated)")]
     pub hashes: Option<String>,
 
-    #[arg(
-        long,
-        help = "Name/Path glob or substring patterns [env: NIXCACHE_FILTER_PATTERNS]"
-    )]
+    #[arg(long, help = "Name/Path glob or substring patterns")]
     pub patterns: Vec<String>,
 
-    #[arg(
-        long,
-        help = "Filter by target system architecture(s) [env: NIXCACHE_SYSTEM]"
-    )]
+    #[arg(long, help = "Filter by target system architecture(s)")]
     pub system: Vec<String>,
 
-    #[arg(
-        long,
-        help = "Path to flake directory to evaluate outputs [env: NIXCACHE_FLAKE_PATH]"
-    )]
+    #[arg(long, help = "Path to flake directory to evaluate outputs")]
     pub flake_path: Option<String>,
 
     #[arg(
         long,
-        help = "Flake attributes to evaluate and match (comma/space separated) [env: NIXCACHE_ATTRIBUTES]"
+        help = "Flake attributes to evaluate and match (comma/space separated)"
     )]
     pub attributes: Option<String>,
 
     #[arg(
         long,
-        help = "Entries added before duration/timestamp (e.g., 30d, 12h, 2026-01-01T00:00:00Z) [env: NIXCACHE_OLDER_THAN]"
+        help = "Entries added before duration/timestamp (e.g., 30d, 12h, 2026-01-01T00:00:00Z)"
     )]
     pub older_than: Option<String>,
 
     #[arg(
         long,
-        help = "Entries added after duration/timestamp (e.g., 7d, 2h, 2026-01-01T00:00:00Z) [env: NIXCACHE_NEWER_THAN]"
+        help = "Entries added after duration/timestamp (e.g., 7d, 2h, 2026-01-01T00:00:00Z)"
     )]
     pub newer_than: Option<String>,
 
-    #[arg(
-        long,
-        help = "Minimum NAR size threshold (e.g., 500M, 1G, 1048576) [env: NIXCACHE_MIN_SIZE]"
-    )]
+    #[arg(long, help = "Minimum NAR size threshold (e.g., 500M, 1G, 1048576)")]
     pub min_size: Option<String>,
 
-    #[arg(
-        long,
-        help = "Maximum NAR size threshold (e.g., 100M, 2G, 5242880) [env: NIXCACHE_MAX_SIZE]"
-    )]
+    #[arg(long, help = "Maximum NAR size threshold (e.g., 100M, 2G, 5242880)")]
     pub max_size: Option<String>,
 
-    #[arg(
-        long,
-        help = "Filter by origin CI Job ID(s) [env: NIXCACHE_ORIGIN_JOB]"
-    )]
+    #[arg(long, help = "Filter by origin CI Job ID(s)")]
     pub origin_job: Vec<String>,
 
-    #[arg(
-        long,
-        help = "Filter by origin CI Run ID(s) [env: NIXCACHE_ORIGIN_RUN]"
-    )]
+    #[arg(long, help = "Filter by origin CI Run ID(s)")]
     pub origin_run: Vec<u64>,
 
-    #[arg(
-        long,
-        help = "Cascade mode: exact, dependents, transitive, full [env: NIXCACHE_CASCADE]"
-    )]
+    #[arg(long, help = "Cascade mode: exact, dependents, transitive, full")]
     pub cascade: Option<String>,
 }
 
@@ -145,11 +118,10 @@ fn parse_time_at(s: &str, now: UtcDateTime) -> Option<UtcDateTime> {
 
 fn resolve_time(
     value: Option<&str>,
-    env: &'static str,
     flag: &'static str,
     now: UtcDateTime,
 ) -> Result<Option<UtcDateTime>, CliError> {
-    let value = value.map(str::to_owned).or_else(|| Env::get(env));
+    let value = value.map(str::to_owned);
     value
         .map(|value| parse_time_at(&value, now).ok_or(CliError::InvalidTime { flag, value }))
         .transpose()
@@ -157,19 +129,16 @@ fn resolve_time(
 
 impl CacheSelectorArgs {
     pub fn resolve_all(&self) -> bool {
-        if self.all {
-            return true;
-        }
-        Env::get_bool("NIXCACHE_FILTER_ALL").unwrap_or(false)
+        self.all
     }
 
     pub fn resolve_hashes(&self) -> Result<Vec<StoreHash>, CliError> {
         let hash_str = self
             .hashes
             .as_deref()
-            .and_then(Env::non_empty_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
-            .or_else(|| Env::get("NIXCACHE_FILTER_HASHES"))
             .unwrap_or_default();
 
         hash_str
@@ -186,18 +155,7 @@ impl CacheSelectorArgs {
     }
 
     pub fn resolve_patterns(&self) -> Vec<String> {
-        let mut patterns = self.patterns.clone();
-        if patterns.is_empty()
-            && let Some(env_pats) = Env::get("NIXCACHE_FILTER_PATTERNS")
-        {
-            patterns.extend(
-                env_pats
-                    .split([',', ' '])
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty()),
-            );
-        }
-        patterns
+        self.patterns.clone()
     }
 
     pub fn resolve_systems(&self) -> Vec<SystemArch> {
@@ -205,34 +163,24 @@ impl CacheSelectorArgs {
         for sys_str in &self.system {
             systems.push(SystemArch::from(sys_str.as_str()));
         }
-        if systems.is_empty()
-            && let Some(env_sys) = Env::get("NIXCACHE_SYSTEM")
-        {
-            for s in env_sys.split([',', ' ']) {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    systems.push(SystemArch::from(trimmed));
-                }
-            }
-        }
         systems
     }
 
     pub fn resolve_flake_path(&self) -> Option<String> {
         self.flake_path
             .as_deref()
-            .and_then(Env::non_empty_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
-            .or_else(|| Env::get("NIXCACHE_FLAKE_PATH"))
     }
 
     pub fn resolve_attributes(&self) -> Vec<String> {
         let attr_str = self
             .attributes
             .as_deref()
-            .and_then(Env::non_empty_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
-            .or_else(|| Env::get("NIXCACHE_ATTRIBUTES"))
             .unwrap_or_default();
 
         attr_str
@@ -245,18 +193,8 @@ impl CacheSelectorArgs {
     pub fn resolve_time_filter(&self) -> Result<Option<TimeFilter>, CliError> {
         // 两个相对时长以同一时刻为准，零时长也能形成精确边界。
         let now = UtcDateTime::now();
-        let older = resolve_time(
-            self.older_than.as_deref(),
-            "NIXCACHE_OLDER_THAN",
-            "--older-than",
-            now,
-        )?;
-        let newer = resolve_time(
-            self.newer_than.as_deref(),
-            "NIXCACHE_NEWER_THAN",
-            "--newer-than",
-            now,
-        )?;
+        let older = resolve_time(self.older_than.as_deref(), "--older-than", now)?;
+        let newer = resolve_time(self.newer_than.as_deref(), "--newer-than", now)?;
         Ok(match (older, newer) {
             (Some(o), Some(n)) => Some(TimeFilter::Between(o.min(n), o.max(n))),
             (Some(o), None) => Some(TimeFilter::Before(o)),
@@ -268,18 +206,18 @@ impl CacheSelectorArgs {
     pub fn resolve_min_size(&self) -> Option<u64> {
         self.min_size
             .as_deref()
-            .and_then(Env::non_empty_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
-            .or_else(|| Env::get("NIXCACHE_MIN_SIZE"))
             .and_then(|s| parse_size_str(&s))
     }
 
     pub fn resolve_max_size(&self) -> Option<u64> {
         self.max_size
             .as_deref()
-            .and_then(Env::non_empty_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
-            .or_else(|| Env::get("NIXCACHE_MAX_SIZE"))
             .and_then(|s| parse_size_str(&s))
     }
 
@@ -299,9 +237,9 @@ impl CacheSelectorArgs {
         let mode_str = self
             .cascade
             .as_deref()
-            .and_then(Env::non_empty_str)
-            .map(|s| s.to_ascii_lowercase())
-            .or_else(|| Env::get("NIXCACHE_CASCADE").map(|s| s.to_ascii_lowercase()));
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
 
         if let Some(m) = mode_str {
             match m.as_str() {
@@ -321,16 +259,6 @@ impl CacheSelectorArgs {
         for j in &self.origin_job {
             jobs.insert(j.clone());
         }
-        if jobs.is_empty()
-            && let Some(env_job) = Env::get("NIXCACHE_ORIGIN_JOB")
-        {
-            for s in env_job.split([',', ' ']) {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    jobs.insert(trimmed.to_string());
-                }
-            }
-        }
         jobs
     }
 
@@ -338,15 +266,6 @@ impl CacheSelectorArgs {
         let mut runs = HashSet::new();
         for r in &self.origin_run {
             runs.insert(*r);
-        }
-        if runs.is_empty()
-            && let Some(env_runs) = Env::get("NIXCACHE_ORIGIN_RUN")
-        {
-            for s in env_runs.split([',', ' ']) {
-                if let Ok(id) = s.trim().parse::<u64>() {
-                    runs.insert(id);
-                }
-            }
         }
         runs
     }

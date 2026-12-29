@@ -16,7 +16,7 @@ use serde_json::from_slice;
 use tokio::{fs::read, process::Command};
 
 use super::{BuildSession, ProxyError, checked};
-use crate::{env::Env, nix::STORE_PATH_BATCH_SIZE, receipt::PartialBuild};
+use crate::{nix::STORE_PATH_BATCH_SIZE, receipt::PartialBuild};
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -279,21 +279,26 @@ async fn resolve(
 }
 
 impl Graph {
-    pub(super) async fn load(targets: &Path, identity: &BuildIdentity) -> Result<Self, ProxyError> {
+    pub(super) async fn load(
+        targets: &Path,
+        identity: &BuildIdentity,
+        system: &str,
+        input: &str,
+        checksum: Option<&Path>,
+    ) -> Result<Self, ProxyError> {
         let bytes = read(targets).await.map_err(|_| BuildSession)?;
         // 公共 CI 将平台求值产出的清单摘要独立交付。校验后直接解析同一份字节。
-        if let Some(file) = Env::get_path("NIXCACHE_BUILD_TARGETS_SHA256_FILE")
+        if let Some(file) = checksum
             && read(file).await.map_err(|_| BuildSession)?
                 != BuildIdentity::input_hash(&bytes).as_bytes()
         {
             return Err(BuildSession);
         }
         let plan: Plan = from_slice(&bytes).map_err(|_| BuildSession)?;
-        if Env::get("GITHUB_ACTIONS").as_deref() != Some("true")
-            || identity.repo != plan.repo
+        if identity.repo != plan.repo
             || BuildIdentity::input_hash(plan.input_id.as_bytes()) != identity.input_hash
-            || Env::get("NIXCACHE_SYSTEM").as_deref() != Some(&plan.system)
-            || Env::get("NIXCACHE_INPUT_ID").as_deref() != Some(&plan.input_id)
+            || system != plan.system
+            || input != plan.input_id
             || identity.run_id != plan.run_id
             || identity.run_attempt != plan.run_attempt
             || plan.run_id.parse::<u64>().unwrap_or_default() == 0

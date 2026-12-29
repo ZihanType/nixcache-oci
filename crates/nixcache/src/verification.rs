@@ -22,8 +22,6 @@ async fn run(cmd: &mut Command) -> Result<String, BuilderError> {
 
 async fn run_to(cmd: &mut Command, stdout: Stdio) -> Result<String, BuilderError> {
     for key in [
-        "NIXCACHE_ARTIFACT_KEY",
-        "NIXCACHE_SIGNING_KEY_FILE",
         "GITHUB_TOKEN",
         "GH_TOKEN",
         "ACTIONS_ID_TOKEN_REQUEST_URL",

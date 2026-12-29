@@ -2,10 +2,7 @@ use clap::{Args, ValueEnum};
 use nixcache_core::{SortBy, SortOrder};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    env::Env,
-    options::{CacheSelectorArgs, OciTargetArgs},
-};
+use crate::options::{AuthTokenArgs, CacheSelectorArgs, OciTargetArgs};
 
 /// 输出格式枚举
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
@@ -24,6 +21,8 @@ pub enum OutputFormat {
 pub struct ListArgs {
     #[command(flatten)]
     pub oci: OciTargetArgs,
+    #[command(flatten)]
+    pub auth: AuthTokenArgs,
 
     /// 仅在可保证无交互时读取系统凭据
     #[arg(long)]
@@ -36,55 +35,35 @@ pub struct ListArgs {
         long,
         value_enum,
         default_value_t = OutputFormat::Table,
-        help = "Output format [env: NIXCACHE_OUTPUT_FORMAT]"
+        help = "Output format"
     )]
     pub format: OutputFormat,
 
-    #[arg(
-        long,
-        help = "Sort by field (date, size, name, hash) [env: NIXCACHE_SORT_BY]"
-    )]
+    #[arg(long, help = "Sort by field (date, size, name, hash)")]
     pub sort_by: Option<String>,
 
-    #[arg(long, help = "Sort order (desc, asc) [env: NIXCACHE_SORT_ORDER]")]
+    #[arg(long, help = "Sort order (desc, asc)")]
     pub sort_order: Option<String>,
 
-    #[arg(
-        long,
-        help = "Limit the number of displayed items [env: NIXCACHE_LIMIT]"
-    )]
+    #[arg(long, help = "Limit the number of displayed items")]
     pub limit: Option<usize>,
 
-    #[arg(
-        long,
-        help = "Show verbose details including references and digests [env: NIXCACHE_DETAILS]"
-    )]
+    #[arg(long, help = "Show verbose details including references and digests")]
     pub details: bool,
 }
 
 impl ListArgs {
     pub fn resolve_format(&self) -> OutputFormat {
-        if let Some(env_fmt) = Env::get("NIXCACHE_OUTPUT_FORMAT") {
-            match env_fmt.to_ascii_lowercase().as_str() {
-                "json" => OutputFormat::Json,
-                "ndjson" => OutputFormat::Ndjson,
-                "paths" | "path" => OutputFormat::Paths,
-                "summary" => OutputFormat::Summary,
-                "table" => OutputFormat::Table,
-                _ => self.format,
-            }
-        } else {
-            self.format
-        }
+        self.format
     }
 
     pub fn resolve_sort_by(&self) -> SortBy {
         let field_str = self
             .sort_by
             .as_deref()
-            .and_then(Env::non_empty_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase())
-            .or_else(|| Env::get("NIXCACHE_SORT_BY").map(|s| s.to_ascii_lowercase()))
             .unwrap_or_else(|| "date".to_string());
 
         match field_str.as_str() {
@@ -99,9 +78,9 @@ impl ListArgs {
         let order_str = self
             .sort_order
             .as_deref()
-            .and_then(Env::non_empty_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase())
-            .or_else(|| Env::get("NIXCACHE_SORT_ORDER").map(|s| s.to_ascii_lowercase()))
             .unwrap_or_else(|| "desc".to_string());
 
         match order_str.as_str() {
@@ -111,14 +90,11 @@ impl ListArgs {
     }
 
     pub fn resolve_limit(&self) -> Option<usize> {
-        self.limit.or_else(|| Env::parse("NIXCACHE_LIMIT"))
+        self.limit
     }
 
     pub fn resolve_details(&self) -> bool {
-        if self.details {
-            return true;
-        }
-        Env::get_bool("NIXCACHE_DETAILS").unwrap_or(false)
+        self.details
     }
 }
 

@@ -7,11 +7,11 @@ import time
 
 
 @contextmanager
-def reader_proxy(binary, env, *args, upstream=""):
+def reader_proxy(cli, env, *args, upstream=""):
     with socket.socket() as vacant:
         vacant.bind(("127.0.0.1", 0))
         port = vacant.getsockname()[1]
-    with subprocess.Popen([binary, "proxy", "--port", str(port), "--upstream", upstream, *args],
+    with subprocess.Popen(cli(env, "proxy", "--port", str(port), "--upstream", upstream, *args),
                           env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proxy:
         try:
             deadline = time.monotonic() + 20

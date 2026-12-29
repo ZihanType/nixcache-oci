@@ -1,106 +1,71 @@
-use std::fmt;
+use std::{
+    fs,
+    io::{self, IsTerminal},
+    path::PathBuf,
+    process::Command,
+};
 
 use clap::Args;
 use nixcache_ghcr::RegistryCredentials;
-use tokio::process::Command;
+use zeroize::Zeroizing;
 
-use crate::env::Env;
+use crate::options::CliError;
 
-/// 认证令牌参数组与解析器
-#[derive(Args, Clone, Default)]
+#[derive(Args, Clone, Debug, Default)]
 pub struct AuthTokenArgs {
-    #[arg(
-        long,
-        env = "REGISTRY_USERNAME",
-        help = "Registry username for Bearer token exchange"
-    )]
+    /// GHCR 令牌交换使用的用户名
+    #[arg(long)]
     pub registry_username: Option<String>,
-
-    #[arg(long, help = "GitHub token for authentication [env: GITHUB_TOKEN]")]
-    pub github_token: Option<String>,
-}
-
-impl fmt::Debug for AuthTokenArgs {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("AuthTokenArgs")
-            .field("registry_username", &self.registry_username)
-            .field(
-                "github_token",
-                &self.github_token.as_ref().map(|_| "<redacted>"),
-            )
-            .finish()
-    }
+    /// 包含一行 GitHub 令牌的受限文件或已打开的文件描述符路径
+    #[arg(long, conflicts_with_all=["github_token_stdin","github_token_stored"])]
+    pub github_token_file: Option<PathBuf>,
+    /// 从匿名管道读取一行令牌
+    #[arg(long, conflicts_with = "github_token_stored")]
+    pub github_token_stdin: bool,
+    /// 仅个人设备读取操作可以选择系统凭据库
+    #[arg(long)]
+    pub github_token_stored: bool,
 }
 
 impl AuthTokenArgs {
-    /// 异步解析有效 GitHub Token：CLI 参数优先 -> 环境变量 (GITHUB_TOKEN/GH_TOKEN) -> gh auth token
-    pub async fn resolve_token(&self) -> String {
-        let mut token = self
-            .github_token
-            .as_deref()
-            .and_then(Env::non_empty_str)
-            .map(|s| s.to_string())
-            .or_else(|| Env::get_first(&["GITHUB_TOKEN", "GH_TOKEN"]))
-            .unwrap_or_default();
-
-        if token.is_empty()
-            && let Ok(output) = Command::new("gh").args(["auth", "token"]).output().await
-            && output.status.success()
-        {
-            let token_from_gh = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !token_from_gh.is_empty() {
-                token = token_from_gh;
-            }
+    pub fn resolve_token(&self) -> Result<Zeroizing<String>, CliError> {
+        let raw = if let Some(path) = &self.github_token_file {
+            Zeroizing::new(
+                fs::read_to_string(path)
+                    .map_err(|_| CliError::InvalidInput("无法读取 GitHub 令牌文件"))?,
+            )
+        } else if self.github_token_stdin && !io::stdin().is_terminal() {
+            let mut line = Zeroizing::new(String::new());
+            io::stdin().read_line(&mut line)?;
+            line
+        } else {
+            return Err(CliError::InvalidInput(
+                "请显式指定 --github-token-file 或通过管道使用 --github-token-stdin",
+            ));
+        };
+        let token = raw.trim();
+        if token.is_empty() || token.contains(char::is_whitespace) || token.starts_with("nco1_") {
+            return Err(CliError::InvalidInput("GitHub 令牌格式无效"));
         }
-        token
+        Ok(Zeroizing::new(token.to_owned()))
     }
 
-    /// 解析 OCI challenge token exchange 使用的凭据：CLI username 优先于环境变量。
-    pub fn resolve_registry_username(&self) -> Option<String> {
-        self.registry_username
-            .as_deref()
-            .and_then(Env::non_empty_str)
-            .map(str::to_string)
-    }
-
-    pub fn credentials_from_token(&self, secret: String) -> RegistryCredentials {
-        match self.resolve_registry_username() {
-            Some(username) => RegistryCredentials::with_username(username, secret),
-            None => RegistryCredentials::new(secret),
-        }
-    }
-
-    pub async fn resolve_credentials(&self) -> RegistryCredentials {
-        let secret = self.resolve_token().await;
-        self.credentials_from_token(secret)
+    pub fn resolve_credentials(&self) -> Result<RegistryCredentials, CliError> {
+        let secret = self.resolve_token()?;
+        Ok(match self.registry_username.as_deref() {
+            Some(username) => RegistryCredentials::with_username(username, secret.as_str()),
+            None => RegistryCredentials::new(secret.as_str()),
+        })
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::env;
-
-    use super::AuthTokenArgs;
-
-    #[tokio::test]
-    async fn test_auth_token_resolution() {
-        let explicit = AuthTokenArgs {
-            registry_username: None,
-            github_token: Some("ghp_explicit123".to_string()),
-        };
-        assert_eq!(explicit.resolve_token().await, "ghp_explicit123");
-
-        assert!(!format!("{explicit:?}").contains("ghp_explicit123"));
-
-        let empty = AuthTokenArgs::default();
-        unsafe {
-            env::set_var("GITHUB_TOKEN", "ghp_env789");
-        }
-        assert_eq!(empty.resolve_token().await, "ghp_env789");
-
-        unsafe {
-            env::remove_var("GITHUB_TOKEN");
-        }
-    }
+/// gh 的原生认证协议仅在这个子进程中使用，外部登录态不能补齐令牌。
+pub(crate) fn github(token: &str) -> Command {
+    let mut command = Command::new("gh");
+    command
+        .env_remove("GITHUB_TOKEN")
+        .env("GH_TOKEN", token)
+        .env("GH_HOST", "github.com")
+        .env("GH_PROMPT_DISABLED", "1");
+    command
 }

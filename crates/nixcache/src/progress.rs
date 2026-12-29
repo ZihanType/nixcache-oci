@@ -1,9 +1,9 @@
 //! 发布进度直接写到 stdout，不受 tracing 过滤影响；其他命令默认关闭，保留机器输出。
 use std::{
-    env,
     fs::OpenOptions,
     future::Future,
     io::{Write, stdout},
+    path::PathBuf,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -20,6 +20,7 @@ const HEARTBEAT: Duration = Duration::from_secs(15);
 #[derive(Default)]
 pub(crate) struct Progress {
     prefix: &'static str,
+    file: Option<PathBuf>,
     output: Option<Mutex<Box<dyn Write + Send>>>,
     sample: Option<Box<dyn Fn() -> Option<MetadataCacheStats> + Send + Sync>>,
 }
@@ -41,6 +42,7 @@ impl Progress {
             prefix: "发布进度",
             output: Some(Mutex::new(Box::new(output))),
             sample: None,
+            file: None,
         }
     }
 
@@ -49,6 +51,10 @@ impl Progress {
         self
     }
 
+    pub(crate) fn with_file(mut self, file: Option<PathBuf>) -> Self {
+        self.file = file;
+        self
+    }
     fn stats(&self) -> Option<MetadataCacheStats> {
         self.sample.as_ref().and_then(|sample| sample())
     }
@@ -60,7 +66,7 @@ impl Progress {
         {
             let delta = after.since(before);
             // 公开进度与加密诊断分流，不解析可能含私有信息的子进程输出。
-            if let Some(path) = env::var_os("NIXCACHE_PROGRESS_FILE")
+            if let Some(path) = &self.file
                 && let Ok(mut out) = OpenOptions::new().append(true).open(path)
             {
                 let event = json!({

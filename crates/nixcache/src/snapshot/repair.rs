@@ -14,13 +14,13 @@ use serde::Serialize;
 use serde_json::{from_slice, to_string};
 
 use super::{
-    AuthTokenArgs, Env, Evidence, ManagedArchive, Materials, OciTargetArgs, Result,
+    AuthTokenArgs, Evidence, ManagedArchive, Materials, OciTargetArgs, Result, Run,
     archives::verify_uploaded,
     checks::{
         Status::{self, *},
         download_status,
     },
-    create_tokio_reqwest_client, trust,
+    create_tokio_reqwest_client,
 };
 use crate::{
     artifact::{Purpose, open_repair},
@@ -40,13 +40,18 @@ struct Summary {
 
 type Registry = OciClient<ReqwestTransport>;
 
-async fn connect(auth: AuthTokenArgs, write: bool) -> Result<Registry> {
+async fn connect(session: &Run<'_>, auth: AuthTokenArgs, write: bool) -> Result<Registry> {
     let target = OciTargetArgs {
-        repo: Env::get("NIXCACHE_REPO"),
+        repo: session.target.clone(),
     };
-    let (repo, registry, credentials) = target.authenticated(&auth).await?;
-    let oci =
-        create_tokio_reqwest_client(&registry, &repo, credentials, write, Default::default())?;
+    let (repo, registry, credentials) = target.authenticated(&auth)?;
+    let oci = create_tokio_reqwest_client(
+        &registry,
+        &repo,
+        credentials,
+        write,
+        session.inputs.transport(),
+    )?;
     check_scheduling(&oci).await?;
     Ok(oci)
 }
@@ -87,6 +92,7 @@ async fn inspect(oci: &Registry, entry: &IndexEntry, expected: &ManagedArchive) 
 }
 
 pub(super) async fn confirm(
+    session: &Run<'_>,
     input: &Path,
     diagnostics: &Path,
     run: u64,
@@ -95,6 +101,7 @@ pub(super) async fn confirm(
     auth: AuthTokenArgs,
 ) -> Result<()> {
     let evidence: Evidence = from_slice(&open_repair(
+        session,
         diagnostics,
         Purpose::Diagnostic,
         run,
@@ -103,9 +110,9 @@ pub(super) async fn confirm(
     if evidence.run != run || evidence.round == 0 || evidence.round > attempt {
         return Err("诊断来源不符".into());
     }
-    let raw = open_repair(input, Purpose::Snapshot, run, evidence.round)?;
+    let raw = open_repair(session, input, Purpose::Snapshot, run, evidence.round)?;
     let materials: Materials = from_slice(&raw)?;
-    let snapshot = materials.check(Some(&evidence)).await?;
+    let snapshot = materials.check(session, Some(&evidence)).await?;
     if evidence.repo != snapshot.evidence.repo
         || evidence.level != snapshot.evidence.level
         || evidence.faults.is_empty()
@@ -116,7 +123,7 @@ pub(super) async fn confirm(
     {
         return Err("诊断归档与原快照不符".into());
     }
-    let oci = connect(auth, true).await?;
+    let oci = connect(session, auth, true).await?;
     let key = &snapshot.key;
     let frozen = Production::load(&oci, key, Some(&snapshot.digest)).await?;
     let mut current = Production::load(&oci, key, None).await?;
@@ -288,9 +295,9 @@ async fn release(
     Ok(())
 }
 
-pub(super) async fn recovered(auth: AuthTokenArgs) -> Result<()> {
-    let oci = connect(auth, true).await?;
-    let key = trust(None).await?;
+pub(super) async fn recovered(session: &Run<'_>, auth: AuthTokenArgs) -> Result<()> {
+    let oci = connect(session, auth, true).await?;
+    let key = session.inputs.public_key()?.to_owned();
     let current = Production::load(&oci, &key, None).await?;
     let mut summary = Summary::default();
     let affected = current.ledger.isolated.keys().cloned().collect();
@@ -299,9 +306,9 @@ pub(super) async fn recovered(auth: AuthTokenArgs) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn retries(auth: AuthTokenArgs) -> Result<()> {
-    let oci = connect(auth, false).await?;
-    let key = trust(None).await?;
+pub(super) async fn retries(session: &Run<'_>, auth: AuthTokenArgs) -> Result<()> {
+    let oci = connect(session, auth, false).await?;
+    let key = session.inputs.public_key()?.to_owned();
     let current = Production::load(&oci, &key, None).await?;
     let now = publication_time();
     let plans = current

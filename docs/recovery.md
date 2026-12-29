@@ -10,13 +10,13 @@
 
 先核实目标私有包和独立配置的缓存公钥，暂停调度，排空构建、发布、修复与回收。保留初始化标记、全部路径清单和归档。删除包会同时失去这些恢复依据。不要通过空包初始化、回放某一轮回执或把旧快照重新打标签来恢复全局状态。
 
-在与日常操作共用互斥组的受信作业运行 `nixcache rebuild-index`。该命令不需要私有配置、签名私钥或本地 Nix。写入暂停标记后中断时，排除故障并重跑同一工作流。若最初就无法写入标记，继续由工作流保持停写。
+在与日常操作共用互斥组的受信作业运行 `nixcache rebuild-index --repo owner/cache --public-key "$public_key" --github-token-file "$token_file"`。该命令不需要私有配置、签名私钥或本地 Nix。写入暂停标记后中断时，排除故障并重跑同一工作流。若最初就无法写入标记，继续由工作流保持停写。
 
-核对输出的 `probeVerified`、`isolated`、`conflicts`、`invalidManifests`、`invalidArchives` 和 `unresolved`。探针通过后用 `nixcache check-scheduling` 确认调度恢复。重建写入统一续期时间，后续 GC 按[产物保留期](operations.md#查询与回收)计算，隔离项仍不可读。重建仅核对普通归档的存在性与大小，等长损坏须在后续实际下载时发现。首次恢复后的构建使用完整验收，覆盖本次捕获和成功根的运行时闭包。
+核对输出的 `probeVerified`、`isolated`、`conflicts`、`invalidManifests`、`invalidArchives` 和 `unresolved`。探针通过后用 `nixcache check-scheduling --repo owner/cache --github-token-file "$token_file"` 确认调度恢复。重建写入统一续期时间，后续 GC 按[产物保留期](operations.md#查询与回收)计算，隔离项仍不可读。重建仅核对普通归档的存在性与大小，等长损坏须在后续实际下载时发现。首次恢复后的构建使用完整验收，覆盖本次捕获和成功根的运行时闭包。
 
 同一路径和压缩正文允许有不同的附加签名。重建时优先沿用规范标签指向的有效清单。仅剩无标签版本时按清单摘要确定顺序，后续按冻结摘要复验。
 
-发布前用 `nixcache check-scheduling --rebuilt-at` 获取生产账本里的重建时间（JSON 字符串，从未重建为 `null`）。时间只取自已提交的账本。即使开放调度后工作流中断，早于此次重建的验收仍不得抵扣。无法确定时执行完整验收。
+发布前用 `nixcache check-scheduling --repo owner/cache --github-token-file "$token_file" --rebuilt-at` 获取生产账本里的重建时间（JSON 字符串，从未重建为 `null`）。时间只取自已提交的账本。即使开放调度后工作流中断，早于此次重建的验收仍不得抵扣。无法确定时执行完整验收。
 
 ## 保留证据
 

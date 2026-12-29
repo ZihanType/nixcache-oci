@@ -16,7 +16,7 @@ async-compression = { workspace = true, features = ["tokio", "zstd"] }
 axum = { workspace = true, features = ["http1", "http2", "json", "tokio"] }
 base64 = { workspace = true, features = ["alloc"] }
 bytes = { workspace = true, features = ["std"] }
-clap = { workspace = true, features = ["derive", "env", "error-context", "help", "std", "usage"] }
+clap = { workspace = true, features = ["derive", "error-context", "help", "std", "usage"] }
 futures-util = { workspace = true, features = ["alloc"] }
 mimalloc = { workspace = true }
 nixcache-core = { workspace = true }

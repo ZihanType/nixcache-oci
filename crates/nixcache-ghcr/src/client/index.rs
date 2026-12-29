@@ -5,7 +5,7 @@ use serde_json::from_str;
 
 use super::{
     OciClient,
-    retention::{INDEX_KIND, LEDGER_MEDIA_TYPE, MANAGED_KIND, artifact_manifest},
+    retention::{INDEX_KIND, LEDGER_MEDIA_TYPE, MANAGED_KIND},
 };
 use crate::{
     codec::IndexCodec,
@@ -160,7 +160,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         ContentDigest::parse(&ledger.digest)?;
         self.client.blobs().ensure_empty_config().await?;
         let (digest, size, _) = self.client.blobs().push_zstd_metadata(root).await?;
-        let mut manifest = artifact_manifest(
+        let mut manifest = self.client.run_manifest(
             INDEX_KIND,
             CacheLayerMediaType::ROOT_INDEX_V10_ZSTD,
             digest.as_str(),

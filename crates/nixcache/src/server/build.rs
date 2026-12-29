@@ -41,7 +41,7 @@ use super::{
 };
 use crate::{
     artifact::write_new,
-    env::Env,
+    inputs::{Inputs, in_actions},
     nix::{NixCli, STORE_PATH_BATCH_SIZE, filter::NixPathInfoItem},
     options::{DEFAULT_BASELINE_TAG, SigningKeyArgs},
     receipt::{content, official_signature},
@@ -129,6 +129,8 @@ impl Session {
 
 pub(super) struct Prepared {
     identity: BuildIdentity,
+    input: String,
+    system: String,
     graph: Graph,
     traversal_ms: u128,
     index_ms: u128,
@@ -140,27 +142,26 @@ pub(super) async fn prepare(
     repo: &str,
     oci: OciClient<ReqwestTransport>,
     key: String,
+    ctx: &Inputs,
+    system: Option<&str>,
+    checksum: Option<&Path>,
 ) -> Result<(LiveIndex, Prepared), ProxyError> {
-    let input = Env::get_path("NIXCACHE_INPUT_ID_FILE").ok_or(BuildSession)?;
-    let input = read_to_string(input).map_err(|_| BuildSession)?;
-    if input.is_empty()
-        || Env::get("NIXCACHE_INPUT_ID").as_ref() != Some(&input)
-        || Env::get("GITHUB_ACTIONS").as_deref() != Some("true")
-        || Env::get("NIXCACHE_REPO").is_none_or(|target| !repo.eq_ignore_ascii_case(&target))
-    {
+    let input = ctx.input().map_err(|_| BuildSession)?.ok_or(BuildSession)?;
+    let system = system.ok_or(BuildSession)?;
+    if !in_actions() {
         return Err(BuildSession);
     }
     let identity = BuildIdentity {
         repo: repo.to_owned(),
         input_hash: BuildIdentity::input_hash(input.as_bytes()),
-        run_id: Env::get("GITHUB_RUN_ID").ok_or(BuildSession)?,
-        run_attempt: Env::get("GITHUB_RUN_ATTEMPT").ok_or(BuildSession)?,
-        source_ref: Env::get("NIXCACHE_SOURCE_REF"),
+        run_id: ctx.run_id.ok_or(BuildSession)?.to_string(),
+        run_attempt: ctx.run_attempt.ok_or(BuildSession)?.to_string(),
+        source_ref: ctx.source_ref().map_err(|_| BuildSession)?,
     };
     let ((graph, traversal_ms), (index, index_ms)) = try_join!(
         async {
             // preload 与平台求值并行，公共工作流最后原子交付目标文件。等待上限与代理启动一致。
-            if Env::get_path("NIXCACHE_BUILD_TARGETS_SHA256_FILE").is_some() {
+            if checksum.is_some() {
                 timeout(Duration::from_mins(5), async {
                     while !targets.try_exists().map_err(|_| BuildSession)? {
                         // 轮询只等待本机文件，最多额外等待十分之一秒。
@@ -172,7 +173,7 @@ pub(super) async fn prepare(
                 .map_err(|_| BuildSession)??;
             }
             let start = Instant::now();
-            let graph = Graph::load(targets, &identity).await?;
+            let graph = Graph::load(targets, &identity, system, &input, checksum).await?;
             Ok::<_, ProxyError>((graph, start.elapsed().as_millis()))
         },
         async {
@@ -197,6 +198,8 @@ pub(super) async fn prepare(
         index,
         Prepared {
             identity,
+            input,
+            system: system.to_owned(),
             graph,
             traversal_ms,
             index_ms,
@@ -228,9 +231,13 @@ pub(super) async fn start(
     dir: &Path,
     state: &AppState,
     signing_key_stdin: bool,
+    signing_key_file: Option<PathBuf>,
+    ctx: &Inputs,
 ) -> Result<Session, ProxyError> {
     let Prepared {
         identity,
+        input,
+        system,
         graph,
         traversal_ms,
         index_ms,
@@ -248,9 +255,12 @@ pub(super) async fn start(
         None
     };
     let signing = SigningKeyArgs {
-        signing_key_file: secret.as_ref().map(|key| key.path().into()),
+        signing_key_file: secret
+            .as_ref()
+            .map(|key| key.path().into())
+            .or(signing_key_file),
     };
-    let uploader = Uploader::new(identity, state, &signing).await?;
+    let uploader = Uploader::new(identity, state, &signing, ctx, &system, input).await?;
     drop(secret);
     DirBuilder::new()
         .mode(0o700)

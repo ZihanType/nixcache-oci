@@ -5,16 +5,16 @@ inputs:
     description: start，或构建时依次 preload 和 ready。结束用 drain 或 stop
     required: true
   repo:
-    description: OCI 命名空间
-    default: ${{ github.repository }}
+    description: 目标缓存仓库 owner/repo，start 和 preload 必填
+    default: ''
   build-targets:
-    description: 可选，传入私有目标清单路径和签名密钥以启用后台上传
+    description: 私有构建目标清单路径，preload 和 ready 必填，start 启用后台上传时必填
     default: ''
   signing-key:
     description: 仅启用后台上传时需要的 Nix 签名私钥
     default: ''
   public-key:
-    description: 受信 Nix 缓存公钥
+    description: 受信 Nix 缓存公钥，start 和 preload 必填
     default: ''
   input-id-file:
     description: 启动时传入已核实的本轮输入标识文件路径，用于核实本轮归属
@@ -23,14 +23,33 @@ inputs:
     description: 回退缓存，默认禁用
     default: ''
   github-token:
-    description: 作业包凭据，启用后台上传时需写权限
-    default: ${{ github.token }}
+    description: 作业包凭据，start 和 preload 必填，启用后台上传时需写权限
+    default: ''
+  observe:
+    description: 记录本阶段的耗时和请求计量
+    default: 'false'
+  system:
+    description: 本次登记的构建平台，启用后台上传时必填
+    default: ''
+  build-targets-sha256-file:
+    description: 独立保存的目标清单摘要文件，预加载时必填
+    default: ''
+  port:
+    description: 回环代理监听端口，启动和等待就绪使用同一个值
+    default: '37515'
+outputs:
+  build-session:
+    description: 代理为本次构建提供的会话目录，传给构建和捕获步骤
+    value: ${{ steps.session.outputs.build-session }}
+  port:
+    description: 本次代理的回环端口
+    value: ${{ steps.session.outputs.port }}
 runs:
   using: composite
   steps:
     # Runner 补齐所有声明的输入。下标等于声明数，存在该项就说明多传了输入。
     - name: 拒绝未声明的输入
-      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[8]) != 'null' }}
+      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[12]) != 'null' }}
       shell: bash
       run: |
         echo "::error::Action 收到了未声明的输入，请检查 with 中的参数名。"
@@ -40,29 +59,37 @@ runs:
       shell: bash
       env:
         CACHE_REPO: ${{ inputs.repo }}
-      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
+        INPUTS_PRESENT: ${{ inputs.operation != '' && ((inputs.operation != 'start' && inputs.operation != 'preload') || (inputs.repo != '' && inputs.github-token != '' && inputs.public-key != '')) }}
+        OBSERVE: ${{ inputs.observe }}
+      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh" "$OBSERVE"
     - if: inputs.operation == 'start' || inputs.operation == 'preload'
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/../install/install.sh"
-    - shell: bash
+    - id: session
+      shell: bash
       env:
         OPERATION: ${{ inputs.operation }}
-        NIXCACHE_REPO: ${{ inputs.repo }}
-        NIXCACHE_PROXY_UPSTREAM: ${{ inputs.upstream }}
-        NIXCACHE_BUILD_TARGETS: ${{ inputs.build-targets }}
-        NIXCACHE_PROXY_SIGNING_KEY: ${{ inputs.signing-key }}
-        NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key || env.NIXCACHE_PUBLIC_KEY }}
-        NIXCACHE_INPUT_ID_FILE: ${{ inputs.input-id-file }}
-        GITHUB_TOKEN: ${{ (inputs.operation == 'start' || inputs.operation == 'preload') && inputs.github-token || '' }}
+        OBSERVE: ${{ inputs.observe }}
+        PORT: ${{ inputs.port }}
+        CACHE_REPO: ${{ inputs.repo }}
+        UPSTREAM: ${{ inputs.upstream }}
+        SYSTEM: ${{ inputs.system }}
+        BUILD_TARGETS: ${{ inputs.build-targets }}
+        BUILD_TARGETS_SHA256_FILE: ${{ inputs.build-targets-sha256-file }}
+        SIGNING_KEY: ${{ inputs.signing-key }}
+        PUBLIC_KEY: ${{ inputs.public-key }}
+        INPUT_ID_FILE: ${{ inputs.input-id-file }}
+        CACHE_TOKEN: ${{ inputs.github-token }}
       run: |
         bash "$GITHUB_ACTION_PATH/session.sh" "$OPERATION"
         if [[ "$OPERATION" == start || "$OPERATION" == ready ]]; then
           {
             printf 'NIX_CONFIG<<NIXCACHE_CI_CONFIG\n%s\n' "${NIX_CONFIG:-}"
-            printf 'extra-substituters = http://127.0.0.1:%s\nconnect-timeout = 120\nnarinfo-cache-negative-ttl = 0\n' "${NIXCACHE_PORT:-37515}"
+            printf 'extra-substituters = http://127.0.0.1:%s\nconnect-timeout = 120\nnarinfo-cache-negative-ttl = 0\n' "$PORT"
             printf 'NIXCACHE_CI_CONFIG\n'
           } >> "$GITHUB_ENV"
-        fi
-        if [[ ( "$OPERATION" == start || "$OPERATION" == ready ) && -n "$NIXCACHE_BUILD_TARGETS" ]]; then
-          printf 'NIXCACHE_BUILD_SESSION=%s/nixcache-build\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf 'port=%s\n' "$PORT" >> "$GITHUB_OUTPUT"
+          if [[ -n "$BUILD_TARGETS" ]]; then
+            printf 'build-session=%s/nixcache-build\n' "$RUNNER_TEMP" >> "$GITHUB_OUTPUT"
+          fi
         fi

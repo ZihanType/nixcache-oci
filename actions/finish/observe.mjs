@@ -2,7 +2,8 @@ import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { renderReuse } from '../report/format.mjs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-const { RUNNER_TEMP:dir, NIXCACHE_PREWARM:prewarm } = process.env;
+const { RUNNER_TEMP:dir } = process.env;
+const prewarm = process.argv[2];
 const read = name => JSON.parse(readFileSync(join(dir,name)));
 try {
   const {round:{receipts},prepared:{frozen_at}} = read('publication.json');

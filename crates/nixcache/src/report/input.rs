@@ -10,7 +10,11 @@ use time::UtcDateTime;
 use tokio::process::Command;
 
 use super::{Kind, ReportArgs, Result};
-use crate::artifact::{Purpose, ReportKey};
+use crate::{
+    artifact::{Purpose, ReportKey},
+    inputs::Inputs,
+    options::args::auth::github,
+};
 
 #[derive(Deserialize)]
 struct Run {
@@ -54,7 +58,10 @@ pub(super) async fn actions(
     args: &ReportArgs,
     since: UtcDateTime,
     issues: &mut Vec<String>,
+    ctx: &Inputs,
 ) -> Result<Vec<Value>> {
+    let token = args.auth.resolve_token()?;
+    let token = token.as_str();
     let repo = &args.repo;
     if repo.split('/').count() != 2
         || !repo.split('/').all(|s| {
@@ -69,7 +76,7 @@ pub(super) async fn actions(
     }
     let mut selected = BTreeMap::new();
     for page in 1.. {
-        let output = Command::new("gh")
+        let output = Command::from(github(token))
             .args([
                 "api",
                 &format!("repos/{repo}/actions/artifacts?per_page=100&page={page}"),
@@ -77,7 +84,7 @@ pub(super) async fn actions(
             .output()
             .await?;
         if !output.status.success() {
-            issues.push("无法列出部分 GitHub Actions 附件，请检查 gh 登录和读取权限".into());
+            issues.push("无法列出部分 GitHub Actions 附件，请检查令牌和读取权限".into());
             break;
         }
         let items = from_slice::<Page>(&output.stdout)?.artifacts;
@@ -114,7 +121,7 @@ pub(super) async fn actions(
         }
     }
     let key = if selected.values().any(|(_, _, purpose)| purpose.is_some()) {
-        ReportKey::local(args.backup.as_deref()).ok()
+        Some(ReportKey::local(ctx, args.backup.as_deref())?)
     } else {
         None
     };
@@ -122,7 +129,7 @@ pub(super) async fn actions(
     let jobs = stream::iter(selected)
         .map(|((id, file, _), (attempt, name, purpose))| async move {
             let dir = tempdir().ok()?;
-            let output = Command::new("gh")
+            let output = Command::from(github(token))
                 .args([
                     "run",
                     "download",

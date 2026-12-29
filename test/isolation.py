@@ -9,7 +9,7 @@ from publication_tools import reader_proxy
 from streaming import proxy
 
 
-def check_isolation(binary, env, check, packages, blobs, writes, tags, manifests,
+def check_isolation(cli, env, check, packages, blobs, writes, tags, manifests,
                     root, secret, first, record, capture, linux, restore):
     path = first["capture"]["roots"][0]
     h = Path(path).name[:32]
@@ -61,8 +61,8 @@ def check_isolation(binary, env, check, packages, blobs, writes, tags, manifests
         return json.loads(raw) if raw else None
 
     def visible(paths, hidden):
-        upstream = "http://127.0.0.1:" + env["NIXCACHE_TEST_GHCR_PORT"]
-        with reader_proxy(binary, env, upstream=upstream) as url:
+        upstream = "http://127.0.0.1:" + cli.port
+        with reader_proxy(cli, env, upstream=upstream) as url:
             for item in paths:
                 with urlopen(f"{url}/{Path(item).name[:32]}.narinfo", timeout=4) as response:
                     assert response.status == 200
@@ -150,13 +150,14 @@ def check_isolation(binary, env, check, packages, blobs, writes, tags, manifests
     plan = json.loads(subprocess.check_output(["nix", "build", "--offline", "--impure", "--json",
                       "--dry-run", "--no-link", "--expr", expr], env=env, text=True))
     session, targets, report, receipt = (root / f"isolated-{name}" for name in ("session","targets","report","receipt"))
-    input_id = Path(env["NIXCACHE_INPUT_ID_FILE"]).read_text()
-    targets.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=linux, inputId=input_id,
+    input_id = Path(env["INPUT_ID_FILE"]).read_text()
+    targets.write_text(json.dumps(dict(repo=env["CACHE_REPO"], system=linux, inputId=input_id,
                                       runId=env["GITHUB_RUN_ID"], runAttempt="1", targets=plan)))
     report.write_text(json.dumps({"failedBuild": [plan[0]["drvPath"]]}))
-    worker = dict(env, NIXCACHE_SYSTEM=linux, NIXCACHE_INPUT_ID=input_id, NIXCACHE_SIGNING_KEY_FILE=secret)
-    with proxy(binary, worker, "--build-targets", targets, "--build-session", session):
-        check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt, success=False)
+    worker = dict(env, SYSTEM=linux, SIGNING_KEY_FILE=secret)
+    with proxy(cli, worker, "--build-targets", targets, "--build-session", session):
+        check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt,
+              worker=worker, success=False)
     error, = json.loads((session / "capture-failure.json").read_text())["errors"]
     assert error["paths"] == [path] and error["chain"] == ["isolated"]
     assert not packages.lookups and not receipt.exists() and digest not in blobs
@@ -165,7 +166,7 @@ def check_isolation(binary, env, check, packages, blobs, writes, tags, manifests
     assert not packages.lookups, packages.lookups
     assert Path(parent).name[:32] in repaired["capture"]["private"]
     assert repaired["capture"]["private"][h]["staged"] and blobs[digest] == saved
-    env.update(NIXCACHE_RECEIPT_ATTEMPTS=json.dumps({linux: 1}), NIXCACHE_EXPECT_SYSTEMS=linux)
+    env.update(RECEIPT_ATTEMPTS=json.dumps({linux: 1}), EXPECT_SYSTEMS=linux)
     plan, current = root / "repaired-plan", root / "repaired-record"
     check("publication", "prepare", "--receipts-dir", root, "--output", plan,
           "--reason", "regular", "--round", "1")
@@ -178,7 +179,7 @@ def check_isolation(binary, env, check, packages, blobs, writes, tags, manifests
 
     # 运行恢复后只能领取一次原快照；领取不重发路径，不延长 24 小时窗口。
     env["GITHUB_RUN_ID"] = "456"
-    del env["NIXCACHE_RECEIPT_ATTEMPTS"], env["NIXCACHE_EXPECT_SYSTEMS"]
+    del env["RECEIPT_ATTEMPTS"], env["EXPECT_SYSTEMS"]
     pending = json.loads(check("snapshot", "retries", stdout=True))
     assert len(pending) == 1 and pending[0]["run"] == "123" and pending[0]["round"] == "1"
     assert repair(lost, "--claim-retry")["retry"]
@@ -194,14 +195,15 @@ def check_isolation(binary, env, check, packages, blobs, writes, tags, manifests
     runner.mkdir()
     action = runner / "verify"
     action.mkdir()
-    (runner / "nixcache").symlink_to(binary)
+    cli.install(runner)
     (runner / "report").symlink_to(Path("actions/report").resolve())
     (action / "summary.mjs").symlink_to(Path("actions/verify/summary.mjs").resolve())
-    (runner / "restore-snapshot.sh").write_text('exec nixcache snapshot restore --input snapshot.enc --round "$ROUND"\n')
+    (runner / "restore-snapshot.sh").write_text('protected_command snapshot restore --input snapshot.enc --round "$ROUND" "$@"\n')
     (runner / "snapshot.enc").write_bytes(current.read_bytes())
     worker = dict(env, PATH=f'{runner}:{env["PATH"]}', GITHUB_ACTION_PATH=str(action),
                   RUNNER_TEMP=str(runner), GITHUB_STEP_SUMMARY=str(runner / "summary"),
-                  ROUND="1", NIXCACHE_RECEIPT_ATTEMPTS=json.dumps({linux: 1}))
+                  CACHE_TOKEN=cli.token, ARTIFACT_KEY=cli.artifact_key, OBSERVE="false",
+                  ROUND="1", RECEIPT_ATTEMPTS=json.dumps({linux: 1}))
     def verify_failure():
         (runner / "verify-diagnostic.enc").unlink(missing_ok=True)
         result = subprocess.run(["bash", "actions/verify/download.sh"], env=worker, timeout=60,
@@ -257,8 +259,8 @@ def check_isolation(binary, env, check, packages, blobs, writes, tags, manifests
     mac = "aarch64-darwin"
     env.update(GITHUB_RUN_ID="125", GITHUB_RUN_ATTEMPT="2")
     good = capture(mac, alias="healthy", content="independent")
-    env.update(NIXCACHE_RECEIPT_ATTEMPTS=json.dumps({linux: 1, mac: 2}),
-               NIXCACHE_EXPECT_SYSTEMS=linux + "," + mac)
+    env.update(RECEIPT_ATTEMPTS=json.dumps({linux: 1, mac: 2}),
+               EXPECT_SYSTEMS=linux + "," + mac)
     plan, result = root / "healthy-plan", root / "healthy-record"
     check("publication", "prepare", "--receipts-dir", root, "--output", plan,
           "--reason", "regular", "--round", "2")
@@ -272,7 +274,7 @@ def check_isolation(binary, env, check, packages, blobs, writes, tags, manifests
     env["GITHUB_RUN_ATTEMPT"] = "3"
     fresh = capture(mac)
     assert fresh["capture"]["private"][h]["staged"] and blobs[digest] == saved
-    env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps({linux: 1, mac: 3})
+    env["RECEIPT_ATTEMPTS"] = json.dumps({linux: 1, mac: 3})
     plan, result = root / "both-plan", root / "both-record"
     check("publication", "prepare", "--receipts-dir", root, "--output", plan,
           "--reason", "regular", "--round", "3")

@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import test from 'node:test';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 
-function check(settings, action = 'init') {
-  return spawnSync('bash', ['actions/check-ghcr.sh'], {
+function check(settings, flag='false') {
+  return spawnSync('bash', ['actions/check-ghcr.sh', flag], {
     encoding: 'utf8', env: { PATH: process.env.PATH, CACHE_REPO: 'Owner/nix-cache',
-      GITHUB_ACTION_PATH: 'actions/' + action, ...settings },
+      INPUTS_PRESENT:'true', ...settings },
   });
 }
 
@@ -21,7 +23,10 @@ test('所有复合 Action 在第一步拒绝多余输入，检查下标与声明
     const expression = "toJSON(fromJSON(toJSON(inputs.*))[" + count + "]) != 'null'";
     assert.ok(first.includes(expression), item.name);
     assert.match(first, /exit 1/, item.name);
+    assert.doesNotMatch(yaml, /default: .*github\.(token|repository)|env\.NIXCACHE_/);
     if (item.name !== 'install') {
+      assert.match(yaml,/INPUTS_PRESENT: .*inputs\.repo != ''/,item.name);
+      if (item.name !== 'capture') assert.match(yaml, /inputs\.github-token != ''/, item.name);
       assert.match(yaml.split('install.sh')[0], /id: config\n[\s\S]*check-ghcr\.sh/, item.name);
       // 校验前就失败时不能读取本次任务中其他步骤留下的报告和诊断。
       for (const condition of yaml.match(/if: (?:always|failure)\(\).*/g) ?? []) {
@@ -31,102 +36,118 @@ test('所有复合 Action 在第一步拒绝多余输入，检查下标与声明
   }
 });
 
-test('拒绝有歧义的注册表和仓库目标', () => {
-  assert.equal(check({}).status, 0);
+test('只校验显式目标和操作参数，工作流环境不能改变调用结果', () => {
+  for (const settings of [{},{NIXCACHE_REGISTRY:'other.example', NIXCACHE_REGISTRY_KIND:'',
+    NIXCACHE_GC_POLICY:'all', NIXCACHE_TARGET_TAG:'other'}]) assert.equal(check(settings).status, 0);
   for (const settings of [
-    { NIXCACHE_REGISTRY: 'other.example' }, { NIXCACHE_REGISTRY_KIND: '' },
-    { CACHE_REPO: 'owner/repo/nix-cache' }, { CACHE_REPO: 'team/..' }, { CACHE_REPO: 'team/' },
+    {INPUTS_PRESENT:'false'}, {CACHE_REPO:'owner/repo/nix-cache'}, {CACHE_REPO:'team/..'}, {CACHE_REPO:'team/'},
   ]) assert.equal(check(settings).status, 1);
+  assert.equal(check({},'typo').status,1);
 });
 
-test('独立初始化只调用 init，按需保存每次尝试的计量', () => {
-  const action = readFileSync('actions/init/action.yml', 'utf8');
-  assert.doesNotMatch(action, /signing-key|nixcache capture|install-nix-action/);
-  assert.match(action, /NIXCACHE_REPO: .*inputs.repo/);
-  assert.match(action, /GITHUB_TOKEN: .*inputs.github-token/);
-  assert.match(action, /if: always\(\).*inputs.metrics[\s\S]*nixcache-upload-prepare-attempt-.*github.run_attempt[\s\S]*path: .*\/nixcache-init\.jsonl/);
-  const command = action.split('      run: |\n')[2].split('\n    - name:')[0];
-  for (const metrics of ['true','false']) {
-    const result = spawnSync('bash', ['-e', '-c', 'nixcache() { echo "$*|${NIXCACHE_UPLOAD_JOURNAL-}"; }\n' + command], {
-      env: { PATH: process.env.PATH, METRICS: metrics, RUNNER_TEMP: '/runner temp' }, encoding: 'utf8',
-    });
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout.trim(), metrics === 'true' ? 'init|/runner temp/nixcache-init.jsonl' : 'init|');
+function runner(t, action, step) {
+  const dir=mkdtempSync(join(tmpdir(),'cache step-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const yaml=readFileSync('actions/'+action+'/action.yml','utf8');
+  const command=yaml.split('    - name: '+step+'\n')[1].split('\n    - name:')[0].split('      run: |\n')[1];
+  const file=join(dir,'calls');
+  writeFileSync(join(dir,'nixcache'),`#!/usr/bin/env bash
+set -eu
+[[ -z "\${CACHE_TOKEN-}\${ARTIFACT_KEY-}\${GITHUB_TOKEN-}" ]]
+[[ "$*" != *fixture-secret* ]]
+if [[ "$1" == artifact ]]; then
+  [[ "$*" == *'--artifact-key-file /dev/fd/7'* && "$(cat /dev/fd/7)" == fixture-secret-key ]]
+  exit 0
+fi
+[[ "$*" == *'--github-token-file /dev/fd/8'* && "$(cat /dev/fd/8)" == fixture-secret-token ]]
+printf '%s\\n' "$*" >> "$RUNNER_TEMP/calls"
+`,{mode:0o700});
+  const env={PATH:dir+':'+process.env.PATH, GITHUB_ACTION_PATH:resolve('actions',action),
+    RUNNER_TEMP:dir,GITHUB_REPOSITORY:'owner/ci',GITHUB_RUN_ID:'5',GITHUB_RUN_ATTEMPT:'3',
+    CACHE_REPO:'owner/cache', CACHE_TOKEN:'fixture-secret-token', ARTIFACT_KEY:'fixture-secret-key',
+    PUBLIC_KEY:'pub', METRICS:'false', NIXCACHE_REPO:'other/cache', NIXCACHE_DRY_RUN:'true',
+    NIXCACHE_MAX_DELETIONS:'5000', NIXCACHE_CHECK_PERMISSIONS:'true', NIXCACHE_PUBLIC_KEY:'other',
+    GITHUB_TOKEN:'unexpected', NIXCACHE_UPLOAD_JOURNAL:'/unused', NIXCACHE_GC_POLICY:'invalid'};
+  return options=>{
+    writeFileSync(file,'');
+    const result=spawnSync('bash',['-e','-c',command],{env:{...env,...options},encoding:'utf8'});
+    assert.doesNotMatch(result.stdout+result.stderr,/fixture-secret/);
+    return {...result,calls:readFileSync(file,'utf8')};
+  };
+}
+
+test('独立初始化只调用 init，按需保存每次尝试的计量', t => {
+  const action=readFileSync('actions/init/action.yml','utf8');
+  assert.doesNotMatch(action,/signing-key|nixcache capture|install-nix-action/);
+  assert.match(action,/if: always\(\).*inputs.metrics[\s\S]*nixcache-upload-prepare-attempt-.*github.run_attempt[\s\S]*path: .*\/nixcache-init\.jsonl/);
+  const run=runner(t,'init','初始化缓存包');
+  for(const metrics of ['true','false']) {
+    const result=run({METRICS:metrics,PUBLIC_KEY:''});
+    assert.equal(result.status,0,result.stderr);
+    assert.match(result.calls,/^init --repo owner\/cache --run-repository owner\/ci /);
+    assert.equal(result.calls.includes('--upload-journal'),metrics==='true');
+    assert.doesNotMatch(result.calls,/--public-key/);
   }
+  assert.match(run({}).calls,/--public-key pub/);
+  assert.notEqual(run({CACHE_TOKEN:''}).status,0);
 });
 
-test('在写入或删除前拒绝会改变操作范围的环境配置', () => {
-  assert.equal(check({ NIXCACHE_STRICT: 'true' }).status, 0);
-  for (const key of ['NIXCACHE_GC_POLICY', 'NIXCACHE_STRICT', 'NIXCACHE_DELETE_BLOBS', 'NIXCACHE_FILTER_ALL', 'NIXCACHE_PURGE_ALL']) {
-    assert.equal(check({ [key]: 'true' }, 'gc').status, 1);
-  }
-  assert.equal(check({ NIXCACHE_TARGET_TAG: '' }, 'finish').status, 1);
-});
-
-test('GC Action 权限探测与试运行互斥', () => {
-  const yaml = readFileSync('actions/gc/action.yml', 'utf8');
-  for (const name of ['retention-days', 'snapshot-retention-days']) {
-    assert.match(yaml, new RegExp('^  ' + name + ':\\n    description: .*\\n    required: true$', 'm'));
-  }
-  assert.match(yaml, /NIXCACHE_PUBLIC_KEY: .*inputs.public-key/);
-  assert.match(yaml, /deletedSnapshots/);
-  const command = yaml.split('    - name: Run Garbage Collection\n')[1]
-    .split('\n    - name:')[0].split('      run: |\n')[1];
-  function run(checkPermissions, dryRun, days = '1', snapshots = '7') {
-    return spawnSync('bash', ['-eu', '-c', 'bash() { shift 3; echo "called $*"; }\n' + command], {
-      encoding: 'utf8',
-      env: {
-        PATH: process.env.PATH, GITHUB_ACTION_PATH: 'actions/gc', METRICS: 'false', NIXCACHE_METADATA_CACHE_DIR: '.',
-        RUNNER_TEMP: process.env.TMPDIR || "/tmp", GITHUB_OUTPUT: "/dev/null", NIXCACHE_MAX_DELETIONS: '100', PATH_DAYS: days, SNAPSHOT_DAYS: snapshots,
-        NIXCACHE_CHECK_PERMISSIONS: checkPermissions, DRY_RUN_INPUT: dryRun,
-      },
-    });
-  }
-  const probe = run('true', 'false', '', '');
-  for (const [days, snapshots] of [['', '3'], ['2', ''], ['0', '3'], ['3', '-1'], ['two', '3']]) {
-    for (const dry of ['true', 'false']) {
-      const result = run('false', dry, days, snapshots);
-      assert.equal(result.status, 1);
-      assert.doesNotMatch(result.stdout, /called gc/);
+test('GC 仅对明确的预览和执行使用指定上限和两种保留天数', t => {
+  const run=runner(t,'gc','执行指定的回收操作');
+  const limits={PATH_DAYS:'1',SNAPSHOT_DAYS:'7',MAX_DELETIONS:'100'};
+  for(const MODE of ['dry-run','apply']) {
+    const result=run({MODE,...limits});
+    assert.equal(result.status,0,result.stderr);
+    assert.match(result.calls,/^gc --repo owner\/cache --run-repository owner\/ci /);
+    assert.ok(result.calls.includes('--mode '+MODE+' --public-key pub --max-deletions 100 --retention-days 1 --snapshot-retention-days 7 '));
+    for(const name of Object.keys(limits)) {
+      for(const value of ['','0','-1','typo']) {
+        const invalid=run({MODE,...limits,[name]:value});
+        assert.notEqual(invalid.status,0);
+        assert.equal(invalid.calls,'');
+      }
     }
   }
-  assert.equal(probe.status, 0);
-  assert.match(probe.stdout, /^called gc --max-deletions .* --check-permissions\n$/);
-  for (const [check, dry] of [['true', 'true'], ['typo', 'false'], ['false', 'typo']]) {
-    const invalid = run(check, dry);
-    assert.equal(invalid.status, 1);
-    assert.doesNotMatch(invalid.stdout, /called gc/);
+  for(const missing of ['CACHE_TOKEN','ARTIFACT_KEY','CACHE_REPO','PUBLIC_KEY']) {
+    const invalid=run({MODE:'apply',...limits,[missing]:''});
+    assert.notEqual(invalid.status,0,missing);
+    assert.equal(invalid.calls,'');
   }
-  for (const dry of ['true', 'false']) {
-    const result = run('false', dry);
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /called gc --max-deletions 100 --retention-days 1 --snapshot-retention-days 7 /);
-    assert.equal(result.stdout.includes('--dry-run'), dry === 'true');
+  for(const MODE of ['check-permissions','','typo']) {
+    const invalid=run({MODE,...limits});
+    assert.notEqual(invalid.status,0);
+    assert.equal(invalid.calls,'');
   }
+  const probe=run({MODE:'check-permissions',PATH_DAYS:'',SNAPSHOT_DAYS:'',MAX_DELETIONS:'',PUBLIC_KEY:''});
+  assert.equal(probe.status,0,probe.stderr);
+  assert.match(probe.calls,/--mode check-permissions /);
+  assert.doesNotMatch(probe.calls,/--public-key|--max-deletions|retention-days/);
 });
 
 test('手动查询与存储盘点只使用 GHCR 只读身份', () => {
-  const yaml = readFileSync('.github/workflows/list-cache.yml', 'utf8');
-  assert.match(yaml, /packages: read/);
-  assert.match(yaml, /GITHUB_TOKEN: .*github.token/);
-  assert.doesNotMatch(yaml, /id-token/);
-  const report = readFileSync('actions/report/action.yml', 'utf8');
-  const inventory = report.split('        KIND: ')[1].split('inventory)')[0];
-  assert.match(inventory, /NIXCACHE_PUBLIC_KEY: .*inputs.public-key/);
-  assert.match(inventory, /NIXCACHE_REQUIRE_PRIVATE: 'true'/);
+  const yaml=readFileSync('.github/workflows/list-cache.yml','utf8');
+  assert.match(yaml,/packages: read/);
+  assert.match(yaml,/repo:\n +description: [^\n]+\n +required: true/);
+  assert.match(yaml,/CACHE_REPO: .*inputs.repo/);
+  assert.match(yaml,/CACHE_TOKEN: .*github.token/);
+  assert.doesNotMatch(yaml,/id-token/);
+  const report=readFileSync('actions/report/action.yml','utf8');
+  assert.match(report,/registry_command inventory/);
+  assert.match(report,/--repo "\$CACHE_REPO" --public-key "\$PUBLIC_KEY"/);
 });
 
 test('手动查询将筛选表达式按单个参数原样传递', () => {
-  const yaml = readFileSync('.github/workflows/list-cache.yml', 'utf8');
-  const script = yaml.split('      - name: Execute Query\n')[1].split('        run: |\n')[1];
-  assert.doesNotMatch(script, /\$\{\{/);
-  const patterns = '*linux* "$HOME" $(echo abc)';
-  const result = spawnSync('bash', ['-eu', '-c', 'nixcache() { printf "%s\\n" "$@"; }\n' + script], {
-    encoding: 'utf8',
-    env: { MODE: 'filter', PATTERNS: patterns, SYSTEM: 'all', LIMIT: '50' },
+  const yaml=readFileSync('.github/workflows/list-cache.yml','utf8');
+  const script=yaml.split('      - name: Execute Query\n')[1].split('        run: |\n')[1];
+  assert.doesNotMatch(script,/\$\{\{/);
+  const patterns='*linux* "$HOME" $(echo abc)';
+  const result=spawnSync('bash',['-eu','-c','nixcache() { printf "%s\\n" "$@"; }\n'+script],{
+    encoding:'utf8',
+    env:{MODE:'filter',PATTERNS:patterns,SYSTEM:'all',LIMIT:'50',PUBLIC_KEY:'test',CACHE_REPO:'owner/cache',CACHE_TOKEN:'fixture'},
   });
-  assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(result.stdout.trim().split('\n'), [
-    'list', '--limit', '50', '--format', 'summary', '--patterns', patterns,
+  assert.equal(result.status,0,result.stderr);
+  assert.deepEqual(result.stdout.trim().split('\n'),[
+    'list','--repo','owner/cache','--public-key','test','--limit','50','--format','summary','--patterns',patterns,
+    '--github-token-file','/dev/fd/8',
   ]);
 });

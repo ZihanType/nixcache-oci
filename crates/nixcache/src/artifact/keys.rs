@@ -3,7 +3,7 @@
 use std::io::{IsTerminal, stdin};
 
 use std::{
-    env, fs,
+    fs,
     io::Write,
     path::Path,
     process::{Command, Stdio},
@@ -20,7 +20,7 @@ use rpassword::prompt_password;
 use zeroize::Zeroizing;
 
 use super::{KEY_NAME, Key, Result, random, write_new};
-use crate::credentials;
+use crate::{credentials, inputs::Inputs, options::args::auth::github};
 
 const SERVICE: &str = "org.nixos.nixcache.artifacts";
 
@@ -38,9 +38,14 @@ fn decode(encoded: &[u8]) -> Result<Key> {
     Ok(key)
 }
 
-pub(super) fn ci() -> Result<Key> {
-    let encoded = Zeroizing::new(env::var(KEY_NAME).map_err(|_| "缺少 NIXCACHE_ARTIFACT_KEY")?);
-    decode(encoded.as_bytes())
+pub(super) fn selected(ctx: &Inputs, backup: Option<&Path>, silent_only: bool) -> Result<Key> {
+    match (&ctx.artifact_key_file, ctx.artifact_key_stored, backup) {
+        (Some(file), false, None) => decode(&Zeroizing::new(fs::read(file)?)),
+        (None, true, None) if silent_only => silent(),
+        (None, true, None) => load(),
+        (None, false, Some(path)) if !silent_only => local(Some(path)),
+        _ => Err("请明确指定唯一的附件密钥来源".into()),
+    }
 }
 
 fn password(confirm: bool) -> Result<SecretString> {
@@ -119,9 +124,9 @@ pub(super) fn silent() -> Result<Key> {
     decode(&value)
 }
 
-fn publish(repo: &str, key: &Key) -> Result<()> {
+fn publish(repo: &str, key: &Key, token: &str) -> Result<()> {
     let repo = canonical_repository(repo)?;
-    let list = Command::new("gh")
+    let list = github(token)
         .args([
             "secret", "list", "--repo", &repo, "--json", "name", "--jq", ".[].name",
         ])
@@ -135,7 +140,7 @@ fn publish(repo: &str, key: &Key) -> Result<()> {
     {
         return Err("目标仓库已存在附件密钥，拒绝覆盖".into());
     }
-    let mut gh = Command::new("gh");
+    let mut gh = github(token);
     gh.args(["secret", "set", KEY_NAME, "--repo", &repo]);
     pipe(gh, key)
 }
@@ -147,7 +152,7 @@ fn from_backup(data: &[u8], password: SecretString) -> Result<Key> {
     decode(&decoded)
 }
 
-pub(super) fn initialize(repo: &str, backup: &Path) -> Result<()> {
+pub(super) fn initialize(repo: &str, backup: &Path, token: &str) -> Result<()> {
     canonical_repository(repo)?;
     if backup.try_exists()? || load().is_ok() {
         return Err("备份或本机密钥已存在，拒绝重新生成".into());
@@ -166,7 +171,7 @@ pub(super) fn initialize(repo: &str, backup: &Path) -> Result<()> {
         return Err("本机凭据回读失败".into());
     }
     eprintln!("本机凭据已回读验证。");
-    publish(repo, &key)?;
+    publish(repo, &key, token)?;
     eprintln!("已写入目标仓库的附件 Secret。");
     Ok(())
 }
@@ -178,7 +183,7 @@ pub(super) fn local(backup: Option<&Path>) -> Result<Key> {
     }
 }
 
-pub(super) fn import(backup: &Path, repo: Option<&str>) -> Result<()> {
+pub(super) fn import(backup: &Path, publish_to: Option<(&str, &str)>) -> Result<()> {
     let key = local(Some(backup))?;
     if let Ok(existing) = load()
         && existing != key
@@ -186,8 +191,8 @@ pub(super) fn import(backup: &Path, repo: Option<&str>) -> Result<()> {
         return Err("本机已有另一把附件密钥，拒绝覆盖".into());
     }
     save(&key)?;
-    if let Some(repo) = repo {
-        publish(repo, &key)?;
+    if let Some((repo, token)) = publish_to {
+        publish(repo, &key, token)?;
     }
     Ok(())
 }

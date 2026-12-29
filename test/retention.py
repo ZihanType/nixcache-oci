@@ -11,12 +11,12 @@ from streaming import signing_keys
 DAY = 86400
 
 
-def check_retention(binary, env, check, packages, writes, tags, manifests, created):
+def check_retention(cli, env, check, packages, writes, tags, manifests, created):
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         env.update(NIX_REMOTE=f"local?root={root}/writer")
         key, secret = signing_keys(env, root)
-        env.update(NIXCACHE_PUBLIC_KEY=key)
+        env.update(PUBLIC_KEY=key)
         t0 = int(time.time())
 
         def output(name, content):
@@ -24,28 +24,25 @@ def check_retention(binary, env, check, packages, writes, tags, manifests, creat
                 f'builtins.toFile "{name}" {json.dumps(content)}'], env=env, text=True, timeout=20)
 
         def publish(at, *paths, pending=False):
-            env.update(NIXCACHE_TEST_TIME=str(at))
             args = [arg for path in paths for arg in ("--path", path)]
             if pending:
                 args.append("--prepare-only")
-            check("snapshot-fixture", "--signing-key-file", secret, *args)
+            check("snapshot-fixture", "--signing-key-file", secret, "--test-time", str(at), *args)
             if not pending:
                 # 模拟服务端记录的生产清单创建时间，后续可单独推迟该时刻。
                 created[tags["cache-index"]] = datetime.fromtimestamp(at, timezone.utc).isoformat()
 
-        def gc(at, *args, failure=False, measure=False, days=3, snapshots=3):
-            env.update(NIXCACHE_TEST_TIME=str(at))
+        def gc(at, *, mode="apply", limit=100, failure=False, measure=False, days=3, snapshots=3):
             audit = root / "gc.jsonl"
             # GC Action 在同一作业内启用不可变元数据缓存，删除确认仍需查询注册表。
-            worker = dict(env, NIXCACHE_METADATA_CACHE_DIR=str(root / "metadata"))
-            worker.update(NIXCACHE_RETENTION_DAYS=str(days), NIXCACHE_SNAPSHOT_RETENTION_DAYS=str(snapshots))
+            args = cli(env, "gc", "--mode", mode, "--max-deletions", str(limit), "--test-time", str(at),
+                       "--metadata-cache-dir", root / "metadata", "--report-file", audit,
+                       "--retention-days", str(days), "--snapshot-retention-days", str(snapshots))
             if measure:
                 progress = root / "progress"
                 progress.write_text("")
-                worker["NIXCACHE_PROGRESS_FILE"] = str(progress)
-                args = (*args, "--report-format", "human")
-            test = subprocess.run([binary, "gc", "--report-file", audit, *args], env=worker,
-                                  capture_output=True, text=True, timeout=40)
+                args.extend(["--progress-file", progress, "--report-format", "human"])
+            test = subprocess.run(args, env=env, capture_output=True, text=True, timeout=40)
             assert (test.returncode == 0) != failure, (test.stderr, test.stdout)
             if measure:
                 public = subprocess.check_output(["node", "actions/progress.mjs", progress], text=True)
@@ -66,29 +63,29 @@ def check_retention(binary, env, check, packages, writes, tags, manifests, creat
             return set(check("list", "--all", "--format", "paths", stdout=True).splitlines())
 
         old, new = [output(n, root.name) for n in ("old", "new")]
-        env["NIXCACHE_SYSTEM"] = "x86_64-linux"
+        env["SYSTEM"] = "x86_64-linux"
         baseline = tags["cache-index"]
         publish(t0, old)
         past = tags["cache-index"]
         created[baseline] = datetime.fromtimestamp(t0, timezone.utc).isoformat()
         tags["protected"] = past
-        env["NIXCACHE_SYSTEM"] = "aarch64-darwin"
+        env["SYSTEM"] = "aarch64-darwin"
         publish(t0 + 1, new)
-        del env["NIXCACHE_SYSTEM"]
+        del env["SYSTEM"]
         shared = {tag for tag in tags if tag.startswith("nixcache-path-")}
         assert len(shared) == 2
         end = t0 + 3 * DAY
         writes.clear()
         # 历史快照和产物各自按连续 24 小时计天，恰满保留期仍受保护。
-        boundary = gc(end, "--dry-run")[0]
+        boundary = gc(end, mode="dry-run")[0]
         assert boundary["expiredEntries"] == boundary["candidateSnapshots"] == 0
-        early = gc(t0 + DAY + 1, "--dry-run", days=1, snapshots=7)[0]
+        early = gc(t0 + DAY + 1, mode="dry-run", days=1, snapshots=7)[0]
         assert early["expiredEntries"] == 1 and early["candidateSnapshots"] == 0
         assert early["retentionDays"] == 1 and early["snapshotRetentionDays"] == 7
-        late = gc(end + 1, "--dry-run", "--retention-days", "7", "--snapshot-retention-days", "1")[0]
+        late = gc(end + 1, mode="dry-run", days=7, snapshots=1)[0]
         assert late["expiredEntries"] == 0 and late["candidateSnapshots"] == 1
         assert late["retentionDays"] == 7 and late["snapshotRetentionDays"] == 1
-        plan = gc(end + 1, "--dry-run")[0]
+        plan = gc(end + 1, mode="dry-run")[0]
         assert plan["expiredEntries"] == 1 and plan["candidateNarVersions"] == 0
         assert plan["expiredPaths"][0]["storePath"] == old and plan["expiredPaths"][0]["shared"]
         assert not writes and listed() == {old, new}, (writes, listed(), old, new)
@@ -119,7 +116,7 @@ def check_retention(binary, env, check, packages, writes, tags, manifests, creat
         gc(end + 2, failure=True)
         assert not writes and shared.issubset(tags)
         packages.failure = "lost-delete"
-        gc(end + 2, "--max-deletions", "1", failure=True)
+        gc(end + 2, limit=1, failure=True)
         packages.failure = None
         assert len(shared.intersection(tags)) == 1 and past in manifests
         retry = gc(end + 2)[-1]
@@ -179,7 +176,7 @@ def check_retention(binary, env, check, packages, writes, tags, manifests, creat
         publish(t0, x, y, leaf, official, bridge)
         assert listed() == {x, y, leaf, bridge}
         publish(t0 + 1, bridge)
-        assert gc(end + 1, "--dry-run")[0]["expiredEntries"] == 0
+        assert gc(end + 1, mode="dry-run")[0]["expiredEntries"] == 0
         assert gc(end + 2, measure=True)[-1]["deletedNarVersions"] == 4 and not listed()
 
         # 计划在 03:15 冻结，03:20 才提交。之后另一次发布替换入口，三日后 03:17 仍须保留。
@@ -189,9 +186,9 @@ def check_retention(binary, env, check, packages, writes, tags, manifests, creat
         created[original] = datetime.fromtimestamp(t0 + 300, timezone.utc).isoformat()
         later = output("later", "later")
         publish(t0 + 600, later)
-        assert gc(end + 120, "--dry-run")[0]["expiredEntries"] == 0
-        assert gc(end + 300, "--dry-run")[0]["expiredEntries"] == 0
-        assert gc(end + 301, "--dry-run")[0]["expiredPaths"][0]["storePath"] == delayed
+        assert gc(end + 120, mode="dry-run")[0]["expiredEntries"] == 0
+        assert gc(end + 300, mode="dry-run")[0]["expiredEntries"] == 0
+        assert gc(end + 301, mode="dry-run")[0]["expiredPaths"][0]["storePath"] == delayed
         created[original] = None
         writes.clear()
         gc(end + 301, failure=True)

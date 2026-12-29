@@ -8,8 +8,8 @@ inputs:
     description: 仅 inventory 使用的 HTTP 请求上限，留空沿用工具默认的 30000 次
     default: ''
   repo:
-    description: GHCR 命名空间，统计存储时使用
-    default: ${{ github.repository }}
+    description: 目标缓存仓库 owner/repo，用于核对附件归属或盘点存储
+    required: true
   artifact-key:
     description: 盘点存储和汇总构建上传量时必填，用于认证及加密私有材料
     default: ''
@@ -36,13 +36,16 @@ inputs:
     default: Build
   github-token:
     description: 下载产物或读取注册表的凭据
-    default: ${{ github.token }}
+    required: true
+  prewarm:
+    description: 按预热用途汇总本轮构建观测
+    default: 'false'
 runs:
   using: composite
   steps:
     # Runner 补齐所有声明的输入。下标等于声明数，存在该项就说明多传了输入。
     - name: 拒绝未声明的输入
-      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[12]) != 'null' }}
+      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[13]) != 'null' }}
       shell: bash
       run: |
         echo "::error::Action 收到了未声明的输入，请检查 with 中的参数名。"
@@ -52,52 +55,59 @@ runs:
       shell: bash
       env:
         CACHE_REPO: ${{ inputs.repo }}
-      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
+        INPUTS_PRESENT: ${{ inputs.repo != '' && inputs.kind != '' && inputs.github-token != '' && (inputs.kind == 'metrics' || inputs.kind == 'inventory') && ((inputs.kind == 'metrics' && inputs.publish-job == '' && inputs.round == '' && inputs.receipt-attempts == '') || (inputs.public-key != '' && inputs.artifact-key != '')) }}
+        PREWARM: ${{ inputs.prewarm }}
+      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh" "$PREWARM"
     - shell: bash
       run: bash "$GITHUB_ACTION_PATH/../install/install.sh"
     - if: inputs.kind == 'metrics'
       shell: bash
       continue-on-error: true
       env:
-        GH_TOKEN: ${{ inputs.github-token }}
-        NIXCACHE_UPLOADS_DIR: ${{ runner.temp }}/upload-metrics
+        CACHE_TOKEN: ${{ inputs.github-token }}
         PUBLISH_JOB: ${{ inputs.publish-job }}
         PREPARE_JOB: ${{ inputs.prepare-job }}
         GC_JOB: ${{ inputs.gc-job }}
         BUILD_PREFIX: ${{ inputs.build-prefix }}
       run: |
         set -euo pipefail
-        bash "$GITHUB_ACTION_PATH/collect-upload-metrics.sh"
-        gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
+        source "$GITHUB_ACTION_PATH/collect-upload-metrics.sh" "$RUNNER_TEMP/upload-metrics"
+        github api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
           | jq '[.[].jobs[]]' > "$RUNNER_TEMP/jobs.json"
-        node "$GITHUB_ACTION_PATH/summary.mjs" expected "$RUNNER_TEMP/jobs.json" "$RUNNER_TEMP/expected.json"
+        node "$GITHUB_ACTION_PATH/summary.mjs" expected "$RUNNER_TEMP/jobs.json" "$RUNNER_TEMP/expected.json" \
+          "$PREPARE_JOB" "$PUBLISH_JOB" "$GC_JOB" "$BUILD_PREFIX"
     - shell: bash
       env:
-        GITHUB_TOKEN: ${{ inputs.github-token }}
-        NIXCACHE_REPO: ${{ inputs.repo }}
+        CACHE_TOKEN: ${{ inputs.github-token }}
+        CACHE_REPO: ${{ inputs.repo }}
         KIND: ${{ inputs.kind }}
-        NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
+        ARTIFACT_KEY: ${{ inputs.artifact-key }}
         REQUEST_BUDGET: ${{ inputs.request-budget }}
-        NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
-        NIXCACHE_REQUIRE_PRIVATE: 'true'
+        PUBLIC_KEY: ${{ inputs.public-key }}
       run: |
+        source "$GITHUB_ACTION_PATH/../private-run.sh"
+        run_context
         case "$KIND" in
           inventory)
-            args=()
+            args=(--repo "$CACHE_REPO" --public-key "$PUBLIC_KEY" --operations "$RUNNER_TEMP/inventory.private")
             if [[ -n "$REQUEST_BUDGET" ]]; then
               args+=(--request-budget "$REQUEST_BUDGET")
             fi
-            umask 077
-            export NIXCACHE_OPERATIONS="$RUNNER_TEMP/inventory.private"
             report="$RUNNER_TEMP/ghcr-storage-report"
             status=0
-            bash "$GITHUB_ACTION_PATH/../private-run.sh" inventory nixcache inventory "${args[@]}" --output "$report.json" || status=$?
+            private_run inventory registry_command inventory "${args[@]}" --output "$report.json" || status=$?
             if [[ -s "$report.json" ]]; then
-              nixcache artifact seal inventory "$report.json" "$report.enc"
+              protected_command artifact seal inventory "$report.json" "$report.enc" "${context[@]}"
             fi
             exit "$status" ;;
-          metrics) nixcache metrics --directory "$RUNNER_TEMP/upload-metrics" \
-            --expected "$RUNNER_TEMP/expected.json" --output "$RUNNER_TEMP/upload-report.json" ;;
+          metrics)
+            args=(--directory "$RUNNER_TEMP/upload-metrics" --expected "$RUNNER_TEMP/expected.json"
+              --output "$RUNNER_TEMP/upload-report.json" "${context[@]}")
+            if [[ -n "$ARTIFACT_KEY" ]]; then
+              protected_command metrics "${args[@]}"
+            else
+              nixcache metrics "${args[@]}"
+            fi ;;
           *) exit 1 ;;
         esac
     - if: always() && steps.config.outcome == 'success'
@@ -126,12 +136,13 @@ runs:
       continue-on-error: true
       shell: bash
       env:
-        GH_TOKEN: ${{ inputs.github-token }}
+        PREWARM: ${{ inputs.prewarm }}
+        CACHE_TOKEN: ${{ inputs.github-token }}
         ROUND: ${{ inputs.round }}
-        NIXCACHE_RECEIPT_ATTEMPTS: ${{ inputs.receipt-attempts }}
-        NIXCACHE_REPO: ${{ inputs.repo }}
-        NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
-        NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
+        RECEIPT_ATTEMPTS: ${{ inputs.receipt-attempts }}
+        CACHE_REPO: ${{ inputs.repo }}
+        PUBLIC_KEY: ${{ inputs.public-key }}
+        ARTIFACT_KEY: ${{ inputs.artifact-key }}
       run: bash "$GITHUB_ACTION_PATH/reuse.sh"
     - name: 保存加密观测记录
       if: always() && steps.config.outcome == 'success' && steps.reuse.outcome == 'success'

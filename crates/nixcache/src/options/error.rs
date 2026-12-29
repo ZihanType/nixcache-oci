@@ -7,11 +7,11 @@ use thiserror::Error;
 #[derive(Error, Debug)]
 pub enum CliError {
     #[cfg(feature = "test-ghcr")]
-    #[error("Test binaries require NIXCACHE_TEST_GHCR_PORT in 1..=65535")]
+    #[error("Test binaries require --test-ghcr-port in 1..=65535")]
     MissingTestPort,
 
-    #[error("当前操作不允许设置 {0}")]
-    UnsupportedSetting(&'static str),
+    #[error("{0}")]
+    InvalidInput(&'static str),
 
     #[error("I/O error during CLI operations: {0}")]
     Io(#[from] io::Error),

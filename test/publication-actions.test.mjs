@@ -17,28 +17,42 @@ function runner(t, action) {
     PATH: dir + ':' + process.env.PATH, RUNNER_TEMP: dir,
     GITHUB_OUTPUT:join(dir,'output'), GITHUB_REPOSITORY:'owner/test',
     GITHUB_RUN_ID:'101', GITHUB_RUN_ATTEMPT:'2', GITHUB_ACTION_PATH:resolve('actions',action),
-    NIXCACHE_EXPECT_SYSTEMS:'x86_64-linux', NIXCACHE_OBSERVE:'true',
+    EXPECT_SYSTEMS:'x86_64-linux', OBSERVE:'true', PREWARM:'false',
+    CACHE_REPO:'owner/cache', CACHE_TOKEN:'fixture-token', ARTIFACT_KEY:'fixture-key', PUBLIC_KEY:'fixture-public',
+    NIXCACHE_REPO:'other/cache', NIXCACHE_EXPECT_SYSTEMS:'other-system', NIXCACHE_OBSERVE:'false',
     PUBLISH_JOB:'统一发布', ROUND:'2', INPUT_ATTEMPT:'1', REASON:'daily',
-    GITHUB_STEP_SUMMARY:join(dir,'summary'), METRICS:'true',NIXCACHE_RECEIPT_ATTEMPTS:'{"x86_64-linux":2}'
+    GITHUB_STEP_SUMMARY:join(dir,'summary'), METRICS:'true',RECEIPT_ATTEMPTS:'{"x86_64-linux":2}'
   };
   put('output','');
   put('nixcache',`#!/usr/bin/env bash
 set -eu
+[[ "$*" != *"fixture-key"* && "$*" != *"fixture-token"* && -z "\${CACHE_TOKEN-}\${ARTIFACT_KEY-}" ]]
+if [[ "$1" == artifact || "$1" == snapshot || "$1" == publication ]]; then
+  [[ "$*" == *"--artifact-key-file /dev/fd/7"* && "$(cat /dev/fd/7)" == fixture-key ]]
+fi
+if [[ "$1 \${2-}" != "artifact check-key" ]]; then
+  [[ "$*" == *"--repo owner/cache"* && "$*" == *"--run-repository owner/test"* && "$*" == *"--run-id 101"* ]]
+fi
 case "$1 \${2-}" in
   "artifact open") cp "$4" "$5";;
   "artifact seal")
-    if [[ $3 == sample ]]; then test -z "\${NIXCACHE_INPUT_ID:-}"; fi
+    if [[ $3 == sample ]]; then [[ "$*" != *--input-id-file* ]]; fi
+    if [[ $3 == receipt ]]; then [[ "$*" == *--input-id-file* && "$*" == *"--system x86_64-linux"* ]]; fi
     cp "$4" "$5";;
   "artifact check-key") ;;
   "capture --build-session")
+    [[ "$*" == *"--output-receipt $OUTPUT_RECEIPT"* && "$*" == *"--progress-file"* ]]
     if [[ -f "$RUNNER_TEMP/omit-fixture" ]]; then exit 0; fi
     if [[ -f "$RUNNER_TEMP/empty-fixture" ]]; then
-      echo empty > "$NIXCACHE_BUILD_SESSION/empty"
+      echo empty > "$BUILD_SESSION/empty"
     else
-      cp "$RUNNER_TEMP/raw" "$NIXCACHE_OUTPUT_RECEIPT"
+      cp "$RUNNER_TEMP/raw" "$OUTPUT_RECEIPT"
     fi;;
   "publication prepare")
     [[ "$*" == *"--round 2"* && "$*" == *"--reason daily"* ]]
+    [[ "$*" == *"--input-id-file "* && "$*" == *"--public-key fixture-public"* ]]
+    [[ "$*" == *"--expect-systems $EXPECT_SYSTEMS"* && "$*" == *"--receipt-attempts $RECEIPT_ATTEMPTS"* ]]
+    [[ "$*" == *"--github-token-file /dev/fd/8"* && "$(cat /dev/fd/8)" == fixture-token ]]
     test -s "$RUNNER_TEMP/input-id"
     test -f "$RUNNER_TEMP/receipts/receipt-x86_64-linux.enc"
     test ! -f "$RUNNER_TEMP/receipts/receipt-aarch64-darwin.enc"
@@ -54,6 +68,7 @@ esac
 `);
   put('gh',`#!/usr/bin/env bash
 set -eu
+[[ "$GH_TOKEN" == fixture-token && -z "\${ARTIFACT_KEY-}" ]]
 case "$*" in
   *api*artifacts*) echo '[{"total_count":0,"artifacts":[]}]';;
   *--name*nixcache-inputs-attempt-1*) echo input > "$RUNNER_TEMP/input.enc";;
@@ -70,8 +85,8 @@ test('收尾按各自原尝试取附件，丢失平台不阻止有效回执传�
   const startedAtMs = Date.now()-750;
   put('publication-start.json',JSON.stringify({attempt:2,startedAtMs}));
   env.ROUND = '2';
-  env.NIXCACHE_RECEIPT_ATTEMPTS = '{"x86_64-linux":2,"aarch64-darwin":1}';
-  env.NIXCACHE_EXPECT_SYSTEMS = 'x86_64-linux,aarch64-darwin';
+  env.RECEIPT_ATTEMPTS = '{"x86_64-linux":2,"aarch64-darwin":1}';
+  env.EXPECT_SYSTEMS = 'x86_64-linux,aarch64-darwin';
   const ready=spawnSync('bash',['actions/finish/prepare.sh'],{env,encoding:'utf8'});
   assert.equal(ready.status,0,ready.stderr);
   assert.match(read('output'),/^operation=commit$/m);
@@ -105,15 +120,15 @@ for (const outcome of ['complete','partial','empty']) {
     put('stream.jsonl','');
     put('receipt.json',raw);
     if (observe) put('reuse-evidence.json','{"before":[]}');
-    Object.assign(env,{NIXCACHE_SYSTEM:'x86_64-linux',NIXCACHE_BUILD_SESSION:dir,INPUT_ID_FILE:join(dir,'input-id'),
-      NIXCACHE_METADATA_CACHE_DIR:join(dir,'metadata'),NIXCACHE_OUTPUT_RECEIPT:join(dir,'receipt-x86_64-linux.json'),
+    Object.assign(env,{SYSTEM:'x86_64-linux',BUILD_SESSION:dir,INPUT_ID_FILE:join(dir,'input-id'),
+      METADATA_CACHE_DIR:join(dir,'metadata'),OUTPUT_RECEIPT:join(dir,'receipt-x86_64-linux.json'),
       BUILD_JSON:join(dir,'build.json')});
     const script=readFileSync('actions/capture/action.yml','utf8').split('    - name: 捕获并上传签名产物')[1]
       .split('      run: |\n')[1].split('\n    - name:')[0].replace(/^        /gm,'');
     put('capture.sh',script);
     const result=spawnSync('bash',[join(dir,'capture.sh')],{env,encoding:'utf8'});
     assert.equal(result.status,0,result.stderr);
-    assert.equal(existsSync(env.NIXCACHE_OUTPUT_RECEIPT),false);
+    assert.equal(existsSync(env.OUTPUT_RECEIPT),false);
     assert.equal(read('output'),'result='+outcome+'\n');
     if (outcome === 'empty') {
       assert.equal(existsSync(join(dir,'receipt-x86_64-linux.enc')),false);
@@ -126,8 +141,8 @@ for (const outcome of ['complete','partial','empty']) {
     if (!observe) return assert.match(result.stdout,/::warning::/);
     put('snapshot.enc',JSON.stringify({round:{receipts:{'x86_64-linux':frozen(raw,2)}},prepared:{frozen_at:1796054400}}));
     env.GITHUB_ACTION_PATH=resolve('actions/finish');
-    env.NIXCACHE_PREWARM='true';
-    const record=spawnSync('bash',['actions/finish/observe.sh'],{env,encoding:'utf8'});
+    env.PREWARM='true';
+    const record=spawnSync('bash',['-c','source actions/runtime.sh; run_context; source actions/finish/observe.sh "${context[@]}"'],{env,encoding:'utf8'});
     assert.equal(record.status,0,record.stderr);
     const observation = JSON.parse(read('observation.enc'));
     const {performance,...observed} = observation.platforms[0];
@@ -143,8 +158,8 @@ test('成功退出但没有明确的空捕获标识时，不能把丢失回执�
   const {dir,put,env}=runner(t,'capture');
   put('input-id','test');
   put('omit-fixture','');
-  Object.assign(env,{NIXCACHE_SYSTEM:'x86_64-linux',NIXCACHE_BUILD_SESSION:dir,INPUT_ID_FILE:join(dir,'input-id'),
-    NIXCACHE_OUTPUT_RECEIPT:join(dir,'receipt-x86_64-linux.json'),BUILD_JSON:join(dir,'build.json')});
+  Object.assign(env,{SYSTEM:'x86_64-linux',BUILD_SESSION:dir,INPUT_ID_FILE:join(dir,'input-id'),
+    OUTPUT_RECEIPT:join(dir,'receipt-x86_64-linux.json'),BUILD_JSON:join(dir,'build.json')});
   const script=readFileSync('actions/capture/action.yml','utf8').split('    - name: 捕获并上传签名产物')[1]
     .split('      run: |\n')[1].split('\n    - name:')[0].replace(/^        /gm,'');
   put('capture.sh',script);
@@ -153,7 +168,8 @@ test('成功退出但没有明确的空捕获标识时，不能把丢失回执�
 });
 test('收尾错误的代理阶段和缺口计数只交给加密诊断', t => {
   const {dir,read,put,env}=runner(t,'capture');
-  env.NIXCACHE_BUILD_SESSION=dir;
+  Object.assign(env,{BUILD_SESSION:dir,SYSTEM:'x86_64-linux',INPUT_ID_FILE:join(dir,'input-id')});
+  put('input-id','private-input');
   const detail={stage:'reconcile',missing:17,unproven:3};
   put('capture-failure.json',JSON.stringify(detail));
   const result=spawnSync('bash',['actions/private-run.sh','capture','false'],{env,encoding:'utf8'});
@@ -171,6 +187,7 @@ test('只读重试优先使用原始发布记录，记录缺失只能从原计�
     const artifact = op==='published' ? 'snapshot' : 'plan';
     put('gh',`#!/usr/bin/env bash
 set -eu
+[[ "$GH_TOKEN" == fixture-token && -z "\${ARTIFACT_KEY-}" ]]
 case "$*" in
   *api*artifacts*) echo '${JSON.stringify([{total_count:names.length,artifacts:names.map(name=>({name}))}])}';;
   *--name*nixcache-${artifact}-attempt-2*) echo private > ${artifact}.enc;;
@@ -201,6 +218,7 @@ test('没有记录或计划时逐次核实发布未进入提交，缺一份、�
     const total_count = files.length + Number(variant==='truncated');
     put('gh',`#!/usr/bin/env bash
 set -euo pipefail
+[[ "$GH_TOKEN" == fixture-token && -z "\${ARTIFACT_KEY-}" ]]
 case "$*" in
   *api*artifacts*) echo '${JSON.stringify([{total_count,artifacts:files}])}';;
   *api*jobs*) echo '${JSON.stringify([{jobs}])}';;
@@ -222,7 +240,7 @@ esac
 
 test('复用报告仅汇总已冻结平台的原尝试，避免把旧样本或私有标识放入公开输出', t => {
   const {dir,read,env,put}=runner(t,'report');
-  env.NIXCACHE_RECEIPT_ATTEMPTS = '{"x86_64-linux":1,"aarch64-darwin":2}';
+  env.RECEIPT_ATTEMPTS = '{"x86_64-linux":1,"aarch64-darwin":2}';
   const other=JSON.stringify({system:'aarch64-darwin',capture:{attempt:2}});
   const receipt=JSON.stringify({system:'x86_64-linux',capture:{attempt:1,input:'private-input'}});
   put('snapshot-source',JSON.stringify({round:{receipts:{'aarch64-darwin':frozen(other,2),'x86_64-linux':frozen(receipt,1)}},prepared:{frozen_at:1796054400}}));
@@ -245,7 +263,7 @@ esac
   put('fixture',JSON.stringify({system:'x86_64-linux',receipt:'sha256:'+createHash('sha256').update(receipt).digest('hex'),
     paths:[{id:'private-value',role:'build',bytes:10,source:'private',covered:true}]}));
   const run = options=>spawnSync('bash',['actions/report/reuse.sh'],{env:{...env,...options},encoding:'utf8'});
-  assert.notEqual(run({NIXCACHE_RECEIPT_ATTEMPTS:'{"x86_64-linux":2}'}).status,0);
+  assert.notEqual(run({RECEIPT_ATTEMPTS:'{"x86_64-linux":2}'}).status,0);
   const result=run();
   assert.equal(result.status,0,result.stderr);
   assert.match(read('summary'),/x86_64-linux.*100.00%/);

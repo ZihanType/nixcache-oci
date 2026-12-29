@@ -3,6 +3,10 @@ name: List & Inspect Build Cache
 on:
   workflow_dispatch:
     inputs:
+      repo:
+        description: '目标缓存仓库 owner/repo'
+        required: true
+        type: string
       view_mode:
         description: 'Query View Preset'
         required: true
@@ -51,17 +55,17 @@ jobs:
 
       - name: Execute Query
         env:
-          NIXCACHE_REPO: ${{ github.repository }}
-          GITHUB_TOKEN: ${{ github.token }}
-          NIXCACHE_REQUIRE_PRIVATE: 'true'
-          NIXCACHE_PUBLIC_KEY: ${{ vars.NIXCACHE_PUBLIC_KEY }}
+          CACHE_REPO: ${{ inputs.repo }}
+          CACHE_TOKEN: ${{ github.token }}
+          PUBLIC_KEY: ${{ vars.NIXCACHE_PUBLIC_KEY }}
           MODE: ${{ inputs.view_mode }}
           PATTERNS: ${{ inputs.patterns }}
           SYSTEM: ${{ inputs.system }}
-          LIMIT: ${{ inputs.limit || '50' }}
+          LIMIT: ${{ inputs.limit }}
         shell: bash
         run: |
-          args=(--limit "$LIMIT" --format summary)
+          source actions/runtime.sh
+          args=(--repo "$CACHE_REPO" --public-key "${PUBLIC_KEY:?需要签名公钥}" --limit "$LIMIT" --format summary)
           if [[ -n "$SYSTEM" && "$SYSTEM" != "all" ]]; then
             args+=(--system "$SYSTEM")
           fi
@@ -72,4 +76,4 @@ jobs:
             filter) args+=(--patterns "${PATTERNS:?filter requires patterns}") ;;
             *) exit 1 ;;
           esac
-          nixcache list "${args[@]}"
+          registry_command list "${args[@]}"

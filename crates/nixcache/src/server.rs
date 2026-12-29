@@ -17,7 +17,7 @@ use tracing::{info, warn};
 
 use crate::{
     BuilderError,
-    env::Env,
+    inputs::Inputs,
     options::{
         AuthTokenArgs, CachePolicyArgs, DEFAULT_SERVER_LISTEN, DEFAULT_SERVER_PORT, OciTargetArgs,
         ServerBindArgs,
@@ -89,16 +89,16 @@ pub struct Args {
     snapshot_digest: Option<String>,
 
     /// 仅监听本机，使用个人 GHCR 只读凭据，生成独立的本地 netrc
-    #[arg(long, conflicts_with = "github_token")]
+    #[arg(long)]
     personal: bool,
 
-    /// 项目独立固定的缓存签名公钥，个人代理在返回元数据前验签
-    #[arg(long, requires = "personal", required_if_eq("personal", "true"))]
-    trusted_key: Option<String>,
-
-    /// 引导时通过匿名管道提供一行 GHCR 只读 PAT
-    #[arg(long, requires = "personal")]
-    token_stdin: bool,
+    /// 构建代理登记的平台
+    #[arg(long, requires = "build_targets")]
+    system: Option<String>,
+    #[arg(long, requires = "build_targets")]
+    build_targets_sha256_file: Option<PathBuf>,
+    #[arg(long, requires = "build_targets", conflicts_with = "signing_key_stdin")]
+    signing_key_file: Option<PathBuf>,
 
     /// 仅在可保证无交互时读取系统凭据，授权失败立即退出
     #[arg(long, requires = "personal")]
@@ -219,24 +219,22 @@ pub async fn list_index(
     repo: &str,
     registry: &str,
     non_interactive: bool,
+    auth: &AuthTokenArgs,
+    ctx: &Inputs,
 ) -> Result<HashMap<StoreHash, IndexEntry>, BuilderError> {
-    let key = Env::get("NIXCACHE_PUBLIC_KEY")
-        .ok_or_else(|| BuilderError::Read("缺少缓存签名公钥".into()))?;
-    let credentials = if let Some(token) = Env::get_first(&["GITHUB_TOKEN", "GH_TOKEN"]) {
-        AuthTokenArgs::default().credentials_from_token(token)
+    let key = ctx.public_key()?.to_owned();
+    let credentials = if !auth.github_token_stored {
+        auth.resolve_credentials()?
     } else {
         personal::stored(repo, non_interactive)
             .map_err(|error| BuilderError::Read(error.to_string()))?
             .credentials()
     };
-    let oci = create_tokio_reqwest_client(registry, repo, credentials, false, Default::default())?;
-    personal::check_package(&oci)
-        .await
-        .map_err(|error| BuilderError::Read(error.to_string()))?;
+    let oci = create_tokio_reqwest_client(registry, repo, credentials, false, ctx.transport())?;
     read_index(&oci, key).await
 }
 
-pub async fn run(args: Args) -> Result<(), ProxyError> {
+pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
     let directory = args.directory()?;
     let pinned = args
         .snapshot_digest
@@ -259,14 +257,16 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
         .personal
         .then(|| personal::directory(&repo))
         .transpose()?;
-    let credentials = if args.personal {
-        if args.token_stdin {
-            personal::from_pipe()?.credentials()
-        } else {
-            personal::stored(&repo, args.non_interactive)?.credentials()
-        }
+    let key = ctx.public_key()?.to_owned();
+    if args.signing_key_stdin && args.auth.github_token_stdin {
+        return Err(ProxyError::Personal("标准输入只能用于一种凭据"));
+    }
+    let credentials = if args.personal && args.auth.github_token_stored {
+        personal::stored(&repo, args.non_interactive)?.credentials()
+    } else if args.personal && args.auth.github_token_stdin {
+        personal::from_pipe()?.credentials()
     } else {
-        args.auth.resolve_credentials().await
+        args.auth.resolve_credentials()?
     };
     let store = directory.and_then(|directory| {
         let limit = u64::from(directory.limit_mib.get()) * 1024 * 1024;
@@ -295,13 +295,13 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
             .https_only(!cfg!(feature = "test-ghcr"))
             .timeout(Duration::from_secs(120))
             .build()?;
-        OciClient::with_transport(
+        OciClient::with_reqwest_transport(
             &registry,
             &repo,
             credentials.clone(),
             false,
             ReqwestTransport::new(client),
-            Default::default(),
+            ctx.transport(),
         )?
     } else {
         create_tokio_reqwest_client(
@@ -309,25 +309,27 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
             &repo,
             credentials.clone(),
             uploading,
-            Default::default(),
+            ctx.transport(),
         )?
     };
 
     #[cfg(unix)]
     let mut prepared = None;
 
-    let key = if args.personal {
-        args.trusted_key.clone().ok_or(ProxyIndexError::Integrity)?
-    } else {
-        Env::get("NIXCACHE_PUBLIC_KEY").ok_or(ProxyIndexError::Integrity)?
-    };
     #[cfg(unix)]
     let mut live = if let Some(targets) = &args.build_targets {
-        let (index, plan) = build::prepare(targets, &repo, oci.clone(), key).await?;
+        let (index, plan) = build::prepare(
+            targets,
+            &repo,
+            oci.clone(),
+            key,
+            ctx,
+            args.system.as_deref(),
+            args.build_targets_sha256_file.as_deref(),
+        )
+        .await?;
         prepared = Some(plan);
         index
-    } else if args.personal {
-        LiveIndex::open_personal(oci.clone(), key, pinned).await?
     } else {
         LiveIndex::open(oci.clone(), key, pinned).await?
     };
@@ -350,9 +352,17 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
 
     #[cfg(unix)]
     let builds = match (prepared, args.build_session) {
-        (Some(plan), Some(dir)) => {
-            Some(build::start(plan, &dir, &state, args.signing_key_stdin).await?)
-        }
+        (Some(plan), Some(dir)) => Some(
+            build::start(
+                plan,
+                &dir,
+                &state,
+                args.signing_key_stdin,
+                args.signing_key_file,
+                ctx,
+            )
+            .await?,
+        ),
         _ => None,
     };
 
@@ -371,9 +381,7 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
         .transpose()
         .map_err(|_| ProxyError::Personal("创建本地认证文件失败"))?;
     if let Some(session) = &session {
-        let key = args
-            .trusted_key
-            .ok_or(ProxyError::Personal("个人代理需要 --trusted-key"))?;
+        let key = ctx.public_key()?.to_owned();
         app = session.protect(ReadHealth::monitor(app, key));
         if let Some(path) = args.ready_file {
             File::create_new(path).map_err(|_| ProxyError::Personal("无法创建临时代理就绪文件"))?;
@@ -410,9 +418,18 @@ mod tests {
 
     fn personal(flags: &str) -> Option<Args> {
         let cli = Cli::try_parse_from(
-            ["nixcache", "proxy", "--personal", "--trusted-key", "key"]
-                .into_iter()
-                .chain(flags.split_whitespace()),
+            [
+                "nixcache",
+                "proxy",
+                "--repo",
+                "owner/cache",
+                "--personal",
+                "--public-key",
+                "key",
+                "--github-token-stored",
+            ]
+            .into_iter()
+            .chain(flags.split_whitespace()),
         )
         .ok()?;
         let Commands::Proxy(args) = cli.command else {
@@ -456,6 +473,6 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(Cli::try_parse_from(["nixcache", "proxy"]).is_ok());
+        assert!(Cli::try_parse_from(["nixcache", "proxy"]).is_err());
     }
 }

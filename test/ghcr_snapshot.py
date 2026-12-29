@@ -10,7 +10,7 @@ from urllib.request import Request, urlopen
 from publication_tools import reader_proxy
 
 
-def check_snapshot(binary, env, check, packages, blobs, tags, manifests, writes, reads):
+def check_snapshot(cli, env, check, packages, blobs, tags, manifests, writes, reads):
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         secret, public = root / "secret", root / "public"
@@ -18,7 +18,7 @@ def check_snapshot(binary, env, check, packages, blobs, tags, manifests, writes,
                    NIX_CONFIG=env["NIX_CONFIG"] + "\nsandbox = false\nnarinfo-cache-negative-ttl = 0\n")
         subprocess.run(["nix-store", "--generate-binary-cache-key", "fixture-1", secret, public],
                        env=env, check=True, timeout=30)
-        env["NIXCACHE_PUBLIC_KEY"] = public.read_text().strip()
+        env["PUBLIC_KEY"] = public.read_text().strip()
 
         def nix(*args):
             return subprocess.check_output(["nix", *args], env=env, text=True, timeout=40).strip()
@@ -54,7 +54,8 @@ def check_snapshot(binary, env, check, packages, blobs, tags, manifests, writes,
         baseline = tags["cache-index"]
         writes.clear()
         for days, snapshots in [("0", "4"), ("7", "0"), (str(2**63), "1"), ("2", str(2**63))]:
-            check("gc", "--retention-days", days, "--snapshot-retention-days", snapshots, success=False)
+            check("gc", "--mode", "apply", "--max-deletions", "100", "--retention-days", days,
+                  "--snapshot-retention-days", snapshots, success=False)
         assert not writes
         for packages.failure in ("public", "anonymous", "wrong-package"):
             check(*submit, success=False)
@@ -63,7 +64,7 @@ def check_snapshot(binary, env, check, packages, blobs, tags, manifests, writes,
         submit_parent = (*submit[:-1], parent)
         check(*submit_parent, success=False)
         assert tags["cache-index"] == baseline
-        env["NIXCACHE_SYSTEM"] = "x86_64-linux"
+        env["SYSTEM"] = "x86_64-linux"
         check(*submit, "--prepare-only")
         assert "fixture-1:" not in nix("path-info", "--json", path), "导出不能把临时密钥签名写进 Store"
         assert tags["cache-index"] == baseline
@@ -91,7 +92,7 @@ def check_snapshot(binary, env, check, packages, blobs, tags, manifests, writes,
             with urlopen(url.removesuffix("/private") + "/_status", timeout=5) as response:
                 return json.load(response)
 
-        with reader_proxy(binary, env) as url:
+        with reader_proxy(cli, env) as url:
             snapshot = status(url)
             assert snapshot["snapshot_digest"] == baseline and snapshot["index_entries"] == 0
         # 另一平台上同一路径额外带有本地签名。重试沿用已核实的清单，不用本地元数据替换。
@@ -99,7 +100,7 @@ def check_snapshot(binary, env, check, packages, blobs, tags, manifests, writes,
         subprocess.run(["nix-store", "--generate-binary-cache-key", "other-1", other, root / "other.pub"],
                        env=env, check=True, timeout=30)
         nix("store", "sign", "--store", writer, "--key-file", other, path)
-        env["NIXCACHE_SYSTEM"] = "aarch64-darwin"
+        env["SYSTEM"] = "aarch64-darwin"
         writes.clear()
         check(*submit)
         assert not any("/manifests/nixcache-path-" in p for _, p in writes)
@@ -128,7 +129,7 @@ def check_snapshot(binary, env, check, packages, blobs, tags, manifests, writes,
         reads.clear()
         writes.clear()
         store = f"local?root={root}/reader"
-        with reader_proxy(binary, env, "--snapshot-digest", first) as url:
+        with reader_proxy(cli, env, "--snapshot-digest", first) as url:
             assert status(url)["snapshot_digest"] == first
             hash = Path(path).name[:32]
             with urlopen(f"{url}/{hash}.narinfo", timeout=5) as response:
@@ -138,23 +139,29 @@ def check_snapshot(binary, env, check, packages, blobs, tags, manifests, writes,
             digest = next(line[10:] for line in meta.splitlines() if line.startswith("FileHash: "))
             with urlopen(Request(f"{url}/{nar}", headers={"Range": "bytes=0-3"}), timeout=5) as response:
                 assert response.status == 206 and response.read() == blobs[digest][:4]
-            key = env["NIXCACHE_PUBLIC_KEY"]
+            key = env["PUBLIC_KEY"]
             nix("copy", "--from", url, "--to", store, "--option", "trusted-public-keys", key, path)
             nix("store", "verify", "--store", store, "--sigs-needed", "1",
                 "--option", "trusted-public-keys", key, path)
         assert not writes
         assert ("GET", "manifests/" + first) in reads
+        # 固定快照仍须核实私有包的初始化标记，不能读取当前标签或逐路径清单。
+        assert ("GET", "manifests/nixcache-initialized") in reads
         assert not any(part.startswith(("manifests/cache-index", "manifests/nixcache-"))
-                       for _, part in reads)
+                       for _, part in reads if part != "manifests/nixcache-initialized")
 
         # 任何一层丢失或等长损坏都不能被视为空包。重启后禁止回落到最新标签。
         def rejected(*args):
             try:
-                with reader_proxy(binary, env, *args):
+                with reader_proxy(cli, env, *args):
                     raise RuntimeError("损坏或缺失的生产快照仍可读")
             except AssertionError as failure:
                 assert "缓存" in str(failure.args[0].decode()), failure
 
+        # 已有生产内容不能靠索引中的公钥自证。
+        check("init", worker={k: v for k, v in env.items() if k != "PUBLIC_KEY"}, success=False)
+        check("init", "--public-key", "malformed", success=False)
+        check("init")
         original = manifests.pop(first)
         reads.clear()
         rejected("--snapshot-digest", first)
@@ -186,9 +193,9 @@ def check_snapshot(binary, env, check, packages, blobs, tags, manifests, writes,
         mixed = json.loads(manifests[renewed])
         mixed["layers"][1] = json.loads(manifests[baseline])["layers"][1]
         invalid_manifest(mixed)
-        env["NIXCACHE_PUBLIC_KEY"] = "other-" + key
+        env["PUBLIC_KEY"] = "other-" + key
         rejected()
-        env["NIXCACHE_PUBLIC_KEY"] = key
+        env["PUBLIC_KEY"] = key
 
         # 新增其他分片的父路径，旧快照不可看到它。只有显式刷新能提前切换跟随标签的代理。
         def http_error(request, expected):
@@ -199,8 +206,8 @@ def check_snapshot(binary, env, check, packages, blobs, tags, manifests, writes,
                 assert error.code == expected, (error.code, expected)
 
         parent_hash = Path(parent).name[:32]
-        upstream = "http://127.0.0.1:" + env["NIXCACHE_TEST_GHCR_PORT"]
-        with reader_proxy(binary, env, upstream=upstream) as url:
+        upstream = "http://127.0.0.1:" + cli.port
+        with reader_proxy(cli, env, upstream=upstream) as url:
             base = url.removesuffix("/private")
             refresh = Request(base + "/_refresh", method="POST")
             reads.clear()
@@ -225,7 +232,7 @@ def check_snapshot(binary, env, check, packages, blobs, tags, manifests, writes,
             with urlopen(refresh, timeout=5) as response:
                 assert json.load(response)["entries"] == 2
         reads.clear()
-        with reader_proxy(binary, env, "--snapshot-digest", first) as url:
+        with reader_proxy(cli, env, "--snapshot-digest", first) as url:
             refresh = Request(url.removesuffix("/private") + "/_refresh", method="POST")
             with urlopen(refresh, timeout=5) as response:
                 assert json.load(response)["entries"] == 1
@@ -233,10 +240,10 @@ def check_snapshot(binary, env, check, packages, blobs, tags, manifests, writes,
             http_error(f"{url}/{parent_hash}.narinfo", 404)
             assert status(url)["snapshot_digest"] == first
         # 两个独立命令只共用按摘要核实的元数据，本地副本不能覆盖可变入口。
-        env["NIXCACHE_METADATA_CACHE_DIR"] = str(root / "metadata")
-        assert json.loads(check("metadata", stdout=True)) == {"entries": 2}
+        cache = ("--metadata-cache-dir", root / "metadata")
+        assert json.loads(check("metadata", *cache, stdout=True)) == {"entries": 2}
         reads.clear()
-        listed = check("list", "--all", "--format", "paths", stdout=True)
+        listed = check("list", "--all", "--format", "paths", *cache, stdout=True)
         assert set(listed.splitlines()) == {path, parent}, listed
         assert ("GET", "manifests/cache-index") in reads
         assert not any(part.startswith("blobs/") for _, part in reads)
@@ -259,7 +266,7 @@ def check_snapshot(binary, env, check, packages, blobs, tags, manifests, writes,
         twin = json.loads(manifests[tags[twin_tag]])
         assert twin["layers"] == controlled["layers"]
         assert twin["annotations"]["org.nixos.nixcache.binding"] != binding
-        with reader_proxy(binary, env) as url:
+        with reader_proxy(cli, env) as url:
             assert status(url)["index_entries"] == 3
             for h, info in [(hash, narinfo), (other_hash, twin["annotations"]["org.nixos.nixcache.narinfo"])]:
                 with urlopen(f"{url}/{h}.narinfo", timeout=5) as response:
@@ -290,14 +297,13 @@ def check_snapshot(binary, env, check, packages, blobs, tags, manifests, writes,
         blobs[digest] = saved
         # 回环包重新从空入口提交同一路径的另一种压缩版本，旧快照必须继续指向原清单和正文。
         tags["cache-index"] = baseline
-        env["NIXCACHE_TEST_FAST_ZSTD"] = "true"
-        check(*submit)
+        check(*submit, "--test-fast-zstd")
         versions = [t for t in tags if t.startswith(prefix) and t != tag]
         new_tag, = versions
         replacement = json.loads(manifests[tags[new_tag]])
         assert replacement["layers"][0]["digest"] != digest and tags[tag] != tags[new_tag]
         assert json.loads(manifests[tags[tag]]) == controlled
-        with reader_proxy(binary, env, "--snapshot-digest", first) as url:
+        with reader_proxy(cli, env, "--snapshot-digest", first) as url:
             with urlopen(f"{url}/{hash}.narinfo", timeout=5) as response:
                 assert response.read().decode() == narinfo
             with urlopen(f"{url}/{nar}", timeout=5) as response:

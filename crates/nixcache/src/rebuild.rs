@@ -25,12 +25,12 @@ use time::UtcDateTime;
 use crate::{
     BuilderError,
     init::check_private_package,
+    inputs::Inputs,
     nix::official,
     options::{AuthTokenArgs, DEFAULT_BASELINE_TAG as TAG, OciTargetArgs},
     production::{
         Entries, Production, check_ledger_and_references, isolated, publication_time, write_shards,
     },
-    receipt::trust,
     retention::{invalid, tags},
     round::VERIFY_CONCURRENCY,
     snapshot::archives::verify_uploaded,
@@ -38,11 +38,15 @@ use crate::{
 
 type Registry = OciClient<ReqwestTransport>;
 
-pub async fn run(target: OciTargetArgs, auth: AuthTokenArgs) -> Result<(), BuilderError> {
-    let (repo, registry, credentials) = target.authenticated(&auth).await?;
-    let oci = create_tokio_reqwest_client(&registry, &repo, credentials, true, Default::default())?;
+pub async fn run(
+    target: OciTargetArgs,
+    auth: AuthTokenArgs,
+    ctx: &Inputs,
+) -> Result<(), BuilderError> {
+    let (repo, registry, credentials) = target.authenticated(&auth)?;
+    let oci = create_tokio_reqwest_client(&registry, &repo, credentials, true, ctx.transport())?;
     // 注册表错误可能包含私有路径、URL 和清单摘要，CI 只显示阶段和计数。
-    rebuild(&oci)
+    rebuild(&oci, ctx)
         .await
         .map_err(|_| invalid("重建未通过，请核实包版本、归档及探针"))
 }
@@ -312,10 +316,11 @@ async fn verify_probe(oci: &Registry, recovered: &Production) -> Result<(), Buil
     Ok(())
 }
 
-async fn rebuild(oci: &Registry) -> Result<(), BuilderError> {
+async fn rebuild(oci: &Registry, ctx: &Inputs) -> Result<(), BuilderError> {
     check_private_package(oci).await?;
     oci.manifests().set_paused(true).await?;
-    let key = trust(None).await?;
+    // 开始恢复后，即使缺少独立信任根也必须保持暂停。
+    let key = ctx.public_key()?.to_owned();
     let versions = inventory(oci).await?;
     let mut report = Report {
         versions: versions.len(),

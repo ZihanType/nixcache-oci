@@ -12,23 +12,25 @@ from publication_tools import reader_proxy
 from streaming import signing_keys
 
 
-def check_rebuild(binary, env, check, packages, blobs, writes, tags, manifests, ids, reads, created):
+def check_rebuild(cli, env, check, packages, blobs, writes, tags, manifests, ids, reads, created):
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         writer = f"local?root={root}/writer"
         env.update(NIX_REMOTE=writer, HOME=str(root), NIX_USER_CONF_FILES="/dev/null")
         key, secret = signing_keys(env, root)
-        env.update(NIXCACHE_PUBLIC_KEY=key)
+        env.update(PUBLIC_KEY=key)
 
-        def preview_gc(**kwargs):
-            return check("gc", "--retention-days", "3", "--snapshot-retention-days", "7", "--dry-run", **kwargs)
+        def preview_gc(*clock, **kwargs):
+            return check("gc", "--mode", "dry-run", "--max-deletions", "100", "--retention-days", "3",
+                         "--snapshot-retention-days", "7", *clock, **kwargs)
 
         def output(name, text):
             return subprocess.check_output(["nix", "eval", "--offline", "--raw", "--expr",
                 f'builtins.toFile "{name}" {json.dumps(text)}'], env=env, text=True, timeout=20)
 
-        def stage(*paths):
+        def stage(*paths, fast_zstd=False):
             check("snapshot-fixture", "--signing-key-file", secret, "--prepare-only",
+                  *(["--test-fast-zstd"] if fast_zstd else []),
                   *(arg for path in paths for arg in ("--path", path)))
 
         def path_tag(path):
@@ -38,7 +40,7 @@ def check_rebuild(binary, env, check, packages, blobs, writes, tags, manifests, 
         def layer(tag):
             return json.loads(manifests[tags[tag]])["layers"][0]
 
-        def rebuild(ok=True):
+        def rebuild(*clock, ok=True):
             reads.clear()
             writes.clear()
             packages.lookups.clear()
@@ -46,7 +48,7 @@ def check_rebuild(binary, env, check, packages, blobs, writes, tags, manifests, 
             old_path = env["PATH"]
             env.update(PATH=str(root), NIX_REMOTE=f"local?root={root}/empty", GITHUB_ACTIONS="true")
             try:
-                result = check("rebuild-index", success=ok, stdout=True)
+                result = check("rebuild-index", *clock, success=ok, stdout=True)
                 return json.loads(result) if ok else None
             finally:
                 env.update(PATH=old_path, NIX_REMOTE=writer)
@@ -72,16 +74,14 @@ def check_rebuild(binary, env, check, packages, blobs, writes, tags, manifests, 
         assert ("GET", "blobs/" + shared) not in reads
         assert reads.count(("GET", "blobs/" + probe_archive)) == 1
         assert sum(url.endswith("/manifests/cache-index") for _, url in writes) == 1
-        with reader_proxy(binary, env) as url:
+        with reader_proxy(cli, env) as url:
             for path in (probe, old, pending):
                 with urlopen(f"{url}/{Path(path).name[:32]}.narinfo", timeout=5) as response:
                     assert response.read().decode().startswith("StorePath: " + path + "\n")
 
         # 恢复调度已经生效，即使最后的回读失败，验收也要以已提交的账本为准。
         packages.failure = "lost-resume"
-        env["NIXCACHE_TEST_TIME"] = "1800000000"
-        rebuild(ok=False)
-        del env["NIXCACHE_TEST_TIME"]
+        rebuild("--test-time", "1800000000", ok=False)
         assert not packages.failure
         reads.clear()
         assert json.loads(check("check-scheduling", "--rebuilt-at", stdout=True)) == "2027-01-15T08:00:00+00:00"
@@ -89,10 +89,10 @@ def check_rebuild(binary, env, check, packages, blobs, writes, tags, manifests, 
         assert [item for op, item in reads if op == "GET" and item.startswith("blobs/")] == ["blobs/" + ledger]
 
         # 不允许从旧索引推断信任根。已取得写权限却没有独立公钥时仍应保持暂停。
-        del env["NIXCACHE_PUBLIC_KEY"]
+        del env["PUBLIC_KEY"]
         before = tags["cache-index"]
         rebuild(ok=False)
-        env.update(NIXCACHE_PUBLIC_KEY=key)
+        env.update(PUBLIC_KEY=key)
         assert before == tags["cache-index"]
         check("check-scheduling", success=False)
 
@@ -154,9 +154,7 @@ def check_rebuild(binary, env, check, packages, blobs, writes, tags, manifests, 
         # 同一份原始 NAR 有两份压缩版本。先排除故障副本，再按体积和摘要确定顺序。
         packed = [output("packed", "zstd-" * 2048), output("tiny", "x")]
         stage(*packed)
-        env["NIXCACHE_TEST_FAST_ZSTD"] = "true"
-        stage(*packed)
-        del env["NIXCACHE_TEST_FAST_ZSTD"]
+        stage(*packed, fast_zstd=True)
         variants = [sorted((layer(t) for t in tags if t.startswith("nixcache-path-" + Path(path).name[:32])),
                            key=lambda v: (v["size"], v["digest"])) for path in packed]
         assert all(len(pair) == 2 for pair in variants), variants
@@ -165,7 +163,7 @@ def check_rebuild(binary, env, check, packages, blobs, writes, tags, manifests, 
         saved = blobs.pop(damaged)
         result = rebuild()
         assert result["invalidArchives"] == 1
-        with reader_proxy(binary, env) as url:
+        with reader_proxy(cli, env) as url:
             for path, pair in zip(packed, variants):
                 with urlopen(f"{url}/{Path(path).name[:32]}.narinfo", timeout=5) as response:
                     assert ("FileHash: " + pair[int(path == packed[0])]["digest"]) in response.read().decode()
@@ -183,20 +181,17 @@ def check_rebuild(binary, env, check, packages, blobs, writes, tags, manifests, 
         dest.write_bytes((root / "writer" / alternate[1:]).read_bytes())
         load(record(alternate).replace(alternate, conflict))
         stage(conflict)
-        env["NIXCACHE_TEST_TIME"] = "1800000000"
-        result = rebuild()
+        result = rebuild("--test-time", "1800000000")
         assert result["conflicts"] == 1 and result["isolated"] == 2, result
         assert set(check("list", "--all", "--format", "paths", stdout=True).splitlines()) == {
             old, pending, probe, x, y, *packed}
         # 不得立即回收旧目标、冲突副本和未选中的压缩版本。
-        env["NIXCACHE_TEST_TIME"] = str(1800000000 + 3 * 86400)
-        plan = json.loads(preview_gc(stdout=True).splitlines()[0])
+        plan = json.loads(preview_gc("--test-time", str(1800000000 + 3 * 86400), stdout=True).splitlines()[0])
         assert plan["expiredEntries"] == plan["candidateNarVersions"] == 0, plan
 
         # 模拟重建从冻结到实际提交间隔五分钟，三天保护也覆盖未选中的压缩版本。
         created[tags["cache-index"]] = datetime.fromtimestamp(1800000000 + 300, timezone.utc).isoformat()
-        env["NIXCACHE_TEST_TIME"] = str(1800000000 + 3 * 86400 + 300)
-        plan = json.loads(preview_gc(stdout=True).splitlines()[0])
+        plan = json.loads(preview_gc("--test-time", str(1800000000 + 3 * 86400 + 300), stdout=True).splitlines()[0])
         assert plan["expiredEntries"] == plan["candidateNarVersions"] == 0, plan
 
         # 从 Nix 2.35.6+1 的公开依赖元数据摘取真实官方签名。两层均有自引用。
@@ -279,8 +274,8 @@ def check_rebuild(binary, env, check, packages, blobs, writes, tags, manifests, 
         assert result["invalidManifests"] == 1
         check("snapshot", "repair-recovered")
         preview_gc()
-        upstream = "http://127.0.0.1:" + env["NIXCACHE_TEST_GHCR_PORT"]
-        with reader_proxy(binary, env, upstream=upstream) as url:
+        upstream = "http://127.0.0.1:" + cli.port
+        with reader_proxy(cli, env, upstream=upstream) as url:
             try:
                 urlopen(url.removesuffix("/private") + first, timeout=5)
                 raise AssertionError("坏私有清单被官方缓存掩盖")
@@ -297,7 +292,7 @@ def check_rebuild(binary, env, check, packages, blobs, writes, tags, manifests, 
         layer["size"] += 1
         info = notes["org.nixos.nixcache.narinfo"].replace(f"FileSize: {size}\n", f"FileSize: {size+1}\n")
         notes["org.nixos.nixcache.narinfo"] = info
-        origin = f"127.0.0.1:{env['NIXCACHE_TEST_GHCR_PORT']}/{env['NIXCACHE_REPO']}/nix-cache"
+        origin = f"127.0.0.1:{cli.port}/{env['CACHE_REPO']}/nix-cache"
         # 只用本测试生成的临时密钥重签绑定，保证故障确实由 GHCR 长度检查发现。
         message = f"nixcache/path-manifest/v1\n{origin}\n{info}"
         signer = """

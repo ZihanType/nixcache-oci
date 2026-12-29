@@ -2,7 +2,6 @@
 mod keys;
 
 use std::{
-    env,
     error::Error,
     fs::{self, File, OpenOptions},
     io::{self, Write, stdout},
@@ -20,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_slice, to_vec};
 use zeroize::Zeroizing;
 
-use crate::receipt::Submission;
+use crate::{inputs::Inputs, options::AuthTokenArgs, receipt::Submission};
 
 type Result<T> = result::Result<T, Box<dyn Error>>;
 type Key = Zeroizing<[u8; 32]>;
@@ -32,6 +31,8 @@ const KEY_NAME: &str = "NIXCACHE_ARTIFACT_KEY";
 pub enum Artifact {
     /// 生成密钥、加密备份，写入本地凭据库和指定仓库的 Actions Secret
     InitKey {
+        #[command(flatten)]
+        auth: AuthTokenArgs,
         #[arg(long)]
         repo: String,
         #[arg(long, default_value = "artifact-key.age")]
@@ -39,6 +40,8 @@ pub enum Artifact {
     },
     /// 将加密备份导入本机，可同时补写缺失的 Actions Secret
     ImportKey {
+        #[command(flatten)]
+        auth: AuthTokenArgs,
         backup: PathBuf,
         #[arg(long)]
         publish_to: Option<String>,
@@ -46,9 +49,9 @@ pub enum Artifact {
     /// 在本机解密附件。未指定输出时写到标准输出
     Decrypt {
         input: PathBuf,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["artifact_key_file", "artifact_key_stored"])]
         backup: Option<PathBuf>,
-        /// 只从可无交互读取的本机凭据库获取密钥，禁止询问备份密码
+        /// 禁止询问备份密码或交互解锁本机凭据库
         #[arg(long, conflicts_with = "backup")]
         non_interactive: bool,
         #[arg(long)]
@@ -56,12 +59,20 @@ pub enum Artifact {
     },
     /// CI 在上传前加密文件
     Seal {
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        system: Option<String>,
         purpose: Purpose,
         input: PathBuf,
         output: PathBuf,
     },
     /// CI 校验运行、平台、用途与输入后解密
     Open {
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        system: Option<String>,
         purpose: Purpose,
         input: PathBuf,
         output: PathBuf,
@@ -97,18 +108,59 @@ struct Context {
     target: Option<String>,
 }
 
+/// 一次命令只从指定来源取一次密钥，收齐多份回执时共用同一份运行身份。
+pub(crate) struct Run<'a> {
+    pub inputs: &'a Inputs,
+    pub target: Option<String>,
+    system: Option<String>,
+    key: Option<Key>,
+}
+impl<'a> Run<'a> {
+    pub fn new(inputs: &'a Inputs, target: Option<String>, system: Option<String>) -> Result<Self> {
+        let key = if inputs.artifact_key_file.is_some() || inputs.artifact_key_stored {
+            Some(keys::selected(inputs, None, false)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            inputs,
+            target,
+            system,
+            key,
+        })
+    }
+    pub fn key(&self) -> Result<&Key> {
+        self.key.as_ref().ok_or_else(|| "缺少附件密钥来源".into())
+    }
+    pub fn id(&self) -> Result<u64> {
+        self.inputs.run_id.ok_or_else(|| "缺少 --run-id".into())
+    }
+    pub fn attempt(&self) -> Result<u64> {
+        self.inputs
+            .run_attempt
+            .ok_or_else(|| "缺少 --run-attempt".into())
+    }
+    fn repository(&self) -> Result<&str> {
+        self.inputs
+            .run_repository
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| "缺少 --run-repository".into())
+    }
+}
+
 impl Context {
-    fn current(purpose: Purpose) -> Result<Self> {
-        let field = |name| env::var(name).ok().filter(|s| !s.is_empty());
-        let run = env::var("GITHUB_RUN_ID")?.parse()?;
-        let attempt = env::var("GITHUB_RUN_ATTEMPT")?.parse()?;
-        let repository = field("GITHUB_REPOSITORY").ok_or("缺少运行仓库")?;
-        if run == 0 || attempt == 0 {
-            return Err("无效的运行标识".into());
-        }
-        let system = field("NIXCACHE_SYSTEM");
-        let input = field("NIXCACHE_INPUT_ID");
-        let target = field("NIXCACHE_REPO");
+    fn current(session: &Run<'_>, purpose: Purpose) -> Result<Self> {
+        let run = session.id()?;
+        let attempt = session.attempt()?;
+        let repository = session.repository()?.to_owned();
+        let system = session.system.clone();
+        let input = if matches!(purpose, Purpose::Plan | Purpose::Snapshot) {
+            None
+        } else {
+            session.inputs.input()?
+        };
+        let target = session.target.clone();
         if purpose == Purpose::Receipt && (system.is_none() || input.is_none() || target.is_none())
         {
             return Err("回执缺少平台、输入标识或目标仓库".into());
@@ -197,18 +249,24 @@ fn open<'a>(key: &Key, expected: Option<&Context>, bytes: &'a mut [u8]) -> Resul
 }
 
 /// 整轮收尾只接受对应平台的原始认证密文，缺件不能由同名明文或其他尝试替代。
-pub(crate) fn open_receipt(path: &Path, system: &str, attempt: u64, input: &str) -> Result<String> {
+pub(crate) fn open_receipt(
+    session: &Run<'_>,
+    path: &Path,
+    system: &str,
+    attempt: u64,
+    input: &str,
+) -> Result<String> {
     let mut bytes = Zeroizing::new(fs::read(path)?);
-    let (context, body) = open_context(&keys::ci()?, &mut bytes)?;
+    let (context, body) = open_context(session.key()?, &mut bytes)?;
     if context.purpose != Purpose::Receipt
-        || context.repository != env::var("GITHUB_REPOSITORY")?
-        || context.run != env::var("GITHUB_RUN_ID")?.parse::<u64>()?
+        || context.repository != session.repository()?
+        || context.run != session.id()?
         || context.attempt != attempt
         || attempt == 0
-        || attempt > env::var("GITHUB_RUN_ATTEMPT")?.parse::<u64>()?
+        || attempt > session.attempt()?
         || context.system.as_deref() != Some(system)
         || context.input.as_deref() != Some(input)
-        || context.target != Some(env::var("NIXCACHE_REPO")?)
+        || context.target != session.target
     {
         return Err("回执来源尝试、输入或平台不匹配".into());
     }
@@ -216,9 +274,13 @@ pub(crate) fn open_receipt(path: &Path, system: &str, attempt: u64, input: &str)
 }
 
 // 计量可以覆盖同一次运行的多次尝试。附件名、平台、尝试和目标均须与密文相符。
-pub(crate) fn open_metrics<'a>(name: &str, bytes: &'a mut [u8]) -> Result<&'a [u8]> {
-    let (context, body) = open_context(&keys::ci()?, bytes)?;
-    let mut expected = Context::current(Purpose::Metrics)?;
+pub(crate) fn open_metrics<'a>(
+    session: &Run<'_>,
+    name: &str,
+    bytes: &'a mut [u8],
+) -> Result<&'a [u8]> {
+    let (context, body) = open_context(session.key()?, bytes)?;
+    let mut expected = Context::current(session, Purpose::Metrics)?;
     expected.system = context.system.clone();
     let stage = context
         .system
@@ -234,28 +296,33 @@ pub(crate) fn open_metrics<'a>(name: &str, bytes: &'a mut [u8]) -> Result<&'a [u
 }
 
 // 独立验收不再有原构建的环境变量。输入和参与平台已经在加密正文中固定。
-fn snapshot_context() -> Result<Context> {
-    let mut context = Context::current(Purpose::Snapshot)?;
+fn snapshot_context(session: &Run<'_>) -> Result<Context> {
+    let mut context = Context::current(session, Purpose::Snapshot)?;
     context.system = None;
     context.input = None;
     Ok(context)
 }
 
-pub(crate) fn seal_diagnostic(path: &Path, body: &[u8]) -> Result<()> {
+pub(crate) fn seal_diagnostic(session: &Run<'_>, path: &Path, body: &[u8]) -> Result<()> {
     write_new(
         path,
-        &seal(&keys::ci()?, &Context::current(Purpose::Diagnostic)?, body)?,
+        &seal(
+            session.key()?,
+            &Context::current(session, Purpose::Diagnostic)?,
+            body,
+        )?,
     )
 }
 
 /// 修复作业与构建分属不同运行。只接收同仓、同目标、指定构建尝试的验收材料。
 pub(crate) fn open_repair(
+    session: &Run<'_>,
     path: &Path,
     purpose: Purpose,
     run: u64,
     attempt: u64,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let mut expected = snapshot_context()?;
+    let mut expected = snapshot_context(session)?;
     if run == 0
         || attempt == 0
         || run == expected.run
@@ -268,27 +335,38 @@ pub(crate) fn open_repair(
     expected.attempt = attempt;
     expected.purpose = purpose;
     let mut bytes = Zeroizing::new(fs::read(path)?);
-    let (context, body) = open_context(&keys::ci()?, &mut bytes)?;
+    let (context, body) = open_context(session.key()?, &mut bytes)?;
     if context != expected {
         return Err("修复附件来源或用途不匹配".into());
     }
     Ok(Zeroizing::new(body.to_vec()))
 }
 
-pub(crate) fn seal_round(path: &Path, purpose: Purpose, round: u64, body: &[u8]) -> Result<()> {
-    let mut context = snapshot_context()?;
+pub(crate) fn seal_round(
+    session: &Run<'_>,
+    path: &Path,
+    purpose: Purpose,
+    round: u64,
+    body: &[u8],
+) -> Result<()> {
+    let mut context = snapshot_context(session)?;
     if context.target.is_none() || round == 0 || round > context.attempt {
         return Err("轮次或仓库不符".into());
     }
     context.purpose = purpose;
     context.attempt = round;
-    write_new(path, &seal(&keys::ci()?, &context, body)?)
+    write_new(path, &seal(session.key()?, &context, body)?)
 }
 
-pub(crate) fn open_round(path: &Path, purpose: Purpose, round: u64) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn open_round(
+    session: &Run<'_>,
+    path: &Path,
+    purpose: Purpose,
+    round: u64,
+) -> Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(fs::read(path)?);
-    let (context, body) = open_context(&keys::ci()?, &mut bytes)?;
-    let mut expected = snapshot_context()?;
+    let (context, body) = open_context(session.key()?, &mut bytes)?;
+    let mut expected = snapshot_context(session)?;
     expected.purpose = purpose;
     if expected.target.is_none() || !expected.accepts(&context) || context.attempt != round {
         return Err("快照附件来源不符".into());
@@ -298,8 +376,8 @@ pub(crate) fn open_round(path: &Path, purpose: Purpose, round: u64) -> Result<Ze
 
 pub(crate) struct ReportKey(Key);
 impl ReportKey {
-    pub(crate) fn local(backup: Option<&Path>) -> Result<Self> {
-        Ok(Self(keys::local(backup)?))
+    pub(crate) fn local(ctx: &Inputs, backup: Option<&Path>) -> Result<Self> {
+        Ok(Self(keys::selected(ctx, backup, false)?))
     }
 
     pub(crate) fn read(
@@ -357,34 +435,61 @@ pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn run(command: Artifact) -> Result<()> {
+pub fn run(command: Artifact, ctx: &Inputs) -> Result<()> {
     match command {
-        Artifact::InitKey { repo, backup } => keys::initialize(&repo, &backup),
-        Artifact::ImportKey { backup, publish_to } => keys::import(&backup, publish_to.as_deref()),
-        Artifact::CheckKey => keys::ci().map(drop),
+        Artifact::InitKey { auth, repo, backup } => {
+            keys::initialize(&repo, &backup, &auth.resolve_token()?)
+        }
+        Artifact::ImportKey {
+            auth,
+            backup,
+            publish_to,
+        } => {
+            let token = publish_to
+                .as_ref()
+                .map(|_| auth.resolve_token())
+                .transpose()?;
+            keys::import(
+                &backup,
+                publish_to
+                    .as_deref()
+                    .zip(token.as_deref().map(String::as_str)),
+            )
+        }
+        Artifact::CheckKey => keys::selected(ctx, None, false).map(drop),
         Artifact::Seal {
             purpose,
+            repo,
+            system,
             input,
             output,
         } => {
+            let session = &Run::new(ctx, repo, system)?;
             if matches!(purpose, Purpose::Plan | Purpose::Snapshot) {
                 return Err("计划和发布记录只能由统一发布任务生成".into());
             }
             let bytes = Zeroizing::new(fs::read(input)?);
             write_new(
                 &output,
-                &seal(&keys::ci()?, &Context::current(purpose)?, &bytes)?,
+                &seal(session.key()?, &Context::current(session, purpose)?, &bytes)?,
             )
         }
         Artifact::Open {
             purpose,
+            repo,
+            system,
             input,
             output,
         } => {
+            let session = &Run::new(ctx, repo, system)?;
             let mut bytes = Zeroizing::new(fs::read(input)?);
             write_new(
                 &output,
-                open(&keys::ci()?, Some(&Context::current(purpose)?), &mut bytes)?,
+                open(
+                    session.key()?,
+                    Some(&Context::current(session, purpose)?),
+                    &mut bytes,
+                )?,
             )
         }
         Artifact::Decrypt {
@@ -394,11 +499,7 @@ pub fn run(command: Artifact) -> Result<()> {
             output,
         } => {
             let mut bytes = Zeroizing::new(fs::read(input)?);
-            let key = if non_interactive {
-                keys::silent()?
-            } else {
-                keys::local(backup.as_deref())?
-            };
+            let key = keys::selected(ctx, backup.as_deref(), non_interactive)?;
             let body = open(&key, None, &mut bytes)?;
             if let Some(path) = output {
                 write_new(&path, body)

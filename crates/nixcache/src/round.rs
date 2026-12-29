@@ -2,7 +2,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     error::Error,
-    fs::read_to_string,
     path::{Path, PathBuf},
     result,
 };
@@ -16,13 +15,13 @@ use serde_json::{from_slice, from_str, to_vec};
 use time::{Duration, UtcDateTime};
 
 use crate::{
-    artifact::{Purpose, open_receipt, open_round, seal_round},
+    artifact::{Purpose, Run, open_receipt, open_round, seal_round},
     cli::ReadArgs,
-    env::Env,
     init::check_scheduling,
+    inputs::{Inputs, in_actions},
     nix::{exporter::ExportedStorePath, official},
     production::{Prepared, Production, isolated},
-    receipt::{Submission, check_content, content, trust},
+    receipt::{Submission, check_content, content},
     snapshot::{Reason, cache::official_archives},
 };
 
@@ -35,8 +34,6 @@ pub(crate) const VERIFY_CONCURRENCY: usize = 8;
 pub enum Publication {
     /// 在不可变层全部就绪后生成加密计划，不切换生产入口
     Prepare {
-        #[arg(long, env = "NIXCACHE_INPUT_ID_FILE", hide_env_values = true)]
-        input_id_file: PathBuf,
         #[arg(long)]
         receipts_dir: PathBuf,
         #[arg(long)]
@@ -103,8 +100,8 @@ pub(crate) fn digest(body: &str) -> String {
     ContentDigest::from_bytes(body.as_bytes()).to_string()
 }
 
-fn selection(round: u64) -> Result<(BTreeSet<String>, BTreeMap<String, u64>)> {
-    let systems = Env::get("NIXCACHE_EXPECT_SYSTEMS").ok_or("缺少预期平台")?;
+fn selection(ctx: &Inputs, round: u64) -> Result<(BTreeSet<String>, BTreeMap<String, u64>)> {
+    let systems = ctx.expect_systems.as_deref().ok_or("缺少预期平台")?;
     let mut expected = BTreeSet::new();
     for system in systems.split(',') {
         if SystemArch::parse_strict(system)?.as_str() != system
@@ -114,7 +111,7 @@ fn selection(round: u64) -> Result<(BTreeSet<String>, BTreeMap<String, u64>)> {
         }
     }
     let attempts: BTreeMap<String, u64> =
-        from_str(&Env::get("NIXCACHE_RECEIPT_ATTEMPTS").ok_or("缺少回执来源")?)?;
+        from_str(ctx.receipt_attempts.as_deref().ok_or("缺少回执来源")?)?;
     if attempts.is_empty()
         || attempts
             .iter()
@@ -166,15 +163,16 @@ impl Round {
 
     async fn receive(
         &self,
+        session: &Run<'_>,
         dir: &Path,
         system: &str,
         attempt: u64,
         oci: &Registry,
-        key: &str,
         production: &Production,
     ) -> Result<(String, Submission)> {
+        let key = session.inputs.public_key()?;
         let path = dir.join(format!("receipt-{system}.enc"));
-        let body = open_receipt(&path, system, attempt, &self.input)?;
+        let body = open_receipt(session, &path, system, attempt, &self.input)?;
         let submission = self.submission(system, attempt, &body, key)?;
         let issued = timestamp::parse(&submission.receipt.timestamp).ok_or("无效回执时间")?;
         let now = UtcDateTime::now();
@@ -189,7 +187,7 @@ impl Round {
                 return Err("受控清单不符".into());
             }
         }
-        if attempt != Env::parse::<u64, _>("GITHUB_RUN_ATTEMPT").ok_or("缺少发布尝试")? {
+        if attempt != session.attempt()? {
             // 跨尝试重新核对每条路径的原始清单，按压缩摘要去重查询正文。
             let mut blobs = HashMap::new();
             for candidate in private.values() {
@@ -238,18 +236,18 @@ impl Round {
 
 async fn prepare(
     oci: &Registry,
-    input: &Path,
+    session: &Run<'_>,
     dir: &Path,
     attempt: u64,
     reason: Reason,
     key: &str,
 ) -> Result<Plan> {
-    let (expected, selection) = selection(attempt)?;
+    let (expected, selection) = selection(session.inputs, attempt)?;
     let mut round = Round {
-        run: Env::parse("GITHUB_RUN_ID").ok_or("缺少运行编号")?,
+        run: session.id()?,
         repo: oci.repo().into(),
         attempt,
-        input: read_to_string(input)?,
+        input: session.inputs.input()?.ok_or("缺少输入文件")?,
         receipts: BTreeMap::new(),
         failed: false,
     };
@@ -266,7 +264,7 @@ async fn prepare(
     let mut received = Vec::new();
     for (system, &source) in &selection {
         let Ok((body, submission)) = round
-            .receive(dir, system, source, oci, key, &production)
+            .receive(session, dir, system, source, oci, &production)
             .await
         else {
             round.failed = true;
@@ -383,8 +381,8 @@ async fn prepare(
         official,
         expected,
         selection,
-        publisher: Env::parse("GITHUB_RUN_ATTEMPT").ok_or("缺少发布尝试")?,
-        source_ref: Env::get("NIXCACHE_SOURCE_REF"),
+        publisher: session.attempt()?,
+        source_ref: session.inputs.source_ref()?,
     })
 }
 
@@ -415,38 +413,42 @@ fn remaining_isolation(
     Ok(isolated(&production.entries, &ledger)?)
 }
 
-async fn execute(operation: Publication) -> Result<()> {
+async fn execute(operation: Publication, ctx: &Inputs) -> Result<()> {
     let (round, target) = match &operation {
         Publication::Prepare { round, target, .. }
         | Publication::Commit { round, target, .. }
         | Publication::Recover { round, target, .. } => (*round, target),
     };
-    let current = Env::parse("GITHUB_RUN_ATTEMPT").ok_or("缺少当前尝试")?;
-    if Env::get("GITHUB_ACTIONS").as_deref() != Some("true") || round == 0 || round > current {
+    let current = ctx.run_attempt.ok_or("缺少当前尝试")?;
+    if !in_actions() || round == 0 || round > current {
         return Err("发布环境或构建轮次不符".into());
     }
-    let (repo, registry, credentials) = target.oci.authenticated(&target.auth).await?;
-    if Env::get("NIXCACHE_REPO").is_none_or(|r| !repo.eq_ignore_ascii_case(&r)) {
-        return Err("目标仓库不符".into());
-    }
+    let (repo, registry, credentials) = target.oci.authenticated(&target.auth)?;
+    let session = &Run::new(ctx, target.oci.repo.clone(), None)?;
+    session.key()?;
+    let key = ctx.public_key()?.to_owned();
     let recover = matches!(operation, Publication::Recover { .. });
     let oci =
-        create_tokio_reqwest_client(&registry, &repo, credentials, !recover, Default::default())?;
+        create_tokio_reqwest_client(&registry, &repo, credentials, !recover, ctx.transport())?;
     check_scheduling(&oci).await?;
-    let key = trust(None).await?;
     match &operation {
         Publication::Prepare {
-            input_id_file,
             receipts_dir,
             reason,
             ..
         } => {
-            let plan = prepare(&oci, input_id_file, receipts_dir, round, *reason, &key).await?;
-            plan.validate().await?;
-            seal_round(&target.output, Purpose::Plan, round, &to_vec(&plan)?)?;
+            let plan = prepare(&oci, session, receipts_dir, round, *reason, &key).await?;
+            plan.validate(session).await?;
+            seal_round(
+                session,
+                &target.output,
+                Purpose::Plan,
+                round,
+                &to_vec(&plan)?,
+            )?;
         }
         Publication::Commit { input, .. } | Publication::Recover { input, .. } => {
-            let raw = open_round(input, Purpose::Plan, round)?;
+            let raw = open_round(session, input, Purpose::Plan, round)?;
             let plan: Plan = from_slice(&raw)?;
             if (!recover && plan.publisher != current)
                 || plan.publisher > current
@@ -454,13 +456,13 @@ async fn execute(operation: Publication) -> Result<()> {
                 || plan.round.repo != repo
                 || plan.prepared.digest != digest(&plan.prepared.body)
                 || {
-                    let (expected, selected) = selection(round)?;
+                    let (expected, selected) = selection(ctx, round)?;
                     expected != plan.expected || selected != plan.selection
                 }
             {
                 return Err("发布计划与本次运行不符".into());
             }
-            plan.validate().await?;
+            plan.validate(session).await?;
             // 即使提交请求的响应丢失，也只允许按计划摘要读取原字节，绝不重放 PUT。
             if recover || plan.prepared.commit(&oci).await.is_err() {
                 let prepared = &plan.prepared;
@@ -480,14 +482,14 @@ async fn execute(operation: Publication) -> Result<()> {
                     }
                 }
             }
-            seal_round(&target.output, Purpose::Snapshot, round, &raw)?;
+            seal_round(session, &target.output, Purpose::Snapshot, round, &raw)?;
         }
     }
     Ok(())
 }
 
-pub async fn run(operation: Publication) -> Result<()> {
-    execute(operation)
+pub async fn run(operation: Publication, ctx: &Inputs) -> Result<()> {
+    execute(operation, ctx)
         .await
         .map_err(|_| "无法核实发布计划、回执或生产快照，已停止发布".into())
 }

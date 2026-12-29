@@ -18,15 +18,23 @@ and nixcache --help
 在具备写包权限的受信环境中初始化新缓存。将仓库名替换成实际目标，按[操作手册](docs/operations.md#初始化缓存包)核实包权限。
 
 ```fish
-set -gx NIXCACHE_REPO owner/repo
-nixcache init
+set -l token_file /path/to/private/github-token
+nixcache init --repo owner/repo --github-token-file "$token_file"
 ```
 
-工具自动追加 `/nix-cache`。所有平台读写同一个包 `ghcr.io/owner/repo/nix-cache`。新缓存先执行一次 `nixcache init`。初始化需要写包权限，无需安装 Nix 或提供签名密钥。先写固定空标记，核实包为 Private、GHCR 拒绝匿名拉取且包内只有该标记后，创建空索引和账本。重复执行只校验，任一层缺失或损坏都不会重建。
+工具自动追加 `/nix-cache`。所有平台读写同一个包 `ghcr.io/owner/repo/nix-cache`。新缓存先执行一次 `nixcache init`。初始化需要写包权限，无需安装 Nix 或提供签名密钥。先写固定空标记，核实包为 Private、GHCR 拒绝匿名拉取且包内只有该标记后，创建空索引和账本。重复执行只校验。已有生产数据时须加上 `--public-key "$trusted_key"`。任一层缺失或损坏都不会重建。
 
 受控路径清单完整时，不兼容的索引格式变更和可变元数据意外丢失都可在独立的 Linux 作业中运行 [`nixcache rebuild-index`](docs/operations.md#从路径清单重建索引)。只需受控路径清单、归档和独立信任配置。回读并下载探针验签通过后才恢复调度。
 
-个人设备设置 `NIXCACHE_REPO` 和 `NIXCACHE_PUBLIC_KEY` 后，运行 `nixcache auth login` 验证并保存 GHCR 只读 PAT。运行 `nixcache proxy --personal --trusted-key "$NIXCACHE_PUBLIC_KEY" --segments memory` 启动前台代理。默认地址为 `http://127.0.0.1:37515`。客户端需配置信任的缓存公钥和本地 netrc。
+原生 CLI 明确指定仓库、公钥和凭据来源。个人设备执行以下命令验证并保存 GHCR 只读 PAT，然后用系统凭据库中的令牌启动前台代理。已配置 [Home Manager](nix/README.md) 的设备可复用声明的读取参数。
+
+```fish
+set -l target --repo owner/repo --public-key "$trusted_key"
+nixcache auth login $target
+and nixcache proxy --personal $target --github-token-stored --segments memory
+```
+
+默认地址为 `http://127.0.0.1:37515`。客户端需配置信任的缓存公钥和本地 netrc。
 
 代理默认跟随 `cache-index` 标签。要复验指定快照，给 `proxy` 增加 `--snapshot-digest sha256:…`，从 `/_status` 的 `snapshot_digest` 核对实际摘要。刷新时仍使用指定摘要。访问 `/private` 下的 Nix 缓存只查私有归档。
 
@@ -54,10 +62,10 @@ SSH 下给 `proxy --personal`、`auth status`、`metadata`、`list` 和 `artifac
 ## 历史查询
 
 ```fish
-nixcache report overview --days 14 --html cache.html
+nixcache report overview --repo owner/ci --github-token-file "$token_file" --artifact-key-stored --days 14 --html cache.html
 ```
 
-总览通过已登录的 GitHub CLI 读取工作流附件。按运行、尝试和平台对照[构建复用与收尾耗时](docs/operations.md#构建观测)。单独查询 `uploads`、`reuse` 和 `retention` 只需 GitHub 侧的访问权限和相应的附件密钥。加 `--json` 可输出汇总数据。配置、数据范围和失败处理见[历史报告](docs/operations.md#历史报告)。
+工具把指定的令牌交给 GitHub CLI，读取运行仓库的工作流附件。按运行、尝试和平台对照[构建复用与收尾耗时](docs/operations.md#构建观测)。单独查询 `uploads`、`reuse` 和 `retention` 只需 GitHub 侧的访问权限和相应的附件密钥。加 `--json` 可输出汇总数据。配置、数据范围和失败处理见[历史报告](docs/operations.md#历史报告)。
 
 ## 本地验证
 
@@ -99,12 +107,13 @@ and env PATH=(dirname "$native_nix")":$PATH" bash test/test-e2e.sh --binary "$ta
 
 Loom 并发测试使用项目专用的 `nixcache_loom`，避免影响 Tokio 的网络模块。代理递归查询和端到端测试需要真实的 Nix。端到端测试用 Python 和仅连接回环地址的测试工具模拟 GHCR 与 Packages API，生成临时密钥，覆盖多平台发布、共享归档、续期、回收、签名下载和整包删除。无需 Docker。生产工具拒绝测试端口。
 
-单独核对缓存包初始化、匿名拉取限制和整包删除保护无需 Nix。以下命令只操作回环模拟包。
+单独核对缓存包初始化、匿名拉取限制、整包删除保护和个人凭据无需 Nix。以下命令只操作回环模拟包。
 
 ```fish
 cargo build --locked -p nixcache --features test-ghcr
 and set target (cargo metadata --no-deps --format-version=1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 and python3 test/cache-e2e.py "$target/debug/nixcache" --package-only
+and python3 test/cache-e2e.py "$target/debug/nixcache" --personal-auth
 ```
 
 术语见 [GLOSSARY.md](GLOSSARY.md)。[统一发布](docs/adr/0038-return-to-ghcr-publication.md)和[按路径保存清单](docs/adr/0039-store-narinfo-per-path.md)记录了数据格式和入口的取舍。

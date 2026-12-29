@@ -6,7 +6,7 @@ use std::{error::Error, result};
 use std::sync::Mutex;
 
 #[cfg(feature = "test-ghcr")]
-use std::{env, path::PathBuf};
+use crate::fixtures;
 
 #[cfg(any(not(target_os = "macos"), feature = "test-ghcr"))]
 use std::{
@@ -64,8 +64,9 @@ pub(crate) fn delete(service: &str, account: &str) -> Result<()> {
 
 #[cfg(feature = "test-ghcr")]
 fn vault() -> Result<Command> {
-    let path = env::var_os("NIXCACHE_TEST_VAULT")
-        .map(PathBuf::from)
+    let path = fixtures::get()
+        .test_vault
+        .clone()
         .filter(|path| path.is_absolute())
         .ok_or("未指定模拟凭据库")?;
     Ok(Command::new(path))

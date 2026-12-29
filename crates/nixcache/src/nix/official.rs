@@ -154,9 +154,9 @@ fn verified(info: &NarInfo, hash: &StoreHash) -> Result<OfficialEvidence, Lookup
 pub(crate) fn origin() -> Option<String> {
     #[cfg(feature = "test-ghcr")]
     {
-        use crate::env::Env;
+        use crate::fixtures;
 
-        let port = Env::get("NIXCACHE_TEST_GHCR_PORT")?.parse::<u16>().ok()?;
+        let port = fixtures::get().test_ghcr_port?;
         Some(format!("http://127.0.0.1:{port}"))
     }
     #[cfg(not(feature = "test-ghcr"))]

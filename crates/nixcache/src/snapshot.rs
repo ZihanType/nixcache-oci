@@ -7,6 +7,9 @@ use std::{
     time::Instant,
 };
 
+#[cfg(feature = "test-ghcr")]
+use crate::fixtures;
+
 pub(crate) mod archives;
 pub(crate) mod cache;
 mod checks;
@@ -24,14 +27,14 @@ use self::{
     checks::{Evidence, ManagedArchive},
 };
 use crate::{
-    artifact::{Purpose, open_round, seal_diagnostic},
-    env::Env,
+    artifact::{Purpose, Run, open_round, seal_diagnostic},
     init::check_private_package,
+    inputs::Inputs,
     options::{AuthTokenArgs, OciTargetArgs},
     production::Production,
     receipt::{
         PrivateCandidate, Submission, check_content, check_entry, content, fingerprint,
-        official_signature, trust,
+        official_signature,
     },
     round::{Plan as Materials, digest},
 };
@@ -119,18 +122,18 @@ struct Snapshot {
 }
 
 impl Materials {
-    pub(crate) async fn validate(&self) -> Result<()> {
-        self.check(None).await.map(drop)
+    pub(crate) async fn validate(&self, session: &Run<'_>) -> Result<()> {
+        self.check(session, None).await.map(drop)
     }
 
-    async fn check(&self, repair: Option<&Evidence>) -> Result<Snapshot> {
+    async fn check(&self, session: &Run<'_>, repair: Option<&Evidence>) -> Result<Snapshot> {
         let round = &self.round;
         let frozen_at = self.prepared.frozen_at;
         let start = UtcDateTime::from_unix_timestamp(frozen_at)?;
         let now = UtcDateTime::now();
         // 仅回环测试可快进验收时钟，不能倒退或更改实际冻结时刻。
         #[cfg(feature = "test-ghcr")]
-        let now = match Env::parse("NIXCACHE_TEST_VERIFY_AT") {
+        let now = match fixtures::get().test_verify_at {
             Some(at) => now.max(UtcDateTime::from_unix_timestamp(at)?),
             None => now,
         };
@@ -138,19 +141,14 @@ impl Materials {
         if now < start || now - start >= Duration::hours(24) {
             return Err("验收窗口已过期".into());
         }
-        if Env::get("NIXCACHE_REPO").is_none_or(|repo| !repo.eq_ignore_ascii_case(&round.repo))
+        if session
+            .target
+            .as_ref()
+            .is_none_or(|repo| !repo.eq_ignore_ascii_case(&round.repo))
             || round.run == 0
-            || round.run
-                != repair.map_or(
-                    Env::parse("GITHUB_RUN_ID").ok_or("缺少运行编号")?,
-                    |e| e.run,
-                )
+            || round.run != repair.map_or(session.id()?, |e| e.run)
             || round.attempt == 0
-            || round.attempt
-                > repair.map_or(
-                    Env::parse("GITHUB_RUN_ATTEMPT").ok_or("缺少尝试编号")?,
-                    |e| e.round,
-                )
+            || round.attempt > repair.map_or(session.attempt()?, |e| e.round)
             || round.input.is_empty()
             || !round.has_current_receipt()
             || self.prepared.digest != digest(&self.prepared.body)
@@ -162,7 +160,7 @@ impl Materials {
         {
             return Err("轮次、来源或平台不符".into());
         }
-        let key = trust(None).await?;
+        let key = session.inputs.public_key()?.to_owned();
         let entries = &self.prepared.selected;
         let mut archives = BTreeMap::new();
         let mut incoming = HashMap::new();
@@ -324,13 +322,23 @@ impl Materials {
 }
 
 impl Snapshot {
-    async fn verify(mut self, auth: AuthTokenArgs, start: Instant) -> Result<Value> {
+    async fn verify(
+        mut self,
+        session: &Run<'_>,
+        auth: AuthTokenArgs,
+        start: Instant,
+    ) -> Result<Value> {
         let target = OciTargetArgs {
-            repo: Env::get("NIXCACHE_REPO"),
+            repo: session.target.clone(),
         };
-        let (repo, registry, credentials) = target.authenticated(&auth).await?;
-        let oci =
-            create_tokio_reqwest_client(&registry, &repo, credentials, false, Default::default())?;
+        let (repo, registry, credentials) = target.authenticated(&auth)?;
+        let oci = create_tokio_reqwest_client(
+            &registry,
+            &repo,
+            credentials,
+            false,
+            session.inputs.transport(),
+        )?;
         check_private_package(&oci).await?;
         // 即使生产标签已切换，也只读取首次冻结的生产清单，核实全部分片、账本及捕获路径。
         let published = Production::load(&oci, &self.key, Some(&self.digest)).await?;
@@ -397,23 +405,23 @@ impl Snapshot {
     }
 }
 
-async fn restore(input: &Path, round: u64) -> Result<Snapshot> {
-    let raw = open_round(input, Purpose::Snapshot, round)?;
+async fn restore(session: &Run<'_>, input: &Path, round: u64) -> Result<Snapshot> {
+    let raw = open_round(session, input, Purpose::Snapshot, round)?;
     let materials: Materials = from_slice(&raw)?;
     if materials.round.attempt != round {
         return Err("快照轮次不符".into());
     }
-    materials.check(None).await
+    materials.check(session, None).await
 }
 
-async fn execute(operation: Operation) -> Result<()> {
+async fn execute(operation: Operation, session: &Run<'_>) -> Result<()> {
     match operation {
         Operation::Verify {
             input, round, auth, ..
         } => {
             let start = Instant::now();
-            let snapshot = restore(&input, round).await?;
-            let stats = snapshot.verify(auth, start).await?;
+            let snapshot = restore(session, &input, round).await?;
+            let stats = snapshot.verify(session, auth, start).await?;
             println!("{stats}");
         }
         Operation::Repair {
@@ -425,6 +433,7 @@ async fn execute(operation: Operation) -> Result<()> {
             auth,
         } => {
             repair::confirm(
+                session,
                 &input,
                 &diagnostics,
                 source_run,
@@ -434,28 +443,36 @@ async fn execute(operation: Operation) -> Result<()> {
             )
             .await?;
         }
-        Operation::Retries { auth } => repair::retries(auth).await?,
-        Operation::RepairRecovered { auth } => repair::recovered(auth).await?,
+        Operation::Retries { auth } => repair::retries(session, auth).await?,
+        Operation::RepairRecovered { auth } => repair::recovered(session, auth).await?,
         Operation::Restore { input, round } => {
-            let snapshot = restore(&input, round).await?;
+            let snapshot = restore(session, &input, round).await?;
             println!("{}", snapshot.stats);
         }
     }
     Ok(())
 }
 
-pub async fn run(operation: Operation) -> Result<()> {
+pub async fn run(operation: Operation, ctx: &Inputs, repo: String) -> Result<()> {
+    let session = &Run::new(ctx, Some(repo), None)?;
+    if !matches!(
+        operation,
+        Operation::Retries { .. } | Operation::RepairRecovered { .. }
+    ) {
+        session.key()?;
+    }
+    ctx.public_key()?;
     let diagnostics = match &operation {
         Operation::Verify { diagnostics, .. } => diagnostics.clone(),
         _ => None,
     };
-    if let Err(error) = execute(operation).await {
+    if let Err(error) = execute(operation, session).await {
         if let Some(path) = diagnostics {
             let body = match error.downcast_ref::<Evidence>() {
                 Some(evidence) => to_vec(evidence)?,
                 None => error.to_string().into_bytes(),
             };
-            seal_diagnostic(&path, &body).map_err(|_| "验收失败，无法保存加密诊断")?;
+            seal_diagnostic(session, &path, &body).map_err(|_| "验收失败，无法保存加密诊断")?;
         }
         return Err("无法核实原验收快照、归档或 24 小时窗口，材料不可恢复时请重新构建".into());
     }

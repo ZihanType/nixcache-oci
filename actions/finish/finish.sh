@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # 只在计划上传成功后提交一次。带有计划的重试只能只读查证，已有记录时只恢复验收范围。
-set -euo pipefail
-umask 077
+# shellcheck source=actions/runtime.sh
+source "${BASH_SOURCE[0]%/*}/../runtime.sh"
+run_context
+stage_args=("${context[@]}" --public-key "${PUBLIC_KEY:?}")
 cd "$RUNNER_TEMP"
 [[ "$ROUND" =~ ^[1-9][0-9]*$ && "$ROUND" -le "$GITHUB_RUN_ATTEMPT" ]]
 # shellcheck source=actions/report/stage.sh
 source "$GITHUB_ACTION_PATH/../report/stage.sh"
-if [[ "${NIXCACHE_OBSERVE:-}" == true ]]; then
-  export NIXCACHE_PRIVATE_METRICS=true NIXCACHE_UPLOAD_JOURNAL="$RUNNER_TEMP/nixcache-uploads/publish.jsonl"
+if [[ "$OBSERVE" == true ]]; then
+  stage_args+=(--private-metrics --upload-journal "$RUNNER_TEMP/nixcache-uploads/publish.jsonl")
 fi
 case "$OPERATION" in
   commit) measure_stage freeze ;;
@@ -15,10 +17,11 @@ case "$OPERATION" in
   *) exit 1 ;;
 esac
 if [[ "$OPERATION" != published ]]; then
-  nixcache publication "$OPERATION" --input plan.enc --output snapshot.enc --round "$ROUND"
+  publication_command publication "$OPERATION" --input plan.enc --output snapshot.enc --round "$ROUND" \
+    --expect-systems "$EXPECT_SYSTEMS" --receipt-attempts "$RECEIPT_ATTEMPTS" "${stage_args[@]}"
 fi
-nixcache snapshot restore --input snapshot.enc --round "$ROUND" > snapshot-scope.json
-jq -er --argjson round "$ROUND" --argjson sources "$NIXCACHE_RECEIPT_ATTEMPTS" '
+protected_command snapshot restore --input snapshot.enc --round "$ROUND" "${context[@]}" --public-key "$PUBLIC_KEY" > snapshot-scope.json
+jq -er --argjson round "$ROUND" --argjson sources "$RECEIPT_ATTEMPTS" '
   select(.round == $round and (.level == "full" or .level == "incremental")) |
   select(.attempts | type == "object" and length > 0 and all(to_entries[]; $sources[.key] == .value)) |
   "round=\(.round)", "level=\(.level)", "systems=\(.attempts|keys|join(","))",

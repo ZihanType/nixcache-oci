@@ -9,7 +9,7 @@ use tracing::info;
 use super::{
     OciClient,
     endpoint::{manifest_url, tags_url, with_last_cursor},
-    retention::{MANAGED_KIND, artifact_manifest},
+    retention::artifact_manifest,
 };
 use crate::{
     auth::{RegistryCredentials, parse_www_authenticate},
@@ -154,15 +154,12 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
 
     fn marker(kind: &str) -> Result<String, OciError> {
         // 空配置和唯一的空层都引用 {}，只保留固定用途，不能带入仓库和创建时间。
-        let mut manifest = artifact_manifest(
+        let manifest = artifact_manifest(
             kind,
             "application/vnd.nixcache.empty.v1+json",
             EMPTY_CONFIG_DIGEST,
             EMPTY_CONFIG_SIZE,
         );
-        if let Some(annotations) = &mut manifest.annotations {
-            annotations.retain(|key, _| key == MANAGED_KIND);
-        }
         Ok(manifest.to_json_string()?)
     }
 

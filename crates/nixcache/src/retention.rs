@@ -1,7 +1,6 @@
 //! 最近上传策略。先提交逻辑移除，删除受控版本，再记录检查点。
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    env,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -19,37 +18,29 @@ use serde_json::json;
 use time::UtcDateTime;
 
 use crate::{
-    cli::{GcArgs, GcReportFormat},
+    cli::{GcArgs, GcMode, GcReportFormat},
     error::BuilderError,
     gc_report::GcReport,
     init::check_scheduling,
+    inputs::Inputs,
     options::DEFAULT_BASELINE_TAG as TAG,
     production::{Production, publication_time},
     progress::Progress,
-    receipt::trust,
 };
-
-pub(crate) fn private_required() -> Result<bool, BuilderError> {
-    match env::var("NIXCACHE_REQUIRE_PRIVATE") {
-        Err(env::VarError::NotPresent) => Ok(false),
-        Ok(ref v) if v == "true" => Ok(true),
-        Ok(ref v) if v == "false" => Ok(false),
-        _ => Err(invalid("NIXCACHE_REQUIRE_PRIVATE must be true or false")),
-    }
-}
 
 pub async fn run_retained_gc(
     args: &GcArgs,
     repo: &str,
     registry: &str,
     credentials: impl Into<RegistryCredentials>,
+    ctx: &Inputs,
 ) -> Result<(), BuilderError> {
     let started = Instant::now();
     let mut report = GcReport::new(args.report_format, args.report_file.as_deref())?;
     if args.report_format == GcReportFormat::Human {
-        report.emit(json!({"event":"started", "retentionDays":args.retention_days, "snapshotRetentionDays":args.snapshot_retention_days, "dryRun":args.dry_run}));
+        report.emit(json!({"event":"started", "retentionDays":args.retention_days, "snapshotRetentionDays":args.snapshot_retention_days, "dryRun":args.mode==GcMode::DryRun}));
     }
-    let result = retained_gc(args, repo, registry, credentials.into(), &mut report).await;
+    let result = retained_gc(args, repo, registry, credentials.into(), &mut report, ctx).await;
     if args.report_format == GcReportFormat::Human {
         Progress::gc_stdout().message(&format!(
             "回收{}：总用时 {:.3} 秒",
@@ -67,10 +58,12 @@ async fn retained_gc(
     registry: &str,
     credentials: RegistryCredentials,
     output: &mut GcReport,
+    ctx: &Inputs,
 ) -> Result<(), BuilderError> {
-    if args.max_deletions == 0 {
-        return Err(invalid("回收上限必须为正"));
-    }
+    let max_deletions = args
+        .max_deletions
+        .ok_or_else(|| invalid("缺少回收上限"))?
+        .get();
     let days = args
         .retention_days
         .ok_or_else(|| invalid("缺少产物保留天数"))?;
@@ -81,11 +74,13 @@ async fn retained_gc(
     let now = publication_time();
     let cutoff = retention_cutoff(now, days)?;
     let snapshot_cutoff = retention_cutoff(now, snapshot_days)?;
-    let oci = create_tokio_reqwest_client(registry, repo, credentials, true, Default::default())?;
+    let key = ctx.public_key()?.to_owned();
+    let oci = create_tokio_reqwest_client(registry, repo, credentials, true, ctx.transport())?;
     check_scheduling(&oci).await?;
-    let key = trust(None).await?;
     let progress = if args.report_format == GcReportFormat::Human {
-        Progress::gc_stdout().with_transport(oci.transport().clone())
+        Progress::gc_stdout()
+            .with_file(ctx.progress_file.clone())
+            .with_transport(oci.transport().clone())
     } else {
         Progress::default()
     };
@@ -162,9 +157,9 @@ async fn retained_gc(
         json!({"policy":"last-uploaded","retentionDays":days,"snapshotRetentionDays":snapshot_days,
         "expiredEntries":paths.len(),"expiredPaths":paths,"candidateNarVersions":plan.paths.len(),
         "eligibleCompressedBytes":size, "candidateSnapshots":plan.history.len(),
-        "dryRun":args.dry_run,"maxDeletions":args.max_deletions}),
+        "dryRun":args.mode==GcMode::DryRun,"maxDeletions":args.max_deletions}),
     );
-    if args.dry_run {
+    if args.mode == GcMode::DryRun {
         return Ok(());
     }
     // 即使路径尚有引用，删除历史版本前也要先保存对应批次的校正结果，以便中断后重试。
@@ -182,15 +177,8 @@ async fn retained_gc(
             .await?;
         output.emit(json!({"event":"indexCommitted","expiredEntries":paths.len()}));
     }
-    plan.reclaim(
-        &oci,
-        &key,
-        production,
-        args.max_deletions,
-        output,
-        &progress,
-    )
-    .await
+    plan.reclaim(&oci, &key, production, max_deletions, output, &progress)
+        .await
 }
 
 pub(crate) fn invalid(details: &str) -> BuilderError {

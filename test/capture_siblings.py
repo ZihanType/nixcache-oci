@@ -19,7 +19,7 @@ def store_hash(path):
     return Path(path).name[:32]
 
 
-def check_siblings(binary, env, check, packages, tags, blobs):
+def check_siblings(cli, env, check, packages, tags, blobs):
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         writer = root / "writer"
@@ -27,14 +27,14 @@ def check_siblings(binary, env, check, packages, tags, blobs):
         key, secret = signing_keys(env, root)
         identity = root / "input"
         identity.write_text("private-input-siblings")
-        env.update(GITHUB_ACTIONS="true", NIXCACHE_INPUT_ID_FILE=str(identity),
-                   NIXCACHE_INPUT_ID=identity.read_text(), NIXCACHE_PUBLIC_KEY=key,
-                   NIXCACHE_SIGNING_KEY_FILE=secret)
+        env.update(GITHUB_ACTIONS="true", INPUT_ID_FILE=str(identity),
+                   PUBLIC_KEY=key,
+                   SIGNING_KEY_FILE=secret)
 
         def nix(*args):
             return subprocess.check_output(["nix", *args], env=env, text=True, timeout=NIX_TIMEOUT)
 
-        system = env["NIXCACHE_SYSTEM"] = nix("eval", "--raw", "--impure", "--expr", "builtins.currentSystem")
+        system = env["SYSTEM"] = nix("eval", "--raw", "--impure", "--expr", "builtins.currentSystem")
         expr = """builtins.derivation {
           name = "private-multi";
           system = builtins.currentSystem;
@@ -48,7 +48,7 @@ def check_siblings(binary, env, check, packages, tags, blobs):
         out, lib, dev = (outputs[name] for name in ("out", "lib", "dev"))
         targets = json.loads(nix(*dry, drv + "^out"))
         manifest, report, session, receipt = (root / name for name in ("targets", "report", "session", "receipt"))
-        manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
+        manifest.write_text(json.dumps(dict(repo=env["CACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
             runAttempt=env["GITHUB_RUN_ATTEMPT"], inputId=identity.read_text(), targets=targets)))
         report.write_text(json.dumps(targets))
 
@@ -65,7 +65,7 @@ def check_siblings(binary, env, check, packages, tags, blobs):
 
         initial = tags["cache-index"]
         info = "/" + store_hash(lib) + ".narinfo"
-        with proxy(binary, env, "--build-targets", manifest, "--build-session", session):
+        with proxy(cli, env, "--build-targets", manifest, "--build-session", session):
             realise(lib, "library")
             realise(dev, "unused")
             realise(out, lib, lib)
@@ -82,9 +82,9 @@ def check_siblings(binary, env, check, packages, tags, blobs):
         (root / f"receipt-{system}.json").write_bytes(receipt.read_bytes())
         (root / "reuse-evidence.json").write_text("{}")
         summary = root / "summary"
-        observe = dict(env, NIXCACHE_BUILD_SESSION=str(session), RUNNER_TEMP=str(root),
+        observe = dict(env, RUNNER_TEMP=str(root),
                        GITHUB_STEP_SUMMARY=str(summary))
-        observed = subprocess.run(["node", "actions/capture/sample.mjs"], env=observe, check=True,
+        observed = subprocess.run(["node", "actions/capture/sample.mjs", system, session], env=observe, check=True,
                                   capture_output=True, text=True)
         sample = json.loads((root / "sample.json").read_text())
         assert sample["siblingCandidates"] == [store_hash(lib)]
@@ -93,7 +93,7 @@ def check_siblings(binary, env, check, packages, tags, blobs):
         def capture(name, *, success=False, worker=env):
             case, result = root / f"session-{name}", root / f"receipt-{name}"
             packages.lookups.clear()
-            with proxy(binary, worker, "--build-targets", manifest, "--build-session", case):
+            with proxy(cli, worker, "--build-targets", manifest, "--build-session", case):
                 check("capture", "--build-session", case, "--build-json", report,
                       "--output-receipt", result, success=success)
             if success:
@@ -222,7 +222,7 @@ print(json.dumps(graph))
 
         # 已选的 out 同时引用 bad 和 lib。另一派生的健康根只需 lib，本身无法证明 lib 的归属。
         # 后台拒绝或收尾复用冲突只能阻断 bad 和 out，仍须补传 lib 和健康根。
-        (root / "nixcache").symlink_to(binary)
+        cli.install(root)
         for stage in ("reuse", "rejected"):
             multi = """builtins.derivation {
               name = "private-blocked-@stage@"; system = builtins.currentSystem; builder = "/bin/sh";
@@ -253,7 +253,7 @@ print(json.dumps(graph))
             case = root / f"session-{stage}"
             before = tags.copy()
             packages.lookups.clear()
-            with proxy(binary, env, "--build-targets", manifest, "--build-session", case):
+            with proxy(cli, env, "--build-targets", manifest, "--build-session", case):
                 realise(bad, "bad", target=package)
                 if stage == "rejected":
                     packages.failure = "denied-upload"
@@ -265,7 +265,7 @@ print(json.dumps(graph))
                 realise(library, "library", target=package)
                 realise(blocked, f"{library}\n{bad}", library, bad, target=package)
                 realise(independent, library, library, target=healthy)
-                failure = encrypted_capture_failure(binary, env, case, report, root / f"receipt-{stage}",
+                failure = encrypted_capture_failure(cli, env, case, report, root / f"receipt-{stage}",
                                                     forbidden=(b"siblingCandidates", b"private-blocked"))
             assert failure["stage"] == stage, failure["stage"]
             error, = failure["errors"]

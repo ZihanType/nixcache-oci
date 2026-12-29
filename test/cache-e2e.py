@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 # 临时测试工具不在源码树留下解释器缓存。
 sys.dont_write_bytecode = True
+from fixture_cli import FixtureCli
 from build_notifications import check_build_notifications
 from personal_proxy import check_personal_proxy
 
@@ -80,7 +81,7 @@ class Packages(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         path = unquote(url.path)
         op = self.command
-        if mode == "--personal":
+        if mode in ("--personal", "--personal-auth"):
             self.personal_calls.append((op, path, self.headers.get("Range")))
         if op not in ("HEAD", "GET"):
             writes.append((op, path))
@@ -104,7 +105,7 @@ class Packages(BaseHTTPRequestHandler):
                 if anonymous == "invalid-token":
                     return self.reply(200, {"token": "invalid\nheader"})
                 return self.reply(200, {"token": "anonymous", "expires_in": 120})
-            if mode == "--personal" and b"invalid-pat" in base64.b64decode(self.headers["Authorization"].split(" ")[1]):
+            if mode in ("--personal", "--personal-auth") and b"invalid-pat" in base64.b64decode(self.headers["Authorization"].split(" ")[1]):
                 return self.reply(401)
             if anonymous == "bad-credentials":
                 return self.reply(401)
@@ -285,7 +286,7 @@ class Packages(BaseHTTPRequestHandler):
         if "Range" in self.headers:
             start, end = self.headers["Range"][6:].split("-")
             low, high = int(start), int(end) if end else len(data) - 1
-            if mode == "--personal" and low:
+            if mode in ("--personal", "--personal-auth") and low:
                 if self.failure == "missing-tail":
                     return self.reply(404)
                 if self.failure == "retry-tail":
@@ -301,21 +302,30 @@ class Packages(BaseHTTPRequestHandler):
 
 downloads = []
 command_timeout = 40  # 既有回环正确性检查的单命令保护时间（秒）。
-with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
+with TemporaryDirectory() as credentials, ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "NIXCACHE_", "GH_"))}
+    cli = FixtureCli(binary, server.server_port, credentials)
+    fixture_fields = {
+        "ARTIFACT_KEY", "BUILD_SESSION", "BUILD_TARGETS", "BUILD_TARGETS_SHA256_FILE", "CACHE_REPO",
+        "CACHE_TOKEN", "EXPECT_SYSTEMS", "INPUT_ID_FILE", "OBSERVE", "OPERATIONS", "PORT", "PRIVATE_METRICS",
+        "PUBLIC_KEY", "RECEIPT_ATTEMPTS", "SIGNING_KEY", "SIGNING_KEY_FILE", "SYSTEM", "TEST_VAULT",
+        "UPLOAD_JOURNAL", "UPSTREAM",
+    }
+    env = {k: v for k, v in os.environ.items()
+           if k not in fixture_fields and not k.startswith(("GITHUB_", "NIXCACHE_", "GH_", "RUNNER_"))}
     # 隔离 Store 要保留无根的中间结果直至收尾，不能沿用宿主磁盘的自动回收阈值。
-    env.update(NIXCACHE_BIN=binary,
-               NIXCACHE_TEST_GHCR_PORT=str(server.server_port), NIXCACHE_REPO="fixture/" + name.split("/")[0],
-               NIXCACHE_REQUIRE_PRIVATE="true", GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
-               GITHUB_TOKEN="fixture", GITHUB_REPOSITORY_OWNER="fixture", GITHUB_ACTOR="fixture",
+    env.update(CACHE_REPO="fixture/" + name.split("/")[0], GITHUB_REPOSITORY="fixture/ci",
+               GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1", GITHUB_JOB="build",
+               RUNNER_NAME="fixture-runner", RUNNER_OS="Linux", RUNNER_ARCH="X64",
+               GITHUB_REPOSITORY_OWNER="fixture", GITHUB_ACTOR="fixture",
                NIX_CONFIG=env.get("NIX_CONFIG", "") + "\nexperimental-features = nix-command flakes\nsubstituters =\nmin-free = 0\n")
 
-    def check(*args, success=True, stdout=False):
-        proc = subprocess.run([binary, *args], env=env, capture_output=True, text=True, timeout=command_timeout)
+    def check(*args, success=True, stdout=False, worker=None):
+        worker = env if worker is None else worker
+        proc = subprocess.run(cli(worker, *args), env=worker, capture_output=True, text=True, timeout=command_timeout)
         assert (proc.returncode == 0) == success, (args, proc.stderr, proc.stdout)
         assert proc.returncode >= 0
-        if env.get("GITHUB_ACTIONS") == "true":
+        if worker.get("GITHUB_ACTIONS") == "true":
             output = proc.stderr + proc.stdout
             assert "sha256:" not in output and "private-input" not in output, "公开输出包含私有信息"
         return proc.stdout if stdout else proc.stderr
@@ -326,30 +336,30 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     if mode == "--ghcr-snapshot":
         from ghcr_snapshot import check_snapshot
         check("init")
-        check_snapshot(binary, env, check, Packages, blobs, tags, manifests, writes, registry_reads)
+        check_snapshot(cli, env, check, Packages, blobs, tags, manifests, writes, registry_reads)
         server.shutdown()
         sys.exit(0)
     if mode == "--rebuild":
         from rebuild import check_rebuild
         check("init")
-        check_rebuild(binary, env, check, Packages, blobs, writes, tags, manifests, ids, registry_reads, created)
+        check_rebuild(cli, env, check, Packages, blobs, writes, tags, manifests, ids, registry_reads, created)
         server.shutdown()
         sys.exit(0)
     if mode == "--isolation":
         from publication import check_publication
         check("init")
-        check_publication(binary, env, check, Packages, writes, tags, manifests, registry_reads, blobs)
+        check_publication(cli, env, check, Packages, writes, tags, manifests, registry_reads, blobs)
         server.shutdown()
         sys.exit(0)
     if mode == "--publication":
         from publication import check_publication
         check("init")
-        check_publication(binary, env, check, Packages, writes, tags, manifests, registry_reads)
+        check_publication(cli, env, check, Packages, writes, tags, manifests, registry_reads)
         server.shutdown()
         sys.exit(0)
     if mode == "--build-notifications":
         check("init")
-        check_build_notifications(binary, env, check, tags, registry_reads)
+        check_build_notifications(cli, env, check, tags, registry_reads)
         server.shutdown()
         sys.exit(0)
     if mode == "--stream-pressure":
@@ -357,62 +367,86 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
         command_timeout = 180
         from streaming import check_pressure
         check("init")
-        check_pressure(binary, env, check, Packages, tags)
+        check_pressure(cli, env, check, Packages, tags)
         server.shutdown()
         sys.exit(0)
     if mode == "--stream-faults":
         from streaming import check_faults
         check("init")
-        check_faults(binary, env, Packages, writes)
+        check_faults(cli, env, Packages, writes)
         server.shutdown()
         sys.exit(0)
     if mode == "--capture-query":
         from streaming import check_capture_query
         check("init")
-        check_capture_query(binary, env, check, tags)
+        check_capture_query(cli, env, check, tags)
         server.shutdown()
         sys.exit(0)
     if mode == "--capture-order":
         from streaming import check_order
         check("init")
-        check_order(binary, env, check, registry_reads)
+        check_order(cli, env, check, registry_reads)
         server.shutdown()
         sys.exit(0)
     if mode == "--capture-siblings":
         from capture_siblings import check_siblings
         check("init")
-        check_siblings(binary, env, check, Packages, tags, blobs)
+        check_siblings(cli, env, check, Packages, tags, blobs)
         server.shutdown()
         sys.exit(0)
     if mode == "--stream-proofs":
         from streaming import check_proofs
         check("init")
-        check_proofs(binary, env, check, Packages, tags, registry_reads)
+        check_proofs(cli, env, check, Packages, tags, registry_reads)
         server.shutdown()
         sys.exit(0)
     if mode == "--streaming":
         from streaming import check_streaming
         check("init")
-        check_streaming(binary, env, downloads, Packages, tags, manifests, blobs, registry_reads)
+        check_streaming(cli, env, downloads, Packages, tags, manifests, blobs, registry_reads)
         server.shutdown()
         sys.exit(0)
     if mode == "--retention":
         from retention import check_retention
         check("init")
-        check_retention(binary, env, check, Packages, writes, tags, manifests, created)
+        check_retention(cli, env, check, Packages, writes, tags, manifests, created)
         server.shutdown()
         sys.exit(0)
-    if mode == "--personal":
+    if mode in ("--personal", "--personal-auth"):
         check("init")
         writes.clear()
-        check_personal_proxy(binary, env, check, writes, Packages, registry_reads, tags, blobs)
+        check_personal_proxy(cli, env, check, writes, Packages, registry_reads, tags, blobs,
+                             auth_only=mode == "--personal-auth")
         assert not writes
         server.shutdown()
         sys.exit(0)
     assert mode == "--package-only", mode
+    # 环境不能补全缺参、切换缓存目标或改变危险操作的模式。未知选项仍须拒绝。
+    env.update(NIXCACHE_REPO="fixture/ambient", GITHUB_TOKEN=cli.token,
+               PUBLIC_KEY="fixture-1:" + base64.b64encode(bytes(range(32))).decode(),
+               NIXCACHE_PUBLIC_KEY="ambient", NIXCACHE_TEST_GHCR_PORT="1",
+               NIXCACHE_REGISTRY="example.invalid", NIXCACHE_DRY_RUN="true",
+               NIXCACHE_RETENTION_DAYS="3", NIXCACHE_SNAPSHOT_RETENTION_DAYS="7",
+               NIXCACHE_MAX_DELETIONS="100")
     for args in [
-        ("gc", "--check-permissions"),
-        ("gc", "--dry-run", "--retention-days", "3", "--snapshot-retention-days", "7"),
+        ("init", "--github-token-file", cli.token_file),
+        ("init", "--repo", env["CACHE_REPO"]),
+        ("init", "--repo", env["CACHE_REPO"], "--github-token-file", cli.token_file, "--unknown"),
+    ]:
+        failure = subprocess.run([binary, "--test-ghcr-port", cli.port, *args],
+                                 env=env, capture_output=True, timeout=command_timeout)
+        assert failure.returncode > 0 and not writes
+    for args in [
+        ("gc", "--max-deletions", "100", "--retention-days", "3", "--snapshot-retention-days", "7"),
+        ("gc", "--mode", "apply", "--retention-days", "3", "--snapshot-retention-days", "7"),
+        ("gc", "--mode", "apply", "--max-deletions", "100", "--snapshot-retention-days", "7"),
+        ("gc", "--mode", "apply", "--max-deletions", "100", "--retention-days", "3"),
+    ]:
+        check(*args, success=False)
+        assert not writes and not registry_reads
+    for args in [
+        ("gc", "--mode", "check-permissions"),
+        ("gc", "--mode", "dry-run", "--max-deletions", "100", "--retention-days", "3", "--snapshot-retention-days", "7"),
         ("delete-package", "--confirm"),
     ]:
         check(*args, success=False)
@@ -453,6 +487,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     assert ("GET", "manifests/cache-index") in registry_reads
     writes.clear()
     check("init")
+    plan = json.loads(check("gc", "--mode", "dry-run", "--max-deletions", "5", "--retention-days", "6",
+                            "--snapshot-retention-days", "7", stdout=True))
+    assert plan["dryRun"] and plan["maxDeletions"] == 5 and plan["retentionDays"] == 6
+    assert plan["snapshotRetentionDays"] == 7 and plan["candidateNarVersions"] == 0
+    # 运行身份必须与当前作业一致，旧业务变量不参与交叉校验。
+    worker = dict(env, GITHUB_ACTIONS="true", GITHUB_REPOSITORY="fixture/ci")
+    error = check("init", "--run-id", "124", worker=worker, success=False)
+    assert "当前作业" in error
     for layer in layers:
         content = blobs.pop(layer["digest"])
         check("init", success=False)
@@ -462,15 +504,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     anonymous = "readable"
     assert "匿名" in check("init", success=False)
     # 启用后匿名权限可能改变。重新检查未通过时，连 GC 的权限探测也不能写入。
-    assert "匿名" in check("gc", "--check-permissions", success=False)
+    assert "匿名" in check("gc", "--mode", "check-permissions", success=False)
     assert not writes
     for anonymous in ("bad-api", "bad-credentials", "unknown", "no-challenge", "unavailable", "invalid-token"):
         error = check("init", success=False)
         assert "secret-credentials" not in error and "/nix/store" not in error, error
         assert not writes
     anonymous = "denied"
-    env["NIXCACHE_REQUIRE_PRIVATE"] = "true"
-    delete = ("delete-package", "--repo", env["NIXCACHE_REPO"])
+    delete = ("delete-package", "--repo", env["CACHE_REPO"])
     # 包名相同不足以核实归属。返回的登录名和类型必须与目标和 API 路由匹配。
     owner = package["owner"]
     for wrong in (None, {**owner, "login": "another"}, {**owner, "type": "Organization"}):
@@ -503,10 +544,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     tags[marker] = saved
     with TemporaryDirectory() as tmp:
         journal = Path(tmp) / "unexpected-upload.jsonl"
-        env["NIXCACHE_UPLOAD_JOURNAL"] = str(journal)
-        preview = json.loads(check(*delete, "--dry-run", stdout=True))
+        preview = json.loads(check(*delete, "--dry-run", "--upload-journal", journal, stdout=True))
         assert not journal.exists()
-        del env["NIXCACHE_UPLOAD_JOURNAL"]
     assert preview["target"] == f"ghcr.io/{repo}" and preview["owner"] == owner
     assert preview["versions"] == 3 and preview["tags"] == 2
     assert preview["versionsById"] == {"1": [marker], "2": ["cache-index"], "100": []}
@@ -548,4 +587,4 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Packages) as server:
     check(*confirm)
     assert not writes and list(tags) == [marker]
     server.shutdown()
-    print("缓存包私有性、删包预览与原名重建检查通过。")
+    print("缓存包私有性、回收预览、删包确认与原名重建检查通过。")

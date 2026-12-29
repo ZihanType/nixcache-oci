@@ -1,9 +1,7 @@
 """隔离 Nix Store、双平台真实加密回执与回环 GHCR。"""
-import base64
 import copy
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -12,7 +10,7 @@ from tempfile import TemporaryDirectory, mkdtemp
 from streaming import proxy, signing_keys
 
 
-def check_publication(binary, env, check, packages, writes, tags, manifests, reads, isolation=None):
+def check_publication(cli, env, check, packages, writes, tags, manifests, reads, isolation=None):
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         identity = root / "input"
@@ -20,8 +18,7 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         env.update(NIX_REMOTE=f"local?root={root}/writer")
         key, secret = signing_keys(env, root)
         env.update(GITHUB_ACTIONS="true", GITHUB_REPOSITORY="fixture/ci",
-                   NIXCACHE_INPUT_ID_FILE=str(identity), NIXCACHE_PUBLIC_KEY=key,
-                   NIXCACHE_ARTIFACT_KEY=base64.b64encode(os.urandom(32)).decode())
+                   INPUT_ID_FILE=str(identity), PUBLIC_KEY=key)
 
         def nix(*args):
             return subprocess.check_output(["nix", *args], cwd=root, env=env, text=True, stderr=subprocess.PIPE, timeout=30)
@@ -43,26 +40,26 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
 
         # 核对失败必须发生在交付钩子之前。即使换成另一个已实现的同内容固定输出也不能授权。
         other = expr.replace("private-root", "other-root")
-        guard = dict(env, NIXCACHE_INPUT_ID=identity.read_text(), NIXCACHE_SYSTEM=linux,
-                     NIXCACHE_SIGNING_KEY_FILE=secret)
+        guard = dict(env, SYSTEM=linux,
+                     SIGNING_KEY_FILE=secret)
         for goal in (other, other.replace(f'outputHash = "{sample_hash}";', '')):
             item, = json.loads(nix("build", "--impure", "--offline", "--dry-run", "--json",
                                   "--no-link", "--expr", goal))
             assert item["outputs"]["out"] != path
             item["outputs"]["out"] = path
             manifest = root / "forged"
-            manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=linux,
+            manifest.write_text(json.dumps(dict(repo=env["CACHE_REPO"], system=linux,
                 runId=env["GITHUB_RUN_ID"], runAttempt=env["GITHUB_RUN_ATTEMPT"],
                 inputId=identity.read_text(), targets=[item])))
-            attempt = subprocess.run([binary, "proxy", "--port", "0", "--upstream", "",
-                                      "--build-targets", manifest, "--build-session", root / "denied"],
+            attempt = subprocess.run(cli(guard, "proxy", "--port", "0", "--upstream", "",
+                                      "--build-targets", manifest, "--build-session", root / "denied"),
                                      env=guard, timeout=5, capture_output=True)
             assert attempt.returncode > 0 and not (root / "denied" / "hook").exists()
 
         probe_nonces = set()
 
         def capture(system, failed=False, fixed=None, alias=None, shared_dependency=False, content=None):
-            env.pop("NIXCACHE_RECEIPT_ATTEMPTS", None)
+            env.pop("RECEIPT_ATTEMPTS", None)
             run = Path(mkdtemp(dir=root, prefix=system))
             goal = expr
             expected_path = path
@@ -97,12 +94,12 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
                     plan[0]["outputs"]["out"] = None
             manifest, session = run / "targets", run / "session"
             report, receipt = run / "report", run / "receipt"
-            manifest.write_text(json.dumps(dict(repo=env["NIXCACHE_REPO"], system=system,
+            manifest.write_text(json.dumps(dict(repo=env["CACHE_REPO"], system=system,
                 runId=env["GITHUB_RUN_ID"], runAttempt=env["GITHUB_RUN_ATTEMPT"],
                 inputId=identity.read_text(), targets=plan)))
-            env.update(NIXCACHE_INPUT_ID=identity.read_text(), NIXCACHE_SYSTEM=system)
-            worker = dict(env, NIXCACHE_SIGNING_KEY_FILE=secret, RUNNER_NAME=system)
-            with proxy(binary, worker, "--build-targets", manifest, "--build-session", session):
+            env.update(SYSTEM=system)
+            worker = dict(env, SIGNING_KEY_FILE=secret, RUNNER_NAME=system)
+            with proxy(cli, worker, "--build-targets", manifest, "--build-session", session):
                 if failed:
                     report.write_text(json.dumps({"failedBuild": [plan[0]["drvPath"]]}))
                 else:
@@ -123,7 +120,7 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
             sealed = root / f"receipt-{system}.enc"
             sealed.unlink(missing_ok=True)
             check("artifact", "seal", "receipt", receipt, sealed)
-            del env["NIXCACHE_INPUT_ID"], env["NIXCACHE_SYSTEM"]
+            del env["SYSTEM"]
             assert nonce.strip() not in sealed.read_bytes()
             return captured
 
@@ -132,10 +129,10 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         packages.received_sizes.clear()
         packages.failure = "unavailable-once"
         journal = root / "upload.jsonl"
-        env.update(NIXCACHE_PRIVATE_METRICS="true", NIXCACHE_UPLOAD_JOURNAL=str(journal))
-        env["NIXCACHE_OPERATIONS"] = str(root / "operations.private")
+        env.update(PRIVATE_METRICS="true", UPLOAD_JOURNAL=str(journal))
+        env["OPERATIONS"] = str(root / "operations.private")
         first = capture(linux)
-        del env["NIXCACHE_OPERATIONS"]
+        del env["OPERATIONS"]
         # 首次上传失败恰好触发一次两秒退避，不把准备和重试算作两个失败响应。
         perf = json.loads(subprocess.check_output(["node", "--input-type=module", "-e",
             "import {operations} from './actions/report/performance.mjs';" +
@@ -152,9 +149,9 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
             check("artifact", "seal", "metrics", journal, dest / "metrics.enc")
             journal.unlink()
 
-        env["NIXCACHE_SYSTEM"] = linux
+        env["SYSTEM"] = linux
         seal_metrics("build-" + linux)
-        del env["NIXCACHE_SYSTEM"], env["NIXCACHE_UPLOAD_JOURNAL"]
+        del env["SYSTEM"], env["UPLOAD_JOURNAL"]
         # 在另一个隔离 Store 导入同路径的不同 NAR，双方均由真实 Nix 独立签名。
         writer = env["NIX_REMOTE"]
         other = root / "variant"
@@ -170,7 +167,7 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         env["NIX_REMOTE"] = f"local?root={root}/variant-store"
         nix("copy", "--offline", "--no-check-sigs", "--from", other.as_uri(), "--to", env["NIX_REMOTE"], path)
         conflict = capture(mac)
-        env.update(NIXCACHE_RECEIPT_ATTEMPTS=json.dumps({linux: 1, mac: 1}), NIXCACHE_EXPECT_SYSTEMS=systems)
+        env.update(RECEIPT_ATTEMPTS=json.dumps({linux: 1, mac: 1}), EXPECT_SYSTEMS=systems)
         writes.clear()
         check("publication", "prepare", "--receipts-dir", root, "--output", root / "conflict",
               "--reason", "regular", "--round", "1", success=False)
@@ -181,18 +178,18 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         assert conflict["capture"]["private"][root_hash]["entry"]["nar_digest"] != first["capture"]["private"][root_hash]["entry"]["nar_digest"]
         assert second["capture"]["private"][root_hash]["staged"]
         assert first["capture"]["probe"] != second["capture"]["probe"]
-        env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps({linux: 1, mac: 1})
-        env["NIXCACHE_EXPECT_SYSTEMS"] = systems
+        env["RECEIPT_ATTEMPTS"] = json.dumps({linux: 1, mac: 1})
+        env["EXPECT_SYSTEMS"] = systems
         plan, record = root / "plan.enc", root / "snapshot.enc"
         writes.clear()
-        env["NIXCACHE_UPLOAD_JOURNAL"] = str(journal)
+        env["UPLOAD_JOURNAL"] = str(journal)
         packages.received_sizes.clear()
         check("publication", "prepare", "--receipts-dir", root, "--output", plan,
               "--reason", "regular", "--round", "1")
         assert b"private-input" not in plan.read_bytes() and tags["cache-index"] == before
         check("publication", "commit", "--input", plan, "--output", record, "--round", "1")
         seal_metrics("publish")
-        del env["NIXCACHE_PRIVATE_METRICS"], env["NIXCACHE_UPLOAD_JOURNAL"]
+        del env["PRIVATE_METRICS"], env["UPLOAD_JOURNAL"]
         overhead = sum(packages.received_sizes)
         report = root / "uploads.json"
         check("metrics", "--directory", metrics, "--output", report)
@@ -214,30 +211,30 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         historic = tags["cache-index"]
         assert historic != before
         assert sum(op == "PUT" and url.endswith("/manifests/cache-index") for op,url in writes) == 1
-        with proxy(binary, env) as (_, query):
+        with proxy(cli, env) as (_, query):
             for body in (first, second):
                 assert all(query(h + ".narinfo") == 200 for h in body["capture"]["private"])
 
-        def restore(artifact, attempt):
+        def restore(artifact, attempt, *clock):
             return json.loads(check("snapshot", "restore", "--input", artifact,
-                                    "--round", str(attempt), stdout=True))
+                                    "--round", str(attempt), *clock, stdout=True))
 
         frozen = restore(record, 1)
         assert frozen["level"] == "full" and frozen["reason"] == "bootstrap"
         assert frozen["complete"] and frozen["changed"] == frozen["privatePaths"] == 3
         assert frozen["attempts"] == {mac: 1, linux: 1}
         assert frozen["frozenAt"] > 0
-        def verify(artifact, attempt, success=True):
+        def verify(artifact, attempt, success=True, *clock):
             reads.clear()
             writes.clear()
             stats = check("snapshot", "verify", "--input", artifact, "--round",
-                          str(attempt), stdout=True, success=success)
+                          str(attempt), *clock, stdout=True, success=success)
             assert not writes and ("GET", "manifests/cache-index") not in reads
             return json.loads(stats) if stats else None
 
         if isolation is not None:
             from isolation import check_isolation
-            return check_isolation(binary, env, check, packages, isolation, writes, tags, manifests,
+            return check_isolation(cli, env, check, packages, isolation, writes, tags, manifests,
                                    root, secret, first, record, capture, linux, restore)
         full = verify(record, 1)
         assert ("GET", "manifests/" + historic) in reads
@@ -254,7 +251,7 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         check("publication", "recover", "--input", plan, "--output", recovered, "--round", "1")
         assert not writes and restore(recovered, 1) == frozen
         def prepare(attempt, attempts, name, success=True):
-            env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps(attempts)
+            env["RECEIPT_ATTEMPTS"] = json.dumps(attempts)
             destination = root / name
             check("publication", "prepare", "--receipts-dir", root, "--output", destination,
                   "--reason", "regular", "--round", str(attempt), success=success)
@@ -265,7 +262,7 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         writes.clear()
         prepare(2, {mac: 1}, "only-previous", False)
         prepare(2, {linux: 2, mac: 1}, "rejected-rerun", False)
-        env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps({linux: 1, mac: 1})
+        env["RECEIPT_ATTEMPTS"] = json.dumps({linux: 1, mac: 1})
         assert not writes and tags["cache-index"] == historic and restore(record, 1) == frozen
         third = capture(linux)
         assert not third["capture"]["private"][root_hash]["staged"]
@@ -298,12 +295,12 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         assert stats["manifestChecks"] == stats["blobChecks"] == stats["archives"] == 1
         assert stats["privatePaths"] == 2 and stats["streamBytes"] == 0
         assert not any(root_hash in url or root_entry["entry"]["nar_digest"] in url for _, url in reads)
-        env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps({mac:1, linux:1})
+        env["RECEIPT_ATTEMPTS"] = json.dumps({mac:1, linux:1})
         assert verify(record, 1, False)["faults"]["missing"] == 1
         manifests[root_entry["manifest_digest"]] = root_manifest
         assert verify(record, 1)["proxyBytes"] == full["proxyBytes"]
         assert ("GET", "manifests/" + historic) in reads
-        env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps({linux:2, mac:1})
+        env["RECEIPT_ATTEMPTS"] = json.dumps({linux:2, mac:1})
 
         # 发布重试只能补写原始记录，历史清单缺失时不能重新续期。
         saved = root / "partial-retry.enc"
@@ -311,7 +308,7 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         writes.clear()
         check("publication", "recover", "--input", partial, "--output", saved, "--round", "2")
         assert not writes and restore(saved, 2) == result
-        env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps({mac:1, linux:1})
+        env["RECEIPT_ATTEMPTS"] = json.dumps({mac:1, linux:1})
         writes.clear()
         recovered_again = root / "again.enc"
         check("publication", "recover", "--input", plan, "--output", recovered_again, "--round", "1")
@@ -345,9 +342,9 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
             raw = root / "repacked"
             raw.write_text(json.dumps(forged))
             sealed.unlink()
-            env.update(GITHUB_RUN_ATTEMPT="2", NIXCACHE_INPUT_ID=identity.read_text(), NIXCACHE_SYSTEM=linux)
+            env.update(GITHUB_RUN_ATTEMPT="2", SYSTEM=linux)
             check("artifact", "seal", "receipt", raw, sealed)
-            del env["NIXCACHE_INPUT_ID"], env["NIXCACHE_SYSTEM"]
+            del env["SYSTEM"]
             env["GITHUB_RUN_ATTEMPT"] = "3"
             prepare(3, {linux: 2}, fault, False)
         sealed.write_bytes(original)
@@ -373,7 +370,7 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         assert result["manifestChecks"] == result["blobChecks"] == 3
         assert result["streamBytes"] == 0 and result["archives"] == 2
         packages.official.clear()
-        with proxy(binary, env) as (_, query):
+        with proxy(cli, env) as (_, query):
             for h in dependency_only["capture"]["private"]:
                 assert query(h + ".narinfo") == 200
             assert query(official_hash + ".narinfo") == 404
@@ -427,13 +424,11 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         mixed = verify(record5, 5)
         assert mixed["level"] == "incremental" and mixed["manifestChecks"] == 3
         assert reads.count(("GET", "blobs/" + stored_bytes)) == 1 and mixed["streamBytes"] > 0
-        env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps({linux: 4, mac: 4})
+        env["RECEIPT_ATTEMPTS"] = json.dumps({linux: 4, mac: 4})
         # 测试工具的时钟只前移验收，不改提交时间，拒绝满 24 小时的原快照。
-        env["NIXCACHE_TEST_VERIFY_AT"] = str(result["frozenAt"] + 24 * 3600 - 1)
-        assert restore(record4, 4)["frozenAt"] == result["frozenAt"]
-        env["NIXCACHE_TEST_VERIFY_AT"] = str(result["frozenAt"] + 24 * 3600)
-        assert verify(record4, 4, False) is None and not reads
-        del env["NIXCACHE_TEST_VERIFY_AT"]
+        expires = result["frozenAt"] + 24 * 3600
+        assert restore(record4, 4, "--test-verify-at", str(expires - 1))["frozenAt"] == result["frozenAt"]
+        assert verify(record4, 4, False, "--test-verify-at", str(expires)) is None and not reads
         # 同一路径与压缩正文，仅附加签名不同。让无标签清单排在前面，重建后完整验收仍应通过。
         env["GITHUB_RUN_ATTEMPT"] = "6"
         alias = "extra-signature"
@@ -457,7 +452,7 @@ def check_publication(binary, env, check, packages, writes, tags, manifests, rea
         check("rebuild-index")
         for system in (mac, linux):
             capture(system, alias=alias)
-        env["NIXCACHE_RECEIPT_ATTEMPTS"] = json.dumps({linux:6, mac:6})
+        env["RECEIPT_ATTEMPTS"] = json.dumps({linux:6, mac:6})
         check("publication", "prepare", "--receipts-dir", root, "--output", root / "plan6",
               "--reason", "rollout", "--round", "6")
         check("publication", "commit", "--input", root / "plan6", "--output", root / "record6", "--round", "6")

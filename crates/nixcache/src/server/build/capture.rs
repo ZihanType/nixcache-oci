@@ -18,7 +18,7 @@ use nixcache_core::{
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
-use serde_json::to_vec;
+use serde_json::{from_slice, to_vec};
 use tempfile::tempdir;
 use time::UtcDateTime;
 use tokio::{io::AsyncReadExt, net::UnixStream, process::Command, time::timeout};
@@ -36,16 +36,14 @@ use super::{
 };
 use crate::{
     artifact::private_file,
-    env::Env,
+    inputs::Inputs,
     nix::{
         ClosureEngine, NixCli, STORE_PATH_BATCH_SIZE,
         diagnostic::{Cause, Failures, Group},
         exporter::ExportPhase,
         filter::NixPathInfoItem,
     },
-    receipt::{
-        Capture, CaptureMode, Submission, attempt, content, official_signature, verify_private,
-    },
+    receipt::{Capture, CaptureMode, Submission, content, official_signature, verify_private},
 };
 
 fn save(path: &Path, bytes: &[u8]) -> Result<(), ProxyError> {
@@ -55,7 +53,21 @@ fn save(path: &Path, bytes: &[u8]) -> Result<(), ProxyError> {
 }
 
 // 状态 1 表示已生成完整回执，2 表示失败图没有已实现的产物，其余情况一律失败。
-pub async fn capture(dir: &Path, report: &Path, output: &Path) -> Result<(), ProxyError> {
+pub async fn capture(
+    dir: &Path,
+    report: &Path,
+    output: &Path,
+    system: &str,
+    repo: &str,
+    ctx: &Inputs,
+) -> Result<(), ProxyError> {
+    let (Some(input), Some(run), Some(attempt)) = (
+        ctx.input().map_err(|_| BuildSession)?,
+        ctx.run_id,
+        ctx.run_attempt,
+    ) else {
+        return Err(BuildSession);
+    };
     if output.exists() {
         return Err(BuildSession);
     }
@@ -69,10 +81,22 @@ pub async fn capture(dir: &Path, report: &Path, output: &Path) -> Result<(), Pro
         .map_err(|_| BuildSession)?;
     // 包含排空和全部漏传归档，沿用整轮汇总作业的 90 分钟上限。
     match timeout(Duration::from_mins(90), socket.read_u8()).await {
-        Ok(Ok(1)) => save(
-            output,
-            &read(dir.join("receipt.json")).map_err(|_| BuildSession)?,
-        ),
+        Ok(Ok(1)) => {
+            let bytes = read(dir.join("receipt.json")).map_err(|_| BuildSession)?;
+            let submission: Submission = from_slice(&bytes).map_err(|_| BuildSession)?;
+            let receipt = &submission.receipt;
+            let origin = receipt.origin.as_ref().ok_or(BuildSession)?;
+            if receipt.system.as_str() != system
+                || !receipt.repo.eq_ignore_ascii_case(repo)
+                || origin.run_id != Some(run)
+                || origin.run_attempt != Some(attempt)
+                || submission.capture.input.as_ref() != Some(&input)
+                || submission.capture.attempt != Some(attempt)
+            {
+                return Err(BuildSession);
+            }
+            save(output, &bytes)
+        }
         Ok(Ok(2)) => {
             save(&dir.join("empty"), b"empty\n")?;
             println!("本平台没有可发布的构建产物");
@@ -596,9 +620,9 @@ async fn complete(
         return Ok(2);
     }
     failure.stage = "probe";
-    let run = Env::parse("GITHUB_RUN_ID").ok_or(BuildSession)?;
-    let attempt = attempt().map_err(|_| BuildSession)?.ok_or(BuildSession)?;
-    let system = SystemArch::from(Env::get("NIXCACHE_SYSTEM").ok_or(BuildSession)?.as_str());
+    let run = uploader.origin.run_id.ok_or(BuildSession)?;
+    let attempt = uploader.origin.run_attempt.ok_or(BuildSession)?;
+    let system = uploader.system;
     let probe = probe(system, run, attempt).await?;
     if !selection.paths.insert(probe.clone()) {
         return Err(BuildSession);
@@ -621,7 +645,7 @@ async fn complete(
     let mut capture = Capture {
         build_json_mode: CaptureMode::BuildClosure,
         partial: scope.partial,
-        input: Env::get("NIXCACHE_INPUT_ID"),
+        input: Some(uploader.input.clone()),
         attempt: Some(attempt),
         roots: scope.roots,
         paths,
@@ -657,7 +681,7 @@ async fn complete(
     failure.stage = "receipt";
     let receipt = BuildReceipt::new(
         system,
-        Env::get("NIXCACHE_REPO").ok_or(BuildSession)?,
+        uploader.repo.clone(),
         seconds_z(UtcDateTime::now()),
         Some(index.key.clone()),
         outcomes,

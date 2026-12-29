@@ -1,5 +1,5 @@
 use serde_json::{Value, from_str, from_value};
-use tokio::{fs::File, process::Command};
+use tokio::process::Command;
 
 use crate::{
     error::{BuilderError, NixExecError},
@@ -33,21 +33,6 @@ impl NixCli {
         }
 
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-    }
-
-    pub async fn get_own_public_key(&self, signing_key_file: Option<&str>) -> Option<String> {
-        // 附近的 .pub 文件可能来自上一次轮换，必须从实际签名密钥推导公钥。
-        let key = File::open(signing_key_file?).await.ok()?.into_std().await;
-        let output = Command::new("nix")
-            .args(["key", "convert-secret-to-public"])
-            .stdin(key)
-            .output()
-            .await
-            .ok()?;
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
     }
 
     /// 只查询指定路径，供捕获构建依赖和重新读取签名时使用。

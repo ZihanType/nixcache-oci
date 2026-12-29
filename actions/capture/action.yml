@@ -14,9 +14,14 @@ inputs:
     description: 回执所属平台
     required: true
   repo:
-    description: 'Target repository name (owner/repo)'
-    required: false
-    default: ${{ github.repository }}
+    description: 目标缓存仓库 owner/repo
+    required: true
+  observe:
+    description: 记录本阶段的耗时和请求计量
+    default: 'false'
+  build-session:
+    description: 本次代理启动后输出的私有会话目录
+    required: true
 outputs:
   result:
     description: 完整构建 complete、部分构建 partial 或没有可发布产物 empty
@@ -26,7 +31,7 @@ runs:
   steps:
     # Runner 补齐所有声明的输入。下标等于声明数，存在该项就说明多传了输入。
     - name: 拒绝未声明的输入
-      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[5]) != 'null' }}
+      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[7]) != 'null' }}
       shell: bash
       run: |
         echo "::error::Action 收到了未声明的输入，请检查 with 中的参数名。"
@@ -36,57 +41,59 @@ runs:
       shell: bash
       env:
         CACHE_REPO: ${{ inputs.repo }}
-      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
-    - name: Install NixCache Tools
+        INPUTS_PRESENT: ${{ inputs.repo != '' && inputs.artifact-key != '' && inputs.input-id-file != '' && inputs.build-json != '' && inputs.system != '' && inputs.build-session != '' }}
+        OBSERVE: ${{ inputs.observe }}
+      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh" "$OBSERVE"
+    - name: 安装缓存工具
       shell: bash
-      run: |
-        chmod +x "${{ github.action_path }}/../install/install.sh"
-        "${{ github.action_path }}/../install/install.sh"
+      run: bash "$GITHUB_ACTION_PATH/../install/install.sh"
 
     - name: 捕获并上传签名产物
       id: capture
       shell: bash
       env:
+        OBSERVE: ${{ inputs.observe }}
+        BUILD_SESSION: ${{ inputs.build-session }}
         INPUT_ID_FILE: ${{ inputs.input-id-file }}
         BUILD_JSON: ${{ inputs.build-json }}
-        NIXCACHE_SYSTEM: ${{ inputs.system }}
-        NIXCACHE_REPO: ${{ inputs.repo }}
-        NIXCACHE_OUTPUT_RECEIPT: ${{ runner.temp }}/receipt-${{ inputs.system }}.json
-        NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
+        SYSTEM: ${{ inputs.system }}
+        CACHE_REPO: ${{ inputs.repo }}
+        OUTPUT_RECEIPT: ${{ runner.temp }}/receipt-${{ inputs.system }}.json
+        ARTIFACT_KEY: ${{ inputs.artifact-key }}
       run: |
-        set -euo pipefail
-        umask 077
-        [[ "$NIXCACHE_SYSTEM" =~ ^[a-z0-9_]+-[a-z0-9_]+$ ]]
-        NIXCACHE_INPUT_ID=$(cat "$INPUT_ID_FILE")
-        export NIXCACHE_INPUT_ID
-        : "${NIXCACHE_INPUT_ID:?}" "${NIXCACHE_BUILD_SESSION:?}"
-        test ! -e "$NIXCACHE_OUTPUT_RECEIPT"
-        trap 'rm -f "$NIXCACHE_OUTPUT_RECEIPT" "$NIXCACHE_BUILD_SESSION/receipt.json"' EXIT
-        bash "$GITHUB_ACTION_PATH/../private-run.sh" capture nixcache capture --build-session "$NIXCACHE_BUILD_SESSION" --build-json "$BUILD_JSON"
-        if [[ ! -s "$NIXCACHE_OUTPUT_RECEIPT" ]]; then
-          test ! -e "$NIXCACHE_OUTPUT_RECEIPT"
-          grep -qx empty "$NIXCACHE_BUILD_SESSION/empty"
+        source "$GITHUB_ACTION_PATH/../private-run.sh"
+        run_context
+        [[ "$SYSTEM" =~ ^[a-z0-9_]+-[a-z0-9_]+$ ]]
+        test -s "$INPUT_ID_FILE"
+        test -n "$BUILD_SESSION"
+        test ! -e "$OUTPUT_RECEIPT"
+        trap 'rm -f "$OUTPUT_RECEIPT" "$BUILD_SESSION/receipt.json"' EXIT
+        private_run capture nixcache capture --build-session "$BUILD_SESSION" --build-json "$BUILD_JSON" \
+          --output-receipt "$OUTPUT_RECEIPT" --system "$SYSTEM" --input-id-file "$INPUT_ID_FILE" "${context[@]}"
+        if [[ ! -s "$OUTPUT_RECEIPT" ]]; then
+          test ! -e "$OUTPUT_RECEIPT"
+          grep -qx empty "$BUILD_SESSION/empty"
           echo 'result=empty' >> "$GITHUB_OUTPUT"
           exit 0
         fi
-        if [[ "${NIXCACHE_OBSERVE:-}" == true ]]; then
-          env -u NIXCACHE_ARTIFACT_KEY -u NIXCACHE_INPUT_ID node "$GITHUB_ACTION_PATH/../report/stage.mjs" receipt start ||
+        if [[ "$OBSERVE" == true ]]; then
+          node "$GITHUB_ACTION_PATH/../report/stage.mjs" receipt start ||
             echo '::warning::回执加密传输缺少起点。'
         fi
-        nixcache artifact seal receipt "$NIXCACHE_OUTPUT_RECEIPT" "$RUNNER_TEMP/receipt-$NIXCACHE_SYSTEM.enc"
-        jq -er 'if .capture.partial then "result=partial" else "result=complete" end' "$NIXCACHE_OUTPUT_RECEIPT" >> "$GITHUB_OUTPUT"
-        if jq -e '.capture.roots | length == 0' "$NIXCACHE_OUTPUT_RECEIPT" >/dev/null; then
+        protected_command artifact seal receipt "$OUTPUT_RECEIPT" "$RUNNER_TEMP/receipt-$SYSTEM.enc" \
+          --system "$SYSTEM" --input-id-file "$INPUT_ID_FILE" "${context[@]}"
+        jq -er 'if .capture.partial then "result=partial" else "result=complete" end' "$OUTPUT_RECEIPT" >> "$GITHUB_OUTPUT"
+        if jq -e '.capture.roots | length == 0' "$OUTPUT_RECEIPT" >/dev/null; then
           echo '本平台已捕获可用依赖，没有成功根产物可恢复。' >> "$GITHUB_STEP_SUMMARY"
         fi
         if jq -e '.capture as $c | any(($c.restores // {} | to_entries)[];
-          $c.private[.key].entry.nar_digest != .value)' "$NIXCACHE_OUTPUT_RECEIPT" >/dev/null; then
+          $c.private[.key].entry.nar_digest != .value)' "$OUTPUT_RECEIPT" >/dev/null; then
           echo '补传采用新归档身份，旧快照不能据此复验。需重新构建并按新轮次冻结的快照验收。' >> "$GITHUB_STEP_SUMMARY"
         fi
         # 明文回执退出时清理，观测数据必须先独立加密。
-        if [[ "${NIXCACHE_OBSERVE:-}" == true ]]; then
-          unset NIXCACHE_INPUT_ID
-          if ! node "$GITHUB_ACTION_PATH/sample.mjs" ||
-             ! nixcache artifact seal sample "$RUNNER_TEMP/sample.json" "$RUNNER_TEMP/sample-$NIXCACHE_SYSTEM.enc"; then
+        if [[ "$OBSERVE" == true ]]; then
+          if ! node "$GITHUB_ACTION_PATH/sample.mjs" "$SYSTEM" "$BUILD_SESSION" ||
+             ! protected_command artifact seal sample "$RUNNER_TEMP/sample.json" "$RUNNER_TEMP/sample-$SYSTEM.enc" --system "$SYSTEM" "${context[@]}"; then
             echo '::warning::平台复用统计缺失'
           fi
         fi
@@ -103,7 +110,7 @@ runs:
         if-no-files-found: error
 
     - name: 汇总加密传输或失败前的远端请求
-      if: always() && steps.config.outcome == 'success' && env.NIXCACHE_OBSERVE == 'true'
+      if: always() && steps.config.outcome == 'success' && inputs.observe == 'true'
       continue-on-error: true
       shell: bash
       env:

@@ -12,19 +12,22 @@ inputs:
     required: true
   repo:
     description: OCI 命名空间
-    default: ${{ github.repository }}
+    required: true
   public-key:
     description: 独立可信公钥
     required: true
   github-token:
     description: 只读注册表凭据
-    default: ${{ github.token }}
+    required: true
+  observe:
+    description: 记录本阶段的耗时和请求计量
+    default: 'false'
 runs:
   using: composite
   steps:
     # Runner 补齐所有声明的输入。下标等于声明数，存在该项就说明多传了输入。
     - name: 拒绝未声明的输入
-      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[6]) != 'null' }}
+      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[7]) != 'null' }}
       shell: bash
       run: |
         echo "::error::Action 收到了未声明的输入，请检查 with 中的参数名。"
@@ -34,16 +37,18 @@ runs:
       shell: bash
       env:
         CACHE_REPO: ${{ inputs.repo }}
-      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
+        INPUTS_PRESENT: ${{ inputs.repo != '' && inputs.public-key != '' && inputs.github-token != '' && inputs.artifact-key != '' && inputs.round != '' && inputs.receipt-attempts != '' }}
+        OBSERVE: ${{ inputs.observe }}
+      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh" "$OBSERVE"
     - shell: bash
       env:
+        OBSERVE: ${{ inputs.observe }}
         ROUND: ${{ inputs.round }}
-        NIXCACHE_RECEIPT_ATTEMPTS: ${{ inputs.receipt-attempts }}
-        NIXCACHE_REPO: ${{ inputs.repo }}
-        NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
-        NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
-        GITHUB_TOKEN: ${{ inputs.github-token }}
-        GH_TOKEN: ${{ inputs.github-token }}
+        RECEIPT_ATTEMPTS: ${{ inputs.receipt-attempts }}
+        CACHE_REPO: ${{ inputs.repo }}
+        PUBLIC_KEY: ${{ inputs.public-key }}
+        ARTIFACT_KEY: ${{ inputs.artifact-key }}
+        CACHE_TOKEN: ${{ inputs.github-token }}
       run: bash "$GITHUB_ACTION_PATH/download.sh"
     - name: 保存加密诊断
       if: failure() && steps.config.outcome == 'success'

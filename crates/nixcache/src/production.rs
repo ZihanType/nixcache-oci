@@ -56,7 +56,7 @@ pub(crate) struct Prepared {
 pub(crate) fn publication_time() -> UtcDateTime {
     // 仅回环测试可冻结时钟，精确检查截止秒。
     #[cfg(feature = "test-ghcr")]
-    if let Some(at) = Env::parse("NIXCACHE_TEST_TIME") {
+    if let Some(at) = fixtures::get().test_time {
         return UtcDateTime::from_unix_timestamp(at).expect("有效测试时间");
     }
     UtcDateTime::now()
@@ -408,6 +408,9 @@ pub(crate) async fn read_contents<T: OciTransport + Clone>(
         .indexes()
         .decode_root_manifest(manifest, reference)
         .await?;
+    if key.is_none() && (!root.public_key.is_empty() || root.total_entries() != 0) {
+        return Err(invalid("核实现有生产索引需要 --public-key"));
+    }
     if let Some(key) = key
         && (key.is_empty()
             || root.public_key != key && !(root.public_key.is_empty() && root.total_entries() == 0))
@@ -419,11 +422,10 @@ pub(crate) async fn read_contents<T: OciTransport + Clone>(
         .read_ledger(manifest)
         .await?
         .ok_or_else(|| invalid("缺少上传时间账本"))?;
-    if let Some(key) = key {
-        for proof in ledger.missing_content.values() {
-            verify_signature(key, &proof.fingerprint, from_ref(&proof.signature))
-                .ok_or_else(|| invalid("缺失正文的原始签名不符"))?;
-        }
+    for proof in ledger.missing_content.values() {
+        let key = key.ok_or_else(|| invalid("核实缺失正文需要 --public-key"))?;
+        verify_signature(key, &proof.fingerprint, from_ref(&proof.signature))
+            .ok_or_else(|| invalid("缺失正文的原始签名不符"))?;
     }
     let mut entries = HashMap::new();
     let nonempty = root
@@ -437,9 +439,8 @@ pub(crate) async fn read_contents<T: OciTransport + Clone>(
         .buffer_unordered(CONCURRENCY);
     while let Some(payload) = shards.try_next().await? {
         for (hash, entry) in payload.entries {
-            if let Some(key) = key {
-                verify_entry(oci, &hash, &entry, key)?;
-            }
+            let key = key.ok_or_else(|| invalid("核实分片需要 --public-key"))?;
+            verify_entry(oci, &hash, &entry, key)?;
             entries.insert(hash, Arc::new(entry));
         }
     }
@@ -615,7 +616,7 @@ fn official_closure(
 
 #[cfg(feature = "test-ghcr")]
 use {
-    crate::{env::Env, options::SigningKeyArgs},
+    crate::{fixtures, options::SigningKeyArgs},
     nixcache_core::SystemArch,
     nixcache_ghcr::ReqwestTransport,
 };
@@ -624,16 +625,23 @@ use {
 pub async fn fixture(
     oci: &OciClient<ReqwestTransport>,
     signing: &SigningKeyArgs,
+    public_key: &str,
+    system: Option<&str>,
     paths: Vec<String>,
     prepare_only: bool,
 ) -> Result<(), BuilderError> {
     use crate::{
-        nix::{NixCli, ParallelExportConfig, ParallelExporter, official},
-        receipt::{content, trust},
+        nix::{NixCli, ParallelExportConfig, ParallelExporter, official, signing::PathSigner},
+        receipt::content,
     };
 
     let signing_key_file = signing.resolve_signing_key_str();
-    let key = trust(signing_key_file.as_deref()).await?;
+    if let Some(path) = &signing_key_file
+        && PathSigner::load(path).await?.public_key != public_key
+    {
+        return Err(invalid("签名私钥与独立指定的可信公钥不匹配"));
+    }
+    let key = public_key.to_owned();
     check_scheduling(oci).await?;
     let snapshot = Production::load(oci, &key, None).await?;
     let mut observed = HashSet::new();
@@ -660,8 +668,7 @@ pub async fn fixture(
         observed.insert(hash);
     }
     let config = ParallelExportConfig {
-        system: Env::get("NIXCACHE_SYSTEM")
-            .as_deref()
+        system: system
             .map(SystemArch::parse_strict)
             .transpose()?
             .unwrap_or_else(SystemArch::detect_current),

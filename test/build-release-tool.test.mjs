@@ -61,7 +61,7 @@ test('发行依赖回环快照、个人代理与构建验证，测试任务不�
   assert.match(entry, /--ghcr-snapshot[\s\S]+--personal\ncheck_build/);
   assert.match(entry, /check_build\npython3 .*--publication\npython3 .*--retention\npython3 .*--isolation/);
   const gc = readFileSync('actions/gc/action.yml', 'utf8');
-  assert.match(gc, /NIXCACHE_PUBLIC_KEY: .*inputs.public-key/);
+  assert.match(gc, /PUBLIC_KEY: .*inputs.public-key/);
   assert.match(entry, /for suite in build-notifications streaming stream-faults stream-pressure capture-query capture-order stream-proofs/);
   assert.match(job, /cachix\/install-nix-action@/);
   assert.match(job, /name: ghcr-e2e-tools/);

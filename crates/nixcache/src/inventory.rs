@@ -18,11 +18,12 @@ use crate::{
     BuilderError,
     cli::ReadArgs,
     init::check_private_package,
+    inputs::Inputs,
     nix::filter::NixPathInfoItem,
     options::DEFAULT_BASELINE_TAG as TAG,
     production::Production,
-    receipt::{check_entry, content, trust},
-    retention::{invalid, private_required},
+    receipt::{check_entry, content},
+    retention::invalid,
     server::read_index,
 };
 
@@ -36,14 +37,11 @@ pub async fn probe(
     system: &str,
     suffix: &str,
     max_bytes: u64,
+    ctx: &Inputs,
 ) -> Result<(), BuilderError> {
-    let (repo, registry, credentials) = args.oci.authenticated(&args.auth).await?;
-    let oci =
-        create_tokio_reqwest_client(&registry, &repo, credentials, false, Default::default())?;
-    if private_required()? {
-        check_private_package(&oci).await?;
-    }
-    let key = trust(None).await?;
+    let (repo, registry, credentials) = args.oci.authenticated(&args.auth)?;
+    let oci = create_tokio_reqwest_client(&registry, &repo, credentials, false, ctx.transport())?;
+    let key = ctx.public_key()?.to_owned();
     let system = SystemArch::from(system);
     let entries = read_index(&oci, key.clone()).await?;
     let entry = entries
@@ -399,24 +397,26 @@ async fn read(oci: &Client, (kind, id): &Task) -> Result<Option<(u64, Value)>, B
     }
 }
 
-pub async fn run(args: ReadArgs, request_budget: NonZeroUsize) -> Result<(), BuilderError> {
-    let (repo, registry, credentials) = args.oci.authenticated(&args.auth).await?;
+pub async fn run(
+    args: ReadArgs,
+    request_budget: NonZeroUsize,
+    ctx: &Inputs,
+) -> Result<(), BuilderError> {
+    let (repo, registry, credentials) = args.oci.authenticated(&args.auth)?;
     let transport = ReqwestTransport::inventory(request_budget.get()).map_err(OciError::from)?;
-    let oci = OciClient::with_transport(
+    let oci = OciClient::with_reqwest_transport(
         &registry,
         &repo,
         credentials,
         false,
         transport,
-        Default::default(),
+        ctx.transport(),
     )?;
-    if private_required()? {
-        check_private_package(&oci).await?;
-    }
+    check_private_package(&oci).await?;
     let started = timestamp::precise_z(UtcDateTime::now());
     let api = oci.github()?;
     let mut scan = Scan::default();
-    let key = trust(None).await?;
+    let key = ctx.public_key()?.to_owned();
     let initial = match Production::load(&oci, &key, None).await {
         Ok(snapshot) => {
             scan.production(&snapshot)?;
@@ -535,6 +535,8 @@ mod tests {
             let cli = Cli::try_parse_from([
                 "builder",
                 "inventory",
+                "--repo",
+                "owner/repo",
                 "--output",
                 "unused",
                 "--request-budget",

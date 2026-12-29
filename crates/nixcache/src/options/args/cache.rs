@@ -1,8 +1,4 @@
-use std::env;
-
 use clap::Args;
-
-use crate::env::Env;
 
 pub const DEFAULT_UPSTREAM_CACHE: &str = "https://cache.nixos.org";
 pub const DEFAULT_BASELINE_TTL: u64 = 300;
@@ -10,13 +6,10 @@ pub const DEFAULT_BASELINE_TTL: u64 = 300;
 /// 缓存与代理策略参数组
 #[derive(Args, Debug, Clone, Default)]
 pub struct CachePolicyArgs {
-    #[arg(long, help = "Upstream cache URLs [env: NIXCACHE_UPSTREAM]")]
+    #[arg(long, help = "Upstream cache URLs")]
     pub upstream: Option<String>,
 
-    #[arg(
-        long,
-        help = "Baseline index TTL in seconds [env: NIXCACHE_BASELINE_TTL]"
-    )]
+    #[arg(long, help = "Baseline index TTL in seconds")]
     pub baseline_ttl: Option<u64>,
 }
 
@@ -25,7 +18,6 @@ impl CachePolicyArgs {
     pub fn resolve_upstream(&self) -> String {
         self.upstream
             .clone()
-            .or_else(|| env::var("NIXCACHE_UPSTREAM").ok())
             .unwrap_or_else(|| DEFAULT_UPSTREAM_CACHE.to_string())
     }
 
@@ -39,31 +31,25 @@ impl CachePolicyArgs {
 
     /// 解析 Baseline Index TTL（秒）
     pub fn resolve_baseline_ttl(&self) -> u64 {
-        self.baseline_ttl
-            .or_else(|| Env::parse("NIXCACHE_BASELINE_TTL"))
-            .unwrap_or(DEFAULT_BASELINE_TTL)
+        self.baseline_ttl.unwrap_or(DEFAULT_BASELINE_TTL)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::env;
 
     use super::{CachePolicyArgs, DEFAULT_BASELINE_TTL, DEFAULT_UPSTREAM_CACHE};
 
     #[test]
-    fn test_cache_policy_defaults_and_env() {
+    fn explicit_empty_upstream_disables_fallback() {
         let empty = CachePolicyArgs::default();
         assert_eq!(empty.resolve_upstream(), DEFAULT_UPSTREAM_CACHE);
         assert_eq!(empty.resolve_baseline_ttl(), DEFAULT_BASELINE_TTL);
-        unsafe {
-            env::set_var("NIXCACHE_BASELINE_TTL", "600");
-        }
-
-        assert_eq!(empty.resolve_baseline_ttl(), 600);
-
-        unsafe {
-            env::remove_var("NIXCACHE_BASELINE_TTL");
-        }
+        let policy = CachePolicyArgs {
+            upstream: Some(String::new()),
+            baseline_ttl: Some(600),
+        };
+        assert!(policy.resolve_upstream_list().is_empty());
+        assert_eq!(policy.resolve_baseline_ttl(), 600);
     }
 }

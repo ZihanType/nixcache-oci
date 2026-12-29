@@ -1,0 +1,137 @@
+//! 工作流适配器提供的运行信息、信任根和本次命令的观测选项。
+use std::{env, fs, io, path::PathBuf};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use clap::{Args, value_parser};
+use nixcache_ghcr::GhcrConfig;
+
+use crate::options::CliError;
+
+#[derive(Args, Debug, Default)]
+pub struct Inputs {
+    #[arg(long, global = true)]
+    pub expect_systems: Option<String>,
+    #[arg(long, global = true)]
+    pub receipt_attempts: Option<String>,
+    /// 由调用方独立核对的 Nix 签名公钥
+    #[arg(long, global = true)]
+    pub public_key: Option<String>,
+    /// 发起工作流的仓库，区分于缓存包所属仓库
+    #[arg(long, global = true)]
+    pub run_repository: Option<String>,
+    #[arg(long, global=true, value_parser=value_parser!(u64).range(1..))]
+    pub run_id: Option<u64>,
+    #[arg(long, global=true, value_parser=value_parser!(u64).range(1..))]
+    pub run_attempt: Option<u64>,
+    #[arg(long, global = true)]
+    pub job: Option<String>,
+    #[arg(long, global = true)]
+    pub runner_name: Option<String>,
+    #[arg(long, global = true)]
+    pub runner_os: Option<String>,
+    #[arg(long, global = true)]
+    pub runner_arch: Option<String>,
+    #[arg(long, global = true)]
+    pub input_id_file: Option<PathBuf>,
+    #[arg(long, global = true)]
+    pub source_ref_file: Option<PathBuf>,
+    #[arg(long, global = true)]
+    pub metadata_cache_dir: Option<PathBuf>,
+    #[arg(long, global = true)]
+    pub operations: Option<PathBuf>,
+    #[arg(long, global = true)]
+    pub upload_journal: Option<PathBuf>,
+    #[arg(long, global = true)]
+    pub private_metrics: bool,
+    #[arg(long, global = true)]
+    pub progress_file: Option<PathBuf>,
+    #[arg(long, global = true, conflicts_with = "artifact_key_stored")]
+    pub artifact_key_file: Option<PathBuf>,
+    #[arg(long, global = true)]
+    pub artifact_key_stored: bool,
+}
+
+impl Inputs {
+    pub fn transport(&self) -> GhcrConfig {
+        GhcrConfig {
+            metadata_cache_dir: self.metadata_cache_dir.clone(),
+            operations: self.operations.clone(),
+            upload_journal: self.upload_journal.clone(),
+            private_metrics: self.private_metrics,
+            source_repository: self.run_repository.clone(),
+            ..Default::default()
+        }
+    }
+
+    pub fn public_key(&self) -> Result<&str, CliError> {
+        let key = self
+            .public_key
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+            .ok_or(CliError::InvalidInput("缺少 --public-key"))?;
+        let valid = key.split_once(':').is_some_and(|(name, encoded)| {
+            !name.is_empty()
+                && !name.contains(char::is_whitespace)
+                && !name.contains(char::is_control)
+                && STANDARD.decode(encoded).is_ok_and(|raw| raw.len() == 32)
+        });
+        if !valid {
+            return Err(CliError::InvalidInput(
+                "--public-key 需要带名称的 Nix Ed25519 公钥",
+            ));
+        }
+        Ok(key)
+    }
+
+    pub fn validate(&self) -> Result<(), CliError> {
+        // CI 的编号只能来自当前作业，独立修复来源另行传递并与加密附件核对。
+        if in_actions() {
+            for (name, supplied) in [
+                ("GITHUB_REPOSITORY", self.run_repository.clone()),
+                ("GITHUB_RUN_ID", self.run_id.map(|n| n.to_string())),
+                (
+                    "GITHUB_RUN_ATTEMPT",
+                    self.run_attempt.map(|n| n.to_string()),
+                ),
+                ("GITHUB_JOB", self.job.clone()),
+                ("RUNNER_NAME", self.runner_name.clone()),
+                ("RUNNER_OS", self.runner_os.clone()),
+                ("RUNNER_ARCH", self.runner_arch.clone()),
+            ] {
+                if let Some(expected) = supplied
+                    && env::var(name).is_ok_and(|actual| actual != expected)
+                {
+                    return Err(CliError::InvalidInput("显式运行信息与当前作业不符"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn input(&self) -> io::Result<Option<String>> {
+        read_field(&self.input_id_file)
+    }
+    pub(crate) fn source_ref(&self) -> io::Result<Option<String>> {
+        read_field(&self.source_ref_file)
+    }
+}
+
+fn read_field(path: &Option<PathBuf>) -> io::Result<Option<String>> {
+    path.as_ref()
+        .map(|path| {
+            let text = fs::read_to_string(path)?;
+            let field = text.trim();
+            if field.is_empty() || field.contains(['\n', '\r']) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "需要非空单行输入",
+                ));
+            }
+            Ok(field.to_owned())
+        })
+        .transpose()
+}
+
+pub fn in_actions() -> bool {
+    env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+}

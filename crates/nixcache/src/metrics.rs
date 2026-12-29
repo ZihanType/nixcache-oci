@@ -10,7 +10,12 @@ use nixcache_ghcr::ContentDigest;
 use serde_json::{Value, from_slice, json, to_vec_pretty};
 use time::UtcDateTime;
 
-use crate::{BuilderError, artifact::open_metrics, retention::invalid};
+use crate::{
+    BuilderError,
+    artifact::{Run, open_metrics},
+    inputs::Inputs,
+    retention::invalid,
+};
 
 // 单个计量产物最大 16 MiB，损坏的日志不能无限分配内存。
 const JOURNAL_LIMIT: u64 = 16 * 1024 * 1024;
@@ -86,7 +91,14 @@ fn journal(
     (bytes, issues)
 }
 
-pub fn run(directory: &Path, expected: Option<&Path>, output: &Path) -> Result<(), BuilderError> {
+pub fn run(
+    directory: &Path,
+    expected: Option<&Path>,
+    output: &Path,
+    ctx: &Inputs,
+    repo: Option<String>,
+) -> Result<(), BuilderError> {
+    let session = Run::new(ctx, repo, None).map_err(|_| invalid("无法打开计量附件密钥"))?;
     let mut issues = BTreeSet::new();
     let mut names: BTreeMap<String, String> = match expected {
         None => BTreeMap::new(),
@@ -143,7 +155,7 @@ pub fn run(directory: &Path, expected: Option<&Path>, output: &Path) -> Result<(
                     && let Ok(mut data) = fs::read(path)
                 {
                     let (count, problems) = if private {
-                        let Ok(raw) = open_metrics(&name, &mut data) else {
+                        let Ok(raw) = open_metrics(&session, &name, &mut data) else {
                             errors.insert("计量附件认证失败");
                             continue;
                         };

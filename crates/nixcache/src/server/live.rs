@@ -35,7 +35,6 @@ pub(super) enum Evidence {
 pub(super) struct LiveIndex {
     client: Option<OciClient<ReqwestTransport>>,
     pinned: Option<ContentDigest>,
-    personal: bool,
     pub(super) key: String,
     pub(super) baseline: Arc<Entries>,
     current: ArcSwap<Current>,
@@ -111,22 +110,12 @@ impl LiveIndex {
             .is_some_and(|items| items.get(hash) == Some(entry))
     }
 
-    pub(super) async fn open_personal(
-        client: OciClient<ReqwestTransport>,
-        key: String,
-        pinned: Option<ContentDigest>,
-    ) -> Result<Self, ProxyIndexError> {
-        check_package(&client).await?;
-        let mut live = Self::open(client, key, pinned).await?;
-        live.personal = true;
-        Ok(live)
-    }
-
     pub(super) async fn open(
         client: OciClient<ReqwestTransport>,
         key: String,
         pinned: Option<ContentDigest>,
     ) -> Result<Self, ProxyIndexError> {
+        check_package(&client).await?;
         let snapshot = Production::load(&client, &key, pinned.as_ref())
             .await
             .map_err(|error| read_error(&error))?;
@@ -153,7 +142,6 @@ impl LiveIndex {
         pinned: Option<ContentDigest>,
     ) -> Self {
         Self {
-            personal: false,
             client,
             pinned,
             key,
@@ -208,11 +196,9 @@ impl LiveIndex {
         if prior.completed >= started {
             return prior.status.map(|_| prior.entries.len());
         }
-        // 个人代理手动、定时和缺失确认都要复核包。核验和快照共用一次原子切换。
+        // 代理手动、定时和缺失确认都要复核包。核验和快照共用一次原子切换。
         let result = async {
-            if self.personal {
-                check_package(client).await?;
-            }
+            check_package(client).await?;
             // 在合并并发刷新、对外简化错误之前记录实际请求及原始错误链。
             let failures = self.build_health.as_ref().and_then(|h| h.failures.as_ref());
             let observed = failures.map(|f| f.observe(client, "indexRefresh", phase, 0, ""));

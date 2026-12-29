@@ -2,26 +2,20 @@ use std::path::PathBuf;
 
 use clap::Args;
 
-use crate::env::Env;
-
 /// 签名密钥文件参数组
 #[derive(Args, Debug, Clone, Default)]
 pub struct SigningKeyArgs {
-    #[arg(
-        long,
-        help = "Path to signing key file [env: NIXCACHE_SIGNING_KEY_FILE]"
-    )]
+    #[arg(long, help = "Path to signing key file")]
     pub signing_key_file: Option<PathBuf>,
 }
 
 impl SigningKeyArgs {
-    /// 解析签名密钥文件路径（支持 NIXCACHE_SIGNING_KEY_FILE 环境变量）
+    /// 解析签名密钥文件路径
     pub fn resolve_signing_key_file(&self) -> Option<PathBuf> {
         self.signing_key_file
             .as_deref()
-            .and_then(Env::non_empty_path)
+            .filter(|p| !p.as_os_str().is_empty())
             .map(PathBuf::from)
-            .or_else(|| Env::get_path("NIXCACHE_SIGNING_KEY_FILE"))
     }
 
     /// 解析为字符串形式（用于向下游传递）
@@ -33,7 +27,7 @@ impl SigningKeyArgs {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, path::PathBuf};
+    use std::path::PathBuf;
 
     use super::SigningKeyArgs;
 
@@ -49,17 +43,5 @@ mod tests {
             explicit.resolve_signing_key_file(),
             Some(PathBuf::from("/etc/nix/secret.key"))
         );
-
-        unsafe {
-            env::set_var("NIXCACHE_SIGNING_KEY_FILE", "/tmp/env.key");
-        }
-        assert_eq!(
-            empty.resolve_signing_key_file(),
-            Some(PathBuf::from("/tmp/env.key"))
-        );
-
-        unsafe {
-            env::remove_var("NIXCACHE_SIGNING_KEY_FILE");
-        }
     }
 }

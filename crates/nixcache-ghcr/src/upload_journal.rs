@@ -1,6 +1,6 @@
 //! 按 HTTP 客户端实际消费的请求体计量；复用已有 blob 不产生记录，重试分别计量。
 use std::{
-    env, fmt,
+    fmt,
     fs::OpenOptions,
     io::{self, Write},
     path::Path,
@@ -25,6 +25,7 @@ struct Inner {
     output: Mutex<Box<dyn Write + Send>>,
     prefix: String,
     sequence: AtomicU64,
+    private_metrics: bool,
 }
 impl fmt::Debug for UploadJournal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -32,7 +33,7 @@ impl fmt::Debug for UploadJournal {
     }
 }
 impl UploadJournal {
-    pub(super) fn open(path: &Path) -> io::Result<Self> {
+    pub(super) fn open(path: &Path, private_metrics: bool) -> io::Result<Self> {
         let mut options = OpenOptions::new();
         options.create(true).append(true);
         #[cfg(unix)]
@@ -40,10 +41,10 @@ impl UploadJournal {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        Self::from_writer(Box::new(options.open(path)?))
+        Self::from_writer(Box::new(options.open(path)?), private_metrics)
     }
 
-    fn from_writer(output: Box<dyn Write + Send>) -> io::Result<Self> {
+    fn from_writer(output: Box<dyn Write + Send>, private_metrics: bool) -> io::Result<Self> {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
@@ -52,6 +53,7 @@ impl UploadJournal {
             output: Mutex::new(output),
             prefix: format!("{}-{nonce}", std::process::id()),
             sequence: AtomicU64::new(0),
+            private_metrics,
         }));
         journal.write("{\"event\":\"journal\",\"version\":1}\n")?;
         Ok(journal)
@@ -103,7 +105,9 @@ impl UploadJournal {
         bytes: Bytes,
     ) -> io::Result<BoxStream<'static, Result<Bytes, TransportError>>> {
         // 仅构建和统一发布显式启用。完整请求体的身份只允许写入随后加密的计量附件。
-        let identity = (env::var("NIXCACHE_PRIVATE_METRICS").as_deref() == Ok("true"))
+        let identity = self
+            .0
+            .private_metrics
             .then(|| ContentDigest::from_bytes(&bytes));
         // 以 64 KB 切片，避免连接失败时把整块尚未消费的 NAR 误算为已交给 HTTP 客户端。
         let chunks = futures_util::stream::unfold((bytes, 0), |(bytes, offset)| async move {
@@ -208,7 +212,7 @@ mod tests {
     #[tokio::test]
     async fn counts_consumed_chunks_and_retries_without_content() {
         let output = Output::default();
-        let journal = UploadJournal::from_writer(Box::new(output.clone())).unwrap();
+        let journal = UploadJournal::from_writer(Box::new(output.clone()), false).unwrap();
         for _ in 0..2 {
             let mut body = journal.bytes(Bytes::from(vec![42; 100_000])).unwrap();
             assert_eq!(body.next().await.unwrap().unwrap().len(), 65_536);
@@ -235,7 +239,7 @@ mod tests {
     #[tokio::test]
     async fn empty_journal_is_valid_zero_and_stream_counts_only_successful_chunks() {
         let output = Output::default();
-        let journal = UploadJournal::from_writer(Box::new(output.clone())).unwrap();
+        let journal = UploadJournal::from_writer(Box::new(output.clone()), false).unwrap();
         assert_eq!(output.events().len(), 1);
         let stream = futures_util::stream::iter(vec![
             Ok(Bytes::from_static(b"abc")),
@@ -265,7 +269,7 @@ mod tests {
             }
         }
         for limit in [1, 2] {
-            let journal = UploadJournal::from_writer(Box::new(Limited(limit))).unwrap();
+            let journal = UploadJournal::from_writer(Box::new(Limited(limit)), false).unwrap();
             let mut stream = journal.bytes(Bytes::from_static(b"abc")).unwrap();
             assert_eq!(stream.next().await.unwrap().unwrap(), "abc");
             assert!(stream.next().await.is_none());
@@ -284,6 +288,6 @@ mod tests {
                 Ok(())
             }
         }
-        assert!(UploadJournal::from_writer(Box::new(Broken)).is_err());
+        assert!(UploadJournal::from_writer(Box::new(Broken), false).is_err());
     }
 }

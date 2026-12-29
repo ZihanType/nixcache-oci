@@ -1,7 +1,6 @@
 // 只从调用方配置读取信任根。回执中的公钥、索引中的公钥都不能自行授信。
 use std::collections::{HashMap, HashSet};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use nixcache_core::{
     BuildReceipt, IndexEntry, NarDigest, PathOutcome, StoreHash, SystemArch,
     metadata::verified_content,
@@ -9,12 +8,10 @@ use nixcache_core::{
     validate_store_path,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::from_str;
 
 use crate::{
     BuilderError,
-    env::Env,
-    nix::{ClosureEngine, NixCli, filter::NixPathInfoItem},
+    nix::{ClosureEngine, filter::NixPathInfoItem},
     retention::invalid,
 };
 
@@ -67,35 +64,6 @@ pub(crate) struct Capture {
 pub(crate) struct PartialBuild {
     pub derivations: Vec<String>,
     pub outputs: Vec<String>,
-}
-
-pub(crate) fn attempt() -> Result<Option<u64>, BuilderError> {
-    Env::get("GITHUB_RUN_ATTEMPT")
-        .map(|s| s.parse().map_err(|_| invalid("invalid attempt")))
-        .transpose()
-}
-
-pub(crate) async fn trust(secret: Option<&str>) -> Result<String, BuilderError> {
-    let configured = Env::get("NIXCACHE_PUBLIC_KEY");
-    let own = NixCli.get_own_public_key(secret).await;
-    if secret.is_some() && (own.is_none() || (configured.is_some() && configured != own)) {
-        return Err(invalid("signing key does not match trusted public key"));
-    }
-    match (configured.or(own), Env::get("NIXCACHE_UNSIGNED").as_deref()) {
-        (Some(key), None | Some("false")) => {
-            let (_, encoded) = key
-                .split_once(':')
-                .filter(|(name, _)| !name.is_empty())
-                .ok_or_else(|| invalid("invalid public key"))?;
-            if STANDARD.decode(encoded)?.len() != 32 {
-                return Err(invalid("invalid Ed25519 key length"));
-            }
-            Ok(key)
-        }
-        _ => Err(invalid(
-            "a trusted NIXCACHE_PUBLIC_KEY or signing key is required",
-        )),
-    }
 }
 
 pub(crate) fn nix32(hash: &str) -> Result<String, BuilderError> {
@@ -166,19 +134,11 @@ impl Submission {
         let r = &self.receipt;
         let c = &self.capture;
         r.validate_structure()?;
-        if let Some(raw) = Env::get("NIXCACHE_RECEIPT_ATTEMPTS") {
-            let expected: HashMap<String, u64> = from_str(&raw)?;
-            let original = expected.get(r.system.as_str()).copied();
-            if original.is_none_or(|n| n == 0) || original != c.attempt || original > attempt()? {
-                return Err(invalid("receipt does not match the selected build attempt"));
-            }
-        }
+        // 来源轮次和输入由 Round::submission 结合已选平台逐项核对。
         if r.outcomes.len() != c.paths.len() {
             return Err(invalid("capture outcome count mismatch"));
         }
-        if r.public_key.as_deref() != Some(key)
-            || Env::get("NIXCACHE_INPUT_ID").is_some_and(|s| Some(&s) != c.input.as_ref())
-        {
+        if r.public_key.as_deref() != Some(key) || c.input.as_ref().is_none_or(String::is_empty) {
             return Err(invalid(
                 "untrusted public key or changed build input; rerun all jobs",
             ));
@@ -338,6 +298,7 @@ pub(crate) fn check_content(
 
 #[cfg(test)]
 mod tests {
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use nixcache_core::NarInfo;
     use ring::signature::{Ed25519KeyPair, KeyPair};
     use serde_json::{from_value, json, to_value};

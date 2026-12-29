@@ -1,41 +1,33 @@
 name: 'NixCache OCI Garbage Collector'
 description: 按指定的产物和历史快照保留期递归保护依赖，回收所有平台均已解除引用的受控 NAR 版本
 inputs:
-  public-key:
-    description: 生产索引和受控路径清单的可信公钥
+  mode:
+    description: 预览 dry-run、执行 apply 或权限探测 check-permissions
     required: true
+  public-key:
+    description: 生产索引和路径清单的可信公钥，仅权限探测可省略
+    default: ''
   artifact-key:
-    description: 附件认证加密密钥
+    description: 加密回收报告和诊断的附件密钥
     required: true
   metrics:
     description: 记录请求正文并上传本次尝试的计量
     default: 'false'
   max-deletions:
-    description: 每次最多处理的路径清单和历史快照总数
-    required: false
-    default: '100'
-  check-permissions:
-    description: 仅使用空产物验证 GHCR 删除权限
-    required: false
-    default: 'false'
+    description: 每次最多处理的路径清单和历史快照总数，仅权限探测可省略
+    default: ''
   retention-days:
-    description: 最近成功发布或续期后的保留天数，正整数，仅探测权限时可省略
-    required: true
+    description: 最近成功发布或续期后的保留天数，仅权限探测可省略
+    default: ''
   snapshot-retention-days:
-    description: 历史元数据快照自创建起的保留天数，正整数，仅探测权限时可省略
-    required: true
-  dry-run:
-    description: 'Dry run mode (show what would be deleted without deleting)'
-    required: false
-    default: 'false'
+    description: 历史元数据快照自创建起的保留天数，仅权限探测可省略
+    default: ''
   repo:
-    description: 'Target repository name (owner/repo)'
-    required: false
-    default: ${{ github.repository }}
+    description: 目标缓存仓库 owner/repo
+    required: true
   github-token:
-    description: 'GitHub token with package write permissions'
-    required: false
-    default: ${{ github.token }}
+    description: 拥有本次操作所需包权限的令牌
+    required: true
 outputs:
   report-file:
     description: 认证加密后的完整 GC JSONL 报告
@@ -45,7 +37,7 @@ runs:
   steps:
     # Runner 补齐所有声明的输入。下标等于声明数，存在该项就说明多传了输入。
     - name: 拒绝未声明的输入
-      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[10]) != 'null' }}
+      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[9]) != 'null' }}
       shell: bash
       run: |
         echo "::error::Action 收到了未声明的输入，请检查 with 中的参数名。"
@@ -55,67 +47,61 @@ runs:
       shell: bash
       env:
         CACHE_REPO: ${{ inputs.repo }}
-      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
-    - name: Install NixCache Tools
+        INPUTS_PRESENT: ${{ inputs.repo != '' && inputs.github-token != '' && inputs.artifact-key != '' && inputs.mode != '' }}
+        METRICS: ${{ inputs.metrics }}
+      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh" "$METRICS"
+    - name: 安装缓存工具
       shell: bash
-      run: |
-        chmod +x "${{ github.action_path }}/../install/install.sh"
-        "${{ github.action_path }}/../install/install.sh"
+      run: bash "$GITHUB_ACTION_PATH/../install/install.sh"
 
-    - name: Run Garbage Collection
+    - name: 执行指定的回收操作
       id: collect
       shell: bash
       env:
         METRICS: ${{ inputs.metrics }}
-        NIXCACHE_METADATA_CACHE_DIR: ${{ runner.temp }}/nixcache-metadata
-        NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
-        NIXCACHE_MAX_DELETIONS: ${{ inputs.max-deletions }}
-        NIXCACHE_CHECK_PERMISSIONS: ${{ inputs.check-permissions }}
-        DRY_RUN_INPUT: ${{ inputs.dry-run }}
+        PUBLIC_KEY: ${{ inputs.public-key }}
+        MODE: ${{ inputs.mode }}
+        MAX_DELETIONS: ${{ inputs.max-deletions }}
         PATH_DAYS: ${{ inputs.retention-days }}
         SNAPSHOT_DAYS: ${{ inputs.snapshot-retention-days }}
-        NIXCACHE_REPO: ${{ inputs.repo }}
-        NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
-        GITHUB_TOKEN: ${{ inputs.github-token }}
+        CACHE_REPO: ${{ inputs.repo }}
+        ARTIFACT_KEY: ${{ inputs.artifact-key }}
+        CACHE_TOKEN: ${{ inputs.github-token }}
       run: |
+        source "$GITHUB_ACTION_PATH/../private-run.sh"
+        run_context
+        args=(--repo "$CACHE_REPO" --run-repository "$GITHUB_REPOSITORY" --mode "$MODE")
+        report=''
+        case "$MODE" in
+          check-permissions)
+            if [[ -n "$PATH_DAYS$SNAPSHOT_DAYS$MAX_DELETIONS" ]]; then
+              echo '::error::权限探测不接受回收范围。'
+              exit 1
+            fi ;;
+          apply|dry-run)
+            for value in "$PATH_DAYS" "$SNAPSHOT_DAYS" "$MAX_DELETIONS"; do
+              if [[ ! "$value" =~ ^[1-9][0-9]*$ ]]; then
+                echo '::error::两个保留天数和删除上限均须指定正整数。'
+                exit 1
+              fi
+            done
+            args+=(--public-key "${PUBLIC_KEY:?缺少 public-key}" --max-deletions "$MAX_DELETIONS"
+              --retention-days "$PATH_DAYS" --snapshot-retention-days "$SNAPSHOT_DAYS")
+            report=$(mktemp "$RUNNER_TEMP/nixcache-gc-report.XXXXXX")
+            trap 'rm -f "$report"' EXIT
+            args+=(--report-format human --report-file "$report") ;;
+          *) echo '::error::请指定 dry-run、apply 或 check-permissions。'; exit 1 ;;
+        esac
         if [[ "$METRICS" == true ]]; then
           mkdir -p "$RUNNER_TEMP/nixcache-uploads"
-          export NIXCACHE_UPLOAD_JOURNAL="$RUNNER_TEMP/nixcache-uploads/gc.jsonl"
+          args+=(--upload-journal "$RUNNER_TEMP/nixcache-uploads/gc.jsonl")
         fi
-        mkdir -p "$NIXCACHE_METADATA_CACHE_DIR"
-        for flag in "$NIXCACHE_CHECK_PERMISSIONS" "$DRY_RUN_INPUT"; do
-          if [[ "$flag" != true && "$flag" != false ]]; then
-            echo "::error::check-permissions and dry-run require true or false"
-            exit 1
-          fi
-        done
-        if [[ "$NIXCACHE_CHECK_PERMISSIONS" == true && "$DRY_RUN_INPUT" == true ]]; then
-          echo "::error::check-permissions cannot be combined with dry-run"
-          exit 1
-        fi
-        EXTRA_ARGS=()
-        if [[ "$NIXCACHE_CHECK_PERMISSIONS" != "true" ]]; then
-          if [[ ! "$PATH_DAYS" =~ ^[1-9][0-9]*$ || ! "$SNAPSHOT_DAYS" =~ ^[1-9][0-9]*$ ]]; then
-            echo "::error::retention-days 和 snapshot-retention-days 均须为正整数"
-            exit 1
-          fi
-          EXTRA_ARGS+=(--retention-days "$PATH_DAYS" --snapshot-retention-days "$SNAPSHOT_DAYS")
-          umask 077
-          report=$(mktemp "$RUNNER_TEMP/nixcache-gc-report.XXXXXX")
-          trap 'rm -f "$report"' EXIT
-          EXTRA_ARGS+=(--report-format human --report-file "$report")
-        fi
-        if [[ "$NIXCACHE_CHECK_PERMISSIONS" == "true" ]]; then
-          EXTRA_ARGS+=(--check-permissions)
-        fi
-        if [[ "$DRY_RUN_INPUT" == "true" ]]; then
-          EXTRA_ARGS+=(--dry-run)
-        fi
-
+        mkdir -p "$RUNNER_TEMP/nixcache-metadata"
+        args+=(--metadata-cache-dir "$RUNNER_TEMP/nixcache-metadata")
         status=0
-        bash "$GITHUB_ACTION_PATH/../private-run.sh" gc nixcache gc --max-deletions "$NIXCACHE_MAX_DELETIONS" "${EXTRA_ARGS[@]}" || status=$?
-        if [[ -s "${report:-}" ]]; then
-          nixcache artifact seal gc "$report" "$report.enc"
+        private_run gc registry_command gc "${args[@]}" || status=$?
+        if [[ -s "$report" ]]; then
+          protected_command artifact seal gc "$report" "$report.enc" "${context[@]}"
           printf 'report-file=%s.enc\n' "$report" >> "$GITHUB_OUTPUT"
           jq -sr '
             (.[-1] |
@@ -142,6 +128,6 @@ runs:
       uses: actions/upload-artifact@v7
       with:
         name: nixcache-upload-gc-attempt-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/nixcache-uploads/*.jsonl
+        path: ${{ runner.temp }}/nixcache-uploads/gc.jsonl
         retention-days: 7
         if-no-files-found: warn

@@ -12,7 +12,7 @@ use nixcache_core::{
     IndexEntry, NarDigest, NarInfoMeta, OriginMetadata, StoreHash, SystemArch, timestamp,
 };
 use nixcache_ghcr::{
-    BlobTransfer, OciClient, OciError, ReqwestTransport, TransportError, operations::pause,
+    BlobTransfer, OciClient, OciError, OciTransport, ReqwestTransport, TransportError,
 };
 use time::UtcDateTime;
 use tokio::{
@@ -112,7 +112,10 @@ impl ExportAttempts {
         while self.used < limit {
             let delay = DELAYS[self.used];
             if delay > 0 {
-                pause(Duration::from_secs(delay), true).await;
+                client
+                    .transport()
+                    .retry_after(Duration::from_secs(delay))
+                    .await;
             }
             self.used += 1;
             let observed = self.failures.as_ref().map(|failures| {
@@ -441,9 +444,9 @@ impl ParallelExporter {
             let level = Level::Precise(3);
             #[cfg(feature = "test-ghcr")]
             let level = {
-                use crate::env::Env;
+                use crate::fixtures;
 
-                if Env::get_bool("NIXCACHE_TEST_FAST_ZSTD") == Some(true) {
+                if fixtures::get().test_fast_zstd {
                     Level::Precise(1)
                 } else {
                     level

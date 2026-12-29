@@ -85,6 +85,6 @@ main 和临时验证分支在任务成功后用运行编号和尝试编号保存
 
 ## 传输与验收
 
-受控 NAR 清单的归档描述符按 `OciReadLimits.max_streamed_blob_bytes` 校验，默认上限为 16 GiB。配置和普通元数据仍使用 64 MiB 的缓冲上限。`NIXCACHE_METADATA_CACHE_DIR` 只保存按摘要校验的不可变 OCI 清单副本。可变标签和包版本实时读取。
+受控 NAR 清单的归档描述符按 `OciReadLimits.max_streamed_blob_bytes` 校验，默认上限为 16 GiB。配置和普通元数据仍使用 64 MiB 的缓冲上限。`--metadata-cache-dir` 只保存按摘要校验的不可变 OCI 清单副本。可变标签和包版本实时读取。
 
-`NIXCACHE_UPLOAD_JOURNAL` 指定上传请求计量文件，按 HTTP 客户端实际消费的请求体计入重试。HEAD 命中记零，缺失结束记录标记为不完整。上传量与存储净增量分开统计。候选核实延迟、复用率和实际请求见[操作手册](operations.md#构建观测)。
+`--upload-journal` 指定上传请求计量文件，按 HTTP 客户端实际消费的请求体计入重试。HEAD 命中记零，缺失结束记录标记为不完整。上传量与存储净增量分开统计。候选核实延迟、复用率和实际请求见[操作手册](operations.md#构建观测)。

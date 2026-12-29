@@ -1,7 +1,4 @@
-use std::{
-    collections::{BTreeMap, HashMap},
-    env,
-};
+use std::collections::{BTreeMap, HashMap};
 
 use nixcache_core::{UploadLedger, timestamp::precise_offset};
 use serde_json::{Value, to_value};
@@ -90,7 +87,7 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
     /// 只创建并删除固定的权限探测产物，不引用任何缓存 NAR。
     pub async fn check_delete_permission(&self) -> Result<(), OciError> {
         self.client.blobs().ensure_empty_config().await?;
-        let candidate = artifact_manifest(
+        let candidate = self.client.run_manifest(
             "permission-check-v1",
             OCI_IMAGE_CONFIG_MEDIA_TYPE,
             EMPTY_CONFIG_DIGEST,
@@ -168,23 +165,37 @@ fn validate_kind(manifest: &OciImageManifest, kind: &str, target: &str) -> Resul
     Ok(())
 }
 
+impl<T: OciTransport> OciClient<T> {
+    /// 仅索引和权限探测记录本次运行。固定空标记和路径清单不能携带来源和时间。
+    pub(super) fn run_manifest(
+        &self,
+        kind: &str,
+        media_type: &str,
+        digest: &str,
+        size: u64,
+    ) -> OciImageManifest {
+        let mut manifest = artifact_manifest(kind, media_type, digest, size);
+        let annotations = manifest.annotations.get_or_insert_default();
+        annotations.insert(
+            "org.opencontainers.image.created".into(),
+            precise_offset(UtcDateTime::now()),
+        );
+        if let Some(repository) = &self.source_repository {
+            annotations.insert(
+                "org.opencontainers.image.source".into(),
+                format!("https://github.com/{repository}"),
+            );
+        }
+        manifest
+    }
+}
+
 pub(super) fn artifact_manifest(
     kind: &str,
     media_type: &str,
     digest: &str,
     size: u64,
 ) -> OciImageManifest {
-    let mut annotations = HashMap::from([(MANAGED_KIND.into(), kind.into())]);
-    annotations.insert(
-        "org.opencontainers.image.created".into(),
-        precise_offset(UtcDateTime::now()),
-    );
-    if let Ok(repository) = env::var("GITHUB_REPOSITORY") {
-        annotations.insert(
-            "org.opencontainers.image.source".into(),
-            format!("https://github.com/{repository}"),
-        );
-    }
     OciImageManifest {
         schema_version: 2,
         media_type: OCI_IMAGE_MANIFEST_MEDIA_TYPE.into(),
@@ -202,7 +213,7 @@ pub(super) fn artifact_manifest(
             platform: None,
             annotations: None,
         }],
-        annotations: Some(annotations),
+        annotations: Some(HashMap::from([(MANAGED_KIND.into(), kind.into())])),
     }
 }
 

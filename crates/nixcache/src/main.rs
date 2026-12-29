@@ -4,12 +4,12 @@ use clap::Parser;
 use mimalloc::MiMalloc;
 use nixcache::{
     artifact,
-    cli::{Cli, Commands},
+    cli::{Cli, Commands, GcMode},
     init::{self, check_scheduling, initialize_cache},
     inventory::{self, probe},
     list::run_list,
     metrics,
-    options::{CliError, OciTargetArgs},
+    options::OciTargetArgs,
     rebuild, report,
     retention::run_retained_gc,
     round, server, snapshot,
@@ -23,7 +23,7 @@ use tracing_subscriber::fmt;
 static GLOBAL: MiMalloc = MiMalloc;
 
 #[cfg(feature = "test-ghcr")]
-use nixcache::production::fixture;
+use nixcache::{fixtures, production::fixture};
 
 fn main() {
     #[cfg(unix)]
@@ -48,6 +48,10 @@ async fn run_cli() {
 
 async fn run() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
+    #[cfg(feature = "test-ghcr")]
+    fixtures::install(cli.fixtures);
+    let ctx = &cli.inputs;
+    ctx.validate()?;
     // 元数据请求的底层跟踪可能包含 URL、Store 路径和头部，公开 CI 只输出显式的汇总或错误类别。
     let metadata = matches!(
         cli.command,
@@ -58,7 +62,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             | Commands::Gc(_)
             | Commands::Capture { .. }
             | Commands::Publication(_)
-            | Commands::Snapshot(_)
+            | Commands::Snapshot { .. }
             | Commands::List(_)
             | Commands::Probe { .. }
             | Commands::Proxy(_)
@@ -69,57 +73,38 @@ async fn run() -> Result<(), Box<dyn Error>> {
     if !metadata {
         fmt::init();
     }
-    OciTargetArgs::validate_environment()?;
-    if matches!(&cli.command, Commands::List(_)) && env::var_os("NIXCACHE_TARGET_TAG").is_some() {
-        return Err(CliError::UnsupportedSetting("NIXCACHE_TARGET_TAG").into());
-    }
-    if matches!(
-        &cli.command,
-        Commands::Gc(_) | Commands::DeletePackage { .. }
-    ) {
-        for key in [
-            "NIXCACHE_DELETE_BLOBS",
-            "NIXCACHE_STRICT",
-            "NIXCACHE_PURGE_ALL",
-            "NIXCACHE_FILTER_ALL",
-            "NIXCACHE_GC_POLICY",
-        ] {
-            if env::var_os(key).is_some() {
-                return Err(CliError::UnsupportedSetting(key).into());
-            }
-        }
-    }
-
     match cli.command {
-        Commands::Auth(args) => server::authenticate(args).await?,
+        Commands::Auth(args) => server::authenticate(args, ctx).await?,
         Commands::Cache(args) => server::clean(args)?,
-        Commands::Artifact(command) => artifact::run(command)?,
+        Commands::Artifact(command) => artifact::run(command, ctx)?,
         Commands::Metadata {
             oci,
+            auth,
             non_interactive,
         } => {
             let (repo, registry) = oci.resolve()?;
-            let index = server::list_index(&repo, &registry, non_interactive).await?;
+            let index = server::list_index(&repo, &registry, non_interactive, &auth, ctx).await?;
             println!("{{\"entries\":{}}}", index.len());
         }
         Commands::Inventory {
             read,
             request_budget,
-        } => inventory::run(read, request_budget).await?,
+        } => inventory::run(read, request_budget, ctx).await?,
         Commands::Probe {
             read,
             system,
             suffix,
             max_bytes,
-        } => probe(read, &system, &suffix, max_bytes).await?,
-        Commands::Report(args) => report::run(args).await?,
+        } => probe(read, &system, &suffix, max_bytes, ctx).await?,
+        Commands::Report(args) => report::run(args, ctx).await?,
         Commands::Metrics {
+            repo,
             directory,
             expected,
             output,
-        } => metrics::run(&directory, expected.as_deref(), &output)?,
+        } => metrics::run(&directory, expected.as_deref(), &output, ctx, repo)?,
 
-        Commands::Proxy(args) => server::run(args).await?,
+        Commands::Proxy(args) => server::run(args, ctx).await?,
         #[cfg(unix)]
         Commands::BuildDrain { build_session } => server::drain(&build_session).await?,
         Commands::CheckScheduling {
@@ -127,14 +112,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
             auth,
             rebuilt_at,
         } => {
-            let (repo, registry, credentials) = oci.authenticated(&auth).await?;
-            let oci = create_tokio_reqwest_client(
-                &registry,
-                &repo,
-                credentials,
-                false,
-                Default::default(),
-            )?;
+            let (repo, registry, credentials) = oci.authenticated(&auth)?;
+            let oci =
+                create_tokio_reqwest_client(&registry, &repo, credentials, false, ctx.transport())?;
             check_scheduling(&oci)
                 .await
                 .map_err(|_| "当前无法确认调度已开放")?;
@@ -145,65 +125,85 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 println!("{}", to_string_pretty(&at)?);
             }
         }
-        Commands::RebuildIndex { oci, auth } => rebuild::run(oci, auth).await?,
+        Commands::RebuildIndex { oci, auth } => rebuild::run(oci, auth, ctx).await?,
         Commands::Init { oci, auth } => {
-            let (repo, registry, credentials) = oci.authenticated(&auth).await?;
-            initialize_cache(&registry, &repo, credentials).await?;
+            let (repo, registry, credentials) = oci.authenticated(&auth)?;
+            initialize_cache(&registry, &repo, credentials, ctx).await?;
         }
         #[cfg(feature = "test-ghcr")]
         Commands::SnapshotFixture {
+            system,
             oci,
             auth,
             signing,
             path,
             prepare_only,
         } => {
-            let (repo, registry, credentials) = oci.authenticated(&auth).await?;
-            let oci = create_tokio_reqwest_client(
-                &registry,
-                &repo,
-                credentials,
-                true,
-                Default::default(),
-            )?;
-            fixture(&oci, &signing, path, prepare_only).await?;
+            let (repo, registry, credentials) = oci.authenticated(&auth)?;
+            let oci =
+                create_tokio_reqwest_client(&registry, &repo, credentials, true, ctx.transport())?;
+            fixture(
+                &oci,
+                &signing,
+                ctx.public_key()?,
+                system.as_deref(),
+                path,
+                prepare_only,
+            )
+            .await?;
         }
         #[cfg(unix)]
         Commands::Capture {
+            system,
+            repo,
             build_session,
             build_json,
             output_receipt,
         } => {
-            server::capture(&build_session, &build_json, &output_receipt).await?;
+            server::capture(
+                &build_session,
+                &build_json,
+                &output_receipt,
+                &system,
+                &repo,
+                ctx,
+            )
+            .await?;
         }
-        Commands::Publication(operation) => round::run(operation).await?,
-        Commands::Snapshot(operation) => snapshot::run(operation).await?,
+        Commands::Publication(operation) => round::run(operation, ctx).await?,
+        Commands::Snapshot { repo, operation } => {
+            snapshot::run(operation, ctx, repo.ok_or("缺少 --repo")?).await?
+        }
         Commands::List(args) => {
             let (repo, registry) = args.oci.resolve()?;
 
-            if let Err(e) = run_list(&args, &repo, &registry).await {
+            if let Err(e) = run_list(&args, &repo, &registry, ctx).await {
                 eprintln!("Cache list failed: {}", e);
                 process::exit(1);
             }
         }
 
         Commands::Gc(args) => {
-            let (repo, registry, credentials) = args.oci.authenticated(&args.auth).await?;
-            if args.check_permissions {
-                if args.dry_run {
-                    return Err("--check-permissions conflicts with --dry-run".into());
-                }
+            if args.mode == GcMode::CheckPermissions
+                && (args.max_deletions.is_some()
+                    || args.retention_days.is_some()
+                    || args.snapshot_retention_days.is_some())
+            {
+                return Err("--mode check-permissions 不接受保留天数和删除上限".into());
+            }
+            let (repo, registry, credentials) = args.oci.authenticated(&args.auth)?;
+            if args.mode == GcMode::CheckPermissions {
                 let oci = create_tokio_reqwest_client(
                     &registry,
                     &repo,
                     credentials,
                     true,
-                    Default::default(),
+                    ctx.transport(),
                 )?;
                 check_scheduling(&oci).await?;
                 oci.retention().check_delete_permission().await?;
             } else {
-                run_retained_gc(&args, &repo, &registry, credentials).await?;
+                run_retained_gc(&args, &repo, &registry, credentials, ctx).await?;
             }
         }
         Commands::DeletePackage {
@@ -216,9 +216,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let oci = create_tokio_reqwest_client(
                 &registry,
                 &repo,
-                auth.resolve_credentials().await,
+                auth.resolve_credentials()?,
                 !dry_run,
-                Default::default(),
+                ctx.transport(),
             )?;
             if dry_run {
                 let preview = oci.deletion().preview_package().await?;

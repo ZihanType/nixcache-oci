@@ -7,6 +7,7 @@ use tracing::info;
 
 use crate::{
     error::BuilderError,
+    inputs::Inputs,
     nix::resolve_flake_output_hashes,
     options::{ListArgs, OutputFormat},
     server::list_index,
@@ -205,7 +206,12 @@ async fn append_github_output(key: &str, value: &str) {
 }
 
 /// 执行构建缓存查询、列表与统计工作流
-pub async fn run_list(args: &ListArgs, repo: &str, registry: &str) -> Result<(), BuilderError> {
+pub async fn run_list(
+    args: &ListArgs,
+    repo: &str,
+    registry: &str,
+    ctx: &Inputs,
+) -> Result<(), BuilderError> {
     // 在访问元数据服务前拒绝无效时间。
     args.selector.resolve_time_filter()?;
     let ci = env::var_os("GITHUB_ACTIONS").is_some();
@@ -219,7 +225,7 @@ pub async fn run_list(args: &ListArgs, repo: &str, registry: &str) -> Result<(),
     let limit = args.resolve_limit();
     let details = args.resolve_details();
 
-    let all_entries = list_index(repo, registry, args.non_interactive).await?;
+    let all_entries = list_index(repo, registry, args.non_interactive, &args.auth, ctx).await?;
 
     // 动态解析 Flake 输出 StoreHash (若有指定)
     let mut extra_hashes = Vec::new();

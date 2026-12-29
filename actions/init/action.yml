@@ -3,19 +3,22 @@ description: 首次建立空标记，核实 GHCR 包为私有且拒绝匿名拉�
 inputs:
   repo:
     description: 目标仓库 owner/repo，工具自动追加 /nix-cache
-    default: ${{ github.repository }}
+    required: true
   github-token:
     description: 有目标包写入权限的 GitHub 令牌
-    default: ${{ github.token }}
+    required: true
   metrics:
     description: 保存本次初始化尝试的实际上传量
     default: 'false'
+  public-key:
+    description: 验证已有生产索引时使用的可信公钥，初始化空包可省略
+    default: ''
 runs:
   using: composite
   steps:
     # Runner 补齐所有声明的输入。下标等于声明数，存在该项就说明多传了输入。
     - name: 拒绝未声明的输入
-      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[3]) != 'null' }}
+      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[4]) != 'null' }}
       shell: bash
       run: |
         echo "::error::Action 收到了未声明的输入，请检查 with 中的参数名。"
@@ -25,7 +28,9 @@ runs:
       shell: bash
       env:
         CACHE_REPO: ${{ inputs.repo }}
-      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
+        INPUTS_PRESENT: ${{ inputs.repo != '' && inputs.github-token != '' }}
+        METRICS: ${{ inputs.metrics }}
+      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh" "$METRICS"
     - name: 安装缓存工具
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/../install/install.sh"
@@ -33,13 +38,17 @@ runs:
       shell: bash
       env:
         METRICS: ${{ inputs.metrics }}
-        NIXCACHE_REPO: ${{ inputs.repo }}
-        GITHUB_TOKEN: ${{ inputs.github-token }}
+        CACHE_REPO: ${{ inputs.repo }}
+        CACHE_TOKEN: ${{ inputs.github-token }}
+        PUBLIC_KEY: ${{ inputs.public-key }}
       run: |
+        source "$GITHUB_ACTION_PATH/../runtime.sh"
+        args=(--repo "$CACHE_REPO" --run-repository "$GITHUB_REPOSITORY")
+        if [[ -n "$PUBLIC_KEY" ]]; then args+=(--public-key "$PUBLIC_KEY"); fi
         if [[ "$METRICS" == true ]]; then
-          export NIXCACHE_UPLOAD_JOURNAL="$RUNNER_TEMP/nixcache-init.jsonl"
+          args+=(--upload-journal "$RUNNER_TEMP/nixcache-init.jsonl")
         fi
-        nixcache init
+        registry_command init "${args[@]}"
     - name: 保存本次初始化的上传计量
       if: always() && steps.config.outcome == 'success' && inputs.metrics == 'true'
       continue-on-error: true

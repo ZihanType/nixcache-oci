@@ -1,10 +1,8 @@
 """真实 Nix 的构建通知与原生代理会话，仅使用无外部输入的 flake。"""
-import base64
 import fcntl
 from hashlib import sha256
 from http.client import HTTPConnection
 import json
-import os
 from pathlib import Path
 import shutil
 import socket
@@ -13,16 +11,17 @@ from tempfile import TemporaryDirectory
 import time
 
 
-def check_build_notifications(binary, env, check, tags, reads):
-    env = dict(env, NIX_CONFIG=env["NIX_CONFIG"] + "\nsandbox = false\nsubstituters =\n",
-               NIXCACHE_INPUT_ID="private-input-03", GITHUB_ACTIONS="true")
+def check_build_notifications(cli, env, check, tags, reads):
+    env.update(NIX_CONFIG=env["NIX_CONFIG"] + "\nsandbox = false\nsubstituters =\n",
+               GITHUB_ACTIONS="true")
+    input_id = "private-input-03"
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
         secret, public = root / "secret", root / "public"
         env.update(HOME=tmp, NIX_USER_CONF_FILES="/dev/null")
         subprocess.run(["nix-store", "--generate-binary-cache-key", "stream-1", secret, public],
                        env=env, check=True, timeout=15)
-        env.update(NIXCACHE_SIGNING_KEY_FILE=str(secret), NIXCACHE_PUBLIC_KEY=public.read_text().strip())
+        env.update(SIGNING_KEY_FILE=str(secret), PUBLIC_KEY=public.read_text().strip())
         initial = tags["cache-index"]
         source = root / "flake"
         source.mkdir()
@@ -31,7 +30,7 @@ def check_build_notifications(binary, env, check, tags, reads):
             return subprocess.check_output(["nix", *args], env=env, cwd=source,
                                            text=True, stderr=subprocess.PIPE, timeout=40)
 
-        system = env["NIXCACHE_SYSTEM"] = nix("eval", "--raw", "--impure", "--expr", "builtins.currentSystem")
+        system = env["SYSTEM"] = nix("eval", "--raw", "--impure", "--expr", "builtins.currentSystem")
         (source / "flake.nix").write_text("""
         { outputs = { self }: let
             item = name: script: args: builtins.derivation ({
@@ -69,8 +68,8 @@ def check_build_notifications(binary, env, check, tags, reads):
         prior, unrelated = json.loads(nix("build", "--json", "--no-link", "path:.#ci.builds.prior",
                                           "path:.#ci.builds.unrelated"))
         pending, = json.loads(nix("build", "--dry-run", "--json", "--no-link", "path:.#ci.builds.pending"))
-        registration = dict(repo=env["NIXCACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
-                            runAttempt=env["GITHUB_RUN_ATTEMPT"], inputId=env["NIXCACHE_INPUT_ID"], targets=[*plan, prior, pending])
+        registration = dict(repo=env["CACHE_REPO"], system=system, runId=env["GITHUB_RUN_ID"],
+                            runAttempt=env["GITHUB_RUN_ATTEMPT"], inputId=input_id, targets=[*plan, prior, pending])
         manifest = root / "targets.json"
         manifest.write_text(json.dumps(registration))
         session = root / "session"
@@ -78,28 +77,31 @@ def check_build_notifications(binary, env, check, tags, reads):
             port.bind(("127.0.0.1", 0))
             number = port.getsockname()[1]
         identity = root / "input-id"
-        identity.write_text(env["NIXCACHE_INPUT_ID"])
-        env["NIXCACHE_INPUT_ID_FILE"] = str(identity)
-        args = [binary, "proxy", "--port", str(number),
+        identity.write_text(input_id)
+        wrong_identity = root / "wrong-input"
+        wrong_identity.write_text("other")
+        env["INPUT_ID_FILE"] = str(identity)
+        args = ["proxy", "--port", str(number),
                 "--build-targets", manifest, "--build-session", session]
         def rejected(overrides, plan=registration, extra=()):
             manifest.write_text(json.dumps(plan))
-            attempt = subprocess.run([*args, *extra], env=env | overrides, capture_output=True, timeout=2)
+            worker = env | overrides
+            attempt = subprocess.run(cli(worker, *args, *extra), env=worker, capture_output=True, timeout=2)
             assert attempt.returncode > 0 and not session.exists(), "不匹配的登记请求不能启动会话"
             assert b"private-" not in attempt.stdout + attempt.stderr
 
         for key, bad in [
-            ("GITHUB_RUN_ATTEMPT", "2"), ("GITHUB_RUN_ID", "124"), ("NIXCACHE_INPUT_ID", "other"),
-            ("NIXCACHE_REPO", "fixture/other"), ("NIXCACHE_SYSTEM", "wrong"), ("GITHUB_ACTIONS", "false"),
+            ("GITHUB_RUN_ATTEMPT", "2"), ("GITHUB_RUN_ID", "124"), ("INPUT_ID_FILE", str(wrong_identity)),
+            ("CACHE_REPO", "fixture/other"), ("SYSTEM", "wrong"), ("GITHUB_ACTIONS", "false"),
         ]:
             rejected({key: bad})
-        rejected({}, extra=("--personal", "--trusted-key", "key", "--segments", "memory"))
+        rejected({}, extra=("--personal", "--segments", "memory"))
         wrong = [plan[0] | {"outputs": {"out": plan[1]["outputs"]["out"]}}]
         rejected({}, registration | {"targets": wrong})
         # 清单即使换成真实存在且路径正确的其他输出，也不能借旧登记获得授权。
         digest = root / "targets.sha256"
         digest.write_text(sha256(json.dumps(registration).encode()).hexdigest())
-        env["NIXCACHE_BUILD_TARGETS_SHA256_FILE"] = str(digest)
+        env["BUILD_TARGETS_SHA256_FILE"] = str(digest)
         extra_output = json.loads(nix("build", "--dry-run", "--offline", "--json", "--no-link",
                                      "path:.#ci.builds.first^dev"))[0]
         rejected({}, registration | {"targets": [*registration["targets"], extra_output]})
@@ -114,7 +116,6 @@ def check_build_notifications(binary, env, check, tags, reads):
         wrapper.write_text("""#!/bin/sh
 if [ "$1" = path-info ] && [ ! -f "$GATE.released" ]; then
   python3 - "$GATE" "$@" <<'BLOCK' || exit 1
-import base64
 import fcntl
 from pathlib import Path
 import sys
@@ -130,7 +131,7 @@ exec "$REAL_NIX" "$@"
         wrapper.chmod(0o700)
         proxy_env = dict(env, REAL_NIX=shutil.which("nix"), PATH=f"{root}:{env['PATH']}",
                          GATE=str(gate), RUST_LOG="info")
-        with subprocess.Popen(args, env=proxy_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proxy:
+        with subprocess.Popen(cli(proxy_env, *args), env=proxy_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proxy:
             try:
                 deadline = time.monotonic() + 30
                 while not (session / "hook").exists():
@@ -141,7 +142,9 @@ exec "$REAL_NIX" "$@"
                 hook = (session / "hook").read_text().strip()
                 result = json.loads(nix("build", "--json", "--no-link", "--option", "post-build-hook", hook,
                                         *targets))
-                assert result == plan
+                # 部分 Nix 版本只在实际构建时返回耗时字段。
+                assert [{k: v for k, v in row.items() if k not in ("startTime", "stopTime")}
+                        for row in result] == plan
                 while not Path(f"{gate}.waiting").exists():
                     assert time.monotonic() < deadline, "代理尚未独立核对本机 Store"
                     time.sleep(0.02)
@@ -173,14 +176,14 @@ exec "$REAL_NIX" "$@"
                     report = root / "failed.json"
                     report.write_text(json.dumps({"failedBuild":[t["drvPath"] for t in registration["targets"]]}))
                     receipt = root / "receipt.json"
-                    capture = [binary, "capture", "--build-session", session, "--build-json", report,
-                               "--output-receipt", receipt]
+                    capture = cli(env, "capture", "--build-session", session, "--build-json", report,
+                               "--output-receipt", receipt)
                     completed = subprocess.run(capture, env=env, text=True, capture_output=True, timeout=45)
                     manifest.write_text(json.dumps(registration))
                 proxy.terminate()
                 output, _ = proxy.communicate(timeout=30)
             assert proxy.returncode == 0, output
-            for private in ("private-", str(root), "/nix/store/", env["GITHUB_TOKEN"]):
+            for private in ("private-", str(root), "/nix/store/", cli.token):
                 assert private not in output, "公开日志泄露了构建明细"
         roots = [item["outputs"]["out"] for item in result]
         shared, other = [Path(path).read_text().splitlines()[0] for path in roots]
@@ -223,33 +226,31 @@ exec "$REAL_NIX" "$@"
         assert len(candidates) == 2
         assert len({c["entry"]["nar_digest"] for c in candidates}) == 1
         assert len({c["manifest_digest"] for c in candidates}) == 2
-        protected = dict(env, GITHUB_REPOSITORY="fixture/ci",
-                         NIXCACHE_ARTIFACT_KEY=base64.b64encode(os.urandom(32)).decode())
         sealed = root / "receipt.enc"
-        subprocess.run([binary, "artifact", "seal", "receipt", receipt, sealed],
-                       env=protected, check=True, timeout=10)
+        subprocess.run(cli(env, "artifact", "seal", "receipt", receipt, sealed),
+                       env=env, check=True, timeout=10)
         assert b"/nix/store/" not in sealed.read_bytes()
         opened = root / "opened"
-        for name, value in (("GITHUB_RUN_ID", "9"), ("NIXCACHE_REPO", "fixture/other"),
-                            ("NIXCACHE_SYSTEM", "wrong"), ("NIXCACHE_INPUT_ID", "another")):
-            result = subprocess.run([binary, "artifact", "open", "receipt", sealed, opened],
-                                    env=protected | {name: value}, capture_output=True, timeout=10)
+        for name, value in (("GITHUB_RUN_ID", "9"), ("CACHE_REPO", "fixture/other"),
+                            ("SYSTEM", "wrong"), ("INPUT_ID_FILE", str(wrong_identity))):
+            worker = env | {name: value}
+            result = subprocess.run(cli(worker, "artifact", "open", "receipt", sealed, opened),
+                                    env=worker, capture_output=True, timeout=10)
             assert result.returncode != 0 and not opened.exists()
-        subprocess.run([binary, "artifact", "open", "receipt", sealed, opened],
-                       env=protected, check=True, timeout=10)
+        subprocess.run(cli(env, "artifact", "open", "receipt", sealed, opened),
+                       env=env, check=True, timeout=10)
         assert opened.read_bytes() == receipt.read_bytes()
 
         # 代理开始加载后才交付登记清单。期间插入另一版生产标签，钩子必须采用新基线。
         action = Path(__file__).resolve().parents[1] / "actions/proxy/session.sh"
-        (root / "nixcache").symlink_to(binary)
+        cli.install(root)
         wrapper.unlink()
         manifest.unlink()
         digest.unlink()
         reads.clear()
-        action_env = dict(env, RUNNER_TEMP=tmp, NIXCACHE_OBSERVE="true", NIXCACHE_PORT=str(number),
-                          NIXCACHE_BUILD_TARGETS=str(manifest), PATH=f"{root}:{env['PATH']}")
-        del action_env["NIXCACHE_INPUT_ID"]
-        action_env["NIXCACHE_PROXY_SIGNING_KEY"] = Path(action_env.pop("NIXCACHE_SIGNING_KEY_FILE")).read_text().strip()
+        action_env = dict(env, RUNNER_TEMP=tmp, OBSERVE="true", PORT=str(number),
+                          CACHE_TOKEN=cli.token, UPSTREAM="", BUILD_TARGETS=str(manifest), PATH=f"{root}:{env['PATH']}")
+        action_env["SIGNING_KEY"] = Path(action_env.pop("SIGNING_KEY_FILE")).read_text().strip()
 
         def operate(step):
             result = subprocess.run(["bash", action, step], cwd=source, env=action_env,
@@ -258,7 +259,7 @@ exec "$REAL_NIX" "$@"
 
         build = root / "nixcache-build"
         operate("preload")
-        del action_env["NIXCACHE_PROXY_SIGNING_KEY"]
+        del action_env["SIGNING_KEY"]
         try:
             deadline = time.monotonic() + 5
             while not any(part.startswith("blobs/") for _, part in reads):

@@ -10,6 +10,7 @@ use std::{
     result,
 };
 
+use crate::{inputs::Inputs, options::AuthTokenArgs};
 use clap::{Args, ValueEnum};
 use nixcache_core::timestamp;
 use serde::{Deserialize, Serialize};
@@ -38,14 +39,12 @@ pub struct ReportArgs {
     #[arg(long,default_value_t=14,value_parser=clap::value_parser!(u16).range(1..=93))]
     days: u16,
     /// 保存缓存工作流的 GitHub 仓库
-    #[arg(
-        long,
-        env = "NIXCACHE_REPORT_REPO",
-        default_value = "ZihanType/public-nix-ci"
-    )]
-    repo: String,
-    /// 从加密备份读取本地附件密钥
     #[arg(long)]
+    repo: String,
+    #[command(flatten)]
+    auth: AuthTokenArgs,
+    /// 从加密备份读取本地附件密钥
+    #[arg(long, conflicts_with_all = ["artifact_key_file", "artifact_key_stored"])]
     backup: Option<PathBuf>,
     /// 向标准输出写入汇总 JSON
     #[arg(long)]
@@ -318,13 +317,13 @@ fn percent(value: &Value) -> String {
         .map_or_else(|| "缺失".to_string(), |n| format!("{n:.1}%"))
 }
 
-pub async fn run(args: ReportArgs) -> Result<()> {
+pub async fn run(args: ReportArgs, ctx: &Inputs) -> Result<()> {
     let now = UtcDateTime::now();
     let since = UtcDateTime::from_unix_timestamp(
         ((now.unix_timestamp() + 28_800) / 86_400 + 1 - i64::from(args.days)) * 86_400 - 28_800,
     )?;
     let mut warnings = Vec::new();
-    let rows = input::actions(&args, since, &mut warnings).await?;
+    let rows = input::actions(&args, since, &mut warnings, ctx).await?;
     let mut issues = BTreeSet::from_iter(warnings);
     let mut report = summarize(rows, args.kind, since, &mut issues);
     let mut expected = Vec::new();

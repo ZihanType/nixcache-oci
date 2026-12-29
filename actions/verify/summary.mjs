@@ -90,7 +90,7 @@ function main(cmd, tmp) {
   }
   if (cmd !== 'report') throw Error('无效验收操作');
   const result = {...stats, ...read('verification/download.json')};
-  const total = Date.now()-number(Number(process.env.VERIFY_START));
+  const total = Date.now()-number(Number(process.argv[3]));
   appendFileSync(process.env.GITHUB_STEP_SUMMARY,render(result,total));
 }
 

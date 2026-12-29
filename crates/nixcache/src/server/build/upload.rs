@@ -13,7 +13,7 @@ use reqwest::{Client, StatusCode};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 use super::{
-    super::live::Evidence, AppState, BuildSession, Env, LiveIndex, ProxyError, graph::Role,
+    super::live::Evidence, AppState, BuildSession, Inputs, LiveIndex, ProxyError, graph::Role,
 };
 use crate::{
     init::check_scheduling,
@@ -26,7 +26,7 @@ use crate::{
         signing::PathSigner,
     },
     options::SigningKeyArgs,
-    receipt::{PrivateCandidate, content, trust},
+    receipt::{PrivateCandidate, content},
 };
 
 // 与分段传输相同的 8 MiB 分界。按原始大小限制并发压缩和传输占用。
@@ -87,7 +87,9 @@ pub(super) struct Uploader {
     oci: OciClient<ReqwestTransport>,
     official: Option<Client>,
     signer: PathSigner,
-    system: SystemArch,
+    pub(super) system: SystemArch,
+    pub(super) repo: String,
+    pub(super) input: String,
     pub(super) origin: OriginMetadata,
     pub(super) failures: Arc<Failures>,
 }
@@ -97,11 +99,13 @@ impl Uploader {
         id: BuildIdentity,
         state: &AppState,
         signing: &SigningKeyArgs,
+        ctx: &Inputs,
+        system: &str,
+        input: String,
     ) -> Result<Self, ProxyError> {
-        let system = SystemArch::parse_strict(&Env::get("NIXCACHE_SYSTEM").ok_or(BuildSession)?)
-            .map_err(|_| BuildSession)?;
+        let system = SystemArch::parse_strict(system).map_err(|_| BuildSession)?;
         let signing_key = signing.resolve_signing_key_str().ok_or(BuildSession)?;
-        let key = trust(Some(&signing_key)).await.map_err(|_| BuildSession)?;
+        let key = ctx.public_key()?;
         let index = state.index.live.clone();
         let oci = state.oci_client.clone();
         if key != index.key || oci.repo() != id.repo {
@@ -117,14 +121,16 @@ impl Uploader {
         let origin = OriginMetadata {
             run_id: Some(id.run_id.parse().map_err(|_| BuildSession)?),
             run_attempt: Some(id.run_attempt.parse().map_err(|_| BuildSession)?),
-            runner_id: Env::get("RUNNER_NAME").map(|name| {
-                let os = Env::get("RUNNER_OS").unwrap_or_default();
-                let arch = Env::get("RUNNER_ARCH").unwrap_or_default();
+            runner_id: ctx.runner_name.as_ref().map(|name| {
+                let os = ctx.runner_os.as_deref().unwrap_or_default();
+                let arch = ctx.runner_arch.as_deref().unwrap_or_default();
                 BuildIdentity::input_hash(format!("{os}\0{arch}\0{name}").as_bytes())
             }),
-            job_id: Env::get("GITHUB_JOB"),
+            job_id: ctx.job.clone(),
         };
         Ok(Self {
+            repo: id.repo,
+            input,
             small: Semaphore::new(Small.concurrency()),
             large: Semaphore::new(Large.concurrency()),
             transfers: Mutex::default(),

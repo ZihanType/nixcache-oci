@@ -10,7 +10,7 @@ use time::UtcDateTime;
 use tokio::time::sleep;
 
 use crate::{
-    env::Env, error::BuilderError, options::DEFAULT_BASELINE_TAG as BASELINE_TAG,
+    error::BuilderError, inputs::Inputs, options::DEFAULT_BASELINE_TAG as BASELINE_TAG,
     production::read_contents, retention::invalid,
 };
 
@@ -83,8 +83,9 @@ pub async fn initialize_cache(
     registry: &str,
     repo: &str,
     credentials: RegistryCredentials,
+    ctx: &Inputs,
 ) -> Result<(), BuilderError> {
-    let oci = create_tokio_reqwest_client(registry, repo, credentials, true, Default::default())?;
+    let oci = create_tokio_reqwest_client(registry, repo, credentials, true, ctx.transport())?;
     let api = oci.github()?;
     let manifests = oci.manifests();
     let mut visibility = api.visibility().await?;
@@ -115,8 +116,12 @@ pub async fn initialize_cache(
     check_anonymous(&oci).await?;
     let indexes = oci.indexes();
     if let Some((manifest, _)) = indexes.get_image_manifest(BASELINE_TAG).await? {
-        let key = Env::get("NIXCACHE_PUBLIC_KEY");
-        read_contents(&oci, &manifest, BASELINE_TAG, key.as_deref()).await?;
+        let key = ctx
+            .public_key
+            .as_ref()
+            .map(|_| ctx.public_key())
+            .transpose()?;
+        read_contents(&oci, &manifest, BASELINE_TAG, key).await?;
         println!("已核实私有缓存包 {repo}/nix-cache，沿用现有索引和账本。");
         return Ok(());
     }

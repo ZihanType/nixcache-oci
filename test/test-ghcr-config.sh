@@ -1,45 +1,48 @@
 #!/usr/bin/env bash
-# 不支持的目标和回收配置必须在任何网络请求前报错。
+# 所有无效配置均须在连接回环服务前报错。进程环境不能选择目标、凭据或回收范围。
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR/.."
-NIXCACHE_BIN="$1"
-[[ "$("$NIXCACHE_BIN" --version)" == *" test-ghcr" ]] || exit 1
-export NIXCACHE_TEST_GHCR_PORT=1
-export NIXCACHE_RETENTION_DAYS=7 NIXCACHE_SNAPSHOT_RETENTION_DAYS=2
-export GITHUB_TOKEN=fixture NIXCACHE_REPO=fixture/cache
+binary="$1"
+[[ "$("$binary" --version)" == *" test-ghcr" ]] || exit 1
+export NIXCACHE_TEST_GHCR_PORT=1 NIXCACHE_RETENTION_DAYS=7 NIXCACHE_SNAPSHOT_RETENTION_DAYS=2
+export GITHUB_TOKEN=fixture GH_TOKEN=other NIXCACHE_REPO=fixture/cache NIXCACHE_DRY_RUN=true
+export NIXCACHE_REGISTRY=other.example NIXCACHE_GC_POLICY=all NIXCACHE_DELETE_BLOBS=true
 
 expect_rejected() {
     local expected=$1 output
     shift
-    if output=$(timeout 5 "$@" 2>&1) || [[ "$output" != *"$expected"* ]]; then
-        printf 'Expected rejection mentioning %s, got %s\n' "$expected" "$output" >&2
+    if output=$(timeout 5 "$binary" "$@" 2>&1) || [[ "$output" != *"$expected"* ]]; then
+        printf '期望错误提到 %s，实际为 %s\n' "$expected" "$output" >&2
         exit 1
     fi
 }
 
-expect_rejected NIXCACHE_TEST_GHCR_PORT env -u NIXCACHE_TEST_GHCR_PORT "$NIXCACHE_BIN" list
-expect_rejected NIXCACHE_TEST_GHCR_PORT env NIXCACHE_TEST_GHCR_PORT=0 "$NIXCACHE_BIN" proxy
-expect_rejected NIXCACHE_TEST_GHCR_PORT env NIXCACHE_TEST_GHCR_PORT=ghcr.io "$NIXCACHE_BIN" proxy
-expect_rejected --reason "$NIXCACHE_BIN" snapshot verify --round 1 --input encrypted --reason daily
-# 已选中架构时仍需在连接回环服务前拒绝错误的时间条件。
-expect_rejected --older-than "$NIXCACHE_BIN" list --system x86_64-linux --older-than 30x
-expect_rejected --older-than "$NIXCACHE_BIN" list --all --older-than=-7d
-expect_rejected --newer-than env NIXCACHE_NEWER_THAN=1天 "$NIXCACHE_BIN" list --all
-expect_rejected owner/repo "$NIXCACHE_BIN" init --repo invalid
-expect_rejected owner/repo "$NIXCACHE_BIN" gc --repo team/repo/nix-cache
-expect_rejected --unknown "$NIXCACHE_BIN" gc --unknown
-for key in NIXCACHE_DELETE_BLOBS NIXCACHE_STRICT; do
-    expect_rejected "$key" env "$key=true" "$NIXCACHE_BIN" gc
+expect_rejected --test-ghcr-port init --repo fixture/cache
+expect_rejected --test-ghcr-port init --repo fixture/cache --test-ghcr-port 0
+expect_rejected --test-ghcr-port init --repo fixture/cache --test-ghcr-port ghcr.io
+expect_rejected --github-token-file init --repo fixture/cache --test-ghcr-port 1
+expect_rejected --repo init --test-ghcr-port 1
+expect_rejected --reason snapshot verify --round 1 --input encrypted --reason daily
+expect_rejected --older-than list --repo fixture/cache --system x86_64-linux --older-than 30x --test-ghcr-port 1
+expect_rejected --older-than list --repo fixture/cache --all --older-than=-7d --test-ghcr-port 1
+expect_rejected --newer-than list --repo fixture/cache --all --newer-than 1天 --test-ghcr-port 1
+expect_rejected owner/repo init --repo invalid --test-ghcr-port 1
+expect_rejected owner/repo gc --mode check-permissions --repo team/repo/nix-cache --test-ghcr-port 1
+expect_rejected --unknown gc --unknown
+expect_rejected --mode gc --repo fixture/cache --test-ghcr-port 1
+expect_rejected --dry-run gc --repo fixture/cache --mode apply --dry-run
+expect_rejected --check-permissions gc --repo fixture/cache --mode dry-run --check-permissions
+for option in --max-deletions --retention-days --snapshot-retention-days; do
+    expect_rejected 'check-permissions 不接受' gc --repo fixture/cache --mode check-permissions "$option" 1 --test-ghcr-port 1
 done
-expect_rejected --dry-run "$NIXCACHE_BIN" gc --check-permissions --dry-run
-expect_rejected owner/repo "$NIXCACHE_BIN" gc --check-permissions --repo invalid
-expect_rejected --dry-run env NIXCACHE_DRY_RUN=true "$NIXCACHE_BIN" gc --check-permissions
-expect_rejected --repo "$NIXCACHE_BIN" delete-package --confirm preview-value
-expect_rejected --confirm "$NIXCACHE_BIN" delete-package --repo owner/cache --confirm
-expect_rejected --confirm "$NIXCACHE_BIN" delete-package --repo owner/cache
-for setting in NIXCACHE_REGISTRY=ghcr.io NIXCACHE_REGISTRY_KIND=ghcr NIXCACHE_REGISTRY= NIXCACHE_REGISTRY=registry.invalid; do
-    expect_rejected "${setting%%=*}" env "$setting" "$NIXCACHE_BIN" gc --dry-run
-    expect_rejected "${setting%%=*}" env "$setting" "$NIXCACHE_BIN" proxy
+for mode in apply dry-run; do
+    expect_rejected --retention-days gc --repo fixture/cache --mode "$mode" --snapshot-retention-days 2 --max-deletions 3
+    expect_rejected --snapshot-retention-days gc --repo fixture/cache --mode "$mode" --retention-days 2 --max-deletions 3
+    expect_rejected --max-deletions gc --repo fixture/cache --mode "$mode" --retention-days 2 --snapshot-retention-days 1
 done
-expect_rejected owner/repo env NIXCACHE_REPO=team/repo/nix-cache "$NIXCACHE_BIN" proxy
+expect_rejected --backup report overview --repo fixture/ci --backup unused --artifact-key-stored
+expect_rejected --backup artifact decrypt --backup unused --artifact-key-file unused input
+expect_rejected --repo delete-package --confirm preview-value
+expect_rejected --confirm delete-package --repo owner/cache --confirm
+expect_rejected --confirm delete-package --repo owner/cache

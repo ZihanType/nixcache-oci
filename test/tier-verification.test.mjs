@@ -55,7 +55,7 @@ test('验收只读取原快照的附件和级别，缺件或平台来源变更�
   const read = name=>readFileSync(file(name),'utf8');
   const env = {...process.env,PATH:dir+':'+process.env.PATH,RUNNER_TEMP:dir,ROUND:'2',
     GITHUB_ACTION_PATH:resolve('actions/verify'),GITHUB_RUN_ATTEMPT:'4',GITHUB_RUN_ID:'123',
-    GITHUB_REPOSITORY:'owner/ci',NIXCACHE_RECEIPT_ATTEMPTS:'{"x86_64-linux":1}',
+    GITHUB_REPOSITORY:'owner/ci',CACHE_REPO:'owner/cache',OBSERVE:'true',PUBLIC_KEY:'pub',CACHE_TOKEN:'token',ARTIFACT_KEY:'key',RECEIPT_ATTEMPTS:'{"x86_64-linux":1}',
     GITHUB_STEP_SUMMARY:file('summary')};
   put('gh',`#!/usr/bin/env bash
 [[ "$*" == *"--name nixcache-snapshot-attempt-2"* && -z "$MISSING" ]] || exit 2
@@ -78,7 +78,7 @@ esac
 `);
   const run = extra => execFileSync('bash',['actions/verify/download.sh'],{env:{...env,...extra},stdio:'pipe'});
   assert.throws(()=>run({MISSING:'1'}));
-  assert.throws(()=>run({NIXCACHE_RECEIPT_ATTEMPTS:'{"x86_64-linux":2}'}));
+  assert.throws(()=>run({RECEIPT_ATTEMPTS:'{"x86_64-linux":2}'}));
   run();
   assert.match(read('summary'),/1.00 KiB/);
   assert.match(read('summary'),/没有成功的系统根产物/);
@@ -89,6 +89,6 @@ esac
   assert.equal(read('repair/verify-diagnostic.enc').trim(), 'encrypted');
   const action = readFileSync('actions/verify/action.yml','utf8');
   assert.match(action, /nixcache-repair-attempt-.*github.run_attempt/);
-  assert.match(action, /NIXCACHE_RECEIPT_ATTEMPTS: .*inputs.receipt-attempts/);
+  assert.match(action, /RECEIPT_ATTEMPTS: .*inputs.receipt-attempts/);
   assert.doesNotMatch(action,/BASELINE_TAG|session\.sh|nixcache-inputs|publication inspect/);
 });

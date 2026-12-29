@@ -16,7 +16,6 @@ use tokio::{
 
 // 单个缓存对象最多 64 MiB，与索引元数据有界读取一致；不会缓存 NAR 数据流。
 const CACHE_OBJECT_LIMIT: u64 = 64 * 1024 * 1024;
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum RequestKind {
@@ -46,6 +45,7 @@ struct Counters {
 pub(super) struct MetadataDiskCache {
     root: PathBuf,
     counts: Counters,
+    next_temp: AtomicU64,
 }
 
 impl MetadataDiskCache {
@@ -53,6 +53,7 @@ impl MetadataDiskCache {
         Self {
             root: path.join("v1"),
             counts: Counters::default(),
+            next_temp: AtomicU64::new(0),
         }
     }
 
@@ -139,16 +140,23 @@ impl MetadataDiskCache {
             .parent()
             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid cache directory"))?;
         fs::create_dir_all(parent).await?;
-        let temporary = path.with_extension(format!(
-            "tmp-{}-{}",
-            process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-        ));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
         options.mode(0o600);
-        let mut file = options.open(&temporary).await?;
+        // 同一目录可供多个客户端并发预热，各自只改名和清理独占创建的临时文件。
+        let (temporary, mut file) = loop {
+            let temporary = path.with_extension(format!(
+                "tmp-{}-{}",
+                process::id(),
+                self.next_temp.fetch_add(1, Ordering::Relaxed)
+            ));
+            match options.open(&temporary).await {
+                Ok(file) => break (temporary, file),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        };
         let result = async {
             file.write_all(bytes).await?;
             file.flush().await?;

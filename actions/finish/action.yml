@@ -27,10 +27,13 @@ inputs:
     required: true
   repo:
     description: 目标缓存仓库
-    default: ${{ github.repository }}
+    required: true
   github-token:
     description: 可以读取本次运行附件并写入目标包的令牌
-    default: ${{ github.token }}
+    required: true
+  observe:
+    description: 记录本阶段的耗时和请求计量
+    default: 'false'
 outputs:
   round:
     description: 实际构建轮次
@@ -61,7 +64,7 @@ runs:
   steps:
     # Runner 补齐所有声明的输入。下标等于声明数，存在该项就说明多传了输入。
     - name: 拒绝未声明的输入
-      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[10]) != 'null' }}
+      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[11]) != 'null' }}
       shell: bash
       run: |
         echo "::error::Action 收到了未声明的输入，请检查 with 中的参数名。"
@@ -71,24 +74,26 @@ runs:
       shell: bash
       env:
         CACHE_REPO: ${{ inputs.repo }}
-      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
+        INPUTS_PRESENT: ${{ inputs.repo != '' && inputs.public-key != '' && inputs.github-token != '' && inputs.artifact-key != '' && inputs.round != '' && inputs.input-attempt != '' && inputs.publish-job != '' && inputs.systems != '' && inputs.receipt-attempts != '' }}
+        OBSERVE: ${{ inputs.observe }}
+      run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh" "$OBSERVE"
     - shell: bash
       run: bash "$GITHUB_ACTION_PATH/../install/install.sh"
     - name: 核对原发布状态，必要时准备新计划
       id: plan
       shell: bash
       env:
-        GH_TOKEN: ${{ inputs.github-token }}
         INPUT_ATTEMPT: ${{ inputs.input-attempt }}
         PUBLISH_JOB: ${{ inputs.publish-job }}
         REASON: ${{ inputs.reason }}
+        OBSERVE: ${{ inputs.observe }}
         ROUND: ${{ inputs.round }}
-        GITHUB_TOKEN: ${{ inputs.github-token }}
-        NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
-        NIXCACHE_EXPECT_SYSTEMS: ${{ inputs.systems }}
-        NIXCACHE_RECEIPT_ATTEMPTS: ${{ inputs.receipt-attempts }}
-        NIXCACHE_REPO: ${{ inputs.repo }}
-        NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
+        CACHE_TOKEN: ${{ inputs.github-token }}
+        PUBLIC_KEY: ${{ inputs.public-key }}
+        EXPECT_SYSTEMS: ${{ inputs.systems }}
+        RECEIPT_ATTEMPTS: ${{ inputs.receipt-attempts }}
+        CACHE_REPO: ${{ inputs.repo }}
+        ARTIFACT_KEY: ${{ inputs.artifact-key }}
       run: bash "$GITHUB_ACTION_PATH/prepare.sh"
     - name: 在提交前保存加密计划
       id: save-plan
@@ -105,13 +110,14 @@ runs:
       if: failure() && steps.config.outcome == 'success' && !cancelled()
       shell: bash
       env:
-        NIXCACHE_REPO: ${{ inputs.repo }}
-        NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
+        CACHE_REPO: ${{ inputs.repo }}
+        ARTIFACT_KEY: ${{ inputs.artifact-key }}
       run: |
-        set -euo pipefail
+        source "$GITHUB_ACTION_PATH/../runtime.sh"
+        run_context
         path="$RUNNER_TEMP/preparation-$GITHUB_RUN_ATTEMPT"
         if [[ -s "$path.json" ]]; then
-          nixcache artifact seal preparation-failure "$path.json" "$path.enc"
+          protected_command artifact seal preparation-failure "$path.json" "$path.enc" "${context[@]}"
           echo 'saved=true' >> "$GITHUB_OUTPUT"
         fi
     - name: 保存未进入提交的加密凭据
@@ -131,13 +137,14 @@ runs:
       shell: bash
       env:
         OPERATION: ${{ steps.plan.outputs.operation }}
+        OBSERVE: ${{ inputs.observe }}
         ROUND: ${{ inputs.round }}
-        GITHUB_TOKEN: ${{ inputs.github-token }}
-        NIXCACHE_PUBLIC_KEY: ${{ inputs.public-key }}
-        NIXCACHE_EXPECT_SYSTEMS: ${{ inputs.systems }}
-        NIXCACHE_RECEIPT_ATTEMPTS: ${{ inputs.receipt-attempts }}
-        NIXCACHE_REPO: ${{ inputs.repo }}
-        NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
+        CACHE_TOKEN: ${{ inputs.github-token }}
+        PUBLIC_KEY: ${{ inputs.public-key }}
+        EXPECT_SYSTEMS: ${{ inputs.systems }}
+        RECEIPT_ATTEMPTS: ${{ inputs.receipt-attempts }}
+        CACHE_REPO: ${{ inputs.repo }}
+        ARTIFACT_KEY: ${{ inputs.artifact-key }}
       run: bash "$GITHUB_ACTION_PATH/finish.sh"
     - name: 保存加密发布记录供独立验收
       if: steps.finish.outcome == 'success' && steps.plan.outputs.operation != 'published'
@@ -148,15 +155,18 @@ runs:
         retention-days: 2
         if-no-files-found: error
     - name: 加密发布计量
-      if: always() && steps.config.outcome == 'success' && env.NIXCACHE_OBSERVE == 'true'
+      if: always() && steps.config.outcome == 'success' && inputs.observe == 'true'
       continue-on-error: true
       shell: bash
       env:
-        NIXCACHE_REPO: ${{ inputs.repo }}
-        NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
-      run: nixcache artifact seal metrics "$RUNNER_TEMP/nixcache-uploads/publish.jsonl" "$RUNNER_TEMP/metrics.enc"
+        CACHE_REPO: ${{ inputs.repo }}
+        ARTIFACT_KEY: ${{ inputs.artifact-key }}
+      run: |
+        source "$GITHUB_ACTION_PATH/../runtime.sh"
+        run_context
+        protected_command artifact seal metrics "$RUNNER_TEMP/nixcache-uploads/publish.jsonl" "$RUNNER_TEMP/metrics.enc" "${context[@]}"
     - name: 保存索引与账本上传计量
-      if: always() && steps.config.outcome == 'success' && env.NIXCACHE_OBSERVE == 'true'
+      if: always() && steps.config.outcome == 'success' && inputs.observe == 'true'
       continue-on-error: true
       uses: actions/upload-artifact@v7
       with:

@@ -34,7 +34,7 @@ use zeroize::Zeroizing;
 
 use super::{LiveIndex, ProxyError, ProxyIndexError, partial};
 use crate::{
-    BuilderError, credentials, env::Env, init::check_private_package, options::OciTargetArgs,
+    BuilderError, credentials, init::check_private_package, inputs::Inputs, options::OciTargetArgs,
 };
 
 const GHCR: &str = "org.nixos.nixcache.ghcr";
@@ -200,7 +200,7 @@ async fn clear_after_logout(index: &Path) -> bool {
     false
 }
 
-pub async fn authenticate(args: AuthArgs) -> Result<(), ProxyError> {
+pub async fn authenticate(args: AuthArgs, ctx: &Inputs) -> Result<(), ProxyError> {
     let (target, non_interactive) = match &args.command {
         Auth::Login(t) | Auth::Logout(t) => (t, false),
         Auth::Status {
@@ -223,7 +223,7 @@ pub async fn authenticate(args: AuthArgs) -> Result<(), ProxyError> {
     }
     let index_dir = directory(&repo)?;
     let login = matches!(args.command, Auth::Login(_));
-    let key = Env::get("NIXCACHE_PUBLIC_KEY").ok_or(ProxyError::Personal("缺少缓存签名公钥"))?;
+    let key = ctx.public_key()?.to_owned();
     let secrets = if login {
         Secrets {
             pat: Zeroizing::new(prompt_password("请输入本机 GHCR 只读 PAT：").map_err(|_| LOCKED)?),
@@ -237,9 +237,9 @@ pub async fn authenticate(args: AuthArgs) -> Result<(), ProxyError> {
         &repo,
         secrets.credentials(),
         false,
-        Default::default(),
+        ctx.transport(),
     )?;
-    LiveIndex::open_personal(oci, key, None).await?;
+    LiveIndex::open(oci, key, None).await?;
     if login {
         credentials::save(GHCR, &repo, secrets.pat.as_bytes()).map_err(|_| LOCKED)?;
         if stored(&repo, false)?.pat != secrets.pat {

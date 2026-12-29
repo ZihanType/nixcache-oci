@@ -19,11 +19,11 @@ def free_port():
         return vacant.getsockname()[1]
 
 
-def login(binary, reader, pat, success):
+def login(cli, reader, pat, success):
     # rpassword 读取控制终端，使用独立伪终端，不接触运行测试的真实终端。
     pid, fd = pty.fork()
     if pid == 0:
-        os.execve(binary, [binary, "auth", "login"], reader)
+        os.execve(cli.binary, cli(reader, "auth", "login"), reader)
     output = b""
     try:
         while "：".encode() not in output:
@@ -49,15 +49,13 @@ def login(binary, reader, pat, success):
 
 
 @contextmanager
-def proxy(binary, reader, root, *extra, token=None):
+def proxy(cli, reader, root, *extra, token=None):
     port = free_port()
-    netrc = root / ".cache/nixcache-proxy" / reader["NIXCACHE_REPO"] / f"local-{port}.netrc"
+    netrc = root / ".cache/nixcache-proxy" / reader["CACHE_REPO"] / f"local-{port}.netrc"
     ready = root / f"ready-{port}"
-    upstream = "http://127.0.0.1:" + reader["NIXCACHE_TEST_GHCR_PORT"]
-    args = [binary, "proxy", "--personal", "--trusted-key", reader["NIXCACHE_PUBLIC_KEY"],
-            "--port", str(port), "--ready-file", ready, "--upstream", upstream, *extra]
-    if token:
-        args.append("--token-stdin")
+    upstream = "http://127.0.0.1:" + cli.port
+    args = cli(reader, "proxy", "--personal", "--port", str(port), "--ready-file", ready,
+               "--upstream", upstream, "--github-token-stdin" if token else "--github-token-stored", *extra)
     with subprocess.Popen(args, env=reader, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
         try:
@@ -92,10 +90,10 @@ def proxy(binary, reader, root, *extra, token=None):
             assert not netrc.exists()
 
 
-def check_personal_proxy(binary, env, check, writes, packages, reads, tags, blobs):
+def check_personal_proxy(cli, env, check, writes, packages, reads, tags, blobs, *, auth_only=False):
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
-        repo = env["NIXCACHE_REPO"]
+        repo = env["CACHE_REPO"]
         directory = root / ".cache/nixcache-proxy" / repo
         vault, calls = root / "secret-tool", root / "calls"
         vault.write_text("""#!/bin/sh
@@ -128,14 +126,14 @@ exit 1
         state.write_text("yes")
         reader = {k: v for k, v in env.items() if not k.startswith(("GITHUB_", "ACTIONS_"))}
         reader.update(HOME=str(root), PATH=f"{root}:" + reader["PATH"],
-                      NIXCACHE_TEST_VAULT=str(vault), NIXCACHE_PUBLIC_KEY="fixture-public",
+                      TEST_VAULT=str(vault), PUBLIC_KEY="reader-1:" + b64encode(bytes(range(32))).decode(),
                       NIX_USER_CONF_FILES="/dev/null", FAULT="authorization")
         reads.clear()
         packages.personal_calls.clear()
         ready = root / "ready"
-        result = subprocess.run([binary, "proxy", "--personal", "--trusted-key", reader["NIXCACHE_PUBLIC_KEY"],
+        result = subprocess.run(cli(reader, "proxy", "--personal", "--github-token-stored",
                                  "--port", str(free_port()), "--ready-file", ready, "--segments", "memory",
-                                 "--non-interactive"], env=reader, stdin=subprocess.DEVNULL, timeout=10,
+                                 "--non-interactive"), env=reader, stdin=subprocess.DEVNULL, timeout=10,
                                 capture_output=True, text=True)
         output = result.stdout + result.stderr
         assert result.returncode == 1 and "凭据" in output, output
@@ -153,7 +151,7 @@ exit 1
         ]:
             calls.write_text("")
             state.write_text(original)
-            result = subprocess.run([binary, "auth", "status", "--non-interactive"],
+            result = subprocess.run(cli(reader, "auth", "status", "--non-interactive"),
                                     env={**reader, "FAULT": failure}, stdin=subprocess.DEVNULL,
                                     timeout=10, capture_output=True, text=True)
             assert result.returncode == 1 and "凭据" in result.stderr, result
@@ -168,7 +166,7 @@ exit 1
         # 命令行元数据检查与列表查询同样要能明确禁止凭据交互。
         for command in (["metadata"], ["list", "--all"]):
             calls.write_text("")
-            result = subprocess.run([binary, *command, "--non-interactive"],
+            result = subprocess.run(cli(reader, *command, "--github-token-stored", "--non-interactive"),
                                     env={**reader, "FAULT": "disable"}, stdin=subprocess.DEVNULL,
                                     timeout=10, capture_output=True, text=True)
             assert result.returncode == 1 and "凭据" in result.stderr, result
@@ -177,11 +175,12 @@ exit 1
         # 附件使用独立凭据。即使 CI 环境遗留了正确的密钥，静默读取失败也不能改用它。
         original, sealed, output = root / "original", root / "sealed", root / "output"
         original.write_text("fixture-private-input")
-        key = b64encode(bytes(range(32))).decode()
-        env.update(GITHUB_REPOSITORY=repo, NIXCACHE_ARTIFACT_KEY=key)
+        key = cli.artifact_key
+        env.update(GITHUB_REPOSITORY=repo)
         # 发布记录只能由统一发布任务创建，静默解密使用普通加密诊断附件。
         check("artifact", "seal", "diagnostic", original, sealed)
-        decrypt = [binary, "artifact", "decrypt", sealed, "--output", output, "--non-interactive"]
+        decrypt = cli(reader, "artifact", "decrypt", sealed, "--output", output,
+                      "--artifact-key-stored", "--non-interactive")
         for failure, flags, code in [("authorization", [], 1), ("backup", ["--backup", sealed], 2),
                                      ("artifact", [], 0)]:
             calls.write_text("")
@@ -200,14 +199,62 @@ exit 1
             else:
                 assert output.read_bytes() == original.read_bytes()
 
+        token = "fixture-pat"
+        reader.update(FAULT="success", XDG_CACHE_HOME=str(root / "reader-cache"))
+
+        def check_login(expected):
+            ordinary = {**reader, "FAULT": "login"}
+            login(cli, ordinary, "invalid-pat", False)
+            assert not (root / "saved").exists()
+            # 初始化后改变包可见性或匿名访问权限，个人入口必须重新核对，不能保存 PAT 或就绪。
+            for packages.failure in ("public", "anonymous", "wrong-package"):
+                login(cli, ordinary, token, False)
+                assert not (root / "saved").exists()
+                for args in (["auth", "status"], ["proxy", "--personal", "--github-token-stored",
+                                                 "--port", str(free_port()), "--ready-file", ready, "--segments", "memory"]):
+                    result = subprocess.run(cli(reader, *args, "--non-interactive"), env=reader,
+                                            timeout=10, capture_output=True, text=True)
+                    assert result.returncode and "GHCR" in result.stderr
+                    assert not ready.exists() and not list(directory.glob("local-*.netrc"))
+            packages.failure = None
+            login(cli, ordinary, token, True)
+            assert (root / "saved").exists()
+            subprocess.run(cli(ordinary, "auth", "status"), env=ordinary, timeout=10, check=True)
+            listing = subprocess.check_output(cli(ordinary, "list", "--all", "--format", "paths", "--github-token-stored"),
+                                              env=ordinary, text=True, timeout=10)
+            assert listing.strip() == expected
+            with proxy(cli, ordinary, root, "--segments", "memory") as (_, _, netrc):
+                subprocess.run(cli(ordinary, "auth", "logout"), env=ordinary, timeout=10, check=True)
+                assert not (root / "saved").exists() and not netrc.exists()
+
+            # 系统凭据和终端仅供选择一种，坏令牌不能回退到已存凭据、旧会话或上游。
+            for value, requests in (("invalid-pat", 1), ("nco1_" + "x" * 43, 0), ("", 0)):
+                calls.write_text("")
+                packages.personal_calls.clear()
+                result = subprocess.run(cli(reader, "proxy", "--personal",
+                                         "--port", str(free_port()), "--ready-file", ready, "--segments", "memory",
+                                         "--non-interactive", "--github-token-stdin"), input=value + "\n",
+                                        env=reader, timeout=10, capture_output=True, text=True)
+                assert result.returncode == 1 and "GHCR" in result.stderr
+                assert not value or value not in result.stderr + result.stdout
+                assert not calls.read_text() and not ready.exists() and not list(directory.glob("local-*.netrc"))
+                assert sum(path == "/token" for _, path, _ in packages.personal_calls) == requests
+                assert not writes
+        if auth_only:
+            check_login("")
+            with proxy(cli, reader, root, "--segments", "memory", token=token) as (read, _, _):
+                assert json.loads(read("/_status"))["index_entries"] == 0
+            print("个人代理登录、无交互凭据、空缓存读取与附件解密检查通过。")
+            return
+
         # 由模拟发布端在自己的 Store 内签名。个人设备只有公钥和一份只读 PAT。
         secret, public = root / "secret", root / "public"
         env.update(HOME=str(root), NIX_USER_CONF_FILES="/dev/null", NIX_REMOTE=f"local?root={root}/writer")
         subprocess.run(["nix-store", "--generate-binary-cache-key", "reader-1", secret, public],
                        env=env, timeout=30, check=True)
         trusted = public.read_text().strip()
-        env.update(NIXCACHE_PUBLIC_KEY=trusted)
-        reader.update(NIXCACHE_PUBLIC_KEY=trusted, FAULT="success", XDG_CACHE_HOME=str(root / "reader-cache"))
+        env.update(PUBLIC_KEY=trusted)
+        reader.update(PUBLIC_KEY=trusted)
         empty = tags["cache-index"]
         # 不可压缩的 9 MiB 样本超过个人代理分段阈值（8 MiB）。
         sample = root / "sample"
@@ -221,7 +268,7 @@ exit 1
         reads.clear()
         calls.write_text("")
         archive = Path(path).name[:32] + ".narinfo"
-        with proxy(binary, reader, root, "--segments", "memory", "--snapshot-digest", pinned,
+        with proxy(cli, reader, root, "--segments", "memory", "--snapshot-digest", pinned,
                    "--non-interactive") as (read, url, netrc):
             assert calls.read_text().count(lookup) == 1 and state.read_text().strip() == "yes"
             assert not (root / "prompted").exists()
@@ -253,36 +300,13 @@ exit 1
         assert not writes
 
         tags["cache-index"] = pinned
-        token = "fixture-pat"
-        ordinary = {**reader, "FAULT": "login"}
-        login(binary, ordinary, "invalid-pat", False)
-        assert not (root / "saved").exists()
-        # 初始化后改变包可见性或匿名访问权限，个人入口必须重新核对，不能保存 PAT 或就绪。
-        for packages.failure in ("public", "anonymous", "wrong-package"):
-            login(binary, ordinary, token, False)
-            assert not (root / "saved").exists()
-            for args in (["auth", "status"], ["proxy", "--personal", "--trusted-key", trusted,
-                                             "--port", str(free_port()), "--ready-file", ready, "--segments", "memory"]):
-                result = subprocess.run([binary, *args, "--non-interactive"], env=reader,
-                                        timeout=10, capture_output=True, text=True)
-                assert result.returncode and "GHCR" in result.stderr
-                assert not ready.exists() and not list(directory.glob("local-*.netrc"))
-        packages.failure = None
-        login(binary, ordinary, token, True)
-        assert (root / "saved").exists()
-        subprocess.run([binary, "auth", "status"], env=ordinary, timeout=10, check=True)
-        listing = subprocess.check_output([binary, "list", "--all", "--format", "paths"],
-                                          env=ordinary, text=True, timeout=10)
-        assert listing.strip() == path
+        check_login(path)
         results = root / "github-output"
         env.update(GITHUB_OUTPUT=str(results), GITHUB_ACTIONS="true")
         summary = check("list", "--all", "--format", "paths", stdout=True)
         assert "Total Entries: 1" in summary and path not in summary
         assert "total_count=1" in results.read_text() and "matched_count=1" in results.read_text()
         assert path not in results.read_text()
-        with proxy(binary, ordinary, root, "--segments", "memory") as (_, _, netrc):
-            subprocess.run([binary, "auth", "logout"], env=ordinary, timeout=10, check=True)
-            assert not (root / "saved").exists() and not netrc.exists()
         disk = ("--segments", "disk", "--partial-dir", root / "partials",
                 "--disk-limit-mib", "20", "--partial-ttl-hours", "1")
 
@@ -301,14 +325,14 @@ exit 1
         calls.write_text("")
         packages.personal_calls.clear()
         packages.failure = "missing-tail"
-        with proxy(binary, reader, root, *disk, token=token) as (read, _, _):
+        with proxy(cli, reader, root, *disk, token=token) as (read, _, _):
             interrupted(read)
             assert not json.loads(read("/_status"))["remote_connected"]
         first_piece = "bytes=0-2097151"  # 2 MiB 的首段
         assert ranges().count(first_piece) == 1
         packages.personal_calls.clear()
         packages.failure = "retry-tail"
-        with proxy(binary, reader, root, *disk, token=token) as (read, _, _):
+        with proxy(cli, reader, root, *disk, token=token) as (read, _, _):
             assert read("/private/" + nar) == blobs[digest]
         requested = ranges()
         assert first_piece not in requested and len(requested) == len(set(requested)) + 1, requested
@@ -319,8 +343,8 @@ exit 1
         official = "/rp0k8bjpf5j3pqq5k0pw5kymqmp4fyql.narinfo"
         packages.official[official] = (Path(__file__).resolve().parents[1] /
                                        "crates/nixcache/src/nix/bun.narinfo").read_bytes()
-        with proxy(binary, reader, root, *memory, "--non-interactive") as (resident, _, netrc), \
-                proxy(binary, reader, root, *memory, token=token) as (temporary, _, second):
+        with proxy(cli, reader, root, *memory, "--non-interactive") as (resident, _, netrc), \
+                proxy(cli, reader, root, *memory, token=token) as (temporary, _, second):
             assert netrc.read_bytes() != second.read_bytes()
             for read in (resident, temporary):
                 read("/private/" + archive, 401, Authorization="Basic invalid")
@@ -352,17 +376,4 @@ exit 1
             assert json.loads(temporary("/_status"))["integrity_error"]
         assert not writes
 
-        # 系统凭据和终端仅供选择一种，坏令牌不能回退到已存凭据、旧会话或上游。
-        for value, requests in (("invalid-pat", 1), ("nco1_" + "x" * 43, 0), ("", 0)):
-            calls.write_text("")
-            packages.personal_calls.clear()
-            result = subprocess.run([binary, "proxy", "--personal", "--trusted-key", trusted,
-                                     "--port", str(free_port()), "--ready-file", ready, *memory,
-                                     "--non-interactive", "--token-stdin"], input=value + "\n",
-                                    env=reader, timeout=10, capture_output=True, text=True)
-            assert result.returncode == 1 and "GHCR" in result.stderr
-            assert not value or value not in result.stderr + result.stdout
-            assert not calls.read_text() and not ready.exists() and not list(directory.glob("local-*.netrc"))
-            assert sum(path == "/token" for _, path, _ in packages.personal_calls) == requests
-            assert not writes
         print("个人代理单 PAT、无交互凭据、附件解密、指定快照、空缓存验签和分段续传通过。")

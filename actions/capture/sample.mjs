@@ -128,7 +128,7 @@ function performanceReport(paths, capture, outcomes, evidence, {dir,session,reco
     : counts.covered*2>privateCount ? 'incremental' : 'cold';
   const {startedAtMs:start,finishedAtMs:end} = evidence;
   const began = [registration?.startedAtMs, proxy?.startedAtMs].filter(valid).toSorted((a,b)=>a-b)[0];
-  const remote = operations(process.env.NIXCACHE_OPERATIONS || join(dir,'operations.private'), event=>
+  const remote = operations(join(dir,'operations.private'), event=>
     elapsed(start,end)===null ? 'unknown' : event.at<start ? 'startup' : event.at<end ? 'build' : 'finish');
   return {attempt:capture.attempt,scenario,counts,status:evidence.status ?? null,
     startedAtMs:began,closedAtMs,buildStartedAtMs:start,buildFinishedAtMs:end,
@@ -181,7 +181,8 @@ export function renderSample({paths,timing}) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const { RUNNER_TEMP:dir, NIXCACHE_SYSTEM:system, NIXCACHE_BUILD_SESSION:session, GITHUB_STEP_SUMMARY:summary } = process.env;
+  const { RUNNER_TEMP:dir, GITHUB_STEP_SUMMARY:summary } = process.env;
+  const [system, session] = process.argv.slice(2);
   const read = (...parts) => readFileSync(join(...parts),'utf8');
   const lines = file => read(file).split('\n').filter(Boolean).map(line=>JSON.parse(line));
   try {

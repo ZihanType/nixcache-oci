@@ -1,9 +1,9 @@
 //! 仅在受信工作流显式启用时，按发出的 HTTP 请求记录远端成本。日志留在 Runner 私有目录。
 use std::{
-    env,
     fs::{File, OpenOptions},
     io::Write,
-    sync::{Mutex, OnceLock},
+    path::Path,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -14,79 +14,79 @@ use serde_json::{Value, json, to_vec};
 use sha2::{Digest, Sha256};
 use tokio::time::sleep;
 
-fn journal() -> Option<&'static Mutex<File>> {
-    static JOURNAL: OnceLock<Option<Mutex<File>>> = OnceLock::new();
-    JOURNAL
-        .get_or_init(|| {
-            let path = env::var_os("NIXCACHE_OPERATIONS").filter(|p| !p.is_empty())?;
-            let mut options = OpenOptions::new();
-            options.create(true).append(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            match options.open(path) {
-                Ok(file) => Some(Mutex::new(file)),
-                Err(_) => {
-                    eprintln!("警告：无法创建远端计量日志");
-                    None
-                }
-            }
-        })
-        .as_ref()
-}
+/// 克隆客户端时共用同一条日志，独立创建的客户端分别记录。
+#[derive(Clone, Debug, Default)]
+pub(super) struct Operations(Option<Arc<Mutex<File>>>);
 
-pub(super) async fn registry(builder: RequestBuilder) -> Result<Response, Error> {
-    let Some(file) = journal() else {
-        return builder.send().await;
-    };
-    let (client, request) = builder.build_split();
-    let request = request?;
-    // 仅以 OCI 资源名的散列去重。不得记录 URL、认证参数、仓库名或原始摘要。
-    let path = request.url().path();
-    let (kind, resource) = if matches!(*request.method(), Method::GET | Method::HEAD) {
-        if let Some((_, name)) = path.rsplit_once("/manifests/") {
-            ("manifest", Some(name))
-        } else if let Some((_, name)) = path.rsplit_once("/blobs/") {
-            let kind = if request.method() == Method::HEAD {
-                "head"
-            } else {
-                "download"
-            };
-            (kind, Some(name))
-        } else {
-            return client.execute(request).await;
+impl Operations {
+    pub(super) fn open(path: &Path) -> Self {
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-    } else {
-        ("write", None)
-    };
-    let key = resource.map(|s| URL_SAFE_NO_PAD.encode(Sha256::digest(s.as_bytes())));
-    let started = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|t| t.as_millis());
-    let clock = Instant::now();
-    let result = client.execute(request).await;
-    let status = result.as_ref().ok().map(|r| r.status().as_u16());
-    let event = json!({"at":started, "ms":clock.elapsed().as_millis(), "kind":kind, "key":key, "status":status});
-    write(file, event);
-    result
-}
+        match options.open(path) {
+            Ok(file) => Self(Some(Arc::new(Mutex::new(file)))),
+            Err(_) => {
+                eprintln!("警告：无法创建远端计量日志");
+                Self::default()
+            }
+        }
+    }
 
-// 只有真正等待后才计入退避，区分重试和等待已提交标签可见等其他显式等待。
-pub async fn pause(delay: Duration, retry: bool) {
-    let at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|t| t.as_millis());
-    let clock = Instant::now();
-    sleep(delay).await;
-    if let Some(file) = journal() {
-        write(
-            file,
-            json!({"at":at, "ms":clock.elapsed().as_millis(), "kind":"wait", "retry":retry}),
-        );
+    pub(super) async fn registry(&self, builder: RequestBuilder) -> Result<Response, Error> {
+        let Some(file) = &self.0 else {
+            return builder.send().await;
+        };
+        let (client, request) = builder.build_split();
+        let request = request?;
+        // 仅以 OCI 资源名的散列去重。不得记录 URL、认证参数、仓库名或原始摘要。
+        let path = request.url().path();
+        let (kind, resource) = if matches!(*request.method(), Method::GET | Method::HEAD) {
+            if let Some((_, name)) = path.rsplit_once("/manifests/") {
+                ("manifest", Some(name))
+            } else if let Some((_, name)) = path.rsplit_once("/blobs/") {
+                let kind = if request.method() == Method::HEAD {
+                    "head"
+                } else {
+                    "download"
+                };
+                (kind, Some(name))
+            } else {
+                return client.execute(request).await;
+            }
+        } else {
+            ("write", None)
+        };
+        let key = resource.map(|s| URL_SAFE_NO_PAD.encode(Sha256::digest(s.as_bytes())));
+        let started = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|t| t.as_millis());
+        let clock = Instant::now();
+        let result = client.execute(request).await;
+        let status = result.as_ref().ok().map(|r| r.status().as_u16());
+        let event = json!({"at":started, "ms":clock.elapsed().as_millis(), "kind":kind, "key":key, "status":status});
+        write(file, event);
+        result
+    }
+
+    // 只有真正等待后才计入退避，区分重试和等待已提交标签可见等其他显式等待。
+    pub(super) async fn pause(&self, delay: Duration, retry: bool) {
+        let at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|t| t.as_millis());
+        let clock = Instant::now();
+        sleep(delay).await;
+        if let Some(file) = &self.0 {
+            write(
+                file,
+                json!({"at":at, "ms":clock.elapsed().as_millis(), "kind":"wait", "retry":retry}),
+            );
+        }
     }
 }
 

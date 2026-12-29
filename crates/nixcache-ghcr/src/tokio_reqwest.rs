@@ -1,5 +1,4 @@
 use std::{
-    env,
     error::Error,
     io::Error as IoError,
     path::Path,
@@ -19,10 +18,10 @@ use http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_LENGTH};
 use reqwest::{Body, Client, redirect::Policy};
 
 use crate::{
-    MetadataCacheStats, OciClient, OciError, OciReadLimits, OciTransport, RegistryCredentials,
+    GhcrConfig, MetadataCacheStats, OciClient, OciError, OciTransport, RegistryCredentials,
     TransportError, check_content_length, collect_limited,
     metadata_cache::{MetadataDiskCache, RequestKind},
-    operations::{pause, registry},
+    operations::Operations,
     upload_journal::UploadJournal,
 };
 
@@ -73,6 +72,7 @@ impl BlobTransfer {
 pub struct ReqwestTransport {
     client: Client,
     journal: Option<UploadJournal>,
+    operations: Operations,
     pub(crate) transfer: Option<BlobTransfer>,
     budget: Option<Arc<AtomicUsize>>,
     metadata_cache: Option<Arc<MetadataDiskCache>>,
@@ -100,13 +100,7 @@ impl Default for ReqwestTransport {
             .timeout(Duration::from_secs(120))
             .build()
             .unwrap_or_else(|_| Client::new());
-        Self {
-            client,
-            journal: None,
-            budget: None,
-            metadata_cache: None,
-            transfer: None,
-        }
+        Self::new(client)
     }
 }
 
@@ -115,6 +109,7 @@ impl ReqwestTransport {
         Self {
             client,
             journal: None,
+            operations: Operations::default(),
             budget: None,
             metadata_cache: None,
             transfer: None,
@@ -190,7 +185,7 @@ impl ReqwestTransport {
                 _ => return result,
             };
             // 临时错误最多重读两次，Retry-After 以秒计并限制为十秒。
-            pause(Duration::from_secs(wait), true).await;
+            self.retry_after(Duration::from_secs(wait)).await;
         }
     }
 
@@ -205,7 +200,9 @@ impl ReqwestTransport {
         } else {
             self.client.head(url)
         };
-        let resp = registry(request.headers(headers))
+        let resp = self
+            .operations
+            .registry(request.headers(headers))
             .await
             .map_err(map_reqwest_error)?;
         let status = resp.status();
@@ -224,36 +221,36 @@ impl ReqwestTransport {
         ))
     }
 
-    /// 可选请求体计量文件，只记录请求编号和大小，不记录凭据、地址或内容。
-    pub fn with_upload_journal(mut self, path: &Path) -> Result<Self, TransportError> {
-        self.journal = Some(UploadJournal::open(path)?);
-        Ok(self)
-    }
-
     /// 缓存是可丢弃的性能优化，目录不可用时读取回源，写入失败只记录统计。
     pub fn with_metadata_cache(mut self, path: &Path) -> Self {
         self.metadata_cache = Some(Arc::new(MetadataDiskCache::new(path)));
         self
     }
 
-    fn for_access(write_access: bool) -> Result<Self, TransportError> {
-        let mut transport = Self::default();
-        if write_access
-            && let Some(path) =
-                env::var_os("NIXCACHE_UPLOAD_JOURNAL").filter(|path| !path.is_empty())
-        {
-            // 计量不可用时仍发送原请求。汇总端独立核对预期来源。
-            match UploadJournal::open(Path::new(&path)) {
-                Ok(journal) => transport.journal = Some(journal),
-                Err(_) => eprintln!("警告：无法创建上传计量日志"),
-            }
-        }
-        if let Some(path) =
-            env::var_os("NIXCACHE_METADATA_CACHE_DIR").filter(|path| !path.is_empty())
-        {
-            transport = transport.with_metadata_cache(Path::new(&path));
-        }
-        Ok(transport)
+    pub(super) fn configure(&mut self, config: &GhcrConfig, write_access: bool) {
+        // 计量不可用时仍发送原请求，汇总端独立核对预期来源。
+        self.journal = config
+            .upload_journal
+            .as_deref()
+            .filter(|_| write_access)
+            .and_then(
+                |path| match UploadJournal::open(path, config.private_metrics) {
+                    Ok(journal) => Some(journal),
+                    Err(_) => {
+                        eprintln!("警告：无法创建上传计量日志");
+                        None
+                    }
+                },
+            );
+        self.operations = config
+            .operations
+            .as_deref()
+            .map(Operations::open)
+            .unwrap_or_default();
+        self.metadata_cache = config
+            .metadata_cache_dir
+            .as_deref()
+            .map(|path| Arc::new(MetadataDiskCache::new(path)));
     }
 
     fn observe_request(&self, kind: RequestKind) {
@@ -318,7 +315,7 @@ impl OciTransport for ReqwestTransport {
             cache.retry(delay);
             cache.wait(delay);
         }
-        pause(delay, true).await;
+        self.operations.pause(delay, true).await;
     }
 
     fn retries_get_internally(&self) -> bool {
@@ -361,7 +358,9 @@ impl OciTransport for ReqwestTransport {
         max_bytes: u64,
     ) -> Result<(StatusCode, HeaderMap, Self::BodyStream), TransportError> {
         self.observe_request(RequestKind::Get);
-        let resp = registry(self.client.get(url).headers(headers))
+        let resp = self
+            .operations
+            .registry(self.client.get(url).headers(headers))
             .await
             .map_err(map_reqwest_error)?;
         let status = resp.status();
@@ -380,7 +379,9 @@ impl OciTransport for ReqwestTransport {
         headers: HeaderMap,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
         self.observe_request(RequestKind::Write);
-        let resp = registry(self.client.post(url).headers(headers))
+        let resp = self
+            .operations
+            .registry(self.client.post(url).headers(headers))
             .await
             .map_err(map_reqwest_error)?;
         Ok((resp.status(), resp.headers().clone()))
@@ -394,14 +395,16 @@ impl OciTransport for ReqwestTransport {
     ) -> Result<StatusCode, TransportError> {
         self.observe_request(RequestKind::Write);
         headers.insert(CONTENT_LENGTH, HeaderValue::from(body.len() as u64));
-        let resp = registry(
-            self.client
-                .put(url)
-                .headers(headers)
-                .body(self.bytes_body(body)?),
-        )
-        .await
-        .map_err(map_reqwest_error)?;
+        let resp = self
+            .operations
+            .registry(
+                self.client
+                    .put(url)
+                    .headers(headers)
+                    .body(self.bytes_body(body)?),
+            )
+            .await
+            .map_err(map_reqwest_error)?;
         Ok(resp.status())
     }
 
@@ -413,20 +416,24 @@ impl OciTransport for ReqwestTransport {
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
         self.observe_request(RequestKind::Write);
         headers.insert(CONTENT_LENGTH, HeaderValue::from(body.len() as u64));
-        let resp = registry(
-            self.client
-                .put(url)
-                .headers(headers)
-                .body(self.bytes_body(body)?),
-        )
-        .await
-        .map_err(map_reqwest_error)?;
+        let resp = self
+            .operations
+            .registry(
+                self.client
+                    .put(url)
+                    .headers(headers)
+                    .body(self.bytes_body(body)?),
+            )
+            .await
+            .map_err(map_reqwest_error)?;
         Ok((resp.status(), resp.headers().clone()))
     }
 
     async fn delete(&self, url: &str, headers: HeaderMap) -> Result<StatusCode, TransportError> {
         self.observe_request(RequestKind::Delete);
-        let resp = registry(self.client.delete(url).headers(headers))
+        let resp = self
+            .operations
+            .registry(self.client.delete(url).headers(headers))
             .await
             .map_err(map_reqwest_error)?;
         Ok(resp.status())
@@ -438,7 +445,9 @@ impl OciTransport for ReqwestTransport {
         headers: HeaderMap,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
         self.observe_request(RequestKind::Delete);
-        let resp = registry(self.client.delete(url).headers(headers))
+        let resp = self
+            .operations
+            .registry(self.client.delete(url).headers(headers))
             .await
             .map_err(map_reqwest_error)?;
         Ok((resp.status(), resp.headers().clone()))
@@ -448,7 +457,7 @@ impl OciTransport for ReqwestTransport {
         if let Some(cache) = &self.metadata_cache {
             cache.wait(duration);
         }
-        pause(duration, false).await;
+        self.operations.pause(duration, false).await;
     }
 }
 
@@ -458,24 +467,33 @@ pub fn create_tokio_reqwest_client(
     repo: &str,
     credentials: impl Into<RegistryCredentials>,
     write_access: bool,
-    limits: OciReadLimits,
+    config: GhcrConfig,
 ) -> Result<OciClient<ReqwestTransport>, OciError> {
-    let transport = ReqwestTransport::for_access(write_access)?;
-    OciClient::with_transport(registry, repo, credentials, write_access, transport, limits)
+    OciClient::with_reqwest_transport(
+        registry,
+        repo,
+        credentials,
+        write_access,
+        ReqwestTransport::default(),
+        config,
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use bytes::Bytes;
     use http::{HeaderMap, StatusCode};
     use serde_json::{Value, from_str, json};
+    use tempfile::tempdir;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{header, method, path, query_param},
     };
 
     use super::{ReqwestTransport, create_tokio_reqwest_client};
-    use crate::{BearerChallenge, OciTransport, RegistryCredentials, TransportError};
+    use crate::{BearerChallenge, GhcrConfig, OciTransport, RegistryCredentials, TransportError};
 
     #[tokio::test]
     async fn inventory_distinguishes_denied_redirect_from_exhausted_budget() {
@@ -554,12 +572,6 @@ mod tests {
 
     #[tokio::test]
     async fn journal_matches_sent_http_bodies_including_retry() {
-        use std::{
-            env::temp_dir,
-            fs,
-            time::{SystemTime, UNIX_EPOCH},
-        };
-
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
             .and(path("/upload"))
@@ -572,14 +584,21 @@ mod tests {
             .respond_with(ResponseTemplate::new(201))
             .mount(&server)
             .await;
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = temp_dir().join(format!("nixcache-journal-{nonce}.jsonl"));
-        let transport = ReqwestTransport::default()
-            .with_upload_journal(&path)
-            .unwrap();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("uploads.jsonl");
+        let config = GhcrConfig {
+            upload_journal: Some(path.clone()),
+            ..Default::default()
+        };
+        let client = create_tokio_reqwest_client(
+            &server.address().to_string(),
+            "test/repo",
+            "",
+            true,
+            config,
+        )
+        .unwrap();
+        let transport = client.transport();
         let url = format!("{}/upload", server.uri());
         let body = Bytes::from(vec![42; 100_000]);
         assert_eq!(
@@ -599,7 +618,6 @@ mod tests {
         let requests = server.received_requests().await.unwrap();
         let on_wire: usize = requests.iter().map(|request| request.body.len()).sum();
         let text = fs::read_to_string(&path).unwrap();
-        fs::remove_file(&path).unwrap();
         let events: Vec<Value> = text.lines().map(|line| from_str(line).unwrap()).collect();
         let measured: u64 = events
             .iter()

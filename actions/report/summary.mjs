@@ -57,15 +57,14 @@ export function expectedUploadSources(jobs, { prepareJob, publishJob, gcJob, bui
 
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [, , mode, file, output] = process.argv;
+  const [, , mode, file, output, prepareJob, publishJob, gcJob, buildPrefix] = process.argv;
   const data = JSON.parse(readFileSync(mode==='artifacts'?0:file));
   if (mode === 'artifacts') {
     for (const name of uploadNames(data)) console.log(name);
   } else if (mode === 'expected') {
     const skipped = [];
     const sources = expectedUploadSources(data, {
-      prepareJob:process.env.PREPARE_JOB, publishJob:process.env.PUBLISH_JOB,
-      gcJob:process.env.GC_JOB, buildPrefix:process.env.BUILD_PREFIX,
+      prepareJob, publishJob, gcJob, buildPrefix,
     }, skipped);
     if (skipped.length) {
       appendFileSync(process.env.GITHUB_STEP_SUMMARY,

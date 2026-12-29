@@ -1,8 +1,11 @@
 pub mod artifact;
 pub mod cli;
 mod credentials;
-mod env;
+pub mod inputs;
+
 pub mod error;
+#[cfg(feature = "test-ghcr")]
+pub mod fixtures;
 mod gc_report;
 pub mod init;
 pub mod list;

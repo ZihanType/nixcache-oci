@@ -17,6 +17,9 @@ function fixture({ metadata = false } = {}) {
 const http = require('node:http');
 const args = process.argv.slice(2);
 if (args.shift() !== 'proxy') process.exit(2);
+if (args[args.indexOf('--repo')+1] !== 'fixture/repo' || args[args.indexOf('--public-key')+1] !== 'fixture-public') process.exit(2);
+if (process.env.CACHE_TOKEN || process.env.GITHUB_TOKEN || args.includes('fixture-token')) process.exit(2);
+if (require('node:fs').readFileSync(args[args.indexOf('--github-token-file')+1],'utf8').trim() !== 'fixture-token') process.exit(2);
 if (args[args.indexOf('--listen')+1] !== '127.0.0.1') process.exit(2);
 const alphabet = '0123456789abcdfghijklmnpqrsvwxyz';
 const root = 'a'.repeat(32) + '-root';
@@ -35,7 +38,10 @@ const server = http.createServer((request, response) => {
 server.listen(Number(args[args.indexOf('--port')+1]), '127.0.0.1');
 process.on('SIGTERM', () => server.close(() => process.exit(0)));
 `, { mode: 0o755 });
-  const env = { ...process.env, RUNNER_TEMP: directory, NIXCACHE_PORT: port, NIXCACHE_SYSTEM: 'x86_64-linux', NIXCACHE_REPO: 'fixture/repo', GITHUB_TOKEN: 'fixture', PATH: bin + ':' + process.env.PATH };
+  const env = { ...process.env, RUNNER_TEMP: directory, PORT:port, OBSERVE:'false',
+    CACHE_REPO:'fixture/repo', CACHE_TOKEN:'fixture-token', PUBLIC_KEY:'fixture-public', UPSTREAM:'',
+    SYSTEM:'', BUILD_TARGETS:'', INPUT_ID_FILE:'', BUILD_TARGETS_SHA256_FILE:'', SIGNING_KEY:'',
+    GITHUB_TOKEN:'other-token', NIXCACHE_PORT:'invalid', NIXCACHE_REPO:'other/pkg', NIXCACHE_PUBLIC_KEY:'other-public', PATH: bin + ':' + process.env.PATH };
   const invoke = (...args) => spawnSync('bash', [script, ...args], { env, encoding: 'utf8', timeout: 10000 });
   return { directory, env, invoke, close() { invoke('stop'); rmSync(directory, { recursive: true, force: true }); } };
 }
@@ -44,7 +50,7 @@ test('代理会话在命令成功或失败后都停止，保留命令退出码',
   const context = fixture();
   try {
     for (const status of [0, 7]) {
-      const result = context.invoke('run', 'bash', '-c', `test "$NIXCACHE_PROXY_URL" = ${url}; exit ${status}`);
+      const result = context.invoke('run', 'bash', '-c', `test -z "$CACHE_TOKEN$GITHUB_TOKEN" || exit 98; exit ${status}`);
       assert.equal(result.status, status, result.stderr);
       assert.equal(existsSync(join(context.directory, 'nixcache-proxy.pid')), false);
     }
@@ -90,9 +96,9 @@ for (const mode of ['run', 'workflow']) {
         const started = context.invoke('start');
         assert.equal(started.status, 0, started.stderr);
         const workflow = readFileSync(new URL('../actions/proxy/action.yml', import.meta.url), 'utf8');
-        const enable = workflow.split('        if [[ "$OPERATION" == start || "$OPERATION" == ready ]]; then')[1].split('        fi')[0];
+        const enable = workflow.split('        if [[ "$OPERATION" == start || "$OPERATION" == ready ]]; then')[1].split('\n        fi')[0];
         const output = join(context.directory, 'github-env');
-        const enabled = spawnSync('bash', ['-c', enable], { env: { ...context.env, GITHUB_ENV: output }, encoding: 'utf8' });
+        const enabled = spawnSync('bash', ['-c', enable], { env: { ...context.env, GITHUB_ENV: output, GITHUB_OUTPUT:join(context.directory, "output") }, encoding: 'utf8' });
         assert.equal(enabled.status, 0, enabled.stderr);
         const lines = readFileSync(output, 'utf8').trim().split('\n');
         const marker = lines.shift().split('<<')[1];
