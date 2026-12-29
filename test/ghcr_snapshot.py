@@ -122,8 +122,9 @@ def check_snapshot(cli, env, check, packages, blobs, tags, manifests, writes, re
 
         assert not any(part.startswith("manifests/nixcache-path-") for _, part in reads)
         assert not any(part == "blobs/" + controlled["layers"][0]["digest"] for _, part in reads)
+        # 复用的根和分片无须再次上传。提交前仍要向注册表逐层核实存在性和长度。
         for layer in [layers[0], *layers[2:]]:
-            assert ("HEAD", "blobs/" + layer["digest"]) not in reads
+            assert reads.count(("HEAD", "blobs/" + layer["digest"])) == 1
 
         # 按摘要读取旧快照。新客户端没有构建端的 Nix 缓存，也不依赖元数据服务。
         reads.clear()
@@ -215,7 +216,7 @@ def check_snapshot(cli, env, check, packages, blobs, tags, manifests, writes, re
             current = tags["cache-index"]
             changed = json.loads(manifests[current])["layers"]
             assert current != renewed and len(changed) == 4 and latest[2] in changed[2:]
-            assert ("HEAD", "blobs/" + latest[2]["digest"]) not in reads
+            assert reads.count(("HEAD", "blobs/" + latest[2]["digest"])) == 1
             assert status(url)["snapshot_digest"] == renewed
             http_error(f"{url}/{parent_hash}.narinfo", 404)
             with urlopen(refresh, timeout=5) as response:
