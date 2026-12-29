@@ -7,7 +7,10 @@ use std::{
 use super::{Faults, Level, Stats};
 use futures_util::{StreamExt, stream};
 use nixcache_core::{NarDigest, RunAttempt, RunId, StoreHash};
-use nixcache_ghcr::{OciClient, OciError, ReqwestTransport, TokenError, TransportError};
+use nixcache_ghcr::{
+    CompressionError as ZstdError, ContentDigest, OciClient, OciError, ReqwestTransport,
+    TokenError, TransportError,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::to_string;
 use thiserror::Error;
@@ -54,12 +57,20 @@ pub(super) fn classify(error: &OciError) -> Status {
         | Transport(TransportError::HttpStatus { status, .. }) => http_status(status.as_u16()),
         AuthenticationFailed { .. } | AuthChallengeInvalid { .. } | Token(_) => Authentication,
         Transport(TransportError::Timeout { .. }) => Timeout,
-        InvalidDescriptor { .. }
+        InvalidDescriptor(_)
         | DigestMismatch { .. }
         | HeaderDigestMismatch { .. }
+        | InvalidDigestHeader { .. }
+        | Transport(TransportError::ContentLength(_))
         | SizeMismatch { .. }
         | SizeLimitExceeded { .. }
         | InvalidUtf8Manifest(_)
+        | Compression(
+            ZstdError::Decode(_)
+            | ZstdError::EmptyBuffer
+            | ZstdError::InvalidMagic { .. }
+            | ZstdError::OutputLimitExceeded { .. },
+        )
         | Json(_)
         | Core(_) => Conflict,
         InvalidEndpoint(_)
@@ -73,7 +84,7 @@ pub(super) fn classify(error: &OciError) -> Status {
         | UploadDigestUnavailable
         | UploadLocationMissing
         | UnsupportedMediaType(_)
-        | Compression(_)
+        | Compression(ZstdError::Encode(_))
         | Io(_)
         | Transport(_) => Transient,
         AuthenticationNotReplayable { .. } => Authentication,
@@ -119,7 +130,7 @@ impl ManagedArchive {
         oci: &OciClient<ReqwestTransport>,
         digest: &NarDigest,
     ) -> (Status, Option<u64>, Option<String>) {
-        match oci.blobs().head_size(digest.as_str()).await {
+        match oci.blobs().head_size(&ContentDigest::from(digest)).await {
             Ok(Some(actual)) if actual == self.compressed_size => (Present, Some(actual), None),
             Ok(Some(n)) => (Conflict, Some(n), None),
             Ok(None) => (Missing, None, None),

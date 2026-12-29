@@ -1,6 +1,7 @@
 //! Registry endpoint construction shared by all domain clients.
 
 use crate::{
+    ContentDigest,
     backend::{RegistryEndpoint, ghcr::PACKAGE_SUFFIX},
     error::OciError,
 };
@@ -11,7 +12,7 @@ pub(super) fn manifest_url(endpoint: &RegistryEndpoint, repo: &str, reference: &
     ))
 }
 
-pub(super) fn blob_url(endpoint: &RegistryEndpoint, repo: &str, digest: &str) -> String {
+pub(super) fn blob_url(endpoint: &RegistryEndpoint, repo: &str, digest: &ContentDigest) -> String {
     endpoint.api_url(&format!("/v2/{repo}/{PACKAGE_SUFFIX}/blobs/{digest}"))
 }
 
@@ -23,7 +24,7 @@ pub(super) fn tags_url(endpoint: &RegistryEndpoint, repo: &str) -> String {
     endpoint.api_url(&format!("/v2/{repo}/{PACKAGE_SUFFIX}/tags/list"))
 }
 
-pub(super) fn with_digest(url: &str, digest: &str) -> String {
+pub(super) fn with_digest(url: &str, digest: &ContentDigest) -> String {
     let separator = if url.contains('?') { '&' } else { '?' };
     format!("{url}{separator}digest={digest}")
 }

@@ -9,7 +9,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use nixcache_core::{IndexEntry, NarDigest, StoreHash, validate_store_path};
-use nixcache_ghcr::{OciClient, OciError, OciTransport};
+use nixcache_ghcr::{ContentDigest, OciClient, OciError, OciTransport};
 use ring::digest::{Context, SHA256};
 use tokio::io::{AsyncBufRead, AsyncReadExt};
 use tokio_util::io::StreamReader;
@@ -208,7 +208,7 @@ impl Archive {
         digest: &NarDigest,
         bytes: &mut u64,
     ) -> Result<(), BuilderError> {
-        let response = oci.blobs().stream(digest.as_str()).await?;
+        let response = oci.blobs().stream(&ContentDigest::from(digest)).await?;
         if response.status.as_u16() != 200 {
             return Err(BuilderError::Archive(ArchiveError::Truncated));
         }

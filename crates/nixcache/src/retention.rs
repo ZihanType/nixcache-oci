@@ -361,7 +361,7 @@ async fn candidates(
         let entry = match oci.paths().read(tag, key).await {
             Ok(Some(entry)) => entry,
             Ok(None) => return Err(RetentionError::MissingTag(tag.clone()).into()),
-            Err(OciError::InvalidDescriptor { .. } | OciError::Core(_) | OciError::Json(_)) => {
+            Err(OciError::InvalidDescriptor(_) | OciError::Core(_) | OciError::Json(_)) => {
                 continue;
             }
             Err(error) => return Err(error.into()),

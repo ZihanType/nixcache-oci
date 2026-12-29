@@ -24,7 +24,7 @@ use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use nixcache_core::{
     NarDigest, NarInfo, NarInfoMeta, StoreHash, signature::nix32, validate_store_path,
 };
-use nixcache_ghcr::{OciClient, OciError, ReqwestTransport};
+use nixcache_ghcr::{ContentDigest, OciClient, OciError, ReqwestTransport};
 use reqwest::{Client, redirect::Policy};
 use ring::digest::{Context, SHA256};
 use tempfile::{TempDir, tempdir};
@@ -95,7 +95,7 @@ async fn private_body(
     let response = cache
         .oci
         .blobs()
-        .stream(digest.as_str())
+        .stream(&ContentDigest::from(&digest))
         .await
         .map_err(|e| cache.failed(&digest, classify(&e)))?;
     if response.status != StatusCode::OK {

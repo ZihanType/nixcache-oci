@@ -169,7 +169,7 @@ async fn inventory_keeps_its_request_budget_and_never_opens_an_upload_journal() 
     let digest = ContentDigest::from_bytes(&bytes);
     client
         .transport()
-        .cache_metadata("entry", digest.as_str(), bytes)
+        .cache_metadata("entry", &digest, bytes)
         .await;
     assert_eq!(client.transport().remaining_requests(), Some(1));
     assert_eq!(client.transport().metadata_cache_stats().unwrap().stored, 1);

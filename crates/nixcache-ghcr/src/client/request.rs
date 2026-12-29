@@ -47,7 +47,7 @@ fn transient_read_failure<B>(
             | TransportError::RequestBudgetExhausted
             | TransportError::HttpStatus { .. }
             | TransportError::InvalidUri { .. }
-            | TransportError::HeaderParse { .. }
+            | TransportError::ContentLength(_)
             | TransportError::ResponseTooLarge { .. },
         ) => None,
     }

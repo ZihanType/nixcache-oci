@@ -345,9 +345,9 @@ impl Scan {
                 InventoryError::SizeMissing(entry.narinfo_meta.store_path.clone())
             })?;
             self.archive(
-                &ContentDigest::parse(entry.nar_digest.as_str())?,
+                &ContentDigest::from(&entry.nar_digest),
                 size,
-                &ContentDigest::parse(manifest.digest.as_str())?,
+                &ContentDigest::from(&manifest.digest),
             );
         }
         Ok(())
@@ -488,11 +488,7 @@ async fn read(oci: &Client, (kind, id): Task) -> Read {
             Read::Manifest(id, result)
         }
         Kind::Head => {
-            let result = oci
-                .blobs()
-                .head_size(id.as_str())
-                .await
-                .map_err(BuilderError::from);
+            let result = oci.blobs().head_size(&id).await.map_err(BuilderError::from);
             Read::Head(id, result)
         }
     }

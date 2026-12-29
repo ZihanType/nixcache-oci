@@ -17,8 +17,8 @@ use http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_LENGTH};
 use reqwest::{Body, Client, redirect::Policy};
 
 use crate::{
-    GhcrConfig, MetadataCacheStats, OciClient, OciError, OciTransport, RegistryCredentials,
-    TransportError, check_content_length, collect_limited,
+    ContentDigest, GhcrConfig, MetadataCacheStats, OciClient, OciError, OciTransport,
+    RegistryCredentials, TransportError, check_content_length, collect_limited,
     metadata_cache::{MetadataDiskCache, RequestKind},
     operations::Operations,
     upload_journal::UploadJournal,
@@ -280,7 +280,7 @@ impl OciTransport for ReqwestTransport {
     async fn cached_metadata(
         &self,
         key: &str,
-        digest: &str,
+        digest: &ContentDigest,
         size: Option<u64>,
         limit: u64,
     ) -> Option<Bytes> {
@@ -290,7 +290,7 @@ impl OciTransport for ReqwestTransport {
         }
     }
 
-    async fn cache_metadata(&self, key: &str, digest: &str, bytes: Bytes) {
+    async fn cache_metadata(&self, key: &str, digest: &ContentDigest, bytes: Bytes) {
         if let Some(cache) = &self.metadata_cache {
             cache.write(key, digest, bytes).await;
         }

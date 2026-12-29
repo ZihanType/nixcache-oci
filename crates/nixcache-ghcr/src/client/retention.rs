@@ -1,4 +1,5 @@
 use crate::error::DescriptorError;
+use nixcache_core::json::JsonError;
 use std::collections::BTreeMap;
 
 use nixcache_core::{UploadLedger, timestamp::precise_offset};
@@ -60,7 +61,7 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
             Some(artifact) => match artifact.manifest {
                 OciArtifactManifest::Manifest(manifest) => Ok(Some((manifest, artifact.digest))),
                 OciArtifactManifest::Index(_) => {
-                    Err(invalid(reference, DescriptorError::ExpectedManifest))
+                    Err(OciError::from(DescriptorError::ExpectedManifest))
                 }
             },
         }
@@ -74,7 +75,7 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
             return Ok(None);
         };
         if layer.media_type != Media::Ledger {
-            return Err(invalid("ledger", DescriptorError::LedgerType));
+            return Err(OciError::from(DescriptorError::LedgerType));
         }
         let bytes = self.client.blobs().get_metadata_descriptor(layer).await?;
         let raw = ZstdCodec::decompress_limited(
@@ -84,10 +85,7 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         let ledger: UploadLedger = decode_metadata(&raw)?;
         ledger.validate()?;
         if ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
-            return Err(invalid(
-                layer.digest.as_str(),
-                DescriptorError::ForeignLedger,
-            ));
+            return Err(DescriptorError::ForeignLedger.into());
         }
         Ok(Some(ledger))
     }
@@ -95,7 +93,7 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
     pub async fn write_ledger(&self, ledger: &UploadLedger) -> Result<OciDescriptor, OciError> {
         ledger.validate()?;
         if ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
-            return Err(invalid("ledger", DescriptorError::ForeignLedger));
+            return Err(OciError::from(DescriptorError::ForeignLedger));
         }
         let (digest, size, _) = self.client.blobs().push_zstd_metadata(ledger).await?;
         Ok(OciDescriptor {
@@ -118,13 +116,13 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         );
         let existing = self.manifest(CHECK_TAG).await?;
         let digest = if let Some((manifest, digest)) = existing {
-            validate_kind(&manifest, ManagedKind::PermissionCheck, CHECK_TAG)?;
+            validate_kind(&manifest, ManagedKind::PermissionCheck)?;
             if manifest.layers[0].digest.as_str() != EMPTY_CONFIG_DIGEST {
-                return Err(invalid(CHECK_TAG, DescriptorError::ProbeData));
+                return Err(OciError::from(DescriptorError::ProbeData));
             }
             digest
         } else {
-            let json = candidate.canonical_json()?;
+            let json = candidate.canonical_json().map_err(JsonError::Encode)?;
             self.client.manifests().put(CHECK_TAG, &json).await?;
             compute_sha256_digest(json.as_bytes())
         };
@@ -132,21 +130,21 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         let id = api
             .probe_id(&digest, CHECK_TAG)
             .await?
-            .ok_or_else(|| invalid(CHECK_TAG, DescriptorError::ProbeUnverified))?;
+            .ok_or_else(|| OciError::from(DescriptorError::ProbeUnverified))?;
         api.delete_package_version(id).await?;
         if api.contains_version(id).await? {
-            return Err(invalid(CHECK_TAG, DescriptorError::ProbeRemains));
+            return Err(OciError::from(DescriptorError::ProbeRemains));
         }
         Ok(())
     }
 }
 
-fn validate_kind(
-    manifest: &OciImageManifest,
-    kind: ManagedKind,
-    target: &str,
-) -> Result<(), OciError> {
+fn validate_kind(manifest: &OciImageManifest, kind: ManagedKind) -> Result<(), OciError> {
     if manifest.layers.len() != 1
+        || manifest.config.media_type != Media::Config
+        || manifest.config.size != EMPTY_CONFIG_SIZE
+        || manifest.layers[0].media_type != Media::Config
+        || manifest.layers[0].size != EMPTY_CONFIG_SIZE
         || manifest.config.digest.as_str() != EMPTY_CONFIG_DIGEST
         || manifest
             .annotations
@@ -155,7 +153,7 @@ fn validate_kind(
             .map(String::as_str)
             != Some(kind.as_str())
     {
-        return Err(invalid(target, DescriptorError::ForeignProbe));
+        return Err(OciError::from(DescriptorError::ForeignProbe));
     }
     Ok(())
 }
@@ -212,12 +210,5 @@ pub(super) fn artifact_manifest(
             MANAGED_KIND.into(),
             kind.as_str().into(),
         )])),
-    }
-}
-
-fn invalid(target: &str, details: DescriptorError) -> OciError {
-    OciError::InvalidDescriptor {
-        target: target.into(),
-        details,
     }
 }

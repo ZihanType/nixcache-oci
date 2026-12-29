@@ -153,7 +153,7 @@ impl Failure {
                 TransportError::Io(_)
                 | TransportError::ConnectionFailed { .. }
                 | TransportError::Timeout { .. }
-                | TransportError::HeaderParse { .. }
+                | TransportError::ContentLength(_)
                 | TransportError::ResponseTooLarge { .. } => self.stage = Stage::Transport,
             },
             BlobCheckFailed(s)
@@ -164,6 +164,7 @@ impl Failure {
             | AuthenticationFailed { status: s, .. } => self.response(s.as_u16(), 1),
             PackageRequest(failure) => self.response(failure.status().as_u16(), 1),
             BlobNotFound { .. } => self.response(404, 1),
+            InvalidDigestHeader { .. } => self.stage = Stage::Digest,
             DigestMismatch {
                 expected, actual, ..
             }
@@ -173,8 +174,8 @@ impl Failure {
                 ..
             } => {
                 self.stage = Stage::Digest;
-                self.expected = Some(expected.clone());
-                self.actual = Some(actual.clone());
+                self.expected = Some(expected.to_string());
+                self.actual = Some(actual.to_string());
             }
             SizeLimitExceeded {
                 limit: expected,
@@ -189,7 +190,7 @@ impl Failure {
                 self.actual = Some(actual.to_string());
             }
             InvalidEndpoint(_)
-            | InvalidDescriptor { .. }
+            | InvalidDescriptor(_)
             | AuthChallengeInvalid { .. }
             | AuthenticationNotReplayable { .. }
             | DeletionVerificationFailed { .. }

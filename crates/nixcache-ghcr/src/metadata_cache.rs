@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use crate::{ContentDigest, MetadataCacheStats, OciError};
+use crate::{ContentDigest, MetadataCacheStats};
 use bytes::Bytes;
 use thiserror::Error;
 use tokio::{
@@ -28,8 +28,6 @@ pub(super) enum RequestKind {
 
 #[derive(Debug, Error)]
 enum CacheError {
-    #[error("元数据缓存摘要无效")]
-    Digest(#[from] OciError),
     #[error("元数据缓存对象不是普通文件")]
     NotFile,
     #[error("元数据缓存对象过大，上限 {limit} 字节，实际 {actual} 字节")]
@@ -107,12 +105,11 @@ impl MetadataDiskCache {
     async fn read_checked(
         &self,
         key: &str,
-        digest: &str,
+        digest: &ContentDigest,
         size: Option<u64>,
         limit: u64,
     ) -> Result<Option<Bytes>, CacheError> {
-        let expected = ContentDigest::parse(digest)?;
-        let path = self.entry_path(key, &expected);
+        let path = self.entry_path(key, digest);
         let file = match File::open(path).await {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -128,8 +125,11 @@ impl MetadataDiskCache {
         file.take(limit + 1).read_to_end(&mut bytes).await?;
         check_size(bytes.len() as u64, size, limit)?;
         let actual = ContentDigest::from_bytes(&bytes);
-        if actual != expected {
-            return Err(CacheError::ReadDigest { expected, actual });
+        if actual != *digest {
+            return Err(CacheError::ReadDigest {
+                expected: digest.clone(),
+                actual,
+            });
         }
         Ok(Some(Bytes::from(bytes)))
     }
@@ -137,7 +137,7 @@ impl MetadataDiskCache {
     pub(super) async fn read(
         &self,
         key: &str,
-        digest: &str,
+        digest: &ContentDigest,
         size: Option<u64>,
         limit: u64,
     ) -> Option<Bytes> {
@@ -156,12 +156,19 @@ impl MetadataDiskCache {
         }
     }
 
-    async fn write_checked(&self, key: &str, digest: &str, bytes: &[u8]) -> Result<(), CacheError> {
-        let expected = ContentDigest::parse(digest)?;
-        let path = self.entry_path(key, &expected);
+    async fn write_checked(
+        &self,
+        key: &str,
+        digest: &ContentDigest,
+        bytes: &[u8],
+    ) -> Result<(), CacheError> {
+        let path = self.entry_path(key, digest);
         let actual = ContentDigest::from_bytes(bytes);
-        if actual != expected {
-            return Err(CacheError::WriteDigest { expected, actual });
+        if actual != *digest {
+            return Err(CacheError::WriteDigest {
+                expected: digest.clone(),
+                actual,
+            });
         }
         let parent = path.parent().ok_or(CacheError::NoParent)?;
         fs::create_dir_all(parent).await?;
@@ -195,7 +202,7 @@ impl MetadataDiskCache {
         result.map_err(CacheError::Io)
     }
 
-    pub(super) async fn write(&self, key: &str, digest: &str, bytes: Bytes) {
+    pub(super) async fn write(&self, key: &str, digest: &ContentDigest, bytes: Bytes) {
         if bytes.len() as u64 > CACHE_OBJECT_LIMIT {
             return;
         }
@@ -259,27 +266,21 @@ mod tests {
         let dir = tempdir().unwrap();
         let cache = MetadataDiskCache::new(dir.path());
         let digest = ContentDigest::from_bytes(b"abc");
+        assert!(ContentDigest::parse("").is_err());
         assert!(matches!(
-            cache.write_checked("key", "", b"abc").await,
-            Err(CacheError::Digest(OciError::InvalidDescriptor { .. }))
-        ));
-        assert!(matches!(
-            cache.write_checked("key", digest.as_str(), b"bad").await,
+            cache.write_checked("key", &digest, b"bad").await,
             Err(CacheError::WriteDigest { .. })
         ));
-        cache
-            .write_checked("key", digest.as_str(), b"abc")
-            .await
-            .unwrap();
+        cache.write_checked("key", &digest, b"abc").await.unwrap();
         assert!(matches!(
-            cache.read_checked("key", digest.as_str(), Some(4), 8).await,
+            cache.read_checked("key", &digest, Some(4), 8).await,
             Err(CacheError::Size {
                 expected: 4,
                 actual: 3
             })
         ));
         assert!(matches!(
-            cache.read_checked("key", digest.as_str(), None, 2).await,
+            cache.read_checked("key", &digest, None, 2).await,
             Err(CacheError::TooLarge {
                 limit: 2,
                 actual: 3
@@ -289,7 +290,7 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            cache.read_checked("key", digest.as_str(), None, 8).await,
+            cache.read_checked("key", &digest, None, 8).await,
             Err(CacheError::ReadDigest { .. })
         ));
     }

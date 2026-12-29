@@ -5,7 +5,7 @@ use std::{
 
 use axum::http::StatusCode;
 use nixcache_core::{CoreError, TypeError, json::JsonError};
-use nixcache_ghcr::OciError;
+use nixcache_ghcr::{OciError, TransportError};
 use ring::error::Unspecified;
 use serde::Serialize;
 use serde_json::Error as EncodeError;
@@ -112,7 +112,9 @@ impl ProxyIndexError {
         match error {
             OciError::DigestMismatch { .. }
             | OciError::HeaderDigestMismatch { .. }
-            | OciError::InvalidDescriptor { .. }
+            | OciError::InvalidDigestHeader { .. }
+            | OciError::Transport(TransportError::ContentLength(_))
+            | OciError::InvalidDescriptor(_)
             | OciError::SizeMismatch { .. }
             | OciError::SizeLimitExceeded { .. }
             | OciError::InvalidUtf8Manifest(_)

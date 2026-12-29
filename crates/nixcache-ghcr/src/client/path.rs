@@ -5,7 +5,7 @@ use std::{
     slice::from_ref,
 };
 
-use nixcache_core::json::from_str;
+use nixcache_core::json::{JsonError, from_str};
 use nixcache_core::{
     CoreError, IndexEntry, IndexEntryFields, NarDigest, NarInfo, PathManifest, StoreHash,
     metadata::verified_content, signature::verify_signature, timestamp, validate_store_path,
@@ -37,13 +37,6 @@ pub struct PathClient<'a, T: OciTransport> {
     client: &'a OciClient<T>,
 }
 
-fn invalid(details: DescriptorError) -> OciError {
-    OciError::InvalidDescriptor {
-        target: ManagedKind::Path.as_str().into(),
-        details,
-    }
-}
-
 fn tag(hash: &StoreHash, digest: &NarDigest) -> String {
     // OCI 标签用完整的路径哈希和压缩正文 SHA-256，省去摘要算法前缀中的冒号。
     format!(
@@ -70,7 +63,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         let size = entry
             .narinfo_meta
             .file_size
-            .ok_or_else(|| invalid(DescriptorError::NoFileSize))?;
+            .ok_or_else(|| OciError::from(DescriptorError::NoFileSize))?;
         let mut manifest = artifact_manifest(
             ManagedKind::Path,
             Media::Nar,
@@ -84,23 +77,23 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
             (BINDING.into(), binding.into()),
         ]));
         manifest.validate_for(self.client.limits(), ManagedKind::Path.as_str())?;
-        Ok(manifest.canonical_json()?)
+        Ok(manifest.canonical_json().map_err(JsonError::Encode)?)
     }
 
     /// 不访问网络。只接受可信 Nix 签名和同一密钥对本包完整 narinfo 的独立签名。
     pub fn verify(&self, entry: &IndexEntry, key: &str) -> Result<StoreHash, OciError> {
-        let (hash, _) =
-            verified_content(entry, key).ok_or_else(|| invalid(DescriptorError::Signature))?;
+        let (hash, _) = verified_content(entry, key)
+            .ok_or_else(|| OciError::from(DescriptorError::Signature))?;
         let proof = entry
             .manifest
             .as_ref()
-            .ok_or_else(|| invalid(DescriptorError::NoProof))?;
+            .ok_or_else(|| OciError::from(DescriptorError::NoProof))?;
         let message = self.message(&entry.to_narinfo_string());
         verify_signature(key, &message, from_ref(&proof.binding))
-            .ok_or_else(|| invalid(DescriptorError::Binding))?;
+            .ok_or_else(|| OciError::from(DescriptorError::Binding))?;
         let body = self.body(entry, &proof.binding)?;
         if ContentDigest::from_bytes(body.as_bytes()).as_str() != proof.digest.as_str() {
-            return Err(invalid(DescriptorError::ProofDigest));
+            return Err(OciError::from(DescriptorError::ProofDigest));
         }
         Ok(hash)
     }
@@ -133,18 +126,18 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         let (path, hex) = reference
             .strip_prefix(PATH_PREFIX)
             .and_then(|s| s.split_once('-'))
-            .ok_or_else(|| invalid(DescriptorError::Tag))?;
+            .ok_or_else(|| OciError::from(DescriptorError::Tag))?;
         let hash = StoreHash::parse(path)?;
         let digest = NarDigest::new_sha256(hex)?;
         if reference != tag(&hash, &digest) {
-            return Err(invalid(DescriptorError::NoncanonicalTag));
+            return Err(OciError::from(DescriptorError::NoncanonicalTag));
         }
         let Some(raw) = self.client.manifests().get(reference).await? else {
             return Ok(None);
         };
         let (actual, entry) = self.decode(&raw, key)?;
         if actual != hash || entry.nar_digest != digest {
-            return Err(invalid(DescriptorError::TagMismatch));
+            return Err(OciError::from(DescriptorError::TagMismatch));
         }
         Ok(Some(entry))
     }
@@ -203,23 +196,23 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         let manifest: OciImageManifest = from_str(raw)?;
         manifest.validate_for(self.client.limits(), ManagedKind::Path.as_str())?;
         let [layer] = manifest.layers.as_slice() else {
-            return Err(invalid(DescriptorError::PathLayer));
+            return Err(OciError::from(DescriptorError::PathLayer));
         };
         let digest = NarDigest::parse(layer.digest.as_str())?;
         let notes = manifest
             .annotations
-            .ok_or_else(|| invalid(DescriptorError::NoAnnotations))?;
+            .ok_or_else(|| OciError::from(DescriptorError::NoAnnotations))?;
         let text = notes
             .get(NARINFO)
-            .ok_or_else(|| invalid(DescriptorError::NoNarinfo))?;
+            .ok_or_else(|| OciError::from(DescriptorError::NoNarinfo))?;
         let binding = notes
             .get(BINDING)
-            .ok_or_else(|| invalid(DescriptorError::NoBinding))?;
+            .ok_or_else(|| OciError::from(DescriptorError::NoBinding))?;
         let info = NarInfo::parse(text).map_err(CoreError::from)?;
         let (_, name) = info
             .store_path
             .split_once('-')
-            .ok_or_else(|| invalid(DescriptorError::StorePath))?;
+            .ok_or_else(|| OciError::from(DescriptorError::StorePath))?;
         let name = name.to_owned();
         let (narinfo_meta, nar_size) = info.into_meta();
         let entry = IndexEntry::try_from(IndexEntryFields {
@@ -245,7 +238,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         let proof = entry
             .manifest
             .as_ref()
-            .ok_or_else(|| invalid(DescriptorError::NoBinding))?;
+            .ok_or_else(|| OciError::from(DescriptorError::NoBinding))?;
         let tag = tag(&hash, &entry.nar_digest);
         let mut created = false;
         if self.read(&tag, key).await?.is_none() {
@@ -256,7 +249,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
             .present(&hash, &entry.nar_digest, &proof.digest, key)
             .await?
         {
-            return Err(invalid(DescriptorError::Restore));
+            return Err(OciError::from(DescriptorError::Restore));
         }
         Ok(created)
     }
@@ -269,8 +262,8 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         sign: impl FnOnce(&str) -> String,
     ) -> Result<(), OciError> {
         entry.validate_structure()?;
-        let (hash, _) =
-            verified_content(entry, key).ok_or_else(|| invalid(DescriptorError::Signature))?;
+        let (hash, _) = verified_content(entry, key)
+            .ok_or_else(|| OciError::from(DescriptorError::Signature))?;
         let tag = tag(&hash, &entry.nar_digest);
         let stored = match self.read(&tag, key).await? {
             Some(existing) => existing,
@@ -278,19 +271,19 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
                 let message = self.message(&entry.to_narinfo_string());
                 let binding = sign(&message);
                 verify_signature(key, &message, from_ref(&binding))
-                    .ok_or_else(|| invalid(DescriptorError::BadBinding))?;
+                    .ok_or_else(|| OciError::from(DescriptorError::BadBinding))?;
                 let body = self.body(entry, &binding)?;
                 let created = self.client.manifests().create(&tag, &body).await?;
                 let actual = self
                     .read(&tag, key)
                     .await?
-                    .ok_or_else(|| invalid(DescriptorError::NotVisible))?;
+                    .ok_or_else(|| OciError::from(DescriptorError::NotVisible))?;
                 if created
                     && actual.manifest.as_ref().is_none_or(|proof| {
                         proof.digest.as_str() != ContentDigest::from_bytes(body.as_bytes()).as_str()
                     })
                 {
-                    return Err(invalid(DescriptorError::ReadMismatch));
+                    return Err(OciError::from(DescriptorError::ReadMismatch));
                 }
                 actual
             }
@@ -299,7 +292,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         if entry.fingerprint() != stored.fingerprint()
             || entry.narinfo_meta.file_size != stored.narinfo_meta.file_size
         {
-            return Err(invalid(DescriptorError::Existing));
+            return Err(OciError::from(DescriptorError::Existing));
         }
         entry.adopt_manifest(stored)?;
         Ok(())

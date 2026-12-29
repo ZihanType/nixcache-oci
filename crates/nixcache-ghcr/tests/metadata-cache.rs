@@ -462,7 +462,7 @@ async fn nar_head_retries_a_disconnect_before_checking_the_archive_size() {
     let oci = disconnecting_client(transport, 1, bytes).await;
     let digest = ContentDigest::from_bytes(bytes);
     assert_eq!(
-        oci.blobs().head_size(digest.as_str()).await.unwrap(),
+        oci.blobs().head_size(&digest).await.unwrap(),
         Some(bytes.len() as u64)
     );
     let stats = oci.transport().metadata_cache_stats().unwrap();
@@ -484,7 +484,7 @@ async fn nar_head_stops_after_three_requests_including_inventory_retries() {
         let oci = disconnecting_client(transport, 3, bytes).await;
         let digest = ContentDigest::from_bytes(bytes);
         assert!(matches!(
-            oci.blobs().head_size(digest.as_str()).await,
+            oci.blobs().head_size(&digest).await,
             Err(OciError::Transport(TransportError::ConnectionFailed { .. }))
         ));
         if let Some(remaining) = oci.transport().remaining_requests() {
@@ -514,7 +514,7 @@ async fn only_transient_head_statuses_are_retried() {
             .respond_with(ResponseTemplate::new(200))
             .mount(&server)
             .await;
-        let result = oci.blobs().head(digest.as_str()).await;
+        let result = oci.blobs().head(&digest).await;
         let stats = oci.transport().metadata_cache_stats().unwrap();
         match status {
             403 => assert!(matches!(result, Err(OciError::BlobCheckFailed(_)))),

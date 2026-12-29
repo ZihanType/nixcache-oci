@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
-use nixcache_ghcr::RegistryCredentials;
 use nixcache_ghcr::{BearerChallenge, MockResponse, MockRouterTransport, OciClient, OciError};
+use nixcache_ghcr::{ContentDigest, RegistryCredentials};
 
 #[test]
 fn rejects_custom_hosts_and_package_paths() {
@@ -73,9 +73,12 @@ fn oci_error_display_includes_status_and_target() {
         format!(
             "{}",
             OciError::BlobNotFound {
-                digest: "sha256:123".to_string()
+                digest: ContentDigest::from_bytes(b"test")
             }
         ),
-        "Target blob 'sha256:123' not found on registry"
+        format!(
+            "Target blob '{}' not found on registry",
+            ContentDigest::from_bytes(b"test")
+        )
     );
 }

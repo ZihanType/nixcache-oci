@@ -8,7 +8,7 @@ use std::{
 
 use nixcache_core::{CoreError, validate_store_path};
 use nixcache_ghcr::{
-    ContentDigest, OciClient, OciError, ReqwestTransport, TokenError, TransportError,
+    OciClient, OciError, ReqwestTransport, TokenError, TransportError,
     client::{ReadFailure, ReadOperation, ReadRetry},
 };
 use reqwest::StatusCode;
@@ -179,6 +179,8 @@ pub(crate) enum Code {
     OciDeletionVerificationFailed,
     #[serde(rename = "OciError::DigestMismatch")]
     OciDigestMismatch,
+    #[serde(rename = "OciError::InvalidDigestHeader")]
+    OciInvalidDigestHeader,
     #[serde(rename = "OciError::HeaderDigestMismatch")]
     OciHeaderDigestMismatch,
     #[serde(rename = "OciError::IndexNotVisible")]
@@ -229,8 +231,8 @@ pub(crate) enum Code {
     TokenTokenMissingInBody,
     #[serde(rename = "TransportError::ConnectionFailed")]
     TransportConnectionFailed,
-    #[serde(rename = "TransportError::HeaderParse")]
-    TransportHeaderParse,
+    #[serde(rename = "TransportError::ContentLength")]
+    TransportContentLength,
     #[serde(rename = "TransportError::HttpStatus")]
     TransportHttpStatus,
     #[serde(rename = "TransportError::InvalidUri")]
@@ -598,7 +600,10 @@ impl Cause {
                     TransportError::ConnectionFailed { .. } => Code::TransportConnectionFailed,
                     TransportError::Timeout { .. } => Code::TransportTimeout,
                     TransportError::InvalidUri { .. } => Code::TransportInvalidUri,
-                    TransportError::HeaderParse { .. } => Code::TransportHeaderParse,
+                    TransportError::ContentLength(source) => {
+                        self.detail = Some(source.to_string());
+                        Code::TransportContentLength
+                    }
                     TransportError::ResponseTooLarge { .. } => Code::TransportResponseTooLarge,
                     TransportError::RequestBudgetExhausted => Code::TransportRequestBudgetExhausted,
                 }
@@ -609,15 +614,19 @@ impl Cause {
             DigestMismatch {
                 expected, actual, ..
             } => {
-                self.expected = digest(expected);
-                self.actual = digest(actual);
+                self.expected = Some(expected.to_string());
+                self.actual = Some(actual.to_string());
                 Code::OciDigestMismatch
+            }
+            InvalidDigestHeader { source, .. } => {
+                self.detail = Some(source.to_string());
+                Code::OciInvalidDigestHeader
             }
             HeaderDigestMismatch {
                 expected, header, ..
             } => {
-                self.expected = digest(expected);
-                self.actual = digest(header);
+                self.expected = Some(expected.to_string());
+                self.actual = Some(header.to_string());
                 Code::OciHeaderDigestMismatch
             }
             SizeLimitExceeded { limit, actual, .. } => {
@@ -632,7 +641,7 @@ impl Cause {
                 self.actual = Some(actual.to_string());
                 Code::OciSizeMismatch
             }
-            InvalidDescriptor { details, .. } => {
+            InvalidDescriptor(details) => {
                 self.detail = Some(details.to_string());
                 Code::OciInvalidDescriptor
             }
@@ -658,12 +667,6 @@ impl Cause {
         };
         self.inner(kind)
     }
-}
-
-fn digest(value: &str) -> Option<String> {
-    ContentDigest::parse(value)
-        .ok()
-        .map(|digest| digest.to_string())
 }
 
 // Nix Store 名称不超过 211 字节。只允许名称字符，不能借此写入 URL 或任意输出。

@@ -526,7 +526,7 @@ impl RoundDraft {
                 .await;
             let bodies = stream::iter(blobs)
                 .map(|(digest, expected)| async move {
-                    match oci.blobs().head_size(digest.as_str()).await {
+                    match oci.blobs().head_size(&ContentDigest::from(digest)).await {
                         Ok(Some(actual)) if expected == actual => None,
                         Ok(actual) => Some(ReadError::BodySize {
                             digest: digest.clone(),

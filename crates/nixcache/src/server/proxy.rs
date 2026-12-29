@@ -23,7 +23,7 @@ use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt};
 use nixcache_core::StoreHash;
 use nixcache_ghcr::{
-    OciClient, OciError, ReqwestTransport,
+    ContentDigest, OciClient, OciError, ReqwestTransport,
     range::{range_headers, validate_partial},
 };
 use reqwest::{Client, Response as UpstreamResponse};
@@ -436,7 +436,11 @@ async fn serve_nar(
             }
         };
         let client = observed.as_ref().unwrap_or(&state.oci_client);
-        match client.blobs().stream_range(digest.as_str(), &request).await {
+        match client
+            .blobs()
+            .stream_range(&ContentDigest::from(&digest), &request)
+            .await
+        {
             Ok(resp) if resp.status.is_success() => {
                 state.index.set_remote_status(true, None);
                 let content_len = resp.content_length();

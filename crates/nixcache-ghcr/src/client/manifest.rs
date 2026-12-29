@@ -3,7 +3,7 @@ use std::str::from_utf8;
 
 use bytes::Bytes;
 use http::{HeaderValue, StatusCode};
-use nixcache_core::json::{from_slice, from_str};
+use nixcache_core::json::{JsonError, from_slice, from_str};
 use serde::{Deserialize, Deserializer};
 use tracing::info;
 
@@ -17,7 +17,7 @@ use crate::{
     auth::{RegistryCredentials, parse_www_authenticate},
     backend::GHCR_HOST,
     error::{OciError, TokenError},
-    integrity::{ContentDigest, verify_buffered_body},
+    integrity::{ContentDigest, digest_header, head_digest, verify_buffered_body},
     manifest::{
         EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, INITIAL_MARKER, OCI_IMAGE_MANIFEST_MEDIA_TYPE,
         OciArtifactManifest,
@@ -102,7 +102,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                 .client
                 .cached_metadata(
                     &url,
-                    digest.as_str(),
+                    digest,
                     expected_size,
                     self.client.limits().max_manifest_bytes(),
                 )
@@ -124,8 +124,8 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                 parse_content_length(&response_headers).map_err(OciError::Transport)?;
             let digest = verify_buffered_body(
                 &url,
-                request_digest.as_ref().map(ContentDigest::as_str),
-                response_headers.get("Docker-Content-Digest"),
+                request_digest.as_ref(),
+                digest_header(&url, &response_headers)?,
                 expected_size,
                 content_length,
                 &bytes,
@@ -134,7 +134,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             let cache_key =
                 manifest_url(self.client.endpoint(), self.client.repo(), digest.as_str());
             self.client
-                .cache_metadata(&cache_key, digest.as_str(), bytes.clone())
+                .cache_metadata(&cache_key, &digest, bytes.clone())
                 .await;
             Ok(Some((body.to_string(), digest.to_string())))
         } else if status == StatusCode::NOT_FOUND {
@@ -162,7 +162,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             ContentDigest::from_bytes(b"{}"),
             EMPTY_CONFIG_SIZE,
         );
-        Ok(manifest.to_json_string()?)
+        Ok(manifest.to_json_string().map_err(JsonError::Encode)?)
     }
 
     /// 独立于索引的固定空标记。仅重建任务在写入互斥区内切换，失败或取消后暂停仍然有效。
@@ -197,10 +197,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             return Ok(false);
         };
         if body != Self::initial_marker()? {
-            return Err(OciError::InvalidDescriptor {
-                target: INITIAL_MARKER.into(),
-                details: DescriptorError::Marker,
-            });
+            return Err(DescriptorError::Marker.into());
         }
         Ok(true)
     }
@@ -279,17 +276,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             .request_head_with_auth_retry(&url, Read::HeadManifest)
             .await?;
         if status == StatusCode::OK {
-            Ok(response_headers
-                .get("Docker-Content-Digest")
-                .or_else(|| response_headers.get("ETag"))
-                .and_then(|value| value.to_str().ok())
-                .map(|value| {
-                    value
-                        .trim_matches('"')
-                        .trim_start_matches("W/\"")
-                        .trim_end_matches('"')
-                        .to_string()
-                }))
+            Ok(head_digest(&url, &response_headers)?.map(|digest| digest.to_string()))
         } else if status == StatusCode::NOT_FOUND {
             Ok(None)
         } else {
@@ -492,8 +479,6 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         let bytes = Bytes::copy_from_slice(manifest.as_bytes());
         let digest = ContentDigest::from_bytes(&bytes);
         let key = manifest_url(self.client.endpoint(), self.client.repo(), digest.as_str());
-        self.client
-            .cache_metadata(&key, digest.as_str(), bytes)
-            .await;
+        self.client.cache_metadata(&key, &digest, bytes).await;
     }
 }

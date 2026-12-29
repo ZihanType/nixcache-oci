@@ -13,6 +13,8 @@ pub enum CompressionError {
     #[error("Zstd decompressed output exceeds limit {limit} bytes (observed {actual})")]
     OutputLimitExceeded { limit: u64, actual: u64 },
 
-    #[error("I/O error during compression streaming: {0}")]
-    Io(#[from] io::Error),
+    #[error("Zstd 编码失败：{0}")]
+    Encode(#[source] io::Error),
+    #[error("Zstd 解码失败：{0}")]
+    Decode(#[source] io::Error),
 }

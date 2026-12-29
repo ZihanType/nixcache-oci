@@ -20,11 +20,14 @@ impl ZstdCodec {
     }
 
     pub fn compress(data: &[u8], level: i32) -> Result<Bytes, CompressionError> {
-        let mut encoder = Encoder::new(Vec::with_capacity(data.len() / 4), level)?;
+        let mut encoder = Encoder::new(Vec::with_capacity(data.len() / 4), level)
+            .map_err(CompressionError::Encode)?;
         // 将压缩窗口限制在 8 MiB，约束解码时的内存占用。
-        encoder.window_log(23)?;
-        encoder.write_all(data)?;
-        Ok(Bytes::from(encoder.finish()?))
+        encoder.window_log(23).map_err(CompressionError::Encode)?;
+        encoder.write_all(data).map_err(CompressionError::Encode)?;
+        Ok(Bytes::from(
+            encoder.finish().map_err(CompressionError::Encode)?,
+        ))
     }
 
     /// 严格解压 Zstd 格式二进制 Blob，并限制解压输出。
@@ -46,12 +49,12 @@ impl ZstdCodec {
             return Err(CompressionError::InvalidMagic { found });
         }
 
-        let decoder = Decoder::new(raw_bytes)?;
+        let decoder = Decoder::new(raw_bytes).map_err(CompressionError::Decode)?;
         let mut uncompressed = Vec::new();
         decoder
             .take(max_output_bytes.saturating_add(1))
             .read_to_end(&mut uncompressed)
-            .map_err(CompressionError::Io)?;
+            .map_err(CompressionError::Decode)?;
         if uncompressed.len() as u64 > max_output_bytes {
             return Err(CompressionError::OutputLimitExceeded {
                 limit: max_output_bytes,
@@ -118,7 +121,7 @@ mod tests {
         corrupted.extend_from_slice(b"corrupted-invalid-stream-payload");
         let err = ZstdCodec::decompress_limited(&corrupted, 1024)
             .expect_err("Should reject corrupted data");
-        assert!(matches!(err, CompressionError::Io(_)));
+        assert!(matches!(err, CompressionError::Decode(_)));
     }
 
     #[test]

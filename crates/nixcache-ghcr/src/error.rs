@@ -1,18 +1,21 @@
 use std::{
     io::{Error as IoError, ErrorKind},
     iter,
+    num::ParseIntError,
     str::Utf8Error,
 };
 
-use http::{StatusCode, header::InvalidHeaderValue};
+use http::{
+    StatusCode,
+    header::{InvalidHeaderValue, ToStrError},
+};
 use nixcache_core::json::JsonError;
 use nixcache_core::{CoreError, TypeError};
 use rmp_serde::{decode::Error as DecodeError, encode::Error as EncodeError};
-use serde_json::Error as SerdeError;
 use thiserror::Error;
 
 use crate::{
-    CompressionError,
+    CompressionError, ContentDigest,
     backend::{
         RegistryEndpointError,
         ghcr::{PackageError, PackageRequestError},
@@ -53,8 +56,8 @@ pub enum TransportError {
         source: reqwest::Error,
     },
 
-    #[error("Header decode or parse error for '{header}'")]
-    HeaderParse { header: &'static str },
+    #[error("Content-Length 无效：{0}")]
+    ContentLength(#[from] ContentLengthError),
 
     #[error("Response body from '{url}' exceeds limit {limit} bytes (observed {actual})")]
     ResponseTooLarge {
@@ -93,33 +96,67 @@ pub enum TokenError {
 }
 
 #[derive(Error, Debug)]
+pub enum ContentLengthError {
+    #[error("响应头重复")]
+    Duplicate,
+    #[error("无法读取文本")]
+    Unreadable(#[source] ToStrError),
+    #[error("长度不能带正号")]
+    Signed,
+    #[error("无法解析非负十进制字节数")]
+    Number(#[source] ParseIntError),
+}
+
+#[derive(Error, Debug)]
+#[error("摘要必须使用 sha256: 前缀及 64 位小写十六进制")]
+pub struct InvalidDigest {
+    pub(crate) raw: String,
+}
+
+impl InvalidDigest {
+    pub fn raw(&self) -> &str {
+        &self.raw
+    }
+}
+
+#[derive(Error, Debug)]
+pub enum DigestHeaderError {
+    #[error("Docker-Content-Digest 重复")]
+    Duplicate,
+    #[error("Docker-Content-Digest 无法读取文本")]
+    Unreadable(#[source] ToStrError),
+    #[error("Docker-Content-Digest 格式无效：{0}")]
+    Syntax(#[source] InvalidDigest),
+    #[error("ETag 无法读取文本")]
+    UnreadableEtag(#[source] ToStrError),
+    #[error("ETag 格式无效：{0}")]
+    EtagSyntax(#[source] InvalidDigest),
+}
+
+#[derive(Error, Debug)]
 pub enum DescriptorError {
-    #[error("expected canonical sha256: followed by 64 lowercase hexadecimal characters")]
-    Digest,
+    #[error(transparent)]
+    Digest(#[from] InvalidDigest),
     #[error("descriptor media type is empty")]
     MediaType,
-    #[error("image index schemaVersion must be 2")]
-    IndexSchema,
     #[error("image index mediaType is not the OCI image index type")]
     IndexType,
-    #[error("image index child is not an OCI image manifest")]
-    ChildType,
-    #[error("descriptor platform is unknown or inconsistent")]
-    Conflict,
-    #[error("image index child has no known platform")]
-    NoPlatform,
-    #[error("image index contains duplicate platforms")]
-    DuplicatePlatform,
-    #[error("image manifest schemaVersion must be 2")]
-    ManifestSchema,
+    #[error("子清单 {0}：image index child is not an OCI image manifest")]
+    ChildType(ContentDigest),
+    #[error("子清单 {0}：descriptor platform is unknown or inconsistent")]
+    Conflict(ContentDigest),
+    #[error("子清单 {0}：image index child has no known platform")]
+    NoPlatform(ContentDigest),
+    #[error("子清单 {0}：image index contains duplicate platforms")]
+    DuplicatePlatform(ContentDigest),
     #[error("image manifest mediaType is not the OCI image manifest type")]
     ManifestType,
     #[error("manifest config has an invalid media type")]
     ConfigType,
-    #[error("range or length mismatch")]
+    #[error("Range 与 Content-Range 不匹配")]
     Range,
-    #[error("HEAD response missing content length")]
-    MissingLength,
+    #[error("HEAD {0} 未返回 Content-Length")]
+    MissingLength(ContentDigest),
     #[error("expected a committed v10 global index and ledger")]
     IndexLayers,
     #[error("invalid ledger layer")]
@@ -278,23 +315,26 @@ pub enum OciError {
     #[error("Digest mismatch for '{target}': expected {expected}, got {actual}")]
     DigestMismatch {
         target: String,
-        expected: String,
-        actual: String,
+        expected: ContentDigest,
+        actual: ContentDigest,
     },
 
     #[error("Response digest header mismatch for '{target}': header {header}, expected {expected}")]
     HeaderDigestMismatch {
         target: String,
-        header: String,
-        expected: String,
+        header: ContentDigest,
+        expected: ContentDigest,
     },
 
-    #[error("Invalid descriptor for '{target}': {details}")]
-    InvalidDescriptor {
+    #[error("响应摘要头无效（{target}）：{source}")]
+    InvalidDigestHeader {
         target: String,
         #[source]
-        details: DescriptorError,
+        source: DigestHeaderError,
     },
+
+    #[error("OCI 描述符无效：{0}")]
+    InvalidDescriptor(#[from] DescriptorError),
 
     #[error("Size mismatch for '{target}': expected {expected}, got {actual}")]
     SizeMismatch {
@@ -361,7 +401,7 @@ pub enum OciError {
     PackageRequest(#[from] PackageRequestError),
 
     #[error("Target blob '{digest}' not found on registry")]
-    BlobNotFound { digest: String },
+    BlobNotFound { digest: ContentDigest },
 
     #[error("Blob check (HEAD) failed with HTTP {0}")]
     BlobCheckFailed(StatusCode),
@@ -430,7 +470,7 @@ impl From<TransportError> for OciError {
             | TransportError::ConnectionFailed { .. }
             | TransportError::Timeout { .. }
             | TransportError::InvalidUri { .. }
-            | TransportError::HeaderParse { .. }) => Self::Transport(other),
+            | TransportError::ContentLength(_)) => Self::Transport(other),
         }
     }
 }
@@ -438,11 +478,5 @@ impl From<TransportError> for OciError {
 impl From<TypeError> for OciError {
     fn from(err: TypeError) -> Self {
         Self::Core(CoreError::Type(err))
-    }
-}
-
-impl From<SerdeError> for OciError {
-    fn from(error: SerdeError) -> Self {
-        Self::Json(JsonError::Encode(error))
     }
 }

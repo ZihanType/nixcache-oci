@@ -1,7 +1,8 @@
-use crate::error::DescriptorError;
+use crate::error::{DescriptorError, DigestHeaderError, InvalidDigest};
+use nixcache_core::NarDigest;
 use std::fmt;
 
-use http::HeaderValue;
+use http::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -10,7 +11,15 @@ use crate::error::OciError;
 /// 严格的 OCI SHA-256 content digest。它与 Nix 的 `NarDigest` 有意分开。
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(try_from = "String")]
+#[must_use = "OCI 操作必须使用已经解析的摘要"]
 pub struct ContentDigest(String);
+
+impl From<&NarDigest> for ContentDigest {
+    fn from(value: &NarDigest) -> Self {
+        // NarDigest 在构造时已将 SHA-256 统一为 OCI 所需的小写十六进制。
+        Self(value.as_str().to_owned())
+    }
+}
 
 impl TryFrom<String> for ContentDigest {
     type Error = OciError;
@@ -22,15 +31,19 @@ impl TryFrom<String> for ContentDigest {
 
 impl ContentDigest {
     pub fn parse(raw: &str) -> Result<Self, OciError> {
+        Self::parse_strict(raw).map_err(|e| DescriptorError::Digest(e).into())
+    }
+
+    fn parse_strict(raw: &str) -> Result<Self, InvalidDigest> {
+        // SHA-256 的算法前缀占 7 字节，32 字节正文编码为 64 个十六进制字符。
         let valid = raw.len() == 71
             && raw.starts_with("sha256:")
             && raw[7..]
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
         if !valid {
-            return Err(OciError::InvalidDescriptor {
-                target: raw.to_string(),
-                details: DescriptorError::Digest,
+            return Err(InvalidDigest {
+                raw: raw.to_owned(),
             });
         }
         Ok(Self(raw.to_string()))
@@ -48,7 +61,7 @@ impl ContentDigest {
         value.push_str("sha256:");
         for byte in digest {
             use std::fmt::Write;
-            let _ = write!(&mut value, "{byte:02x}");
+            write!(&mut value, "{byte:02x}").expect("写入 String 不会失败");
         }
         Self(value)
     }
@@ -58,40 +71,80 @@ impl ContentDigest {
     }
 }
 
-pub(crate) fn verify_stream_digest(
+fn header_error(target: &str, source: DigestHeaderError) -> OciError {
+    OciError::InvalidDigestHeader {
+        target: target.to_owned(),
+        source,
+    }
+}
+
+pub(crate) fn digest_header<'a>(
     target: &str,
-    expected_digest: &str,
+    headers: &'a HeaderMap,
+) -> Result<Option<&'a HeaderValue>, OciError> {
+    let mut values = headers.get_all("Docker-Content-Digest").iter();
+    let first = values.next();
+    if values.next().is_some() {
+        return Err(header_error(target, DigestHeaderError::Duplicate));
+    }
+    Ok(first)
+}
+
+fn parse_header(target: &str, header: &HeaderValue) -> Result<ContentDigest, OciError> {
+    let raw = header
+        .to_str()
+        .map_err(|source| header_error(target, DigestHeaderError::Unreadable(source)))?;
+    ContentDigest::parse_strict(raw)
+        .map_err(|source| header_error(target, DigestHeaderError::Syntax(source)))
+}
+
+pub(crate) fn head_digest(
+    target: &str,
+    headers: &HeaderMap,
+) -> Result<Option<ContentDigest>, OciError> {
+    if let Some(header) = digest_header(target, headers)? {
+        return parse_header(target, header).map(Some);
+    }
+    let Some(etag) = headers.get("ETag") else {
+        return Ok(None);
+    };
+    let raw = etag
+        .to_str()
+        .map_err(|source| header_error(target, DigestHeaderError::UnreadableEtag(source)))?;
+    // ETag 可使用双引号和弱标记，不能吞掉单边引号或重复前后缀。
+    let quoted = raw.strip_prefix("W/").unwrap_or(raw);
+    let value = quoted
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw);
+    ContentDigest::parse_strict(value)
+        .map(Some)
+        .map_err(|source| header_error(target, DigestHeaderError::EtagSyntax(source)))
+}
+
+pub(crate) fn verify_digest(
+    target: &str,
+    expected: Option<&ContentDigest>,
     header_digest: Option<&HeaderValue>,
     actual: &ContentDigest,
 ) -> Result<(), OciError> {
     if let Some(header) = header_digest {
-        let header_text = header
-            .to_str()
-            .map_err(|_| OciError::HeaderDigestMismatch {
-                target: target.to_string(),
-                header: "<invalid UTF-8>".to_string(),
-                expected: actual.to_string(),
-            })?;
-        let parsed =
-            ContentDigest::parse(header_text).map_err(|_| OciError::HeaderDigestMismatch {
-                target: target.to_string(),
-                header: header_text.to_string(),
-                expected: actual.to_string(),
-            })?;
+        let parsed = parse_header(target, header)?;
         if parsed != *actual {
             return Err(OciError::HeaderDigestMismatch {
-                target: target.to_string(),
-                header: parsed.to_string(),
-                expected: actual.to_string(),
+                target: target.to_owned(),
+                header: parsed,
+                expected: actual.clone(),
             });
         }
     }
-    let expected = ContentDigest::parse(expected_digest)?;
-    if expected != *actual {
+    if let Some(expected) = expected
+        && expected != actual
+    {
         return Err(OciError::DigestMismatch {
-            target: target.to_string(),
-            expected: expected.to_string(),
-            actual: actual.to_string(),
+            target: target.to_owned(),
+            expected: expected.clone(),
+            actual: actual.clone(),
         });
     }
     Ok(())
@@ -106,7 +159,7 @@ impl fmt::Display for ContentDigest {
 /// 校验 buffered response 的 digest、可选 Content-Length 和实际 body。
 pub fn verify_buffered_body(
     target: &str,
-    expected_digest: Option<&str>,
+    expected_digest: Option<&ContentDigest>,
     header_digest: Option<&HeaderValue>,
     expected_size: Option<u64>,
     content_length: Option<u64>,
@@ -120,38 +173,7 @@ pub fn verify_buffered_body(
     }
 
     let actual = ContentDigest::from_bytes(body);
-    if let Some(header) = header_digest {
-        let header_text = header
-            .to_str()
-            .map_err(|_| OciError::HeaderDigestMismatch {
-                target: target.to_string(),
-                header: "<invalid UTF-8>".to_string(),
-                expected: actual.to_string(),
-            })?;
-        let parsed =
-            ContentDigest::parse(header_text).map_err(|_| OciError::HeaderDigestMismatch {
-                target: target.to_string(),
-                header: header_text.to_string(),
-                expected: actual.to_string(),
-            })?;
-        if parsed != actual {
-            return Err(OciError::HeaderDigestMismatch {
-                target: target.to_string(),
-                header: parsed.to_string(),
-                expected: actual.to_string(),
-            });
-        }
-    }
-    if let Some(expected_digest) = expected_digest {
-        let expected = ContentDigest::parse(expected_digest)?;
-        if expected != actual {
-            return Err(OciError::DigestMismatch {
-                target: target.to_string(),
-                expected: expected.to_string(),
-                actual: actual.to_string(),
-            });
-        }
-    }
+    verify_digest(target, expected_digest, header_digest, &actual)?;
     Ok(actual)
 }
 
@@ -177,11 +199,11 @@ mod tests {
     #[test]
     fn buffered_body_requires_matching_body_and_header_digests() {
         let body = Bytes::from_static(b"oci body");
-        let digest = ContentDigest::from_bytes(&body).to_string();
+        let digest = ContentDigest::from_bytes(&body);
         let mut headers = HeaderMap::new();
         headers.insert(
             "Docker-Content-Digest",
-            HeaderValue::from_str(&digest).unwrap(),
+            HeaderValue::from_str(digest.as_str()).unwrap(),
         );
 
         let actual = verify_buffered_body(
@@ -193,11 +215,11 @@ mod tests {
             &body,
         )
         .expect("matching digest and sizes should pass");
-        assert_eq!(actual.to_string(), digest);
+        assert_eq!(actual, digest);
 
         let error = verify_buffered_body(
             "manifest",
-            Some("sha256:0000000000000000000000000000000000000000000000000000000000000000"),
+            Some(&ContentDigest::from_bytes(b"other")),
             None,
             None,
             None,
@@ -224,7 +246,7 @@ mod tests {
             body,
         )
         .expect_err("invalid header must fail even without a requested digest");
-        assert!(matches!(error, OciError::HeaderDigestMismatch { .. }));
+        assert!(matches!(error, OciError::InvalidDigestHeader { .. }));
 
         assert!(
             ContentDigest::parse(
@@ -237,6 +259,27 @@ mod tests {
                 "sha256:ABCDEFabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd"
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn preserves_unreadable_malformed_and_conflicting_digest_headers() {
+        use super::DigestHeaderError;
+        let body = b"oci body";
+        let rejected = |header: HeaderValue| {
+            verify_buffered_body("target", None, Some(&header), None, None, body).unwrap_err()
+        };
+        assert!(
+            matches!(rejected(HeaderValue::from_bytes(&[0xff]).unwrap()),
+            OciError::InvalidDigestHeader { target, source: DigestHeaderError::Unreadable(_) } if target == "target")
+        );
+        let literal = "<invalid UTF-8>";
+        assert!(matches!(rejected(HeaderValue::from_static(literal)),
+            OciError::InvalidDigestHeader { source: DigestHeaderError::Syntax(e), .. } if e.raw() == literal));
+        let wrong = ContentDigest::from_bytes(b"other");
+        assert!(
+            matches!(rejected(HeaderValue::from_str(wrong.as_str()).unwrap()),
+            OciError::HeaderDigestMismatch { header, expected, .. } if header == wrong && expected == ContentDigest::from_bytes(body))
         );
     }
 

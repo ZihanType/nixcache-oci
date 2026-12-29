@@ -66,7 +66,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
             .and_then(|value| value.to_str().ok())
             .ok_or(OciError::UploadLocationMissing)?;
         let session_url = resolved_location(self.client.endpoint(), location)?;
-        let put_url = with_digest(&session_url, digest.as_str());
+        let put_url = with_digest(&session_url, digest);
         let mut headers = self.client.get_auth_headers().await?;
         headers.insert(
             "Content-Type",
@@ -106,7 +106,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         digest: ContentDigest,
         bytes: Bytes,
     ) -> Result<ContentDigest, OciError> {
-        if self.head(digest.as_str()).await? {
+        if self.head(&digest).await? {
             info!("内容已存在，跳过上传");
         } else {
             self.execute_two_step_put(&digest, bytes).await?;
@@ -119,8 +119,8 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         if digest.as_str() != EMPTY_CONFIG_DIGEST {
             return Err(OciError::DigestMismatch {
                 target: "empty config".to_string(),
-                expected: EMPTY_CONFIG_DIGEST.to_string(),
-                actual: digest.to_string(),
+                expected: ContentDigest::parse(EMPTY_CONFIG_DIGEST)?,
+                actual: digest,
             });
         }
         Ok(())
@@ -182,13 +182,9 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         }
         let pushed_digest = self.push_bytes(compressed_bytes.clone()).await?;
         if metadata {
-            let url = blob_url(
-                self.client.endpoint(),
-                self.client.repo(),
-                pushed_digest.as_str(),
-            );
+            let url = blob_url(self.client.endpoint(), self.client.repo(), &pushed_digest);
             self.client
-                .cache_metadata(&url, pushed_digest.as_str(), compressed_bytes)
+                .cache_metadata(&url, &pushed_digest, compressed_bytes)
                 .await;
         }
         Ok((pushed_digest, compressed_size, uncompressed_size))

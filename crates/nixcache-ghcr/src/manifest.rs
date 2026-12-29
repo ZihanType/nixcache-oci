@@ -256,18 +256,6 @@ impl OciImageIndex {
     }
 
     pub fn validate_for(&self, limits: &OciReadLimits, target: &str) -> Result<(), OciError> {
-        if self.schema_version != 2 {
-            return Err(OciError::InvalidDescriptor {
-                target: target.to_string(),
-                details: DescriptorError::IndexSchema,
-            });
-        }
-        if self.media_type != OCI_IMAGE_INDEX_MEDIA_TYPE {
-            return Err(OciError::InvalidDescriptor {
-                target: target.to_string(),
-                details: DescriptorError::IndexType,
-            });
-        }
         if self.manifests.len() as u64 > limits.max_image_index_descriptors() {
             return Err(OciError::SizeLimitExceeded {
                 target: target.to_string(),
@@ -279,10 +267,7 @@ impl OciImageIndex {
         for descriptor in &self.manifests {
             descriptor.validate_for(target, limits.max_manifest_bytes())?;
             if descriptor.media_type != DescriptorMediaType::Image {
-                return Err(OciError::InvalidDescriptor {
-                    target: descriptor.digest.to_string(),
-                    details: DescriptorError::ChildType,
-                });
+                return Err(DescriptorError::ChildType(descriptor.digest.clone()).into());
             }
             let platform_system = descriptor.platform.as_ref().map(OciPlatform::to_system);
             let annotation_system = descriptor
@@ -292,22 +277,13 @@ impl OciImageIndex {
                 .map(|system| SystemArch::parse_strict(system))
                 .transpose()?;
             if matches!((platform_system, annotation_system), (Some(a), Some(b)) if a != b) {
-                return Err(OciError::InvalidDescriptor {
-                    target: descriptor.digest.to_string(),
-                    details: DescriptorError::Conflict,
-                });
+                return Err(DescriptorError::Conflict(descriptor.digest.clone()).into());
             }
-            let system = platform_system.or(annotation_system).ok_or_else(|| {
-                OciError::InvalidDescriptor {
-                    target: descriptor.digest.to_string(),
-                    details: DescriptorError::NoPlatform,
-                }
-            })?;
+            let system = platform_system
+                .or(annotation_system)
+                .ok_or_else(|| DescriptorError::NoPlatform(descriptor.digest.clone()))?;
             if !systems.insert(system) {
-                return Err(OciError::InvalidDescriptor {
-                    target: descriptor.digest.to_string(),
-                    details: DescriptorError::DuplicatePlatform,
-                });
+                return Err(DescriptorError::DuplicatePlatform(descriptor.digest.clone()).into());
             }
         }
         Ok(())
@@ -333,18 +309,6 @@ impl OciImageManifest {
     }
 
     pub fn validate_for(&self, limits: &OciReadLimits, target: &str) -> Result<(), OciError> {
-        if self.schema_version != 2 {
-            return Err(OciError::InvalidDescriptor {
-                target: target.to_string(),
-                details: DescriptorError::ManifestSchema,
-            });
-        }
-        if self.media_type != OCI_IMAGE_MANIFEST_MEDIA_TYPE {
-            return Err(OciError::InvalidDescriptor {
-                target: target.to_string(),
-                details: DescriptorError::ManifestType,
-            });
-        }
         // 生产清单引用根、账本和所有非空分片。其余受控清单仍只能指向唯一一层。
         let max_layers = if self.layers.first().is_some_and(|layer| {
             layer.media_type == DescriptorMediaType::Cache(CacheLayerMediaType::RootIndexV10Zstd)
@@ -363,10 +327,7 @@ impl OciImageManifest {
         self.config
             .validate_for(target, limits.max_buffered_blob_bytes())?;
         if self.config.media_type != DescriptorMediaType::Config {
-            return Err(OciError::InvalidDescriptor {
-                target: target.to_string(),
-                details: DescriptorError::ConfigType,
-            });
+            return Err(DescriptorError::ConfigType.into());
         }
         for layer in &self.layers {
             // NAR 清单只描述流式归档；其声明大小不能套用内存元数据的上限。

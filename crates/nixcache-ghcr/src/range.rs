@@ -18,10 +18,7 @@ pub fn range_headers(request: &HeaderMap) -> HeaderMap {
 
 /// 校验 206 的起止位置和正文长度，返回 Content-Range 声明的归档总大小。
 pub fn validate_partial(request: &HeaderMap, response: &HeaderMap) -> Result<u64, OciError> {
-    let bad = || OciError::InvalidDescriptor {
-        target: "Content-Range".into(),
-        details: DescriptorError::Range,
-    };
+    let bad = || OciError::from(DescriptorError::Range);
     let parse = |s: &str| s.parse::<u64>().map_err(|_| bad());
     let (left, right) = request
         .get(RANGE)

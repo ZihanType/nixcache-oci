@@ -6,7 +6,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use nixcache_core::{NarDigest, signature::nix32};
-use nixcache_ghcr::{OciClient, OciError, ReqwestTransport, range::validate_partial};
+use nixcache_ghcr::{
+    ContentDigest, OciClient, OciError, ReqwestTransport, range::validate_partial,
+};
 use reqwest::Client;
 use ring::digest::{Context, SHA256};
 use thiserror::Error;
@@ -165,7 +167,11 @@ impl Source {
                 index,
                 name,
             } => {
-                let response = match client.blobs().stream_range(digest, &request).await {
+                let response = match client
+                    .blobs()
+                    .stream_range(&ContentDigest::from(digest), &request)
+                    .await
+                {
                     Ok(response) => response,
                     // 后续分段也要刷新。若已交付响应头，只能中断当前流，下次请求按新索引处理。
                     Err(missing @ OciError::BlobNotFound { .. }) => {
@@ -834,7 +840,7 @@ mod tests {
             error,
             DownloadError::Part {
                 offset: 0,
-                source: PartError::PrivateRequest(OciError::InvalidDescriptor { .. })
+                source: PartError::PrivateRequest(OciError::InvalidDescriptor(_))
             }
         ));
     }
@@ -891,7 +897,7 @@ mod tests {
         ));
         assert!(matches!(
             invalid_part("bytes 1-3/4", b"abc").await,
-            PartError::PartialHeaders(OciError::InvalidDescriptor { .. })
+            PartError::PartialHeaders(OciError::InvalidDescriptor(_))
         ));
         assert!(matches!(
             invalid_part("bytes 0-2/3", b"ab").await,

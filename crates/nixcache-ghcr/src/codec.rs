@@ -8,23 +8,16 @@ use crate::{ZstdCodec, error::OciError, manifest::CacheLayerMediaType};
 
 /// OCI 清单和回执仍使用 JSON，压缩元数据统一使用带字段名的 MessagePack。
 pub fn encode_metadata<T: Serialize>(data: &T) -> Result<Vec<u8>, OciError> {
-    to_vec_named(data).map_err(|e| OciError::InvalidDescriptor {
-        target: "metadata".into(),
-        details: DescriptorError::Encode(e),
-    })
+    to_vec_named(data)
+        .map_err(DescriptorError::Encode)
+        .map_err(Into::into)
 }
 
 pub fn decode_metadata<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, OciError> {
     let mut input = bytes;
-    let result = from_read(&mut input).map_err(|e| OciError::InvalidDescriptor {
-        target: "metadata".into(),
-        details: DescriptorError::Decode(e),
-    })?;
+    let result = from_read(&mut input).map_err(DescriptorError::Decode)?;
     if !input.is_empty() {
-        return Err(OciError::InvalidDescriptor {
-            target: "metadata".into(),
-            details: DescriptorError::TrailingBytes,
-        });
+        return Err(DescriptorError::TrailingBytes.into());
     }
     Ok(result)
 }
@@ -35,6 +28,7 @@ pub struct IndexCodec;
 #[derive(Debug, PartialEq, Eq)]
 pub struct DecodedIndex<T> {
     pub value: T,
+    pub media_type: CacheLayerMediaType,
     pub uncompressed_size: u64,
 }
 
@@ -55,7 +49,7 @@ impl IndexCodec {
         max_uncompressed_bytes: u64,
     ) -> Result<DecodedIndex<T>, OciError> {
         // 1. 严格校验媒体类型
-        let _media_type = CacheLayerMediaType::parse(media_type_str)
+        let media_type = CacheLayerMediaType::parse(media_type_str)
             .ok_or_else(|| OciError::UnsupportedMediaType(media_type_str.to_string()))?;
 
         // 2. 统一底层跨平台解压并反序列化
@@ -64,6 +58,7 @@ impl IndexCodec {
         let parsed: T = decode_metadata(&uncompressed)?;
         Ok(DecodedIndex {
             value: parsed,
+            media_type,
             uncompressed_size,
         })
     }
@@ -186,7 +181,7 @@ mod tests {
         .expect_err("Should reject corrupted payload");
 
         match err {
-            OciError::Compression(CompressionError::Io(_)) => {}
+            OciError::Compression(CompressionError::Decode(_)) => {}
             _ => panic!(
                 "Expected CompressionError for corrupted payload, got: {:?}",
                 err

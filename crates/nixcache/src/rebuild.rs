@@ -126,7 +126,7 @@ async fn select(
     }
     let sizes = stream::iter(digests)
         .map(|digest| async move {
-            let size = oci.blobs().head_size(digest.as_str()).await?;
+            let size = oci.blobs().head_size(&ContentDigest::from(&digest)).await?;
             Ok::<_, BuilderError>((digest, size))
         })
         .buffer_unordered(VERIFY_CONCURRENCY)

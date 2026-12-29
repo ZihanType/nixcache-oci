@@ -15,14 +15,15 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    error::{OciError, TransportError},
-    integrity::{ContentDigest, verify_size, verify_stream_digest},
+    error::{ContentLengthError, OciError, TransportError},
+    integrity::{ContentDigest, digest_header, verify_digest, verify_size},
 };
 
 pub struct OciBlobStream<S> {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub stream: S,
+    content_length: Option<u64>,
 }
 
 impl<S> fmt::Debug for OciBlobStream<S> {
@@ -35,35 +36,40 @@ impl<S> fmt::Debug for OciBlobStream<S> {
 }
 
 impl<S> OciBlobStream<S> {
-    pub fn new(status: StatusCode, headers: HeaderMap, stream: S) -> Self {
+    pub(crate) fn new(
+        status: StatusCode,
+        headers: HeaderMap,
+        stream: S,
+        content_length: Option<u64>,
+    ) -> Self {
         Self {
             status,
             headers,
             stream,
+            content_length,
         }
     }
 
     pub fn content_length(&self) -> Option<u64> {
-        self.headers
-            .get(http::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
+        self.content_length
     }
 }
 
-/// 解析并验证响应的 Content-Length。无效 header 必须失败，不能降级为 chunked。
+/// Content-Length 只能是十进制数字，不能在解析失败后降级为无长度。
 pub fn parse_content_length(headers: &HeaderMap) -> Result<Option<u64>, TransportError> {
-    let Some(value) = headers.get(http::header::CONTENT_LENGTH) else {
+    use http::header::CONTENT_LENGTH;
+    let mut values = headers.get_all(CONTENT_LENGTH).iter();
+    let Some(value) = values.next() else {
         return Ok(None);
     };
-    let text = value.to_str().map_err(|_| TransportError::HeaderParse {
-        header: "Content-Length",
-    })?;
-    let length = text
-        .parse::<u64>()
-        .map_err(|_| TransportError::HeaderParse {
-            header: "Content-Length",
-        })?;
+    if values.next().is_some() {
+        return Err(ContentLengthError::Duplicate.into());
+    }
+    let text = value.to_str().map_err(ContentLengthError::Unreadable)?;
+    if text.starts_with('+') {
+        return Err(ContentLengthError::Signed.into());
+    }
+    let length = text.parse::<u64>().map_err(ContentLengthError::Number)?;
     Ok(Some(length))
 }
 
@@ -195,7 +201,7 @@ pub struct HashingStream<S> {
 pub struct VerifiedBlobStream<S> {
     inner: S,
     target: String,
-    expected_digest: String,
+    expected_digest: ContentDigest,
     partial: bool,
     header_digest: Option<HeaderValue>,
     content_length: Option<u64>,
@@ -206,6 +212,10 @@ pub struct VerifiedBlobStream<S> {
 }
 
 impl<S> VerifiedBlobStream<S> {
+    pub(crate) fn content_length(&self) -> Option<u64> {
+        self.content_length
+    }
+
     pub(crate) fn partial(mut self) -> Self {
         self.partial = true;
         self
@@ -214,13 +224,11 @@ impl<S> VerifiedBlobStream<S> {
     pub fn new(
         inner: S,
         target: impl Into<String>,
-        expected_digest: impl Into<String>,
+        expected_digest: &ContentDigest,
         headers: &HeaderMap,
         max_bytes: u64,
     ) -> Result<Self, OciError> {
         let target = target.into();
-        let expected_digest = expected_digest.into();
-        ContentDigest::parse(&expected_digest)?;
         let content_length = parse_content_length(headers).map_err(OciError::Transport)?;
         if let Some(content_length) = content_length
             && content_length > max_bytes
@@ -233,10 +241,10 @@ impl<S> VerifiedBlobStream<S> {
         }
         Ok(Self {
             inner,
+            header_digest: digest_header(&target, headers)?.cloned(),
             target,
-            expected_digest,
+            expected_digest: expected_digest.clone(),
             partial: false,
-            header_digest: headers.get("Docker-Content-Digest").cloned(),
             content_length,
             max_bytes,
             bytes_seen: 0,
@@ -290,9 +298,9 @@ where
                         if this.partial {
                             return Ok(());
                         }
-                        verify_stream_digest(
+                        verify_digest(
                             &this.target,
-                            &this.expected_digest,
+                            Some(&this.expected_digest),
                             this.header_digest.as_ref(),
                             &actual,
                         )
@@ -417,14 +425,14 @@ pub trait OciTransport: 'static {
     async fn cached_metadata(
         &self,
         _key: &str,
-        _digest: &str,
+        _digest: &ContentDigest,
         _size: Option<u64>,
         _limit: u64,
     ) -> Option<Bytes> {
         None
     }
 
-    async fn cache_metadata(&self, _key: &str, _digest: &str, _bytes: Bytes) {}
+    async fn cache_metadata(&self, _key: &str, _digest: &ContentDigest, _bytes: Bytes) {}
 
     fn metadata_cache_stats(&self) -> Option<MetadataCacheStats> {
         None
@@ -513,7 +521,10 @@ mod tests {
     use futures_util::{StreamExt, stream};
     use http::{HeaderMap, HeaderValue};
 
-    use super::{VerifiedBlobStream, check_content_length, collect_limited, parse_content_length};
+    use super::{
+        ContentLengthError, VerifiedBlobStream, check_content_length, collect_limited,
+        parse_content_length,
+    };
     use crate::{ContentDigest, OciError, TransportError};
 
     #[tokio::test]
@@ -552,16 +563,31 @@ mod tests {
         headers.insert("Content-Length", HeaderValue::from_static("invalid"));
         assert!(matches!(
             parse_content_length(&headers),
-            Err(TransportError::HeaderParse {
-                header: "Content-Length"
-            })
+            Err(TransportError::ContentLength(ContentLengthError::Number(_)))
+        ));
+        headers.insert("Content-Length", HeaderValue::from_bytes(&[0xff]).unwrap());
+        assert!(matches!(
+            parse_content_length(&headers),
+            Err(TransportError::ContentLength(
+                ContentLengthError::Unreadable(_)
+            ))
+        ));
+        headers.insert("Content-Length", HeaderValue::from_static("+7"));
+        assert!(matches!(
+            parse_content_length(&headers),
+            Err(TransportError::ContentLength(ContentLengthError::Signed))
+        ));
+        headers.append("Content-Length", HeaderValue::from_static("7"));
+        assert!(matches!(
+            parse_content_length(&headers),
+            Err(TransportError::ContentLength(ContentLengthError::Duplicate))
         ));
     }
 
     #[tokio::test]
     async fn verified_stream_only_finishes_successfully_after_eof_digest_check() {
         let body = Bytes::from_static(b"stream body");
-        let digest = ContentDigest::from_bytes(&body).to_string();
+        let digest = ContentDigest::from_bytes(&body);
         let mut headers = HeaderMap::new();
         headers.insert(
             "Content-Length",
@@ -569,7 +595,7 @@ mod tests {
         );
         headers.insert(
             "Docker-Content-Digest",
-            HeaderValue::from_str(&digest).unwrap(),
+            HeaderValue::from_str(digest.as_str()).unwrap(),
         );
         let mut verified = VerifiedBlobStream::new(
             stream::iter(vec![Ok::<Bytes, TransportError>(body.clone())]),
@@ -589,7 +615,7 @@ mod tests {
                 b"stream body",
             ))]),
             "blob",
-            wrong_digest,
+            &ContentDigest::parse(wrong_digest).unwrap(),
             &HeaderMap::new(),
             1024,
         )
@@ -605,13 +631,13 @@ mod tests {
     async fn verified_stream_rejects_size_mismatch_and_cumulative_overflow() {
         let mut headers = HeaderMap::new();
         headers.insert("Content-Length", HeaderValue::from_static("10"));
-        let digest = ContentDigest::from_bytes(b"12345").to_string();
+        let digest = ContentDigest::from_bytes(b"12345");
         let mut short = VerifiedBlobStream::new(
             stream::iter(vec![Ok::<Bytes, TransportError>(Bytes::from_static(
                 b"12345",
             ))]),
             "blob",
-            digest,
+            &digest,
             &headers,
             100,
         )
@@ -622,13 +648,13 @@ mod tests {
             Some(Err(OciError::SizeMismatch { .. }))
         ));
 
-        let digest = ContentDigest::from_bytes(b"1234").to_string();
+        let digest = ContentDigest::from_bytes(b"1234");
         let mut oversized = VerifiedBlobStream::new(
             stream::iter(vec![Ok::<Bytes, TransportError>(Bytes::from_static(
                 b"1234",
             ))]),
             "blob",
-            digest,
+            &digest,
             &HeaderMap::new(),
             3,
         )

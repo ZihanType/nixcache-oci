@@ -1,7 +1,7 @@
 use crate::error::DescriptorError;
 use std::time::Duration;
 
-use nixcache_core::json::from_str;
+use nixcache_core::json::{JsonError, from_str};
 use nixcache_core::{CacheIndexRoot, ShardDataPayload, ShardDescriptor};
 
 use super::{
@@ -79,10 +79,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         target: &str,
     ) -> Result<CacheIndexRoot, OciError> {
         manifest.validate_for(self.client.limits(), target)?;
-        let invalid = || OciError::InvalidDescriptor {
-            target: target.to_owned(),
-            details: DescriptorError::IndexLayers,
-        };
+        let invalid = || OciError::from(DescriptorError::IndexLayers);
         if manifest
             .annotations
             .as_ref()
@@ -156,10 +153,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
             self.client.limits(),
         )?;
         if ledger.media_type != Media::Ledger || ledger.size == 0 {
-            return Err(OciError::InvalidDescriptor {
-                target: tag.to_owned(),
-                details: DescriptorError::Ledger,
-            });
+            return Err(DescriptorError::Ledger.into());
         }
         self.client.blobs().ensure_empty_config().await?;
         let (digest, size, _) = self.client.blobs().push_zstd_metadata(root).await?;
@@ -172,7 +166,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         manifest.layers.push(ledger.clone());
         manifest.layers.extend(shard_layers(root)?);
         manifest.validate_for(self.client.limits(), tag)?;
-        Ok(manifest.to_json_string()?)
+        Ok(manifest.to_json_string().map_err(JsonError::Encode)?)
     }
 
     /// 只发送已冻结的清单，避免重新序列化改变时间戳或注释顺序。

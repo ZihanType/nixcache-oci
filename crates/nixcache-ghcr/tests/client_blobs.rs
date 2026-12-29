@@ -123,7 +123,7 @@ async fn empty_stream_is_digestible_only_after_eof() {
 #[tokio::test]
 async fn buffered_and_streamed_blob_reads_reject_digest_tampering() {
     let body = Bytes::from_static(b"integrity body");
-    let body_digest = ContentDigest::from_bytes(&body).to_string();
+    let body_digest = ContentDigest::from_bytes(&body);
     let wrong_digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -173,7 +173,11 @@ async fn buffered_and_streamed_blob_reads_reject_digest_tampering() {
         Default::default(),
     )
     .unwrap();
-    let blob_stream = stream_client.blobs().stream(wrong_digest).await.unwrap();
+    let blob_stream = stream_client
+        .blobs()
+        .stream(&ContentDigest::parse(wrong_digest).unwrap())
+        .await
+        .unwrap();
     let mut body_stream = blob_stream.stream;
     assert!(body_stream.next().await.unwrap().is_ok());
     assert!(matches!(
@@ -209,7 +213,12 @@ async fn buffered_blob_reads_use_configured_limits() {
     assert!(matches!(
         client
             .blobs()
-            .get("sha256:0000000000000000000000000000000000000000000000000000000000000000")
+            .get(
+                &ContentDigest::parse(
+                    "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                )
+                .unwrap()
+            )
             .await,
         Err(OciError::SizeLimitExceeded { limit: 3, .. })
     ));

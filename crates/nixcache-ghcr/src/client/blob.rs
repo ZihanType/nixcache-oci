@@ -5,7 +5,7 @@ use http::{HeaderMap, StatusCode};
 use super::{OciClient, ReadOperation as Read, endpoint};
 use crate::{
     error::OciError,
-    integrity::{ContentDigest, verify_buffered_body},
+    integrity::{ContentDigest, digest_header, verify_buffered_body, verify_digest},
     manifest::{DescriptorMediaType as Media, OciDescriptor},
     range::{range_headers, validate_partial},
     transport::{OciBlobStream, OciTransport, VerifiedBlobStream, parse_content_length},
@@ -21,32 +21,39 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         Self { client }
     }
 
-    pub async fn head_size(&self, digest: &str) -> Result<Option<u64>, OciError> {
-        let url = endpoint::blob_url(self.client.endpoint(), self.client.repo(), digest);
+    /// ~~~compile_fail
+    /// use nixcache_ghcr::{BlobClient, MockRouterTransport};
+    /// async fn raw(client: BlobClient<'_, MockRouterTransport>) {
+    ///     client.head_size("sha256:unparsed").await.unwrap();
+    /// }
+    /// ~~~
+    pub async fn head_size(&self, digest: &ContentDigest) -> Result<Option<u64>, OciError> {
+        let url = self.url(digest);
         let (status, headers) = self
             .client
             .request_head_with_auth_retry(&url, Read::HeadBlob)
             .await?;
         match status {
-            StatusCode::OK => parse_content_length(&headers)?.map(Some).ok_or_else(|| {
-                OciError::InvalidDescriptor {
-                    target: digest.to_owned(),
-                    details: DescriptorError::MissingLength,
-                }
-            }),
+            StatusCode::OK => {
+                verify_digest(&url, None, digest_header(&url, &headers)?, digest)?;
+                parse_content_length(&headers)?
+                    .map(Some)
+                    .ok_or_else(|| DescriptorError::MissingLength(digest.clone()).into())
+            }
             StatusCode::NOT_FOUND => Ok(None),
             _ => Err(OciError::BlobCheckFailed(status)),
         }
     }
 
-    pub async fn head(&self, digest: &str) -> Result<bool, OciError> {
-        let url = endpoint::blob_url(self.client.endpoint(), self.client.repo(), digest);
-        let (status, _) = self
+    pub async fn head(&self, digest: &ContentDigest) -> Result<bool, OciError> {
+        let url = self.url(digest);
+        let (status, headers) = self
             .client
             .request_head_with_auth_retry(&url, Read::HeadBlob)
             .await?;
 
         if status == StatusCode::OK {
+            verify_digest(&url, None, digest_header(&url, &headers)?, digest)?;
             Ok(true)
         } else if status == StatusCode::NOT_FOUND {
             Ok(false)
@@ -55,7 +62,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         }
     }
 
-    pub async fn get(&self, digest: &str) -> Result<Bytes, OciError> {
+    pub async fn get(&self, digest: &ContentDigest) -> Result<Bytes, OciError> {
         self.get_verified(digest, None, false).await
     }
 
@@ -65,7 +72,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
             "blob descriptor",
             self.client.limits().max_buffered_blob_bytes(),
         )?;
-        self.get_verified(descriptor.digest.as_str(), Some(descriptor.size), false)
+        self.get_verified(&descriptor.digest, Some(descriptor.size), false)
             .await
     }
 
@@ -81,7 +88,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
             "metadata descriptor",
             self.client.limits().max_buffered_blob_bytes(),
         )?;
-        self.get_verified(descriptor.digest.as_str(), Some(descriptor.size), true)
+        self.get_verified(&descriptor.digest, Some(descriptor.size), true)
             .await
     }
 
@@ -91,13 +98,12 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
 
     async fn get_verified(
         &self,
-        digest: &str,
+        digest: &ContentDigest,
         expected_size: Option<u64>,
         metadata: bool,
     ) -> Result<Bytes, OciError> {
         let _permit = self.client.acquire_buffered_read().await;
-        ContentDigest::parse(digest)?;
-        let url = endpoint::blob_url(self.client.endpoint(), self.client.repo(), digest);
+        let url = self.url(digest);
         if metadata
             && let Some(bytes) = self
                 .client
@@ -123,23 +129,23 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         if status.is_success() {
             let content_length =
                 parse_content_length(&response_headers).map_err(OciError::Transport)?;
-            verify_buffered_body(
+            let actual = verify_buffered_body(
                 &url,
                 Some(digest),
-                response_headers.get("Docker-Content-Digest"),
+                digest_header(&url, &response_headers)?,
                 expected_size,
                 content_length,
                 &bytes,
             )?;
             if metadata {
                 self.client
-                    .cache_metadata(&url, digest, bytes.clone())
+                    .cache_metadata(&url, &actual, bytes.clone())
                     .await;
             }
             Ok(bytes)
         } else if status == StatusCode::NOT_FOUND {
             Err(OciError::BlobNotFound {
-                digest: digest.to_string(),
+                digest: digest.clone(),
             })
         } else {
             Err(OciError::BlobDownloadFailed(status))
@@ -148,27 +154,21 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
 
     pub async fn stream(
         &self,
-        digest: &str,
+        digest: &ContentDigest,
     ) -> Result<OciBlobStream<VerifiedBlobStream<T::BodyStream>>, OciError> {
         self.stream_range(digest, &HeaderMap::new()).await
     }
 
-    pub fn url(&self, digest: &str) -> Result<String, OciError> {
-        ContentDigest::parse(digest)?;
-        Ok(endpoint::blob_url(
-            self.client.endpoint(),
-            self.client.repo(),
-            digest,
-        ))
+    pub fn url(&self, digest: &ContentDigest) -> String {
+        endpoint::blob_url(self.client.endpoint(), self.client.repo(), digest)
     }
 
     pub async fn stream_range(
         &self,
-        digest: &str,
+        digest: &ContentDigest,
         request: &HeaderMap,
     ) -> Result<OciBlobStream<VerifiedBlobStream<T::BodyStream>>, OciError> {
-        ContentDigest::parse(digest)?;
-        let url = endpoint::blob_url(self.client.endpoint(), self.client.repo(), digest);
+        let url = self.url(digest);
         let (status, headers, stream) = self
             .client
             .request_stream_with_auth_retry(
@@ -193,10 +193,11 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
             } else {
                 verified
             };
-            Ok(OciBlobStream::new(status, headers, verified))
+            let length = verified.content_length();
+            Ok(OciBlobStream::new(status, headers, verified, length))
         } else if status == StatusCode::NOT_FOUND {
             Err(OciError::BlobNotFound {
-                digest: digest.to_string(),
+                digest: digest.clone(),
             })
         } else {
             Err(OciError::BlobDownloadFailed(status))
