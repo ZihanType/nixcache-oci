@@ -276,7 +276,7 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
             .ok()
     });
     let upstream_caches = args.cache.resolve_upstream_list();
-    let index_ttl = args.cache.resolve_baseline_ttl();
+    let baseline_ttl = args.cache.resolve_baseline_ttl();
 
     info!("启动缓存代理，上游数量 {}", upstream_caches.len());
 
@@ -338,7 +338,7 @@ pub async fn run(args: Args) -> Result<(), ProxyError> {
     if uploading {
         live.observe_downloads();
     }
-    let cache_index = CacheIndex::new(live, upstream_caches, Duration::from_secs(index_ttl));
+    let cache_index = CacheIndex::new(live, upstream_caches, Duration::from_secs(baseline_ttl));
 
     let state = AppState {
         repo,

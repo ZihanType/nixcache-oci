@@ -29,27 +29,20 @@ struct Page {
 }
 
 fn classify(name: &str, kind: Kind) -> Option<(&'static str, u64, Option<Purpose>)> {
-    if matches!(kind, Kind::Reuse | Kind::Retention | Kind::Overview) {
-        // 历史观测记录仍在保留期内。平台复用回执在聚合时按原尝试去重。
-        if name == "nixcache-observation" {
-            return Some(("observation.enc", 1, Some(Purpose::Observation)));
-        }
-        if let Some(n) = name.strip_prefix("nixcache-observation-attempt-") {
-            return Some((
-                "observation.enc",
-                n.parse().ok()?,
-                Some(Purpose::Observation),
-            ));
-        }
+    let attempt = |n: &str| n.parse::<u64>().ok().filter(|&n| n > 0);
+    if matches!(kind, Kind::Reuse | Kind::Retention | Kind::Overview)
+        && let Some(n) = name.strip_prefix("nixcache-observation-attempt-")
+    {
+        return Some(("observation.enc", attempt(n)?, Some(Purpose::Observation)));
     }
     if matches!(kind, Kind::Uploads | Kind::Overview) {
         if let Some(n) = name.strip_prefix("nixcache-upload-report-attempt-") {
-            return Some(("upload-report.json", n.parse().ok()?, None));
+            return Some(("upload-report.json", attempt(n)?, None));
         }
         if let Some(n) = name.strip_prefix("ghcr-storage-report-attempt-") {
             return Some((
                 "ghcr-storage-report.enc",
-                n.parse().ok()?,
+                attempt(n)?,
                 Some(Purpose::Inventory),
             ));
         }
@@ -180,10 +173,13 @@ mod tests {
     use super::*;
     #[test]
     fn selects_only_summary_files() {
-        assert!(matches!(
-            classify("nixcache-observation", Kind::Reuse),
-            Some(("observation.enc", 1, Some(Purpose::Observation)))
-        ));
+        for name in [
+            "nixcache-observation",
+            "nixcache-observation-attempt-0",
+            "nixcache-observation-attempt-invalid",
+        ] {
+            assert!(classify(name, Kind::Reuse).is_none());
+        }
         assert!(matches!(
             classify("nixcache-observation-attempt-3", Kind::Retention),
             Some(("observation.enc", 3, Some(Purpose::Observation)))

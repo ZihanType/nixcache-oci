@@ -15,7 +15,7 @@ pub struct CachePolicyArgs {
 
     #[arg(
         long,
-        help = "Baseline index TTL in seconds [env: NIXCACHE_BASELINE_TTL, NIXCACHE_INDEX_TTL]"
+        help = "Baseline index TTL in seconds [env: NIXCACHE_BASELINE_TTL]"
     )]
     pub baseline_ttl: Option<u64>,
 }
@@ -37,10 +37,10 @@ impl CachePolicyArgs {
             .collect()
     }
 
-    /// 解析 Baseline Index TTL（秒，支持 NIXCACHE_BASELINE_TTL 与 NIXCACHE_INDEX_TTL）
+    /// 解析 Baseline Index TTL（秒）
     pub fn resolve_baseline_ttl(&self) -> u64 {
         self.baseline_ttl
-            .or_else(|| Env::parse_first(&["NIXCACHE_BASELINE_TTL", "NIXCACHE_INDEX_TTL"]))
+            .or_else(|| Env::parse("NIXCACHE_BASELINE_TTL"))
             .unwrap_or(DEFAULT_BASELINE_TTL)
     }
 }
@@ -57,13 +57,13 @@ mod tests {
         assert_eq!(empty.resolve_upstream(), DEFAULT_UPSTREAM_CACHE);
         assert_eq!(empty.resolve_baseline_ttl(), DEFAULT_BASELINE_TTL);
         unsafe {
-            env::set_var("NIXCACHE_INDEX_TTL", "600");
+            env::set_var("NIXCACHE_BASELINE_TTL", "600");
         }
 
         assert_eq!(empty.resolve_baseline_ttl(), 600);
 
         unsafe {
-            env::remove_var("NIXCACHE_INDEX_TTL");
+            env::remove_var("NIXCACHE_BASELINE_TTL");
         }
     }
 }

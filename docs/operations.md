@@ -231,6 +231,8 @@ nixcache snapshot repair --claim-retry --input snapshot.enc --diagnostics verify
 
 ## 个人设备
 
+`--baseline-ttl` 或 `NIXCACHE_BASELINE_TTL` 指定基线索引刷新间隔，默认 300 秒。代理状态中的 `baseline_ttl` 以秒计，`baseline_entries` 统计基线条目，`index_entries` 统计当前索引中的去重条目。
+
 每台设备使用独立的 GitHub 经典 PAT，仅授予 `read:packages`，账号需能读目标包。核实仓库和公钥后，在隐藏提示里输入一次 PAT。登录、状态查询、启动个人代理与刷新时都核对包的归属、私有可见性、初始化标记、拒绝匿名拉取和生产索引。核实通过后才保存 PAT 或开放代理。刷新失败也会停用固定摘要的视图，私有命中和官方回源均需等整套核验重新通过。PAT 保存在 macOS 钥匙串或 Linux Secret Service。Linux 需安装 `secret-tool`。同一份凭据用于读取 GHCR 的生产索引和归档。
 
 ```fish
@@ -272,7 +274,7 @@ nixcache report reuse --days 14
 nixcache report retention --days 30
 ```
 
-使用已登录的 `gh` 读取工作流附件。查询仓库也可用 `NIXCACHE_REPORT_REPO` 指定。加密报告在本机使用附件密钥解密，也可通过 `--backup artifact-key.age` 交互输入备份密码。
+使用已登录的 `gh` 读取工作流附件。复用与保留分析只读取 `nixcache-observation-attempt-<正整数>`，缺少尝试编号的附件不参与统计。查询仓库也可用 `NIXCACHE_REPORT_REPO` 指定。加密报告在本机使用附件密钥解密，也可通过 `--backup artifact-key.age` 交互输入备份密码。
 
 CI 在构建前记录本机已有路径，采集 Nix 复制事件，设置 `NIXCACHE_OBSERVE=true` 并把 `reuse-evidence.json` 交给捕获步骤。按北京时间、平台和用途分别统计路径数及未压缩 NAR 大小。独立探针与验收下载不参与复用率，本地已有路径不进实际复用分母，来源未知单列。报告仅包含汇总，缺失数据不会填零。模拟从空缓存回放，至少需要 14 个有完整记录的自然日，四种策略都不改变生产 GC。详见 [ADR-0021](adr/0021-query-observations-locally.md)。
 

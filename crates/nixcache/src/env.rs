@@ -50,11 +50,6 @@ impl Env {
         Self::get(key).and_then(|s| s.parse().ok())
     }
 
-    /// 依次尝试读取一组环境变量并解析为指定类型 T: FromStr
-    pub fn parse_first<T: FromStr, K: AsRef<OsStr>>(keys: &[K]) -> Option<T> {
-        keys.iter().find_map(Self::parse)
-    }
-
     /// 读取环境变量并转换为 PathBuf
     pub fn get_path<K: AsRef<OsStr>>(key: K) -> Option<PathBuf> {
         Self::get(key).map(PathBuf::from)
@@ -136,7 +131,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_env_var_and_first() {
+    fn test_parse_env_var() {
         let k1 = "TEST_PARSE_U64_1";
         let k2 = "TEST_PARSE_U64_2";
 
@@ -146,7 +141,6 @@ mod tests {
         }
         assert_eq!(Env::parse::<u64, _>(k1), None);
         assert_eq!(Env::parse::<u64, _>(k2), Some(12345u64));
-        assert_eq!(Env::parse_first::<u64, _>(&[k1, k2]), Some(12345u64));
 
         unsafe {
             env::remove_var(k1);

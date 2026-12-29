@@ -62,10 +62,8 @@ struct StatusResponse {
     registry: String,
     repo: String,
     baseline_entries: usize,
-    total_unique_entries: usize,
     index_entries: usize,
     snapshot_digest: String,
-    index_ttl: u64,
     baseline_ttl: u64,
     upstream: Vec<String>,
 }
@@ -128,7 +126,7 @@ async fn serve_status(
         .map_or((remote_connected, false), |Extension(h)| {
             (h.connected(remote_connected), h.status().1)
         });
-    let (baseline_entries, total_unique_entries) = state.index.counts();
+    let (baseline_entries, index_entries) = state.index.counts();
 
     let status = StatusResponse {
         nar_bytes: traffic.0.load(Ordering::Relaxed),
@@ -138,10 +136,8 @@ async fn serve_status(
         registry: state.oci_client.authority().to_string(),
         repo: state.repo.clone(),
         baseline_entries,
-        total_unique_entries,
-        index_entries: total_unique_entries,
+        index_entries,
         snapshot_digest: state.index.live.digest(),
-        index_ttl: state.index.ttl.as_secs(),
         baseline_ttl: state.index.ttl.as_secs(),
         upstream: state.index.upstream_caches().to_vec(),
     };
@@ -779,10 +775,9 @@ mod tests {
         assert_eq!(status_json["remote_connected"], true);
         assert_eq!(status_json["registry"], "ghcr.io");
         assert_eq!(status_json["baseline_entries"], 1);
-        assert_eq!(status_json["total_unique_entries"], 1);
         assert_eq!(status_json["index_entries"], 1);
         assert_eq!(status_json["repo"], "test/repo");
-        assert_eq!(status_json["index_ttl"], 300);
+        assert_eq!(status_json["baseline_ttl"], 300);
         assert_eq!(status_json["upstream"][0], "https://cache.nixos.org");
     }
 
