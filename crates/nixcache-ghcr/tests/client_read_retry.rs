@@ -1,3 +1,4 @@
+use nixcache_ghcr::RegistryCredentials;
 use std::{sync::atomic::Ordering, time::Duration};
 
 use bytes::Bytes;
@@ -16,7 +17,7 @@ fn client(transport: MockRouterTransport) -> OciClient<MockRouterTransport> {
     OciClient::with_transport(
         "ghcr.io",
         "test/repo",
-        "",
+        RegistryCredentials::anonymous(),
         true,
         transport,
         Default::default(),

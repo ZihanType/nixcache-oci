@@ -1,5 +1,6 @@
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
+use nixcache_ghcr::RegistryCredentials;
 use nixcache_ghcr::{
     GitHubPackagesClient, MockResponse, MockRouterTransport, OciClient, OciError, VersionId,
 };
@@ -49,7 +50,12 @@ async fn test_ghcr_packages_client_owner_routing_org_success() {
         },
     );
 
-    let client = GitHubPackagesClient::new(transport, "fake-token", "my-org/my-project").unwrap();
+    let client = GitHubPackagesClient::new(
+        transport,
+        &RegistryCredentials::new("fake-token").unwrap(),
+        "my-org/my-project",
+    )
+    .unwrap();
 
     assert_eq!(client.owner(), "my-org");
     assert_eq!(client.package_name(), "my-project%2Fnix-cache");
@@ -113,7 +119,12 @@ async fn test_ghcr_packages_client_owner_routing_fallback_to_user() {
         },
     );
 
-    let client = GitHubPackagesClient::new(transport, "fake-token", "user1/nix-cache").unwrap();
+    let client = GitHubPackagesClient::new(
+        transport,
+        &RegistryCredentials::new("fake-token").unwrap(),
+        "user1/nix-cache",
+    )
+    .unwrap();
 
     let version_id = client.find_version_id_by_tag("run-555").await.unwrap();
     assert_eq!(version_id, Some(VersionId::try_from(201).unwrap()));
@@ -124,12 +135,7 @@ async fn test_ghcr_packages_client_owner_routing_fallback_to_user() {
 
 #[test]
 fn invalid_token_never_downgrades_to_anonymous_access() {
-    let client = GitHubPackagesClient::new(
-        MockRouterTransport::default(),
-        "fixture\ntoken",
-        "team/project",
-    );
-    assert!(matches!(client, Err(OciError::PackageUnverified(_))));
+    assert!(RegistryCredentials::new("fixture\ntoken").is_err());
 }
 
 #[tokio::test]
@@ -147,7 +153,7 @@ async fn test_ghcr_packages_client_permission_denied_remedy_message() {
 
     let client = GitHubPackagesClient::new(
         transport,
-        "token-without-delete-scope",
+        &RegistryCredentials::new("token-without-delete-scope").unwrap(),
         "test-org/nix-cache",
     )
     .unwrap();
@@ -209,7 +215,7 @@ async fn test_ghcr_client_integration_via_oci_client() {
     let oci = OciClient::with_transport(
         "ghcr.io",
         "org1/nix-cache",
-        "gh-token",
+        RegistryCredentials::new("gh-token").unwrap(),
         true,
         transport,
         Default::default(),
@@ -271,7 +277,12 @@ async fn partial_versions_never_authorize_retention() {
             &format!("{SCOPE}/versions"),
             response(Bytes::from(raw)),
         );
-        let client = GitHubPackagesClient::new(transport.clone(), "", "team/project").unwrap();
+        let client = GitHubPackagesClient::new(
+            transport.clone(),
+            &RegistryCredentials::anonymous(),
+            "team/project",
+        )
+        .unwrap();
         assert!(client.verified_versions().await.is_err());
         assert!(transport.delete_requests.is_empty());
     }

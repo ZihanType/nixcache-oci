@@ -455,7 +455,7 @@ impl OciTransport for ReqwestTransport {
 pub fn create_tokio_reqwest_client(
     registry: &str,
     repo: &str,
-    credentials: impl Into<RegistryCredentials>,
+    credentials: RegistryCredentials,
     write_access: bool,
     config: GhcrConfig,
 ) -> Result<OciClient<ReqwestTransport>, OciError> {
@@ -622,7 +622,7 @@ mod tests {
         let client = create_tokio_reqwest_client(
             &server.address().to_string(),
             "test/repo",
-            "",
+            RegistryCredentials::anonymous(),
             true,
             config,
         )
@@ -702,7 +702,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let credentials = RegistryCredentials::with_username("custom", "secret");
+        let credentials = RegistryCredentials::with_username("custom", "secret").unwrap();
         let client =
             create_tokio_reqwest_client(&host, "test/repo", credentials, false, Default::default())
                 .unwrap();
@@ -727,7 +727,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let credentials = RegistryCredentials::with_username("custom", "secret-gh-token");
+        let credentials = RegistryCredentials::with_username("custom", "secret-gh-token").unwrap();
         let client =
             create_tokio_reqwest_client(&host, "test/repo", credentials, true, Default::default())
                 .unwrap();

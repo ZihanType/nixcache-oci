@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use nixcache_core::json::from_str;
+use nixcache_ghcr::RegistryCredentials;
 use nixcache_ghcr::{
     EMPTY_CONFIG_DIGEST, MockResponse, MockRouterTransport, OciClient, OciError, OciImageManifest,
     OciReadLimits,
@@ -89,7 +90,7 @@ async fn get_and_put_manifest_use_manifest_client() {
     let client = OciClient::with_transport(
         "ghcr.io",
         "test/repo",
-        "",
+        RegistryCredentials::anonymous(),
         true,
         transport,
         Default::default(),
@@ -149,7 +150,7 @@ async fn put_manifest_ensures_empty_config_blob() {
     let client = OciClient::with_transport(
         "ghcr.io",
         "test/repo",
-        "",
+        RegistryCredentials::anonymous(),
         true,
         transport,
         Default::default(),
@@ -188,7 +189,7 @@ async fn get_manifest_with_digest_rejects_invalid_utf8() {
     let client = OciClient::with_transport(
         "ghcr.io",
         "test/repo",
-        "",
+        RegistryCredentials::anonymous(),
         false,
         transport,
         Default::default(),
@@ -233,7 +234,7 @@ async fn list_tags_collects_all_pages_with_context() {
     let client = OciClient::with_transport(
         "ghcr.io",
         "test/repo",
-        "",
+        RegistryCredentials::anonymous(),
         false,
         transport,
         Default::default(),
@@ -255,7 +256,7 @@ async fn list_tags_accepts_an_empty_page_after_exactly_one_full_page() {
     let client = OciClient::with_transport(
         "ghcr.io",
         "test/repo",
-        "",
+        RegistryCredentials::anonymous(),
         false,
         transport,
         Default::default(),
@@ -284,7 +285,7 @@ async fn list_tags_fails_closed_when_a_later_page_is_invalid() {
     let client = OciClient::with_transport(
         "ghcr.io",
         "test/repo",
-        "",
+        RegistryCredentials::anonymous(),
         false,
         transport,
         Default::default(),
@@ -310,7 +311,7 @@ async fn list_tags_rejects_a_duplicate_page_without_looping() {
     let client = OciClient::with_transport(
         "ghcr.io",
         "test/repo",
-        "",
+        RegistryCredentials::anonymous(),
         false,
         transport,
         Default::default(),
@@ -346,7 +347,7 @@ async fn list_tags_percent_encodes_cursor_and_does_not_delete_on_failure() {
     let client = OciClient::with_transport(
         "ghcr.io",
         "test/repo",
-        "",
+        RegistryCredentials::anonymous(),
         true,
         transport.clone(),
         Default::default(),

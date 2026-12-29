@@ -2,6 +2,7 @@ use nixcache_core::{
     CacheIndexRoot, IndexEntry, IndexEntryFields, NarDigest, NarInfoFields, NarInfoMeta,
     OriginMetadata, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch, UploadLedger,
 };
+use nixcache_ghcr::RegistryCredentials;
 use nixcache_ghcr::{IndexCodec, MockRouterTransport, OciClient, create_tokio_reqwest_client};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -105,9 +106,14 @@ async fn test_get_shard_data_roundtrip() {
         .mount(&server)
         .await;
 
-    let client =
-        create_tokio_reqwest_client(&host, "test/repo", "token123", true, Default::default())
-            .unwrap();
+    let client = create_tokio_reqwest_client(
+        &host,
+        "test/repo",
+        RegistryCredentials::new("token123").unwrap(),
+        true,
+        Default::default(),
+    )
+    .unwrap();
 
     let (pushed_digest, comp_size, uncomp_size) = client
         .indexes()
@@ -141,7 +147,7 @@ async fn global_manifest_commits_all_shards_and_rejects_mismatched_layers() {
     let oci = OciClient::with_transport(
         "ghcr.io",
         "test/repo",
-        "",
+        RegistryCredentials::anonymous(),
         true,
         MockRouterTransport::default(),
         Default::default(),

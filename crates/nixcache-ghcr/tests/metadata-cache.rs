@@ -1,4 +1,5 @@
 // 从 OCI 读取接口验证跨进程副本、完整性回源及实时入口，避免只测试缓存文件本身。
+use nixcache_ghcr::RegistryCredentials;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -28,7 +29,7 @@ fn client(server: &MockServer, directory: &Path, repo: &str) -> OciClient<Reqwes
     OciClient::with_transport(
         &server.uri(),
         repo,
-        "fixture-secret",
+        RegistryCredentials::new("fixture-secret").unwrap(),
         false,
         ReqwestTransport::default().with_metadata_cache(directory),
         OciReadLimits::default(),
@@ -341,7 +342,7 @@ async fn disconnecting_client(
     OciClient::with_transport(
         &registry,
         "test/cache",
-        "",
+        RegistryCredentials::anonymous(),
         false,
         transport,
         OciReadLimits::default(),

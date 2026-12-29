@@ -65,14 +65,16 @@ impl OciClient<ReqwestTransport> {
     pub fn with_reqwest_transport(
         registry: &str,
         repo: &str,
-        credentials: impl Into<RegistryCredentials>,
+        credentials: RegistryCredentials,
         write_access: bool,
         transport: ReqwestTransport,
         config: GhcrConfig,
     ) -> Result<Self, OciError> {
-        if let Some(source) = &config.source_repository {
-            canonical_repository(source)?;
-        }
+        let source_repository = config
+            .source_repository
+            .as_deref()
+            .map(canonical_repository)
+            .transpose()?;
         let mut client = Self::with_transport(
             registry,
             repo,
@@ -82,7 +84,7 @@ impl OciClient<ReqwestTransport> {
             config.limits.clone(),
         )?;
         client.transport.configure(&config, write_access);
-        client.source_repository = config.source_repository.map(Arc::from);
+        client.source_repository = source_repository.map(Arc::from);
         Ok(client)
     }
 }
@@ -91,7 +93,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
     pub fn with_transport(
         registry: &str,
         repo: &str,
-        credentials: impl Into<RegistryCredentials>,
+        credentials: RegistryCredentials,
         write_access: bool,
         transport: T,
         limits: OciReadLimits,
@@ -126,7 +128,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
         {
             return Ok(GitHubPackagesClient::new(
                 self.transport.clone(),
-                self.token_manager.auth_token(),
+                self.token_manager.credentials(),
                 self.repo(),
             )?
             .loopback(port));
@@ -136,7 +138,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
         }
         GitHubPackagesClient::new(
             self.transport.clone(),
-            self.token_manager.auth_token(),
+            self.token_manager.credentials(),
             self.repo(),
         )
     }

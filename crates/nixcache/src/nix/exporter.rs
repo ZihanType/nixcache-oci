@@ -642,6 +642,7 @@ mod tests {
         parse_path_info_items_typed,
     };
     use crate::receipt::content;
+    use nixcache_ghcr::RegistryCredentials;
 
     #[test]
     fn test_parse_path_info_json_array_and_object() {
@@ -786,7 +787,7 @@ mod tests {
         let oci = create_tokio_reqwest_client(
             &server.address().to_string(),
             "test/repo",
-            "",
+            RegistryCredentials::anonymous(),
             true,
             Default::default(),
         )
@@ -885,7 +886,7 @@ mod tests {
         let oci = create_tokio_reqwest_client(
             &server.address().to_string(),
             "test/repo",
-            "",
+            RegistryCredentials::anonymous(),
             true,
             Default::default(),
         )

@@ -1,4 +1,5 @@
 //! 同一进程的多个客户端各自选择运行来源、上传计量和远端操作日志。
+use nixcache_ghcr::RegistryCredentials;
 use std::{fs, path::Path, time::Duration};
 
 use bytes::Bytes;
@@ -54,7 +55,14 @@ async fn clients_isolate_upload_identities_and_remote_events_while_clones_share_
             private_metrics,
             ..Default::default()
         };
-        create_tokio_reqwest_client(&server.uri(), "org/cache", "", true, config).unwrap()
+        create_tokio_reqwest_client(
+            &server.uri(),
+            "org/cache",
+            RegistryCredentials::anonymous(),
+            true,
+            config,
+        )
+        .unwrap()
     };
     let private = client("private", true);
     let public = client("public", false);
@@ -105,7 +113,14 @@ async fn source_applies_only_to_run_metadata_and_never_selects_the_cache_target(
             source_repository: source.map(str::to_owned),
             ..Default::default()
         };
-        let client = create_tokio_reqwest_client(&host, "org/cache", "", true, config).unwrap();
+        let client = create_tokio_reqwest_client(
+            &host,
+            "org/cache",
+            RegistryCredentials::anonymous(),
+            true,
+            config,
+        )
+        .unwrap();
         let layer = client.retention().write_ledger(&ledger).await.unwrap();
         let body = client
             .indexes()
@@ -113,7 +128,8 @@ async fn source_applies_only_to_run_metadata_and_never_selects_the_cache_target(
             .await
             .unwrap();
         let manifest: OciImageManifest = from_str(&body).unwrap();
-        let expected = source.map(|name| format!("https://github.com/{name}"));
+        let expected =
+            source.map(|name| format!("https://github.com/{}", name.to_ascii_lowercase()));
         assert_eq!(
             manifest
                 .annotations
@@ -143,7 +159,7 @@ async fn inventory_keeps_its_request_budget_and_never_opens_an_upload_journal() 
     let client = OciClient::with_reqwest_transport(
         "ghcr.io",
         "org/cache",
-        "",
+        RegistryCredentials::anonymous(),
         false,
         ReqwestTransport::inventory(1).unwrap(),
         config,
@@ -171,7 +187,13 @@ fn invalid_source_fails_before_opening_any_files() {
         ..Default::default()
     };
     assert!(matches!(
-        create_tokio_reqwest_client("ghcr.io", "org/cache", "", true, config),
+        create_tokio_reqwest_client(
+            "ghcr.io",
+            "org/cache",
+            RegistryCredentials::anonymous(),
+            true,
+            config
+        ),
         Err(OciError::InvalidRepository)
     ));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);

@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http::{HeaderMap, HeaderValue, StatusCode};
+use nixcache_ghcr::RegistryCredentials;
 use nixcache_ghcr::{
     ContentDigest, HashingStream, MockResponse, MockRouterTransport, OciClient, OciError,
     OciReadLimits, StreamHashStatus, TransportError,
@@ -13,7 +14,7 @@ async fn ghcr_upload_uses_two_step_put_and_reuses_existing_blob() {
     let client = OciClient::with_transport(
         "ghcr.io",
         "test/repo",
-        "token123",
+        RegistryCredentials::new("token123").unwrap(),
         true,
         transport,
         Default::default(),
@@ -142,7 +143,7 @@ async fn buffered_and_streamed_blob_reads_reject_digest_tampering() {
     let client = OciClient::with_transport(
         "ghcr.io",
         "test/repo",
-        "",
+        RegistryCredentials::anonymous(),
         false,
         transport,
         Default::default(),
@@ -166,7 +167,7 @@ async fn buffered_and_streamed_blob_reads_reject_digest_tampering() {
     let stream_client = OciClient::with_transport(
         "ghcr.io",
         "test/repo",
-        "",
+        RegistryCredentials::anonymous(),
         false,
         stream_transport,
         Default::default(),
@@ -196,8 +197,15 @@ async fn buffered_blob_reads_use_configured_limits() {
             body: Bytes::from_static(b"four"),
         },
     );
-    let client =
-        OciClient::with_transport("ghcr.io", "test/repo", "", false, transport, limits).unwrap();
+    let client = OciClient::with_transport(
+        "ghcr.io",
+        "test/repo",
+        RegistryCredentials::anonymous(),
+        false,
+        transport,
+        limits,
+    )
+    .unwrap();
     assert!(matches!(
         client
             .blobs()
@@ -213,7 +221,7 @@ async fn incomplete_stream_is_never_sent_and_failed_put_aborts_its_session() {
     let client = OciClient::with_transport(
         "ghcr.io",
         "team/repo",
-        "",
+        RegistryCredentials::anonymous(),
         true,
         transport.clone(),
         Default::default(),

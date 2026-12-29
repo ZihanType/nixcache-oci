@@ -99,8 +99,7 @@ impl AuthTokenArgs {
         };
         let token = raw.trim();
         if token.is_empty()
-            || token.contains(char::is_whitespace)
-            || token.contains(char::is_control)
+            || !token.bytes().all(|b| b.is_ascii_graphic())
             || token.starts_with("nco1_")
         {
             return Err(CliError::TokenSyntax);
@@ -110,10 +109,11 @@ impl AuthTokenArgs {
 
     pub fn resolve_credentials(&self) -> Result<RegistryCredentials, CliError> {
         let secret = self.resolve_token()?;
-        Ok(match self.registry_username.as_deref() {
+        match self.registry_username.as_deref() {
             Some(username) => RegistryCredentials::with_username(username, secret.as_str()),
             None => RegistryCredentials::new(secret.as_str()),
-        })
+        }
+        .map_err(CliError::RegistryCredentials)
     }
 }
 

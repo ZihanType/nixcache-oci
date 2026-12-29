@@ -1,3 +1,4 @@
+use nixcache_ghcr::RegistryCredentials;
 use std::collections::BTreeSet;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -12,7 +13,15 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::to_string;
 
 fn client(repo: &str, transport: MockRouterTransport) -> OciClient<MockRouterTransport> {
-    OciClient::with_transport("ghcr.io", repo, "", true, transport, Default::default()).unwrap()
+    OciClient::with_transport(
+        "ghcr.io",
+        repo,
+        RegistryCredentials::anonymous(),
+        true,
+        transport,
+        Default::default(),
+    )
+    .unwrap()
 }
 
 fn sign(pair: &Ed25519KeyPair, message: &str) -> String {

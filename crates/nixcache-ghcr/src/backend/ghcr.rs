@@ -13,7 +13,10 @@ use thiserror::Error;
 use time::UtcDateTime;
 use tracing::{debug, info};
 
-use crate::{ContentDigest, auth::bearer_header, error::OciError, transport::OciTransport};
+use crate::{
+    ContentDigest, RegistryCredentials, auth::bearer_header, error::OciError,
+    transport::OciTransport,
+};
 
 const MAX_GITHUB_API_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -261,13 +264,18 @@ impl<T: OciTransport + Clone> Clone for GitHubPackagesClient<T> {
 
 impl<T: OciTransport> GitHubPackagesClient<T> {
     /// 构造 GitHubPackagesClient 实例
-    pub fn new(transport: T, token: &str, repo_path: &str) -> Result<Self, OciError> {
+    pub fn new(
+        transport: T,
+        credentials: &RegistryCredentials,
+        repo_path: &str,
+    ) -> Result<Self, OciError> {
         let repo = canonical_repository(repo_path)?;
         let (owner, name) = repo.split_once('/').expect("validated owner/repo");
         Ok(Self {
             transport,
-            authorization: (!token.is_empty())
-                .then(|| bearer_header(token))
+            authorization: credentials
+                .secret()
+                .map(bearer_header)
                 .transpose()
                 .map_err(PackageError::Token)?,
             owner: owner.into(),

@@ -598,6 +598,7 @@ mod tests {
     }
 
     use crate::server::{index::CacheIndex, live::LiveIndex};
+    use nixcache_ghcr::RegistryCredentials;
 
     fn fixture(upstream: Vec<String>, entries: HashMap<StoreHash, IndexEntry>) -> CacheIndex {
         CacheIndex::new(
@@ -615,7 +616,7 @@ mod tests {
             oci_client: create_tokio_reqwest_client(
                 "ghcr.io",
                 "test/repo",
-                "",
+                RegistryCredentials::anonymous(),
                 true,
                 Default::default(),
             )
@@ -712,7 +713,7 @@ mod tests {
             oci_client: create_tokio_reqwest_client(
                 "ghcr.io",
                 "test/repo",
-                "",
+                RegistryCredentials::anonymous(),
                 true,
                 Default::default(),
             )
@@ -753,7 +754,7 @@ mod tests {
             oci_client: create_tokio_reqwest_client(
                 "ghcr.io",
                 "test/repo",
-                "",
+                RegistryCredentials::anonymous(),
                 true,
                 Default::default(),
             )
@@ -817,7 +818,7 @@ mod tests {
             oci_client: create_tokio_reqwest_client(
                 "ghcr.io",
                 "test/repo",
-                "",
+                RegistryCredentials::anonymous(),
                 true,
                 Default::default(),
             )
@@ -905,7 +906,7 @@ mod tests {
             oci_client: create_tokio_reqwest_client(
                 "ghcr.io",
                 "test/repo",
-                "",
+                RegistryCredentials::anonymous(),
                 true,
                 Default::default(),
             )
@@ -992,7 +993,7 @@ mod tests {
             oci_client: create_tokio_reqwest_client(
                 "ghcr.io",
                 "test/repo",
-                "",
+                RegistryCredentials::anonymous(),
                 false,
                 Default::default(),
             )
@@ -1138,7 +1139,7 @@ mod tests {
             oci_client: create_tokio_reqwest_client(
                 &oci_host,
                 "test/repo",
-                "",
+                RegistryCredentials::anonymous(),
                 false,
                 Default::default(),
             )

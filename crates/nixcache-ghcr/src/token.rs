@@ -72,7 +72,7 @@ impl TokenManager {
     pub fn new(
         endpoint: &RegistryEndpoint,
         repo: &str,
-        credentials: impl Into<RegistryCredentials>,
+        credentials: RegistryCredentials,
         write_access: bool,
     ) -> Result<Self, OciError> {
         Ok(Self::new_with_clock(
@@ -87,14 +87,14 @@ impl TokenManager {
     fn new_with_clock(
         endpoint: &RegistryEndpoint,
         repo: String,
-        credentials: impl Into<RegistryCredentials>,
+        credentials: RegistryCredentials,
         write_access: bool,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             endpoint: endpoint.clone(),
             repo,
-            credentials: credentials.into(),
+            credentials,
             write_access,
             flights: FlightRegistry::new(),
             clock,
@@ -105,8 +105,8 @@ impl TokenManager {
         &self.repo
     }
 
-    pub(crate) fn auth_token(&self) -> &str {
-        self.credentials.secret().unwrap_or_default()
+    pub(crate) fn credentials(&self) -> &RegistryCredentials {
+        &self.credentials
     }
 
     pub(crate) fn default_scope(&self) -> String {
@@ -316,6 +316,7 @@ mod tests {
 
     use super::TokenManager;
     use crate::{
+        RegistryCredentials,
         auth::BearerChallenge,
         backend::RegistryEndpoint,
         mock::{MockResponse, MockRouterTransport, MockTokenGate},
@@ -382,7 +383,13 @@ mod tests {
     async fn test_token_manager_singleflight_concurrent_storm() {
         let transport = Arc::new(make_test_transport());
         let token_mgr = Arc::new(
-            TokenManager::new(&test_endpoint(), "test/repo", "secret_tok", false).unwrap(),
+            TokenManager::new(
+                &test_endpoint(),
+                "test/repo",
+                RegistryCredentials::new("secret_tok").unwrap(),
+                false,
+            )
+            .unwrap(),
         );
 
         let mut handles = Vec::new();
@@ -413,8 +420,13 @@ mod tests {
     #[tokio::test]
     async fn test_token_manager_fast_path_cache_and_double_check() {
         let transport = make_test_transport();
-        let token_mgr =
-            TokenManager::new(&test_endpoint(), "test/repo", "secret_tok", true).unwrap();
+        let token_mgr = TokenManager::new(
+            &test_endpoint(),
+            "test/repo",
+            RegistryCredentials::new("secret_tok").unwrap(),
+            true,
+        )
+        .unwrap();
 
         // 第一次调用：执行网络 Fetch
         let t1 = token_mgr
@@ -446,8 +458,13 @@ mod tests {
             },
         );
 
-        let token_mgr =
-            TokenManager::new(&test_endpoint(), "test/repo", "fallback_token", false).unwrap();
+        let token_mgr = TokenManager::new(
+            &test_endpoint(),
+            "test/repo",
+            RegistryCredentials::new("fallback_token").unwrap(),
+            false,
+        )
+        .unwrap();
 
         // 首次调用网络失败时直接返回错误，不把长期凭据冒充成 Bearer token。
         assert!(
@@ -492,7 +509,13 @@ mod tests {
         let gate = MockTokenGate::new();
         transport.set_token_gate(gate.clone());
         let token_mgr = Arc::new(
-            TokenManager::new(&test_endpoint(), "test/repo", "secret_tok", false).unwrap(),
+            TokenManager::new(
+                &test_endpoint(),
+                "test/repo",
+                RegistryCredentials::new("secret_tok").unwrap(),
+                false,
+            )
+            .unwrap(),
         );
 
         let leader = {
@@ -530,7 +553,13 @@ mod tests {
         let gate = MockTokenGate::new();
         transport.set_token_gate(gate.clone());
         let token_mgr = Arc::new(
-            TokenManager::new(&test_endpoint(), "test/repo", "secret_tok", false).unwrap(),
+            TokenManager::new(
+                &test_endpoint(),
+                "test/repo",
+                RegistryCredentials::new("secret_tok").unwrap(),
+                false,
+            )
+            .unwrap(),
         );
 
         let leader = {
@@ -562,8 +591,13 @@ mod tests {
     async fn test_token_manager_leader_panic_releases_flight() {
         let transport = make_test_transport();
         transport.set_panic_on_token(true);
-        let token_mgr =
-            TokenManager::new(&test_endpoint(), "test/repo", "secret_tok", false).unwrap();
+        let token_mgr = TokenManager::new(
+            &test_endpoint(),
+            "test/repo",
+            RegistryCredentials::new("secret_tok").unwrap(),
+            false,
+        )
+        .unwrap();
 
         let task = {
             let mgr = token_mgr.clone();
@@ -589,7 +623,13 @@ mod tests {
         let gate = MockTokenGate::new();
         transport.set_token_gate(gate.clone());
         let token_mgr = Arc::new(
-            TokenManager::new(&test_endpoint(), "test/repo", "secret_tok", false).unwrap(),
+            TokenManager::new(
+                &test_endpoint(),
+                "test/repo",
+                RegistryCredentials::new("secret_tok").unwrap(),
+                false,
+            )
+            .unwrap(),
         );
 
         let leader = {
@@ -624,7 +664,13 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_invalid_tokens_dates_and_duplicate_fields() {
-        let manager = TokenManager::new(&test_endpoint(), "test/repo", "", false).unwrap();
+        let manager = TokenManager::new(
+            &test_endpoint(),
+            "test/repo",
+            RegistryCredentials::anonymous(),
+            false,
+        )
+        .unwrap();
         for raw in [
             r#"{"token":"one","token":"one"}"#,
             r#"{"token":"one","access_token":"two"}"#,
@@ -655,8 +701,13 @@ mod tests {
 
     #[tokio::test]
     async fn issued_at_reduces_ttl_without_extending_it_for_clock_skew() {
-        let manager =
-            TokenManager::new(&test_endpoint(), "test/repo", "secret_tok", false).unwrap();
+        let manager = TokenManager::new(
+            &test_endpoint(),
+            "test/repo",
+            RegistryCredentials::new("secret_tok").unwrap(),
+            false,
+        )
+        .unwrap();
         for (issued_at, expected) in [
             ("2000-01-01T08:00:00.100+08:00", 1),
             ("2100-01-01T00:00:00Z", 270),
@@ -695,7 +746,7 @@ mod tests {
         let token_mgr = TokenManager::new_with_clock(
             &test_endpoint(),
             "test/repo".into(),
-            "secret_tok",
+            RegistryCredentials::new("secret_tok").unwrap(),
             false,
             clock.clone(),
         );
@@ -736,7 +787,13 @@ mod tests {
         let gate = MockTokenGate::new();
         transport.set_token_gate(gate.clone());
         let token_mgr = Arc::new(
-            TokenManager::new(&test_endpoint(), "test/repo", "secret_tok", false).unwrap(),
+            TokenManager::new(
+                &test_endpoint(),
+                "test/repo",
+                RegistryCredentials::new("secret_tok").unwrap(),
+                false,
+            )
+            .unwrap(),
         );
 
         let initial = {
@@ -769,8 +826,20 @@ mod tests {
     async fn test_token_manager_scope_and_write_access() {
         let transport = make_test_transport();
         let ghcr_endpoint = RegistryEndpoint::parse("ghcr.io").unwrap();
-        let write_mgr = TokenManager::new(&ghcr_endpoint, "org/repo", "token", true).unwrap();
-        let read_mgr = TokenManager::new(&ghcr_endpoint, "org/repo", "token", false).unwrap();
+        let write_mgr = TokenManager::new(
+            &ghcr_endpoint,
+            "org/repo",
+            RegistryCredentials::new("token").unwrap(),
+            true,
+        )
+        .unwrap();
+        let read_mgr = TokenManager::new(
+            &ghcr_endpoint,
+            "org/repo",
+            RegistryCredentials::new("token").unwrap(),
+            false,
+        )
+        .unwrap();
 
         let t_write = write_mgr
             .get_token(&transport, &test_challenge())
@@ -788,7 +857,13 @@ mod tests {
     #[test]
     fn repository_named_nix_cache_still_has_a_package_suffix() {
         let endpoint = RegistryEndpoint::parse("ghcr.io").unwrap();
-        let manager = TokenManager::new(&endpoint, "team/nix-cache", "", true).unwrap();
+        let manager = TokenManager::new(
+            &endpoint,
+            "team/nix-cache",
+            RegistryCredentials::anonymous(),
+            true,
+        )
+        .unwrap();
         assert_eq!(manager.default_service(), "ghcr.io");
         assert_eq!(
             manager.default_scope(),

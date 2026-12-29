@@ -105,29 +105,22 @@ pub(super) fn stored(repo: &str, non_interactive: bool) -> Result<Secrets, Proxy
         credentials::load(GHCR, repo).map_err(ProxyError::Credentials)?
     };
     let value = str::from_utf8(&bytes)?.trim();
-    Secrets {
-        pat: Zeroizing::new(value.to_owned()),
-    }
-    .validate()
+    Secrets::parse(Zeroizing::new(value.to_owned()))
 }
 
 pub(super) struct Secrets {
     pat: Zeroizing<String>,
+    credentials: RegistryCredentials,
 }
 
 impl Secrets {
-    fn validate(self) -> Result<Self, ProxyError> {
-        if self.pat.is_empty()
-            || self.pat.starts_with("nco1_")
-            || self.pat.contains(char::is_whitespace)
-        {
-            return Err(ProxyError::Token);
-        }
-        Ok(self)
+    fn parse(pat: Zeroizing<String>) -> Result<Self, ProxyError> {
+        let credentials = RegistryCredentials::new(&pat).map_err(|_| ProxyError::Token)?;
+        Ok(Self { pat, credentials })
     }
 
     pub(super) fn credentials(&self) -> RegistryCredentials {
-        RegistryCredentials::new(self.pat.as_str())
+        self.credentials.clone()
     }
 }
 
@@ -152,10 +145,7 @@ pub(super) fn from_pipe() -> Result<Secrets, ProxyError> {
     io::stdin()
         .read_line(&mut line)
         .map_err(ProxyError::ReadSecret)?;
-    Secrets {
-        pat: Zeroizing::new(line.trim().to_owned()),
-    }
-    .validate()
+    Secrets::parse(Zeroizing::new(line.trim().to_owned()))
 }
 
 fn invalidate(index: &Path) -> io::Result<()> {
@@ -219,12 +209,9 @@ pub async fn authenticate(args: AuthArgs, ctx: &Inputs) -> Result<(), ProxyError
     let login = matches!(args.command, Auth::Login(_));
     let key = ctx.public_key()?.to_owned();
     let secrets = if login {
-        Secrets {
-            pat: Zeroizing::new(
-                prompt_password("请输入本机 GHCR 只读 PAT：").map_err(ProxyError::ReadSecret)?,
-            ),
-        }
-        .validate()?
+        Secrets::parse(Zeroizing::new(
+            prompt_password("请输入本机 GHCR 只读 PAT：").map_err(ProxyError::ReadSecret)?,
+        ))?
     } else {
         stored(&repo, non_interactive)?
     };

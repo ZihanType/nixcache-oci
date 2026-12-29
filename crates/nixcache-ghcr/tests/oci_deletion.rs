@@ -1,5 +1,6 @@
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
+use nixcache_ghcr::RegistryCredentials;
 use nixcache_ghcr::Visibility;
 use nixcache_ghcr::{MockResponse, MockRouterTransport, OciClient};
 use serde::Serialize;
@@ -25,7 +26,7 @@ fn package_client() -> OciClient<MockRouterTransport> {
     OciClient::with_transport(
         "ghcr.io",
         "team/project",
-        "token",
+        RegistryCredentials::new("token").unwrap(),
         true,
         MockRouterTransport::default(),
         Default::default(),

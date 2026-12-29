@@ -2,6 +2,7 @@ use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use nixcache_core::{CacheIndexRoot, UploadLedger};
 use nixcache_core::{json::from_slice, timestamp};
+use nixcache_ghcr::RegistryCredentials;
 use nixcache_ghcr::{ContentDigest, OciImageManifest};
 use nixcache_ghcr::{MockResponse, MockRouterTransport, OciClient, OciError, OciReadLimits};
 use time::UtcDateTime;
@@ -22,7 +23,7 @@ fn client(transport: MockRouterTransport) -> OciClient<MockRouterTransport> {
     OciClient::with_transport(
         "ghcr.io",
         "test/cache",
-        "",
+        RegistryCredentials::anonymous(),
         true,
         transport,
         Default::default(),
@@ -45,7 +46,7 @@ async fn unreadable_ledger_is_rejected_before_updating_the_tag() {
         let oci = OciClient::with_transport(
             "ghcr.io",
             "test/cache",
-            "",
+            RegistryCredentials::anonymous(),
             true,
             MockRouterTransport::default(),
             limits,

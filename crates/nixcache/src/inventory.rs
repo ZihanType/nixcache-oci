@@ -617,6 +617,7 @@ mod tests {
 
     use super::*;
     use crate::cli::{Cli, Commands};
+    use nixcache_ghcr::RegistryCredentials;
 
     #[tokio::test]
     async fn history_heads_and_final_check_share_the_configured_budget() {
@@ -650,7 +651,7 @@ mod tests {
             let client = Client::with_transport(
                 &server.address().to_string(),
                 "test/cache",
-                "",
+                RegistryCredentials::anonymous(),
                 false,
                 transport,
                 Default::default(),

@@ -14,95 +14,69 @@ pub(crate) fn bearer_header(token: &str) -> Result<HeaderValue, InvalidHeaderVal
     Ok(header)
 }
 
-/// 不允许凭据通过 `Debug`、`Display` 或序列化路径泄漏的秘密值。
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct SecretToken(String);
-
-impl SecretToken {
-    pub(crate) fn new(value: &str) -> Self {
-        Self(value.to_string())
-    }
-
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
+#[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialsError {
+    #[error("GitHub 令牌为空或包含非法字符")]
+    Token,
+    #[error("GHCR 用户名为空或包含非法字符")]
+    Username,
 }
 
-/// GitHub 认证凭据。未指定用户名时，GHCR 的 Basic 认证使用 token 作为用户名。
 #[derive(Clone, PartialEq, Eq)]
-pub struct RegistryCredentials {
+struct Authenticated {
     username: Option<String>,
-    secret: Option<SecretToken>,
+    secret: String,
 }
+
+/// 只有显式匿名才不带认证信息。提供用户名时，必须同时提供可用的令牌。
+#[must_use = "请将解析后的凭据传递给客户端"]
+#[derive(Clone, PartialEq, Eq)]
+pub struct RegistryCredentials(Option<Authenticated>);
 
 impl RegistryCredentials {
     pub fn anonymous() -> Self {
-        Self {
-            username: None,
-            secret: None,
-        }
+        Self(None)
     }
 
-    pub fn new(secret: impl Into<String>) -> Self {
-        let secret = secret.into();
-        if secret.is_empty() {
-            Self::anonymous()
-        } else {
-            Self {
-                username: None,
-                secret: Some(SecretToken::new(&secret)),
-            }
-        }
+    pub fn new(secret: &str) -> Result<Self, CredentialsError> {
+        Self::authenticated(None, secret)
     }
 
-    pub fn with_username(username: impl Into<String>, secret: impl Into<String>) -> Self {
-        let mut credentials = Self::new(secret);
-        let username = username.into();
-        if !username.is_empty() {
-            credentials.username = Some(username);
+    pub fn with_username(username: &str, secret: &str) -> Result<Self, CredentialsError> {
+        if username.is_empty()
+            || username.contains(':')
+            || username.contains(char::is_whitespace)
+            || username.contains(char::is_control)
+        {
+            return Err(CredentialsError::Username);
         }
-        credentials
+        Self::authenticated(Some(username.to_owned()), secret)
+    }
+
+    fn authenticated(username: Option<String>, secret: &str) -> Result<Self, CredentialsError> {
+        // nco1_ 是个人代理的本地凭据前缀，不得作为 GitHub 令牌使用。
+        if secret.is_empty()
+            || secret.starts_with("nco1_")
+            || !secret.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(CredentialsError::Token);
+        }
+        Ok(Self(Some(Authenticated {
+            username,
+            secret: secret.to_owned(),
+        })))
     }
 
     pub fn username(&self) -> Option<&str> {
-        self.username.as_deref()
+        self.0.as_ref()?.username.as_deref()
     }
 
     pub fn has_secret(&self) -> bool {
-        self.secret
-            .as_ref()
-            .is_some_and(|secret| !secret.as_str().is_empty())
+        self.0.is_some()
     }
 
     pub(crate) fn secret(&self) -> Option<&str> {
-        self.secret
-            .as_ref()
-            .map(SecretToken::as_str)
-            .filter(|secret| !secret.is_empty())
-    }
-}
-
-impl From<&str> for RegistryCredentials {
-    fn from(secret: &str) -> Self {
-        Self::new(secret)
-    }
-}
-
-impl From<String> for RegistryCredentials {
-    fn from(secret: String) -> Self {
-        Self::new(secret)
-    }
-}
-
-impl From<&String> for RegistryCredentials {
-    fn from(secret: &String) -> Self {
-        Self::new(secret.clone())
-    }
-}
-
-impl From<&RegistryCredentials> for RegistryCredentials {
-    fn from(credentials: &RegistryCredentials) -> Self {
-        credentials.clone()
+        Some(&self.0.as_ref()?.secret)
     }
 }
 
@@ -110,7 +84,6 @@ impl fmt::Debug for RegistryCredentials {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("RegistryCredentials")
-            .field("username", &self.username)
             .field("secret", &"<redacted>")
             .finish()
     }
@@ -533,8 +506,30 @@ mod tests {
     }
 
     #[test]
+    fn anonymous_is_always_explicit() {
+        use super::CredentialsError;
+        for secret in ["", " ", "a\0b", "bad\ntoken", "nco1_local"] {
+            assert_eq!(
+                RegistryCredentials::with_username("u", secret),
+                Err(CredentialsError::Token)
+            );
+            assert_eq!(
+                RegistryCredentials::new(secret),
+                Err(CredentialsError::Token)
+            );
+        }
+        for username in ["", "u:x", "a b", "a\0b"] {
+            assert_eq!(
+                RegistryCredentials::with_username(username, "fixture"),
+                Err(CredentialsError::Username)
+            );
+        }
+        assert!(!RegistryCredentials::anonymous().has_secret());
+    }
+
+    #[test]
     fn credentials_debug_is_redacted() {
-        let credentials = RegistryCredentials::with_username("AWS", "secret-value");
+        let credentials = RegistryCredentials::with_username("AWS", "secret-value").unwrap();
         let debug = format!("{credentials:?}");
         assert!(debug.contains("<redacted>"));
         assert!(!debug.contains("secret-value"));

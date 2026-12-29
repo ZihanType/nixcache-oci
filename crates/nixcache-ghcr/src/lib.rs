@@ -25,7 +25,8 @@ pub mod token;
 pub mod transport;
 
 pub use auth::{
-    BearerChallenge, RegistryCredentials, parse_www_authenticate, parse_www_authenticate_value,
+    BearerChallenge, CredentialsError, RegistryCredentials, parse_www_authenticate,
+    parse_www_authenticate_value,
 };
 pub use backend::{
     GHCR_HOST, GitHubPackageVersion, GitHubPackagesClient, RegistryEndpoint, RegistryEndpointError,

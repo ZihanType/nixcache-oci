@@ -1,4 +1,5 @@
 use nixcache_core::{IndexEntryFields, NarInfoFields, json::from_str};
+use nixcache_ghcr::RegistryCredentials;
 use nixcache_ghcr::{
     CacheIndexRoot, ContentDigest, DescriptorMediaType as Media, IndexEntry, MockRouterTransport,
     NUM_SHARDS, NarDigest, NarInfoMeta, OciClient, OciDescriptor, ShardDataPayload,
@@ -21,7 +22,7 @@ async fn sharded_root_and_shard_data_round_trip() {
     let client = OciClient::with_transport(
         "ghcr.io",
         "test/repo",
-        "",
+        RegistryCredentials::anonymous(),
         true,
         MockRouterTransport::default(),
         Default::default(),
@@ -110,7 +111,7 @@ async fn all_shards_plus_root_and_ledger_fit_the_production_manifest() {
     let client = OciClient::with_transport(
         "ghcr.io",
         "test/repo",
-        "",
+        RegistryCredentials::anonymous(),
         true,
         MockRouterTransport::default(),
         Default::default(),

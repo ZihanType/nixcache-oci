@@ -1,7 +1,7 @@
 use std::{io, net::AddrParseError};
 
 use nixcache_core::TypeError;
-use nixcache_ghcr::OciError;
+use nixcache_ghcr::{CredentialsError, OciError};
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -16,6 +16,8 @@ pub enum CliError {
     MissingToken,
     #[error("GitHub 令牌格式无效")]
     TokenSyntax,
+    #[error("GHCR 凭据无效，{0}")]
+    RegistryCredentials(#[source] CredentialsError),
     #[error("缺少 --public-key")]
     MissingKey,
     #[error("--public-key 需要带名称的 Nix Ed25519 公钥")]

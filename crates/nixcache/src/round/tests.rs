@@ -6,7 +6,7 @@ use nixcache_core::{
     IndexEntry, PathOutcome, UploadLedger, json::JsonError, retention::ManagedArchive,
     timestamp::seconds_z,
 };
-use nixcache_ghcr::MockRouterTransport;
+use nixcache_ghcr::{MockRouterTransport, RegistryCredentials};
 use serde_json::to_string;
 
 use super::*;
@@ -146,7 +146,7 @@ fn selecting_existing_compression_does_not_rewrite_uploaded_outcome() {
     let oci = OciClient::with_transport(
         "ghcr.io",
         REPO,
-        "",
+        RegistryCredentials::anonymous(),
         false,
         MockRouterTransport::new(),
         Default::default(),

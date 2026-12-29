@@ -462,12 +462,13 @@ mod tests {
 
     use super::*;
     use crate::server::{live::LiveIndex, partial::clear};
+    use nixcache_ghcr::RegistryCredentials;
 
     fn private(server: &MockServer, digest: ContentDigest) -> Source {
         let client = create_tokio_reqwest_client(
             &server.address().to_string(),
             "another/cache",
-            "",
+            RegistryCredentials::anonymous(),
             false,
             Default::default(),
         )
