@@ -93,15 +93,7 @@ mod tests {
             Some(CacheLayerMediaType::ShardDataV10Zstd)
         );
         assert_eq!(
-            CacheLayerMediaType::parse("application/vnd.nix.cache.root.v6+zstd"),
-            None
-        );
-        assert_eq!(
-            CacheLayerMediaType::parse("application/vnd.nix.cache.root.v7+zstd"),
-            None
-        );
-        assert_eq!(
-            CacheLayerMediaType::parse("application/vnd.nix.cache.delta.v6+zstd"),
+            CacheLayerMediaType::parse("application/vnd.nix.cache.root.v10+json+zstd"),
             None
         );
         assert_eq!(
@@ -136,13 +128,13 @@ mod tests {
         };
         let encoded = IndexCodec::encode_zstd(&original, 3).unwrap();
 
-        let legacy_media_type = "application/vnd.nix.cache.index.v3+zstd";
-        let err = IndexCodec::decode_zstd::<SampleData>(&encoded, legacy_media_type, 1024)
-            .expect_err("Should reject legacy media type");
+        let unsupported_type = "application/octet-stream";
+        let err = IndexCodec::decode_zstd::<SampleData>(&encoded, unsupported_type, 1024)
+            .expect_err("Should reject unsupported media type");
 
         match err {
             OciError::UnsupportedMediaType(mt) => {
-                assert_eq!(mt, legacy_media_type);
+                assert_eq!(mt, unsupported_type);
             }
             _ => panic!("Expected UnsupportedMediaType, got: {:?}", err),
         }

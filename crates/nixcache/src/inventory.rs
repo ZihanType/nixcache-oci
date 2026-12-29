@@ -555,7 +555,7 @@ mod tests {
             )
             .unwrap();
             let mut scan = Scan {
-                // 逻辑对象数不能触发旧版三万次上限。
+                // 按实际 HTTP 请求扣减预算，逻辑对象数不占用请求额度。
                 processed: 30_000,
                 ..Default::default()
             };

@@ -10,7 +10,7 @@ use std::{
 
 use bytes::Bytes;
 use nixcache_ghcr::{
-    CacheLayerMediaTypeV10, ContentDigest, OciClient, OciDescriptor, OciError, OciReadLimits,
+    CacheLayerMediaType, ContentDigest, OciClient, OciDescriptor, OciError, OciReadLimits,
     OciTransport, ReqwestTransport, TransportError, build_image_index,
 };
 use serde_json::to_vec;
@@ -91,7 +91,7 @@ async fn immutable_metadata_survives_new_clients_and_artifact_directory_copy() {
     let bytes = b"only verified index metadata";
     serve_blob(&server, bytes).await;
     let mut object = descriptor(bytes);
-    object.media_type = CacheLayerMediaTypeV10::SHARD_DATA_V10_ZSTD.into();
+    object.media_type = CacheLayerMediaType::SHARD_DATA_V10_ZSTD.into();
     let first = client(&server, original.path(), "test/cache");
     assert_eq!(
         first
@@ -148,7 +148,7 @@ async fn corrupt_or_wrong_sized_cache_refetches_and_repairs_the_file() {
     let bytes = b"authentic metadata";
     serve_blob(&server, bytes).await;
     let mut object = descriptor(bytes);
-    object.media_type = CacheLayerMediaTypeV10::SHARD_DATA_V10_ZSTD.into();
+    object.media_type = CacheLayerMediaType::SHARD_DATA_V10_ZSTD.into();
     client(&server, directory.path(), "test/cache")
         .blobs()
         .get_metadata_descriptor(&object)

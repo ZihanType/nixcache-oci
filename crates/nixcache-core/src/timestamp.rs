@@ -2,7 +2,7 @@
 use time::{OffsetDateTime, UtcDateTime, format_description::well_known::Rfc3339};
 
 pub fn parse(value: &str) -> Option<UtcDateTime> {
-    // time 的 RFC 3339 解析器允许任意单字节分隔符，旧缓存只接受 T、t 或空格。
+    // time 的 RFC 3339 解析器允许任意单字节分隔符，缓存时间戳只接受 T、t 或空格。
     if !matches!(value.as_bytes().get(10), Some(b'T' | b't' | b' ')) {
         return None;
     }

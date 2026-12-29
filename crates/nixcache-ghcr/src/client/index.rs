@@ -12,7 +12,7 @@ use crate::{
     error::OciError,
     integrity::ContentDigest,
     manifest::{
-        CacheLayerMediaTypeV10, EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, OciDescriptor,
+        CacheLayerMediaType, EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, OciDescriptor,
         OciImageManifest,
     },
     transport::OciTransport,
@@ -23,7 +23,7 @@ fn shard_layers(root: &CacheIndexRoot) -> Vec<OciDescriptor> {
         .iter()
         .filter(|s| !s.is_empty())
         .map(|s| OciDescriptor {
-            media_type: CacheLayerMediaTypeV10::SHARD_DATA_V10_ZSTD.into(),
+            media_type: CacheLayerMediaType::SHARD_DATA_V10_ZSTD.into(),
             digest: s.blob_digest.clone(),
             size: s.compressed_size,
             platform: None,
@@ -93,7 +93,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
             return Err(invalid());
         }
         let layer = manifest.layers.first().ok_or_else(invalid)?;
-        if layer.media_type != CacheLayerMediaTypeV10::ROOT_INDEX_V10_ZSTD
+        if layer.media_type != CacheLayerMediaType::ROOT_INDEX_V10_ZSTD
             || manifest.config.digest != EMPTY_CONFIG_DIGEST
             || manifest.config.size != EMPTY_CONFIG_SIZE
         {
@@ -162,7 +162,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         let (digest, size, _) = self.client.blobs().push_zstd_metadata(root).await?;
         let mut manifest = artifact_manifest(
             INDEX_KIND,
-            CacheLayerMediaTypeV10::ROOT_INDEX_V10_ZSTD,
+            CacheLayerMediaType::ROOT_INDEX_V10_ZSTD,
             digest.as_str(),
             size,
         );
@@ -225,7 +225,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
             return Ok(ShardDataPayload::new(descriptor.shard_id)?);
         }
         let blob_descriptor = OciDescriptor {
-            media_type: CacheLayerMediaTypeV10::SHARD_DATA_V10_ZSTD.to_string(),
+            media_type: CacheLayerMediaType::SHARD_DATA_V10_ZSTD.to_string(),
             digest: descriptor.blob_digest.clone(),
             size: descriptor.compressed_size,
             platform: None,
@@ -238,7 +238,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
             .await?;
         let decoded = IndexCodec::decode_zstd(
             &blob_bytes,
-            CacheLayerMediaTypeV10::SHARD_DATA_V10_ZSTD,
+            CacheLayerMediaType::SHARD_DATA_V10_ZSTD,
             self.client.limits().max_index_uncompressed_bytes(),
         )?;
         if decoded.uncompressed_size != descriptor.uncompressed_size {

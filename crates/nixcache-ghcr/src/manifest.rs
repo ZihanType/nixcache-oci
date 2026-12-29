@@ -11,7 +11,7 @@ pub const OCI_IMAGE_INDEX_MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1
 pub const OCI_IMAGE_CONFIG_MEDIA_TYPE: &str = "application/vnd.oci.image.config.v1+json";
 pub(crate) const NAR_MEDIA_TYPE: &str = "application/vnd.nixcache.nar.v1";
 
-/// 独立于旧 GHCR 索引格式。旧包的建包标记不能证明已按原名重建。
+/// 初始化私有缓存包时写入的固定标记。
 pub const INITIAL_MARKER: &str = "nixcache-initialized";
 
 /// OCI 空配置 Blob Sha256 散列常量 ("{}" 的 sha256 结果)
@@ -19,15 +19,6 @@ pub const EMPTY_CONFIG_DIGEST: &str =
     "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
 /// OCI 空配置 Blob 大小 (2 字节)
 pub const EMPTY_CONFIG_SIZE: u64 = 2;
-
-/// Schema v10 媒体类型静态常量
-pub struct CacheLayerMediaTypeV10;
-
-impl CacheLayerMediaTypeV10 {
-    pub const ROOT_INDEX_V10_ZSTD: &'static str = "application/vnd.nix.cache.root.v10+msgpack+zstd";
-    pub const SHARD_DATA_V10_ZSTD: &'static str =
-        "application/vnd.nix.cache.shard.v10+msgpack+zstd";
-}
 
 /// 强类型 OCI NixCache Layer 媒体类型 (Schema v10)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -37,8 +28,9 @@ pub enum CacheLayerMediaType {
 }
 
 impl CacheLayerMediaType {
-    pub const ROOT_INDEX_V10_ZSTD: &'static str = CacheLayerMediaTypeV10::ROOT_INDEX_V10_ZSTD;
-    pub const SHARD_DATA_V10_ZSTD: &'static str = CacheLayerMediaTypeV10::SHARD_DATA_V10_ZSTD;
+    pub const ROOT_INDEX_V10_ZSTD: &'static str = "application/vnd.nix.cache.root.v10+msgpack+zstd";
+    pub const SHARD_DATA_V10_ZSTD: &'static str =
+        "application/vnd.nix.cache.shard.v10+msgpack+zstd";
 
     /// 从媒体类型字符串严格解析
     pub fn parse(s: &str) -> Option<Self> {
@@ -268,14 +260,15 @@ impl OciImageManifest {
             });
         }
         // 生产清单引用根、账本和所有非空分片。其余受控清单仍只能指向唯一一层。
-        let max_layers =
-            if self.layers.first().is_some_and(|layer| {
-                layer.media_type == CacheLayerMediaTypeV10::ROOT_INDEX_V10_ZSTD
-            }) {
-                limits.max_manifest_layers()
-            } else {
-                limits.max_manifest_layers().min(1)
-            };
+        let max_layers = if self
+            .layers
+            .first()
+            .is_some_and(|layer| layer.media_type == CacheLayerMediaType::ROOT_INDEX_V10_ZSTD)
+        {
+            limits.max_manifest_layers()
+        } else {
+            limits.max_manifest_layers().min(1)
+        };
         if self.layers.len() as u64 > max_layers {
             return Err(OciError::SizeLimitExceeded {
                 target: target.to_string(),

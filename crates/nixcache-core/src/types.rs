@@ -20,7 +20,6 @@ use crate::{
 };
 
 pub const SCHEMA_VERSION_V10: u32 = 10;
-pub const CACHE_INDEX_VERSION: u32 = SCHEMA_VERSION_V10;
 pub const RECEIPT_VERSION: u32 = 10;
 /// v10 使用 StoreHash 的首个 Nix Base32 字符定位分片。
 pub const NUM_SHARDS: usize = 32;
@@ -1138,7 +1137,6 @@ pub struct CacheIndexRoot {
     pub shards: Vec<ShardDescriptor>,
     /// 全局 Merkle 根摘要
     pub merkle_root: String,
-    pub last_promoted_run: Option<u64>,
 }
 
 impl CacheIndexRoot {
@@ -1162,7 +1160,6 @@ impl CacheIndexRoot {
             public_key: String::new(),
             shards,
             merkle_root,
-            last_promoted_run: None,
         }
     }
 
@@ -1291,7 +1288,6 @@ struct CacheIndexRootWire {
     public_key: String,
     shards: Vec<ShardDescriptor>,
     merkle_root: String,
-    last_promoted_run: Option<u64>,
 }
 
 impl<'de> Deserialize<'de> for CacheIndexRoot {
@@ -1308,7 +1304,6 @@ impl<'de> Deserialize<'de> for CacheIndexRoot {
             public_key: wire.public_key,
             shards: wire.shards,
             merkle_root: wire.merkle_root,
-            last_promoted_run: wire.last_promoted_run,
         };
         value.validate_structure().map_err(DeError::custom)?;
         Ok(value)

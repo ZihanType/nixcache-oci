@@ -433,7 +433,7 @@ mod tests {
         assert_eq!(entries, before);
     }
     #[test]
-    fn legacy_offset_and_fraction_survive_retention_checks() {
+    fn timestamp_offset_and_fraction_survive_retention_checks() {
         let entries = vec![entry(1, &[])];
         let mut ledger = ledger(&entries);
         let original = "2026-12-01T08:00:00.123400+08:00";

@@ -112,7 +112,7 @@ impl Production {
         (self.entries, self.ledger.official, self.isolated)
     }
 
-    /// 接受已核准范围内的上传和续期集合。旧版压缩归档仍有效时沿用该版本。
+    /// 接受已核准范围内的上传和续期集合。现有压缩归档仍有效时优先复用。
     pub(crate) async fn prepare<T: OciTransport + Clone>(
         mut self,
         oci: &OciClient<T>,

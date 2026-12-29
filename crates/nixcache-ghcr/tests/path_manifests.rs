@@ -74,10 +74,10 @@ async fn recovers_long_signed_narinfo_without_any_index_or_ledger() {
 }
 
 #[tokio::test]
-async fn legacy_manifest_cannot_supply_path_metadata_or_trigger_a_write() {
+async fn unsigned_manifest_cannot_supply_path_metadata_or_trigger_a_write() {
     let router = MockRouterTransport::default();
     let oci = client("test/cache", router.clone());
-    // 旧版按压缩摘要共享清单，没有 Store 路径或归属签名。
+    // 只有压缩摘要，缺少 Store 路径或归属签名。
     let hex = "1".repeat(64);
     let tag = format!("nixcache-nar-{hex}");
     let raw = json!({
@@ -85,7 +85,7 @@ async fn legacy_manifest_cannot_supply_path_metadata_or_trigger_a_write() {
         "mediaType":"application/vnd.oci.image.manifest.v1+json",
         "config":{"mediaType":"application/vnd.oci.image.config.v1+json",
                   "digest":ContentDigest::from_bytes(b"{}").to_string(),"size":2},
-        "annotations":{"org.nixos.nixcache.managed":"nar-v1"},
+        "annotations":{"org.nixos.nixcache.managed":"unknown"},
         "layers":[{"mediaType":"application/vnd.nixcache.nar.v1",
                    "digest":format!("sha256:{hex}"),"size":42}]
     })
@@ -140,7 +140,7 @@ async fn refuses_tampering_and_cross_package_replay_without_overwriting_a_tag() 
     let narinfo = "/annotations/org.nixos.nixcache.narinfo";
     let signature = "/annotations/org.nixos.nixcache.binding";
     for (field, value) in [
-        ("/annotations/org.nixos.nixcache.managed", json!("nar-v1")),
+        ("/annotations/org.nixos.nixcache.managed", json!("unknown")),
         (narinfo, json!(info.trim_end())),
         (narinfo, json!(info.replace("zstd", "xz"))),
         (narinfo, json!(info.replace("dependency", "other"))),

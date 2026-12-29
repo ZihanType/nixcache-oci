@@ -26,10 +26,9 @@ pub use sharding::{
     shard_id_to_prefix_bytes,
 };
 pub use types::{
-    BuildReceipt, CACHE_INDEX_VERSION, CacheIndexRoot, IndexEntry, IndexValidationLimits,
-    NUM_SHARDS, NarDigest, NarInfoMeta, OriginMetadata, PathManifest, PathOutcome, RECEIPT_VERSION,
-    SCHEMA_VERSION_V10, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch,
-    validate_store_path,
+    BuildReceipt, CacheIndexRoot, IndexEntry, IndexValidationLimits, NUM_SHARDS, NarDigest,
+    NarInfoMeta, OriginMetadata, PathManifest, PathOutcome, RECEIPT_VERSION, SCHEMA_VERSION_V10,
+    ShardDataPayload, ShardDescriptor, StoreHash, SystemArch, validate_store_path,
 };
 
 #[cfg(test)]

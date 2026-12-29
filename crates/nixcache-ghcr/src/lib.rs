@@ -41,19 +41,17 @@ pub use error::{OciError, TokenError, TransportError};
 pub use integrity::{ContentDigest, verify_buffered_body, verify_size};
 pub use limits::{OciReadLimits, ReadLimitsError};
 pub use manifest::{
-    CacheLayerMediaType, CacheLayerMediaTypeV10, EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE,
-    OCI_IMAGE_CONFIG_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE,
-    OciArtifactManifest, OciDescriptor, OciImageIndex, OciImageManifest, OciPlatform,
-    build_image_index,
+    CacheLayerMediaType, EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, OCI_IMAGE_CONFIG_MEDIA_TYPE,
+    OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciArtifactManifest, OciDescriptor,
+    OciImageIndex, OciImageManifest, OciPlatform, build_image_index,
 };
 pub use mock::{MockPutRequest, MockResponse, MockRouterTransport};
 pub use nixcache_core::{
-    BuildReceipt, CACHE_INDEX_VERSION, CacheIndexRoot, IndexEntry, NUM_SHARDS, NarDigest, NarInfo,
-    NarInfoMeta, OriginMetadata, PathOutcome, RECEIPT_VERSION, SCHEMA_VERSION_V10,
-    ShardDataPayload, ShardDescriptor, StoreHash, SystemArch, build_nar_lookup_map,
-    calculate_shard_id, compute_merkle_root, compute_shard_merkle_hash, diff_shard_descriptors,
-    extract_nar_basename, extract_store_hash, extract_store_hash_str, partition_entries_by_shard,
-    shard_id_to_prefix,
+    BuildReceipt, CacheIndexRoot, IndexEntry, NUM_SHARDS, NarDigest, NarInfo, NarInfoMeta,
+    OriginMetadata, PathOutcome, RECEIPT_VERSION, SCHEMA_VERSION_V10, ShardDataPayload,
+    ShardDescriptor, StoreHash, SystemArch, build_nar_lookup_map, calculate_shard_id,
+    compute_merkle_root, compute_shard_merkle_hash, diff_shard_descriptors, extract_nar_basename,
+    extract_store_hash, extract_store_hash_str, partition_entries_by_shard, shard_id_to_prefix,
 };
 pub use token::TokenManager;
 /// 流式哈希状态只会在底层流观察到 EOF 后提供完整 body digest；错误、提前

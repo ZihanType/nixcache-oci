@@ -3,6 +3,7 @@ use nixcache_core::{
     ShardDescriptor, StoreHash, SystemArch, UploadLedger,
 };
 use nixcache_ghcr::{IndexCodec, MockRouterTransport, OciClient, create_tokio_reqwest_client};
+use serde_json::{Value, json, to_value};
 use sha2::{Digest, Sha256};
 use time::UtcDateTime;
 use wiremock::{
@@ -59,7 +60,6 @@ fn sample_sharded_arch_index_data(system: SystemArch) -> (CacheIndexRoot, ShardD
 
     let mut root_index = CacheIndexRoot::new("test/repo", "ghcr.io");
     root_index.public_key = "cache.example.com-1:key123".to_string();
-    root_index.last_promoted_run = Some(42);
 
     (root_index, shard_payload)
 }
@@ -169,14 +169,33 @@ async fn global_manifest_commits_all_shards_and_rejects_mismatched_layers() {
         .unwrap()
         .unwrap();
     assert_eq!(manifest.layers.len(), 3);
-    manifest.layers.pop();
+    // 具名字段可独立增减，额外字段不参与分片摘要或层次校验。
+    let mut fields = to_value(&root).unwrap();
+    assert!(fields.get("last_promoted_run").is_none());
+    for value in [Value::Null, json!(42)] {
+        fields["last_promoted_run"] = value;
+        let (digest, size, _) = oci.blobs().push_zstd_metadata(&fields).await.unwrap();
+        let mut candidate = manifest.clone();
+        candidate.layers[0].digest = digest.to_string();
+        candidate.layers[0].size = size;
+        assert_eq!(
+            client
+                .decode_root_manifest(&candidate, "cache-index")
+                .await
+                .unwrap(),
+            root
+        );
+    }
+
+    let shard_layer = manifest.layers.pop().unwrap();
     assert!(
         client
             .decode_root_manifest(&manifest, "cache-index")
             .await
             .is_err()
     );
-    manifest.layers[0].media_type = "application/vnd.nixcache.root.v8+json+zstd".into();
+    manifest.layers.push(shard_layer);
+    manifest.layers[0].media_type = "application/json".into();
     assert!(
         client
             .decode_root_manifest(&manifest, "cache-index")
