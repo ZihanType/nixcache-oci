@@ -44,7 +44,7 @@ def proxy(cli, env, *args, timeout=None):
                           env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as service:
         def ready():
             if service.poll() is not None:
-                raise AssertionError(service.stdout.read())
+                raise AssertionError("代理在就绪前退出")
             try:
                 return query("nix-cache-info") == 200
             except ConnectionRefusedError:
@@ -56,7 +56,7 @@ def proxy(cli, env, *args, timeout=None):
         finally:
             service.terminate()
             output, _ = service.communicate(timeout=timeout or 30)
-            assert service.returncode == 0, output
+            assert service.returncode == 0, "代理未正常退出"
             for value in ("/nix/store/", "private-", "sha256:", cli.token):
                 assert value not in output, "代理泄露私有信息"
 
@@ -168,7 +168,7 @@ def check_streaming(cli, env, downloads, packages, tags, manifests, blobs, reads
                 try:
                     def executing():
                         if build.poll() is not None:
-                            raise AssertionError(build.stderr.read())
+                            raise AssertionError("后续构建在执行检查前退出")
                         return running.read_text().strip() == early
 
                     wait_for(executing, "后续目标没有继续构建")
@@ -617,7 +617,7 @@ def check_faults(cli, env, packages, writes):
                 else:
                     command = cli(env, "build-drain", "--build-session", session)
                 result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=20)
-                assert (result.returncode != 0) == (outcome == "rejected"), result.stderr
+                assert (result.returncode != 0) == (outcome == "rejected"), "收尾命令退出码与预期结果不一致"
                 assert path not in result.stderr + result.stdout
                 record, = [json.loads(row) for row in (session / "stream.jsonl").read_text().splitlines()]
                 assert record["outcome"] == outcome, record["outcome"]
@@ -640,6 +640,37 @@ def check_faults(cli, env, packages, writes):
 # 离线解密只读一份本地诊断，沿用小文件 NAR 导出的 10 秒保护时间，防止子进程挂起。
 CAPTURE_DIAGNOSTIC_TIMEOUT = 30
 OPEN_DIAGNOSTIC_TIMEOUT = 10
+
+
+def check_observations(error, *paths, expected=None, actual=None):
+    """核对同一组中每次观测的路径和比较值，保留并行任务实际完成的顺序。"""
+    assert error["count"] == len(paths)
+    assert sorted(error["paths"]) == sorted(paths)
+    assert error["sample"] == error["paths"][0]
+    if expected is None and actual is None:
+        assert "expected" not in error and "actual" not in error
+    else:
+        assert (error["expected"], error["actual"]) == (expected, actual)
+    assert error["observations"] == [
+        dict(path=path, expected=expected, actual=actual) for path in error["paths"]
+    ]
+
+
+def check_corrupt_archive(error, path, archive):
+    # 解压器可能先拒绝压缩帧。若读到流尾，模拟注册表的响应头仍是原始正文的摘要。
+    if error["chain"] == ["BuilderError::Archive"]:
+        assert error["detail"] in (
+            "解压归档失败，Data corruption detected",
+            "解压归档失败，Restored data doesn't match checksum",
+        )
+        check_observations(error, path)
+    else:
+        assert error["chain"] == ["BuilderError::Oci", "OciError::HeaderDigestMismatch"]
+        observed = error["expected"]
+        assert observed != archive and observed.startswith("sha256:")
+        digest = observed.removeprefix("sha256:")
+        assert len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
+        check_observations(error, path, expected=observed, actual=archive)
 
 
 def encrypted_capture_failure(cli, env, session, report, receipt, *, forbidden=()):
@@ -732,8 +763,10 @@ def check_pressure(cli, env, check, packages, tags):
         initial = tags["cache-index"]
         with proxy(cli, env, "--build-targets", register(parent, independent), "--build-session", session):
             packages.failure = "corrupt"
+            before = len(packages.archive_puts)
             notify(session, leaf, b"leaf")
             wait_for(lambda: "rejected" in (session / "stream.jsonl").read_text(), "归档损坏未被拒绝")
+            archive, = packages.archive_puts[before:]
             packages.failure = None
             path = leaf["outputs"]["out"]
             notify(session, parent, path.encode(), [path])
@@ -752,12 +785,8 @@ def check_pressure(cli, env, check, packages, tags):
             error, = detail["errors"]
             assert (error["phase"], error["stage"], error["decision"]) == ("background", "archiveVerify", "reject")
             assert error["attempt"] == error["count"] == 1 and error["sample"] == path
-            # 损坏的压缩块可以先被解码器发现，也可在流结束时触发摘要检查。
-            assert error["chain"][0] == "BuilderError::Io"
-            if error.get("ioKind") == "Other":
-                assert error["detail"] in ("Data corruption detected", "Restored data doesn't match checksum")
-            else:
-                assert error["chain"][-1] in ("OciError::DigestMismatch", "OciError::HeaderDigestMismatch")
+            assert detail["causes"] == [{"Build": "Rejected"}]
+            check_corrupt_archive(error, path, archive)
             assert not failure.stat().st_mode & 0o077
             for sensitive in (str(root), "http:", key, cli.token):
                 assert sensitive not in failure.read_text(), "诊断不应泄露凭据、上传地址或临时目录"
@@ -877,6 +906,7 @@ exec "$REAL_NIX" "$@"
             report.write_text(json.dumps([plan]))
             with proxy(cli, env, "--build-targets", register(plan), "--build-session", session):
                 packages.failure = fault
+                before = len(packages.archive_puts)
                 notify(session, plan, fault.encode())
                 check("capture", "--build-session", session, "--build-json", report,
                       "--output-receipt", receipt, success=valid)
@@ -886,7 +916,15 @@ exec "$REAL_NIX" "$@"
                     error, = json.loads((session / "capture-failure.json").read_text())["errors"]
                     assert error["stage"] == "pathManifest" and error["decision"] == "reject"
                     assert error["chain"] == ["BuilderError::Oci", "OciError::InvalidDescriptor"]
-                    assert error["detail"] == reason
+                    path = plan["outputs"]["out"]
+                    check_observations(error, path)
+                    if fault == "lost-path-write":
+                        digest, = packages.archive_puts[before:]
+                        tag = f"nixcache-path-{Path(path).name[:32]}-{digest.removeprefix('sha256:')}"
+                        assert tag not in tags
+                        assert error["detail"] == f"{reason} {tag}"
+                    else:
+                        assert error["detail"] == reason
 
         # 8 MiB 达到大归档阈值。一个输出和 129 个不同名的同内容输入填满 128 个等待名额，
         # 另一路小任务在首个大归档被卡住时仍应完成。独立 Store 用硬链接复用相同文件。
@@ -991,7 +1029,8 @@ def check_proofs(cli, env, check, packages, tags, reads):
                     if not healthy:
                         raw = (session / "capture-failure.json").read_text()
                         assert "fixture-token" not in raw and "example.invalid" not in raw
-                        *retries, error = json.loads(raw)["errors"]
+                        detail = json.loads(raw)
+                        *retries, error = detail["errors"]
                         assert error["stage"] == "indexRefresh" and error["decision"] == "failed"
                         if status == 404:
                             assert error["chain"] == ["ProxyIndexError::Integrity", "BuilderError::Production"]
@@ -999,6 +1038,7 @@ def check_proofs(cli, env, check, packages, tags, reads):
                         else:
                             assert error["chain"] == ["ProxyIndexError::Unavailable", "BuilderError::Oci", "OciError::ManifestFetchFailed"]
                             assert error["httpStatus"] == status
+                        assert detail["causes"] == [{"Index": error["chain"][0]}]
                         assert [e["readAttempt"] for e in retries] == ([1, 2] if status == 503 else [])
                         assert all(e["httpStatus"] == 503 and e["operation"] == "get manifest"
                                    and e["decision"] == "retry" and e["attempt"] == 0 for e in retries)
@@ -1162,7 +1202,9 @@ print(json.dumps(items))
         assert sorted(packages.lookups) == sorted([info, "/" + Path(other).name[:32] + ".narinfo"])
         error, = detail["errors"]
         assert error["stage"] == "evidence" and error["count"] == 2 and error["httpStatus"] == 404
-        assert set(error["paths"]) == {official, other}
+        assert detail["causes"] == [{"Build": "Incomplete"}]
+        assert error["chain"] == ["unproven", "HttpStatus"]
+        check_observations(error, official, other)
 
         # 准备可复用的账本。缺少官方叶子的签名证据时，只有私有候选不能提交。
         submit = ["snapshot-fixture", "--signing-key-file", secret, "--path", wrapper, "--path", output]
@@ -1196,7 +1238,7 @@ print(json.dumps(items))
         error, = detail["errors"]
         assert error["stage"] == "reuse" and error["paths"] == [official]
         assert error["sample"] == official and error["chain"] == ["officialConflict"]
-        assert (error["expected"], error["actual"]) == ("432", "433")
+        check_observations(error, official, expected="432", actual="433")
 
         # 冷启动时登记包装路径，仅对实际运行依赖补查。其他响应测试沿用同一隔离 Store。
         registered = expr.replace("inherit parent;", "inherit parent wrapper;")
@@ -1217,7 +1259,7 @@ print(json.dumps(items))
         assert detail["unproven"] == detail["failed"] == 1
         error, = detail["errors"]
         assert error["paths"] == [official] and error["chain"] == ["officialConflict"]
-        assert (error["expected"], error["actual"]) == ("432", "433")
+        check_observations(error, official, expected="432", actual="433")
 
         # 叶子补查成功，但图外包装路径没有证明，整份回执仍须拒发。
         detail = rejected("missing-wrapper", response=signed_info)
@@ -1279,7 +1321,8 @@ def check_official_responses(cli, worker, check, packages, tags, manifest, repor
             failure = json.loads(raw)
             assert failure["unproven"] == failure["failed"] == 1 and failure["missing"] == 3
             error, = failure["errors"]
-            assert error["paths"] == [official] and error["chain"] == ["unproven", reason], error
+            assert error["chain"] == ["unproven", reason]
+            check_observations(error, official)
             if label in ("redirect", "denied"):
                 assert error["httpStatus"] == (302 if label == "redirect" else 403)
         else:

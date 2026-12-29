@@ -11,6 +11,7 @@ pub enum RegistryEndpointError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use]
 pub struct RegistryEndpoint {
     authority: String,
     origin: String,

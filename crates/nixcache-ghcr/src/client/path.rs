@@ -111,8 +111,13 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         let binding = verify_signature(key, &message, from_ref(&proof.binding))
             .ok_or_else(|| OciError::from(DescriptorError::Binding))?;
         let body = self.body(entry, binding)?;
-        if body.raw().digest().as_str() != proof.digest.as_str() {
-            return Err(OciError::from(DescriptorError::ProofDigest));
+        let expected = ContentDigest::from(&proof.digest);
+        if body.raw().digest() != &expected {
+            return Err(DescriptorError::ProofDigest {
+                expected,
+                actual: body.raw().digest().clone(),
+            }
+            .into());
         }
         Ok(hash)
     }
@@ -155,19 +160,33 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
             .as_str()
             .strip_prefix(PATH_PREFIX)
             .and_then(|s| s.split_once('-'))
-            .ok_or_else(|| OciError::from(DescriptorError::Tag))?;
-        let hash = StoreHash::parse(path)?;
-        let digest = NarDigest::new_sha256(hex)?;
+            .ok_or_else(|| DescriptorError::Tag(reference.clone()))?;
+        let hash = StoreHash::parse(path).map_err(|source| DescriptorError::TagHash {
+            tag: reference.clone(),
+            source,
+        })?;
+        let digest = NarDigest::new_sha256(hex).map_err(|source| DescriptorError::TagArchive {
+            tag: reference.clone(),
+            source,
+        })?;
         let canonical = tag(&hash, &digest);
         if *reference != canonical {
-            return Err(OciError::from(DescriptorError::NoncanonicalTag));
+            return Err(DescriptorError::NoncanonicalTag {
+                tag: reference.clone(),
+                canonical,
+            }
+            .into());
         }
         let Some(raw) = self.client.manifests().get_with_digest(&canonical).await? else {
             return Ok(None);
         };
         let (actual, entry) = self.decode(&raw, key)?;
         if actual != hash || entry.nar_digest != digest {
-            return Err(OciError::from(DescriptorError::TagMismatch));
+            return Err(DescriptorError::TagMismatch {
+                expected: canonical,
+                actual: tag(&actual, &entry.nar_digest),
+            }
+            .into());
         }
         Ok(Some(entry))
     }
@@ -300,7 +319,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
             .present(&hash, &entry.nar_digest, &proof.digest, key)
             .await?
         {
-            return Err(OciError::from(DescriptorError::Restore));
+            return Err(DescriptorError::Restore(tag).into());
         }
         Ok(created)
     }
@@ -328,14 +347,18 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
                 let actual = self
                     .read(&tag, key)
                     .await?
-                    .ok_or_else(|| OciError::from(DescriptorError::NotVisible))?;
-                if created
-                    && actual
-                        .manifest
-                        .as_ref()
-                        .is_none_or(|proof| proof.digest.as_str() != body.raw().digest().as_str())
-                {
-                    return Err(OciError::from(DescriptorError::ReadMismatch));
+                    .ok_or_else(|| DescriptorError::NotVisible(tag.clone()))?;
+                if created {
+                    let proof = actual.manifest.as_ref().ok_or(DescriptorError::NoProof)?;
+                    let observed = ContentDigest::from(&proof.digest);
+                    if body.raw().digest() != &observed {
+                        return Err(DescriptorError::ReadMismatch {
+                            tag,
+                            expected: body.raw().digest().clone(),
+                            actual: observed,
+                        }
+                        .into());
+                    }
                 }
                 actual
             }
@@ -344,7 +367,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         if entry.fingerprint() != stored.fingerprint()
             || entry.narinfo_meta.file_size != stored.narinfo_meta.file_size
         {
-            return Err(OciError::from(DescriptorError::Existing));
+            return Err(DescriptorError::Existing(tag).into());
         }
         entry.adopt_manifest(stored)?;
         Ok(())

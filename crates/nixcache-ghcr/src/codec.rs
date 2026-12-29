@@ -26,6 +26,7 @@ pub fn decode_metadata<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, OciError>
 pub struct IndexCodec;
 
 #[derive(Debug, PartialEq, Eq)]
+#[must_use]
 pub struct DecodedIndex<T> {
     pub value: T,
     pub media_type: CacheLayerMediaType,

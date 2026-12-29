@@ -117,9 +117,13 @@ pub(crate) fn head_digest(
     if let Some(header) = digest_header(target, headers)? {
         return parse_header(target, header).map(Some);
     }
-    let Some(etag) = headers.get("ETag") else {
+    let mut etags = headers.get_all("ETag").iter();
+    let Some(etag) = etags.next() else {
         return Ok(None);
     };
+    if etags.next().is_some() {
+        return Err(header_error(target, DigestHeaderError::DuplicateEtag));
+    }
     let raw = etag
         .to_str()
         .map_err(|source| header_error(target, DigestHeaderError::UnreadableEtag(source)))?;

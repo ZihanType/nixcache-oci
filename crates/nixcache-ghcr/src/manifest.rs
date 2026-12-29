@@ -64,6 +64,7 @@ impl CacheLayerMediaType {
 /// OCI 平台必须能映射到项目已支持的 Nix 平台。
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
 #[serde(try_from = "PlatformFields")]
+#[must_use]
 pub struct OciPlatform {
     architecture: String,
     os: String,
@@ -201,6 +202,7 @@ fn manifest_type<'de, D: Deserializer<'de>>(de: D) -> Result<String, D::Error> {
 
 /// 强类型 OCI 内容描述符 (Content Descriptor，支持 Image Index 平台路由)
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[must_use]
 pub struct OciDescriptor {
     #[serde(rename = "mediaType")]
     pub media_type: DescriptorMediaType,

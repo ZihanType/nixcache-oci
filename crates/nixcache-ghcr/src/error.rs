@@ -129,6 +129,8 @@ pub enum DigestHeaderError {
     Unreadable(#[source] ToStrError),
     #[error("Docker-Content-Digest 格式无效：{0}")]
     Syntax(#[source] InvalidDigest),
+    #[error("ETag 重复")]
+    DuplicateEtag,
     #[error("ETag 无法读取文本")]
     UnreadableEtag(#[source] ToStrError),
     #[error("ETag 格式无效：{0}")]
@@ -193,14 +195,29 @@ pub enum DescriptorError {
     NoProof,
     #[error("路径与归档的绑定签名不符")]
     Binding,
-    #[error("索引与路径清单摘要不符")]
-    ProofDigest,
-    #[error("路径清单标签无效")]
-    Tag,
-    #[error("路径清单标签不规范")]
-    NoncanonicalTag,
-    #[error("清单与标签路径或归档不匹配")]
-    TagMismatch,
+    #[error("索引与路径清单摘要不符，预期 {expected}，实际 {actual}")]
+    ProofDigest {
+        expected: ContentDigest,
+        actual: ContentDigest,
+    },
+    #[error("路径清单标签 {0} 无效")]
+    Tag(OciTag),
+    #[error("路径清单标签 {tag} 的路径哈希无效")]
+    TagHash {
+        tag: OciTag,
+        #[source]
+        source: TypeError,
+    },
+    #[error("路径清单标签 {tag} 的归档摘要无效")]
+    TagArchive {
+        tag: OciTag,
+        #[source]
+        source: TypeError,
+    },
+    #[error("路径清单标签 {tag} 不规范，预期 {canonical}")]
+    NoncanonicalTag { tag: OciTag, canonical: OciTag },
+    #[error("清单与标签路径或归档不匹配，预期 {expected}，实际 {actual}")]
+    TagMismatch { expected: OciTag, actual: OciTag },
     #[error("路径清单必须有唯一归档层")]
     PathLayer,
     #[error("缺少路径清单注解")]
@@ -209,18 +226,20 @@ pub enum DescriptorError {
     NoNarinfo,
     #[error("缺少独立绑定签名")]
     NoBinding,
-    #[error("路径格式错误")]
-    StorePath,
-    #[error("补建后未能核实原清单")]
-    Restore,
+    #[error("补建后未能核实原清单 {0}")]
+    Restore(OciTag),
     #[error("路径绑定签名无效")]
     BadBinding,
-    #[error("无法回读新路径清单")]
-    NotVisible,
-    #[error("写入的路径清单与回读结果不符")]
-    ReadMismatch,
-    #[error("现有路径清单不符，禁止覆盖")]
-    Existing,
+    #[error("无法回读新路径清单 {0}")]
+    NotVisible(OciTag),
+    #[error("写入的路径清单 {tag} 与回读结果不符，预期 {expected}，实际 {actual}")]
+    ReadMismatch {
+        tag: OciTag,
+        expected: ContentDigest,
+        actual: ContentDigest,
+    },
+    #[error("现有路径清单 {0} 不符，禁止覆盖")]
+    Existing(OciTag),
     #[error("MessagePack 编码失败：{0}")]
     Encode(#[source] EncodeError),
     #[error("MessagePack 解码失败：{0}")]

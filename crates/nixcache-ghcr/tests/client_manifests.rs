@@ -205,6 +205,23 @@ async fn head_requires_a_parsed_digest_and_distinguishes_missing_tag() {
             assert!(matches!(result, Err(OciError::InvalidDigestHeader { .. })));
         }
     }
+
+    let mut duplicate = HeaderMap::new();
+    duplicate.append("ETag", digest.as_str().parse().unwrap());
+    duplicate.append("ETag", digest.as_str().parse().unwrap());
+    transport.add_route(
+        "HEAD",
+        "/manifests/fixture",
+        MockResponse {
+            status: StatusCode::OK,
+            headers: duplicate,
+            body: Bytes::new(),
+        },
+    );
+    assert!(matches!(
+        client.manifests().head(&tag).await,
+        Err(OciError::InvalidDigestHeader { .. })
+    ));
 }
 
 #[tokio::test]
@@ -437,4 +454,36 @@ async fn list_tags_rejects_an_invalid_cursor_before_requesting_the_next_page() {
     assert!(matches!(error, OciError::PaginationFailed { .. }));
     assert_eq!(transport.request_urls.len(), 1);
     assert!(transport.delete_requests.pop().is_none());
+}
+
+#[tokio::test]
+async fn rejected_path_tags_keep_the_failing_field_without_a_registry_read() {
+    use nixcache_ghcr::error::DescriptorError;
+    let transport = MockRouterTransport::default();
+    let client = OciClient::with_transport(
+        "ghcr.io",
+        &"team/repo".parse().unwrap(),
+        RegistryCredentials::anonymous(),
+        false,
+        transport.clone(),
+        Default::default(),
+    )
+    .unwrap();
+    let key = "fixture:7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9E="
+        .parse()
+        .unwrap();
+    let path = client.paths();
+    let bad_hash = "nixcache-path-short-aaaaaaaa".parse().unwrap();
+    let bad_archive = "nixcache-path-s66mzxpvicwk07gjbjfw9izjfa797vsw-abcd"
+        .parse()
+        .unwrap();
+    assert!(matches!(
+        path.read(&bad_hash,&key).await,
+        Err(OciError::InvalidDescriptor(DescriptorError::TagHash{tag,..})) if tag==bad_hash
+    ));
+    assert!(matches!(
+        path.read(&bad_archive,&key).await,
+        Err(OciError::InvalidDescriptor(DescriptorError::TagArchive{tag,..})) if tag==bad_archive
+    ));
+    assert!(transport.request_urls.is_empty());
 }

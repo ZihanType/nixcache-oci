@@ -7,7 +7,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from finish_round import invalid_official_signature, official_fixture
-from streaming import encrypted_capture_failure, proxy, signing_keys, wait_for
+from streaming import check_observations, encrypted_capture_failure, proxy, signing_keys, wait_for
 
 
 # 沿用 streaming 中隔离 Store 的单条 Nix 命令上限（秒），防止子进程挂起。
@@ -110,7 +110,11 @@ def check_siblings(cli, env, check, packages, tags, blobs):
             packages.official[info] = response
             failure = capture(name)
             error, = failure["errors"]
-            assert error["paths"] == [lib] and error["chain"] == ["unproven", reason]
+            assert failure["causes"] == [{"Build": "Incomplete"}]
+            assert error["chain"] == ["unproven", reason]
+            check_observations(error, lib)
+            if reason == "HttpStatus":
+                assert error["httpStatus"] == response
             assert not failure.get("siblingCandidates") and packages.lookups == [info]
         del packages.official[info]
 
@@ -141,7 +145,8 @@ def check_siblings(cli, env, check, packages, tags, blobs):
                        env=env, check=True)
         nix("store", "sign", "--store", env["NIX_REMOTE"], "--key-file", other, lib)
         error, = capture("invalid-local")["errors"]
-        assert error["paths"] == [lib] and error["chain"][-1] == "officialInvalidSignature"
+        assert error["chain"] == ["unproven", "officialInvalidSignature"]
+        check_observations(error, lib)
         assert not packages.lookups
 
         # 已有可读私有项可以复用，同一路径的归档丢失并被隔离后必须拒发回执。
@@ -198,7 +203,8 @@ print(json.dumps(graph))
         packages.official[endpoint] = invalid_official_signature(valid)
         failure = capture("signature", worker=unsigned)
         error, = failure["errors"]
-        assert error["paths"] == [official] and error["chain"][-1] == "officialInvalidSignature"
+        assert error["chain"] == ["unproven", "officialInvalidSignature"]
+        check_observations(error, official)
         assert failure["outside"] == 0 and packages.lookups == [endpoint]
         assert not any(t.startswith("nixcache-path-" + official_key) for t in tags)
 
@@ -269,11 +275,15 @@ print(json.dumps(graph))
                                                     forbidden=(b"siblingCandidates", b"private-blocked"))
             assert failure["stage"] == stage, failure["stage"]
             error, = failure["errors"]
-            assert error["sample"] == bad
+            check_observations(error, bad)
             if stage == "rejected":
                 assert failure["followup"] == "complete" and failure["rejected"] == 1
+                assert failure["causes"] == [{"Build": "Rejected"}]
+                assert error["chain"] == ["BuilderError::Oci", "OciError::BlobUploadFailed"]
+                assert error["stage"] == "archiveUpload" and error["httpStatus"] == 403
             else:
-                assert error["chain"] == ["privateConflict"] and error["paths"] == [bad]
+                assert failure["causes"] == [{"Build": "Conflict"}]
+                assert error["chain"] == ["privateConflict"] and error["stage"] == "reuse"
             assert failure["selected"] == failure["blocked"] == 2
             assert failure["outside"] == failure["failed"] == failure["unproven"] == 0
             assert failure["siblingCandidates"] == [library]

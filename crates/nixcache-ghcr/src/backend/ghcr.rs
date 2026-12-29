@@ -183,6 +183,7 @@ pub(crate) struct PackageId(NonZeroU64);
 struct OwnerId(NonZeroU64);
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[must_use]
 pub struct VersionId(NonZeroU64);
 
 impl TryFrom<u64> for VersionId {
@@ -254,6 +255,7 @@ struct VersionRow {
 
 /// 经私有包归属、版本数量及标签唯一性校验的版本。只能由完整枚举产生。
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
 pub struct GitHubPackageVersion {
     id: VersionId,
     digest: NarDigest,
