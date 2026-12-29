@@ -12,7 +12,7 @@ use super::{
 use crate::{
     BlobTransfer, ReqwestTransport, ZstdCodec,
     codec::{DEFAULT_ZSTD_COMPRESSION_LEVEL, encode_metadata},
-    error::OciError,
+    error::{OciError, UploadLocationError},
     integrity::ContentDigest,
     manifest::EMPTY_CONFIG_DIGEST,
     transport::{HashingStream, OciTransport},
@@ -61,13 +61,15 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
             return Err(OciError::BlobUploadFailed(status));
         }
 
-        let location = response_headers
-            .get(LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .ok_or(OciError::UploadLocationMissing)?;
+        let mut locations = response_headers.get_all(LOCATION).iter();
+        let location = locations.next().ok_or(UploadLocationError::Missing)?;
+        if locations.next().is_some() {
+            return Err(UploadLocationError::Duplicate.into());
+        }
+        let location = location.to_str().map_err(UploadLocationError::Unreadable)?;
         let session_url = resolved_location(self.client.endpoint(), location)?;
         let put_url = with_digest(&session_url, digest);
-        let mut headers = self.client.get_auth_headers().await?;
+        let mut headers = self.client.get_auth_headers().await;
         headers.insert(
             "Content-Type",
             HeaderValue::from_static("application/octet-stream"),

@@ -3,7 +3,9 @@
 //! 该模块只传播 flight 的完成状态。token 永远只从带有当前 generation
 //! 且未过期的 cache 读取，通知本身不保存也不携带 token。
 
-use std::{collections::HashMap, sync::Arc as TokenArc, time::Instant};
+use crate::BearerToken;
+use http::Uri;
+use std::{collections::HashMap, time::Instant};
 
 #[cfg(not(nixcache_loom))]
 use std::sync::{Arc as SharedArc, Mutex as StateMutex, MutexGuard};
@@ -15,7 +17,7 @@ use loom::sync::{Arc as SharedArc, Condvar, Mutex as StateMutex, MutexGuard};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ChallengeKey {
-    pub(super) realm: String,
+    pub(super) realm: Uri,
     pub(super) service: String,
     pub(super) scope: String,
 }
@@ -29,7 +31,7 @@ pub(super) enum FlightOutcome {
 
 #[derive(Clone, Debug)]
 pub(super) struct CachedToken {
-    pub(super) token: TokenArc<str>,
+    pub(super) token: BearerToken,
     pub(super) generation: u64,
     pub(super) expires_at: Instant,
 }
@@ -174,7 +176,7 @@ impl FlightRegistry {
         self.inner.lock().unwrap()
     }
 
-    pub(super) fn load(&self, key: &ChallengeKey, now: Instant) -> Option<TokenArc<str>> {
+    pub(super) fn load(&self, key: &ChallengeKey, now: Instant) -> Option<BearerToken> {
         let mut state = self.state();
         let generation = state.generations.get(key).copied().unwrap_or_default();
         let valid = state
@@ -182,16 +184,13 @@ impl FlightRegistry {
             .get(key)
             .is_some_and(|entry| entry.generation == generation && entry.expires_at > now);
         if valid {
-            return state
-                .cache
-                .get(key)
-                .map(|entry| TokenArc::clone(&entry.token));
+            return state.cache.get(key).map(|entry| entry.token.clone());
         }
         state.cache.remove(key);
         None
     }
 
-    pub(super) fn load_last(&self, now: Instant) -> Option<TokenArc<str>> {
+    pub(super) fn load_last(&self, now: Instant) -> Option<BearerToken> {
         let mut state = self.state();
         let key = state.last_key.clone()?;
         let generation = state.generations.get(&key).copied().unwrap_or_default();
@@ -200,10 +199,7 @@ impl FlightRegistry {
             .get(&key)
             .is_some_and(|entry| entry.generation == generation && entry.expires_at > now);
         if valid {
-            return state
-                .cache
-                .get(&key)
-                .map(|entry| TokenArc::clone(&entry.token));
+            return state.cache.get(&key).map(|entry| entry.token.clone());
         }
         state.cache.remove(&key);
         None
@@ -232,7 +228,7 @@ impl FlightRegistry {
         &self,
         key: ChallengeKey,
         generation: u64,
-        token: TokenArc<str>,
+        token: BearerToken,
         expires_at: Instant,
     ) -> bool {
         let mut state = self.state();
@@ -347,7 +343,7 @@ impl LoomTestRegistry {
         Self {
             registry: FlightRegistry::new(),
             key: ChallengeKey {
-                realm: "https://auth.example.test/token".to_string(),
+                realm: "https://auth.example.test/token".parse().unwrap(),
                 service: "registry.example.test".to_string(),
                 scope: "repository:test/repo:pull".to_string(),
             },
@@ -372,10 +368,8 @@ impl LoomTestRegistry {
         *tick += ticks;
     }
 
-    pub fn load(&self) -> Option<String> {
-        self.registry
-            .load(&self.key, self.now())
-            .map(|token| token.to_string())
+    pub fn load(&self) -> Option<BearerToken> {
+        self.registry.load(&self.key, self.now())
     }
 
     fn now(&self) -> Instant {
@@ -387,7 +381,7 @@ impl LoomTestRegistry {
         self.registry.store_if_current(
             self.key.clone(),
             generation,
-            TokenArc::from(token),
+            BearerToken::parse(token).unwrap(),
             self.now() + std::time::Duration::from_millis(ttl_ticks),
         )
     }
@@ -423,16 +417,13 @@ impl LoomTestLeader {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::Arc,
-        time::{Duration, Instant},
-    };
+    use std::time::{Duration, Instant};
 
-    use super::{Acquire, CachedToken, ChallengeKey, FlightOutcome, FlightRegistry};
+    use super::{Acquire, BearerToken, CachedToken, ChallengeKey, FlightOutcome, FlightRegistry};
 
     fn key(scope: &str) -> ChallengeKey {
         ChallengeKey {
-            realm: "https://auth.example.test/token".to_string(),
+            realm: "https://auth.example.test/token".parse().unwrap(),
             service: "registry.example.test".to_string(),
             scope: scope.to_string(),
         }
@@ -451,7 +442,7 @@ mod tests {
         assert!(!registry.store_if_current(
             key,
             leader.generation,
-            Arc::from("old"),
+            BearerToken::parse("old").unwrap(),
             now + Duration::from_secs(300),
         ));
         leader.finish(FlightOutcome::Succeeded);
@@ -462,7 +453,12 @@ mod tests {
         let registry = FlightRegistry::new();
         let key = key("pull");
         let now = Instant::now();
-        assert!(registry.store_if_current(key.clone(), 0, Arc::from("expired"), now,));
+        assert!(registry.store_if_current(
+            key.clone(),
+            0,
+            BearerToken::parse("expired").unwrap(),
+            now,
+        ));
         assert!(registry.load(&key, now).is_none());
         let state = registry.state();
         assert!(state.cache.is_empty());
@@ -489,7 +485,7 @@ mod tests {
     #[test]
     fn cache_entry_carries_generation_and_expiry() {
         let entry = CachedToken {
-            token: Arc::from("token"),
+            token: BearerToken::parse("token").unwrap(),
             generation: 3,
             expires_at: Instant::now() + Duration::from_secs(1),
         };

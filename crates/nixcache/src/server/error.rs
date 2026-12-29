@@ -138,7 +138,7 @@ impl ProxyIndexError {
             | OciError::ManifestFetchFailed(_)
             | OciError::IndexNotVisible { .. }
             | OciError::UploadDigestUnavailable
-            | OciError::UploadLocationMissing
+            | OciError::UploadLocation(_)
             | OciError::Token(_)
             | OciError::Transport(_)
             | OciError::Io(_) => Self::Unavailable,

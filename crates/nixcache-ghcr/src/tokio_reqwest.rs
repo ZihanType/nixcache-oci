@@ -757,12 +757,12 @@ mod tests {
             .get_token(&challenge)
             .await
             .expect("Failed to fetch token");
-        assert_eq!(token.as_ref(), "mocked-jwt-token");
+        assert_eq!(token.authorization(), "Bearer mocked-jwt-token");
 
         let cached_token = client
             .get_token(&challenge)
             .await
             .expect("Failed to get cached token");
-        assert_eq!(cached_token.as_ref(), "mocked-jwt-token");
+        assert_eq!(cached_token.authorization(), "Bearer mocked-jwt-token");
     }
 }

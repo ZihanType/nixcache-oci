@@ -8,6 +8,7 @@ use std::{
 use http::{
     StatusCode,
     header::{InvalidHeaderValue, ToStrError},
+    uri::InvalidUri,
 };
 use nixcache_core::json::JsonError;
 use nixcache_core::{CoreError, Repository, TypeError};
@@ -85,10 +86,10 @@ pub enum TokenError {
     #[error("Bearer token fetch flight failed before a token was cached")]
     FlightFailed,
 
-    #[error("Bearer token exchange failed at realm '{realm}' with HTTP {status}")]
+    #[error("Bearer token exchange failed with HTTP {status}")]
     ExchangeFailed { realm: String, status: StatusCode },
 
-    #[error("Bearer token response at realm '{realm}' is invalid: {details}")]
+    #[error("Bearer token response is invalid: {details}")]
     InvalidResponse {
         realm: String,
         #[source]
@@ -230,8 +231,10 @@ pub enum DescriptorError {
 pub enum ChallengeError {
     #[error("Bearer realm must be an absolute HTTP(S) URL")]
     Realm,
-    #[error("WWW-Authenticate contains invalid UTF-8")]
-    Header,
+    #[error("Bearer realm URI 无效")]
+    InvalidRealm(#[source] InvalidUri),
+    #[error("WWW-Authenticate 不是可读文本")]
+    Header(#[source] ToStrError),
     #[error("conflicting Bearer challenges")]
     ConflictingChallenges,
     #[error("missing auth scheme")]
@@ -255,9 +258,7 @@ pub enum ChallengeError {
     #[error("token realm must use the GHCR origin")]
     ForeignRealm,
     #[error("invalid Basic authentication header")]
-    Basic,
-    #[error("invalid Bearer authentication header")]
-    Bearer(#[source] InvalidHeaderValue),
+    Basic(#[source] InvalidHeaderValue),
 }
 
 #[derive(Error, Debug)]
@@ -297,6 +298,16 @@ pub enum PaginationError {
 }
 
 #[derive(Error, Debug)]
+pub enum UploadLocationError {
+    #[error("上传响应未包含 Location")]
+    Missing,
+    #[error("上传响应包含多个 Location")]
+    Duplicate,
+    #[error("上传响应的 Location 不是可读文本")]
+    Unreadable(#[source] ToStrError),
+}
+
+#[derive(Error, Debug)]
 pub enum TokenResponseError {
     #[error("令牌响应 JSON 无效")]
     Json(#[source] JsonError),
@@ -304,6 +315,8 @@ pub enum TokenResponseError {
     Empty,
     #[error("令牌字段互相冲突")]
     Conflict,
+    #[error("令牌包含空白或不可见字符")]
+    Characters,
     #[error("令牌不是合法的 HTTP 认证头")]
     Header(#[source] InvalidHeaderValue),
     #[error("令牌有效期超出系统时钟范围")]
@@ -433,8 +446,8 @@ pub enum OciError {
     #[error("Upload stream ended without a complete digest")]
     UploadDigestUnavailable,
 
-    #[error("Upload session location missing in 202 Accepted response")]
-    UploadLocationMissing,
+    #[error(transparent)]
+    UploadLocation(#[from] UploadLocationError),
 
     #[error("Unsupported layer media type: '{0}' (only Schema v10 Zstd media types supported)")]
     UnsupportedMediaType(String),

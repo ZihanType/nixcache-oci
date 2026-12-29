@@ -111,7 +111,7 @@ pub(super) fn classify(error: &OciError) -> Status {
         | BlobUploadFailed(_)
         | IndexNotVisible { .. }
         | UploadDigestUnavailable
-        | UploadLocationMissing
+        | UploadLocation(_)
         | UnsupportedMediaType(_)
         | Compression(ZstdError::Encode(_))
         | Io(_)

@@ -88,7 +88,11 @@ fn loom_verify_same_challenge_has_one_current_leader() {
             .map(|handle| handle.join().unwrap().unwrap())
             .collect();
         assert_eq!(transport.call_count.load(Ordering::SeqCst), 1);
-        assert!(results.iter().all(|token| token.as_ref() == "loom-token"));
+        assert!(
+            results
+                .iter()
+                .all(|token| token.authorization() == "Bearer loom-token")
+        );
     });
 }
 
@@ -115,8 +119,14 @@ fn loom_verify_different_challenges_do_not_share_flight_or_cache() {
             let transport = Arc::clone(&transport);
             thread::spawn(move || loom_block_on(manager.get_token(&*transport, &challenge("push"))))
         };
-        assert_eq!(first.join().unwrap().unwrap().as_ref(), "scoped-token");
-        assert_eq!(second.join().unwrap().unwrap().as_ref(), "scoped-token");
+        assert_eq!(
+            first.join().unwrap().unwrap().authorization(),
+            "Bearer scoped-token"
+        );
+        assert_eq!(
+            second.join().unwrap().unwrap().authorization(),
+            "Bearer scoped-token"
+        );
         assert_eq!(transport.call_count.load(Ordering::SeqCst), 2);
     });
 }
@@ -179,8 +189,8 @@ fn loom_verify_refresh_starts_new_generation() {
                     loom_block_on(manager.get_token(&*transport, &challenge("pull"))).unwrap();
                 let refreshed =
                     loom_block_on(manager.refresh_token(&*transport, &challenge("pull"))).unwrap();
-                assert_eq!(first.as_ref(), "generation-0");
-                assert_eq!(refreshed.as_ref(), "generation-1");
+                assert_eq!(first.authorization(), "Bearer generation-0");
+                assert_eq!(refreshed.authorization(), "Bearer generation-1");
                 assert_ne!(first, refreshed);
                 assert_eq!(transport.call_count.load(Ordering::SeqCst), 2);
             })
@@ -215,7 +225,10 @@ fn loom_verify_logical_expiry_requires_a_new_fetch() {
         assert!(leader.store(&registry, "before-expiry", 1));
         let generation = leader.generation();
         leader.finish();
-        assert_eq!(registry.load().as_deref(), Some("before-expiry"));
+        assert_eq!(
+            registry.load().unwrap().authorization(),
+            "Bearer before-expiry"
+        );
 
         registry.advance(1);
         assert!(registry.load().is_none());

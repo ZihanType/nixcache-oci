@@ -21,7 +21,7 @@ use sync::{ChallengeKey, FlightOutcome, FlightRegistry, Leader, Waiter};
 use time::UtcDateTime;
 
 use crate::{
-    auth::{BearerChallenge, RegistryCredentials, bearer_header},
+    auth::{BearerChallenge, BearerToken, RegistryCredentials},
     backend::{RegistryEndpoint, ghcr::PACKAGE_SUFFIX},
     error::{OciError, TokenError},
     transport::OciTransport,
@@ -123,7 +123,7 @@ impl TokenManager {
         self.endpoint.authority()
     }
 
-    pub(crate) async fn cached_token(&self) -> Option<Arc<str>> {
+    pub(crate) async fn cached_token(&self) -> Option<BearerToken> {
         self.flights.load_last(self.clock.now())
     }
 
@@ -132,7 +132,7 @@ impl TokenManager {
         &self,
         transport: &T,
         challenge: &BearerChallenge,
-    ) -> Result<Arc<str>, OciError> {
+    ) -> Result<BearerToken, OciError> {
         self.validate_challenge(challenge)?;
         let key = self.challenge_key(challenge);
         self.get_token_for_key(transport, challenge, key).await
@@ -143,7 +143,7 @@ impl TokenManager {
         &self,
         transport: &T,
         challenge: &BearerChallenge,
-    ) -> Result<Arc<str>, OciError> {
+    ) -> Result<BearerToken, OciError> {
         self.validate_challenge(challenge)?;
         let key = self.challenge_key(challenge);
         self.invalidate_challenge(challenge);
@@ -156,7 +156,7 @@ impl TokenManager {
     }
 
     fn validate_challenge(&self, challenge: &BearerChallenge) -> Result<(), OciError> {
-        if !self.endpoint.same_origin(challenge.realm()) {
+        if !self.endpoint.same_origin(&challenge.realm().to_string()) {
             return Err(OciError::AuthChallengeInvalid {
                 details: ChallengeError::ForeignRealm,
             });
@@ -179,7 +179,7 @@ impl TokenManager {
         transport: &T,
         challenge: &BearerChallenge,
         key: ChallengeKey,
-    ) -> Result<Arc<str>, OciError> {
+    ) -> Result<BearerToken, OciError> {
         loop {
             if let Some(token) = self.flights.load(&key, self.clock.now()) {
                 return Ok(token);
@@ -199,14 +199,14 @@ impl TokenManager {
                             let Some(expires_at) = self.clock.now().checked_add(ttl) else {
                                 leader.finish(FlightOutcome::Failed);
                                 return Err(OciError::Token(TokenError::InvalidResponse {
-                                    realm: challenge.realm().to_owned(),
+                                    realm: challenge.realm().to_string(),
                                     details: TokenResponseError::Lifetime,
                                 }));
                             };
                             if self.flights.store_if_current(
                                 key.clone(),
                                 leader.generation(),
-                                Arc::clone(&token),
+                                token.clone(),
                                 expires_at,
                             ) {
                                 leader.finish(FlightOutcome::Succeeded);
@@ -237,7 +237,7 @@ impl TokenManager {
         &self,
         transport: &T,
         challenge: &BearerChallenge,
-    ) -> Result<Arc<str>, OciError> {
+    ) -> Result<BearerToken, OciError> {
         self.get_token_for_challenge(transport, challenge).await
     }
 
@@ -245,16 +245,16 @@ impl TokenManager {
         &self,
         transport: &T,
         challenge: &BearerChallenge,
-    ) -> Result<(Arc<str>, Duration), OciError> {
+    ) -> Result<(BearerToken, Duration), OciError> {
         let token_url = challenge.token_url(self.default_service(), &self.default_scope());
         let mut headers = HeaderMap::new();
         if let Some(secret) = self.credentials.secret() {
             let username = self.credentials.username().unwrap_or("token");
             let auth_str = format!("{}:{}", username, secret);
             let b64 = STANDARD.encode(auth_str);
-            let mut auth = HeaderValue::from_str(&format!("Basic {}", b64)).map_err(|_| {
+            let mut auth = HeaderValue::from_str(&format!("Basic {}", b64)).map_err(|source| {
                 OciError::AuthChallengeInvalid {
-                    details: ChallengeError::Basic,
+                    details: ChallengeError::Basic(source),
                 }
             })?;
             auth.set_sensitive(true);
@@ -267,14 +267,14 @@ impl TokenManager {
             .map_err(OciError::Transport)?;
         if !status.is_success() {
             return Err(OciError::Token(TokenError::ExchangeFailed {
-                realm: challenge.realm().to_owned(),
+                realm: challenge.realm().to_string(),
                 status,
             }));
         }
 
         let invalid = |details| {
             OciError::Token(TokenError::InvalidResponse {
-                realm: challenge.realm().to_owned(),
+                realm: challenge.realm().to_string(),
                 details,
             })
         };
@@ -287,7 +287,7 @@ impl TokenManager {
             (Some(token), _) | (None, Some(token)) if !token.trim().is_empty() => token,
             (Some(_), _) | (None, _) => return Err(invalid(TokenResponseError::Empty)),
         };
-        bearer_header(&token).map_err(|source| invalid(TokenResponseError::Header(source)))?;
+        let token = BearerToken::parse(&token).map_err(invalid)?;
         // 未声明有效期时沿用客户端 5 分钟上限，预留 30 秒刷新窗口。
         let lifetime_secs = response.expires_in.map_or(300, NonZeroU64::get);
         let elapsed_secs = match response.issued_at {
@@ -301,7 +301,7 @@ impl TokenManager {
         let lifetime = Duration::from_secs(lifetime_secs.saturating_sub(elapsed_secs).max(1));
         let skew = lifetime.min(Duration::from_secs(30));
         let ttl = lifetime.saturating_sub(skew).max(Duration::from_secs(1));
-        Ok((Arc::from(token), ttl))
+        Ok((token, ttl))
     }
 }
 
@@ -411,7 +411,7 @@ mod tests {
 
         // 验证 2: 所有 50 个协程获取到的 Token 必定一致且正确
         for tok in &tokens {
-            assert_eq!(tok.as_ref(), "singleflight-jwt-token");
+            assert_eq!(tok.authorization(), "Bearer singleflight-jwt-token");
         }
     }
 
@@ -430,7 +430,7 @@ mod tests {
             .get_token(&transport, &test_challenge())
             .await
             .unwrap();
-        assert_eq!(t1.as_ref(), "singleflight-jwt-token");
+        assert_eq!(t1.authorization(), "Bearer singleflight-jwt-token");
         assert_eq!(transport.call_count.load(Ordering::SeqCst), 1);
 
         // 第二次调用：0 锁快路径原子快照直接返回（网络调用次数依然为 1）
@@ -438,7 +438,7 @@ mod tests {
             .get_token(&transport, &test_challenge())
             .await
             .unwrap();
-        assert_eq!(t2.as_ref(), "singleflight-jwt-token");
+        assert_eq!(t2.authorization(), "Bearer singleflight-jwt-token");
         assert_eq!(transport.call_count.load(Ordering::SeqCst), 1);
     }
 
@@ -486,7 +486,7 @@ mod tests {
             .get_token(&transport, &test_challenge())
             .await
             .unwrap();
-        assert_eq!(t2.as_ref(), "recovered-token");
+        assert_eq!(t2.authorization(), "Bearer recovered-token");
     }
 
     #[tokio::test]
@@ -536,7 +536,7 @@ mod tests {
             .get_token(&*transport, &test_challenge())
             .await
             .expect("next request must be able to create a new flight");
-        assert_eq!(recovered.as_ref(), "recovered-after-error");
+        assert_eq!(recovered.authorization(), "Bearer recovered-after-error");
         assert_eq!(transport.call_count.load(Ordering::SeqCst), 2);
     }
 
@@ -574,7 +574,7 @@ mod tests {
             .expect("waiter must not remain blocked")
             .expect("waiter task must not panic")
             .expect("waiter must recover after leader cancellation");
-        assert_eq!(result.as_ref(), "singleflight-jwt-token");
+        assert_eq!(result.authorization(), "Bearer singleflight-jwt-token");
     }
 
     #[tokio::test]
@@ -603,7 +603,7 @@ mod tests {
         .await
         .expect("post-panic request must not remain blocked")
         .expect("post-panic request must recover");
-        assert_eq!(result.as_ref(), "singleflight-jwt-token");
+        assert_eq!(result.authorization(), "Bearer singleflight-jwt-token");
     }
 
     #[tokio::test]
@@ -644,7 +644,7 @@ mod tests {
             .expect("leader must finish")
             .expect("leader task must not panic")
             .expect("leader must retain ownership after waiter cancellation");
-        assert_eq!(result.as_ref(), "singleflight-jwt-token");
+        assert_eq!(result.authorization(), "Bearer singleflight-jwt-token");
         assert_eq!(transport.call_count.load(Ordering::SeqCst), 1);
     }
 
@@ -739,10 +739,10 @@ mod tests {
             .get_token(&transport, &test_challenge())
             .await
             .unwrap();
-        assert_eq!(first.as_ref(), "before-expiry");
+        assert_eq!(first.authorization(), "Bearer before-expiry");
         assert_eq!(
-            token_mgr.cached_token().await.as_deref(),
-            Some("before-expiry")
+            token_mgr.cached_token().await.unwrap().authorization(),
+            "Bearer before-expiry"
         );
 
         // expires_in=300 减去 30 秒提前失效窗口后，TTL 为 270 秒。
@@ -751,7 +751,7 @@ mod tests {
             .get_token(&transport, &test_challenge())
             .await
             .unwrap();
-        assert_eq!(second.as_ref(), "after-expiry");
+        assert_eq!(second.authorization(), "Bearer after-expiry");
         assert_eq!(transport.call_count.load(Ordering::SeqCst), 2);
     }
 
@@ -797,9 +797,9 @@ mod tests {
             .expect("refresh must not remain blocked")
             .expect("refresh task must not panic")
             .expect("refresh must succeed");
-        assert_eq!(refreshed.as_ref(), "new-generation");
+        assert_eq!(refreshed.authorization(), "Bearer new-generation");
         let initial = initial.await.expect("initial task must not panic").unwrap();
-        assert_eq!(initial.as_ref(), "new-generation");
+        assert_eq!(initial.authorization(), "Bearer new-generation");
         assert_eq!(transport.call_count.load(Ordering::SeqCst), 2);
     }
 
@@ -829,8 +829,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(t_write.as_ref(), "singleflight-jwt-token");
-        assert_eq!(t_read.as_ref(), "singleflight-jwt-token");
+        assert_eq!(t_write.authorization(), "Bearer singleflight-jwt-token");
+        assert_eq!(t_read.authorization(), "Bearer singleflight-jwt-token");
     }
 
     #[test]

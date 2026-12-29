@@ -28,7 +28,7 @@ pub mod token;
 pub mod transport;
 
 pub use auth::{
-    BearerChallenge, CredentialsError, RegistryCredentials, parse_www_authenticate,
+    BearerChallenge, BearerToken, CredentialsError, RegistryCredentials, parse_www_authenticate,
     parse_www_authenticate_value,
 };
 pub use backend::{

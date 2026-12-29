@@ -7,8 +7,8 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 
 use super::{OciClient, ReadOperation, RequestOperation, WriteOperation};
 use crate::{
-    auth::{BearerChallenge, bearer_header, parse_www_authenticate},
-    error::{AuthenticationError, ChallengeError, OciError, TransportError},
+    auth::{BearerChallenge, BearerToken, parse_www_authenticate},
+    error::{AuthenticationError, OciError, TransportError},
     transport::OciTransport,
 };
 
@@ -17,7 +17,7 @@ const READ_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration::
 
 /// 只传递固定原因，不把连接地址、认证头或响应正文交给诊断观察器。
 pub enum ReadFailure {
-    Http(u16),
+    Http(StatusCode),
     ConnectionFailed(Option<ErrorKind>),
     Timeout(Option<ErrorKind>),
 }
@@ -35,7 +35,7 @@ fn transient_read_failure<B>(
 ) -> Option<ReadFailure> {
     match result {
         Ok((status, _, _)) if matches!(status.as_u16(), 502..=504 | 522 | 524) => {
-            Some(ReadFailure::Http(status.as_u16()))
+            Some(ReadFailure::Http(*status))
         }
         Err(error @ TransportError::ConnectionFailed { .. }) => {
             Some(ReadFailure::ConnectionFailed(error.io_kind()))
@@ -82,13 +82,13 @@ impl<T: OciTransport + Clone> OciClient<T> {
         self.transport.retry_after(delay).await;
     }
 
-    pub async fn get_token(&self, challenge: &BearerChallenge) -> Result<Arc<str>, OciError> {
+    pub async fn get_token(&self, challenge: &BearerChallenge) -> Result<BearerToken, OciError> {
         self.token_manager
             .get_token(&self.transport, challenge)
             .await
     }
 
-    pub async fn get_auth_headers(&self) -> Result<HeaderMap, OciError> {
+    pub async fn get_auth_headers(&self) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(
             "Accept",
@@ -99,7 +99,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
         if let Some(token) = self.token_manager.cached_token().await {
             return Self::request_with_bearer(headers, &token);
         }
-        Ok(headers)
+        headers
     }
 
     fn request_auth_error(
@@ -114,12 +114,9 @@ impl<T: OciTransport + Clone> OciClient<T> {
         }
     }
 
-    fn request_with_bearer(mut headers: HeaderMap, token: &str) -> Result<HeaderMap, OciError> {
-        let value = bearer_header(token).map_err(|source| OciError::AuthChallengeInvalid {
-            details: ChallengeError::Bearer(source),
-        })?;
-        headers.insert("Authorization", value);
-        Ok(headers)
+    fn request_with_bearer(mut headers: HeaderMap, token: &BearerToken) -> HeaderMap {
+        headers.insert("Authorization", token.authorization().clone());
+        headers
     }
 
     pub async fn request_challenge_for_response(
@@ -142,7 +139,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
             .token_manager
             .refresh_token(&self.transport, &challenge)
             .await?;
-        let request_headers = Self::request_with_bearer(self.get_auth_headers().await?, &token)?;
+        let request_headers = Self::request_with_bearer(self.get_auth_headers().await, &token);
         Ok((challenge, request_headers))
     }
 
@@ -186,7 +183,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
         operation: ReadOperation,
         max_bytes: Option<u64>,
     ) -> Result<(StatusCode, HeaderMap, Bytes), OciError> {
-        let headers = self.get_auth_headers().await?;
+        let headers = self.get_auth_headers().await;
         let first = self
             .request_metadata_with_transient_retry(url, operation, headers, max_bytes)
             .await?;
@@ -235,7 +232,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
         url: &str,
         operation: WriteOperation,
     ) -> Result<(StatusCode, HeaderMap), OciError> {
-        let headers = self.get_auth_headers().await?;
+        let headers = self.get_auth_headers().await;
         let first = self.transport.post(url, headers).await?;
         if first.0 != StatusCode::UNAUTHORIZED {
             return Ok(first);
@@ -295,7 +292,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
         url: &str,
         operation: WriteOperation,
     ) -> Result<StatusCode, OciError> {
-        let headers = self.get_auth_headers().await?;
+        let headers = self.get_auth_headers().await;
         let first = self.transport.delete_with_headers(url, headers).await?;
         if first.0 != StatusCode::UNAUTHORIZED {
             return Ok(first.0);
@@ -346,7 +343,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
         max_bytes: u64,
         range: HeaderMap,
     ) -> Result<(StatusCode, HeaderMap, T::BodyStream), OciError> {
-        let mut headers = self.get_auth_headers().await?;
+        let mut headers = self.get_auth_headers().await;
         headers.extend(range.clone());
         let first = self.open_stream(url, operation, headers, max_bytes).await?;
         if first.0 != StatusCode::UNAUTHORIZED {

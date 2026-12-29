@@ -390,3 +390,50 @@ async fn unreadable_header_invalid_digest_and_wrong_digest_are_distinct_at_strea
         assert!(stream.next().await.is_none());
     }
 }
+
+#[tokio::test]
+async fn rejected_upload_locations_do_not_send_a_put() {
+    use nixcache_ghcr::error::UploadLocationError;
+    let transport = MockRouterTransport::default();
+    let oci = OciClient::with_transport(
+        "ghcr.io",
+        &"team/repo".parse().unwrap(),
+        RegistryCredentials::anonymous(),
+        true,
+        transport.clone(),
+        Default::default(),
+    )
+    .unwrap();
+    let upload = |headers: HeaderMap| {
+        transport.add_route(
+            "POST",
+            "/blobs/uploads/",
+            MockResponse {
+                status: StatusCode::ACCEPTED,
+                headers,
+                body: Bytes::new(),
+            },
+        );
+    };
+    let blobs = oci.blobs();
+    let content = Bytes::from_static(b"abc");
+    let mut headers = HeaderMap::new();
+    upload(headers.clone());
+    assert!(matches!(
+        blobs.push_bytes(content.clone()).await,
+        Err(OciError::UploadLocation(UploadLocationError::Missing))
+    ));
+    headers.insert("Location", HeaderValue::from_bytes(&[0xff]).unwrap());
+    upload(headers.clone());
+    assert!(matches!(
+        blobs.push_bytes(content.clone()).await,
+        Err(OciError::UploadLocation(UploadLocationError::Unreadable(_)))
+    ));
+    headers.append("Location", HeaderValue::from_static("/upload/123"));
+    upload(headers);
+    assert!(matches!(
+        blobs.push_bytes(content).await,
+        Err(OciError::UploadLocation(UploadLocationError::Duplicate))
+    ));
+    assert!(transport.put_requests.is_empty());
+}

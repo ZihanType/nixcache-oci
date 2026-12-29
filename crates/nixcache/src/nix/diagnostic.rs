@@ -219,8 +219,8 @@ pub(crate) enum Code {
     OciUnsupportedMediaType,
     #[serde(rename = "OciError::UploadDigestUnavailable")]
     OciUploadDigestUnavailable,
-    #[serde(rename = "OciError::UploadLocationMissing")]
-    OciUploadLocationMissing,
+    #[serde(rename = "OciError::UploadLocation")]
+    OciUploadLocation,
     #[serde(rename = "TokenError::ExchangeFailed")]
     TokenExchangeFailed,
     #[serde(rename = "TokenError::FlightFailed")]
@@ -348,7 +348,7 @@ impl Cause {
                 stage,
                 ..Self::default()
             }
-            .http(Code::HttpStatus, status),
+            .http(Code::HttpStatus, status.as_u16()),
             ReadFailure::Timeout(kind) => {
                 Self::new(stage, Code::TransportTimeout).with_io_kind(kind)
             }
@@ -646,7 +646,7 @@ impl Cause {
                 Code::OciInvalidDescriptor
             }
             UploadDigestUnavailable => Code::OciUploadDigestUnavailable,
-            UploadLocationMissing => Code::OciUploadLocationMissing,
+            UploadLocation(_) => Code::OciUploadLocation,
             InvalidUtf8Manifest(_) => Code::OciInvalidUtf8Manifest,
             Core(e) => return self.inner(Code::OciCore).core(e),
             Json(_) => Code::OciJson,

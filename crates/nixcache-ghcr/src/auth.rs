@@ -1,8 +1,8 @@
-use crate::error::ChallengeError;
+use crate::error::{ChallengeError, TokenResponseError};
 use std::{fmt, str::Chars};
 
 use http::{
-    HeaderMap, HeaderValue,
+    HeaderMap, HeaderValue, Uri,
     header::{InvalidHeaderValue, WWW_AUTHENTICATE},
 };
 
@@ -89,16 +89,46 @@ impl fmt::Debug for RegistryCredentials {
     }
 }
 
+/// 仅接受可以原样复用的认证头。HeaderValue 的敏感标记在克隆时保留。
+#[must_use]
+#[derive(Clone, PartialEq, Eq)]
+pub struct BearerToken(HeaderValue);
+
+impl BearerToken {
+    pub(crate) fn parse(token: &str) -> Result<Self, TokenResponseError> {
+        if token.is_empty() {
+            return Err(TokenResponseError::Empty);
+        }
+        if !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(TokenResponseError::Characters);
+        }
+        bearer_header(token)
+            .map(Self)
+            .map_err(TokenResponseError::Header)
+    }
+
+    pub fn authorization(&self) -> &HeaderValue {
+        &self.0
+    }
+}
+
+impl fmt::Debug for BearerToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BearerToken(<redacted>)")
+    }
+}
+
 /// Registry 返回的 Bearer challenge。
+#[must_use]
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct BearerChallenge {
-    realm: String,
+    realm: Uri,
     service: Option<String>,
     scope: Option<String>,
 }
 
 impl BearerChallenge {
-    pub fn realm(&self) -> &str {
+    pub fn realm(&self) -> &Uri {
         &self.realm
     }
 
@@ -115,20 +145,21 @@ impl BearerChallenge {
         service: Option<String>,
         scope: Option<String>,
     ) -> Result<Self, OciError> {
-        let challenge = Self {
-            realm: realm.into(),
+        let realm: Uri = realm
+            .into()
+            .parse()
+            .map_err(|source| invalid_challenge(ChallengeError::InvalidRealm(source)))?;
+        if !matches!(realm.scheme_str(), Some("http" | "https")) || realm.authority().is_none() {
+            return Err(invalid_challenge(ChallengeError::Realm));
+        }
+        Ok(Self {
+            realm,
             service,
             scope,
-        };
-        challenge.validate()?;
-        Ok(challenge)
+        })
     }
 
-    pub fn cache_key(
-        &self,
-        default_service: &str,
-        default_scope: &str,
-    ) -> (String, String, String) {
+    pub fn cache_key(&self, default_service: &str, default_scope: &str) -> (Uri, String, String) {
         (
             self.realm.clone(),
             self.service
@@ -139,30 +170,10 @@ impl BearerChallenge {
         )
     }
 
-    pub(crate) fn validate(&self) -> Result<(), OciError> {
-        let uri = self
-            .realm
-            .parse::<http::Uri>()
-            .map_err(|_| OciError::AuthChallengeInvalid {
-                details: ChallengeError::Realm,
-            })?;
-        let scheme = uri.scheme_str().unwrap_or_default();
-        let authority = uri
-            .authority()
-            .map(|value| value.as_str())
-            .unwrap_or_default();
-        if !matches!(scheme, "http" | "https") || authority.is_empty() {
-            return Err(OciError::AuthChallengeInvalid {
-                details: ChallengeError::Realm,
-            });
-        }
-        Ok(())
-    }
-
     pub(crate) fn token_url(&self, default_service: &str, default_scope: &str) -> String {
         let service = self.service.as_deref().unwrap_or(default_service);
         let scope = self.scope.as_deref().unwrap_or(default_scope);
-        let mut url = self.realm.clone();
+        let mut url = self.realm.to_string();
         let separator = if url.contains('?') { '&' } else { '?' };
         url.push(separator);
         url.push_str("service=");
@@ -177,10 +188,8 @@ impl fmt::Debug for BearerChallenge {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("BearerChallenge")
-            .field("realm", &self.realm)
-            .field("service", &self.service)
-            .field("scope", &self.scope)
-            .finish()
+            .field("authority", &self.realm.host())
+            .finish_non_exhaustive()
     }
 }
 
@@ -210,9 +219,11 @@ fn hex_digit(value: u8) -> char {
 pub fn parse_www_authenticate(headers: &HeaderMap) -> Result<Option<BearerChallenge>, OciError> {
     let mut bearer = None;
     for value in headers.get_all(WWW_AUTHENTICATE) {
-        let value = value.to_str().map_err(|_| OciError::AuthChallengeInvalid {
-            details: ChallengeError::Header,
-        })?;
+        let value = value
+            .to_str()
+            .map_err(|source| OciError::AuthChallengeInvalid {
+                details: ChallengeError::Header(source),
+            })?;
         if let Some(candidate) = parse_www_authenticate_value(value)? {
             if let Some(existing) = &bearer
                 && existing != &candidate
@@ -454,7 +465,42 @@ fn is_token_char(value: char) -> bool {
 mod tests {
     use http::{HeaderMap, HeaderValue};
 
-    use super::{BearerChallenge, RegistryCredentials, parse_www_authenticate_value};
+    use super::{
+        BearerChallenge, BearerToken, RegistryCredentials, parse_www_authenticate,
+        parse_www_authenticate_value,
+    };
+    use crate::error::{ChallengeError, OciError, TokenResponseError};
+
+    #[test]
+    fn cached_authorization_is_sensitive_and_invalid_headers_retain_their_kind() {
+        let token = BearerToken::parse("mock-token").unwrap();
+        assert!(token.authorization().is_sensitive());
+        assert_eq!(token.clone().authorization(), "Bearer mock-token");
+        assert!(!format!("{token:?}").contains("mock-token"));
+        for invalid in ["space token", "tab\t", " token", "令牌"] {
+            assert!(matches!(
+                BearerToken::parse(invalid),
+                Err(TokenResponseError::Characters)
+            ));
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "WWW-Authenticate",
+            HeaderValue::from_bytes(&[0xff]).unwrap(),
+        );
+        assert!(matches!(
+            parse_www_authenticate(&headers),
+            Err(OciError::AuthChallengeInvalid {
+                details: ChallengeError::Header(_)
+            })
+        ));
+        assert!(matches!(
+            BearerChallenge::new("http://bad realm", None, None),
+            Err(OciError::AuthChallengeInvalid {
+                details: ChallengeError::InvalidRealm(_)
+            })
+        ));
+    }
 
     #[test]
     fn parses_bearer_parameters_with_quoted_commas_and_query_realm() {

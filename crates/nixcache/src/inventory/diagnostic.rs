@@ -200,7 +200,7 @@ impl Failure {
             | PackageUnverified(_)
             | IndexNotVisible { .. }
             | UploadDigestUnavailable
-            | UploadLocationMissing
+            | UploadLocation(_)
             | UnsupportedMediaType(_)
             | InvalidUtf8Manifest(_)
             | Token(_)

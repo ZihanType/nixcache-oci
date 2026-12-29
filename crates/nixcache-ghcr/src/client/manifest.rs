@@ -318,7 +318,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         let limit = client.limits().max_manifest_bytes();
         let transport = client.transport();
         let (status, headers, _) = transport
-            .get(&url, client.get_auth_headers().await?, limit)
+            .get(&url, client.get_auth_headers().await, limit)
             .await?;
         if status != StatusCode::UNAUTHORIZED {
             return Ok(status == StatusCode::FORBIDDEN);
@@ -326,22 +326,22 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         let Some(challenge) = parse_www_authenticate(&headers)? else {
             return Ok(false);
         };
-        if challenge.realm() != client.endpoint().api_url("/token")
+        if challenge.realm().to_string() != client.endpoint().api_url("/token")
             || challenge.scope() != Some(&client.token_manager.default_scope())
             || challenge.service() != Some(GHCR_HOST)
         {
             return Ok(false);
         }
-        match client.get_token(&challenge).await {
+        let token = match client.get_token(&challenge).await {
             Err(OciError::Token(TokenError::ExchangeFailed {
                 status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN,
                 ..
             })) => return Ok(true),
             Err(error) => return Err(error),
-            Ok(_) => {}
-        }
-        let headers = client.get_auth_headers().await?;
-        if !headers.contains_key("Authorization") {
+            Ok(token) => token,
+        };
+        let headers = client.get_auth_headers().await;
+        if headers.get("Authorization") != Some(token.authorization()) {
             // 畸形或失效的令牌会导致再次收到首次质询，不能把它视为拒绝。
             return Ok(false);
         }
@@ -571,7 +571,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             self.client.blobs().ensure_empty_config().await?;
         }
         let url = manifest_url(self.client.endpoint(), self.client.repo(), tag.into());
-        let mut headers = self.client.get_auth_headers().await?;
+        let mut headers = self.client.get_auth_headers().await;
         if create_only {
             headers.insert("If-None-Match", HeaderValue::from_static("*"));
         }
