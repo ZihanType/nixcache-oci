@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 use super::{ArtifactError, KEY_NAME, Key, Result, random, write_new};
 use crate::{
     credentials::{self, CredentialError, attachment::LockedVault},
-    inputs::Inputs,
+    inputs::{ArtifactSource, Inputs},
     options::args::auth::github,
 };
 
@@ -43,11 +43,11 @@ fn decode(encoded: &[u8]) -> Result<Key> {
 }
 
 pub(super) fn selected(ctx: &Inputs, backup: Option<&Path>, silent_only: bool) -> Result<Key> {
-    match (&ctx.artifact_key_file, ctx.artifact_key_stored, backup) {
-        (Some(file), false, None) => decode(&Zeroizing::new(fs::read(file)?)),
-        (None, true, None) if silent_only => silent(),
-        (None, true, None) => load(),
-        (None, false, Some(path)) if !silent_only => local(Some(path)),
+    match (&ctx.artifact_key, backup) {
+        (ArtifactSource::File(file), None) => decode(&Zeroizing::new(fs::read(file)?)),
+        (ArtifactSource::Stored, None) if silent_only => silent(),
+        (ArtifactSource::Stored, None) => load(),
+        (ArtifactSource::Unspecified, Some(path)) if !silent_only => local(Some(path)),
         _ => Err(ArtifactError::KeySource),
     }
 }

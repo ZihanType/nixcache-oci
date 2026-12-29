@@ -2,11 +2,11 @@
 use std::{env, fs, path::PathBuf, str::FromStr};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use clap::Args;
+use clap::{Args, Error, error::ErrorKind};
 use nixcache_core::{JobId, RunAttempt, RunId};
 use nixcache_ghcr::GhcrConfig;
 
-use crate::options::CliError;
+use crate::options::{CliError, args::parsed_args};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicKey(String);
@@ -69,10 +69,39 @@ pub struct Inputs {
     pub private_metrics: bool,
     #[arg(long, global = true)]
     pub progress_file: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) artifact_key: ArtifactSource,
+}
+
+#[derive(Args)]
+struct ArtifactFields {
     #[arg(long, global = true, conflicts_with = "artifact_key_stored")]
-    pub artifact_key_file: Option<PathBuf>,
+    artifact_key_file: Option<PathBuf>,
     #[arg(long, global = true)]
-    pub artifact_key_stored: bool,
+    artifact_key_stored: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) enum ArtifactSource {
+    #[default]
+    Unspecified,
+    File(PathBuf),
+    Stored,
+}
+parsed_args!(ArtifactSource, ArtifactFields);
+impl TryFrom<ArtifactFields> for ArtifactSource {
+    type Error = Error;
+    fn try_from(raw: ArtifactFields) -> Result<Self, Error> {
+        match (raw.artifact_key_file, raw.artifact_key_stored) {
+            (Some(path), false) => Ok(Self::File(path)),
+            (None, true) => Ok(Self::Stored),
+            (None, false) => Ok(Self::Unspecified),
+            (Some(_), true) => Err(Error::raw(
+                ErrorKind::ArgumentConflict,
+                "只能选择一种附件密钥来源",
+            )),
+        }
+    }
 }
 
 impl Inputs {

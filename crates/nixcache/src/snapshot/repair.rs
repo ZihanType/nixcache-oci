@@ -43,9 +43,7 @@ struct Summary {
 type Registry = OciClient<ReqwestTransport>;
 
 async fn connect(session: &Run<'_>, auth: AuthTokenArgs, write: bool) -> Result<Registry> {
-    let target = OciTargetArgs {
-        repo: session.target.clone(),
-    };
+    let target = OciTargetArgs::from_target(session.target.as_deref())?;
     let (repo, registry, credentials) = target.authenticated(&auth)?;
     let oci = create_tokio_reqwest_client(
         &registry,

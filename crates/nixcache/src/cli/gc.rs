@@ -5,10 +5,10 @@ use std::{
     str::FromStr,
 };
 
-use clap::{ArgMatches, Args, Command, Error, FromArgMatches, ValueEnum, error::ErrorKind};
+use clap::{Args, Error, ValueEnum, error::ErrorKind};
 use thiserror::Error as ThisError;
 
-use crate::options::{AuthTokenArgs, OciTargetArgs};
+use crate::options::{AuthTokenArgs, OciTargetArgs, args::parsed_args};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub(crate) enum GcReportFormat {
@@ -183,24 +183,7 @@ impl TryFrom<Raw> for GcArgs {
     }
 }
 
-impl Args for GcArgs {
-    fn augment_args(cmd: Command) -> Command {
-        Raw::augment_args(cmd)
-    }
-    fn augment_args_for_update(cmd: Command) -> Command {
-        Raw::augment_args(cmd)
-    }
-}
-
-impl FromArgMatches for GcArgs {
-    fn from_arg_matches(matches: &ArgMatches) -> Result<Self, Error> {
-        Raw::from_arg_matches(matches)?.try_into()
-    }
-    fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), Error> {
-        *self = Self::from_arg_matches(matches)?;
-        Ok(())
-    }
-}
+parsed_args!(GcArgs, Raw);
 
 #[cfg(test)]
 mod tests {

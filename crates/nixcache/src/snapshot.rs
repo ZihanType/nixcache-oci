@@ -439,9 +439,7 @@ impl Snapshot {
         auth: AuthTokenArgs,
         start: Instant,
     ) -> Result<Stats> {
-        let target = OciTargetArgs {
-            repo: session.target.clone(),
-        };
+        let target = OciTargetArgs::from_target(session.target.as_deref())?;
         let (repo, registry, credentials) = target.authenticated(&auth)?;
         let oci = create_tokio_reqwest_client(
             &registry,

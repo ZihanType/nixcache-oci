@@ -508,7 +508,7 @@ async fn execute(operation: Publication, ctx: &Inputs) -> Result<()> {
         return Err(WorkflowError::Environment);
     }
     let (repo, registry, credentials) = target.oci.authenticated(&target.auth)?;
-    let session = &Run::new(ctx, target.oci.repo.clone(), None)?;
+    let session = &Run::new(ctx, Some(repo.clone()), None)?;
     session.key()?;
     let key = ctx.public_key()?.to_owned();
     let recover = matches!(operation, Publication::Recover { .. });

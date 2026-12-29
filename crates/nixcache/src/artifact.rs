@@ -28,7 +28,11 @@ use serde_json::to_vec;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::{inputs::Inputs, options::AuthTokenArgs, receipt::Submission};
+use crate::{
+    inputs::{ArtifactSource, Inputs},
+    options::AuthTokenArgs,
+    receipt::Submission,
+};
 
 #[derive(Debug, Error)]
 pub enum ArtifactError {
@@ -234,7 +238,7 @@ impl<'a> Run<'a> {
         target: Option<String>,
         system: Option<SystemArch>,
     ) -> Result<Self> {
-        let key = if inputs.artifact_key_file.is_some() || inputs.artifact_key_stored {
+        let key = if !matches!(inputs.artifact_key, ArtifactSource::Unspecified) {
             Some(keys::selected(inputs, None, false)?)
         } else {
             None

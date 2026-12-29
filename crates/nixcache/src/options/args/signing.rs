@@ -12,10 +12,7 @@ pub struct SigningKeyArgs {
 impl SigningKeyArgs {
     /// 解析签名密钥文件路径
     pub fn resolve_signing_key_file(&self) -> Option<PathBuf> {
-        self.signing_key_file
-            .as_deref()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(PathBuf::from)
+        self.signing_key_file.clone()
     }
 
     /// 解析为字符串形式（用于向下游传递）

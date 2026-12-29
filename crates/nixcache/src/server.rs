@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
     fs::File,
-    net::SocketAddr,
     num::NonZeroU32,
     path::{Path, PathBuf},
     time::Duration,
@@ -18,8 +17,7 @@ use crate::{
     BuilderError,
     inputs::Inputs,
     options::{
-        AuthTokenArgs, CachePolicyArgs, DEFAULT_SERVER_LISTEN, DEFAULT_SERVER_PORT, OciTargetArgs,
-        ServerBindArgs,
+        AuthTokenArgs, CachePolicyArgs, DEFAULT_SERVER_LISTEN, OciTargetArgs, ServerBindArgs,
     },
 };
 
@@ -215,7 +213,7 @@ pub async fn list_index(
     ctx: &Inputs,
 ) -> Result<HashMap<StoreHash, IndexEntry>, BuilderError> {
     let key = ctx.public_key()?.to_owned();
-    let credentials = if !auth.github_token_stored {
+    let credentials = if !auth.stored() {
         auth.resolve_credentials()?
     } else {
         personal::stored(repo, non_interactive)?.credentials()
@@ -227,7 +225,7 @@ pub async fn list_index(
 pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
     let directory = args.directory()?;
     #[cfg(unix)]
-    if args.signing_key_stdin && args.auth.github_token_stdin {
+    if args.signing_key_stdin && args.auth.pipe() {
         return Err(ProxyError::DuplicateStdin);
     }
     let pinned = args
@@ -237,22 +235,20 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
         .transpose()
         .map_err(|_| ProxyIndexError::Integrity)?;
     let (repo, registry) = args.oci.resolve()?;
-    let (listen, port) = args
-        .bind
-        .resolve(DEFAULT_SERVER_LISTEN, DEFAULT_SERVER_PORT);
-    if args.personal && (listen != DEFAULT_SERVER_LISTEN || port == 0) {
+    let addr = args.bind.socket_addr();
+    let port = addr.port();
+    if args.personal && (addr.ip() != DEFAULT_SERVER_LISTEN || port == 0) {
         return Err(ProxyError::PersonalAddress);
     }
-    let addr: SocketAddr = format!("{listen}:{port}").parse()?;
     let listener = TcpListener::bind(addr).await.map_err(ProxyError::Bind)?;
     let index_dir = args
         .personal
         .then(|| personal::directory(&repo))
         .transpose()?;
     let key = ctx.public_key()?.to_owned();
-    let credentials = if args.personal && args.auth.github_token_stored {
+    let credentials = if args.personal && args.auth.stored() {
         personal::stored(&repo, args.non_interactive)?.credentials()
-    } else if args.personal && args.auth.github_token_stdin {
+    } else if args.personal && args.auth.pipe() {
         personal::from_pipe()?.credentials()
     } else {
         args.auth.resolve_credentials()?

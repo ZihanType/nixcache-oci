@@ -5,14 +5,14 @@ use std::{
     process::Command,
 };
 
-use clap::Args;
+use clap::{Args, Error, error::ErrorKind};
 use nixcache_ghcr::RegistryCredentials;
 use zeroize::Zeroizing;
 
 use crate::options::CliError;
 
-#[derive(Args, Clone, Debug, Default)]
-pub struct AuthTokenArgs {
+#[derive(Args)]
+struct TokenFields {
     /// GHCR 令牌交换使用的用户名
     #[arg(long)]
     pub registry_username: Option<String>,
@@ -27,19 +27,82 @@ pub struct AuthTokenArgs {
     pub github_token_stored: bool,
 }
 
+#[derive(Clone, Debug)]
+enum TokenSource {
+    File(PathBuf),
+    Pipe,
+    Stored,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AuthTokenArgs {
+    source: Option<TokenSource>,
+    registry_username: Option<String>,
+}
+
+parsed_args!(AuthTokenArgs, TokenFields);
+
+impl TryFrom<TokenFields> for AuthTokenArgs {
+    type Error = Error;
+    fn try_from(raw: TokenFields) -> Result<Self, Error> {
+        let source = match (
+            raw.github_token_file,
+            raw.github_token_stdin,
+            raw.github_token_stored,
+        ) {
+            (Some(path), false, false) => Some(TokenSource::File(path)),
+            (None, true, false) => Some(TokenSource::Pipe),
+            (None, false, true) => Some(TokenSource::Stored),
+            (None, false, false) => None,
+            _ => {
+                return Err(Error::raw(
+                    ErrorKind::ArgumentConflict,
+                    "只能选择一种 GitHub 令牌来源",
+                ));
+            }
+        };
+        if raw.registry_username.as_deref().is_some_and(|name| {
+            name.is_empty()
+                || name.contains([':', '\r', '\n'])
+                || name.contains(char::is_whitespace)
+                || name.contains(char::is_control)
+        }) {
+            return Err(Error::raw(ErrorKind::InvalidValue, "无效的仓库用户名"));
+        }
+        Ok(Self {
+            source,
+            registry_username: raw.registry_username,
+        })
+    }
+}
 impl AuthTokenArgs {
+    pub(crate) fn stored(&self) -> bool {
+        matches!(self.source, Some(TokenSource::Stored))
+    }
+    pub(crate) fn pipe(&self) -> bool {
+        matches!(self.source, Some(TokenSource::Pipe))
+    }
+
     pub fn resolve_token(&self) -> Result<Zeroizing<String>, CliError> {
-        let raw = if let Some(path) = &self.github_token_file {
-            Zeroizing::new(fs::read_to_string(path).map_err(CliError::TokenFile)?)
-        } else if self.github_token_stdin && !io::stdin().is_terminal() {
-            let mut line = Zeroizing::new(String::new());
-            io::stdin().read_line(&mut line)?;
-            line
-        } else {
-            return Err(CliError::MissingToken);
+        let raw = match &self.source {
+            Some(TokenSource::File(path)) => {
+                Zeroizing::new(fs::read_to_string(path).map_err(CliError::TokenFile)?)
+            }
+            Some(TokenSource::Pipe) if !io::stdin().is_terminal() => {
+                let mut line = Zeroizing::new(String::new());
+                io::stdin().read_line(&mut line)?;
+                line
+            }
+            Some(TokenSource::Pipe | TokenSource::Stored) | None => {
+                return Err(CliError::MissingToken);
+            }
         };
         let token = raw.trim();
-        if token.is_empty() || token.contains(char::is_whitespace) || token.starts_with("nco1_") {
+        if token.is_empty()
+            || token.contains(char::is_whitespace)
+            || token.contains(char::is_control)
+            || token.starts_with("nco1_")
+        {
             return Err(CliError::TokenSyntax);
         }
         Ok(Zeroizing::new(token.to_owned()))

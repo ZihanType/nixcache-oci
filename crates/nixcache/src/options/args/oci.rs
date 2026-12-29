@@ -2,20 +2,27 @@
 use crate::fixtures;
 
 use clap::Args;
-use nixcache_ghcr::{RegistryCredentials, canonical_repository};
+use nixcache_ghcr::{OciError, RegistryCredentials, canonical_repository};
 
 #[cfg(not(feature = "test-ghcr"))]
 use nixcache_ghcr::GHCR_HOST;
 
 use crate::options::{AuthTokenArgs, CliError};
 
-#[derive(Args, Debug, Clone, Default)]
+#[derive(Args, Debug, Clone)]
 pub struct OciTargetArgs {
-    #[arg(long, required = true, help = "GitHub repository (owner/repo)")]
-    pub repo: Option<String>,
+    #[arg(long, value_parser=canonical_repository, help = "GitHub repository (owner/repo)")]
+    repo: String,
 }
 
 impl OciTargetArgs {
+    pub(crate) fn from_target(target: Option<&str>) -> Result<Self, CliError> {
+        let raw = target.ok_or(OciError::InvalidRepository)?;
+        Ok(Self {
+            repo: canonical_repository(raw)?,
+        })
+    }
+
     pub fn authenticated(
         &self,
         auth: &AuthTokenArgs,
@@ -25,8 +32,7 @@ impl OciTargetArgs {
     }
 
     pub fn resolve(&self) -> Result<(String, String), CliError> {
-        let repo = canonical_repository(self.repo.as_deref().unwrap_or_default())?;
-        Ok((repo, registry_host()?))
+        Ok((self.repo.clone(), registry_host()?))
     }
 }
 
@@ -52,15 +58,13 @@ mod tests {
     fn resolves_github_repository() {
         #[cfg(not(feature = "test-ghcr"))]
         {
-            let args = OciTargetArgs {
-                repo: Some("Team/Nix-Cache".into()),
-            };
+            let args = OciTargetArgs::from_target(Some("Team/Nix-Cache")).unwrap();
             assert_eq!(
                 args.resolve().unwrap(),
                 ("team/nix-cache".into(), "ghcr.io".into())
             );
         }
-        assert!(OciTargetArgs::default().resolve().is_err());
+        assert!(OciTargetArgs::from_target(None).is_err());
         for repo in [
             "",
             "team",
@@ -71,13 +75,7 @@ mod tests {
             "team/name?tag",
             "team/..",
         ] {
-            assert!(
-                OciTargetArgs {
-                    repo: Some(repo.to_owned())
-                }
-                .resolve()
-                .is_err()
-            );
+            assert!(OciTargetArgs::from_target(Some(repo)).is_err());
         }
     }
 }

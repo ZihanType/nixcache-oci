@@ -17,7 +17,7 @@ pub enum OutputFormat {
 }
 
 /// 构建缓存查询与列表参数组
-#[derive(Args, Debug, Clone, Default)]
+#[derive(Args, Debug, Clone)]
 pub struct ListArgs {
     #[command(flatten)]
     pub oci: OciTargetArgs,

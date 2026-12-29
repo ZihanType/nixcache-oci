@@ -5,13 +5,12 @@ use mimalloc::MiMalloc;
 use nixcache::{
     BuilderError,
     artifact::{self, ArtifactError},
-    cli::{Cli, Commands},
+    cli::{Cli, Commands, Deletion},
     init::{self, check_scheduling, initialize_cache},
     inventory::{self, probe},
     list::run_list,
     metrics,
     options::CliError,
-    options::OciTargetArgs,
     rebuild, report,
     retention::run_retained_gc,
     round, server,
@@ -220,41 +219,40 @@ async fn run() -> Result<(), AppError> {
         Commands::List(args) => {
             let (repo, registry) = args.oci.resolve()?;
 
-            if let Err(e) = run_list(&args, &repo, &registry, ctx).await {
-                eprintln!("Cache list failed: {}", e);
-                process::exit(1);
-            }
+            run_list(&args, &repo, &registry, ctx).await?;
         }
 
         Commands::Gc(args) => run_retained_gc(&args, ctx).await?,
         Commands::DeletePackage {
-            repo,
+            oci,
             auth,
-            confirm,
-            dry_run,
+            operation,
         } => {
-            let (repo, registry) = OciTargetArgs { repo: Some(repo) }.resolve()?;
+            let (repo, registry) = oci.resolve()?;
             let oci = create_tokio_reqwest_client(
                 &registry,
                 &repo,
                 auth.resolve_credentials()?,
-                !dry_run,
+                matches!(operation, Deletion::Confirm(_)),
                 ctx.transport(),
             )?;
-            if dry_run {
-                let preview = oci.deletion().preview_package().await?;
-                if env::var_os("GITHUB_ACTIONS").is_some() {
-                    // 标签可能包含私有归档的摘要。工作流只能展示统计。
-                    println!("{preview}");
-                } else {
-                    println!("{}", to_string_pretty(&preview)?);
+            match operation {
+                Deletion::Preview => {
+                    let preview = oci.deletion().preview_package().await?;
+                    if env::var_os("GITHUB_ACTIONS").is_some() {
+                        // 标签可能包含私有归档的摘要。工作流只能展示统计。
+                        println!("{preview}");
+                    } else {
+                        println!("{}", to_string_pretty(&preview)?);
+                    }
+                    write_package_deletion_summary(Some(&preview)).await;
                 }
-                write_package_deletion_summary(Some(&preview)).await;
-            } else if let Some(confirmation) = confirm {
-                if oci.deletion().delete_entire_package(&confirmation).await? {
-                    write_package_deletion_summary(None).await;
-                } else {
-                    println!("缓存包为空，已跳过删除。");
+                Deletion::Confirm(confirmation) => {
+                    if oci.deletion().delete_entire_package(&confirmation).await? {
+                        write_package_deletion_summary(None).await;
+                    } else {
+                        println!("缓存包为空，已跳过删除。");
+                    }
                 }
             }
         }

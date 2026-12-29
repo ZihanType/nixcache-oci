@@ -1,7 +1,7 @@
 use nixcache_core::SystemArch;
 use std::{num::NonZeroUsize, path::PathBuf};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Error, Parser, Subcommand, error::ErrorKind};
 
 mod gc;
 pub use gc::GcArgs;
@@ -10,7 +10,7 @@ pub(crate) use gc::{DeletionLimit, GcOperation, GcPolicy, GcReportFormat};
 use crate::{
     artifact::Artifact,
     inputs::Inputs,
-    options::{AuthTokenArgs, ListArgs, OciTargetArgs, tool_version},
+    options::{AuthTokenArgs, ListArgs, OciTargetArgs, args::parsed_args, tool_version},
     report::ReportArgs,
     round::Publication,
     server,
@@ -167,15 +167,46 @@ pub enum Commands {
     Gc(GcArgs),
     /// 销毁指定缓存包。用 --dry-run 核对目标及全部版本，再单独传入本次预览的 confirmation
     DeletePackage {
-        #[arg(long)]
-        repo: String,
+        #[command(flatten)]
+        oci: OciTargetArgs,
         #[command(flatten)]
         auth: AuthTokenArgs,
-        #[arg(long, required_unless_present = "dry_run", conflicts_with = "dry_run")]
-        confirm: Option<String>,
-        #[arg(long)]
-        dry_run: bool,
+        #[command(flatten)]
+        operation: Deletion,
     },
+}
+
+#[derive(Debug)]
+pub enum Deletion {
+    Preview,
+    Confirm(String),
+}
+
+#[derive(Args)]
+struct DeletionFields {
+    #[arg(long, required_unless_present = "dry_run", conflicts_with = "dry_run")]
+    confirm: Option<String>,
+    #[arg(long)]
+    dry_run: bool,
+}
+
+parsed_args!(Deletion, DeletionFields);
+impl TryFrom<DeletionFields> for Deletion {
+    type Error = Error;
+    fn try_from(raw: DeletionFields) -> Result<Self, Error> {
+        match (raw.dry_run, raw.confirm) {
+            (true, None) => Ok(Self::Preview),
+            (false, Some(value)) => Ok(Self::Confirm(value)),
+            (true, Some(_)) => Err(Error::raw(
+                ErrorKind::ArgumentConflict,
+                "预览不能同时确认删除",
+            )),
+            (false, None) => Err(Error::raw(
+                ErrorKind::MissingRequiredArgument,
+                "需要 --dry-run 或 --confirm",
+            )),
+        }
+    }
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -190,6 +221,43 @@ pub struct ReadArgs {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn conflicting_inputs_and_empty_file_names_never_select_a_source() {
+        for flags in [
+            &["--github-token-stdin", "--github-token-stored"][..],
+            &["--github-token-file", ""],
+            &["--artifact-key-file", "key", "--artifact-key-stored"],
+            &["--artifact-key-file", ""],
+            &["--registry-username", "bad:name"],
+            &["--patterns", " "],
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    ["nixcache", "list", "--repo", "team/repo"]
+                        .into_iter()
+                        .chain(flags.iter().copied())
+                )
+                .is_err(),
+                "{flags:?}"
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "nixcache",
+                "proxy",
+                "--repo",
+                "team/repo",
+                "--build-targets",
+                "t",
+                "--build-session",
+                "s",
+                "--signing-key-file",
+                ""
+            ])
+            .is_err()
+        );
+    }
+
     use clap::CommandFactory;
 
     use super::*;
