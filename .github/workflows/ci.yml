@@ -47,6 +47,8 @@ jobs:
 
       - name: Clippy Linter Check
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: 核对原始数据不能进入已核实的业务接口
+        run: python3 test/test-domain-boundaries.py
 
       - name: 运行 ShellCheck
         run: shellcheck test/*.sh actions/*.sh actions/*/*.sh scripts/*.sh

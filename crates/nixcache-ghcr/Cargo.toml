@@ -50,5 +50,5 @@ loom = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 static_assertions = { workspace = true }
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nixcache_loom)'] }
+[lints]
+workspace = true

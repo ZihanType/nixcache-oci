@@ -12,3 +12,6 @@ strum = { workspace = true, features = ["std", "derive"] }
 thiserror = { workspace = true, features = ["std"] }
 sha2 = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

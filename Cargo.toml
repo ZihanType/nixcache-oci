@@ -6,6 +6,10 @@ members = [
   "crates/nixcache-ghcr",
 ]
 
+[workspace.lints.rust]
+unused_must_use = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nixcache_loom)'] }
+
 [workspace.dependencies]
 nixcache-core = { path = "crates/nixcache-core", default-features = false }
 nixcache-ghcr = { path = "crates/nixcache-ghcr", default-features = false }

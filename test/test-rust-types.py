@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import re
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 JSON = ROOT / "crates/nixcache-core/src/json.rs"
@@ -18,6 +19,13 @@ DECODER = r"serde_json::(?:\{[^}]*\b)?(?:from_reader|from_str|from_slice|Deseria
 
 
 def violations():
+    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
+    if workspace.get("lints", {}).get("rust", {}).get("unused_must_use") != "deny":
+        yield "工作区编译必须拒绝未使用的解析结果"
+    for member in workspace["members"]:
+        manifest = tomllib.loads((ROOT / member / "Cargo.toml").read_text())
+        if not manifest.get("lints", {}).get("workspace"):
+            yield f"{member} 未继承工作区编译检查"
     for path in sorted((ROOT / "crates").rglob("*.rs")):
         text = path.read_text()
         rules = RULES.copy()
