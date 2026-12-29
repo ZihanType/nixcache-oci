@@ -11,25 +11,13 @@ use crossbeam_queue::SegQueue;
 use futures_util::stream::BoxStream;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use scc::HashMap as SccHashMap;
-use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
 use crate::{
+    ContentDigest,
     error::TransportError,
     transport::{OciTransport, check_content_length, collect_limited},
 };
-
-fn mock_sha256(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let hash = hasher.finalize();
-    format!(
-        "sha256:{}",
-        hash.iter()
-            .map(|b| format!("{:02x}", b))
-            .collect::<String>()
-    )
-}
 
 fn extract_digest_param(url: &str) -> Option<String> {
     url.split('?').nth(1).and_then(|query| {
@@ -116,8 +104,7 @@ impl MockRouterTransport {
     }
 
     pub fn add_route(&self, method: &str, url_suffix: &str, resp: MockResponse) {
-        let _ = self
-            .responses
+        self.responses
             .upsert_sync((method.to_string(), url_suffix.to_string()), resp);
     }
 
@@ -416,7 +403,7 @@ impl OciTransport for MockRouterTransport {
         });
 
         if let Some(digest) = extract_digest_param(url) {
-            let _ = self.stored_blobs.upsert_sync(digest, body.clone());
+            self.stored_blobs.upsert_sync(digest, body.clone());
         }
 
         let path = url.split_once('?').map(|(p, _)| p).unwrap_or(url);
@@ -424,8 +411,7 @@ impl OciTransport for MockRouterTransport {
         if let Some(idx) = path.rfind("/blobs/") {
             let digest = &path[idx + 7..];
             if digest.starts_with("sha256:") {
-                let _ = self
-                    .stored_blobs
+                self.stored_blobs
                     .upsert_sync(digest.to_string(), body.clone());
             }
         }
@@ -433,13 +419,11 @@ impl OciTransport for MockRouterTransport {
         if let Some(idx) = path.rfind("/manifests/") {
             let tag = &path[idx + 11..];
 
-            let digest = mock_sha256(&body);
-            let _ = self
-                .stored_manifests
+            let digest = ContentDigest::from_bytes(&body).to_string();
+            self.stored_manifests
                 .upsert_sync(tag.to_string(), (body.clone(), digest.clone()));
-            let _ = self
-                .stored_manifests
-                .upsert_sync(digest, (body.clone(), mock_sha256(&body)));
+            self.stored_manifests
+                .upsert_sync(digest.clone(), (body.clone(), digest));
         }
 
         let mut found = None;

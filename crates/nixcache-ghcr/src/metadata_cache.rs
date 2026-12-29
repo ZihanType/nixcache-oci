@@ -46,6 +46,12 @@ enum CacheError {
     },
     #[error("元数据缓存路径没有父目录")]
     NoParent,
+    #[error("缓存写入失败且无法清理临时文件，写入错误 {write}，清理错误 {cleanup}")]
+    Cleanup {
+        #[source]
+        write: io::Error,
+        cleanup: io::Error,
+    },
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -196,10 +202,13 @@ impl MetadataDiskCache {
             fs::rename(&temporary, &path).await
         }
         .await;
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary).await;
+        if let Err(write) = result {
+            return match fs::remove_file(&temporary).await {
+                Ok(()) => Err(CacheError::Io(write)),
+                Err(cleanup) => Err(CacheError::Cleanup { write, cleanup }),
+            };
         }
-        result.map_err(CacheError::Io)
+        Ok(())
     }
 
     pub(super) async fn write(&self, key: &str, digest: &ContentDigest, bytes: Bytes) {
