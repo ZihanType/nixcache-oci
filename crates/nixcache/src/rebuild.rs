@@ -276,10 +276,11 @@ fn renew(
     hidden: &HashSet<StoreHash>,
     now: UtcDateTime,
 ) -> Result<(), BuilderError> {
-    ledger.updated = Timestamp::precise(now)?;
-    ledger.rebuilt_at = Some(ledger.updated.clone());
+    let batch = Timestamp::precise(now)?;
+    ledger.updated = batch.clone();
+    ledger.rebuilt_at = Some(batch.clone());
     for (hash, entry) in entries {
-        ledger.uploads.insert(hash.clone(), ledger.updated.clone());
+        ledger.uploads.insert(hash.clone(), batch.clone());
         ledger.manifests.insert(
             entry
                 .manifest
@@ -297,7 +298,7 @@ fn renew(
             )?,
         );
     }
-    ledger.track_publication();
+    ledger.track_publication(batch);
     check_ledger_and_references(ledger, entries)?;
     if !entries
         .iter()

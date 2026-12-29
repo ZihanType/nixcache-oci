@@ -415,7 +415,6 @@ impl Production {
             observed,
             now,
         )?;
-        ledger.track_publication();
         let selected = observed
             .iter()
             .map(|hash| {

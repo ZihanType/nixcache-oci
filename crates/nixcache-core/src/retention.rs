@@ -515,15 +515,13 @@ impl UploadLedgerDraft {
     }
 
     /// 仅发布和重建登记批次。已被更新覆盖的时间无需追踪，避免随历史提交数增长。
-    pub fn track_publication(&mut self) {
+    pub fn track_publication(&mut self, batch: Timestamp) {
         let referenced = self
             .uploads
             .values()
             .chain(&self.rebuilt_at)
             .collect::<HashSet<_>>();
-        self.pending_commits
-            .entry(self.updated.clone())
-            .or_insert(None);
+        self.pending_commits.entry(batch).or_insert(None);
         self.pending_commits.retain(|at, _| referenced.contains(at));
     }
 
@@ -558,7 +556,7 @@ impl UploadLedgerDraft {
         observed: &HashSet<StoreHash>,
         now: UtcDateTime,
     ) -> Result<(), CoreError> {
-        let updated = Timestamp::precise(now)?;
+        let batch = Timestamp::precise(now)?;
         let mut graph: HashMap<StoreHash, HashSet<StoreHash>> = HashMap::new();
         for (hash, entry) in entries {
             if entry.narinfo_meta.store_path.hash() != hash {
@@ -595,12 +593,14 @@ impl UploadLedgerDraft {
                 .get(&hash)
                 .is_none_or(|value| value.utc() < now)
             {
-                self.uploads.insert(hash, updated.clone());
+                self.uploads.insert(hash, batch.clone());
             }
         }
         if self.updated.utc() < now {
-            self.updated = updated;
+            self.updated = batch.clone();
         }
+        // 维护检查点可能比本批冻结时间更晚。按实际写入 uploads 的时间关联服务端提交。
+        self.track_publication(batch);
         Ok(())
     }
 
@@ -828,6 +828,43 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn earlier_publication_after_gc_keeps_the_batch_until_server_confirmation() {
+        use std::slice::from_ref;
+        let first = entry(1, &[]);
+        let mut draft = ledger(from_ref(&first));
+        draft.uploads.clear();
+        draft.updated = Timestamp::precise(time(5)).unwrap();
+        let at = Timestamp::precise(time(1)).unwrap();
+        draft
+            .refresh_closure([(&first.0, &first.1)], &HashSet::from([hash(1)]), at.utc())
+            .unwrap();
+        assert_eq!(draft.updated.utc(), time(5));
+        assert_eq!(draft.uploads[&hash(1)], at);
+        assert_eq!(draft.pending_commits.get(&at), Some(&None));
+
+        // 冻结清单在写入时绑定当前批次，后续发布把它转为历史清单，直到 GC 读取服务端时间。
+        draft.updated = at.clone();
+        let mut next = draft.finish().unwrap().into_draft();
+        let digest = NarDigest::new_sha256(&"a".repeat(64)).unwrap();
+        *next.pending_commits.get_mut(&at).unwrap() = Some(digest.clone());
+        next.history.insert(digest.clone());
+        let second = entry(2, &[]);
+        next.manifests.extend(ledger(from_ref(&second)).manifests);
+        next.refresh_closure(
+            [(&first.0, &first.1), (&second.0, &second.1)],
+            &HashSet::from([hash(2)]),
+            time(1) + SignedDuration::MINUTE * 10,
+        )
+        .unwrap();
+        let committed = next.finish().unwrap();
+        assert_eq!(committed.pending_commits[&at].as_ref(), Some(&digest));
+        assert_eq!(
+            committed.pending_commits.get(&committed.updated),
+            Some(&None)
+        );
     }
 
     #[test]
