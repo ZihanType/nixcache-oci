@@ -129,16 +129,13 @@ impl Production {
         let mut changed = BTreeSet::new();
         let mut restored = HashSet::new();
         for uploaded in uploads {
-            let hash = uploaded.store_hash;
-            let mut entry = uploaded.index_entry;
+            let hash = uploaded.store_hash().clone();
+            let manifest_digest = uploaded.manifest_digest().clone();
+            let file_size = uploaded.file_size();
+            let mut entry = uploaded.into_entry();
+            // 导出或回执取证后仍需按本次发布的目标包和信任根确认。
             verify_entry(oci, &hash, &entry, key)?;
-            if !observed.contains(&hash)
-                || entry.narinfo_meta.file_size != Some(uploaded.file_size)
-                || entry
-                    .manifest
-                    .as_ref()
-                    .is_none_or(|m| m.digest != uploaded.manifest_digest)
-            {
+            if !observed.contains(&hash) {
                 return Err(BuilderError::Production(ProductionError::UploadMismatch));
             }
             if let Some(proof) = ledger.missing_content.remove(&hash)
@@ -172,17 +169,17 @@ impl Production {
                     .retired_paths
                     .insert(old.digest.clone(), existing.narinfo_meta.store_path.clone());
             }
-            let artifact = ManagedArchive::try_new(entry.nar_digest.clone(), uploaded.file_size)?;
+            let artifact = ManagedArchive::try_new(entry.nar_digest.clone(), file_size)?;
             if ledger
                 .manifests
-                .insert(uploaded.manifest_digest.clone(), artifact.clone())
+                .insert(manifest_digest.clone(), artifact.clone())
                 .is_some_and(|old| old != artifact)
             {
                 return Err(BuilderError::Production(
                     ProductionError::SharedArchiveConflict,
                 ));
             }
-            ledger.retired_paths.remove(&uploaded.manifest_digest);
+            ledger.retired_paths.remove(&manifest_digest);
             dirty.insert(hash.shard_id());
             changed.insert(hash.clone());
             ledger.unverified.remove(&hash);
@@ -673,17 +670,15 @@ pub async fn fixture(
         }
         observed.insert(hash);
     }
-    let config = ParallelExportConfig {
-        system: system.map_or_else(SystemArch::detect_current, SystemArch::parse_strict)?,
+    let mut config = ParallelExportConfig::try_new(
+        system.map_or_else(SystemArch::detect_current, SystemArch::parse_strict)?,
         signing_key_file,
-        strict: true,
-        origin: None,
-        concurrency: ParallelExportConfig::default_concurrency(),
-    };
+    )?;
+    config.strict = true;
     let report =
         ParallelExporter::export_and_upload_paths_with_preinfo(&added, oci, &config).await?;
     let plan = snapshot
-        .prepare(oci, report.successful, &observed, official)
+        .prepare(oci, report.into_successful(), &observed, official)
         .await?;
     if !prepare_only {
         plan.commit(oci).await?;

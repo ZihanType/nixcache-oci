@@ -1,6 +1,7 @@
 use crate::error::NixCommand;
 use std::{
     io,
+    num::{NonZeroU64, NonZeroUsize},
     path::Path,
     process::Stdio,
     sync::Arc,
@@ -185,9 +186,9 @@ where
 #[derive(Clone, Debug)]
 pub struct ParallelExportConfig {
     /// 最大并发导出任务数
-    pub concurrency: usize,
+    pub concurrency: NonZeroUsize,
     /// 签名私钥文件路径
-    pub signing_key_file: Option<String>,
+    signing_key_file: Option<String>,
     /// 是否在遇到单个产物导出失败时立即中止退出
     pub strict: bool,
     /// 目标平台系统架构
@@ -206,34 +207,119 @@ impl ParallelExportConfig {
         }
     }
 
-    pub fn default_adaptive() -> Result<Self, BuilderError> {
+    pub fn try_new(
+        system: SystemArch,
+        signing_key_file: Option<String>,
+    ) -> Result<Self, ExportError> {
+        if signing_key_file.as_ref().is_some_and(String::is_empty) {
+            return Err(ExportError::MissingKey);
+        }
         Ok(Self {
-            concurrency: Self::default_concurrency(),
-            signing_key_file: None,
+            concurrency: NonZeroUsize::new(Self::default_concurrency())
+                .expect("各 CPU 分档均大于零"),
+            signing_key_file,
             strict: false,
-            system: SystemArch::detect_current()?,
+            system,
             origin: None,
         })
     }
+
+    pub fn default_adaptive() -> Result<Self, BuilderError> {
+        Ok(Self::try_new(SystemArch::detect_current()?, None)?)
+    }
 }
 
-/// 单个 Store Path 导出上传完成后的元数据
+/// 导出结果的路径、清单和大小只能从同一份已验签的条目取得。
+///
+/// ```compile_fail
+/// use nixcache::nix::exporter::ExportedStorePath;
+/// use nixcache_core::IndexEntry;
+/// fn replace(result: &mut ExportedStorePath, other: IndexEntry) {
+///     result.index_entry = other;
+/// }
+/// ```
+#[must_use]
 #[derive(Clone, Debug)]
 pub struct ExportedStorePath {
-    pub store_hash: StoreHash,
-    pub index_entry: IndexEntry,
-    /// 从 GHCR 已读回并核实归档绑定的受控清单。
-    pub manifest_digest: NarDigest,
-    pub file_size: u64,
+    store_hash: StoreHash,
+    index_entry: IndexEntry,
+    manifest_digest: NarDigest,
+    file_size: NonZeroU64,
 }
 
-/// 并行导出总览报告
+impl ExportedStorePath {
+    pub(crate) fn verify<T: OciTransport + Clone>(
+        client: &OciClient<T>,
+        index_entry: IndexEntry,
+        key: &str,
+    ) -> Result<Self, BuilderError> {
+        let store_hash = client.paths().verify(&index_entry, key)?;
+        let manifest_digest = index_entry
+            .manifest
+            .as_ref()
+            .ok_or(ExportError::MissingDigest)?
+            .digest
+            .clone();
+        let file_size = index_entry
+            .narinfo_meta
+            .file_size
+            .and_then(NonZeroU64::new)
+            .ok_or(ExportError::MissingSize)?;
+        Ok(Self {
+            store_hash,
+            index_entry,
+            manifest_digest,
+            file_size,
+        })
+    }
+
+    pub fn store_hash(&self) -> &StoreHash {
+        &self.store_hash
+    }
+
+    pub fn entry(&self) -> &IndexEntry {
+        &self.index_entry
+    }
+
+    pub fn manifest_digest(&self) -> &NarDigest {
+        &self.manifest_digest
+    }
+
+    pub fn file_size(&self) -> u64 {
+        self.file_size.get()
+    }
+
+    pub fn into_entry(self) -> IndexEntry {
+        self.index_entry
+    }
+}
+
+/// 并行导出总览报告。由协调器按实际发送情况统计，调用方不能单独改写汇总。
+#[must_use]
 #[derive(Debug, Default)]
 pub struct ParallelExportReport {
-    pub successful: Vec<ExportedStorePath>,
-    pub failed: Vec<(String, BuilderError)>,
-    pub total_bytes_uploaded: u64,
-    pub elapsed: Duration,
+    successful: Vec<ExportedStorePath>,
+    failed: Vec<(String, BuilderError)>,
+    total_bytes_uploaded: u128,
+    elapsed: Duration,
+}
+
+impl ParallelExportReport {
+    pub fn successful(&self) -> &[ExportedStorePath] {
+        &self.successful
+    }
+    pub fn into_successful(self) -> Vec<ExportedStorePath> {
+        self.successful
+    }
+    pub fn failed(&self) -> &[(String, BuilderError)] {
+        &self.failed
+    }
+    pub fn total_bytes_uploaded(&self) -> u128 {
+        self.total_bytes_uploaded
+    }
+    pub fn elapsed(&self) -> Duration {
+        self.elapsed
+    }
 }
 
 /// 高性能无盘流式并行 Export 协调器
@@ -250,7 +336,7 @@ impl ParallelExporter {
             return Ok(ParallelExportReport::default());
         }
 
-        let items = Self::batch_fetch_path_infos_typed(paths, 128).await?;
+        let items = Self::batch_fetch_path_infos_typed(paths, super::STORE_PATH_BATCH_SIZE).await?;
 
         // 只在内存签署已核实的内容，不修改 Store 签名。
         Self::export_and_upload_paths_with_preinfo(&items, oci_client, config).await
@@ -280,7 +366,7 @@ impl ParallelExporter {
             .ok_or(BuilderError::Export(ExportError::MissingKey))?;
         let signer = PathSigner::load(key_file).await?;
 
-        let concurrency = config.concurrency.max(1);
+        let concurrency = config.concurrency.get();
         let items_stream = stream::iter(items.iter().cloned().map(|item| {
             let oci_client = oci_client.clone();
             let signer = &signer;
@@ -314,7 +400,7 @@ impl ParallelExporter {
                         exported.index_entry.name, exported.file_size
                     );
                     if sent {
-                        report.total_bytes_uploaded += exported.file_size;
+                        report.total_bytes_uploaded += u128::from(exported.file_size());
                     }
                     report.successful.push(exported);
                 }
@@ -346,7 +432,9 @@ impl ParallelExporter {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let bsize = if batch_size == 0 { 128 } else { batch_size };
+        let bsize = NonZeroUsize::new(batch_size)
+            .ok_or(ExportError::BatchSize)?
+            .get();
         info!(
             "Batch querying typed path-info for {} paths (batch size: {})",
             paths.len(),
@@ -392,23 +480,9 @@ impl ParallelExporter {
         attempts.stage = Step::Export;
         let expected = content(item)?;
         let store_path = &item.path;
-        let file_name = Path::new(store_path)
-            .file_name()
-            .and_then(|n| n.to_str())
+        let hash = item
+            .store_hash()
             .ok_or_else(|| NarInfoParseError::InvalidStorePath(store_path.clone()))?;
-
-        if file_name.len() < 32 {
-            return Err(NarInfoParseError::InvalidStorePath(format!(
-                "Path name too short: {}",
-                file_name
-            ))
-            .into());
-        }
-        let hash = &file_name[..32];
-        let store_hash = StoreHash::parse(hash)?;
-        if !file_name[32..].starts_with('-') {
-            return Err(NarInfoParseError::InvalidStorePath(store_path.clone()).into());
-        }
 
         // 通过当前 Store 读取已登记路径。直接 dump 宿主文件系统会绕过 NIX_REMOTE。
         let mut dump_proc = Command::new("nix")
@@ -539,19 +613,7 @@ impl ParallelExporter {
                 signer.sign(message)
             })
             .await?;
-        let manifest_digest = index_entry
-            .manifest
-            .as_ref()
-            .ok_or(BuilderError::Export(ExportError::MissingDigest))?
-            .digest
-            .clone();
-
-        Ok(ExportedStorePath {
-            store_hash,
-            index_entry,
-            manifest_digest,
-            file_size: nar_size,
-        })
+        ExportedStorePath::verify(oci_client, index_entry, &signer.public_key)
     }
 }
 
@@ -566,10 +628,7 @@ mod tests {
     };
 
     use async_compression::tokio::{bufread::ZstdDecoder, write::ZstdEncoder};
-    use nixcache_core::{
-        IndexEntry, IndexEntryFields, NarDigest, NarInfoFields, NarInfoMeta, OriginMetadata,
-        StoreHash, SystemArch,
-    };
+    use nixcache_core::{OriginMetadata, SystemArch};
     use nixcache_ghcr::create_tokio_reqwest_client;
     use tempfile::tempdir;
     use tokio::{
@@ -579,7 +638,7 @@ mod tests {
     use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
 
     use super::{
-        ExportedStorePath, ParallelExportConfig, ParallelExporter, PathSigner, copy_nar_stream,
+        ParallelExportConfig, ParallelExporter, PathSigner, copy_nar_stream,
         parse_path_info_items_typed,
     };
     use crate::receipt::content;
@@ -642,54 +701,10 @@ mod tests {
     }
 
     #[test]
-    fn test_exported_store_path_structure() {
-        let store_hash = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsw").unwrap();
-        let nar_digest = NarDigest::new_sha256(
-            "1111111111111111111111111111111111111111111111111111111111111111",
-        )
-        .unwrap();
-        let meta = NarInfoMeta::try_from(NarInfoFields {
-            store_path: "/nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-test".to_string(),
-            nar_basename: "s66mzxpvicwk07gjbjfw9izjfa797vsw.nar.zst".to_string(),
-            compression: Some("zstd".to_string()),
-            file_hash: Some(
-                "sha256:1111111111111111111111111111111111111111111111111111111111111111"
-                    .to_string(),
-            ),
-            file_size: Some(100),
-            nar_hash: "sha256:0222222222222222222222222222222222222222222222222222".to_string(),
-            references: vec![],
-            deriver: None,
-            signatures: vec![],
-            ca: None,
-        })
-        .unwrap();
-
-        let index_entry = IndexEntry::try_from(IndexEntryFields {
-            manifest: None,
-            name: "test".to_string(),
-            system: Some(SystemArch::X86_64Linux),
-            narinfo_meta: meta,
-            nar_digest: nar_digest.clone(),
-            nar_size: 200,
-            added: "2026-08-29T00:00:00Z".to_string(),
-            origin: None,
-        })
-        .unwrap();
-
-        let exported = ExportedStorePath {
-            store_hash: store_hash.clone(),
-            index_entry,
-            manifest_digest: NarDigest::new_sha256(&"b".repeat(64)).unwrap(),
-            file_size: 100,
-        };
-
-        assert_eq!(
-            exported.store_hash.as_str(),
-            "s66mzxpvicwk07gjbjfw9izjfa797vsw"
+    fn export_config_rejects_an_explicit_empty_key() {
+        assert!(
+            ParallelExportConfig::try_new(SystemArch::X86_64Linux, Some(String::new())).is_err()
         );
-        assert_eq!(exported.file_size, 100);
-        assert_eq!(exported.index_entry.name, "test");
     }
 
     struct IntermittentPendingReader {
@@ -876,7 +891,7 @@ mod tests {
         )
         .unwrap();
         let config = ParallelExportConfig {
-            concurrency,
+            concurrency: concurrency.try_into().unwrap(),
             signing_key_file: Some(key.to_str().unwrap().into()),
             strict: true,
             system: SystemArch::X86_64Linux,
@@ -892,7 +907,16 @@ mod tests {
             .unwrap();
         assert_eq!(report.successful.len(), paths.len());
         assert!(report.failed.is_empty());
-        assert!(report.total_bytes_uploaded > 0);
+        assert!(report.total_bytes_uploaded() > 0);
+        for exported in report.successful() {
+            let entry = exported.entry();
+            assert_eq!(entry.store_hash().as_ref(), Some(exported.store_hash()));
+            assert_eq!(entry.narinfo_meta.file_size, Some(exported.file_size()));
+            assert_eq!(
+                entry.manifest.as_ref().map(|p| &p.digest),
+                Some(exported.manifest_digest())
+            );
+        }
     }
 
     #[tokio::test]
@@ -915,6 +939,6 @@ mod tests {
             3..=4 => 3,
             _ => 4,
         };
-        assert_eq!(config.concurrency, expected);
+        assert_eq!(config.concurrency.get(), expected);
     }
 }

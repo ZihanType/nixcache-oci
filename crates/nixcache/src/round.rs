@@ -415,16 +415,11 @@ async fn prepare(
         for (hash, candidate) in capture.private {
             observed.insert(hash.clone());
             if candidate.staged {
-                uploads.entry(hash.clone()).or_insert(ExportedStorePath {
-                    store_hash: hash,
-                    manifest_digest: candidate.manifest_digest,
-                    file_size: candidate
-                        .entry
-                        .narinfo_meta
-                        .file_size
-                        .ok_or(WorkflowError::MissingSize)?,
-                    index_entry: candidate.entry,
-                });
+                uploads.entry(hash).or_insert(ExportedStorePath::verify(
+                    oci,
+                    candidate.entry,
+                    key,
+                )?);
             }
         }
         round.receipts.insert(
@@ -481,14 +476,14 @@ fn remaining_isolation(
         if ledger.unverified.remove(hash) {
             ledger
                 .unresolved
-                .remove(&upload.index_entry.narinfo_meta.store_path);
+                .remove(&upload.entry().narinfo_meta.store_path);
         }
         if matches!(
             ledger.isolated.get(hash),
             Some(Isolation::Archive | Isolation::Manifest)
         ) {
             ledger.isolated.remove(hash);
-            restored.insert(&upload.index_entry.nar_digest);
+            restored.insert(&upload.entry().nar_digest);
         }
     }
     ledger.isolated.retain(|hash, reason| {

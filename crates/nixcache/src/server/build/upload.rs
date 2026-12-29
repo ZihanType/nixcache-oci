@@ -298,7 +298,7 @@ impl Uploader {
             Err(_) => return Err(Reject),
         };
         // 导出器已回读正文、两种摘要和路径清单。不能因复用相同 Blob 而遗漏新路径。
-        if !LiveIndex::matches(&exported.index_entry, &expected) {
+        if !LiveIndex::matches(exported.entry(), &expected) {
             return Err(refuse(Cause::new(
                 Stage::PathManifest,
                 ServerCause::ContentConflict,
@@ -306,8 +306,8 @@ impl Uploader {
         }
         Ok(Prepared::Private {
             candidate: Box::new(PrivateCandidate {
-                entry: exported.index_entry,
-                manifest_digest: exported.manifest_digest,
+                manifest_digest: exported.manifest_digest().clone(),
+                entry: exported.into_entry(),
                 staged: true,
             }),
             sent: attempts.sent(),

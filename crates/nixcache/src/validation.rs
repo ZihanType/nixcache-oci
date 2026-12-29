@@ -237,6 +237,10 @@ pub enum ExportError {
     MissingKey,
     #[error("缺少清单摘要")]
     MissingDigest,
+    #[error("缺少有效的压缩大小")]
+    MissingSize,
+    #[error("路径查询批量必须大于零")]
+    BatchSize,
     #[error("Nix 私钥格式错误")]
     PrivateKeyFormat,
     #[error("Nix 私钥长度错误")]
