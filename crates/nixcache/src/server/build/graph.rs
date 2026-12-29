@@ -7,12 +7,12 @@ use std::{
 };
 
 use futures_util::future::join_all;
+use nixcache_core::json::from_slice;
 use nixcache_core::{metadata::BuildIdentity, validate_store_path};
 use serde::{
     Deserialize, Deserializer,
     de::{Error, MapAccess, Visitor},
 };
-use serde_json::from_slice;
 use tokio::{fs::read, process::Command};
 
 use super::{BuildSession, ProxyError, checked};

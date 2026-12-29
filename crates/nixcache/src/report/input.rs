@@ -2,9 +2,10 @@
 use std::{collections::BTreeMap, fs};
 
 use futures_util::{StreamExt, stream};
+use nixcache_core::json::from_slice;
 use nixcache_core::timestamp;
 use serde::Deserialize;
-use serde_json::{Value, from_slice};
+use serde_json::Value;
 use tempfile::tempdir;
 use time::UtcDateTime;
 use tokio::process::Command;

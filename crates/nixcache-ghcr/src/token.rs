@@ -11,6 +11,7 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http::{HeaderMap, HeaderValue};
+use nixcache_core::json::from_slice;
 use nixcache_core::timestamp;
 use serde::Deserialize;
 use sync::{ChallengeKey, FlightOutcome, FlightRegistry, Leader, Waiter};
@@ -255,7 +256,7 @@ impl TokenManager {
             }));
         }
 
-        let response: TokenResponse = serde_json::from_slice(&bytes).map_err(|_| {
+        let response: TokenResponse = from_slice(&bytes).map_err(|_| {
             OciError::Token(TokenError::InvalidResponse {
                 realm: challenge.realm.clone(),
                 details: "invalid JSON token response",

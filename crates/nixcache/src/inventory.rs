@@ -5,12 +5,13 @@ use std::{
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use nixcache_core::json::from_slice;
 use nixcache_core::{SystemArch, timestamp};
 use nixcache_ghcr::{
     ContentDigest, OciClient, OciError, ReqwestTransport, TransportError,
     create_tokio_reqwest_client,
 };
-use serde_json::{Value, from_slice, json, to_vec_pretty};
+use serde_json::{Value, json, to_vec_pretty};
 use time::UtcDateTime;
 use tokio::fs;
 

@@ -1,3 +1,4 @@
+use nixcache_core::json::JsonError;
 use std::{io, num::ParseIntError, process::ExitStatus};
 
 use nixcache_core::{CoreError, TypeError};
@@ -112,7 +113,7 @@ pub enum BuilderError {
     Join(#[from] tokio::task::JoinError),
 
     #[error(transparent)]
-    Json(#[from] serde_json::Error),
+    Json(#[from] JsonError),
 }
 
 impl From<TypeError> for BuilderError {
@@ -124,5 +125,11 @@ impl From<TypeError> for BuilderError {
 impl From<base64::DecodeError> for BuilderError {
     fn from(err: base64::DecodeError) -> Self {
         Self::Signing(SigningError::Base64(err))
+    }
+}
+
+impl From<serde_json::Error> for BuilderError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(JsonError::Encode(error))
     }
 }

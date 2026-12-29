@@ -11,12 +11,13 @@ use std::{
 };
 
 use clap::{Subcommand, ValueEnum};
+use nixcache_core::json::from_slice;
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
     rand::{SecureRandom, SystemRandom},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, from_slice, to_vec};
+use serde_json::{Value, to_vec};
 use zeroize::Zeroizing;
 
 use crate::{inputs::Inputs, options::AuthTokenArgs, receipt::Submission};

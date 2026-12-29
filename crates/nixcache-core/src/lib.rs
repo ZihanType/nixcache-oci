@@ -1,5 +1,6 @@
 pub mod error;
 pub mod filter;
+pub mod json;
 pub mod lookup;
 pub mod metadata;
 pub mod narinfo;

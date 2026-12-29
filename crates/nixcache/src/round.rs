@@ -8,10 +8,11 @@ use std::{
 
 use clap::Subcommand;
 use futures_util::{StreamExt, TryStreamExt, stream};
+use nixcache_core::json::{from_slice, from_str};
 use nixcache_core::{StoreHash, SystemArch, retention::Isolation, timestamp, validate_store_path};
 use nixcache_ghcr::{ContentDigest, OciClient, ReqwestTransport, create_tokio_reqwest_client};
 use serde::{Deserialize, Serialize};
-use serde_json::{from_slice, from_str, to_vec};
+use serde_json::to_vec;
 use time::{Duration, UtcDateTime};
 
 use crate::{

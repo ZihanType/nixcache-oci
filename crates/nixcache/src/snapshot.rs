@@ -16,10 +16,11 @@ mod checks;
 mod repair;
 
 use clap::{Subcommand, ValueEnum};
+use nixcache_core::json::from_slice;
 use nixcache_core::{NarInfo, StoreHash, SystemArch, metadata::BuildIdentity, validate_store_path};
 use nixcache_ghcr::{ContentDigest, create_tokio_reqwest_client};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, from_slice, json, to_vec};
+use serde_json::{Value, json, to_vec};
 use time::{Duration, UtcDateTime};
 
 use self::{

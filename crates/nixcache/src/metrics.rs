@@ -5,9 +5,10 @@ use std::{
     path::Path,
 };
 
+use nixcache_core::json::from_slice;
 use nixcache_core::timestamp;
 use nixcache_ghcr::ContentDigest;
-use serde_json::{Value, from_slice, json, to_vec_pretty};
+use serde_json::{Value, json, to_vec_pretty};
 use time::UtcDateTime;
 
 use crate::{

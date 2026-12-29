@@ -4,8 +4,8 @@ use std::{
 };
 
 use http::{HeaderMap, HeaderValue, StatusCode};
+use nixcache_core::json::from_slice;
 use serde::{Deserialize, Serialize};
-use serde_json::from_slice;
 use tracing::{debug, info};
 
 use crate::{error::OciError, token::SecretToken, transport::OciTransport};

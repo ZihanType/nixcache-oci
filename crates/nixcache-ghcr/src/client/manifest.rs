@@ -2,8 +2,8 @@ use std::str::from_utf8;
 
 use bytes::Bytes;
 use http::{HeaderValue, StatusCode};
+use nixcache_core::json::{from_slice, from_str};
 use serde::{Deserialize, Deserializer};
-use serde_json::{from_slice, from_str};
 use tracing::info;
 
 use super::{

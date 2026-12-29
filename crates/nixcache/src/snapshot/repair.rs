@@ -4,6 +4,7 @@ use std::{
     path::Path,
 };
 
+use nixcache_core::json::from_slice;
 use nixcache_core::{
     IndexEntry, StoreHash,
     metadata::SnapshotRetry,
@@ -11,7 +12,7 @@ use nixcache_core::{
 };
 use nixcache_ghcr::{OciClient, ReqwestTransport};
 use serde::Serialize;
-use serde_json::{from_slice, to_string};
+use serde_json::to_string;
 
 use super::{
     AuthTokenArgs, Evidence, ManagedArchive, Materials, OciTargetArgs, Result, Run,

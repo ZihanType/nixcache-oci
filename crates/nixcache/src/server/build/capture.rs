@@ -12,13 +12,14 @@ use futures_util::{
     StreamExt,
     stream::{self, FuturesUnordered},
 };
+use nixcache_core::json::from_slice;
 use nixcache_core::{
     BuildReceipt, NarDigest, PathOutcome, StoreHash, SystemArch, timestamp::seconds_z,
     validate_store_path,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
-use serde_json::{from_slice, to_vec};
+use serde_json::to_vec;
 use tempfile::tempdir;
 use time::UtcDateTime;
 use tokio::{io::AsyncReadExt, net::UnixStream, process::Command, time::timeout};

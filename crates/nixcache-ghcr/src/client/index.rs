@@ -1,7 +1,7 @@
 use std::time::Duration;
 
+use nixcache_core::json::from_str;
 use nixcache_core::{CacheIndexRoot, ShardDataPayload, ShardDescriptor};
-use serde_json::from_str;
 
 use super::{
     OciClient,

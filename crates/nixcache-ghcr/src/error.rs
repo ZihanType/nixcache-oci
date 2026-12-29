@@ -2,7 +2,7 @@ use std::{io::Error as IoError, str::Utf8Error, time::Duration};
 
 use http::StatusCode;
 use nixcache_core::CoreError;
-use serde_json::Error as JsonError;
+use nixcache_core::json::JsonError;
 use thiserror::Error;
 
 use crate::{CompressionError, backend::RegistryEndpointError};
@@ -232,5 +232,11 @@ impl From<TransportError> for OciError {
 impl From<nixcache_core::TypeError> for OciError {
     fn from(err: nixcache_core::TypeError) -> Self {
         Self::Core(CoreError::Type(err))
+    }
+}
+
+impl From<serde_json::Error> for OciError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(JsonError::Encode(error))
     }
 }

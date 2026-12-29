@@ -1,4 +1,5 @@
-use serde_json::{Value, from_str, from_value};
+use nixcache_core::json::from_str;
+use serde_json::{Value, from_value};
 use tokio::process::Command;
 
 use crate::{

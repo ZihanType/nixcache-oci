@@ -11,6 +11,4 @@ time = { workspace = true, features = ["std", "parsing"] }
 strum = { workspace = true, features = ["std", "derive"] }
 thiserror = { workspace = true, features = ["std"] }
 sha2 = { workspace = true }
-
-[dev-dependencies]
 serde_json = { workspace = true, features = ["std"] }

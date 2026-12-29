@@ -4,11 +4,12 @@ use std::{
     slice::from_ref,
 };
 
+use nixcache_core::json::from_str;
 use nixcache_core::{
     IndexEntry, NarDigest, NarInfo, PathManifest, StoreHash, metadata::verified_content,
     signature::verify_signature, timestamp, validate_store_path,
 };
-use serde_json::{Value, from_str, to_value};
+use serde_json::{Value, to_value};
 use time::UtcDateTime;
 
 use super::{

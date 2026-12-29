@@ -1,5 +1,6 @@
+use nixcache_core::json::from_str;
 use nixcache_core::{StoreHash, extract_store_hash};
-use serde_json::{Value, from_str};
+use serde_json::Value;
 use tokio::{fs::canonicalize, process::Command};
 use tracing::warn;
 
