@@ -1,4 +1,5 @@
 //! 从包内留存的不可变版本重建。旧生产清单只用于检测并发变化，不读取其中任何层。
+use nixcache_core::PublicKey;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
@@ -6,14 +7,11 @@ use std::{
 
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{
-    CacheIndexRoot, IndexEntry, NarDigest, StoreHash, UploadLedger, UploadLedgerDraft,
+    CacheIndexRoot, IndexEntry, NarDigest, StoreHash, Timestamp, UploadLedger, UploadLedgerDraft,
     retention::{Isolation, ManagedArchive},
-    signature::nix32,
-    timestamp::precise_offset,
-    validate_store_path,
 };
 use nixcache_ghcr::{
-    ContentDigest, OciClient, ReqwestTransport, VersionId,
+    ContentDigest, INDEX_TAG as TAG, OciClient, OciTag, ReqwestTransport, VersionId,
     client::{PATH_PREFIX, PathCandidate, SCHEDULING},
     create_tokio_reqwest_client,
     manifest::INITIAL_MARKER,
@@ -27,7 +25,7 @@ use crate::{
     init::check_private_package,
     inputs::Inputs,
     nix::official,
-    options::{AuthTokenArgs, DEFAULT_BASELINE_TAG as TAG, OciTargetArgs},
+    options::{AuthTokenArgs, OciTargetArgs},
     production::{
         Entries, Production, check_ledger_and_references, isolated, publication_time, write_shards,
     },
@@ -51,7 +49,7 @@ pub async fn run(
         .map_err(|error| BuilderError::Rebuild(RebuildError::Failed(Box::new(error))))
 }
 
-type Versions = BTreeMap<NarDigest, (VersionId, BTreeSet<String>)>;
+type Versions = BTreeMap<NarDigest, (VersionId, BTreeSet<OciTag>)>;
 
 async fn inventory(oci: &Registry) -> Result<Versions, BuilderError> {
     let mut versions = Versions::new();
@@ -65,12 +63,10 @@ async fn inventory(oci: &Registry) -> Result<Versions, BuilderError> {
     for name in [TAG, INITIAL_MARKER, SCHEDULING] {
         let listed = versions
             .iter()
-            .find(|(_, (_, tags))| tags.contains(name))
-            .map(|(digest, _)| digest.as_str());
-        let actual = oci.manifests().get_with_digest(name).await?;
-        if listed != actual.as_ref().map(|(_, digest)| digest.as_str())
-            || (name != TAG && listed.is_none())
-        {
+            .find(|(_, (_, tags))| tags.contains(&name))
+            .map(|(digest, _)| ContentDigest::from(digest));
+        let actual = oci.manifests().get_with_digest(&name).await?;
+        if listed != actual.map(|raw| raw.into_digest()) || (name != TAG && listed.is_none()) {
             return Err(BuilderError::Rebuild(RebuildError::TagMismatch));
         }
     }
@@ -94,7 +90,7 @@ struct Report {
 
 async fn select(
     oci: &Registry,
-    key: &str,
+    key: &PublicKey,
     versions: &Versions,
     report: &mut Report,
 ) -> Result<(Entries, UploadLedgerDraft), BuilderError> {
@@ -102,7 +98,7 @@ async fn select(
         .map(|(digest, (_, labels))| async move {
             let raw = oci
                 .manifests()
-                .get(digest.as_str())
+                .get_with_digest(&ContentDigest::from(digest))
                 .await?
                 .ok_or(BuilderError::Rebuild(RebuildError::Unreadable))?;
             Ok::<_, BuilderError>(oci.paths().candidate(&raw, labels, key))
@@ -113,9 +109,10 @@ async fn select(
     let mut rejected = BTreeSet::new();
     while let Some(item) = items.try_next().await? {
         match item {
-            PathCandidate::Verified(hash, entry) => {
+            PathCandidate::Verified(path) => {
+                let (hash, entry) = path.into_parts();
                 digests.insert(entry.nar_digest.clone());
-                grouped.entry(hash).or_default().push(*entry);
+                grouped.entry(hash).or_default().push(entry);
             }
             PathCandidate::Damaged(hashes) => {
                 report.invalid_manifests += 1;
@@ -134,13 +131,15 @@ async fn select(
         .await?;
     report.archives = sizes.len();
     let mut entries = Entries::new();
-    let mut ledger = UploadLedger::new(
-        oci.repo().into(),
+    let mut ledger = UploadLedger::for_repository(
+        oci.repo().clone(),
         oci.authority().into(),
         publication_time(),
     )?
     .into_draft();
-    let damaged = |entry: &IndexEntry| sizes[&entry.nar_digest] != entry.narinfo_meta.file_size;
+    let damaged = |entry: &IndexEntry| {
+        sizes[&entry.nar_digest] != entry.narinfo_meta.file_size.map(|size| size.get())
+    };
     // 先排除与可用副本声明相矛盾的坏版本。没有可用副本且声明一致时，
     // 仍保留可信清单以待归档修复。同一摘要不能为两份不同原始 NAR 作证。
     let usable = grouped
@@ -156,10 +155,10 @@ async fn select(
         let raw = (
             entry.narinfo_meta.file_size,
             entry.nar_size,
-            nix32(&entry.narinfo_meta.nar_hash),
+            entry.narinfo_meta.nar_hash.nix32(),
         );
         if identities
-            .insert(entry.nar_digest.clone(), raw.clone())
+            .insert(entry.nar_digest.clone(), raw)
             .is_some_and(|prior| prior != raw)
         {
             ambiguous.insert(entry.nar_digest.clone());
@@ -180,7 +179,7 @@ async fn select(
                 !versions[&m.digest]
                     .1
                     .iter()
-                    .any(|t| t.starts_with(PATH_PREFIX))
+                    .any(|t| t.as_str().starts_with(PATH_PREFIX))
             })
         };
         candidates.sort_unstable_by(|a, b| {
@@ -229,8 +228,8 @@ async fn dependencies(
         let mut unknown = BTreeSet::new();
         let mut edges = Vec::new();
         for reference in pending.drain(..) {
-            let path = format!("/nix/store/{reference}");
-            let hash = validate_store_path(&path)?;
+            let path = reference.to_path();
+            let hash = path.hash().clone();
             if let Some(entry) = entries.get(&hash) {
                 if entry.narinfo_meta.store_path != path {
                     ledger.unresolved.insert(path);
@@ -277,7 +276,7 @@ fn renew(
     hidden: &HashSet<StoreHash>,
     now: UtcDateTime,
 ) -> Result<(), BuilderError> {
-    ledger.updated = precise_offset(now);
+    ledger.updated = Timestamp::precise(now)?;
     ledger.rebuilt_at = Some(ledger.updated.clone());
     for (hash, entry) in entries {
         ledger.uploads.insert(hash.clone(), ledger.updated.clone());
@@ -293,7 +292,8 @@ fn renew(
                 entry
                     .narinfo_meta
                     .file_size
-                    .ok_or(BuilderError::Rebuild(RebuildError::MissingSize))?,
+                    .ok_or(BuilderError::Rebuild(RebuildError::MissingSize))?
+                    .get(),
             )?,
         );
     }
@@ -335,38 +335,38 @@ async fn rebuild(oci: &Registry, ctx: &Inputs) -> Result<(), BuilderError> {
     let hidden = isolated(&entries, &ledger)?;
     let now = publication_time();
     renew(&entries, &mut ledger, &hidden, now)?;
-    let mut root = CacheIndexRoot::new(oci.repo(), oci.authority())?;
+    let mut root = CacheIndexRoot::for_repository(oci.repo().clone(), oci.authority())?;
     let dirty = entries
         .keys()
         .map(StoreHash::shard_id)
         .collect::<HashSet<_>>();
     write_shards(oci, &mut root, entries, dirty, key.clone(), now).await?;
     let layer = oci.retention().write_ledger(&ledger.finish()?).await?;
-    let body = oci.indexes().prepare(TAG, &root, &layer).await?;
+    let body = oci.indexes().prepare(&root, &layer, now).await?;
     check_private_package(oci).await?;
     if versions != inventory(oci).await? {
         return Err(BuilderError::Rebuild(RebuildError::InventoryChanged));
     }
     // 响应丢失时只通过原始清单摘要判定提交结果，不能重放 PUT。
     let indexes = oci.indexes();
-    let submitted = if versions.values().any(|(_, tags)| tags.contains(TAG)) {
-        indexes.commit_prepared(TAG, &body).await.map(|_| true)
+    let submitted = if versions.values().any(|(_, tags)| tags.contains(&TAG)) {
+        indexes.commit_prepared(&body).await.map(|_| true)
     } else {
-        indexes.create(TAG, &body).await
+        indexes.create(&body).await
     };
     if matches!(submitted, Ok(false)) {
         return Err(BuilderError::Rebuild(RebuildError::Concurrent));
     }
     let recovered = Production::load(oci, &key, None).await?;
-    if recovered.digest() != ContentDigest::from_bytes(body.as_bytes()).as_str() {
+    if recovered.digest() != body.digest() {
         return Err(BuilderError::Rebuild(RebuildError::PublishedChanged));
     }
     verify_probe(oci, &recovered).await?;
     if oci
         .manifests()
-        .get_with_digest(TAG)
+        .get_with_digest(&TAG)
         .await?
-        .is_none_or(|(_, digest)| digest != recovered.digest())
+        .is_none_or(|raw| raw.digest() != recovered.digest())
     {
         return Err(BuilderError::Rebuild(RebuildError::ProbeChanged));
     }
@@ -385,9 +385,9 @@ fn is_probe(entry: &IndexEntry) -> bool {
     const LIMIT: u64 = 8192;
     entry.name == "nixcache-probe"
         && entry.narinfo_meta.references.is_empty()
-        && entry.nar_size <= LIMIT
+        && entry.nar_size.get() <= LIMIT
         && entry
             .narinfo_meta
             .file_size
-            .is_some_and(|size| size <= LIMIT)
+            .is_some_and(|size| size.get() <= LIMIT)
 }

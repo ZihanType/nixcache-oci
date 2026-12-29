@@ -1,4 +1,5 @@
 //! 先验证各平台的独立回执，再对全部有效路径作一次不可拆分的合并。
+use nixcache_core::PublicKey;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
@@ -49,8 +50,8 @@ impl fmt::Display for ReadErrors {
 use futures_util::{StreamExt, stream};
 use nixcache_core::json::{from_slice, from_str};
 use nixcache_core::{
-    RunAttempt, RunId, StoreHash, SystemArch, metadata::BuildIdentity, retention::Isolation,
-    timestamp, validate_store_path,
+    BuildRound, Repository, RunAttempt, RunId, SnapshotId, StoreHash, SystemArch,
+    retention::Isolation,
 };
 use nixcache_ghcr::{ContentDigest, OciClient, ReqwestTransport, create_tokio_reqwest_client};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as DeError};
@@ -81,7 +82,7 @@ pub enum Publication {
         #[arg(long)]
         receipts_dir: PathBuf,
         #[arg(long)]
-        round: RunAttempt,
+        round: BuildRound,
         #[arg(long)]
         reason: Reason,
         #[command(flatten)]
@@ -92,7 +93,7 @@ pub enum Publication {
         #[arg(long)]
         input: PathBuf,
         #[arg(long)]
-        round: RunAttempt,
+        round: BuildRound,
         #[command(flatten)]
         target: ReadArgs,
     },
@@ -101,7 +102,7 @@ pub enum Publication {
         #[arg(long)]
         input: PathBuf,
         #[arg(long)]
-        round: RunAttempt,
+        round: BuildRound,
         #[command(flatten)]
         target: ReadArgs,
     },
@@ -157,9 +158,9 @@ impl TryFrom<ReceiptWire> for FrozenReceipt {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RoundDraft {
-    repo: String,
+    repo: Repository,
     run: RunId,
-    attempt: RunAttempt,
+    attempt: BuildRound,
     input: String,
     receipts: BTreeMap<SystemArch, FrozenReceipt>,
     rejected: BTreeMap<SystemArch, Rejection>,
@@ -205,7 +206,7 @@ pub(crate) struct Plan<'a> {
     session: &'a Run<'a>,
     snapshot: Snapshot,
     bytes: Zeroizing<Vec<u8>>,
-    round: RunAttempt,
+    round: BuildRound,
 }
 
 /// 封存用途由发布流程决定。只有提交成功或按原文确认已有提交后才能封存为发布记录。
@@ -219,7 +220,7 @@ impl Record<'_> {
     pub(crate) fn session(&self) -> &Run<'_> {
         self.plan.session
     }
-    pub(crate) fn round(&self) -> RunAttempt {
+    pub(crate) fn round(&self) -> BuildRound {
         self.plan.round
     }
     pub(crate) fn purpose(&self) -> Purpose {
@@ -234,7 +235,7 @@ impl<'a> Plan<'a> {
     pub(crate) fn prepared(&self) -> &Prepared {
         self.snapshot.prepared()
     }
-    pub(crate) fn key(&self) -> &str {
+    pub(crate) fn key(&self) -> &PublicKey {
         self.snapshot.key()
     }
 
@@ -264,14 +265,10 @@ impl<'a> Plan<'a> {
 
     async fn recover(&self, oci: &Registry) -> Result<Record<'_>> {
         let prepared = self.prepared();
-        let Some((body, actual)) = oci
-            .manifests()
-            .get_with_digest(prepared.digest().as_str())
-            .await?
-        else {
+        let Some(actual) = oci.manifests().get_with_digest(prepared.digest()).await? else {
             return Err(WorkflowError::UnconfirmedCommit);
         };
-        if actual != prepared.digest().as_str() || body != prepared.body() {
+        if actual.digest() != prepared.digest() || actual.body() != prepared.body() {
             return Err(WorkflowError::CommitContent);
         }
         let published = Production::load(oci, self.key(), Some(prepared.digest())).await?;
@@ -282,7 +279,7 @@ impl<'a> Plan<'a> {
         })
     }
 
-    fn open(session: &'a Run<'a>, path: &Path, round: RunAttempt, commit: bool) -> Result<Self> {
+    fn open(session: &'a Run<'a>, path: &Path, round: BuildRound, commit: bool) -> Result<Self> {
         let bytes = open_round(session, path, Purpose::Plan, round)?;
         let draft: PlanDraft = from_slice(&bytes)?;
         let (expected, selected) = selection(session.inputs, round)?;
@@ -306,7 +303,7 @@ impl<'a> Plan<'a> {
 pub(crate) fn restore_snapshot(
     session: &Run<'_>,
     bytes: &[u8],
-    round: RunAttempt,
+    round: BuildRound,
     run: RunId,
     attempt: RunAttempt,
 ) -> Result<Snapshot> {
@@ -330,7 +327,7 @@ impl PlanDraft {
     fn check(
         self,
         session: &Run<'_>,
-        round: RunAttempt,
+        round: BuildRound,
         run: RunId,
         attempt: RunAttempt,
         bytes: &[u8],
@@ -339,12 +336,9 @@ impl PlanDraft {
         let origin = &self.round;
         if origin.attempt != round
             || origin.run != run
-            || self.publisher < round
+            || BuildRound::from(self.publisher) < round
             || self.publisher > attempt
-            || session
-                .target
-                .as_ref()
-                .is_none_or(|repo| !repo.eq_ignore_ascii_case(&origin.repo))
+            || session.target.as_ref() != Some(&origin.repo)
             || self.source_ref.as_deref().is_some_and(|v| {
                 v.trim().is_empty() || v.trim() != v || v.contains(char::is_control)
             })
@@ -355,7 +349,7 @@ impl PlanDraft {
             &self.expected,
             &self.selection,
             &key,
-            self.prepared.frozen_at(),
+            self.prepared.created(),
         )?;
         let round = self.round;
         Snapshot::try_new(SnapshotInput {
@@ -369,14 +363,14 @@ impl PlanDraft {
             expected: self.expected.len(),
             failed: !round.rejected.is_empty(),
             submissions: round.receipts.into_values().map(|f| f.submission).collect(),
-            snapshot_digest: BuildIdentity::input_hash(bytes),
+            snapshot_digest: SnapshotId::from_bytes(bytes),
         })
     }
 }
 
 fn selection(
     ctx: &Inputs,
-    round: RunAttempt,
+    round: BuildRound,
 ) -> Result<(BTreeSet<SystemArch>, BTreeMap<SystemArch, RunAttempt>)> {
     let systems = ctx
         .expect_systems
@@ -397,7 +391,7 @@ fn selection(
     if attempts.is_empty()
         || attempts
             .iter()
-            .any(|(name, n)| !expected.contains(name) || *n > round)
+            .any(|(name, n)| !expected.contains(name) || BuildRound::from(*n) > round)
     {
         return Err(WorkflowError::SourceSelection);
     }
@@ -408,14 +402,14 @@ impl RoundDraft {
     fn has_current_receipt(&self) -> bool {
         self.receipts
             .values()
-            .any(|receipt| receipt.attempt == self.attempt)
+            .any(|receipt| BuildRound::from(receipt.attempt) == self.attempt)
     }
 
     fn check_sources(
         &self,
         expected: &BTreeSet<SystemArch>,
         selected: &BTreeMap<SystemArch, RunAttempt>,
-        key: &str,
+        key: &PublicKey,
         frozen_at: UtcDateTime,
     ) -> Result<()> {
         // 每个选定来源恰好对应一份有效回执或一项拒绝，未交付回执的平台只计入预期数。
@@ -423,10 +417,12 @@ impl RoundDraft {
             || self.receipts.len() + self.rejected.len() != selected.len()
             || selected.iter().any(|(system, source)| {
                 !expected.contains(system)
-                    || *source > self.attempt
+                    || BuildRound::from(*source) > self.attempt
                     || match (self.receipts.get(system), self.rejected.get(system)) {
                         (Some(receipt), None) => receipt.attempt != *source,
-                        (None, Some(Rejection::Isolated)) => *source == self.attempt,
+                        (None, Some(Rejection::Isolated)) => {
+                            BuildRound::from(*source) == self.attempt
+                        }
                         (None, Some(Rejection::Receipt { detail, .. })) => detail.is_empty(),
                         (Some(_), Some(_)) | (None, None) => true,
                     }
@@ -444,7 +440,7 @@ impl RoundDraft {
         &self,
         system: &SystemArch,
         frozen: &FrozenReceipt,
-        key: &str,
+        key: &PublicKey,
         at: UtcDateTime,
     ) -> Result<()> {
         let submission = &frozen.submission;
@@ -453,13 +449,13 @@ impl RoundDraft {
             || receipt.system != *system
             || submission.capture.input.as_ref() != Some(&self.input)
             || receipt.origin.run_id != self.run
-            || frozen.attempt > self.attempt
-            || receipt.public_key.as_deref() != Some(key)
+            || BuildRound::from(frozen.attempt) > self.attempt
+            || receipt.public_key.as_ref() != Some(key)
         {
             return Err(WorkflowError::ReceiptIdentity);
         }
         // 复用期限为签发起 48 小时。重试按首次冻结时刻判断资格，不推迟验收窗口。
-        let issued = timestamp::parse(&receipt.timestamp).ok_or(WorkflowError::Timestamp)?;
+        let issued = receipt.timestamp.utc();
         if at < issued || at - issued >= Duration::days(2) {
             return Err(WorkflowError::Expired);
         }
@@ -496,7 +492,8 @@ impl RoundDraft {
                 let size = entry
                     .narinfo_meta
                     .file_size
-                    .ok_or(WorkflowError::MissingSize)?;
+                    .ok_or(WorkflowError::MissingSize)?
+                    .get();
                 if blobs
                     .insert(&entry.nar_digest, size)
                     .is_some_and(|prior| prior != size)
@@ -556,15 +553,15 @@ async fn prepare<'a>(
     oci: &Registry,
     session: &'a Run<'a>,
     dir: &Path,
-    attempt: RunAttempt,
+    attempt: BuildRound,
     reason: Reason,
-    key: &str,
+    key: &PublicKey,
 ) -> Result<Plan<'a>> {
     let (expected, selection) = selection(session.inputs, attempt)?;
     let source_ref = session.inputs.source_ref()?;
     let mut round = RoundDraft {
         run: session.id()?,
-        repo: oci.repo().into(),
+        repo: oci.repo().clone(),
         attempt,
         input: session.inputs.input()?.ok_or(WorkflowError::MissingInput)?,
         receipts: BTreeMap::new(),
@@ -601,18 +598,18 @@ async fn prepare<'a>(
         };
         // 先检查所有有效回执的内容。隔离不能掩盖同一路径的冲突。
         for item in &frozen.submission.capture.paths {
-            let hash = validate_store_path(&item.path)?;
+            let hash = item.path.hash().clone();
             let message = content(item)?;
             check_content(&mut incoming, &hash, &message)?;
             if production
                 .entries
                 .get(&hash)
-                .is_some_and(|entry| entry.fingerprint().as_ref() != Some(&message))
+                .is_some_and(|entry| entry.fingerprint() != message)
                 || production
                     .ledger
                     .missing_content
                     .get(&hash)
-                    .is_some_and(|proof| proof.fingerprint != message)
+                    .is_some_and(|proof| proof.fingerprint() != message)
             {
                 return Err(WorkflowError::PublicationConflict);
             }
@@ -620,18 +617,19 @@ async fn prepare<'a>(
         received.push((system, frozen));
     }
     // 先采纳本轮修复候选。旧件只能跟随核实可恢复的路径，不能用隔离前的上传授权解除隔离。
-    received.sort_by_key(|(_, frozen)| frozen.attempt != attempt);
+    received.sort_by_key(|(_, frozen)| BuildRound::from(frozen.attempt) != attempt);
     let mut remaining = None;
     for (system, frozen) in received {
         let capture = &frozen.submission.capture;
-        if frozen.attempt != attempt {
+        if BuildRound::from(frozen.attempt) != attempt {
             if remaining.is_none() {
                 remaining = Some(remaining_isolation(&production, &uploads)?);
             }
             if let Some(hidden) = &remaining
-                && capture.paths.iter().any(|item| {
-                    validate_store_path(&item.path).is_ok_and(|hash| hidden.contains(&hash))
-                })
+                && capture
+                    .paths
+                    .iter()
+                    .any(|item| hidden.contains(item.path.hash()))
             {
                 round.rejected.insert(*system, Rejection::Isolated);
                 eprintln!("{system} 原回执包含仍隔离的路径，已排除此平台");
@@ -642,10 +640,10 @@ async fn prepare<'a>(
             return Err(WorkflowError::DuplicateProbe);
         }
         for path in &capture.runtime {
-            runtime.insert(validate_store_path(path)?);
+            runtime.insert(path.hash().clone());
         }
         for item in &capture.paths {
-            let hash = validate_store_path(&item.path)?;
+            let hash = item.path.hash().clone();
             if production.entries.contains_key(&hash) {
                 observed.insert(hash.clone());
             }
@@ -739,7 +737,7 @@ async fn execute(operation: Publication, ctx: &Inputs) -> Result<()> {
         | Publication::Recover { round, target, .. } => (*round, target),
     };
     let current = ctx.run_attempt.ok_or(WorkflowError::NoAttempt)?;
-    if !in_actions() || round > current {
+    if !in_actions() || round > current.into() {
         return Err(WorkflowError::Environment);
     }
     let (repo, registry, credentials) = target.oci.authenticated(&target.auth)?;

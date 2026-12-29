@@ -237,6 +237,8 @@ pub enum VerificationError {
 
 #[derive(Debug, Error)]
 pub enum ExportError {
+    #[error("压缩归档不能为空")]
+    EmptyArchive,
     #[error("本轮上传尝试次数已耗尽")]
     Exhausted,
     #[error("路径清单需要签名密钥")]

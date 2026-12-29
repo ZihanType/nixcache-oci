@@ -6,7 +6,7 @@ use std::{
     slice,
 };
 
-use nixcache_core::{StoreHash, signature::OFFICIAL_KEY, validate_store_path};
+use nixcache_core::{PublicKey, StoreHash, StorePath, signature::OFFICIAL_KEY};
 use tempfile::{TempDir, tempdir, tempfile};
 use tokio::process::Command;
 
@@ -86,14 +86,14 @@ pub(crate) fn individual_paths(
 }
 
 fn cyclic(
-    paths: &[String],
-    expected: &HashMap<&String, &NixPathInfoItem>,
+    paths: &[StorePath],
+    expected: &HashMap<&StorePath, &NixPathInfoItem>,
 ) -> Result<BTreeSet<StoreHash>, BuilderError> {
     let mut live = BTreeSet::new();
     let mut refs = BTreeMap::<_, Vec<_>>::new();
     let mut reverse = BTreeMap::<_, Vec<_>>::new();
     for path in paths {
-        let hash = validate_store_path(path)?;
+        let hash = path.hash().clone();
         live.insert(hash.clone());
         for reference in &expected
             .get(path)
@@ -102,7 +102,7 @@ fn cyclic(
             ))?
             .references
         {
-            let dep = validate_store_path(reference)?;
+            let dep = reference.hash().clone();
             refs.entry(hash.clone()).or_default().push(dep.clone());
             reverse.entry(dep).or_default().push(hash.clone());
         }
@@ -112,7 +112,11 @@ fn cyclic(
 
 // 环形路径不能加入空的 Nix 二进制缓存。逐项恢复到空目录，再比对恢复后的 NAR 散列。
 // 临时文件避免大归档常驻内存。先由 Nix 验证签名，只从冻结服务取得正文。
-async fn restore_one(from: &str, key: &str, path: &str) -> Result<NixPathInfoItem, BuilderError> {
+async fn restore_one(
+    from: &str,
+    key: &str,
+    path: &StorePath,
+) -> Result<NixPathInfoItem, BuilderError> {
     run(Command::new("nix").args([
         "store",
         "verify",
@@ -129,7 +133,7 @@ async fn restore_one(from: &str, key: &str, path: &str) -> Result<NixPathInfoIte
     let json =
         run(Command::new("nix").args(["path-info", "--store", from, "--json", path])).await?;
     let mut items = parse_path_info_items_typed(&json)?;
-    if items.len() != 1 || items[0].path != path {
+    if items.len() != 1 || &items[0].path != path {
         return Err(BuilderError::Verification(VerificationError::Path));
     }
     let item = items.remove(0);
@@ -141,7 +145,7 @@ async fn restore_one(from: &str, key: &str, path: &str) -> Result<NixPathInfoIte
         nar.try_clone()?.into(),
     )
     .await?;
-    if nar.seek(SeekFrom::End(0))? != item.nar_size {
+    if nar.seek(SeekFrom::End(0))? != item.nar_size.get() {
         return Err(BuilderError::Verification(VerificationError::RestoredSize));
     }
     nar.rewind()?;
@@ -151,14 +155,14 @@ async fn restore_one(from: &str, key: &str, path: &str) -> Result<NixPathInfoIte
         .stdin(nar))
     .await?;
     let hash = run(Command::new("nix").args(["hash", "path"]).arg(target)).await?;
-    if hash.trim() != item.nar_hash {
+    if item.nar_hash != hash.trim() {
         return Err(BuilderError::Verification(VerificationError::Content));
     }
     Ok(item)
 }
 
 async fn copy_batch(
-    paths: &[String],
+    paths: &[StorePath],
     from: &str,
     to: &str,
     key: &str,
@@ -211,7 +215,7 @@ fn destination(dir: &TempDir) -> String {
 pub(crate) async fn verify(
     submission: &Submission,
     from: &str,
-    key: &str,
+    key: &PublicKey,
     probe_only: bool,
 ) -> Result<(), BuilderError> {
     let capture = &submission.capture;
@@ -230,7 +234,7 @@ pub(crate) async fn verify(
     // 每个平台的探针和运行时闭包各用独立的空文件缓存，不受本机 Store 和其他平台影响。
     let dest = tempdir()?;
     let to = &destination(&dest);
-    let key = format!("{key} {OFFICIAL_KEY}");
+    let key = format!("{key} {}", OFFICIAL_KEY.as_str());
     let expected = capture
         .paths
         .iter()
@@ -248,7 +252,7 @@ pub(crate) async fn verify(
     } else {
         let mut ordinary = Vec::new();
         for path in paths {
-            if individual.contains(&validate_store_path(path)?) {
+            if individual.contains(path.hash()) {
                 actual.push(restore_one(from, &key, path).await?);
             } else {
                 ordinary.push(path.clone());

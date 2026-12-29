@@ -27,8 +27,6 @@ pub(crate) enum ServerCause {
     IndexArchive,
     #[serde(rename = "ProxyIndexError::Unavailable")]
     IndexUnavailable,
-    #[serde(rename = "path")]
-    Path,
     #[serde(rename = "privateConflict")]
     PrivateConflict,
     #[serde(rename = "officialConflict")]

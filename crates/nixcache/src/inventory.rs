@@ -12,8 +12,8 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use nixcache_core::json::from_slice;
 use nixcache_core::{SystemArch, timestamp};
 use nixcache_ghcr::{
-    ContentDigest, DescriptorMediaType as Media, OciClient, OciDescriptor as Descriptor, OciError,
-    ReqwestTransport, create_tokio_reqwest_client,
+    ContentDigest, DescriptorMediaType as Media, INDEX_TAG, OciClient, OciDescriptor as Descriptor,
+    OciError, ReqwestTransport, create_tokio_reqwest_client,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::to_vec_pretty;
@@ -59,13 +59,13 @@ pub async fn probe(
             !suffix.is_empty()
                 && m.store_path.ends_with(suffix)
                 && m.references.is_empty()
-                && e.nar_size <= max_bytes
-                && m.file_size.is_some_and(|n| n > 0 && n <= max_bytes)
+                && e.nar_size.get() <= max_bytes
+                && m.file_size.is_some_and(|n| n.get() <= max_bytes)
         })
         .max_by_key(|e| &e.added)
         .ok_or(InventoryError::ProbeMissing { system, max_bytes })?;
     let m = &entry.narinfo_meta;
-    let content = fingerprint(&m.store_path, &m.nar_hash, entry.nar_size, &[])?;
+    let content = fingerprint(&m.store_path, &m.nar_hash, entry.nar_size, &m.references)?;
     check_entry(entry, &content, &key, system)?;
     fs::write(args.output, to_vec_pretty(entry)?).await?;
     Ok(())
@@ -331,22 +331,18 @@ impl Scan {
     }
 
     fn production(&mut self, snapshot: &Production) -> Result<(), BuilderError> {
-        self.enqueue(
-            Kind::Manifest,
-            &ContentDigest::parse(snapshot.digest())?,
-            true,
-        );
+        self.enqueue(Kind::Manifest, snapshot.digest(), true);
         for entry in snapshot.entries.values() {
             // 快照加载已复算签名、唯一归档层和清单摘要。读取实物时按该摘要核对全部字节。
             let manifest = entry.manifest.as_ref().ok_or_else(|| {
-                InventoryError::ManifestMissing(entry.narinfo_meta.store_path.clone())
+                InventoryError::ManifestMissing(entry.narinfo_meta.store_path.to_string())
             })?;
             let size = entry.narinfo_meta.file_size.ok_or_else(|| {
-                InventoryError::SizeMissing(entry.narinfo_meta.store_path.clone())
+                InventoryError::SizeMissing(entry.narinfo_meta.store_path.to_string())
             })?;
             self.archive(
                 &ContentDigest::from(&entry.nar_digest),
-                size,
+                size.get(),
                 &ContentDigest::from(&manifest.digest),
             );
         }
@@ -479,9 +475,9 @@ async fn read(oci: &Client, (kind, id): Task) -> Read {
         Kind::Manifest => {
             let result = async {
                 oci.manifests()
-                    .get_with_digest(id.as_str())
+                    .get_with_digest(&id)
                     .await?
-                    .map(|(text, _)| Ok((text.len() as u64, from_slice(text.as_bytes())?)))
+                    .map(|raw| Ok((raw.body().len() as u64, from_slice(raw.body().as_bytes())?)))
                     .transpose()
             }
             .await;
@@ -577,9 +573,9 @@ pub async fn run(
     if let Some(digest) = initial {
         let latest = oci
             .manifests()
-            .get_with_digest(TAG)
+            .get_with_digest(&INDEX_TAG)
             .await
-            .map(|response| response.map(|(_, digest)| digest))
+            .map(|response| response.map(|raw| raw.into_digest()))
             .map_err(BuilderError::from);
         scan.check_snapshot(&digest, latest, TAG);
     }
@@ -613,7 +609,7 @@ mod tests {
 
     use super::*;
     use crate::cli::{Cli, Commands};
-    use nixcache_ghcr::RegistryCredentials;
+    use nixcache_ghcr::{RegistryCredentials, manifest::INITIAL_MARKER};
 
     #[tokio::test]
     async fn history_heads_and_final_check_share_the_configured_budget() {
@@ -646,7 +642,7 @@ mod tests {
             let transport = ReqwestTransport::inventory(request_budget.get()).unwrap();
             let client = Client::with_transport(
                 &server.address().to_string(),
-                "test/cache",
+                &"test/cache".parse().unwrap(),
                 RegistryCredentials::anonymous(),
                 false,
                 transport,
@@ -670,9 +666,9 @@ mod tests {
             scan.drain(&client, false).await;
             let result = client
                 .manifests()
-                .get_with_digest("nixcache-initialized")
+                .get_with_digest(&INITIAL_MARKER)
                 .await
-                .map(|v| v.map(|(text, _)| text))
+                .map(|v| v.map(|raw| raw.into_body()))
                 .map_err(BuilderError::from);
             scan.check_snapshot(
                 &r#"{"layers":[]}"#.to_owned(),

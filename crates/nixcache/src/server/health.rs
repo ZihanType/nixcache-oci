@@ -1,6 +1,7 @@
 //! 个人代理按调用、构建代理按整轮保留读取故障，防止并行请求的成功掩盖失败。
 use crate::nix::diagnostic::{Decision, Stage};
 use crate::server::ServerCause;
+use nixcache_core::PublicKey;
 use std::{
     error::Error,
     io::{self, ErrorKind},
@@ -20,7 +21,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::TryStreamExt;
-use nixcache_core::{NarInfo, StoreHash, signature::OFFICIAL_KEY, validate_store_path};
+use nixcache_core::{NarInfo, StoreHash, signature::OFFICIAL_KEY};
 use scc::HashMap;
 
 use super::error::ProxyIndexError;
@@ -29,7 +30,7 @@ use crate::{
         diagnostic::{Cause, Failures},
         exporter::ExportPhase,
     },
-    receipt::{fingerprint, nix32, verify_signature},
+    receipt::{fingerprint, verify_signature},
 };
 
 // 只允许显式刷新成功后恢复。校验错误优先于普通断连，不能转为回源提示。
@@ -42,7 +43,7 @@ pub(super) struct ReadHealth {
     // 构建代理的并发读取、后台导出与收尾共用一份私有诊断，个人代理不收集。
     pub(super) failures: Option<Arc<Failures>>,
     fault: Arc<AtomicU8>,
-    private_key: Arc<str>,
+    private_key: Option<Arc<PublicKey>>,
     scoped: bool,
 }
 
@@ -52,10 +53,10 @@ struct Runs(Arc<HashMap<String, ReadHealth>>);
 
 impl ReadHealth {
     // 本轮代理的所有读取共用一份状态，不允许通过手动刷新或其他地址前缀重置。
-    pub(super) fn build(key: &str) -> Self {
+    pub(super) fn build(key: &PublicKey) -> Self {
         Self {
             failures: Some(Arc::default()),
-            private_key: key.into(),
+            private_key: Some(Arc::new(key.clone())),
             scoped: true,
             ..Self::default()
         }
@@ -71,13 +72,13 @@ impl ReadHealth {
             .layer(Extension(self.clone()))
     }
 
-    pub(super) fn monitor(router: Router, key: String) -> Router {
+    pub(super) fn monitor(router: Router, key: PublicKey) -> Router {
         Router::new()
             .fallback_service(router)
             .layer(middleware::from_fn(observe))
             .layer(Extension(Runs::default()))
             .layer(Extension(Self {
-                private_key: key.into(),
+                private_key: Some(Arc::new(key)),
                 ..Self::default()
             }))
     }
@@ -122,13 +123,13 @@ impl ReadHealth {
 
     // Nix 可能把无效签名当作没有替代品。提前将它记为不可降级的故障。
     pub(super) fn verify(&self, hash: &StoreHash, body: &str, private: bool) -> Option<String> {
-        let key = if private {
-            self.private_key.as_ref()
-        } else {
-            OFFICIAL_KEY
-        };
         let verified = NarInfo::parse(body).ok().and_then(|info| {
-            if &validate_store_path(&info.store_path).ok()? != hash {
+            let key = if private {
+                self.private_key.as_deref()?
+            } else {
+                &OFFICIAL_KEY
+            };
+            if info.store_path.hash() != hash {
                 return None;
             }
             let message = fingerprint(
@@ -142,8 +143,8 @@ impl ReadHealth {
             if !private {
                 // 官方 URL 可使用未压缩的 NarHash。把压缩摘要和大小放入本地 URL，
                 // 即使 Nix 缓存了 narinfo、代理已重启，后续下载仍能使用同一份元数据。
-                let digest = nix32(info.file_hash.as_deref()?).ok()?;
-                let size = info.file_size.filter(|n| *n > 0)?;
+                let digest = info.file_hash.as_ref()?.nix32();
+                let size = info.file_size?;
                 // 仅在输出边界改写 URL，原始 narinfo 始终保留通过校验的基本文件名。
                 let url = format!("URL: {}", info.url());
                 let pinned = format!("URL: nar/{size}/{digest}/{}", info.nar_basename);
@@ -262,7 +263,12 @@ mod tests {
                     }
                 }),
             );
-        let app = ReadHealth::monitor(app, "test:key".into());
+        let app = ReadHealth::monitor(
+            app,
+            "test:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                .parse()
+                .unwrap(),
+        );
         let call = |method: Method, url: &str| {
             app.clone().oneshot(
                 Request::builder()
@@ -293,7 +299,7 @@ mod tests {
         let health = ReadHealth::default();
         let verified = health.verify(hash, body, false).unwrap();
         let info = NarInfo::parse(body).unwrap();
-        let file = nix32(info.file_hash.as_deref().unwrap()).unwrap();
+        let file = info.file_hash.as_ref().unwrap().nix32();
         assert!(verified.contains(&format!(
             "URL: nar/{}/{file}/{}",
             info.file_size.unwrap(),

@@ -1,26 +1,35 @@
 //! Registry endpoint construction shared by all domain clients.
 
 use crate::{
-    ContentDigest,
+    ContentDigest, ManifestReference,
     backend::{RegistryEndpoint, ghcr::PACKAGE_SUFFIX},
     error::OciError,
 };
+use nixcache_core::Repository;
 
-pub(super) fn manifest_url(endpoint: &RegistryEndpoint, repo: &str, reference: &str) -> String {
+pub(super) fn manifest_url(
+    endpoint: &RegistryEndpoint,
+    repo: &Repository,
+    reference: ManifestReference<'_>,
+) -> String {
     endpoint.api_url(&format!(
         "/v2/{repo}/{PACKAGE_SUFFIX}/manifests/{reference}"
     ))
 }
 
-pub(super) fn blob_url(endpoint: &RegistryEndpoint, repo: &str, digest: &ContentDigest) -> String {
+pub(super) fn blob_url(
+    endpoint: &RegistryEndpoint,
+    repo: &Repository,
+    digest: &ContentDigest,
+) -> String {
     endpoint.api_url(&format!("/v2/{repo}/{PACKAGE_SUFFIX}/blobs/{digest}"))
 }
 
-pub(super) fn upload_url(endpoint: &RegistryEndpoint, repo: &str) -> String {
+pub(super) fn upload_url(endpoint: &RegistryEndpoint, repo: &Repository) -> String {
     endpoint.api_url(&format!("/v2/{repo}/{PACKAGE_SUFFIX}/blobs/uploads/"))
 }
 
-pub(super) fn tags_url(endpoint: &RegistryEndpoint, repo: &str) -> String {
+pub(super) fn tags_url(endpoint: &RegistryEndpoint, repo: &Repository) -> String {
     endpoint.api_url(&format!("/v2/{repo}/{PACKAGE_SUFFIX}/tags/list"))
 }
 
@@ -59,18 +68,4 @@ pub(super) fn resolved_location(
     location: &str,
 ) -> Result<String, OciError> {
     endpoint.resolve_location(location).map_err(OciError::from)
-}
-
-pub(super) fn compute_sha256_digest(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let hash = hasher.finalize();
-    format!(
-        "sha256:{}",
-        hash.iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    )
 }

@@ -1,28 +1,27 @@
 //! 唯一建包入口。只在核实私有空包之后提交第一份全局生产索引和账本。
 use std::time::Duration;
 
-use nixcache_core::{CacheIndexRoot, UploadLedger};
+use nixcache_core::{CacheIndexRoot, Repository, UploadLedger};
 use nixcache_ghcr::{
-    OciClient, OciTransport, RegistryCredentials, Visibility, create_tokio_reqwest_client,
-    manifest::INITIAL_MARKER as MARKER,
+    INDEX_TAG, OciClient, OciTransport, RegistryCredentials, Visibility,
+    create_tokio_reqwest_client, manifest::INITIAL_MARKER as MARKER,
 };
 use time::UtcDateTime;
 use tokio::time::sleep;
 
 use crate::{
-    error::BuilderError, inputs::Inputs, options::DEFAULT_BASELINE_TAG as BASELINE_TAG,
-    production::read_contents, validation::InitializationError,
+    error::BuilderError, inputs::Inputs, production::read_contents, validation::InitializationError,
 };
 
 // GHCR 新建的包可能稍后才在 Packages API 可见。立即查询一次，再指数退避。
 const VISIBILITY_DELAYS_SECS: [u64; 4] = [0, 1, 2, 4];
 
-fn check_visibility(repo: &str, visibility: Option<Visibility>) -> Result<(), BuilderError> {
+fn check_visibility(repo: &Repository, visibility: Option<Visibility>) -> Result<(), BuilderError> {
     match visibility {
         Some(Visibility::Private) => Ok(()),
-        Some(Visibility::Public) => Err(BuilderError::InitPackagePublic { repo: repo.into() }),
-        Some(Visibility::Internal) => Err(BuilderError::InitPackageInternal { repo: repo.into() }),
-        None => Err(BuilderError::InitVisibilityUnavailable { repo: repo.into() }),
+        Some(Visibility::Public) => Err(BuilderError::InitPackagePublic { repo: repo.clone() }),
+        Some(Visibility::Internal) => Err(BuilderError::InitPackageInternal { repo: repo.clone() }),
+        None => Err(BuilderError::InitVisibilityUnavailable { repo: repo.clone() }),
     }
 }
 
@@ -56,13 +55,13 @@ pub async fn check_scheduling<T: OciTransport + Clone>(
 pub async fn rebuilt_at<T: OciTransport + Clone>(
     oci: &OciClient<T>,
 ) -> Result<Option<String>, BuilderError> {
-    let (manifest, _) = oci
-        .indexes()
-        .get_image_manifest(BASELINE_TAG)
-        .await?
-        .ok_or(BuilderError::Initialization(
-            InitializationError::MissingProduction,
-        ))?;
+    let (manifest, _) =
+        oci.indexes()
+            .get_image_manifest(&INDEX_TAG)
+            .await?
+            .ok_or(BuilderError::Initialization(
+                InitializationError::MissingProduction,
+            ))?;
     let ledger =
         oci.retention()
             .read_ledger(&manifest)
@@ -70,11 +69,11 @@ pub async fn rebuilt_at<T: OciTransport + Clone>(
             .ok_or(BuilderError::Initialization(
                 InitializationError::MissingLedger,
             ))?;
-    Ok(ledger.into_draft().rebuilt_at)
+    Ok(ledger.into_draft().rebuilt_at.map(|at| at.to_string()))
 }
 
 async fn check_anonymous<T: OciTransport + Clone>(oci: &OciClient<T>) -> Result<(), BuilderError> {
-    if !oci.manifests().anonymous_pull_denied(MARKER).await? {
+    if !oci.manifests().anonymous_pull_denied(&MARKER).await? {
         return Err(BuilderError::Initialization(
             InitializationError::AnonymousAccess,
         ));
@@ -84,7 +83,7 @@ async fn check_anonymous<T: OciTransport + Clone>(oci: &OciClient<T>) -> Result<
 
 pub async fn initialize_cache(
     registry: &str,
-    repo: &str,
+    repo: &Repository,
     credentials: RegistryCredentials,
     ctx: &Inputs,
 ) -> Result<(), BuilderError> {
@@ -120,13 +119,15 @@ pub async fn initialize_cache(
     check_visibility(repo, visibility)?;
     check_anonymous(&oci).await?;
     let indexes = oci.indexes();
-    if let Some((manifest, _)) = indexes.get_image_manifest(BASELINE_TAG).await? {
-        let key = ctx
-            .public_key
-            .as_ref()
-            .map(|_| ctx.public_key())
-            .transpose()?;
-        read_contents(&oci, &manifest, BASELINE_TAG, key).await?;
+    if let Some((manifest, _)) = indexes.get_image_manifest(&INDEX_TAG).await? {
+        let key = ctx.public_key.as_ref();
+        let (root, entries, ledger) =
+            read_contents(&oci, &manifest, (&INDEX_TAG).into(), key).await?;
+        if root.total_entries() != entries.len() || ledger.uploads.len() != entries.len() {
+            return Err(BuilderError::Initialization(
+                InitializationError::MissingProduction,
+            ));
+        }
         println!("已核实私有缓存包 {repo}/nix-cache，沿用现有索引和账本。");
         return Ok(());
     }
@@ -145,7 +146,7 @@ pub async fn initialize_cache(
         if rows.is_empty() {
             continue;
         }
-        if rows.len() != 1 || rows[0].as_str() != marker {
+        if rows.len() != 1 || rows[0] != marker {
             return Err(BuilderError::Initialization(
                 InitializationError::OtherVersions,
             ));
@@ -160,15 +161,15 @@ pub async fn initialize_cache(
     }
     let ledger = oci
         .retention()
-        .write_ledger(&UploadLedger::new(
-            oci.repo().into(),
+        .write_ledger(&UploadLedger::for_repository(
+            oci.repo().clone(),
             oci.authority().into(),
             UtcDateTime::now(),
         )?)
         .await?;
-    let root = CacheIndexRoot::new(oci.repo(), oci.authority())?;
-    let body = indexes.prepare(BASELINE_TAG, &root, &ledger).await?;
-    if !indexes.create(BASELINE_TAG, &body).await? {
+    let root = CacheIndexRoot::for_repository(oci.repo().clone(), oci.authority())?;
+    let body = indexes.prepare(&root, &ledger, UtcDateTime::now()).await?;
+    if !indexes.create(&body).await? {
         return Err(BuilderError::Initialization(
             InitializationError::Concurrent,
         ));

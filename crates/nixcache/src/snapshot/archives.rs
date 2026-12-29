@@ -8,7 +8,7 @@ use async_compression::tokio::bufread::ZstdDecoder;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryStreamExt, stream};
-use nixcache_core::{IndexEntry, NarDigest, StoreHash, validate_store_path};
+use nixcache_core::{IndexEntry, NarDigest, StoreHash};
 use nixcache_ghcr::{ContentDigest, OciClient, OciError, OciTransport};
 use ring::digest::{Context, SHA256};
 use tokio::io::{AsyncBufRead, AsyncReadExt};
@@ -33,8 +33,9 @@ impl Archive {
             compressed: entry
                 .narinfo_meta
                 .file_size
-                .ok_or(BuilderError::Archive(ArchiveError::MissingSize))?,
-            raw: entry.nar_size,
+                .ok_or(BuilderError::Archive(ArchiveError::MissingSize))?
+                .get(),
+            raw: entry.nar_size.get(),
             hash: nix32(&entry.narinfo_meta.nar_hash)?,
         })
     }
@@ -105,12 +106,12 @@ impl Selection {
         entries: &BTreeMap<StoreHash, IndexEntry>,
     ) -> Result<(), BuilderError> {
         if let Some(probe) = &s.capture.probe {
-            self.probes.insert(validate_store_path(probe)?);
+            self.probes.insert(probe.hash().clone());
         }
         let runtime = s.capture.runtime.iter().collect::<BTreeSet<_>>();
         let mut bytes = 0u64;
         for item in &s.capture.paths {
-            let hash = validate_store_path(&item.path)?;
+            let hash = item.path.hash().clone();
             if let Some(entry) = entries.get(&hash) {
                 self.include_archive(entry)?;
             }
@@ -120,7 +121,7 @@ impl Selection {
                 }
                 self.runtime.insert(hash);
                 bytes = bytes
-                    .checked_add(item.nar_size)
+                    .checked_add(item.nar_size.get())
                     .ok_or(BuilderError::Archive(ArchiveError::ClosureTooLarge))?;
             }
         }

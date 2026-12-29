@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::to_vec;
 
 use super::OciClient;
-use crate::ContentDigest;
+use crate::{ContentDigest, OciTag};
 use crate::{
     backend::{
         GHCR_HOST, GitHubPackagesClient,
@@ -48,7 +48,7 @@ pub struct PackageDeletionPreview {
     versions: usize,
     untagged_versions: usize,
     tags: usize,
-    versions_by_id: BTreeMap<VersionId, Vec<String>>,
+    versions_by_id: BTreeMap<VersionId, Vec<OciTag>>,
     confirmation: Option<DeletionConfirmation>,
 }
 
@@ -152,7 +152,7 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
         })
     }
 
-    pub async fn delete_tag(&self, tag: &str) -> Result<(), OciError> {
+    pub async fn delete_tag(&self, tag: &OciTag) -> Result<(), OciError> {
         self.client.github()?.delete_by_tag(tag).await
     }
 
@@ -168,7 +168,7 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
         };
         if &expected != confirmation {
             return Err(OciError::DeletionVerificationFailed {
-                target: preview.target,
+                target: self.client.repo().clone(),
                 details: DeletionError::Confirmation,
             });
         }

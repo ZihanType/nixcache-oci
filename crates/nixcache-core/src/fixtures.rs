@@ -21,16 +21,15 @@ pub(crate) fn fields(hash: &StoreHash, name: &str) -> IndexEntryFields {
         manifest: None,
         name: name.into(),
         system: Some(SystemArch::X86_64Linux),
-        narinfo_meta: NarInfoMeta::try_from(NarInfoFields {
-            store_path: format!("/nix/store/{hash}-{name}"),
-            nar_basename: format!("{name}.nar.xz"),
-            nar_hash: digest.to_string(),
-            ..Default::default()
-        })
+        narinfo_meta: NarInfoMeta::try_from(NarInfoFields::new(
+            format!("/nix/store/{hash}-{name}").parse().unwrap(),
+            format!("{name}.nar.xz"),
+            digest.as_str().parse().unwrap(),
+        ))
         .unwrap(),
         nar_digest: digest,
-        nar_size: 100,
-        added: "2026-08-29T00:00:00Z".into(),
+        nar_size: 100.try_into().unwrap(),
+        added: "2026-08-29T00:00:00Z".parse().unwrap(),
         origin: None,
     }
 }

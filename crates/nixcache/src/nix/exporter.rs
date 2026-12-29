@@ -2,7 +2,7 @@ use crate::error::NixCommand;
 use std::{
     io,
     num::{NonZeroU64, NonZeroUsize},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Stdio,
     sync::Arc,
     time::{Duration, Instant},
@@ -11,8 +11,8 @@ use std::{
 use async_compression::{Level, tokio::write::ZstdEncoder};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{
-    IndexEntry, IndexEntryFields, NarDigest, NarInfoFields, NarInfoMeta, OriginMetadata, StoreHash,
-    SystemArch, timestamp,
+    Compression, IndexEntry, IndexEntryFields, NarDigest, NarInfoFields, NarInfoMeta,
+    OriginMetadata, PublicKey, StoreHash, SystemArch, Timestamp,
 };
 use nixcache_ghcr::{
     BlobTransfer, OciClient, OciError, OciTransport, ReqwestTransport, TransportError,
@@ -26,7 +26,7 @@ use tokio_util::io::ReaderStream;
 use tracing::info;
 
 use crate::{
-    error::{BuilderError, CompressionError, NarInfoParseError, NixExecError},
+    error::{BuilderError, CompressionError, NixExecError},
     nix::{
         diagnostic::{Cause, Decision, Failures, Stage, Step},
         driver::parse_path_info_items_typed,
@@ -254,7 +254,7 @@ impl ExportedStorePath {
     pub(crate) fn verify<T: OciTransport + Clone>(
         client: &OciClient<T>,
         index_entry: IndexEntry,
-        key: &str,
+        key: &PublicKey,
     ) -> Result<Self, BuilderError> {
         let store_hash = client.paths().verify(&index_entry, key)?;
         let manifest_digest = index_entry
@@ -266,7 +266,6 @@ impl ExportedStorePath {
         let file_size = index_entry
             .narinfo_meta
             .file_size
-            .and_then(NonZeroU64::new)
             .ok_or(ExportError::MissingSize)?;
         Ok(Self {
             store_hash,
@@ -411,7 +410,7 @@ impl ParallelExporter {
                     if config.strict {
                         return Err(e);
                     }
-                    report.failed.push((path, e));
+                    report.failed.push((path.to_string(), e));
                 }
             }
         }
@@ -483,9 +482,7 @@ impl ParallelExporter {
         attempts.stage = Step::Export;
         let expected = content(item)?;
         let store_path = &item.path;
-        let hash = item
-            .store_hash()
-            .ok_or_else(|| NarInfoParseError::InvalidStorePath(store_path.clone()))?;
+        let store_hash = store_path.hash();
 
         // 通过当前 Store 读取已登记路径。直接 dump 宿主文件系统会绕过 NIX_REMOTE。
         let mut dump_proc = Command::new("nix")
@@ -556,40 +553,22 @@ impl ParallelExporter {
         }
 
         let nar_digest_obj = NarDigest::parse(nar_digest.as_str())?;
-        let deriver_bname = item
-            .deriver
-            .as_deref()
-            .map(|deriver| {
-                Path::new(deriver)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .map(str::to_string)
-                    .ok_or_else(|| NarInfoParseError::InvalidStorePath(deriver.to_string()))
-            })
-            .transpose()?;
-
-        // 构造 NarInfo 与 IndexEntry
-
+        let file_size = nar_size
+            .try_into()
+            .map_err(|_| BuilderError::Export(ExportError::EmptyArchive))?;
         let narinfo_meta = NarInfoMeta::try_from(NarInfoFields {
-            store_path: store_path.to_string(),
-            nar_basename: format!("{}.nar.zst", hash),
-            compression: Some("zstd".to_string()),
-            file_hash: Some(nar_digest_obj.to_string()),
-            file_size: Some(nar_size),
+            store_path: store_path.clone(),
+            nar_basename: format!("{store_hash}.nar.zst"),
+            compression: Some(Compression::Zstd),
+            file_hash: Some(nar_digest_obj.as_str().parse()?),
+            file_size: Some(file_size),
             nar_hash: item.nar_hash.clone(),
             references: item.normalized_references(),
-            deriver: deriver_bname,
+            deriver: item.deriver.as_ref().map(|path| path.basename().clone()),
             signatures: item.signatures.clone(),
             ca: item.ca.clone(),
         })?;
-
-        let name = Path::new(store_path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|s| s.split_once('-'))
-            .map(|x| x.1.to_string())
-            .ok_or_else(|| NarInfoParseError::InvalidStorePath(store_path.clone()))?;
-
+        let name = store_path.name().to_string();
         let mut index_entry = IndexEntry::try_from(IndexEntryFields {
             manifest: None,
             name,
@@ -598,7 +577,7 @@ impl ParallelExporter {
             nar_digest: nar_digest_obj,
             // Nix 签名覆盖未压缩大小；不可用更大的压缩文件大小替代它。
             nar_size: item.nar_size,
-            added: timestamp::seconds_z(UtcDateTime::now()),
+            added: Timestamp::seconds(UtcDateTime::now())?,
             origin,
         })?;
         // 新建路径清单后即可用于无索引恢复，须先回读核对压缩摘要、解压内容和两种大小。
@@ -608,7 +587,7 @@ impl ParallelExporter {
         // 标准 Nix 签名和清单绑定使用同一已核实的密钥。仅对回读通过的正文签名，
         // 不能把测试或构建用签名写回本机 Store，也不能让它成为后续构建的复用依据。
         if verify_private(item, signer.public_key()).is_err() {
-            index_entry.add_signature(signer.sign(&expected))?;
+            index_entry.add_parsed_signature(signer.sign(&expected))?;
         }
         oci_client
             .paths()
@@ -657,7 +636,7 @@ mod tests {
                 "narSize": 1024,
                 "references": ["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-dep"],
                 "deriver": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-test.drv",
-                "signatures": ["sig1", "sig2"]
+                "signatures": ["one:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==", "two:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="]
             }
         ]"#;
 
@@ -672,7 +651,7 @@ mod tests {
             item.nar_hash,
             "sha256:0111111111111111111111111111111111111111111111111111"
         );
-        assert_eq!(item.nar_size, 1024);
+        assert_eq!(item.nar_size.get(), 1024);
         assert_eq!(
             item.normalized_references(),
             vec!["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-dep"]
@@ -681,7 +660,13 @@ mod tests {
             item.deriver.as_deref(),
             Some("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-test.drv")
         );
-        assert_eq!(item.signatures, vec!["sig1", "sig2"]);
+        assert_eq!(
+            item.signatures,
+            vec![
+                "one:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+                "two:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+            ]
+        );
 
         let object_json = r#"{
             "/nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-test-pkg": {
@@ -702,7 +687,7 @@ mod tests {
             item2.nar_hash,
             "sha256:0222222222222222222222222222222222222222222222222222"
         );
-        assert_eq!(item2.nar_size, 2048);
+        assert_eq!(item2.nar_size.get(), 2048);
     }
 
     #[test]
@@ -790,7 +775,7 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         let oci = create_tokio_reqwest_client(
             &server.address().to_string(),
-            "test/repo",
+            &"test/repo".parse().unwrap(),
             RegistryCredentials::anonymous(),
             true,
             Default::default(),
@@ -889,7 +874,7 @@ mod tests {
             .await;
         let oci = create_tokio_reqwest_client(
             &server.address().to_string(),
-            "test/repo",
+            &"test/repo".parse().unwrap(),
             RegistryCredentials::anonymous(),
             true,
             Default::default(),
@@ -915,8 +900,8 @@ mod tests {
         assert!(report.total_bytes_uploaded() > 0);
         for exported in report.successful() {
             let entry = exported.entry();
-            assert_eq!(entry.store_hash().as_ref(), Some(exported.store_hash()));
-            assert_eq!(entry.narinfo_meta.file_size, Some(exported.file_size()));
+            assert_eq!(entry.store_hash(), exported.store_hash());
+            assert_eq!(entry.narinfo_meta.file_size, Some(exported.file_size));
             assert_eq!(
                 entry.manifest.as_ref().map(|p| &p.digest),
                 Some(exported.manifest_digest())

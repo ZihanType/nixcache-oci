@@ -67,15 +67,12 @@ fn loom_verify_same_challenge_has_one_current_leader() {
     loom::model(|| {
         let transport = transport_with_route(StatusCode::OK, "loom-token");
         let endpoint = test_endpoint();
-        let manager = Arc::new(
-            TokenManager::new(
-                &endpoint,
-                "test/repo",
-                RegistryCredentials::new("secret").unwrap(),
-                false,
-            )
-            .unwrap(),
-        );
+        let manager = Arc::new(TokenManager::new(
+            &endpoint,
+            &"test/repo".parse().unwrap(),
+            RegistryCredentials::new("secret").unwrap(),
+            false,
+        ));
         let handles: Vec<_> = (0..2)
             .map(|_| {
                 let manager = Arc::clone(&manager);
@@ -102,15 +99,12 @@ fn loom_verify_different_challenges_do_not_share_flight_or_cache() {
     builder.check(|| {
         let transport = transport_with_route(StatusCode::OK, "scoped-token");
         let endpoint = test_endpoint();
-        let manager = Arc::new(
-            TokenManager::new(
-                &endpoint,
-                "test/repo",
-                RegistryCredentials::new("secret").unwrap(),
-                false,
-            )
-            .unwrap(),
-        );
+        let manager = Arc::new(TokenManager::new(
+            &endpoint,
+            &"test/repo".parse().unwrap(),
+            RegistryCredentials::new("secret").unwrap(),
+            false,
+        ));
         let first = {
             let manager = Arc::clone(&manager);
             let transport = Arc::clone(&transport);
@@ -132,15 +126,12 @@ fn loom_verify_failed_flight_wakes_waiter_without_stale_result() {
     loom::model(|| {
         let transport = transport_with_route(StatusCode::INTERNAL_SERVER_ERROR, "unused");
         let endpoint = test_endpoint();
-        let manager = Arc::new(
-            TokenManager::new(
-                &endpoint,
-                "test/repo",
-                RegistryCredentials::new("secret").unwrap(),
-                false,
-            )
-            .unwrap(),
-        );
+        let manager = Arc::new(TokenManager::new(
+            &endpoint,
+            &"test/repo".parse().unwrap(),
+            RegistryCredentials::new("secret").unwrap(),
+            false,
+        ));
         let handles: Vec<_> = (0..2)
             .map(|_| {
                 let manager = Arc::clone(&manager);
@@ -180,11 +171,10 @@ fn loom_verify_refresh_starts_new_generation() {
                 let endpoint = test_endpoint();
                 let manager = TokenManager::new(
                     &endpoint,
-                    "test/repo",
+                    &"test/repo".parse().unwrap(),
                     RegistryCredentials::new("secret").unwrap(),
                     false,
-                )
-                .unwrap();
+                );
                 let first =
                     loom_block_on(manager.get_token(&*transport, &challenge("pull"))).unwrap();
                 let refreshed =

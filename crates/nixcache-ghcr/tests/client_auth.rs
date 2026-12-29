@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use nixcache_ghcr::{BearerChallenge, MockResponse, MockRouterTransport, OciClient, OciError};
-use nixcache_ghcr::{ContentDigest, RegistryCredentials};
+use nixcache_ghcr::{ContentDigest, RegistryCredentials, canonical_repository};
 
 #[test]
 fn rejects_custom_hosts_and_package_paths() {
@@ -11,15 +11,16 @@ fn rejects_custom_hosts_and_package_paths() {
     ] {
         let transport = MockRouterTransport::default();
         assert!(
-            OciClient::with_transport(
-                host,
-                repo,
-                RegistryCredentials::anonymous(),
-                true,
-                transport.clone(),
-                Default::default()
-            )
-            .is_err()
+            canonical_repository(repo)
+                .and_then(|repo| OciClient::with_transport(
+                    host,
+                    &repo,
+                    RegistryCredentials::anonymous(),
+                    true,
+                    transport.clone(),
+                    Default::default()
+                ))
+                .is_err()
         );
         assert!(transport.request_urls.is_empty());
     }
@@ -39,7 +40,7 @@ async fn token_exchange_failure_is_visible() {
     );
     let client = OciClient::with_transport(
         "ghcr.io",
-        "test/repo",
+        &"test/repo".parse().unwrap(),
         RegistryCredentials::new("fallback-token").unwrap(),
         true,
         transport,

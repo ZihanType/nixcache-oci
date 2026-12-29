@@ -1,7 +1,10 @@
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use nixcache_core::json::from_str;
-use nixcache_ghcr::RegistryCredentials;
+use nixcache_ghcr::{
+    ContentDigest, DescriptorMediaType as Media, OciDescriptor, OciImageIndex, OciPlatform, OciTag,
+    PreparedIndex, RegistryCredentials, SystemArch, build_image_index,
+};
 use nixcache_ghcr::{
     EMPTY_CONFIG_DIGEST, MockResponse, MockRouterTransport, OciClient, OciError, OciImageManifest,
     OciReadLimits,
@@ -33,8 +36,12 @@ fn nar_descriptors_use_stream_limits_while_metadata_and_configs_remain_bounded()
             None => {
                 result.unwrap();
                 // 每个受控清单只描述一个归档，不允许再附一层可变元数据。
-                let mut mixed = manifest;
-                mixed.layers.push(mixed.layers[0].clone());
+                let layer = serde_json::to_string(&manifest.layers()[0]).unwrap();
+                let json = manifest
+                    .to_json_string()
+                    .unwrap()
+                    .replace(&layer, &format!("{layer},{layer}"));
+                let mixed: OciImageManifest = from_str(&json).unwrap();
                 assert!(mixed.validate_for(&limits, "mixed").is_err());
             }
             Some(expected) => assert!(
@@ -65,9 +72,8 @@ fn tags_response(tags: &[String]) -> MockResponse {
 }
 
 #[tokio::test]
-async fn get_and_put_manifest_use_manifest_client() {
-    let manifest_content =
-        r#"{"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json"}"#;
+async fn raw_response_is_not_an_uploadable_image_or_index() {
+    let raw = r#"{"schemaVersion": 2, "mediaType":"application/vnd.oci.image.manifest.v1+json"}"#;
     let transport = MockRouterTransport::default();
     transport.add_route(
         "GET",
@@ -75,12 +81,12 @@ async fn get_and_put_manifest_use_manifest_client() {
         MockResponse {
             status: StatusCode::OK,
             headers: HeaderMap::new(),
-            body: Bytes::from(manifest_content),
+            body: Bytes::from(raw),
         },
     );
     transport.add_route(
         "PUT",
-        "/manifests/fail-tag",
+        "/manifests/nixcache-initialized",
         MockResponse {
             status: StatusCode::FORBIDDEN,
             headers: HeaderMap::new(),
@@ -89,36 +95,120 @@ async fn get_and_put_manifest_use_manifest_client() {
     );
     let client = OciClient::with_transport(
         "ghcr.io",
-        "test/repo",
+        &"test/repo".parse().unwrap(),
         RegistryCredentials::anonymous(),
         true,
-        transport,
+        transport.clone(),
         Default::default(),
     )
     .unwrap();
+    let tag = "fixture-manifest".parse::<OciTag>().unwrap();
+    let response = client
+        .manifests()
+        .get_with_digest(&tag)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.body(), raw);
     assert_eq!(
-        client.manifests().get("fixture-manifest").await.unwrap(),
-        Some(manifest_content.to_string())
+        response.digest(),
+        &ContentDigest::from_bytes(raw.as_bytes())
     );
-    assert!(
-        client
-            .manifests()
-            .put("fixture-manifest", manifest_content)
-            .await
-            .is_ok()
-    );
+    assert!(client.manifests().fetch_artifact(&tag).await.is_err());
+    assert!(PreparedIndex::parse(response.into_body()).is_err());
+    assert!(transport.put_requests.is_empty());
     assert!(matches!(
-        client.manifests().put("fail-tag", manifest_content).await,
+        client.manifests().write_initial_marker().await,
         Err(OciError::ManifestPushFailed(StatusCode::FORBIDDEN))
     ));
 }
 
+#[test]
+fn image_index_checks_children_platforms_and_external_fields_at_construction() {
+    use nixcache_ghcr::error::DescriptorError;
+    let child = OciDescriptor {
+        media_type: Media::Image,
+        digest: ContentDigest::from_bytes(b"child"),
+        size: 5,
+        platform: Some(OciPlatform::from_system(&SystemArch::X86_64Linux)),
+        annotations: None,
+    };
+    let index = build_image_index(vec![child.clone()], "ok").unwrap();
+    let raw = index.to_json_string().unwrap();
+    let extended = raw.replacen('{', r#"{"extension":{"extra":true},"#, 1);
+    assert_eq!(from_str::<OciImageIndex>(&extended).unwrap(), index);
+    assert!(
+        from_str::<OciImageIndex>(&raw.replace(Media::Image.as_str(), Media::Config.as_str()))
+            .is_err()
+    );
+    assert!(from_str::<OciImageIndex>(&raw.replacen('{', r#"{"x":1,"x":2,"#, 1)).is_err());
+    assert!(
+        matches!(build_image_index(vec![child.clone(),child.clone()], "duplicate"),
+        Err(OciError::InvalidDescriptor(DescriptorError::DuplicatePlatform(d))) if d == child.digest)
+    );
+    let mut conflict = child.clone();
+    conflict.annotations =
+        Some([("org.nixos.nixcache.system".into(), "aarch64-linux".into())].into());
+    assert!(matches!(
+        build_image_index(vec![conflict], "conflict"),
+        Err(OciError::InvalidDescriptor(DescriptorError::Conflict(_)))
+    ));
+    let mut missing = child.clone();
+    missing.platform = None;
+    assert!(matches!(
+        build_image_index(vec![missing], "missing"),
+        Err(OciError::InvalidDescriptor(DescriptorError::NoPlatform(_)))
+    ));
+    let mut config = child.clone();
+    config.media_type = Media::Config;
+    assert!(
+        matches!(build_image_index(vec![config], "config"), Err(OciError::InvalidDescriptor(DescriptorError::ChildType(d))) if d==child.digest)
+    );
+}
+
+#[tokio::test]
+async fn head_requires_a_parsed_digest_and_distinguishes_missing_tag() {
+    let transport = MockRouterTransport::default();
+    let client = OciClient::with_transport(
+        "ghcr.io",
+        &"test/repo".parse().unwrap(),
+        RegistryCredentials::anonymous(),
+        false,
+        transport.clone(),
+        Default::default(),
+    )
+    .unwrap();
+    let digest = ContentDigest::from_bytes(b"verified");
+    let tag = "fixture".parse().unwrap();
+    assert_eq!(client.manifests().head(&tag).await.unwrap(), None);
+    for (name, value, valid) in [
+        ("Docker-Content-Digest", digest.to_string(), true),
+        ("ETag", format!(r#"W/"{digest}""#), true),
+        ("ETag", "opaque".to_owned(), false),
+        ("Docker-Content-Digest", "bad".to_owned(), false),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(name, value.parse().unwrap());
+        transport.add_route(
+            "HEAD",
+            "/manifests/fixture",
+            MockResponse {
+                status: StatusCode::OK,
+                headers,
+                body: Bytes::new(),
+            },
+        );
+        let result = client.manifests().head(&tag).await;
+        if valid {
+            assert_eq!(result.unwrap().as_ref(), Some(&digest));
+        } else {
+            assert!(matches!(result, Err(OciError::InvalidDigestHeader { .. })));
+        }
+    }
+}
+
 #[tokio::test]
 async fn put_manifest_ensures_empty_config_blob() {
-    let manifest = format!(
-        r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"digest":"{}"}}}}"#,
-        EMPTY_CONFIG_DIGEST
-    );
     let transport = MockRouterTransport::default();
     transport.add_route(
         "HEAD",
@@ -140,7 +230,7 @@ async fn put_manifest_ensures_empty_config_blob() {
     );
     transport.add_route(
         "PUT",
-        "/manifests/fixture-manifest",
+        "/manifests/nixcache-initialized",
         MockResponse {
             status: StatusCode::CREATED,
             headers: HeaderMap::new(),
@@ -149,20 +239,14 @@ async fn put_manifest_ensures_empty_config_blob() {
     );
     let client = OciClient::with_transport(
         "ghcr.io",
-        "test/repo",
+        &"test/repo".parse().unwrap(),
         RegistryCredentials::anonymous(),
         true,
         transport,
         Default::default(),
     )
     .unwrap();
-    assert!(
-        client
-            .manifests()
-            .put("fixture-manifest", &manifest)
-            .await
-            .is_ok()
-    );
+    assert!(client.manifests().write_initial_marker().await.is_ok());
 }
 
 #[tokio::test]
@@ -188,7 +272,7 @@ async fn get_manifest_with_digest_rejects_invalid_utf8() {
     );
     let client = OciClient::with_transport(
         "ghcr.io",
-        "test/repo",
+        &"test/repo".parse().unwrap(),
         RegistryCredentials::anonymous(),
         false,
         transport,
@@ -198,7 +282,7 @@ async fn get_manifest_with_digest_rejects_invalid_utf8() {
     assert!(
         client
             .manifests()
-            .get_with_digest("valid-tag")
+            .get_with_digest(&"valid-tag".parse::<OciTag>().unwrap())
             .await
             .unwrap()
             .is_some()
@@ -206,7 +290,7 @@ async fn get_manifest_with_digest_rejects_invalid_utf8() {
     assert!(matches!(
         client
             .manifests()
-            .get_with_digest("invalid-utf8")
+            .get_with_digest(&"invalid-utf8".parse::<OciTag>().unwrap())
             .await
             .unwrap_err(),
         OciError::InvalidUtf8Manifest(_)
@@ -233,7 +317,7 @@ async fn list_tags_collects_all_pages_with_context() {
 
     let client = OciClient::with_transport(
         "ghcr.io",
-        "test/repo",
+        &"test/repo".parse().unwrap(),
         RegistryCredentials::anonymous(),
         false,
         transport,
@@ -241,10 +325,10 @@ async fn list_tags_collects_all_pages_with_context() {
     )
     .unwrap();
     let result = client.manifests().list_tags().await.unwrap();
-    assert_eq!(result.pages_fetched, 3);
-    assert_eq!(result.tags.len(), 201);
-    assert_eq!(result.tags.first().map(String::as_str), Some("tag-000"));
-    assert_eq!(result.tags.last().map(String::as_str), Some("tag-200"));
+    assert_eq!(result.pages_fetched(), 3);
+    assert_eq!(result.tags().len(), 201);
+    assert_eq!(result.tags().first().map(OciTag::as_str), Some("tag-000"));
+    assert_eq!(result.tags().last().map(OciTag::as_str), Some("tag-200"));
 }
 
 #[tokio::test]
@@ -255,7 +339,7 @@ async fn list_tags_accepts_an_empty_page_after_exactly_one_full_page() {
     transport.add_route("GET", "/tags/list?n=100&last=tag-099", tags_response(&[]));
     let client = OciClient::with_transport(
         "ghcr.io",
-        "test/repo",
+        &"test/repo".parse().unwrap(),
         RegistryCredentials::anonymous(),
         false,
         transport,
@@ -263,8 +347,14 @@ async fn list_tags_accepts_an_empty_page_after_exactly_one_full_page() {
     )
     .unwrap();
     let result = client.manifests().list_tags().await.unwrap();
-    assert_eq!(result.tags, page);
-    assert_eq!(result.pages_fetched, 2);
+    assert!(
+        result
+            .tags()
+            .iter()
+            .map(OciTag::as_str)
+            .eq(page.iter().map(String::as_str))
+    );
+    assert_eq!(result.pages_fetched(), 2);
 }
 
 #[tokio::test]
@@ -284,7 +374,7 @@ async fn list_tags_fails_closed_when_a_later_page_is_invalid() {
 
     let client = OciClient::with_transport(
         "ghcr.io",
-        "test/repo",
+        &"test/repo".parse().unwrap(),
         RegistryCredentials::anonymous(),
         false,
         transport,
@@ -310,7 +400,7 @@ async fn list_tags_rejects_a_duplicate_page_without_looping() {
     transport.add_route("GET", "/tags/list?n=100&last=tag-099", tags_response(&page));
     let client = OciClient::with_transport(
         "ghcr.io",
-        "test/repo",
+        &"test/repo".parse().unwrap(),
         RegistryCredentials::anonymous(),
         false,
         transport,
@@ -329,24 +419,14 @@ async fn list_tags_rejects_a_duplicate_page_without_looping() {
 }
 
 #[tokio::test]
-async fn list_tags_percent_encodes_cursor_and_does_not_delete_on_failure() {
+async fn list_tags_rejects_an_invalid_cursor_before_requesting_the_next_page() {
     let transport = MockRouterTransport::default();
     let mut first: Vec<String> = (0..99).map(|index| format!("tag-{index:03}")).collect();
     first.push("last +/% 测试".to_string());
     transport.add_route("GET", "/tags/list?n=100", tags_response(&first));
-    transport.add_route(
-        "GET",
-        "/tags/list?n=100&last=last%20%2B%2F%25%20%E6%B5%8B%E8%AF%95",
-        MockResponse {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            headers: HeaderMap::new(),
-            body: Bytes::new(),
-        },
-    );
-
     let client = OciClient::with_transport(
         "ghcr.io",
-        "test/repo",
+        &"test/repo".parse().unwrap(),
         RegistryCredentials::anonymous(),
         true,
         transport.clone(),
@@ -355,5 +435,6 @@ async fn list_tags_percent_encodes_cursor_and_does_not_delete_on_failure() {
     .unwrap();
     let error = client.manifests().list_tags().await.unwrap_err();
     assert!(matches!(error, OciError::PaginationFailed { .. }));
+    assert_eq!(transport.request_urls.len(), 1);
     assert!(transport.delete_requests.pop().is_none());
 }

@@ -3,8 +3,10 @@
 use std::sync::Arc;
 
 use nixcache_core::{
-    IndexEntry, PathOutcome, UploadLedger, json::JsonError, retention::ManagedArchive,
-    timestamp::seconds_z,
+    IndexEntry, PathOutcome, UploadLedger,
+    json::JsonError,
+    retention::ManagedArchive,
+    timestamp::{self, seconds_z},
 };
 use nixcache_ghcr::{MockRouterTransport, RegistryCredentials};
 use serde_json::to_string;
@@ -30,15 +32,7 @@ fn inputs() -> Inputs {
     Inputs {
         run_id: Some(submission.receipt.origin.run_id),
         run_attempt: Some(attempt(2)),
-        public_key: Some(
-            submission
-                .receipt
-                .public_key
-                .as_deref()
-                .unwrap()
-                .parse()
-                .unwrap(),
-        ),
+        public_key: submission.receipt.public_key.clone(),
         ..Default::default()
     }
 }
@@ -70,9 +64,9 @@ fn draft(at: UtcDateTime) -> PlanDraft {
     PlanDraft {
         prepared: from_slice(&to_vec(&sample(at)).unwrap()).unwrap(),
         round: RoundDraft {
-            repo: REPO.into(),
+            repo: REPO.parse().unwrap(),
             run: 7.try_into().unwrap(),
-            attempt: attempt(1),
+            attempt: attempt(1).into(),
             input: "sample".into(),
             receipts: BTreeMap::from([(SYSTEM, FrozenReceipt::parse(attempt(1), body).unwrap())]),
             rejected: BTreeMap::new(),
@@ -139,13 +133,13 @@ fn prepared_binds_bytes_previous_time_and_change_scope() {
 #[test]
 fn selecting_existing_compression_does_not_rewrite_uploaded_outcome() {
     let ctx = inputs();
-    let session = Run::new(&ctx, Some(REPO.into()), None).unwrap();
+    let session = Run::new(&ctx, Some(REPO.parse().unwrap()), None).unwrap();
     let source = draft(UtcDateTime::now());
     let original = source.round.receipts[&SYSTEM].body.clone();
     let plan = source.freeze(&session).unwrap();
     let oci = OciClient::with_transport(
         "ghcr.io",
-        REPO,
+        &REPO.parse().unwrap(),
         RegistryCredentials::anonymous(),
         false,
         MockRouterTransport::new(),
@@ -155,7 +149,7 @@ fn selecting_existing_compression_does_not_rewrite_uploaded_outcome() {
     let snapshot = restore_snapshot(
         &session,
         plan.record().bytes(),
-        attempt(1),
+        attempt(1).into(),
         session.id().unwrap(),
         attempt(2),
     )
@@ -188,7 +182,7 @@ fn sources_require_disjoint_exact_partition_and_fresh_current_receipt() {
     let round = &mut draft.round;
     let systems = BTreeSet::from([SYSTEM, OTHER]);
     let selection = BTreeMap::from([(SYSTEM, attempt(1)), (OTHER, attempt(2))]);
-    round.attempt = attempt(2);
+    round.attempt = attempt(2).into();
     let check = |r: &RoundDraft, now| r.check_sources(&systems, &selection, key, now);
     assert!(check(round, at).is_err());
     let second = RAW
@@ -226,7 +220,7 @@ fn ledger_must_contain_the_chosen_hash_even_when_counts_match() {
         entry.manifest.as_ref().unwrap().digest.clone(),
         ManagedArchive::try_new(
             entry.nar_digest.clone(),
-            entry.narinfo_meta.file_size.unwrap(),
+            entry.narinfo_meta.file_size.unwrap().get(),
         )
         .unwrap(),
     );

@@ -1,4 +1,5 @@
 //! 系统凭据只交给当前用户的代理。Nix 使用独立的短期本地口令。
+use nixcache_core::Repository;
 use std::{
     env, fs,
     io::{self, IsTerminal, Write},
@@ -74,12 +75,12 @@ enum Cache {
     Clean(OciTargetArgs),
 }
 
-pub(super) fn directory(repo: &str) -> Result<PathBuf, ProxyError> {
+pub(super) fn directory(repo: &Repository) -> Result<PathBuf, ProxyError> {
     let home = env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .ok_or(ProxyError::Home)?;
-    let index = home.join(".cache/nixcache-proxy").join(repo);
+    let index = home.join(".cache/nixcache-proxy").join(repo.as_str());
     partial::private(
         &index,
         home.metadata()
@@ -98,7 +99,7 @@ pub fn clean(args: CacheArgs) -> Result<(), ProxyError> {
     Ok(())
 }
 
-pub(super) fn stored(repo: &str, non_interactive: bool) -> Result<Secrets, ProxyError> {
+pub(super) fn stored(repo: &Repository, non_interactive: bool) -> Result<Secrets, ProxyError> {
     let bytes = if non_interactive {
         credentials::load_silently(GHCR, repo).map_err(ProxyError::NonInteractive)?
     } else {

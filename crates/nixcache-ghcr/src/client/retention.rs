@@ -1,19 +1,19 @@
 use crate::error::DescriptorError;
-use nixcache_core::json::JsonError;
+use nixcache_core::Repository;
 use std::collections::BTreeMap;
 
 use nixcache_core::{UploadLedger, timestamp::precise_offset};
 
 use time::UtcDateTime;
 
-use super::{OciClient, endpoint::compute_sha256_digest};
+use super::{OciClient, index::index_layers, manifest::ManifestUpload};
 use crate::{
-    ContentDigest, DescriptorMediaType as Media, ZstdCodec,
+    ContentDigest, DescriptorMediaType as Media, OciTag, ZstdCodec,
     codec::decode_metadata,
     error::OciError,
     manifest::{
-        EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciArtifactManifest,
-        OciDescriptor, OciImageManifest,
+        EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, OciArtifactManifest, OciDescriptor,
+        OciImageManifest,
     },
     transport::OciTransport,
 };
@@ -41,7 +41,32 @@ impl ManagedKind {
     }
 }
 pub const MANAGED_KIND: &str = "org.nixos.nixcache.managed";
-const CHECK_TAG: &str = "nixcache-retention-permission-check";
+const CHECK_TAG: OciTag = OciTag::literal("nixcache-retention-permission-check");
+
+/// 只由本包已核对并上传的账本产生，不能用其他媒体类型的描述符替代。
+#[must_use]
+#[derive(Debug)]
+pub struct UploadedLedger {
+    layer: OciDescriptor,
+    repo: Repository,
+    authority: String,
+}
+
+impl UploadedLedger {
+    pub fn descriptor(&self) -> &OciDescriptor {
+        &self.layer
+    }
+
+    pub(super) fn for_client<T: OciTransport + Clone>(
+        &self,
+        client: &OciClient<T>,
+    ) -> Result<OciDescriptor, OciError> {
+        if &self.repo != client.repo() || self.authority != client.authority() {
+            return Err(DescriptorError::ForeignLedger.into());
+        }
+        Ok(self.layer.clone())
+    }
+}
 
 pub struct RetentionClient<'a, T: OciTransport> {
     client: &'a OciClient<T>,
@@ -52,31 +77,32 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         Self { client }
     }
 
-    async fn manifest(
-        &self,
-        reference: &str,
-    ) -> Result<Option<(OciImageManifest, String)>, OciError> {
-        match self.client.manifests().fetch_artifact(reference).await? {
-            None => Ok(None),
-            Some(artifact) => match artifact.manifest {
-                OciArtifactManifest::Manifest(manifest) => Ok(Some((manifest, artifact.digest))),
-                OciArtifactManifest::Index(_) => {
-                    Err(OciError::from(DescriptorError::ExpectedManifest))
-                }
-            },
+    async fn probe(&self) -> Result<Option<ContentDigest>, OciError> {
+        let Some(artifact) = self.client.manifests().fetch_artifact(&CHECK_TAG).await? else {
+            return Ok(None);
+        };
+        let (manifest, digest) = artifact.into_parts();
+        let OciArtifactManifest::Manifest(image) = manifest else {
+            return Err(DescriptorError::ExpectedManifest.into());
+        };
+        validate_kind(&image, ManagedKind::PermissionCheck)?;
+        if image.layers()[0].digest.as_str() != EMPTY_CONFIG_DIGEST {
+            return Err(DescriptorError::ProbeData.into());
         }
+        Ok(Some(digest))
     }
 
     pub async fn read_ledger(
         &self,
         index: &OciImageManifest,
     ) -> Result<Option<UploadLedger>, OciError> {
-        let Some(layer) = index.layers.get(1) else {
+        let Some(layer) = index.layers().get(1) else {
             return Ok(None);
         };
         if layer.media_type != Media::Ledger {
             return Err(OciError::from(DescriptorError::LedgerType));
         }
+        let layer = index_layers(index)?.ledger;
         let bytes = self.client.blobs().get_metadata_descriptor(layer).await?;
         let raw = ZstdCodec::decompress_limited(
             &bytes,
@@ -84,51 +110,54 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         )?;
         let ledger: UploadLedger = decode_metadata(&raw)?;
         ledger.validate()?;
-        if ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
+        if &ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
             return Err(DescriptorError::ForeignLedger.into());
         }
         Ok(Some(ledger))
     }
 
-    pub async fn write_ledger(&self, ledger: &UploadLedger) -> Result<OciDescriptor, OciError> {
+    pub async fn write_ledger(&self, ledger: &UploadLedger) -> Result<UploadedLedger, OciError> {
         ledger.validate()?;
-        if ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
+        if &ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
             return Err(OciError::from(DescriptorError::ForeignLedger));
         }
         let (digest, size, _) = self.client.blobs().push_zstd_metadata(ledger).await?;
-        Ok(OciDescriptor {
-            media_type: Media::Ledger,
-            digest,
-            size,
-            platform: None,
-            annotations: None,
+        Ok(UploadedLedger {
+            repo: self.client.repo().to_owned(),
+            authority: self.client.authority().to_owned(),
+            layer: OciDescriptor {
+                media_type: Media::Ledger,
+                digest,
+                size,
+                platform: None,
+                annotations: None,
+            },
         })
     }
 
     /// 只创建并删除固定的权限探测产物，不引用任何缓存 NAR。
     pub async fn check_delete_permission(&self) -> Result<(), OciError> {
-        self.client.blobs().ensure_empty_config().await?;
-        let candidate = self.client.run_manifest(
-            ManagedKind::PermissionCheck,
-            Media::Config,
-            ContentDigest::from_bytes(b"{}"),
-            EMPTY_CONFIG_SIZE,
-        );
-        let existing = self.manifest(CHECK_TAG).await?;
-        let digest = if let Some((manifest, digest)) = existing {
-            validate_kind(&manifest, ManagedKind::PermissionCheck)?;
-            if manifest.layers[0].digest.as_str() != EMPTY_CONFIG_DIGEST {
-                return Err(OciError::from(DescriptorError::ProbeData));
-            }
+        let digest = if let Some(digest) = self.probe().await? {
             digest
         } else {
-            let json = candidate.canonical_json().map_err(JsonError::Encode)?;
-            self.client.manifests().put(CHECK_TAG, &json).await?;
-            compute_sha256_digest(json.as_bytes())
+            let mut candidate = artifact_manifest(
+                ManagedKind::PermissionCheck,
+                Media::Config,
+                ContentDigest::from_bytes(b"{}"),
+                EMPTY_CONFIG_SIZE,
+            );
+            self.client.annotate_run(&mut candidate, UtcDateTime::now());
+            let upload = ManifestUpload::canonical(candidate)?;
+            self.client.blobs().ensure_empty_config().await?;
+            // 已存在的同名标签只能在核对实际清单之后使用，竞态下不覆盖。
+            if !self.client.manifests().create(&CHECK_TAG, &upload).await? {
+                return Err(DescriptorError::ForeignProbe.into());
+            }
+            upload.raw().digest().clone()
         };
         let api = self.client.github()?;
         let id = api
-            .probe_id(&digest, CHECK_TAG)
+            .probe_id(&digest, &CHECK_TAG)
             .await?
             .ok_or_else(|| OciError::from(DescriptorError::ProbeUnverified))?;
         api.delete_package_version(id).await?;
@@ -140,15 +169,14 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
 }
 
 fn validate_kind(manifest: &OciImageManifest, kind: ManagedKind) -> Result<(), OciError> {
-    if manifest.layers.len() != 1
-        || manifest.config.media_type != Media::Config
-        || manifest.config.size != EMPTY_CONFIG_SIZE
-        || manifest.layers[0].media_type != Media::Config
-        || manifest.layers[0].size != EMPTY_CONFIG_SIZE
-        || manifest.config.digest.as_str() != EMPTY_CONFIG_DIGEST
+    if manifest.layers().len() != 1
+        || manifest.config().media_type != Media::Config
+        || manifest.config().size != EMPTY_CONFIG_SIZE
+        || manifest.layers()[0].media_type != Media::Config
+        || manifest.layers()[0].size != EMPTY_CONFIG_SIZE
+        || manifest.config().digest.as_str() != EMPTY_CONFIG_DIGEST
         || manifest
-            .annotations
-            .as_ref()
+            .annotations()
             .and_then(|values| values.get(MANAGED_KIND))
             .map(String::as_str)
             != Some(kind.as_str())
@@ -160,26 +188,14 @@ fn validate_kind(manifest: &OciImageManifest, kind: ManagedKind) -> Result<(), O
 
 impl<T: OciTransport> OciClient<T> {
     /// 仅索引和权限探测记录本次运行。固定空标记和路径清单不能携带来源和时间。
-    pub(super) fn run_manifest(
-        &self,
-        kind: ManagedKind,
-        media_type: Media,
-        digest: ContentDigest,
-        size: u64,
-    ) -> OciImageManifest {
-        let mut manifest = artifact_manifest(kind, media_type, digest, size);
-        let annotations = manifest.annotations.get_or_insert_default();
-        annotations.insert(
-            "org.opencontainers.image.created".into(),
-            precise_offset(UtcDateTime::now()),
-        );
+    pub(super) fn annotate_run(&self, manifest: &mut OciImageManifest, now: UtcDateTime) {
+        manifest.annotate("org.opencontainers.image.created", precise_offset(now));
         if let Some(repository) = &self.source_repository {
-            annotations.insert(
-                "org.opencontainers.image.source".into(),
+            manifest.annotate(
+                "org.opencontainers.image.source",
                 format!("https://github.com/{repository}"),
             );
         }
-        manifest
     }
 }
 
@@ -189,26 +205,14 @@ pub(super) fn artifact_manifest(
     digest: ContentDigest,
     size: u64,
 ) -> OciImageManifest {
-    OciImageManifest {
-        schema_version: 2,
-        media_type: OCI_IMAGE_MANIFEST_MEDIA_TYPE.into(),
-        config: OciDescriptor {
-            media_type: Media::Config,
-            digest: ContentDigest::from_bytes(b"{}"),
-            size: EMPTY_CONFIG_SIZE,
-            platform: None,
-            annotations: None,
-        },
-        layers: vec![OciDescriptor {
+    OciImageManifest::managed(
+        vec![OciDescriptor {
             media_type,
             digest,
             size,
             platform: None,
             annotations: None,
         }],
-        annotations: Some(BTreeMap::from([(
-            MANAGED_KIND.into(),
-            kind.as_str().into(),
-        )])),
-    }
+        BTreeMap::from([(MANAGED_KIND.into(), kind.as_str().into())]),
+    )
 }

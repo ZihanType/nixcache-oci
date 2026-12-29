@@ -313,7 +313,7 @@ pub(super) async fn actions(
 ) -> Result<Vec<Row>, BuilderError> {
     let token = args.auth.resolve_token()?;
     let token = token.as_str();
-    let repo = args.repo.0.as_str();
+    let repo = &args.repo;
     let mut selected = BTreeMap::new();
     for page in 1.. {
         let output = Command::from(github(token))

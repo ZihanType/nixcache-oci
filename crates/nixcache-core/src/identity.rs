@@ -11,6 +11,7 @@ macro_rules! number {
             Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
         )]
         #[serde(transparent)]
+        #[must_use]
         pub struct $name(NonZeroU64);
 
         impl $name {
@@ -46,11 +47,26 @@ macro_rules! number {
 
 number!(RunId, ZeroRunId, InvalidRunId);
 number!(RunAttempt, ZeroRunAttempt, InvalidRunAttempt);
+number!(BuildRound, ZeroBuildRound, InvalidBuildRound);
+
+impl BuildRound {
+    /// 构建轮次沿用首次产生该轮输入的尝试编号，用于定位原加密附件。
+    pub const fn originating_attempt(self) -> RunAttempt {
+        RunAttempt(self.0)
+    }
+}
+
+impl From<RunAttempt> for BuildRound {
+    fn from(value: RunAttempt) -> Self {
+        Self(value.0)
+    }
+}
 
 macro_rules! identifier {
     ($name:ident, $error:ident) => {
         #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
         #[serde(try_from = "String")]
+        #[must_use]
         pub struct $name(String);
 
         impl $name {

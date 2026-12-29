@@ -22,9 +22,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryStreamExt, stream};
-use nixcache_core::{
-    NarDigest, NarInfo, NarInfoMeta, StoreHash, signature::nix32, validate_store_path,
-};
+use nixcache_core::{NarDigest, NarInfo, NarInfoMeta, PublicKey, StoreHash, signature::nix32};
 use nixcache_ghcr::{ContentDigest, OciClient, OciError, ReqwestTransport};
 use reqwest::{Client, redirect::Policy};
 use ring::digest::{Context, SHA256};
@@ -274,7 +272,7 @@ enum OfficialBodyError {
 // 只按冻结的文件名获取正文。压缩表示由冻结的 FileHash 校验，原始内容另由 Nix 验签。
 async fn official_body(cache: Arc<Cache>, info: &NarInfo) -> Result<Body, OfficialBodyError> {
     let base = official::origin().ok_or(OfficialBodyError::Origin)?;
-    let size = info.file_size.ok_or(OfficialBodyError::MissingSize)?;
+    let size = info.file_size.ok_or(OfficialBodyError::MissingSize)?.get();
     let hash = info
         .file_hash
         .as_deref()
@@ -398,7 +396,7 @@ async fn listen(cache: Cache) -> SnapshotResult<(TcpListener, String, Router, Ar
 }
 
 pub(super) async fn recover(
-    key: &str,
+    key: &PublicKey,
     acceptance: &super::Acceptance,
     full: bool,
     official: HashMap<StoreHash, NarInfo>,
@@ -416,7 +414,7 @@ pub(super) async fn recover(
             .iter()
             .chain(capture.runtime.iter().filter(|_| full))
         {
-            let hash = validate_store_path(path)?;
+            let hash = path.hash().clone();
             let Some(entry) = acceptance.prepared.selected().get(&hash) else {
                 if !cache.info.contains_key(&format!("{hash}.narinfo")) {
                     return Err(WorkflowError::MissingArchive);

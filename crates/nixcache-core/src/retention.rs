@@ -1,6 +1,7 @@
 // 上传时间与内容分片分开记录；仅成功发布刷新，GC 不依赖永久保留根。
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    num::NonZeroU64,
     ops::Deref,
 };
 
@@ -8,19 +9,20 @@ use serde::{Deserialize, Serialize};
 use time::{SignedDuration, UtcDateTime};
 
 use crate::{
-    CoreError, IndexEntry, IndexError, LedgerError, NarDigest, RunAttempt, RunId, StoreHash,
-    maps::unique_tree,
+    BuildRound, CoreError, IndexEntry, LedgerError, NarDigest, NixHash, NixSignature, Repository,
+    RunAttempt, RunId, SnapshotId, SnapshotRetry, StoreHash, StorePath, Timestamp,
+    error::checked,
+    maps::{unique_set, unique_tree},
     metadata::OfficialEvidence,
     signature::fingerprint,
-    timestamp,
-    types::{valid_repository, valid_text},
-    validate_store_path,
+    types::{omitted_only, valid_text},
 };
 
 pub const UPLOAD_LEDGER_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(try_from = "ArchiveFields")]
+#[must_use]
 pub struct ManagedArchive(ArchiveFields);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -28,7 +30,7 @@ pub struct ManagedArchive(ArchiveFields);
 #[non_exhaustive]
 pub struct ArchiveFields {
     pub nar_digest: NarDigest,
-    pub compressed_size: u64,
+    pub compressed_size: NonZeroU64,
 }
 
 impl Deref for ManagedArchive {
@@ -41,15 +43,15 @@ impl Deref for ManagedArchive {
 impl TryFrom<ArchiveFields> for ManagedArchive {
     type Error = CoreError;
     fn try_from(fields: ArchiveFields) -> Result<Self, Self::Error> {
-        Self::try_new(fields.nar_digest, fields.compressed_size)
+        Ok(Self(fields))
     }
 }
 
 impl ManagedArchive {
     pub fn try_new(nar_digest: NarDigest, compressed_size: u64) -> Result<Self, CoreError> {
-        if compressed_size == 0 {
+        let Some(compressed_size) = NonZeroU64::new(compressed_size) else {
             return Err(invalid(LedgerError::ZeroSize(nar_digest)));
-        }
+        };
         Ok(Self(ArchiveFields {
             nar_digest,
             compressed_size,
@@ -57,64 +59,64 @@ impl ManagedArchive {
     }
 }
 
-/// 已有可信 Nix 签名但缺少正文，不能据此补签压缩绑定或提供读取。
+/// 已有可信 Nix 签名但缺少正文，保留逐字节验签所需的原文与从中解析出的完整路径。
+#[must_use]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(try_from = "FingerprintFields")]
-pub struct SignedFingerprint(FingerprintFields);
+#[serde(try_from = "FingerprintWire")]
+pub struct SignedFingerprint {
+    #[serde(skip)]
+    path: StorePath,
+    fingerprint: String,
+    signature: NixSignature,
+}
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-#[non_exhaustive]
-pub struct FingerprintFields {
-    pub fingerprint: String,
-    pub signature: String,
+struct FingerprintWire {
+    fingerprint: String,
+    signature: NixSignature,
 }
 
-impl Deref for SignedFingerprint {
-    type Target = FingerprintFields;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl TryFrom<FingerprintFields> for SignedFingerprint {
+impl TryFrom<FingerprintWire> for SignedFingerprint {
     type Error = CoreError;
-    fn try_from(input: FingerprintFields) -> Result<Self, Self::Error> {
-        if !valid_text(&input.signature) {
-            return Err(invalid(LedgerError::Signature));
-        }
-        // Nix v1 指纹依次为版本、路径、原始散列、原始大小和逗号分隔的引用。
+    fn try_from(input: FingerprintWire) -> Result<Self, CoreError> {
         let bad = || invalid(LedgerError::Fingerprint);
         let mut parts = input.fingerprint.split(';');
-        let path = parts.nth(1).ok_or_else(bad)?;
-        let hash = parts.next().ok_or_else(bad)?;
+        let path = StorePath::parse(parts.nth(1).ok_or_else(bad)?)?;
+        let hash = NixHash::parse(parts.next().ok_or_else(bad)?)?;
         let size = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
-        let references = parts.next().ok_or_else(bad)?;
-        let refs = references
+        let refs = parts
+            .next()
+            .ok_or_else(bad)?
             .split_terminator(',')
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        if fingerprint(path, hash, size, &refs).as_ref() != Some(&input.fingerprint) {
+            .map(StorePath::parse)
+            .collect::<Result<Vec<_>, _>>()?;
+        if fingerprint(&path, &hash, size, &refs) != input.fingerprint {
             return Err(bad());
         }
-        Ok(Self(input))
+        Ok(Self {
+            path,
+            fingerprint: input.fingerprint,
+            signature: input.signature,
+        })
     }
 }
-
 impl SignedFingerprint {
     pub fn try_new(fingerprint: String, signature: String) -> Result<Self, CoreError> {
-        FingerprintFields {
+        FingerprintWire {
             fingerprint,
-            signature,
+            signature: signature.parse()?,
         }
         .try_into()
     }
-
-    fn path(&self) -> &str {
-        self.fingerprint
-            .split(';')
-            .nth(1)
-            .expect("已校验的 Nix v1 指纹包含路径")
+    pub fn path(&self) -> &StorePath {
+        &self.path
+    }
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+    pub fn signature(&self) -> &NixSignature {
+        &self.signature
     }
 }
 
@@ -129,38 +131,147 @@ pub enum Isolation {
 }
 
 /// 按秒记录快照冻结时间，仅接受可还原的 UTC 时间。
+#[must_use]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(try_from = "i64")]
-pub struct FrozenAt(i64);
+#[serde(try_from = "i64", into = "i64")]
+pub struct FrozenAt(UtcDateTime);
 
 impl TryFrom<i64> for FrozenAt {
     type Error = CoreError;
-
-    fn try_from(value: i64) -> Result<Self, Self::Error> {
+    fn try_from(value: i64) -> Result<Self, CoreError> {
         UtcDateTime::from_unix_timestamp(value)
-            .map_err(|_| invalid(LedgerError::InvalidRetry(value)))?;
-        Ok(Self(value))
+            .map(Self)
+            .map_err(|_| invalid(LedgerError::InvalidRetry(value)))
+    }
+}
+impl From<FrozenAt> for i64 {
+    fn from(at: FrozenAt) -> Self {
+        at.get()
+    }
+}
+impl FrozenAt {
+    pub fn get(self) -> i64 {
+        self.0.unix_timestamp()
+    }
+    pub fn utc(self) -> UtcDateTime {
+        self.0
+    }
+}
+
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RetryOrigin {
+    run: RunId,
+    round: BuildRound,
+    attempt: RunAttempt,
+    frozen_at: FrozenAt,
+}
+impl RetryOrigin {
+    pub(crate) fn try_new(
+        run: RunId,
+        round: BuildRound,
+        attempt: RunAttempt,
+        frozen_at: FrozenAt,
+    ) -> Result<Self, CoreError> {
+        if round.get() > attempt.get() {
+            return Err(invalid(LedgerError::RetryOrder { round, attempt }));
+        }
+        Ok(Self {
+            run,
+            round,
+            attempt,
+            frozen_at,
+        })
+    }
+    pub(crate) fn run(self) -> RunId {
+        self.run
+    }
+    pub(crate) fn round(self) -> BuildRound {
+        self.round
+    }
+    pub(crate) fn attempt(self) -> RunAttempt {
+        self.attempt
+    }
+    pub(crate) fn frozen_at(self) -> FrozenAt {
+        self.frozen_at
     }
 }
 
 /// 同一冻结快照只能领取一次自动复验，领取和隔离都不刷新保留期。
+#[must_use]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RetryWire", into = "RetryWire")]
 pub struct Retry {
-    pub run: RunId,
-    pub round: RunAttempt,
-    pub attempt: RunAttempt,
-    pub frozen_at: FrozenAt,
-    pub claimed: bool,
+    origin: RetryOrigin,
+    claimed: bool,
 }
 
-impl Retry {
-    pub fn active(&self, now: UtcDateTime) -> bool {
-        let start = UtcDateTime::from_unix_timestamp(self.frozen_at.0).expect("已校验快照冻结时间");
-        now >= start && now - start < SignedDuration::DAY
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetryWire {
+    run: RunId,
+    round: BuildRound,
+    attempt: RunAttempt,
+    frozen_at: FrozenAt,
+    claimed: bool,
+}
+
+impl TryFrom<RetryWire> for Retry {
+    type Error = CoreError;
+    fn try_from(wire: RetryWire) -> Result<Self, CoreError> {
+        Ok(Self {
+            origin: RetryOrigin::try_new(wire.run, wire.round, wire.attempt, wire.frozen_at)?,
+            claimed: wire.claimed,
+        })
     }
 }
 
+impl From<Retry> for RetryWire {
+    fn from(ticket: Retry) -> Self {
+        let RetryOrigin {
+            run,
+            round,
+            attempt,
+            frozen_at,
+        } = ticket.origin;
+        Self {
+            run,
+            round,
+            attempt,
+            frozen_at,
+            claimed: ticket.claimed,
+        }
+    }
+}
+
+impl Retry {
+    pub fn try_new(
+        run: RunId,
+        round: BuildRound,
+        attempt: RunAttempt,
+        frozen_at: FrozenAt,
+    ) -> Result<Self, CoreError> {
+        Ok(Self {
+            origin: RetryOrigin::try_new(run, round, attempt, frozen_at)?,
+            claimed: false,
+        })
+    }
+    pub fn claimed(&self) -> bool {
+        self.claimed
+    }
+    pub fn claim(mut self) -> Self {
+        self.claimed = true;
+        self
+    }
+    pub fn snapshot(&self) -> SnapshotRetry {
+        SnapshotRetry(self.origin)
+    }
+    pub fn active(&self, now: UtcDateTime) -> bool {
+        let start = self.origin.frozen_at.utc();
+        now >= start && now - start < SignedDuration::DAY
+    }
+}
+#[must_use]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(try_from = "UploadLedgerDraft")]
 pub struct UploadLedger(UploadLedgerDraft);
@@ -182,7 +293,15 @@ impl TryFrom<UploadLedgerDraft> for UploadLedger {
 
 impl UploadLedger {
     pub fn new(repo: String, registry: String, now: UtcDateTime) -> Result<Self, CoreError> {
-        UploadLedgerDraft::empty(repo, registry, now).finish()
+        Self::for_repository(repo.parse()?, registry, now)
+    }
+
+    pub fn for_repository(
+        repo: Repository,
+        registry: String,
+        now: UtcDateTime,
+    ) -> Result<Self, CoreError> {
+        UploadLedgerDraft::empty(repo, registry, now)?.finish()
     }
 
     pub fn into_draft(self) -> UploadLedgerDraft {
@@ -190,11 +309,13 @@ impl UploadLedger {
     }
 
     pub fn set_updated(&mut self, time: UtcDateTime) -> Result<(), CoreError> {
-        let value = timestamp::precise_offset(time);
-        if timestamp::parse(&value).is_none() {
-            return Err(invalid(LedgerError::Timestamp(value)));
+        let updated = Timestamp::precise(time)?;
+        if updated.utc() < self.updated.utc() {
+            return Err(invalid(LedgerError::TimeOrder(self.updated.clone())));
         }
-        self.0.updated = value;
+        let mut draft = self.0.clone();
+        draft.updated = updated;
+        *self = draft.finish()?;
         Ok(())
     }
 }
@@ -203,30 +324,43 @@ impl UploadLedger {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
+#[must_use]
 pub struct UploadLedgerDraft {
     pub version: u32,
-    pub repo: String,
+    pub repo: Repository,
     pub registry: String,
-    pub updated: String,
+    pub updated: Timestamp,
     // 重建时剩余压缩版本和冲突副本也享有完整保留期，不以原始创建时间提前回收。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rebuilt_at: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "omitted_only",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rebuilt_at: Option<Timestamp>,
     // 只记录恢复时无法核实的完整引用。缺边的直接与间接依赖方均禁止读取。
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub unresolved: BTreeSet<String>,
+    #[serde(
+        default,
+        deserialize_with = "unique_set",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    pub unresolved: BTreeSet<StorePath>,
     // 能识别哈希但没有可信清单的私有路径不生成伪造的索引条目，也不能改用官方证明。
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "unique_set",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
     pub unverified: BTreeSet<StoreHash>,
     // 缺失正文但原始内容仍有签名依据。修复时允许重压缩，不允许更换 NAR 或引用。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[serde(deserialize_with = "unique_tree")]
     pub missing_content: BTreeMap<StoreHash, SignedFingerprint>,
     #[serde(deserialize_with = "unique_tree")]
-    pub uploads: BTreeMap<StoreHash, String>,
+    pub uploads: BTreeMap<StoreHash, Timestamp>,
     // 冻结时未知服务端提交时刻。按同一批次的时间关联生产清单，None 指包含本账本的清单。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[serde(deserialize_with = "unique_tree")]
-    pub pending_commits: BTreeMap<String, Option<NarDigest>>,
+    pub pending_commits: BTreeMap<Timestamp, Option<NarDigest>>,
     // 私有路径递归引用的官方证明与账本一同切换，不占私有归档或保留时间。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[serde(deserialize_with = "unique_tree")]
@@ -237,19 +371,27 @@ pub struct UploadLedgerDraft {
     // 只保留已退出索引、待确认删除归档的路径，供后续批次和失败重试追溯。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[serde(deserialize_with = "unique_tree")]
-    pub retired_paths: BTreeMap<NarDigest, String>,
+    pub retired_paths: BTreeMap<NarDigest, StorePath>,
     // 仅替换生产入口时添加原摘要。无标签不能证明曾经生效过。
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "unique_set",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
     pub history: BTreeSet<NarDigest>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[serde(deserialize_with = "unique_tree")]
     pub isolated: BTreeMap<StoreHash, Isolation>,
     // 独立任务直接修复后，首次参与统一发布仍须做实物验收。
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "unique_set",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
     pub repaired: BTreeSet<StoreHash>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[serde(deserialize_with = "unique_tree")]
-    pub retries: BTreeMap<String, Retry>,
+    pub retries: BTreeMap<SnapshotId, Retry>,
 }
 
 /// 清理索引与回收孤立 NAR 共用相同的保留期限和溢出校验。
@@ -267,12 +409,12 @@ impl UploadLedgerDraft {
         self.try_into()
     }
 
-    fn empty(repo: String, registry: String, now: UtcDateTime) -> Self {
-        Self {
+    fn empty(repo: Repository, registry: String, now: UtcDateTime) -> Result<Self, CoreError> {
+        Ok(Self {
             version: UPLOAD_LEDGER_VERSION,
             repo,
             registry,
-            updated: timestamp::precise_offset(now),
+            updated: Timestamp::precise(now)?,
             rebuilt_at: None,
             unresolved: BTreeSet::new(),
             unverified: BTreeSet::new(),
@@ -286,40 +428,90 @@ impl UploadLedgerDraft {
             isolated: BTreeMap::new(),
             repaired: BTreeSet::new(),
             retries: BTreeMap::new(),
-        }
+        })
     }
 
     pub fn validate(&self) -> Result<(), CoreError> {
-        if self.version != UPLOAD_LEDGER_VERSION
-            || !valid_repository(&self.repo)
-            || !valid_text(&self.registry)
-            || timestamp::parse(&self.updated).is_none()
-            || self
-                .rebuilt_at
-                .as_deref()
-                .is_some_and(|at| timestamp::parse(at).is_none())
-        {
-            return Err(invalid(LedgerError::Header));
+        let mut errors = Vec::new();
+        if self.version != UPLOAD_LEDGER_VERSION || !valid_text(&self.registry) {
+            errors.push(invalid(LedgerError::Header));
+        }
+        if self.uploads.len().checked_add(self.retired_paths.len()) != Some(self.manifests.len()) {
+            errors.push(invalid(LedgerError::ManifestScope {
+                manifests: self.manifests.len(),
+                uploads: self.uploads.len(),
+                retired: self.retired_paths.len(),
+            }));
+        }
+        let mut sizes = HashMap::new();
+        for archive in self.manifests.values() {
+            if sizes
+                .insert(&archive.nar_digest, archive.compressed_size)
+                .is_some_and(|old| old != archive.compressed_size)
+            {
+                errors.push(invalid(LedgerError::ArchiveConflict(
+                    archive.nar_digest.clone(),
+                )));
+            }
         }
         for (hash, proof) in &self.missing_content {
-            if !self.unverified.contains(hash) || validate_store_path(proof.path())? != *hash {
-                return Err(invalid(LedgerError::FingerprintMismatch(hash.clone())));
+            if !self.unverified.contains(hash) || proof.path().hash() != hash {
+                errors.push(invalid(LedgerError::FingerprintMismatch(hash.clone())));
             }
         }
-        for path in &self.unresolved {
-            validate_store_path(path)?;
+        for (key, proof) in &self.official {
+            let actual = proof.store_path.hash();
+            if actual != key {
+                errors.push(invalid(LedgerError::OfficialKey {
+                    key: key.clone(),
+                    actual: actual.clone(),
+                }));
+            }
+            if self.uploads.contains_key(key) {
+                errors.push(invalid(LedgerError::OfficialConflict(key.clone())));
+            }
         }
-        for timestamp in self.uploads.values().chain(self.pending_commits.keys()) {
-            timestamp::parse(timestamp)
-                .ok_or_else(|| invalid(LedgerError::Timestamp(timestamp.clone())))?;
+        for hash in &self.unverified {
+            if self.uploads.contains_key(hash) || self.official.contains_key(hash) {
+                errors.push(invalid(LedgerError::Unverified(hash.clone())));
+            }
         }
-        for (digest, path) in &self.retired_paths {
+        for hash in self.isolated.keys() {
+            if !self.uploads.contains_key(hash) {
+                errors.push(invalid(LedgerError::Isolated(hash.clone())));
+            }
+        }
+        for hash in &self.repaired {
+            if !self.uploads.contains_key(hash) || self.isolated.contains_key(hash) {
+                errors.push(invalid(LedgerError::Repaired(hash.clone())));
+            }
+        }
+        let batches = self
+            .uploads
+            .values()
+            .chain(&self.rebuilt_at)
+            .collect::<HashSet<_>>();
+        for at in &batches {
+            if at.utc() > self.updated.utc() {
+                errors.push(invalid(LedgerError::TimeOrder((*at).clone())));
+            }
+        }
+        for (at, source) in &self.pending_commits {
+            if !batches.contains(at)
+                || match source {
+                    Some(previous) => !self.history.contains(previous),
+                    None => at != &self.updated,
+                }
+            {
+                errors.push(invalid(LedgerError::Pending(at.clone())));
+            }
+        }
+        for digest in self.retired_paths.keys() {
             if !self.manifests.contains_key(digest) {
-                return Err(invalid(LedgerError::UnknownManifest(digest.clone())));
+                errors.push(invalid(LedgerError::UnknownManifest(digest.clone())));
             }
-            validate_store_path(path)?;
         }
-        Ok(())
+        checked(errors)
     }
 
     /// 仅发布和重建登记批次。已被更新覆盖的时间无需追踪，避免随历史提交数增长。
@@ -329,7 +521,9 @@ impl UploadLedgerDraft {
             .values()
             .chain(&self.rebuilt_at)
             .collect::<HashSet<_>>();
-        self.pending_commits.insert(self.updated.clone(), None);
+        self.pending_commits
+            .entry(self.updated.clone())
+            .or_insert(None);
         self.pending_commits.retain(|at, _| referenced.contains(at));
     }
 
@@ -339,11 +533,17 @@ impl UploadLedgerDraft {
     ) -> Result<(), CoreError> {
         // 官方节点自身不续期，但引用链可能再次进入私有缓存。
         for (hash, proof) in &self.official {
+            if proof.store_path.hash() != hash {
+                return Err(invalid(LedgerError::OfficialKey {
+                    key: hash.clone(),
+                    actual: proof.store_path.hash().clone(),
+                }));
+            }
             let children = proof
                 .references
                 .iter()
-                .map(|name| validate_store_path(&format!("/nix/store/{name}")))
-                .collect::<Result<_, _>>()?;
+                .map(|name| name.hash().clone())
+                .collect();
             if graph.insert(hash.clone(), children).is_some() {
                 return Err(invalid(LedgerError::OfficialConflict(hash.clone())));
             }
@@ -358,12 +558,16 @@ impl UploadLedgerDraft {
         observed: &HashSet<StoreHash>,
         now: UtcDateTime,
     ) -> Result<(), CoreError> {
+        let updated = Timestamp::precise(now)?;
         let mut graph: HashMap<StoreHash, HashSet<StoreHash>> = HashMap::new();
         for (hash, entry) in entries {
+            if entry.narinfo_meta.store_path.hash() != hash {
+                return Err(invalid(LedgerError::EntryMismatch(hash.clone())));
+            }
             graph
                 .entry(hash.clone())
                 .or_default()
-                .extend(entry.narinfo_meta.reference_hashes()?);
+                .extend(entry.narinfo_meta.reference_hashes());
         }
         if let Some(hash) = observed.iter().find(|hash| !graph.contains_key(*hash)) {
             return Err(invalid(LedgerError::MissingObserved(hash.clone())));
@@ -386,19 +590,17 @@ impl UploadLedgerDraft {
             if self.official.contains_key(&hash) {
                 continue;
             }
-            let current = self
+            if self
                 .uploads
                 .get(&hash)
-                .map(|value| {
-                    timestamp::parse(value)
-                        .ok_or_else(|| invalid(LedgerError::Timestamp(value.clone())))
-                })
-                .transpose()?;
-            if current.is_none_or(|value| value < now) {
-                self.uploads.insert(hash, timestamp::precise_offset(now));
+                .is_none_or(|value| value.utc() < now)
+            {
+                self.uploads.insert(hash, updated.clone());
             }
         }
-        self.updated = timestamp::precise_offset(now);
+        if self.updated.utc() < now {
+            self.updated = updated;
+        }
         Ok(())
     }
 
@@ -413,27 +615,37 @@ impl UploadLedgerDraft {
         let mut expired = HashSet::new();
         let mut graph = HashMap::new();
         let mut pending = Vec::new();
+        let mut manifests = HashSet::new();
         for (hash, entry) in entries {
             let timestamp = self
                 .uploads
                 .get(hash)
                 .ok_or_else(|| invalid(LedgerError::MissingTimestamp(hash.clone())))?;
-            if entry.manifest.as_ref().is_none_or(|proof| {
-                self.manifests
-                    .get(&proof.digest)
-                    .is_none_or(|archive| archive.nar_digest != entry.nar_digest)
+            if entry.narinfo_meta.store_path.hash() != hash || graph.contains_key(hash) {
+                return Err(invalid(LedgerError::EntryMismatch(hash.clone())));
+            }
+            let proof = entry
+                .manifest
+                .as_ref()
+                .ok_or_else(|| invalid(LedgerError::MissingArchive(hash.clone())))?;
+            if self.retired_paths.contains_key(&proof.digest) || !manifests.insert(&proof.digest) {
+                return Err(invalid(LedgerError::ManifestConflict(proof.digest.clone())));
+            }
+            if self.manifests.get(&proof.digest).is_none_or(|archive| {
+                archive.nar_digest != entry.nar_digest
+                    || Some(archive.compressed_size) != entry.narinfo_meta.file_size
             }) {
                 return Err(invalid(LedgerError::MissingArchive(hash.clone())));
             }
-            if timestamp::parse(timestamp)
-                .ok_or_else(|| invalid(LedgerError::Timestamp(timestamp.clone())))?
-                < cutoff
-            {
+            if timestamp.utc() < cutoff {
                 expired.insert(hash.clone());
             } else {
                 pending.push(hash.clone());
             }
-            graph.insert(hash.clone(), entry.narinfo_meta.reference_hashes()?);
+            graph.insert(hash.clone(), entry.narinfo_meta.reference_hashes());
+        }
+        if let Some(hash) = self.uploads.keys().find(|hash| !graph.contains_key(*hash)) {
+            return Err(invalid(LedgerError::EntryMismatch(hash.clone())));
         }
         // 从全部有效路径出发，包括途经官方证明又回到私有路径的边。仅旧环没有有效入口。
         self.add_official_edges(&mut graph)?;
@@ -448,9 +660,7 @@ impl UploadLedgerDraft {
 }
 
 fn invalid(details: LedgerError) -> CoreError {
-    CoreError::InvalidIndex {
-        details: IndexError::Ledger(details),
-    }
+    CoreError::InvalidLedger { details }
 }
 
 #[cfg(test)]
@@ -460,7 +670,7 @@ mod tests {
     use super::*;
     use crate::{
         IndexEntryFields, NarInfoFields, NarInfoMeta, OfficialEvidenceFields, PathManifest,
-        SystemArch, json::from_str,
+        SystemArch, json::from_str, timestamp,
     };
 
     fn hash(id: u8) -> StoreHash {
@@ -473,26 +683,25 @@ mod tests {
                 manifest: Some(
                     PathManifest::try_new(
                         NarDigest::new_sha256(&format!("{:064x}", id + 10)).unwrap(),
-                        "fixture:binding".into(),
+                        "fixture:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==".into(),
                     )
                     .unwrap(),
                 ),
                 name: format!("pkg-{id}"),
                 system: Some(SystemArch::X86_64Linux),
                 narinfo_meta: NarInfoMeta::try_from(NarInfoFields {
-                    store_path: format!("/nix/store/{}-pkg-{id}", hash(id)),
-                    nar_basename: format!("pkg-{id}.nar"),
-                    nar_hash: format!("sha256:{id:064x}"),
-                    references: refs
-                        .iter()
-                        .map(|value| format!("/nix/store/{}-pkg-{value}", hash(*value)))
-                        .collect(),
-                    ..Default::default()
+                    file_size:Some(50.try_into().unwrap()),
+                    references: refs.iter().map(|value|format!("{}-pkg-{value}",hash(*value)).parse().unwrap()).collect(),
+                    ..NarInfoFields::new(
+                        format!("/nix/store/{}-pkg-{id}",hash(id)).parse().unwrap(),
+                        format!("pkg-{id}.nar"),
+                        format!("sha256:{id:064x}").parse().unwrap()
+                    )
                 })
                 .unwrap(),
                 nar_digest: NarDigest::new_sha256(&format!("{id:064x}")).unwrap(),
-                nar_size: 100,
-                added: "2020-01-01T00:00:00Z".into(),
+                nar_size: 100.try_into().unwrap(),
+                added: "2020-01-01T00:00:00Z".parse().unwrap(),
                 origin: None,
             })
             .unwrap(),
@@ -508,7 +717,7 @@ mod tests {
         for (hash, entry) in entries {
             ledger
                 .uploads
-                .insert(hash.clone(), timestamp::precise_offset(time(1)));
+                .insert(hash.clone(), Timestamp::precise(time(1)).unwrap());
             ledger.manifests.insert(
                 entry.manifest.as_ref().unwrap().digest.clone(),
                 ManagedArchive::try_new(entry.nar_digest.clone(), 50).unwrap(),
@@ -522,13 +731,13 @@ mod tests {
         let (hash, entry) = entry(1, &[2]);
         ledger.missing_content.insert(
             hash.clone(),
-            SignedFingerprint::try_new(entry.fingerprint().unwrap(), "fixture:signature".into())
+            SignedFingerprint::try_new(entry.fingerprint(), "fixture:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==".into())
                 .unwrap(),
         );
         assert!(ledger.validate().is_err());
         ledger.unverified.insert(hash.clone());
         assert!(ledger.validate().is_ok());
-        assert!(SignedFingerprint::try_new(entry.fingerprint().unwrap(), String::new()).is_err());
+        assert!(SignedFingerprint::try_new(entry.fingerprint(), String::new()).is_err());
         assert!(SignedFingerprint::try_new("1;invalid".into(), "cache:sig".into()).is_err());
     }
 
@@ -544,7 +753,7 @@ mod tests {
                 nar_hash: entries[0].1.narinfo_meta.nar_hash.clone(),
                 nar_size: entries[0].1.nar_size,
                 references: vec![],
-                signature: "fixture:conflict".into(),
+                signature: "cache.nixos.org-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==".parse().unwrap(),
             })
             .unwrap(),
         );
@@ -586,7 +795,8 @@ mod tests {
         let entries = vec![entry(1, &[])];
         let mut ledger = ledger(&entries);
         let original = "2026-12-01T08:00:00.123400+08:00";
-        ledger.uploads.insert(hash(1), original.into());
+        ledger.updated = original.parse().unwrap();
+        ledger.uploads.insert(hash(1), original.parse().unwrap());
         let boundary = timestamp::parse("2026-12-08T00:00:00.123400Z").unwrap();
         assert!(
             ledger
@@ -598,6 +808,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        assert_eq!(ledger.updated, original);
         assert_eq!(ledger.uploads[&hash(1)], original);
         let later = boundary + SignedDuration::NANOSECOND;
         assert_eq!(
@@ -657,7 +868,11 @@ mod tests {
                 time(2),
             )
             .unwrap();
-        assert_eq!(ledger.uploads[&hash(1)], timestamp::precise_offset(time(9)));
+        assert_eq!(ledger.updated, Timestamp::precise(time(9)).unwrap());
+        assert_eq!(
+            ledger.uploads[&hash(1)],
+            Timestamp::precise(time(9)).unwrap()
+        );
         assert!(
             ledger
                 .expired_hashes(
@@ -672,9 +887,10 @@ mod tests {
     fn corrupted_or_incomplete_ledger_cannot_authorize_collection() {
         let entries = vec![entry(1, &[2]), entry(2, &[])];
         let mut ledger = ledger(&entries);
+        ledger.updated = Timestamp::precise(time(9)).unwrap();
         ledger
             .uploads
-            .insert(hash(1), timestamp::precise_offset(time(9)));
+            .insert(hash(1), Timestamp::precise(time(9)).unwrap());
         assert!(
             ledger
                 .expired_hashes(
@@ -714,6 +930,7 @@ mod tests {
         let restored: UploadLedger = from_str(&raw).unwrap();
         assert_eq!(restored.into_draft(), original);
         let mut pending = original;
+        pending.uploads.clear();
         pending.retired_paths.insert(
             entries[0].1.manifest.as_ref().unwrap().digest.clone(),
             entries[0].1.narinfo_meta.store_path.clone(),
@@ -734,11 +951,7 @@ mod tests {
             "/tmp/not-store",
             &format!("/nix/store/{}-bad\nname", hash(1)),
         ] {
-            pending.retired_paths.insert(
-                entries[0].1.manifest.as_ref().unwrap().digest.clone(),
-                path.into(),
-            );
-            assert!(pending.validate().is_err());
+            assert!(StorePath::parse(path).is_err());
         }
         pending.retired_paths.insert(
             entries[0].1.manifest.as_ref().unwrap().digest.clone(),
@@ -746,5 +959,141 @@ mod tests {
         );
         pending.manifests.clear();
         assert!(pending.validate().is_err());
+    }
+
+    #[test]
+    fn tickets_validate_origin_in_drafts_and_wire_data_but_expire_at_use_time() {
+        let run = RunId::try_from(42).unwrap();
+        let attempt = RunAttempt::try_from(1).unwrap();
+        let start = FrozenAt::try_from(time(1).unix_timestamp()).unwrap();
+        assert!(Retry::try_new(run, BuildRound::try_from(2).unwrap(), attempt, start).is_err());
+        let ticket = Retry::try_new(run, BuildRound::try_from(1).unwrap(), attempt, start).unwrap();
+        assert!(!ticket.active(time(1) - SignedDuration::SECOND));
+        assert!(ticket.active(time(1)));
+        assert!(!ticket.active(time(2)));
+        let projection = to_string(&ticket.snapshot()).unwrap();
+        assert!(
+            from_str::<SnapshotRetry>(&projection.replace(r#""round":"1""#, r#""round":"2""#))
+                .is_err()
+        );
+        assert_eq!(
+            from_str::<SnapshotRetry>(&projection).unwrap(),
+            ticket.snapshot()
+        );
+        let mut draft = ledger(&[]);
+        let id = SnapshotId::try_from("1".repeat(64)).unwrap();
+        draft.retries.insert(id.clone(), ticket);
+        let checked = draft.finish().unwrap();
+        let raw = to_string(&checked).unwrap();
+        assert_eq!(from_str::<UploadLedger>(&raw).unwrap(), checked);
+        for invalid in [
+            raw.replace(id.as_str(), ""),
+            raw.replace(id.as_str(), &"A".repeat(64)),
+            raw.replace(r#""round":1"#, r#""round":2"#),
+            raw.replace(r#""attempt":1"#, r#""attempt":0"#),
+            raw.replace(&start.get().to_string(), &i64::MAX.to_string()),
+            raw.replace(r#""claimed":false"#, r#""claimed":false,"extra":1"#),
+            raw.replacen('{', r#"{"rebuilt_at":null,"#, 1),
+            raw.replacen('{', r#"{"unknown":true,"#, 1),
+            raw.replacen(
+                '{',
+                &format!(r#"{{"unverified":["{}","{}"],"#, hash(1), hash(1)),
+                1,
+            ),
+        ] {
+            assert!(from_str::<UploadLedger>(&invalid).is_err(), "{invalid}");
+        }
+        let claimed = checked.retries[&id].clone().claim();
+        assert!(claimed.claimed());
+        assert_eq!(claimed.snapshot(), checked.retries[&id].snapshot());
+    }
+
+    #[test]
+    fn official_map_key_must_match_the_proof_before_writing_or_accepting_a_ledger() {
+        let mut draft = ledger(&[]);
+        let (key, entry) = entry(1, &[]);
+        let proof = OfficialEvidence::try_from(OfficialEvidenceFields {
+            store_path: entry.narinfo_meta.store_path.clone(),
+            nar_hash: entry.narinfo_meta.nar_hash.clone(),
+            nar_size: entry.nar_size,
+            references: Vec::new(),
+            signature: format!("cache.nixos.org-1:{}==", "A".repeat(86))
+                .parse()
+                .unwrap(),
+        })
+        .unwrap();
+        draft.official.insert(hash(2), proof.clone());
+        let raw = to_string(&draft).unwrap();
+        assert!(matches!(
+            draft.clone().finish(),
+            Err(CoreError::InvalidLedger {
+                details: LedgerError::OfficialKey { .. }
+            })
+        ));
+        assert!(from_str::<UploadLedger>(&raw).is_err());
+        draft.official.clear();
+        draft.official.insert(key.clone(), proof);
+        let checked = draft.clone().finish().unwrap();
+        assert_eq!(
+            from_str::<UploadLedger>(&to_string(&checked).unwrap()).unwrap(),
+            checked
+        );
+        draft.unverified.insert(key);
+        assert!(draft.finish().is_err());
+    }
+
+    #[test]
+    fn unrelated_ledger_failures_are_reported_together_on_finish_and_read() {
+        let entries = [entry(1, &[])];
+        let mut draft = ledger(&entries);
+        draft.rebuilt_at = Some(Timestamp::precise(time(2)).unwrap());
+        draft
+            .pending_commits
+            .insert(Timestamp::precise(time(3)).unwrap(), None);
+        draft.isolated.insert(hash(1), Isolation::Manifest);
+        draft.isolated.insert(hash(2), Isolation::Archive);
+        draft.repaired.insert(hash(1));
+        draft.unverified.insert(hash(1));
+        draft.manifests.clear();
+        let raw = to_string(&draft).unwrap();
+        let Err(CoreError::Validation(errors)) = draft.finish() else {
+            panic!("应逐项保留独立失败")
+        };
+        assert_eq!(errors.errors().len(), 6);
+        assert!(from_str::<UploadLedger>(&raw).is_err());
+    }
+
+    #[test]
+    fn pending_batches_and_shared_archive_sizes_are_checked() {
+        let entries = [entry(1, &[]), entry(2, &[])];
+        let mut draft = ledger(&entries);
+        let previous = entries[0].1.nar_digest.clone();
+        draft
+            .pending_commits
+            .insert(draft.updated.clone(), Some(previous.clone()));
+        assert!(draft.clone().finish().is_err());
+        draft.history.insert(previous.clone());
+        let mut checked = draft.clone().finish().unwrap();
+        assert!(
+            checked
+                .set_updated(time(1) - SignedDuration::SECOND)
+                .is_err()
+        );
+        assert_eq!(checked.updated, draft.updated);
+        let second = entries[1].1.manifest.as_ref().unwrap().digest.clone();
+        draft
+            .manifests
+            .insert(second, ManagedArchive::try_new(previous, 51).unwrap());
+        assert!(draft.finish().is_err());
+        let mut draft = ledger(&entries);
+        draft.manifests.insert(
+            entries[0].1.manifest.as_ref().unwrap().digest.clone(),
+            ManagedArchive::try_new(entries[0].1.nar_digest.clone(), 51).unwrap(),
+        );
+        assert!(
+            draft
+                .expired_hashes(entries.iter().map(|(h, e)| (h, e)), 7, time(9))
+                .is_err()
+        );
     }
 }

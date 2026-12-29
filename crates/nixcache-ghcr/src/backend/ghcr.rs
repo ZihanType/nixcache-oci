@@ -1,7 +1,9 @@
+use nixcache_core::Repository;
 use std::{
     collections::HashSet,
     fmt,
     num::{NonZeroU64, TryFromIntError},
+    slice::from_ref,
     sync::OnceLock,
 };
 
@@ -14,7 +16,7 @@ use time::UtcDateTime;
 use tracing::{debug, info};
 
 use crate::{
-    ContentDigest, RegistryCredentials, auth::bearer_header, error::OciError,
+    ContentDigest, OciTag, RegistryCredentials, auth::bearer_header, error::OciError,
     transport::OciTransport,
 };
 
@@ -216,20 +218,8 @@ pub(crate) struct Package {
 }
 
 /// 输入始终是仓库名，缓存包路径由客户端追加。
-pub fn canonical_repository(repo: &str) -> Result<String, OciError> {
-    if let Some((owner, name)) = repo.split_once('/')
-        && !owner.is_empty()
-        && !matches!(name, "" | "." | "..")
-        && owner
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-    {
-        return Ok(repo.to_ascii_lowercase());
-    }
-    Err(OciError::InvalidRepository)
+pub fn canonical_repository(repo: &str) -> Result<Repository, OciError> {
+    Repository::parse(repo).map_err(|_| OciError::InvalidRepository)
 }
 
 // 盘点只读取摘要，删除预览只需要版本编号和标签。任何一种都不能直接用于回收。
@@ -240,7 +230,7 @@ struct DigestRow {
 
 #[derive(Deserialize)]
 struct Container {
-    tags: Vec<String>,
+    tags: Vec<OciTag>,
 }
 
 #[derive(Deserialize)]
@@ -268,7 +258,7 @@ pub struct GitHubPackageVersion {
     id: VersionId,
     digest: NarDigest,
     created_at: Option<UtcDateTime>,
-    tags: Vec<String>,
+    tags: Vec<OciTag>,
 }
 
 impl GitHubPackageVersion {
@@ -281,7 +271,7 @@ impl GitHubPackageVersion {
     pub fn created_at(&self) -> Option<UtcDateTime> {
         self.created_at
     }
-    pub fn tags(&self) -> &[String] {
+    pub fn tags(&self) -> &[OciTag] {
         &self.tags
     }
 }
@@ -331,9 +321,8 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
     pub fn new(
         transport: T,
         credentials: &RegistryCredentials,
-        repo_path: &str,
+        repo: &Repository,
     ) -> Result<Self, OciError> {
-        let repo = canonical_repository(repo_path)?;
         let (owner, name) = repo.split_once('/').expect("validated owner/repo");
         Ok(Self {
             transport,
@@ -488,7 +477,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
     pub(crate) async fn tagged_page(
         &self,
         page: usize,
-    ) -> Result<Option<Vec<(VersionId, Vec<String>)>>, OciError> {
+    ) -> Result<Option<Vec<(VersionId, Vec<OciTag>)>>, OciError> {
         let Some(rows) = self.page::<TaggedRow>(page).await? else {
             return Ok(None);
         };
@@ -496,7 +485,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
         for row in rows {
             let mut tags = row.metadata.container.tags;
             tags.sort();
-            if tags.iter().any(String::is_empty) || tags.windows(2).any(|pair| pair[0] == pair[1]) {
+            if tags.windows(2).any(|pair| pair[0] == pair[1]) {
                 return Err(PackageError::Tags(row.id).into());
             }
             result.push((row.id, tags));
@@ -544,11 +533,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
                 if !digests.insert(row.digest.clone()) {
                     return Err(PackageError::DuplicateDigest(row.digest).into());
                 }
-                if row
-                    .tags
-                    .iter()
-                    .any(|name| name.is_empty() || !tags.insert(name.clone()))
-                {
+                if row.tags.iter().any(|name| !tags.insert(name.clone())) {
                     return Err(PackageError::Tags(row.id).into());
                 }
                 all.push(row);
@@ -563,14 +548,17 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
     /// 探测产物的标签和摘要必须唯一匹配；删除后仍须完整枚举，不能把 404 当作已清理。
     pub(crate) async fn probe_id(
         &self,
-        digest: &str,
-        tag: &str,
+        digest: &ContentDigest,
+        tag: &OciTag,
     ) -> Result<Option<VersionId>, OciError> {
         Ok(self
             .all_versions()
             .await?
             .into_iter()
-            .find(|item| item.digest.as_str() == digest && item.tags == [tag])
+            .find(|item| {
+                ContentDigest::from(&item.digest) == *digest
+                    && item.tags.as_slice() == from_ref(tag)
+            })
             .map(|item| item.id))
     }
 
@@ -578,7 +566,10 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
         Ok(self.all_versions().await?.iter().any(|item| item.id == id))
     }
 
-    pub async fn find_version_id_by_tag(&self, tag: &str) -> Result<Option<VersionId>, OciError> {
+    pub async fn find_version_id_by_tag(
+        &self,
+        tag: &OciTag,
+    ) -> Result<Option<VersionId>, OciError> {
         let mut result = None;
         let mut seen = HashSet::new();
         for page in 1.. {
@@ -656,7 +647,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
     }
 
     /// 根据 Tag 精确删除包版本 (若 Tag 不存在返回 Ok(()))
-    pub async fn delete_by_tag(&self, tag: &str) -> Result<(), OciError> {
+    pub async fn delete_by_tag(&self, tag: &OciTag) -> Result<(), OciError> {
         match self.find_version_id_by_tag(tag).await? {
             Some(version_id) => self.delete_package_version(version_id).await,
             None => {

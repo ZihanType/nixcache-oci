@@ -1,5 +1,6 @@
 //! 启动时冻结覆盖率基线。新快照的索引、账本和签名全都核实后才一次替换当前视图。
 use crate::nix::diagnostic::{Decision, Stage};
+use nixcache_core::PublicKey;
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex as BlockingMutex},
@@ -21,7 +22,7 @@ struct Current {
     official: Arc<Proofs>,
     isolated: Arc<HashSet<StoreHash>>,
     entries: Arc<Entries>,
-    digest: String,
+    digest: ContentDigest,
     completed: Instant,
     status: Result<(), ProxyIndexError>,
 }
@@ -35,7 +36,7 @@ pub(super) enum Evidence {
 pub(super) struct LiveIndex {
     client: Option<OciClient<ReqwestTransport>>,
     pinned: Option<ContentDigest>,
-    pub(super) key: String,
+    pub(super) key: PublicKey,
     pub(super) baseline: Arc<Entries>,
     current: ArcSwap<Current>,
     sync: Mutex<()>,
@@ -70,7 +71,7 @@ impl LiveIndex {
     // 只有完整验签的条目才进入这两个不可变视图。复用时比较全部内容指纹，
     // 无需重复验签，也不额外保留另一份可能很长的引用列表。
     pub(super) fn matches(entry: &IndexEntry, expected: &str) -> bool {
-        entry.fingerprint().as_deref() == Some(expected)
+        entry.fingerprint() == expected
     }
 
     pub(super) fn covered(&self, hash: &StoreHash, expected: &str) -> bool {
@@ -89,10 +90,8 @@ impl LiveIndex {
     }
 
     pub(super) fn record_delivery(&self, entry: &IndexEntry) {
-        if let Some(hash) = entry.store_hash()
-            && let Some(mut items) = self.downloads.as_ref().and_then(|items| items.lock().ok())
-        {
-            items.insert(hash, entry.clone());
+        if let Some(mut items) = self.downloads.as_ref().and_then(|items| items.lock().ok()) {
+            items.insert(entry.store_hash().clone(), entry.clone());
         }
     }
 
@@ -105,7 +104,7 @@ impl LiveIndex {
 
     pub(super) async fn open(
         client: OciClient<ReqwestTransport>,
-        key: String,
+        key: PublicKey,
         pinned: Option<ContentDigest>,
     ) -> Result<Self, ProxyIndexError> {
         check_package(&client).await?;
@@ -127,11 +126,11 @@ impl LiveIndex {
 
     fn new(
         client: Option<OciClient<ReqwestTransport>>,
-        key: String,
+        key: PublicKey,
         entries: Arc<Entries>,
         proofs: Proofs,
         isolated: HashSet<StoreHash>,
-        digest: String,
+        digest: ContentDigest,
         pinned: Option<ContentDigest>,
     ) -> Self {
         Self {
@@ -161,11 +160,11 @@ impl LiveIndex {
             .collect();
         Self::new(
             None,
-            key.into(),
+            key.parse().unwrap(),
             Arc::new(entries),
             Proofs::new(),
             HashSet::new(),
-            String::new(),
+            ContentDigest::from_bytes(b"fixture"),
             None,
         )
     }
@@ -244,7 +243,7 @@ impl LiveIndex {
         status.map(|_| len)
     }
 
-    pub(super) fn digest(&self) -> String {
+    pub(super) fn digest(&self) -> ContentDigest {
         self.current.load().digest.clone()
     }
 

@@ -1,24 +1,23 @@
 //! 受控清单只描述一条私有路径。根据同一份 narinfo 重建清单，可离线核对索引中的身份。
 use crate::error::DescriptorError;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    slice::from_ref,
-};
+use std::{collections::BTreeSet, slice::from_ref};
 
-use nixcache_core::json::{JsonError, from_str};
+use nixcache_core::json::from_str;
 use nixcache_core::{
-    CoreError, IndexEntry, IndexEntryFields, NarDigest, NarInfo, PathManifest, StoreHash,
-    metadata::verified_content, signature::verify_signature, timestamp, validate_store_path,
+    CoreError, IndexEntry, IndexEntryFields, NarDigest, NarInfo, NixSignature, PathManifest,
+    PublicKey, StoreHash, StorePath, Timestamp, metadata::verified_content,
+    signature::verify_signature,
 };
 use serde::Deserialize;
 use time::UtcDateTime;
 
 use super::{
-    OciClient,
-    retention::{MANAGED_KIND, ManagedKind, artifact_manifest},
+    OciClient, RawManifest,
+    manifest::ManifestUpload,
+    retention::{ManagedKind, artifact_manifest},
 };
 use crate::{
-    ContentDigest, DescriptorMediaType as Media, OciError, OciImageManifest, OciTransport,
+    ContentDigest, DescriptorMediaType as Media, OciError, OciImageManifest, OciTag, OciTransport,
     backend::ghcr::PACKAGE_SUFFIX,
 };
 
@@ -27,8 +26,29 @@ pub const PATH_PREFIX: &str = "nixcache-path-";
 const NARINFO: &str = "org.nixos.nixcache.narinfo";
 const BINDING: &str = "org.nixos.nixcache.binding";
 
+/// 只有验签、核对标签和原文摘要后才能得到候选。路径身份不能由调用者指定。
+///
+/// ~~~compile_fail
+/// use nixcache_ghcr::{IndexEntry, StoreHash, client::PathCandidate};
+/// fn forge(hash: StoreHash, entry: IndexEntry) -> PathCandidate {
+///     PathCandidate::Verified(hash, Box::new(entry))
+/// }
+/// ~~~
+#[must_use]
+pub struct VerifiedPath {
+    hash: StoreHash,
+    entry: Box<IndexEntry>,
+}
+
+impl VerifiedPath {
+    pub fn into_parts(self) -> (StoreHash, IndexEntry) {
+        (self.hash, *self.entry)
+    }
+}
+
+#[must_use]
 pub enum PathCandidate {
-    Verified(StoreHash, Box<IndexEntry>),
+    Verified(VerifiedPath),
     Damaged(BTreeSet<StoreHash>),
     Other,
 }
@@ -37,12 +57,14 @@ pub struct PathClient<'a, T: OciTransport> {
     client: &'a OciClient<T>,
 }
 
-fn tag(hash: &StoreHash, digest: &NarDigest) -> String {
+fn tag(hash: &StoreHash, digest: &NarDigest) -> OciTag {
     // OCI 标签用完整的路径哈希和压缩正文 SHA-256，省去摘要算法前缀中的冒号。
     format!(
         "{PATH_PREFIX}{hash}-{}",
         digest.trim_start_matches("sha256:")
     )
+    .parse()
+    .expect("固定前缀、路径哈希与十六进制 SHA-256 能组成合法 OCI 标签")
 }
 
 impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
@@ -59,7 +81,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         )
     }
 
-    fn body(&self, entry: &IndexEntry, binding: &str) -> Result<String, OciError> {
+    fn body(&self, entry: &IndexEntry, binding: &NixSignature) -> Result<ManifestUpload, OciError> {
         let size = entry
             .narinfo_meta
             .file_size
@@ -67,21 +89,18 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         let mut manifest = artifact_manifest(
             ManagedKind::Path,
             Media::Nar,
-            ContentDigest::parse(entry.nar_digest.as_str())?,
-            size,
+            ContentDigest::from(&entry.nar_digest),
+            size.get(),
         );
         // 平台、构建轮次、创建时间和上传者不能改变同一路径版本的清单。
-        manifest.annotations = Some(BTreeMap::from([
-            (MANAGED_KIND.into(), ManagedKind::Path.as_str().into()),
-            (NARINFO.into(), entry.to_narinfo_string()),
-            (BINDING.into(), binding.into()),
-        ]));
+        manifest.annotate(NARINFO, entry.to_narinfo_string());
+        manifest.annotate(BINDING, binding.to_string());
         manifest.validate_for(self.client.limits(), ManagedKind::Path.as_str())?;
-        Ok(manifest.canonical_json().map_err(JsonError::Encode)?)
+        ManifestUpload::canonical(manifest)
     }
 
     /// 不访问网络。只接受可信 Nix 签名和同一密钥对本包完整 narinfo 的独立签名。
-    pub fn verify(&self, entry: &IndexEntry, key: &str) -> Result<StoreHash, OciError> {
+    pub fn verify(&self, entry: &IndexEntry, key: &PublicKey) -> Result<StoreHash, OciError> {
         let (hash, _) = verified_content(entry, key)
             .ok_or_else(|| OciError::from(DescriptorError::Signature))?;
         let proof = entry
@@ -89,10 +108,10 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
             .as_ref()
             .ok_or_else(|| OciError::from(DescriptorError::NoProof))?;
         let message = self.message(&entry.to_narinfo_string());
-        verify_signature(key, &message, from_ref(&proof.binding))
+        let binding = verify_signature(key, &message, from_ref(&proof.binding))
             .ok_or_else(|| OciError::from(DescriptorError::Binding))?;
-        let body = self.body(entry, &proof.binding)?;
-        if ContentDigest::from_bytes(body.as_bytes()).as_str() != proof.digest.as_str() {
+        let body = self.body(entry, binding)?;
+        if body.raw().digest().as_str() != proof.digest.as_str() {
             return Err(OciError::from(DescriptorError::ProofDigest));
         }
         Ok(hash)
@@ -104,7 +123,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         hash: &StoreHash,
         archive: &NarDigest,
         expected: &NarDigest,
-        key: &str,
+        key: &PublicKey,
     ) -> Result<bool, OciError> {
         if let Some(stored) = self.read(&tag(hash, archive), key).await? {
             return Ok(stored
@@ -113,7 +132,12 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
                 .is_some_and(|proof| proof.digest == *expected));
         }
         // 重建可选中已失去标签的版本。只在标签明确不存在时按冻结摘要复验原件。
-        let Some(raw) = self.client.manifests().get(expected.as_str()).await? else {
+        let Some(raw) = self
+            .client
+            .manifests()
+            .get_with_digest(&ContentDigest::from(expected))
+            .await?
+        else {
             return Ok(false);
         };
         let (actual, entry) = self.decode(&raw, key)?;
@@ -122,17 +146,23 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
 
     /// 重建时只依赖注册表和独立的信任根。不能凭清单推断原发布时刻、来源平台或保留期。
     /// 此处只验证清单，调用方还须按摘要去重核实正文存在性和大小。
-    pub async fn read(&self, reference: &str, key: &str) -> Result<Option<IndexEntry>, OciError> {
+    pub async fn read(
+        &self,
+        reference: &OciTag,
+        key: &PublicKey,
+    ) -> Result<Option<IndexEntry>, OciError> {
         let (path, hex) = reference
+            .as_str()
             .strip_prefix(PATH_PREFIX)
             .and_then(|s| s.split_once('-'))
             .ok_or_else(|| OciError::from(DescriptorError::Tag))?;
         let hash = StoreHash::parse(path)?;
         let digest = NarDigest::new_sha256(hex)?;
-        if reference != tag(&hash, &digest) {
+        let canonical = tag(&hash, &digest);
+        if *reference != canonical {
             return Err(OciError::from(DescriptorError::NoncanonicalTag));
         }
-        let Some(raw) = self.client.manifests().get(reference).await? else {
+        let Some(raw) = self.client.manifests().get_with_digest(&canonical).await? else {
             return Ok(None);
         };
         let (actual, entry) = self.decode(&raw, key)?;
@@ -143,12 +173,22 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
     }
 
     /// 同一受控清单可能已经没有标签。不能从损坏清单接受任何内容，只保留可识别的路径哈希来阻断回源。
-    pub fn candidate(&self, raw: &str, labels: &BTreeSet<String>, key: &str) -> PathCandidate {
-        let tags = labels.iter().filter(|name| name.starts_with(PATH_PREFIX));
+    pub fn candidate(
+        &self,
+        raw: &RawManifest,
+        labels: &BTreeSet<OciTag>,
+        key: &PublicKey,
+    ) -> PathCandidate {
+        let tags = labels
+            .iter()
+            .filter(|name| name.as_str().starts_with(PATH_PREFIX));
         if let Ok((hash, entry)) = self.decode(raw, key) {
             let expected = tag(&hash, &entry.nar_digest);
             if tags.clone().all(|name| *name == expected) {
-                return PathCandidate::Verified(hash, Box::new(entry));
+                return PathCandidate::Verified(VerifiedPath {
+                    hash,
+                    entry: Box::new(entry),
+                });
             }
         }
         // 损坏清单只能提取候选路径以阻断错误回源，绝不能据此恢复内容。
@@ -163,7 +203,9 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         struct Envelope {
             annotations: Option<Hints>,
         }
-        let notes = from_str::<Envelope>(raw).ok().and_then(|m| m.annotations);
+        let notes = from_str::<Envelope>(raw.body())
+            .ok()
+            .and_then(|m| m.annotations);
         let info = notes.as_ref().and_then(|n| n.narinfo.as_deref());
         if info.is_none()
             && notes.as_ref().and_then(|n| n.managed.as_deref()) != Some(ManagedKind::Path.as_str())
@@ -173,7 +215,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         }
         let mut hashes = BTreeSet::new();
         for name in tags {
-            if let Some((hash, _)) = name[PATH_PREFIX.len()..].split_once('-')
+            if let Some((hash, _)) = name.as_str()[PATH_PREFIX.len()..].split_once('-')
                 && let Ok(hash) = StoreHash::parse(hash)
             {
                 hashes.insert(hash);
@@ -182,9 +224,9 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         if let Some(info) = info {
             for line in info.lines() {
                 if let Some(path) = line.trim().strip_prefix("StorePath:")
-                    && let Ok(hash) = validate_store_path(path.trim())
+                    && let Ok(path) = StorePath::parse(path.trim())
                 {
-                    hashes.insert(hash);
+                    hashes.insert(path.hash().clone());
                 }
             }
         }
@@ -192,15 +234,28 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
     }
 
     /// 完整枚举可能包含无标签版本。只从经传输校验的原文读取，仍按本包身份验证规范字节。
-    fn decode(&self, raw: &str, key: &str) -> Result<(StoreHash, IndexEntry), OciError> {
-        let manifest: OciImageManifest = from_str(raw)?;
+    fn decode(
+        &self,
+        raw: &RawManifest,
+        key: &PublicKey,
+    ) -> Result<(StoreHash, IndexEntry), OciError> {
+        let actual = raw.body().len() as u64;
+        let limit = self.client.limits().max_manifest_bytes();
+        if actual > limit {
+            return Err(OciError::SizeLimitExceeded {
+                target: raw.digest().to_string(),
+                actual,
+                limit,
+            });
+        }
+        let manifest: OciImageManifest = from_str(raw.body())?;
         manifest.validate_for(self.client.limits(), ManagedKind::Path.as_str())?;
-        let [layer] = manifest.layers.as_slice() else {
+        let [layer] = manifest.layers() else {
             return Err(OciError::from(DescriptorError::PathLayer));
         };
         let digest = NarDigest::parse(layer.digest.as_str())?;
         let notes = manifest
-            .annotations
+            .annotations()
             .ok_or_else(|| OciError::from(DescriptorError::NoAnnotations))?;
         let text = notes
             .get(NARINFO)
@@ -209,11 +264,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
             .get(BINDING)
             .ok_or_else(|| OciError::from(DescriptorError::NoBinding))?;
         let info = NarInfo::parse(text).map_err(CoreError::from)?;
-        let (_, name) = info
-            .store_path
-            .split_once('-')
-            .ok_or_else(|| OciError::from(DescriptorError::StorePath))?;
-        let name = name.to_owned();
+        let name = info.store_path.name().to_owned();
         let (narinfo_meta, nar_size) = info.into_meta();
         let entry = IndexEntry::try_from(IndexEntryFields {
             name,
@@ -221,10 +272,10 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
             nar_size,
             nar_digest: digest,
             manifest: Some(PathManifest::try_new(
-                NarDigest::parse(ContentDigest::from_bytes(raw.as_bytes()).as_str())?,
+                NarDigest::parse(raw.digest().as_str())?,
                 binding.clone(),
             )?),
-            added: timestamp::seconds_z(UtcDateTime::now()),
+            added: Timestamp::seconds(UtcDateTime::now())?,
             system: None,
             origin: None,
         })?;
@@ -233,7 +284,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
     }
 
     /// 仅复用已验签的原始绑定重建同一清单；调用方须先下载并核验正文。
-    pub async fn restore(&self, entry: &IndexEntry, key: &str) -> Result<bool, OciError> {
+    pub async fn restore(&self, entry: &IndexEntry, key: &PublicKey) -> Result<bool, OciError> {
         let hash = self.verify(entry, key)?;
         let proof = entry
             .manifest
@@ -258,8 +309,8 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
     pub async fn publish(
         &self,
         entry: &mut IndexEntry,
-        key: &str,
-        sign: impl FnOnce(&str) -> String,
+        key: &PublicKey,
+        sign: impl FnOnce(&str) -> NixSignature,
     ) -> Result<(), OciError> {
         entry.validate_structure()?;
         let (hash, _) = verified_content(entry, key)
@@ -270,18 +321,19 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
             None => {
                 let message = self.message(&entry.to_narinfo_string());
                 let binding = sign(&message);
-                verify_signature(key, &message, from_ref(&binding))
+                let verified = verify_signature(key, &message, from_ref(&binding))
                     .ok_or_else(|| OciError::from(DescriptorError::BadBinding))?;
-                let body = self.body(entry, &binding)?;
+                let body = self.body(entry, verified)?;
                 let created = self.client.manifests().create(&tag, &body).await?;
                 let actual = self
                     .read(&tag, key)
                     .await?
                     .ok_or_else(|| OciError::from(DescriptorError::NotVisible))?;
                 if created
-                    && actual.manifest.as_ref().is_none_or(|proof| {
-                        proof.digest.as_str() != ContentDigest::from_bytes(body.as_bytes()).as_str()
-                    })
+                    && actual
+                        .manifest
+                        .as_ref()
+                        .is_none_or(|proof| proof.digest.as_str() != body.raw().digest().as_str())
                 {
                     return Err(OciError::from(DescriptorError::ReadMismatch));
                 }

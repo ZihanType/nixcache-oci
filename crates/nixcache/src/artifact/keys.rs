@@ -15,7 +15,7 @@ use age::{
     secrecy::SecretString,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use nixcache_ghcr::canonical_repository;
+use nixcache_core::Repository;
 use rpassword::prompt_password;
 use zeroize::Zeroizing;
 
@@ -172,11 +172,17 @@ pub(super) fn silent() -> Result<Key> {
     decode(&value)
 }
 
-fn publish(repo: &str, key: &Key, token: &str) -> Result<()> {
-    let repo = canonical_repository(repo)?;
+fn publish(repo: &Repository, key: &Key, token: &str) -> Result<()> {
     let list = github(token)
         .args([
-            "secret", "list", "--repo", &repo, "--json", "name", "--jq", ".[].name",
+            "secret",
+            "list",
+            "--repo",
+            repo.as_str(),
+            "--json",
+            "name",
+            "--jq",
+            ".[].name",
         ])
         .output()?;
     if !list.status.success() {
@@ -189,7 +195,7 @@ fn publish(repo: &str, key: &Key, token: &str) -> Result<()> {
         return Err(ArtifactError::SecretExists);
     }
     let mut gh = github(token);
-    gh.args(["secret", "set", KEY_NAME, "--repo", &repo]);
+    gh.args(["secret", "set", KEY_NAME, "--repo", repo.as_str()]);
     pipe(gh, key)
 }
 
@@ -215,12 +221,11 @@ fn make_backup(backup: &Path) -> Result<Key> {
     Ok(key)
 }
 
-pub(super) async fn initialize(repo: &str, backup: &Path, token: &str) -> Result<()> {
-    let repo = canonical_repository(repo)?;
+pub(super) async fn initialize(repo: &Repository, backup: &Path, token: &str) -> Result<()> {
     let store = LockedVault::acquire().await?;
     let key = install(&store, Install::Initialize(backup)).await?;
     eprintln!("本机凭据已回读验证。");
-    publish(&repo, &key, token)?;
+    publish(repo, &key, token)?;
     eprintln!("已写入目标仓库的附件 Secret。");
     Ok(())
 }
@@ -232,7 +237,7 @@ pub(super) fn local(backup: Option<&Path>) -> Result<Key> {
     }
 }
 
-pub(super) async fn import(backup: &Path, publish_to: Option<(&str, &str)>) -> Result<()> {
+pub(super) async fn import(backup: &Path, publish_to: Option<(&Repository, &str)>) -> Result<()> {
     let key = local(Some(backup))?;
     let store = LockedVault::acquire().await?;
     let key = install(&store, Install::Import(key)).await?;

@@ -1,4 +1,5 @@
 //! 冻结后的验收来源是经过附件认证、原生产清单摘要和逐路径签名核对的原始回执。
+use nixcache_core::PublicKey;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
@@ -20,7 +21,9 @@ use clap::{Subcommand, ValueEnum};
 #[cfg(test)]
 use nixcache_core::json::from_slice;
 
-use nixcache_core::{NarInfo, RunAttempt, RunId, StoreHash, SystemArch, validate_store_path};
+use nixcache_core::{
+    BuildRound, FrozenAt, NarInfo, Repository, RunAttempt, RunId, SnapshotId, StoreHash, SystemArch,
+};
 use nixcache_ghcr::create_tokio_reqwest_client;
 use serde::{Deserialize, Serialize};
 use serde_json::{to_string, to_vec};
@@ -49,7 +52,7 @@ pub enum Operation {
         #[arg(long)]
         input: PathBuf,
         #[arg(long)]
-        round: RunAttempt,
+        round: BuildRound,
         /// 私有错误详情只可进入新建的加密诊断附件
         #[arg(long)]
         diagnostics: Option<PathBuf>,
@@ -87,7 +90,7 @@ pub enum Operation {
         #[arg(long)]
         input: PathBuf,
         #[arg(long)]
-        round: RunAttempt,
+        round: BuildRound,
     },
 }
 
@@ -122,8 +125,8 @@ enum Level {
 struct Stats {
     reason: Reason,
     level: Level,
-    round: RunAttempt,
-    frozen_at: i64,
+    round: BuildRound,
+    frozen_at: FrozenAt,
     attempts: BTreeMap<SystemArch, RunAttempt>,
     platforms: usize,
     partial_platforms: usize,
@@ -230,22 +233,22 @@ struct Acceptance {
 }
 
 pub(crate) struct SnapshotInput {
-    pub key: String,
+    pub key: PublicKey,
     pub prepared: Prepared,
     pub reason: Reason,
     pub official: BTreeMap<StoreHash, String>,
-    pub repo: String,
+    pub repo: Repository,
     pub run: RunId,
-    pub attempt: RunAttempt,
+    pub attempt: BuildRound,
     pub expected: usize,
     pub failed: bool,
     pub submissions: Vec<Submission>,
-    pub snapshot_digest: String,
+    pub snapshot_digest: SnapshotId,
 }
 
 #[must_use]
 pub(crate) struct Snapshot {
-    key: String,
+    key: PublicKey,
     full: bool,
     downloads: Downloads,
     archives: BTreeMap<StoreHash, ManagedArchive>,
@@ -262,7 +265,7 @@ impl Snapshot {
     pub(crate) fn prepared(&self) -> &Prepared {
         &self.acceptance.prepared
     }
-    pub(crate) fn key(&self) -> &str {
+    pub(crate) fn key(&self) -> &PublicKey {
         &self.key
     }
 
@@ -280,8 +283,8 @@ impl Snapshot {
             submissions,
             snapshot_digest,
         } = input;
-        let frozen_at = prepared.frozen_at().unix_timestamp();
-        let start = UtcDateTime::from_unix_timestamp(frozen_at)?;
+        let frozen_at = prepared.frozen_at();
+        let start = frozen_at.utc();
         let now = UtcDateTime::now();
         // 仅回环测试可快进验收时钟，不能倒退或更改实际冻结时刻。
         #[cfg(feature = "test-ghcr")]
@@ -314,7 +317,7 @@ impl Snapshot {
             }
             // 加密原件保留各平台实际上传结果，验收只使用统一提交选中的路径和归档。
             for item in &capture.paths {
-                let hash = validate_store_path(&item.path)?;
+                let hash = item.path.hash().clone();
                 let message = content(item)?;
                 check_content(&mut incoming, &hash, &message)?;
                 if let Some(entry) = entries.get(&hash) {
@@ -345,7 +348,7 @@ impl Snapshot {
         if full {
             for submission in &submissions {
                 for path in &submission.capture.runtime {
-                    let hash = validate_store_path(path)?;
+                    let hash = path.hash().clone();
                     if !entries.contains_key(&hash) {
                         required.insert(hash);
                     }
@@ -414,14 +417,7 @@ impl Snapshot {
             full,
             downloads,
             archives,
-            identity: Identity::try_new(
-                repo,
-                run,
-                attempt,
-                snapshot_digest,
-                frozen_at.try_into()?,
-                level,
-            )?,
+            identity: Identity::new(repo, run, attempt, snapshot_digest, frozen_at, level),
             acceptance: Acceptance {
                 submissions,
                 prepared,
@@ -436,7 +432,7 @@ impl Snapshot {
         prepared.check_published(published)?;
         for submission in self.submissions() {
             for item in &submission.capture.paths {
-                let hash = validate_store_path(&item.path)?;
+                let hash = item.path.hash().clone();
                 if published.is_isolated(&hash)
                     || published.entries.get(&hash).map(AsRef::as_ref)
                         != prepared.selected().get(&hash)
@@ -454,7 +450,7 @@ impl Snapshot {
         auth: AuthTokenArgs,
         start: Instant,
     ) -> Result<Stats> {
-        let target = OciTargetArgs::from_target(session.target.as_deref())?;
+        let target = OciTargetArgs::from_target(session.target.as_ref())?;
         let (repo, registry, credentials) = target.authenticated(&auth)?;
         let oci = create_tokio_reqwest_client(
             &registry,
@@ -513,7 +509,7 @@ impl Snapshot {
     }
 }
 
-async fn restore(session: &Run<'_>, input: &Path, round: RunAttempt) -> Result<Snapshot> {
+async fn restore(session: &Run<'_>, input: &Path, round: BuildRound) -> Result<Snapshot> {
     let raw = open_round(session, input, Purpose::Snapshot, round)?;
     restore_snapshot(session, &raw, round, session.id()?, session.attempt()?)
 }
@@ -557,7 +553,7 @@ async fn execute(operation: Operation, session: &Run<'_>) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(operation: Operation, ctx: &Inputs, repo: String) -> Result<()> {
+pub async fn run(operation: Operation, ctx: &Inputs, repo: Repository) -> Result<()> {
     let session = &Run::new(ctx, Some(repo), None)?;
     if !matches!(
         operation,

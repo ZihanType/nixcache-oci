@@ -1,35 +1,13 @@
 //! 工作流适配器提供的运行信息、信任根和本次命令的观测选项。
-use std::{env, fs, path::PathBuf, str::FromStr};
+use std::{env, fs, path::PathBuf};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Args, Error, error::ErrorKind};
-use nixcache_core::{JobId, RunAttempt, RunId};
+use nixcache_core::{JobId, Repository, RunAttempt, RunId};
 use nixcache_ghcr::GhcrConfig;
 
 use crate::options::{CliError, args::parsed_args};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PublicKey(String);
-impl FromStr for PublicKey {
-    type Err = CliError;
-    fn from_str(key: &str) -> Result<Self, Self::Err> {
-        let valid = key.split_once(':').is_some_and(|(name, encoded)| {
-            !name.is_empty()
-                && !name.contains(char::is_whitespace)
-                && !name.contains(char::is_control)
-                && STANDARD.decode(encoded).is_ok_and(|raw| raw.len() == 32)
-        });
-        if !valid {
-            return Err(CliError::InvalidKey);
-        }
-        Ok(Self(key.to_owned()))
-    }
-}
-impl PublicKey {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
+pub use nixcache_core::PublicKey;
 
 #[derive(Args, Debug, Default)]
 pub struct Inputs {
@@ -42,7 +20,7 @@ pub struct Inputs {
     pub public_key: Option<PublicKey>,
     /// 发起工作流的仓库，区分于缓存包所属仓库
     #[arg(long, global = true)]
-    pub run_repository: Option<String>,
+    pub run_repository: Option<Repository>,
     #[arg(long, global = true)]
     pub run_id: Option<RunId>,
     #[arg(long, global = true)]
@@ -116,18 +94,20 @@ impl Inputs {
         }
     }
 
-    pub fn public_key(&self) -> Result<&str, CliError> {
-        self.public_key
-            .as_ref()
-            .map(PublicKey::as_str)
-            .ok_or(CliError::MissingKey)
+    pub fn public_key(&self) -> Result<&PublicKey, CliError> {
+        self.public_key.as_ref().ok_or(CliError::MissingKey)
     }
 
     pub fn validate(&self) -> Result<(), CliError> {
         // CI 的编号只能来自当前作业，独立修复来源另行传递并与加密附件核对。
         if in_actions() {
+            if let Some(repo) = &self.run_repository
+                && env::var("GITHUB_REPOSITORY")
+                    .is_ok_and(|actual| !repo.eq_ignore_ascii_case(&actual))
+            {
+                return Err(CliError::RunMismatch("GITHUB_REPOSITORY"));
+            }
             for (name, supplied) in [
-                ("GITHUB_REPOSITORY", self.run_repository.clone()),
                 ("GITHUB_RUN_ID", self.run_id.map(|n| n.to_string())),
                 (
                     "GITHUB_RUN_ATTEMPT",

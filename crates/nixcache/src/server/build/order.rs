@@ -1,4 +1,5 @@
 //! 已核实的运行引用决定交付顺序。先合并引用环，再按实际完成事件唤醒引用方。
+use nixcache_core::StorePath;
 use std::{
     collections::{BinaryHeap, HashMap, HashSet},
     mem,
@@ -16,7 +17,7 @@ struct Group {
 }
 
 pub(super) struct Order<'a> {
-    ids: HashMap<&'a str, usize>,
+    ids: HashMap<&'a StorePath, usize>,
     group_of: Vec<usize>,
     groups: Vec<Group>,
     ready: Vec<usize>,
@@ -41,12 +42,12 @@ impl<'a> Order<'a> {
         let ids: HashMap<_, _> = items
             .iter()
             .enumerate()
-            .map(|(i, p)| (p.path.as_str(), i))
+            .map(|(i, p)| (&p.path, i))
             .collect();
         let mut users = vec![Vec::new(); items.len()];
         for (i, item) in items.iter().enumerate() {
             for dependency in &item.references {
-                if let Some(&id) = ids.get(dependency.as_str()) {
+                if let Some(&id) = ids.get(dependency) {
                     users[id].push(i);
                 }
             }
@@ -65,7 +66,7 @@ impl<'a> Order<'a> {
                     seen[id] = true;
                     stack.push((id, true));
                     for path in &items[id].references {
-                        if let Some(&next) = ids.get(path.as_str()) {
+                        if let Some(&next) = ids.get(path) {
                             stack.push((next, false));
                         }
                     }
@@ -132,7 +133,7 @@ impl<'a> Order<'a> {
 
     // 两条不同路径同属一个引用环时彼此可达。其余情况从候选沿反向引用
     // 查找选定输出，复用现有的强连通分量图，跳过编号已小于起点的分支。
-    pub(super) fn reaches(&self, output: &str, candidate: usize) -> bool {
+    pub(super) fn reaches(&self, output: &StorePath, candidate: usize) -> bool {
         let Some(&output) = self.ids.get(output) else {
             return false;
         };
@@ -177,16 +178,22 @@ mod tests {
     use super::{NixPathInfoItem, Order, Ready};
 
     use crate::nix::filter::NixPathInfoFields;
-    fn store_path(name: &str) -> String {
+    use nixcache_core::StorePath;
+    fn store_path(name: &str) -> StorePath {
         format!("/nix/store/00000000000000000000000000000000-{name}")
+            .parse()
+            .unwrap()
     }
     fn item(path: &str, references: &[&str]) -> NixPathInfoItem {
         NixPathInfoItem::try_from(NixPathInfoFields {
             path: store_path(path),
-            nar_hash: format!("sha256:{}", "0".repeat(52)),
-            nar_size: 1,
+            nar_hash: format!("sha256:{}", "0".repeat(52)).parse().unwrap(),
+            nar_size: 1.try_into().unwrap(),
             references: references.iter().map(|v| store_path(v)).collect(),
-            ..Default::default()
+            ca: None,
+            deriver: None,
+            registration_time: None,
+            signatures: Vec::new(),
         })
         .unwrap()
     }

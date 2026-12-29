@@ -1,5 +1,7 @@
 Status: ready-for-agent
 Blocked by: 02
+Resolution: resolved
+Resolved on: 2026-12-29
 
 # 在完成账本前核对本地关联
 
@@ -14,3 +16,7 @@ Blocked by: 02
 ## Comments
 
 见[规格](../spec.md)与[类型约束](../../../docs/adr/0041-typed-values-and-errors.md)。
+
+[账本测试](../../../crates/nixcache-core/src/retention.rs)从草稿和原始输入分别检查快照标识、轮次顺序、证明键、时间先后、待确认批次、隔离与修复集合、清单归属和共享归档大小。草稿完成和反序列化共用关联检查，独立失败一并报告。票据是否仍处在 24 小时窗口内按使用时刻判断。
+
+[固定 MessagePack 样本](../../../crates/nixcache-ghcr/tests/retention.rs)验证账本 v3 中含时区偏移和小数末尾零的时间可逐字节往返，同时拒绝重复键、额外字段和显式空的重建时间。

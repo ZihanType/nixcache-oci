@@ -1,14 +1,16 @@
 // 只从调用方配置读取信任根。回执中的公钥、索引中的公钥都不能自行授信。
+use nixcache_core::PublicKey;
 use std::{
     collections::{HashMap, HashSet},
+    num::NonZeroU64,
     ops::Deref,
 };
 
 use nixcache_core::{
-    BuildReceipt, IndexEntry, NarDigest, PathOutcome, RunAttempt, StoreHash, SystemArch,
+    BuildReceipt, IndexEntry, NarDigest, NixHash, NixSignature, PathOutcome, RunAttempt,
+    StoreBasename, StoreHash, StorePath, SystemArch,
     metadata::verified_content,
     signature::{self, OFFICIAL_KEY},
-    validate_store_path,
 };
 use serde::{Deserialize, Serialize};
 
@@ -64,7 +66,7 @@ pub(crate) struct Capture {
     pub partial: Option<PartialBuild>,
     pub input: Option<String>,
     pub attempt: Option<RunAttempt>,
-    pub probe: Option<String>,
+    pub probe: Option<StorePath>,
     pub paths: Vec<NixPathInfoItem>,
     /// 包括复用路径的私有归档、签名和受控清单身份。
     #[serde(default)]
@@ -72,15 +74,15 @@ pub(crate) struct Capture {
     /// 按路径记录本次补传前的归档摘要。仅供诊断，不参与验收归档选择。
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub restores: HashMap<StoreHash, NarDigest>,
-    pub roots: Vec<String>,
-    pub runtime: Vec<String>,
+    pub roots: Vec<StorePath>,
+    pub runtime: Vec<StorePath>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PartialBuild {
-    pub derivations: Vec<String>,
-    pub outputs: Vec<String>,
+    pub derivations: Vec<StorePath>,
+    pub outputs: Vec<StorePath>,
 }
 
 pub(crate) fn nix32(hash: &str) -> Result<String, BuilderError> {
@@ -88,13 +90,12 @@ pub(crate) fn nix32(hash: &str) -> Result<String, BuilderError> {
 }
 
 pub(crate) fn fingerprint(
-    path: &str,
-    hash: &str,
-    size: u64,
-    refs: &[String],
+    path: &StorePath,
+    hash: &NixHash,
+    size: NonZeroU64,
+    refs: &[impl AsRef<StoreBasename>],
 ) -> Result<String, BuilderError> {
-    signature::fingerprint(path, hash, size, refs)
-        .ok_or(BuilderError::Receipt(ReceiptError::Metadata))
+    Ok(signature::fingerprint(path, hash, size, refs))
 }
 
 pub(crate) fn content(item: &NixPathInfoItem) -> Result<String, BuilderError> {
@@ -102,19 +103,22 @@ pub(crate) fn content(item: &NixPathInfoItem) -> Result<String, BuilderError> {
 }
 
 pub(crate) fn verify_signature<'a>(
-    key: &str,
+    key: &PublicKey,
     message: &str,
-    sigs: &'a [String],
-) -> Result<&'a str, BuilderError> {
+    sigs: &'a [NixSignature],
+) -> Result<&'a NixSignature, BuilderError> {
     signature::verify_signature(key, message, sigs)
         .ok_or(BuilderError::Receipt(ReceiptError::Signature))
 }
 
-pub(crate) fn official_signature<'a>(message: &str, sigs: &'a [String]) -> Option<&'a str> {
-    verify_signature(OFFICIAL_KEY, message, sigs).ok()
+pub(crate) fn official_signature<'a>(
+    message: &str,
+    sigs: &'a [NixSignature],
+) -> Option<&'a NixSignature> {
+    verify_signature(&OFFICIAL_KEY, message, sigs).ok()
 }
 
-pub(crate) fn verify_private(item: &NixPathInfoItem, key: &str) -> Result<(), BuilderError> {
+pub(crate) fn verify_private(item: &NixPathInfoItem, key: &PublicKey) -> Result<(), BuilderError> {
     verify_signature(key, &content(item)?, &item.signatures)?;
     Ok(())
 }
@@ -122,22 +126,22 @@ pub(crate) fn verify_private(item: &NixPathInfoItem, key: &str) -> Result<(), Bu
 pub(crate) fn check_entry(
     entry: &IndexEntry,
     expected: &str,
-    key: &str,
+    key: &PublicKey,
     system: SystemArch,
 ) -> Result<(), BuilderError> {
     let m = &entry.narinfo_meta;
     if fingerprint(&m.store_path, &m.nar_hash, entry.nar_size, &m.references)? != expected {
         return Err(BuilderError::Receipt(ReceiptError::Conflict {
             system,
-            path: m.store_path.clone(),
+            path: m.store_path.to_string(),
             expected: expected.to_owned(),
             actual: fingerprint(&m.store_path, &m.nar_hash, entry.nar_size, &m.references)?,
         }));
     }
-    let hash = validate_store_path(&m.store_path)?;
+    let hash = m.store_path.hash();
     if m.nar_basename != format!("{hash}.nar.zst")
         || m.compression.as_deref() != Some("zstd")
-        || m.file_size.unwrap_or(0) == 0
+        || m.file_size.is_none()
         || m.file_hash.as_deref() != Some(entry.nar_digest.as_str())
     {
         return Err(BuilderError::Receipt(ReceiptError::Compression));
@@ -168,7 +172,7 @@ impl TryFrom<SubmissionWire> for Submission {
         let key = submission
             .receipt
             .public_key
-            .as_deref()
+            .as_ref()
             .ok_or(ReceiptError::Identity)?;
         submission.validate(key)?;
         Ok(submission)
@@ -178,14 +182,14 @@ impl Submission {
     pub(crate) fn try_new(
         receipt: BuildReceipt,
         capture: Capture,
-        key: &str,
+        key: &PublicKey,
     ) -> Result<Self, BuilderError> {
-        if receipt.public_key.as_deref() != Some(key) {
+        if receipt.public_key.as_ref() != Some(key) {
             return Err(ReceiptError::Identity.into());
         }
         SubmissionWire { receipt, capture }.try_into()
     }
-    pub fn validate(&self, key: &str) -> Result<(), BuilderError> {
+    pub fn validate(&self, key: &PublicKey) -> Result<(), BuilderError> {
         let r = &self.receipt;
         let c = &self.capture;
         r.validate_structure()?;
@@ -193,7 +197,7 @@ impl Submission {
         if r.outcomes.len() != c.paths.len() {
             return Err(BuilderError::Receipt(ReceiptError::OutcomeCount));
         }
-        if r.public_key.as_deref() != Some(key)
+        if r.public_key.as_ref() != Some(key)
             || c.input
                 .as_ref()
                 .is_none_or(|v| v.trim().is_empty() || v.trim() != v || v.contains(['\n', '\r']))
@@ -204,7 +208,7 @@ impl Submission {
         let mut private_count = 0;
         let all = c.paths.iter().map(|p| &p.path).collect::<HashSet<_>>();
         for item in &c.paths {
-            let hash = validate_store_path(&item.path)?;
+            let hash = item.path.hash().clone();
             let message = content(item)?;
             if item
                 .references
@@ -267,7 +271,7 @@ impl Submission {
         if let Some(probe) = &c.probe
             && !c
                 .private
-                .get(&validate_store_path(probe)?)
+                .get(probe.hash())
                 .is_some_and(|candidate| candidate.staged)
         {
             return Err(BuilderError::Receipt(ReceiptError::ProbeCandidate));
@@ -301,15 +305,8 @@ impl Capture {
             if self.probe.is_none()
                 || paths.len() < 2
                 || partial.derivations.is_empty()
-                || partial
-                    .derivations
-                    .iter()
-                    .any(|p| !p.ends_with(".drv") || validate_store_path(p).is_err())
+                || partial.derivations.iter().any(|p| !p.ends_with(".drv"))
                 || partial.outputs.is_empty()
-                || partial
-                    .outputs
-                    .iter()
-                    .any(|p| validate_store_path(p).is_err())
                 || partial
                     .outputs
                     .iter()
@@ -329,14 +326,14 @@ impl Capture {
                 let item = paths
                     .get(path)
                     .ok_or(BuilderError::Receipt(ReceiptError::MissingDependency))?;
-                pending.extend(&item.references);
+                pending.extend(item.references.iter());
             }
         }
         let runtime = self.runtime.iter().collect::<HashSet<_>>();
         if runtime != reachable || runtime.len() != self.runtime.len() {
             return Err(BuilderError::Receipt(ReceiptError::IncompleteClosure));
         }
-        let expected = ClosureEngine::extract_gc_roots(paths.keys().copied());
+        let expected = ClosureEngine::extract_gc_roots(self.paths.iter().map(|item| &item.path));
         if gc_roots != expected {
             return Err(BuilderError::Receipt(ReceiptError::MissingRoots));
         }
@@ -367,18 +364,41 @@ mod tests {
     use nixcache_core::json::from_str;
     use ring::signature::{Ed25519KeyPair, KeyPair};
     use serde_json::to_string;
-    fn item(path: &str, references: Vec<String>) -> NixPathInfoItem {
+    fn item(path: &StorePath, references: Vec<StorePath>) -> NixPathInfoItem {
         NixPathInfoItem::try_from(NixPathInfoFields {
-            path: path.to_owned(),
-            nar_size: 1,
-            nar_hash: format!("sha256:{}", "0".repeat(52)),
+            path: path.clone(),
+            nar_size: 1.try_into().unwrap(),
+            nar_hash: format!("sha256:{}", "0".repeat(52)).parse().unwrap(),
             references,
-            ..Default::default()
+            ca: None,
+            deriver: None,
+            registration_time: None,
+            signatures: Vec::new(),
         })
         .unwrap()
     }
 
     use super::*;
+    fn fingerprint(
+        path: &str,
+        hash: &str,
+        size: u64,
+        refs: &[String],
+    ) -> Result<String, BuilderError> {
+        let refs = refs
+            .iter()
+            .map(|s| StoreBasename::parse(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        super::fingerprint(
+            &path.parse()?,
+            &hash.parse()?,
+            size.try_into().unwrap(),
+            &refs,
+        )
+    }
+    fn roots_from(paths: &[StorePath]) -> Vec<StoreHash> {
+        ClosureEngine::extract_gc_roots(paths)
+    }
 
     #[test]
     fn global_content_is_independent_of_platform_and_reference_order() {
@@ -420,13 +440,11 @@ mod tests {
             path: info.store_path.clone(),
             nar_hash: info.nar_hash.clone(),
             nar_size: info.nar_size,
-            references: info
-                .references
-                .iter()
-                .map(|r| format!("/nix/store/{r}"))
-                .collect(),
+            references: info.references.iter().map(|r| r.to_path()).collect(),
             signatures: info.signatures.clone(),
-            ..Default::default()
+            ca: None,
+            deriver: None,
+            registration_time: None,
         })
         .unwrap();
         let verified = |item: &NixPathInfoItem| {
@@ -434,9 +452,9 @@ mod tests {
         };
         assert!(verified(&item));
         let mut changed = item.clone().into_fields();
-        changed.nar_size += 1;
+        changed.nar_size = changed.nar_size.checked_add(1).unwrap();
         assert!(!verified(&NixPathInfoItem::try_from(changed).unwrap()));
-        item.set_signatures(vec!["cache.nixos.org-1:forged".into()]);
+        item.set_signatures(vec!["cache.nixos.org-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==".parse().unwrap()]);
         assert!(!verified(&item));
     }
 
@@ -457,10 +475,18 @@ mod tests {
 
     #[test]
     fn retention_includes_build_tools_but_runtime_excludes_tools_and_probes() {
-        let root = "/nix/store/00000000000000000000000000000000-root".to_owned();
-        let dep = "/nix/store/11111111111111111111111111111111-dep".to_owned();
-        let probe = "/nix/store/22222222222222222222222222222222-probe".to_owned();
-        let tool = "/nix/store/33333333333333333333333333333333-compiler".to_owned();
+        let root: StorePath = "/nix/store/00000000000000000000000000000000-root"
+            .parse()
+            .unwrap();
+        let dep: StorePath = "/nix/store/11111111111111111111111111111111-dep"
+            .parse()
+            .unwrap();
+        let probe: StorePath = "/nix/store/22222222222222222222222222222222-probe"
+            .parse()
+            .unwrap();
+        let tool: StorePath = "/nix/store/33333333333333333333333333333333-compiler"
+            .parse()
+            .unwrap();
         let mut c = Capture {
             paths: [&root, &dep, &probe]
                 .into_iter()
@@ -479,11 +505,11 @@ mod tests {
         c.paths[2] = item(&probe, vec![dep.clone()]);
         assert!(c.validate_probe().is_err());
         c.paths[2] = item(&probe, vec![]);
-        let roots = ClosureEngine::extract_gc_roots(&[root.clone(), dep.clone(), probe.clone()]);
+        let roots = roots_from(&[root.clone(), dep.clone(), probe.clone()]);
         c.validate_closure(&roots).unwrap();
         c.paths.push(item(&tool, vec![]));
         assert!(c.validate_closure(&roots).is_err());
-        let all = ClosureEngine::extract_gc_roots(&[root, dep, probe, tool]);
+        let all = roots_from(&[root, dep, probe, tool]);
         c.validate_closure(&all).unwrap();
         c.runtime.pop();
         assert!(c.validate_closure(&all).is_err());
@@ -491,9 +517,15 @@ mod tests {
 
     #[test]
     fn partial_capture_requires_a_build_graph_real_outputs_and_a_separate_probe() {
-        let dep = "/nix/store/11111111111111111111111111111111-dep".to_owned();
-        let probe = "/nix/store/22222222222222222222222222222222-probe".to_owned();
-        let missing = "/nix/store/33333333333333333333333333333333-root".to_owned();
+        let dep: StorePath = "/nix/store/11111111111111111111111111111111-dep"
+            .parse()
+            .unwrap();
+        let probe: StorePath = "/nix/store/22222222222222222222222222222222-probe"
+            .parse()
+            .unwrap();
+        let missing: StorePath = "/nix/store/33333333333333333333333333333333-root"
+            .parse()
+            .unwrap();
         let mut c = Capture {
             paths: [&dep, &probe]
                 .into_iter()
@@ -502,10 +534,10 @@ mod tests {
             probe: Some(probe.clone()),
             ..Default::default()
         };
-        let all = ClosureEngine::extract_gc_roots(&[dep.clone(), probe.clone()]);
+        let all = roots_from(&[dep.clone(), probe.clone()]);
         assert!(c.validate_closure(&all).is_err());
         c.partial = Some(PartialBuild {
-            derivations: vec![format!("{missing}.drv")],
+            derivations: vec![format!("{missing}.drv").parse().unwrap()],
             outputs: vec![missing],
         });
         c.validate_closure(&all).unwrap();
@@ -518,19 +550,18 @@ mod tests {
         c.probe = None;
         assert!(c.validate_closure(&all).is_err());
         c.probe = Some(probe.clone());
-        c.paths.remove(0);
+        assert_eq!(c.paths.remove(0).path, dep);
         c.roots.clear();
         c.runtime.clear();
-        assert!(
-            c.validate_closure(&ClosureEngine::extract_gc_roots(&[probe]))
-                .is_err()
-        );
+        assert!(c.validate_closure(&roots_from(&[probe])).is_err());
     }
 
     #[test]
     fn signatures_cover_raw_size_and_sorted_references() {
         let signer = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
-        let key = format!("test:{}", STANDARD.encode(signer.public_key().as_ref()));
+        let key = format!("test:{}", STANDARD.encode(signer.public_key().as_ref()))
+            .parse()
+            .unwrap();
         let path = "/nix/store/00000000000000000000000000000000-probe";
         let hash = format!("sha256-{}", STANDARD.encode([0; 32]));
         let refs = vec![
@@ -551,7 +582,7 @@ mod tests {
             "test:{}",
             STANDARD.encode(signer.sign(message.as_bytes()).as_ref())
         );
-        let sigs = [sig];
+        let sigs = [sig.parse().unwrap()];
         verify_signature(&key, &message, &sigs).unwrap();
         assert!(
             verify_signature(

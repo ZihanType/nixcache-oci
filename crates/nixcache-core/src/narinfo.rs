@@ -1,23 +1,22 @@
-use std::{collections::HashSet, ops::Deref};
+use std::{collections::HashSet, num::NonZeroU64, ops::Deref};
 
 use crate::{
-    error::NarInfoParseError,
+    Compression, NixHash, StoreBasename, StorePath,
+    error::{NarInfoField, NarInfoParseError, SizeField},
     lookup::extract_nar_basename,
-    types::{
-        NarInfoFields, NarInfoMeta, StoreHash, normalize_store_reference, validate_nar_basename,
-        validate_nix_hash, validate_store_path,
-    },
+    types::{NarInfoFields, NarInfoMeta, StoreHash, validate_nar_basename},
 };
 
 /// narinfo 解析后必须同时具备合法元数据和非零大小。
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use]
 pub struct NarInfo(ParsedNarInfo);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ParsedNarInfo {
     pub meta: NarInfoMeta,
-    pub nar_size: u64,
+    pub nar_size: NonZeroU64,
 }
 
 impl Deref for NarInfo {
@@ -69,135 +68,97 @@ impl NarInfo {
             let key = key.trim();
             let value = value.trim();
 
-            let single_field = match key {
-                "StorePath" => Some("StorePath"),
-                "URL" => Some("URL"),
-                "Compression" => Some("Compression"),
-                "FileHash" => Some("FileHash"),
-                "FileSize" => Some("FileSize"),
-                "NarHash" => Some("NarHash"),
-                "NarSize" => Some("NarSize"),
-                "References" => Some("References"),
-                "Deriver" => Some("Deriver"),
-                "CA" => Some("CA"),
-                _ => None,
+            // Nix 允许增加协议字段，只有 Sig 可以重复。
+            let Ok(field) = key.parse::<NarInfoField>() else {
+                continue;
             };
-            if let Some(field) = single_field
-                && !seen_fields.insert(field)
-            {
+            if field != NarInfoField::Sig && !seen_fields.insert(field) {
                 return Err(NarInfoParseError::DuplicateField(field));
             }
-
-            match key {
-                "StorePath" => {
-                    if value.is_empty() {
-                        return Err(NarInfoParseError::EmptyField("StorePath"));
-                    }
-                    validate_store_path(value)
-                        .map_err(|_| NarInfoParseError::InvalidStorePath(value.to_string()))?;
-                    store_path = Some(value.to_string());
+            if value.is_empty() && field != NarInfoField::References {
+                return Err(NarInfoParseError::EmptyField(field));
+            }
+            match field {
+                NarInfoField::StorePath => {
+                    store_path = Some(StorePath::parse(value)?);
                 }
-                "URL" => {
+                NarInfoField::Url => {
                     nar_basename = Some(parse_nar_url(value)?);
                 }
-                "Compression" => {
-                    if value.is_empty() {
-                        return Err(NarInfoParseError::EmptyField("Compression"));
-                    }
-                    if value != "none" {
-                        compression = Some(value.to_string());
-                    }
+                NarInfoField::Compression => {
+                    compression = Compression::parse(value)?;
                 }
-                "FileHash" => {
-                    if value.is_empty() {
-                        return Err(NarInfoParseError::EmptyField("FileHash"));
-                    }
-                    validate_nix_hash(value).map_err(|source| NarInfoParseError::InvalidHash {
-                        field: "FileHash",
-                        source,
-                    })?;
-                    file_hash = Some(value.to_string());
+                NarInfoField::FileHash => {
+                    file_hash = Some(
+                        NixHash::parse(value)
+                            .map_err(|source| NarInfoParseError::InvalidHash { field, source })?,
+                    );
                 }
-                "FileSize" => {
-                    if value.is_empty() {
-                        return Err(NarInfoParseError::EmptyField("FileSize"));
-                    }
+                NarInfoField::FileSize => {
                     let parsed = value.parse::<u64>().map_err(|source| {
                         NarInfoParseError::InvalidNumber {
-                            field: "FileSize",
+                            field: SizeField::FileSize,
                             source,
                         }
                     })?;
-                    if parsed == 0 {
-                        return Err(NarInfoParseError::NonPositiveSize("FileSize"));
-                    }
-                    file_size = Some(parsed);
+                    file_size = Some(
+                        NonZeroU64::new(parsed)
+                            .ok_or(NarInfoParseError::NonPositiveSize(SizeField::FileSize))?,
+                    );
                 }
-                "NarHash" => {
-                    if value.is_empty() {
-                        return Err(NarInfoParseError::EmptyField("NarHash"));
-                    }
-                    validate_nix_hash(value).map_err(|source| NarInfoParseError::InvalidHash {
-                        field: "NarHash",
-                        source,
-                    })?;
-                    nar_hash = Some(value.to_string());
+                NarInfoField::NarHash => {
+                    nar_hash = Some(
+                        NixHash::parse(value)
+                            .map_err(|source| NarInfoParseError::InvalidHash { field, source })?,
+                    );
                 }
-                "NarSize" => {
-                    if value.is_empty() {
-                        return Err(NarInfoParseError::EmptyField("NarSize"));
-                    }
+                NarInfoField::NarSize => {
                     let parsed = value.parse::<u64>().map_err(|source| {
                         NarInfoParseError::InvalidNumber {
-                            field: "NarSize",
+                            field: SizeField::NarSize,
                             source,
                         }
                     })?;
-                    if parsed == 0 {
-                        return Err(NarInfoParseError::NonPositiveSize("NarSize"));
-                    }
-                    nar_size = Some(parsed);
+                    nar_size = Some(
+                        NonZeroU64::new(parsed)
+                            .ok_or(NarInfoParseError::NonPositiveSize(SizeField::NarSize))?,
+                    );
                 }
-                "References" => {
+                NarInfoField::References => {
                     for token in value.split_whitespace() {
-                        let normalized = normalize_store_reference(token)
-                            .map_err(|_| NarInfoParseError::InvalidReference(token.to_string()))?;
+                        let normalized = StoreBasename::from_reference(token)?;
                         references.push(normalized);
                     }
                 }
-                "Deriver" => {
-                    if value.is_empty() {
-                        return Err(NarInfoParseError::EmptyField("Deriver"));
-                    }
-                    let normalized = normalize_store_reference(value)
-                        .map_err(|_| NarInfoParseError::InvalidDeriver(value.to_owned()))?;
+                NarInfoField::Deriver => {
+                    let normalized = StoreBasename::from_reference(value)?;
                     if !normalized.ends_with(".drv") {
                         return Err(NarInfoParseError::InvalidDeriver(value.to_owned()));
                     }
                     deriver = Some(normalized);
                 }
-                "Sig" => {
-                    if value.is_empty() {
-                        return Err(NarInfoParseError::EmptyField("Sig"));
-                    }
-                    signatures.push(value.to_string());
+                NarInfoField::Sig => {
+                    signatures.push(value.parse()?);
                 }
-                "CA" => {
-                    if value.is_empty() {
-                        return Err(NarInfoParseError::EmptyField("CA"));
-                    }
-                    ca = Some(value.to_string());
+                NarInfoField::Ca => {
+                    ca = Some(value.parse()?);
                 }
-                _ => {}
             }
         }
 
-        let store_path = store_path.ok_or(NarInfoParseError::MissingRequiredField("StorePath"))?;
-        let nar_basename = nar_basename.ok_or(NarInfoParseError::MissingRequiredField("URL"))?;
-        let nar_hash = nar_hash.ok_or(NarInfoParseError::MissingRequiredField("NarHash"))?;
-        let nar_size = nar_size.ok_or(NarInfoParseError::MissingRequiredField("NarSize"))?;
+        let store_path = store_path.ok_or(NarInfoParseError::MissingRequiredField(
+            NarInfoField::StorePath,
+        ))?;
+        let nar_basename =
+            nar_basename.ok_or(NarInfoParseError::MissingRequiredField(NarInfoField::Url))?;
+        let nar_hash = nar_hash.ok_or(NarInfoParseError::MissingRequiredField(
+            NarInfoField::NarHash,
+        ))?;
+        let nar_size = nar_size.ok_or(NarInfoParseError::MissingRequiredField(
+            NarInfoField::NarSize,
+        ))?;
 
-        let meta = NarInfoFields {
+        let meta = NarInfoMeta::try_from(NarInfoFields {
             store_path,
             nar_basename,
             compression,
@@ -208,9 +169,8 @@ impl NarInfo {
             deriver,
             signatures,
             ca,
-        }
-        .checked()
-        .map_err(NarInfoParseError::InvalidMetadata)?;
+        })
+        .map_err(|error| NarInfoParseError::InvalidMetadata(Box::new(error)))?;
 
         Ok(Self(ParsedNarInfo { meta, nar_size }))
     }
@@ -231,19 +191,19 @@ impl NarInfo {
     }
 
     /// 提取 Store Path 中的 32 字符 Nix 散列值
-    pub fn store_hash(&self) -> Option<StoreHash> {
+    pub fn store_hash(&self) -> &StoreHash {
         self.meta.store_hash()
     }
 
     /// 拆分为元数据与 NAR 大小
-    pub fn into_meta(self) -> (NarInfoMeta, u64) {
+    pub fn into_meta(self) -> (NarInfoMeta, NonZeroU64) {
         (self.0.meta, self.0.nar_size)
     }
 }
 
 fn parse_nar_url(value: &str) -> Result<String, NarInfoParseError> {
     if value.is_empty() {
-        return Err(NarInfoParseError::EmptyField("URL"));
+        return Err(NarInfoParseError::EmptyField(NarInfoField::Url));
     }
     if value
         .chars()
@@ -259,7 +219,6 @@ fn parse_nar_url(value: &str) -> Result<String, NarInfoParseError> {
         return Err(NarInfoParseError::InvalidUrl(value.to_string()));
     }
     let basename = extract_nar_basename(value);
-    validate_nar_basename(basename)
-        .map_err(|_| NarInfoParseError::InvalidUrl(value.to_string()))?;
+    validate_nar_basename(basename)?;
     Ok(basename.to_string())
 }

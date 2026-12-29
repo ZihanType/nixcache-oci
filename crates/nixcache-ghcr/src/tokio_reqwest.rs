@@ -1,3 +1,4 @@
+use nixcache_core::Repository;
 use std::{
     error::Error,
     path::Path,
@@ -454,14 +455,14 @@ impl OciTransport for ReqwestTransport {
 /// 创建用于 GHCR 的 Tokio Reqwest 客户端。
 pub fn create_tokio_reqwest_client(
     registry: &str,
-    repo: &str,
+    repo: &Repository,
     credentials: RegistryCredentials,
     write_access: bool,
     config: GhcrConfig,
 ) -> Result<OciClient<ReqwestTransport>, OciError> {
     OciClient::with_reqwest_transport(
         registry,
-        repo,
+        &repo.parse().unwrap(),
         credentials,
         write_access,
         ReqwestTransport::default(),
@@ -621,7 +622,7 @@ mod tests {
         };
         let client = create_tokio_reqwest_client(
             &server.address().to_string(),
-            "test/repo",
+            &"test/repo".parse().unwrap(),
             RegistryCredentials::anonymous(),
             true,
             config,
@@ -703,10 +704,20 @@ mod tests {
             .await;
 
         let credentials = RegistryCredentials::with_username("custom", "secret").unwrap();
-        let client =
-            create_tokio_reqwest_client(&host, "test/repo", credentials, false, Default::default())
-                .unwrap();
-        let artifact = client.manifests().get("fixture-manifest").await.unwrap();
+        let client = create_tokio_reqwest_client(
+            &host,
+            &"test/repo".parse().unwrap(),
+            credentials,
+            false,
+            Default::default(),
+        )
+        .unwrap();
+        use crate::OciTag;
+        let artifact = client
+            .manifests()
+            .fetch_artifact(&"fixture-manifest".parse::<OciTag>().unwrap())
+            .await
+            .unwrap();
         assert!(artifact.is_some());
     }
 
@@ -728,9 +739,14 @@ mod tests {
             .await;
 
         let credentials = RegistryCredentials::with_username("custom", "secret-gh-token").unwrap();
-        let client =
-            create_tokio_reqwest_client(&host, "test/repo", credentials, true, Default::default())
-                .unwrap();
+        let client = create_tokio_reqwest_client(
+            &host,
+            &"test/repo".parse().unwrap(),
+            credentials,
+            true,
+            Default::default(),
+        )
+        .unwrap();
         let challenge = BearerChallenge::new(
             format!("http://{host}/token"),
             Some(host.clone()),

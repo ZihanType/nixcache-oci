@@ -226,9 +226,8 @@ impl FilterPredicates {
         }
 
         // 4. 时间范围匹配
-        if let Some(ref tf) = self.time_filter
-            && let Some(added_utc) = timestamp::parse(&entry.added)
-        {
+        if let Some(ref tf) = self.time_filter {
+            let added_utc = entry.added.utc();
             let time_matched = match tf {
                 TimeFilter::Before(dt) => added_utc < *dt,
                 TimeFilter::After(dt) => added_utc > *dt,
@@ -244,10 +243,10 @@ impl FilterPredicates {
         // 5. 体积阈值匹配
         if let Some(ref sf) = self.size_filter {
             let size_matched = match sf {
-                SizeFilter::MinBytes(min) => entry.nar_size >= *min,
-                SizeFilter::MaxBytes(max) => entry.nar_size <= *max,
+                SizeFilter::MinBytes(min) => entry.nar_size.get() >= *min,
+                SizeFilter::MaxBytes(max) => entry.nar_size.get() <= *max,
                 SizeFilter::Range(SizeRange { min, max }) => {
-                    entry.nar_size >= *min && entry.nar_size <= *max
+                    entry.nar_size.get() >= *min && entry.nar_size.get() <= *max
                 }
             };
             if size_matched {
@@ -594,17 +593,17 @@ pub fn evaluate_cache_query(
     let mut reverse_graph: HashMap<StoreHash, Vec<StoreHash>> = HashMap::new();
 
     for (hash, entry) in entries {
-        if entry.store_hash().as_ref() != Some(hash) {
+        if entry.narinfo_meta.store_path.hash() != hash {
             return Err(CoreError::InvalidShard {
                 details: ShardError::Path {
                     hash: hash.clone(),
-                    path: entry.narinfo_meta.store_path.clone(),
+                    path: Box::new(entry.narinfo_meta.store_path.clone()),
                 },
             });
         }
         let deps = entry
             .narinfo_meta
-            .reference_hashes()?
+            .reference_hashes()
             .into_iter()
             .filter(|dep| entries.contains_key(dep))
             .collect::<Vec<_>>();
@@ -724,10 +723,10 @@ pub fn evaluate_cache_query(
         if total_matched.contains(hash) {
             matched_entries.insert(hash.clone(), entry.clone());
             final_matched_hashes.push(hash.clone());
-            matched_bytes += u128::from(entry.nar_size);
+            matched_bytes += u128::from(entry.nar_size.get());
         } else {
             unmatched_entries.insert(hash.clone(), entry.clone());
-            unmatched_bytes += u128::from(entry.nar_size);
+            unmatched_bytes += u128::from(entry.nar_size.get());
         }
     }
 
@@ -760,7 +759,7 @@ mod tests {
             .map(|(id, n)| {
                 let hash = StoreHash::parse(&id.repeat(32)).unwrap();
                 let mut data = fields(&hash, "pkg");
-                data.nar_size = n;
+                data.nar_size = n.try_into().unwrap();
                 (hash, IndexEntry::try_from(data).unwrap())
             })
             .collect();
@@ -779,7 +778,7 @@ mod tests {
     fn exact_size_endpoints_and_strict_time_bounds() {
         let hash = StoreHash::parse(&"0".repeat(32)).unwrap();
         let entry = IndexEntry::try_from(fields(&hash, "test")).unwrap();
-        let now = timestamp::parse(&entry.added).unwrap();
+        let now = entry.added.utc();
         let mut filter = FilterPredicates::default();
         for (start, end, expected) in [(-1, 0, false), (0, 1, false), (-1, 1, true)] {
             filter.time_filter = TimeFilter::between(

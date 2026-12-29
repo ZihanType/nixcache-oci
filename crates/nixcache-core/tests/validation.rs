@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
 use nixcache_core::{
-    BuildReceipt, CoreError, EntryError, IndexEntry, IndexEntryFields, JobId, NarDigest, NarInfo,
-    NarInfoFields, NarInfoMeta, NarInfoParseError, OriginMetadata, RunAttempt, RunId, RunnerId,
-    ShardDataPayload, StoreHash, SystemArch, UploadLedger, json::from_str,
+    BuildReceipt, Compression, CoreError, IndexEntry, IndexEntryFields, JobId, NarDigest, NarInfo,
+    NarInfoField, NarInfoFields, NarInfoMeta, NarInfoParseError, OriginMetadata, RunAttempt, RunId,
+    RunnerId, ShardDataPayload, StoreBasename, StoreHash, SystemArch, UploadLedger, json::from_str,
 };
 use serde_json::to_string;
 
@@ -16,12 +16,12 @@ fn store_hash() -> StoreHash {
 
 fn meta(hash: &StoreHash, name: &str) -> NarInfoMeta {
     NarInfoMeta::try_from(NarInfoFields {
-        store_path: format!("/nix/store/{hash}-{name}"),
+        store_path: format!("/nix/store/{hash}-{name}").parse().unwrap(),
         nar_basename: format!("{name}.nar.xz"),
-        compression: Some("xz".to_string()),
-        file_hash: Some(NIX_HASH.to_string()),
-        file_size: Some(10),
-        nar_hash: NIX_HASH.to_string(),
+        compression: Some(Compression::Xz),
+        file_hash: Some(NIX_HASH.parse().unwrap()),
+        file_size: Some(10.try_into().unwrap()),
+        nar_hash: NIX_HASH.parse().unwrap(),
         references: Vec::new(),
         deriver: None,
         signatures: Vec::new(),
@@ -37,8 +37,8 @@ fn entry(hash: &StoreHash, name: &str) -> IndexEntry {
         system: Some(SystemArch::X86_64Linux),
         narinfo_meta: meta(hash, name),
         nar_digest: NarDigest::new_sha256(OCI_HEX).unwrap(),
-        nar_size: 20,
-        added: "2026-09-11T00:00:00Z".to_string(),
+        nar_size: 20.try_into().unwrap(),
+        added: "2026-09-11T00:00:00Z".parse().unwrap(),
         origin: None,
     })
     .unwrap()
@@ -75,7 +75,7 @@ fn narinfo_validates_fields_before_building_metadata() {
         "StorePath: /nix/store/{}-hello\nURL: https://cache.example/nar/hello.nar.xz\n\
          Compression: xz\nFileHash: {NIX_HASH}\nFileSize: 10\nNarHash: {NIX_HASH}\n\
          NarSize: 20\nReferences: /nix/store/{}-dep cccccccccccccccccccccccccccccccc-dep\n\
-         Deriver: /nix/store/{}-hello.drv\nSig: test:one\nSig: test:two\n",
+         Deriver: /nix/store/{}-hello.drv\nSig: test:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\nSig: second:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\n",
         store_hash(),
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -108,7 +108,7 @@ fn narinfo_validates_fields_before_building_metadata() {
     }
     assert!(matches!(
         NarInfo::parse(&format!("{valid}NarSize: 20\n")),
-        Err(NarInfoParseError::DuplicateField("NarSize"))
+        Err(NarInfoParseError::DuplicateField(NarInfoField::NarSize))
     ));
     assert!(matches!(
         NarInfo::parse("StorePath /nix/store/foo"),
@@ -136,7 +136,7 @@ fn nested_metadata_deserialization_is_strict() {
     assert!(from_str::<IndexEntry>(&rebuilt).is_err());
     let rebuilt = rebuilt.replacen(
         '{',
-        &format!(r#"{{"manifest":{{"digest":"{NIX_HASH}","binding":"cache:proof"}},"#),
+        &format!(r#"{{"manifest":{{"digest":"{NIX_HASH}","binding":"cache:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="}},"#),
         1,
     );
     let restored = from_str::<IndexEntry>(&rebuilt).unwrap();
@@ -147,21 +147,10 @@ fn nested_metadata_deserialization_is_strict() {
 #[test]
 fn construction_and_mutation_preserve_validated_fields() {
     let hash = store_hash();
-    let mut input = (*meta(&hash, "hello")).clone();
-    input.references.push("not-a-store-reference".to_owned());
-    assert!(matches!(
-        NarInfoMeta::try_from(input),
-        Err(CoreError::InvalidEntry {
-            details: EntryError::Field {
-                field: "References",
-                ..
-            }
-        })
-    ));
+    assert!(StoreBasename::parse("not-a-store-reference").is_err());
     let mut item = entry(&hash, "hello");
-    let mut input = (*item).clone();
-    input.nar_size = 0;
-    assert!(IndexEntry::try_from(input).is_err());
+    let raw = to_string(&item).unwrap();
+    assert!(from_str::<IndexEntry>(&raw.replace(r#""nar_size":20"#, r#""nar_size":0"#)).is_err());
     assert!(
         item.add_signature("cache:signature\nSig: injected".into())
             .is_err()
@@ -230,7 +219,7 @@ fn ledger_validation_applies_to_raw_input() {
     assert!(from_str::<UploadLedger>(&LEDGER.replace("2026-09-11T00:00:00Z", "bad")).is_err());
     assert!(from_str::<UploadLedger>(&LEDGER.replace("owner/cache", " ")).is_err());
     let mut draft = ledger.into_draft();
-    draft.updated.clear();
+    draft.registry.clear();
     assert!(draft.finish().is_err());
 }
 
@@ -291,4 +280,123 @@ fn identity_text_preserves_large_ids_and_retry_timestamps_are_checked() {
     assert_eq!(to_string(&retry).unwrap(), raw);
     assert!(FrozenAt::try_from(i64::MAX).is_err());
     assert!(from_str::<SnapshotRetry>(&raw.replace("1735689600", &i64::MAX.to_string())).is_err());
+}
+
+#[test]
+fn store_references_have_one_canonical_basename_and_cannot_inject_fingerprint_fields() {
+    use nixcache_core::StorePath;
+
+    let hash = store_hash();
+    for name in [
+        "",
+        ".",
+        "..",
+        "a;b",
+        "a,b",
+        "a:b",
+        "a b",
+        "a/b",
+        "a\nb",
+        &"x".repeat(212),
+    ] {
+        let basename = format!("{hash}-{name}");
+        assert!(StoreBasename::parse(&basename).is_err(), "{basename}");
+        assert!(StorePath::parse(&format!("/nix/store/{basename}")).is_err());
+    }
+    let name = "x".repeat(211);
+    let path = StorePath::parse(&format!("/nix/store/{hash}-{name}")).unwrap();
+    assert_eq!(path.basename().to_path(), path);
+    assert_eq!(path.hash(), &hash);
+    assert_eq!(path.name(), name);
+    let mut fields = NarInfoFields::new(path, "archive.nar".into(), NIX_HASH.parse().unwrap());
+    fields
+        .references
+        .push(format!("{hash}-dep").parse().unwrap());
+    fields.deriver = Some(format!("{hash}-hello.drv").parse().unwrap());
+    let meta = NarInfoMeta::try_from(fields).unwrap();
+    let raw = to_string(&meta).unwrap();
+    let full = raw
+        .replace(&format!("{hash}-dep"), &format!("/nix/store/{hash}-dep"))
+        .replace(
+            &format!("{hash}-hello.drv"),
+            &format!("/nix/store/{hash}-hello.drv"),
+        );
+    assert_ne!(full, raw);
+    assert_eq!(from_str::<NarInfoMeta>(&full).unwrap(), meta);
+    for invalid in [
+        raw.replace("hello.drv", "hello"),
+        raw.replace("-dep", "-dep,bad"),
+        raw.replace(r#""compression":null"#, r#""compression":"unknown""#),
+        raw.replace(r#""ca":null"#, r#""ca":"fixed:\nwrong""#),
+        raw.replace(r#""file_size":null"#, r#""file_size":0"#),
+        raw.replace(r#""signatures":[]"#, r#""signatures":["cache:bad"]"#),
+        raw.replacen('{', r#"{"new_field":1,"#, 1),
+    ] {
+        assert!(from_str::<NarInfoMeta>(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn normalized_digest_bytes_and_signed_text_remain_distinct() {
+    use nixcache_core::{
+        NixHash, ShardBlobDigest, ShardId, ShardMerkleHash, calculate_shard_id_from_str,
+    };
+
+    let upper = format!("sha256:{}", "AB".repeat(32));
+    assert_eq!(NarDigest::parse(&upper).unwrap().bytes_sha256(), [0xab; 32]);
+    assert!(ShardBlobDigest::parse(&upper).is_err());
+    assert!(ShardMerkleHash::parse(&upper).is_err());
+    let sri = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let hash = NixHash::parse(sri).unwrap();
+    assert_eq!(hash.nix32(), "0".repeat(52));
+    assert_eq!(hash.as_str(), sri);
+    assert!(NixHash::parse(&format!("sha256:+0{}", "0".repeat(62))).is_err());
+    assert!(ShardId::try_from(32).is_err());
+    for bad in ["", " 0", "0 ", "0junk", "!"] {
+        assert!(calculate_shard_id_from_str(bad).is_err(), "{bad}");
+    }
+    for (cpu, variant) in [("amd64", "v7"), ("arm64", "v7"), ("armv7l", "v6")] {
+        assert!(SystemArch::from_oci("linux", cpu, Some(variant)).is_err());
+    }
+}
+
+#[test]
+fn malformed_keys_signatures_and_target_names_are_rejected() {
+    use nixcache_core::{NixSignature, PublicKey, Repository};
+
+    assert_eq!(Repository::parse("Owner/Cache").unwrap(), "owner/cache");
+    for target in [
+        "", "no-owner", "o/", "/a", "o/..", "o/a/b", "o/ a", "own_er/a",
+    ] {
+        assert!(Repository::parse(target).is_err());
+    }
+    let mut item = entry(&store_hash(), "hello");
+    for invalid in [
+        "",
+        "foo",
+        ":",
+        "signer:not-base64",
+        "cache:AA==",
+        "bad name:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    ] {
+        assert!(PublicKey::parse(invalid).is_err());
+        assert!(NixSignature::parse(invalid).is_err());
+        assert!(item.add_signature(invalid.into()).is_err());
+    }
+    assert!(item.narinfo_meta.signatures.is_empty());
+    let signature = format!("test:{}==", "A".repeat(86));
+    item.add_signature(signature.clone()).unwrap();
+    assert_eq!(item.narinfo_meta.signatures[0], signature);
+}
+
+#[test]
+fn snapshot_id_matches_the_frozen_bytes_and_keeps_its_own_type() {
+    use nixcache_core::{BuildIdentity, SnapshotId};
+    let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert_eq!(SnapshotId::from_bytes(b"abc"), expected);
+    assert_eq!(BuildIdentity::input_hash(b"abc"), expected);
+    assert_ne!(
+        SnapshotId::from_bytes(b"abc"),
+        SnapshotId::from_bytes(b"abc\n")
+    );
 }

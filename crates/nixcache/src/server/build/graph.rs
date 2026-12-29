@@ -8,7 +8,9 @@ use std::{
 
 use futures_util::future::join_all;
 use nixcache_core::json::from_slice;
-use nixcache_core::{RunAttempt, RunId, SystemArch, metadata::BuildIdentity, validate_store_path};
+use nixcache_core::{
+    Repository, RunAttempt, RunId, StoreBasename, StorePath, SystemArch, metadata::BuildIdentity,
+};
 use serde::{
     Deserialize, Deserializer,
     de::{Error, MapAccess, Visitor},
@@ -19,16 +21,16 @@ use super::{BuildError, Failures, ProxyError, checked};
 use crate::{nix::STORE_PATH_BATCH_SIZE, receipt::PartialBuild};
 
 #[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Target {
-    drv_path: String,
-    outputs: HashMap<String, Option<String>>,
+    drv_path: StorePath,
+    outputs: HashMap<String, Option<StorePath>>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Plan {
-    repo: String,
+    repo: Repository,
     system: SystemArch,
     #[serde(deserialize_with = "run_id")]
     run_id: RunId,
@@ -78,30 +80,38 @@ struct Derivation {
 #[derive(Default)]
 struct Selected {
     dynamic: HashSet<String>,
-    outputs: HashSet<String>,
-    sources: HashSet<String>,
-    siblings: HashSet<String>,
+    outputs: HashSet<StorePath>,
+    sources: HashSet<StorePath>,
+    siblings: HashSet<StorePath>,
 }
 
 pub(super) struct Graph {
-    graph: HashMap<String, Selected>,
-    existing: HashSet<String>,
-    authorized: HashSet<String>,
+    graph: HashMap<StorePath, Selected>,
+    existing: HashSet<StorePath>,
+    authorized: HashSet<StorePath>,
     targets: Vec<Target>,
+}
+
+// 成功时直接读取 Nix build --json 的结果，只核对路径和输出。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReportedTarget {
+    drv_path: StorePath,
+    outputs: HashMap<String, Option<StorePath>>,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Report {
-    Complete(Vec<Target>),
+    Complete(Vec<ReportedTarget>),
     Failed {
         #[serde(rename = "failedBuild")]
-        derivations: BTreeSet<String>,
+        derivations: Vec<StorePath>,
     },
 }
 
 pub(super) struct Scope {
-    pub(super) roots: Vec<String>,
+    pub(super) roots: Vec<StorePath>,
     pub(super) selection: Selection,
     pub(super) partial: Option<PartialBuild>,
 }
@@ -115,19 +125,19 @@ pub(super) enum Role {
 
 #[derive(Default)]
 pub(super) struct Selection {
-    pub(super) paths: HashSet<String>,
+    pub(super) paths: HashSet<StorePath>,
     // 每个完整候选路径只关联同一派生的已选且已实现的输出，不包含源码。
-    siblings: HashMap<String, HashSet<String>>,
+    siblings: HashMap<StorePath, HashSet<StorePath>>,
 }
 
 impl Selection {
-    pub(super) fn role(&self, path: &str, reaches: impl Fn(&str) -> bool) -> Role {
+    pub(super) fn role(&self, path: &StorePath, reaches: impl Fn(&StorePath) -> bool) -> Role {
         if self.paths.contains(path) {
             Role::Selected
         } else if self
             .siblings
             .get(path)
-            .is_some_and(|outputs| outputs.iter().any(|output| reaches(output)))
+            .is_some_and(|outputs| outputs.iter().any(reaches))
         {
             Role::Sibling
         } else {
@@ -139,8 +149,8 @@ impl Selection {
 // 常规图用一次查询。Nix 不能拓扑排序引用环时，只核实已选定的候选路径。
 async fn realised<'a>(
     targets: &[Target],
-    candidates: impl IntoIterator<Item = &'a String>,
-) -> Result<HashSet<String>, ProxyError> {
+    candidates: impl IntoIterator<Item = &'a StorePath>,
+) -> Result<HashSet<StorePath>, ProxyError> {
     if let Ok(result) = checked(
         Command::new("nix-store")
             .args(["--query", "--requisites", "--include-outputs"])
@@ -150,10 +160,10 @@ async fn realised<'a>(
     {
         return Ok(str::from_utf8(&result.stdout)?
             .lines()
-            .map(str::to_owned)
-            .collect());
+            .map(StorePath::parse)
+            .collect::<Result<_, _>>()?);
     }
-    let mut known: HashSet<_> = candidates.into_iter().map(String::as_str).collect();
+    let mut known: HashSet<_> = candidates.into_iter().collect();
     let paths = known.iter().copied().collect::<Vec<_>>();
     for batch in paths.chunks(STORE_PATH_BATCH_SIZE) {
         let result = checked(
@@ -163,35 +173,33 @@ async fn realised<'a>(
         )
         .await?;
         for path in str::from_utf8(&result.stdout)?.lines() {
-            if !known.remove(path) {
+            if !known.remove(&StorePath::parse(path)?) {
                 return Err(BuildError::UnknownPath.into());
             }
         }
     }
-    Ok(known.into_iter().map(str::to_owned).collect())
+    Ok(known.into_iter().cloned().collect())
 }
 
-fn full_path(path: &str) -> Result<String, ProxyError> {
-    let path = format!("/nix/store/{path}");
-    validate_store_path(&path)?;
-    Ok(path)
+fn full_path(path: &str) -> Result<StorePath, ProxyError> {
+    Ok(StoreBasename::parse(path)?.to_path())
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Preview {
-    drv_path: String,
+    drv_path: StorePath,
     #[serde(deserialize_with = "single_output")]
-    outputs: (String, Option<String>),
+    outputs: (String, Option<StorePath>),
 }
 
 // HashMap 会用后一个同名键覆盖前一个。逐项选择的预演只能包含一个输出，连重复键也要拒绝。
 fn single_output<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<(String, Option<String>), D::Error> {
+) -> Result<(String, Option<StorePath>), D::Error> {
     struct Single;
     impl<'de> Visitor<'de> for Single {
-        type Value = (String, Option<String>);
+        type Value = (String, Option<StorePath>);
 
         fn expecting(&self, formatter: &mut Formatter) -> fmt::Result {
             formatter.write_str("单个选定输出")
@@ -210,7 +218,7 @@ fn single_output<'de, D: Deserializer<'de>>(
     deserializer.deserialize_map(Single)
 }
 
-type Selector<'a> = (&'a str, &'a str);
+type Selector<'a> = (&'a StorePath, &'a str);
 
 // 每个参数包含 '^' 和结尾的 NUL。另为命令行固定参数和继承的环境留足空间。
 const PREVIEW_BYTES: usize = 64 * 1024;
@@ -240,7 +248,9 @@ fn preview_batches<'a>(
     Ok(batches)
 }
 
-async fn preview(batch: &[Selector<'_>]) -> Result<HashMap<(String, String), String>, ProxyError> {
+async fn preview(
+    batch: &[Selector<'_>],
+) -> Result<HashMap<(StorePath, String), StorePath>, ProxyError> {
     let result = checked(
         Command::new("nix")
             .args(["build", "--offline", "--dry-run", "--json", "--no-link"])
@@ -251,7 +261,7 @@ async fn preview(batch: &[Selector<'_>]) -> Result<HashMap<(String, String), Str
     let mut resolved = HashMap::new();
     let mut pending: HashSet<_> = batch
         .iter()
-        .map(|(drv, name)| (drv.to_string(), name.to_string()))
+        .map(|(drv, name)| ((*drv).clone(), name.to_string()))
         .collect();
     for item in items {
         let (name, path) = item.outputs;
@@ -260,7 +270,6 @@ async fn preview(batch: &[Selector<'_>]) -> Result<HashMap<(String, String), Str
             return Err(BuildError::UnexpectedPreview.into());
         }
         if let Some(path) = path {
-            validate_store_path(&path)?;
             resolved.insert(key, path);
         }
     }
@@ -273,7 +282,7 @@ async fn preview(batch: &[Selector<'_>]) -> Result<HashMap<(String, String), Str
 // 每个选择器仍单独指定派生及输出名，避免合并为整项派生时扩大授权。
 async fn resolve(
     selectors: &[Selector<'_>],
-) -> Result<HashMap<(String, String), String>, ProxyError> {
+) -> Result<HashMap<(StorePath, String), StorePath>, ProxyError> {
     let mut resolved = HashMap::new();
     // 两个独立进程并行，同组全部退出且逐批验完后才准许发起下一组。
     for pair in preview_batches(selectors)?.chunks(2) {
@@ -316,11 +325,9 @@ impl Graph {
         }
         let mut targets = plan.targets;
         if targets.is_empty()
-            || targets.iter().any(|t| {
-                !t.drv_path.ends_with(".drv")
-                    || validate_store_path(&t.drv_path).is_err()
-                    || t.outputs.is_empty()
-            })
+            || targets
+                .iter()
+                .any(|t| !t.drv_path.ends_with(".drv") || t.outputs.is_empty())
         {
             return Err(BuildError::PlanTargets.into());
         }
@@ -338,7 +345,7 @@ impl Graph {
         let mut selectors = HashSet::new();
         for target in &mut targets {
             let drv = derivations
-                .get(target.drv_path.trim_start_matches("/nix/store/"))
+                .get(target.drv_path.basename().as_str())
                 .ok_or(BuildError::MissingDerivation)?;
             for (name, path) in &mut target.outputs {
                 let output = drv.outputs.get(name).ok_or(BuildError::MissingOutput)?;
@@ -346,17 +353,17 @@ impl Graph {
                     *path = output.path.as_deref().map(full_path).transpose()?;
                 } else if output.path.is_none() {
                     // 固定输出在派生详情中可能只有哈希。用精确选择器独立预演，不能直接采信登记路径。
-                    selectors.insert((target.drv_path.as_str(), name.as_str()));
+                    selectors.insert((&target.drv_path, name.as_str()));
                 }
             }
         }
         let verified = resolve(&selectors.into_iter().collect::<Vec<_>>()).await?;
         // 只查询登记图中已有的路径。旧输出允许本机复用，但不能靠重放通知变成本轮新构建。
-        let mut graph: HashMap<String, Selected> = HashMap::new();
+        let mut graph: HashMap<StorePath, Selected> = HashMap::new();
         let mut pending = targets.clone();
         while let Some(target) = pending.pop() {
             let drv = derivations
-                .get(target.drv_path.trim_start_matches("/nix/store/"))
+                .get(target.drv_path.basename().as_str())
                 .ok_or(BuildError::MissingDerivation)?;
             if !graph.contains_key(&target.drv_path) {
                 for (name, input) in &drv.inputs.drvs {
@@ -425,12 +432,7 @@ impl Graph {
     pub(super) async fn scope(&self, report: &[u8]) -> Result<Scope, ProxyError> {
         let mut selectors = Vec::new();
         for (drv, selected) in &self.graph {
-            selectors.extend(
-                selected
-                    .dynamic
-                    .iter()
-                    .map(|name| (drv.as_str(), name.as_str())),
-            );
+            selectors.extend(selected.dynamic.iter().map(|name| (drv, name.as_str())));
         }
         // 只有收尾时才把精确预演的路径加入回退候选。未实现的固定输出也有预演路径。
         let dynamic = resolve(&selectors).await?;
@@ -479,10 +481,19 @@ impl Graph {
             }
         }
         let partial = match from_slice(report)? {
-            Report::Failed { derivations } if derivations == targets => Some(PartialBuild {
-                derivations: derivations.into_iter().collect(),
-                outputs: outputs.iter().cloned().collect(),
-            }),
+            Report::Failed { derivations }
+                if derivations.len() == targets.len()
+                    && derivations
+                        .iter()
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .eq(targets.iter()) =>
+            {
+                Some(PartialBuild {
+                    derivations: targets.into_iter().collect(),
+                    outputs: outputs.iter().cloned().collect(),
+                })
+            }
             Report::Complete(results) => {
                 let mut actual = HashMap::new();
                 for target in results {
@@ -513,22 +524,26 @@ impl Graph {
         })
     }
 
-    pub(super) fn authorizes(&self, path: &str) -> bool {
+    pub(super) fn authorizes(&self, path: &StorePath) -> bool {
         self.authorized.contains(path)
     }
 
-    pub(super) fn existing(&self) -> &HashSet<String> {
+    pub(super) fn existing(&self) -> &HashSet<StorePath> {
         &self.existing
     }
 
-    pub(super) fn present(&self) -> Vec<String> {
+    pub(super) fn present(&self) -> Vec<StorePath> {
         self.authorized
             .intersection(&self.existing)
             .cloned()
             .collect()
     }
 
-    pub(super) fn sources_for(&self, drv: &str, output: &str) -> Option<&HashSet<String>> {
+    pub(super) fn sources_for(
+        &self,
+        drv: &StorePath,
+        output: &StorePath,
+    ) -> Option<&HashSet<StorePath>> {
         if self.existing.contains(output) {
             return None;
         }
@@ -547,14 +562,36 @@ mod tests {
     #[test]
     fn constrain_preview_arguments_by_count_and_encoded_size() {
         assert!(preview_batches(&[]).unwrap().is_empty());
-        let short = [("drv", "out"); 513];
+        let drv = "/nix/store/00000000000000000000000000000000-example.drv"
+            .parse()
+            .unwrap();
+        let short = [(&drv, "out"); 513];
         let batches = preview_batches(&short).unwrap();
         assert_eq!(batches, [&short[..512], &short[512..]]);
 
-        let exact = "d".repeat(PREVIEW_BYTES - "输出".len() - 2);
-        let mixed = [("a", "b"), (&exact, "输出"), ("c", "d")];
+        let exact = format!(
+            "输出{}",
+            "d".repeat(PREVIEW_BYTES - drv.len() - "输出".len() - 2)
+        );
+        let mixed = [(&drv, "b"), (&drv, exact.as_str()), (&drv, "d")];
         let groups = preview_batches(&mixed).unwrap();
         assert_eq!(groups, [&mixed[..1], &mixed[1..2], &mixed[2..]]);
-        assert!(preview_batches(&[(&exact, "输出x")]).is_err());
+        assert!(preview_batches(&[(&drv, &format!("{exact}x"))]).is_err());
+    }
+
+    #[test]
+    fn plans_reject_extra_fields_and_external_reports_still_check_full_paths() {
+        use super::{Report, Target};
+        use nixcache_core::json::from_str;
+        let target = r#"{"drvPath":"/nix/store/00000000000000000000000000000000-example.drv","outputs":{"out":"/nix/store/11111111111111111111111111111111-example"}}"#;
+        let parsed = from_str::<Target>(target).unwrap();
+        assert_eq!(parsed.drv_path.name(), "example.drv");
+        assert_eq!(parsed.outputs["out"].as_ref().unwrap().name(), "example");
+        let extension = target.replacen('{', r#"{"startTime":7,"#, 1);
+        assert!(from_str::<Target>(&extension).is_err());
+        assert!(from_str::<Report>(&format!("[{extension}]")).is_ok());
+        let invalid = target.replace("11111111-example", "11111111-example;bad");
+        assert!(from_str::<Target>(&invalid).is_err());
+        assert!(from_str::<Report>(&format!("[{invalid}]")).is_err());
     }
 }

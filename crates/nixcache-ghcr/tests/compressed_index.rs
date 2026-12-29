@@ -1,10 +1,12 @@
+use nixcache_core::json::from_str;
 use nixcache_core::{
     CacheIndexRoot, IndexEntry, IndexEntryFields, NarDigest, NarInfoFields, NarInfoMeta,
     OriginMetadata, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch, UploadLedger,
 };
-use nixcache_ghcr::RegistryCredentials;
+use nixcache_ghcr::{INDEX_TAG, OciDescriptor, OciImageManifest, RegistryCredentials};
 use nixcache_ghcr::{IndexCodec, MockRouterTransport, OciClient, create_tokio_reqwest_client};
 use serde::Serialize;
+use serde_json::to_string;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use time::UtcDateTime;
@@ -36,20 +38,22 @@ fn sample_sharded_arch_index_data(system: SystemArch) -> (CacheIndexRoot, ShardD
         manifest: None,
         name: format!("pkg-{}", system.as_str()),
         system: Some(system),
-        narinfo_meta: NarInfoMeta::try_from(NarInfoFields {
-            store_path: format!("/nix/store/{hash}-pkg-{}", system.as_str()),
-            nar_basename: format!("pkg-{}.nar.xz", system.as_str()),
-            nar_hash: "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
-                .to_string(),
-            ..Default::default()
-        })
+        narinfo_meta: NarInfoMeta::try_from(NarInfoFields::new(
+            format!("/nix/store/{hash}-pkg-{}", system.as_str())
+                .parse()
+                .unwrap(),
+            format!("pkg-{}.nar.xz", system.as_str()),
+            "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
+                .parse()
+                .unwrap(),
+        ))
         .unwrap(),
         nar_digest: NarDigest::new_sha256(
             "0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0",
         )
         .unwrap(),
-        nar_size: 2048,
-        added: "2026-08-29T12:00:00Z".to_string(),
+        nar_size: 2048.try_into().unwrap(),
+        added: "2026-08-29T12:00:00Z".parse().unwrap(),
         origin: Some(OriginMetadata {
             run_id: 42.try_into().unwrap(),
             run_attempt: 1.try_into().unwrap(),
@@ -61,12 +65,12 @@ fn sample_sharded_arch_index_data(system: SystemArch) -> (CacheIndexRoot, ShardD
     let shard_payload =
         ShardDataPayload::with_entries(hash.shard_id(), HashMap::from([(hash, entry)])).unwrap();
     let mut root_index = CacheIndexRoot::new("test/repo", "ghcr.io").unwrap();
-    root_index
-        .set_publication(
-            root_index.generated.clone(),
-            "cache.example.com-1:key123".into(),
-        )
-        .unwrap();
+    root_index.set_publication(
+        root_index.generated.clone(),
+        "cache:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            .parse()
+            .unwrap(),
+    );
 
     (root_index, shard_payload)
 }
@@ -108,7 +112,7 @@ async fn test_get_shard_data_roundtrip() {
 
     let client = create_tokio_reqwest_client(
         &host,
-        "test/repo",
+        &"test/repo".parse().unwrap(),
         RegistryCredentials::new("token123").unwrap(),
         true,
         Default::default(),
@@ -120,7 +124,7 @@ async fn test_get_shard_data_roundtrip() {
         .push_shard_data(&shard_payload)
         .await
         .unwrap();
-    assert_eq!(pushed_digest, shard_digest);
+    assert_eq!(pushed_digest.as_str(), shard_digest);
     assert_eq!(comp_size, shard_bytes.len() as u64);
 
     let retrieved_shard = client
@@ -128,7 +132,7 @@ async fn test_get_shard_data_roundtrip() {
         .get_shard_data(
             &ShardDescriptor::new(
                 shard_payload.shard_id,
-                &shard_digest,
+                shard_digest.parse().unwrap(),
                 comp_size,
                 uncomp_size,
                 shard_payload.len(),
@@ -146,7 +150,7 @@ async fn test_get_shard_data_roundtrip() {
 async fn global_manifest_commits_all_shards_and_rejects_mismatched_layers() {
     let oci = OciClient::with_transport(
         "ghcr.io",
-        "test/repo",
+        &"test/repo".parse().unwrap(),
         RegistryCredentials::anonymous(),
         true,
         MockRouterTransport::default(),
@@ -158,7 +162,7 @@ async fn global_manifest_commits_all_shards_and_rejects_mismatched_layers() {
     let (digest, size, raw) = client.push_shard_data(&shard).await.unwrap();
     let descriptor = ShardDescriptor::new(
         shard.shard_id,
-        &digest,
+        digest,
         size,
         raw,
         shard.len(),
@@ -169,19 +173,28 @@ async fn global_manifest_commits_all_shards_and_rejects_mismatched_layers() {
     let ledger =
         UploadLedger::new("test/repo".into(), "ghcr.io".into(), UtcDateTime::now()).unwrap();
     let layer = oci.retention().write_ledger(&ledger).await.unwrap();
-    client.commit("cache-index", &root, &layer).await.unwrap();
-    let (loaded, _) = client
-        .get_sharded_root("cache-index")
+    let prepared = client
+        .prepare(&root, &layer, UtcDateTime::now())
         .await
-        .unwrap()
         .unwrap();
+    client.commit_prepared(&prepared).await.unwrap();
+    let (loaded, _) = client.get_sharded_root(&INDEX_TAG).await.unwrap().unwrap();
     assert_eq!(loaded, root);
-    let (mut manifest, _) = client
-        .get_image_manifest("cache-index")
+    let (manifest, _) = client
+        .get_image_manifest(&INDEX_TAG)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(manifest.layers.len(), 3);
+    assert_eq!(manifest.layers().len(), 3);
+    let altered = |layers: &[OciDescriptor]| -> OciImageManifest {
+        let original = to_string(manifest.layers()).unwrap();
+        let changed = to_string(layers).unwrap();
+        let body = manifest
+            .to_json_string()
+            .unwrap()
+            .replace(&original, &changed);
+        from_str(&body).unwrap()
+    };
     // 当前索引只接受已声明的字段。直接给编码器传入额外字段模拟不受信输入。
     #[derive(Serialize)]
     struct ExtraField<'a> {
@@ -195,28 +208,30 @@ async fn global_manifest_commits_all_shards_and_rejects_mismatched_layers() {
             last_promoted_run,
         };
         let (digest, size, _) = oci.blobs().push_zstd_metadata(&fields).await.unwrap();
-        let mut candidate = manifest.clone();
-        candidate.layers[0].digest = digest;
-        candidate.layers[0].size = size;
+        let mut layers = manifest.layers().to_vec();
+        layers[0].digest = digest;
+        layers[0].size = size;
+        let candidate = altered(&layers);
         assert!(
             client
-                .decode_root_manifest(&candidate, "cache-index")
+                .decode_root_manifest(&candidate, &INDEX_TAG)
                 .await
                 .is_err()
         );
     }
-    let shard_layer = manifest.layers.pop().unwrap();
+    let missing = altered(&manifest.layers()[..2]);
     assert!(
         client
-            .decode_root_manifest(&manifest, "cache-index")
+            .decode_root_manifest(&missing, &INDEX_TAG)
             .await
             .is_err()
     );
-    manifest.layers.push(shard_layer);
-    manifest.layers[0].media_type = "application/json".to_owned().try_into().unwrap();
+    let mut layers = manifest.layers().to_vec();
+    layers[0].media_type = "application/json".to_owned().try_into().unwrap();
+    let unknown = altered(&layers);
     assert!(
         client
-            .decode_root_manifest(&manifest, "cache-index")
+            .decode_root_manifest(&unknown, &INDEX_TAG)
             .await
             .is_err()
     );

@@ -1,3 +1,5 @@
+use nixcache_core::PublicKey;
+use nixcache_core::Repository;
 use std::{
     collections::HashMap,
     fs::File,
@@ -193,7 +195,7 @@ async fn shutdown_signal() {
 /// 列表和探针与代理核对同一份完整生产快照。
 pub(crate) async fn read_index(
     oci: &OciClient<ReqwestTransport>,
-    key: String,
+    key: PublicKey,
 ) -> Result<HashMap<StoreHash, IndexEntry>, BuilderError> {
     let live = LiveIndex::open(oci.clone(), key, None)
         .await
@@ -206,7 +208,7 @@ pub(crate) async fn read_index(
 }
 
 pub async fn list_index(
-    repo: &str,
+    repo: &Repository,
     registry: &str,
     non_interactive: bool,
     auth: &AuthTokenArgs,

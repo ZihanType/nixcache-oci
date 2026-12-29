@@ -1,13 +1,14 @@
 //! 只准备不可变候选。生产入口和账本由汇总各平台回执的独立作业提交。
 use crate::nix::diagnostic::{Decision, Stage};
 use crate::server::ServerCause;
+use nixcache_core::Repository;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
 
 use nixcache_core::{
-    OriginMetadata, SystemArch,
+    OriginMetadata, StorePath, SystemArch,
     metadata::{BuildIdentity, OfficialEvidence},
 };
 use nixcache_ghcr::{OciClient, ReqwestTransport};
@@ -41,7 +42,7 @@ pub(super) enum ArchiveSize {
 
 impl ArchiveSize {
     pub(super) fn of(item: &NixPathInfoItem) -> Self {
-        if item.nar_size >= LARGE_NAR {
+        if item.nar_size.get() >= LARGE_NAR {
             Self::Large
         } else {
             Self::Small
@@ -81,7 +82,7 @@ use Failure::{Reject, Retry};
 pub(super) struct Uploader {
     small: Semaphore,
     large: Semaphore,
-    transfers: Mutex<HashMap<String, ExportAttempts>>,
+    transfers: Mutex<HashMap<StorePath, ExportAttempts>>,
     // 同一份原始 NAR 的不同路径串行核对正文，后到者由 GHCR 按压缩摘要复用。
     archives: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     index: Arc<LiveIndex>,
@@ -89,7 +90,7 @@ pub(super) struct Uploader {
     official: Option<Client>,
     signer: PathSigner,
     pub(super) system: SystemArch,
-    pub(super) repo: String,
+    pub(super) repo: Repository,
     pub(super) input: String,
     pub(super) origin: OriginMetadata,
     pub(super) failures: Arc<Failures>,
@@ -110,7 +111,7 @@ impl Uploader {
         let key = ctx.public_key()?;
         let index = state.index.live.clone();
         let oci = state.oci_client.clone();
-        if key != index.key || oci.repo() != id.repo {
+        if key != &index.key || &id.repo != oci.repo() {
             return Err(BuildError::ForeignTarget.into());
         }
         let (Some(name), Some(os), Some(arch)) = (
@@ -129,12 +130,13 @@ impl Uploader {
             run_id: id.run_id,
             run_attempt: id.run_attempt,
             runner_id: BuildIdentity::input_hash(format!("{os}\0{arch}\0{name}").as_bytes())
+                .as_str()
                 .try_into()?,
             job_id: ctx.job.clone().ok_or(BuildError::MissingIdentity)?,
         };
         check_scheduling(&oci).await?;
         let signer = PathSigner::load(&signing_key).await?;
-        if signer.public_key() != index.key {
+        if signer.public_key() != &index.key {
             return Err(BuildError::WrongKey.into());
         }
         Ok(Self {
@@ -172,7 +174,7 @@ impl Uploader {
         };
         let reject = |reason| refuse(Cause::evidence(reason));
         let expected = content(item).map_err(|error| refuse(Cause::evidence_error(&error)))?;
-        let hash = item.store_hash().ok_or_else(|| reject(ServerCause::Path))?;
+        let hash = item.store_hash().clone();
         let evidence = self.index.evidence(&hash).map_err(|error| {
             let decision = if matches!(phase, ExportPhase::Background) {
                 Decision::Defer
@@ -192,7 +194,7 @@ impl Uploader {
             if !LiveIndex::matches(&entry, &expected) {
                 return Err(refuse(
                     Cause::evidence(ServerCause::PrivateConflict)
-                        .sizes(entry.nar_size, item.nar_size),
+                        .sizes(entry.nar_size.get(), item.nar_size.get()),
                 ));
             }
             return Ok(Prepared::Private {
@@ -249,7 +251,7 @@ impl Uploader {
             if proof.verify() != Some((hash, expected)) {
                 return Err(refuse(
                     Cause::evidence(ServerCause::OfficialConflict)
-                        .sizes(proof.nar_size, item.nar_size),
+                        .sizes(proof.nar_size.get(), item.nar_size.get()),
                 ));
             }
             return Ok(Prepared::Official { proof, queried });
@@ -266,7 +268,7 @@ impl Uploader {
             .archives
             .lock()
             .map_err(|_| refuse(Cause::new(Stage::Export, ServerCause::PoisonError)))?
-            .entry(item.nar_hash.clone())
+            .entry(item.nar_hash.nix32().to_owned())
             .or_default()
             .clone();
         let _guard = archive.lock().await;

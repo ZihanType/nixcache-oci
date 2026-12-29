@@ -473,7 +473,7 @@ mod tests {
     fn private(server: &MockServer, digest: ContentDigest) -> Source {
         let client = create_tokio_reqwest_client(
             &server.address().to_string(),
-            "another/cache",
+            &"another/cache".parse().unwrap(),
             RegistryCredentials::anonymous(),
             false,
             Default::default(),
@@ -483,7 +483,10 @@ mod tests {
             client: Arc::new(client),
             digest: NarDigest::parse(digest.as_str()).unwrap(),
             index: CacheIndex::new(
-                LiveIndex::fixture("test", Default::default()),
+                LiveIndex::fixture(
+                    "test:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    Default::default(),
+                ),
                 vec![],
                 Duration::ZERO,
             ),

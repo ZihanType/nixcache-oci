@@ -25,7 +25,7 @@ const PACKAGE: &str = "/orgs/team/packages/container/project%2Fnix-cache";
 fn package_client() -> OciClient<MockRouterTransport> {
     OciClient::with_transport(
         "ghcr.io",
-        "team/project",
+        &"team/project".parse().unwrap(),
         RegistryCredentials::new("token").unwrap(),
         true,
         MockRouterTransport::default(),

@@ -9,8 +9,7 @@ use std::{
 
 use nixcache_core::json::from_slice;
 use nixcache_core::{
-    IndexEntry, RunAttempt, RunId, StoreHash,
-    metadata::SnapshotRetry,
+    IndexEntry, PublicKey, RunAttempt, RunId, StoreHash,
     retention::{Isolation, Retry},
 };
 use nixcache_ghcr::{OciClient, ReqwestTransport};
@@ -26,9 +25,9 @@ use super::{
 };
 use crate::{
     BuilderError,
-    artifact::{Purpose, open_repair},
+    artifact::{RepairSource, open_repair},
     init::check_scheduling,
-    production::{Production, ProductionDraft, publication_time},
+    production::{Production, ProductionDraft, Staged, publication_time},
     round::restore_snapshot,
 };
 
@@ -46,7 +45,7 @@ struct Summary {
 type Registry = OciClient<ReqwestTransport>;
 
 async fn connect(session: &Run<'_>, auth: AuthTokenArgs, write: bool) -> Result<Registry> {
-    let target = OciTargetArgs::from_target(session.target.as_deref())?;
+    let target = OciTargetArgs::from_target(session.target.as_ref())?;
     let (repo, registry, credentials) = target.authenticated(&auth)?;
     let oci = create_tokio_reqwest_client(
         &registry,
@@ -59,12 +58,10 @@ async fn connect(session: &Run<'_>, auth: AuthTokenArgs, write: bool) -> Result<
     Ok(oci)
 }
 
-async fn commit(oci: &Registry, production: ProductionDraft) -> Result<String> {
-    let staged = production
+async fn stage(oci: &Registry, production: ProductionDraft) -> Result<Staged> {
+    Ok(production
         .stage(oci, HashSet::new(), publication_time())
-        .await?;
-    staged.commit(oci).await?;
-    Ok(staged.digest().to_string())
+        .await?)
 }
 
 // 公开摘要只给出计数，逐项的复核阶段和失败原因保留在本地错误中。
@@ -163,18 +160,22 @@ pub(super) async fn confirm(
     let Diagnostic::Archives { evidence, .. } = from_slice(&open_repair(
         session,
         diagnostics,
-        Purpose::Diagnostic,
         run,
-        attempt,
+        RepairSource::Diagnostic(attempt),
     )?)?
     else {
         return Err(WorkflowError::NotRepairable);
     };
     let identity = evidence.identity();
-    if identity.run() != run || identity.round() > attempt {
+    if identity.run() != run || identity.round() > attempt.into() {
         return Err(WorkflowError::DiagnosticOrigin);
     }
-    let raw = open_repair(session, input, Purpose::Snapshot, run, identity.round())?;
+    let raw = open_repair(
+        session,
+        input,
+        run,
+        RepairSource::Snapshot(identity.round()),
+    )?;
     let snapshot = restore_snapshot(session, &raw, identity.round(), run, attempt)?;
     if identity != &snapshot.identity {
         return Err(WorkflowError::SnapshotIdentity);
@@ -194,13 +195,7 @@ pub(super) async fn confirm(
     let mut current = Production::load(&oci, key, None).await?.into_draft();
     let mut summary = Summary::default();
     let token = identity.digest();
-    let ticket = Retry {
-        run,
-        round: identity.round(),
-        attempt,
-        frozen_at: identity.frozen_at(),
-        claimed: false,
-    };
+    let ticket = Retry::try_new(run, identity.round(), attempt, identity.frozen_at())?;
     if claim_retry && current.ledger.retries.get(token) != Some(&ticket) {
         println!("{}", to_string(&summary)?);
         return Ok(());
@@ -303,14 +298,8 @@ pub(super) async fn confirm(
     if claim_retry {
         if summary.skipped == 0 && summary.uncertain.is_empty() && ticket.active(publication_time())
         {
-            current.ledger.retries.insert(
-                token.clone(),
-                Retry {
-                    claimed: true,
-                    ..ticket
-                },
-            );
-            commit(&oci, current).await?;
+            current.ledger.retries.insert(token.clone(), ticket.claim());
+            stage(&oci, current).await?.commit(&oci).await?;
             summary.retry = true;
         }
         return summary.finish(Ok(()));
@@ -325,9 +314,10 @@ pub(super) async fn confirm(
                 .entry(token.clone())
                 .or_insert(ticket);
             summary.isolated = current.ledger.isolated.len().saturating_sub(old.len());
-            let digest = commit(&oci, current).await?;
+            let staged = stage(&oci, current).await?;
+            staged.commit(&oci).await?;
             current = Production::load(&oci, key, None).await?.into_draft();
-            if current.digest() != digest {
+            if current.digest() != staged.digest() {
                 return Err(WorkflowError::ProductionChanged);
             }
         }
@@ -355,7 +345,7 @@ impl Summary {
 
 async fn release(
     oci: &Registry,
-    key: &str,
+    key: &PublicKey,
     mut current: ProductionDraft,
     affected: HashSet<StoreHash>,
     summary: &mut Summary,
@@ -389,7 +379,7 @@ async fn release(
     }
     if summary.released > 0 {
         current.verify_releases(oci).await?;
-        commit(oci, current).await?;
+        stage(oci, current).await?.commit(oci).await?;
     }
     Ok(())
 }
@@ -413,13 +403,8 @@ pub(super) async fn retries(session: &Run<'_>, auth: AuthTokenArgs) -> Result<()
         .ledger
         .retries
         .values()
-        .filter(|ticket| !ticket.claimed && ticket.active(now))
-        .map(|ticket| SnapshotRetry {
-            run: ticket.run,
-            round: ticket.round,
-            attempt: ticket.attempt,
-            frozen_at: ticket.frozen_at,
-        })
+        .filter(|ticket| !ticket.claimed() && ticket.active(now))
+        .map(Retry::snapshot)
         .collect::<Vec<_>>();
     println!("{}", to_string(&plans)?);
     Ok(())

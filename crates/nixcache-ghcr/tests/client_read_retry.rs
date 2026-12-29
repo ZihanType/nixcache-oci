@@ -1,4 +1,4 @@
-use nixcache_ghcr::RegistryCredentials;
+use nixcache_ghcr::{OciTag, RegistryCredentials};
 use std::{sync::atomic::Ordering, time::Duration};
 
 use bytes::Bytes;
@@ -16,7 +16,7 @@ fn response(status: u16) -> MockResponse {
 fn client(transport: MockRouterTransport) -> OciClient<MockRouterTransport> {
     OciClient::with_transport(
         "ghcr.io",
-        "test/repo",
+        &"test/repo".parse().unwrap(),
         RegistryCredentials::anonymous(),
         true,
         transport,
@@ -35,10 +35,12 @@ async fn transient_registry_reads_recover_inside_one_metadata_request() {
         assert_eq!(
             client(transport.clone())
                 .manifests()
-                .get("fixture-manifest")
+                .get_with_digest(&"fixture-manifest".parse::<OciTag>().unwrap())
                 .await
-                .unwrap(),
-            Some("{}".to_string())
+                .unwrap()
+                .unwrap()
+                .body(),
+            "{}"
         );
         assert_eq!(transport.call_count.load(Ordering::SeqCst), 2);
         assert_eq!(
@@ -57,7 +59,7 @@ async fn persistent_registry_errors_have_a_bounded_retry_budget() {
     assert!(
         client(transport.clone())
             .manifests()
-            .get("fixture-manifest")
+            .get_with_digest(&"fixture-manifest".parse::<OciTag>().unwrap())
             .await
             .is_err()
     );
@@ -80,7 +82,7 @@ async fn absence_and_permission_errors_are_not_transient_failures() {
         transport.get_responses.push(response(status));
         let result = client(transport.clone())
             .manifests()
-            .get("fixture-manifest")
+            .get_with_digest(&"fixture-manifest".parse::<OciTag>().unwrap())
             .await;
         if status == 404 {
             assert_eq!(result.unwrap(), None);

@@ -1,3 +1,4 @@
+use nixcache_core::Repository;
 use nixcache_core::json::JsonError;
 use std::{fmt, io, num::ParseIntError, process::ExitStatus};
 
@@ -7,7 +8,7 @@ use crate::validation::{
     VerificationError,
 };
 use crate::{nix::discovery::FlakeErrors, server::ProxyError};
-use nixcache_core::{CoreError, TypeError};
+use nixcache_core::{CoreError, StorePath, TypeError};
 use nixcache_ghcr::OciError;
 use thiserror::Error;
 
@@ -86,15 +87,20 @@ pub enum NixExecError {
     #[error(transparent)]
     Path(#[from] TypeError),
     #[error("路径 {0} 缺少有效的 NAR 散列")]
-    InvalidHash(String),
+    InvalidHash(StorePath),
     #[error("路径 {0} 缺少有效的 NAR 大小")]
-    MissingSize(String),
+    MissingSize(StorePath),
     #[error("路径 {0} 未返回元数据")]
-    MissingMetadata(String),
+    MissingMetadata(StorePath),
     #[error("路径映射键 {key} 与记录中的路径 {path} 冲突")]
-    ConflictingPath { key: String, path: String },
+    ConflictingPath {
+        key: Box<StorePath>,
+        path: Box<StorePath>,
+    },
+    #[error("路径信息列表的第 {0} 条记录缺少路径")]
+    MissingPath(usize),
     #[error("同一路径的元数据不一致 {0}")]
-    ConflictingMetadata(String),
+    ConflictingMetadata(StorePath),
     #[error("无法读取 nix store dump-path 的标准输出")]
     MissingDumpStdout,
 }
@@ -179,17 +185,17 @@ pub enum BuilderError {
     #[error(
         "GHCR 缓存包 {repo}/nix-cache 当前为 public（公开），要求 private（私有）。请用 playwright-cli 在 Package settings 核对原名包。若允许切换，请设为 Private 后重新运行 nixcache init。无法切换或核实时请停止，不要改用其他包名。"
     )]
-    InitPackagePublic { repo: String },
+    InitPackagePublic { repo: Repository },
 
     #[error(
         "GHCR 缓存包 {repo}/nix-cache 当前为 internal（企业内部可见），初始化要求 private（私有）。请让管理员在 Package settings 将可见性设为 Private，确认 Actions 访问权限后重新运行 nixcache init。"
     )]
-    InitPackageInternal { repo: String },
+    InitPackageInternal { repo: Repository },
 
     #[error(
         "无法确认 GHCR 缓存包 {repo}/nix-cache 的可见性。请核对目标仓库名、令牌的包读取权限和 Actions 访问权限。若刚建包，请稍后重新运行 nixcache init。"
     )]
-    InitVisibilityUnavailable { repo: String },
+    InitVisibilityUnavailable { repo: Repository },
 
     #[error("I/O error during builder execution: {0}")]
     Io(#[from] io::Error),

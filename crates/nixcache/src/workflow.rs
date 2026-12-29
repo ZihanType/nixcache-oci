@@ -72,8 +72,6 @@ pub enum WorkflowError {
     SourceSelection,
     #[error("回执来源、范围或平台不符")]
     ReceiptIdentity,
-    #[error("无效回执时间")]
-    Timestamp,
     #[error("回执已过期")]
     Expired,
     #[error("受控清单不符")]

@@ -2,87 +2,105 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::signature::{ED25519, UnparsedPublicKey};
 
-use crate::{NIX_BASE32_ALPHABET, validate_store_path};
+use crate::{
+    NIX_BASE32_ALPHABET, NixHash, NixSignature, PublicKey, StoreBasename, StorePath, TypeError,
+};
+use std::{num::NonZeroU64, sync::LazyLock};
 
 // Nix 手册 trusted-public-keys 的默认公钥。信任根不能由外部缓存或回执提供。
 // https://nix.dev/manual/nix/stable/command-ref/conf-file.html#conf-trusted-public-keys
-pub const OFFICIAL_KEY: &str = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
+pub static OFFICIAL_KEY: LazyLock<PublicKey> = LazyLock::new(|| {
+    "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
+        .parse()
+        .expect("固定 Nix 官方公钥")
+});
 
 // Nix 的指纹始终使用小端位序的 nix32。SHA-256 为 256 位，最高一组只占一位。
 pub fn nix32(hash: &str) -> Option<String> {
+    parse_nix32(hash).ok()
+}
+
+pub(crate) fn parse_nix32(hash: &str) -> Result<String, TypeError> {
     let bytes = if let Some(sri) = hash.strip_prefix("sha256-") {
-        STANDARD.decode(sri).ok()?
+        STANDARD
+            .decode(sri)
+            .map_err(|_| TypeError::NixHashInvalidEncoding)?
     } else {
-        let text = hash.strip_prefix("sha256:")?;
-        if text.len() == 52
-            && text.as_bytes()[0] <= b'1'
-            && text.bytes().all(|c| NIX_BASE32_ALPHABET.contains(&c))
-        {
-            return Some(text.to_string());
+        let text =
+            hash.strip_prefix("sha256:")
+                .ok_or_else(|| TypeError::NixHashInvalidAlgorithm {
+                    algorithm: hash.split([':', '-']).next().unwrap_or_default().to_owned(),
+                })?;
+        if text.len() == 52 {
+            for (index, byte) in text.bytes().enumerate() {
+                if (index == 0 && byte > b'1') || !NIX_BASE32_ALPHABET.contains(&byte) {
+                    return Err(TypeError::NixHashInvalidChar {
+                        char: byte as char,
+                        index,
+                    });
+                }
+            }
+            return Ok(text.to_owned());
         }
-        if text.len() != 64 || !text.is_ascii() {
-            return None;
+        if text.len() != 64 {
+            return Err(TypeError::NixHashInvalidLength {
+                expected: "52 Nix base32 or 64 lowercase hexadecimal characters",
+                actual: text.len(),
+            });
+        }
+        for (index, byte) in text.bytes().enumerate() {
+            if !byte.is_ascii_digit() && !(b'a'..=b'f').contains(&byte) {
+                return Err(TypeError::NixHashInvalidChar {
+                    char: byte as char,
+                    index,
+                });
+            }
         }
         (0..64)
             .step_by(2)
-            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
-            .collect::<Option<Vec<_>>>()?
+            .map(|i| {
+                u8::from_str_radix(&text[i..i + 2], 16)
+                    .map_err(|_| TypeError::NixHashInvalidEncoding)
+            })
+            .collect::<Result<Vec<_>, _>>()?
     };
     if bytes.len() != 32 {
-        return None;
+        return Err(TypeError::NixHashInvalidEncoding);
     }
-    Some(
-        (0..52)
-            .rev()
-            .map(|n| {
-                let bit = n * 5;
-                let word = u16::from_le_bytes([
-                    bytes[bit / 8],
-                    bytes.get(bit / 8 + 1).copied().unwrap_or(0),
-                ]);
-                NIX_BASE32_ALPHABET[usize::from((word >> (bit % 8)) & 31)] as char
-            })
-            .collect(),
-    )
+    Ok((0..52)
+        .rev()
+        .map(|n| {
+            let bit = n * 5;
+            let word =
+                u16::from_le_bytes([bytes[bit / 8], bytes.get(bit / 8 + 1).copied().unwrap_or(0)]);
+            NIX_BASE32_ALPHABET[usize::from((word >> (bit % 8)) & 31)] as char
+        })
+        .collect())
 }
 
-pub fn fingerprint(path: &str, hash: &str, size: u64, refs: &[String]) -> Option<String> {
+/// 指纹的字段和分隔符由 Nix 规定。调用方可以提供完整引用或已解析的基名。
+pub fn fingerprint(
+    path: &StorePath,
+    hash: &NixHash,
+    size: NonZeroU64,
+    refs: &[impl AsRef<StoreBasename>],
+) -> String {
     let mut refs = refs
         .iter()
-        .map(|s| {
-            if s.starts_with("/nix/store/") {
-                s.clone()
-            } else {
-                format!("/nix/store/{s}")
-            }
-        })
+        .map(|reference| reference.as_ref().to_path().to_string())
         .collect::<Vec<_>>();
     refs.sort_unstable();
     refs.dedup();
-    if size == 0
-        || validate_store_path(path).is_err()
-        || refs.iter().any(|s| validate_store_path(s).is_err())
-    {
-        return None;
-    }
-    Some(format!(
-        "1;{path};sha256:{};{size};{}",
-        nix32(hash)?,
-        refs.join(",")
-    ))
+    format!("1;{path};sha256:{};{size};{}", hash.nix32(), refs.join(","))
 }
 
-pub fn verify_signature<'a>(key: &str, message: &str, sigs: &'a [String]) -> Option<&'a str> {
-    let (name, encoded) = key.split_once(':')?;
-    let pk = UnparsedPublicKey::new(&ED25519, STANDARD.decode(encoded).ok()?);
-    sigs.iter()
-        .find(|sig| {
-            sig.split_once(':').is_some_and(|(prefix, s)| {
-                prefix == name
-                    && STANDARD
-                        .decode(s)
-                        .is_ok_and(|sig| pk.verify(message.as_bytes(), &sig).is_ok())
-            })
-        })
-        .map(String::as_str)
+pub fn verify_signature<'a>(
+    key: &PublicKey,
+    message: &str,
+    sigs: &'a [NixSignature],
+) -> Option<&'a NixSignature> {
+    let pk = UnparsedPublicKey::new(&ED25519, key.decoded());
+    sigs.iter().find(|sig| {
+        sig.name() == key.name() && pk.verify(message.as_bytes(), sig.decoded()).is_ok()
+    })
 }

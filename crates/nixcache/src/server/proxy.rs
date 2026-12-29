@@ -21,7 +21,7 @@ use axum::{
 };
 use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt};
-use nixcache_core::StoreHash;
+use nixcache_core::{Repository, StoreHash};
 use nixcache_ghcr::{
     ContentDigest, OciClient, OciError, ReqwestTransport,
     range::{range_headers, validate_partial},
@@ -46,7 +46,7 @@ use crate::{
 
 #[derive(Clone)]
 pub struct AppState {
-    pub repo: String,
+    pub repo: Repository,
     pub index: CacheIndex,
     pub oci_client: OciClient<ReqwestTransport>,
     pub http_client: Client,
@@ -63,10 +63,10 @@ struct StatusResponse {
     integrity_error: bool,
     remote_error: Option<String>,
     registry: String,
-    repo: String,
+    repo: Repository,
     baseline_entries: usize,
     index_entries: usize,
-    snapshot_digest: String,
+    snapshot_digest: ContentDigest,
     baseline_ttl: u64,
     upstream: Vec<String>,
 }
@@ -368,7 +368,7 @@ async fn serve_nar(
     };
     if let Some(entry) = result {
         let digest = entry.nar_digest.clone();
-        let size = entry.narinfo_meta.file_size;
+        let size = entry.narinfo_meta.file_size.map(|n| n.get());
         let live = state.index.live.clone();
         // 只有构建代理保留读取故障。样本来自已验签的索引条目，不回显客户端请求路径。
         let diagnostic = health.as_ref().and_then(|health| {
@@ -606,7 +606,10 @@ mod tests {
 
     fn fixture(upstream: Vec<String>, entries: HashMap<StoreHash, IndexEntry>) -> CacheIndex {
         CacheIndex::new(
-            LiveIndex::fixture("test-key-1:abcd", entries),
+            LiveIndex::fixture(
+                "test-key-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                entries,
+            ),
             upstream,
             Duration::from_secs(300),
         )
@@ -615,11 +618,11 @@ mod tests {
     async fn personal_router(upstream: String) -> Router {
         let index = fixture(vec![upstream], HashMap::new());
         let router = create_router(AppState {
-            repo: "test/repo".into(),
+            repo: "test/repo".parse().unwrap(),
             index,
             oci_client: create_tokio_reqwest_client(
                 "ghcr.io",
-                "test/repo",
+                &"test/repo".parse().unwrap(),
                 RegistryCredentials::anonymous(),
                 true,
                 Default::default(),
@@ -628,7 +631,12 @@ mod tests {
             http_client: Client::builder().http1_only().build().unwrap(),
         })
         .layer(Extension(Downloads::new(None)));
-        ReadHealth::monitor(router, "test:key".into())
+        ReadHealth::monitor(
+            router,
+            "test:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                .parse()
+                .unwrap(),
+        )
     }
 
     async fn get_response(router: &Router, path: &str) -> Response {
@@ -712,11 +720,11 @@ mod tests {
     async fn test_cache_info_endpoint() {
         let index = fixture(Vec::new(), HashMap::new());
         let state = AppState {
-            repo: "test/repo".to_string(),
+            repo: "test/repo".parse().unwrap(),
             index,
             oci_client: create_tokio_reqwest_client(
                 "ghcr.io",
-                "test/repo",
+                &"test/repo".parse().unwrap(),
                 RegistryCredentials::anonymous(),
                 true,
                 Default::default(),
@@ -753,11 +761,11 @@ mod tests {
     async fn test_public_key_endpoint() {
         let index = fixture(Vec::new(), HashMap::new());
         let state = AppState {
-            repo: "test/repo".to_string(),
+            repo: "test/repo".parse().unwrap(),
             index: index.clone(),
             oci_client: create_tokio_reqwest_client(
                 "ghcr.io",
-                "test/repo",
+                &"test/repo".parse().unwrap(),
                 RegistryCredentials::anonymous(),
                 true,
                 Default::default(),
@@ -782,7 +790,10 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let body_str = String::from_utf8_lossy(&body);
-        assert_eq!(body_str.trim(), "test-key-1:abcd");
+        assert_eq!(
+            body_str.trim(),
+            "test-key-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        );
     }
 
     #[tokio::test]
@@ -795,21 +806,20 @@ mod tests {
                 manifest: None,
                 name: "pkg1".to_string(),
                 system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta::try_from(NarInfoFields {
-                    store_path: format!("/nix/store/{}-pkg1", hash1),
-                    nar_basename: "pkg1.nar.xz".to_string(),
-                    nar_hash:
-                        "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
-                            .to_string(),
-                    ..Default::default()
-                })
+                narinfo_meta: NarInfoMeta::try_from(NarInfoFields::new(
+                    format!("/nix/store/{}-pkg1", hash1).parse().unwrap(),
+                    "pkg1.nar.xz".to_string(),
+                    "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
+                        .parse()
+                        .unwrap(),
+                ))
                 .unwrap(),
                 nar_digest: NarDigest::new_sha256(
                     "0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0",
                 )
                 .unwrap(),
-                nar_size: 100,
-                added: "2026-08-28T00:00:00Z".to_string(),
+                nar_size: 100.try_into().unwrap(),
+                added: "2026-08-28T00:00:00Z".parse().unwrap(),
                 origin: None,
             })
             .unwrap(),
@@ -817,11 +827,11 @@ mod tests {
 
         let index = fixture(vec!["https://cache.nixos.org".into()], entries);
         let state = AppState {
-            repo: "test/repo".to_string(),
+            repo: "test/repo".parse().unwrap(),
             index,
             oci_client: create_tokio_reqwest_client(
                 "ghcr.io",
-                "test/repo",
+                &"test/repo".parse().unwrap(),
                 RegistryCredentials::anonymous(),
                 true,
                 Default::default(),
@@ -864,20 +874,22 @@ mod tests {
             manifest: None,
             name: "local-pkg".to_string(),
             system: Some(SystemArch::X86_64Linux),
-            narinfo_meta: NarInfoMeta::try_from(NarInfoFields {
-                store_path: format!("/nix/store/{}-local-pkg", local_hash),
-                nar_basename: "local.nar.xz".to_string(),
-                nar_hash: "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
-                    .to_string(),
-                ..Default::default()
-            })
+            narinfo_meta: NarInfoMeta::try_from(NarInfoFields::new(
+                format!("/nix/store/{}-local-pkg", local_hash)
+                    .parse()
+                    .unwrap(),
+                "local.nar.xz".to_string(),
+                "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
+                    .parse()
+                    .unwrap(),
+            ))
             .unwrap(),
             nar_digest: NarDigest::new_sha256(
                 "0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0",
             )
             .unwrap(),
-            nar_size: 1024,
-            added: "2026-08-28T00:00:00Z".to_string(),
+            nar_size: 1024.try_into().unwrap(),
+            added: "2026-08-28T00:00:00Z".parse().unwrap(),
             origin: None,
         })
         .unwrap();
@@ -905,11 +917,11 @@ mod tests {
             .await;
 
         let state = AppState {
-            repo: "test/repo".to_string(),
+            repo: "test/repo".parse().unwrap(),
             index,
             oci_client: create_tokio_reqwest_client(
                 "ghcr.io",
-                "test/repo",
+                &"test/repo".parse().unwrap(),
                 RegistryCredentials::anonymous(),
                 true,
                 Default::default(),
@@ -921,7 +933,12 @@ mod tests {
         let app = create_router(state);
 
         // 个人模式下，同一个未签名的私有命中必须被拒绝，且不能回源。
-        let guarded = ReadHealth::monitor(app.clone(), "test:key".into());
+        let guarded = ReadHealth::monitor(
+            app.clone(),
+            "test:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                .parse()
+                .unwrap(),
+        );
         let rejected = get_response(&guarded, &format!("/private/{local_hash}.narinfo")).await;
         assert_eq!(rejected.status(), StatusCode::BAD_GATEWAY);
         assert!(status(&guarded, "/_status").await.integrity_error);
@@ -992,11 +1009,11 @@ mod tests {
         let server = MockServer::start().await;
         let index = fixture(vec![server.uri()], HashMap::new());
         let app = create_router(AppState {
-            repo: "test/repo".into(),
+            repo: "test/repo".parse().unwrap(),
             index,
             oci_client: create_tokio_reqwest_client(
                 "ghcr.io",
-                "test/repo",
+                &"test/repo".parse().unwrap(),
                 RegistryCredentials::anonymous(),
                 false,
                 Default::default(),
@@ -1095,16 +1112,17 @@ mod tests {
                 manifest: None,
                 name: "local-pkg".to_string(),
                 system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta::try_from(NarInfoFields {
-                    store_path: format!("/nix/store/{}-local-pkg", local_hash),
-                    nar_basename: format!("{}-local.nar.xz", local_hash),
-                    nar_hash: format!("sha256:{}", digest_str),
-                    ..Default::default()
-                })
+                narinfo_meta: NarInfoMeta::try_from(NarInfoFields::new(
+                    format!("/nix/store/{}-local-pkg", local_hash)
+                        .parse()
+                        .unwrap(),
+                    format!("{}-local.nar.xz", local_hash),
+                    format!("sha256:{}", digest_str).parse().unwrap(),
+                ))
                 .unwrap(),
                 nar_digest: NarDigest::new_sha256(digest_str).unwrap(),
-                nar_size: 5,
-                added: "2026-08-28T00:00:00Z".to_string(),
+                nar_size: 5.try_into().unwrap(),
+                added: "2026-08-28T00:00:00Z".parse().unwrap(),
                 origin: None,
             })
             .unwrap(),
@@ -1138,11 +1156,11 @@ mod tests {
             .await;
 
         let state = AppState {
-            repo: "test/repo".to_string(),
+            repo: "test/repo".parse().unwrap(),
             index,
             oci_client: create_tokio_reqwest_client(
                 &oci_host,
-                "test/repo",
+                &"test/repo".parse().unwrap(),
                 RegistryCredentials::anonymous(),
                 false,
                 Default::default(),

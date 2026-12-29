@@ -10,22 +10,23 @@ mod request;
 mod retention;
 mod upload;
 
+use nixcache_core::Repository;
 use std::{convert::TryFrom, path::PathBuf, sync::Arc};
 
 pub use blob::BlobClient;
 pub use deletion::{DeletionClient, DeletionConfirmation, PackageDeletionPreview};
-pub use index::IndexClient;
-pub use manifest::{FetchedOciArtifact, ManifestClient, SCHEDULING, TagList};
+pub use index::{INDEX_TAG, IndexClient, PreparedIndex};
+pub use manifest::{FetchedOciArtifact, ManifestClient, RawManifest, SCHEDULING, TagList};
 pub use operation::{ReadOperation, RequestOperation, WriteOperation};
-pub use path::{PATH_PREFIX, PathCandidate, PathClient};
+pub use path::{PATH_PREFIX, PathCandidate, PathClient, VerifiedPath};
 pub use request::{ReadFailure, ReadRetry};
-pub use retention::RetentionClient;
+pub use retention::{RetentionClient, UploadedLedger};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     ReqwestTransport,
     auth::RegistryCredentials,
-    backend::{GHCR_HOST, GitHubPackagesClient, RegistryEndpoint, canonical_repository},
+    backend::{GHCR_HOST, GitHubPackagesClient, RegistryEndpoint},
     error::OciError,
     limits::OciReadLimits,
     token::TokenManager,
@@ -36,7 +37,7 @@ use crate::{
 #[derive(Clone, Debug, Default)]
 pub struct GhcrConfig {
     /// 工作流所在的 GitHub 仓库，仅用于清单来源注解。缓存目标另行指定。
-    pub source_repository: Option<String>,
+    pub source_repository: Option<Repository>,
     /// 仅写入客户端可以记录实际上传量。
     pub upload_journal: Option<PathBuf>,
     /// 仅在日志会加密保存时启用，允许记录请求体内容摘要。
@@ -52,7 +53,7 @@ pub struct GhcrConfig {
 #[derive(Clone)]
 pub struct OciClient<T: OciTransport> {
     endpoint: RegistryEndpoint,
-    source_repository: Option<Arc<str>>,
+    source_repository: Option<Repository>,
     token_manager: TokenManager,
     transport: T,
     limits: OciReadLimits,
@@ -64,17 +65,12 @@ impl OciClient<ReqwestTransport> {
     /// 盘点和个人代理可自定义传输策略，同时沿用统一的来源核对和计量配置。
     pub fn with_reqwest_transport(
         registry: &str,
-        repo: &str,
+        repo: &Repository,
         credentials: RegistryCredentials,
         write_access: bool,
         transport: ReqwestTransport,
         config: GhcrConfig,
     ) -> Result<Self, OciError> {
-        let source_repository = config
-            .source_repository
-            .as_deref()
-            .map(canonical_repository)
-            .transpose()?;
         let mut client = Self::with_transport(
             registry,
             repo,
@@ -84,7 +80,7 @@ impl OciClient<ReqwestTransport> {
             config.limits.clone(),
         )?;
         client.transport.configure(&config, write_access);
-        client.source_repository = source_repository.map(Arc::from);
+        client.source_repository = config.source_repository;
         Ok(client)
     }
 }
@@ -92,7 +88,7 @@ impl OciClient<ReqwestTransport> {
 impl<T: OciTransport + Clone> OciClient<T> {
     pub fn with_transport(
         registry: &str,
-        repo: &str,
+        repo: &Repository,
         credentials: RegistryCredentials,
         write_access: bool,
         transport: T,
@@ -102,7 +98,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
             .validate()
             .expect("OciReadLimits must be constructed through a checked constructor");
         let endpoint = RegistryEndpoint::parse(registry)?;
-        let token_manager = TokenManager::new(&endpoint, repo, credentials, write_access)?;
+        let token_manager = TokenManager::new(&endpoint, repo, credentials, write_access);
 
         Ok(Self {
             endpoint,
@@ -151,7 +147,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
         self.endpoint.authority()
     }
 
-    pub fn repo(&self) -> &str {
+    pub fn repo(&self) -> &Repository {
         self.token_manager.repo()
     }
 

@@ -54,23 +54,29 @@ async fn test_ghcr_packages_client_owner_routing_org_success() {
     let client = GitHubPackagesClient::new(
         transport,
         &RegistryCredentials::new("fake-token").unwrap(),
-        "my-org/my-project",
+        &"my-org/my-project".parse().unwrap(),
     )
     .unwrap();
 
     assert_eq!(client.owner(), "my-org");
     assert_eq!(client.package_name(), "my-project%2Fnix-cache");
 
-    let version_id = client.find_version_id_by_tag("run-123").await.unwrap();
+    let version_id = client
+        .find_version_id_by_tag(&"run-123".parse().unwrap())
+        .await
+        .unwrap();
     assert_eq!(version_id, Some(VersionId::try_from(101).unwrap()));
 
-    let del_res = client.delete_by_tag("run-123").await;
+    let del_res = client.delete_by_tag(&"run-123".parse().unwrap()).await;
     assert!(del_res.is_ok());
 
-    let missing_tag = client.find_version_id_by_tag("run-999").await.unwrap();
+    let missing_tag = client
+        .find_version_id_by_tag(&"run-999".parse().unwrap())
+        .await
+        .unwrap();
     assert_eq!(missing_tag, None);
 
-    let del_missing = client.delete_by_tag("run-999").await;
+    let del_missing = client.delete_by_tag(&"run-999".parse().unwrap()).await;
     assert!(del_missing.is_ok());
 }
 
@@ -123,14 +129,17 @@ async fn test_ghcr_packages_client_owner_routing_fallback_to_user() {
     let client = GitHubPackagesClient::new(
         transport,
         &RegistryCredentials::new("fake-token").unwrap(),
-        "user1/nix-cache",
+        &"user1/nix-cache".parse().unwrap(),
     )
     .unwrap();
 
-    let version_id = client.find_version_id_by_tag("run-555").await.unwrap();
+    let version_id = client
+        .find_version_id_by_tag(&"run-555".parse().unwrap())
+        .await
+        .unwrap();
     assert_eq!(version_id, Some(VersionId::try_from(201).unwrap()));
 
-    let del_res = client.delete_by_tag("run-555").await;
+    let del_res = client.delete_by_tag(&"run-555".parse().unwrap()).await;
     assert!(del_res.is_ok());
 }
 
@@ -155,7 +164,7 @@ async fn test_ghcr_packages_client_permission_denied_remedy_message() {
     let client = GitHubPackagesClient::new(
         transport,
         &RegistryCredentials::new("token-without-delete-scope").unwrap(),
-        "test-org/nix-cache",
+        &"test-org/nix-cache".parse().unwrap(),
     )
     .unwrap();
 
@@ -216,7 +225,7 @@ async fn test_ghcr_client_integration_via_oci_client() {
 
     let oci = OciClient::with_transport(
         "ghcr.io",
-        "org1/nix-cache",
+        &"org1/nix-cache".parse().unwrap(),
         RegistryCredentials::new("gh-token").unwrap(),
         true,
         transport,
@@ -224,7 +233,12 @@ async fn test_ghcr_client_integration_via_oci_client() {
     )
     .unwrap();
 
-    assert!(oci.deletion().delete_tag("run-99").await.is_ok());
+    assert!(
+        oci.deletion()
+            .delete_tag(&"run-99".parse().unwrap())
+            .await
+            .is_ok()
+    );
     assert!(
         oci.transport()
             .delete_requests
@@ -291,7 +305,7 @@ async fn partial_versions_never_authorize_retention() {
         let client = GitHubPackagesClient::new(
             transport.clone(),
             &RegistryCredentials::anonymous(),
-            "team/project",
+            &"team/project".parse().unwrap(),
         )
         .unwrap();
         assert!(client.verified_versions().await.is_err());
@@ -316,9 +330,12 @@ async fn version_page_errors_keep_operation_status_and_permissions() {
                 body: Bytes::from_static(b"private details"),
             },
         );
-        let api =
-            GitHubPackagesClient::new(transport, &RegistryCredentials::anonymous(), "org/repo")
-                .unwrap();
+        let api = GitHubPackagesClient::new(
+            transport,
+            &RegistryCredentials::anonymous(),
+            &"org/repo".parse().unwrap(),
+        )
+        .unwrap();
         let err = api.version_page(7).await.unwrap_err();
         let OciError::PackageRequest(failure) = err else {
             panic!("{err:?}")

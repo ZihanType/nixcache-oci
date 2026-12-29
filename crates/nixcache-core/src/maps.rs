@@ -1,6 +1,6 @@
 //! 在归并键值前拒绝重复项。分片和账本也可能来自 MessagePack，不能只依靠 JSON 入口检查。
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     hash::Hash,
     marker::PhantomData,
@@ -51,3 +51,15 @@ macro_rules! map_decoder {
 
 map_decoder!(unique_hash, HashMap, Eq, Hash);
 map_decoder!(unique_tree, BTreeMap, Ord);
+
+pub(crate) fn unique_set<'de, D: Deserializer<'de>, T: Deserialize<'de> + Ord>(
+    decoder: D,
+) -> Result<BTreeSet<T>, D::Error> {
+    let mut set = BTreeSet::new();
+    for item in Vec::<T>::deserialize(decoder)? {
+        if !set.insert(item) {
+            return Err(D::Error::custom("重复的集合元素"));
+        }
+    }
+    Ok(set)
+}

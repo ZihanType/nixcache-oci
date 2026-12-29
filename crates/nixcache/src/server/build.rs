@@ -1,4 +1,6 @@
 //! Nix 同步钩子只尝试发送本地数据报。接收方单独核实本轮授权与 Store 记录。
+use nixcache_core::PublicKey;
+use nixcache_core::{Repository, StorePath};
 use std::{
     collections::HashSet,
     env,
@@ -20,7 +22,7 @@ use nixcache_core::{
     SystemArch,
     metadata::{BuildIdentity, BuildIdentityFields},
 };
-use nixcache_ghcr::{OciClient, ReqwestTransport};
+use nixcache_ghcr::{INDEX_TAG, OciClient, ReqwestTransport};
 use serde::Serialize;
 use serde_json::to_vec;
 use tempfile::{NamedTempFile, tempdir};
@@ -47,7 +49,7 @@ use crate::{
     artifact::write_new,
     inputs::{Inputs, in_actions},
     nix::{NixCli, STORE_PATH_BATCH_SIZE, filter::NixPathInfoItem},
-    options::{DEFAULT_BASELINE_TAG, SigningKeyArgs},
+    options::SigningKeyArgs,
     receipt::{content, official_signature},
 };
 
@@ -142,9 +144,9 @@ pub(super) struct Prepared {
 // 派生登记和远端索引加载相互独立。两者都通过后才允许代理交付钩子。
 pub(super) async fn prepare(
     targets: &Path,
-    repo: &str,
+    repo: &Repository,
     oci: OciClient<ReqwestTransport>,
-    key: String,
+    key: PublicKey,
     ctx: &Inputs,
     system: Option<SystemArch>,
     checksum: Option<&Path>,
@@ -155,7 +157,7 @@ pub(super) async fn prepare(
         return Err(BuildError::OutsideActions.into());
     }
     let identity = BuildIdentity::try_from(BuildIdentityFields {
-        repo: repo.to_owned(),
+        repo: repo.clone(),
         input_hash: BuildIdentity::input_hash(input.as_bytes()),
         run_id: ctx.run_id.ok_or(BuildError::MissingIdentity)?,
         run_attempt: ctx.run_attempt.ok_or(BuildError::MissingIdentity)?,
@@ -215,18 +217,18 @@ pub(super) async fn prepare(
 }
 
 async fn current(oci: &OciClient<ReqwestTransport>, index: &LiveIndex) -> Result<bool, ProxyError> {
-    let (_, digest) = oci
+    let raw = oci
         .manifests()
-        .get_with_digest(DEFAULT_BASELINE_TAG)
+        .get_with_digest(&INDEX_TAG)
         .await?
         .ok_or(BuildError::MissingIndex)?;
-    Ok(digest == index.digest())
+    Ok(raw.digest() == &index.digest())
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Preparation<'a> {
-    before: &'a HashSet<String>,
+    before: &'a HashSet<StorePath>,
     traversal_ms: u128,
     index_ms: u128,
     index_entries: usize,
@@ -332,8 +334,8 @@ pub(super) async fn start(
 }
 
 struct Notification {
-    drv: String,
-    output: String,
+    drv: StorePath,
+    output: StorePath,
     observed_at_ms: u128,
 }
 
@@ -392,10 +394,13 @@ async fn receive(
             && let Some((drv, output)) = str::from_utf8(&data[..n])
                 .ok()
                 .and_then(|v| v.split_once(' '))
+            && let Ok(drv) = StorePath::parse(drv)
+            && drv.ends_with(".drv")
+            && let Ok(output) = StorePath::parse(output)
         {
             let notification = Notification {
-                drv: drv.into(),
-                output: output.into(),
+                drv,
+                output,
                 observed_at_ms: now()?,
             };
             queue
@@ -407,21 +412,19 @@ async fn receive(
 }
 
 // 每批本机查询仅产生候选。实际送入队列时仍须与构建通知去重。
-async fn preload(batch: &[String], index: &LiveIndex) -> Vec<AuthorizedOutput> {
+async fn preload(batch: &[StorePath], index: &LiveIndex) -> Vec<AuthorizedOutput> {
     let Ok(items) = NixCli.local_path_infos(batch).await else {
         return Vec::new();
     };
     let mut candidates = Vec::new();
     for item in items {
-        if !batch.contains(&item.path) {
+        if !batch.iter().any(|path| &item.path == path) {
             continue;
         }
         let Ok(expected) = content(&item) else {
             continue;
         };
-        let covered = item
-            .store_hash()
-            .is_some_and(|hash| index.covered(&hash, &expected));
+        let covered = index.covered(item.store_hash(), &expected);
         let official = official_signature(&expected, &item.signatures).is_some();
         if !covered && (!official || item.references.iter().any(|path| path != &item.path)) {
             continue;
@@ -444,7 +447,7 @@ async fn preload(batch: &[String], index: &LiveIndex) -> Vec<AuthorizedOutput> {
 async fn next_notice(
     notices: &mut Receiver<Notification>,
     verified: &Queue<AuthorizedOutput>,
-    seen: &mut HashSet<String>,
+    seen: &mut HashSet<StorePath>,
     idle: &mut (impl Stream<Item = AuthorizedOutput> + Unpin),
 ) -> Result<Option<Notification>, ProxyError> {
     loop {
@@ -528,9 +531,7 @@ async fn authorize(
                             .filter(|path| !seen.contains(*path))
                             .cloned(),
                     );
-                    let covered = item
-                        .store_hash()
-                        .is_some_and(|hash| index.covered(&hash, &expected));
+                    let covered = index.covered(item.store_hash(), &expected);
                     verified
                         .send(AuthorizedOutput {
                             built: item.path == output,
@@ -569,8 +570,11 @@ mod tests {
     use super::{AuthorizedOutput, NixPathInfoItem, Notification, next_notice};
 
     use crate::nix::filter::NixPathInfoFields;
-    fn store_path(name: &str) -> String {
+    use nixcache_core::StorePath;
+    fn store_path(name: &str) -> StorePath {
         format!("/nix/store/00000000000000000000000000000000-{name}")
+            .parse()
+            .unwrap()
     }
 
     fn existing(path: &str) -> AuthorizedOutput {
@@ -582,9 +586,13 @@ mod tests {
             in_graph: true,
             item: NixPathInfoItem::try_from(NixPathInfoFields {
                 path: store_path(path),
-                nar_hash: format!("sha256:{}", "0".repeat(52)),
-                nar_size: 1,
-                ..Default::default()
+                nar_hash: format!("sha256:{}", "0".repeat(52)).parse().unwrap(),
+                nar_size: 1.try_into().unwrap(),
+                ca: None,
+                deriver: None,
+                registration_time: None,
+                signatures: Vec::new(),
+                references: Vec::new(),
             })
             .unwrap(),
         }
@@ -603,13 +611,13 @@ mod tests {
             assert!(matches!(poll!(&mut waiting), Poll::Pending));
             notify
                 .send(Notification {
-                    output: "new".into(),
-                    drv: "drv".into(),
+                    output: store_path("new"),
+                    drv: store_path("example.drv"),
                     observed_at_ms: 1,
                 })
                 .await
                 .unwrap();
-            assert_eq!(waiting.await.unwrap().unwrap().output, "new");
+            assert_eq!(waiting.await.unwrap().unwrap().output, store_path("new"));
         }
         assert_eq!(uploads.recv().await.unwrap().item.path, store_path("busy"));
         let waiting = next_notice(&mut notices, &verified, &mut seen, &mut idle);

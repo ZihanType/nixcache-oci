@@ -1,27 +1,18 @@
+use nixcache_core::UploadLedger;
 use nixcache_core::{IndexEntryFields, NarInfoFields, json::from_str};
-use nixcache_ghcr::RegistryCredentials;
 use nixcache_ghcr::{
-    CacheIndexRoot, ContentDigest, DescriptorMediaType as Media, IndexEntry, MockRouterTransport,
-    NUM_SHARDS, NarDigest, NarInfoMeta, OciClient, OciDescriptor, ShardDataPayload,
-    ShardDescriptor, StoreHash, SystemArch,
+    CacheIndexRoot, IndexEntry, MockRouterTransport, NUM_SHARDS, NarDigest, NarInfoMeta, OciClient,
+    OciDescriptor, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch,
 };
+use nixcache_ghcr::{INDEX_TAG, OciError, RegistryCredentials, manifest::INITIAL_MARKER};
 use std::collections::HashMap;
-
-fn descriptor_for_ledger() -> OciDescriptor {
-    OciDescriptor {
-        digest: ContentDigest::from_bytes(b"ledger"),
-        size: 12,
-        media_type: Media::Ledger,
-        platform: None,
-        annotations: None,
-    }
-}
+use time::UtcDateTime;
 
 #[tokio::test]
 async fn sharded_root_and_shard_data_round_trip() {
     let client = OciClient::with_transport(
         "ghcr.io",
-        "test/repo",
+        &"test/repo".parse().unwrap(),
         RegistryCredentials::anonymous(),
         true,
         MockRouterTransport::default(),
@@ -30,26 +21,37 @@ async fn sharded_root_and_shard_data_round_trip() {
     .unwrap();
     let hash = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsw").unwrap();
     let shard_id = hash.shard_id();
-    let shard = |nar_size| {
-        ShardDataPayload::with_entries(shard_id,HashMap::from([(hash.clone(), IndexEntry::try_from(IndexEntryFields {
-            manifest: None,
-            name: "pkg".to_string(),
-            system: Some(SystemArch::X86_64Linux),
-            narinfo_meta: NarInfoMeta::try_from(NarInfoFields {
-                store_path: "/nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-pkg".to_string(),
-                nar_basename: "pkg.nar.xz".to_string(),
-                nar_hash: "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
-                    .to_string(),
-                ..Default::default()
-            }).unwrap(),
-            nar_digest: NarDigest::new_sha256(
-                "0000000000000000000000000000000000000000000000000000000000000000",
-            )
-            .unwrap(),
-            nar_size,
-            added: "2026-08-29T00:00:00Z".to_string(),
-            origin:None,
-        }).unwrap())])).unwrap()
+    let shard = |nar_size: u64| {
+        ShardDataPayload::with_entries(
+            shard_id,
+            HashMap::from([(
+                hash.clone(),
+                IndexEntry::try_from(IndexEntryFields {
+                    manifest: None,
+                    name: "pkg".to_string(),
+                    system: Some(SystemArch::X86_64Linux),
+                    narinfo_meta: NarInfoMeta::try_from(NarInfoFields::new(
+                        "/nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-pkg"
+                            .parse()
+                            .unwrap(),
+                        "pkg.nar.xz".to_string(),
+                        "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
+                            .parse()
+                            .unwrap(),
+                    ))
+                    .unwrap(),
+                    nar_digest: NarDigest::new_sha256(
+                        "0000000000000000000000000000000000000000000000000000000000000000",
+                    )
+                    .unwrap(),
+                    nar_size: nar_size.try_into().unwrap(),
+                    added: "2026-08-29T00:00:00Z".parse().unwrap(),
+                    origin: None,
+                })
+                .unwrap(),
+            )]),
+        )
+        .unwrap()
     };
     let too_large = shard(client.limits().max_streamed_blob_bytes() + 1);
     let shard = shard(100);
@@ -57,7 +59,7 @@ async fn sharded_root_and_shard_data_round_trip() {
         client.indexes().push_shard_data(&shard).await.unwrap();
     let descriptor = ShardDescriptor::new(
         shard_id,
-        shard_digest.clone(),
+        shard_digest,
         compressed_size,
         uncompressed_size,
         shard.len(),
@@ -70,47 +72,38 @@ async fn sharded_root_and_shard_data_round_trip() {
     // 高压缩比的 NAR 仍需满足读端对原始大小的限制。
     assert!(client.indexes().push_shard_data(&too_large).await.is_err());
     let mut root = CacheIndexRoot::new("test/repo", "ghcr.io").unwrap();
+    root.set_publication(
+        root.generated.clone(),
+        "cache:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            .parse()
+            .unwrap(),
+    );
     root.replace_shard(descriptor).unwrap();
     let indexes = client.indexes();
     let raw = r#"{"digest":"invalid-ledger","mediaType":"application/vnd.nixcache.upload-ledger.v3+msgpack+zstd","size":12}"#;
     assert!(from_str::<OciDescriptor>(raw).is_err());
-    let mut wrong_layer = descriptor_for_ledger();
-    wrong_layer.media_type = Media::Nar;
+    let now = UtcDateTime::now();
+    let ledger = UploadLedger::new("test/repo".into(), "ghcr.io".into(), now).unwrap();
+    let uploaded = client.retention().write_ledger(&ledger).await.unwrap();
     assert!(
         indexes
-            .commit("cache-index", &root, &wrong_layer)
-            .await
-            .is_err()
-    );
-    assert!(
-        indexes
-            .get_sharded_root("cache-index")
+            .get_sharded_root(&INDEX_TAG)
             .await
             .unwrap()
             .is_none()
     );
     client.manifests().write_initial_marker().await.unwrap();
     assert!(client.manifests().has_initial_marker().await.unwrap());
-    assert!(
-        indexes
-            .get_sharded_root("nixcache-initialized")
-            .await
-            .is_err()
-    );
+    assert!(indexes.get_sharded_root(&INITIAL_MARKER).await.is_err());
     let wrong_repo = CacheIndexRoot::new("test/other", "ghcr.io").unwrap();
-    assert!(
-        indexes
-            .commit("cache-index", &wrong_repo, &descriptor_for_ledger())
-            .await
-            .is_err()
-    );
+    assert!(indexes.prepare(&wrong_repo, &uploaded, now).await.is_err());
 }
 
 #[tokio::test]
 async fn all_shards_plus_root_and_ledger_fit_the_production_manifest() {
     let client = OciClient::with_transport(
         "ghcr.io",
-        "test/repo",
+        &"test/repo".parse().unwrap(),
         RegistryCredentials::anonymous(),
         true,
         MockRouterTransport::default(),
@@ -118,38 +111,50 @@ async fn all_shards_plus_root_and_ledger_fit_the_production_manifest() {
     )
     .unwrap();
     let mut root = CacheIndexRoot::new("test/repo", "ghcr.io").unwrap();
+    root.set_publication(
+        root.generated.clone(),
+        "cache:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            .parse()
+            .unwrap(),
+    );
     for id in 0..NUM_SHARDS as u16 {
         let descriptor = ShardDescriptor::new(
-            id,
-            format!("sha256:{id:064x}"),
+            id.try_into().unwrap(),
+            format!("sha256:{id:064x}").parse().unwrap(),
             10,
             20,
             1,
-            format!("sha256:{:064x}", id + 1),
+            format!("sha256:{:064x}", id + 1).parse().unwrap(),
         )
         .unwrap();
         root.replace_shard(descriptor).unwrap();
     }
     let indexes = client.indexes();
-    indexes
-        .commit("cache-index", &root, &descriptor_for_ledger())
-        .await
-        .unwrap();
-    let (mut manifest, _) = indexes
-        .get_image_manifest("cache-index")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(manifest.layers.len(), NUM_SHARDS + 2);
+    let now = UtcDateTime::now();
+    let ledger = UploadLedger::new("test/repo".into(), "ghcr.io".into(), now).unwrap();
+    let uploaded = client.retention().write_ledger(&ledger).await.unwrap();
+    let prepared = indexes.prepare(&root, &uploaded, now).await.unwrap();
+    assert_eq!(prepared.manifest().layers().len(), NUM_SHARDS + 2);
     let restored = indexes
-        .decode_root_manifest(&manifest, "cache-index")
+        .decode_root_manifest(prepared.manifest(), &INDEX_TAG)
         .await
         .unwrap();
     assert_eq!(restored.shards, root.shards);
-    manifest.layers.push(descriptor_for_ledger());
+    // 描述符符合结构和数量限制，引用的分片不存在，禁止更新标签。
+    assert!(matches!(
+        indexes.commit_prepared(&prepared).await,
+        Err(OciError::BlobNotFound { .. })
+    ));
+    assert!(client.manifests().head(&INDEX_TAG).await.unwrap().is_none());
+    let limits = client
+        .limits()
+        .clone()
+        .with_max_manifest_layers((NUM_SHARDS + 1) as u64)
+        .unwrap();
     assert!(
-        manifest
-            .validate_for(client.limits(), "cache-index")
+        prepared
+            .manifest()
+            .validate_for(&limits, INDEX_TAG.as_str())
             .is_err()
     );
 }

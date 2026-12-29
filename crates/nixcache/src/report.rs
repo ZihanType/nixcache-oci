@@ -9,12 +9,11 @@ use std::{
     num::NonZeroU64,
     path::PathBuf,
     process::ExitStatus,
-    str::FromStr,
 };
 
 use clap::{Args, ValueEnum};
+use nixcache_core::Repository;
 use nixcache_core::{NarDigest, RunAttempt, RunId, StoreHash, json::JsonError};
-use nixcache_ghcr::{OciError, canonical_repository};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{to_string, to_string_pretty};
 use thiserror::Error;
@@ -57,16 +56,6 @@ pub enum ReportError {
     UploadOverflow { day: String },
 }
 
-#[derive(Clone, Debug)]
-struct RunRepository(String);
-
-impl FromStr for RunRepository {
-    type Err = OciError;
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        canonical_repository(text).map(Self)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Kind {
     /// 用 gh 查询上传量和存储盘点
@@ -88,7 +77,7 @@ pub struct ReportArgs {
     days: u16,
     /// 保存缓存工作流的 GitHub 仓库
     #[arg(long)]
-    repo: RunRepository,
+    repo: Repository,
     #[command(flatten)]
     auth: AuthTokenArgs,
     /// 从加密备份读取本地附件密钥

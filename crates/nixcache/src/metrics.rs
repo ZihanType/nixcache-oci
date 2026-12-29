@@ -1,4 +1,5 @@
 //! 上传以每次 HTTP 请求实际发送的正文计量，失败尝试和重试分别统计。
+use nixcache_core::Repository;
 use nixcache_core::{
     RunAttempt, SystemArch,
     json::{JsonError, from_slice},
@@ -456,7 +457,7 @@ pub fn run(
     expected: Option<&Path>,
     output: &Path,
     ctx: &Inputs,
-    repo: Option<String>,
+    repo: Option<Repository>,
 ) -> Result<(), BuilderError> {
     let session = Run::new(ctx, repo, None).map_err(MetricsError::Key)?;
     let mut issues = Vec::new();

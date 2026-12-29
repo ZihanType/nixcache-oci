@@ -1,5 +1,5 @@
 use crate::error::{DescriptorError, DigestHeaderError, InvalidDigest};
-use nixcache_core::NarDigest;
+use nixcache_core::{NarDigest, ShardBlobDigest};
 use std::fmt;
 
 use http::{HeaderMap, HeaderValue};
@@ -9,6 +9,12 @@ use sha2::{Digest, Sha256};
 use crate::error::OciError;
 
 /// 严格的 OCI SHA-256 content digest。它与 Nix 的 `NarDigest` 有意分开。
+///
+/// ~~~compile_fail
+/// #![deny(unused_must_use)]
+/// use nixcache_ghcr::ContentDigest;
+/// ContentDigest::from_bytes(b"body");
+/// ~~~
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 #[must_use = "OCI 操作必须使用已经解析的摘要"]
@@ -17,6 +23,12 @@ pub struct ContentDigest(String);
 impl From<&NarDigest> for ContentDigest {
     fn from(value: &NarDigest) -> Self {
         // NarDigest 在构造时已将 SHA-256 统一为 OCI 所需的小写十六进制。
+        Self(value.as_str().to_owned())
+    }
+}
+
+impl From<&ShardBlobDigest> for ContentDigest {
+    fn from(value: &ShardBlobDigest) -> Self {
         Self(value.as_str().to_owned())
     }
 }

@@ -1,7 +1,7 @@
 use super::filter::NixPathInfoFields;
 use crate::error::NixCommand;
 use nixcache_core::json::from_str;
-use nixcache_core::{StoreHash, SystemArch, validate_store_path};
+use nixcache_core::{StoreHash, StorePath, SystemArch};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use tokio::process::Command;
@@ -45,7 +45,7 @@ impl NixCli {
     /// 只查询指定路径，供捕获构建依赖和重新读取签名时使用。
     pub async fn get_path_infos_typed(
         &self,
-        paths: &[String],
+        paths: &[StorePath],
     ) -> Result<Vec<NixPathInfoItem>, BuilderError> {
         Self::path_infos(paths, &["path-info", "--json"]).await
     }
@@ -53,7 +53,7 @@ impl NixCli {
     /// 构建期间的运行引用仅允许查询本机 Store，不能为待核实的路径请求代换。
     pub(crate) async fn local_path_infos(
         &self,
-        paths: &[String],
+        paths: &[StorePath],
     ) -> Result<Vec<NixPathInfoItem>, BuilderError> {
         Self::path_infos(paths, &["path-info", "--json", "--offline"]).await
     }
@@ -61,13 +61,13 @@ impl NixCli {
     /// 一次查询根产物及其运行时闭包。
     pub async fn get_recursive_path_infos(
         &self,
-        paths: &[String],
+        paths: &[StorePath],
     ) -> Result<Vec<NixPathInfoItem>, BuilderError> {
         Self::path_infos(paths, &["path-info", "--recursive", "--json"]).await
     }
 
     async fn path_infos(
-        paths: &[String],
+        paths: &[StorePath],
         args: &[&str],
     ) -> Result<Vec<NixPathInfoItem>, BuilderError> {
         let mut all_items = Vec::with_capacity(paths.len());
@@ -96,31 +96,58 @@ impl NixCli {
     }
 }
 
-// 映射值为 null 时仅能确认路径。列表与映射共用同一套路径一致性校验。
+// Nix 可以返回仅含路径的行或以路径为键的映射。处理外部扩展时，只有完整读取才解释元数据。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawInfo {
+    #[serde(default, deserialize_with = "present_path")]
+    path: Option<StorePath>,
+    nar_hash: Option<String>,
+    nar_size: Option<u64>,
+    #[serde(default)]
+    references: Vec<String>,
+    deriver: Option<String>,
+    #[serde(default, alias = "sigs")]
+    signatures: Vec<String>,
+    ca: Option<String>,
+    registration_time: Option<u64>,
+}
+
+fn present_path<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<StorePath>, D::Error> {
+    StorePath::deserialize(d).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum PathInfo {
-    List(Vec<NixPathInfoFields>),
-    Map(BTreeMap<String, Option<NixPathInfoFields>>),
+    List(Vec<RawInfo>),
+    Map(BTreeMap<StorePath, Option<RawInfo>>),
 }
+
 impl PathInfo {
-    fn entries(self) -> Result<Vec<(String, Option<NixPathInfoFields>)>, NixExecError> {
+    fn entries(self) -> Result<Vec<(StorePath, Option<RawInfo>)>, NixExecError> {
         match self {
-            Self::List(items) => Ok(items
+            Self::List(items) => items
                 .into_iter()
-                .map(|item| (item.path.clone(), Some(item)))
-                .collect()),
+                .enumerate()
+                .map(|(index, mut item)| {
+                    let path = item
+                        .path
+                        .take()
+                        .ok_or(NixExecError::MissingPath(index + 1))?;
+                    Ok((path, Some(item)))
+                })
+                .collect(),
             Self::Map(items) => items
                 .into_iter()
-                .map(|(key, mut item)| {
-                    if let Some(meta) = &mut item {
-                        if !meta.path.is_empty() && meta.path != key {
-                            return Err(NixExecError::ConflictingPath {
-                                key,
-                                path: meta.path.clone(),
-                            });
-                        }
-                        meta.path.clone_from(&key);
+                .map(|(key, item)| {
+                    if let Some(path) = item.as_ref().and_then(|item| item.path.as_ref())
+                        && *path != key
+                    {
+                        return Err(NixExecError::ConflictingPath {
+                            key: Box::new(key),
+                            path: Box::new(path.clone()),
+                        });
                     }
                     Ok((key, item))
                 })
@@ -128,12 +155,13 @@ impl PathInfo {
         }
     }
 }
+
 pub(super) fn path_hashes(json: &str) -> Result<Vec<StoreHash>, BuilderError> {
-    from_str::<PathInfo>(json)?
+    Ok(from_str::<PathInfo>(json)?
         .entries()?
         .into_iter()
-        .map(|(path, _)| Ok(validate_store_path(&path)?))
-        .collect()
+        .map(|(path, _)| path.hash().clone())
+        .collect())
 }
 
 pub fn parse_path_info_items_typed(json_str: &str) -> Result<Vec<NixPathInfoItem>, BuilderError> {
@@ -141,8 +169,33 @@ pub fn parse_path_info_items_typed(json_str: &str) -> Result<Vec<NixPathInfoItem
         .entries()?
         .into_iter()
         .map(|(path, item)| {
-            let fields = item.ok_or(NixExecError::MissingMetadata(path))?;
-            Ok(NixPathInfoItem::try_from(fields)?)
+            let item = item.ok_or_else(|| NixExecError::MissingMetadata(path.clone()))?;
+            let nar_size = item
+                .nar_size
+                .and_then(|size| size.try_into().ok())
+                .ok_or_else(|| NixExecError::MissingSize(path.clone()))?;
+            let nar_hash = item
+                .nar_hash
+                .ok_or_else(|| NixExecError::InvalidHash(path.clone()))?
+                .try_into()?;
+            Ok(NixPathInfoItem::try_from(NixPathInfoFields {
+                path,
+                nar_size,
+                nar_hash,
+                references: item
+                    .references
+                    .into_iter()
+                    .map(StorePath::try_from)
+                    .collect::<Result<_, _>>()?,
+                deriver: item.deriver.map(StorePath::try_from).transpose()?,
+                signatures: item
+                    .signatures
+                    .into_iter()
+                    .map(TryInto::try_into)
+                    .collect::<Result<_, _>>()?,
+                ca: item.ca.map(TryInto::try_into).transpose()?,
+                registration_time: item.registration_time.map(TryInto::try_into).transpose()?,
+            })?)
         })
         .collect()
 }
@@ -173,7 +226,7 @@ mod tests {
                 "narHash": "sha256:0111111111111111111111111111111111111111111111111111",
                 "narSize": 100,
                 "references": ["/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-dep"],
-                "signatures": ["sig1"]
+                "signatures": ["fixture:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="]
             }
         ]"#;
 
@@ -187,7 +240,7 @@ mod tests {
             items[0].nar_hash,
             "sha256:0111111111111111111111111111111111111111111111111111"
         );
-        assert_eq!(items[0].nar_size, 100);
+        assert_eq!(items[0].nar_size.get(), 100);
         assert_eq!(
             items[0].normalized_references(),
             vec!["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-dep"]
@@ -207,6 +260,51 @@ mod tests {
             map_items[0].path,
             "/nix/store/cccccccccccccccccccccccccccccccc-typed-map"
         );
-        assert_eq!(map_items[0].nar_size, 200);
+        assert_eq!(map_items[0].nar_size.get(), 200);
+    }
+
+    #[test]
+    fn full_cli_metadata_and_receipts_validate_optional_fields() {
+        use super::NixPathInfoItem;
+        use nixcache_core::json::from_str;
+        use serde_json::to_string;
+
+        let raw = r#"{"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-example":{"narHash":"sha256:0111111111111111111111111111111111111111111111111111","narSize":1,"registrationTime":123,"extra":true}}"#;
+        let mut item = parse_path_info_items_typed(raw).unwrap().pop().unwrap();
+        assert_eq!(u64::from(item.registration_time.unwrap()), 123);
+        for field in [
+            r#""deriver":"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-example""#,
+            r#""deriver":"""#,
+            r#""signatures":["cache:short"]"#,
+            r#""ca":"bad\nvalue""#,
+            r#""references":["invalid"]"#,
+        ] {
+            assert!(
+                parse_path_info_items_typed(&raw.replace(r#""extra":true"#, field)).is_err(),
+                "{field}"
+            );
+        }
+        for path in [r#""path":"""#, r#""path":null"#] {
+            let invalid = raw.replace(r#""extra":true"#, path);
+            assert!(path_hashes(&invalid).is_err());
+            assert!(parse_path_info_items_typed(&invalid).is_err());
+        }
+        assert!(path_hashes("[{}]").is_err());
+        assert!(parse_path_info_items_typed(&raw.replace("123", &u64::MAX.to_string())).is_err());
+        assert!(
+            parse_path_info_items_typed(&raw.replace(r#""narSize":1"#, r#""narSize":0"#)).is_err()
+        );
+        let sig = format!("fixture:{}==", "A".repeat(86));
+        item.set_signatures(vec![sig.parse().unwrap()]);
+        let serialized = to_string(&item).unwrap();
+        assert_eq!(from_str::<NixPathInfoItem>(&serialized).unwrap(), item);
+        for invalid in [
+            serialized.replacen('{', r#"{"extra":0,"#, 1),
+            serialized.replacen('{', r#"{"narSize":1,"#, 1),
+            serialized.replace(&sig, "invalid"),
+            serialized.replace("123", &u64::MAX.to_string()),
+        ] {
+            assert!(from_str::<NixPathInfoItem>(&invalid).is_err());
+        }
     }
 }

@@ -1,4 +1,4 @@
-use nixcache_core::SystemArch;
+use nixcache_core::{Repository, SystemArch};
 use nixcache_ghcr::DeletionConfirmation;
 use std::{num::NonZeroUsize, path::PathBuf};
 
@@ -36,6 +36,8 @@ pub struct Cli {
 
 #[cfg(feature = "test-ghcr")]
 use crate::{fixtures::Fixtures, options::SigningKeyArgs};
+#[cfg(feature = "test-ghcr")]
+use nixcache_core::StorePath;
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
@@ -80,7 +82,7 @@ pub enum Commands {
     /// 汇总请求正文计量，保留重试和不完整请求
     Metrics {
         #[arg(long)]
-        repo: Option<String>,
+        repo: Option<Repository>,
         #[arg(long)]
         directory: PathBuf,
         #[arg(long)]
@@ -123,8 +125,8 @@ pub enum Commands {
     /// 仅用测试签名和本地路径驱动正式快照写入，不能连接生产 GHCR。
     #[cfg(feature = "test-ghcr")]
     SnapshotFixture {
-        #[arg(long)]
-        system: Option<String>,
+        #[arg(long, value_parser=SystemArch::parse_strict)]
+        system: Option<SystemArch>,
         #[command(flatten)]
         oci: OciTargetArgs,
         #[command(flatten)]
@@ -132,7 +134,7 @@ pub enum Commands {
         #[command(flatten)]
         signing: SigningKeyArgs,
         #[arg(long, required = true)]
-        path: Vec<String>,
+        path: Vec<StorePath>,
         #[arg(long)]
         prepare_only: bool,
     },
@@ -142,7 +144,7 @@ pub enum Commands {
         #[arg(long,value_parser=SystemArch::parse_strict)]
         system: SystemArch,
         #[arg(long)]
-        repo: String,
+        repo: Repository,
         #[arg(long)]
         build_session: PathBuf,
         #[arg(long)]
@@ -156,7 +158,7 @@ pub enum Commands {
     /// 冻结或只读验收一次真实构建
     Snapshot {
         #[arg(long, global = true)]
-        repo: Option<String>,
+        repo: Option<Repository>,
         #[command(subcommand)]
         operation: Operation,
     },

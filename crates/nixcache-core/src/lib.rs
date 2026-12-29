@@ -24,6 +24,46 @@
 //! use nixcache_core::{UploadLedger, UploadLedgerDraft};
 //! fn store(ledger: UploadLedgerDraft) -> UploadLedger { ledger }
 //! ```
+//!
+//! 冻结轮次与验收尝试必须显式区分。
+//! ```compile_fail
+//! use nixcache_core::{BuildRound, RunAttempt};
+//! fn round(attempt: RunAttempt) -> BuildRound { attempt }
+//! ```
+//!
+//! 归档摘要、分片正文摘要和内容树摘要不能混用。
+//! ```compile_fail
+//! use nixcache_core::{ShardBlobDigest, ShardMerkleHash};
+//! fn digest(hash: ShardMerkleHash) -> ShardBlobDigest { hash }
+//! ```
+//!
+//! 引用基名不能替代完整路径。
+//! ```compile_fail
+//! use nixcache_core::{StorePath, StoreBasename};
+//! fn reference(path: StorePath) -> StoreBasename { path }
+//! ```
+//!
+//! 不允许把解析后的散列丢弃再返回原文。
+//! ```compile_fail
+//! #![deny(unused_must_use)]
+//! use nixcache_core::{StoreHash, TypeError};
+//! fn unchecked(input: &str) -> Result<&str, TypeError> {
+//!     StoreHash::parse(input)?;
+//!     Ok(input)
+//! }
+//! ```
+//!
+//! 渲染 narinfo 需要正大小。
+//! ```compile_fail
+//! use nixcache_core::NarInfoMeta;
+//! fn render(meta: &NarInfoMeta) -> String { meta.render(0) }
+//! ```
+//!
+//! 验签接口只接收已解析的公钥。
+//! ```compile_fail
+//! use nixcache_core::signature::verify_signature;
+//! fn verify(raw: &str) -> bool { verify_signature(raw, "message", &[]).is_some() }
+//! ```
 pub mod error;
 pub mod filter;
 #[cfg(test)]
@@ -39,17 +79,22 @@ pub mod sharding;
 pub mod signature;
 pub mod timestamp;
 pub mod types;
+mod values;
+pub use values::{
+    Compression, ContentAddress, InputHash, NixHash, NixSignature, PublicKey, Repository,
+    ShardBlobDigest, ShardMerkleHash, SnapshotId, StoreBasename, StorePath, Timestamp,
+};
 
 pub use error::{
-    CoreError, EntryError, IndexError, LedgerError, LimitTarget, NarInfoParseError, ReceiptError,
-    ShardError, TypeError, ValidationErrors,
+    CoreError, EntryError, IndexError, LedgerError, LimitTarget, NarInfoField, NarInfoParseError,
+    ReceiptError, ShardError, TypeError, ValidationErrors,
 };
 pub use filter::{
     CacheQueryResult, CacheSelector, CascadeMode, Conditions, EmptyPattern, FilterPredicates,
     MatchReason, MatchReasons, Pattern, QueryReason, SelectionScope, SizeFilter, SizeRange, SortBy,
     SortOrder, TimeFilter, TimeRange, evaluate_cache_query, matches_pattern,
 };
-pub use identity::{JobId, OriginMetadata, RunAttempt, RunId, RunnerId};
+pub use identity::{BuildRound, JobId, OriginMetadata, RunAttempt, RunId, RunnerId};
 pub use lookup::{
     build_nar_lookup_map, extract_nar_basename, extract_store_hash, extract_store_hash_str,
 };
@@ -59,9 +104,9 @@ pub use metadata::{
 pub use narinfo::NarInfo;
 pub use retention::{FrozenAt, UploadLedger, UploadLedgerDraft};
 pub use sharding::{
-    NIX_BASE32_ALPHABET, calculate_shard_id, calculate_shard_id_from_str, compute_merkle_root,
-    compute_shard_merkle_hash, diff_shard_descriptors, nix_base32_char, nix_base32_val,
-    partition_entries_by_shard, partition_hashes_by_shard, shard_id_to_prefix,
+    NIX_BASE32_ALPHABET, ShardId, calculate_shard_id, calculate_shard_id_from_str,
+    compute_merkle_root, compute_shard_merkle_hash, diff_shard_descriptors, nix_base32_char,
+    nix_base32_val, partition_entries_by_shard, partition_hashes_by_shard, shard_id_to_prefix,
     shard_id_to_prefix_bytes,
 };
 pub use types::{
@@ -189,8 +234,8 @@ NarHash: sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0
 NarSize: 204800
 References: s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1 00000000000000000000000000000000-glibc-2.38
 Deriver: a0000000000000000000000000000000-hello-2.12.1.drv
-Sig: cache.nixos.org-1:abcd1234efgh5678
-Sig: custom-cache:ijkl9012mnop3456
+Sig: cache.nixos.org-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
+Sig: custom-cache:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
 CA: fixed:sha256:0000000000000000000000000000000000000000000000000000000000000000
 "#;
 
@@ -203,9 +248,9 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
             parsed.nar_basename(),
             "14j8s5vg8w80z5k86k6r00000000000000000000000.nar.xz"
         );
-        assert_eq!(parsed.compression, Some("xz".to_string()));
-        assert_eq!(parsed.file_size, Some(51200));
-        assert_eq!(parsed.nar_size, 204800);
+        assert_eq!(parsed.compression.as_deref(), Some("xz"));
+        assert_eq!(parsed.file_size.unwrap().get(), 51200);
+        assert_eq!(parsed.nar_size.get(), 204800);
         assert_eq!(parsed.references.len(), 2);
         assert_eq!(
             parsed.references[0],
@@ -217,13 +262,13 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         );
         assert_eq!(parsed.signatures.len(), 2);
         assert_eq!(
-            parsed.deriver,
-            Some("a0000000000000000000000000000000-hello-2.12.1.drv".to_string())
+            parsed.deriver.as_deref(),
+            Some("a0000000000000000000000000000000-hello-2.12.1.drv")
         );
 
         assert_eq!(
             parsed.store_hash(),
-            Some(StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsw").unwrap())
+            &StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsw").unwrap()
         );
 
         let output_str = parsed.to_narinfo_string();
@@ -274,9 +319,13 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         let h1 = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsw").unwrap();
         let receipt = BuildReceipt::new(
             SystemArch::X86_64Linux,
-            "owner/repo".to_string(),
-            "2026-08-29T10:00:00Z".to_string(),
-            Some("pubkey".to_string()),
+            "owner/repo".parse().unwrap(),
+            "2026-08-29T10:00:00Z".parse().unwrap(),
+            Some(
+                "cache:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                    .parse()
+                    .unwrap(),
+            ),
             HashMap::from([(h1.clone(), PathOutcome::Reused)]),
             vec![h1],
             origin(12345, "job1"),
@@ -317,7 +366,7 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
             (&hash2, "llvm-18", SystemArch::Aarch64Linux, 2000),
         ] {
             let mut input = fields(hash, name);
-            input.nar_size = size;
+            input.nar_size = size.try_into().unwrap();
             input.system = Some(system);
             entries.insert(hash.clone(), IndexEntry::try_from(input).unwrap());
         }
@@ -404,8 +453,8 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         }
         let mismatch = BuildReceipt::new(
             SystemArch::X86_64Linux,
-            "owner/repo".to_string(),
-            "2026-09-11T00:00:00Z".to_string(),
+            "owner/repo".parse().unwrap(),
+            "2026-09-11T00:00:00Z".parse().unwrap(),
             None,
             HashMap::from([(hash, PathOutcome::Uploaded(Box::new(other)))]),
             Vec::new(),

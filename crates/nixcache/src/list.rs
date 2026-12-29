@@ -1,3 +1,5 @@
+use nixcache_core::Repository;
+use nixcache_core::Timestamp;
 use std::{collections::HashMap, env};
 
 use nixcache_core::{CacheQueryResult, SortBy, SortOrder, evaluate_cache_query};
@@ -50,7 +52,7 @@ pub struct ListItemDto {
     pub nar_basename: String,
     pub nar_size: u64,
     pub nar_size_human: String,
-    pub added: String,
+    pub added: Timestamp,
     pub reason: String,
     pub references: Vec<String>,
     pub nar_digest: String,
@@ -60,7 +62,7 @@ pub struct ListItemDto {
 #[derive(Debug, Clone, Serialize)]
 pub struct CacheListSummaryReport {
     pub registry: String,
-    pub repo: String,
+    pub repo: Repository,
     pub total_entries: usize,
     pub total_bytes: u128,
     pub matched_entries: usize,
@@ -204,7 +206,7 @@ async fn append_github_output(key: &str, value: &str) {
 /// 执行构建缓存查询、列表与统计工作流
 pub async fn run_list(
     args: &ListArgs,
-    repo: &str,
+    repo: &Repository,
     registry: &str,
     ctx: &Inputs,
 ) -> Result<(), BuilderError> {
@@ -253,7 +255,7 @@ pub async fn run_list(
             .entry(sys_name)
             .or_insert(ArchStat { count: 0, bytes: 0 });
         stat.count += 1;
-        stat.bytes += u128::from(entry.nar_size);
+        stat.bytes += u128::from(entry.nar_size.get());
     }
 
     // 构造条目 DTO 列表
@@ -269,13 +271,18 @@ pub async fn run_list(
                     .system
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| "unknown".to_string()),
-                store_path: entry.narinfo_meta.store_path.clone(),
+                store_path: entry.narinfo_meta.store_path.to_string(),
                 nar_basename: entry.narinfo_meta.nar_basename.clone(),
-                nar_size: entry.nar_size,
-                nar_size_human: format_bytes(u128::from(entry.nar_size)),
+                nar_size: entry.nar_size.get(),
+                nar_size_human: format_bytes(u128::from(entry.nar_size.get())),
                 added: entry.added.clone(),
                 reason,
-                references: entry.narinfo_meta.references.clone(),
+                references: entry
+                    .narinfo_meta
+                    .references
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
                 nar_digest: entry.nar_digest.to_string(),
             }
         })
@@ -303,7 +310,7 @@ pub async fn run_list(
 
     let report = CacheListSummaryReport {
         registry: registry.to_string(),
-        repo: repo.to_string(),
+        repo: repo.clone(),
         total_entries,
         total_bytes,
         matched_entries,
@@ -387,7 +394,7 @@ mod tests {
 
         let mut report = CacheListSummaryReport {
             registry: "ghcr.io".to_string(),
-            repo: "owner/repo".to_string(),
+            repo: "owner/repo".parse().unwrap(),
             total_entries: 1,
             total_bytes: 1024,
             matched_entries: 1,
@@ -401,7 +408,7 @@ mod tests {
                 nar_basename: "test-pkg.nar.xz".to_string(),
                 nar_size: 1024,
                 nar_size_human: "1.00 KiB".to_string(),
-                added: "2026-08-30T10:00:00Z".to_string(),
+                added: "2026-08-30T10:00:00Z".parse().unwrap(),
                 reason: "Explicit Match".to_string(),
                 references: vec![],
                 nar_digest: "sha256:blob1".to_string(),
@@ -415,10 +422,10 @@ mod tests {
 
         let summary = format_summary(&report);
         assert!(summary.contains("Total Entries: 1"));
-        report.items[0].name = "测试".repeat(20);
+        report.items[0].name = "测".repeat(33);
         assert!(
             format_table(&report, &report.items, false)
-                .contains(&format!("{}...", "测".to_owned() + &"试测".repeat(14)))
+                .contains(&format!("{}...", "测".repeat(29)))
         );
     }
 }

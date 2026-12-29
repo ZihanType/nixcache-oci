@@ -6,10 +6,9 @@ use bytes::Bytes;
 use http::HeaderMap;
 use nixcache_core::json::from_str;
 use nixcache_core::{CacheIndexRoot, UploadLedger};
-use nixcache_ghcr::OciImageManifest;
 use nixcache_ghcr::{
     ContentDigest, GhcrConfig, OciClient, OciError, OciTransport, ReqwestTransport,
-    create_tokio_reqwest_client,
+    canonical_repository, create_tokio_reqwest_client,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use tempfile::tempdir;
@@ -57,7 +56,7 @@ async fn clients_isolate_upload_identities_and_remote_events_while_clones_share_
         };
         create_tokio_reqwest_client(
             &server.uri(),
-            "org/cache",
+            &"org/cache".parse().unwrap(),
             RegistryCredentials::anonymous(),
             true,
             config,
@@ -110,12 +109,12 @@ async fn source_applies_only_to_run_metadata_and_never_selects_the_cache_target(
     let mut markers = Vec::new();
     for source in [Some("Team/Workflow"), None] {
         let config = GhcrConfig {
-            source_repository: source.map(str::to_owned),
+            source_repository: source.map(|s| s.parse().unwrap()),
             ..Default::default()
         };
         let client = create_tokio_reqwest_client(
             &host,
-            "org/cache",
+            &"org/cache".parse().unwrap(),
             RegistryCredentials::anonymous(),
             true,
             config,
@@ -124,16 +123,15 @@ async fn source_applies_only_to_run_metadata_and_never_selects_the_cache_target(
         let layer = client.retention().write_ledger(&ledger).await.unwrap();
         let body = client
             .indexes()
-            .prepare("cache-index", &root, &layer)
+            .prepare(&root, &layer, UtcDateTime::now())
             .await
             .unwrap();
-        let manifest: OciImageManifest = from_str(&body).unwrap();
+        let manifest = body.manifest();
         let expected =
             source.map(|name| format!("https://github.com/{}", name.to_ascii_lowercase()));
         assert_eq!(
             manifest
-                .annotations
-                .as_ref()
+                .annotations()
                 .and_then(|notes| notes.get("org.opencontainers.image.source"))
                 .map(String::as_str),
             expected.as_deref(),
@@ -158,7 +156,7 @@ async fn inventory_keeps_its_request_budget_and_never_opens_an_upload_journal() 
     };
     let client = OciClient::with_reqwest_transport(
         "ghcr.io",
-        "org/cache",
+        &"org/cache".parse().unwrap(),
         RegistryCredentials::anonymous(),
         false,
         ReqwestTransport::inventory(1).unwrap(),
@@ -180,21 +178,21 @@ async fn inventory_keeps_its_request_budget_and_never_opens_an_upload_journal() 
 #[test]
 fn invalid_source_fails_before_opening_any_files() {
     let dir = tempdir().unwrap();
-    let config = GhcrConfig {
-        source_repository: Some("org/repo/other".into()),
-        upload_journal: Some(dir.path().join("uploads")),
-        operations: Some(dir.path().join("operations")),
-        ..Default::default()
-    };
-    assert!(matches!(
+    let result = canonical_repository("org/repo/other").and_then(|source| {
+        let config = GhcrConfig {
+            source_repository: Some(source),
+            upload_journal: Some(dir.path().join("uploads")),
+            operations: Some(dir.path().join("operations")),
+            ..Default::default()
+        };
         create_tokio_reqwest_client(
             "ghcr.io",
-            "org/cache",
+            &"org/cache".parse().unwrap(),
             RegistryCredentials::anonymous(),
             true,
-            config
-        ),
-        Err(OciError::InvalidRepository)
-    ));
+            config,
+        )
+    });
+    assert!(matches!(result, Err(OciError::InvalidRepository)));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }

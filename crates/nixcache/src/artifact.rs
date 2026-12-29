@@ -15,10 +15,9 @@ use age::{DecryptError, EncryptError};
 use base64::DecodeError;
 use clap::{Subcommand, ValueEnum};
 use nixcache_core::{
-    RunAttempt, RunId, SystemArch,
+    BuildRound, Repository, RunAttempt, RunId, SystemArch,
     json::{JsonError, from_slice},
 };
-use nixcache_ghcr::OciError;
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
     rand::{SecureRandom, SystemRandom},
@@ -43,8 +42,6 @@ pub enum ArtifactError {
     Vault(#[from] CredentialError),
     #[error(transparent)]
     Cli(#[from] CliError),
-    #[error(transparent)]
-    Oci(#[from] OciError),
     #[error(transparent)]
     Encrypt(#[from] EncryptError),
     #[error(transparent)]
@@ -152,7 +149,7 @@ pub enum Artifact {
         #[command(flatten)]
         auth: AuthTokenArgs,
         #[arg(long)]
-        repo: String,
+        repo: Repository,
         #[arg(long, default_value = "artifact-key.age")]
         backup: PathBuf,
     },
@@ -162,7 +159,7 @@ pub enum Artifact {
         auth: AuthTokenArgs,
         backup: PathBuf,
         #[arg(long)]
-        publish_to: Option<String>,
+        publish_to: Option<Repository>,
     },
     /// 在本机解密附件。未指定输出时写到标准输出
     Decrypt {
@@ -178,7 +175,7 @@ pub enum Artifact {
     /// CI 在上传前加密文件
     Seal {
         #[arg(long)]
-        repo: Option<String>,
+        repo: Option<Repository>,
         #[arg(long,value_parser=SystemArch::parse_strict)]
         system: Option<SystemArch>,
         purpose: Purpose,
@@ -188,7 +185,7 @@ pub enum Artifact {
     /// CI 校验运行、平台、用途与输入后解密
     Open {
         #[arg(long)]
-        repo: Option<String>,
+        repo: Option<Repository>,
         #[arg(long,value_parser=SystemArch::parse_strict)]
         system: Option<SystemArch>,
         purpose: Purpose,
@@ -218,25 +215,25 @@ pub enum Purpose {
 #[serde(deny_unknown_fields)]
 struct Context {
     purpose: Purpose,
-    repository: String,
+    repository: Repository,
     run: RunId,
     attempt: RunAttempt,
     system: Option<SystemArch>,
     input: Option<String>,
-    target: Option<String>,
+    target: Option<Repository>,
 }
 
 /// 一次命令只从指定来源取一次密钥，收齐多份回执时共用同一份运行身份。
 pub(crate) struct Run<'a> {
     pub inputs: &'a Inputs,
-    pub target: Option<String>,
+    pub target: Option<Repository>,
     system: Option<SystemArch>,
     key: Option<Key>,
 }
 impl<'a> Run<'a> {
     pub fn new(
         inputs: &'a Inputs,
-        target: Option<String>,
+        target: Option<Repository>,
         system: Option<SystemArch>,
     ) -> Result<Self> {
         let key = if !matches!(inputs.artifact_key, ArtifactSource::Unspecified) {
@@ -260,11 +257,10 @@ impl<'a> Run<'a> {
     pub fn attempt(&self) -> Result<RunAttempt> {
         self.inputs.run_attempt.ok_or(ArtifactError::MissingAttempt)
     }
-    fn repository(&self) -> Result<&str> {
+    fn repository(&self) -> Result<&Repository> {
         self.inputs
             .run_repository
-            .as_deref()
-            .filter(|v| !v.is_empty())
+            .as_ref()
             .ok_or(ArtifactError::MissingRepository)
     }
 }
@@ -318,10 +314,7 @@ impl Context {
             || self.system != Some(receipt.system)
             || receipt.origin.run_id != self.run
             || receipt.origin.run_attempt != self.attempt
-            || !self
-                .target
-                .as_ref()
-                .is_some_and(|repo| repo.eq_ignore_ascii_case(&receipt.repo))
+            || self.target.as_ref() != Some(&receipt.repo)
         {
             return Err(ArtifactError::ReceiptContext);
         }
@@ -379,7 +372,7 @@ pub(crate) fn open_receipt(
     let mut bytes = Zeroizing::new(fs::read(path)?);
     let (context, body) = open_context(session.key()?, &mut bytes)?;
     if context.purpose != Purpose::Receipt
-        || context.repository != session.repository()?
+        || &context.repository != session.repository()?
         || context.run != session.id()?
         || context.attempt != attempt
         || attempt > session.attempt()?
@@ -433,19 +426,24 @@ pub(crate) fn seal_diagnostic(session: &Run<'_>, path: &Path, body: &[u8]) -> Re
     )
 }
 
+pub(crate) enum RepairSource {
+    Diagnostic(RunAttempt),
+    Snapshot(BuildRound),
+}
+
 /// 修复作业与构建分属不同运行。只接收同仓、同目标、指定构建尝试的验收材料。
 pub(crate) fn open_repair(
     session: &Run<'_>,
     path: &Path,
-    purpose: Purpose,
     run: RunId,
-    attempt: RunAttempt,
+    source: RepairSource,
 ) -> Result<Zeroizing<Vec<u8>>> {
+    let (purpose, attempt) = match source {
+        RepairSource::Diagnostic(attempt) => (Purpose::Diagnostic, attempt),
+        RepairSource::Snapshot(round) => (Purpose::Snapshot, round.originating_attempt()),
+    };
     let mut expected = snapshot_context(session)?;
-    if run == expected.run
-        || expected.target.is_none()
-        || !matches!(purpose, Purpose::Diagnostic | Purpose::Snapshot)
-    {
+    if run == expected.run || expected.target.is_none() {
         return Err(ArtifactError::RepairSource);
     }
     expected.run = run;
@@ -461,7 +459,7 @@ pub(crate) fn open_repair(
 
 pub(crate) fn seal_round(path: &Path, record: Record<'_>) -> Result<()> {
     let session = record.session();
-    let round = record.round();
+    let round = record.round().originating_attempt();
     let mut context = snapshot_context(session)?;
     if context.target.is_none() || round > context.attempt {
         return Err(ArtifactError::Round);
@@ -475,13 +473,16 @@ pub(crate) fn open_round(
     session: &Run<'_>,
     path: &Path,
     purpose: Purpose,
-    round: RunAttempt,
+    round: BuildRound,
 ) -> Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(fs::read(path)?);
     let (context, body) = open_context(session.key()?, &mut bytes)?;
     let mut expected = snapshot_context(session)?;
     expected.purpose = purpose;
-    if expected.target.is_none() || !expected.accepts(&context) || context.attempt != round {
+    if expected.target.is_none()
+        || !expected.accepts(&context)
+        || BuildRound::from(context.attempt) != round
+    {
         return Err(ArtifactError::SnapshotOrigin);
     }
     Ok(Zeroizing::new(body.to_vec()))
@@ -497,7 +498,7 @@ impl ReportKey {
         &self,
         mut bytes: Vec<u8>,
         purpose: Purpose,
-        repo: &str,
+        repo: &Repository,
         run: RunId,
         attempt: RunAttempt,
     ) -> Result<Zeroizing<Vec<u8>>> {
@@ -505,7 +506,7 @@ impl ReportKey {
         if context.purpose != purpose
             || context.run != run
             || context.attempt != attempt
-            || !context.repository.eq_ignore_ascii_case(repo)
+            || &context.repository != repo
         {
             return Err(ArtifactError::ReportOrigin);
         }
@@ -567,7 +568,7 @@ pub async fn run(command: Artifact, ctx: &Inputs) -> Result<()> {
             keys::import(
                 &backup,
                 publish_to
-                    .as_deref()
+                    .as_ref()
                     .zip(token.as_deref().map(String::as_str)),
             )
             .await
@@ -633,12 +634,12 @@ mod tests {
     fn context() -> Context {
         Context {
             purpose: Purpose::Diagnostic,
-            repository: "owner/ci".into(),
+            repository: "owner/ci".parse().unwrap(),
             run: 4.try_into().unwrap(),
             attempt: 2.try_into().unwrap(),
             system: Some(SystemArch::X86_64Linux),
             input: Some("private-revision".into()),
-            target: Some("owner/cache".into()),
+            target: Some("owner/cache".parse().unwrap()),
         }
     }
 
@@ -671,7 +672,7 @@ mod tests {
                 ..context()
             },
             Context {
-                repository: "another/ci".into(),
+                repository: "another/ci".parse().unwrap(),
                 ..context()
             },
             Context {

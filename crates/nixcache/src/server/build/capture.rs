@@ -4,6 +4,7 @@ use crate::server::{
     ServerCause,
     error::{BuildKind, ProxyKind},
 };
+use nixcache_core::{Repository, Timestamp};
 use std::{
     collections::{HashMap, HashSet},
     fs::{read, read_to_string, write},
@@ -19,8 +20,7 @@ use futures_util::{
 };
 use nixcache_core::json::from_slice;
 use nixcache_core::{
-    BuildReceipt, NarDigest, PathOutcome, RunAttempt, RunId, StoreHash, SystemArch,
-    timestamp::seconds_z, validate_store_path,
+    BuildReceipt, NarDigest, PathOutcome, RunAttempt, RunId, StoreHash, StorePath, SystemArch,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
@@ -65,7 +65,7 @@ pub async fn capture(
     report: &Path,
     output: &Path,
     system: SystemArch,
-    repo: &str,
+    repo: &Repository,
     ctx: &Inputs,
 ) -> Result<(), ProxyError> {
     let (Some(input), Some(run), Some(attempt)) = (ctx.input()?, ctx.run_id, ctx.run_attempt)
@@ -86,7 +86,7 @@ pub async fn capture(
             let receipt = &submission.receipt;
             let origin = &receipt.origin;
             if receipt.system != system
-                || !receipt.repo.eq_ignore_ascii_case(repo)
+                || &receipt.repo != repo
                 || origin.run_id != run
                 || origin.run_attempt != attempt
                 || submission.capture.input.as_ref() != Some(&input)
@@ -105,7 +105,11 @@ pub async fn capture(
     }
 }
 
-async fn probe(system: SystemArch, run: RunId, attempt: RunAttempt) -> Result<String, ProxyError> {
+async fn probe(
+    system: SystemArch,
+    run: RunId,
+    attempt: RunAttempt,
+) -> Result<StorePath, ProxyError> {
     // 保留平台与轮次，另加每次捕获独立的 256 位随机值，供迁移端验证确实读到了探针。
     // 随机值只写入探针正文，不能进入回执或日志。
     let mut bytes = [0; 32];
@@ -121,13 +125,12 @@ async fn probe(system: SystemArch, run: RunId, attempt: RunAttempt) -> Result<St
     )?;
     let result = checked(Command::new("nix-store").arg("--add").arg(file)).await?;
     let path = str::from_utf8(&result.stdout)?.trim();
-    validate_store_path(path)?;
-    Ok(path.to_owned())
+    Ok(StorePath::parse(path)?)
 }
 
 // 每个已选输出只展开一次。仅从本机 Store 读取已登记的路径，沿其 Nix 引用边继续。
 async fn closure(
-    mut pending: Vec<String>,
+    mut pending: Vec<StorePath>,
     failures: &Failures,
 ) -> Result<Vec<NixPathInfoItem>, ProxyError> {
     let mut paths = HashMap::new();
@@ -236,9 +239,9 @@ struct Failure {
     outside: usize,
     failed: usize,
     unproven: usize,
-    official_lookups: Vec<String>,
+    official_lookups: Vec<StorePath>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    sibling_candidates: Vec<String>,
+    sibling_candidates: Vec<StorePath>,
     missing: usize,
     rejected: usize,
     errors: Vec<Group>,
@@ -327,7 +330,7 @@ impl Failure {
 
     async fn closure(
         &mut self,
-        inputs: Vec<String>,
+        inputs: Vec<StorePath>,
         failures: &Failures,
     ) -> Result<Vec<NixPathInfoItem>, ProxyError> {
         let start = Instant::now();
@@ -355,7 +358,7 @@ struct Reconciliation {
 }
 
 // 拒绝沿反向引用传播。已上传的引用方和引用环也算受阻，每条路径只计一次。
-fn affected(paths: &[NixPathInfoItem], mut blocked: HashSet<String>) -> HashSet<String> {
+fn affected(paths: &[NixPathInfoItem], mut blocked: HashSet<StorePath>) -> HashSet<StorePath> {
     if blocked.is_empty() {
         return blocked;
     }
@@ -369,8 +372,8 @@ fn affected(paths: &[NixPathInfoItem], mut blocked: HashSet<String>) -> HashSet<
     while let Some(path) = queue.pop() {
         if let Some(users) = parents.get(&path) {
             for &user in users {
-                if blocked.insert(user.clone()) {
-                    queue.push(user.clone());
+                if blocked.insert(user.to_owned()) {
+                    queue.push(user.to_owned());
                 }
             }
         }
@@ -386,11 +389,11 @@ async fn reuse<'a>(
     index: &LiveIndex,
     report: &mut Reconciliation,
     failures: &Failures,
-) -> Result<HashMap<String, Prepared>, ProxyError> {
+) -> Result<HashMap<StorePath, Prepared>, ProxyError> {
     index.refresh_for(ExportPhase::Final).await?;
     let mut states = HashMap::new();
     for item in paths {
-        let hash = item.store_hash().ok_or(BuildError::InvalidPath)?;
+        let hash = item.store_hash().clone();
         let expected = content(item)?;
         let evidence = index.evidence(&hash).inspect_err(|&error| {
             failures.record(
@@ -403,7 +406,7 @@ async fn reuse<'a>(
         })?;
         let previous = summary.attempts.remove(&item.path);
         let mut conflict = |reason, size| {
-            let cause = Cause::reuse(reason).sizes(size, item.nar_size);
+            let cause = Cause::reuse(reason).sizes(size, item.nar_size.get());
             failures.record(ExportPhase::Final, 0, Decision::Reject, cause, &item.path);
             summary.rejected_paths.insert(item.path.clone());
         };
@@ -418,11 +421,11 @@ async fn reuse<'a>(
             }
             Some(Evidence::Isolated) | None => None,
             Some(Evidence::Private(entry)) => {
-                conflict(ServerCause::PrivateConflict, entry.nar_size);
+                conflict(ServerCause::PrivateConflict, entry.nar_size.get());
                 continue;
             }
             Some(Evidence::Official(proof)) => {
-                conflict(ServerCause::OfficialConflict, proof.nar_size);
+                conflict(ServerCause::OfficialConflict, proof.nar_size.get());
                 continue;
             }
         };
@@ -481,7 +484,7 @@ async fn reconcile_all(
     index: &LiveIndex,
     dir: &Path,
     failure: &mut Failure,
-) -> Result<HashMap<String, Prepared>, ProxyError> {
+) -> Result<HashMap<StorePath, Prepared>, ProxyError> {
     failure.stage = CaptureStage::Reuse;
     let mut report = Reconciliation {
         scope_ms: failure.scope_ms,
@@ -572,7 +575,7 @@ async fn reconcile_all(
         order.complete(id);
         match &state {
             Prepared::Private { candidate, .. } if candidate.staged => {
-                let hash = item.store_hash().ok_or(BuildError::InvalidPath)?;
+                let hash = item.store_hash().clone();
                 if roles[id] == Role::Sibling {
                     failure.sibling_candidates.push(item.path.clone());
                     report.sibling_candidates.push(hash.clone());
@@ -582,7 +585,7 @@ async fn reconcile_all(
             Prepared::Official { queried: true, .. } => {
                 // 失败平台没有回执可供对照，需要留下这次实际补齐的依赖全名。
                 failure.official_lookups.push(item.path.clone());
-                let hash = item.store_hash().ok_or(BuildError::InvalidPath)?;
+                let hash = item.store_hash().clone();
                 report.official_lookups.push(hash.clone());
                 report.remote.push(hash);
             }
@@ -609,14 +612,14 @@ async fn reconcile_all(
 
 fn collect_outcomes(
     capture: &mut Capture,
-    mut states: HashMap<String, Prepared>,
+    mut states: HashMap<StorePath, Prepared>,
     index: &LiveIndex,
     dir: &Path,
 ) -> Result<HashMap<StoreHash, PathOutcome>, ProxyError> {
     let mut baseline = HashMap::new();
     let mut outcomes = HashMap::new();
     for item in &mut capture.paths {
-        let hash = item.store_hash().ok_or(BuildError::InvalidPath)?;
+        let hash = item.store_hash().clone();
         let state = states
             .remove(&item.path)
             .ok_or(BuildError::MissingOutcome)?;
@@ -635,7 +638,7 @@ fn collect_outcomes(
                     hash.clone(),
                     Delivery {
                         archive: stored.entry.nar_digest.clone(),
-                        stored: stored.entry.narinfo_meta.file_size,
+                        stored: stored.entry.narinfo_meta.file_size.map(|size| size.get()),
                         verified: verify_private(item, &index.key).is_ok(),
                         covered,
                         served: index.delivered(&hash, &stored.entry),
@@ -761,12 +764,13 @@ async fn complete(
     let mut runtime = HashSet::new();
     let mut pending = scope.roots.iter().collect::<Vec<_>>();
     while let Some(path) = pending.pop() {
-        if runtime.insert(path.clone()) {
+        if runtime.insert(path.to_owned()) {
             pending.extend(
-                &items
+                items
                     .get(path)
                     .ok_or(BuildError::RuntimeClosure)?
-                    .references,
+                    .references
+                    .iter(),
             );
         }
     }
@@ -813,7 +817,7 @@ async fn complete(
     let receipt = BuildReceipt::new(
         system,
         uploader.repo.clone(),
-        seconds_z(UtcDateTime::now()),
+        Timestamp::seconds(UtcDateTime::now()).map_err(|e| invalid(Stage::Receipt, e.into()))?,
         Some(index.key.clone()),
         outcomes,
         active,

@@ -2,7 +2,7 @@
 use std::{sync::Arc, time::Duration};
 
 use arc_swap::ArcSwap;
-use nixcache_core::{IndexEntry, StoreHash, lookup::NarRequest};
+use nixcache_core::{IndexEntry, PublicKey, StoreHash, lookup::NarRequest};
 
 use super::{error::ProxyIndexError, live::LiveIndex};
 
@@ -75,7 +75,7 @@ impl CacheIndex {
         Ok(())
     }
 
-    pub(super) fn public_key(&self) -> &str {
+    pub(super) fn public_key(&self) -> &PublicKey {
         &self.live.key
     }
 

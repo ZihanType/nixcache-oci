@@ -102,6 +102,7 @@ pub struct MockRouterTransport {
     pub delete_requests: Arc<SegQueue<String>>,
     pub sleep_durations: Arc<SegQueue<Duration>>,
     pub get_responses: Arc<SegQueue<MockResponse>>,
+    pub manifest_responses: Arc<SegQueue<MockResponse>>,
     pub stored_blobs: Arc<SccHashMap<String, Bytes>>,
     pub stored_manifests: Arc<SccHashMap<String, (Bytes, String)>>,
     token_responses: Arc<SegQueue<MockResponse>>,
@@ -171,8 +172,10 @@ impl OciTransport for MockRouterTransport {
 
         if let Some(idx) = path.rfind("/blobs/") {
             let digest = &path[idx + 7..];
-            if self.stored_blobs.contains_sync(digest) {
-                return Ok((StatusCode::OK, HeaderMap::new()));
+            if let Some(entry) = self.stored_blobs.get_sync(digest) {
+                let mut headers = HeaderMap::new();
+                headers.insert("Content-Length", HeaderValue::from(entry.get().len()));
+                return Ok((StatusCode::OK, headers));
             }
         }
 
@@ -199,6 +202,11 @@ impl OciTransport for MockRouterTransport {
     ) -> Result<(StatusCode, HeaderMap, Bytes), TransportError> {
         self.call_count.fetch_add(1, Ordering::SeqCst);
         self.record_request("GET", url);
+        if url.contains("/manifests/")
+            && let Some(response) = self.manifest_responses.pop()
+        {
+            return Ok((response.status, response.headers, response.body));
+        }
         if let Some(response) = self.get_responses.pop() {
             return Ok((response.status, response.headers, response.body));
         }

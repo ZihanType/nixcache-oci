@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use nixcache_core::{CoreError, validate_store_path};
+use nixcache_core::{CoreError, StorePath};
 use nixcache_ghcr::{
     OciClient, OciError, ReqwestTransport, TokenError, TransportError,
     client::{ReadFailure, ReadOperation, ReadRetry},
@@ -111,14 +111,12 @@ pub(crate) enum Code {
     BuilderVerification,
     #[serde(rename = "CompressionError::Zstd")]
     CompressionZstd,
-    #[serde(rename = "CoreError::InvalidCanonicalDigest")]
-    CoreInvalidCanonicalDigest,
+    #[serde(rename = "CoreError::InvalidLedger")]
+    CoreInvalidLedger,
     #[serde(rename = "CoreError::InvalidEntry")]
     CoreInvalidEntry,
     #[serde(rename = "CoreError::InvalidIndex")]
     CoreInvalidIndex,
-    #[serde(rename = "CoreError::InvalidMerkle")]
-    CoreInvalidMerkle,
     #[serde(rename = "CoreError::InvalidReceipt")]
     CoreInvalidReceipt,
     #[serde(rename = "CoreError::InvalidShard")]
@@ -149,6 +147,8 @@ pub(crate) enum Code {
     NixExecMissingDumpStdout,
     #[serde(rename = "NixExecError::MissingMetadata")]
     NixExecMissingMetadata,
+    #[serde(rename = "NixExecError::MissingPath")]
+    NixExecMissingPath,
     #[serde(rename = "NixExecError::MissingSize")]
     NixExecMissingSize,
     #[serde(rename = "NixExecError::Path")]
@@ -491,6 +491,7 @@ impl Cause {
                     }
                     NixExecError::Path(_) => source.inner(Code::NixExecPath),
                     NixExecError::InvalidHash(_) => source.inner(Code::NixExecInvalidHash),
+                    NixExecError::MissingPath(_) => source.inner(Code::NixExecMissingPath),
                     NixExecError::MissingSize(_) => source.inner(Code::NixExecMissingSize),
                     NixExecError::MissingMetadata(_) => source.inner(Code::NixExecMissingMetadata),
                     NixExecError::ConflictingPath { .. } => {
@@ -558,9 +559,8 @@ impl Cause {
                 Code::CoreValidation
             }
             InvalidShard { .. } => Code::CoreInvalidShard,
-            InvalidMerkle { .. } => Code::CoreInvalidMerkle,
             InvalidShardSet { .. } => Code::CoreInvalidShardSet,
-            InvalidCanonicalDigest { .. } => Code::CoreInvalidCanonicalDigest,
+            InvalidLedger { .. } => Code::CoreInvalidLedger,
             LimitExceeded { .. } => Code::CoreLimitExceeded,
         };
         self.inner(kind)
@@ -671,13 +671,7 @@ impl Cause {
 
 // Nix Store 名称不超过 211 字节。只允许名称字符，不能借此写入 URL 或任意输出。
 fn sample(path: &str) -> Option<String> {
-    validate_store_path(path).ok()?;
-    let (_, name) = path.split_once('-')?;
-    (name.len() <= 211
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"+-._?=".contains(&c)))
-    .then(|| path.to_owned())
+    StorePath::parse(path).ok().map(|path| path.to_string())
 }
 
 #[derive(Serialize)]

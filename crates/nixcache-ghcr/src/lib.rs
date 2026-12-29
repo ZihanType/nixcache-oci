@@ -4,6 +4,8 @@ pub use compression::ZstdCodec;
 pub use compression_error::CompressionError;
 
 mod metadata_cache;
+mod reference;
+pub use reference::{InvalidTag, ManifestReference, OciTag};
 mod operations;
 mod tokio_reqwest;
 mod upload_journal;
@@ -34,8 +36,9 @@ pub use backend::{
     VersionId, Visibility, canonical_repository,
 };
 pub use client::{
-    BlobClient, DeletionClient, DeletionConfirmation, FetchedOciArtifact, GhcrConfig, IndexClient,
-    ManifestClient, OciClient, PackageDeletionPreview, RetentionClient, TagList,
+    BlobClient, DeletionClient, DeletionConfirmation, FetchedOciArtifact, GhcrConfig, INDEX_TAG,
+    IndexClient, ManifestClient, OciClient, PackageDeletionPreview, PreparedIndex, RawManifest,
+    RetentionClient, TagList, UploadedLedger,
 };
 pub use codec::{DEFAULT_ZSTD_COMPRESSION_LEVEL, DecodedIndex, IndexCodec};
 pub use error::{OciError, TokenError, TransportError};

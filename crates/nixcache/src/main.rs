@@ -210,7 +210,7 @@ async fn run() -> Result<(), AppError> {
                 &oci,
                 &signing,
                 ctx.public_key()?,
-                system.as_deref(),
+                system,
                 path,
                 prepare_only,
             )

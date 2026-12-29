@@ -1,4 +1,4 @@
-use crate::error::DescriptorError;
+use crate::{OciTag, error::DescriptorError};
 use std::collections::{BTreeMap, HashSet};
 
 use nixcache_core::{SystemArch, TypeError, timestamp};
@@ -13,7 +13,7 @@ pub const OCI_IMAGE_CONFIG_MEDIA_TYPE: &str = "application/vnd.oci.image.config.
 pub(crate) const NAR_MEDIA_TYPE: &str = "application/vnd.nixcache.nar.v1";
 
 /// 初始化私有缓存包时写入的固定标记。
-pub const INITIAL_MARKER: &str = "nixcache-initialized";
+pub const INITIAL_MARKER: OciTag = OciTag::literal("nixcache-initialized");
 
 /// OCI 空配置 Blob Sha256 散列常量 ("{}" 的 sha256 结果)
 pub const EMPTY_CONFIG_DIGEST: &str =
@@ -223,31 +223,69 @@ impl OciDescriptor {
     }
 }
 
-/// 强类型 OCI Image Index 规范结构体
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub struct OciImageIndex {
+#[derive(Deserialize)]
+struct IndexFields {
     #[serde(rename = "schemaVersion", deserialize_with = "schema")]
-    pub(crate) schema_version: u32,
+    schema_version: u32,
     #[serde(rename = "mediaType", deserialize_with = "index_type")]
-    pub(crate) media_type: String,
-    pub manifests: Vec<OciDescriptor>,
-    pub annotations: Option<BTreeMap<String, String>>,
+    media_type: String,
+    manifests: Vec<OciDescriptor>,
+    annotations: Option<BTreeMap<String, String>>,
 }
 
-impl Default for OciImageIndex {
-    fn default() -> Self {
-        Self::new()
+/// 所有子清单都具有唯一且一致的平台。构造和反序列化共用同一个入口。
+///
+/// ~~~compile_fail
+/// use nixcache_ghcr::{OciDescriptor, OciImageIndex};
+/// fn inject(index: &mut OciImageIndex, child: OciDescriptor) { index.manifests.push(child); }
+/// ~~~
+#[must_use]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(try_from = "IndexFields", rename_all = "camelCase")]
+pub struct OciImageIndex {
+    schema_version: u32,
+    media_type: String,
+    manifests: Vec<OciDescriptor>,
+    annotations: Option<BTreeMap<String, String>>,
+}
+
+impl TryFrom<IndexFields> for OciImageIndex {
+    type Error = OciError;
+    fn try_from(raw: IndexFields) -> Result<Self, Self::Error> {
+        let mut systems = HashSet::new();
+        for descriptor in &raw.manifests {
+            if descriptor.media_type != DescriptorMediaType::Image {
+                return Err(DescriptorError::ChildType(descriptor.digest.clone()).into());
+            }
+            let platform = descriptor.platform.as_ref().map(OciPlatform::to_system);
+            let annotation = descriptor
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.get("org.nixos.nixcache.system"))
+                .map(|name| SystemArch::parse_strict(name))
+                .transpose()?;
+            if matches!((platform, annotation), (Some(a), Some(b)) if a != b) {
+                return Err(DescriptorError::Conflict(descriptor.digest.clone()).into());
+            }
+            let system = platform
+                .or(annotation)
+                .ok_or_else(|| DescriptorError::NoPlatform(descriptor.digest.clone()))?;
+            if !systems.insert(system) {
+                return Err(DescriptorError::DuplicatePlatform(descriptor.digest.clone()).into());
+            }
+        }
+        Ok(Self {
+            schema_version: raw.schema_version,
+            media_type: raw.media_type,
+            manifests: raw.manifests,
+            annotations: raw.annotations,
+        })
     }
 }
 
 impl OciImageIndex {
-    pub fn new() -> Self {
-        Self {
-            schema_version: 2,
-            media_type: OCI_IMAGE_INDEX_MEDIA_TYPE.to_string(),
-            manifests: Vec::new(),
-            annotations: None,
-        }
+    pub fn manifests(&self) -> &[OciDescriptor] {
+        &self.manifests
     }
 
     /// 序列化为 JSON 字符串
@@ -263,46 +301,88 @@ impl OciImageIndex {
                 actual: self.manifests.len() as u64,
             });
         }
-        let mut systems = HashSet::new();
         for descriptor in &self.manifests {
             descriptor.validate_for(target, limits.max_manifest_bytes())?;
-            if descriptor.media_type != DescriptorMediaType::Image {
-                return Err(DescriptorError::ChildType(descriptor.digest.clone()).into());
-            }
-            let platform_system = descriptor.platform.as_ref().map(OciPlatform::to_system);
-            let annotation_system = descriptor
-                .annotations
-                .as_ref()
-                .and_then(|annotations| annotations.get("org.nixos.nixcache.system"))
-                .map(|system| SystemArch::parse_strict(system))
-                .transpose()?;
-            if matches!((platform_system, annotation_system), (Some(a), Some(b)) if a != b) {
-                return Err(DescriptorError::Conflict(descriptor.digest.clone()).into());
-            }
-            let system = platform_system
-                .or(annotation_system)
-                .ok_or_else(|| DescriptorError::NoPlatform(descriptor.digest.clone()))?;
-            if !systems.insert(system) {
-                return Err(DescriptorError::DuplicatePlatform(descriptor.digest.clone()).into());
-            }
         }
         Ok(())
     }
 }
 
-/// 强类型 OCI Image Manifest 规范结构体
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub struct OciImageManifest {
+#[derive(Deserialize)]
+struct ImageFields {
     #[serde(rename = "schemaVersion", deserialize_with = "schema")]
-    pub(crate) schema_version: u32,
+    schema_version: u32,
     #[serde(rename = "mediaType", deserialize_with = "manifest_type")]
-    pub(crate) media_type: String,
-    pub config: OciDescriptor,
-    pub layers: Vec<OciDescriptor>,
-    pub annotations: Option<BTreeMap<String, String>>,
+    media_type: String,
+    config: OciDescriptor,
+    layers: Vec<OciDescriptor>,
+    annotations: Option<BTreeMap<String, String>>,
+}
+
+/// OCI 允许扩展字段，缓存层限额由发起操作的客户端决定。
+#[must_use]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(try_from = "ImageFields", rename_all = "camelCase")]
+pub struct OciImageManifest {
+    schema_version: u32,
+    media_type: String,
+    config: OciDescriptor,
+    layers: Vec<OciDescriptor>,
+    annotations: Option<BTreeMap<String, String>>,
+}
+
+impl TryFrom<ImageFields> for OciImageManifest {
+    type Error = DescriptorError;
+    fn try_from(raw: ImageFields) -> Result<Self, Self::Error> {
+        if raw.config.media_type != DescriptorMediaType::Config {
+            return Err(DescriptorError::ConfigType);
+        }
+        Ok(Self {
+            schema_version: raw.schema_version,
+            media_type: raw.media_type,
+            config: raw.config,
+            layers: raw.layers,
+            annotations: raw.annotations,
+        })
+    }
 }
 
 impl OciImageManifest {
+    pub fn config(&self) -> &OciDescriptor {
+        &self.config
+    }
+    pub fn layers(&self) -> &[OciDescriptor] {
+        &self.layers
+    }
+    pub fn annotations(&self) -> Option<&BTreeMap<String, String>> {
+        self.annotations.as_ref()
+    }
+
+    pub(crate) fn managed(
+        layers: Vec<OciDescriptor>,
+        annotations: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            schema_version: 2,
+            media_type: OCI_IMAGE_MANIFEST_MEDIA_TYPE.into(),
+            config: OciDescriptor {
+                media_type: DescriptorMediaType::Config,
+                digest: ContentDigest::from_bytes(b"{}"),
+                size: EMPTY_CONFIG_SIZE,
+                platform: None,
+                annotations: None,
+            },
+            layers,
+            annotations: Some(annotations),
+        }
+    }
+
+    pub(crate) fn annotate(&mut self, key: &str, value: String) {
+        self.annotations
+            .get_or_insert_default()
+            .insert(key.to_owned(), value);
+    }
+
     /// 序列化为 JSON 字符串
     pub fn to_json_string(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(self)
@@ -326,9 +406,6 @@ impl OciImageManifest {
         }
         self.config
             .validate_for(target, limits.max_buffered_blob_bytes())?;
-        if self.config.media_type != DescriptorMediaType::Config {
-            return Err(DescriptorError::ConfigType.into());
-        }
         for layer in &self.layers {
             // NAR 清单只描述流式归档；其声明大小不能套用内存元数据的上限。
             let max_size = if layer.media_type == DescriptorMediaType::Nar {
@@ -382,14 +459,15 @@ impl OciImageManifest {
     }
 
     /// 提取第一层 Layer 的 Digest
-    pub fn first_layer_digest(&self) -> Option<&str> {
-        self.layers.first().map(|l| l.digest.as_str())
+    pub fn first_layer_digest(&self) -> Option<&ContentDigest> {
+        self.layers.first().map(|l| &l.digest)
     }
 }
 
 /// 强类型 OCI 产物清单枚举 (完整支持 Image Index 与 Image Manifest)
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(untagged)]
+#[must_use]
 pub enum OciArtifactManifest {
     Index(OciImageIndex),
     Manifest(OciImageManifest),
@@ -455,7 +533,7 @@ impl OciArtifactManifest {
 pub fn build_image_index(
     manifest_descriptors: Vec<OciDescriptor>,
     description: &str,
-) -> OciImageIndex {
+) -> Result<OciImageIndex, OciError> {
     let mut annotations = BTreeMap::new();
     annotations.insert(
         "org.opencontainers.image.created".to_string(),
@@ -466,10 +544,10 @@ pub fn build_image_index(
         description.to_string(),
     );
 
-    OciImageIndex {
+    OciImageIndex::try_from(IndexFields {
         schema_version: 2,
         media_type: OCI_IMAGE_INDEX_MEDIA_TYPE.to_string(),
         manifests: manifest_descriptors,
         annotations: Some(annotations),
-    }
+    })
 }

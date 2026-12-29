@@ -1,5 +1,5 @@
 // 从 OCI 读取接口验证跨进程副本、完整性回源及实时入口，避免只测试缓存文件本身。
-use nixcache_ghcr::RegistryCredentials;
+use nixcache_ghcr::{OciTag, RegistryCredentials};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -28,7 +28,7 @@ use wiremock::{
 fn client(server: &MockServer, directory: &Path, repo: &str) -> OciClient<ReqwestTransport> {
     OciClient::with_transport(
         &server.uri(),
-        repo,
+        &repo.parse().unwrap(),
         RegistryCredentials::new("fixture-secret").unwrap(),
         false,
         ReqwestTransport::default().with_metadata_cache(directory),
@@ -201,9 +201,9 @@ async fn nar_payloads_are_never_added_to_metadata_cache() {
 async fn mutable_entry_is_fresh_and_digest_reads_can_reuse_cached_manifests() {
     let server = MockServer::start().await;
     let directory = tempdir().unwrap();
-    let first = to_vec(&build_image_index(vec![], "first")).unwrap();
-    let second = to_vec(&build_image_index(vec![], "second")).unwrap();
-    let first_digest = ContentDigest::from_bytes(&first).to_string();
+    let first = to_vec(&build_image_index(vec![], "first").unwrap()).unwrap();
+    let second = to_vec(&build_image_index(vec![], "second").unwrap()).unwrap();
+    let first_digest = ContentDigest::from_bytes(&first);
     let changed = Arc::new(AtomicBool::new(false));
     let selected = changed.clone();
     let old = first.clone();
@@ -228,7 +228,7 @@ async fn mutable_entry_is_fresh_and_digest_reads_can_reuse_cached_manifests() {
     let old_client = client(&server, directory.path(), "test/cache");
     let old_index = old_client
         .manifests()
-        .fetch_artifact("fixture-manifest")
+        .fetch_artifact(&"fixture-manifest".parse::<OciTag>().unwrap())
         .await
         .unwrap()
         .unwrap();
@@ -236,12 +236,13 @@ async fn mutable_entry_is_fresh_and_digest_reads_can_reuse_cached_manifests() {
     let current = client(&server, directory.path(), "test/cache");
     let new_index = current
         .manifests()
-        .fetch_artifact("fixture-manifest")
+        .fetch_artifact(&"fixture-manifest".parse::<OciTag>().unwrap())
         .await
         .unwrap()
         .unwrap();
     assert_ne!(
-        new_index.digest, old_index.digest,
+        new_index.digest(),
+        old_index.digest(),
         "可变入口不能从旧副本返回"
     );
     assert_eq!(
@@ -251,8 +252,8 @@ async fn mutable_entry_is_fresh_and_digest_reads_can_reuse_cached_manifests() {
             .await
             .unwrap()
             .unwrap()
-            .digest,
-        first_digest
+            .digest(),
+        &first_digest
     );
     assert_eq!(current.transport().metadata_cache_stats().unwrap().hits, 1);
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
@@ -277,23 +278,21 @@ async fn successful_metadata_writes_warm_the_next_process_but_failed_writes_do_n
         .mount(&server)
         .await;
     Mock::given(method("PUT"))
-        .and(path_regex(".*/manifests/fixture-manifest"))
+        .and(path_regex(".*/manifests/nixcache-initialized"))
         .respond_with(ResponseTemplate::new(201))
         .mount(&server)
         .await;
     let oci = client(&server, directory.path(), "test/cache");
-    let manifest = to_vec(&build_image_index(vec![], "uploaded")).unwrap();
-    let manifest_text = String::from_utf8(manifest.clone()).unwrap();
-    oci.manifests()
-        .put("fixture-manifest", &manifest_text)
-        .await
-        .unwrap();
+    let digest = oci.manifests().initial_marker_digest().unwrap();
+    oci.manifests().write_initial_marker().await.unwrap();
     let next = client(&server, directory.path(), "test/cache");
-    next.manifests()
-        .fetch_artifact(ContentDigest::from_bytes(&manifest).as_str())
+    let uploaded = next
+        .manifests()
+        .fetch_artifact(&digest)
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(uploaded.digest(), &digest);
     assert_eq!(next.transport().metadata_cache_stats().unwrap().hits, 1);
     assert!(
         server
@@ -304,15 +303,7 @@ async fn successful_metadata_writes_warm_the_next_process_but_failed_writes_do_n
             .all(|request| request.method.as_str() != "GET")
     );
     let before = files(directory.path()).len();
-    assert!(
-        oci.manifests()
-            .put(
-                "failure",
-                &String::from_utf8(to_vec(&build_image_index(vec![], "failed")).unwrap()).unwrap()
-            )
-            .await
-            .is_err()
-    );
+    assert!(oci.manifests().set_paused(true).await.is_err());
     assert_eq!(files(directory.path()).len(), before);
 }
 
@@ -341,7 +332,7 @@ async fn disconnecting_client(
     });
     OciClient::with_transport(
         &registry,
-        "test/cache",
+        &"test/cache".parse().unwrap(),
         RegistryCredentials::anonymous(),
         false,
         transport,

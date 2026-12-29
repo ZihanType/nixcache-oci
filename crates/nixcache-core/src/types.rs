@@ -2,6 +2,7 @@ use std::{
     borrow::Borrow,
     collections::{HashMap, HashSet},
     env, fmt,
+    num::NonZeroU64,
     ops::Deref,
     str::FromStr,
 };
@@ -11,14 +12,15 @@ use strum::{EnumIter, IntoEnumIterator, VariantArray};
 use time::UtcDateTime;
 
 use crate::{
-    EntryError, IndexError, OriginMetadata, ReceiptError, ShardError,
+    Compression, ContentAddress, EntryError, IndexError, NixHash, NixSignature, OriginMetadata,
+    PublicKey, ReceiptError, Repository, ShardBlobDigest, ShardError, ShardId, ShardMerkleHash,
+    StoreBasename, StorePath, Timestamp,
     error::{CoreError, LimitTarget, TypeError, checked},
     maps::unique_hash,
     sharding::{
         calculate_shard_id, compute_merkle_root, compute_shard_merkle_hash, shard_id_to_prefix,
     },
-    signature::{fingerprint, nix32},
-    timestamp,
+    signature::fingerprint,
 };
 
 // 只提供字段的不可变借用。构造、反序列化和受控修改均须通过相同的约束。
@@ -26,6 +28,7 @@ macro_rules! readonly {
     ($name:ident, $fields:ident) => {
         #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
         #[serde(transparent)]
+        #[must_use]
         pub struct $name($fields);
 
         impl Deref for $name {
@@ -51,6 +54,7 @@ pub trait IndexValidationLimits {
 
 /// Nix 32 字符 Base32 散列值 (例如: `s66mzxpvicwk07gjbjfw9izjfa797vsw`)
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[must_use]
 pub struct StoreHash(String);
 
 impl StoreHash {
@@ -74,7 +78,7 @@ impl StoreHash {
         self.0
     }
 
-    pub fn shard_id(&self) -> u16 {
+    pub fn shard_id(&self) -> ShardId {
         calculate_shard_id(self)
     }
 }
@@ -150,6 +154,7 @@ impl<'de> Deserialize<'de> for StoreHash {
 
 /// OCI 内容寻址散列值 (例如: `sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0`)
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[must_use]
 pub struct NarDigest(String);
 
 impl NarDigest {
@@ -257,6 +262,7 @@ impl<'de> Deserialize<'de> for NarDigest {
 
 /// 系统架构强类型
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, EnumIter, VariantArray)]
+#[must_use]
 pub enum SystemArch {
     X86_64Linux,
     Aarch64Linux,
@@ -339,28 +345,40 @@ impl SystemArch {
         architecture: &str,
         variant: Option<&str>,
     ) -> Result<Self, TypeError> {
-        let os = os.trim().to_ascii_lowercase();
-        let arch = architecture.trim().to_ascii_lowercase();
-        let variant = variant.map(|v| v.trim().to_ascii_lowercase());
+        let os = os.to_ascii_lowercase();
+        let arch = architecture.to_ascii_lowercase();
+        let variant = variant.map(|v| v.to_ascii_lowercase());
 
         Ok(match (os.as_str(), arch.as_str(), variant.as_deref()) {
-            ("linux", "amd64" | "x86_64", _) => Self::X86_64Linux,
-            ("linux", "arm64" | "aarch64", _) => Self::Aarch64Linux,
-            ("darwin", "amd64" | "x86_64", _) => Self::X86_64Darwin,
-            ("darwin", "arm64" | "aarch64", _) => Self::Aarch64Darwin,
-            ("linux", "386" | "i686" | "i386", _) => Self::I686Linux,
-            ("linux", "arm", Some("v7") | Some("7")) | ("linux", "armv7l", _) => Self::Armv7lLinux,
-            ("linux", "arm", Some("v6") | Some("6")) | ("linux", "armv6l", _) => Self::Armv6lLinux,
-            ("linux", "riscv64", _) => Self::Riscv64Linux,
-            ("freebsd", "arm64" | "aarch64", _) => Self::Aarch64Freebsd,
-            ("freebsd", "amd64" | "x86_64", _) => Self::X86_64Freebsd,
-            ("freebsd", "386" | "i686" | "i386", _) => Self::I686Freebsd,
-            ("netbsd", "amd64" | "x86_64", _) => Self::X86_64Netbsd,
-            ("openbsd", "amd64" | "x86_64", _) => Self::X86_64Openbsd,
-            ("linux", "mips64le" | "mips64el", _) => Self::Mips64elLinux,
-            ("linux", "ppc64le" | "powerpc64le", _) => Self::Powerpc64leLinux,
-            ("linux", "s390x", _) => Self::S390xLinux,
-            ("wasi" | "wasip1", "wasm" | "wasm32", _) => Self::Wasm32Wasi,
+            ("linux", "amd64" | "x86_64", None | Some("v1" | "v2" | "v3" | "v4")) => {
+                Self::X86_64Linux
+            }
+            ("linux", "arm64" | "aarch64", None | Some("v8")) => Self::Aarch64Linux,
+            ("darwin", "amd64" | "x86_64", None | Some("v1" | "v2" | "v3" | "v4")) => {
+                Self::X86_64Darwin
+            }
+            ("darwin", "arm64" | "aarch64", None | Some("v8")) => Self::Aarch64Darwin,
+            ("linux", "386" | "i686" | "i386", None) => Self::I686Linux,
+            ("linux", "arm", Some("v7") | Some("7"))
+            | ("linux", "armv7l", None | Some("v7" | "7")) => Self::Armv7lLinux,
+            ("linux", "arm", Some("v6") | Some("6"))
+            | ("linux", "armv6l", None | Some("v6" | "6")) => Self::Armv6lLinux,
+            ("linux", "riscv64", None) => Self::Riscv64Linux,
+            ("freebsd", "arm64" | "aarch64", None | Some("v8")) => Self::Aarch64Freebsd,
+            ("freebsd", "amd64" | "x86_64", None | Some("v1" | "v2" | "v3" | "v4")) => {
+                Self::X86_64Freebsd
+            }
+            ("freebsd", "386" | "i686" | "i386", None) => Self::I686Freebsd,
+            ("netbsd", "amd64" | "x86_64", None | Some("v1" | "v2" | "v3" | "v4")) => {
+                Self::X86_64Netbsd
+            }
+            ("openbsd", "amd64" | "x86_64", None | Some("v1" | "v2" | "v3" | "v4")) => {
+                Self::X86_64Openbsd
+            }
+            ("linux", "mips64le" | "mips64el", None) => Self::Mips64elLinux,
+            ("linux", "ppc64le" | "powerpc64le", None) => Self::Powerpc64leLinux,
+            ("linux", "s390x", None) => Self::S390xLinux,
+            ("wasi" | "wasip1", "wasm" | "wasm32", None) => Self::Wasm32Wasi,
             _ => {
                 return Err(TypeError::UnknownSystemArch {
                     raw: format!("{os}/{arch}/{variant:?}"),
@@ -442,53 +460,7 @@ impl<'de> Deserialize<'de> for SystemArch {
 }
 
 pub fn validate_store_path(value: &str) -> Result<StoreHash, TypeError> {
-    let Some(basename) = value.strip_prefix("/nix/store/") else {
-        return Err(TypeError::InvalidStorePathFormat {
-            raw: value.to_string(),
-        });
-    };
-    if basename.is_empty() || basename.contains('/') || basename.contains('\\') {
-        return Err(TypeError::InvalidStorePathFormat {
-            raw: value.to_string(),
-        });
-    }
-    validate_store_path_basename(basename)
-}
-
-pub(crate) fn validate_store_path_basename(value: &str) -> Result<StoreHash, TypeError> {
-    let Some((hash, name)) = value.split_once('-') else {
-        return Err(TypeError::InvalidStorePathFormat {
-            raw: value.to_string(),
-        });
-    };
-    if name.is_empty()
-        || name.contains('/')
-        || name.contains('\\')
-        || name.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err(TypeError::InvalidStorePathFormat {
-            raw: value.to_string(),
-        });
-    }
-    StoreHash::parse(hash)
-}
-
-pub(crate) fn normalize_store_reference(value: &str) -> Result<String, TypeError> {
-    let basename = if value.starts_with("/nix/store/") {
-        validate_store_path(value)?;
-        value
-            .strip_prefix("/nix/store/")
-            .expect("validated StorePath prefix")
-    } else {
-        if value.contains('/') || value.contains('\\') {
-            return Err(TypeError::InvalidStorePathFormat {
-                raw: value.to_string(),
-            });
-        }
-        validate_store_path_basename(value)?;
-        value
-    };
-    Ok(basename.to_string())
+    Ok(StorePath::parse(value)?.hash().clone())
 }
 
 pub(crate) fn validate_nar_basename(value: &str) -> Result<(), TypeError> {
@@ -507,174 +479,84 @@ pub(crate) fn validate_nar_basename(value: &str) -> Result<(), TypeError> {
     Ok(())
 }
 
-pub(crate) fn validate_nix_hash(value: &str) -> Result<(), TypeError> {
-    let Some((algorithm, separator, encoded)) = value
-        .split_once(':')
-        .map(|(algorithm, encoded)| (algorithm, ':', encoded))
-        .or_else(|| {
-            value
-                .split_once('-')
-                .map(|(algorithm, encoded)| (algorithm, '-', encoded))
-        })
-    else {
-        return Err(TypeError::NixHashInvalidAlgorithm {
-            algorithm: String::new(),
-        });
-    };
-    if algorithm != "sha256" {
-        return Err(TypeError::NixHashInvalidAlgorithm {
-            algorithm: algorithm.to_string(),
-        });
-    }
-    if separator == '-' && nix32(value).is_some() {
-        return Ok(());
-    }
-    if separator == ':' && encoded.len() == 52 {
-        for (index, byte) in encoded.bytes().enumerate() {
-            if (index == 0 && byte > b'1')
-                || !matches!(
-                    byte,
-                    b'0'..=b'9'
-                        | b'a'..=b'd'
-                        | b'f'..=b'n'
-                        | b'p'..=b's'
-                        | b'v'..=b'z'
-                )
-            {
-                return Err(TypeError::NixHashInvalidChar {
-                    char: byte as char,
-                    index,
-                });
-            }
-        }
-        return Ok(());
-    }
-    if separator == ':'
-        && encoded.len() == 64
-        && encoded
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Ok(());
-    }
-    Err(TypeError::NixHashInvalidLength {
-        expected: "52 Nix base32, 64 lowercase hexadecimal, or 44 base64 characters",
-        actual: encoded.len(),
-    })
-}
-
 readonly!(NarInfoMeta, NarInfoFields);
 
-/// 构造输入，缺省可选字段不影响必填字段的校验。
-#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+/// 构造输入的每个字段均有明确的业务类型，跨字段关系在组装时检查。
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct NarInfoFields {
-    pub store_path: String,
+    pub store_path: StorePath,
     pub nar_basename: String,
-    pub compression: Option<String>,
-    pub file_hash: Option<String>,
-    pub file_size: Option<u64>,
-    pub nar_hash: String,
-    pub references: Vec<String>,
-    pub deriver: Option<String>,
-    pub signatures: Vec<String>,
-    pub ca: Option<String>,
+    pub compression: Option<Compression>,
+    pub file_hash: Option<NixHash>,
+    pub file_size: Option<NonZeroU64>,
+    pub nar_hash: NixHash,
+    pub references: Vec<StoreBasename>,
+    pub deriver: Option<StoreBasename>,
+    pub signatures: Vec<NixSignature>,
+    pub ca: Option<ContentAddress>,
 }
 
 pub(crate) fn valid_text(value: &str) -> bool {
     !value.is_empty() && value.trim() == value && !value.contains(char::is_control)
 }
 
-pub(crate) fn valid_repository(repo: &str) -> bool {
-    repo.contains('/')
-        && repo.split('/').all(|component| {
-            !matches!(component, "" | "." | "..")
-                && component
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        })
-}
-
 impl NarInfoFields {
-    pub(crate) fn checked(self) -> Result<NarInfoMeta, EntryError> {
-        self.validate()?;
-        Ok(NarInfoMeta(self))
+    pub fn new(store_path: StorePath, nar_basename: String, nar_hash: NixHash) -> Self {
+        Self {
+            store_path,
+            nar_basename,
+            nar_hash,
+            compression: None,
+            file_hash: None,
+            file_size: None,
+            references: Vec::new(),
+            deriver: None,
+            signatures: Vec::new(),
+            ca: None,
+        }
     }
 
-    fn validate(&self) -> Result<(), EntryError> {
-        let field = |field| move |source| EntryError::Field { field, source };
-        validate_store_path(&self.store_path).map_err(field("StorePath"))?;
-        validate_nar_basename(&self.nar_basename).map_err(field("URL"))?;
-        if let Some(hash) = &self.file_hash {
-            validate_nix_hash(hash).map_err(field("FileHash"))?;
+    fn validate(&self) -> Result<(), CoreError> {
+        let mut errors = Vec::new();
+        if let Err(source) = validate_nar_basename(&self.nar_basename) {
+            errors.push(CoreError::InvalidEntry {
+                details: EntryError::Url(source),
+            });
         }
-        for (key, text) in [("Compression", &self.compression), ("CA", &self.ca)] {
-            if text.as_deref().is_some_and(|value| !valid_text(value)) {
-                return Err(EntryError::Text(key));
-            }
+        if let Some(deriver) = &self.deriver
+            && !deriver.ends_with(".drv")
+        {
+            errors.push(CoreError::InvalidEntry {
+                details: EntryError::Deriver(deriver.clone()),
+            });
         }
-        if self.signatures.iter().any(|sig| !valid_text(sig)) {
-            return Err(EntryError::Text("Sig"));
-        }
-        if self.file_size == Some(0) {
-            return Err(EntryError::Size("FileSize"));
-        }
-        validate_nix_hash(&self.nar_hash).map_err(field("NarHash"))?;
-        for reference in &self.references {
-            normalize_store_reference(reference).map_err(field("References"))?;
-        }
-        if let Some(deriver) = &self.deriver {
-            let normalized = normalize_store_reference(deriver).map_err(field("Deriver"))?;
-            if !normalized.ends_with(".drv") {
-                return Err(EntryError::Deriver(deriver.clone()));
-            }
-        }
-        Ok(())
+        checked(errors)
     }
 }
 
 impl TryFrom<NarInfoFields> for NarInfoMeta {
     type Error = CoreError;
-    fn try_from(fields: NarInfoFields) -> Result<Self, Self::Error> {
-        fields
-            .checked()
-            .map_err(|details| CoreError::InvalidEntry { details })
+    fn try_from(fields: NarInfoFields) -> Result<Self, CoreError> {
+        fields.validate()?;
+        Ok(Self(fields))
     }
 }
 
 impl NarInfoMeta {
     pub fn validate_structure(&self) -> Result<(), CoreError> {
-        self.0
-            .validate()
-            .map_err(|details| CoreError::InvalidEntry { details })
+        self.0.validate()
     }
 
-    /// 从 store_path 中提取 32 字符 Nix 散列值
-    pub fn store_hash(&self) -> Option<StoreHash> {
-        validate_store_path(&self.store_path).ok()
+    pub fn store_hash(&self) -> &StoreHash {
+        self.store_path.hash()
     }
 
-    /// 提取引用中的有效 StoreHash；任何损坏引用都会传播为错误。
-    pub fn reference_hashes(&self) -> Result<Vec<StoreHash>, TypeError> {
-        self.references
-            .iter()
-            .map(|reference| {
-                let normalized = normalize_store_reference(reference)?;
-                let (hash, _) = normalized.split_once('-').ok_or_else(|| {
-                    TypeError::InvalidStorePathFormat {
-                        raw: reference.clone(),
-                    }
-                })?;
-                StoreHash::parse(hash)
-            })
-            .collect()
-    }
-
-    pub fn try_reference_hashes(&self) -> Result<Vec<StoreHash>, TypeError> {
-        self.reference_hashes()
+    pub fn reference_hashes(&self) -> Vec<StoreHash> {
+        self.references.iter().map(|r| r.hash().clone()).collect()
     }
 
     /// 渲染为标准 Nix .narinfo 文本
-    pub fn render(&self, nar_size: u64) -> String {
+    pub fn render(&self, nar_size: NonZeroU64) -> String {
         let mut lines = Vec::with_capacity(12);
         lines.push(format!("StorePath: {}", self.store_path));
         lines.push(format!("URL: nar/{}", self.nar_basename));
@@ -693,7 +575,14 @@ impl NarInfoMeta {
         lines.push(format!("NarSize: {}", nar_size));
 
         if !self.references.is_empty() {
-            lines.push(format!("References: {}", self.references.join(" ")));
+            lines.push(format!(
+                "References: {}",
+                self.references
+                    .iter()
+                    .map(StoreBasename::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
         }
         if let Some(ref drv) = self.deriver {
             lines.push(format!("Deriver: {}", drv));
@@ -712,21 +601,21 @@ impl NarInfoMeta {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NarInfoMetaWire {
-    store_path: String,
+    store_path: StorePath,
     nar_basename: String,
     #[serde(deserialize_with = "explicit_option")]
     compression: Option<String>,
     #[serde(deserialize_with = "explicit_option")]
-    file_hash: Option<String>,
+    file_hash: Option<NixHash>,
     #[serde(deserialize_with = "explicit_option")]
-    file_size: Option<u64>,
-    nar_hash: String,
+    file_size: Option<NonZeroU64>,
+    nar_hash: NixHash,
     references: Vec<String>,
     #[serde(deserialize_with = "explicit_option")]
     deriver: Option<String>,
-    signatures: Vec<String>,
+    signatures: Vec<NixSignature>,
     #[serde(deserialize_with = "explicit_option")]
-    ca: Option<String>,
+    ca: Option<ContentAddress>,
 }
 
 impl<'de> Deserialize<'de> for NarInfoMeta {
@@ -738,12 +627,28 @@ impl<'de> Deserialize<'de> for NarInfoMeta {
         Self::try_from(NarInfoFields {
             store_path: wire.store_path,
             nar_basename: wire.nar_basename,
-            compression: wire.compression,
+            compression: wire
+                .compression
+                .as_deref()
+                .map(Compression::parse)
+                .transpose()
+                .map_err(DeError::custom)?
+                .flatten(),
             file_hash: wire.file_hash,
             file_size: wire.file_size,
             nar_hash: wire.nar_hash,
-            references: wire.references,
-            deriver: wire.deriver,
+            references: wire
+                .references
+                .iter()
+                .map(|s| StoreBasename::from_reference(s))
+                .collect::<Result<_, _>>()
+                .map_err(DeError::custom)?,
+            deriver: wire
+                .deriver
+                .as_deref()
+                .map(StoreBasename::from_reference)
+                .transpose()
+                .map_err(DeError::custom)?,
             signatures: wire.signatures,
             ca: wire.ca,
         })
@@ -758,7 +663,7 @@ fn explicit_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     Option::deserialize(d)
 }
 
-fn omitted_only<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+pub(crate) fn omitted_only<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
@@ -770,16 +675,15 @@ readonly!(PathManifest, ManifestFields);
 #[non_exhaustive]
 pub struct ManifestFields {
     pub digest: NarDigest,
-    pub binding: String,
+    pub binding: NixSignature,
 }
 
 impl PathManifest {
     pub fn try_new(digest: NarDigest, binding: String) -> Result<Self, CoreError> {
-        if !valid_text(&binding) {
-            return Err(CoreError::InvalidEntry {
-                details: EntryError::Text("binding"),
-            });
-        }
+        let binding =
+            NixSignature::try_from(binding).map_err(|source| CoreError::InvalidEntry {
+                details: EntryError::Binding(source),
+            })?;
         Ok(Self(ManifestFields { digest, binding }))
     }
 }
@@ -810,8 +714,8 @@ pub struct IndexEntryFields {
     /// 强类型结构化 NarInfo 元数据
     pub narinfo_meta: NarInfoMeta,
     pub nar_digest: NarDigest,
-    pub nar_size: u64,
-    pub added: String,
+    pub nar_size: NonZeroU64,
+    pub added: Timestamp,
     pub origin: Option<OriginMetadata>,
 }
 
@@ -826,7 +730,7 @@ impl TryFrom<IndexEntryFields> for IndexEntry {
 
 impl IndexEntry {
     /// 只计算原始内容指纹。用于比较已验签的索引条目，不能据此推断签名有效。
-    pub fn fingerprint(&self) -> Option<String> {
+    pub fn fingerprint(&self) -> String {
         let meta = &self.narinfo_meta;
         fingerprint(
             &meta.store_path,
@@ -839,23 +743,14 @@ impl IndexEntry {
     pub fn validate_structure(&self) -> Result<(), CoreError> {
         let invalid = |details| CoreError::InvalidEntry { details };
         let path = &self.narinfo_meta.store_path;
-        if path
-            .split_once('-')
-            .is_none_or(|(_, name)| self.name != name)
-        {
+        if self.name != path.name() {
             return Err(invalid(EntryError::Name {
                 name: self.name.clone(),
-                path: path.clone(),
+                path: Box::new(path.clone()),
             }));
         }
         if self.system.is_none() && (self.origin.is_some() || self.manifest.is_none()) {
             return Err(invalid(EntryError::MissingSystem));
-        }
-        if self.nar_size == 0 {
-            return Err(invalid(EntryError::Size("NarSize")));
-        }
-        if timestamp::parse(&self.added).is_none() {
-            return Err(invalid(EntryError::Added(self.added.clone())));
         }
         Ok(())
     }
@@ -865,14 +760,17 @@ impl IndexEntry {
     }
 
     pub fn add_signature(&mut self, signature: String) -> Result<(), CoreError> {
+        let signature =
+            NixSignature::try_from(signature).map_err(|source| CoreError::InvalidEntry {
+                details: EntryError::Signature(source),
+            })?;
+        self.add_parsed_signature(signature)
+    }
+
+    pub fn add_parsed_signature(&mut self, signature: NixSignature) -> Result<(), CoreError> {
         if self.manifest.is_some() {
             return Err(CoreError::InvalidEntry {
                 details: EntryError::AlreadyBound,
-            });
-        }
-        if !valid_text(&signature) {
-            return Err(CoreError::InvalidEntry {
-                details: EntryError::Text("Sig"),
             });
         }
         self.0.narinfo_meta.0.signatures.push(signature);
@@ -884,9 +782,7 @@ impl IndexEntry {
         if stored.manifest.is_none()
             || self.nar_digest != stored.nar_digest
             || self.narinfo_meta.file_size != stored.narinfo_meta.file_size
-            || self
-                .fingerprint()
-                .is_none_or(|fingerprint| stored.fingerprint() != Some(fingerprint))
+            || self.fingerprint() != stored.fingerprint()
         {
             return Err(CoreError::InvalidEntry {
                 details: EntryError::ManifestMismatch,
@@ -908,7 +804,7 @@ impl IndexEntry {
     }
 
     /// 获取关联的 StoreHash
-    pub fn store_hash(&self) -> Option<StoreHash> {
+    pub fn store_hash(&self) -> &StoreHash {
         self.narinfo_meta.store_hash()
     }
 }
@@ -923,8 +819,8 @@ struct IndexEntryWire {
     system: Option<SystemArch>,
     narinfo_meta: NarInfoMeta,
     nar_digest: NarDigest,
-    nar_size: u64,
-    added: String,
+    nar_size: NonZeroU64,
+    added: Timestamp,
     #[serde(deserialize_with = "explicit_option")]
     origin: Option<OriginMetadata>,
 }
@@ -949,17 +845,32 @@ impl<'de> Deserialize<'de> for IndexEntry {
     }
 }
 
+// 空索引的公钥、空分片的 Blob 摘要在 v10 中使用空串。业务层只持有明确的缺省或已解析值。
+fn empty_string<S: Serializer, T: AsRef<str>>(value: &Option<T>, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(value.as_ref().map(AsRef::as_ref).unwrap_or_default())
+}
+fn optional_text<'de, D: Deserializer<'de>, T: FromStr<Err = TypeError>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    let text = String::deserialize(d)?;
+    if text.is_empty() {
+        Ok(None)
+    } else {
+        text.parse().map(Some).map_err(DeError::custom)
+    }
+}
 readonly!(ShardDescriptor, ShardDescriptorFields);
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ShardDescriptorFields {
     /// 分片前缀编号 (0..31)
-    pub shard_id: u16,
+    pub shard_id: ShardId,
     /// 对应的单字符 Nix Base32 前缀 (如 "0", "s")
     pub prefix: String,
     /// 该分片的数据 Blob OCI 内容寻址散列
-    pub blob_digest: String,
+    #[serde(serialize_with = "empty_string")]
+    pub blob_digest: Option<ShardBlobDigest>,
     /// 压缩后大小 (Bytes)
     pub compressed_size: u64,
     /// 解压后大小 (Bytes)
@@ -967,22 +878,19 @@ pub struct ShardDescriptorFields {
     /// 该分片包含的条目总数
     pub entry_count: usize,
     /// 该分片条目的 Merkle 散列校验值
-    pub merkle_hash: String,
+    pub merkle_hash: ShardMerkleHash,
 }
 
 impl ShardDescriptor {
     pub fn validate_structure(&self) -> Result<(), CoreError> {
         let invalid = |details| CoreError::InvalidIndex { details };
         let id = self.shard_id;
-        if id >= NUM_SHARDS as u16 {
-            return Err(invalid(IndexError::ShardId(id)));
-        }
         if self.prefix != shard_id_to_prefix(id) {
             return Err(invalid(IndexError::Prefix(id)));
         }
         if self.is_empty() {
             let expected = compute_shard_merkle_hash(id, &HashMap::new())?;
-            if !self.blob_digest.is_empty()
+            if self.blob_digest.is_some()
                 || self.compressed_size != 0
                 || self.uncompressed_size != 0
                 || self.merkle_hash != expected
@@ -990,17 +898,8 @@ impl ShardDescriptor {
                 return Err(invalid(IndexError::Empty(id)));
             }
         } else {
-            for (field, value) in [
-                ("blob_digest", &self.blob_digest),
-                ("merkle_hash", &self.merkle_hash),
-            ] {
-                if !is_sha256(value) {
-                    return Err(invalid(IndexError::Digest {
-                        id,
-                        field,
-                        actual: value.clone(),
-                    }));
-                }
+            if self.blob_digest.is_none() {
+                return Err(invalid(IndexError::MissingBlob(id)));
             }
             if self.compressed_size == 0 || self.uncompressed_size == 0 {
                 return Err(invalid(IndexError::Size(id)));
@@ -1010,12 +909,12 @@ impl ShardDescriptor {
     }
 
     /// 创建一个空的初始分片描述符
-    pub fn empty(shard_id: u16) -> Result<Self, CoreError> {
+    pub fn empty(shard_id: ShardId) -> Result<Self, CoreError> {
         let merkle_hash = compute_shard_merkle_hash(shard_id, &HashMap::new())?;
         Ok(Self(ShardDescriptorFields {
             shard_id,
             prefix: shard_id_to_prefix(shard_id),
-            blob_digest: String::new(),
+            blob_digest: None,
             compressed_size: 0,
             uncompressed_size: 0,
             entry_count: 0,
@@ -1024,21 +923,21 @@ impl ShardDescriptor {
     }
 
     pub fn new(
-        shard_id: u16,
-        blob_digest: impl Into<String>,
+        shard_id: ShardId,
+        blob_digest: ShardBlobDigest,
         compressed_size: u64,
         uncompressed_size: u64,
         entry_count: usize,
-        merkle_hash: impl Into<String>,
+        merkle_hash: ShardMerkleHash,
     ) -> Result<Self, CoreError> {
         let value = Self(ShardDescriptorFields {
             shard_id,
             prefix: shard_id_to_prefix(shard_id),
-            blob_digest: blob_digest.into(),
+            blob_digest: Some(blob_digest),
             compressed_size,
             uncompressed_size,
             entry_count,
-            merkle_hash: merkle_hash.into(),
+            merkle_hash,
         });
         value.validate_structure()?;
         Ok(value)
@@ -1052,13 +951,14 @@ impl ShardDescriptor {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ShardDescriptorWire {
-    shard_id: u16,
+    shard_id: ShardId,
     prefix: String,
-    blob_digest: String,
+    #[serde(deserialize_with = "optional_text")]
+    blob_digest: Option<ShardBlobDigest>,
     compressed_size: u64,
     uncompressed_size: u64,
     entry_count: usize,
-    merkle_hash: String,
+    merkle_hash: ShardMerkleHash,
 }
 
 impl<'de> Deserialize<'de> for ShardDescriptor {
@@ -1087,10 +987,11 @@ readonly!(CacheIndexRoot, CacheIndexRootFields);
 #[non_exhaustive]
 pub struct CacheIndexRootFields {
     pub version: u32,
-    pub repo: String,
+    pub repo: Repository,
     pub registry: String,
-    pub generated: String,
-    pub public_key: String,
+    pub generated: Timestamp,
+    #[serde(serialize_with = "empty_string")]
+    pub public_key: Option<PublicKey>,
     /// 32 个分片描述符列表
     pub shards: Vec<ShardDescriptor>,
     /// 全局 Merkle 根摘要
@@ -1100,11 +1001,17 @@ pub struct CacheIndexRootFields {
 impl CacheIndexRoot {
     /// 创建一个全新的 Schema v10 全局分片索引根目录 (包含 32 个空分片描述符)
     pub fn new(repo: impl Into<String>, registry: impl Into<String>) -> Result<Self, CoreError> {
+        Self::for_repository(Repository::try_from(repo.into())?, registry)
+    }
+
+    pub fn for_repository(
+        repo: Repository,
+        registry: impl Into<String>,
+    ) -> Result<Self, CoreError> {
         let mut shards = Vec::with_capacity(NUM_SHARDS);
-        for id in 0..NUM_SHARDS {
+        for id in ShardId::all() {
             shards.push(
-                ShardDescriptor::empty(id as u16)
-                    .expect("the fixed v10 shard range must always be valid"),
+                ShardDescriptor::empty(id).expect("the fixed v10 shard range must always be valid"),
             );
         }
         let merkle_root = compute_merkle_root(&shards)
@@ -1112,10 +1019,10 @@ impl CacheIndexRoot {
 
         let root = Self(CacheIndexRootFields {
             version: SCHEMA_VERSION_V10,
-            repo: repo.into(),
+            repo,
             registry: registry.into(),
-            generated: timestamp::seconds_z(UtcDateTime::now()),
-            public_key: String::new(),
+            generated: Timestamp::seconds(UtcDateTime::now())?,
+            public_key: None,
             shards,
             merkle_root,
         });
@@ -1126,12 +1033,12 @@ impl CacheIndexRoot {
     /// 根据 StoreHash 快速定位其所属分片的描述符
     pub fn find_shard(&self, hash: &StoreHash) -> Option<&ShardDescriptor> {
         let shard_id = calculate_shard_id(hash);
-        self.shards.get(shard_id as usize)
+        self.shards.get(usize::from(shard_id))
     }
 
     /// 根据分片 ID (0..31) 获取描述符
-    pub fn find_shard_by_id(&self, shard_id: u16) -> Option<&ShardDescriptor> {
-        self.shards.get(shard_id as usize)
+    pub fn find_shard_by_id(&self, shard_id: ShardId) -> Option<&ShardDescriptor> {
+        self.shards.get(usize::from(shard_id))
     }
 
     pub fn total_entries(&self) -> usize {
@@ -1140,6 +1047,11 @@ impl CacheIndexRoot {
 
     /// 替换描述符时同步更新根摘要，失败时保留原索引。
     pub fn replace_shard(&mut self, descriptor: ShardDescriptor) -> Result<(), CoreError> {
+        if self.public_key.is_none() && !descriptor.is_empty() {
+            return Err(CoreError::InvalidIndex {
+                details: IndexError::PublicKey,
+            });
+        }
         let mut shards = self.shards.clone();
         let index = usize::from(descriptor.shard_id);
         shards[index] = descriptor;
@@ -1149,20 +1061,9 @@ impl CacheIndexRoot {
         Ok(())
     }
 
-    pub fn set_publication(&mut self, generated: String, key: String) -> Result<(), CoreError> {
-        if timestamp::parse(&generated).is_none() {
-            return Err(CoreError::InvalidIndex {
-                details: IndexError::Generated(generated),
-            });
-        }
-        if !valid_text(&key) {
-            return Err(CoreError::InvalidIndex {
-                details: IndexError::PublicKey,
-            });
-        }
+    pub fn set_publication(&mut self, generated: Timestamp, key: PublicKey) {
         self.0.generated = generated;
-        self.0.public_key = key;
-        Ok(())
+        self.0.public_key = Some(key);
     }
 
     fn check_count(shards: &[ShardDescriptor]) -> Result<(), CoreError> {
@@ -1191,13 +1092,10 @@ impl CacheIndexRoot {
                 actual: self.version,
             }));
         }
-        if !valid_repository(&self.repo) || !valid_text(&self.registry) {
+        if !valid_text(&self.registry) {
             return Err(invalid(IndexError::Target));
         }
-        if timestamp::parse(&self.generated).is_none() {
-            return Err(invalid(IndexError::Generated(self.generated.clone())));
-        }
-        if !self.public_key.is_empty() && !valid_text(&self.public_key) {
+        if self.public_key.is_none() && self.shards.iter().any(|shard| !shard.is_empty()) {
             return Err(invalid(IndexError::PublicKey));
         }
         if self.shards.len() != NUM_SHARDS {
@@ -1264,10 +1162,11 @@ impl CacheIndexRoot {
 #[serde(deny_unknown_fields)]
 struct CacheIndexRootWire {
     version: u32,
-    repo: String,
+    repo: Repository,
     registry: String,
-    generated: String,
-    public_key: String,
+    generated: Timestamp,
+    #[serde(deserialize_with = "optional_text")]
+    public_key: Option<PublicKey>,
     shards: Vec<ShardDescriptor>,
     merkle_root: String,
 }
@@ -1298,18 +1197,13 @@ readonly!(ShardDataPayload, ShardDataPayloadFields);
 #[non_exhaustive]
 pub struct ShardDataPayloadFields {
     pub version: u32,
-    pub shard_id: u16,
+    pub shard_id: ShardId,
     pub prefix: String,
     pub entries: HashMap<StoreHash, IndexEntry>,
 }
 
 impl ShardDataPayload {
-    pub fn new(shard_id: u16) -> Result<Self, CoreError> {
-        if shard_id >= NUM_SHARDS as u16 {
-            return Err(CoreError::InvalidShard {
-                details: ShardError::Id(shard_id),
-            });
-        }
+    pub fn new(shard_id: ShardId) -> Result<Self, CoreError> {
         Ok(Self(ShardDataPayloadFields {
             version: SCHEMA_VERSION_V10,
             shard_id,
@@ -1319,7 +1213,7 @@ impl ShardDataPayload {
     }
 
     pub fn with_entries(
-        shard_id: u16,
+        shard_id: ShardId,
         entries: HashMap<StoreHash, IndexEntry>,
     ) -> Result<Self, CoreError> {
         let mut payload = Self::new(shard_id)?;
@@ -1328,7 +1222,7 @@ impl ShardDataPayload {
         Ok(payload)
     }
 
-    pub fn compute_merkle_hash(&self) -> Result<String, CoreError> {
+    pub fn compute_merkle_hash(&self) -> Result<ShardMerkleHash, CoreError> {
         compute_shard_merkle_hash(self.shard_id, &self.entries)
     }
 
@@ -1349,9 +1243,6 @@ impl ShardDataPayload {
             }));
         }
         let id = self.shard_id;
-        if id >= NUM_SHARDS as u16 {
-            return Err(invalid(ShardError::Id(id)));
-        }
         if self.prefix != shard_id_to_prefix(id) {
             return Err(invalid(ShardError::Prefix(id)));
         }
@@ -1363,10 +1254,10 @@ impl ShardDataPayload {
                     id,
                 }));
             }
-            if entry.store_hash().as_ref() != Some(hash) {
+            if entry.store_hash() != hash {
                 errors.push(invalid(ShardError::Path {
                     hash: hash.clone(),
-                    path: entry.narinfo_meta.store_path.clone(),
+                    path: Box::new(entry.narinfo_meta.store_path.clone()),
                 }));
             }
         }
@@ -1379,7 +1270,7 @@ impl ShardDataPayload {
 
     pub fn validate_for<L: IndexValidationLimits>(
         &self,
-        shard_id: u16,
+        shard_id: ShardId,
         limits: &L,
     ) -> Result<(), CoreError> {
         self.validate_structure()?;
@@ -1400,23 +1291,23 @@ impl ShardDataPayload {
             });
         }
         for entry in self.entries.values() {
-            if entry.nar_size > limits.max_nar_size() {
+            if entry.nar_size.get() > limits.max_nar_size() {
                 errors.push(CoreError::LimitExceeded {
-                    target: LimitTarget::NarSize(entry.narinfo_meta.store_path.clone()),
+                    target: LimitTarget::NarSize(Box::new(entry.narinfo_meta.store_path.clone())),
                     limit: limits.max_nar_size(),
-                    actual: entry.nar_size,
+                    actual: entry.nar_size.get(),
                 });
             }
         }
         checked(errors)
     }
 
-    pub fn validate_merkle_hash(&self, expected: &str) -> Result<(), CoreError> {
+    pub fn validate_merkle_hash(&self, expected: &ShardMerkleHash) -> Result<(), CoreError> {
         let actual = self.compute_merkle_hash()?;
-        if actual != expected {
+        if &actual != expected {
             return Err(CoreError::InvalidShard {
                 details: ShardError::Merkle {
-                    expected: expected.to_string(),
+                    expected: expected.clone(),
                     actual,
                 },
             });
@@ -1429,7 +1320,7 @@ impl ShardDataPayload {
 #[serde(deny_unknown_fields)]
 struct ShardDataPayloadWire {
     version: u32,
-    shard_id: u16,
+    shard_id: ShardId,
     prefix: String,
     #[serde(deserialize_with = "unique_hash")]
     entries: HashMap<StoreHash, IndexEntry>,
@@ -1450,14 +1341,6 @@ impl<'de> Deserialize<'de> for ShardDataPayload {
         value.validate_structure().map_err(DeError::custom)?;
         Ok(value)
     }
-}
-
-fn is_sha256(value: &str) -> bool {
-    value.len() == 71
-        && value.starts_with("sha256:")
-        && value[7..]
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// 每个捕获路径恰有一种处理结果。只有新上传的路径携带新索引条目。
@@ -1481,10 +1364,10 @@ readonly!(BuildReceipt, BuildReceiptFields);
 pub struct BuildReceiptFields {
     pub version: u32,
     pub system: SystemArch,
-    pub repo: String,
+    pub repo: Repository,
     pub origin: OriginMetadata,
-    pub timestamp: String,
-    pub public_key: Option<String>,
+    pub timestamp: Timestamp,
+    pub public_key: Option<PublicKey>,
     pub outcomes: HashMap<StoreHash, PathOutcome>,
     pub active_gc_roots: Vec<StoreHash>,
 }
@@ -1492,9 +1375,9 @@ pub struct BuildReceiptFields {
 impl BuildReceipt {
     pub fn new(
         system: SystemArch,
-        repo: String,
-        timestamp: String,
-        public_key: Option<String>,
+        repo: Repository,
+        timestamp: Timestamp,
+        public_key: Option<PublicKey>,
         outcomes: HashMap<StoreHash, PathOutcome>,
         active_gc_roots: Vec<StoreHash>,
         origin: OriginMetadata,
@@ -1522,19 +1405,6 @@ impl BuildReceipt {
             }));
         }
         let mut errors = Vec::new();
-        if !valid_repository(&self.repo) {
-            errors.push(invalid(ReceiptError::Repository));
-        }
-        if timestamp::parse(&self.timestamp).is_none() {
-            errors.push(invalid(ReceiptError::Timestamp(self.timestamp.clone())));
-        }
-        if self
-            .public_key
-            .as_deref()
-            .is_some_and(|key| !valid_text(key))
-        {
-            errors.push(invalid(ReceiptError::PublicKey));
-        }
         let mut roots = HashSet::new();
         for hash in &self.active_gc_roots {
             if !roots.insert(hash) || !self.outcomes.contains_key(hash) {
@@ -1555,10 +1425,10 @@ impl BuildReceipt {
             if entry.system != Some(self.system) {
                 errors.push(invalid(ReceiptError::System(hash.clone())));
             }
-            if entry.store_hash().as_ref() != Some(hash) {
+            if entry.store_hash() != hash {
                 errors.push(invalid(ReceiptError::Path {
                     hash: hash.clone(),
-                    path: entry.narinfo_meta.store_path.clone(),
+                    path: Box::new(entry.narinfo_meta.store_path.clone()),
                 }));
             }
         }
@@ -1571,11 +1441,11 @@ impl BuildReceipt {
 struct BuildReceiptWire {
     version: u32,
     system: SystemArch,
-    repo: String,
+    repo: Repository,
     origin: OriginMetadata,
-    timestamp: String,
+    timestamp: Timestamp,
     #[serde(deserialize_with = "explicit_option")]
-    public_key: Option<String>,
+    public_key: Option<PublicKey>,
     #[serde(deserialize_with = "unique_hash")]
     outcomes: HashMap<StoreHash, PathOutcome>,
     active_gc_roots: Vec<StoreHash>,

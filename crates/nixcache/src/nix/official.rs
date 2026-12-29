@@ -1,9 +1,9 @@
 //! 捕获时只向官方缓存发送候选路径的哈希。保留可离线复验的签名，不下载 NAR。
+use nixcache_core::PublicKey;
 use std::time::Duration;
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use nixcache_core::{
-    NarInfo, StoreHash,
+    NarInfo, NixSignature, StoreHash,
     metadata::{OfficialEvidence, OfficialEvidenceFields},
     signature::OFFICIAL_KEY,
 };
@@ -20,23 +20,15 @@ use crate::{
 // narinfo 是短文本，限制为 1 MiB，兼顾大型引用列表和异常响应的内存上限。
 const MAX_NARINFO_BYTES: usize = 1024 * 1024;
 
-fn only_third_party(item: &NixPathInfoItem, own_key: Option<&str>) -> bool {
-    let own = own_key
-        .and_then(|key| key.split_once(':'))
-        .map(|(name, _)| name);
-    let official = OFFICIAL_KEY.split_once(':').unwrap().0;
-    // 第三方签名仅决定能否发起查询。Ed25519 签名长度为 64 字节，不能凭名字免上传。
+fn only_third_party(item: &NixPathInfoItem, own_key: Option<&PublicKey>) -> bool {
+    let own = own_key.map(PublicKey::name);
+    let official = OFFICIAL_KEY.name();
+    // 第三方签名只决定能否发起查询。签名结构已在读取时解析，不能凭名字免上传。
     !item.signatures.is_empty()
-        && item.signatures.iter().all(|s| {
-            s.split_once(':').is_some_and(|(name, encoded)| {
-                !name.is_empty()
-                    && Some(name) != own
-                    && name != official
-                    && STANDARD
-                        .decode(encoded)
-                        .is_ok_and(|bytes| bytes.len() == 64)
-            })
-        })
+        && item
+            .signatures
+            .iter()
+            .all(|s| Some(s.name()) != own && s.name() != official)
 }
 
 // 只保留可用于诊断的分类。原始网络错误、响应头和正文不得传给日志或回执。
@@ -147,7 +139,7 @@ pub(crate) async fn required(
 }
 
 fn verified(info: &NarInfo, hash: &StoreHash) -> Result<OfficialEvidence, LookupError> {
-    if info.store_hash().as_ref() != Some(hash) {
+    if info.store_hash() != hash {
         return Err(LookupError::Hash);
     }
     let message = fingerprint(
@@ -185,11 +177,11 @@ pub(crate) fn origin() -> Option<String> {
 }
 
 /// 图内仅第三方签名的路径才查询官方缓存。已验签的不同内容也要交给捕获端核对。
-pub(crate) async fn evidence(item: &NixPathInfoItem, key: &str) -> Option<OfficialEvidence> {
+pub(crate) async fn evidence(item: &NixPathInfoItem, key: &PublicKey) -> Option<OfficialEvidence> {
     query(item, key, &origin()?).await
 }
 
-fn proof(item: &NixPathInfoItem, signature: &str) -> Option<OfficialEvidence> {
+fn proof(item: &NixPathInfoItem, signature: &NixSignature) -> Option<OfficialEvidence> {
     OfficialEvidence::try_from(OfficialEvidenceFields {
         store_path: item.path.clone(),
         nar_hash: item.nar_hash.clone(),
@@ -207,13 +199,11 @@ pub(crate) fn local(item: &NixPathInfoItem, expected: &str) -> Option<OfficialEv
 
 /// 同名签名无法用于免传时，区分本机没有官方签名和已有签名验签失败。
 pub(crate) fn claims_official(item: &NixPathInfoItem) -> bool {
-    let name = OFFICIAL_KEY.split_once(':').unwrap().0;
-    item.signatures
-        .iter()
-        .any(|s| s.split_once(':').is_some_and(|(key, _)| key == name))
+    let name = OFFICIAL_KEY.name();
+    item.signatures.iter().any(|s| s.name() == name)
 }
 
-async fn query(item: &NixPathInfoItem, key: &str, base: &str) -> Option<OfficialEvidence> {
+async fn query(item: &NixPathInfoItem, key: &PublicKey, base: &str) -> Option<OfficialEvidence> {
     let expected = content(item).ok()?;
     if let Some(evidence) = local(item, &expected) {
         return Some(evidence);
@@ -222,9 +212,9 @@ async fn query(item: &NixPathInfoItem, key: &str, base: &str) -> Option<Official
         return None;
     }
     let client = client().ok()?;
-    let hash = item.store_hash()?;
-    let info = fetch(&client, base, &hash).await?;
-    let evidence = verified(&info, &hash).ok()?;
+    let hash = item.store_hash();
+    let info = fetch(&client, base, hash).await?;
+    let evidence = verified(&info, hash).ok()?;
     if evidence.verify()?.1 == expected {
         return proof(item, &evidence.signature);
     }
@@ -234,6 +224,7 @@ async fn query(item: &NixPathInfoItem, key: &str, base: &str) -> Option<Official
 #[cfg(test)]
 mod tests {
     use crate::nix::filter::NixPathInfoFields;
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
     use super::*;
@@ -247,13 +238,15 @@ mod tests {
             path: info.store_path.clone(),
             nar_hash: info.nar_hash.clone(),
             nar_size: info.nar_size,
-            references: info
-                .references
-                .iter()
-                .map(|r| format!("/nix/store/{r}"))
-                .collect(),
-            signatures: vec![format!("third-party:{}", STANDARD.encode([0; 64]))],
-            ..Default::default()
+            references: info.references.iter().map(|r| r.to_path()).collect(),
+            signatures: vec![
+                format!("third-party:{}", STANDARD.encode([0; 64]))
+                    .parse()
+                    .unwrap(),
+            ],
+            ca: None,
+            deriver: None,
+            registration_time: None,
         })
         .unwrap()
     }
@@ -266,18 +259,54 @@ mod tests {
             .mount(&server)
             .await;
         let item = candidate();
-        let proof = query(&item, "owner:public", &server.uri()).await.unwrap();
+        let proof = query(
+            &item,
+            &"owner:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                .parse()
+                .unwrap(),
+            &server.uri(),
+        )
+        .await
+        .unwrap();
         assert_eq!(proof.verify().unwrap().1, content(&item).unwrap());
         let mut other = item.clone().into_fields();
-        other.nar_size += 1;
+        other.nar_size = other.nar_size.checked_add(1).unwrap();
         let other = NixPathInfoItem::try_from(other).unwrap();
-        let conflict = query(&other, "owner:public", &server.uri()).await.unwrap();
+        let conflict = query(
+            &other,
+            &"owner:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                .parse()
+                .unwrap(),
+            &server.uri(),
+        )
+        .await
+        .unwrap();
         assert_ne!(conflict.verify().unwrap().1, content(&other).unwrap());
         let mut known = item;
         known.set_signatures(vec![proof.signature.clone()]);
-        assert!(query(&known, "owner:public", &server.uri()).await.is_some());
+        assert!(
+            query(
+                &known,
+                &"owner:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                    .parse()
+                    .unwrap(),
+                &server.uri()
+            )
+            .await
+            .is_some()
+        );
         known.set_signatures(vec![]);
-        assert!(query(&known, "owner:public", &server.uri()).await.is_none());
+        assert!(
+            query(
+                &known,
+                &"owner:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                    .parse()
+                    .unwrap(),
+                &server.uri()
+            )
+            .await
+            .is_none()
+        );
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 2);
         assert!(
@@ -307,7 +336,17 @@ mod tests {
                 .up_to_n_times(1)
                 .mount(&server)
                 .await;
-            assert!(query(&candidate(), "owner:public", &url).await.is_none());
+            assert!(
+                query(
+                    &candidate(),
+                    &"owner:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                        .parse()
+                        .unwrap(),
+                    &url
+                )
+                .await
+                .is_none()
+            );
         }
         assert_eq!(server.received_requests().await.unwrap().len(), count);
     }

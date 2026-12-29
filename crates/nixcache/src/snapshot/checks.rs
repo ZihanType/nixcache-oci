@@ -1,4 +1,5 @@
 //! 同一正文的 HEAD 和受控清单的 GET 互不替代。只有明确的缺失能作为后续复核依据。
+use nixcache_core::PublicKey;
 use std::{
     collections::{BTreeMap, HashSet},
     convert::Infallible,
@@ -8,10 +9,12 @@ use std::{
 
 use super::{Faults, Level, Stats, WorkflowError};
 use futures_util::{StreamExt, stream};
-use nixcache_core::{FrozenAt, IndexEntry, NarDigest, RunAttempt, RunId, StoreHash};
+use nixcache_core::{
+    BuildRound, FrozenAt, IndexEntry, NarDigest, Repository, RunId, SnapshotId, StoreHash,
+};
 use nixcache_ghcr::{
     CompressionError as ZstdError, ContentDigest, OciClient, OciError, ReqwestTransport,
-    TokenError, TransportError, canonical_repository,
+    TokenError, TransportError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::to_string;
@@ -39,7 +42,6 @@ impl TryFrom<&IndexEntry> for ManagedArchive {
             compressed_size: entry
                 .narinfo_meta
                 .file_size
-                .and_then(NonZeroU64::new)
                 .ok_or(WorkflowError::MissingSize)?,
             manifest_digest: entry
                 .manifest
@@ -239,76 +241,42 @@ impl Fault {
 
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "IdentityWire")]
-pub(super) struct Identity {
-    repo: String,
-    run: RunId,
-    round: RunAttempt,
-    snapshot_digest: String,
-    frozen_at: FrozenAt,
-    level: Level,
-}
-
-#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct IdentityWire {
-    repo: String,
+pub(super) struct Identity {
+    repo: Repository,
     run: RunId,
-    round: RunAttempt,
-    snapshot_digest: String,
+    round: BuildRound,
+    snapshot_digest: SnapshotId,
     frozen_at: FrozenAt,
     level: Level,
-}
-
-impl TryFrom<IdentityWire> for Identity {
-    type Error = WorkflowError;
-    fn try_from(w: IdentityWire) -> Result<Self, Self::Error> {
-        Self::try_new(
-            w.repo,
-            w.run,
-            w.round,
-            w.snapshot_digest,
-            w.frozen_at,
-            w.level,
-        )
-    }
 }
 
 impl Identity {
-    pub(super) fn try_new(
-        repo: String,
+    pub(super) fn new(
+        repo: Repository,
         run: RunId,
-        round: RunAttempt,
-        snapshot_digest: String,
+        round: BuildRound,
+        snapshot_digest: SnapshotId,
         frozen_at: FrozenAt,
         level: Level,
-    ) -> Result<Self, WorkflowError> {
-        let repo = canonical_repository(&repo)?;
-        // 与构建身份相同，快照标识是原文 SHA-256 的小写十六进制表示。
-        if snapshot_digest.len() != 64
-            || snapshot_digest
-                .bytes()
-                .any(|b| !b.is_ascii_hexdigit() || b.is_ascii_uppercase())
-        {
-            return Err(WorkflowError::SnapshotIdentity);
-        }
-        Ok(Self {
+    ) -> Self {
+        Self {
             repo,
             run,
             round,
             snapshot_digest,
             frozen_at,
             level,
-        })
+        }
     }
 
     pub(super) fn run(&self) -> RunId {
         self.run
     }
-    pub(super) fn round(&self) -> RunAttempt {
+    pub(super) fn round(&self) -> BuildRound {
         self.round
     }
-    pub(super) fn digest(&self) -> &String {
+    pub(super) fn digest(&self) -> &SnapshotId {
         &self.snapshot_digest
     }
     pub(super) fn frozen_at(&self) -> FrozenAt {
@@ -399,7 +367,7 @@ impl ManagedArchive {
         &self,
         oci: &Registry,
         hash: &StoreHash,
-        key: &str,
+        key: &PublicKey,
     ) -> Manifest {
         match oci
             .paths()
@@ -432,7 +400,7 @@ impl Inspection {
     pub(super) async fn inspect(
         identity: Identity,
         oci: &Registry,
-        key: &str,
+        key: &PublicKey,
         archives: &BTreeMap<StoreHash, ManagedArchive>,
         stats: &mut Stats,
     ) -> Self {
@@ -609,15 +577,14 @@ mod tests {
             downloads: Vec::new(),
         };
         Inspection {
-            identity: Identity::try_new(
-                "owner/cache".into(),
+            identity: Identity::new(
+                "owner/cache".parse().unwrap(),
                 7.try_into().unwrap(),
                 1.try_into().unwrap(),
-                "f".repeat(64),
+                "f".repeat(64).parse().unwrap(),
                 1.try_into().unwrap(),
                 Level::Full,
-            )
-            .unwrap(),
+            ),
             observations: BTreeMap::from([(hash, observation)]),
         }
     }

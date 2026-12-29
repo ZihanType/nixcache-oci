@@ -2,6 +2,7 @@
 use crate::fixtures;
 
 use clap::Args;
+use nixcache_core::Repository;
 use nixcache_ghcr::{OciError, RegistryCredentials, canonical_repository};
 
 #[cfg(not(feature = "test-ghcr"))]
@@ -12,26 +13,24 @@ use crate::options::{AuthTokenArgs, CliError};
 #[derive(Args, Debug, Clone)]
 pub struct OciTargetArgs {
     #[arg(long, value_parser=canonical_repository, help = "GitHub repository (owner/repo)")]
-    repo: String,
+    repo: Repository,
 }
 
 impl OciTargetArgs {
-    pub(crate) fn from_target(target: Option<&str>) -> Result<Self, CliError> {
+    pub(crate) fn from_target(target: Option<&Repository>) -> Result<Self, CliError> {
         let raw = target.ok_or(OciError::InvalidRepository)?;
-        Ok(Self {
-            repo: canonical_repository(raw)?,
-        })
+        Ok(Self { repo: raw.clone() })
     }
 
     pub fn authenticated(
         &self,
         auth: &AuthTokenArgs,
-    ) -> Result<(String, String, RegistryCredentials), CliError> {
+    ) -> Result<(Repository, String, RegistryCredentials), CliError> {
         let (repo, registry) = self.resolve()?;
         Ok((repo, registry, auth.resolve_credentials()?))
     }
 
-    pub fn resolve(&self) -> Result<(String, String), CliError> {
+    pub fn resolve(&self) -> Result<(Repository, String), CliError> {
         Ok((self.repo.clone(), registry_host()?))
     }
 }
@@ -58,10 +57,11 @@ mod tests {
     fn resolves_github_repository() {
         #[cfg(not(feature = "test-ghcr"))]
         {
-            let args = OciTargetArgs::from_target(Some("Team/Nix-Cache")).unwrap();
+            let args =
+                OciTargetArgs::from_target(Some(&"Team/Nix-Cache".parse().unwrap())).unwrap();
             assert_eq!(
                 args.resolve().unwrap(),
-                ("team/nix-cache".into(), "ghcr.io".into())
+                ("team/nix-cache".parse().unwrap(), "ghcr.io".into())
             );
         }
         assert!(OciTargetArgs::from_target(None).is_err());
@@ -75,7 +75,7 @@ mod tests {
             "team/name?tag",
             "team/..",
         ] {
-            assert!(OciTargetArgs::from_target(Some(repo)).is_err());
+            assert!(super::canonical_repository(repo).is_err());
         }
     }
 }

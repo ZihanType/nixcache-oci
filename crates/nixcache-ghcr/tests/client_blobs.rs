@@ -13,7 +13,7 @@ async fn ghcr_upload_uses_two_step_put_and_reuses_existing_blob() {
     let transport = MockRouterTransport::default();
     let client = OciClient::with_transport(
         "ghcr.io",
-        "test/repo",
+        &"test/repo".parse().unwrap(),
         RegistryCredentials::new("token123").unwrap(),
         true,
         transport,
@@ -142,7 +142,7 @@ async fn buffered_and_streamed_blob_reads_reject_digest_tampering() {
     );
     let client = OciClient::with_transport(
         "ghcr.io",
-        "test/repo",
+        &"test/repo".parse().unwrap(),
         RegistryCredentials::anonymous(),
         false,
         transport,
@@ -166,7 +166,7 @@ async fn buffered_and_streamed_blob_reads_reject_digest_tampering() {
     );
     let stream_client = OciClient::with_transport(
         "ghcr.io",
-        "test/repo",
+        &"test/repo".parse().unwrap(),
         RegistryCredentials::anonymous(),
         false,
         stream_transport,
@@ -203,7 +203,7 @@ async fn buffered_blob_reads_use_configured_limits() {
     );
     let client = OciClient::with_transport(
         "ghcr.io",
-        "test/repo",
+        &"test/repo".parse().unwrap(),
         RegistryCredentials::anonymous(),
         false,
         transport,
@@ -229,7 +229,7 @@ async fn incomplete_stream_is_never_sent_and_failed_put_aborts_its_session() {
     let transport = MockRouterTransport::default();
     let client = OciClient::with_transport(
         "ghcr.io",
-        "team/repo",
+        &"team/repo".parse().unwrap(),
         RegistryCredentials::anonymous(),
         true,
         transport.clone(),

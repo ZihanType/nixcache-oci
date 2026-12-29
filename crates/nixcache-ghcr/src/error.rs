@@ -10,12 +10,12 @@ use http::{
     header::{InvalidHeaderValue, ToStrError},
 };
 use nixcache_core::json::JsonError;
-use nixcache_core::{CoreError, TypeError};
+use nixcache_core::{CoreError, Repository, TypeError};
 use rmp_serde::{decode::Error as DecodeError, encode::Error as EncodeError};
 use thiserror::Error;
 
 use crate::{
-    CompressionError, ContentDigest,
+    CompressionError, ContentDigest, OciTag,
     backend::{
         RegistryEndpointError,
         ghcr::{PackageError, PackageRequestError},
@@ -157,8 +157,12 @@ pub enum DescriptorError {
     Range,
     #[error("HEAD {0} 未返回 Content-Length")]
     MissingLength(ContentDigest),
+    #[error("HEAD {0} 未返回清单摘要")]
+    MissingDigest(OciTag),
     #[error("expected a committed v10 global index and ledger")]
     IndexLayers,
+    #[error("生产清单缺少可表示的创建时间")]
+    IndexCreated,
     #[error("invalid ledger layer")]
     Ledger,
     #[error("缓存包初始化标记与固定空清单不匹配")]
@@ -369,7 +373,7 @@ pub enum OciError {
 
     #[error("Deletion verification failed for '{target}': {details}")]
     DeletionVerificationFailed {
-        target: String,
+        target: Repository,
         #[source]
         details: DeletionError,
     },
@@ -378,8 +382,8 @@ pub enum OciError {
         "Tag pagination failed for repository '{repository}' at cursor {cursor:?} after {pages_fetched} page(s) and {collected_tags} tag(s): {details}"
     )]
     PaginationFailed {
-        repository: String,
-        cursor: Option<String>,
+        repository: Repository,
+        cursor: Option<OciTag>,
         pages_fetched: usize,
         collected_tags: usize,
         #[source]
@@ -418,11 +422,11 @@ pub enum OciError {
     #[error("Manifest fetch failed with HTTP {0}")]
     ManifestFetchFailed(StatusCode),
 
-    #[error("无法确认全局索引 {tag} 的提交，预期摘要 {expected}，实际读取 {actual}")]
+    #[error("无法确认清单 {tag} 的提交，预期摘要 {expected}，实际读取 {}", .actual.as_ref().map(ContentDigest::as_str).unwrap_or("标签不存在"))]
     IndexNotVisible {
-        tag: String,
-        expected: String,
-        actual: String,
+        tag: OciTag,
+        expected: ContentDigest,
+        actual: Option<ContentDigest>,
     },
 
     #[error("Upload stream ended without a complete digest")]

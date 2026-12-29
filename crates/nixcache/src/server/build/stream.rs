@@ -8,7 +8,7 @@ use std::{
 };
 
 use futures_util::{StreamExt, stream};
-use nixcache_core::NarDigest;
+use nixcache_core::{NarDigest, StorePath};
 use serde::Serialize;
 use serde_json::to_vec;
 use tokio::{
@@ -34,9 +34,9 @@ pub(super) struct Summary {
     pub(super) finished_at_ms: u128,
     pub(super) rejected: usize,
     #[serde(skip)]
-    pub(super) attempts: HashMap<String, Option<Prepared>>,
+    pub(super) attempts: HashMap<StorePath, Option<Prepared>>,
     #[serde(skip)]
-    pub(super) rejected_paths: HashSet<String>,
+    pub(super) rejected_paths: HashSet<StorePath>,
     deferred: usize,
     prepared: usize,
     official: usize,
@@ -54,7 +54,7 @@ enum Outcome {
 // 进程内只保留实际裁定。上传时间、摘要和日志标签从同一次裁定派生。
 struct Record {
     built: bool,
-    path: String,
+    path: StorePath,
     covered: bool,
     observed_at_ms: u128,
     started_at_ms: u128,
@@ -241,7 +241,9 @@ mod tests {
         for failure in [Failure::Reject, Failure::Retry] {
             let record = Record {
                 built: true,
-                path: format!("/nix/store/{}-example", "0".repeat(32)),
+                path: format!("/nix/store/{}-example", "0".repeat(32))
+                    .parse()
+                    .unwrap(),
                 covered: false,
                 observed_at_ms: 1,
                 started_at_ms: 2,
