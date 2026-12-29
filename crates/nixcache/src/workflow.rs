@@ -1,5 +1,5 @@
 //! 发布与复验共享同一份经过认证的计划和校验错误。
-use crate::round::{ReadErrors, Rejection};
+use crate::round::{ReceiptFailure, Rejection};
 use crate::{
     BuilderError,
     artifact::ArtifactError,
@@ -14,10 +14,64 @@ use nixcache_core::{CoreError, NarInfoParseError, TypeError, json::JsonError};
 use nixcache_ghcr::OciError;
 use serde::{Deserialize, Serialize};
 use serde_json::Error as EncodeError;
-use std::{collections::BTreeMap, io};
+use std::{collections::BTreeMap, error::Error as StdError, fmt, io};
 use strum::EnumDiscriminants;
 use thiserror::Error;
 use time::error::ComponentRange;
+
+/// 持久化诊断保留发生点及全部来源。只在加密记录中读写。
+#[must_use]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<String>")]
+pub(crate) struct Causes(Vec<String>);
+
+#[derive(Debug, Error)]
+pub(crate) enum CauseError {
+    #[error("缺少诊断原因")]
+    Empty,
+    #[error("第 {0} 条诊断原因为空白")]
+    Blank(usize),
+}
+
+impl TryFrom<Vec<String>> for Causes {
+    type Error = CauseError;
+
+    fn try_from(messages: Vec<String>) -> Result<Self, Self::Error> {
+        if messages.is_empty() {
+            return Err(CauseError::Empty);
+        }
+        if let Some(index) = messages
+            .iter()
+            .position(|message| message.trim().is_empty())
+        {
+            return Err(CauseError::Blank(index + 1));
+        }
+        Ok(Self(messages))
+    }
+}
+
+impl Causes {
+    pub(crate) fn capture(error: &dyn StdError) -> Self {
+        let mut messages = Vec::new();
+        let mut next = Some(error);
+        while let Some(source) = next {
+            let message = source.to_string();
+            messages.push(if message.trim().is_empty() {
+                "错误未提供文本".into()
+            } else {
+                message
+            });
+            next = source.source();
+        }
+        Self(messages)
+    }
+}
+
+impl fmt::Display for Causes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0.join("，原因是 "))
+    }
+}
 
 #[derive(Debug, Error, EnumDiscriminants)]
 #[strum_discriminants(name(Failure), derive(Serialize, Deserialize))]
@@ -70,18 +124,10 @@ pub enum WorkflowError {
     MissingSources,
     #[error("缺少有效回执来源")]
     SourceSelection,
-    #[error("回执来源、范围或平台不符")]
-    ReceiptIdentity,
-    #[error("回执已过期")]
-    Expired,
-    #[error("受控清单不符")]
-    Manifest,
+    #[error(transparent)]
+    Receipt(#[from] ReceiptFailure),
     #[error("缺少压缩大小")]
     MissingSize,
-    #[error("共享归档大小冲突")]
-    SharedSize,
-    #[error(transparent)]
-    ReadChecks(#[from] ReadErrors),
     #[error("缺少输入文件")]
     MissingInput,
     #[error("构建输入为空")]

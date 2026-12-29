@@ -167,10 +167,9 @@ struct Timing {
     manifest_checks: usize,
 }
 
-use crate::workflow::Failure;
+use crate::workflow::{Causes, Failure};
 pub use checks::Evidence;
 pub use repair::RepairFailures;
-use std::error::Error;
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
@@ -181,7 +180,7 @@ enum Diagnostic {
     },
     Failure {
         category: Failure,
-        causes: Vec<String>,
+        causes: Causes,
     },
 }
 
@@ -189,7 +188,7 @@ enum Diagnostic {
 #[serde(deny_unknown_fields)]
 struct RecoveryDetail {
     category: Failure,
-    causes: Vec<String>,
+    causes: Causes,
 }
 
 impl Diagnostic {
@@ -205,24 +204,14 @@ impl Diagnostic {
                 evidence: evidence.clone(),
                 recovery: Some(RecoveryDetail {
                     category: source.as_ref().into(),
-                    causes: Self::causes(source),
+                    causes: Causes::capture(source),
                 }),
             };
         }
         Self::Failure {
             category: error.into(),
-            causes: Self::causes(error),
+            causes: Causes::capture(error),
         }
-    }
-
-    fn causes(error: &WorkflowError) -> Vec<String> {
-        let mut causes = vec![error.to_string()];
-        let mut cause = error.source();
-        while let Some(source) = cause {
-            causes.push(source.to_string());
-            cause = source.source();
-        }
-        causes
     }
 }
 

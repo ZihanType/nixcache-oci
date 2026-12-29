@@ -6,46 +6,12 @@ use std::{
     result,
 };
 
-use crate::workflow::{Failure, WorkflowError};
-use clap::Subcommand;
-use nixcache_core::NarDigest;
-use nixcache_ghcr::OciError;
-use std::fmt;
-use thiserror::Error;
+mod rejection;
 
-#[derive(Debug, Error)]
-enum ReadError {
-    #[error("原回执受控清单缺失 {0}")]
-    MissingManifest(StoreHash),
-    #[error("受控清单读取失败 {0}，{1}")]
-    Manifest(StoreHash, #[source] OciError),
-    #[error("正文读取失败 {0}，{1}")]
-    Body(NarDigest, #[source] OciError),
-    #[error("正文 {digest} 预期 {expected} 字节，实际 {actual:?}")]
-    BodySize {
-        digest: NarDigest,
-        expected: u64,
-        actual: Option<u64>,
-    },
-}
-#[derive(Debug, Error)]
-pub struct ReadErrors {
-    first: Box<ReadError>,
-    rest: Vec<ReadError>,
-}
-impl fmt::Display for ReadErrors {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.first)?;
-        for e in &self.rest {
-            write!(
-                f,
-                "
-{e}"
-            )?;
-        }
-        Ok(())
-    }
-}
+use crate::workflow::WorkflowError;
+use clap::Subcommand;
+use rejection::{BodyMismatch, ReadError, ReadErrors};
+pub use rejection::{ReceiptFailure, Rejection};
 
 use futures_util::{StreamExt, stream};
 use nixcache_core::json::{from_slice, from_str};
@@ -129,11 +95,11 @@ struct ReceiptWire {
 }
 
 impl FrozenReceipt {
-    fn parse(attempt: RunAttempt, body: String) -> Result<Self> {
+    fn parse(attempt: RunAttempt, body: String) -> result::Result<Self, ReceiptFailure> {
         let digest = ContentDigest::from_bytes(body.as_bytes());
         let submission: Submission = from_str(&body)?;
         if submission.receipt.origin.run_attempt != attempt {
-            return Err(WorkflowError::ReceiptIdentity);
+            return Err(ReceiptFailure::Identity);
         }
         Ok(Self {
             attempt,
@@ -164,14 +130,6 @@ struct RoundDraft {
     input: String,
     receipts: BTreeMap<SystemArch, FrozenReceipt>,
     rejected: BTreeMap<SystemArch, Rejection>,
-}
-
-/// 仅保存在加密计划内。公开验收统计只使用是否排除了回执这一事实。
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
-pub enum Rejection {
-    Isolated,
-    Receipt { category: Failure, detail: String },
 }
 
 pub(crate) fn unique_set<'de, D: Deserializer<'de>, T: Deserialize<'de> + Ord>(
@@ -420,10 +378,10 @@ impl RoundDraft {
                     || BuildRound::from(*source) > self.attempt
                     || match (self.receipts.get(system), self.rejected.get(system)) {
                         (Some(receipt), None) => receipt.attempt != *source,
-                        (None, Some(Rejection::Isolated)) => {
+                        (None, Some(Rejection::Isolated {})) => {
                             BuildRound::from(*source) == self.attempt
                         }
-                        (None, Some(Rejection::Receipt { detail, .. })) => detail.is_empty(),
+                        (None, Some(Rejection::Receipt { .. })) => false,
                         (Some(_), Some(_)) | (None, None) => true,
                     }
             })
@@ -442,7 +400,7 @@ impl RoundDraft {
         frozen: &FrozenReceipt,
         key: &PublicKey,
         at: UtcDateTime,
-    ) -> Result<()> {
+    ) -> result::Result<(), ReceiptFailure> {
         let submission = &frozen.submission;
         let receipt = &submission.receipt;
         if receipt.repo != self.repo
@@ -452,12 +410,12 @@ impl RoundDraft {
             || BuildRound::from(frozen.attempt) > self.attempt
             || receipt.public_key.as_ref() != Some(key)
         {
-            return Err(WorkflowError::ReceiptIdentity);
+            return Err(ReceiptFailure::Identity);
         }
         // 复用期限为签发起 48 小时。重试按首次冻结时刻判断资格，不推迟验收窗口。
         let issued = receipt.timestamp.utc();
         if at < issued || at - issued >= Duration::days(2) {
-            return Err(WorkflowError::Expired);
+            return Err(ReceiptFailure::Expired);
         }
         Ok(())
     }
@@ -470,18 +428,23 @@ impl RoundDraft {
         attempt: RunAttempt,
         oci: &Registry,
         production: &Production,
-    ) -> Result<FrozenReceipt> {
-        let key = session.inputs.public_key()?;
+    ) -> result::Result<FrozenReceipt, ReceiptFailure> {
+        let key = production.key();
         let path = dir.join(format!("receipt-{system}.enc"));
         let body = open_receipt(session, &path, *system, attempt, &self.input)?;
         let frozen = FrozenReceipt::parse(attempt, body)?;
         self.check_receipt(system, &frozen, key, UtcDateTime::now())?;
         let private = &frozen.submission.capture.private;
         for (hash, candidate) in private {
-            if oci.paths().verify(&candidate.entry, key)? != *hash
+            if oci.paths().verify(&candidate.entry, key).map_err(|error| {
+                ReceiptFailure::Verify {
+                    hash: hash.clone(),
+                    source: error.into(),
+                }
+            })? != *hash
                 || (!candidate.staged && !production.entries.contains_key(hash))
             {
-                return Err(WorkflowError::Manifest);
+                return Err(ReceiptFailure::Manifest(hash.clone()));
             }
         }
         if attempt != session.attempt()? {
@@ -492,13 +455,12 @@ impl RoundDraft {
                 let size = entry
                     .narinfo_meta
                     .file_size
-                    .ok_or(WorkflowError::MissingSize)?
-                    .get();
+                    .ok_or_else(|| ReceiptFailure::MissingSize(entry.nar_digest.clone()))?;
                 if blobs
                     .insert(&entry.nar_digest, size)
                     .is_some_and(|prior| prior != size)
                 {
-                    return Err(WorkflowError::SharedSize);
+                    return Err(ReceiptFailure::SharedSize(entry.nar_digest.clone()));
                 }
             }
             let manifests = stream::iter(private)
@@ -515,7 +477,10 @@ impl RoundDraft {
                     {
                         Ok(true) => None,
                         Ok(false) => Some(ReadError::MissingManifest(hash.clone())),
-                        Err(error) => Some(ReadError::Manifest(hash.clone(), error)),
+                        Err(error) => Some(ReadError::Manifest {
+                            hash: hash.clone(),
+                            source: error.into(),
+                        }),
                     }
                 })
                 .buffer_unordered(VERIFY_CONCURRENCY)
@@ -524,25 +489,21 @@ impl RoundDraft {
             let bodies = stream::iter(blobs)
                 .map(|(digest, expected)| async move {
                     match oci.blobs().head_size(&ContentDigest::from(digest)).await {
-                        Ok(Some(actual)) if expected == actual => None,
-                        Ok(actual) => Some(ReadError::BodySize {
+                        Ok(None) => Some(ReadError::MissingBody(digest.clone())),
+                        Ok(Some(actual)) => BodyMismatch::observe(digest.clone(), expected, actual)
+                            .map(ReadError::BodySize),
+                        Err(error) => Some(ReadError::Body {
                             digest: digest.clone(),
-                            expected,
-                            actual,
+                            source: error.into(),
                         }),
-                        Err(error) => Some(ReadError::Body(digest.clone(), error)),
                     }
                 })
                 .buffer_unordered(VERIFY_CONCURRENCY)
                 .collect::<Vec<_>>()
                 .await;
-            let mut failures = manifests.into_iter().chain(bodies).flatten();
-            if let Some(first) = failures.next() {
-                return Err(ReadErrors {
-                    first: Box::new(first),
-                    rest: failures.collect(),
-                }
-                .into());
+            let failures = manifests.into_iter().chain(bodies).flatten();
+            if let Some(errors) = ReadErrors::collect(failures) {
+                return Err(errors.into());
             }
         }
         Ok(frozen)
@@ -585,13 +546,9 @@ async fn prepare<'a>(
         {
             Ok(value) => value,
             Err(error) => {
-                round.rejected.insert(
-                    *system,
-                    Rejection::Receipt {
-                        category: Failure::from(&error),
-                        detail: error.to_string(),
-                    },
-                );
+                round
+                    .rejected
+                    .insert(*system, Rejection::Receipt { reason: error });
                 eprintln!("{system} 回执缺失或核验失败，已排除此平台");
                 continue;
             }
@@ -631,7 +588,7 @@ async fn prepare<'a>(
                     .iter()
                     .any(|item| hidden.contains(item.path.hash()))
             {
-                round.rejected.insert(*system, Rejection::Isolated);
+                round.rejected.insert(*system, Rejection::Isolated {});
                 eprintln!("{system} 原回执包含仍隔离的路径，已排除此平台");
                 continue;
             }

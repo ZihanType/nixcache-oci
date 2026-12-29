@@ -232,6 +232,10 @@ pub(crate) fn publication_time() -> UtcDateTime {
 }
 
 impl Production {
+    pub(crate) fn key(&self) -> &PublicKey {
+        &self.key
+    }
+
     /// 信任根来自调用方。即使索引为空，曾发布过的包也不能自行更换签名密钥。
     pub(crate) async fn load<T: OciTransport + Clone>(
         oci: &OciClient<T>,

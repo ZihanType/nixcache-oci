@@ -23,6 +23,7 @@ use thiserror::Error;
 use self::Status::*;
 use crate::{
     BuilderError, progress::Progress, round::VERIFY_CONCURRENCY, validation::ArchiveError,
+    workflow::Causes,
 };
 
 #[must_use]
@@ -126,6 +127,7 @@ pub(super) fn classify(error: &OciError) -> Status {
 #[must_use]
 pub(super) enum Head {
     Measured { observed_size: u64 },
+    Missing,
     Failed(Cause),
 }
 
@@ -134,6 +136,7 @@ pub(super) enum Head {
 #[must_use]
 pub(super) enum Manifest {
     Present,
+    Missing,
     Failed(Cause),
 }
 
@@ -141,25 +144,15 @@ pub(super) enum Manifest {
 #[serde(deny_unknown_fields)]
 pub(super) struct Cause {
     status: Status,
-    chain: Vec<String>,
+    chain: Causes,
 }
 
 impl Cause {
-    fn missing() -> Self {
-        Self {
-            status: Missing,
-            chain: Vec::new(),
-        }
-    }
-
     fn error(status: Status, error: &dyn StdError) -> Self {
-        let mut chain = vec![error.to_string()];
-        let mut next = error.source();
-        while let Some(source) = next {
-            chain.push(source.to_string());
-            next = source.source();
+        Self {
+            status,
+            chain: Causes::capture(error),
         }
-        Self { status, chain }
     }
 
     fn oci(error: &OciError) -> Self {
@@ -347,6 +340,7 @@ impl ManagedArchive {
             Head::Measured { observed_size } => {
                 (*observed_size != self.compressed_size.get()).then_some(Conflict)
             }
+            Head::Missing => Some(Missing),
             Head::Failed(cause) => Some(cause.status),
         }
     }
@@ -358,7 +352,7 @@ impl ManagedArchive {
             .await
         {
             Ok(Some(observed_size)) => Head::Measured { observed_size },
-            Ok(None) => Head::Failed(Cause::missing()),
+            Ok(None) => Head::Missing,
             Err(error) => Head::Failed(Cause::oci(&error)),
         }
     }
@@ -375,7 +369,7 @@ impl ManagedArchive {
             .await
         {
             Ok(true) => Manifest::Present,
-            Ok(false) => Manifest::Failed(Cause::missing()),
+            Ok(false) => Manifest::Missing,
             Err(error) => Manifest::Failed(Cause::oci(&error)),
         }
     }
@@ -385,6 +379,7 @@ impl Manifest {
     pub(super) fn status(&self) -> Option<Status> {
         match self {
             Self::Present => None,
+            Self::Missing => Some(Missing),
             Self::Failed(cause) => Some(cause.status),
         }
     }
@@ -594,7 +589,7 @@ mod tests {
         let mut check = inspection();
         let observation = check.observations.values_mut().next().unwrap();
         let digest = observation.expected.nar_digest.clone();
-        observation.manifest = Manifest::Failed(Cause::missing());
+        observation.manifest = Manifest::Missing;
         let manifest = observation.manifest.clone();
         let head = observation.head.clone();
         check.download_error(&digest, &ArchiveError::SizeConflict.into());
@@ -611,7 +606,7 @@ mod tests {
         assert!(matches!(fault.0.downloads.as_slice(), [
             DownloadFailure::Stream(Cause { status: Conflict, .. }),
             DownloadFailure::Proxy(Cause { status: Authentication, chain })
-        ] if !chain.is_empty()));
+        ] if !chain.to_string().is_empty()));
     }
 
     #[test]
@@ -621,7 +616,7 @@ mod tests {
         let observation = check.observations.values_mut().next().unwrap();
         let clean = to_string(observation).unwrap();
         assert!(from_str::<Fault>(&clean).is_err());
-        observation.head = Head::Failed(Cause::missing());
+        observation.head = Head::Missing;
         let valid = to_string(&check.evidence().unwrap()).unwrap();
         assert!(from_str::<Evidence>(&valid).unwrap().repairable());
         for text in [
@@ -629,8 +624,8 @@ mod tests {
             valid.replace(r#""expected":{"#, r#""expected":{"unknown":true,"#),
             valid.replace(r#""downloads":[]"#, r#""downloads":[],"unknown":null"#),
             valid.replace(
-                r#""status":"missing""#,
-                r#""status":"missing","observed_size":123"#,
+                r#""head":"missing""#,
+                r#""head":{"failed":{"status":"timeout","chain":[]}}"#,
             ),
             valid.replace("owner/cache", "a/b/c"),
             valid.replace(&"f".repeat(64), "invalid"),

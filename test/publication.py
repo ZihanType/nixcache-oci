@@ -10,6 +10,18 @@ from tempfile import TemporaryDirectory, mkdtemp
 from streaming import proxy, signing_keys
 
 
+def check_partial_round(frozen, linux, mac, raw, missing):
+    # 源平台和故障对象必须一一对应，缺失清单不能被正文缺失或别的错误代替。
+    assert frozen["rejected"] == {
+        mac: {"kind": "receipt", "reason": {
+            "readChecks": {"first": {"missingManifest": missing}, "rest": []}
+        }}
+    }
+    assert frozen["receipts"] == {
+        linux: {"attempt": 2, "body": raw.decode(), "digest": "sha256:" + hashlib.sha256(raw).hexdigest()}
+    }
+
+
 def check_publication(cli, env, check, packages, writes, tags, manifests, reads, isolation=None):
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
@@ -57,6 +69,7 @@ def check_publication(cli, env, check, packages, writes, tags, manifests, reads,
             assert attempt.returncode > 0 and not (root / "denied" / "hook").exists()
 
         probe_nonces = set()
+        raw_receipts = {}
 
         def capture(system, failed=False, fixed=None, alias=None, shared_dependency=False, content=None):
             env.pop("RECEIPT_ATTEMPTS", None)
@@ -106,7 +119,8 @@ def check_publication(cli, env, check, packages, writes, tags, manifests, reads,
                     report.write_text(nix(*command))
                 log = check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt)
             # 同一平台和尝试重新捕获也必须生成独立的实读证明。只从隔离 Store 读取探针。
-            captured = json.loads(receipt.read_text())
+            raw_receipts[system] = receipt.read_bytes()
+            captured = json.loads(raw_receipts[system])
             store = Path(env["NIX_REMOTE"].removeprefix("local?root="))
             probe = store / Path(captured["capture"]["probe"]).relative_to("/")
             header = f"{system} {env['GITHUB_RUN_ID']}.{env['GITHUB_RUN_ATTEMPT']}\n"
@@ -277,9 +291,10 @@ def check_publication(cli, env, check, packages, writes, tags, manifests, reads,
         # 公开结果只说明排除了一个平台，解密后才可逐项核对原回执故障和原始字节。
         local = root / "partial-decoded"
         check("artifact", "decrypt", partial, "--artifact-key-file", cli.key_file, "--output", local)
-        frozen_round = json.loads(local.read_bytes())["round"]
-        reason = frozen_round["rejected"][mac]
-        assert reason["category"] == "ReadChecks" and mac_probe in reason["detail"]
+        partial_plan = json.loads(local.read_bytes())
+        assert partial_plan["selection"] == {linux: 2, mac: 1}
+        frozen_round = partial_plan["round"]
+        check_partial_round(frozen_round, linux, mac, raw_receipts[linux], mac_probe)
         assert json.loads(frozen_round["receipts"][linux]["body"]) == third
         pending = root / "unknown"
         check("publication", "recover", "--input", partial, "--output", pending, "--round", "2", success=False)

@@ -200,7 +200,7 @@ fn sources_require_disjoint_exact_partition_and_fresh_current_receipt() {
             .check_sources(&draft.expected, &selection, key, at)
             .is_err()
     );
-    round.rejected.insert(SYSTEM, Rejection::Isolated);
+    round.rejected.insert(SYSTEM, Rejection::Isolated {});
     assert!(check(round, at).is_err());
     assert!(round.receipts.remove(&SYSTEM).is_some());
     check(round, at).unwrap();
@@ -250,5 +250,52 @@ fn repeated_receipt_origin_is_rejected_before_selection() {
             selection(&ctx, 2.try_into().unwrap()),
             Err(WorkflowError::Decode(JsonError::DuplicateKey(_)))
         ));
+    }
+}
+
+#[test]
+fn rejection_preserves_each_failed_request_and_rejects_impossible_reasons() {
+    use nixcache_ghcr::OciError;
+    use reqwest::StatusCode;
+
+    let (hash, entry) = sample(UtcDateTime::now())
+        .selected
+        .into_iter()
+        .next()
+        .unwrap();
+    let digest = entry.nar_digest.clone();
+    let causes = [
+        ReadError::Manifest {
+            hash: hash.clone(),
+            source: OciError::ManifestFetchFailed(StatusCode::FORBIDDEN).into(),
+        },
+        ReadError::Body {
+            digest: digest.clone(),
+            source: OciError::BlobDownloadFailed(StatusCode::GATEWAY_TIMEOUT).into(),
+        },
+        ReadError::BodySize(BodyMismatch::observe(digest, 10.try_into().unwrap(), 12).unwrap()),
+    ];
+    let rejected = Rejection::Receipt {
+        reason: ReadErrors::collect(causes.into_iter()).unwrap().into(),
+    };
+    let encoded = to_string(&rejected).unwrap();
+    let restored: Rejection = from_str(&encoded).unwrap();
+    assert_eq!(to_string(&restored).unwrap(), encoded);
+    let display = format!("{restored:?}");
+    assert!(display.contains(hash.as_str()));
+    assert!(display.contains(entry.nar_digest.as_str()));
+    assert!(display.contains("403") && display.contains("504"));
+    assert!(display.contains("10") && display.contains("12"));
+    for invalid in [
+        r#"{"kind":"receipt","category":"Window","detail":"other"}"#.into(),
+        r#"{"kind":"isolated","reason":"expired"}"#.into(),
+        r#"{"kind":"receipt","reason":{"decode":[]}}"#.into(),
+        r#"{"kind":"receipt","reason":{"decode":["  "]}}"#.into(),
+        r#"{"kind":"receipt","reason":{"readChecks":{"rest":[]}}}"#.into(),
+        encoded.replace(r#""actual":12"#, r#""actual":10"#),
+        encoded.replace(r#""actual":12"#, r#""actual":12,"unknown":null"#),
+    ] {
+        assert_ne!(invalid, encoded);
+        assert!(from_str::<Rejection>(&invalid).is_err(), "{invalid}");
     }
 }

@@ -1,4 +1,5 @@
 """通过原快照诊断、独立修复任务和只读代理观察实际可读范围。"""
+from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -7,6 +8,27 @@ from urllib.request import urlopen
 
 from publication_tools import reader_proxy
 from streaming import proxy
+
+
+def check_missing(document, identity, selected, *, bodies=(), manifests=()):
+    # 缺失清单时保留实际 HEAD 长度，缺失正文时保留独立清单检查结果。
+    faults = {}
+    for key in set(bodies) | set(manifests):
+        entry = selected[key]
+        size = entry["narinfo_meta"]["file_size"]
+        faults[key] = {
+            "expected": {
+                "compressed_size": size,
+                "manifest_digest": entry["manifest"]["digest"],
+                "nar_digest": entry["nar_digest"],
+            },
+            "head": "missing" if key in bodies else {"measured": {"observed_size": size}},
+            "manifest": "missing" if key in manifests else "present",
+            "downloads": [],
+        }
+    assert document == {
+        "kind": "archives", "evidence": {"identity": identity, "faults": faults}, "recovery": None
+    }
 
 
 def check_isolation(cli, env, check, packages, blobs, writes, tags, manifests,
@@ -44,6 +66,19 @@ def check_isolation(cli, env, check, packages, blobs, writes, tags, manifests,
     check("snapshot-fixture", "--signing-key-file", secret, "--path", sibling, "--path", parent, "--path", top)
     shared = [t for t in tags if t.endswith(digest.split(":")[1])]
     assert tag in shared and len(shared) == 2, shared
+
+    def decrypt(artifact):
+        decoded = root / (artifact.name + ".decoded")
+        check("artifact", "decrypt", artifact, "--artifact-key-file", cli.key_file, "--output", decoded)
+        return decoded.read_bytes()
+
+    snapshot = decrypt(record)
+    prepared = json.loads(snapshot)["prepared"]
+    identity = {
+        "repo": env["CACHE_REPO"], "run": 123, "round": 1,
+        "snapshot_digest": sha256(snapshot).hexdigest(),
+        "frozen_at": prepared["frozen_at"], "level": "full",
+    }
 
     def diagnostic(name):
         env["GITHUB_RUN_ID"] = "123"
@@ -102,6 +137,7 @@ def check_isolation(cli, env, check, packages, blobs, writes, tags, manifests,
     # 正文仍在，路径清单丢失。第一次重建响应无法回读时隔离不得被撤销。
     packages.remove_manifest(tag)
     evidence = diagnostic("lost-manifest")
+    check_missing(json.loads(decrypt(evidence)), identity, prepared["selected"], manifests=[h])
     packages.failure = "lost-path-write"
     repair(evidence, ok=False)
     packages.failure = None
@@ -123,6 +159,7 @@ def check_isolation(cli, env, check, packages, blobs, writes, tags, manifests,
     # 确认共享正文故障时，清单完好的其他路径也须一起撤下。探针保持可读。
     saved = blobs.pop(digest)
     lost = diagnostic("lost-body")
+    check_missing(json.loads(decrypt(lost)), identity, prepared["selected"], bodies=[h])
     packages.archive_status["HEAD", digest] = 403
     repair(lost, ok=False)
     assert not writes
@@ -181,7 +218,7 @@ def check_isolation(cli, env, check, packages, blobs, writes, tags, manifests,
     env["GITHUB_RUN_ID"] = "456"
     del env["RECEIPT_ATTEMPTS"], env["EXPECT_SYSTEMS"]
     pending = json.loads(check("snapshot", "retries", stdout=True))
-    assert len(pending) == 1 and pending[0]["run"] == "123" and pending[0]["round"] == "1"
+    assert pending == [{"run": "123", "round": "1", "attempt": "1", "frozenAt": identity["frozen_at"]}]
     assert repair(lost, "--claim-retry")["retry"]
     writes.clear()
     assert not repair(lost, "--claim-retry")["retry"]
@@ -230,7 +267,8 @@ def check_isolation(cli, env, check, packages, blobs, writes, tags, manifests,
     visible([path, parent, top, sibling], [])
 
     # 同一诊断的两份独立正文分别缺失和限流。互换故障，覆盖两种复核顺序。
-    probe_entry = first["capture"]["private"][Path(probe).name[:32]]["entry"]
+    probe_hash = Path(probe).name[:32]
+    probe_entry = first["capture"]["private"][probe_hash]["entry"]
     probe_digest = probe_entry["nar_digest"]
     for uncertain, readable, hidden in [
         (probe_digest, [probe], [path, sibling, parent, top]),
@@ -238,6 +276,7 @@ def check_isolation(cli, env, check, packages, blobs, writes, tags, manifests,
     ]:
         absent = {key: blobs.pop(key) for key in (probe_digest, digest)}
         evidence = diagnostic("mixed-" + uncertain)
+        check_missing(json.loads(decrypt(evidence)), identity, prepared["selected"], bodies=[h, probe_hash])
         packages.archive_status["HEAD", uncertain] = 429
         partial = repair(evidence, ok=False)
         packages.archive_status.clear()
@@ -265,6 +304,10 @@ def check_isolation(cli, env, check, packages, blobs, writes, tags, manifests,
     check("publication", "prepare", "--receipts-dir", root, "--output", plan,
           "--reason", "regular", "--round", "2")
     check("publication", "commit", "--input", plan, "--output", result, "--round", "2")
+    frozen = json.loads(decrypt(result))["round"]
+    assert frozen["rejected"] == {linux: {"kind": "isolated"}}
+    assert set(frozen["receipts"]) == {mac}
+    assert json.loads(frozen["receipts"][mac]["body"]) == good
     scope = restore(result, 2)
     assert scope["failed"] and not scope["complete"] and scope["attempts"] == {mac: 2}
     visible(good["capture"]["roots"], [path, parent, top])
