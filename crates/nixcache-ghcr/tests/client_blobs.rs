@@ -5,6 +5,7 @@ use nixcache_ghcr::{
     ContentDigest, HashingStream, MockResponse, MockRouterTransport, OciClient, OciError,
     OciReadLimits, StreamHashStatus, TransportError,
 };
+use std::io::ErrorKind;
 
 #[tokio::test]
 async fn ghcr_upload_uses_two_step_put_and_reuses_existing_blob() {
@@ -86,7 +87,7 @@ async fn incomplete_stream_never_exposes_digest_and_drop_marks_it_aborted() {
 async fn stream_hash_state_never_exposes_digest_after_input_error_or_later_eof() {
     let input = futures_util::stream::iter(vec![
         Ok::<Bytes, TransportError>(Bytes::from_static(b"partial")),
-        Err(TransportError::Io(std::io::Error::other("read failed"))),
+        Err(TransportError::Io(ErrorKind::ConnectionReset.into())),
     ]);
     let (mut stream, state) = HashingStream::new(input);
     assert_eq!(
@@ -220,7 +221,7 @@ async fn incomplete_stream_is_never_sent_and_failed_put_aborts_its_session() {
     .unwrap();
     let stream = Box::pin(futures_util::stream::iter([
         Ok(Bytes::from_static(b"partial")),
-        Err(TransportError::Io(std::io::Error::other("interrupted"))),
+        Err(TransportError::Io(ErrorKind::Interrupted.into())),
     ]));
     assert!(client.blobs().push_stream(stream).await.is_err());
     assert!(transport.request_urls.is_empty());

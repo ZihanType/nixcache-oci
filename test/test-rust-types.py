@@ -8,6 +8,9 @@ JSON = ROOT / "crates/nixcache-core/src/json.rs"
 RULES = {
     "已知 JSON 必须使用类型": r"\bjson!\s*[(\[{]|\b(?:from_value|to_value)\b|serde_json::(?:\{[^}]*\b)?Value\b",
     "不得擦除错误类型": r"\b(?:anyhow::Error|Box\s*<\s*dyn\s+(?:[\w:]+::)?Error\b)",
+    "不得用 I/O 错误包装业务错误": (
+        r"\b(?:io::Error|IoError|Error)::(?:other\b|new\s*\(\s*(?:io::)?ErrorKind::)"
+    ),
     "转换错误必须能按类型匹配": r"\btype\s+(?:Err|Error)\s*=\s*(?:String|&'static str)\s*;",
     "不得提供未校验的业务构造入口": r"\bfn\s+(?:new_unchecked|from_unchecked)\s*\(",
 }

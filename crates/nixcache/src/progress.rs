@@ -373,7 +373,7 @@ mod tests {
         struct Broken;
         impl Write for Broken {
             fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                Err(io::Error::other("日志不可写"))
+                Err(io::ErrorKind::PermissionDenied.into())
             }
 
             fn flush(&mut self) -> io::Result<()> {
