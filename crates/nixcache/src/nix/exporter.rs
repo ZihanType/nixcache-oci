@@ -1,3 +1,4 @@
+use crate::error::NixCommand;
 use std::{
     io,
     path::Path,
@@ -362,9 +363,9 @@ impl ParallelExporter {
 
             let output = cmd.output().await?;
             if !output.status.success() {
-                let err_msg = String::from_utf8_lossy(&output.stderr).to_string();
+                let err_msg = output.stderr.into();
                 return Err(NixExecError::ExitFailure {
-                    command: "nix path-info".to_string(),
+                    command: NixCommand::PathInfo,
                     status: output.status,
                     stderr: err_msg,
                 }
@@ -470,9 +471,9 @@ impl ParallelExporter {
 
         if !dump_status.success() {
             return Err(NixExecError::ExitFailure {
-                command: format!("nix store dump-path {}", store_path),
+                command: NixCommand::DumpPath,
                 status: dump_status,
-                stderr: String::new(),
+                stderr: Vec::new().into(),
             }
             .into());
         }

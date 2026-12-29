@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 use crate::{
     BuilderError,
     artifact::{ArtifactError, Run, open_metrics},
+    error::Failures,
     inputs::Inputs,
 };
 
@@ -30,8 +31,8 @@ const JOURNAL_LIMIT: u64 = 16 * 1024 * 1024;
 pub enum MetricsError {
     #[error("无法打开计量附件密钥")]
     Key(#[source] ArtifactError),
-    #[error("上传计量不完整，已保存部分报告，共 {} 项失败",.0.len())]
-    Incomplete(Vec<Failure>),
+    #[error("上传计量不完整，已保存部分报告{0}")]
+    Incomplete(Failures<Failure>),
 }
 
 #[derive(Debug, Error)]
@@ -547,7 +548,7 @@ pub fn run(
         uploads,
     };
     fs::write(output, to_vec_pretty(&report)?)?;
-    if !complete {
+    if let Some(issues) = Failures::from_vec(issues) {
         return Err(MetricsError::Incomplete(issues).into());
     }
     Ok(())

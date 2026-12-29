@@ -24,6 +24,7 @@ use tokio::fs;
 use crate::{
     BuilderError,
     cli::ReadArgs,
+    error::Failures,
     init::check_private_package,
     inputs::Inputs,
     options::DEFAULT_BASELINE_TAG as TAG,
@@ -82,8 +83,8 @@ pub enum InventoryError {
     PackageMissing,
     #[error("无效的 OCI 清单")]
     InvalidManifest,
-    #[error("存储盘点不完整，已保存部分报告，共 {} 项失败",.0.len())]
-    Incomplete(Vec<Failure>),
+    #[error("存储盘点不完整，已保存部分报告{0}")]
+    Incomplete(Failures<Failure>),
 }
 
 #[derive(Deserialize)]
@@ -601,8 +602,8 @@ pub async fn run(
         inventory,
     };
     fs::write(args.output, to_vec_pretty(&report)?).await?;
-    if !scan.issues.is_empty() {
-        return Err(InventoryError::Incomplete(scan.failures).into());
+    if let Some(failures) = Failures::from_vec(scan.failures) {
+        return Err(InventoryError::Incomplete(failures).into());
     }
     Ok(())
 }

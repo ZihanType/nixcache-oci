@@ -434,7 +434,7 @@ impl Cause {
                 format!("error: path '{path}' is not valid"),
             ]
             .into_iter()
-            .find(|known| stderr.lines().any(|line| line == known));
+            .find(|known| stderr.contains_line(known));
         }
         cause
     }

@@ -7,6 +7,7 @@ use nixcache::{
     artifact::{self, ArtifactError},
     cli::{Cli, Commands, Deletion},
     init::{self, check_scheduling, initialize_cache},
+    inputs::in_actions,
     inventory::{self, probe},
     list::run_list,
     metrics,
@@ -53,6 +54,27 @@ enum AppError {
     #[error("无法核实重建时间")]
     RebuiltAt(#[source] BuilderError),
 }
+impl AppError {
+    // 工作流只允许公开固定分类。第三方错误链和用户输入不能拼进日志。
+    fn public_message(&self) -> &'static str {
+        match self {
+            Self::Publication(_) => "无法核实发布计划、回执或生产快照，已停止发布",
+            Self::Snapshot(_) => "无法核实原验收快照、归档或 24 小时窗口，请重新构建",
+            Self::Build(BuilderError::Server(_)) | Self::Proxy(_) => "GHCR 代理或凭据操作失败",
+            Self::Build(BuilderError::Flake(_)) => "无法解析指定的 Flake 属性",
+            Self::Build(BuilderError::Inventory(_)) => "GHCR 存储盘点失败，请核对加密报告",
+            Self::Build(BuilderError::Metrics(_)) => "上传计量失败，请核对计量报告",
+            Self::Build(_) => "GHCR 缓存操作失败",
+            Self::Cli(_) => "参数或凭据无效",
+            Self::Artifact(_) => "附件或凭据操作失败",
+            Self::Oci(_) => "GHCR 请求失败",
+            Self::Json(_) => "JSON 编码失败",
+            Self::MissingRepo => "缺少 --repo",
+            Self::Scheduling(_) => "当前无法确认调度已开放",
+            Self::RebuiltAt(_) => "无法核实重建时间",
+        }
+    }
+}
 use serde_json::to_string_pretty;
 use tracing_subscriber::fmt;
 
@@ -73,7 +95,11 @@ fn main() {
 #[tokio::main]
 async fn run_cli() {
     if let Err(error) = run().await {
-        eprintln!("{error}");
+        if in_actions() {
+            eprintln!("{}", error.public_message());
+        } else {
+            eprintln!("{error}");
+        }
         let code = if matches!(&error,AppError::Proxy(e) if e.is_integrity_error()) {
             65
         } else {
@@ -258,4 +284,18 @@ async fn run() -> Result<(), AppError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn public_messages_exclude_input_and_error_context() {
+        let error = AppError::Cli(CliError::InvalidTime {
+            flag: "--older-than",
+            value: "private-input".into(),
+        });
+        assert!(error.to_string().contains("private-input"));
+        assert!(!error.public_message().contains("private-input"));
+    }
 }

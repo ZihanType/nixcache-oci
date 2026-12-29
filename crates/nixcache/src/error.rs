@@ -1,5 +1,5 @@
 use nixcache_core::json::JsonError;
-use std::{io, num::ParseIntError, process::ExitStatus};
+use std::{fmt, io, num::ParseIntError, process::ExitStatus};
 
 use crate::retention::RetentionError;
 use crate::validation::{
@@ -16,16 +16,71 @@ use crate::{
     report::ReportError,
 };
 
+/// 失败原因逐项保留，公开文本由每个具体投影的 Display 控制。
+#[derive(Debug)]
+pub struct Failures<T>(Vec<T>);
+
+impl<T> Failures<T> {
+    pub(crate) fn from_vec(items: Vec<T>) -> Option<Self> {
+        (!items.is_empty()).then_some(Self(items))
+    }
+    pub fn items(&self) -> &[T] {
+        &self.0
+    }
+}
+impl<T: fmt::Display> fmt::Display for Failures<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, failure) in self.0.iter().enumerate() {
+            write!(f, "\n{}. {failure}", index + 1)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Copy, Clone, strum::Display)]
+pub enum NixCommand {
+    #[strum(serialize = "nix eval builtins.currentSystem")]
+    CurrentSystem,
+    #[strum(serialize = "nix path-info")]
+    PathInfo,
+    #[strum(serialize = "nix store dump-path")]
+    DumpPath,
+    #[strum(serialize = "nix")]
+    Verify,
+    #[strum(serialize = "nix-store")]
+    Restore,
+}
+
+/// 外部输出可能夹带凭据。仅供适配器匹配已知语句，不能被诊断或 Debug 直接展开。
+pub struct CommandStderr(Vec<u8>);
+impl From<Vec<u8>> for CommandStderr {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+impl fmt::Debug for CommandStderr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CommandStderr(..)")
+    }
+}
+impl CommandStderr {
+    pub(crate) fn contains_line(&self, known: &str) -> bool {
+        self.0
+            .split(|b| *b == b'\n')
+            .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == known.as_bytes())
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum NixExecError {
     #[error("Nix CLI process execution failed: {0}")]
     Process(#[from] io::Error),
 
-    #[error("Nix command '{command}' exited with failure status {status}:\n{stderr}")]
+    #[error("Nix command '{command}' exited with failure status {status}")]
     ExitFailure {
-        command: String,
+        command: NixCommand,
         status: ExitStatus,
-        stderr: String,
+        stderr: CommandStderr,
     },
 
     #[error(transparent)]
@@ -166,5 +221,34 @@ impl From<base64::DecodeError> for BuilderError {
 impl From<serde_json::Error> for BuilderError {
     fn from(error: serde_json::Error) -> Self {
         Self::Json(JsonError::Encode(error))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failures_require_and_display_every_item() {
+        assert!(Failures::<&str>::from_vec(vec![]).is_none());
+        let failures = Failures::from_vec(vec!["first", "second"]).unwrap();
+        assert_eq!(failures.to_string(), "\n1. first\n2. second");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_output_is_not_diagnostic_text() {
+        use std::os::unix::process::ExitStatusExt;
+        let stderr = CommandStderr::from(b"credential-example\nknown reason\r\n".to_vec());
+        assert!(stderr.contains_line("known reason"));
+        assert!(!stderr.contains_line("reason"));
+        let failure = NixExecError::ExitFailure {
+            command: NixCommand::PathInfo,
+            status: ExitStatus::from_raw(256),
+            stderr,
+        };
+        for text in [failure.to_string(), format!("{failure:?}")] {
+            assert!(!text.contains("credential-example"));
+        }
     }
 }

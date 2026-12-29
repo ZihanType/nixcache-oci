@@ -10,7 +10,7 @@ use thiserror::Error;
 use tokio::{fs::canonicalize, process::Command};
 
 use super::driver::path_hashes;
-use crate::{BuilderError, validation::ExportError};
+use crate::{BuilderError, error::CommandStderr, validation::ExportError};
 
 #[derive(Debug, Error)]
 pub enum ResolutionError {
@@ -20,8 +20,11 @@ pub enum ResolutionError {
     Utf8(#[from] Utf8Error),
     #[error(transparent)]
     Path(#[from] TypeError),
-    #[error("Nix 退出 {status}，{stderr}")]
-    Exit { status: ExitStatus, stderr: String },
+    #[error("Nix 退出 {status}")]
+    Exit {
+        status: ExitStatus,
+        stderr: CommandStderr,
+    },
     #[error("返回空路径集合")]
     Empty,
     #[error(transparent)]
@@ -56,7 +59,7 @@ async fn query(args: &[&str]) -> Result<Vec<u8>, ResolutionError> {
     if !output.status.success() {
         return Err(ResolutionError::Exit {
             status: output.status,
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            stderr: output.stderr.into(),
         });
     }
     Ok(output.stdout)

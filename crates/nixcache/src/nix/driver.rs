@@ -1,4 +1,5 @@
 use super::filter::NixPathInfoFields;
+use crate::error::NixCommand;
 use nixcache_core::json::from_str;
 use nixcache_core::{StoreHash, SystemArch, validate_store_path};
 use serde::Deserialize;
@@ -29,9 +30,9 @@ impl NixCli {
 
         if !output.status.success() {
             return Err(NixExecError::ExitFailure {
-                command: "nix eval --raw --impure --expr builtins.currentSystem".to_string(),
+                command: NixCommand::CurrentSystem,
                 status: output.status,
-                stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+                stderr: output.stderr.into(),
             }
             .into());
         }
@@ -74,9 +75,9 @@ impl NixCli {
             let output = Command::new("nix").args(args).args(chunk).output().await?;
             if !output.status.success() {
                 return Err(NixExecError::ExitFailure {
-                    command: format!("nix {}", args.join(" ")),
+                    command: NixCommand::PathInfo,
                     status: output.status,
-                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                    stderr: output.stderr.into(),
                 }
                 .into());
             }

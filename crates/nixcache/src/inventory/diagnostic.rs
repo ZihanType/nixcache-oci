@@ -4,6 +4,7 @@ use serde::{Serialize, Serializer};
 use thiserror::Error;
 
 use crate::BuilderError;
+use std::fmt::{self, Display, Formatter};
 
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Reason {
@@ -85,6 +86,13 @@ pub struct Failure {
     // 原始错误含任意外部文本，留给本地调用方，不直接序列化。
     #[serde(skip)]
     pub source: Option<Box<BuilderError>>,
+}
+
+// 公开错误只列每个失败的固定原因。对象身份和上游细节保留在加密报告内。
+impl Display for Failure {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.reason)
+    }
 }
 
 impl Failure {

@@ -1,3 +1,4 @@
+use crate::error::NixCommand;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io::{Seek, SeekFrom},
@@ -37,9 +38,13 @@ async fn run_to(cmd: &mut Command, stdout: Stdio) -> Result<String, BuilderError
         .await?;
     if !out.status.success() {
         return Err(NixExecError::ExitFailure {
-            command: cmd.as_std().get_program().to_string_lossy().into(),
+            command: if cmd.as_std().get_program() == "nix-store" {
+                NixCommand::Restore
+            } else {
+                NixCommand::Verify
+            },
             status: out.status,
-            stderr: String::from_utf8_lossy(&out.stderr).into(),
+            stderr: out.stderr.into(),
         }
         .into());
     }
