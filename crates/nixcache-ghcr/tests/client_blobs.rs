@@ -1,10 +1,14 @@
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http::{HeaderMap, HeaderValue, StatusCode};
-use nixcache_ghcr::RegistryCredentials;
 use nixcache_ghcr::{
     ContentDigest, HashingStream, MockResponse, MockRouterTransport, OciClient, OciError,
     OciReadLimits, StreamHashStatus, TransportError,
+};
+use nixcache_ghcr::{
+    RegistryCredentials,
+    error::{DescriptorError, DigestHeaderError},
+    range::RangeError,
 };
 use std::io::ErrorKind;
 
@@ -264,4 +268,125 @@ async fn incomplete_stream_is_never_sent_and_failed_put_aborts_its_session() {
             .unwrap()
             .ends_with("/session-mock")
     );
+}
+
+#[tokio::test]
+async fn partial_body_is_bounded_by_the_archive_and_checked_at_eof() {
+    let transport = MockRouterTransport::default();
+    let limits = OciReadLimits::default()
+        .with_max_streamed_blob_bytes(6)
+        .unwrap();
+    let client = OciClient::with_transport(
+        "ghcr.io",
+        &"team/repo".parse().unwrap(),
+        RegistryCredentials::anonymous(),
+        false,
+        transport.clone(),
+        limits,
+    )
+    .unwrap();
+    let digest = ContentDigest::from_bytes(b"abcdef");
+    let mut request = HeaderMap::new();
+    request.insert("Range", "bytes=0-2".parse().unwrap());
+    let response = |content_range: &'static str, length: &'static str, body: &'static [u8]| {
+        let mut headers = HeaderMap::new();
+        headers.insert("Content-Range", HeaderValue::from_static(content_range));
+        headers.insert("Content-Length", HeaderValue::from_static(length));
+        // 注册表可携带整包摘要。不能用前三字节的摘要与它比较。
+        headers.insert("Docker-Content-Digest", digest.as_str().parse().unwrap());
+        transport.get_responses.push(MockResponse {
+            status: StatusCode::PARTIAL_CONTENT,
+            headers,
+            body: Bytes::from_static(body),
+        });
+    };
+    let blobs = client.blobs();
+    response("bytes 0-2/6", "3", b"abc");
+    let mut part = blobs.stream_range(&digest, &request).await.unwrap();
+    assert_eq!(part.content_length(), Some(3));
+    assert_eq!(part.stream.next().await.unwrap().unwrap(), "abc");
+    assert!(part.stream.next().await.is_none());
+
+    response("bytes 0-2/6", "3", b"ab");
+    let mut part = blobs.stream_range(&digest, &request).await.unwrap();
+    assert_eq!(part.stream.next().await.unwrap().unwrap(), "ab");
+    assert!(matches!(
+        part.stream.next().await,
+        Some(Err(OciError::SizeMismatch {
+            expected: 3,
+            actual: 2,
+            ..
+        }))
+    ));
+    assert!(part.stream.next().await.is_none());
+    response("bytes 0-2/6", "2", b"ab");
+    assert!(matches!(
+        blobs.stream_range(&digest, &request).await,
+        Err(OciError::InvalidDescriptor(DescriptorError::Range(
+            RangeError::Length {
+                expected: 3,
+                actual: Some(2)
+            }
+        )))
+    ));
+    response("bytes 0-2/7", "3", b"abc");
+    assert!(matches!(
+        blobs.stream_range(&digest, &request).await,
+        Err(OciError::SizeLimitExceeded {
+            limit: 6,
+            actual: 7,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn unreadable_header_invalid_digest_and_wrong_digest_are_distinct_at_stream_eof() {
+    let transport = MockRouterTransport::default();
+    let oci = OciClient::with_transport(
+        "ghcr.io",
+        &"team/repo".parse().unwrap(),
+        RegistryCredentials::anonymous(),
+        false,
+        transport.clone(),
+        Default::default(),
+    )
+    .unwrap();
+    let body = Bytes::from_static(b"abc");
+    let digest = ContentDigest::from_bytes(&body);
+    let other = ContentDigest::from_bytes(b"other");
+    for header in [
+        HeaderValue::from_bytes(&[0xff]).unwrap(),
+        HeaderValue::from_static("<invalid UTF-8>"),
+        other.as_str().parse().unwrap(),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert("Docker-Content-Digest", header.clone());
+        transport.get_responses.push(MockResponse {
+            status: StatusCode::OK,
+            headers,
+            body: body.clone(),
+        });
+        let mut stream = oci.blobs().stream(&digest).await.unwrap().stream;
+        assert_eq!(stream.next().await.unwrap().unwrap(), body);
+        let err = stream.next().await.unwrap().unwrap_err();
+        if header.to_str().is_err() {
+            assert!(matches!(
+                err,
+                OciError::InvalidDigestHeader {
+                    source: DigestHeaderError::Unreadable(_),
+                    ..
+                }
+            ));
+        } else if header == "<invalid UTF-8>" {
+            assert!(
+                matches!(err,OciError::InvalidDigestHeader{source:DigestHeaderError::Syntax(source),..} if source.raw()=="<invalid UTF-8>")
+            );
+        } else {
+            assert!(
+                matches!(err,OciError::HeaderDigestMismatch{header,expected,..} if header==other && expected==digest)
+            );
+        }
+        assert!(stream.next().await.is_none());
+    }
 }

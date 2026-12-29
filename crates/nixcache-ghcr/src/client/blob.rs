@@ -180,18 +180,12 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
             .await?;
 
         if matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
-            let verified = VerifiedBlobStream::new(
-                stream,
-                &url,
-                digest,
-                &headers,
-                self.client.limits().max_streamed_blob_bytes(),
-            )?;
+            let limit = self.client.limits().max_streamed_blob_bytes();
             let verified = if status == StatusCode::PARTIAL_CONTENT {
-                validate_partial(request, &headers)?;
-                verified.partial()
+                let range = validate_partial(request, &headers)?;
+                VerifiedBlobStream::partial(stream, url, range, limit)?
             } else {
-                verified
+                VerifiedBlobStream::new(stream, url, digest, &headers, limit)?
             };
             let length = verified.content_length();
             Ok(OciBlobStream::new(status, headers, verified, length))

@@ -526,7 +526,15 @@ async fn serve_nar(
         }
         match upstream(&state.http_client, &upstream_url, range_headers(&request)).await {
             Ok(resp) if matches!(resp.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) => {
-                let content_len = resp.content_length();
+                let status = resp.status();
+                let content_len = if status == StatusCode::PARTIAL_CONTENT {
+                    let Ok(range) = validate_partial(&request, resp.headers()) else {
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    };
+                    Some(range.length())
+                } else {
+                    resp.content_length()
+                };
                 let mut headers = HeaderMap::new();
                 headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
                 if let Ok(val) = HeaderValue::from_str(content_type_str) {
@@ -536,12 +544,6 @@ async fn serve_nar(
                     headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
                 }
 
-                let status = resp.status();
-                if status == StatusCode::PARTIAL_CONTENT
-                    && validate_partial(&request, resp.headers()).is_err()
-                {
-                    return StatusCode::BAD_GATEWAY.into_response();
-                }
                 copy_validators(resp.headers(), &mut headers);
                 let stream = resp
                     .bytes_stream()

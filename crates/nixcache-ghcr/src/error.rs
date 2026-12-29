@@ -21,6 +21,7 @@ use crate::{
         ghcr::{PackageError, PackageRequestError},
     },
     client::RequestOperation,
+    range::RangeError,
 };
 
 #[derive(Error, Debug)]
@@ -153,8 +154,8 @@ pub enum DescriptorError {
     ManifestType,
     #[error("manifest config has an invalid media type")]
     ConfigType,
-    #[error("Range 与 Content-Range 不匹配")]
-    Range,
+    #[error(transparent)]
+    Range(#[from] RangeError),
     #[error("HEAD {0} 未返回 Content-Length")]
     MissingLength(ContentDigest),
     #[error("HEAD {0} 未返回清单摘要")]

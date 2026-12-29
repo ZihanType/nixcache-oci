@@ -17,8 +17,10 @@ use sha2::{Digest, Sha256};
 use crate::{
     error::{ContentLengthError, OciError, TransportError},
     integrity::{ContentDigest, digest_header, verify_digest, verify_size},
+    range::PartialRange,
 };
 
+#[must_use]
 pub struct OciBlobStream<S> {
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -191,23 +193,28 @@ impl StreamHashState {
 /// 只有底层流返回 `None`（EOF）后，关联的 [`StreamHashState::digest`] 才会
 /// 变为可用。底层错误会永久进入失败终态；在 EOF 前丢弃此包装器会进入提前
 /// 终止终态。这两种情况都不会产生 digest，也不会在后续 poll 中被转化为成功。
+#[must_use]
 pub struct HashingStream<S> {
     inner: S,
     hasher: Sha256,
     state: StreamHashState,
 }
 
-/// NAR 等大 blob 的零拷贝完整性验证包装器。
+struct WholeDigest {
+    expected: ContentDigest,
+    header: Option<HeaderValue>,
+    hasher: Sha256,
+}
+
+/// 部分响应只校验片段长度。完整响应还须在流尾核对摘要。
+#[must_use]
 pub struct VerifiedBlobStream<S> {
     inner: S,
     target: String,
-    expected_digest: ContentDigest,
-    partial: bool,
-    header_digest: Option<HeaderValue>,
+    whole: Option<WholeDigest>,
     content_length: Option<u64>,
     max_bytes: u64,
     bytes_seen: u64,
-    hasher: Sha256,
     finished: bool,
 }
 
@@ -216,9 +223,28 @@ impl<S> VerifiedBlobStream<S> {
         self.content_length
     }
 
-    pub(crate) fn partial(mut self) -> Self {
-        self.partial = true;
-        self
+    pub(crate) fn partial(
+        inner: S,
+        target: String,
+        range: PartialRange,
+        max_bytes: u64,
+    ) -> Result<Self, OciError> {
+        if range.total() > max_bytes {
+            return Err(OciError::SizeLimitExceeded {
+                target,
+                limit: max_bytes,
+                actual: range.total(),
+            });
+        }
+        Ok(Self {
+            inner,
+            target,
+            whole: None,
+            content_length: Some(range.length()),
+            max_bytes,
+            bytes_seen: 0,
+            finished: false,
+        })
     }
 
     pub fn new(
@@ -241,14 +267,15 @@ impl<S> VerifiedBlobStream<S> {
         }
         Ok(Self {
             inner,
-            header_digest: digest_header(&target, headers)?.cloned(),
+            whole: Some(WholeDigest {
+                expected: expected_digest.clone(),
+                header: digest_header(&target, headers)?.cloned(),
+                hasher: Sha256::new(),
+            }),
             target,
-            expected_digest: expected_digest.clone(),
-            partial: false,
             content_length,
             max_bytes,
             bytes_seen: 0,
-            hasher: Sha256::new(),
             finished: false,
         })
     }
@@ -282,26 +309,26 @@ where
                     })));
                 }
                 this.bytes_seen = total;
-                if !this.partial {
-                    this.hasher.update(&bytes);
+                if let Some(whole) = &mut this.whole {
+                    whole.hasher.update(&bytes);
                 }
                 Poll::Ready(Some(Ok(bytes)))
             }
             None => {
                 this.finished = true;
-                let actual = ContentDigest::from_hasher(std::mem::take(&mut this.hasher));
                 let result = this
                     .content_length
                     .map(|length| verify_size(&this.target, length, this.bytes_seen))
                     .unwrap_or(Ok(()))
                     .and_then(|_| {
-                        if this.partial {
+                        let Some(whole) = this.whole.take() else {
                             return Ok(());
-                        }
+                        };
+                        let actual = ContentDigest::from_hasher(whole.hasher);
                         verify_digest(
                             &this.target,
-                            Some(&this.expected_digest),
-                            this.header_digest.as_ref(),
+                            Some(&whole.expected),
+                            whole.header.as_ref(),
                             &actual,
                         )
                     });
@@ -334,7 +361,10 @@ impl<S> HashingStream<S> {
 
 impl<S> Drop for HashingStream<S> {
     fn drop(&mut self) {
-        let _ = self.state.inner.terminal.set(StreamHashTerminal::Aborted);
+        self.state
+            .inner
+            .terminal
+            .get_or_init(|| StreamHashTerminal::Aborted);
     }
 }
 
@@ -360,16 +390,20 @@ where
                 Poll::Ready(Some(Ok(bytes)))
             }
             Some(Err(e)) => {
-                let _ = this.state.inner.terminal.set(StreamHashTerminal::Failed);
+                this.state
+                    .inner
+                    .terminal
+                    .set(StreamHashTerminal::Failed)
+                    .expect("流是终态的唯一写入者");
                 Poll::Ready(Some(Err(e)))
             }
             None => {
                 let digest = ContentDigest::from_hasher(this.hasher.clone());
-                let _ = this
-                    .state
+                this.state
                     .inner
                     .terminal
-                    .set(StreamHashTerminal::Complete(digest));
+                    .set(StreamHashTerminal::Complete(digest))
+                    .expect("流是终态的唯一写入者");
                 Poll::Ready(None)
             }
         }

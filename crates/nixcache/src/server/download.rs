@@ -230,7 +230,9 @@ async fn collect(
         StatusCode::PARTIAL_CONTENT => {}
         other => return Err(PartError::Status(other)),
     }
-    let actual = validate_partial(request, headers).map_err(PartError::PartialHeaders)?;
+    let actual = validate_partial(request, headers)
+        .map_err(PartError::PartialHeaders)?
+        .total();
     if let Some(mismatch) = LengthMismatch::between(total, actual) {
         return Err(PartError::TotalChanged(mismatch));
     }
