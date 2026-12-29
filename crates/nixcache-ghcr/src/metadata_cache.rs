@@ -1,14 +1,15 @@
 // 仅保存按内容摘要校验过的元数据原始表示；目录可复制为 artifact，丢失或损坏均回源。
 use std::{
-    io::{Error, ErrorKind},
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
     process,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
-use crate::{ContentDigest, MetadataCacheStats};
+use crate::{ContentDigest, MetadataCacheStats, OciError};
 use bytes::Bytes;
+use thiserror::Error;
 use tokio::{
     fs::{self, File, OpenOptions},
     io::{AsyncReadExt, AsyncWriteExt},
@@ -23,6 +24,44 @@ pub(super) enum RequestKind {
     Head,
     Write,
     Delete,
+}
+
+#[derive(Debug, Error)]
+enum CacheError {
+    #[error("元数据缓存摘要无效")]
+    Digest(#[from] OciError),
+    #[error("元数据缓存对象不是普通文件")]
+    NotFile,
+    #[error("元数据缓存对象过大，上限 {limit} 字节，实际 {actual} 字节")]
+    TooLarge { limit: u64, actual: u64 },
+    #[error("元数据缓存对象大小不符，预期 {expected} 字节，实际 {actual} 字节")]
+    Size { expected: u64, actual: u64 },
+    #[error("读出的元数据缓存摘要不符，预期 {expected}，实际 {actual}")]
+    ReadDigest {
+        expected: ContentDigest,
+        actual: ContentDigest,
+    },
+    #[error("待写入的元数据缓存摘要不符，预期 {expected}，实际 {actual}")]
+    WriteDigest {
+        expected: ContentDigest,
+        actual: ContentDigest,
+    },
+    #[error("元数据缓存路径没有父目录")]
+    NoParent,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+fn check_size(actual: u64, size: Option<u64>, limit: u64) -> Result<(), CacheError> {
+    if actual > limit {
+        return Err(CacheError::TooLarge { limit, actual });
+    }
+    if let Some(expected) = size
+        && actual != expected
+    {
+        return Err(CacheError::Size { expected, actual });
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default)]
@@ -57,15 +96,12 @@ impl MetadataDiskCache {
         }
     }
 
-    fn entry_path(&self, key: &str, digest: &str) -> Result<PathBuf, Error> {
-        let digest = ContentDigest::parse(digest)
-            .map_err(|_| Error::new(ErrorKind::InvalidInput, "invalid cache digest"))?;
+    fn entry_path(&self, key: &str, digest: &ContentDigest) -> PathBuf {
         let namespace = ContentDigest::from_bytes(key.as_bytes());
         let hash = &namespace.as_str()[7..];
-        Ok(self
-            .root
+        self.root
             .join(&hash[..2])
-            .join(format!("{hash}-{}", &digest.as_str()[7..])))
+            .join(format!("{hash}-{}", &digest.as_str()[7..]))
     }
 
     async fn read_checked(
@@ -74,34 +110,26 @@ impl MetadataDiskCache {
         digest: &str,
         size: Option<u64>,
         limit: u64,
-    ) -> Result<Option<Bytes>, Error> {
-        let path = self.entry_path(key, digest)?;
+    ) -> Result<Option<Bytes>, CacheError> {
+        let expected = ContentDigest::parse(digest)?;
+        let path = self.entry_path(key, &expected);
         let file = match File::open(path).await {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
         let limit = limit.min(CACHE_OBJECT_LIMIT);
         let metadata = file.metadata().await?;
-        if !metadata.is_file()
-            || metadata.len() > limit
-            || size.is_some_and(|size| size != metadata.len())
-        {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                "cache object size mismatch",
-            ));
+        if !metadata.is_file() {
+            return Err(CacheError::NotFile);
         }
+        check_size(metadata.len(), size, limit)?;
         let mut bytes = Vec::with_capacity(metadata.len() as usize);
         file.take(limit + 1).read_to_end(&mut bytes).await?;
-        if bytes.len() as u64 > limit
-            || size.is_some_and(|size| size != bytes.len() as u64)
-            || ContentDigest::from_bytes(&bytes).as_str() != digest
-        {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                "cache object integrity mismatch",
-            ));
+        check_size(bytes.len() as u64, size, limit)?;
+        let actual = ContentDigest::from_bytes(&bytes);
+        if actual != expected {
+            return Err(CacheError::ReadDigest { expected, actual });
         }
         Ok(Some(Bytes::from(bytes)))
     }
@@ -128,17 +156,14 @@ impl MetadataDiskCache {
         }
     }
 
-    async fn write_checked(&self, key: &str, digest: &str, bytes: &[u8]) -> Result<(), Error> {
-        let path = self.entry_path(key, digest)?;
-        if ContentDigest::from_bytes(bytes).as_str() != digest {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                "cache write digest mismatch",
-            ));
+    async fn write_checked(&self, key: &str, digest: &str, bytes: &[u8]) -> Result<(), CacheError> {
+        let expected = ContentDigest::parse(digest)?;
+        let path = self.entry_path(key, &expected);
+        let actual = ContentDigest::from_bytes(bytes);
+        if actual != expected {
+            return Err(CacheError::WriteDigest { expected, actual });
         }
-        let parent = path
-            .parent()
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid cache directory"))?;
+        let parent = path.parent().ok_or(CacheError::NoParent)?;
         fs::create_dir_all(parent).await?;
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -154,7 +179,7 @@ impl MetadataDiskCache {
             match options.open(&temporary).await {
                 Ok(file) => break (temporary, file),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             }
         };
         let result = async {
@@ -167,7 +192,7 @@ impl MetadataDiskCache {
         if result.is_err() {
             let _ = fs::remove_file(&temporary).await;
         }
-        result
+        result.map_err(CacheError::Io)
     }
 
     pub(super) async fn write(&self, key: &str, digest: &str, bytes: Bytes) {
@@ -221,5 +246,51 @@ impl MetadataDiskCache {
             retry_wait_millis: self.counts.retry_wait_millis.load(Ordering::Relaxed),
             requested_wait_millis: self.counts.requested_wait_millis.load(Ordering::Relaxed),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn cache_validation_preserves_the_failed_check() {
+        let dir = tempdir().unwrap();
+        let cache = MetadataDiskCache::new(dir.path());
+        let digest = ContentDigest::from_bytes(b"abc");
+        assert!(matches!(
+            cache.write_checked("key", "", b"abc").await,
+            Err(CacheError::Digest(OciError::InvalidDescriptor { .. }))
+        ));
+        assert!(matches!(
+            cache.write_checked("key", digest.as_str(), b"bad").await,
+            Err(CacheError::WriteDigest { .. })
+        ));
+        cache
+            .write_checked("key", digest.as_str(), b"abc")
+            .await
+            .unwrap();
+        assert!(matches!(
+            cache.read_checked("key", digest.as_str(), Some(4), 8).await,
+            Err(CacheError::Size {
+                expected: 4,
+                actual: 3
+            })
+        ));
+        assert!(matches!(
+            cache.read_checked("key", digest.as_str(), None, 2).await,
+            Err(CacheError::TooLarge {
+                limit: 2,
+                actual: 3
+            })
+        ));
+        fs::write(cache.entry_path("key", &digest), b"bad")
+            .await
+            .unwrap();
+        assert!(matches!(
+            cache.read_checked("key", digest.as_str(), None, 8).await,
+            Err(CacheError::ReadDigest { .. })
+        ));
     }
 }
