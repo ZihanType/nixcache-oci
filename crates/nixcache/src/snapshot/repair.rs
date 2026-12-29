@@ -9,7 +9,7 @@ use std::{
 
 use nixcache_core::json::from_slice;
 use nixcache_core::{
-    IndexEntry, PublicKey, RunAttempt, RunId, StoreHash,
+    IndexEntry, PublicKey, RunAttempt, RunId, StoreHash, UploadLedgerDraft,
     retention::{Isolation, Retry},
 };
 use nixcache_ghcr::{OciClient, ReqwestTransport};
@@ -262,25 +262,13 @@ pub(super) async fn confirm(
                 .iter()
                 .filter(|(_, e)| e.nar_digest == entry.nar_digest)
             {
-                if !matches!(
-                    current.ledger.isolated.get(other),
-                    Some(Isolation::Conflict | Isolation::Dependency)
-                ) {
-                    current
-                        .ledger
-                        .isolated
-                        .insert(other.clone(), Isolation::Archive);
-                }
+                isolate(&mut current.ledger, other, Isolation::Archive);
             }
         } else if matches!(body, Reviewed::Present)
             && matches!(manifest.status(), Some(Missing | Conflict))
             && fault.check_manifest()
         {
-            current
-                .ledger
-                .isolated
-                .entry(hash.clone())
-                .or_insert(Isolation::Manifest);
+            isolate(&mut current.ledger, hash, Isolation::Manifest);
             if manifest.status() == Some(Missing) {
                 affected.insert(hash.clone());
             }
@@ -325,6 +313,16 @@ pub(super) async fn confirm(
     }
     .await;
     summary.finish(outcome)
+}
+
+fn isolate(ledger: &mut UploadLedgerDraft, hash: &StoreHash, cause: Isolation) {
+    // 上一次修复可能尚未参与发布。再次隔离后要等下一次修复，不能沿用旧的待验标记。
+    ledger.repaired.remove(hash);
+    // 正文故障覆盖清单故障。已有的内容冲突或依赖缺失仍须分别处理。
+    let active = ledger.isolated.entry(hash.clone()).or_insert(cause);
+    if *active == Isolation::Manifest && cause == Isolation::Archive {
+        *active = cause;
+    }
 }
 
 impl Summary {
@@ -414,9 +412,59 @@ pub(super) async fn retries(session: &Run<'_>, auth: AuthTokenArgs) -> Result<()
 mod tests {
     use std::collections::BTreeMap;
 
-    use nixcache_core::json::from_str;
+    use nixcache_core::{UploadLedger, json::from_str, retention::ManagedArchive as LedgerArchive};
+    use time::UtcDateTime;
 
     use super::*;
+
+    #[test]
+    fn isolating_a_repaired_path_again_preserves_unrelated_repairs() {
+        let entries: BTreeMap<StoreHash, IndexEntry> =
+            from_str(include_str!("../round/selected.json")).unwrap();
+        let mut draft =
+            UploadLedger::new("owner/cache".into(), "ghcr.io".into(), UtcDateTime::now())
+                .unwrap()
+                .into_draft();
+        for (hash, entry) in &entries {
+            draft.uploads.insert(hash.clone(), draft.updated.clone());
+            draft.manifests.insert(
+                entry.manifest.as_ref().unwrap().digest.clone(),
+                LedgerArchive::try_new(
+                    entry.nar_digest.clone(),
+                    entry.narinfo_meta.file_size.unwrap().get(),
+                )
+                .unwrap(),
+            );
+            draft.repaired.insert(hash.clone());
+        }
+        // 清单刚刚修复，首轮实物验收前又发现正文或清单缺失。
+        let repaired = draft.finish().unwrap();
+        let hash = entries.keys().next().unwrap();
+        for cause in [Isolation::Archive, Isolation::Manifest] {
+            let mut draft = repaired.clone().into_draft();
+            isolate(&mut draft, hash, cause);
+            let isolated = draft.finish().unwrap();
+            assert_eq!(isolated.isolated.get(hash), Some(&cause));
+            assert!(!isolated.repaired.contains(hash));
+            assert_eq!(isolated.repaired.len(), entries.len() - 1);
+            assert_eq!(isolated.uploads, repaired.uploads);
+
+            let mut draft = isolated.into_draft();
+            isolate(&mut draft, hash, Isolation::Archive);
+            isolate(&mut draft, hash, Isolation::Manifest);
+            assert_eq!(
+                draft.finish().unwrap().isolated.get(hash),
+                Some(&Isolation::Archive)
+            );
+        }
+        for prior in [Isolation::Conflict, Isolation::Dependency] {
+            let mut draft = repaired.clone().into_draft();
+            draft.repaired.remove(hash);
+            draft.isolated.insert(hash.clone(), prior);
+            isolate(&mut draft, hash, Isolation::Archive);
+            assert_eq!(draft.finish().unwrap().isolated.get(hash), Some(&prior));
+        }
+    }
 
     #[test]
     fn reports_all_recheck_failures_and_the_later_commit_error() {
