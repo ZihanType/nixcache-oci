@@ -11,13 +11,14 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{SystemTime, SystemTimeError, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream::BoxStream};
 use serde::{Deserialize, Serialize};
-use serde_json::to_vec;
+use serde_json::{Error as EncodeError, to_vec};
+use thiserror::Error;
 
 use crate::{ContentDigest, TransportError};
 
@@ -39,6 +40,18 @@ pub(super) enum UploadEvent {
     },
 }
 
+#[derive(Debug, Error)]
+pub(super) enum JournalError {
+    #[error("上传计量时钟早于 Unix 纪元")]
+    Clock(#[from] SystemTimeError),
+    #[error("上传计量事件编码失败")]
+    Encode(#[from] EncodeError),
+    #[error("上传计量文件锁损坏")]
+    Poisoned,
+    #[error("上传计量文件操作失败")]
+    Io(#[from] io::Error),
+}
+
 #[derive(Clone)]
 pub(super) struct UploadJournal(Arc<Inner>);
 struct Inner {
@@ -53,7 +66,7 @@ impl fmt::Debug for UploadJournal {
     }
 }
 impl UploadJournal {
-    pub(super) fn open(path: &Path, private_metrics: bool) -> io::Result<Self> {
+    pub(super) fn open(path: &Path, private_metrics: bool) -> Result<Self, JournalError> {
         let mut options = OpenOptions::new();
         options.create(true).append(true);
         #[cfg(unix)]
@@ -64,11 +77,11 @@ impl UploadJournal {
         Self::from_writer(Box::new(options.open(path)?), private_metrics)
     }
 
-    fn from_writer(output: Box<dyn Write + Send>, private_metrics: bool) -> io::Result<Self> {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_nanos();
+    fn from_writer(
+        output: Box<dyn Write + Send>,
+        private_metrics: bool,
+    ) -> Result<Self, JournalError> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let journal = Self(Arc::new(Inner {
             output: Mutex::new(output),
             prefix: format!("{}-{nonce}", std::process::id()),
@@ -80,23 +93,20 @@ impl UploadJournal {
         Ok(journal)
     }
 
-    fn write(&self, event: UploadEvent) -> io::Result<()> {
+    fn write(&self, event: UploadEvent) -> Result<(), JournalError> {
         let mut line = to_vec(&event)?;
         line.push(b'\n');
-        let mut output = self
-            .0
-            .output
-            .lock()
-            .map_err(|_| io::Error::other("上传计量文件锁损坏"))?;
+        let mut output = self.0.output.lock().map_err(|_| JournalError::Poisoned)?;
         output.write_all(&line)?;
-        output.flush()
+        output.flush()?;
+        Ok(())
     }
 
     pub(super) fn wrap(
         &self,
         inner: BoxStream<'static, Result<Bytes, TransportError>>,
         identity: Option<ContentDigest>,
-    ) -> io::Result<BoxStream<'static, Result<Bytes, TransportError>>> {
+    ) -> BoxStream<'static, Result<Bytes, TransportError>> {
         let id = format!(
             "{}-{}",
             self.0.prefix,
@@ -110,9 +120,9 @@ impl UploadJournal {
             .is_err()
         {
             eprintln!("警告：无法记录上传开始时间");
-            return Ok(inner);
+            return inner;
         }
-        Ok(CountingStream {
+        CountingStream {
             inner,
             journal: self.clone(),
             id,
@@ -120,13 +130,10 @@ impl UploadJournal {
             timeline: Vec::new(),
             finished: false,
         }
-        .boxed())
+        .boxed()
     }
 
-    pub(super) fn bytes(
-        &self,
-        bytes: Bytes,
-    ) -> io::Result<BoxStream<'static, Result<Bytes, TransportError>>> {
+    pub(super) fn bytes(&self, bytes: Bytes) -> BoxStream<'static, Result<Bytes, TransportError>> {
         // 仅构建和统一发布显式启用。完整请求体的身份只允许写入随后加密的计量附件。
         let identity = self
             .0
@@ -152,7 +159,7 @@ struct CountingStream {
     finished: bool,
 }
 impl CountingStream {
-    fn finish(&mut self) -> io::Result<()> {
+    fn finish(&mut self) -> Result<(), JournalError> {
         if !self.finished {
             self.finished = true;
             self.journal.write(UploadEvent::End {
@@ -210,7 +217,7 @@ mod tests {
     use futures_util::StreamExt;
     use nixcache_core::json::from_str;
 
-    use super::{UploadEvent, UploadJournal};
+    use super::{JournalError, UploadEvent, UploadJournal};
     #[derive(Clone, Default)]
     struct Output(Arc<Mutex<Vec<u8>>>);
     impl Write for Output {
@@ -237,7 +244,7 @@ mod tests {
         let output = Output::default();
         let journal = UploadJournal::from_writer(Box::new(output.clone()), false).unwrap();
         for _ in 0..2 {
-            let mut body = journal.bytes(Bytes::from(vec![42; 100_000])).unwrap();
+            let mut body = journal.bytes(Bytes::from(vec![42; 100_000]));
             assert_eq!(body.next().await.unwrap().unwrap().len(), 65_536);
             drop(body);
         }
@@ -268,10 +275,10 @@ mod tests {
         assert_eq!(output.events().len(), 1);
         let stream = futures_util::stream::iter(vec![
             Ok(Bytes::from_static(b"abc")),
-            Err(io::Error::other("断流").into()),
+            Err(io::Error::from(io::ErrorKind::ConnectionReset).into()),
         ])
         .boxed();
-        let mut stream = journal.wrap(stream, None).unwrap();
+        let mut stream = journal.wrap(stream, None);
         assert!(stream.next().await.unwrap().is_ok());
         assert!(stream.next().await.unwrap().is_err());
         drop(stream);
@@ -285,10 +292,7 @@ mod tests {
         struct Limited(usize);
         impl Write for Limited {
             fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-                self.0 = self
-                    .0
-                    .checked_sub(1)
-                    .ok_or_else(|| io::Error::other("日志已满"))?;
+                self.0 = self.0.checked_sub(1).ok_or(io::ErrorKind::StorageFull)?;
                 Ok(data.len())
             }
 
@@ -298,7 +302,7 @@ mod tests {
         }
         for limit in [1, 2] {
             let journal = UploadJournal::from_writer(Box::new(Limited(limit)), false).unwrap();
-            let mut stream = journal.bytes(Bytes::from_static(b"abc")).unwrap();
+            let mut stream = journal.bytes(Bytes::from_static(b"abc"));
             assert_eq!(stream.next().await.unwrap().unwrap(), "abc");
             assert!(stream.next().await.is_none());
         }
@@ -309,13 +313,17 @@ mod tests {
         struct Broken;
         impl Write for Broken {
             fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                Err(io::Error::other("只读"))
+                Err(io::ErrorKind::PermissionDenied.into())
             }
 
             fn flush(&mut self) -> io::Result<()> {
                 Ok(())
             }
         }
-        assert!(UploadJournal::from_writer(Box::new(Broken), false).is_err());
+        assert!(
+            matches!(UploadJournal::from_writer(Box::new(Broken), false),
+                Err(JournalError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
+            )
+        );
     }
 }

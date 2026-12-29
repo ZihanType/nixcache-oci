@@ -249,24 +249,24 @@ impl ReqwestTransport {
         }
     }
 
-    fn bytes_body(&self, bytes: Bytes) -> Result<Body, TransportError> {
+    fn bytes_body(&self, bytes: Bytes) -> Body {
         let mut remaining = bytes.len();
         let stream = match &self.journal {
-            Some(journal) if !bytes.is_empty() => journal.bytes(bytes)?,
+            Some(journal) if !bytes.is_empty() => journal.bytes(bytes),
             _ if self.transfer.is_some() => once(async move { Ok(bytes) }).boxed(),
-            _ => return Ok(Body::from(bytes)),
+            _ => return Body::from(bytes),
         };
         let Some(transfer) = self.transfer.clone() else {
-            return Ok(Body::wrap_stream(stream));
+            return Body::wrap_stream(stream);
         };
-        Ok(Body::wrap_stream(stream.inspect(move |chunk| {
+        Body::wrap_stream(stream.inspect(move |chunk| {
             if let Ok(chunk) = chunk {
                 remaining -= chunk.len();
                 if remaining == 0 {
                     transfer.0.store(true, Ordering::Relaxed);
                 }
             }
-        })))
+        }))
     }
 
     pub fn client(&self) -> &Client {
@@ -391,7 +391,7 @@ impl OciTransport for ReqwestTransport {
                 self.client
                     .put(url)
                     .headers(headers)
-                    .body(self.bytes_body(body)?),
+                    .body(self.bytes_body(body)),
             )
             .await
             .map_err(map_reqwest_error)?;
@@ -412,7 +412,7 @@ impl OciTransport for ReqwestTransport {
                 self.client
                     .put(url)
                     .headers(headers)
-                    .body(self.bytes_body(body)?),
+                    .body(self.bytes_body(body)),
             )
             .await
             .map_err(map_reqwest_error)?;
