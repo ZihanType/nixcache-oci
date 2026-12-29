@@ -18,7 +18,7 @@
 2. Rust 检查可以在本机执行。CI 验证原生工具、Loom、安装器和 OCI 集成，并用真实 Nix 检查缓存的读写与签名。
 3. 推送 main 后，[发行工作流](../.github/workflows/release-and-cache.yml) 再次通过质量门禁，在 Linux 上生成全部产物。Linux x86_64 工具复用质量门禁的产物。Apple Silicon 工具必须通过静态检查，构建失败或产物缺失时停止发布。
 4. 发布不可覆盖的 `bin-<源码提交>` 预发行。机器人从三份真实资产生成候选清单。`release` 是 CLI 版本，`version` 是 40 位源码提交，`nixcache` 按平台记录 URL 和 SHA-256 SRI。Linux x86_64 和 ARM64 分别在禁用 Nix 的环境中下载、校验并运行工具，两者通过后才能将清单单独提交到 main。
-5. 核对清单和源码提交之间只有该文件变化。重新下载全部三份资产并复算摘要，在 Apple Silicon 本机按下文运行实际发行件。全部通过后，才在清单提交创建稳定标签和 GitHub Release。预发行和带 `[skip ci]` 的清单提交不会自动创建稳定发行。
+5. 核对清单和源码提交之间只有该文件变化。重新下载全部三份资产并复算摘要。全部通过后，才在清单提交创建稳定标签和 GitHub Release。预发行和带 `[skip ci]` 的清单提交不会自动创建稳定发行。
 6. 公共工作流的 Action 与私有配置的 Flake 输入固定到同一稳定标签。仅更新对应的锁节点，核实锁定提交等于清单提交。同步核对调用方的 Action 输入，特别是[两项必填保留期限](operations.md#查询与回收)。
 
 在真实资产可用前，源码版本可以领先仓库中上次生成的清单。此时使用源码构建验证，不能拿旧清单安装新版，不能用测试版或手填摘要替代实际发行件。标签发布前在清单提交核对以下条件。
@@ -46,9 +46,11 @@ node scripts/verify-darwin.mjs "$target_dir/aarch64-apple-darwin/release/nixcach
 
 构建后和生成发行清单前都会检查 Mach-O 可执行格式、ARM64 架构、系统库依赖和临时签名的代码页摘要。临时签名用于本机执行，不提供开发者身份认证或 Apple 公证。
 
-## 在 Apple Silicon 本机验证候选清单
+## 在缓存构建中验证 Apple Silicon 工具
 
-检出清单提交，在本机按清单校验真实发行件。无需生产凭据。无需单独的 macOS Actions 任务。真实 Darwin 配置仍须在 macOS Runner 上构建。
+稳定发行前由 Linux 检查 Darwin 产物。切换调用方后，在全平台缓存构建的 Apple Silicon Runner 上按同版清单安装工具，核对工具实际启动、Darwin 配置构建及缓存验收结果。未取得 Runner 时记为待验证，不能将静态检查或其他平台成功算作 Darwin 通过。
+
+排查启动故障时，可在 Apple Silicon 本机检出清单提交并执行以下命令，无需生产凭据。
 
 ```fish
 set -l check (mktemp -d)

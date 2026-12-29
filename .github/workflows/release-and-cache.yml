@@ -98,7 +98,7 @@ jobs:
           fi
           gh release create "$tag" \
             all-binaries/nixcache-{x86_64-linux,aarch64-linux,aarch64-darwin} \
-            --target "$GITHUB_SHA" --prerelease --title "工具产物 $GITHUB_SHA" --notes '三平台原生工具已通过质量门禁。Apple Silicon 在 Linux 交叉编译并通过静态检查，真机执行在本机完成。'
+            --target "$GITHUB_SHA" --prerelease --title "工具产物 $GITHUB_SHA" --notes '三平台原生工具已通过质量门禁。Apple Silicon 在 Linux 交叉编译并通过静态检查，实际运行随 Darwin 缓存构建验证。'
 
   verify-installer:
     needs: publish
