@@ -26,7 +26,9 @@
 
 ## 发行与文档
 
-本仓库供个人使用，无需为旧版本保留兼容入口。README 只介绍当前用法，版本变更写入[发行说明](docs/releases.md#变更记录)。
+本仓库更新频繁，不为旧版本保留兼容入口。代码、注释和使用文档只描述当前支持的行为及面向未来的约束，版本变更历史由 Git 提交记录。
+
+面向 AI 的领域文档、架构决策、规格和工单保留仍有参考价值的设计理由、方案取舍、验收依据和执行上下文。及时清理失效的决策和重复的过程记录，明确区分当前约束与历史背景。历史操作授权不得沿用。
 
 ## 验证方式
 
@@ -36,16 +38,26 @@
 
 临时验证分支可以更新自己的 GitHub Actions 缓存。清理分支时，先确认该分支的工作流已结束，再用 `gh cache list --ref refs/heads/<临时分支>` 核对范围。用 `gh cache delete --all --ref refs/heads/<临时分支> --succeed-on-no-caches` 清理该分支的缓存并复查，不得省略完整 ref 或清理其他分支。
 
-## Agent skills
+## 按需阅读索引
 
-### Issue tracker
+Nix 二进制缓存采用单一上下文。探索代码前，按[领域文档规则](docs/agents/domain.md)阅读共用的[术语表](GLOSSARY.md)，再按任务查阅相关[架构决策](docs/adr/)。遇到相互冲突的记录，核对当前实现和决策的适用范围，指出具体冲突。
 
-规格和工单以本地 Markdown 文件保存在 `.scratch/<feature>/`，详见 `docs/agents/issue-tracker.md`。
+| 任务                                       | 优先阅读                                                                                                                                            |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 配置缓存目标、初始化或删除缓存包           | [GHCR 与包归属](docs/adr/0008-ghcr-only.md)、[初始化](docs/operations.md#初始化缓存包)、[整包删除条件](docs/operations.md#明确要求销毁整个缓存包时) |
+| 捕获构建结果、收尾补漏或判断免传           | [捕获范围](docs/operations.md#捕获构建结果)、[官方签名与同派生输出](docs/adr/0006-verify-official-substitutes.md)                                   |
+| 统一发布、验收或重试                       | [生产索引和账本的提交](docs/adr/0038-return-to-ghcr-publication.md#空包初始化与提交)、[发布与验收](docs/operations.md#发布与验收)                   |
+| 修改路径清单、隔离故障、重建索引或回收归档 | [按路径保存 narinfo](docs/adr/0039-store-narinfo-per-path.md)、[故障恢复](docs/recovery.md)、[查询与回收](docs/operations.md#查询与回收)            |
+| 接入个人代理或 Nix 项目                    | [个人设备](docs/operations.md#个人设备)、[Nix 接入](nix/README.md)                                                                                  |
+| 分析缓存复用、上传量或存储占用             | [历史报告](docs/operations.md#历史报告)、[构建观测](docs/operations.md#构建观测)、[存储盘点](docs/operations.md#存储盘点)                           |
+| 更新依赖、构建或发行工具                   | [依赖更新](docs/releases.md#依赖更新)、[本地验证](README.md#本地验证)、[验证与发布顺序](docs/releases.md#验证与发布顺序)                            |
 
-### Triage labels
+### 规格与工单
 
-普通工单的 `Status` 使用五个默认分诊标签，详见 `docs/agents/triage-labels.md`。
+规格和工单以 Markdown 保存在 `.scratch/<feature>/`。创建、领取或更新工单时查阅[工单规则](docs/agents/issue-tracker.md)。普通工单的 `Status` 使用[五个默认分诊标签](docs/agents/triage-labels.md)。
 
-### Domain docs
+接续纯 GHCR 统一发布工作时，先读[规格](.scratch/platform-publication/spec.md)和[当前方向](.scratch/platform-publication/decisions.md#当前方向)，再按任务核对工单中的前置条件、验收结果和待办。
 
-Nix 二进制缓存采用单一上下文（single-context），共用根目录的 `GLOSSARY.md` 和 `docs/adr/`，详见 `docs/agents/domain.md`。
+- 生产切换和个人代理验收见[工单 13](.scratch/platform-publication/issues/13-production-cutover.md)。
+- 七轮构建性能验收见[工单 14](.scratch/platform-publication/issues/14-measure-seven.md)。
+- 三日观测和取消付费条件见[工单 15](.scratch/platform-publication/issues/15-observe-and-cancel.md)，复核[隔离恢复演练证据](.scratch/platform-publication/issues/11-rehearse-migration.md#独立恢复)。
