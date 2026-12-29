@@ -14,7 +14,7 @@ use serde_json::from_str;
 use crate::{
     BuilderError,
     env::Env,
-    nix::{CaptureMode, ClosureEngine, NixCli, filter::NixPathInfoItem},
+    nix::{ClosureEngine, NixCli, filter::NixPathInfoItem},
     retention::invalid,
 };
 
@@ -34,11 +34,17 @@ pub(crate) struct PrivateCandidate {
     pub staged: bool,
 }
 
+/// 回执必须显式声明捕获整个构建闭包，无法识别的范围在解码时拒绝。
+#[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum CaptureMode {
+    #[default]
+    BuildClosure,
+}
+
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub(crate) struct Capture {
-    /// 仅由 --build-json 产生，发布时据此检查捕获范围和保留根。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub build_json_mode: Option<CaptureMode>,
+    pub build_json_mode: CaptureMode,
     /// 构建失败时保留原目标及其预期输出。空运行时闭包只能用于已核实的部分发布。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partial: Option<PartialBuild>,
@@ -184,11 +190,10 @@ impl Submission {
             let hash =
                 validate_store_path(&item.path).map_err(|_| invalid("invalid captured path"))?;
             let message = content(item)?;
-            if c.build_json_mode == Some(CaptureMode::BuildClosure)
-                && item
-                    .references
-                    .iter()
-                    .any(|path| !all.contains(path) || Some(path) == c.probe.as_ref())
+            if item
+                .references
+                .iter()
+                .any(|path| !all.contains(path) || Some(path) == c.probe.as_ref())
             {
                 return Err(invalid("捕获集合缺少依赖或引用了独立探针"));
             }
@@ -270,8 +275,7 @@ impl Capture {
             .map(|i| (&i.path, i))
             .collect::<HashMap<_, _>>();
         if let Some(partial) = &self.partial {
-            if self.build_json_mode != Some(CaptureMode::BuildClosure)
-                || self.probe.is_none()
+            if self.probe.is_none()
                 || paths.len() < 2
                 || partial.derivations.is_empty()
                 || partial
@@ -296,37 +300,20 @@ impl Capture {
         }
         let mut reachable = HashSet::new();
         let mut pending = self.roots.iter().collect::<Vec<_>>();
-        let roots_only = self.build_json_mode == Some(CaptureMode::RootsOnly);
         // 运行时闭包从输出重新遍历。构建工具和独立探针不属于下载验收范围。
         while let Some(path) = pending.pop() {
             if reachable.insert(path) {
                 let item = paths
                     .get(path)
                     .ok_or_else(|| invalid("missing runtime dependency"))?;
-                if !roots_only {
-                    pending.extend(&item.references);
-                }
+                pending.extend(&item.references);
             }
         }
         let runtime = self.runtime.iter().collect::<HashSet<_>>();
-        let valid_runtime = if roots_only {
-            runtime.is_empty()
-        } else {
-            runtime == reachable
-        };
-        if !valid_runtime || runtime.len() != self.runtime.len() {
+        if runtime != reachable || runtime.len() != self.runtime.len() {
             return Err(invalid("runtime closure incomplete"));
         }
-        let expected = if self.build_json_mode == Some(CaptureMode::BuildClosure) {
-            ClosureEngine::extract_gc_roots(paths.keys().copied())
-        } else {
-            reachable.extend(&self.probe);
-            if reachable.len() != paths.len() || paths.keys().any(|path| !reachable.contains(path))
-            {
-                return Err(invalid("paths outside the selected capture scope"));
-            }
-            ClosureEngine::extract_gc_roots(self.roots.iter().chain(&self.probe))
-        };
+        let expected = ClosureEngine::extract_gc_roots(paths.keys().copied());
         if gc_roots != expected {
             return Err(invalid("capture roots incomplete"));
         }
@@ -353,6 +340,7 @@ pub(crate) fn check_content(
 mod tests {
     use nixcache_core::NarInfo;
     use ring::signature::{Ed25519KeyPair, KeyPair};
+    use serde_json::{from_value, json, to_value};
 
     use super::*;
 
@@ -391,58 +379,44 @@ mod tests {
 
     #[test]
     fn recheck_official_evidence_offline() {
-        // 来自触发本次排查的 Linux 构建，保留 cache.nixos.org 的真实签名供离线复验。
         let info = NarInfo::parse(include_str!("nix/bun.narinfo")).unwrap();
-        let receipt = BuildReceipt::new(
-            SystemArch::from("x86_64-linux"),
-            "owner/repo".into(),
-            "2026-12-15T20:09:00Z".into(),
-            None,
-            HashMap::from([(
-                validate_store_path(&info.store_path).unwrap(),
-                PathOutcome::Official,
-            )]),
-            vec![],
-            None,
-        )
-        .unwrap();
-        let mut submission = Submission {
-            receipt,
-            capture: Capture {
-                input: Env::get("NIXCACHE_INPUT_ID"),
-                paths: vec![NixPathInfoItem {
-                    path: info.store_path.clone(),
-                    nar_hash: info.nar_hash.clone(),
-                    nar_size: info.nar_size,
-                    references: info.references.clone(),
-                    signatures: info.signatures.clone(),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
+        let mut item = NixPathInfoItem {
+            path: info.store_path.clone(),
+            nar_hash: info.nar_hash.clone(),
+            nar_size: info.nar_size,
+            references: info.references.clone(),
+            signatures: info.signatures.clone(),
+            ..Default::default()
         };
-        // 单个官方条目只声明根产物，以免测试依赖整个外部闭包。
-        submission.capture.build_json_mode = Some(CaptureMode::RootsOnly);
-        submission.capture.roots = vec![info.store_path.clone()];
-        submission.receipt.active_gc_roots =
-            ClosureEngine::extract_gc_roots(&submission.capture.roots);
-        submission.receipt.public_key = Some(OFFICIAL_KEY.into());
-        submission.validate(OFFICIAL_KEY).unwrap();
-        submission.capture.paths[0].nar_size += 1;
-        assert!(submission.validate(OFFICIAL_KEY).is_err());
-        submission.capture.paths[0].nar_size = info.nar_size;
-        submission.capture.paths[0].signatures = vec!["cache.nixos.org-1:forged".into()];
-        assert!(submission.validate(OFFICIAL_KEY).is_err());
+        let verified = |item: &NixPathInfoItem| {
+            official_signature(&content(item).unwrap(), &item.signatures).is_some()
+        };
+        assert!(verified(&item));
+        item.nar_size += 1;
+        assert!(!verified(&item));
+        item.nar_size -= 1;
+        item.signatures = vec!["cache.nixos.org-1:forged".into()];
+        assert!(!verified(&item));
     }
 
     #[test]
-    fn runtime_receipts_exclude_build_inputs_but_keep_an_independent_probe() {
+    fn receipts_require_an_explicit_build_closure() {
+        let mut value = to_value(Capture::default()).unwrap();
+        assert_eq!(value["build_json_mode"], "build-closure");
+        from_value::<Capture>(value.clone()).unwrap();
+        value["build_json_mode"] = json!("unknown");
+        assert!(from_value::<Capture>(value.clone()).is_err());
+        value.as_object_mut().unwrap().remove("build_json_mode");
+        assert!(from_value::<Capture>(value).is_err());
+    }
+
+    #[test]
+    fn retention_includes_build_tools_but_runtime_excludes_tools_and_probes() {
         let root = "/nix/store/00000000000000000000000000000000-root".to_owned();
         let dep = "/nix/store/11111111111111111111111111111111-dep".to_owned();
         let probe = "/nix/store/22222222222222222222222222222222-probe".to_owned();
         let tool = "/nix/store/33333333333333333333333333333333-compiler".to_owned();
         let mut c = Capture {
-            build_json_mode: Some(CaptureMode::RuntimeClosure),
             paths: [&root, &dep, &probe]
                 .into_iter()
                 .map(|path| NixPathInfoItem {
@@ -463,7 +437,7 @@ mod tests {
         c.paths[2].references.push(dep.clone());
         assert!(c.validate_probe().is_err());
         c.paths[2].references.clear();
-        let roots = ClosureEngine::extract_gc_roots(&[root.clone(), probe.clone()]);
+        let roots = ClosureEngine::extract_gc_roots(&[root.clone(), dep.clone(), probe.clone()]);
         c.validate_closure(&roots).unwrap();
         c.paths.push(NixPathInfoItem {
             path: tool.clone(),
@@ -471,9 +445,6 @@ mod tests {
         });
         assert!(c.validate_closure(&roots).is_err());
         let all = ClosureEngine::extract_gc_roots(&[root, dep, probe, tool]);
-        assert!(c.validate_closure(&all).is_err());
-        c.build_json_mode = Some(CaptureMode::BuildClosure);
-        assert!(c.validate_closure(&roots).is_err());
         c.validate_closure(&all).unwrap();
         c.runtime.pop();
         assert!(c.validate_closure(&all).is_err());
@@ -485,7 +456,6 @@ mod tests {
         let probe = "/nix/store/22222222222222222222222222222222-probe".to_owned();
         let missing = "/nix/store/33333333333333333333333333333333-root".to_owned();
         let mut c = Capture {
-            build_json_mode: Some(CaptureMode::BuildClosure),
             paths: [&dep, &probe]
                 .into_iter()
                 .map(|path| NixPathInfoItem {
@@ -509,9 +479,6 @@ mod tests {
         assert!(c.validate_closure(&all).is_err());
         c.partial.as_mut().unwrap().outputs.push(dep.clone());
         c.validate_closure(&all).unwrap();
-        c.build_json_mode = Some(CaptureMode::RuntimeClosure);
-        assert!(c.validate_closure(&all).is_err());
-        c.build_json_mode = Some(CaptureMode::BuildClosure);
         c.probe = None;
         assert!(c.validate_closure(&all).is_err());
         c.probe = Some(probe.clone());

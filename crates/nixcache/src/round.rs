@@ -20,7 +20,7 @@ use crate::{
     cli::ReadArgs,
     env::Env,
     init::check_scheduling,
-    nix::{CaptureMode, exporter::ExportedStorePath, official},
+    nix::{exporter::ExportedStorePath, official},
     production::{Prepared, Production, isolated},
     receipt::{Submission, check_content, content, trust},
     snapshot::{Reason, cache::official_archives},
@@ -152,7 +152,6 @@ impl Round {
             || origin.run_id != Some(self.run)
             || attempt == 0
             || attempt > self.attempt
-            || capture.build_json_mode != Some(CaptureMode::BuildClosure)
             || capture.probe.is_none()
             || capture.private.values().any(|candidate| {
                 candidate.staged

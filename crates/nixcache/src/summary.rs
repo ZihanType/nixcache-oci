@@ -18,48 +18,6 @@ async fn append_summary(content: String, target_file_opt: Option<&str>) {
     }
 }
 
-/// 只统计第三方候选。整批超时后，未发出请求的候选也计入回退。
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct OfficialChecks {
-    pub queried: usize,
-    pub skipped: usize,
-    pub fallback: usize,
-}
-
-/// 为 Session Capture 步骤生成并写入 GitHub Actions Step Summary
-pub async fn write_session_capture_summary(
-    job_id: &str,
-    system: &str,
-    candidate_paths: usize,
-    uploaded_blobs: usize,
-    checks: OfficialChecks,
-) {
-    write_session_capture_summary_to(
-        job_id,
-        system,
-        candidate_paths,
-        uploaded_blobs,
-        checks,
-        None,
-    )
-    .await;
-}
-
-pub async fn write_session_capture_summary_to(
-    job_id: &str,
-    system: &str,
-    candidate_paths: usize,
-    uploaded_blobs: usize,
-    checks: OfficialChecks,
-    file_opt: Option<&str>,
-) {
-    let content = format!(
-        "### 📦 NixCache Session Captured\n\n- **Job:** `{job_id}`\n- **System:** `{system}`\n- **Candidate Paths:** `{candidate_paths}`\n- **Uploaded Blobs:** `{uploaded_blobs}`\n- **官方缓存查询** `{}` 次，免上传 `{}` 条，回退上传 `{}` 条\n",
-        checks.queried, checks.skipped, checks.fallback
-    );
-    append_summary(content, file_opt).await;
-}
-
 pub async fn write_package_deletion_summary(preview: Option<&PackageDeletionPreview>) {
     let content = if let Some(summary) = preview {
         format!("### GHCR Package Deletion Preview\n\n{summary}\n")

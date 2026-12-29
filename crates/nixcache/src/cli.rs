@@ -264,12 +264,9 @@ mod tests {
     fn scopes_are_explicit_and_disjoint() {
         for args in [
             "capture",
-            "capture --prepare-private",
+            "capture --build-session s --build-json b",
             "init --path p",
             "init --build-json b",
-            "capture --path p --build-json b",
-            "capture --path p",
-            "promote",
             "delete-package --repo team/cache",
             "delete-package --confirm",
             "delete-package --repo team/cache --confirm",
@@ -281,11 +278,6 @@ mod tests {
             "gc --retention-days 7 --snapshot-retention-days 0",
             "gc --retention-days 3 --snapshot-retention-days invalid",
             "gc --check-permissions --dry-run",
-            "gc --policy reachable",
-            "build",
-            "session init",
-            "purge --all",
-            "promote --track-uploads",
         ] {
             assert!(
                 Cli::try_parse_from(["nixcache"].into_iter().chain(args.split_whitespace()))

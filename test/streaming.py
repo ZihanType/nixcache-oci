@@ -537,7 +537,6 @@ def check_order(binary, env, check, registry_reads):
             delivery = json.loads((run / "receipt-timing.json").read_text())
             assert delivery["deliveryMs"] == delivery["finishedAtMs"] - end
             assert delivery["deliveryMs"] >= sample["timing"]["finishMs"]
-            assert "D1" not in (run / "summary").read_text()
             assert metrics["scopeMs"] + metrics["closureMs"] <= sample["timing"]["finishMs"]
             assert metrics["startupMs"] == start-registered
             assert 0 <= metrics["indexMs"] <= metrics["proxyMs"]

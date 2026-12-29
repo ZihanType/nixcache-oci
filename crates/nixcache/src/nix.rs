@@ -7,7 +7,7 @@ pub mod filter;
 pub(crate) mod official;
 pub(crate) mod signing;
 
-pub use closure::{CaptureMode, ClosureEngine};
+pub use closure::ClosureEngine;
 pub use discovery::resolve_flake_output_hashes;
 pub use driver::NixCli;
 pub use exporter::{ParallelExportConfig, ParallelExporter};

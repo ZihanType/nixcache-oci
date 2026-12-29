@@ -38,12 +38,14 @@ use crate::{
     artifact::private_file,
     env::Env,
     nix::{
-        CaptureMode, ClosureEngine, NixCli, STORE_PATH_BATCH_SIZE,
+        ClosureEngine, NixCli, STORE_PATH_BATCH_SIZE,
         diagnostic::{Cause, Failures, Group},
         exporter::ExportPhase,
         filter::NixPathInfoItem,
     },
-    receipt::{Capture, Submission, attempt, content, official_signature, verify_private},
+    receipt::{
+        Capture, CaptureMode, Submission, attempt, content, official_signature, verify_private,
+    },
 };
 
 fn save(path: &Path, bytes: &[u8]) -> Result<(), ProxyError> {
@@ -243,7 +245,7 @@ fn affected(paths: &[NixPathInfoItem], mut blocked: HashSet<String>) -> HashSet<
     blocked
 }
 
-// 只复用与本机完整指纹一致的候选。已失效的旧版复用记录必须重新取证。
+// 只复用与本机完整指纹一致的候选。已失效的复用记录必须重新取证。
 // 新上传尚未进生产索引，可以直接沿用已经回读的清单。
 async fn reuse<'a>(
     paths: impl Iterator<Item = &'a NixPathInfoItem>,
@@ -617,7 +619,7 @@ async fn complete(
     runtime.sort_unstable();
     let active = ClosureEngine::extract_gc_roots(paths.iter().map(|p| &p.path));
     let mut capture = Capture {
-        build_json_mode: Some(CaptureMode::BuildClosure),
+        build_json_mode: CaptureMode::BuildClosure,
         partial: scope.partial,
         input: Env::get("NIXCACHE_INPUT_ID"),
         attempt: Some(attempt),
