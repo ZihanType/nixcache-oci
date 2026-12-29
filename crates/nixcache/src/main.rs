@@ -71,7 +71,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
     OciTargetArgs::validate_environment()?;
     if matches!(&cli.command, Commands::List(_)) && env::var_os("NIXCACHE_TARGET_TAG").is_some() {
-        return Err(CliError::RemovedSetting("NIXCACHE_TARGET_TAG").into());
+        return Err(CliError::UnsupportedSetting("NIXCACHE_TARGET_TAG").into());
     }
     if matches!(
         &cli.command,
@@ -85,7 +85,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             "NIXCACHE_GC_POLICY",
         ] {
             if env::var_os(key).is_some() {
-                return Err(CliError::RemovedSetting(key).into());
+                return Err(CliError::UnsupportedSetting(key).into());
             }
         }
     }

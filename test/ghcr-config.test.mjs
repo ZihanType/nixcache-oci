@@ -1,36 +1,41 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import test from 'node:test';
 
-const defaults = {
-  CACHE_REPO: 'Owner/nix-cache', REMOVED_REGISTRY: '__unset__', REMOVED_REGISTRY_KIND: '__unset__',
-};
-function check(settings) {
+function check(settings, action = 'init') {
   return spawnSync('bash', ['actions/check-ghcr.sh'], {
-    encoding: 'utf8', env: { PATH: process.env.PATH, ...defaults, ...settings },
+    encoding: 'utf8', env: { PATH: process.env.PATH, CACHE_REPO: 'Owner/nix-cache',
+      GITHUB_ACTION_PATH: 'actions/' + action, ...settings },
   });
 }
 
-test('在安装工具之前拒绝旧的注册表输入与环境变量', () => {
-  for (const action of ['init', 'capture', 'gc', 'finish', 'proxy', 'report', 'verify']) {
-    const yaml = readFileSync(`actions/${action}/action.yml`, 'utf8');
-    const first = yaml.split('  steps:\n')[1].split('\n    - ')[0];
-    assert.match(first, /check-ghcr\.sh/, action);
-    assert.match(first, /inputs\.registry-kind/, action);
-    assert.match(first, /inputs\.registry }}/, action);
-    if (action === 'gc') {
-      assert.match(first, /inputs\.delete-blobs/, action);
-      assert.match(first, /inputs\.strict/, action);
-      assert.match(first, /inputs\.policy/, action);
+test('所有复合 Action 在第一步拒绝多余输入，检查下标与声明总数一致', () => {
+  for (const item of readdirSync('actions', { withFileTypes: true }).filter(d => d.isDirectory())) {
+    const yaml = readFileSync('actions/' + item.name + '/action.yml', 'utf8');
+    const block = yaml.split(/^inputs:\s*$/m)[1]?.split(/^\S/m)[0] ?? '';
+    const count = [...block.matchAll(/^  [\w-]+:/gm)].length;
+    // Runner 会把未指定的声明也填入 inputs。先将通配结果转回数组，
+    // 再将第一个越界值编码为 JSON，以区分 null 和空字符串。
+    const first = yaml.split('  steps:\n')[1].split('\n    - ')[1];
+    const expression = "toJSON(fromJSON(toJSON(inputs.*))[" + count + "]) != 'null'";
+    assert.ok(first.includes(expression), item.name);
+    assert.match(first, /exit 1/, item.name);
+    if (item.name !== 'install') {
+      assert.match(yaml.split('install.sh')[0], /id: config\n[\s\S]*check-ghcr\.sh/, item.name);
+      // 校验前就失败时不能读取本次任务中其他步骤留下的报告和诊断。
+      for (const condition of yaml.match(/if: (?:always|failure)\(\).*/g) ?? []) {
+        assert.match(condition, /&& steps\.config\.outcome == 'success'/, item.name);
+      }
     }
   }
+});
+
+test('拒绝有歧义的注册表和仓库目标', () => {
   assert.equal(check({}).status, 0);
   for (const settings of [
-    { REMOVED_REGISTRY: 'ghcr.io' }, { REMOVED_REGISTRY_KIND: 'ghcr' },
-    { REMOVED_REGISTRY: '' }, { NIXCACHE_REGISTRY: 'other.example' },
-    { NIXCACHE_REGISTRY_KIND: '' }, { CACHE_REPO: 'owner/repo/nix-cache' },
-    { CACHE_REPO: 'team/..' }, { CACHE_REPO: 'team/' },
+    { NIXCACHE_REGISTRY: 'other.example' }, { NIXCACHE_REGISTRY_KIND: '' },
+    { CACHE_REPO: 'owner/repo/nix-cache' }, { CACHE_REPO: 'team/..' }, { CACHE_REPO: 'team/' },
   ]) assert.equal(check(settings).status, 1);
 });
 
@@ -40,7 +45,7 @@ test('独立初始化只调用 init，按需保存每次尝试的计量', () => 
   assert.match(action, /NIXCACHE_REPO: .*inputs.repo/);
   assert.match(action, /GITHUB_TOKEN: .*inputs.github-token/);
   assert.match(action, /if: always\(\).*inputs.metrics[\s\S]*nixcache-upload-prepare-attempt-.*github.run_attempt[\s\S]*path: .*\/nixcache-init\.jsonl/);
-  const command = action.split('      run: |\n')[1].split('\n    - name:')[0];
+  const command = action.split('      run: |\n')[2].split('\n    - name:')[0];
   for (const metrics of ['true','false']) {
     const result = spawnSync('bash', ['-e', '-c', 'nixcache() { echo "$*|${NIXCACHE_UPLOAD_JOURNAL-}"; }\n' + command], {
       env: { PATH: process.env.PATH, METRICS: metrics, RUNNER_TEMP: '/runner temp' }, encoding: 'utf8',
@@ -50,13 +55,12 @@ test('独立初始化只调用 init，按需保存每次尝试的计量', () => 
   }
 });
 
-test('旧清理参数会失败，非清理入口不受影响', () => {
-  const cleanup = { REMOVED_POLICY: '__unset__', REMOVED_DELETE_BLOBS: '__unset__', REMOVED_STRICT: '__unset__' };
-  assert.equal(check(cleanup).status, 0);
+test('在写入或删除前拒绝会改变操作范围的环境配置', () => {
   assert.equal(check({ NIXCACHE_STRICT: 'true' }).status, 0);
-  for (const key of ['REMOVED_POLICY', 'NIXCACHE_GC_POLICY', 'REMOVED_DELETE_BLOBS', 'REMOVED_STRICT', 'NIXCACHE_STRICT', 'NIXCACHE_DELETE_BLOBS']) {
-    assert.equal(check({ ...cleanup, [key]: 'true' }).status, 1);
+  for (const key of ['NIXCACHE_GC_POLICY', 'NIXCACHE_STRICT', 'NIXCACHE_DELETE_BLOBS', 'NIXCACHE_FILTER_ALL', 'NIXCACHE_PURGE_ALL']) {
+    assert.equal(check({ [key]: 'true' }, 'gc').status, 1);
   }
+  assert.equal(check({ NIXCACHE_TARGET_TAG: '' }, 'finish').status, 1);
 });
 
 test('GC Action 权限探测与试运行互斥', () => {
@@ -87,24 +91,16 @@ test('GC Action 权限探测与试运行互斥', () => {
   assert.match(run('false', 'true').stdout, /^called gc --max-deletions .* --dry-run\n$/);
 });
 
-test('发布前拒绝已移除的目标标签，避免意外覆盖全局索引', () => {
-  const yaml = readFileSync('actions/finish/action.yml', 'utf8');
-  assert.match(yaml, /REMOVED_TARGET_TAG: .*inputs.target-tag/);
-  assert.equal(check({ REMOVED_TARGET_TAG: '__unset__' }).status, 0);
-  assert.equal(check({ REMOVED_TARGET_TAG: 'staging' }).status, 1);
-  assert.equal(check({ REMOVED_TARGET_TAG: '__unset__', NIXCACHE_TARGET_TAG: '' }).status, 1);
-});
 
 test('手动查询与存储盘点只使用 GHCR 只读身份', () => {
   const yaml = readFileSync('.github/workflows/list-cache.yml', 'utf8');
   assert.match(yaml, /packages: read/);
   assert.match(yaml, /GITHUB_TOKEN: .*github.token/);
-  assert.doesNotMatch(yaml, /id-token|NIXCACHE_METADATA_URL/);
+  assert.doesNotMatch(yaml, /id-token/);
   const report = readFileSync('actions/report/action.yml', 'utf8');
   const inventory = report.split('        KIND: ')[1].split('inventory)')[0];
   assert.match(inventory, /NIXCACHE_PUBLIC_KEY: .*inputs.public-key/);
   assert.match(inventory, /NIXCACHE_REQUIRE_PRIVATE: 'true'/);
-  assert.doesNotMatch(inventory, /NIXCACHE_METADATA_URL/);
 });
 
 test('手动查询将筛选表达式按单个参数原样传递', () => {

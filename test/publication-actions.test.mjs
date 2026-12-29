@@ -84,10 +84,10 @@ test('收尾按各自原尝试取附件，丢失平台不阻止有效回执传�
   assert.match(read('output'),/^systems=x86_64-linux$/m);
   assert.match(read('output'),/^attempts=\{"x86_64-linux":2\}$/m);
   assert.match(read('output'),/^failed=true$/m);
-  assert.doesNotMatch(read('output')+read('summary')+result.stdout+result.stderr,/private|D1|Worker/);
+  assert.doesNotMatch(read('output')+read('summary')+result.stdout+result.stderr,/private|\/nix\/store\/|sha256:/);
   const action=readFileSync('actions/finish/action.yml','utf8');
   assert.match(action,/name: nixcache-plan-attempt-.*\n +path: .*plan\.enc\n +retention-days: 2[\s\S]*steps\.save-plan\.outcome == 'success'[\s\S]+finish\.sh[\s\S]+name: nixcache-snapshot-attempt-.*\n +path: .*snapshot\.enc\n +retention-days: 2/);
-  assert.doesNotMatch(action,/overwrite:|metadata-url|NIXCACHE_METADATA_URL/);
+  assert.doesNotMatch(action,/overwrite:/);
 });
 
 for (const outcome of ['complete','partial','empty']) {

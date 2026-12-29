@@ -1,12 +1,6 @@
 name: 初始化 Nix 缓存
 description: 首次建立空标记，核实 GHCR 包为私有且拒绝匿名拉取，已有缓存只校验不重写
 inputs:
-  registry:
-    description: 已移除，请删除该参数
-    default: __unset__
-  registry-kind:
-    description: 已移除，请删除该参数
-    default: __unset__
   repo:
     description: 目标仓库 owner/repo，工具自动追加 /nix-cache
     default: ${{ github.repository }}
@@ -19,12 +13,18 @@ inputs:
 runs:
   using: composite
   steps:
+    # Runner 补齐所有声明的输入。下标等于声明数，存在该项就说明多传了输入。
+    - name: 拒绝未声明的输入
+      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[3]) != 'null' }}
+      shell: bash
+      run: |
+        echo "::error::Action 收到了未声明的输入，请检查 with 中的参数名。"
+        exit 1
     - name: 检查 GHCR 配置
+      id: config
       shell: bash
       env:
         CACHE_REPO: ${{ inputs.repo }}
-        REMOVED_REGISTRY: ${{ inputs.registry }}
-        REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
       run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
     - name: 安装缓存工具
       shell: bash
@@ -41,7 +41,7 @@ runs:
         fi
         nixcache init
     - name: 保存本次初始化的上传计量
-      if: always() && inputs.metrics == 'true'
+      if: always() && steps.config.outcome == 'success' && inputs.metrics == 'true'
       continue-on-error: true
       uses: actions/upload-artifact@v7
       with:

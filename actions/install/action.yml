@@ -10,6 +10,13 @@ outputs:
 runs:
   using: 'composite'
   steps:
+    # Runner 补齐所有声明的输入。下标等于声明数，存在该项就说明多传了输入。
+    - name: 拒绝未声明的输入
+      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[0]) != 'null' }}
+      shell: bash
+      run: |
+        echo "::error::Action 收到了未声明的输入，请检查 with 中的参数名。"
+        exit 1
     - name: 校验并安装 nixcache
       id: install-tools
       shell: bash

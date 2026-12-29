@@ -4,12 +4,6 @@ inputs:
   artifact-key:
     description: 附件认证加密密钥
     required: true
-  registry:
-    description: 已移除，请删除该参数
-    default: __unset__
-  registry-kind:
-    description: 已移除，请删除该参数
-    default: __unset__
   round:
     description: 首次冻结的实际构建轮次
     required: true
@@ -28,12 +22,18 @@ inputs:
 runs:
   using: composite
   steps:
+    # Runner 补齐所有声明的输入。下标等于声明数，存在该项就说明多传了输入。
+    - name: 拒绝未声明的输入
+      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[6]) != 'null' }}
+      shell: bash
+      run: |
+        echo "::error::Action 收到了未声明的输入，请检查 with 中的参数名。"
+        exit 1
     - name: 检查 GHCR 配置
+      id: config
       shell: bash
       env:
         CACHE_REPO: ${{ inputs.repo }}
-        REMOVED_REGISTRY: ${{ inputs.registry }}
-        REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
       run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
     - shell: bash
       env:
@@ -46,7 +46,7 @@ runs:
         GH_TOKEN: ${{ inputs.github-token }}
       run: bash "$GITHUB_ACTION_PATH/download.sh"
     - name: 保存加密诊断
-      if: failure()
+      if: failure() && steps.config.outcome == 'success'
       uses: actions/upload-artifact@v7
       with:
         name: nixcache-verify-diagnostic-attempt-${{ github.run_attempt }}
@@ -54,7 +54,7 @@ runs:
         retention-days: 7
         if-no-files-found: ignore
     - name: 向独立修复工作流交付原始加密快照和缺失或损坏依据
-      if: failure()
+      if: failure() && steps.config.outcome == 'success'
       uses: actions/upload-artifact@v7
       with:
         name: nixcache-repair-attempt-${{ github.run_attempt }}

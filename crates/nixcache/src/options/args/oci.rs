@@ -1,9 +1,10 @@
 use std::env;
 
 use clap::Args;
+use nixcache_ghcr::{RegistryCredentials, canonical_repository};
+
 #[cfg(not(feature = "test-ghcr"))]
 use nixcache_ghcr::GHCR_HOST;
-use nixcache_ghcr::{RegistryCredentials, canonical_repository};
 
 use crate::options::{AuthTokenArgs, CliError};
 
@@ -17,7 +18,7 @@ impl OciTargetArgs {
     pub fn validate_environment() -> Result<(), CliError> {
         for key in ["NIXCACHE_REGISTRY", "NIXCACHE_REGISTRY_KIND"] {
             if env::var_os(key).is_some() {
-                return Err(CliError::RemovedSetting(key));
+                return Err(CliError::UnsupportedSetting(key));
             }
         }
         Ok(())
@@ -41,7 +42,7 @@ impl OciTargetArgs {
 #[cfg(not(feature = "test-ghcr"))]
 fn registry_host() -> Result<String, CliError> {
     if env::var_os("NIXCACHE_TEST_GHCR_PORT").is_some() {
-        return Err(CliError::RemovedSetting("NIXCACHE_TEST_GHCR_PORT"));
+        return Err(CliError::UnsupportedSetting("NIXCACHE_TEST_GHCR_PORT"));
     }
     Ok(GHCR_HOST.into())
 }

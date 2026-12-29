@@ -1,12 +1,6 @@
 name: 本地缓存代理
 description: 管理回环读取代理，可在受信 CI 作业中启用独立的构建通知和后台上传
 inputs:
-  registry:
-    description: 已移除，请删除该参数
-    default: __unset__
-  registry-kind:
-    description: 已移除，请删除该参数
-    default: __unset__
   operation:
     description: start，或构建时依次 preload 和 ready。结束用 drain 或 stop
     required: true
@@ -34,12 +28,18 @@ inputs:
 runs:
   using: composite
   steps:
+    # Runner 补齐所有声明的输入。下标等于声明数，存在该项就说明多传了输入。
+    - name: 拒绝未声明的输入
+      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[8]) != 'null' }}
+      shell: bash
+      run: |
+        echo "::error::Action 收到了未声明的输入，请检查 with 中的参数名。"
+        exit 1
     - name: 检查 GHCR 配置
+      id: config
       shell: bash
       env:
         CACHE_REPO: ${{ inputs.repo }}
-        REMOVED_REGISTRY: ${{ inputs.registry }}
-        REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
       run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
     - if: inputs.operation == 'start' || inputs.operation == 'preload'
       shell: bash

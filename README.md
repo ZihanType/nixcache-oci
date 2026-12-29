@@ -38,6 +38,8 @@ SSH 下给 `proxy --personal`、`auth status`、`metadata`、`list` 和 `artifac
 
 在受信 CI 里[并行启动代理和登记目标](docs/operations.md#登记-ci-构建通知)。同一平台的配置共用一次 Nix 构建和本机依赖。构建过程中，代理按实际派生核对每条输出，在后台准备并回读 GHCR 归档和路径清单。收尾时按登记范围补漏，再将平台回执加密交付。统一提交前，其他读者仍使用上一份生产索引。提交前取消不会发布或续期。
 
+所有 Action 在第一步拒绝未声明的 `with` 输入，即使值为空也会失败。参数名以对应的 `action.yml` 为准。
+
 | Action | 职责 |
 | --- | --- |
 | [install](actions/install/action.yml) | 按发行清单校验并复用 `nixcache`，缺失或不匹配时下载 |

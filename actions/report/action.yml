@@ -1,12 +1,6 @@
 name: 缓存统计
 description: 汇总上传量，只读统计 GHCR 可核算存储
 inputs:
-  registry:
-    description: 已移除，请删除该参数
-    default: __unset__
-  registry-kind:
-    description: 已移除，请删除该参数
-    default: __unset__
   kind:
     description: metrics 或 inventory
     required: true
@@ -46,12 +40,18 @@ inputs:
 runs:
   using: composite
   steps:
+    # Runner 补齐所有声明的输入。下标等于声明数，存在该项就说明多传了输入。
+    - name: 拒绝未声明的输入
+      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[12]) != 'null' }}
+      shell: bash
+      run: |
+        echo "::error::Action 收到了未声明的输入，请检查 with 中的参数名。"
+        exit 1
     - name: 检查 GHCR 配置
+      id: config
       shell: bash
       env:
         CACHE_REPO: ${{ inputs.repo }}
-        REMOVED_REGISTRY: ${{ inputs.registry }}
-        REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
       run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
     - shell: bash
       run: bash "$GITHUB_ACTION_PATH/../install/install.sh"
@@ -100,19 +100,19 @@ runs:
             --expected "$RUNNER_TEMP/expected.json" --output "$RUNNER_TEMP/upload-report.json" ;;
           *) exit 1 ;;
         esac
-    - if: always()
+    - if: always() && steps.config.outcome == 'success'
       shell: bash
       env:
         FILE: ${{ inputs.kind == 'inventory' && 'ghcr-storage-report' || 'upload-report' }}
       run: node "$GITHUB_ACTION_PATH/summary.mjs" render "$RUNNER_TEMP/$FILE.json"
-    - if: always()
+    - if: always() && steps.config.outcome == 'success'
       uses: actions/upload-artifact@v7
       with:
         name: ${{ inputs.kind == 'inventory' && 'ghcr-storage-report' || 'nixcache-upload-report' }}-attempt-${{ github.run_attempt }}
         path: ${{ runner.temp }}/${{ inputs.kind == 'inventory' && 'ghcr-storage-report.enc' || 'upload-report.json' }}
         retention-days: 30
         if-no-files-found: error
-    - if: failure() && inputs.kind == 'inventory'
+    - if: failure() && steps.config.outcome == 'success' && inputs.kind == 'inventory'
       uses: actions/upload-artifact@v7
       with:
         name: inventory-diagnostic-attempt-${{ github.run_attempt }}
@@ -122,7 +122,7 @@ runs:
 
     - name: 按原快照汇总参与平台的实际复用率
       id: reuse
-      if: always() && inputs.kind == 'metrics' && inputs.round != '' && inputs.receipt-attempts != ''
+      if: always() && steps.config.outcome == 'success' && inputs.kind == 'metrics' && inputs.round != '' && inputs.receipt-attempts != ''
       continue-on-error: true
       shell: bash
       env:
@@ -134,7 +134,7 @@ runs:
         NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
       run: bash "$GITHUB_ACTION_PATH/reuse.sh"
     - name: 保存加密观测记录
-      if: always() && steps.reuse.outcome == 'success'
+      if: always() && steps.config.outcome == 'success' && steps.reuse.outcome == 'success'
       continue-on-error: true
       uses: actions/upload-artifact@v7
       with:

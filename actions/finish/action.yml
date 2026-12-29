@@ -16,15 +16,6 @@ inputs:
   artifact-key:
     description: 附件认证加密密钥
     required: true
-  registry:
-    description: 已移除，请删除该参数
-    default: __unset__
-  registry-kind:
-    description: 已移除，请删除该参数
-    default: __unset__
-  target-tag:
-    description: 已移除，发布固定写入 cache-index
-    default: __unset__
   public-key:
     description: 独立配置的可信 Nix 公钥
     required: true
@@ -68,13 +59,18 @@ outputs:
 runs:
   using: composite
   steps:
+    # Runner 补齐所有声明的输入。下标等于声明数，存在该项就说明多传了输入。
+    - name: 拒绝未声明的输入
+      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[10]) != 'null' }}
+      shell: bash
+      run: |
+        echo "::error::Action 收到了未声明的输入，请检查 with 中的参数名。"
+        exit 1
     - name: 检查 GHCR 配置
+      id: config
       shell: bash
       env:
         CACHE_REPO: ${{ inputs.repo }}
-        REMOVED_TARGET_TAG: ${{ inputs.target-tag }}
-        REMOVED_REGISTRY: ${{ inputs.registry }}
-        REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
       run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
     - shell: bash
       run: bash "$GITHUB_ACTION_PATH/../install/install.sh"
@@ -106,7 +102,7 @@ runs:
     # 只在尚未进入唯一提交步骤时交付失败证明。
     - name: 记录新计划尚未进入提交
       id: preparation-failure
-      if: failure() && !cancelled()
+      if: failure() && steps.config.outcome == 'success' && !cancelled()
       shell: bash
       env:
         NIXCACHE_REPO: ${{ inputs.repo }}
@@ -119,7 +115,7 @@ runs:
           echo 'saved=true' >> "$GITHUB_OUTPUT"
         fi
     - name: 保存未进入提交的加密凭据
-      if: failure() && !cancelled() && steps.preparation-failure.outputs.saved == 'true'
+      if: failure() && steps.config.outcome == 'success' && !cancelled() && steps.preparation-failure.outputs.saved == 'true'
       uses: actions/upload-artifact@v7
       with:
         name: nixcache-preparation-failure-attempt-${{ github.run_attempt }}
@@ -152,7 +148,7 @@ runs:
         retention-days: 2
         if-no-files-found: error
     - name: 加密发布计量
-      if: always() && env.NIXCACHE_OBSERVE == 'true'
+      if: always() && steps.config.outcome == 'success' && env.NIXCACHE_OBSERVE == 'true'
       continue-on-error: true
       shell: bash
       env:
@@ -160,7 +156,7 @@ runs:
         NIXCACHE_ARTIFACT_KEY: ${{ inputs.artifact-key }}
       run: nixcache artifact seal metrics "$RUNNER_TEMP/nixcache-uploads/publish.jsonl" "$RUNNER_TEMP/metrics.enc"
     - name: 保存索引与账本上传计量
-      if: always() && env.NIXCACHE_OBSERVE == 'true'
+      if: always() && steps.config.outcome == 'success' && env.NIXCACHE_OBSERVE == 'true'
       continue-on-error: true
       uses: actions/upload-artifact@v7
       with:

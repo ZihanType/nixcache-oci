@@ -7,21 +7,6 @@ inputs:
   artifact-key:
     description: 附件认证加密密钥
     required: true
-  registry:
-    description: 已移除，请删除该参数
-    default: __unset__
-  registry-kind:
-    description: 已移除，请删除该参数
-    default: __unset__
-  policy:
-    description: 仅支持按最近成功发布时间回收，请删除该参数
-    default: __unset__
-  delete-blobs:
-    description: 已移除，请删除该参数
-    default: __unset__
-  strict:
-    description: 已移除，请删除该参数
-    default: __unset__
   metrics:
     description: 记录请求正文并上传本次尝试的计量
     default: 'false'
@@ -56,15 +41,18 @@ outputs:
 runs:
   using: 'composite'
   steps:
+    # Runner 补齐所有声明的输入。下标等于声明数，存在该项就说明多传了输入。
+    - name: 拒绝未声明的输入
+      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[9]) != 'null' }}
+      shell: bash
+      run: |
+        echo "::error::Action 收到了未声明的输入，请检查 with 中的参数名。"
+        exit 1
     - name: 检查 GHCR 配置
+      id: config
       shell: bash
       env:
         CACHE_REPO: ${{ inputs.repo }}
-        REMOVED_REGISTRY: ${{ inputs.registry }}
-        REMOVED_REGISTRY_KIND: ${{ inputs.registry-kind }}
-        REMOVED_POLICY: ${{ inputs.policy }}
-        REMOVED_DELETE_BLOBS: ${{ inputs.delete-blobs }}
-        REMOVED_STRICT: ${{ inputs.strict }}
       run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh"
     - name: Install NixCache Tools
       shell: bash
@@ -133,7 +121,7 @@ runs:
         exit "$status"
 
     - name: 保存加密诊断
-      if: failure()
+      if: failure() && steps.config.outcome == 'success'
       uses: actions/upload-artifact@v7
       with:
         name: nixcache-gc-diagnostic-attempt-${{ github.run_attempt }}
@@ -141,7 +129,7 @@ runs:
         retention-days: 7
         if-no-files-found: ignore
     - name: 保存本次尝试的上传计量
-      if: always() && inputs.metrics == 'true'
+      if: always() && steps.config.outcome == 'success' && inputs.metrics == 'true'
       continue-on-error: true
       uses: actions/upload-artifact@v7
       with:
