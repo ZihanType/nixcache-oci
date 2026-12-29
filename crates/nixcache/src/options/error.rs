@@ -20,6 +20,10 @@ pub enum CliError {
     MissingKey,
     #[error("--public-key 需要带名称的 Nix Ed25519 公钥")]
     InvalidKey,
+    #[error("运行信息文件不能为空")]
+    EmptyRunField,
+    #[error("运行信息文件只能包含单行输入")]
+    MultilineRunField,
     #[error("显式运行信息与当前作业不符 {0}")]
     RunMismatch(&'static str),
     #[error("--older-than 必须晚于 --newer-than 对应的时刻")]

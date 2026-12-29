@@ -1,5 +1,5 @@
 //! 工作流适配器提供的运行信息、信任根和本次命令的观测选项。
-use std::{env, fs, io, path::PathBuf, str::FromStr};
+use std::{env, fs, path::PathBuf, str::FromStr};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::Args;
@@ -119,24 +119,24 @@ impl Inputs {
         Ok(())
     }
 
-    pub(crate) fn input(&self) -> io::Result<Option<String>> {
+    pub(crate) fn input(&self) -> Result<Option<String>, CliError> {
         read_field(&self.input_id_file)
     }
-    pub(crate) fn source_ref(&self) -> io::Result<Option<String>> {
+    pub(crate) fn source_ref(&self) -> Result<Option<String>, CliError> {
         read_field(&self.source_ref_file)
     }
 }
 
-fn read_field(path: &Option<PathBuf>) -> io::Result<Option<String>> {
+fn read_field(path: &Option<PathBuf>) -> Result<Option<String>, CliError> {
     path.as_ref()
         .map(|path| {
             let text = fs::read_to_string(path)?;
             let field = text.trim();
-            if field.is_empty() || field.contains(['\n', '\r']) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "需要非空单行输入",
-                ));
+            if field.is_empty() {
+                return Err(CliError::EmptyRunField);
+            }
+            if field.contains(['\n', '\r']) {
+                return Err(CliError::MultilineRunField);
             }
             Ok(field.to_owned())
         })
@@ -145,4 +145,25 @@ fn read_field(path: &Option<PathBuf>) -> io::Result<Option<String>> {
 
 pub fn in_actions() -> bool {
     env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn run_field_distinguishes_missing_unreadable_empty_and_multiline() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("input");
+        let read = || read_field(&Some(file.clone()));
+        assert!(read_field(&None).unwrap().is_none());
+        assert!(matches!(read(), Err(CliError::Io(_))));
+        fs::write(&file, "  \n").unwrap();
+        assert!(matches!(read(), Err(CliError::EmptyRunField)));
+        fs::write(&file, "one\ntwo").unwrap();
+        assert!(matches!(read(), Err(CliError::MultilineRunField)));
+        fs::write(&file, "one\n").unwrap();
+        assert_eq!(read().unwrap().as_deref(), Some("one"));
+    }
 }
