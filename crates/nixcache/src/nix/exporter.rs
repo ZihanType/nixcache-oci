@@ -587,7 +587,7 @@ impl ParallelExporter {
         // 标准 Nix 签名和清单绑定使用同一已核实的密钥。仅对回读通过的正文签名，
         // 不能把测试或构建用签名写回本机 Store，也不能让它成为后续构建的复用依据。
         if verify_private(item, signer.public_key()).is_err() {
-            index_entry.add_parsed_signature(signer.sign(&expected))?;
+            index_entry.add_signature(signer.sign(&expected))?;
         }
         oci_client
             .paths()

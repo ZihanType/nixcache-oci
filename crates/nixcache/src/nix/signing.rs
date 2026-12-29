@@ -9,7 +9,6 @@ use zeroize::Zeroizing;
 use crate::{BuilderError, validation::ExportError};
 
 pub(crate) struct PathSigner {
-    name: String,
     pair: Ed25519KeyPair,
     public_key: PublicKey,
 }
@@ -39,7 +38,6 @@ impl PathSigner {
             .map_err(|_| BuilderError::Export(ExportError::KeyMismatch))?;
         let public_key = format!("{name}:{}", STANDARD.encode(pair.public_key().as_ref()));
         Ok(Self {
-            name: name.into(),
             pair,
             public_key: public_key.parse()?,
         })
@@ -47,8 +45,11 @@ impl PathSigner {
 
     pub(crate) fn sign(&self, message: &str) -> NixSignature {
         let signature = self.pair.sign(message.as_bytes());
-        format!("{}:{}", self.name, STANDARD.encode(signature.as_ref()))
-            .parse()
-            .expect("已解析的签名者与 Ed25519 固定长度签名")
+        self.public_key.signature(
+            signature
+                .as_ref()
+                .try_into()
+                .expect("Ed25519 签名固定为 64 字节"),
+        )
     }
 }

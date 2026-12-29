@@ -73,7 +73,7 @@ async fn sample(
     })
     .unwrap();
     entry
-        .add_signature(sign(&pair, &entry.fingerprint()))
+        .add_signature(sign(&pair, &entry.fingerprint()).parse().unwrap())
         .unwrap();
     (pair, key.parse().unwrap(), entry)
 }

@@ -759,15 +759,7 @@ impl IndexEntry {
         self.0.added.clone_from(&existing.added);
     }
 
-    pub fn add_signature(&mut self, signature: String) -> Result<(), CoreError> {
-        let signature =
-            NixSignature::try_from(signature).map_err(|source| CoreError::InvalidEntry {
-                details: EntryError::Signature(source),
-            })?;
-        self.add_parsed_signature(signature)
-    }
-
-    pub fn add_parsed_signature(&mut self, signature: NixSignature) -> Result<(), CoreError> {
+    pub fn add_signature(&mut self, signature: NixSignature) -> Result<(), CoreError> {
         if self.manifest.is_some() {
             return Err(CoreError::InvalidEntry {
                 details: EntryError::AlreadyBound,

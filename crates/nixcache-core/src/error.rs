@@ -235,8 +235,6 @@ pub enum CoreError {
 pub enum EntryError {
     #[error("归档 URL 无效：{0}")]
     Url(#[source] TypeError),
-    #[error("Nix 签名无效：{0}")]
-    Signature(#[source] TypeError),
     #[error("受控清单签名无效：{0}")]
     Binding(#[source] TypeError),
     #[error("构建来源引用为空、包含控制字符或首尾空白")]

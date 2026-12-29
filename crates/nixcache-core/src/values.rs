@@ -260,6 +260,16 @@ macro_rules! signed_text {
 signed_text!(PublicKey, 32, InvalidPublicKey);
 signed_text!(NixSignature, 64, InvalidSignature);
 
+impl PublicKey {
+    /// 只绑定签名者名称。调用方仍须核对原文和签名。
+    pub fn signature(&self, decoded: [u8; 64]) -> NixSignature {
+        NixSignature {
+            text: format!("{}:{}", self.name(), STANDARD.encode(decoded)),
+            decoded,
+        }
+    }
+}
+
 #[must_use]
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Repository {

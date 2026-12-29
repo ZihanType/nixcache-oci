@@ -148,13 +148,11 @@ fn nested_metadata_deserialization_is_strict() {
 fn construction_and_mutation_preserve_validated_fields() {
     let hash = store_hash();
     assert!(StoreBasename::parse("not-a-store-reference").is_err());
-    let mut item = entry(&hash, "hello");
+    use nixcache_core::NixSignature;
+    let item = entry(&hash, "hello");
     let raw = to_string(&item).unwrap();
     assert!(from_str::<IndexEntry>(&raw.replace(r#""nar_size":20"#, r#""nar_size":0"#)).is_err());
-    assert!(
-        item.add_signature("cache:signature\nSig: injected".into())
-            .is_err()
-    );
+    assert!(NixSignature::parse("cache:signature\nSig: injected").is_err());
     assert!(item.narinfo_meta.signatures.is_empty());
     let wrong = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsa").unwrap();
     assert!(
@@ -381,11 +379,10 @@ fn malformed_keys_signatures_and_target_names_are_rejected() {
     ] {
         assert!(PublicKey::parse(invalid).is_err());
         assert!(NixSignature::parse(invalid).is_err());
-        assert!(item.add_signature(invalid.into()).is_err());
     }
     assert!(item.narinfo_meta.signatures.is_empty());
     let signature = format!("test:{}==", "A".repeat(86));
-    item.add_signature(signature.clone()).unwrap();
+    item.add_signature(signature.parse().unwrap()).unwrap();
     assert_eq!(item.narinfo_meta.signatures[0], signature);
 }
 
