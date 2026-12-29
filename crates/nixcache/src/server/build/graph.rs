@@ -20,8 +20,10 @@ use tokio::{fs::read, process::Command};
 use super::{BuildError, Failures, ProxyError, checked};
 use crate::{nix::STORE_PATH_BATCH_SIZE, receipt::PartialBuild};
 
+// 登记方把 nix build --dry-run --json 的数组直接嵌入计划。预演和实际构建
+// 都只投影 Nix 返回的派生及输出，时间等扩展字段不参与授权。
 #[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct Target {
     drv_path: StorePath,
     outputs: HashMap<String, Option<StorePath>>,
@@ -92,18 +94,10 @@ pub(super) struct Graph {
     targets: Vec<Target>,
 }
 
-// 成功时直接读取 Nix build --json 的结果，只核对路径和输出。
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReportedTarget {
-    drv_path: StorePath,
-    outputs: HashMap<String, Option<StorePath>>,
-}
-
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Report {
-    Complete(Vec<ReportedTarget>),
+    Complete(Vec<Target>),
     Failed {
         #[serde(rename = "failedBuild")]
         derivations: Vec<StorePath>,
@@ -581,14 +575,20 @@ mod tests {
 
     #[test]
     fn plans_reject_extra_fields_and_external_reports_still_check_full_paths() {
-        use super::{Report, Target};
+        use super::{Plan, Report, Target};
         use nixcache_core::json::from_str;
         let target = r#"{"drvPath":"/nix/store/00000000000000000000000000000000-example.drv","outputs":{"out":"/nix/store/11111111111111111111111111111111-example"}}"#;
         let parsed = from_str::<Target>(target).unwrap();
         assert_eq!(parsed.drv_path.name(), "example.drv");
         assert_eq!(parsed.outputs["out"].as_ref().unwrap().name(), "example");
         let extension = target.replacen('{', r#"{"startTime":7,"#, 1);
-        assert!(from_str::<Target>(&extension).is_err());
+        let plan = format!(
+            r#"{{"repo":"owner/cache","system":"x86_64-linux","runId":"1","runAttempt":"1","inputId":"sample","targets":[{extension}]}}"#
+        );
+        let parsed_plan: Plan = from_str(&plan).unwrap();
+        assert_eq!(parsed_plan.targets[0].drv_path, parsed.drv_path);
+        assert_eq!(parsed_plan.targets[0].outputs, parsed.outputs);
+        assert!(from_str::<Plan>(&plan.replacen('{', r#"{"startTime":7,"#, 1)).is_err());
         assert!(from_str::<Report>(&format!("[{extension}]")).is_ok());
         let invalid = target.replace("11111111-example", "11111111-example;bad");
         assert!(from_str::<Target>(&invalid).is_err());

@@ -19,3 +19,5 @@ Resolved on: 2026-12-29
 [路径和元数据反例](../../../crates/nixcache-core/tests/validation.rs)覆盖指纹分隔符、完整引用与派生路径的归一化、正大小、签名格式、分片编号和大写归档摘要的解码。[Nix 路径输入测试](../../../crates/nixcache/src/nix/driver.rs)区分可扩展的外部响应与完整回执。[编译失败测试](../../../crates/nixcache-core/src/lib.rs)检查身份混用、丢弃解析结果、未解析的验签公钥以及零大小渲染。
 
 [分片编码](../../../crates/nixcache-core/src/sharding.rs)保留固定摘要样本。[受信路径清单测试](../../../crates/nixcache-ghcr/tests/path_manifests.rs)使用原有 path-v1 清单和摘要验证复用，未重新排版或签名。
+
+构建目标登记的外层计划由本项目定义，未知字段会被拒绝。内部目标数组直接来自 Nix 预演，与构建结果共用[派生和输出投影](../../../crates/nixcache/src/server/build/graph.rs)。扩展的时间字段不会授予路径权限。非法完整路径在两个入口均会失败。
