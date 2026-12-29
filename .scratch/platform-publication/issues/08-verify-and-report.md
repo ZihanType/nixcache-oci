@@ -21,12 +21,6 @@ Resolved on: 2026-12-28
 
 ## Comments
 
-2026-12-28，两个仓库的本地 `integration/platform-publication` 均已快进。工具仓从 `cae8792` 合入 `e7c065c`，首部分 `f559bca` 已随 [07](07-protect-archives.md) 合入。公共 CI 仓从 `2a6b63d` 合入 `757fc32`。
+回环验证覆盖两级验收、重复尝试、上传计量和存储盘点。报告采样可能早于工作流结束，整轮时间须从全部作业终态核对。
 
-合入后独立构建并复制 `test-ghcr` 工具，使用原生 Nix 2.35.6+1、隔离 Store、临时签名密钥和回环 GHCR 重跑 `bash test/test-e2e.sh` 的 `--publication` 和 `--isolation`。首次完整验收从空缓存取得两个平台的独立探针并恢复成功根的运行时闭包。纯续期的增量验收只查探针，未变路径的清单丢失由完整验收发现。两个平台新路径复用同一旧正文时各查清单，正文只查一次、下载一次。纯构建依赖只查清单与正文大小。直接修复后增量只下载修复正文和探针，间接恢复的父路径免查。
-
-生产入口切换后仍只读原快照，历史清单丢失时停止。首次冻结后 24 小时前一秒可恢复，满 24 小时拒绝读取。首次上传遇到临时错误时，实际字节、重复字节、索引开销和退避时间与回环记录一致。同轮构建与发布的计量附件调换后只报告已核实的下限，重复字节与去重数量保留未知。
-
-工具仓 36 项、公共 CI 仓 67 项 Node 测试通过，覆盖北京时间每日首轮和补验、部分发布、验收与报告并行、原回执复用率、排队和最终耗时。后续重试已开始时，完成事件仍只计算截至原尝试的作业。两仓 `git diff --check`、依赖和成本步骤同步检查通过。`actionlint` 直接通过新计时工作流，构建工作流只忽略旧配置 `queue: max` 的语法报错后通过。
-
-本次只用本地夹具，未运行 `build-systems-integration.test.mjs`，未访问真实凭据、钥匙串或云端。公共工作流仍固定 `v13.0.4`，配套工具与 Action 的联调见 [10](10-integrate-repositories.md)，七轮真实耗时见 [14](14-measure-seven.md)。
+[原始验收记录](https://github.com/ZihanType/nixcache-oci/blob/e99f08a02a146f8ef65dc724c235f75e48d5b65d/.scratch/platform-publication/issues/08-verify-and-report.md)

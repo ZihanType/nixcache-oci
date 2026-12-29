@@ -19,8 +19,6 @@ Resolved on: 2026-12-28
 
 ## Comments
 
-2026-12-28，本地 `integration/platform-publication` 从 `588533a` 快进至 `e7ba3de`，保留空包初始化（`15c0ce5`）与快照提交和读取（`a4e928d`）两项提交。实施时原生构建及两种配置的工作区 Clippy 通过，`nixcache-ghcr` 单独测试 114 项、`nixcache-core` 30 项、`nixcache` 93 项通过。
+回环验证了单次提交、纯续期复用、分片和账本校验。读取方在提交前看不到候选，不能以损坏的快照启用代理。见[生产入口](../../../docs/adr/0038-return-to-ghcr-publication.md#空包初始化与提交)。
 
-合入后复查 `git diff --check 588533a..e7ba3de`、`python3 test/test-workspace-deps.py` 和 `bash test/test-e2e.sh --ghcr-snapshot` 均通过。原生 Nix 2.35.6+1 使用临时密钥、独立 Store 和回环 GHCR，按旧摘要下载验签，验证分段读取、纯续期只换账本、跨分片新增、未提交内容不可见及异常快照拒绝读取。未访问真实凭据或云端。
-
-首次写入使用 `test-ghcr` 下的 `snapshot-fixture`。按路径清单和绑定签名由 [03](03-path-manifests.md) 补齐，个人设备无交互凭据由 [04](04-read-only-proxy.md) 验收。后台上传与正式回执统一发布见 [05](05-overlap-uploads.md) 和 [06](06-publish-once.md)。本次未切换生产服务。
+[原始验收记录](https://github.com/ZihanType/nixcache-oci/blob/e99f08a02a146f8ef65dc724c235f75e48d5b65d/.scratch/platform-publication/issues/02-ghcr-snapshot.md)

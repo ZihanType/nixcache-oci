@@ -20,8 +20,6 @@ Resolved on: 2026-12-28
 
 ## Comments
 
-2026-12-28，本地 `integration/platform-publication` 从 `fe3754b` 快进至 `e756562`，包含 `130d9c7` 和 `1862ba5`。实施者在合并工单 03 的版本上通过原生与 `test-ghcr` 构建、两种配置的 Clippy、`nixcache-ghcr` 117 项和 `nixcache` 93 项测试、`--ghcr-snapshot`、ShellCheck、nixfmt 与 Nix 解析。合入后复查 `git diff --check fe3754b..e756562`、`python3 test/test-workspace-deps.py`、`bash test/test-e2e.sh --personal` 和 `python3 nix/tests/cache-control.py`（38 项），均通过。
+回环 GHCR、模拟凭据与上游覆盖了指定快照、凭据拒绝、分段重试和续传。未使用个人钥匙串。真实设备验收单列于 [13](13-production-cutover.md)。
 
-个人代理测试用独立伪终端和模拟凭据库核对登录、注销、静默读取与附件解密。无法确认交互已禁用时不查询凭据，拒绝授权时不发远端请求、不生成会话或就绪文件。原生 Nix 通过动态分配的同一回环端口从指定快照的 `/private` 入口复制到空 Store 并验签。9 MiB 样本覆盖分段重试、跨进程续传和等长损坏，另核对已撤下的条目、上游分流与拒绝写入。
-
-本次只用回环 GHCR 和模拟上游，未访问真实钥匙串或生产包。Linux 无法保证 `secret-tool` 静默读取时会直接停止。操作与限制见[个人设备](../../../docs/operations.md#个人设备)，正式发行件的本机验证见[发行说明](../../../docs/releases.md#在-apple-silicon-本机验证候选清单)。实际迁移探针与清理派发由[工单 13](13-production-cutover.md)核实。
+[原始验收记录](https://github.com/ZihanType/nixcache-oci/blob/e99f08a02a146f8ef65dc724c235f75e48d5b65d/.scratch/platform-publication/issues/04-read-only-proxy.md)

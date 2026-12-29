@@ -20,8 +20,6 @@ Resolved on: 2026-12-28
 
 ## Comments
 
-2026-12-28，本地 `integration/platform-publication` 从 `6bf7e36` 快进至 `3319e23`。实施时原生构建、严格 Clippy、依赖规范及改动文件格式检查通过。单独测试 `nixcache-ghcr` 117 项、`nixcache-core` 30 项、`nixcache` 93 项均通过。全仓格式检查仍报告 8 个未改动文件的既有导入顺序和空行差异。合入后复查 `git diff --check 6bf7e36..3319e23` 与 `python3 test/test-workspace-deps.py` 均通过。
+内存注册表验证了超过 1 MiB 的签名 narinfo 回读、绑定篡改和共享正文。真实服务范围见 [01](01-registry-proof.md)。生产格式见[路径清单](../../../docs/adr/0039-store-narinfo-per-path.md)。
 
-内存注册表测试从单份路径清单完整回读超过 1 MiB 的已签名 narinfo，并拒绝归属、绑定、引用、末尾换行、大小和唯一层不符的清单。真实 GHCR 的注解和共享正文实测见 [01](01-registry-proof.md)。本次 `bash test/test-e2e.sh --ghcr-snapshot` 使用原生 Nix、临时密钥、隔离 Store 和回环 GHCR，验证空引用、跨平台重试沿用已有清单、纯续期免写清单、两条路径共享正文、代理只读索引及正文，以及重压缩后按旧快照读取原版。未访问真实凭据、钥匙串或云端，未运行旧 D1 全套测试。
-
-旧 `nar-v1` 清单仅供迁移辨认，正式工具已禁止补建旧清单及执行旧版回收。后台上传和回执合并见 [05](05-overlap-uploads.md)、[06](06-publish-once.md)。新版隔离、修复与回收见 [07](07-protect-archives.md)，完整枚举及重建索引见 [09](09-recover-index.md)。本次未切换生产服务。
+[原始验收记录](https://github.com/ZihanType/nixcache-oci/blob/e99f08a02a146f8ef65dc724c235f75e48d5b65d/.scratch/platform-publication/issues/03-path-manifests.md)

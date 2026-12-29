@@ -20,10 +20,6 @@ Resolved on: 2026-12-28
 
 ## Comments
 
-2026-12-28，两个仓库的本地 `integration/platform-publication` 均已快进。工具仓从 `cb3e1b3` 合入 `497789b`、`730b598`，公共 CI 仓从 `e479648` 合入 `37e158c`。工作流先保存加密计划再提交，输入、回执、计划和发布记录均配置为加密保留两天。已有计划或记录时仅查证原提交。两者均缺失时，逐次核实此前未进入提交才允许重新准备。
+模拟多平台回执验证了部分发布、来源冲突、提交响应丢失与重试。不能把计划缺失当作未提交证据，见[重试依据](../../../docs/adr/0025-retry-before-publication.md)。
 
-合入后用原生 Nix 2.35.6+1、隔离 Store、临时签名密钥和回环 GHCR 重跑 `bash test/test-e2e.sh --publication`。两份平台回执合并后只写一次 `cache-index`，生产提交响应丢失时也只写一次。内容冲突、原提交无法查证或没有有效回执时未切换入口。失效回执仅排除对应平台，目标失败时仍可发布已实现的依赖。独立恢复沿用原快照和冻结时间，未发起写请求。另用临时回环用例核对同一路径的两种压缩版本，携带另一版本的旧回执仅续期时，计划保留现行归档与清单，变化集合为空。
-
-合入后工具仓 18 项、公共 CI 仓 40 项 Node 测试、ShellCheck、两仓 `git diff --check` 和 `python3 test/test-workspace-deps.py` 均通过。实施者报告独立 `nixcache-ghcr` 117 项、启用 `test-ghcr` 的 `nixcache` 91 项、Clippy 和改动文件格式检查通过。actionlint 1.7.12 对公共工作流改动前后的 `concurrency.queue: max` 均报不支持，单独忽略该诊断后通过。
-
-本次验证使用本地模拟的平台回执，未访问真实凭据、钥匙串或云端。隔离与回收见 [07](07-protect-archives.md)，分级验收和并行报告见 [08](08-verify-and-report.md)。公共工作流仍固定 `v13.0.4`，在 [10](10-integrate-repositories.md) 切换配套工具和 Action 后再联调。
+[原始验收记录](https://github.com/ZihanType/nixcache-oci/blob/e99f08a02a146f8ef65dc724c235f75e48d5b65d/.scratch/platform-publication/issues/06-publish-once.md)

@@ -14,13 +14,11 @@ Resolved on: 2026-12-28
 
 - [x] 只使用本次运行分配的隔离包、合成路径和无私有数据的正文，严格核对目标，拒绝使用生产包。上传和删除由 CI 执行。
 - [x] 分别写入 16 KiB、64 KiB、256 KiB 和 1 MiB 的多行注解，按标签及摘要逐字节回读，保留末尾换行。分开报告服务拒绝、客户端限制和传输故障。
-- [x] 旧版和两份路径清单共用一份正文。按已核实的版本编号删除旧版，回读其余清单并重新下载正文核对内容。
+- [x] 三份清单共用一份正文。按已核实的版本编号删除其中一份，回读其余清单并重新下载正文核对内容。
 - [x] 补充回环拒绝场景，在真实 GHCR 留下可复核的运行记录。精确清理测试包，未通过时明确记录边界，不截断、不降级、不声称通过。
 
 ## Comments
 
-2026-12-28，[GitHub Actions 运行 52249564828 的第 1 次尝试](https://github.com/ZihanType/nixcache-oci/actions/runs/52249564828/job/161577420339)在临时分支 `platform/01` 的 `36c2166` 上通过。四档注解按标签和摘要回读均与原字节一致。删除旧版本后，两份路径清单和共享正文仍可逐字节回读。CI 已删除本轮隔离包并复查。1 MiB 是最大实测样本，详见[实测记录与适用范围](../../../docs/registry-proof.md)。
+在[隔离包](https://github.com/ZihanType/nixcache-oci/actions/runs/52249564828)中逐字节回读至 1 MiB，删除一份清单后其余两份及共享正文可读。包已清理，样本大小不能用作服务上限。
 
-合入的 `6816035` 已移除临时推送触发器，仅允许在 `main` 手动运行。集成分支通过 `actionlint` 和 `node --test test/registry-proof.test.mjs` 的全部 13 项测试。
-
-合入 `main` 前仍须确认远端临时分支的工作流全部结束，用 `gh cache list --ref refs/heads/platform/01` 核对范围。清理分支时按 [AGENTS.md](../../../AGENTS.md) 仅清理该完整 ref 的缓存并复查。
+[原始验收记录](https://github.com/ZihanType/nixcache-oci/blob/e99f08a02a146f8ef65dc724c235f75e48d5b65d/.scratch/platform-publication/issues/01-registry-proof.md)
