@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use nixcache_ghcr::RegistryCredentials;
+use nixcache_ghcr::backend::ghcr::Operation;
 use nixcache_ghcr::{
     GitHubPackagesClient, MockResponse, MockRouterTransport, OciClient, OciError, VersionId,
 };
@@ -162,19 +163,20 @@ async fn test_ghcr_packages_client_permission_denied_remedy_message() {
         .delete_package_version(VersionId::try_from(301).unwrap())
         .await
         .unwrap_err();
-    match err {
-        OciError::InsufficientPermission {
-            target,
-            required_scope,
-            details,
-        } => {
-            assert_eq!(target, "test-org/nix-cache%2Fnix-cache");
-            assert_eq!(required_scope, "delete:packages");
-            assert!(details.contains("delete:packages"));
-            assert!(details.contains("packages: write"));
-        }
-        other => panic!("Expected InsufficientPermission, got: {:?}", other),
-    }
+    let OciError::PackageRequest(failure) = err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(failure.target(), "test-org/nix-cache%2Fnix-cache");
+    assert_eq!(
+        failure.operation(),
+        Operation::DeleteVersion(VersionId::try_from(301).unwrap())
+    );
+    assert_eq!(failure.status(), StatusCode::FORBIDDEN);
+    assert!(failure.permission_denied());
+    let details = failure.to_string();
+    assert!(details.contains("delete:packages"));
+    assert!(details.contains("packages: write"));
+    assert!(!details.contains("integration"));
 }
 
 #[tokio::test]
@@ -231,7 +233,16 @@ async fn test_ghcr_client_integration_via_oci_client() {
             .ends_with("/orgs/org1/packages/container/nix-cache%2Fnix-cache/versions/501")
     );
     // 即使 DELETE 端点允许，也不能跳过归属确认。
-    assert!(oci.deletion().delete_entire_package("stale").await.is_err());
+    assert!(
+        oci.deletion()
+            .delete_entire_package(
+                &"sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                    .parse()
+                    .unwrap()
+            )
+            .await
+            .is_err()
+    );
     assert!(oci.transport().delete_requests.pop().is_none());
 }
 
@@ -285,5 +296,39 @@ async fn partial_versions_never_authorize_retention() {
         .unwrap();
         assert!(client.verified_versions().await.is_err());
         assert!(transport.delete_requests.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn version_page_errors_keep_operation_status_and_permissions() {
+    for status in [
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::BAD_GATEWAY,
+    ] {
+        let transport = MockRouterTransport::default();
+        transport.add_route(
+            "GET",
+            "/orgs/org/packages/container/repo%2Fnix-cache/versions?per_page=100&page=7",
+            MockResponse {
+                status,
+                headers: HeaderMap::new(),
+                body: Bytes::from_static(b"private details"),
+            },
+        );
+        let api =
+            GitHubPackagesClient::new(transport, &RegistryCredentials::anonymous(), "org/repo")
+                .unwrap();
+        let err = api.version_page(7).await.unwrap_err();
+        let OciError::PackageRequest(failure) = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(failure.status(), status);
+        assert_eq!(failure.operation(), Operation::List { page: 7 });
+        assert_eq!(
+            failure.to_string().contains("read:packages"),
+            status != StatusCode::BAD_GATEWAY
+        );
+        assert!(!failure.to_string().contains("private details"));
     }
 }

@@ -13,7 +13,7 @@ mod upload;
 use std::{convert::TryFrom, path::PathBuf, sync::Arc};
 
 pub use blob::BlobClient;
-pub use deletion::{DeletionClient, PackageDeletionPreview};
+pub use deletion::{DeletionClient, DeletionConfirmation, PackageDeletionPreview};
 pub use index::IndexClient;
 pub use manifest::{FetchedOciArtifact, ManifestClient, SCHEDULING, TagList};
 pub use operation::{ReadOperation, RequestOperation, WriteOperation};

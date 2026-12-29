@@ -159,10 +159,10 @@ impl Failure {
             BlobCheckFailed(s)
             | BlobDownloadFailed(s)
             | ManifestFetchFailed(s)
-            | DeletionFailed { status: s, .. }
             | BlobUploadFailed(s)
             | ManifestPushFailed(s)
             | AuthenticationFailed { status: s, .. } => self.response(s.as_u16(), 1),
+            PackageRequest(failure) => self.response(failure.status().as_u16(), 1),
             BlobNotFound { .. } => self.response(404, 1),
             DigestMismatch {
                 expected, actual, ..
@@ -192,13 +192,11 @@ impl Failure {
             | InvalidDescriptor { .. }
             | AuthChallengeInvalid { .. }
             | AuthenticationNotReplayable { .. }
-            | DeletionDiscoveryFailed { .. }
             | DeletionVerificationFailed { .. }
             | PaginationFailed { .. }
             | InvalidRegistry
             | InvalidRepository
             | PackageUnverified(_)
-            | InsufficientPermission { .. }
             | IndexNotVisible { .. }
             | UploadDigestUnavailable
             | UploadLocationMissing

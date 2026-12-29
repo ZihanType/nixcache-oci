@@ -1,10 +1,11 @@
 use crate::error::DeletionError;
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, str::FromStr};
 
 use serde::Serialize;
 use serde_json::to_vec;
 
-use super::{OciClient, endpoint::compute_sha256_digest};
+use super::OciClient;
+use crate::ContentDigest;
 use crate::{
     backend::{
         GHCR_HOST, GitHubPackagesClient,
@@ -15,18 +16,60 @@ use crate::{
     transport::OciTransport,
 };
 
+/// 只有删除预览的确认值才可用于整包删除。执行前仍会重新枚举并核对当前范围。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[must_use]
+pub struct DeletionConfirmation(ContentDigest);
+
+impl FromStr for DeletionConfirmation {
+    type Err = DeletionError;
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        ContentDigest::parse(raw)
+            .map(Self)
+            .map_err(|_| DeletionError::Confirmation)
+    }
+}
+
+/// 数量和确认值只来自本次核对的完整版本范围。
+///
+/// ~~~compile_fail
+/// use nixcache_ghcr::PackageDeletionPreview;
+/// fn change(preview: &mut PackageDeletionPreview) { preview.versions = 0; }
+/// ~~~
+#[must_use]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackageDeletionPreview {
-    pub target: String,
+    target: String,
     owner: PackageOwner,
     package_id: PackageId,
-    pub visibility: Visibility,
-    pub versions: usize,
-    pub untagged_versions: usize,
-    pub tags: usize,
+    visibility: Visibility,
+    versions: usize,
+    untagged_versions: usize,
+    tags: usize,
     versions_by_id: BTreeMap<VersionId, Vec<String>>,
-    pub confirmation: Option<String>,
+    confirmation: Option<DeletionConfirmation>,
+}
+
+impl PackageDeletionPreview {
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+    pub fn visibility(&self) -> Visibility {
+        self.visibility
+    }
+    pub fn versions(&self) -> usize {
+        self.versions
+    }
+    pub fn untagged_versions(&self) -> usize {
+        self.untagged_versions
+    }
+    pub fn tags(&self) -> usize {
+        self.tags
+    }
+    pub fn confirmation(&self) -> Option<&DeletionConfirmation> {
+        self.confirmation.as_ref()
+    }
 }
 
 impl fmt::Display for PackageDeletionPreview {
@@ -90,7 +133,7 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
             None
         } else {
             let scope = to_vec(&(&package, &versions_by_id))?;
-            Some(compute_sha256_digest(&scope))
+            Some(DeletionConfirmation(ContentDigest::from_bytes(&scope)))
         };
         Ok(PackageDeletionPreview {
             target: format!("{GHCR_HOST}/{}/{PACKAGE_SUFFIX}", self.client.repo()),
@@ -113,13 +156,16 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
     }
 
     /// 返回是否提交了整包删除。空包不生成确认值，也不发送 DELETE。
-    pub async fn delete_entire_package(&self, confirmation: &str) -> Result<bool, OciError> {
+    pub async fn delete_entire_package(
+        &self,
+        confirmation: &DeletionConfirmation,
+    ) -> Result<bool, OciError> {
         let api = self.client.github()?;
         let preview = self.preview(&api).await?;
         let Some(expected) = preview.confirmation else {
             return Ok(false);
         };
-        if expected != confirmation {
+        if &expected != confirmation {
             return Err(OciError::DeletionVerificationFailed {
                 target: preview.target,
                 details: DeletionError::Confirmation,

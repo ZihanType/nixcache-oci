@@ -5,6 +5,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR/.."
 binary="$1"
 [[ "$("$binary" --version)" == *" test-ghcr" ]] || exit 1
+# 用合成参数核对本地诊断。工作流的固定分类单独验证。
+unset GITHUB_ACTIONS
 export NIXCACHE_TEST_GHCR_PORT=1 NIXCACHE_RETENTION_DAYS=7 NIXCACHE_SNAPSHOT_RETENTION_DAYS=2
 export GITHUB_TOKEN=fixture GH_TOKEN=other NIXCACHE_REPO=fixture/cache NIXCACHE_DRY_RUN=true
 export NIXCACHE_REGISTRY=other.example NIXCACHE_GC_POLICY=all NIXCACHE_DELETE_BLOBS=true
@@ -43,7 +45,8 @@ for mode in apply dry-run; do
 done
 expect_rejected --backup report overview --repo fixture/ci --backup unused --artifact-key-stored
 expect_rejected --backup artifact decrypt --backup unused --artifact-key-file unused input
-expect_rejected --repo delete-package --confirm preview-value
+expect_rejected --repo delete-package --confirm "sha256:$(printf "%064d" 0)"
+expect_rejected --confirm delete-package --repo owner/cache --confirm preview-value
 expect_rejected --confirm delete-package --repo owner/cache --confirm
 expect_rejected --confirm delete-package --repo owner/cache
 for option in --sort-by --sort-order --cascade --system --min-size --max-size; do

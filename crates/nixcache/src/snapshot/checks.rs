@@ -32,25 +32,27 @@ pub(super) enum Status {
     Conflict,
 }
 
+fn http_status(status: u16) -> Status {
+    match status {
+        401 | 403 => Authentication,
+        // 请求超时、网关超时和上游连接或响应超时。
+        408 | 504 | 522 | 524 => Timeout,
+        _ => Transient,
+    }
+}
+
 pub(super) fn classify(error: &OciError) -> Status {
     use OciError::*;
     match error {
         BlobNotFound { .. } => Missing,
+        PackageRequest(failure) => http_status(failure.status().as_u16()),
         BlobCheckFailed(status)
         | BlobDownloadFailed(status)
         | ManifestPushFailed(status)
         | ManifestFetchFailed(status)
         | Token(TokenError::ExchangeFailed { status, .. })
-        | Transport(TransportError::HttpStatus { status, .. }) => match status.as_u16() {
-            401 | 403 => Authentication,
-            // HTTP 请求超时、网关超时和上游连接、响应超时。
-            408 | 504 | 522 | 524 => Timeout,
-            _ => Transient,
-        },
-        AuthenticationFailed { .. }
-        | AuthChallengeInvalid { .. }
-        | InsufficientPermission { .. }
-        | Token(_) => Authentication,
+        | Transport(TransportError::HttpStatus { status, .. }) => http_status(status.as_u16()),
+        AuthenticationFailed { .. } | AuthChallengeInvalid { .. } | Token(_) => Authentication,
         Transport(TransportError::Timeout { .. }) => Timeout,
         InvalidDescriptor { .. }
         | DigestMismatch { .. }
@@ -61,13 +63,11 @@ pub(super) fn classify(error: &OciError) -> Status {
         | Json(_)
         | Core(_) => Conflict,
         InvalidEndpoint(_)
-        | DeletionDiscoveryFailed { .. }
         | DeletionVerificationFailed { .. }
         | PaginationFailed { .. }
         | InvalidRegistry
         | InvalidRepository
         | PackageUnverified(_)
-        | DeletionFailed { .. }
         | BlobUploadFailed(_)
         | IndexNotVisible { .. }
         | UploadDigestUnavailable

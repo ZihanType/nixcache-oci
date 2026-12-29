@@ -34,8 +34,8 @@ pub use backend::{
     VersionId, Visibility, canonical_repository,
 };
 pub use client::{
-    BlobClient, DeletionClient, FetchedOciArtifact, GhcrConfig, IndexClient, ManifestClient,
-    OciClient, PackageDeletionPreview, RetentionClient, TagList,
+    BlobClient, DeletionClient, DeletionConfirmation, FetchedOciArtifact, GhcrConfig, IndexClient,
+    ManifestClient, OciClient, PackageDeletionPreview, RetentionClient, TagList,
 };
 pub use codec::{DEFAULT_ZSTD_COMPRESSION_LEVEL, DecodedIndex, IndexCodec};
 pub use error::{OciError, TokenError, TransportError};

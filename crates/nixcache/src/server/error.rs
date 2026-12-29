@@ -124,14 +124,12 @@ impl ProxyIndexError {
             | OciError::AuthChallengeInvalid { .. }
             | OciError::AuthenticationFailed { .. }
             | OciError::AuthenticationNotReplayable { .. }
-            | OciError::DeletionDiscoveryFailed { .. }
             | OciError::DeletionVerificationFailed { .. }
             | OciError::PaginationFailed { .. }
             | OciError::InvalidRegistry
             | OciError::InvalidRepository
+            | OciError::PackageRequest(_)
             | OciError::PackageUnverified(_)
-            | OciError::DeletionFailed { .. }
-            | OciError::InsufficientPermission { .. }
             | OciError::BlobNotFound { .. }
             | OciError::BlobCheckFailed(_)
             | OciError::BlobUploadFailed(_)

@@ -435,7 +435,16 @@ async fn loopback_registry_cannot_reach_github_packages() {
     let oci = client(&server, directory.path(), "test/cache");
     let api = oci.github().unwrap();
     assert!(api.visibility().await.unwrap().is_none());
-    assert!(oci.deletion().delete_entire_package("stale").await.is_err());
+    assert!(
+        oci.deletion()
+            .delete_entire_package(
+                &"sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                    .parse()
+                    .unwrap()
+            )
+            .await
+            .is_err()
+    );
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 4);
     assert!(

@@ -13,7 +13,10 @@ use thiserror::Error;
 
 use crate::{
     CompressionError,
-    backend::{RegistryEndpointError, ghcr::PackageError},
+    backend::{
+        RegistryEndpointError,
+        ghcr::{PackageError, PackageRequestError},
+    },
     client::RequestOperation,
 };
 
@@ -324,13 +327,6 @@ pub enum OciError {
     #[error("OCI authentication challenge retry cannot replay operation '{operation}'")]
     AuthenticationNotReplayable { operation: RequestOperation },
 
-    #[error("Deletion discovery failed during '{stage}' for '{target}': {details}")]
-    DeletionDiscoveryFailed {
-        stage: &'static str,
-        target: String,
-        details: String,
-    },
-
     #[error("Deletion verification failed for '{target}': {details}")]
     DeletionVerificationFailed {
         target: String,
@@ -361,21 +357,8 @@ pub enum OciError {
     #[error("无法核实 GitHub Packages 缓存包或版本：{0}")]
     PackageUnverified(#[from] PackageError),
 
-    #[error("Resource deletion failed for '{target}' with status {status}: {details}")]
-    DeletionFailed {
-        target: String,
-        status: StatusCode,
-        details: String,
-    },
-
-    #[error(
-        "Insufficient permissions for '{target}' (required scope: '{required_scope}'): {details}"
-    )]
-    InsufficientPermission {
-        target: String,
-        required_scope: &'static str,
-        details: String,
-    },
+    #[error(transparent)]
+    PackageRequest(#[from] PackageRequestError),
 
     #[error("Target blob '{digest}' not found on registry")]
     BlobNotFound { digest: String },

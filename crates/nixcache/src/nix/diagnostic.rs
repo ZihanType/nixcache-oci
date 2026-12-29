@@ -173,10 +173,8 @@ pub(crate) enum Code {
     OciCompression,
     #[serde(rename = "OciError::Core")]
     OciCore,
-    #[serde(rename = "OciError::DeletionDiscoveryFailed")]
-    OciDeletionDiscoveryFailed,
-    #[serde(rename = "OciError::DeletionFailed")]
-    OciDeletionFailed,
+    #[serde(rename = "OciError::PackageRequest")]
+    OciPackageRequest,
     #[serde(rename = "OciError::DeletionVerificationFailed")]
     OciDeletionVerificationFailed,
     #[serde(rename = "OciError::DigestMismatch")]
@@ -185,8 +183,6 @@ pub(crate) enum Code {
     OciHeaderDigestMismatch,
     #[serde(rename = "OciError::IndexNotVisible")]
     OciIndexNotVisible,
-    #[serde(rename = "OciError::InsufficientPermission")]
-    OciInsufficientPermission,
     #[serde(rename = "OciError::InvalidDescriptor")]
     OciInvalidDescriptor,
     #[serde(rename = "OciError::InvalidEndpoint")]
@@ -609,7 +605,6 @@ impl Cause {
             }
             AuthChallengeInvalid { .. } => Code::OciAuthChallengeInvalid,
             AuthenticationNotReplayable { .. } => Code::OciAuthenticationNotReplayable,
-            InsufficientPermission { .. } => Code::OciInsufficientPermission,
             BlobNotFound { .. } => Code::OciBlobNotFound,
             DigestMismatch {
                 expected, actual, ..
@@ -648,13 +643,15 @@ impl Cause {
             Json(_) => Code::OciJson,
             Io(e) => return self.inner(Code::OciIo).io(e),
             InvalidEndpoint(_) => Code::OciInvalidEndpoint,
+            PackageRequest(failure) => {
+                self.detail = Some(failure.operation().to_string());
+                return self.http(Code::OciPackageRequest, failure.status().as_u16());
+            }
             PackageUnverified(_) => Code::OciPackageUnverified,
             UnsupportedMediaType(_) => Code::OciUnsupportedMediaType,
             Compression(_) => Code::OciCompression,
-            DeletionDiscoveryFailed { .. } => Code::OciDeletionDiscoveryFailed,
             DeletionVerificationFailed { .. } => Code::OciDeletionVerificationFailed,
             PaginationFailed { .. } => Code::OciPaginationFailed,
-            DeletionFailed { .. } => Code::OciDeletionFailed,
             IndexNotVisible { .. } => Code::OciIndexNotVisible,
             InvalidRegistry => Code::OciInvalidRegistry,
             InvalidRepository => Code::OciInvalidRepository,

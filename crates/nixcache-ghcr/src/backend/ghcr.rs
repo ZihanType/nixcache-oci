@@ -54,15 +54,79 @@ pub enum PackageError {
     Changed,
     #[error("版本 {0} 与删除前的记录不符")]
     VersionChanged(VersionId),
-    #[error("复核版本 {id} 时收到 HTTP {status}")]
-    VersionStatus { id: VersionId, status: StatusCode },
 }
 
-enum Operation {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
     Read,
-    List,
-    DeleteVersion,
+    List { page: usize },
+    CheckVersion(VersionId),
+    DeleteVersion(VersionId),
     DeletePackage,
+}
+
+impl fmt::Display for Operation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read => f.write_str("读取缓存包"),
+            Self::List { page } => write!(f, "列出第 {page} 页版本"),
+            Self::CheckVersion(id) => write!(f, "复核版本 {id}"),
+            Self::DeleteVersion(id) => write!(f, "删除版本 {id}"),
+            Self::DeletePackage => f.write_str("删除整个包"),
+        }
+    }
+}
+
+/// GitHub 的响应正文可能含私有信息，只保留本地操作身份和实际 HTTP 状态。
+#[derive(Debug, Error)]
+pub struct PackageRequestError {
+    target: String,
+    operation: Operation,
+    status: StatusCode,
+}
+
+impl PackageRequestError {
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+    pub fn operation(&self) -> Operation {
+        self.operation
+    }
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    pub fn permission_denied(&self) -> bool {
+        matches!(
+            self.status,
+            StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+        )
+    }
+}
+
+impl fmt::Display for PackageRequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "GHCR {}（{}）收到 HTTP {}",
+            self.operation, self.target, self.status
+        )?;
+        if self.permission_denied() {
+            let (scope, permission) = match self.operation {
+                Operation::Read | Operation::List { .. } | Operation::CheckVersion(_) => {
+                    ("read:packages", "packages: read")
+                }
+                Operation::DeleteVersion(_) | Operation::DeletePackage => {
+                    ("delete:packages", "packages: write")
+                }
+            };
+            write!(
+                f,
+                "。请核对 PAT 的 {scope} 或 GitHub Actions 的 {permission} 权限"
+            )?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -385,35 +449,13 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
         )
     }
 
-    // 远端响应正文可能含令牌、访问路径等私有信息。只保留本地操作名和 HTTP 状态。
-    fn handle_status_error(&self, op: Operation, status: StatusCode) -> OciError {
-        let target = format!("{}/{}", self.owner, self.package_name);
-        let (action, write) = match op {
-            Operation::Read => ("read package", false),
-            Operation::List => ("list package versions", false),
-            Operation::DeleteVersion => ("delete package version", true),
-            Operation::DeletePackage => ("delete package", true),
-        };
-        if status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED {
-            let (required_scope, permission) = if write {
-                ("delete:packages", "packages: write")
-            } else {
-                ("read:packages", "packages: read")
-            };
-            OciError::InsufficientPermission {
-                target,
-                required_scope,
-                details: format!(
-                    "GHCR {action} 返回 HTTP {status}。请核对 PAT 的 {required_scope} 或 GitHub Actions 的 {permission} 权限。"
-                ),
-            }
-        } else {
-            OciError::DeletionFailed {
-                target,
-                status,
-                details: format!("HTTP {status} during {action}"),
-            }
+    fn handle_status_error(&self, operation: Operation, status: StatusCode) -> OciError {
+        PackageRequestError {
+            target: format!("{}/{}", self.owner, self.package_name),
+            operation,
+            status,
         }
+        .into()
     }
 
     async fn page<R: DeserializeOwned>(&self, page: usize) -> Result<Option<Vec<R>>, OciError> {
@@ -429,7 +471,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
                 return Ok(Some(rows));
             }
             if status != StatusCode::NOT_FOUND {
-                return Err(self.handle_status_error(Operation::List, status));
+                return Err(self.handle_status_error(Operation::List { page }, status));
             }
         }
         Ok(None)
@@ -580,11 +622,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
             .get(&target, self.get_headers(), MAX_GITHUB_API_RESPONSE_BYTES)
             .await?;
         if !status.is_success() {
-            return Err(PackageError::VersionStatus {
-                id: expected.id,
-                status,
-            }
-            .into());
+            return Err(self.handle_status_error(Operation::CheckVersion(expected.id), status));
         }
         if from_slice::<VersionRow>(&raw)?.checked()? != *expected {
             return Err(PackageError::VersionChanged(expected.id).into());
@@ -607,7 +645,11 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
                     return Ok(status);
                 }
                 StatusCode::NOT_FOUND => continue,
-                _ => return Err(self.handle_status_error(Operation::DeleteVersion, status)),
+                _ => {
+                    return Err(
+                        self.handle_status_error(Operation::DeleteVersion(version_id), status)
+                    );
+                }
             }
         }
         Ok(StatusCode::NOT_FOUND)

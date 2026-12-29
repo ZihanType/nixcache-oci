@@ -1,4 +1,5 @@
 use nixcache_core::SystemArch;
+use nixcache_ghcr::DeletionConfirmation;
 use std::{num::NonZeroUsize, path::PathBuf};
 
 use clap::{Args, Error, Parser, Subcommand, error::ErrorKind};
@@ -179,13 +180,13 @@ pub enum Commands {
 #[derive(Debug)]
 pub enum Deletion {
     Preview,
-    Confirm(String),
+    Confirm(DeletionConfirmation),
 }
 
 #[derive(Args)]
 struct DeletionFields {
     #[arg(long, required_unless_present = "dry_run", conflicts_with = "dry_run")]
-    confirm: Option<String>,
+    confirm: Option<DeletionConfirmation>,
     #[arg(long)]
     dry_run: bool,
 }
@@ -312,6 +313,7 @@ mod tests {
             "delete-package --repo team/cache",
             "delete-package --confirm",
             "delete-package --repo team/cache --confirm",
+            "delete-package --repo team/cache --confirm preview-value",
             "gc",
             "gc --dry-run",
             "gc --retention-days 7",
@@ -339,7 +341,7 @@ mod tests {
             "init --repo owner/repo",
             "capture --repo team/cache --system x86_64-linux --build-session s --build-json b --output-receipt r",
             "delete-package --repo team/cache --dry-run",
-            "delete-package --repo team/cache --confirm preview-value",
+            "delete-package --repo team/cache --confirm sha256:0000000000000000000000000000000000000000000000000000000000000000",
         ] {
             Cli::try_parse_from(["nixcache"].into_iter().chain(args.split_whitespace())).unwrap();
         }

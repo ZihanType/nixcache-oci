@@ -74,10 +74,10 @@ async fn preview_includes_untagged_history_without_reading_the_index() {
         response(to_string(&[untagged(101)]).unwrap()),
     );
     let summary = client.deletion().preview_package().await.unwrap();
-    assert_eq!(summary.visibility, Visibility::Private);
-    assert_eq!(summary.versions, 101);
-    assert_eq!(summary.tags, 2);
-    assert_eq!(summary.untagged_versions, 100);
+    assert_eq!(summary.visibility(), Visibility::Private);
+    assert_eq!(summary.versions(), 101);
+    assert_eq!(summary.tags(), 2);
+    assert_eq!(summary.untagged_versions(), 100);
     assert!(transport.delete_requests.pop().is_none());
 }
 
