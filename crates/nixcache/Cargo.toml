@@ -41,6 +41,6 @@ security-framework = { workspace = true }
 [dev-dependencies]
 nixcache-ghcr = { workspace = true, features = ["test-ghcr"] }
 http-body-util = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tower = { workspace = true, features = ["util"] }
 wiremock = { workspace = true }

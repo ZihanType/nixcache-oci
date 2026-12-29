@@ -1,17 +1,17 @@
-use crate::{BuilderError, credentials::CredentialError};
-use nixcache_core::{CoreError, TypeError, json::JsonError};
-use serde_json::Error as EncodeError;
 use std::{
     fmt, io, net::AddrParseError, process::ExitStatus, str::Utf8Error, time::SystemTimeError,
 };
-use tokio::{task::JoinError, time::error::Elapsed};
 
+use axum::http::StatusCode;
+use nixcache_core::{CoreError, TypeError, json::JsonError};
 use nixcache_ghcr::OciError;
 use serde::Serialize;
+use serde_json::Error as EncodeError;
 use strum::EnumDiscriminants;
 use thiserror::Error;
+use tokio::{sync::AcquireError, task::JoinError, time::error::Elapsed};
 
-use crate::options::CliError;
+use crate::{BuilderError, credentials::CredentialError, options::CliError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) enum ServerCause {
@@ -61,7 +61,7 @@ pub(crate) enum ServerCause {
     UnexpectedCandidate,
 }
 
-#[derive(Clone, Copy, Error, Debug)]
+#[derive(Clone, Copy, Error, Debug, PartialEq, Eq)]
 pub enum ProxyIndexError {
     #[error("路径已隔离")]
     Isolated,
@@ -142,6 +142,67 @@ impl ProxyIndexError {
             | OciError::Io(_) => Self::Unavailable,
         }
     }
+}
+
+#[derive(Debug, Error)]
+pub(super) enum PartError {
+    #[error("归档已撤下")]
+    Removed(#[source] OciError),
+    #[error("无法确认归档状态，{reason}")]
+    ConfirmMissing {
+        #[source]
+        missing: OciError,
+        reason: ProxyIndexError,
+    },
+    #[error("请求私有归档失败")]
+    PrivateRequest(#[source] OciError),
+    #[error("读取私有归档正文失败")]
+    PrivateBody(#[source] OciError),
+    #[error("请求官方归档失败")]
+    OfficialRequest(#[source] reqwest::Error),
+    #[error("读取官方归档正文失败")]
+    OfficialBody(#[source] reqwest::Error),
+    #[error("归档响应状态异常，收到 {0}")]
+    Status(StatusCode),
+    #[error("分段响应头无效")]
+    PartialHeaders(#[source] OciError),
+    #[error("分段响应中的归档大小已变，预期 {expected} 字节，收到 {actual} 字节")]
+    TotalChanged { expected: u64, actual: u64 },
+    #[error("分段正文过短，预期 {expected} 字节，收到 {actual} 字节")]
+    ShortPart { expected: u64, actual: u64 },
+    #[error("分段正文过长，预期 {expected} 字节，已收到 {actual} 字节")]
+    LongPart { expected: u64, actual: u64 },
+}
+
+/// 代理内部保留来源。HTTP 响应只传递状态，不能回显上游地址或错误详情。
+#[derive(Debug, Error)]
+pub(super) enum DownloadError {
+    #[error("归档分段请求超时，偏移量 {offset}")]
+    Timeout {
+        offset: u64,
+        #[source]
+        source: Elapsed,
+    },
+    #[error("分段下载名额已关闭")]
+    Slot(#[from] AcquireError),
+    #[error("探测归档残片的任务失败")]
+    Probe(#[from] JoinError),
+    #[error("读取归档分段失败，偏移量 {offset}，{source}")]
+    Part {
+        offset: u64,
+        #[source]
+        source: PartError,
+    },
+    #[error("开始分段交付后收到整包响应，偏移量 {offset}")]
+    UnexpectedFull { offset: u64 },
+    #[error("归档过短，预期 {expected} 字节，收到 {actual} 字节")]
+    ShortArchive { expected: u64, actual: u64 },
+    #[error("归档过长，预期 {expected} 字节，已收到 {actual} 字节")]
+    LongArchive { expected: u64, actual: u64 },
+    #[error("编码归档摘要失败")]
+    DigestEncoding,
+    #[error("归档摘要不符，预期 {expected}，实际 {actual}")]
+    DigestMismatch { expected: String, actual: String },
 }
 
 #[derive(Debug, Error, EnumDiscriminants)]

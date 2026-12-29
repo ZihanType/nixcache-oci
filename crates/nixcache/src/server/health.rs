@@ -21,7 +21,6 @@ use axum::{
 };
 use futures_util::TryStreamExt;
 use nixcache_core::{NarInfo, StoreHash, signature::OFFICIAL_KEY, validate_store_path};
-use nixcache_ghcr::OciError;
 use scc::HashMap;
 
 use super::error::ProxyIndexError;
@@ -173,14 +172,11 @@ impl ReadHealth {
         let health = self.clone();
         let (parts, body) = response.into_parts();
         let stream = body.into_data_stream().inspect_err(move |err| {
-            // axum 的不同数据流适配器可能再包一层错误。
+            // 下载和 OCI 错误在交给 Axum 前已经分类。这里只补记框架和 I/O 故障。
             let corrupt = iter::successors(err.source(), |&e| e.source()).any(|source| {
                 source
                     .downcast_ref::<io::Error>()
                     .is_some_and(|e| e.kind() == ErrorKind::InvalidData)
-                    || source.downcast_ref::<OciError>().is_some_and(|err| {
-                        matches!(ProxyIndexError::from_read(err), ProxyIndexError::Integrity)
-                    })
             });
             health.fault.fetch_max(
                 if corrupt { CORRUPT } else { UNAVAILABLE },

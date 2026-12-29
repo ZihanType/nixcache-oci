@@ -16,8 +16,8 @@ pub fn range_headers(request: &HeaderMap) -> HeaderMap {
     headers
 }
 
-/// 校验 206 的起止位置、总大小和正文长度。200 表示服务器按 If-Range 返回了整包。
-pub fn validate_partial(request: &HeaderMap, response: &HeaderMap) -> Result<(), OciError> {
+/// 校验 206 的起止位置和正文长度，返回 Content-Range 声明的归档总大小。
+pub fn validate_partial(request: &HeaderMap, response: &HeaderMap) -> Result<u64, OciError> {
     let bad = || OciError::InvalidDescriptor {
         target: "Content-Range".into(),
         details: DescriptorError::Range,
@@ -56,7 +56,7 @@ pub fn validate_partial(request: &HeaderMap, response: &HeaderMap) -> Result<(),
     if (start, end) != expected {
         return Err(bad());
     }
-    Ok(())
+    Ok(total)
 }
 
 #[cfg(test)]
@@ -71,7 +71,7 @@ mod tests {
         assert!(validate_partial(&req, &resp).is_err());
         for range in ["bytes=5-", "bytes=5-9", "bytes=-5", "bytes=5-99"] {
             req.insert(RANGE, range.parse().unwrap());
-            validate_partial(&req, &resp).unwrap();
+            assert_eq!(validate_partial(&req, &resp).unwrap(), 10);
         }
         for range in ["bytes=0-", "bytes=5-8", "bytes=5-6,8-9", "bytes=-0"] {
             req.insert(RANGE, range.parse().unwrap());

@@ -1,6 +1,5 @@
-use crate::nix::diagnostic::{Decision, Stage};
 use std::{
-    io::ErrorKind,
+    error::Error,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -19,7 +18,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use futures_util::TryStreamExt;
+use bytes::Bytes;
+use futures_util::{Stream, TryStreamExt};
 use nixcache_core::StoreHash;
 use nixcache_ghcr::{
     OciClient, OciError, ReqwestTransport,
@@ -27,17 +27,19 @@ use nixcache_ghcr::{
 };
 use reqwest::{Client, Response as UpstreamResponse};
 use serde::{Deserialize, Serialize};
-
 use tokio::time::sleep;
 use tracing::error;
 
 use super::{
-    download::{Downloads, Source, THRESHOLD},
-    error::ProxyIndexError,
+    download::{Disposition, Downloads, Source, THRESHOLD},
+    error::{DownloadError, ProxyIndexError},
     health::ReadHealth,
 };
 use crate::{
-    nix::{diagnostic::Cause, exporter::ExportPhase},
+    nix::{
+        diagnostic::{Cause, Decision, Stage},
+        exporter::ExportPhase,
+    },
     receipt::nix32,
     server::index::CacheIndex,
 };
@@ -189,7 +191,11 @@ async fn handle_refresh(
 }
 
 // 与 GHCR 读取采用同一退避间隔，连接及临时网关错误最多重试两次。正文开始后不重放。
-async fn upstream(client: &Client, url: &str, headers: HeaderMap) -> Option<UpstreamResponse> {
+async fn upstream(
+    client: &Client,
+    url: &str,
+    headers: HeaderMap,
+) -> Result<UpstreamResponse, reqwest::Error> {
     let mut delays = [250, 500].into_iter();
     loop {
         let result = client.get(url).headers(headers.clone()).send().await;
@@ -201,7 +207,7 @@ async fn upstream(client: &Client, url: &str, headers: HeaderMap) -> Option<Upst
             drop(result);
             sleep(Duration::from_millis(delay)).await;
         } else {
-            return result.ok();
+            return result.map_err(reqwest::Error::without_url);
         }
     }
 }
@@ -249,14 +255,14 @@ async fn serve_narinfo(
     for cache_url in state.index.upstream_caches() {
         let upstream_url = format!("{}/{}.narinfo", cache_url, store_hash);
         match upstream(&state.http_client, &upstream_url, HeaderMap::new()).await {
-            Some(resp) if resp.status() == StatusCode::OK => {
+            Ok(resp) if resp.status() == StatusCode::OK => {
                 let Ok(body) = resp.text().await else {
                     return StatusCode::BAD_GATEWAY.into_response();
                 };
                 return respond(body, false);
             }
-            Some(resp) if resp.status() == StatusCode::NOT_FOUND => continue,
-            _ => return StatusCode::BAD_GATEWAY.into_response(),
+            Ok(resp) if resp.status() == StatusCode::NOT_FOUND => continue,
+            Ok(_) | Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
         }
     }
 
@@ -280,6 +286,20 @@ struct ArchivePath {
     digest: String,
 }
 
+// 两类归档流都在交给 Axum 前用原始错误更新健康状态。响应头送出后不能再更改状态码。
+fn monitored_body<E: Error + Send + Sync + 'static>(
+    health: Option<&Extension<ReadHealth>>,
+    stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
+    classify: fn(&E) -> ProxyIndexError,
+) -> Body {
+    let health = health.cloned();
+    Body::from_stream(stream.inspect_err(move |error| {
+        if let Some(Extension(health)) = &health {
+            health.failed(&classify(error));
+        }
+    }))
+}
+
 async fn segmented(
     downloads: &Downloads,
     health: Option<&Extension<ReadHealth>>,
@@ -290,17 +310,21 @@ async fn segmented(
     content_type: &'static str,
 ) -> Response {
     let result = downloads
-        .body(source, expected, total, move |bytes| {
+        .stream(source, expected, total, move |bytes| {
             traffic.0.fetch_add(bytes, Ordering::Relaxed);
         })
         .await;
     let body = match result {
-        Ok(body) => body,
-        Err(e) if e.kind() == ErrorKind::NotFound => return StatusCode::NOT_FOUND.into_response(),
-        Err(e) if e.kind() == ErrorKind::InvalidData => {
-            return read_failure(health, &ProxyIndexError::Integrity);
+        Ok(stream) => monitored_body(health, stream, DownloadError::stream_failure),
+        Err(error) => {
+            return match error.disposition() {
+                Disposition::NotFound => StatusCode::NOT_FOUND.into_response(),
+                Disposition::Integrity => read_failure(health, &ProxyIndexError::Integrity),
+                Disposition::Retry(_) | Disposition::Unavailable => {
+                    StatusCode::BAD_GATEWAY.into_response()
+                }
+            };
         }
-        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
     };
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
@@ -426,10 +450,10 @@ async fn serve_nar(
                 }
 
                 copy_validators(&resp.headers, &mut headers);
-                let body =
-                    Body::from_stream(resp.stream.inspect_err(failed).inspect_ok(move |b| {
-                        traffic.0.fetch_add(b.len() as u64, Ordering::Relaxed);
-                    }));
+                let stream = resp.stream.inspect_err(failed).inspect_ok(move |b| {
+                    traffic.0.fetch_add(b.len() as u64, Ordering::Relaxed);
+                });
+                let body = monitored_body(health.as_ref(), stream, ProxyIndexError::from_read);
                 return observe((resp.status, headers, body).into_response());
             }
             Err(missing @ OciError::BlobNotFound { .. }) => {
@@ -493,7 +517,7 @@ async fn serve_nar(
             .await;
         }
         match upstream(&state.http_client, &upstream_url, range_headers(&request)).await {
-            Some(resp) if matches!(resp.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) => {
+            Ok(resp) if matches!(resp.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) => {
                 let content_len = resp.content_length();
                 let mut headers = HeaderMap::new();
                 headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
@@ -511,19 +535,22 @@ async fn serve_nar(
                     return StatusCode::BAD_GATEWAY.into_response();
                 }
                 copy_validators(resp.headers(), &mut headers);
-                let stream = resp.bytes_stream().inspect_ok(move |b| {
-                    traffic.0.fetch_add(b.len() as u64, Ordering::Relaxed);
-                });
+                let stream = resp
+                    .bytes_stream()
+                    .map_err(reqwest::Error::without_url)
+                    .inspect_ok(move |b| {
+                        traffic.0.fetch_add(b.len() as u64, Ordering::Relaxed);
+                    });
                 let body = Body::from_stream(stream);
                 return (status, headers, body).into_response();
             }
-            Some(resp) if resp.status() == StatusCode::NOT_FOUND => continue,
-            Some(resp) if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE => {
+            Ok(resp) if resp.status() == StatusCode::NOT_FOUND => continue,
+            Ok(resp) if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE => {
                 let mut headers = HeaderMap::new();
                 copy_validators(resp.headers(), &mut headers);
                 return (resp.status(), headers).into_response();
             }
-            _ => return StatusCode::BAD_GATEWAY.into_response(),
+            Ok(_) | Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
         }
     }
 
