@@ -11,7 +11,7 @@ mod retention;
 mod upload;
 
 use nixcache_core::Repository;
-use std::{convert::TryFrom, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 pub use blob::BlobClient;
 pub use deletion::{DeletionClient, DeletionConfirmation, PackageDeletionPreview};
@@ -94,9 +94,6 @@ impl<T: OciTransport + Clone> OciClient<T> {
         transport: T,
         limits: OciReadLimits,
     ) -> Result<Self, OciError> {
-        limits
-            .validate()
-            .expect("OciReadLimits must be constructed through a checked constructor");
         let endpoint = RegistryEndpoint::parse(registry)?;
         let token_manager = TokenManager::new(&endpoint, repo, credentials, write_access);
 
@@ -106,10 +103,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
             token_manager,
             transport,
             read_retry: None,
-            buffered_read_semaphore: Arc::new(Semaphore::new(
-                usize::try_from(limits.max_parallel_reads())
-                    .expect("validated parallel read limit must fit usize"),
-            )),
+            buffered_read_semaphore: Arc::new(Semaphore::new(limits.max_parallel_reads())),
             limits,
         })
     }

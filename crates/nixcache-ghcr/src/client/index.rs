@@ -283,7 +283,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
     async fn ready(&self, prepared: &PreparedIndex) -> Result<(), OciError> {
         self.check_limits(prepared)?;
         let image = prepared.manifest();
-        let concurrency = self.client.limits().max_parallel_reads() as usize;
+        let concurrency = self.client.limits().max_parallel_reads();
         stream::iter(image.layers())
             .map(Ok)
             .try_for_each_concurrent(concurrency, |layer| async move {

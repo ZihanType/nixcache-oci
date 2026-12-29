@@ -43,7 +43,7 @@ pub use client::{
 pub use codec::{DEFAULT_ZSTD_COMPRESSION_LEVEL, DecodedIndex, IndexCodec};
 pub use error::{OciError, TokenError, TransportError};
 pub use integrity::{ContentDigest, verify_buffered_body, verify_size};
-pub use limits::{OciReadLimits, ReadLimitsError};
+pub use limits::{OciReadLimits, ReadLimit, ReadLimitsError};
 pub use manifest::{
     CacheLayerMediaType, DescriptorMediaType, EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE,
     OCI_IMAGE_CONFIG_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE,
