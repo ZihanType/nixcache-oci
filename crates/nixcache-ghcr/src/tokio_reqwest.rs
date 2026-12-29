@@ -1,6 +1,5 @@
 use std::{
     error::Error,
-    io::Error as IoError,
     path::Path,
     sync::{
         Arc,
@@ -26,35 +25,26 @@ use crate::{
 };
 
 fn map_reqwest_error(err: reqwest::Error) -> TransportError {
-    if err.is_timeout() {
-        TransportError::Timeout {
-            duration: Duration::from_secs(0),
-        }
-    } else if let Some(status) = err.status() {
+    // 重定向地址可能带签名。去掉地址后保留可按类型检查的请求错误。
+    let source = err.without_url();
+    if source.is_timeout() {
+        TransportError::Timeout { source }
+    } else if let Some(status) = source.status() {
         TransportError::HttpStatus {
             status,
-            message: Some(err.to_string()),
+            source: Some(source),
         }
     } else if matches!(
-        err.source()
+        source
+            .source()
             .and_then(|e| e.downcast_ref::<TransportError>()),
         Some(TransportError::RequestBudgetExhausted)
     ) {
         TransportError::RequestBudgetExhausted
-    } else if err.is_builder() || err.is_redirect() {
-        TransportError::InvalidUri {
-            url: err.url().map(|u| u.to_string()).unwrap_or_default(),
-            reason: "Reqwest builder or redirect error",
-        }
+    } else if source.is_builder() || source.is_redirect() {
+        TransportError::InvalidUri { source }
     } else {
-        let endpoint = err
-            .url()
-            .map(|u| u.to_string())
-            .unwrap_or_else(|| "unknown".to_string());
-        TransportError::ConnectionFailed {
-            endpoint,
-            source: IoError::other(err.to_string()),
-        }
+        TransportError::ConnectionFailed { source }
     }
 }
 
@@ -169,7 +159,7 @@ impl ReqwestTransport {
                     if attempt == 3 {
                         return Err(TransportError::HttpStatus {
                             status: *status,
-                            message: None,
+                            source: None,
                         });
                     }
                     h.get("retry-after")
@@ -497,6 +487,44 @@ mod tests {
     use crate::{BearerChallenge, GhcrConfig, OciTransport, RegistryCredentials, TransportError};
 
     #[tokio::test]
+    async fn connection_diagnostics_only_report_real_io_kinds() {
+        use futures_util::stream;
+        use reqwest::{Body, Response};
+        use std::io::{self, ErrorKind};
+
+        let stream = stream::iter([Err::<Bytes, _>(io::Error::from(ErrorKind::ConnectionReset))]);
+        let response = Response::from(http::Response::new(Body::wrap_stream(stream)));
+        let error = super::map_reqwest_error(response.bytes().await.unwrap_err());
+        assert_eq!(error.io_kind(), Some(ErrorKind::ConnectionReset));
+        assert!(matches!(error, TransportError::ConnectionFailed { source } if source.is_decode()));
+        assert_eq!(TransportError::RequestBudgetExhausted.io_kind(), None);
+    }
+
+    #[tokio::test]
+    async fn request_timeout_preserves_source_without_signed_url() {
+        use reqwest::Client;
+        use std::time::Duration;
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+            .mount(&server)
+            .await;
+        let error = Client::new()
+            .get(format!("{}/?signature=private", server.uri()))
+            .timeout(Duration::from_millis(50))
+            .send()
+            .await
+            .unwrap_err();
+        let error = super::map_reqwest_error(error);
+        assert!(matches!(
+            &error,
+            TransportError::Timeout { source } if source.is_timeout() && source.url().is_none()
+        ));
+        assert!(!format!("{error:?}").contains("signature=private"));
+    }
+
+    #[tokio::test]
     async fn inventory_distinguishes_denied_redirect_from_exhausted_budget() {
         let server = MockServer::start().await;
         // 用完唯一一次请求。HTTPS 跳转受预算限制，HTTP 跳转仍按原策略拒绝。
@@ -519,7 +547,7 @@ mod tests {
                 );
             } else {
                 assert!(
-                    matches!(error, TransportError::InvalidUri { .. }),
+                    matches!(&error, TransportError::InvalidUri { source } if source.is_redirect() && source.url().is_none()),
                     "{error:?}"
                 );
             }

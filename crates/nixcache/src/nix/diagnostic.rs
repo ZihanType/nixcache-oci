@@ -12,7 +12,7 @@ use nixcache_ghcr::{
     client::{ReadFailure, ReadOperation, ReadRetry},
 };
 use reqwest::StatusCode;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use super::{exporter::ExportPhase, official::LookupError};
 use crate::{BuilderError, CompressionError, NixExecError};
@@ -285,6 +285,15 @@ pub(super) enum Step {
     Manifest,
 }
 
+#[derive(PartialEq, Eq)]
+struct IoKind(io::ErrorKind);
+
+impl Serialize for IoKind {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!("{:?}", self.0))
+    }
+}
+
 #[derive(Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Cause {
@@ -301,7 +310,7 @@ pub(crate) struct Cause {
     #[serde(skip_serializing_if = "Option::is_none")]
     exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    io_kind: Option<String>,
+    io_kind: Option<IoKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -342,9 +351,11 @@ impl Cause {
                 ..Self::default()
             }
             .http(Code::HttpStatus, status),
-            ReadFailure::Timeout => Self::new(stage, Code::TransportTimeout),
+            ReadFailure::Timeout(kind) => {
+                Self::new(stage, Code::TransportTimeout).with_io_kind(kind)
+            }
             ReadFailure::ConnectionFailed(kind) => {
-                Self::new(stage, Code::TransportConnectionFailed).io(&kind.into())
+                Self::new(stage, Code::TransportConnectionFailed).with_io_kind(kind)
             }
         };
         cause.operation = Some(Operation::Request(retry.operation));
@@ -428,12 +439,16 @@ impl Cause {
         cause
     }
 
-    fn io(mut self, error: &io::Error) -> Self {
+    fn io(self, error: &io::Error) -> Self {
         // 流式读取把 OCI 错误嵌在 io::Error 内，不能只报告 Other。
         if let Some(source) = error.get_ref().and_then(|e| e.downcast_ref::<OciError>()) {
             return self.oci(source);
         }
-        self.io_kind = Some(format!("{:?}", error.kind()));
+        self.with_io_kind(Some(error.kind()))
+    }
+
+    fn with_io_kind(mut self, kind: Option<io::ErrorKind>) -> Self {
+        self.io_kind = kind.map(IoKind);
         self
     }
 
@@ -586,15 +601,13 @@ impl Cause {
                 }
             }
             Transport(e) => {
-                self = self.inner(Code::OciTransport);
+                self = self.inner(Code::OciTransport).with_io_kind(e.io_kind());
                 match e {
                     TransportError::HttpStatus { status, .. } => {
                         return self.http(Code::TransportHttpStatus, status.as_u16());
                     }
-                    TransportError::Io(e) => return self.inner(Code::TransportIo).io(e),
-                    TransportError::ConnectionFailed { source, .. } => {
-                        return self.inner(Code::TransportConnectionFailed).io(source);
-                    }
+                    TransportError::Io(_) => Code::TransportIo,
+                    TransportError::ConnectionFailed { .. } => Code::TransportConnectionFailed,
                     TransportError::Timeout { .. } => Code::TransportTimeout,
                     TransportError::InvalidUri { .. } => Code::TransportInvalidUri,
                     TransportError::HeaderParse { .. } => Code::TransportHeaderParse,
@@ -769,6 +782,35 @@ impl Failures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_retry_carries_only_observed_io_kinds() {
+        use std::{io::ErrorKind, time::Duration};
+
+        let retry = |kind| {
+            Cause::retry(
+                Stage::ArchiveRead,
+                ReadRetry {
+                    operation: ReadOperation::StreamBlob,
+                    attempt: 1,
+                    delay: Duration::from_millis(250),
+                    reason: ReadFailure::ConnectionFailed(kind),
+                },
+            )
+        };
+        let reset = retry(Some(ErrorKind::ConnectionReset));
+        assert!(matches!(
+            reset.io_kind,
+            Some(IoKind(ErrorKind::ConnectionReset))
+        ));
+        assert!(matches!(
+            reset.chain.as_slice(),
+            [Code::TransportConnectionFailed]
+        ));
+        let unknown = retry(None);
+        assert!(unknown.io_kind.is_none());
+        assert!(!reset.same_group(&unknown));
+    }
 
     #[test]
     fn grouping_retains_every_path_and_size_pair() {

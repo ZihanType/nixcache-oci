@@ -381,7 +381,8 @@ async fn persistent_disconnects_stop_after_three_gets_even_with_inventory_retrie
         let result = oci.blobs().get_descriptor(&descriptor(bytes)).await;
         assert!(matches!(
             result,
-            Err(OciError::Transport(TransportError::ConnectionFailed { .. }))
+            Err(OciError::Transport(TransportError::ConnectionFailed { source }))
+                if source.is_request() && source.url().is_none()
         ));
         let stats = oci.transport().metadata_cache_stats().unwrap();
         assert_eq!(stats.stored, 0);

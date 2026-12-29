@@ -18,8 +18,8 @@ const READ_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration::
 /// 只传递固定原因，不把连接地址、认证头或响应正文交给诊断观察器。
 pub enum ReadFailure {
     Http(u16),
-    ConnectionFailed(ErrorKind),
-    Timeout,
+    ConnectionFailed(Option<ErrorKind>),
+    Timeout(Option<ErrorKind>),
 }
 
 /// 同一次 GET 或 HEAD 内部的读取次数从 1 开始，独立于整条归档的导出次数。
@@ -37,10 +37,10 @@ fn transient_read_failure<B>(
         Ok((status, _, _)) if matches!(status.as_u16(), 502..=504 | 522 | 524) => {
             Some(ReadFailure::Http(status.as_u16()))
         }
-        Err(TransportError::ConnectionFailed { source, .. }) => {
-            Some(ReadFailure::ConnectionFailed(source.kind()))
+        Err(error @ TransportError::ConnectionFailed { .. }) => {
+            Some(ReadFailure::ConnectionFailed(error.io_kind()))
         }
-        Err(TransportError::Timeout { .. }) => Some(ReadFailure::Timeout),
+        Err(error @ TransportError::Timeout { .. }) => Some(ReadFailure::Timeout(error.io_kind())),
         Ok(_)
         | Err(
             TransportError::Io(_)

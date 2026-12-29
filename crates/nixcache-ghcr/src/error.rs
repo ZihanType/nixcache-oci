@@ -1,4 +1,8 @@
-use std::{io::Error as IoError, str::Utf8Error, time::Duration};
+use std::{
+    io::{Error as IoError, ErrorKind},
+    iter,
+    str::Utf8Error,
+};
 
 use http::{StatusCode, header::InvalidHeaderValue};
 use nixcache_core::json::JsonError;
@@ -24,21 +28,27 @@ pub enum TransportError {
     #[error("HTTP protocol / status error: {status}")]
     HttpStatus {
         status: StatusCode,
-        message: Option<String>,
-    },
-
-    #[error("Network connection failed to endpoint '{endpoint}': {source}")]
-    ConnectionFailed {
-        endpoint: String,
         #[source]
-        source: IoError,
+        source: Option<reqwest::Error>,
     },
 
-    #[error("Request timed out after {duration:?}")]
-    Timeout { duration: Duration },
+    #[error("Network connection failed")]
+    ConnectionFailed {
+        #[source]
+        source: reqwest::Error,
+    },
 
-    #[error("Invalid request URI '{url}': {reason}")]
-    InvalidUri { url: String, reason: &'static str },
+    #[error("Request timed out")]
+    Timeout {
+        #[source]
+        source: reqwest::Error,
+    },
+
+    #[error("Invalid request URI or redirect")]
+    InvalidUri {
+        #[source]
+        source: reqwest::Error,
+    },
 
     #[error("Header decode or parse error for '{header}'")]
     HeaderParse { header: &'static str },
@@ -49,6 +59,15 @@ pub enum TransportError {
         limit: u64,
         actual: u64,
     },
+}
+
+impl TransportError {
+    /// reqwest 只通过标准错误链暴露底层 I/O 原因。诊断只取错误码类别，不提取 URL 或原文。
+    pub fn io_kind(&self) -> Option<ErrorKind> {
+        use std::error::Error;
+        iter::successors(self.source(), |&source| source.source())
+            .find_map(|cause| cause.downcast_ref::<IoError>().map(IoError::kind))
+    }
 }
 
 #[derive(Error, Debug)]
