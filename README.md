@@ -73,7 +73,7 @@ nixcache report overview --days 14 --html cache.html
 
 运行 `bash test/test-e2e.sh --retention` 验证两种保留期限的独立配置、到期边界、跨平台共享正文、官方引用和相互引用的过期路径。回环注册表同时模拟历史快照、额外标签、分页异常、删除中断和重试，无需线上权限。
 
-运行 `bash test/test-e2e.sh --build`，在真实 Nix 构建中检查预加载与求值重叠、大小归档并发、通知授权和丢失、故障重试、补漏及平台回执。混合闭包用隔离 Store 还原官方签名样本，检查有证免传、缺证拒绝和私有父项可读性。主入口 `bash test/test-e2e.sh` 编译原生测试工具，也可用 `NIXCACHE_BIN` 指定其绝对路径。
+运行 `bash test/test-e2e.sh --build`，在真实 Nix 构建中检查预加载与求值重叠、大小归档并发、通知授权和丢失、故障重试、补漏及平台回执。混合闭包用隔离 Store 还原官方签名样本，检查有证免传、缺证拒绝和私有父项可读性。主入口 `bash test/test-e2e.sh` 编译原生测试工具，也可在测试组前用 `--binary /绝对路径/nixcache` 指定已编译的回环测试工具。
 
 ```fish
 python3 test/test-workspace-deps.py
@@ -92,9 +92,9 @@ bash test/test-e2e.sh
 ```fish
 cargo build --locked -p nixcache --features test-ghcr
 and set target (cargo metadata --locked --no-deps --format-version 1 | jq -r .target_directory)
-and set native_nix (nix eval --offline --impure --raw --expr 'builtins.getEnv "NIXCACHE_REAL_NIX"')
+and set -l native_nix (bash nix/native-nix.sh)
 and test -x "$native_nix"
-and env PATH=(dirname "$native_nix")":$PATH" NIXCACHE_BIN="$target/debug/nixcache" bash test/test-e2e.sh --rebuild
+and env PATH=(dirname "$native_nix")":$PATH" bash test/test-e2e.sh --binary "$target/debug/nixcache" --rebuild
 ```
 
 Loom 并发测试使用项目专用的 `nixcache_loom`，避免影响 Tokio 的网络模块。代理递归查询和端到端测试需要真实的 Nix。端到端测试用 Python 和仅连接回环地址的测试工具模拟 GHCR 与 Packages API，生成临时密钥，覆盖多平台发布、共享归档、续期、回收、签名下载和整包删除。无需 Docker。生产工具拒绝测试端口。

@@ -197,11 +197,9 @@ jobs:
           name: ghcr-e2e-tools
           path: loopback
       - name: 验证构建、统一发布、读取、隔离、回收和重建
-        env:
-          NIXCACHE_BIN: ${{ github.workspace }}/loopback/nixcache-x86_64-linux
         run: |
-          chmod +x "$NIXCACHE_BIN"
-          bash test/test-e2e.sh
+          chmod +x loopback/nixcache-x86_64-linux
+          bash test/test-e2e.sh --binary "$PWD/loopback/nixcache-x86_64-linux"
 
   ci-success:
     name: 3. CI Success Gate
