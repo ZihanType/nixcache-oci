@@ -26,7 +26,7 @@ use time::{Duration, UtcDateTime};
 use zeroize::Zeroizing;
 
 use crate::{
-    artifact::{Purpose, Run, open_receipt, open_round, seal_round},
+    artifact::{ArtifactError, Purpose, ReceiptView, Run, open_receipt, open_round, seal_round},
     cli::ReadArgs,
     init::check_scheduling,
     inputs::{Inputs, in_actions},
@@ -78,7 +78,7 @@ pub enum Publication {
 #[must_use]
 #[derive(Serialize, Deserialize)]
 #[serde(try_from = "ReceiptWire")]
-struct FrozenReceipt {
+pub(crate) struct FrozenReceipt {
     attempt: RunAttempt,
     body: String,
     digest: ContentDigest,
@@ -95,18 +95,26 @@ struct ReceiptWire {
 }
 
 impl FrozenReceipt {
+    pub(crate) fn from_artifact(view: ReceiptView<'_>) -> result::Result<Self, ArtifactError> {
+        let (body, submission) = view.into_parts()?;
+        Ok(Self::freeze(body, submission))
+    }
+
     fn parse(attempt: RunAttempt, body: String) -> result::Result<Self, ReceiptFailure> {
-        let digest = ContentDigest::from_bytes(body.as_bytes());
         let submission: Submission = from_str(&body)?;
         if submission.receipt.origin.run_attempt != attempt {
             return Err(ReceiptFailure::Identity);
         }
-        Ok(Self {
-            attempt,
+        Ok(Self::freeze(body, submission))
+    }
+
+    fn freeze(body: String, submission: Submission) -> Self {
+        Self {
+            attempt: submission.receipt.origin.run_attempt,
+            digest: ContentDigest::from_bytes(body.as_bytes()),
             body,
-            digest,
             submission,
-        })
+        }
     }
 }
 
@@ -431,8 +439,7 @@ impl RoundDraft {
     ) -> result::Result<FrozenReceipt, ReceiptFailure> {
         let key = production.key();
         let path = dir.join(format!("receipt-{system}.enc"));
-        let body = open_receipt(session, &path, *system, attempt, &self.input)?;
-        let frozen = FrozenReceipt::parse(attempt, body)?;
+        let frozen = open_receipt(session, &path, *system, attempt, &self.input)?;
         self.check_receipt(system, &frozen, key, UtcDateTime::now())?;
         let private = &frozen.submission.capture.private;
         for (hash, candidate) in private {

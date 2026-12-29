@@ -31,7 +31,7 @@ use crate::{
     inputs::{ArtifactSource, Inputs},
     options::AuthTokenArgs,
     receipt::Submission,
-    round::Record,
+    round::{FrozenReceipt, Record},
 };
 
 #[derive(Debug, Error)]
@@ -303,9 +303,26 @@ impl Context {
             && original.attempt <= self.attempt
     }
 
-    fn check_receipt(&self, bytes: &[u8]) -> Result<()> {
+    // 通用加解密只导出已核对的原始字节。发布还会消费同一次解析得到的回执。
+    fn checked_bytes<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8]> {
+        match self.purpose {
+            Purpose::Receipt => Ok(self.receipt(bytes)?.bytes),
+            Purpose::Plan
+            | Purpose::Snapshot
+            | Purpose::PreparationFailure
+            | Purpose::Sample
+            | Purpose::Metrics
+            | Purpose::Observation
+            | Purpose::Inputs
+            | Purpose::Gc
+            | Purpose::Inventory
+            | Purpose::Diagnostic => Ok(bytes),
+        }
+    }
+
+    fn receipt<'a>(&self, bytes: &'a [u8]) -> Result<ReceiptView<'a>> {
         if self.purpose != Purpose::Receipt {
-            return Ok(());
+            return Err(ArtifactError::ReceiptOrigin);
         }
         let submission: Submission = from_slice(bytes).map_err(ArtifactError::ReceiptData)?;
         let receipt = &submission.receipt;
@@ -318,7 +335,19 @@ impl Context {
         {
             return Err(ArtifactError::ReceiptContext);
         }
-        Ok(())
+        Ok(ReceiptView { bytes, submission })
+    }
+}
+
+#[must_use]
+pub(crate) struct ReceiptView<'a> {
+    bytes: &'a [u8],
+    submission: Submission,
+}
+
+impl ReceiptView<'_> {
+    pub(crate) fn into_parts(self) -> Result<(String, Submission)> {
+        Ok((String::from_utf8(self.bytes.to_vec())?, self.submission))
     }
 }
 
@@ -337,7 +366,7 @@ fn cipher(key: &Key) -> Result<LessSafeKey> {
 }
 
 fn seal(key: &Key, context: &Context, body: &[u8]) -> Result<Vec<u8>> {
-    context.check_receipt(body)?;
+    let body = context.checked_bytes(body)?;
     // 上下文包含私有提交标识，和正文一起加密。头部仅含格式与随机 nonce。
     let mut payload = to_vec(context)?;
     payload.push(b'\n');
@@ -358,7 +387,7 @@ fn open<'a>(key: &Key, expected: Option<&Context>, bytes: &'a mut [u8]) -> Resul
     if expected.is_some_and(|e| !e.accepts(&context)) {
         return Err(ArtifactError::Origin);
     }
-    Ok(body)
+    context.checked_bytes(body)
 }
 
 /// 整轮收尾只接受对应平台的原始认证密文，缺件不能由同名明文或其他尝试替代。
@@ -368,11 +397,10 @@ pub(crate) fn open_receipt(
     system: SystemArch,
     attempt: RunAttempt,
     input: &str,
-) -> Result<String> {
+) -> Result<FrozenReceipt> {
     let mut bytes = Zeroizing::new(fs::read(path)?);
     let (context, body) = open_context(session.key()?, &mut bytes)?;
-    if context.purpose != Purpose::Receipt
-        || &context.repository != session.repository()?
+    if &context.repository != session.repository()?
         || context.run != session.id()?
         || context.attempt != attempt
         || attempt > session.attempt()?
@@ -382,7 +410,7 @@ pub(crate) fn open_receipt(
     {
         return Err(ArtifactError::ReceiptOrigin);
     }
-    Ok(String::from_utf8(body.to_vec())?)
+    FrozenReceipt::from_artifact(context.receipt(body)?)
 }
 
 // 计量可以覆盖同一次运行的多次尝试。附件名、平台、尝试和目标均须与密文相符。
@@ -532,7 +560,6 @@ fn open_context<'a>(key: &Key, bytes: &'a mut [u8]) -> Result<(Context, &'a [u8]
         .ok_or(ArtifactError::MissingContext)?;
     let context: Context = from_slice(&raw[..split])?;
     let body = &raw[split + 1..];
-    context.check_receipt(body)?;
     Ok((context, body))
 }
 
@@ -641,6 +668,34 @@ mod tests {
             input: Some("private-revision".into()),
             target: Some("owner/cache".parse().unwrap()),
         }
+    }
+
+    #[test]
+    fn receipt_view_binds_the_authenticated_input_and_original_bytes() {
+        let bytes = include_bytes!("round/receipt.json");
+        let origin = Context {
+            purpose: Purpose::Receipt,
+            run: 7.try_into().unwrap(),
+            attempt: 1.try_into().unwrap(),
+            input: Some("sample".into()),
+            ..context()
+        };
+        let view = origin.receipt(bytes).unwrap();
+        assert_eq!(view.bytes, bytes);
+        assert_eq!(view.submission.capture.input, origin.input);
+        assert_eq!(view.submission.receipt.origin.run_id, origin.run);
+        let changed = Context {
+            input: Some("other".into()),
+            ..origin
+        };
+        assert!(matches!(
+            changed.receipt(bytes),
+            Err(ArtifactError::ReceiptContext)
+        ));
+        assert!(matches!(
+            context().receipt(bytes),
+            Err(ArtifactError::ReceiptOrigin)
+        ));
     }
 
     #[test]
