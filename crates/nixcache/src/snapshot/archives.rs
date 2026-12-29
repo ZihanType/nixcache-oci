@@ -48,7 +48,7 @@ impl Archive {
         // 固定缓冲区，内存不随归档大小增长。
         let mut buf = vec![0; 64 * 1024];
         loop {
-            let n = decoder.read(&mut buf).await?;
+            let n = decoder.read(&mut buf).await.map_err(ArchiveError::Decode)?;
             if n == 0 {
                 break;
             }
@@ -181,6 +181,7 @@ impl Selection {
     }
 }
 
+#[must_use]
 #[derive(Default)]
 pub(super) struct Downloads {
     pub(super) shared_bytes: u64,

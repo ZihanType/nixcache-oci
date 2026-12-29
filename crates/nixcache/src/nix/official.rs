@@ -8,6 +8,7 @@ use nixcache_core::{
     signature::OFFICIAL_KEY,
 };
 use reqwest::{Client, ClientBuilder, StatusCode, redirect::Policy, retry};
+use thiserror::Error;
 
 use super::filter::NixPathInfoItem;
 use crate::{
@@ -39,14 +40,23 @@ fn only_third_party(item: &NixPathInfoItem, own_key: Option<&str>) -> bool {
 }
 
 // 只保留可用于诊断的分类。原始网络错误、响应头和正文不得传给日志或回执。
+#[derive(Debug, Error)]
 pub(crate) enum LookupError {
+    #[error("官方来源不可用")]
     Origin,
+    #[error("官方请求返回 {0}")]
     Http(StatusCode),
+    #[error("官方请求超时")]
     Timeout,
+    #[error("官方请求传输失败")]
     Transport,
+    #[error("官方 narinfo 超出大小上限")]
     TooLarge,
+    #[error("官方 narinfo 格式无效")]
     Metadata,
+    #[error("官方路径哈希不符")]
     Hash,
+    #[error("官方路径签名无效")]
     Signature,
 }
 
@@ -60,7 +70,11 @@ impl From<reqwest::Error> for LookupError {
     }
 }
 
-async fn lookup(client: &Client, base: &str, hash: &StoreHash) -> Result<NarInfo, LookupError> {
+pub(crate) async fn lookup(
+    client: &Client,
+    base: &str,
+    hash: &StoreHash,
+) -> Result<NarInfo, LookupError> {
     let mut response = client.get(format!("{base}/{hash}.narinfo")).send().await?;
     if response.status() != StatusCode::OK {
         return Err(LookupError::Http(response.status()));
@@ -84,7 +98,7 @@ async fn lookup(client: &Client, base: &str, hash: &StoreHash) -> Result<NarInfo
         .ok_or(LookupError::Metadata)
 }
 
-pub(crate) async fn fetch(client: &Client, base: &str, hash: &StoreHash) -> Option<NarInfo> {
+async fn fetch(client: &Client, base: &str, hash: &StoreHash) -> Option<NarInfo> {
     lookup(client, base, hash).await.ok()
 }
 

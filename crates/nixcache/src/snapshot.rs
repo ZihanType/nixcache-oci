@@ -28,7 +28,7 @@ use time::{Duration, UtcDateTime};
 
 use self::{
     archives::{Downloads, Selection},
-    checks::ManagedArchive,
+    checks::{Identity, Inspection, ManagedArchive},
 };
 use crate::{
     artifact::{Purpose, Run, open_round, seal_diagnostic},
@@ -166,6 +166,7 @@ struct Timing {
 
 use crate::workflow::Failure;
 pub use checks::Evidence;
+pub use repair::RepairFailures;
 use std::error::Error;
 
 #[derive(Serialize, Deserialize)]
@@ -173,6 +174,7 @@ use std::error::Error;
 enum Diagnostic {
     Archives {
         evidence: Evidence,
+        recovery: Option<RecoveryDetail>,
     },
     Failure {
         category: Failure,
@@ -180,23 +182,44 @@ enum Diagnostic {
     },
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryDetail {
+    category: Failure,
+    causes: Vec<String>,
+}
+
 impl Diagnostic {
     fn from_error(error: &WorkflowError) -> Self {
         if let WorkflowError::Archives(evidence) = error {
             return Self::Archives {
                 evidence: evidence.clone(),
+                recovery: None,
             };
         }
+        if let WorkflowError::ArchiveRecovery { evidence, source } = error {
+            return Self::Archives {
+                evidence: evidence.clone(),
+                recovery: Some(RecoveryDetail {
+                    category: source.as_ref().into(),
+                    causes: Self::causes(source),
+                }),
+            };
+        }
+        Self::Failure {
+            category: error.into(),
+            causes: Self::causes(error),
+        }
+    }
+
+    fn causes(error: &WorkflowError) -> Vec<String> {
         let mut causes = vec![error.to_string()];
         let mut cause = error.source();
         while let Some(source) = cause {
             causes.push(source.to_string());
             cause = source.source();
         }
-        Self::Failure {
-            category: error.into(),
-            causes,
-        }
+        causes
     }
 }
 
@@ -229,7 +252,7 @@ pub(crate) struct Snapshot {
     acceptance: Acceptance,
     official: HashMap<StoreHash, NarInfo>,
     stats: Stats,
-    evidence: Evidence,
+    identity: Identity,
 }
 
 impl Snapshot {
@@ -296,17 +319,7 @@ impl Snapshot {
                 check_content(&mut incoming, &hash, &message)?;
                 if let Some(entry) = entries.get(&hash) {
                     check_entry(entry, &message, &key, submission.receipt.system)?;
-                    let proof = entry
-                        .manifest
-                        .as_ref()
-                        .ok_or(WorkflowError::MissingManifest)?;
-                    let archive = ManagedArchive {
-                        compressed_size: entry
-                            .narinfo_meta
-                            .file_size
-                            .ok_or(WorkflowError::MissingSize)?,
-                        manifest_digest: proof.digest.clone(),
-                    };
+                    let archive = ManagedArchive::try_from(entry)?;
                     archives.insert(hash.clone(), archive);
                 } else if capture.private.contains_key(&hash) {
                     return Err(WorkflowError::MissingPrivate);
@@ -401,7 +414,14 @@ impl Snapshot {
             full,
             downloads,
             archives,
-            evidence: Evidence::new(repo, run, attempt, snapshot_digest, frozen_at, level),
+            identity: Identity::try_new(
+                repo,
+                run,
+                attempt,
+                snapshot_digest,
+                frozen_at.try_into()?,
+                level,
+            )?,
             acceptance: Acceptance {
                 submissions,
                 prepared,
@@ -449,32 +469,28 @@ impl Snapshot {
         self.check_published(&published)?;
         self.stats.timing.snapshot_ms = start.elapsed().as_millis();
         let head = Instant::now();
-        self.evidence
-            .inspect(
-                &oci,
-                &self.key,
-                &self.archives,
-                &published.entries,
-                &mut self.stats,
-            )
-            .await;
+        let mut inspection = Inspection::inspect(
+            self.identity,
+            &oci,
+            &self.key,
+            &self.archives,
+            &mut self.stats,
+        )
+        .await;
         self.stats.timing.heads_ms = head.elapsed().as_millis();
         self.stats.timing.stream_bytes = 0;
         self.stats.timing.proxy_bytes = 0;
-        self.evidence
-            .ensure_clean(&published.entries, &mut self.stats)?;
+        inspection.ensure_clean(&mut self.stats)?;
         let download = Instant::now();
         let bytes = self
             .downloads
             .verify(&oci, |digest, error| {
-                self.evidence
-                    .download_error(digest, &self.archives, &published.entries, error);
+                inspection.download_error(digest, error);
             })
             .await?;
         self.stats.timing.stream_bytes = bytes;
         self.stats.timing.stream_ms = download.elapsed().as_millis();
-        self.evidence
-            .ensure_clean(&published.entries, &mut self.stats)?;
+        inspection.ensure_clean(&mut self.stats)?;
         let result = cache::recover(
             &self.key,
             &self.acceptance,
@@ -482,16 +498,18 @@ impl Snapshot {
             self.official,
             oci,
             &mut self.stats,
-            |digest, status| {
-                self.evidence
-                    .blob_error(digest, &self.archives, &published.entries, status)
-            },
+            |digest, failure| inspection.blob_error(digest, failure),
         )
         .await;
-        self.evidence
-            .ensure_clean(&published.entries, &mut self.stats)?;
-        result?;
-        Ok(self.stats)
+        match (inspection.ensure_clean(&mut self.stats), result) {
+            (Ok(()), Ok(())) => Ok(self.stats),
+            (Ok(()), Err(error)) => Err(error),
+            (Err(evidence), Ok(())) => Err(evidence.into()),
+            (Err(evidence), Err(source)) => Err(WorkflowError::ArchiveRecovery {
+                evidence,
+                source: Box::new(source),
+            }),
+        }
     }
 }
 

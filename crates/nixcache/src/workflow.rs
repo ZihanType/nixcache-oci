@@ -1,6 +1,14 @@
 //! 发布与复验共享同一份经过认证的计划和校验错误。
 use crate::round::{ReadErrors, Rejection};
-use crate::{BuilderError, artifact::ArtifactError, options::CliError, snapshot::Evidence};
+use crate::{
+    BuilderError,
+    artifact::ArtifactError,
+    options::CliError,
+    snapshot::{
+        Evidence, RepairFailures,
+        cache::{LookupFailures, RecoveryFailures},
+    },
+};
 use nixcache_core::SystemArch;
 use nixcache_core::{CoreError, NarInfoParseError, TypeError, json::JsonError};
 use nixcache_ghcr::OciError;
@@ -18,6 +26,13 @@ pub enum WorkflowError {
     NarInfo(#[from] NarInfoParseError),
     #[error(transparent)]
     Archives(#[from] Evidence),
+    #[error("归档核对失败 {evidence}，恢复失败 {source}")]
+    ArchiveRecovery {
+        evidence: Evidence,
+        source: Box<WorkflowError>,
+    },
+    #[error(transparent)]
+    Recovery(#[from] RecoveryFailures),
     #[error("普通验收故障不能用于修复")]
     NotRepairable,
     #[error("{failure}，保存加密诊断失败 {source}")]
@@ -98,8 +113,6 @@ pub enum WorkflowError {
     UnconfirmedCommit,
     #[error("原清单内容不符")]
     CommitContent,
-    #[error("原清单所选归档不符")]
-    SelectedArchive,
     #[error("验收窗口已过期")]
     Window,
     #[error("轮次、来源或平台不符")]
@@ -108,8 +121,6 @@ pub enum WorkflowError {
     ReceiptDigest,
     #[error("缺少验收探针")]
     VerificationProbe,
-    #[error("缺少受控清单")]
-    MissingManifest,
     #[error("原提交缺少私有路径")]
     MissingPrivate,
     #[error("选定归档超出捕获范围")]
@@ -122,18 +133,10 @@ pub enum WorkflowError {
     SnapshotIdentity,
     #[error("验收空间估计溢出")]
     SpaceOverflow,
-    #[error("生产快照摘要不符")]
-    SnapshotDigest,
     #[error("原生产快照路径已隔离或选定归档不符")]
     PublishedEntry,
-    #[error("快照轮次不符")]
-    Round,
     #[error("缺少路径清单")]
     MissingPathManifest,
-    #[error("无法确认归档状态")]
-    ArchiveState,
-    #[error("正文检查结果不确定")]
-    BodyState,
     #[error("诊断来源不符")]
     DiagnosticOrigin,
     #[error("诊断归档与原快照不符")]
@@ -144,12 +147,12 @@ pub enum WorkflowError {
     FaultIdentity,
     #[error("生产索引已变更，拒绝继续修复")]
     ProductionChanged,
-    #[error("部分故障无法确认，保留其原有状态")]
-    Uncertain,
+    #[error(transparent)]
+    Uncertain(#[from] RepairFailures),
     #[error("官方来源不可用")]
     OfficialOrigin,
-    #[error("缺少官方归档")]
-    OfficialArchive,
+    #[error(transparent)]
+    OfficialArchive(#[from] LookupFailures),
     #[error("缺少原始归档")]
     MissingArchive,
     #[error("冻结验收代理中断")]

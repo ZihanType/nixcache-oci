@@ -1,6 +1,7 @@
 //! 只给本次验收的 Nix 子进程提供授权路径。这个回环服务没有生产索引、刷新或透传入口。
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fmt, io,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -32,10 +33,7 @@ use thiserror::Error;
 use tokio::{fs::File, io::AsyncWriteExt, net::TcpListener, sync::OnceCell};
 use tokio_util::io::ReaderStream;
 
-use super::{
-    Result as SnapshotResult,
-    checks::{Status, classify},
-};
+use super::{Result as SnapshotResult, checks::DownloadFailure};
 use crate::{nix::official, round::VERIFY_CONCURRENCY, verification::verify};
 
 fn http() -> SnapshotResult<Client> {
@@ -52,17 +50,77 @@ pub(crate) async fn official_archives(
     let client = &http()?;
     let base = &official::origin().ok_or(WorkflowError::OfficialOrigin)?;
     // 同收尾的八路并发，只查完整验收中有官方签名且不在私有索引的路径。
-    let result = stream::iter(required)
-        .map(|hash| async move {
-            let info = official::fetch(client, base, hash)
-                .await
-                .ok_or(WorkflowError::OfficialArchive)?;
-            Ok::<_, WorkflowError>((hash.clone(), info.to_narinfo_string()))
-        })
-        .buffer_unordered(VERIFY_CONCURRENCY)
-        .try_collect()
-        .await?;
+    fetch_archives(client, base, required).await
+}
+
+#[derive(Debug, Error)]
+pub struct LookupFailures(BTreeMap<StoreHash, official::LookupError>);
+
+impl fmt::Display for LookupFailures {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (hash, error) in &self.0 {
+            writeln!(f, "核对官方归档 {hash} 失败，{error}")?;
+        }
+        Ok(())
+    }
+}
+
+async fn fetch_archives(
+    client: &Client,
+    base: &str,
+    required: &BTreeSet<StoreHash>,
+) -> SnapshotResult<BTreeMap<StoreHash, String>> {
+    let mut reads = stream::iter(required)
+        .map(|hash| async move { (hash, official::lookup(client, base, hash).await) })
+        .buffer_unordered(VERIFY_CONCURRENCY);
+    let mut result = BTreeMap::new();
+    let mut failures = BTreeMap::new();
+    while let Some((hash, read)) = reads.next().await {
+        match read {
+            Ok(info) => {
+                result.insert(hash.clone(), info.to_narinfo_string());
+            }
+            Err(error) => {
+                failures.insert(hash.clone(), error);
+            }
+        }
+    }
+    if !failures.is_empty() {
+        return Err(LookupFailures(failures).into());
+    }
     Ok(result)
+}
+
+#[derive(Debug, Error)]
+enum RecoveryError {
+    #[error("官方归档 {path} 下载失败，{source}")]
+    Official {
+        path: String,
+        source: Arc<OfficialBodyError>,
+    },
+    #[error("共享归档 {digest} 本地读写失败，{source}")]
+    File {
+        digest: NarDigest,
+        source: Arc<io::Error>,
+    },
+}
+
+/// 验收代理不能把错误细节交给 HTTP 调用方。连同引发的恢复失败一起交付加密诊断。
+#[derive(Debug, Error)]
+pub struct RecoveryFailures {
+    failures: Vec<RecoveryError>,
+    #[source]
+    source: Box<WorkflowError>,
+}
+
+impl fmt::Display for RecoveryFailures {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "从空缓存恢复失败，{}", self.source)?;
+        for cause in &self.failures {
+            writeln!(f, "{cause}")?;
+        }
+        Ok(())
+    }
 }
 
 struct Cache {
@@ -72,17 +130,42 @@ struct Cache {
     http: Client,
     oci: OciClient<ReqwestTransport>,
     bytes: AtomicU64,
-    failures: Mutex<BTreeMap<NarDigest, Status>>,
+    failures: Mutex<Vec<(NarDigest, DownloadFailure)>>,
+    recovery: Mutex<Vec<RecoveryError>>,
     shared: HashMap<NarDigest, OnceCell<PathBuf>>,
     dir: TempDir,
 }
 
 impl Cache {
-    fn failed(&self, digest: &NarDigest, status: Status) -> StatusCode {
+    fn file_error(&self, digest: &NarDigest, error: io::Error) -> Arc<io::Error> {
+        let source = Arc::new(error);
+        self.recovery
+            .lock()
+            .expect("验收诊断锁")
+            .push(RecoveryError::File {
+                digest: digest.clone(),
+                source: source.clone(),
+            });
+        source
+    }
+
+    fn official_error(&self, path: String, error: OfficialBodyError) -> Arc<OfficialBodyError> {
+        let source = Arc::new(error);
+        self.recovery
+            .lock()
+            .expect("验收诊断锁")
+            .push(RecoveryError::Official {
+                path,
+                source: source.clone(),
+            });
+        source
+    }
+
+    fn failed(&self, digest: &NarDigest, error: &OciError) -> StatusCode {
         self.failures
             .lock()
             .expect("归档诊断锁")
-            .insert(digest.clone(), status);
+            .push((digest.clone(), DownloadFailure::proxy(error)));
         StatusCode::BAD_GATEWAY
     }
 }
@@ -97,16 +180,16 @@ async fn private_body(
         .blobs()
         .stream(&ContentDigest::from(&digest))
         .await
-        .map_err(|e| cache.failed(&digest, classify(&e)))?;
+        .map_err(|e| cache.failed(&digest, &e))?;
     if response.status != StatusCode::OK {
-        return Err(cache.failed(&digest, Status::Conflict));
+        return Err(cache.failed(&digest, &OciError::BlobDownloadFailed(response.status)));
     }
     Ok(response.stream.inspect(move |part| match part {
         Ok(chunk) => {
             cache.bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
         }
         Err(error) => {
-            cache.failed(&digest, classify(error));
+            cache.failed(&digest, error);
         }
     }))
 }
@@ -123,37 +206,37 @@ async fn archive(
     Path(name): Path<String>,
 ) -> Result<Body, StatusCode> {
     if let Some(info) = cache.official.get(&name) {
-        return official_body(cache.clone(), info)
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY);
+        return official_body(cache.clone(), info).await.map_err(|error| {
+            cache.official_error(info.store_path.to_string(), error);
+            StatusCode::BAD_GATEWAY
+        });
     }
     let digest = cache.private.get(&name).ok_or(StatusCode::NOT_FOUND)?;
     // 只为跨平台或跨路径重复的归档保留压缩正文。校验流完整结束后才允许第二个读取方复用。
     if let Some(slot) = cache.shared.get(digest) {
+        let file_error = |error| {
+            cache.file_error(digest, error);
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
         let path = slot
             .get_or_try_init(|| async {
                 let path = cache.dir.path().join(digest.as_str());
-                let mut file = File::create(&path)
-                    .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                let mut file = File::create(&path).await.map_err(file_error)?;
                 let mut body = private_body(cache.clone(), digest.clone()).await?;
                 while let Some(bytes) =
                     body.try_next().await.map_err(|_| StatusCode::BAD_GATEWAY)?
                 {
-                    file.write_all(&bytes)
-                        .await
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    file.write_all(&bytes).await.map_err(file_error)?;
                 }
-                file.flush()
-                    .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                file.flush().await.map_err(file_error)?;
                 Ok::<_, StatusCode>(path)
             })
             .await?;
-        let file = File::open(path)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        return Ok(Body::from_stream(ReaderStream::new(file)));
+        let file = File::open(path).await.map_err(file_error)?;
+        let digest = digest.clone();
+        return Ok(Body::from_stream(
+            ReaderStream::new(file).map_err(move |error| cache.file_error(&digest, error)),
+        ));
     }
     Ok(Body::from_stream(
         private_body(cache.clone(), digest.clone()).await?,
@@ -214,14 +297,14 @@ async fn official_body(cache: Arc<Cache>, info: &NarInfo) -> Result<Body, Offici
             actual,
         });
     }
-    Ok(Body::from_stream(official_stream(
-        response.bytes_stream(),
-        size,
-        expected,
-        move |n| {
+    let recovery = cache.clone();
+    let path = info.store_path.to_string();
+    Ok(Body::from_stream(
+        official_stream(response.bytes_stream(), size, expected, move |n| {
             cache.bytes.fetch_add(n, Ordering::Relaxed);
-        },
-    )))
+        })
+        .map_err(move |error| recovery.official_error(path.clone(), error)),
+    ))
 }
 
 fn official_stream(
@@ -280,6 +363,7 @@ fn create(
         oci,
         bytes: AtomicU64::default(),
         failures: Mutex::default(),
+        recovery: Mutex::default(),
         shared: HashMap::new(),
         dir: tempdir()?,
         http: http()?,
@@ -320,7 +404,7 @@ pub(super) async fn recover(
     official: HashMap<StoreHash, NarInfo>,
     oci: OciClient<ReqwestTransport>,
     stats: &mut Stats,
-    mut failed: impl FnMut(&NarDigest, Status),
+    mut failed: impl FnMut(&NarDigest, DownloadFailure),
 ) -> SnapshotResult<()> {
     let submissions = &acceptance.submissions;
     let mut cache = create(official, oci)?;
@@ -373,17 +457,56 @@ pub(super) async fn recover(
         result = copy => result,
     };
     stats.timing.proxy_bytes = cache.bytes.load(Ordering::Relaxed);
-    if result.is_err() {
-        for (digest, status) in cache.failures.lock().expect("归档诊断锁").iter() {
-            failed(digest, *status);
+    if let Err(source) = result {
+        for (digest, failure) in cache.failures.lock().expect("归档诊断锁").drain(..) {
+            failed(&digest, failure);
         }
+        let failures = cache
+            .recovery
+            .lock()
+            .expect("验收诊断锁")
+            .drain(..)
+            .collect::<Vec<_>>();
+        if failures.is_empty() {
+            return Err(source);
+        }
+        return Err(RecoveryFailures {
+            failures,
+            source: Box::new(source),
+        }
+        .into());
     }
-    result
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn official_reads_report_all_paths_and_lookup_errors() {
+        use official::LookupError;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let hashes = BTreeSet::from([
+            StoreHash::parse(&"1".repeat(32)).unwrap(),
+            StoreHash::parse(&"2".repeat(32)).unwrap(),
+        ]);
+        let result = fetch_archives(&http().unwrap(), &server.uri(), &hashes).await;
+        let Err(WorkflowError::OfficialArchive(failures)) = result else {
+            panic!("应保留官方查询失败");
+        };
+        assert!(failures.0.keys().eq(hashes.iter()));
+        for (hash, error) in &failures.0 {
+            assert!(matches!(error, LookupError::Http(StatusCode::FORBIDDEN)));
+            assert!(failures.to_string().contains(hash.as_str()));
+        }
+    }
 
     #[tokio::test]
     async fn official_body_distinguishes_size_and_digest_errors() {

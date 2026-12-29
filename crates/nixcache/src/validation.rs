@@ -189,6 +189,8 @@ pub enum RebuildError {
 
 #[derive(Debug, Error)]
 pub enum ArchiveError {
+    #[error("解压归档失败，{0}")]
+    Decode(#[source] std::io::Error),
     #[error("缺少压缩大小")]
     MissingSize,
     #[error("归档解压后超长")]
