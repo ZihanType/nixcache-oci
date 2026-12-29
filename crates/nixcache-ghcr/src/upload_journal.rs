@@ -22,19 +22,64 @@ use thiserror::Error;
 
 use crate::{ContentDigest, TransportError};
 
+/// 写入和回放采用相同的请求身份，编号只使用 ASCII 字母、数字和短横线。
+#[must_use]
+#[derive(Debug, Clone, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct UploadRequestId(String);
+
+#[derive(Debug, Error)]
+#[error("上传请求编号无效")]
+pub struct InvalidRequestId;
+
+impl TryFrom<String> for UploadRequestId {
+    type Error = InvalidRequestId;
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        if raw.is_empty() || !raw.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+            return Err(InvalidRequestId);
+        }
+        Ok(Self(raw))
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(into = "u8", try_from = "u8")]
+pub(super) struct JournalVersion;
+
+impl From<JournalVersion> for u8 {
+    fn from(_: JournalVersion) -> Self {
+        // 上传计量日志的唯一支持版本。
+        1
+    }
+}
+
+#[derive(Debug, Error)]
+#[error("不支持上传计量日志版本 {0}")]
+pub(super) struct InvalidVersion(u8);
+
+impl TryFrom<u8> for JournalVersion {
+    type Error = InvalidVersion;
+    fn try_from(raw: u8) -> Result<Self, Self::Error> {
+        if raw != u8::from(Self) {
+            return Err(InvalidVersion(raw));
+        }
+        Ok(Self)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "lowercase")]
+#[serde(tag = "event", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum UploadEvent {
     Journal {
-        version: u8,
+        version: JournalVersion,
     },
     Begin {
-        id: String,
+        id: UploadRequestId,
         #[serde(skip_serializing_if = "Option::is_none")]
         object: Option<ContentDigest>,
     },
     End {
-        id: String,
+        id: UploadRequestId,
         body_bytes: u64,
         timeline: Vec<(u64, u64)>,
     },
@@ -89,7 +134,9 @@ impl UploadJournal {
             private_metrics,
         }));
         // 上传计量日志格式 v1。每次打开都记录起点，空日志也能核对是否完整。
-        journal.write(UploadEvent::Journal { version: 1 })?;
+        journal.write(UploadEvent::Journal {
+            version: JournalVersion,
+        })?;
         Ok(journal)
     }
 
@@ -107,11 +154,12 @@ impl UploadJournal {
         inner: BoxStream<'static, Result<Bytes, TransportError>>,
         identity: Option<ContentDigest>,
     ) -> BoxStream<'static, Result<Bytes, TransportError>> {
-        let id = format!(
+        let id = UploadRequestId::try_from(format!(
             "{}-{}",
             self.0.prefix,
             self.0.sequence.fetch_add(1, Ordering::Relaxed)
-        );
+        ))
+        .expect("进程号、时间戳和序号只包含数字和短横线");
         if self
             .write(UploadEvent::Begin {
                 id: id.clone(),
@@ -153,7 +201,7 @@ impl UploadJournal {
 struct CountingStream {
     inner: BoxStream<'static, Result<Bytes, TransportError>>,
     journal: UploadJournal,
-    id: String,
+    id: UploadRequestId,
     bytes: u64,
     timeline: Vec<(u64, u64)>,
     finished: bool,
@@ -163,7 +211,7 @@ impl CountingStream {
         if !self.finished {
             self.finished = true;
             self.journal.write(UploadEvent::End {
-                id: mem::take(&mut self.id),
+                id: self.id.clone(),
                 body_bytes: self.bytes,
                 timeline: mem::take(&mut self.timeline),
             })?;
@@ -203,7 +251,9 @@ impl Stream for CountingStream {
 impl Drop for CountingStream {
     fn drop(&mut self) {
         // 强制终止或写入失败会缺少 end；报告端必须显示计量不完整，不能当作零上传。
-        let _ = self.finish();
+        if self.finish().is_err() {
+            eprintln!("警告：上传计量日志不完整");
+        }
     }
 }
 #[cfg(test)]
@@ -239,6 +289,19 @@ mod tests {
                 .collect()
         }
     }
+    #[test]
+    fn rejects_invalid_upload_event_inputs() {
+        for raw in [
+            r#"{"event":"journal","version":2}"#,
+            r#"{"event":"journal","version":1,"extra":true}"#,
+            r#"{"event":"begin","id":""}"#,
+            r#"{"event":"begin","id":"first","id":"second"}"#,
+            r#"{"event":"end","id":"bad/id","body_bytes":0,"timeline":[]}"#,
+        ] {
+            assert!(from_str::<UploadEvent>(raw).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn counts_consumed_chunks_and_retries_without_content() {
         let output = Output::default();

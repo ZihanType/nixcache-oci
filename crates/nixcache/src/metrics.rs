@@ -4,7 +4,7 @@ use nixcache_core::{
     json::{JsonError, from_slice},
     timestamp,
 };
-use nixcache_ghcr::ContentDigest;
+use nixcache_ghcr::{ContentDigest, UploadRequestId as RequestId};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::to_vec_pretty;
 use std::{
@@ -37,8 +37,6 @@ pub enum MetricsError {
 
 #[derive(Debug, Error)]
 enum Problem {
-    #[error("请求编号无效")]
-    RequestId,
     #[error("无法核对预期计量来源")]
     Expected(#[source] JsonError),
     #[error("无法读取计量文件或目录")]
@@ -181,20 +179,6 @@ impl fmt::Display for Source {
             Stage::Build(system) => format!("build-{system}"),
         };
         write!(f, "nixcache-upload-{stage}-attempt-{}", self.attempt)
-    }
-}
-
-#[derive(Deserialize, Eq, PartialEq, Hash)]
-#[serde(try_from = "String")]
-struct RequestId(String);
-
-impl TryFrom<String> for RequestId {
-    type Error = Problem;
-    fn try_from(raw: String) -> Result<Self, Self::Error> {
-        if raw.is_empty() || !raw.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
-            return Err(Problem::RequestId);
-        }
-        Ok(Self(raw))
     }
 }
 
@@ -557,12 +541,13 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nixcache_ghcr::InvalidRequestId;
 
     #[test]
     fn rejects_invalid_request_ids_at_construction_and_during_decoding() {
         assert!(matches!(
             RequestId::try_from("bad/id".to_owned()),
-            Err(Problem::RequestId)
+            Err(InvalidRequestId)
         ));
         assert!(matches!(
             from_slice::<RequestId>(br#""bad/id""#),

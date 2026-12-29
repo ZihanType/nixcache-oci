@@ -7,6 +7,7 @@ mod metadata_cache;
 mod operations;
 mod tokio_reqwest;
 mod upload_journal;
+pub use upload_journal::{InvalidRequestId, UploadRequestId};
 
 pub use mock::MockTokenGate;
 pub use tokio_reqwest::{BlobTransfer, ReqwestTransport, create_tokio_reqwest_client};
