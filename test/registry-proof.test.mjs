@@ -52,7 +52,7 @@ const packagePath = '/users/fixture/packages/container/';
 
 async function registry(t, fault) {
   const blobs = new Map(), versions = new Map(), reads = [], deletes = [], uploads = [], writes = [];
-  let name, oldId, nextId = 890, removed = false, pending = false;
+  let name, disposableId, nextId = 890, removed = false, pending = false;
   const report = await exercise(t, async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const path = url.pathname, method = req.method;
@@ -142,8 +142,9 @@ async function registry(t, fault) {
       assert.equal(manifest.layers.length, 1);
       for (const d of [manifest.config, ...manifest.layers]) assert.equal(blobs.get(d.digest).length, d.size);
       const id = ++nextId;
-      if (manifest.annotations['org.nixos.nixcache.managed'] === 'nar-v1') {
-        oldId = id;
+      assert.equal(manifest.annotations['org.nixos.nixcache.managed'], 'path-proof');
+      if (ref === 'path-disposable') {
+        disposableId = id;
         pending = true;
       }
       versions.set(ref, { bytes: body, id });
@@ -166,7 +167,7 @@ async function registry(t, fault) {
     reads.push({ ref, bytes, removed });
     return reply(200, bytes, { 'docker-content-digest': sha(bytes) });
   });
-  return { report, reads, deletes, oldId, uploads, writes, api: packagePath + name };
+  return { report, reads, deletes, disposableId, uploads, writes, api: packagePath + name };
 }
 
 test('四档多行注解保留末尾换行，分别按标签和本地摘要回读原字节', async t => {
@@ -185,16 +186,16 @@ test('四档多行注解保留末尾换行，分别按标签和本地摘要回�
   for (const key of ['k16', 'k64', 'k256', 'k1024']) assert.equal(report[key], '通过');
 });
 
-test('新旧三份清单共用正文，按旧版编号删除后仍能读取两条路径和正文，最后清理本轮包', async t => {
-  const { report, reads, oldId, uploads, deletes, api } = await registry(t);
+test('三份清单共用正文，按编号删除其中一份后仍能读取两条路径和正文，最后清理本轮包', async t => {
+  const { report, reads, disposableId, uploads, deletes, api } = await registry(t);
   assert.equal(report.shared, '通过');
   assert.equal(report.cleanup, '通过');
-  assert.ok(oldId > 0);
-  assert.deepEqual(deletes, [api + '/versions/' + oldId, api]);
+  assert.ok(disposableId > 0);
+  assert.deepEqual(deletes, [api + '/versions/' + disposableId, api]);
   const paths = new Set();
   const shared = reads.filter(({ ref }) => !ref.startsWith('sha256:') && !ref.startsWith('sample-'));
-  const old = shared.find(({ ref }) => ref.startsWith('nixcache-nar-'));
-  const [archive] = JSON.parse(old.bytes).layers;
+  const disposable = shared.find(({ ref }) => ref === 'path-disposable');
+  const [archive] = JSON.parse(disposable.bytes).layers;
   assert.deepEqual(uploads.sort(), [sha(Buffer.from('{}')), archive.digest].sort());
   for (const { ref, bytes, removed } of shared) {
     const manifest = JSON.parse(bytes);
@@ -211,10 +212,10 @@ test('新旧三份清单共用正文，按旧版编号删除后仍能读取两�
 
 test('发现外来标签、包身份改变或版本编号与摘要不对应时停止写入和删除', async t => {
   for (const fault of ['unknown', 'replaced', 'swapped']) {
-    const { report, writes, deletes, api, oldId } = await registry(t, fault);
+    const { report, writes, deletes, api, disposableId } = await registry(t, fault);
     assert.notEqual(report.shared, '通过');
     assert.notEqual(report.cleanup, '通过');
-    assert.deepEqual(deletes, fault === 'replaced' ? [api + '/versions/' + oldId] : []);
+    assert.deepEqual(deletes, fault === 'replaced' ? [api + '/versions/' + disposableId] : []);
     assert.ok(!writes.some(tag => tag.startsWith('sample-')));
   }
 });
@@ -268,7 +269,7 @@ test('等待包版本可见后再删除，最终清理被拒绝时不能报成�
   assert.equal(delayed.report.cleanup, '通过');
   const denied = await registry(t, 'denied');
   assert.equal(denied.report.cleanup, '服务拒绝 HTTP 403');
-  assert.deepEqual(denied.deletes, [denied.api + '/versions/' + denied.oldId, denied.api]);
+  assert.deepEqual(denied.deletes, [denied.api + '/versions/' + denied.disposableId, denied.api]);
 });
 
 test('专用工作流只公开本轮各项结论，清理失败单独可见', () => {

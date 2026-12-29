@@ -96,7 +96,7 @@ async function run(api, registry, env) {
   const report = {};
   const archive = Buffer.from('synthetic shared archive ' + name);
   const layer = descriptor('application/vnd.nixcache.nar.v1', archive);
-  const old = 'nixcache-nar-' + layer.digest.slice('sha256:'.length);
+  const disposable = 'path-disposable';
   const written = new Map();
   const accepted = new Set();
   let auth, packageId, removed = false;
@@ -132,12 +132,10 @@ async function run(api, registry, env) {
   async function publish(tag, kib) {
     const annotations = {
       'org.opencontainers.image.source': 'https://github.com/' + env.GITHUB_REPOSITORY,
-      'org.nixos.nixcache.managed': tag === old ? 'nar-v1' : 'path-proof',
+      'org.nixos.nixcache.managed': 'path-proof',
+      'org.nixos.nixcache.narinfo': sample(tag, layer, kib),
+      'org.nixos.nixcache.binding': 'proof:synthetic',
     };
-    if (tag !== old) {
-      annotations['org.nixos.nixcache.narinfo'] = sample(tag, layer, kib);
-      annotations['org.nixos.nixcache.binding'] = 'proof:synthetic';
-    }
     const bytes = Buffer.from(JSON.stringify({
       schemaVersion: 2, mediaType, annotations, layers: [layer],
       config: descriptor('application/vnd.oci.image.config.v1+json', config),
@@ -187,7 +185,7 @@ async function run(api, registry, env) {
     const ids = new Map(rows.map(row => [verifiedTag(row), row.id]));
     if (ids.size !== rows.length || new Set(ids.values()).size !== rows.length) throw new IdentityFailure('版本不唯一');
     if (!rows.length || rows.length !== pkg.version_count || [...accepted].some(tag => !ids.has(tag))) return;
-    if (removed && ids.has(old)) return;
+    if (removed && ids.has(disposable)) return;
     return ids;
   }
 
@@ -198,12 +196,12 @@ async function run(api, registry, env) {
     await verifyArchive();
     const ids = await observe(inventory);
     if (ids.size !== written.size) throw new IdentityFailure('共享版本不完整');
-    const version = target + '/versions/' + ids.get(old);
+    const version = target + '/versions/' + ids.get(disposable);
     const row = await (await request(version, headers)).json();
-    if (row.id !== ids.get(old) || verifiedTag(row) !== old) throw new IdentityFailure('旧版编号不符');
+    if (row.id !== ids.get(disposable) || verifiedTag(row) !== disposable) throw new IdentityFailure('待删除的版本编号不符');
     await request(version, headers, 'DELETE', undefined, 204);
     removed = true;
-    accepted.delete(old);
+    accepted.delete(disposable);
     const survivors = await observe(inventory);
     for (const tag of paths) {
       if (survivors.get(tag) !== ids.get(tag)) throw new IdentityFailure('路径版本改变');
@@ -224,7 +222,7 @@ async function run(api, registry, env) {
     auth = { authorization: 'Bearer ' + token };
     await upload(config);
     await upload(archive);
-    await publish(old);
+    await publish(disposable, 1);
     await observe(inventory);
   });
   if (report.setup === '通过') {

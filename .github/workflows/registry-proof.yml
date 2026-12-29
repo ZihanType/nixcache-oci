@@ -32,7 +32,7 @@ jobs:
         env:
           RESULT: ${{ steps.proof.outputs.setup }}
         run: test "$RESULT" = 通过
-      - name: 按编号删除旧版，回读两份路径清单并重新下载共享正文（${{ steps.proof.outputs.shared || '未执行' }}）
+      - name: 按编号删除一份测试清单，回读两份路径清单并重新下载共享正文（${{ steps.proof.outputs.shared || '未执行' }}）
         if: always()
         env:
           RESULT: ${{ steps.proof.outputs.shared }}
