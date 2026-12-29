@@ -10,9 +10,36 @@ use std::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http::Method;
 use reqwest::{Error, RequestBuilder, Response};
-use serde_json::{Value, json, to_vec};
+use serde::Serialize;
+use serde_json::to_vec;
 use sha2::{Digest, Sha256};
 use tokio::time::sleep;
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum RequestKind {
+    Manifest,
+    Head,
+    Download,
+    Write,
+}
+
+#[derive(Serialize)]
+struct RequestEvent {
+    at: Option<u128>,
+    ms: u128,
+    kind: RequestKind,
+    key: Option<String>,
+    status: Option<u16>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename = "wait")]
+struct WaitEvent {
+    at: Option<u128>,
+    ms: u128,
+    retry: bool,
+}
 
 /// 克隆客户端时共用同一条日志，独立创建的客户端分别记录。
 #[derive(Clone, Debug, Default)]
@@ -46,19 +73,19 @@ impl Operations {
         let path = request.url().path();
         let (kind, resource) = if matches!(*request.method(), Method::GET | Method::HEAD) {
             if let Some((_, name)) = path.rsplit_once("/manifests/") {
-                ("manifest", Some(name))
+                (RequestKind::Manifest, Some(name))
             } else if let Some((_, name)) = path.rsplit_once("/blobs/") {
                 let kind = if request.method() == Method::HEAD {
-                    "head"
+                    RequestKind::Head
                 } else {
-                    "download"
+                    RequestKind::Download
                 };
                 (kind, Some(name))
             } else {
                 return client.execute(request).await;
             }
         } else {
-            ("write", None)
+            (RequestKind::Write, None)
         };
         let key = resource.map(|s| URL_SAFE_NO_PAD.encode(Sha256::digest(s.as_bytes())));
         let started = SystemTime::now()
@@ -68,7 +95,13 @@ impl Operations {
         let clock = Instant::now();
         let result = client.execute(request).await;
         let status = result.as_ref().ok().map(|r| r.status().as_u16());
-        let event = json!({"at":started, "ms":clock.elapsed().as_millis(), "kind":kind, "key":key, "status":status});
+        let event = RequestEvent {
+            at: started,
+            ms: clock.elapsed().as_millis(),
+            kind,
+            key,
+            status,
+        };
         write(file, event);
         result
     }
@@ -84,13 +117,17 @@ impl Operations {
         if let Some(file) = &self.0 {
             write(
                 file,
-                json!({"at":at, "ms":clock.elapsed().as_millis(), "kind":"wait", "retry":retry}),
+                WaitEvent {
+                    at,
+                    ms: clock.elapsed().as_millis(),
+                    retry,
+                },
             );
         }
     }
 }
 
-fn write(file: &Mutex<File>, event: Value) {
+fn write(file: &Mutex<File>, event: impl Serialize) {
     if let Ok(mut bytes) = to_vec(&event) {
         bytes.push(b'\n');
         if !file

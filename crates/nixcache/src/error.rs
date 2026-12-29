@@ -1,11 +1,20 @@
 use nixcache_core::json::JsonError;
 use std::{io, num::ParseIntError, process::ExitStatus};
 
+use crate::retention::RetentionError;
+use crate::validation::{
+    ArchiveError, ExportError, InitializationError, ProductionError, RebuildError, ReceiptError,
+    VerificationError,
+};
+use crate::{nix::discovery::FlakeErrors, server::ProxyError};
 use nixcache_core::{CoreError, TypeError};
 use nixcache_ghcr::OciError;
 use thiserror::Error;
 
-use crate::options::CliError;
+use crate::{
+    artifact::ArtifactError, inventory::InventoryError, metrics::MetricsError, options::CliError,
+    report::ReportError,
+};
 
 #[derive(Error, Debug)]
 pub enum NixExecError {
@@ -19,8 +28,20 @@ pub enum NixExecError {
         stderr: String,
     },
 
-    #[error("Nix CLI execution error: {0}")]
-    Execution(String),
+    #[error(transparent)]
+    Path(#[from] TypeError),
+    #[error("路径 {0} 缺少有效的 NAR 散列")]
+    InvalidHash(String),
+    #[error("路径 {0} 缺少有效的 NAR 大小")]
+    MissingSize(String),
+    #[error("路径 {0} 未返回元数据")]
+    MissingMetadata(String),
+    #[error("路径映射键 {key} 与记录中的路径 {path} 冲突")]
+    ConflictingPath { key: String, path: String },
+    #[error("同一路径的元数据不一致 {0}")]
+    ConflictingMetadata(String),
+    #[error("无法读取 nix store dump-path 的标准输出")]
+    MissingDumpStdout,
 }
 
 #[derive(Error, Debug)]
@@ -48,21 +69,36 @@ pub enum SigningError {
 }
 
 #[derive(Error, Debug)]
-pub enum ProxyDaemonError {
-    #[error("Proxy process failed to start or bind: {0}")]
-    Startup(String),
-
-    #[error("Proxy process exited prematurely: {0}")]
-    Exited(String),
-
-    #[error("Failed to wait for proxy health check: {0}")]
-    HealthCheck(String),
-}
-
-#[derive(Error, Debug)]
 pub enum BuilderError {
-    #[error("{0}")]
-    Read(String),
+    #[error(transparent)]
+    Production(#[from] ProductionError),
+    #[error(transparent)]
+    Receipt(#[from] ReceiptError),
+    #[error(transparent)]
+    Retention(#[from] RetentionError),
+    #[error(transparent)]
+    Initialization(#[from] InitializationError),
+    #[error(transparent)]
+    Rebuild(#[from] RebuildError),
+    #[error(transparent)]
+    Archive(#[from] ArchiveError),
+    #[error(transparent)]
+    Verification(#[from] VerificationError),
+    #[error(transparent)]
+    Export(#[from] ExportError),
+
+    #[error(transparent)]
+    Artifact(#[from] ArtifactError),
+    #[error(transparent)]
+    Inventory(#[from] InventoryError),
+    #[error(transparent)]
+    Report(#[from] ReportError),
+    #[error(transparent)]
+    Metrics(#[from] MetricsError),
+    #[error(transparent)]
+    Flake(#[from] FlakeErrors),
+    #[error(transparent)]
+    Server(Box<ProxyError>),
 
     #[error(transparent)]
     Nix(#[from] NixExecError),
@@ -75,9 +111,6 @@ pub enum BuilderError {
 
     #[error(transparent)]
     Signing(#[from] SigningError),
-
-    #[error(transparent)]
-    Proxy(#[from] ProxyDaemonError),
 
     #[error(transparent)]
     Core(#[from] CoreError),
@@ -103,9 +136,6 @@ pub enum BuilderError {
     )]
     InitVisibilityUnavailable { repo: String },
 
-    #[error("Parallel export and upload failed for {failed_count} path(s)")]
-    ParallelExportFailed { failed_count: usize },
-
     #[error("I/O error during builder execution: {0}")]
     Io(#[from] io::Error),
 
@@ -116,6 +146,11 @@ pub enum BuilderError {
     Json(#[from] JsonError),
 }
 
+impl From<ProxyError> for BuilderError {
+    fn from(error: ProxyError) -> Self {
+        Self::Server(Box::new(error))
+    }
+}
 impl From<TypeError> for BuilderError {
     fn from(err: TypeError) -> Self {
         Self::Core(CoreError::Type(err))

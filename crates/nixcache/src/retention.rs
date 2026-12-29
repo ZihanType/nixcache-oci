@@ -1,26 +1,27 @@
 //! 最近上传策略。先提交逻辑移除，删除受控版本，再记录检查点。
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    fmt::{self, Display, Formatter},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use nixcache_core::{
-    CoreError, NarDigest, UploadLedger,
+    NarDigest, StoreHash, UploadLedgerDraft,
     retention::{ManagedArchive, retention_cutoff},
     timestamp,
 };
 use nixcache_ghcr::{
     ContentDigest, GitHubPackageVersion, GitHubPackagesClient, OciClient, OciError, OciTransport,
-    RegistryCredentials, ReqwestTransport, client::PATH_PREFIX, create_tokio_reqwest_client,
+    ReqwestTransport, VersionId, client::PATH_PREFIX, create_tokio_reqwest_client,
 };
-use serde_json::json;
+use thiserror::Error;
 use time::UtcDateTime;
 
 use crate::{
-    cli::{GcArgs, GcMode, GcReportFormat},
+    cli::{DeletionLimit, GcArgs, GcOperation, GcPolicy, GcReportFormat},
     error::BuilderError,
-    gc_report::GcReport,
+    gc_report::{Event, ExpiredPath, GcReport, Status},
     init::check_scheduling,
     inputs::Inputs,
     options::DEFAULT_BASELINE_TAG as TAG,
@@ -28,20 +29,85 @@ use crate::{
     progress::Progress,
 };
 
-pub async fn run_retained_gc(
-    args: &GcArgs,
-    repo: &str,
-    registry: &str,
-    credentials: impl Into<RegistryCredentials>,
-    ctx: &Inputs,
-) -> Result<(), BuilderError> {
-    let started = Instant::now();
-    let mut report = GcReport::new(args.report_format, args.report_file.as_deref())?;
-    if args.report_format == GcReportFormat::Human {
-        report.emit(json!({"event":"started", "retentionDays":args.retention_days, "snapshotRetentionDays":args.snapshot_retention_days, "dryRun":args.mode==GcMode::DryRun}));
+#[derive(Debug, Error)]
+pub enum RetentionError {
+    #[error("到期条目缺失，路径哈希 {0}")]
+    MissingExpired(StoreHash),
+    #[error("条目缺少受控清单，路径哈希 {0}")]
+    MissingManifest(StoreHash),
+    #[error("生产入口已改变，预期 {expected}，实际 {actual}")]
+    ChangedProduction { expected: String, actual: String },
+    #[error("无法核实 {0} 续期批次的生产提交时间")]
+    UnknownPublication(String),
+    #[error("无效续期批次时间 {0}")]
+    InvalidTimestamp(String),
+    #[error("版本列表与生产入口 {0} 不符")]
+    VersionMismatch(String),
+    #[error("版本列表中的路径标签 {0} 无法读取")]
+    MissingTag(String),
+    #[error("路径清单摘要不符，预期 {expected}，实际 {actual:?}")]
+    DigestMismatch {
+        expected: NarDigest,
+        actual: Option<NarDigest>,
+    },
+    #[error("路径清单 {0} 缺少归档大小")]
+    MissingSize(NarDigest),
+    #[error("待回收记录与路径清单 {0} 不符")]
+    PendingMismatch(NarDigest),
+    #[error("清单 {digest} 回收前版本身份改变，预期 {expected:?}，实际 {actual:?}")]
+    ChangedIdentity {
+        digest: NarDigest,
+        expected: Option<VersionId>,
+        actual: Option<VersionId>,
+    },
+    #[error("回收前路径清单 {0} 发生变化")]
+    ChangedManifest(NarDigest),
+    #[error("历史快照 {0} 重新获得标签")]
+    TaggedSnapshot(NarDigest),
+    #[error("回收前生产入口改变，预期 {0}")]
+    ChangedBeforeDelete(String),
+    #[error("无法确认已回收版本消失，{0}")]
+    DeletionUnconfirmed(VerificationFailures),
+}
+
+#[derive(Debug)]
+pub struct VerificationFailures(Vec<(NarDigest, Option<OciError>)>);
+
+impl Display for VerificationFailures {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        for (digest, error) in &self.0 {
+            match error {
+                Some(error) => writeln!(f, "{digest} 复核请求失败，{error}")?,
+                None => writeln!(f, "{digest} 仍在版本列表或可读取")?,
+            }
+        }
+        Ok(())
     }
-    let result = retained_gc(args, repo, registry, credentials.into(), &mut report, ctx).await;
-    if args.report_format == GcReportFormat::Human {
+}
+
+pub async fn run_retained_gc(args: &GcArgs, ctx: &Inputs) -> Result<(), BuilderError> {
+    let (repo, registry, credentials) = args.oci.authenticated(&args.auth)?;
+    let oci = create_tokio_reqwest_client(&registry, &repo, credentials, true, ctx.transport())?;
+    let (policy, dry_run) = match &args.operation {
+        GcOperation::CheckPermissions => {
+            check_scheduling(&oci).await?;
+            oci.retention().check_delete_permission().await?;
+            return Ok(());
+        }
+        GcOperation::DryRun(policy) => (policy, true),
+        GcOperation::Apply(policy) => (policy, false),
+    };
+    let started = Instant::now();
+    let mut report = GcReport::new(policy.report_format, policy.report_file.as_deref())?;
+    if policy.report_format == GcReportFormat::Human {
+        report.emit(Event::Started {
+            retention_days: policy.retention_days.get(),
+            snapshot_retention_days: policy.snapshot_retention_days.get(),
+            dry_run,
+        });
+    }
+    let result = retained_gc(policy, dry_run, oci, &mut report, ctx).await;
+    if policy.report_format == GcReportFormat::Human {
         Progress::gc_stdout().message(&format!(
             "回收{}：总用时 {:.3} 秒",
             if result.is_ok() { "结束" } else { "失败" },
@@ -53,31 +119,21 @@ pub async fn run_retained_gc(
 }
 
 async fn retained_gc(
-    args: &GcArgs,
-    repo: &str,
-    registry: &str,
-    credentials: RegistryCredentials,
+    policy: &GcPolicy,
+    dry_run: bool,
+    oci: Registry,
     output: &mut GcReport,
     ctx: &Inputs,
 ) -> Result<(), BuilderError> {
-    let max_deletions = args
-        .max_deletions
-        .ok_or_else(|| invalid("缺少回收上限"))?
-        .get();
-    let days = args
-        .retention_days
-        .ok_or_else(|| invalid("缺少产物保留天数"))?;
-    let snapshot_days = args
-        .snapshot_retention_days
-        .ok_or_else(|| invalid("缺少历史快照保留天数"))?;
+    let days = policy.retention_days.get();
+    let snapshot_days = policy.snapshot_retention_days.get();
     // 预览与执行均在访问注册表前核对两个期限，整轮使用同一时刻。
     let now = publication_time();
     let cutoff = retention_cutoff(now, days)?;
     let snapshot_cutoff = retention_cutoff(now, snapshot_days)?;
     let key = ctx.public_key()?.to_owned();
-    let oci = create_tokio_reqwest_client(registry, repo, credentials, true, ctx.transport())?;
     check_scheduling(&oci).await?;
-    let progress = if args.report_format == GcReportFormat::Human {
+    let progress = if policy.report_format == GcReportFormat::Human {
         Progress::gc_stdout()
             .with_file(ctx.progress_file.clone())
             .with_transport(oci.transport().clone())
@@ -106,11 +162,11 @@ async fn retained_gc(
     for hash in &expired {
         let entry = entries
             .remove(hash)
-            .ok_or_else(|| invalid("到期条目缺失"))?;
+            .ok_or_else(|| RetentionError::MissingExpired(hash.clone()))?;
         let proof = entry
             .manifest
             .as_ref()
-            .ok_or_else(|| invalid("条目缺少受控清单"))?;
+            .ok_or_else(|| RetentionError::MissingManifest(hash.clone()))?;
         ledger.uploads.remove(hash);
         ledger.isolated.remove(hash);
         ledger.repaired.remove(hash);
@@ -124,10 +180,16 @@ async fn retained_gc(
         .values()
         .map(|entry| &entry.nar_digest)
         .collect::<HashSet<_>>();
-    let paths = removed.iter().map(|entry| json!({
-        "storePath":entry.narinfo_meta.store_path,"narDigest":entry.nar_digest,
-        "storedBytes":entry.narinfo_meta.file_size, "shared":live.contains(&entry.nar_digest),
-    })).collect::<Vec<_>>();
+    let expired_paths = removed
+        .iter()
+        .map(|entry| ExpiredPath {
+            store_path: entry.narinfo_meta.store_path.clone(),
+            nar_digest: entry.nar_digest.clone(),
+            stored_bytes: entry.narinfo_meta.file_size,
+            shared: live.contains(&entry.nar_digest),
+        })
+        .collect::<Vec<_>>();
+    let expired_entries = expired_paths.len();
     let plan = progress
         .wait(
             "核实回收候选",
@@ -153,13 +215,17 @@ async fn retained_gc(
         .collect::<HashMap<_, _>>()
         .values()
         .sum::<u64>();
-    output.emit(
-        json!({"policy":"last-uploaded","retentionDays":days,"snapshotRetentionDays":snapshot_days,
-        "expiredEntries":paths.len(),"expiredPaths":paths,"candidateNarVersions":plan.paths.len(),
-        "eligibleCompressedBytes":size, "candidateSnapshots":plan.history.len(),
-        "dryRun":args.mode==GcMode::DryRun,"maxDeletions":args.max_deletions}),
-    );
-    if args.mode == GcMode::DryRun {
+    output.emit(Event::Plan {
+        retention_days: days,
+        snapshot_retention_days: snapshot_days,
+        expired_paths,
+        candidate_nar_versions: plan.paths.len(),
+        eligible_compressed_bytes: size,
+        candidate_snapshots: plan.history.len(),
+        dry_run,
+        max_deletions: policy.max_deletions.get(),
+    });
+    if dry_run {
         return Ok(());
     }
     // 即使路径尚有引用，删除历史版本前也要先保存对应批次的校正结果，以便中断后重试。
@@ -170,29 +236,32 @@ async fn retained_gc(
                 staged.commit(&oci).await?;
                 let current = Production::load(&oci, &key, None).await?;
                 if current.digest() != staged.digest {
-                    return Err(invalid("生产入口已改变"));
+                    return Err(BuilderError::Retention(RetentionError::ChangedProduction {
+                        expected: staged.digest.clone(),
+                        actual: current.digest().to_owned(),
+                    }));
                 }
                 Ok(current)
             })
             .await?;
-        output.emit(json!({"event":"indexCommitted","expiredEntries":paths.len()}));
+        output.emit(Event::IndexCommitted { expired_entries });
     }
-    plan.reclaim(&oci, &key, production, max_deletions, output, &progress)
-        .await
-}
-
-pub(crate) fn invalid(details: &str) -> BuilderError {
-    CoreError::InvalidIndex {
-        details: details.into(),
-    }
-    .into()
+    plan.reclaim(
+        &oci,
+        &key,
+        production,
+        policy.max_deletions,
+        output,
+        &progress,
+    )
+    .await
 }
 
 type Registry = OciClient<ReqwestTransport>;
 type Versions = BTreeMap<NarDigest, GitHubPackageVersion>;
 
 fn confirm_publications(
-    ledger: &mut UploadLedger,
+    ledger: &mut UploadLedgerDraft,
     versions: &Versions,
 ) -> Result<bool, BuilderError> {
     if ledger.pending_commits.is_empty() {
@@ -203,11 +272,11 @@ fn confirm_publications(
         let created = source
             .as_ref()
             .and_then(|digest| versions.get(digest))
-            .and_then(|version| version.created_at.as_deref())
-            .and_then(timestamp::parse)
-            .ok_or_else(|| invalid("无法核实续期批次的生产提交时间"))?;
+            .and_then(GitHubPackageVersion::created_at)
+            .ok_or_else(|| RetentionError::UnknownPublication(at.clone()))?;
         // 服务端时间可能只有秒精度，不允许把原有的亚秒级起点向前移。
-        let frozen = timestamp::parse(at).ok_or_else(|| invalid("无效续期批次时间"))?;
+        let frozen =
+            timestamp::parse(at).ok_or_else(|| RetentionError::InvalidTimestamp(at.clone()))?;
         confirmed.insert(at, timestamp::precise_offset(created.max(frozen)));
     }
     for at in ledger.uploads.values_mut().chain(&mut ledger.rebuilt_at) {
@@ -219,15 +288,6 @@ fn confirm_publications(
     Ok(true)
 }
 
-pub(crate) fn tags(version: &GitHubPackageVersion) -> &[String] {
-    version
-        .metadata
-        .as_ref()
-        .and_then(|m| m.container.as_ref())
-        .and_then(|c| c.tags.as_deref())
-        .expect("完整枚举已核对标签")
-}
-
 async fn inventory(
     oci: &Registry,
     api: &GitHubPackagesClient<ReqwestTransport>,
@@ -236,12 +296,10 @@ async fn inventory(
     let mut versions = BTreeMap::new();
     let mut current = false;
     for version in api.verified_versions().await? {
-        if tags(&version).iter().any(|tag| tag == TAG) {
-            current = version.name == digest;
+        if version.tags().iter().any(|tag| tag == TAG) {
+            current = version.digest().as_str() == digest;
         }
-        if let Ok(hash) = NarDigest::parse(&version.name) {
-            versions.insert(hash, version);
-        }
+        versions.insert(version.digest().clone(), version);
     }
     if !current
         || oci
@@ -250,22 +308,21 @@ async fn inventory(
             .await?
             .is_none_or(|(_, d)| d != digest)
     {
-        return Err(invalid("版本列表与现行生产入口不符"));
+        return Err(RetentionError::VersionMismatch(digest.into()).into());
     }
     Ok(versions)
 }
 
 struct Candidate {
     digest: NarDigest,
-    id: Option<u64>,
-    tag: String,
+    version: Option<(VersionId, String)>,
     archive: ManagedArchive,
 }
 
 #[derive(Default)]
 struct Plan {
     paths: Vec<Candidate>,
-    history: Vec<(NarDigest, Option<u64>)>,
+    history: Vec<(NarDigest, Option<VersionId>)>,
     orphans: bool,
 }
 
@@ -292,12 +349,8 @@ async fn candidates(
         .is_some_and(|at| at >= cutoff);
     let mut owned = Vec::new();
     for (digest, version) in versions {
-        let old = version
-            .created_at
-            .as_deref()
-            .and_then(timestamp::parse)
-            .is_some_and(|date| date < cutoff);
-        let [tag] = tags(version) else { continue };
+        let old = version.created_at().is_some_and(|date| date < cutoff);
+        let [tag] = version.tags() else { continue };
         // 已发布路径由生产快照保护。即使同一路径重新压缩，也只允许核对清单自身的独立标签。
         if !tag.starts_with(PATH_PREFIX)
             || ledger.manifests.contains_key(digest) && !ledger.retired_paths.contains_key(digest)
@@ -306,7 +359,7 @@ async fn candidates(
         }
         let entry = match oci.paths().read(tag, key).await {
             Ok(Some(entry)) => entry,
-            Ok(None) => return Err(invalid("版本列表中的路径标签无法读取")),
+            Ok(None) => return Err(RetentionError::MissingTag(tag.clone()).into()),
             Err(OciError::InvalidDescriptor { .. } | OciError::Core(_) | OciError::Json(_)) => {
                 continue;
             }
@@ -317,22 +370,26 @@ async fn candidates(
             .as_ref()
             .is_none_or(|proof| &proof.digest != digest)
         {
-            return Err(invalid("版本与路径清单摘要不符"));
+            return Err(RetentionError::DigestMismatch {
+                expected: digest.clone(),
+                actual: entry.manifest.as_ref().map(|m| m.digest.clone()),
+            }
+            .into());
         }
-        let archive = ManagedArchive {
-            nar_digest: entry.nar_digest,
-            compressed_size: entry
+        let archive = ManagedArchive::try_new(
+            entry.nar_digest.clone(),
+            entry
                 .narinfo_meta
                 .file_size
-                .ok_or_else(|| invalid("缺少归档大小"))?,
-        };
-        let path = entry.narinfo_meta.store_path;
+                .ok_or_else(|| RetentionError::MissingSize(digest.clone()))?,
+        )?;
+        let path = entry.narinfo_meta.store_path.clone();
         if let Some(retired) = ledger.retired_paths.get(digest) {
             if retired != &path || ledger.manifests.get(digest) != Some(&archive) {
-                return Err(invalid("待回收记录与路径清单不符"));
+                return Err(RetentionError::PendingMismatch(digest.clone()).into());
             }
         } else if renewed || !old {
-            live.insert(archive.nar_digest);
+            live.insert(archive.nar_digest.clone());
             continue;
         } else {
             ledger.retired_paths.insert(digest.clone(), path);
@@ -341,8 +398,7 @@ async fn candidates(
         }
         owned.push(Candidate {
             digest: digest.clone(),
-            id: Some(version.id),
-            tag: tag.clone(),
+            version: Some((version.id(), tag.clone())),
             archive,
         });
     }
@@ -354,19 +410,16 @@ async fn candidates(
         if !versions.contains_key(digest) {
             plan.paths.push(Candidate {
                 digest: digest.clone(),
-                id: None,
-                tag: String::new(),
+                version: None,
                 archive: ledger.manifests[digest].clone(),
             });
         }
     }
     for digest in &ledger.history {
         if let Some(version) = versions.get(digest) {
-            if !tags(version).is_empty()
+            if !version.tags().is_empty()
                 || version
-                    .created_at
-                    .as_deref()
-                    .and_then(timestamp::parse)
+                    .created_at()
                     .is_none_or(|date| date >= snapshot_cutoff)
             {
                 continue;
@@ -374,7 +427,7 @@ async fn candidates(
             // 即使账本有旧摘要，也必须能从注册表读取同包、同公钥的完整索引和账本。
             let pinned = ContentDigest::parse(digest.as_str())?;
             Production::load(oci, key, Some(&pinned)).await?;
-            plan.history.push((digest.clone(), Some(version.id)));
+            plan.history.push((digest.clone(), Some(version.id())));
         } else {
             plan.history.push((digest.clone(), None));
         }
@@ -388,11 +441,12 @@ impl Plan {
         oci: &Registry,
         key: &str,
         mut production: Production,
-        limit: usize,
+        limit: DeletionLimit,
         output: &mut GcReport,
         progress: &Progress,
     ) -> Result<(), BuilderError> {
         // 历史快照预留一成名额，两类候选均可使用对方的余量。
+        let limit = limit.get();
         let n = self
             .paths
             .len()
@@ -410,11 +464,16 @@ impl Plan {
                 let mut requests = 0;
                 for (digest, id, candidate) in self.paths[..n]
                     .iter()
-                    .map(|c| (&c.digest, c.id, Some(c)))
+                    .map(|c| (&c.digest, c.version.as_ref().map(|(id, _)| *id), Some(c)))
                     .chain(self.history[..h].iter().map(|(d, id)| (d, *id, None)))
                 {
-                    if versions.get(digest).map(|v| v.id) != id {
-                        return Err(invalid("回收前版本身份改变"));
+                    let actual = versions.get(digest).map(GitHubPackageVersion::id);
+                    if actual != id {
+                        return Err(BuilderError::Retention(RetentionError::ChangedIdentity {
+                            digest: digest.clone(),
+                            expected: id,
+                            actual,
+                        }));
                     }
                     let mut absent = id.is_none();
                     if id.is_some() {
@@ -422,19 +481,23 @@ impl Plan {
                         if requests != 0 {
                             oci.transport().sleep(Duration::from_secs(1)).await;
                         }
-                        if let Some(candidate) = candidate {
-                            if tags(&versions[digest]) != [candidate.tag.as_str()]
+                        if let Some((_, tag)) = candidate.and_then(|c| c.version.as_ref()) {
+                            if versions[digest].tags() != [tag.as_str()]
                                 || oci
                                     .paths()
-                                    .read(&candidate.tag, key)
+                                    .read(tag, key)
                                     .await?
-                                    .and_then(|e| e.manifest)
+                                    .and_then(|e| e.manifest.clone())
                                     .is_none_or(|m| m.digest != *digest)
                             {
-                                return Err(invalid("回收前路径清单发生变化"));
+                                return Err(BuilderError::Retention(
+                                    RetentionError::ChangedManifest(digest.clone()),
+                                ));
                             }
-                        } else if !tags(&versions[digest]).is_empty() {
-                            return Err(invalid("历史快照重新获得标签"));
+                        } else if !versions[digest].tags().is_empty() {
+                            return Err(BuilderError::Retention(RetentionError::TaggedSnapshot(
+                                digest.clone(),
+                            )));
                         }
                         if oci
                             .manifests()
@@ -442,12 +505,18 @@ impl Plan {
                             .await?
                             .is_none_or(|(_, d)| d != production.digest())
                         {
-                            return Err(invalid("回收前生产入口改变"));
+                            return Err(BuilderError::Retention(
+                                RetentionError::ChangedBeforeDelete(production.digest().into()),
+                            ));
                         }
                         absent = !api.delete_verified_version(&versions[digest]).await?;
                         requests += 1;
                     }
-                    let status = if absent { "already-absent" } else { "deleted" };
+                    let status = if absent {
+                        Status::AlreadyAbsent
+                    } else {
+                        Status::Deleted
+                    };
                     if let Some(candidate) = candidate {
                         if !absent {
                             deleted += 1;
@@ -456,26 +525,44 @@ impl Plan {
                                 candidate.archive.compressed_size,
                             );
                         }
-                        output.emit(json!({"event":"narResult","status":status,"narDigest":candidate.archive.nar_digest,
-                        "manifestDigest":digest, "storedBytes":candidate.archive.compressed_size,
-                        "storePaths":[production.ledger.retired_paths[digest]]}));
+                        output.emit(Event::NarResult {
+                            status,
+                            nar_digest: candidate.archive.nar_digest.clone(),
+                            manifest_digest: digest.clone(),
+                            stored_bytes: candidate.archive.compressed_size,
+                            store_paths: vec![production.ledger.retired_paths[digest].clone()],
+                        });
                     } else {
                         snapshots += usize::from(!absent);
-                        output.emit(
-                        json!({"event":"snapshotResult","status":status,"manifestDigest":digest}),
-                    );
+                        output.emit(Event::SnapshotResult {
+                            status,
+                            manifest_digest: digest.clone(),
+                        });
                     }
                     removed.push((digest, id));
                 }
                 let remaining = inventory(oci, &api, production.digest()).await?;
-                let ids = remaining.values().map(|v| v.id).collect::<HashSet<_>>();
-                for (digest, id) in removed {
-                    if remaining.contains_key(digest)
-                        || id.is_some_and(|n| ids.contains(&n))
-                        || oci.manifests().exists_remote(digest.as_str()).await?
-                    {
-                        return Err(invalid("无法确认已回收版本消失"));
+                let ids = remaining
+                    .values()
+                    .map(GitHubPackageVersion::id)
+                    .collect::<HashSet<_>>();
+                // 复核互相独立。全部版本都确认消失后，才修改待回收记录并提交检查点。
+                let mut failures = Vec::new();
+                for &(digest, id) in &removed {
+                    let present =
+                        remaining.contains_key(digest) || id.is_some_and(|n| ids.contains(&n));
+                    match oci.manifests().exists_remote(digest.as_str()).await {
+                        Ok(false) if !present => {}
+                        Ok(_) => failures.push((digest.clone(), None)),
+                        Err(error) => failures.push((digest.clone(), Some(error))),
                     }
+                }
+                if !failures.is_empty() {
+                    return Err(BuilderError::Retention(
+                        RetentionError::DeletionUnconfirmed(VerificationFailures(failures)),
+                    ));
+                }
+                for (digest, _) in removed {
                     let ledger = &mut production.ledger;
                     if ledger.retired_paths.remove(digest).is_some() {
                         ledger.manifests.remove(digest);
@@ -495,10 +582,14 @@ impl Plan {
                 })
                 .await?;
         }
-        output.emit(json!({"deletedNarVersions":deleted, "alreadyAbsentNarVersions":n-deleted,
-            "pendingNarVersions":self.paths.len()-n, "deletedStoredBytes":sizes.values().sum::<u64>(),
-            "deletedSnapshots":snapshots, "pendingSnapshots":self.history.len()-h,
-            "physicalSpaceReclamation":"registry-controlled"}));
+        output.emit(Event::Finished {
+            deleted_nar_versions: deleted,
+            already_absent_nar_versions: n - deleted,
+            pending_nar_versions: self.paths.len() - n,
+            deleted_stored_bytes: sizes.values().sum(),
+            deleted_snapshots: snapshots,
+            pending_snapshots: self.history.len() - h,
+        });
         Ok(())
     }
 }

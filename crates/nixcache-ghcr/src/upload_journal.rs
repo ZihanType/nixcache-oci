@@ -3,6 +3,7 @@ use std::{
     fmt,
     fs::OpenOptions,
     io::{self, Write},
+    mem,
     path::Path,
     pin::Pin,
     sync::{
@@ -15,9 +16,28 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream::BoxStream};
-use serde_json::to_string;
+use serde::{Deserialize, Serialize};
+use serde_json::to_vec;
 
 use crate::{ContentDigest, TransportError};
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "lowercase")]
+pub(super) enum UploadEvent {
+    Journal {
+        version: u8,
+    },
+    Begin {
+        id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        object: Option<ContentDigest>,
+    },
+    End {
+        id: String,
+        body_bytes: u64,
+        timeline: Vec<(u64, u64)>,
+    },
+}
 
 #[derive(Clone)]
 pub(super) struct UploadJournal(Arc<Inner>);
@@ -55,17 +75,20 @@ impl UploadJournal {
             sequence: AtomicU64::new(0),
             private_metrics,
         }));
-        journal.write("{\"event\":\"journal\",\"version\":1}\n")?;
+        // 上传计量日志格式 v1。每次打开都记录起点，空日志也能核对是否完整。
+        journal.write(UploadEvent::Journal { version: 1 })?;
         Ok(journal)
     }
 
-    fn write(&self, line: &str) -> io::Result<()> {
+    fn write(&self, event: UploadEvent) -> io::Result<()> {
+        let mut line = to_vec(&event)?;
+        line.push(b'\n');
         let mut output = self
             .0
             .output
             .lock()
             .map_err(|_| io::Error::other("上传计量文件锁损坏"))?;
-        output.write_all(line.as_bytes())?;
+        output.write_all(&line)?;
         output.flush()
     }
 
@@ -79,11 +102,11 @@ impl UploadJournal {
             self.0.prefix,
             self.0.sequence.fetch_add(1, Ordering::Relaxed)
         );
-        let extra = identity
-            .map(|digest| format!(r#","object":"{digest}""#))
-            .unwrap_or_default();
         if self
-            .write(&format!("{{\"event\":\"begin\",\"id\":\"{id}\"{extra}}}\n"))
+            .write(UploadEvent::Begin {
+                id: id.clone(),
+                object: identity,
+            })
             .is_err()
         {
             eprintln!("警告：无法记录上传开始时间");
@@ -125,19 +148,18 @@ struct CountingStream {
     journal: UploadJournal,
     id: String,
     bytes: u64,
-    timeline: Vec<(u128, u64)>,
+    timeline: Vec<(u64, u64)>,
     finished: bool,
 }
 impl CountingStream {
     fn finish(&mut self) -> io::Result<()> {
         if !self.finished {
             self.finished = true;
-            self.journal.write(&format!(
-                "{{\"event\":\"end\",\"id\":\"{}\",\"body_bytes\":{},\"timeline\":{}}}\n",
-                self.id,
-                self.bytes,
-                to_string(&self.timeline)?
-            ))?;
+            self.journal.write(UploadEvent::End {
+                id: mem::take(&mut self.id),
+                body_bytes: self.bytes,
+                timeline: mem::take(&mut self.timeline),
+            })?;
         }
         Ok(())
     }
@@ -151,8 +173,9 @@ impl Stream for CountingStream {
                 // 同毫秒的分块合并，跨越构建结束时刻的请求只把已消费部分计入构建期间。
                 let n = bytes.len() as u64;
                 self.bytes += n;
-                if let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH) {
-                    let ms = elapsed.as_millis();
+                if let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH)
+                    && let Ok(ms) = u64::try_from(elapsed.as_millis())
+                {
                     match self.timeline.last_mut() {
                         Some((at, total)) if *at == ms => *total += n,
                         _ => self.timeline.push((ms, n)),
@@ -185,9 +208,9 @@ mod tests {
 
     use bytes::Bytes;
     use futures_util::StreamExt;
-    use serde_json::Value;
+    use nixcache_core::json::from_str;
 
-    use super::UploadJournal;
+    use super::{UploadEvent, UploadJournal};
     #[derive(Clone, Default)]
     struct Output(Arc<Mutex<Vec<u8>>>);
     impl Write for Output {
@@ -201,11 +224,11 @@ mod tests {
         }
     }
     impl Output {
-        fn events(&self) -> Vec<Value> {
+        fn events(&self) -> Vec<UploadEvent> {
             String::from_utf8(self.0.lock().unwrap().clone())
                 .unwrap()
                 .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
+                .map(|line| from_str(line).unwrap())
                 .collect()
         }
     }
@@ -221,19 +244,21 @@ mod tests {
         let events = output.events();
         let ends: Vec<_> = events
             .iter()
-            .filter(|event| event["event"] == "end")
+            .filter_map(|event| match event {
+                UploadEvent::End {
+                    id,
+                    body_bytes,
+                    timeline,
+                } => Some((id, body_bytes, timeline)),
+                UploadEvent::Journal { .. } | UploadEvent::Begin { .. } => None,
+            })
             .collect();
         assert_eq!(ends.len(), 2);
-        assert_eq!(
-            ends.iter()
-                .map(|event| event["body_bytes"].as_u64().unwrap())
-                .sum::<u64>(),
-            131_072
-        );
-        assert_ne!(ends[0]["id"], ends[1]["id"]);
-        for entry in ends {
-            assert_eq!(entry["timeline"][0][1], 65_536);
-            assert!(entry["timeline"][0][0].is_u64());
+        assert_eq!(ends.iter().map(|item| item.1).sum::<u64>(), 131_072);
+        assert_ne!(ends[0].0, ends[1].0);
+        for (_, _, timeline) in ends {
+            assert_eq!(timeline[0].1, 65_536);
+            assert!(timeline[0].0 > 0);
         }
     }
     #[tokio::test]
@@ -250,7 +275,10 @@ mod tests {
         assert!(stream.next().await.unwrap().is_ok());
         assert!(stream.next().await.unwrap().is_err());
         drop(stream);
-        assert_eq!(output.events().last().unwrap()["body_bytes"], 3);
+        assert!(matches!(
+            output.events().last(),
+            Some(UploadEvent::End { body_bytes: 3, .. })
+        ));
     }
     #[tokio::test]
     async fn journal_failure_does_not_break_upload() {

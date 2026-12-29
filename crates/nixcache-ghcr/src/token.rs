@@ -4,7 +4,9 @@ pub mod sync;
 #[cfg(not(nixcache_loom))]
 mod sync;
 
+use crate::error::{ChallengeError, TokenResponseError};
 use std::{
+    num::NonZeroU64,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -13,12 +15,12 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use http::{HeaderMap, HeaderValue};
 use nixcache_core::json::from_slice;
 use nixcache_core::timestamp;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use sync::{ChallengeKey, FlightOutcome, FlightRegistry, Leader, Waiter};
 use time::UtcDateTime;
 
 use crate::{
-    auth::{BearerChallenge, RegistryCredentials},
+    auth::{BearerChallenge, RegistryCredentials, bearer_header},
     backend::{RegistryEndpoint, canonical_repository, ghcr::PACKAGE_SUFFIX},
     error::{OciError, TokenError},
     transport::OciTransport,
@@ -28,13 +30,20 @@ const MAX_TOKEN_RESPONSE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Deserialize)]
 struct TokenResponse {
+    #[serde(default, deserialize_with = "present")]
     token: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     access_token: Option<String>,
-    expires_in: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    expires_in: Option<NonZeroU64>,
+    #[serde(default, deserialize_with = "present")]
     issued_at: Option<String>,
 }
 
-pub(crate) use crate::auth::SecretToken;
+// 字段省略时才可使用另一个令牌字段或默认有效期，显式 null 不合法。
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(de: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
+}
 
 trait Clock: Send + Sync {
     fn now(&self) -> Instant;
@@ -146,10 +155,9 @@ impl TokenManager {
     }
 
     fn validate_challenge(&self, challenge: &BearerChallenge) -> Result<(), OciError> {
-        challenge.validate()?;
-        if !self.endpoint.same_origin(&challenge.realm) {
+        if !self.endpoint.same_origin(challenge.realm()) {
             return Err(OciError::AuthChallengeInvalid {
-                details: "token realm must use the GHCR origin".into(),
+                details: ChallengeError::ForeignRealm,
             });
         }
         Ok(())
@@ -187,7 +195,13 @@ impl TokenManager {
 
                     match self.fetch_token_network(transport, challenge).await {
                         Ok((token, ttl)) => {
-                            let expires_at = self.clock.now() + ttl;
+                            let Some(expires_at) = self.clock.now().checked_add(ttl) else {
+                                leader.finish(FlightOutcome::Failed);
+                                return Err(OciError::Token(TokenError::InvalidResponse {
+                                    realm: challenge.realm().to_owned(),
+                                    details: TokenResponseError::Lifetime,
+                                }));
+                            };
                             if self.flights.store_if_current(
                                 key.clone(),
                                 leader.generation(),
@@ -237,11 +251,12 @@ impl TokenManager {
             let username = self.credentials.username().unwrap_or("token");
             let auth_str = format!("{}:{}", username, secret);
             let b64 = STANDARD.encode(auth_str);
-            let auth = HeaderValue::from_str(&format!("Basic {}", b64)).map_err(|_| {
+            let mut auth = HeaderValue::from_str(&format!("Basic {}", b64)).map_err(|_| {
                 OciError::AuthChallengeInvalid {
-                    details: "invalid Basic authentication header".to_string(),
+                    details: ChallengeError::Basic,
                 }
             })?;
+            auth.set_sensitive(true);
             headers.insert("Authorization", auth);
         }
 
@@ -251,34 +266,37 @@ impl TokenManager {
             .map_err(OciError::Transport)?;
         if !status.is_success() {
             return Err(OciError::Token(TokenError::ExchangeFailed {
-                realm: challenge.realm.clone(),
+                realm: challenge.realm().to_owned(),
                 status,
             }));
         }
 
-        let response: TokenResponse = from_slice(&bytes).map_err(|_| {
+        let invalid = |details| {
             OciError::Token(TokenError::InvalidResponse {
-                realm: challenge.realm.clone(),
-                details: "invalid JSON token response",
+                realm: challenge.realm().to_owned(),
+                details,
             })
-        })?;
-        let token = response
-            .token
-            .or(response.access_token)
-            .filter(|token| !token.is_empty())
-            .ok_or_else(|| {
-                OciError::Token(TokenError::InvalidResponse {
-                    realm: challenge.realm.clone(),
-                    details: "response does not contain token or access_token",
-                })
-            })?;
-        let lifetime_secs = response.expires_in.unwrap_or(300).max(1);
-        let elapsed_secs = response
-            .issued_at
-            .as_deref()
-            .and_then(timestamp::parse)
-            .map(|issued_at| (UtcDateTime::now() - issued_at).whole_seconds().max(0) as u64)
-            .unwrap_or(0);
+        };
+        let response: TokenResponse =
+            from_slice(&bytes).map_err(|source| invalid(TokenResponseError::Json(source)))?;
+        let token = match (response.token, response.access_token) {
+            (Some(left), Some(right)) if left != right => {
+                return Err(invalid(TokenResponseError::Conflict));
+            }
+            (Some(token), _) | (None, Some(token)) if !token.trim().is_empty() => token,
+            (Some(_), _) | (None, _) => return Err(invalid(TokenResponseError::Empty)),
+        };
+        bearer_header(&token).map_err(|source| invalid(TokenResponseError::Header(source)))?;
+        // 未声明有效期时沿用客户端 5 分钟上限，预留 30 秒刷新窗口。
+        let lifetime_secs = response.expires_in.map_or(300, NonZeroU64::get);
+        let elapsed_secs = match response.issued_at {
+            None => 0,
+            Some(raw) => {
+                let issued_at =
+                    timestamp::parse(&raw).ok_or_else(|| invalid(TokenResponseError::IssuedAt))?;
+                (UtcDateTime::now() - issued_at).whole_seconds().max(0) as u64
+            }
+        };
         let lifetime = Duration::from_secs(lifetime_secs.saturating_sub(elapsed_secs).max(1));
         let skew = lifetime.min(Duration::from_secs(30));
         let ttl = lifetime.saturating_sub(skew).max(Duration::from_secs(1));
@@ -605,13 +623,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_invalid_tokens_dates_and_duplicate_fields() {
+        let manager = TokenManager::new(&test_endpoint(), "test/repo", "", false).unwrap();
+        for raw in [
+            r#"{"token":"one","token":"one"}"#,
+            r#"{"token":"one","access_token":"two"}"#,
+            r#"{"token":"one","access_token":null}"#,
+            r#"{"token":null,"access_token":"two"}"#,
+            r#"{"token":"one","expires_in":null}"#,
+            r#"{"token":"one","issued_at":null}"#,
+            r#"{"token":" "}"#,
+            r#"{"token":"one","expires_in":0}"#,
+            r#"{"token":"one","expires_in":18446744073709551615}"#,
+            r#"{"token":"one","issued_at":"invalid"}"#,
+            r#"{"token":"one\ntwo"}"#,
+        ] {
+            let transport = MockRouterTransport::default();
+            transport.add_token_response(MockResponse {
+                status: StatusCode::OK,
+                body: Bytes::from_static(raw.as_bytes()),
+                ..Default::default()
+            });
+            assert!(
+                manager
+                    .get_token(&transport, &test_challenge())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn issued_at_reduces_ttl_without_extending_it_for_clock_skew() {
         let manager =
             TokenManager::new(&test_endpoint(), "test/repo", "secret_tok", false).unwrap();
         for (issued_at, expected) in [
             ("2000-01-01T08:00:00.100+08:00", 1),
             ("2100-01-01T00:00:00Z", 270),
-            ("invalid", 270),
         ] {
             let transport = MockRouterTransport::default();
             transport.add_token_response(MockResponse {

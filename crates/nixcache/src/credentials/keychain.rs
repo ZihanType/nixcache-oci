@@ -2,19 +2,19 @@
 use backend::{allowed, disable, find};
 use zeroize::Zeroizing;
 
-use super::Result;
+use super::{CredentialError, Result};
 
 pub(super) fn lookup(service: &str, account: &str) -> Result<Zeroizing<Vec<u8>>> {
     let original = allowed()?;
     // 守卫销毁会无条件恢复为允许，原本禁用时不能创建它。
     let guard = original.then(disable).transpose()?;
     if allowed()? {
-        return Err("无法确认已禁止钥匙串交互".into());
+        return Err(CredentialError::InteractionEnabled);
     }
     let value = find(service, account);
     drop(guard);
     if allowed()? != original {
-        return Err("未恢复钥匙串交互状态".into());
+        return Err(CredentialError::Restore);
     }
     value
 }
@@ -47,14 +47,14 @@ mod backend {
 #[cfg(feature = "test-ghcr")]
 mod backend {
     pub(super) use super::super::load as find;
-    use super::super::{Result, vault};
+    use super::super::{CredentialError, Result, vault};
 
     pub(super) struct Guard;
 
     fn control(operation: &str) -> Result<Vec<u8>> {
         let result = vault()?.arg(operation).output()?;
         if !result.status.success() {
-            return Err("模拟凭据库操作失败".into());
+            return Err(CredentialError::Simulator);
         }
         Ok(result.stdout)
     }
@@ -63,7 +63,7 @@ mod backend {
         match control("interaction")?.trim_ascii() {
             b"yes" => Ok(true),
             b"no" => Ok(false),
-            _ => Err("未知凭据库交互状态".into()),
+            _ => Err(CredentialError::UnknownState),
         }
     }
 

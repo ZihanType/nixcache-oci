@@ -1,3 +1,4 @@
+use crate::error::DescriptorError;
 use bytes::Bytes;
 use rmp_serde::{from_read, to_vec_named};
 use serde::{Serialize, de::DeserializeOwned};
@@ -9,7 +10,7 @@ use crate::{ZstdCodec, error::OciError, manifest::CacheLayerMediaType};
 pub fn encode_metadata<T: Serialize>(data: &T) -> Result<Vec<u8>, OciError> {
     to_vec_named(data).map_err(|e| OciError::InvalidDescriptor {
         target: "metadata".into(),
-        details: e.to_string(),
+        details: DescriptorError::Encode(e),
     })
 }
 
@@ -17,12 +18,12 @@ pub fn decode_metadata<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, OciError>
     let mut input = bytes;
     let result = from_read(&mut input).map_err(|e| OciError::InvalidDescriptor {
         target: "metadata".into(),
-        details: e.to_string(),
+        details: DescriptorError::Decode(e),
     })?;
     if !input.is_empty() {
         return Err(OciError::InvalidDescriptor {
             target: "metadata".into(),
-            details: "trailing bytes".into(),
+            details: DescriptorError::TrailingBytes,
         });
     }
     Ok(result)

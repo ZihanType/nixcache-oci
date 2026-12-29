@@ -1,9 +1,65 @@
-use std::{io, net::AddrParseError};
+use crate::{BuilderError, credentials::CredentialError};
+use nixcache_core::{CoreError, TypeError, json::JsonError};
+use serde_json::Error as EncodeError;
+use std::{
+    fmt, io, net::AddrParseError, process::ExitStatus, str::Utf8Error, time::SystemTimeError,
+};
+use tokio::{task::JoinError, time::error::Elapsed};
 
 use nixcache_ghcr::OciError;
+use serde::Serialize;
+use strum::EnumDiscriminants;
 use thiserror::Error;
 
 use crate::options::CliError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) enum ServerCause {
+    #[serde(rename = "ProxyIndexError::Isolated")]
+    IndexIsolated,
+    #[serde(rename = "ProxyIndexError::Integrity")]
+    IndexIntegrity,
+    #[serde(rename = "ProxyIndexError::Archive")]
+    IndexArchive,
+    #[serde(rename = "ProxyIndexError::Unavailable")]
+    IndexUnavailable,
+    #[serde(rename = "path")]
+    Path,
+    #[serde(rename = "privateConflict")]
+    PrivateConflict,
+    #[serde(rename = "officialConflict")]
+    OfficialConflict,
+    #[serde(rename = "privateManifest")]
+    PrivateManifest,
+    #[serde(rename = "isolated")]
+    Isolated,
+    #[serde(rename = "ignoredDerivation")]
+    IgnoredDerivation,
+    #[serde(rename = "officialClient")]
+    OfficialClient,
+    #[serde(rename = "unproven")]
+    Unproven,
+    #[serde(rename = "AcquireError")]
+    AcquireError,
+    #[serde(rename = "PoisonError")]
+    PoisonError,
+    #[serde(rename = "contentConflict")]
+    ContentConflict,
+    #[serde(rename = "serverError")]
+    ServerError,
+    #[serde(rename = "narinfoVerification")]
+    NarinfoVerification,
+    #[serde(rename = "proof")]
+    Proof,
+    #[serde(rename = "small")]
+    Small,
+    #[serde(rename = "large")]
+    Large,
+    #[serde(rename = "unexpectedPaths")]
+    UnexpectedPaths,
+    #[serde(rename = "unexpectedCandidate")]
+    UnexpectedCandidate,
+}
 
 #[derive(Clone, Copy, Error, Debug)]
 pub enum ProxyIndexError {
@@ -20,12 +76,30 @@ pub enum ProxyIndexError {
 }
 
 impl ProxyIndexError {
-    pub(super) fn variant(self) -> &'static str {
+    pub(super) fn from_project(error: &BuilderError) -> Self {
+        use BuilderError::*;
+        match error {
+            Oci(error) => Self::from_read(error),
+            Server(error) if error.is_integrity_error() => Self::Integrity,
+            Production(_) | Receipt(_) | Core(_) | NarInfo(_) | Compression(_) | Json(_) => {
+                Self::Integrity
+            }
+            Initialization(_)
+            | InitPackagePublic { .. }
+            | InitPackageInternal { .. }
+            | InitVisibilityUnavailable { .. } => Self::Archive,
+            Server(_) | Archive(_) | Artifact(_) | Cli(_) | Export(_) | Flake(_) | Inventory(_)
+            | Io(_) | Join(_) | Metrics(_) | Nix(_) | Rebuild(_) | Report(_) | Retention(_)
+            | Signing(_) | Verification(_) => Self::Unavailable,
+        }
+    }
+
+    pub(super) fn variant(self) -> ServerCause {
         match self {
-            Self::Isolated => "ProxyIndexError::Isolated",
-            Self::Integrity => "ProxyIndexError::Integrity",
-            Self::Archive => "ProxyIndexError::Archive",
-            Self::Unavailable => "ProxyIndexError::Unavailable",
+            Self::Isolated => ServerCause::IndexIsolated,
+            Self::Integrity => ServerCause::IndexIntegrity,
+            Self::Archive => ServerCause::IndexArchive,
+            Self::Unavailable => ServerCause::IndexUnavailable,
         }
     }
 
@@ -42,21 +116,229 @@ impl ProxyIndexError {
             | OciError::UnsupportedMediaType(_)
             | OciError::Core(_)
             | OciError::Json(_) => Self::Integrity,
-            _ => Self::Unavailable,
+            OciError::InvalidEndpoint(_)
+            | OciError::AuthChallengeInvalid { .. }
+            | OciError::AuthenticationFailed { .. }
+            | OciError::AuthenticationNotReplayable { .. }
+            | OciError::DeletionDiscoveryFailed { .. }
+            | OciError::DeletionVerificationFailed { .. }
+            | OciError::PaginationFailed { .. }
+            | OciError::InvalidRegistry
+            | OciError::InvalidRepository
+            | OciError::PackageUnverified(_)
+            | OciError::DeletionFailed { .. }
+            | OciError::InsufficientPermission { .. }
+            | OciError::BlobNotFound { .. }
+            | OciError::BlobCheckFailed(_)
+            | OciError::BlobUploadFailed(_)
+            | OciError::BlobDownloadFailed(_)
+            | OciError::ManifestPushFailed(_)
+            | OciError::ManifestFetchFailed(_)
+            | OciError::IndexNotVisible { .. }
+            | OciError::UploadDigestUnavailable
+            | OciError::UploadLocationMissing
+            | OciError::Token(_)
+            | OciError::Transport(_)
+            | OciError::Io(_) => Self::Unavailable,
         }
     }
 }
 
-#[derive(Error, Debug)]
+#[derive(Debug, Error, EnumDiscriminants)]
+#[strum_discriminants(name(BuildKind), derive(Serialize))]
+pub enum BuildError {
+    #[error("缺少完整的构建轮次或作业身份")]
+    MissingIdentity,
+    #[error("缺少 Runner 名称、操作系统或架构")]
+    MissingRunner,
+    #[error("未指定构建平台")]
+    MissingPlatform,
+    #[error("未指定构建输入")]
+    MissingInput,
+    #[error("构建会话必须在 GitHub Actions 中启动")]
+    OutsideActions,
+    #[error("交付钩子前生产索引再次发生变化")]
+    ChangedIndex,
+    #[error("未找到生产索引")]
+    MissingIndex,
+    #[error("未提供签名密钥或密钥大小无效")]
+    SigningKey,
+    #[error("构建会话的仓库或可信公钥不匹配")]
+    ForeignTarget,
+    #[error("签名密钥与可信公钥不符")]
+    WrongKey,
+    #[error("构建通知通道已关闭")]
+    NotificationClosed,
+    #[error("路径授权通道已关闭")]
+    AuthorizationClosed,
+    #[error("上传记录通道已关闭")]
+    RecordClosed,
+    #[error("构建通知尚未排空")]
+    NotDrained,
+    #[error("输出回执已存在")]
+    OutputExists,
+    #[error("回执与登记的构建目标或轮次不一致")]
+    CaptureIdentity,
+    #[error("无法生成验收探针的随机值")]
+    Entropy,
+    #[error("本机 Store 查询返回了未请求的路径或缺少预期路径")]
+    UnexpectedPaths,
+    #[error("候选缺少有效的 Store 路径")]
+    InvalidPath,
+    #[error("复用候选超出授权范围")]
+    UnexpectedCandidate,
+    #[error("部分捕获路径未取得完整证据")]
+    Incomplete,
+    #[error("复用候选与实际内容冲突")]
+    Conflict,
+    #[error("未找到路径的上传裁定")]
+    MissingOutcome,
+    #[error("同一路径存在多个上传裁定")]
+    DuplicateOutcome,
+    #[error("后台存在被拒绝的路径")]
+    Rejected,
+    #[error("代理读取状态异常")]
+    Unhealthy,
+    #[error("验收探针与现有路径重复")]
+    ProbeCollision,
+    #[error("运行闭包缺少依赖")]
+    RuntimeClosure,
+    #[error("登记清单摘要不符")]
+    PlanDigest,
+    #[error("登记清单与本轮构建身份不符")]
+    PlanIdentity,
+    #[error("登记清单缺少合法的派生及输出")]
+    PlanTargets,
+    #[error("派生不在已登记的构建图中")]
+    MissingDerivation,
+    #[error("构建图中缺少已选输出")]
+    MissingOutput,
+    #[error("派生输出与登记路径不符")]
+    OutputConflict,
+    #[error("Nix 返回未请求的无效路径")]
+    UnknownPath,
+    #[error("单个派生输出选择器超出命令行长度预算")]
+    PreviewLimit,
+    #[error("预演包含未请求或重复的派生输出")]
+    UnexpectedPreview,
+    #[error("预演未返回全部请求的输出")]
+    MissingPreview,
+    #[error("构建报告缺少输出")]
+    EmptyOutputs,
+    #[error("构建结果与预期输出不符")]
+    ReportMismatch,
+    #[error("构建结果未覆盖全部已实现的选定输出")]
+    Unresolved,
+    #[error("失败报告与登记目标不符")]
+    PartialMismatch,
+    #[error("Nix 命令 {command} 执行失败，退出状态为 {status}")]
+    Command { command: String, status: ExitStatus },
+    #[error("构建会话返回状态 {0}")]
+    Status(u8),
+}
+
+/// 完整保留同批已观察到的错误。仅在展示时逐一渲染。
+#[derive(Debug)]
+pub struct Failures(Vec<ProxyError>);
+
+impl fmt::Display for Failures {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, error) in self.0.iter().enumerate() {
+            if i != 0 {
+                f.write_str("。")?;
+            }
+            write!(f, "{error}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Failures {
+    pub(super) fn iter(&self) -> impl Iterator<Item = &ProxyError> {
+        self.0.iter()
+    }
+
+    pub(super) fn pair(first: ProxyError, second: ProxyError) -> ProxyError {
+        ProxyError::Multiple(Self(vec![first, second]))
+    }
+    pub(super) fn check(mut errors: Vec<ProxyError>) -> Result<(), ProxyError> {
+        match errors.len() {
+            0 => Ok(()),
+            1 => Err(errors.remove(0)),
+            _ => Err(ProxyError::Multiple(Self(errors))),
+        }
+    }
+}
+
+#[derive(Error, Debug, EnumDiscriminants)]
+#[strum_discriminants(name(ProxyKind), derive(Serialize))]
 pub enum ProxyError {
-    #[error("无法登记本轮构建目标或处理本地构建通知")]
-    BuildSession,
-
+    #[error("无法登记本轮构建目标或处理本地构建通知，{0}")]
+    Build(#[from] BuildError),
     #[error("注销未完成，请重试 auth logout。{0}")]
-    Logout(String),
-
+    Logout(#[source] Box<ProxyError>),
     #[error("{0}")]
-    Personal(&'static str),
+    Multiple(Failures),
+    #[error("--partial-dir 必须是绝对路径")]
+    RelativePartialDir,
+    #[error("--segments disk 需要 --partial-dir、--disk-limit-mib 和 --partial-ttl-hours")]
+    MissingDiskSettings,
+    #[error("目录参数仅适用于 --segments disk")]
+    UnexpectedDiskSettings,
+    #[error("个人代理仅允许监听 127.0.0.1 的指定端口")]
+    PersonalAddress,
+    #[error("标准输入只能用于一种凭据")]
+    DuplicateStdin,
+    #[error("创建本地认证文件失败：{0}")]
+    SessionFile(#[source] io::Error),
+    #[error("无法创建临时代理就绪文件：{0}")]
+    ReadyFile(#[source] io::Error),
+    #[error("本地代理会话已撤销")]
+    Revoked,
+    #[error("未找到绝对路径的个人主目录")]
+    Home,
+    #[error("个人代理目录不可用：{0}")]
+    Directory(#[source] io::Error),
+    #[error("残片清理失败：{0}")]
+    Clear(#[source] io::Error),
+    #[error("仍有 {0} 个归档残片正在使用")]
+    Busy(usize),
+    #[error("无法无交互读取 GHCR 凭据，已停止")]
+    NonInteractive(#[source] CredentialError),
+    #[error("读取凭据不可用，请解锁系统凭据库或运行 nixcache auth login")]
+    Credentials(#[source] CredentialError),
+    #[error("GHCR 只读令牌格式无效")]
+    Token,
+    #[error("临时令牌必须通过管道输入")]
+    Terminal,
+    #[error("读取凭据失败")]
+    ReadSecret(#[source] io::Error),
+    #[error("本地代理会话撤销失败：{0}")]
+    Revoke(#[source] io::Error),
+    #[error("系统凭据未能删除，请检查凭据库")]
+    DeleteSecret(#[source] CredentialError),
+    #[error("无法核实保存的 GHCR 读取凭据")]
+    ReadBack,
+    #[error("构建会话文件或套接字操作失败：{0}")]
+    Io(#[from] io::Error),
+    #[error("构建会话超时")]
+    Timeout(#[from] Elapsed),
+    #[error("系统时间早于 Unix 纪元")]
+    Clock(#[from] SystemTimeError),
+    #[error("构建任务未正常结束：{0}")]
+    Join(#[from] JoinError),
+    #[error("响应不是 UTF-8 文本：{0}")]
+    Encoding(#[from] Utf8Error),
+    #[error(transparent)]
+    Json(#[from] JsonError),
+    #[error("构建会话 JSON 编码失败")]
+    Encode(#[from] EncodeError),
+    #[error(transparent)]
+    Core(#[from] CoreError),
+    #[error(transparent)]
+    Input(#[from] TypeError),
+    #[error(transparent)]
+    Project(Box<BuilderError>),
 
     #[error(transparent)]
     Index(#[from] ProxyIndexError),
@@ -71,11 +353,68 @@ pub enum ProxyError {
     Upstream(#[from] reqwest::Error),
 
     #[error("TCP socket bind error: {0}")]
-    Bind(#[from] io::Error),
+    Bind(#[source] io::Error),
 
     #[error("Socket address resolution error: {0}")]
     AddrParse(#[from] AddrParseError),
 
     #[error("Axum HTTP server execution error: {0}")]
     Server(#[source] io::Error),
+}
+
+impl From<BuilderError> for ProxyError {
+    fn from(error: BuilderError) -> Self {
+        Self::Project(Box::new(error))
+    }
+}
+
+impl ProxyError {
+    /// 数据校验失败使用 EX_DATAERR，供临时登录区别于可重试的凭据或网络故障。
+    pub fn is_integrity_error(&self) -> bool {
+        match self {
+            Self::Index(ProxyIndexError::Integrity) => true,
+            Self::Multiple(failures) => failures.0.iter().any(Self::is_integrity_error),
+            Self::Index(
+                ProxyIndexError::Isolated | ProxyIndexError::Archive | ProxyIndexError::Unavailable,
+            )
+            | Self::Build(_)
+            | Self::Logout(_)
+            | Self::RelativePartialDir
+            | Self::MissingDiskSettings
+            | Self::UnexpectedDiskSettings
+            | Self::PersonalAddress
+            | Self::DuplicateStdin
+            | Self::SessionFile(_)
+            | Self::ReadyFile(_)
+            | Self::Revoked
+            | Self::Home
+            | Self::Directory(_)
+            | Self::Clear(_)
+            | Self::Busy(_)
+            | Self::NonInteractive(_)
+            | Self::Credentials(_)
+            | Self::Token
+            | Self::Terminal
+            | Self::ReadSecret(_)
+            | Self::Revoke(_)
+            | Self::DeleteSecret(_)
+            | Self::ReadBack
+            | Self::Io(_)
+            | Self::Timeout(_)
+            | Self::Clock(_)
+            | Self::Join(_)
+            | Self::Encoding(_)
+            | Self::Json(_)
+            | Self::Encode(_)
+            | Self::Core(_)
+            | Self::Input(_)
+            | Self::Project(_)
+            | Self::Cli(_)
+            | Self::Oci(_)
+            | Self::Upstream(_)
+            | Self::Bind(_)
+            | Self::AddrParse(_)
+            | Self::Server(_) => false,
+        }
+    }
 }

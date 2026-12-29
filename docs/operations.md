@@ -116,7 +116,7 @@ SSH 验证用 `nixcache artifact decrypt --artifact-key-stored --non-interactive
 
 构建代理收尾失败时，捕获 Action 将受保护的会话文件 `capture-failure.json` 作为 `captureFailure` 追加到加密诊断。排查时先看 `stage` 和 `errors`，再看排空、范围核对和闭包查询耗时。只有加密附件可以上传，禁止公开会话文件、解密内容或路径样本。
 
-- `errors` 按首次观察顺序列出后台和补漏的失败尝试。按阶段、操作、尝试次序、处理方式及错误类别统计 `count`。每组保留首条已核实的 Store 路径样本 `sample`、错误类型链 `chain`，并按可用信息附 HTTP 状态、进程退出码、I/O 类别、预期和实测大小或摘要。错误说明仅取已知本地检查、标准 HTTP 短语、Zstandard 的固定解码错误及与查询路径一致的固定 Nix 报错，排除原始地址、凭据、任意响应和其他进程输出。仅知道阶段时，错误列表可为空。
+- `errors` 按首次观察顺序列出后台和补漏的失败尝试。按阶段、操作、尝试次序、处理方式及错误类别统计 `count`。每组的 `chain` 记录错误类型链。`observations` 按发生顺序逐项列出路径、预期值和实测值，无法取得的字段为 `null`。`sample` 方便定位首项。分组还可带有 HTTP 状态、进程退出码和 I/O 类别。错误说明仅取已知本地检查、标准 HTTP 短语、Zstandard 的固定解码错误及与查询路径一致的固定 Nix 报错，排除原始地址、凭据、任意响应和其他进程输出。仅知道阶段时，错误列表可为空。
 - 对 `stage=evidence` 和 `stage=reuse`，逐组查看 `paths` 中全部已核实路径。收尾补查的 `chain` 区分 HTTP 状态（见 `httpStatus`）、超时、传输中断、正文过大、元数据无效、路径哈希不符和签名无效。有效证明与本机内容不符记作 `officialConflict`，隔离私有项记作 `isolated`。同轮补查成功的依赖全名保存在 `captureFailure.officialLookups`。已经暂存的同派生新增候选全名保存在 `captureFailure.siblingCandidates`。因依赖受阻而未执行的检查不计为查询。
 - `phase` 区分 `background` 和 `reconcile`。`attempt` 为同一路径跨阶段的导出次数，从 1 开始，0 表示不消耗导出机会的检查。`decision` 区分重试 `retry`、留待补漏 `defer`、次数用尽 `exhausted`、永久拒绝 `reject` 和检查失败 `failed`。先前的临时错误可能已恢复。
 - GHCR 读取在同一次导出内重试时，`operation` 标明读取操作，`readAttempt` 为该次读取从 1 开始的尝试序号，`retryMs` 为下一次读取前计划等待的毫秒数。这些重试不增加 `attempt`。检查空捕获被拒时，留意 `indexRefresh`、`archiveRead` 和 `readHealth` 中的索引、归档及整轮读取故障。
@@ -197,6 +197,10 @@ SSH 验证用 `nixcache artifact decrypt --artifact-key-stored --non-interactive
 ### 独立复核缺失或损坏的归档
 
 同一份诊断中独立的故障分开复核。部分归档状态不明时，仍提交其他确证的隔离，保留不明项原状态，按路径报告 `uncertain` 并返回失败。原始材料或生产索引无法核实时停止整批操作。
+
+加密计划中的 `round.rejected` 按平台记录被排除的回执。跨尝试复用会分别复查各清单与去重后的正文，保留每项失败和可用的大小信息。公开统计只标记本轮是否有平台被排除。
+
+失败的验收诊断 `verify-diagnostic.enc` 保留七天。解密后的 `kind` 为 `failure` 时，`category` 和 `causes` 说明失败类别和错误链，不能用于修复。`kind` 为 `archives` 时，`evidence.faults` 按路径哈希列出预期清单与大小、正文及清单各自的核对结果，以及可取得的实测大小和原因。外部程序的原始日志可能包含私有输入，允许原样加密保存，解密后不要公开。
 
 缺失或内容冲突任一计数大于零时，`actions/verify` 将原始密文 `snapshot.enc` 与 `verify-diagnostic.enc` 作为 `nixcache-repair-attempt-<验收尝试>` 保留两天。只有鉴权失败、限流、超时或服务异常时不交付修复材料。原运行的失败、发布和续期结果保留。
 
@@ -280,7 +284,7 @@ nixcache report retention $report --days 30
 
 工具将显式指定的令牌交给 `gh` 读取工作流附件。复用与保留分析只读取 `nixcache-observation-attempt-<正整数>`，缺少尝试编号的附件不参与统计。选中加密报告时必须提供可读取的附件密钥，也可将 `--artifact-key-stored` 替换成 `--backup artifact-key.age` 交互输入备份密码。
 
-CI 在构建前记录本机已有路径，采集 Nix 复制事件，为代理、捕获、发布和验收 Action 设置 `observe: true` 并把 `reuse-evidence.json` 交给捕获步骤。按北京时间、平台和用途分别统计路径数及未压缩 NAR 大小。独立探针与验收下载不参与复用率，本地已有路径不进实际复用分母，来源未知单列。报告仅包含汇总，缺失数据不会填零。模拟从空缓存回放，至少需要 14 个有完整记录的自然日，四种策略都不改变生产 GC。详见 [ADR-0021](adr/0021-query-observations-locally.md)。
+CI 在构建前记录本机已有路径，采集 Nix 复制事件，为代理、捕获、发布和验收 Action 设置 `observe: true` 并把 `reuse-evidence.json` 交给捕获步骤。按北京时间、平台和用途分别统计路径数及未压缩 NAR 大小。独立探针与验收下载不参与复用率，本地已有路径不进实际复用分母，显式标为 `unknown` 的新增路径单列并计入实际复用分母。未定义的来源会使该条观测标记为缺失，其他有效观测继续汇总。报告仅包含汇总，缺失数据不会填零。模拟从空缓存回放，至少需要 14 个有完整记录的自然日，四种策略都不改变生产 GC。详见 [ADR-0021](adr/0021-query-observations-locally.md)。
 
 ## 查询与回收
 
@@ -301,6 +305,8 @@ nixcache list $target --github-token-stored --all
 nixcache list $target --github-token-stored --older-than 7d
 nixcache gc $target --github-token-file "$token_file" --mode dry-run --max-deletions 100 --retention-days 3 --snapshot-retention-days 7 --report-format human
 ```
+
+`list` 先按 `--system` 限定平台，其余条目条件取并集。`--all` 可以限定平台，不能与条目筛选混用。`--older-than 7d --newer-than 30d` 只匹配严格早于七天前且晚于三十天前的条目。两个边界使用同一个基准时刻，相等或颠倒会报错。`--min-size` 和 `--max-size` 包含端点，支持字节和以 1024 为基数的 `K`、`M`、`G`、`T`。`--flake-path` 和 `--attributes` 一起使用。任一属性求值失败都会列出错误并停止查询。
 
 `list` 使用所选凭据从 GHCR 读取签名索引。GitHub Actions 只输出汇总。超过产物保留期后，仍被有效产物直接或间接引用的私有依赖继续受保护，包括相互引用的产物。保护不改写时间。官方与私有记录占用同一路径哈希时，续期与回收都拒绝覆盖依赖关系。下载与验收重试均不续期。
 

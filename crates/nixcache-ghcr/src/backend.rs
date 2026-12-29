@@ -2,6 +2,6 @@ pub mod endpoint;
 pub mod ghcr;
 pub use endpoint::{RegistryEndpoint, RegistryEndpointError};
 pub use ghcr::{
-    GHCR_HOST, GitHubContainerMetadata, GitHubPackageVersion, GitHubPackageVersionMetadata,
-    GitHubPackagesClient, Visibility, canonical_repository,
+    GHCR_HOST, GitHubPackageVersion, GitHubPackagesClient, VersionId, Visibility,
+    canonical_repository,
 };

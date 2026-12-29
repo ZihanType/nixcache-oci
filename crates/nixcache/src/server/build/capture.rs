@@ -1,4 +1,9 @@
 //! 收尾只接受原登记图的构建结果。报告、磁盘明细和钩子都不能单独授予签名权限。
+use crate::nix::diagnostic::{Decision, Stage};
+use crate::server::{
+    ServerCause,
+    error::{BuildKind, ProxyKind},
+};
 use std::{
     collections::{HashMap, HashSet},
     fs::{read, read_to_string, write},
@@ -14,8 +19,8 @@ use futures_util::{
 };
 use nixcache_core::json::from_slice;
 use nixcache_core::{
-    BuildReceipt, NarDigest, PathOutcome, StoreHash, SystemArch, timestamp::seconds_z,
-    validate_store_path,
+    BuildReceipt, NarDigest, PathOutcome, RunAttempt, RunId, StoreHash, SystemArch,
+    timestamp::seconds_z, validate_store_path,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
@@ -26,7 +31,8 @@ use tokio::{io::AsyncReadExt, net::UnixStream, process::Command, time::timeout};
 
 use super::{
     super::live::Evidence,
-    BuildSession, CAPTURE, Graph, LiveIndex, ProxyError, Uploader, checked,
+    BuildError, CAPTURE, Failures as ProxyFailures, Graph, LiveIndex, ProxyError, Uploader,
+    checked,
     graph::{Role, Selection},
     order::{Order, Ready},
     stream::Summary,
@@ -50,7 +56,7 @@ use crate::{
 fn save(path: &Path, bytes: &[u8]) -> Result<(), ProxyError> {
     private_file(path)
         .and_then(|mut f| f.write_all(bytes))
-        .map_err(|_| BuildSession)
+        .map_err(ProxyError::Io)
 }
 
 // 状态 1 表示已生成完整回执，2 表示失败图没有已实现的产物，其余情况一律失败。
@@ -58,74 +64,64 @@ pub async fn capture(
     dir: &Path,
     report: &Path,
     output: &Path,
-    system: &str,
+    system: SystemArch,
     repo: &str,
     ctx: &Inputs,
 ) -> Result<(), ProxyError> {
-    let (Some(input), Some(run), Some(attempt)) = (
-        ctx.input().map_err(|_| BuildSession)?,
-        ctx.run_id,
-        ctx.run_attempt,
-    ) else {
-        return Err(BuildSession);
+    let (Some(input), Some(run), Some(attempt)) = (ctx.input()?, ctx.run_id, ctx.run_attempt)
+    else {
+        return Err(BuildError::MissingIdentity.into());
     };
     if output.exists() {
-        return Err(BuildSession);
+        return Err(BuildError::OutputExists.into());
     }
-    let hook = PathBuf::from(read_to_string(dir.join("hook")).map_err(|_| BuildSession)?);
-    save(
-        &dir.join("report.json"),
-        &read(report).map_err(|_| BuildSession)?,
-    )?;
-    let mut socket = UnixStream::connect(hook.with_file_name(CAPTURE))
-        .await
-        .map_err(|_| BuildSession)?;
+    let hook = PathBuf::from(read_to_string(dir.join("hook"))?);
+    save(&dir.join("report.json"), &read(report)?)?;
+    let mut socket = UnixStream::connect(hook.with_file_name(CAPTURE)).await?;
     // 包含排空和全部漏传归档，沿用整轮汇总作业的 90 分钟上限。
-    match timeout(Duration::from_mins(90), socket.read_u8()).await {
-        Ok(Ok(1)) => {
-            let bytes = read(dir.join("receipt.json")).map_err(|_| BuildSession)?;
-            let submission: Submission = from_slice(&bytes).map_err(|_| BuildSession)?;
+    match timeout(Duration::from_mins(90), socket.read_u8()).await?? {
+        1 => {
+            let bytes = read(dir.join("receipt.json"))?;
+            let submission: Submission = from_slice(&bytes)?;
             let receipt = &submission.receipt;
-            let origin = receipt.origin.as_ref().ok_or(BuildSession)?;
-            if receipt.system.as_str() != system
+            let origin = &receipt.origin;
+            if receipt.system != system
                 || !receipt.repo.eq_ignore_ascii_case(repo)
-                || origin.run_id != Some(run)
-                || origin.run_attempt != Some(attempt)
+                || origin.run_id != run
+                || origin.run_attempt != attempt
                 || submission.capture.input.as_ref() != Some(&input)
                 || submission.capture.attempt != Some(attempt)
             {
-                return Err(BuildSession);
+                return Err(BuildError::CaptureIdentity.into());
             }
             save(output, &bytes)
         }
-        Ok(Ok(2)) => {
+        2 => {
             save(&dir.join("empty"), b"empty\n")?;
             println!("本平台没有可发布的构建产物");
             Ok(())
         }
-        _ => Err(BuildSession),
+        status => Err(BuildError::Status(status).into()),
     }
 }
 
-async fn probe(system: SystemArch, run: u64, attempt: u64) -> Result<String, ProxyError> {
+async fn probe(system: SystemArch, run: RunId, attempt: RunAttempt) -> Result<String, ProxyError> {
     // 保留平台与轮次，另加每次捕获独立的 256 位随机值，供迁移端验证确实读到了探针。
     // 随机值只写入探针正文，不能进入回执或日志。
     let mut bytes = [0; 32];
     SystemRandom::new()
         .fill(&mut bytes)
-        .map_err(|_| BuildSession)?;
+        .map_err(|_| BuildError::Entropy)?;
     let nonce: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    let dir = tempdir().map_err(|_| BuildSession)?;
+    let dir = tempdir()?;
     let file = dir.path().join("nixcache-probe");
     save(
         &file,
         format!("{system} {run}.{attempt}\n{nonce}\n").as_bytes(),
     )?;
     let result = checked(Command::new("nix-store").arg("--add").arg(file)).await?;
-    let path = str::from_utf8(&result.stdout)
-        .map_err(|_| BuildSession)?
-        .trim();
-    validate_store_path(path).map_err(|_| BuildSession)?;
+    let path = str::from_utf8(&result.stdout)?.trim();
+    validate_store_path(path)?;
     Ok(path.to_owned())
 }
 
@@ -143,6 +139,7 @@ async fn closure(
             .rev()
             .collect::<Vec<_>>();
         let mut items = Vec::with_capacity(pending.len());
+        let mut errors = Vec::new();
         while let Some(batch) = batches.pop() {
             match NixCli.local_path_infos(batch).await {
                 Ok(rows) if rows.iter().map(|row| &row.path).eq(batch) => items.extend(rows),
@@ -151,32 +148,48 @@ async fn closure(
                     let (left, right) = batch.split_at(batch.len() / 2);
                     batches.extend([right, left]);
                 }
-                // 成功却缺项、错项，或单条查询仍失败，都不能签发不完整的回执。
-                result => {
-                    let cause = match result {
-                        Err(error) => Cause::path_info(&batch[0], &error),
-                        Ok(_) => Cause::new("pathInfo", "unexpectedPaths"),
-                    };
-                    failures.record(ExportPhase::Final, 0, "failed", cause, &batch[0]);
-                    return Err(BuildSession);
+                // 收集独立批次的全部失败。缺项或单条查询失败都不能继续签发回执。
+                Err(error) => {
+                    failures.record(
+                        ExportPhase::Final,
+                        0,
+                        Decision::Failed,
+                        Cause::path_info(&batch[0], &error),
+                        &batch[0],
+                    );
+                    errors.push(ProxyError::from(error));
+                }
+                Ok(_) => {
+                    for path in batch {
+                        failures.record(
+                            ExportPhase::Final,
+                            0,
+                            Decision::Failed,
+                            Cause::new(Stage::PathInfo, ServerCause::UnexpectedPaths),
+                            path,
+                        );
+                    }
+                    errors.push(BuildError::UnexpectedPaths.into());
                 }
             }
         }
         pending.clear();
         for item in items {
-            content(&item).map_err(|error| {
+            if let Err(error) = content(&item) {
                 failures.record(
                     ExportPhase::Final,
                     0,
-                    "failed",
-                    Cause::project("pathInfo", &error),
+                    Decision::Failed,
+                    Cause::project(Stage::PathInfo, &error),
                     &item.path,
                 );
-                BuildSession
-            })?;
+                errors.push(ProxyError::from(error));
+                continue;
+            }
             pending.extend(item.references.iter().cloned());
             paths.insert(item.path.clone(), item);
         }
+        ProxyFailures::check(errors)?;
         pending.retain(|path| !paths.contains_key(path));
     }
     let mut items = paths.into_values().collect::<Vec<_>>();
@@ -194,10 +207,28 @@ struct Delivery {
 }
 
 // 私有诊断中的样本只进入加密附件，授权和回执均不读取此文件。
+#[derive(Default, Serialize, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+enum CaptureStage {
+    #[default]
+    Scope,
+    Reuse,
+    Reconcile,
+    Rejected,
+    Closure,
+    Probe,
+    Runtime,
+    Outcomes,
+    Receipt,
+    Validate,
+    Save,
+    Complete,
+}
+
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Failure {
-    stage: &'static str,
+    stage: CaptureStage,
     drain_ms: u128,
     scope_ms: u128,
     closure_ms: u128,
@@ -211,12 +242,89 @@ struct Failure {
     missing: usize,
     rejected: usize,
     errors: Vec<Group>,
+    causes: Vec<CaptureCause>,
     blocked: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    followup: Option<&'static str>,
+    followup: Option<CaptureStage>,
+}
+
+// 捕获请求失败可正常结束代理会话。逐项记录经过筛选的类别，不输出外部错误文本。
+#[derive(Serialize)]
+enum CaptureCause {
+    Build(BuildKind),
+    Command { exit_code: Option<i32> },
+    Index(ServerCause),
+    Project(Cause),
+    Proxy(ProxyKind),
 }
 
 impl Failure {
+    fn record(&mut self, error: &ProxyError) {
+        self.causes.push(match error {
+            ProxyError::Multiple(errors) => {
+                for item in errors.iter() {
+                    self.record(item);
+                }
+                return;
+            }
+            ProxyError::Build(BuildError::Command { status, .. }) => CaptureCause::Command {
+                exit_code: status.code(),
+            },
+            ProxyError::Build(error) => CaptureCause::Build(error.into()),
+            ProxyError::Index(error) => CaptureCause::Index(error.variant()),
+            ProxyError::Project(error) => {
+                let stage = match self.followup.unwrap_or(self.stage) {
+                    CaptureStage::Scope | CaptureStage::Closure => Stage::PathInfo,
+                    CaptureStage::Reuse => Stage::Reuse,
+                    CaptureStage::Reconcile | CaptureStage::Rejected => Stage::Evidence,
+                    CaptureStage::Probe => Stage::ValidateProbe,
+                    CaptureStage::Runtime | CaptureStage::Validate => Stage::Validate,
+                    CaptureStage::Outcomes
+                    | CaptureStage::Receipt
+                    | CaptureStage::Save
+                    | CaptureStage::Complete => Stage::Receipt,
+                };
+                CaptureCause::Project(Cause::project(stage, error))
+            }
+            ProxyError::Logout(_)
+            | ProxyError::RelativePartialDir
+            | ProxyError::MissingDiskSettings
+            | ProxyError::UnexpectedDiskSettings
+            | ProxyError::PersonalAddress
+            | ProxyError::DuplicateStdin
+            | ProxyError::SessionFile(_)
+            | ProxyError::ReadyFile(_)
+            | ProxyError::Revoked
+            | ProxyError::Home
+            | ProxyError::Directory(_)
+            | ProxyError::Clear(_)
+            | ProxyError::Busy(_)
+            | ProxyError::NonInteractive(_)
+            | ProxyError::Credentials(_)
+            | ProxyError::Token
+            | ProxyError::Terminal
+            | ProxyError::ReadSecret(_)
+            | ProxyError::Revoke(_)
+            | ProxyError::DeleteSecret(_)
+            | ProxyError::ReadBack
+            | ProxyError::Io(_)
+            | ProxyError::Timeout(_)
+            | ProxyError::Clock(_)
+            | ProxyError::Join(_)
+            | ProxyError::Encoding(_)
+            | ProxyError::Json(_)
+            | ProxyError::Encode(_)
+            | ProxyError::Core(_)
+            | ProxyError::Input(_)
+            | ProxyError::Cli(_)
+            | ProxyError::Oci(_)
+            | ProxyError::Upstream(_)
+            | ProxyError::Bind(_)
+            | ProxyError::AddrParse(_)
+            | ProxyError::Server(_) => CaptureCause::Proxy(error.into()),
+        });
+    }
+
     async fn closure(
         &mut self,
         inputs: Vec<String>,
@@ -282,13 +390,13 @@ async fn reuse<'a>(
     index.refresh_for(ExportPhase::Final).await?;
     let mut states = HashMap::new();
     for item in paths {
-        let hash = item.store_hash().ok_or(BuildSession)?;
-        let expected = content(item).map_err(|_| BuildSession)?;
+        let hash = item.store_hash().ok_or(BuildError::InvalidPath)?;
+        let expected = content(item)?;
         let evidence = index.evidence(&hash).inspect_err(|&error| {
             failures.record(
                 ExportPhase::Final,
                 0,
-                "failed",
+                Decision::Failed,
                 Cause::reuse(error.variant()),
                 &item.path,
             );
@@ -296,7 +404,7 @@ async fn reuse<'a>(
         let previous = summary.attempts.remove(&item.path);
         let mut conflict = |reason, size| {
             let cause = Cause::reuse(reason).sizes(size, item.nar_size);
-            failures.record(ExportPhase::Final, 0, "reject", cause, &item.path);
+            failures.record(ExportPhase::Final, 0, Decision::Reject, cause, &item.path);
             summary.rejected_paths.insert(item.path.clone());
         };
         let current = match &evidence {
@@ -310,11 +418,11 @@ async fn reuse<'a>(
             }
             Some(Evidence::Isolated) | None => None,
             Some(Evidence::Private(entry)) => {
-                conflict("privateConflict", entry.nar_size);
+                conflict(ServerCause::PrivateConflict, entry.nar_size);
                 continue;
             }
             Some(Evidence::Official(proof)) => {
-                conflict("officialConflict", proof.nar_size);
+                conflict(ServerCause::OfficialConflict, proof.nar_size);
                 continue;
             }
         };
@@ -346,15 +454,19 @@ async fn reuse<'a>(
             report.fallback.push(hash);
         }
     }
-    if let Some((path, _)) = summary.attempts.iter().find(|(_, state)| state.is_some()) {
+    let mut unexpected = false;
+    for (path, _) in summary.attempts.iter().filter(|(_, state)| state.is_some()) {
         failures.record(
             ExportPhase::Final,
             0,
-            "reject",
-            Cause::reuse("unexpectedCandidate"),
+            Decision::Reject,
+            Cause::reuse(ServerCause::UnexpectedCandidate),
             path,
         );
-        return Err(BuildSession);
+        unexpected = true;
+    }
+    if unexpected {
+        return Err(BuildError::UnexpectedCandidate.into());
     }
     Ok(states)
 }
@@ -368,7 +480,7 @@ async fn reconcile_all(
     dir: &Path,
     failure: &mut Failure,
 ) -> Result<HashMap<String, Prepared>, ProxyError> {
-    failure.stage = "reuse";
+    failure.stage = CaptureStage::Reuse;
     let mut report = Reconciliation {
         scope_ms: failure.scope_ms,
         closure_ms: failure.closure_ms,
@@ -400,7 +512,7 @@ async fn reconcile_all(
         blocked.extend(capture.probe.iter().cloned());
         states.retain(|path, _| !blocked.contains(path));
     }
-    failure.stage = "reconcile";
+    failure.stage = CaptureStage::Reconcile;
     let mut failed = HashSet::new();
     for (item, &role) in paths.iter().zip(&roles) {
         if !blocked.contains(&item.path) {
@@ -458,7 +570,7 @@ async fn reconcile_all(
         order.complete(id);
         match &state.candidate {
             Candidate::Private(candidate) if candidate.staged => {
-                let hash = item.store_hash().ok_or(BuildSession)?;
+                let hash = item.store_hash().ok_or(BuildError::InvalidPath)?;
                 if roles[id] == Role::Sibling {
                     failure.sibling_candidates.push(item.path.clone());
                     report.sibling_candidates.push(hash.clone());
@@ -468,11 +580,11 @@ async fn reconcile_all(
             Candidate::Official { queried: true, .. } => {
                 // 失败平台没有回执可供对照，需要留下这次实际补齐的依赖全名。
                 failure.official_lookups.push(item.path.clone());
-                let hash = item.store_hash().ok_or(BuildSession)?;
+                let hash = item.store_hash().ok_or(BuildError::InvalidPath)?;
                 report.official_lookups.push(hash.clone());
                 report.remote.push(hash);
             }
-            _ => {}
+            Candidate::Private(_) | Candidate::Official { queried: false, .. } => {}
         }
         states.insert(item.path.clone(), state);
     }
@@ -480,11 +592,11 @@ async fn reconcile_all(
     if states.len() != failure.selected {
         // states 含预先复用的后台结果。失败的依赖也会阻断这些已上传的引用方。
         failure.missing = affected(paths, failed).difference(&blocked).count();
-        return Err(BuildSession);
+        return Err(BuildError::Incomplete.into());
     }
     if conflict {
-        failure.stage = "reuse";
-        return Err(BuildSession);
+        failure.stage = CaptureStage::Reuse;
+        return Err(BuildError::Conflict.into());
     }
     // 观测失败不影响回执。仅在受保护的会话目录记录去重范围。
     if let Ok(bytes) = to_vec(&report) {
@@ -502,15 +614,17 @@ fn collect_outcomes(
     let mut baseline = HashMap::new();
     let mut outcomes = HashMap::new();
     for item in &mut capture.paths {
-        let hash = item.store_hash().ok_or(BuildSession)?;
-        let state = states.remove(&item.path).ok_or(BuildSession)?;
+        let hash = item.store_hash().ok_or(BuildError::InvalidPath)?;
+        let state = states
+            .remove(&item.path)
+            .ok_or(BuildError::MissingOutcome)?;
         let outcome = match state.candidate {
             Candidate::Official { proof, .. } => {
-                item.signatures = vec![proof.signature];
+                item.set_signatures(vec![proof.signature.clone()]);
                 PathOutcome::Official
             }
             Candidate::Private(stored) => {
-                let expected = content(item).map_err(|_| BuildSession)?;
+                let expected = content(item)?;
                 let covered = index.covered(&hash, &expected);
                 baseline.insert(
                     hash.clone(),
@@ -532,7 +646,7 @@ fn collect_outcomes(
             }
         };
         if outcomes.insert(hash, outcome).is_some() {
-            return Err(BuildSession);
+            return Err(BuildError::DuplicateOutcome.into());
         }
     }
     if let Ok(bytes) = to_vec(&baseline) {
@@ -549,19 +663,23 @@ pub(super) async fn finish(
     summary: Summary,
 ) -> Result<u8, ProxyError> {
     let mut failure = Failure {
-        stage: "scope",
+        stage: CaptureStage::Scope,
         drain_ms: summary.finished_at_ms.saturating_sub(summary.started_at_ms),
         rejected: summary.rejected,
         ..Default::default()
     };
-    let result = complete(dir, graph, index, uploader, summary, &mut failure).await;
-    if result.is_err() {
-        failure.errors = uploader.failures.drain();
-        if let Ok(bytes) = to_vec(&failure) {
-            let _ = save(&dir.join("capture-failure.json"), &bytes);
-        }
-    }
-    result
+    let error = match complete(dir, graph, index, uploader, summary, &mut failure).await {
+        Ok(status) => return Ok(status),
+        Err(error) => error,
+    };
+    failure.errors = uploader.failures.drain();
+    failure.record(&error);
+    to_vec(&failure)
+        .map_err(ProxyError::Encode)
+        .and_then(|bytes| save(&dir.join("capture-failure.json"), &bytes))
+        .map_err(|saving| ProxyFailures::pair(error, saving))?;
+    // 代理已保存每项失败，交由 capture 命令向调用方报告本次请求失败。
+    Ok(0)
 }
 
 async fn complete(
@@ -573,17 +691,15 @@ async fn complete(
     failure: &mut Failure,
 ) -> Result<u8, ProxyError> {
     let start = Instant::now();
-    let scope = graph
-        .scope(&read(dir.join("report.json")).map_err(|_| BuildSession)?)
-        .await?;
+    let scope = graph.scope(&read(dir.join("report.json"))?).await?;
     failure.scope_ms = start.elapsed().as_millis();
-    failure.stage = "rejected";
+    failure.stage = CaptureStage::Rejected;
     // 收尾候选不参与扩展起点。先查选定输入与已实现输出，取得实际引用后才核实同派生关系。
     let mut selection = scope.selection;
     let mut inputs = selection.paths.iter().cloned().collect::<Vec<_>>();
     if !summary.rejected_paths.is_empty() {
         // 永久拒绝向引用方传播。其余路径仍可补漏，无需探针，也不能签发完整回执。
-        failure.followup = Some("closure");
+        failure.followup = Some(CaptureStage::Closure);
         let paths = failure.closure(inputs, &uploader.failures).await?;
         let followup = reconcile_all(
             &Capture {
@@ -599,45 +715,54 @@ async fn complete(
         )
         .await;
         let stop = if followup.is_ok() {
-            "complete"
+            CaptureStage::Complete
         } else {
             failure.stage
         };
         failure.followup = Some(stop);
-        failure.stage = "rejected";
-        return Err(BuildSession);
+        failure.stage = CaptureStage::Rejected;
+        let rejected = BuildError::Rejected.into();
+        return Err(match followup {
+            Ok(_) => rejected,
+            Err(other) => ProxyFailures::pair(rejected, other),
+        });
     }
     if inputs.is_empty() && scope.partial.is_some() {
         // 空捕获也必须确认生产视图可读，不能掩盖本轮发生的授权或完整性错误。
-        failure.stage = "reuse";
+        failure.stage = CaptureStage::Reuse;
         index.refresh_for(ExportPhase::Final).await?;
         if !index
             .build_health
             .as_ref()
             .is_some_and(|health| health.status().0)
         {
-            return Err(BuildSession);
+            return Err(BuildError::Unhealthy.into());
         }
         return Ok(2);
     }
-    failure.stage = "probe";
-    let run = uploader.origin.run_id.ok_or(BuildSession)?;
-    let attempt = uploader.origin.run_attempt.ok_or(BuildSession)?;
+    failure.stage = CaptureStage::Probe;
+    let run = uploader.origin.run_id;
+    let attempt = uploader.origin.run_attempt;
     let system = uploader.system;
     let probe = probe(system, run, attempt).await?;
     if !selection.paths.insert(probe.clone()) {
-        return Err(BuildSession);
+        return Err(BuildError::ProbeCollision.into());
     }
     inputs.push(probe.clone());
-    failure.stage = "closure";
+    failure.stage = CaptureStage::Closure;
     let paths = failure.closure(inputs, &uploader.failures).await?;
-    failure.stage = "runtime";
+    failure.stage = CaptureStage::Runtime;
     let items: HashMap<_, _> = paths.iter().map(|p| (&p.path, p)).collect();
     let mut runtime = HashSet::new();
     let mut pending = scope.roots.iter().collect::<Vec<_>>();
     while let Some(path) = pending.pop() {
         if runtime.insert(path.clone()) {
-            pending.extend(&items.get(path).ok_or(BuildSession)?.references);
+            pending.extend(
+                &items
+                    .get(path)
+                    .ok_or(BuildError::RuntimeClosure)?
+                    .references,
+            );
         }
     }
     let mut runtime = runtime.into_iter().collect::<Vec<_>>();
@@ -658,15 +783,15 @@ async fn complete(
         uploader.failures.record(
             ExportPhase::Final,
             0,
-            "failed",
+            Decision::Failed,
             Cause::project(stage, &error),
             "",
         );
-        BuildSession
+        ProxyError::from(error)
     };
     capture
         .validate_probe()
-        .map_err(|e| invalid("validateProbe", e))?;
+        .map_err(|e| invalid(Stage::ValidateProbe, e))?;
     let states = reconcile_all(
         &capture,
         &selection,
@@ -677,9 +802,9 @@ async fn complete(
         failure,
     )
     .await?;
-    failure.stage = "outcomes";
+    failure.stage = CaptureStage::Outcomes;
     let outcomes = collect_outcomes(&mut capture, states, index, dir)?;
-    failure.stage = "receipt";
+    failure.stage = CaptureStage::Receipt;
     let receipt = BuildReceipt::new(
         system,
         uploader.repo.clone(),
@@ -687,18 +812,13 @@ async fn complete(
         Some(index.key.clone()),
         outcomes,
         active,
-        Some(uploader.origin.clone()),
+        uploader.origin.clone(),
     )
-    .map_err(|e| invalid("receipt", e.into()))?;
-    let submission = Submission { receipt, capture };
-    failure.stage = "validate";
-    submission
-        .validate(&index.key)
-        .map_err(|e| invalid("validate", e))?;
-    failure.stage = "save";
-    save(
-        &dir.join("receipt.json"),
-        &to_vec(&submission).map_err(|_| BuildSession)?,
-    )?;
+    .map_err(|e| invalid(Stage::Receipt, e.into()))?;
+    failure.stage = CaptureStage::Validate;
+    let submission = Submission::try_new(receipt, capture, &index.key)
+        .map_err(|e| invalid(Stage::Validate, e))?;
+    failure.stage = CaptureStage::Save;
+    save(&dir.join("receipt.json"), &to_vec(&submission)?)?;
     Ok(1)
 }

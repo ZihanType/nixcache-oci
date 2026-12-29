@@ -1,3 +1,4 @@
+use crate::nix::diagnostic::{Decision, Stage};
 use std::{
     io::ErrorKind,
     sync::{
@@ -26,7 +27,7 @@ use nixcache_ghcr::{
 };
 use reqwest::{Client, Response as UpstreamResponse};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+
 use tokio::time::sleep;
 use tracing::error;
 
@@ -53,7 +54,7 @@ pub struct AppState {
 #[derive(Clone, Default)]
 struct NarTraffic(Arc<AtomicU64>);
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct StatusResponse {
     nar_bytes: u64,
     remote_connected: bool,
@@ -144,6 +145,20 @@ async fn serve_status(
     (StatusCode::OK, axum::Json(status))
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum RefreshResponse {
+    Success {
+        refreshed: bool,
+        entries: usize,
+    },
+    Failed {
+        refreshed: bool,
+        integrity_error: bool,
+        error: String,
+    },
+}
+
 async fn handle_refresh(
     State(state): State<AppState>,
     health: Option<Extension<ReadHealth>>,
@@ -153,21 +168,21 @@ async fn handle_refresh(
             if let Some(Extension(health)) = health {
                 health.refreshed();
             }
-            let res = json!({
-                "refreshed": true,
-                "entries": count
-            });
+            let res = RefreshResponse::Success {
+                refreshed: true,
+                entries: count,
+            };
             (StatusCode::OK, axum::Json(res))
         }
         Err(e) => {
             if let Some(Extension(health)) = health {
                 health.failed(&e);
             }
-            let res = json!({
-                "refreshed": false,
-                "integrity_error": matches!(e, ProxyIndexError::Integrity),
-                "error": e.to_string()
-            });
+            let res = RefreshResponse::Failed {
+                refreshed: false,
+                integrity_error: matches!(e, ProxyIndexError::Integrity),
+                error: e.to_string(),
+            };
             (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(res))
         }
     }
@@ -199,19 +214,19 @@ async fn serve_narinfo(
 ) -> Response {
     let Some(store_hash) = hash_ext
         .strip_suffix(".narinfo")
-        .filter(|s| StoreHash::parse(s).is_ok())
+        .and_then(|raw| StoreHash::parse(raw).ok())
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
     // 全局索引读取失败时不能把私有路径哈希转发给上游。
-    let result = match state.index.lookup(store_hash).await {
+    let result = match state.index.lookup(&store_hash).await {
         Ok(result) => result,
         Err(e) => return read_failure(health.as_ref(), &e),
     };
     let respond = |body: String, is_private| {
         let body = if let Some(Extension(health)) = &health {
-            let Some(verified) = health.verify(store_hash, &body, is_private) else {
+            let Some(verified) = health.verify(&store_hash, &body, is_private) else {
                 error!("缓存元数据或签名校验失败");
                 return StatusCode::BAD_GATEWAY.into_response();
             };
@@ -359,7 +374,7 @@ async fn serve_nar(
         {
             let source = Source::Private {
                 client: Arc::new(state.oci_client.clone()),
-                digest: digest.as_str().to_owned(),
+                digest,
                 index: state.index.clone(),
                 name: nar_name,
             };
@@ -379,7 +394,7 @@ async fn serve_nar(
         let observed = diagnostic.as_ref().map(|(failures, path)| {
             failures.observe(
                 &state.oci_client,
-                "archiveRead",
+                Stage::ArchiveRead,
                 ExportPhase::Background,
                 0,
                 path,
@@ -388,8 +403,8 @@ async fn serve_nar(
         let failed = move |error: &OciError| {
             if let Some((failures, path)) = &diagnostic {
                 let outer = ProxyIndexError::from_read(error);
-                let cause = Cause::new("archiveRead", outer.variant()).oci(error);
-                failures.record(ExportPhase::Background, 0, "failed", cause, path);
+                let cause = Cause::new(Stage::ArchiveRead, outer.variant()).oci(error);
+                failures.record(ExportPhase::Background, 0, Decision::Failed, cause, path);
             }
         };
         let client = observed.as_ref().unwrap_or(&state.oci_client);
@@ -522,8 +537,8 @@ mod tests {
     use axum::http::Request;
     use http_body_util::BodyExt;
     use nixcache_core::{IndexEntry, NarDigest, NarInfoMeta, StoreHash, SystemArch};
+    use nixcache_core::{IndexEntryFields, NarInfoFields, json::from_slice};
     use nixcache_ghcr::create_tokio_reqwest_client;
-    use serde_json::{Value, from_slice};
     use tower::ServiceExt;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -583,7 +598,7 @@ mod tests {
         format!("/{path}")
     }
 
-    async fn status(router: &Router, path: &str) -> Value {
+    async fn status(router: &Router, path: &str) -> StatusResponse {
         let response = get_response(router, path).await;
         assert_eq!(response.status(), StatusCode::OK);
         from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
@@ -604,7 +619,7 @@ mod tests {
         )
         .await;
         assert!(data.into_body().collect().await.is_err());
-        assert_eq!(status(&router, "/_status").await["integrity_error"], true);
+        assert!(status(&router, "/_status").await.integrity_error);
     }
 
     #[tokio::test]
@@ -720,18 +735,19 @@ mod tests {
         let mut entries = HashMap::new();
         entries.insert(
             hash1.clone(),
-            IndexEntry {
+            IndexEntry::try_from(IndexEntryFields {
                 manifest: None,
                 name: "pkg1".to_string(),
                 system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
+                narinfo_meta: NarInfoMeta::try_from(NarInfoFields {
                     store_path: format!("/nix/store/{}-pkg1", hash1),
                     nar_basename: "pkg1.nar.xz".to_string(),
                     nar_hash:
                         "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
                             .to_string(),
                     ..Default::default()
-                },
+                })
+                .unwrap(),
                 nar_digest: NarDigest::new_sha256(
                     "0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0",
                 )
@@ -739,7 +755,8 @@ mod tests {
                 nar_size: 100,
                 added: "2026-08-28T00:00:00Z".to_string(),
                 origin: None,
-            },
+            })
+            .unwrap(),
         );
 
         let index = fixture(vec!["https://cache.nixos.org".into()], entries);
@@ -771,14 +788,14 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
-        let status_json: Value = from_slice(&body).unwrap();
-        assert_eq!(status_json["remote_connected"], true);
-        assert_eq!(status_json["registry"], "ghcr.io");
-        assert_eq!(status_json["baseline_entries"], 1);
-        assert_eq!(status_json["index_entries"], 1);
-        assert_eq!(status_json["repo"], "test/repo");
-        assert_eq!(status_json["baseline_ttl"], 300);
-        assert_eq!(status_json["upstream"][0], "https://cache.nixos.org");
+        let status_json: StatusResponse = from_slice(&body).unwrap();
+        assert!(status_json.remote_connected);
+        assert_eq!(status_json.registry, "ghcr.io");
+        assert_eq!(status_json.baseline_entries, 1);
+        assert_eq!(status_json.index_entries, 1);
+        assert_eq!(status_json.repo, "test/repo");
+        assert_eq!(status_json.baseline_ttl, 300);
+        assert_eq!(status_json.upstream[0], "https://cache.nixos.org");
     }
 
     #[tokio::test]
@@ -787,17 +804,18 @@ mod tests {
         let upstream_url = upstream_server.uri();
 
         let local_hash = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsw").unwrap();
-        let entry = IndexEntry {
+        let entry = IndexEntry::try_from(IndexEntryFields {
             manifest: None,
             name: "local-pkg".to_string(),
             system: Some(SystemArch::X86_64Linux),
-            narinfo_meta: NarInfoMeta {
-                store_path: format!("/nix/store/{}-pkg", local_hash),
+            narinfo_meta: NarInfoMeta::try_from(NarInfoFields {
+                store_path: format!("/nix/store/{}-local-pkg", local_hash),
                 nar_basename: "local.nar.xz".to_string(),
                 nar_hash: "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
                     .to_string(),
                 ..Default::default()
-            },
+            })
+            .unwrap(),
             nar_digest: NarDigest::new_sha256(
                 "0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0",
             )
@@ -805,7 +823,8 @@ mod tests {
             nar_size: 1024,
             added: "2026-08-28T00:00:00Z".to_string(),
             origin: None,
-        };
+        })
+        .unwrap();
         let local_rendered = entry.to_narinfo_string();
         let index = fixture(
             vec![upstream_url],
@@ -849,7 +868,7 @@ mod tests {
         let guarded = ReadHealth::monitor(app.clone(), "test:key".into());
         let rejected = get_response(&guarded, &format!("/private/{local_hash}.narinfo")).await;
         assert_eq!(rejected.status(), StatusCode::BAD_GATEWAY);
-        assert_eq!(status(&guarded, "/_status").await["integrity_error"], true);
+        assert!(status(&guarded, "/_status").await.integrity_error);
 
         // 1. Local hit
         let local_resp = app
@@ -1016,21 +1035,23 @@ mod tests {
         let mut entries = HashMap::new();
         entries.insert(
             local_hash.clone(),
-            IndexEntry {
+            IndexEntry::try_from(IndexEntryFields {
                 manifest: None,
                 name: "local-pkg".to_string(),
                 system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-pkg", local_hash),
+                narinfo_meta: NarInfoMeta::try_from(NarInfoFields {
+                    store_path: format!("/nix/store/{}-local-pkg", local_hash),
                     nar_basename: format!("{}-local.nar.xz", local_hash),
                     nar_hash: format!("sha256:{}", digest_str),
                     ..Default::default()
-                },
+                })
+                .unwrap(),
                 nar_digest: NarDigest::new_sha256(digest_str).unwrap(),
                 nar_size: 5,
                 added: "2026-08-28T00:00:00Z".to_string(),
                 origin: None,
-            },
+            })
+            .unwrap(),
         );
 
         let index = fixture(vec![upstream_url], entries);

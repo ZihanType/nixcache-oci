@@ -19,7 +19,7 @@ use nixcache_ghcr::canonical_repository;
 use rpassword::prompt_password;
 use zeroize::Zeroizing;
 
-use super::{KEY_NAME, Key, Result, random, write_new};
+use super::{ArtifactError, KEY_NAME, Key, Result, random, write_new};
 use crate::{credentials, inputs::Inputs, options::args::auth::github};
 
 const SERVICE: &str = "org.nixos.nixcache.artifacts";
@@ -28,11 +28,11 @@ fn decode(encoded: &[u8]) -> Result<Key> {
     let bytes = Zeroizing::new(
         STANDARD
             .decode(encoded.trim_ascii())
-            .map_err(|_| "附件密钥编码错误")?,
+            .map_err(ArtifactError::Encoding)?,
     );
     let mut key = Key::default();
     if bytes.len() != key.len() {
-        return Err("附件密钥长度错误".into());
+        return Err(ArtifactError::KeyLength);
     }
     key.copy_from_slice(&bytes);
     Ok(key)
@@ -44,7 +44,7 @@ pub(super) fn selected(ctx: &Inputs, backup: Option<&Path>, silent_only: bool) -
         (None, true, None) if silent_only => silent(),
         (None, true, None) => load(),
         (None, false, Some(path)) if !silent_only => local(Some(path)),
-        _ => Err("请明确指定唯一的附件密钥来源".into()),
+        _ => Err(ArtifactError::KeySource),
     }
 }
 
@@ -67,23 +67,24 @@ fn password(confirm: bool) -> Result<SecretString> {
             .args(["-e", script, if confirm { "confirm" } else { "open" }])
             .output()?;
         if !output.status.success() {
-            return Err("已取消、两次密码不一致或系统对话框不可用".into());
+            return Err(ArtifactError::Dialog);
         }
-        let mut value = String::from_utf8(output.stdout).map_err(|_| "无法读取备份密码")?;
+        let mut value =
+            String::from_utf8(output.stdout).map_err(ArtifactError::PasswordEncoding)?;
         if value.ends_with('\n') {
             value.pop();
         }
         if value.is_empty() {
-            return Err("备份密码不能为空".into());
+            return Err(ArtifactError::EmptyPassword);
         }
         return Ok(SecretString::from(value));
     }
     let value = Zeroizing::new(prompt_password("请输入加密备份密码：")?);
     if value.is_empty() {
-        return Err("备份密码不能为空".into());
+        return Err(ArtifactError::EmptyPassword);
     }
     if confirm && value != Zeroizing::new(prompt_password("请再次输入备份密码：")?) {
-        return Err("两次密码不一致".into());
+        return Err(ArtifactError::PasswordMismatch);
     }
     Ok(SecretString::from(value.as_str()))
 }
@@ -97,30 +98,28 @@ fn pipe(mut command: Command, key: &Key) -> Result<()> {
     let result = child
         .stdin
         .take()
-        .ok_or("无法打开密钥输入管道")?
+        .ok_or(ArtifactError::KeyPipe)?
         .write_all(encoded.as_bytes());
     let status = child.wait()?;
     result?;
     if !status.success() {
-        return Err("凭据写入失败，已保留加密备份".into());
+        return Err(ArtifactError::WriteKey);
     }
     Ok(())
 }
 
 fn save(key: &Key) -> Result<()> {
     let encoded = Zeroizing::new(STANDARD.encode(key.as_ref()));
-    credentials::save(SERVICE, KEY_NAME, encoded.as_bytes())
+    credentials::save(SERVICE, KEY_NAME, encoded.as_bytes()).map_err(ArtifactError::from)
 }
 
 fn load() -> Result<Key> {
-    let value = credentials::load(SERVICE, KEY_NAME)
-        .map_err(|_| "无法访问本机密钥，请用 --backup 指定加密备份")?;
+    let value = credentials::load(SERVICE, KEY_NAME).map_err(ArtifactError::Load)?;
     decode(&value)
 }
 
 pub(super) fn silent() -> Result<Key> {
-    let value = credentials::load_silently(SERVICE, KEY_NAME)
-        .map_err(|_| "无法无交互读取本机附件密钥，已停止")?;
+    let value = credentials::load_silently(SERVICE, KEY_NAME).map_err(ArtifactError::SilentLoad)?;
     decode(&value)
 }
 
@@ -132,13 +131,13 @@ fn publish(repo: &str, key: &Key, token: &str) -> Result<()> {
         ])
         .output()?;
     if !list.status.success() {
-        return Err("无法确认目标仓库的 Secret 状态".into());
+        return Err(ArtifactError::SecretList);
     }
     if String::from_utf8(list.stdout)?
         .lines()
         .any(|name| name == KEY_NAME)
     {
-        return Err("目标仓库已存在附件密钥，拒绝覆盖".into());
+        return Err(ArtifactError::SecretExists);
     }
     let mut gh = github(token);
     gh.args(["secret", "set", KEY_NAME, "--repo", &repo]);
@@ -146,16 +145,15 @@ fn publish(repo: &str, key: &Key, token: &str) -> Result<()> {
 }
 
 fn from_backup(data: &[u8], password: SecretString) -> Result<Key> {
-    let decoded = Zeroizing::new(
-        decrypt(&Identity::new(password), data).map_err(|_| "备份密码错误或备份损坏")?,
-    );
+    let decoded =
+        Zeroizing::new(decrypt(&Identity::new(password), data).map_err(ArtifactError::Backup)?);
     decode(&decoded)
 }
 
 pub(super) fn initialize(repo: &str, backup: &Path, token: &str) -> Result<()> {
     canonical_repository(repo)?;
     if backup.try_exists()? || load().is_ok() {
-        return Err("备份或本机密钥已存在，拒绝重新生成".into());
+        return Err(ArtifactError::BackupExists);
     }
     let password = password(true)?;
     let key = Key::new(random()?);
@@ -163,12 +161,12 @@ pub(super) fn initialize(repo: &str, backup: &Path, token: &str) -> Result<()> {
     let encrypted = encrypt(&Recipient::new(password.clone()), encoded.as_bytes())?;
     write_new(backup, &encrypted)?;
     if from_backup(&fs::read(backup)?, password)? != key {
-        return Err("加密备份回读失败".into());
+        return Err(ArtifactError::BackupMismatch);
     }
     eprintln!("加密备份已回读验证。");
     save(&key)?;
     if load()? != key {
-        return Err("本机凭据回读失败".into());
+        return Err(ArtifactError::VaultMismatch);
     }
     eprintln!("本机凭据已回读验证。");
     publish(repo, &key, token)?;
@@ -188,7 +186,7 @@ pub(super) fn import(backup: &Path, publish_to: Option<(&str, &str)>) -> Result<
     if let Ok(existing) = load()
         && existing != key
     {
-        return Err("本机已有另一把附件密钥，拒绝覆盖".into());
+        return Err(ArtifactError::VaultConflict);
     }
     save(&key)?;
     if let Some((repo, token)) = publish_to {

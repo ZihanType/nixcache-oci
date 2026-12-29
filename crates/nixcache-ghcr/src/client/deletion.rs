@@ -1,3 +1,4 @@
+use crate::error::DeletionError;
 use std::{collections::BTreeMap, fmt};
 
 use serde::Serialize;
@@ -7,7 +8,7 @@ use super::{OciClient, endpoint::compute_sha256_digest};
 use crate::{
     backend::{
         GHCR_HOST, GitHubPackagesClient,
-        ghcr::{PACKAGE_SUFFIX, PackageOwner},
+        ghcr::{PACKAGE_SUFFIX, PAGE_SIZE, PackageId, PackageOwner, VersionId, Visibility},
     },
     error::OciError,
     manifest::INITIAL_MARKER,
@@ -19,12 +20,12 @@ use crate::{
 pub struct PackageDeletionPreview {
     pub target: String,
     owner: PackageOwner,
-    package_id: u64,
-    pub visibility: String,
+    package_id: PackageId,
+    pub visibility: Visibility,
     pub versions: usize,
     pub untagged_versions: usize,
     pub tags: usize,
-    versions_by_id: BTreeMap<u64, Vec<String>>,
+    versions_by_id: BTreeMap<VersionId, Vec<String>>,
     pub confirmation: Option<String>,
 }
 
@@ -58,22 +59,16 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
         // 整包删除包括无标签版本。预览仅依赖 Packages API，旧格式和损坏的索引也能盘点。
         let unavailable = || OciError::DeletionVerificationFailed {
             target: self.client.repo().to_owned(),
-            details: "无法核实目标包、归属或完整的版本及标签列表，请检查权限和并发写入".into(),
+            details: DeletionError::Scope,
         };
         let package = api.package().await?.ok_or_else(unavailable)?;
         let mut versions_by_id = BTreeMap::new();
         for page in 1.. {
-            let versions = api.version_page(page).await?.ok_or_else(unavailable)?;
+            let versions = api.tagged_page(page).await?.ok_or_else(unavailable)?;
             // GitHub Packages API 按每页 100 个版本请求，不足一页即为末页。
-            let last = versions.len() < 100;
-            for version in versions {
-                let mut tags = version
-                    .metadata
-                    .and_then(|m| m.container)
-                    .and_then(|c| c.tags)
-                    .ok_or_else(unavailable)?;
-                tags.sort();
-                if version.id == 0 || versions_by_id.insert(version.id, tags).is_some() {
+            let last = versions.len() < PAGE_SIZE;
+            for (id, tags) in versions {
+                if versions_by_id.insert(id, tags).is_some() {
                     return Err(unavailable());
                 }
             }
@@ -101,7 +96,7 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
             target: format!("{GHCR_HOST}/{}/{PACKAGE_SUFFIX}", self.client.repo()),
             owner: package.owner,
             package_id: package.id,
-            visibility: package.visibility.as_str().into(),
+            visibility: package.visibility,
             versions: versions_by_id.len(),
             untagged_versions: versions_by_id
                 .values()
@@ -127,7 +122,7 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
         if expected != confirmation {
             return Err(OciError::DeletionVerificationFailed {
                 target: preview.target,
-                details: "确认值不匹配，请重新执行 --dry-run 并核对归属和删除范围".into(),
+                details: DeletionError::Confirmation,
             });
         }
         api.delete_entire_package().await?;

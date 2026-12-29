@@ -1,3 +1,4 @@
+use crate::error::DescriptorError;
 use std::time::Duration;
 
 use nixcache_core::json::from_str;
@@ -5,9 +6,10 @@ use nixcache_core::{CacheIndexRoot, ShardDataPayload, ShardDescriptor};
 
 use super::{
     OciClient,
-    retention::{INDEX_KIND, LEDGER_MEDIA_TYPE, MANAGED_KIND},
+    retention::{MANAGED_KIND, ManagedKind},
 };
 use crate::{
+    DescriptorMediaType as Media,
     codec::IndexCodec,
     error::OciError,
     integrity::ContentDigest,
@@ -18,16 +20,18 @@ use crate::{
     transport::OciTransport,
 };
 
-fn shard_layers(root: &CacheIndexRoot) -> Vec<OciDescriptor> {
+fn shard_layers(root: &CacheIndexRoot) -> Result<Vec<OciDescriptor>, OciError> {
     root.shards
         .iter()
         .filter(|s| !s.is_empty())
-        .map(|s| OciDescriptor {
-            media_type: CacheLayerMediaType::SHARD_DATA_V10_ZSTD.into(),
-            digest: s.blob_digest.clone(),
-            size: s.compressed_size,
-            platform: None,
-            annotations: None,
+        .map(|s| {
+            Ok(OciDescriptor {
+                media_type: Media::Cache(CacheLayerMediaType::ShardDataV10Zstd),
+                digest: ContentDigest::parse(&s.blob_digest)?,
+                size: s.compressed_size,
+                platform: None,
+                annotations: None,
+            })
         })
         .collect()
 }
@@ -77,24 +81,24 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         manifest.validate_for(self.client.limits(), target)?;
         let invalid = || OciError::InvalidDescriptor {
             target: target.to_owned(),
-            details: "expected a committed v10 global index and ledger".into(),
+            details: DescriptorError::IndexLayers,
         };
         if manifest
             .annotations
             .as_ref()
             .and_then(|a| a.get(MANAGED_KIND))
             .map(String::as_str)
-            != Some(INDEX_KIND)
+            != Some(ManagedKind::Index.as_str())
             || !manifest
                 .layers
                 .get(1)
-                .is_some_and(|layer| layer.media_type == LEDGER_MEDIA_TYPE && layer.size > 0)
+                .is_some_and(|layer| layer.media_type == Media::Ledger && layer.size > 0)
         {
             return Err(invalid());
         }
         let layer = manifest.layers.first().ok_or_else(invalid)?;
-        if layer.media_type != CacheLayerMediaType::ROOT_INDEX_V10_ZSTD
-            || manifest.config.digest != EMPTY_CONFIG_DIGEST
+        if layer.media_type != Media::Cache(CacheLayerMediaType::RootIndexV10Zstd)
+            || manifest.config.digest.as_str() != EMPTY_CONFIG_DIGEST
             || manifest.config.size != EMPTY_CONFIG_SIZE
         {
             return Err(invalid());
@@ -102,7 +106,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         let blob_bytes = self.client.blobs().get_metadata_descriptor(layer).await?;
         let decoded = IndexCodec::decode_zstd(
             &blob_bytes,
-            &layer.media_type,
+            layer.media_type.as_str(),
             self.client.limits().max_index_uncompressed_bytes(),
         )?;
         let root_data: CacheIndexRoot = decoded.value;
@@ -122,7 +126,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
                 });
             }
         }
-        if manifest.layers[2..] != shard_layers(&root_data) {
+        if manifest.layers[2..] != shard_layers(&root_data)? {
             return Err(invalid());
         }
         Ok(root_data)
@@ -151,23 +155,22 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
             self.client.authority(),
             self.client.limits(),
         )?;
-        if ledger.media_type != LEDGER_MEDIA_TYPE || ledger.size == 0 {
+        if ledger.media_type != Media::Ledger || ledger.size == 0 {
             return Err(OciError::InvalidDescriptor {
                 target: tag.to_owned(),
-                details: "invalid ledger layer".into(),
+                details: DescriptorError::Ledger,
             });
         }
-        ContentDigest::parse(&ledger.digest)?;
         self.client.blobs().ensure_empty_config().await?;
         let (digest, size, _) = self.client.blobs().push_zstd_metadata(root).await?;
         let mut manifest = self.client.run_manifest(
-            INDEX_KIND,
-            CacheLayerMediaType::ROOT_INDEX_V10_ZSTD,
-            digest.as_str(),
+            ManagedKind::Index,
+            Media::Cache(CacheLayerMediaType::RootIndexV10Zstd),
+            digest,
             size,
         );
         manifest.layers.push(ledger.clone());
-        manifest.layers.extend(shard_layers(root));
+        manifest.layers.extend(shard_layers(root)?);
         manifest.validate_for(self.client.limits(), tag)?;
         Ok(manifest.to_json_string()?)
     }
@@ -225,8 +228,8 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
             return Ok(ShardDataPayload::new(descriptor.shard_id)?);
         }
         let blob_descriptor = OciDescriptor {
-            media_type: CacheLayerMediaType::SHARD_DATA_V10_ZSTD.to_string(),
-            digest: descriptor.blob_digest.clone(),
+            media_type: Media::Cache(CacheLayerMediaType::ShardDataV10Zstd),
+            digest: ContentDigest::parse(&descriptor.blob_digest)?,
             size: descriptor.compressed_size,
             platform: None,
             annotations: None,

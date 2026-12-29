@@ -1,25 +1,74 @@
-//! 只下载报告，忽略构建回执、诊断和发布凭据。重跑的上传报告已跨尝试累计。
-use std::{collections::BTreeMap, fs};
+//! 只下载统计附件。上传报告跨尝试累计，盘点和观测独立记录每轮结果。
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    num::NonZeroU64,
+};
 
 use futures_util::{StreamExt, stream};
-use nixcache_core::json::from_slice;
-use nixcache_core::timestamp;
-use serde::Deserialize;
-use serde_json::Value;
+use nixcache_core::{NarDigest, RunAttempt, RunId, StoreHash, json::from_slice, timestamp};
+use serde::{Deserialize, Deserializer};
 use tempfile::tempdir;
 use time::UtcDateTime;
 use tokio::process::Command;
 
-use super::{Kind, ReportArgs, Result};
+use super::{Issue, Item, Kind, Observation, Record, ReportArgs, ReportError, Role, Row, Source};
 use crate::{
+    BuilderError,
     artifact::{Purpose, ReportKey},
     inputs::Inputs,
     options::args::auth::github,
 };
 
+// Action 对缺少的归档和对照组标识省略字段。显式 null 不是合法的摘要或大小。
+pub(super) fn present<'de, D, T>(decoder: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(decoder).map(Some)
+}
+
+#[derive(Deserialize)]
+pub(super) struct PathRecord {
+    id: StoreHash,
+    role: Role,
+    bytes: u64,
+    source: Source,
+    covered: bool,
+    #[serde(default, deserialize_with = "present")]
+    archive: Option<NarDigest>,
+    #[serde(default, deserialize_with = "present")]
+    stored: Option<NonZeroU64>,
+    refs: Vec<StoreHash>,
+}
+
+impl TryFrom<PathRecord> for Item {
+    type Error = ReportError;
+    fn try_from(path: PathRecord) -> Result<Self, Self::Error> {
+        if (path.role == Role::Probe) != (path.source == Source::Probe) {
+            return Err(ReportError::ProbeSource);
+        }
+        let archive = match (path.archive, path.stored) {
+            (Some(digest), Some(size)) => Some((digest, size)),
+            (None, None) => None,
+            _ => return Err(ReportError::ArchiveFields),
+        };
+        Ok(Self {
+            id: path.id,
+            role: path.role,
+            source: path.source,
+            bytes: path.bytes,
+            covered: path.covered,
+            refs: path.refs,
+            archive,
+        })
+    }
+}
+
 #[derive(Deserialize)]
 struct Run {
-    id: u64,
+    id: RunId,
 }
 #[derive(Deserialize)]
 struct Attachment {
@@ -33,48 +82,168 @@ struct Page {
     artifacts: Vec<Attachment>,
 }
 
-fn classify(name: &str, kind: Kind) -> Option<(&'static str, u64, Option<Purpose>)> {
-    let attempt = |n: &str| n.parse::<u64>().ok().filter(|&n| n > 0);
-    if matches!(kind, Kind::Reuse | Kind::Retention | Kind::Overview)
-        && let Some(n) = name.strip_prefix("nixcache-observation-attempt-")
-    {
-        return Some(("observation.enc", attempt(n)?, Some(Purpose::Observation)));
-    }
-    if matches!(kind, Kind::Uploads | Kind::Overview) {
-        if let Some(n) = name.strip_prefix("nixcache-upload-report-attempt-") {
-            return Some(("upload-report.json", attempt(n)?, None));
-        }
-        if let Some(n) = name.strip_prefix("ghcr-storage-report-attempt-") {
-            return Some((
-                "ghcr-storage-report.enc",
-                attempt(n)?,
-                Some(Purpose::Inventory),
-            ));
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum File {
+    Observation,
+    Upload,
+    Inventory,
+}
+
+impl File {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Observation => "observation.enc",
+            Self::Upload => "upload-report.json",
+            Self::Inventory => "ghcr-storage-report.enc",
         }
     }
-    None
+    fn purpose(self) -> Option<Purpose> {
+        match self {
+            Self::Observation => Some(Purpose::Observation),
+            Self::Upload => None,
+            Self::Inventory => Some(Purpose::Inventory),
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Observation => "观测记录",
+            Self::Upload => "上传量",
+            Self::Inventory => "存储盘点",
+        }
+    }
+}
+
+fn classify(name: &str, kind: Kind) -> Option<(File, RunAttempt)> {
+    let (prefix, number) = name.rsplit_once("-attempt-")?;
+    let file = match (prefix, kind) {
+        ("nixcache-observation", Kind::Reuse | Kind::Retention | Kind::Overview) => {
+            File::Observation
+        }
+        ("nixcache-upload-report", Kind::Uploads | Kind::Overview) => File::Upload,
+        ("ghcr-storage-report", Kind::Uploads | Kind::Overview) => File::Inventory,
+        _ => return None,
+    };
+    let attempt = number.parse::<RunAttempt>().ok()?;
+    (number == attempt.to_string()).then_some((file, attempt))
+}
+
+#[derive(Deserialize)]
+#[serde(try_from = "String")]
+struct Measured(UtcDateTime);
+
+impl TryFrom<String> for Measured {
+    type Error = ReportError;
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        timestamp::parse(&raw)
+            .map(Self)
+            .ok_or(ReportError::InvalidTime)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadReport {
+    measured_at: Measured,
+    uploads: Uploads,
+}
+#[derive(Deserialize)]
+struct Uploads {
+    bytes: u128,
+    complete: bool,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InventoryReport {
+    measured_at: Measured,
+    inventory: Inventory,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Inventory {
+    total_bytes: u128,
+    complete: bool,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SampleReport {
+    measured_at: Measured,
+    #[serde(flatten)]
+    observation: Observation,
+}
+
+pub(super) fn parse(
+    bytes: &[u8],
+    file: File,
+    run: RunId,
+    attempt: RunAttempt,
+) -> Result<Row, ReportError> {
+    let (Measured(at), record) = match file {
+        File::Upload => {
+            let UploadReport {
+                measured_at,
+                uploads: Uploads { bytes, complete },
+            } = from_slice(bytes)?;
+            (measured_at, Record::Uploads { bytes, complete })
+        }
+        File::Inventory => {
+            let InventoryReport {
+                measured_at,
+                inventory:
+                    Inventory {
+                        total_bytes,
+                        complete,
+                    },
+            } = from_slice(bytes)?;
+            (
+                measured_at,
+                Record::Inventory {
+                    bytes: total_bytes,
+                    complete,
+                },
+            )
+        }
+        File::Observation => {
+            let SampleReport {
+                measured_at,
+                observation,
+            } = from_slice(bytes)?;
+            let mut systems = BTreeSet::new();
+            for &system in &observation.missing {
+                if !systems.insert(system) {
+                    return Err(ReportError::DuplicateSystem);
+                }
+            }
+            for platform in &observation.platforms {
+                if platform.attempt > attempt {
+                    return Err(ReportError::FutureAttempt(platform.attempt, attempt));
+                }
+                if !systems.insert(platform.system) {
+                    return Err(ReportError::DuplicateSystem);
+                }
+            }
+            if systems.is_empty() {
+                return Err(ReportError::NoPlatforms);
+            }
+            (measured_at, Record::Observation(observation))
+        }
+    };
+    Ok(Row {
+        at,
+        run,
+        attempt,
+        record,
+    })
 }
 
 pub(super) async fn actions(
     args: &ReportArgs,
     since: UtcDateTime,
-    issues: &mut Vec<String>,
+    issues: &mut Vec<Issue>,
     ctx: &Inputs,
-) -> Result<Vec<Value>> {
+) -> Result<Vec<Row>, BuilderError> {
     let token = args.auth.resolve_token()?;
     let token = token.as_str();
-    let repo = &args.repo;
-    if repo.split('/').count() != 2
-        || !repo.split('/').all(|s| {
-            !s.is_empty()
-                && s != "."
-                && s != ".."
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        })
-    {
-        return Err("无效的 GitHub 仓库名".into());
-    }
+    let repo = args.repo.0.as_str();
     let mut selected = BTreeMap::new();
     for page in 1.. {
         let output = Command::from(github(token))
@@ -85,120 +254,143 @@ pub(super) async fn actions(
             .output()
             .await?;
         if !output.status.success() {
-            issues.push("无法列出部分 GitHub Actions 附件，请检查令牌和读取权限".into());
+            issues.push(Issue::Listing {
+                page,
+                source: ReportError::Github(output.status),
+            });
             break;
         }
-        let items = from_slice::<Page>(&output.stdout)?.artifacts;
+        let items = match from_slice::<Page>(&output.stdout) {
+            Ok(page) => page.artifacts,
+            Err(e) => {
+                issues.push(Issue::Listing {
+                    page,
+                    source: e.into(),
+                });
+                break;
+            }
+        };
         let mut done = items.len() < 100;
         for item in items {
             if timestamp::parse(&item.created_at).is_some_and(|at| at < since) {
                 done = true;
                 continue;
             }
-            let Some((file, attempt, purpose)) = classify(&item.name, args.kind) else {
+            let Some((file, attempt)) = classify(&item.name, args.kind) else {
                 continue;
             };
             let Some(run) = item.workflow_run else {
+                issues.push(Issue::MissingRun(file.label()));
                 continue;
             };
             if item.expired {
                 continue;
             }
-            // 只有上传报告已经跨尝试累计。盘点和观测记录分别保留各轮的实际窗口。
-            let round = if file == "upload-report.json" {
-                0
-            } else {
-                attempt
-            };
+            let round = (file != File::Upload).then_some(attempt);
             let slot = selected
                 .entry((run.id, file, round))
-                .or_insert((0, String::new(), purpose));
+                .or_insert_with(|| (attempt, item.name.clone()));
             if attempt > slot.0 {
-                *slot = (attempt, item.name, purpose);
+                *slot = (attempt, item.name);
             }
         }
         if done {
             break;
         }
     }
-    let key = if selected.values().any(|(_, _, purpose)| purpose.is_some()) {
-        Some(ReportKey::local(ctx, args.backup.as_deref())?)
+    let key = if selected.keys().any(|(_, file, _)| file.purpose().is_some()) {
+        Some(ReportKey::local(ctx, args.backup.as_deref()).map_err(ReportError::from)?)
     } else {
         None
     };
     let key = key.as_ref();
     let jobs = stream::iter(selected)
-        .map(|((id, file, _), (attempt, name, purpose))| async move {
-            let dir = tempdir().ok()?;
-            let output = Command::from(github(token))
-                .args([
-                    "run",
-                    "download",
-                    &id.to_string(),
-                    "--name",
-                    &name,
-                    "--repo",
-                    repo,
-                    "--dir",
-                ])
-                .arg(dir.path())
-                .output()
-                .await
-                .ok()?;
-            if !output.status.success() {
-                return None;
+        .map(|((run, file, _), (attempt, name))| async move {
+            let result: Result<Row, ReportError> = async {
+                let dir = tempdir()?;
+                let output = Command::from(github(token))
+                    .args([
+                        "run",
+                        "download",
+                        &run.to_string(),
+                        "--name",
+                        &name,
+                        "--repo",
+                        repo,
+                        "--dir",
+                    ])
+                    .arg(dir.path())
+                    .output()
+                    .await?;
+                if !output.status.success() {
+                    return Err(ReportError::Github(output.status));
+                }
+                let path = dir.path().join(file.name());
+                if path.is_symlink() {
+                    return Err(ReportError::Symlink);
+                }
+                let bytes = fs::read(path)?;
+                if let Some(purpose) = file.purpose() {
+                    let raw = key
+                        .expect("已加载报告密钥")
+                        .read(bytes, purpose, repo, run, attempt)?;
+                    parse(&raw, file, run, attempt)
+                } else {
+                    parse(&bytes, file, run, attempt)
+                }
             }
-            let path = dir.path().join(file);
-            if path.is_symlink() {
-                return None;
-            }
-            let bytes = fs::read(path).ok()?;
-            let mut value = if let Some(purpose) = purpose {
-                key?.read(bytes, purpose, repo, id).ok()?
-            } else {
-                let value: Value = from_slice(&bytes).ok()?;
-                value.get("uploads")?;
-                value
-            };
-            value.as_object_mut()?.insert("_run".into(), id.into());
-            value["_attempt"] = attempt.into();
-            Some(value)
+            .await;
+            (file, result)
         })
-        .buffer_unordered(4)
+        .buffered(4)
         .collect::<Vec<_>>()
         .await;
-    let failed = jobs.iter().filter(|v| v.is_none()).count();
-    if failed > 0 {
-        issues.push(format!(
-            "{failed} 份附件未能下载或解密，请核对本地附件密钥与访问权限"
-        ));
+    Ok(collect(jobs, issues))
+}
+
+// 每份附件独立验证。错误只向导出报告交付序号，保留其他可用观测。
+pub(super) fn collect(
+    jobs: Vec<(File, Result<Row, ReportError>)>,
+    issues: &mut Vec<Issue>,
+) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for (index, (file, result)) in jobs.into_iter().enumerate() {
+        match result {
+            Ok(row) => rows.push(row),
+            Err(source) => issues.push(Issue::Attachment {
+                index: index + 1,
+                label: file.label(),
+                source,
+            }),
+        }
     }
-    Ok(jobs.into_iter().flatten().collect())
+    rows
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn invalid_measurement_and_incomplete_archive_keep_their_error_categories() {
+        assert!(matches!(
+            Measured::try_from("bad date".to_owned()),
+            Err(ReportError::InvalidTime)
+        ));
+        let bytes=br#"{"id":"00000000000000000000000000000000","role":"build","bytes":10,"source":"unknown","covered":false,"stored":1,"refs":[]}"#;
+        let record = from_slice::<PathRecord>(bytes).unwrap();
+        assert!(matches!(
+            Item::try_from(record),
+            Err(ReportError::ArchiveFields)
+        ));
+    }
+
+    #[test]
     fn selects_only_summary_files() {
         for name in [
             "nixcache-observation",
             "nixcache-observation-attempt-0",
             "nixcache-observation-attempt-invalid",
-        ] {
-            assert!(classify(name, Kind::Reuse).is_none());
-        }
-        assert!(matches!(
-            classify("nixcache-observation-attempt-3", Kind::Retention),
-            Some(("observation.enc", 3, Some(Purpose::Observation)))
-        ));
-        assert_eq!(
-            classify("nixcache-upload-report-attempt-4", Kind::Uploads)
-                .unwrap()
-                .1,
-            4
-        );
-        for name in [
+            "nixcache-observation-attempt-+1",
             "nixcache-receipt-x86_64-linux",
             "nixcache-publication",
             "nixcache-plan",
@@ -206,5 +398,16 @@ mod tests {
         ] {
             assert!(classify(name, Kind::Overview).is_none());
         }
+        assert_eq!(
+            classify("nixcache-observation-attempt-3", Kind::Retention),
+            Some((File::Observation, RunAttempt::try_from(3).unwrap()))
+        );
+        assert_eq!(
+            classify("nixcache-upload-report-attempt-4", Kind::Uploads)
+                .unwrap()
+                .1
+                .get(),
+            4
+        );
     }
 }

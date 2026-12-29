@@ -1,11 +1,17 @@
 use std::{io::Error as IoError, str::Utf8Error, time::Duration};
 
-use http::StatusCode;
-use nixcache_core::CoreError;
+use http::{StatusCode, header::InvalidHeaderValue};
 use nixcache_core::json::JsonError;
+use nixcache_core::{CoreError, TypeError};
+use rmp_serde::{decode::Error as DecodeError, encode::Error as EncodeError};
+use serde_json::Error as SerdeError;
 use thiserror::Error;
 
-use crate::{CompressionError, backend::RegistryEndpointError};
+use crate::{
+    CompressionError,
+    backend::{RegistryEndpointError, ghcr::PackageError},
+    client::RequestOperation,
+};
 
 #[derive(Error, Debug)]
 pub enum TransportError {
@@ -59,8 +65,187 @@ pub enum TokenError {
     #[error("Bearer token response at realm '{realm}' is invalid: {details}")]
     InvalidResponse {
         realm: String,
-        details: &'static str,
+        #[source]
+        details: TokenResponseError,
     },
+}
+
+#[derive(Error, Debug)]
+pub enum DescriptorError {
+    #[error("expected canonical sha256: followed by 64 lowercase hexadecimal characters")]
+    Digest,
+    #[error("descriptor media type is empty")]
+    MediaType,
+    #[error("image index schemaVersion must be 2")]
+    IndexSchema,
+    #[error("image index mediaType is not the OCI image index type")]
+    IndexType,
+    #[error("image index child is not an OCI image manifest")]
+    ChildType,
+    #[error("descriptor platform is unknown or inconsistent")]
+    Conflict,
+    #[error("image index child has no known platform")]
+    NoPlatform,
+    #[error("image index contains duplicate platforms")]
+    DuplicatePlatform,
+    #[error("image manifest schemaVersion must be 2")]
+    ManifestSchema,
+    #[error("image manifest mediaType is not the OCI image manifest type")]
+    ManifestType,
+    #[error("manifest config has an invalid media type")]
+    ConfigType,
+    #[error("range or length mismatch")]
+    Range,
+    #[error("HEAD response missing content length")]
+    MissingLength,
+    #[error("expected a committed v10 global index and ledger")]
+    IndexLayers,
+    #[error("invalid ledger layer")]
+    Ledger,
+    #[error("缓存包初始化标记与固定空清单不匹配")]
+    Marker,
+    #[error("trailing bytes")]
+    TrailingBytes,
+    #[error("expected an OCI image manifest")]
+    ExpectedManifest,
+    #[error("unexpected ledger layer media type")]
+    LedgerType,
+    #[error("upload ledger belongs to another cache")]
+    ForeignLedger,
+    #[error("permission probe references unexpected data")]
+    ProbeData,
+    #[error("cannot identify the exclusively owned permission probe version")]
+    ProbeUnverified,
+    #[error("permission probe version still exists after deletion")]
+    ProbeRemains,
+    #[error("not an exclusively managed retention artifact")]
+    ForeignProbe,
+    #[error("缺少压缩大小")]
+    NoFileSize,
+    #[error("路径、归档或 Nix 签名不符")]
+    Signature,
+    #[error("缺少路径清单身份")]
+    NoProof,
+    #[error("路径与归档的绑定签名不符")]
+    Binding,
+    #[error("索引与路径清单摘要不符")]
+    ProofDigest,
+    #[error("路径清单标签无效")]
+    Tag,
+    #[error("路径清单标签不规范")]
+    NoncanonicalTag,
+    #[error("清单与标签路径或归档不匹配")]
+    TagMismatch,
+    #[error("路径清单必须有唯一归档层")]
+    PathLayer,
+    #[error("缺少路径清单注解")]
+    NoAnnotations,
+    #[error("缺少 narinfo")]
+    NoNarinfo,
+    #[error("缺少独立绑定签名")]
+    NoBinding,
+    #[error("路径格式错误")]
+    StorePath,
+    #[error("补建后未能核实原清单")]
+    Restore,
+    #[error("路径绑定签名无效")]
+    BadBinding,
+    #[error("无法回读新路径清单")]
+    NotVisible,
+    #[error("写入的路径清单与回读结果不符")]
+    ReadMismatch,
+    #[error("现有路径清单不符，禁止覆盖")]
+    Existing,
+    #[error("MessagePack 编码失败：{0}")]
+    Encode(#[source] EncodeError),
+    #[error("MessagePack 解码失败：{0}")]
+    Decode(#[source] DecodeError),
+}
+
+#[derive(Error, Debug)]
+pub enum ChallengeError {
+    #[error("Bearer realm must be an absolute HTTP(S) URL")]
+    Realm,
+    #[error("WWW-Authenticate contains invalid UTF-8")]
+    Header,
+    #[error("conflicting Bearer challenges")]
+    ConflictingChallenges,
+    #[error("missing auth scheme")]
+    MissingScheme,
+    #[error("Bearer challenge is missing realm")]
+    NoRealm,
+    #[error("conflicting Bearer parameters")]
+    Conflict,
+    #[error("invalid auth parameter name")]
+    InvalidName,
+    #[error("auth parameter is missing '='")]
+    MissingEquals,
+    #[error("conflicting duplicate auth parameter")]
+    Duplicate,
+    #[error("trailing comma in challenge")]
+    TrailingComma,
+    #[error("unterminated quoted auth parameter")]
+    Unterminated,
+    #[error("empty auth parameter")]
+    Empty,
+    #[error("token realm must use the GHCR origin")]
+    ForeignRealm,
+    #[error("invalid Basic authentication header")]
+    Basic,
+    #[error("invalid Bearer authentication header")]
+    Bearer(#[source] InvalidHeaderValue),
+}
+
+#[derive(Error, Debug)]
+pub enum AuthenticationError {
+    #[error("unexpected authentication response")]
+    Status,
+    #[error("registry returned 401 without a Bearer challenge")]
+    Missing,
+    #[error("Bearer challenge retry was rejected")]
+    Rejected,
+}
+
+#[derive(Error, Debug)]
+pub enum DeletionError {
+    #[error("无法核实目标包、归属或完整的版本及标签列表，请检查权限和并发写入")]
+    Scope,
+    #[error("确认值不匹配，请重新执行 --dry-run 并核对归属和删除范围")]
+    Confirmation,
+}
+
+#[derive(Error, Debug)]
+pub enum PaginationError {
+    #[error("标签分页超过 {0} 页")]
+    Pages(usize),
+    #[error("标签数量超过 {0}")]
+    Tags(usize),
+    #[error("读取标签失败：{0}")]
+    Request(#[source] Box<OciError>),
+    #[error("读取标签时收到 HTTP {0}")]
+    Status(StatusCode),
+    #[error("标签页格式无效：{0}")]
+    Json(#[source] JsonError),
+    #[error("标签页重复")]
+    Repeated,
+    #[error("标签游标没有前进")]
+    Cursor,
+}
+
+#[derive(Error, Debug)]
+pub enum TokenResponseError {
+    #[error("令牌响应 JSON 无效")]
+    Json(#[source] JsonError),
+    #[error("令牌缺失或为空")]
+    Empty,
+    #[error("令牌字段互相冲突")]
+    Conflict,
+    #[error("令牌不是合法的 HTTP 认证头")]
+    Header(#[source] InvalidHeaderValue),
+    #[error("令牌有效期超出系统时钟范围")]
+    Lifetime,
+    #[error("令牌签发时间无效")]
+    IssuedAt,
 }
 
 #[derive(Error, Debug)]
@@ -83,7 +268,11 @@ pub enum OciError {
     },
 
     #[error("Invalid descriptor for '{target}': {details}")]
-    InvalidDescriptor { target: String, details: String },
+    InvalidDescriptor {
+        target: String,
+        #[source]
+        details: DescriptorError,
+    },
 
     #[error("Size mismatch for '{target}': expected {expected}, got {actual}")]
     SizeMismatch {
@@ -100,17 +289,21 @@ pub enum OciError {
     },
 
     #[error("Invalid OCI authentication challenge: {details}")]
-    AuthChallengeInvalid { details: String },
+    AuthChallengeInvalid {
+        #[source]
+        details: ChallengeError,
+    },
 
     #[error("OCI authentication failed during '{operation}' with HTTP {status}: {details}")]
     AuthenticationFailed {
-        operation: &'static str,
+        operation: RequestOperation,
         status: StatusCode,
-        details: String,
+        #[source]
+        details: AuthenticationError,
     },
 
     #[error("OCI authentication challenge retry cannot replay operation '{operation}'")]
-    AuthenticationNotReplayable { operation: &'static str },
+    AuthenticationNotReplayable { operation: RequestOperation },
 
     #[error("Deletion discovery failed during '{stage}' for '{target}': {details}")]
     DeletionDiscoveryFailed {
@@ -120,7 +313,11 @@ pub enum OciError {
     },
 
     #[error("Deletion verification failed for '{target}': {details}")]
-    DeletionVerificationFailed { target: String, details: String },
+    DeletionVerificationFailed {
+        target: String,
+        #[source]
+        details: DeletionError,
+    },
 
     #[error(
         "Tag pagination failed for repository '{repository}' at cursor {cursor:?} after {pages_fetched} page(s) and {collected_tags} tag(s): {details}"
@@ -130,7 +327,8 @@ pub enum OciError {
         cursor: Option<String>,
         pages_fetched: usize,
         collected_tags: usize,
-        details: String,
+        #[source]
+        details: PaginationError,
     },
 
     #[error("Only ghcr.io is supported")]
@@ -141,8 +339,8 @@ pub enum OciError {
     )]
     InvalidRepository,
 
-    #[error("无法核实 GitHub Packages 的缓存包名称、类型、归属或可见性，请核对目标和读取权限")]
-    PackageUnverified,
+    #[error("无法核实 GitHub Packages 缓存包或版本：{0}")]
+    PackageUnverified(#[from] PackageError),
 
     #[error("Resource deletion failed for '{target}' with status {status}: {details}")]
     DeletionFailed {
@@ -224,19 +422,25 @@ impl From<TransportError> for OciError {
                 limit,
                 actual,
             },
-            other => Self::Transport(other),
+            other @ (TransportError::RequestBudgetExhausted
+            | TransportError::Io(_)
+            | TransportError::HttpStatus { .. }
+            | TransportError::ConnectionFailed { .. }
+            | TransportError::Timeout { .. }
+            | TransportError::InvalidUri { .. }
+            | TransportError::HeaderParse { .. }) => Self::Transport(other),
         }
     }
 }
 
-impl From<nixcache_core::TypeError> for OciError {
-    fn from(err: nixcache_core::TypeError) -> Self {
+impl From<TypeError> for OciError {
+    fn from(err: TypeError) -> Self {
         Self::Core(CoreError::Type(err))
     }
 }
 
-impl From<serde_json::Error> for OciError {
-    fn from(error: serde_json::Error) -> Self {
+impl From<SerdeError> for OciError {
+    fn from(error: SerdeError) -> Self {
         Self::Json(JsonError::Encode(error))
     }
 }

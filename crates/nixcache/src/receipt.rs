@@ -1,8 +1,11 @@
 // 只从调用方配置读取信任根。回执中的公钥、索引中的公钥都不能自行授信。
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Deref,
+};
 
 use nixcache_core::{
-    BuildReceipt, IndexEntry, NarDigest, PathOutcome, StoreHash, SystemArch,
+    BuildReceipt, IndexEntry, NarDigest, PathOutcome, RunAttempt, StoreHash, SystemArch,
     metadata::verified_content,
     signature::{self, OFFICIAL_KEY},
     validate_store_path,
@@ -12,11 +15,15 @@ use serde::{Deserialize, Serialize};
 use crate::{
     BuilderError,
     nix::{ClosureEngine, filter::NixPathInfoItem},
-    retention::invalid,
+    validation::ReceiptError,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct Submission {
+#[serde(try_from = "SubmissionFields")]
+pub(crate) struct Submission(SubmissionFields);
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct SubmissionFields {
     #[serde(flatten)]
     pub receipt: BuildReceipt,
     pub capture: Capture,
@@ -46,7 +53,7 @@ pub(crate) struct Capture {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partial: Option<PartialBuild>,
     pub input: Option<String>,
-    pub attempt: Option<u64>,
+    pub attempt: Option<RunAttempt>,
     pub probe: Option<String>,
     pub paths: Vec<NixPathInfoItem>,
     /// 包括复用路径的私有归档、签名和受控清单身份。
@@ -67,7 +74,7 @@ pub(crate) struct PartialBuild {
 }
 
 pub(crate) fn nix32(hash: &str) -> Result<String, BuilderError> {
-    signature::nix32(hash).ok_or_else(|| invalid("invalid SHA256 in captured metadata"))
+    signature::nix32(hash).ok_or(BuilderError::Receipt(ReceiptError::CapturedDigest))
 }
 
 pub(crate) fn fingerprint(
@@ -77,7 +84,7 @@ pub(crate) fn fingerprint(
     refs: &[String],
 ) -> Result<String, BuilderError> {
     signature::fingerprint(path, hash, size, refs)
-        .ok_or_else(|| invalid("invalid path, references or raw NAR size"))
+        .ok_or(BuilderError::Receipt(ReceiptError::Metadata))
 }
 
 pub(crate) fn content(item: &NixPathInfoItem) -> Result<String, BuilderError> {
@@ -90,7 +97,7 @@ pub(crate) fn verify_signature<'a>(
     sigs: &'a [String],
 ) -> Result<&'a str, BuilderError> {
     signature::verify_signature(key, message, sigs)
-        .ok_or_else(|| invalid("invalid Nix signature for raw NAR and references"))
+        .ok_or(BuilderError::Receipt(ReceiptError::Signature))
 }
 
 pub(crate) fn official_signature<'a>(message: &str, sigs: &'a [String]) -> Option<&'a str> {
@@ -110,10 +117,12 @@ pub(crate) fn check_entry(
 ) -> Result<(), BuilderError> {
     let m = &entry.narinfo_meta;
     if fingerprint(&m.store_path, &m.nar_hash, entry.nar_size, &m.references)? != expected {
-        return Err(invalid(&format!(
-            "content conflict for {system} {}",
-            m.store_path
-        )));
+        return Err(BuilderError::Receipt(ReceiptError::Conflict {
+            system,
+            path: m.store_path.clone(),
+            expected: expected.to_owned(),
+            actual: fingerprint(&m.store_path, &m.nar_hash, entry.nar_size, &m.references)?,
+        }));
     }
     let hash = validate_store_path(&m.store_path)?;
     if m.nar_basename != format!("{hash}.nar.zst")
@@ -121,48 +130,98 @@ pub(crate) fn check_entry(
         || m.file_size.unwrap_or(0) == 0
         || m.file_hash.as_deref() != Some(entry.nar_digest.as_str())
     {
-        return Err(invalid(
-            "compressed file metadata disagrees with OCI descriptor",
-        ));
+        return Err(BuilderError::Receipt(ReceiptError::Compression));
     }
     verify_signature(key, expected, &m.signatures)?;
     Ok(())
 }
 
+impl Deref for Submission {
+    type Target = SubmissionFields;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl TryFrom<SubmissionFields> for Submission {
+    type Error = BuilderError;
+    fn try_from(fields: SubmissionFields) -> Result<Self, Self::Error> {
+        let submission = Self(fields);
+        if submission.capture.attempt != Some(submission.receipt.origin.run_attempt)
+            || submission.capture.probe.is_none()
+        {
+            return Err(ReceiptError::Identity.into());
+        }
+        // 结构校验只证明各字段彼此一致，使用方仍须对照独立配置的信任根。
+        let key = submission
+            .receipt
+            .public_key
+            .as_deref()
+            .ok_or(ReceiptError::Identity)?;
+        submission.validate(key)?;
+        Ok(submission)
+    }
+}
 impl Submission {
+    pub(crate) fn try_new(
+        receipt: BuildReceipt,
+        capture: Capture,
+        key: &str,
+    ) -> Result<Self, BuilderError> {
+        if receipt.public_key.as_deref() != Some(key) {
+            return Err(ReceiptError::Identity.into());
+        }
+        SubmissionFields { receipt, capture }.try_into()
+    }
+    pub(crate) fn into_capture(self) -> Capture {
+        self.0.capture
+    }
+    pub(crate) fn select_candidate(
+        &mut self,
+        hash: StoreHash,
+        candidate: PrivateCandidate,
+    ) -> Result<(), BuilderError> {
+        if candidate
+            .entry
+            .manifest
+            .as_ref()
+            .is_none_or(|proof| proof.digest != candidate.manifest_digest)
+            || validate_store_path(&candidate.entry.narinfo_meta.store_path)? != hash
+        {
+            return Err(ReceiptError::ArchiveIdentity.into());
+        }
+        self.0.capture.private.insert(hash, candidate);
+        Ok(())
+    }
     pub fn validate(&self, key: &str) -> Result<(), BuilderError> {
         let r = &self.receipt;
         let c = &self.capture;
         r.validate_structure()?;
         // 来源轮次和输入由 Round::submission 结合已选平台逐项核对。
         if r.outcomes.len() != c.paths.len() {
-            return Err(invalid("capture outcome count mismatch"));
+            return Err(BuilderError::Receipt(ReceiptError::OutcomeCount));
         }
         if r.public_key.as_deref() != Some(key) || c.input.as_ref().is_none_or(String::is_empty) {
-            return Err(invalid(
-                "untrusted public key or changed build input; rerun all jobs",
-            ));
+            return Err(BuilderError::Receipt(ReceiptError::Identity));
         }
         let mut candidates = HashSet::new();
         let mut private_count = 0;
         let all = c.paths.iter().map(|p| &p.path).collect::<HashSet<_>>();
         for item in &c.paths {
-            let hash =
-                validate_store_path(&item.path).map_err(|_| invalid("invalid captured path"))?;
+            let hash = validate_store_path(&item.path)?;
             let message = content(item)?;
             if item
                 .references
                 .iter()
                 .any(|path| !all.contains(path) || Some(path) == c.probe.as_ref())
             {
-                return Err(invalid("捕获集合缺少依赖或引用了独立探针"));
+                return Err(BuilderError::Receipt(ReceiptError::Dependency));
             }
             if !matches!(r.outcomes.get(&hash), Some(PathOutcome::Official)) {
                 private_count += 1;
                 let stored = c
                     .private
                     .get(&hash)
-                    .ok_or_else(|| invalid("缺少私有归档身份"))?;
+                    .ok_or(BuilderError::Receipt(ReceiptError::MissingArchive))?;
                 if verified_content(&stored.entry, key) != Some((hash.clone(), message.clone()))
                     || stored
                         .entry
@@ -170,13 +229,13 @@ impl Submission {
                         .as_ref()
                         .is_none_or(|proof| proof.digest != stored.manifest_digest)
                 {
-                    return Err(invalid("私有归档、签名或清单身份不符"));
+                    return Err(BuilderError::Receipt(ReceiptError::ArchiveIdentity));
                 }
             }
             match r.outcomes.get(&hash) {
                 Some(PathOutcome::Official) => {
                     official_signature(&message, &item.signatures)
-                        .ok_or_else(|| invalid("missing official evidence"))?;
+                        .ok_or(BuilderError::Receipt(ReceiptError::MissingProof))?;
                 }
                 Some(PathOutcome::Uploaded(entry)) => {
                     if entry.system != Some(r.system)
@@ -184,21 +243,21 @@ impl Submission {
                             .get(&hash)
                             .is_none_or(|candidate| !candidate.staged || candidate.entry != **entry)
                     {
-                        return Err(invalid("unexpected source platform"));
+                        return Err(BuilderError::Receipt(ReceiptError::Source));
                     }
                     check_entry(entry, &message, key, r.system)?;
                 }
                 Some(PathOutcome::Reused) => (),
-                None => return Err(invalid("missing capture outcome")),
+                None => return Err(BuilderError::Receipt(ReceiptError::MissingOutcome)),
             }
             if !candidates.insert(hash) {
-                return Err(invalid("duplicate captured hash"));
+                return Err(BuilderError::Receipt(ReceiptError::Duplicate));
             }
         }
         if c.private.len() != private_count
             || c.restores.keys().any(|hash| !c.private.contains_key(hash))
         {
-            return Err(invalid("回执包含范围外的私有归档"));
+            return Err(BuilderError::Receipt(ReceiptError::ExtraPrivate));
         }
         c.validate_probe()?;
         if let Some(probe) = &c.probe
@@ -207,7 +266,7 @@ impl Submission {
                 .get(&validate_store_path(probe)?)
                 .is_some_and(|candidate| candidate.staged)
         {
-            return Err(invalid("探针必须是本轮独立的私有候选"));
+            return Err(BuilderError::Receipt(ReceiptError::ProbeCandidate));
         }
         c.validate_closure(&r.active_gc_roots)
     }
@@ -223,7 +282,7 @@ impl Capture {
                     .iter()
                     .any(|item| &item.path == probe && item.references.is_empty()))
         {
-            return Err(invalid("probe must be independent and have no references"));
+            return Err(BuilderError::Receipt(ReceiptError::ProbeReferences));
         }
         Ok(())
     }
@@ -253,10 +312,10 @@ impl Capture {
                     .filter(|p| paths.contains_key(*p))
                     .ne(&self.roots)
             {
-                return Err(invalid("invalid partial build evidence"));
+                return Err(BuilderError::Receipt(ReceiptError::Partial));
             }
         } else if self.roots.is_empty() {
-            return Err(invalid("invalid capture scope or missing roots"));
+            return Err(BuilderError::Receipt(ReceiptError::Scope));
         }
         let mut reachable = HashSet::new();
         let mut pending = self.roots.iter().collect::<Vec<_>>();
@@ -265,17 +324,17 @@ impl Capture {
             if reachable.insert(path) {
                 let item = paths
                     .get(path)
-                    .ok_or_else(|| invalid("missing runtime dependency"))?;
+                    .ok_or(BuilderError::Receipt(ReceiptError::MissingDependency))?;
                 pending.extend(&item.references);
             }
         }
         let runtime = self.runtime.iter().collect::<HashSet<_>>();
         if runtime != reachable || runtime.len() != self.runtime.len() {
-            return Err(invalid("runtime closure incomplete"));
+            return Err(BuilderError::Receipt(ReceiptError::IncompleteClosure));
         }
         let expected = ClosureEngine::extract_gc_roots(paths.keys().copied());
         if gc_roots != expected {
-            return Err(invalid("capture roots incomplete"));
+            return Err(BuilderError::Receipt(ReceiptError::MissingRoots));
         }
         Ok(())
     }
@@ -291,17 +350,29 @@ pub(crate) fn check_content(
         .or_insert_with(|| message.to_owned())
         != message
     {
-        return Err(invalid("conflicting receipts for the same store hash"));
+        return Err(BuilderError::Receipt(ReceiptError::ConflictAcrossReceipts));
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::nix::filter::NixPathInfoFields;
     use base64::{Engine, engine::general_purpose::STANDARD};
     use nixcache_core::NarInfo;
+    use nixcache_core::json::from_str;
     use ring::signature::{Ed25519KeyPair, KeyPair};
-    use serde_json::{from_value, json, to_value};
+    use serde_json::to_string;
+    fn item(path: &str, references: Vec<String>) -> NixPathInfoItem {
+        NixPathInfoItem::try_from(NixPathInfoFields {
+            path: path.to_owned(),
+            nar_size: 1,
+            nar_hash: format!("sha256:{}", "0".repeat(52)),
+            references,
+            ..Default::default()
+        })
+        .unwrap()
+    }
 
     use super::*;
 
@@ -341,34 +412,42 @@ mod tests {
     #[test]
     fn recheck_official_evidence_offline() {
         let info = NarInfo::parse(include_str!("nix/bun.narinfo")).unwrap();
-        let mut item = NixPathInfoItem {
+        let mut item = NixPathInfoItem::try_from(NixPathInfoFields {
             path: info.store_path.clone(),
             nar_hash: info.nar_hash.clone(),
             nar_size: info.nar_size,
-            references: info.references.clone(),
+            references: info
+                .references
+                .iter()
+                .map(|r| format!("/nix/store/{r}"))
+                .collect(),
             signatures: info.signatures.clone(),
             ..Default::default()
-        };
+        })
+        .unwrap();
         let verified = |item: &NixPathInfoItem| {
             official_signature(&content(item).unwrap(), &item.signatures).is_some()
         };
         assert!(verified(&item));
-        item.nar_size += 1;
-        assert!(!verified(&item));
-        item.nar_size -= 1;
-        item.signatures = vec!["cache.nixos.org-1:forged".into()];
+        let mut changed = item.clone().into_fields();
+        changed.nar_size += 1;
+        assert!(!verified(&NixPathInfoItem::try_from(changed).unwrap()));
+        item.set_signatures(vec!["cache.nixos.org-1:forged".into()]);
         assert!(!verified(&item));
     }
 
     #[test]
     fn receipts_require_an_explicit_build_closure() {
-        let mut value = to_value(Capture::default()).unwrap();
-        assert_eq!(value["build_json_mode"], "build-closure");
-        from_value::<Capture>(value.clone()).unwrap();
-        value["build_json_mode"] = json!("unknown");
-        assert!(from_value::<Capture>(value.clone()).is_err());
-        value.as_object_mut().unwrap().remove("build_json_mode");
-        assert!(from_value::<Capture>(value).is_err());
+        let json = to_string(&Capture::default()).unwrap();
+        let mode = r#""build_json_mode":"build-closure","#;
+        assert!(json.contains(mode));
+        from_str::<Capture>(&json).unwrap();
+        for invalid in [
+            json.replace("build-closure", "unknown"),
+            json.replace(mode, ""),
+        ] {
+            assert!(from_str::<Capture>(&invalid).is_err());
+        }
     }
 
     #[test]
@@ -380,30 +459,24 @@ mod tests {
         let mut c = Capture {
             paths: [&root, &dep, &probe]
                 .into_iter()
-                .map(|path| NixPathInfoItem {
-                    path: path.clone(),
-                    ..Default::default()
-                })
+                .map(|path| item(path, vec![]))
                 .collect(),
             roots: vec![root.clone()],
             runtime: vec![root.clone(), dep.clone()],
             probe: Some(probe.clone()),
             ..Default::default()
         };
-        c.paths[0].references.push(dep.clone());
+        c.paths[0] = item(&root, vec![dep.clone()]);
         c.validate_probe().unwrap();
         c.probe = Some(dep.clone());
         assert!(c.validate_probe().is_err());
         c.probe = Some(probe.clone());
-        c.paths[2].references.push(dep.clone());
+        c.paths[2] = item(&probe, vec![dep.clone()]);
         assert!(c.validate_probe().is_err());
-        c.paths[2].references.clear();
+        c.paths[2] = item(&probe, vec![]);
         let roots = ClosureEngine::extract_gc_roots(&[root.clone(), dep.clone(), probe.clone()]);
         c.validate_closure(&roots).unwrap();
-        c.paths.push(NixPathInfoItem {
-            path: tool.clone(),
-            ..Default::default()
-        });
+        c.paths.push(item(&tool, vec![]));
         assert!(c.validate_closure(&roots).is_err());
         let all = ClosureEngine::extract_gc_roots(&[root, dep, probe, tool]);
         c.validate_closure(&all).unwrap();
@@ -419,10 +492,7 @@ mod tests {
         let mut c = Capture {
             paths: [&dep, &probe]
                 .into_iter()
-                .map(|path| NixPathInfoItem {
-                    path: path.clone(),
-                    ..Default::default()
-                })
+                .map(|path| item(path, vec![]))
                 .collect(),
             probe: Some(probe.clone()),
             ..Default::default()

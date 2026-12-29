@@ -1,7 +1,37 @@
+//! 构建轮次不能与运行编号混用。
+//! ```compile_fail
+//! use nixcache_core::{RunAttempt, RunId};
+//! let run = RunId::try_from(7).unwrap();
+//! let attempt: RunAttempt = run;
+//! ```
+//!
+//! 已验证的条目只允许受控修改。
+//! ```compile_fail
+//! use nixcache_core::IndexEntry;
+//! fn invalidate(entry: &mut IndexEntry) { entry.nar_size = 0; }
+//! ```
+//!
+//! 不能绕过回执来源一致性校验。
+//! ```compile_fail
+//! use nixcache_core::{BuildReceipt, RunAttempt};
+//! fn retag(receipt: &mut BuildReceipt, attempt: RunAttempt) {
+//!     receipt.origin.run_attempt = attempt;
+//! }
+//! ```
+//!
+//! 账本草稿不具备写入资格。
+//! ```compile_fail
+//! use nixcache_core::{UploadLedger, UploadLedgerDraft};
+//! fn store(ledger: UploadLedgerDraft) -> UploadLedger { ledger }
+//! ```
 pub mod error;
 pub mod filter;
+#[cfg(test)]
+mod fixtures;
+mod identity;
 pub mod json;
 pub mod lookup;
+mod maps;
 pub mod metadata;
 pub mod narinfo;
 pub mod retention;
@@ -10,16 +40,24 @@ pub mod signature;
 pub mod timestamp;
 pub mod types;
 
-pub use error::{CoreError, NarInfoParseError, TypeError};
-pub use filter::{
-    CacheQueryResult, CacheSelector, CascadeMode, FilterPredicates, SelectionScope, SizeFilter,
-    SortBy, SortOrder, TimeFilter, evaluate_cache_query, matches_pattern,
+pub use error::{
+    CoreError, EntryError, IndexError, LedgerError, LimitTarget, NarInfoParseError, ReceiptError,
+    ShardError, TypeError, ValidationErrors,
 };
+pub use filter::{
+    CacheQueryResult, CacheSelector, CascadeMode, FilterPredicates, MatchReason, SelectionScope,
+    SizeFilter, SizeRange, SortBy, SortOrder, TimeFilter, TimeRange, evaluate_cache_query,
+    matches_pattern,
+};
+pub use identity::{JobId, OriginMetadata, RunAttempt, RunId, RunnerId};
 pub use lookup::{
     build_nar_lookup_map, extract_nar_basename, extract_store_hash, extract_store_hash_str,
 };
+pub use metadata::{
+    BuildIdentity, BuildIdentityFields, OfficialEvidence, OfficialEvidenceFields, SnapshotRetry,
+};
 pub use narinfo::NarInfo;
-pub use retention::UploadLedger;
+pub use retention::{FrozenAt, UploadLedger, UploadLedgerDraft};
 pub use sharding::{
     NIX_BASE32_ALPHABET, calculate_shard_id, calculate_shard_id_from_str, compute_merkle_root,
     compute_shard_merkle_hash, diff_shard_descriptors, nix_base32_char, nix_base32_val,
@@ -27,9 +65,10 @@ pub use sharding::{
     shard_id_to_prefix_bytes,
 };
 pub use types::{
-    BuildReceipt, CacheIndexRoot, IndexEntry, IndexValidationLimits, NUM_SHARDS, NarDigest,
-    NarInfoMeta, OriginMetadata, PathManifest, PathOutcome, RECEIPT_VERSION, SCHEMA_VERSION_V10,
-    ShardDataPayload, ShardDescriptor, StoreHash, SystemArch, validate_store_path,
+    BuildReceipt, CacheIndexRoot, IndexEntry, IndexEntryFields, IndexValidationLimits, NUM_SHARDS,
+    NarDigest, NarInfoFields, NarInfoMeta, PathManifest, PathOutcome, RECEIPT_VERSION,
+    SCHEMA_VERSION_V10, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch,
+    validate_store_path,
 };
 
 #[cfg(test)]
@@ -40,10 +79,12 @@ mod tests {
 
     use super::{
         BuildReceipt, CacheQueryResult, CacheSelector, CascadeMode, CoreError, FilterPredicates,
-        IndexEntry, NarDigest, NarInfo, NarInfoMeta, NarInfoParseError, OriginMetadata,
-        PathOutcome, RECEIPT_VERSION, SelectionScope, SizeFilter, StoreHash, SystemArch,
-        TimeFilter, TypeError, build_nar_lookup_map, evaluate_cache_query, extract_nar_basename,
-        extract_store_hash, extract_store_hash_str, matches_pattern, timestamp,
+        IndexEntry, NarDigest, NarInfo, NarInfoParseError, PathOutcome, RECEIPT_VERSION, RunId,
+        SelectionScope, SizeFilter, StoreHash, SystemArch, TimeFilter, TypeError,
+        build_nar_lookup_map, evaluate_cache_query, extract_nar_basename, extract_store_hash,
+        extract_store_hash_str,
+        fixtures::{fields, origin},
+        matches_pattern, timestamp,
     };
 
     fn test_digest(label: &str) -> NarDigest {
@@ -88,15 +129,18 @@ mod tests {
         assert_eq!(arch, arch_copy);
         assert_eq!(arch.as_str(), "x86_64-linux");
         assert_eq!(format!("{}", arch), "x86_64-linux");
-        assert_eq!(SystemArch::from("x86_64-linux"), SystemArch::X86_64Linux);
-        assert_eq!(SystemArch::from("custom-arch"), SystemArch::Unknown);
+        assert_eq!(
+            SystemArch::try_from("x86_64-linux").unwrap(),
+            SystemArch::X86_64Linux
+        );
+        assert!(SystemArch::try_from("custom-arch").is_err());
 
         // SystemArch VARIANTS and iteration
         assert!(SystemArch::VARIANTS.contains(&SystemArch::X86_64Linux));
         assert!(SystemArch::VARIANTS.contains(&SystemArch::Aarch64Linux));
         let all_systems: Vec<SystemArch> = SystemArch::all().collect();
         assert!(all_systems.contains(&SystemArch::X86_64Linux));
-        assert!(!all_systems.contains(&SystemArch::Unknown));
+        assert_eq!(all_systems.len(), SystemArch::VARIANTS.len());
 
         // SystemArch OCI platform mappings
         assert_eq!(arch.to_oci_platform_tuple(), ("linux", "amd64", None));
@@ -113,29 +157,26 @@ mod tests {
             ("linux", "arm", Some("v7"))
         );
         assert_eq!(
-            SystemArch::from_oci("linux", "amd64", None),
+            SystemArch::from_oci("linux", "amd64", None).unwrap(),
             SystemArch::X86_64Linux
         );
         assert_eq!(
-            SystemArch::from_oci("linux", "arm64", None),
+            SystemArch::from_oci("linux", "arm64", None).unwrap(),
             SystemArch::Aarch64Linux
         );
         assert_eq!(
-            SystemArch::from_oci("darwin", "arm64", None),
+            SystemArch::from_oci("darwin", "arm64", None).unwrap(),
             SystemArch::Aarch64Darwin
         );
         assert_eq!(
-            SystemArch::from_oci("linux", "arm", Some("v7")),
+            SystemArch::from_oci("linux", "arm", Some("v7")).unwrap(),
             SystemArch::Armv7lLinux
         );
-        assert_eq!(
-            SystemArch::from_oci("linux", "invalid_arch", None),
-            SystemArch::Unknown
-        );
+        assert!(SystemArch::from_oci("linux", "invalid_arch", None).is_err());
 
         // SystemArch detect_current returns a known arch on supported platforms
         let detected = SystemArch::detect_current();
-        assert!(detected.is_known());
+        assert!(detected.is_ok());
     }
 
     #[test]
@@ -216,40 +257,11 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         let hash2 = StoreHash::parse("g8f1kharg0fr38s1gqfik0a9ghf93qsi").unwrap();
 
         let mut entries = HashMap::new();
-        entries.insert(
-            hash1,
-            IndexEntry {
-                manifest: None,
-                name: "pkg1".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: "/nix/store/hash1-pkg1".to_string(),
-                    nar_basename: "pkg1.nar.xz".to_string(),
-                    ..Default::default()
-                },
-                nar_digest: test_digest("blob1"),
-                nar_size: 100,
-                added: "2026-08-29T10:00:00Z".to_string(),
-                origin: None,
-            },
-        );
-        entries.insert(
-            hash2,
-            IndexEntry {
-                manifest: None,
-                name: "pkg2".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: "/nix/store/hash2-pkg2".to_string(),
-                    nar_basename: "pkg2.nar.xz".to_string(),
-                    ..Default::default()
-                },
-                nar_digest: test_digest("blob2"),
-                nar_size: 200,
-                added: "2026-08-29T10:00:00Z".to_string(),
-                origin: None,
-            },
-        );
+        for (hash, name, blob) in [(hash1, "pkg1", "blob1"), (hash2, "pkg2", "blob2")] {
+            let mut input = fields(&hash, name);
+            input.nar_digest = test_digest(blob);
+            entries.insert(hash, IndexEntry::try_from(input).unwrap());
+        }
 
         let lookup = build_nar_lookup_map(&entries);
         assert_eq!(lookup.get("pkg1.nar.xz"), Some(&test_digest("blob1")));
@@ -265,13 +277,9 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
             "owner/repo".to_string(),
             "2026-08-29T10:00:00Z".to_string(),
             Some("pubkey".to_string()),
-            HashMap::new(),
+            HashMap::from([(h1.clone(), PathOutcome::Reused)]),
             vec![h1],
-            Some(OriginMetadata {
-                run_id: Some(12345),
-                job_id: Some("job1".to_string()),
-                ..Default::default()
-            }),
+            origin(12345, "job1"),
         )
         .expect("test receipt should be constructible");
         assert_eq!(receipt.version, RECEIPT_VERSION);
@@ -298,40 +306,15 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         let hash2 = StoreHash::parse("g8f1kharg0fr38s1gqfik0a9ghf93qsi").unwrap();
 
         let mut entries = HashMap::new();
-        entries.insert(
-            hash1.clone(),
-            IndexEntry {
-                manifest: None,
-                name: "rust-1.80".to_string(),
-                system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-rust-1.80", hash1),
-                    nar_basename: "rust-1.80.nar.xz".to_string(),
-                    ..Default::default()
-                },
-                nar_digest: test_digest("blob-rust"),
-                nar_size: 1000,
-                added: "2026-08-29T10:00:00Z".to_string(),
-                origin: None,
-            },
-        );
-        entries.insert(
-            hash2.clone(),
-            IndexEntry {
-                manifest: None,
-                name: "llvm-18".to_string(),
-                system: Some(SystemArch::Aarch64Linux),
-                narinfo_meta: NarInfoMeta {
-                    store_path: format!("/nix/store/{}-llvm-18", hash2),
-                    nar_basename: "llvm-18.nar.xz".to_string(),
-                    ..Default::default()
-                },
-                nar_digest: test_digest("blob-llvm"),
-                nar_size: 2000,
-                added: "2026-08-29T10:00:00Z".to_string(),
-                origin: None,
-            },
-        );
+        for (hash, name, system, size) in [
+            (&hash1, "rust-1.80", SystemArch::X86_64Linux, 1000),
+            (&hash2, "llvm-18", SystemArch::Aarch64Linux, 2000),
+        ] {
+            let mut input = fields(hash, name);
+            input.nar_size = size;
+            input.system = Some(system);
+            entries.insert(hash.clone(), IndexEntry::try_from(input).unwrap());
+        }
 
         let selector = CacheSelector::filtered(FilterPredicates {
             patterns: vec!["*rust*".to_string()],
@@ -362,8 +345,8 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
                 timestamp::parse("2026-08-01T00:00:00Z").unwrap(),
             )),
             size_filter: Some(SizeFilter::MinBytes(1024)),
-            origin_jobs: HashSet::from(["job-ci".to_string()]),
-            origin_runs: HashSet::from([9999]),
+            origin_jobs: HashSet::from(["job-ci".parse().unwrap()]),
+            origin_runs: HashSet::from([RunId::try_from(9999).unwrap()]),
         };
 
         assert!(!predicates.is_empty());
@@ -393,124 +376,39 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
 
     #[test]
     fn structured_origin_filters_are_exact_and_round_trip() {
-        let origin = OriginMetadata {
-            run_id: Some(12),
-            job_id: Some("job-a".to_string()),
-            ..Default::default()
-        };
-        let json = serde_json::to_string(&origin).expect("origin should serialize");
-        assert_eq!(
-            serde_json::from_str::<OriginMetadata>(&json).expect("origin should deserialize"),
-            origin
-        );
-        assert!(
-            serde_json::from_str::<OriginMetadata>(r#"{"run_id":null,"job_id":null}"#).is_err()
-        );
-        assert!(
-            OriginMetadata {
-                run_id: None,
-                job_id: None,
-                ..Default::default()
-            }
-            .validate_structure()
-            .is_err()
-        );
-        assert!(
-            OriginMetadata {
-                run_id: None,
-                job_id: Some(String::new()),
-                ..Default::default()
-            }
-            .validate_structure()
-            .is_err()
-        );
-
-        let hash_12 = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsw").unwrap();
-        let hash_112 = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsa").unwrap();
-        let make_entry = |hash: &StoreHash, origin: Option<OriginMetadata>| IndexEntry {
-            manifest: None,
-            name: "pkg".to_string(),
-            system: Some(SystemArch::X86_64Linux),
-            narinfo_meta: NarInfoMeta {
-                store_path: format!("/nix/store/{hash}-pkg"),
-                nar_basename: "pkg.nar.xz".to_string(),
-                nar_hash: "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
-                    .to_string(),
+        let hash = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsw").unwrap();
+        let source = origin(12, "job-a");
+        let mut input = fields(&hash, "pkg");
+        input.origin = Some(source.clone());
+        let entry = IndexEntry::try_from(input.clone()).unwrap();
+        input.origin = Some(origin(112, "job-a-extra"));
+        let other = IndexEntry::try_from(input).unwrap();
+        for predicates in [
+            FilterPredicates {
+                origin_runs: HashSet::from([source.run_id]),
                 ..Default::default()
             },
-            nar_digest: test_digest("origin-filter"),
-            nar_size: 100,
-            added: "2026-09-11T00:00:00Z".to_string(),
-            origin,
-        };
-        let entry_12 = make_entry(&hash_12, Some(origin.clone()));
-        let entry_112 = make_entry(
-            &hash_112,
-            Some(OriginMetadata {
-                run_id: Some(112),
-                job_id: Some("job-a-extra".to_string()),
+            FilterPredicates {
+                origin_jobs: HashSet::from([source.job_id.clone()]),
                 ..Default::default()
-            }),
-        );
-
-        let run_filter = FilterPredicates {
-            origin_runs: HashSet::from([12]),
-            ..Default::default()
-        };
-        assert!(run_filter.evaluate_entry(&hash_12, &entry_12).is_some());
-        assert!(run_filter.evaluate_entry(&hash_112, &entry_112).is_none());
-
-        let job_filter = FilterPredicates {
-            origin_jobs: HashSet::from(["job-a".to_string()]),
-            ..Default::default()
-        };
-        assert!(job_filter.evaluate_entry(&hash_12, &entry_12).is_some());
-        assert!(job_filter.evaluate_entry(&hash_112, &entry_112).is_none());
-
-        let mut entry_without_origin = serde_json::to_value(&entry_12).unwrap();
-        assert!(
-            entry_without_origin
-                .as_object_mut()
-                .expect("entry serializes as an object")
-                .remove("origin")
-                .is_some()
-        );
-        assert!(serde_json::from_value::<IndexEntry>(entry_without_origin).is_err());
-
+            },
+        ] {
+            assert!(predicates.evaluate_entry(&hash, &entry).is_some());
+            assert!(predicates.evaluate_entry(&hash, &other).is_none());
+        }
         let mismatch = BuildReceipt::new(
             SystemArch::X86_64Linux,
             "owner/repo".to_string(),
             "2026-09-11T00:00:00Z".to_string(),
             None,
-            HashMap::from([(hash_12.clone(), PathOutcome::Uploaded(Box::default()))]),
+            HashMap::from([(hash, PathOutcome::Uploaded(Box::new(other)))]),
             Vec::new(),
-            Some(origin),
+            source,
         );
         assert!(matches!(
             mismatch,
             Err(CoreError::ReceiptOriginMismatch { .. })
         ));
-
-        let receipt = BuildReceipt::new(
-            SystemArch::X86_64Linux,
-            "owner/repo".to_string(),
-            "2026-09-11T00:00:00Z".to_string(),
-            None,
-            HashMap::new(),
-            Vec::new(),
-            None,
-        )
-        .expect("empty receipt should be constructible");
-        let mut old_receipt = serde_json::to_value(&receipt).expect("receipt should serialize");
-        old_receipt["version"] = serde_json::Value::from(RECEIPT_VERSION - 1);
-        assert!(serde_json::from_value::<BuildReceipt>(old_receipt).is_err());
-
-        let mut receipt_without_origin = serde_json::to_value(&receipt).unwrap();
-        receipt_without_origin
-            .as_object_mut()
-            .expect("receipt serializes as an object")
-            .remove("origin");
-        assert!(serde_json::from_value::<BuildReceipt>(receipt_without_origin).is_err());
     }
 
     #[test]
@@ -524,11 +422,5 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
         let parse_err = NarInfoParseError::EmptyContent;
         let core_parse: CoreError = parse_err.into();
         assert!(matches!(core_parse, CoreError::NarInfoParse(_)));
-
-        let json_err = CoreError::Json("test error".to_string());
-        assert_eq!(
-            format!("{}", json_err),
-            "Serialization / Deserialization error: test error"
-        );
     }
 }

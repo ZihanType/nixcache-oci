@@ -38,10 +38,9 @@ impl CacheIndex {
 
     pub(super) async fn lookup(
         &self,
-        store_hash: &str,
+        store_hash: &StoreHash,
     ) -> Result<Option<IndexEntry>, ProxyIndexError> {
-        let hash = StoreHash::parse(store_hash).map_err(|_| ProxyIndexError::Integrity)?;
-        let result = self.live.lookup(hash, self.ttl).await;
+        let result = self.live.lookup(store_hash, self.ttl).await;
         if matches!(result, Err(ProxyIndexError::Isolated)) {
             return result;
         }
@@ -60,7 +59,7 @@ impl CacheIndex {
             return Ok(None);
         };
         Ok(self
-            .lookup(hash.as_str())
+            .lookup(hash)
             .await?
             .filter(|entry| entry.nar_basename() == name))
     }

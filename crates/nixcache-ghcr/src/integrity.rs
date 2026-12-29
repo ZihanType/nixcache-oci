@@ -1,13 +1,24 @@
+use crate::error::DescriptorError;
 use std::fmt;
 
 use http::HeaderValue;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::OciError;
 
 /// 严格的 OCI SHA-256 content digest。它与 Nix 的 `NarDigest` 有意分开。
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct ContentDigest(String);
+
+impl TryFrom<String> for ContentDigest {
+    type Error = OciError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw)
+    }
+}
 
 impl ContentDigest {
     pub fn parse(raw: &str) -> Result<Self, OciError> {
@@ -19,9 +30,7 @@ impl ContentDigest {
         if !valid {
             return Err(OciError::InvalidDescriptor {
                 target: raw.to_string(),
-                details:
-                    "expected canonical sha256: followed by 64 lowercase hexadecimal characters"
-                        .to_string(),
+                details: DescriptorError::Digest,
             });
         }
         Ok(Self(raw.to_string()))

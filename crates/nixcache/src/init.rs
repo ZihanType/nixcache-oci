@@ -11,7 +11,7 @@ use tokio::time::sleep;
 
 use crate::{
     error::BuilderError, inputs::Inputs, options::DEFAULT_BASELINE_TAG as BASELINE_TAG,
-    production::read_contents, retention::invalid,
+    production::read_contents, validation::InitializationError,
 };
 
 // GHCR 新建的包可能稍后才在 Packages API 可见。立即查询一次，再指数退避。
@@ -32,8 +32,8 @@ pub async fn check_private_package<T: OciTransport + Clone>(
 ) -> Result<(), BuilderError> {
     check_visibility(oci.repo(), oci.github()?.visibility().await?)?;
     if !oci.manifests().has_initial_marker().await? {
-        return Err(invalid(
-            "无法核实缓存包初始化标记，请核对目标并运行 nixcache init",
+        return Err(BuilderError::Initialization(
+            InitializationError::MissingMarker,
         ));
     }
     check_anonymous(oci).await
@@ -47,7 +47,7 @@ pub async fn check_scheduling<T: OciTransport + Clone>(
         Ok::<_, BuilderError>(oci.manifests().scheduling_enabled().await?)
     })?;
     if !enabled {
-        return Err(invalid("索引重建尚未验收，构建、发布、修复和回收已暂停"));
+        return Err(BuilderError::Initialization(InitializationError::Paused));
     }
     Ok(())
 }
@@ -60,21 +60,24 @@ pub async fn rebuilt_at<T: OciTransport + Clone>(
         .indexes()
         .get_image_manifest(BASELINE_TAG)
         .await?
-        .ok_or_else(|| invalid("缺少生产清单"))?;
-    let ledger = oci
-        .retention()
-        .read_ledger(&manifest)
-        .await?
-        .ok_or_else(|| invalid("缺少生产账本"))?;
-    Ok(ledger.rebuilt_at)
+        .ok_or(BuilderError::Initialization(
+            InitializationError::MissingProduction,
+        ))?;
+    let ledger =
+        oci.retention()
+            .read_ledger(&manifest)
+            .await?
+            .ok_or(BuilderError::Initialization(
+                InitializationError::MissingLedger,
+            ))?;
+    Ok(ledger.into_draft().rebuilt_at)
 }
 
 async fn check_anonymous<T: OciTransport + Clone>(oci: &OciClient<T>) -> Result<(), BuilderError> {
-    if !matches!(
-        oci.manifests().anonymous_pull_denied(MARKER).await,
-        Ok(true)
-    ) {
-        return Err(invalid("无法确认 GHCR 已拒绝匿名拉取，停止访问"));
+    if !oci.manifests().anonymous_pull_denied(MARKER).await? {
+        return Err(BuilderError::Initialization(
+            InitializationError::AnonymousAccess,
+        ));
     }
     Ok(())
 }
@@ -97,7 +100,7 @@ pub async fn initialize_cache(
                 .await?
                 .is_none_or(|rows| !rows.is_empty())
             {
-                return Err(invalid("已有版本且缺少初始化标记，请核对缓存包和切换步骤"));
+                return Err(BuilderError::Initialization(InitializationError::Nonempty));
             }
         }
         manifests.write_initial_marker().await?;
@@ -109,7 +112,9 @@ pub async fn initialize_cache(
             }
         }
         if !manifests.has_initial_marker().await? {
-            return Err(invalid("无法核实新写入的缓存包初始化标记"));
+            return Err(BuilderError::Initialization(
+                InitializationError::MarkerWrite,
+            ));
         }
     }
     check_visibility(repo, visibility)?;
@@ -134,18 +139,24 @@ pub async fn initialize_cache(
         let rows = api
             .version_page(1)
             .await?
-            .ok_or_else(|| invalid("无法核实空缓存包"))?;
+            .ok_or(BuilderError::Initialization(
+                InitializationError::EmptyUnverified,
+            ))?;
         if rows.is_empty() {
             continue;
         }
-        if rows.len() != 1 || rows[0].name != marker {
-            return Err(invalid("缓存包中已有其他版本，不能重置生产索引"));
+        if rows.len() != 1 || rows[0].as_str() != marker {
+            return Err(BuilderError::Initialization(
+                InitializationError::OtherVersions,
+            ));
         }
         verified = true;
         break;
     }
     if !verified {
-        return Err(invalid("无法核实初始化标记版本"));
+        return Err(BuilderError::Initialization(
+            InitializationError::MarkerVersion,
+        ));
     }
     let ledger = oci
         .retention()
@@ -153,12 +164,14 @@ pub async fn initialize_cache(
             oci.repo().into(),
             oci.authority().into(),
             UtcDateTime::now(),
-        ))
+        )?)
         .await?;
-    let root = CacheIndexRoot::new(oci.repo(), oci.authority());
+    let root = CacheIndexRoot::new(oci.repo(), oci.authority())?;
     let body = indexes.prepare(BASELINE_TAG, &root, &ledger).await?;
     if !indexes.create(BASELINE_TAG, &body).await? {
-        return Err(invalid("生产入口已被其他任务初始化"));
+        return Err(BuilderError::Initialization(
+            InitializationError::Concurrent,
+        ));
     }
     println!("已初始化私有缓存包 {repo}/nix-cache。");
     Ok(())

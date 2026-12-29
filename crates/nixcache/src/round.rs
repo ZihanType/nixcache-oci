@@ -1,15 +1,56 @@
 //! 先验证各平台的独立回执，再对全部有效路径作一次不可拆分的合并。
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    error::Error,
     path::{Path, PathBuf},
     result,
 };
 
+use crate::workflow::{Failure, WorkflowError};
 use clap::Subcommand;
-use futures_util::{StreamExt, TryStreamExt, stream};
+use nixcache_core::NarDigest;
+use nixcache_ghcr::OciError;
+use std::fmt;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+enum ReadError {
+    #[error("原回执受控清单缺失 {0}")]
+    MissingManifest(StoreHash),
+    #[error("受控清单读取失败 {0}，{1}")]
+    Manifest(StoreHash, #[source] OciError),
+    #[error("正文读取失败 {0}，{1}")]
+    Body(NarDigest, #[source] OciError),
+    #[error("正文 {digest} 预期 {expected} 字节，实际 {actual:?}")]
+    BodySize {
+        digest: NarDigest,
+        expected: u64,
+        actual: Option<u64>,
+    },
+}
+#[derive(Debug, Error)]
+pub struct ReadErrors {
+    first: Box<ReadError>,
+    rest: Vec<ReadError>,
+}
+impl fmt::Display for ReadErrors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.first)?;
+        for e in &self.rest {
+            write!(
+                f,
+                "
+{e}"
+            )?;
+        }
+        Ok(())
+    }
+}
+
+use futures_util::{StreamExt, stream};
 use nixcache_core::json::{from_slice, from_str};
-use nixcache_core::{StoreHash, SystemArch, retention::Isolation, timestamp, validate_store_path};
+use nixcache_core::{
+    RunAttempt, RunId, StoreHash, SystemArch, retention::Isolation, timestamp, validate_store_path,
+};
 use nixcache_ghcr::{ContentDigest, OciClient, ReqwestTransport, create_tokio_reqwest_client};
 use serde::{Deserialize, Serialize};
 use serde_json::to_vec;
@@ -26,7 +67,7 @@ use crate::{
     snapshot::{Reason, cache::official_archives},
 };
 
-type Result<T> = result::Result<T, Box<dyn Error>>;
+type Result<T> = result::Result<T, WorkflowError>;
 type Registry = OciClient<ReqwestTransport>;
 // 核实归档只取默认 16 路 OCI 缓冲读取预算的一半，预留同量余地给并发读取与核对。
 pub(crate) const VERIFY_CONCURRENCY: usize = 8;
@@ -38,7 +79,7 @@ pub enum Publication {
         #[arg(long)]
         receipts_dir: PathBuf,
         #[arg(long)]
-        round: u64,
+        round: RunAttempt,
         #[arg(long)]
         reason: Reason,
         #[command(flatten)]
@@ -49,7 +90,7 @@ pub enum Publication {
         #[arg(long)]
         input: PathBuf,
         #[arg(long)]
-        round: u64,
+        round: RunAttempt,
         #[command(flatten)]
         target: ReadArgs,
     },
@@ -58,7 +99,7 @@ pub enum Publication {
         #[arg(long)]
         input: PathBuf,
         #[arg(long)]
-        round: u64,
+        round: RunAttempt,
         #[command(flatten)]
         target: ReadArgs,
     },
@@ -67,7 +108,7 @@ pub enum Publication {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FrozenReceipt {
-    pub(crate) attempt: u64,
+    pub(crate) attempt: RunAttempt,
     pub(crate) body: String,
     pub(crate) digest: String,
 }
@@ -76,11 +117,19 @@ pub(crate) struct FrozenReceipt {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Round {
     pub(crate) repo: String,
-    pub(crate) run: u64,
-    pub(crate) attempt: u64,
+    pub(crate) run: RunId,
+    pub(crate) attempt: RunAttempt,
     pub(crate) input: String,
-    pub(crate) receipts: BTreeMap<String, FrozenReceipt>,
-    pub(crate) failed: bool,
+    pub(crate) receipts: BTreeMap<SystemArch, FrozenReceipt>,
+    pub(crate) rejected: BTreeMap<SystemArch, Rejection>,
+}
+
+/// 仅保存在加密计划内。公开验收统计只使用是否排除了回执这一事实。
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum Rejection {
+    Isolated,
+    Receipt { category: Failure, detail: String },
 }
 
 /// 计划和发布记录使用不同的认证用途，正文逐字节相同。
@@ -89,36 +138,44 @@ pub(crate) struct Round {
 pub(crate) struct Plan {
     pub(crate) round: Round,
     pub(crate) prepared: Prepared,
-    pub(crate) expected: BTreeSet<String>,
-    pub(crate) selection: BTreeMap<String, u64>,
+    pub(crate) expected: BTreeSet<SystemArch>,
+    pub(crate) selection: BTreeMap<SystemArch, RunAttempt>,
     pub(crate) source_ref: Option<String>,
     pub(crate) reason: Reason,
     pub(crate) official: BTreeMap<StoreHash, String>,
-    publisher: u64,
+    publisher: RunAttempt,
 }
 
 pub(crate) fn digest(body: &str) -> String {
     ContentDigest::from_bytes(body.as_bytes()).to_string()
 }
 
-fn selection(ctx: &Inputs, round: u64) -> Result<(BTreeSet<String>, BTreeMap<String, u64>)> {
-    let systems = ctx.expect_systems.as_deref().ok_or("缺少预期平台")?;
+fn selection(
+    ctx: &Inputs,
+    round: RunAttempt,
+) -> Result<(BTreeSet<SystemArch>, BTreeMap<SystemArch, RunAttempt>)> {
+    let systems = ctx
+        .expect_systems
+        .as_deref()
+        .ok_or(WorkflowError::MissingPlatforms)?;
     let mut expected = BTreeSet::new();
     for system in systems.split(',') {
-        if SystemArch::parse_strict(system)?.as_str() != system
-            || !expected.insert(system.to_owned())
-        {
-            return Err("无效或重复平台".into());
+        let arch = SystemArch::parse_strict(system)?;
+        if arch.as_str() != system || !expected.insert(arch) {
+            return Err(WorkflowError::DuplicatePlatform);
         }
     }
-    let attempts: BTreeMap<String, u64> =
-        from_str(ctx.receipt_attempts.as_deref().ok_or("缺少回执来源")?)?;
+    let attempts: BTreeMap<SystemArch, RunAttempt> = from_str(
+        ctx.receipt_attempts
+            .as_deref()
+            .ok_or(WorkflowError::MissingSources)?,
+    )?;
     if attempts.is_empty()
         || attempts
             .iter()
-            .any(|(name, n)| !expected.contains(name) || *n == 0 || *n > round)
+            .any(|(name, n)| !expected.contains(name) || *n > round)
     {
-        return Err("缺少有效回执来源".into());
+        return Err(WorkflowError::SourceSelection);
     }
     Ok((expected, attempts))
 }
@@ -132,8 +189,8 @@ impl Round {
 
     pub(crate) fn submission(
         &self,
-        system: &str,
-        attempt: u64,
+        system: &SystemArch,
+        attempt: RunAttempt,
         body: &str,
         key: &str,
     ) -> Result<Submission> {
@@ -141,23 +198,22 @@ impl Round {
         submission.validate(key)?;
         let capture = &submission.capture;
         let receipt = &submission.receipt;
-        let origin = receipt.origin.as_ref().ok_or("缺少来源")?;
+        let origin = &receipt.origin;
         if receipt.repo != self.repo
-            || receipt.system.as_str() != system
+            || receipt.system != *system
             || capture.input.as_ref() != Some(&self.input)
             || capture.attempt != Some(attempt)
-            || origin.run_attempt != Some(attempt)
-            || origin.run_id != Some(self.run)
-            || attempt == 0
+            || origin.run_attempt != attempt
+            || origin.run_id != self.run
             || attempt > self.attempt
             || capture.probe.is_none()
             || capture.private.values().any(|candidate| {
                 candidate.staged
                     && (candidate.entry.system != Some(receipt.system)
-                        || candidate.entry.origin != receipt.origin)
+                        || candidate.entry.origin.as_ref() != Some(&receipt.origin))
             })
         {
-            return Err("回执来源、范围或平台不符".into());
+            return Err(WorkflowError::ReceiptIdentity);
         }
         Ok(submission)
     }
@@ -166,26 +222,27 @@ impl Round {
         &self,
         session: &Run<'_>,
         dir: &Path,
-        system: &str,
-        attempt: u64,
+        system: &SystemArch,
+        attempt: RunAttempt,
         oci: &Registry,
         production: &Production,
     ) -> Result<(String, Submission)> {
         let key = session.inputs.public_key()?;
         let path = dir.join(format!("receipt-{system}.enc"));
-        let body = open_receipt(session, &path, system, attempt, &self.input)?;
+        let body = open_receipt(session, &path, *system, attempt, &self.input)?;
         let submission = self.submission(system, attempt, &body, key)?;
-        let issued = timestamp::parse(&submission.receipt.timestamp).ok_or("无效回执时间")?;
+        let issued =
+            timestamp::parse(&submission.receipt.timestamp).ok_or(WorkflowError::Timestamp)?;
         let now = UtcDateTime::now();
         if now < issued || now - issued >= Duration::days(2) {
-            return Err("回执已过期".into());
+            return Err(WorkflowError::Expired);
         }
         let private = &submission.capture.private;
         for (hash, candidate) in private {
             if oci.paths().verify(&candidate.entry, key)? != *hash
                 || (!candidate.staged && !production.entries.contains_key(hash))
             {
-                return Err("受控清单不符".into());
+                return Err(WorkflowError::Manifest);
             }
         }
         if attempt != session.attempt()? {
@@ -193,17 +250,20 @@ impl Round {
             let mut blobs = HashMap::new();
             for candidate in private.values() {
                 let entry = &candidate.entry;
-                let size = entry.narinfo_meta.file_size.ok_or("缺少压缩大小")?;
+                let size = entry
+                    .narinfo_meta
+                    .file_size
+                    .ok_or(WorkflowError::MissingSize)?;
                 if blobs
                     .insert(&entry.nar_digest, size)
                     .is_some_and(|prior| prior != size)
                 {
-                    return Err("共享归档大小冲突".into());
+                    return Err(WorkflowError::SharedSize);
                 }
             }
-            stream::iter(private)
+            let manifests = stream::iter(private)
                 .map(|(hash, candidate)| async move {
-                    if !oci
+                    match oci
                         .paths()
                         .present(
                             hash,
@@ -211,25 +271,39 @@ impl Round {
                             &candidate.manifest_digest,
                             key,
                         )
-                        .await?
+                        .await
                     {
-                        return Err("原回执受控清单缺失".into());
+                        Ok(true) => None,
+                        Ok(false) => Some(ReadError::MissingManifest(hash.clone())),
+                        Err(error) => Some(ReadError::Manifest(hash.clone(), error)),
                     }
-                    Ok::<_, Box<dyn Error>>(())
                 })
                 .buffer_unordered(VERIFY_CONCURRENCY)
-                .try_collect::<Vec<_>>()
-                .await?;
-            stream::iter(blobs)
-                .map(|(digest, size)| async move {
-                    if oci.blobs().head_size(digest.as_str()).await? != Some(size) {
-                        return Err("原回执正文缺失或大小不符".into());
+                .collect::<Vec<_>>()
+                .await;
+            let bodies = stream::iter(blobs)
+                .map(|(digest, expected)| async move {
+                    match oci.blobs().head_size(digest.as_str()).await {
+                        Ok(Some(actual)) if expected == actual => None,
+                        Ok(actual) => Some(ReadError::BodySize {
+                            digest: digest.clone(),
+                            expected,
+                            actual,
+                        }),
+                        Err(error) => Some(ReadError::Body(digest.clone(), error)),
                     }
-                    Ok::<_, Box<dyn Error>>(())
                 })
                 .buffer_unordered(VERIFY_CONCURRENCY)
-                .try_collect::<Vec<_>>()
-                .await?;
+                .collect::<Vec<_>>()
+                .await;
+            let mut failures = manifests.into_iter().chain(bodies).flatten();
+            if let Some(first) = failures.next() {
+                return Err(ReadErrors {
+                    first: Box::new(first),
+                    rest: failures.collect(),
+                }
+                .into());
+            }
         }
         Ok((body, submission))
     }
@@ -239,7 +313,7 @@ async fn prepare(
     oci: &Registry,
     session: &Run<'_>,
     dir: &Path,
-    attempt: u64,
+    attempt: RunAttempt,
     reason: Reason,
     key: &str,
 ) -> Result<Plan> {
@@ -248,12 +322,12 @@ async fn prepare(
         run: session.id()?,
         repo: oci.repo().into(),
         attempt,
-        input: session.inputs.input()?.ok_or("缺少输入文件")?,
+        input: session.inputs.input()?.ok_or(WorkflowError::MissingInput)?,
         receipts: BTreeMap::new(),
-        failed: false,
+        rejected: BTreeMap::new(),
     };
     if round.input.trim().is_empty() {
-        return Err("构建输入为空".into());
+        return Err(WorkflowError::EmptyInput);
     }
     let production = Production::load(oci, key, None).await?;
     let mut probes = HashSet::new();
@@ -264,13 +338,22 @@ async fn prepare(
     let mut runtime = BTreeSet::new();
     let mut received = Vec::new();
     for (system, &source) in &selection {
-        let Ok((body, submission)) = round
+        let (body, submission) = match round
             .receive(session, dir, system, source, oci, &production)
             .await
-        else {
-            round.failed = true;
-            eprintln!("{system} 回执缺失或核验失败，已排除此平台");
-            continue;
+        {
+            Ok(value) => value,
+            Err(error) => {
+                round.rejected.insert(
+                    *system,
+                    Rejection::Receipt {
+                        category: Failure::from(&error),
+                        detail: error.to_string(),
+                    },
+                );
+                eprintln!("{system} 回执缺失或核验失败，已排除此平台");
+                continue;
+            }
         };
         // 先检查所有有效回执的内容。隔离不能掩盖同一路径的冲突。
         for item in &submission.capture.paths {
@@ -287,7 +370,7 @@ async fn prepare(
                     .get(&hash)
                     .is_some_and(|proof| proof.fingerprint != message)
             {
-                return Err("生产内容与回执冲突".into());
+                return Err(WorkflowError::PublicationConflict);
             }
         }
         received.push((system, source, body, submission));
@@ -296,7 +379,7 @@ async fn prepare(
     received.sort_by_key(|(_, source, _, _)| *source != attempt);
     let mut remaining = None;
     for (system, source, body, submission) in received {
-        let capture = submission.capture;
+        let capture = submission.into_capture();
         if source != attempt {
             if remaining.is_none() {
                 remaining = Some(remaining_isolation(&production, &uploads)?);
@@ -306,13 +389,13 @@ async fn prepare(
                     validate_store_path(&item.path).is_ok_and(|hash| hidden.contains(&hash))
                 })
             {
-                round.failed = true;
+                round.rejected.insert(*system, Rejection::Isolated);
                 eprintln!("{system} 原回执包含仍隔离的路径，已排除此平台");
                 continue;
             }
         }
-        if !probes.insert(capture.probe.ok_or("缺少探针")?) {
-            return Err("验收探针重复".into());
+        if !probes.insert(capture.probe.ok_or(WorkflowError::MissingProbe)?) {
+            return Err(WorkflowError::DuplicateProbe);
         }
         for path in capture.runtime {
             runtime.insert(validate_store_path(&path)?);
@@ -325,7 +408,7 @@ async fn prepare(
             if !capture.private.contains_key(&hash) {
                 proofs.insert(
                     hash.clone(),
-                    official::local(&item, &incoming[&hash]).ok_or("缺少官方证明")?,
+                    official::local(&item, &incoming[&hash]).ok_or(WorkflowError::OfficialProof)?,
                 );
             }
         }
@@ -339,13 +422,13 @@ async fn prepare(
                         .entry
                         .narinfo_meta
                         .file_size
-                        .ok_or("缺少压缩大小")?,
+                        .ok_or(WorkflowError::MissingSize)?,
                     index_entry: candidate.entry,
                 });
             }
         }
         round.receipts.insert(
-            system.clone(),
+            *system,
             FrozenReceipt {
                 attempt: source,
                 digest: digest(&body),
@@ -354,7 +437,7 @@ async fn prepare(
         );
     }
     if !round.has_current_receipt() {
-        return Err("本轮缺少有效新回执，保留原快照".into());
+        return Err(WorkflowError::NoReceipts(round.rejected));
     }
     let reason = if production.entries.is_empty() && !reason.full() {
         Reason::Bootstrap
@@ -420,9 +503,9 @@ async fn execute(operation: Publication, ctx: &Inputs) -> Result<()> {
         | Publication::Commit { round, target, .. }
         | Publication::Recover { round, target, .. } => (*round, target),
     };
-    let current = ctx.run_attempt.ok_or("缺少当前尝试")?;
-    if !in_actions() || round == 0 || round > current {
-        return Err("发布环境或构建轮次不符".into());
+    let current = ctx.run_attempt.ok_or(WorkflowError::NoAttempt)?;
+    if !in_actions() || round > current {
+        return Err(WorkflowError::Environment);
     }
     let (repo, registry, credentials) = target.oci.authenticated(&target.auth)?;
     let session = &Run::new(ctx, target.oci.repo.clone(), None)?;
@@ -461,7 +544,7 @@ async fn execute(operation: Publication, ctx: &Inputs) -> Result<()> {
                     expected != plan.expected || selected != plan.selection
                 }
             {
-                return Err("发布计划与本次运行不符".into());
+                return Err(WorkflowError::PlanIdentity);
             }
             plan.validate(session).await?;
             // 即使提交请求的响应丢失，也只允许按计划摘要读取原字节，绝不重放 PUT。
@@ -470,16 +553,16 @@ async fn execute(operation: Publication, ctx: &Inputs) -> Result<()> {
                 let Some((body, actual)) =
                     oci.manifests().get_with_digest(&prepared.digest).await?
                 else {
-                    return Err("无法确认原清单已提交，禁止重新发布".into());
+                    return Err(WorkflowError::UnconfirmedCommit);
                 };
                 if actual != prepared.digest || body != prepared.body {
-                    return Err("原清单内容不符".into());
+                    return Err(WorkflowError::CommitContent);
                 }
                 let digest = ContentDigest::parse(&actual)?;
                 let published = Production::load(&oci, &key, Some(&digest)).await?;
                 for (hash, entry) in &prepared.selected {
                     if published.entries.get(hash).map(AsRef::as_ref) != Some(entry) {
-                        return Err("原清单所选归档不符".into());
+                        return Err(WorkflowError::SelectedArchive);
                     }
                 }
             }
@@ -490,7 +573,26 @@ async fn execute(operation: Publication, ctx: &Inputs) -> Result<()> {
 }
 
 pub async fn run(operation: Publication, ctx: &Inputs) -> Result<()> {
-    execute(operation, ctx)
-        .await
-        .map_err(|_| "无法核实发布计划、回执或生产快照，已停止发布".into())
+    execute(operation, ctx).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nixcache_core::json::JsonError;
+
+    #[test]
+    fn repeated_receipt_origin_is_rejected_before_selection() {
+        for later in [1, 2] {
+            let ctx = Inputs {
+                expect_systems: Some("x86_64-linux".into()),
+                receipt_attempts: Some(format!(r#"{{"x86_64-linux":1,"x86_64-linux":{later}}}"#)),
+                ..Default::default()
+            };
+            assert!(matches!(
+                selection(&ctx, 2.try_into().unwrap()),
+                Err(WorkflowError::Decode(JsonError::DuplicateKey(_)))
+            ));
+        }
+    }
 }

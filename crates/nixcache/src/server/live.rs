@@ -1,4 +1,5 @@
 //! 启动时冻结覆盖率基线。新快照的索引、账本和签名全都核实后才一次替换当前视图。
+use crate::nix::diagnostic::{Decision, Stage};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex as BlockingMutex},
@@ -12,7 +13,6 @@ use tokio::sync::Mutex;
 
 use super::{error::ProxyIndexError, health::ReadHealth, personal::check_package};
 use crate::{
-    BuilderError,
     nix::{diagnostic::Cause, exporter::ExportPhase},
     production::{Entries, Production, Proofs},
 };
@@ -41,13 +41,6 @@ pub(super) struct LiveIndex {
     sync: Mutex<()>,
     pub(super) build_health: Option<ReadHealth>,
     downloads: Option<BlockingMutex<HashMap<StoreHash, IndexEntry>>>,
-}
-
-fn read_error(error: &BuilderError) -> ProxyIndexError {
-    match error {
-        BuilderError::Oci(error) => ProxyIndexError::from_read(error),
-        _ => ProxyIndexError::Integrity,
-    }
 }
 
 impl LiveIndex {
@@ -118,7 +111,7 @@ impl LiveIndex {
         check_package(&client).await?;
         let snapshot = Production::load(&client, &key, pinned.as_ref())
             .await
-            .map_err(|error| read_error(&error))?;
+            .map_err(|error| ProxyIndexError::from_project(&error))?;
         let digest = snapshot.digest().to_owned();
         let (entries, proofs, isolated) = snapshot.into_views();
         Ok(Self::new(
@@ -201,7 +194,7 @@ impl LiveIndex {
             check_package(client).await?;
             // 在合并并发刷新、对外简化错误之前记录实际请求及原始错误链。
             let failures = self.build_health.as_ref().and_then(|h| h.failures.as_ref());
-            let observed = failures.map(|f| f.observe(client, "indexRefresh", phase, 0, ""));
+            let observed = failures.map(|f| f.observe(client, Stage::IndexRefresh, phase, 0, ""));
             Production::load(
                 observed.as_ref().unwrap_or(client),
                 &self.key,
@@ -209,10 +202,11 @@ impl LiveIndex {
             )
             .await
             .map_err(|error| {
-                let outer = read_error(&error);
+                let outer = ProxyIndexError::from_project(&error);
                 if let Some(failures) = failures {
-                    let cause = Cause::project("indexRefresh", &error).context(outer.variant());
-                    failures.record(phase, 0, "failed", cause, "");
+                    let cause =
+                        Cause::project(Stage::IndexRefresh, &error).context(outer.variant());
+                    failures.record(phase, 0, Decision::Failed, cause, "");
                 }
                 outer
             })
@@ -266,15 +260,15 @@ impl LiveIndex {
 
     pub(super) async fn lookup(
         &self,
-        hash: StoreHash,
+        hash: &StoreHash,
         ttl: Duration,
     ) -> Result<Option<IndexEntry>, ProxyIndexError> {
         self.ensure_current(ttl).await?;
         let state = self.current.load();
         state.status?;
-        if state.isolated.contains(&hash) {
+        if state.isolated.contains(hash) {
             return Err(ProxyIndexError::Isolated);
         }
-        Ok(state.entries.get(&hash).map(|e| e.as_ref().clone()))
+        Ok(state.entries.get(hash).map(|e| e.as_ref().clone()))
     }
 }

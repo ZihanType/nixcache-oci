@@ -319,11 +319,16 @@ impl OciTransport for MockRouterTransport {
             });
             tags.sort();
             tags.dedup();
-            let json = serde_json::json!({
-                "name": "nix-cache",
-                "tags": tags,
-            });
-            let bytes = Bytes::from(serde_json::to_vec(&json).unwrap_or_default());
+            #[derive(serde::Serialize)]
+            struct TagsResponse {
+                name: &'static str,
+                tags: Vec<String>,
+            }
+            let json = TagsResponse {
+                name: "nix-cache",
+                tags,
+            };
+            let bytes = Bytes::from(serde_json::to_vec(&json).expect("字符串列表可编码"));
             let body = collect_limited(
                 url,
                 max_bytes,

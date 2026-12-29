@@ -1,0 +1,206 @@
+//! 盘点失败逐项写入加密附件，公开摘要只保留固定原因。
+use nixcache_ghcr::{OciError, TransportError};
+use serde::{Serialize, Serializer};
+use thiserror::Error;
+
+use crate::BuilderError;
+
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Reason {
+    #[error("扫描期间索引或包版本变化")]
+    Changed,
+    #[error("无法复核生产索引或包版本首页")]
+    Recheck,
+    #[error("已达到统计读取预算")]
+    Budget,
+    #[error("同一摘要的大小声明不一致")]
+    Conflict,
+    #[error("对象保存大小无法核实")]
+    Unverified,
+    #[error("对象不存在")]
+    Absent,
+    #[error("元数据读取或校验失败")]
+    Invalid,
+    #[error("生产快照不可读")]
+    Snapshot,
+    #[error("包版本未完整枚举")]
+    Enumeration,
+    #[error("达到包版本统计上限")]
+    Limit,
+    #[error("清单不可读")]
+    Unreadable,
+}
+
+impl Serialize for Reason {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Operation {
+    Consistency,
+    Budget,
+    Size,
+    #[serde(rename = "HEAD")]
+    Head,
+    Manifest,
+    Inventory,
+    Versions,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Phase {
+    Production,
+    History,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Stage {
+    Response,
+    Redirect,
+    Transport,
+    Digest,
+    SizeLimit,
+    Validation,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Failure {
+    phase: Phase,
+    pub(super) reason: Reason,
+    operation: Operation,
+    reference: String,
+    current: bool,
+    stage: Stage,
+    status: Option<u16>,
+    attempts: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actual: Option<String>,
+    // 原始错误含任意外部文本，留给本地调用方，不直接序列化。
+    #[serde(skip)]
+    pub source: Option<Box<BuilderError>>,
+}
+
+impl Failure {
+    pub(super) fn new(
+        reason: Reason,
+        operation: Operation,
+        reference: &str,
+        current: bool,
+        source: Option<BuilderError>,
+    ) -> Self {
+        let mut failure = Self {
+            reason,
+            operation,
+            reference: reference.into(),
+            current,
+            phase: if current {
+                Phase::Production
+            } else {
+                Phase::History
+            },
+            stage: Stage::Validation,
+            status: None,
+            attempts: None,
+            expected: None,
+            actual: None,
+            source: None,
+        };
+        if let Some(BuilderError::Oci(e)) = &source {
+            failure.describe(e);
+        }
+        failure.source = source.map(Box::new);
+        failure
+    }
+
+    pub(super) fn difference(mut self, expected: String, actual: String) -> Self {
+        self.expected = Some(expected);
+        self.actual = Some(actual);
+        self
+    }
+
+    fn response(&mut self, status: u16, attempts: u8) {
+        self.stage = Stage::Response;
+        self.status = Some(status);
+        self.attempts = Some(attempts);
+    }
+
+    fn describe(&mut self, error: &OciError) {
+        use OciError::*;
+        match error {
+            Transport(e) => match e {
+                TransportError::RequestBudgetExhausted => {
+                    self.reason = Reason::Budget;
+                    self.operation = Operation::Budget;
+                    self.stage = Stage::Transport;
+                }
+                TransportError::HttpStatus { status, .. } => self.response(status.as_u16(), 3),
+                TransportError::InvalidUri { .. } => self.stage = Stage::Redirect,
+                TransportError::Io(_)
+                | TransportError::ConnectionFailed { .. }
+                | TransportError::Timeout { .. }
+                | TransportError::HeaderParse { .. }
+                | TransportError::ResponseTooLarge { .. } => self.stage = Stage::Transport,
+            },
+            BlobCheckFailed(s)
+            | BlobDownloadFailed(s)
+            | ManifestFetchFailed(s)
+            | DeletionFailed { status: s, .. }
+            | BlobUploadFailed(s)
+            | ManifestPushFailed(s)
+            | AuthenticationFailed { status: s, .. } => self.response(s.as_u16(), 1),
+            BlobNotFound { .. } => self.response(404, 1),
+            DigestMismatch {
+                expected, actual, ..
+            }
+            | HeaderDigestMismatch {
+                expected,
+                header: actual,
+                ..
+            } => {
+                self.stage = Stage::Digest;
+                self.expected = Some(expected.clone());
+                self.actual = Some(actual.clone());
+            }
+            SizeLimitExceeded {
+                limit: expected,
+                actual,
+                ..
+            }
+            | SizeMismatch {
+                expected, actual, ..
+            } => {
+                self.stage = Stage::SizeLimit;
+                self.expected = Some(expected.to_string());
+                self.actual = Some(actual.to_string());
+            }
+            InvalidEndpoint(_)
+            | InvalidDescriptor { .. }
+            | AuthChallengeInvalid { .. }
+            | AuthenticationNotReplayable { .. }
+            | DeletionDiscoveryFailed { .. }
+            | DeletionVerificationFailed { .. }
+            | PaginationFailed { .. }
+            | InvalidRegistry
+            | InvalidRepository
+            | PackageUnverified(_)
+            | InsufficientPermission { .. }
+            | IndexNotVisible { .. }
+            | UploadDigestUnavailable
+            | UploadLocationMissing
+            | UnsupportedMediaType(_)
+            | InvalidUtf8Manifest(_)
+            | Token(_)
+            | Compression(_)
+            | Core(_)
+            | Json(_)
+            | Io(_) => self.stage = Stage::Validation,
+        }
+    }
+}

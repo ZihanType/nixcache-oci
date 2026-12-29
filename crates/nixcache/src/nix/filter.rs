@@ -1,4 +1,6 @@
-use std::path::Path;
+use crate::NixExecError;
+use nixcache_core::signature::nix32;
+use std::{ops::Deref, path::Path};
 
 use nixcache_core::{StoreHash, validate_store_path};
 use serde::{Deserialize, Serialize};
@@ -6,7 +8,7 @@ use serde::{Deserialize, Serialize};
 /// 强类型单个 Nix Store Path 的元数据解析结构 (零动态 DOM 分配)
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct NixPathInfoItem {
+pub struct NixPathInfoFields {
     /// 完整 store path，例如 `/nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1`
     #[serde(default)]
     pub path: String,
@@ -40,7 +42,41 @@ pub struct NixPathInfoItem {
     pub registration_time: Option<u64>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(try_from = "NixPathInfoFields")]
+pub struct NixPathInfoItem(NixPathInfoFields);
+impl TryFrom<NixPathInfoFields> for NixPathInfoItem {
+    type Error = NixExecError;
+    fn try_from(fields: NixPathInfoFields) -> Result<Self, Self::Error> {
+        validate_store_path(&fields.path)?;
+        for reference in &fields.references {
+            validate_store_path(reference)?;
+        }
+        if fields.nar_size == 0 {
+            return Err(NixExecError::MissingSize(fields.path));
+        }
+        if nix32(&fields.nar_hash).is_none() {
+            return Err(NixExecError::InvalidHash(fields.path));
+        }
+        Ok(Self(fields))
+    }
+}
+impl Deref for NixPathInfoItem {
+    type Target = NixPathInfoFields;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 impl NixPathInfoItem {
+    pub(crate) fn set_signatures(&mut self, signatures: Vec<String>) {
+        self.0.signatures = signatures;
+    }
+    #[cfg(test)]
+    pub(crate) fn into_fields(self) -> NixPathInfoFields {
+        self.0
+    }
+
     /// 官方查询跳过 derivation。显式根或运行时引用仍需捕获和验签。
     pub(crate) fn is_ignored(&self) -> bool {
         self.path.ends_with(".drv")

@@ -274,6 +274,13 @@ def check_publication(cli, env, check, packages, writes, tags, manifests, reads,
         reads.clear()
         partial = prepare(2, {linux:2, mac:1}, "partial")
         manifests[expected] = missing
+        # 公开结果只说明排除了一个平台，解密后才可逐项核对原回执故障和原始字节。
+        local = root / "partial-decoded"
+        check("artifact", "decrypt", partial, "--artifact-key-file", cli.key_file, "--output", local)
+        frozen_round = json.loads(local.read_bytes())["round"]
+        reason = frozen_round["rejected"][mac]
+        assert reason["category"] == "ReadChecks" and mac_probe in reason["detail"]
+        assert json.loads(frozen_round["receipts"][linux]["body"]) == third
         pending = root / "unknown"
         check("publication", "recover", "--input", partial, "--output", pending, "--round", "2", success=False)
         assert not pending.exists() and not writes.count(("PUT", "/v2/fixture/local-cache/nix-cache/manifests/cache-index"))

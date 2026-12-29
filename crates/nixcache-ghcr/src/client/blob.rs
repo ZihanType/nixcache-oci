@@ -1,11 +1,12 @@
+use crate::error::DescriptorError;
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 
-use super::{OciClient, endpoint, retention::LEDGER_MEDIA_TYPE};
+use super::{OciClient, ReadOperation as Read, endpoint};
 use crate::{
     error::OciError,
     integrity::{ContentDigest, verify_buffered_body},
-    manifest::{CacheLayerMediaType, OciDescriptor},
+    manifest::{DescriptorMediaType as Media, OciDescriptor},
     range::{range_headers, validate_partial},
     transport::{OciBlobStream, OciTransport, VerifiedBlobStream, parse_content_length},
 };
@@ -24,13 +25,13 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         let url = endpoint::blob_url(self.client.endpoint(), self.client.repo(), digest);
         let (status, headers) = self
             .client
-            .request_head_with_auth_retry(&url, "head blob")
+            .request_head_with_auth_retry(&url, Read::HeadBlob)
             .await?;
         match status {
             StatusCode::OK => parse_content_length(&headers)?.map(Some).ok_or_else(|| {
                 OciError::InvalidDescriptor {
                     target: digest.to_owned(),
-                    details: "HEAD response missing content length".into(),
+                    details: DescriptorError::MissingLength,
                 }
             }),
             StatusCode::NOT_FOUND => Ok(None),
@@ -42,7 +43,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         let url = endpoint::blob_url(self.client.endpoint(), self.client.repo(), digest);
         let (status, _) = self
             .client
-            .request_head_with_auth_retry(&url, "head blob")
+            .request_head_with_auth_retry(&url, Read::HeadBlob)
             .await?;
 
         if status == StatusCode::OK {
@@ -64,7 +65,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
             "blob descriptor",
             self.client.limits().max_buffered_blob_bytes(),
         )?;
-        self.get_verified(&descriptor.digest, Some(descriptor.size), false)
+        self.get_verified(descriptor.digest.as_str(), Some(descriptor.size), false)
             .await
     }
 
@@ -73,19 +74,14 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         &self,
         descriptor: &OciDescriptor,
     ) -> Result<Bytes, OciError> {
-        if !matches!(
-            descriptor.media_type.as_str(),
-            CacheLayerMediaType::ROOT_INDEX_V10_ZSTD
-                | CacheLayerMediaType::SHARD_DATA_V10_ZSTD
-                | LEDGER_MEDIA_TYPE
-        ) {
+        if !matches!(descriptor.media_type, Media::Cache(_) | Media::Ledger) {
             return self.get_descriptor(descriptor).await;
         }
         descriptor.validate_for(
             "metadata descriptor",
             self.client.limits().max_buffered_blob_bytes(),
         )?;
-        self.get_verified(&descriptor.digest, Some(descriptor.size), true)
+        self.get_verified(descriptor.digest.as_str(), Some(descriptor.size), true)
             .await
     }
 
@@ -119,7 +115,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
             .client
             .request_get_with_auth_retry(
                 &url,
-                "get blob",
+                Read::GetBlob,
                 self.client.limits().max_buffered_blob_bytes(),
             )
             .await?;
@@ -177,7 +173,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
             .client
             .request_stream_with_auth_retry(
                 &url,
-                "stream blob",
+                Read::StreamBlob,
                 self.client.limits().max_streamed_blob_bytes(),
                 range_headers(request),
             )

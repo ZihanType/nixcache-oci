@@ -5,6 +5,7 @@ use serde::Serialize;
 use tracing::{info, warn};
 
 use super::{
+    WriteOperation as Write,
     blob::BlobClient,
     endpoint::{blob_url, resolved_location, upload_url, with_digest},
 };
@@ -34,7 +35,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
     async fn abort_upload_session(&self, session_url: &str) {
         match self
             .client
-            .request_delete_with_auth_retry(session_url, "abort upload session")
+            .request_delete_with_auth_retry(session_url, Write::AbortUpload)
             .await
         {
             Ok(status) if status.is_success() || status == StatusCode::NOT_FOUND => {}
@@ -54,7 +55,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         let upload_init_url = upload_url(self.client.endpoint(), self.client.repo());
         let (status, response_headers) = self
             .client
-            .request_post_with_auth_retry(&upload_init_url, "initialize blob upload")
+            .request_post_with_auth_retry(&upload_init_url, Write::InitializeUpload)
             .await?;
         if !status.is_success() {
             return Err(OciError::BlobUploadFailed(status));
@@ -75,7 +76,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         let result = async {
             let put_status = self
                 .client
-                .request_put_bytes_with_auth_retry(&put_url, headers, bytes, "upload blob")
+                .request_put_bytes_with_auth_retry(&put_url, headers, bytes, Write::UploadBlob)
                 .await?;
             if matches!(
                 put_status,

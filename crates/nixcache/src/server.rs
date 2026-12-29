@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    error::Error,
     fs::File,
     net::SocketAddr,
     num::NonZeroU32,
@@ -9,7 +8,7 @@ use std::{
 };
 
 use axum::Extension;
-use nixcache_core::{IndexEntry, StoreHash};
+use nixcache_core::{IndexEntry, StoreHash, SystemArch};
 use nixcache_ghcr::{ContentDigest, OciClient, ReqwestTransport, create_tokio_reqwest_client};
 use reqwest::{Client, redirect::Policy};
 use tokio::{net::TcpListener, signal::ctrl_c};
@@ -39,7 +38,9 @@ mod personal;
 mod proxy;
 
 use download::Downloads;
-use error::{ProxyError, ProxyIndexError};
+pub use error::ProxyError;
+use error::ProxyIndexError;
+pub(crate) use error::ServerCause;
 use health::ReadHealth;
 use index::CacheIndex;
 use live::LiveIndex;
@@ -47,13 +48,6 @@ use partial::Store;
 use personal::Session;
 pub use personal::{AuthArgs, CacheArgs, authenticate, clean};
 use proxy::{AppState, create_router};
-
-// 数据校验失败使用 EX_DATAERR，供临时登录命令区别于可重试的凭据或网络故障。
-pub fn is_integrity_error(error: &(dyn Error + 'static)) -> bool {
-    error
-        .downcast_ref::<ProxyError>()
-        .is_some_and(|e| matches!(e, ProxyError::Index(ProxyIndexError::Integrity)))
-}
 
 #[derive(clap::Args, Debug)]
 pub struct Args {
@@ -94,7 +88,7 @@ pub struct Args {
 
     /// 构建代理登记的平台
     #[arg(long, requires = "build_targets")]
-    system: Option<String>,
+    system: Option<SystemArch>,
     #[arg(long, requires = "build_targets")]
     build_targets_sha256_file: Option<PathBuf>,
     #[arg(long, requires = "build_targets", conflicts_with = "signing_key_stdin")]
@@ -153,7 +147,7 @@ impl Args {
         ) {
             (Some(Segments::Disk), Some(parent), Some(limit_mib), Some(ttl_hours)) => {
                 if !parent.is_absolute() {
-                    return Err(ProxyError::Personal("--partial-dir 必须是绝对路径"));
+                    return Err(ProxyError::RelativePartialDir);
                 }
                 Ok(Some(Directory {
                     parent,
@@ -161,11 +155,9 @@ impl Args {
                     ttl_hours,
                 }))
             }
-            (Some(Segments::Disk), ..) => Err(ProxyError::Personal(
-                "--segments disk 需要 --partial-dir、--disk-limit-mib 和 --partial-ttl-hours",
-            )),
+            (Some(Segments::Disk), ..) => Err(ProxyError::MissingDiskSettings),
             (_, None, None, None) => Ok(None),
-            _ => Err(ProxyError::Personal("目录参数仅适用于 --segments disk")),
+            _ => Err(ProxyError::UnexpectedDiskSettings),
         }
     }
 }
@@ -207,7 +199,7 @@ pub(crate) async fn read_index(
 ) -> Result<HashMap<StoreHash, IndexEntry>, BuilderError> {
     let live = LiveIndex::open(oci.clone(), key, None)
         .await
-        .map_err(|e| BuilderError::Read(e.to_string()))?;
+        .map_err(ProxyError::Index)?;
     Ok(live
         .baseline
         .iter()
@@ -226,9 +218,7 @@ pub async fn list_index(
     let credentials = if !auth.github_token_stored {
         auth.resolve_credentials()?
     } else {
-        personal::stored(repo, non_interactive)
-            .map_err(|error| BuilderError::Read(error.to_string()))?
-            .credentials()
+        personal::stored(repo, non_interactive)?.credentials()
     };
     let oci = create_tokio_reqwest_client(registry, repo, credentials, false, ctx.transport())?;
     read_index(&oci, key).await
@@ -236,6 +226,10 @@ pub async fn list_index(
 
 pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
     let directory = args.directory()?;
+    #[cfg(unix)]
+    if args.signing_key_stdin && args.auth.github_token_stdin {
+        return Err(ProxyError::DuplicateStdin);
+    }
     let pinned = args
         .snapshot_digest
         .as_deref()
@@ -247,9 +241,7 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
         .bind
         .resolve(DEFAULT_SERVER_LISTEN, DEFAULT_SERVER_PORT);
     if args.personal && (listen != DEFAULT_SERVER_LISTEN || port == 0) {
-        return Err(ProxyError::Personal(
-            "个人代理仅允许监听 127.0.0.1 的指定端口",
-        ));
+        return Err(ProxyError::PersonalAddress);
     }
     let addr: SocketAddr = format!("{listen}:{port}").parse()?;
     let listener = TcpListener::bind(addr).await.map_err(ProxyError::Bind)?;
@@ -258,9 +250,6 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
         .then(|| personal::directory(&repo))
         .transpose()?;
     let key = ctx.public_key()?.to_owned();
-    if args.signing_key_stdin && args.auth.github_token_stdin {
-        return Err(ProxyError::Personal("标准输入只能用于一种凭据"));
-    }
     let credentials = if args.personal && args.auth.github_token_stored {
         personal::stored(&repo, args.non_interactive)?.credentials()
     } else if args.personal && args.auth.github_token_stdin {
@@ -324,7 +313,7 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
             oci.clone(),
             key,
             ctx,
-            args.system.as_deref(),
+            args.system,
             args.build_targets_sha256_file.as_deref(),
         )
         .await?;
@@ -379,12 +368,12 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
         .as_deref()
         .map(|dir| Session::open(dir, port))
         .transpose()
-        .map_err(|_| ProxyError::Personal("创建本地认证文件失败"))?;
+        .map_err(ProxyError::SessionFile)?;
     if let Some(session) = &session {
         let key = ctx.public_key()?.to_owned();
         app = session.protect(ReadHealth::monitor(app, key));
         if let Some(path) = args.ready_file {
-            File::create_new(path).map_err(|_| ProxyError::Personal("无法创建临时代理就绪文件"))?;
+            File::create_new(path).map_err(ProxyError::ReadyFile)?;
         }
     }
     info!("Listening on http://{}", addr);
@@ -397,7 +386,7 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
     if let Some(session) = session {
         tokio::select! {
             result=serve=>result,
-            _=session.revoked()=>Err(ProxyError::Personal("本地代理会话已撤销")),
+            _=session.revoked()=>Err(ProxyError::Revoked),
         }
     } else {
         let result = serve.await;
@@ -425,7 +414,7 @@ mod tests {
                 "owner/cache",
                 "--personal",
                 "--public-key",
-                "key",
+                "fixture:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
                 "--github-token-stored",
             ]
             .into_iter()

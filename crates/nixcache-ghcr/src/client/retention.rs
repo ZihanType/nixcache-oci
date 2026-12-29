@@ -1,23 +1,44 @@
-use std::collections::{BTreeMap, HashMap};
+use crate::error::DescriptorError;
+use std::collections::BTreeMap;
 
 use nixcache_core::{UploadLedger, timestamp::precise_offset};
-use serde_json::{Value, to_value};
+
 use time::UtcDateTime;
 
 use super::{OciClient, endpoint::compute_sha256_digest};
 use crate::{
-    ZstdCodec,
+    ContentDigest, DescriptorMediaType as Media, ZstdCodec,
     codec::decode_metadata,
     error::OciError,
     manifest::{
-        EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, OCI_IMAGE_CONFIG_MEDIA_TYPE,
-        OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciArtifactManifest, OciDescriptor, OciImageManifest,
+        EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciArtifactManifest,
+        OciDescriptor, OciImageManifest,
     },
     transport::OciTransport,
 };
 
-pub(super) const INDEX_KIND: &str = "global-index-v10";
-pub(super) const LEDGER_MEDIA_TYPE: &str = "application/vnd.nixcache.upload-ledger.v3+msgpack+zstd";
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ManagedKind {
+    Index,
+    Path,
+    PermissionCheck,
+    Initialized,
+    Paused,
+    Complete,
+}
+
+impl ManagedKind {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Index => "global-index-v10",
+            Self::Path => "path-v1",
+            Self::PermissionCheck => "permission-check-v1",
+            Self::Initialized => "initialized",
+            Self::Paused => "rebuild-paused",
+            Self::Complete => "rebuild-complete",
+        }
+    }
+}
 pub const MANAGED_KIND: &str = "org.nixos.nixcache.managed";
 const CHECK_TAG: &str = "nixcache-retention-permission-check";
 
@@ -38,7 +59,9 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
             None => Ok(None),
             Some(artifact) => match artifact.manifest {
                 OciArtifactManifest::Manifest(manifest) => Ok(Some((manifest, artifact.digest))),
-                _ => Err(invalid(reference, "expected an OCI image manifest")),
+                OciArtifactManifest::Index(_) => {
+                    Err(invalid(reference, DescriptorError::ExpectedManifest))
+                }
             },
         }
     }
@@ -50,8 +73,8 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         let Some(layer) = index.layers.get(1) else {
             return Ok(None);
         };
-        if layer.media_type != LEDGER_MEDIA_TYPE {
-            return Err(invalid("ledger", "unexpected ledger layer media type"));
+        if layer.media_type != Media::Ledger {
+            return Err(invalid("ledger", DescriptorError::LedgerType));
         }
         let bytes = self.client.blobs().get_metadata_descriptor(layer).await?;
         let raw = ZstdCodec::decompress_limited(
@@ -62,8 +85,8 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         ledger.validate()?;
         if ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
             return Err(invalid(
-                &layer.digest,
-                "upload ledger belongs to another cache",
+                layer.digest.as_str(),
+                DescriptorError::ForeignLedger,
             ));
         }
         Ok(Some(ledger))
@@ -72,12 +95,12 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
     pub async fn write_ledger(&self, ledger: &UploadLedger) -> Result<OciDescriptor, OciError> {
         ledger.validate()?;
         if ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
-            return Err(invalid("ledger", "upload ledger belongs to another cache"));
+            return Err(invalid("ledger", DescriptorError::ForeignLedger));
         }
         let (digest, size, _) = self.client.blobs().push_zstd_metadata(ledger).await?;
         Ok(OciDescriptor {
-            media_type: LEDGER_MEDIA_TYPE.into(),
-            digest: digest.as_str().into(),
+            media_type: Media::Ledger,
+            digest,
             size,
             platform: None,
             annotations: None,
@@ -88,79 +111,51 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
     pub async fn check_delete_permission(&self) -> Result<(), OciError> {
         self.client.blobs().ensure_empty_config().await?;
         let candidate = self.client.run_manifest(
-            "permission-check-v1",
-            OCI_IMAGE_CONFIG_MEDIA_TYPE,
-            EMPTY_CONFIG_DIGEST,
+            ManagedKind::PermissionCheck,
+            Media::Config,
+            ContentDigest::from_bytes(b"{}"),
             EMPTY_CONFIG_SIZE,
         );
         let existing = self.manifest(CHECK_TAG).await?;
         let digest = if let Some((manifest, digest)) = existing {
-            validate_kind(&manifest, "permission-check-v1", CHECK_TAG)?;
-            if manifest.layers[0].digest != EMPTY_CONFIG_DIGEST {
-                return Err(invalid(
-                    CHECK_TAG,
-                    "permission probe references unexpected data",
-                ));
+            validate_kind(&manifest, ManagedKind::PermissionCheck, CHECK_TAG)?;
+            if manifest.layers[0].digest.as_str() != EMPTY_CONFIG_DIGEST {
+                return Err(invalid(CHECK_TAG, DescriptorError::ProbeData));
             }
             digest
         } else {
-            let json = canonical_json(&to_value(candidate)?);
+            let json = candidate.canonical_json()?;
             self.client.manifests().put(CHECK_TAG, &json).await?;
             compute_sha256_digest(json.as_bytes())
         };
         let api = self.client.github()?;
-        let versions = api.list_package_versions().await?;
-        let version = versions
-            .iter()
-            .find(|version| {
-                version.name == digest
-                    && version
-                        .metadata
-                        .as_ref()
-                        .and_then(|metadata| metadata.container.as_ref())
-                        .is_some_and(|container| {
-                            container
-                                .tags
-                                .as_deref()
-                                .is_some_and(|tags| tags == [CHECK_TAG])
-                        })
-            })
-            .ok_or_else(|| {
-                invalid(
-                    CHECK_TAG,
-                    "cannot identify the exclusively owned permission probe version",
-                )
-            })?;
-        api.delete_package_version(version.id).await?;
-        if api
-            .list_package_versions()
+        let id = api
+            .probe_id(&digest, CHECK_TAG)
             .await?
-            .iter()
-            .any(|item| item.id == version.id)
-        {
-            return Err(invalid(
-                CHECK_TAG,
-                "permission probe version still exists after deletion",
-            ));
+            .ok_or_else(|| invalid(CHECK_TAG, DescriptorError::ProbeUnverified))?;
+        api.delete_package_version(id).await?;
+        if api.contains_version(id).await? {
+            return Err(invalid(CHECK_TAG, DescriptorError::ProbeRemains));
         }
         Ok(())
     }
 }
 
-fn validate_kind(manifest: &OciImageManifest, kind: &str, target: &str) -> Result<(), OciError> {
+fn validate_kind(
+    manifest: &OciImageManifest,
+    kind: ManagedKind,
+    target: &str,
+) -> Result<(), OciError> {
     if manifest.layers.len() != 1
-        || manifest.config.digest != EMPTY_CONFIG_DIGEST
+        || manifest.config.digest.as_str() != EMPTY_CONFIG_DIGEST
         || manifest
             .annotations
             .as_ref()
             .and_then(|values| values.get(MANAGED_KIND))
             .map(String::as_str)
-            != Some(kind)
+            != Some(kind.as_str())
     {
-        return Err(invalid(
-            target,
-            "not an exclusively managed retention artifact",
-        ));
+        return Err(invalid(target, DescriptorError::ForeignProbe));
     }
     Ok(())
 }
@@ -169,9 +164,9 @@ impl<T: OciTransport> OciClient<T> {
     /// 仅索引和权限探测记录本次运行。固定空标记和路径清单不能携带来源和时间。
     pub(super) fn run_manifest(
         &self,
-        kind: &str,
-        media_type: &str,
-        digest: &str,
+        kind: ManagedKind,
+        media_type: Media,
+        digest: ContentDigest,
         size: u64,
     ) -> OciImageManifest {
         let mut manifest = artifact_manifest(kind, media_type, digest, size);
@@ -191,65 +186,38 @@ impl<T: OciTransport> OciClient<T> {
 }
 
 pub(super) fn artifact_manifest(
-    kind: &str,
-    media_type: &str,
-    digest: &str,
+    kind: ManagedKind,
+    media_type: Media,
+    digest: ContentDigest,
     size: u64,
 ) -> OciImageManifest {
     OciImageManifest {
         schema_version: 2,
         media_type: OCI_IMAGE_MANIFEST_MEDIA_TYPE.into(),
         config: OciDescriptor {
-            media_type: OCI_IMAGE_CONFIG_MEDIA_TYPE.into(),
-            digest: EMPTY_CONFIG_DIGEST.into(),
+            media_type: Media::Config,
+            digest: ContentDigest::from_bytes(b"{}"),
             size: EMPTY_CONFIG_SIZE,
             platform: None,
             annotations: None,
         },
         layers: vec![OciDescriptor {
-            media_type: media_type.into(),
-            digest: digest.into(),
+            media_type,
+            digest,
             size,
             platform: None,
             annotations: None,
         }],
-        annotations: Some(HashMap::from([(MANAGED_KIND.into(), kind.into())])),
+        annotations: Some(BTreeMap::from([(
+            MANAGED_KIND.into(),
+            kind.as_str().into(),
+        )])),
     }
 }
 
-// 对象键排序，避免 HashMap 的随机顺序产生同一产物的多个清单版本。
-pub(super) fn canonical_json(value: &Value) -> String {
-    match value {
-        Value::Object(values) => {
-            let sorted: BTreeMap<_, _> = values.iter().collect();
-            format!(
-                "{{{}}}",
-                sorted
-                    .into_iter()
-                    .map(|(key, value)| format!(
-                        "{}:{}",
-                        Value::String(key.clone()),
-                        canonical_json(value)
-                    ))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        }
-        Value::Array(values) => format!(
-            "[{}]",
-            values
-                .iter()
-                .map(canonical_json)
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-        _ => value.to_string(),
-    }
-}
-
-fn invalid(target: &str, details: &str) -> OciError {
+fn invalid(target: &str, details: DescriptorError) -> OciError {
     OciError::InvalidDescriptor {
         target: target.into(),
-        details: details.into(),
+        details,
     }
 }

@@ -115,7 +115,7 @@ def check_isolation(cli, env, check, packages, blobs, writes, tags, manifests,
     for status in (403, 429, 504):
         packages.archive_status["GET", manifest] = status
         uncertain = diagnostic(f"uncertain-{status}")
-        repair(uncertain)
+        repair(uncertain, ok=False)
         assert not writes
         del packages.archive_status["GET", manifest]
     visible([path, parent, top, sibling], [])

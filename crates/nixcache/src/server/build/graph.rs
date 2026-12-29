@@ -8,14 +8,14 @@ use std::{
 
 use futures_util::future::join_all;
 use nixcache_core::json::from_slice;
-use nixcache_core::{metadata::BuildIdentity, validate_store_path};
+use nixcache_core::{RunAttempt, RunId, SystemArch, metadata::BuildIdentity, validate_store_path};
 use serde::{
     Deserialize, Deserializer,
     de::{Error, MapAccess, Visitor},
 };
 use tokio::{fs::read, process::Command};
 
-use super::{BuildSession, ProxyError, checked};
+use super::{BuildError, Failures, ProxyError, checked};
 use crate::{nix::STORE_PATH_BATCH_SIZE, receipt::PartialBuild};
 
 #[derive(Clone, Deserialize)]
@@ -29,11 +29,21 @@ struct Target {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Plan {
     repo: String,
-    system: String,
-    run_id: String,
-    run_attempt: String,
+    system: SystemArch,
+    #[serde(deserialize_with = "run_id")]
+    run_id: RunId,
+    #[serde(deserialize_with = "run_attempt")]
+    run_attempt: RunAttempt,
     input_id: String,
     targets: Vec<Target>,
+}
+
+// 工作流以十进制文本传递编号，避免 JavaScript 丢失整数精度。
+fn run_id<'de, D: Deserializer<'de>>(de: D) -> Result<RunId, D::Error> {
+    String::deserialize(de)?.parse().map_err(D::Error::custom)
+}
+fn run_attempt<'de, D: Deserializer<'de>>(de: D) -> Result<RunAttempt, D::Error> {
+    String::deserialize(de)?.parse().map_err(D::Error::custom)
 }
 
 #[derive(Deserialize)]
@@ -138,8 +148,7 @@ async fn realised<'a>(
     )
     .await
     {
-        return Ok(str::from_utf8(&result.stdout)
-            .map_err(|_| BuildSession)?
+        return Ok(str::from_utf8(&result.stdout)?
             .lines()
             .map(str::to_owned)
             .collect());
@@ -153,12 +162,9 @@ async fn realised<'a>(
                 .args(batch),
         )
         .await?;
-        for path in str::from_utf8(&result.stdout)
-            .map_err(|_| BuildSession)?
-            .lines()
-        {
+        for path in str::from_utf8(&result.stdout)?.lines() {
             if !known.remove(path) {
-                return Err(BuildSession);
+                return Err(BuildError::UnknownPath.into());
             }
         }
     }
@@ -167,7 +173,7 @@ async fn realised<'a>(
 
 fn full_path(path: &str) -> Result<String, ProxyError> {
     let path = format!("/nix/store/{path}");
-    validate_store_path(&path).map_err(|_| BuildSession)?;
+    validate_store_path(&path)?;
     Ok(path)
 }
 
@@ -225,7 +231,7 @@ fn preview_batches<'a>(
             count += 1;
         }
         if count == 0 {
-            return Err(BuildSession);
+            return Err(BuildError::PreviewLimit.into());
         }
         let (batch, rest) = remaining.split_at(count);
         batches.push(batch);
@@ -241,7 +247,7 @@ async fn preview(batch: &[Selector<'_>]) -> Result<HashMap<(String, String), Str
             .args(batch.iter().map(|(drv, name)| format!("{drv}^{name}"))),
     )
     .await?;
-    let items: Vec<Preview> = from_slice(&result.stdout).map_err(|_| BuildSession)?;
+    let items: Vec<Preview> = from_slice(&result.stdout)?;
     let mut resolved = HashMap::new();
     let mut pending: HashSet<_> = batch
         .iter()
@@ -251,15 +257,15 @@ async fn preview(batch: &[Selector<'_>]) -> Result<HashMap<(String, String), Str
         let (name, path) = item.outputs;
         let key = (item.drv_path, name);
         if !pending.remove(&key) {
-            return Err(BuildSession);
+            return Err(BuildError::UnexpectedPreview.into());
         }
         if let Some(path) = path {
-            validate_store_path(&path).map_err(|_| BuildSession)?;
+            validate_store_path(&path)?;
             resolved.insert(key, path);
         }
     }
     if !pending.is_empty() {
-        return Err(BuildSession);
+        return Err(BuildError::MissingPreview.into());
     }
     Ok(resolved)
 }
@@ -271,9 +277,14 @@ async fn resolve(
     let mut resolved = HashMap::new();
     // 两个独立进程并行，同组全部退出且逐批验完后才准许发起下一组。
     for pair in preview_batches(selectors)?.chunks(2) {
+        let mut errors = Vec::new();
         for result in join_all(pair.iter().map(|batch| preview(batch))).await {
-            resolved.extend(result?);
+            match result {
+                Ok(batch) => resolved.extend(batch),
+                Err(error) => errors.push(error),
+            }
         }
+        Failures::check(errors)?;
     }
     Ok(resolved)
 }
@@ -282,29 +293,26 @@ impl Graph {
     pub(super) async fn load(
         targets: &Path,
         identity: &BuildIdentity,
-        system: &str,
+        system: SystemArch,
         input: &str,
         checksum: Option<&Path>,
     ) -> Result<Self, ProxyError> {
-        let bytes = read(targets).await.map_err(|_| BuildSession)?;
+        let bytes = read(targets).await?;
         // 公共 CI 将平台求值产出的清单摘要独立交付。校验后直接解析同一份字节。
         if let Some(file) = checksum
-            && read(file).await.map_err(|_| BuildSession)?
-                != BuildIdentity::input_hash(&bytes).as_bytes()
+            && read(file).await? != BuildIdentity::input_hash(&bytes).as_bytes()
         {
-            return Err(BuildSession);
+            return Err(BuildError::PlanDigest.into());
         }
-        let plan: Plan = from_slice(&bytes).map_err(|_| BuildSession)?;
+        let plan: Plan = from_slice(&bytes)?;
         if identity.repo != plan.repo
             || BuildIdentity::input_hash(plan.input_id.as_bytes()) != identity.input_hash
             || system != plan.system
             || input != plan.input_id
             || identity.run_id != plan.run_id
             || identity.run_attempt != plan.run_attempt
-            || plan.run_id.parse::<u64>().unwrap_or_default() == 0
-            || plan.run_attempt.parse::<u64>().unwrap_or_default() == 0
         {
-            return Err(BuildSession);
+            return Err(BuildError::PlanIdentity.into());
         }
         let mut targets = plan.targets;
         if targets.is_empty()
@@ -314,7 +322,7 @@ impl Graph {
                     || t.outputs.is_empty()
             })
         {
-            return Err(BuildSession);
+            return Err(BuildError::PlanTargets.into());
         }
         let result = checked(
             Command::new("nix")
@@ -325,15 +333,15 @@ impl Graph {
         let Derivations {
             version,
             derivations,
-        } = from_slice(&result.stdout).map_err(|_| BuildSession)?;
+        } = from_slice(&result.stdout)?;
         drop(result);
         let mut selectors = HashSet::new();
         for target in &mut targets {
             let drv = derivations
                 .get(target.drv_path.trim_start_matches("/nix/store/"))
-                .ok_or(BuildSession)?;
+                .ok_or(BuildError::MissingDerivation)?;
             for (name, path) in &mut target.outputs {
-                let output = drv.outputs.get(name).ok_or(BuildSession)?;
+                let output = drv.outputs.get(name).ok_or(BuildError::MissingOutput)?;
                 if path.is_none() {
                     *path = output.path.as_deref().map(full_path).transpose()?;
                 } else if output.path.is_none() {
@@ -349,7 +357,7 @@ impl Graph {
         while let Some(target) = pending.pop() {
             let drv = derivations
                 .get(target.drv_path.trim_start_matches("/nix/store/"))
-                .ok_or(BuildSession)?;
+                .ok_or(BuildError::MissingDerivation)?;
             if !graph.contains_key(&target.drv_path) {
                 for (name, input) in &drv.inputs.drvs {
                     pending.push(Target {
@@ -378,7 +386,7 @@ impl Graph {
                 let path = drv
                     .outputs
                     .get(&name)
-                    .ok_or(BuildSession)?
+                    .ok_or(BuildError::MissingOutput)?
                     .path
                     .as_deref()
                     .map(full_path)
@@ -389,7 +397,7 @@ impl Graph {
                             .cloned()
                     });
                 if declared.is_some() && declared != path {
-                    return Err(BuildSession);
+                    return Err(BuildError::OutputConflict.into());
                 }
                 // 登记时仍未知的输出推迟至收尾核实。
                 let selected = graph.entry(target.drv_path.clone()).or_default();
@@ -470,7 +478,7 @@ impl Graph {
                 expected.insert((target.drv_path.clone(), name.clone()), Some(path.clone()));
             }
         }
-        let partial = match from_slice(report).map_err(|_| BuildSession)? {
+        let partial = match from_slice(report)? {
             Report::Failed { derivations } if derivations == targets => Some(PartialBuild {
                 derivations: derivations.into_iter().collect(),
                 outputs: outputs.iter().cloned().collect(),
@@ -479,22 +487,24 @@ impl Graph {
                 let mut actual = HashMap::new();
                 for target in results {
                     if target.outputs.is_empty() {
-                        return Err(BuildSession);
+                        return Err(BuildError::EmptyOutputs.into());
                     }
                     for (name, path) in target.outputs {
                         let key = (target.drv_path.clone(), name);
                         if expected.get(&key) != Some(&path) {
-                            return Err(BuildSession);
+                            return Err(BuildError::ReportMismatch.into());
                         }
-                        actual.insert(key, path);
+                        if actual.insert(key, path).is_some() {
+                            return Err(BuildError::ReportMismatch.into());
+                        }
                     }
                 }
                 if unresolved || actual != expected || !outputs.iter().all(|p| known.contains(p)) {
-                    return Err(BuildSession);
+                    return Err(BuildError::Unresolved.into());
                 }
                 None
             }
-            _ => return Err(BuildSession),
+            Report::Failed { .. } => return Err(BuildError::PartialMismatch.into()),
         };
         Ok(Scope {
             roots: outputs.into_iter().filter(|p| known.contains(p)).collect(),

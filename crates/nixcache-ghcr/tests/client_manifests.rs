@@ -1,10 +1,12 @@
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
+use nixcache_core::json::from_str;
 use nixcache_ghcr::{
     EMPTY_CONFIG_DIGEST, MockResponse, MockRouterTransport, OciClient, OciError, OciImageManifest,
     OciReadLimits,
 };
-use serde_json::{from_value, json, to_vec};
+use serde::Serialize;
+use serde_json::to_vec;
 
 #[test]
 fn nar_descriptors_use_stream_limits_while_metadata_and_configs_remain_bounded() {
@@ -20,21 +22,11 @@ fn nar_descriptors_use_stream_limits_while_metadata_and_configs_remain_bounded()
         ("application/octet-stream", buffered, 2, None),
         ("application/octet-stream", buffered + 1, 2, Some(buffered)),
     ] {
-        let manifest: OciImageManifest = from_value(json!({
-            "schemaVersion": 2,
-            "mediaType": "application/vnd.oci.image.manifest.v1+json",
-            "config": {
-                "mediaType": "application/vnd.oci.image.config.v1+json",
-                "digest": EMPTY_CONFIG_DIGEST,
-                "size": config_size,
-            },
-            "layers": [{
-                "mediaType": media_type,
-                "digest": format!("sha256:{}", "a".repeat(64)),
-                "size": layer_size,
-            }],
-        }))
-        .unwrap();
+        let manifest: OciImageManifest = from_str(&format!(
+            r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json",
+            "config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{EMPTY_CONFIG_DIGEST}","size":{config_size}}},
+            "layers":[{{"mediaType":"{media_type}","digest":"{EMPTY_CONFIG_DIGEST}","size":{layer_size}}}]}}"#
+        )).unwrap();
         let result = manifest.validate_for(&limits, "test-manifest");
         match expected_limit {
             None => {
@@ -53,14 +45,19 @@ fn nar_descriptors_use_stream_limits_while_metadata_and_configs_remain_bounded()
 }
 
 fn tags_response(tags: &[String]) -> MockResponse {
+    #[derive(Serialize)]
+    struct Page<'a> {
+        name: &'static str,
+        tags: &'a [String],
+    }
     MockResponse {
         status: StatusCode::OK,
         headers: HeaderMap::new(),
         body: Bytes::from(
-            to_vec(&json!({
-                "name": "test/repo",
-                "tags": tags,
-            }))
+            to_vec(&Page {
+                name: "test/repo",
+                tags,
+            })
             .unwrap(),
         ),
     }

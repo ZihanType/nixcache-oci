@@ -2,27 +2,139 @@
 mod keys;
 
 use std::{
-    error::Error,
     fs::{self, File, OpenOptions},
     io::{self, Write, stdout},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     result,
+    string::FromUtf8Error,
 };
 
+use crate::{credentials::CredentialError, options::CliError};
+use age::{DecryptError, EncryptError};
+use base64::DecodeError;
 use clap::{Subcommand, ValueEnum};
-use nixcache_core::json::from_slice;
+use nixcache_core::{
+    RunAttempt, RunId, SystemArch,
+    json::{JsonError, from_slice},
+};
+use nixcache_ghcr::OciError;
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
     rand::{SecureRandom, SystemRandom},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, to_vec};
+use serde_json::to_vec;
+use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::{inputs::Inputs, options::AuthTokenArgs, receipt::Submission};
 
-type Result<T> = result::Result<T, Box<dyn Error>>;
+#[derive(Debug, Error)]
+pub enum ArtifactError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Vault(#[from] CredentialError),
+    #[error(transparent)]
+    Cli(#[from] CliError),
+    #[error(transparent)]
+    Oci(#[from] OciError),
+    #[error(transparent)]
+    Encrypt(#[from] EncryptError),
+    #[error(transparent)]
+    Utf8(#[from] FromUtf8Error),
+    #[error(transparent)]
+    Decode(#[from] JsonError),
+    #[error(transparent)]
+    Encode(#[from] serde_json::Error),
+    #[error("缺少附件密钥来源")]
+    MissingKey,
+    #[error("缺少 --run-id")]
+    MissingRun,
+    #[error("缺少 --run-attempt")]
+    MissingAttempt,
+    #[error("缺少 --run-repository")]
+    MissingRepository,
+    #[error("回执缺少平台、输入标识或目标仓库")]
+    MissingReceiptFields,
+    #[error("无法读取构建回执（{0}）")]
+    ReceiptData(#[source] JsonError),
+    #[error("构建回执与加密上下文不匹配")]
+    ReceiptContext,
+    #[error("系统随机源不可用")]
+    Random,
+    #[error("无效的附件密钥")]
+    InvalidKey,
+    #[error("附件加密失败")]
+    Seal,
+    #[error("附件来源或用途不匹配")]
+    Origin,
+    #[error("回执来源尝试、输入或平台不匹配")]
+    ReceiptOrigin,
+    #[error("计量来源与任务不符")]
+    MetricsOrigin,
+    #[error("修复来源无效")]
+    RepairSource,
+    #[error("修复附件来源或用途不匹配")]
+    RepairOrigin,
+    #[error("轮次或仓库不符")]
+    Round,
+    #[error("快照附件来源不符")]
+    SnapshotOrigin,
+    #[error("报告来源或用途不匹配")]
+    ReportOrigin,
+    #[error("附件已截断")]
+    Truncated,
+    #[error("未知附件版本")]
+    Version,
+    #[error("无效附件")]
+    Nonce,
+    #[error("附件认证失败")]
+    Authentication,
+    #[error("缺少附件上下文")]
+    MissingContext,
+    #[error("计划和发布记录只能由统一发布任务生成")]
+    RestrictedPurpose,
+    #[error("附件密钥编码错误（{0}）")]
+    Encoding(#[source] DecodeError),
+    #[error("附件密钥长度错误")]
+    KeyLength,
+    #[error("请明确指定唯一的附件密钥来源")]
+    KeySource,
+    #[error("已取消、两次密码不一致或系统对话框不可用")]
+    Dialog,
+    #[error("无法读取备份密码（{0}）")]
+    PasswordEncoding(#[source] FromUtf8Error),
+    #[error("备份密码不能为空")]
+    EmptyPassword,
+    #[error("两次密码不一致")]
+    PasswordMismatch,
+    #[error("无法打开密钥输入管道")]
+    KeyPipe,
+    #[error("凭据写入失败，已保留加密备份")]
+    WriteKey,
+    #[error("无法访问本机密钥，请用 --backup 指定加密备份（{0}）")]
+    Load(#[source] CredentialError),
+    #[error("无法无交互读取本机附件密钥，已停止（{0}）")]
+    SilentLoad(#[source] CredentialError),
+    #[error("无法确认目标仓库的 Secret 状态")]
+    SecretList,
+    #[error("目标仓库已存在附件密钥，拒绝覆盖")]
+    SecretExists,
+    #[error("备份密码错误或备份损坏（{0}）")]
+    Backup(#[source] DecryptError),
+    #[error("备份或本机密钥已存在，拒绝重新生成")]
+    BackupExists,
+    #[error("加密备份回读失败")]
+    BackupMismatch,
+    #[error("本机凭据回读失败")]
+    VaultMismatch,
+    #[error("本机已有另一把附件密钥，拒绝覆盖")]
+    VaultConflict,
+}
+
+type Result<T> = result::Result<T, ArtifactError>;
 type Key = Zeroizing<[u8; 32]>;
 
 const MAGIC: &[u8] = b"nixcache-artifact-v1\0";
@@ -62,8 +174,8 @@ pub enum Artifact {
     Seal {
         #[arg(long)]
         repo: Option<String>,
-        #[arg(long)]
-        system: Option<String>,
+        #[arg(long,value_parser=SystemArch::parse_strict)]
+        system: Option<SystemArch>,
         purpose: Purpose,
         input: PathBuf,
         output: PathBuf,
@@ -72,8 +184,8 @@ pub enum Artifact {
     Open {
         #[arg(long)]
         repo: Option<String>,
-        #[arg(long)]
-        system: Option<String>,
+        #[arg(long,value_parser=SystemArch::parse_strict)]
+        system: Option<SystemArch>,
         purpose: Purpose,
         input: PathBuf,
         output: PathBuf,
@@ -102,9 +214,9 @@ pub enum Purpose {
 struct Context {
     purpose: Purpose,
     repository: String,
-    run: u64,
-    attempt: u64,
-    system: Option<String>,
+    run: RunId,
+    attempt: RunAttempt,
+    system: Option<SystemArch>,
     input: Option<String>,
     target: Option<String>,
 }
@@ -113,11 +225,15 @@ struct Context {
 pub(crate) struct Run<'a> {
     pub inputs: &'a Inputs,
     pub target: Option<String>,
-    system: Option<String>,
+    system: Option<SystemArch>,
     key: Option<Key>,
 }
 impl<'a> Run<'a> {
-    pub fn new(inputs: &'a Inputs, target: Option<String>, system: Option<String>) -> Result<Self> {
+    pub fn new(
+        inputs: &'a Inputs,
+        target: Option<String>,
+        system: Option<SystemArch>,
+    ) -> Result<Self> {
         let key = if inputs.artifact_key_file.is_some() || inputs.artifact_key_stored {
             Some(keys::selected(inputs, None, false)?)
         } else {
@@ -131,22 +247,20 @@ impl<'a> Run<'a> {
         })
     }
     pub fn key(&self) -> Result<&Key> {
-        self.key.as_ref().ok_or_else(|| "缺少附件密钥来源".into())
+        self.key.as_ref().ok_or(ArtifactError::MissingKey)
     }
-    pub fn id(&self) -> Result<u64> {
-        self.inputs.run_id.ok_or_else(|| "缺少 --run-id".into())
+    pub fn id(&self) -> Result<RunId> {
+        self.inputs.run_id.ok_or(ArtifactError::MissingRun)
     }
-    pub fn attempt(&self) -> Result<u64> {
-        self.inputs
-            .run_attempt
-            .ok_or_else(|| "缺少 --run-attempt".into())
+    pub fn attempt(&self) -> Result<RunAttempt> {
+        self.inputs.run_attempt.ok_or(ArtifactError::MissingAttempt)
     }
     fn repository(&self) -> Result<&str> {
         self.inputs
             .run_repository
             .as_deref()
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| "缺少 --run-repository".into())
+            .ok_or(ArtifactError::MissingRepository)
     }
 }
 
@@ -155,7 +269,7 @@ impl Context {
         let run = session.id()?;
         let attempt = session.attempt()?;
         let repository = session.repository()?.to_owned();
-        let system = session.system.clone();
+        let system = session.system;
         let input = if matches!(purpose, Purpose::Plan | Purpose::Snapshot) {
             None
         } else {
@@ -164,7 +278,7 @@ impl Context {
         let target = session.target.clone();
         if purpose == Purpose::Receipt && (system.is_none() || input.is_none() || target.is_none())
         {
-            return Err("回执缺少平台、输入标识或目标仓库".into());
+            return Err(ArtifactError::MissingReceiptFields);
         }
         Ok(Self {
             purpose,
@@ -185,7 +299,6 @@ impl Context {
             && self.system == original.system
             && self.input == original.input
             && self.target == original.target
-            && original.attempt > 0
             && original.attempt <= self.attempt
     }
 
@@ -193,18 +306,19 @@ impl Context {
         if self.purpose != Purpose::Receipt {
             return Ok(());
         }
-        let submission: Submission = from_slice(bytes).map_err(|_| "无法读取构建回执")?;
-        let receipt = submission.receipt;
+        let submission: Submission = from_slice(bytes).map_err(ArtifactError::ReceiptData)?;
+        let receipt = &submission.receipt;
         if Some(self.attempt) != submission.capture.attempt
             || self.input != submission.capture.input
-            || self.system.as_deref() != Some(receipt.system.as_str())
-            || receipt.origin.as_ref().and_then(|o| o.run_id) != Some(self.run)
+            || self.system != Some(receipt.system)
+            || receipt.origin.run_id != self.run
+            || receipt.origin.run_attempt != self.attempt
             || !self
                 .target
                 .as_ref()
                 .is_some_and(|repo| repo.eq_ignore_ascii_case(&receipt.repo))
         {
-            return Err("构建回执与加密上下文不匹配".into());
+            return Err(ArtifactError::ReceiptContext);
         }
         Ok(())
     }
@@ -214,13 +328,13 @@ fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
     SystemRandom::new()
         .fill(&mut bytes)
-        .map_err(|_| "系统随机源不可用")?;
+        .map_err(|_| ArtifactError::Random)?;
     Ok(bytes)
 }
 
 fn cipher(key: &Key) -> Result<LessSafeKey> {
     Ok(LessSafeKey::new(
-        UnboundKey::new(&AES_256_GCM, key.as_ref()).map_err(|_| "无效的附件密钥")?,
+        UnboundKey::new(&AES_256_GCM, key.as_ref()).map_err(|_| ArtifactError::InvalidKey)?,
     ))
 }
 
@@ -237,14 +351,14 @@ fn seal(key: &Key, context: &Context, body: &[u8]) -> Result<Vec<u8>> {
             Aad::from(MAGIC),
             &mut payload,
         )
-        .map_err(|_| "附件加密失败")?;
+        .map_err(|_| ArtifactError::Seal)?;
     Ok([MAGIC, &nonce, &payload].concat())
 }
 
 fn open<'a>(key: &Key, expected: Option<&Context>, bytes: &'a mut [u8]) -> Result<&'a [u8]> {
     let (context, body) = open_context(key, bytes)?;
     if expected.is_some_and(|e| !e.accepts(&context)) {
-        return Err("附件来源或用途不匹配".into());
+        return Err(ArtifactError::Origin);
     }
     Ok(body)
 }
@@ -253,8 +367,8 @@ fn open<'a>(key: &Key, expected: Option<&Context>, bytes: &'a mut [u8]) -> Resul
 pub(crate) fn open_receipt(
     session: &Run<'_>,
     path: &Path,
-    system: &str,
-    attempt: u64,
+    system: SystemArch,
+    attempt: RunAttempt,
     input: &str,
 ) -> Result<String> {
     let mut bytes = Zeroizing::new(fs::read(path)?);
@@ -263,13 +377,12 @@ pub(crate) fn open_receipt(
         || context.repository != session.repository()?
         || context.run != session.id()?
         || context.attempt != attempt
-        || attempt == 0
         || attempt > session.attempt()?
-        || context.system.as_deref() != Some(system)
+        || context.system != Some(system)
         || context.input.as_deref() != Some(input)
         || context.target != session.target
     {
-        return Err("回执来源尝试、输入或平台不匹配".into());
+        return Err(ArtifactError::ReceiptOrigin);
     }
     Ok(String::from_utf8(body.to_vec())?)
 }
@@ -282,7 +395,7 @@ pub(crate) fn open_metrics<'a>(
 ) -> Result<&'a [u8]> {
     let (context, body) = open_context(session.key()?, bytes)?;
     let mut expected = Context::current(session, Purpose::Metrics)?;
-    expected.system = context.system.clone();
+    expected.system = context.system;
     let stage = context
         .system
         .as_ref()
@@ -291,7 +404,7 @@ pub(crate) fn open_metrics<'a>(
         || !expected.accepts(&context)
         || name != format!("nixcache-upload-{stage}-attempt-{}", context.attempt)
     {
-        return Err("计量来源与任务不符".into());
+        return Err(ArtifactError::MetricsOrigin);
     }
     Ok(body)
 }
@@ -320,17 +433,15 @@ pub(crate) fn open_repair(
     session: &Run<'_>,
     path: &Path,
     purpose: Purpose,
-    run: u64,
-    attempt: u64,
+    run: RunId,
+    attempt: RunAttempt,
 ) -> Result<Zeroizing<Vec<u8>>> {
     let mut expected = snapshot_context(session)?;
-    if run == 0
-        || attempt == 0
-        || run == expected.run
+    if run == expected.run
         || expected.target.is_none()
         || !matches!(purpose, Purpose::Diagnostic | Purpose::Snapshot)
     {
-        return Err("修复来源无效".into());
+        return Err(ArtifactError::RepairSource);
     }
     expected.run = run;
     expected.attempt = attempt;
@@ -338,7 +449,7 @@ pub(crate) fn open_repair(
     let mut bytes = Zeroizing::new(fs::read(path)?);
     let (context, body) = open_context(session.key()?, &mut bytes)?;
     if context != expected {
-        return Err("修复附件来源或用途不匹配".into());
+        return Err(ArtifactError::RepairOrigin);
     }
     Ok(Zeroizing::new(body.to_vec()))
 }
@@ -347,12 +458,12 @@ pub(crate) fn seal_round(
     session: &Run<'_>,
     path: &Path,
     purpose: Purpose,
-    round: u64,
+    round: RunAttempt,
     body: &[u8],
 ) -> Result<()> {
     let mut context = snapshot_context(session)?;
-    if context.target.is_none() || round == 0 || round > context.attempt {
-        return Err("轮次或仓库不符".into());
+    if context.target.is_none() || round > context.attempt {
+        return Err(ArtifactError::Round);
     }
     context.purpose = purpose;
     context.attempt = round;
@@ -363,14 +474,14 @@ pub(crate) fn open_round(
     session: &Run<'_>,
     path: &Path,
     purpose: Purpose,
-    round: u64,
+    round: RunAttempt,
 ) -> Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(fs::read(path)?);
     let (context, body) = open_context(session.key()?, &mut bytes)?;
     let mut expected = snapshot_context(session)?;
     expected.purpose = purpose;
     if expected.target.is_none() || !expected.accepts(&context) || context.attempt != round {
-        return Err("快照附件来源不符".into());
+        return Err(ArtifactError::SnapshotOrigin);
     }
     Ok(Zeroizing::new(body.to_vec()))
 }
@@ -386,35 +497,37 @@ impl ReportKey {
         mut bytes: Vec<u8>,
         purpose: Purpose,
         repo: &str,
-        run: u64,
-    ) -> Result<Value> {
+        run: RunId,
+        attempt: RunAttempt,
+    ) -> Result<Zeroizing<Vec<u8>>> {
         let (context, body) = open_context(&self.0, &mut bytes)?;
         if context.purpose != purpose
             || context.run != run
+            || context.attempt != attempt
             || !context.repository.eq_ignore_ascii_case(repo)
         {
-            return Err("报告来源或用途不匹配".into());
+            return Err(ArtifactError::ReportOrigin);
         }
-        Ok(from_slice(body)?)
+        Ok(Zeroizing::new(body.to_vec()))
     }
 }
 
 fn open_context<'a>(key: &Key, bytes: &'a mut [u8]) -> Result<(Context, &'a [u8])> {
     let (header, payload) = bytes
         .split_at_mut_checked(MAGIC.len() + 12)
-        .ok_or("附件已截断")?;
-    let nonce = header.strip_prefix(MAGIC).ok_or("未知附件版本")?;
+        .ok_or(ArtifactError::Truncated)?;
+    let nonce = header.strip_prefix(MAGIC).ok_or(ArtifactError::Version)?;
     let raw = cipher(key)?
         .open_in_place(
-            Nonce::try_assume_unique_for_key(nonce).map_err(|_| "无效附件")?,
+            Nonce::try_assume_unique_for_key(nonce).map_err(|_| ArtifactError::Nonce)?,
             Aad::from(MAGIC),
             payload,
         )
-        .map_err(|_| "附件认证失败")?;
+        .map_err(|_| ArtifactError::Authentication)?;
     let split = raw
         .iter()
         .position(|&b| b == b'\n')
-        .ok_or("缺少附件上下文")?;
+        .ok_or(ArtifactError::MissingContext)?;
     let context: Context = from_slice(&raw[..split])?;
     let body = &raw[split + 1..];
     context.check_receipt(body)?;
@@ -467,7 +580,7 @@ pub fn run(command: Artifact, ctx: &Inputs) -> Result<()> {
         } => {
             let session = &Run::new(ctx, repo, system)?;
             if matches!(purpose, Purpose::Plan | Purpose::Snapshot) {
-                return Err("计划和发布记录只能由统一发布任务生成".into());
+                return Err(ArtifactError::RestrictedPurpose);
             }
             let bytes = Zeroizing::new(fs::read(input)?);
             write_new(
@@ -519,14 +632,21 @@ mod tests {
         Context {
             purpose: Purpose::Diagnostic,
             repository: "owner/ci".into(),
-            run: 4,
-            attempt: 2,
-            system: Some("x86_64-linux".into()),
+            run: 4.try_into().unwrap(),
+            attempt: 2.try_into().unwrap(),
+            system: Some(SystemArch::X86_64Linux),
             input: Some("private-revision".into()),
             target: Some("owner/cache".into()),
         }
     }
 
+    #[test]
+    fn external_log_bytes_round_trip_without_utf8_or_redaction() {
+        let key = Key::new([6; 32]);
+        let bytes = b"\0\xfflog :: unknown\r\n";
+        let mut encrypted = seal(&key, &context(), bytes).unwrap();
+        assert_eq!(open(&key, Some(&context()), &mut encrypted).unwrap(), bytes);
+    }
     #[test]
     fn envelope_hides_context_and_authenticates_every_byte_and_origin() {
         let key = Key::new([7; 32]);
@@ -557,7 +677,7 @@ mod tests {
                 ..context()
             },
             Context {
-                run: 5,
+                run: 5.try_into().unwrap(),
                 ..context()
             },
             Context {
@@ -565,14 +685,14 @@ mod tests {
                 ..context()
             },
             Context {
-                attempt: 1,
+                attempt: 1.try_into().unwrap(),
                 ..context()
             },
         ] {
             assert!(open(&key, Some(&wrong), &mut sealed.clone()).is_err());
         }
         let retry = Context {
-            attempt: 3,
+            attempt: 3.try_into().unwrap(),
             ..context()
         };
         assert_eq!(

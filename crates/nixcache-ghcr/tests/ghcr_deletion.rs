@@ -1,6 +1,8 @@
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
-use nixcache_ghcr::{GitHubPackagesClient, MockResponse, MockRouterTransport, OciClient, OciError};
+use nixcache_ghcr::{
+    GitHubPackagesClient, MockResponse, MockRouterTransport, OciClient, OciError, VersionId,
+};
 
 #[tokio::test]
 async fn test_ghcr_packages_client_owner_routing_org_success() {
@@ -53,7 +55,7 @@ async fn test_ghcr_packages_client_owner_routing_org_success() {
     assert_eq!(client.package_name(), "my-project%2Fnix-cache");
 
     let version_id = client.find_version_id_by_tag("run-123").await.unwrap();
-    assert_eq!(version_id, Some(101));
+    assert_eq!(version_id, Some(VersionId::try_from(101).unwrap()));
 
     let del_res = client.delete_by_tag("run-123").await;
     assert!(del_res.is_ok());
@@ -114,10 +116,20 @@ async fn test_ghcr_packages_client_owner_routing_fallback_to_user() {
     let client = GitHubPackagesClient::new(transport, "fake-token", "user1/nix-cache").unwrap();
 
     let version_id = client.find_version_id_by_tag("run-555").await.unwrap();
-    assert_eq!(version_id, Some(201));
+    assert_eq!(version_id, Some(VersionId::try_from(201).unwrap()));
 
     let del_res = client.delete_by_tag("run-555").await;
     assert!(del_res.is_ok());
+}
+
+#[test]
+fn invalid_token_never_downgrades_to_anonymous_access() {
+    let client = GitHubPackagesClient::new(
+        MockRouterTransport::default(),
+        "fixture\ntoken",
+        "team/project",
+    );
+    assert!(matches!(client, Err(OciError::PackageUnverified(_))));
 }
 
 #[tokio::test]
@@ -140,7 +152,10 @@ async fn test_ghcr_packages_client_permission_denied_remedy_message() {
     )
     .unwrap();
 
-    let err = client.delete_package_version(301).await.unwrap_err();
+    let err = client
+        .delete_package_version(VersionId::try_from(301).unwrap())
+        .await
+        .unwrap_err();
     match err {
         OciError::InsufficientPermission {
             target,
@@ -212,4 +227,52 @@ async fn test_ghcr_client_integration_via_oci_client() {
     // 即使 DELETE 端点允许，也不能跳过归属确认。
     assert!(oci.deletion().delete_entire_package("stale").await.is_err());
     assert!(oci.transport().delete_requests.pop().is_none());
+}
+
+#[test]
+fn version_identity_requires_a_positive_number_on_every_input_path() {
+    use nixcache_core::json::from_str;
+    assert!(VersionId::try_from(0).is_err());
+    assert!(from_str::<VersionId>("0").is_err());
+    assert!(from_str::<VersionId>("null").is_err());
+    assert_eq!(
+        from_str::<VersionId>("7").unwrap(),
+        VersionId::try_from(7).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn partial_versions_never_authorize_retention() {
+    use nixcache_ghcr::ContentDigest;
+    const SCOPE: &str = "/orgs/team/packages/container/project%2Fnix-cache";
+    let digest = ContentDigest::from_bytes(b"manifest");
+    for raw in [
+        format!(r#"[{{"id":9,"name":"{digest}"}}]"#),
+        format!(
+            r#"[{{"id":9,"id":9,"name":"{digest}","metadata":{{"container":{{"tags":[]}}}}}}]"#
+        ),
+        format!(r#"[{{"id":0,"name":"{digest}","metadata":{{"container":{{"tags":[]}}}}}}]"#),
+        format!(
+            r#"[{{"id":9,"name":"{digest}","metadata":{{"container":{{"tags":["a","a"]}}}}}}]"#
+        ),
+        format!(
+            r#"[{{"id":9,"name":"{digest}","created_at":"invalid","metadata":{{"container":{{"tags":[]}}}}}}]"#
+        ),
+    ] {
+        let transport = MockRouterTransport::default();
+        let response = |body| MockResponse {
+            status: StatusCode::OK,
+            body,
+            ..Default::default()
+        };
+        transport.add_route("GET",SCOPE,response(Bytes::from_static(br#"{"id":1,"name":"project/nix-cache","package_type":"container","visibility":"private","owner":{"login":"team","id":2,"type":"Organization"},"version_count":1}"#)));
+        transport.add_route(
+            "GET",
+            &format!("{SCOPE}/versions"),
+            response(Bytes::from(raw)),
+        );
+        let client = GitHubPackagesClient::new(transport.clone(), "", "team/project").unwrap();
+        assert!(client.verified_versions().await.is_err());
+        assert!(transport.delete_requests.is_empty());
+    }
 }

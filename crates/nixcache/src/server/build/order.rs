@@ -176,12 +176,19 @@ impl<'a> Order<'a> {
 mod tests {
     use super::{NixPathInfoItem, Order, Ready};
 
+    use crate::nix::filter::NixPathInfoFields;
+    fn store_path(name: &str) -> String {
+        format!("/nix/store/00000000000000000000000000000000-{name}")
+    }
     fn item(path: &str, references: &[&str]) -> NixPathInfoItem {
-        NixPathInfoItem {
-            path: path.into(),
-            references: references.iter().map(|v| v.to_string()).collect(),
+        NixPathInfoItem::try_from(NixPathInfoFields {
+            path: store_path(path),
+            nar_hash: format!("sha256:{}", "0".repeat(52)),
+            nar_size: 1,
+            references: references.iter().map(|v| store_path(v)).collect(),
             ..Default::default()
-        }
+        })
+        .unwrap()
     }
 
     #[test]
@@ -195,16 +202,16 @@ mod tests {
             item("root", &["parent"]),
         ];
         let mut order = Order::new(&items);
-        assert!(order.reaches("root", 0), "多级引用可达");
+        assert!(order.reaches(&store_path("root"), 0), "多级引用可达");
         assert!(
-            order.reaches("left", 2) && order.reaches("right", 1),
+            order.reaches(&store_path("left"), 2) && order.reaches(&store_path("right"), 1),
             "引用环内互相可达"
         );
         assert!(
-            !order.reaches("leaf", 4) && !order.reaches("independent", 0),
+            !order.reaches(&store_path("leaf"), 4) && !order.reaches(&store_path("independent"), 0),
             "反向引用和独立分支无效"
         );
-        assert!(!order.reaches("leaf", 0), "自身不提供额外权限");
+        assert!(!order.reaches(&store_path("leaf"), 0), "自身不提供额外权限");
         let mut queue = Ready::default();
         let mut issued = Vec::new();
         while let Some(id) = order.next() {

@@ -1,35 +1,38 @@
-use std::{
-    collections::HashSet,
-    ops::{Deref, DerefMut},
-};
+use std::{collections::HashSet, ops::Deref};
 
 use crate::{
     error::NarInfoParseError,
     lookup::extract_nar_basename,
     types::{
-        NarInfoMeta, StoreHash, normalize_store_reference, validate_nar_basename,
+        NarInfoFields, NarInfoMeta, StoreHash, normalize_store_reference, validate_nar_basename,
         validate_nix_hash, validate_store_path,
     },
 };
 
-/// 强类型 NARInfo 描述结构体
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct NarInfo {
+/// narinfo 解析后必须同时具备合法元数据和非零大小。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NarInfo(ParsedNarInfo);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ParsedNarInfo {
     pub meta: NarInfoMeta,
     pub nar_size: u64,
 }
 
 impl Deref for NarInfo {
+    type Target = ParsedNarInfo;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Deref for ParsedNarInfo {
     type Target = NarInfoMeta;
 
     fn deref(&self) -> &Self::Target {
         &self.meta
-    }
-}
-
-impl DerefMut for NarInfo {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.meta
     }
 }
 
@@ -166,21 +169,17 @@ impl NarInfo {
                     if value.is_empty() {
                         return Err(NarInfoParseError::EmptyField("Deriver"));
                     }
-                    let normalized = normalize_store_reference(value).map_err(|_| {
-                        NarInfoParseError::InvalidField {
-                            field: "Deriver",
-                            details: "must be a valid StorePath basename or full path".to_string(),
-                        }
-                    })?;
+                    let normalized = normalize_store_reference(value)
+                        .map_err(|_| NarInfoParseError::InvalidDeriver(value.to_owned()))?;
                     if !normalized.ends_with(".drv") {
-                        return Err(NarInfoParseError::InvalidField {
-                            field: "Deriver",
-                            details: "must end with .drv".to_string(),
-                        });
+                        return Err(NarInfoParseError::InvalidDeriver(value.to_owned()));
                     }
                     deriver = Some(normalized);
                 }
-                "Sig" if !value.is_empty() => {
+                "Sig" => {
+                    if value.is_empty() {
+                        return Err(NarInfoParseError::EmptyField("Sig"));
+                    }
                     signatures.push(value.to_string());
                 }
                 "CA" => {
@@ -198,7 +197,7 @@ impl NarInfo {
         let nar_hash = nar_hash.ok_or(NarInfoParseError::MissingRequiredField("NarHash"))?;
         let nar_size = nar_size.ok_or(NarInfoParseError::MissingRequiredField("NarSize"))?;
 
-        let meta = NarInfoMeta {
+        let meta = NarInfoFields {
             store_path,
             nar_basename,
             compression,
@@ -209,15 +208,11 @@ impl NarInfo {
             deriver,
             signatures,
             ca,
-        };
+        }
+        .checked()
+        .map_err(NarInfoParseError::InvalidMetadata)?;
 
-        meta.validate_structure()
-            .map_err(|error| NarInfoParseError::InvalidField {
-                field: "NarInfo",
-                details: error.to_string(),
-            })?;
-
-        Ok(Self { meta, nar_size })
+        Ok(Self(ParsedNarInfo { meta, nar_size }))
     }
 
     /// 序列化为标准 Nix .narinfo 文本表示
@@ -242,7 +237,7 @@ impl NarInfo {
 
     /// 拆分为元数据与 NAR 大小
     pub fn into_meta(self) -> (NarInfoMeta, u64) {
-        (self.meta, self.nar_size)
+        (self.0.meta, self.0.nar_size)
     }
 }
 

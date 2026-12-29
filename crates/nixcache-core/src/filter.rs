@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use crate::{JobId, RunId};
+use strum::EnumString;
 use time::UtcDateTime;
 
 use crate::{
@@ -9,12 +11,17 @@ use crate::{
 };
 
 /// 依赖图遍历与级联模式
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, EnumString)]
+#[strum(ascii_case_insensitive)]
 pub enum CascadeMode {
     #[default]
+    #[strum(serialize = "exact")]
     Exact,
+    #[strum(serialize = "dependents")]
     Dependents,
+    #[strum(serialize = "transitive")]
     Transitive,
+    #[strum(serialize = "full")]
     FullTree,
 }
 
@@ -23,7 +30,7 @@ pub enum CascadeMode {
 pub enum TimeFilter {
     Before(UtcDateTime),
     After(UtcDateTime),
-    Between(UtcDateTime, UtcDateTime),
+    Between(TimeRange),
 }
 
 /// 体积范围过滤
@@ -31,25 +38,72 @@ pub enum TimeFilter {
 pub enum SizeFilter {
     MinBytes(u64),
     MaxBytes(u64),
-    Range(u64, u64),
+    Range(SizeRange),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeRange {
+    start: UtcDateTime,
+    end: UtcDateTime,
+}
+impl TimeFilter {
+    pub fn between(start: UtcDateTime, end: UtcDateTime) -> Option<Self> {
+        (start < end).then_some(Self::Between(TimeRange { start, end }))
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SizeRange {
+    min: u64,
+    max: u64,
+}
+impl SizeFilter {
+    pub fn range(min: u64, max: u64) -> Option<Self> {
+        (min <= max).then_some(Self::Range(SizeRange { min, max }))
+    }
 }
 
 /// 排序字段
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, EnumString)]
+#[strum(ascii_case_insensitive)]
 pub enum SortBy {
     #[default]
+    #[strum(serialize = "date")]
     AddedDate,
+    #[strum(serialize = "size")]
     NarSize,
+    #[strum(serialize = "name")]
     Name,
+    #[strum(serialize = "hash")]
     StoreHash,
 }
 
 /// 排序方向
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, EnumString)]
+#[strum(ascii_case_insensitive)]
 pub enum SortOrder {
     #[default]
+    #[strum(serialize = "desc")]
     Desc,
+    #[strum(serialize = "asc")]
     Asc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
+pub enum MatchReason {
+    #[strum(serialize = "System Architecture Match")]
+    System,
+    #[strum(serialize = "Explicit Hash Match")]
+    Hash,
+    #[strum(serialize = "Pattern Match")]
+    Pattern,
+    #[strum(serialize = "Time Range Match")]
+    Time,
+    #[strum(serialize = "Size Threshold Match")]
+    Size,
+    #[strum(serialize = "Origin Job Match")]
+    Job,
+    #[strum(serialize = "Origin Run Match")]
+    Run,
 }
 
 /// 统一的纯过滤谓词集合容器
@@ -66,9 +120,9 @@ pub struct FilterPredicates {
     /// 体积阈值条件
     pub size_filter: Option<SizeFilter>,
     /// CI Job 条件
-    pub origin_jobs: HashSet<String>,
+    pub origin_jobs: HashSet<JobId>,
     /// CI Run ID 条件
-    pub origin_runs: HashSet<u64>,
+    pub origin_runs: HashSet<RunId>,
 }
 
 impl FilterPredicates {
@@ -97,11 +151,7 @@ impl FilterPredicates {
 
     /// 评估单个条目是否命中本谓词条件集合
     /// 返回命中时的匹配原因列表（若未命中返回 None）
-    pub fn evaluate_entry(
-        &self,
-        hash: &StoreHash,
-        entry: &IndexEntry,
-    ) -> Option<Vec<&'static str>> {
+    pub fn evaluate_entry(&self, hash: &StoreHash, entry: &IndexEntry) -> Option<Vec<MatchReason>> {
         // 1. 系统架构前置过滤
         if !self.systems.is_empty() {
             if let Some(sys) = &entry.system {
@@ -115,14 +165,14 @@ impl FilterPredicates {
 
         // 若仅指定了架构过滤，没有其他具体条件，则直接算作架构匹配成功
         if !self.has_item_filters() {
-            return Some(vec!["System Architecture Match"]);
+            return Some(vec![MatchReason::System]);
         }
 
         let mut reasons = Vec::new();
 
         // 2. 精确 Hash 匹配
         if self.store_hashes.contains(hash) {
-            reasons.push("Explicit Hash Match");
+            reasons.push(MatchReason::Hash);
         }
 
         // 3. 名称 / 路径模式匹配 (Glob / Substring)
@@ -131,7 +181,7 @@ impl FilterPredicates {
                 || matches_pattern(pat, &entry.narinfo_meta.store_path)
                 || matches_pattern(pat, &entry.narinfo_meta.nar_basename)
             {
-                reasons.push("Pattern Match");
+                reasons.push(MatchReason::Pattern);
                 break;
             }
         }
@@ -143,10 +193,12 @@ impl FilterPredicates {
             let time_matched = match tf {
                 TimeFilter::Before(dt) => added_utc < *dt,
                 TimeFilter::After(dt) => added_utc > *dt,
-                TimeFilter::Between(start, end) => added_utc >= *start && added_utc <= *end,
+                TimeFilter::Between(TimeRange { start, end }) => {
+                    added_utc > *start && added_utc < *end
+                }
             };
             if time_matched {
-                reasons.push("Time Range Match");
+                reasons.push(MatchReason::Time);
             }
         }
 
@@ -155,28 +207,22 @@ impl FilterPredicates {
             let size_matched = match sf {
                 SizeFilter::MinBytes(min) => entry.nar_size >= *min,
                 SizeFilter::MaxBytes(max) => entry.nar_size <= *max,
-                SizeFilter::Range(min, max) => entry.nar_size >= *min && entry.nar_size <= *max,
+                SizeFilter::Range(SizeRange { min, max }) => {
+                    entry.nar_size >= *min && entry.nar_size <= *max
+                }
             };
             if size_matched {
-                reasons.push("Size Threshold Match");
+                reasons.push(MatchReason::Size);
             }
         }
 
         // 6. CI Job / Run ID 精确匹配
         if let Some(origin) = &entry.origin {
-            if !self.origin_jobs.is_empty()
-                && origin
-                    .job_id
-                    .as_ref()
-                    .is_some_and(|job_id| self.origin_jobs.contains(job_id))
-            {
-                reasons.push("Origin Job Match");
+            if self.origin_jobs.contains(&origin.job_id) {
+                reasons.push(MatchReason::Job);
             }
-            for run_id in &self.origin_runs {
-                if origin.run_id == Some(*run_id) {
-                    reasons.push("Origin Run Match");
-                    break;
-                }
+            if self.origin_runs.contains(&origin.run_id) {
+                reasons.push(MatchReason::Run);
             }
         }
 
@@ -209,8 +255,8 @@ impl FilterPredicates {
                 TimeFilter::After(dt) => {
                     parts.push(format!("newer_than={}", timestamp::precise_offset(*dt)))
                 }
-                TimeFilter::Between(start, end) => parts.push(format!(
-                    "time_between=[{}, {}]",
+                TimeFilter::Between(TimeRange { start, end }) => parts.push(format!(
+                    "time_between=({}, {})",
                     timestamp::precise_offset(*start),
                     timestamp::precise_offset(*end)
                 )),
@@ -220,13 +266,13 @@ impl FilterPredicates {
             match sf {
                 SizeFilter::MinBytes(min) => parts.push(format!("min_size={}B", min)),
                 SizeFilter::MaxBytes(max) => parts.push(format!("max_size={}B", max)),
-                SizeFilter::Range(min, max) => {
+                SizeFilter::Range(SizeRange { min, max }) => {
                     parts.push(format!("size_range=[{}B, {}B]", min, max))
                 }
             }
         }
         if !self.origin_jobs.is_empty() {
-            let mut jobs: Vec<_> = self.origin_jobs.iter().cloned().collect();
+            let mut jobs: Vec<_> = self.origin_jobs.iter().map(ToString::to_string).collect();
             jobs.sort();
             parts.push(format!("origin_jobs=[{}]", jobs.join(", ")));
         }
@@ -451,7 +497,14 @@ pub fn evaluate_cache_query(
                 if let Some(reasons) = predicates.evaluate_entry(hash, entry) {
                     initial_matched.insert(hash.clone());
                     initial_matched_hashes.push(hash.clone());
-                    reason_map.insert(hash.clone(), reasons.join(", "));
+                    reason_map.insert(
+                        hash.clone(),
+                        reasons
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    );
                 }
             }
             SelectionScope::None => {
@@ -558,4 +611,38 @@ pub fn evaluate_cache_query(
         matched_bytes,
         unmatched_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::fields;
+    use time::SignedDuration;
+
+    #[test]
+    fn exact_size_endpoints_and_strict_time_bounds() {
+        let hash = StoreHash::parse(&"0".repeat(32)).unwrap();
+        let entry = IndexEntry::try_from(fields(&hash, "test")).unwrap();
+        let now = timestamp::parse(&entry.added).unwrap();
+        let mut filter = FilterPredicates::default();
+        for (start, end, expected) in [(-1, 0, false), (0, 1, false), (-1, 1, true)] {
+            filter.time_filter = TimeFilter::between(
+                now + SignedDuration::seconds(start),
+                now + SignedDuration::seconds(end),
+            );
+            assert_eq!(filter.evaluate_entry(&hash, &entry).is_some(), expected);
+        }
+        assert!(TimeFilter::between(now, now).is_none());
+        filter.time_filter = None;
+        for (min, max, expected) in [
+            (100, 100, true),
+            (99, 100, true),
+            (101, 102, false),
+            (100, 101, true),
+        ] {
+            filter.size_filter = SizeFilter::range(min, max);
+            assert_eq!(filter.evaluate_entry(&hash, &entry).is_some(), expected);
+        }
+        assert!(SizeFilter::range(101, 100).is_none());
+    }
 }

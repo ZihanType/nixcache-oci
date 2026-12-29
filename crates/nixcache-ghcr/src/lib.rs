@@ -28,9 +28,8 @@ pub use auth::{
     BearerChallenge, RegistryCredentials, parse_www_authenticate, parse_www_authenticate_value,
 };
 pub use backend::{
-    GHCR_HOST, GitHubContainerMetadata, GitHubPackageVersion, GitHubPackageVersionMetadata,
-    GitHubPackagesClient, RegistryEndpoint, RegistryEndpointError, Visibility,
-    canonical_repository,
+    GHCR_HOST, GitHubPackageVersion, GitHubPackagesClient, RegistryEndpoint, RegistryEndpointError,
+    VersionId, Visibility, canonical_repository,
 };
 pub use client::{
     BlobClient, DeletionClient, FetchedOciArtifact, GhcrConfig, IndexClient, ManifestClient,
@@ -41,9 +40,10 @@ pub use error::{OciError, TokenError, TransportError};
 pub use integrity::{ContentDigest, verify_buffered_body, verify_size};
 pub use limits::{OciReadLimits, ReadLimitsError};
 pub use manifest::{
-    CacheLayerMediaType, EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, OCI_IMAGE_CONFIG_MEDIA_TYPE,
-    OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciArtifactManifest, OciDescriptor,
-    OciImageIndex, OciImageManifest, OciPlatform, build_image_index,
+    CacheLayerMediaType, DescriptorMediaType, EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE,
+    OCI_IMAGE_CONFIG_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+    OciArtifactManifest, OciDescriptor, OciImageIndex, OciImageManifest, OciPlatform,
+    build_image_index,
 };
 pub use mock::{MockPutRequest, MockResponse, MockRouterTransport};
 pub use nixcache_core::{

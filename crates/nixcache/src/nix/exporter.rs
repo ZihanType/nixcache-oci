@@ -9,7 +9,8 @@ use std::{
 use async_compression::{Level, tokio::write::ZstdEncoder};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{
-    IndexEntry, NarDigest, NarInfoMeta, OriginMetadata, StoreHash, SystemArch, timestamp,
+    IndexEntry, IndexEntryFields, NarDigest, NarInfoFields, NarInfoMeta, OriginMetadata, StoreHash,
+    SystemArch, timestamp,
 };
 use nixcache_ghcr::{
     BlobTransfer, OciClient, OciError, OciTransport, ReqwestTransport, TransportError,
@@ -25,14 +26,14 @@ use tracing::info;
 use crate::{
     error::{BuilderError, CompressionError, NarInfoParseError, NixExecError},
     nix::{
-        diagnostic::{Cause, Failures, Step},
+        diagnostic::{Cause, Decision, Failures, Stage, Step},
         driver::parse_path_info_items_typed,
         filter::NixPathInfoItem,
         signing::PathSigner,
     },
     receipt::{content, verify_private},
-    retention::invalid,
     snapshot::archives::verify_uploaded,
+    validation::ExportError,
 };
 
 fn transient(error: &OciError) -> bool {
@@ -66,9 +67,11 @@ pub(crate) fn retryable(error: &BuilderError) -> bool {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq, serde::Serialize)]
 pub(crate) enum ExportPhase {
+    #[serde(rename = "background")]
     Background,
+    #[serde(rename = "reconcile")]
     Final,
 }
 
@@ -119,7 +122,7 @@ impl ExportAttempts {
             }
             self.used += 1;
             let observed = self.failures.as_ref().map(|failures| {
-                failures.observe(client, "registryRead", phase, self.used, &item.path)
+                failures.observe(client, Stage::RegistryRead, phase, self.used, &item.path)
             });
             let result = ParallelExporter::export_single_item_stream(
                 item,
@@ -136,13 +139,13 @@ impl ExportAttempts {
             let transient = retryable(error);
             if let Some(failures) = &self.failures {
                 let decision = if !transient {
-                    "reject"
+                    Decision::Reject
                 } else if self.used < limit {
-                    "retry"
+                    Decision::Retry
                 } else if matches!(phase, ExportPhase::Background) {
-                    "defer"
+                    Decision::Defer
                 } else {
-                    "exhausted"
+                    Decision::Exhausted
                 };
                 failures.record(
                     phase,
@@ -156,7 +159,7 @@ impl ExportAttempts {
                 return result;
             }
         }
-        Err(invalid("本轮上传尝试次数已耗尽"))
+        Err(BuilderError::Export(ExportError::Exhausted))
     }
 }
 
@@ -210,20 +213,14 @@ impl ParallelExportConfig {
         }
     }
 
-    pub fn default_adaptive() -> Self {
-        Self {
+    pub fn default_adaptive() -> Result<Self, BuilderError> {
+        Ok(Self {
             concurrency: Self::default_concurrency(),
             signing_key_file: None,
             strict: false,
-            system: SystemArch::detect_current(),
+            system: SystemArch::detect_current()?,
             origin: None,
-        }
-    }
-}
-
-impl Default for ParallelExportConfig {
-    fn default() -> Self {
-        Self::default_adaptive()
+        })
     }
 }
 
@@ -238,10 +235,10 @@ pub struct ExportedStorePath {
 }
 
 /// 并行导出总览报告
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct ParallelExportReport {
     pub successful: Vec<ExportedStorePath>,
-    pub failed: Vec<(String, String)>,
+    pub failed: Vec<(String, BuilderError)>,
     pub total_bytes_uploaded: u64,
     pub elapsed: Duration,
 }
@@ -287,7 +284,7 @@ impl ParallelExporter {
         let key_file = config
             .signing_key_file
             .as_deref()
-            .ok_or_else(|| invalid("路径清单需要签名密钥"))?;
+            .ok_or(BuilderError::Export(ExportError::MissingKey))?;
         let signer = PathSigner::load(key_file).await?;
 
         let concurrency = config.concurrency.max(1);
@@ -309,7 +306,7 @@ impl ParallelExporter {
                         signer,
                     )
                     .await;
-                (item.path, res, attempts.sent())
+                (item.path.clone(), res, attempts.sent())
             }
         }));
 
@@ -332,12 +329,7 @@ impl ParallelExporter {
                     if config.strict {
                         return Err(e);
                     }
-                    // 注册表上传地址可能包含临时查询参数，诊断仅保留此前的错误信息。
-                    let mut message = e.to_string();
-                    if let Some(offset) = message.find('?') {
-                        message.truncate(offset);
-                    }
-                    report.failed.push((path, message));
+                    report.failed.push((path, e));
                 }
             }
         }
@@ -433,9 +425,10 @@ impl ParallelExporter {
             .spawn()
             .map_err(NixExecError::Process)?;
 
-        let dump_stdout = dump_proc.stdout.take().ok_or_else(|| {
-            NixExecError::Execution("Failed to capture nix store dump-path stdout".to_string())
-        })?;
+        let dump_stdout = dump_proc
+            .stdout
+            .take()
+            .ok_or(NixExecError::MissingDumpStdout)?;
 
         let (reader, writer) = tokio::io::duplex(DUPLEX_BUFFER_SIZE);
 
@@ -507,7 +500,7 @@ impl ParallelExporter {
 
         // 构造 NarInfo 与 IndexEntry
 
-        let narinfo_meta = NarInfoMeta {
+        let narinfo_meta = NarInfoMeta::try_from(NarInfoFields {
             store_path: store_path.to_string(),
             nar_basename: format!("{}.nar.zst", hash),
             compression: Some("zstd".to_string()),
@@ -518,7 +511,7 @@ impl ParallelExporter {
             deriver: deriver_bname,
             signatures: item.signatures.clone(),
             ca: item.ca.clone(),
-        };
+        })?;
 
         let name = Path::new(store_path)
             .file_name()
@@ -527,7 +520,7 @@ impl ParallelExporter {
             .map(|x| x.1.to_string())
             .ok_or_else(|| NarInfoParseError::InvalidStorePath(store_path.clone()))?;
 
-        let mut index_entry = IndexEntry {
+        let mut index_entry = IndexEntry::try_from(IndexEntryFields {
             manifest: None,
             name,
             system: Some(system),
@@ -537,7 +530,7 @@ impl ParallelExporter {
             nar_size: item.nar_size,
             added: timestamp::seconds_z(UtcDateTime::now()),
             origin,
-        };
+        })?;
         // 新建路径清单后即可用于无索引恢复，须先回读核对压缩摘要、解压内容和两种大小。
         attempts.stage = Step::Verify;
         verify_uploaded(oci_client, &index_entry).await?;
@@ -545,10 +538,7 @@ impl ParallelExporter {
         // 标准 Nix 签名和清单绑定使用同一已核实的密钥。仅对回读通过的正文签名，
         // 不能把测试或构建用签名写回本机 Store，也不能让它成为后续构建的复用依据。
         if verify_private(item, &signer.public_key).is_err() {
-            index_entry
-                .narinfo_meta
-                .signatures
-                .push(signer.sign(&expected));
+            index_entry.add_signature(signer.sign(&expected))?;
         }
         oci_client
             .paths()
@@ -559,7 +549,7 @@ impl ParallelExporter {
         let manifest_digest = index_entry
             .manifest
             .as_ref()
-            .ok_or_else(|| invalid("缺少清单摘要"))?
+            .ok_or(BuilderError::Export(ExportError::MissingDigest))?
             .digest
             .clone();
 
@@ -584,7 +574,8 @@ mod tests {
 
     use async_compression::tokio::{bufread::ZstdDecoder, write::ZstdEncoder};
     use nixcache_core::{
-        IndexEntry, NarDigest, NarInfoMeta, OriginMetadata, StoreHash, SystemArch,
+        IndexEntry, IndexEntryFields, NarDigest, NarInfoFields, NarInfoMeta, OriginMetadata,
+        StoreHash, SystemArch,
     };
     use nixcache_ghcr::create_tokio_reqwest_client;
     use tempfile::tempdir;
@@ -605,7 +596,7 @@ mod tests {
         let array_json = r#"[
             {
                 "path": "/nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-test-pkg",
-                "narHash": "sha256:1111",
+                "narHash": "sha256:0111111111111111111111111111111111111111111111111111",
                 "narSize": 1024,
                 "references": ["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-dep"],
                 "deriver": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-test.drv",
@@ -620,7 +611,10 @@ mod tests {
             item.path,
             "/nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-test-pkg"
         );
-        assert_eq!(item.nar_hash, "sha256:1111");
+        assert_eq!(
+            item.nar_hash,
+            "sha256:0111111111111111111111111111111111111111111111111111"
+        );
         assert_eq!(item.nar_size, 1024);
         assert_eq!(
             item.normalized_references(),
@@ -634,7 +628,7 @@ mod tests {
 
         let object_json = r#"{
             "/nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-test-pkg": {
-                "narHash": "sha256:2222",
+                "narHash": "sha256:0222222222222222222222222222222222222222222222222222",
                 "narSize": 2048,
                 "references": []
             }
@@ -647,7 +641,10 @@ mod tests {
             item2.path,
             "/nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-test-pkg"
         );
-        assert_eq!(item2.nar_hash, "sha256:2222");
+        assert_eq!(
+            item2.nar_hash,
+            "sha256:0222222222222222222222222222222222222222222222222222"
+        );
         assert_eq!(item2.nar_size, 2048);
     }
 
@@ -658,7 +655,7 @@ mod tests {
             "1111111111111111111111111111111111111111111111111111111111111111",
         )
         .unwrap();
-        let meta = NarInfoMeta {
+        let meta = NarInfoMeta::try_from(NarInfoFields {
             store_path: "/nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-test".to_string(),
             nar_basename: "s66mzxpvicwk07gjbjfw9izjfa797vsw.nar.zst".to_string(),
             compression: Some("zstd".to_string()),
@@ -667,23 +664,25 @@ mod tests {
                     .to_string(),
             ),
             file_size: Some(100),
-            nar_hash: "sha256:2222".to_string(),
+            nar_hash: "sha256:0222222222222222222222222222222222222222222222222222".to_string(),
             references: vec![],
             deriver: None,
             signatures: vec![],
             ca: None,
-        };
+        })
+        .unwrap();
 
-        let index_entry = IndexEntry {
+        let index_entry = IndexEntry::try_from(IndexEntryFields {
             manifest: None,
             name: "test".to_string(),
-            system: Some(SystemArch::from("x86_64-linux")),
+            system: Some(SystemArch::X86_64Linux),
             narinfo_meta: meta,
             nar_digest: nar_digest.clone(),
             nar_size: 200,
             added: "2026-08-29T00:00:00Z".to_string(),
             origin: None,
-        };
+        })
+        .unwrap();
 
         let exported = ExportedStorePath {
             store_hash: store_hash.clone(),
@@ -784,7 +783,7 @@ mod tests {
             Default::default(),
         )
         .unwrap();
-        let config = super::ParallelExportConfig::default();
+        let config = super::ParallelExportConfig::default_adaptive().unwrap();
         let report = ParallelExporter::export_and_upload_paths(&[], &oci, &config)
             .await
             .unwrap();
@@ -859,7 +858,7 @@ mod tests {
             .await
             .unwrap();
         for item in &mut items {
-            item.signatures = vec![signer.sign(&content(item).unwrap())];
+            item.set_signatures(vec![signer.sign(&content(item).unwrap())]);
         }
 
         let server = MockServer::start().await;
@@ -889,9 +888,10 @@ mod tests {
             strict: true,
             system: SystemArch::X86_64Linux,
             origin: Some(OriginMetadata {
-                run_id: Some(42),
-                job_id: Some("test".to_string()),
-                ..Default::default()
+                run_id: 42.try_into().unwrap(),
+                run_attempt: 1.try_into().unwrap(),
+                job_id: "test".parse().unwrap(),
+                runner_id: "runner".parse().unwrap(),
             }),
         };
         let report = ParallelExporter::export_and_upload_paths_with_preinfo(&items, &oci, &config)
@@ -915,7 +915,7 @@ mod tests {
 
     #[test]
     fn test_parallel_export_config_adaptive() {
-        let config = super::ParallelExportConfig::default_adaptive();
+        let config = super::ParallelExportConfig::default_adaptive().unwrap();
         let cpus = num_cpus::get();
         let expected = match cpus {
             0..=2 => 2,

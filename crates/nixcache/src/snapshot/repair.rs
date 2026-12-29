@@ -6,7 +6,7 @@ use std::{
 
 use nixcache_core::json::from_slice;
 use nixcache_core::{
-    IndexEntry, StoreHash,
+    IndexEntry, RunAttempt, RunId, StoreHash,
     metadata::SnapshotRetry,
     retention::{Isolation, Retry},
 };
@@ -15,7 +15,8 @@ use serde::Serialize;
 use serde_json::to_string;
 
 use super::{
-    AuthTokenArgs, Evidence, ManagedArchive, Materials, OciTargetArgs, Result, Run,
+    AuthTokenArgs, Diagnostic, ManagedArchive, Materials, OciTargetArgs, Result, Run,
+    WorkflowError,
     archives::verify_uploaded,
     checks::{
         Status::{self, *},
@@ -67,11 +68,14 @@ async fn commit(oci: &Registry, production: Production) -> Result<String> {
 
 fn expected(entry: &IndexEntry) -> Result<ManagedArchive> {
     Ok(ManagedArchive {
-        compressed_size: entry.narinfo_meta.file_size.ok_or("缺少压缩大小")?,
+        compressed_size: entry
+            .narinfo_meta
+            .file_size
+            .ok_or(WorkflowError::MissingSize)?,
         manifest_digest: entry
             .manifest
             .as_ref()
-            .ok_or("缺少路径清单")?
+            .ok_or(WorkflowError::MissingPathManifest)?
             .digest
             .clone(),
     })
@@ -80,7 +84,7 @@ fn expected(entry: &IndexEntry) -> Result<ManagedArchive> {
 async fn inspect(oci: &Registry, entry: &IndexEntry, expected: &ManagedArchive) -> Result<Status> {
     let head = expected.blob(oci, &entry.nar_digest).await;
     if !matches!(head, Present | Missing | Conflict) {
-        return Err("无法确认归档状态".into());
+        return Err(WorkflowError::ArchiveState);
     }
     let body = match verify_uploaded(oci, entry).await {
         Ok(_) => Present,
@@ -88,7 +92,7 @@ async fn inspect(oci: &Registry, entry: &IndexEntry, expected: &ManagedArchive) 
     };
     match (head, body) {
         (Present, Present | Conflict) | (Conflict, Conflict) | (Missing, Missing) => Ok(body),
-        _ => Err("正文检查结果不确定".into()),
+        _ => Err(WorkflowError::BodyState),
     }
 }
 
@@ -96,33 +100,36 @@ pub(super) async fn confirm(
     session: &Run<'_>,
     input: &Path,
     diagnostics: &Path,
-    run: u64,
-    attempt: u64,
+    run: RunId,
+    attempt: RunAttempt,
     claim_retry: bool,
     auth: AuthTokenArgs,
 ) -> Result<()> {
-    let evidence: Evidence = from_slice(&open_repair(
+    let Diagnostic::Archives { evidence } = from_slice(&open_repair(
         session,
         diagnostics,
         Purpose::Diagnostic,
         run,
         attempt,
-    )?)?;
-    if evidence.run != run || evidence.round == 0 || evidence.round > attempt {
-        return Err("诊断来源不符".into());
+    )?)?
+    else {
+        return Err(WorkflowError::NotRepairable);
+    };
+    if evidence.run != run || evidence.round > attempt {
+        return Err(WorkflowError::DiagnosticOrigin);
     }
     let raw = open_repair(session, input, Purpose::Snapshot, run, evidence.round)?;
     let materials: Materials = from_slice(&raw)?;
     let snapshot = materials.check(session, Some(&evidence)).await?;
     if evidence.repo != snapshot.evidence.repo
         || evidence.level != snapshot.evidence.level
-        || evidence.faults.is_empty()
+        || !evidence.repairable()
         || evidence
             .faults
             .iter()
             .any(|(digest, fault)| snapshot.archives.get(digest) != Some(&fault.expected))
     {
-        return Err("诊断归档与原快照不符".into());
+        return Err(WorkflowError::DiagnosticScope);
     }
     let oci = connect(session, auth, true).await?;
     let key = &snapshot.key;
@@ -134,7 +141,7 @@ pub(super) async fn confirm(
         run,
         round: evidence.round,
         attempt,
-        frozen_at: evidence.frozen_at,
+        frozen_at: evidence.frozen_at.try_into()?,
         claimed: false,
     };
     if claim_retry && current.ledger.retries.get(token) != Some(&ticket) {
@@ -145,12 +152,12 @@ pub(super) async fn confirm(
     let mut affected = HashSet::new();
     let mut bodies = HashMap::new();
     for (hash, fault) in &evidence.faults {
-        let original = frozen.entries.get(hash).ok_or("原快照缺少路径")?;
+        let original = frozen.entries.get(hash).ok_or(WorkflowError::MissingPath)?;
         if frozen.is_isolated(hash)
             || materials.prepared.selected.get(hash) != Some(original.as_ref())
             || expected(original)? != fault.expected
         {
-            return Err("原始故障依据不符".into());
+            return Err(WorkflowError::FaultIdentity);
         }
         let Some(entry) = current
             .entries
@@ -248,7 +255,7 @@ pub(super) async fn confirm(
         let digest = commit(&oci, current).await?;
         current = Production::load(&oci, key, None).await?;
         if current.digest() != digest {
-            return Err("生产索引已变更，拒绝继续修复".into());
+            return Err(WorkflowError::ProductionChanged);
         }
     }
     release(&oci, key, current, affected, &mut summary).await?;
@@ -259,7 +266,7 @@ impl Summary {
     fn finish(&self) -> Result<()> {
         println!("{}", to_string(self)?);
         if self.uncertain != 0 {
-            return Err("部分故障无法确认，保留其原有状态".into());
+            return Err(WorkflowError::Uncertain);
         }
         Ok(())
     }
@@ -318,9 +325,9 @@ pub(super) async fn retries(session: &Run<'_>, auth: AuthTokenArgs) -> Result<()
         .values()
         .filter(|ticket| !ticket.claimed && ticket.active(now))
         .map(|ticket| SnapshotRetry {
-            run: ticket.run.to_string(),
-            round: ticket.round.to_string(),
-            attempt: ticket.attempt.to_string(),
+            run: ticket.run,
+            round: ticket.round,
+            attempt: ticket.attempt,
             frozen_at: ticket.frozen_at,
         })
         .collect::<Vec<_>>();

@@ -10,8 +10,28 @@ pub enum CliError {
     #[error("Test binaries require --test-ghcr-port in 1..=65535")]
     MissingTestPort,
 
-    #[error("{0}")]
-    InvalidInput(&'static str),
+    #[error("无法读取 GitHub 令牌文件 {0}")]
+    TokenFile(#[source] io::Error),
+    #[error("请显式指定 --github-token-file 或通过管道使用 --github-token-stdin")]
+    MissingToken,
+    #[error("GitHub 令牌格式无效")]
+    TokenSyntax,
+    #[error("缺少 --public-key")]
+    MissingKey,
+    #[error("--public-key 需要带名称的 Nix Ed25519 公钥")]
+    InvalidKey,
+    #[error("显式运行信息与当前作业不符 {0}")]
+    RunMismatch(&'static str),
+    #[error("--older-than 必须晚于 --newer-than 对应的时刻")]
+    TimeRange,
+    #[error("--min-size 不能大于 --max-size")]
+    SizeRange,
+    #[error("--all 与条目筛选条件不能同时使用")]
+    AllConflict,
+    #[error("--flake-path 和 --attributes 必须一起提供且不能为空")]
+    FlakeSelection,
+    #[error("筛选条件不能为空")]
+    EmptySelection,
 
     #[error("I/O error during CLI operations: {0}")]
     Io(#[from] io::Error),

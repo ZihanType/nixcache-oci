@@ -1,10 +1,11 @@
 use nixcache_core::{
-    CacheIndexRoot, IndexEntry, NarDigest, NarInfoMeta, OriginMetadata, ShardDataPayload,
-    ShardDescriptor, StoreHash, SystemArch, UploadLedger,
+    CacheIndexRoot, IndexEntry, IndexEntryFields, NarDigest, NarInfoFields, NarInfoMeta,
+    OriginMetadata, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch, UploadLedger,
 };
 use nixcache_ghcr::{IndexCodec, MockRouterTransport, OciClient, create_tokio_reqwest_client};
-use serde_json::{Value, json, to_value};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use time::UtcDateTime;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
@@ -30,36 +31,41 @@ fn sample_sharded_arch_index_data(system: SystemArch) -> (CacheIndexRoot, ShardD
         "s66mzxpvicwk07gjbjfw9izjfa797vsa"
     };
     let hash = StoreHash::parse(hash_str).unwrap();
-    let mut shard_payload = ShardDataPayload::new(hash.shard_id()).unwrap();
-    shard_payload.entries.insert(
-        hash.clone(),
-        IndexEntry {
-            manifest: None,
-            name: format!("pkg-{}", system.as_str()),
-            system: Some(system),
-            narinfo_meta: NarInfoMeta {
-                store_path: format!("/nix/store/{}-pkg", hash),
-                nar_basename: format!("pkg-{}.nar.xz", system.as_str()),
-                nar_hash: "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
-                    .to_string(),
-                ..Default::default()
-            },
-            nar_digest: NarDigest::new_sha256(
-                "0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0",
-            )
-            .unwrap(),
-            nar_size: 2048,
-            added: "2026-08-29T12:00:00Z".to_string(),
-            origin: Some(OriginMetadata {
-                run_id: Some(42),
-                job_id: Some("ci-build".to_string()),
-                ..Default::default()
-            }),
-        },
-    );
-
-    let mut root_index = CacheIndexRoot::new("test/repo", "ghcr.io");
-    root_index.public_key = "cache.example.com-1:key123".to_string();
+    let entry = IndexEntry::try_from(IndexEntryFields {
+        manifest: None,
+        name: format!("pkg-{}", system.as_str()),
+        system: Some(system),
+        narinfo_meta: NarInfoMeta::try_from(NarInfoFields {
+            store_path: format!("/nix/store/{hash}-pkg-{}", system.as_str()),
+            nar_basename: format!("pkg-{}.nar.xz", system.as_str()),
+            nar_hash: "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
+                .to_string(),
+            ..Default::default()
+        })
+        .unwrap(),
+        nar_digest: NarDigest::new_sha256(
+            "0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0",
+        )
+        .unwrap(),
+        nar_size: 2048,
+        added: "2026-08-29T12:00:00Z".to_string(),
+        origin: Some(OriginMetadata {
+            run_id: 42.try_into().unwrap(),
+            run_attempt: 1.try_into().unwrap(),
+            job_id: "ci-build".try_into().unwrap(),
+            runner_id: "runner".try_into().unwrap(),
+        }),
+    })
+    .unwrap();
+    let shard_payload =
+        ShardDataPayload::with_entries(hash.shard_id(), HashMap::from([(hash, entry)])).unwrap();
+    let mut root_index = CacheIndexRoot::new("test/repo", "ghcr.io").unwrap();
+    root_index
+        .set_publication(
+            root_index.generated.clone(),
+            "cache.example.com-1:key123".into(),
+        )
+        .unwrap();
 
     (root_index, shard_payload)
 }
@@ -144,7 +150,7 @@ async fn global_manifest_commits_all_shards_and_rejects_mismatched_layers() {
     let (mut root, shard) = sample_sharded_arch_index_data(SystemArch::X86_64Linux);
     let client = oci.indexes();
     let (digest, size, raw) = client.push_shard_data(&shard).await.unwrap();
-    root.shards[usize::from(shard.shard_id)] = ShardDescriptor::new(
+    let descriptor = ShardDescriptor::new(
         shard.shard_id,
         &digest,
         size,
@@ -153,8 +159,9 @@ async fn global_manifest_commits_all_shards_and_rejects_mismatched_layers() {
         shard.compute_merkle_hash().unwrap(),
     )
     .unwrap();
-    root.recalculate_merkle_root().unwrap();
-    let ledger = UploadLedger::new("test/repo".into(), "ghcr.io".into(), UtcDateTime::now());
+    root.replace_shard(descriptor).unwrap();
+    let ledger =
+        UploadLedger::new("test/repo".into(), "ghcr.io".into(), UtcDateTime::now()).unwrap();
     let layer = oci.retention().write_ledger(&ledger).await.unwrap();
     client.commit("cache-index", &root, &layer).await.unwrap();
     let (loaded, _) = client
@@ -169,24 +176,29 @@ async fn global_manifest_commits_all_shards_and_rejects_mismatched_layers() {
         .unwrap()
         .unwrap();
     assert_eq!(manifest.layers.len(), 3);
-    // 具名字段可独立增减，额外字段不参与分片摘要或层次校验。
-    let mut fields = to_value(&root).unwrap();
-    assert!(fields.get("last_promoted_run").is_none());
-    for value in [Value::Null, json!(42)] {
-        fields["last_promoted_run"] = value;
+    // 当前索引只接受已声明的字段。直接给编码器传入额外字段模拟不受信输入。
+    #[derive(Serialize)]
+    struct ExtraField<'a> {
+        #[serde(flatten)]
+        root: &'a CacheIndexRoot,
+        last_promoted_run: Option<u64>,
+    }
+    for last_promoted_run in [None, Some(42)] {
+        let fields = ExtraField {
+            root: &root,
+            last_promoted_run,
+        };
         let (digest, size, _) = oci.blobs().push_zstd_metadata(&fields).await.unwrap();
         let mut candidate = manifest.clone();
-        candidate.layers[0].digest = digest.to_string();
+        candidate.layers[0].digest = digest;
         candidate.layers[0].size = size;
-        assert_eq!(
+        assert!(
             client
                 .decode_root_manifest(&candidate, "cache-index")
                 .await
-                .unwrap(),
-            root
+                .is_err()
         );
     }
-
     let shard_layer = manifest.layers.pop().unwrap();
     assert!(
         client
@@ -195,7 +207,7 @@ async fn global_manifest_commits_all_shards_and_rejects_mismatched_layers() {
             .is_err()
     );
     manifest.layers.push(shard_layer);
-    manifest.layers[0].media_type = "application/json".into();
+    manifest.layers[0].media_type = "application/json".to_owned().try_into().unwrap();
     assert!(
         client
             .decode_root_manifest(&manifest, "cache-index")

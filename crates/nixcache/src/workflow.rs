@@ -1,0 +1,151 @@
+//! 发布与复验共享同一份经过认证的计划和校验错误。
+use crate::round::{ReadErrors, Rejection};
+use crate::{BuilderError, artifact::ArtifactError, options::CliError, snapshot::Evidence};
+use nixcache_core::SystemArch;
+use nixcache_core::{CoreError, NarInfoParseError, TypeError, json::JsonError};
+use nixcache_ghcr::OciError;
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, io};
+use strum::EnumDiscriminants;
+use thiserror::Error;
+use time::error::ComponentRange;
+
+#[derive(Debug, Error, EnumDiscriminants)]
+#[strum_discriminants(name(Failure), derive(Serialize, Deserialize))]
+pub enum WorkflowError {
+    #[error(transparent)]
+    NarInfo(#[from] NarInfoParseError),
+    #[error(transparent)]
+    Archives(#[from] Evidence),
+    #[error("普通验收故障不能用于修复")]
+    NotRepairable,
+    #[error("{failure}，保存加密诊断失败 {source}")]
+    DiagnosticWrite {
+        failure: Box<Self>,
+        source: ArtifactError,
+    },
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Builder(#[from] BuilderError),
+    #[error(transparent)]
+    Cli(#[from] CliError),
+    #[error(transparent)]
+    Oci(#[from] OciError),
+    #[error(transparent)]
+    Artifact(#[from] ArtifactError),
+    #[error(transparent)]
+    Decode(#[from] JsonError),
+    #[error(transparent)]
+    Encode(#[from] serde_json::Error),
+    #[error(transparent)]
+    Time(#[from] ComponentRange),
+    #[error(transparent)]
+    Core(#[from] CoreError),
+    #[error(transparent)]
+    Value(#[from] TypeError),
+    #[error(transparent)]
+    Official(#[from] reqwest::Error),
+    #[error("缺少预期平台")]
+    MissingPlatforms,
+    #[error("无效或重复平台")]
+    DuplicatePlatform,
+    #[error("缺少回执来源")]
+    MissingSources,
+    #[error("缺少有效回执来源")]
+    SourceSelection,
+    #[error("回执来源、范围或平台不符")]
+    ReceiptIdentity,
+    #[error("无效回执时间")]
+    Timestamp,
+    #[error("回执已过期")]
+    Expired,
+    #[error("受控清单不符")]
+    Manifest,
+    #[error("缺少压缩大小")]
+    MissingSize,
+    #[error("共享归档大小冲突")]
+    SharedSize,
+    #[error(transparent)]
+    ReadChecks(#[from] ReadErrors),
+    #[error("缺少输入文件")]
+    MissingInput,
+    #[error("构建输入为空")]
+    EmptyInput,
+    #[error("生产内容与回执冲突")]
+    PublicationConflict,
+    #[error("缺少探针")]
+    MissingProbe,
+    #[error("验收探针重复")]
+    DuplicateProbe,
+    #[error("缺少官方证明")]
+    OfficialProof,
+    #[error("本轮缺少有效新回执，保留原快照 {0:?}")]
+    NoReceipts(BTreeMap<SystemArch, Rejection>),
+    #[error("缺少当前尝试")]
+    NoAttempt,
+    #[error("发布环境或构建轮次不符")]
+    Environment,
+    #[error("发布计划与本次运行不符")]
+    PlanIdentity,
+    #[error("无法确认原清单已提交，禁止重新发布")]
+    UnconfirmedCommit,
+    #[error("原清单内容不符")]
+    CommitContent,
+    #[error("原清单所选归档不符")]
+    SelectedArchive,
+    #[error("验收窗口已过期")]
+    Window,
+    #[error("轮次、来源或平台不符")]
+    SnapshotOrigin,
+    #[error("回执摘要或选择范围不符")]
+    ReceiptDigest,
+    #[error("缺少验收探针")]
+    VerificationProbe,
+    #[error("缺少受控清单")]
+    MissingManifest,
+    #[error("原提交缺少私有路径")]
+    MissingPrivate,
+    #[error("选定归档超出捕获范围")]
+    Scope,
+    #[error("官方归档范围不符")]
+    OfficialScope,
+    #[error("官方归档身份或签名不符")]
+    OfficialSignature,
+    #[error("诊断与快照不符")]
+    SnapshotIdentity,
+    #[error("验收空间估计溢出")]
+    SpaceOverflow,
+    #[error("生产快照摘要不符")]
+    SnapshotDigest,
+    #[error("原生产快照路径已隔离或选定归档不符")]
+    PublishedEntry,
+    #[error("快照轮次不符")]
+    Round,
+    #[error("缺少路径清单")]
+    MissingPathManifest,
+    #[error("无法确认归档状态")]
+    ArchiveState,
+    #[error("正文检查结果不确定")]
+    BodyState,
+    #[error("诊断来源不符")]
+    DiagnosticOrigin,
+    #[error("诊断归档与原快照不符")]
+    DiagnosticScope,
+    #[error("原快照缺少路径")]
+    MissingPath,
+    #[error("原始故障依据不符")]
+    FaultIdentity,
+    #[error("生产索引已变更，拒绝继续修复")]
+    ProductionChanged,
+    #[error("部分故障无法确认，保留其原有状态")]
+    Uncertain,
+    #[error("官方来源不可用")]
+    OfficialOrigin,
+    #[error("缺少官方归档")]
+    OfficialArchive,
+    #[error("缺少原始归档")]
+    MissingArchive,
+    #[error("冻结验收代理中断")]
+    Interrupted,
+}

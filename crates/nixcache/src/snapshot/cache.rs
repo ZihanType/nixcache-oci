@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::{Stats, WorkflowError};
 use axum::{
     Router,
     body::Body,
@@ -21,11 +22,11 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryStreamExt, stream};
+use nixcache_core::NarInfoMeta;
 use nixcache_core::{NarDigest, NarInfo, StoreHash, validate_store_path};
 use nixcache_ghcr::{OciClient, OciError, ReqwestTransport};
 use reqwest::{Client, redirect::Policy};
 use ring::digest::{Context, SHA256};
-use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
 use tokio::{fs::File, io::AsyncWriteExt, net::TcpListener, sync::OnceCell};
 use tokio_util::io::ReaderStream;
@@ -53,14 +54,14 @@ pub(crate) async fn official_archives(
     required: &BTreeSet<StoreHash>,
 ) -> SnapshotResult<BTreeMap<StoreHash, String>> {
     let client = &http()?;
-    let base = &official::origin().ok_or("官方来源不可用")?;
+    let base = &official::origin().ok_or(WorkflowError::OfficialOrigin)?;
     // 同收尾的八路并发，只查完整验收中有官方签名且不在私有索引的路径。
     let result = stream::iter(required)
         .map(|hash| async move {
             let info = official::fetch(client, base, hash)
                 .await
-                .ok_or("缺少官方归档")?;
-            Ok::<_, &'static str>((hash.clone(), info.to_narinfo_string()))
+                .ok_or(WorkflowError::OfficialArchive)?;
+            Ok::<_, WorkflowError>((hash.clone(), info.to_narinfo_string()))
         })
         .buffer_unordered(VERIFY_CONCURRENCY)
         .try_collect()
@@ -222,12 +223,13 @@ fn create(
         official: HashMap::new(),
     };
     for (hash, info) in official {
-        let mut local = info.clone();
+        let mut fields = (*info.meta).clone();
         // 官方与私有下载地址互斥，避免同名归档误转发。
-        local.nar_basename = format!("official-{hash}.nar");
+        fields.nar_basename = format!("official-{hash}.nar");
+        let local = NarInfoMeta::try_from(fields)?;
         cache
             .info
-            .insert(format!("{hash}.narinfo"), local.to_narinfo_string());
+            .insert(format!("{hash}.narinfo"), local.render(info.nar_size));
         cache.official.insert(local.nar_basename.clone(), info);
     }
     Ok(cache)
@@ -254,7 +256,7 @@ pub(super) async fn recover(
     full: bool,
     official: HashMap<StoreHash, NarInfo>,
     oci: OciClient<ReqwestTransport>,
-    stats: &mut Value,
+    stats: &mut Stats,
     mut failed: impl FnMut(&NarDigest, Status),
 ) -> SnapshotResult<()> {
     let mut cache = create(official, oci)?;
@@ -269,7 +271,7 @@ pub(super) async fn recover(
             let hash = validate_store_path(path)?;
             let Some(stored) = capture.private.get(&hash) else {
                 if !cache.info.contains_key(&format!("{hash}.narinfo")) {
-                    return Err("缺少原始归档".into());
+                    return Err(WorkflowError::MissingArchive);
                 }
                 continue;
             };
@@ -299,15 +301,15 @@ pub(super) async fn recover(
                 runtime_ms += start.elapsed().as_millis();
             }
         }
-        stats["probeMs"] = json!(probe_ms);
-        stats["runtimeMs"] = json!(runtime_ms);
+        stats.timing.probe_ms = probe_ms;
+        stats.timing.runtime_ms = runtime_ms;
         Ok(())
     };
     let result = tokio::select! {
-        _ = serve(listener, router) => Err("冻结验收代理中断".into()),
+        _ = serve(listener, router) => Err(WorkflowError::Interrupted),
         result = copy => result,
     };
-    stats["proxyBytes"] = json!(cache.bytes.load(Ordering::Relaxed));
+    stats.timing.proxy_bytes = cache.bytes.load(Ordering::Relaxed);
     if result.is_err() {
         for (digest, status) in cache.failures.lock().expect("归档诊断锁").iter() {
             failed(digest, *status);

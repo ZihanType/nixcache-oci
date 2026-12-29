@@ -1,76 +1,121 @@
-use nixcache_core::json::from_str;
-use nixcache_core::{StoreHash, extract_store_hash};
-use serde_json::Value;
-use tokio::{fs::canonicalize, process::Command};
-use tracing::warn;
+//! 只在 path-info 无法取得属性时尝试求值，任何未解析的属性都不能扩大筛选范围。
+use std::{
+    fmt, io,
+    process::ExitStatus,
+    str::{self, Utf8Error},
+};
 
-use crate::{BuilderError, retention::invalid};
-/// 解析 Flake 及其属性对应的输出 StoreHash 列表
+use nixcache_core::{StoreHash, TypeError, validate_store_path};
+use thiserror::Error;
+use tokio::{fs::canonicalize, process::Command};
+
+use super::driver::path_hashes;
+use crate::{BuilderError, validation::ExportError};
+
+#[derive(Debug, Error)]
+pub enum ResolutionError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Utf8(#[from] Utf8Error),
+    #[error(transparent)]
+    Path(#[from] TypeError),
+    #[error("Nix 退出 {status}，{stderr}")]
+    Exit { status: ExitStatus, stderr: String },
+    #[error("返回空路径集合")]
+    Empty,
+    #[error(transparent)]
+    Metadata(#[from] Box<BuilderError>),
+}
+
+#[derive(Debug, Error)]
+#[error("{attribute}，path-info 失败 {info}，eval 失败 {eval}")]
+pub struct AttributeError {
+    attribute: String,
+    info: ResolutionError,
+    eval: ResolutionError,
+}
+
+#[derive(Debug, Error)]
+pub struct FlakeErrors {
+    first: Box<AttributeError>,
+    rest: Vec<AttributeError>,
+}
+impl fmt::Display for FlakeErrors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "无法解析 Flake 属性 {}", self.first)?;
+        for failure in &self.rest {
+            write!(f, "\n{failure}")?;
+        }
+        Ok(())
+    }
+}
+
+async fn query(args: &[&str]) -> Result<Vec<u8>, ResolutionError> {
+    let output = Command::new("nix").args(args).output().await?;
+    if !output.status.success() {
+        return Err(ResolutionError::Exit {
+            status: output.status,
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+    Ok(output.stdout)
+}
+async fn info(target: &str) -> Result<Vec<StoreHash>, ResolutionError> {
+    let body = query(&["path-info", "--accept-flake-config", "--json", target]).await?;
+    let hashes = path_hashes(str::from_utf8(&body)?).map_err(Box::new)?;
+    if hashes.is_empty() {
+        return Err(ResolutionError::Empty);
+    }
+    Ok(hashes)
+}
+async fn eval(target: &str) -> Result<StoreHash, ResolutionError> {
+    let body = query(&[
+        "eval",
+        "--accept-flake-config",
+        "--raw",
+        &format!("{target}.outPath"),
+    ])
+    .await?;
+    Ok(validate_store_path(str::from_utf8(&body)?.trim())?)
+}
+
 pub async fn resolve_flake_output_hashes(
     flake_path: &str,
     attributes: &[String],
 ) -> Result<Vec<StoreHash>, BuilderError> {
-    let mut hashes = Vec::new();
-    let abs_flake_path = match canonicalize(flake_path).await {
-        Ok(p) => p.to_string_lossy().to_string(),
-        Err(e) => {
-            warn!("Failed to canonicalize flake path {}: {}", flake_path, e);
-            flake_path.to_string()
-        }
-    };
-
-    if !attributes.is_empty() {
-        for attr in attributes {
-            let target = format!("path:{}#{}", abs_flake_path, attr);
-            let output = Command::new("nix")
-                .args(["path-info", "--accept-flake-config", "--json", &target])
-                .output()
-                .await;
-
-            if let Ok(out) = output
-                && out.status.success()
-            {
-                let stdout_str = String::from_utf8_lossy(&out.stdout);
-                if let Ok(val) = from_str::<Value>(&stdout_str) {
-                    if let Some(obj) = val.as_object() {
-                        for k in obj.keys() {
-                            if let Some(h) = extract_store_hash(k) {
-                                hashes.push(h);
-                            }
-                        }
-                    } else if let Some(arr) = val.as_array() {
-                        for item in arr {
-                            if let Some(path_str) = item.get("path").and_then(|p| p.as_str())
-                                && let Some(h) = extract_store_hash(path_str)
-                            {
-                                hashes.push(h);
-                            }
-                        }
-                    }
-                }
-            } else {
-                let eval_out = Command::new("nix")
-                    .args([
-                        "eval",
-                        "--accept-flake-config",
-                        "--raw",
-                        &format!("{}.outPath", target),
-                    ])
-                    .output()
-                    .await;
-
-                if let Ok(e_out) = eval_out
-                    && e_out.status.success()
-                {
-                    let p = String::from_utf8_lossy(&e_out.stdout).trim().to_string();
-                    if let Some(h) = extract_store_hash(&p) {
-                        hashes.push(h);
-                    }
-                }
-            }
-        }
-    } else {
-        return Err(invalid("list --flake-path requires explicit --attributes"));
+    if attributes.is_empty() {
+        return Err(BuilderError::Export(ExportError::MissingAttributes));
     }
-    Ok(hashes)
+    let path = canonicalize(flake_path).await?;
+    let mut hashes = Vec::new();
+    let mut errors: Option<FlakeErrors> = None;
+    for attribute in attributes {
+        let target = format!("path:{}#{attribute}", path.display());
+        match info(&target).await {
+            Ok(known) => hashes.extend(known),
+            Err(info) => match eval(&target).await {
+                Ok(hash) => hashes.push(hash),
+                Err(eval) => {
+                    let failure = AttributeError {
+                        attribute: attribute.clone(),
+                        info,
+                        eval,
+                    };
+                    if let Some(errors) = &mut errors {
+                        errors.rest.push(failure);
+                    } else {
+                        errors = Some(FlakeErrors {
+                            first: Box::new(failure),
+                            rest: vec![],
+                        });
+                    }
+                }
+            },
+        }
+    }
+    match errors {
+        Some(e) => Err(e.into()),
+        None => Ok(hashes),
+    }
 }

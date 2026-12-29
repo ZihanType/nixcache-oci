@@ -30,22 +30,17 @@ pub struct AuthTokenArgs {
 impl AuthTokenArgs {
     pub fn resolve_token(&self) -> Result<Zeroizing<String>, CliError> {
         let raw = if let Some(path) = &self.github_token_file {
-            Zeroizing::new(
-                fs::read_to_string(path)
-                    .map_err(|_| CliError::InvalidInput("无法读取 GitHub 令牌文件"))?,
-            )
+            Zeroizing::new(fs::read_to_string(path).map_err(CliError::TokenFile)?)
         } else if self.github_token_stdin && !io::stdin().is_terminal() {
             let mut line = Zeroizing::new(String::new());
             io::stdin().read_line(&mut line)?;
             line
         } else {
-            return Err(CliError::InvalidInput(
-                "请显式指定 --github-token-file 或通过管道使用 --github-token-stdin",
-            ));
+            return Err(CliError::MissingToken);
         };
         let token = raw.trim();
         if token.is_empty() || token.contains(char::is_whitespace) || token.starts_with("nco1_") {
-            return Err(CliError::InvalidInput("GitHub 令牌格式无效"));
+            return Err(CliError::TokenSyntax);
         }
         Ok(Zeroizing::new(token.to_owned()))
     }

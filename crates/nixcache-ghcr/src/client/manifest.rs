@@ -1,3 +1,4 @@
+use crate::error::{DescriptorError, PaginationError};
 use std::str::from_utf8;
 
 use bytes::Bytes;
@@ -7,11 +8,12 @@ use serde::{Deserialize, Deserializer};
 use tracing::info;
 
 use super::{
-    OciClient,
+    OciClient, ReadOperation as Read, WriteOperation as Write,
     endpoint::{manifest_url, tags_url, with_last_cursor},
-    retention::artifact_manifest,
+    retention::{ManagedKind, artifact_manifest},
 };
 use crate::{
+    DescriptorMediaType as Media,
     auth::{RegistryCredentials, parse_www_authenticate},
     backend::GHCR_HOST,
     error::{OciError, TokenError},
@@ -112,7 +114,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             .client
             .request_get_with_auth_retry(
                 &url,
-                "get manifest",
+                Read::GetManifest,
                 self.client.limits().max_manifest_bytes(),
             )
             .await?;
@@ -149,15 +151,15 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
     }
 
     fn initial_marker() -> Result<String, OciError> {
-        Self::marker("initialized")
+        Self::marker(ManagedKind::Initialized)
     }
 
-    fn marker(kind: &str) -> Result<String, OciError> {
+    fn marker(kind: ManagedKind) -> Result<String, OciError> {
         // 空配置和唯一的空层都引用 {}，只保留固定用途，不能带入仓库和创建时间。
         let manifest = artifact_manifest(
             kind,
-            "application/vnd.nixcache.empty.v1+json",
-            EMPTY_CONFIG_DIGEST,
+            Media::Empty,
+            ContentDigest::from_bytes(b"{}"),
             EMPTY_CONFIG_SIZE,
         );
         Ok(manifest.to_json_string()?)
@@ -166,9 +168,9 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
     /// 独立于索引的固定空标记。仅重建任务在写入互斥区内切换，失败或取消后暂停仍然有效。
     pub async fn set_paused(&self, paused: bool) -> Result<(), OciError> {
         let kind = if paused {
-            "rebuild-paused"
+            ManagedKind::Paused
         } else {
-            "rebuild-complete"
+            ManagedKind::Complete
         };
         let body = Self::marker(kind)?;
         self.client
@@ -179,7 +181,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
 
     /// 从未执行过重建的包没有调度标记。未知内容与读取错误均不能放行。
     pub async fn scheduling_enabled(&self) -> Result<bool, OciError> {
-        let complete = Self::marker("rebuild-complete")?;
+        let complete = Self::marker(ManagedKind::Complete)?;
         Ok(self
             .get(SCHEDULING)
             .await?
@@ -197,7 +199,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         if body != Self::initial_marker()? {
             return Err(OciError::InvalidDescriptor {
                 target: INITIAL_MARKER.into(),
-                details: "缓存包初始化标记与固定空清单不匹配".into(),
+                details: DescriptorError::Marker,
             });
         }
         Ok(true)
@@ -230,9 +232,9 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         let Some(challenge) = parse_www_authenticate(&headers)? else {
             return Ok(false);
         };
-        if challenge.realm != client.endpoint().api_url("/token")
-            || challenge.scope.as_deref() != Some(&client.token_manager.default_scope())
-            || challenge.service.as_deref() != Some(GHCR_HOST)
+        if challenge.realm() != client.endpoint().api_url("/token")
+            || challenge.scope() != Some(&client.token_manager.default_scope())
+            || challenge.service() != Some(GHCR_HOST)
         {
             return Ok(false);
         }
@@ -261,7 +263,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         let url = manifest_url(self.client.endpoint(), self.client.repo(), digest);
         let (status, _) = self
             .client
-            .request_head_with_auth_retry(&url, "head manifest")
+            .request_head_with_auth_retry(&url, Read::HeadManifest)
             .await?;
         match status {
             StatusCode::OK => Ok(true),
@@ -274,7 +276,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         let url = manifest_url(self.client.endpoint(), self.client.repo(), tag);
         let (status, response_headers) = self
             .client
-            .request_head_with_auth_retry(&url, "head manifest")
+            .request_head_with_auth_retry(&url, Read::HeadManifest)
             .await?;
         if status == StatusCode::OK {
             Ok(response_headers
@@ -309,7 +311,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                     cursor: last_tag.clone(),
                     pages_fetched,
                     collected_tags: all_tags.len(),
-                    details: format!("tag pagination exceeded the {MAX_TAG_PAGES}-page limit"),
+                    details: PaginationError::Pages(MAX_TAG_PAGES),
                 });
             }
             let base_url = tags_url(self.client.endpoint(), self.client.repo());
@@ -322,7 +324,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                 .client
                 .request_get_with_auth_retry(
                     &url,
-                    "list tags",
+                    Read::ListTags,
                     self.client.limits().max_manifest_bytes(),
                 )
                 .await
@@ -331,7 +333,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                     cursor: last_tag.clone(),
                     pages_fetched,
                     collected_tags: all_tags.len(),
-                    details: error.to_string(),
+                    details: PaginationError::Request(Box::new(error)),
                 })?;
             if !status.is_success() {
                 return Err(OciError::PaginationFailed {
@@ -339,7 +341,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                     cursor: last_tag.clone(),
                     pages_fetched,
                     collected_tags: all_tags.len(),
-                    details: format!("HTTP {status} while requesting {url}"),
+                    details: PaginationError::Status(status),
                 });
             }
             let response: OciTagsListResponse =
@@ -348,7 +350,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                     cursor: last_tag.clone(),
                     pages_fetched,
                     collected_tags: all_tags.len(),
-                    details: error.to_string(),
+                    details: PaginationError::Json(error),
                 })?;
             pages_fetched += 1;
             if response.tags.is_empty() {
@@ -363,7 +365,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                     cursor: last_tag.clone(),
                     pages_fetched,
                     collected_tags: all_tags.len(),
-                    details: format!("tag pagination exceeded the {MAX_TAGS}-tag limit"),
+                    details: PaginationError::Tags(MAX_TAGS),
                 });
             }
             let previous_count = all_tags.len();
@@ -376,7 +378,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                     cursor: last_tag.clone(),
                     pages_fetched,
                     collected_tags: all_tags.len(),
-                    details: "registry returned a duplicate page with no new tags".to_string(),
+                    details: PaginationError::Repeated,
                 });
             }
             if count < PAGE_SIZE {
@@ -388,7 +390,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                     cursor: last_tag.clone(),
                     pages_fetched,
                     collected_tags: all_tags.len(),
-                    details: "registry returned a non-advancing pagination cursor".to_string(),
+                    details: PaginationError::Cursor,
                 });
             }
             last_tag = new_last;
@@ -430,7 +432,20 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                 actual,
             });
         }
-        if !create_only && manifest.contains(EMPTY_CONFIG_DIGEST) {
+        #[derive(Deserialize)]
+        struct Config {
+            digest: ContentDigest,
+        }
+        #[derive(Deserialize)]
+        struct Document {
+            config: Option<Config>,
+        }
+        let document: Document = from_str(manifest)?;
+        if !create_only
+            && document
+                .config
+                .is_some_and(|config| config.digest.as_str() == EMPTY_CONFIG_DIGEST)
+        {
             self.client.blobs().ensure_empty_config().await?;
         }
         let url = manifest_url(self.client.endpoint(), self.client.repo(), tag);
@@ -448,7 +463,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                 &url,
                 headers,
                 Bytes::copy_from_slice(manifest.as_bytes()),
-                "push manifest",
+                Write::PushManifest,
             )
             .await?;
         if matches!(

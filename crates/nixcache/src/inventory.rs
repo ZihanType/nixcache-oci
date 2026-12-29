@@ -1,17 +1,23 @@
 // 独立核对 已验签的生产快照与 Packages 可读版本，始终通过 HEAD 核实归档，不下载 NAR。
+mod diagnostic;
+
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    fmt::Debug,
     num::NonZeroUsize,
 };
 
+use diagnostic::{Failure, Operation, Reason};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use nixcache_core::json::from_slice;
 use nixcache_core::{SystemArch, timestamp};
 use nixcache_ghcr::{
-    ContentDigest, OciClient, OciError, ReqwestTransport, TransportError,
-    create_tokio_reqwest_client,
+    ContentDigest, DescriptorMediaType as Media, OciClient, OciDescriptor as Descriptor, OciError,
+    ReqwestTransport, create_tokio_reqwest_client,
 };
-use serde_json::{Value, json, to_vec_pretty};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::to_vec_pretty;
+use thiserror::Error;
 use time::UtcDateTime;
 use tokio::fs;
 
@@ -20,11 +26,9 @@ use crate::{
     cli::ReadArgs,
     init::check_private_package,
     inputs::Inputs,
-    nix::filter::NixPathInfoItem,
     options::DEFAULT_BASELINE_TAG as TAG,
     production::Production,
-    receipt::{check_entry, content},
-    retention::invalid,
+    receipt::{check_entry, fingerprint},
     server::read_index,
 };
 
@@ -35,7 +39,7 @@ type Client = OciClient<ReqwestTransport>;
 
 pub async fn probe(
     args: ReadArgs,
-    system: &str,
+    system: SystemArch,
     suffix: &str,
     max_bytes: u64,
     ctx: &Inputs,
@@ -43,7 +47,6 @@ pub async fn probe(
     let (repo, registry, credentials) = args.oci.authenticated(&args.auth)?;
     let oci = create_tokio_reqwest_client(&registry, &repo, credentials, false, ctx.transport())?;
     let key = ctx.public_key()?.to_owned();
-    let system = SystemArch::from(system);
     let entries = read_index(&oci, key.clone()).await?;
     let entry = entries
         .values()
@@ -59,23 +62,138 @@ pub async fn probe(
                 && m.file_size.is_some_and(|n| n > 0 && n <= max_bytes)
         })
         .max_by_key(|e| &e.added)
-        .ok_or_else(|| invalid("no matching probe"))?;
+        .ok_or(InventoryError::ProbeMissing { system, max_bytes })?;
     let m = &entry.narinfo_meta;
-    let item = NixPathInfoItem {
-        path: m.store_path.clone(),
-        nar_hash: m.nar_hash.clone(),
-        nar_size: entry.nar_size,
-        ..Default::default()
-    };
-    check_entry(entry, &content(&item)?, &key, system)?;
+    let content = fingerprint(&m.store_path, &m.nar_hash, entry.nar_size, &[])?;
+    check_entry(entry, &content, &key, system)?;
     fs::write(args.output, to_vec_pretty(entry)?).await?;
     Ok(())
 }
 
+#[derive(Debug, Error)]
+pub enum InventoryError {
+    #[error("未找到符合条件的 {system} 探针，字节上限 {max_bytes}")]
+    ProbeMissing { system: SystemArch, max_bytes: u64 },
+    #[error("缺少路径清单，路径 {0}")]
+    ManifestMissing(String),
+    #[error("缺少压缩大小，路径 {0}")]
+    SizeMissing(String),
+    #[error("缓存包不存在")]
+    PackageMissing,
+    #[error("无效的 OCI 清单")]
+    InvalidManifest,
+    #[error("存储盘点不完整，已保存部分报告，共 {} 项失败",.0.len())]
+    Incomplete(Vec<Failure>),
+}
+
+#[derive(Deserialize)]
+#[serde(try_from = "ManifestFields")]
+enum Manifest {
+    Index(Vec<Descriptor>),
+    Image(Vec<Descriptor>),
+}
+
+#[derive(Deserialize)]
+struct ManifestFields {
+    #[serde(default, deserialize_with = "present")]
+    manifests: Option<Vec<Descriptor>>,
+    #[serde(default, deserialize_with = "present")]
+    config: Option<Descriptor>,
+    #[serde(default, deserialize_with = "present")]
+    layers: Option<Vec<Descriptor>>,
+}
+
+fn present<'de, D, T>(decoder: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(decoder).map(Some)
+}
+
+impl TryFrom<ManifestFields> for Manifest {
+    type Error = InventoryError;
+    fn try_from(fields: ManifestFields) -> Result<Self, Self::Error> {
+        match (fields.manifests, fields.layers, fields.config) {
+            (Some(manifests), None, None) => Ok(Self::Index(manifests)),
+            (None, Some(mut layers), Some(config)) => {
+                layers.push(config);
+                Ok(Self::Image(layers))
+            }
+            (Some(_), Some(_), _)
+            | (Some(_), None, Some(_))
+            | (None, None, _)
+            | (None, Some(_), None) => Err(InventoryError::InvalidManifest),
+        }
+    }
+}
+
+enum Read {
+    Head(ContentDigest, Result<Option<u64>, BuilderError>),
+    Manifest(ContentDigest, Result<Option<(u64, Manifest)>, BuilderError>),
+}
+
+#[derive(Serialize)]
+struct Category {
+    id: char,
+    label: &'static str,
+    bytes: u128,
+    objects: usize,
+}
+
+impl Category {
+    fn empty(id: char, label: &'static str) -> Self {
+        Self {
+            id,
+            label,
+            bytes: 0,
+            objects: 0,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Inventory<'a> {
+    total_bytes: u128,
+    categories: [Category; 4],
+    complete: bool,
+    issues: &'a BTreeSet<Reason>,
+    failures: &'a [Failure],
+    versions: usize,
+    requests: Option<usize>,
+    request_budget: Option<NonZeroUsize>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Report<'a> {
+    repository: &'a str,
+    started_at: String,
+    measured_at: String,
+    inventory: Inventory<'a>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum Size {
+    #[default]
+    Unknown,
+    Declared(u64),
+    Confirmed(u64),
+}
+
+impl Size {
+    fn bytes(self) -> Option<u64> {
+        match self {
+            Self::Unknown => None,
+            Self::Declared(size) | Self::Confirmed(size) => Some(size),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Object {
-    size: Option<u64>,
-    exact: bool,
+    size: Size,
     current: bool,
     nar: bool,
     active: bool,
@@ -86,30 +204,23 @@ enum Kind {
     Manifest,
     Head,
 }
-type Task = (Kind, String);
+type Task = (Kind, ContentDigest);
 #[derive(Default)]
 struct Scan {
-    objects: HashMap<String, Object>,
+    objects: HashMap<ContentDigest, Object>,
     queued: HashSet<Task>,
     pending: VecDeque<Task>,
-    required: HashSet<String>,
-    missing: HashSet<String>,
-    issues: BTreeSet<&'static str>,
-    failures: Vec<Value>,
+    required: HashSet<ContentDigest>,
+    missing: HashSet<ContentDigest>,
+    issues: BTreeSet<Reason>,
+    failures: Vec<Failure>,
     current_incomplete: bool,
     processed: usize,
     versions: usize,
 }
 
-fn digest(value: &Value) -> Result<&str, BuilderError> {
-    let text = value.as_str().ok_or_else(|| invalid("missing digest"))?;
-    ContentDigest::parse(text)?;
-    Ok(text)
-}
-
 impl Scan {
-    // 只有成功读到的内容不同才能认定发生变化；读不到时保留真正的失败原因。
-    fn check_snapshot<T: Eq>(
+    fn check_snapshot<T: Eq + Debug>(
         &mut self,
         initial: &T,
         result: Result<Option<T>, BuilderError>,
@@ -117,97 +228,79 @@ impl Scan {
     ) {
         match result {
             Ok(Some(value)) if &value == initial => {}
-            Ok(Some(_)) => {
-                self.failure("扫描期间索引或包版本变化", "consistency", reference, false)
-            }
-            other => self.log_failure(
-                "无法复核生产索引或包版本首页",
-                "consistency",
+            Ok(Some(value)) => self.record(
+                Failure::new(
+                    Reason::Changed,
+                    Operation::Consistency,
+                    reference,
+                    false,
+                    None,
+                )
+                .difference(format!("{initial:?}"), format!("{value:?}")),
+            ),
+            Ok(None) => self.failure(Reason::Recheck, Operation::Consistency, reference, false),
+            Err(error) => self.log_failure(
+                Reason::Recheck,
+                Operation::Consistency,
                 reference,
                 false,
-                other.err().as_ref(),
+                error,
             ),
         }
     }
 
-    fn failure(&mut self, message: &'static str, operation: &str, id: &str, current: bool) {
-        self.log_failure(message, operation, id, current, None);
-    }
-
-    fn log_failure(
-        &mut self,
-        message: &'static str,
-        operation: &str,
-        id: &str,
-        current: bool,
-        error: Option<&BuilderError>,
-    ) {
-        // 仅记录固定分类、已校验摘要或页号。包含凭据、签名 URL 和响应体的底层错误不出现在日志中。
-        self.current_incomplete |= current;
-        let (message, operation) = if matches!(
-            error,
-            Some(BuilderError::Oci(OciError::Transport(
-                TransportError::RequestBudgetExhausted
-            )))
-        ) {
-            ("已达到统计读取预算", "budget")
-        } else {
-            (message, operation)
-        };
-        if !self.issues.insert(message) && operation == "budget" {
-            return;
-        }
-        let (stage, status, attempts) = match error {
-            Some(BuilderError::Oci(OciError::Transport(TransportError::HttpStatus {
-                status,
-                ..
-            }))) => ("response", Some(status.as_u16()), Some(3)),
-            Some(BuilderError::Oci(OciError::Transport(TransportError::InvalidUri { .. }))) => {
-                ("redirect", None, None)
-            }
-            Some(BuilderError::Oci(OciError::Transport(_))) => ("transport", None, None),
-            Some(BuilderError::Oci(
-                OciError::BlobCheckFailed(s)
-                | OciError::BlobDownloadFailed(s)
-                | OciError::ManifestFetchFailed(s)
-                | OciError::DeletionFailed { status: s, .. },
-            )) => ("response", Some(s.as_u16()), Some(1)),
-            Some(BuilderError::Oci(OciError::BlobNotFound { .. })) => {
-                ("response", Some(404), Some(1))
-            }
-            Some(BuilderError::Oci(
-                OciError::DigestMismatch { .. } | OciError::HeaderDigestMismatch { .. },
-            )) => ("digest", None, None),
-            Some(BuilderError::Oci(OciError::SizeLimitExceeded { .. })) => {
-                ("size-limit", None, None)
-            }
-            _ => ("validation", None, None),
-        };
-        let phase = if current { "production" } else { "history" };
-        let failure = json!({"phase":phase,"reason":message,"operation":operation,"reference":id,"current":current,"stage":stage,"status":status,"attempts":attempts});
-        if self.failures.len() < 10 {
-            eprintln!("[GHCR 统计失败] {message}");
+    fn record(&mut self, failure: Failure) {
+        if self.issues.insert(failure.reason) {
+            eprintln!("[GHCR 统计失败] {}", failure.reason);
         }
         self.failures.push(failure);
     }
 
-    fn remember(&mut self, id: &str, size: u64, current: bool, nar: bool, exact: bool) {
-        let object = self.objects.entry(id.into()).or_default();
-        let conflict = object.size.is_some_and(|s| s != size);
-        if exact || !object.exact {
-            object.size = Some(size);
+    fn failure(&mut self, reason: Reason, operation: Operation, id: &str, current: bool) {
+        self.current_incomplete |= current;
+        self.record(Failure::new(reason, operation, id, current, None));
+    }
+
+    fn log_failure(
+        &mut self,
+        reason: Reason,
+        operation: Operation,
+        id: &str,
+        current: bool,
+        error: BuilderError,
+    ) {
+        self.current_incomplete |= current;
+        self.record(Failure::new(reason, operation, id, current, Some(error)));
+    }
+
+    fn remember(&mut self, id: &ContentDigest, size: u64, current: bool, nar: bool, exact: bool) {
+        let object = self.objects.entry(id.clone()).or_default();
+        let conflict = object.size.bytes().filter(|s| *s != size);
+        if exact {
+            object.size = Size::Confirmed(size);
+        } else if !matches!(object.size, Size::Confirmed(_)) {
+            object.size = Size::Declared(size);
         }
-        object.exact |= exact;
         object.current |= current;
         object.nar |= nar;
-        if conflict {
-            self.failure("同一摘要的大小声明不一致", "size", id, current)
+        if let Some(previous) = conflict {
+            self.current_incomplete |= current;
+            self.record(
+                Failure::new(
+                    Reason::Conflict,
+                    Operation::Size,
+                    id.as_str(),
+                    current,
+                    None,
+                )
+                .difference(previous.to_string(), size.to_string()),
+            );
         }
     }
 
-    fn enqueue(&mut self, kind: Kind, id: &str, required: bool) {
+    fn enqueue(&mut self, kind: Kind, id: &ContentDigest, required: bool) {
         if required && kind == Kind::Manifest {
-            self.required.insert(id.into());
+            self.required.insert(id.clone());
         }
         let task = (kind, id.to_owned());
         if self.queued.insert(task.clone()) {
@@ -215,101 +308,92 @@ impl Scan {
         }
     }
 
-    fn manifest(&mut self, data: &Value, current: bool) -> Result<(), BuilderError> {
-        if let Some(items) = data["manifests"].as_array() {
-            for item in items {
-                self.enqueue(Kind::Manifest, digest(&item["digest"])?, true);
+    fn manifest(&mut self, data: Manifest, current: bool) {
+        match data {
+            Manifest::Index(manifests) => {
+                for item in manifests {
+                    self.enqueue(Kind::Manifest, &item.digest, true);
+                }
             }
-        } else if !data["layers"].is_array() {
-            return Err(invalid("invalid OCI manifest"));
+            Manifest::Image(layers) => {
+                for layer in layers {
+                    self.remember(
+                        &layer.digest,
+                        layer.size,
+                        current,
+                        layer.media_type == Media::Nar,
+                        false,
+                    );
+                }
+            }
         }
-        for layer in data
-            .get("config")
-            .into_iter()
-            .chain(data["layers"].as_array().into_iter().flatten())
-        {
-            let id = digest(&layer["digest"])?;
-            let size = layer["size"]
-                .as_u64()
-                .ok_or_else(|| invalid("missing size"))?;
-            let media = layer["mediaType"].as_str().unwrap_or_default();
-            self.remember(
-                id,
+    }
+
+    fn production(&mut self, snapshot: &Production) -> Result<(), BuilderError> {
+        self.enqueue(
+            Kind::Manifest,
+            &ContentDigest::parse(snapshot.digest())?,
+            true,
+        );
+        for entry in snapshot.entries.values() {
+            // 快照加载已复算签名、唯一归档层和清单摘要。读取实物时按该摘要核对全部字节。
+            let manifest = entry.manifest.as_ref().ok_or_else(|| {
+                InventoryError::ManifestMissing(entry.narinfo_meta.store_path.clone())
+            })?;
+            let size = entry.narinfo_meta.file_size.ok_or_else(|| {
+                InventoryError::SizeMissing(entry.narinfo_meta.store_path.clone())
+            })?;
+            self.archive(
+                &ContentDigest::parse(entry.nar_digest.as_str())?,
                 size,
-                current,
-                media == "application/vnd.nixcache.nar.v1",
-                false,
+                &ContentDigest::parse(manifest.digest.as_str())?,
             );
         }
         Ok(())
     }
 
-    fn production(&mut self, snapshot: &Production) -> Result<(), BuilderError> {
-        self.enqueue(Kind::Manifest, snapshot.digest(), true);
-        for entry in snapshot.entries.values() {
-            // 快照加载已复算签名、唯一归档层和清单摘要。读取实物时按该摘要核对全部字节。
-            let manifest = entry
-                .manifest
-                .as_ref()
-                .ok_or_else(|| invalid("缺少路径清单"))?;
-            let size = entry
-                .narinfo_meta
-                .file_size
-                .ok_or_else(|| invalid("缺少压缩大小"))?;
-            self.archive(entry.nar_digest.as_str(), size, manifest.digest.as_str());
-        }
-        Ok(())
-    }
-
-    fn archive(&mut self, digest: &str, size: u64, manifest: &str) {
+    fn archive(&mut self, digest: &ContentDigest, size: u64, manifest: &ContentDigest) {
         self.remember(digest, size, true, true, false);
         self.objects.get_mut(digest).expect("已登记归档").active = true;
         self.enqueue(Kind::Manifest, manifest, true);
     }
 
-    fn accept(
-        &mut self,
-        (kind, id): Task,
-        record: Result<Option<(u64, Value)>, BuilderError>,
-        current: bool,
-    ) {
-        if kind == Kind::Head {
-            let obj = self
-                .objects
-                .get_mut(&id)
-                .expect("HEAD is only queued for known objects");
-            obj.checked = true;
-            let required = !obj.nar || obj.active;
-            let active = obj.active || (!obj.nar && obj.current);
-            match record {
-                Ok(Some((size, _))) => self.remember(&id, size, false, false, true),
-                Ok(None) if !required => {}
-                Err(error) => {
-                    self.log_failure("对象保存大小无法核实", "HEAD", &id, active, Some(&error))
+    fn accept(&mut self, record: Read, current: bool) {
+        match record {
+            Read::Head(id, result) => {
+                let obj = self.objects.get_mut(&id).expect("只对已登记对象执行 HEAD");
+                obj.checked = true;
+                let required = !obj.nar || obj.active;
+                let active = obj.active || (!obj.nar && obj.current);
+                match result {
+                    Ok(Some(size)) => self.remember(&id, size, active, false, true),
+                    Ok(None) if !required => {}
+                    Err(error) => self.log_failure(
+                        Reason::Unverified,
+                        Operation::Head,
+                        id.as_str(),
+                        active,
+                        error,
+                    ),
+                    Ok(None) => self.failure(Reason::Absent, Operation::Head, id.as_str(), active),
                 }
-                Ok(None) => self.failure("对象不存在", "HEAD", &id, active),
             }
-            return;
-        }
-        let outcome = match record {
-            Ok(Some((size, data))) => {
-                self.remember(&id, size, current, false, true);
-                self.manifest(&data, current)
-            }
-            Ok(None) => {
-                self.missing.insert(id.clone());
-                return;
-            }
-            Err(error) => Err(error),
-        };
-        if let Err(error) = outcome {
-            self.log_failure(
-                "元数据读取或校验失败",
-                &format!("{kind:?}"),
-                &id,
-                current,
-                Some(&error),
-            )
+            Read::Manifest(id, result) => match result {
+                Ok(Some((size, data))) => {
+                    self.remember(&id, size, current, false, true);
+                    self.manifest(data, current);
+                }
+                Ok(None) => {
+                    self.missing.insert(id);
+                }
+                Err(error) => self.log_failure(
+                    Reason::Invalid,
+                    Operation::Manifest,
+                    id.as_str(),
+                    current,
+                    error,
+                ),
+            },
         }
     }
 
@@ -319,7 +403,7 @@ impl Scan {
                 let ids = self
                     .objects
                     .iter()
-                    .filter(|(_, o)| !o.exact && !o.checked)
+                    .filter(|(_, o)| !matches!(o.size, Size::Confirmed(_)) && !o.checked)
                     .map(|(id, _)| id.clone())
                     .collect::<Vec<_>>();
                 for id in ids {
@@ -333,14 +417,11 @@ impl Scan {
                     let Some(task) = self.pending.pop_front() else {
                         break;
                     };
-                    running.push(async move {
-                        let result = read(oci, &task).await;
-                        (task, result)
-                    });
+                    running.push(read(oci, task));
                 }
-                let Some((task, result)) = running.next().await else {
+                let Some(result) = running.next().await else {
                     if !self.pending.is_empty() {
-                        self.failure("已达到统计读取预算", "budget", "", current);
+                        self.failure(Reason::Budget, Operation::Budget, "", current);
                         self.pending.clear();
                         return;
                     }
@@ -350,19 +431,22 @@ impl Scan {
                 if self.processed.is_multiple_of(1000) {
                     println!("已处理 {} 个对象", self.processed);
                 }
-                self.accept(task, result, current);
+                self.accept(result, current);
             }
         }
     }
 
-    fn report(&self) -> Value {
+    fn report(&self) -> Inventory<'_> {
         let mut categories = [
-            ("A", "当前生产索引引用的 NAR", 0u64, 0usize),
-            ("B", "其他可读取 NAR（历史、待删除或尚未发布）", 0, 0),
-            ("C", "生产快照、受控清单与配置", 0, 0),
-            ("D", "历史及其他可枚举内容与元数据", 0, 0),
+            Category::empty('A', "当前生产索引引用的 NAR"),
+            Category::empty('B', "其他可读取 NAR（历史、待删除或尚未发布）"),
+            Category::empty('C', "生产快照、受控清单与配置"),
+            Category::empty('D', "历史及其他可枚举内容与元数据"),
         ];
-        for obj in self.objects.values().filter(|o| o.exact) {
+        for obj in self.objects.values() {
+            let Size::Confirmed(bytes) = obj.size else {
+                continue;
+            };
             let index = match obj {
                 Object { active: true, .. } => 0,
                 Object { nar: true, .. } if !self.current_incomplete => 1,
@@ -373,28 +457,43 @@ impl Scan {
                 } => 2,
                 _ => 3,
             };
-            categories[index].2 += obj.size.unwrap_or_default();
-            categories[index].3 += 1;
+            categories[index].bytes += u128::from(bytes);
+            categories[index].objects += 1;
         }
-        let total = categories.iter().map(|c| c.2).sum::<u64>();
-        let categories=categories.map(|(id,label,bytes,objects)|json!({"id":id,"label":label,"bytes":bytes,"objects":objects}));
-        json!({"totalBytes":total,"categories":categories,"complete":self.issues.is_empty(),"issues":self.issues,"failures":self.failures,"versions":self.versions})
+        Inventory {
+            total_bytes: categories.iter().map(|c| c.bytes).sum(),
+            categories,
+            complete: self.issues.is_empty(),
+            issues: &self.issues,
+            failures: &self.failures,
+            versions: self.versions,
+            requests: None,
+            request_budget: None,
+        }
     }
 }
 
-async fn read(oci: &Client, (kind, id): &Task) -> Result<Option<(u64, Value)>, BuilderError> {
+async fn read(oci: &Client, (kind, id): Task) -> Read {
     match kind {
-        Kind::Manifest => oci
-            .manifests()
-            .get_with_digest(id)
-            .await?
-            .map(|(text, _)| Ok((text.len() as u64, from_slice(text.as_bytes())?)))
-            .transpose(),
-        Kind::Head => Ok(oci
-            .blobs()
-            .head_size(id)
-            .await?
-            .map(|size| (size, Value::Null))),
+        Kind::Manifest => {
+            let result = async {
+                oci.manifests()
+                    .get_with_digest(id.as_str())
+                    .await?
+                    .map(|(text, _)| Ok((text.len() as u64, from_slice(text.as_bytes())?)))
+                    .transpose()
+            }
+            .await;
+            Read::Manifest(id, result)
+        }
+        Kind::Head => {
+            let result = oci
+                .blobs()
+                .head_size(id.as_str())
+                .await
+                .map_err(BuilderError::from);
+            Read::Head(id, result)
+        }
     }
 }
 
@@ -425,23 +524,15 @@ pub async fn run(
             Some(snapshot.digest().to_owned())
         }
         Err(error) => {
-            scan.log_failure("生产快照不可读", "inventory", TAG, true, Some(&error));
+            scan.log_failure(Reason::Snapshot, Operation::Inventory, TAG, true, error);
             None
         }
     };
     let current_manifests = scan.required.clone();
-    let page = async |number| -> Result<Vec<String>, BuilderError> {
-        let items = api
-            .version_page(number)
+    let page = async |number| -> Result<Vec<ContentDigest>, BuilderError> {
+        api.version_page(number)
             .await?
-            .ok_or_else(|| invalid("missing package"))?;
-        items
-            .into_iter()
-            .map(|v| {
-                ContentDigest::parse(&v.name)?;
-                Ok(v.name)
-            })
-            .collect()
+            .ok_or_else(|| InventoryError::PackageMissing.into())
     };
     let mut first = None;
     for number in 1..=PAGE_LIMIT {
@@ -449,11 +540,11 @@ pub async fn run(
             Ok(items) => items,
             Err(error) => {
                 scan.log_failure(
-                    "包版本未完整枚举",
-                    "versions",
+                    Reason::Enumeration,
+                    Operation::Versions,
                     &number.to_string(),
                     false,
-                    Some(&error),
+                    error,
                 );
                 break;
             }
@@ -469,7 +560,7 @@ pub async fn run(
             break;
         }
         if number == PAGE_LIMIT {
-            scan.failure("达到包版本统计上限", "versions", "", false)
+            scan.failure(Reason::Limit, Operation::Versions, "", false)
         }
     }
     scan.drain(&oci, false).await;
@@ -480,9 +571,9 @@ pub async fn run(
         .collect::<Vec<_>>()
     {
         scan.failure(
-            "清单不可读",
-            "manifest",
-            &id,
+            Reason::Unreadable,
+            Operation::Manifest,
+            id.as_str(),
             current_manifests.contains(&id),
         )
     }
@@ -500,13 +591,18 @@ pub async fn run(
     }
     let mut inventory = scan.report();
     if let Some(remaining) = oci.transport().remaining_requests() {
-        inventory["requestBudget"] = json!(request_budget);
-        inventory["requests"] = json!(request_budget.get() - remaining);
+        inventory.request_budget = Some(request_budget);
+        inventory.requests = Some(request_budget.get() - remaining);
     }
-    let report = json!({"repository":repo,"startedAt":started,"measuredAt":timestamp::precise_z(UtcDateTime::now()),"inventory":inventory});
+    let report = Report {
+        repository: &repo,
+        started_at: started,
+        measured_at: timestamp::precise_z(UtcDateTime::now()),
+        inventory,
+    };
     fs::write(args.output, to_vec_pretty(&report)?).await?;
     if !scan.issues.is_empty() {
-        return Err(invalid("incomplete inventory; partial report saved"));
+        return Err(InventoryError::Incomplete(scan.failures).into());
     }
     Ok(())
 }
@@ -514,6 +610,8 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use nixcache_core::json::from_str;
+    use serde_json::to_string;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
     use super::*;
@@ -564,7 +662,7 @@ mod tests {
             };
             for i in 0..9 {
                 scan.objects.insert(
-                    format!("sha256:{i:064x}"),
+                    ContentDigest::parse(&format!("sha256:{i:064x}")).unwrap(),
                     Object {
                         nar: true,
                         ..Default::default()
@@ -584,10 +682,10 @@ mod tests {
                 "nixcache-initialized",
             );
             let report = scan.report();
-            assert_eq!(report["complete"], limit == 10);
-            assert_eq!(report["categories"][1]["objects"], limit.min(9));
+            assert_eq!(report.complete, limit == 10);
+            assert_eq!(report.categories[1].objects, limit.min(9));
             if limit < 10 {
-                assert_eq!(report["issues"], json!(["已达到统计读取预算"]));
+                assert_eq!(*report.issues, BTreeSet::from([Reason::Budget]));
             }
         }
     }
@@ -596,32 +694,78 @@ mod tests {
     fn snapshot_change_is_distinct_from_a_failed_read() {
         let mut scan = Scan::default();
         scan.check_snapshot(&"initial", Ok(Some("changed")), "nixcache-initialized");
-        scan.check_snapshot(&"initial", Err(invalid("unavailable")), "1");
+        scan.check_snapshot(&"initial", Err(InventoryError::PackageMissing.into()), "1");
         let report = scan.report();
-        assert_eq!(report["complete"], false);
-        assert_eq!(report["failures"][0]["reason"], "扫描期间索引或包版本变化");
-        assert_eq!(
-            report["failures"][1]["reason"],
-            "无法复核生产索引或包版本首页"
-        );
+        assert!(!report.complete);
+        assert_eq!(report.failures[0].reason, Reason::Changed);
+        assert_eq!(report.failures[1].reason, Reason::Recheck);
     }
 
     #[test]
     fn production_wins_and_history_cannot_resurrect_deleted_blobs() {
-        let id = format!("sha256:{}", "a".repeat(64));
-        let old = format!("sha256:{}", "b".repeat(64));
+        let id = ContentDigest::from_bytes(b"nar");
+        let old = ContentDigest::from_bytes(b"old");
         let mut scan = Scan::default();
         scan.archive(&id, 20, &old);
-        scan.accept((Kind::Head, id.clone()), Ok(Some((20, Value::Null))), true);
+        scan.accept(Read::Head(id.clone(), Ok(Some(20))), true);
         scan.remember(&old, 100, false, true, false);
-        scan.accept((Kind::Head, old.clone()), Ok(None), false);
+        scan.accept(Read::Head(old, Ok(None)), false);
         scan.remember(&id, 20, false, true, false);
         let report = scan.report();
-        assert_eq!(report["totalBytes"], 20);
-        assert_eq!(report["categories"][0]["objects"], 1);
-        assert_eq!(report["complete"], true);
+        assert_eq!(report.total_bytes, 20);
+        assert_eq!(report.categories[0].objects, 1);
+        assert!(report.complete);
         scan.remember(&id, 21, false, true, false);
-        assert_eq!(scan.report()["complete"], false);
-        assert_eq!(scan.report()["totalBytes"], 20);
+        assert!(!scan.report().complete);
+        assert_eq!(scan.report().total_bytes, 20);
+    }
+
+    #[test]
+    fn inventory_distinguishes_index_and_manifest_before_scanning() {
+        let descriptor = format!(
+            r#"{{"mediaType":"application/vnd.oci.image.config.v1+json","size":2,"digest":"{}"}}"#,
+            ContentDigest::from_bytes(b"{}")
+        );
+        let valid = format!(r#"{{"layers":[],"config":{descriptor}}}"#);
+        assert!(matches!(
+            from_str::<Manifest>(&valid),
+            Ok(Manifest::Image(_))
+        ));
+        for raw in [
+            r#"{"layers":[]}"#,
+            r#"{"manifests":[],"config":null}"#,
+            r#"{"manifests":[],"layers":[]}"#,
+            r#"{"manifests":[],"manifests":[]}"#,
+        ] {
+            assert!(from_str::<Manifest>(raw).is_err());
+        }
+    }
+
+    #[test]
+    fn distinct_conflicts_keep_each_digest_and_both_sizes() {
+        let mut scan = Scan::default();
+        let a = ContentDigest::from_bytes(b"a");
+        let b = ContentDigest::from_bytes(b"b");
+        for (digest, expected, actual) in [(&a, 22, 23), (&b, 30, 34)] {
+            scan.remember(digest, expected, true, true, false);
+            scan.remember(digest, actual, true, true, true);
+        }
+        let report = scan.report();
+        assert_eq!(report.issues.len(), 1);
+        assert_eq!(report.failures.len(), 2);
+        #[derive(Deserialize)]
+        struct Difference {
+            reference: ContentDigest,
+            expected: String,
+            actual: String,
+        }
+        let records: Vec<Difference> = from_str(&to_string(report.failures).unwrap()).unwrap();
+        for (record, digest, expected, actual) in
+            [(&records[0], a, "22", "23"), (&records[1], b, "30", "34")]
+        {
+            assert_eq!(record.reference, digest);
+            assert_eq!(record.expected, expected);
+            assert_eq!(record.actual, actual);
+        }
     }
 }

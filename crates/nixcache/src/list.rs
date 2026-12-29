@@ -212,23 +212,19 @@ pub async fn run_list(
     registry: &str,
     ctx: &Inputs,
 ) -> Result<(), BuilderError> {
-    // 在访问元数据服务前拒绝无效时间。
-    args.selector.resolve_time_filter()?;
+    let mut predicates = args.selector.resolve_predicates(&[])?;
     let ci = env::var_os("GITHUB_ACTIONS").is_some();
     let format = if ci {
         OutputFormat::Summary
     } else {
-        args.resolve_format()
+        args.format
     };
-    let sort_by = args.resolve_sort_by();
-    let sort_order = args.resolve_sort_order();
-    let limit = args.resolve_limit();
-    let details = args.resolve_details();
-
-    let all_entries = list_index(repo, registry, args.non_interactive, &args.auth, ctx).await?;
+    let sort_by = args.sort_by;
+    let sort_order = args.sort_order;
+    let limit = args.limit;
+    let details = args.details;
 
     // 动态解析 Flake 输出 StoreHash (若有指定)
-    let mut extra_hashes = Vec::new();
     if let Some(ref flake_path) = args.selector.resolve_flake_path() {
         let attrs = args.selector.resolve_attributes();
         info!("Evaluating flake outputs for listing from: {}", flake_path);
@@ -237,10 +233,12 @@ pub async fn run_list(
             "Resolved {} store hashes from flake outputs",
             flake_hashes.len()
         );
-        extra_hashes.extend(flake_hashes);
+        predicates.store_hashes.extend(flake_hashes);
     }
 
-    let selector = args.selector.to_list_selector(&extra_hashes)?;
+    let selector = args.selector.selector(predicates);
+    let all_entries = list_index(repo, registry, args.non_interactive, &args.auth, ctx).await?;
+
     let query_res: CacheQueryResult = evaluate_cache_query(&all_entries, &selector)?;
 
     let total_entries = all_entries.len();

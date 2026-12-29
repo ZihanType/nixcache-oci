@@ -1,7 +1,6 @@
 //! 冻结后的验收来源是经过附件认证、原生产清单摘要和逐路径签名核对的原始回执。
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    error::Error,
     path::{Path, PathBuf},
     result,
     time::Instant,
@@ -15,17 +14,20 @@ pub(crate) mod cache;
 mod checks;
 mod repair;
 
+use crate::workflow::WorkflowError;
 use clap::{Subcommand, ValueEnum};
 use nixcache_core::json::from_slice;
-use nixcache_core::{NarInfo, StoreHash, SystemArch, metadata::BuildIdentity, validate_store_path};
+use nixcache_core::{
+    NarInfo, RunAttempt, RunId, StoreHash, SystemArch, metadata::BuildIdentity, validate_store_path,
+};
 use nixcache_ghcr::{ContentDigest, create_tokio_reqwest_client};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json, to_vec};
+use serde_json::{to_string, to_vec};
 use time::{Duration, UtcDateTime};
 
 use self::{
     archives::{Downloads, Selection},
-    checks::{Evidence, ManagedArchive},
+    checks::ManagedArchive,
 };
 use crate::{
     artifact::{Purpose, Run, open_round, seal_diagnostic},
@@ -40,7 +42,7 @@ use crate::{
     round::{Plan as Materials, digest},
 };
 
-type Result<T> = result::Result<T, Box<dyn Error>>;
+type Result<T> = result::Result<T, WorkflowError>;
 
 #[derive(Debug, Subcommand)]
 pub enum Operation {
@@ -49,7 +51,7 @@ pub enum Operation {
         #[arg(long)]
         input: PathBuf,
         #[arg(long)]
-        round: u64,
+        round: RunAttempt,
         /// 私有错误详情只可进入新建的加密诊断附件
         #[arg(long)]
         diagnostics: Option<PathBuf>,
@@ -63,9 +65,9 @@ pub enum Operation {
         #[arg(long)]
         diagnostics: PathBuf,
         #[arg(long)]
-        source_run: u64,
+        source_run: RunId,
         #[arg(long)]
-        source_attempt: u64,
+        source_attempt: RunAttempt,
         /// 仅核实所有原故障已消除并领取一次自动复验，不修改归档或隔离状态
         #[arg(long)]
         claim_retry: bool,
@@ -87,7 +89,7 @@ pub enum Operation {
         #[arg(long)]
         input: PathBuf,
         #[arg(long)]
-        round: u64,
+        round: RunAttempt,
     },
 }
 
@@ -110,6 +112,96 @@ impl Reason {
     }
 }
 
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Level {
+    Full,
+    Incremental,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Stats {
+    reason: Reason,
+    level: Level,
+    round: RunAttempt,
+    frozen_at: i64,
+    attempts: BTreeMap<SystemArch, RunAttempt>,
+    platforms: usize,
+    partial_platforms: usize,
+    failed: bool,
+    peak_bytes: u64,
+    archives: usize,
+    private_paths: usize,
+    changed: usize,
+    private_count: usize,
+    dependency_only: Vec<SystemArch>,
+    complete: bool,
+    #[serde(flatten)]
+    timing: Timing,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    faults: Option<Faults>,
+}
+
+#[derive(Serialize)]
+struct Faults {
+    missing: usize,
+    authentication: usize,
+    timeout: usize,
+    transient: usize,
+    conflict: usize,
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct Timing {
+    snapshot_ms: u128,
+    heads_ms: u128,
+    stream_bytes: u64,
+    proxy_bytes: u64,
+    stream_ms: u128,
+    probe_ms: u128,
+    runtime_ms: u128,
+    blob_checks: usize,
+    manifest_checks: usize,
+}
+
+use crate::workflow::Failure;
+pub use checks::Evidence;
+use std::error::Error;
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum Diagnostic {
+    Archives {
+        evidence: Evidence,
+    },
+    Failure {
+        category: Failure,
+        causes: Vec<String>,
+    },
+}
+
+impl Diagnostic {
+    fn from_error(error: &WorkflowError) -> Self {
+        if let WorkflowError::Archives(evidence) = error {
+            return Self::Archives {
+                evidence: evidence.clone(),
+            };
+        }
+        let mut causes = vec![error.to_string()];
+        let mut cause = error.source();
+        while let Some(source) = cause {
+            causes.push(source.to_string());
+            cause = source.source();
+        }
+        Self::Failure {
+            category: error.into(),
+            causes,
+        }
+    }
+}
+
 struct Snapshot {
     key: String,
     full: bool,
@@ -118,7 +210,7 @@ struct Snapshot {
     archives: BTreeMap<StoreHash, ManagedArchive>,
     submissions: Vec<Submission>,
     official: HashMap<StoreHash, NarInfo>,
-    stats: Value,
+    stats: Stats,
     evidence: Evidence,
 }
 
@@ -140,26 +232,21 @@ impl Materials {
         };
         // 独立验收只在第一次冻结后的 24 小时内有效，补写记录不会更改这个时间。
         if now < start || now - start >= Duration::hours(24) {
-            return Err("验收窗口已过期".into());
+            return Err(WorkflowError::Window);
         }
         if session
             .target
             .as_ref()
             .is_none_or(|repo| !repo.eq_ignore_ascii_case(&round.repo))
-            || round.run == 0
             || round.run != repair.map_or(session.id()?, |e| e.run)
-            || round.attempt == 0
             || round.attempt > repair.map_or(session.attempt()?, |e| e.round)
             || round.input.is_empty()
             || !round.has_current_receipt()
             || self.prepared.digest != digest(&self.prepared.body)
             || self.prepared.digest == self.prepared.previous
-            || self
-                .expected
-                .iter()
-                .any(|s| !SystemArch::from(s.as_str()).is_known())
+            || self.expected.is_empty()
         {
-            return Err("轮次、来源或平台不符".into());
+            return Err(WorkflowError::SnapshotOrigin);
         }
         let key = session.inputs.public_key()?.to_owned();
         let entries = &self.prepared.selected;
@@ -174,13 +261,19 @@ impl Materials {
                 || self.selection.get(system) != Some(&attempt)
                 || receipt.digest != digest(&receipt.body)
             {
-                return Err("回执摘要或选择范围不符".into());
+                return Err(WorkflowError::ReceiptDigest);
             }
             let mut submission = round.submission(system, attempt, &receipt.body, &key)?;
-            attempts.insert(system, attempt);
-            let capture = &mut submission.capture;
-            if !probes.insert(capture.probe.clone().ok_or("缺少验收探针")?) {
-                return Err("验收探针重复".into());
+            attempts.insert(*system, attempt);
+            let capture = &submission.capture;
+            let mut candidates = Vec::new();
+            if !probes.insert(
+                capture
+                    .probe
+                    .clone()
+                    .ok_or(WorkflowError::VerificationProbe)?,
+            ) {
+                return Err(WorkflowError::DuplicateProbe);
             }
             // 加密原件保留各平台实际上传结果，验收只使用统一提交选中的路径和归档。
             for item in &capture.paths {
@@ -189,24 +282,33 @@ impl Materials {
                 check_content(&mut incoming, &hash, &message)?;
                 if let Some(entry) = entries.get(&hash) {
                     check_entry(entry, &message, &key, submission.receipt.system)?;
-                    let proof = entry.manifest.as_ref().ok_or("缺少受控清单")?;
+                    let proof = entry
+                        .manifest
+                        .as_ref()
+                        .ok_or(WorkflowError::MissingManifest)?;
                     let archive = ManagedArchive {
-                        compressed_size: entry.narinfo_meta.file_size.ok_or("缺少压缩大小")?,
+                        compressed_size: entry
+                            .narinfo_meta
+                            .file_size
+                            .ok_or(WorkflowError::MissingSize)?,
                         manifest_digest: proof.digest.clone(),
                     };
                     archives.insert(hash.clone(), archive);
                     let staged = self.prepared.changed.contains(&hash);
-                    capture.private.insert(
+                    candidates.push((
                         hash,
                         PrivateCandidate {
                             entry: entry.clone(),
                             manifest_digest: proof.digest.clone(),
                             staged,
                         },
-                    );
+                    ));
                 } else if capture.private.contains_key(&hash) {
-                    return Err("原提交缺少私有路径".into());
+                    return Err(WorkflowError::MissingPrivate);
                 }
+            }
+            for (hash, candidate) in candidates {
+                submission.select_candidate(hash, candidate)?;
             }
             submissions.push(submission);
         }
@@ -217,7 +319,7 @@ impl Materials {
                 .iter()
                 .any(|hash| !entries.contains_key(hash))
         {
-            return Err("选定归档超出捕获范围".into());
+            return Err(WorkflowError::Scope);
         }
         let mut selection = Selection::default();
         for submission in &submissions {
@@ -243,7 +345,7 @@ impl Materials {
             }
         }
         if required.iter().ne(self.official.keys()) {
-            return Err("官方归档范围不符".into());
+            return Err(WorkflowError::OfficialScope);
         }
         for (hash, body) in &self.official {
             let info = NarInfo::parse(body)?;
@@ -258,7 +360,7 @@ impl Materials {
                 || info.file_size.is_none()
                 || info.file_hash.is_none()
             {
-                return Err("官方归档身份或签名不符".into());
+                return Err(WorkflowError::OfficialSignature);
             }
             official.insert(hash.clone(), info);
         }
@@ -268,7 +370,7 @@ impl Materials {
                 || e.round != round.attempt
                 || e.frozen_at != frozen_at
         }) {
-            return Err("诊断与快照不符".into());
+            return Err(WorkflowError::SnapshotIdentity);
         }
         let partial = submissions
             .iter()
@@ -277,30 +379,38 @@ impl Materials {
         let dependency_only = submissions
             .iter()
             .filter(|s| s.capture.roots.is_empty())
-            .map(|s| s.receipt.system.as_str())
+            .map(|s| s.receipt.system)
             .collect::<Vec<_>>();
         let peak_bytes = selection
             .peak_bytes
             .checked_add(downloads.shared_bytes)
-            .ok_or("验收空间估计溢出")?;
-        let level = if full { "full" } else { "incremental" };
-        let stats = json!({
-            "reason": self.reason,
-            "level": level,
-            "round": round.attempt,
-            "frozenAt": frozen_at,
-            "attempts": attempts,
-            "platforms": submissions.len(),
-            "partialPlatforms": partial,
-            "failed": round.failed,
-            "peakBytes": peak_bytes,
-            "archives": downloads.count(),
-            "privatePaths": entries.len(),
-            "changed": self.prepared.changed.len(),
-            "privateCount": selection.archive_count(),
-            "dependencyOnly": dependency_only,
-            "complete": !round.failed && partial == 0 && submissions.len() == self.expected.len(),
-        });
+            .ok_or(WorkflowError::SpaceOverflow)?;
+        let level = if full {
+            Level::Full
+        } else {
+            Level::Incremental
+        };
+        let stats = Stats {
+            reason: self.reason,
+            level,
+            round: round.attempt,
+            frozen_at,
+            attempts,
+            platforms: submissions.len(),
+            partial_platforms: partial,
+            failed: !round.rejected.is_empty(),
+            peak_bytes,
+            archives: downloads.count(),
+            private_paths: entries.len(),
+            changed: self.prepared.changed.len(),
+            private_count: selection.archive_count(),
+            dependency_only,
+            complete: round.rejected.is_empty()
+                && partial == 0
+                && submissions.len() == self.expected.len(),
+            timing: Timing::default(),
+            faults: None,
+        };
         Ok(Snapshot {
             key,
             full,
@@ -328,7 +438,7 @@ impl Snapshot {
         session: &Run<'_>,
         auth: AuthTokenArgs,
         start: Instant,
-    ) -> Result<Value> {
+    ) -> Result<Stats> {
         let target = OciTargetArgs {
             repo: session.target.clone(),
         };
@@ -344,7 +454,7 @@ impl Snapshot {
         // 即使生产标签已切换，也只读取首次冻结的生产清单，核实全部分片、账本及捕获路径。
         let published = Production::load(&oci, &self.key, Some(&self.digest)).await?;
         if published.digest() != self.digest.as_str() {
-            return Err("生产快照摘要不符".into());
+            return Err(WorkflowError::SnapshotDigest);
         }
         for submission in &self.submissions {
             let capture = &submission.capture;
@@ -354,11 +464,11 @@ impl Snapshot {
                 if published.is_isolated(&hash)
                     || published.entries.get(&hash).map(AsRef::as_ref) != selected
                 {
-                    return Err("原生产快照路径已隔离或选定归档不符".into());
+                    return Err(WorkflowError::PublishedEntry);
                 }
             }
         }
-        self.stats["snapshotMs"] = json!(start.elapsed().as_millis());
+        self.stats.timing.snapshot_ms = start.elapsed().as_millis();
         let head = Instant::now();
         self.evidence
             .inspect(
@@ -369,9 +479,9 @@ impl Snapshot {
                 &mut self.stats,
             )
             .await;
-        self.stats["headsMs"] = json!(head.elapsed().as_millis());
-        self.stats["streamBytes"] = json!(0);
-        self.stats["proxyBytes"] = json!(0);
+        self.stats.timing.heads_ms = head.elapsed().as_millis();
+        self.stats.timing.stream_bytes = 0;
+        self.stats.timing.proxy_bytes = 0;
         self.evidence
             .ensure_clean(&published.entries, &mut self.stats)?;
         let download = Instant::now();
@@ -382,8 +492,8 @@ impl Snapshot {
                     .download_error(digest, &self.archives, &published.entries, error);
             })
             .await?;
-        self.stats["streamBytes"] = json!(bytes);
-        self.stats["streamMs"] = json!(download.elapsed().as_millis());
+        self.stats.timing.stream_bytes = bytes;
+        self.stats.timing.stream_ms = download.elapsed().as_millis();
         self.evidence
             .ensure_clean(&published.entries, &mut self.stats)?;
         let result = cache::recover(
@@ -406,11 +516,11 @@ impl Snapshot {
     }
 }
 
-async fn restore(session: &Run<'_>, input: &Path, round: u64) -> Result<Snapshot> {
+async fn restore(session: &Run<'_>, input: &Path, round: RunAttempt) -> Result<Snapshot> {
     let raw = open_round(session, input, Purpose::Snapshot, round)?;
     let materials: Materials = from_slice(&raw)?;
     if materials.round.attempt != round {
-        return Err("快照轮次不符".into());
+        return Err(WorkflowError::Round);
     }
     materials.check(session, None).await
 }
@@ -423,7 +533,7 @@ async fn execute(operation: Operation, session: &Run<'_>) -> Result<()> {
             let start = Instant::now();
             let snapshot = restore(session, &input, round).await?;
             let stats = snapshot.verify(session, auth, start).await?;
-            println!("{stats}");
+            println!("{}", to_string(&stats)?);
         }
         Operation::Repair {
             input,
@@ -448,7 +558,7 @@ async fn execute(operation: Operation, session: &Run<'_>) -> Result<()> {
         Operation::RepairRecovered { auth } => repair::recovered(session, auth).await?,
         Operation::Restore { input, round } => {
             let snapshot = restore(session, &input, round).await?;
-            println!("{}", snapshot.stats);
+            println!("{}", to_string(&snapshot.stats)?);
         }
     }
     Ok(())
@@ -469,13 +579,32 @@ pub async fn run(operation: Operation, ctx: &Inputs, repo: String) -> Result<()>
     };
     if let Err(error) = execute(operation, session).await {
         if let Some(path) = diagnostics {
-            let body = match error.downcast_ref::<Evidence>() {
-                Some(evidence) => to_vec(evidence)?,
-                None => error.to_string().into_bytes(),
-            };
-            seal_diagnostic(session, &path, &body).map_err(|_| "验收失败，无法保存加密诊断")?;
+            let body = to_vec(&Diagnostic::from_error(&error))?;
+            if let Err(source) = seal_diagnostic(session, &path, &body) {
+                return Err(WorkflowError::DiagnosticWrite {
+                    failure: Box::new(error),
+                    source,
+                });
+            }
         }
-        return Err("无法核实原验收快照、归档或 24 小时窗口，材料不可恢复时请重新构建".into());
+        return Err(error);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ordinary_failure_is_never_archive_evidence() {
+        let bytes = to_vec(&Diagnostic::from_error(&WorkflowError::Window)).unwrap();
+        assert!(matches!(
+            from_slice::<Diagnostic>(&bytes),
+            Ok(Diagnostic::Failure {
+                category: Failure::Window,
+                ..
+            })
+        ));
+        assert!(from_slice::<Evidence>(&bytes).is_err());
+    }
 }

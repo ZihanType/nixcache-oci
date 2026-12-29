@@ -1,21 +1,59 @@
-use std::{env, error::Error, process};
+use std::{env, process};
 
 use clap::Parser;
 use mimalloc::MiMalloc;
 use nixcache::{
-    artifact,
-    cli::{Cli, Commands, GcMode},
+    BuilderError,
+    artifact::{self, ArtifactError},
+    cli::{Cli, Commands},
     init::{self, check_scheduling, initialize_cache},
     inventory::{self, probe},
     list::run_list,
     metrics,
+    options::CliError,
     options::OciTargetArgs,
     rebuild, report,
     retention::run_retained_gc,
-    round, server, snapshot,
+    round, server,
+    server::ProxyError,
+    snapshot,
     summary::write_package_deletion_summary,
+    workflow::WorkflowError,
 };
-use nixcache_ghcr::create_tokio_reqwest_client;
+use nixcache_ghcr::{OciError, create_tokio_reqwest_client};
+use serde::Serialize;
+use thiserror::Error;
+
+#[derive(Serialize)]
+struct Metadata {
+    entries: usize,
+}
+
+#[derive(Debug, Error)]
+enum AppError {
+    #[error(transparent)]
+    Build(#[from] BuilderError),
+    #[error(transparent)]
+    Proxy(#[from] ProxyError),
+    #[error(transparent)]
+    Cli(#[from] CliError),
+    #[error(transparent)]
+    Artifact(#[from] ArtifactError),
+    #[error(transparent)]
+    Oci(#[from] OciError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("无法核实发布计划、回执或生产快照，已停止发布")]
+    Publication(#[source] WorkflowError),
+    #[error("无法核实原验收快照、归档或 24 小时窗口，材料不可恢复时请重新构建")]
+    Snapshot(#[source] WorkflowError),
+    #[error("缺少 --repo")]
+    MissingRepo,
+    #[error("当前无法确认调度已开放")]
+    Scheduling(#[source] BuilderError),
+    #[error("无法核实重建时间")]
+    RebuiltAt(#[source] BuilderError),
+}
 use serde_json::to_string_pretty;
 use tracing_subscriber::fmt;
 
@@ -37,7 +75,7 @@ fn main() {
 async fn run_cli() {
     if let Err(error) = run().await {
         eprintln!("{error}");
-        let code = if server::is_integrity_error(error.as_ref()) {
+        let code = if matches!(&error,AppError::Proxy(e) if e.is_integrity_error()) {
             65
         } else {
             1
@@ -46,7 +84,7 @@ async fn run_cli() {
     }
 }
 
-async fn run() -> Result<(), Box<dyn Error>> {
+async fn run() -> Result<(), AppError> {
     let cli = Cli::parse();
     #[cfg(feature = "test-ghcr")]
     fixtures::install(cli.fixtures);
@@ -84,7 +122,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
         } => {
             let (repo, registry) = oci.resolve()?;
             let index = server::list_index(&repo, &registry, non_interactive, &auth, ctx).await?;
-            println!("{{\"entries\":{}}}", index.len());
+            println!(
+                "{}",
+                to_string_pretty(&Metadata {
+                    entries: index.len()
+                })?
+            );
         }
         Commands::Inventory {
             read,
@@ -95,7 +138,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             system,
             suffix,
             max_bytes,
-        } => probe(read, &system, &suffix, max_bytes, ctx).await?,
+        } => probe(read, system, &suffix, max_bytes, ctx).await?,
         Commands::Report(args) => report::run(args, ctx).await?,
         Commands::Metrics {
             repo,
@@ -115,13 +158,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let (repo, registry, credentials) = oci.authenticated(&auth)?;
             let oci =
                 create_tokio_reqwest_client(&registry, &repo, credentials, false, ctx.transport())?;
-            check_scheduling(&oci)
-                .await
-                .map_err(|_| "当前无法确认调度已开放")?;
+            check_scheduling(&oci).await.map_err(AppError::Scheduling)?;
             if rebuilt_at {
-                let at = init::rebuilt_at(&oci)
-                    .await
-                    .map_err(|_| "无法核实重建时间")?;
+                let at = init::rebuilt_at(&oci).await.map_err(AppError::RebuiltAt)?;
                 println!("{}", to_string_pretty(&at)?);
             }
         }
@@ -164,15 +203,19 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 &build_session,
                 &build_json,
                 &output_receipt,
-                &system,
+                system,
                 &repo,
                 ctx,
             )
             .await?;
         }
-        Commands::Publication(operation) => round::run(operation, ctx).await?,
+        Commands::Publication(operation) => round::run(operation, ctx)
+            .await
+            .map_err(AppError::Publication)?,
         Commands::Snapshot { repo, operation } => {
-            snapshot::run(operation, ctx, repo.ok_or("缺少 --repo")?).await?
+            snapshot::run(operation, ctx, repo.ok_or(AppError::MissingRepo)?)
+                .await
+                .map_err(AppError::Snapshot)?
         }
         Commands::List(args) => {
             let (repo, registry) = args.oci.resolve()?;
@@ -183,29 +226,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             }
         }
 
-        Commands::Gc(args) => {
-            if args.mode == GcMode::CheckPermissions
-                && (args.max_deletions.is_some()
-                    || args.retention_days.is_some()
-                    || args.snapshot_retention_days.is_some())
-            {
-                return Err("--mode check-permissions 不接受保留天数和删除上限".into());
-            }
-            let (repo, registry, credentials) = args.oci.authenticated(&args.auth)?;
-            if args.mode == GcMode::CheckPermissions {
-                let oci = create_tokio_reqwest_client(
-                    &registry,
-                    &repo,
-                    credentials,
-                    true,
-                    ctx.transport(),
-                )?;
-                check_scheduling(&oci).await?;
-                oci.retention().check_delete_permission().await?;
-            } else {
-                run_retained_gc(&args, &repo, &registry, credentials, ctx).await?;
-            }
-        }
+        Commands::Gc(args) => run_retained_gc(&args, ctx).await?,
         Commands::DeletePackage {
             repo,
             auth,

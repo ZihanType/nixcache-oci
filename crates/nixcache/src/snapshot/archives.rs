@@ -16,7 +16,7 @@ use tokio_util::io::StreamReader;
 use crate::{
     BuilderError,
     receipt::{Submission, nix32},
-    retention::invalid,
+    validation::ArchiveError,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,7 +32,7 @@ impl Archive {
             compressed: entry
                 .narinfo_meta
                 .file_size
-                .ok_or_else(|| invalid("缺少压缩大小"))?,
+                .ok_or(BuilderError::Archive(ArchiveError::MissingSize))?,
             raw: entry.nar_size,
             hash: nix32(&entry.narinfo_meta.nar_hash)?,
         })
@@ -53,12 +53,12 @@ impl Archive {
             }
             remaining = remaining
                 .checked_sub(n as u64)
-                .ok_or_else(|| invalid("归档解压后超长"))?;
+                .ok_or(BuilderError::Archive(ArchiveError::Overflow))?;
             digest.update(&buf[..n]);
         }
         let actual = STANDARD.encode(digest.finish());
         if remaining != 0 || nix32(&format!("sha256-{actual}"))? != self.hash {
-            return Err(invalid("归档原始内容与签名元数据不符"));
+            return Err(BuilderError::Archive(ArchiveError::ContentConflict));
         }
         Ok(())
     }
@@ -84,7 +84,7 @@ impl Selection {
             .get(&entry.nar_digest)
             .is_some_and(|prior| prior != &archive)
         {
-            return Err(invalid("共享归档的内容元数据不一致"));
+            return Err(BuilderError::Archive(ArchiveError::SharedMetadata));
         }
         self.archives.insert(entry.nar_digest.clone(), archive);
         Ok(())
@@ -119,7 +119,7 @@ impl Selection {
                 self.runtime.insert(hash);
                 bytes = bytes
                     .checked_add(item.nar_size)
-                    .ok_or_else(|| invalid("运行时闭包过大"))?;
+                    .ok_or(BuilderError::Archive(ArchiveError::ClosureTooLarge))?;
             }
         }
         // 各平台顺序验收并立即释放文件缓存。
@@ -138,7 +138,7 @@ impl Selection {
         for hash in &self.probes {
             let entry = entries
                 .get(hash)
-                .ok_or_else(|| invalid("原快照缺少验收探针"))?;
+                .ok_or(BuilderError::Archive(ArchiveError::MissingProbe))?;
             selected.private.insert(entry.nar_digest.clone());
         }
         let probes = selected.private.clone();
@@ -171,7 +171,7 @@ impl Selection {
                     selected.shared_bytes = selected
                         .shared_bytes
                         .checked_add(archives[digest].compressed)
-                        .ok_or_else(|| invalid("跨平台共享归档过大"))?;
+                        .ok_or(BuilderError::Archive(ArchiveError::SharedTooLarge))?;
                 }
             }
         }
@@ -208,7 +208,7 @@ impl Archive {
     ) -> Result<(), BuilderError> {
         let response = oci.blobs().stream(digest.as_str()).await?;
         if response.status.as_u16() != 200 {
-            return Err(invalid("归档响应不完整"));
+            return Err(BuilderError::Archive(ArchiveError::Truncated));
         }
         let body = response
             .stream
@@ -216,7 +216,7 @@ impl Archive {
             .inspect_ok(|chunk| *bytes = bytes.saturating_add(chunk.len() as u64));
         self.verify(StreamReader::new(body)).await?;
         if *bytes != self.compressed {
-            return Err(invalid("归档压缩大小不匹配"));
+            return Err(BuilderError::Archive(ArchiveError::SizeConflict));
         }
         Ok(())
     }
@@ -245,7 +245,7 @@ impl Downloads {
         while let Some((digest, bytes, result)) = downloads.next().await {
             total = total
                 .checked_add(bytes)
-                .ok_or_else(|| invalid("下载计量溢出"))?;
+                .ok_or(BuilderError::Archive(ArchiveError::DownloadOverflow))?;
             if let Err(error) = result {
                 failed(&digest, &error);
             }

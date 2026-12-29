@@ -6,14 +6,14 @@ use std::{
 
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{
-    CacheIndexRoot, IndexEntry, NarDigest, StoreHash, UploadLedger,
+    CacheIndexRoot, IndexEntry, NarDigest, StoreHash, UploadLedger, UploadLedgerDraft,
     retention::{Isolation, ManagedArchive},
     signature::nix32,
     timestamp::precise_offset,
     validate_store_path,
 };
 use nixcache_ghcr::{
-    ContentDigest, OciClient, ReqwestTransport,
+    ContentDigest, OciClient, ReqwestTransport, VersionId,
     client::{PATH_PREFIX, PathCandidate, SCHEDULING},
     create_tokio_reqwest_client,
     manifest::INITIAL_MARKER,
@@ -31,9 +31,9 @@ use crate::{
     production::{
         Entries, Production, check_ledger_and_references, isolated, publication_time, write_shards,
     },
-    retention::{invalid, tags},
     round::VERIFY_CONCURRENCY,
     snapshot::archives::verify_uploaded,
+    validation::RebuildError,
 };
 
 type Registry = OciClient<ReqwestTransport>;
@@ -48,17 +48,17 @@ pub async fn run(
     // 注册表错误可能包含私有路径、URL 和清单摘要，CI 只显示阶段和计数。
     rebuild(&oci, ctx)
         .await
-        .map_err(|_| invalid("重建未通过，请核实包版本、归档及探针"))
+        .map_err(|error| BuilderError::Rebuild(RebuildError::Failed(Box::new(error))))
 }
 
-type Versions = BTreeMap<NarDigest, (u64, BTreeSet<String>)>;
+type Versions = BTreeMap<NarDigest, (VersionId, BTreeSet<String>)>;
 
 async fn inventory(oci: &Registry) -> Result<Versions, BuilderError> {
     let mut versions = Versions::new();
     for row in oci.github()?.verified_versions().await? {
         versions.insert(
-            NarDigest::parse(&row.name)?,
-            (row.id, tags(&row).iter().cloned().collect()),
+            row.digest().clone(),
+            (row.id(), row.tags().iter().cloned().collect()),
         );
     }
     // Packages 列表与 Registry 标签各自可见时间不同。不能在尚未收敛时覆盖旧入口。
@@ -71,7 +71,7 @@ async fn inventory(oci: &Registry) -> Result<Versions, BuilderError> {
         if listed != actual.as_ref().map(|(_, digest)| digest.as_str())
             || (name != TAG && listed.is_none())
         {
-            return Err(invalid("注册表标签与枚举结果不符"));
+            return Err(BuilderError::Rebuild(RebuildError::TagMismatch));
         }
     }
     Ok(versions)
@@ -97,14 +97,14 @@ async fn select(
     key: &str,
     versions: &Versions,
     report: &mut Report,
-) -> Result<(Entries, UploadLedger), BuilderError> {
+) -> Result<(Entries, UploadLedgerDraft), BuilderError> {
     let mut items = stream::iter(versions)
         .map(|(digest, (_, labels))| async move {
             let raw = oci
                 .manifests()
                 .get(digest.as_str())
                 .await?
-                .ok_or_else(|| invalid("枚举版本已不可读"))?;
+                .ok_or(BuilderError::Rebuild(RebuildError::Unreadable))?;
             Ok::<_, BuilderError>(oci.paths().candidate(&raw, labels, key))
         })
         .buffer_unordered(VERIFY_CONCURRENCY);
@@ -138,7 +138,8 @@ async fn select(
         oci.repo().into(),
         oci.authority().into(),
         publication_time(),
-    );
+    )?
+    .into_draft();
     let damaged = |entry: &IndexEntry| sizes[&entry.nar_digest] != entry.narinfo_meta.file_size;
     // 先排除与可用副本声明相矛盾的坏版本。没有可用副本且声明一致时，
     // 仍保留可信清单以待归档修复。同一摘要不能为两份不同原始 NAR 作证。
@@ -214,7 +215,10 @@ async fn select(
 }
 
 /// 以哈希合并网络请求，逐条完整路径校验引用。失败的单条边只隔离其引用方。
-async fn dependencies(entries: &Entries, ledger: &mut UploadLedger) -> Result<(), BuilderError> {
+async fn dependencies(
+    entries: &Entries,
+    ledger: &mut UploadLedgerDraft,
+) -> Result<(), BuilderError> {
     let client = official::client()?;
     let mut fetched = BTreeMap::new();
     let mut pending = entries
@@ -269,7 +273,7 @@ async fn dependencies(entries: &Entries, ledger: &mut UploadLedger) -> Result<()
 /// 首次导入和无索引重建共享同一保留起点，隔离范围只决定可读性。
 fn renew(
     entries: &Entries,
-    ledger: &mut UploadLedger,
+    ledger: &mut UploadLedgerDraft,
     hidden: &HashSet<StoreHash>,
     now: UtcDateTime,
 ) -> Result<(), BuilderError> {
@@ -281,16 +285,16 @@ fn renew(
             entry
                 .manifest
                 .as_ref()
-                .ok_or_else(|| invalid("缺少清单"))?
+                .ok_or(BuilderError::Rebuild(RebuildError::MissingManifest))?
                 .digest
                 .clone(),
-            ManagedArchive {
-                nar_digest: entry.nar_digest.clone(),
-                compressed_size: entry
+            ManagedArchive::try_new(
+                entry.nar_digest.clone(),
+                entry
                     .narinfo_meta
                     .file_size
-                    .ok_or_else(|| invalid("缺少压缩大小"))?,
-            },
+                    .ok_or(BuilderError::Rebuild(RebuildError::MissingSize))?,
+            )?,
         );
     }
     ledger.track_publication();
@@ -299,7 +303,7 @@ fn renew(
         .iter()
         .any(|(hash, e)| !hidden.contains(hash) && is_probe(e))
     {
-        return Err(invalid("没有可用探针"));
+        return Err(BuilderError::Rebuild(RebuildError::MissingProbe));
     }
     Ok(())
 }
@@ -311,7 +315,7 @@ async fn verify_probe(oci: &Registry, recovered: &Production) -> Result<(), Buil
         .filter(|(hash, e)| !recovered.is_isolated(hash) && is_probe(e))
         .map(|(_, e)| e)
         .min_by_key(|e| &e.narinfo_meta.store_path)
-        .ok_or_else(|| invalid("无法回读探针"))?;
+        .ok_or(BuilderError::Rebuild(RebuildError::ReadProbe))?;
     verify_uploaded(oci, probe).await?;
     Ok(())
 }
@@ -331,17 +335,17 @@ async fn rebuild(oci: &Registry, ctx: &Inputs) -> Result<(), BuilderError> {
     let hidden = isolated(&entries, &ledger)?;
     let now = publication_time();
     renew(&entries, &mut ledger, &hidden, now)?;
-    let mut root = CacheIndexRoot::new(oci.repo(), oci.authority());
+    let mut root = CacheIndexRoot::new(oci.repo(), oci.authority())?;
     let dirty = entries
         .keys()
         .map(StoreHash::shard_id)
         .collect::<HashSet<_>>();
     write_shards(oci, &mut root, entries, dirty, key.clone(), now).await?;
-    let layer = oci.retention().write_ledger(&ledger).await?;
+    let layer = oci.retention().write_ledger(&ledger.finish()?).await?;
     let body = oci.indexes().prepare(TAG, &root, &layer).await?;
     check_private_package(oci).await?;
     if versions != inventory(oci).await? {
-        return Err(invalid("枚举期间包版本发生变化"));
+        return Err(BuilderError::Rebuild(RebuildError::InventoryChanged));
     }
     // 响应丢失时只通过原始清单摘要判定提交结果，不能重放 PUT。
     let indexes = oci.indexes();
@@ -351,11 +355,11 @@ async fn rebuild(oci: &Registry, ctx: &Inputs) -> Result<(), BuilderError> {
         indexes.create(TAG, &body).await
     };
     if matches!(submitted, Ok(false)) {
-        return Err(invalid("生产入口已由其他任务创建"));
+        return Err(BuilderError::Rebuild(RebuildError::Concurrent));
     }
     let recovered = Production::load(oci, &key, None).await?;
     if recovered.digest() != ContentDigest::from_bytes(body.as_bytes()).as_str() {
-        return Err(invalid("回读的生产入口已变更"));
+        return Err(BuilderError::Rebuild(RebuildError::PublishedChanged));
     }
     verify_probe(oci, &recovered).await?;
     if oci
@@ -364,7 +368,7 @@ async fn rebuild(oci: &Registry, ctx: &Inputs) -> Result<(), BuilderError> {
         .await?
         .is_none_or(|(_, digest)| digest != recovered.digest())
     {
-        return Err(invalid("探针校验期间生产入口已改变"));
+        return Err(BuilderError::Rebuild(RebuildError::ProbeChanged));
     }
     oci.manifests().set_paused(false).await?;
     report.official = recovered.ledger.official.len();

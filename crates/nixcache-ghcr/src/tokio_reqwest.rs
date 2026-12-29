@@ -483,9 +483,10 @@ pub fn create_tokio_reqwest_client(
 mod tests {
     use std::fs;
 
+    use crate::upload_journal::UploadEvent;
     use bytes::Bytes;
     use http::{HeaderMap, StatusCode};
-    use serde_json::{Value, from_str, json};
+    use nixcache_core::json::from_str;
     use tempfile::tempdir;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -618,17 +619,20 @@ mod tests {
         let requests = server.received_requests().await.unwrap();
         let on_wire: usize = requests.iter().map(|request| request.body.len()).sum();
         let text = fs::read_to_string(&path).unwrap();
-        let events: Vec<Value> = text.lines().map(|line| from_str(line).unwrap()).collect();
+        let events: Vec<UploadEvent> = text.lines().map(|line| from_str(line).unwrap()).collect();
         let measured: u64 = events
             .iter()
-            .filter_map(|event| event["body_bytes"].as_u64())
+            .filter_map(|event| match event {
+                UploadEvent::End { body_bytes, .. } => Some(body_bytes),
+                UploadEvent::Journal { .. } | UploadEvent::Begin { .. } => None,
+            })
             .sum();
         assert_eq!(on_wire, 200_000);
         assert_eq!(measured, on_wire as u64);
         assert_eq!(
             events
                 .iter()
-                .filter(|event| event["event"] == "begin")
+                .filter(|event| matches!(event, UploadEvent::Begin { .. }))
                 .count(),
             2
         );
@@ -658,7 +662,7 @@ mod tests {
             .and(header("Authorization", "Basic Y3VzdG9tOnNlY3JldA=="))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_body_json(json!({"access_token": "realm-token", "expires_in": 120})),
+                    .set_body_string(r#"{"access_token":"realm-token","expires_in":120}"#),
             )
             .mount(&server)
             .await;
@@ -690,7 +694,7 @@ mod tests {
                 "repository:test/repo/nix-cache:pull,push",
             ))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(json!({ "token": "mocked-jwt-token" })),
+                ResponseTemplate::new(200).set_body_string(r#"{"token":"mocked-jwt-token"}"#),
             )
             .mount(&server)
             .await;

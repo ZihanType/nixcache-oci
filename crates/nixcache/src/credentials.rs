@@ -1,6 +1,10 @@
 //! 读取令牌与附件密钥使用不同的服务名。秘密只经过系统 API 或匿名管道。
 //! 回环测试工具只允许使用显式注入的模拟程序，禁止在 PATH 中搜索系统凭据库。
-use std::{error::Error, result};
+use std::{io, result};
+use thiserror::Error;
+
+#[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
+use security_framework::base::Error as SecurityError;
 
 #[cfg(any(target_os = "macos", feature = "test-ghcr"))]
 use std::sync::Mutex;
@@ -28,37 +32,81 @@ mod keychain;
 #[cfg(any(target_os = "macos", feature = "test-ghcr"))]
 static ACCESS: Mutex<()> = Mutex::new(());
 
-type Result<T> = result::Result<T, Box<dyn Error>>;
+#[derive(Debug, Error)]
+pub enum CredentialError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
+    #[error(transparent)]
+    Security(#[from] SecurityError),
+    #[error("凭据服务或账号为空")]
+    EmptyIdentity,
+    #[cfg(any(target_os = "macos", feature = "test-ghcr"))]
+    #[error("无法独占凭据库")]
+    AccessLock,
+    #[cfg(all(not(target_os = "macos"), not(feature = "test-ghcr")))]
+    #[error("无法保证系统凭据库无交互读取")]
+    InteractionUnsupported,
+    #[cfg(feature = "test-ghcr")]
+    #[error("未指定模拟凭据库")]
+    MissingVault,
+    #[cfg(any(not(target_os = "macos"), feature = "test-ghcr"))]
+    #[error("无法打开凭据输入管道")]
+    MissingPipe,
+    #[cfg(any(not(target_os = "macos"), feature = "test-ghcr"))]
+    #[error("凭据写入失败")]
+    Save,
+    #[cfg(any(not(target_os = "macos"), feature = "test-ghcr"))]
+    #[error("无法访问系统凭据库或凭据尚未保存")]
+    Lookup,
+    #[cfg(any(not(target_os = "macos"), feature = "test-ghcr"))]
+    #[error("凭据删除失败")]
+    Delete,
+    #[cfg(any(target_os = "macos", feature = "test-ghcr"))]
+    #[error("无法确认已禁止钥匙串交互")]
+    InteractionEnabled,
+    #[cfg(any(target_os = "macos", feature = "test-ghcr"))]
+    #[error("未恢复钥匙串交互状态")]
+    Restore,
+    #[cfg(feature = "test-ghcr")]
+    #[error("模拟凭据库操作失败")]
+    Simulator,
+    #[cfg(feature = "test-ghcr")]
+    #[error("未知凭据库交互状态")]
+    UnknownState,
+}
+
+type Result<T> = result::Result<T, CredentialError>;
 
 pub(crate) fn load_silently(service: &str, account: &str) -> Result<Zeroizing<Vec<u8>>> {
     if service.is_empty() || account.is_empty() {
-        return Err("凭据服务或账号为空".into());
+        return Err(CredentialError::EmptyIdentity);
     }
     #[cfg(any(target_os = "macos", feature = "test-ghcr"))]
     {
-        let _access = ACCESS.lock().map_err(|_| "无法独占凭据库")?;
+        let _access = ACCESS.lock().map_err(|_| CredentialError::AccessLock)?;
         keychain::lookup(service, account)
     }
     // secret-tool 关闭标准输入仍可能请求桌面解锁，不能在无交互验证中启动。
     #[cfg(all(not(target_os = "macos"), not(feature = "test-ghcr")))]
-    Err("无法保证系统凭据库无交互读取".into())
+    Err(CredentialError::InteractionUnsupported)
 }
 
 #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
 pub(crate) fn save(service: &str, account: &str, value: &[u8]) -> Result<()> {
-    let _access = ACCESS.lock().map_err(|_| "无法独占凭据库")?;
+    let _access = ACCESS.lock().map_err(|_| CredentialError::AccessLock)?;
     Ok(set_generic_password(service, account, value)?)
 }
 
 #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
 pub(crate) fn load(service: &str, account: &str) -> Result<Zeroizing<Vec<u8>>> {
-    let _access = ACCESS.lock().map_err(|_| "无法独占凭据库")?;
+    let _access = ACCESS.lock().map_err(|_| CredentialError::AccessLock)?;
     Ok(Zeroizing::new(get_generic_password(service, account)?))
 }
 
 #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
 pub(crate) fn delete(service: &str, account: &str) -> Result<()> {
-    let _access = ACCESS.lock().map_err(|_| "无法独占凭据库")?;
+    let _access = ACCESS.lock().map_err(|_| CredentialError::AccessLock)?;
     Ok(delete_generic_password(service, account)?)
 }
 
@@ -68,7 +116,7 @@ fn vault() -> Result<Command> {
         .test_vault
         .clone()
         .filter(|path| path.is_absolute())
-        .ok_or("未指定模拟凭据库")?;
+        .ok_or(CredentialError::MissingVault)?;
     Ok(Command::new(path))
 }
 
@@ -94,12 +142,12 @@ pub(crate) fn save(service: &str, account: &str, value: &[u8]) -> Result<()> {
     let result = child
         .stdin
         .take()
-        .ok_or("无法打开凭据输入管道")?
+        .ok_or(CredentialError::MissingPipe)?
         .write_all(value);
     let status = child.wait()?;
     result?;
     if !status.success() {
-        return Err("凭据写入失败".into());
+        return Err(CredentialError::Save);
     }
     Ok(())
 }
@@ -110,7 +158,7 @@ pub(crate) fn load(service: &str, account: &str) -> Result<Zeroizing<Vec<u8>>> {
         .args(["lookup", "service", service, "account", account])
         .output()?;
     if !output.status.success() {
-        return Err("无法访问系统凭据库或凭据尚未保存".into());
+        return Err(CredentialError::Lookup);
     }
     Ok(Zeroizing::new(output.stdout))
 }
@@ -122,7 +170,7 @@ pub(crate) fn delete(service: &str, account: &str) -> Result<()> {
         .status()?
         .success()
     {
-        return Err("凭据删除失败".into());
+        return Err(CredentialError::Delete);
     }
     Ok(())
 }

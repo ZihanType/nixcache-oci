@@ -8,7 +8,7 @@ use std::{
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{
     CacheIndexRoot, IndexEntry, NarDigest, ShardDataPayload, ShardDescriptor, StoreHash,
-    UploadLedger,
+    UploadLedger, UploadLedgerDraft,
     metadata::OfficialEvidence,
     partition_entries_by_shard,
     retention::{Isolation, ManagedArchive},
@@ -22,7 +22,8 @@ use time::UtcDateTime;
 
 use crate::{
     BuilderError, init::check_scheduling, nix::exporter::ExportedStorePath,
-    options::DEFAULT_BASELINE_TAG as TAG, retention::invalid, snapshot::archives::verify_uploaded,
+    options::DEFAULT_BASELINE_TAG as TAG, snapshot::archives::verify_uploaded,
+    validation::ProductionError,
 };
 
 // 索引层并发占用默认 OCI 缓冲读取额度的一半，其余名额供并行读取使用。
@@ -37,7 +38,7 @@ pub(crate) struct Production {
     key: String,
     root: CacheIndexRoot,
     pub(crate) entries: Arc<Entries>,
-    pub(crate) ledger: UploadLedger,
+    pub(crate) ledger: UploadLedgerDraft,
     isolated: HashSet<StoreHash>,
 }
 
@@ -74,15 +75,15 @@ impl Production {
         let (manifest, digest) = indexes
             .get_image_manifest(reference)
             .await?
-            .ok_or_else(|| invalid("缺少指定生产快照，请核实访问权限和包状态"))?;
-        let (root, entries, mut ledger) =
-            read_contents(oci, &manifest, reference, Some(key)).await?;
+            .ok_or(BuilderError::Production(ProductionError::MissingSnapshot))?;
+        let (root, entries, ledger) = read_contents(oci, &manifest, reference, Some(key)).await?;
+        let mut ledger = ledger.into_draft();
         // 清单摘要依赖账本字节，只能在回读时绑定。后续替换生产入口时保留首次提交的摘要。
         for (at, source) in &mut ledger.pending_commits {
             match source {
                 None if *at == ledger.updated => *source = Some(NarDigest::parse(&digest)?),
                 Some(prior) if ledger.history.contains(prior) => {}
-                _ => return Err(invalid("续期批次与生产清单不符")),
+                _ => return Err(BuilderError::Production(ProductionError::RenewalMismatch)),
             }
         }
         Ok(Self {
@@ -138,16 +139,16 @@ impl Production {
                     .as_ref()
                     .is_none_or(|m| m.digest != uploaded.manifest_digest)
             {
-                return Err(invalid("上传范围、清单或压缩大小不符"));
+                return Err(BuilderError::Production(ProductionError::UploadMismatch));
             }
             if let Some(proof) = ledger.missing_content.remove(&hash)
                 && entry.fingerprint().as_ref() != Some(&proof.fingerprint)
             {
-                return Err(invalid("修复候选与原始签名内容或引用冲突"));
+                return Err(BuilderError::Production(ProductionError::RepairConflict));
             }
             if let Some(existing) = entries.get(&hash) {
                 if existing.fingerprint() != entry.fingerprint() {
-                    return Err(invalid("同一路径的原始内容或引用冲突"));
+                    return Err(BuilderError::Production(ProductionError::ContentConflict));
                 }
                 // 已隔离的归档只能由相同原始内容的受信候选替代。沿用原条目的添加时间。
                 if !matches!(
@@ -156,7 +157,7 @@ impl Production {
                 ) {
                     continue;
                 }
-                entry.added = existing.added.clone();
+                entry.preserve_added(existing);
                 ledger.isolated.remove(&hash);
                 restored.insert(entry.nar_digest.clone());
                 changed.insert(hash.clone());
@@ -166,21 +167,20 @@ impl Production {
                 let old = existing
                     .manifest
                     .as_ref()
-                    .ok_or_else(|| invalid("原清单缺失"))?;
+                    .ok_or(BuilderError::Production(ProductionError::MissingManifest))?;
                 ledger
                     .retired_paths
                     .insert(old.digest.clone(), existing.narinfo_meta.store_path.clone());
             }
-            let artifact = ManagedArchive {
-                nar_digest: entry.nar_digest.clone(),
-                compressed_size: uploaded.file_size,
-            };
+            let artifact = ManagedArchive::try_new(entry.nar_digest.clone(), uploaded.file_size)?;
             if ledger
                 .manifests
                 .insert(uploaded.manifest_digest.clone(), artifact.clone())
                 .is_some_and(|old| old != artifact)
             {
-                return Err(invalid("共享归档身份冲突"));
+                return Err(BuilderError::Production(
+                    ProductionError::SharedArchiveConflict,
+                ));
             }
             ledger.retired_paths.remove(&uploaded.manifest_digest);
             dirty.insert(hash.shard_id());
@@ -205,14 +205,16 @@ impl Production {
             }
         }
         for proof in official {
-            let (hash, message) = proof.verify().ok_or_else(|| invalid("官方签名失效"))?;
+            let (hash, message) = proof
+                .verify()
+                .ok_or(BuilderError::Production(ProductionError::OfficialSignature))?;
             if ledger.unverified.contains(&hash) {
-                return Err(invalid("私有清单未核实，不接受同路径的官方免传证明"));
+                return Err(BuilderError::Production(ProductionError::UnverifiedPrivate));
             }
             if let Some(old) = ledger.official.insert(hash, proof)
                 && old.verify().is_none_or(|(_, prior)| prior != message)
             {
-                return Err(invalid("官方路径原始内容或引用冲突"));
+                return Err(BuilderError::Production(ProductionError::OfficialConflict));
             }
         }
         // 两平台可能分别上传、免传同一路径。沿用经核实的私有项前先核对两个指纹。
@@ -222,7 +224,7 @@ impl Production {
                     .verify()
                     .is_none_or(|(_, message)| entries[hash].fingerprint() != Some(message))
             {
-                return Err(invalid("私有与官方路径的原始内容或引用冲突"));
+                return Err(BuilderError::Production(ProductionError::PrivateConflict));
             }
         }
         ledger
@@ -232,7 +234,7 @@ impl Production {
         ledger.official.retain(|hash, _| required.contains(hash));
         let hidden = isolated(entries, ledger)?;
         if observed.iter().any(|hash| hidden.contains(hash)) {
-            return Err(invalid("不能发布或续期仍隔离的路径"));
+            return Err(BuilderError::Production(ProductionError::Quarantined));
         }
         for hash in observed {
             if ledger.repaired.remove(hash) {
@@ -251,7 +253,7 @@ impl Production {
             .map(|hash| {
                 let entry = entries
                     .get(hash)
-                    .ok_or_else(|| invalid("续期路径缺少已选归档"))?;
+                    .ok_or(BuilderError::Production(ProductionError::MissingSelection))?;
                 Ok::<_, BuilderError>((hash.clone(), entry.as_ref().clone()))
             })
             .collect::<Result<_, _>>()?;
@@ -277,7 +279,9 @@ impl Production {
                 continue;
             };
             if !present(oci, &self.key, hash, entry).await? {
-                return Err(invalid("解除隔离前路径清单未核实"));
+                return Err(BuilderError::Production(
+                    ProductionError::UnverifiedManifest,
+                ));
             }
             if verified.insert(&entry.nar_digest) {
                 verify_uploaded(oci, entry).await?;
@@ -309,7 +313,7 @@ impl Production {
         ledger.history.insert(NarDigest::parse(&digest)?);
         ledger.retries.retain(|_, retry| retry.active(now));
         ledger.updated = precise_offset(now);
-        let ledger = oci.retention().write_ledger(&ledger).await?;
+        let ledger = oci.retention().write_ledger(&ledger.finish()?).await?;
         let body = if dirty.is_empty() {
             // 保留原始描述符，纯续期不会因编码器或压缩实现更新而重写任何索引层。
             manifest.layers[1] = ledger;
@@ -346,7 +350,7 @@ pub(crate) async fn write_shards<T: OciTransport + Clone>(
 ) -> Result<(), BuilderError> {
     // 先清除变化分片的旧描述，最后一条路径退出的分片不会再生成新层。
     for id in &dirty {
-        root.shards[usize::from(*id)] = ShardDescriptor::empty(*id)?;
+        root.replace_shard(ShardDescriptor::empty(*id)?)?;
     }
     let changed = entries
         .into_iter()
@@ -372,12 +376,9 @@ pub(crate) async fn write_shards<T: OciTransport + Clone>(
         .try_collect::<Vec<_>>()
         .await?;
     for descriptor in updates {
-        let id = usize::from(descriptor.shard_id);
-        root.shards[id] = descriptor;
+        root.replace_shard(descriptor)?;
     }
-    root.recalculate_merkle_root()?;
-    root.generated = precise_offset(now);
-    root.public_key = key;
+    root.set_publication(precise_offset(now), key)?;
     Ok(())
 }
 
@@ -390,7 +391,7 @@ impl Prepared {
         check_scheduling(oci).await?;
         let current = oci.manifests().get_with_digest(TAG).await?;
         if current.is_none_or(|(_, digest)| digest != self.previous) {
-            return Err(invalid("生产快照已改变，拒绝覆盖"));
+            return Err(BuilderError::Production(ProductionError::ConcurrentCommit));
         }
         oci.indexes().commit_prepared(TAG, &self.body).await?;
         Ok(())
@@ -409,23 +410,23 @@ pub(crate) async fn read_contents<T: OciTransport + Clone>(
         .decode_root_manifest(manifest, reference)
         .await?;
     if key.is_none() && (!root.public_key.is_empty() || root.total_entries() != 0) {
-        return Err(invalid("核实现有生产索引需要 --public-key"));
+        return Err(BuilderError::Production(ProductionError::MissingKey));
     }
     if let Some(key) = key
         && (key.is_empty()
             || root.public_key != key && !(root.public_key.is_empty() && root.total_entries() == 0))
     {
-        return Err(invalid("生产索引签名公钥不符"));
+        return Err(BuilderError::Production(ProductionError::WrongKey));
     }
     let ledger = oci
         .retention()
         .read_ledger(manifest)
         .await?
-        .ok_or_else(|| invalid("缺少上传时间账本"))?;
+        .ok_or(BuilderError::Production(ProductionError::MissingLedger))?;
     for proof in ledger.missing_content.values() {
-        let key = key.ok_or_else(|| invalid("核实缺失正文需要 --public-key"))?;
+        let key = key.ok_or(BuilderError::Production(ProductionError::MissingArchiveKey))?;
         verify_signature(key, &proof.fingerprint, from_ref(&proof.signature))
-            .ok_or_else(|| invalid("缺失正文的原始签名不符"))?;
+            .ok_or(BuilderError::Production(ProductionError::ArchiveSignature))?;
     }
     let mut entries = HashMap::new();
     let nonempty = root
@@ -438,8 +439,8 @@ pub(crate) async fn read_contents<T: OciTransport + Clone>(
         .map(|shard| async move { oci.indexes().get_shard_data(&shard).await })
         .buffer_unordered(CONCURRENCY);
     while let Some(payload) = shards.try_next().await? {
-        for (hash, entry) in payload.entries {
-            let key = key.ok_or_else(|| invalid("核实分片需要 --public-key"))?;
+        for (hash, entry) in payload.into_entries() {
+            let key = key.ok_or(BuilderError::Production(ProductionError::MissingShardKey))?;
             verify_entry(oci, &hash, &entry, key)?;
             entries.insert(hash, Arc::new(entry));
         }
@@ -458,7 +459,7 @@ async fn present<T: OciTransport + Clone>(
     let proof = entry
         .manifest
         .as_ref()
-        .ok_or_else(|| invalid("缺少路径清单身份"))?;
+        .ok_or(BuilderError::Production(ProductionError::ManifestIdentity))?;
     Ok(oci
         .paths()
         .present(hash, &entry.nar_digest, &proof.digest, key)
@@ -472,7 +473,7 @@ fn verify_entry<T: OciTransport + Clone>(
     key: &str,
 ) -> Result<(), BuilderError> {
     if oci.paths().verify(entry, key)? != *hash {
-        return Err(invalid("生产条目的签名、路径或压缩身份不符"));
+        return Err(BuilderError::Production(ProductionError::EntryIdentity));
     }
     Ok(())
 }
@@ -480,7 +481,7 @@ fn verify_entry<T: OciTransport + Clone>(
 /// 反向遍历私有及官方引用，使用访问集合处理循环和多个独立故障。
 pub(crate) fn isolated(
     entries: &Entries,
-    ledger: &UploadLedger,
+    ledger: &UploadLedgerDraft,
 ) -> Result<HashSet<StoreHash>, BuilderError> {
     if ledger.isolated.is_empty() && ledger.unresolved.is_empty() && ledger.unverified.is_empty() {
         return Ok(HashSet::new());
@@ -515,7 +516,7 @@ pub(crate) fn isolated(
 }
 
 pub(crate) fn check_ledger_and_references(
-    ledger: &UploadLedger,
+    ledger: &UploadLedgerDraft,
     entries: &Entries,
 ) -> Result<(), BuilderError> {
     if ledger
@@ -530,21 +531,22 @@ pub(crate) fn check_ledger_and_references(
         || ledger.uploads.len() != entries.len()
         || ledger.manifests.len() != entries.len() + ledger.retired_paths.len()
     {
-        return Err(invalid("生产索引与上传时间账本范围不符"));
+        return Err(BuilderError::Production(ProductionError::LedgerScope));
     }
     let mut archives = HashMap::new();
     for (hash, entry) in entries {
-        let proof = entry
-            .manifest
-            .as_ref()
-            .ok_or_else(|| invalid("缺少受控路径清单"))?;
+        let proof = entry.manifest.as_ref().ok_or(BuilderError::Production(
+            ProductionError::MissingPathManifest,
+        ))?;
         let meta = &entry.narinfo_meta;
         let identity = (meta.file_size, entry.nar_size, nix32(&meta.nar_hash));
         if archives
             .insert(&entry.nar_digest, identity.clone())
             .is_some_and(|prior| prior != identity)
         {
-            return Err(invalid("共享归档的原始内容或压缩大小冲突"));
+            return Err(BuilderError::Production(
+                ProductionError::SharedContentConflict,
+            ));
         }
         if !ledger.uploads.contains_key(hash)
             || ledger.retired_paths.contains_key(&proof.digest)
@@ -553,11 +555,13 @@ pub(crate) fn check_ledger_and_references(
                     || Some(artifact.compressed_size) != meta.file_size
             })
         {
-            return Err(invalid("生产条目缺少对应的上传时间或受控归档"));
+            return Err(BuilderError::Production(ProductionError::MissingArchive));
         }
     }
     if official_closure(entries, ledger)?.len() != ledger.official.len() {
-        return Err(invalid("生产快照含有不可达的官方证明"));
+        return Err(BuilderError::Production(
+            ProductionError::UnreachableEvidence,
+        ));
     }
     Ok(())
 }
@@ -575,7 +579,7 @@ fn resolved(path: &str, entries: &Entries, proofs: &Proofs) -> bool {
 // 覆盖每条私有边和可达的官方边。完整路径必须逐边检查，只有遍历子图时才按哈希去重。
 fn official_closure(
     entries: &Entries,
-    ledger: &UploadLedger,
+    ledger: &UploadLedgerDraft,
 ) -> Result<HashSet<StoreHash>, BuilderError> {
     let proofs = &ledger.official;
     let mut visited = HashSet::new();
@@ -593,19 +597,21 @@ fn official_closure(
             }
             if let Some(dep) = entries.get(&hash) {
                 if dep.narinfo_meta.store_path != path {
-                    return Err(invalid("私有依赖完整路径不符"));
+                    return Err(BuilderError::Production(ProductionError::PrivatePath));
                 }
                 continue;
             }
             let proof = proofs
                 .get(&hash)
-                .ok_or_else(|| invalid("生产索引缺少完整的依赖路径"))?;
+                .ok_or(BuilderError::Production(ProductionError::MissingDependency))?;
             if proof.store_path != path {
-                return Err(invalid("官方依赖完整路径不符"));
+                return Err(BuilderError::Production(ProductionError::OfficialPath));
             }
             if visited.insert(hash.clone()) {
                 if proof.verify().is_none_or(|(key, _)| key != hash) {
-                    return Err(invalid("官方依赖签名不符"));
+                    return Err(BuilderError::Production(
+                        ProductionError::DependencySignature,
+                    ));
                 }
                 pending.push(&proof.references);
             }
@@ -639,7 +645,7 @@ pub async fn fixture(
     if let Some(path) = &signing_key_file
         && PathSigner::load(path).await?.public_key != public_key
     {
-        return Err(invalid("签名私钥与独立指定的可信公钥不匹配"));
+        return Err(BuilderError::Production(ProductionError::SigningKey));
     }
     let key = public_key.to_owned();
     check_scheduling(oci).await?;
@@ -653,11 +659,11 @@ pub async fn fixture(
             .local_path_infos(&[path])
             .await?
             .pop()
-            .ok_or_else(|| invalid("缺少测试路径"))?;
+            .ok_or(BuilderError::Production(ProductionError::MissingFixture))?;
         let hash = validate_store_path(&item.path)?;
         if let Some(entry) = snapshot.entries.get(&hash) {
             if entry.fingerprint() != Some(content(&item)?) {
-                return Err(invalid("复用内容不符"));
+                return Err(BuilderError::Production(ProductionError::FixtureConflict));
             }
         } else if let Some(proof) = official::evidence(&item, &key).await {
             official.push(proof);
@@ -668,13 +674,11 @@ pub async fn fixture(
         observed.insert(hash);
     }
     let config = ParallelExportConfig {
-        system: system
-            .map(SystemArch::parse_strict)
-            .transpose()?
-            .unwrap_or_else(SystemArch::detect_current),
+        system: system.map_or_else(SystemArch::detect_current, SystemArch::parse_strict)?,
         signing_key_file,
         strict: true,
-        ..Default::default()
+        origin: None,
+        concurrency: ParallelExportConfig::default_concurrency(),
     };
     let report =
         ParallelExporter::export_and_upload_paths_with_preinfo(&added, oci, &config).await?;

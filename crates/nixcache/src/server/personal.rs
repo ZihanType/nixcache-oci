@@ -32,15 +32,10 @@ use tempfile::NamedTempFile;
 use tokio::time::sleep;
 use zeroize::Zeroizing;
 
-use super::{LiveIndex, ProxyError, ProxyIndexError, partial};
-use crate::{
-    BuilderError, credentials, init::check_private_package, inputs::Inputs, options::OciTargetArgs,
-};
+use super::{LiveIndex, ProxyError, ProxyIndexError, error::Failures, partial};
+use crate::{credentials, init::check_private_package, inputs::Inputs, options::OciTargetArgs};
 
 const GHCR: &str = "org.nixos.nixcache.ghcr";
-const LOCKED: ProxyError =
-    ProxyError::Personal("读取凭据不可用，请解锁系统凭据库或运行 nixcache auth login");
-
 #[derive(Args, Debug)]
 pub struct AuthArgs {
     #[command(subcommand)]
@@ -79,29 +74,31 @@ pub(super) fn directory(repo: &str) -> Result<PathBuf, ProxyError> {
     let home = env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .ok_or(LOCKED)?;
+        .ok_or(ProxyError::Home)?;
     let index = home.join(".cache/nixcache-proxy").join(repo);
-    partial::private(&index, home.metadata().map_err(|_| LOCKED)?.uid()).map_err(|_| LOCKED)?;
+    partial::private(
+        &index,
+        home.metadata().map_err(ProxyError::Directory)?.uid(),
+    )
+    .map_err(ProxyError::Directory)?;
     Ok(index)
 }
 
 pub fn clean(args: CacheArgs) -> Result<(), ProxyError> {
     let Cache::Clean(target) = args.command;
     let (repo, _) = target.resolve()?;
-    let (removed, busy) =
-        partial::clear(&directory(&repo)?).map_err(|_| ProxyError::Personal("清理分段目录失败"))?;
+    let (removed, busy) = partial::clear(&directory(&repo)?).map_err(ProxyError::Clear)?;
     eprintln!("已清理 {removed} 个未完成归档，跳过 {busy} 个正在下载的归档");
     Ok(())
 }
 
 pub(super) fn stored(repo: &str, non_interactive: bool) -> Result<Secrets, ProxyError> {
     let bytes = if non_interactive {
-        credentials::load_silently(GHCR, repo)
-            .map_err(|_| ProxyError::Personal("无法无交互读取 GHCR 凭据，已停止"))?
+        credentials::load_silently(GHCR, repo).map_err(ProxyError::NonInteractive)?
     } else {
-        credentials::load(GHCR, repo).map_err(|_| LOCKED)?
+        credentials::load(GHCR, repo).map_err(ProxyError::Credentials)?
     };
-    let value = str::from_utf8(&bytes).map_err(|_| LOCKED)?.trim();
+    let value = str::from_utf8(&bytes)?.trim();
     Secrets {
         pat: Zeroizing::new(value.to_owned()),
     }
@@ -118,7 +115,7 @@ impl Secrets {
             || self.pat.starts_with("nco1_")
             || self.pat.contains(char::is_whitespace)
         {
-            return Err(ProxyError::Personal("GHCR 只读令牌格式无效"));
+            return Err(ProxyError::Token);
         }
         Ok(self)
     }
@@ -131,26 +128,24 @@ impl Secrets {
 pub(super) async fn check_package(
     oci: &OciClient<ReqwestTransport>,
 ) -> Result<(), ProxyIndexError> {
-    match check_private_package(oci).await {
-        Ok(()) => Ok(()),
-        Err(BuilderError::Oci(error))
-            if matches!(
-                ProxyIndexError::from_read(&error),
-                ProxyIndexError::Integrity
-            ) =>
-        {
-            Err(ProxyIndexError::Integrity)
-        }
-        _ => Err(ProxyIndexError::Archive),
-    }
+    check_private_package(oci)
+        .await
+        .map_err(|error| match ProxyIndexError::from_project(&error) {
+            ProxyIndexError::Integrity => ProxyIndexError::Integrity,
+            ProxyIndexError::Isolated | ProxyIndexError::Archive | ProxyIndexError::Unavailable => {
+                ProxyIndexError::Archive
+            }
+        })
 }
 
 pub(super) fn from_pipe() -> Result<Secrets, ProxyError> {
     if io::stdin().is_terminal() {
-        return Err(ProxyError::Personal("临时令牌必须通过管道输入"));
+        return Err(ProxyError::Terminal);
     }
     let mut line = Zeroizing::new(String::new());
-    io::stdin().read_line(&mut line).map_err(|_| LOCKED)?;
+    io::stdin()
+        .read_line(&mut line)
+        .map_err(ProxyError::ReadSecret)?;
     Secrets {
         pat: Zeroizing::new(line.trim().to_owned()),
     }
@@ -170,34 +165,27 @@ fn invalidate(index: &Path) -> io::Result<()> {
 }
 
 // 注销的三个步骤都要执行。残片锁或目录错误不能掩盖凭据仍然有效的风险。
-fn logout_result(deleted: bool, revoked: bool, cleared: bool) -> Result<(), ProxyError> {
-    let mut errors = Vec::new();
-    if !deleted {
-        errors.push("系统凭据未能删除，请检查凭据库");
-    }
-    if !revoked {
-        errors.push("本地代理会话撤销失败");
-    }
-    if !cleared {
-        errors.push("残片清理失败或仍在使用");
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(ProxyError::Logout(errors.join("。")))
-    }
+fn logout_result(
+    results: impl IntoIterator<Item = Result<(), ProxyError>>,
+) -> Result<(), ProxyError> {
+    Failures::check(results.into_iter().filter_map(Result::err).collect())
+        .map_err(|error| ProxyError::Logout(Box::new(error)))
 }
 
-async fn clear_after_logout(index: &Path) -> bool {
+async fn clear_after_logout(index: &Path) -> Result<(), ProxyError> {
     // 先使会话失效，最多等待两秒，让代理释放正在下载的归档锁。
     for _ in 0..10 {
-        match partial::clear(index) {
-            Ok((_, 0)) => return true,
-            Err(_) => return false,
-            _ => sleep(Duration::from_millis(200)).await,
+        if partial::clear(index).map_err(ProxyError::Clear)?.1 == 0 {
+            return Ok(());
         }
+        sleep(Duration::from_millis(200)).await;
     }
-    false
+    let (_, busy) = partial::clear(index).map_err(ProxyError::Clear)?;
+    if busy == 0 {
+        Ok(())
+    } else {
+        Err(ProxyError::Busy(busy))
+    }
 }
 
 pub async fn authenticate(args: AuthArgs, ctx: &Inputs) -> Result<(), ProxyError> {
@@ -210,14 +198,14 @@ pub async fn authenticate(args: AuthArgs, ctx: &Inputs) -> Result<(), ProxyError
     };
     let (repo, registry) = target.resolve()?;
     if matches!(args.command, Auth::Logout(_)) {
-        let pat = credentials::delete(GHCR, &repo);
-        let deleted = pat.is_ok();
-        let Ok(index) = directory(&repo) else {
-            return logout_result(deleted, false, false);
+        let deleted = credentials::delete(GHCR, &repo).map_err(ProxyError::DeleteSecret);
+        let index = match directory(&repo) {
+            Ok(index) => index,
+            Err(error) => return logout_result([deleted, Err(error)]),
         };
-        let revoked = invalidate(&index).is_ok();
+        let revoked = invalidate(&index).map_err(ProxyError::Revoke);
         let cleared = clear_after_logout(&index).await;
-        logout_result(deleted, revoked, cleared)?;
+        logout_result([deleted, revoked, cleared])?;
         eprintln!("已注销本机读取凭据并清理残片，未撤销远端 GitHub PAT");
         return Ok(());
     }
@@ -226,7 +214,9 @@ pub async fn authenticate(args: AuthArgs, ctx: &Inputs) -> Result<(), ProxyError
     let key = ctx.public_key()?.to_owned();
     let secrets = if login {
         Secrets {
-            pat: Zeroizing::new(prompt_password("请输入本机 GHCR 只读 PAT：").map_err(|_| LOCKED)?),
+            pat: Zeroizing::new(
+                prompt_password("请输入本机 GHCR 只读 PAT：").map_err(ProxyError::ReadSecret)?,
+            ),
         }
         .validate()?
     } else {
@@ -241,11 +231,11 @@ pub async fn authenticate(args: AuthArgs, ctx: &Inputs) -> Result<(), ProxyError
     )?;
     LiveIndex::open(oci, key, None).await?;
     if login {
-        credentials::save(GHCR, &repo, secrets.pat.as_bytes()).map_err(|_| LOCKED)?;
+        credentials::save(GHCR, &repo, secrets.pat.as_bytes()).map_err(ProxyError::Credentials)?;
         if stored(&repo, false)?.pat != secrets.pat {
-            return Err(LOCKED);
+            return Err(ProxyError::ReadBack);
         }
-        invalidate(&index_dir).map_err(|_| ProxyError::Personal("旧代理会话撤销失败"))?;
+        invalidate(&index_dir).map_err(ProxyError::Revoke)?;
     }
     eprintln!("{repo} 的元数据和 GHCR 归档均可读");
     Ok(())
@@ -331,11 +321,19 @@ mod tests {
 
     #[test]
     fn logout_reports_every_failure() {
-        let message = logout_result(false, false, false).unwrap_err().to_string();
+        let message = logout_result([
+            Err(ProxyError::DeleteSecret(credentials::CredentialError::Io(
+                io::Error::other("测试"),
+            ))),
+            Err(ProxyError::Revoke(io::Error::other("测试"))),
+            Err(ProxyError::Clear(io::Error::other("测试"))),
+        ])
+        .unwrap_err()
+        .to_string();
         for text in ["auth logout", "系统凭据", "会话撤销失败", "残片清理失败"] {
             assert!(message.contains(text));
         }
-        assert!(logout_result(true, true, true).is_ok());
+        assert!(logout_result([Ok(()), Ok(()), Ok(())]).is_ok());
     }
 
     #[tokio::test]

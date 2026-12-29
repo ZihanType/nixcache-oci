@@ -1,8 +1,18 @@
+use crate::error::ChallengeError;
 use std::{fmt, str::Chars};
 
-use http::{HeaderMap, header::WWW_AUTHENTICATE};
+use http::{
+    HeaderMap, HeaderValue,
+    header::{InvalidHeaderValue, WWW_AUTHENTICATE},
+};
 
 use crate::error::OciError;
+
+pub(crate) fn bearer_header(token: &str) -> Result<HeaderValue, InvalidHeaderValue> {
+    let mut header = HeaderValue::from_str(&format!("Bearer {token}"))?;
+    header.set_sensitive(true);
+    Ok(header)
+}
 
 /// 不允许凭据通过 `Debug`、`Display` 或序列化路径泄漏的秘密值。
 #[derive(Clone, PartialEq, Eq)]
@@ -109,12 +119,24 @@ impl fmt::Debug for RegistryCredentials {
 /// Registry 返回的 Bearer challenge。
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct BearerChallenge {
-    pub realm: String,
-    pub service: Option<String>,
-    pub scope: Option<String>,
+    realm: String,
+    service: Option<String>,
+    scope: Option<String>,
 }
 
 impl BearerChallenge {
+    pub fn realm(&self) -> &str {
+        &self.realm
+    }
+
+    pub fn service(&self) -> Option<&str> {
+        self.service.as_deref()
+    }
+
+    pub fn scope(&self) -> Option<&str> {
+        self.scope.as_deref()
+    }
+
     pub fn new(
         realm: impl Into<String>,
         service: Option<String>,
@@ -149,7 +171,7 @@ impl BearerChallenge {
             .realm
             .parse::<http::Uri>()
             .map_err(|_| OciError::AuthChallengeInvalid {
-                details: "Bearer realm must be an absolute HTTP(S) URL".to_string(),
+                details: ChallengeError::Realm,
             })?;
         let scheme = uri.scheme_str().unwrap_or_default();
         let authority = uri
@@ -158,7 +180,7 @@ impl BearerChallenge {
             .unwrap_or_default();
         if !matches!(scheme, "http" | "https") || authority.is_empty() {
             return Err(OciError::AuthChallengeInvalid {
-                details: "Bearer realm must be an absolute HTTP(S) URL".to_string(),
+                details: ChallengeError::Realm,
             });
         }
         Ok(())
@@ -216,14 +238,14 @@ pub fn parse_www_authenticate(headers: &HeaderMap) -> Result<Option<BearerChalle
     let mut bearer = None;
     for value in headers.get_all(WWW_AUTHENTICATE) {
         let value = value.to_str().map_err(|_| OciError::AuthChallengeInvalid {
-            details: "WWW-Authenticate contains invalid UTF-8".to_string(),
+            details: ChallengeError::Header,
         })?;
         if let Some(candidate) = parse_www_authenticate_value(value)? {
             if let Some(existing) = &bearer
                 && existing != &candidate
             {
                 return Err(OciError::AuthChallengeInvalid {
-                    details: "conflicting Bearer challenges".to_string(),
+                    details: ChallengeError::ConflictingChallenges,
                 });
             }
             bearer = Some(candidate);
@@ -239,7 +261,7 @@ pub fn parse_www_authenticate_value(value: &str) -> Result<Option<BearerChalleng
     while parser.skip_separators() {
         let scheme = parser
             .token()?
-            .ok_or_else(|| invalid_challenge("missing auth scheme"))?;
+            .ok_or_else(|| invalid_challenge(ChallengeError::MissingScheme))?;
         parser.skip_spaces();
         let params = if parser.peek() == Some(',') || parser.peek().is_none() {
             Vec::new()
@@ -253,14 +275,14 @@ pub fn parse_www_authenticate_value(value: &str) -> Result<Option<BearerChalleng
         if scheme.eq_ignore_ascii_case("bearer") {
             let challenge = BearerChallenge::new(
                 find_param(&params, "realm")?
-                    .ok_or_else(|| invalid_challenge("Bearer challenge is missing realm"))?,
+                    .ok_or_else(|| invalid_challenge(ChallengeError::NoRealm))?,
                 find_param(&params, "service")?,
                 find_param(&params, "scope")?,
             )?;
             if let Some(existing) = &bearer
                 && existing != &challenge
             {
-                return Err(invalid_challenge("conflicting Bearer parameters"));
+                return Err(invalid_challenge(ChallengeError::Conflict));
             }
             bearer = Some(challenge);
         }
@@ -275,10 +297,8 @@ fn find_param(params: &[(String, String)], name: &str) -> Result<Option<String>,
         .map(|(_, value)| value.clone()))
 }
 
-fn invalid_challenge(details: &str) -> OciError {
-    OciError::AuthChallengeInvalid {
-        details: details.to_string(),
-    }
+fn invalid_challenge(details: ChallengeError) -> OciError {
+    OciError::AuthChallengeInvalid { details }
 }
 
 struct ChallengeParser<'a> {
@@ -373,10 +393,10 @@ impl<'a> ChallengeParser<'a> {
             self.skip_spaces();
             let key = self
                 .token()?
-                .ok_or_else(|| invalid_challenge("invalid auth parameter name"))?;
+                .ok_or_else(|| invalid_challenge(ChallengeError::InvalidName))?;
             self.skip_spaces();
             if self.bump() != Some('=') {
-                return Err(invalid_challenge("auth parameter is missing '='"));
+                return Err(invalid_challenge(ChallengeError::MissingEquals));
             }
             self.skip_spaces();
             let value = self.value()?;
@@ -385,7 +405,7 @@ impl<'a> ChallengeParser<'a> {
                 .find(|(old_key, _)| old_key.eq_ignore_ascii_case(&key))
             {
                 if old != &value {
-                    return Err(invalid_challenge("conflicting duplicate auth parameter"));
+                    return Err(invalid_challenge(ChallengeError::Duplicate));
                 }
             } else {
                 params.push((key, value));
@@ -399,7 +419,7 @@ impl<'a> ChallengeParser<'a> {
             clone.bump();
             clone.skip_spaces();
             let Some(_) = clone.token()? else {
-                return Err(invalid_challenge("trailing comma in challenge"));
+                return Err(invalid_challenge(ChallengeError::TrailingComma));
             };
             clone.skip_spaces();
             if clone.peek() != Some('=') {
@@ -427,11 +447,11 @@ impl<'a> ChallengeParser<'a> {
                     value.push(current);
                 }
             }
-            return Err(invalid_challenge("unterminated quoted auth parameter"));
+            return Err(invalid_challenge(ChallengeError::Unterminated));
         }
         let value = self
             .token()?
-            .ok_or_else(|| invalid_challenge("empty auth parameter"))?;
+            .ok_or_else(|| invalid_challenge(ChallengeError::Empty))?;
         Ok(value)
     }
 }

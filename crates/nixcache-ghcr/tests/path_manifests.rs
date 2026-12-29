@@ -1,12 +1,15 @@
 use std::collections::BTreeSet;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use bytes::Bytes;
+use nixcache_core::{IndexEntryFields, NarInfoFields, PathManifest, SystemArch, json::from_str};
 use nixcache_ghcr::{
     ContentDigest, IndexEntry, MockRouterTransport, NarDigest, NarInfoMeta, OciClient, ZstdCodec,
     client::PathCandidate,
 };
+use nixcache_ghcr::{EMPTY_CONFIG_DIGEST, OciImageManifest};
 use ring::signature::{Ed25519KeyPair, KeyPair};
-use serde_json::{Value, from_str, json, to_string};
+use serde_json::to_string;
 
 fn client(repo: &str, transport: MockRouterTransport) -> OciClient<MockRouterTransport> {
     OciClient::with_transport("ghcr.io", repo, "", true, transport, Default::default()).unwrap()
@@ -17,6 +20,9 @@ fn sign(pair: &Ed25519KeyPair, message: &str) -> String {
 }
 
 const HASH: &str = "s66mzxpvicwk07gjbjfw9izjfa797vsw";
+// v14.0.3 (e99f08a) 的 sample(&oci, 2) 在模拟仓库 test/cache 发布的原文，不能重新排版。
+const PATH_V1: &str = include_str!("fixtures/path-v1.oci");
+const PATH_DIGEST: &str = "sha256:7efb8f9117bf5c6468f4b796515e26a67e654e1023228c4d5387844fdcc8d842";
 
 async fn sample(
     oci: &OciClient<MockRouterTransport>,
@@ -29,9 +35,9 @@ async fn sample(
     let compressed = ZstdCodec::compress(raw, 3).unwrap();
     let size = compressed.len() as u64;
     let digest = oci.blobs().push_bytes(compressed).await.unwrap();
-    let mut entry = IndexEntry {
+    let mut entry = IndexEntry::try_from(IndexEntryFields {
         name: "sample".into(),
-        narinfo_meta: NarInfoMeta {
+        narinfo_meta: NarInfoMeta::try_from(NarInfoFields {
             store_path: format!("/nix/store/{HASH}-sample"),
             nar_basename: format!("{HASH}.nar.zst"),
             compression: Some("zstd".into()),
@@ -40,14 +46,63 @@ async fn sample(
             nar_hash: ContentDigest::from_bytes(raw).to_string(),
             references: (0..refs).map(|i| format!("{i:032}-dependency")).collect(),
             ..Default::default()
-        },
+        })
+        .unwrap(),
         nar_digest: NarDigest::parse(digest.as_str()).unwrap(),
         nar_size: raw.len() as u64,
         added: "2026-12-01T00:00:00Z".into(),
-        ..Default::default()
-    };
-    entry.narinfo_meta.signatures = vec![sign(&pair, &entry.fingerprint().unwrap())];
+        system: Some(SystemArch::X86_64Linux),
+        origin: None,
+        manifest: None,
+    })
+    .unwrap();
+    entry
+        .add_signature(sign(&pair, &entry.fingerprint().unwrap()))
+        .unwrap();
     (pair, key, entry)
+}
+
+#[tokio::test]
+async fn recovers_and_reuses_signed_path_v1_without_resigning_or_publishing() {
+    let key = "fixture:7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9E=";
+    let tag = "nixcache-path-s66mzxpvicwk07gjbjfw9izjfa797vsw-c0916b5cf6083b4713eda8c89d25f2db2fe29d4ab809c9325bf7cb737195fc15";
+    let router = MockRouterTransport::default();
+    let oci = client("test/cache", router.clone());
+    let labels = BTreeSet::from([tag.to_owned()]);
+    let PathCandidate::Verified(hash, recovered) = oci.paths().candidate(PATH_V1, &labels, key)
+    else {
+        panic!("应从 path-v1 独立验签并恢复路径");
+    };
+    assert_eq!(hash.as_str(), HASH);
+    assert_eq!(
+        recovered.manifest.as_ref().unwrap().digest.as_str(),
+        PATH_DIGEST
+    );
+    assert!(recovered.system.is_none() && recovered.origin.is_none());
+    assert_eq!(oci.paths().verify(&recovered, key).unwrap(), hash);
+    let foreign = client("test/other", router.clone());
+    assert!(foreign.paths().verify(&recovered, key).is_err());
+
+    router
+        .stored_manifests
+        .insert_sync(
+            tag.to_owned(),
+            (
+                Bytes::from_static(PATH_V1.as_bytes()),
+                PATH_DIGEST.to_owned(),
+            ),
+        )
+        .unwrap();
+    let (_, _, mut entry) = sample(&oci, 2).await;
+    let puts = router.put_requests.len();
+    oci.paths()
+        .publish(&mut entry, key, |_| panic!("已有可信清单，不应重新签署"))
+        .await
+        .unwrap();
+    assert_eq!(entry.manifest, recovered.manifest);
+    assert_eq!(entry.to_narinfo_string(), recovered.to_narinfo_string());
+    assert_eq!(router.put_requests.len(), puts);
+    assert!(router.delete_requests.is_empty());
 }
 
 #[tokio::test]
@@ -80,16 +135,15 @@ async fn unsigned_manifest_cannot_supply_path_metadata_or_trigger_a_write() {
     // 只有压缩摘要，缺少 Store 路径或归属签名。
     let hex = "1".repeat(64);
     let tag = format!("nixcache-nar-{hex}");
-    let raw = json!({
+    let raw = format!(
+        r#"{{
         "schemaVersion": 2,
         "mediaType":"application/vnd.oci.image.manifest.v1+json",
-        "config":{"mediaType":"application/vnd.oci.image.config.v1+json",
-                  "digest":ContentDigest::from_bytes(b"{}").to_string(),"size":2},
-        "annotations":{"org.nixos.nixcache.managed":"unknown"},
-        "layers":[{"mediaType":"application/vnd.nixcache.nar.v1",
-                   "digest":format!("sha256:{hex}"),"size":42}]
-    })
-    .to_string();
+        "config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{EMPTY_CONFIG_DIGEST}","size":2}},
+        "annotations":{{"org.nixos.nixcache.managed":"unknown"}},
+        "layers":[{{"mediaType":"application/vnd.nixcache.nar.v1","digest":"sha256:{hex}","size":42}}]
+    }}"#
+    );
     for tags in [BTreeSet::new(), BTreeSet::from([tag.clone()])] {
         assert!(matches!(
             oci.paths().candidate(&raw, &tags, "fixture:unused"),
@@ -117,16 +171,43 @@ async fn refuses_tampering_and_cross_package_replay_without_overwriting_a_tag() 
     assert!(foreign.paths().verify(&entry, &key).is_err());
     assert!(foreign.paths().read(&tag, &key).await.is_err());
 
-    let mut unbound = entry.clone();
-    unbound.manifest = None;
+    let unbound = IndexEntry::try_from(IndexEntryFields {
+        manifest: None,
+        ..(*entry).clone()
+    })
+    .unwrap();
     assert!(oci.paths().verify(&unbound, &key).is_err());
-    let mut changed = entry.clone();
-    changed.manifest.as_mut().unwrap().digest = NarDigest::default();
+    let proof = entry.manifest.as_ref().unwrap();
+    let changed = IndexEntry::try_from(IndexEntryFields {
+        manifest: Some(
+            PathManifest::try_new(
+                NarDigest::new_sha256(&"0".repeat(64)).unwrap(),
+                proof.binding.clone(),
+            )
+            .unwrap(),
+        ),
+        ..(*entry).clone()
+    })
+    .unwrap();
     assert!(oci.paths().verify(&changed, &key).is_err());
 
     let raw = oci.manifests().get(&tag).await.unwrap().unwrap();
-    let original: Value = from_str(&raw).unwrap();
-    assert_eq!(raw, to_string(&original).unwrap());
+    let original: OciImageManifest = from_str(&raw).unwrap();
+    assert_eq!(
+        original.layers[0].digest.as_str(),
+        entry.nar_digest.as_str()
+    );
+    assert_eq!(
+        ContentDigest::from_bytes(raw.as_bytes()).as_str(),
+        proof.digest.as_str()
+    );
+    // 固定测试密钥、归档及两个引用产生的原始 OCI 清单和绑定签名。
+    assert_eq!(raw, PATH_V1);
+    assert_eq!(proof.digest.as_str(), PATH_DIGEST);
+    assert_eq!(
+        proof.binding,
+        "fixture:rsKD5CI/ql09uHlBbBEgewl0/mj0zBCFHargv8H1Oo5NgHqJ+7mxhfQfD7kqQ8nPkap9BfaNNeIz4Cm5w6glCw=="
+    );
     let info = entry.to_narinfo_string();
     let binding = &entry.manifest.as_ref().unwrap().binding;
     assert_eq!(
@@ -137,52 +218,48 @@ async fn refuses_tampering_and_cross_package_replay_without_overwriting_a_tag() 
         )
     );
     let size = entry.narinfo_meta.file_size.unwrap();
-    let narinfo = "/annotations/org.nixos.nixcache.narinfo";
-    let signature = "/annotations/org.nixos.nixcache.binding";
-    for (field, value) in [
-        ("/annotations/org.nixos.nixcache.managed", json!("unknown")),
-        (narinfo, json!(info.trim_end())),
-        (narinfo, json!(info.replace("zstd", "xz"))),
-        (narinfo, json!(info.replace("dependency", "other"))),
-        (narinfo, json!(info.replace("-sample", "-forged"))),
-        (signature, json!(&entry.narinfo_meta.signatures[0])),
-        ("/layers/0/size", json!(size + 1)),
-        ("/layers/0/digest", json!(NarDigest::default())),
-        ("/layers/0/mediaType", json!("foreign")),
-        (
-            "/layers",
-            json!([original["layers"][0], original["layers"][0]]),
-        ),
-        ("/config/size", json!(100)),
+    // 在原文替换局部字节，确保失败来自篡改，而非重新编码导致的字段顺序变化。
+    let encoded = to_string(&info).unwrap();
+    let replace_info = |value: &str| raw.replace(&encoded, &to_string(value).unwrap());
+    let layer = raw
+        .split_once(r#""layers":["#)
+        .unwrap()
+        .1
+        .split_once(']')
+        .unwrap()
+        .0;
+    let wrong_size =
+        |text: &str, n: u64| text.replace(&format!(r#""size":{size}"#), &format!(r#""size":{n}"#));
+    for bad in [
+        raw.replace("path-v1", "unknown"),
+        replace_info(info.trim_end()),
+        replace_info(&info.replace("zstd", "xz")),
+        replace_info(&info.replace("dependency", "other")),
+        replace_info(&info.replace("-sample", "-forged")),
+        raw.replace(binding, &entry.narinfo_meta.signatures[0]),
+        wrong_size(&raw, size + 1),
+        raw.replace(entry.nar_digest.as_str(), EMPTY_CONFIG_DIGEST),
+        raw.replace("application/vnd.nixcache.nar.v1", "foreign"),
+        raw.replace(layer, &format!("{layer},{layer}")),
+        raw.replacen(r#""size":2"#, r#""size":100"#, 1),
     ] {
-        let mut bad = original.clone();
-        *bad.pointer_mut(field).unwrap() = value;
-        oci.manifests()
-            .put(&tag, &to_string(&bad).unwrap())
-            .await
-            .unwrap();
-        assert!(oci.paths().read(&tag, &key).await.is_err(), "{field}");
+        assert_ne!(bad, raw);
+        oci.manifests().put(&tag, &bad).await.unwrap();
+        assert!(oci.paths().read(&tag, &key).await.is_err());
     }
     // 重新签署绑定仍必须独立核验 Nix 指纹。
     let forged = info.replace("dependency", "other");
-    let mut bad = original.clone();
-    *bad.pointer_mut(narinfo).unwrap() = json!(forged);
-    *bad.pointer_mut(signature).unwrap() = json!(sign(
+    let signature = sign(
         &pair,
-        &format!("nixcache/path-manifest/v1\nghcr.io/test/cache/nix-cache\n{forged}")
-    ));
-    oci.manifests()
-        .put(&tag, &to_string(&bad).unwrap())
-        .await
-        .unwrap();
+        &format!("nixcache/path-manifest/v1\nghcr.io/test/cache/nix-cache\n{forged}"),
+    );
+    let bad = replace_info(&forged).replace(binding, &signature);
+    oci.manifests().put(&tag, &bad).await.unwrap();
     assert!(oci.paths().read(&tag, &key).await.is_err());
     // 压缩大小和层同时变动时，标准 Nix 签名仍有效，只能由独立绑定检出。
-    let mut bad = original;
-    *bad.pointer_mut(narinfo).unwrap() =
-        json!(info.replace(&format!("FileSize: {size}"), "FileSize: 999"));
-    bad["layers"][0]["size"] = json!(999);
+    let bad = replace_info(&info.replace(&format!("FileSize: {size}"), "FileSize: 999"));
     oci.manifests()
-        .put(&tag, &to_string(&bad).unwrap())
+        .put(&tag, &wrong_size(&bad, 999))
         .await
         .unwrap();
     assert!(oci.paths().read(&tag, &key).await.is_err());

@@ -1,5 +1,6 @@
 //! 大归档按范围重试并顺序交付。每个待交付分段都占一个全局名额。
 use std::{
+    error::Error,
     io::{self, ErrorKind},
     sync::Arc,
     time::Duration,
@@ -15,6 +16,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryStreamExt, stream};
+use nixcache_core::NarDigest;
 use nixcache_ghcr::{OciClient, OciError, ReqwestTransport, range::validate_partial};
 use reqwest::Client;
 use ring::digest::{Context, SHA256};
@@ -51,7 +53,7 @@ pub(super) struct Downloads {
 pub(super) enum Source {
     Private {
         client: Arc<OciClient<ReqwestTransport>>,
-        digest: String,
+        digest: NarDigest,
         index: CacheIndex,
         name: String,
     },
@@ -85,17 +87,19 @@ impl Source {
                             Err(ProxyIndexError::Integrity) => {
                                 io::Error::new(ErrorKind::InvalidData, "索引校验失败")
                             }
-                            Err(_) => {
-                                io::Error::new(ErrorKind::ConnectionAborted, "无法确认归档状态")
-                            }
+                            Err(
+                                ProxyIndexError::Isolated
+                                | ProxyIndexError::Unavailable
+                                | ProxyIndexError::Archive,
+                            ) => io::Error::new(ErrorKind::ConnectionAborted, "无法确认归档状态"),
                         });
                     }
                     Err(e) => {
                         return Err(match ProxyIndexError::from_read(&e) {
-                            ProxyIndexError::Integrity => {
-                                io::Error::new(ErrorKind::InvalidData, "归档校验失败")
-                            }
-                            _ => failed(),
+                            ProxyIndexError::Integrity => io::Error::new(ErrorKind::InvalidData, e),
+                            ProxyIndexError::Isolated
+                            | ProxyIndexError::Unavailable
+                            | ProxyIndexError::Archive => io::Error::other(e),
                         });
                     }
                 };
@@ -115,7 +119,7 @@ impl Source {
                     .headers(request.clone())
                     .send()
                     .await
-                    .map_err(|_| failed())?;
+                    .map_err(|error| io::Error::other(error.without_url()))?;
                 let headers = response.headers().clone();
                 collect(
                     response.status(),
@@ -135,7 +139,7 @@ fn failed() -> io::Error {
     io::Error::other("归档分段读取失败")
 }
 
-async fn collect<E: Into<axum::BoxError> + 'static>(
+async fn collect<E: Error + Send + Sync + 'static>(
     status: StatusCode,
     request: &HeaderMap,
     headers: &HeaderMap,
@@ -159,7 +163,7 @@ async fn collect<E: Into<axum::BoxError> + 'static>(
     }
     let mut data = Vec::with_capacity(len as usize);
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| failed())?;
+        let chunk = chunk.map_err(io::Error::other)?;
         if data.len() + chunk.len() > len as usize {
             return Err(failed());
         }
@@ -186,7 +190,7 @@ impl Transfer {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| failed())?;
+            .map_err(io::Error::other)?;
         let len = PART.min(self.total - start);
         if let Some(archive) = self.archive.clone()
             && let Ok(Some(bytes)) = spawn_blocking(move || archive.read(start, len)).await
@@ -225,7 +229,9 @@ impl Transfer {
                 {
                     return Err(err);
                 }
-                _ => continue,
+                Ok(Err(error)) if attempt == RETRIES => return Err(error),
+                Err(error) if attempt == RETRIES => return Err(io::Error::other(error)),
+                Ok(Err(_)) | Err(_) => continue,
             }
         }
         Err(failed())
@@ -251,7 +257,7 @@ impl Downloads {
             let key = expected.clone();
             match spawn_blocking(move || store.reserve(&key, total)).await {
                 Ok(Ok(Some(archive))) => Some(Arc::new(archive)),
-                _ => {
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
                     warn!("无法预留残片空间或归档忙，本次仅用进程内存");
                     None
                 }
@@ -275,7 +281,7 @@ impl Downloads {
                 })
             })
             .await
-            .map_err(|_| failed())?
+            .map_err(io::Error::other)?
         } else {
             Some(0)
         };
@@ -351,7 +357,7 @@ fn verified_body(
         delivered += data.len() as u64;
         if delivered == total {
             let actual = nix32(&format!("sha256-{}", STANDARD.encode(sha.clone().finish())))
-                .map_err(|_| failed())?;
+                .map_err(io::Error::other)?;
             if let Some(archive) = &archive
                 && archive.discard().is_err()
             {
@@ -388,7 +394,7 @@ mod tests {
     fn private(client: OciClient<ReqwestTransport>, digest: ContentDigest) -> Source {
         Source::Private {
             client: Arc::new(client),
-            digest: digest.as_str().to_owned(),
+            digest: NarDigest::parse(digest.as_str()).unwrap(),
             index: CacheIndex::new(
                 LiveIndex::fixture("test", Default::default()),
                 vec![],

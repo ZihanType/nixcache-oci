@@ -4,11 +4,12 @@ use std::{
     convert::Infallible,
 };
 
+use super::{Faults, Level, Stats};
 use futures_util::{StreamExt, stream};
-use nixcache_core::{NarDigest, StoreHash};
+use nixcache_core::{NarDigest, RunAttempt, RunId, StoreHash};
 use nixcache_ghcr::{OciClient, OciError, ReqwestTransport, TokenError, TransportError};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::to_string;
 use thiserror::Error;
 
 use self::Status::*;
@@ -59,7 +60,23 @@ pub(super) fn classify(error: &OciError) -> Status {
         | InvalidUtf8Manifest(_)
         | Json(_)
         | Core(_) => Conflict,
-        _ => Transient,
+        InvalidEndpoint(_)
+        | DeletionDiscoveryFailed { .. }
+        | DeletionVerificationFailed { .. }
+        | PaginationFailed { .. }
+        | InvalidRegistry
+        | InvalidRepository
+        | PackageUnverified(_)
+        | DeletionFailed { .. }
+        | BlobUploadFailed(_)
+        | IndexNotVisible { .. }
+        | UploadDigestUnavailable
+        | UploadLocationMissing
+        | UnsupportedMediaType(_)
+        | Compression(_)
+        | Io(_)
+        | Transport(_) => Transient,
+        AuthenticationNotReplayable { .. } => Authentication,
     }
 }
 
@@ -68,21 +85,24 @@ pub(super) struct Fault {
     #[serde(flatten)]
     pub expected: ManagedArchive,
     pub blob: Status,
+    pub observed_size: Option<u64>,
+    pub blob_cause: Option<String>,
+    pub manifest_cause: Option<String>,
     pub manifest: Status,
 }
 
 /// 仅写入加密附件。修复需要独立核对目标和快照，并重新检查 GHCR 当前实物。
 #[derive(Debug, Clone, Error, Deserialize, Serialize)]
-#[error("原快照归档核对失败")]
+#[error("原快照归档核对失败 {faults:?}")]
 #[serde(deny_unknown_fields)]
-pub(super) struct Evidence {
+pub struct Evidence {
     pub repo: String,
-    pub run: u64,
-    pub round: u64,
+    pub run: RunId,
+    pub round: RunAttempt,
     pub snapshot_digest: String,
     pub frozen_at: i64,
-    pub level: String,
-    pub faults: BTreeMap<StoreHash, Fault>,
+    pub(super) level: Level,
+    pub(super) faults: BTreeMap<StoreHash, Fault>,
 }
 
 impl ManagedArchive {
@@ -91,11 +111,19 @@ impl ManagedArchive {
         oci: &OciClient<ReqwestTransport>,
         digest: &NarDigest,
     ) -> Status {
+        self.observe_blob(oci, digest).await.0
+    }
+
+    async fn observe_blob(
+        &self,
+        oci: &OciClient<ReqwestTransport>,
+        digest: &NarDigest,
+    ) -> (Status, Option<u64>, Option<String>) {
         match oci.blobs().head_size(digest.as_str()).await {
-            Ok(Some(actual)) if actual == self.compressed_size => Present,
-            Ok(Some(_)) => Conflict,
-            Ok(None) => Missing,
-            Err(error) => classify(&error),
+            Ok(Some(actual)) if actual == self.compressed_size => (Present, Some(actual), None),
+            Ok(Some(n)) => (Conflict, Some(n), None),
+            Ok(None) => (Missing, None, None),
+            Err(error) => (classify(&error), None, Some(error.to_string())),
         }
     }
 
@@ -106,26 +134,41 @@ impl ManagedArchive {
         digest: &NarDigest,
         key: &str,
     ) -> Status {
+        self.observe_manifest(oci, hash, digest, key).await.0
+    }
+
+    async fn observe_manifest(
+        &self,
+        oci: &OciClient<ReqwestTransport>,
+        hash: &StoreHash,
+        digest: &NarDigest,
+        key: &str,
+    ) -> (Status, Option<String>) {
         match oci
             .paths()
             .present(hash, digest, &self.manifest_digest, key)
             .await
         {
-            Ok(true) => Present,
-            Ok(false) => Missing,
-            Err(error) => classify(&error),
+            Ok(true) => (Present, None),
+            Ok(false) => (Missing, None),
+            Err(error) => (classify(&error), Some(error.to_string())),
         }
     }
 }
 
 impl Evidence {
+    pub(super) fn repairable(&self) -> bool {
+        self.faults.values().any(|f| {
+            matches!(f.blob, Missing | Conflict) || matches!(f.manifest, Missing | Conflict)
+        })
+    }
     pub(super) fn new(
         repo: String,
-        run: u64,
-        round: u64,
+        run: RunId,
+        round: RunAttempt,
         snapshot_digest: String,
         frozen_at: i64,
-        level: &'static str,
+        level: Level,
     ) -> Self {
         Self {
             repo,
@@ -133,7 +176,7 @@ impl Evidence {
             round,
             snapshot_digest,
             frozen_at,
-            level: level.to_owned(),
+            level,
             faults: BTreeMap::new(),
         }
     }
@@ -144,7 +187,7 @@ impl Evidence {
         key: &str,
         archives: &BTreeMap<StoreHash, ManagedArchive>,
         entries: &Entries,
-        stats: &mut Value,
+        stats: &mut Stats,
     ) {
         // 两组请求独立推进，慢速 HEAD 不能阻塞逐路径验签。即使失败仍收齐两类诊断。
         let mut seen = HashSet::new();
@@ -152,13 +195,16 @@ impl Evidence {
             let digest = &entries[hash].nar_digest;
             seen.insert(digest).then_some((digest, expected))
         }))
-        .map(|(digest, expected)| async move { (digest, expected.blob(oci, digest).await) })
+        .map(|(digest, expected)| async move { (digest, expected.observe_blob(oci, digest).await) })
         .buffer_unordered(VERIFY_CONCURRENCY)
         .collect::<BTreeMap<_, _>>();
         let manifests = stream::iter(archives)
             .map(|(hash, expected)| async move {
                 let digest = &entries[hash].nar_digest;
-                Ok::<_, Infallible>((hash, expected.manifest(oci, hash, digest, key).await))
+                Ok::<_, Infallible>((
+                    hash,
+                    expected.observe_manifest(oci, hash, digest, key).await,
+                ))
             })
             .buffer_unordered(VERIFY_CONCURRENCY);
         let progress = Progress::default();
@@ -166,10 +212,10 @@ impl Evidence {
             blobs,
             progress.collect("逐路径核对受控清单", archives.len(), manifests)
         );
-        stats["blobChecks"] = json!(blobs.len());
-        stats["manifestChecks"] = json!(manifests.len());
-        for (hash, manifest) in manifests {
-            let blob = blobs[&entries[hash].nar_digest];
+        stats.timing.blob_checks = blobs.len();
+        stats.timing.manifest_checks = manifests.len();
+        for (hash, (manifest, manifest_cause)) in manifests {
+            let (blob, observed_size, blob_cause) = blobs[&entries[hash].nar_digest].clone();
             if blob != Present || manifest != Present {
                 self.faults.insert(
                     hash.clone(),
@@ -177,6 +223,9 @@ impl Evidence {
                         expected: archives[hash].clone(),
                         blob,
                         manifest,
+                        observed_size,
+                        blob_cause,
+                        manifest_cause,
                     },
                 );
             }
@@ -191,6 +240,11 @@ impl Evidence {
         error: &BuilderError,
     ) {
         self.blob_error(digest, archives, entries, download_status(error));
+        for (hash, fault) in &mut self.faults {
+            if entries[hash].nar_digest == *digest {
+                fault.blob_cause = Some(error.to_string());
+            }
+        }
     }
 
     pub(super) fn blob_error(
@@ -208,13 +262,16 @@ impl Evidence {
                         expected: expected.clone(),
                         blob,
                         manifest: Present,
+                        observed_size: None,
+                        blob_cause: None,
+                        manifest_cause: None,
                     },
                 );
             }
         }
     }
 
-    pub(super) fn ensure_clean(&self, entries: &Entries, stats: &mut Value) -> Result<(), Self> {
+    pub(super) fn ensure_clean(&self, entries: &Entries, stats: &mut Stats) -> Result<(), Self> {
         if self.faults.is_empty() {
             return Ok(());
         }
@@ -232,14 +289,14 @@ impl Evidence {
                 .filter(|s| *s == status)
                 .count()
         };
-        stats["faults"] = json!({
-            "missing": count(Missing),
-            "authentication": count(Authentication),
-            "timeout": count(Timeout),
-            "transient": count(Transient),
-            "conflict": count(Conflict),
+        stats.faults = Some(Faults {
+            missing: count(Missing),
+            authentication: count(Authentication),
+            timeout: count(Timeout),
+            transient: count(Transient),
+            conflict: count(Conflict),
         });
-        println!("{stats}");
+        println!("{}", to_string(stats).expect("统计只含标量和平台编号"));
         Err(self.clone())
     }
 }

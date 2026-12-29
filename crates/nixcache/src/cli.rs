@@ -1,6 +1,11 @@
+use nixcache_core::SystemArch;
 use std::{num::NonZeroUsize, path::PathBuf};
 
-use clap::{Parser, Subcommand, ValueEnum, value_parser};
+use clap::{Parser, Subcommand};
+
+mod gc;
+pub use gc::GcArgs;
+pub(crate) use gc::{DeletionLimit, GcOperation, GcPolicy, GcReportFormat};
 
 use crate::{
     artifact::Artifact,
@@ -62,8 +67,8 @@ pub enum Commands {
     Probe {
         #[command(flatten)]
         read: ReadArgs,
-        #[arg(long)]
-        system: String,
+        #[arg(long,value_parser=SystemArch::parse_strict)]
+        system: SystemArch,
         #[arg(long)]
         suffix: String,
         #[arg(long)]
@@ -133,8 +138,8 @@ pub enum Commands {
     /// 结束当前 CI 代理的通知并按内存中登记的目标补漏，成功后生成回执
     #[cfg(unix)]
     Capture {
-        #[arg(long)]
-        system: String,
+        #[arg(long,value_parser=SystemArch::parse_strict)]
+        system: SystemArch,
         #[arg(long)]
         repo: String,
         #[arg(long)]
@@ -171,60 +176,6 @@ pub enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-}
-
-/// JSON 供自动化读取；Action 使用 human 显示路径、归档大小和回收结果。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
-pub enum GcReportFormat {
-    #[default]
-    Json,
-    Human,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum GcMode {
-    DryRun,
-    Apply,
-    CheckPermissions,
-}
-
-#[derive(Parser, Debug, Clone)]
-pub struct GcArgs {
-    /// 明确选择预览、实际回收或权限探测
-    #[arg(long, value_enum)]
-    pub mode: GcMode,
-    #[arg(long, value_enum, default_value = "json")]
-    pub report_format: GcReportFormat,
-
-    /// 完整 GC 事件的 JSONL 审计文件，不受人类显示格式影响。
-    #[arg(long)]
-    pub report_file: Option<PathBuf>,
-
-    /// 单次删除路径清单与历史快照的总数上限，为 GitHub REST 配额预留余量。
-    #[arg(long, required_if_eq_any = [("mode", "apply"), ("mode", "dry-run")])]
-    pub max_deletions: Option<NonZeroUsize>,
-
-    #[command(flatten)]
-    pub oci: OciTargetArgs,
-
-    #[command(flatten)]
-    pub auth: AuthTokenArgs,
-
-    /// 已发布产物和未登记归档的保留天数。
-    #[arg(
-        long,
-        required_if_eq_any = [("mode", "apply"), ("mode", "dry-run")],
-        value_parser = value_parser!(u64).range(1..)
-    )]
-    pub retention_days: Option<u64>,
-
-    /// 历史元数据快照自创建起的保留天数。
-    #[arg(
-        long,
-        required_if_eq_any = [("mode", "apply"), ("mode", "dry-run")],
-        value_parser = value_parser!(u64).range(1..)
-    )]
-    pub snapshot_retention_days: Option<u64>,
 }
 
 #[derive(Parser, Debug, Clone)]

@@ -21,11 +21,11 @@ pub mod round;
 pub mod server;
 pub mod snapshot;
 pub mod summary;
+pub mod validation;
 mod verification;
+pub mod workflow;
 
-pub use error::{
-    BuilderError, CompressionError, NarInfoParseError, NixExecError, ProxyDaemonError, SigningError,
-};
+pub use error::{BuilderError, CompressionError, NarInfoParseError, NixExecError, SigningError};
 
 pub mod inventory;
 pub mod metrics;

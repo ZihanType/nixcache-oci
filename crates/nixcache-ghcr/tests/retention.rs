@@ -1,18 +1,19 @@
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use nixcache_core::{CacheIndexRoot, UploadLedger};
+use nixcache_core::{json::from_slice, timestamp};
+use nixcache_ghcr::{ContentDigest, OciImageManifest};
 use nixcache_ghcr::{MockResponse, MockRouterTransport, OciClient, OciError, OciReadLimits};
-use serde_json::{Value, from_slice, json, to_vec};
 use time::UtcDateTime;
 
-fn versions(transport: &MockRouterTransport, rows: Value) {
+fn versions(transport: &MockRouterTransport, rows: &'static str) {
     transport.add_route(
         "GET",
         "/orgs/test/packages/container/cache%2Fnix-cache/versions",
         MockResponse {
             status: StatusCode::OK,
             headers: HeaderMap::new(),
-            body: Bytes::from(to_vec(&rows).unwrap()),
+            body: Bytes::from_static(rows.as_bytes()),
         },
     );
 }
@@ -31,7 +32,8 @@ fn client(transport: MockRouterTransport) -> OciClient<MockRouterTransport> {
 
 #[tokio::test]
 async fn unreadable_ledger_is_rejected_before_updating_the_tag() {
-    let ledger = UploadLedger::new("test/cache".into(), "ghcr.io".into(), UtcDateTime::now());
+    let ledger =
+        UploadLedger::new("test/cache".into(), "ghcr.io".into(), UtcDateTime::now()).unwrap();
     for limits in [
         OciReadLimits::default()
             .with_max_index_uncompressed_bytes(8)
@@ -66,9 +68,10 @@ async fn unreadable_ledger_is_rejected_before_updating_the_tag() {
 #[tokio::test]
 async fn committed_layer_ignores_a_newer_uncommitted_ledger_blob() {
     let oci = client(MockRouterTransport::default());
-    let first = UploadLedger::new("test/cache".into(), "ghcr.io".into(), UtcDateTime::now());
+    let first =
+        UploadLedger::new("test/cache".into(), "ghcr.io".into(), UtcDateTime::now()).unwrap();
     let digest = oci.retention().write_ledger(&first).await.unwrap();
-    let root = CacheIndexRoot::new("test/cache", "ghcr.io");
+    let root = CacheIndexRoot::new("test/cache", "ghcr.io").unwrap();
     oci.indexes()
         .commit("cache-index", &root, &digest)
         .await
@@ -88,7 +91,9 @@ async fn committed_layer_ignores_a_newer_uncommitted_ledger_blob() {
             .is_none()
     );
     let mut uncommitted = first.clone();
-    uncommitted.updated = "2020-01-01T00:00:00Z".into();
+    uncommitted
+        .set_updated(timestamp::parse("2020-01-01T00:00:00Z").unwrap())
+        .unwrap();
     oci.retention().write_ledger(&uncommitted).await.unwrap();
     assert_eq!(
         oci.retention().read_ledger(&index).await.unwrap().unwrap(),
@@ -100,11 +105,14 @@ async fn committed_layer_ignores_a_newer_uncommitted_ledger_blob() {
 async fn index_commit_waits_for_the_new_ledger_without_rewriting_the_tag() {
     let transport = MockRouterTransport::default();
     let oci = client(transport.clone());
-    let root = CacheIndexRoot::new("test/cache", "ghcr.io");
+    let root = CacheIndexRoot::new("test/cache", "ghcr.io").unwrap();
     let tag = "cache-index";
-    let mut ledger = UploadLedger::new("test/cache".into(), "ghcr.io".into(), UtcDateTime::now());
+    let mut ledger =
+        UploadLedger::new("test/cache".into(), "ghcr.io".into(), UtcDateTime::now()).unwrap();
     let previous = oci.retention().write_ledger(&ledger).await.unwrap();
-    ledger.updated = "2020-01-01T00:00:00Z".into();
+    ledger
+        .set_updated(timestamp::parse("2020-01-01T00:00:00Z").unwrap())
+        .unwrap();
     let current = oci.retention().write_ledger(&ledger).await.unwrap();
     oci.indexes().commit(tag, &root, &previous).await.unwrap();
     let old = oci.manifests().get(tag).await.unwrap().unwrap();
@@ -141,7 +149,7 @@ async fn permission_probe_only_deletes_its_exclusive_empty_version() {
     let transport = MockRouterTransport::default();
     let oci = client(transport.clone());
     // 第一次列举尚未看到新版本，应保留探测清单供下一次核对。
-    versions(&transport, json!([]));
+    versions(&transport, "[]");
     assert!(oci.retention().check_delete_permission().await.is_err());
     assert!(transport.delete_requests.is_empty());
     let (body, digest) = transport
@@ -150,24 +158,24 @@ async fn permission_probe_only_deletes_its_exclusive_empty_version() {
         .unwrap()
         .get()
         .clone();
-    let manifest: Value = from_slice(&body).unwrap();
-    assert_eq!(
-        manifest["layers"][0]["digest"],
-        manifest["config"]["digest"]
-    );
-    assert_eq!(manifest["layers"][0]["size"], 2);
+    let manifest: OciImageManifest = from_slice(&body).unwrap();
+    assert_eq!(manifest.layers[0].digest, manifest.config.digest);
+    assert_eq!(manifest.layers[0].size, 2);
 
+    let cache = ContentDigest::from_bytes(b"cache");
+    let cache_row = format!(
+        r#"{{"id":7,"name":"{cache}","metadata":{{"container":{{"tags":["cache-index"]}}}}}}"#
+    );
+    let probe_row =
+        format!(r#"{{"id":9,"name":"{digest}","metadata":{{"container":{{"tags":["{TAG}"]}}}}}}"#);
     for response in [
-        manifest,
-        json!([
-            {"id": 7, "name":"sha256:cache", "metadata":{"container":{"tags":["cache-index"]}}},
-            {"id": 9, "name":digest, "metadata":{"container":{"tags":[TAG]}}}
-        ]),
-        json!([{"id": 7, "name":"sha256:cache", "metadata":{"container":{"tags":["cache-index"]}}}]),
+        body,
+        Bytes::from(format!("[{cache_row},{probe_row}]")),
+        Bytes::from(format!("[{cache_row}]")),
     ] {
         transport.get_responses.push(MockResponse {
             status: StatusCode::OK,
-            body: Bytes::from(to_vec(&response).unwrap()),
+            body: response,
             ..Default::default()
         });
     }

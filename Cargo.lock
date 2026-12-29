@@ -1552,6 +1552,7 @@ dependencies = [
  "security-framework",
  "serde",
  "serde_json",
+ "strum",
  "tempfile",
  "thiserror 2.0.27",
  "time",

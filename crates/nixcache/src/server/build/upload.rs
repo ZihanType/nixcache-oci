@@ -1,4 +1,6 @@
 //! 只准备不可变候选。生产入口和账本由汇总各平台回执的独立作业提交。
+use crate::nix::diagnostic::{Decision, Stage};
+use crate::server::ServerCause;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -13,7 +15,7 @@ use reqwest::{Client, StatusCode};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 use super::{
-    super::live::Evidence, AppState, BuildSession, Inputs, LiveIndex, ProxyError, graph::Role,
+    super::live::Evidence, AppState, BuildError, Inputs, LiveIndex, ProxyError, graph::Role,
 };
 use crate::{
     init::check_scheduling,
@@ -100,36 +102,44 @@ impl Uploader {
         state: &AppState,
         signing: &SigningKeyArgs,
         ctx: &Inputs,
-        system: &str,
+        system: SystemArch,
         input: String,
     ) -> Result<Self, ProxyError> {
-        let system = SystemArch::parse_strict(system).map_err(|_| BuildSession)?;
-        let signing_key = signing.resolve_signing_key_str().ok_or(BuildSession)?;
+        let signing_key = signing
+            .resolve_signing_key_str()
+            .ok_or(BuildError::SigningKey)?;
         let key = ctx.public_key()?;
         let index = state.index.live.clone();
         let oci = state.oci_client.clone();
         if key != index.key || oci.repo() != id.repo {
-            return Err(BuildSession);
+            return Err(BuildError::ForeignTarget.into());
         }
-        check_scheduling(&oci).await.map_err(|_| BuildSession)?;
-        let signer = PathSigner::load(&signing_key)
-            .await
-            .map_err(|_| BuildSession)?;
-        if signer.public_key != index.key {
-            return Err(BuildSession);
+        let (Some(name), Some(os), Some(arch)) = (
+            ctx.runner_name.as_deref(),
+            ctx.runner_os.as_deref(),
+            ctx.runner_arch.as_deref(),
+        ) else {
+            return Err(BuildError::MissingRunner.into());
+        };
+        if [name, os, arch].iter().any(|part| {
+            part.trim().is_empty() || part.trim() != *part || part.contains(char::is_control)
+        }) {
+            return Err(BuildError::MissingRunner.into());
         }
         let origin = OriginMetadata {
-            run_id: Some(id.run_id.parse().map_err(|_| BuildSession)?),
-            run_attempt: Some(id.run_attempt.parse().map_err(|_| BuildSession)?),
-            runner_id: ctx.runner_name.as_ref().map(|name| {
-                let os = ctx.runner_os.as_deref().unwrap_or_default();
-                let arch = ctx.runner_arch.as_deref().unwrap_or_default();
-                BuildIdentity::input_hash(format!("{os}\0{arch}\0{name}").as_bytes())
-            }),
-            job_id: ctx.job.clone(),
+            run_id: id.run_id,
+            run_attempt: id.run_attempt,
+            runner_id: BuildIdentity::input_hash(format!("{os}\0{arch}\0{name}").as_bytes())
+                .try_into()?,
+            job_id: ctx.job.clone().ok_or(BuildError::MissingIdentity)?,
         };
+        check_scheduling(&oci).await?;
+        let signer = PathSigner::load(&signing_key).await?;
+        if signer.public_key != index.key {
+            return Err(BuildError::WrongKey.into());
+        }
         Ok(Self {
-            repo: id.repo,
+            repo: id.repo.clone(),
             input,
             small: Semaphore::new(Small.concurrency()),
             large: Semaphore::new(Large.concurrency()),
@@ -157,17 +167,18 @@ impl Uploader {
     ) -> Result<Prepared, Failure> {
         // 尚未进入导出器的裁定不消耗上传次数，以第 0 次标记。
         let refuse = |cause| {
-            self.failures.record(phase, 0, "reject", cause, &item.path);
+            self.failures
+                .record(phase, 0, Decision::Reject, cause, &item.path);
             Reject
         };
         let reject = |reason| refuse(Cause::evidence(reason));
         let expected = content(item).map_err(|error| refuse(Cause::evidence_error(&error)))?;
-        let hash = item.store_hash().ok_or_else(|| reject("path"))?;
+        let hash = item.store_hash().ok_or_else(|| reject(ServerCause::Path))?;
         let evidence = self.index.evidence(&hash).map_err(|error| {
             let decision = if matches!(phase, ExportPhase::Background) {
-                "defer"
+                Decision::Defer
             } else {
-                "failed"
+                Decision::Failed
             };
             self.failures.record(
                 phase,
@@ -181,7 +192,8 @@ impl Uploader {
         if let Some(Evidence::Private(entry)) = evidence {
             if !LiveIndex::matches(&entry, &expected) {
                 return Err(refuse(
-                    Cause::evidence("privateConflict").sizes(entry.nar_size, item.nar_size),
+                    Cause::evidence(ServerCause::PrivateConflict)
+                        .sizes(entry.nar_size, item.nar_size),
                 ));
             }
             return Ok(Prepared {
@@ -189,7 +201,7 @@ impl Uploader {
                     manifest_digest: entry
                         .manifest
                         .as_ref()
-                        .ok_or_else(|| reject("privateManifest"))?
+                        .ok_or_else(|| reject(ServerCause::PrivateManifest))?
                         .digest
                         .clone(),
                     entry: entry.as_ref().clone(),
@@ -203,7 +215,7 @@ impl Uploader {
         let proof = if matches!(evidence, Some(Evidence::Isolated)) {
             // 有官方签名也不能把已知故障的私有归档当成免传项。
             if role != Role::Selected {
-                return Err(reject("isolated"));
+                return Err(reject(ServerCause::Isolated));
             }
             None
         } else if let Some(Evidence::Official(proof)) = evidence {
@@ -216,12 +228,12 @@ impl Uploader {
             return Err(refuse(Cause::official(LookupError::Signature)));
         } else if matches!(phase, ExportPhase::Final) {
             if item.is_ignored() {
-                return Err(reject("ignoredDerivation"));
+                return Err(reject(ServerCause::IgnoredDerivation));
             }
             let client = self
                 .official
                 .as_ref()
-                .ok_or_else(|| reject("officialClient"))?;
+                .ok_or_else(|| reject(ServerCause::OfficialClient))?;
             match official::required(client, &hash).await {
                 Ok(proof) => {
                     queried = true;
@@ -232,12 +244,13 @@ impl Uploader {
                 Err(error) => return Err(refuse(Cause::official(error))),
             }
         } else {
-            return Err(reject("unproven"));
+            return Err(reject(ServerCause::Unproven));
         };
         if let Some(proof) = proof {
             if proof.verify() != Some((hash, expected)) {
                 return Err(refuse(
-                    Cause::evidence("officialConflict").sizes(proof.nar_size, item.nar_size),
+                    Cause::evidence(ServerCause::OfficialConflict)
+                        .sizes(proof.nar_size, item.nar_size),
                 ));
             }
             return Ok(Prepared {
@@ -252,11 +265,11 @@ impl Uploader {
         let _slot = slots
             .acquire()
             .await
-            .map_err(|_| refuse(Cause::new("export", "AcquireError")))?;
+            .map_err(|_| refuse(Cause::new(Stage::Export, ServerCause::AcquireError)))?;
         let archive = self
             .archives
             .lock()
-            .map_err(|_| refuse(Cause::new("export", "PoisonError")))?
+            .map_err(|_| refuse(Cause::new(Stage::Export, ServerCause::PoisonError)))?
             .entry(item.nar_hash.clone())
             .or_default()
             .clone();
@@ -264,7 +277,7 @@ impl Uploader {
         let mut attempts = self
             .transfers
             .lock()
-            .map_err(|_| refuse(Cause::new("export", "PoisonError")))?
+            .map_err(|_| refuse(Cause::new(Stage::Export, ServerCause::PoisonError)))?
             .remove(&item.path)
             .unwrap_or_else(|| ExportAttempts::observed(self.failures.clone()));
         let exported = match attempts
@@ -282,7 +295,7 @@ impl Uploader {
             Err(error) if retryable(&error) => {
                 self.transfers
                     .lock()
-                    .map_err(|_| refuse(Cause::new("export", "PoisonError")))?
+                    .map_err(|_| refuse(Cause::new(Stage::Export, ServerCause::PoisonError)))?
                     .insert(item.path.clone(), attempts);
                 return Err(Retry);
             }
@@ -290,7 +303,10 @@ impl Uploader {
         };
         // 导出器已回读正文、两种摘要和路径清单。不能因复用相同 Blob 而遗漏新路径。
         if !LiveIndex::matches(&exported.index_entry, &expected) {
-            return Err(refuse(Cause::new("pathManifest", "contentConflict")));
+            return Err(refuse(Cause::new(
+                Stage::PathManifest,
+                ServerCause::ContentConflict,
+            )));
         }
         Ok(Prepared {
             candidate: Candidate::Private(Box::new(PrivateCandidate {

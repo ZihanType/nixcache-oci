@@ -46,3 +46,10 @@ expect_rejected --backup artifact decrypt --backup unused --artifact-key-file un
 expect_rejected --repo delete-package --confirm preview-value
 expect_rejected --confirm delete-package --repo owner/cache --confirm
 expect_rejected --confirm delete-package --repo owner/cache
+for option in --sort-by --sort-order --cascade --system --min-size --max-size; do
+    expect_rejected "$option" list --repo fixture/cache "$option" invalid --test-ghcr-port 1
+done
+expect_rejected --all list --repo fixture/cache --all --patterns foo --test-ghcr-port 1
+expect_rejected --min-size list --repo fixture/cache --min-size 2G --max-size 1G --test-ghcr-port 1
+expect_rejected --older-than list --repo fixture/cache --older-than 30d --newer-than 7d --test-ghcr-port 1
+expect_rejected --attributes list --repo fixture/cache --flake-path . --test-ghcr-port 1

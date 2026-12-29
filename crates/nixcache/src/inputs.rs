@@ -1,11 +1,35 @@
 //! 工作流适配器提供的运行信息、信任根和本次命令的观测选项。
-use std::{env, fs, io, path::PathBuf};
+use std::{env, fs, io, path::PathBuf, str::FromStr};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use clap::{Args, value_parser};
+use clap::Args;
+use nixcache_core::{JobId, RunAttempt, RunId};
 use nixcache_ghcr::GhcrConfig;
 
 use crate::options::CliError;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicKey(String);
+impl FromStr for PublicKey {
+    type Err = CliError;
+    fn from_str(key: &str) -> Result<Self, Self::Err> {
+        let valid = key.split_once(':').is_some_and(|(name, encoded)| {
+            !name.is_empty()
+                && !name.contains(char::is_whitespace)
+                && !name.contains(char::is_control)
+                && STANDARD.decode(encoded).is_ok_and(|raw| raw.len() == 32)
+        });
+        if !valid {
+            return Err(CliError::InvalidKey);
+        }
+        Ok(Self(key.to_owned()))
+    }
+}
+impl PublicKey {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 #[derive(Args, Debug, Default)]
 pub struct Inputs {
@@ -15,16 +39,16 @@ pub struct Inputs {
     pub receipt_attempts: Option<String>,
     /// 由调用方独立核对的 Nix 签名公钥
     #[arg(long, global = true)]
-    pub public_key: Option<String>,
+    pub public_key: Option<PublicKey>,
     /// 发起工作流的仓库，区分于缓存包所属仓库
     #[arg(long, global = true)]
     pub run_repository: Option<String>,
-    #[arg(long, global=true, value_parser=value_parser!(u64).range(1..))]
-    pub run_id: Option<u64>,
-    #[arg(long, global=true, value_parser=value_parser!(u64).range(1..))]
-    pub run_attempt: Option<u64>,
     #[arg(long, global = true)]
-    pub job: Option<String>,
+    pub run_id: Option<RunId>,
+    #[arg(long, global = true)]
+    pub run_attempt: Option<RunAttempt>,
+    #[arg(long, global = true)]
+    pub job: Option<JobId>,
     #[arg(long, global = true)]
     pub runner_name: Option<String>,
     #[arg(long, global = true)]
@@ -64,23 +88,10 @@ impl Inputs {
     }
 
     pub fn public_key(&self) -> Result<&str, CliError> {
-        let key = self
-            .public_key
-            .as_deref()
-            .filter(|k| !k.trim().is_empty())
-            .ok_or(CliError::InvalidInput("缺少 --public-key"))?;
-        let valid = key.split_once(':').is_some_and(|(name, encoded)| {
-            !name.is_empty()
-                && !name.contains(char::is_whitespace)
-                && !name.contains(char::is_control)
-                && STANDARD.decode(encoded).is_ok_and(|raw| raw.len() == 32)
-        });
-        if !valid {
-            return Err(CliError::InvalidInput(
-                "--public-key 需要带名称的 Nix Ed25519 公钥",
-            ));
-        }
-        Ok(key)
+        self.public_key
+            .as_ref()
+            .map(PublicKey::as_str)
+            .ok_or(CliError::MissingKey)
     }
 
     pub fn validate(&self) -> Result<(), CliError> {
@@ -93,7 +104,7 @@ impl Inputs {
                     "GITHUB_RUN_ATTEMPT",
                     self.run_attempt.map(|n| n.to_string()),
                 ),
-                ("GITHUB_JOB", self.job.clone()),
+                ("GITHUB_JOB", self.job.as_ref().map(ToString::to_string)),
                 ("RUNNER_NAME", self.runner_name.clone()),
                 ("RUNNER_OS", self.runner_os.clone()),
                 ("RUNNER_ARCH", self.runner_arch.clone()),
@@ -101,7 +112,7 @@ impl Inputs {
                 if let Some(expected) = supplied
                     && env::var(name).is_ok_and(|actual| actual != expected)
                 {
-                    return Err(CliError::InvalidInput("显式运行信息与当前作业不符"));
+                    return Err(CliError::RunMismatch(name));
                 }
             }
         }

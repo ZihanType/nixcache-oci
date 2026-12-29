@@ -4,7 +4,7 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use tokio::fs::read_to_string;
 use zeroize::Zeroizing;
 
-use crate::{BuilderError, retention::invalid};
+use crate::{BuilderError, validation::ExportError};
 
 pub(crate) struct PathSigner {
     name: String,
@@ -19,14 +19,14 @@ impl PathSigner {
             .trim()
             .split_once(':')
             .filter(|(name, _)| !name.is_empty() && !name.contains(char::is_control))
-            .ok_or_else(|| invalid("Nix 私钥格式错误"))?;
+            .ok_or(BuilderError::Export(ExportError::PrivateKeyFormat))?;
         let bytes = Zeroizing::new(STANDARD.decode(encoded)?);
         // Nix 的 Ed25519 私钥由 32 字节种子和 32 字节公钥拼接，必须核实两者匹配。
         let (seed, public) = bytes
             .split_at_checked(32)
-            .ok_or_else(|| invalid("Nix 私钥长度错误"))?;
+            .ok_or(BuilderError::Export(ExportError::PrivateKeyLength))?;
         let pair = Ed25519KeyPair::from_seed_and_public_key(seed, public)
-            .map_err(|_| invalid("Nix 签名密钥不匹配"))?;
+            .map_err(|_| BuilderError::Export(ExportError::KeyMismatch))?;
         let public_key = format!("{name}:{}", STANDARD.encode(pair.public_key().as_ref()));
         Ok(Self {
             name: name.into(),

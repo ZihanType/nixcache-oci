@@ -16,13 +16,17 @@ use std::{
 };
 
 use futures_util::{Stream, StreamExt, stream::iter};
-use nixcache_core::metadata::BuildIdentity;
+use nixcache_core::{
+    SystemArch,
+    metadata::{BuildIdentity, BuildIdentityFields},
+};
 use nixcache_ghcr::{OciClient, ReqwestTransport};
 use serde::Serialize;
 use serde_json::to_vec;
 use tempfile::{NamedTempFile, tempdir};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
+    join,
     net::{UnixDatagram, UnixListener, UnixStream},
     process::Command,
     spawn,
@@ -36,8 +40,8 @@ use tokio::{
 };
 
 use super::{
-    AppState, LiveIndex,
-    ProxyError::{self, BuildSession},
+    AppState, LiveIndex, ProxyError,
+    error::{BuildError, Failures},
 };
 use crate::{
     artifact::write_new,
@@ -55,12 +59,16 @@ mod upload;
 use upload::Uploader;
 
 async fn checked(cmd: &mut Command) -> Result<Output, ProxyError> {
-    let result = cmd.output().await.map_err(|_| BuildSession)?;
-    result
-        .status
-        .success()
-        .then_some(result)
-        .ok_or(BuildSession)
+    let result = cmd.output().await?;
+    if result.status.success() {
+        Ok(result)
+    } else {
+        Err(BuildError::Command {
+            command: cmd.as_std().get_program().to_string_lossy().into_owned(),
+            status: result.status,
+        }
+        .into())
+    }
 }
 
 pub use capture::capture;
@@ -72,21 +80,16 @@ const DRAIN: &str = "drain";
 const CAPTURE: &str = "capture";
 
 fn now() -> Result<u128, ProxyError> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| BuildSession)?
-        .as_millis())
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())
 }
 
 /// 私有会话套接字只接受排空请求，不提供路径输入或签名接口。十分钟后拒绝无限期等待。
 pub async fn drain(dir: &Path) -> Result<(), ProxyError> {
-    let hook = PathBuf::from(read_to_string(dir.join("hook")).map_err(|_| BuildSession)?);
-    let mut socket = UnixStream::connect(hook.with_file_name(DRAIN))
-        .await
-        .map_err(|_| BuildSession)?;
-    match timeout(Duration::from_mins(10), socket.read_u8()).await {
-        Ok(Ok(1)) => Ok(()),
-        _ => Err(BuildSession),
+    let hook = PathBuf::from(read_to_string(dir.join("hook"))?);
+    let mut socket = UnixStream::connect(hook.with_file_name(DRAIN)).await?;
+    match timeout(Duration::from_mins(10), socket.read_u8()).await?? {
+        1 => Ok(()),
+        status => Err(BuildError::Status(status).into()),
     }
 }
 
@@ -123,14 +126,14 @@ pub(super) struct Session {
 impl Session {
     pub(super) async fn finish(self) -> Result<(), ProxyError> {
         let _ = self.stop.send(());
-        self.work.await.map_err(|_| BuildSession)?
+        self.work.await?
     }
 }
 
 pub(super) struct Prepared {
     identity: BuildIdentity,
     input: String,
-    system: String,
+    system: SystemArch,
     graph: Graph,
     traversal_ms: u128,
     index_ms: u128,
@@ -143,34 +146,33 @@ pub(super) async fn prepare(
     oci: OciClient<ReqwestTransport>,
     key: String,
     ctx: &Inputs,
-    system: Option<&str>,
+    system: Option<SystemArch>,
     checksum: Option<&Path>,
 ) -> Result<(LiveIndex, Prepared), ProxyError> {
-    let input = ctx.input().map_err(|_| BuildSession)?.ok_or(BuildSession)?;
-    let system = system.ok_or(BuildSession)?;
+    let input = ctx.input()?.ok_or(BuildError::MissingInput)?;
+    let system = system.ok_or(BuildError::MissingPlatform)?;
     if !in_actions() {
-        return Err(BuildSession);
+        return Err(BuildError::OutsideActions.into());
     }
-    let identity = BuildIdentity {
+    let identity = BuildIdentity::try_from(BuildIdentityFields {
         repo: repo.to_owned(),
         input_hash: BuildIdentity::input_hash(input.as_bytes()),
-        run_id: ctx.run_id.ok_or(BuildSession)?.to_string(),
-        run_attempt: ctx.run_attempt.ok_or(BuildSession)?.to_string(),
-        source_ref: ctx.source_ref().map_err(|_| BuildSession)?,
-    };
-    let ((graph, traversal_ms), (index, index_ms)) = try_join!(
+        run_id: ctx.run_id.ok_or(BuildError::MissingIdentity)?,
+        run_attempt: ctx.run_attempt.ok_or(BuildError::MissingIdentity)?,
+        source_ref: ctx.source_ref()?,
+    })?;
+    let (graph, index) = join!(
         async {
             // preload 与平台求值并行，公共工作流最后原子交付目标文件。等待上限与代理启动一致。
             if checksum.is_some() {
                 timeout(Duration::from_mins(5), async {
-                    while !targets.try_exists().map_err(|_| BuildSession)? {
+                    while !targets.try_exists()? {
                         // 轮询只等待本机文件，最多额外等待十分之一秒。
                         sleep(Duration::from_millis(100)).await;
                     }
                     Ok::<_, ProxyError>(())
                 })
-                .await
-                .map_err(|_| BuildSession)??;
+                .await??;
             }
             let start = Instant::now();
             let graph = Graph::load(targets, &identity, system, &input, checksum).await?;
@@ -179,9 +181,14 @@ pub(super) async fn prepare(
         async {
             let start = Instant::now();
             let index = LiveIndex::open(oci.clone(), key.clone(), None).await?;
-            Ok((index, start.elapsed().as_millis()))
+            Ok::<_, ProxyError>((index, start.elapsed().as_millis()))
         }
-    )?;
+    );
+    let ((graph, traversal_ms), (index, index_ms)) = match (graph, index) {
+        (Ok(graph), Ok(index)) => (graph, index),
+        (Err(error), Ok(_)) | (Ok(_), Err(error)) => return Err(error),
+        (Err(graph), Err(index)) => return Err(Failures::pair(graph, index)),
+    };
     // 交付钩子前核实可变标签。相同摘要沿用整份已验签视图，变化时重载并重设基线。
     let start = Instant::now();
     let index = if current(&oci, &index).await? {
@@ -189,7 +196,7 @@ pub(super) async fn prepare(
     } else {
         let next = LiveIndex::open(oci.clone(), key, None).await?;
         if !current(&oci, &next).await? {
-            return Err(BuildSession);
+            return Err(BuildError::ChangedIndex.into());
         }
         next
     };
@@ -199,7 +206,7 @@ pub(super) async fn prepare(
         Prepared {
             identity,
             input,
-            system: system.to_owned(),
+            system,
             graph,
             traversal_ms,
             index_ms,
@@ -211,9 +218,8 @@ async fn current(oci: &OciClient<ReqwestTransport>, index: &LiveIndex) -> Result
     let (_, digest) = oci
         .manifests()
         .get_with_digest(DEFAULT_BASELINE_TAG)
-        .await
-        .map_err(|_| BuildSession)?
-        .ok_or(BuildSession)?;
+        .await?
+        .ok_or(BuildError::MissingIndex)?;
     Ok(digest == index.digest())
 }
 
@@ -244,11 +250,11 @@ pub(super) async fn start(
     } = plan;
     // 只有受信代理能打开签名材料，加载到内存后立即释放 0600 临时文件。
     let secret = if signing_key_stdin {
-        let mut key = NamedTempFile::new().map_err(|_| BuildSession)?;
+        let mut key = NamedTempFile::new()?;
         // Nix Ed25519 密钥为带名称的单行文本，只需预留一个 4 KiB 页面。
-        let size = copy(&mut stdin().take(4097), &mut key).map_err(|_| BuildSession)?;
+        let size = copy(&mut stdin().take(4097), &mut key)?;
         if !(1..=4096).contains(&size) {
-            return Err(BuildSession);
+            return Err(BuildError::SigningKey.into());
         }
         Some(key)
     } else {
@@ -260,12 +266,9 @@ pub(super) async fn start(
             .map(|key| key.path().into())
             .or(signing_key_file),
     };
-    let uploader = Uploader::new(identity, state, &signing, ctx, &system, input).await?;
+    let uploader = Uploader::new(identity, state, &signing, ctx, system, input).await?;
     drop(secret);
-    DirBuilder::new()
-        .mode(0o700)
-        .create(dir)
-        .map_err(|_| BuildSession)?;
+    DirBuilder::new().mode(0o700).create(dir)?;
     // 观测只接收本机的构建前快照。授权仍来自内存中的登记图，绝不读回观测数据。
     let preparation = Preparation {
         before: graph.existing(),
@@ -277,17 +280,17 @@ pub(super) async fn start(
         let _ = write_new(&dir.join("preparation.json"), &bytes);
     }
     // 每次启动使用独立的随机入口，旧钩子不能把上轮通知交给新代理。
-    let endpoint = tempdir().map_err(|_| BuildSession)?;
+    let endpoint = tempdir()?;
     let hook = endpoint.path().join(HOOK);
-    let control = UnixListener::bind(endpoint.path().join(DRAIN)).map_err(|_| BuildSession)?;
-    let finalize = UnixListener::bind(endpoint.path().join(CAPTURE)).map_err(|_| BuildSession)?;
-    let socket = UnixDatagram::bind(endpoint.path().join(NOTIFY)).map_err(|_| BuildSession)?;
-    symlink(env::current_exe().map_err(|_| BuildSession)?, &hook).map_err(|_| BuildSession)?;
-    let report = File::create_new(dir.join("authorized.jsonl")).map_err(|_| BuildSession)?;
-    let records = File::create_new(dir.join("stream.jsonl")).map_err(|_| BuildSession)?;
+    let control = UnixListener::bind(endpoint.path().join(DRAIN))?;
+    let finalize = UnixListener::bind(endpoint.path().join(CAPTURE))?;
+    let socket = UnixDatagram::bind(endpoint.path().join(NOTIFY))?;
+    symlink(env::current_exe()?, &hook)?;
+    let report = File::create_new(dir.join("authorized.jsonl"))?;
+    let records = File::create_new(dir.join("stream.jsonl"))?;
     let dir = dir.to_owned();
-    write(dir.join(".hook"), hook.as_os_str().as_encoded_bytes()).map_err(|_| BuildSession)?;
-    rename(dir.join(".hook"), dir.join("hook")).map_err(|_| BuildSession)?;
+    write(dir.join(".hook"), hook.as_os_str().as_encoded_bytes())?;
+    rename(dir.join(".hook"), dir.join("hook"))?;
     let (stop, finished) = oneshot::channel();
     // 每个阶段只缓冲一次批量 Store 查询的路径数。钩子在系统数据报缓冲区满时直接返回。
     let (notify, notices) = channel(STORE_PATH_BATCH_SIZE);
@@ -302,21 +305,28 @@ pub(super) async fn start(
         )?;
         summary.started_at_ms = started_at_ms;
         summary.finished_at_ms = now()?;
-        write(
-            dir.join(".drained"),
-            to_vec(&summary).map_err(|_| BuildSession)?,
+        write(dir.join(".drained"), to_vec(&summary)?)?;
+        rename(dir.join(".drained"), dir.join("drained.json"))?;
+        let result = if reconcile {
+            capture::finish(&dir, &graph, &index, &uploader, summary).await
+        } else {
+            Ok(u8::from(summary.rejected == 0))
+        };
+        // 回复码 0 表示本次请求失败，保存诊断或发送回复失败才是代理会话错误。
+        let sent = if let Some(mut reply) = reply {
+            reply
+                .write_u8(result.as_ref().copied().unwrap_or(0))
+                .await
+                .map_err(ProxyError::Io)
+        } else {
+            Ok(())
+        };
+        Failures::check(
+            [result.map(drop), sent]
+                .into_iter()
+                .filter_map(Result::err)
+                .collect(),
         )
-        .map_err(|_| BuildSession)?;
-        rename(dir.join(".drained"), dir.join("drained.json")).map_err(|_| BuildSession)?;
-        let mut status = u8::from(summary.rejected == 0);
-        if reconcile {
-            let result = capture::finish(&dir, &graph, &index, &uploader, summary).await;
-            status = result.unwrap_or_default();
-        }
-        if let Some(mut reply) = reply {
-            reply.write_u8(status).await.map_err(|_| BuildSession)?;
-        }
-        Ok(())
     });
     Ok(Session { stop, work })
 }
@@ -355,7 +365,9 @@ async fn receive(
     loop {
         let received = if drained.is_some() {
             match socket.try_recv(&mut data) {
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return drained.ok_or(BuildSession),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    return drained.ok_or_else(|| BuildError::NotDrained.into());
+                }
                 result => result,
             }
         } else {
@@ -366,16 +378,16 @@ async fn receive(
                     continue;
                 }
                 client = finalize.accept() => {
-                    drained = Some((Some(client.map_err(|_| BuildSession)?.0), now()?, true));
+                    drained = Some((Some(client?.0), now()?, true));
                     continue;
                 }
                 client = control.accept() => {
-                    drained = Some((Some(client.map_err(|_| BuildSession)?.0), now()?, false));
+                    drained = Some((Some(client?.0), now()?, false));
                     continue;
                 }
             }
         };
-        let n = received.map_err(|_| BuildSession)?;
+        let n = received?;
         if n < data.len()
             && let Some((drv, output)) = str::from_utf8(&data[..n])
                 .ok()
@@ -386,7 +398,10 @@ async fn receive(
                 output: output.into(),
                 observed_at_ms: now()?,
             };
-            queue.send(notification).await.map_err(|_| BuildSession)?;
+            queue
+                .send(notification)
+                .await
+                .map_err(|_| BuildError::NotificationClosed)?;
         }
     }
 }
@@ -434,7 +449,10 @@ async fn next_notice(
 ) -> Result<Option<Notification>, ProxyError> {
     loop {
         let ready = async {
-            let slot = verified.reserve().await.map_err(|_| BuildSession)?;
+            let slot = verified
+                .reserve()
+                .await
+                .map_err(|_| BuildError::AuthorizationClosed)?;
             Ok::<_, ProxyError>(idle.next().await.map(|event| (slot, event)))
         };
         let next = tokio::select! {
@@ -523,7 +541,7 @@ async fn authorize(
                             item,
                         })
                         .await
-                        .map_err(|_| BuildSession)?;
+                        .map_err(|_| BuildError::AuthorizationClosed)?;
                 }
             }
             next.retain(|path| !seen.contains(path));
@@ -550,6 +568,11 @@ mod tests {
 
     use super::{AuthorizedOutput, NixPathInfoItem, Notification, next_notice};
 
+    use crate::nix::filter::NixPathInfoFields;
+    fn store_path(name: &str) -> String {
+        format!("/nix/store/00000000000000000000000000000000-{name}")
+    }
+
     fn existing(path: &str) -> AuthorizedOutput {
         AuthorizedOutput {
             built: false,
@@ -557,10 +580,13 @@ mod tests {
             covered: true,
             official: false,
             in_graph: true,
-            item: NixPathInfoItem {
-                path: path.to_owned(),
+            item: NixPathInfoItem::try_from(NixPathInfoFields {
+                path: store_path(path),
+                nar_hash: format!("sha256:{}", "0".repeat(52)),
+                nar_size: 1,
                 ..Default::default()
-            },
+            })
+            .unwrap(),
         }
     }
 
@@ -585,7 +611,7 @@ mod tests {
                 .unwrap();
             assert_eq!(waiting.await.unwrap().unwrap().output, "new");
         }
-        assert_eq!(uploads.recv().await.unwrap().item.path, "busy");
+        assert_eq!(uploads.recv().await.unwrap().item.path, store_path("busy"));
         let waiting = next_notice(&mut notices, &verified, &mut seen, &mut idle);
         pin!(waiting);
         for path in ["first", "second"] {
@@ -596,7 +622,7 @@ mod tests {
                     .expect("队列恢复后应继续预登记")
                     .item
                     .path,
-                path
+                store_path(path)
             );
         }
         drop(notify);

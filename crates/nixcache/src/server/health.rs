@@ -1,4 +1,6 @@
 //! 个人代理按调用、构建代理按整轮保留读取故障，防止并行请求的成功掩盖失败。
+use crate::nix::diagnostic::{Decision, Stage};
+use crate::server::ServerCause;
 use std::{
     error::Error,
     io::{self, ErrorKind},
@@ -18,7 +20,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::TryStreamExt;
-use nixcache_core::{NarInfo, signature::OFFICIAL_KEY, validate_store_path};
+use nixcache_core::{NarInfo, StoreHash, signature::OFFICIAL_KEY, validate_store_path};
 use nixcache_ghcr::OciError;
 use scc::HashMap;
 
@@ -107,27 +109,27 @@ impl ReadHealth {
     }
 
     // 没有可投影的 OCI 来源时，仍要解释空捕获为何被整轮读取健康检查拒绝。
-    fn failed_read(&self, reason: &'static str) {
+    fn failed_read(&self, reason: ServerCause) {
         if let Some(failures) = &self.failures {
             failures.record(
                 ExportPhase::Background,
                 0,
-                "failed",
-                Cause::new("readHealth", reason),
+                Decision::Failed,
+                Cause::new(Stage::ReadHealth, reason),
                 "",
             );
         }
     }
 
     // Nix 可能把无效签名当作没有替代品。提前将它记为不可降级的故障。
-    pub(super) fn verify(&self, hash: &str, body: &str, private: bool) -> Option<String> {
+    pub(super) fn verify(&self, hash: &StoreHash, body: &str, private: bool) -> Option<String> {
         let key = if private {
             self.private_key.as_ref()
         } else {
             OFFICIAL_KEY
         };
-        let verified = NarInfo::parse(body).ok().and_then(|mut info| {
-            if validate_store_path(&info.store_path).ok()?.as_str() != hash {
+        let verified = NarInfo::parse(body).ok().and_then(|info| {
+            if &validate_store_path(&info.store_path).ok()? != hash {
                 return None;
             }
             let message = fingerprint(
@@ -143,12 +145,15 @@ impl ReadHealth {
                 // 即使 Nix 缓存了 narinfo、代理已重启，后续下载仍能使用同一份元数据。
                 let digest = nix32(info.file_hash.as_deref()?).ok()?;
                 let size = info.file_size.filter(|n| *n > 0)?;
-                info.nar_basename = format!("{size}/{digest}/{}", info.nar_basename);
+                // 仅在输出边界改写 URL，原始 narinfo 始终保留通过校验的基本文件名。
+                let url = format!("URL: {}", info.url());
+                let pinned = format!("URL: nar/{size}/{digest}/{}", info.nar_basename);
+                return Some(info.to_narinfo_string().replacen(&url, &pinned, 1));
             }
             Some(info.to_narinfo_string())
         });
         if verified.is_none() {
-            self.failed_read("narinfoVerification");
+            self.failed_read(ServerCause::NarinfoVerification);
             self.fault.store(CORRUPT, Ordering::Relaxed);
         }
         verified
@@ -157,7 +162,7 @@ impl ReadHealth {
     fn observe(&self, response: Response) -> Response {
         if response.status().is_server_error() {
             if self.status().0 {
-                self.failed_read("serverError");
+                self.failed_read(ServerCause::ServerError);
             }
             self.fault.fetch_max(UNAVAILABLE, Ordering::Relaxed);
         }
@@ -288,7 +293,7 @@ mod tests {
     #[test]
     fn official_metadata_pins_compressed_hash_and_rejects_bad_signatures() {
         let body = include_str!("../nix/bun.narinfo");
-        let hash = "rp0k8bjpf5j3pqq5k0pw5kymqmp4fyql";
+        let hash = &StoreHash::parse("rp0k8bjpf5j3pqq5k0pw5kymqmp4fyql").unwrap();
         let health = ReadHealth::default();
         let verified = health.verify(hash, body, false).unwrap();
         let info = NarInfo::parse(body).unwrap();

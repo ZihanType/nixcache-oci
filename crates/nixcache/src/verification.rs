@@ -13,7 +13,7 @@ use crate::{
     BuilderError, NixExecError,
     nix::{driver::parse_path_info_items_typed, filter::NixPathInfoItem},
     receipt::{Submission, content},
-    retention::invalid,
+    validation::VerificationError,
 };
 
 async fn run(cmd: &mut Command) -> Result<String, BuilderError> {
@@ -92,7 +92,9 @@ fn cyclic(
         live.insert(hash.clone());
         for reference in &expected
             .get(path)
-            .ok_or_else(|| invalid("缺少运行依赖"))?
+            .ok_or(BuilderError::Verification(
+                VerificationError::MissingDependency,
+            ))?
             .references
         {
             let dep = validate_store_path(reference)?;
@@ -123,7 +125,7 @@ async fn restore_one(from: &str, key: &str, path: &str) -> Result<NixPathInfoIte
         run(Command::new("nix").args(["path-info", "--store", from, "--json", path])).await?;
     let mut items = parse_path_info_items_typed(&json)?;
     if items.len() != 1 || items[0].path != path {
-        return Err(invalid("验收路径不符"));
+        return Err(BuilderError::Verification(VerificationError::Path));
     }
     let item = items.remove(0);
     let dir = tempdir()?;
@@ -135,7 +137,7 @@ async fn restore_one(from: &str, key: &str, path: &str) -> Result<NixPathInfoIte
     )
     .await?;
     if nar.seek(SeekFrom::End(0))? != item.nar_size {
-        return Err(invalid("恢复归档大小不符"));
+        return Err(BuilderError::Verification(VerificationError::RestoredSize));
     }
     nar.rewind()?;
     run(Command::new("nix-store")
@@ -145,7 +147,7 @@ async fn restore_one(from: &str, key: &str, path: &str) -> Result<NixPathInfoIte
     .await?;
     let hash = run(Command::new("nix").args(["hash", "path"]).arg(target)).await?;
     if hash.trim() != item.nar_hash {
-        return Err(invalid("恢复内容不符"));
+        return Err(BuilderError::Verification(VerificationError::Content));
     }
     Ok(item)
 }
@@ -212,13 +214,13 @@ pub(crate) async fn verify(
         let probe = capture
             .probe
             .as_ref()
-            .ok_or_else(|| invalid("缺少独立探针"))?;
+            .ok_or(BuilderError::Verification(VerificationError::MissingProbe))?;
         (slice::from_ref(probe), slice::from_ref(probe))
     } else {
         (capture.roots.as_slice(), capture.runtime.as_slice())
     };
     if roots.is_empty() {
-        return Err(invalid("没有可验收的根产物"));
+        return Err(BuilderError::Verification(VerificationError::MissingRoots));
     }
     // 每个平台的探针和运行时闭包各用独立的空文件缓存，不受本机 Store 和其他平台影响。
     let dest = tempdir()?;
@@ -261,14 +263,14 @@ pub(crate) async fn verify(
         .map(|item| (&item.path, item))
         .collect::<HashMap<_, _>>();
     if found.len() != paths.len() {
-        return Err(invalid("closure size mismatch"));
+        return Err(BuilderError::Verification(VerificationError::ClosureSize));
     }
     for name in paths {
         let (Some(a), Some(b)) = (expected.get(name), found.get(name)) else {
-            return Err(invalid("missing path"));
+            return Err(BuilderError::Verification(VerificationError::MissingPath));
         };
         if content(a)? != content(b)? {
-            return Err(invalid("downloaded NAR hash, size or references differ"));
+            return Err(BuilderError::Verification(VerificationError::NarMismatch));
         }
     }
     Ok(())

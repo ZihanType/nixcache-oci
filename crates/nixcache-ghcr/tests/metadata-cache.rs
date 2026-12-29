@@ -10,8 +10,8 @@ use std::{
 
 use bytes::Bytes;
 use nixcache_ghcr::{
-    CacheLayerMediaType, ContentDigest, OciClient, OciDescriptor, OciError, OciReadLimits,
-    OciTransport, ReqwestTransport, TransportError, build_image_index,
+    CacheLayerMediaType, ContentDigest, DescriptorMediaType as Media, OciClient, OciDescriptor,
+    OciError, OciReadLimits, OciTransport, ReqwestTransport, TransportError, build_image_index,
 };
 use serde_json::to_vec;
 use tempfile::tempdir;
@@ -38,8 +38,8 @@ fn client(server: &MockServer, directory: &Path, repo: &str) -> OciClient<Reqwes
 
 fn descriptor(bytes: &[u8]) -> OciDescriptor {
     OciDescriptor {
-        media_type: "application/vnd.nixcache.nar.v1".into(),
-        digest: ContentDigest::from_bytes(bytes).to_string(),
+        media_type: Media::Nar,
+        digest: ContentDigest::from_bytes(bytes),
         size: bytes.len() as u64,
         platform: None,
         annotations: None,
@@ -91,7 +91,7 @@ async fn immutable_metadata_survives_new_clients_and_artifact_directory_copy() {
     let bytes = b"only verified index metadata";
     serve_blob(&server, bytes).await;
     let mut object = descriptor(bytes);
-    object.media_type = CacheLayerMediaType::SHARD_DATA_V10_ZSTD.into();
+    object.media_type = Media::Cache(CacheLayerMediaType::ShardDataV10Zstd);
     let first = client(&server, original.path(), "test/cache");
     assert_eq!(
         first
@@ -148,7 +148,7 @@ async fn corrupt_or_wrong_sized_cache_refetches_and_repairs_the_file() {
     let bytes = b"authentic metadata";
     serve_blob(&server, bytes).await;
     let mut object = descriptor(bytes);
-    object.media_type = CacheLayerMediaType::SHARD_DATA_V10_ZSTD.into();
+    object.media_type = Media::Cache(CacheLayerMediaType::ShardDataV10Zstd);
     client(&server, directory.path(), "test/cache")
         .blobs()
         .get_metadata_descriptor(&object)

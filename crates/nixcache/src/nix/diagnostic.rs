@@ -1,5 +1,5 @@
 //! 失败诊断只投影固定的操作、错误变体和安全字段。错误的 Display、Debug 及远端正文
-//! 都可能包含上传地址或凭据。仅在受保护的诊断文件中附上经核验的 Store 路径样本。
+//! 都可能包含上传地址或凭据。受保护的诊断逐项保留已核验的路径和实测值。
 use std::{
     io,
     mem::take,
@@ -9,13 +9,271 @@ use std::{
 use nixcache_core::{CoreError, validate_store_path};
 use nixcache_ghcr::{
     ContentDigest, OciClient, OciError, ReqwestTransport, TokenError, TransportError,
-    client::{ReadFailure, ReadRetry},
+    client::{ReadFailure, ReadOperation, ReadRetry},
 };
 use reqwest::StatusCode;
 use serde::Serialize;
 
 use super::{exporter::ExportPhase, official::LookupError};
 use crate::{BuilderError, CompressionError, NixExecError};
+
+use crate::server::ServerCause;
+#[derive(Serialize, PartialEq, Eq, Copy, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Stage {
+    #[default]
+    Export,
+    ArchiveUpload,
+    ArchiveVerify,
+    ArchiveRead,
+    IndexRefresh,
+    ReadHealth,
+    Evidence,
+    Reuse,
+    PathInfo,
+    PathManifest,
+    ValidateProbe,
+    Receipt,
+    Validate,
+    Queue,
+    RegistryRead,
+}
+#[derive(Serialize, PartialEq, Eq, Copy, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Decision {
+    Failed,
+    Defer,
+    Reject,
+    Retry,
+    Exhausted,
+}
+#[derive(Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+enum Operation {
+    Queue(ServerCause),
+    Request(ReadOperation),
+}
+#[derive(Serialize, PartialEq, Eq, Copy, Clone)]
+pub(crate) enum Code {
+    #[serde(rename = "BuilderError::Archive")]
+    BuilderArchive,
+    #[serde(rename = "BuilderError::Artifact")]
+    BuilderArtifact,
+    #[serde(rename = "BuilderError::Cli")]
+    BuilderCli,
+    #[serde(rename = "BuilderError::Compression")]
+    BuilderCompression,
+    #[serde(rename = "BuilderError::Core")]
+    BuilderCore,
+    #[serde(rename = "BuilderError::Export")]
+    BuilderExport,
+    #[serde(rename = "BuilderError::Flake")]
+    BuilderFlake,
+    #[serde(rename = "BuilderError::InitPackageInternal")]
+    BuilderInitPackageInternal,
+    #[serde(rename = "BuilderError::InitPackagePublic")]
+    BuilderInitPackagePublic,
+    #[serde(rename = "BuilderError::InitVisibilityUnavailable")]
+    BuilderInitVisibilityUnavailable,
+    #[serde(rename = "BuilderError::Initialization")]
+    BuilderInitialization,
+    #[serde(rename = "BuilderError::Inventory")]
+    BuilderInventory,
+    #[serde(rename = "BuilderError::Io")]
+    BuilderIo,
+    #[serde(rename = "BuilderError::Join")]
+    BuilderJoin,
+    #[serde(rename = "BuilderError::Json")]
+    BuilderJson,
+    #[serde(rename = "BuilderError::Metrics")]
+    BuilderMetrics,
+    #[serde(rename = "BuilderError::NarInfo")]
+    BuilderNarInfo,
+    #[serde(rename = "BuilderError::Nix")]
+    BuilderNix,
+    #[serde(rename = "BuilderError::Oci")]
+    BuilderOci,
+    #[serde(rename = "BuilderError::Production")]
+    BuilderProduction,
+    #[serde(rename = "BuilderError::Rebuild")]
+    BuilderRebuild,
+    #[serde(rename = "BuilderError::Receipt")]
+    BuilderReceipt,
+    #[serde(rename = "BuilderError::Report")]
+    BuilderReport,
+    #[serde(rename = "BuilderError::Retention")]
+    BuilderRetention,
+    #[serde(rename = "BuilderError::Server")]
+    BuilderServer,
+    #[serde(rename = "BuilderError::Signing")]
+    BuilderSigning,
+    #[serde(rename = "BuilderError::Verification")]
+    BuilderVerification,
+    #[serde(rename = "CompressionError::Zstd")]
+    CompressionZstd,
+    #[serde(rename = "CoreError::InvalidCanonicalDigest")]
+    CoreInvalidCanonicalDigest,
+    #[serde(rename = "CoreError::InvalidEntry")]
+    CoreInvalidEntry,
+    #[serde(rename = "CoreError::InvalidIndex")]
+    CoreInvalidIndex,
+    #[serde(rename = "CoreError::InvalidMerkle")]
+    CoreInvalidMerkle,
+    #[serde(rename = "CoreError::InvalidReceipt")]
+    CoreInvalidReceipt,
+    #[serde(rename = "CoreError::InvalidShard")]
+    CoreInvalidShard,
+    #[serde(rename = "CoreError::InvalidShardSet")]
+    CoreInvalidShardSet,
+    #[serde(rename = "CoreError::LimitExceeded")]
+    CoreLimitExceeded,
+    #[serde(rename = "CoreError::NarInfoParse")]
+    CoreNarInfoParse,
+    #[serde(rename = "CoreError::ReceiptOriginMismatch")]
+    CoreReceiptOriginMismatch,
+    #[serde(rename = "CoreError::Type")]
+    CoreType,
+    #[serde(rename = "CoreError::Validation")]
+    CoreValidation,
+    #[serde(rename = "HttpStatus")]
+    HttpStatus,
+    #[serde(rename = "NixExecError::ConflictingMetadata")]
+    NixExecConflictingMetadata,
+    #[serde(rename = "NixExecError::ConflictingPath")]
+    NixExecConflictingPath,
+    #[serde(rename = "NixExecError::ExitFailure")]
+    NixExecExitFailure,
+    #[serde(rename = "NixExecError::InvalidHash")]
+    NixExecInvalidHash,
+    #[serde(rename = "NixExecError::MissingDumpStdout")]
+    NixExecMissingDumpStdout,
+    #[serde(rename = "NixExecError::MissingMetadata")]
+    NixExecMissingMetadata,
+    #[serde(rename = "NixExecError::MissingSize")]
+    NixExecMissingSize,
+    #[serde(rename = "NixExecError::Path")]
+    NixExecPath,
+    #[serde(rename = "NixExecError::Process")]
+    NixExecProcess,
+    #[serde(rename = "OciError::AuthChallengeInvalid")]
+    OciAuthChallengeInvalid,
+    #[serde(rename = "OciError::AuthenticationFailed")]
+    OciAuthenticationFailed,
+    #[serde(rename = "OciError::AuthenticationNotReplayable")]
+    OciAuthenticationNotReplayable,
+    #[serde(rename = "OciError::BlobCheckFailed")]
+    OciBlobCheckFailed,
+    #[serde(rename = "OciError::BlobDownloadFailed")]
+    OciBlobDownloadFailed,
+    #[serde(rename = "OciError::BlobNotFound")]
+    OciBlobNotFound,
+    #[serde(rename = "OciError::BlobUploadFailed")]
+    OciBlobUploadFailed,
+    #[serde(rename = "OciError::Compression")]
+    OciCompression,
+    #[serde(rename = "OciError::Core")]
+    OciCore,
+    #[serde(rename = "OciError::DeletionDiscoveryFailed")]
+    OciDeletionDiscoveryFailed,
+    #[serde(rename = "OciError::DeletionFailed")]
+    OciDeletionFailed,
+    #[serde(rename = "OciError::DeletionVerificationFailed")]
+    OciDeletionVerificationFailed,
+    #[serde(rename = "OciError::DigestMismatch")]
+    OciDigestMismatch,
+    #[serde(rename = "OciError::HeaderDigestMismatch")]
+    OciHeaderDigestMismatch,
+    #[serde(rename = "OciError::IndexNotVisible")]
+    OciIndexNotVisible,
+    #[serde(rename = "OciError::InsufficientPermission")]
+    OciInsufficientPermission,
+    #[serde(rename = "OciError::InvalidDescriptor")]
+    OciInvalidDescriptor,
+    #[serde(rename = "OciError::InvalidEndpoint")]
+    OciInvalidEndpoint,
+    #[serde(rename = "OciError::InvalidRegistry")]
+    OciInvalidRegistry,
+    #[serde(rename = "OciError::InvalidRepository")]
+    OciInvalidRepository,
+    #[serde(rename = "OciError::InvalidUtf8Manifest")]
+    OciInvalidUtf8Manifest,
+    #[serde(rename = "OciError::Io")]
+    OciIo,
+    #[serde(rename = "OciError::Json")]
+    OciJson,
+    #[serde(rename = "OciError::ManifestFetchFailed")]
+    OciManifestFetchFailed,
+    #[serde(rename = "OciError::ManifestPushFailed")]
+    OciManifestPushFailed,
+    #[serde(rename = "OciError::PackageUnverified")]
+    OciPackageUnverified,
+    #[serde(rename = "OciError::PaginationFailed")]
+    OciPaginationFailed,
+    #[serde(rename = "OciError::SizeLimitExceeded")]
+    OciSizeLimitExceeded,
+    #[serde(rename = "OciError::SizeMismatch")]
+    OciSizeMismatch,
+    #[serde(rename = "OciError::Token")]
+    OciToken,
+    #[serde(rename = "OciError::Transport")]
+    OciTransport,
+    #[serde(rename = "OciError::UnsupportedMediaType")]
+    OciUnsupportedMediaType,
+    #[serde(rename = "OciError::UploadDigestUnavailable")]
+    OciUploadDigestUnavailable,
+    #[serde(rename = "OciError::UploadLocationMissing")]
+    OciUploadLocationMissing,
+    #[serde(rename = "TokenError::ExchangeFailed")]
+    TokenExchangeFailed,
+    #[serde(rename = "TokenError::FlightFailed")]
+    TokenFlightFailed,
+    #[serde(rename = "TokenError::InvalidResponse")]
+    TokenInvalidResponse,
+    #[serde(rename = "TokenError::TokenMissingInBody")]
+    TokenTokenMissingInBody,
+    #[serde(rename = "TransportError::ConnectionFailed")]
+    TransportConnectionFailed,
+    #[serde(rename = "TransportError::HeaderParse")]
+    TransportHeaderParse,
+    #[serde(rename = "TransportError::HttpStatus")]
+    TransportHttpStatus,
+    #[serde(rename = "TransportError::InvalidUri")]
+    TransportInvalidUri,
+    #[serde(rename = "TransportError::Io")]
+    TransportIo,
+    #[serde(rename = "TransportError::RequestBudgetExhausted")]
+    TransportRequestBudgetExhausted,
+    #[serde(rename = "TransportError::ResponseTooLarge")]
+    TransportResponseTooLarge,
+    #[serde(rename = "TransportError::Timeout")]
+    TransportTimeout,
+    #[serde(rename = "TrySendError::Full")]
+    TrySendFull,
+    #[serde(rename = "officialHashMismatch")]
+    OfficialHashMismatch,
+    #[serde(rename = "officialInvalidSignature")]
+    OfficialInvalidSignature,
+    #[serde(rename = "officialMetadata")]
+    OfficialMetadata,
+    #[serde(rename = "officialOrigin")]
+    OfficialOrigin,
+    #[serde(rename = "officialTimeout")]
+    OfficialTimeout,
+    #[serde(rename = "officialTooLarge")]
+    OfficialTooLarge,
+    #[serde(rename = "officialTransport")]
+    OfficialTransport,
+    #[serde(rename = "unproven")]
+    Unproven,
+
+    #[serde(untagged)]
+    Server(ServerCause),
+}
+impl From<ServerCause> for Code {
+    fn from(value: ServerCause) -> Self {
+        Self::Server(value)
+    }
+}
 
 // 导出阶段决定可收录的本地错误说明。字段名调整不能改变脱敏范围。
 #[derive(Default, Clone, Copy)]
@@ -30,10 +288,10 @@ pub(super) enum Step {
 #[derive(Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Cause {
-    stage: &'static str,
-    chain: Vec<&'static str>,
+    stage: Stage,
+    chain: Vec<Code>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    operation: Option<&'static str>,
+    operation: Option<Operation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     read_attempt: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -53,27 +311,18 @@ pub(crate) struct Cause {
 }
 
 impl Cause {
-    // 同一阶段的名称供错误分组、加密诊断及逐项路径保留策略共用。
-    const EVIDENCE: &str = "evidence";
-    const REUSE: &str = "reuse";
-
-    pub(crate) fn evidence(variant: &'static str) -> Self {
-        Self::new(Self::EVIDENCE, variant)
+    pub(crate) fn evidence(variant: impl Into<Code>) -> Self {
+        Self::new(Stage::Evidence, variant)
     }
 
     pub(crate) fn evidence_error(error: &BuilderError) -> Self {
-        Self::project(Self::EVIDENCE, error)
+        Self::project(Stage::Evidence, error)
     }
 
-    pub(crate) fn reuse(variant: &'static str) -> Self {
-        Self::new(Self::REUSE, variant)
+    pub(crate) fn reuse(variant: impl Into<Code>) -> Self {
+        Self::new(Stage::Reuse, variant)
     }
 
-    fn keep_paths(&self) -> bool {
-        matches!(self.stage, Self::EVIDENCE | Self::REUSE)
-    }
-
-    // 同类错误保留首个样本的预期值和实测值，计数不按样本值拆分。
     fn same_group(&self, other: &Self) -> bool {
         self.stage == other.stage
             && self.chain == other.chain
@@ -86,66 +335,66 @@ impl Cause {
             && self.exit_code == other.exit_code
     }
 
-    fn retry(stage: &'static str, retry: ReadRetry) -> Self {
+    fn retry(stage: Stage, retry: ReadRetry) -> Self {
         let mut cause = match retry.reason {
             ReadFailure::Http(status) => Self {
                 stage,
                 ..Self::default()
             }
-            .http("HttpStatus", status),
-            ReadFailure::Timeout => Self::new(stage, "TransportError::Timeout"),
+            .http(Code::HttpStatus, status),
+            ReadFailure::Timeout => Self::new(stage, Code::TransportTimeout),
             ReadFailure::ConnectionFailed(kind) => {
-                Self::new(stage, "TransportError::ConnectionFailed").io(&kind.into())
+                Self::new(stage, Code::TransportConnectionFailed).io(&kind.into())
             }
         };
-        cause.operation = Some(retry.operation);
+        cause.operation = Some(Operation::Request(retry.operation));
         cause.read_attempt = Some(retry.attempt);
         cause.retry_ms = Some(retry.delay.as_millis());
         cause
     }
 
-    pub(crate) fn new(stage: &'static str, variant: &'static str) -> Self {
+    pub(crate) fn new(stage: Stage, variant: impl Into<Code>) -> Self {
         Self {
             stage,
-            chain: vec![variant],
+            chain: vec![variant.into()],
             ..Self::default()
         }
     }
 
-    pub(crate) fn queue_full(queue: &'static str) -> Self {
+    pub(crate) fn queue_full(queue: ServerCause) -> Self {
         Self {
-            operation: Some(queue),
-            ..Self::new("queue", "TrySendError::Full")
+            operation: Some(Operation::Queue(queue)),
+            ..Self::new(Stage::Queue, Code::TrySendFull)
         }
     }
 
     pub(crate) fn official(error: LookupError) -> Self {
         use LookupError::*;
-        let cause = Self::evidence("unproven");
+        let cause = Self::evidence(Code::Unproven);
         let variant = match error {
-            Http(status) => return cause.http("HttpStatus", status.as_u16()),
-            Origin => "officialOrigin",
-            Timeout => "officialTimeout",
-            Transport => "officialTransport",
-            TooLarge => "officialTooLarge",
-            Metadata => "officialMetadata",
-            Hash => "officialHashMismatch",
-            Signature => "officialInvalidSignature",
+            Http(status) => return cause.http(Code::HttpStatus, status.as_u16()),
+            Origin => Code::OfficialOrigin,
+            Timeout => Code::OfficialTimeout,
+            Transport => Code::OfficialTransport,
+            TooLarge => Code::OfficialTooLarge,
+            Metadata => Code::OfficialMetadata,
+            Hash => Code::OfficialHashMismatch,
+            Signature => Code::OfficialInvalidSignature,
         };
         cause.inner(variant)
     }
 
-    fn inner(mut self, variant: &'static str) -> Self {
+    fn inner(mut self, variant: Code) -> Self {
         self.chain.push(variant);
         self
     }
 
-    pub(crate) fn context(mut self, variant: &'static str) -> Self {
-        self.chain.insert(0, variant);
+    pub(crate) fn context(mut self, variant: impl Into<Code>) -> Self {
+        self.chain.insert(0, variant.into());
         self
     }
 
-    fn http(mut self, variant: &'static str, status: u16) -> Self {
+    fn http(mut self, variant: Code, status: u16) -> Self {
         self.http_status = Some(status);
         self.detail = StatusCode::from_u16(status)
             .ok()
@@ -164,7 +413,7 @@ impl Cause {
 
     // 只接受确实描述本轮所查路径的固定 Nix 报错，其他 stderr 行可能带有凭据。
     pub(crate) fn path_info(path: &str, error: &BuilderError) -> Self {
-        let mut cause = Self::project("pathInfo", error);
+        let mut cause = Self::project(Stage::PathInfo, error);
         if let BuilderError::Nix(NixExecError::ExitFailure { stderr, .. }) = error
             && let Some(path) = sample(path)
         {
@@ -190,10 +439,10 @@ impl Cause {
 
     pub(super) fn export(step: Step, error: &BuilderError) -> Self {
         let stage = match step {
-            Step::Export => "export",
-            Step::Upload => "archiveUpload",
-            Step::Verify => "archiveVerify",
-            Step::Manifest => "pathManifest",
+            Step::Export => Stage::Export,
+            Step::Upload => Stage::ArchiveUpload,
+            Step::Verify => Stage::ArchiveVerify,
+            Step::Manifest => Stage::PathManifest,
         };
         let mut cause = Self::project(stage, error);
         // zstd 在完成摘要校验前就可能拒绝损坏的帧，只返回 io::ErrorKind::Other。
@@ -220,35 +469,70 @@ impl Cause {
         cause
     }
 
-    pub(crate) fn project(stage: &'static str, error: &BuilderError) -> Self {
+    pub(crate) fn project(stage: Stage, error: &BuilderError) -> Self {
         use BuilderError::*;
         let cause = |variant| Self::new(stage, variant);
         match error {
-            Oci(e) => cause("BuilderError::Oci").oci(e),
-            Io(e) => cause("BuilderError::Io").io(e),
-            Core(e) => cause("BuilderError::Core").core(e),
+            Oci(e) => cause(Code::BuilderOci).oci(e),
+            Io(e) => cause(Code::BuilderIo).io(e),
+            Core(e) => cause(Code::BuilderCore).core(e),
             Nix(e) => {
-                let mut source = cause("BuilderError::Nix");
+                let mut source = cause(Code::BuilderNix);
                 match e {
-                    NixExecError::Process(e) => source.inner("NixExecError::Process").io(e),
+                    NixExecError::Process(e) => source.inner(Code::NixExecProcess).io(e),
                     NixExecError::ExitFailure { status, .. } => {
                         source.exit_code = status.code();
-                        source.inner("NixExecError::ExitFailure")
+                        source.inner(Code::NixExecExitFailure)
                     }
-                    NixExecError::Execution(_) => source.inner("NixExecError::Execution"),
+                    NixExecError::Path(_) => source.inner(Code::NixExecPath),
+                    NixExecError::InvalidHash(_) => source.inner(Code::NixExecInvalidHash),
+                    NixExecError::MissingSize(_) => source.inner(Code::NixExecMissingSize),
+                    NixExecError::MissingMetadata(_) => source.inner(Code::NixExecMissingMetadata),
+                    NixExecError::ConflictingPath { .. } => {
+                        source.inner(Code::NixExecConflictingPath)
+                    }
+                    NixExecError::ConflictingMetadata(_) => {
+                        source.inner(Code::NixExecConflictingMetadata)
+                    }
+                    NixExecError::MissingDumpStdout => source.inner(Code::NixExecMissingDumpStdout),
                 }
             }
             Compression(e) => {
                 let CompressionError::Zstd(error) = e;
-                cause("BuilderError::Compression")
-                    .inner("CompressionError::Zstd")
+                cause(Code::BuilderCompression)
+                    .inner(Code::CompressionZstd)
                     .io(error)
             }
-            NarInfo(_) => cause("BuilderError::NarInfo"),
-            Json(_) => cause("BuilderError::Json"),
-            Join(_) => cause("BuilderError::Join"),
-            Signing(_) => cause("BuilderError::Signing"),
-            _ => cause("BuilderError"),
+            NarInfo(_) => cause(Code::BuilderNarInfo),
+            Json(_) => cause(Code::BuilderJson),
+            Join(_) => cause(Code::BuilderJoin),
+            Signing(_) => cause(Code::BuilderSigning),
+            Production(e) => {
+                let mut c = cause(Code::BuilderProduction);
+                c.detail = Some(e.to_string());
+                c
+            }
+            Archive(e) => {
+                let mut c = cause(Code::BuilderArchive);
+                c.detail = Some(e.to_string());
+                c
+            }
+            Receipt(_) => cause(Code::BuilderReceipt),
+            Retention(_) => cause(Code::BuilderRetention),
+            Initialization(_) => cause(Code::BuilderInitialization),
+            Rebuild(_) => cause(Code::BuilderRebuild),
+            Verification(_) => cause(Code::BuilderVerification),
+            Export(_) => cause(Code::BuilderExport),
+            Artifact(_) => cause(Code::BuilderArtifact),
+            Inventory(_) => cause(Code::BuilderInventory),
+            Report(_) => cause(Code::BuilderReport),
+            Metrics(_) => cause(Code::BuilderMetrics),
+            Flake(_) => cause(Code::BuilderFlake),
+            Server(_) => cause(Code::BuilderServer),
+            Cli(_) => cause(Code::BuilderCli),
+            InitPackagePublic { .. } => cause(Code::BuilderInitPackagePublic),
+            InitPackageInternal { .. } => cause(Code::BuilderInitPackageInternal),
+            InitVisibilityUnavailable { .. } => cause(Code::BuilderInitVisibilityUnavailable),
         }
     }
 
@@ -256,15 +540,23 @@ impl Cause {
         use CoreError::*;
         let kind = match error {
             InvalidIndex { details } => {
-                self.detail = safe_detail(details).map(str::to_owned);
-                "CoreError::InvalidIndex"
+                self.detail = Some(details.to_string());
+                Code::CoreInvalidIndex
             }
-            InvalidEntry { .. } => "CoreError::InvalidEntry",
-            InvalidReceipt { .. } => "CoreError::InvalidReceipt",
-            ReceiptOriginMismatch { .. } => "CoreError::ReceiptOriginMismatch",
-            Type(_) => "CoreError::Type",
-            NarInfoParse(_) => "CoreError::NarInfoParse",
-            _ => "CoreError",
+            InvalidEntry { .. } => Code::CoreInvalidEntry,
+            InvalidReceipt { .. } => Code::CoreInvalidReceipt,
+            ReceiptOriginMismatch { .. } => Code::CoreReceiptOriginMismatch,
+            Type(_) => Code::CoreType,
+            NarInfoParse(_) => Code::CoreNarInfoParse,
+            Validation(errors) => {
+                self.detail = Some(errors.to_string());
+                Code::CoreValidation
+            }
+            InvalidShard { .. } => Code::CoreInvalidShard,
+            InvalidMerkle { .. } => Code::CoreInvalidMerkle,
+            InvalidShardSet { .. } => Code::CoreInvalidShardSet,
+            InvalidCanonicalDigest { .. } => Code::CoreInvalidCanonicalDigest,
+            LimitExceeded { .. } => Code::CoreLimitExceeded,
         };
         self.inner(kind)
     }
@@ -272,122 +564,98 @@ impl Cause {
     pub(crate) fn oci(mut self, error: &OciError) -> Self {
         use OciError::*;
         let kind = match error {
-            BlobCheckFailed(s) => return self.http("OciError::BlobCheckFailed", s.as_u16()),
-            BlobDownloadFailed(s) => return self.http("OciError::BlobDownloadFailed", s.as_u16()),
-            BlobUploadFailed(s) => return self.http("OciError::BlobUploadFailed", s.as_u16()),
+            BlobCheckFailed(s) => return self.http(Code::OciBlobCheckFailed, s.as_u16()),
+            BlobDownloadFailed(s) => return self.http(Code::OciBlobDownloadFailed, s.as_u16()),
+            BlobUploadFailed(s) => return self.http(Code::OciBlobUploadFailed, s.as_u16()),
             ManifestFetchFailed(s) => {
-                return self.http("OciError::ManifestFetchFailed", s.as_u16());
+                return self.http(Code::OciManifestFetchFailed, s.as_u16());
             }
-            ManifestPushFailed(s) => return self.http("OciError::ManifestPushFailed", s.as_u16()),
+            ManifestPushFailed(s) => return self.http(Code::OciManifestPushFailed, s.as_u16()),
             AuthenticationFailed { status, .. } => {
-                return self.http("OciError::AuthenticationFailed", status.as_u16());
+                return self.http(Code::OciAuthenticationFailed, status.as_u16());
             }
             Token(e) => {
-                self = self.inner("OciError::Token");
+                self = self.inner(Code::OciToken);
                 match e {
                     TokenError::ExchangeFailed { status, .. } => {
-                        return self.http("TokenError::ExchangeFailed", status.as_u16());
+                        return self.http(Code::TokenExchangeFailed, status.as_u16());
                     }
-                    TokenError::FlightFailed => "TokenError::FlightFailed",
-                    TokenError::InvalidResponse { .. } => "TokenError::InvalidResponse",
-                    TokenError::TokenMissingInBody => "TokenError::TokenMissingInBody",
+                    TokenError::FlightFailed => Code::TokenFlightFailed,
+                    TokenError::InvalidResponse { .. } => Code::TokenInvalidResponse,
+                    TokenError::TokenMissingInBody => Code::TokenTokenMissingInBody,
                 }
             }
             Transport(e) => {
-                self = self.inner("OciError::Transport");
+                self = self.inner(Code::OciTransport);
                 match e {
                     TransportError::HttpStatus { status, .. } => {
-                        return self.http("TransportError::HttpStatus", status.as_u16());
+                        return self.http(Code::TransportHttpStatus, status.as_u16());
                     }
-                    TransportError::Io(e) => return self.inner("TransportError::Io").io(e),
+                    TransportError::Io(e) => return self.inner(Code::TransportIo).io(e),
                     TransportError::ConnectionFailed { source, .. } => {
-                        return self.inner("TransportError::ConnectionFailed").io(source);
+                        return self.inner(Code::TransportConnectionFailed).io(source);
                     }
-                    TransportError::Timeout { .. } => "TransportError::Timeout",
-                    TransportError::InvalidUri { .. } => "TransportError::InvalidUri",
-                    TransportError::HeaderParse { .. } => "TransportError::HeaderParse",
-                    TransportError::ResponseTooLarge { .. } => "TransportError::ResponseTooLarge",
-                    TransportError::RequestBudgetExhausted => {
-                        "TransportError::RequestBudgetExhausted"
-                    }
+                    TransportError::Timeout { .. } => Code::TransportTimeout,
+                    TransportError::InvalidUri { .. } => Code::TransportInvalidUri,
+                    TransportError::HeaderParse { .. } => Code::TransportHeaderParse,
+                    TransportError::ResponseTooLarge { .. } => Code::TransportResponseTooLarge,
+                    TransportError::RequestBudgetExhausted => Code::TransportRequestBudgetExhausted,
                 }
             }
-            AuthChallengeInvalid { .. } => "OciError::AuthChallengeInvalid",
-            AuthenticationNotReplayable { .. } => "OciError::AuthenticationNotReplayable",
-            InsufficientPermission { .. } => "OciError::InsufficientPermission",
-            BlobNotFound { .. } => "OciError::BlobNotFound",
+            AuthChallengeInvalid { .. } => Code::OciAuthChallengeInvalid,
+            AuthenticationNotReplayable { .. } => Code::OciAuthenticationNotReplayable,
+            InsufficientPermission { .. } => Code::OciInsufficientPermission,
+            BlobNotFound { .. } => Code::OciBlobNotFound,
             DigestMismatch {
                 expected, actual, ..
             } => {
                 self.expected = digest(expected);
                 self.actual = digest(actual);
-                "OciError::DigestMismatch"
+                Code::OciDigestMismatch
             }
             HeaderDigestMismatch {
                 expected, header, ..
             } => {
                 self.expected = digest(expected);
                 self.actual = digest(header);
-                "OciError::HeaderDigestMismatch"
+                Code::OciHeaderDigestMismatch
             }
             SizeLimitExceeded { limit, actual, .. } => {
                 self.expected = Some(limit.to_string());
                 self.actual = Some(actual.to_string());
-                "OciError::SizeLimitExceeded"
+                Code::OciSizeLimitExceeded
             }
             SizeMismatch {
                 expected, actual, ..
             } => {
                 self.expected = Some(expected.to_string());
                 self.actual = Some(actual.to_string());
-                "OciError::SizeMismatch"
+                Code::OciSizeMismatch
             }
             InvalidDescriptor { details, .. } => {
-                self.detail = safe_detail(details).map(str::to_owned);
-                "OciError::InvalidDescriptor"
+                self.detail = Some(details.to_string());
+                Code::OciInvalidDescriptor
             }
-            UploadDigestUnavailable => "OciError::UploadDigestUnavailable",
-            UploadLocationMissing => "OciError::UploadLocationMissing",
-            InvalidUtf8Manifest(_) => "OciError::InvalidUtf8Manifest",
-            Core(e) => return self.inner("OciError::Core").core(e),
-            Json(_) => "OciError::Json",
-            Io(e) => return self.inner("OciError::Io").io(e),
-            _ => "OciError",
+            UploadDigestUnavailable => Code::OciUploadDigestUnavailable,
+            UploadLocationMissing => Code::OciUploadLocationMissing,
+            InvalidUtf8Manifest(_) => Code::OciInvalidUtf8Manifest,
+            Core(e) => return self.inner(Code::OciCore).core(e),
+            Json(_) => Code::OciJson,
+            Io(e) => return self.inner(Code::OciIo).io(e),
+            InvalidEndpoint(_) => Code::OciInvalidEndpoint,
+            PackageUnverified(_) => Code::OciPackageUnverified,
+            UnsupportedMediaType(_) => Code::OciUnsupportedMediaType,
+            Compression(_) => Code::OciCompression,
+            DeletionDiscoveryFailed { .. } => Code::OciDeletionDiscoveryFailed,
+            DeletionVerificationFailed { .. } => Code::OciDeletionVerificationFailed,
+            PaginationFailed { .. } => Code::OciPaginationFailed,
+            DeletionFailed { .. } => Code::OciDeletionFailed,
+            IndexNotVisible { .. } => Code::OciIndexNotVisible,
+            InvalidRegistry => Code::OciInvalidRegistry,
+            InvalidRepository => Code::OciInvalidRepository,
         };
         self.inner(kind)
     }
-}
-
-// 同一错误变体覆盖多处检查。只匹配本地固定短语，永不回显输入字符串或动态拼接的 details。
-fn safe_detail(details: &str) -> Option<&'static str> {
-    [
-        "缺少指定生产快照，请核实访问权限和包状态",
-        "归档解压后超长",
-        "归档原始内容与签名元数据不符",
-        "归档响应不完整",
-        "归档压缩大小不匹配",
-        "缺少压缩大小",
-        "缺少路径清单身份",
-        "路径、归档或 Nix 签名不符",
-        "路径与归档的绑定签名不符",
-        "索引与路径清单摘要不符",
-        "路径清单标签无效",
-        "路径清单标签不规范",
-        "清单与标签路径或归档不匹配",
-        "路径清单格式错误",
-        "路径清单必须有唯一归档层",
-        "缺少路径清单注解",
-        "缺少 narinfo",
-        "缺少独立绑定签名",
-        "narinfo 格式错误",
-        "路径格式错误",
-        "路径绑定签名无效",
-        "无法回读新路径清单",
-        "写入的路径清单与回读结果不符",
-        "现有路径清单不符，禁止覆盖",
-    ]
-    .into_iter()
-    .find(|&safe| safe == details)
 }
 
 fn digest(value: &str) -> Option<String> {
@@ -408,16 +676,24 @@ fn sample(path: &str) -> Option<String> {
 }
 
 #[derive(Serialize)]
+struct Observation {
+    path: Option<String>,
+    expected: Option<String>,
+    actual: Option<String>,
+}
+
+#[derive(Serialize)]
 pub(crate) struct Group {
-    phase: &'static str,
+    phase: ExportPhase,
     attempt: usize,
-    decision: &'static str,
+    decision: Decision,
     #[serde(flatten)]
     cause: Cause,
     count: usize,
     sample: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     paths: Vec<String>,
+    observations: Vec<Observation>,
 }
 
 // 按观察顺序记录失败尝试，取证失败另保留每项路径。观察器不参与判定或重试。
@@ -429,7 +705,7 @@ impl Failures {
     pub(crate) fn observe(
         self: &Arc<Self>,
         client: &OciClient<ReqwestTransport>,
-        stage: &'static str,
+        stage: Stage,
         phase: ExportPhase,
         attempt: usize,
         path: &str,
@@ -437,7 +713,13 @@ impl Failures {
         let failures = self.clone();
         let path = path.to_owned();
         client.observe_read_retries(move |retry| {
-            failures.record(phase, attempt, "retry", Cause::retry(stage, retry), &path);
+            failures.record(
+                phase,
+                attempt,
+                Decision::Retry,
+                Cause::retry(stage, retry),
+                &path,
+            );
         })
     }
 
@@ -445,18 +727,17 @@ impl Failures {
         &self,
         phase: ExportPhase,
         attempt: usize,
-        decision: &'static str,
+        decision: Decision,
         cause: Cause,
         path: &str,
     ) {
-        let phase = match phase {
-            ExportPhase::Background => "background",
-            ExportPhase::Final => "reconcile",
+        let mut rows = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let sample = sample(path);
+        let observation = Observation {
+            path: sample.clone(),
+            expected: cause.expected.clone(),
+            actual: cause.actual.clone(),
         };
-        let Ok(mut rows) = self.0.lock() else { return };
-        // 拒发平台回执时没有完整回执可供对照。为每种取证失败保留全部已核实路径，
-        // 仍按相同原因分组计数，单项大小等附加字段仅代表首个样本。
-        let keep_paths = cause.keep_paths();
         if let Some(row) = rows.iter_mut().find(|row| {
             row.phase == phase
                 && row.attempt == attempt
@@ -464,27 +745,48 @@ impl Failures {
                 && row.cause.same_group(&cause)
         }) {
             row.count += 1;
-            if keep_paths {
-                row.paths.extend(sample(path));
-            }
+            row.paths.extend(sample);
+            row.observations.push(observation);
         } else {
-            let sample = sample(path);
             rows.push(Group {
                 phase,
                 attempt,
                 decision,
                 cause,
                 count: 1,
-                paths: sample.iter().filter(|_| keep_paths).cloned().collect(),
+                observations: vec![observation],
+                paths: sample.iter().cloned().collect(),
                 sample,
             });
         }
     }
 
     pub(crate) fn drain(&self) -> Vec<Group> {
-        self.0
-            .lock()
-            .map(|mut rows| take(&mut *rows))
-            .unwrap_or_default()
+        take(&mut *self.0.lock().unwrap_or_else(|error| error.into_inner()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grouping_retains_every_path_and_size_pair() {
+        let failures = Failures::default();
+        for i in 1..=2 {
+            let path = format!("/nix/store/{}-candidate-{i}", "0".repeat(32));
+            let cause = Cause::evidence(ServerCause::PrivateConflict).sizes(i, i + 1);
+            failures.record(ExportPhase::Final, 1, Decision::Reject, cause, &path);
+        }
+        let rows = failures.drain();
+        assert_eq!(rows.len(), 1);
+        let group = &rows[0];
+        assert_eq!(group.count, 2);
+        assert_eq!(group.observations.len(), 2);
+        for (index, item) in group.observations.iter().enumerate() {
+            assert_eq!(item.path.as_ref(), group.paths.get(index));
+            assert_eq!(item.expected, Some((index + 1).to_string()));
+            assert_eq!(item.actual, Some((index + 2).to_string()));
+        }
     }
 }

@@ -994,7 +994,7 @@ def check_proofs(cli, env, check, packages, tags, reads):
                         *retries, error = json.loads(raw)["errors"]
                         assert error["stage"] == "indexRefresh" and error["decision"] == "failed"
                         if status == 404:
-                            assert error["chain"] == ["ProxyIndexError::Integrity", "BuilderError::Core", "CoreError::InvalidIndex"]
+                            assert error["chain"] == ["ProxyIndexError::Integrity", "BuilderError::Production"]
                             assert error["detail"] == "缺少指定生产快照，请核实访问权限和包状态"
                         else:
                             assert error["chain"] == ["ProxyIndexError::Unavailable", "BuilderError::Oci", "OciError::ManifestFetchFailed"]

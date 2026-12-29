@@ -2,14 +2,18 @@
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use nixcache_core::{NarInfo, StoreHash, metadata::OfficialEvidence, signature::OFFICIAL_KEY};
+use nixcache_core::{
+    NarInfo, StoreHash,
+    metadata::{OfficialEvidence, OfficialEvidenceFields},
+    signature::OFFICIAL_KEY,
+};
 use reqwest::{Client, ClientBuilder, StatusCode, redirect::Policy, retry};
 
 use super::filter::NixPathInfoItem;
 use crate::{
     BuilderError,
     receipt::{content, fingerprint, official_signature},
-    retention::invalid,
+    validation::ExportError,
 };
 
 // narinfo 是短文本，限制为 1 MiB，兼顾大型引用列表和异常响应的内存上限。
@@ -100,7 +104,7 @@ pub(crate) fn dependency_client() -> Option<Client> {
 pub(crate) fn client() -> Result<Client, BuilderError> {
     builder()
         .build()
-        .map_err(|_| invalid("无法初始化官方缓存请求"))
+        .map_err(|_| BuilderError::Export(ExportError::OfficialClient))
 }
 
 /// 重建可隔离缺证项，但权限、限流和断流必须让重建失败。
@@ -112,9 +116,9 @@ pub(crate) async fn recover(
     match required(client, hash).await {
         Ok(proof) => Ok(Some(proof)),
         Err(Http(StatusCode::NOT_FOUND) | TooLarge | Metadata | Hash | Signature) => Ok(None),
-        Err(Origin) => Err(invalid("缺少官方缓存来源")),
-        Err(Http(_)) => Err(invalid("无法核实官方缓存状态")),
-        Err(Timeout | Transport) => Err(invalid("官方缓存请求未完成")),
+        Err(Origin) => Err(BuilderError::Export(ExportError::MissingSource)),
+        Err(Http(_)) => Err(BuilderError::Export(ExportError::OfficialStatus)),
+        Err(Timeout | Transport) => Err(BuilderError::Export(ExportError::OfficialTransport)),
     }
 }
 
@@ -139,7 +143,7 @@ fn verified(info: &NarInfo, hash: &StoreHash) -> Result<OfficialEvidence, Lookup
         &info.references,
     )
     .map_err(|_| LookupError::Metadata)?;
-    Ok(OfficialEvidence {
+    OfficialEvidence::try_from(OfficialEvidenceFields {
         store_path: info.store_path.clone(),
         nar_hash: info.nar_hash.clone(),
         nar_size: info.nar_size,
@@ -148,6 +152,7 @@ fn verified(info: &NarInfo, hash: &StoreHash) -> Result<OfficialEvidence, Lookup
             .ok_or(LookupError::Signature)?
             .to_owned(),
     })
+    .map_err(|_| LookupError::Metadata)
 }
 
 /// 官方来源固定。回环测试构建绝不访问生产缓存。
@@ -170,19 +175,20 @@ pub(crate) async fn evidence(item: &NixPathInfoItem, key: &str) -> Option<Offici
     query(item, key, &origin()?).await
 }
 
-fn proof(item: &NixPathInfoItem, signature: &str) -> OfficialEvidence {
-    OfficialEvidence {
+fn proof(item: &NixPathInfoItem, signature: &str) -> Option<OfficialEvidence> {
+    OfficialEvidence::try_from(OfficialEvidenceFields {
         store_path: item.path.clone(),
         nar_hash: item.nar_hash.clone(),
         nar_size: item.nar_size,
         references: item.normalized_references(),
         signature: signature.to_owned(),
-    }
+    })
+    .ok()
 }
 
 /// 本地证明只取自 Store 已有的签名，不发送任何外部请求。
 pub(crate) fn local(item: &NixPathInfoItem, expected: &str) -> Option<OfficialEvidence> {
-    Some(proof(item, official_signature(expected, &item.signatures)?))
+    proof(item, official_signature(expected, &item.signatures)?)
 }
 
 /// 同名签名无法用于免传时，区分本机没有官方签名和已有签名验签失败。
@@ -206,13 +212,14 @@ async fn query(item: &NixPathInfoItem, key: &str, base: &str) -> Option<Official
     let info = fetch(&client, base, &hash).await?;
     let evidence = verified(&info, &hash).ok()?;
     if evidence.verify()?.1 == expected {
-        return Some(proof(item, &evidence.signature));
+        return proof(item, &evidence.signature);
     }
     Some(evidence)
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::nix::filter::NixPathInfoFields;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
     use super::*;
@@ -222,7 +229,7 @@ mod tests {
 
     fn candidate() -> NixPathInfoItem {
         let info = NarInfo::parse(BUN).unwrap();
-        NixPathInfoItem {
+        NixPathInfoItem::try_from(NixPathInfoFields {
             path: info.store_path.clone(),
             nar_hash: info.nar_hash.clone(),
             nar_size: info.nar_size,
@@ -233,7 +240,8 @@ mod tests {
                 .collect(),
             signatures: vec![format!("third-party:{}", STANDARD.encode([0; 64]))],
             ..Default::default()
-        }
+        })
+        .unwrap()
     }
 
     #[tokio::test]
@@ -246,14 +254,15 @@ mod tests {
         let item = candidate();
         let proof = query(&item, "owner:public", &server.uri()).await.unwrap();
         assert_eq!(proof.verify().unwrap().1, content(&item).unwrap());
-        let mut other = item.clone();
+        let mut other = item.clone().into_fields();
         other.nar_size += 1;
+        let other = NixPathInfoItem::try_from(other).unwrap();
         let conflict = query(&other, "owner:public", &server.uri()).await.unwrap();
         assert_ne!(conflict.verify().unwrap().1, content(&other).unwrap());
         let mut known = item;
-        known.signatures = vec![proof.signature];
+        known.set_signatures(vec![proof.signature.clone()]);
         assert!(query(&known, "owner:public", &server.uri()).await.is_some());
-        known.signatures.clear();
+        known.set_signatures(vec![]);
         assert!(query(&known, "owner:public", &server.uri()).await.is_none());
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 2);

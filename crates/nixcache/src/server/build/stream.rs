@@ -1,4 +1,6 @@
 //! 将后台核实的裁定和实际上传分开保留在本轮内存中。磁盘明细不能授权路径。
+use crate::nix::diagnostic::Decision;
+use crate::server::ServerCause;
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
@@ -15,7 +17,7 @@ use tokio::{
 };
 
 use super::{
-    AuthorizedOutput, BuildSession, ProxyError,
+    AuthorizedOutput, BuildError, ProxyError,
     graph::Role,
     now,
     upload::{
@@ -66,9 +68,9 @@ struct Record {
 }
 
 fn append(file: &mut File, data: &impl Serialize) -> Result<(), ProxyError> {
-    let mut line = to_vec(data).map_err(|_| BuildSession)?;
+    let mut line = to_vec(data)?;
     line.push(b'\n');
-    file.write_all(&line).map_err(|_| BuildSession)
+    file.write_all(&line).map_err(ProxyError::Io)
 }
 
 async fn record(mut entries: Receiver<Record>, mut file: File) -> Result<Summary, ProxyError> {
@@ -106,28 +108,31 @@ pub(super) async fn consume(
             append(&mut report, &event)?;
             // 复用登记与官方证明一般无需传输正文，不能让大 NAR 的排队拖延本机已有的证明。
             let (name, queue) = if event.official || event.covered {
-                ("proof", &proof)
+                (ServerCause::Proof, &proof)
             } else {
                 match ArchiveSize::of(&event.item) {
-                    Large => ("large", &large),
-                    Small => ("small", &small),
+                    Large => (ServerCause::Large, &large),
+                    Small => (ServerCause::Small, &small),
                 }
             };
             // 任何一类排满都只把该路径留给收尾。仍记录来源，不能阻塞其他有空位的队列。
             match queue.try_send(event) {
                 Ok(()) => {}
-                Err(TrySendError::Closed(_)) => return Err(BuildSession),
+                Err(TrySendError::Closed(_)) => return Err(BuildError::RecordClosed.into()),
                 Err(TrySendError::Full(event)) => {
                     // 排队失败并未消耗导出次数。收尾仍按原预算核实该路径。
                     uploader.failures.record(
                         ExportPhase::Background,
                         0,
-                        "defer",
+                        Decision::Defer,
                         Cause::queue_full(name),
                         &event.item.path,
                     );
                     let deferred = outcome(event, now()?, Err(Failure::Retry))?;
-                    overflow.send(deferred).await.map_err(|_| BuildSession)?;
+                    overflow
+                        .send(deferred)
+                        .await
+                        .map_err(|_| BuildError::RecordClosed)?;
                 }
             }
         }
@@ -154,7 +159,9 @@ async fn upload(
         .map(|event| prepare(event, uploader))
         .buffer_unordered(concurrency);
     while let Some(result) = uploads.next().await {
-        done.send(result?).await.map_err(|_| BuildSession)?;
+        done.send(result?)
+            .await
+            .map_err(|_| BuildError::RecordClosed)?;
     }
     Ok(())
 }
@@ -188,13 +195,16 @@ fn outcome(
             }
             Outcome::Prepared
         }
-        Ok(_) => Outcome::Official,
+        Ok(Prepared {
+            candidate: Candidate::Official { .. },
+            ..
+        }) => Outcome::Official,
         Err(Failure::Retry) => Outcome::Deferred,
         Err(Failure::Reject) => Outcome::Rejected,
     };
     Ok(Record {
         built: event.built,
-        path: event.item.path,
+        path: event.item.path.clone(),
         observed_at_ms: event.observed_at_ms,
         covered: event.covered,
         started_at_ms,

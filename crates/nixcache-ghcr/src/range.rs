@@ -1,4 +1,5 @@
 // 只转发单段范围和相关的条件请求头。认证头由注册表客户端重新生成。
+use crate::error::DescriptorError;
 use crate::{OciError, parse_content_length};
 use http::{
     HeaderMap,
@@ -19,7 +20,7 @@ pub fn range_headers(request: &HeaderMap) -> HeaderMap {
 pub fn validate_partial(request: &HeaderMap, response: &HeaderMap) -> Result<(), OciError> {
     let bad = || OciError::InvalidDescriptor {
         target: "Content-Range".into(),
-        details: "range or length mismatch".into(),
+        details: DescriptorError::Range,
     };
     let parse = |s: &str| s.parse::<u64>().map_err(|_| bad());
     let (left, right) = request

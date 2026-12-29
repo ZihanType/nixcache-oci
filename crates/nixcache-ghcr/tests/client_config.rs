@@ -3,17 +3,34 @@ use std::{fs, path::Path, time::Duration};
 
 use bytes::Bytes;
 use http::HeaderMap;
+use nixcache_core::json::from_str;
 use nixcache_core::{CacheIndexRoot, UploadLedger};
+use nixcache_ghcr::OciImageManifest;
 use nixcache_ghcr::{
     ContentDigest, GhcrConfig, OciClient, OciError, OciTransport, ReqwestTransport,
     create_tokio_reqwest_client,
 };
-use serde_json::{Value, from_str};
+use serde::{Deserialize, de::DeserializeOwned};
 use tempfile::tempdir;
 use time::UtcDateTime;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
-fn events(path: &Path) -> Vec<Value> {
+#[derive(Deserialize)]
+#[serde(tag = "event", rename_all = "lowercase")]
+enum Upload {
+    Journal,
+    Begin { object: Option<ContentDigest> },
+    End { body_bytes: usize },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum Operation {
+    Write,
+    Wait { retry: bool },
+}
+
+fn events<T: DeserializeOwned>(path: &Path) -> Vec<T> {
     fs::read_to_string(path)
         .unwrap()
         .lines()
@@ -60,16 +77,15 @@ async fn clients_isolate_upload_identities_and_remote_events_while_clones_share_
     for (name, private_metrics) in [("private", true), ("public", false)] {
         let uploads = events(&dir.path().join(format!("{name}.uploads")));
         assert_eq!(uploads.len(), 3);
-        assert_eq!(
-            uploads[1]["object"].as_str(),
-            private_metrics.then_some(digest.as_str())
+        assert!(matches!(&uploads[0], Upload::Journal));
+        assert!(
+            matches!(&uploads[1],Upload::Begin{object} if object.as_ref()==private_metrics.then_some(&digest))
         );
-        assert_eq!(uploads[2]["body_bytes"], body.len());
+        assert!(matches!(uploads[2],Upload::End{body_bytes} if body_bytes==body.len()));
         let operations = events(&dir.path().join(format!("{name}.operations")));
-        assert_eq!(operations.len(), 2);
-        assert_eq!(operations[0]["kind"], "write");
-        assert_eq!(operations[1]["kind"], "wait");
-        assert_eq!(operations[1]["retry"], private_metrics);
+        assert!(
+            matches!(operations.as_slice(), [Operation::Write,Operation::Wait{retry}] if *retry==private_metrics)
+        );
     }
 }
 
@@ -81,8 +97,8 @@ async fn source_applies_only_to_run_metadata_and_never_selects_the_cache_target(
         .mount(&server)
         .await;
     let host = server.address().to_string();
-    let root = CacheIndexRoot::new("org/cache", &host);
-    let ledger = UploadLedger::new("org/cache".into(), host.clone(), UtcDateTime::now());
+    let root = CacheIndexRoot::new("org/cache", &host).unwrap();
+    let ledger = UploadLedger::new("org/cache".into(), host.clone(), UtcDateTime::now()).unwrap();
     let mut markers = Vec::new();
     for source in [Some("Team/Workflow"), None] {
         let config = GhcrConfig {
@@ -96,10 +112,14 @@ async fn source_applies_only_to_run_metadata_and_never_selects_the_cache_target(
             .prepare("cache-index", &root, &layer)
             .await
             .unwrap();
-        let manifest: Value = from_str(&body).unwrap();
+        let manifest: OciImageManifest = from_str(&body).unwrap();
         let expected = source.map(|name| format!("https://github.com/{name}"));
         assert_eq!(
-            manifest["annotations"]["org.opencontainers.image.source"].as_str(),
+            manifest
+                .annotations
+                .as_ref()
+                .and_then(|notes| notes.get("org.opencontainers.image.source"))
+                .map(String::as_str),
             expected.as_deref(),
         );
         markers.push(client.manifests().initial_marker_digest().unwrap());

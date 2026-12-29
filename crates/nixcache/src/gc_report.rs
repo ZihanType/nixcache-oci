@@ -7,17 +7,16 @@ use std::{
     path::Path,
 };
 
-use serde_json::Value;
+use nixcache_core::NarDigest;
+use serde::Serialize;
+use serde_json::to_string;
 
 use crate::cli::GcReportFormat;
-
-// 摘要保留前 200 条明细，完整事件写入附件，避免超过 Actions 每步 Summary 的容量。
-const SUMMARY_ROWS: usize = 200;
 
 pub(crate) struct GcReport {
     human: bool,
     file: Option<File>,
-    events: Vec<Value>,
+    events: Vec<Event>,
     audit_failed: bool,
 }
 
@@ -32,9 +31,14 @@ impl GcReport {
         })
     }
 
-    pub(crate) fn emit(&mut self, event: Value) {
+    pub(crate) fn emit(&mut self, event: Event) {
+        let line = event.line();
+        if line.is_err() {
+            self.audit_failed = true;
+        }
         if let Some(file) = &mut self.file
-            && writeln!(file, "{event}")
+            && let Ok(line) = &line
+            && writeln!(file, "{line}")
                 .and_then(|()| file.flush())
                 .is_err()
         {
@@ -44,8 +48,8 @@ impl GcReport {
             for line in human_lines(&event) {
                 let _ = writeln!(stdout().lock(), "{line}");
             }
-        } else {
-            let _ = writeln!(stdout().lock(), "{event}");
+        } else if let Ok(line) = line {
+            let _ = writeln!(stdout().lock(), "{line}");
         }
         self.events.push(event);
     }
@@ -92,38 +96,115 @@ pub(crate) fn format_size(bytes: u64) -> String {
     format!("{value:.precision$} {}", units[unit])
 }
 
-fn count(value: &Value, key: &str) -> u64 {
-    value[key].as_u64().unwrap_or(0)
-}
-fn text<'a>(value: &'a Value, key: &str) -> &'a str {
-    value[key].as_str().unwrap_or("未知")
-}
-fn rows<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
-    value[key].as_array().into_iter().flatten()
-}
-fn size(value: &Value, key: &str) -> String {
-    value[key]
-        .as_u64()
-        .map(format_size)
-        .unwrap_or_else(|| "未知".into())
-}
 fn safe(value: &str) -> String {
     value.replace(['\n', '\r', '\t'], " ")
 }
-fn markdown(value: &str) -> String {
-    safe(value)
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('|', "&#124;")
-        .replace('`', "&#96;")
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExpiredPath {
+    pub store_path: String,
+    pub nar_digest: NarDigest,
+    pub stored_bytes: Option<u64>,
+    pub shared: bool,
 }
 
-fn unique_size<'a>(items: impl Iterator<Item = &'a Value>) -> String {
-    let mut sizes = HashMap::new();
-    for item in items {
-        sizes.insert(text(item, "narDigest"), item["storedBytes"].as_u64());
+#[derive(Clone, Copy, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Status {
+    AlreadyAbsent,
+    Deleted,
+}
+
+#[derive(Serialize)]
+#[serde(
+    tag = "event",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum Event {
+    Started {
+        retention_days: u64,
+        snapshot_retention_days: u64,
+        dry_run: bool,
+    },
+    IndexCommitted {
+        expired_entries: usize,
+    },
+    NarResult {
+        status: Status,
+        nar_digest: NarDigest,
+        manifest_digest: NarDigest,
+        stored_bytes: u64,
+        store_paths: Vec<String>,
+    },
+    SnapshotResult {
+        status: Status,
+        manifest_digest: NarDigest,
+    },
+    #[serde(untagged)]
+    Plan {
+        retention_days: u64,
+        snapshot_retention_days: u64,
+        dry_run: bool,
+        expired_paths: Vec<ExpiredPath>,
+        candidate_nar_versions: usize,
+        eligible_compressed_bytes: u64,
+        candidate_snapshots: usize,
+        max_deletions: usize,
+    },
+    #[serde(untagged)]
+    Finished {
+        deleted_nar_versions: usize,
+        already_absent_nar_versions: usize,
+        pending_nar_versions: usize,
+        deleted_stored_bytes: u64,
+        deleted_snapshots: usize,
+        pending_snapshots: usize,
+    },
+}
+
+impl Event {
+    fn line(&self) -> Result<String, serde_json::Error> {
+        // 计划数量从明细派生，避免审计附件和终端显示不同的条数。
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Plan<'a> {
+            #[serde(flatten)]
+            event: &'a Event,
+            policy: &'static str,
+            expired_entries: usize,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Finished<'a> {
+            #[serde(flatten)]
+            event: &'a Event,
+            physical_space_reclamation: &'static str,
+        }
+        match self {
+            Self::Plan { expired_paths, .. } => to_string(&Plan {
+                event: self,
+                policy: "last-uploaded",
+                expired_entries: expired_paths.len(),
+            }),
+            Self::Finished { .. } => to_string(&Finished {
+                event: self,
+                physical_space_reclamation: "registry-controlled",
+            }),
+            Self::Started { .. }
+            | Self::IndexCommitted { .. }
+            | Self::NarResult { .. }
+            | Self::SnapshotResult { .. } => to_string(self),
+        }
     }
+}
+
+fn size(value: Option<u64>) -> String {
+    value.map(format_size).unwrap_or_else(|| "未知".into())
+}
+
+fn unique_size<'a>(items: impl Iterator<Item = (&'a NarDigest, Option<u64>)>) -> String {
+    let sizes: HashMap<_, _> = items.collect();
     let known = sizes.values().flatten().copied().sum();
     if sizes.values().any(Option::is_none) {
         format!("至少 {}（部分未知）", format_size(known))
@@ -132,102 +213,112 @@ fn unique_size<'a>(items: impl Iterator<Item = &'a Value>) -> String {
     }
 }
 
-fn human_lines(event: &Value) -> Vec<String> {
+fn archive(row: &ExpiredPath) -> (&NarDigest, Option<u64>) {
+    (&row.nar_digest, row.stored_bytes)
+}
+
+fn human_lines(event: &Event) -> Vec<String> {
     let mut lines = Vec::new();
-    match event["event"].as_str() {
-        Some("started") => lines.push(format!(
-            "[GC] 产物保留 {} 天，历史快照保留 {} 天，{}",
-            count(event, "retentionDays"),
-            count(event, "snapshotRetentionDays"),
-            if event["dryRun"] == true {
+    match event {
+        Event::Started {
+            retention_days,
+            snapshot_retention_days,
+            dry_run,
+        } => lines.push(format!(
+            "[GC] 产物保留 {retention_days} 天，历史快照保留 {snapshot_retention_days} 天，{}",
+            if *dry_run {
                 "试运行"
             } else {
                 "正式执行"
             }
         )),
-        None if event["policy"] == "last-uploaded" => {
+        Event::Plan {
+            expired_paths,
+            candidate_nar_versions,
+            eligible_compressed_bytes,
+            max_deletions,
+            ..
+        } => {
             lines.push(format!(
                 "[GC] 计划退出索引：{} 条路径，涉及去重归档 {}",
-                count(event, "expiredEntries"),
-                unique_size(rows(event, "expiredPaths"))
+                expired_paths.len(),
+                unique_size(expired_paths.iter().map(archive))
             ));
-            for row in rows(event, "expiredPaths") {
+            for row in expired_paths {
                 lines.push(format!(
                     "  {} | 关联归档 {} | {} | {}",
-                    safe(text(row, "storePath")),
-                    size(row, "storedBytes"),
-                    safe(text(row, "narDigest")),
-                    if row["shared"] == true {
+                    safe(&row.store_path),
+                    size(row.stored_bytes),
+                    row.nar_digest,
+                    if row.shared {
                         "仍被保留条目共享"
                     } else {
                         "退出索引后待删除"
                     }
                 ));
             }
-            if count(event, "expiredEntries") == 0 {
+            if expired_paths.is_empty() {
                 lines.push("[GC] 无过期路径。".into());
             }
             lines.push(format!(
-                "[GC] 候选无引用 NAR：{} 个，记录的归档大小 {}；本轮上限 {} 个",
-                count(event, "candidateNarVersions"),
-                size(event, "eligibleCompressedBytes"),
-                count(event, "maxDeletions")
+                "[GC] 候选无引用 NAR：{candidate_nar_versions} 个，记录的归档大小 {}，本轮上限 {max_deletions} 个",
+                format_size(*eligible_compressed_bytes)
             ));
         }
-        Some("indexCommitted") => lines.push(format!(
-            "[GC] 索引提交完成：{} 条路径已退出。",
-            count(event, "expiredEntries")
+        Event::IndexCommitted { expired_entries } => lines.push(format!(
+            "[GC] 索引提交完成：{expired_entries} 条路径已退出。"
         )),
-        Some("narResult") => {
-            let status = match text(event, "status") {
-                "deleted" => "版本删除请求成功",
-                "already-absent" => "版本此前已不存在，本次不重复计算删除量",
-                _ => "结果未知",
+        Event::NarResult {
+            status,
+            nar_digest,
+            stored_bytes,
+            store_paths,
+            ..
+        } => {
+            let status = match status {
+                Status::Deleted => "版本删除请求成功",
+                Status::AlreadyAbsent => "版本此前已不存在，本次不重复计算删除量",
             };
             lines.push(format!(
-                "[GC] {} | {} | 记录的归档大小 {}",
-                safe(text(event, "narDigest")),
-                status,
-                size(event, "storedBytes")
+                "[GC] {nar_digest} | {status} | 记录的归档大小 {}",
+                format_size(*stored_bytes)
             ));
-            let mut found = false;
-            for path in rows(event, "storePaths").filter_map(Value::as_str) {
-                found = true;
+            for path in store_paths {
                 lines.push(format!("  关联路径：{}", safe(path)));
             }
-            if !found {
-                lines.push("  路径关联未知：旧待删记录或未发布孤立归档未记录路径。".into());
-            }
         }
-        None if event.get("deletedNarVersions").is_some() => {
+        Event::SnapshotResult { .. } => {}
+        Event::Finished {
+            deleted_nar_versions,
+            deleted_stored_bytes,
+            already_absent_nar_versions,
+            pending_nar_versions,
+            ..
+        } => {
             lines.push(format!(
-                "[GC] 已确认删除 NAR 版本：{} 个，对应归档 {}",
-                count(event, "deletedNarVersions"),
-                size(event, "deletedStoredBytes")
+                "[GC] 已确认删除 NAR 版本：{deleted_nar_versions} 个，对应归档 {}",
+                format_size(*deleted_stored_bytes)
             ));
             lines.push(format!(
-                "[GC] 此前已不存在：{} 个；待后续处理：{} 个",
-                count(event, "alreadyAbsentNarVersions"),
-                count(event, "pendingNarVersions")
+                "[GC] 此前已不存在：{already_absent_nar_versions} 个，待后续处理：{pending_nar_versions} 个"
             ));
-            lines.push("[GC] 归档按 GHCR 保存形式计量并去重；版本删除成功不等于物理空间立即释放，不含清单及服务端后台保留。".into());
+            lines.push("[GC] 归档按 GHCR 保存形式计量并去重，版本删除成功不等于物理空间立即释放，不含清单及服务端后台保留。".into());
         }
-        _ => {}
     }
     lines
 }
 
-fn render_summary(events: &[Value], success: bool) -> String {
+fn render_summary(events: &[Event], success: bool) -> String {
     let plan = events
         .iter()
-        .find(|event| event["policy"] == "last-uploaded");
+        .find(|event| matches!(event, Event::Plan { .. }));
     let result = events
         .iter()
-        .find(|event| event.get("deletedNarVersions").is_some());
+        .find(|event| matches!(event, Event::Finished { .. }));
     let committed = events
         .iter()
-        .any(|event| event["event"] == "indexCommitted");
-    let dry = plan.is_some_and(|event| event["dryRun"] == true);
+        .any(|event| matches!(event, Event::IndexCommitted { .. }));
+    let dry = matches!(plan, Some(Event::Plan { dry_run: true, .. }));
     let mut out = format!(
         "\n## GC 路径与归档回收\n\n状态：**{}**。\n\n",
         if !success {
@@ -238,21 +329,44 @@ fn render_summary(events: &[Value], success: bool) -> String {
             "完成"
         }
     );
-    let Some(plan) = plan else {
+    let Some(Event::Plan {
+        retention_days,
+        snapshot_retention_days,
+        expired_paths,
+        ..
+    }) = plan
+    else {
         out.push_str("尚未形成完整回收计划。\n");
         return out;
     };
     let deleted_requests: Vec<_> = events
         .iter()
-        .filter(|event| event["event"] == "narResult" && event["status"] == "deleted")
+        .filter_map(|event| {
+            if let Event::NarResult {
+                status: Status::Deleted,
+                nar_digest,
+                stored_bytes,
+                ..
+            } = event
+            {
+                Some((nar_digest, Some(*stored_bytes)))
+            } else {
+                None
+            }
+        })
         .collect();
-    let shared: Vec<_> = rows(plan, "expiredPaths")
-        .filter(|row| row["shared"] == true)
-        .collect();
+    let shared = expired_paths.iter().filter(|row| row.shared);
     out.push_str("|项目|结果|\n|---|---:|\n");
-    out.push_str(&format!("|产物保留期限|{} 天|\n|历史快照保留期限|{} 天|\n|{}路径|{} 条|\n|这些路径涉及的去重归档|{}|\n|其中仍被共享引用的归档|{}|\n", count(plan,"retentionDays"), count(plan,"snapshotRetentionDays"), if committed {"已退出索引的"} else {"计划退出索引的"}, count(plan,"expiredEntries"), unique_size(rows(plan,"expiredPaths")), unique_size(shared.into_iter())));
-    if let Some(result) = result {
-        out.push_str(&format!("|已确认删除 NAR 版本|{} 个|\n|对应归档存储大小|{}|\n|此前已不存在，本次不重复计算|{} 个|\n|待后续批次处理|{} 个|\n", count(result,"deletedNarVersions"), size(result,"deletedStoredBytes"), count(result,"alreadyAbsentNarVersions"), count(result,"pendingNarVersions")));
+    out.push_str(&format!("|产物保留期限|{} 天|\n|历史快照保留期限|{} 天|\n|{}路径|{} 条|\n|这些路径涉及的去重归档|{}|\n|其中仍被共享引用的归档|{}|\n", retention_days,snapshot_retention_days, if committed {"已退出索引的"} else {"计划退出索引的"}, expired_paths.len(), unique_size(expired_paths.iter().map(archive)), unique_size(shared.map(archive))));
+    if let Some(Event::Finished {
+        deleted_nar_versions,
+        deleted_stored_bytes,
+        already_absent_nar_versions,
+        pending_nar_versions,
+        ..
+    }) = result
+    {
+        out.push_str(&format!("|已确认删除 NAR 版本|{} 个|\n|对应归档存储大小|{}|\n|此前已不存在，本次不重复计算|{} 个|\n|待后续批次处理|{} 个|\n", deleted_nar_versions, format_size(*deleted_stored_bytes), already_absent_nar_versions,pending_nar_versions));
     } else if dry {
         out.push_str("|实际删除 NAR 版本|0 个|\n|本次归档删除量|0 KB|\n");
     } else {
@@ -262,51 +376,8 @@ fn render_summary(events: &[Value], success: bool) -> String {
             unique_size(deleted_requests.iter().copied())
         ));
     }
-    out.push_str("\n路径退出索引、NAR 版本删除和 GHCR 物理空间回收是三个不同结果。大小按 GHCR 保存形式、以内容摘要去重，KB/MB/GB 按 1024 进位；本报告不含清单及后台保留，不承诺即时释放空间。\n\n<details><summary>路径与归档明细（前 200 条，完整内容见 GC 报告附件及本步骤日志）</summary>\n\n|状态|路径或归档|归档存储大小|\n|---|---|---:|\n");
-    let mut shown = 0;
-    for row in rows(plan, "expiredPaths") {
-        if shown >= SUMMARY_ROWS {
-            break;
-        }
-        shown += 1;
-        out.push_str(&format!(
-            "|{}|`{}`|{}|\n",
-            if committed {
-                "已退出索引"
-            } else {
-                "计划退出索引"
-            },
-            markdown(text(row, "storePath")),
-            size(row, "storedBytes")
-        ));
-    }
-    for event in events.iter().filter(|event| event["event"] == "narResult") {
-        let status = match text(event, "status") {
-            "deleted" => "删除请求成功",
-            "already-absent" => "此前已不存在",
-            _ => "未知",
-        };
-        let paths: Vec<_> = rows(event, "storePaths")
-            .filter_map(Value::as_str)
-            .collect();
-        for path in if paths.is_empty() {
-            vec![text(event, "narDigest")]
-        } else {
-            paths
-        } {
-            if shown >= SUMMARY_ROWS {
-                break;
-            }
-            shown += 1;
-            out.push_str(&format!(
-                "|{}|`{}`|{}|\n",
-                status,
-                markdown(path),
-                size(event, "storedBytes")
-            ));
-        }
-    }
-    out.push_str("\n</details>\n");
+    // GitHub 步骤摘要只展示汇总。路径、归档摘要和清单摘要只写本地输出及审计附件。
+    out.push_str("\n路径退出索引、NAR 版本删除和 GHCR 物理空间回收是三个不同结果。大小按 GHCR 保存形式、以内容摘要去重，KB/MB/GB 按 1024 进位。本报告不含清单及后台保留，不承诺即时释放空间。\n");
     out
 }
 
@@ -314,9 +385,26 @@ fn render_summary(events: &[Value], success: bool) -> String {
 mod tests {
     use std::slice::from_ref;
 
-    use serde_json::json;
+    use super::*;
+    use nixcache_core::json::from_str;
+    use serde::Deserialize;
 
-    use super::{format_size, human_lines, render_summary};
+    fn digest(n: u64) -> NarDigest {
+        NarDigest::new_sha256(&format!("{n:064x}")).unwrap()
+    }
+
+    fn plan(expired_paths: Vec<ExpiredPath>, candidates: usize) -> Event {
+        Event::Plan {
+            retention_days: 3,
+            snapshot_retention_days: 7,
+            expired_paths,
+            candidate_nar_versions: candidates,
+            eligible_compressed_bytes: 0,
+            max_deletions: 100,
+            dry_run: false,
+            candidate_snapshots: 0,
+        }
+    }
 
     #[test]
     fn size_units_promote_after_rounding_and_never_use_raw_counts() {
@@ -333,9 +421,34 @@ mod tests {
 
     #[test]
     fn shared_paths_are_deduplicated_and_removed_paths_are_not_claimed_before_commit() {
-        let plan = json!({"policy":"last-uploaded","retentionDays":3,"snapshotRetentionDays":7,"expiredEntries":2,"expiredPaths":[{"storePath":"/nix/store/a","narDigest":"one","storedBytes":1024,"shared":true},{"storePath":"/nix/store/b","narDigest":"one","storedBytes":1024,"shared":true}],"candidateNarVersions":0,"eligibleCompressedBytes":0,"maxDeletions":100,"dryRun":false});
+        let plan = plan(
+            ["/nix/store/a", "/nix/store/b"]
+                .into_iter()
+                .map(|path| ExpiredPath {
+                    store_path: path.into(),
+                    nar_digest: digest(1),
+                    stored_bytes: Some(1024),
+                    shared: true,
+                })
+                .collect(),
+            0,
+        );
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Audit {
+            expired_entries: usize,
+            candidate_nar_versions: usize,
+        }
+        let audit: Audit = from_str(&plan.line().unwrap()).unwrap();
+        assert_eq!(
+            (audit.expired_entries, audit.candidate_nar_versions),
+            (2, 0)
+        );
         let summary = render_summary(from_ref(&plan), false);
         assert!(summary.contains("计划退出索引的"));
+        assert!(!summary.contains("/nix/store/"));
+        assert!(!summary.contains("sha256:"));
+        assert!(plan.line().unwrap().contains("/nix/store/"));
         assert!(summary.contains("|这些路径涉及的去重归档|1.00 KB|"));
         assert!(summary.contains("尚未确认"));
         assert!(!summary.contains("已退出索引的"));
@@ -347,8 +460,15 @@ mod tests {
         let summary = render_summary(
             &[
                 plan,
-                json!({"event":"indexCommitted"}),
-                json!({"deletedNarVersions":0,"deletedStoredBytes":0,"pendingNarVersions":0}),
+                Event::IndexCommitted { expired_entries: 2 },
+                Event::Finished {
+                    deleted_nar_versions: 0,
+                    deleted_stored_bytes: 0,
+                    pending_nar_versions: 0,
+                    deleted_snapshots: 0,
+                    pending_snapshots: 0,
+                    already_absent_nar_versions: 0,
+                },
             ],
             true,
         );
@@ -358,16 +478,24 @@ mod tests {
 
     #[test]
     fn absent_versions_and_partial_failures_never_fake_reclaimed_space() {
-        let plan = json!({"policy":"last-uploaded","retentionDays":3,"snapshotRetentionDays":7,"expiredEntries":0,"expiredPaths":[],"candidateNarVersions":2,"dryRun":false});
+        let result = |id, status, stored_bytes| Event::NarResult {
+            status,
+            nar_digest: digest(id),
+            manifest_digest: digest(id + 2),
+            stored_bytes,
+            store_paths: vec![format!("/nix/store/{id}")],
+        };
         let summary = render_summary(
             &[
-                plan,
-                json!({"event":"narResult","status":"deleted","narDigest":"one","storedBytes":1024}),
-                json!({"event":"narResult","status":"already-absent","narDigest":"two","storedBytes":4096}),
+                plan(Vec::new(), 2),
+                result(1, Status::Deleted, 1024),
+                result(2, Status::AlreadyAbsent, 4096),
             ],
             false,
         );
         assert!(summary.contains("未完整结束"));
+        assert!(!summary.contains("/nix/store/"));
+        assert!(!summary.contains("sha256:"));
         assert!(summary.contains("|已成功发出删除请求|1 个|"));
         assert!(summary.contains("|请求对应归档大小|1.00 KB|"));
         assert!(!summary.contains("5.00 KB"));

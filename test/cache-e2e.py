@@ -516,7 +516,7 @@ with TemporaryDirectory() as credentials, ThreadingHTTPServer(("127.0.0.1", 0), 
     owner = package["owner"]
     for wrong in (None, {**owner, "login": "another"}, {**owner, "type": "Organization"}):
         package["owner"] = wrong
-        assert "归属" in check(*delete, "--dry-run", success=False)
+        assert ("JSON 字段" if wrong is None else "归属") in check(*delete, "--dry-run", success=False)
         check("init", success=False)
         assert not writes
     package["owner"] = owner

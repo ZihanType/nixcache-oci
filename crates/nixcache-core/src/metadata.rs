@@ -1,21 +1,78 @@
 //! 构建回执、验收重试和私有或官方签名的核实依据。
-use std::slice;
+use std::{fmt::Display, ops::Deref, slice, str::FromStr};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    IndexEntry, StoreHash,
+    CoreError, EntryError, FrozenAt, IndexEntry, RunAttempt, RunId, StoreHash,
     signature::{OFFICIAL_KEY, fingerprint, verify_signature},
+    types::{valid_repository, valid_text, validate_nix_hash, validate_store_path_basename},
     validate_store_path,
 };
 
-#[derive(Clone, Deserialize, Serialize)]
+// 工作流计划与重试消息用十进制文本传递编号，避免 JavaScript 丢失精度。
+fn encode<S: Serializer>(value: &impl Display, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(value)
+}
+
+fn decode<'de, D: Deserializer<'de>, T: FromStr>(deserializer: D) -> Result<T, D::Error>
+where
+    T::Err: Display,
+{
+    String::deserialize(deserializer)?
+        .parse()
+        .map_err(Error::custom)
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(try_from = "BuildIdentityFields")]
+pub struct BuildIdentity(BuildIdentityFields);
+
+impl Deref for BuildIdentity {
+    type Target = BuildIdentityFields;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl TryFrom<BuildIdentityFields> for BuildIdentity {
+    type Error = CoreError;
+    fn try_from(fields: BuildIdentityFields) -> Result<Self, Self::Error> {
+        let invalid = |field| CoreError::InvalidEntry {
+            details: EntryError::Identity(field),
+        };
+        if !valid_repository(&fields.repo) {
+            return Err(invalid("repo"));
+        }
+        // 输入身份由 SHA-256 的小写十六进制文本表示。
+        if fields.input_hash.len() != 64
+            || !fields
+                .input_hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(invalid("input_hash"));
+        }
+        if fields
+            .source_ref
+            .as_deref()
+            .is_some_and(|value| !valid_text(value))
+        {
+            return Err(invalid("source_ref"));
+        }
+        Ok(Self(fields))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct BuildIdentity {
+pub struct BuildIdentityFields {
     pub repo: String,
-    pub run_id: String,
-    pub run_attempt: String,
+    #[serde(serialize_with = "encode", deserialize_with = "decode")]
+    pub run_id: RunId,
+    #[serde(serialize_with = "encode", deserialize_with = "decode")]
+    pub run_attempt: RunAttempt,
     pub input_hash: String,
     pub source_ref: Option<String>,
 }
@@ -24,10 +81,13 @@ pub struct BuildIdentity {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SnapshotRetry {
-    pub run: String,
-    pub attempt: String,
-    pub round: String,
-    pub frozen_at: i64,
+    #[serde(serialize_with = "encode", deserialize_with = "decode")]
+    pub run: RunId,
+    #[serde(serialize_with = "encode", deserialize_with = "decode")]
+    pub attempt: RunAttempt,
+    #[serde(serialize_with = "encode", deserialize_with = "decode")]
+    pub round: RunAttempt,
+    pub frozen_at: FrozenAt,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -65,8 +125,41 @@ pub fn verified_content(entry: &IndexEntry, key: &str) -> Option<(StoreHash, Str
 
 /// 官方签名覆盖的完整材料。使用固定公钥验签，验收可在离线环境复验。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "OfficialEvidenceFields")]
+pub struct OfficialEvidence(OfficialEvidenceFields);
+
+impl Deref for OfficialEvidence {
+    type Target = OfficialEvidenceFields;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl TryFrom<OfficialEvidenceFields> for OfficialEvidence {
+    type Error = CoreError;
+    fn try_from(fields: OfficialEvidenceFields) -> Result<Self, Self::Error> {
+        validate_store_path(&fields.store_path)?;
+        validate_nix_hash(&fields.nar_hash)?;
+        if fields.nar_size == 0 {
+            return Err(CoreError::InvalidEntry {
+                details: EntryError::Size("NarSize"),
+            });
+        }
+        for reference in &fields.references {
+            validate_store_path_basename(reference)?;
+        }
+        if !valid_text(&fields.signature) {
+            return Err(CoreError::InvalidEntry {
+                details: EntryError::Text("Sig"),
+            });
+        }
+        Ok(Self(fields))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct OfficialEvidence {
+pub struct OfficialEvidenceFields {
     pub store_path: String,
     pub nar_hash: String,
     pub nar_size: u64,

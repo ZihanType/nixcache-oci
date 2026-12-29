@@ -10,12 +10,56 @@ use std::{
 
 use futures_util::{Stream, StreamExt, TryStreamExt};
 use nixcache_ghcr::{MetadataCacheStats, OciTransport};
-use serde_json::json;
+use serde::Serialize;
+use serde_json::to_string;
 use tokio::time::{MissedTickBehavior, interval};
 
 // 每百项报告一次，并每 15 秒报告当前数量，兼顾日志体积和慢请求时的可见性。
 const REPORT_BATCH: usize = 100;
 const HEARTBEAT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy)]
+enum Status {
+    Started,
+    Running,
+    Completed,
+    Failed,
+}
+
+impl Status {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Started => "开始",
+            Self::Running => "进行中",
+            Self::Completed => "完成",
+            Self::Failed => "失败",
+        }
+    }
+}
+
+// 字段与 actions/progress.mjs 的公开进度白名单一致。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProgressEvent<'a> {
+    prefix: &'static str,
+    stage: &'a str,
+    status: &'static str,
+    finished: usize,
+    total: usize,
+    ms: u128,
+    hits: u64,
+    misses: u64,
+    invalid: u64,
+    stored: u64,
+    write_errors: u64,
+    get: u64,
+    head: u64,
+    writes: u64,
+    deletes: u64,
+    retries: u64,
+    retry_ms: u64,
+    wait_ms: u64,
+}
 
 #[derive(Default)]
 pub(crate) struct Progress {
@@ -59,9 +103,9 @@ impl Progress {
         self.sample.as_ref().and_then(|sample| sample())
     }
 
-    fn report(&self, stage: &Stage<'_>, status: &str) {
+    fn report(&self, stage: &Stage<'_>, status: Status) {
         let mut line = stage.line(status);
-        if matches!(status, "完成" | "失败")
+        if matches!(status, Status::Completed | Status::Failed)
             && let Some((before, after)) = stage.baseline.zip(self.stats())
         {
             let delta = after.since(before);
@@ -69,18 +113,31 @@ impl Progress {
             if let Some(path) = &self.file
                 && let Ok(mut out) = OpenOptions::new().append(true).open(path)
             {
-                let event = json!({
-                    "prefix": self.prefix, "stage": stage.label, "status": status,
-                    "finished": stage.completed, "total": stage.total,
-                    "ms": stage.started.elapsed().as_millis(),
-                    "hits": delta.hits, "misses": delta.misses, "invalid":delta.invalid,
-                    "stored":delta.stored, "writeErrors":delta.write_errors,
-                    "get":delta.get_requests, "head":delta.head_requests,
-                    "writes":delta.write_requests, "deletes":delta.delete_requests,
-                    "retries":delta.retries, "retryMs":delta.retry_wait_millis,
-                    "waitMs":delta.requested_wait_millis.saturating_sub(delta.retry_wait_millis)
-                });
-                let _ = writeln!(out, "{event}");
+                let event = ProgressEvent {
+                    prefix: self.prefix,
+                    stage: stage.label,
+                    status: status.label(),
+                    finished: stage.completed,
+                    total: stage.total,
+                    ms: stage.started.elapsed().as_millis(),
+                    hits: delta.hits,
+                    misses: delta.misses,
+                    invalid: delta.invalid,
+                    stored: delta.stored,
+                    write_errors: delta.write_errors,
+                    get: delta.get_requests,
+                    head: delta.head_requests,
+                    writes: delta.write_requests,
+                    deletes: delta.delete_requests,
+                    retries: delta.retries,
+                    retry_ms: delta.retry_wait_millis,
+                    wait_ms: delta
+                        .requested_wait_millis
+                        .saturating_sub(delta.retry_wait_millis),
+                };
+                if let Ok(line) = to_string(&event) {
+                    let _ = writeln!(out, "{line}");
+                }
             }
             line.push_str(&format!(
                 " | 缓存命中 {}，未命中 {}（无效 {}），写入 {}，写入失败 {} | 调用 GET {} / HEAD {} / 写入 {} / DELETE {} | 重试 {} 次，退避 {:.3} 秒，其他显式等待 {:.3} 秒",
@@ -111,7 +168,7 @@ impl Progress {
             return operation.await;
         }
         let mut stage = Stage::new(label, 1, self.stats());
-        self.report(&stage, "开始");
+        self.report(&stage, Status::Started);
         let mut heartbeat = interval(HEARTBEAT);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
         heartbeat.tick().await;
@@ -121,13 +178,13 @@ impl Progress {
                 result = &mut operation => {
                     if result.is_ok() {
                         stage.completed = 1;
-                        self.report(&stage, "完成");
+                        self.report(&stage, Status::Completed);
                     } else {
-                        self.report(&stage, "失败");
+                        self.report(&stage, Status::Failed);
                     }
                     return result;
                 }
-                _ = heartbeat.tick() => self.report(&stage, "进行中"),
+                _ = heartbeat.tick() => self.report(&stage, Status::Running),
             }
         }
     }
@@ -152,7 +209,7 @@ impl Progress {
             return items.try_collect().await;
         }
         let mut stage = Stage::new(label, total, self.stats());
-        self.report(&stage, "开始");
+        self.report(&stage, Status::Started);
         let mut heartbeat = interval(period);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
         heartbeat.tick().await;
@@ -165,19 +222,19 @@ impl Progress {
                         results.push(value);
                         stage.completed += 1;
                         if stage.completed.is_multiple_of(REPORT_BATCH) && stage.completed < total {
-                            self.report(&stage, "进行中");
+                            self.report(&stage, Status::Running);
                         }
                     }
                     Some(Err(error)) => {
-                        self.report(&stage, "失败");
+                        self.report(&stage, Status::Failed);
                         return Err(error);
                     }
                     None => {
-                        self.report(&stage, "完成");
+                        self.report(&stage, Status::Completed);
                         return Ok(results);
                     }
                 },
-                _ = heartbeat.tick() => self.report(&stage, "进行中"),
+                _ = heartbeat.tick() => self.report(&stage, Status::Running),
             }
         }
     }
@@ -202,7 +259,7 @@ impl<'a> Stage<'a> {
         }
     }
 
-    fn line(&self, status: &str) -> String {
+    fn line(&self, status: Status) -> String {
         let ratio = if self.total == 0 {
             "无待处理项".to_string()
         } else {
@@ -214,7 +271,7 @@ impl<'a> Stage<'a> {
             self.completed,
             self.total,
             ratio,
-            status,
+            status.label(),
             self.started.elapsed().as_secs_f64()
         )
     }
@@ -222,6 +279,14 @@ impl<'a> Stage<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[derive(Debug, PartialEq, Eq, thiserror::Error)]
+    enum TestFailure {
+        #[error("原始错误")]
+        Operation,
+        #[error("原始请求错误")]
+        Request,
+    }
+
     use std::{
         io::{self, Write},
         sync::{
@@ -290,9 +355,13 @@ mod tests {
         let output = Output::default();
         let progress = Progress::with_writer(output.clone());
         let result = progress
-            .collect("NAR 清单", 3, stream::iter([Ok(1), Err("原始错误")]))
+            .collect(
+                "NAR 清单",
+                3,
+                stream::iter([Ok(1), Err(TestFailure::Operation)]),
+            )
             .await;
-        assert_eq!(result, Err("原始错误"));
+        assert_eq!(result, Err(TestFailure::Operation));
         let text = output.text();
         assert!(text.contains("1/3（33.3%），失败"));
         assert!(!text.contains("完成"));
@@ -318,9 +387,11 @@ mod tests {
         );
         assert_eq!(
             progress
-                .wait("失败提交", async { Err::<(), _>("原始错误") })
+                .wait("失败提交", async {
+                    Err::<(), _>(TestFailure::Operation)
+                })
                 .await,
-            Err("原始错误")
+            Err(TestFailure::Operation)
         );
     }
 
@@ -372,10 +443,10 @@ mod tests {
                 counters.retries += 1;
                 counters.retry_wait_millis += 250;
                 counters.requested_wait_millis += 1250;
-                Err::<(), _>("原始请求错误")
+                Err::<(), _>(TestFailure::Request)
             })
             .await;
-        assert_eq!(result, Err("原始请求错误"));
+        assert_eq!(result, Err(TestFailure::Request));
         let text = output.text();
         assert!(text.contains("失败"));
         assert!(text.contains("缓存命中 3，未命中 1（无效 1）"));

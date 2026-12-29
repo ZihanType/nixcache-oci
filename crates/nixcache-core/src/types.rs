@@ -1,23 +1,42 @@
 use std::{
-    borrow::Borrow, collections::HashMap, convert::Infallible, env, fmt, marker::PhantomData,
-    ops::Deref, str::FromStr,
+    borrow::Borrow,
+    collections::{HashMap, HashSet},
+    env, fmt,
+    ops::Deref,
+    str::FromStr,
 };
 
-use serde::{
-    Deserialize, Deserializer, Serialize, Serializer,
-    de::{Error as DeError, MapAccess, Visitor, value::MapAccessDeserializer},
-};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeError};
 use strum::{EnumIter, IntoEnumIterator, VariantArray};
 use time::UtcDateTime;
 
 use crate::{
-    error::{CoreError, TypeError},
+    EntryError, IndexError, OriginMetadata, ReceiptError, ShardError,
+    error::{CoreError, LimitTarget, TypeError, checked},
+    maps::unique_hash,
     sharding::{
         calculate_shard_id, compute_merkle_root, compute_shard_merkle_hash, shard_id_to_prefix,
     },
-    signature::fingerprint,
+    signature::{fingerprint, nix32},
     timestamp,
 };
+
+// 只提供字段的不可变借用。构造、反序列化和受控修改均须通过相同的约束。
+macro_rules! readonly {
+    ($name:ident, $fields:ident) => {
+        #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+        #[serde(transparent)]
+        pub struct $name($fields);
+
+        impl Deref for $name {
+            type Target = $fields;
+
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+    };
+}
 
 pub const SCHEMA_VERSION_V10: u32 = 10;
 pub const RECEIPT_VERSION: u32 = 10;
@@ -36,23 +55,15 @@ pub struct StoreHash(String);
 
 impl StoreHash {
     pub fn parse(s: &str) -> Result<Self, TypeError> {
-        let trimmed = s.trim();
-        if trimmed.len() != 32 {
-            return Err(TypeError::StoreHashInvalidLength {
-                actual: trimmed.len(),
-            });
+        if s.len() != 32 {
+            return Err(TypeError::StoreHashInvalidLength { actual: s.len() });
         }
-        for (index, c) in trimmed.chars().enumerate() {
+        for (index, c) in s.chars().enumerate() {
             if !matches!(c, '0'..='9' | 'a'..='d' | 'f'..='n' | 'p'..='s' | 'v'..='z') {
                 return Err(TypeError::StoreHashInvalidChar { char: c, index });
             }
         }
-        Ok(Self(trimmed.to_string()))
-    }
-
-    /// 不做合法性校验直接构造 StoreHash (仅限受信任的内部或测试场景)
-    pub fn new_unchecked(s: impl Into<String>) -> Self {
-        Self(s.into())
+        Ok(Self(s.to_string()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -137,26 +148,13 @@ impl<'de> Deserialize<'de> for StoreHash {
     }
 }
 
-impl Default for StoreHash {
-    fn default() -> Self {
-        Self("00000000000000000000000000000000".to_string())
-    }
-}
-
 /// OCI 内容寻址散列值 (例如: `sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0`)
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NarDigest(String);
 
-impl Default for NarDigest {
-    fn default() -> Self {
-        Self("sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string())
-    }
-}
-
 impl NarDigest {
     pub fn parse(s: &str) -> Result<Self, TypeError> {
-        let trimmed = s.trim();
-        let Some((algo, hex)) = trimmed.split_once(':') else {
+        let Some((algo, hex)) = s.split_once(':') else {
             return Err(TypeError::NarDigestMissingPrefix { raw: s.to_string() });
         };
         if algo != "sha256" {
@@ -176,7 +174,7 @@ impl NarDigest {
     }
 
     pub fn new_sha256(hex: &str) -> Result<Self, TypeError> {
-        Self::parse(&format!("sha256:{}", hex.trim()))
+        Self::parse(&format!("sha256:{}", hex))
     }
 
     pub fn as_str(&self) -> &str {
@@ -258,11 +256,8 @@ impl<'de> Deserialize<'de> for NarDigest {
 }
 
 /// 系统架构强类型
-#[derive(
-    Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default, EnumIter, VariantArray,
-)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, EnumIter, VariantArray)]
 pub enum SystemArch {
-    #[default]
     X86_64Linux,
     Aarch64Linux,
     X86_64Darwin,
@@ -280,21 +275,14 @@ pub enum SystemArch {
     Powerpc64leLinux,
     S390xLinux,
     Wasm32Wasi,
-    Unknown,
 }
 
 impl SystemArch {
     /// 所有支持的系统架构静态变体列表
     pub const VARIANTS: &'static [Self] = <Self as VariantArray>::VARIANTS;
 
-    /// 返回所有标准系统架构迭代器 (排除 Unknown)
     pub fn all() -> impl Iterator<Item = Self> {
-        <Self as IntoEnumIterator>::iter().filter(|s| *s != Self::Unknown)
-    }
-
-    /// 是否为已知支持的架构
-    pub const fn is_known(&self) -> bool {
-        !matches!(self, Self::Unknown)
+        <Self as IntoEnumIterator>::iter()
     }
 
     /// 获取 Nix 标准架构字符串
@@ -317,7 +305,6 @@ impl SystemArch {
             Self::Powerpc64leLinux => "powerpc64le-linux",
             Self::S390xLinux => "s390x-linux",
             Self::Wasm32Wasi => "wasm32-wasi",
-            Self::Unknown => "unknown",
         }
     }
 
@@ -343,17 +330,20 @@ impl SystemArch {
             Self::Powerpc64leLinux => ("linux", "ppc64le", None),
             Self::S390xLinux => ("linux", "s390x", None),
             Self::Wasm32Wasi => ("wasip1", "wasm", None),
-            Self::Unknown => ("unknown", "unknown", None),
         }
     }
 
     /// 从 OCI Platform 属性构建 SystemArch
-    pub fn from_oci(os: &str, architecture: &str, variant: Option<&str>) -> Self {
+    pub fn from_oci(
+        os: &str,
+        architecture: &str,
+        variant: Option<&str>,
+    ) -> Result<Self, TypeError> {
         let os = os.trim().to_ascii_lowercase();
         let arch = architecture.trim().to_ascii_lowercase();
         let variant = variant.map(|v| v.trim().to_ascii_lowercase());
 
-        match (os.as_str(), arch.as_str(), variant.as_deref()) {
+        Ok(match (os.as_str(), arch.as_str(), variant.as_deref()) {
             ("linux", "amd64" | "x86_64", _) => Self::X86_64Linux,
             ("linux", "arm64" | "aarch64", _) => Self::Aarch64Linux,
             ("darwin", "amd64" | "x86_64", _) => Self::X86_64Darwin,
@@ -371,32 +361,27 @@ impl SystemArch {
             ("linux", "ppc64le" | "powerpc64le", _) => Self::Powerpc64leLinux,
             ("linux", "s390x", _) => Self::S390xLinux,
             ("wasi" | "wasip1", "wasm" | "wasm32", _) => Self::Wasm32Wasi,
-            _ => Self::Unknown,
-        }
+            _ => {
+                return Err(TypeError::UnknownSystemArch {
+                    raw: format!("{os}/{arch}/{variant:?}"),
+                });
+            }
+        })
     }
 
-    /// 探测当前运行环境的系统架构 (基于运行时 OS/ARCH，零子进程开销)
-    pub fn detect_current() -> Self {
-        // Rust reports macOS as `macos`, while OCI platform metadata uses
-        // `darwin` for the same operating system.
-        let os = normalize_runtime_os(env::consts::OS);
-        let arch = env::consts::ARCH;
-        let detected = Self::from_oci(os, arch, None);
-        if detected.is_known() {
-            detected
-        } else {
-            Self::Unknown
-        }
+    /// Rust 用 macos，OCI 使用 darwin。未识别的平台不能进入发布流程。
+    pub fn detect_current() -> Result<Self, TypeError> {
+        Self::from_oci(
+            normalize_runtime_os(env::consts::OS),
+            env::consts::ARCH,
+            None,
+        )
     }
 
-    /// 严格解析系统架构字符串，若未知则返回 TypeError::UnknownSystemArch
     pub fn parse_strict(s: &str) -> Result<Self, TypeError> {
-        let arch = Self::from(s);
-        if arch.is_known() {
-            Ok(arch)
-        } else {
-            Err(TypeError::UnknownSystemArch { raw: s.to_string() })
-        }
+        Self::all()
+            .find(|arch| arch.as_str() == s)
+            .ok_or_else(|| TypeError::UnknownSystemArch { raw: s.to_owned() })
     }
 }
 
@@ -414,41 +399,26 @@ impl fmt::Display for SystemArch {
 }
 
 impl FromStr for SystemArch {
-    type Err = Infallible;
+    type Err = TypeError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(Self::from(s))
+        Self::parse_strict(s)
     }
 }
 
-impl From<&str> for SystemArch {
-    fn from(s: &str) -> Self {
-        match s.trim() {
-            "x86_64-linux" => Self::X86_64Linux,
-            "aarch64-linux" => Self::Aarch64Linux,
-            "x86_64-darwin" => Self::X86_64Darwin,
-            "aarch64-darwin" => Self::Aarch64Darwin,
-            "i686-linux" => Self::I686Linux,
-            "armv7l-linux" => Self::Armv7lLinux,
-            "armv6l-linux" => Self::Armv6lLinux,
-            "riscv64-linux" => Self::Riscv64Linux,
-            "aarch64-freebsd" => Self::Aarch64Freebsd,
-            "x86_64-freebsd" => Self::X86_64Freebsd,
-            "i686-freebsd" => Self::I686Freebsd,
-            "x86_64-netbsd" => Self::X86_64Netbsd,
-            "x86_64-openbsd" => Self::X86_64Openbsd,
-            "mips64el-linux" => Self::Mips64elLinux,
-            "powerpc64le-linux" => Self::Powerpc64leLinux,
-            "s390x-linux" => Self::S390xLinux,
-            "wasm32-wasi" => Self::Wasm32Wasi,
-            _ => Self::Unknown,
-        }
+impl TryFrom<&str> for SystemArch {
+    type Error = TypeError;
+
+    fn try_from(s: &str) -> Result<Self, Self::Error> {
+        Self::parse_strict(s)
     }
 }
 
-impl From<String> for SystemArch {
-    fn from(s: String) -> Self {
-        Self::from(s.as_str())
+impl TryFrom<String> for SystemArch {
+    type Error = TypeError;
+
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        Self::parse_strict(&s)
     }
 }
 
@@ -467,7 +437,7 @@ impl<'de> Deserialize<'de> for SystemArch {
         D: Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
-        Ok(Self::from(s))
+        Self::try_from(s).map_err(DeError::custom)
     }
 }
 
@@ -556,25 +526,21 @@ pub(crate) fn validate_nix_hash(value: &str) -> Result<(), TypeError> {
             algorithm: algorithm.to_string(),
         });
     }
-    if separator == '-'
-        && encoded.len() == 44
-        && encoded.as_bytes()[43] == b'='
-        && encoded[..43]
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/')
-    {
+    if separator == '-' && nix32(value).is_some() {
         return Ok(());
     }
-    if encoded.len() == 52 {
+    if separator == ':' && encoded.len() == 52 {
         for (index, byte) in encoded.bytes().enumerate() {
-            if !matches!(
-                byte,
-                b'0'..=b'9'
-                    | b'a'..=b'd'
-                    | b'f'..=b'n'
-                    | b'p'..=b's'
-                    | b'v'..=b'z'
-            ) {
+            if (index == 0 && byte > b'1')
+                || !matches!(
+                    byte,
+                    b'0'..=b'9'
+                        | b'a'..=b'd'
+                        | b'f'..=b'n'
+                        | b'p'..=b's'
+                        | b'v'..=b'z'
+                )
+            {
                 return Err(TypeError::NixHashInvalidChar {
                     char: byte as char,
                     index,
@@ -583,7 +549,8 @@ pub(crate) fn validate_nix_hash(value: &str) -> Result<(), TypeError> {
         }
         return Ok(());
     }
-    if encoded.len() == 64
+    if separator == ':'
+        && encoded.len() == 64
         && encoded
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
@@ -596,9 +563,11 @@ pub(crate) fn validate_nix_hash(value: &str) -> Result<(), TypeError> {
     })
 }
 
-/// 强类型结构化 NarInfo 元数据 (去除冗余文本与重复解析)
+readonly!(NarInfoMeta, NarInfoFields);
+
+/// 构造输入，缺省可选字段不影响必填字段的校验。
 #[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
-pub struct NarInfoMeta {
+pub struct NarInfoFields {
     pub store_path: String,
     pub nar_basename: String,
     pub compression: Option<String>,
@@ -611,59 +580,72 @@ pub struct NarInfoMeta {
     pub ca: Option<String>,
 }
 
-impl NarInfoMeta {
-    pub fn validate_structure(&self) -> Result<(), CoreError> {
-        validate_store_path(&self.store_path).map_err(|error| CoreError::InvalidEntry {
-            details: format!("StorePath: {error}"),
-        })?;
-        validate_nar_basename(&self.nar_basename).map_err(|error| CoreError::InvalidEntry {
-            details: format!("NAR basename: {error}"),
-        })?;
-        if let Some(file_hash) = &self.file_hash {
-            if file_hash.is_empty() {
-                return Err(CoreError::InvalidEntry {
-                    details: "FileHash must not be empty".to_string(),
-                });
+pub(crate) fn valid_text(value: &str) -> bool {
+    !value.is_empty() && value.trim() == value && !value.contains(char::is_control)
+}
+
+pub(crate) fn valid_repository(repo: &str) -> bool {
+    repo.contains('/')
+        && repo.split('/').all(|component| {
+            !matches!(component, "" | "." | "..")
+                && component
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        })
+}
+
+impl NarInfoFields {
+    pub(crate) fn checked(self) -> Result<NarInfoMeta, EntryError> {
+        self.validate()?;
+        Ok(NarInfoMeta(self))
+    }
+
+    fn validate(&self) -> Result<(), EntryError> {
+        let field = |field| move |source| EntryError::Field { field, source };
+        validate_store_path(&self.store_path).map_err(field("StorePath"))?;
+        validate_nar_basename(&self.nar_basename).map_err(field("URL"))?;
+        if let Some(hash) = &self.file_hash {
+            validate_nix_hash(hash).map_err(field("FileHash"))?;
+        }
+        for (key, text) in [("Compression", &self.compression), ("CA", &self.ca)] {
+            if text.as_deref().is_some_and(|value| !valid_text(value)) {
+                return Err(EntryError::Text(key));
             }
-            validate_nix_hash(file_hash).map_err(|error| CoreError::InvalidEntry {
-                details: format!("FileHash: {error}"),
-            })?;
         }
-        if self.compression.as_deref().is_some_and(str::is_empty) {
-            return Err(CoreError::InvalidEntry {
-                details: "Compression must not be empty".to_string(),
-            });
-        }
-        if self.ca.as_deref().is_some_and(str::is_empty) {
-            return Err(CoreError::InvalidEntry {
-                details: "CA must not be empty".to_string(),
-            });
+        if self.signatures.iter().any(|sig| !valid_text(sig)) {
+            return Err(EntryError::Text("Sig"));
         }
         if self.file_size == Some(0) {
-            return Err(CoreError::InvalidEntry {
-                details: "FileSize must be greater than zero".to_string(),
-            });
+            return Err(EntryError::Size("FileSize"));
         }
-        validate_nix_hash(&self.nar_hash).map_err(|error| CoreError::InvalidEntry {
-            details: format!("NarHash: {error}"),
-        })?;
+        validate_nix_hash(&self.nar_hash).map_err(field("NarHash"))?;
         for reference in &self.references {
-            normalize_store_reference(reference).map_err(|error| CoreError::InvalidEntry {
-                details: format!("reference '{reference}': {error}"),
-            })?;
+            normalize_store_reference(reference).map_err(field("References"))?;
         }
         if let Some(deriver) = &self.deriver {
-            let normalized =
-                normalize_store_reference(deriver).map_err(|error| CoreError::InvalidEntry {
-                    details: format!("Deriver '{deriver}': {error}"),
-                })?;
+            let normalized = normalize_store_reference(deriver).map_err(field("Deriver"))?;
             if !normalized.ends_with(".drv") {
-                return Err(CoreError::InvalidEntry {
-                    details: format!("Deriver '{deriver}' must end with .drv"),
-                });
+                return Err(EntryError::Deriver(deriver.clone()));
             }
         }
         Ok(())
+    }
+}
+
+impl TryFrom<NarInfoFields> for NarInfoMeta {
+    type Error = CoreError;
+    fn try_from(fields: NarInfoFields) -> Result<Self, Self::Error> {
+        fields
+            .checked()
+            .map_err(|details| CoreError::InvalidEntry { details })
+    }
+}
+
+impl NarInfoMeta {
+    pub fn validate_structure(&self) -> Result<(), CoreError> {
+        self.0
+            .validate()
+            .map_err(|details| CoreError::InvalidEntry { details })
     }
 
     /// 从 store_path 中提取 32 字符 Nix 散列值
@@ -728,16 +710,22 @@ impl NarInfoMeta {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NarInfoMetaWire {
     store_path: String,
     nar_basename: String,
+    #[serde(deserialize_with = "explicit_option")]
     compression: Option<String>,
+    #[serde(deserialize_with = "explicit_option")]
     file_hash: Option<String>,
+    #[serde(deserialize_with = "explicit_option")]
     file_size: Option<u64>,
     nar_hash: String,
     references: Vec<String>,
+    #[serde(deserialize_with = "explicit_option")]
     deriver: Option<String>,
     signatures: Vec<String>,
+    #[serde(deserialize_with = "explicit_option")]
     ca: Option<String>,
 }
 
@@ -747,7 +735,7 @@ impl<'de> Deserialize<'de> for NarInfoMeta {
         D: Deserializer<'de>,
     {
         let wire = NarInfoMetaWire::deserialize(deserializer)?;
-        let value = Self {
+        Self::try_from(NarInfoFields {
             store_path: wire.store_path,
             nar_basename: wire.nar_basename,
             compression: wire.compression,
@@ -758,131 +746,62 @@ impl<'de> Deserialize<'de> for NarInfoMeta {
             deriver: wire.deriver,
             signatures: wire.signatures,
             ca: wire.ca,
-        };
-        value.validate_structure().map_err(DeError::custom)?;
-        Ok(value)
+        })
+        .map_err(DeError::custom)
     }
 }
 
-/// 构建产物的结构化来源元数据。
-#[derive(Default, Serialize, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct OriginMetadata {
-    pub run_id: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub run_attempt: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub runner_id: Option<String>,
-    pub job_id: Option<String>,
+// 调用显式反序列化函数让 Serde 区分缺字段和显式 null。
+fn explicit_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    Option::deserialize(d)
 }
 
-impl OriginMetadata {
-    pub fn validate_structure(&self) -> Result<(), TypeError> {
-        if self.run_id.is_none() && self.job_id.is_none() {
-            return Err(TypeError::OriginMissingFields);
-        }
-        if self
-            .job_id
-            .as_deref()
-            .is_some_and(|job_id| job_id.trim().is_empty())
-        {
-            return Err(TypeError::EmptyOriginJobId);
-        }
-        Ok(())
-    }
+fn omitted_only<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
-struct RequiredOption<T>(Option<T>);
+readonly!(PathManifest, ManifestFields);
 
-impl<'de, T> Deserialize<'de> for RequiredOption<T>
-where
-    T: Deserialize<'de>,
-{
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct RequiredOptionVisitor<T>(PhantomData<T>);
-
-        impl<'de, T> Visitor<'de> for RequiredOptionVisitor<T>
-        where
-            T: Deserialize<'de>,
-        {
-            type Value = RequiredOption<T>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("null or a value")
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E>
-            where
-                E: DeError,
-            {
-                Ok(RequiredOption(None))
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E>
-            where
-                E: DeError,
-            {
-                Ok(RequiredOption(None))
-            }
-
-            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                T::deserialize(deserializer).map(|value| RequiredOption(Some(value)))
-            }
-
-            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                T::deserialize(MapAccessDeserializer::new(map))
-                    .map(|value| RequiredOption(Some(value)))
-            }
-        }
-
-        deserializer.deserialize_any(RequiredOptionVisitor(PhantomData))
-    }
-}
-
-#[derive(Deserialize)]
-struct OriginMetadataWire {
-    run_id: Option<u64>,
-    run_attempt: Option<u64>,
-    runner_id: Option<String>,
-    job_id: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for OriginMetadata {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let wire = OriginMetadataWire::deserialize(deserializer)?;
-        let origin = Self {
-            run_id: wire.run_id,
-            run_attempt: wire.run_attempt,
-            runner_id: wire.runner_id,
-            job_id: wire.job_id,
-        };
-        origin.validate_structure().map_err(DeError::custom)?;
-        Ok(origin)
-    }
-}
-
-/// 路径清单的 OCI 摘要和独立绑定签名。正文摘要由 IndexEntry 单独记录，可被多条路径共享。
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct PathManifest {
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ManifestFields {
     pub digest: NarDigest,
     pub binding: String,
 }
 
-/// 强类型 IndexEntry，定义单个 Nix Store 产物及其 NAR 存储元数据
-#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
-pub struct IndexEntry {
+impl PathManifest {
+    pub fn try_new(digest: NarDigest, binding: String) -> Result<Self, CoreError> {
+        if !valid_text(&binding) {
+            return Err(CoreError::InvalidEntry {
+                details: EntryError::Text("binding"),
+            });
+        }
+        Ok(Self(ManifestFields { digest, binding }))
+    }
+}
+
+impl<'de> Deserialize<'de> for PathManifest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            digest: NarDigest,
+            binding: String,
+        }
+        let Wire { digest, binding } = Wire::deserialize(deserializer)?;
+        Self::try_new(digest, binding).map_err(DeError::custom)
+    }
+}
+
+readonly!(IndexEntry, IndexEntryFields);
+
+/// 索引条目构造输入。仅通过校验后可参与分片或回执。
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct IndexEntryFields {
     /// 未上传的候选尚无路径清单。生产索引必须核验此字段。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest: Option<PathManifest>,
@@ -894,6 +813,15 @@ pub struct IndexEntry {
     pub nar_size: u64,
     pub added: String,
     pub origin: Option<OriginMetadata>,
+}
+
+impl TryFrom<IndexEntryFields> for IndexEntry {
+    type Error = CoreError;
+    fn try_from(fields: IndexEntryFields) -> Result<Self, Self::Error> {
+        let entry = Self(fields);
+        entry.validate_structure()?;
+        Ok(entry)
+    }
 }
 
 impl IndexEntry {
@@ -909,35 +837,63 @@ impl IndexEntry {
     }
 
     pub fn validate_structure(&self) -> Result<(), CoreError> {
-        if self.name.is_empty() {
+        let invalid = |details| CoreError::InvalidEntry { details };
+        let path = &self.narinfo_meta.store_path;
+        if path
+            .split_once('-')
+            .is_none_or(|(_, name)| self.name != name)
+        {
+            return Err(invalid(EntryError::Name {
+                name: self.name.clone(),
+                path: path.clone(),
+            }));
+        }
+        if self.system.is_none() && (self.origin.is_some() || self.manifest.is_none()) {
+            return Err(invalid(EntryError::MissingSystem));
+        }
+        if self.nar_size == 0 {
+            return Err(invalid(EntryError::Size("NarSize")));
+        }
+        if timestamp::parse(&self.added).is_none() {
+            return Err(invalid(EntryError::Added(self.added.clone())));
+        }
+        Ok(())
+    }
+
+    pub fn preserve_added(&mut self, existing: &Self) {
+        self.0.added.clone_from(&existing.added);
+    }
+
+    pub fn add_signature(&mut self, signature: String) -> Result<(), CoreError> {
+        if self.manifest.is_some() {
             return Err(CoreError::InvalidEntry {
-                details: "entry name must not be empty".to_string(),
+                details: EntryError::AlreadyBound,
             });
         }
-        if let Some(system) = self.system
-            && !system.is_known()
+        if !valid_text(&signature) {
+            return Err(CoreError::InvalidEntry {
+                details: EntryError::Text("Sig"),
+            });
+        }
+        self.0.narinfo_meta.0.signatures.push(signature);
+        Ok(())
+    }
+
+    /// 只接收与当前归档和 Nix 指纹一致的清单，保留构建平台、来源和添加时间。
+    pub fn adopt_manifest(&mut self, stored: Self) -> Result<(), CoreError> {
+        if stored.manifest.is_none()
+            || self.nar_digest != stored.nar_digest
+            || self.narinfo_meta.file_size != stored.narinfo_meta.file_size
+            || self
+                .fingerprint()
+                .is_none_or(|fingerprint| stored.fingerprint() != Some(fingerprint))
         {
             return Err(CoreError::InvalidEntry {
-                details: "entry system must be known".to_string(),
+                details: EntryError::ManifestMismatch,
             });
         }
-        self.narinfo_meta.validate_structure()?;
-        NarDigest::parse(self.nar_digest.as_str()).map_err(|error| CoreError::InvalidEntry {
-            details: format!("NAR digest: {error}"),
-        })?;
-        if self.nar_size == 0 {
-            return Err(CoreError::InvalidEntry {
-                details: "NAR size must be greater than zero".to_string(),
-            });
-        }
-        if self.added.trim().is_empty() || timestamp::parse(&self.added).is_none() {
-            return Err(CoreError::InvalidEntry {
-                details: "added must be a valid RFC3339 timestamp".to_string(),
-            });
-        }
-        if let Some(origin) = &self.origin {
-            origin.validate_structure()?;
-        }
+        self.0.manifest = stored.0.manifest;
+        self.0.narinfo_meta = stored.0.narinfo_meta;
         Ok(())
     }
 
@@ -958,15 +914,19 @@ impl IndexEntry {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct IndexEntryWire {
+    #[serde(default, deserialize_with = "omitted_only")]
     manifest: Option<PathManifest>,
     name: String,
+    #[serde(deserialize_with = "explicit_option")]
     system: Option<SystemArch>,
     narinfo_meta: NarInfoMeta,
     nar_digest: NarDigest,
     nar_size: u64,
     added: String,
-    origin: RequiredOption<OriginMetadata>,
+    #[serde(deserialize_with = "explicit_option")]
+    origin: Option<OriginMetadata>,
 }
 
 impl<'de> Deserialize<'de> for IndexEntry {
@@ -975,7 +935,7 @@ impl<'de> Deserialize<'de> for IndexEntry {
         D: Deserializer<'de>,
     {
         let wire = IndexEntryWire::deserialize(deserializer)?;
-        let value = Self {
+        Self::try_from(IndexEntryFields {
             manifest: wire.manifest,
             name: wire.name,
             system: wire.system,
@@ -983,16 +943,17 @@ impl<'de> Deserialize<'de> for IndexEntry {
             nar_digest: wire.nar_digest,
             nar_size: wire.nar_size,
             added: wire.added,
-            origin: wire.origin.0,
-        };
-        value.validate_structure().map_err(DeError::custom)?;
-        Ok(value)
+            origin: wire.origin,
+        })
+        .map_err(DeError::custom)
     }
 }
 
-/// 单个分片描述符 (Schema v10 Merkle Tree 叶子节点)
+readonly!(ShardDescriptor, ShardDescriptorFields);
+
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-pub struct ShardDescriptor {
+#[non_exhaustive]
+pub struct ShardDescriptorFields {
     /// 分片前缀编号 (0..31)
     pub shard_id: u16,
     /// 对应的单字符 Nix Base32 前缀 (如 "0", "s")
@@ -1011,45 +972,39 @@ pub struct ShardDescriptor {
 
 impl ShardDescriptor {
     pub fn validate_structure(&self) -> Result<(), CoreError> {
-        if self.shard_id >= NUM_SHARDS as u16 {
-            return Err(CoreError::InvalidIndex {
-                details: format!("shard id {} is out of range", self.shard_id),
-            });
+        let invalid = |details| CoreError::InvalidIndex { details };
+        let id = self.shard_id;
+        if id >= NUM_SHARDS as u16 {
+            return Err(invalid(IndexError::ShardId(id)));
         }
-        let expected_prefix = shard_id_to_prefix(self.shard_id);
-        if self.prefix != expected_prefix {
-            return Err(CoreError::InvalidIndex {
-                details: format!("shard {} has an invalid prefix", self.shard_id),
-            });
+        if self.prefix != shard_id_to_prefix(id) {
+            return Err(invalid(IndexError::Prefix(id)));
         }
         if self.is_empty() {
-            let expected_merkle_hash = compute_shard_merkle_hash(self.shard_id, &HashMap::new())?;
+            let expected = compute_shard_merkle_hash(id, &HashMap::new())?;
             if !self.blob_digest.is_empty()
                 || self.compressed_size != 0
                 || self.uncompressed_size != 0
-                || self.merkle_hash != expected_merkle_hash
+                || self.merkle_hash != expected
             {
-                return Err(CoreError::InvalidIndex {
-                    details: format!("empty shard {} has non-empty metadata", self.shard_id),
-                });
+                return Err(invalid(IndexError::Empty(id)));
             }
         } else {
-            validate_sha256(&self.blob_digest).map_err(|details| CoreError::InvalidIndex {
-                details: format!("shard {} digest: {details}", self.shard_id),
-            })?;
+            for (field, value) in [
+                ("blob_digest", &self.blob_digest),
+                ("merkle_hash", &self.merkle_hash),
+            ] {
+                if !is_sha256(value) {
+                    return Err(invalid(IndexError::Digest {
+                        id,
+                        field,
+                        actual: value.clone(),
+                    }));
+                }
+            }
             if self.compressed_size == 0 || self.uncompressed_size == 0 {
-                return Err(CoreError::InvalidIndex {
-                    details: format!("non-empty shard {} has zero size", self.shard_id),
-                });
+                return Err(invalid(IndexError::Size(id)));
             }
-            if self.entry_count == 0 {
-                return Err(CoreError::InvalidIndex {
-                    details: format!("non-empty shard {} has zero entries", self.shard_id),
-                });
-            }
-            validate_sha256(&self.merkle_hash).map_err(|details| CoreError::InvalidIndex {
-                details: format!("shard {} Merkle hash: {details}", self.shard_id),
-            })?;
         }
         Ok(())
     }
@@ -1057,7 +1012,7 @@ impl ShardDescriptor {
     /// 创建一个空的初始分片描述符
     pub fn empty(shard_id: u16) -> Result<Self, CoreError> {
         let merkle_hash = compute_shard_merkle_hash(shard_id, &HashMap::new())?;
-        Ok(Self {
+        Ok(Self(ShardDescriptorFields {
             shard_id,
             prefix: shard_id_to_prefix(shard_id),
             blob_digest: String::new(),
@@ -1065,7 +1020,7 @@ impl ShardDescriptor {
             uncompressed_size: 0,
             entry_count: 0,
             merkle_hash,
-        })
+        }))
     }
 
     pub fn new(
@@ -1076,7 +1031,7 @@ impl ShardDescriptor {
         entry_count: usize,
         merkle_hash: impl Into<String>,
     ) -> Result<Self, CoreError> {
-        let value = Self {
+        let value = Self(ShardDescriptorFields {
             shard_id,
             prefix: shard_id_to_prefix(shard_id),
             blob_digest: blob_digest.into(),
@@ -1084,7 +1039,7 @@ impl ShardDescriptor {
             uncompressed_size,
             entry_count,
             merkle_hash: merkle_hash.into(),
-        };
+        });
         value.validate_structure()?;
         Ok(value)
     }
@@ -1095,6 +1050,7 @@ impl ShardDescriptor {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ShardDescriptorWire {
     shard_id: u16,
     prefix: String,
@@ -1111,7 +1067,7 @@ impl<'de> Deserialize<'de> for ShardDescriptor {
         D: Deserializer<'de>,
     {
         let wire = ShardDescriptorWire::deserialize(deserializer)?;
-        let value = Self {
+        let value = Self(ShardDescriptorFields {
             shard_id: wire.shard_id,
             prefix: wire.prefix,
             blob_digest: wire.blob_digest,
@@ -1119,15 +1075,17 @@ impl<'de> Deserialize<'de> for ShardDescriptor {
             uncompressed_size: wire.uncompressed_size,
             entry_count: wire.entry_count,
             merkle_hash: wire.merkle_hash,
-        };
+        });
         value.validate_structure().map_err(DeError::custom)?;
         Ok(value)
     }
 }
 
-/// 全局分片索引根目录 (Schema v10 Root)
+readonly!(CacheIndexRoot, CacheIndexRootFields);
+
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-pub struct CacheIndexRoot {
+#[non_exhaustive]
+pub struct CacheIndexRootFields {
     pub version: u32,
     pub repo: String,
     pub registry: String,
@@ -1141,7 +1099,7 @@ pub struct CacheIndexRoot {
 
 impl CacheIndexRoot {
     /// 创建一个全新的 Schema v10 全局分片索引根目录 (包含 32 个空分片描述符)
-    pub fn new(repo: impl Into<String>, registry: impl Into<String>) -> Self {
+    pub fn new(repo: impl Into<String>, registry: impl Into<String>) -> Result<Self, CoreError> {
         let mut shards = Vec::with_capacity(NUM_SHARDS);
         for id in 0..NUM_SHARDS {
             shards.push(
@@ -1152,7 +1110,7 @@ impl CacheIndexRoot {
         let merkle_root = compute_merkle_root(&shards)
             .expect("a freshly created complete shard set must have a valid Merkle root");
 
-        Self {
+        let root = Self(CacheIndexRootFields {
             version: SCHEMA_VERSION_V10,
             repo: repo.into(),
             registry: registry.into(),
@@ -1160,7 +1118,9 @@ impl CacheIndexRoot {
             public_key: String::new(),
             shards,
             merkle_root,
-        }
+        });
+        root.validate_structure()?;
+        Ok(root)
     }
 
     /// 根据 StoreHash 快速定位其所属分片的描述符
@@ -1174,25 +1134,44 @@ impl CacheIndexRoot {
         self.shards.get(shard_id as usize)
     }
 
-    /// 根据 StoreHash 快速定位其所属分片的可变描述符
-    pub fn find_shard_mut(&mut self, hash: &StoreHash) -> Option<&mut ShardDescriptor> {
-        let shard_id = calculate_shard_id(hash);
-        self.shards.get_mut(shard_id as usize)
-    }
-
-    /// 根据分片 ID (0..31) 获取可变描述符
-    pub fn find_shard_by_id_mut(&mut self, shard_id: u16) -> Option<&mut ShardDescriptor> {
-        self.shards.get_mut(shard_id as usize)
-    }
-
-    /// 获取所有分片的条目总数
     pub fn total_entries(&self) -> usize {
         self.shards.iter().map(|s| s.entry_count).sum()
     }
 
-    /// 重新计算并更新全局 Merkle Root Hash
-    pub fn recalculate_merkle_root(&mut self) -> Result<(), CoreError> {
-        self.merkle_root = compute_merkle_root(&self.shards)?;
+    /// 替换描述符时同步更新根摘要，失败时保留原索引。
+    pub fn replace_shard(&mut self, descriptor: ShardDescriptor) -> Result<(), CoreError> {
+        let mut shards = self.shards.clone();
+        let index = usize::from(descriptor.shard_id);
+        shards[index] = descriptor;
+        Self::check_count(&shards)?;
+        self.0.merkle_root = compute_merkle_root(&shards)?;
+        self.0.shards = shards;
+        Ok(())
+    }
+
+    pub fn set_publication(&mut self, generated: String, key: String) -> Result<(), CoreError> {
+        if timestamp::parse(&generated).is_none() {
+            return Err(CoreError::InvalidIndex {
+                details: IndexError::Generated(generated),
+            });
+        }
+        if !valid_text(&key) {
+            return Err(CoreError::InvalidIndex {
+                details: IndexError::PublicKey,
+            });
+        }
+        self.0.generated = generated;
+        self.0.public_key = key;
+        Ok(())
+    }
+
+    fn check_count(shards: &[ShardDescriptor]) -> Result<(), CoreError> {
+        shards
+            .iter()
+            .try_fold(0usize, |total, shard| total.checked_add(shard.entry_count))
+            .ok_or(CoreError::InvalidIndex {
+                details: IndexError::EntryOverflow,
+            })?;
         Ok(())
     }
 
@@ -1205,42 +1184,43 @@ impl CacheIndexRoot {
     }
 
     pub fn validate_structure(&self) -> Result<(), CoreError> {
+        let invalid = |details| CoreError::InvalidIndex { details };
         if self.version != SCHEMA_VERSION_V10 {
-            return Err(CoreError::InvalidIndex {
-                details: format!("version must be {SCHEMA_VERSION_V10}"),
-            });
+            return Err(invalid(IndexError::Version {
+                expected: SCHEMA_VERSION_V10,
+                actual: self.version,
+            }));
         }
-        if self.repo.trim().is_empty() || self.registry.trim().is_empty() {
-            return Err(CoreError::InvalidIndex {
-                details: "root repository and registry must not be empty".to_string(),
-            });
+        if !valid_repository(&self.repo) || !valid_text(&self.registry) {
+            return Err(invalid(IndexError::Target));
         }
-        if self.generated.trim().is_empty() || timestamp::parse(&self.generated).is_none() {
-            return Err(CoreError::InvalidIndex {
-                details: "root generated must be a valid RFC3339 timestamp".to_string(),
-            });
+        if timestamp::parse(&self.generated).is_none() {
+            return Err(invalid(IndexError::Generated(self.generated.clone())));
+        }
+        if !self.public_key.is_empty() && !valid_text(&self.public_key) {
+            return Err(invalid(IndexError::PublicKey));
         }
         if self.shards.len() != NUM_SHARDS {
-            return Err(CoreError::InvalidIndex {
-                details: format!("expected exactly {NUM_SHARDS} shard descriptors"),
-            });
+            return Err(invalid(IndexError::Count {
+                expected: NUM_SHARDS,
+                actual: self.shards.len(),
+            }));
         }
+        Self::check_count(&self.shards)?;
         for (index, shard) in self.shards.iter().enumerate() {
-            let expected_id = index as u16;
-            if shard.shard_id != expected_id {
-                return Err(CoreError::InvalidIndex {
-                    details: format!("shard descriptor at index {index} has wrong id"),
-                });
+            if usize::from(shard.shard_id) != index {
+                return Err(invalid(IndexError::Order {
+                    index,
+                    id: shard.shard_id,
+                }));
             }
-            shard.validate_structure()?;
         }
-        validate_sha256(&self.merkle_root).map_err(|details| CoreError::InvalidIndex {
-            details: format!("root Merkle hash: {details}"),
-        })?;
-        if compute_merkle_root(&self.shards)? != self.merkle_root {
-            return Err(CoreError::InvalidIndex {
-                details: "root Merkle hash does not match shard descriptors".to_string(),
-            });
+        let expected = compute_merkle_root(&self.shards)?;
+        if expected != self.merkle_root {
+            return Err(invalid(IndexError::Merkle {
+                expected,
+                actual: self.merkle_root.clone(),
+            }));
         }
         Ok(())
     }
@@ -1254,32 +1234,34 @@ impl CacheIndexRoot {
         self.validate_structure()?;
         if self.repo != repo || self.registry != registry {
             return Err(CoreError::InvalidIndex {
-                details: "root repository or registry does not match the client target".to_string(),
+                details: IndexError::TargetMismatch,
             });
         }
+        let mut errors = Vec::new();
         for shard in &self.shards {
             if !shard.is_empty() {
                 if shard.uncompressed_size > limits.max_uncompressed_bytes() {
-                    return Err(CoreError::LimitExceeded {
-                        target: "shard uncompressed bytes",
+                    errors.push(CoreError::LimitExceeded {
+                        target: LimitTarget::ShardBytes(shard.shard_id),
                         limit: limits.max_uncompressed_bytes(),
                         actual: shard.uncompressed_size,
                     });
                 }
                 if shard.entry_count as u64 > limits.max_shard_entries() {
-                    return Err(CoreError::LimitExceeded {
-                        target: "shard entries",
+                    errors.push(CoreError::LimitExceeded {
+                        target: LimitTarget::ShardEntries(shard.shard_id),
                         limit: limits.max_shard_entries(),
                         actual: shard.entry_count as u64,
                     });
                 }
             }
         }
-        Ok(())
+        checked(errors)
     }
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CacheIndexRootWire {
     version: u32,
     repo: String,
@@ -1296,7 +1278,7 @@ impl<'de> Deserialize<'de> for CacheIndexRoot {
         D: Deserializer<'de>,
     {
         let wire = CacheIndexRootWire::deserialize(deserializer)?;
-        let value = Self {
+        let value = Self(CacheIndexRootFields {
             version: wire.version,
             repo: wire.repo,
             registry: wire.registry,
@@ -1304,15 +1286,17 @@ impl<'de> Deserialize<'de> for CacheIndexRoot {
             public_key: wire.public_key,
             shards: wire.shards,
             merkle_root: wire.merkle_root,
-        };
+        });
         value.validate_structure().map_err(DeError::custom)?;
         Ok(value)
     }
 }
 
-/// 单个分片内部的实际数据 Payload (独立 Zstd 压缩存储)
+readonly!(ShardDataPayload, ShardDataPayloadFields);
+
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-pub struct ShardDataPayload {
+#[non_exhaustive]
+pub struct ShardDataPayloadFields {
     pub version: u32,
     pub shard_id: u16,
     pub prefix: String,
@@ -1323,15 +1307,15 @@ impl ShardDataPayload {
     pub fn new(shard_id: u16) -> Result<Self, CoreError> {
         if shard_id >= NUM_SHARDS as u16 {
             return Err(CoreError::InvalidShard {
-                details: format!("shard id {shard_id} is out of range"),
+                details: ShardError::Id(shard_id),
             });
         }
-        Ok(Self {
+        Ok(Self(ShardDataPayloadFields {
             version: SCHEMA_VERSION_V10,
             shard_id,
             prefix: shard_id_to_prefix(shard_id),
             entries: HashMap::new(),
-        })
+        }))
     }
 
     pub fn with_entries(
@@ -1339,7 +1323,8 @@ impl ShardDataPayload {
         entries: HashMap<StoreHash, IndexEntry>,
     ) -> Result<Self, CoreError> {
         let mut payload = Self::new(shard_id)?;
-        payload.entries = entries;
+        payload.0.entries = entries;
+        payload.validate_structure()?;
         Ok(payload)
     }
 
@@ -1356,47 +1341,40 @@ impl ShardDataPayload {
     }
 
     pub fn validate_structure(&self) -> Result<(), CoreError> {
+        let invalid = |details| CoreError::InvalidShard { details };
         if self.version != SCHEMA_VERSION_V10 {
-            return Err(CoreError::InvalidShard {
-                details: format!("version must be {SCHEMA_VERSION_V10}"),
-            });
+            return Err(invalid(ShardError::Version {
+                expected: SCHEMA_VERSION_V10,
+                actual: self.version,
+            }));
         }
-        if self.shard_id >= NUM_SHARDS as u16 {
-            return Err(CoreError::InvalidShard {
-                details: format!("shard id {} is out of range", self.shard_id),
-            });
+        let id = self.shard_id;
+        if id >= NUM_SHARDS as u16 {
+            return Err(invalid(ShardError::Id(id)));
         }
-        if self.prefix != shard_id_to_prefix(self.shard_id) {
-            return Err(CoreError::InvalidShard {
-                details: "payload prefix does not match shard id".to_string(),
-            });
+        if self.prefix != shard_id_to_prefix(id) {
+            return Err(invalid(ShardError::Prefix(id)));
         }
+        let mut errors = Vec::new();
         for (hash, entry) in &self.entries {
-            entry
-                .validate_structure()
-                .map_err(|error| CoreError::InvalidShard {
-                    details: format!("entry {hash}: {error}"),
-                })?;
-            if hash.shard_id() != self.shard_id {
-                return Err(CoreError::InvalidShard {
-                    details: format!("entry {hash} belongs to another shard"),
-                });
-            }
-            // 仅凭受控清单重建时没有原始构建来源，不能把恢复机器当成来源平台。
-            if entry.system.is_some_and(|system| !system.is_known())
-                || (entry.system.is_none() && (entry.origin.is_some() || entry.manifest.is_none()))
-            {
-                return Err(CoreError::InvalidShard {
-                    details: format!("entry {hash} has an unknown or missing system"),
-                });
+            if hash.shard_id() != id {
+                errors.push(invalid(ShardError::WrongShard {
+                    hash: hash.clone(),
+                    id,
+                }));
             }
             if entry.store_hash().as_ref() != Some(hash) {
-                return Err(CoreError::InvalidShard {
-                    details: format!("entry {hash} StorePath does not match map key"),
-                });
+                errors.push(invalid(ShardError::Path {
+                    hash: hash.clone(),
+                    path: entry.narinfo_meta.store_path.clone(),
+                }));
             }
         }
-        Ok(())
+        checked(errors)
+    }
+
+    pub fn into_entries(self) -> HashMap<StoreHash, IndexEntry> {
+        self.0.entries
     }
 
     pub fn validate_for<L: IndexValidationLimits>(
@@ -1405,39 +1383,42 @@ impl ShardDataPayload {
         limits: &L,
     ) -> Result<(), CoreError> {
         self.validate_structure()?;
-        if shard_id >= NUM_SHARDS as u16 || self.shard_id != shard_id {
+        if self.shard_id != shard_id {
             return Err(CoreError::InvalidShard {
-                details: "payload shard id is invalid or does not match the descriptor".to_string(),
+                details: ShardError::Mismatch {
+                    expected: shard_id,
+                    actual: self.shard_id,
+                },
             });
         }
-        if self.prefix != shard_id_to_prefix(shard_id) {
-            return Err(CoreError::InvalidShard {
-                details: "payload prefix does not match shard id".to_string(),
-            });
-        }
+        let mut errors = Vec::new();
         if self.entries.len() as u64 > limits.max_shard_entries() {
-            return Err(CoreError::LimitExceeded {
-                target: "shard entries",
+            errors.push(CoreError::LimitExceeded {
+                target: LimitTarget::ShardEntries(shard_id),
                 limit: limits.max_shard_entries(),
                 actual: self.entries.len() as u64,
             });
         }
         for entry in self.entries.values() {
             if entry.nar_size > limits.max_nar_size() {
-                return Err(CoreError::LimitExceeded {
-                    target: "NAR size",
+                errors.push(CoreError::LimitExceeded {
+                    target: LimitTarget::NarSize(entry.narinfo_meta.store_path.clone()),
                     limit: limits.max_nar_size(),
                     actual: entry.nar_size,
                 });
             }
         }
-        Ok(())
+        checked(errors)
     }
 
     pub fn validate_merkle_hash(&self, expected: &str) -> Result<(), CoreError> {
-        if self.compute_merkle_hash()? != expected {
+        let actual = self.compute_merkle_hash()?;
+        if actual != expected {
             return Err(CoreError::InvalidShard {
-                details: "payload Merkle hash does not match root descriptor".to_string(),
+                details: ShardError::Merkle {
+                    expected: expected.to_string(),
+                    actual,
+                },
             });
         }
         Ok(())
@@ -1445,10 +1426,12 @@ impl ShardDataPayload {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ShardDataPayloadWire {
     version: u32,
     shard_id: u16,
     prefix: String,
+    #[serde(deserialize_with = "unique_hash")]
     entries: HashMap<StoreHash, IndexEntry>,
 }
 
@@ -1458,25 +1441,14 @@ impl<'de> Deserialize<'de> for ShardDataPayload {
         D: Deserializer<'de>,
     {
         let wire = ShardDataPayloadWire::deserialize(deserializer)?;
-        let value = Self {
+        let value = Self(ShardDataPayloadFields {
             version: wire.version,
             shard_id: wire.shard_id,
             prefix: wire.prefix,
             entries: wire.entries,
-        };
+        });
         value.validate_structure().map_err(DeError::custom)?;
         Ok(value)
-    }
-}
-
-fn validate_sha256(value: &str) -> Result<(), String> {
-    if is_sha256(value) {
-        Ok(())
-    } else {
-        Err(
-            "expected canonical sha256: followed by 64 lowercase hexadecimal characters"
-                .to_string(),
-        )
     }
 }
 
@@ -1502,13 +1474,15 @@ pub enum PathOutcome {
     Official,
 }
 
-/// 节点构建回执 (BuildReceipt)
+readonly!(BuildReceipt, BuildReceiptFields);
+
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-pub struct BuildReceipt {
+#[non_exhaustive]
+pub struct BuildReceiptFields {
     pub version: u32,
     pub system: SystemArch,
     pub repo: String,
-    pub origin: Option<OriginMetadata>,
+    pub origin: OriginMetadata,
     pub timestamp: String,
     pub public_key: Option<String>,
     pub outcomes: HashMap<StoreHash, PathOutcome>,
@@ -1523,9 +1497,9 @@ impl BuildReceipt {
         public_key: Option<String>,
         outcomes: HashMap<StoreHash, PathOutcome>,
         active_gc_roots: Vec<StoreHash>,
-        origin: Option<OriginMetadata>,
+        origin: OriginMetadata,
     ) -> Result<Self, CoreError> {
-        let receipt = Self {
+        let receipt = Self(BuildReceiptFields {
             version: RECEIPT_VERSION,
             system,
             repo,
@@ -1534,81 +1508,75 @@ impl BuildReceipt {
             public_key,
             outcomes,
             active_gc_roots,
-        };
-        receipt.validate_origin_consistency()?;
+        });
+        receipt.validate_structure()?;
         Ok(receipt)
     }
 
-    fn validate_origin_consistency(&self) -> Result<(), CoreError> {
-        if let Some(origin) = &self.origin {
-            origin.validate_structure()?;
+    pub fn validate_structure(&self) -> Result<(), CoreError> {
+        let invalid = |details| CoreError::InvalidReceipt { details };
+        if self.version != RECEIPT_VERSION {
+            return Err(invalid(ReceiptError::Version {
+                expected: RECEIPT_VERSION,
+                actual: self.version,
+            }));
+        }
+        let mut errors = Vec::new();
+        if !valid_repository(&self.repo) {
+            errors.push(invalid(ReceiptError::Repository));
+        }
+        if timestamp::parse(&self.timestamp).is_none() {
+            errors.push(invalid(ReceiptError::Timestamp(self.timestamp.clone())));
+        }
+        if self
+            .public_key
+            .as_deref()
+            .is_some_and(|key| !valid_text(key))
+        {
+            errors.push(invalid(ReceiptError::PublicKey));
+        }
+        let mut roots = HashSet::new();
+        for hash in &self.active_gc_roots {
+            if !roots.insert(hash) || !self.outcomes.contains_key(hash) {
+                errors.push(invalid(ReceiptError::Root(hash.clone())));
+            }
         }
         for (hash, outcome) in &self.outcomes {
             let PathOutcome::Uploaded(entry) = outcome else {
                 continue;
             };
-            if let Some(origin) = &entry.origin {
-                origin
-                    .validate_structure()
-                    .map_err(|error| CoreError::InvalidReceipt {
-                        details: format!("entry {hash} origin: {error}"),
-                    })?;
-            }
-            if entry.origin != self.origin {
-                return Err(CoreError::ReceiptOriginMismatch {
-                    hash: hash.to_string(),
-                    expected: format!("{:?}", self.origin),
-                    actual: format!("{:?}", entry.origin),
+            if entry.origin.as_ref() != Some(&self.origin) {
+                errors.push(CoreError::ReceiptOriginMismatch {
+                    hash: hash.clone(),
+                    expected: Box::new(self.origin.clone()),
+                    actual: entry.origin.clone().map(Box::new),
                 });
             }
+            if entry.system != Some(self.system) {
+                errors.push(invalid(ReceiptError::System(hash.clone())));
+            }
+            if entry.store_hash().as_ref() != Some(hash) {
+                errors.push(invalid(ReceiptError::Path {
+                    hash: hash.clone(),
+                    path: entry.narinfo_meta.store_path.clone(),
+                }));
+            }
         }
-        Ok(())
-    }
-
-    pub fn validate_structure(&self) -> Result<(), CoreError> {
-        if self.version != RECEIPT_VERSION {
-            return Err(CoreError::InvalidReceipt {
-                details: format!("version must be {RECEIPT_VERSION}"),
-            });
-        }
-        if !self.system.is_known() {
-            return Err(CoreError::InvalidReceipt {
-                details: "receipt system must be known".to_string(),
-            });
-        }
-        if self.repo.trim().is_empty() {
-            return Err(CoreError::InvalidReceipt {
-                details: "receipt repository must not be empty".to_string(),
-            });
-        }
-        if self.timestamp.trim().is_empty() || timestamp::parse(&self.timestamp).is_none() {
-            return Err(CoreError::InvalidReceipt {
-                details: "receipt timestamp must be a valid RFC3339 timestamp".to_string(),
-            });
-        }
-        self.validate_origin_consistency()?;
-        for (hash, outcome) in &self.outcomes {
-            let PathOutcome::Uploaded(entry) = outcome else {
-                continue;
-            };
-            entry
-                .validate_structure()
-                .map_err(|error| CoreError::InvalidReceipt {
-                    details: format!("entry {hash}: {error}"),
-                })?;
-        }
-        Ok(())
+        checked(errors)
     }
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BuildReceiptWire {
     version: u32,
     system: SystemArch,
     repo: String,
-    origin: RequiredOption<OriginMetadata>,
+    origin: OriginMetadata,
     timestamp: String,
+    #[serde(deserialize_with = "explicit_option")]
     public_key: Option<String>,
+    #[serde(deserialize_with = "unique_hash")]
     outcomes: HashMap<StoreHash, PathOutcome>,
     active_gc_roots: Vec<StoreHash>,
 }
@@ -1619,16 +1587,16 @@ impl<'de> Deserialize<'de> for BuildReceipt {
         D: Deserializer<'de>,
     {
         let wire = BuildReceiptWire::deserialize(deserializer)?;
-        let receipt = Self {
+        let receipt = Self(BuildReceiptFields {
             version: wire.version,
             system: wire.system,
             repo: wire.repo,
-            origin: wire.origin.0,
+            origin: wire.origin,
             timestamp: wire.timestamp,
             public_key: wire.public_key,
             outcomes: wire.outcomes,
             active_gc_roots: wire.active_gc_roots,
-        };
+        });
         receipt.validate_structure().map_err(DeError::custom)?;
         Ok(receipt)
     }

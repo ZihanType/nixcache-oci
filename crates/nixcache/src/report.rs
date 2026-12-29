@@ -4,20 +4,63 @@ mod simulate;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    error::Error,
-    fs,
+    fs, io,
+    num::NonZeroU64,
     path::PathBuf,
-    result,
+    process::ExitStatus,
+    str::FromStr,
 };
 
-use crate::{inputs::Inputs, options::AuthTokenArgs};
 use clap::{Args, ValueEnum};
-use nixcache_core::timestamp;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, from_value, json, to_string, to_string_pretty};
-use time::{Duration, UtcDateTime};
+use nixcache_core::{NarDigest, RunAttempt, RunId, StoreHash, json::JsonError};
+use nixcache_ghcr::{OciError, canonical_repository};
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::{to_string, to_string_pretty};
+use thiserror::Error;
+use time::{Duration, UtcDateTime, error::ComponentRange};
 
-type Result<T> = result::Result<T, Box<dyn Error>>;
+use crate::{BuilderError, artifact::ArtifactError, inputs::Inputs, options::AuthTokenArgs};
+use simulate::Simulation;
+
+#[derive(Debug, Error)]
+pub enum ReportError {
+    #[error("需要 SHA-256 十六进制摘要")]
+    InvalidHash,
+    #[error("无效采集时间")]
+    InvalidTime,
+    #[error("探针来源与用途不符")]
+    ProbeSource,
+    #[error("缺少归档摘要或保存大小")]
+    ArchiveFields,
+    #[error("无法读取报告密钥或认证附件")]
+    Artifact(#[from] ArtifactError),
+    #[error("读取报告失败")]
+    Io(#[from] io::Error),
+    #[error("GitHub CLI 退出状态 {0}")]
+    Github(ExitStatus),
+    #[error("报告文件是符号链接")]
+    Symlink,
+    #[error("报告格式无效，{0}")]
+    Json(#[from] JsonError),
+    #[error("观测平台重复")]
+    DuplicateSystem,
+    #[error("观测尝试编号 {0} 晚于附件尝试编号 {1}")]
+    FutureAttempt(RunAttempt, RunAttempt),
+    #[error("观测未列出参与平台")]
+    NoPlatforms,
+    #[error("无法确定报告起始日期")]
+    Date(#[from] ComponentRange),
+}
+
+#[derive(Clone, Debug)]
+struct RunRepository(String);
+
+impl FromStr for RunRepository {
+    type Err = OciError;
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        canonical_repository(text).map(Self)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Kind {
@@ -40,7 +83,7 @@ pub struct ReportArgs {
     days: u16,
     /// 保存缓存工作流的 GitHub 仓库
     #[arg(long)]
-    repo: String,
+    repo: RunRepository,
     #[command(flatten)]
     auth: AuthTokenArgs,
     /// 从加密备份读取本地附件密钥
@@ -54,22 +97,136 @@ pub struct ReportArgs {
     html: Option<PathBuf>,
 }
 
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[serde(rename_all = "lowercase")]
+enum Purpose {
+    Regular,
+    Prewarm,
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum System {
+    #[serde(rename(deserialize = "x86_64-linux", serialize = "Linux"))]
+    Linux,
+    #[serde(rename(deserialize = "aarch64-darwin", serialize = "macOS"))]
+    Mac,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum Group<T> {
+    One(T),
+    All,
+}
+
+impl<T: Serialize> Serialize for Group<T> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::One(value) => value.serialize(s),
+            Self::All => s.serialize_str("all"),
+        }
+    }
+}
+
+impl System {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Linux => "Linux",
+            Self::Mac => "macOS",
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+enum Issue {
+    #[error("第 {page} 页附件清单缺失，{source}")]
+    Listing {
+        page: usize,
+        #[source]
+        source: ReportError,
+    },
+    #[error("{0}缺失，附件无运行编号")]
+    MissingRun(&'static str),
+    #[error("第 {index} 份{label}缺失，{source}")]
+    Attachment {
+        index: usize,
+        label: &'static str,
+        #[source]
+        source: ReportError,
+    },
+    #[error("{0} 缺少部分平台数据")]
+    Platform(String),
+    #[error("{day} {system} 缺少构建耗时")]
+    Timing { day: String, system: &'static str },
+    #[error("{day} {system} 缺少构建前基线")]
+    Baseline { day: String, system: &'static str },
+    #[error("{0} 上传量仅为下限")]
+    Uploads(String),
+    #[error("{0} 存储盘点不完整")]
+    Inventory(String),
+    #[error("完整观测不足 14 个自然日，暂不评估保留策略")]
+    Insufficient,
+    #[error("{label} 覆盖 {days} / {expected} 天，未观测日期不计为零")]
+    Coverage {
+        label: &'static str,
+        days: usize,
+        expected: u16,
+    },
+}
+
+impl Serialize for Issue {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
 #[derive(Deserialize)]
 struct Observation {
-    purpose: String,
+    purpose: Purpose,
     platforms: Vec<Platform>,
-    missing: Vec<String>,
-    #[serde(rename = "_attempt")]
-    attempt: Option<u64>,
+    missing: Vec<System>,
 }
+
 #[derive(Deserialize)]
 struct Platform {
-    system: String,
+    system: System,
     paths: Vec<Item>,
-    attempt: Option<u64>,
-    input: Option<String>,
-    baseline: Option<String>,
+    attempt: RunAttempt,
+    #[serde(default, deserialize_with = "input::present")]
+    input: Option<InputHash>,
+    #[serde(default, deserialize_with = "input::present")]
+    baseline: Option<BaselineHash>,
     timing: Option<Timing>,
+}
+
+#[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord, Clone)]
+#[serde(try_from = "String")]
+struct InputHash(String);
+#[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord, Clone)]
+#[serde(try_from = "String")]
+struct BaselineHash(String);
+
+fn check_hash(hash: String) -> Result<String, ReportError> {
+    if hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(ReportError::InvalidHash);
+    }
+    Ok(hash)
+}
+
+impl TryFrom<String> for InputHash {
+    type Error = ReportError;
+    fn try_from(hash: String) -> Result<Self, Self::Error> {
+        check_hash(hash).map(Self)
+    }
+}
+impl TryFrom<String> for BaselineHash {
+    type Error = ReportError;
+    fn try_from(hash: String) -> Result<Self, Self::Error> {
+        check_hash(hash).map(Self)
+    }
 }
 
 #[derive(Deserialize)]
@@ -82,7 +239,7 @@ struct Timing {
     latency_ms: Vec<u64>,
     unknown: u64,
 }
-#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 enum Source {
     Local,
@@ -93,38 +250,45 @@ enum Source {
     Built,
     Other,
     Probe,
-    #[serde(other)]
     Unknown,
 }
 
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Role {
+    Runtime,
+    Build,
+    Probe,
+}
+
 #[derive(Deserialize)]
+#[serde(try_from = "input::PathRecord")]
 struct Item {
-    id: String,
-    role: String,
+    id: StoreHash,
+    role: Role,
     bytes: u64,
     source: Source,
     covered: bool,
-    archive: Option<String>,
-    stored: Option<u64>,
-    refs: Vec<String>,
+    archive: Option<(NarDigest, NonZeroU64)>,
+    refs: Vec<StoreHash>,
 }
 
 #[derive(Default, Serialize)]
 struct Counts {
-    needed: u64,
-    covered: u64,
-    added: u64,
-    private: u64,
+    needed: u128,
+    covered: u128,
+    added: u128,
+    private: u128,
     #[serde(rename = "crossRunner")]
-    cross_runner: u64,
-    rerun: u64,
-    built: u64,
-    cached: u64,
-    unknown: u64,
-    missing: u64,
+    cross_runner: u128,
+    rerun: u128,
+    built: u128,
+    cached: u128,
+    unknown: u128,
+    missing: u128,
 }
 impl Counts {
-    fn add(&mut self, item: &Item, n: u64) {
+    fn add(&mut self, item: &Item, n: u128) {
         self.needed += n;
         if item.covered {
             self.covered += n;
@@ -138,8 +302,8 @@ impl Counts {
             Source::Private | Source::CrossRunner | Source::Rerun => {
                 self.private += n;
                 self.cached += n;
-                self.cross_runner += n * u64::from(item.source == Source::CrossRunner);
-                self.rerun += n * u64::from(item.source == Source::Rerun);
+                self.cross_runner += n * u128::from(item.source == Source::CrossRunner);
+                self.rerun += n * u128::from(item.source == Source::Rerun);
             }
             Source::Built => self.built += n,
             Source::Other => self.cached += n,
@@ -149,26 +313,72 @@ impl Counts {
     }
 }
 
-fn ratio(n: u64, d: u64) -> Option<f64> {
+fn ratio(n: u128, d: u128) -> Option<f64> {
     if d == 0 {
         None
     } else {
         Some(100.0 * n as f64 / d as f64)
     }
 }
-fn rates(c: &Counts) -> Value {
-    json!({"counts":c,"coverage":ratio(c.covered,c.needed),"private":ratio(c.private,c.added),"all":ratio(c.cached,c.added)})
+#[derive(Serialize)]
+struct Rates {
+    coverage: Option<f64>,
+    private: Option<f64>,
+    all: Option<f64>,
+    counts: Counts,
 }
-type Groups = BTreeMap<(String, String, String), (Counts, Counts)>;
+
+impl From<Counts> for Rates {
+    fn from(c: Counts) -> Self {
+        Self {
+            coverage: ratio(c.covered, c.needed),
+            private: ratio(c.private, c.added),
+            all: ratio(c.cached, c.added),
+            counts: c,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Reuse {
+    day: String,
+    platform: Group<System>,
+    purpose: Group<Purpose>,
+    paths: Rates,
+    bytes: Rates,
+}
+type Groups = BTreeMap<(String, Group<System>, Group<Purpose>), (Counts, Counts)>;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Sample {
+    day: String,
+    platform: System,
+    purpose: Purpose,
+    run: usize,
+    attempt: RunAttempt,
+    input_group: Option<usize>,
+    cache_group: Option<usize>,
+    build_ms: Option<u64>,
+    finish_ms: Option<u64>,
+    upload_bytes: Option<u64>,
+    overlap_ms: Option<u64>,
+    #[serde(rename = "latencyP50Ms")]
+    latency_p50_ms: Option<u64>,
+    #[serde(rename = "latencyP99Ms")]
+    latency_p99_ms: Option<u64>,
+    known: usize,
+    unknown: u64,
+}
 
 #[derive(Default)]
 struct Samples {
-    inputs: BTreeMap<String, usize>,
-    states: BTreeMap<String, usize>,
-    timing: Vec<Value>,
+    inputs: BTreeMap<InputHash, usize>,
+    states: BTreeMap<BaselineHash, usize>,
+    timing: Vec<Sample>,
 }
 
-fn number(map: &mut BTreeMap<String, usize>, key: &Option<String>) -> Option<usize> {
+fn number<T: Ord + Clone>(map: &mut BTreeMap<T, usize>, key: &Option<T>) -> Option<usize> {
     let next = map.len() + 1;
     Some(*map.entry(key.clone()?).or_insert(next))
 }
@@ -177,180 +387,253 @@ fn group(
     groups: &mut Groups,
     day: &str,
     obs: &Observation,
-    issues: &mut BTreeSet<String>,
+    issues: &mut Vec<Issue>,
     samples: &mut Samples,
     run: usize,
+    attempt: RunAttempt,
 ) {
     if !obs.missing.is_empty() {
-        issues.insert(format!("{day} 缺少部分平台数据"));
+        issues.push(Issue::Platform(day.into()));
     }
     for platform in &obs.platforms {
-        let system = match platform.system.as_str() {
-            "x86_64-linux" => "Linux",
-            "aarch64-darwin" => "macOS",
-            _ => continue,
-        };
+        let system = platform.system;
         // 沿用平台回执仍参加整轮续期模拟，但没有新增一次构建和上传。
-        if obs.attempt.is_some() && platform.attempt.is_some() && platform.attempt != obs.attempt {
+        if platform.attempt != attempt {
             continue;
         }
         if let Some(t) = &platform.timing {
             let mut values = t.latency_ms.clone();
             values.sort_unstable();
-            let percentile =
-                |p: usize| values.get((values.len() * p).div_ceil(100).saturating_sub(1));
-            samples.timing.push(json!({"day":day,"platform":system,"purpose":obs.purpose,
-                "run":run,"attempt":platform.attempt,"inputGroup":number(&mut samples.inputs,&platform.input),
-                "cacheGroup":number(&mut samples.states,&platform.baseline),"buildMs":t.build_ms,
-                "finishMs":t.finish_ms,"uploadBytes":t.upload_bytes,"overlapMs":t.overlap_ms,
-                "latencyP50Ms":percentile(50),"latencyP99Ms":percentile(99),"known":values.len(),"unknown":t.unknown}));
+            let percentile = |p: usize| {
+                values
+                    .get((values.len() * p).div_ceil(100).saturating_sub(1))
+                    .copied()
+            };
+            samples.timing.push(Sample {
+                day: day.into(),
+                platform: system,
+                purpose: obs.purpose,
+                run,
+                attempt: platform.attempt,
+                input_group: number(&mut samples.inputs, &platform.input),
+                cache_group: number(&mut samples.states, &platform.baseline),
+                build_ms: t.build_ms,
+                finish_ms: t.finish_ms,
+                upload_bytes: t.upload_bytes,
+                overlap_ms: t.overlap_ms,
+                latency_p50_ms: percentile(50),
+                latency_p99_ms: percentile(99),
+                known: values.len(),
+                unknown: t.unknown,
+            });
         } else {
-            issues.insert(format!("{day} {system} 缺少构建耗时"));
+            issues.push(Issue::Timing {
+                day: day.into(),
+                system: system.label(),
+            });
         }
         let mut seen = BTreeSet::new();
+        let mut missing = false;
         for p in &platform.paths {
-            if p.role == "probe" || !seen.insert(&p.id) {
+            if p.role == Role::Probe || !seen.insert(&p.id) {
                 continue;
             }
-            if p.source == Source::Missing {
-                issues.insert(format!("{day} {system} 缺少构建前基线"));
-            }
-            for purpose in [&obs.purpose[..], "all"] {
-                for label in [system, "all"] {
-                    let (paths, bytes) = groups
-                        .entry((day.to_owned(), label.to_owned(), purpose.to_owned()))
-                        .or_default();
+            missing |= p.source == Source::Missing;
+            for purpose in [Group::One(obs.purpose), Group::All] {
+                for label in [Group::One(system), Group::All] {
+                    let (paths, bytes) =
+                        groups.entry((day.to_owned(), label, purpose)).or_default();
                     paths.add(p, 1);
-                    bytes.add(p, p.bytes);
+                    bytes.add(p, u128::from(p.bytes));
                 }
             }
+        }
+        if missing {
+            issues.push(Issue::Baseline {
+                day: day.into(),
+                system: system.label(),
+            });
         }
     }
 }
 
+// 观测按北京时间自然日汇总。
+const BEIJING: Duration = Duration::hours(8);
 fn local_day(at: UtcDateTime) -> String {
-    (at + Duration::hours(8)).date().to_string()
+    (at + BEIJING).date().to_string()
+}
+
+enum Record {
+    Uploads { bytes: u128, complete: bool },
+    Inventory { bytes: u128, complete: bool },
+    Observation(Observation),
+}
+
+struct Row {
+    at: UtcDateTime,
+    run: RunId,
+    attempt: RunAttempt,
+    record: Record,
+}
+
+#[derive(Serialize)]
+struct Daily {
+    day: String,
+    bytes: u128,
+    complete: bool,
+}
+
+#[derive(Serialize)]
+struct Report {
+    start: String,
+    end: String,
+    reuse: Vec<Reuse>,
+    retention: Vec<Simulation>,
+    uploads: Vec<Daily>,
+    inventory: Vec<Daily>,
+    timing: Vec<Sample>,
+    issues: Vec<Issue>,
 }
 
 fn summarize(
-    mut rows: Vec<Value>,
+    mut rows: Vec<Row>,
     kind: Kind,
     since: UtcDateTime,
-    issues: &mut BTreeSet<String>,
-) -> Value {
+    now: UtcDateTime,
+    mut issues: Vec<Issue>,
+) -> Report {
     let mut observations = Vec::new();
-    let mut uploads = BTreeMap::<String, (u64, bool)>::new();
-    let mut inventory = BTreeMap::<String, (UtcDateTime, u64, bool)>::new();
+    let mut uploads = BTreeMap::new();
+    let mut inventory = BTreeMap::new();
     let mut groups = Groups::new();
     let mut samples = Samples::default();
     let mut runs = BTreeMap::new();
-    rows.sort_by_key(|r| r["measuredAt"].as_str().and_then(timestamp::parse));
-    for mut row in rows {
-        let Some(at) = row["measuredAt"].as_str().and_then(timestamp::parse) else {
-            issues.insert("报告缺少有效采集时间".to_owned());
-            continue;
-        };
-        if at < since {
+    rows.sort_by_key(|r| (r.at, r.run, r.attempt));
+    for Row {
+        at,
+        run,
+        attempt,
+        record,
+    } in rows
+    {
+        if at < since || at > now {
             continue;
         }
         let day = local_day(at);
         let next = runs.len() + 1;
-        let run = *runs.entry(row["_run"].as_u64()).or_insert(next);
-        if row.get("uploads").is_some() {
-            let u = &row["uploads"];
-            let Some(bytes) = u["bytes"].as_u64() else {
-                issues.insert(format!("{day} 上传量缺失"));
-                continue;
-            };
-            let entry = uploads.entry(day.clone()).or_insert((0, true));
-            entry.0 = entry.0.saturating_add(bytes);
-            entry.1 &= u["complete"] == true;
-            if !entry.1 {
-                issues.insert(format!("{day} 上传量仅为下限"));
+        let run = *runs.entry(run).or_insert(next);
+        match record {
+            Record::Uploads { bytes, complete } => {
+                if !complete {
+                    issues.push(Issue::Uploads(day.clone()));
+                }
+                let item = uploads.entry(day.clone()).or_insert(Daily {
+                    day,
+                    bytes: 0,
+                    complete: true,
+                });
+                item.bytes += bytes;
+                item.complete &= complete;
             }
-        } else if row.get("inventory").is_some() {
-            let inv = &row["inventory"];
-            let Some(bytes) = inv["totalBytes"].as_u64() else {
-                issues.insert(format!("{day} 盘点缺失"));
-                continue;
-            };
-            let entry =
-                inventory
-                    .entry(day.clone())
-                    .or_insert((at, bytes, inv["complete"] == true));
-            if at > entry.0 {
-                *entry = (at, bytes, inv["complete"] == true);
+            Record::Inventory { bytes, complete } => {
+                if !complete {
+                    issues.push(Issue::Inventory(day.clone()));
+                }
+                inventory.insert(
+                    day.clone(),
+                    Daily {
+                        day,
+                        bytes,
+                        complete,
+                    },
+                );
             }
-            if !entry.2 {
-                issues.insert(format!("{day} 存储盘点不完整"));
+            Record::Observation(obs) => {
+                group(
+                    &mut groups,
+                    &day,
+                    &obs,
+                    &mut issues,
+                    &mut samples,
+                    run,
+                    attempt,
+                );
+                observations.push((at, obs));
             }
-        } else if let Ok(obs) = from_value::<Observation>(row.take())
-            && matches!(obs.purpose.as_str(), "regular" | "prewarm")
-        {
-            group(&mut groups, &day, &obs, issues, &mut samples, run);
-            observations.push((at, obs));
-        } else {
-            issues.insert(format!("{day} 观测记录无法解析"));
         }
     }
-    let retention = if matches!(kind, Kind::Overview | Kind::Retention) {
-        simulate::compare(&mut observations, issues)
-    } else {
-        Vec::new()
+    let retention = match kind {
+        Kind::Overview | Kind::Retention => simulate::compare(&observations, &mut issues),
+        Kind::Reuse | Kind::Uploads => Vec::new(),
     };
-    let reuse=groups.into_iter().map(|((day,platform,purpose),(paths,bytes))|
-        json!({"day":day,"platform":platform,"purpose":purpose,"paths":rates(&paths),"bytes":rates(&bytes)})).collect::<Vec<_>>();
-    let uploads = uploads
+    let reuse = groups
         .into_iter()
-        .map(|(day, (bytes, complete))| json!({"day":day,"bytes":bytes,"complete":complete}))
-        .collect::<Vec<_>>();
-    let inventory = inventory
-        .into_iter()
-        .map(|(day, (_, bytes, complete))| json!({"day":day,"bytes":bytes,"complete":complete}))
-        .collect::<Vec<_>>();
-    json!({"reuse":reuse,"retention":retention,"uploads":uploads,"inventory":inventory,"timing":samples.timing})
+        .map(|((day, platform, purpose), (paths, bytes))| Reuse {
+            day,
+            platform,
+            purpose,
+            paths: paths.into(),
+            bytes: bytes.into(),
+        })
+        .collect();
+    Report {
+        start: local_day(since),
+        end: local_day(now),
+        reuse,
+        retention,
+        uploads: uploads.into_values().collect(),
+        inventory: inventory.into_values().collect(),
+        timing: samples.timing,
+        issues,
+    }
 }
 
-fn percent(value: &Value) -> String {
-    value
-        .as_f64()
-        .map_or_else(|| "缺失".to_string(), |n| format!("{n:.1}%"))
+fn percent(value: Option<f64>) -> String {
+    value.map_or_else(|| "缺失".to_owned(), |n| format!("{n:.1}%"))
 }
 
-pub async fn run(args: ReportArgs, ctx: &Inputs) -> Result<()> {
+fn print_rows<T: Serialize>(rows: &[T], label: &str) -> Result<(), BuilderError> {
+    for row in rows {
+        println!("{label}  {}", to_string(row)?);
+    }
+    Ok(())
+}
+
+pub async fn run(args: ReportArgs, ctx: &Inputs) -> Result<(), BuilderError> {
     let now = UtcDateTime::now();
+    let day = Duration::DAY.whole_seconds();
     let since = UtcDateTime::from_unix_timestamp(
-        ((now.unix_timestamp() + 28_800) / 86_400 + 1 - i64::from(args.days)) * 86_400 - 28_800,
-    )?;
-    let mut warnings = Vec::new();
-    let rows = input::actions(&args, since, &mut warnings, ctx).await?;
-    let mut issues = BTreeSet::from_iter(warnings);
-    let mut report = summarize(rows, args.kind, since, &mut issues);
-    let mut expected = Vec::new();
+        ((now + BEIJING).unix_timestamp().div_euclid(day) + 1 - i64::from(args.days)) * day
+            - BEIJING.whole_seconds(),
+    )
+    .map_err(ReportError::Date)?;
+    let mut issues = Vec::new();
+    let rows = input::actions(&args, since, &mut issues, ctx).await?;
+    let mut report = summarize(rows, args.kind, since, now, issues);
+    let mut check = |label: &'static str, days: usize| {
+        if days < usize::from(args.days) {
+            report.issues.push(Issue::Coverage {
+                label,
+                days,
+                expected: args.days,
+            });
+        }
+    };
     if matches!(args.kind, Kind::Overview | Kind::Uploads) {
-        expected.extend([("uploads", "上传量"), ("inventory", "存储盘点")]);
+        check("上传量", report.uploads.len());
+        check("存储盘点", report.inventory.len());
     }
     if matches!(args.kind, Kind::Overview | Kind::Reuse | Kind::Retention) {
-        expected.push(("reuse", "复用统计"));
+        check(
+            "复用统计",
+            report
+                .reuse
+                .iter()
+                .map(|v| &v.day)
+                .collect::<BTreeSet<_>>()
+                .len(),
+        );
     }
-    for (key, label) in expected {
-        let dates = report[key]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|v| v["day"].as_str())
-            .collect::<BTreeSet<_>>();
-        if dates.len() < usize::from(args.days) {
-            issues.insert(format!(
-                "{label} 覆盖 {} / {} 天，未观测日期不计为零",
-                dates.len(),
-                args.days
-            ));
-        }
-    }
-    report["start"] = json!(local_day(since));
-    report["end"] = json!(local_day(now));
-    report["issues"] = json!(issues);
     if let Some(path) = args.html {
         let safe = to_string(&report)?.replace('<', "\\u003c");
         fs::write(
@@ -361,40 +644,30 @@ pub async fn run(args: ReportArgs, ctx: &Inputs) -> Result<()> {
     if args.json {
         println!("{}", to_string_pretty(&report)?);
     } else {
-        println!(
-            "缓存统计  {} 至 {}（北京时间）",
-            local_day(since),
-            local_day(now)
-        );
-        for item in report["reuse"].as_array().into_iter().flatten() {
-            let c = &item["paths"];
-            let b = &item["bytes"];
+        println!("缓存统计  {} 至 {}（北京时间）", report.start, report.end);
+        for item in &report.reuse {
+            let c = &item.paths;
+            let b = &item.bytes;
             println!(
                 "{} {} {}  覆盖 {} / {}  私有复用 {} / {}  全部复用 {} / {}（路径数 / NAR 大小）  同轮跨机 {}  重跑 {}",
-                item["day"],
-                item["platform"],
-                item["purpose"],
-                percent(&c["coverage"]),
-                percent(&b["coverage"]),
-                percent(&c["private"]),
-                percent(&b["private"]),
-                percent(&c["all"]),
-                percent(&b["all"]),
-                c["counts"]["crossRunner"],
-                c["counts"]["rerun"]
+                item.day,
+                to_string(&item.platform)?,
+                to_string(&item.purpose)?,
+                percent(c.coverage),
+                percent(b.coverage),
+                percent(c.private),
+                percent(b.private),
+                percent(c.all),
+                percent(b.all),
+                c.counts.cross_runner,
+                c.counts.rerun
             );
         }
-        for (name, label) in [
-            ("uploads", "上传"),
-            ("inventory", "存储"),
-            ("timing", "平台样本（null 表示未知）"),
-            ("retention", "保留模拟"),
-        ] {
-            for item in report[name].as_array().into_iter().flatten() {
-                println!("{label}  {item}");
-            }
-        }
-        for issue in issues {
+        print_rows(&report.uploads, "上传")?;
+        print_rows(&report.inventory, "存储")?;
+        print_rows(&report.timing, "平台样本（null 表示未知）")?;
+        print_rows(&report.retention, "保留模拟")?;
+        for issue in &report.issues {
             eprintln!("警告  {issue}");
         }
     }
@@ -402,73 +675,4 @@ pub async fn run(args: ReportArgs, ctx: &Inputs) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::from_str;
-
-    use super::*;
-    #[test]
-    fn weighted_groups_exclude_probe_and_local_but_keep_unknown() {
-        let time = UtcDateTime::now();
-        let mut rows = vec![];
-        for (purpose, source) in [
-            ("regular", "private"),
-            ("prewarm", "local"),
-            ("regular", "unknown"),
-            ("regular", "other"),
-        ] {
-            let path = json!({"id":"private-path","role":"build","bytes":if source=="private"{10}else{30},"source":source,"covered":true,"refs":[]});
-            let mut probe = path.clone();
-            probe["role"] = json!("probe");
-            rows.push(json!({"measuredAt":timestamp::precise_z(time),"purpose":purpose,"missing":[],"platforms":[
-                {"system":"aarch64-darwin","paths":[path,path,probe]}]}));
-        }
-        let result = summarize(rows, Kind::Reuse, time, &mut BTreeSet::new());
-        let all = result["reuse"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|v| v["platform"] == "all" && v["purpose"] == "all")
-            .unwrap();
-        assert_eq!(all["paths"]["counts"]["needed"], 4);
-        assert_eq!(all["paths"]["counts"]["added"], 3);
-        assert_eq!(all["bytes"]["counts"]["added"], 70);
-        assert_eq!(all["paths"]["counts"]["unknown"], 1);
-        assert_eq!(all["paths"]["counts"]["cached"], 2);
-        assert!(!result.to_string().contains("private-path"));
-        assert_eq!(
-            local_day(timestamp::parse("2026-11-30T16:01:00Z").unwrap()),
-            "2026-12-01"
-        );
-    }
-
-    #[test]
-    fn history_separates_reuse_sources_and_anonymizes_comparable_samples() {
-        let now = UtcDateTime::now();
-        // 与采集 Action 使用同一份来源和覆盖率样例。
-        let mut paths: Vec<Value> = from_str(include_str!("report/reuse-sample.json")).unwrap();
-        for (i, path) in paths.iter_mut().enumerate() {
-            path["id"] = json!(i.to_string());
-            path["bytes"] = json!(10);
-            path["role"] = json!("build");
-            path["refs"] = json!([]);
-        }
-        let row = json!({"measuredAt":timestamp::precise_z(now),"purpose":"regular","missing":[],
-            "platforms":[{"system":"x86_64-linux","input":"private-input","baseline":"private-state","paths":paths,
-            "timing":{"buildMs":1000,"finishMs":300,"uploadBytes":80,"overlapMs":50,"latencyMs":[200],"unknown":1}}]});
-        let data = summarize(
-            vec![row.clone(), row],
-            Kind::Overview,
-            now,
-            &mut BTreeSet::new(),
-        );
-        let counts = &data["reuse"][0]["paths"]["counts"];
-        assert_eq!(counts["private"], 8);
-        assert_eq!(counts["covered"], 4);
-        assert_eq!(counts["crossRunner"], 2);
-        assert_eq!(counts["rerun"], 2);
-        assert_eq!(counts["unknown"], 4);
-        assert_eq!(data["timing"][0]["latencyP50Ms"], 200);
-        assert_eq!(data["timing"][1]["cacheGroup"], 1);
-        assert!(!data.to_string().contains("private-"));
-    }
-}
+mod tests;

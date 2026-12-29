@@ -2,8 +2,8 @@ use std::collections::HashSet;
 
 use clap::Args;
 use nixcache_core::{
-    CacheSelector, CascadeMode, FilterPredicates, SelectionScope, SizeFilter, StoreHash,
-    SystemArch, TimeFilter, timestamp,
+    CacheSelector, CascadeMode, FilterPredicates, JobId, RunId, SelectionScope, SizeFilter,
+    StoreHash, SystemArch, TimeFilter, timestamp,
 };
 use time::{SignedDuration, UtcDateTime};
 
@@ -21,8 +21,8 @@ pub struct CacheSelectorArgs {
     #[arg(long, help = "Name/Path glob or substring patterns")]
     pub patterns: Vec<String>,
 
-    #[arg(long, help = "Filter by target system architecture(s)")]
-    pub system: Vec<String>,
+    #[arg(long,value_parser=SystemArch::parse_strict, help = "Filter by target system architecture(s)")]
+    pub system: Vec<SystemArch>,
 
     #[arg(long, help = "Path to flake directory to evaluate outputs")]
     pub flake_path: Option<String>,
@@ -45,51 +45,44 @@ pub struct CacheSelectorArgs {
     )]
     pub newer_than: Option<String>,
 
-    #[arg(long, help = "Minimum NAR size threshold (e.g., 500M, 1G, 1048576)")]
-    pub min_size: Option<String>,
+    #[arg(long,value_parser=size, help = "Minimum NAR size threshold (e.g., 500M, 1G, 1048576)")]
+    pub min_size: Option<u64>,
 
-    #[arg(long, help = "Maximum NAR size threshold (e.g., 100M, 2G, 5242880)")]
-    pub max_size: Option<String>,
+    #[arg(long,value_parser=size, help = "Maximum NAR size threshold (e.g., 100M, 2G, 5242880)")]
+    pub max_size: Option<u64>,
 
     #[arg(long, help = "Filter by origin CI Job ID(s)")]
-    pub origin_job: Vec<String>,
+    pub origin_job: Vec<JobId>,
 
     #[arg(long, help = "Filter by origin CI Run ID(s)")]
-    pub origin_run: Vec<u64>,
+    pub origin_run: Vec<RunId>,
 
     #[arg(long, help = "Cascade mode: exact, dependents, transitive, full")]
-    pub cascade: Option<String>,
+    pub cascade: Option<CascadeMode>,
 }
 
 pub fn parse_size_str(s: &str) -> Option<u64> {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let (num_part, unit) = if let Some(last) = trimmed.chars().last() {
-        if last.is_alphabetic() {
-            (
-                &trimmed[..trimmed.len() - 1],
-                Some(last.to_ascii_uppercase()),
-            )
-        } else {
-            (trimmed, None)
-        }
-    } else {
-        (trimmed, None)
+    let text = s.trim();
+    let (digits, unit) = text.split_at(text.bytes().take_while(u8::is_ascii_digit).count());
+    let exponent = match unit.trim().to_ascii_uppercase().as_str() {
+        "" | "B" => 0,
+        "K" => 1,
+        "M" => 2,
+        "G" => 3,
+        "T" => 4,
+        _ => return None,
     };
-
-    let base: u64 = num_part.trim().parse().ok()?;
-    match unit {
-        Some('B') => Some(base),
-        Some('K') => Some(base * 1024),
-        Some('M') => Some(base * 1024 * 1024),
-        Some('G') => Some(base * 1024 * 1024 * 1024),
-        Some('T') => Some(base * 1024 * 1024 * 1024 * 1024),
-        None => Some(base),
-        _ => None,
-    }
+    digits
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024_u64.pow(exponent))
 }
+fn size(s: &str) -> Result<u64, InvalidSize> {
+    parse_size_str(s).ok_or(InvalidSize)
+}
+#[derive(thiserror::Error, Debug)]
+#[error("需要不溢出的字节数，可选单位 B、K、M、G、T")]
+struct InvalidSize;
 
 pub fn parse_duration_or_datetime(s: &str) -> Option<UtcDateTime> {
     parse_time_at(s, UtcDateTime::now())
@@ -159,11 +152,7 @@ impl CacheSelectorArgs {
     }
 
     pub fn resolve_systems(&self) -> Vec<SystemArch> {
-        let mut systems = Vec::new();
-        for sys_str in &self.system {
-            systems.push(SystemArch::from(sys_str.as_str()));
-        }
-        systems
+        self.system.clone()
     }
 
     pub fn resolve_flake_path(&self) -> Option<String> {
@@ -196,78 +185,29 @@ impl CacheSelectorArgs {
         let older = resolve_time(self.older_than.as_deref(), "--older-than", now)?;
         let newer = resolve_time(self.newer_than.as_deref(), "--newer-than", now)?;
         Ok(match (older, newer) {
-            (Some(o), Some(n)) => Some(TimeFilter::Between(o.min(n), o.max(n))),
+            (Some(o), Some(n)) => Some(TimeFilter::between(n, o).ok_or(CliError::TimeRange)?),
             (Some(o), None) => Some(TimeFilter::Before(o)),
             (None, Some(n)) => Some(TimeFilter::After(n)),
             (None, None) => None,
         })
     }
 
-    pub fn resolve_min_size(&self) -> Option<u64> {
-        self.min_size
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .and_then(|s| parse_size_str(&s))
-    }
-
-    pub fn resolve_max_size(&self) -> Option<u64> {
-        self.max_size
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .and_then(|s| parse_size_str(&s))
-    }
-
-    pub fn resolve_size_filter(&self) -> Option<SizeFilter> {
-        let min = self.resolve_min_size();
-        let max = self.resolve_max_size();
-
-        match (min, max) {
-            (Some(mi), Some(ma)) => Some(SizeFilter::Range(mi, ma)),
-            (Some(mi), None) => Some(SizeFilter::MinBytes(mi)),
-            (None, Some(ma)) => Some(SizeFilter::MaxBytes(ma)),
+    pub fn resolve_size_filter(&self) -> Result<Option<SizeFilter>, CliError> {
+        Ok(match (self.min_size, self.max_size) {
+            (Some(min), Some(max)) => Some(SizeFilter::range(min, max).ok_or(CliError::SizeRange)?),
+            (Some(min), None) => Some(SizeFilter::MinBytes(min)),
+            (None, Some(max)) => Some(SizeFilter::MaxBytes(max)),
             (None, None) => None,
-        }
+        })
     }
-
     pub fn resolve_cascade(&self, default_mode: CascadeMode) -> CascadeMode {
-        let mode_str = self
-            .cascade
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_ascii_lowercase());
-
-        if let Some(m) = mode_str {
-            match m.as_str() {
-                "exact" | "none" => CascadeMode::Exact,
-                "dependents" | "dependent" | "downstream" => CascadeMode::Dependents,
-                "transitive" | "forward" | "dependencies" => CascadeMode::Transitive,
-                "full" | "full-tree" | "all" => CascadeMode::FullTree,
-                _ => default_mode,
-            }
-        } else {
-            default_mode
-        }
+        self.cascade.unwrap_or(default_mode)
     }
-
-    pub fn resolve_origin_jobs(&self) -> HashSet<String> {
-        let mut jobs = HashSet::new();
-        for j in &self.origin_job {
-            jobs.insert(j.clone());
-        }
-        jobs
+    pub fn resolve_origin_jobs(&self) -> HashSet<JobId> {
+        self.origin_job.iter().cloned().collect()
     }
-
-    pub fn resolve_origin_runs(&self) -> HashSet<u64> {
-        let mut runs = HashSet::new();
-        for r in &self.origin_run {
-            runs.insert(*r);
-        }
-        runs
+    pub fn resolve_origin_runs(&self) -> HashSet<RunId> {
+        self.origin_run.iter().copied().collect()
     }
 
     /// 提取解析后的纯过滤谓词集合
@@ -276,41 +216,106 @@ impl CacheSelectorArgs {
         extra_hashes: &[StoreHash],
     ) -> Result<FilterPredicates, CliError> {
         let mut store_hashes: HashSet<StoreHash> = self.resolve_hashes()?.into_iter().collect();
+        if (self.hashes.is_some() && store_hashes.is_empty())
+            || self.patterns.iter().any(|p| p.trim().is_empty())
+        {
+            return Err(CliError::EmptySelection);
+        }
+        let has_flake = self.flake_path.is_some() || self.attributes.is_some();
+        if has_flake
+            && (self.resolve_flake_path().is_none() || self.resolve_attributes().is_empty())
+        {
+            return Err(CliError::FlakeSelection);
+        }
         store_hashes.extend(extra_hashes.iter().cloned());
 
-        Ok(FilterPredicates {
+        let predicates = FilterPredicates {
             store_hashes,
             patterns: self.resolve_patterns(),
             systems: self.resolve_systems().into_iter().collect(),
             time_filter: self.resolve_time_filter()?,
-            size_filter: self.resolve_size_filter(),
+            size_filter: self.resolve_size_filter()?,
             origin_jobs: self.resolve_origin_jobs(),
             origin_runs: self.resolve_origin_runs(),
-        })
+        };
+        if self.all && (has_flake || predicates.has_item_filters()) {
+            return Err(CliError::AllConflict);
+        }
+        Ok(predicates)
     }
 
     /// 转换为专用于 list 只读查询的选择器（默认策略：SelectAll）
     pub fn to_list_selector(&self, extra_hashes: &[StoreHash]) -> Result<CacheSelector, CliError> {
-        let is_all = self.resolve_all();
         let predicates = self.resolve_predicates(extra_hashes)?;
+        if self.flake_path.is_some() && extra_hashes.is_empty() {
+            return Err(CliError::FlakeSelection);
+        }
+        Ok(self.selector(predicates))
+    }
+    pub(crate) fn selector(&self, predicates: FilterPredicates) -> CacheSelector {
         let systems = predicates.systems.clone();
 
-        let scope = if is_all || predicates.is_empty() {
+        let scope = if self.all || predicates.is_empty() {
             SelectionScope::All { systems }
         } else {
             SelectionScope::Filtered(Box::new(predicates))
         };
 
-        Ok(CacheSelector {
+        CacheSelector {
             scope,
             cascade_mode: self.resolve_cascade(CascadeMode::Exact),
-        })
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_bounds_cannot_widen_a_query() {
+        for invalid in ["10字", "12µ", "18446744073709551615K", "", "-8", "1.5G"] {
+            assert_eq!(parse_size_str(invalid), None);
+        }
+        assert_eq!(parse_size_str("18446744073709551615"), Some(u64::MAX));
+        for unit in ["B", "K", "M", "G", "T"] {
+            for n in 0..64u64 {
+                assert_eq!(
+                    parse_size_str(&format!("{n}{unit}")),
+                    parse_size_str(&format!("{n}{}", unit.to_lowercase()))
+                );
+            }
+        }
+        let mut args = CacheSelectorArgs {
+            older_than: Some("7d".into()),
+            newer_than: Some("30d".into()),
+            ..Default::default()
+        };
+        assert!(args.to_list_selector(&[]).is_ok());
+        args.older_than = Some("31d".into());
+        assert!(matches!(
+            args.to_list_selector(&[]),
+            Err(CliError::TimeRange)
+        ));
+        args.older_than = Some("30d".into());
+        assert!(args.to_list_selector(&[]).is_err());
+        let mut args = CacheSelectorArgs {
+            min_size: Some(2),
+            max_size: Some(1),
+            ..Default::default()
+        };
+        assert!(matches!(
+            args.to_list_selector(&[]),
+            Err(CliError::SizeRange)
+        ));
+        args.max_size = Some(2);
+        assert!(args.to_list_selector(&[]).is_ok());
+        args.all = true;
+        assert!(matches!(
+            args.to_list_selector(&[]),
+            Err(CliError::AllConflict)
+        ));
+    }
 
     #[test]
     fn time_filters_preserve_valid_boundaries() {
@@ -337,7 +342,7 @@ mod tests {
                 let args = CacheSelectorArgs {
                     older_than: older.then(|| value.into()),
                     newer_than: (!older).then(|| value.into()),
-                    system: vec!["x86_64-linux".into()],
+                    system: vec![SystemArch::X86_64Linux],
                     ..Default::default()
                 };
                 assert!(args.to_list_selector(&[]).is_err(), "{value}");
@@ -353,14 +358,14 @@ mod tests {
                 "s66mzxpvicwk07gjbjfw9izjfa797vsw,00000000000000000000000000000001".to_string(),
             ),
             patterns: vec!["*chromium*".to_string()],
-            system: vec!["x86_64-linux".to_string()],
-            older_than: Some("30d".to_string()),
-            newer_than: Some("7d".to_string()),
-            cascade: Some("transitive".to_string()),
-            min_size: Some("500M".to_string()),
-            max_size: Some("2G".to_string()),
-            origin_job: vec!["job1".to_string()],
-            origin_run: vec![12345],
+            system: vec![SystemArch::X86_64Linux],
+            older_than: Some("7d".to_string()),
+            newer_than: Some("30d".to_string()),
+            cascade: Some(CascadeMode::Transitive),
+            min_size: parse_size_str("500M"),
+            max_size: parse_size_str("2G"),
+            origin_job: vec!["job1".parse().unwrap()],
+            origin_run: vec![12345.try_into().unwrap()],
             ..Default::default()
         };
 
@@ -374,11 +379,17 @@ mod tests {
             CascadeMode::Transitive
         );
         assert_eq!(
-            args.resolve_size_filter(),
-            Some(SizeFilter::Range(500 * 1024 * 1024, 2 * 1024 * 1024 * 1024))
+            args.resolve_size_filter().unwrap(),
+            SizeFilter::range(500 * 1024 * 1024, 2 * 1024 * 1024 * 1024)
         );
-        assert!(args.resolve_origin_jobs().contains("job1"));
-        assert!(args.resolve_origin_runs().contains(&12345));
+        assert!(
+            args.resolve_origin_jobs()
+                .contains(&"job1".parse().unwrap())
+        );
+        assert!(
+            args.resolve_origin_runs()
+                .contains(&12345.try_into().unwrap())
+        );
 
         let selector = args.to_list_selector(&[]).unwrap();
         assert_eq!(selector.cascade_mode, CascadeMode::Transitive);
@@ -386,7 +397,7 @@ mod tests {
             assert_eq!(predicates.store_hashes.len(), 2);
             assert_eq!(
                 predicates.size_filter,
-                Some(SizeFilter::Range(500 * 1024 * 1024, 2 * 1024 * 1024 * 1024))
+                SizeFilter::range(500 * 1024 * 1024, 2 * 1024 * 1024 * 1024)
             );
         } else {
             panic!("Expected SelectionScope::Filtered");

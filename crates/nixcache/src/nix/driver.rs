@@ -1,5 +1,8 @@
+use super::filter::NixPathInfoFields;
 use nixcache_core::json::from_str;
-use serde_json::{Value, from_value};
+use nixcache_core::{StoreHash, SystemArch, validate_store_path};
+use serde::Deserialize;
+use std::collections::BTreeMap;
 use tokio::process::Command;
 
 use crate::{
@@ -12,7 +15,7 @@ use crate::{
 pub struct NixCli;
 
 impl NixCli {
-    pub async fn current_system(&self) -> Result<String, BuilderError> {
+    pub async fn current_system(&self) -> Result<SystemArch, BuilderError> {
         let output = Command::new("nix")
             .args([
                 "eval",
@@ -33,7 +36,9 @@ impl NixCli {
             .into());
         }
 
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        Ok(SystemArch::parse_strict(
+            String::from_utf8_lossy(&output.stdout).trim(),
+        )?)
     }
 
     /// 只查询指定路径，供捕获构建依赖和重新读取签名时使用。
@@ -80,49 +85,79 @@ impl NixCli {
         }
 
         all_items.sort_by(|a, b| a.path.cmp(&b.path));
+        for pair in all_items.windows(2) {
+            if pair[0].path == pair[1].path && pair[0] != pair[1] {
+                return Err(NixExecError::ConflictingMetadata(pair[0].path.clone()).into());
+            }
+        }
         all_items.dedup_by(|a, b| a.path == b.path);
         Ok(all_items)
     }
 }
 
-pub fn parse_path_info_items_typed(json_str: &str) -> Result<Vec<NixPathInfoItem>, BuilderError> {
-    let parsed: Value = from_str(json_str)?;
-    parse_path_info_value_typed(&parsed)
+// 映射值为 null 时仅能确认路径。列表与映射共用同一套路径一致性校验。
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PathInfo {
+    List(Vec<NixPathInfoFields>),
+    Map(BTreeMap<String, Option<NixPathInfoFields>>),
+}
+impl PathInfo {
+    fn entries(self) -> Result<Vec<(String, Option<NixPathInfoFields>)>, NixExecError> {
+        match self {
+            Self::List(items) => Ok(items
+                .into_iter()
+                .map(|item| (item.path.clone(), Some(item)))
+                .collect()),
+            Self::Map(items) => items
+                .into_iter()
+                .map(|(key, mut item)| {
+                    if let Some(meta) = &mut item {
+                        if !meta.path.is_empty() && meta.path != key {
+                            return Err(NixExecError::ConflictingPath {
+                                key,
+                                path: meta.path.clone(),
+                            });
+                        }
+                        meta.path.clone_from(&key);
+                    }
+                    Ok((key, item))
+                })
+                .collect(),
+        }
+    }
+}
+pub(super) fn path_hashes(json: &str) -> Result<Vec<StoreHash>, BuilderError> {
+    from_str::<PathInfo>(json)?
+        .entries()?
+        .into_iter()
+        .map(|(path, _)| Ok(validate_store_path(&path)?))
+        .collect()
 }
 
-fn parse_path_info_value_typed(parsed: &Value) -> Result<Vec<NixPathInfoItem>, BuilderError> {
-    if let Some(arr) = parsed.as_array() {
-        let mut list = Vec::with_capacity(arr.len());
-        for v in arr {
-            let item: NixPathInfoItem = from_value(v.clone())?;
-            list.push(item);
-        }
-        Ok(list)
-    } else if let Some(obj) = parsed.as_object() {
-        let mut list = Vec::with_capacity(obj.len());
-        for (path, v) in obj {
-            let mut item: NixPathInfoItem = if v.is_null() {
-                NixPathInfoItem {
-                    path: path.clone(),
-                    ..Default::default()
-                }
-            } else {
-                from_value(v.clone())?
-            };
-            if item.path.is_empty() {
-                item.path = path.clone();
-            }
-            list.push(item);
-        }
-        Ok(list)
-    } else {
-        Err(NixExecError::Execution("Unexpected path-info JSON format".to_string()).into())
-    }
+pub fn parse_path_info_items_typed(json_str: &str) -> Result<Vec<NixPathInfoItem>, BuilderError> {
+    from_str::<PathInfo>(json_str)?
+        .entries()?
+        .into_iter()
+        .map(|(path, item)| {
+            let fields = item.ok_or(NixExecError::MissingMetadata(path))?;
+            Ok(NixPathInfoItem::try_from(fields)?)
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_path_info_items_typed;
+    use super::{parse_path_info_items_typed, path_hashes};
+    #[test]
+    fn path_only_does_not_claim_metadata() {
+        let json = r#"{"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x":null}"#;
+        assert_eq!(path_hashes(json).unwrap().len(), 1);
+        assert!(parse_path_info_items_typed(json).is_err());
+        let conflict = r#"{"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x":{"path":"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-y"}}"#;
+        assert!(path_hashes(conflict).is_err());
+        assert!(parse_path_info_items_typed(conflict).is_err());
+    }
     #[test]
     fn test_parse_path_info_invalid_format() {
         let json_data = "invalid string";
@@ -134,7 +169,7 @@ mod tests {
         let json_arr = r#"[
             {
                 "path": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-typed-1",
-                "narHash": "sha256:1111",
+                "narHash": "sha256:0111111111111111111111111111111111111111111111111111",
                 "narSize": 100,
                 "references": ["/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-dep"],
                 "signatures": ["sig1"]
@@ -147,7 +182,10 @@ mod tests {
             items[0].path,
             "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-typed-1"
         );
-        assert_eq!(items[0].nar_hash, "sha256:1111");
+        assert_eq!(
+            items[0].nar_hash,
+            "sha256:0111111111111111111111111111111111111111111111111111"
+        );
         assert_eq!(items[0].nar_size, 100);
         assert_eq!(
             items[0].normalized_references(),
@@ -156,7 +194,7 @@ mod tests {
 
         let json_map = r#"{
             "/nix/store/cccccccccccccccccccccccccccccccc-typed-map": {
-                "narHash": "sha256:2222",
+                "narHash": "sha256:0222222222222222222222222222222222222222222222222222",
                 "narSize": 200,
                 "references": []
             }

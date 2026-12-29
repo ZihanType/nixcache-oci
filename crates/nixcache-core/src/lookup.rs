@@ -20,7 +20,7 @@ impl<'a> NarRequest<'a> {
     }
 
     pub fn resolve(&self, entry: IndexEntry) -> Option<NarDigest> {
-        (entry.nar_basename() == self.name).then_some(entry.nar_digest)
+        (entry.nar_basename() == self.name).then(|| entry.nar_digest.clone())
     }
 }
 
@@ -68,14 +68,18 @@ pub fn build_nar_lookup_map<K>(entries: &HashMap<K, IndexEntry>) -> HashMap<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{NarInfoMeta, fixtures::fields};
 
     #[test]
     fn nar_lookup_requires_exact_name() {
         let name = "00000000000000000000000000000001.nar.zst";
         let request = NarRequest::new(name);
         assert!(request.hash().is_some());
-        let mut entry = IndexEntry::default();
-        entry.narinfo_meta.nar_basename = name.to_owned();
+        let mut input = fields(request.hash().unwrap(), "pkg");
+        let mut meta = (*input.narinfo_meta).clone();
+        meta.nar_basename = name.to_owned();
+        input.narinfo_meta = NarInfoMeta::try_from(meta).unwrap();
+        let entry = IndexEntry::try_from(input).unwrap();
         assert!(request.resolve(entry.clone()).is_some());
         assert!(
             NarRequest::new(&name.replace("zst", "xz"))

@@ -1,28 +1,29 @@
 //! 受控清单只描述一条私有路径。根据同一份 narinfo 重建清单，可离线核对索引中的身份。
+use crate::error::DescriptorError;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     slice::from_ref,
 };
 
 use nixcache_core::json::from_str;
 use nixcache_core::{
-    IndexEntry, NarDigest, NarInfo, PathManifest, StoreHash, metadata::verified_content,
-    signature::verify_signature, timestamp, validate_store_path,
+    CoreError, IndexEntry, IndexEntryFields, NarDigest, NarInfo, PathManifest, StoreHash,
+    metadata::verified_content, signature::verify_signature, timestamp, validate_store_path,
 };
-use serde_json::{Value, to_value};
+use serde::Deserialize;
 use time::UtcDateTime;
 
 use super::{
     OciClient,
-    retention::{MANAGED_KIND, artifact_manifest, canonical_json},
+    retention::{MANAGED_KIND, ManagedKind, artifact_manifest},
 };
 use crate::{
-    ContentDigest, OciError, OciImageManifest, OciTransport, backend::ghcr::PACKAGE_SUFFIX,
-    manifest::NAR_MEDIA_TYPE,
+    ContentDigest, DescriptorMediaType as Media, OciError, OciImageManifest, OciTransport,
+    backend::ghcr::PACKAGE_SUFFIX,
 };
 
 pub const PATH_PREFIX: &str = "nixcache-path-";
-const PATH_KIND: &str = "path-v1";
+
 const NARINFO: &str = "org.nixos.nixcache.narinfo";
 const BINDING: &str = "org.nixos.nixcache.binding";
 
@@ -36,10 +37,10 @@ pub struct PathClient<'a, T: OciTransport> {
     client: &'a OciClient<T>,
 }
 
-fn invalid(details: &str) -> OciError {
+fn invalid(details: DescriptorError) -> OciError {
     OciError::InvalidDescriptor {
-        target: PATH_KIND.into(),
-        details: details.into(),
+        target: ManagedKind::Path.as_str().into(),
+        details,
     }
 }
 
@@ -69,32 +70,37 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         let size = entry
             .narinfo_meta
             .file_size
-            .ok_or_else(|| invalid("缺少压缩大小"))?;
-        let mut manifest = artifact_manifest(PATH_KIND, NAR_MEDIA_TYPE, &entry.nar_digest, size);
+            .ok_or_else(|| invalid(DescriptorError::NoFileSize))?;
+        let mut manifest = artifact_manifest(
+            ManagedKind::Path,
+            Media::Nar,
+            ContentDigest::parse(entry.nar_digest.as_str())?,
+            size,
+        );
         // 平台、构建轮次、创建时间和上传者不能改变同一路径版本的清单。
-        manifest.annotations = Some(HashMap::from([
-            (MANAGED_KIND.into(), PATH_KIND.into()),
+        manifest.annotations = Some(BTreeMap::from([
+            (MANAGED_KIND.into(), ManagedKind::Path.as_str().into()),
             (NARINFO.into(), entry.to_narinfo_string()),
             (BINDING.into(), binding.into()),
         ]));
-        manifest.validate_for(self.client.limits(), PATH_KIND)?;
-        Ok(canonical_json(&to_value(manifest)?))
+        manifest.validate_for(self.client.limits(), ManagedKind::Path.as_str())?;
+        Ok(manifest.canonical_json()?)
     }
 
     /// 不访问网络。只接受可信 Nix 签名和同一密钥对本包完整 narinfo 的独立签名。
     pub fn verify(&self, entry: &IndexEntry, key: &str) -> Result<StoreHash, OciError> {
         let (hash, _) =
-            verified_content(entry, key).ok_or_else(|| invalid("路径、归档或 Nix 签名不符"))?;
+            verified_content(entry, key).ok_or_else(|| invalid(DescriptorError::Signature))?;
         let proof = entry
             .manifest
             .as_ref()
-            .ok_or_else(|| invalid("缺少路径清单身份"))?;
+            .ok_or_else(|| invalid(DescriptorError::NoProof))?;
         let message = self.message(&entry.to_narinfo_string());
         verify_signature(key, &message, from_ref(&proof.binding))
-            .ok_or_else(|| invalid("路径与归档的绑定签名不符"))?;
+            .ok_or_else(|| invalid(DescriptorError::Binding))?;
         let body = self.body(entry, &proof.binding)?;
         if ContentDigest::from_bytes(body.as_bytes()).as_str() != proof.digest.as_str() {
-            return Err(invalid("索引与路径清单摘要不符"));
+            return Err(invalid(DescriptorError::ProofDigest));
         }
         Ok(hash)
     }
@@ -110,6 +116,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         if let Some(stored) = self.read(&tag(hash, archive), key).await? {
             return Ok(stored
                 .manifest
+                .as_ref()
                 .is_some_and(|proof| proof.digest == *expected));
         }
         // 重建可选中已失去标签的版本。只在标签明确不存在时按冻结摘要复验原件。
@@ -126,18 +133,18 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         let (path, hex) = reference
             .strip_prefix(PATH_PREFIX)
             .and_then(|s| s.split_once('-'))
-            .ok_or_else(|| invalid("路径清单标签无效"))?;
+            .ok_or_else(|| invalid(DescriptorError::Tag))?;
         let hash = StoreHash::parse(path)?;
         let digest = NarDigest::new_sha256(hex)?;
         if reference != tag(&hash, &digest) {
-            return Err(invalid("路径清单标签不规范"));
+            return Err(invalid(DescriptorError::NoncanonicalTag));
         }
         let Some(raw) = self.client.manifests().get(reference).await? else {
             return Ok(None);
         };
         let (actual, entry) = self.decode(&raw, key)?;
         if actual != hash || entry.nar_digest != digest {
-            return Err(invalid("清单与标签路径或归档不匹配"));
+            return Err(invalid(DescriptorError::TagMismatch));
         }
         Ok(Some(entry))
     }
@@ -151,14 +158,22 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
                 return PathCandidate::Verified(hash, Box::new(entry));
             }
         }
-        let parsed = from_str::<Value>(raw).ok();
-        let notes = parsed.as_ref().and_then(|m| m.get("annotations"));
-        let info = notes.and_then(|n| n.get(NARINFO)).and_then(Value::as_str);
+        // 损坏清单只能提取候选路径以阻断错误回源，绝不能据此恢复内容。
+        #[derive(Deserialize)]
+        struct Hints {
+            #[serde(rename = "org.nixos.nixcache.narinfo")]
+            narinfo: Option<String>,
+            #[serde(rename = "org.nixos.nixcache.managed")]
+            managed: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Envelope {
+            annotations: Option<Hints>,
+        }
+        let notes = from_str::<Envelope>(raw).ok().and_then(|m| m.annotations);
+        let info = notes.as_ref().and_then(|n| n.narinfo.as_deref());
         if info.is_none()
-            && notes
-                .and_then(|n| n.get(MANAGED_KIND))
-                .and_then(Value::as_str)
-                != Some(PATH_KIND)
+            && notes.as_ref().and_then(|n| n.managed.as_deref()) != Some(ManagedKind::Path.as_str())
             && tags.clone().next().is_none()
         {
             return PathCandidate::Other;
@@ -185,37 +200,41 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
 
     /// 完整枚举可能包含无标签版本。只从经传输校验的原文读取，仍按本包身份验证规范字节。
     fn decode(&self, raw: &str, key: &str) -> Result<(StoreHash, IndexEntry), OciError> {
-        let manifest: OciImageManifest = from_str(raw).map_err(|_| invalid("路径清单格式错误"))?;
-        manifest.validate_for(self.client.limits(), PATH_KIND)?;
+        let manifest: OciImageManifest = from_str(raw)?;
+        manifest.validate_for(self.client.limits(), ManagedKind::Path.as_str())?;
         let [layer] = manifest.layers.as_slice() else {
-            return Err(invalid("路径清单必须有唯一归档层"));
+            return Err(invalid(DescriptorError::PathLayer));
         };
-        let digest = NarDigest::parse(&layer.digest)?;
+        let digest = NarDigest::parse(layer.digest.as_str())?;
         let notes = manifest
             .annotations
-            .ok_or_else(|| invalid("缺少路径清单注解"))?;
-        let text = notes.get(NARINFO).ok_or_else(|| invalid("缺少 narinfo"))?;
+            .ok_or_else(|| invalid(DescriptorError::NoAnnotations))?;
+        let text = notes
+            .get(NARINFO)
+            .ok_or_else(|| invalid(DescriptorError::NoNarinfo))?;
         let binding = notes
             .get(BINDING)
-            .ok_or_else(|| invalid("缺少独立绑定签名"))?;
-        let info = NarInfo::parse(text).map_err(|_| invalid("narinfo 格式错误"))?;
+            .ok_or_else(|| invalid(DescriptorError::NoBinding))?;
+        let info = NarInfo::parse(text).map_err(CoreError::from)?;
         let (_, name) = info
             .store_path
             .split_once('-')
-            .ok_or_else(|| invalid("路径格式错误"))?;
-        let entry = IndexEntry {
-            name: name.into(),
-            narinfo_meta: info.meta,
-            nar_size: info.nar_size,
+            .ok_or_else(|| invalid(DescriptorError::StorePath))?;
+        let name = name.to_owned();
+        let (narinfo_meta, nar_size) = info.into_meta();
+        let entry = IndexEntry::try_from(IndexEntryFields {
+            name,
+            narinfo_meta,
+            nar_size,
             nar_digest: digest,
-            manifest: Some(PathManifest {
-                digest: NarDigest::parse(ContentDigest::from_bytes(raw.as_bytes()).as_str())?,
-                binding: binding.clone(),
-            }),
+            manifest: Some(PathManifest::try_new(
+                NarDigest::parse(ContentDigest::from_bytes(raw.as_bytes()).as_str())?,
+                binding.clone(),
+            )?),
             added: timestamp::seconds_z(UtcDateTime::now()),
             system: None,
             origin: None,
-        };
+        })?;
         // 用唯一的规范清单对照原始字节摘要，连同管理标记、空配置、唯一层和末尾换行一起核对。
         Ok((self.verify(&entry, key)?, entry))
     }
@@ -223,7 +242,10 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
     /// 仅复用已验签的原始绑定重建同一清单；调用方须先下载并核验正文。
     pub async fn restore(&self, entry: &IndexEntry, key: &str) -> Result<bool, OciError> {
         let hash = self.verify(entry, key)?;
-        let proof = entry.manifest.as_ref().ok_or_else(|| invalid("缺少绑定"))?;
+        let proof = entry
+            .manifest
+            .as_ref()
+            .ok_or_else(|| invalid(DescriptorError::NoBinding))?;
         let tag = tag(&hash, &entry.nar_digest);
         let mut created = false;
         if self.read(&tag, key).await?.is_none() {
@@ -234,7 +256,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
             .present(&hash, &entry.nar_digest, &proof.digest, key)
             .await?
         {
-            return Err(invalid("补建后未能核实原清单"));
+            return Err(invalid(DescriptorError::Restore));
         }
         Ok(created)
     }
@@ -248,7 +270,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
     ) -> Result<(), OciError> {
         entry.validate_structure()?;
         let (hash, _) =
-            verified_content(entry, key).ok_or_else(|| invalid("路径、归档或 Nix 签名不符"))?;
+            verified_content(entry, key).ok_or_else(|| invalid(DescriptorError::Signature))?;
         let tag = tag(&hash, &entry.nar_digest);
         let stored = match self.read(&tag, key).await? {
             Some(existing) => existing,
@@ -256,19 +278,19 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
                 let message = self.message(&entry.to_narinfo_string());
                 let binding = sign(&message);
                 verify_signature(key, &message, from_ref(&binding))
-                    .ok_or_else(|| invalid("路径绑定签名无效"))?;
+                    .ok_or_else(|| invalid(DescriptorError::BadBinding))?;
                 let body = self.body(entry, &binding)?;
                 let created = self.client.manifests().create(&tag, &body).await?;
                 let actual = self
                     .read(&tag, key)
                     .await?
-                    .ok_or_else(|| invalid("无法回读新路径清单"))?;
+                    .ok_or_else(|| invalid(DescriptorError::NotVisible))?;
                 if created
                     && actual.manifest.as_ref().is_none_or(|proof| {
                         proof.digest.as_str() != ContentDigest::from_bytes(body.as_bytes()).as_str()
                     })
                 {
-                    return Err(invalid("写入的路径清单与回读结果不符"));
+                    return Err(invalid(DescriptorError::ReadMismatch));
                 }
                 actual
             }
@@ -277,10 +299,9 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         if entry.fingerprint() != stored.fingerprint()
             || entry.narinfo_meta.file_size != stored.narinfo_meta.file_size
         {
-            return Err(invalid("现有路径清单不符，禁止覆盖"));
+            return Err(invalid(DescriptorError::Existing));
         }
-        entry.manifest = stored.manifest;
-        entry.narinfo_meta = stored.narinfo_meta;
+        entry.adopt_manifest(stored)?;
         Ok(())
     }
 }

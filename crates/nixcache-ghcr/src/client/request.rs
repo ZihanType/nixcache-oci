@@ -5,10 +5,10 @@ use std::{io::ErrorKind, sync::Arc, time::Duration};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode};
 
-use super::OciClient;
+use super::{OciClient, ReadOperation, RequestOperation, WriteOperation};
 use crate::{
-    auth::{BearerChallenge, parse_www_authenticate},
-    error::{OciError, TransportError},
+    auth::{BearerChallenge, bearer_header, parse_www_authenticate},
+    error::{AuthenticationError, ChallengeError, OciError, TransportError},
     transport::OciTransport,
 };
 
@@ -24,7 +24,7 @@ pub enum ReadFailure {
 
 /// 同一次 GET 或 HEAD 内部的读取次数从 1 开始，独立于整条归档的导出次数。
 pub struct ReadRetry {
-    pub operation: &'static str,
+    pub operation: ReadOperation,
     pub attempt: usize,
     pub delay: Duration,
     pub reason: ReadFailure,
@@ -41,7 +41,15 @@ fn transient_read_failure<B>(
             Some(ReadFailure::ConnectionFailed(source.kind()))
         }
         Err(TransportError::Timeout { .. }) => Some(ReadFailure::Timeout),
-        _ => None,
+        Ok(_)
+        | Err(
+            TransportError::Io(_)
+            | TransportError::RequestBudgetExhausted
+            | TransportError::HttpStatus { .. }
+            | TransportError::InvalidUri { .. }
+            | TransportError::HeaderParse { .. }
+            | TransportError::ResponseTooLarge { .. },
+        ) => None,
     }
 }
 
@@ -58,7 +66,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
 
     async fn retry_read(
         &self,
-        operation: &'static str,
+        operation: ReadOperation,
         attempt: usize,
         delay: Duration,
         reason: ReadFailure,
@@ -89,36 +97,34 @@ impl<T: OciTransport + Clone> OciClient<T> {
             ),
         );
         if let Some(token) = self.token_manager.cached_token().await {
-            let auth_val = format!("Bearer {}", token);
-            if let Ok(value) = HeaderValue::from_str(&auth_val) {
-                headers.insert("Authorization", value);
-            }
+            return Self::request_with_bearer(headers, &token);
         }
         Ok(headers)
     }
 
     fn request_auth_error(
-        operation: &'static str,
+        operation: impl Into<RequestOperation>,
         status: StatusCode,
-        details: impl Into<String>,
+        details: AuthenticationError,
     ) -> OciError {
         OciError::AuthenticationFailed {
-            operation,
+            operation: operation.into(),
             status,
-            details: details.into(),
+            details,
         }
     }
 
-    fn request_with_bearer(mut headers: HeaderMap, token: &str) -> HeaderMap {
-        if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
-            headers.insert("Authorization", value);
-        }
-        headers
+    fn request_with_bearer(mut headers: HeaderMap, token: &str) -> Result<HeaderMap, OciError> {
+        let value = bearer_header(token).map_err(|source| OciError::AuthChallengeInvalid {
+            details: ChallengeError::Bearer(source),
+        })?;
+        headers.insert("Authorization", value);
+        Ok(headers)
     }
 
     pub async fn request_challenge_for_response(
         &self,
-        operation: &'static str,
+        operation: impl Into<RequestOperation>,
         status: StatusCode,
         headers: &HeaderMap,
     ) -> Result<(BearerChallenge, HeaderMap), OciError> {
@@ -126,21 +132,17 @@ impl<T: OciTransport + Clone> OciClient<T> {
             return Err(Self::request_auth_error(
                 operation,
                 status,
-                "unexpected authentication response",
+                AuthenticationError::Status,
             ));
         }
         let challenge = parse_www_authenticate(headers)?.ok_or_else(|| {
-            Self::request_auth_error(
-                operation,
-                status,
-                "registry returned 401 without a Bearer challenge",
-            )
+            Self::request_auth_error(operation, status, AuthenticationError::Missing)
         })?;
         let token = self
             .token_manager
             .refresh_token(&self.transport, &challenge)
             .await?;
-        let request_headers = Self::request_with_bearer(self.get_auth_headers().await?, &token);
+        let request_headers = Self::request_with_bearer(self.get_auth_headers().await?, &token)?;
         Ok((challenge, request_headers))
     }
 
@@ -148,7 +150,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
     async fn request_metadata_with_transient_retry(
         &self,
         url: &str,
-        operation: &'static str,
+        operation: ReadOperation,
         headers: HeaderMap,
         max_bytes: Option<u64>,
     ) -> Result<(StatusCode, HeaderMap, Bytes), OciError> {
@@ -181,7 +183,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
     async fn request_metadata_with_auth_retry(
         &self,
         url: &str,
-        operation: &'static str,
+        operation: ReadOperation,
         max_bytes: Option<u64>,
     ) -> Result<(StatusCode, HeaderMap, Bytes), OciError> {
         let headers = self.get_auth_headers().await?;
@@ -201,7 +203,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
             return Err(Self::request_auth_error(
                 operation,
                 second.0,
-                "Bearer challenge retry was rejected",
+                AuthenticationError::Rejected,
             ));
         }
         Ok(second)
@@ -210,7 +212,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
     pub(super) async fn request_get_with_auth_retry(
         &self,
         url: &str,
-        operation: &'static str,
+        operation: ReadOperation,
         max_bytes: u64,
     ) -> Result<(StatusCode, HeaderMap, Bytes), OciError> {
         self.request_metadata_with_auth_retry(url, operation, Some(max_bytes))
@@ -220,7 +222,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
     pub(super) async fn request_head_with_auth_retry(
         &self,
         url: &str,
-        operation: &'static str,
+        operation: ReadOperation,
     ) -> Result<(StatusCode, HeaderMap), OciError> {
         let (status, headers, _) = self
             .request_metadata_with_auth_retry(url, operation, None)
@@ -231,7 +233,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
     pub(super) async fn request_post_with_auth_retry(
         &self,
         url: &str,
-        operation: &'static str,
+        operation: WriteOperation,
     ) -> Result<(StatusCode, HeaderMap), OciError> {
         let headers = self.get_auth_headers().await?;
         let first = self.transport.post(url, headers).await?;
@@ -246,7 +248,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
             return Err(Self::request_auth_error(
                 operation,
                 second.0,
-                "Bearer challenge retry was rejected",
+                AuthenticationError::Rejected,
             ));
         }
         Ok(second)
@@ -257,7 +259,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
         url: &str,
         headers: HeaderMap,
         body: Bytes,
-        operation: &'static str,
+        operation: WriteOperation,
     ) -> Result<StatusCode, OciError> {
         let first = self
             .transport
@@ -282,7 +284,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
             return Err(Self::request_auth_error(
                 operation,
                 second.0,
-                "Bearer challenge retry was rejected",
+                AuthenticationError::Rejected,
             ));
         }
         Ok(second.0)
@@ -291,7 +293,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
     pub(super) async fn request_delete_with_auth_retry(
         &self,
         url: &str,
-        operation: &'static str,
+        operation: WriteOperation,
     ) -> Result<StatusCode, OciError> {
         let headers = self.get_auth_headers().await?;
         let first = self.transport.delete_with_headers(url, headers).await?;
@@ -309,7 +311,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
             return Err(Self::request_auth_error(
                 operation,
                 second.0,
-                "Bearer challenge retry was rejected",
+                AuthenticationError::Rejected,
             ));
         }
         Ok(second.0)
@@ -319,7 +321,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
     async fn open_stream(
         &self,
         url: &str,
-        operation: &'static str,
+        operation: ReadOperation,
         headers: HeaderMap,
         max_bytes: u64,
     ) -> Result<(StatusCode, HeaderMap, T::BodyStream), OciError> {
@@ -340,7 +342,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
     pub(super) async fn request_stream_with_auth_retry(
         &self,
         url: &str,
-        operation: &'static str,
+        operation: ReadOperation,
         max_bytes: u64,
         range: HeaderMap,
     ) -> Result<(StatusCode, HeaderMap, T::BodyStream), OciError> {
@@ -361,7 +363,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
             return Err(Self::request_auth_error(
                 operation,
                 second.0,
-                "Bearer challenge retry was rejected",
+                AuthenticationError::Rejected,
             ));
         }
         Ok(second)
