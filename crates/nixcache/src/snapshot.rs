@@ -16,11 +16,12 @@ mod repair;
 
 use crate::workflow::WorkflowError;
 use clap::{Subcommand, ValueEnum};
+
+#[cfg(test)]
 use nixcache_core::json::from_slice;
-use nixcache_core::{
-    NarInfo, RunAttempt, RunId, StoreHash, SystemArch, metadata::BuildIdentity, validate_store_path,
-};
-use nixcache_ghcr::{ContentDigest, create_tokio_reqwest_client};
+
+use nixcache_core::{NarInfo, RunAttempt, RunId, StoreHash, SystemArch, validate_store_path};
+use nixcache_ghcr::create_tokio_reqwest_client;
 use serde::{Deserialize, Serialize};
 use serde_json::{to_string, to_vec};
 use time::{Duration, UtcDateTime};
@@ -34,12 +35,9 @@ use crate::{
     init::check_private_package,
     inputs::Inputs,
     options::{AuthTokenArgs, OciTargetArgs},
-    production::Production,
-    receipt::{
-        PrivateCandidate, Submission, check_content, check_entry, content, fingerprint,
-        official_signature,
-    },
-    round::{Plan as Materials, digest},
+    production::{Prepared, Production},
+    receipt::{Submission, check_content, check_entry, content, fingerprint, official_signature},
+    round::restore_snapshot,
 };
 
 type Result<T> = result::Result<T, WorkflowError>;
@@ -202,26 +200,64 @@ impl Diagnostic {
     }
 }
 
-struct Snapshot {
+/// 各平台的实际工作始终保留在回执中。验收和恢复只使用生产清单选中的归档。
+struct Acceptance {
+    submissions: Vec<Submission>,
+    prepared: Prepared,
+}
+
+pub(crate) struct SnapshotInput {
+    pub key: String,
+    pub prepared: Prepared,
+    pub reason: Reason,
+    pub official: BTreeMap<StoreHash, String>,
+    pub repo: String,
+    pub run: RunId,
+    pub attempt: RunAttempt,
+    pub expected: usize,
+    pub failed: bool,
+    pub submissions: Vec<Submission>,
+    pub snapshot_digest: String,
+}
+
+#[must_use]
+pub(crate) struct Snapshot {
     key: String,
     full: bool,
     downloads: Downloads,
-    digest: ContentDigest,
     archives: BTreeMap<StoreHash, ManagedArchive>,
-    submissions: Vec<Submission>,
+    acceptance: Acceptance,
     official: HashMap<StoreHash, NarInfo>,
     stats: Stats,
     evidence: Evidence,
 }
 
-impl Materials {
-    pub(crate) async fn validate(&self, session: &Run<'_>) -> Result<()> {
-        self.check(session, None).await.map(drop)
+impl Snapshot {
+    pub(crate) fn submissions(&self) -> &[Submission] {
+        &self.acceptance.submissions
+    }
+    pub(crate) fn prepared(&self) -> &Prepared {
+        &self.acceptance.prepared
+    }
+    pub(crate) fn key(&self) -> &str {
+        &self.key
     }
 
-    async fn check(&self, session: &Run<'_>, repair: Option<&Evidence>) -> Result<Snapshot> {
-        let round = &self.round;
-        let frozen_at = self.prepared.frozen_at;
+    pub(crate) fn try_new(input: SnapshotInput) -> Result<Self> {
+        let SnapshotInput {
+            key,
+            prepared,
+            reason,
+            official: official_bodies,
+            repo,
+            run,
+            attempt,
+            expected,
+            failed,
+            submissions,
+            snapshot_digest,
+        } = input;
+        let frozen_at = prepared.frozen_at().unix_timestamp();
         let start = UtcDateTime::from_unix_timestamp(frozen_at)?;
         let now = UtcDateTime::now();
         // 仅回环测试可快进验收时钟，不能倒退或更改实际冻结时刻。
@@ -234,39 +270,17 @@ impl Materials {
         if now < start || now - start >= Duration::hours(24) {
             return Err(WorkflowError::Window);
         }
-        if session
-            .target
-            .as_ref()
-            .is_none_or(|repo| !repo.eq_ignore_ascii_case(&round.repo))
-            || round.run != repair.map_or(session.id()?, |e| e.run)
-            || round.attempt > repair.map_or(session.attempt()?, |e| e.round)
-            || round.input.is_empty()
-            || !round.has_current_receipt()
-            || self.prepared.digest != digest(&self.prepared.body)
-            || self.prepared.digest == self.prepared.previous
-            || self.expected.is_empty()
-        {
-            return Err(WorkflowError::SnapshotOrigin);
-        }
-        let key = session.inputs.public_key()?.to_owned();
-        let entries = &self.prepared.selected;
+        let entries = prepared.selected();
         let mut archives = BTreeMap::new();
         let mut incoming = HashMap::new();
         let mut probes = HashSet::new();
-        let mut submissions = Vec::new();
         let mut attempts = BTreeMap::new();
-        for (system, receipt) in &round.receipts {
-            let attempt = receipt.attempt;
-            if !self.expected.contains(system)
-                || self.selection.get(system) != Some(&attempt)
-                || receipt.digest != digest(&receipt.body)
-            {
-                return Err(WorkflowError::ReceiptDigest);
-            }
-            let mut submission = round.submission(system, attempt, &receipt.body, &key)?;
-            attempts.insert(*system, attempt);
+        for submission in &submissions {
+            attempts.insert(
+                submission.receipt.system,
+                submission.receipt.origin.run_attempt,
+            );
             let capture = &submission.capture;
-            let mut candidates = Vec::new();
             if !probes.insert(
                 capture
                     .probe
@@ -294,39 +308,20 @@ impl Materials {
                         manifest_digest: proof.digest.clone(),
                     };
                     archives.insert(hash.clone(), archive);
-                    let staged = self.prepared.changed.contains(&hash);
-                    candidates.push((
-                        hash,
-                        PrivateCandidate {
-                            entry: entry.clone(),
-                            manifest_digest: proof.digest.clone(),
-                            staged,
-                        },
-                    ));
                 } else if capture.private.contains_key(&hash) {
                     return Err(WorkflowError::MissingPrivate);
                 }
             }
-            for (hash, candidate) in candidates {
-                submission.select_candidate(hash, candidate)?;
-            }
-            submissions.push(submission);
         }
-        if entries.keys().any(|hash| !incoming.contains_key(hash))
-            || self
-                .prepared
-                .changed
-                .iter()
-                .any(|hash| !entries.contains_key(hash))
-        {
+        if entries.keys().any(|hash| !incoming.contains_key(hash)) {
             return Err(WorkflowError::Scope);
         }
         let mut selection = Selection::default();
         for submission in &submissions {
-            selection.include(submission)?;
+            selection.include(submission, entries)?;
         }
-        let full = self.reason.full();
-        let changed = &self.prepared.changed;
+        let full = reason.full();
+        let changed = prepared.changed();
         // 原快照仍逐路径核实选定版本；增量只为变化和各平台探针读取远端实物。
         if !full {
             archives.retain(|hash, _| changed.contains(hash) || selection.is_probe(hash));
@@ -344,10 +339,10 @@ impl Materials {
                 }
             }
         }
-        if required.iter().ne(self.official.keys()) {
+        if required.iter().ne(official_bodies.keys()) {
             return Err(WorkflowError::OfficialScope);
         }
-        for (hash, body) in &self.official {
+        for (hash, body) in &official_bodies {
             let info = NarInfo::parse(body)?;
             let message = fingerprint(
                 &info.store_path,
@@ -363,14 +358,6 @@ impl Materials {
                 return Err(WorkflowError::OfficialSignature);
             }
             official.insert(hash.clone(), info);
-        }
-        let snapshot_digest = BuildIdentity::input_hash(&to_vec(self)?);
-        if repair.is_some_and(|e| {
-            e.snapshot_digest != snapshot_digest
-                || e.round != round.attempt
-                || e.frozen_at != frozen_at
-        }) {
-            return Err(WorkflowError::SnapshotIdentity);
         }
         let partial = submissions
             .iter()
@@ -391,23 +378,21 @@ impl Materials {
             Level::Incremental
         };
         let stats = Stats {
-            reason: self.reason,
+            reason,
             level,
-            round: round.attempt,
+            round: attempt,
             frozen_at,
             attempts,
             platforms: submissions.len(),
             partial_platforms: partial,
-            failed: !round.rejected.is_empty(),
+            failed,
             peak_bytes,
             archives: downloads.count(),
             private_paths: entries.len(),
-            changed: self.prepared.changed.len(),
+            changed: changed.len(),
             private_count: selection.archive_count(),
             dependency_only,
-            complete: round.rejected.is_empty()
-                && partial == 0
-                && submissions.len() == self.expected.len(),
+            complete: !failed && partial == 0 && submissions.len() == expected,
             timing: Timing::default(),
             faults: None,
         };
@@ -416,23 +401,33 @@ impl Materials {
             full,
             downloads,
             archives,
-            digest: ContentDigest::parse(&self.prepared.digest)?,
-            evidence: Evidence::new(
-                round.repo.clone(),
-                round.run,
-                round.attempt,
-                snapshot_digest,
-                frozen_at,
-                level,
-            ),
-            submissions,
+            evidence: Evidence::new(repo, run, attempt, snapshot_digest, frozen_at, level),
+            acceptance: Acceptance {
+                submissions,
+                prepared,
+            },
             official,
             stats,
         })
     }
-}
 
-impl Snapshot {
+    pub(crate) fn check_published(&self, published: &Production) -> Result<()> {
+        let prepared = self.prepared();
+        prepared.check_published(published)?;
+        for submission in self.submissions() {
+            for item in &submission.capture.paths {
+                let hash = validate_store_path(&item.path)?;
+                if published.is_isolated(&hash)
+                    || published.entries.get(&hash).map(AsRef::as_ref)
+                        != prepared.selected().get(&hash)
+                {
+                    return Err(WorkflowError::PublishedEntry);
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn verify(
         mut self,
         session: &Run<'_>,
@@ -450,22 +445,8 @@ impl Snapshot {
         )?;
         check_private_package(&oci).await?;
         // 即使生产标签已切换，也只读取首次冻结的生产清单，核实全部分片、账本及捕获路径。
-        let published = Production::load(&oci, &self.key, Some(&self.digest)).await?;
-        if published.digest() != self.digest.as_str() {
-            return Err(WorkflowError::SnapshotDigest);
-        }
-        for submission in &self.submissions {
-            let capture = &submission.capture;
-            for item in &capture.paths {
-                let hash = validate_store_path(&item.path)?;
-                let selected = capture.private.get(&hash).map(|stored| &stored.entry);
-                if published.is_isolated(&hash)
-                    || published.entries.get(&hash).map(AsRef::as_ref) != selected
-                {
-                    return Err(WorkflowError::PublishedEntry);
-                }
-            }
-        }
+        let published = Production::load(&oci, &self.key, Some(self.prepared().digest())).await?;
+        self.check_published(&published)?;
         self.stats.timing.snapshot_ms = start.elapsed().as_millis();
         let head = Instant::now();
         self.evidence
@@ -496,7 +477,7 @@ impl Snapshot {
             .ensure_clean(&published.entries, &mut self.stats)?;
         let result = cache::recover(
             &self.key,
-            &self.submissions,
+            &self.acceptance,
             self.full,
             self.official,
             oci,
@@ -516,11 +497,7 @@ impl Snapshot {
 
 async fn restore(session: &Run<'_>, input: &Path, round: RunAttempt) -> Result<Snapshot> {
     let raw = open_round(session, input, Purpose::Snapshot, round)?;
-    let materials: Materials = from_slice(&raw)?;
-    if materials.round.attempt != round {
-        return Err(WorkflowError::Round);
-    }
-    materials.check(session, None).await
+    restore_snapshot(session, &raw, round, session.id()?, session.attempt()?)
 }
 
 async fn execute(operation: Operation, session: &Run<'_>) -> Result<()> {

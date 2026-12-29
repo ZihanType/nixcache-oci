@@ -1,0 +1,31 @@
+{
+  "annotations": {
+    "org.nixos.nixcache.managed": "global-index-v10",
+    "org.opencontainers.image.created": "2026-01-01T00:00:00Z"
+  },
+  "config": {
+    "annotations": null,
+    "digest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "mediaType": "application/vnd.oci.image.config.v1+json",
+    "platform": null,
+    "size": 2
+  },
+  "layers": [
+    {
+      "annotations": null,
+      "digest": "sha256:4813494d137e1631bba301d5acab6e7bb7aa74ce1185d456565ef51d737677b2",
+      "mediaType": "application/vnd.nix.cache.root.v10+msgpack+zstd",
+      "platform": null,
+      "size": 1
+    },
+    {
+      "annotations": null,
+      "digest": "sha256:fe14010b4fe83303852f0467c919ef9a7ca089b91e96e3aad7d426dd87079297",
+      "mediaType": "application/vnd.nixcache.upload-ledger.v3+msgpack+zstd",
+      "platform": null,
+      "size": 1
+    }
+  ],
+  "mediaType": "application/vnd.oci.image.manifest.v1+json",
+  "schemaVersion": 2
+}

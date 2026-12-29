@@ -4,6 +4,10 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ProductionError {
+    #[error("冻结生产清单、基线或账本更新时间不匹配")]
+    PlanManifest,
+    #[error("冻结清单与选定的私有归档或变化范围不符")]
+    PlanSelection,
     #[error("缺少指定生产快照，请核实访问权限和包状态")]
     MissingSnapshot,
     #[error("续期批次与生产清单不符")]

@@ -1,0 +1,64 @@
+{
+  "00000000000000000000000000000000": {
+    "manifest": {
+      "digest": "sha256:3b0b30606e83aa116e1753cf2573c3a4c3b8581fdbb08444740099e1fc288307",
+      "binding": "sample:7fpB+d6sjVKqFNbKrtd1s1c2UAyfrCRTJu5AmuuTVbKQ6KArIyc6U9G35ZbDMWPXP6PUxv5Zh3m3fTVHDOYFCw=="
+    },
+    "name": "item",
+    "system": "x86_64-linux",
+    "narinfo_meta": {
+      "store_path": "/nix/store/00000000000000000000000000000000-item",
+      "nar_basename": "00000000000000000000000000000000.nar.zst",
+      "compression": "zstd",
+      "file_hash": "sha256:601489430d38974fe593e57d04a943f78a302da3d32f3492791e77f14ae96490",
+      "file_size": 2,
+      "nar_hash": "sha256:0000000000000000000000000000000000000000000000000000",
+      "references": [],
+      "deriver": null,
+      "signatures": [
+        "sample:V9eLl2Y+VVPLdIs8gE4IC4V36yyKfUhSp8uG98ckEkzcTF2FXPgwG+YsvIzCxjTLMATCBbKrqT0TOxmJxmgZAg=="
+      ],
+      "ca": null
+    },
+    "nar_digest": "sha256:601489430d38974fe593e57d04a943f78a302da3d32f3492791e77f14ae96490",
+    "nar_size": 1,
+    "added": "2026-01-01T00:00:00Z",
+    "origin": {
+      "run_id": 7,
+      "run_attempt": 1,
+      "runner_id": "runner",
+      "job_id": "build"
+    }
+  },
+  "11111111111111111111111111111111": {
+    "manifest": {
+      "digest": "sha256:ba570ff8dfdd4fa00b11e31f57aa73752a2b6def306306fec8bb26952d31d06d",
+      "binding": "sample:RxjzW8Pa7Yqh7RLE3VnLuXvaQ9ixMQmxATdCUsBKNiyarsniAiMrCCA7dfSzNJTBrwghG7Sv4IXHR6VeT6iSAQ=="
+    },
+    "name": "probe",
+    "system": "x86_64-linux",
+    "narinfo_meta": {
+      "store_path": "/nix/store/11111111111111111111111111111111-probe",
+      "nar_basename": "11111111111111111111111111111111.nar.zst",
+      "compression": "zstd",
+      "file_hash": "sha256:da900dd7133d6831c430c4ddd34310c709f3fcd8b48238f433a15d89f9f11315",
+      "file_size": 2,
+      "nar_hash": "sha256:0000000000000000000000000000000000000000000000000000",
+      "references": [],
+      "deriver": null,
+      "signatures": [
+        "sample:AjrghGcKP0uq1PZbFJX4SWp+oUCXrr7LoZSDaEZwoMroGavdwAklT20ogu5yyy6If8nq6/RxDNtm0qIcwHSTBg=="
+      ],
+      "ca": null
+    },
+    "nar_digest": "sha256:da900dd7133d6831c430c4ddd34310c709f3fcd8b48238f433a15d89f9f11315",
+    "nar_size": 1,
+    "added": "2026-01-01T00:00:00Z",
+    "origin": {
+      "run_id": 7,
+      "run_attempt": 1,
+      "runner_id": "runner",
+      "job_id": "build"
+    }
+  }
+}

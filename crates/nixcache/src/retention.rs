@@ -25,7 +25,7 @@ use crate::{
     init::check_scheduling,
     inputs::Inputs,
     options::DEFAULT_BASELINE_TAG as TAG,
-    production::{Production, publication_time},
+    production::{Production, ProductionDraft, publication_time},
     progress::Progress,
 };
 
@@ -142,7 +142,8 @@ async fn retained_gc(
     };
     let mut production = progress
         .wait("读取索引和账本", Production::load(&oci, &key, None))
-        .await?;
+        .await?
+        .into_draft();
     let versions = progress
         .wait(
             "枚举缓存包版本",
@@ -235,13 +236,13 @@ async fn retained_gc(
                 let staged = production.stage(&oci, dirty, now).await?;
                 staged.commit(&oci).await?;
                 let current = Production::load(&oci, &key, None).await?;
-                if current.digest() != staged.digest {
+                if current.digest() != staged.digest().as_str() {
                     return Err(BuilderError::Retention(RetentionError::ChangedProduction {
-                        expected: staged.digest.clone(),
+                        expected: staged.digest().to_string(),
                         actual: current.digest().to_owned(),
                     }));
                 }
-                Ok(current)
+                Ok(current.into_draft())
             })
             .await?;
         output.emit(Event::IndexCommitted { expired_entries });
@@ -330,7 +331,7 @@ struct Plan {
 async fn candidates(
     oci: &Registry,
     key: &str,
-    production: &mut Production,
+    production: &mut ProductionDraft,
     versions: &Versions,
     cutoff: UtcDateTime,
     snapshot_cutoff: UtcDateTime,
@@ -426,8 +427,9 @@ async fn candidates(
             }
             // 即使账本有旧摘要，也必须能从注册表读取同包、同公钥的完整索引和账本。
             let pinned = ContentDigest::parse(digest.as_str())?;
-            Production::load(oci, key, Some(&pinned)).await?;
-            plan.history.push((digest.clone(), Some(version.id())));
+            let historical = Production::load(oci, key, Some(&pinned)).await?;
+            plan.history
+                .push((NarDigest::parse(historical.digest())?, Some(version.id())));
         } else {
             plan.history.push((digest.clone(), None));
         }
@@ -440,7 +442,7 @@ impl Plan {
         &self,
         oci: &Registry,
         key: &str,
-        mut production: Production,
+        mut production: ProductionDraft,
         limit: DeletionLimit,
         output: &mut GcReport,
         progress: &Progress,

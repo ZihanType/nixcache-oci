@@ -18,11 +18,20 @@ use crate::{
     validation::ReceiptError,
 };
 
+#[must_use]
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(try_from = "SubmissionFields")]
+#[serde(try_from = "SubmissionWire")]
 pub(crate) struct Submission(SubmissionFields);
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmissionWire {
+    #[serde(flatten)]
+    receipt: BuildReceipt,
+    capture: Capture,
+}
+
+#[derive(Debug, Serialize)]
 pub(crate) struct SubmissionFields {
     #[serde(flatten)]
     pub receipt: BuildReceipt,
@@ -47,6 +56,7 @@ pub(crate) enum CaptureMode {
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Capture {
     pub build_json_mode: CaptureMode,
     /// 构建失败时保留原目标及其预期输出。空运行时闭包只能用于已核实的部分发布。
@@ -142,10 +152,13 @@ impl Deref for Submission {
         &self.0
     }
 }
-impl TryFrom<SubmissionFields> for Submission {
+impl TryFrom<SubmissionWire> for Submission {
     type Error = BuilderError;
-    fn try_from(fields: SubmissionFields) -> Result<Self, Self::Error> {
-        let submission = Self(fields);
+    fn try_from(fields: SubmissionWire) -> Result<Self, Self::Error> {
+        let submission = Self(SubmissionFields {
+            receipt: fields.receipt,
+            capture: fields.capture,
+        });
         if submission.capture.attempt != Some(submission.receipt.origin.run_attempt)
             || submission.capture.probe.is_none()
         {
@@ -170,37 +183,21 @@ impl Submission {
         if receipt.public_key.as_deref() != Some(key) {
             return Err(ReceiptError::Identity.into());
         }
-        SubmissionFields { receipt, capture }.try_into()
-    }
-    pub(crate) fn into_capture(self) -> Capture {
-        self.0.capture
-    }
-    pub(crate) fn select_candidate(
-        &mut self,
-        hash: StoreHash,
-        candidate: PrivateCandidate,
-    ) -> Result<(), BuilderError> {
-        if candidate
-            .entry
-            .manifest
-            .as_ref()
-            .is_none_or(|proof| proof.digest != candidate.manifest_digest)
-            || validate_store_path(&candidate.entry.narinfo_meta.store_path)? != hash
-        {
-            return Err(ReceiptError::ArchiveIdentity.into());
-        }
-        self.0.capture.private.insert(hash, candidate);
-        Ok(())
+        SubmissionWire { receipt, capture }.try_into()
     }
     pub fn validate(&self, key: &str) -> Result<(), BuilderError> {
         let r = &self.receipt;
         let c = &self.capture;
         r.validate_structure()?;
-        // 来源轮次和输入由 Round::submission 结合已选平台逐项核对。
+        // 来源轮次和输入由统一发布结合已选平台逐项核对。
         if r.outcomes.len() != c.paths.len() {
             return Err(BuilderError::Receipt(ReceiptError::OutcomeCount));
         }
-        if r.public_key.as_deref() != Some(key) || c.input.as_ref().is_none_or(String::is_empty) {
+        if r.public_key.as_deref() != Some(key)
+            || c.input
+                .as_ref()
+                .is_none_or(|v| v.trim().is_empty() || v.trim() != v || v.contains(['\n', '\r']))
+        {
             return Err(BuilderError::Receipt(ReceiptError::Identity));
         }
         let mut candidates = HashSet::new();
@@ -222,6 +219,13 @@ impl Submission {
                     .private
                     .get(&hash)
                     .ok_or(BuilderError::Receipt(ReceiptError::MissingArchive))?;
+                // 新建路径清单可以复用已有正文，仍须绑定本平台和出具回执的尝试。
+                if stored.staged
+                    && (stored.entry.system != Some(r.system)
+                        || stored.entry.origin.as_ref() != Some(&r.origin))
+                {
+                    return Err(ReceiptError::Source.into());
+                }
                 if verified_content(&stored.entry, key) != Some((hash.clone(), message.clone()))
                     || stored
                         .entry
@@ -441,8 +445,9 @@ mod tests {
         let json = to_string(&Capture::default()).unwrap();
         let mode = r#""build_json_mode":"build-closure","#;
         assert!(json.contains(mode));
-        from_str::<Capture>(&json).unwrap();
+        assert!(from_str::<Capture>(&json).is_ok());
         for invalid in [
+            json.replacen('{', r#"{"last_promoted_run":null,"#, 1),
             json.replace("build-closure", "unknown"),
             json.replace(mode, ""),
         ] {

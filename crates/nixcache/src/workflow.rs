@@ -5,6 +5,7 @@ use nixcache_core::SystemArch;
 use nixcache_core::{CoreError, NarInfoParseError, TypeError, json::JsonError};
 use nixcache_ghcr::OciError;
 use serde::{Deserialize, Serialize};
+use serde_json::Error as EncodeError;
 use std::{collections::BTreeMap, io};
 use strum::EnumDiscriminants;
 use thiserror::Error;
@@ -37,7 +38,7 @@ pub enum WorkflowError {
     #[error(transparent)]
     Decode(#[from] JsonError),
     #[error(transparent)]
-    Encode(#[from] serde_json::Error),
+    Encode(#[from] EncodeError),
     #[error(transparent)]
     Time(#[from] ComponentRange),
     #[error(transparent)]
@@ -88,6 +89,11 @@ pub enum WorkflowError {
     Environment,
     #[error("发布计划与本次运行不符")]
     PlanIdentity,
+    #[error("提交失败 {commit}，回查原生产清单失败 {source}")]
+    CommitAndRead {
+        commit: Box<BuilderError>,
+        source: Box<WorkflowError>,
+    },
     #[error("无法确认原清单已提交，禁止重新发布")]
     UnconfirmedCommit,
     #[error("原清单内容不符")]

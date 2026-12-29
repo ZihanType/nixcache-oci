@@ -49,12 +49,14 @@ impl fmt::Display for ReadErrors {
 use futures_util::{StreamExt, stream};
 use nixcache_core::json::{from_slice, from_str};
 use nixcache_core::{
-    RunAttempt, RunId, StoreHash, SystemArch, retention::Isolation, timestamp, validate_store_path,
+    RunAttempt, RunId, StoreHash, SystemArch, metadata::BuildIdentity, retention::Isolation,
+    timestamp, validate_store_path,
 };
 use nixcache_ghcr::{ContentDigest, OciClient, ReqwestTransport, create_tokio_reqwest_client};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as DeError};
 use serde_json::to_vec;
 use time::{Duration, UtcDateTime};
+use zeroize::Zeroizing;
 
 use crate::{
     artifact::{Purpose, Run, open_receipt, open_round, seal_round},
@@ -62,9 +64,9 @@ use crate::{
     init::check_scheduling,
     inputs::{Inputs, in_actions},
     nix::{exporter::ExportedStorePath, official},
-    production::{Prepared, Production, isolated},
+    production::{Prepared, Production, commit_plan, isolated},
     receipt::{Submission, check_content, content},
-    snapshot::{Reason, cache::official_archives},
+    snapshot::{Reason, Snapshot, SnapshotInput, cache::official_archives},
 };
 
 type Result<T> = result::Result<T, WorkflowError>;
@@ -105,23 +107,62 @@ pub enum Publication {
     },
 }
 
+/// 逐字节保留平台提供的正文。用于业务判断的回执只从该正文解析一次。
+#[must_use]
 #[derive(Serialize, Deserialize)]
+#[serde(try_from = "ReceiptWire")]
+struct FrozenReceipt {
+    attempt: RunAttempt,
+    body: String,
+    digest: ContentDigest,
+    #[serde(skip)]
+    submission: Submission,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct FrozenReceipt {
-    pub(crate) attempt: RunAttempt,
-    pub(crate) body: String,
-    pub(crate) digest: String,
+struct ReceiptWire {
+    attempt: RunAttempt,
+    body: String,
+    digest: ContentDigest,
+}
+
+impl FrozenReceipt {
+    fn parse(attempt: RunAttempt, body: String) -> Result<Self> {
+        let digest = ContentDigest::from_bytes(body.as_bytes());
+        let submission: Submission = from_str(&body)?;
+        if submission.receipt.origin.run_attempt != attempt {
+            return Err(WorkflowError::ReceiptIdentity);
+        }
+        Ok(Self {
+            attempt,
+            body,
+            digest,
+            submission,
+        })
+    }
+}
+
+impl TryFrom<ReceiptWire> for FrozenReceipt {
+    type Error = WorkflowError;
+    fn try_from(wire: ReceiptWire) -> Result<Self> {
+        let receipt = Self::parse(wire.attempt, wire.body)?;
+        if receipt.digest != wire.digest {
+            return Err(WorkflowError::ReceiptDigest);
+        }
+        Ok(receipt)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Round {
-    pub(crate) repo: String,
-    pub(crate) run: RunId,
-    pub(crate) attempt: RunAttempt,
-    pub(crate) input: String,
-    pub(crate) receipts: BTreeMap<SystemArch, FrozenReceipt>,
-    pub(crate) rejected: BTreeMap<SystemArch, Rejection>,
+struct RoundDraft {
+    repo: String,
+    run: RunId,
+    attempt: RunAttempt,
+    input: String,
+    receipts: BTreeMap<SystemArch, FrozenReceipt>,
+    rejected: BTreeMap<SystemArch, Rejection>,
 }
 
 /// 仅保存在加密计划内。公开验收统计只使用是否排除了回执这一事实。
@@ -132,22 +173,205 @@ pub enum Rejection {
     Receipt { category: Failure, detail: String },
 }
 
-/// 计划和发布记录使用不同的认证用途，正文逐字节相同。
+pub(crate) fn unique_set<'de, D: Deserializer<'de>, T: Deserialize<'de> + Ord>(
+    deserializer: D,
+) -> result::Result<BTreeSet<T>, D::Error> {
+    let values = Vec::<T>::deserialize(deserializer)?;
+    let count = values.len();
+    let unique = values.into_iter().collect::<BTreeSet<_>>();
+    if unique.len() != count {
+        return Err(DeError::custom("集合含重复项"));
+    }
+    Ok(unique)
+}
+
+/// 草稿只能在本模块解码。核对分区、来源与归档后，才可用于封存或提交。
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Plan {
-    pub(crate) round: Round,
-    pub(crate) prepared: Prepared,
-    pub(crate) expected: BTreeSet<SystemArch>,
-    pub(crate) selection: BTreeMap<SystemArch, RunAttempt>,
-    pub(crate) source_ref: Option<String>,
-    pub(crate) reason: Reason,
-    pub(crate) official: BTreeMap<StoreHash, String>,
+struct PlanDraft {
+    round: RoundDraft,
+    prepared: Prepared,
+    #[serde(deserialize_with = "unique_set")]
+    expected: BTreeSet<SystemArch>,
+    selection: BTreeMap<SystemArch, RunAttempt>,
+    source_ref: Option<String>,
+    reason: Reason,
+    official: BTreeMap<StoreHash, String>,
     publisher: RunAttempt,
 }
 
-pub(crate) fn digest(body: &str) -> String {
-    ContentDigest::from_bytes(body.as_bytes()).to_string()
+#[must_use]
+pub(crate) struct Plan<'a> {
+    session: &'a Run<'a>,
+    snapshot: Snapshot,
+    bytes: Zeroizing<Vec<u8>>,
+    round: RunAttempt,
+}
+
+/// 封存用途由发布流程决定。只有提交成功或按原文确认已有提交后才能封存为发布记录。
+#[must_use]
+pub(crate) struct Record<'a> {
+    plan: &'a Plan<'a>,
+    purpose: Purpose,
+}
+
+impl Record<'_> {
+    pub(crate) fn session(&self) -> &Run<'_> {
+        self.plan.session
+    }
+    pub(crate) fn round(&self) -> RunAttempt {
+        self.plan.round
+    }
+    pub(crate) fn purpose(&self) -> Purpose {
+        self.purpose
+    }
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.plan.bytes
+    }
+}
+
+impl<'a> Plan<'a> {
+    pub(crate) fn prepared(&self) -> &Prepared {
+        self.snapshot.prepared()
+    }
+    pub(crate) fn key(&self) -> &str {
+        self.snapshot.key()
+    }
+
+    fn record(&self) -> Record<'_> {
+        Record {
+            plan: self,
+            purpose: Purpose::Plan,
+        }
+    }
+
+    // 提交响应丢失时只读回查，不重放 PUT。回查失败仍保留首次提交错误。
+    async fn publish(&self, oci: &Registry) -> Result<Record<'_>> {
+        match commit_plan(self, oci).await {
+            Ok(()) => Ok(Record {
+                plan: self,
+                purpose: Purpose::Snapshot,
+            }),
+            Err(commit) => self
+                .recover(oci)
+                .await
+                .map_err(|error| WorkflowError::CommitAndRead {
+                    commit: Box::new(commit),
+                    source: Box::new(error),
+                }),
+        }
+    }
+
+    async fn recover(&self, oci: &Registry) -> Result<Record<'_>> {
+        let prepared = self.prepared();
+        let Some((body, actual)) = oci
+            .manifests()
+            .get_with_digest(prepared.digest().as_str())
+            .await?
+        else {
+            return Err(WorkflowError::UnconfirmedCommit);
+        };
+        if actual != prepared.digest().as_str() || body != prepared.body() {
+            return Err(WorkflowError::CommitContent);
+        }
+        let published = Production::load(oci, self.key(), Some(prepared.digest())).await?;
+        self.snapshot.check_published(&published)?;
+        Ok(Record {
+            plan: self,
+            purpose: Purpose::Snapshot,
+        })
+    }
+
+    fn open(session: &'a Run<'a>, path: &Path, round: RunAttempt, commit: bool) -> Result<Self> {
+        let bytes = open_round(session, path, Purpose::Plan, round)?;
+        let draft: PlanDraft = from_slice(&bytes)?;
+        let (expected, selected) = selection(session.inputs, round)?;
+        if (commit && draft.publisher != session.attempt()?)
+            || expected != draft.expected
+            || selected != draft.selection
+        {
+            return Err(WorkflowError::PlanIdentity);
+        }
+        let snapshot = draft.check(session, round, session.id()?, session.attempt()?, &bytes)?;
+        Ok(Self {
+            session,
+            snapshot,
+            bytes,
+            round,
+        })
+    }
+}
+
+/// 独立修复使用被认证的原运行与验收尝试，不能借用修复作业的身份。
+pub(crate) fn restore_snapshot(
+    session: &Run<'_>,
+    bytes: &[u8],
+    round: RunAttempt,
+    run: RunId,
+    attempt: RunAttempt,
+) -> Result<Snapshot> {
+    let draft: PlanDraft = from_slice(bytes)?;
+    draft.check(session, round, run, attempt, bytes)
+}
+
+impl PlanDraft {
+    fn freeze<'a>(self, session: &'a Run<'a>) -> Result<Plan<'a>> {
+        let bytes = Zeroizing::new(to_vec(&self)?);
+        let round = self.round.attempt;
+        let snapshot = self.check(session, round, session.id()?, session.attempt()?, &bytes)?;
+        Ok(Plan {
+            session,
+            snapshot,
+            bytes,
+            round,
+        })
+    }
+
+    fn check(
+        self,
+        session: &Run<'_>,
+        round: RunAttempt,
+        run: RunId,
+        attempt: RunAttempt,
+        bytes: &[u8],
+    ) -> Result<Snapshot> {
+        let key = session.inputs.public_key()?.to_owned();
+        let origin = &self.round;
+        if origin.attempt != round
+            || origin.run != run
+            || self.publisher < round
+            || self.publisher > attempt
+            || session
+                .target
+                .as_ref()
+                .is_none_or(|repo| !repo.eq_ignore_ascii_case(&origin.repo))
+            || self.source_ref.as_deref().is_some_and(|v| {
+                v.trim().is_empty() || v.trim() != v || v.contains(char::is_control)
+            })
+        {
+            return Err(WorkflowError::SnapshotOrigin);
+        }
+        origin.check_sources(
+            &self.expected,
+            &self.selection,
+            &key,
+            self.prepared.frozen_at(),
+        )?;
+        let round = self.round;
+        Snapshot::try_new(SnapshotInput {
+            key,
+            prepared: self.prepared,
+            reason: self.reason,
+            official: self.official,
+            run,
+            repo: round.repo,
+            attempt: round.attempt,
+            expected: self.expected.len(),
+            failed: !round.rejected.is_empty(),
+            submissions: round.receipts.into_values().map(|f| f.submission).collect(),
+            snapshot_digest: BuildIdentity::input_hash(bytes),
+        })
+    }
 }
 
 fn selection(
@@ -180,42 +404,66 @@ fn selection(
     Ok((expected, attempts))
 }
 
-impl Round {
-    pub(crate) fn has_current_receipt(&self) -> bool {
+impl RoundDraft {
+    fn has_current_receipt(&self) -> bool {
         self.receipts
             .values()
             .any(|receipt| receipt.attempt == self.attempt)
     }
 
-    pub(crate) fn submission(
+    fn check_sources(
+        &self,
+        expected: &BTreeSet<SystemArch>,
+        selected: &BTreeMap<SystemArch, RunAttempt>,
+        key: &str,
+        frozen_at: UtcDateTime,
+    ) -> Result<()> {
+        // 每个选定来源恰好对应一份有效回执或一项拒绝，未交付回执的平台只计入预期数。
+        if !self.has_current_receipt()
+            || self.receipts.len() + self.rejected.len() != selected.len()
+            || selected.iter().any(|(system, source)| {
+                !expected.contains(system)
+                    || *source > self.attempt
+                    || match (self.receipts.get(system), self.rejected.get(system)) {
+                        (Some(receipt), None) => receipt.attempt != *source,
+                        (None, Some(Rejection::Isolated)) => *source == self.attempt,
+                        (None, Some(Rejection::Receipt { detail, .. })) => detail.is_empty(),
+                        (Some(_), Some(_)) | (None, None) => true,
+                    }
+            })
+        {
+            return Err(WorkflowError::SourceSelection);
+        }
+        for (system, frozen) in &self.receipts {
+            self.check_receipt(system, frozen, key, frozen_at)?;
+        }
+        Ok(())
+    }
+
+    fn check_receipt(
         &self,
         system: &SystemArch,
-        attempt: RunAttempt,
-        body: &str,
+        frozen: &FrozenReceipt,
         key: &str,
-    ) -> Result<Submission> {
-        let submission: Submission = from_str(body)?;
-        submission.validate(key)?;
-        let capture = &submission.capture;
+        at: UtcDateTime,
+    ) -> Result<()> {
+        let submission = &frozen.submission;
         let receipt = &submission.receipt;
-        let origin = &receipt.origin;
         if receipt.repo != self.repo
             || receipt.system != *system
-            || capture.input.as_ref() != Some(&self.input)
-            || capture.attempt != Some(attempt)
-            || origin.run_attempt != attempt
-            || origin.run_id != self.run
-            || attempt > self.attempt
-            || capture.probe.is_none()
-            || capture.private.values().any(|candidate| {
-                candidate.staged
-                    && (candidate.entry.system != Some(receipt.system)
-                        || candidate.entry.origin.as_ref() != Some(&receipt.origin))
-            })
+            || submission.capture.input.as_ref() != Some(&self.input)
+            || receipt.origin.run_id != self.run
+            || frozen.attempt > self.attempt
+            || receipt.public_key.as_deref() != Some(key)
         {
             return Err(WorkflowError::ReceiptIdentity);
         }
-        Ok(submission)
+        // 复用期限为签发起 48 小时。重试按首次冻结时刻判断资格，不推迟验收窗口。
+        let issued = timestamp::parse(&receipt.timestamp).ok_or(WorkflowError::Timestamp)?;
+        if at < issued || at - issued >= Duration::days(2) {
+            return Err(WorkflowError::Expired);
+        }
+        Ok(())
     }
 
     async fn receive(
@@ -226,18 +474,13 @@ impl Round {
         attempt: RunAttempt,
         oci: &Registry,
         production: &Production,
-    ) -> Result<(String, Submission)> {
+    ) -> Result<FrozenReceipt> {
         let key = session.inputs.public_key()?;
         let path = dir.join(format!("receipt-{system}.enc"));
         let body = open_receipt(session, &path, *system, attempt, &self.input)?;
-        let submission = self.submission(system, attempt, &body, key)?;
-        let issued =
-            timestamp::parse(&submission.receipt.timestamp).ok_or(WorkflowError::Timestamp)?;
-        let now = UtcDateTime::now();
-        if now < issued || now - issued >= Duration::days(2) {
-            return Err(WorkflowError::Expired);
-        }
-        let private = &submission.capture.private;
+        let frozen = FrozenReceipt::parse(attempt, body)?;
+        self.check_receipt(system, &frozen, key, UtcDateTime::now())?;
+        let private = &frozen.submission.capture.private;
         for (hash, candidate) in private {
             if oci.paths().verify(&candidate.entry, key)? != *hash
                 || (!candidate.staged && !production.entries.contains_key(hash))
@@ -305,20 +548,21 @@ impl Round {
                 .into());
             }
         }
-        Ok((body, submission))
+        Ok(frozen)
     }
 }
 
-async fn prepare(
+async fn prepare<'a>(
     oci: &Registry,
-    session: &Run<'_>,
+    session: &'a Run<'a>,
     dir: &Path,
     attempt: RunAttempt,
     reason: Reason,
     key: &str,
-) -> Result<Plan> {
+) -> Result<Plan<'a>> {
     let (expected, selection) = selection(session.inputs, attempt)?;
-    let mut round = Round {
+    let source_ref = session.inputs.source_ref()?;
+    let mut round = RoundDraft {
         run: session.id()?,
         repo: oci.repo().into(),
         attempt,
@@ -338,7 +582,7 @@ async fn prepare(
     let mut runtime = BTreeSet::new();
     let mut received = Vec::new();
     for (system, &source) in &selection {
-        let (body, submission) = match round
+        let frozen = match round
             .receive(session, dir, system, source, oci, &production)
             .await
         {
@@ -356,7 +600,7 @@ async fn prepare(
             }
         };
         // 先检查所有有效回执的内容。隔离不能掩盖同一路径的冲突。
-        for item in &submission.capture.paths {
+        for item in &frozen.submission.capture.paths {
             let hash = validate_store_path(&item.path)?;
             let message = content(item)?;
             check_content(&mut incoming, &hash, &message)?;
@@ -373,14 +617,14 @@ async fn prepare(
                 return Err(WorkflowError::PublicationConflict);
             }
         }
-        received.push((system, source, body, submission));
+        received.push((system, frozen));
     }
     // 先采纳本轮修复候选。旧件只能跟随核实可恢复的路径，不能用隔离前的上传授权解除隔离。
-    received.sort_by_key(|(_, source, _, _)| *source != attempt);
+    received.sort_by_key(|(_, frozen)| frozen.attempt != attempt);
     let mut remaining = None;
-    for (system, source, body, submission) in received {
-        let capture = submission.into_capture();
-        if source != attempt {
+    for (system, frozen) in received {
+        let capture = &frozen.submission.capture;
+        if frozen.attempt != attempt {
             if remaining.is_none() {
                 remaining = Some(remaining_isolation(&production, &uploads)?);
             }
@@ -394,13 +638,13 @@ async fn prepare(
                 continue;
             }
         }
-        if !probes.insert(capture.probe.ok_or(WorkflowError::MissingProbe)?) {
+        if !probes.insert(capture.probe.clone().ok_or(WorkflowError::MissingProbe)?) {
             return Err(WorkflowError::DuplicateProbe);
         }
-        for path in capture.runtime {
-            runtime.insert(validate_store_path(&path)?);
+        for path in &capture.runtime {
+            runtime.insert(validate_store_path(path)?);
         }
-        for item in capture.paths {
+        for item in &capture.paths {
             let hash = validate_store_path(&item.path)?;
             if production.entries.contains_key(&hash) {
                 observed.insert(hash.clone());
@@ -408,28 +652,23 @@ async fn prepare(
             if !capture.private.contains_key(&hash) {
                 proofs.insert(
                     hash.clone(),
-                    official::local(&item, &incoming[&hash]).ok_or(WorkflowError::OfficialProof)?,
+                    official::local(item, &incoming[&hash]).ok_or(WorkflowError::OfficialProof)?,
                 );
             }
         }
-        for (hash, candidate) in capture.private {
+        for (hash, candidate) in &capture.private {
             observed.insert(hash.clone());
             if candidate.staged {
-                uploads.entry(hash).or_insert(ExportedStorePath::verify(
-                    oci,
-                    candidate.entry,
-                    key,
-                )?);
+                uploads
+                    .entry(hash.clone())
+                    .or_insert(ExportedStorePath::verify(
+                        oci,
+                        candidate.entry.clone(),
+                        key,
+                    )?);
             }
         }
-        round.receipts.insert(
-            *system,
-            FrozenReceipt {
-                attempt: source,
-                digest: digest(&body),
-                body,
-            },
-        );
+        round.receipts.insert(*system, frozen);
     }
     if !round.has_current_receipt() {
         return Err(WorkflowError::NoReceipts(round.rejected));
@@ -453,7 +692,7 @@ async fn prepare(
             proofs.into_values().collect(),
         )
         .await?;
-    Ok(Plan {
+    PlanDraft {
         prepared,
         round,
         reason,
@@ -461,8 +700,9 @@ async fn prepare(
         expected,
         selection,
         publisher: session.attempt()?,
-        source_ref: session.inputs.source_ref()?,
-    })
+        source_ref,
+    }
+    .freeze(session)
 }
 
 // 仅预测旧回执能否参与。实际解除隔离仍须由 Production 复核清单、正文和完整引用图。
@@ -517,51 +757,16 @@ async fn execute(operation: Publication, ctx: &Inputs) -> Result<()> {
             ..
         } => {
             let plan = prepare(&oci, session, receipts_dir, round, *reason, &key).await?;
-            plan.validate(session).await?;
-            seal_round(
-                session,
-                &target.output,
-                Purpose::Plan,
-                round,
-                &to_vec(&plan)?,
-            )?;
+            seal_round(&target.output, plan.record())?;
         }
         Publication::Commit { input, .. } | Publication::Recover { input, .. } => {
-            let raw = open_round(session, input, Purpose::Plan, round)?;
-            let plan: Plan = from_slice(&raw)?;
-            if (!recover && plan.publisher != current)
-                || plan.publisher > current
-                || plan.round.attempt != round
-                || plan.round.repo != repo
-                || plan.prepared.digest != digest(&plan.prepared.body)
-                || {
-                    let (expected, selected) = selection(ctx, round)?;
-                    expected != plan.expected || selected != plan.selection
-                }
-            {
-                return Err(WorkflowError::PlanIdentity);
-            }
-            plan.validate(session).await?;
-            // 即使提交请求的响应丢失，也只允许按计划摘要读取原字节，绝不重放 PUT。
-            if recover || plan.prepared.commit(&oci).await.is_err() {
-                let prepared = &plan.prepared;
-                let Some((body, actual)) =
-                    oci.manifests().get_with_digest(&prepared.digest).await?
-                else {
-                    return Err(WorkflowError::UnconfirmedCommit);
-                };
-                if actual != prepared.digest || body != prepared.body {
-                    return Err(WorkflowError::CommitContent);
-                }
-                let digest = ContentDigest::parse(&actual)?;
-                let published = Production::load(&oci, &key, Some(&digest)).await?;
-                for (hash, entry) in &prepared.selected {
-                    if published.entries.get(hash).map(AsRef::as_ref) != Some(entry) {
-                        return Err(WorkflowError::SelectedArchive);
-                    }
-                }
-            }
-            seal_round(session, &target.output, Purpose::Snapshot, round, &raw)?;
+            let plan = Plan::open(session, input, round, !recover)?;
+            let record = if recover {
+                plan.recover(&oci).await?
+            } else {
+                plan.publish(&oci).await?
+            };
+            seal_round(&target.output, record)?;
         }
     }
     Ok(())
@@ -572,22 +777,4 @@ pub async fn run(operation: Publication, ctx: &Inputs) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use nixcache_core::json::JsonError;
-
-    #[test]
-    fn repeated_receipt_origin_is_rejected_before_selection() {
-        for later in [1, 2] {
-            let ctx = Inputs {
-                expect_systems: Some("x86_64-linux".into()),
-                receipt_attempts: Some(format!(r#"{{"x86_64-linux":1,"x86_64-linux":{later}}}"#)),
-                ..Default::default()
-            };
-            assert!(matches!(
-                selection(&ctx, 2.try_into().unwrap()),
-                Err(WorkflowError::Decode(JsonError::DuplicateKey(_)))
-            ));
-        }
-    }
-}
+mod tests;

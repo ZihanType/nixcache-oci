@@ -99,23 +99,24 @@ impl Selection {
         self.archives.len()
     }
 
-    pub fn include(&mut self, s: &Submission) -> Result<(), BuilderError> {
-        for stored in s.capture.private.values() {
-            self.include_archive(&stored.entry)?;
-        }
+    pub fn include(
+        &mut self,
+        s: &Submission,
+        entries: &BTreeMap<StoreHash, IndexEntry>,
+    ) -> Result<(), BuilderError> {
         if let Some(probe) = &s.capture.probe {
             self.probes.insert(validate_store_path(probe)?);
         }
         let runtime = s.capture.runtime.iter().collect::<BTreeSet<_>>();
         let mut bytes = 0u64;
         for item in &s.capture.paths {
+            let hash = validate_store_path(&item.path)?;
+            if let Some(entry) = entries.get(&hash) {
+                self.include_archive(entry)?;
+            }
             if runtime.contains(&item.path) {
-                let hash = validate_store_path(&item.path)?;
-                if let Some(stored) = s.capture.private.get(&hash) {
-                    *self
-                        .copies
-                        .entry(stored.entry.nar_digest.clone())
-                        .or_default() += 1;
+                if let Some(entry) = entries.get(&hash) {
+                    *self.copies.entry(entry.nar_digest.clone()).or_default() += 1;
                 }
                 self.runtime.insert(hash);
                 bytes = bytes

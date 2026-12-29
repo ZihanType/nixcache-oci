@@ -15,8 +15,7 @@ use serde::Serialize;
 use serde_json::to_string;
 
 use super::{
-    AuthTokenArgs, Diagnostic, ManagedArchive, Materials, OciTargetArgs, Result, Run,
-    WorkflowError,
+    AuthTokenArgs, Diagnostic, ManagedArchive, OciTargetArgs, Result, Run, WorkflowError,
     archives::verify_uploaded,
     checks::{
         Status::{self, *},
@@ -27,7 +26,8 @@ use super::{
 use crate::{
     artifact::{Purpose, open_repair},
     init::check_scheduling,
-    production::{Production, publication_time},
+    production::{Production, ProductionDraft, publication_time},
+    round::restore_snapshot,
 };
 
 #[derive(Default, Serialize)]
@@ -56,12 +56,12 @@ async fn connect(session: &Run<'_>, auth: AuthTokenArgs, write: bool) -> Result<
     Ok(oci)
 }
 
-async fn commit(oci: &Registry, production: Production) -> Result<String> {
+async fn commit(oci: &Registry, production: ProductionDraft) -> Result<String> {
     let staged = production
         .stage(oci, HashSet::new(), publication_time())
         .await?;
     staged.commit(oci).await?;
-    Ok(staged.digest)
+    Ok(staged.digest().to_string())
 }
 
 fn expected(entry: &IndexEntry) -> Result<ManagedArchive> {
@@ -117,8 +117,12 @@ pub(super) async fn confirm(
         return Err(WorkflowError::DiagnosticOrigin);
     }
     let raw = open_repair(session, input, Purpose::Snapshot, run, evidence.round)?;
-    let materials: Materials = from_slice(&raw)?;
-    let snapshot = materials.check(session, Some(&evidence)).await?;
+    let snapshot = restore_snapshot(session, &raw, evidence.round, run, attempt)?;
+    if evidence.snapshot_digest != snapshot.evidence.snapshot_digest
+        || evidence.frozen_at != snapshot.evidence.frozen_at
+    {
+        return Err(WorkflowError::SnapshotIdentity);
+    }
     if evidence.repo != snapshot.evidence.repo
         || evidence.level != snapshot.evidence.level
         || !evidence.repairable()
@@ -131,8 +135,9 @@ pub(super) async fn confirm(
     }
     let oci = connect(session, auth, true).await?;
     let key = &snapshot.key;
-    let frozen = Production::load(&oci, key, Some(&snapshot.digest)).await?;
-    let mut current = Production::load(&oci, key, None).await?;
+    let frozen = Production::load(&oci, key, Some(snapshot.prepared().digest())).await?;
+    snapshot.check_published(&frozen)?;
+    let mut current = Production::load(&oci, key, None).await?.into_draft();
     let mut summary = Summary::default();
     let token = &evidence.snapshot_digest;
     let ticket = Retry {
@@ -152,7 +157,7 @@ pub(super) async fn confirm(
     for (hash, fault) in &evidence.faults {
         let original = frozen.entries.get(hash).ok_or(WorkflowError::MissingPath)?;
         if frozen.is_isolated(hash)
-            || materials.prepared.selected.get(hash) != Some(original.as_ref())
+            || snapshot.prepared().selected().get(hash) != Some(original.as_ref())
             || expected(original)? != fault.expected
         {
             return Err(WorkflowError::FaultIdentity);
@@ -251,7 +256,7 @@ pub(super) async fn confirm(
             .or_insert(ticket);
         summary.isolated = current.ledger.isolated.len().saturating_sub(old.len());
         let digest = commit(&oci, current).await?;
-        current = Production::load(&oci, key, None).await?;
+        current = Production::load(&oci, key, None).await?.into_draft();
         if current.digest() != digest {
             return Err(WorkflowError::ProductionChanged);
         }
@@ -273,7 +278,7 @@ impl Summary {
 async fn release(
     oci: &Registry,
     key: &str,
-    mut current: Production,
+    mut current: ProductionDraft,
     affected: HashSet<StoreHash>,
     summary: &mut Summary,
 ) -> Result<()> {
@@ -307,7 +312,7 @@ pub(super) async fn recovered(session: &Run<'_>, auth: AuthTokenArgs) -> Result<
     let current = Production::load(&oci, &key, None).await?;
     let mut summary = Summary::default();
     let affected = current.ledger.isolated.keys().cloned().collect();
-    release(&oci, &key, current, affected, &mut summary).await?;
+    release(&oci, &key, current.into_draft(), affected, &mut summary).await?;
     println!("{}", to_string(&summary)?);
     Ok(())
 }

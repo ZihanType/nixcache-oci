@@ -1,28 +1,40 @@
 //! 全局生产快照。所有读取和后续写入都以同一份已提交的 OCI 清单为准。
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ops::Deref,
     slice::from_ref,
     sync::Arc,
 };
 
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{
-    CacheIndexRoot, IndexEntry, NarDigest, ShardDataPayload, ShardDescriptor, StoreHash,
+    CacheIndexRoot, FrozenAt, IndexEntry, NarDigest, ShardDataPayload, ShardDescriptor, StoreHash,
     UploadLedger, UploadLedgerDraft,
+    json::from_str,
     metadata::OfficialEvidence,
     partition_entries_by_shard,
     retention::{Isolation, ManagedArchive},
     signature::{nix32, verify_signature},
-    timestamp::precise_offset,
+    timestamp::{parse, precise_offset},
     validate_store_path,
 };
-use nixcache_ghcr::{ContentDigest, OciClient, OciImageManifest, OciTransport};
+use nixcache_ghcr::{
+    CacheLayerMediaType::{RootIndexV10Zstd, ShardDataV10Zstd},
+    ContentDigest,
+    DescriptorMediaType::{Cache, Ledger},
+    EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, OciClient, OciImageManifest, OciReadLimits,
+    OciTransport,
+};
 use serde::{Deserialize, Serialize};
 use time::UtcDateTime;
 
 use crate::{
-    BuilderError, init::check_scheduling, nix::exporter::ExportedStorePath,
-    options::DEFAULT_BASELINE_TAG as TAG, snapshot::archives::verify_uploaded,
+    BuilderError,
+    init::check_scheduling,
+    nix::exporter::ExportedStorePath,
+    options::DEFAULT_BASELINE_TAG as TAG,
+    round::{Plan, unique_set},
+    snapshot::archives::verify_uploaded,
     validation::ProductionError,
 };
 
@@ -32,7 +44,19 @@ const CONCURRENCY: usize = 8;
 pub(crate) type Proofs = BTreeMap<StoreHash, OfficialEvidence>;
 pub(crate) type Entries = HashMap<StoreHash, Arc<IndexEntry>>;
 
-pub(crate) struct Production {
+/// 载入的快照只读。维护操作必须先取得草稿，所有关联在生成待提交清单前再次核实。
+#[must_use]
+pub(crate) struct Production(ProductionDraft);
+
+impl Deref for Production {
+    type Target = ProductionDraft;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[must_use]
+pub(crate) struct ProductionDraft {
     digest: String,
     manifest: OciImageManifest,
     key: String,
@@ -42,16 +66,182 @@ pub(crate) struct Production {
     isolated: HashSet<StoreHash>,
 }
 
+/// 未对外提供反序列化入口。维护操作只能提交由当前生产草稿生成的清单。
+#[must_use]
+#[derive(Serialize)]
+pub(crate) struct Staged {
+    previous: ContentDigest,
+    body: String,
+    digest: ContentDigest,
+    frozen_at: FrozenAt,
+    #[serde(skip)]
+    manifest: OciImageManifest,
+    #[serde(skip)]
+    created: UtcDateTime,
+}
+
 /// 计划与验收快照持有同一份生产清单，不在提交或重试时重选归档。
+#[must_use]
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "PreparedWire")]
 pub(crate) struct Prepared {
-    pub(crate) previous: String,
-    pub(crate) body: String,
-    pub(crate) digest: String,
-    pub(crate) frozen_at: i64,
-    pub(crate) selected: BTreeMap<StoreHash, IndexEntry>,
-    pub(crate) changed: BTreeSet<StoreHash>,
+    #[serde(flatten)]
+    staged: Staged,
+    selected: BTreeMap<StoreHash, IndexEntry>,
+    changed: BTreeSet<StoreHash>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreparedWire {
+    previous: ContentDigest,
+    body: String,
+    digest: ContentDigest,
+    frozen_at: FrozenAt,
+    selected: BTreeMap<StoreHash, IndexEntry>,
+    #[serde(deserialize_with = "unique_set")]
+    changed: BTreeSet<StoreHash>,
+}
+
+// OCI 的创建时间与账本更新时间均由同一个冻结时刻生成。
+const CREATED: &str = "org.opencontainers.image.created";
+
+impl Staged {
+    fn try_new(previous: ContentDigest, body: String) -> Result<Self, BuilderError> {
+        let digest = ContentDigest::from_bytes(body.as_bytes());
+        let manifest: OciImageManifest = from_str(&body)?;
+        manifest.validate_for(&OciReadLimits::default(), TAG)?;
+        let notes = manifest
+            .annotations
+            .as_ref()
+            .ok_or(ProductionError::PlanManifest)?;
+        let created = notes
+            .get(CREATED)
+            .and_then(|date| parse(date))
+            .ok_or(ProductionError::PlanManifest)?;
+        let [root, ledger, shards @ ..] = manifest.layers.as_slice() else {
+            return Err(ProductionError::PlanManifest.into());
+        };
+        if digest == previous
+            || notes.get("org.nixos.nixcache.managed").map(String::as_str)
+                != Some("global-index-v10")
+            || manifest.config.size != EMPTY_CONFIG_SIZE
+            || manifest.config.digest.as_str() != EMPTY_CONFIG_DIGEST
+            || root.media_type != Cache(RootIndexV10Zstd)
+            || ledger.media_type != Ledger
+            || shards
+                .iter()
+                .any(|s| s.media_type != Cache(ShardDataV10Zstd))
+            || manifest.layers.iter().any(|layer| layer.size == 0)
+        {
+            return Err(ProductionError::PlanManifest.into());
+        }
+        Ok(Self {
+            previous,
+            body,
+            digest,
+            frozen_at: created.unix_timestamp().try_into()?,
+            manifest,
+            created,
+        })
+    }
+
+    pub(crate) fn digest(&self) -> &ContentDigest {
+        &self.digest
+    }
+}
+
+impl TryFrom<PreparedWire> for Prepared {
+    type Error = BuilderError;
+    fn try_from(wire: PreparedWire) -> Result<Self, Self::Error> {
+        let staged = Staged::try_new(wire.previous, wire.body)?;
+        if staged.digest != wire.digest || staged.frozen_at != wire.frozen_at {
+            return Err(ProductionError::PlanManifest.into());
+        }
+        Self::try_new(staged, wire.selected, wire.changed)
+    }
+}
+
+impl Prepared {
+    fn try_new(
+        staged: Staged,
+        selected: BTreeMap<StoreHash, IndexEntry>,
+        changed: BTreeSet<StoreHash>,
+    ) -> Result<Self, BuilderError> {
+        if changed.iter().any(|hash| !selected.contains_key(hash))
+            || selected.iter().any(|(hash, entry)| {
+                entry.store_hash().as_ref() != Some(hash)
+                    || entry.manifest.is_none()
+                    || entry.narinfo_meta.file_size.is_none_or(|size| size == 0)
+            })
+        {
+            return Err(ProductionError::PlanSelection.into());
+        }
+        Ok(Self {
+            staged,
+            selected,
+            changed,
+        })
+    }
+
+    pub(crate) fn frozen_at(&self) -> UtcDateTime {
+        self.staged.created
+    }
+    pub(crate) fn digest(&self) -> &ContentDigest {
+        self.staged.digest()
+    }
+    pub(crate) fn body(&self) -> &str {
+        &self.staged.body
+    }
+    pub(crate) fn selected(&self) -> &BTreeMap<StoreHash, IndexEntry> {
+        &self.selected
+    }
+    pub(crate) fn changed(&self) -> &BTreeSet<StoreHash> {
+        &self.changed
+    }
+
+    fn check_contents(
+        &self,
+        entries: &Entries,
+        ledger: &UploadLedgerDraft,
+    ) -> Result<(), BuilderError> {
+        let previous = NarDigest::parse(self.staged.previous.as_str())?;
+        if !ledger.history.contains(&previous)
+            || parse(&ledger.updated) != Some(self.staged.created)
+        {
+            return Err(ProductionError::PlanManifest.into());
+        }
+        let hidden = isolated(entries, ledger)?;
+        if self.selected.iter().any(|(hash, entry)| {
+            hidden.contains(hash) || entries.get(hash).map(AsRef::as_ref) != Some(entry)
+        }) {
+            return Err(ProductionError::PlanSelection.into());
+        }
+        Ok(())
+    }
+    pub(crate) fn check_published(&self, published: &Production) -> Result<(), BuilderError> {
+        if published.digest() != self.digest().as_str() {
+            return Err(ProductionError::PlanManifest.into());
+        }
+        self.check_contents(&published.entries, &published.ledger)
+    }
+}
+
+/// 只有已核对原始回执、范围和调用身份的计划才可提交；重读冻结清单中的不可变层。
+pub(crate) async fn commit_plan<T: OciTransport + Clone>(
+    plan: &Plan<'_>,
+    oci: &OciClient<T>,
+) -> Result<(), BuilderError> {
+    let prepared = plan.prepared();
+    let (_, entries, ledger) = read_contents(
+        oci,
+        &prepared.staged.manifest,
+        prepared.digest().as_str(),
+        Some(plan.key()),
+    )
+    .await?;
+    prepared.check_contents(&entries, &ledger)?;
+    prepared.staged.commit(oci).await
 }
 
 pub(crate) fn publication_time() -> UtcDateTime {
@@ -86,7 +276,7 @@ impl Production {
                 _ => return Err(BuilderError::Production(ProductionError::RenewalMismatch)),
             }
         }
-        Ok(Self {
+        Ok(Self(ProductionDraft {
             digest,
             manifest,
             root,
@@ -94,37 +284,35 @@ impl Production {
             isolated: isolated(&entries, &ledger)?,
             entries: Arc::new(entries),
             ledger,
-        })
+        }))
     }
 
-    pub(crate) fn digest(&self) -> &str {
-        &self.digest
+    pub(crate) fn into_draft(self) -> ProductionDraft {
+        self.0
     }
 
-    pub(crate) fn is_isolated(&self, hash: &StoreHash) -> bool {
-        self.isolated.contains(hash)
-    }
-
-    pub(crate) fn into_views(mut self) -> (Arc<Entries>, Proofs, HashSet<StoreHash>) {
-        if !self.isolated.is_empty() {
-            Arc::make_mut(&mut self.entries).retain(|hash, _| !self.isolated.contains(hash));
+    pub(crate) fn into_views(self) -> (Arc<Entries>, Proofs, HashSet<StoreHash>) {
+        let mut draft = self.0;
+        if !draft.isolated.is_empty() {
+            Arc::make_mut(&mut draft.entries).retain(|hash, _| !draft.isolated.contains(hash));
         }
         // 构建仍需区分官方依赖与故障私有项。代理按隔离集合拒绝两者的读取和回源。
-        (self.entries, self.ledger.official, self.isolated)
+        (draft.entries, draft.ledger.official, draft.isolated)
     }
 
     /// 接受已核准范围内的上传和续期集合。现有压缩归档仍有效时优先复用。
     pub(crate) async fn prepare<T: OciTransport + Clone>(
-        mut self,
+        self,
         oci: &OciClient<T>,
         uploads: Vec<ExportedStorePath>,
         observed: &HashSet<StoreHash>,
         official: Vec<OfficialEvidence>,
     ) -> Result<Prepared, BuilderError> {
         check_scheduling(oci).await?;
-        let entries = Arc::make_mut(&mut self.entries);
-        let key = &self.key;
-        let ledger = &mut self.ledger;
+        let mut draft = self.into_draft();
+        let entries = Arc::make_mut(&mut draft.entries);
+        let key = &draft.key;
+        let ledger = &mut draft.ledger;
         let mut dirty = HashSet::new();
         let mut changed = BTreeSet::new();
         let mut restored = HashSet::new();
@@ -254,11 +442,19 @@ impl Production {
                 Ok::<_, BuilderError>((hash.clone(), entry.as_ref().clone()))
             })
             .collect::<Result<_, _>>()?;
-        self.verify_releases(oci).await?;
-        let mut prepared = self.stage(oci, dirty, now).await?;
-        prepared.selected = selected;
-        prepared.changed = changed;
-        Ok(prepared)
+        draft.verify_releases(oci).await?;
+        let staged = draft.stage(oci, dirty, now).await?;
+        Prepared::try_new(staged, selected, changed)
+    }
+}
+
+impl ProductionDraft {
+    pub(crate) fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    pub(crate) fn is_isolated(&self, hash: &StoreHash) -> bool {
+        self.isolated.contains(hash)
     }
 
     /// 解除隔离前逐路径重验两种签名、完整清单及引用。共享正文和原始 NAR 只下载一次。
@@ -293,7 +489,7 @@ impl Production {
         oci: &OciClient<T>,
         dirty: HashSet<u16>,
         now: UtcDateTime,
-    ) -> Result<Prepared, BuilderError> {
+    ) -> Result<Staged, BuilderError> {
         let Self {
             digest,
             mut manifest,
@@ -311,28 +507,18 @@ impl Production {
         ledger.retries.retain(|_, retry| retry.active(now));
         ledger.updated = precise_offset(now);
         let ledger = oci.retention().write_ledger(&ledger.finish()?).await?;
-        let body = if dirty.is_empty() {
-            // 保留原始描述符，纯续期不会因编码器或压缩实现更新而重写任何索引层。
+        if dirty.is_empty() {
+            // 纯续期保留根和分片原始描述符。
             manifest.layers[1] = ledger;
-            if let Some(notes) = &mut manifest.annotations {
-                notes.insert(
-                    "org.opencontainers.image.created".into(),
-                    precise_offset(now),
-                );
-            }
-            manifest.to_json_string()?
         } else {
             write_shards(oci, &mut root, entries, dirty, key, now).await?;
-            oci.indexes().prepare(TAG, &root, &ledger).await?
-        };
-        Ok(Prepared {
-            previous: digest,
-            digest: ContentDigest::from_bytes(body.as_bytes()).to_string(),
-            frozen_at: now.unix_timestamp(),
-            selected: BTreeMap::new(),
-            changed: BTreeSet::new(),
-            body,
-        })
+            manifest = from_str(&oci.indexes().prepare(TAG, &root, &ledger).await?)?;
+        }
+        manifest
+            .annotations
+            .get_or_insert_default()
+            .insert(CREATED.into(), precise_offset(now));
+        Staged::try_new(ContentDigest::parse(&digest)?, manifest.to_json_string()?)
     }
 }
 
@@ -379,7 +565,7 @@ pub(crate) async fn write_shards<T: OciTransport + Clone>(
     Ok(())
 }
 
-impl Prepared {
+impl Staged {
     /// 写任务在工作流中互斥。提交前再次确认当前生产入口，防止使用过期的计划覆盖新发布。
     pub(crate) async fn commit<T: OciTransport + Clone>(
         &self,
@@ -387,7 +573,7 @@ impl Prepared {
     ) -> Result<(), BuilderError> {
         check_scheduling(oci).await?;
         let current = oci.manifests().get_with_digest(TAG).await?;
-        if current.is_none_or(|(_, digest)| digest != self.previous) {
+        if current.is_none_or(|(_, digest)| digest != self.previous.as_str()) {
             return Err(BuilderError::Production(ProductionError::ConcurrentCommit));
         }
         oci.indexes().commit_prepared(TAG, &self.body).await?;
@@ -681,7 +867,7 @@ pub async fn fixture(
         .prepare(oci, report.into_successful(), &observed, official)
         .await?;
     if !prepare_only {
-        plan.commit(oci).await?;
+        plan.staged.commit(oci).await?;
     }
     Ok(())
 }

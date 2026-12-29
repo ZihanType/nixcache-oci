@@ -32,6 +32,7 @@ use crate::{
     inputs::{ArtifactSource, Inputs},
     options::AuthTokenArgs,
     receipt::Submission,
+    round::Record,
 };
 
 #[derive(Debug, Error)]
@@ -458,20 +459,16 @@ pub(crate) fn open_repair(
     Ok(Zeroizing::new(body.to_vec()))
 }
 
-pub(crate) fn seal_round(
-    session: &Run<'_>,
-    path: &Path,
-    purpose: Purpose,
-    round: RunAttempt,
-    body: &[u8],
-) -> Result<()> {
+pub(crate) fn seal_round(path: &Path, record: Record<'_>) -> Result<()> {
+    let session = record.session();
+    let round = record.round();
     let mut context = snapshot_context(session)?;
     if context.target.is_none() || round > context.attempt {
         return Err(ArtifactError::Round);
     }
-    context.purpose = purpose;
+    context.purpose = record.purpose();
     context.attempt = round;
-    write_new(path, &seal(session.key()?, &context, body)?)
+    write_new(path, &seal(session.key()?, &context, record.bytes())?)
 }
 
 pub(crate) fn open_round(

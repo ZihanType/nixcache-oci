@@ -36,7 +36,7 @@ use super::{
     Result as SnapshotResult,
     checks::{Status, classify},
 };
-use crate::{nix::official, receipt::Submission, round::VERIFY_CONCURRENCY, verification::verify};
+use crate::{nix::official, round::VERIFY_CONCURRENCY, verification::verify};
 
 fn http() -> SnapshotResult<Client> {
     // 只连接官方来源，停滞 30 秒按临时读取失败处理。
@@ -315,13 +315,14 @@ async fn listen(cache: Cache) -> SnapshotResult<(TcpListener, String, Router, Ar
 
 pub(super) async fn recover(
     key: &str,
-    submissions: &[Submission],
+    acceptance: &super::Acceptance,
     full: bool,
     official: HashMap<StoreHash, NarInfo>,
     oci: OciClient<ReqwestTransport>,
     stats: &mut Stats,
     mut failed: impl FnMut(&NarDigest, Status),
 ) -> SnapshotResult<()> {
+    let submissions = &acceptance.submissions;
     let mut cache = create(official, oci)?;
     let mut seen = HashSet::new();
     for submission in submissions {
@@ -332,13 +333,12 @@ pub(super) async fn recover(
             .chain(capture.runtime.iter().filter(|_| full))
         {
             let hash = validate_store_path(path)?;
-            let Some(stored) = capture.private.get(&hash) else {
+            let Some(entry) = acceptance.prepared.selected().get(&hash) else {
                 if !cache.info.contains_key(&format!("{hash}.narinfo")) {
                     return Err(WorkflowError::MissingArchive);
                 }
                 continue;
             };
-            let entry = &stored.entry;
             if !seen.insert(entry.nar_digest.clone()) {
                 cache.shared.entry(entry.nar_digest.clone()).or_default();
             }

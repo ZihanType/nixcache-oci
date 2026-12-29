@@ -1,0 +1,193 @@
+{
+  "version": 10,
+  "system": "x86_64-linux",
+  "repo": "owner/cache",
+  "origin": {
+    "run_id": 7,
+    "run_attempt": 1,
+    "runner_id": "runner",
+    "job_id": "build"
+  },
+  "timestamp": "2026-01-01T00:00:00Z",
+  "public_key": "sample:EEF0BKrlxbjvys+wJhDjG/YtSPlS1Q47pKVeQrq3dpA=",
+  "outcomes": {
+    "00000000000000000000000000000000": {
+      "kind": "uploaded",
+      "entry": {
+        "manifest": {
+          "digest": "sha256:af1c4d93b2d3f6b6dae8ec5e6cd927b4898ff5533854f222da542b3930fc0566",
+          "binding": "sample:P9A29DaezYhT5++k5KAI/2nHvgpL0qf4dcXTGGNTfN2mBekdFot+3xhkKNPaiPdK2HCaVH28VJE8bQRNhsCqDw=="
+        },
+        "name": "item",
+        "system": "x86_64-linux",
+        "narinfo_meta": {
+          "store_path": "/nix/store/00000000000000000000000000000000-item",
+          "nar_basename": "00000000000000000000000000000000.nar.zst",
+          "compression": "zstd",
+          "file_hash": "sha256:394d0001c6a367288c3f4f784804f94d4f746da07f293ed6966f6ce46bb7edfa",
+          "file_size": 2,
+          "nar_hash": "sha256:0000000000000000000000000000000000000000000000000000",
+          "references": [],
+          "deriver": null,
+          "signatures": [
+            "sample:V9eLl2Y+VVPLdIs8gE4IC4V36yyKfUhSp8uG98ckEkzcTF2FXPgwG+YsvIzCxjTLMATCBbKrqT0TOxmJxmgZAg=="
+          ],
+          "ca": null
+        },
+        "nar_digest": "sha256:394d0001c6a367288c3f4f784804f94d4f746da07f293ed6966f6ce46bb7edfa",
+        "nar_size": 1,
+        "added": "2026-01-01T00:00:00Z",
+        "origin": {
+          "run_id": 7,
+          "run_attempt": 1,
+          "runner_id": "runner",
+          "job_id": "build"
+        }
+      }
+    },
+    "11111111111111111111111111111111": {
+      "kind": "uploaded",
+      "entry": {
+        "manifest": {
+          "digest": "sha256:ba570ff8dfdd4fa00b11e31f57aa73752a2b6def306306fec8bb26952d31d06d",
+          "binding": "sample:RxjzW8Pa7Yqh7RLE3VnLuXvaQ9ixMQmxATdCUsBKNiyarsniAiMrCCA7dfSzNJTBrwghG7Sv4IXHR6VeT6iSAQ=="
+        },
+        "name": "probe",
+        "system": "x86_64-linux",
+        "narinfo_meta": {
+          "store_path": "/nix/store/11111111111111111111111111111111-probe",
+          "nar_basename": "11111111111111111111111111111111.nar.zst",
+          "compression": "zstd",
+          "file_hash": "sha256:da900dd7133d6831c430c4ddd34310c709f3fcd8b48238f433a15d89f9f11315",
+          "file_size": 2,
+          "nar_hash": "sha256:0000000000000000000000000000000000000000000000000000",
+          "references": [],
+          "deriver": null,
+          "signatures": [
+            "sample:AjrghGcKP0uq1PZbFJX4SWp+oUCXrr7LoZSDaEZwoMroGavdwAklT20ogu5yyy6If8nq6/RxDNtm0qIcwHSTBg=="
+          ],
+          "ca": null
+        },
+        "nar_digest": "sha256:da900dd7133d6831c430c4ddd34310c709f3fcd8b48238f433a15d89f9f11315",
+        "nar_size": 1,
+        "added": "2026-01-01T00:00:00Z",
+        "origin": {
+          "run_id": 7,
+          "run_attempt": 1,
+          "runner_id": "runner",
+          "job_id": "build"
+        }
+      }
+    }
+  },
+  "active_gc_roots": [
+    "00000000000000000000000000000000",
+    "11111111111111111111111111111111"
+  ],
+  "capture": {
+    "build_json_mode": "build-closure",
+    "input": "sample",
+    "attempt": 1,
+    "probe": "/nix/store/11111111111111111111111111111111-probe",
+    "paths": [
+      {
+        "path": "/nix/store/00000000000000000000000000000000-item",
+        "narHash": "sha256:0000000000000000000000000000000000000000000000000000",
+        "narSize": 1,
+        "references": [],
+        "deriver": null,
+        "signatures": [],
+        "ca": null,
+        "registrationTime": null
+      },
+      {
+        "path": "/nix/store/11111111111111111111111111111111-probe",
+        "narHash": "sha256:0000000000000000000000000000000000000000000000000000",
+        "narSize": 1,
+        "references": [],
+        "deriver": null,
+        "signatures": [],
+        "ca": null,
+        "registrationTime": null
+      }
+    ],
+    "private": {
+      "00000000000000000000000000000000": {
+        "entry": {
+          "manifest": {
+            "digest": "sha256:af1c4d93b2d3f6b6dae8ec5e6cd927b4898ff5533854f222da542b3930fc0566",
+            "binding": "sample:P9A29DaezYhT5++k5KAI/2nHvgpL0qf4dcXTGGNTfN2mBekdFot+3xhkKNPaiPdK2HCaVH28VJE8bQRNhsCqDw=="
+          },
+          "name": "item",
+          "system": "x86_64-linux",
+          "narinfo_meta": {
+            "store_path": "/nix/store/00000000000000000000000000000000-item",
+            "nar_basename": "00000000000000000000000000000000.nar.zst",
+            "compression": "zstd",
+            "file_hash": "sha256:394d0001c6a367288c3f4f784804f94d4f746da07f293ed6966f6ce46bb7edfa",
+            "file_size": 2,
+            "nar_hash": "sha256:0000000000000000000000000000000000000000000000000000",
+            "references": [],
+            "deriver": null,
+            "signatures": [
+              "sample:V9eLl2Y+VVPLdIs8gE4IC4V36yyKfUhSp8uG98ckEkzcTF2FXPgwG+YsvIzCxjTLMATCBbKrqT0TOxmJxmgZAg=="
+            ],
+            "ca": null
+          },
+          "nar_digest": "sha256:394d0001c6a367288c3f4f784804f94d4f746da07f293ed6966f6ce46bb7edfa",
+          "nar_size": 1,
+          "added": "2026-01-01T00:00:00Z",
+          "origin": {
+            "run_id": 7,
+            "run_attempt": 1,
+            "runner_id": "runner",
+            "job_id": "build"
+          }
+        },
+        "manifest_digest": "sha256:af1c4d93b2d3f6b6dae8ec5e6cd927b4898ff5533854f222da542b3930fc0566",
+        "staged": true
+      },
+      "11111111111111111111111111111111": {
+        "entry": {
+          "manifest": {
+            "digest": "sha256:ba570ff8dfdd4fa00b11e31f57aa73752a2b6def306306fec8bb26952d31d06d",
+            "binding": "sample:RxjzW8Pa7Yqh7RLE3VnLuXvaQ9ixMQmxATdCUsBKNiyarsniAiMrCCA7dfSzNJTBrwghG7Sv4IXHR6VeT6iSAQ=="
+          },
+          "name": "probe",
+          "system": "x86_64-linux",
+          "narinfo_meta": {
+            "store_path": "/nix/store/11111111111111111111111111111111-probe",
+            "nar_basename": "11111111111111111111111111111111.nar.zst",
+            "compression": "zstd",
+            "file_hash": "sha256:da900dd7133d6831c430c4ddd34310c709f3fcd8b48238f433a15d89f9f11315",
+            "file_size": 2,
+            "nar_hash": "sha256:0000000000000000000000000000000000000000000000000000",
+            "references": [],
+            "deriver": null,
+            "signatures": [
+              "sample:AjrghGcKP0uq1PZbFJX4SWp+oUCXrr7LoZSDaEZwoMroGavdwAklT20ogu5yyy6If8nq6/RxDNtm0qIcwHSTBg=="
+            ],
+            "ca": null
+          },
+          "nar_digest": "sha256:da900dd7133d6831c430c4ddd34310c709f3fcd8b48238f433a15d89f9f11315",
+          "nar_size": 1,
+          "added": "2026-01-01T00:00:00Z",
+          "origin": {
+            "run_id": 7,
+            "run_attempt": 1,
+            "runner_id": "runner",
+            "job_id": "build"
+          }
+        },
+        "manifest_digest": "sha256:ba570ff8dfdd4fa00b11e31f57aa73752a2b6def306306fec8bb26952d31d06d",
+        "staged": true
+      }
+    },
+    "roots": [
+      "/nix/store/00000000000000000000000000000000-item"
+    ],
+    "runtime": [
+      "/nix/store/00000000000000000000000000000000-item"
+    ]
+  }
+}
