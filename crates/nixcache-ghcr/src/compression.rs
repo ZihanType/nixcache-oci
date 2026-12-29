@@ -1,6 +1,7 @@
-use std::io::Read;
+use std::io::{Read, Write};
 
 use bytes::Bytes;
+use zstd::stream::{Decoder, Encoder};
 
 use crate::compression_error::CompressionError;
 
@@ -10,9 +11,6 @@ pub const DEFAULT_ZSTD_COMPRESSION_LEVEL: i32 = 3;
 /// Zstd 标准 Magic Number (Little-Endian: 0x28, 0xB5, 0x2F, 0xFD)
 pub const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
-/// 跨平台统一 Zstd 编解码器
-///
-/// 封装原生系统（libzstd）与 WebAssembly（纯 Rust ruzstd）的实现差异。
 pub struct ZstdCodec;
 
 impl ZstdCodec {
@@ -21,35 +19,15 @@ impl ZstdCodec {
         bytes.len() >= 4 && bytes[0..4] == ZSTD_MAGIC
     }
 
-    /// 压缩数据为 Zstd 格式二进制 Blob
-    ///
-    /// 在 Native 平台使用 libzstd 流式压缩，在 wasm32 目标下返回 Unsupported 错误。
     pub fn compress(data: &[u8], level: i32) -> Result<Bytes, CompressionError> {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            use std::io::Write;
-
-            use zstd::stream::Encoder;
-
-            let mut encoder = Encoder::new(Vec::with_capacity(data.len() / 4), level)
-                .map_err(CompressionError::Io)?;
-            // 显式限制最大窗口尺寸为 8MB (23 bits)，确保 Wasm ruzstd 100% 安全解压
-            encoder.window_log(23).map_err(CompressionError::Io)?;
-            encoder.write_all(data).map_err(CompressionError::Io)?;
-            let compressed = encoder.finish().map_err(CompressionError::Io)?;
-            Ok(Bytes::from(compressed))
-        }
-
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (data, level);
-            Err(CompressionError::ZstdCompress { code: 0 })
-        }
+        let mut encoder = Encoder::new(Vec::with_capacity(data.len() / 4), level)?;
+        // 将压缩窗口限制在 8 MiB，约束解码时的内存占用。
+        encoder.window_log(23)?;
+        encoder.write_all(data)?;
+        Ok(Bytes::from(encoder.finish()?))
     }
 
     /// 严格解压 Zstd 格式二进制 Blob，并限制解压输出。
-    ///
-    /// 在 Native 平台使用 libzstd 解码器，在 wasm32 目标下使用纯 Rust ruzstd 流式解码器。
     pub fn decompress_limited(
         raw_bytes: &[u8],
         max_output_bytes: u64,
@@ -68,21 +46,7 @@ impl ZstdCodec {
             return Err(CompressionError::InvalidMagic { found });
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
-        let decoder = {
-            use zstd::stream::Decoder;
-
-            Decoder::new(raw_bytes).map_err(CompressionError::Io)?
-        };
-
-        #[cfg(target_arch = "wasm32")]
-        let decoder = {
-            use ruzstd::decoding::StreamingDecoder;
-
-            StreamingDecoder::new(raw_bytes)
-                .map_err(|_| CompressionError::ZstdDecompress { code: 1 })?
-        };
-
+        let decoder = Decoder::new(raw_bytes)?;
         let mut uncompressed = Vec::new();
         decoder
             .take(max_output_bytes.saturating_add(1))
@@ -114,7 +78,6 @@ mod tests {
         assert!(!ZstdCodec::is_valid_magic(&[]));
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn test_compress_and_decompress_roundtrip() {
         let sample_payload = b"Hello NixCache OCI! This is an uncompressed test payload for Zstd codec verification.";
@@ -155,13 +118,9 @@ mod tests {
         corrupted.extend_from_slice(b"corrupted-invalid-stream-payload");
         let err = ZstdCodec::decompress_limited(&corrupted, 1024)
             .expect_err("Should reject corrupted data");
-        assert!(matches!(
-            err,
-            CompressionError::ZstdDecompress { .. } | CompressionError::Io(_)
-        ));
+        assert!(matches!(err, CompressionError::Io(_)));
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn test_decompress_enforces_output_limit_at_the_boundary() {
         let payload = vec![b'x'; 1025];
@@ -181,25 +140,5 @@ mod tests {
                 actual: 1025
             })
         ));
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn test_dual_engine_libzstd_and_ruzstd_compatibility() {
-        use std::io::Read;
-
-        use ruzstd::decoding::StreamingDecoder;
-
-        let sample_payload =
-            b"Testing cross-platform compatibility between native libzstd and Wasm ruzstd with 8MB window log.";
-        let compressed = ZstdCodec::compress(sample_payload, DEFAULT_ZSTD_COMPRESSION_LEVEL)
-            .expect("Compression should succeed");
-        let mut decoder = StreamingDecoder::new(&compressed[..])
-            .expect("ruzstd decoder initialization should succeed");
-        let mut decompressed = Vec::new();
-        decoder
-            .read_to_end(&mut decompressed)
-            .expect("ruzstd decompression should succeed");
-        assert_eq!(sample_payload.as_slice(), decompressed.as_slice());
     }
 }

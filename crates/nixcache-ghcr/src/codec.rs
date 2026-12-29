@@ -193,9 +193,7 @@ mod tests {
         .expect_err("Should reject corrupted payload");
 
         match err {
-            OciError::Compression(
-                CompressionError::ZstdDecompress { .. } | CompressionError::Io(_),
-            ) => {}
+            OciError::Compression(CompressionError::Io(_)) => {}
             _ => panic!(
                 "Expected CompressionError for corrupted payload, got: {:?}",
                 err

@@ -8,12 +8,8 @@ use super::{
     blob::BlobClient,
     endpoint::{blob_url, resolved_location, upload_url, with_digest},
 };
-
-#[cfg(not(target_arch = "wasm32"))]
-use crate::{BlobTransfer, ReqwestTransport};
-
 use crate::{
-    ZstdCodec,
+    BlobTransfer, ReqwestTransport, ZstdCodec,
     codec::{DEFAULT_ZSTD_COMPRESSION_LEVEL, encode_metadata},
     error::OciError,
     integrity::ContentDigest,
@@ -21,7 +17,6 @@ use crate::{
     transport::{HashingStream, OciTransport},
 };
 
-#[cfg(not(target_arch = "wasm32"))]
 impl BlobClient<'_, ReqwestTransport> {
     /// 只观察此 NAR 的发送。命中 HEAD、写入配置或清单均不算此路径上传。
     pub async fn push_tracked_stream(

@@ -4,7 +4,10 @@ pub mod sync;
 #[cfg(not(nixcache_loom))]
 mod sync;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http::{HeaderMap, HeaderValue};
@@ -12,7 +15,6 @@ use nixcache_core::timestamp;
 use serde::Deserialize;
 use sync::{ChallengeKey, FlightOutcome, FlightRegistry, Leader, Waiter};
 use time::UtcDateTime;
-use web_time::Instant;
 
 use crate::{
     auth::{BearerChallenge, RegistryCredentials},
@@ -287,12 +289,11 @@ impl TokenManager {
 mod tests {
     use std::{
         sync::{Arc, Mutex, atomic::Ordering},
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use bytes::Bytes;
     use http::{HeaderMap, StatusCode};
-    use web_time::Instant;
 
     use super::TokenManager;
     use crate::{

@@ -18,7 +18,8 @@ rmp-serde = { workspace = true }
 bytes = { workspace = true, features = ["std"] }
 futures-util = { workspace = true, features = ["alloc"] }
 http = { workspace = true, features = ["std"] }
-tokio = { workspace = true, features = ["sync"] }
+reqwest = { workspace = true, features = ["rustls", "stream"] }
+tokio = { workspace = true, features = ["fs", "io-util", "time", "sync"] }
 
 # Serialization
 serde = { workspace = true, features = ["std", "derive"] }
@@ -37,15 +38,7 @@ base64 = { workspace = true, features = ["alloc"] }
 time = { workspace = true, features = ["std"] }
 sha2 = { workspace = true }
 thiserror = { workspace = true, features = ["std"] }
-web-time = { workspace = true }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-reqwest = { workspace = true, features = ["rustls", "stream"] }
-tokio = { workspace = true, features = ["fs", "io-util", "time", "sync"] }
 zstd = { workspace = true }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-ruzstd = { workspace = true, features = ["std", "hash"] }
 
 [dev-dependencies]
 ring = { workspace = true, features = ["alloc"] }
@@ -53,7 +46,6 @@ ring = { workspace = true, features = ["alloc"] }
 nixcache-ghcr = { workspace = true, features = ["test-ghcr"] }
 tempfile = { workspace = true, features = ["getrandom"] }
 wiremock = { workspace = true }
-ruzstd = { workspace = true, features = ["std", "hash"] }
 loom = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 static_assertions = { workspace = true }

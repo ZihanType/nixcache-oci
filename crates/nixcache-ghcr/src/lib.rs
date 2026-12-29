@@ -3,18 +3,12 @@ mod compression_error;
 pub use compression::ZstdCodec;
 pub use compression_error::CompressionError;
 
-#[cfg(not(target_arch = "wasm32"))]
 mod metadata_cache;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod operations;
-#[cfg(not(target_arch = "wasm32"))]
 mod tokio_reqwest;
-#[cfg(not(target_arch = "wasm32"))]
 mod upload_journal;
 
-#[cfg(not(target_arch = "wasm32"))]
 pub use mock::MockTokenGate;
-#[cfg(not(target_arch = "wasm32"))]
 pub use tokio_reqwest::{BlobTransfer, ReqwestTransport, create_tokio_reqwest_client};
 
 pub mod auth;

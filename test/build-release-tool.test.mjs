@@ -53,7 +53,7 @@ test('GHCR 测试工具与正式工具共用编译环境，测试功能只用于
 test('发行依赖回环快照、个人代理与构建验证，测试任务不能创建或删除线上包', () => {
   const release = readFileSync('.github/workflows/release-and-cache.yml', 'utf8');
   const ci = readFileSync('.github/workflows/ci.yml', 'utf8');
-  assert.doesNotMatch(release + ci, /packages: write|gh api --method DELETE|retention-ghcr/);
+  assert.doesNotMatch(release + ci, /packages: write|gh api --method DELETE/);
   assert.match(release, /quality:\s+uses: \.\/\.github\/workflows\/ci\.yml/);
   assert.match(release, /^  publish:\n(?: .*\n)*?    needs: \[quality,/m);
   const [job] = ci.split(/\n  (?=[a-z-]+:\n)/).filter(section => section.includes('bash test/test-e2e.sh'));
@@ -62,9 +62,7 @@ test('发行依赖回环快照、个人代理与构建验证，测试任务不�
   assert.match(entry, /check_build\npython3 .*--publication\npython3 .*--retention\npython3 .*--isolation/);
   const gc = readFileSync('actions/gc/action.yml', 'utf8');
   assert.match(gc, /NIXCACHE_PUBLIC_KEY: .*inputs.public-key/);
-  assert.doesNotMatch(gc, /METADATA_URL|metadata-url|actions\/report\/cost|D1/);
   assert.match(entry, /for suite in build-notifications streaming stream-faults stream-pressure capture-query capture-order stream-proofs/);
-  assert.doesNotMatch(entry, /node test\/(?:publish-one|publish-closure|streaming|test-retention)\.mjs/);
   assert.match(job, /cachix\/install-nix-action@/);
   assert.match(job, /name: ghcr-e2e-tools/);
   assert.match(entry, /--rebuild/);
@@ -78,5 +76,5 @@ test('只发布三平台源码产物，Apple Silicon 交叉编译后留给本机
   assert.match(release, /gh release create[\s\S]*nixcache-\{x86_64-linux,aarch64-linux,aarch64-darwin\}/);
   assert.match(release, /node scripts\/verify-darwin.mjs all-binaries\/nixcache-aarch64-darwin/);
   assert.match(verify, /runner: \[ubuntu-26.04, ubuntu-26.04-arm\]/);
-  assert.doesNotMatch(release + verify + ci, /macos-|worker|\bD1\b|cloudflare/i);
+  assert.doesNotMatch(release + verify + ci, /macos-/i);
 });

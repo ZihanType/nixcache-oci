@@ -8,14 +8,10 @@ use std::{
 
 use bytes::Bytes;
 use crossbeam_queue::SegQueue;
-#[cfg(not(target_arch = "wasm32"))]
 use futures_util::stream::BoxStream;
-#[cfg(target_arch = "wasm32")]
-use futures_util::stream::LocalBoxStream;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use scc::HashMap as SccHashMap;
 use sha2::{Digest, Sha256};
-#[cfg(not(target_arch = "wasm32"))]
 use tokio::sync::Notify;
 
 use crate::{
@@ -53,7 +49,6 @@ pub struct MockResponse {
     pub body: Bytes,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Default)]
 pub struct MockTokenGate {
     entered: Arc<AtomicBool>,
@@ -62,7 +57,6 @@ pub struct MockTokenGate {
     release_notify: Arc<Notify>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl MockTokenGate {
     pub fn new() -> Self {
         Self::default()
@@ -111,7 +105,6 @@ pub struct MockRouterTransport {
     pub stored_blobs: Arc<SccHashMap<String, Bytes>>,
     pub stored_manifests: Arc<SccHashMap<String, (Bytes, String)>>,
     token_responses: Arc<SegQueue<MockResponse>>,
-    #[cfg(not(target_arch = "wasm32"))]
     token_gate: Arc<std::sync::Mutex<Option<MockTokenGate>>>,
     panic_on_token: Arc<AtomicBool>,
 }
@@ -131,7 +124,6 @@ impl MockRouterTransport {
         self.token_responses.push(response);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn set_token_gate(&self, gate: MockTokenGate) {
         *self
             .token_gate
@@ -150,10 +142,7 @@ impl MockRouterTransport {
 }
 
 impl OciTransport for MockRouterTransport {
-    #[cfg(not(target_arch = "wasm32"))]
     type BodyStream = BoxStream<'static, Result<Bytes, TransportError>>;
-    #[cfg(target_arch = "wasm32")]
-    type BodyStream = LocalBoxStream<'static, Result<Bytes, TransportError>>;
 
     async fn head(&self, url: &str, headers: HeaderMap) -> Result<StatusCode, TransportError> {
         self.head_with_headers(url, headers).await.map(|(s, _)| s)
@@ -219,13 +208,11 @@ impl OciTransport for MockRouterTransport {
             if self.panic_on_token.load(Ordering::Acquire) {
                 panic!("mock token transport panic");
             }
-            #[cfg(not(target_arch = "wasm32"))]
             let gate = self
                 .token_gate
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
-            #[cfg(not(target_arch = "wasm32"))]
             if let Some(gate) = gate {
                 gate.entered.store(true, Ordering::Release);
                 gate.entered_notify.notify_waiters();
