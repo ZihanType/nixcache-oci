@@ -19,21 +19,17 @@ struct TokenFields {
     #[arg(long)]
     pub registry_username: Option<String>,
     /// 包含一行 GitHub 令牌的受限文件或已打开的文件描述符路径
-    #[arg(long, conflicts_with_all=["github_token_stdin","github_token_stored"])]
+    #[arg(long, conflicts_with = "github_token_stdin")]
     pub github_token_file: Option<PathBuf>,
     /// 从匿名管道读取一行令牌
-    #[arg(long, conflicts_with = "github_token_stored")]
-    pub github_token_stdin: bool,
-    /// 仅个人设备读取操作可以选择系统凭据库
     #[arg(long)]
-    pub github_token_stored: bool,
+    pub github_token_stdin: bool,
 }
 
 #[derive(Clone, Debug)]
 enum TokenSource {
     File(PathBuf),
     Pipe,
-    Stored,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -47,16 +43,11 @@ parsed_args!(AuthTokenArgs, TokenFields);
 impl TryFrom<TokenFields> for AuthTokenArgs {
     type Error = Error;
     fn try_from(raw: TokenFields) -> Result<Self, Error> {
-        let source = match (
-            raw.github_token_file,
-            raw.github_token_stdin,
-            raw.github_token_stored,
-        ) {
-            (Some(path), false, false) => Some(TokenSource::File(path)),
-            (None, true, false) => Some(TokenSource::Pipe),
-            (None, false, true) => Some(TokenSource::Stored),
-            (None, false, false) => None,
-            _ => {
+        let source = match (raw.github_token_file, raw.github_token_stdin) {
+            (Some(path), false) => Some(TokenSource::File(path)),
+            (None, true) => Some(TokenSource::Pipe),
+            (None, false) => None,
+            (Some(_), true) => {
                 return Err(Error::raw(
                     ErrorKind::ArgumentConflict,
                     "只能选择一种 GitHub 令牌来源",
@@ -77,10 +68,42 @@ impl TryFrom<TokenFields> for AuthTokenArgs {
         })
     }
 }
-impl AuthTokenArgs {
-    pub(crate) fn stored(&self) -> bool {
-        matches!(self.source, Some(TokenSource::Stored))
+
+#[derive(Args)]
+struct ReadTokenFields {
+    #[command(flatten)]
+    auth: AuthTokenArgs,
+    /// 从系统凭据库读取个人 GHCR 令牌。代理需同时指定 --personal
+    #[arg(long, conflicts_with_all = ["github_token_file", "github_token_stdin", "registry_username"])]
+    github_token_stored: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum ReadTokenArgs {
+    Explicit(AuthTokenArgs),
+    Stored,
+}
+
+parsed_args!(ReadTokenArgs, ReadTokenFields);
+
+impl TryFrom<ReadTokenFields> for ReadTokenArgs {
+    type Error = Error;
+
+    fn try_from(fields: ReadTokenFields) -> Result<Self, Error> {
+        if !fields.github_token_stored {
+            return Ok(Self::Explicit(fields.auth));
+        }
+        if fields.auth.source.is_some() || fields.auth.registry_username.is_some() {
+            return Err(Error::raw(
+                ErrorKind::ArgumentConflict,
+                "读取系统凭据时不能另传令牌或仓库用户名",
+            ));
+        }
+        Ok(Self::Stored)
     }
+}
+
+impl AuthTokenArgs {
     pub(crate) fn pipe(&self) -> bool {
         matches!(self.source, Some(TokenSource::Pipe))
     }
@@ -95,7 +118,7 @@ impl AuthTokenArgs {
                 io::stdin().read_line(&mut line).context(cli_error::Io2)?;
                 line
             }
-            Some(TokenSource::Pipe | TokenSource::Stored) | None => {
+            Some(TokenSource::Pipe) | None => {
                 return cli_error::MissingToken2.fail();
             }
         };

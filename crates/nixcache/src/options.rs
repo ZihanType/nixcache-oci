@@ -4,7 +4,7 @@ pub mod error;
 pub use args::{
     AuthTokenArgs, CachePolicyArgs, CacheSelectorArgs, DEFAULT_BASELINE_TTL, DEFAULT_SERVER_LISTEN,
     DEFAULT_SERVER_PORT, DEFAULT_UPSTREAM_CACHE, ListArgs, OciTargetArgs, OutputFormat,
-    ServerBindArgs, SigningKeyArgs,
+    ReadTokenArgs, ServerBindArgs, SigningKeyArgs,
 };
 pub use error::CliError;
 

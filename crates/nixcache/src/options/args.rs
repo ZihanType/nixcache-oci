@@ -33,7 +33,7 @@ pub mod selector;
 pub mod server;
 pub mod signing;
 
-pub use auth::AuthTokenArgs;
+pub use auth::{AuthTokenArgs, ReadTokenArgs};
 pub use cache::{CachePolicyArgs, DEFAULT_BASELINE_TTL, DEFAULT_UPSTREAM_CACHE};
 pub use list::{ListArgs, OutputFormat};
 pub use oci::OciTargetArgs;

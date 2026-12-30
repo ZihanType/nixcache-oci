@@ -11,7 +11,9 @@ pub(crate) use gc::{DeletionLimit, GcOperation, GcPolicy, GcReportFormat};
 use crate::{
     artifact::Artifact,
     inputs::Inputs,
-    options::{AuthTokenArgs, ListArgs, OciTargetArgs, args::parsed_args, tool_version},
+    options::{
+        AuthTokenArgs, ListArgs, OciTargetArgs, ReadTokenArgs, args::parsed_args, tool_version,
+    },
     report::ReportArgs,
     round::Publication,
     server,
@@ -51,7 +53,7 @@ pub enum Commands {
     /// 核实 GHCR 生产索引和上传时间账本，仅显示条目数
     Metadata {
         #[command(flatten)]
-        auth: AuthTokenArgs,
+        auth: ReadTokenArgs,
         #[command(flatten)]
         oci: OciTargetArgs,
         /// 仅在可保证无交互时读取系统凭据
@@ -297,6 +299,55 @@ mod tests {
         }
         for name in ["backup", "recover", "device", "reuse-mode", "usage"] {
             assert!(cli.find_subcommand(name).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn stored_token_is_scoped_to_personal_reads() {
+        fn check_help(command: &clap::Command) {
+            let supported = matches!(command.get_name(), "proxy" | "list" | "metadata");
+            assert_eq!(
+                command
+                    .get_arguments()
+                    .any(|arg| arg.get_long() == Some("github-token-stored")),
+                supported,
+                "{}",
+                command.get_name()
+            );
+            for child in command.get_subcommands() {
+                check_help(child);
+            }
+        }
+        check_help(&Cli::command());
+        for command in [
+            "proxy --personal --segments memory",
+            "list --all",
+            "metadata",
+        ] {
+            let args = ["nixcache"]
+                .into_iter()
+                .chain(command.split_whitespace())
+                .chain(["--repo", "team/cache", "--github-token-stored"]);
+            Cli::try_parse_from(args.clone()).unwrap();
+            for other in [
+                "--github-token-stdin",
+                "--github-token-file token",
+                "--registry-username user",
+            ] {
+                assert!(Cli::try_parse_from(args.clone().chain(other.split_whitespace())).is_err());
+            }
+        }
+        for command in [
+            "proxy",
+            "report overview",
+            "init",
+            "gc --mode check-permissions",
+        ] {
+            let args = ["nixcache"]
+                .into_iter()
+                .chain(command.split_whitespace())
+                .chain(["--repo", "team/cache", "--github-token-stored"]);
+            assert!(Cli::try_parse_from(args).is_err(), "{command}");
         }
     }
 

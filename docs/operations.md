@@ -7,7 +7,7 @@
 ## 配置目标和签名
 
 - `--repo owner/repo` 指定缓存目标仓库。工具统一追加 `/nix-cache`，例如仓库名 `owner/nix-cache` 对应 `ghcr.io/owner/nix-cache/nix-cache`。查询历史报告时，`--repo` 指定承载工作流的运行仓库。
-- 原生工具通过 `--github-token-file` 或 `--github-token-stdin` 读取令牌，二选一。令牌文件仅限当前用户读取。个人代理、列表及元数据查询还可选择 `--github-token-stored`。个人代理可单独选择 `--github-token-tty`，从控制终端读取一次性令牌。此方式不能与其他来源、`--registry-username` 或 `--non-interactive` 同用。读取需要包读取权限，上传需要写权限，删除还需要包管理权限。
+- 原生工具通过 `--github-token-file` 或 `--github-token-stdin` 读取令牌，二选一。令牌文件仅限当前用户读取。仅 `proxy --personal`、`list` 和 `metadata` 可选择 `--github-token-stored`，此时不能另传令牌或 `--registry-username`。个人代理可单独选择 `--github-token-tty`，从控制终端读取一次性令牌。此方式不能与其他来源、`--registry-username` 或 `--non-interactive` 同用。读取需要包读取权限，上传需要写权限，删除还需要包管理权限。
 - 用 `--public-key` 显式提供独立核对的 Nix 公钥。构建代理还需通过 `--signing-key-file` 或 `--signing-key-stdin` 取得匹配的私钥。一次调用只能有一种凭据占用标准输入。代理 Action 使用 `public-key` 和 `signing-key`。
 - 只支持私有缓存。访问前核实私有性、初始化标记和匿名拉取限制。所有需要令牌的 Action 都要传 `github-token`。下面的命令用 `$token_file`、`$artifact_file` 表示受限凭据文件路径，用 `$trusted_key` 表示可信公钥。
 

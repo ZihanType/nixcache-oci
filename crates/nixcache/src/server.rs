@@ -24,7 +24,7 @@ use crate::{
     BuilderError,
     inputs::Inputs,
     options::{
-        AuthTokenArgs, CachePolicyArgs, DEFAULT_SERVER_LISTEN, OciTargetArgs, ServerBindArgs,
+        CachePolicyArgs, DEFAULT_SERVER_LISTEN, OciTargetArgs, ReadTokenArgs, ServerBindArgs,
     },
 };
 
@@ -63,7 +63,7 @@ pub struct Args {
     bind: ServerBindArgs,
 
     #[command(flatten)]
-    auth: AuthTokenArgs,
+    auth: ReadTokenArgs,
 
     #[command(flatten)]
     cache: CachePolicyArgs,
@@ -88,7 +88,7 @@ pub struct Args {
     snapshot_digest: Option<String>,
 
     /// 仅监听本机，使用个人 GHCR 只读凭据，生成独立的本地 netrc
-    #[arg(long)]
+    #[arg(long, required_if_eq("github_token_stored", "true"))]
     personal: bool,
 
     /// 构建代理登记的平台
@@ -226,16 +226,17 @@ pub async fn list_index(
     repo: &Repository,
     registry: &str,
     non_interactive: bool,
-    auth: &AuthTokenArgs,
+    auth: &ReadTokenArgs,
     ctx: &Inputs,
 ) -> Result<HashMap<StoreHash, IndexEntry>, BuilderError> {
     let key = ctx.public_key().context(builder_error::Cli2)?.to_owned();
-    let credentials = if !auth.stored() {
-        auth.resolve_credentials().context(builder_error::Cli2)?
-    } else {
-        personal::stored(repo, non_interactive)
+    let credentials = match auth {
+        ReadTokenArgs::Explicit(token) => {
+            token.resolve_credentials().context(builder_error::Cli2)?
+        }
+        ReadTokenArgs::Stored => personal::stored(repo, non_interactive)
             .context(builder_error::Credentials2)?
-            .credentials()
+            .credentials(),
     };
     let oci = create_tokio_reqwest_client(registry, repo, credentials, false, ctx.transport())
         .context(builder_error::Oci2)?;
@@ -245,7 +246,9 @@ pub async fn list_index(
 pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
     let directory = args.directory().attach()?;
     #[cfg(unix)]
-    if args.signing_key_stdin && args.auth.pipe() {
+    if args.signing_key_stdin
+        && matches!(&args.auth, ReadTokenArgs::Explicit(token) if token.pipe())
+    {
         return proxy_error::DuplicateStdin2.fail();
     }
     let pinned = args
@@ -282,14 +285,18 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
         .transpose()?;
     let credentials = if let Some(entered) = entered {
         entered
-    } else if args.personal && args.auth.stored() {
-        personal::proxy_secrets(&repo, args.non_interactive)
-            .attach()?
-            .credentials()
-    } else if args.personal && args.auth.pipe() {
-        personal::from_pipe().attach()?.credentials()
     } else {
-        args.auth.resolve_credentials().context(proxy_error::Cli2)?
+        match &args.auth {
+            ReadTokenArgs::Stored => personal::proxy_secrets(&repo, args.non_interactive)
+                .attach()?
+                .credentials(),
+            ReadTokenArgs::Explicit(token) if args.personal && token.pipe() => {
+                personal::from_pipe().attach()?.credentials()
+            }
+            ReadTokenArgs::Explicit(token) => {
+                token.resolve_credentials().context(proxy_error::Cli2)?
+            }
+        }
     };
     let store = directory.and_then(|directory| {
         let limit = u64::from(directory.limit_mib.get())

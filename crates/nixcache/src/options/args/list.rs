@@ -2,7 +2,7 @@ use clap::{Args, ValueEnum};
 use nixcache_core::{SortBy, SortOrder};
 use serde::{Deserialize, Serialize};
 
-use crate::options::{AuthTokenArgs, CacheSelectorArgs, OciTargetArgs};
+use crate::options::{CacheSelectorArgs, OciTargetArgs, ReadTokenArgs};
 
 /// 输出格式枚举
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
@@ -22,7 +22,7 @@ pub struct ListArgs {
     #[command(flatten)]
     pub oci: OciTargetArgs,
     #[command(flatten)]
-    pub auth: AuthTokenArgs,
+    pub auth: ReadTokenArgs,
 
     /// 仅在可保证无交互时读取系统凭据
     #[arg(long)]
