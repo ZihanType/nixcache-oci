@@ -74,7 +74,7 @@ start_proxy() {
     fi
     : "${SIGNING_KEY:?启用后台上传需要签名密钥}" "${SYSTEM:?需要构建平台}"
     mkdir -p "$RUNNER_TEMP/nixcache-uploads"
-    args+=(--build-targets "$BUILD_TARGETS" --build-session "$session" --signing-key-stdin
+    args+=(--diagnostic-output "$RUNNER_TEMP/nixcache-proxy.private" --build-targets "$BUILD_TARGETS" --build-session "$session" --signing-key-stdin
       --input-id-file "$INPUT_ID_FILE" --system "$SYSTEM"
       --run-repository "${GITHUB_REPOSITORY:?}" --run-id "${GITHUB_RUN_ID:?}" --run-attempt "${GITHUB_RUN_ATTEMPT:?}"
       --job "${GITHUB_JOB:?}" --runner-name "${RUNNER_NAME:?}" --runner-os "${RUNNER_OS:?}" --runner-arch "${RUNNER_ARCH:?}"

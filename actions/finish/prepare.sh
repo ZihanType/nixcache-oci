@@ -87,6 +87,6 @@ while read -r system; do
     if [[ -f $system/receipt-$system.enc ]]; then mv "$system/receipt-$system.enc" receipts/; fi
   fi
 done < <(jq -r 'keys[]' <<< "$RECEIPT_ATTEMPTS")
-publication_command publication prepare --receipts-dir receipts --output plan.enc --reason "$REASON" --round "$ROUND" \
+diagnosed prepare publication_command publication prepare --receipts-dir receipts --output plan.enc --reason "$REASON" --round "$ROUND" \
   --input-id-file "$RUNNER_TEMP/input-id" --expect-systems "$EXPECT_SYSTEMS" --receipt-attempts "$RECEIPT_ATTEMPTS" "${stage_args[@]}"
 echo 'operation=commit' >> "$GITHUB_OUTPUT"

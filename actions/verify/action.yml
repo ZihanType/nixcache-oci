@@ -51,13 +51,21 @@ runs:
         CACHE_TOKEN: ${{ inputs.github-token }}
       run: bash "$GITHUB_ACTION_PATH/download.sh"
     - name: 保存加密诊断
-      if: failure() && steps.config.outcome == 'success'
+      if: always() && steps.config.outcome == 'success'
+      id: diagnostic
+      continue-on-error: true
       uses: actions/upload-artifact@v7
       with:
         name: nixcache-verify-diagnostic-attempt-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/verify-diagnostic.enc
+        path: |
+          ${{ runner.temp }}/verify-diagnostic.enc
+          ${{ runner.temp }}/verification-diagnostic.enc
         retention-days: 7
         if-no-files-found: ignore
+    - name: 提示诊断交付失败
+      if: always() && steps.config.outcome == 'success' && steps.diagnostic.outcome == 'failure'
+      shell: bash
+      run: echo '::warning::附带诊断上传失败。'
     - name: 向独立修复工作流交付原始加密快照和缺失或损坏依据
       if: failure() && steps.config.outcome == 'success'
       uses: actions/upload-artifact@v7

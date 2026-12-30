@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -63,10 +63,15 @@ echo ciphertext > "$RUNNER_TEMP/snapshot.enc"
 `);
   put('nixcache',`#!/usr/bin/env bash
 set -eu
+if [[ "$1 $2" == 'artifact seal' ]]; then cp "$4" "$5"; exit 0; fi
 [[ "$1" == snapshot && "$*" == *"--round 2"* ]]
 case "$2" in
   restore) echo '{"round":2,"attempts":{"x86_64-linux":1},"level":"full","reason":"daily","peakBytes":1,"archives":1,"platforms":1,"partialPlatforms":1,"dependencyOnly":["x86_64-linux"]}';;
   verify)
+    if [[ -n "\${RECOVERED:-}" ]]; then
+      while [[ "$1" != --diagnostic-output ]]; do shift; done
+      echo 'private-retry' > "$2"
+    fi
     if [[ -n "\${FAULT:-}" ]]; then
       echo encrypted > "$RUNNER_TEMP/verify-diagnostic.enc"
       echo '{"privateCount":2,"privatePaths":2,"blobChecks":2,"manifestChecks":2,"streamBytes":0,"proxyBytes":0,"headsMs":5,"snapshotMs":1,"faults":{"missing":1,"conflict":1,"authentication":0,"transient":0,"timeout":0,"private":"private-input"}}'
@@ -82,6 +87,11 @@ esac
   run();
   assert.match(read('summary'),/1.00 KiB/);
   assert.match(read('summary'),/没有成功的系统根产物/);
+  assert.equal(existsSync(file('verification-diagnostic.enc')),false);
+  run({RECOVERED:'1',OBSERVE:'false'});
+  assert.equal(read('verification-diagnostic.enc').trim(),'private-retry');
+  assert.equal(existsSync(file('repair')),false);
+  assert.doesNotMatch(read('summary'),/private-retry/);
   assert.throws(()=>run({FAULT:'1'}));
   assert.match(read('summary'),/验收失败.*缺失 1.*内容冲突 1/);
   assert.doesNotMatch(read('summary'),/private-input|ciphertext/);

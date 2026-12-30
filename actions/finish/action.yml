@@ -174,3 +174,21 @@ runs:
         path: ${{ runner.temp }}/metrics.enc
         retention-days: 7
         if-no-files-found: warn
+
+    - name: 保存发布各阶段的加密诊断
+      if: always() && steps.config.outcome == 'success'
+      id: diagnostic
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-publication-diagnostic-attempt-${{ github.run_attempt }}
+        path: |
+          ${{ runner.temp }}/prepare-diagnostic.enc
+          ${{ runner.temp }}/publish-diagnostic.enc
+          ${{ runner.temp }}/restore-diagnostic.enc
+        retention-days: 7
+        if-no-files-found: ignore
+    - name: 提示诊断交付失败
+      if: always() && steps.config.outcome == 'success' && steps.diagnostic.outcome == 'failure'
+      shell: bash
+      run: echo '::warning::附带诊断上传失败。'

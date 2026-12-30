@@ -22,7 +22,7 @@ summary() {
   node "$GITHUB_ACTION_PATH/summary.mjs" "$1" "$VERIFY_START"
 }
 summary space
-if ! publication_command snapshot verify --input snapshot.enc --round "$ROUND" --diagnostics verify-diagnostic.enc "${stage_args[@]}" > verification/download.json; then
+if ! diagnosed verification publication_command snapshot verify --input snapshot.enc --round "$ROUND" --diagnostics verify-diagnostic.enc "${stage_args[@]}" > verification/download.json; then
   # 归档故障仍有可公开的分类计量。材料无法还原时没有可信统计。
   if [[ -s verification/download.json ]]; then
     # 仅交付原始密文，原运行保持失败，不等待修复队列。

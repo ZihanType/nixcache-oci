@@ -274,3 +274,56 @@ esac
   assert.equal(run().status,0);
   assert.deepEqual(JSON.parse(read('observation.enc')).missing,['aarch64-darwin','x86_64-linux']);
 });
+
+for (const status of [0, 23]) {
+  for (const sealFailure of [false, true]) {
+    test(`故障后退出 ${status}，附带诊断加密${sealFailure ? '失败' : '成功'}不改变退出码`, t => {
+      const {dir, put, read, env} = runner(t,'gc');
+      env.OBSERVE = 'false';
+      put('operation', `#!/usr/bin/env bash
+set -eu
+echo 'synthetic-raw-output'
+while (( $# )); do
+  if [[ "$1" == --diagnostic-output ]]; then
+    printf '%s\\n' 'first: src/one.rs:1' 'second: src/two.rs:2' > "$2"
+    exit ${status}
+  fi
+  shift
+done
+exit 99
+`);
+      if (sealFailure) put('nixcache', `#!/usr/bin/env bash
+if [[ "$2" == check-key ]]; then exit 0; fi
+echo 'synthetic-partial' > "$5"
+echo 'synthetic-key' >&2
+exit 1
+`);
+      const result = spawnSync('bash',['actions/private-run.sh','gc','operation'],{env,encoding:'utf8'});
+      assert.equal(result.status,status,result.stderr);
+      const log = result.stdout + result.stderr;
+      assert.doesNotMatch(log,/synthetic|one\.rs|two\.rs|fixture-key|fixture-token/);
+      if (sealFailure) {
+        assert.match(log,/::warning::无法加密附带诊断/);
+        assert.equal(existsSync(join(dir,'gc-diagnostic.enc')),false);
+      } else {
+        const content = read('gc-diagnostic.enc');
+        assert.equal(content.includes('synthetic-raw-output'),status !== 0);
+        assert.match(content,/first: src\/one\.rs:1\nsecond: src\/two\.rs:2/);
+      }
+    });
+  }
+}
+
+test('正常成功不交付诊断，代理单独发生故障时捕获也保存诊断', t => {
+  const {dir,put,read,env} = runner(t,'capture');
+  Object.assign(env,{OBSERVE:'false',BUILD_SESSION:dir,SYSTEM:'x86_64-linux',INPUT_ID_FILE:join(dir,'id')});
+  const run = () => spawnSync('bash',['actions/private-run.sh','capture','true'],{env,encoding:'utf8'});
+  assert.equal(run().status,0);
+  assert.equal(existsSync(join(dir,'capture-diagnostic.enc')),false);
+  put('nixcache-proxy.private','retry: src/proxy.rs:12');
+  const result = run();
+  assert.equal(result.status,0,result.stderr);
+  assert.doesNotMatch(result.stdout+result.stderr,/proxy\.rs/);
+  assert.equal(read('capture-diagnostic.enc'),'retry: src/proxy.rs:12');
+  assert.equal(existsSync(join(dir,'nixcache-proxy.private')),false);
+});

@@ -11,12 +11,13 @@ private_run() (
   protected_command artifact check-key || exit 1
   log=$(mktemp "$RUNNER_TEMP/nixcache-private.XXXXXX") || exit 1
   progress=$(mktemp "$RUNNER_TEMP/nixcache-progress.XXXXXX") || exit 1
-  trap 'rm -f "$log" "$progress"' EXIT
+  trace="$log.trace"
+  trap 'rm -f "$log" "$progress" "$trace" "$log.enc"' EXIT
   status=0
   if [[ "$stage" == capture ]]; then
     context+=(--system "${SYSTEM:?}" --input-id-file "${INPUT_ID_FILE:?}")
   fi
-  (unset GITHUB_STEP_SUMMARY; "$@" --progress-file "$progress") >"$log" 2>&1 || status=$?
+  (unset GITHUB_STEP_SUMMARY; "$@" --progress-file "$progress" --diagnostic-output "$trace") >"$log" 2>&1 || status=$?
   node "${BASH_SOURCE[0]%/*}/progress.mjs" "$progress" || echo '::warning::部分阶段计时不可用'
   if (( status )); then
     # 捕获失败时没有完整回执。仅在加密前追加本会话的补传明细，原始日志和路径不进公开输出。
@@ -35,8 +36,25 @@ private_run() (
       fi
     fi
     printf '::error::%s 阶段失败，请查看加密诊断。\n' "$stage"
-    protected_command artifact seal diagnostic "$log" "$RUNNER_TEMP/$stage-diagnostic.enc" "${context[@]}"
+  else
+    # 成功命令的普通输出不触发附件。
+    : > "$log"
   fi
+  if [[ -s "$trace" && ! -L "$trace" ]]; then
+    cat "$trace" >> "$log"
+  fi
+  if [[ "$stage" == capture ]]; then
+    for file in "$BUILD_SESSION/capture-recovery.json" "$RUNNER_TEMP/nixcache-proxy.private"; do
+      if [[ -f "$file" && ! -L "$file" && -s "$file" ]]; then
+        cat "$file" >> "$log" 2>/dev/null || echo '::warning::无法读取代理诊断。'
+        rm -f "$file"
+      fi
+    done
+  fi
+  if (( status )) && [[ ! -s "$log" ]]; then
+    echo '阶段失败，未提供错误文本。' > "$log"
+  fi
+  seal_diagnostic "$log" "$RUNNER_TEMP/$stage-diagnostic.enc"
   exit "$status"
 )
 

@@ -17,10 +17,10 @@ case "$OPERATION" in
   *) exit 1 ;;
 esac
 if [[ "$OPERATION" != published ]]; then
-  publication_command publication "$OPERATION" --input plan.enc --output snapshot.enc --round "$ROUND" \
+  diagnosed publish publication_command publication "$OPERATION" --input plan.enc --output snapshot.enc --round "$ROUND" \
     --expect-systems "$EXPECT_SYSTEMS" --receipt-attempts "$RECEIPT_ATTEMPTS" "${stage_args[@]}"
 fi
-protected_command snapshot restore --input snapshot.enc --round "$ROUND" "${context[@]}" --public-key "$PUBLIC_KEY" > snapshot-scope.json
+diagnosed restore protected_command snapshot restore --input snapshot.enc --round "$ROUND" "${context[@]}" --public-key "$PUBLIC_KEY" > snapshot-scope.json
 jq -er --argjson round "$ROUND" --argjson sources "$RECEIPT_ATTEMPTS" '
   select(.round == $round and (.level == "full" or .level == "incremental")) |
   select(.attempts | type == "object" and length > 0 and all(to_entries[]; $sources[.key] == .value)) |

@@ -694,7 +694,11 @@ def encrypted_capture_failure(cli, env, session, report, receipt, *, forbidden=(
     for text in ("fixture-token", "/private-build", "example.invalid", env["PUBLIC_KEY"],
                  cli.artifact_key):
         assert text not in raw, "诊断不得回显密钥、响应、地址或请求头"
-    return json.loads(raw.splitlines()[-1])["captureFailure"]
+    # 诊断还可能包含代理重试和本次命令的多行传播链。
+    capture, = [json.loads(line)["captureFailure"] for line in raw.splitlines()
+                if line.startswith('{"captureFailure":')]
+    assert "src/main.rs:" in raw
+    return capture
 
 
 def check_pressure(cli, env, check, packages, tags):

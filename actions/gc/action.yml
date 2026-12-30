@@ -115,13 +115,19 @@ runs:
         exit "$status"
 
     - name: 保存加密诊断
-      if: failure() && steps.config.outcome == 'success'
+      if: always() && steps.config.outcome == 'success'
+      id: diagnostic
+      continue-on-error: true
       uses: actions/upload-artifact@v7
       with:
         name: nixcache-gc-diagnostic-attempt-${{ github.run_attempt }}
         path: ${{ runner.temp }}/gc-diagnostic.enc
         retention-days: 7
         if-no-files-found: ignore
+    - name: 提示诊断交付失败
+      if: always() && steps.config.outcome == 'success' && steps.diagnostic.outcome == 'failure'
+      shell: bash
+      run: echo '::warning::附带诊断上传失败。'
     - name: 保存本次尝试的上传计量
       if: always() && steps.config.outcome == 'success' && inputs.metrics == 'true'
       continue-on-error: true
