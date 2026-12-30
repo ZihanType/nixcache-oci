@@ -1,12 +1,8 @@
-//! 读取令牌与附件密钥使用不同的服务名。秘密只经过系统 API 或匿名管道。
+//! 系统凭据库只保存个人代理使用的 GHCR 令牌。秘密只经过系统 API 或匿名管道。
 //! 回环测试工具只允许使用显式注入的模拟程序，禁止在 PATH 中搜索系统凭据库。
 use error2::prelude::*;
-pub(crate) mod attachment;
 
-use std::{fs::TryLockError, io, result};
-
-#[cfg(all(not(target_os = "macos"), not(feature = "test-ghcr")))]
-use secret_service::Error as ServiceError;
+use std::{io, result};
 
 #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
 use security_framework::base::Error as SecurityError;
@@ -48,21 +44,6 @@ pub enum CredentialError {
     },
     #[error2(display("保存的 GHCR 凭据格式无效"))]
     InvalidToken { source: CredentialsError },
-    #[error2(display("无法取得当前用户的主目录"))]
-    Home { backtrace: Backtrace },
-    #[error2(display("无法独占本机附件密钥写入，{source}"))]
-    Busy {
-        source: TryLockError,
-        backtrace: Backtrace,
-    },
-    #[error2(display("凭据库已有同名或多条匹配记录"))]
-    Duplicate { backtrace: Backtrace },
-    #[cfg(all(not(target_os = "macos"), not(feature = "test-ghcr")))]
-    #[error2(display("Secret Service 操作失败"))]
-    Service {
-        source: ServiceError,
-        backtrace: Backtrace,
-    },
     #[error2(display("{source}"))]
     Io {
         source: io::Error,

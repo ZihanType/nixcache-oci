@@ -26,10 +26,7 @@ use simulate::Simulation;
 use time::{Duration, Time, UtcDateTime};
 
 use crate::{
-    BuilderError,
-    artifact::{ArtifactError, KeyOptions},
-    display::format_percent,
-    options::AuthTokenArgs,
+    BuilderError, artifact::ArtifactError, display::format_percent, options::AuthTokenArgs,
 };
 
 #[derive(Debug, Error2)]
@@ -115,8 +112,8 @@ pub struct ReportArgs {
     repo: Repository,
     #[command(flatten)]
     auth: AuthTokenArgs,
-    #[command(flatten)]
-    key: KeyOptions,
+    #[arg(from_global)]
+    artifact_key_file: Option<PathBuf>,
     /// 向标准输出写入汇总 JSON
     #[arg(long)]
     json: bool,

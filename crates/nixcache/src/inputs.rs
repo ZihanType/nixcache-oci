@@ -3,14 +3,11 @@ use crate::options::error::cli_error;
 use error2::prelude::*;
 use std::{env, fs, path::PathBuf};
 
-use clap::{Args, Error, error::ErrorKind};
+use clap::Args;
 use nixcache_core::{JobId, Repository, RunAttempt, RunId};
 use nixcache_ghcr::GhcrConfig;
 
-use crate::{
-    logging::LogLevel,
-    options::{CliError, args::parsed_args},
-};
+use crate::{logging::LogLevel, options::CliError};
 
 pub use nixcache_core::PublicKey;
 
@@ -58,39 +55,9 @@ pub struct Inputs {
     /// 只在发生故障时新建私有诊断文件，由调用方加密交付
     #[arg(long, global = true)]
     pub diagnostic_output: Option<PathBuf>,
-    #[command(flatten)]
-    pub(crate) artifact_key: ArtifactSource,
-}
-
-#[derive(Args)]
-struct ArtifactFields {
-    #[arg(long, global = true, conflicts_with = "artifact_key_stored")]
-    artifact_key_file: Option<PathBuf>,
+    /// 保存 Base64 编码的 32 字节附件密钥的文件或已打开的文件描述符路径
     #[arg(long, global = true)]
-    artifact_key_stored: bool,
-}
-
-#[derive(Debug, Default)]
-pub(crate) enum ArtifactSource {
-    #[default]
-    Unspecified,
-    File(PathBuf),
-    Stored,
-}
-parsed_args!(ArtifactSource, ArtifactFields);
-impl TryFrom<ArtifactFields> for ArtifactSource {
-    type Error = Error;
-    fn try_from(raw: ArtifactFields) -> Result<Self, Error> {
-        match (raw.artifact_key_file, raw.artifact_key_stored) {
-            (Some(path), false) => Ok(Self::File(path)),
-            (None, true) => Ok(Self::Stored),
-            (None, false) => Ok(Self::Unspecified),
-            (Some(_), true) => Err(Error::raw(
-                ErrorKind::ArgumentConflict,
-                "只能选择一种附件密钥来源",
-            )),
-        }
-    }
+    pub(crate) artifact_key_file: Option<PathBuf>,
 }
 
 impl Inputs {

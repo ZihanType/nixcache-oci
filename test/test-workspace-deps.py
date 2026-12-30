@@ -19,7 +19,7 @@ for package in metadata["packages"]:
     path = Path(package["manifest_path"])
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     if package["name"] == "nixcache":
-        # TryFromBigIntError 仅在 std 下实现 Error。Linux 的 secret-service 会间接启用它。
+        # TryFromBigIntError 仅在 std 下实现 Error。必须由直接使用它的成员启用。
         bigint = data["dependencies"].get("num-bigint", {})
         if not isinstance(bigint, dict) or "std" not in bigint.get("features", []):
             errors.append(f"{path} 报告转换错误需要显式启用 num-bigint 的 std 功能")

@@ -43,7 +43,7 @@ for mode in apply dry-run; do
     expect_rejected --snapshot-retention-days gc --repo fixture/cache --mode "$mode" --retention-days 2 --max-deletions 3
     expect_rejected --max-deletions gc --repo fixture/cache --mode "$mode" --retention-days 2 --snapshot-retention-days 1
 done
-expect_rejected --backup report overview --repo fixture/ci --backup unused --artifact-key-stored
+expect_rejected --artifact-key-stored report overview --repo fixture/ci --artifact-key-stored
 expect_rejected --backup artifact decrypt --backup unused --artifact-key-file unused input
 expect_rejected --repo delete-package --confirm "sha256:$(printf "%064d" 0)"
 expect_rejected --confirm delete-package --repo owner/cache --confirm preview-value

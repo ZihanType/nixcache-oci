@@ -136,11 +136,7 @@ fn parse_cli() -> Result<Cli, ParseError> {
     let args: Vec<_> = env::args_os().collect();
     // Clap 会把不同子命令层级的同名全局参数合并，只保留最内层的值。
     // 在合并前拒绝重复指定，避免后面的级别意外开启日志。分隔符后的文件名不参与判断。
-    for name in [
-        "--log-level",
-        "--artifact-key-stored",
-        "--artifact-key-file",
-    ] {
+    for name in ["--log-level", "--artifact-key-file"] {
         let mut flags = args
             .iter()
             .skip(1)
@@ -182,9 +178,7 @@ async fn run() -> Result<(), AppError> {
             .await
             .context(app_error::Proxy2)?,
         Commands::Cache(args) => server::clean(args).context(app_error::Proxy2)?,
-        Commands::Artifact(command) => artifact::run(command, ctx)
-            .await
-            .context(app_error::Artifact2)?,
+        Commands::Artifact(command) => artifact::run(command, ctx).context(app_error::Artifact2)?,
         Commands::Metadata {
             oci,
             auth,

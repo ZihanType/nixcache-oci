@@ -394,7 +394,7 @@ pub(super) async fn actions(
     }
     let key = if selected.keys().any(|(_, file, _)| file.purpose().is_some()) {
         Some(
-            ReportKey::local(&args.key)
+            ReportKey::local(args.artifact_key_file.as_deref())
                 .context(report_error::Artifact2)
                 .context(builder_error::Report2)?,
         )

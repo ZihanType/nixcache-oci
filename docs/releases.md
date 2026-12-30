@@ -32,7 +32,7 @@ and jq -e --arg release "$release" '.release == $release and (.nixcache | keys) 
 
 ## 在 Linux 构建 Apple Silicon 工具
 
-发行工作流使用 Rust 的 `aarch64-apple-darwin` 目标、Zig 0.17.1 和 `cargo-zigbuild` 0.25.1，最低系统版本为 macOS 11。无需完整 Apple SDK。[框架声明](../scripts/darwin)只列出工具引用的系统符号及加载路径，macOS 运行时通过系统的 Security 和 CoreFoundation 框架校验证书、访问钥匙串。附件密钥和读取凭据的管理需要 [Security.tbd](../scripts/darwin/Security.framework/Security.tbd) 声明 `SecItemAdd`、`SecItemCopyMatching`、`SecItemUpdate` 和 `SecItemDelete`。Linux 仅负责链接，交叉编译时不会接触用户的钥匙串。依赖升级后若链接失败，核对实际新增的接口及最低系统版本，再更新声明。保持未解析符号导致链接失败的默认行为。
+发行工作流使用 Rust 的 `aarch64-apple-darwin` 目标、Zig 0.17.1 和 `cargo-zigbuild` 0.25.1，最低系统版本为 macOS 11。无需完整 Apple SDK。[框架声明](../scripts/darwin)只列出工具引用的系统符号及加载路径，macOS 运行时通过系统的 Security 和 CoreFoundation 框架校验证书、访问钥匙串。GHCR 读取凭据的管理需要 [Security.tbd](../scripts/darwin/Security.framework/Security.tbd) 声明 `SecItemAdd`、`SecItemCopyMatching`、`SecItemUpdate` 和 `SecItemDelete`。Linux 仅负责链接，交叉编译时不会接触用户的钥匙串。依赖升级后若链接失败，核对实际新增的接口及最低系统版本，再更新声明。保持未解析符号导致链接失败的默认行为。
 
 无交互读取还用到 `SecKeychainGetUserInteractionAllowed`、`SecKeychainSetUserInteractionAllowed`、`SecKeychainFindGenericPassword` 和 `SecKeychainItemFreeContent`。本机检查帮助信息无需访问任何凭据。
 
@@ -60,7 +60,8 @@ and codesign --verify --strict "$tool"
 and "$tool" --version
 and "$tool" --help
 and "$tool" proxy --help | grep -- --non-interactive
-and "$tool" artifact decrypt --help | grep -- --non-interactive
+and "$tool" artifact decrypt --help | grep -- --artifact-key-file
+and "$tool" report --help | grep -- --artifact-key-file
 ```
 
 ## 依赖更新

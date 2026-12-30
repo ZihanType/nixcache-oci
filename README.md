@@ -40,7 +40,7 @@ and nixcache proxy --personal $target --github-token-stored --segments memory
 
 代理默认跟随 `cache-index` 标签。要复验指定快照，给 `proxy` 增加 `--snapshot-digest sha256:…`，从 `/_status` 的 `snapshot_digest` 核对实际摘要。刷新时仍使用指定摘要。访问 `/private` 下的 Nix 缓存只查私有归档。
 
-SSH 下给 `proxy --personal`、`auth status`、`metadata`、`list` 和 `artifact decrypt` 加 `--non-interactive`。无法确认可静默访问系统凭据时立即停止，详见[个人设备](docs/operations.md#个人设备)。
+SSH 下给 `proxy --personal`、`auth status`、`metadata` 和 `list` 加 `--non-interactive`。无法确认可静默访问系统凭据时立即停止，详见[个人设备](docs/operations.md#个人设备)。
 
 ## 工作流
 
@@ -64,7 +64,7 @@ SSH 下给 `proxy --personal`、`auth status`、`metadata`、`list` 和 `artifac
 ## 历史查询
 
 ```fish
-nixcache report overview --repo owner/ci --github-token-file "$token_file" --artifact-key-stored --days 14 --html cache.html
+nixcache report overview --repo owner/ci --github-token-file "$token_file" --artifact-key-file "$artifact_file" --days 14 --html cache.html
 ```
 
 工具把指定的令牌交给 GitHub CLI，读取运行仓库的工作流附件。按运行、尝试和平台对照[构建复用与收尾耗时](docs/operations.md#构建观测)。单独查询 `uploads`、`reuse` 和 `retention` 只需 GitHub 侧的访问权限和相应的附件密钥。加 `--json` 可输出汇总数据。配置、数据范围和失败处理见[历史报告](docs/operations.md#历史报告)。
@@ -75,9 +75,9 @@ nixcache report overview --repo owner/ci --github-token-file "$token_file" --art
 
 运行 `bash test/test-e2e.sh --publication` 核对统一发布及两级验收。测试用临时签名密钥、隔离 Store 中的合成固定输出、两个平台身份和回环服务，核验完整回执、部分发布、跨尝试复用、绑定冲突、提交响应丢失及重试零写入。重跑平台没有有效新回执时保留原快照。验收覆盖增量只检查变化和探针、共享正文只下载一次、完整验收发现旧清单缺失，以及切换生产入口和满 24 小时后的只读重试行为。
 
-在 Linux 和 macOS 运行 `bash test/test-e2e.sh --terminal`，一次验证终端输入、模拟密码窗口、报告按需取密钥、个人代理回环和 Nix 包装器。需要可用的控制终端设施、原生 Nix 和本地回环网络。使用合成凭据和独立伪终端，无需点击系统窗口或提供真实密码。
+在 Linux 和 macOS 运行 `bash test/test-e2e.sh --terminal`，一次验证终端输入、文件密钥解密、报告按需取密钥、个人代理回环和 Nix 包装器。需要可用的控制终端设施、原生 Nix 和本地回环网络。使用合成凭据和独立伪终端，无需点击系统窗口或提供真实密码。
 
-用 `python3 test/terminal_input.py /path/to/test-ghcr/nixcache` 单独核对提示时回显已关闭、取消后终端状态恢复、备份密码确认和导入。必须使用启用 `test-ghcr` 的隔离工具。
+用 `python3 test/terminal_input.py /path/to/test-ghcr/nixcache` 单独核对提示时回显已关闭、取消后终端状态恢复、文件密钥校验和批量解密。必须使用启用 `test-ghcr` 的隔离工具。
 
 运行 `bash test/test-e2e.sh --personal` 单独核对个人代理。测试使用模拟系统凭据、独立伪终端、回环 GHCR 和动态端口，向空 Store 复制并验签。覆盖无交互拒绝、附件解密、指定快照、分段重试和跨进程续传。运行 `python3 nix/tests/cache-control.py` 测试 Nix 包装器。两个入口均不访问真实钥匙串。Apple Silicon 发行件随[缓存构建](docs/releases.md#在缓存构建中验证-apple-silicon-工具)验证。
 

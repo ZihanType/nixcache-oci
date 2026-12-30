@@ -1,5 +1,6 @@
 """在独立控制终端观察输入和恢复，标准输出与错误输出分别捕获。仅使用合成凭据。"""
 from contextlib import contextmanager
+import base64
 import errno
 import fcntl
 import json
@@ -12,7 +13,7 @@ import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, TemporaryFile
-from time import monotonic
+from time import monotonic, sleep
 import termios
 
 
@@ -178,111 +179,20 @@ def check_proxy(cli, env):
         assert not entered.exists() and not ready.exists()
 
 
-def check_backup(cli, env):
+def check_decrypt(cli, env):
     root = Path(env["HOME"])
-    backup, vault = root / "key.age", root / "vault"
-    key, published = root / "key", root / "published"
-    token_file = root / "token"
-    token_file.write_text("fixture")
-    vault.write_text("""#!/bin/sh
-case $1 in
-    lookup) [ -f "$HOME/key" ] || exit 3; cat "$HOME/key" ;;
-    insert) cat > "$HOME/key" ;;
-    *) exit 1 ;;
-esac
-""")
-    vault.chmod(0o700)
-    gh = root / "gh"
-    gh.write_text("""#!/bin/sh
-case $2 in
-    list) exit 0 ;;
-    set) cat > "$HOME/published" ;;
-    *) exit 1 ;;
-esac
-""")
-    gh.chmod(0o700)
-    (root / "cat").symlink_to(shutil.which("cat"))
-    env = {**env, "PATH": str(root)}
-    artifact = [*cli, "--test-vault", vault, "artifact"]
-    init = [*artifact, "init-key", "--repo", "fixture/cache", "--backup", backup,
-            "--github-token-file", token_file]
-    first, second = "请输入加密备份密码：", "请再次输入备份密码："
-    password = "unique-secret 内文"
-    with terminal(init, env) as tty:
-        tty.prompt(first)
-        tty.send("　 \n".encode())
-        assert "不能为空".encode() in tty.finish(1)
-
-    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT, None):
-        with terminal(init, env) as tty:
-            tty.prompt(first)
-            tty.send((password + "\n").encode())
-            tty.prompt(second)
-            tty.send(b"unique-secret")
-            if sig:
-                tty.signal(sig)
-            else:
-                tty.send(b"\x03")
-            tty.finish(-(sig or signal.SIGINT))
-    with terminal(init, env) as tty:
-        tty.prompt(first)
-        tty.send(((password + "\n") * 2).encode())
-        tty.prompt(second)
-        tty.send((password.replace(" ", "") + "\n").encode())
-        assert "不一致".encode() in tty.finish(1)
-    assert not any(p.exists() for p in (backup, key, published))
-
-    with terminal(init, env) as tty:
-        tty.prompt(first)
-        tty.send(("清行\x15　" + password + "错\x7f  \n").encode())
-        tty.prompt(second)
-        tty.send((password + " 多余\x17\n").encode())
-        tty.finish(0)
-    assert backup.is_file() and key.read_bytes() == published.read_bytes()
-    key.unlink()
-    with terminal([*artifact, "import-key", backup], env, echo=False) as tty:
-        tty.prompt(first)
-        tty.send((" " + password + "　\n").encode())
-        tty.finish(0)
-    assert key.read_bytes() == published.read_bytes()
-
-
-    check_decrypt(cli, env, root, password)
-
-
-def check_decrypt(cli, env, root, password):
-    key, backup = root / "key", root / "key.age"
     original, sealed, plain = root / "source", root / "sealed", root / "plain"
     original.write_bytes(b"\xffproof\x00")
-    calls, dialog, vault = root / "calls", root / "dialog", root / "vault"
-    calls.touch()
-    dialog.write_text("""#!/bin/sh
-case "$1" in -e) [ "$3" = '请输入加密备份密码：' ] || exit 2 ;;
-    --password) [ "$2" = '--title=NixCache 加密备份' ] || exit 2 ;;
-    *) exit 2 ;;
-esac
-echo dialog >>"$HOME/calls"
-echo unique-secret >&2
-cat "$HOME/answer"
-""")
-    dialog.chmod(0o700)
-    vault.write_text("""#!/bin/sh
-cd "$HOME" || exit 1
-echo "$1" >>calls
-case $1 in
-    interaction) cat state ;;
-    disable) echo no >state ;;
-    enable) echo yes >state ;;
-    lookup) [ ! -f denied ] && cat key ;;
-    *) exit 1 ;;
-esac
-""")
-    (root / "state").write_text("yes")
-    command = [*cli, "--test-vault", vault, "--test-dialog", dialog]
+    key, token = root / "key", root / "token"
+    key.write_bytes(base64.b64encode(os.urandom(32)) + b"\n")
+    token.write_text("fixture")
+    gh = root / "gh"
+    gh.write_text('#!/bin/sh\n[ "$1" = api ] && [ "$GH_TOKEN" = fixture ] || exit 1\ncat "$HOME/artifacts"\n')
+    gh.chmod(0o700)
+    env = {**env, "PATH": f"{root}:{env['PATH']}", "NIXCACHE_ARTIFACT_KEY": key.read_text().strip()}
 
     def run(*args, code=0, public=False):
-        calls.write_text("")
-        result = subprocess.run([*command, *args], input=b"unique-secret\n", start_new_session=True,
+        result = subprocess.run([*cli, *args], input=b"unique-secret\n", start_new_session=True,
                                 env={**env, **({"GITHUB_ACTIONS": "true"} if public else {})},
                                 timeout=45, capture_output=True)
         assert result.returncode == code, (result.returncode, result.stderr[:300])
@@ -294,81 +204,48 @@ esac
         "--run-repository", "fixture/cache", "--run-id", "123", "--run-attempt", "1")
     decrypt = ["artifact", "decrypt", sealed]
     report = ["report", "overview", "--repo", "fixture/cache", "--github-token-file", root / "token"]
-    stored = "--artifact-key-stored"
-    source = ["--backup", backup]
-    window = "--allow-dialog"
-    silent = "--non-interactive"
+    source = ["--artifact-key-file", key]
     for args in (report, decrypt):
-        for extra in ([window], [window, silent, stored], [window, "--artifact-key-file", key],
-                      [*source, stored], [*source, silent], [stored, stored]):
+        for extra in (["--backup", "unused"], ["--allow-dialog"], ["--artifact-key-stored"],
+                      ["--non-interactive"]):
             run(*args, *extra, code=2)
-            assert not calls.read_text()
-        run(stored, *args, *source, code=2)
-        run(stored, *args, stored, code=2)
-    run("artifact", "import-key", backup, window, code=2)
-    run(*decrypt, code=1)
-    assert not calls.read_text()
-    run(*decrypt, *source, code=1)
-    assert not calls.read_text()
-    read_end, write_end = os.pipe()
-    with os.fdopen(read_end, "rb") as pipe:
-        os.write(write_end, b"unique-secret-wrong\n")
-        os.close(write_end)
-        with terminal([*command, *decrypt, *source, "--output", plain], env, pipe=pipe) as tty:
-            tty.prompt("请输入加密备份密码：")
-            tty.send((password + "\n").encode())
-            tty.finish(0)
-        assert pipe.read() == b"unique-secret-wrong\n"
-    assert plain.read_bytes() == original.read_bytes() and not calls.read_text()
+        run(*source, *args, *source, code=2)
+    for action in ("init-key", "import-key"):
+        run("artifact", action, code=2)
+    # 即使环境中有正确密钥，也不能补齐、替换或重试显式指定的文件。
+    wrong = root / "wrong"
+    wrong.write_bytes(base64.b64encode(os.urandom(32)))
+    for extra in ([], ["--artifact-key-file", wrong], ["--artifact-key-file", root / "missing"]):
+        run(*decrypt, *extra, "--output", plain, code=1)
+        assert not plain.exists()
+    assert run(*source, *decrypt).stdout == original.read_bytes()
+    run(*decrypt, "--output", plain, *source)
+    assert plain.read_bytes() == original.read_bytes()
     plain.unlink()
-    for mode in ([], [silent], [window]):
-        assert run(stored, *decrypt, *mode).stdout == original.read_bytes()
-        assert calls.read_text().splitlines() == (["lookup"] if mode == [window] else
-            ["interaction", "disable", "interaction", "lookup", "enable", "interaction"])
-    (root / "denied").touch()
-    run(*decrypt, stored, window, code=1)
-    assert calls.read_text().splitlines() == ["lookup"]
-    (root / "denied").unlink()
-    answer = root / "answer"
-    for value in (None, "　 \n", "unique-secret-wrong\n"):
-        if value:
-            answer.write_text(value)
-        run(*decrypt, *source, window, "--output", plain, code=1)
-        assert calls.read_text() == "dialog\n" and not plain.exists()
-    answer.write_text("　" + password + " \n")
-    calls.write_text("")
-    with terminal([*command, *decrypt, *source, window, "--output", plain], env) as tty:
-        tty.finish(0)
-    assert plain.read_bytes() == original.read_bytes() and calls.read_text() == "dialog\n"
 
-    # 空报告不取密钥。选中多份加密内容后，只请求一次授权。
-    (root / "gh").write_text('#!/bin/sh\n[ "$1" = api ] || exit 1\ncat "$HOME/artifacts"\n')
+    # 报告只有选中加密附件才读密钥。没有结果时显式指定的文件也无需打开。
     listing = root / "artifacts"
     listing.write_text('{"artifacts":[]}')
-    run(*report, *source, window)
-    assert not calls.read_text()
+    run(*report, "--artifact-key-file", root / "missing")
     listing.write_text(json.dumps({"artifacts": [
         {"name": "nixcache-observation-attempt-1", "expired": False,
          "created_at": "2099-01-01T00:00:00Z", "workflow_run": {"id": index}}
         for index in (1, 2)]}))
-    run(*report, *source, window)
-    assert calls.read_text() == "dialog\n"
-    run(*report, stored, silent)
-    assert calls.read_text().splitlines().count("lookup") == 1
-
+    run(*report, code=1)
+    run(*report, "--artifact-key-file", root / "missing", code=1)
+    run(*source, *report)
 
     incoming, outgoing = root / "encrypted", root / "private/decrypted"
     incoming.mkdir()
     directory = ["artifact", "decrypt", "--input-dir", incoming, "--output-dir", outgoing]
     for extra in (["--input-dir", incoming], ["--output-dir", outgoing], directory[2:] + [sealed],
                   directory[2:] + ["--output", plain], directory[2:] + ["--input-dir", incoming]):
-        run("artifact", "decrypt", *extra, stored, code=2)
-        assert not calls.read_text()
+        run("artifact", "decrypt", *extra, *source, code=2)
     (incoming / "ignored.txt").write_text("not encrypted")
     (incoming / "link.enc").symlink_to(sealed)
     (incoming / "cycle").symlink_to(incoming)
-    run(*directory, stored, code=1)
-    assert not calls.read_text() and not outgoing.exists()
+    run(*directory, *source, code=1)
+    assert not outgoing.exists()
     for stage in ("build", "publish"):
         folder = incoming / stage
         folder.mkdir()
@@ -378,21 +255,12 @@ esac
     alias.symlink_to(incoming)
     for source_dir, target in ((incoming, incoming), (incoming, root), (incoming, incoming / "nested"),
                                (incoming, incoming / "build/.."), (alias, outgoing), (incoming, alias)):
-        run("artifact", "decrypt", "--input-dir", source_dir, "--output-dir", target, stored, code=1)
-        assert not calls.read_text() and not outgoing.exists()
-    for value in ("unique-secret-wrong\n", ""):
-        answer.write_text(value)
-        run(*directory, *source, window, code=1)
-        assert not outgoing.exists() and calls.read_text() == "dialog\n"
-    answer.write_text(password + "\n")
-    (root / "denied").touch()
-    run(*directory, stored, code=1)
-    assert not outgoing.exists() and calls.read_text().splitlines().count("lookup") == 1
-    (root / "denied").unlink()
-    with terminal([*command, *directory, *source], env) as tty:
-        tty.prompt("请输入加密备份密码：")
-        tty.send((password + "\n").encode())
-        tty.finish(0)
+        run("artifact", "decrypt", "--input-dir", source_dir, "--output-dir", target, *source, code=1)
+        assert not outgoing.exists()
+    for extra in ([], ["--artifact-key-file", root / "missing"]):
+        run(*directory, *extra, code=1)
+        assert not outgoing.exists()
+    run(*directory, *source)
     assert outgoing.parent.stat().st_mode & 0o777 == 0o700
     expected = {"build/metrics", "publish/metrics", "repeat.enc"}
     assert {str(p.relative_to(outgoing)) for p in outgoing.rglob("*") if p.is_file()} == expected
@@ -412,8 +280,8 @@ esac
     (outgoing / "redirect").symlink_to(plain)
     shutil.copyfile(sealed, incoming / "redirect.enc")
     shutil.copyfile(sealed, incoming / "good.enc")
-    result = run(*directory, *source, window, code=1)
-    assert calls.read_text() == "dialog\n" and not result.stdout
+    result = run(*directory, *source, code=1)
+    assert not result.stdout
     for path in (b"build/metrics.enc", b"broken.enc", b"forbidden/outside.enc", b"redirect.enc", b"...enc"):
         assert path in result.stderr, path
     assert (outgoing / "good").read_bytes() == original.read_bytes()
@@ -421,21 +289,38 @@ esac
     assert not (root / "outside").exists() and not (outgoing / "broken").exists()
     assert (outgoing / "redirect").is_symlink() and not list(outgoing.rglob(".nixcache-*"))
 
-    # 提示出现时已经扫描完毕。替换输入、输出子目录都不能绕过符号链接检查。
+    # 读取密钥前已完成目录扫描。用管道精确暂停，验证扫描后替换的链接也被拒绝。
     (incoming / "late").mkdir()
     shutil.copyfile(sealed, incoming / "late/new.enc")
-    with terminal([*command, *directory, *source], env) as tty:
-        tty.prompt("请输入加密备份密码：")
-        (incoming / "good.enc").unlink()
-        (incoming / "good.enc").symlink_to(sealed)
-        (outgoing / "late").symlink_to(root)
-        tty.send((password + "\n").encode())
-        failure = tty.finish(1)
-        assert b"good.enc" in failure and b"late/new.enc" in failure
+    fifo = root / "key.pipe"
+    os.mkfifo(fifo, 0o600)
+    with subprocess.Popen([*cli, *directory, "--artifact-key-file", fifo], env=env,
+                          stdin=subprocess.DEVNULL, start_new_session=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        try:
+            deadline = monotonic() + 10
+            while True:
+                try:
+                    fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                    break
+                except OSError as error:
+                    if error.errno != errno.ENXIO or monotonic() > deadline or process.poll() is not None:
+                        raise
+                    sleep(0.01)
+            with os.fdopen(fd, "wb") as writer:
+                (incoming / "good.enc").unlink()
+                (incoming / "good.enc").symlink_to(sealed)
+                (outgoing / "late").symlink_to(root)
+                writer.write(key.read_bytes())
+            output, failure = process.communicate(timeout=10)
+            assert process.returncode == 1 and not output
+            assert b"good.enc" in failure and b"late/new.enc" in failure
+        finally:
+            if process.poll() is None:
+                process.kill()
     assert not (root / "new").exists()
-    result = run(*directory, stored, code=1, public=True)
+    result = run(*directory, *source, code=1, public=True)
     assert not result.stdout and b"broken.enc" not in result.stderr
-    assert calls.read_text().splitlines().count("lookup") == 1
 
 
 def main(binary):
@@ -446,7 +331,7 @@ def main(binary):
         cli = [binary, "--test-ghcr-port", "1"]
         check_login(cli, env)
         check_proxy(cli, env)
-        check_backup(cli, env)
+        check_decrypt(cli, env)
 
 
 if __name__ == "__main__":

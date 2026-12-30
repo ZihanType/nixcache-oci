@@ -10,8 +10,6 @@ pub struct Fixtures {
     #[arg(long, global = true)]
     pub test_vault: Option<PathBuf>,
     #[arg(long, global = true)]
-    pub test_dialog: Option<PathBuf>,
-    #[arg(long, global = true)]
     pub test_time: Option<i64>,
     #[arg(long, global = true)]
     pub test_verify_at: Option<i64>,

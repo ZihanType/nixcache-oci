@@ -45,7 +45,7 @@ pub enum Commands {
     Auth(server::AuthArgs),
     /// 清理本机下载残片
     Cache(server::CacheArgs),
-    /// 管理 CI 附件密钥与加密文件
+    /// 校验附件密钥文件，加密或解密 CI 附件
     #[command(subcommand)]
     Artifact(Artifact),
     /// 核实 GHCR 生产索引和上传时间账本，仅显示条目数

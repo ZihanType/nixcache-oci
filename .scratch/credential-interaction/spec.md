@@ -2,52 +2,21 @@ Status: ready-for-agent
 Resolution: resolved
 Resolved on: 2026-12-31
 
-# 在终端或本机窗口输入凭据，批量解密工作流附件
+# 在控制终端输入部署令牌，通过文件密钥解密附件
 
-设计已于 2026-12-31 确认。源码实现和验收进度见下方记录。当前用法见[操作文档](../../docs/operations.md)。设计依据见 [ADR 0040](../../docs/adr/0040-explicit-inputs.md)、[ADR 0044](../../docs/adr/0044-read-secrets-from-terminal.md) 和[终端输入验收记录](../terminal-secret-input/spec.md#comments)。
-
-## 使用场景
-
-- 用户在 SSH 终端打开附件密钥备份，即使标准输入接着管道，也能在控制终端隐藏输入密码。没有控制终端时及时失败，不转到远端桌面等待。
-- 用户在 Linux 或 macOS 桌面上让 AI 分析 GitHub Actions 加密附件。AI 显式允许窗口并等待当前命令结束，用户直接向本机隐藏输入窗口提交备份密码。AI 无需接收密码或附件密钥。
-- 同一轮构建会产生多份同名附件。用户希望一次解锁就能处理整批文件，某份损坏时仍可分析其他成功结果。
-
-以下为调用示例。输入目录已解包，输出目录与输入目录分离。使用系统凭据库时以 `--artifact-key-stored` 替换 `--backup` 及其路径。
-
-```fish
-# SSH 交互终端
-nixcache artifact decrypt receipt.enc --backup artifact-key.age --output receipt.json
-
-# 本机桌面，由用户回答窗口，调用方等待整批处理结束
-nixcache artifact decrypt --input-dir ./artifacts --output-dir ./decrypted --backup artifact-key.age --allow-dialog
-```
+当前接口以[操作文档](../../docs/operations.md#加密附件)和 [ADR 0044](../../docs/adr/0044-read-secrets-from-terminal.md) 为准。以下工单和验收记录中，涉及备份及附件授权窗口的结论只适用于 17.3.0 等历史实现。
 
 ## 交互边界
 
-[备份密码入口](../../crates/nixcache/src/artifact/keys.rs)只在显式允许时打开窗口。SSH 可能重定向标准输入，本机 AI 也可能持有伪终端。标准输入不能决定用户能在哪里回答。
-
-1. Linux 和 macOS 的登录、临时代理和备份密码共用原生控制终端输入。保留显式令牌管道来源。先关闭并核实回显，再提示输入。保留清理排队输入、首尾空白处理、逐次确认、信号中止和终端恢复要求。
-2. 包装器从 `/dev/tty` 读取分段参数、凭据方式和故障菜单选项。原生代理自行读取一次性令牌。标准输入原样留给用户命令。需要询问却没有控制终端时停止，禁止改读管道。
-3. 只有 `artifact decrypt` 和 `report` 接受 `--allow-dialog`。它允许本机窗口交互，不选择密钥来源。窗口或终端不可用、用户取消、授权失败均停止，不自动更换来源或重新选择输入方式。解密或报告不向对话、日志或命令参数交付密码或密钥。
-4. `--non-interactive` 禁止整次命令询问，即使有控制终端也有效。为 `report` 补齐与 `artifact decrypt` 一致的约束，与 `--allow-dialog` 和 `--backup` 互斥。[静默读取](../../GLOSSARY.md)仅约束一次系统凭据库访问，错误仍须报告。
+登录和临时代理在控制终端隐藏读取 GHCR 令牌。包装器从控制终端读取菜单，保留标准输入。信号、终端故障和非交互失败都不能触发自动回源。
 
 ## 本机解密和报告
 
-| 显式附件密钥来源 | 缺省交互方式 | 显式允许窗口 |
-| --- | --- | --- |
-| `--backup` | 在控制终端隐藏输入备份密码 | Linux 使用 Zenity，macOS 使用系统隐藏输入窗口 |
-| `--artifact-key-stored` | macOS 静默读取，Linux 沿用 Secret Service，Ubuntu 的 SSH 配套入口见下节 | 允许系统按需授权，凭据已可用时直接读取 |
-| `--artifact-key-file` | 直接读取文件 | 无窗口可用，拒绝无效的显式选项组合 |
-
-密钥来源互斥。未指定来源时不得自动访问系统凭据库。报告选中加密内容后才取密钥，整份报告只取一次。GitHub 令牌仍独立指定。Nix 为 Linux 桌面客户端提供 Zenity，只有显式选择窗口并使用备份密码时才启动。依赖缺失或窗口不可用时明确失败。
+SSH 和桌面无人值守解密共用 `--artifact-key-file`。命令不得读系统凭据、打开窗口、询问密码或接受隐式密钥。报告只在选中加密内容时打开密钥文件，标准输入仍可传递 GitHub 令牌。
 
 ## 系统凭据库与个人配置
 
-- macOS 日常使用已保存凭据时默认静默读取，覆盖 `auth status`、个人代理、`list`、`metadata`、附件解密和报告等操作。需额外授权时报告失败，不能误判为凭据不存在。用户主动执行 `auth login`、`auth logout`、`artifact init-key`、`artifact import-key` 时允许系统授权，包括预查、写入、回读和删除。nixcache 不收集系统登录密码或钥匙串密码。
-- Linux 普通读取保留 `secret-tool`，附件密钥初始化和导入沿用 Secret Service。要求静默而无法保证不请求桌面授权时直接失败。桌面默认行为不能作为 SSH 无交互验证的依据。
-- 个人配置仓库 `nix-configs` 的同名规格负责部署脚本、Fish 包装器和 GNOME 登录密钥环。交互式 SSH 下，部署选择 `login` 或 `stored`、缓存登录或状态查询、解密或报告实际需要已保存的附件密钥时，按需在控制终端解锁。已解锁时不再询问。后台服务、非交互验证、临时令牌、文件及备份来源不触发该解锁流程。
-- 代理启动时凭据授权失败，保留交互式重试、只用官方缓存或允许本地编译的选择。仅私有模式只可重试或退出。非交互、完整性故障、终端输入故障和信号中止均不得自动回源或启动用户命令。
-- [覆盖日常使用、升级、远程操作的全程无弹窗目标](issues/01-no-system-prompts.md)另行处理。保留用户显式选择的本机窗口。
+系统凭据库只管理 GHCR 读取令牌。macOS 保留日常静默读取，主动登录和注销允许授权。Linux 保留个人代理的凭据查询和部署解锁入口。[全程无弹窗目标](issues/01-no-system-prompts.md)仍单独跟踪。
 
 ## 批量解密
 
@@ -59,11 +28,11 @@ nixcache artifact decrypt --input-dir ./artifacts --output-dir ./decrypted --bac
 递归选择普通 `.enc` 文件，保留相对目录，只去掉末尾的 `.enc`，不推断正文格式。构建和发布的 [`metrics.enc`](../../actions/report/collect-upload-metrics.sh) 分别输出到 `build/metrics` 和 `publish/metrics`。不跟随符号链接，不允许输入和输出目录相同或相互包含。拒绝越出目标目录或映射到无效文件名的路径。禁止覆盖已有文件。新建目录权限为 `0700`，明文文件权限为 `0600`。
 
 1. 先检查参数和目录，枚举候选文件。没有匹配文件时明确失败，不询问密码或访问凭据库。
-2. 只取得一次附件密钥。备份密码错误、取消或无法取得共用密钥时停止，不生成明文。密钥仅在本进程内复用，结束后释放，不跨命令缓存。
+2. 只取得一次附件密钥。无法取得共用密钥时停止，不生成明文。密钥仅在本进程内复用，结束后释放，不跨命令缓存。
 3. 逐份验证和解密。已存在的目标、单份密文损坏、读取和写入失败均记为对应文件失败。写入失败不留下不完整的明文，不能清理原有文件。保留成功结果，继续处理其余独立文件。
 4. 有任何失败时最终返回非零退出码。本地逐项报告原因，公开 CI 仅显示允许的字段。遵循[诊断可见性](../../docs/adr/0043-error-propagation.md#诊断和处理)。
 
-## 实施工单
+## 17.3.0 实施工单
 
 | 工单 | 前置 | 验收重点 |
 | --- | --- | --- |
@@ -77,9 +46,9 @@ nixcache artifact decrypt --input-dir ./artifacts --output-dir ./decrypted --bac
 
 ## 验收与交付
 
-Linux 和 macOS 共用 `bash test/test-e2e.sh --terminal`，保留完整测试入口。使用独立伪终端、合成输入、模拟凭据库、模拟对话框和回环服务。自动化不访问真实凭据、不要求桌面或人工点击。Linux 继续执行 CI，macOS 本机原生运行，不增加强制性的托管 macOS 作业。
+Linux 和 macOS 共用 `bash test/test-e2e.sh --terminal`，保留完整测试入口。使用独立伪终端、合成输入、模拟凭据库和回环服务。自动化不访问真实凭据、不要求桌面或人工点击。Linux 继续执行 CI，macOS 本机原生运行，不增加强制性的托管 macOS 作业。
 
-各工单同时交付实现、对应测试和当前用法。验收记录分别列出 Linux、macOS、模拟窗口和实际桌面验证结果，未执行的项目明确标注。沿用[发行与使用方验证顺序](../../docs/releases.md)，本规格不代表已发行或已切换设备。
+各工单同时交付实现、对应测试和当前用法。验收记录分别列出 Linux、macOS 验证结果，未执行的项目明确标注。沿用[发行与使用方验证顺序](../../docs/releases.md)，本规格不代表已发行或已切换设备。
 
 ## Comments
 

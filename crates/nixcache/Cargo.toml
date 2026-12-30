@@ -1,6 +1,6 @@
 [package]
 name = "nixcache"
-version = "17.3.0"
+version = "18.0.0"
 edition = "2024"
 
 [features]
@@ -10,7 +10,6 @@ test-ghcr = ["nixcache-ghcr/test-ghcr"]
 num-bigint = { workspace = true, features = ["std"] }
 num-rational = { workspace = true, features = ["num-bigint"] }
 num-traits = { workspace = true }
-age = { workspace = true }
 nix = { workspace = true, features = ["signal", "poll"] }
 rustix = { workspace = true, features = ["std", "termios", "fs"] }
 zeroize = { workspace = true, features = ["alloc"] }
@@ -41,11 +40,6 @@ tracing-subscriber = { workspace = true, features = ["ansi", "fmt", "time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = { workspace = true }
-security-framework-sys = { workspace = true }
-core-foundation = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-secret-service = { workspace = true, features = ["rt-tokio", "crypto-rust"] }
 
 [dev-dependencies]
 nixcache-ghcr = { workspace = true, features = ["test-ghcr"] }

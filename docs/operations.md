@@ -6,7 +6,7 @@
 
 ## 配置目标和签名
 
-- `--repo owner/repo` 指定缓存目标仓库。工具统一追加 `/nix-cache`，例如仓库名 `owner/nix-cache` 对应 `ghcr.io/owner/nix-cache/nix-cache`。查询历史报告或管理附件密钥时，`--repo` 指定承载工作流的运行仓库。
+- `--repo owner/repo` 指定缓存目标仓库。工具统一追加 `/nix-cache`，例如仓库名 `owner/nix-cache` 对应 `ghcr.io/owner/nix-cache/nix-cache`。查询历史报告时，`--repo` 指定承载工作流的运行仓库。
 - 原生工具通过 `--github-token-file` 或 `--github-token-stdin` 读取令牌，二选一。令牌文件仅限当前用户读取。个人代理、列表及元数据查询还可选择 `--github-token-stored`。个人代理可单独选择 `--github-token-tty`，从控制终端读取一次性令牌。此方式不能与其他来源、`--registry-username` 或 `--non-interactive` 同用。读取需要包读取权限，上传需要写权限，删除还需要包管理权限。
 - 用 `--public-key` 显式提供独立核对的 Nix 公钥。构建代理还需通过 `--signing-key-file` 或 `--signing-key-stdin` 取得匹配的私钥。一次调用只能有一种凭据占用标准输入。代理 Action 使用 `public-key` 和 `signing-key`。
 - 只支持私有缓存。访问前核实私有性、初始化标记和匿名拉取限制。所有需要令牌的 Action 都要传 `github-token`。下面的命令用 `$token_file`、`$artifact_file` 表示受限凭据文件路径，用 `$trusted_key` 表示可信公钥。
@@ -120,27 +120,24 @@ nixcache proxy --personal --repo owner/repo --public-key "$trusted_key" --github
 
 正常未命中和无故障的成功操作不产生附带诊断。发生重试或因残片读写失败改用内存交付时，具备附件密钥的步骤即使最终成功也会交付七天的加密诊断，关闭构建观测仍然有效。加密或上传该诊断失败只产生固定告警，原任务保留自己的退出结果。验收使用的 `--diagnostics` 独立保存结构化证据。只有验收失败并明确发现缺失或冲突时，才将证据和原快照另行保留两天供复核。
 
-初始化只在确认本机没有附件密钥时继续。导入相同密钥时沿用已有条目，导入不同密钥时停止。若凭据库不可读、内容无效或存在多条匹配记录，先恢复凭据库访问并核实备份，避免删除或覆盖已有条目。Linux 写入时需要用户会话的 Secret Service 和可用的默认集合。
-
-同一用户的初始化与导入在本机互斥，写入只允许新增，回读一致后才能补发。其他客户端不受本机锁约束。远端先检查同名 Secret 再写入，检查和写入是两次请求。避免从多台设备同时配置同一仓库。
-
-首次配置时运行 `nixcache artifact init-key --repo owner/ci --github-token-file "$token_file" --backup /path/to/private/artifact-key.age`。等待提示后输入附件密钥的备份密码，看到第二次提示后再单独确认。创建、确认和打开备份时都会去掉首尾空白（含全角空格），保留中间空格和大小写。全为空白的密码会被拒绝。原密码若包含有意保留的首尾空白，无法按此规则打开备份。Linux 和 macOS 均通过控制终端隐藏输入，初始化和导入不使用密码窗口。工具生成密钥，保存到当前用户的 macOS 钥匙串或 Linux Secret Service，并设置指定仓库的 `NIXCACHE_ARTIFACT_KEY`。妥善保管密码。只有加密备份可以提交到私有配置仓库，避免把明文密钥交给 Git、Nix 或命令行参数。使用 `import-key --publish-to owner/ci` 补写仓库密钥时也须显式提供令牌。
-
-其他机器运行 `nixcache artifact import-key /path/to/private/artifact-key.age`，输入密码后即可用 `nixcache artifact decrypt --artifact-key-stored receipt.enc --output receipt.json`。无本地凭据库时，将 `--artifact-key-stored` 替换成 `--backup /path/to/private/artifact-key.age`，每次交互输入密码。Linux 的初始化和导入通过 Secret Service 接口区分未找到和读取失败。日常读取仍需安装 `secret-tool`。
-
-在 SSH 交互终端使用 `nixcache artifact decrypt receipt.enc --backup artifact-key.age --output receipt.json`。即使标准输入来自管道，仍在控制终端输入密码。无控制终端时停止。
-
-让本机 AI 等待用户输入时，可运行 `nixcache artifact decrypt receipt.enc --backup artifact-key.age --allow-dialog --output receipt.json`。在 macOS 系统隐藏窗口或 Linux Zenity 密码窗口直接输入，无需在对话中提供密码。Linux 的 Home Manager 客户端已提供 Zenity，单独使用原生程序时需自行安装。取消、窗口不可用或密码不正确时停止，不切换到终端。对 `--artifact-key-stored` 使用 `--allow-dialog` 允许系统按需授权，不会询问备份密码。文件来源不能使用此选项。
-
-一轮构建有多份附件时，先解包到独立目录。在本机运行以下命令让用户只回答一次隐藏窗口。SSH 终端中去掉 `--allow-dialog` 即可。也可以用 `--artifact-key-stored` 或 `--artifact-key-file` 及其路径替换备份来源。
+附件密钥是 32 字节随机数据的标准 Base64 编码。选用已有工作流时，使用与运行仓库的 `NIXCACHE_ARTIFACT_KEY` 相同的密钥。首次配置新仓库时，在受保护的目录生成独立密钥文件，确认仓库没有同名 Secret 后，再通过标准输入交给 GitHub。不要为已有附件重新生成密钥。保管好原文件，新密钥无法解密旧附件。
 
 ```fish
-nixcache artifact decrypt --input-dir ./artifacts --output-dir ./private/decrypted --backup artifact-key.age --allow-dialog
+# 仅用于首次创建，独占创建文件，避免覆盖已有密钥
+python3 -c 'import base64, os, secrets, sys; os.umask(0o077); open(sys.argv[1], "xb").write(base64.b64encode(secrets.token_bytes(32)))' "$artifact_file"
+and nixcache artifact check-key --artifact-key-file "$artifact_file"
+# 单独确认同名 Secret 不存在后再执行
+gh secret set NIXCACHE_ARTIFACT_KEY --repo owner/ci < "$artifact_file"
 ```
 
-目录模式只处理普通 `.enc` 文件，不跟随符号链接。请提供互不包含的真实目录路径。保留子目录并只去掉最后一个后缀，`build/metrics.enc` 和 `publish/metrics.enc` 分别输出到 `build/metrics` 和 `publish/metrics`。单文件省略 `--output` 时原样写入标准输出，批量模式只写文件。新建目录权限为 `0700`，文件为 `0600`。空目录无需解锁且会报错。批量只在进程内复用密钥，逐份验证。已有目标不覆盖，损坏或写入失败时保留其他成功结果，最终返回非零。修复后仅重试失败文件，或改用新的空输出目录。分析结束后自行清理明文，勿提交或上传。
+在 SSH、桌面或本机 AI 环境中，解密只接受显式提供的文件路径或文件描述符路径。命令不读取系统凭据库，不询问密码，不从环境变量补值。密钥文件缺失、内容无效或附件认证失败时不输出相应文件的明文。
 
-SSH 验证用 `nixcache artifact decrypt --artifact-key-stored --non-interactive receipt.enc --output receipt.json`。只查询独立保存的本机附件密钥。禁止同时指定 `--backup`，也不会改读环境中的 CI 密钥。系统不能保证静默访问、需要授权或密钥不匹配时，命令失败且不创建输出。解密结果含私有信息，请在受保护的临时目录使用。
+```fish
+nixcache artifact decrypt receipt.enc --output receipt.json --artifact-key-file "$artifact_file"
+nixcache artifact decrypt --input-dir ./artifacts --output-dir ./private/decrypted --artifact-key-file "$artifact_file"
+```
+
+目录模式只处理普通 `.enc` 文件，不跟随符号链接。请提供互不包含的真实目录路径。保留子目录并只去掉最后一个后缀，`build/metrics.enc` 和 `publish/metrics.enc` 分别输出到 `build/metrics` 和 `publish/metrics`。单文件省略 `--output` 时原样写入标准输出，批量模式只写文件。新建目录权限为 `0700`，文件为 `0600`。空目录直接报错，不读密钥。批量只在进程内复用密钥，逐份验证。已有目标不覆盖，损坏或写入失败时保留其他成功结果，最终返回非零。修复后仅重试失败文件，或改用新的空输出目录。分析结束后自行清理明文，勿提交或上传。
 
 成功时平台观测另列本机登记范围核实耗时 `scopeMs` 和闭包查询耗时 `closureMs`，缺少观测时标为未知。两项均已包含在从 Nix 退出至本机签发回执的 `finishMs` 中。
 
@@ -290,9 +287,9 @@ nixcache proxy --personal $target --github-token-stored --segments disk --partia
 
 个人代理仅监听 127.0.0.1。让 Nix 的用户配置使用 `http://127.0.0.1:37515` 和 `netrc-file = /用户主目录/.cache/nixcache-proxy/owner/repo/local-37515.netrc`。仓库名小写。通过读取权限和快照检查后，代理才生成 0600 文件，里面只有本地随机口令。指定其他端口时，Nix 的地址和文件名都要改用同一端口。请保留签名检查，不要把私有代理配置给所有用户。切换凭据后服务管理器需重启代理。临时代理交互使用 `proxy --personal --github-token-tty`，脚本使用 `--github-token-stdin` 传入匿名管道。两者都只读取一行 GHCR PAT，去掉首尾空白后仅供本次进程使用。使用同一用户的 netrc 向 `/_refresh` 发 POST 强制访问生产索引，GET `/_status` 读取快照摘要、归档字节计数和连接状态。
 
-macOS 上，状态查询、个人代理、列表、元数据、附件解密和报告默认静默读取已保存的凭据。需要授权时立即报告失败，不再尝试弹窗。主动登录、注销、初始化或导入密钥时，系统仍可能要求授权。写入后回读失败要先检查已存条目，工具不会继续发布未经核实的附件密钥。
+macOS 上，状态查询、个人代理、列表和元数据默认静默读取已保存的 GHCR 凭据。需要授权时立即报告失败。主动登录、注销时，系统仍可能要求授权。
 
-远程维护时给 `auth status`、`proxy --personal`、`metadata`、`list`、`report` 和 `artifact decrypt` 分别加 `--non-interactive`。该选项在有终端时也生效。macOS 先禁止本进程的钥匙串交互并复查状态，再按服务名与账号查找一次，最后恢复原交互状态。不会解锁钥匙串或更改访问控制。Linux 的 `secret-tool` 无法保证不请求桌面授权，静默模式直接停止。显式传入 `--github-token-stdin` 的代理无需访问系统凭据库。
+远程维护时给 `auth status`、`proxy --personal`、`metadata` 和 `list` 分别加 `--non-interactive`。该选项在有终端时也生效。macOS 先禁止本进程的钥匙串交互并复查状态，再按服务名与账号查找一次，最后恢复原交互状态。不会解锁钥匙串或更改访问控制。Linux 的 `secret-tool` 无法保证不请求桌面授权，静默模式直接停止。显式传入 `--github-token-stdin` 的代理无需访问系统凭据库。
 
 远程部署验收只启动受控的[临时代理](../nix/README.md#在缓存环境中执行命令)，明确指定 `--non-interactive`、固定生产清单摘要和仅私有入口。不要在 SSH 会话下激活、重启或等待接管常驻服务。Linux 常驻服务仍可请求系统授权，手动登录和恢复授权留到本机交互会话进行。
 
@@ -309,14 +306,14 @@ macOS 上，状态查询、个人代理、列表、元数据、附件解密和�
 ## 历史报告
 
 ```fish
-set -l report --repo owner/ci --github-token-file "$token_file" --artifact-key-stored
+set -l report --repo owner/ci --github-token-file "$token_file" --artifact-key-file "$artifact_file"
 nixcache report overview $report --days 30 --html cache.html
 nixcache report uploads $report --days 7 --json
 nixcache report reuse $report --days 14
 nixcache report retention $report --days 30
 ```
 
-工具将显式指定的令牌交给 `gh` 读取工作流附件。复用与保留分析只读取 `nixcache-observation-attempt-<正整数>`，缺少尝试编号的附件不参与统计。选中加密报告时必须提供可读取的附件密钥，也可将 `--artifact-key-stored` 替换成 `--backup artifact-key.age` 交互输入备份密码。报告与解密共用 `--allow-dialog` 和 `--non-interactive`，二者互斥，非交互模式禁止 `--backup`。`nixcache report overview --repo owner/ci --github-token-stdin --backup artifact-key.age --allow-dialog` 从管道取得 GitHub 令牌，仅在选中加密内容后通过本机窗口询问一次备份密码。
+工具将显式指定的令牌交给 `gh` 读取工作流附件。复用与保留分析只读取 `nixcache-observation-attempt-<正整数>`，缺少尝试编号的附件不参与统计。仅在选中加密内容后读取一次 `--artifact-key-file` 指定的文件。查询公开汇总无需提供附件密钥。`nixcache report overview --repo owner/ci --github-token-stdin --artifact-key-file "$artifact_file"` 从管道取得 GitHub 令牌。
 
 CI 在构建前记录本机已有路径，采集 Nix 复制事件，为代理、捕获、发布和验收 Action 设置 `observe: true` 并把 `reuse-evidence.json` 交给捕获步骤。按北京时间、平台和用途分别统计路径数及未压缩 NAR 大小。独立探针与验收下载不参与复用率，本地已有路径不进实际复用分母，显式标为 `unknown` 的新增路径单列并计入实际复用分母。同一轮、同一平台的同一路径只统计一次。重复记录内容冲突或来源未定义时，整份观测标记为缺失，其他有效观测继续汇总。不同平台的请求分别计算。报告仅包含汇总，缺失数据不会填零。模拟从空缓存回放，至少需要 14 个有完整记录的自然日，四种策略都不改变生产 GC。详见 [ADR-0021](adr/0021-query-observations-locally.md)。
 

@@ -15,7 +15,7 @@ use rustix::{
 use zeroize::Zeroizing;
 
 use super::{
-    ArtifactError, Key, KeyOptions, Result, artifact_error, keys, open, random, write_and_sync,
+    ArtifactError, Key, Result, artifact_error, open, random, required_key, write_and_sync,
 };
 
 fn child(dir: &File, name: &OsStr) -> rustix::io::Result<File> {
@@ -220,7 +220,7 @@ fn process(input: &File, output: &File, entry: &Entry, key: &Key) -> Result<()> 
     publish(&dir, name, body, File::sync_all).attach()
 }
 
-pub(super) fn decrypt(input: &Path, output: &Path, options: &KeyOptions) -> Result<()> {
+pub(super) fn decrypt(input: &Path, output: &Path, key_file: Option<&Path>) -> Result<()> {
     let source = Root::locate(input).attach()?;
     let input = descend(&source.dir, &source.missing, false).attach()?;
     let target = Root::locate(output).attach()?;
@@ -242,7 +242,7 @@ pub(super) fn decrypt(input: &Path, output: &Path, options: &KeyOptions) -> Resu
         batch.failures.push(artifact_error::EmptyBatch2.build());
         return batch.finish().attach();
     }
-    let key = match keys::local(options).attach() {
+    let key = match required_key(key_file).attach() {
         Ok(key) => key,
         Err(error) => {
             batch.failures.push(error);

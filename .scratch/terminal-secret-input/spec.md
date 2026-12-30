@@ -4,9 +4,11 @@ Resolved on: 2026-12-30
 
 # 在提示输入 GHCR 令牌和附件密钥备份密码前关闭终端回显
 
+> 历史验收记录。涉及附件备份、系统凭据库或窗口的流程已由文件密钥取代。GHCR 令牌仍沿用控制终端和系统凭据库。
+
 ## 问题
 
-[登录](../../crates/nixcache/src/server/personal.rs)和[附件密钥备份](../../crates/nixcache/src/artifact/keys.rs)使用同一个交互输入库。[rpassword 8.0.0](https://docs.rs/rpassword/8.0.0/src/rpassword/lib.rs.html#208-228) 先输出提示，再配置终端。自动输入程序看到提示后立即发送的字符可能被终端原样显示。用合成令牌和伪终端延迟终端配置调用可复现，关闭运行日志仍会发生。
+[登录](../../crates/nixcache/src/server/personal.rs)和附件密钥备份使用同一个交互输入库。[rpassword 8.0.0](https://docs.rs/rpassword/8.0.0/src/rpassword/lib.rs.html#208-228) 先输出提示，再配置终端。自动输入程序看到提示后立即发送的字符可能被终端原样显示。用合成令牌和伪终端延迟终端配置调用可复现，关闭运行日志仍会发生。
 
 ## 已确认的范围
 

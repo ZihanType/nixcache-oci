@@ -104,7 +104,6 @@ case "$1" in
       exit
     fi
     if [ "$(cat state)" != no ]; then touch prompted; fi
-    if [ "$FAULT" = artifact ]; then echo "$TEST_KEY"; exit; fi
     if [ "$FAULT" = restore ] || [ "$FAULT" = success ]; then echo fixture-pat; exit; fi ;;
 esac
 echo fixture-secret >&2
@@ -161,28 +160,21 @@ exit 1
             assert result.returncode == 1 and "凭据" in result.stderr, result
             assert lookup not in calls.read_text() and not (root / "prompted").exists()
             assert not packages.personal_calls
-        # 附件使用独立凭据。即使 CI 环境遗留了正确的密钥，静默读取失败也不能改用它。
+        # 附件只能用文件密钥，代理的凭据库及环境变量都不参与解密。
         original, sealed, output = root / "original", root / "sealed", root / "output"
         original.write_text("fixture-private-input")
-        key = cli.artifact_key
         env.update(GITHUB_REPOSITORY=repo)
-        # 发布记录只能由统一发布任务创建，静默解密使用普通加密诊断附件。
         check("artifact", "seal", "diagnostic", original, sealed)
-        decrypt = cli(reader, "artifact", "decrypt", sealed, "--output", output,
-                      "--artifact-key-stored", "--non-interactive")
-        for failure, flags, code in [("authorization", [], 1), ("backup", ["--backup", sealed], 2),
-                                     ("artifact", [], 0)]:
+        decrypt = cli(reader, "artifact", "decrypt", sealed, "--output", output)
+        for flags, code in [([], 1), (["--artifact-key-file", root / "absent"], 1),
+                            (["--artifact-key-file", cli.key_file], 0)]:
             calls.write_text("")
             result = subprocess.run([*decrypt, *flags], stdin=subprocess.DEVNULL, timeout=10,
-                                    env={**reader, "FAULT": failure, "TEST_KEY": key, "NIXCACHE_ARTIFACT_KEY": key},
+                                    env={**reader, "NIXCACHE_ARTIFACT_KEY": cli.artifact_key},
                                     capture_output=True, text=True)
             assert result.returncode == code, result
-            assert not (root / "prompted").exists() and not reads and not writes
-            assert all(text not in result.stdout + result.stderr for text in (key, "fixture-"))
-            if flags:
-                assert not calls.read_text() and "--backup" in result.stderr
-            else:
-                assert calls.read_text().count("lookup service org.nixos.nixcache.artifacts account NIXCACHE_ARTIFACT_KEY") == 1
+            assert not calls.read_text() and not (root / "prompted").exists() and not reads and not writes
+            assert all(text not in result.stdout + result.stderr for text in (cli.artifact_key, "fixture-"))
             if code:
                 assert not output.exists()
             else:

@@ -1,8 +1,7 @@
 //! 公开 CI 只传输密文，认证通过并核对来源后才能向发布任务交付明文。
 use error2::prelude::*;
 mod batch;
-mod interaction;
-mod keys;
+mod destination;
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -10,14 +9,12 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     result,
-    str::Utf8Error,
     string::FromUtf8Error,
 };
 
-use age::{DecryptError, EncryptError};
-use base64::DecodeError;
+use base64::{DecodeError, Engine, engine::general_purpose::STANDARD};
 use clap::{Subcommand, ValueEnum};
-pub use interaction::{Destination, KeyOptions};
+pub use destination::Destination;
 use nixcache_core::{
     BuildRound, Repository, RunAttempt, RunId, SystemArch,
     json::{JsonError, from_slice},
@@ -32,12 +29,10 @@ use serde_json::to_vec;
 use zeroize::Zeroizing;
 
 use crate::{
-    credentials::CredentialError,
-    inputs::{ArtifactSource, Inputs},
-    options::{AuthTokenArgs, CliError},
+    inputs::Inputs,
+    options::CliError,
     receipt::Submission,
     round::{FrozenReceipt, Record},
-    terminal::TerminalError,
 };
 
 #[derive(Debug, Error2)]
@@ -49,14 +44,7 @@ pub enum ArtifactError {
         backtrace: Backtrace,
     },
     #[error2(display("{source}"))]
-    Vault { source: CredentialError },
-    #[error2(display("{source}"))]
     Cli { source: CliError },
-    #[error2(display("{source}"))]
-    Encrypt {
-        source: Box<EncryptError>,
-        backtrace: Backtrace,
-    },
     #[error2(display("{source}"))]
     Utf8 {
         source: FromUtf8Error,
@@ -87,7 +75,7 @@ pub enum ArtifactError {
         failures: Vec<ArtifactError>,
         backtrace: Backtrace,
     },
-    #[error2(display("缺少附件密钥来源"))]
+    #[error2(display("缺少 --artifact-key-file"))]
     MissingKey { backtrace: Backtrace },
     #[error2(display("缺少 --run-id"))]
     MissingRun { backtrace: Backtrace },
@@ -142,81 +130,19 @@ pub enum ArtifactError {
     },
     #[error2(display("附件密钥长度错误"))]
     KeyLength { backtrace: Backtrace },
-    #[error2(display("请明确指定唯一的附件密钥来源"))]
-    KeySource { backtrace: Backtrace },
-    #[error2(display("无法从终端读取备份密码（{source}）"))]
-    Prompt { source: TerminalError },
-    #[error2(display("已取消或系统对话框不可用"))]
-    Dialog { backtrace: Backtrace },
-    #[error2(display("无法读取备份密码（{source}）"))]
-    PasswordEncoding {
-        source: Utf8Error,
-        backtrace: Backtrace,
-    },
-    #[error2(display("备份密码不能为空"))]
-    EmptyPassword { backtrace: Backtrace },
-    #[error2(display("两次密码不一致"))]
-    PasswordMismatch { backtrace: Backtrace },
-    #[error2(display("无法打开密钥输入管道"))]
-    KeyPipe { backtrace: Backtrace },
-    #[error2(display("凭据写入失败，已保留加密备份"))]
-    WriteKey { backtrace: Backtrace },
-    #[error2(display("无法访问本机密钥，请用 --backup 指定加密备份（{source}）"))]
-    Load { source: CredentialError },
-    #[error2(display("无法无交互读取本机附件密钥，已停止（{source}）"))]
-    SilentLoad { source: CredentialError },
-    #[error2(display("无法确认目标仓库的 Secret 状态"))]
-    SecretList { backtrace: Backtrace },
-    #[error2(display("目标仓库已存在附件密钥，拒绝覆盖"))]
-    SecretExists { backtrace: Backtrace },
-    #[error2(display("备份密码错误或备份损坏（{source}）"))]
-    Backup {
-        source: DecryptError,
-        backtrace: Backtrace,
-    },
-    #[error2(display("备份或本机密钥已存在，拒绝重新生成"))]
-    BackupExists { backtrace: Backtrace },
-    #[error2(display("加密备份回读失败"))]
-    BackupMismatch { backtrace: Backtrace },
-    #[error2(display("已写入本机附件密钥，但无法回读核实（{source}）"))]
-    VerifySaved { source: Box<ArtifactError> },
-    #[error2(display("已写入本机附件密钥，但回读内容不一致"))]
-    VaultMismatch { backtrace: Backtrace },
-    #[error2(display("本机已有另一把附件密钥，拒绝覆盖"))]
-    VaultConflict { backtrace: Backtrace },
 }
 
 type Result<T> = result::Result<T, ArtifactError>;
 type Key = Zeroizing<[u8; 32]>;
 
 const MAGIC: &[u8] = b"nixcache-artifact-v1\0";
-const KEY_NAME: &str = "NIXCACHE_ARTIFACT_KEY";
 
 #[derive(Subcommand, Debug)]
 pub enum Artifact {
-    /// 生成密钥、加密备份，写入本地凭据库和指定仓库的 Actions Secret
-    InitKey {
-        #[command(flatten)]
-        auth: AuthTokenArgs,
-        #[arg(long)]
-        repo: Repository,
-        #[arg(long, default_value = "artifact-key.age")]
-        backup: PathBuf,
-    },
-    /// 将加密备份导入本机，可同时补写缺失的 Actions Secret
-    ImportKey {
-        #[command(flatten)]
-        auth: AuthTokenArgs,
-        backup: PathBuf,
-        #[arg(long)]
-        publish_to: Option<Repository>,
-    },
     /// 解密单个附件或整个目录。单文件未指定输出时写到标准输出
     Decrypt {
         #[command(flatten)]
         paths: Destination,
-        #[command(flatten)]
-        options: KeyOptions,
     },
     /// CI 在上传前加密文件
     Seal {
@@ -269,6 +195,31 @@ struct Context {
     target: Option<Repository>,
 }
 
+fn decode_key(encoded: &[u8]) -> Result<Key> {
+    let bytes = Zeroizing::new(
+        STANDARD
+            .decode(encoded.trim_ascii())
+            .context(artifact_error::Encoding2)?,
+    );
+    let mut key = Key::default();
+    if bytes.len() != key.len() {
+        return artifact_error::KeyLength2.fail();
+    }
+    key.copy_from_slice(&bytes);
+    Ok(key)
+}
+
+fn read_key(path: &Path) -> Result<Key> {
+    decode_key(&Zeroizing::new(
+        fs::read(path).context(artifact_error::Io2)?,
+    ))
+    .attach()
+}
+
+fn required_key(path: Option<&Path>) -> Result<Key> {
+    read_key(path.context(artifact_error::MissingKey2)?).attach()
+}
+
 /// 一次命令只从指定来源取一次密钥，收齐多份回执时共用同一份运行身份。
 pub(crate) struct Run<'a> {
     pub inputs: &'a Inputs,
@@ -282,11 +233,12 @@ impl<'a> Run<'a> {
         target: Option<Repository>,
         system: Option<SystemArch>,
     ) -> Result<Self> {
-        let key = if !matches!(inputs.artifact_key, ArtifactSource::Unspecified) {
-            Some(keys::selected(inputs).attach()?)
-        } else {
-            None
-        };
+        let key = inputs
+            .artifact_key_file
+            .as_deref()
+            .map(read_key)
+            .transpose()
+            .attach()?;
         Ok(Self {
             inputs,
             target,
@@ -581,8 +533,8 @@ pub(crate) fn open_round(
 
 pub(crate) struct ReportKey(Key);
 impl ReportKey {
-    pub(crate) fn local(options: &KeyOptions) -> Result<Self> {
-        Ok(Self(keys::local(options).attach()?))
+    pub(crate) fn local(path: Option<&Path>) -> Result<Self> {
+        Ok(Self(required_key(path).attach()?))
     }
 
     pub(crate) fn read(
@@ -656,35 +608,10 @@ fn write_and_sync<W: Write>(
     sync(&file).context(artifact_error::Io2)
 }
 
-pub async fn run(command: Artifact, ctx: &Inputs) -> Result<()> {
+pub fn run(command: Artifact, ctx: &Inputs) -> Result<()> {
+    let key_file = ctx.artifact_key_file.as_deref();
     match command {
-        Artifact::InitKey { auth, repo, backup } => keys::initialize(
-            &repo,
-            &backup,
-            &auth.resolve_token().context(artifact_error::Cli2)?,
-        )
-        .await
-        .attach(),
-        Artifact::ImportKey {
-            auth,
-            backup,
-            publish_to,
-        } => {
-            let token = publish_to
-                .as_ref()
-                .map(|_| auth.resolve_token().attach())
-                .transpose()
-                .context(artifact_error::Cli2)?;
-            keys::import(
-                &backup,
-                publish_to
-                    .as_ref()
-                    .zip(token.as_deref().map(String::as_str)),
-            )
-            .await
-            .attach()
-        }
-        Artifact::CheckKey => keys::selected(ctx).attach().map(drop),
+        Artifact::CheckKey => required_key(key_file).attach().map(drop),
         Artifact::Seal {
             purpose,
             repo,
@@ -730,14 +657,12 @@ pub async fn run(command: Artifact, ctx: &Inputs) -> Result<()> {
         }
         Artifact::Decrypt {
             paths: Destination::Directory { input, output },
-            options,
-        } => batch::decrypt(&input, &output, &options).attach(),
+        } => batch::decrypt(&input, &output, key_file).attach(),
         Artifact::Decrypt {
             paths: Destination::Single { input, output },
-            options,
         } => {
             let mut bytes = Zeroizing::new(fs::read(input).context(artifact_error::Io2)?);
-            let key = keys::local(&options).attach()?;
+            let key = required_key(key_file).attach()?;
             let body = open(&key, None, &mut bytes).attach()?;
             if let Some(path) = output {
                 write_new(&path, body).attach()
@@ -774,6 +699,33 @@ mod tests {
         });
         assert_ne!(sites[0], sites[1]);
         assert_ne!(sites[1], sites[2]);
+    }
+
+    #[test]
+    fn key_file_requires_a_base64_encoded_32_byte_key() {
+        let expected = [27; 32];
+        let encoded = STANDARD.encode(expected);
+        assert!(
+            decode_key(format!("{encoded}\n").as_bytes())
+                .unwrap()
+                .as_ref()
+                == expected
+        );
+        for size in [0, 31, 33] {
+            let input = STANDARD.encode(vec![0; size]);
+            assert!(matches!(
+                decode_key(input.as_bytes()),
+                Err(ArtifactError::KeyLength { .. })
+            ));
+        }
+        assert!(matches!(
+            decode_key(b"***"),
+            Err(ArtifactError::Encoding { .. })
+        ));
+        assert!(matches!(
+            required_key(None),
+            Err(ArtifactError::MissingKey { .. })
+        ));
     }
 
     fn context() -> Context {

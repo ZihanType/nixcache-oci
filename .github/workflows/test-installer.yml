@@ -76,4 +76,5 @@ jobs:
           for option in --personal --snapshot-digest --non-interactive; do
             grep -q -- "$option" <<< "$help"
           done
-          nixcache artifact decrypt --help | grep -q -- --non-interactive
+          nixcache artifact decrypt --help | grep -q -- --artifact-key-file
+          nixcache report --help | grep -q -- --artifact-key-file

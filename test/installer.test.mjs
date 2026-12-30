@@ -228,22 +228,25 @@ for (const invalid of ['missing', 'http', 'hash', 'revision', 'release', 'reposi
 test('安装验证检查个人代理的固定快照和无交互解密，无需访问缓存包或本机凭据', () => {
   const workflow = readFileSync(join(project, '.github/workflows/test-installer.yml'), 'utf8');
   const script = workflow.split('验证个人代理与无交互解密入口')[1].split('run: |\n')[1];
-  const run = (proxy, decrypt) => spawnSync('bash', ['-e', '-c', `
+  const run = (proxy, decrypt, report) => spawnSync('bash', ['-e', '-c', `
     nixcache() {
       case "$*" in
         'proxy --help') echo "$PROXY" ;;
         'artifact decrypt --help') echo "$DECRYPT" ;;
+        'report --help') echo "$REPORT" ;;
         *) return 1 ;;
       esac
     }
     ${script}
-  `], { env: { PROXY: proxy, DECRYPT: decrypt } }).status;
+  `], { env: { PROXY: proxy, DECRYPT: decrypt, REPORT: report } }).status;
   const options = ['--personal', '--non-interactive', '--snapshot-digest'];
-  assert.equal(run(options.join(' '), '--non-interactive'), 0);
+  const key = '--artifact-key-file';
+  assert.equal(run(options.join(' '), key, key), 0);
   for (const option of options) {
-    assert.notEqual(run(options.filter(v=>v!==option).join(' '), '--non-interactive'), 0);
+    assert.notEqual(run(options.filter(v=>v!==option).join(' '), key, key), 0);
   }
-  assert.notEqual(run(options.join(' '), ''), 0);
+  assert.notEqual(run(options.join(' '), '', key), 0);
+  assert.notEqual(run(options.join(' '), key, ''), 0);
 });
 
 test('即使摘要匹配，工具版本与发行版不符也不能进入 PATH', t => {

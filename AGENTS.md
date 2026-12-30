@@ -81,7 +81,7 @@ Nix 二进制缓存采用单一上下文。探索代码前，按[领域文档规
 
 规格和工单以 Markdown 保存在 `.scratch/<feature>/`。创建、领取或更新工单时查阅[工单规则](docs/agents/issue-tracker.md)。普通工单的 `Status` 使用[五个默认分诊标签](docs/agents/triage-labels.md)。
 
-落实“解析而非校验”时，按[规格和分项工单](.scratch/parse-domain-values/spec.md)核对已复现的反例、现有保护和验收条件。先处理[附件密钥读写](.scratch/parse-domain-values/issues/01-artifact-key.md)。
+落实“解析而非校验”时，按[规格和分项工单](.scratch/parse-domain-values/spec.md)核对已复现的反例、现有保护和验收条件。[附件密钥读写工单](.scratch/parse-domain-values/issues/01-artifact-key.md)仅记录历史凭据库实现。
 
 接续纯 GHCR 统一发布工作时，先读[规格](.scratch/platform-publication/spec.md)和[当前方向](.scratch/platform-publication/decisions.md#当前方向)，再按任务核对工单中的前置条件、验收结果和待办。
 
