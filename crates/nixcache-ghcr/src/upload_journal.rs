@@ -1,4 +1,6 @@
 //! 按 HTTP 客户端实际消费的请求体计量；复用已有 blob 不产生记录，重试分别计量。
+use nixcache_core::widen;
+use std::num::TryFromIntError;
 use std::{
     fmt,
     fs::OpenOptions,
@@ -87,6 +89,10 @@ pub(super) enum UploadEvent {
 
 #[derive(Debug, Error)]
 pub(super) enum JournalError {
+    #[error("上传计量字节数溢出")]
+    Bytes,
+    #[error("上传计量时间无法表示为毫秒")]
+    Millis(#[from] TryFromIntError),
     #[error("上传计量时钟早于 Unix 纪元")]
     Clock(#[from] SystemTimeError),
     #[error("上传计量事件编码失败")]
@@ -154,12 +160,16 @@ impl UploadJournal {
         inner: BoxStream<'static, Result<Bytes, TransportError>>,
         identity: Option<ContentDigest>,
     ) -> BoxStream<'static, Result<Bytes, TransportError>> {
-        let id = UploadRequestId::try_from(format!(
-            "{}-{}",
-            self.0.prefix,
-            self.0.sequence.fetch_add(1, Ordering::Relaxed)
-        ))
-        .expect("进程号、时间戳和序号只包含数字和短横线");
+        let Ok(sequence) = self
+            .0
+            .sequence
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        else {
+            eprintln!("警告：上传计量序号耗尽，本次请求未计量");
+            return inner;
+        };
+        let id = UploadRequestId::try_from(format!("{}-{}", self.0.prefix, sequence))
+            .expect("进程号、时间戳和序号只包含数字和短横线");
         if self
             .write(UploadEvent::Begin {
                 id: id.clone(),
@@ -188,11 +198,11 @@ impl UploadJournal {
             .private_metrics
             .then(|| ContentDigest::from_bytes(&bytes));
         // 以 64 KB 切片，避免连接失败时把整块尚未消费的 NAR 误算为已交给 HTTP 客户端。
-        let chunks = futures_util::stream::unfold((bytes, 0), |(bytes, offset)| async move {
+        let chunks = futures_util::stream::unfold((bytes, 0usize), |(bytes, offset)| async move {
             if offset == bytes.len() {
                 return None;
             }
-            let end = (offset + 64 * 1024).min(bytes.len());
+            let end = offset.saturating_add(64 << 10).min(bytes.len());
             Some((Ok(bytes.slice(offset..end)), (bytes, end)))
         });
         self.wrap(chunks.boxed(), identity)
@@ -207,6 +217,19 @@ struct CountingStream {
     finished: bool,
 }
 impl CountingStream {
+    fn record(&mut self, n: u64) -> Result<(), JournalError> {
+        let elapsed = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        let ms = u64::try_from(elapsed.as_millis())?;
+        self.bytes = self.bytes.checked_add(n).ok_or(JournalError::Bytes)?;
+        match self.timeline.last_mut() {
+            Some((at, total)) if *at == ms => {
+                *total = total.checked_add(n).ok_or(JournalError::Bytes)?
+            }
+            _ => self.timeline.push((ms, n)),
+        }
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<(), JournalError> {
         if !self.finished {
             self.finished = true;
@@ -226,15 +249,12 @@ impl Stream for CountingStream {
         match self.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(bytes))) => {
                 // 同毫秒的分块合并，跨越构建结束时刻的请求只把已消费部分计入构建期间。
-                let n = bytes.len() as u64;
-                self.bytes += n;
-                if let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH)
-                    && let Ok(ms) = u64::try_from(elapsed.as_millis())
+                if !self.finished
+                    && let Err(error) = self.record(widen(bytes.len()))
                 {
-                    match self.timeline.last_mut() {
-                        Some((at, total)) if *at == ms => *total += n,
-                        _ => self.timeline.push((ms, n)),
-                    }
+                    // 缺失 End 会让报告明确标记不完整，上传流本身继续交付。
+                    self.finished = true;
+                    eprintln!("警告：上传计量失败，{error}");
                 }
                 Poll::Ready(Some(Ok(bytes)))
             }
@@ -264,10 +284,10 @@ mod tests {
     };
 
     use bytes::Bytes;
-    use futures_util::StreamExt;
+    use futures_util::{StreamExt, stream};
     use nixcache_core::json::from_str;
 
-    use super::{JournalError, UploadEvent, UploadJournal};
+    use super::{CountingStream, JournalError, UploadEvent, UploadJournal, UploadRequestId};
     #[derive(Clone, Default)]
     struct Output(Arc<Mutex<Vec<u8>>>);
     impl Write for Output {
@@ -303,6 +323,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn byte_overflow_leaves_measurement_incomplete_and_delivers_body() {
+        let output = Output::default();
+        let journal = UploadJournal::from_writer(Box::new(output.clone()), false).unwrap();
+        let id = UploadRequestId::try_from(String::from("1-2-3")).unwrap();
+        journal
+            .write(UploadEvent::Begin {
+                id: id.clone(),
+                object: None,
+            })
+            .unwrap();
+        let mut body = CountingStream {
+            inner: stream::iter([Ok(Bytes::from_static(b"x"))]).boxed(),
+            journal,
+            id,
+            bytes: u64::MAX,
+            timeline: Vec::new(),
+            finished: false,
+        };
+        assert_eq!(body.next().await.unwrap().unwrap(), "x");
+        assert!(body.next().await.is_none());
+        drop(body);
+        assert!(matches!(
+            output.events().as_slice(),
+            [UploadEvent::Journal { .. }, UploadEvent::Begin { .. }]
+        ));
+    }
+
+    #[tokio::test]
     async fn counts_consumed_chunks_and_retries_without_content() {
         let output = Output::default();
         let journal = UploadJournal::from_writer(Box::new(output.clone()), false).unwrap();
@@ -324,7 +372,14 @@ mod tests {
             })
             .collect();
         assert_eq!(ends.len(), 2);
-        assert_eq!(ends.iter().map(|item| item.1).sum::<u64>(), 131_072);
+        assert_eq!(
+            ends.iter()
+                .map(|item| item.1)
+                .copied()
+                .try_fold(0u64, u64::checked_add)
+                .unwrap(),
+            131_072
+        );
         assert_ne!(ends[0].0, ends[1].0);
         for (_, _, timeline) in ends {
             assert_eq!(timeline[0].1, 65_536);

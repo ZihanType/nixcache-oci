@@ -26,7 +26,7 @@ use crate::{
 };
 
 // 单个计量产物最大 16 MiB，损坏的日志不能无限分配内存。
-const JOURNAL_LIMIT: u64 = 16 * 1024 * 1024;
+const JOURNAL_LIMIT: u64 = 16 << 20;
 
 #[derive(Debug, Error)]
 pub enum MetricsError {
@@ -38,6 +38,10 @@ pub enum MetricsError {
 
 #[derive(Debug, Error)]
 enum Problem {
+    #[error("上传计量合计溢出")]
+    Overflow,
+    #[error("独立正文大小超过私有上传量")]
+    Inconsistent,
     #[error("无法核对预期计量来源")]
     Expected(#[source] JsonError),
     #[error("无法读取计量文件或目录")]
@@ -215,12 +219,12 @@ fn journal(
     let mut issues = Vec::new();
     let mut requests = HashMap::new();
     let mut initialized = false;
-    let mut total = 0;
+    let mut total = 0u128;
     for (index, raw) in data.split(|&b| b == b'\n').enumerate() {
         if raw.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let line = index + 1;
+        let line = index.saturating_add(1);
         let event = match from_slice::<Event>(raw) {
             Ok(event) => event,
             Err(source) => {
@@ -255,8 +259,11 @@ fn journal(
                     issues.push(Problem::TimeOrder(line));
                     continue;
                 }
-                if timeline.iter().map(|&(_, n)| u128::from(n)).sum::<u128>()
-                    != u128::from(body_bytes)
+                if timeline
+                    .iter()
+                    .map(|&(_, n)| n)
+                    .try_fold(0u64, u64::checked_add)
+                    != Some(body_bytes)
                 {
                     issues.push(Problem::TimelineSize(line));
                     continue;
@@ -276,7 +283,11 @@ fn journal(
                     *longest = (*longest).max(body_bytes);
                 }
                 *request = Request::Finished;
-                total += u128::from(body_bytes);
+                if let Some(next) = total.checked_add(u128::from(body_bytes)) {
+                    total = next;
+                } else {
+                    issues.push(Problem::Overflow);
+                }
             }
         }
     }
@@ -402,8 +413,8 @@ fn measure(
             problem,
         })
     };
-    let mut files = 0;
-    let mut bytes = 0;
+    let mut files = 0usize;
+    let mut bytes = 0u128;
     let extension = if source.private() { "enc" } else { "jsonl" };
     if root.is_symlink() {
         fail(&root, Problem::File)
@@ -423,10 +434,15 @@ fn measure(
                     if !path.extension().is_some_and(|ext| ext == extension) {
                         continue;
                     }
-                    files += 1;
+                    // 只区分缺失、唯一和重复。
+                    files = files.saturating_add(1);
                     match read_journal(&file, source, session, objects) {
                         Ok((count, problems)) => {
-                            bytes += count;
+                            if let Some(next) = bytes.checked_add(count) {
+                                bytes = next;
+                            } else {
+                                fail(&path, Problem::Overflow);
+                            }
                             for problem in problems {
                                 fail(&path, problem)
                             }
@@ -504,24 +520,56 @@ pub fn run(
     }
     let mut sources = Vec::new();
     let mut objects = HashMap::new();
-    let mut index_bytes = 0;
-    let mut private_bytes = 0;
+    let mut total = 0u128;
+    let mut index_bytes = 0u128;
+    let mut private_bytes = 0u128;
     for source in names {
         let measured = measure(directory, source, &session, &mut objects, &mut issues);
+        let mut accumulate = |value: &mut u128| {
+            if let Some(next) = value.checked_add(measured.bytes) {
+                *value = next;
+            } else {
+                issues.push(Failure {
+                    label: source.label(),
+                    path: directory.join(&measured.key),
+                    problem: Problem::Overflow,
+                });
+            }
+        };
+        accumulate(&mut total);
         if source.private() {
-            private_bytes += measured.bytes;
+            accumulate(&mut private_bytes);
         }
         if source.stage == Stage::Publish {
-            index_bytes += measured.bytes;
+            accumulate(&mut index_bytes);
         }
         sources.push(measured);
     }
+    let duplicate_bytes = if issues.is_empty() {
+        let unique = objects
+            .values()
+            .copied()
+            .map(u128::from)
+            .try_fold(0u128, u128::checked_add);
+        match unique.and_then(|size| private_bytes.checked_sub(size)) {
+            Some(value) => Some(value),
+            None => {
+                issues.push(Failure {
+                    label: "私有上传量".into(),
+                    path: directory.into(),
+                    problem: Problem::Inconsistent,
+                });
+                None
+            }
+        }
+    } else {
+        None
+    };
     let complete = issues.is_empty();
     let uploads = Uploads {
-        bytes: sources.iter().map(|s| s.bytes).sum(),
+        bytes: total,
         index_bytes: complete.then_some(index_bytes),
-        duplicate_bytes: complete
-            .then(|| private_bytes - objects.values().copied().map(u128::from).sum::<u128>()),
+        duplicate_bytes,
         distinct_bodies: complete.then_some(objects.len()),
         sources,
         unassigned,
@@ -590,7 +638,7 @@ mod tests {
         let (bytes, issues) = journal(data, None);
         assert_eq!(bytes, 37);
         assert!(issues.is_empty());
-        let (bytes, issues) = journal(&data[..data.len() - 1], None);
+        let (bytes, issues) = journal(data.split_last().unwrap().1, None);
         assert_eq!(bytes, 12);
         assert_eq!(issues.len(), 2);
         assert!(
