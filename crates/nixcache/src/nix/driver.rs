@@ -3,7 +3,7 @@ use crate::error::NixCommand;
 use nixcache_core::json::from_str;
 use nixcache_core::{StoreHash, StorePath, SystemArch};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroU64};
 use tokio::process::Command;
 
 use crate::{
@@ -134,7 +134,7 @@ impl PathInfo {
                     let path = item
                         .path
                         .take()
-                        .ok_or(NixExecError::MissingPath(index + 1))?;
+                        .ok_or(NixExecError::MissingPath(index.saturating_add(1)))?;
                     Ok((path, Some(item)))
                 })
                 .collect(),
@@ -172,7 +172,7 @@ pub fn parse_path_info_items_typed(json_str: &str) -> Result<Vec<NixPathInfoItem
             let item = item.ok_or_else(|| NixExecError::MissingMetadata(path.clone()))?;
             let nar_size = item
                 .nar_size
-                .and_then(|size| size.try_into().ok())
+                .and_then(NonZeroU64::new)
                 .ok_or_else(|| NixExecError::MissingSize(path.clone()))?;
             let nar_hash = item
                 .nar_hash

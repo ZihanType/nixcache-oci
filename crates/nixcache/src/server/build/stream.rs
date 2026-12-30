@@ -118,13 +118,28 @@ async fn record(mut entries: Receiver<Record>, mut file: File) -> Result<Summary
             .attempts
             .insert(entry.path.clone(), entry.result.ok());
         match outcome {
-            Outcome::Deferred => summary.deferred += 1,
+            Outcome::Deferred => {
+                summary.deferred = summary
+                    .deferred
+                    .checked_add(1)
+                    .ok_or(BuildError::CountOverflow)?
+            }
             Outcome::Rejected => {
                 summary.rejected_paths.insert(entry.path);
                 summary.rejected = summary.rejected_paths.len();
             }
-            Outcome::Prepared => summary.prepared += 1,
-            Outcome::Official => summary.official += 1,
+            Outcome::Prepared => {
+                summary.prepared = summary
+                    .prepared
+                    .checked_add(1)
+                    .ok_or(BuildError::CountOverflow)?
+            }
+            Outcome::Official => {
+                summary.official = summary
+                    .official
+                    .checked_add(1)
+                    .ok_or(BuildError::CountOverflow)?
+            }
         }
     }
     Ok(summary)

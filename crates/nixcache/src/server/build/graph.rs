@@ -215,7 +215,7 @@ fn single_output<'de, D: Deserializer<'de>>(
 type Selector<'a> = (&'a StorePath, &'a str);
 
 // 每个参数包含 '^' 和结尾的 NUL。另为命令行固定参数和继承的环境留足空间。
-const PREVIEW_BYTES: usize = 64 * 1024;
+const PREVIEW_BYTES: usize = 64 << 10;
 const PREVIEW_ITEMS: usize = 512;
 
 fn preview_batches<'a>(
@@ -223,14 +223,18 @@ fn preview_batches<'a>(
 ) -> Result<Vec<&'a [Selector<'a>]>, ProxyError> {
     let mut batches = Vec::new();
     while !remaining.is_empty() {
-        let mut bytes = 0;
-        let mut count = 0;
+        let mut bytes = 0usize;
+        let mut count = 0usize;
         for (drv, name) in remaining.iter().take(PREVIEW_ITEMS) {
-            bytes += drv.len() + name.len() + 2;
+            bytes = bytes
+                .checked_add(drv.len())
+                .and_then(|n| n.checked_add(name.len()))
+                .and_then(|n| n.checked_add(2))
+                .ok_or(BuildError::PreviewLimit)?;
             if bytes > PREVIEW_BYTES {
                 break;
             }
-            count += 1;
+            count = count.checked_add(1).ok_or(BuildError::PreviewLimit)?;
         }
         if count == 0 {
             return Err(BuildError::PreviewLimit.into());
@@ -565,7 +569,15 @@ mod tests {
 
         let exact = format!(
             "输出{}",
-            "d".repeat(PREVIEW_BYTES - drv.len() - "输出".len() - 2)
+            "d".repeat(
+                PREVIEW_BYTES
+                    .checked_sub(drv.len())
+                    .unwrap()
+                    .checked_sub("输出".len())
+                    .unwrap()
+                    .checked_sub(2)
+                    .unwrap()
+            )
         );
         let mixed = [(&drv, "b"), (&drv, exact.as_str()), (&drv, "d")];
         let groups = preview_batches(&mixed).unwrap();

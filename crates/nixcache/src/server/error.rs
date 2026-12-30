@@ -217,6 +217,10 @@ pub(super) enum DownloadError {
 #[derive(Debug, Error, EnumDiscriminants)]
 #[strum_discriminants(name(BuildKind), derive(Serialize))]
 pub enum BuildError {
+    #[error("构建计数或时间溢出")]
+    CountOverflow,
+    #[error("构建依赖计数与已完成路径不符")]
+    Dependencies,
     #[error("缺少完整的构建轮次或作业身份")]
     MissingIdentity,
     #[error("缺少 Runner 名称、操作系统或架构")]

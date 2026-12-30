@@ -18,11 +18,11 @@ pub struct RegistrationTime(UtcDateTime);
 impl TryFrom<u64> for RegistrationTime {
     type Error = TypeError;
     fn try_from(at: u64) -> Result<Self, Self::Error> {
-        i64::try_from(at)
-            .ok()
-            .and_then(|secs| UtcDateTime::from_unix_timestamp(secs).ok())
+        let invalid = || TypeError::InvalidTimestamp(at.to_string());
+        let secs = i64::try_from(at).map_err(|_| invalid())?;
+        UtcDateTime::from_unix_timestamp(secs)
             .map(Self)
-            .ok_or_else(|| TypeError::InvalidTimestamp(at.to_string()))
+            .map_err(|_| invalid())
     }
 }
 

@@ -148,7 +148,7 @@ async fn closure(
                 Ok(rows) if rows.iter().map(|row| &row.path).eq(batch) => items.extend(rows),
                 Err(_) if batch.len() > 1 => {
                     // path-info 对同批引用环无法拓扑排序。只拆失败批，保留其他批的结果。
-                    let (left, right) = batch.split_at(batch.len() / 2);
+                    let (left, right) = batch.split_at(batch.len().div_euclid(2));
                     batches.extend([right, left]);
                 }
                 // 收集独立批次的全部失败。缺项或单条查询失败都不能继续签发回执。
@@ -495,7 +495,7 @@ async fn reconcile_all(
     // 受阻的已选输出仍能证明它实际引用了哪些同派生输出。归属和调度共用完整闭包，
     // 拒绝只限制可复用和可调度的路径，不能裁掉独立依赖的引用证据。
     let paths = &capture.paths;
-    let mut order = Order::new(paths);
+    let mut order = Order::new(paths)?;
     let roles = paths
         .iter()
         .enumerate()
@@ -521,8 +521,14 @@ async fn reconcile_all(
     let mut failed = HashSet::new();
     for (item, &role) in paths.iter().zip(&roles) {
         if !blocked.contains(&item.path) {
-            failure.selected += 1;
-            failure.outside += usize::from(role == Role::Outside);
+            failure.selected = failure
+                .selected
+                .checked_add(1)
+                .ok_or(BuildError::CountOverflow)?;
+            failure.outside = failure
+                .outside
+                .checked_add(usize::from(role == Role::Outside))
+                .ok_or(BuildError::CountOverflow)?;
         }
     }
     // 与后台相同，独立保留大归档传输槽。异常依赖不解锁其引用方，独立分支可继续。
@@ -542,7 +548,7 @@ async fn reconcile_all(
                 continue;
             }
             if states.contains_key(&paths[id].path) {
-                order.complete(id);
+                order.complete(id)?;
             } else {
                 match ArchiveSize::of(&paths[id]) {
                     Large => large.push(&order, id),
@@ -565,14 +571,20 @@ async fn reconcile_all(
         };
         let item = &paths[id];
         let Ok(state) = result else {
-            failure.failed += 1;
+            failure.failed = failure
+                .failed
+                .checked_add(1)
+                .ok_or(BuildError::CountOverflow)?;
             failed.insert(item.path.clone());
             if roles[id] == Role::Outside {
-                failure.unproven += 1;
+                failure.unproven = failure
+                    .unproven
+                    .checked_add(1)
+                    .ok_or(BuildError::CountOverflow)?;
             }
             continue;
         };
-        order.complete(id);
+        order.complete(id)?;
         match &state {
             Prepared::Private { candidate, .. } if candidate.staged => {
                 let hash = item.store_hash().clone();

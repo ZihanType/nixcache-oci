@@ -1,4 +1,5 @@
 //! 已核实的运行引用决定交付顺序。先合并引用环，再按实际完成事件唤醒引用方。
+use super::BuildError;
 use nixcache_core::StorePath;
 use std::{
     collections::{BinaryHeap, HashMap, HashSet},
@@ -38,7 +39,7 @@ impl Ready {
 }
 
 impl<'a> Order<'a> {
-    pub(super) fn new(items: &'a [NixPathInfoItem]) -> Self {
+    pub(super) fn new(items: &'a [NixPathInfoItem]) -> Result<Self, BuildError> {
         let ids: HashMap<_, _> = items
             .iter()
             .enumerate()
@@ -99,7 +100,10 @@ impl<'a> Order<'a> {
             for path in paths {
                 let user = group_of[path];
                 if dependency != user {
-                    groups[user].dependencies += 1;
+                    groups[user].dependencies = groups[user]
+                        .dependencies
+                        .checked_add(1)
+                        .ok_or(BuildError::Dependencies)?;
                     groups[dependency].parents.push(user);
                 }
             }
@@ -110,12 +114,14 @@ impl<'a> Order<'a> {
             groups[id].depth = groups[id]
                 .parents
                 .iter()
-                .map(|&parent| {
+                .try_fold(0usize, |depth, &parent| {
                     debug_assert!(parent < id);
-                    groups[parent].depth + 1
-                })
-                .max()
-                .unwrap_or(0);
+                    let next = groups[parent]
+                        .depth
+                        .checked_add(1)
+                        .ok_or(BuildError::Dependencies)?;
+                    Ok::<_, BuildError>(depth.max(next))
+                })?;
         }
         let mut ready = Vec::new();
         for group in &mut groups {
@@ -123,12 +129,12 @@ impl<'a> Order<'a> {
                 ready.append(&mut group.members);
             }
         }
-        Self {
+        Ok(Self {
             ids,
             group_of,
             groups,
             ready,
-        }
+        })
     }
 
     // 两条不同路径同属一个引用环时彼此可达。其余情况从候选沿反向引用
@@ -158,18 +164,25 @@ impl<'a> Order<'a> {
         self.ready.pop()
     }
 
-    pub(super) fn complete(&mut self, id: usize) {
+    pub(super) fn complete(&mut self, id: usize) -> Result<(), BuildError> {
         let group = &mut self.groups[self.group_of[id]];
-        group.remaining -= 1;
+        group.remaining = group
+            .remaining
+            .checked_sub(1)
+            .ok_or(BuildError::Dependencies)?;
         if group.remaining == 0 {
             for parent in mem::take(&mut group.parents) {
                 let user = &mut self.groups[parent];
-                user.dependencies -= 1;
+                user.dependencies = user
+                    .dependencies
+                    .checked_sub(1)
+                    .ok_or(BuildError::Dependencies)?;
                 if user.dependencies == 0 {
                     self.ready.append(&mut user.members);
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -208,7 +221,7 @@ mod tests {
             item("independent", &[]),
             item("root", &["parent"]),
         ];
-        let mut order = Order::new(&items);
+        let mut order = Order::new(&items).unwrap();
         assert!(order.reaches(&store_path("root"), 0), "多级引用可达");
         assert!(
             order.reaches(&store_path("left"), 2) && order.reaches(&store_path("right"), 1),
@@ -230,17 +243,21 @@ mod tests {
             queue.push(&order, id);
         }
         assert_eq!(queue.pop(), Some(0));
-        order.complete(0);
+        order.complete(0).unwrap();
         while let Some(id) = order.next() {
             queue.push(&order, id);
         }
         let first = queue.pop().unwrap();
         assert!([1, 2].contains(&first));
-        order.complete(first);
+        order.complete(first).unwrap();
         assert_eq!(order.next(), None, "引用环内只完成一条时不能解锁父项");
         let second = queue.pop().unwrap();
-        assert_eq!(first + second, 3);
-        order.complete(second);
+        assert_eq!(first.checked_add(second).unwrap(), 3);
+        order.complete(second).unwrap();
+        assert!(matches!(
+            order.complete(second),
+            Err(super::BuildError::Dependencies)
+        ));
         assert_eq!(order.next(), Some(3));
         assert_eq!(order.next(), None);
         assert_eq!(queue.pop(), Some(4));

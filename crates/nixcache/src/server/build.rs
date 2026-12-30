@@ -202,7 +202,9 @@ pub(super) async fn prepare(
         }
         next
     };
-    let index_ms = index_ms + start.elapsed().as_millis();
+    let index_ms = index_ms
+        .checked_add(start.elapsed().as_millis())
+        .ok_or(BuildError::CountOverflow)?;
     Ok((
         index,
         Prepared {

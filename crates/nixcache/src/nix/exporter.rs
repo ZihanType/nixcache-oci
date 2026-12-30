@@ -1,6 +1,6 @@
 use crate::error::NixCommand;
+use nixcache_core::widen;
 use std::{
-    io,
     num::{NonZeroU64, NonZeroUsize},
     path::PathBuf,
     process::Stdio,
@@ -103,7 +103,7 @@ impl ExportAttempts {
     ) -> Result<ExportedStorePath, BuilderError> {
         const DELAYS: [u64; 3] = [0, 2, 4];
         let limit = match phase {
-            ExportPhase::Background => DELAYS.len() - 1,
+            ExportPhase::Background => DELAYS.len().saturating_sub(1),
             ExportPhase::Final => DELAYS.len(),
         };
         while self.used < limit {
@@ -114,7 +114,7 @@ impl ExportAttempts {
                     .retry_after(Duration::from_secs(delay))
                     .await;
             }
-            self.used += 1;
+            self.used = self.used.checked_add(1).ok_or(ExportError::Exhausted)?;
             let observed = self.failures.as_ref().map(|failures| {
                 failures.observe(client, Stage::RegistryRead, phase, self.used, &item.path)
             });
@@ -158,26 +158,28 @@ impl ExportAttempts {
 }
 
 /// 导出管道环形缓冲区大小 (256KB)
-pub const DUPLEX_BUFFER_SIZE: usize = 256 * 1024;
+pub const DUPLEX_BUFFER_SIZE: usize = 256 << 10;
 
 /// 原生流式单向复制数据并写入压缩编码器。
 ///
 /// 避免使用通用 `tokio::io::copy` 在 Reader 产生 `Poll::Pending` 时频繁触发 flush。
 /// 本函数采用 64KB 缓冲区进行流式传输，仅在流完全结束（EOF）后由调用方执行最终的 `shutdown`。
-pub async fn copy_nar_stream<R, W>(reader: &mut R, writer: &mut W) -> io::Result<u64>
+pub async fn copy_nar_stream<R, W>(reader: &mut R, writer: &mut W) -> Result<u64, CompressionError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 64 << 10];
     let mut total_bytes = 0u64;
     loop {
         let n = reader.read(&mut buf).await?;
         if n == 0 {
             break;
         }
+        total_bytes = total_bytes
+            .checked_add(widen(n))
+            .ok_or(CompressionError::LengthOverflow)?;
         writer.write_all(&buf[..n]).await?;
-        total_bytes += n as u64;
     }
     Ok(total_bytes)
 }
@@ -402,7 +404,10 @@ impl ParallelExporter {
                         exported.index_entry.name, exported.file_size
                     );
                     if sent {
-                        report.total_bytes_uploaded += u128::from(exported.file_size());
+                        report.total_bytes_uploaded = report
+                            .total_bytes_uploaded
+                            .checked_add(u128::from(exported.file_size()))
+                            .ok_or(ExportError::UploadedBytesOverflow)?;
                     }
                     report.successful.push(exported);
                 }
@@ -516,9 +521,7 @@ impl ParallelExporter {
             let mut reader = dump_stdout;
             let res = copy_nar_stream(&mut reader, &mut encoder).await;
             let shutdown_res = encoder.shutdown().await;
-            if let Err(e) = res {
-                return Err(CompressionError::Zstd(e));
-            }
+            res?;
             if let Err(e) = shutdown_res {
                 return Err(CompressionError::Zstd(e));
             }
@@ -601,6 +604,7 @@ impl ParallelExporter {
 
 #[cfg(test)]
 mod tests {
+    use nixcache_core::widen;
     use std::{
         collections::HashMap,
         io::{self},
@@ -722,7 +726,7 @@ mod tests {
             self.yielded_pending = false;
             let chunk = &self.chunks[self.index];
             buf.put_slice(chunk);
-            self.index += 1;
+            self.index = self.index.checked_add(1).unwrap();
             Poll::Ready(Ok(()))
         }
     }
@@ -751,7 +755,7 @@ mod tests {
         let copied_bytes = copy_nar_stream(&mut pending_reader, &mut encoder)
             .await
             .expect("copy_nar_stream should succeed without error");
-        assert_eq!(copied_bytes, original_data.len() as u64);
+        assert_eq!(copied_bytes, widen(original_data.len()));
 
         encoder
             .shutdown()

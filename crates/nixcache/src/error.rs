@@ -32,7 +32,7 @@ impl<T> Failures<T> {
 impl<T: fmt::Display> fmt::Display for Failures<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (index, failure) in self.0.iter().enumerate() {
-            write!(f, "\n{}. {failure}", index + 1)?;
+            write!(f, "\n{}. {failure}", index.saturating_add(1))?;
         }
         Ok(())
     }
@@ -116,6 +116,8 @@ pub enum NarInfoParseError {
 
 #[derive(Error, Debug)]
 pub enum CompressionError {
+    #[error("导出 NAR 的字节数溢出")]
+    LengthOverflow,
     #[error("Zstd compression stream failure: {0}")]
     Zstd(#[from] io::Error),
 }

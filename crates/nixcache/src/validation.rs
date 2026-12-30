@@ -237,6 +237,8 @@ pub enum VerificationError {
 
 #[derive(Debug, Error)]
 pub enum ExportError {
+    #[error("归档上传字节总量溢出")]
+    UploadedBytesOverflow,
     #[error("压缩归档不能为空")]
     EmptyArchive,
     #[error("本轮上传尝试次数已耗尽")]

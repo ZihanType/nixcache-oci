@@ -33,7 +33,7 @@ use crate::{
 };
 
 // 与分段传输相同的 8 MiB 分界。按原始大小限制并发压缩和传输占用。
-const LARGE_NAR: u64 = 8 * 1024 * 1024;
+const LARGE_NAR: u64 = 8 << 20;
 
 pub(super) enum ArchiveSize {
     Small,

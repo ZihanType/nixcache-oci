@@ -109,6 +109,8 @@ pub(crate) enum Code {
     BuilderSigning,
     #[serde(rename = "BuilderError::Verification")]
     BuilderVerification,
+    #[serde(rename = "CompressionError::LengthOverflow")]
+    CompressionLengthOverflow,
     #[serde(rename = "CompressionError::Zstd")]
     CompressionZstd,
     #[serde(rename = "CoreError::InvalidLedger")]
@@ -506,10 +508,13 @@ impl Cause {
                 }
             }
             Compression(e) => {
-                let CompressionError::Zstd(error) = e;
-                cause(Code::BuilderCompression)
-                    .inner(Code::CompressionZstd)
-                    .io(error)
+                let source = cause(Code::BuilderCompression);
+                match e {
+                    CompressionError::Zstd(error) => source.inner(Code::CompressionZstd).io(error),
+                    CompressionError::LengthOverflow => {
+                        source.inner(Code::CompressionLengthOverflow)
+                    }
+                }
             }
             NarInfo(_) => cause(Code::BuilderNarInfo),
             Json(_) => cause(Code::BuilderJson),
@@ -746,9 +751,9 @@ impl Failures {
                 && row.decision == decision
                 && row.cause.same_group(&cause)
         }) {
-            row.count += 1;
             row.paths.extend(sample);
             row.observations.push(observation);
+            row.count = row.observations.len();
         } else {
             rows.push(Group {
                 phase,
@@ -806,7 +811,8 @@ mod tests {
         let failures = Failures::default();
         for i in 1..=2 {
             let path = format!("/nix/store/{}-candidate-{i}", "0".repeat(32));
-            let cause = Cause::evidence(ServerCause::PrivateConflict).sizes(i, i + 1);
+            let cause =
+                Cause::evidence(ServerCause::PrivateConflict).sizes(i, i.checked_add(1).unwrap());
             failures.record(ExportPhase::Final, 1, Decision::Reject, cause, &path);
         }
         let rows = failures.drain();
@@ -816,8 +822,14 @@ mod tests {
         assert_eq!(group.observations.len(), 2);
         for (index, item) in group.observations.iter().enumerate() {
             assert_eq!(item.path.as_ref(), group.paths.get(index));
-            assert_eq!(item.expected, Some((index + 1).to_string()));
-            assert_eq!(item.actual, Some((index + 2).to_string()));
+            assert_eq!(
+                item.expected,
+                Some((index.checked_add(1).unwrap()).to_string())
+            );
+            assert_eq!(
+                item.actual,
+                Some((index.checked_add(2).unwrap()).to_string())
+            );
         }
     }
 }
