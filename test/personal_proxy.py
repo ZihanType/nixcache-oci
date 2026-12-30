@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import signal
 import socket
 import subprocess
 from tempfile import TemporaryDirectory
@@ -248,6 +249,7 @@ exit 1
                 with socket.socket() as vacant:
                     vacant.bind(("127.0.0.1", port))
                 tty.send(f"　 {token} 　\n".encode())
+                tty.newline()
                 deadline = time.monotonic() + 15
                 while not temporary_ready.exists():
                     assert tty.process.poll() is None and time.monotonic() < deadline
@@ -260,7 +262,7 @@ exit 1
                 with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
                     client.request("GET", "/nix-cache-info")
                     assert client.getresponse().status == 401
-                tty.process.terminate()
+                tty.signal(signal.SIGTERM)
                 assert token.encode() not in tty.finish(0)
 
             # 系统凭据和终端仅供选择一种，坏令牌不能回退到已存凭据、旧会话或上游。

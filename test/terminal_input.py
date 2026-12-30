@@ -1,5 +1,6 @@
 """在独立控制终端观察输入和恢复，标准输出与错误输出分别捕获。仅使用合成凭据。"""
 from contextlib import contextmanager
+import errno
 import fcntl
 import os
 from pathlib import Path
@@ -9,22 +10,57 @@ import shutil
 import signal
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
+from time import monotonic
 import termios
 
 
+def supervise(slave, status, argv):
+    # macOS 在会话首进程退出时撤销从端，必须由仍持有控制终端的进程核对恢复。
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    original = termios.tcgetattr(slave)
+    child = subprocess.Popen(argv)
+    os.write(status, f"{child.pid}\n".encode())
+    code = child.wait()
+    assert termios.tcgetattr(slave) == original, "终端状态没有恢复"
+    os.write(status, f"{code}\n".encode())
+
+
 class Session:
-    def __init__(self, process, master, slave, original):
+    def __init__(self, process, master, slave, status, stdout, stderr):
         self.process = process
         self.master = master
         self.slave = slave
-        self.original = original
+        self.original = termios.tcgetattr(slave)
+        self.status, self.stdout, self.stderr = status, stdout, stderr
+
+    def signal(self, sig):
+        os.kill(int(os.pread(self.status.fileno(), 32, 0).splitlines()[0]), sig)
+
+    def read(self, size=1024):
+        try:
+            return os.read(self.master, size)
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            return b""
+
+    def newline(self):
+        for _ in range(2):
+            assert select.select([self.master], [], [], 10)[0], "未收到输入结束换行"
+            byte = self.read(1)
+            if byte == b"\n":
+                return
+            assert byte == b"\r"
+        raise AssertionError("输入结束换行无效")
 
     def prompt(self, text):
         output = b""
         while not output.endswith(text.encode()):
             assert select.select([self.master], [], [], 10)[0], "未收到预期的终端提示"
-            output += os.read(self.master, 1024)
+            data = self.read()
+            assert data, "终端提前关闭"
+            output += data
         assert output.strip() == text.encode(), "提示前出现了额外的终端输出"
         flags = termios.tcgetattr(self.slave)[3]
         assert not flags & (termios.ECHO | termios.ECHONL), "出现提示时终端仍会回显"
@@ -33,18 +69,28 @@ class Session:
         assert os.write(self.master, value) == len(value)
 
     def finish(self, code):
-        stdout, stderr = self.process.communicate(timeout=30)
-        assert self.process.returncode == code, (self.process.returncode, code)
-        assert termios.tcgetattr(self.slave) == self.original, "终端状态没有恢复"
-        while select.select([self.master], [], [], 0)[0]:
-            assert not os.read(self.master, 1024).strip(b"\r\n"), "终端回显了输入"
+        deadline = monotonic() + 30
+        while select.select([self.master], [], [], 0.02)[0] or self.process.poll() is None:
+            assert monotonic() < deadline, "终端操作超时"
+            if select.select([self.master], [], [], 0)[0]:
+                data = self.read()
+                if not data:
+                    break
+                assert not data.strip(b"\r\n"), "终端回显了输入"
+        assert self.process.wait(timeout=5) == 0, "控制终端或恢复检查失败"
+        self.status.seek(0)
+        _, actual = self.status.read().splitlines()
+        assert int(actual) == code, (int(actual), code)
+        self.stdout.seek(0)
+        self.stderr.seek(0)
+        stdout, stderr = self.stdout.read(), self.stderr.read()
         assert not stdout
         assert b"unique-secret" not in stderr
         return stderr
 
 
 @contextmanager
-def terminal(argv, env, *, echo=True):
+def terminal(argv, env, *, echo=True, pipe=None):
     master, slave = pty.openpty()
     try:
         attrs = termios.tcgetattr(slave)
@@ -53,17 +99,23 @@ def terminal(argv, env, *, echo=True):
         else:
             attrs[3] &= ~termios.ECHO
         termios.tcsetattr(slave, termios.TCSANOW, attrs)
-        original = termios.tcgetattr(slave)
-        with subprocess.Popen(argv, env=env, start_new_session=True, stdin=slave,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0)) as process:
+        with TemporaryFile() as status, TemporaryFile() as stdout, TemporaryFile() as stderr:
+            process = subprocess.Popen(
+                [sys.executable, __file__, "--supervise", str(slave), str(status.fileno()), *argv],
+                env=env, start_new_session=True, pass_fds=(slave, status.fileno()),
+                stdin=slave if pipe is None else pipe, stdout=stdout, stderr=stderr,
+            )
             try:
-                yield Session(process, master, slave, original)
+                yield Session(process, master, slave, status, stdout, stderr)
             finally:
                 if process.poll() is None:
-                    process.kill()
+                    os.killpg(process.pid, signal.SIGKILL)
+                    os.close(master)
+                    master = None
+                    process.wait(timeout=5)
     finally:
-        os.close(master)
+        if master is not None:
+            os.close(master)
         os.close(slave)
 
 
@@ -88,7 +140,7 @@ def check_login(cli, env):
             tty.prompt(PROMPT)
             tty.send(b"unique-secret\x1b[")
             if sig:
-                tty.process.send_signal(sig)
+                tty.signal(sig)
             else:
                 tty.send(b"\x03")
             tty.finish(-(sig or signal.SIGINT))
@@ -165,7 +217,7 @@ esac
             tty.prompt(second)
             tty.send(b"unique-secret")
             if sig:
-                tty.process.send_signal(sig)
+                tty.signal(sig)
             else:
                 tty.send(b"\x03")
             tty.finish(-(sig or signal.SIGINT))
@@ -204,4 +256,7 @@ def main(binary):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    if sys.argv[1] == "--supervise":
+        supervise(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4:])
+    else:
+        main(sys.argv[1])

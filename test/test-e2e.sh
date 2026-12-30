@@ -26,6 +26,11 @@ check_build() {
   done
 }
 case ${1:-} in
+  --terminal)
+    python3 test/terminal_input.py "$binary"
+    python3 test/cache-e2e.py "$binary" --personal
+    python3 nix/tests/cache-control.py
+    exit 0 ;;
   --rebuild|--isolation|--retention|--publication|--personal)
     python3 test/cache-e2e.py "$binary" "$1"
     exit 0 ;;

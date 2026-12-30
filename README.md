@@ -75,6 +75,8 @@ nixcache report overview --repo owner/ci --github-token-file "$token_file" --art
 
 运行 `bash test/test-e2e.sh --publication` 核对统一发布及两级验收。测试用临时签名密钥、隔离 Store 中的合成固定输出、两个平台身份和回环服务，核验完整回执、部分发布、跨尝试复用、绑定冲突、提交响应丢失及重试零写入。重跑平台没有有效新回执时保留原快照。验收覆盖增量只检查变化和探针、共享正文只下载一次、完整验收发现旧清单缺失，以及切换生产入口和满 24 小时后的只读重试行为。
 
+在 Linux 和 macOS 运行 `bash test/test-e2e.sh --terminal`，一次验证终端输入、个人代理回环和 Nix 包装器。需要可用的控制终端设施、原生 Nix 和本地回环网络。使用合成凭据和独立伪终端，无需点击系统窗口或提供真实密码。
+
 用 `python3 test/terminal_input.py /path/to/test-ghcr/nixcache` 单独核对提示时回显已关闭、取消后终端状态恢复、备份密码确认和导入。必须使用启用 `test-ghcr` 的隔离工具。
 
 运行 `bash test/test-e2e.sh --personal` 单独核对个人代理。测试使用模拟系统凭据、独立伪终端、回环 GHCR 和动态端口，向空 Store 复制并验签。覆盖无交互拒绝、附件解密、指定快照、分段重试和跨进程续传。运行 `python3 nix/tests/cache-control.py` 测试 Nix 包装器。两个入口均不访问真实钥匙串。Apple Silicon 发行件随[缓存构建](docs/releases.md#在缓存构建中验证-apple-silicon-工具)验证。

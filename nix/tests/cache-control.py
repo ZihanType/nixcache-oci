@@ -6,6 +6,7 @@ import os
 import pty
 import select
 import shutil
+import signal
 import subprocess
 import tempfile
 import termios
@@ -32,7 +33,7 @@ class CacheControl(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.home = self.root / "user two"
         self.bin = self.root / "bin"
         self.bin.mkdir()
@@ -144,23 +145,32 @@ esac
         path.chmod(0o700)
         return path
 
-    def invoke(self, *args, answer=None, env=None):
+    def invoke(self, *args, answer=None, env=None, payload=None):
         master, slave = pty.openpty()
         try:
             if isinstance(answer, list):
-                # 包装器的标准输入是终端，后台代理的标准输入是 /dev/null。
-                # 给它们单独的控制终端，从已开启回显的状态开始验证。
+                # 独立控制终端。后台代理的标准输入是 /dev/null。
                 self.assertTrue(termios.tcgetattr(slave)[3] & termios.ECHO)
                 with subprocess.Popen(["bash", *args], env={**self.env, **(env or {})},
-                                      stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      stdin=slave if payload is None else subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                       start_new_session=True,
-                                      preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0)) as child:
+                                      pass_fds=(slave,),
+                                      preexec_fn=lambda: fcntl.ioctl(slave, termios.TIOCSCTTY, 0)) as child:
                     output = b""
                     try:
+                        if payload is not None:
+                            child.stdin.write(payload)
+                            child.stdin.close()
+                            child.stdin = None
                         for prompt, line in answer:
                             chunk = b""
                             while prompt.encode() not in chunk:
-                                self.assertTrue(select.select([child.stderr], [], [], 4)[0], prompt)
+                                ready = select.select([child.stderr, master], [], [], 6)[0]
+                                self.assertTrue(ready, prompt)
+                                if master in ready:
+                                    self.assertTrue(os.read(master, 4096))
+                                if child.stderr not in ready:
+                                    continue
                                 data = os.read(child.stderr.fileno(), 4096)
                                 self.assertTrue(data)
                                 chunk += data
@@ -170,14 +180,19 @@ esac
                             os.write(master, (line + "\n").encode())
                         stdout, stderr = child.communicate(timeout=12)
                     finally:
-                        child.kill()
+                        if child.poll() is None:
+                            os.killpg(child.pid, signal.SIGKILL)
                     proc = subprocess.CompletedProcess(args, child.returncode, stdout.decode(), (output + stderr).decode())
                     return proc, (self.root / "log").read_text()
             if answer:
                 os.write(master, (answer + "\n").encode())
+                self.assertTrue(select.select([master], [], [], 2)[0])
+                self.assertEqual(os.read(master, 4096).strip(), answer.encode())
             proc = subprocess.run(
                 ["bash", *args],
                 env={**self.env, **(env or {})},
+                start_new_session=True,
+                preexec_fn=(lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0)) if answer else None,
                 stdin=slave if answer else subprocess.DEVNULL,
                 capture_output=True,
                 check=False,
@@ -545,7 +560,11 @@ if [[ $* == *--github-token-tty* ]]; then
   [[ ${@: -2:1} == --token-read-file ]]
   read_file=${!#}
   [[ ! -e "$read_file" ]]
-  IFS= read -rsp '请输入本机 GHCR 只读 PAT ' pat </dev/tty
+  attributes=$(stty -g </dev/tty) || exit 74
+  stty -echo -echonl </dev/tty || exit 74
+  printf '请输入本机 GHCR 只读 PAT ' >&2
+  IFS= read -r pat </dev/tty || exit 74
+  stty "$attributes" </dev/tty || exit 74
   [[ $pat == pat-* ]] || exit 1
   echo entered >>"$LOG"
   touch "$read_file"
