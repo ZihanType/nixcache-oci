@@ -44,7 +44,7 @@ impl TryFrom<Vec<String>> for Causes {
             .iter()
             .position(|message| message.trim().is_empty())
         {
-            return Err(CauseError::Blank(index + 1));
+            return Err(CauseError::Blank(index.saturating_add(1)));
         }
         Ok(Self(messages))
     }
@@ -76,6 +76,8 @@ impl fmt::Display for Causes {
 #[derive(Debug, Error, EnumDiscriminants)]
 #[strum_discriminants(name(Failure), derive(Serialize, Deserialize))]
 pub enum WorkflowError {
+    #[error("验收或修复统计溢出")]
+    StatisticsOverflow,
     #[error(transparent)]
     NarInfo(#[from] NarInfoParseError),
     #[error(transparent)]

@@ -1,4 +1,5 @@
 //! 增量验收只读原快照最终选定的归档，无需复制其引用的旧依赖。
+use nixcache_core::widen;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io::ErrorKind,
@@ -7,7 +8,7 @@ use std::{
 use async_compression::tokio::bufread::ZstdDecoder;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use futures_util::{Stream, StreamExt, TryStreamExt, stream};
+use futures_util::{Stream, StreamExt, stream};
 use nixcache_core::{IndexEntry, NarDigest, StoreHash};
 use nixcache_ghcr::{ContentDigest, OciClient, OciError, OciTransport};
 use ring::digest::{Context, SHA256};
@@ -47,14 +48,14 @@ impl Archive {
         let mut digest = Context::new(&SHA256);
         let mut remaining = self.raw;
         // 固定缓冲区，内存不随归档大小增长。
-        let mut buf = vec![0; 64 * 1024];
+        let mut buf = vec![0; 64 << 10];
         loop {
             let n = decoder.read(&mut buf).await.map_err(ArchiveError::Decode)?;
             if n == 0 {
                 break;
             }
             remaining = remaining
-                .checked_sub(n as u64)
+                .checked_sub(widen(n))
                 .ok_or(BuilderError::Archive(ArchiveError::Overflow))?;
             digest.update(&buf[..n]);
         }
@@ -117,7 +118,8 @@ impl Selection {
             }
             if runtime.contains(&item.path) {
                 if let Some(entry) = entries.get(&hash) {
-                    *self.copies.entry(entry.nar_digest.clone()).or_default() += 1;
+                    let count = self.copies.entry(entry.nar_digest.clone()).or_default();
+                    *count = count.checked_add(1).ok_or(ArchiveError::Overflow)?;
                 }
                 self.runtime.insert(hash);
                 bytes = bytes
@@ -164,7 +166,10 @@ impl Selection {
                 selected.private.insert(digest.clone());
             } else if full {
                 // 回执已离线核实官方签名。
-                selected.official += 1;
+                selected.official = selected
+                    .official
+                    .checked_add(1)
+                    .ok_or(ArchiveError::Overflow)?;
             }
         }
         if full {
@@ -224,15 +229,21 @@ impl Archive {
     ) -> Result<(), BuilderError> {
         // AsyncRead 只能用 I/O 错误中断解压。单独保留上游错误，避免把断流误判为归档损坏。
         let mut upstream = None;
-        let body = stream
-            .map_err(|error| {
+        let body = stream.map(|chunk| {
+            let chunk = chunk.map_err(BuilderError::Oci).and_then(|chunk| {
+                *bytes = bytes
+                    .checked_add(widen(chunk.len()))
+                    .ok_or(ArchiveError::DownloadOverflow)?;
+                Ok(chunk)
+            });
+            chunk.map_err(|error| {
                 upstream = Some(error);
                 ErrorKind::UnexpectedEof
             })
-            .inspect_ok(|chunk| *bytes = bytes.saturating_add(chunk.len() as u64));
+        });
         let verified = self.verify(StreamReader::new(body)).await;
         if let Some(error) = upstream {
-            return Err(BuilderError::Oci(error));
+            return Err(error);
         }
         verified?;
         if *bytes != self.compressed {
@@ -243,8 +254,8 @@ impl Archive {
 }
 
 impl Downloads {
-    pub fn count(&self) -> usize {
-        self.private.len() + self.official
+    pub fn count(&self) -> Option<usize> {
+        self.private.len().checked_add(self.official)
     }
 
     pub(super) async fn verify<T: OciTransport + Clone>(
@@ -290,7 +301,7 @@ mod tests {
         let mut bytes = encoder.into_inner();
         let raw = STANDARD.encode(digest(&SHA256, b"abc"));
         let mut expected = Archive {
-            compressed: bytes.len() as u64,
+            compressed: widen(bytes.len()),
             raw: 3,
             hash: nix32(&format!("sha256-{raw}")).unwrap(),
         };
@@ -300,7 +311,7 @@ mod tests {
             Ok(Bytes::copy_from_slice(&bytes)),
             Err(OciError::SizeMismatch {
                 target: "archive".into(),
-                expected: expected.compressed + 1,
+                expected: expected.compressed.checked_add(1).unwrap(),
                 actual: expected.compressed,
             }),
         ]);

@@ -216,11 +216,17 @@ pub(super) async fn confirm(
             .get(hash)
             .filter(|entry| entry.manifest == original.manifest)
         else {
-            summary.skipped += 1;
+            summary.skipped = summary
+                .skipped
+                .checked_add(1)
+                .ok_or(WorkflowError::StatisticsOverflow)?;
             continue;
         };
         if !claim_retry && !fault.check_body() && !fault.check_manifest() {
-            summary.skipped += 1;
+            summary.skipped = summary
+                .skipped
+                .checked_add(1)
+                .ok_or(WorkflowError::StatisticsOverflow)?;
             continue;
         }
         let expected = fault.expected();
@@ -252,7 +258,10 @@ pub(super) async fn confirm(
                 || !matches!(body, Reviewed::Present)
                 || manifest.status().is_some()
             {
-                summary.skipped += 1;
+                summary.skipped = summary
+                    .skipped
+                    .checked_add(1)
+                    .ok_or(WorkflowError::StatisticsOverflow)?;
             }
             continue;
         }
@@ -370,10 +379,16 @@ async fn release(
                 continue;
             }
         }
-        summary.restored += usize::from(oci.paths().restore(entry, key).await?);
+        summary.restored = summary
+            .restored
+            .checked_add(usize::from(oci.paths().restore(entry, key).await?))
+            .ok_or(WorkflowError::StatisticsOverflow)?;
         current.ledger.isolated.remove(&hash);
         current.ledger.repaired.insert(hash);
-        summary.released += 1;
+        summary.released = summary
+            .released
+            .checked_add(1)
+            .ok_or(WorkflowError::StatisticsOverflow)?;
     }
     if summary.released > 0 {
         current.verify_releases(oci).await?;
@@ -446,7 +461,10 @@ mod tests {
             let isolated = draft.finish().unwrap();
             assert_eq!(isolated.isolated.get(hash), Some(&cause));
             assert!(!isolated.repaired.contains(hash));
-            assert_eq!(isolated.repaired.len(), entries.len() - 1);
+            assert_eq!(
+                isolated.repaired.len(),
+                entries.len().checked_sub(1).unwrap()
+            );
             assert_eq!(isolated.uploads, repaired.uploads);
 
             let mut draft = isolated.into_draft();

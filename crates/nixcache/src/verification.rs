@@ -55,7 +55,7 @@ pub(crate) fn individual_paths(
     live: &BTreeSet<StoreHash>,
     refs: &BTreeMap<StoreHash, Vec<StoreHash>>,
     reverse: &BTreeMap<StoreHash, Vec<StoreHash>>,
-) -> BTreeSet<StoreHash> {
+) -> Result<BTreeSet<StoreHash>, VerificationError> {
     // nix copy 必须拓扑排序。剥去无依赖的叶子，剩下环和依赖环的路径须逐份验签。
     // 这里只处理存活闭包，所有引用目标均存活。
     let mut degrees = BTreeMap::new();
@@ -70,19 +70,22 @@ pub(crate) fn individual_paths(
     while let Some(hash) = leaves.pop() {
         if let Some(parents) = reverse.get(hash) {
             for parent in parents {
-                if let Some(degree) = degrees.get_mut(parent) {
-                    *degree -= 1;
-                    if *degree == 0 {
-                        leaves.push(parent);
-                    }
+                let degree = degrees
+                    .get_mut(parent)
+                    .ok_or(VerificationError::MissingDependency)?;
+                *degree = degree
+                    .checked_sub(1)
+                    .ok_or(VerificationError::DependencyCount)?;
+                if *degree == 0 {
+                    leaves.push(parent);
                 }
             }
         }
     }
-    degrees
+    Ok(degrees
         .into_iter()
         .filter_map(|(hash, degree)| (degree > 0).then_some(hash.clone()))
-        .collect()
+        .collect())
 }
 
 fn cyclic(
@@ -107,7 +110,7 @@ fn cyclic(
             reverse.entry(dep).or_default().push(hash.clone());
         }
     }
-    Ok(individual_paths(&live, &refs, &reverse))
+    Ok(individual_paths(&live, &refs, &reverse)?)
 }
 
 // 环形路径不能加入空的 Nix 二进制缓存。逐项恢复到空目录，再比对恢复后的 NAR 散列。

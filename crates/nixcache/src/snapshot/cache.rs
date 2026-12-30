@@ -1,11 +1,12 @@
 //! 只给本次验收的 Nix 子进程提供授权路径。这个回环服务没有生产索引、刷新或透传入口。
+use nixcache_core::widen;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt, io,
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -91,6 +92,8 @@ async fn fetch_archives(
 
 #[derive(Debug, Error)]
 enum RecoveryError {
+    #[error("验收代理转发的字节总数溢出")]
+    ProxyBytes,
     #[error("官方归档 {path} 下载失败，{source}")]
     Official {
         path: String,
@@ -128,6 +131,7 @@ struct Cache {
     http: Client,
     oci: OciClient<ReqwestTransport>,
     bytes: AtomicU64,
+    overflow: AtomicBool,
     failures: Mutex<Vec<(NarDigest, DownloadFailure)>>,
     recovery: Mutex<Vec<RecoveryError>>,
     shared: HashMap<NarDigest, OnceCell<PathBuf>>,
@@ -135,6 +139,18 @@ struct Cache {
 }
 
 impl Cache {
+    fn record_bytes(&self, amount: u64) {
+        if self
+            .bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_add(amount)
+            })
+            .is_err()
+        {
+            self.overflow.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn file_error(&self, digest: &NarDigest, error: io::Error) -> Arc<io::Error> {
         let source = Arc::new(error);
         self.recovery
@@ -184,7 +200,7 @@ async fn private_body(
     }
     Ok(response.stream.inspect(move |part| match part {
         Ok(chunk) => {
-            cache.bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            cache.record_bytes(widen(chunk.len()));
         }
         Err(error) => {
             cache.failed(&digest, error);
@@ -243,6 +259,8 @@ async fn archive(
 
 #[derive(Debug, Error)]
 enum OfficialBodyError {
+    #[error("官方归档实际长度超出范围")]
+    Overflow,
     #[error("官方归档来源不可用")]
     Origin,
     #[error("请求官方归档失败")]
@@ -299,7 +317,7 @@ async fn official_body(cache: Arc<Cache>, info: &NarInfo) -> Result<Body, Offici
     let path = info.store_path.to_string();
     Ok(Body::from_stream(
         official_stream(response.bytes_stream(), size, expected, move |n| {
-            cache.bytes.fetch_add(n, Ordering::Relaxed);
+            cache.record_bytes(n);
         })
         .map_err(move |error| recovery.official_error(path.clone(), error)),
     ))
@@ -320,19 +338,17 @@ fn official_stream(
                 .await
                 .map_err(|error| OfficialBodyError::Read(error.without_url()))?
             {
-                let n = bytes.len() as u64;
-                if n > size - received {
+                let n = widen(bytes.len());
+                let next = received.checked_add(n).ok_or(OfficialBodyError::Overflow)?;
+                if next > size {
                     return Err(OfficialBodyError::Long {
                         expected: size,
-                        actual: received.saturating_add(n),
+                        actual: next,
                     });
                 }
                 sha.update(&bytes);
                 progress(n);
-                Ok(Some((
-                    bytes,
-                    (stream, received + n, sha, expected, progress),
-                )))
+                Ok(Some((bytes, (stream, next, sha, expected, progress))))
             } else {
                 if received != size {
                     return Err(OfficialBodyError::Short {
@@ -360,6 +376,7 @@ fn create(
         private: HashMap::new(),
         oci,
         bytes: AtomicU64::default(),
+        overflow: AtomicBool::default(),
         failures: Mutex::default(),
         recovery: Mutex::default(),
         shared: HashMap::new(),
@@ -434,16 +451,20 @@ pub(super) async fn recover(
     }
     let (listener, from, router, cache) = listen(cache).await?;
     let copy = async {
-        let mut probe_ms = 0;
-        let mut runtime_ms = 0;
+        let mut probe_ms = 0u128;
+        let mut runtime_ms = 0u128;
         for submission in submissions {
             let start = Instant::now();
             verify(submission, &from, key, true).await?;
-            probe_ms += start.elapsed().as_millis();
+            probe_ms = probe_ms
+                .checked_add(start.elapsed().as_millis())
+                .ok_or(WorkflowError::StatisticsOverflow)?;
             if full && !submission.capture.roots.is_empty() {
                 let start = Instant::now();
                 verify(submission, &from, key, false).await?;
-                runtime_ms += start.elapsed().as_millis();
+                runtime_ms = runtime_ms
+                    .checked_add(start.elapsed().as_millis())
+                    .ok_or(WorkflowError::StatisticsOverflow)?;
             }
         }
         stats.timing.probe_ms = probe_ms;
@@ -454,7 +475,19 @@ pub(super) async fn recover(
         _ = serve(listener, router) => Err(WorkflowError::Interrupted),
         result = copy => result,
     };
-    stats.timing.proxy_bytes = cache.bytes.load(Ordering::Relaxed);
+    let result = if cache.overflow.load(Ordering::Relaxed) {
+        if result.is_err() {
+            cache
+                .recovery
+                .lock()
+                .expect("验收诊断锁")
+                .push(RecoveryError::ProxyBytes);
+        }
+        result.and(Err(WorkflowError::StatisticsOverflow))
+    } else {
+        stats.timing.proxy_bytes = cache.bytes.load(Ordering::Relaxed);
+        result
+    };
     if let Err(source) = result {
         for (digest, failure) in cache.failures.lock().expect("归档诊断锁").drain(..) {
             failed(&digest, failure);

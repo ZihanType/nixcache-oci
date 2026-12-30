@@ -82,6 +82,8 @@ pub enum ProductionError {
 
 #[derive(Debug, Error)]
 pub enum ReceiptError {
+    #[error("回执私有归档计数溢出")]
+    CountOverflow,
     #[error("content conflict for {system} {path}, expected {expected}, actual {actual}")]
     Conflict {
         system: SystemArch,
@@ -163,6 +165,8 @@ pub enum InitializationError {
 
 #[derive(Debug, Error)]
 pub enum RebuildError {
+    #[error("重建的归档或清单计数溢出")]
+    CountOverflow,
     #[error("重建未通过，请核实包版本、归档及探针")]
     Failed(#[source] Box<BuilderError>),
     #[error("注册表标签与枚举结果不符")]
@@ -215,6 +219,8 @@ pub enum ArchiveError {
 
 #[derive(Debug, Error)]
 pub enum VerificationError {
+    #[error("验收路径反向引用超过依赖数")]
+    DependencyCount,
     #[error("缺少运行依赖")]
     MissingDependency,
     #[error("验收路径不符")]

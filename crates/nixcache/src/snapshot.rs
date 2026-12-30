@@ -282,7 +282,11 @@ impl Snapshot {
             None => now,
         };
         // 独立验收只在第一次冻结后的 24 小时内有效，补写记录不会更改这个时间。
-        if now < start || now - start >= Duration::hours(24) {
+        if now < start
+            || start
+                .checked_add(Duration::hours(24))
+                .is_some_and(|end| now >= end)
+        {
             return Err(WorkflowError::Window);
         }
         let entries = prepared.selected();
@@ -392,7 +396,7 @@ impl Snapshot {
             partial_platforms: partial,
             failed,
             peak_bytes,
-            archives: downloads.count(),
+            archives: downloads.count().ok_or(WorkflowError::StatisticsOverflow)?,
             private_paths: entries.len(),
             changed: changed.len(),
             private_count: selection.archive_count(),

@@ -115,7 +115,7 @@ fn prepared_binds_bytes_previous_time_and_change_scope() {
     for change in [
         |s: &mut PreparedSample| s.body.push(' '),
         |s: &mut PreparedSample| s.previous = s.digest.clone(),
-        |s: &mut PreparedSample| s.frozen_at += 1,
+        |s: &mut PreparedSample| s.frozen_at = s.frozen_at.checked_add(1).unwrap(),
         |s: &mut PreparedSample| s.frozen_at = i64::MAX,
         |s: &mut PreparedSample| s.changed.push(s.changed[0].clone()),
         |s: &mut PreparedSample| s.changed.push(StoreHash::parse(&"2".repeat(32)).unwrap()),
@@ -192,9 +192,9 @@ fn sources_require_disjoint_exact_partition_and_fresh_current_receipt() {
     round
         .receipts
         .insert(OTHER, FrozenReceipt::parse(attempt(2), second).unwrap());
-    check(round, at + Duration::hours(47)).unwrap();
-    assert!(check(round, at + Duration::days(2)).is_err());
-    assert!(check(round, at - Duration::seconds(1)).is_err());
+    check(round, at.checked_add(Duration::hours(47)).unwrap()).unwrap();
+    assert!(check(round, at.checked_add(Duration::days(2)).unwrap()).is_err());
+    assert!(check(round, at.checked_sub(Duration::seconds(1)).unwrap()).is_err());
     assert!(
         round
             .check_sources(&draft.expected, &selection, key, at)

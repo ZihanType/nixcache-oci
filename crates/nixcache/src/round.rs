@@ -380,7 +380,7 @@ impl RoundDraft {
     ) -> Result<()> {
         // 每个选定来源恰好对应一份有效回执或一项拒绝，未交付回执的平台只计入预期数。
         if !self.has_current_receipt()
-            || self.receipts.len() + self.rejected.len() != selected.len()
+            || self.receipts.len().checked_add(self.rejected.len()) != Some(selected.len())
             || selected.iter().any(|(system, source)| {
                 !expected.contains(system)
                     || BuildRound::from(*source) > self.attempt
@@ -422,7 +422,11 @@ impl RoundDraft {
         }
         // 复用期限为签发起 48 小时。重试按首次冻结时刻判断资格，不推迟验收窗口。
         let issued = receipt.timestamp.utc();
-        if at < issued || at - issued >= Duration::days(2) {
+        if at < issued
+            || issued
+                .checked_add(Duration::days(2))
+                .is_some_and(|end| at >= end)
+        {
             return Err(ReceiptFailure::Expired);
         }
         Ok(())

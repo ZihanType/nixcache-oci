@@ -115,7 +115,10 @@ async fn select(
                 grouped.entry(hash).or_default().push(entry);
             }
             PathCandidate::Damaged(hashes) => {
-                report.invalid_manifests += 1;
+                report.invalid_manifests = report
+                    .invalid_manifests
+                    .checked_add(1)
+                    .ok_or(RebuildError::CountOverflow)?;
                 rejected.extend(hashes);
             }
             PathCandidate::Other => {}
@@ -164,9 +167,15 @@ async fn select(
             ambiguous.insert(entry.nar_digest.clone());
         }
     }
-    report.conflicts += ambiguous.len();
+    report.conflicts = report
+        .conflicts
+        .checked_add(ambiguous.len())
+        .ok_or(RebuildError::CountOverflow)?;
     for (hash, mut candidates) in grouped {
-        report.invalid_archives += candidates.iter().filter(|item| damaged(item)).count();
+        report.invalid_archives = report
+            .invalid_archives
+            .checked_add(candidates.iter().filter(|item| damaged(item)).count())
+            .ok_or(RebuildError::CountOverflow)?;
         candidates.retain(|entry| !superseded(entry) && !ambiguous.contains(&entry.nar_digest));
         if candidates.is_empty() {
             rejected.insert(hash);
@@ -204,7 +213,10 @@ async fn select(
             .any(|other| !damaged(other) && other.fingerprint() != entry.fingerprint())
         {
             ledger.isolated.insert(hash.clone(), Isolation::Conflict);
-            report.conflicts += 1;
+            report.conflicts = report
+                .conflicts
+                .checked_add(1)
+                .ok_or(RebuildError::CountOverflow)?;
         }
         entries.insert(hash, Arc::new(candidates.swap_remove(0)));
     }

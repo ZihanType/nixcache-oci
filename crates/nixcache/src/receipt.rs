@@ -205,7 +205,7 @@ impl Submission {
             return Err(BuilderError::Receipt(ReceiptError::Identity));
         }
         let mut candidates = HashSet::new();
-        let mut private_count = 0;
+        let mut private_count = 0usize;
         let all = c.paths.iter().map(|p| &p.path).collect::<HashSet<_>>();
         for item in &c.paths {
             let hash = item.path.hash().clone();
@@ -218,7 +218,9 @@ impl Submission {
                 return Err(BuilderError::Receipt(ReceiptError::Dependency));
             }
             if !matches!(r.outcomes.get(&hash), Some(PathOutcome::Official)) {
-                private_count += 1;
+                private_count = private_count
+                    .checked_add(1)
+                    .ok_or(ReceiptError::CountOverflow)?;
                 let stored = c
                     .private
                     .get(&hash)

@@ -544,7 +544,12 @@ impl ReportKey {
 
 fn open_context<'a>(key: &Key, bytes: &'a mut [u8]) -> Result<(Context, &'a [u8])> {
     let (header, payload) = bytes
-        .split_at_mut_checked(MAGIC.len() + 12)
+        .split_at_mut_checked(
+            MAGIC
+                .len()
+                .checked_add(12)
+                .ok_or(ArtifactError::Truncated)?,
+        )
         .ok_or(ArtifactError::Truncated)?;
     let nonce = header.strip_prefix(MAGIC).ok_or(ArtifactError::Version)?;
     let raw = cipher(key)?
@@ -559,7 +564,7 @@ fn open_context<'a>(key: &Key, bytes: &'a mut [u8]) -> Result<(Context, &'a [u8]
         .position(|&b| b == b'\n')
         .ok_or(ArtifactError::MissingContext)?;
     let context: Context = from_slice(&raw[..split])?;
-    let body = &raw[split + 1..];
+    let body = &raw[split..][1..];
     Ok((context, body))
 }
 
