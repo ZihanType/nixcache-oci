@@ -1,4 +1,6 @@
 Status: ready-for-agent
+Resolution: resolved
+Resolved on: 2026-12-31
 
 # 在终端或本机窗口输入凭据，批量解密工作流附件
 
@@ -83,4 +85,6 @@ Linux 和 macOS 共用 `bash test/test-e2e.sh --terminal`，保留完整测试�
 
 2026-12-31 本地 [17.2.0 验证](../terminal-secret-input/spec.md#comments)使用临时适配脚本，对应新版的直接复验见下。原先考虑删除图形输入，因本机 AI 需要等待用户独立输入密码，改为显式选择。
 
-2026-12-31 在 Apple Silicon、macOS 27.3.1 本机编译 17.3.0 的隔离工具，直接运行 `bash test/test-e2e.sh --binary <隔离工具> --terminal` 通过。验证了伪终端输入与恢复、管道保留、模拟授权、模拟窗口、报告延迟取密钥、目录解密、个人代理回环及全部 44 项包装器测试。新版未访问真实钥匙串，未进行真实窗口点击测试。Linux 的执行结果独立记录。
+2026-12-31 在 Apple Silicon、macOS 27.3.1 本机编译 17.3.0 的隔离工具，直接运行 `bash test/test-e2e.sh --terminal` 以及带 `--binary` 的入口均通过。验证了伪终端输入与恢复、管道保留、模拟授权、模拟窗口、报告延迟取密钥、目录解密、个人代理回环及全部 44 项包装器测试。新版未访问真实钥匙串，未进行真实窗口点击测试。本机 Clippy、错误传播和数值约束、357 项工作区测试、140 项独立 GHCR 测试、95 项 Node 测试也通过。Node 测试使用系统 Bash，避免本机 Nix Bash 在省略 HOME 时改写模拟工具的 PATH。
+
+2026-12-31 [Linux 质量门禁与完整回环](https://github.com/ZihanType/nixcache-oci/actions/runs/52797597243)和 [Nix 接入](https://github.com/ZihanType/nixcache-oci/actions/runs/52796863702)通过。完整回环与 `--terminal` 运行同一组终端、个人代理及 44 项包装器测试。Linux 和 macOS 的隐藏输入窗口均由模拟程序验收，未在 Linux 桌面实际启动 Zenity。另在 Ubuntu 24.04 独立 D-Bus 和 GNOME 密钥环中验证了 Linux 原生工具与配置侧 SSH 解锁助手协作。全程无弹窗的后续目标仍单独跟踪。
