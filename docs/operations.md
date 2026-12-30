@@ -278,9 +278,11 @@ nixcache proxy --personal $target --github-token-stored --segments disk --partia
 
 个人代理仅监听 127.0.0.1。让 Nix 的用户配置使用 `http://127.0.0.1:37515` 和 `netrc-file = /用户主目录/.cache/nixcache-proxy/owner/repo/local-37515.netrc`。仓库名小写。通过读取权限和快照检查后，代理才生成 0600 文件，里面只有本地随机口令。指定其他端口时，Nix 的地址和文件名都要改用同一端口。请保留签名检查，不要把私有代理配置给所有用户。切换凭据后服务管理器需重启代理。临时代理交互使用 `proxy --personal --github-token-tty`，脚本使用 `--github-token-stdin` 传入匿名管道。两者都只读取一行 GHCR PAT，去掉首尾空白后仅供本次进程使用。使用同一用户的 netrc 向 `/_refresh` 发 POST 强制访问生产索引，GET `/_status` 读取快照摘要、归档字节计数和连接状态。
 
+macOS 上，状态查询、个人代理、列表、元数据、附件解密和报告默认静默读取已保存的凭据。需要授权时立即报告失败，不再尝试弹窗。主动登录、注销、初始化或导入密钥时，系统仍可能要求授权。写入后回读失败要先检查已存条目，工具不会继续发布未经核实的附件密钥。
+
 远程维护时给 `auth status`、`proxy --personal`、`metadata`、`list` 和 `artifact decrypt` 分别加 `--non-interactive`。该选项在有终端时也生效。macOS 先禁止本进程的钥匙串交互并复查状态，再按服务名与账号查找一次，最后恢复原交互状态。不会解锁钥匙串或更改访问控制。Linux 的 `secret-tool` 无法保证不请求桌面授权，静默模式直接停止。显式传入 `--github-token-stdin` 的代理无需访问系统凭据库。
 
-远程部署验收只启动受控的[临时代理](../nix/README.md#在缓存环境中执行命令)，明确指定 `--non-interactive`、固定生产清单摘要和仅私有入口。不要在 SSH 会话下激活、重启或等待接管常驻服务。常驻服务仍可请求系统授权，手动登录和恢复授权留到本机交互会话进行。
+远程部署验收只启动受控的[临时代理](../nix/README.md#在缓存环境中执行命令)，明确指定 `--non-interactive`、固定生产清单摘要和仅私有入口。不要在 SSH 会话下激活、重启或等待接管常驻服务。Linux 常驻服务仍可请求系统授权，手动登录和恢复授权留到本机交互会话进行。
 
 直接使用原生程序时，给 `proxy --personal` 加 `--non-interactive --snapshot-digest "$digest" --upstream "" --port "$port" --ready-file "$ready"`，其中 `$ready` 是本次私有临时目录下尚不存在的文件。只在新进程就绪后通过它的 netrc 核对 `/_status` 中的 `snapshot_digest`，然后用同一端口的 `/private` 入口复制到独立空 Store 并验签。凭据不可用、端口冲突或摘要不符时停止，不沿用常驻服务。外部派发程序需自行禁用交互。
 

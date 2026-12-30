@@ -524,7 +524,9 @@ pub enum ProxyError {
     },
     #[error2(display("系统凭据未能删除，请检查凭据库"))]
     DeleteSecret { source: CredentialError },
-    #[error2(display("无法核实保存的 GHCR 读取凭据"))]
+    #[error2(display("已写入 GHCR 读取凭据，但无法回读核实"))]
+    VerifySaved { source: CredentialError },
+    #[error2(display("已写入 GHCR 读取凭据，但回读内容不一致"))]
     ReadBack { backtrace: Backtrace },
     #[error2(display("构建会话文件或套接字操作失败：{source}"))]
     Io {
@@ -640,6 +642,7 @@ impl ProxyError {
             | Self::Prompt { .. }
             | Self::Revoke { .. }
             | Self::DeleteSecret { .. }
+            | Self::VerifySaved { .. }
             | Self::ReadBack { .. }
             | Self::Io { .. }
             | Self::Timeout { .. }

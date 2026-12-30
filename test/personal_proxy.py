@@ -121,7 +121,12 @@ case "$1" in
     exit ;;
   enable) [ "$FAULT" != restore ]; echo yes >state; exit ;;
   lookup)
-    if [ "$FAULT" = login ]; then [ -f saved ]; echo fixture-pat; exit; fi
+    if [ "$FAULT" = login ]; then
+      [ -f saved ]
+      if [ "$(cat state)" = yes ]; then echo authorized >>calls; fi
+      echo fixture-pat
+      exit
+    fi
     if [ "$(cat state)" != no ]; then touch prompted; fi
     if [ "$FAULT" = artifact ]; then echo "$TEST_KEY"; exit; fi
     if [ "$FAULT" = restore ] || [ "$FAULT" = success ]; then echo fixture-pat; exit; fi ;;
@@ -155,11 +160,11 @@ exit 1
         # 静默状态不可知或未能成功禁止时不能查找。原本禁用时不能意外打开交互。
         for failure, original, attempts in [
             ("query", "yes", 0), ("disable", "yes", 0), ("ignored", "yes", 0),
-            ("restore", "yes", 1), ("missing", "no", 1), ("denied", "yes", 1),
+            ("restore", "yes", 1), ("missing", "no", 1), ("denied", "yes", 1), ("locked", "yes", 1),
         ]:
             calls.write_text("")
             state.write_text(original)
-            result = subprocess.run(cli(reader, "auth", "status", "--non-interactive"),
+            result = subprocess.run(cli(reader, "auth", "status"),
                                     env={**reader, "FAULT": failure}, stdin=subprocess.DEVNULL,
                                     timeout=10, capture_output=True, text=True)
             assert result.returncode == 1 and "凭据" in result.stderr, result
@@ -174,7 +179,7 @@ exit 1
         # 命令行元数据检查与列表查询同样要能明确禁止凭据交互。
         for command in (["metadata"], ["list", "--all"]):
             calls.write_text("")
-            result = subprocess.run(cli(reader, *command, "--github-token-stored", "--non-interactive"),
+            result = subprocess.run(cli(reader, *command, "--github-token-stored"),
                                     env={**reader, "FAULT": "disable"}, stdin=subprocess.DEVNULL,
                                     timeout=10, capture_output=True, text=True)
             assert result.returncode == 1 and "凭据" in result.stderr, result
@@ -225,8 +230,11 @@ exit 1
                     assert result.returncode and "GHCR" in result.stderr
                     assert not ready.exists() and not list(directory.glob("local-*.netrc"))
             packages.failure = None
+            calls.write_text("")
             login(cli, ordinary, f"　 {token} 　", True)
             assert (root / "saved").exists()
+            assert "authorized" in calls.read_text()
+            calls.write_text("")
             subprocess.run(cli(ordinary, "auth", "status"), env=ordinary, timeout=10, check=True)
             listing = subprocess.check_output(cli(ordinary, "list", "--all", "--format", "paths",
                                                   "--log-level", "trace", "--github-token-stored"),
@@ -235,6 +243,8 @@ exit 1
             with proxy(cli, ordinary, root, "--segments", "memory") as (_, _, netrc):
                 subprocess.run(cli(ordinary, "auth", "logout"), env=ordinary, timeout=10, check=True)
                 assert not (root / "saved").exists() and not netrc.exists()
+            assert "authorized" not in calls.read_text()
+            assert calls.read_text().count(lookup) == 3
 
             # 原生代理从控制终端读取临时 PAT，输入结束和核实远端后分别发出通知。
             port = free_port()

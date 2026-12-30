@@ -113,6 +113,15 @@ pub enum CredentialError {
 
 type Result<T> = result::Result<T, CredentialError>;
 
+/// 日常读取在 macOS 上禁止弹窗。主动管理凭据时直接调用 load。
+pub(crate) fn load_default(service: &str, account: &str) -> Result<Zeroizing<Vec<u8>>> {
+    if cfg!(any(target_os = "macos", feature = "test-ghcr")) {
+        load_silently(service, account).attach()
+    } else {
+        load(service, account).attach()
+    }
+}
+
 pub(crate) fn load_silently(service: &str, account: &str) -> Result<Zeroizing<Vec<u8>>> {
     if service.is_empty() || account.is_empty() {
         return credential_error::EmptyIdentity2.fail();
@@ -206,10 +215,11 @@ pub(crate) fn load(service: &str, account: &str) -> Result<Zeroizing<Vec<u8>>> {
         .args(["lookup", "service", service, "account", account])
         .output()
         .context(credential_error::Io2)?;
+    let bytes = Zeroizing::new(output.stdout);
     if !output.status.success() {
         return credential_error::Lookup2.fail();
     }
-    Ok(Zeroizing::new(output.stdout))
+    Ok(bytes)
 }
 
 #[cfg(any(not(target_os = "macos"), feature = "test-ghcr"))]

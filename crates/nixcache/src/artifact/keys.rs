@@ -187,7 +187,12 @@ async fn install(store: &impl KeyStore, operation: Install<'_>) -> Result<Key> {
         }) => true,
         Err(error) => return Err(error),
     };
-    match store.read().await.attach()? {
+    let current = if duplicate {
+        store.read().await.attach()?
+    } else {
+        store.read().await.context(artifact_error::VerifySaved2)?
+    };
+    match current {
         _ if initializing && duplicate => artifact_error::BackupExists2.fail(),
         Some(current) if current == key => Ok(current),
         _ if duplicate => artifact_error::VaultConflict2.fail(),
@@ -196,7 +201,7 @@ async fn install(store: &impl KeyStore, operation: Install<'_>) -> Result<Key> {
 }
 
 fn load() -> Result<Key> {
-    let value = credentials::load(SERVICE, KEY_NAME).context(artifact_error::Load2)?;
+    let value = credentials::load_default(SERVICE, KEY_NAME).context(artifact_error::Load2)?;
     decode(&value).attach()
 }
 
@@ -402,6 +407,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn failure_after_insert_reports_the_write() {
+        let store = Fake::new([Ok(None), Err(artifact_error::KeyLength2.build())]);
+        let result = install(&store, Install::Import(fixture())).await;
+        assert!(matches!(result, Err(ArtifactError::VerifySaved { .. })));
+        assert_eq!(store.calls.into_inner(), ["read", "insert", "read"]);
     }
 
     #[test]

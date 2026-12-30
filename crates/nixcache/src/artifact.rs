@@ -155,7 +155,9 @@ pub enum ArtifactError {
     BackupExists { backtrace: Backtrace },
     #[error2(display("加密备份回读失败"))]
     BackupMismatch { backtrace: Backtrace },
-    #[error2(display("本机凭据回读失败"))]
+    #[error2(display("已写入本机附件密钥，但无法回读核实（{source}）"))]
+    VerifySaved { source: Box<ArtifactError> },
+    #[error2(display("已写入本机附件密钥，但回读内容不一致"))]
     VaultMismatch { backtrace: Backtrace },
     #[error2(display("本机已有另一把附件密钥，拒绝覆盖"))]
     VaultConflict { backtrace: Backtrace },

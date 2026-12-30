@@ -117,7 +117,7 @@ pub(super) fn stored(repo: &Repository, non_interactive: bool) -> Result<Secrets
     let bytes = if non_interactive {
         credentials::load_silently(GHCR, repo).attach()?
     } else {
-        credentials::load(GHCR, repo).attach()?
+        credentials::load_default(GHCR, repo).attach()?
     };
     let value = str::from_utf8(&bytes)
         .context(credential_error::Encoding2)?
@@ -266,7 +266,8 @@ pub async fn authenticate(args: AuthArgs, ctx: &Inputs) -> Result<(), ProxyError
     if login {
         credentials::save(GHCR, &repo, secrets.pat.as_bytes())
             .context(proxy_error::Credentials2)?;
-        if proxy_secrets(&repo, false).attach()?.pat != secrets.pat {
+        let saved = credentials::load(GHCR, &repo).context(proxy_error::VerifySaved2)?;
+        if saved.trim_ascii() != secrets.pat.as_bytes() {
             return proxy_error::ReadBack2.fail();
         }
         invalidate(&index_dir).context(proxy_error::Revoke2)?;

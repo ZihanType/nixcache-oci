@@ -347,6 +347,7 @@ impl Failure {
             | ProxyError::Prompt { .. }
             | ProxyError::Revoke { .. }
             | ProxyError::DeleteSecret { .. }
+            | ProxyError::VerifySaved { .. }
             | ProxyError::ReadBack { .. }
             | ProxyError::Io { .. }
             | ProxyError::Timeout { .. }
