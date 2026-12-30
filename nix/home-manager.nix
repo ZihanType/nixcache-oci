@@ -81,6 +81,7 @@ let
     exec ${pkgs.bash}/bin/bash ${./cache-control.sh} --profile-file ${profile} "$@"
   '';
   client = pkgs.writeShellScriptBin "nixcache" ''
+    ${lib.optionalString linux "export PATH=${lib.makeBinPath [ pkgs.zenity ]}:$PATH"}
     exec ${pkgs.bash}/bin/bash ${./client.sh} ${
       lib.escapeShellArgs [
         (lib.getExe tool)

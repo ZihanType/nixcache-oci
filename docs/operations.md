@@ -124,9 +124,13 @@ nixcache proxy --personal --repo owner/repo --public-key "$trusted_key" --github
 
 同一用户的初始化与导入在本机互斥，写入只允许新增，回读一致后才能补发。其他客户端不受本机锁约束。远端先检查同名 Secret 再写入，检查和写入是两次请求。避免从多台设备同时配置同一仓库。
 
-首次配置时运行 `nixcache artifact init-key --repo owner/ci --github-token-file "$token_file" --backup /path/to/private/artifact-key.age`。等待提示后输入附件密钥的备份密码，看到第二次提示后再单独确认。创建、确认和打开备份时都会去掉首尾空白（含全角空格），保留中间空格和大小写。全为空白的密码会被拒绝。原密码若包含有意保留的首尾空白，无法按此规则打开备份。macOS 标准输入被重定向时使用系统隐藏对话框。工具生成密钥，保存到当前用户的 macOS 钥匙串或 Linux Secret Service，并设置指定仓库的 `NIXCACHE_ARTIFACT_KEY`。妥善保管密码。只有加密备份可以提交到私有配置仓库，避免把明文密钥交给 Git、Nix 或命令行参数。使用 `import-key --publish-to owner/ci` 补写仓库密钥时也须显式提供令牌。
+首次配置时运行 `nixcache artifact init-key --repo owner/ci --github-token-file "$token_file" --backup /path/to/private/artifact-key.age`。等待提示后输入附件密钥的备份密码，看到第二次提示后再单独确认。创建、确认和打开备份时都会去掉首尾空白（含全角空格），保留中间空格和大小写。全为空白的密码会被拒绝。原密码若包含有意保留的首尾空白，无法按此规则打开备份。Linux 和 macOS 均通过控制终端隐藏输入，初始化和导入不使用密码窗口。工具生成密钥，保存到当前用户的 macOS 钥匙串或 Linux Secret Service，并设置指定仓库的 `NIXCACHE_ARTIFACT_KEY`。妥善保管密码。只有加密备份可以提交到私有配置仓库，避免把明文密钥交给 Git、Nix 或命令行参数。使用 `import-key --publish-to owner/ci` 补写仓库密钥时也须显式提供令牌。
 
 其他机器运行 `nixcache artifact import-key /path/to/private/artifact-key.age`，输入密码后即可用 `nixcache artifact decrypt --artifact-key-stored receipt.enc --output receipt.json`。无本地凭据库时，将 `--artifact-key-stored` 替换成 `--backup /path/to/private/artifact-key.age`，每次交互输入密码。Linux 的初始化和导入通过 Secret Service 接口区分未找到和读取失败。日常读取仍需安装 `secret-tool`。
+
+在 SSH 交互终端使用 `nixcache artifact decrypt receipt.enc --backup artifact-key.age --output receipt.json`。即使标准输入来自管道，仍在控制终端输入密码。无控制终端时停止。
+
+让本机 AI 等待用户输入时，可运行 `nixcache artifact decrypt receipt.enc --backup artifact-key.age --allow-dialog --output receipt.json`。在 macOS 系统隐藏窗口或 Linux Zenity 密码窗口直接输入，无需在对话中提供密码。Linux 的 Home Manager 客户端已提供 Zenity，单独使用原生程序时需自行安装。取消、窗口不可用或密码不正确时停止，不切换到终端。对 `--artifact-key-stored` 使用 `--allow-dialog` 允许系统按需授权，不会询问备份密码。文件来源不能使用此选项。
 
 SSH 验证用 `nixcache artifact decrypt --artifact-key-stored --non-interactive receipt.enc --output receipt.json`。只查询独立保存的本机附件密钥。禁止同时指定 `--backup`，也不会改读环境中的 CI 密钥。系统不能保证静默访问、需要授权或密钥不匹配时，命令失败且不创建输出。解密结果含私有信息，请在受保护的临时目录使用。
 
@@ -280,7 +284,7 @@ nixcache proxy --personal $target --github-token-stored --segments disk --partia
 
 macOS 上，状态查询、个人代理、列表、元数据、附件解密和报告默认静默读取已保存的凭据。需要授权时立即报告失败，不再尝试弹窗。主动登录、注销、初始化或导入密钥时，系统仍可能要求授权。写入后回读失败要先检查已存条目，工具不会继续发布未经核实的附件密钥。
 
-远程维护时给 `auth status`、`proxy --personal`、`metadata`、`list` 和 `artifact decrypt` 分别加 `--non-interactive`。该选项在有终端时也生效。macOS 先禁止本进程的钥匙串交互并复查状态，再按服务名与账号查找一次，最后恢复原交互状态。不会解锁钥匙串或更改访问控制。Linux 的 `secret-tool` 无法保证不请求桌面授权，静默模式直接停止。显式传入 `--github-token-stdin` 的代理无需访问系统凭据库。
+远程维护时给 `auth status`、`proxy --personal`、`metadata`、`list`、`report` 和 `artifact decrypt` 分别加 `--non-interactive`。该选项在有终端时也生效。macOS 先禁止本进程的钥匙串交互并复查状态，再按服务名与账号查找一次，最后恢复原交互状态。不会解锁钥匙串或更改访问控制。Linux 的 `secret-tool` 无法保证不请求桌面授权，静默模式直接停止。显式传入 `--github-token-stdin` 的代理无需访问系统凭据库。
 
 远程部署验收只启动受控的[临时代理](../nix/README.md#在缓存环境中执行命令)，明确指定 `--non-interactive`、固定生产清单摘要和仅私有入口。不要在 SSH 会话下激活、重启或等待接管常驻服务。Linux 常驻服务仍可请求系统授权，手动登录和恢复授权留到本机交互会话进行。
 
@@ -304,7 +308,7 @@ nixcache report reuse $report --days 14
 nixcache report retention $report --days 30
 ```
 
-工具将显式指定的令牌交给 `gh` 读取工作流附件。复用与保留分析只读取 `nixcache-observation-attempt-<正整数>`，缺少尝试编号的附件不参与统计。选中加密报告时必须提供可读取的附件密钥，也可将 `--artifact-key-stored` 替换成 `--backup artifact-key.age` 交互输入备份密码。
+工具将显式指定的令牌交给 `gh` 读取工作流附件。复用与保留分析只读取 `nixcache-observation-attempt-<正整数>`，缺少尝试编号的附件不参与统计。选中加密报告时必须提供可读取的附件密钥，也可将 `--artifact-key-stored` 替换成 `--backup artifact-key.age` 交互输入备份密码。报告与解密共用 `--allow-dialog` 和 `--non-interactive`，二者互斥，非交互模式禁止 `--backup`。`nixcache report overview --repo owner/ci --github-token-stdin --backup artifact-key.age --allow-dialog` 从管道取得 GitHub 令牌，仅在选中加密内容后通过本机窗口询问一次备份密码。
 
 CI 在构建前记录本机已有路径，采集 Nix 复制事件，为代理、捕获、发布和验收 Action 设置 `observe: true` 并把 `reuse-evidence.json` 交给捕获步骤。按北京时间、平台和用途分别统计路径数及未压缩 NAR 大小。独立探针与验收下载不参与复用率，本地已有路径不进实际复用分母，显式标为 `unknown` 的新增路径单列并计入实际复用分母。同一轮、同一平台的同一路径只统计一次。重复记录内容冲突或来源未定义时，整份观测标记为缺失，其他有效观测继续汇总。不同平台的请求分别计算。报告仅包含汇总，缺失数据不会填零。模拟从空缓存回放，至少需要 14 个有完整记录的自然日，四种策略都不改变生产 GC。详见 [ADR-0021](adr/0021-query-observations-locally.md)。
 

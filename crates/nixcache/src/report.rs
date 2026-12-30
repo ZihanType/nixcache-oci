@@ -1,12 +1,11 @@
 //! 本地历史查询。只有聚合后的数值能进入终端、JSON 和离线页面。
-use crate::error::builder_error;
 use error2::prelude::*;
-use nixcache_core::json::json_error;
-use nixcache_core::{cli_result, public_warning};
+use nixcache_core::{cli_result, json::json_error, public_warning};
+
+use crate::error::builder_error;
 mod input;
 mod simulate;
 
-use crate::display::format_percent;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::{self, Display, Formatter},
@@ -17,17 +16,21 @@ use std::{
 };
 
 use clap::{Args, ValueEnum};
-use nixcache_core::Repository;
-use nixcache_core::{NarDigest, RunAttempt, RunId, StoreHash, json::JsonError};
+use nixcache_core::{NarDigest, Repository, RunAttempt, RunId, StoreHash, json::JsonError};
 use num_bigint::{BigInt, TryFromBigIntError};
 use num_rational::BigRational;
 use num_traits::{CheckedMul, ToPrimitive};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{to_string, to_string_pretty};
+use simulate::Simulation;
 use time::{Duration, Time, UtcDateTime};
 
-use crate::{BuilderError, artifact::ArtifactError, inputs::Inputs, options::AuthTokenArgs};
-use simulate::Simulation;
+use crate::{
+    BuilderError,
+    artifact::{ArtifactError, KeyOptions},
+    display::format_percent,
+    options::AuthTokenArgs,
+};
 
 #[derive(Debug, Error2)]
 #[error2(module, vis(pub))]
@@ -112,9 +115,8 @@ pub struct ReportArgs {
     repo: Repository,
     #[command(flatten)]
     auth: AuthTokenArgs,
-    /// 从加密备份读取本地附件密钥
-    #[arg(long, conflicts_with_all = ["artifact_key_file", "artifact_key_stored"])]
-    backup: Option<PathBuf>,
+    #[command(flatten)]
+    key: KeyOptions,
     /// 向标准输出写入汇总 JSON
     #[arg(long)]
     json: bool,
@@ -249,12 +251,14 @@ fn check_hash(hash: String) -> Result<String, ReportError> {
 
 impl TryFrom<String> for InputHash {
     type Error = ReportError;
+
     fn try_from(hash: String) -> Result<Self, Self::Error> {
         check_hash(hash).attach().map(Self)
     }
 }
 impl TryFrom<String> for BaselineHash {
     type Error = ReportError;
+
     fn try_from(hash: String) -> Result<Self, Self::Error> {
         check_hash(hash).attach().map(Self)
     }
@@ -389,6 +393,7 @@ struct Rates {
 
 impl TryFrom<Counts> for Rates {
     type Error = ReportError;
+
     fn try_from(c: Counts) -> Result<Self, Self::Error> {
         Ok(Self {
             coverage: ratio(c.covered, c.needed).attach()?,
@@ -689,7 +694,7 @@ fn print_rows<T: Serialize>(rows: &[T], label: &str) -> Result<(), BuilderError>
     Ok(())
 }
 
-pub async fn run(args: ReportArgs, ctx: &Inputs) -> Result<(), BuilderError> {
+pub async fn run(args: ReportArgs) -> Result<(), BuilderError> {
     let now = UtcDateTime::now();
     let days_back = args
         .days
@@ -704,9 +709,7 @@ pub async fn run(args: ReportArgs, ctx: &Inputs) -> Result<(), BuilderError> {
         .context(report_error::DateOverflow2)
         .context(builder_error::Report2)?;
     let mut issues = Vec::new();
-    let rows = input::actions(&args, since, &mut issues, ctx)
-        .await
-        .attach()?;
+    let rows = input::actions(&args, since, &mut issues).await.attach()?;
     let mut report =
         summarize(rows, args.kind, since, now, issues).context(builder_error::Report2)?;
     let mut check = |label: &'static str, days: usize| {

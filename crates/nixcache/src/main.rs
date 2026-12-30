@@ -1,8 +1,7 @@
-use error2::prelude::*;
-use nixcache_core::{cli_result, diagnostic, public_warning};
 use std::{env, process};
 
 use clap::{Error as ParseError, Parser, error::ErrorKind};
+use error2::prelude::*;
 use mimalloc::MiMalloc;
 use nixcache::{
     BuilderError,
@@ -23,6 +22,7 @@ use nixcache::{
     summary::write_package_deletion_summary,
     workflow::WorkflowError,
 };
+use nixcache_core::{cli_result, diagnostic, public_warning};
 use nixcache_ghcr::{OciError, create_tokio_reqwest_client};
 use serde::Serialize;
 
@@ -136,16 +136,28 @@ fn parse_cli() -> Result<Cli, ParseError> {
     let args: Vec<_> = env::args_os().collect();
     // Clap 会把不同子命令层级的同名全局参数合并，只保留最内层的值。
     // 在合并前拒绝重复指定，避免后面的级别意外开启日志。分隔符后的文件名不参与判断。
-    let mut levels = args
-        .iter()
-        .skip(1)
-        .take_while(|arg| *arg != "--")
-        .filter(|arg| *arg == "--log-level" || arg.as_encoded_bytes().starts_with(b"--log-level="));
-    if levels.nth(1).is_some() {
-        return Err(ParseError::raw(
-            ErrorKind::ArgumentConflict,
-            "只能指定一次 --log-level",
-        ));
+    for name in [
+        "--log-level",
+        "--artifact-key-stored",
+        "--artifact-key-file",
+    ] {
+        let mut flags = args
+            .iter()
+            .skip(1)
+            .take_while(|arg| *arg != "--")
+            .filter(|arg| {
+                *arg == name
+                    || arg
+                        .as_encoded_bytes()
+                        .strip_prefix(name.as_bytes())
+                        .is_some_and(|rest| rest.starts_with(b"="))
+            });
+        if flags.nth(1).is_some() {
+            return Err(ParseError::raw(
+                ErrorKind::ArgumentConflict,
+                format!("只能指定一次 {name}"),
+            ));
+        }
     }
     Cli::try_parse_from(args)
 }
@@ -204,7 +216,7 @@ async fn run() -> Result<(), AppError> {
         } => probe(read, system, &suffix, max_bytes, ctx)
             .await
             .context(app_error::Build2)?,
-        Commands::Report(args) => report::run(args, ctx).await.context(app_error::Build2)?,
+        Commands::Report(args) => report::run(args).await.context(app_error::Build2)?,
         Commands::Metrics {
             repo,
             directory,
@@ -360,8 +372,9 @@ async fn run() -> Result<(), AppError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use nixcache::options::error::cli_error;
+
+    use super::*;
     #[test]
     fn public_messages_exclude_input_and_error_context() {
         let error = cli_error::InvalidTime2 {

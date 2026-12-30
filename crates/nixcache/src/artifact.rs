@@ -1,5 +1,6 @@
 //! 公开 CI 只传输密文，认证通过并核对来源后才能向发布任务交付明文。
 use error2::prelude::*;
+mod interaction;
 mod keys;
 
 use std::{
@@ -12,10 +13,10 @@ use std::{
     string::FromUtf8Error,
 };
 
-use crate::{credentials::CredentialError, options::CliError, terminal::TerminalError};
 use age::{DecryptError, EncryptError};
 use base64::DecodeError;
 use clap::{Subcommand, ValueEnum};
+pub use interaction::KeyOptions;
 use nixcache_core::{
     BuildRound, Repository, RunAttempt, RunId, SystemArch,
     json::{JsonError, from_slice},
@@ -29,10 +30,12 @@ use serde_json::to_vec;
 use zeroize::Zeroizing;
 
 use crate::{
+    credentials::CredentialError,
     inputs::{ArtifactSource, Inputs},
-    options::AuthTokenArgs,
+    options::{AuthTokenArgs, CliError},
     receipt::Submission,
     round::{FrozenReceipt, Record},
+    terminal::TerminalError,
 };
 
 #[derive(Debug, Error2)]
@@ -191,11 +194,8 @@ pub enum Artifact {
     /// 在本机解密附件。未指定输出时写到标准输出
     Decrypt {
         input: PathBuf,
-        #[arg(long, conflicts_with_all = ["artifact_key_file", "artifact_key_stored"])]
-        backup: Option<PathBuf>,
-        /// 禁止询问备份密码或交互解锁本机凭据库
-        #[arg(long, conflicts_with = "backup")]
-        non_interactive: bool,
+        #[command(flatten)]
+        options: KeyOptions,
         #[arg(long)]
         output: Option<PathBuf>,
     },
@@ -264,7 +264,7 @@ impl<'a> Run<'a> {
         system: Option<SystemArch>,
     ) -> Result<Self> {
         let key = if !matches!(inputs.artifact_key, ArtifactSource::Unspecified) {
-            Some(keys::selected(inputs, None, false).attach()?)
+            Some(keys::selected(inputs).attach()?)
         } else {
             None
         };
@@ -275,17 +275,21 @@ impl<'a> Run<'a> {
             key,
         })
     }
+
     pub fn key(&self) -> Result<&Key> {
         self.key.as_ref().context(artifact_error::MissingKey2)
     }
+
     pub fn id(&self) -> Result<RunId> {
         self.inputs.run_id.context(artifact_error::MissingRun2)
     }
+
     pub fn attempt(&self) -> Result<RunAttempt> {
         self.inputs
             .run_attempt
             .context(artifact_error::MissingAttempt2)
     }
+
     fn repository(&self) -> Result<&Repository> {
         self.inputs
             .run_repository
@@ -558,8 +562,8 @@ pub(crate) fn open_round(
 
 pub(crate) struct ReportKey(Key);
 impl ReportKey {
-    pub(crate) fn local(ctx: &Inputs, backup: Option<&Path>) -> Result<Self> {
-        Ok(Self(keys::selected(ctx, backup, false).attach()?))
+    pub(crate) fn local(options: &KeyOptions) -> Result<Self> {
+        Ok(Self(keys::local(options).attach()?))
     }
 
     pub(crate) fn read(
@@ -661,7 +665,7 @@ pub async fn run(command: Artifact, ctx: &Inputs) -> Result<()> {
             .await
             .attach()
         }
-        Artifact::CheckKey => keys::selected(ctx, None, false).attach().map(drop),
+        Artifact::CheckKey => keys::selected(ctx).attach().map(drop),
         Artifact::Seal {
             purpose,
             repo,
@@ -707,12 +711,11 @@ pub async fn run(command: Artifact, ctx: &Inputs) -> Result<()> {
         }
         Artifact::Decrypt {
             input,
-            backup,
-            non_interactive,
+            options,
             output,
         } => {
             let mut bytes = Zeroizing::new(fs::read(input).context(artifact_error::Io2)?);
-            let key = keys::selected(ctx, backup.as_deref(), non_interactive).attach()?;
+            let key = keys::local(&options).attach()?;
             let body = open(&key, None, &mut bytes).attach()?;
             if let Some(path) = output {
                 write_new(&path, body).attach()
@@ -733,6 +736,7 @@ mod tests {
     #[test]
     fn create_write_and_sync_failures_keep_distinct_sites() {
         use std::io::ErrorKind;
+
         use tempfile::tempdir;
 
         let dir = tempdir().unwrap();

@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import errno
 import fcntl
+import json
 import os
 from pathlib import Path
 import pty
@@ -244,11 +245,121 @@ esac
     assert key.read_bytes() == published.read_bytes()
 
 
+    check_decrypt(cli, env, root, password)
+
+
+def check_decrypt(cli, env, root, password):
+    key, backup = root / "key", root / "key.age"
+    original, sealed, plain = root / "source", root / "sealed", root / "plain"
+    original.write_bytes(b"\xffproof\x00")
+    calls, dialog, vault = root / "calls", root / "dialog", root / "vault"
+    calls.touch()
+    dialog.write_text("""#!/bin/sh
+case "$1" in -e) [ "$3" = '请输入加密备份密码：' ] || exit 2 ;;
+    --password) [ "$2" = '--title=NixCache 加密备份' ] || exit 2 ;;
+    *) exit 2 ;;
+esac
+echo dialog >>"$HOME/calls"
+echo unique-secret >&2
+cat "$HOME/answer"
+""")
+    dialog.chmod(0o700)
+    vault.write_text("""#!/bin/sh
+cd "$HOME" || exit 1
+echo "$1" >>calls
+case $1 in
+    interaction) cat state ;;
+    disable) echo no >state ;;
+    enable) echo yes >state ;;
+    lookup) [ ! -f denied ] && cat key ;;
+    *) exit 1 ;;
+esac
+""")
+    (root / "state").write_text("yes")
+    command = [*cli, "--test-vault", vault, "--test-dialog", dialog]
+
+    def run(*args, code=0, public=False):
+        calls.write_text("")
+        result = subprocess.run([*command, *args], input=b"unique-secret\n", start_new_session=True,
+                                env={**env, **({"GITHUB_ACTIONS": "true"} if public else {})},
+                                timeout=45, capture_output=True)
+        assert result.returncode == code, (result.returncode, result.stderr[:300])
+        assert b"unique-secret" not in result.stderr + result.stdout
+        assert key.read_bytes().strip() not in result.stderr + result.stdout
+        return result
+
+    run("artifact", "seal", "diagnostic", original, sealed, "--artifact-key-file", key,
+        "--run-repository", "fixture/cache", "--run-id", "123", "--run-attempt", "1")
+    decrypt = ["artifact", "decrypt", sealed]
+    report = ["report", "overview", "--repo", "fixture/cache", "--github-token-file", root / "token"]
+    stored = "--artifact-key-stored"
+    source = ["--backup", backup]
+    window = "--allow-dialog"
+    silent = "--non-interactive"
+    for args in (report, decrypt):
+        for extra in ([window], [window, silent, stored], [window, "--artifact-key-file", key],
+                      [*source, stored], [*source, silent], [stored, stored]):
+            run(*args, *extra, code=2)
+            assert not calls.read_text()
+        run(stored, *args, *source, code=2)
+        run(stored, *args, stored, code=2)
+    run("artifact", "import-key", backup, window, code=2)
+    run(*decrypt, code=1)
+    assert not calls.read_text()
+    run(*decrypt, *source, code=1)
+    assert not calls.read_text()
+    read_end, write_end = os.pipe()
+    with os.fdopen(read_end, "rb") as pipe:
+        os.write(write_end, b"unique-secret-wrong\n")
+        os.close(write_end)
+        with terminal([*command, *decrypt, *source, "--output", plain], env, pipe=pipe) as tty:
+            tty.prompt("请输入加密备份密码：")
+            tty.send((password + "\n").encode())
+            tty.finish(0)
+        assert pipe.read() == b"unique-secret-wrong\n"
+    assert plain.read_bytes() == original.read_bytes() and not calls.read_text()
+    plain.unlink()
+    for mode in ([], [silent], [window]):
+        assert run(stored, *decrypt, *mode).stdout == original.read_bytes()
+        assert calls.read_text().splitlines() == (["lookup"] if mode == [window] else
+            ["interaction", "disable", "interaction", "lookup", "enable", "interaction"])
+    (root / "denied").touch()
+    run(*decrypt, stored, window, code=1)
+    assert calls.read_text().splitlines() == ["lookup"]
+    (root / "denied").unlink()
+    answer = root / "answer"
+    for value in (None, "　 \n", "unique-secret-wrong\n"):
+        if value:
+            answer.write_text(value)
+        run(*decrypt, *source, window, "--output", plain, code=1)
+        assert calls.read_text() == "dialog\n" and not plain.exists()
+    answer.write_text("　" + password + " \n")
+    calls.write_text("")
+    with terminal([*command, *decrypt, *source, window, "--output", plain], env) as tty:
+        tty.finish(0)
+    assert plain.read_bytes() == original.read_bytes() and calls.read_text() == "dialog\n"
+
+    # 空报告不取密钥。选中多份加密内容后，只请求一次授权。
+    (root / "gh").write_text('#!/bin/sh\n[ "$1" = api ] || exit 1\ncat "$HOME/artifacts"\n')
+    listing = root / "artifacts"
+    listing.write_text('{"artifacts":[]}')
+    run(*report, *source, window)
+    assert not calls.read_text()
+    listing.write_text(json.dumps({"artifacts": [
+        {"name": "nixcache-observation-attempt-1", "expired": False,
+         "created_at": "2099-01-01T00:00:00Z", "workflow_run": {"id": index}}
+        for index in (1, 2)]}))
+    run(*report, *source, window)
+    assert calls.read_text() == "dialog\n"
+    run(*report, stored, silent)
+    assert calls.read_text().splitlines().count("lookup") == 1
+
+
 def main(binary):
     if "test-ghcr" not in subprocess.check_output([binary, "--version"], text=True):
         raise SystemExit("终端测试只允许运行隔离工具")
     with TemporaryDirectory() as directory:
-        env = {"HOME": directory, "PATH": os.environ["PATH"]}
+        env = {"HOME": str(Path(directory).resolve()), "PATH": os.environ["PATH"]}
         cli = [binary, "--test-ghcr-port", "1"]
         check_login(cli, env)
         check_proxy(cli, env)

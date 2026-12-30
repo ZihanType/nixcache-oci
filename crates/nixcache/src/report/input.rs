@@ -1,14 +1,11 @@
 //! 只下载统计附件。上传报告跨尝试累计，盘点和观测独立记录每轮结果。
-use crate::error::builder_error;
-use crate::report::issue;
-use crate::report::report_error;
-use error2::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fs,
     num::NonZeroU64,
 };
 
+use error2::prelude::*;
 use futures_util::{StreamExt, stream};
 use nixcache_core::{NarDigest, RunAttempt, RunId, StoreHash, json::from_slice, timestamp};
 use serde::{Deserialize, Deserializer, de::IgnoredAny};
@@ -23,8 +20,9 @@ use super::{
 use crate::{
     BuilderError,
     artifact::{Purpose, ReportKey},
-    inputs::Inputs,
+    error::builder_error,
     options::args::auth::github,
+    report::{issue, report_error},
 };
 
 // Action 对缺少的归档和对照组标识省略字段。显式 null 不是合法的摘要或大小。
@@ -53,6 +51,7 @@ struct PathRecord {
 
 impl TryFrom<PathRecord> for Item {
     type Error = ReportError;
+
     fn try_from(path: PathRecord) -> Result<Self, Self::Error> {
         if (path.role == Role::Probe) != (path.source == Source::Probe) {
             return report_error::ProbeSource2.fail();
@@ -105,6 +104,7 @@ impl File {
             Self::Inventory => "ghcr-storage-report.enc",
         }
     }
+
     fn purpose(self) -> Option<Purpose> {
         match self {
             Self::Observation => Some(Purpose::Observation),
@@ -112,6 +112,7 @@ impl File {
             Self::Inventory => Some(Purpose::Inventory),
         }
     }
+
     fn label(self) -> &'static str {
         match self {
             Self::Observation => "观测记录",
@@ -141,6 +142,7 @@ struct Measured(UtcDateTime);
 
 impl TryFrom<String> for Measured {
     type Error = ReportError;
+
     fn try_from(raw: String) -> Result<Self, Self::Error> {
         timestamp::parse(&raw)
             .map(Self)
@@ -209,6 +211,7 @@ impl Paths {
 
 impl TryFrom<Vec<PathRecord>> for Paths {
     type Error = ReportError;
+
     fn try_from(records: Vec<PathRecord>) -> Result<Self, Self::Error> {
         let mut paths = BTreeMap::new();
         for record in records {
@@ -322,7 +325,6 @@ pub(super) async fn actions(
     args: &ReportArgs,
     since: UtcDateTime,
     issues: &mut Vec<Issue>,
-    ctx: &Inputs,
 ) -> Result<Vec<Row>, BuilderError> {
     let token = args.auth.resolve_token().context(builder_error::Cli2)?;
     let token = token.as_str();
@@ -392,7 +394,7 @@ pub(super) async fn actions(
     }
     let key = if selected.keys().any(|(_, file, _)| file.purpose().is_some()) {
         Some(
-            ReportKey::local(ctx, args.backup.as_deref())
+            ReportKey::local(&args.key)
                 .context(report_error::Artifact2)
                 .context(builder_error::Report2)?,
         )

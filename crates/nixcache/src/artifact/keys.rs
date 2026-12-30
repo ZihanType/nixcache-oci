@@ -1,36 +1,37 @@
 //! 只有 age 密文进入私有配置仓库。备份口令始终由用户在本机输入。
-use crate::artifact::artifact_error;
-use error2::prelude::*;
-use nixcache_core::public_notice;
-
-#[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
-use std::{
-    io::{IsTerminal, stdin},
-    str::from_utf8,
-};
-
 use std::{
     fs,
     io::Write,
     path::Path,
     process::{Command, Stdio},
+    str::from_utf8,
 };
 
-use crate::terminal::read_secret;
 use age::{
     decrypt, encrypt,
     scrypt::{Identity, Recipient},
     secrecy::SecretString,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use nixcache_core::Repository;
+use error2::prelude::*;
+use nixcache_core::{Repository, public_notice};
 use zeroize::Zeroizing;
 
-use super::{ArtifactError, KEY_NAME, Key, Result, random, write_new};
+use super::{
+    ArtifactError, KEY_NAME, Key, KeyOptions, Result,
+    interaction::{Access, PasswordInput},
+    random, write_new,
+};
+
+#[cfg(feature = "test-ghcr")]
+use crate::fixtures;
+
 use crate::{
+    artifact::artifact_error,
     credentials::{self, CredentialError, attachment::LockedVault},
     inputs::{ArtifactSource, Inputs},
     options::args::auth::github,
+    terminal::read_secret,
 };
 
 const SERVICE: &str = "org.nixos.nixcache.artifacts";
@@ -49,16 +50,40 @@ fn decode(encoded: &[u8]) -> Result<Key> {
     Ok(key)
 }
 
-pub(super) fn selected(ctx: &Inputs, backup: Option<&Path>, silent_only: bool) -> Result<Key> {
-    match (&ctx.artifact_key, backup) {
-        (ArtifactSource::File(file), None) => decode(&Zeroizing::new(
-            fs::read(file).context(artifact_error::Io2)?,
-        ))
-        .attach(),
-        (ArtifactSource::Stored, None) if silent_only => silent().attach(),
-        (ArtifactSource::Stored, None) => load().attach(),
-        (ArtifactSource::Unspecified, Some(path)) if !silent_only => local(Some(path)).attach(),
-        _ => artifact_error::KeySource2.fail(),
+fn file(path: &Path) -> Result<Key> {
+    decode(&Zeroizing::new(
+        fs::read(path).context(artifact_error::Io2)?,
+    ))
+    .attach()
+}
+
+fn stored(access: &Access) -> Result<Key> {
+    let value = match access {
+        Access::Default => {
+            credentials::load_default(SERVICE, KEY_NAME).context(artifact_error::Load2)?
+        }
+        Access::Silent => {
+            credentials::load_silently(SERVICE, KEY_NAME).context(artifact_error::SilentLoad2)?
+        }
+        Access::Authorize => credentials::load(SERVICE, KEY_NAME).context(artifact_error::Load2)?,
+    };
+    decode(&value).attach()
+}
+
+pub(super) fn selected(ctx: &Inputs) -> Result<Key> {
+    match &ctx.artifact_key {
+        ArtifactSource::File(path) => file(path).attach(),
+        ArtifactSource::Stored => stored(&Access::Default).attach(),
+        ArtifactSource::Unspecified => artifact_error::KeySource2.fail(),
+    }
+}
+
+pub(super) fn local(options: &KeyOptions) -> Result<Key> {
+    match options {
+        KeyOptions::File(path) => file(path).attach(),
+        KeyOptions::Stored(access) => stored(access).attach(),
+        KeyOptions::Backup(path, input) => read_backup(path, *input).attach(),
+        KeyOptions::Unspecified => artifact_error::KeySource2.fail(),
     }
 }
 
@@ -75,15 +100,35 @@ impl PasswordPrompt {
         }
     }
 
-    #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
     fn dialog(&self) -> Result<Zeroizing<String>> {
-        // 标准输入用于管道时沿用系统隐藏对话框。每次只提交一份答案给共用解析入口。
-        let script = r#"on run argv
+        #[cfg(feature = "test-ghcr")]
+        let mut command = Command::new(
+            fixtures::get()
+                .test_dialog
+                .as_ref()
+                .filter(|path| path.is_absolute())
+                .context(artifact_error::Dialog2)?,
+        );
+
+        #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
+        let mut command = Command::new("/usr/bin/osascript");
+
+        #[cfg(all(not(target_os = "macos"), not(feature = "test-ghcr")))]
+        let mut command = Command::new("zenity");
+
+        #[cfg(target_os = "macos")]
+        {
+            let script = r#"on run argv
             set answer to text returned of (display dialog (item 1 of argv) default answer "" with hidden answer with title "NixCache 加密备份" buttons {"取消", "继续"} default button "继续" cancel button "取消")
             return answer
         end run"#;
-        let output = Command::new("/usr/bin/osascript")
-            .args(["-e", script, self.text()])
+            command.args(["-e", script, self.text()]);
+        }
+        #[cfg(not(target_os = "macos"))]
+        command.args(["--password", "--title=NixCache 加密备份"]);
+        let output = command
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
             .output()
             .context(artifact_error::Io2)?;
         let raw = Zeroizing::new(output.stdout);
@@ -94,16 +139,11 @@ impl PasswordPrompt {
         Ok(Zeroizing::new(value.to_owned()))
     }
 
-    fn read(&self) -> Result<Zeroizing<String>> {
-        #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
-        if !stdin().is_terminal() {
-            return self.dialog().attach();
-        }
-        read_secret(self.text()).context(artifact_error::Prompt2)
-    }
-
-    fn password(&self) -> Result<Zeroizing<String>> {
-        let raw = self.read().attach()?;
+    fn password(&self, input: PasswordInput) -> Result<Zeroizing<String>> {
+        let raw = match input {
+            PasswordInput::Terminal => read_secret(self.text()).context(artifact_error::Prompt2)?,
+            PasswordInput::Dialog => self.dialog().attach()?,
+        };
         let value = raw.trim();
         if value.is_empty() {
             return artifact_error::EmptyPassword2.fail();
@@ -112,9 +152,9 @@ impl PasswordPrompt {
     }
 }
 
-fn password(confirm: bool) -> Result<SecretString> {
-    let value = PasswordPrompt::Enter.password().attach()?;
-    if confirm && value != PasswordPrompt::Confirm.password().attach()? {
+fn password(input: PasswordInput, confirm: bool) -> Result<SecretString> {
+    let value = PasswordPrompt::Enter.password(input).attach()?;
+    if confirm && value != PasswordPrompt::Confirm.password(input).attach()? {
         return artifact_error::PasswordMismatch2.fail();
     }
     Ok(SecretString::from(value.as_str()))
@@ -200,17 +240,6 @@ async fn install(store: &impl KeyStore, operation: Install<'_>) -> Result<Key> {
     }
 }
 
-fn load() -> Result<Key> {
-    let value = credentials::load_default(SERVICE, KEY_NAME).context(artifact_error::Load2)?;
-    decode(&value).attach()
-}
-
-pub(super) fn silent() -> Result<Key> {
-    let value =
-        credentials::load_silently(SERVICE, KEY_NAME).context(artifact_error::SilentLoad2)?;
-    decode(&value).attach()
-}
-
 fn publish(repo: &Repository, key: &Key, token: &str) -> Result<()> {
     let list = github(token)
         .args([
@@ -250,7 +279,7 @@ fn make_backup(backup: &Path) -> Result<Key> {
     if backup.try_exists().context(artifact_error::Io2)? {
         return artifact_error::BackupExists2.fail();
     }
-    let password = password(true).attach()?;
+    let password = password(PasswordInput::Terminal, true).attach()?;
     let key = Key::new(random().attach()?);
     let encoded = Zeroizing::new(STANDARD.encode(key.as_ref()));
     let encrypted = encrypt(&Recipient::new(password.clone()), encoded.as_bytes())
@@ -276,19 +305,13 @@ pub(super) async fn initialize(repo: &Repository, backup: &Path, token: &str) ->
     Ok(())
 }
 
-pub(super) fn local(backup: Option<&Path>) -> Result<Key> {
-    match backup {
-        Some(path) => from_backup(
-            &fs::read(path).context(artifact_error::Io2)?,
-            password(false).attach()?,
-        )
-        .attach(),
-        None => load().attach(),
-    }
+fn read_backup(path: &Path, input: PasswordInput) -> Result<Key> {
+    let data = fs::read(path).context(artifact_error::Io2)?;
+    from_backup(&data, password(input, false).attach()?).attach()
 }
 
 pub(super) async fn import(backup: &Path, publish_to: Option<(&Repository, &str)>) -> Result<()> {
-    let key = local(Some(backup)).attach()?;
+    let key = read_backup(backup, PasswordInput::Terminal).attach()?;
     let store = LockedVault::acquire()
         .await
         .context(artifact_error::Vault2)?;
@@ -301,7 +324,6 @@ pub(super) async fn import(backup: &Path, publish_to: Option<(&Repository, &str)
 
 #[cfg(test)]
 mod tests {
-    use crate::credentials::credential_error;
     use std::{
         cell::{Cell, RefCell},
         collections::VecDeque,
@@ -309,6 +331,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::credentials::credential_error;
 
     struct Fake {
         reads: RefCell<VecDeque<Result<Option<Key>>>>,
@@ -329,6 +352,7 @@ mod tests {
             self.calls.borrow_mut().push("read");
             self.reads.borrow_mut().pop_front().expect("意外的读取")
         }
+
         async fn insert_only(&self, _: &Key) -> Result<()> {
             self.calls.borrow_mut().push("insert");
             if self.duplicate.get() {
