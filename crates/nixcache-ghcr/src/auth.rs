@@ -197,7 +197,7 @@ fn encode_query_component(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(byte as char);
+            encoded.push(char::from(byte));
         } else {
             encoded.push('%');
             encoded.push(hex_digit(byte >> 4));
@@ -208,11 +208,7 @@ fn encode_query_component(value: &str) -> String {
 }
 
 fn hex_digit(value: u8) -> char {
-    match value {
-        0..=9 => (b'0' + value) as char,
-        10..=15 => (b'A' + value - 10) as char,
-        _ => unreachable!(),
-    }
+    char::from(b"0123456789ABCDEF"[usize::from(value)])
 }
 
 /// 从一个或多个 `WWW-Authenticate` header 中选择 Bearer challenge。

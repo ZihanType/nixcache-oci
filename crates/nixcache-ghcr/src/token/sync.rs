@@ -14,6 +14,8 @@ use tokio::sync::Notify;
 
 #[cfg(nixcache_loom)]
 use loom::sync::{Arc as SharedArc, Condvar, Mutex as StateMutex, MutexGuard};
+#[cfg(nixcache_loom)]
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ChallengeKey {
@@ -29,10 +31,28 @@ pub(super) enum FlightOutcome {
     Cancelled,
 }
 
+// 代际仅需判断是否相同。旧请求持有旧标记时，新标记的身份不会被复用，
+// 避免数字序号在饱和后允许旧请求写回。
+#[derive(Clone, Debug)]
+pub struct Generation(SharedArc<()>);
+
+impl Default for Generation {
+    fn default() -> Self {
+        Self(SharedArc::new(()))
+    }
+}
+
+impl PartialEq for Generation {
+    fn eq(&self, other: &Self) -> bool {
+        SharedArc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for Generation {}
+
 #[derive(Clone, Debug)]
 pub(super) struct CachedToken {
     pub(super) token: BearerToken,
-    pub(super) generation: u64,
+    pub(super) generation: Generation,
     pub(super) expires_at: Instant,
 }
 
@@ -148,7 +168,7 @@ pub(super) struct FlightRegistry {
 struct RegistryState {
     cache: HashMap<ChallengeKey, CachedToken>,
     flights: HashMap<ChallengeKey, SharedArc<Flight>>,
-    generations: HashMap<ChallengeKey, u64>,
+    generations: HashMap<ChallengeKey, Generation>,
     last_key: Option<ChallengeKey>,
 }
 
@@ -178,11 +198,11 @@ impl FlightRegistry {
 
     pub(super) fn load(&self, key: &ChallengeKey, now: Instant) -> Option<BearerToken> {
         let mut state = self.state();
-        let generation = state.generations.get(key).copied().unwrap_or_default();
+        let generation = state.generations.get(key);
         let valid = state
             .cache
             .get(key)
-            .is_some_and(|entry| entry.generation == generation && entry.expires_at > now);
+            .is_some_and(|entry| Some(&entry.generation) == generation && entry.expires_at > now);
         if valid {
             return state.cache.get(key).map(|entry| entry.token.clone());
         }
@@ -193,11 +213,11 @@ impl FlightRegistry {
     pub(super) fn load_last(&self, now: Instant) -> Option<BearerToken> {
         let mut state = self.state();
         let key = state.last_key.clone()?;
-        let generation = state.generations.get(&key).copied().unwrap_or_default();
+        let generation = state.generations.get(&key);
         let valid = state
             .cache
             .get(&key)
-            .is_some_and(|entry| entry.generation == generation && entry.expires_at > now);
+            .is_some_and(|entry| Some(&entry.generation) == generation && entry.expires_at > now);
         if valid {
             return state.cache.get(&key).map(|entry| entry.token.clone());
         }
@@ -207,7 +227,7 @@ impl FlightRegistry {
 
     pub(super) fn acquire(&self, key: ChallengeKey) -> Acquire {
         let mut state = self.state();
-        let generation = *state.generations.entry(key.clone()).or_default();
+        let generation = state.generations.entry(key.clone()).or_default().clone();
         if let Some(flight) = state.flights.get(&key) {
             return Acquire::Waiter(FlightWaiter {
                 flight: SharedArc::clone(flight),
@@ -227,13 +247,13 @@ impl FlightRegistry {
     pub(super) fn store_if_current(
         &self,
         key: ChallengeKey,
-        generation: u64,
+        generation: Generation,
         token: BearerToken,
         expires_at: Instant,
     ) -> bool {
         let mut state = self.state();
-        let current_generation = state.generations.get(&key).copied().unwrap_or_default();
-        if current_generation != generation {
+        let current_generation = state.generations.get(&key);
+        if current_generation != Some(&generation) {
             return false;
         }
         state.cache.insert(
@@ -251,8 +271,7 @@ impl FlightRegistry {
     pub(super) fn invalidate(&self, key: ChallengeKey) {
         let flight = {
             let mut state = self.state();
-            let generation = state.generations.entry(key.clone()).or_default();
-            *generation = generation.saturating_add(1);
+            state.generations.remove(&key);
             state.cache.remove(&key);
             state.flights.remove(&key)
         };
@@ -264,7 +283,7 @@ impl FlightRegistry {
     fn finish(
         &self,
         key: ChallengeKey,
-        generation: u64,
+        generation: &Generation,
         flight: &SharedArc<Flight>,
         outcome: FlightOutcome,
     ) {
@@ -274,8 +293,7 @@ impl FlightRegistry {
                 .flights
                 .get(&key)
                 .is_some_and(|current| SharedArc::ptr_eq(current, flight));
-            let same_generation =
-                state.generations.get(&key).copied().unwrap_or_default() == generation;
+            let same_generation = state.generations.get(&key) == Some(generation);
             same_flight && same_generation && state.flights.remove(&key).is_some()
         };
         if remove || flight.outcome().is_none() {
@@ -297,13 +315,13 @@ impl FlightWaiter {
 pub(super) struct LeaderGuard {
     registry: FlightRegistry,
     key: Option<ChallengeKey>,
-    generation: u64,
+    generation: Generation,
     flight: SharedArc<Flight>,
 }
 
 impl LeaderGuard {
-    pub(super) fn generation(&self) -> u64 {
-        self.generation
+    pub(super) fn generation(&self) -> Generation {
+        self.generation.clone()
     }
 
     pub(super) fn finish(mut self, outcome: FlightOutcome) {
@@ -315,7 +333,7 @@ impl LeaderGuard {
             return;
         };
         self.registry
-            .finish(key, self.generation, &self.flight, outcome);
+            .finish(key, &self.generation, &self.flight, outcome);
     }
 }
 
@@ -365,7 +383,7 @@ impl LoomTestRegistry {
 
     pub fn advance(&self, ticks: u64) {
         let mut tick = self.tick.lock().unwrap();
-        *tick += ticks;
+        *tick = tick.checked_add(ticks).expect("测试时钟");
     }
 
     pub fn load(&self) -> Option<BearerToken> {
@@ -374,15 +392,17 @@ impl LoomTestRegistry {
 
     fn now(&self) -> Instant {
         let tick = *self.tick.lock().unwrap();
-        self.base + std::time::Duration::from_millis(tick)
+        self.base.checked_add(Duration::from_millis(tick)).unwrap()
     }
 
-    fn store(&self, generation: u64, token: &str, ttl_ticks: u64) -> bool {
+    fn store(&self, generation: Generation, token: &str, ttl_ticks: u64) -> bool {
         self.registry.store_if_current(
             self.key.clone(),
             generation,
             BearerToken::parse(token).unwrap(),
-            self.now() + std::time::Duration::from_millis(ttl_ticks),
+            self.now()
+                .checked_add(Duration::from_millis(ttl_ticks))
+                .unwrap(),
         )
     }
 }
@@ -402,8 +422,8 @@ pub struct LoomTestLeader {
 
 #[cfg(nixcache_loom)]
 impl LoomTestLeader {
-    pub fn generation(&self) -> u64 {
-        self.leader.generation
+    pub fn generation(&self) -> Generation {
+        self.leader.generation()
     }
 
     pub fn store(&self, registry: &LoomTestRegistry, token: &str, ttl_ticks: u64) -> bool {
@@ -441,9 +461,9 @@ mod tests {
         registry.invalidate(key.clone());
         assert!(!registry.store_if_current(
             key,
-            leader.generation,
+            leader.generation(),
             BearerToken::parse("old").unwrap(),
-            now + Duration::from_secs(300),
+            now.checked_add(Duration::from_secs(300)).unwrap(),
         ));
         leader.finish(FlightOutcome::Succeeded);
     }
@@ -453,9 +473,12 @@ mod tests {
         let registry = FlightRegistry::new();
         let key = key("pull");
         let now = Instant::now();
+        let Acquire::Leader(leader) = registry.acquire(key.clone()) else {
+            panic!("首次读取")
+        };
         assert!(registry.store_if_current(
             key.clone(),
-            0,
+            leader.generation(),
             BearerToken::parse("expired").unwrap(),
             now,
         ));
@@ -484,12 +507,13 @@ mod tests {
 
     #[test]
     fn cache_entry_carries_generation_and_expiry() {
+        let generation = super::Generation::default();
         let entry = CachedToken {
             token: BearerToken::parse("token").unwrap(),
-            generation: 3,
-            expires_at: Instant::now() + Duration::from_secs(1),
+            generation: generation.clone(),
+            expires_at: Instant::now().checked_add(Duration::from_secs(1)).unwrap(),
         };
-        assert_eq!(entry.generation, 3);
+        assert_eq!(entry.generation, generation);
         assert!(entry.expires_at > Instant::now());
     }
 }

@@ -27,7 +27,7 @@ use crate::{
     transport::OciTransport,
 };
 
-const MAX_TOKEN_RESPONSE_BYTES: u64 = 1024 * 1024;
+const MAX_TOKEN_RESPONSE_BYTES: u64 = 1 << 20;
 
 #[derive(Deserialize)]
 struct TokenResponse {
@@ -138,7 +138,7 @@ impl TokenManager {
         self.get_token_for_key(transport, challenge, key).await
     }
 
-    /// 使当前 challenge 的 token 失效，并只获取递增 generation 的 token。
+    /// 使当前 challenge 的 token 失效，并只获取新一代请求的 token。
     pub async fn refresh_token<T: OciTransport>(
         &self,
         transport: &T,
@@ -295,7 +295,11 @@ impl TokenManager {
             Some(raw) => {
                 let issued_at =
                     timestamp::parse(&raw).ok_or_else(|| invalid(TokenResponseError::IssuedAt))?;
-                (UtcDateTime::now() - issued_at).whole_seconds().max(0) as u64
+                // 允许签发方的时钟略快，未来签发时间按已过零秒计算。
+                let now = UtcDateTime::now().unix_timestamp_nanos();
+                let elapsed = now.saturating_sub(issued_at.unix_timestamp_nanos()).max(0);
+                u64::try_from(elapsed.div_euclid(1_000_000_000))
+                    .map_err(|_| invalid(TokenResponseError::IssuedAt))?
             }
         };
         let lifetime = Duration::from_secs(lifetime_secs.saturating_sub(elapsed_secs).max(1));
@@ -340,7 +344,7 @@ mod tests {
                 .now
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *now += duration;
+            *now = now.checked_add(duration).expect("测试时钟");
         }
     }
 
