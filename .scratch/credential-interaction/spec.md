@@ -2,7 +2,7 @@ Status: ready-for-agent
 
 # 在终端或本机窗口输入凭据，批量解密工作流附件
 
-设计已于 2026-12-31 确认，尚待实施和验收。当前发行版用法见[操作文档](../../docs/operations.md)。设计依据见 [ADR 0040](../../docs/adr/0040-explicit-inputs.md)、[ADR 0044](../../docs/adr/0044-read-secrets-from-terminal.md) 和[终端输入验收记录](../terminal-secret-input/spec.md#comments)。
+设计已于 2026-12-31 确认。源码实现和验收进度见下方记录。当前用法见[操作文档](../../docs/operations.md)。设计依据见 [ADR 0040](../../docs/adr/0040-explicit-inputs.md)、[ADR 0044](../../docs/adr/0044-read-secrets-from-terminal.md) 和[终端输入验收记录](../terminal-secret-input/spec.md#comments)。
 
 ## 使用场景
 
@@ -10,7 +10,7 @@ Status: ready-for-agent
 - 用户在 Linux 或 macOS 桌面上让 AI 分析 GitHub Actions 加密附件。AI 显式允许窗口并等待当前命令结束，用户直接向本机隐藏输入窗口提交备份密码。AI 无需接收密码或附件密钥。
 - 同一轮构建会产生多份同名附件。用户希望一次解锁就能处理整批文件，某份损坏时仍可分析其他成功结果。
 
-以下为拟实施的调用示例。输入目录已解包，输出目录与输入目录分离。使用系统凭据库时以 `--artifact-key-stored` 替换 `--backup` 及其路径。
+以下为调用示例。输入目录已解包，输出目录与输入目录分离。使用系统凭据库时以 `--artifact-key-stored` 替换 `--backup` 及其路径。
 
 ```fish
 # SSH 交互终端
@@ -22,7 +22,7 @@ nixcache artifact decrypt --input-dir ./artifacts --output-dir ./decrypted --bac
 
 ## 交互边界
 
-[当前 macOS 实现](../../crates/nixcache/src/artifact/keys.rs)在标准输入不是终端时自动弹窗。SSH 可能重定向标准输入，本机 AI 也可能持有伪终端。标准输入不能决定用户能在哪里回答。
+[备份密码入口](../../crates/nixcache/src/artifact/keys.rs)只在显式允许时打开窗口。SSH 可能重定向标准输入，本机 AI 也可能持有伪终端。标准输入不能决定用户能在哪里回答。
 
 1. Linux 和 macOS 的登录、临时代理和备份密码共用原生控制终端输入。保留显式令牌管道来源。先关闭并核实回显，再提示输入。保留清理排队输入、首尾空白处理、逐次确认、信号中止和终端恢复要求。
 2. 包装器从 `/dev/tty` 读取分段参数、凭据方式和故障菜单选项。原生代理自行读取一次性令牌。标准输入原样留给用户命令。需要询问却没有控制终端时停止，禁止改读管道。
@@ -81,4 +81,6 @@ Linux 和 macOS 共用 `bash test/test-e2e.sh --terminal`，保留完整测试�
 
 ## Comments
 
-2026-12-31 本地 [17.2.0 验证](../terminal-secret-input/spec.md#comments)使用临时适配脚本，仍需用修复后的仓库脚本复验。原先考虑删除图形输入，因本机 AI 需要等待用户独立输入密码，改为显式选择。
+2026-12-31 本地 [17.2.0 验证](../terminal-secret-input/spec.md#comments)使用临时适配脚本，对应新版的直接复验见下。原先考虑删除图形输入，因本机 AI 需要等待用户独立输入密码，改为显式选择。
+
+2026-12-31 在 Apple Silicon、macOS 27.3.1 本机编译 17.3.0 的隔离工具，直接运行 `bash test/test-e2e.sh --binary <隔离工具> --terminal` 通过。验证了伪终端输入与恢复、管道保留、模拟授权、模拟窗口、报告延迟取密钥、目录解密、个人代理回环及全部 44 项包装器测试。新版未访问真实钥匙串，未进行真实窗口点击测试。Linux 的执行结果独立记录。

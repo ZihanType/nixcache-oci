@@ -132,6 +132,14 @@ nixcache proxy --personal --repo owner/repo --public-key "$trusted_key" --github
 
 让本机 AI 等待用户输入时，可运行 `nixcache artifact decrypt receipt.enc --backup artifact-key.age --allow-dialog --output receipt.json`。在 macOS 系统隐藏窗口或 Linux Zenity 密码窗口直接输入，无需在对话中提供密码。Linux 的 Home Manager 客户端已提供 Zenity，单独使用原生程序时需自行安装。取消、窗口不可用或密码不正确时停止，不切换到终端。对 `--artifact-key-stored` 使用 `--allow-dialog` 允许系统按需授权，不会询问备份密码。文件来源不能使用此选项。
 
+一轮构建有多份附件时，先解包到独立目录。在本机运行以下命令让用户只回答一次隐藏窗口。SSH 终端中去掉 `--allow-dialog` 即可。也可以用 `--artifact-key-stored` 或 `--artifact-key-file` 及其路径替换备份来源。
+
+```fish
+nixcache artifact decrypt --input-dir ./artifacts --output-dir ./private/decrypted --backup artifact-key.age --allow-dialog
+```
+
+目录模式只处理普通 `.enc` 文件，不跟随符号链接。请提供互不包含的真实目录路径。保留子目录并只去掉最后一个后缀，`build/metrics.enc` 和 `publish/metrics.enc` 分别输出到 `build/metrics` 和 `publish/metrics`。单文件省略 `--output` 时原样写入标准输出，批量模式只写文件。新建目录权限为 `0700`，文件为 `0600`。空目录无需解锁且会报错。批量只在进程内复用密钥，逐份验证。已有目标不覆盖，损坏或写入失败时保留其他成功结果，最终返回非零。修复后仅重试失败文件，或改用新的空输出目录。分析结束后自行清理明文，勿提交或上传。
+
 SSH 验证用 `nixcache artifact decrypt --artifact-key-stored --non-interactive receipt.enc --output receipt.json`。只查询独立保存的本机附件密钥。禁止同时指定 `--backup`，也不会改读环境中的 CI 密钥。系统不能保证静默访问、需要授权或密钥不匹配时，命令失败且不创建输出。解密结果含私有信息，请在受保护的临时目录使用。
 
 成功时平台观测另列本机登记范围核实耗时 `scopeMs` 和闭包查询耗时 `closureMs`，缺少观测时标为未知。两项均已包含在从 Nix 退出至本机签发回执的 `finishMs` 中。

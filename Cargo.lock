@@ -1633,7 +1633,7 @@ dependencies = [
 
 [[package]]
 name = "nixcache"
-version = "17.2.0"
+version = "17.3.0"
 dependencies = [
  "age",
  "arc-swap",

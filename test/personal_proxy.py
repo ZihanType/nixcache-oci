@@ -5,8 +5,6 @@ from http.client import HTTPConnection, IncompleteRead, RemoteDisconnected
 import json
 import os
 from pathlib import Path
-import pty
-import select
 import signal
 import socket
 import subprocess
@@ -24,32 +22,10 @@ def free_port():
 
 
 def login(cli, reader, pat, success):
-    # 登录读取控制终端，使用独立伪终端，不接触运行测试的真实终端。
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.execve(cli.binary, cli(reader, "auth", "login"), reader)
-    output = b""
-    try:
-        while "：".encode() not in output:
-            assert select.select([fd], [], [], 10)[0]
-            data = os.read(fd, 1024)
-            assert data and pat.strip().encode() not in output, output
-            output += data
-        assert "GHCR 只读 PAT".encode() in output
-        os.write(fd, (pat + "\n").encode())
-        while select.select([fd], [], [], 10)[0]:
-            try:
-                data = os.read(fd, 1024)
-            except OSError:
-                break
-            if not data:
-                break
-            output += data
-        assert pat.strip().encode() not in output
-    finally:
-        os.close(fd)
-        _, status = os.waitpid(pid, 0)
-    assert (status == 0) == success
+    with terminal(cli(reader, "auth", "login"), reader) as tty:
+        tty.prompt(PROMPT)
+        tty.send((pat + "\n").encode())
+        assert pat.strip().encode() not in tty.finish(0 if success else 1)
 
 
 @contextmanager

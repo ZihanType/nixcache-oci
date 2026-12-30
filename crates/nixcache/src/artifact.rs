@@ -1,5 +1,6 @@
 //! 公开 CI 只传输密文，认证通过并核对来源后才能向发布任务交付明文。
 use error2::prelude::*;
+mod batch;
 mod interaction;
 mod keys;
 
@@ -16,7 +17,7 @@ use std::{
 use age::{DecryptError, EncryptError};
 use base64::DecodeError;
 use clap::{Subcommand, ValueEnum};
-pub use interaction::KeyOptions;
+pub use interaction::{Destination, KeyOptions};
 use nixcache_core::{
     BuildRound, Repository, RunAttempt, RunId, SystemArch,
     json::{JsonError, from_slice},
@@ -25,6 +26,7 @@ use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
     rand::{SecureRandom, SystemRandom},
 };
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use serde_json::to_vec;
 use zeroize::Zeroizing;
@@ -65,6 +67,24 @@ pub enum ArtifactError {
     #[error2(display("{source}"))]
     Encode {
         source: serde_json::Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("目录或文件操作失败（{source}）"))]
+    Directory { source: Errno, backtrace: Backtrace },
+    #[error2(display("输入和输出目录不能相同或相互包含"))]
+    Overlap { backtrace: Backtrace },
+    #[error2(display("附件路径无效或已变化"))]
+    InvalidPath { backtrace: Backtrace },
+    #[error2(display("未找到可解密的 .enc 文件"))]
+    EmptyBatch { backtrace: Backtrace },
+    #[error2(display("处理 {path:?} 失败（{source}）"))]
+    Entry {
+        path: PathBuf,
+        source: Box<ArtifactError>,
+    },
+    #[error2(display("批量解密未全部成功"))]
+    Batch {
+        failures: Vec<ArtifactError>,
         backtrace: Backtrace,
     },
     #[error2(display("缺少附件密钥来源"))]
@@ -191,13 +211,12 @@ pub enum Artifact {
         #[arg(long)]
         publish_to: Option<Repository>,
     },
-    /// 在本机解密附件。未指定输出时写到标准输出
+    /// 解密单个附件或整个目录。单文件未指定输出时写到标准输出
     Decrypt {
-        input: PathBuf,
+        #[command(flatten)]
+        paths: Destination,
         #[command(flatten)]
         options: KeyOptions,
-        #[arg(long)]
-        output: Option<PathBuf>,
     },
     /// CI 在上传前加密文件
     Seal {
@@ -710,9 +729,12 @@ pub async fn run(command: Artifact, ctx: &Inputs) -> Result<()> {
             .attach()
         }
         Artifact::Decrypt {
-            input,
+            paths: Destination::Directory { input, output },
             options,
-            output,
+        } => batch::decrypt(&input, &output, &options).attach(),
+        Artifact::Decrypt {
+            paths: Destination::Single { input, output },
+            options,
         } => {
             let mut bytes = Zeroizing::new(fs::read(input).context(artifact_error::Io2)?);
             let key = keys::local(&options).attach()?;

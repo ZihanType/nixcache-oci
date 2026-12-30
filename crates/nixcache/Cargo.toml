@@ -1,6 +1,6 @@
 [package]
 name = "nixcache"
-version = "17.2.0"
+version = "17.3.0"
 edition = "2024"
 
 [features]
@@ -12,7 +12,7 @@ num-rational = { workspace = true, features = ["num-bigint"] }
 num-traits = { workspace = true }
 age = { workspace = true }
 nix = { workspace = true, features = ["signal", "poll"] }
-rustix = { workspace = true, features = ["std", "termios"] }
+rustix = { workspace = true, features = ["std", "termios", "fs"] }
 zeroize = { workspace = true, features = ["alloc"] }
 nixcache-ghcr = { workspace = true }
 arc-swap = { workspace = true }

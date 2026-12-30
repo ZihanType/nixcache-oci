@@ -20,6 +20,11 @@ if [[ -z $binary ]]; then
   trap 'rm -f "$binary" && rmdir "$tool_dir"' EXIT
 fi
 [[ $("$binary" --version) == *test-ghcr* ]]
+check_terminal() {
+  python3 test/terminal_input.py "$binary"
+  python3 test/cache-e2e.py "$binary" --personal
+  python3 nix/tests/cache-control.py
+}
 check_build() {
   for suite in build-notifications streaming stream-faults stream-pressure capture-query capture-order stream-proofs capture-siblings; do
     python3 test/cache-e2e.py "$binary" "--$suite"
@@ -27,9 +32,7 @@ check_build() {
 }
 case ${1:-} in
   --terminal)
-    python3 test/terminal_input.py "$binary"
-    python3 test/cache-e2e.py "$binary" --personal
-    python3 nix/tests/cache-control.py
+    check_terminal
     exit 0 ;;
   --rebuild|--isolation|--retention|--publication|--personal)
     python3 test/cache-e2e.py "$binary" "$1"
@@ -40,14 +43,17 @@ case ${1:-} in
   --ghcr-snapshot|'') ;;
   *) echo "未知的回环测试组" >&2; exit 2 ;;
 esac
-python3 test/terminal_input.py "$binary"
+if [[ ${1:-} == --ghcr-snapshot ]]; then
+  python3 test/terminal_input.py "$binary"
+else
+  check_terminal
+fi
 bash test/test-ghcr-config.sh "$binary"
 python3 test/cache-e2e.py "$binary" --package-only
 python3 test/cache-e2e.py "$binary" --ghcr-snapshot
 if [[ ${1:-} == --ghcr-snapshot ]]; then
   exit 0
 fi
-python3 test/cache-e2e.py "$binary" --personal
 check_build
 python3 test/cache-e2e.py "$binary" --publication
 python3 test/cache-e2e.py "$binary" --retention

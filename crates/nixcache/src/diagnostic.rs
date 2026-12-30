@@ -21,7 +21,8 @@ use tracing::{
 use tracing_subscriber::{Layer, Registry, layer::Context};
 
 use crate::{
-    inventory::InventoryError, metrics::MetricsError, server::ProxyError, workflow::WorkflowError,
+    artifact::ArtifactError, inventory::InventoryError, metrics::MetricsError, server::ProxyError,
+    workflow::WorkflowError,
 };
 
 /// 每个独立失败保留自己的 error2 传播链。标准库的 source() 还可能包含外部库的深层来源。
@@ -46,6 +47,11 @@ pub fn messages(error: &(impl Error2 + 'static)) -> Vec<String> {
         if let Some(CoreError::Validation { source, .. }) = cause.downcast_ref::<CoreError>() {
             for item in source.errors() {
                 messages.extend(self::messages(item));
+            }
+        }
+        if let Some(ArtifactError::Batch { failures, .. }) = cause.downcast_ref::<ArtifactError>() {
+            for failure in failures {
+                messages.extend(self::messages(failure));
             }
         }
         if let Some(ProxyError::Multiple { value, .. }) = cause

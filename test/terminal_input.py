@@ -71,13 +71,15 @@ class Session:
 
     def finish(self, code):
         deadline = monotonic() + 30
-        while select.select([self.master], [], [], 0.02)[0] or self.process.poll() is None:
+        while True:
             assert monotonic() < deadline, "终端操作超时"
-            if select.select([self.master], [], [], 0)[0]:
+            if select.select([self.master], [], [], 0.02)[0]:
                 data = self.read()
                 if not data:
                     break
                 assert not data.strip(b"\r\n"), "终端回显了输入"
+            elif self.process.poll() is not None:
+                break
         assert self.process.wait(timeout=5) == 0, "控制终端或恢复检查失败"
         self.status.seek(0)
         _, actual = self.status.read().splitlines()
@@ -352,6 +354,87 @@ esac
     run(*report, *source, window)
     assert calls.read_text() == "dialog\n"
     run(*report, stored, silent)
+    assert calls.read_text().splitlines().count("lookup") == 1
+
+
+    incoming, outgoing = root / "encrypted", root / "private/decrypted"
+    incoming.mkdir()
+    directory = ["artifact", "decrypt", "--input-dir", incoming, "--output-dir", outgoing]
+    for extra in (["--input-dir", incoming], ["--output-dir", outgoing], directory[2:] + [sealed],
+                  directory[2:] + ["--output", plain], directory[2:] + ["--input-dir", incoming]):
+        run("artifact", "decrypt", *extra, stored, code=2)
+        assert not calls.read_text()
+    (incoming / "ignored.txt").write_text("not encrypted")
+    (incoming / "link.enc").symlink_to(sealed)
+    (incoming / "cycle").symlink_to(incoming)
+    run(*directory, stored, code=1)
+    assert not calls.read_text() and not outgoing.exists()
+    for stage in ("build", "publish"):
+        folder = incoming / stage
+        folder.mkdir()
+        shutil.copyfile(sealed, folder / "metrics.enc")
+    shutil.copyfile(sealed, incoming / "repeat.enc.enc")
+    alias = root / "alias"
+    alias.symlink_to(incoming)
+    for source_dir, target in ((incoming, incoming), (incoming, root), (incoming, incoming / "nested"),
+                               (incoming, incoming / "build/.."), (alias, outgoing), (incoming, alias)):
+        run("artifact", "decrypt", "--input-dir", source_dir, "--output-dir", target, stored, code=1)
+        assert not calls.read_text() and not outgoing.exists()
+    for value in ("unique-secret-wrong\n", ""):
+        answer.write_text(value)
+        run(*directory, *source, window, code=1)
+        assert not outgoing.exists() and calls.read_text() == "dialog\n"
+    answer.write_text(password + "\n")
+    (root / "denied").touch()
+    run(*directory, stored, code=1)
+    assert not outgoing.exists() and calls.read_text().splitlines().count("lookup") == 1
+    (root / "denied").unlink()
+    with terminal([*command, *directory, *source], env) as tty:
+        tty.prompt("请输入加密备份密码：")
+        tty.send((password + "\n").encode())
+        tty.finish(0)
+    assert outgoing.parent.stat().st_mode & 0o777 == 0o700
+    expected = {"build/metrics", "publish/metrics", "repeat.enc"}
+    assert {str(p.relative_to(outgoing)) for p in outgoing.rglob("*") if p.is_file()} == expected
+    for relative in expected:
+        file = outgoing / relative
+        assert file.read_bytes() == original.read_bytes()
+        assert file.stat().st_mode & 0o777 == 0o600 and file.parent.stat().st_mode & 0o777 == 0o700
+
+    # 同批有旧目标、无效映射、损坏密文和越界链接，必须保留独立成功。
+    (outgoing / "build/metrics").write_bytes(b"old")
+    (incoming / "broken.enc").write_bytes(b"damaged")
+    for invalid in (".enc", "..enc", "...enc"):
+        shutil.copyfile(sealed, incoming / invalid)
+    (incoming / "forbidden").mkdir()
+    shutil.copyfile(sealed, incoming / "forbidden/outside.enc")
+    (outgoing / "forbidden").symlink_to(root)
+    (outgoing / "redirect").symlink_to(plain)
+    shutil.copyfile(sealed, incoming / "redirect.enc")
+    shutil.copyfile(sealed, incoming / "good.enc")
+    result = run(*directory, *source, window, code=1)
+    assert calls.read_text() == "dialog\n" and not result.stdout
+    for path in (b"build/metrics.enc", b"broken.enc", b"forbidden/outside.enc", b"redirect.enc", b"...enc"):
+        assert path in result.stderr, path
+    assert (outgoing / "good").read_bytes() == original.read_bytes()
+    assert (outgoing / "build/metrics").read_bytes() == b"old"
+    assert not (root / "outside").exists() and not (outgoing / "broken").exists()
+    assert (outgoing / "redirect").is_symlink() and not list(outgoing.rglob(".nixcache-*"))
+
+    # 提示出现时已经扫描完毕。替换输入、输出子目录都不能绕过符号链接检查。
+    (incoming / "late").mkdir()
+    shutil.copyfile(sealed, incoming / "late/new.enc")
+    with terminal([*command, *directory, *source], env) as tty:
+        tty.prompt("请输入加密备份密码：")
+        (incoming / "good.enc").unlink()
+        (incoming / "good.enc").symlink_to(sealed)
+        (outgoing / "late").symlink_to(root)
+        tty.send((password + "\n").encode())
+        failure = tty.finish(1)
+        assert b"good.enc" in failure and b"late/new.enc" in failure
+    assert not (root / "new").exists()
+    result = run(*directory, stored, code=1, public=True)
+    assert not result.stdout and b"broken.enc" not in result.stderr
     assert calls.read_text().splitlines().count("lookup") == 1
 
 
