@@ -9,7 +9,7 @@ ring = { workspace = true, features = ["alloc"] }
 serde = { workspace = true, features = ["std", "derive"] }
 time = { workspace = true, features = ["std", "parsing"] }
 strum = { workspace = true, features = ["std", "derive"] }
-thiserror = { workspace = true, features = ["std"] }
+error2 = { workspace = true, features = ["derive"] }
 sha2 = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
 

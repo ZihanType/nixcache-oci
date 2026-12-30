@@ -156,10 +156,9 @@ async fn index_commit_waits_for_the_new_ledger_without_rewriting_the_tag() {
 
     // 一直读到旧版本时必须报错，不能让回收流程继续删除归档。
     transport.add_route("GET", "/manifests/cache-index", stale);
-    assert!(matches!(
-        indexes.commit_prepared(&current).await,
-        Err(OciError::IndexNotVisible { actual:Some(actual), .. }) if &actual == previous.digest()
-    ));
+    assert!(
+        matches!(indexes.commit_prepared(&current).await, Err(OciError::IndexNotVisible { actual:Some(actual), .. }) if &actual == previous.digest())
+    );
     assert_eq!(transport.sleep_durations.len(), 4);
     transport.add_route(
         "GET",
@@ -169,8 +168,9 @@ async fn index_commit_waits_for_the_new_ledger_without_rewriting_the_tag() {
             ..Default::default()
         },
     );
-    assert!(matches!(indexes.commit_prepared(&current).await,
-        Err(OciError::IndexNotVisible{actual:None,expected,..}) if &expected==current.digest()));
+    assert!(
+        matches!(indexes.commit_prepared(&current).await, Err(OciError::IndexNotVisible{actual:None,expected,..}) if &expected==current.digest())
+    );
 }
 
 #[tokio::test]
@@ -275,7 +275,7 @@ async fn frozen_index_requires_current_layers_and_preserves_original_bytes() {
         },
     );
     assert!(
-        matches!(indexes.commit_prepared(&frozen).await,Err(OciError::BlobNotFound{digest:d}) if d == *digest)
+        matches!(indexes.commit_prepared(&frozen).await, Err(OciError::BlobNotFound{digest:d}) if d == *digest)
     );
     assert_eq!(before, transport.put_requests.len());
     let wrong = body.replace("global-index-v10", "foreign");

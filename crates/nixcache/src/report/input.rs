@@ -1,4 +1,5 @@
 //! 只下载统计附件。上传报告跨尝试累计，盘点和观测独立记录每轮结果。
+use error2::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fs,
@@ -127,7 +128,7 @@ fn classify(name: &str, kind: Kind) -> Option<(File, RunAttempt)> {
         ("ghcr-storage-report", Kind::Uploads | Kind::Overview) => File::Inventory,
         _ => return None,
     };
-    let attempt = number.parse::<RunAttempt>().ok()?;
+    let attempt = number.parse::<RunAttempt>().attach().ok()?;
     (number == attempt.to_string()).then_some((file, attempt))
 }
 
@@ -275,7 +276,7 @@ pub(super) fn parse(
             let UploadReport {
                 measured_at,
                 uploads: Uploads { bytes, complete },
-            } = from_slice(bytes)?;
+            } = from_slice(bytes).attach()?;
             (measured_at, Record::Uploads { bytes, complete })
         }
         File::Inventory => {
@@ -286,7 +287,7 @@ pub(super) fn parse(
                         total_bytes,
                         complete,
                     },
-            } = from_slice(bytes)?;
+            } = from_slice(bytes).attach()?;
             (
                 measured_at,
                 Record::Inventory {
@@ -295,7 +296,11 @@ pub(super) fn parse(
                 },
             )
         }
-        File::Observation => return from_slice::<SampleReport>(bytes)?.into_row(run, attempt),
+        File::Observation => {
+            return from_slice::<SampleReport>(bytes)
+                .attach()?
+                .into_row(run, attempt);
+        }
     };
     Ok(Row {
         at,
@@ -330,7 +335,7 @@ pub(super) async fn actions(
             });
             break;
         }
-        let items = match from_slice::<Page>(&output.stdout) {
+        let items = match from_slice::<Page>(&output.stdout).attach() {
             Ok(page) => page.artifacts,
             Err(e) => {
                 issues.push(Issue::Listing {

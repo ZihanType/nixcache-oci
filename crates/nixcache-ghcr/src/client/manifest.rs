@@ -1,10 +1,12 @@
 use crate::error::{DescriptorError, PaginationError};
+use error2::prelude::*;
+use nixcache_core::json::json_error;
 use nixcache_core::widen;
 use std::{str::from_utf8, time::Duration};
 
 use bytes::Bytes;
 use http::{HeaderValue, StatusCode};
-use nixcache_core::json::{JsonError, from_slice, from_str};
+use nixcache_core::json::{from_slice, from_str};
 use serde::{Deserialize, Deserializer};
 use tracing::info;
 
@@ -86,7 +88,7 @@ pub(super) struct ManifestUpload {
 
 impl ManifestUpload {
     pub(super) fn encode(image: OciImageManifest) -> Result<Self, OciError> {
-        let body = image.to_json_string().map_err(JsonError::Encode)?;
+        let body = image.to_json_string().context(json_error::Encode2)?;
         Ok(Self {
             image,
             raw: RawManifest::new(body),
@@ -94,7 +96,7 @@ impl ManifestUpload {
     }
 
     pub(super) fn canonical(image: OciImageManifest) -> Result<Self, OciError> {
-        let body = image.canonical_json().map_err(JsonError::Encode)?;
+        let body = image.canonical_json().context(json_error::Encode2)?;
         Ok(Self {
             image,
             raw: RawManifest::new(body),
@@ -102,7 +104,7 @@ impl ManifestUpload {
     }
 
     pub(super) fn parse(body: String) -> Result<Self, OciError> {
-        let image = from_str(&body)?;
+        let image = from_str(&body).attach()?;
         Ok(Self {
             image,
             raw: RawManifest::new(body),
@@ -494,7 +496,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         let Some(raw) = self.get_with_digest(reference).await? else {
             return Ok(None);
         };
-        let manifest = from_str::<OciArtifactManifest>(raw.body())?;
+        let manifest = from_str::<OciArtifactManifest>(raw.body()).attach()?;
         manifest.validate_for(self.client.limits(), reference.as_str())?;
         Ok(Some(FetchedOciArtifact { manifest, raw }))
     }

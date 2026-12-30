@@ -1,5 +1,6 @@
 use crate::error::DeletionError;
-use nixcache_core::json::JsonError;
+use error2::prelude::*;
+use nixcache_core::json::json_error;
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
 use serde::Serialize;
@@ -133,7 +134,7 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
         let confirmation = if versions_by_id.is_empty() || marker_only {
             None
         } else {
-            let scope = to_vec(&(&package, &versions_by_id)).map_err(JsonError::Encode)?;
+            let scope = to_vec(&(&package, &versions_by_id)).context(json_error::Encode2)?;
             Some(DeletionConfirmation(ContentDigest::from_bytes(&scope)))
         };
         Ok(PackageDeletionPreview {

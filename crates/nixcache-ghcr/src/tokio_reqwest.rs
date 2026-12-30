@@ -521,10 +521,9 @@ mod tests {
             .await
             .unwrap_err();
         let error = super::map_reqwest_error(error);
-        assert!(matches!(
-            &error,
-            TransportError::Timeout { source } if source.is_timeout() && source.url().is_none()
-        ));
+        assert!(
+            matches!(&error, TransportError::Timeout { source } if source.is_timeout() && source.url().is_none())
+        );
         assert!(!format!("{error:?}").contains("signature=private"));
     }
 

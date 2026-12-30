@@ -1,5 +1,6 @@
 //! 使用已有的 Nix 缓存签名密钥签署独立路径绑定，私钥内容不进入回执或错误信息。
 use base64::{Engine, engine::general_purpose::STANDARD};
+use error2::prelude::*;
 use nixcache_core::{NixSignature, PublicKey};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::path::Path;
@@ -39,7 +40,7 @@ impl PathSigner {
         let public_key = format!("{name}:{}", STANDARD.encode(pair.public_key().as_ref()));
         Ok(Self {
             pair,
-            public_key: public_key.parse()?,
+            public_key: public_key.parse().attach()?,
         })
     }
 

@@ -1,3 +1,4 @@
+use error2::Error2;
 use std::collections::HashMap;
 
 use nixcache_core::{
@@ -108,11 +109,14 @@ fn narinfo_validates_fields_before_building_metadata() {
     }
     assert!(matches!(
         NarInfo::parse(&format!("{valid}NarSize: 20\n")),
-        Err(NarInfoParseError::DuplicateField(NarInfoField::NarSize))
+        Err(NarInfoParseError::DuplicateField {
+            field: NarInfoField::NarSize,
+            ..
+        })
     ));
     assert!(matches!(
         NarInfo::parse("StorePath /nix/store/foo"),
-        Err(NarInfoParseError::MalformedLine(_))
+        Err(NarInfoParseError::MalformedLine { .. })
     ));
 }
 
@@ -250,13 +254,21 @@ fn independent_validation_errors_keep_all_paths_and_limits() {
         ]),
     )
     .unwrap();
-    let Err(CoreError::Validation(errors)) = payload.validate_for(id, &Limits) else {
+    let Err(CoreError::Validation { source: errors, .. }) = payload.validate_for(id, &Limits)
+    else {
         panic!("两条路径及分片总数均应超出限制");
     };
     assert_eq!(errors.errors().len(), 3);
+    for error in errors.errors() {
+        assert!(
+            error
+                .backtrace()
+                .error_message()
+                .contains("nixcache-core/src/types.rs:")
+        );
+    }
     for name in ["one", "two"] {
-        assert!(errors.errors().iter().any(|error| matches!(error,
-            CoreError::LimitExceeded { target: LimitTarget::NarSize(path), limit: 10, actual: 20 }
+        assert!(errors.errors().iter().any(|error| matches!(error, CoreError::LimitExceeded { target: LimitTarget::NarSize(path), limit: 10, actual: 20, .. }
             if path.ends_with(name))));
         assert!(errors.to_string().contains(name));
     }

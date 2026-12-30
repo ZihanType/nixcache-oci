@@ -309,8 +309,9 @@ mod tests {
         let root = tempdir().unwrap();
         let uid = root.path().metadata().unwrap().uid();
         let wrong = uid ^ 1;
-        assert!(matches!(private(root.path(), wrong),
-            Err(PartialError::Owner { expected, actual }) if expected == wrong && actual == uid));
+        assert!(
+            matches!(private(root.path(), wrong), Err(PartialError::Owner { expected, actual }) if expected == wrong && actual == uid)
+        );
         let link = root.path().join("link");
         symlink(root.path(), &link).unwrap();
         assert!(matches!(

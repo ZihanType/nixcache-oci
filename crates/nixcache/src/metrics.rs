@@ -1,4 +1,5 @@
 //! 上传以每次 HTTP 请求实际发送的正文计量，失败尝试和重试分别统计。
+use error2::prelude::*;
 use nixcache_core::Repository;
 use nixcache_core::{
     RunAttempt, SystemArch,
@@ -225,7 +226,7 @@ fn journal(
             continue;
         }
         let line = index.saturating_add(1);
-        let event = match from_slice::<Event>(raw) {
+        let event = match from_slice::<Event>(raw).attach() {
             Ok(event) => event,
             Err(source) => {
                 issues.push(Problem::Record { line, source });
@@ -345,7 +346,7 @@ fn expected_sources(
     };
     match fs::read(path) {
         Err(e) => fail(path, e.into()),
-        Ok(bytes) => match from_slice::<BTreeMap<String, String>>(&bytes) {
+        Ok(bytes) => match from_slice::<BTreeMap<String, String>>(&bytes).attach() {
             Err(e) => fail(path, Problem::Expected(e)),
             Ok(entries) => {
                 for (key, label) in entries {
@@ -363,7 +364,7 @@ fn expected_sources(
     match fs::read(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => fail(&path, e.into()),
-        Ok(data) => match from_slice::<Vec<String>>(&data) {
+        Ok(data) => match from_slice::<Vec<String>>(&data).attach() {
             Err(e) => fail(&path, Problem::Expected(e)),
             Ok(labels) => {
                 for label in labels {
@@ -600,7 +601,7 @@ mod tests {
         ));
         assert!(matches!(
             from_slice::<RequestId>(br#""bad/id""#),
-            Err(JsonError::Schema(_))
+            Err(JsonError::Schema { .. })
         ));
     }
 

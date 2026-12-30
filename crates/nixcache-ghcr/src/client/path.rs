@@ -1,12 +1,13 @@
 //! 受控清单只描述一条私有路径。根据同一份 narinfo 重建清单，可离线核对索引中的身份。
 use crate::error::DescriptorError;
+use error2::prelude::*;
 use nixcache_core::widen;
 use std::{collections::BTreeSet, slice::from_ref};
 
 use nixcache_core::json::from_str;
 use nixcache_core::{
-    CoreError, IndexEntry, IndexEntryFields, NarDigest, NarInfo, NixSignature, PathManifest,
-    PublicKey, StoreHash, StorePath, Timestamp, metadata::verified_content,
+    IndexEntry, IndexEntryFields, NarDigest, NarInfo, NixSignature, PathManifest, PublicKey,
+    StoreHash, StorePath, Timestamp, error::core_error, metadata::verified_content,
     signature::verify_signature,
 };
 use serde::Deserialize;
@@ -224,6 +225,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
             annotations: Option<Hints>,
         }
         let notes = from_str::<Envelope>(raw.body())
+            .attach()
             .ok()
             .and_then(|m| m.annotations);
         let info = notes.as_ref().and_then(|n| n.narinfo.as_deref());
@@ -236,7 +238,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         let mut hashes = BTreeSet::new();
         for name in tags {
             if let Some((hash, _)) = name.as_str()[PATH_PREFIX.len()..].split_once('-')
-                && let Ok(hash) = StoreHash::parse(hash)
+                && let Ok(hash) = StoreHash::parse(hash).attach()
             {
                 hashes.insert(hash);
             }
@@ -244,7 +246,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         if let Some(info) = info {
             for line in info.lines() {
                 if let Some(path) = line.trim().strip_prefix("StorePath:")
-                    && let Ok(path) = StorePath::parse(path.trim())
+                    && let Ok(path) = StorePath::parse(path.trim()).attach()
                 {
                     hashes.insert(path.hash().clone());
                 }
@@ -268,12 +270,12 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
                 limit,
             });
         }
-        let manifest: OciImageManifest = from_str(raw.body())?;
+        let manifest: OciImageManifest = from_str(raw.body()).attach()?;
         manifest.validate_for(self.client.limits(), ManagedKind::Path.as_str())?;
         let [layer] = manifest.layers() else {
             return Err(OciError::from(DescriptorError::PathLayer));
         };
-        let digest = NarDigest::parse(layer.digest.as_str())?;
+        let digest = NarDigest::parse(layer.digest.as_str()).attach()?;
         let notes = manifest
             .annotations()
             .ok_or_else(|| OciError::from(DescriptorError::NoAnnotations))?;
@@ -283,7 +285,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         let binding = notes
             .get(BINDING)
             .ok_or_else(|| OciError::from(DescriptorError::NoBinding))?;
-        let info = NarInfo::parse(text).map_err(CoreError::from)?;
+        let info = NarInfo::parse(text).context(core_error::NarInfoParse2)?;
         let name = info.store_path.name().to_owned();
         let (narinfo_meta, nar_size) = info.into_meta();
         let entry = IndexEntry::try_from(IndexEntryFields {
@@ -291,14 +293,18 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
             narinfo_meta,
             nar_size,
             nar_digest: digest,
-            manifest: Some(PathManifest::try_new(
-                NarDigest::parse(raw.digest().as_str())?,
-                binding.clone(),
-            )?),
-            added: Timestamp::seconds(UtcDateTime::now())?,
+            manifest: Some(
+                PathManifest::try_new(
+                    NarDigest::parse(raw.digest().as_str()).attach()?,
+                    binding.clone(),
+                )
+                .attach()?,
+            ),
+            added: Timestamp::seconds(UtcDateTime::now()).attach()?,
             system: None,
             origin: None,
-        })?;
+        })
+        .attach()?;
         // 用唯一的规范清单对照原始字节摘要，连同管理标记、空配置、唯一层和末尾换行一起核对。
         Ok((self.verify(&entry, key)?, entry))
     }
@@ -332,7 +338,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         key: &PublicKey,
         sign: impl FnOnce(&str) -> NixSignature,
     ) -> Result<(), OciError> {
-        entry.validate_structure()?;
+        entry.validate_structure().attach()?;
         let (hash, _) = verified_content(entry, key)
             .ok_or_else(|| OciError::from(DescriptorError::Signature))?;
         let tag = tag(&hash, &entry.nar_digest);
@@ -370,7 +376,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         {
             return Err(DescriptorError::Existing(tag).into());
         }
-        entry.adopt_manifest(stored)?;
+        entry.adopt_manifest(stored).attach()?;
         Ok(())
     }
 }

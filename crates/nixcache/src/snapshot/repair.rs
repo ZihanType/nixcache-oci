@@ -1,4 +1,5 @@
 //! 验收诊断只决定复核范围。用原快照和当前生产索引双重核对写入依据。
+use error2::prelude::*;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -162,7 +163,8 @@ pub(super) async fn confirm(
         diagnostics,
         run,
         RepairSource::Diagnostic(attempt),
-    )?)?
+    )?)
+    .attach()?
     else {
         return Err(WorkflowError::NotRepairable);
     };
@@ -195,7 +197,7 @@ pub(super) async fn confirm(
     let mut current = Production::load(&oci, key, None).await?.into_draft();
     let mut summary = Summary::default();
     let token = identity.digest();
-    let ticket = Retry::try_new(run, identity.round(), attempt, identity.frozen_at())?;
+    let ticket = Retry::try_new(run, identity.round(), attempt, identity.frozen_at()).attach()?;
     if claim_retry && current.ledger.retries.get(token) != Some(&ticket) {
         println!("{}", to_string(&summary)?);
         return Ok(());

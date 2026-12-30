@@ -1,4 +1,5 @@
 use crate::{OciTag, error::DescriptorError};
+use error2::prelude::*;
 use nixcache_core::widen;
 use std::collections::{BTreeMap, HashSet};
 
@@ -89,7 +90,8 @@ impl TryFrom<PlatformFields> for OciPlatform {
     type Error = TypeError;
     fn try_from(fields: PlatformFields) -> Result<Self, Self::Error> {
         let system =
-            SystemArch::from_oci(&fields.os, &fields.architecture, fields.variant.as_deref())?;
+            SystemArch::from_oci(&fields.os, &fields.architecture, fields.variant.as_deref())
+                .attach()?;
         Ok(Self {
             system,
             architecture: fields.architecture,
@@ -265,7 +267,7 @@ impl TryFrom<IndexFields> for OciImageIndex {
                 .annotations
                 .as_ref()
                 .and_then(|annotations| annotations.get("org.nixos.nixcache.system"))
-                .map(|name| SystemArch::parse_strict(name))
+                .map(|name| SystemArch::parse_strict(name).attach())
                 .transpose()?;
             if matches!((platform, annotation), (Some(a), Some(b)) if a != b) {
                 return Err(DescriptorError::Conflict(descriptor.digest.clone()).into());

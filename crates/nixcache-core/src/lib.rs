@@ -126,16 +126,17 @@ pub fn widen(length: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::{core_error, nar_info_parse_error, type_error};
+    use error2::prelude::*;
     use std::collections::{HashMap, HashSet};
 
     use sha2::{Digest, Sha256};
 
     use super::{
         BuildReceipt, CacheQueryResult, CacheSelector, CascadeMode, CoreError, FilterPredicates,
-        IndexEntry, NarDigest, NarInfo, NarInfoParseError, PathOutcome, RECEIPT_VERSION, RunId,
-        SelectionScope, SizeFilter, StoreHash, SystemArch, TimeFilter, TypeError,
-        build_nar_lookup_map, evaluate_cache_query, extract_nar_basename, extract_store_hash,
-        extract_store_hash_str,
+        IndexEntry, NarDigest, NarInfo, PathOutcome, RECEIPT_VERSION, RunId, SelectionScope,
+        SizeFilter, StoreHash, SystemArch, TimeFilter, TypeError, build_nar_lookup_map,
+        evaluate_cache_query, extract_nar_basename, extract_store_hash, extract_store_hash_str,
         fixtures::{fields, origin},
         matches_pattern, timestamp,
     };
@@ -159,12 +160,13 @@ mod tests {
             StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vse"),
             Err(TypeError::StoreHashInvalidChar {
                 char: 'e',
-                index: 31
+                index: 31,
+                ..
             })
         ));
         assert!(matches!(
             StoreHash::parse("short"),
-            Err(TypeError::StoreHashInvalidLength { actual: 5 })
+            Err(TypeError::StoreHashInvalidLength { actual: 5, .. })
         ));
 
         // Valid NarDigest
@@ -476,14 +478,15 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
 
     #[test]
     fn test_core_error_conversions() {
-        let type_err = TypeError::UnknownSystemArch {
+        let type_err = type_error::UnknownSystemArch2 {
             raw: "invalid".to_string(),
-        };
-        let core_type: CoreError = type_err.into();
-        assert!(matches!(core_type, CoreError::Type(_)));
+        }
+        .build();
+        let core_type: CoreError = type_err.context(core_error::Type2);
+        assert!(matches!(core_type, CoreError::Type { .. }));
 
-        let parse_err = NarInfoParseError::EmptyContent;
-        let core_parse: CoreError = parse_err.into();
-        assert!(matches!(core_parse, CoreError::NarInfoParse(_)));
+        let parse_err = nar_info_parse_error::EmptyContent2.build();
+        let core_parse: CoreError = parse_err.context(core_error::NarInfoParse2);
+        assert!(matches!(core_parse, CoreError::NarInfoParse { .. }));
     }
 }

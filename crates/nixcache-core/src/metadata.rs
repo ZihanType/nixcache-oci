@@ -1,11 +1,14 @@
 //! 构建回执、验收重试和私有或官方签名的核实依据。
+use crate::error::core_error;
+use crate::error::entry_error;
+use error2::prelude::*;
 use std::{fmt::Display, num::NonZeroU64, ops::Deref, slice, str::FromStr};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 
 use crate::{
-    BuildRound, Compression, CoreError, EntryError, FrozenAt, IndexEntry, InputHash, NixHash,
-    NixSignature, PublicKey, Repository, RunAttempt, RunId, StoreBasename, StoreHash, StorePath,
+    BuildRound, Compression, CoreError, FrozenAt, IndexEntry, InputHash, NixHash, NixSignature,
+    PublicKey, Repository, RunAttempt, RunId, StoreBasename, StoreHash, StorePath,
     retention::RetryOrigin,
     signature::{OFFICIAL_KEY, fingerprint, verify_signature},
     types::valid_text,
@@ -45,9 +48,9 @@ impl TryFrom<BuildIdentityFields> for BuildIdentity {
             .as_deref()
             .is_some_and(|value| !valid_text(value))
         {
-            return Err(CoreError::InvalidEntry {
-                details: EntryError::SourceRef,
-            });
+            return Err(entry_error::SourceRef2
+                .build()
+                .context(core_error::InvalidEntry2));
         }
         Ok(Self(fields))
     }
@@ -87,7 +90,9 @@ struct RetryMessage {
 impl TryFrom<RetryMessage> for SnapshotRetry {
     type Error = CoreError;
     fn try_from(input: RetryMessage) -> Result<Self, CoreError> {
-        RetryOrigin::try_new(input.run, input.round, input.attempt, input.frozen_at).map(Self)
+        RetryOrigin::try_new(input.run, input.round, input.attempt, input.frozen_at)
+            .attach()
+            .map(Self)
     }
 }
 impl From<SnapshotRetry> for RetryMessage {
@@ -141,9 +146,9 @@ impl TryFrom<OfficialEvidenceFields> for OfficialEvidence {
     type Error = CoreError;
     fn try_from(fields: OfficialEvidenceFields) -> Result<Self, Self::Error> {
         if fields.signature.name() != OFFICIAL_KEY.name() {
-            return Err(CoreError::InvalidEntry {
-                details: EntryError::OfficialSigner,
-            });
+            return Err(entry_error::OfficialSigner2
+                .build()
+                .context(core_error::InvalidEntry2));
         }
         Ok(Self(Box::new(fields)))
     }

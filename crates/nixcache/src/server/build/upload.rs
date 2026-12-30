@@ -1,6 +1,7 @@
 //! 只准备不可变候选。生产入口和账本由汇总各平台回执的独立作业提交。
 use crate::nix::diagnostic::{Decision, Stage};
 use crate::server::ServerCause;
+use error2::prelude::*;
 use nixcache_core::Repository;
 use std::{
     collections::HashMap,
@@ -131,7 +132,8 @@ impl Uploader {
             run_attempt: id.run_attempt,
             runner_id: BuildIdentity::input_hash(format!("{os}\0{arch}\0{name}").as_bytes())
                 .as_str()
-                .try_into()?,
+                .try_into()
+                .attach()?,
             job_id: ctx.job.clone().ok_or(BuildError::MissingIdentity)?,
         };
         check_scheduling(&oci).await?;

@@ -1,3 +1,4 @@
+use error2::prelude::*;
 use nixcache_core::Repository;
 use std::{
     collections::HashSet,
@@ -286,7 +287,7 @@ impl VersionRow {
             .transpose()?;
         Ok(GitHubPackageVersion {
             id: self.id,
-            digest: NarDigest::parse(self.name.as_str())?,
+            digest: NarDigest::parse(self.name.as_str()).attach()?,
             created_at,
             tags: self.metadata.container.tags,
         })
@@ -368,7 +369,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
             if !status.is_success() {
                 return Err(self.handle_status_error(Operation::Read, status));
             }
-            let package: Package = from_slice(&body)?;
+            let package: Package = from_slice(&body).attach()?;
             if package.name != self.package_name.replace("%2F", "/") {
                 return Err(PackageError::Name.into());
             }
@@ -457,7 +458,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
                 .get(&url, self.get_headers(), MAX_GITHUB_API_RESPONSE_BYTES)
                 .await?;
             if status.is_success() {
-                let rows = from_slice(&body)?;
+                let rows = from_slice(&body).attach()?;
                 self.confirm_route(kind)?;
                 return Ok(Some(rows));
             }
@@ -617,7 +618,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
         if !status.is_success() {
             return Err(self.handle_status_error(Operation::CheckVersion(expected.id), status));
         }
-        if from_slice::<VersionRow>(&raw)?.checked()? != *expected {
+        if from_slice::<VersionRow>(&raw).attach()?.checked()? != *expected {
             return Err(PackageError::VersionChanged(expected.id).into());
         }
         Ok(self.delete_package_version_status(expected.id).await? != StatusCode::NOT_FOUND)

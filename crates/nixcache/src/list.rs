@@ -1,7 +1,9 @@
 use crate::display::{Unit, capacity};
+use error2::prelude::*;
 use nixcache_core::Repository;
 use nixcache_core::Timestamp;
-use nixcache_core::{CoreError, IndexError};
+use nixcache_core::error::core_error;
+use nixcache_core::error::index_error;
 use std::{collections::HashMap, env};
 
 use nixcache_core::{CacheQueryResult, SortBy, SortOrder, evaluate_cache_query};
@@ -230,11 +232,13 @@ pub async fn run_list(
     let selector = args.selector.selector(predicates);
     let all_entries = list_index(repo, registry, args.non_interactive, &args.auth, ctx).await?;
 
-    let query_res: CacheQueryResult = evaluate_cache_query(&all_entries, &selector)?;
+    let query_res: CacheQueryResult = evaluate_cache_query(&all_entries, &selector).attach()?;
 
     let total_entries = all_entries.len();
-    let overflow = || CoreError::InvalidIndex {
-        details: IndexError::QueryBytesOverflow,
+    let overflow = || {
+        index_error::QueryBytesOverflow2
+            .build()
+            .context(core_error::InvalidIndex2)
     };
     let total_bytes = query_res
         .matched_bytes()

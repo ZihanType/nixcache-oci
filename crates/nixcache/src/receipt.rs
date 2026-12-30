@@ -1,4 +1,5 @@
 // 只从调用方配置读取信任根。回执中的公钥、索引中的公钥都不能自行授信。
+use error2::prelude::*;
 use nixcache_core::PublicKey;
 use std::{
     collections::{HashMap, HashSet},
@@ -192,7 +193,7 @@ impl Submission {
     pub fn validate(&self, key: &PublicKey) -> Result<(), BuilderError> {
         let r = &self.receipt;
         let c = &self.capture;
-        r.validate_structure()?;
+        r.validate_structure().attach()?;
         // 来源轮次和输入由统一发布结合已选平台逐项核对。
         if r.outcomes.len() != c.paths.len() {
             return Err(BuilderError::Receipt(ReceiptError::OutcomeCount));

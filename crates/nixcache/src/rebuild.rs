@@ -1,4 +1,5 @@
 //! 从包内留存的不可变版本重建。旧生产清单只用于检测并发变化，不读取其中任何层。
+use error2::prelude::*;
 use nixcache_core::PublicKey;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -138,7 +139,8 @@ async fn select(
         oci.repo().clone(),
         oci.authority().into(),
         publication_time(),
-    )?
+    )
+    .attach()?
     .into_draft();
     let damaged = |entry: &IndexEntry| {
         sizes[&entry.nar_digest] != entry.narinfo_meta.file_size.map(|size| size.get())
@@ -288,7 +290,7 @@ fn renew(
     hidden: &HashSet<StoreHash>,
     now: UtcDateTime,
 ) -> Result<(), BuilderError> {
-    let batch = Timestamp::precise(now)?;
+    let batch = Timestamp::precise(now).attach()?;
     ledger.updated = batch.clone();
     ledger.rebuilt_at = Some(batch.clone());
     for (hash, entry) in entries {
@@ -307,7 +309,8 @@ fn renew(
                     .file_size
                     .ok_or(BuilderError::Rebuild(RebuildError::MissingSize))?
                     .get(),
-            )?,
+            )
+            .attach()?,
         );
     }
     ledger.track_publication(batch);
@@ -348,13 +351,16 @@ async fn rebuild(oci: &Registry, ctx: &Inputs) -> Result<(), BuilderError> {
     let hidden = isolated(&entries, &ledger)?;
     let now = publication_time();
     renew(&entries, &mut ledger, &hidden, now)?;
-    let mut root = CacheIndexRoot::for_repository(oci.repo().clone(), oci.authority())?;
+    let mut root = CacheIndexRoot::for_repository(oci.repo().clone(), oci.authority()).attach()?;
     let dirty = entries
         .keys()
         .map(StoreHash::shard_id)
         .collect::<HashSet<_>>();
     write_shards(oci, &mut root, entries, dirty, key.clone(), now).await?;
-    let layer = oci.retention().write_ledger(&ledger.finish()?).await?;
+    let layer = oci
+        .retention()
+        .write_ledger(&ledger.finish().attach()?)
+        .await?;
     let body = oci.indexes().prepare(&root, &layer, now).await?;
     check_private_package(oci).await?;
     if versions != inventory(oci).await? {

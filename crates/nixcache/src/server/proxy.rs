@@ -1,3 +1,4 @@
+use error2::prelude::*;
 use nixcache_core::widen;
 use std::{
     error::Error,
@@ -230,7 +231,7 @@ async fn serve_narinfo(
 ) -> Response {
     let Some(store_hash) = hash_ext
         .strip_suffix(".narinfo")
-        .and_then(|raw| StoreHash::parse(raw).ok())
+        .and_then(|raw| StoreHash::parse(raw).attach().ok())
     else {
         return StatusCode::NOT_FOUND.into_response();
     };

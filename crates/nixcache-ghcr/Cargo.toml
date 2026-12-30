@@ -37,6 +37,7 @@ tracing = { workspace = true, features = ["std"] }
 base64 = { workspace = true, features = ["alloc"] }
 time = { workspace = true, features = ["std"] }
 sha2 = { workspace = true }
+error2 = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true, features = ["std"] }
 zstd = { workspace = true }
 

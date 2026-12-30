@@ -1,4 +1,5 @@
 //! 只给本次验收的 Nix 子进程提供授权路径。这个回环服务没有生产索引、刷新或透传入口。
+use error2::prelude::*;
 use nixcache_core::widen;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -388,7 +389,7 @@ fn create(
         let mut fields = (*info.meta).clone();
         // 官方与私有下载地址互斥，避免同名归档误转发。
         fields.nar_basename = format!("official-{hash}.nar");
-        let local = NarInfoMeta::try_from(fields)?;
+        let local = NarInfoMeta::try_from(fields).attach()?;
         cache
             .info
             .insert(format!("{hash}.narinfo"), local.render(info.nar_size));

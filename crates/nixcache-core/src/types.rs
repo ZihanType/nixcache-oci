@@ -1,4 +1,11 @@
+use crate::error::core_error;
+use crate::error::entry_error;
+use crate::error::index_error;
+use crate::error::receipt_error;
+use crate::error::shard_error;
+use crate::error::type_error;
 use crate::widen;
+use error2::prelude::*;
 use std::{
     borrow::Borrow,
     collections::{HashMap, HashSet},
@@ -61,11 +68,11 @@ pub struct StoreHash(String);
 impl StoreHash {
     pub fn parse(s: &str) -> Result<Self, TypeError> {
         if s.len() != 32 {
-            return Err(TypeError::StoreHashInvalidLength { actual: s.len() });
+            return type_error::StoreHashInvalidLength2 { actual: s.len() }.fail();
         }
         for (index, c) in s.chars().enumerate() {
             if !matches!(c, '0'..='9' | 'a'..='d' | 'f'..='n' | 'p'..='s' | 'v'..='z') {
-                return Err(TypeError::StoreHashInvalidChar { char: c, index });
+                return type_error::StoreHashInvalidChar2 { char: c, index }.fail();
             }
         }
         Ok(Self(s.to_string()))
@@ -114,7 +121,7 @@ impl FromStr for StoreHash {
     type Err = TypeError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s)
+        Self::parse(s).attach()
     }
 }
 
@@ -122,7 +129,7 @@ impl TryFrom<&str> for StoreHash {
     type Error = TypeError;
 
     fn try_from(s: &str) -> Result<Self, Self::Error> {
-        Self::parse(s)
+        Self::parse(s).attach()
     }
 }
 
@@ -130,7 +137,7 @@ impl TryFrom<String> for StoreHash {
     type Error = TypeError;
 
     fn try_from(s: String) -> Result<Self, Self::Error> {
-        Self::parse(&s)
+        Self::parse(&s).attach()
     }
 }
 
@@ -161,26 +168,27 @@ pub struct NarDigest(String);
 impl NarDigest {
     pub fn parse(s: &str) -> Result<Self, TypeError> {
         let Some((algo, hex)) = s.split_once(':') else {
-            return Err(TypeError::NarDigestMissingPrefix { raw: s.to_string() });
+            return type_error::NarDigestMissingPrefix2 { raw: s.to_string() }.fail();
         };
         if algo != "sha256" {
-            return Err(TypeError::NarDigestInvalidAlgorithm {
+            return type_error::NarDigestInvalidAlgorithm2 {
                 algorithm: algo.to_string(),
-            });
+            }
+            .fail();
         }
         if hex.len() != 64 {
-            return Err(TypeError::NarDigestInvalidHexLength { actual: hex.len() });
+            return type_error::NarDigestInvalidHexLength2 { actual: hex.len() }.fail();
         }
         for (index, c) in hex.chars().enumerate() {
             if !c.is_ascii_hexdigit() {
-                return Err(TypeError::NarDigestInvalidHexChar { char: c, index });
+                return type_error::NarDigestInvalidHexChar2 { char: c, index }.fail();
             }
         }
         Ok(Self(format!("sha256:{}", hex.to_ascii_lowercase())))
     }
 
     pub fn new_sha256(hex: &str) -> Result<Self, TypeError> {
-        Self::parse(&format!("sha256:{}", hex))
+        Self::parse(&format!("sha256:{}", hex)).attach()
     }
 
     pub fn as_str(&self) -> &str {
@@ -222,7 +230,7 @@ impl FromStr for NarDigest {
     type Err = TypeError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s)
+        Self::parse(s).attach()
     }
 }
 
@@ -230,7 +238,7 @@ impl TryFrom<&str> for NarDigest {
     type Error = TypeError;
 
     fn try_from(s: &str) -> Result<Self, Self::Error> {
-        Self::parse(s)
+        Self::parse(s).attach()
     }
 }
 
@@ -238,7 +246,7 @@ impl TryFrom<String> for NarDigest {
     type Error = TypeError;
 
     fn try_from(s: String) -> Result<Self, Self::Error> {
-        Self::parse(&s)
+        Self::parse(&s).attach()
     }
 }
 
@@ -381,9 +389,10 @@ impl SystemArch {
             ("linux", "s390x", None) => Self::S390xLinux,
             ("wasi" | "wasip1", "wasm" | "wasm32", None) => Self::Wasm32Wasi,
             _ => {
-                return Err(TypeError::UnknownSystemArch {
+                return type_error::UnknownSystemArch2 {
                     raw: format!("{os}/{arch}/{variant:?}"),
-                });
+                }
+                .fail();
             }
         })
     }
@@ -395,12 +404,13 @@ impl SystemArch {
             env::consts::ARCH,
             None,
         )
+        .attach()
     }
 
     pub fn parse_strict(s: &str) -> Result<Self, TypeError> {
         Self::all()
             .find(|arch| arch.as_str() == s)
-            .ok_or_else(|| TypeError::UnknownSystemArch { raw: s.to_owned() })
+            .ok_or_else(|| type_error::UnknownSystemArch2 { raw: s.to_owned() }.build())
     }
 }
 
@@ -421,7 +431,7 @@ impl FromStr for SystemArch {
     type Err = TypeError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse_strict(s)
+        Self::parse_strict(s).attach()
     }
 }
 
@@ -429,7 +439,7 @@ impl TryFrom<&str> for SystemArch {
     type Error = TypeError;
 
     fn try_from(s: &str) -> Result<Self, Self::Error> {
-        Self::parse_strict(s)
+        Self::parse_strict(s).attach()
     }
 }
 
@@ -437,7 +447,7 @@ impl TryFrom<String> for SystemArch {
     type Error = TypeError;
 
     fn try_from(s: String) -> Result<Self, Self::Error> {
-        Self::parse_strict(&s)
+        Self::parse_strict(&s).attach()
     }
 }
 
@@ -461,7 +471,7 @@ impl<'de> Deserialize<'de> for SystemArch {
 }
 
 pub fn validate_store_path(value: &str) -> Result<StoreHash, TypeError> {
-    Ok(StorePath::parse(value)?.hash().clone())
+    Ok(StorePath::parse(value).attach()?.hash().clone())
 }
 
 pub(crate) fn validate_nar_basename(value: &str) -> Result<(), TypeError> {
@@ -473,9 +483,10 @@ pub(crate) fn validate_nar_basename(value: &str) -> Result<(), TypeError> {
         || value.contains('\\')
         || value.chars().any(|c| c.is_control() || c.is_whitespace())
     {
-        return Err(TypeError::InvalidNarBasename {
+        return type_error::InvalidNarBasename2 {
             raw: value.to_string(),
-        });
+        }
+        .fail();
     }
     Ok(())
 }
@@ -519,33 +530,39 @@ impl NarInfoFields {
 
     fn validate(&self) -> Result<(), CoreError> {
         let mut errors = Vec::new();
-        if let Err(source) = validate_nar_basename(&self.nar_basename) {
-            errors.push(CoreError::InvalidEntry {
-                details: EntryError::Url(source),
-            });
+        if let Err(source) = validate_nar_basename(&self.nar_basename).attach() {
+            errors.push(
+                source
+                    .context(entry_error::Url2)
+                    .context(core_error::InvalidEntry2),
+            );
         }
         if let Some(deriver) = &self.deriver
             && !deriver.ends_with(".drv")
         {
-            errors.push(CoreError::InvalidEntry {
-                details: EntryError::Deriver(deriver.clone()),
-            });
+            errors.push(
+                entry_error::Deriver2 {
+                    value: deriver.clone(),
+                }
+                .build()
+                .context(core_error::InvalidEntry2),
+            );
         }
-        checked(errors)
+        checked(errors).attach()
     }
 }
 
 impl TryFrom<NarInfoFields> for NarInfoMeta {
     type Error = CoreError;
     fn try_from(fields: NarInfoFields) -> Result<Self, CoreError> {
-        fields.validate()?;
+        fields.validate().attach()?;
         Ok(Self(fields))
     }
 }
 
 impl NarInfoMeta {
     pub fn validate_structure(&self) -> Result<(), CoreError> {
-        self.0.validate()
+        self.0.validate().attach()
     }
 
     pub fn store_hash(&self) -> &StoreHash {
@@ -642,7 +659,7 @@ impl<'de> Deserialize<'de> for NarInfoMeta {
             references: wire
                 .references
                 .iter()
-                .map(|s| StoreBasename::from_reference(s))
+                .map(|s| StoreBasename::from_reference(s).attach())
                 .collect::<Result<_, _>>()
                 .map_err(DeError::custom)?,
             deriver: wire
@@ -682,10 +699,11 @@ pub struct ManifestFields {
 
 impl PathManifest {
     pub fn try_new(digest: NarDigest, binding: String) -> Result<Self, CoreError> {
-        let binding =
-            NixSignature::try_from(binding).map_err(|source| CoreError::InvalidEntry {
-                details: EntryError::Binding(source),
-            })?;
+        let binding = NixSignature::try_from(binding).map_err(|source| {
+            source
+                .context(entry_error::Binding2)
+                .context(core_error::InvalidEntry2)
+        })?;
         Ok(Self(ManifestFields { digest, binding }))
     }
 }
@@ -725,7 +743,7 @@ impl TryFrom<IndexEntryFields> for IndexEntry {
     type Error = CoreError;
     fn try_from(fields: IndexEntryFields) -> Result<Self, Self::Error> {
         let entry = Self(fields);
-        entry.validate_structure()?;
+        entry.validate_structure().attach()?;
         Ok(entry)
     }
 }
@@ -743,16 +761,19 @@ impl IndexEntry {
     }
 
     pub fn validate_structure(&self) -> Result<(), CoreError> {
-        let invalid = |details| CoreError::InvalidEntry { details };
+        let invalid = |details: EntryError| details.context(core_error::InvalidEntry2);
         let path = &self.narinfo_meta.store_path;
         if self.name != path.name() {
-            return Err(invalid(EntryError::Name {
-                name: self.name.clone(),
-                path: Box::new(path.clone()),
-            }));
+            return Err(invalid(
+                entry_error::Name2 {
+                    name: self.name.clone(),
+                    path: Box::new(path.clone()),
+                }
+                .build(),
+            ));
         }
         if self.system.is_none() && (self.origin.is_some() || self.manifest.is_none()) {
-            return Err(invalid(EntryError::MissingSystem));
+            return Err(invalid(entry_error::MissingSystem2.build()));
         }
         Ok(())
     }
@@ -763,9 +784,9 @@ impl IndexEntry {
 
     pub fn add_signature(&mut self, signature: NixSignature) -> Result<(), CoreError> {
         if self.manifest.is_some() {
-            return Err(CoreError::InvalidEntry {
-                details: EntryError::AlreadyBound,
-            });
+            return Err(entry_error::AlreadyBound2
+                .build()
+                .context(core_error::InvalidEntry2));
         }
         self.0.narinfo_meta.0.signatures.push(signature);
         Ok(())
@@ -778,9 +799,9 @@ impl IndexEntry {
             || self.narinfo_meta.file_size != stored.narinfo_meta.file_size
             || self.fingerprint() != stored.fingerprint()
         {
-            return Err(CoreError::InvalidEntry {
-                details: EntryError::ManifestMismatch,
-            });
+            return Err(entry_error::ManifestMismatch2
+                .build()
+                .context(core_error::InvalidEntry2));
         }
         self.0.manifest = stored.0.manifest;
         self.0.narinfo_meta = stored.0.narinfo_meta;
@@ -850,7 +871,7 @@ fn optional_text<'de, D: Deserializer<'de>, T: FromStr<Err = TypeError>>(
     if text.is_empty() {
         Ok(None)
     } else {
-        text.parse().map(Some).map_err(DeError::custom)
+        text.parse().attach().map(Some).map_err(DeError::custom)
     }
 }
 readonly!(ShardDescriptor, ShardDescriptorFields);
@@ -877,26 +898,26 @@ pub struct ShardDescriptorFields {
 
 impl ShardDescriptor {
     pub fn validate_structure(&self) -> Result<(), CoreError> {
-        let invalid = |details| CoreError::InvalidIndex { details };
+        let invalid = |details: IndexError| details.context(core_error::InvalidIndex2);
         let id = self.shard_id;
         if self.prefix != shard_id_to_prefix(id) {
-            return Err(invalid(IndexError::Prefix(id)));
+            return Err(invalid(index_error::Prefix2 { id }.build()));
         }
         if self.is_empty() {
-            let expected = compute_shard_merkle_hash(id, &HashMap::new())?;
+            let expected = compute_shard_merkle_hash(id, &HashMap::new()).attach()?;
             if self.blob_digest.is_some()
                 || self.compressed_size != 0
                 || self.uncompressed_size != 0
                 || self.merkle_hash != expected
             {
-                return Err(invalid(IndexError::Empty(id)));
+                return Err(invalid(index_error::Empty2 { id }.build()));
             }
         } else {
             if self.blob_digest.is_none() {
-                return Err(invalid(IndexError::MissingBlob(id)));
+                return Err(invalid(index_error::MissingBlob2 { id }.build()));
             }
             if self.compressed_size == 0 || self.uncompressed_size == 0 {
-                return Err(invalid(IndexError::Size(id)));
+                return Err(invalid(index_error::Size2 { id }.build()));
             }
         }
         Ok(())
@@ -904,7 +925,7 @@ impl ShardDescriptor {
 
     /// 创建一个空的初始分片描述符
     pub fn empty(shard_id: ShardId) -> Result<Self, CoreError> {
-        let merkle_hash = compute_shard_merkle_hash(shard_id, &HashMap::new())?;
+        let merkle_hash = compute_shard_merkle_hash(shard_id, &HashMap::new()).attach()?;
         Ok(Self(ShardDescriptorFields {
             shard_id,
             prefix: shard_id_to_prefix(shard_id),
@@ -933,7 +954,7 @@ impl ShardDescriptor {
             entry_count,
             merkle_hash,
         });
-        value.validate_structure()?;
+        value.validate_structure().attach()?;
         Ok(value)
     }
 
@@ -995,7 +1016,11 @@ pub struct CacheIndexRootFields {
 impl CacheIndexRoot {
     /// 创建一个全新的 Schema v10 全局分片索引根目录 (包含 32 个空分片描述符)
     pub fn new(repo: impl Into<String>, registry: impl Into<String>) -> Result<Self, CoreError> {
-        Self::for_repository(Repository::try_from(repo.into())?, registry)
+        Self::for_repository(
+            Repository::try_from(repo.into()).context(core_error::Type2)?,
+            registry,
+        )
+        .attach()
     }
 
     pub fn for_repository(
@@ -1015,12 +1040,12 @@ impl CacheIndexRoot {
             version: SCHEMA_VERSION_V10,
             repo,
             registry: registry.into(),
-            generated: Timestamp::seconds(UtcDateTime::now())?,
+            generated: Timestamp::seconds(UtcDateTime::now()).context(core_error::Type2)?,
             public_key: None,
             shards,
             merkle_root,
         });
-        root.validate_structure()?;
+        root.validate_structure().attach()?;
         Ok(root)
     }
 
@@ -1036,21 +1061,21 @@ impl CacheIndexRoot {
     }
 
     pub fn total_entries(&self) -> Result<usize, CoreError> {
-        Self::check_count(&self.shards)
+        Self::check_count(&self.shards).attach()
     }
 
     /// 替换描述符时同步更新根摘要，失败时保留原索引。
     pub fn replace_shard(&mut self, descriptor: ShardDescriptor) -> Result<(), CoreError> {
         if self.public_key.is_none() && !descriptor.is_empty() {
-            return Err(CoreError::InvalidIndex {
-                details: IndexError::PublicKey,
-            });
+            return Err(index_error::PublicKey2
+                .build()
+                .context(core_error::InvalidIndex2));
         }
         let mut shards = self.shards.clone();
         let index = usize::from(descriptor.shard_id);
         shards[index] = descriptor;
-        Self::check_count(&shards)?;
-        self.0.merkle_root = compute_merkle_root(&shards)?;
+        Self::check_count(&shards).attach()?;
+        self.0.merkle_root = compute_merkle_root(&shards).attach()?;
         self.0.shards = shards;
         Ok(())
     }
@@ -1064,9 +1089,11 @@ impl CacheIndexRoot {
         shards
             .iter()
             .try_fold(0usize, |total, shard| total.checked_add(shard.entry_count))
-            .ok_or(CoreError::InvalidIndex {
-                details: IndexError::EntryOverflow,
-            })
+            .ok_or(
+                index_error::EntryOverflow2
+                    .build()
+                    .context(core_error::InvalidIndex2),
+            )
     }
 
     /// 直接判断 StoreHash 所在的分片是否为空 (O(1) 确定性硬件级零误杀硬过滤)
@@ -1078,40 +1105,52 @@ impl CacheIndexRoot {
     }
 
     pub fn validate_structure(&self) -> Result<(), CoreError> {
-        let invalid = |details| CoreError::InvalidIndex { details };
+        let invalid = |details: IndexError| details.context(core_error::InvalidIndex2);
         if self.version != SCHEMA_VERSION_V10 {
-            return Err(invalid(IndexError::Version {
-                expected: SCHEMA_VERSION_V10,
-                actual: self.version,
-            }));
+            return Err(invalid(
+                index_error::Version2 {
+                    expected: SCHEMA_VERSION_V10,
+                    actual: self.version,
+                }
+                .build(),
+            ));
         }
         if !valid_text(&self.registry) {
-            return Err(invalid(IndexError::Target));
+            return Err(invalid(index_error::Target2.build()));
         }
         if self.public_key.is_none() && self.shards.iter().any(|shard| !shard.is_empty()) {
-            return Err(invalid(IndexError::PublicKey));
+            return Err(invalid(index_error::PublicKey2.build()));
         }
         if self.shards.len() != NUM_SHARDS {
-            return Err(invalid(IndexError::Count {
-                expected: NUM_SHARDS,
-                actual: self.shards.len(),
-            }));
+            return Err(invalid(
+                index_error::Count2 {
+                    expected: NUM_SHARDS,
+                    actual: self.shards.len(),
+                }
+                .build(),
+            ));
         }
-        Self::check_count(&self.shards)?;
+        Self::check_count(&self.shards).attach()?;
         for (index, shard) in self.shards.iter().enumerate() {
             if usize::from(shard.shard_id) != index {
-                return Err(invalid(IndexError::Order {
-                    index,
-                    id: shard.shard_id,
-                }));
+                return Err(invalid(
+                    index_error::Order2 {
+                        index,
+                        id: shard.shard_id,
+                    }
+                    .build(),
+                ));
             }
         }
-        let expected = compute_merkle_root(&self.shards)?;
+        let expected = compute_merkle_root(&self.shards).attach()?;
         if expected != self.merkle_root {
-            return Err(invalid(IndexError::Merkle {
-                expected,
-                actual: self.merkle_root.clone(),
-            }));
+            return Err(invalid(
+                index_error::Merkle2 {
+                    expected,
+                    actual: self.merkle_root.clone(),
+                }
+                .build(),
+            ));
         }
         Ok(())
     }
@@ -1122,32 +1161,38 @@ impl CacheIndexRoot {
         registry: &str,
         limits: &L,
     ) -> Result<(), CoreError> {
-        self.validate_structure()?;
+        self.validate_structure().attach()?;
         if self.repo != repo || self.registry != registry {
-            return Err(CoreError::InvalidIndex {
-                details: IndexError::TargetMismatch,
-            });
+            return Err(index_error::TargetMismatch2
+                .build()
+                .context(core_error::InvalidIndex2));
         }
         let mut errors = Vec::new();
         for shard in &self.shards {
             if !shard.is_empty() {
                 if shard.uncompressed_size > limits.max_uncompressed_bytes() {
-                    errors.push(CoreError::LimitExceeded {
-                        target: LimitTarget::ShardBytes(shard.shard_id),
-                        limit: limits.max_uncompressed_bytes(),
-                        actual: shard.uncompressed_size,
-                    });
+                    errors.push(
+                        core_error::LimitExceeded2 {
+                            target: LimitTarget::ShardBytes(shard.shard_id),
+                            limit: limits.max_uncompressed_bytes(),
+                            actual: shard.uncompressed_size,
+                        }
+                        .build(),
+                    );
                 }
                 if widen(shard.entry_count) > limits.max_shard_entries() {
-                    errors.push(CoreError::LimitExceeded {
-                        target: LimitTarget::ShardEntries(shard.shard_id),
-                        limit: limits.max_shard_entries(),
-                        actual: widen(shard.entry_count),
-                    });
+                    errors.push(
+                        core_error::LimitExceeded2 {
+                            target: LimitTarget::ShardEntries(shard.shard_id),
+                            limit: limits.max_shard_entries(),
+                            actual: widen(shard.entry_count),
+                        }
+                        .build(),
+                    );
                 }
             }
         }
-        checked(errors)
+        checked(errors).attach()
     }
 }
 
@@ -1209,14 +1254,14 @@ impl ShardDataPayload {
         shard_id: ShardId,
         entries: HashMap<StoreHash, IndexEntry>,
     ) -> Result<Self, CoreError> {
-        let mut payload = Self::new(shard_id)?;
+        let mut payload = Self::new(shard_id).attach()?;
         payload.0.entries = entries;
-        payload.validate_structure()?;
+        payload.validate_structure().attach()?;
         Ok(payload)
     }
 
     pub fn compute_merkle_hash(&self) -> Result<ShardMerkleHash, CoreError> {
-        compute_shard_merkle_hash(self.shard_id, &self.entries)
+        compute_shard_merkle_hash(self.shard_id, &self.entries).attach()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1228,33 +1273,42 @@ impl ShardDataPayload {
     }
 
     pub fn validate_structure(&self) -> Result<(), CoreError> {
-        let invalid = |details| CoreError::InvalidShard { details };
+        let invalid = |details: ShardError| details.context(core_error::InvalidShard2);
         if self.version != SCHEMA_VERSION_V10 {
-            return Err(invalid(ShardError::Version {
-                expected: SCHEMA_VERSION_V10,
-                actual: self.version,
-            }));
+            return Err(invalid(
+                shard_error::Version2 {
+                    expected: SCHEMA_VERSION_V10,
+                    actual: self.version,
+                }
+                .build(),
+            ));
         }
         let id = self.shard_id;
         if self.prefix != shard_id_to_prefix(id) {
-            return Err(invalid(ShardError::Prefix(id)));
+            return Err(invalid(shard_error::Prefix2 { id }.build()));
         }
         let mut errors = Vec::new();
         for (hash, entry) in &self.entries {
             if hash.shard_id() != id {
-                errors.push(invalid(ShardError::WrongShard {
-                    hash: hash.clone(),
-                    id,
-                }));
+                errors.push(invalid(
+                    shard_error::WrongShard2 {
+                        hash: hash.clone(),
+                        id,
+                    }
+                    .build(),
+                ));
             }
             if entry.store_hash() != hash {
-                errors.push(invalid(ShardError::Path {
-                    hash: hash.clone(),
-                    path: Box::new(entry.narinfo_meta.store_path.clone()),
-                }));
+                errors.push(invalid(
+                    shard_error::Path2 {
+                        hash: hash.clone(),
+                        path: Box::new(entry.narinfo_meta.store_path.clone()),
+                    }
+                    .build(),
+                ));
             }
         }
-        checked(errors)
+        checked(errors).attach()
     }
 
     pub fn into_entries(self) -> HashMap<StoreHash, IndexEntry> {
@@ -1266,44 +1320,52 @@ impl ShardDataPayload {
         shard_id: ShardId,
         limits: &L,
     ) -> Result<(), CoreError> {
-        self.validate_structure()?;
+        self.validate_structure().attach()?;
         if self.shard_id != shard_id {
-            return Err(CoreError::InvalidShard {
-                details: ShardError::Mismatch {
-                    expected: shard_id,
-                    actual: self.shard_id,
-                },
-            });
+            return Err(shard_error::Mismatch2 {
+                expected: shard_id,
+                actual: self.shard_id,
+            }
+            .build()
+            .context(core_error::InvalidShard2));
         }
         let mut errors = Vec::new();
         if widen(self.entries.len()) > limits.max_shard_entries() {
-            errors.push(CoreError::LimitExceeded {
-                target: LimitTarget::ShardEntries(shard_id),
-                limit: limits.max_shard_entries(),
-                actual: widen(self.entries.len()),
-            });
+            errors.push(
+                core_error::LimitExceeded2 {
+                    target: LimitTarget::ShardEntries(shard_id),
+                    limit: limits.max_shard_entries(),
+                    actual: widen(self.entries.len()),
+                }
+                .build(),
+            );
         }
         for entry in self.entries.values() {
             if entry.nar_size.get() > limits.max_nar_size() {
-                errors.push(CoreError::LimitExceeded {
-                    target: LimitTarget::NarSize(Box::new(entry.narinfo_meta.store_path.clone())),
-                    limit: limits.max_nar_size(),
-                    actual: entry.nar_size.get(),
-                });
+                errors.push(
+                    core_error::LimitExceeded2 {
+                        target: LimitTarget::NarSize(Box::new(
+                            entry.narinfo_meta.store_path.clone(),
+                        )),
+                        limit: limits.max_nar_size(),
+                        actual: entry.nar_size.get(),
+                    }
+                    .build(),
+                );
             }
         }
-        checked(errors)
+        checked(errors).attach()
     }
 
     pub fn validate_merkle_hash(&self, expected: &ShardMerkleHash) -> Result<(), CoreError> {
-        let actual = self.compute_merkle_hash()?;
+        let actual = self.compute_merkle_hash().attach()?;
         if &actual != expected {
-            return Err(CoreError::InvalidShard {
-                details: ShardError::Merkle {
-                    expected: expected.clone(),
-                    actual,
-                },
-            });
+            return Err(shard_error::Merkle2 {
+                expected: expected.clone(),
+                actual,
+            }
+            .build()
+            .context(core_error::InvalidShard2));
         }
         Ok(())
     }
@@ -1385,23 +1447,26 @@ impl BuildReceipt {
             outcomes,
             active_gc_roots,
         });
-        receipt.validate_structure()?;
+        receipt.validate_structure().attach()?;
         Ok(receipt)
     }
 
     pub fn validate_structure(&self) -> Result<(), CoreError> {
-        let invalid = |details| CoreError::InvalidReceipt { details };
+        let invalid = |details: ReceiptError| details.context(core_error::InvalidReceipt2);
         if self.version != RECEIPT_VERSION {
-            return Err(invalid(ReceiptError::Version {
-                expected: RECEIPT_VERSION,
-                actual: self.version,
-            }));
+            return Err(invalid(
+                receipt_error::Version2 {
+                    expected: RECEIPT_VERSION,
+                    actual: self.version,
+                }
+                .build(),
+            ));
         }
         let mut errors = Vec::new();
         let mut roots = HashSet::new();
         for hash in &self.active_gc_roots {
             if !roots.insert(hash) || !self.outcomes.contains_key(hash) {
-                errors.push(invalid(ReceiptError::Root(hash.clone())));
+                errors.push(invalid(receipt_error::Root2 { hash: hash.clone() }.build()));
             }
         }
         for (hash, outcome) in &self.outcomes {
@@ -1409,23 +1474,31 @@ impl BuildReceipt {
                 continue;
             };
             if entry.origin.as_ref() != Some(&self.origin) {
-                errors.push(CoreError::ReceiptOriginMismatch {
-                    hash: hash.clone(),
-                    expected: Box::new(self.origin.clone()),
-                    actual: entry.origin.clone().map(Box::new),
-                });
+                errors.push(
+                    core_error::ReceiptOriginMismatch2 {
+                        hash: hash.clone(),
+                        expected: Box::new(self.origin.clone()),
+                        actual: entry.origin.clone().map(Box::new),
+                    }
+                    .build(),
+                );
             }
             if entry.system != Some(self.system) {
-                errors.push(invalid(ReceiptError::System(hash.clone())));
+                errors.push(invalid(
+                    receipt_error::System2 { hash: hash.clone() }.build(),
+                ));
             }
             if entry.store_hash() != hash {
-                errors.push(invalid(ReceiptError::Path {
-                    hash: hash.clone(),
-                    path: Box::new(entry.narinfo_meta.store_path.clone()),
-                }));
+                errors.push(invalid(
+                    receipt_error::Path2 {
+                        hash: hash.clone(),
+                        path: Box::new(entry.narinfo_meta.store_path.clone()),
+                    }
+                    .build(),
+                ));
             }
         }
-        checked(errors)
+        checked(errors).attach()
     }
 }
 

@@ -1,4 +1,5 @@
 //! Nix 同步钩子只尝试发送本地数据报。接收方单独核实本轮授权与 Store 记录。
+use error2::prelude::*;
 use nixcache_core::PublicKey;
 use nixcache_core::{Repository, StorePath};
 use std::{
@@ -162,7 +163,8 @@ pub(super) async fn prepare(
         run_id: ctx.run_id.ok_or(BuildError::MissingIdentity)?,
         run_attempt: ctx.run_attempt.ok_or(BuildError::MissingIdentity)?,
         source_ref: ctx.source_ref()?,
-    })?;
+    })
+    .attach()?;
     let (graph, index) = join!(
         async {
             // preload 与平台求值并行，公共工作流最后原子交付目标文件。等待上限与代理启动一致。
@@ -396,9 +398,9 @@ async fn receive(
             && let Some((drv, output)) = str::from_utf8(&data[..n])
                 .ok()
                 .and_then(|v| v.split_once(' '))
-            && let Ok(drv) = StorePath::parse(drv)
+            && let Ok(drv) = StorePath::parse(drv).attach()
             && drv.ends_with(".drv")
-            && let Ok(output) = StorePath::parse(output)
+            && let Ok(output) = StorePath::parse(output).attach()
         {
             let notification = Notification {
                 drv,

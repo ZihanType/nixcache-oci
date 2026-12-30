@@ -86,9 +86,9 @@ async fn clients_isolate_upload_identities_and_remote_events_while_clones_share_
         assert_eq!(uploads.len(), 3);
         assert!(matches!(&uploads[0], Upload::Journal));
         assert!(
-            matches!(&uploads[1],Upload::Begin{object} if object.as_ref()==private_metrics.then_some(&digest))
+            matches!(&uploads[1], Upload::Begin{object} if object.as_ref()==private_metrics.then_some(&digest))
         );
-        assert!(matches!(uploads[2],Upload::End{body_bytes} if body_bytes==body.len()));
+        assert!(matches!(uploads[2], Upload::End{body_bytes} if body_bytes==body.len()));
         let operations = events(&dir.path().join(format!("{name}.operations")));
         assert!(
             matches!(operations.as_slice(), [Operation::Write,Operation::Wait{retry}] if *retry==private_metrics)

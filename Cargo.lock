@@ -99,6 +99,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
 
 [[package]]
+name = "append-only-vec"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ed0f3c900b0e6025b120d0ad9b054c4056604dfd5729484aa6b5a7aba1fafd2"
+
+[[package]]
 name = "arc-swap"
 version = "1.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -665,6 +671,29 @@ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "error2"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ddbbb7ce604f3517d39aea459e6af66904028a0583af37fa3157892df04229a6"
+dependencies = [
+ "append-only-vec",
+ "error2-derive",
+ "scc",
+]
+
+[[package]]
+name = "error2-derive"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8670949b76b46ea95453d9838a0f0ae9a700f194ee32c8b7d25cd68a472d2241"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1602,6 +1631,7 @@ dependencies = [
  "bytes",
  "clap",
  "core-foundation",
+ "error2",
  "futures-util",
  "http-body-util",
  "mimalloc",
@@ -1638,6 +1668,7 @@ name = "nixcache-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "error2",
  "proc-macro2",
  "ring",
  "serde",
@@ -1645,7 +1676,6 @@ dependencies = [
  "sha2",
  "strum",
  "syn 2.0.119",
- "thiserror 2.0.27",
  "time",
 ]
 
@@ -1656,6 +1686,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "crossbeam-queue",
+ "error2",
  "futures-util",
  "http",
  "loom",

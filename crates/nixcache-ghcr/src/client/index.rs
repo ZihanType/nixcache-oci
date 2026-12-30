@@ -1,4 +1,5 @@
 use crate::error::DescriptorError;
+use error2::prelude::*;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::widen;
 use std::collections::BTreeMap;
@@ -134,7 +135,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         let Some(raw) = self.client.manifests().get_with_digest(reference).await? else {
             return Ok(None);
         };
-        let manifest = from_str::<OciImageManifest>(raw.body())?;
+        let manifest = from_str::<OciImageManifest>(raw.body()).attach()?;
         manifest.validate_for(self.client.limits(), reference.as_str())?;
         Ok(Some((manifest, raw.into_digest())))
     }
@@ -172,11 +173,13 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
             self.client.limits().max_index_uncompressed_bytes(),
         )?;
         let root_data: CacheIndexRoot = decoded.value;
-        root_data.validate_for(
-            self.client.repo(),
-            self.client.endpoint().authority(),
-            self.client.limits(),
-        )?;
+        root_data
+            .validate_for(
+                self.client.repo(),
+                self.client.endpoint().authority(),
+                self.client.limits(),
+            )
+            .attach()?;
         for shard in &root_data.shards {
             if let Some(blob) = &shard.blob_digest
                 && shard.compressed_size > self.client.limits().max_buffered_blob_bytes()
@@ -213,7 +216,8 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
             self.client.repo(),
             self.client.authority(),
             self.client.limits(),
-        )?;
+        )
+        .attach()?;
         let ledger = ledger.for_client(self.client)?;
         let shards = shard_layers(root);
         self.client.blobs().ensure_empty_config().await?;
@@ -345,9 +349,9 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         &self,
         descriptor: &ShardDescriptor,
     ) -> Result<ShardDataPayload, OciError> {
-        descriptor.validate_structure()?;
+        descriptor.validate_structure().attach()?;
         let Some(blob) = &descriptor.blob_digest else {
-            return Ok(ShardDataPayload::new(descriptor.shard_id)?);
+            return Ok(ShardDataPayload::new(descriptor.shard_id).attach()?);
         };
         let blob_descriptor = OciDescriptor {
             media_type: Media::Cache(CacheLayerMediaType::ShardDataV10Zstd),
@@ -374,7 +378,9 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
             });
         }
         let payload: ShardDataPayload = decoded.value;
-        payload.validate_for(descriptor.shard_id, self.client.limits())?;
+        payload
+            .validate_for(descriptor.shard_id, self.client.limits())
+            .attach()?;
         if payload.len() != descriptor.entry_count {
             return Err(OciError::SizeMismatch {
                 target: blob.to_string(),
@@ -382,7 +388,9 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
                 actual: widen(payload.len()),
             });
         }
-        payload.validate_merkle_hash(&descriptor.merkle_hash)?;
+        payload
+            .validate_merkle_hash(&descriptor.merkle_hash)
+            .attach()?;
         Ok(payload)
     }
 
@@ -390,8 +398,14 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         &self,
         payload: &ShardDataPayload,
     ) -> Result<(ShardBlobDigest, u64, u64), OciError> {
-        payload.validate_for(payload.shard_id, self.client.limits())?;
+        payload
+            .validate_for(payload.shard_id, self.client.limits())
+            .attach()?;
         let (blob, compressed, raw) = self.client.blobs().push_zstd_metadata(payload).await?;
-        Ok((ShardBlobDigest::parse(blob.as_str())?, compressed, raw))
+        Ok((
+            ShardBlobDigest::parse(blob.as_str()).attach()?,
+            compressed,
+            raw,
+        ))
     }
 }

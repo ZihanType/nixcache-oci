@@ -1,4 +1,6 @@
 //! 外部文本只在这里转成业务值。序列化保留原本参与 Nix 签名、时间关联或分片摘要的字节。
+use crate::error::type_error;
+use error2::prelude::*;
 use std::{
     borrow::Borrow,
     ffi::OsStr,
@@ -23,19 +25,19 @@ macro_rules! text_value {
                 &self.text
             }
             pub fn parse(value: &str) -> Result<Self, TypeError> {
-                Self::try_from(value.to_owned())
+                Self::try_from(value.to_owned()).attach()
             }
         }
         impl TryFrom<&str> for $name {
             type Error = TypeError;
             fn try_from(value: &str) -> Result<Self, TypeError> {
-                Self::parse(value)
+                Self::parse(value).attach()
             }
         }
         impl FromStr for $name {
             type Err = TypeError;
             fn from_str(value: &str) -> Result<Self, TypeError> {
-                Self::parse(value)
+                Self::parse(value).attach()
             }
         }
         impl Deref for $name {
@@ -92,7 +94,7 @@ impl TryFrom<String> for StoreBasename {
     type Error = TypeError;
     fn try_from(text: String) -> Result<Self, TypeError> {
         let Some((hash, name)) = text.split_once('-') else {
-            return Err(TypeError::InvalidStorePathFormat { raw: text });
+            return type_error::InvalidStorePathFormat2 { raw: text }.fail();
         };
         // Nix StorePath 名称上限 211 字节。指纹中的分号和逗号均不在允许的字符集中。
         if name.is_empty()
@@ -102,16 +104,16 @@ impl TryFrom<String> for StoreBasename {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"+-._?=".contains(&b))
         {
-            return Err(TypeError::InvalidStorePathFormat { raw: text });
+            return type_error::InvalidStorePathFormat2 { raw: text }.fail();
         }
-        let hash = StoreHash::parse(hash)?;
+        let hash = StoreHash::parse(hash).attach()?;
         Ok(Self { text, hash })
     }
 }
 
 impl StoreBasename {
     pub fn from_reference(text: &str) -> Result<Self, TypeError> {
-        Self::parse(text.strip_prefix(STORE).unwrap_or(text))
+        Self::parse(text.strip_prefix(STORE).unwrap_or(text)).attach()
     }
     pub fn hash(&self) -> &StoreHash {
         &self.hash
@@ -140,9 +142,9 @@ impl TryFrom<String> for StorePath {
     type Error = TypeError;
     fn try_from(text: String) -> Result<Self, TypeError> {
         let Some(value) = text.strip_prefix(STORE) else {
-            return Err(TypeError::InvalidStorePathFormat { raw: text });
+            return type_error::InvalidStorePathFormat2 { raw: text }.fail();
         };
-        let basename = StoreBasename::parse(value)?;
+        let basename = StoreBasename::parse(value).attach()?;
         Ok(Self { text, basename })
     }
 }
@@ -207,7 +209,7 @@ text_value!(NixHash);
 impl TryFrom<String> for NixHash {
     type Error = TypeError;
     fn try_from(text: String) -> Result<Self, TypeError> {
-        let nix32 = parse_nix32(&text)?;
+        let nix32 = parse_nix32(&text).attach()?;
         Ok(Self { text, nix32 })
     }
 }
@@ -238,18 +240,18 @@ macro_rules! signed_text {
         impl TryFrom<String> for $name {
             type Error = TypeError;
             fn try_from(text: String) -> Result<Self, TypeError> {
-                let (name, payload) = text.split_once(':').ok_or(TypeError::$error)?;
+                let (name, payload) = text.split_once(':').context(type_error::$error)?;
                 if name.is_empty()
                     || name.contains(char::is_control)
                     || name.contains(char::is_whitespace)
                 {
-                    return Err(TypeError::$error);
+                    return type_error::$error.fail();
                 }
                 let decoded = STANDARD
                     .decode(payload)
-                    .map_err(|_| TypeError::$error)?
+                    .map_err(|_| type_error::$error.build())?
                     .try_into()
-                    .map_err(|_| TypeError::$error)?;
+                    .map_err(|_| type_error::$error.build())?;
                 Ok(Self { text, decoded })
             }
         }
@@ -257,8 +259,8 @@ macro_rules! signed_text {
 }
 
 // Nix 采用 Ed25519，公钥长度 32 字节，签名长度 64 字节。结构正确不代替信任根核对和验签。
-signed_text!(PublicKey, 32, InvalidPublicKey);
-signed_text!(NixSignature, 64, InvalidSignature);
+signed_text!(PublicKey, 32, InvalidPublicKey2);
+signed_text!(NixSignature, 64, InvalidSignature2);
 
 impl PublicKey {
     /// 只绑定签名者名称。调用方仍须核对原文和签名。
@@ -295,7 +297,7 @@ impl TryFrom<String> for Repository {
                 text: text.to_ascii_lowercase(),
             })
         } else {
-            Err(TypeError::InvalidRepository)
+            type_error::InvalidRepository2.fail()
         }
     }
 }
@@ -314,7 +316,7 @@ impl TryFrom<String> for Timestamp {
     fn try_from(text: String) -> Result<Self, TypeError> {
         match timestamp::parse(&text) {
             Some(utc) => Ok(Self { utc, text }),
-            None => Err(TypeError::InvalidTimestamp(text)),
+            None => type_error::InvalidTimestamp2 { value: text }.fail(),
         }
     }
 }
@@ -324,10 +326,10 @@ impl Timestamp {
         self.utc
     }
     pub fn precise(at: UtcDateTime) -> Result<Self, TypeError> {
-        Self::try_from(timestamp::precise_offset(at))
+        Self::try_from(timestamp::precise_offset(at)).attach()
     }
     pub fn seconds(at: UtcDateTime) -> Result<Self, TypeError> {
-        Self::try_from(timestamp::seconds_z(at))
+        Self::try_from(timestamp::seconds_z(at)).attach()
     }
 }
 
@@ -357,7 +359,7 @@ macro_rules! hex_id {
                         .bytes()
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 {
-                    return Err(TypeError::$error);
+                    return type_error::$error.fail();
                 }
                 Ok(Self { text })
             }
@@ -365,8 +367,8 @@ macro_rules! hex_id {
     };
 }
 
-hex_id!(SnapshotId, InvalidSnapshotId);
-hex_id!(InputHash, InvalidInputHash);
+hex_id!(SnapshotId, InvalidSnapshotId2);
+hex_id!(InputHash, InvalidInputHash2);
 
 #[must_use]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -381,7 +383,7 @@ impl TryFrom<String> for ContentAddress {
         // CA 为外部 Nix 协议的单个标记。保持原文，不推断它未声明的归档属性。
         if text.is_empty() || text.contains(char::is_control) || text.contains(char::is_whitespace)
         {
-            return Err(TypeError::InvalidCa);
+            return type_error::InvalidCa2.fail();
         }
         Ok(Self { text })
     }
@@ -412,7 +414,10 @@ impl Compression {
             "lzip" => Ok(Some(Self::Lzip)),
             "lz4" => Ok(Some(Self::Lz4)),
             "brotli" => Ok(Some(Self::Brotli)),
-            _ => Err(TypeError::InvalidCompression(text.to_owned())),
+            _ => type_error::InvalidCompression2 {
+                value: text.to_owned(),
+            }
+            .fail(),
         }
     }
 }
@@ -452,7 +457,7 @@ macro_rules! digest_value {
                 let digest = NarDigest::parse(&text)?;
                 // v10 分片描述符只接受小写摘要，避免校验过的字节与落盘不符。
                 if digest.as_str() != text {
-                    return Err(TypeError::NonCanonicalDigest);
+                    return type_error::NonCanonicalDigest2.fail();
                 }
                 Ok(Self {
                     text: digest.into_inner(),

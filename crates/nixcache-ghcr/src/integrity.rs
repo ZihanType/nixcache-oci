@@ -288,16 +288,15 @@ mod tests {
             verify_buffered_body("target", None, Some(&header), None, None, body).unwrap_err()
         };
         assert!(
-            matches!(rejected(HeaderValue::from_bytes(&[0xff]).unwrap()),
-            OciError::InvalidDigestHeader { target, source: DigestHeaderError::Unreadable(_) } if target == "target")
+            matches!(rejected(HeaderValue::from_bytes(&[0xff]).unwrap()), OciError::InvalidDigestHeader { target, source: DigestHeaderError::Unreadable(_) } if target == "target")
         );
         let literal = "<invalid UTF-8>";
-        assert!(matches!(rejected(HeaderValue::from_static(literal)),
-            OciError::InvalidDigestHeader { source: DigestHeaderError::Syntax(e), .. } if e.raw() == literal));
+        assert!(
+            matches!(rejected(HeaderValue::from_static(literal)), OciError::InvalidDigestHeader { source: DigestHeaderError::Syntax(e), .. } if e.raw() == literal)
+        );
         let wrong = ContentDigest::from_bytes(b"other");
         assert!(
-            matches!(rejected(HeaderValue::from_str(wrong.as_str()).unwrap()),
-            OciError::HeaderDigestMismatch { header, expected, .. } if header == wrong && expected == ContentDigest::from_bytes(body))
+            matches!(rejected(HeaderValue::from_str(wrong.as_str()).unwrap()), OciError::HeaderDigestMismatch { header, expected, .. } if header == wrong && expected == ContentDigest::from_bytes(body))
         );
     }
 

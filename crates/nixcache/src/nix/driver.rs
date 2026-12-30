@@ -1,5 +1,6 @@
 use super::filter::NixPathInfoFields;
 use crate::error::NixCommand;
+use error2::prelude::*;
 use nixcache_core::json::from_str;
 use nixcache_core::{StoreHash, StorePath, SystemArch};
 use serde::Deserialize;
@@ -37,9 +38,7 @@ impl NixCli {
             .into());
         }
 
-        Ok(SystemArch::parse_strict(
-            String::from_utf8_lossy(&output.stdout).trim(),
-        )?)
+        Ok(SystemArch::parse_strict(String::from_utf8_lossy(&output.stdout).trim()).attach()?)
     }
 
     /// 只查询指定路径，供捕获构建依赖和重新读取签名时使用。
@@ -157,7 +156,8 @@ impl PathInfo {
 }
 
 pub(super) fn path_hashes(json: &str) -> Result<Vec<StoreHash>, BuilderError> {
-    Ok(from_str::<PathInfo>(json)?
+    Ok(from_str::<PathInfo>(json)
+        .attach()?
         .entries()?
         .into_iter()
         .map(|(path, _)| path.hash().clone())
@@ -165,7 +165,8 @@ pub(super) fn path_hashes(json: &str) -> Result<Vec<StoreHash>, BuilderError> {
 }
 
 pub fn parse_path_info_items_typed(json_str: &str) -> Result<Vec<NixPathInfoItem>, BuilderError> {
-    from_str::<PathInfo>(json_str)?
+    from_str::<PathInfo>(json_str)
+        .attach()?
         .entries()?
         .into_iter()
         .map(|(path, item)| {
@@ -177,7 +178,8 @@ pub fn parse_path_info_items_typed(json_str: &str) -> Result<Vec<NixPathInfoItem
             let nar_hash = item
                 .nar_hash
                 .ok_or_else(|| NixExecError::InvalidHash(path.clone()))?
-                .try_into()?;
+                .try_into()
+                .attach()?;
             Ok(NixPathInfoItem::try_from(NixPathInfoFields {
                 path,
                 nar_size,
@@ -186,13 +188,15 @@ pub fn parse_path_info_items_typed(json_str: &str) -> Result<Vec<NixPathInfoItem
                     .references
                     .into_iter()
                     .map(StorePath::try_from)
-                    .collect::<Result<_, _>>()?,
+                    .collect::<Result<_, _>>()
+                    .attach()?,
                 deriver: item.deriver.map(StorePath::try_from).transpose()?,
                 signatures: item
                     .signatures
                     .into_iter()
                     .map(TryInto::try_into)
-                    .collect::<Result<_, _>>()?,
+                    .collect::<Result<_, _>>()
+                    .attach()?,
                 ca: item.ca.map(TryInto::try_into).transpose()?,
                 registration_time: item.registration_time.map(TryInto::try_into).transpose()?,
             })?)

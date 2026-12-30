@@ -1,100 +1,129 @@
+use error2::prelude::*;
 use std::{fmt, num::ParseIntError};
 
 use strum::{Display, EnumString};
-use thiserror::Error;
 
 use crate::{
     BuildRound, NarDigest, OriginMetadata, RunAttempt, ShardId, ShardMerkleHash, StoreBasename,
     StoreHash, StorePath, Timestamp,
 };
 
-#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[derive(Error2, Debug, Clone, PartialEq, Eq)]
+#[error2(module, vis(pub))]
 pub enum TypeError {
-    #[error("分片摘要必须是小写十六进制")]
-    NonCanonicalDigest,
-    #[error("Nix 散列编码无效")]
-    NixHashInvalidEncoding,
-    #[error("Nix 公钥格式无效")]
-    InvalidPublicKey,
-    #[error("Nix 签名格式无效")]
-    InvalidSignature,
-    #[error("仓库名应为 owner/repo")]
-    InvalidRepository,
-    #[error("时间无效：{0}")]
-    InvalidTimestamp(String),
-    #[error("快照标识无效")]
-    InvalidSnapshotId,
-    #[error("构建输入散列无效")]
-    InvalidInputHash,
-    #[error("构建轮次必须为正整数")]
-    ZeroBuildRound,
-    #[error("构建轮次无效")]
-    InvalidBuildRound(#[source] ParseIntError),
-    #[error("派生路径未以 .drv 结尾：{0}")]
-    InvalidDeriver(String),
-    #[error("内容寻址标记无效")]
-    InvalidCa,
-    #[error("无效的分片编号：{0}")]
-    InvalidShardId(u16),
-    #[error("不支持压缩方式 {0}")]
-    InvalidCompression(String),
+    #[error2(display("分片摘要必须是小写十六进制"))]
+    NonCanonicalDigest { backtrace: Backtrace },
+    #[error2(display("Nix 散列编码无效"))]
+    NixHashInvalidEncoding { backtrace: Backtrace },
+    #[error2(display("Nix 公钥格式无效"))]
+    InvalidPublicKey { backtrace: Backtrace },
+    #[error2(display("Nix 签名格式无效"))]
+    InvalidSignature { backtrace: Backtrace },
+    #[error2(display("仓库名应为 owner/repo"))]
+    InvalidRepository { backtrace: Backtrace },
+    #[error2(display("时间无效：{value}"))]
+    InvalidTimestamp { value: String, backtrace: Backtrace },
+    #[error2(display("快照标识无效"))]
+    InvalidSnapshotId { backtrace: Backtrace },
+    #[error2(display("构建输入散列无效"))]
+    InvalidInputHash { backtrace: Backtrace },
+    #[error2(display("构建轮次必须为正整数"))]
+    ZeroBuildRound { backtrace: Backtrace },
+    #[error2(display("构建轮次无效"))]
+    InvalidBuildRound {
+        source: ParseIntError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("派生路径未以 .drv 结尾：{value}"))]
+    InvalidDeriver { value: String, backtrace: Backtrace },
+    #[error2(display("内容寻址标记无效"))]
+    InvalidCa { backtrace: Backtrace },
+    #[error2(display("无效的分片编号：{value}"))]
+    InvalidShardId { value: u16, backtrace: Backtrace },
+    #[error2(display("不支持压缩方式 {value}"))]
+    InvalidCompression { value: String, backtrace: Backtrace },
 
-    #[error("StoreHash length mismatch: expected 32 base32 chars, found {actual}")]
-    StoreHashInvalidLength { actual: usize },
+    #[error2(display("StoreHash length mismatch: expected 32 base32 chars, found {actual}"))]
+    StoreHashInvalidLength { actual: usize, backtrace: Backtrace },
 
-    #[error("Invalid Nix base32 character '{char}' at index {index}")]
-    StoreHashInvalidChar { char: char, index: usize },
+    #[error2(display("Invalid Nix base32 character '{char}' at index {index}"))]
+    StoreHashInvalidChar {
+        char: char,
+        index: usize,
+        backtrace: Backtrace,
+    },
 
-    #[error("NarDigest missing 'sha256:' prefix in '{raw}'")]
-    NarDigestMissingPrefix { raw: String },
+    #[error2(display("NarDigest missing 'sha256:' prefix in '{raw}'"))]
+    NarDigestMissingPrefix { raw: String, backtrace: Backtrace },
 
-    #[error("Unsupported NarDigest algorithm '{algorithm}'; only sha256 is accepted")]
-    NarDigestInvalidAlgorithm { algorithm: String },
+    #[error2(display("Unsupported NarDigest algorithm '{algorithm}'; only sha256 is accepted"))]
+    NarDigestInvalidAlgorithm {
+        algorithm: String,
+        backtrace: Backtrace,
+    },
 
-    #[error("NarDigest hex decode failed: expected 64 hex characters, found {actual}")]
-    NarDigestInvalidHexLength { actual: usize },
+    #[error2(display("NarDigest hex decode failed: expected 64 hex characters, found {actual}"))]
+    NarDigestInvalidHexLength { actual: usize, backtrace: Backtrace },
 
-    #[error("Invalid hex character '{char}' in digest at index {index}")]
-    NarDigestInvalidHexChar { char: char, index: usize },
+    #[error2(display("Invalid hex character '{char}' in digest at index {index}"))]
+    NarDigestInvalidHexChar {
+        char: char,
+        index: usize,
+        backtrace: Backtrace,
+    },
 
-    #[error("Unsupported Nix hash algorithm '{algorithm}'; only sha256 is accepted")]
-    NixHashInvalidAlgorithm { algorithm: String },
+    #[error2(display("Unsupported Nix hash algorithm '{algorithm}'; only sha256 is accepted"))]
+    NixHashInvalidAlgorithm {
+        algorithm: String,
+        backtrace: Backtrace,
+    },
 
-    #[error("Nix hash length mismatch: expected {expected}, found {actual}")]
+    #[error2(display("Nix hash length mismatch: expected {expected}, found {actual}"))]
     NixHashInvalidLength {
         expected: &'static str,
         actual: usize,
+        backtrace: Backtrace,
     },
 
-    #[error("Invalid Nix hash character '{char}' at index {index}")]
-    NixHashInvalidChar { char: char, index: usize },
+    #[error2(display("Invalid Nix hash character '{char}' at index {index}"))]
+    NixHashInvalidChar {
+        char: char,
+        index: usize,
+        backtrace: Backtrace,
+    },
 
-    #[error("Invalid StorePath format: '{raw}'")]
-    InvalidStorePathFormat { raw: String },
+    #[error2(display("Invalid StorePath format: '{raw}'"))]
+    InvalidStorePathFormat { raw: String, backtrace: Backtrace },
 
-    #[error("Invalid NAR basename: '{raw}'")]
-    InvalidNarBasename { raw: String },
+    #[error2(display("Invalid NAR basename: '{raw}'"))]
+    InvalidNarBasename { raw: String, backtrace: Backtrace },
 
-    #[error("Unsupported system architecture identifier: '{raw}'")]
-    UnknownSystemArch { raw: String },
+    #[error2(display("Unsupported system architecture identifier: '{raw}'"))]
+    UnknownSystemArch { raw: String, backtrace: Backtrace },
 
-    #[error("运行编号必须为正整数")]
-    ZeroRunId,
+    #[error2(display("运行编号必须为正整数"))]
+    ZeroRunId { backtrace: Backtrace },
 
-    #[error("尝试编号必须为正整数")]
-    ZeroRunAttempt,
+    #[error2(display("尝试编号必须为正整数"))]
+    ZeroRunAttempt { backtrace: Backtrace },
 
-    #[error("运行编号无效")]
-    InvalidRunId(#[source] ParseIntError),
+    #[error2(display("运行编号无效"))]
+    InvalidRunId {
+        source: ParseIntError,
+        backtrace: Backtrace,
+    },
 
-    #[error("尝试编号无效")]
-    InvalidRunAttempt(#[source] ParseIntError),
+    #[error2(display("尝试编号无效"))]
+    InvalidRunAttempt {
+        source: ParseIntError,
+        backtrace: Backtrace,
+    },
 
-    #[error("作业标识为空、含首尾空白或控制字符")]
-    InvalidJobId,
+    #[error2(display("作业标识为空、含首尾空白或控制字符"))]
+    InvalidJobId { backtrace: Backtrace },
 
-    #[error("Runner 标识为空、含首尾空白或控制字符")]
-    InvalidRunnerId,
+    #[error2(display("Runner 标识为空、含首尾空白或控制字符"))]
+    InvalidRunnerId { backtrace: Backtrace },
 }
 
 #[derive(Debug, Display, EnumString, Clone, Copy, PartialEq, Eq, Hash)]
@@ -114,281 +143,398 @@ pub enum NarInfoField {
     Ca,
 }
 
-#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[derive(Display, Debug, Clone, PartialEq, Eq)]
 pub enum SizeField {
-    #[error("FileSize")]
     FileSize,
-    #[error("NarSize")]
     NarSize,
 }
 
-#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[derive(Error2, Debug, Clone, PartialEq, Eq)]
+#[error2(module, vis(pub))]
 pub enum NarInfoParseError {
-    #[error("Missing mandatory narinfo field: '{0}'")]
-    MissingRequiredField(NarInfoField),
-
-    #[error("Failed to parse integer field '{field}': {source}")]
-    InvalidNumber {
-        field: SizeField,
-        #[source]
-        source: ParseIntError,
+    #[error2(display("Missing mandatory narinfo field: '{field}'"))]
+    MissingRequiredField {
+        field: NarInfoField,
+        backtrace: Backtrace,
     },
 
-    #[error("Invalid URL or NAR basename: '{0}'")]
-    InvalidUrl(String),
+    #[error2(display("Failed to parse integer field '{field}': {source}"))]
+    InvalidNumber {
+        field: SizeField,
+        source: ParseIntError,
+        backtrace: Backtrace,
+    },
 
-    #[error("Deriver 无效：{0}")]
-    InvalidDeriver(String),
+    #[error2(display("Invalid URL or NAR basename: '{value}'"))]
+    InvalidUrl { value: String, backtrace: Backtrace },
 
-    #[error("narinfo 元数据无效：{0}")]
-    InvalidMetadata(#[source] Box<CoreError>),
-    #[error(transparent)]
-    Value(#[from] TypeError),
+    #[error2(display("Deriver 无效：{value}"))]
+    InvalidDeriver { value: String, backtrace: Backtrace },
 
-    #[error("Field '{0}' must not be empty")]
-    EmptyField(NarInfoField),
+    #[error2(display("narinfo 元数据无效：{source}"))]
+    InvalidMetadata { source: Box<CoreError> },
+    #[error2(display("{source}"))]
+    Value { source: TypeError },
 
-    #[error("Field '{0}' may only occur once")]
-    DuplicateField(NarInfoField),
+    #[error2(display("Field '{field}' must not be empty"))]
+    EmptyField {
+        field: NarInfoField,
+        backtrace: Backtrace,
+    },
 
-    #[error("Invalid hash in field '{field}': {source}")]
+    #[error2(display("Field '{field}' may only occur once"))]
+    DuplicateField {
+        field: NarInfoField,
+        backtrace: Backtrace,
+    },
+
+    #[error2(display("Invalid hash in field '{field}': {source}"))]
     InvalidHash {
         field: NarInfoField,
-        #[source]
         source: TypeError,
     },
 
-    #[error("Field '{0}' must be greater than zero")]
-    NonPositiveSize(SizeField),
+    #[error2(display("Field '{field}' must be greater than zero"))]
+    NonPositiveSize {
+        field: SizeField,
+        backtrace: Backtrace,
+    },
 
-    #[error("Malformed narinfo line: '{0}'")]
-    MalformedLine(String),
+    #[error2(display("Malformed narinfo line: '{value}'"))]
+    MalformedLine { value: String, backtrace: Backtrace },
 
-    #[error("NarInfo content is empty or contains no valid key-value pairs")]
-    EmptyContent,
+    #[error2(display("NarInfo content is empty or contains no valid key-value pairs"))]
+    EmptyContent { backtrace: Backtrace },
 }
 
-#[derive(Error, Debug, Clone, PartialEq, Eq)]
+/// 跨类型传播必须在调用处显式指定错误上下文。
+///
+/// ```compile_fail,E0277
+/// use nixcache_core::{CoreError, StoreHash};
+///
+/// fn parse(input: &str) -> Result<StoreHash, CoreError> {
+///     Ok(StoreHash::parse(input)?)
+/// }
+/// ```
+#[derive(Error2, Debug, Clone, PartialEq, Eq)]
+#[error2(module, vis(pub))]
 pub enum CoreError {
-    #[error(transparent)]
-    Validation(#[from] ValidationErrors),
-
-    #[error(transparent)]
-    Type(#[from] TypeError),
-
-    #[error(transparent)]
-    NarInfoParse(#[from] NarInfoParseError),
-
-    #[error("Invalid Schema v10 root index: {details}")]
-    InvalidIndex {
-        #[source]
-        details: IndexError,
+    #[error2(display("{source}"))]
+    Validation {
+        source: ValidationErrors,
+        backtrace: Backtrace,
     },
 
-    #[error("Invalid Schema v10 shard payload: {details}")]
-    InvalidShard {
-        #[source]
-        details: ShardError,
-    },
+    #[error2(display("{source}"))]
+    Type { source: TypeError },
 
-    #[error("Invalid Schema v10 index entry or metadata: {details}")]
-    InvalidEntry {
-        #[source]
-        details: EntryError,
-    },
+    #[error2(display("{source}"))]
+    NarInfoParse { source: NarInfoParseError },
 
-    #[error("Invalid Schema v10 shard descriptor set: {details}")]
-    InvalidShardSet {
-        #[source]
-        details: ShardError,
-    },
+    #[error2(display("Invalid Schema v10 root index: {source}"))]
+    InvalidIndex { source: IndexError },
 
-    #[error("上传时间账本无效：{details}")]
-    InvalidLedger {
-        #[source]
-        details: LedgerError,
-    },
-    #[error("Schema v10 {target} exceeds limit {limit} (actual {actual})")]
+    #[error2(display("Invalid Schema v10 shard payload: {source}"))]
+    InvalidShard { source: ShardError },
+
+    #[error2(display("Invalid Schema v10 index entry or metadata: {source}"))]
+    InvalidEntry { source: EntryError },
+
+    #[error2(display("Invalid Schema v10 shard descriptor set: {source}"))]
+    InvalidShardSet { source: ShardError },
+
+    #[error2(display("上传时间账本无效：{source}"))]
+    InvalidLedger { source: LedgerError },
+    #[error2(display("Schema v10 {target} exceeds limit {limit} (actual {actual})"))]
     LimitExceeded {
         target: LimitTarget,
         limit: u64,
         actual: u64,
+        backtrace: Backtrace,
     },
 
-    #[error(
+    #[error2(display(
         "Build receipt origin mismatch for entry {hash}: expected {expected:?}, got {actual:?}"
-    )]
+    ))]
     ReceiptOriginMismatch {
         hash: StoreHash,
         expected: Box<OriginMetadata>,
         actual: Option<Box<OriginMetadata>>,
+        backtrace: Backtrace,
     },
 
-    #[error("Invalid BuildReceipt: {details}")]
-    InvalidReceipt {
-        #[source]
-        details: ReceiptError,
-    },
+    #[error2(display("Invalid BuildReceipt: {source}"))]
+    InvalidReceipt { source: ReceiptError },
 }
 
-#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[derive(Error2, Debug, Clone, PartialEq, Eq)]
+#[error2(module, vis(pub))]
 pub enum EntryError {
-    #[error("归档 URL 无效：{0}")]
-    Url(#[source] TypeError),
-    #[error("受控清单签名无效：{0}")]
-    Binding(#[source] TypeError),
-    #[error("构建来源引用为空、包含控制字符或首尾空白")]
-    SourceRef,
-    #[error("官方证明的签名者名称与固定公钥不一致")]
-    OfficialSigner,
-    #[error("Deriver 不以 .drv 结尾：{0}")]
-    Deriver(StoreBasename),
-    #[error("条目名称 {name} 与路径 {path} 不匹配")]
-    Name { name: String, path: Box<StorePath> },
-    #[error("无来源平台时必须由受控清单重建且不能指定构建来源")]
-    MissingSystem,
-    #[error("受控清单与当前条目不一致")]
-    ManifestMismatch,
-    #[error("绑定清单后不可追加签名")]
-    AlreadyBound,
+    #[error2(display("归档 URL 无效：{source}"))]
+    Url { source: TypeError },
+    #[error2(display("受控清单签名无效：{source}"))]
+    Binding { source: TypeError },
+    #[error2(display("构建来源引用为空、包含控制字符或首尾空白"))]
+    SourceRef { backtrace: Backtrace },
+    #[error2(display("官方证明的签名者名称与固定公钥不一致"))]
+    OfficialSigner { backtrace: Backtrace },
+    #[error2(display("Deriver 不以 .drv 结尾：{value}"))]
+    Deriver {
+        value: StoreBasename,
+        backtrace: Backtrace,
+    },
+    #[error2(display("条目名称 {name} 与路径 {path} 不匹配"))]
+    Name {
+        name: String,
+        path: Box<StorePath>,
+        backtrace: Backtrace,
+    },
+    #[error2(display("无来源平台时必须由受控清单重建且不能指定构建来源"))]
+    MissingSystem { backtrace: Backtrace },
+    #[error2(display("受控清单与当前条目不一致"))]
+    ManifestMismatch { backtrace: Backtrace },
+    #[error2(display("绑定清单后不可追加签名"))]
+    AlreadyBound { backtrace: Backtrace },
 }
 
-#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[derive(Error2, Debug, Clone, PartialEq, Eq)]
+#[error2(module, vis(pub))]
 pub enum IndexError {
-    #[error("查询的 NAR 字节总量溢出")]
-    QueryBytesOverflow,
-    #[error("索引公钥为空或包含控制字符")]
-    PublicKey,
-    #[error("索引版本应为 {expected}，实为 {actual}")]
-    Version { expected: u32, actual: u32 },
-    #[error("索引仓库或注册表格式无效")]
-    Target,
-    #[error("分片 {0} 前缀无效")]
-    Prefix(ShardId),
-    #[error("空分片 {0} 含非空元数据")]
-    Empty(ShardId),
-    #[error("分片 {0} 大小为零")]
-    Size(ShardId),
-    #[error("非空分片 {0} 缺少正文摘要")]
-    MissingBlob(ShardId),
-    #[error("分片数应为 {expected}，实为 {actual}")]
-    Count { expected: usize, actual: usize },
-    #[error("分片 {id} 位于错误位置 {index}")]
-    Order { id: ShardId, index: usize },
-    #[error("索引条目数溢出")]
-    EntryOverflow,
-    #[error("根摘要应为 {expected}，实为 {actual}")]
-    Merkle { expected: String, actual: String },
-    #[error("索引仓库或注册表与请求目标不符")]
-    TargetMismatch,
+    #[error2(display("查询的 NAR 字节总量溢出"))]
+    QueryBytesOverflow { backtrace: Backtrace },
+    #[error2(display("索引公钥为空或包含控制字符"))]
+    PublicKey { backtrace: Backtrace },
+    #[error2(display("索引版本应为 {expected}，实为 {actual}"))]
+    Version {
+        expected: u32,
+        actual: u32,
+        backtrace: Backtrace,
+    },
+    #[error2(display("索引仓库或注册表格式无效"))]
+    Target { backtrace: Backtrace },
+    #[error2(display("分片 {id} 前缀无效"))]
+    Prefix { id: ShardId, backtrace: Backtrace },
+    #[error2(display("空分片 {id} 含非空元数据"))]
+    Empty { id: ShardId, backtrace: Backtrace },
+    #[error2(display("分片 {id} 大小为零"))]
+    Size { id: ShardId, backtrace: Backtrace },
+    #[error2(display("非空分片 {id} 缺少正文摘要"))]
+    MissingBlob { id: ShardId, backtrace: Backtrace },
+    #[error2(display("分片数应为 {expected}，实为 {actual}"))]
+    Count {
+        expected: usize,
+        actual: usize,
+        backtrace: Backtrace,
+    },
+    #[error2(display("分片 {id} 位于错误位置 {index}"))]
+    Order {
+        id: ShardId,
+        index: usize,
+        backtrace: Backtrace,
+    },
+    #[error2(display("索引条目数溢出"))]
+    EntryOverflow { backtrace: Backtrace },
+    #[error2(display("根摘要应为 {expected}，实为 {actual}"))]
+    Merkle {
+        expected: String,
+        actual: String,
+        backtrace: Backtrace,
+    },
+    #[error2(display("索引仓库或注册表与请求目标不符"))]
+    TargetMismatch { backtrace: Backtrace },
 }
 
-#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[derive(Error2, Debug, Clone, PartialEq, Eq)]
+#[error2(module, vis(pub))]
 pub enum ShardError {
-    #[error("分片版本应为 {expected}，实为 {actual}")]
-    Version { expected: u32, actual: u32 },
-    #[error("分片 {0} 前缀无效")]
-    Prefix(ShardId),
-    #[error("条目 {hash} 不属于分片 {id}")]
-    WrongShard { hash: StoreHash, id: ShardId },
-    #[error("条目 {hash} 的路径不匹配：{path}")]
+    #[error2(display("分片版本应为 {expected}，实为 {actual}"))]
+    Version {
+        expected: u32,
+        actual: u32,
+        backtrace: Backtrace,
+    },
+    #[error2(display("分片 {id} 前缀无效"))]
+    Prefix { id: ShardId, backtrace: Backtrace },
+    #[error2(display("条目 {hash} 不属于分片 {id}"))]
+    WrongShard {
+        hash: StoreHash,
+        id: ShardId,
+        backtrace: Backtrace,
+    },
+    #[error2(display("条目 {hash} 的路径不匹配：{path}"))]
     Path {
         hash: StoreHash,
         path: Box<StorePath>,
+        backtrace: Backtrace,
     },
-    #[error("分片编号应为 {expected}，实为 {actual}")]
-    Mismatch { expected: ShardId, actual: ShardId },
-    #[error("分片摘要应为 {expected}，实为 {actual}")]
+    #[error2(display("分片编号应为 {expected}，实为 {actual}"))]
+    Mismatch {
+        expected: ShardId,
+        actual: ShardId,
+        backtrace: Backtrace,
+    },
+    #[error2(display("分片摘要应为 {expected}，实为 {actual}"))]
     Merkle {
         expected: ShardMerkleHash,
         actual: ShardMerkleHash,
+        backtrace: Backtrace,
     },
-    #[error("分片数应为 {expected}，实为 {actual}")]
-    Count { expected: usize, actual: usize },
-    #[error("重复分片 {0}")]
-    Duplicate(ShardId),
-    #[error("缺少分片 {0}")]
-    Missing(ShardId),
+    #[error2(display("分片数应为 {expected}，实为 {actual}"))]
+    Count {
+        expected: usize,
+        actual: usize,
+        backtrace: Backtrace,
+    },
+    #[error2(display("重复分片 {id}"))]
+    Duplicate { id: ShardId, backtrace: Backtrace },
+    #[error2(display("缺少分片 {id}"))]
+    Missing { id: ShardId, backtrace: Backtrace },
 }
 
-#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[derive(Error2, Debug, Clone, PartialEq, Eq)]
+#[error2(module, vis(pub))]
 pub enum ReceiptError {
-    #[error("回执版本应为 {expected}，实为 {actual}")]
-    Version { expected: u32, actual: u32 },
-    #[error("上传条目 {0} 与回执平台不一致")]
-    System(StoreHash),
-    #[error("上传条目 {hash} 与路径 {path} 不一致")]
+    #[error2(display("回执版本应为 {expected}，实为 {actual}"))]
+    Version {
+        expected: u32,
+        actual: u32,
+        backtrace: Backtrace,
+    },
+    #[error2(display("上传条目 {hash} 与回执平台不一致"))]
+    System {
+        hash: StoreHash,
+        backtrace: Backtrace,
+    },
+    #[error2(display("上传条目 {hash} 与路径 {path} 不一致"))]
     Path {
         hash: StoreHash,
         path: Box<StorePath>,
+        backtrace: Backtrace,
     },
-    #[error("根产物 {0} 未被捕获或重复出现")]
-    Root(StoreHash),
+    #[error2(display("根产物 {hash} 未被捕获或重复出现"))]
+    Root {
+        hash: StoreHash,
+        backtrace: Backtrace,
+    },
 }
 
-#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[derive(Error2, Debug, Clone, PartialEq, Eq)]
+#[error2(module, vis(pub))]
 pub enum LedgerError {
-    #[error("冻结轮次 {round} 晚于验收尝试 {attempt}")]
+    #[error2(display("冻结轮次 {round} 晚于验收尝试 {attempt}"))]
     RetryOrder {
         round: BuildRound,
         attempt: RunAttempt,
+        backtrace: Backtrace,
     },
-    #[error("账本更新时间早于 {0}")]
-    TimeOrder(Timestamp),
-    #[error("待确认的发布时间 {0} 未关联有效的上传或重建批次")]
-    Pending(Timestamp),
-    #[error("官方证明键 {key} 与路径散列 {actual} 不一致")]
-    OfficialKey { key: StoreHash, actual: StoreHash },
-    #[error("未核实路径与有效路径重叠：{0}")]
-    Unverified(StoreHash),
-    #[error("隔离路径未登记上传时间：{0}")]
-    Isolated(StoreHash),
-    #[error("修复路径未登记上传时间或仍处于隔离中：{0}")]
-    Repaired(StoreHash),
-    #[error("清单数量 {manifests} 与上传 {uploads}、待回收 {retired} 不一致")]
+    #[error2(display("账本更新时间早于 {time}"))]
+    TimeOrder {
+        time: Timestamp,
+        backtrace: Backtrace,
+    },
+    #[error2(display("待确认的发布时间 {time} 未关联有效的上传或重建批次"))]
+    Pending {
+        time: Timestamp,
+        backtrace: Backtrace,
+    },
+    #[error2(display("官方证明键 {key} 与路径散列 {actual} 不一致"))]
+    OfficialKey {
+        key: StoreHash,
+        actual: StoreHash,
+        backtrace: Backtrace,
+    },
+    #[error2(display("未核实路径与有效路径重叠：{hash}"))]
+    Unverified {
+        hash: StoreHash,
+        backtrace: Backtrace,
+    },
+    #[error2(display("隔离路径未登记上传时间：{hash}"))]
+    Isolated {
+        hash: StoreHash,
+        backtrace: Backtrace,
+    },
+    #[error2(display("修复路径未登记上传时间或仍处于隔离中：{hash}"))]
+    Repaired {
+        hash: StoreHash,
+        backtrace: Backtrace,
+    },
+    #[error2(display("清单数量 {manifests} 与上传 {uploads}、待回收 {retired} 不一致"))]
     ManifestScope {
         manifests: usize,
         uploads: usize,
         retired: usize,
+        backtrace: Backtrace,
     },
-    #[error("相同压缩摘要的大小不一致：{0}")]
-    ArchiveConflict(NarDigest),
-    #[error("路径 {0} 与上传记录的键不一致")]
-    EntryMismatch(StoreHash),
-    #[error("路径清单被多个索引条目引用或正待回收：{0}")]
-    ManifestConflict(NarDigest),
+    #[error2(display("相同压缩摘要的大小不一致：{digest}"))]
+    ArchiveConflict {
+        digest: NarDigest,
+        backtrace: Backtrace,
+    },
+    #[error2(display("路径 {hash} 与上传记录的键不一致"))]
+    EntryMismatch {
+        hash: StoreHash,
+        backtrace: Backtrace,
+    },
+    #[error2(display("路径清单被多个索引条目引用或正待回收：{digest}"))]
+    ManifestConflict {
+        digest: NarDigest,
+        backtrace: Backtrace,
+    },
 
-    #[error("保留天数必须为正整数")]
-    ZeroDays,
-    #[error("保留天数溢出：{0}")]
-    DaysOverflow(u64),
-    #[error("保留期截止时间溢出")]
-    CutoffOverflow,
-    #[error("上传账本头部无效")]
-    Header,
-    #[error("原始 Nix 指纹格式错误")]
-    Fingerprint,
-    #[error("缺失正文的指纹与隔离范围不符：{0}")]
-    FingerprintMismatch(StoreHash),
-    #[error("压缩归档大小为零：{0}")]
-    ZeroSize(NarDigest),
-    #[error("已退出索引的路径引用未知清单：{0}")]
-    UnknownManifest(NarDigest),
-    #[error("官方路径同时出现在私有索引中：{0}")]
-    OfficialConflict(StoreHash),
-    #[error("捕获的路径已不存在：{0}")]
-    MissingObserved(StoreHash),
-    #[error("缺少上传时间：{0}")]
-    MissingTimestamp(StoreHash),
-    #[error("缺少归档记录：{0}")]
-    MissingArchive(StoreHash),
-    #[error("验收重试冻结时间无效：{0}")]
-    InvalidRetry(i64),
+    #[error2(display("保留天数必须为正整数"))]
+    ZeroDays { backtrace: Backtrace },
+    #[error2(display("保留天数溢出：{value}"))]
+    DaysOverflow { value: u64, backtrace: Backtrace },
+    #[error2(display("保留期截止时间溢出"))]
+    CutoffOverflow { backtrace: Backtrace },
+    #[error2(display("上传账本头部无效"))]
+    Header { backtrace: Backtrace },
+    #[error2(display("原始 Nix 指纹格式错误"))]
+    Fingerprint { backtrace: Backtrace },
+    #[error2(display("缺失正文的指纹与隔离范围不符：{hash}"))]
+    FingerprintMismatch {
+        hash: StoreHash,
+        backtrace: Backtrace,
+    },
+    #[error2(display("压缩归档大小为零：{digest}"))]
+    ZeroSize {
+        digest: NarDigest,
+        backtrace: Backtrace,
+    },
+    #[error2(display("已退出索引的路径引用未知清单：{digest}"))]
+    UnknownManifest {
+        digest: NarDigest,
+        backtrace: Backtrace,
+    },
+    #[error2(display("官方路径同时出现在私有索引中：{hash}"))]
+    OfficialConflict {
+        hash: StoreHash,
+        backtrace: Backtrace,
+    },
+    #[error2(display("捕获的路径已不存在：{hash}"))]
+    MissingObserved {
+        hash: StoreHash,
+        backtrace: Backtrace,
+    },
+    #[error2(display("缺少上传时间：{hash}"))]
+    MissingTimestamp {
+        hash: StoreHash,
+        backtrace: Backtrace,
+    },
+    #[error2(display("缺少归档记录：{hash}"))]
+    MissingArchive {
+        hash: StoreHash,
+        backtrace: Backtrace,
+    },
+    #[error2(display("验收重试冻结时间无效：{value}"))]
+    InvalidRetry { value: i64, backtrace: Backtrace },
 }
 
 /// 批量校验至少有两处独立失败时保留每一项，单项失败仍直接返回其具体类别。
-#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationErrors(Vec<CoreError>);
+
+impl std::error::Error for ValidationErrors {}
 
 impl ValidationErrors {
     pub fn errors(&self) -> &[CoreError] {
@@ -412,7 +558,7 @@ pub(crate) fn checked(mut errors: Vec<CoreError>) -> Result<(), CoreError> {
     match errors.len() {
         0 => Ok(()),
         1 => Err(errors.remove(0)),
-        _ => Err(ValidationErrors(errors).into()),
+        _ => Err(ValidationErrors(errors).context(core_error::Validation2)),
     }
 }
 

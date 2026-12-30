@@ -1,5 +1,6 @@
 //! 从明确登记的派生沿输入边追溯到构建工具、源码和中间产物。
 //! 同派生的其他静态输出仅保留为收尾候选，不参与后台授权或决定捕获起点。
+use error2::prelude::*;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt::{self, Formatter},
@@ -155,7 +156,8 @@ async fn realised<'a>(
         return Ok(str::from_utf8(&result.stdout)?
             .lines()
             .map(StorePath::parse)
-            .collect::<Result<_, _>>()?);
+            .collect::<Result<_, _>>()
+            .attach()?);
     }
     let mut known: HashSet<_> = candidates.into_iter().collect();
     let paths = known.iter().copied().collect::<Vec<_>>();
@@ -167,7 +169,7 @@ async fn realised<'a>(
         )
         .await?;
         for path in str::from_utf8(&result.stdout)?.lines() {
-            if !known.remove(&StorePath::parse(path)?) {
+            if !known.remove(&StorePath::parse(path).attach()?) {
                 return Err(BuildError::UnknownPath.into());
             }
         }
@@ -176,7 +178,7 @@ async fn realised<'a>(
 }
 
 fn full_path(path: &str) -> Result<StorePath, ProxyError> {
-    Ok(StoreBasename::parse(path)?.to_path())
+    Ok(StoreBasename::parse(path).attach()?.to_path())
 }
 
 #[derive(Deserialize)]
@@ -255,7 +257,7 @@ async fn preview(
             .args(batch.iter().map(|(drv, name)| format!("{drv}^{name}"))),
     )
     .await?;
-    let items: Vec<Preview> = from_slice(&result.stdout)?;
+    let items: Vec<Preview> = from_slice(&result.stdout).attach()?;
     let mut resolved = HashMap::new();
     let mut pending: HashSet<_> = batch
         .iter()
@@ -311,7 +313,7 @@ impl Graph {
         {
             return Err(BuildError::PlanDigest.into());
         }
-        let plan: Plan = from_slice(&bytes)?;
+        let plan: Plan = from_slice(&bytes).attach()?;
         if identity.repo != plan.repo
             || BuildIdentity::input_hash(plan.input_id.as_bytes()) != identity.input_hash
             || system != plan.system
@@ -338,7 +340,7 @@ impl Graph {
         let Derivations {
             version,
             derivations,
-        } = from_slice(&result.stdout)?;
+        } = from_slice(&result.stdout).attach()?;
         drop(result);
         let mut selectors = HashSet::new();
         for target in &mut targets {
@@ -478,7 +480,7 @@ impl Graph {
                 expected.insert((target.drv_path.clone(), name.clone()), Some(path.clone()));
             }
         }
-        let partial = match from_slice(report)? {
+        let partial = match from_slice(report).attach()? {
             Report::Failed { derivations }
                 if derivations.len() == targets.len()
                     && derivations

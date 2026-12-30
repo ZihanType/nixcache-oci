@@ -1,4 +1,5 @@
 //! 捕获时只向官方缓存发送候选路径的哈希。保留可离线复验的签名，不下载 NAR。
+use error2::prelude::*;
 use nixcache_core::PublicKey;
 use nixcache_core::widen;
 use std::time::Duration;
@@ -91,7 +92,7 @@ pub(crate) async fn lookup(
     }
     str::from_utf8(&body)
         .ok()
-        .and_then(|text| NarInfo::parse(text).ok())
+        .and_then(|text| NarInfo::parse(text).attach().ok())
         .ok_or(LookupError::Metadata)
 }
 
@@ -194,6 +195,7 @@ fn proof(item: &NixPathInfoItem, signature: &NixSignature) -> Option<OfficialEvi
         references: item.normalized_references(),
         signature: signature.to_owned(),
     })
+    .attach()
     .ok()
 }
 

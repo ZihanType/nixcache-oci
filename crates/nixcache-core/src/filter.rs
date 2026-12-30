@@ -1,17 +1,20 @@
+use crate::error::core_error;
+use crate::error::index_error;
+use crate::error::shard_error;
+use error2::prelude::*;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
     ops::Deref,
     str::FromStr,
 };
-use thiserror::Error;
 
 use crate::{JobId, RunId};
 use strum::EnumString;
 use time::UtcDateTime;
 
 use crate::{
-    error::{CoreError, IndexError, ShardError},
+    error::CoreError,
     timestamp,
     types::{IndexEntry, StoreHash, SystemArch},
 };
@@ -123,15 +126,17 @@ pub enum MatchReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pattern(String);
 
-#[derive(Debug, Error, PartialEq, Eq)]
-#[error("筛选模式不能为空")]
-pub struct EmptyPattern;
+#[derive(Debug, Error2)]
+#[error2(display("筛选模式不能为空"))]
+pub struct EmptyPattern {
+    backtrace: Backtrace,
+}
 
 impl FromStr for Pattern {
     type Err = EmptyPattern;
     fn from_str(pattern: &str) -> Result<Self, Self::Err> {
         if pattern.trim().is_empty() {
-            return Err(EmptyPattern);
+            return EmptyPattern2.fail();
         }
         Ok(Self(pattern.to_owned()))
     }
@@ -588,12 +593,12 @@ pub fn evaluate_cache_query(
 
     for (hash, entry) in entries {
         if entry.narinfo_meta.store_path.hash() != hash {
-            return Err(CoreError::InvalidShard {
-                details: ShardError::Path {
-                    hash: hash.clone(),
-                    path: Box::new(entry.narinfo_meta.store_path.clone()),
-                },
-            });
+            return Err(shard_error::Path2 {
+                hash: hash.clone(),
+                path: Box::new(entry.narinfo_meta.store_path.clone()),
+            }
+            .build()
+            .context(core_error::InvalidShard2));
         }
         let deps = entry
             .narinfo_meta
@@ -722,11 +727,11 @@ pub fn evaluate_cache_query(
             unmatched_entries.insert(hash.clone(), entry.clone());
             &mut unmatched_bytes
         };
-        *sum =
-            sum.checked_add(u128::from(entry.nar_size.get()))
-                .ok_or(CoreError::InvalidIndex {
-                    details: IndexError::QueryBytesOverflow,
-                })?;
+        *sum = sum.checked_add(u128::from(entry.nar_size.get())).ok_or(
+            index_error::QueryBytesOverflow2
+                .build()
+                .context(core_error::InvalidIndex2),
+        )?;
     }
 
     final_matched_hashes.sort();
@@ -751,7 +756,7 @@ mod tests {
     #[test]
     fn empty_filters_are_never_a_wildcard_and_totals_fit_two_maximal_entries() {
         for raw in ["", "  ", "\t"] {
-            assert_eq!(raw.parse::<Pattern>(), Err(EmptyPattern));
+            assert!(matches!(raw.parse::<Pattern>(), Err(EmptyPattern { .. })));
         }
         let entries = [("0", u64::MAX), ("1", 1)]
             .into_iter()

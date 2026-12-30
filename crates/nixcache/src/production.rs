@@ -1,4 +1,5 @@
 //! 全局生产快照。所有读取和后续写入都以同一份已提交的 OCI 清单为准。
+use error2::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Deref,
@@ -116,7 +117,7 @@ impl Staged {
         }
         Ok(Self {
             previous,
-            frozen_at: index.created().unix_timestamp().try_into()?,
+            frozen_at: index.created().unix_timestamp().try_into().attach()?,
             index,
         })
     }
@@ -183,7 +184,7 @@ impl Prepared {
         entries: &Entries,
         ledger: &UploadLedgerDraft,
     ) -> Result<(), BuilderError> {
-        let previous = NarDigest::parse(self.staged.previous.as_str())?;
+        let previous = NarDigest::parse(self.staged.previous.as_str()).attach()?;
         if !ledger.history.contains(&previous)
             || ledger.updated.utc() != self.staged.index.created()
         {
@@ -254,7 +255,9 @@ impl Production {
         // 清单摘要依赖账本字节，只能在回读时绑定。后续替换生产入口时保留首次提交的摘要。
         for (at, source) in &mut ledger.pending_commits {
             match source {
-                None if *at == ledger.updated => *source = Some(NarDigest::parse(digest.as_str())?),
+                None if *at == ledger.updated => {
+                    *source = Some(NarDigest::parse(digest.as_str()).attach()?)
+                }
                 Some(prior) if ledger.history.contains(prior) => {}
                 _ => return Err(BuilderError::Production(ProductionError::RenewalMismatch)),
             }
@@ -340,7 +343,7 @@ impl Production {
                     .retired_paths
                     .insert(old.digest.clone(), existing.narinfo_meta.store_path.clone());
             }
-            let artifact = ManagedArchive::try_new(entry.nar_digest.clone(), file_size)?;
+            let artifact = ManagedArchive::try_new(entry.nar_digest.clone(), file_size).attach()?;
             if ledger
                 .manifests
                 .insert(manifest_digest.clone(), artifact.clone())
@@ -410,11 +413,13 @@ impl Production {
             }
         }
         let now = publication_time();
-        ledger.refresh_closure(
-            entries.iter().map(|(hash, entry)| (hash, entry.as_ref())),
-            observed,
-            now,
-        )?;
+        ledger
+            .refresh_closure(
+                entries.iter().map(|(hash, entry)| (hash, entry.as_ref())),
+                observed,
+                now,
+            )
+            .attach()?;
         let selected = observed
             .iter()
             .map(|hash| {
@@ -485,10 +490,15 @@ impl ProductionDraft {
         let required = official_closure(&entries, &ledger)?;
         ledger.official.retain(|hash, _| required.contains(hash));
         check_ledger_and_references(&ledger, &entries)?;
-        ledger.history.insert(NarDigest::parse(digest.as_str())?);
+        ledger
+            .history
+            .insert(NarDigest::parse(digest.as_str()).attach()?);
         ledger.retries.retain(|_, retry| retry.active(now));
-        ledger.updated = Timestamp::precise(now)?;
-        let ledger = oci.retention().write_ledger(&ledger.finish()?).await?;
+        ledger.updated = Timestamp::precise(now).attach()?;
+        let ledger = oci
+            .retention()
+            .write_ledger(&ledger.finish().attach()?)
+            .await?;
         let index = if dirty.is_empty() {
             // 纯续期保留根和分片原始描述符。
             oci.indexes().renew(&manifest, &ledger, now)?
@@ -509,10 +519,11 @@ pub(crate) async fn write_shards<T: OciTransport + Clone>(
     key: PublicKey,
     now: UtcDateTime,
 ) -> Result<(), BuilderError> {
-    root.set_publication(Timestamp::precise(now)?, key);
+    root.set_publication(Timestamp::precise(now).attach()?, key);
     // 先清除变化分片的旧描述，最后一条路径退出的分片不会再生成新层。
     for id in &dirty {
-        root.replace_shard(ShardDescriptor::empty(*id)?)?;
+        root.replace_shard(ShardDescriptor::empty(*id).attach()?)
+            .attach()?;
     }
     let changed = entries
         .into_iter()
@@ -522,23 +533,26 @@ pub(crate) async fn write_shards<T: OciTransport + Clone>(
     let changes = partition_entries_by_shard(changed);
     let updates = stream::iter(changes)
         .map(|(id, entries)| async move {
-            let payload = ShardDataPayload::with_entries(id, entries)?;
+            let payload = ShardDataPayload::with_entries(id, entries).attach()?;
             let (digest, compressed, uncompressed) =
                 oci.indexes().push_shard_data(&payload).await?;
-            Ok::<_, BuilderError>(ShardDescriptor::new(
-                payload.shard_id,
-                digest,
-                compressed,
-                uncompressed,
-                payload.len(),
-                payload.compute_merkle_hash()?,
-            )?)
+            Ok::<_, BuilderError>(
+                ShardDescriptor::new(
+                    payload.shard_id,
+                    digest,
+                    compressed,
+                    uncompressed,
+                    payload.len(),
+                    payload.compute_merkle_hash().attach()?,
+                )
+                .attach()?,
+            )
         })
         .buffer_unordered(CONCURRENCY)
         .try_collect::<Vec<_>>()
         .await?;
     for descriptor in updates {
-        root.replace_shard(descriptor)?;
+        root.replace_shard(descriptor).attach()?;
     }
     Ok(())
 }
@@ -570,12 +584,12 @@ pub(crate) async fn read_contents<T: OciTransport + Clone>(
         .indexes()
         .decode_root_manifest(manifest, reference)
         .await?;
-    if key.is_none() && (root.public_key.is_some() || root.total_entries()? != 0) {
+    if key.is_none() && (root.public_key.is_some() || root.total_entries().attach()? != 0) {
         return Err(BuilderError::Production(ProductionError::MissingKey));
     }
     if let Some(key) = key
         && (root.public_key.as_ref() != Some(key)
-            && !(root.public_key.is_none() && root.total_entries()? == 0))
+            && !(root.public_key.is_none() && root.total_entries().attach()? == 0))
     {
         return Err(BuilderError::Production(ProductionError::WrongKey));
     }

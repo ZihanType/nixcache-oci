@@ -1,4 +1,6 @@
 Status: ready-for-agent
+Resolution: resolved
+Resolved on: 2026-12-30
 
 # 建立 error2 传播测试
 
@@ -9,3 +11,7 @@ Status: ready-for-agent
 - 在[根清单](../../../Cargo.toml)统一声明 `error2` 0.14.0，关闭默认功能，成员按需启用 `derive`。同步锁文件，运行 `python3 test/test-workspace-deps.py`。
 - 覆盖根错误、带第三方来源的转换、同型传播、尾返回、异步调用、闭包及跨 crate 调用，按调用顺序核对文件、行和列。调用点附近取得预期位置，避免写死源码行号。
 - 验证漏掉一次附加和重复附加均能被测试识别。`Option` 的正常缺省和错误传播分别测试。第三方多层来源仍能沿 `source()` 取得。
+
+## Comments
+
+在筛选模式解析和跨 crate 测试里验证了根错误、包装、闭包、异步和尾返回。相同类型的调用点按故障到调用方排列，转换后的外层错误在前。覆盖缺省、漏记和重复记录。依赖规则检查通过。编译失败测试确认 TypeError 不能通过裸问号隐式转换为 CoreError，显式转换只记录一次调用位置。

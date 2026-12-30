@@ -1,6 +1,7 @@
 //! 个人代理按调用、构建代理按整轮保留读取故障，防止并行请求的成功掩盖失败。
 use crate::nix::diagnostic::{Decision, Stage};
 use crate::server::ServerCause;
+use error2::prelude::*;
 use nixcache_core::PublicKey;
 use std::{
     error::Error,
@@ -123,7 +124,7 @@ impl ReadHealth {
 
     // Nix 可能把无效签名当作没有替代品。提前将它记为不可降级的故障。
     pub(super) fn verify(&self, hash: &StoreHash, body: &str, private: bool) -> Option<String> {
-        let verified = NarInfo::parse(body).ok().and_then(|info| {
+        let verified = NarInfo::parse(body).attach().ok().and_then(|info| {
             let key = if private {
                 self.private_key.as_deref()?
             } else {

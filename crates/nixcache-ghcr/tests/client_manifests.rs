@@ -158,8 +158,7 @@ fn image_index_checks_children_platforms_and_external_fields_at_construction() {
     );
     assert!(from_str::<OciImageIndex>(&raw.replacen('{', r#"{"x":1,"x":2,"#, 1)).is_err());
     assert!(
-        matches!(build_image_index(vec![child.clone(),child.clone()], "duplicate"),
-        Err(OciError::InvalidDescriptor(DescriptorError::DuplicatePlatform(d))) if d == child.digest)
+        matches!(build_image_index(vec![child.clone(),child.clone()], "duplicate"), Err(OciError::InvalidDescriptor(DescriptorError::DuplicatePlatform(d))) if d == child.digest)
     );
     let mut conflict = child.clone();
     conflict.annotations =
@@ -492,13 +491,11 @@ async fn rejected_path_tags_keep_the_failing_field_without_a_registry_read() {
     let bad_archive = "nixcache-path-s66mzxpvicwk07gjbjfw9izjfa797vsw-abcd"
         .parse()
         .unwrap();
-    assert!(matches!(
-        path.read(&bad_hash,&key).await,
-        Err(OciError::InvalidDescriptor(DescriptorError::TagHash{tag,..})) if tag==bad_hash
-    ));
-    assert!(matches!(
-        path.read(&bad_archive,&key).await,
-        Err(OciError::InvalidDescriptor(DescriptorError::TagArchive{tag,..})) if tag==bad_archive
-    ));
+    assert!(
+        matches!(path.read(&bad_hash,&key).await, Err(OciError::InvalidDescriptor(DescriptorError::TagHash{tag,..})) if tag==bad_hash)
+    );
+    assert!(
+        matches!(path.read(&bad_archive,&key).await, Err(OciError::InvalidDescriptor(DescriptorError::TagArchive{tag,..})) if tag==bad_archive)
+    );
     assert!(transport.request_urls.is_empty());
 }

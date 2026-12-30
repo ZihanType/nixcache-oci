@@ -381,11 +381,11 @@ async fn unreadable_header_invalid_digest_and_wrong_digest_are_distinct_at_strea
             ));
         } else if header == "<invalid UTF-8>" {
             assert!(
-                matches!(err,OciError::InvalidDigestHeader{source:DigestHeaderError::Syntax(source),..} if source.raw()=="<invalid UTF-8>")
+                matches!(err, OciError::InvalidDigestHeader{source:DigestHeaderError::Syntax(source),..} if source.raw()=="<invalid UTF-8>")
             );
         } else {
             assert!(
-                matches!(err,OciError::HeaderDigestMismatch{header,expected,..} if header==other && expected==digest)
+                matches!(err, OciError::HeaderDigestMismatch{header,expected,..} if header==other && expected==digest)
             );
         }
         assert!(stream.next().await.is_none());

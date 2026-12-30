@@ -1,3 +1,5 @@
+use error2::prelude::*;
+use nixcache_core::error::core_error;
 use std::{
     io::{Error as IoError, ErrorKind},
     iter,
@@ -517,6 +519,6 @@ impl From<TransportError> for OciError {
 
 impl From<TypeError> for OciError {
     fn from(err: TypeError) -> Self {
-        Self::Core(CoreError::Type(err))
+        Self::Core(err.context(core_error::Type2))
     }
 }

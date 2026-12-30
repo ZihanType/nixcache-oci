@@ -248,7 +248,7 @@ fn repeated_receipt_origin_is_rejected_before_selection() {
         };
         assert!(matches!(
             selection(&ctx, 2.try_into().unwrap()),
-            Err(WorkflowError::Decode(JsonError::DuplicateKey(_)))
+            Err(WorkflowError::Decode(JsonError::DuplicateKey { .. }))
         ));
     }
 }

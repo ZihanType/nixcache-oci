@@ -439,9 +439,7 @@ mod tests {
             }
         }
         assert!(
-            matches!(UploadJournal::from_writer(Box::new(Broken), false),
-                Err(JournalError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
-            )
+            matches!(UploadJournal::from_writer(Box::new(Broken), false), Err(JournalError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied)
         );
     }
 }

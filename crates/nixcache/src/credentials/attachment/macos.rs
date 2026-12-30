@@ -76,10 +76,9 @@ mod tests {
         let missing = SecError::from_code(errSecItemNotFound);
         assert!(lookup_result(Err(missing)).unwrap().is_none());
         for code in [errSecAuthFailed, errSecIO, errSecDuplicateItem] {
-            assert!(matches!(
-                lookup_result(Err(SecError::from_code(code))),
-                Err(CredentialError::Security(error)) if error.code() == code
-            ));
+            assert!(
+                matches!(lookup_result(Err(SecError::from_code(code))), Err(CredentialError::Security(error)) if error.code() == code)
+            );
         }
     }
 
@@ -90,10 +89,9 @@ mod tests {
             CredentialError::Duplicate
         ));
         for code in [errSecAuthFailed, errSecIO, errSecItemNotFound] {
-            assert!(matches!(
-                insert_error(SecError::from_code(code)),
-                CredentialError::Security(error) if error.code() == code
-            ));
+            assert!(
+                matches!(insert_error(SecError::from_code(code)), CredentialError::Security(error) if error.code() == code)
+            );
         }
     }
 }

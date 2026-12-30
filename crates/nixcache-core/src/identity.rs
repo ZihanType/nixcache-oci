@@ -3,7 +3,8 @@ use std::{fmt, num::NonZeroU64, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
-use crate::TypeError;
+use crate::{TypeError, error::type_error};
+use error2::prelude::*;
 
 macro_rules! number {
     ($name:ident, $zero:ident, $invalid:ident) => {
@@ -24,7 +25,7 @@ macro_rules! number {
             type Error = TypeError;
 
             fn try_from(value: u64) -> Result<Self, Self::Error> {
-                NonZeroU64::new(value).map(Self).ok_or(TypeError::$zero)
+                NonZeroU64::new(value).map(Self).context(type_error::$zero)
             }
         }
 
@@ -32,8 +33,8 @@ macro_rules! number {
             type Err = TypeError;
 
             fn from_str(text: &str) -> Result<Self, Self::Err> {
-                let value = text.parse::<u64>().map_err(TypeError::$invalid)?;
-                Self::try_from(value)
+                let value = text.parse::<u64>().context(type_error::$invalid)?;
+                Self::try_from(value).attach()
             }
         }
 
@@ -45,9 +46,9 @@ macro_rules! number {
     };
 }
 
-number!(RunId, ZeroRunId, InvalidRunId);
-number!(RunAttempt, ZeroRunAttempt, InvalidRunAttempt);
-number!(BuildRound, ZeroBuildRound, InvalidBuildRound);
+number!(RunId, ZeroRunId2, InvalidRunId2);
+number!(RunAttempt, ZeroRunAttempt2, InvalidRunAttempt2);
+number!(BuildRound, ZeroBuildRound2, InvalidBuildRound2);
 
 impl BuildRound {
     /// 构建轮次沿用首次产生该轮输入的尝试编号，用于定位原加密附件。
@@ -83,7 +84,7 @@ macro_rules! identifier {
                     || value.trim() != value
                     || value.contains(char::is_control)
                 {
-                    return Err(TypeError::$error);
+                    return type_error::$error.fail();
                 }
                 Ok(Self(value))
             }
@@ -93,7 +94,7 @@ macro_rules! identifier {
             type Error = TypeError;
 
             fn try_from(value: &str) -> Result<Self, Self::Error> {
-                Self::try_from(value.to_owned())
+                Self::try_from(value.to_owned()).attach()
             }
         }
 
@@ -101,7 +102,7 @@ macro_rules! identifier {
             type Err = TypeError;
 
             fn from_str(text: &str) -> Result<Self, Self::Err> {
-                Self::try_from(text)
+                Self::try_from(text).attach()
             }
         }
 
@@ -113,8 +114,8 @@ macro_rules! identifier {
     };
 }
 
-identifier!(JobId, InvalidJobId);
-identifier!(RunnerId, InvalidRunnerId);
+identifier!(JobId, InvalidJobId2);
+identifier!(RunnerId, InvalidRunnerId2);
 
 /// 只有无法恢复原始来源的索引条目可以整体缺失来源。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]

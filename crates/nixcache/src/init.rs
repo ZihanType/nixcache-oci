@@ -1,4 +1,5 @@
 //! 唯一建包入口。只在核实私有空包之后提交第一份全局生产索引和账本。
+use error2::prelude::*;
 use std::time::Duration;
 
 use nixcache_core::{CacheIndexRoot, Repository, UploadLedger};
@@ -123,7 +124,8 @@ pub async fn initialize_cache(
         let key = ctx.public_key.as_ref();
         let (root, entries, ledger) =
             read_contents(&oci, &manifest, (&INDEX_TAG).into(), key).await?;
-        if root.total_entries()? != entries.len() || ledger.uploads.len() != entries.len() {
+        if root.total_entries().attach()? != entries.len() || ledger.uploads.len() != entries.len()
+        {
             return Err(BuilderError::Initialization(
                 InitializationError::MissingProduction,
             ));
@@ -161,13 +163,16 @@ pub async fn initialize_cache(
     }
     let ledger = oci
         .retention()
-        .write_ledger(&UploadLedger::for_repository(
-            oci.repo().clone(),
-            oci.authority().into(),
-            UtcDateTime::now(),
-        )?)
+        .write_ledger(
+            &UploadLedger::for_repository(
+                oci.repo().clone(),
+                oci.authority().into(),
+                UtcDateTime::now(),
+            )
+            .attach()?,
+        )
         .await?;
-    let root = CacheIndexRoot::for_repository(oci.repo().clone(), oci.authority())?;
+    let root = CacheIndexRoot::for_repository(oci.repo().clone(), oci.authority()).attach()?;
     let body = indexes.prepare(&root, &ledger, UtcDateTime::now()).await?;
     if !indexes.create(&body).await? {
         return Err(BuilderError::Initialization(

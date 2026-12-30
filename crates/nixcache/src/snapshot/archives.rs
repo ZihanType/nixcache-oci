@@ -316,8 +316,9 @@ mod tests {
             }),
         ]);
         let mut received = 0;
-        assert!(matches!(expected.verify_stream(body, &mut received).await,
-            Err(BuilderError::Oci(OciError::SizeMismatch { actual, .. })) if actual == expected.compressed));
+        assert!(
+            matches!(expected.verify_stream(body, &mut received).await, Err(BuilderError::Oci(OciError::SizeMismatch { actual, .. })) if actual == expected.compressed)
+        );
         assert_eq!(received, expected.compressed);
         expected.raw = 4;
         assert!(expected.verify(bytes.as_slice()).await.is_err());

@@ -1,4 +1,5 @@
 // 独立核对 已验签的生产快照与 Packages 可读版本，始终通过 HEAD 核实归档，不下载 NAR。
+use error2::prelude::*;
 mod diagnostic;
 
 use nixcache_core::widen;
@@ -493,7 +494,12 @@ async fn read(oci: &Client, (kind, id): Task) -> Read {
                 oci.manifests()
                     .get_with_digest(&id)
                     .await?
-                    .map(|raw| Ok((widen(raw.body().len()), from_slice(raw.body().as_bytes())?)))
+                    .map(|raw| {
+                        Ok((
+                            widen(raw.body().len()),
+                            from_slice(raw.body().as_bytes()).attach()?,
+                        ))
+                    })
                     .transpose()
             }
             .await;

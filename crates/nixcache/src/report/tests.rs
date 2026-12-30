@@ -300,8 +300,7 @@ fn upload_totals_cannot_wrap_around() {
             complete: true,
         },
     });
-    assert!(matches!(
-        summarize(rows.into(), Kind::Uploads, at(0), at(1), Vec::new()),
-        Err(ReportError::UploadOverflow { day }) if day == "2026-12-01"
-    ));
+    assert!(
+        matches!(summarize(rows.into(), Kind::Uploads, at(0), at(1), Vec::new()), Err(ReportError::UploadOverflow { day }) if day == "2026-12-01")
+    );
 }

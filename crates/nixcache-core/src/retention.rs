@@ -1,4 +1,7 @@
 // 上传时间与内容分片分开记录；仅成功发布刷新，GC 不依赖永久保留根。
+use crate::error::core_error;
+use crate::error::ledger_error;
+use error2::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     num::NonZeroU64,
@@ -50,7 +53,9 @@ impl TryFrom<ArchiveFields> for ManagedArchive {
 impl ManagedArchive {
     pub fn try_new(nar_digest: NarDigest, compressed_size: u64) -> Result<Self, CoreError> {
         let Some(compressed_size) = NonZeroU64::new(compressed_size) else {
-            return Err(invalid(LedgerError::ZeroSize(nar_digest)));
+            return Err(invalid(
+                ledger_error::ZeroSize2 { digest: nar_digest }.build(),
+            ));
         };
         Ok(Self(ArchiveFields {
             nar_digest,
@@ -80,17 +85,18 @@ struct FingerprintWire {
 impl TryFrom<FingerprintWire> for SignedFingerprint {
     type Error = CoreError;
     fn try_from(input: FingerprintWire) -> Result<Self, CoreError> {
-        let bad = || invalid(LedgerError::Fingerprint);
+        let bad = || invalid(ledger_error::Fingerprint2.build());
         let mut parts = input.fingerprint.split(';');
-        let path = StorePath::parse(parts.nth(1).ok_or_else(bad)?)?;
-        let hash = NixHash::parse(parts.next().ok_or_else(bad)?)?;
+        let path = StorePath::parse(parts.nth(1).ok_or_else(bad)?).context(core_error::Type2)?;
+        let hash = NixHash::parse(parts.next().ok_or_else(bad)?).context(core_error::Type2)?;
         let size = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
         let refs = parts
             .next()
             .ok_or_else(bad)?
             .split_terminator(',')
             .map(StorePath::parse)
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>()
+            .context(core_error::Type2)?;
         if fingerprint(&path, &hash, size, &refs) != input.fingerprint {
             return Err(bad());
         }
@@ -105,9 +111,10 @@ impl SignedFingerprint {
     pub fn try_new(fingerprint: String, signature: String) -> Result<Self, CoreError> {
         FingerprintWire {
             fingerprint,
-            signature: signature.parse()?,
+            signature: signature.parse().context(core_error::Type2)?,
         }
         .try_into()
+        .attach()
     }
     pub fn path(&self) -> &StorePath {
         &self.path
@@ -141,7 +148,7 @@ impl TryFrom<i64> for FrozenAt {
     fn try_from(value: i64) -> Result<Self, CoreError> {
         UtcDateTime::from_unix_timestamp(value)
             .map(Self)
-            .map_err(|_| invalid(LedgerError::InvalidRetry(value)))
+            .map_err(|_| invalid(ledger_error::InvalidRetry2 { value }.build()))
     }
 }
 impl From<FrozenAt> for i64 {
@@ -174,7 +181,9 @@ impl RetryOrigin {
         frozen_at: FrozenAt,
     ) -> Result<Self, CoreError> {
         if round.get() > attempt.get() {
-            return Err(invalid(LedgerError::RetryOrder { round, attempt }));
+            return Err(invalid(
+                ledger_error::RetryOrder2 { round, attempt }.build(),
+            ));
         }
         Ok(Self {
             run,
@@ -220,7 +229,8 @@ impl TryFrom<RetryWire> for Retry {
     type Error = CoreError;
     fn try_from(wire: RetryWire) -> Result<Self, CoreError> {
         Ok(Self {
-            origin: RetryOrigin::try_new(wire.run, wire.round, wire.attempt, wire.frozen_at)?,
+            origin: RetryOrigin::try_new(wire.run, wire.round, wire.attempt, wire.frozen_at)
+                .attach()?,
             claimed: wire.claimed,
         })
     }
@@ -252,7 +262,7 @@ impl Retry {
         frozen_at: FrozenAt,
     ) -> Result<Self, CoreError> {
         Ok(Self {
-            origin: RetryOrigin::try_new(run, round, attempt, frozen_at)?,
+            origin: RetryOrigin::try_new(run, round, attempt, frozen_at).attach()?,
             claimed: false,
         })
     }
@@ -290,14 +300,14 @@ impl Deref for UploadLedger {
 impl TryFrom<UploadLedgerDraft> for UploadLedger {
     type Error = CoreError;
     fn try_from(draft: UploadLedgerDraft) -> Result<Self, Self::Error> {
-        draft.validate()?;
+        draft.validate().attach()?;
         Ok(Self(draft))
     }
 }
 
 impl UploadLedger {
     pub fn new(repo: String, registry: String, now: UtcDateTime) -> Result<Self, CoreError> {
-        Self::for_repository(repo.parse()?, registry, now)
+        Self::for_repository(repo.parse().context(core_error::Type2)?, registry, now).attach()
     }
 
     pub fn for_repository(
@@ -305,7 +315,10 @@ impl UploadLedger {
         registry: String,
         now: UtcDateTime,
     ) -> Result<Self, CoreError> {
-        UploadLedgerDraft::empty(repo, registry, now)?.finish()
+        UploadLedgerDraft::empty(repo, registry, now)
+            .attach()?
+            .finish()
+            .attach()
     }
 
     pub fn into_draft(self) -> UploadLedgerDraft {
@@ -313,13 +326,18 @@ impl UploadLedger {
     }
 
     pub fn set_updated(&mut self, time: UtcDateTime) -> Result<(), CoreError> {
-        let updated = Timestamp::precise(time)?;
+        let updated = Timestamp::precise(time).context(core_error::Type2)?;
         if updated.utc() < self.updated.utc() {
-            return Err(invalid(LedgerError::TimeOrder(self.updated.clone())));
+            return Err(invalid(
+                ledger_error::TimeOrder2 {
+                    time: self.updated.clone(),
+                }
+                .build(),
+            ));
         }
         let mut draft = self.0.clone();
         draft.updated = updated;
-        *self = draft.finish()?;
+        *self = draft.finish().attach()?;
         Ok(())
     }
 }
@@ -401,18 +419,19 @@ pub struct UploadLedgerDraft {
 /// 清理索引与回收孤立 NAR 共用相同的保留期限和溢出校验。
 pub fn retention_cutoff(now: UtcDateTime, days: u64) -> Result<UtcDateTime, CoreError> {
     if days == 0 {
-        return Err(invalid(LedgerError::ZeroDays));
+        return Err(invalid(ledger_error::ZeroDays2.build()));
     }
-    let days = i32::try_from(days).map_err(|_| invalid(LedgerError::DaysOverflow(days)))?;
+    let days = i32::try_from(days)
+        .map_err(|_| invalid(ledger_error::DaysOverflow2 { value: days }.build()))?;
     SignedDuration::DAY
         .checked_mul(days)
         .and_then(|window| now.checked_sub(window))
-        .ok_or_else(|| invalid(LedgerError::CutoffOverflow))
+        .ok_or_else(|| invalid(ledger_error::CutoffOverflow2.build()))
 }
 
 impl UploadLedgerDraft {
     pub fn finish(self) -> Result<UploadLedger, CoreError> {
-        self.try_into()
+        self.try_into().attach()
     }
 
     fn empty(repo: Repository, registry: String, now: UtcDateTime) -> Result<Self, CoreError> {
@@ -420,7 +439,7 @@ impl UploadLedgerDraft {
             version: UPLOAD_LEDGER_VERSION,
             repo,
             registry,
-            updated: Timestamp::precise(now)?,
+            updated: Timestamp::precise(now).context(core_error::Type2)?,
             rebuilt_at: None,
             unresolved: BTreeSet::new(),
             unverified: BTreeSet::new(),
@@ -440,14 +459,17 @@ impl UploadLedgerDraft {
     pub fn validate(&self) -> Result<(), CoreError> {
         let mut errors = Vec::new();
         if self.version != UPLOAD_LEDGER_VERSION || !valid_text(&self.registry) {
-            errors.push(invalid(LedgerError::Header));
+            errors.push(invalid(ledger_error::Header2.build()));
         }
         if self.uploads.len().checked_add(self.retired_paths.len()) != Some(self.manifests.len()) {
-            errors.push(invalid(LedgerError::ManifestScope {
-                manifests: self.manifests.len(),
-                uploads: self.uploads.len(),
-                retired: self.retired_paths.len(),
-            }));
+            errors.push(invalid(
+                ledger_error::ManifestScope2 {
+                    manifests: self.manifests.len(),
+                    uploads: self.uploads.len(),
+                    retired: self.retired_paths.len(),
+                }
+                .build(),
+            ));
         }
         let mut sizes = HashMap::new();
         for archive in self.manifests.values() {
@@ -455,41 +477,57 @@ impl UploadLedgerDraft {
                 .insert(&archive.nar_digest, archive.compressed_size)
                 .is_some_and(|old| old != archive.compressed_size)
             {
-                errors.push(invalid(LedgerError::ArchiveConflict(
-                    archive.nar_digest.clone(),
-                )));
+                errors.push(invalid(
+                    ledger_error::ArchiveConflict2 {
+                        digest: archive.nar_digest.clone(),
+                    }
+                    .build(),
+                ));
             }
         }
         for (hash, proof) in &self.missing_content {
             if !self.unverified.contains(hash) || proof.path().hash() != hash {
-                errors.push(invalid(LedgerError::FingerprintMismatch(hash.clone())));
+                errors.push(invalid(
+                    ledger_error::FingerprintMismatch2 { hash: hash.clone() }.build(),
+                ));
             }
         }
         for (key, proof) in &self.official {
             let actual = proof.store_path.hash();
             if actual != key {
-                errors.push(invalid(LedgerError::OfficialKey {
-                    key: key.clone(),
-                    actual: actual.clone(),
-                }));
+                errors.push(invalid(
+                    ledger_error::OfficialKey2 {
+                        key: key.clone(),
+                        actual: actual.clone(),
+                    }
+                    .build(),
+                ));
             }
             if self.uploads.contains_key(key) {
-                errors.push(invalid(LedgerError::OfficialConflict(key.clone())));
+                errors.push(invalid(
+                    ledger_error::OfficialConflict2 { hash: key.clone() }.build(),
+                ));
             }
         }
         for hash in &self.unverified {
             if self.uploads.contains_key(hash) || self.official.contains_key(hash) {
-                errors.push(invalid(LedgerError::Unverified(hash.clone())));
+                errors.push(invalid(
+                    ledger_error::Unverified2 { hash: hash.clone() }.build(),
+                ));
             }
         }
         for hash in self.isolated.keys() {
             if !self.uploads.contains_key(hash) {
-                errors.push(invalid(LedgerError::Isolated(hash.clone())));
+                errors.push(invalid(
+                    ledger_error::Isolated2 { hash: hash.clone() }.build(),
+                ));
             }
         }
         for hash in &self.repaired {
             if !self.uploads.contains_key(hash) || self.isolated.contains_key(hash) {
-                errors.push(invalid(LedgerError::Repaired(hash.clone())));
+                errors.push(invalid(
+                    ledger_error::Repaired2 { hash: hash.clone() }.build(),
+                ));
             }
         }
         let batches = self
@@ -499,7 +537,12 @@ impl UploadLedgerDraft {
             .collect::<HashSet<_>>();
         for at in &batches {
             if at.utc() > self.updated.utc() {
-                errors.push(invalid(LedgerError::TimeOrder((*at).clone())));
+                errors.push(invalid(
+                    ledger_error::TimeOrder2 {
+                        time: (*at).clone(),
+                    }
+                    .build(),
+                ));
             }
         }
         for (at, source) in &self.pending_commits {
@@ -509,15 +552,20 @@ impl UploadLedgerDraft {
                     None => at != &self.updated,
                 }
             {
-                errors.push(invalid(LedgerError::Pending(at.clone())));
+                errors.push(invalid(ledger_error::Pending2 { time: at.clone() }.build()));
             }
         }
         for digest in self.retired_paths.keys() {
             if !self.manifests.contains_key(digest) {
-                errors.push(invalid(LedgerError::UnknownManifest(digest.clone())));
+                errors.push(invalid(
+                    ledger_error::UnknownManifest2 {
+                        digest: digest.clone(),
+                    }
+                    .build(),
+                ));
             }
         }
-        checked(errors)
+        checked(errors).attach()
     }
 
     /// 仅发布和重建登记批次。已被更新覆盖的时间无需追踪，避免随历史提交数增长。
@@ -538,10 +586,13 @@ impl UploadLedgerDraft {
         // 官方节点自身不续期，但引用链可能再次进入私有缓存。
         for (hash, proof) in &self.official {
             if proof.store_path.hash() != hash {
-                return Err(invalid(LedgerError::OfficialKey {
-                    key: hash.clone(),
-                    actual: proof.store_path.hash().clone(),
-                }));
+                return Err(invalid(
+                    ledger_error::OfficialKey2 {
+                        key: hash.clone(),
+                        actual: proof.store_path.hash().clone(),
+                    }
+                    .build(),
+                ));
             }
             let children = proof
                 .references
@@ -549,7 +600,9 @@ impl UploadLedgerDraft {
                 .map(|name| name.hash().clone())
                 .collect();
             if graph.insert(hash.clone(), children).is_some() {
-                return Err(invalid(LedgerError::OfficialConflict(hash.clone())));
+                return Err(invalid(
+                    ledger_error::OfficialConflict2 { hash: hash.clone() }.build(),
+                ));
             }
         }
         Ok(())
@@ -562,11 +615,13 @@ impl UploadLedgerDraft {
         observed: &HashSet<StoreHash>,
         now: UtcDateTime,
     ) -> Result<(), CoreError> {
-        let batch = Timestamp::precise(now)?;
+        let batch = Timestamp::precise(now).context(core_error::Type2)?;
         let mut graph: HashMap<StoreHash, HashSet<StoreHash>> = HashMap::new();
         for (hash, entry) in entries {
             if entry.narinfo_meta.store_path.hash() != hash {
-                return Err(invalid(LedgerError::EntryMismatch(hash.clone())));
+                return Err(invalid(
+                    ledger_error::EntryMismatch2 { hash: hash.clone() }.build(),
+                ));
             }
             graph
                 .entry(hash.clone())
@@ -574,9 +629,11 @@ impl UploadLedgerDraft {
                 .extend(entry.narinfo_meta.reference_hashes());
         }
         if let Some(hash) = observed.iter().find(|hash| !graph.contains_key(*hash)) {
-            return Err(invalid(LedgerError::MissingObserved(hash.clone())));
+            return Err(invalid(
+                ledger_error::MissingObserved2 { hash: hash.clone() }.build(),
+            ));
         }
-        self.add_official_edges(&mut graph)?;
+        self.add_official_edges(&mut graph).attach()?;
         let mut visited = HashSet::new();
         let mut queue: VecDeque<_> = observed.iter().cloned().collect();
         while let Some(hash) = queue.pop_front() {
@@ -616,32 +673,39 @@ impl UploadLedgerDraft {
         days: u64,
         now: UtcDateTime,
     ) -> Result<HashSet<StoreHash>, CoreError> {
-        self.validate()?;
-        let cutoff = retention_cutoff(now, days)?;
+        self.validate().attach()?;
+        let cutoff = retention_cutoff(now, days).attach()?;
         let mut expired = HashSet::new();
         let mut graph = HashMap::new();
         let mut pending = Vec::new();
         let mut manifests = HashSet::new();
         for (hash, entry) in entries {
-            let timestamp = self
-                .uploads
-                .get(hash)
-                .ok_or_else(|| invalid(LedgerError::MissingTimestamp(hash.clone())))?;
+            let timestamp = self.uploads.get(hash).ok_or_else(|| {
+                invalid(ledger_error::MissingTimestamp2 { hash: hash.clone() }.build())
+            })?;
             if entry.narinfo_meta.store_path.hash() != hash || graph.contains_key(hash) {
-                return Err(invalid(LedgerError::EntryMismatch(hash.clone())));
+                return Err(invalid(
+                    ledger_error::EntryMismatch2 { hash: hash.clone() }.build(),
+                ));
             }
-            let proof = entry
-                .manifest
-                .as_ref()
-                .ok_or_else(|| invalid(LedgerError::MissingArchive(hash.clone())))?;
+            let proof = entry.manifest.as_ref().ok_or_else(|| {
+                invalid(ledger_error::MissingArchive2 { hash: hash.clone() }.build())
+            })?;
             if self.retired_paths.contains_key(&proof.digest) || !manifests.insert(&proof.digest) {
-                return Err(invalid(LedgerError::ManifestConflict(proof.digest.clone())));
+                return Err(invalid(
+                    ledger_error::ManifestConflict2 {
+                        digest: proof.digest.clone(),
+                    }
+                    .build(),
+                ));
             }
             if self.manifests.get(&proof.digest).is_none_or(|archive| {
                 archive.nar_digest != entry.nar_digest
                     || Some(archive.compressed_size) != entry.narinfo_meta.file_size
             }) {
-                return Err(invalid(LedgerError::MissingArchive(hash.clone())));
+                return Err(invalid(
+                    ledger_error::MissingArchive2 { hash: hash.clone() }.build(),
+                ));
             }
             if timestamp.utc() < cutoff {
                 expired.insert(hash.clone());
@@ -651,10 +715,12 @@ impl UploadLedgerDraft {
             graph.insert(hash.clone(), entry.narinfo_meta.reference_hashes());
         }
         if let Some(hash) = self.uploads.keys().find(|hash| !graph.contains_key(*hash)) {
-            return Err(invalid(LedgerError::EntryMismatch(hash.clone())));
+            return Err(invalid(
+                ledger_error::EntryMismatch2 { hash: hash.clone() }.build(),
+            ));
         }
         // 从全部有效路径出发，包括途经官方证明又回到私有路径的边。仅旧环没有有效入口。
-        self.add_official_edges(&mut graph)?;
+        self.add_official_edges(&mut graph).attach()?;
         while let Some(hash) = pending.pop() {
             expired.remove(&hash);
             if let Some(children) = graph.remove(&hash) {
@@ -666,7 +732,7 @@ impl UploadLedgerDraft {
 }
 
 fn invalid(details: LedgerError) -> CoreError {
-    CoreError::InvalidLedger { details }
+    details.context(core_error::InvalidLedger2)
 }
 
 #[cfg(test)]
@@ -1070,7 +1136,8 @@ mod tests {
         assert!(matches!(
             draft.clone().finish(),
             Err(CoreError::InvalidLedger {
-                details: LedgerError::OfficialKey { .. }
+                source: LedgerError::OfficialKey { .. },
+                ..
             })
         ));
         assert!(from_str::<UploadLedger>(&raw).is_err());
@@ -1099,7 +1166,7 @@ mod tests {
         draft.unverified.insert(hash(1));
         draft.manifests.clear();
         let raw = to_string(&draft).unwrap();
-        let Err(CoreError::Validation(errors)) = draft.finish() else {
+        let Err(CoreError::Validation { source: errors, .. }) = draft.finish() else {
             panic!("应逐项保留独立失败")
         };
         assert_eq!(errors.errors().len(), 6);

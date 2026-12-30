@@ -1,5 +1,8 @@
+use error2::prelude::*;
 use nixcache_core::Repository;
+use nixcache_core::error::core_error;
 use nixcache_core::json::JsonError;
+use nixcache_core::json::json_error;
 use std::{fmt, io, num::ParseIntError, process::ExitStatus};
 
 use crate::retention::RetentionError;
@@ -216,7 +219,7 @@ impl From<ProxyError> for BuilderError {
 }
 impl From<TypeError> for BuilderError {
     fn from(err: TypeError) -> Self {
-        Self::Core(CoreError::Type(err))
+        Self::Core(err.context(core_error::Type2))
     }
 }
 
@@ -228,7 +231,7 @@ impl From<base64::DecodeError> for BuilderError {
 
 impl From<serde_json::Error> for BuilderError {
     fn from(error: serde_json::Error) -> Self {
-        Self::Json(JsonError::Encode(error))
+        Self::Json(error.context(json_error::Encode2))
     }
 }
 

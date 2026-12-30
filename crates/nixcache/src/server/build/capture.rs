@@ -4,6 +4,7 @@ use crate::server::{
     ServerCause,
     error::{BuildKind, ProxyKind},
 };
+use error2::prelude::*;
 use nixcache_core::{Repository, Timestamp};
 use std::{
     collections::{HashMap, HashSet},
@@ -82,7 +83,7 @@ pub async fn capture(
     match timeout(Duration::from_mins(90), socket.read_u8()).await?? {
         1 => {
             let bytes = read(dir.join("receipt.json"))?;
-            let submission: Submission = from_slice(&bytes)?;
+            let submission: Submission = from_slice(&bytes).attach()?;
             let receipt = &submission.receipt;
             let origin = &receipt.origin;
             if receipt.system != system
@@ -125,7 +126,7 @@ async fn probe(
     )?;
     let result = checked(Command::new("nix-store").arg("--add").arg(file)).await?;
     let path = str::from_utf8(&result.stdout)?.trim();
-    Ok(StorePath::parse(path)?)
+    Ok(StorePath::parse(path).attach()?)
 }
 
 // 每个已选输出只展开一次。仅从本机 Store 读取已登记的路径，沿其 Nix 引用边继续。

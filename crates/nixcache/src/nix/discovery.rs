@@ -1,4 +1,5 @@
 //! 只在 path-info 无法取得属性时尝试求值，任何未解析的属性都不能扩大筛选范围。
+use error2::prelude::*;
 use std::{
     fmt, io,
     process::ExitStatus,
@@ -80,7 +81,7 @@ async fn eval(target: &str) -> Result<StoreHash, ResolutionError> {
         &format!("{target}.outPath"),
     ])
     .await?;
-    Ok(validate_store_path(str::from_utf8(&body)?.trim())?)
+    Ok(validate_store_path(str::from_utf8(&body)?.trim()).attach()?)
 }
 
 pub async fn resolve_flake_output_hashes(

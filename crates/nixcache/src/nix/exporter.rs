@@ -1,4 +1,5 @@
 use crate::error::NixCommand;
+use error2::prelude::*;
 use nixcache_core::widen;
 use std::{
     num::{NonZeroU64, NonZeroUsize},
@@ -230,7 +231,7 @@ impl ParallelExportConfig {
     }
 
     pub fn default_adaptive() -> Result<Self, BuilderError> {
-        Ok(Self::try_new(SystemArch::detect_current()?, None)?)
+        Ok(Self::try_new(SystemArch::detect_current().attach()?, None)?)
     }
 }
 
@@ -555,7 +556,7 @@ impl ParallelExporter {
             .into());
         }
 
-        let nar_digest_obj = NarDigest::parse(nar_digest.as_str())?;
+        let nar_digest_obj = NarDigest::parse(nar_digest.as_str()).attach()?;
         let file_size = nar_size
             .try_into()
             .map_err(|_| BuilderError::Export(ExportError::EmptyArchive))?;
@@ -563,14 +564,15 @@ impl ParallelExporter {
             store_path: store_path.clone(),
             nar_basename: format!("{store_hash}.nar.zst"),
             compression: Some(Compression::Zstd),
-            file_hash: Some(nar_digest_obj.as_str().parse()?),
+            file_hash: Some(nar_digest_obj.as_str().parse().attach()?),
             file_size: Some(file_size),
             nar_hash: item.nar_hash.clone(),
             references: item.normalized_references(),
             deriver: item.deriver.as_ref().map(|path| path.basename().clone()),
             signatures: item.signatures.clone(),
             ca: item.ca.clone(),
-        })?;
+        })
+        .attach()?;
         let name = store_path.name().to_string();
         let mut index_entry = IndexEntry::try_from(IndexEntryFields {
             manifest: None,
@@ -580,9 +582,10 @@ impl ParallelExporter {
             nar_digest: nar_digest_obj,
             // Nix 签名覆盖未压缩大小；不可用更大的压缩文件大小替代它。
             nar_size: item.nar_size,
-            added: Timestamp::seconds(UtcDateTime::now())?,
+            added: Timestamp::seconds(UtcDateTime::now()).attach()?,
             origin,
-        })?;
+        })
+        .attach()?;
         // 新建路径清单后即可用于无索引恢复，须先回读核对压缩摘要、解压内容和两种大小。
         attempts.stage = Step::Verify;
         verify_uploaded(oci_client, &index_entry).await?;
@@ -590,7 +593,7 @@ impl ParallelExporter {
         // 标准 Nix 签名和清单绑定使用同一已核实的密钥。仅对回读通过的正文签名，
         // 不能把测试或构建用签名写回本机 Store，也不能让它成为后续构建的复用依据。
         if verify_private(item, signer.public_key()).is_err() {
-            index_entry.add_signature(signer.sign(&expected))?;
+            index_entry.add_signature(signer.sign(&expected)).attach()?;
         }
         oci_client
             .paths()

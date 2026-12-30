@@ -1,4 +1,8 @@
+use crate::error::core_error;
+use crate::error::shard_error;
+use crate::error::type_error;
 use crate::widen;
+use error2::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt, fmt::Write};
 
@@ -6,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     ShardMerkleHash,
-    error::{CoreError, ShardError, TypeError},
+    error::{CoreError, TypeError},
     types::{IndexEntry, NUM_SHARDS, ShardDescriptor, StoreHash},
 };
 
@@ -29,9 +33,9 @@ pub fn nix_base32_val(byte: u8) -> Result<u8, TypeError> {
     (0u8..)
         .zip(NIX_BASE32_ALPHABET)
         .find_map(|(index, &symbol)| (symbol == byte).then_some(index))
-        .ok_or(TypeError::StoreHashInvalidChar {
+        .context(type_error::StoreHashInvalidChar2 {
             char: char::from(byte),
-            index: 0,
+            index: 0_usize,
         })
 }
 
@@ -41,10 +45,11 @@ pub fn nix_base32_char(val: u8) -> Result<u8, TypeError> {
     if usize::from(val) < NIX_BASE32_ALPHABET.len() {
         Ok(NIX_BASE32_ALPHABET[usize::from(val)])
     } else {
-        Err(TypeError::StoreHashInvalidChar {
+        type_error::StoreHashInvalidChar2 {
             char: char::from(val),
-            index: 0,
-        })
+            index: 0_usize,
+        }
+        .fail()
     }
 }
 
@@ -69,7 +74,7 @@ impl TryFrom<u16> for ShardId {
         if usize::from(value) < NUM_SHARDS {
             Ok(Self(value))
         } else {
-            Err(TypeError::InvalidShardId(value))
+            type_error::InvalidShardId2 { value }.fail()
         }
     }
 }
@@ -94,9 +99,9 @@ pub fn calculate_shard_id(hash: &StoreHash) -> ShardId {
 
 pub fn calculate_shard_id_from_str(s: &str) -> Result<ShardId, TypeError> {
     if let [first] = s.as_bytes() {
-        Ok(ShardId(u16::from(nix_base32_val(*first)?)))
+        Ok(ShardId(u16::from(nix_base32_val(*first).attach()?)))
     } else {
-        Ok(calculate_shard_id(&StoreHash::parse(s)?))
+        Ok(calculate_shard_id(&StoreHash::parse(s).attach()?))
     }
 }
 
@@ -138,8 +143,8 @@ pub fn compute_shard_merkle_hash(
     shard_id: ShardId,
     entries: &HashMap<StoreHash, IndexEntry>,
 ) -> Result<ShardMerkleHash, CoreError> {
-    let root = compute_shard_root_bytes(shard_id, entries)?;
-    Ok(format_digest(root).parse()?)
+    let root = compute_shard_root_bytes(shard_id, entries).attach()?;
+    format_digest(root).parse().context(core_error::Type2)
 }
 
 fn compute_shard_root_bytes(
@@ -152,8 +157,8 @@ fn compute_shard_root_bytes(
     let mut leaves = Vec::with_capacity(sorted_hashes.len());
     for hash in sorted_hashes {
         let entry = entries.get(hash).expect("entry key collected from map");
-        validate_entry_identity(hash, entry, shard_id)?;
-        leaves.push(entry_leaf_hash(hash, entry)?);
+        validate_entry_identity(hash, entry, shard_id).attach()?;
+        leaves.push(entry_leaf_hash(hash, entry).attach()?);
     }
 
     let subtree_root = layered_root(&leaves, SHARD_NODE_DOMAIN);
@@ -207,11 +212,12 @@ fn entry_leaf_hash(hash: &StoreHash, entry: &IndexEntry) -> Result<DigestBytes, 
 ///
 /// 输入必须恰好包含 ID 为 `0..31` 的唯一描述符集合；输入顺序不参与结果。
 pub fn compute_merkle_root(shards: &[ShardDescriptor]) -> Result<String, CoreError> {
-    let ordered = index_shard_descriptors(shards)?;
+    let ordered = index_shard_descriptors(shards).attach()?;
     let leaves = ordered
         .into_iter()
         .map(descriptor_leaf_hash)
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>()
+        .attach()?;
     let descriptor_tree_root = layered_root(&leaves, ROOT_NODE_DOMAIN);
     let root = hash_with_encoder(ROOT_ROOT_DOMAIN, |encoder| {
         encoder.u64(widen(NUM_SHARDS));
@@ -239,32 +245,36 @@ fn descriptor_leaf_hash(descriptor: &ShardDescriptor) -> Result<DigestBytes, Cor
 
 fn index_shard_descriptors(shards: &[ShardDescriptor]) -> Result<Vec<&ShardDescriptor>, CoreError> {
     if shards.len() != NUM_SHARDS {
-        return Err(CoreError::InvalidShardSet {
-            details: ShardError::Count {
-                expected: NUM_SHARDS,
-                actual: shards.len(),
-            },
-        });
+        return Err(shard_error::Count2 {
+            expected: NUM_SHARDS,
+            actual: shards.len(),
+        }
+        .build()
+        .context(core_error::InvalidShardSet2));
     }
 
     let mut ordered: Vec<Option<&ShardDescriptor>> = vec![None; NUM_SHARDS];
     for descriptor in shards {
         let slot = &mut ordered[usize::from(descriptor.shard_id)];
         if slot.is_some() {
-            return Err(CoreError::InvalidShardSet {
-                details: ShardError::Duplicate(descriptor.shard_id),
-            });
+            return Err(shard_error::Duplicate2 {
+                id: descriptor.shard_id,
+            }
+            .build()
+            .context(core_error::InvalidShardSet2));
         }
-        descriptor.validate_structure()?;
+        descriptor.validate_structure().attach()?;
         *slot = Some(descriptor);
     }
 
     ShardId::all()
         .zip(ordered)
         .map(|(id, descriptor)| {
-            descriptor.ok_or(CoreError::InvalidShardSet {
-                details: ShardError::Missing(id),
-            })
+            descriptor.ok_or(
+                shard_error::Missing2 { id }
+                    .build()
+                    .context(core_error::InvalidShardSet2),
+            )
         })
         .collect()
 }
@@ -274,8 +284,8 @@ pub fn diff_shard_descriptors(
     old_shards: &[ShardDescriptor],
     new_shards: &[ShardDescriptor],
 ) -> Result<Vec<ShardId>, CoreError> {
-    let old = index_shard_descriptors(old_shards)?;
-    let new = index_shard_descriptors(new_shards)?;
+    let old = index_shard_descriptors(old_shards).attach()?;
+    let new = index_shard_descriptors(new_shards).attach()?;
 
     Ok(old
         .into_iter()
@@ -290,20 +300,20 @@ fn validate_entry_identity(
     shard_id: ShardId,
 ) -> Result<(), CoreError> {
     if hash.shard_id() != shard_id {
-        return Err(CoreError::InvalidShard {
-            details: ShardError::WrongShard {
-                hash: hash.clone(),
-                id: shard_id,
-            },
-        });
+        return Err(shard_error::WrongShard2 {
+            hash: hash.clone(),
+            id: shard_id,
+        }
+        .build()
+        .context(core_error::InvalidShard2));
     }
     if entry.store_hash() != hash {
-        return Err(CoreError::InvalidShard {
-            details: ShardError::Path {
-                hash: hash.clone(),
-                path: Box::new(entry.narinfo_meta.store_path.clone()),
-            },
-        });
+        return Err(shard_error::Path2 {
+            hash: hash.clone(),
+            path: Box::new(entry.narinfo_meta.store_path.clone()),
+        }
+        .build()
+        .context(core_error::InvalidShard2));
     }
     Ok(())
 }

@@ -1,4 +1,5 @@
 //! 公开 CI 只传输密文，认证通过并核对来源后才能向发布任务交付明文。
+use error2::prelude::*;
 mod keys;
 
 use std::{
@@ -563,7 +564,7 @@ fn open_context<'a>(key: &Key, bytes: &'a mut [u8]) -> Result<(Context, &'a [u8]
         .iter()
         .position(|&b| b == b'\n')
         .ok_or(ArtifactError::MissingContext)?;
-    let context: Context = from_slice(&raw[..split])?;
+    let context: Context = from_slice(&raw[..split]).attach()?;
     let body = &raw[split..][1..];
     Ok((context, body))
 }

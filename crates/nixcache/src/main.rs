@@ -101,7 +101,7 @@ async fn run_cli() {
         } else {
             eprintln!("{error}");
         }
-        let code = if matches!(&error,AppError::Proxy(e) if e.is_integrity_error()) {
+        let code = if matches!(&error, AppError::Proxy(e) if e.is_integrity_error()) {
             65
         } else {
             1

@@ -1,4 +1,5 @@
 //! 先验证各平台的独立回执，再对全部有效路径作一次不可拆分的合并。
+use error2::prelude::*;
 use nixcache_core::PublicKey;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -101,7 +102,7 @@ impl FrozenReceipt {
     }
 
     fn parse(attempt: RunAttempt, body: String) -> result::Result<Self, ReceiptFailure> {
-        let submission: Submission = from_str(&body)?;
+        let submission: Submission = from_str(&body).attach()?;
         if submission.receipt.origin.run_attempt != attempt {
             return Err(ReceiptFailure::Identity);
         }
@@ -247,7 +248,7 @@ impl<'a> Plan<'a> {
 
     fn open(session: &'a Run<'a>, path: &Path, round: BuildRound, commit: bool) -> Result<Self> {
         let bytes = open_round(session, path, Purpose::Plan, round)?;
-        let draft: PlanDraft = from_slice(&bytes)?;
+        let draft: PlanDraft = from_slice(&bytes).attach()?;
         let (expected, selected) = selection(session.inputs, round)?;
         if (commit && draft.publisher != session.attempt()?)
             || expected != draft.expected
@@ -273,7 +274,7 @@ pub(crate) fn restore_snapshot(
     run: RunId,
     attempt: RunAttempt,
 ) -> Result<Snapshot> {
-    let draft: PlanDraft = from_slice(bytes)?;
+    let draft: PlanDraft = from_slice(bytes).attach()?;
     draft.check(session, round, run, attempt, bytes)
 }
 
@@ -344,7 +345,7 @@ fn selection(
         .ok_or(WorkflowError::MissingPlatforms)?;
     let mut expected = BTreeSet::new();
     for system in systems.split(',') {
-        let arch = SystemArch::parse_strict(system)?;
+        let arch = SystemArch::parse_strict(system).attach()?;
         if arch.as_str() != system || !expected.insert(arch) {
             return Err(WorkflowError::DuplicatePlatform);
         }
@@ -353,7 +354,8 @@ fn selection(
         ctx.receipt_attempts
             .as_deref()
             .ok_or(WorkflowError::MissingSources)?,
-    )?;
+    )
+    .attach()?;
     if attempts.is_empty()
         || attempts
             .iter()

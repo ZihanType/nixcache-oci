@@ -1,4 +1,5 @@
 //! 冻结后的验收来源是经过附件认证、原生产清单摘要和逐路径签名核对的原始回执。
+use error2::prelude::*;
 use nixcache_core::PublicKey;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -352,7 +353,7 @@ impl Snapshot {
             return Err(WorkflowError::OfficialScope);
         }
         for (hash, body) in &official_bodies {
-            let info = NarInfo::parse(body)?;
+            let info = NarInfo::parse(body).attach()?;
             let message = fingerprint(
                 &info.store_path,
                 &info.nar_hash,

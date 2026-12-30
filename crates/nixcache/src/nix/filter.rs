@@ -1,4 +1,6 @@
 //! 构建回执读取完整路径元数据。Nix CLI 的列表、映射和缺失值只由驱动层解析。
+use error2::prelude::*;
+use nixcache_core::error::type_error;
 use std::{num::NonZeroU64, ops::Deref};
 
 use nixcache_core::{
@@ -18,7 +20,12 @@ pub struct RegistrationTime(UtcDateTime);
 impl TryFrom<u64> for RegistrationTime {
     type Error = TypeError;
     fn try_from(at: u64) -> Result<Self, Self::Error> {
-        let invalid = || TypeError::InvalidTimestamp(at.to_string());
+        let invalid = || {
+            type_error::InvalidTimestamp2 {
+                value: at.to_string(),
+            }
+            .build()
+        };
         let secs = i64::try_from(at).map_err(|_| invalid())?;
         UtcDateTime::from_unix_timestamp(secs)
             .map(Self)
@@ -56,7 +63,11 @@ impl TryFrom<NixPathInfoFields> for NixPathInfoItem {
         if let Some(path) = &fields.deriver
             && !path.ends_with(".drv")
         {
-            return Err(TypeError::InvalidDeriver(path.to_string()).into());
+            return Err(type_error::InvalidDeriver2 {
+                value: path.to_string(),
+            }
+            .build()
+            .into());
         }
         Ok(Self(fields))
     }

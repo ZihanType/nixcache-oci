@@ -1,5 +1,7 @@
 //! Nix 指纹与 Ed25519 校验，可信公钥由调用方独立配置。
+use crate::error::type_error;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use error2::prelude::*;
 use ring::signature::{ED25519, UnparsedPublicKey};
 
 use crate::{
@@ -24,36 +26,40 @@ pub(crate) fn parse_nix32(hash: &str) -> Result<String, TypeError> {
     let bytes = if let Some(sri) = hash.strip_prefix("sha256-") {
         STANDARD
             .decode(sri)
-            .map_err(|_| TypeError::NixHashInvalidEncoding)?
+            .map_err(|_| type_error::NixHashInvalidEncoding2.build())?
     } else {
-        let text =
-            hash.strip_prefix("sha256:")
-                .ok_or_else(|| TypeError::NixHashInvalidAlgorithm {
-                    algorithm: hash.split([':', '-']).next().unwrap_or_default().to_owned(),
-                })?;
+        let text = hash.strip_prefix("sha256:").ok_or_else(|| {
+            type_error::NixHashInvalidAlgorithm2 {
+                algorithm: hash.split([':', '-']).next().unwrap_or_default().to_owned(),
+            }
+            .build()
+        })?;
         if text.len() == 52 {
             for (index, byte) in text.bytes().enumerate() {
                 if (index == 0 && byte > b'1') || !NIX_BASE32_ALPHABET.contains(&byte) {
-                    return Err(TypeError::NixHashInvalidChar {
+                    return type_error::NixHashInvalidChar2 {
                         char: char::from(byte),
                         index,
-                    });
+                    }
+                    .fail();
                 }
             }
             return Ok(text.to_owned());
         }
         if text.len() != 64 {
-            return Err(TypeError::NixHashInvalidLength {
+            return type_error::NixHashInvalidLength2 {
                 expected: "52 Nix base32 or 64 lowercase hexadecimal characters",
                 actual: text.len(),
-            });
+            }
+            .fail();
         }
         for (index, byte) in text.bytes().enumerate() {
             if !byte.is_ascii_digit() && !(b'a'..=b'f').contains(&byte) {
-                return Err(TypeError::NixHashInvalidChar {
+                return type_error::NixHashInvalidChar2 {
                     char: char::from(byte),
                     index,
-                });
+                }
+                .fail();
             }
         }
         text.as_bytes()
@@ -61,13 +67,16 @@ pub(crate) fn parse_nix32(hash: &str) -> Result<String, TypeError> {
             .0
             .iter()
             .map(|pair| {
-                let digits = str::from_utf8(pair).map_err(|_| TypeError::NixHashInvalidEncoding)?;
-                u8::from_str_radix(digits, 16).map_err(|_| TypeError::NixHashInvalidEncoding)
+                let digits = str::from_utf8(pair)
+                    .map_err(|_| type_error::NixHashInvalidEncoding2.build())?;
+                u8::from_str_radix(digits, 16)
+                    .map_err(|_| type_error::NixHashInvalidEncoding2.build())
             })
-            .collect::<Result<Vec<_>, _>>()?
+            .collect::<Result<Vec<_>, _>>()
+            .attach()?
     };
     if bytes.len() != 32 {
-        return Err(TypeError::NixHashInvalidEncoding);
+        return type_error::NixHashInvalidEncoding2.fail();
     }
     Ok((0..256usize)
         .step_by(5)

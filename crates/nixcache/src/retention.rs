@@ -1,5 +1,6 @@
 //! 最近上传策略。先提交逻辑移除，删除受控版本，再记录检查点。
 use crate::display::elapsed;
+use error2::prelude::*;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt::{self, Display, Formatter},
@@ -137,8 +138,8 @@ async fn retained_gc(
     let snapshot_days = policy.snapshot_retention_days.get();
     // 预览与执行均在访问注册表前核对两个期限，整轮使用同一时刻。
     let now = publication_time();
-    let cutoff = retention_cutoff(now, days)?;
-    let snapshot_cutoff = retention_cutoff(now, snapshot_days)?;
+    let cutoff = retention_cutoff(now, days).attach()?;
+    let snapshot_cutoff = retention_cutoff(now, snapshot_days).attach()?;
     let key = ctx.public_key()?.to_owned();
     check_scheduling(&oci).await?;
     let progress = if policy.report_format == GcReportFormat::Human {
@@ -161,11 +162,13 @@ async fn retained_gc(
     let ledger = &mut production.ledger;
     let corrected = confirm_publications(ledger, &versions)?;
     let entries = Arc::make_mut(&mut production.entries);
-    let expired = ledger.expired_hashes(
-        entries.iter().map(|(hash, entry)| (hash, entry.as_ref())),
-        days,
-        now,
-    )?;
+    let expired = ledger
+        .expired_hashes(
+            entries.iter().map(|(hash, entry)| (hash, entry.as_ref())),
+            days,
+            now,
+        )
+        .attach()?;
     let mut dirty = HashSet::new();
     let mut removed = Vec::new();
     for hash in &expired {
@@ -287,7 +290,7 @@ fn confirm_publications(
             .and_then(GitHubPackageVersion::created_at)
             .ok_or_else(|| RetentionError::UnknownPublication(at.to_string()))?;
         // 服务端时间可能只有秒精度，不允许把原有的亚秒级起点向前移。
-        let start = Timestamp::precise(created.max(at.utc()))?;
+        let start = Timestamp::precise(created.max(at.utc())).attach()?;
         if start.utc() > ledger.updated.utc() {
             ledger.updated = start.clone();
         }
@@ -396,7 +399,8 @@ async fn candidates(
                 .file_size
                 .ok_or_else(|| RetentionError::MissingSize(digest.clone()))?
                 .get(),
-        )?;
+        )
+        .attach()?;
         let path = entry.narinfo_meta.store_path.clone();
         if let Some(retired) = ledger.retired_paths.get(digest) {
             if retired != &path || ledger.manifests.get(digest) != Some(&archive) {

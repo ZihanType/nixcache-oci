@@ -19,8 +19,18 @@ impl<'a> NarRequest<'a> {
         self.hash.as_ref()
     }
 
+    pub fn matches(&self, entry: &IndexEntry) -> bool {
+        entry.nar_basename() == self.name
+    }
+
+    /// 私有文件名只允许完整的 Store 哈希和固定扩展名。旧链接即使未命中也不能转发。
+    pub fn is_private_archive(&self) -> bool {
+        self.hash()
+            .is_some_and(|hash| self.name.strip_suffix(".nar.zst") == Some(hash.as_str()))
+    }
+
     pub fn resolve(&self, entry: IndexEntry) -> Option<NarDigest> {
-        (entry.nar_basename() == self.name).then(|| entry.nar_digest.clone())
+        self.matches(&entry).then(|| entry.nar_digest.clone())
     }
 }
 
@@ -73,6 +83,10 @@ mod tests {
         let name = "00000000000000000000000000000001.nar.zst";
         let request = NarRequest::new(name);
         assert!(request.hash().is_some());
+        assert!(request.is_private_archive());
+        assert!(!NarRequest::new("abc.nar.zst").is_private_archive());
+        assert!(!NarRequest::new(&name.replace(".nar.", "x.nar.")).is_private_archive());
+        assert!(!NarRequest::new(&name.replace("zst", "xz")).is_private_archive());
         let mut input = fields(request.hash().unwrap(), "pkg");
         let mut meta = (*input.narinfo_meta).clone();
         meta.nar_basename = name.to_owned();

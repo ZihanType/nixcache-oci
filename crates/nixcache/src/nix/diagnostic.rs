@@ -1,5 +1,6 @@
 //! 失败诊断只投影固定的操作、错误变体和安全字段。错误的 Display、Debug 及远端正文
 //! 都可能包含上传地址或凭据。受保护的诊断逐项保留已核验的路径和实测值。
+use error2::prelude::*;
 use std::{
     io,
     mem::take,
@@ -552,16 +553,16 @@ impl Cause {
     fn core(mut self, error: &CoreError) -> Self {
         use CoreError::*;
         let kind = match error {
-            InvalidIndex { details } => {
+            InvalidIndex { source: details } => {
                 self.detail = Some(details.to_string());
                 Code::CoreInvalidIndex
             }
             InvalidEntry { .. } => Code::CoreInvalidEntry,
             InvalidReceipt { .. } => Code::CoreInvalidReceipt,
             ReceiptOriginMismatch { .. } => Code::CoreReceiptOriginMismatch,
-            Type(_) => Code::CoreType,
-            NarInfoParse(_) => Code::CoreNarInfoParse,
-            Validation(errors) => {
+            Type { .. } => Code::CoreType,
+            NarInfoParse { .. } => Code::CoreNarInfoParse,
+            Validation { source: errors, .. } => {
                 self.detail = Some(errors.to_string());
                 Code::CoreValidation
             }
@@ -679,7 +680,10 @@ impl Cause {
 
 // Nix Store 名称不超过 211 字节。只允许名称字符，不能借此写入 URL 或任意输出。
 fn sample(path: &str) -> Option<String> {
-    StorePath::parse(path).ok().map(|path| path.to_string())
+    StorePath::parse(path)
+        .attach()
+        .ok()
+        .map(|path| path.to_string())
 }
 
 #[derive(Serialize)]

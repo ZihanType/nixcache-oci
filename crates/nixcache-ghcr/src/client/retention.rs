@@ -1,4 +1,5 @@
 use crate::error::DescriptorError;
+use error2::prelude::*;
 use nixcache_core::Repository;
 use std::collections::BTreeMap;
 
@@ -109,7 +110,7 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
             self.client.limits().max_index_uncompressed_bytes(),
         )?;
         let ledger: UploadLedger = decode_metadata(&raw)?;
-        ledger.validate()?;
+        ledger.validate().attach()?;
         if &ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
             return Err(DescriptorError::ForeignLedger.into());
         }
@@ -117,7 +118,7 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
     }
 
     pub async fn write_ledger(&self, ledger: &UploadLedger) -> Result<UploadedLedger, OciError> {
-        ledger.validate()?;
+        ledger.validate().attach()?;
         if &ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
             return Err(OciError::from(DescriptorError::ForeignLedger));
         }
