@@ -4,7 +4,7 @@ use crate::server::error::proxy_index_error;
 use crate::server::error::{part_error, partial_error};
 use error2::prelude::*;
 use nixcache_core::widen;
-use nixcache_core::{diagnostic, local_notice, private_diagnostic};
+use nixcache_core::{diagnostic, local_notice, private_diagnostic, runtime_debug};
 use std::{
     collections::BTreeMap,
     fmt,
@@ -28,7 +28,6 @@ use tokio::{
     task::spawn_blocking,
     time::{sleep, timeout},
 };
-use tracing::info;
 
 use super::{
     error::{DownloadError, PartError, ProxyIndexError},
@@ -479,6 +478,7 @@ impl Downloads {
             match payload {
                 Payload::Full(full) => {
                     // 源忽略 Range 时复用这份完整响应。整个下载期间继续占用全局名额。
+                    runtime_debug!("改用完整响应下载归档，大小 {total} 字节");
                     let stream = full.map(move |chunk| {
                         let _keep = &permit;
                         chunk.context(download_error::Part2 { offset })
@@ -490,7 +490,7 @@ impl Downloads {
                 Payload::Range(_) => {}
             }
         }
-        info!("开始分段下载 size={total} parts={count}");
+        runtime_debug!("开始分段下载，大小 {total} 字节，共 {count} 段");
         let parts = stream::iter(offsets)
             .map(move |offset| {
                 let first = first.take();
@@ -563,7 +563,7 @@ fn verified_stream(
                 }
                 .fail();
             }
-            info!("分段下载摘要已验证 size={total}");
+            runtime_debug!("归档摘要已验证，大小 {total} 字节");
         }
         progress(chunk);
         Ok(data)

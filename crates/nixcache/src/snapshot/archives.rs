@@ -3,7 +3,7 @@ use crate::error::builder_error;
 use crate::validation::archive_error;
 use error2::prelude::*;
 use nixcache_core::error::core_error;
-use nixcache_core::widen;
+use nixcache_core::{runtime_debug, widen};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io::ErrorKind,
@@ -259,7 +259,9 @@ impl Archive {
                 .build()
                 .context(builder_error::Archive2));
         }
-        self.verify_stream(response.stream, bytes).await.attach()
+        self.verify_stream(response.stream, bytes).await.attach()?;
+        runtime_debug!("归档下载和校验完成，压缩大小 {} 字节", self.compressed);
+        Ok(())
     }
 
     async fn verify_stream(

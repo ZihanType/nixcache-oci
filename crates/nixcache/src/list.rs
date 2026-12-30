@@ -3,16 +3,15 @@ use crate::error::builder_error;
 use error2::prelude::*;
 use nixcache_core::Repository;
 use nixcache_core::Timestamp;
-use nixcache_core::cli_result;
 use nixcache_core::error::core_error;
 use nixcache_core::error::index_error;
 use nixcache_core::json::json_error;
+use nixcache_core::{cli_result, runtime_info};
 use std::{collections::HashMap, env};
 
 use nixcache_core::{CacheQueryResult, SortBy, SortOrder, evaluate_cache_query};
 use serde::Serialize;
 use tokio::{fs::OpenOptions, io::AsyncWriteExt};
-use tracing::info;
 
 use crate::{
     error::BuilderError,
@@ -226,14 +225,11 @@ pub async fn run_list(
     // 动态解析 Flake 输出 StoreHash (若有指定)
     if let Some(ref flake_path) = args.selector.resolve_flake_path() {
         let attrs = args.selector.resolve_attributes();
-        info!("Evaluating flake outputs for listing from: {}", flake_path);
+        runtime_info!("查询 Flake 输出，属性数量 {}", attrs.len());
         let flake_hashes = resolve_flake_output_hashes(flake_path, &attrs)
             .await
             .attach()?;
-        info!(
-            "Resolved {} store hashes from flake outputs",
-            flake_hashes.len()
-        );
+        runtime_info!("Flake 输出查询完成，路径散列数量 {}", flake_hashes.len());
         predicates.store_hashes.extend(flake_hashes);
     }
 

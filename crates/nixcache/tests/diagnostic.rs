@@ -5,6 +5,78 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use tempfile::tempdir;
 
 #[test]
+fn invalid_log_levels_are_argument_errors_even_in_actions() {
+    for args in [
+        vec!["list", "--log-level="],
+        vec!["list", "--log-level", "1"],
+        vec!["list", "--log-level", "private-module=trace"],
+        vec!["--log-level=off", "list", "--log-level", "debug"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_nixcache"))
+            .env("GITHUB_ACTIONS", "true")
+            .args(&args)
+            .args(["--repo", "owner/cache", "--all", "--github-token-stdin"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap().trim(),
+            "命令行参数无效"
+        );
+    }
+}
+
+#[test]
+fn log_level_only_changes_local_runtime_messages() {
+    let directory = tempdir().unwrap();
+    let invoke = |ci: bool, level: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nixcache"));
+        cmd.current_dir(directory.path())
+            .env("GITHUB_ACTIONS", ci.to_string())
+            .env("RUST_LOG", "trace")
+            .args([
+                "list",
+                "--repo",
+                "owner/cache",
+                "--flake-path",
+                "private-input",
+                "--attributes",
+                "private-attribute",
+                "--github-token-file",
+                "missing-token",
+            ]);
+        // 路径解析失败发生在执行 Nix 或访问注册表之前。
+        #[cfg(feature = "test-ghcr")]
+        cmd.args(["--test-ghcr-port", "1"]);
+        if let Some(level) = level {
+            cmd.args(["--log-level", level]);
+        }
+        let result = cmd.output().unwrap();
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(result.stdout.is_empty());
+        String::from_utf8(result.stderr).unwrap()
+    };
+
+    let failure = invoke(false, None);
+    assert!(failure.contains("src/list.rs:"));
+    for level in ["off", "error", "warn"] {
+        assert_eq!(invoke(false, Some(level)), failure);
+    }
+    for level in ["info", "debug", "trace"] {
+        let output = invoke(false, Some(level));
+        let log = output.strip_suffix(&failure).unwrap();
+        assert_eq!(log.lines().count(), 1);
+        assert!(log.contains("+08:00") && log.contains("INFO"));
+        assert!(log.contains("ThreadId") && log.contains("查询 Flake 输出"));
+        assert!(!log.contains("private") && !log.contains('\x1b'));
+    }
+    let public = invoke(true, None);
+    assert_eq!(public.trim(), "GHCR 缓存操作失败");
+    assert_eq!(invoke(true, Some("trace")), public);
+}
+
+#[test]
 fn private_trace_survives_sealing_without_reaching_public_output() {
     let directory = tempdir().unwrap();
     let file = |name: &str| directory.path().join(name);
@@ -92,6 +164,8 @@ fn private_trace_survives_sealing_without_reaching_public_output() {
             "binary.enc",
             "--artifact-key-file",
             "key",
+            "--log-level",
+            "trace",
         ])
         .output()
         .unwrap();

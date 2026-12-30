@@ -11,11 +11,10 @@ use std::{
 };
 
 use http::{HeaderMap, HeaderValue, StatusCode, header::InvalidHeaderValue};
-use nixcache_core::{NarDigest, json::from_slice, timestamp};
+use nixcache_core::{NarDigest, json::from_slice, runtime_debug, timestamp};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use time::UtcDateTime;
-use tracing::{debug, info};
 
 use crate::{
     ContentDigest, OciTag, RegistryCredentials, auth::bearer_header, error::OciError,
@@ -719,7 +718,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
                 StatusCode::NO_CONTENT | StatusCode::OK | StatusCode::ACCEPTED => {
                     self.confirm_route(kind)
                         .context(oci_error::PackageUnverified2)?;
-                    info!("已删除 GHCR 包版本 {version_id}");
+                    runtime_debug!("已删除 GHCR 包版本");
                     return Ok(status);
                 }
                 StatusCode::NOT_FOUND => continue,
@@ -738,10 +737,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
         match self.find_version_id_by_tag(tag).await.attach()? {
             Some(version_id) => self.delete_package_version(version_id).await.attach(),
             None => {
-                debug!(
-                    "GHCR Tag '{}' not found in package {}, skipping deletion",
-                    tag, self.package_name
-                );
+                runtime_debug!("未找到 GHCR 标签，跳过删除");
                 Ok(())
             }
         }

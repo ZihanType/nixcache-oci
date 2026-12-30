@@ -3,14 +3,13 @@ use crate::error::oci_error;
 use crate::error::pagination_error;
 use error2::prelude::*;
 use nixcache_core::json::json_error;
-use nixcache_core::widen;
+use nixcache_core::{runtime_debug, widen};
 use std::{str::from_utf8, time::Duration};
 
 use bytes::Bytes;
 use http::{HeaderValue, StatusCode};
 use nixcache_core::json::{from_slice, from_str};
 use serde::{Deserialize, Deserializer};
-use tracing::info;
 
 use super::{
     OciClient, ReadOperation as Read, WriteOperation as Write,
@@ -656,7 +655,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             StatusCode::OK | StatusCode::CREATED | StatusCode::ACCEPTED
         ) {
             self.remember_manifest(&upload.raw).await;
-            info!("已上传 OCI 清单");
+            runtime_debug!("已上传 OCI 清单");
             Ok(true)
         } else if create_only
             && matches!(

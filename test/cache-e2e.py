@@ -478,7 +478,12 @@ with TemporaryDirectory() as credentials, ThreadingHTTPServer(("127.0.0.1", 0), 
     check("init", success=False)
     assert not writes and list(tags) == [marker]
     anonymous = "denied"
-    check("init")
+    # 本机可以查看每次上传，但不能把令牌、包名或地址写入日志或触发诊断附件。
+    trace = Path(credentials, "result-trace")
+    upload_log = check("init", "--log-level", "debug", "--diagnostic-output", trace)
+    assert "DEBUG" in upload_log and "已上传 OCI 清单" in upload_log
+    assert all(value not in upload_log for value in (cli.token, repo, "http://", "sha256:"))
+    assert not trace.exists()
     assert set(tags) == {marker, "cache-index"}, tags
     baseline = tags["cache-index"]
     layers = json.loads(manifests[baseline])["layers"]
@@ -494,13 +499,14 @@ with TemporaryDirectory() as credentials, ThreadingHTTPServer(("127.0.0.1", 0), 
     # 运行身份必须与当前作业一致，旧业务变量不参与交叉校验。
     worker = dict(env, GITHUB_ACTIONS="true", GITHUB_REPOSITORY="fixture/ci")
     # 结果通道不受日志级别影响。JSON 前后不得出现日志标记，也不能触发诊断附件。
-    trace = Path(credentials, "result-trace")
-    for level in ("off", "trace"):
-        result = subprocess.run(cli(worker, "metadata", "--diagnostic-output", trace),
-                                env=dict(worker, RUST_LOG=level), capture_output=True,
-                                check=True, timeout=command_timeout)
-        assert result.stdout == b'{\n  "entries": 0\n}\n', result.stdout
-        assert not result.stderr and not trace.exists()
+    for context in (env, worker):
+        for level in ("off", "trace"):
+            result = subprocess.run(cli(context, "metadata", "--diagnostic-output", trace,
+                                        "--log-level", level),
+                                    env=dict(context, RUST_LOG="trace"), capture_output=True,
+                                    check=True, timeout=command_timeout)
+            assert result.stdout == b'{\n  "entries": 0\n}\n', result.stdout
+            assert not result.stderr and not trace.exists()
     error = check("init", "--run-id", "124", worker=worker, success=False)
     assert error.strip() == "显式运行信息与当前作业不符", error
     error = check("init", "--repo", "private-input", worker=worker, success=False)

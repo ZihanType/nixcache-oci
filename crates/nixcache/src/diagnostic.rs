@@ -18,7 +18,7 @@ use tracing::{
     Event, Subscriber,
     field::{Field, Visit},
 };
-use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{Layer, Registry, layer::Context};
 
 use crate::{
     inventory::InventoryError, metrics::MetricsError, server::ProxyError, workflow::WorkflowError,
@@ -146,7 +146,7 @@ impl Visit for Message<'_> {
 }
 
 impl<S: Subscriber> Layer<S> for Output {
-    fn on_event(&self, event: &Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
         let target = event.metadata().target();
         if matches!(target, RESULT | PUBLIC | TERMINAL | DIAGNOSTIC | PRIVATE) {
             event.record(&mut Message {
@@ -157,12 +157,11 @@ impl<S: Subscriber> Layer<S> for Output {
     }
 }
 
-pub fn install(path: Option<PathBuf>, local: bool) {
-    let output = Output {
+pub(crate) fn layer(path: Option<PathBuf>, local: bool) -> impl Layer<Registry> {
+    Output {
         local,
         file: Mutex::new(path.map_or(Destination::Disabled, Destination::Pending)),
-    };
-    tracing_subscriber::registry().with(output).init();
+    }
 }
 
 #[cfg(test)]
@@ -172,6 +171,7 @@ mod tests {
     use error2::prelude::*;
     use std::io::ErrorKind;
     use tempfile::tempdir;
+    use tracing_subscriber::{layer::SubscriberExt, registry};
 
     #[test]
     fn commit_and_read_have_independent_sites() {
@@ -194,11 +194,7 @@ mod tests {
         use tracing::{subscriber::with_default, warn};
         let dir = tempdir().unwrap();
         let path = dir.path().join("events");
-        let output = Output {
-            local: false,
-            file: Mutex::new(Destination::Pending(path.clone())),
-        };
-        let subscriber = tracing_subscriber::registry().with(output);
+        let subscriber = registry().with(layer(Some(path.clone()), false));
         let raw = b"private external output\n\xff";
         with_default(subscriber, || {
             warn!("外部输出 secret");

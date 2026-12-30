@@ -86,7 +86,11 @@ def proxy(cli, reader, root, *extra, token=None):
         finally:
             process.terminate()
             process.wait(timeout=10)
-            assert "fixture-pat" not in process.stdout.read().decode()
+            output = process.stdout.read().decode()
+            assert "fixture-pat" not in output
+            if "--log-level" in extra:
+                assert f"监听端口 {port}" in output and "启动缓存代理" in output
+                assert "http://" not in output and reader["CACHE_REPO"] not in output
             assert not netrc.exists()
 
 
@@ -220,7 +224,8 @@ exit 1
             login(cli, ordinary, token, True)
             assert (root / "saved").exists()
             subprocess.run(cli(ordinary, "auth", "status"), env=ordinary, timeout=10, check=True)
-            listing = subprocess.check_output(cli(ordinary, "list", "--all", "--format", "paths", "--github-token-stored"),
+            listing = subprocess.check_output(cli(ordinary, "list", "--all", "--format", "paths",
+                                                  "--log-level", "trace", "--github-token-stored"),
                                               env=ordinary, text=True, timeout=10)
             assert listing.strip() == expected
             with proxy(cli, ordinary, root, "--segments", "memory") as (_, _, netrc):
@@ -242,7 +247,7 @@ exit 1
                 assert not writes
         if auth_only:
             check_login("")
-            with proxy(cli, reader, root, "--segments", "memory", token=token) as (read, _, _):
+            with proxy(cli, reader, root, "--segments", "memory", "--log-level", "info", token=token) as (read, _, _):
                 assert json.loads(read("/_status"))["index_entries"] == 0
             print("个人代理登录、无交互凭据、空缓存读取与附件解密检查通过。")
             return

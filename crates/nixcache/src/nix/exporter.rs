@@ -4,9 +4,9 @@ use crate::error::compression_error;
 use crate::error::nix_exec_error;
 use crate::validation::export_error;
 use error2::prelude::*;
-use nixcache_core::diagnostic;
 use nixcache_core::error::core_error;
 use nixcache_core::widen;
+use nixcache_core::{diagnostic, runtime_debug, runtime_info};
 use nixcache_ghcr::error::transport_error;
 use std::{
     num::{NonZeroU64, NonZeroUsize},
@@ -31,7 +31,6 @@ use tokio::{
     process::Command,
 };
 use tokio_util::io::ReaderStream;
-use tracing::info;
 
 use crate::{
     diagnostic::render,
@@ -399,11 +398,10 @@ impl ParallelExporter {
         }
 
         let start_time = Instant::now();
-        info!(
-            "Starting parallel export with pre-info for {} items (concurrency: {}, strict: {})",
+        runtime_info!(
+            "开始并行导出，路径数量 {}，并发数 {}",
             items.len(),
-            config.concurrency,
-            config.strict
+            config.concurrency
         );
 
         let key_file = config.signing_key_file.as_deref().ok_or(
@@ -443,10 +441,7 @@ impl ParallelExporter {
         while let Some((path, result, sent)) = buffered.next().await {
             match result {
                 Ok(exported) => {
-                    info!(
-                        "  [OK] Exported & uploaded {} ({} bytes)",
-                        exported.index_entry.name, exported.file_size
-                    );
+                    runtime_debug!("归档导出完成，大小 {} 字节", exported.file_size);
                     if sent {
                         report.total_bytes_uploaded = report
                             .total_bytes_uploaded
@@ -466,8 +461,8 @@ impl ParallelExporter {
         }
 
         report.elapsed = start_time.elapsed();
-        info!(
-            "Parallel export finished in {:.2?}: {} succeeded, {} failed, {} bytes uploaded",
+        runtime_info!(
+            "并行导出耗时 {:.2?}，成功 {}，失败 {}，上传 {} 字节",
             report.elapsed,
             report.successful.len(),
             report.failed.len(),
@@ -488,8 +483,8 @@ impl ParallelExporter {
             .context(export_error::BatchSize2)
             .context(builder_error::Export2)?
             .get();
-        info!(
-            "Batch querying typed path-info for {} paths (batch size: {})",
+        runtime_info!(
+            "批量查询路径信息，共 {} 条，每批最多 {} 条",
             paths.len(),
             bsize
         );

@@ -2,13 +2,30 @@
 //! 格式字符串和参数仅生成 message 字段，禁止附带外部程序原文或凭据。
 
 #[doc(hidden)]
-pub use tracing::{info, warn};
+pub use tracing::{debug, info, warn};
 
 pub const RESULT: &str = "nixcache::result";
 pub const PUBLIC: &str = "nixcache::public";
 pub const TERMINAL: &str = "nixcache::terminal";
 pub const DIAGNOSTIC: &str = "nixcache::diagnostic";
 pub const PRIVATE: &str = "nixcache::private";
+pub const RUNTIME: &str = "nixcache::runtime";
+
+/// 本机运行概况。只记录操作和统计，不带入用户原文或缓存对象身份。
+#[macro_export]
+macro_rules! runtime_info {
+    ($($arg:tt)+) => {
+        $crate::output::info!(target: $crate::output::RUNTIME, "{}", format_args!($($arg)+))
+    };
+}
+
+/// 本机逐项操作。与运行概况使用相同的内容限制。
+#[macro_export]
+macro_rules! runtime_debug {
+    ($($arg:tt)+) => {
+        $crate::output::debug!(target: $crate::output::RUNTIME, "{}", format_args!($($arg)+))
+    };
+}
 
 /// 命令文本结果。原样写入标准输出并换行，供命令行用户或下游程序读取。
 #[macro_export]

@@ -4,8 +4,7 @@ use crate::{
     server::error::{ProxyError, proxy_index_error},
 };
 use error2::prelude::*;
-use nixcache_core::diagnostic;
-use nixcache_core::widen;
+use nixcache_core::{diagnostic, runtime_debug, widen};
 use std::{
     num::NonZeroU64,
     sync::{
@@ -489,6 +488,7 @@ async fn serve_nar(
             .attach()
         {
             Ok(resp) if resp.status.is_success() => {
+                runtime_debug!("开始下载私有归档");
                 state.index.set_remote_status(true, None);
                 let content_len = resp.content_length();
                 let mut headers = HeaderMap::new();
@@ -575,6 +575,7 @@ async fn serve_nar(
             .attach()
         {
             Ok(resp) if matches!(resp.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) => {
+                runtime_debug!("开始从上游下载归档");
                 let status = resp.status();
                 let content_len = if status == StatusCode::PARTIAL_CONTENT {
                     let Ok(range) = validate_partial(&request, resp.headers()) else {

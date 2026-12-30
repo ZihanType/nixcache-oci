@@ -5,7 +5,7 @@ use crate::{init::check_private_package, production::Production};
 use error2::prelude::*;
 use nixcache_core::PublicKey;
 use nixcache_core::Repository;
-use nixcache_core::diagnostic;
+use nixcache_core::{diagnostic, runtime_info};
 use std::{
     collections::HashMap,
     fs::File,
@@ -19,7 +19,6 @@ use nixcache_core::{IndexEntry, StoreHash, SystemArch};
 use nixcache_ghcr::{ContentDigest, OciClient, ReqwestTransport, create_tokio_reqwest_client};
 use reqwest::{Client, redirect::Policy};
 use tokio::{net::TcpListener, signal::ctrl_c};
-use tracing::info;
 
 use crate::{
     BuilderError,
@@ -195,7 +194,7 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
 
-    info!("Shutting down...");
+    runtime_info!("正在关闭缓存代理");
 }
 
 /// 列表和探针与代理核对同一份完整生产快照。
@@ -284,7 +283,7 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
     let upstream_caches = args.cache.resolve_upstream_list();
     let baseline_ttl = args.cache.resolve_baseline_ttl();
 
-    info!("启动缓存代理，上游数量 {}", upstream_caches.len());
+    runtime_info!("启动缓存代理，上游数量 {}", upstream_caches.len());
 
     #[cfg(unix)]
     let uploading = args.build_targets.is_some();
@@ -404,7 +403,10 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
             File::create_new(path).context(proxy_error::ReadyFile2)?;
         }
     }
-    info!("Listening on http://{}", addr);
+    // 请求端口为零时，由系统在绑定时分配实际端口。
+    if let Ok(listening) = listener.local_addr() {
+        runtime_info!("缓存代理监听端口 {}", listening.port());
+    }
     let serve = async move {
         axum::serve(listener, app)
             .with_graceful_shutdown(shutdown_signal())

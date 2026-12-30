@@ -30,9 +30,6 @@ crossbeam-queue = { workspace = true, features = ["alloc"] }
 loom = { workspace = true, optional = true }
 scc = { workspace = true }
 
-# Observability
-tracing = { workspace = true, features = ["std"] }
-
 # Utilities & Error handling
 base64 = { workspace = true, features = ["alloc"] }
 time = { workspace = true, features = ["std"] }

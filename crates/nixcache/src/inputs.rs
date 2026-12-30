@@ -7,7 +7,10 @@ use clap::{Args, Error, error::ErrorKind};
 use nixcache_core::{JobId, Repository, RunAttempt, RunId};
 use nixcache_ghcr::GhcrConfig;
 
-use crate::options::{CliError, args::parsed_args};
+use crate::{
+    logging::LogLevel,
+    options::{CliError, args::parsed_args},
+};
 
 pub use nixcache_core::PublicKey;
 
@@ -49,6 +52,9 @@ pub struct Inputs {
     pub private_metrics: bool,
     #[arg(long, global = true)]
     pub progress_file: Option<PathBuf>,
+    /// 本机运行日志级别，仅写入标准错误。GitHub Actions 始终关闭运行日志
+    #[arg(long, global = true, value_enum, default_value_t)]
+    pub log_level: LogLevel,
     /// 只在发生故障时新建私有诊断文件，由调用方加密交付
     #[arg(long, global = true)]
     pub diagnostic_output: Option<PathBuf>,

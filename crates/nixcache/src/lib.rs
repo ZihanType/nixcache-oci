@@ -11,6 +11,7 @@ pub mod fixtures;
 mod gc_report;
 pub mod init;
 pub mod list;
+pub mod logging;
 pub mod nix;
 pub mod options;
 pub mod production;

@@ -36,6 +36,8 @@ and nixcache proxy --personal $target --github-token-stored --segments memory
 
 默认地址为 `http://127.0.0.1:37515`。客户端需配置信任的缓存公钥和本地 netrc。
 
+在手动启动的代理命令末尾加 `--log-level info` 查看启停概况，加 `--log-level debug` 查看逐份归档的下载情况。[本机运行日志](docs/operations.md#本机运行日志)默认关闭，只写标准错误。
+
 代理默认跟随 `cache-index` 标签。要复验指定快照，给 `proxy` 增加 `--snapshot-digest sha256:…`，从 `/_status` 的 `snapshot_digest` 核对实际摘要。刷新时仍使用指定摘要。访问 `/private` 下的 Nix 缓存只查私有归档。
 
 SSH 下给 `proxy --personal`、`auth status`、`metadata`、`list` 和 `artifact decrypt` 加 `--non-interactive`。无法确认可静默访问系统凭据时立即停止，详见[个人设备](docs/operations.md#个人设备)。

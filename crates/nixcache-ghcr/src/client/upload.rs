@@ -4,10 +4,8 @@ use bytes::{Bytes, BytesMut};
 use error2::prelude::*;
 use futures_util::StreamExt;
 use http::{HeaderValue, StatusCode, header::LOCATION};
-use nixcache_core::diagnostic;
-use nixcache_core::widen;
+use nixcache_core::{diagnostic, runtime_debug, widen};
 use serde::Serialize;
-use tracing::info;
 
 use super::{
     WriteOperation as Write,
@@ -99,7 +97,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
                 put_status,
                 StatusCode::CREATED | StatusCode::ACCEPTED | StatusCode::OK
             ) {
-                info!("已上传内容");
+                runtime_debug!("已上传内容");
                 Ok(())
             } else {
                 oci_error::BlobUploadFailed2 { status: put_status }.fail()
@@ -125,7 +123,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         bytes: Bytes,
     ) -> Result<ContentDigest, OciError> {
         if self.head(&digest).await.attach()? {
-            info!("内容已存在，跳过上传");
+            runtime_debug!("内容已存在，跳过上传");
         } else {
             self.execute_two_step_put(&digest, bytes).await.attach()?;
         }

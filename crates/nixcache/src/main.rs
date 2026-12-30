@@ -2,7 +2,7 @@ use error2::prelude::*;
 use nixcache_core::{cli_result, diagnostic, public_warning};
 use std::{env, process};
 
-use clap::Parser;
+use clap::{Error as ParseError, Parser, error::ErrorKind};
 use mimalloc::MiMalloc;
 use nixcache::{
     BuilderError,
@@ -12,6 +12,7 @@ use nixcache::{
     inputs::in_actions,
     inventory::{self, probe},
     list::run_list,
+    logging::{self, LogLevel},
     metrics,
     options::CliError,
     rebuild, report,
@@ -128,11 +129,29 @@ async fn run_cli() {
     }
 }
 
+fn parse_cli() -> Result<Cli, ParseError> {
+    let args: Vec<_> = env::args_os().collect();
+    // Clap 会把不同子命令层级的同名全局参数合并，只保留最内层的值。
+    // 在合并前拒绝重复指定，避免后面的级别意外开启日志。分隔符后的文件名不参与判断。
+    let mut levels = args
+        .iter()
+        .skip(1)
+        .take_while(|arg| *arg != "--")
+        .filter(|arg| *arg == "--log-level" || arg.as_encoded_bytes().starts_with(b"--log-level="));
+    if levels.nth(1).is_some() {
+        return Err(ParseError::raw(
+            ErrorKind::ArgumentConflict,
+            "只能指定一次 --log-level",
+        ));
+    }
+    Cli::try_parse_from(args)
+}
+
 async fn run() -> Result<(), AppError> {
-    let cli = Cli::try_parse().unwrap_or_else(|error| {
+    let cli = parse_cli().unwrap_or_else(|error| {
         // clap 的详细诊断可能包含原始参数、路径和派生出的建议值。
         if in_actions() && error.use_stderr() {
-            diagnostic::install(None, false);
+            logging::install(None, false, LogLevel::Off);
             public_warning!("命令行参数无效");
             process::exit(error.exit_code());
         }
@@ -141,7 +160,7 @@ async fn run() -> Result<(), AppError> {
     #[cfg(feature = "test-ghcr")]
     fixtures::install(cli.fixtures);
     let ctx = &cli.inputs;
-    diagnostic::install(ctx.diagnostic_output.clone(), !in_actions());
+    logging::install(ctx.diagnostic_output.clone(), !in_actions(), ctx.log_level);
     ctx.validate().context(app_error::Cli2)?;
     match cli.command {
         Commands::Auth(args) => server::authenticate(args, ctx)
