@@ -6,9 +6,9 @@ run_client() { "$nix_bin" "$@"; }
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 ask() {
-  [[ $non_interactive == no && -t 0 ]] || fail "非交互模式缺少参数或缓存不可用，已停止。$1"
+  [[ $non_interactive == no ]] || fail "非交互模式缺少参数或缓存不可用，已停止。$1"
   printf '%s ' "$1" >&2
-  IFS= read -r answer || exit 1
+  IFS= read -r answer </dev/tty || fail "无法从控制终端读取回答，已停止。"
   [[ -n "$answer" ]] || exit 1
 }
 credential_help() {
@@ -212,7 +212,6 @@ start_proxy() {
         return 1
       fi ;;
     temporary)
-      [[ -t 0 ]] || fail '临时只读令牌须从交互终端隐藏输入'
       "$tmp/nixcache" "${args[@]}" --github-token-tty --token-read-file "$tmp/token-read" </dev/null &
       pid=$!
       # 用户输入没有超时限制。代理恢复终端前，不能让故障菜单也来读取它。
@@ -357,7 +356,7 @@ prepare_hook() {
 decision=proxy
 choose() {
   printf '本地代理或私有索引不可用，已停止。请检查服务、凭据和网络。\n' >&2
-  [[ $non_interactive == no && -t 0 ]] || exit 1
+  [[ $non_interactive == no ]] || exit 1
   if [[ $private_only == yes ]]; then
     ask '输入 r 重试私有缓存，其他输入退出'
     [[ $answer == r ]] || exit 1

@@ -657,14 +657,14 @@ exec sleep 20
 
     def test_temporary_retry_reads_a_new_credential(self):
         _, args = self.temporary_fixture()
-        args[-1] = "temporary"
+        payload = b"stored\nb\nc\n\x00fixture"
         p, log = self.invoke(
-            *args,
+            *args[:-2],
             "--",
-            "nix",
-            "build",
-            "path:.",
+            "cat",
+            payload=payload,
             answer=[
+                ("请输入凭据方式", "temporary"),
                 ("GHCR 只读 PAT", "pat-wrong"),
                 ("输入 r 重试", "r"),
                 ("GHCR 只读 PAT", "pat-correct"),
@@ -672,6 +672,7 @@ exec sleep 20
             env={"REJECT_FIRST": "1"},
         )
         self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.encode(), payload)
         self.assertEqual(log.count("entered"), 2)
         self.assertEqual(log.count("--github-token-tty"), 2)
         self.assertNotIn("--github-token-stdin", log)

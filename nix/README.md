@@ -74,7 +74,7 @@ nixcache exec-temporary --segments memory --credentials stored -- nix build "pat
 bash nix/exec-temporary.sh --config "$cache_config" --segments memory --credentials temporary -- nix build "path:.#default"
 ```
 
-分段和凭据方式必须明确选择。交互时可逐项填写。选择 `--segments disk` 时同时指定 `--partial-dir` 绝对路径、`--disk-limit-mib` 总上限和 `--partial-ttl-hours` 闲置保留小时数。
+分段和凭据方式必须明确选择。分段参数、凭据选择、故障重试和回源菜单都从 `/dev/tty` 读取，标准输入留给用户命令。通过 SSH 交互时需分配控制终端。没有控制终端且需要回答时立即停止。选择 `--segments disk` 时同时指定 `--partial-dir` 绝对路径、`--disk-limit-mib` 总上限和 `--partial-ttl-hours` 闲置保留小时数。
 
 交互提示与 `nixcache --help` 都说明三种凭据方式。
 
