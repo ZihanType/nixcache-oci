@@ -1,4 +1,5 @@
-use crate::error::DescriptorError;
+use crate::error::descriptor_error;
+use crate::error::oci_error;
 use error2::prelude::*;
 use nixcache_core::Repository;
 use std::collections::BTreeMap;
@@ -63,7 +64,9 @@ impl UploadedLedger {
         client: &OciClient<T>,
     ) -> Result<OciDescriptor, OciError> {
         if &self.repo != client.repo() || self.authority != client.authority() {
-            return Err(DescriptorError::ForeignLedger.into());
+            return Err(descriptor_error::ForeignLedger2
+                .build()
+                .context(oci_error::InvalidDescriptor2));
         }
         Ok(self.layer.clone())
     }
@@ -79,16 +82,26 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
     }
 
     async fn probe(&self) -> Result<Option<ContentDigest>, OciError> {
-        let Some(artifact) = self.client.manifests().fetch_artifact(&CHECK_TAG).await? else {
+        let Some(artifact) = self
+            .client
+            .manifests()
+            .fetch_artifact(&CHECK_TAG)
+            .await
+            .attach()?
+        else {
             return Ok(None);
         };
         let (manifest, digest) = artifact.into_parts();
         let OciArtifactManifest::Manifest(image) = manifest else {
-            return Err(DescriptorError::ExpectedManifest.into());
+            return Err(descriptor_error::ExpectedManifest2
+                .build()
+                .context(oci_error::InvalidDescriptor2));
         };
-        validate_kind(&image, ManagedKind::PermissionCheck)?;
+        validate_kind(&image, ManagedKind::PermissionCheck).attach()?;
         if image.layers()[0].digest.as_str() != EMPTY_CONFIG_DIGEST {
-            return Err(DescriptorError::ProbeData.into());
+            return Err(descriptor_error::ProbeData2
+                .build()
+                .context(oci_error::InvalidDescriptor2));
         }
         Ok(Some(digest))
     }
@@ -101,28 +114,47 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
             return Ok(None);
         };
         if layer.media_type != Media::Ledger {
-            return Err(OciError::from(DescriptorError::LedgerType));
+            return Err(descriptor_error::LedgerType2
+                .build()
+                .context(oci_error::InvalidDescriptor2));
         }
-        let layer = index_layers(index)?.ledger;
-        let bytes = self.client.blobs().get_metadata_descriptor(layer).await?;
+        let layer = index_layers(index)
+            .context(oci_error::InvalidDescriptor2)?
+            .ledger;
+        let bytes = self
+            .client
+            .blobs()
+            .get_metadata_descriptor(layer)
+            .await
+            .attach()?;
         let raw = ZstdCodec::decompress_limited(
             &bytes,
             self.client.limits().max_index_uncompressed_bytes(),
-        )?;
-        let ledger: UploadLedger = decode_metadata(&raw)?;
-        ledger.validate().attach()?;
+        )
+        .context(oci_error::Compression2)?;
+        let ledger: UploadLedger = decode_metadata(&raw).attach()?;
+        ledger.validate().context(oci_error::Core2)?;
         if &ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
-            return Err(DescriptorError::ForeignLedger.into());
+            return Err(descriptor_error::ForeignLedger2
+                .build()
+                .context(oci_error::InvalidDescriptor2));
         }
         Ok(Some(ledger))
     }
 
     pub async fn write_ledger(&self, ledger: &UploadLedger) -> Result<UploadedLedger, OciError> {
-        ledger.validate().attach()?;
+        ledger.validate().context(oci_error::Core2)?;
         if &ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
-            return Err(OciError::from(DescriptorError::ForeignLedger));
+            return Err(descriptor_error::ForeignLedger2
+                .build()
+                .context(oci_error::InvalidDescriptor2));
         }
-        let (digest, size, _) = self.client.blobs().push_zstd_metadata(ledger).await?;
+        let (digest, size, _) = self
+            .client
+            .blobs()
+            .push_zstd_metadata(ledger)
+            .await
+            .attach()?;
         Ok(UploadedLedger {
             repo: self.client.repo().to_owned(),
             authority: self.client.authority().to_owned(),
@@ -138,7 +170,7 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
 
     /// 只创建并删除固定的权限探测产物，不引用任何缓存 NAR。
     pub async fn check_delete_permission(&self) -> Result<(), OciError> {
-        let digest = if let Some(digest) = self.probe().await? {
+        let digest = if let Some(digest) = self.probe().await.attach()? {
             digest
         } else {
             let mut candidate = artifact_manifest(
@@ -148,22 +180,34 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
                 EMPTY_CONFIG_SIZE,
             );
             self.client.annotate_run(&mut candidate, UtcDateTime::now());
-            let upload = ManifestUpload::canonical(candidate)?;
-            self.client.blobs().ensure_empty_config().await?;
+            let upload = ManifestUpload::canonical(candidate).attach()?;
+            self.client.blobs().ensure_empty_config().await.attach()?;
             // 已存在的同名标签只能在核对实际清单之后使用，竞态下不覆盖。
-            if !self.client.manifests().create(&CHECK_TAG, &upload).await? {
-                return Err(DescriptorError::ForeignProbe.into());
+            if !self
+                .client
+                .manifests()
+                .create(&CHECK_TAG, &upload)
+                .await
+                .attach()?
+            {
+                return Err(descriptor_error::ForeignProbe2
+                    .build()
+                    .context(oci_error::InvalidDescriptor2));
             }
             upload.raw().digest().clone()
         };
-        let api = self.client.github()?;
+        let api = self.client.github().attach()?;
         let id = api
             .probe_id(&digest, &CHECK_TAG)
-            .await?
-            .ok_or_else(|| OciError::from(DescriptorError::ProbeUnverified))?;
-        api.delete_package_version(id).await?;
-        if api.contains_version(id).await? {
-            return Err(OciError::from(DescriptorError::ProbeRemains));
+            .await
+            .attach()?
+            .context(descriptor_error::ProbeUnverified2)
+            .context(oci_error::InvalidDescriptor2)?;
+        api.delete_package_version(id).await.attach()?;
+        if api.contains_version(id).await.attach()? {
+            return Err(descriptor_error::ProbeRemains2
+                .build()
+                .context(oci_error::InvalidDescriptor2));
         }
         Ok(())
     }
@@ -182,7 +226,9 @@ fn validate_kind(manifest: &OciImageManifest, kind: ManagedKind) -> Result<(), O
             .map(String::as_str)
             != Some(kind.as_str())
     {
-        return Err(OciError::from(DescriptorError::ForeignProbe));
+        return Err(descriptor_error::ForeignProbe2
+            .build()
+            .context(oci_error::InvalidDescriptor2));
     }
     Ok(())
 }

@@ -232,7 +232,12 @@ impl<'a> Plan<'a> {
 
     async fn recover(&self, oci: &Registry) -> Result<Record<'_>> {
         let prepared = self.prepared();
-        let Some(actual) = oci.manifests().get_with_digest(prepared.digest()).await? else {
+        let Some(actual) = oci
+            .manifests()
+            .get_with_digest(prepared.digest())
+            .await
+            .attach()?
+        else {
             return Err(WorkflowError::UnconfirmedCommit);
         };
         if actual.digest() != prepared.digest() || actual.body() != prepared.body() {
@@ -487,6 +492,7 @@ impl RoundDraft {
                             key,
                         )
                         .await
+                        .attach()
                     {
                         Ok(true) => None,
                         Ok(false) => Some(ReadError::MissingManifest(hash.clone())),
@@ -501,7 +507,12 @@ impl RoundDraft {
                 .await;
             let bodies = stream::iter(blobs)
                 .map(|(digest, expected)| async move {
-                    match oci.blobs().head_size(&ContentDigest::from(digest)).await {
+                    match oci
+                        .blobs()
+                        .head_size(&ContentDigest::from(digest))
+                        .await
+                        .attach()
+                    {
                         Ok(None) => Some(ReadError::MissingBody(digest.clone())),
                         Ok(Some(actual)) => BodyMismatch::observe(digest.clone(), expected, actual)
                             .map(ReadError::BodySize),
@@ -715,8 +726,8 @@ async fn execute(operation: Publication, ctx: &Inputs) -> Result<()> {
     session.key()?;
     let key = ctx.public_key()?.to_owned();
     let recover = matches!(operation, Publication::Recover { .. });
-    let oci =
-        create_tokio_reqwest_client(&registry, &repo, credentials, !recover, ctx.transport())?;
+    let oci = create_tokio_reqwest_client(&registry, &repo, credentials, !recover, ctx.transport())
+        .attach()?;
     check_scheduling(&oci).await?;
     match &operation {
         Publication::Prepare {

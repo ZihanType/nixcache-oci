@@ -1,10 +1,12 @@
 //! Registry endpoint construction shared by all domain clients.
 
+use crate::error::oci_error;
 use crate::{
     ContentDigest, ManifestReference,
     backend::{RegistryEndpoint, ghcr::PACKAGE_SUFFIX},
     error::OciError,
 };
+use error2::prelude::*;
 use nixcache_core::Repository;
 
 pub(super) fn manifest_url(
@@ -63,5 +65,7 @@ pub(super) fn resolved_location(
     endpoint: &RegistryEndpoint,
     location: &str,
 ) -> Result<String, OciError> {
-    endpoint.resolve_location(location).map_err(OciError::from)
+    endpoint
+        .resolve_location(location)
+        .context(oci_error::InvalidEndpoint2)
 }

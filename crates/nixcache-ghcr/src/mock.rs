@@ -1,3 +1,4 @@
+use error2::prelude::*;
 use std::{
     sync::{
         Arc,
@@ -136,7 +137,10 @@ impl OciTransport for MockRouterTransport {
     type BodyStream = BoxStream<'static, Result<Bytes, TransportError>>;
 
     async fn head(&self, url: &str, headers: HeaderMap) -> Result<StatusCode, TransportError> {
-        self.head_with_headers(url, headers).await.map(|(s, _)| s)
+        self.head_with_headers(url, headers)
+            .await
+            .attach()
+            .map(|(s, _)| s)
     }
 
     async fn head_with_headers(
@@ -223,8 +227,9 @@ impl OciTransport for MockRouterTransport {
                     max_bytes,
                     futures_util::stream::once(async move { Ok(response_body) }),
                 )
-                .await?;
-                check_content_length(url, &headers, max_bytes)?;
+                .await
+                .attach()?;
+                check_content_length(url, &headers, max_bytes).attach()?;
                 return Ok((status, headers, body));
             }
         }
@@ -240,13 +245,14 @@ impl OciTransport for MockRouterTransport {
         });
         if let Some(res) = found {
             let (status, headers, body) = res;
-            check_content_length(url, &headers, max_bytes)?;
+            check_content_length(url, &headers, max_bytes).attach()?;
             let body = collect_limited(
                 url,
                 max_bytes,
                 futures_util::stream::once(async move { Ok(body) }),
             )
-            .await?;
+            .await
+            .attach()?;
             return Ok((status, headers, body));
         }
 
@@ -261,13 +267,14 @@ impl OciTransport for MockRouterTransport {
         });
         if let Some(res) = found {
             let (status, headers, body) = res;
-            check_content_length(url, &headers, max_bytes)?;
+            check_content_length(url, &headers, max_bytes).attach()?;
             let body = collect_limited(
                 url,
                 max_bytes,
                 futures_util::stream::once(async move { Ok(body) }),
             )
-            .await?;
+            .await
+            .attach()?;
             return Ok((status, headers, body));
         }
 
@@ -280,7 +287,8 @@ impl OciTransport for MockRouterTransport {
                 max_bytes,
                 futures_util::stream::once(async move { Ok(stored_body) }),
             )
-            .await?;
+            .await
+            .attach()?;
             return Ok((StatusCode::OK, HeaderMap::new(), body));
         }
 
@@ -297,7 +305,8 @@ impl OciTransport for MockRouterTransport {
                 max_bytes,
                 futures_util::stream::once(async move { Ok(bytes.clone()) }),
             )
-            .await?;
+            .await
+            .attach()?;
             return Ok((StatusCode::OK, headers, body));
         }
 
@@ -326,7 +335,8 @@ impl OciTransport for MockRouterTransport {
                 max_bytes,
                 futures_util::stream::once(async move { Ok(bytes) }),
             )
-            .await?;
+            .await
+            .attach()?;
             return Ok((StatusCode::OK, HeaderMap::new(), body));
         }
 
@@ -339,7 +349,7 @@ impl OciTransport for MockRouterTransport {
         headers: HeaderMap,
         max_bytes: u64,
     ) -> Result<(StatusCode, HeaderMap, Self::BodyStream), TransportError> {
-        let (status, headers, bytes) = self.get(url, headers, max_bytes).await?;
+        let (status, headers, bytes) = self.get(url, headers, max_bytes).await.attach()?;
         let stream: Self::BodyStream =
             Box::pin(futures_util::stream::once(async move { Ok(bytes) }));
         Ok((status, headers, stream))
@@ -381,6 +391,7 @@ impl OciTransport for MockRouterTransport {
     ) -> Result<StatusCode, TransportError> {
         self.put_bytes_with_headers(url, headers, body)
             .await
+            .attach()
             .map(|(status, _)| status)
     }
 
@@ -433,6 +444,7 @@ impl OciTransport for MockRouterTransport {
     async fn delete(&self, url: &str, headers: HeaderMap) -> Result<StatusCode, TransportError> {
         self.delete_with_headers(url, headers)
             .await
+            .attach()
             .map(|(status, _)| status)
     }
 

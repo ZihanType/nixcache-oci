@@ -204,7 +204,10 @@ async fn permission_probe_only_deletes_its_exclusive_empty_version() {
         });
         assert!(matches!(
             oci.retention().check_delete_permission().await,
-            Err(OciError::InvalidDescriptor(DescriptorError::ForeignProbe))
+            Err(OciError::InvalidDescriptor {
+                source: DescriptorError::ForeignProbe { .. },
+                ..
+            })
         ));
         assert!(transport.delete_requests.is_empty());
     }
@@ -275,7 +278,7 @@ async fn frozen_index_requires_current_layers_and_preserves_original_bytes() {
         },
     );
     assert!(
-        matches!(indexes.commit_prepared(&frozen).await, Err(OciError::BlobNotFound{digest:d}) if d == *digest)
+        matches!(indexes.commit_prepared(&frozen).await, Err(OciError::BlobNotFound{digest:d, .. }) if d == *digest)
     );
     assert_eq!(before, transport.put_requests.len());
     let wrong = body.replace("global-index-v10", "foreign");

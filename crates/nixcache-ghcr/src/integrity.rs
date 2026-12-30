@@ -1,4 +1,8 @@
-use crate::error::{DescriptorError, DigestHeaderError, InvalidDigest};
+use crate::error::descriptor_error;
+use crate::error::digest_header_error;
+use crate::error::oci_error;
+use crate::error::{DigestHeaderError, InvalidDigest, InvalidDigest2};
+use error2::prelude::*;
 use nixcache_core::widen;
 use nixcache_core::{NarDigest, ShardBlobDigest};
 use std::fmt;
@@ -38,13 +42,16 @@ impl TryFrom<String> for ContentDigest {
     type Error = OciError;
 
     fn try_from(raw: String) -> Result<Self, Self::Error> {
-        Self::parse(&raw)
+        Self::parse(&raw).attach()
     }
 }
 
 impl ContentDigest {
     pub fn parse(raw: &str) -> Result<Self, OciError> {
-        Self::parse_strict(raw).map_err(|e| DescriptorError::Digest(e).into())
+        Self::parse_strict(raw).map_err(|e| {
+            e.context(descriptor_error::Digest2)
+                .context(oci_error::InvalidDescriptor2)
+        })
     }
 
     fn parse_strict(raw: &str) -> Result<Self, InvalidDigest> {
@@ -55,9 +62,10 @@ impl ContentDigest {
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
         if !valid {
-            return Err(InvalidDigest {
+            return InvalidDigest2 {
                 raw: raw.to_owned(),
-            });
+            }
+            .fail();
         }
         Ok(Self(raw.to_string()))
     }
@@ -85,10 +93,9 @@ impl ContentDigest {
 }
 
 fn header_error(target: &str, source: DigestHeaderError) -> OciError {
-    OciError::InvalidDigestHeader {
+    source.context(oci_error::InvalidDigestHeader2 {
         target: target.to_owned(),
-        source,
-    }
+    })
 }
 
 pub(crate) fn digest_header<'a>(
@@ -98,7 +105,10 @@ pub(crate) fn digest_header<'a>(
     let mut values = headers.get_all("Docker-Content-Digest").iter();
     let first = values.next();
     if values.next().is_some() {
-        return Err(header_error(target, DigestHeaderError::Duplicate));
+        return Err(header_error(
+            target,
+            digest_header_error::Duplicate2.build(),
+        ));
     }
     Ok(first)
 }
@@ -106,28 +116,31 @@ pub(crate) fn digest_header<'a>(
 fn parse_header(target: &str, header: &HeaderValue) -> Result<ContentDigest, OciError> {
     let raw = header
         .to_str()
-        .map_err(|source| header_error(target, DigestHeaderError::Unreadable(source)))?;
+        .map_err(|source| header_error(target, source.context(digest_header_error::Unreadable2)))?;
     ContentDigest::parse_strict(raw)
-        .map_err(|source| header_error(target, DigestHeaderError::Syntax(source)))
+        .map_err(|source| header_error(target, source.context(digest_header_error::Syntax2)))
 }
 
 pub(crate) fn head_digest(
     target: &str,
     headers: &HeaderMap,
 ) -> Result<Option<ContentDigest>, OciError> {
-    if let Some(header) = digest_header(target, headers)? {
-        return parse_header(target, header).map(Some);
+    if let Some(header) = digest_header(target, headers).attach()? {
+        return parse_header(target, header).attach().map(Some);
     }
     let mut etags = headers.get_all("ETag").iter();
     let Some(etag) = etags.next() else {
         return Ok(None);
     };
     if etags.next().is_some() {
-        return Err(header_error(target, DigestHeaderError::DuplicateEtag));
+        return Err(header_error(
+            target,
+            digest_header_error::DuplicateEtag2.build(),
+        ));
     }
-    let raw = etag
-        .to_str()
-        .map_err(|source| header_error(target, DigestHeaderError::UnreadableEtag(source)))?;
+    let raw = etag.to_str().map_err(|source| {
+        header_error(target, source.context(digest_header_error::UnreadableEtag2))
+    })?;
     // ETag 可使用双引号和弱标记，不能吞掉单边引号或重复前后缀。
     let quoted = raw.strip_prefix("W/").unwrap_or(raw);
     let value = quoted
@@ -136,7 +149,7 @@ pub(crate) fn head_digest(
         .unwrap_or(raw);
     ContentDigest::parse_strict(value)
         .map(Some)
-        .map_err(|source| header_error(target, DigestHeaderError::EtagSyntax(source)))
+        .map_err(|source| header_error(target, source.context(digest_header_error::EtagSyntax2)))
 }
 
 pub(crate) fn verify_digest(
@@ -146,23 +159,25 @@ pub(crate) fn verify_digest(
     actual: &ContentDigest,
 ) -> Result<(), OciError> {
     if let Some(header) = header_digest {
-        let parsed = parse_header(target, header)?;
+        let parsed = parse_header(target, header).attach()?;
         if parsed != *actual {
-            return Err(OciError::HeaderDigestMismatch {
+            return oci_error::HeaderDigestMismatch2 {
                 target: target.to_owned(),
                 header: parsed,
                 expected: actual.clone(),
-            });
+            }
+            .fail();
         }
     }
     if let Some(expected) = expected
         && expected != actual
     {
-        return Err(OciError::DigestMismatch {
+        return oci_error::DigestMismatch2 {
             target: target.to_owned(),
             expected: expected.clone(),
             actual: actual.clone(),
-        });
+        }
+        .fail();
     }
     Ok(())
 }
@@ -183,24 +198,25 @@ pub fn verify_buffered_body(
     body: &[u8],
 ) -> Result<ContentDigest, OciError> {
     if let Some(expected_size) = expected_size {
-        verify_size(target, expected_size, widen(body.len()))?;
+        verify_size(target, expected_size, widen(body.len())).attach()?;
     }
     if let Some(content_length) = content_length {
-        verify_size(target, content_length, widen(body.len()))?;
+        verify_size(target, content_length, widen(body.len())).attach()?;
     }
 
     let actual = ContentDigest::from_bytes(body);
-    verify_digest(target, expected_digest, header_digest, &actual)?;
+    verify_digest(target, expected_digest, header_digest, &actual).attach()?;
     Ok(actual)
 }
 
 pub fn verify_size(target: &str, expected: u64, actual: u64) -> Result<(), OciError> {
     if expected != actual {
-        return Err(OciError::SizeMismatch {
+        return oci_error::SizeMismatch2 {
             target: target.to_string(),
             expected,
             actual,
-        });
+        }
+        .fail();
     }
     Ok(())
 }
@@ -288,11 +304,11 @@ mod tests {
             verify_buffered_body("target", None, Some(&header), None, None, body).unwrap_err()
         };
         assert!(
-            matches!(rejected(HeaderValue::from_bytes(&[0xff]).unwrap()), OciError::InvalidDigestHeader { target, source: DigestHeaderError::Unreadable(_) } if target == "target")
+            matches!(rejected(HeaderValue::from_bytes(&[0xff]).unwrap()), OciError::InvalidDigestHeader { target, source: DigestHeaderError::Unreadable { .. }, .. } if target == "target")
         );
         let literal = "<invalid UTF-8>";
         assert!(
-            matches!(rejected(HeaderValue::from_static(literal)), OciError::InvalidDigestHeader { source: DigestHeaderError::Syntax(e), .. } if e.raw() == literal)
+            matches!(rejected(HeaderValue::from_static(literal)), OciError::InvalidDigestHeader { source: DigestHeaderError::Syntax { source: e, .. }, .. } if e.raw() == literal)
         );
         let wrong = ContentDigest::from_bytes(b"other");
         assert!(

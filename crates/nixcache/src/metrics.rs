@@ -597,7 +597,7 @@ mod tests {
     fn rejects_invalid_request_ids_at_construction_and_during_decoding() {
         assert!(matches!(
             RequestId::try_from("bad/id".to_owned()),
-            Err(InvalidRequestId)
+            Err(InvalidRequestId { .. })
         ));
         assert!(matches!(
             from_slice::<RequestId>(br#""bad/id""#),

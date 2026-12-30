@@ -1,3 +1,5 @@
+use crate::error::oci_error;
+use error2::prelude::*;
 mod blob;
 mod deletion;
 mod endpoint;
@@ -78,7 +80,8 @@ impl OciClient<ReqwestTransport> {
             write_access,
             transport,
             config.limits.clone(),
-        )?;
+        )
+        .attach()?;
         client.transport.configure(&config, write_access);
         client.source_repository = config.source_repository;
         Ok(client)
@@ -94,7 +97,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
         transport: T,
         limits: OciReadLimits,
     ) -> Result<Self, OciError> {
-        let endpoint = RegistryEndpoint::parse(registry)?;
+        let endpoint = RegistryEndpoint::parse(registry).context(oci_error::InvalidEndpoint2)?;
         let token_manager = TokenManager::new(&endpoint, repo, credentials, write_access);
 
         Ok(Self {
@@ -120,17 +123,19 @@ impl<T: OciTransport + Clone> OciClient<T> {
                 self.transport.clone(),
                 self.token_manager.credentials(),
                 self.repo(),
-            )?
+            )
+            .attach()?
             .loopback(port));
         }
         if self.authority() != GHCR_HOST {
-            return Err(OciError::InvalidRegistry);
+            return oci_error::InvalidRegistry2.fail();
         }
         GitHubPackagesClient::new(
             self.transport.clone(),
             self.token_manager.credentials(),
             self.repo(),
         )
+        .attach()
     }
 
     pub fn endpoint(&self) -> &RegistryEndpoint {

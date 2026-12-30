@@ -30,8 +30,11 @@ fn check_visibility(repo: &Repository, visibility: Option<Visibility>) -> Result
 pub async fn check_private_package<T: OciTransport + Clone>(
     oci: &OciClient<T>,
 ) -> Result<(), BuilderError> {
-    check_visibility(oci.repo(), oci.github()?.visibility().await?)?;
-    if !oci.manifests().has_initial_marker().await? {
+    check_visibility(
+        oci.repo(),
+        oci.github().attach()?.visibility().await.attach()?,
+    )?;
+    if !oci.manifests().has_initial_marker().await.attach()? {
         return Err(BuilderError::Initialization(
             InitializationError::MissingMarker,
         ));
@@ -56,25 +59,32 @@ pub async fn check_scheduling<T: OciTransport + Clone>(
 pub async fn rebuilt_at<T: OciTransport + Clone>(
     oci: &OciClient<T>,
 ) -> Result<Option<String>, BuilderError> {
-    let (manifest, _) =
-        oci.indexes()
-            .get_image_manifest(&INDEX_TAG)
-            .await?
-            .ok_or(BuilderError::Initialization(
-                InitializationError::MissingProduction,
-            ))?;
-    let ledger =
-        oci.retention()
-            .read_ledger(&manifest)
-            .await?
-            .ok_or(BuilderError::Initialization(
-                InitializationError::MissingLedger,
-            ))?;
+    let (manifest, _) = oci
+        .indexes()
+        .get_image_manifest(&INDEX_TAG)
+        .await
+        .attach()?
+        .ok_or(BuilderError::Initialization(
+            InitializationError::MissingProduction,
+        ))?;
+    let ledger = oci
+        .retention()
+        .read_ledger(&manifest)
+        .await
+        .attach()?
+        .ok_or(BuilderError::Initialization(
+            InitializationError::MissingLedger,
+        ))?;
     Ok(ledger.into_draft().rebuilt_at.map(|at| at.to_string()))
 }
 
 async fn check_anonymous<T: OciTransport + Clone>(oci: &OciClient<T>) -> Result<(), BuilderError> {
-    if !oci.manifests().anonymous_pull_denied(&MARKER).await? {
+    if !oci
+        .manifests()
+        .anonymous_pull_denied(&MARKER)
+        .await
+        .attach()?
+    {
         return Err(BuilderError::Initialization(
             InitializationError::AnonymousAccess,
         ));
@@ -88,30 +98,32 @@ pub async fn initialize_cache(
     credentials: RegistryCredentials,
     ctx: &Inputs,
 ) -> Result<(), BuilderError> {
-    let oci = create_tokio_reqwest_client(registry, repo, credentials, true, ctx.transport())?;
-    let api = oci.github()?;
+    let oci =
+        create_tokio_reqwest_client(registry, repo, credentials, true, ctx.transport()).attach()?;
+    let api = oci.github().attach()?;
     let manifests = oci.manifests();
-    let mut visibility = api.visibility().await?;
-    if !manifests.has_initial_marker().await? {
+    let mut visibility = api.visibility().await.attach()?;
+    if !manifests.has_initial_marker().await.attach()? {
         if visibility.is_some() {
             check_visibility(repo, visibility)?;
             if api
                 .version_page(1)
-                .await?
+                .await
+                .attach()?
                 .is_none_or(|rows| !rows.is_empty())
             {
                 return Err(BuilderError::Initialization(InitializationError::Nonempty));
             }
         }
-        manifests.write_initial_marker().await?;
+        manifests.write_initial_marker().await.attach()?;
         for delay in VISIBILITY_DELAYS_SECS {
             sleep(Duration::from_secs(delay)).await;
-            visibility = api.visibility().await?;
+            visibility = api.visibility().await.attach()?;
             if visibility.is_some() {
                 break;
             }
         }
-        if !manifests.has_initial_marker().await? {
+        if !manifests.has_initial_marker().await.attach()? {
             return Err(BuilderError::Initialization(
                 InitializationError::MarkerWrite,
             ));
@@ -120,7 +132,7 @@ pub async fn initialize_cache(
     check_visibility(repo, visibility)?;
     check_anonymous(&oci).await?;
     let indexes = oci.indexes();
-    if let Some((manifest, _)) = indexes.get_image_manifest(&INDEX_TAG).await? {
+    if let Some((manifest, _)) = indexes.get_image_manifest(&INDEX_TAG).await.attach()? {
         let key = ctx.public_key.as_ref();
         let (root, entries, ledger) =
             read_contents(&oci, &manifest, (&INDEX_TAG).into(), key).await?;
@@ -135,13 +147,14 @@ pub async fn initialize_cache(
     }
 
     // 旧包或生产入口丢失时不得重置。只允许初始化标记本身出现在版本列表中。
-    let marker = manifests.initial_marker_digest()?;
+    let marker = manifests.initial_marker_digest().attach()?;
     let mut verified = false;
     for delay in VISIBILITY_DELAYS_SECS {
         sleep(Duration::from_secs(delay)).await;
         let rows = api
             .version_page(1)
-            .await?
+            .await
+            .attach()?
             .ok_or(BuilderError::Initialization(
                 InitializationError::EmptyUnverified,
             ))?;
@@ -171,10 +184,14 @@ pub async fn initialize_cache(
             )
             .attach()?,
         )
-        .await?;
+        .await
+        .attach()?;
     let root = CacheIndexRoot::for_repository(oci.repo().clone(), oci.authority()).attach()?;
-    let body = indexes.prepare(&root, &ledger, UtcDateTime::now()).await?;
-    if !indexes.create(&body).await? {
+    let body = indexes
+        .prepare(&root, &ledger, UtcDateTime::now())
+        .await
+        .attach()?;
+    if !indexes.create(&body).await.attach()? {
         return Err(BuilderError::Initialization(
             InitializationError::Concurrent,
         ));

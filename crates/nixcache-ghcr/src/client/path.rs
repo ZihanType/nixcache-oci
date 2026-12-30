@@ -1,14 +1,15 @@
 //! 受控清单只描述一条私有路径。根据同一份 narinfo 重建清单，可离线核对索引中的身份。
-use crate::error::DescriptorError;
+use crate::error::descriptor_error;
+use crate::error::oci_error;
 use error2::prelude::*;
+use nixcache_core::error::core_error;
 use nixcache_core::widen;
 use std::{collections::BTreeSet, slice::from_ref};
 
 use nixcache_core::json::from_str;
 use nixcache_core::{
     IndexEntry, IndexEntryFields, NarDigest, NarInfo, NixSignature, PathManifest, PublicKey,
-    StoreHash, StorePath, Timestamp, error::core_error, metadata::verified_content,
-    signature::verify_signature,
+    StoreHash, StorePath, Timestamp, metadata::verified_content, signature::verify_signature,
 };
 use serde::Deserialize;
 use time::UtcDateTime;
@@ -87,7 +88,8 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         let size = entry
             .narinfo_meta
             .file_size
-            .ok_or_else(|| OciError::from(DescriptorError::NoFileSize))?;
+            .context(descriptor_error::NoFileSize2)
+            .context(oci_error::InvalidDescriptor2)?;
         let mut manifest = artifact_manifest(
             ManagedKind::Path,
             Media::Nar,
@@ -97,29 +99,35 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         // 平台、构建轮次、创建时间和上传者不能改变同一路径版本的清单。
         manifest.annotate(NARINFO, entry.to_narinfo_string());
         manifest.annotate(BINDING, binding.to_string());
-        manifest.validate_for(self.client.limits(), ManagedKind::Path.as_str())?;
-        ManifestUpload::canonical(manifest)
+        manifest
+            .validate_for(self.client.limits(), ManagedKind::Path.as_str())
+            .attach()?;
+        ManifestUpload::canonical(manifest).attach()
     }
 
     /// 不访问网络。只接受可信 Nix 签名和同一密钥对本包完整 narinfo 的独立签名。
     pub fn verify(&self, entry: &IndexEntry, key: &PublicKey) -> Result<StoreHash, OciError> {
         let (hash, _) = verified_content(entry, key)
-            .ok_or_else(|| OciError::from(DescriptorError::Signature))?;
+            .context(descriptor_error::Signature2)
+            .context(oci_error::InvalidDescriptor2)?;
         let proof = entry
             .manifest
             .as_ref()
-            .ok_or_else(|| OciError::from(DescriptorError::NoProof))?;
+            .context(descriptor_error::NoProof2)
+            .context(oci_error::InvalidDescriptor2)?;
         let message = self.message(&entry.to_narinfo_string());
         let binding = verify_signature(key, &message, from_ref(&proof.binding))
-            .ok_or_else(|| OciError::from(DescriptorError::Binding))?;
-        let body = self.body(entry, binding)?;
+            .context(descriptor_error::Binding2)
+            .context(oci_error::InvalidDescriptor2)?;
+        let body = self.body(entry, binding).attach()?;
         let expected = ContentDigest::from(&proof.digest);
         if body.raw().digest() != &expected {
-            return Err(DescriptorError::ProofDigest {
+            return Err(descriptor_error::ProofDigest2 {
                 expected,
                 actual: body.raw().digest().clone(),
             }
-            .into());
+            .build()
+            .context(oci_error::InvalidDescriptor2));
         }
         Ok(hash)
     }
@@ -132,7 +140,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         expected: &NarDigest,
         key: &PublicKey,
     ) -> Result<bool, OciError> {
-        if let Some(stored) = self.read(&tag(hash, archive), key).await? {
+        if let Some(stored) = self.read(&tag(hash, archive), key).await.attach()? {
             return Ok(stored
                 .manifest
                 .as_ref()
@@ -143,11 +151,12 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
             .client
             .manifests()
             .get_with_digest(&ContentDigest::from(expected))
-            .await?
+            .await
+            .attach()?
         else {
             return Ok(false);
         };
-        let (actual, entry) = self.decode(&raw, key)?;
+        let (actual, entry) = self.decode(&raw, key).attach()?;
         Ok(actual == *hash && entry.nar_digest == *archive)
     }
 
@@ -162,33 +171,49 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
             .as_str()
             .strip_prefix(PATH_PREFIX)
             .and_then(|s| s.split_once('-'))
-            .ok_or_else(|| DescriptorError::Tag(reference.clone()))?;
-        let hash = StoreHash::parse(path).map_err(|source| DescriptorError::TagHash {
-            tag: reference.clone(),
-            source,
-        })?;
-        let digest = NarDigest::new_sha256(hex).map_err(|source| DescriptorError::TagArchive {
-            tag: reference.clone(),
-            source,
-        })?;
+            .ok_or_else(|| {
+                descriptor_error::Tag2 {
+                    tag: reference.clone(),
+                }
+                .build()
+            })
+            .context(oci_error::InvalidDescriptor2)?;
+        let hash = StoreHash::parse(path)
+            .context(descriptor_error::TagHash2 {
+                tag: reference.clone(),
+            })
+            .context(oci_error::InvalidDescriptor2)?;
+        let digest = NarDigest::new_sha256(hex)
+            .context(descriptor_error::TagArchive2 {
+                tag: reference.clone(),
+            })
+            .context(oci_error::InvalidDescriptor2)?;
         let canonical = tag(&hash, &digest);
         if *reference != canonical {
-            return Err(DescriptorError::NoncanonicalTag {
+            return Err(descriptor_error::NoncanonicalTag2 {
                 tag: reference.clone(),
                 canonical,
             }
-            .into());
+            .build()
+            .context(oci_error::InvalidDescriptor2));
         }
-        let Some(raw) = self.client.manifests().get_with_digest(&canonical).await? else {
+        let Some(raw) = self
+            .client
+            .manifests()
+            .get_with_digest(&canonical)
+            .await
+            .attach()?
+        else {
             return Ok(None);
         };
-        let (actual, entry) = self.decode(&raw, key)?;
+        let (actual, entry) = self.decode(&raw, key).attach()?;
         if actual != hash || entry.nar_digest != digest {
-            return Err(DescriptorError::TagMismatch {
+            return Err(descriptor_error::TagMismatch2 {
                 expected: canonical,
                 actual: tag(&actual, &entry.nar_digest),
             }
-            .into());
+            .build()
+            .context(oci_error::InvalidDescriptor2));
         }
         Ok(Some(entry))
     }
@@ -225,7 +250,6 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
             annotations: Option<Hints>,
         }
         let notes = from_str::<Envelope>(raw.body())
-            .attach()
             .ok()
             .and_then(|m| m.annotations);
         let info = notes.as_ref().and_then(|n| n.narinfo.as_deref());
@@ -238,7 +262,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         let mut hashes = BTreeSet::new();
         for name in tags {
             if let Some((hash, _)) = name.as_str()[PATH_PREFIX.len()..].split_once('-')
-                && let Ok(hash) = StoreHash::parse(hash).attach()
+                && let Ok(hash) = StoreHash::parse(hash)
             {
                 hashes.insert(hash);
             }
@@ -246,7 +270,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         if let Some(info) = info {
             for line in info.lines() {
                 if let Some(path) = line.trim().strip_prefix("StorePath:")
-                    && let Ok(path) = StorePath::parse(path.trim()).attach()
+                    && let Ok(path) = StorePath::parse(path.trim())
                 {
                     hashes.insert(path.hash().clone());
                 }
@@ -264,28 +288,40 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         let actual = widen(raw.body().len());
         let limit = self.client.limits().max_manifest_bytes();
         if actual > limit {
-            return Err(OciError::SizeLimitExceeded {
+            return oci_error::SizeLimitExceeded2 {
                 target: raw.digest().to_string(),
                 actual,
                 limit,
-            });
+            }
+            .fail();
         }
-        let manifest: OciImageManifest = from_str(raw.body()).attach()?;
-        manifest.validate_for(self.client.limits(), ManagedKind::Path.as_str())?;
+        let manifest: OciImageManifest = from_str(raw.body()).context(oci_error::Json2)?;
+        manifest
+            .validate_for(self.client.limits(), ManagedKind::Path.as_str())
+            .attach()?;
         let [layer] = manifest.layers() else {
-            return Err(OciError::from(DescriptorError::PathLayer));
+            return Err(descriptor_error::PathLayer2
+                .build()
+                .context(oci_error::InvalidDescriptor2));
         };
-        let digest = NarDigest::parse(layer.digest.as_str()).attach()?;
+        let digest = NarDigest::parse(layer.digest.as_str())
+            .context(core_error::Type2)
+            .context(oci_error::Core2)?;
         let notes = manifest
             .annotations()
-            .ok_or_else(|| OciError::from(DescriptorError::NoAnnotations))?;
+            .context(descriptor_error::NoAnnotations2)
+            .context(oci_error::InvalidDescriptor2)?;
         let text = notes
             .get(NARINFO)
-            .ok_or_else(|| OciError::from(DescriptorError::NoNarinfo))?;
+            .context(descriptor_error::NoNarinfo2)
+            .context(oci_error::InvalidDescriptor2)?;
         let binding = notes
             .get(BINDING)
-            .ok_or_else(|| OciError::from(DescriptorError::NoBinding))?;
-        let info = NarInfo::parse(text).context(core_error::NarInfoParse2)?;
+            .context(descriptor_error::NoBinding2)
+            .context(oci_error::InvalidDescriptor2)?;
+        let info = NarInfo::parse(text)
+            .context(core_error::NarInfoParse2)
+            .context(oci_error::Core2)?;
         let name = info.store_path.name().to_owned();
         let (narinfo_meta, nar_size) = info.into_meta();
         let entry = IndexEntry::try_from(IndexEntryFields {
@@ -295,38 +331,46 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
             nar_digest: digest,
             manifest: Some(
                 PathManifest::try_new(
-                    NarDigest::parse(raw.digest().as_str()).attach()?,
+                    NarDigest::parse(raw.digest().as_str())
+                        .context(core_error::Type2)
+                        .context(oci_error::Core2)?,
                     binding.clone(),
                 )
-                .attach()?,
+                .context(oci_error::Core2)?,
             ),
-            added: Timestamp::seconds(UtcDateTime::now()).attach()?,
+            added: Timestamp::seconds(UtcDateTime::now())
+                .context(core_error::Type2)
+                .context(oci_error::Core2)?,
             system: None,
             origin: None,
         })
-        .attach()?;
+        .context(oci_error::Core2)?;
         // 用唯一的规范清单对照原始字节摘要，连同管理标记、空配置、唯一层和末尾换行一起核对。
-        Ok((self.verify(&entry, key)?, entry))
+        Ok((self.verify(&entry, key).attach()?, entry))
     }
 
     /// 仅复用已验签的原始绑定重建同一清单；调用方须先下载并核验正文。
     pub async fn restore(&self, entry: &IndexEntry, key: &PublicKey) -> Result<bool, OciError> {
-        let hash = self.verify(entry, key)?;
+        let hash = self.verify(entry, key).attach()?;
         let proof = entry
             .manifest
             .as_ref()
-            .ok_or_else(|| OciError::from(DescriptorError::NoBinding))?;
+            .context(descriptor_error::NoBinding2)
+            .context(oci_error::InvalidDescriptor2)?;
         let tag = tag(&hash, &entry.nar_digest);
         let mut created = false;
-        if self.read(&tag, key).await?.is_none() {
-            let body = self.body(entry, &proof.binding)?;
-            created = self.client.manifests().create(&tag, &body).await?;
+        if self.read(&tag, key).await.attach()?.is_none() {
+            let body = self.body(entry, &proof.binding).attach()?;
+            created = self.client.manifests().create(&tag, &body).await.attach()?;
         }
         if !self
             .present(&hash, &entry.nar_digest, &proof.digest, key)
-            .await?
+            .await
+            .attach()?
         {
-            return Err(DescriptorError::Restore(tag).into());
+            return Err(descriptor_error::Restore2 { tag }
+                .build()
+                .context(oci_error::InvalidDescriptor2));
         }
         Ok(created)
     }
@@ -338,33 +382,42 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         key: &PublicKey,
         sign: impl FnOnce(&str) -> NixSignature,
     ) -> Result<(), OciError> {
-        entry.validate_structure().attach()?;
+        entry.validate_structure().context(oci_error::Core2)?;
         let (hash, _) = verified_content(entry, key)
-            .ok_or_else(|| OciError::from(DescriptorError::Signature))?;
+            .context(descriptor_error::Signature2)
+            .context(oci_error::InvalidDescriptor2)?;
         let tag = tag(&hash, &entry.nar_digest);
-        let stored = match self.read(&tag, key).await? {
+        let stored = match self.read(&tag, key).await.attach()? {
             Some(existing) => existing,
             None => {
                 let message = self.message(&entry.to_narinfo_string());
                 let binding = sign(&message);
                 let verified = verify_signature(key, &message, from_ref(&binding))
-                    .ok_or_else(|| OciError::from(DescriptorError::BadBinding))?;
-                let body = self.body(entry, verified)?;
-                let created = self.client.manifests().create(&tag, &body).await?;
+                    .context(descriptor_error::BadBinding2)
+                    .context(oci_error::InvalidDescriptor2)?;
+                let body = self.body(entry, verified).attach()?;
+                let created = self.client.manifests().create(&tag, &body).await.attach()?;
                 let actual = self
                     .read(&tag, key)
-                    .await?
-                    .ok_or_else(|| DescriptorError::NotVisible(tag.clone()))?;
+                    .await
+                    .attach()?
+                    .ok_or_else(|| descriptor_error::NotVisible2 { tag: tag.clone() }.build())
+                    .context(oci_error::InvalidDescriptor2)?;
                 if created {
-                    let proof = actual.manifest.as_ref().ok_or(DescriptorError::NoProof)?;
+                    let proof = actual
+                        .manifest
+                        .as_ref()
+                        .context(descriptor_error::NoProof2)
+                        .context(oci_error::InvalidDescriptor2)?;
                     let observed = ContentDigest::from(&proof.digest);
                     if body.raw().digest() != &observed {
-                        return Err(DescriptorError::ReadMismatch {
+                        return Err(descriptor_error::ReadMismatch2 {
                             tag,
                             expected: body.raw().digest().clone(),
                             actual: observed,
                         }
-                        .into());
+                        .build()
+                        .context(oci_error::InvalidDescriptor2));
                     }
                 }
                 actual
@@ -374,9 +427,11 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         if entry.fingerprint() != stored.fingerprint()
             || entry.narinfo_meta.file_size != stored.narinfo_meta.file_size
         {
-            return Err(DescriptorError::Existing(tag).into());
+            return Err(descriptor_error::Existing2 { tag }
+                .build()
+                .context(oci_error::InvalidDescriptor2));
         }
-        entry.adopt_manifest(stored).attach()?;
+        entry.adopt_manifest(stored).context(oci_error::Core2)?;
         Ok(())
     }
 }

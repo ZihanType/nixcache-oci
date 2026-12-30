@@ -1,3 +1,4 @@
+use error2::prelude::*;
 use std::{env, process};
 
 use clap::Parser;
@@ -190,7 +191,8 @@ async fn run() -> Result<(), AppError> {
         } => {
             let (repo, registry, credentials) = oci.authenticated(&auth)?;
             let oci =
-                create_tokio_reqwest_client(&registry, &repo, credentials, false, ctx.transport())?;
+                create_tokio_reqwest_client(&registry, &repo, credentials, false, ctx.transport())
+                    .attach()?;
             check_scheduling(&oci).await.map_err(AppError::Scheduling)?;
             if rebuilt_at {
                 let at = init::rebuilt_at(&oci).await.map_err(AppError::RebuiltAt)?;
@@ -213,7 +215,8 @@ async fn run() -> Result<(), AppError> {
         } => {
             let (repo, registry, credentials) = oci.authenticated(&auth)?;
             let oci =
-                create_tokio_reqwest_client(&registry, &repo, credentials, true, ctx.transport())?;
+                create_tokio_reqwest_client(&registry, &repo, credentials, true, ctx.transport())
+                    .attach()?;
             fixture(
                 &oci,
                 &signing,
@@ -269,10 +272,11 @@ async fn run() -> Result<(), AppError> {
                 auth.resolve_credentials()?,
                 matches!(operation, Deletion::Confirm(_)),
                 ctx.transport(),
-            )?;
+            )
+            .attach()?;
             match operation {
                 Deletion::Preview => {
-                    let preview = oci.deletion().preview_package().await?;
+                    let preview = oci.deletion().preview_package().await.attach()?;
                     if env::var_os("GITHUB_ACTIONS").is_some() {
                         // 标签可能包含私有归档的摘要。工作流只能展示统计。
                         println!("{preview}");
@@ -282,7 +286,12 @@ async fn run() -> Result<(), AppError> {
                     write_package_deletion_summary(Some(&preview)).await;
                 }
                 Deletion::Confirm(confirmation) => {
-                    if oci.deletion().delete_entire_package(&confirmation).await? {
+                    if oci
+                        .deletion()
+                        .delete_entire_package(&confirmation)
+                        .await
+                        .attach()?
+                    {
                         write_package_deletion_summary(None).await;
                     } else {
                         println!("缓存包为空，已跳过删除。");

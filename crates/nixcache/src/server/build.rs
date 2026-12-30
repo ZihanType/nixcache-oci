@@ -224,7 +224,8 @@ async fn current(oci: &OciClient<ReqwestTransport>, index: &LiveIndex) -> Result
     let raw = oci
         .manifests()
         .get_with_digest(&INDEX_TAG)
-        .await?
+        .await
+        .attach()?
         .ok_or(BuildError::MissingIndex)?;
     Ok(raw.digest() == &index.digest())
 }

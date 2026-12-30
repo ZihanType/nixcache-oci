@@ -1,20 +1,32 @@
+use error2::prelude::*;
 use std::io;
 
-use thiserror::Error;
-
-#[derive(Error, Debug)]
+#[derive(Error2, Debug)]
+#[error2(module, vis(pub))]
 pub enum CompressionError {
-    #[error("Invalid Zstd magic number header (found 0x{found:08X}, expected 0x28B52FFD)")]
-    InvalidMagic { found: u32 },
+    #[error2(display(
+        "Invalid Zstd magic number header (found 0x{found:08X}, expected 0x28B52FFD)"
+    ))]
+    InvalidMagic { found: u32, backtrace: Backtrace },
 
-    #[error("Empty buffer supplied for decompression")]
-    EmptyBuffer,
+    #[error2(display("Empty buffer supplied for decompression"))]
+    EmptyBuffer { backtrace: Backtrace },
 
-    #[error("Zstd decompressed output exceeds limit {limit} bytes (observed {actual})")]
-    OutputLimitExceeded { limit: u64, actual: u64 },
+    #[error2(display("Zstd decompressed output exceeds limit {limit} bytes (observed {actual})"))]
+    OutputLimitExceeded {
+        limit: u64,
+        actual: u64,
+        backtrace: Backtrace,
+    },
 
-    #[error("Zstd 编码失败：{0}")]
-    Encode(#[source] io::Error),
-    #[error("Zstd 解码失败：{0}")]
-    Decode(#[source] io::Error),
+    #[error2(display("Zstd 编码失败：{source}"))]
+    Encode {
+        source: io::Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("Zstd 解码失败：{source}"))]
+    Decode {
+        source: io::Error,
+        backtrace: Backtrace,
+    },
 }

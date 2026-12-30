@@ -172,7 +172,10 @@ async fn test_ghcr_packages_client_permission_denied_remedy_message() {
         .delete_package_version(VersionId::try_from(301).unwrap())
         .await
         .unwrap_err();
-    let OciError::PackageRequest(failure) = err else {
+    let OciError::PackageRequest {
+        source: failure, ..
+    } = err
+    else {
         panic!("{err:?}")
     };
     assert_eq!(failure.target(), "test-org/nix-cache%2Fnix-cache");
@@ -337,7 +340,10 @@ async fn version_page_errors_keep_operation_status_and_permissions() {
         )
         .unwrap();
         let err = api.version_page(7).await.unwrap_err();
-        let OciError::PackageRequest(failure) = err else {
+        let OciError::PackageRequest {
+            source: failure, ..
+        } = err
+        else {
             panic!("{err:?}")
         };
         assert_eq!(failure.status(), status);

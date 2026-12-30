@@ -112,38 +112,44 @@ impl ProxyIndexError {
             OciError::DigestMismatch { .. }
             | OciError::HeaderDigestMismatch { .. }
             | OciError::InvalidDigestHeader { .. }
-            | OciError::Transport(TransportError::LengthOverflow { .. })
-            | OciError::Transport(TransportError::ContentLength(_))
-            | OciError::InvalidDescriptor(_)
+            | OciError::Transport {
+                source: TransportError::LengthOverflow { .. },
+                ..
+            }
+            | OciError::Transport {
+                source: TransportError::ContentLength { .. },
+                ..
+            }
+            | OciError::InvalidDescriptor { .. }
             | OciError::SizeMismatch { .. }
             | OciError::SizeLimitExceeded { .. }
-            | OciError::InvalidUtf8Manifest(_)
-            | OciError::Compression(_)
-            | OciError::UnsupportedMediaType(_)
-            | OciError::Core(_)
-            | OciError::Json(_) => Self::Integrity,
-            OciError::InvalidEndpoint(_)
+            | OciError::InvalidUtf8Manifest { .. }
+            | OciError::Compression { .. }
+            | OciError::UnsupportedMediaType { .. }
+            | OciError::Core { .. }
+            | OciError::Json { .. } => Self::Integrity,
+            OciError::InvalidEndpoint { .. }
             | OciError::AuthChallengeInvalid { .. }
             | OciError::AuthenticationFailed { .. }
             | OciError::AuthenticationNotReplayable { .. }
             | OciError::DeletionVerificationFailed { .. }
             | OciError::PaginationFailed { .. }
-            | OciError::InvalidRegistry
-            | OciError::InvalidRepository
-            | OciError::PackageRequest(_)
-            | OciError::PackageUnverified(_)
+            | OciError::InvalidRegistry { .. }
+            | OciError::InvalidRepository { .. }
+            | OciError::PackageRequest { .. }
+            | OciError::PackageUnverified { .. }
             | OciError::BlobNotFound { .. }
-            | OciError::BlobCheckFailed(_)
-            | OciError::BlobUploadFailed(_)
-            | OciError::BlobDownloadFailed(_)
-            | OciError::ManifestPushFailed(_)
-            | OciError::ManifestFetchFailed(_)
+            | OciError::BlobCheckFailed { .. }
+            | OciError::BlobUploadFailed { .. }
+            | OciError::BlobDownloadFailed { .. }
+            | OciError::ManifestPushFailed { .. }
+            | OciError::ManifestFetchFailed { .. }
             | OciError::IndexNotVisible { .. }
-            | OciError::UploadDigestUnavailable
-            | OciError::UploadLocation(_)
-            | OciError::Token(_)
-            | OciError::Transport(_)
-            | OciError::Io(_) => Self::Unavailable,
+            | OciError::UploadDigestUnavailable { .. }
+            | OciError::UploadLocation { .. }
+            | OciError::Token { .. }
+            | OciError::Transport { .. }
+            | OciError::Io { .. } => Self::Unavailable,
         }
     }
 }

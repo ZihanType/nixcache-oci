@@ -1,5 +1,8 @@
+use crate::error::descriptor_error;
+use crate::error::oci_error;
 use crate::{OciTag, error::DescriptorError};
 use error2::prelude::*;
+use nixcache_core::error::core_error;
 use nixcache_core::widen;
 use std::collections::{BTreeMap, HashSet};
 
@@ -153,7 +156,7 @@ impl TryFrom<String> for DescriptorMediaType {
     type Error = DescriptorError;
     fn try_from(raw: String) -> Result<Self, Self::Error> {
         if raw.trim().is_empty() {
-            return Err(DescriptorError::MediaType);
+            return descriptor_error::MediaType2.fail();
         }
         for media in [
             Self::Image,
@@ -191,14 +194,14 @@ fn schema<'de, D: Deserializer<'de>>(de: D) -> Result<u32, D::Error> {
 fn index_type<'de, D: Deserializer<'de>>(de: D) -> Result<String, D::Error> {
     let value = String::deserialize(de)?;
     if value != OCI_IMAGE_INDEX_MEDIA_TYPE {
-        return Err(D::Error::custom(DescriptorError::IndexType));
+        return Err(D::Error::custom(descriptor_error::IndexType2.build()));
     }
     Ok(value)
 }
 fn manifest_type<'de, D: Deserializer<'de>>(de: D) -> Result<String, D::Error> {
     let value = String::deserialize(de)?;
     if value != OCI_IMAGE_MANIFEST_MEDIA_TYPE {
-        return Err(D::Error::custom(DescriptorError::ManifestType));
+        return Err(D::Error::custom(descriptor_error::ManifestType2.build()));
     }
     Ok(value)
 }
@@ -218,11 +221,12 @@ pub struct OciDescriptor {
 impl OciDescriptor {
     pub fn validate_for(&self, target: &str, max_size: u64) -> Result<(), OciError> {
         if self.size > max_size {
-            return Err(OciError::SizeLimitExceeded {
+            return oci_error::SizeLimitExceeded2 {
                 target: target.to_string(),
                 limit: max_size,
                 actual: self.size,
-            });
+            }
+            .fail();
         }
         Ok(())
     }
@@ -260,7 +264,11 @@ impl TryFrom<IndexFields> for OciImageIndex {
         let mut systems = HashSet::new();
         for descriptor in &raw.manifests {
             if descriptor.media_type != DescriptorMediaType::Image {
-                return Err(DescriptorError::ChildType(descriptor.digest.clone()).into());
+                return Err(descriptor_error::ChildType2 {
+                    digest: descriptor.digest.clone(),
+                }
+                .build()
+                .context(oci_error::InvalidDescriptor2));
             }
             let platform = descriptor.platform.as_ref().map(OciPlatform::to_system);
             let annotation = descriptor
@@ -268,15 +276,31 @@ impl TryFrom<IndexFields> for OciImageIndex {
                 .as_ref()
                 .and_then(|annotations| annotations.get("org.nixos.nixcache.system"))
                 .map(|name| SystemArch::parse_strict(name).attach())
-                .transpose()?;
+                .transpose()
+                .context(core_error::Type2)
+                .context(oci_error::Core2)?;
             if matches!((platform, annotation), (Some(a), Some(b)) if a != b) {
-                return Err(DescriptorError::Conflict(descriptor.digest.clone()).into());
+                return Err(descriptor_error::Conflict2 {
+                    digest: descriptor.digest.clone(),
+                }
+                .build()
+                .context(oci_error::InvalidDescriptor2));
             }
             let system = platform
                 .or(annotation)
-                .ok_or_else(|| DescriptorError::NoPlatform(descriptor.digest.clone()))?;
+                .ok_or_else(|| {
+                    descriptor_error::NoPlatform2 {
+                        digest: descriptor.digest.clone(),
+                    }
+                    .build()
+                })
+                .context(oci_error::InvalidDescriptor2)?;
             if !systems.insert(system) {
-                return Err(DescriptorError::DuplicatePlatform(descriptor.digest.clone()).into());
+                return Err(descriptor_error::DuplicatePlatform2 {
+                    digest: descriptor.digest.clone(),
+                }
+                .build()
+                .context(oci_error::InvalidDescriptor2));
             }
         }
         Ok(Self {
@@ -300,14 +324,17 @@ impl OciImageIndex {
 
     pub fn validate_for(&self, limits: &OciReadLimits, target: &str) -> Result<(), OciError> {
         if widen(self.manifests.len()) > limits.max_image_index_descriptors() {
-            return Err(OciError::SizeLimitExceeded {
+            return oci_error::SizeLimitExceeded2 {
                 target: target.to_string(),
                 limit: limits.max_image_index_descriptors(),
                 actual: widen(self.manifests.len()),
-            });
+            }
+            .fail();
         }
         for descriptor in &self.manifests {
-            descriptor.validate_for(target, limits.max_manifest_bytes())?;
+            descriptor
+                .validate_for(target, limits.max_manifest_bytes())
+                .attach()?;
         }
         Ok(())
     }
@@ -340,7 +367,7 @@ impl TryFrom<ImageFields> for OciImageManifest {
     type Error = DescriptorError;
     fn try_from(raw: ImageFields) -> Result<Self, Self::Error> {
         if raw.config.media_type != DescriptorMediaType::Config {
-            return Err(DescriptorError::ConfigType);
+            return descriptor_error::ConfigType2.fail();
         }
         Ok(Self {
             schema_version: raw.schema_version,
@@ -403,14 +430,16 @@ impl OciImageManifest {
             limits.max_manifest_layers().min(1)
         };
         if widen(self.layers.len()) > max_layers {
-            return Err(OciError::SizeLimitExceeded {
+            return oci_error::SizeLimitExceeded2 {
                 target: target.to_string(),
                 limit: max_layers,
                 actual: widen(self.layers.len()),
-            });
+            }
+            .fail();
         }
         self.config
-            .validate_for(target, limits.max_buffered_blob_bytes())?;
+            .validate_for(target, limits.max_buffered_blob_bytes())
+            .attach()?;
         for layer in &self.layers {
             // NAR 清单只描述流式归档；其声明大小不能套用内存元数据的上限。
             let max_size = if layer.media_type == DescriptorMediaType::Nar {
@@ -418,7 +447,7 @@ impl OciImageManifest {
             } else {
                 limits.max_buffered_blob_bytes()
             };
-            layer.validate_for(target, max_size)?;
+            layer.validate_for(target, max_size).attach()?;
         }
         Ok(())
     }
@@ -528,8 +557,8 @@ impl OciArtifactManifest {
 
     pub fn validate_for(&self, limits: &OciReadLimits, target: &str) -> Result<(), OciError> {
         match self {
-            Self::Index(index) => index.validate_for(limits, target),
-            Self::Manifest(manifest) => manifest.validate_for(limits, target),
+            Self::Index(index) => index.validate_for(limits, target).attach(),
+            Self::Manifest(manifest) => manifest.validate_for(limits, target).attach(),
         }
     }
 }
@@ -555,4 +584,5 @@ pub fn build_image_index(
         manifests: manifest_descriptors,
         annotations: Some(annotations),
     })
+    .attach()
 }

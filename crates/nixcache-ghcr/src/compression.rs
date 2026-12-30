@@ -1,3 +1,5 @@
+use crate::compression_error::compression_error;
+use error2::prelude::*;
 use nixcache_core::widen;
 use std::io::{Read, Write};
 
@@ -22,12 +24,14 @@ impl ZstdCodec {
 
     pub fn compress(data: &[u8], level: i32) -> Result<Bytes, CompressionError> {
         let mut encoder = Encoder::new(Vec::with_capacity(data.len().div_euclid(4)), level)
-            .map_err(CompressionError::Encode)?;
+            .context(compression_error::Encode2)?;
         // 将压缩窗口限制在 8 MiB，约束解码时的内存占用。
-        encoder.window_log(23).map_err(CompressionError::Encode)?;
-        encoder.write_all(data).map_err(CompressionError::Encode)?;
+        encoder.window_log(23).context(compression_error::Encode2)?;
+        encoder
+            .write_all(data)
+            .context(compression_error::Encode2)?;
         Ok(Bytes::from(
-            encoder.finish().map_err(CompressionError::Encode)?,
+            encoder.finish().context(compression_error::Encode2)?,
         ))
     }
 
@@ -37,7 +41,7 @@ impl ZstdCodec {
         max_output_bytes: u64,
     ) -> Result<Vec<u8>, CompressionError> {
         if raw_bytes.is_empty() {
-            return Err(CompressionError::EmptyBuffer);
+            return compression_error::EmptyBuffer2.fail();
         }
         if !Self::is_valid_magic(raw_bytes) {
             let found = if raw_bytes.len() >= 4 {
@@ -47,20 +51,21 @@ impl ZstdCodec {
                 buf[..raw_bytes.len()].copy_from_slice(raw_bytes);
                 u32::from_le_bytes(buf)
             };
-            return Err(CompressionError::InvalidMagic { found });
+            return compression_error::InvalidMagic2 { found }.fail();
         }
 
-        let decoder = Decoder::new(raw_bytes).map_err(CompressionError::Decode)?;
+        let decoder = Decoder::new(raw_bytes).context(compression_error::Decode2)?;
         let mut uncompressed = Vec::new();
         decoder
             .take(max_output_bytes.saturating_add(1))
             .read_to_end(&mut uncompressed)
-            .map_err(CompressionError::Decode)?;
+            .context(compression_error::Decode2)?;
         if widen(uncompressed.len()) > max_output_bytes {
-            return Err(CompressionError::OutputLimitExceeded {
+            return compression_error::OutputLimitExceeded2 {
                 limit: max_output_bytes,
                 actual: widen(uncompressed.len()),
-            });
+            }
+            .fail();
         }
         Ok(uncompressed)
     }
@@ -111,7 +116,7 @@ mod tests {
         let err =
             ZstdCodec::decompress_limited(empty, 1024).expect_err("Should reject empty bytes");
         match err {
-            CompressionError::EmptyBuffer => {}
+            CompressionError::EmptyBuffer { .. } => {}
             _ => panic!("Expected EmptyBuffer, got: {:?}", err),
         }
     }
@@ -122,7 +127,7 @@ mod tests {
         corrupted.extend_from_slice(b"corrupted-invalid-stream-payload");
         let err = ZstdCodec::decompress_limited(&corrupted, 1024)
             .expect_err("Should reject corrupted data");
-        assert!(matches!(err, CompressionError::Decode(_)));
+        assert!(matches!(err, CompressionError::Decode { .. }));
     }
 
     #[test]
@@ -141,7 +146,8 @@ mod tests {
             ZstdCodec::decompress_limited(&compressed, 1024),
             Err(CompressionError::OutputLimitExceeded {
                 limit: 1024,
-                actual: 1025
+                actual: 1025,
+                ..
             })
         ));
     }

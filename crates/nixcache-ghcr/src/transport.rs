@@ -1,3 +1,7 @@
+use crate::error::content_length_error;
+use crate::error::oci_error;
+use crate::error::transport_error;
+use error2::prelude::*;
 use nixcache_core::widen;
 use std::{
     fmt,
@@ -16,10 +20,35 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    error::{ContentLengthError, OciError, TransportError},
+    error::{OciError, TransportError},
     integrity::{ContentDigest, digest_header, verify_digest, verify_size},
     range::PartialRange,
 };
+
+// 签名、查询参数和用户信息不能进入 error2 创建时保存的文本。
+fn diagnostic_target(target: &str) -> String {
+    if target.contains("://") {
+        return "HTTP response".to_owned();
+    }
+    target
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[track_caller]
+pub(crate) fn retry_trace<T>(
+    result: &Result<(StatusCode, HeaderMap, T), TransportError>,
+) -> Box<str> {
+    match result {
+        Err(error) => error.backtrace().error_message(),
+        Ok((status, _, _)) => transport_error::HttpStatus2 { status: *status }
+            .build()
+            .backtrace()
+            .error_message(),
+    }
+}
 
 #[must_use]
 pub struct OciBlobStream<S> {
@@ -66,13 +95,23 @@ pub fn parse_content_length(headers: &HeaderMap) -> Result<Option<u64>, Transpor
         return Ok(None);
     };
     if values.next().is_some() {
-        return Err(ContentLengthError::Duplicate.into());
+        return Err(content_length_error::Duplicate2
+            .build()
+            .context(transport_error::ContentLength2));
     }
-    let text = value.to_str().map_err(ContentLengthError::Unreadable)?;
+    let text = value
+        .to_str()
+        .context(content_length_error::Unreadable2)
+        .context(transport_error::ContentLength2)?;
     if text.starts_with('+') {
-        return Err(ContentLengthError::Signed.into());
+        return Err(content_length_error::Signed2
+            .build()
+            .context(transport_error::ContentLength2));
     }
-    let length = text.parse::<u64>().map_err(ContentLengthError::Number)?;
+    let length = text
+        .parse::<u64>()
+        .context(content_length_error::Number2)
+        .context(transport_error::ContentLength2)?;
     Ok(Some(length))
 }
 
@@ -81,15 +120,16 @@ pub fn check_content_length(
     headers: &HeaderMap,
     max_bytes: u64,
 ) -> Result<Option<u64>, TransportError> {
-    let length = parse_content_length(headers)?;
+    let length = parse_content_length(headers).attach()?;
     if let Some(length) = length
         && length > max_bytes
     {
-        return Err(TransportError::ResponseTooLarge {
-            url: url.to_string(),
+        return transport_error::ResponseTooLarge2 {
+            url: diagnostic_target(url),
             limit: max_bytes,
             actual: length,
-        });
+        }
+        .fail();
     }
     Ok(length)
 }
@@ -107,21 +147,22 @@ where
     let mut body = Vec::new();
     let mut stream = std::pin::pin!(stream);
     while let Some(chunk) = stream.as_mut().next().await {
-        let chunk = chunk?;
+        let chunk = chunk.attach()?;
         let current = widen(body.len());
         let chunk_len = widen(chunk.len());
         let total = current
             .checked_add(chunk_len)
-            .ok_or(TransportError::LengthOverflow {
+            .context(transport_error::LengthOverflow2 {
                 current,
                 chunk: chunk_len,
             })?;
         if total > max_bytes {
-            return Err(TransportError::ResponseTooLarge {
-                url: url.to_string(),
+            return transport_error::ResponseTooLarge2 {
+                url: diagnostic_target(url),
                 limit: max_bytes,
                 actual: total,
-            });
+            }
+            .fail();
         }
         body.extend_from_slice(&chunk);
     }
@@ -236,11 +277,12 @@ impl<S> VerifiedBlobStream<S> {
         max_bytes: u64,
     ) -> Result<Self, OciError> {
         if range.total() > max_bytes {
-            return Err(OciError::SizeLimitExceeded {
+            return oci_error::SizeLimitExceeded2 {
                 target,
                 limit: max_bytes,
                 actual: range.total(),
-            });
+            }
+            .fail();
         }
         Ok(Self {
             inner,
@@ -261,21 +303,22 @@ impl<S> VerifiedBlobStream<S> {
         max_bytes: u64,
     ) -> Result<Self, OciError> {
         let target = target.into();
-        let content_length = parse_content_length(headers).map_err(OciError::Transport)?;
+        let content_length = parse_content_length(headers).context(oci_error::Transport2)?;
         if let Some(content_length) = content_length
             && content_length > max_bytes
         {
-            return Err(OciError::SizeLimitExceeded {
+            return oci_error::SizeLimitExceeded2 {
                 target: target.clone(),
                 limit: max_bytes,
                 actual: content_length,
-            });
+            }
+            .fail();
         }
         Ok(Self {
             inner,
             whole: Some(WholeDigest {
                 expected: expected_digest.clone(),
-                header: digest_header(&target, headers)?.cloned(),
+                header: digest_header(&target, headers).attach()?.cloned(),
                 hasher: Sha256::new(),
             }),
             target,
@@ -301,25 +344,29 @@ where
         match ready!(Pin::new(&mut this.inner).poll_next(cx)) {
             Some(Err(error)) => {
                 this.finished = true;
-                Poll::Ready(Some(Err(OciError::Transport(error))))
+                Poll::Ready(Some(Err(error.context(oci_error::Transport2))))
             }
             Some(Ok(bytes)) => {
                 let chunk_len = widen(bytes.len());
                 let Some(total) = this.bytes_seen.checked_add(chunk_len) else {
                     this.finished = true;
-                    return Poll::Ready(Some(Err(TransportError::LengthOverflow {
+                    return Poll::Ready(Some(Err(transport_error::LengthOverflow2 {
                         current: this.bytes_seen,
                         chunk: chunk_len,
                     }
-                    .into())));
+                    .build()
+                    .context(oci_error::Transport2))));
                 };
                 if total > this.max_bytes {
                     this.finished = true;
-                    return Poll::Ready(Some(Err(OciError::SizeLimitExceeded {
-                        target: this.target.clone(),
-                        limit: this.max_bytes,
-                        actual: total,
-                    })));
+                    return Poll::Ready(Some(
+                        oci_error::SizeLimitExceeded2 {
+                            target: this.target.clone(),
+                            limit: this.max_bytes,
+                            actual: total,
+                        }
+                        .fail(),
+                    ));
                 }
                 this.bytes_seen = total;
                 if let Some(whole) = &mut this.whole {
@@ -331,8 +378,9 @@ where
                 this.finished = true;
                 let result = this
                     .content_length
-                    .map(|length| verify_size(&this.target, length, this.bytes_seen))
+                    .map(|length| verify_size(&this.target, length, this.bytes_seen).attach())
                     .unwrap_or(Ok(()))
+                    .attach()
                     .and_then(|_| {
                         let Some(whole) = this.whole.take() else {
                             return Ok(());
@@ -344,6 +392,7 @@ where
                             whole.header.as_ref(),
                             &actual,
                         )
+                        .attach()
                     });
                 match result {
                     Ok(()) => Poll::Ready(None),
@@ -403,10 +452,9 @@ where
                         .terminal
                         .set(StreamHashTerminal::Failed)
                         .expect("流是终态的唯一写入者");
-                    return Poll::Ready(Some(Err(TransportError::LengthOverflow {
-                        current,
-                        chunk,
-                    })));
+                    return Poll::Ready(Some(
+                        transport_error::LengthOverflow2 { current, chunk }.fail(),
+                    ));
                 };
                 this.hasher.update(&bytes);
                 this.state
@@ -556,6 +604,7 @@ pub trait OciTransport: 'static {
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
         self.put_bytes(url, headers, body)
             .await
+            .attach()
             .map(|status| (status, HeaderMap::new()))
     }
 
@@ -569,6 +618,7 @@ pub trait OciTransport: 'static {
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
         self.delete(url, headers)
             .await
+            .attach()
             .map(|status| (status, HeaderMap::new()))
     }
 
@@ -577,13 +627,14 @@ pub trait OciTransport: 'static {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::ContentLengthError;
     use bytes::Bytes;
     use futures_util::{StreamExt, stream};
     use http::{HeaderMap, HeaderValue};
 
     use super::{
-        ContentLengthError, HashingStream, StreamHashStatus, VerifiedBlobStream,
-        check_content_length, collect_limited, parse_content_length,
+        HashingStream, StreamHashStatus, VerifiedBlobStream, check_content_length, collect_limited,
+        parse_content_length,
     };
     use crate::{ContentDigest, OciError, TransportError};
     use std::sync::atomic::Ordering;
@@ -602,10 +653,14 @@ mod tests {
         download.bytes_seen = u64::MAX;
         assert!(matches!(
             download.next().await,
-            Some(Err(OciError::Transport(TransportError::LengthOverflow {
-                current: u64::MAX,
-                chunk: 1
-            })))
+            Some(Err(OciError::Transport {
+                source: TransportError::LengthOverflow {
+                    current: u64::MAX,
+                    chunk: 1,
+                    ..
+                },
+                ..
+            }))
         ));
         assert!(download.next().await.is_none());
 
@@ -618,7 +673,8 @@ mod tests {
             upload.next().await,
             Some(Err(TransportError::LengthOverflow {
                 current: u64::MAX,
-                chunk: 1
+                chunk: 1,
+                ..
             }))
         ));
         assert_eq!(state.status(), StreamHashStatus::Failed);
@@ -647,6 +703,23 @@ mod tests {
     }
 
     #[test]
+    fn signed_target_is_removed_before_error_construction() {
+        use error2::Error2;
+        let mut headers = HeaderMap::new();
+        headers.insert("Content-Length", HeaderValue::from_static("9"));
+        let err = check_content_length(
+            "https://synthetic:secret@example.org/object?signature=private",
+            &headers,
+            8,
+        )
+        .unwrap_err();
+        let trace = err.backtrace().error_message();
+        assert!(!trace.contains("secret"));
+        assert!(!trace.contains("private"));
+        assert!(trace.contains("observed 9"));
+    }
+
+    #[test]
     fn content_length_is_parsed_and_checked_before_body_reads() {
         let mut headers = HeaderMap::new();
         headers.insert("Content-Length", HeaderValue::from_static("9"));
@@ -663,24 +736,34 @@ mod tests {
         headers.insert("Content-Length", HeaderValue::from_static("invalid"));
         assert!(matches!(
             parse_content_length(&headers),
-            Err(TransportError::ContentLength(ContentLengthError::Number(_)))
+            Err(TransportError::ContentLength {
+                source: ContentLengthError::Number { .. },
+                ..
+            })
         ));
         headers.insert("Content-Length", HeaderValue::from_bytes(&[0xff]).unwrap());
         assert!(matches!(
             parse_content_length(&headers),
-            Err(TransportError::ContentLength(
-                ContentLengthError::Unreadable(_)
-            ))
+            Err(TransportError::ContentLength {
+                source: ContentLengthError::Unreadable { .. },
+                ..
+            })
         ));
         headers.insert("Content-Length", HeaderValue::from_static("+7"));
         assert!(matches!(
             parse_content_length(&headers),
-            Err(TransportError::ContentLength(ContentLengthError::Signed))
+            Err(TransportError::ContentLength {
+                source: ContentLengthError::Signed { .. },
+                ..
+            })
         ));
         headers.append("Content-Length", HeaderValue::from_static("7"));
         assert!(matches!(
             parse_content_length(&headers),
-            Err(TransportError::ContentLength(ContentLengthError::Duplicate))
+            Err(TransportError::ContentLength {
+                source: ContentLengthError::Duplicate { .. },
+                ..
+            })
         ));
     }
 

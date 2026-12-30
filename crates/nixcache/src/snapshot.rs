@@ -452,7 +452,8 @@ impl Snapshot {
             credentials,
             false,
             session.inputs.transport(),
-        )?;
+        )
+        .attach()?;
         check_private_package(&oci).await?;
         // 即使生产标签已切换，也只读取首次冻结的生产清单，核实全部分片、账本及捕获路径。
         let published = Production::load(&oci, &self.key, Some(self.prepared().digest())).await?;

@@ -1,5 +1,7 @@
+use crate::error::oci_error;
 use error2::prelude::*;
 use nixcache_core::Repository;
+use nixcache_core::error::core_error;
 use std::{
     collections::HashSet,
     fmt,
@@ -12,7 +14,6 @@ use http::{HeaderMap, HeaderValue, StatusCode, header::InvalidHeaderValue};
 use nixcache_core::{NarDigest, json::from_slice, timestamp};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 use time::UtcDateTime;
 use tracing::{debug, info};
 
@@ -29,34 +30,45 @@ pub(crate) const PACKAGE_SUFFIX: &str = "nix-cache";
 // GitHub Packages 每页最多 100 行，满页必须再取一页才能证明枚举完整。
 pub(crate) const PAGE_SIZE: usize = 100;
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error2)]
+#[error2(module, vis(pub))]
 pub enum PackageError {
-    #[error("GitHub Packages 令牌不是合法的 HTTP 认证头")]
-    Token(#[source] InvalidHeaderValue),
-    #[error("缓存包名称与目标不符")]
-    Name,
-    #[error("缓存包归属与目标不符")]
-    Owner,
-    #[error("缓存包不是可核实的私有包")]
-    Private,
-    #[error("无法核实缓存包归属路由")]
-    Route,
-    #[error("缺少版本列表第 {0} 页")]
-    MissingPage(usize),
-    #[error("版本列表重复出现版本 {0}")]
-    DuplicateId(VersionId),
-    #[error("版本列表重复出现摘要 {0}")]
-    DuplicateDigest(NarDigest),
-    #[error("版本 {0} 的标签为空或重复")]
-    Tags(VersionId),
-    #[error("版本 {0} 的创建时间无效")]
-    CreatedAt(VersionId),
-    #[error("应有 {expected} 个版本，实际读取 {actual} 个")]
-    Count { expected: usize, actual: usize },
-    #[error("枚举期间缓存包发生变化")]
-    Changed,
-    #[error("版本 {0} 与删除前的记录不符")]
-    VersionChanged(VersionId),
+    #[error2(display("GitHub Packages 令牌不是合法的 HTTP 认证头"))]
+    Token {
+        source: InvalidHeaderValue,
+        backtrace: Backtrace,
+    },
+    #[error2(display("缓存包名称与目标不符"))]
+    Name { backtrace: Backtrace },
+    #[error2(display("缓存包归属与目标不符"))]
+    Owner { backtrace: Backtrace },
+    #[error2(display("缓存包不是可核实的私有包"))]
+    Private { backtrace: Backtrace },
+    #[error2(display("无法核实缓存包归属路由"))]
+    Route { backtrace: Backtrace },
+    #[error2(display("缺少版本列表第 {value} 页"))]
+    MissingPage { value: usize, backtrace: Backtrace },
+    #[error2(display("版本列表重复出现版本 {id}"))]
+    DuplicateId { id: VersionId, backtrace: Backtrace },
+    #[error2(display("版本列表重复出现摘要 {digest}"))]
+    DuplicateDigest {
+        digest: NarDigest,
+        backtrace: Backtrace,
+    },
+    #[error2(display("版本 {id} 的标签为空或重复"))]
+    Tags { id: VersionId, backtrace: Backtrace },
+    #[error2(display("版本 {id} 的创建时间无效"))]
+    CreatedAt { id: VersionId, backtrace: Backtrace },
+    #[error2(display("应有 {expected} 个版本，实际读取 {actual} 个"))]
+    Count {
+        expected: usize,
+        actual: usize,
+        backtrace: Backtrace,
+    },
+    #[error2(display("枚举期间缓存包发生变化"))]
+    Changed { backtrace: Backtrace },
+    #[error2(display("版本 {id} 与删除前的记录不符"))]
+    VersionChanged { id: VersionId, backtrace: Backtrace },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,8 +93,9 @@ impl fmt::Display for Operation {
 }
 
 /// GitHub 的响应正文可能含私有信息，只保留本地操作身份和实际 HTTP 状态。
-#[derive(Debug, Error)]
+#[derive(Debug, Error2)]
 pub struct PackageRequestError {
+    backtrace: Backtrace,
     target: String,
     operation: Operation,
     status: StatusCode,
@@ -221,7 +234,7 @@ pub(crate) struct Package {
 
 /// 输入始终是仓库名，缓存包路径由客户端追加。
 pub fn canonical_repository(repo: &str) -> Result<Repository, OciError> {
-    Repository::parse(repo).map_err(|_| OciError::InvalidRepository)
+    Repository::parse(repo).map_err(|_| oci_error::InvalidRepository2.build())
 }
 
 // 盘点只读取摘要，删除预览只需要版本编号和标签。任何一种都不能直接用于回收。
@@ -283,11 +296,14 @@ impl VersionRow {
     fn checked(self) -> Result<GitHubPackageVersion, OciError> {
         let created_at = self
             .created_at
-            .map(|raw| timestamp::parse(&raw).ok_or(PackageError::CreatedAt(self.id)))
-            .transpose()?;
+            .map(|raw| timestamp::parse(&raw).context(package_error::CreatedAt2 { id: self.id }))
+            .transpose()
+            .context(oci_error::PackageUnverified2)?;
         Ok(GitHubPackageVersion {
             id: self.id,
-            digest: NarDigest::parse(self.name.as_str()).attach()?,
+            digest: NarDigest::parse(self.name.as_str())
+                .context(core_error::Type2)
+                .context(oci_error::Core2)?,
             created_at,
             tags: self.metadata.container.tags,
         })
@@ -333,7 +349,8 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
                 .secret()
                 .map(bearer_header)
                 .transpose()
-                .map_err(PackageError::Token)?,
+                .context(package_error::Token2)
+                .context(oci_error::PackageUnverified2)?,
             owner: owner.into(),
             package_name: format!("{name}%2F{PACKAGE_SUFFIX}"),
             owner_type: OnceLock::new(),
@@ -350,7 +367,11 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
 
     /// 未授权的私有包也可能返回 404。调用方不能由此推断可以覆盖生产索引。
     pub async fn visibility(&self) -> Result<Option<Visibility>, OciError> {
-        Ok(self.package().await?.map(|package| package.visibility))
+        Ok(self
+            .package()
+            .await
+            .attach()?
+            .map(|package| package.visibility))
     }
 
     pub(crate) async fn package(&self) -> Result<Option<Package>, OciError> {
@@ -362,21 +383,28 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
                     self.get_headers(),
                     MAX_GITHUB_API_RESPONSE_BYTES,
                 )
-                .await?;
+                .await
+                .context(oci_error::Transport2)
+                .map_err(OciError::classify_limit)?;
             if status == StatusCode::NOT_FOUND {
                 continue;
             }
             if !status.is_success() {
                 return Err(self.handle_status_error(Operation::Read, status));
             }
-            let package: Package = from_slice(&body).attach()?;
+            let package: Package = from_slice(&body).context(oci_error::Json2)?;
             if package.name != self.package_name.replace("%2F", "/") {
-                return Err(PackageError::Name.into());
+                return Err(package_error::Name2
+                    .build()
+                    .context(oci_error::PackageUnverified2));
             }
             if !package.owner.login.eq_ignore_ascii_case(&self.owner) || package.owner.kind != org {
-                return Err(PackageError::Owner.into());
+                return Err(package_error::Owner2
+                    .build()
+                    .context(oci_error::PackageUnverified2));
             }
-            self.confirm_route(org)?;
+            self.confirm_route(org)
+                .context(oci_error::PackageUnverified2)?;
             return Ok(Some(package));
         }
         Ok(None)
@@ -411,7 +439,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
         if *self.owner_type.get_or_init(|| kind) == kind {
             Ok(())
         } else {
-            Err(PackageError::Route)
+            package_error::Route2.fail()
         }
     }
 
@@ -442,12 +470,13 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
     }
 
     fn handle_status_error(&self, operation: Operation, status: StatusCode) -> OciError {
-        PackageRequestError {
+        PackageRequestError2 {
             target: format!("{}/{}", self.owner, self.package_name),
             operation,
             status,
         }
-        .into()
+        .build()
+        .context(oci_error::PackageRequest2)
     }
 
     async fn page<R: DeserializeOwned>(&self, page: usize) -> Result<Option<Vec<R>>, OciError> {
@@ -456,10 +485,13 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
             let (status, _, body) = self
                 .transport
                 .get(&url, self.get_headers(), MAX_GITHUB_API_RESPONSE_BYTES)
-                .await?;
+                .await
+                .context(oci_error::Transport2)
+                .map_err(OciError::classify_limit)?;
             if status.is_success() {
-                let rows = from_slice(&body).attach()?;
-                self.confirm_route(kind)?;
+                let rows = from_slice(&body).context(oci_error::Json2)?;
+                self.confirm_route(kind)
+                    .context(oci_error::PackageUnverified2)?;
                 return Ok(Some(rows));
             }
             if status != StatusCode::NOT_FOUND {
@@ -473,7 +505,8 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
     pub async fn version_page(&self, page: usize) -> Result<Option<Vec<ContentDigest>>, OciError> {
         Ok(self
             .page::<DigestRow>(page)
-            .await?
+            .await
+            .attach()?
             .map(|rows| rows.into_iter().map(|r| r.name).collect()))
     }
 
@@ -481,7 +514,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
         &self,
         page: usize,
     ) -> Result<Option<Vec<(VersionId, Vec<OciTag>)>>, OciError> {
-        let Some(rows) = self.page::<TaggedRow>(page).await? else {
+        let Some(rows) = self.page::<TaggedRow>(page).await.attach()? else {
             return Ok(None);
         };
         let mut result = Vec::with_capacity(rows.len());
@@ -489,7 +522,9 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
             let mut tags = row.metadata.container.tags;
             tags.sort();
             if tags.windows(2).any(|pair| pair[0] == pair[1]) {
-                return Err(PackageError::Tags(row.id).into());
+                return Err(package_error::Tags2 { id: row.id }
+                    .build()
+                    .context(oci_error::PackageUnverified2));
             }
             result.push((row.id, tags));
         }
@@ -500,19 +535,24 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
     pub async fn verified_versions(&self) -> Result<Vec<GitHubPackageVersion>, OciError> {
         let package = self
             .package()
-            .await?
+            .await
+            .attach()?
             .filter(|p| p.visibility == Visibility::Private)
-            .ok_or(PackageError::Private)?;
-        let versions = self.all_versions().await?;
+            .context(package_error::Private2)
+            .context(oci_error::PackageUnverified2)?;
+        let versions = self.all_versions().await.attach()?;
         if versions.len() != package.version_count {
-            return Err(PackageError::Count {
+            return Err(package_error::Count2 {
                 expected: package.version_count,
                 actual: versions.len(),
             }
-            .into());
+            .build()
+            .context(oci_error::PackageUnverified2));
         }
-        if self.package().await?.as_ref() != Some(&package) {
-            return Err(PackageError::Changed.into());
+        if self.package().await.attach()?.as_ref() != Some(&package) {
+            return Err(package_error::Changed2
+                .build()
+                .context(oci_error::PackageUnverified2));
         }
         Ok(versions)
     }
@@ -525,19 +565,27 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
         for page in 1.. {
             let rows = self
                 .page::<VersionRow>(page)
-                .await?
-                .ok_or(PackageError::MissingPage(page))?;
+                .await
+                .attach()?
+                .context(package_error::MissingPage2 { value: page })
+                .context(oci_error::PackageUnverified2)?;
             let done = rows.len() < PAGE_SIZE;
             for row in rows {
-                let row = row.checked()?;
+                let row = row.checked().attach()?;
                 if !seen.insert(row.id) {
-                    return Err(PackageError::DuplicateId(row.id).into());
+                    return Err(package_error::DuplicateId2 { id: row.id }
+                        .build()
+                        .context(oci_error::PackageUnverified2));
                 }
                 if !digests.insert(row.digest.clone()) {
-                    return Err(PackageError::DuplicateDigest(row.digest).into());
+                    return Err(package_error::DuplicateDigest2 { digest: row.digest }
+                        .build()
+                        .context(oci_error::PackageUnverified2));
                 }
                 if row.tags.iter().any(|name| !tags.insert(name.clone())) {
-                    return Err(PackageError::Tags(row.id).into());
+                    return Err(package_error::Tags2 { id: row.id }
+                        .build()
+                        .context(oci_error::PackageUnverified2));
                 }
                 all.push(row);
             }
@@ -556,7 +604,8 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
     ) -> Result<Option<VersionId>, OciError> {
         Ok(self
             .all_versions()
-            .await?
+            .await
+            .attach()?
             .into_iter()
             .find(|item| {
                 ContentDigest::from(&item.digest) == *digest
@@ -566,7 +615,12 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
     }
 
     pub(crate) async fn contains_version(&self, id: VersionId) -> Result<bool, OciError> {
-        Ok(self.all_versions().await?.iter().any(|item| item.id == id))
+        Ok(self
+            .all_versions()
+            .await
+            .attach()?
+            .iter()
+            .any(|item| item.id == id))
     }
 
     pub async fn find_version_id_by_tag(
@@ -576,19 +630,25 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
         let mut result = None;
         let mut seen = HashSet::new();
         for page in 1.. {
-            let Some(rows) = self.tagged_page(page).await? else {
+            let Some(rows) = self.tagged_page(page).await.attach()? else {
                 if page == 1 {
                     return Ok(None);
                 }
-                return Err(PackageError::MissingPage(page).into());
+                return Err(package_error::MissingPage2 { value: page }
+                    .build()
+                    .context(oci_error::PackageUnverified2));
             };
             let done = rows.len() < PAGE_SIZE;
             for (id, tags) in rows {
                 if !seen.insert(id) {
-                    return Err(PackageError::DuplicateId(id).into());
+                    return Err(package_error::DuplicateId2 { id }
+                        .build()
+                        .context(oci_error::PackageUnverified2));
                 }
                 if tags.iter().any(|t| t == tag) && result.replace(id).is_some() {
-                    return Err(PackageError::Tags(id).into());
+                    return Err(package_error::Tags2 { id }
+                        .build()
+                        .context(oci_error::PackageUnverified2));
                 }
             }
             if done {
@@ -601,6 +661,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
     pub async fn delete_package_version(&self, version_id: VersionId) -> Result<(), OciError> {
         self.delete_package_version_status(version_id)
             .await
+            .attach()
             .map(drop)
     }
 
@@ -609,19 +670,36 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
         &self,
         expected: &GitHubPackageVersion,
     ) -> Result<bool, OciError> {
-        let kind = *self.owner_type.get().ok_or(PackageError::Route)?;
+        let kind = *self
+            .owner_type
+            .get()
+            .context(package_error::Route2)
+            .context(oci_error::PackageUnverified2)?;
         let target = self.format_url(kind, &format!("/versions/{}", expected.id));
         let (status, _, raw) = self
             .transport
             .get(&target, self.get_headers(), MAX_GITHUB_API_RESPONSE_BYTES)
-            .await?;
+            .await
+            .context(oci_error::Transport2)
+            .map_err(OciError::classify_limit)?;
         if !status.is_success() {
             return Err(self.handle_status_error(Operation::CheckVersion(expected.id), status));
         }
-        if from_slice::<VersionRow>(&raw).attach()?.checked()? != *expected {
-            return Err(PackageError::VersionChanged(expected.id).into());
+        if from_slice::<VersionRow>(&raw)
+            .context(oci_error::Json2)?
+            .checked()
+            .attach()?
+            != *expected
+        {
+            return Err(package_error::VersionChanged2 { id: expected.id }
+                .build()
+                .context(oci_error::PackageUnverified2));
         }
-        Ok(self.delete_package_version_status(expected.id).await? != StatusCode::NOT_FOUND)
+        Ok(self
+            .delete_package_version_status(expected.id)
+            .await
+            .attach()?
+            != StatusCode::NOT_FOUND)
     }
 
     /// 保留 404，区分本次删除成功与此前或并发删除导致的已不存在。
@@ -631,10 +709,16 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
     ) -> Result<StatusCode, OciError> {
         for &kind in self.routes() {
             let url = self.format_url(kind, &format!("/versions/{version_id}"));
-            let status = self.transport.delete(&url, self.get_headers()).await?;
+            let status = self
+                .transport
+                .delete(&url, self.get_headers())
+                .await
+                .context(oci_error::Transport2)
+                .map_err(OciError::classify_limit)?;
             match status {
                 StatusCode::NO_CONTENT | StatusCode::OK | StatusCode::ACCEPTED => {
-                    self.confirm_route(kind)?;
+                    self.confirm_route(kind)
+                        .context(oci_error::PackageUnverified2)?;
                     info!("已删除 GHCR 包版本 {version_id}");
                     return Ok(status);
                 }
@@ -651,8 +735,8 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
 
     /// 根据 Tag 精确删除包版本 (若 Tag 不存在返回 Ok(()))
     pub async fn delete_by_tag(&self, tag: &OciTag) -> Result<(), OciError> {
-        match self.find_version_id_by_tag(tag).await? {
-            Some(version_id) => self.delete_package_version(version_id).await,
+        match self.find_version_id_by_tag(tag).await.attach()? {
+            Some(version_id) => self.delete_package_version(version_id).await.attach(),
             None => {
                 debug!(
                     "GHCR Tag '{}' not found in package {}, skipping deletion",
@@ -665,11 +749,17 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
 
     /// 整包删除只接受刚核实过的归属路由，不能在删除失败后改试另一归属。
     pub(crate) async fn delete_entire_package(&self) -> Result<(), OciError> {
-        let org = *self.owner_type.get().ok_or(PackageError::Route)?;
+        let org = *self
+            .owner_type
+            .get()
+            .context(package_error::Route2)
+            .context(oci_error::PackageUnverified2)?;
         let status = self
             .transport
             .delete(&self.format_url(org, ""), self.get_headers())
-            .await?;
+            .await
+            .context(oci_error::Transport2)
+            .map_err(OciError::classify_limit)?;
         if matches!(
             status,
             StatusCode::NO_CONTENT | StatusCode::OK | StatusCode::ACCEPTED

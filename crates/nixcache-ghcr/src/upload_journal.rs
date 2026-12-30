@@ -1,4 +1,5 @@
 //! 按 HTTP 客户端实际消费的请求体计量；复用已有 blob 不产生记录，重试分别计量。
+use error2::prelude::*;
 use nixcache_core::widen;
 use std::num::TryFromIntError;
 use std::{
@@ -20,7 +21,6 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream::BoxStream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Error as EncodeError, to_vec};
-use thiserror::Error;
 
 use crate::{ContentDigest, TransportError};
 
@@ -30,15 +30,17 @@ use crate::{ContentDigest, TransportError};
 #[serde(try_from = "String")]
 pub struct UploadRequestId(String);
 
-#[derive(Debug, Error)]
-#[error("上传请求编号无效")]
-pub struct InvalidRequestId;
+#[derive(Debug, Error2)]
+#[error2(display("上传请求编号无效"), vis(pub(crate)))]
+pub struct InvalidRequestId {
+    backtrace: Backtrace,
+}
 
 impl TryFrom<String> for UploadRequestId {
     type Error = InvalidRequestId;
     fn try_from(raw: String) -> Result<Self, Self::Error> {
         if raw.is_empty() || !raw.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
-            return Err(InvalidRequestId);
+            return InvalidRequestId2.fail();
         }
         Ok(Self(raw))
     }
@@ -55,15 +57,18 @@ impl From<JournalVersion> for u8 {
     }
 }
 
-#[derive(Debug, Error)]
-#[error("不支持上传计量日志版本 {0}")]
-pub(super) struct InvalidVersion(u8);
+#[derive(Debug, Error2)]
+#[error2(display("不支持上传计量日志版本 {value}"), vis(pub(crate)))]
+pub(super) struct InvalidVersion {
+    value: u8,
+    backtrace: Backtrace,
+}
 
 impl TryFrom<u8> for JournalVersion {
     type Error = InvalidVersion;
     fn try_from(raw: u8) -> Result<Self, Self::Error> {
         if raw != u8::from(Self) {
-            return Err(InvalidVersion(raw));
+            return InvalidVersion2 { value: raw }.fail();
         }
         Ok(Self)
     }
@@ -87,20 +92,33 @@ pub(super) enum UploadEvent {
     },
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error2)]
+#[error2(module, vis(pub))]
 pub(super) enum JournalError {
-    #[error("上传计量字节数溢出")]
-    Bytes,
-    #[error("上传计量时间无法表示为毫秒")]
-    Millis(#[from] TryFromIntError),
-    #[error("上传计量时钟早于 Unix 纪元")]
-    Clock(#[from] SystemTimeError),
-    #[error("上传计量事件编码失败")]
-    Encode(#[from] EncodeError),
-    #[error("上传计量文件锁损坏")]
-    Poisoned,
-    #[error("上传计量文件操作失败")]
-    Io(#[from] io::Error),
+    #[error2(display("上传计量字节数溢出"))]
+    Bytes { backtrace: Backtrace },
+    #[error2(display("上传计量时间无法表示为毫秒"))]
+    Millis {
+        source: TryFromIntError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("上传计量时钟早于 Unix 纪元"))]
+    Clock {
+        source: SystemTimeError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("上传计量事件编码失败"))]
+    Encode {
+        source: EncodeError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("上传计量文件锁损坏"))]
+    Poisoned { backtrace: Backtrace },
+    #[error2(display("上传计量文件操作失败"))]
+    Io {
+        source: io::Error,
+        backtrace: Backtrace,
+    },
 }
 
 #[derive(Clone)]
@@ -125,14 +143,21 @@ impl UploadJournal {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        Self::from_writer(Box::new(options.open(path)?), private_metrics)
+        Self::from_writer(
+            Box::new(options.open(path).context(journal_error::Io2)?),
+            private_metrics,
+        )
+        .attach()
     }
 
     fn from_writer(
         output: Box<dyn Write + Send>,
         private_metrics: bool,
     ) -> Result<Self, JournalError> {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context(journal_error::Clock2)?
+            .as_nanos();
         let journal = Self(Arc::new(Inner {
             output: Mutex::new(output),
             prefix: format!("{}-{nonce}", std::process::id()),
@@ -140,18 +165,24 @@ impl UploadJournal {
             private_metrics,
         }));
         // 上传计量日志格式 v1。每次打开都记录起点，空日志也能核对是否完整。
-        journal.write(UploadEvent::Journal {
-            version: JournalVersion,
-        })?;
+        journal
+            .write(UploadEvent::Journal {
+                version: JournalVersion,
+            })
+            .attach()?;
         Ok(journal)
     }
 
     fn write(&self, event: UploadEvent) -> Result<(), JournalError> {
-        let mut line = to_vec(&event)?;
+        let mut line = to_vec(&event).context(journal_error::Encode2)?;
         line.push(b'\n');
-        let mut output = self.0.output.lock().map_err(|_| JournalError::Poisoned)?;
-        output.write_all(&line)?;
-        output.flush()?;
+        let mut output = self
+            .0
+            .output
+            .lock()
+            .map_err(|_| journal_error::Poisoned2.build())?;
+        output.write_all(&line).context(journal_error::Io2)?;
+        output.flush().context(journal_error::Io2)?;
         Ok(())
     }
 
@@ -170,13 +201,14 @@ impl UploadJournal {
         };
         let id = UploadRequestId::try_from(format!("{}-{}", self.0.prefix, sequence))
             .expect("进程号、时间戳和序号只包含数字和短横线");
-        if self
+        if let Err(error) = self
             .write(UploadEvent::Begin {
                 id: id.clone(),
                 object: identity,
             })
-            .is_err()
+            .attach()
         {
+            tracing::warn!(target: "nixcache::private", "无法记录上传开始时间\n{}", error.backtrace().error_message());
             eprintln!("警告：无法记录上传开始时间");
             return inner;
         }
@@ -218,28 +250,34 @@ struct CountingStream {
 }
 impl CountingStream {
     fn record(&mut self, n: u64) -> Result<(), JournalError> {
-        let elapsed = SystemTime::now().duration_since(UNIX_EPOCH)?;
-        let ms = u64::try_from(elapsed.as_millis())?;
-        self.bytes = self.bytes.checked_add(n).ok_or(JournalError::Bytes)?;
+        let elapsed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context(journal_error::Clock2)?;
+        let ms = u64::try_from(elapsed.as_millis()).context(journal_error::Millis2)?;
+        self.bytes = self.bytes.checked_add(n).context(journal_error::Bytes2)?;
         match self.timeline.last_mut() {
             Some((at, total)) if *at == ms => {
-                *total = total.checked_add(n).ok_or(JournalError::Bytes)?
+                *total = total.checked_add(n).context(journal_error::Bytes2)?
             }
             _ => self.timeline.push((ms, n)),
         }
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<(), JournalError> {
-        if !self.finished {
-            self.finished = true;
-            self.journal.write(UploadEvent::End {
-                id: self.id.clone(),
-                body_bytes: self.bytes,
-                timeline: mem::take(&mut self.timeline),
-            })?;
+    fn finish(&mut self) {
+        if self.finished {
+            return;
         }
-        Ok(())
+        self.finished = true;
+        let event = UploadEvent::End {
+            id: self.id.clone(),
+            body_bytes: self.bytes,
+            timeline: mem::take(&mut self.timeline),
+        };
+        if let Err(error) = self.journal.write(event).attach() {
+            tracing::warn!(target: "nixcache::private", "上传计量日志不完整\n{}", error.backtrace().error_message());
+            eprintln!("警告：上传计量日志不完整");
+        }
     }
 }
 impl Stream for CountingStream {
@@ -250,18 +288,17 @@ impl Stream for CountingStream {
             Poll::Ready(Some(Ok(bytes))) => {
                 // 同毫秒的分块合并，跨越构建结束时刻的请求只把已消费部分计入构建期间。
                 if !self.finished
-                    && let Err(error) = self.record(widen(bytes.len()))
+                    && let Err(error) = self.record(widen(bytes.len())).attach()
                 {
                     // 缺失 End 会让报告明确标记不完整，上传流本身继续交付。
                     self.finished = true;
-                    eprintln!("警告：上传计量失败，{error}");
+                    tracing::warn!(target: "nixcache::private", "上传计量失败\n{}", error.backtrace().error_message());
+                    eprintln!("警告：上传计量失败");
                 }
                 Poll::Ready(Some(Ok(bytes)))
             }
             Poll::Ready(None) => {
-                if self.finish().is_err() {
-                    eprintln!("警告：上传计量日志不完整");
-                }
+                self.finish();
                 Poll::Ready(None)
             }
             other => other,
@@ -271,9 +308,7 @@ impl Stream for CountingStream {
 impl Drop for CountingStream {
     fn drop(&mut self) {
         // 强制终止或写入失败会缺少 end；报告端必须显示计量不完整，不能当作零上传。
-        if self.finish().is_err() {
-            eprintln!("警告：上传计量日志不完整");
-        }
+        self.finish();
     }
 }
 #[cfg(test)]
@@ -283,7 +318,9 @@ mod tests {
         sync::{Arc, Mutex},
     };
 
+    use crate::error::transport_error;
     use bytes::Bytes;
+    use error2::prelude::*;
     use futures_util::{StreamExt, stream};
     use nixcache_core::json::from_str;
 
@@ -393,7 +430,7 @@ mod tests {
         assert_eq!(output.events().len(), 1);
         let stream = futures_util::stream::iter(vec![
             Ok(Bytes::from_static(b"abc")),
-            Err(io::Error::from(io::ErrorKind::ConnectionReset).into()),
+            Err(io::Error::from(io::ErrorKind::ConnectionReset).context(transport_error::Io2)),
         ])
         .boxed();
         let mut stream = journal.wrap(stream, None);
@@ -439,7 +476,7 @@ mod tests {
             }
         }
         assert!(
-            matches!(UploadJournal::from_writer(Box::new(Broken), false), Err(JournalError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied)
+            matches!(UploadJournal::from_writer(Box::new(Broken), false), Err(JournalError::Io { source: error, .. }) if error.kind() == io::ErrorKind::PermissionDenied)
         );
     }
 }

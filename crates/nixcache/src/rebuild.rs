@@ -43,7 +43,8 @@ pub async fn run(
     ctx: &Inputs,
 ) -> Result<(), BuilderError> {
     let (repo, registry, credentials) = target.authenticated(&auth)?;
-    let oci = create_tokio_reqwest_client(&registry, &repo, credentials, true, ctx.transport())?;
+    let oci = create_tokio_reqwest_client(&registry, &repo, credentials, true, ctx.transport())
+        .attach()?;
     // 注册表错误可能包含私有路径、URL 和清单摘要，CI 只显示阶段和计数。
     rebuild(&oci, ctx)
         .await
@@ -54,7 +55,7 @@ type Versions = BTreeMap<NarDigest, (VersionId, BTreeSet<OciTag>)>;
 
 async fn inventory(oci: &Registry) -> Result<Versions, BuilderError> {
     let mut versions = Versions::new();
-    for row in oci.github()?.verified_versions().await? {
+    for row in oci.github().attach()?.verified_versions().await.attach()? {
         versions.insert(
             row.digest().clone(),
             (row.id(), row.tags().iter().cloned().collect()),
@@ -66,7 +67,7 @@ async fn inventory(oci: &Registry) -> Result<Versions, BuilderError> {
             .iter()
             .find(|(_, (_, tags))| tags.contains(&name))
             .map(|(digest, _)| ContentDigest::from(digest));
-        let actual = oci.manifests().get_with_digest(&name).await?;
+        let actual = oci.manifests().get_with_digest(&name).await.attach()?;
         if listed != actual.map(|raw| raw.into_digest()) || (name != TAG && listed.is_none()) {
             return Err(BuilderError::Rebuild(RebuildError::TagMismatch));
         }
@@ -100,7 +101,8 @@ async fn select(
             let raw = oci
                 .manifests()
                 .get_with_digest(&ContentDigest::from(digest))
-                .await?
+                .await
+                .attach()?
                 .ok_or(BuilderError::Rebuild(RebuildError::Unreadable))?;
             Ok::<_, BuilderError>(oci.paths().candidate(&raw, labels, key))
         })
@@ -127,7 +129,11 @@ async fn select(
     }
     let sizes = stream::iter(digests)
         .map(|digest| async move {
-            let size = oci.blobs().head_size(&ContentDigest::from(&digest)).await?;
+            let size = oci
+                .blobs()
+                .head_size(&ContentDigest::from(&digest))
+                .await
+                .attach()?;
             Ok::<_, BuilderError>((digest, size))
         })
         .buffer_unordered(VERIFY_CONCURRENCY)
@@ -338,7 +344,7 @@ async fn verify_probe(oci: &Registry, recovered: &Production) -> Result<(), Buil
 
 async fn rebuild(oci: &Registry, ctx: &Inputs) -> Result<(), BuilderError> {
     check_private_package(oci).await?;
-    oci.manifests().set_paused(true).await?;
+    oci.manifests().set_paused(true).await.attach()?;
     // 开始恢复后，即使缺少独立信任根也必须保持暂停。
     let key = ctx.public_key()?.to_owned();
     let versions = inventory(oci).await?;
@@ -360,8 +366,9 @@ async fn rebuild(oci: &Registry, ctx: &Inputs) -> Result<(), BuilderError> {
     let layer = oci
         .retention()
         .write_ledger(&ledger.finish().attach()?)
-        .await?;
-    let body = oci.indexes().prepare(&root, &layer, now).await?;
+        .await
+        .attach()?;
+    let body = oci.indexes().prepare(&root, &layer, now).await.attach()?;
     check_private_package(oci).await?;
     if versions != inventory(oci).await? {
         return Err(BuilderError::Rebuild(RebuildError::InventoryChanged));
@@ -369,9 +376,9 @@ async fn rebuild(oci: &Registry, ctx: &Inputs) -> Result<(), BuilderError> {
     // 响应丢失时只通过原始清单摘要判定提交结果，不能重放 PUT。
     let indexes = oci.indexes();
     let submitted = if versions.values().any(|(_, tags)| tags.contains(&TAG)) {
-        indexes.commit_prepared(&body).await.map(|_| true)
+        indexes.commit_prepared(&body).await.attach().map(|_| true)
     } else {
-        indexes.create(&body).await
+        indexes.create(&body).await.attach()
     };
     if matches!(submitted, Ok(false)) {
         return Err(BuilderError::Rebuild(RebuildError::Concurrent));
@@ -384,12 +391,13 @@ async fn rebuild(oci: &Registry, ctx: &Inputs) -> Result<(), BuilderError> {
     if oci
         .manifests()
         .get_with_digest(&TAG)
-        .await?
+        .await
+        .attach()?
         .is_none_or(|raw| raw.digest() != recovered.digest())
     {
         return Err(BuilderError::Rebuild(RebuildError::ProbeChanged));
     }
-    oci.manifests().set_paused(false).await?;
+    oci.manifests().set_paused(false).await.attach()?;
     report.official = recovered.ledger.official.len();
     report.unresolved = recovered.ledger.unresolved.len();
     report.paths = recovered.entries.len();

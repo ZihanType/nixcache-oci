@@ -1,4 +1,5 @@
 // 仅保存按内容摘要校验过的元数据原始表示；目录可复制为 artifact，丢失或损坏均回源。
+use error2::prelude::*;
 use nixcache_core::widen;
 use std::num::TryFromIntError;
 use std::{
@@ -11,7 +12,6 @@ use std::{
 
 use crate::{ContentDigest, MetadataCacheStats};
 use bytes::Bytes;
-use thiserror::Error;
 use tokio::{
     fs::{self, File, OpenOptions},
     io::{AsyncReadExt, AsyncWriteExt},
@@ -28,50 +28,67 @@ pub(super) enum RequestKind {
     Delete,
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error2)]
+#[error2(module, vis(pub))]
 enum CacheError {
-    #[error("缓存长度在当前平台无法表示")]
-    Length(#[from] TryFromIntError),
-    #[error("缓存临时文件序号溢出")]
-    Sequence,
-    #[error("缓存读取上限溢出")]
-    Limit,
-    #[error("元数据缓存对象不是普通文件")]
-    NotFile,
-    #[error("元数据缓存对象过大，上限 {limit} 字节，实际 {actual} 字节")]
-    TooLarge { limit: u64, actual: u64 },
-    #[error("元数据缓存对象大小不符，预期 {expected} 字节，实际 {actual} 字节")]
-    Size { expected: u64, actual: u64 },
-    #[error("读出的元数据缓存摘要不符，预期 {expected}，实际 {actual}")]
+    #[error2(display("缓存长度在当前平台无法表示"))]
+    Length {
+        source: TryFromIntError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("缓存临时文件序号溢出"))]
+    Sequence { backtrace: Backtrace },
+    #[error2(display("缓存读取上限溢出"))]
+    Limit { backtrace: Backtrace },
+    #[error2(display("元数据缓存对象不是普通文件"))]
+    NotFile { backtrace: Backtrace },
+    #[error2(display("元数据缓存对象过大，上限 {limit} 字节，实际 {actual} 字节"))]
+    TooLarge {
+        limit: u64,
+        actual: u64,
+        backtrace: Backtrace,
+    },
+    #[error2(display("元数据缓存对象大小不符，预期 {expected} 字节，实际 {actual} 字节"))]
+    Size {
+        expected: u64,
+        actual: u64,
+        backtrace: Backtrace,
+    },
+    #[error2(display("读出的元数据缓存摘要不符，预期 {expected}，实际 {actual}"))]
     ReadDigest {
         expected: ContentDigest,
         actual: ContentDigest,
+        backtrace: Backtrace,
     },
-    #[error("待写入的元数据缓存摘要不符，预期 {expected}，实际 {actual}")]
+    #[error2(display("待写入的元数据缓存摘要不符，预期 {expected}，实际 {actual}"))]
     WriteDigest {
         expected: ContentDigest,
         actual: ContentDigest,
+        backtrace: Backtrace,
     },
-    #[error("元数据缓存路径没有父目录")]
-    NoParent,
-    #[error("缓存写入失败且无法清理临时文件，写入错误 {write}，清理错误 {cleanup}")]
+    #[error2(display("元数据缓存路径没有父目录"))]
+    NoParent { backtrace: Backtrace },
+    #[error2(display("缓存写入失败且无法清理临时文件，写入错误 {source}，清理错误 {cleanup}"))]
     Cleanup {
-        #[source]
-        write: io::Error,
+        source: io::Error,
         cleanup: io::Error,
+        backtrace: Backtrace,
     },
-    #[error(transparent)]
-    Io(#[from] io::Error),
+    #[error2(display("{source}"))]
+    Io {
+        source: io::Error,
+        backtrace: Backtrace,
+    },
 }
 
 fn check_size(actual: u64, size: Option<u64>, limit: u64) -> Result<(), CacheError> {
     if actual > limit {
-        return Err(CacheError::TooLarge { limit, actual });
+        return cache_error::TooLarge2 { limit, actual }.fail();
     }
     if let Some(expected) = size
         && actual != expected
     {
-        return Err(CacheError::Size { expected, actual });
+        return cache_error::Size2 { expected, actual }.fail();
     }
     Ok(())
 }
@@ -134,25 +151,28 @@ impl MetadataDiskCache {
         let file = match File::open(path).await {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error.context(cache_error::Io2)),
         };
         let limit = limit.min(CACHE_OBJECT_LIMIT);
-        let metadata = file.metadata().await?;
+        let metadata = file.metadata().await.context(cache_error::Io2)?;
         if !metadata.is_file() {
-            return Err(CacheError::NotFile);
+            return cache_error::NotFile2.fail();
         }
-        check_size(metadata.len(), size, limit)?;
-        let mut bytes = Vec::with_capacity(usize::try_from(metadata.len())?);
-        file.take(limit.checked_add(1).ok_or(CacheError::Limit)?)
+        check_size(metadata.len(), size, limit).attach()?;
+        let mut bytes =
+            Vec::with_capacity(usize::try_from(metadata.len()).context(cache_error::Length2)?);
+        file.take(limit.checked_add(1).context(cache_error::Limit2)?)
             .read_to_end(&mut bytes)
-            .await?;
-        check_size(widen(bytes.len()), size, limit)?;
+            .await
+            .context(cache_error::Io2)?;
+        check_size(widen(bytes.len()), size, limit).attach()?;
         let actual = ContentDigest::from_bytes(&bytes);
         if actual != *digest {
-            return Err(CacheError::ReadDigest {
+            return cache_error::ReadDigest2 {
                 expected: digest.clone(),
                 actual,
-            });
+            }
+            .fail();
         }
         Ok(Some(Bytes::from(bytes)))
     }
@@ -164,16 +184,20 @@ impl MetadataDiskCache {
         size: Option<u64>,
         limit: u64,
     ) -> Option<Bytes> {
-        match self.read_checked(key, digest, size, limit).await {
+        match self.read_checked(key, digest, size, limit).await.attach() {
             Ok(Some(bytes)) => {
                 progress(&self.counts.hits, 1);
                 Some(bytes)
             }
-            outcome => {
+            Ok(None) => {
                 progress(&self.counts.misses, 1);
-                if outcome.is_err() {
-                    progress(&self.counts.invalid, 1);
-                }
+                None
+            }
+            Err(error) => {
+                progress(&self.counts.misses, 1);
+                progress(&self.counts.invalid, 1);
+                tracing::warn!(target: "nixcache::diagnostic", "元数据缓存读取失败，重新请求远端\n{}",
+                    error.backtrace().error_message());
                 None
             }
         }
@@ -188,13 +212,14 @@ impl MetadataDiskCache {
         let path = self.entry_path(key, digest);
         let actual = ContentDigest::from_bytes(bytes);
         if actual != *digest {
-            return Err(CacheError::WriteDigest {
+            return cache_error::WriteDigest2 {
                 expected: digest.clone(),
                 actual,
-            });
+            }
+            .fail();
         }
-        let parent = path.parent().ok_or(CacheError::NoParent)?;
-        fs::create_dir_all(parent).await?;
+        let parent = path.parent().context(cache_error::NoParent2)?;
+        fs::create_dir_all(parent).await.context(cache_error::Io2)?;
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -206,12 +231,12 @@ impl MetadataDiskCache {
                 process::id(),
                 self.next_temp
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                    .map_err(|_| CacheError::Sequence)?
+                    .map_err(|_| cache_error::Sequence2.build())?
             ));
             match options.open(&temporary).await {
                 Ok(file) => break (temporary, file),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error.context(cache_error::Io2)),
             }
         };
         let result = async {
@@ -223,8 +248,8 @@ impl MetadataDiskCache {
         .await;
         if let Err(write) = result {
             return match fs::remove_file(&temporary).await {
-                Ok(()) => Err(CacheError::Io(write)),
-                Err(cleanup) => Err(CacheError::Cleanup { write, cleanup }),
+                Ok(()) => Err(write.context(cache_error::Io2)),
+                Err(cleanup) => Err(write.context(cache_error::Cleanup2 { cleanup })),
             };
         }
         Ok(())
@@ -234,10 +259,13 @@ impl MetadataDiskCache {
         if widen(bytes.len()) > CACHE_OBJECT_LIMIT {
             return;
         }
-        if self.write_checked(key, digest, &bytes).await.is_ok() {
-            progress(&self.counts.stored, 1);
-        } else {
-            progress(&self.counts.write_errors, 1);
+        match self.write_checked(key, digest, &bytes).await.attach() {
+            Ok(()) => progress(&self.counts.stored, 1),
+            Err(error) => {
+                progress(&self.counts.write_errors, 1);
+                tracing::warn!(target: "nixcache::diagnostic", "元数据缓存写入失败，继续使用远端结果\n{}",
+                    error.backtrace().error_message());
+            }
         }
     }
 
@@ -306,6 +334,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_faults_count_as_invalid_or_failed_writes() {
+        let dir = tempdir().unwrap();
+        let cache = MetadataDiskCache::new(dir.path());
+        let digest = ContentDigest::from_bytes(b"abc");
+        assert!(cache.read("key", &digest, None, 8).await.is_none());
+        assert_eq!(cache.stats().invalid, 0);
+        cache
+            .write("key", &digest, Bytes::from_static(b"bad"))
+            .await;
+        assert_eq!(cache.stats().write_errors, 1);
+        cache
+            .write("key", &digest, Bytes::from_static(b"abc"))
+            .await;
+        assert!(cache.read("key", &digest, Some(4), 8).await.is_none());
+        let stats = cache.stats();
+        assert_eq!((stats.stored, stats.misses, stats.invalid), (1, 2, 1));
+    }
+
+    #[tokio::test]
     async fn cache_validation_preserves_the_failed_check() {
         let dir = tempdir().unwrap();
         let cache = MetadataDiskCache::new(dir.path());
@@ -320,14 +367,16 @@ mod tests {
             cache.read_checked("key", &digest, Some(4), 8).await,
             Err(CacheError::Size {
                 expected: 4,
-                actual: 3
+                actual: 3,
+                ..
             })
         ));
         assert!(matches!(
             cache.read_checked("key", &digest, None, 2).await,
             Err(CacheError::TooLarge {
                 limit: 2,
-                actual: 3
+                actual: 3,
+                ..
             })
         ));
         fs::write(cache.entry_path("key", &digest), b"bad")

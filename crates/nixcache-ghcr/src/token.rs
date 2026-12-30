@@ -1,10 +1,15 @@
+use crate::error::challenge_error;
+use crate::error::oci_error;
+use crate::error::token_error;
+use crate::error::token_response_error;
+use error2::prelude::*;
 #[cfg(nixcache_loom)]
 pub mod sync;
 
 #[cfg(not(nixcache_loom))]
 mod sync;
 
-use crate::error::{ChallengeError, TokenResponseError};
+use crate::error::TokenResponseError;
 use nixcache_core::Repository;
 use std::{
     num::NonZeroU64,
@@ -23,7 +28,7 @@ use time::UtcDateTime;
 use crate::{
     auth::{BearerChallenge, BearerToken, RegistryCredentials},
     backend::{RegistryEndpoint, ghcr::PACKAGE_SUFFIX},
-    error::{OciError, TokenError},
+    error::OciError,
     transport::OciTransport,
 };
 
@@ -133,9 +138,11 @@ impl TokenManager {
         transport: &T,
         challenge: &BearerChallenge,
     ) -> Result<BearerToken, OciError> {
-        self.validate_challenge(challenge)?;
+        self.validate_challenge(challenge).attach()?;
         let key = self.challenge_key(challenge);
-        self.get_token_for_key(transport, challenge, key).await
+        self.get_token_for_key(transport, challenge, key)
+            .await
+            .attach()
     }
 
     /// 使当前 challenge 的 token 失效，并只获取新一代请求的 token。
@@ -144,10 +151,12 @@ impl TokenManager {
         transport: &T,
         challenge: &BearerChallenge,
     ) -> Result<BearerToken, OciError> {
-        self.validate_challenge(challenge)?;
+        self.validate_challenge(challenge).attach()?;
         let key = self.challenge_key(challenge);
         self.invalidate_challenge(challenge);
-        self.get_token_for_key(transport, challenge, key).await
+        self.get_token_for_key(transport, challenge, key)
+            .await
+            .attach()
     }
 
     pub(crate) fn invalidate_challenge(&self, challenge: &BearerChallenge) {
@@ -157,9 +166,9 @@ impl TokenManager {
 
     fn validate_challenge(&self, challenge: &BearerChallenge) -> Result<(), OciError> {
         if !self.endpoint.same_origin(&challenge.realm().to_string()) {
-            return Err(OciError::AuthChallengeInvalid {
-                details: ChallengeError::ForeignRealm,
-            });
+            return Err(challenge_error::ForeignRealm2
+                .build()
+                .context(oci_error::AuthChallengeInvalid2));
         }
         Ok(())
     }
@@ -194,14 +203,20 @@ impl TokenManager {
                         return Ok(token);
                     }
 
-                    match self.fetch_token_network(transport, challenge).await {
+                    match self
+                        .fetch_token_network(transport, challenge)
+                        .await
+                        .attach()
+                    {
                         Ok((token, ttl)) => {
                             let Some(expires_at) = self.clock.now().checked_add(ttl) else {
                                 leader.finish(FlightOutcome::Failed);
-                                return Err(OciError::Token(TokenError::InvalidResponse {
-                                    realm: challenge.realm().to_string(),
-                                    details: TokenResponseError::Lifetime,
-                                }));
+                                return Err(token_response_error::Lifetime2
+                                    .build()
+                                    .context(token_error::InvalidResponse2 {
+                                        realm: challenge.realm().to_string(),
+                                    })
+                                    .context(oci_error::Token2));
                             };
                             if self.flights.store_if_current(
                                 key.clone(),
@@ -225,7 +240,9 @@ impl TokenManager {
                 Waiter(waiter) => match waiter.wait().await {
                     FlightOutcome::Succeeded | FlightOutcome::Cancelled => continue,
                     FlightOutcome::Failed => {
-                        return Err(OciError::Token(TokenError::FlightFailed));
+                        return Err(token_error::FlightFailed2
+                            .build()
+                            .context(oci_error::Token2));
                     }
                 },
             }
@@ -238,7 +255,9 @@ impl TokenManager {
         transport: &T,
         challenge: &BearerChallenge,
     ) -> Result<BearerToken, OciError> {
-        self.get_token_for_challenge(transport, challenge).await
+        self.get_token_for_challenge(transport, challenge)
+            .await
+            .attach()
     }
 
     async fn fetch_token_network<T: OciTransport>(
@@ -253,9 +272,9 @@ impl TokenManager {
             let auth_str = format!("{}:{}", username, secret);
             let b64 = STANDARD.encode(auth_str);
             let mut auth = HeaderValue::from_str(&format!("Basic {}", b64)).map_err(|source| {
-                OciError::AuthChallengeInvalid {
-                    details: ChallengeError::Basic(source),
-                }
+                source
+                    .context(challenge_error::Basic2)
+                    .context(oci_error::AuthChallengeInvalid2)
             })?;
             auth.set_sensitive(true);
             headers.insert("Authorization", auth);
@@ -264,28 +283,31 @@ impl TokenManager {
         let (status, _response_headers, bytes) = transport
             .get(&token_url, headers, MAX_TOKEN_RESPONSE_BYTES)
             .await
-            .map_err(OciError::Transport)?;
+            .context(oci_error::Transport2)?;
         if !status.is_success() {
-            return Err(OciError::Token(TokenError::ExchangeFailed {
+            return Err(token_error::ExchangeFailed2 {
                 realm: challenge.realm().to_string(),
                 status,
-            }));
+            }
+            .build()
+            .context(oci_error::Token2));
         }
 
-        let invalid = |details| {
-            OciError::Token(TokenError::InvalidResponse {
-                realm: challenge.realm().to_string(),
-                details,
-            })
+        let invalid = |details: TokenResponseError| {
+            details
+                .context(token_error::InvalidResponse2 {
+                    realm: challenge.realm().to_string(),
+                })
+                .context(oci_error::Token2)
         };
-        let response: TokenResponse =
-            from_slice(&bytes).map_err(|source| invalid(TokenResponseError::Json(source)))?;
+        let response: TokenResponse = from_slice(&bytes)
+            .map_err(|source| invalid(source.context(token_response_error::Json2)))?;
         let token = match (response.token, response.access_token) {
             (Some(left), Some(right)) if left != right => {
-                return Err(invalid(TokenResponseError::Conflict));
+                return Err(invalid(token_response_error::Conflict2.build()));
             }
             (Some(token), _) | (None, Some(token)) if !token.trim().is_empty() => token,
-            (Some(_), _) | (None, _) => return Err(invalid(TokenResponseError::Empty)),
+            (Some(_), _) | (None, _) => return Err(invalid(token_response_error::Empty2.build())),
         };
         let token = BearerToken::parse(&token).map_err(invalid)?;
         // 未声明有效期时沿用客户端 5 分钟上限，预留 30 秒刷新窗口。
@@ -293,13 +315,13 @@ impl TokenManager {
         let elapsed_secs = match response.issued_at {
             None => 0,
             Some(raw) => {
-                let issued_at =
-                    timestamp::parse(&raw).ok_or_else(|| invalid(TokenResponseError::IssuedAt))?;
+                let issued_at = timestamp::parse(&raw)
+                    .ok_or_else(|| invalid(token_response_error::IssuedAt2.build()))?;
                 // 允许签发方的时钟略快，未来签发时间按已过零秒计算。
                 let now = UtcDateTime::now().unix_timestamp_nanos();
                 let elapsed = now.saturating_sub(issued_at.unix_timestamp_nanos()).max(0);
                 u64::try_from(elapsed.div_euclid(1_000_000_000))
-                    .map_err(|_| invalid(TokenResponseError::IssuedAt))?
+                    .map_err(|_| invalid(token_response_error::IssuedAt2.build()))?
             }
         };
         let lifetime = Duration::from_secs(lifetime_secs.saturating_sub(elapsed_secs).max(1));

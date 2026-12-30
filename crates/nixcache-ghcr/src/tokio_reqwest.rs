@@ -1,3 +1,5 @@
+use crate::error::transport_error;
+use error2::prelude::*;
 use nixcache_core::Repository;
 use nixcache_core::widen;
 use std::{
@@ -23,30 +25,29 @@ use crate::{
     RegistryCredentials, TransportError, check_content_length, collect_limited,
     metadata_cache::{MetadataDiskCache, RequestKind},
     operations::Operations,
+    transport::retry_trace,
     upload_journal::UploadJournal,
 };
 
+#[track_caller]
 fn map_reqwest_error(err: reqwest::Error) -> TransportError {
     // 重定向地址可能带签名。去掉地址后保留可按类型检查的请求错误。
     let source = err.without_url();
     if source.is_timeout() {
-        TransportError::Timeout { source }
+        source.context(transport_error::Timeout2)
     } else if let Some(status) = source.status() {
-        TransportError::HttpStatus {
-            status,
-            source: Some(source),
-        }
+        source.context(transport_error::RequestStatus2 { status })
     } else if matches!(
         source
             .source()
             .and_then(|e| e.downcast_ref::<TransportError>()),
-        Some(TransportError::RequestBudgetExhausted)
+        Some(TransportError::RequestBudgetExhausted { .. })
     ) {
-        TransportError::RequestBudgetExhausted
+        transport_error::RequestBudgetExhausted2.build()
     } else if source.is_builder() || source.is_redirect() {
-        TransportError::InvalidUri { source }
+        source.context(transport_error::InvalidUri2)
     } else {
-        TransportError::ConnectionFailed { source }
+        source.context(transport_error::ConnectionFailed2)
     }
 }
 
@@ -118,13 +119,13 @@ impl ReqwestTransport {
                 if attempt.url().scheme() != "https" || attempt.previous().len() > 5 {
                     attempt.error("redirect rejected")
                 } else if !reserve(&redirects) {
-                    attempt.error(TransportError::RequestBudgetExhausted)
+                    attempt.error(transport_error::RequestBudgetExhausted2.build())
                 } else {
                     attempt.follow()
                 }
             }))
             .build()
-            .map_err(map_reqwest_error)?;
+            .map_err(|error| map_reqwest_error(error))?;
         let mut transport = Self::new(client);
         transport.budget = Some(budget);
         Ok(transport)
@@ -141,20 +142,17 @@ impl ReqwestTransport {
             if let Some(budget) = &self.budget
                 && !reserve(budget)
             {
-                return Err(TransportError::RequestBudgetExhausted);
+                return transport_error::RequestBudgetExhausted2.fail();
             }
             attempt = attempt.saturating_add(1);
-            let result = self.read_once(url, headers.clone(), limit).await;
+            let result = self.read_once(url, headers.clone(), limit).await.attach();
             if self.budget.is_none() {
                 return result;
             }
             let wait = match &result {
                 Ok((status, h, _)) if matches!(status.as_u16(), 429 | 502..=504 | 522 | 524) => {
                     if attempt == 3 {
-                        return Err(TransportError::HttpStatus {
-                            status: *status,
-                            source: None,
-                        });
+                        return Err(transport_error::HttpStatus2 { status: *status }.build());
                     }
                     h.get("retry-after")
                         .and_then(|s| s.to_str().ok()?.parse::<u64>().ok())
@@ -164,11 +162,13 @@ impl ReqwestTransport {
                 Err(
                     TransportError::ConnectionFailed { .. }
                     | TransportError::Timeout { .. }
-                    | TransportError::Io(_),
+                    | TransportError::Io { .. },
                 ) if attempt < 3 => attempt,
                 _ => return result,
             };
             // 临时错误最多重读两次，Retry-After 以秒计并限制为十秒。
+            let trace = retry_trace(&result);
+            tracing::warn!(target: "nixcache::diagnostic", "盘点请求第 {attempt} 次失败，等待 {wait} 秒后重试\n{trace}");
             self.retry_after(Duration::from_secs(wait)).await;
         }
     }
@@ -188,24 +188,24 @@ impl ReqwestTransport {
             .operations
             .registry(request.headers(headers))
             .await
-            .map_err(map_reqwest_error)?;
+            .map_err(|error| map_reqwest_error(error))?;
         let status = resp.status();
         let headers = resp.headers().clone();
         let Some(max_bytes) = limit else {
             return Ok((status, headers, Bytes::new()));
         };
-        check_content_length(url, &headers, max_bytes)?;
+        check_content_length(url, &headers, max_bytes).attach()?;
         let body = resp
             .bytes_stream()
-            .map(|result| result.map_err(map_reqwest_error));
+            .map(|result| result.map_err(|error| map_reqwest_error(error)));
         Ok((
             status,
             headers,
-            collect_limited(url, max_bytes, body).await?,
+            collect_limited(url, max_bytes, body).await.attach()?,
         ))
     }
 
-    /// 缓存是可丢弃的性能优化，目录不可用时读取回源，写入失败只记录统计。
+    /// 目录不可用时读取回源，读写故障保留计数与私有诊断。
     pub fn with_metadata_cache(mut self, path: &Path) -> Self {
         self.metadata_cache = Some(Arc::new(MetadataDiskCache::new(path)));
         self
@@ -218,9 +218,10 @@ impl ReqwestTransport {
             .as_deref()
             .filter(|_| write_access)
             .and_then(
-                |path| match UploadJournal::open(path, config.private_metrics) {
+                |path| match UploadJournal::open(path, config.private_metrics).attach() {
                     Ok(journal) => Some(journal),
-                    Err(_) => {
+                    Err(error) => {
+                        tracing::warn!(target:"nixcache::private", "无法创建上传计量日志\n{}", error.backtrace().error_message());
                         eprintln!("警告：无法创建上传计量日志");
                         None
                     }
@@ -254,11 +255,11 @@ impl ReqwestTransport {
             return Body::wrap_stream(stream);
         };
         Body::wrap_stream(stream.map(move |chunk| {
-            let chunk = chunk?;
+            let chunk = chunk.attach()?;
             remaining =
                 remaining
                     .checked_sub(chunk.len())
-                    .ok_or(TransportError::LengthOverflow {
+                    .context(transport_error::LengthOverflow2 {
                         current: widen(remaining),
                         chunk: widen(chunk.len()),
                     })?;
@@ -319,7 +320,10 @@ impl OciTransport for ReqwestTransport {
     }
 
     async fn head(&self, url: &str, headers: HeaderMap) -> Result<StatusCode, TransportError> {
-        self.head_with_headers(url, headers).await.map(|(s, _)| s)
+        self.head_with_headers(url, headers)
+            .await
+            .attach()
+            .map(|(s, _)| s)
     }
 
     async fn head_with_headers(
@@ -328,7 +332,7 @@ impl OciTransport for ReqwestTransport {
         headers: HeaderMap,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
         self.observe_request(RequestKind::Head);
-        let (status, headers, _) = self.bounded_read(url, headers, None).await?;
+        let (status, headers, _) = self.bounded_read(url, headers, None).await.attach()?;
         Ok((status, headers))
     }
 
@@ -339,7 +343,9 @@ impl OciTransport for ReqwestTransport {
         max_bytes: u64,
     ) -> Result<(StatusCode, HeaderMap, Bytes), TransportError> {
         self.observe_request(RequestKind::Get);
-        self.bounded_read(url, headers, Some(max_bytes)).await
+        self.bounded_read(url, headers, Some(max_bytes))
+            .await
+            .attach()
     }
 
     async fn stream(
@@ -353,13 +359,13 @@ impl OciTransport for ReqwestTransport {
             .operations
             .registry(self.client.get(url).headers(headers))
             .await
-            .map_err(map_reqwest_error)?;
+            .map_err(|error| map_reqwest_error(error))?;
         let status = resp.status();
         let headers = resp.headers().clone();
-        check_content_length(url, &headers, max_bytes)?;
+        check_content_length(url, &headers, max_bytes).attach()?;
         let stream: BoxStream<'static, Result<Bytes, TransportError>> = Box::pin(
             resp.bytes_stream()
-                .map(|res| res.map_err(map_reqwest_error)),
+                .map(|res| res.map_err(|error| map_reqwest_error(error))),
         );
         Ok((status, headers, stream))
     }
@@ -374,7 +380,7 @@ impl OciTransport for ReqwestTransport {
             .operations
             .registry(self.client.post(url).headers(headers))
             .await
-            .map_err(map_reqwest_error)?;
+            .map_err(|error| map_reqwest_error(error))?;
         Ok((resp.status(), resp.headers().clone()))
     }
 
@@ -395,7 +401,7 @@ impl OciTransport for ReqwestTransport {
                     .body(self.bytes_body(body)),
             )
             .await
-            .map_err(map_reqwest_error)?;
+            .map_err(|error| map_reqwest_error(error))?;
         Ok(resp.status())
     }
 
@@ -416,7 +422,7 @@ impl OciTransport for ReqwestTransport {
                     .body(self.bytes_body(body)),
             )
             .await
-            .map_err(map_reqwest_error)?;
+            .map_err(|error| map_reqwest_error(error))?;
         Ok((resp.status(), resp.headers().clone()))
     }
 
@@ -426,7 +432,7 @@ impl OciTransport for ReqwestTransport {
             .operations
             .registry(self.client.delete(url).headers(headers))
             .await
-            .map_err(map_reqwest_error)?;
+            .map_err(|error| map_reqwest_error(error))?;
         Ok(resp.status())
     }
 
@@ -440,7 +446,7 @@ impl OciTransport for ReqwestTransport {
             .operations
             .registry(self.client.delete(url).headers(headers))
             .await
-            .map_err(map_reqwest_error)?;
+            .map_err(|error| map_reqwest_error(error))?;
         Ok((resp.status(), resp.headers().clone()))
     }
 
@@ -470,6 +476,7 @@ pub fn create_tokio_reqwest_client(
         ReqwestTransport::default(),
         config,
     )
+    .attach()
 }
 
 #[cfg(test)]
@@ -492,6 +499,8 @@ mod tests {
 
     #[tokio::test]
     async fn connection_diagnostics_only_report_real_io_kinds() {
+        use super::transport_error;
+        use error2::prelude::*;
         use futures_util::stream;
         use reqwest::{Body, Response};
         use std::io::{self, ErrorKind};
@@ -500,12 +509,18 @@ mod tests {
         let response = Response::from(http::Response::new(Body::wrap_stream(stream)));
         let error = super::map_reqwest_error(response.bytes().await.unwrap_err());
         assert_eq!(error.io_kind(), Some(ErrorKind::ConnectionReset));
-        assert!(matches!(error, TransportError::ConnectionFailed { source } if source.is_decode()));
-        assert_eq!(TransportError::RequestBudgetExhausted.io_kind(), None);
+        assert!(
+            matches!(error, TransportError::ConnectionFailed { source, .. } if source.is_decode())
+        );
+        assert_eq!(
+            transport_error::RequestBudgetExhausted2.build().io_kind(),
+            None
+        );
     }
 
     #[tokio::test]
     async fn request_timeout_preserves_source_without_signed_url() {
+        use error2::Error2;
         use reqwest::Client;
         use std::time::Duration;
 
@@ -522,9 +537,15 @@ mod tests {
             .unwrap_err();
         let error = super::map_reqwest_error(error);
         assert!(
-            matches!(&error, TransportError::Timeout { source } if source.is_timeout() && source.url().is_none())
+            matches!(&error, TransportError::Timeout { source, .. } if source.is_timeout() && source.url().is_none())
         );
         assert!(!format!("{error:?}").contains("signature=private"));
+        assert!(
+            !error
+                .backtrace()
+                .error_message()
+                .contains("signature=private")
+        );
     }
 
     #[tokio::test]
@@ -545,12 +566,12 @@ mod tests {
             let error = transport.head(&url, HeaderMap::new()).await.unwrap_err();
             if scheme == "https" {
                 assert!(
-                    matches!(error, TransportError::RequestBudgetExhausted),
+                    matches!(error, TransportError::RequestBudgetExhausted { .. }),
                     "{error:?}"
                 );
             } else {
                 assert!(
-                    matches!(&error, TransportError::InvalidUri { source } if source.is_redirect() && source.url().is_none()),
+                    matches!(&error, TransportError::InvalidUri { source, .. } if source.is_redirect() && source.url().is_none()),
                     "{error:?}"
                 );
             }

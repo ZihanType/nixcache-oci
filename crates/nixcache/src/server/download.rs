@@ -1,4 +1,5 @@
 //! 大归档按范围重试并顺序交付。每个待交付分段都占一个全局名额。
+use error2::prelude::*;
 use nixcache_core::widen;
 use std::{fmt, num::NonZeroU64, sync::Arc, time::Duration};
 
@@ -175,6 +176,7 @@ impl Source {
                     .blobs()
                     .stream_range(&ContentDigest::from(digest), &request)
                     .await
+                    .attach()
                 {
                     Ok(response) => response,
                     // 后续分段也要刷新。若已交付响应头，只能中断当前流，下次请求按新索引处理。
@@ -901,7 +903,7 @@ mod tests {
             error,
             DownloadError::Part {
                 offset: 0,
-                source: PartError::PrivateRequest(OciError::InvalidDescriptor(_))
+                source: PartError::PrivateRequest(OciError::InvalidDescriptor { .. })
             }
         ));
     }
@@ -958,7 +960,7 @@ mod tests {
         ));
         assert!(matches!(
             invalid_part("bytes 1-3/4", b"abc").await,
-            PartError::PartialHeaders(OciError::InvalidDescriptor(_))
+            PartError::PartialHeaders(OciError::InvalidDescriptor { .. })
         ));
         assert!(matches!(
             invalid_part("bytes 0-2/3", b"ab").await,

@@ -373,7 +373,7 @@ async fn persistent_disconnects_stop_after_three_gets_even_with_inventory_retrie
         let oci = disconnecting_client(transport, 3, bytes).await;
         let result = oci.blobs().get_descriptor(&descriptor(bytes)).await;
         assert!(
-            matches!(result, Err(OciError::Transport(TransportError::ConnectionFailed { source }))
+            matches!(result, Err(OciError::Transport { source: TransportError::ConnectionFailed { source, .. }, .. })
                 if source.is_request() && source.url().is_none())
         );
         let stats = oci.transport().metadata_cache_stats().unwrap();
@@ -480,7 +480,10 @@ async fn nar_head_stops_after_three_requests_including_inventory_retries() {
         let digest = ContentDigest::from_bytes(bytes);
         assert!(matches!(
             oci.blobs().head_size(&digest).await,
-            Err(OciError::Transport(TransportError::ConnectionFailed { .. }))
+            Err(OciError::Transport {
+                source: TransportError::ConnectionFailed { .. },
+                ..
+            })
         ));
         if let Some(remaining) = oci.transport().remaining_requests() {
             assert_eq!(remaining, 1);
@@ -512,7 +515,7 @@ async fn only_transient_head_statuses_are_retried() {
         let result = oci.blobs().head(&digest).await;
         let stats = oci.transport().metadata_cache_stats().unwrap();
         match status {
-            403 => assert!(matches!(result, Err(OciError::BlobCheckFailed(_)))),
+            403 => assert!(matches!(result, Err(OciError::BlobCheckFailed { .. }))),
             404 => assert!(!result.unwrap()),
             _ => assert!(result.unwrap()),
         }

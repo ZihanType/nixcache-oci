@@ -1,5 +1,6 @@
 //! 样本使用一次性的测试密钥签名。回执原文有缩进和末尾换行，不能靠重编码核对摘要。
 //! 同一路径的两种压缩表示各有独立的路径清单绑定，生产清单只模拟层描述符。
+use nixcache_ghcr::error::oci_error;
 use std::sync::Arc;
 
 use nixcache_core::{
@@ -255,7 +256,6 @@ fn repeated_receipt_origin_is_rejected_before_selection() {
 
 #[test]
 fn rejection_preserves_each_failed_request_and_rejects_impossible_reasons() {
-    use nixcache_ghcr::OciError;
     use reqwest::StatusCode;
 
     let (hash, entry) = sample(UtcDateTime::now())
@@ -267,11 +267,19 @@ fn rejection_preserves_each_failed_request_and_rejects_impossible_reasons() {
     let causes = [
         ReadError::Manifest {
             hash: hash.clone(),
-            source: OciError::ManifestFetchFailed(StatusCode::FORBIDDEN).into(),
+            source: oci_error::ManifestFetchFailed2 {
+                status: StatusCode::FORBIDDEN,
+            }
+            .build()
+            .into(),
         },
         ReadError::Body {
             digest: digest.clone(),
-            source: OciError::BlobDownloadFailed(StatusCode::GATEWAY_TIMEOUT).into(),
+            source: oci_error::BlobDownloadFailed2 {
+                status: StatusCode::GATEWAY_TIMEOUT,
+            }
+            .build()
+            .into(),
         },
         ReadError::BodySize(BodyMismatch::observe(digest, 10.try_into().unwrap(), 12).unwrap()),
     ];

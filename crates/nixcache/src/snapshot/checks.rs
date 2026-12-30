@@ -1,4 +1,5 @@
 //! 同一正文的 HEAD 和受控清单的 GET 互不替代。只有明确的缺失能作为后续复核依据。
+use error2::prelude::*;
 use nixcache_core::PublicKey;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -78,46 +79,69 @@ pub(super) fn classify(error: &OciError) -> Status {
     use OciError::*;
     match error {
         BlobNotFound { .. } => Missing,
-        PackageRequest(failure) => http_status(failure.status().as_u16()),
-        BlobCheckFailed(status)
-        | BlobDownloadFailed(status)
-        | ManifestPushFailed(status)
-        | ManifestFetchFailed(status)
-        | Token(TokenError::ExchangeFailed { status, .. })
-        | Transport(TransportError::HttpStatus { status, .. }) => http_status(status.as_u16()),
-        AuthenticationFailed { .. } | AuthChallengeInvalid { .. } | Token(_) => Authentication,
-        Transport(TransportError::Timeout { .. }) => Timeout,
-        InvalidDescriptor(_)
+        PackageRequest {
+            source: failure, ..
+        } => http_status(failure.status().as_u16()),
+        BlobCheckFailed { status, .. }
+        | BlobDownloadFailed { status, .. }
+        | ManifestPushFailed { status, .. }
+        | ManifestFetchFailed { status, .. }
+        | Token {
+            source: TokenError::ExchangeFailed { status, .. },
+            ..
+        }
+        | Transport {
+            source:
+                TransportError::HttpStatus { status, .. } | TransportError::RequestStatus { status, .. },
+            ..
+        } => http_status(status.as_u16()),
+        AuthenticationFailed { .. } | AuthChallengeInvalid { .. } | Token { .. } => Authentication,
+        Transport {
+            source: TransportError::Timeout { .. },
+            ..
+        } => Timeout,
+        InvalidDescriptor { .. }
         | DigestMismatch { .. }
         | HeaderDigestMismatch { .. }
         | InvalidDigestHeader { .. }
-        | Transport(TransportError::LengthOverflow { .. })
-        | Transport(TransportError::ContentLength(_))
+        | Transport {
+            source: TransportError::LengthOverflow { .. },
+            ..
+        }
+        | Transport {
+            source: TransportError::ContentLength { .. },
+            ..
+        }
         | SizeMismatch { .. }
         | SizeLimitExceeded { .. }
-        | InvalidUtf8Manifest(_)
-        | Compression(
-            ZstdError::Decode(_)
-            | ZstdError::EmptyBuffer
-            | ZstdError::InvalidMagic { .. }
-            | ZstdError::OutputLimitExceeded { .. },
-        )
-        | Json(_)
-        | Core(_) => Conflict,
-        InvalidEndpoint(_)
+        | InvalidUtf8Manifest { .. }
+        | Compression {
+            source:
+                ZstdError::Decode { .. }
+                | ZstdError::EmptyBuffer { .. }
+                | ZstdError::InvalidMagic { .. }
+                | ZstdError::OutputLimitExceeded { .. },
+            ..
+        }
+        | Json { .. }
+        | Core { .. } => Conflict,
+        InvalidEndpoint { .. }
         | DeletionVerificationFailed { .. }
         | PaginationFailed { .. }
-        | InvalidRegistry
-        | InvalidRepository
-        | PackageUnverified(_)
-        | BlobUploadFailed(_)
+        | InvalidRegistry { .. }
+        | InvalidRepository { .. }
+        | PackageUnverified { .. }
+        | BlobUploadFailed { .. }
         | IndexNotVisible { .. }
-        | UploadDigestUnavailable
-        | UploadLocation(_)
-        | UnsupportedMediaType(_)
-        | Compression(ZstdError::Encode(_))
-        | Io(_)
-        | Transport(_) => Transient,
+        | UploadDigestUnavailable { .. }
+        | UploadLocation { .. }
+        | UnsupportedMediaType { .. }
+        | Compression {
+            source: ZstdError::Encode { .. },
+            ..
+        }
+        | Io { .. }
+        | Transport { .. } => Transient,
         AuthenticationNotReplayable { .. } => Authentication,
     }
 }
@@ -351,6 +375,7 @@ impl ManagedArchive {
             .blobs()
             .head_size(&ContentDigest::from(&self.nar_digest))
             .await
+            .attach()
         {
             Ok(Some(observed_size)) => Head::Measured { observed_size },
             Ok(None) => Head::Missing,
@@ -368,6 +393,7 @@ impl ManagedArchive {
             .paths()
             .present(hash, &self.nar_digest, &self.manifest_digest, key)
             .await
+            .attach()
         {
             Ok(true) => Manifest::Present,
             Ok(false) => Manifest::Missing,
@@ -552,6 +578,7 @@ pub(super) fn download_status(error: &BuilderError) -> Status {
 
 #[cfg(test)]
 mod tests {
+    use nixcache_ghcr::error::oci_error;
     use std::io::{Error as IoError, ErrorKind};
 
     use nixcache_core::json::from_str;
@@ -594,7 +621,10 @@ mod tests {
         let manifest = observation.manifest.clone();
         let head = observation.head.clone();
         check.download_error(&digest, &ArchiveError::SizeConflict.into());
-        let denied = OciError::BlobDownloadFailed(StatusCode::FORBIDDEN);
+        let denied = oci_error::BlobDownloadFailed2 {
+            status: StatusCode::FORBIDDEN,
+        }
+        .build();
         check.blob_error(&digest, DownloadFailure::proxy(&denied));
 
         let evidence = check.evidence().unwrap();
@@ -649,8 +679,16 @@ mod tests {
             IoError::from(ErrorKind::Other).into(),
             ArchiveError::DownloadOverflow.into(),
             ArchiveError::Truncated.into(),
-            OciError::BlobDownloadFailed(StatusCode::GATEWAY_TIMEOUT).into(),
-            OciError::BlobDownloadFailed(StatusCode::UNAUTHORIZED).into(),
+            oci_error::BlobDownloadFailed2 {
+                status: StatusCode::GATEWAY_TIMEOUT,
+            }
+            .build()
+            .into(),
+            oci_error::BlobDownloadFailed2 {
+                status: StatusCode::UNAUTHORIZED,
+            }
+            .build()
+            .into(),
         ] {
             let mut check = inspection();
             let digest = check

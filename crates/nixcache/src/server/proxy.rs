@@ -451,6 +451,7 @@ async fn serve_nar(
             .blobs()
             .stream_range(&ContentDigest::from(&digest), &request)
             .await
+            .attach()
         {
             Ok(resp) if resp.status.is_success() => {
                 state.index.set_remote_status(true, None);
@@ -484,7 +485,10 @@ async fn serve_nar(
                     }
                 };
             }
-            Err(OciError::BlobDownloadFailed(StatusCode::RANGE_NOT_SATISFIABLE)) => {
+            Err(OciError::BlobDownloadFailed {
+                status: StatusCode::RANGE_NOT_SATISFIABLE,
+                ..
+            }) => {
                 return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
             }
             Err(error) => {
@@ -539,7 +543,7 @@ async fn serve_nar(
             Ok(resp) if matches!(resp.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) => {
                 let status = resp.status();
                 let content_len = if status == StatusCode::PARTIAL_CONTENT {
-                    let Ok(range) = validate_partial(&request, resp.headers()) else {
+                    let Ok(range) = validate_partial(&request, resp.headers()).attach() else {
                         return StatusCode::BAD_GATEWAY.into_response();
                     };
                     Some(range.length())

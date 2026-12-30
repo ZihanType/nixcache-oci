@@ -1,5 +1,7 @@
-use crate::error::DescriptorError;
+use crate::error::descriptor_error;
+use crate::error::oci_error;
 use bytes::Bytes;
+use error2::prelude::*;
 use nixcache_core::widen;
 use rmp_serde::{from_read, to_vec_named};
 use serde::{Serialize, de::DeserializeOwned};
@@ -10,15 +12,19 @@ use crate::{ZstdCodec, error::OciError, manifest::CacheLayerMediaType};
 /// OCI 清单和回执仍使用 JSON，压缩元数据统一使用带字段名的 MessagePack。
 pub fn encode_metadata<T: Serialize>(data: &T) -> Result<Vec<u8>, OciError> {
     to_vec_named(data)
-        .map_err(DescriptorError::Encode)
-        .map_err(Into::into)
+        .context(descriptor_error::Encode2)
+        .context(oci_error::InvalidDescriptor2)
 }
 
 pub fn decode_metadata<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, OciError> {
     let mut input = bytes;
-    let result = from_read(&mut input).map_err(DescriptorError::Decode)?;
+    let result = from_read(&mut input)
+        .context(descriptor_error::Decode2)
+        .context(oci_error::InvalidDescriptor2)?;
     if !input.is_empty() {
-        return Err(DescriptorError::TrailingBytes.into());
+        return Err(descriptor_error::TrailingBytes2
+            .build()
+            .context(oci_error::InvalidDescriptor2));
     }
     Ok(result)
 }
@@ -37,10 +43,10 @@ pub struct DecodedIndex<T> {
 impl IndexCodec {
     /// 紧凑序列化并使用 Zstd 压缩为二进制 Blob
     pub fn encode_zstd<T: Serialize>(data: &T, level: i32) -> Result<Bytes, OciError> {
-        let encoded = encode_metadata(data)?;
+        let encoded = encode_metadata(data).attach()?;
 
         // 2. 统一底层跨平台 Zstd 压缩
-        let compressed = ZstdCodec::compress(&encoded, level)?;
+        let compressed = ZstdCodec::compress(&encoded, level).context(oci_error::Compression2)?;
         Ok(compressed)
     }
 
@@ -51,13 +57,18 @@ impl IndexCodec {
         max_uncompressed_bytes: u64,
     ) -> Result<DecodedIndex<T>, OciError> {
         // 1. 严格校验媒体类型
-        let media_type = CacheLayerMediaType::parse(media_type_str)
-            .ok_or_else(|| OciError::UnsupportedMediaType(media_type_str.to_string()))?;
+        let media_type = CacheLayerMediaType::parse(media_type_str).ok_or_else(|| {
+            oci_error::UnsupportedMediaType2 {
+                value: media_type_str.to_string(),
+            }
+            .build()
+        })?;
 
         // 2. 统一底层跨平台解压并反序列化
-        let uncompressed = ZstdCodec::decompress_limited(raw_bytes, max_uncompressed_bytes)?;
+        let uncompressed = ZstdCodec::decompress_limited(raw_bytes, max_uncompressed_bytes)
+            .context(oci_error::Compression2)?;
         let uncompressed_size = widen(uncompressed.len());
-        let parsed: T = decode_metadata(&uncompressed)?;
+        let parsed: T = decode_metadata(&uncompressed).attach()?;
         Ok(DecodedIndex {
             value: parsed,
             media_type,
@@ -131,7 +142,7 @@ mod tests {
             .expect_err("Should reject unsupported media type");
 
         match err {
-            OciError::UnsupportedMediaType(mt) => {
+            OciError::UnsupportedMediaType { value: mt, .. } => {
                 assert_eq!(mt, unsupported_type);
             }
             _ => panic!("Expected UnsupportedMediaType, got: {:?}", err),
@@ -149,7 +160,10 @@ mod tests {
         .expect_err("Should reject non-zstd plain JSON payload");
 
         match err {
-            OciError::Compression(CompressionError::InvalidMagic { .. }) => {}
+            OciError::Compression {
+                source: CompressionError::InvalidMagic { .. },
+                ..
+            } => {}
             _ => panic!("Expected CompressionError::InvalidMagic, got: {:?}", err),
         }
     }
@@ -165,7 +179,10 @@ mod tests {
         .expect_err("Should reject empty bytes");
 
         match err {
-            OciError::Compression(CompressionError::EmptyBuffer) => {}
+            OciError::Compression {
+                source: CompressionError::EmptyBuffer { .. },
+                ..
+            } => {}
             _ => panic!("Expected CompressionError::EmptyBuffer, got: {:?}", err),
         }
     }
@@ -183,7 +200,10 @@ mod tests {
         .expect_err("Should reject corrupted payload");
 
         match err {
-            OciError::Compression(CompressionError::Decode(_)) => {}
+            OciError::Compression {
+                source: CompressionError::Decode { .. },
+                ..
+            } => {}
             _ => panic!(
                 "Expected CompressionError for corrupted payload, got: {:?}",
                 err

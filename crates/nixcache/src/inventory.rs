@@ -15,7 +15,7 @@ use nixcache_core::json::from_slice;
 use nixcache_core::{SystemArch, timestamp};
 use nixcache_ghcr::{
     ContentDigest, DescriptorMediaType as Media, INDEX_TAG, OciClient, OciDescriptor as Descriptor,
-    OciError, ReqwestTransport, create_tokio_reqwest_client,
+    ReqwestTransport, create_tokio_reqwest_client, error::oci_error,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::to_vec_pretty;
@@ -48,7 +48,8 @@ pub async fn probe(
     ctx: &Inputs,
 ) -> Result<(), BuilderError> {
     let (repo, registry, credentials) = args.oci.authenticated(&args.auth)?;
-    let oci = create_tokio_reqwest_client(&registry, &repo, credentials, false, ctx.transport())?;
+    let oci = create_tokio_reqwest_client(&registry, &repo, credentials, false, ctx.transport())
+        .attach()?;
     let key = ctx.public_key()?.to_owned();
     let entries = read_index(&oci, key.clone()).await?;
     let entry = entries
@@ -493,7 +494,8 @@ async fn read(oci: &Client, (kind, id): Task) -> Read {
             let result = async {
                 oci.manifests()
                     .get_with_digest(&id)
-                    .await?
+                    .await
+                    .attach()?
                     .map(|raw| {
                         Ok((
                             widen(raw.body().len()),
@@ -518,7 +520,8 @@ pub async fn run(
     ctx: &Inputs,
 ) -> Result<(), BuilderError> {
     let (repo, registry, credentials) = args.oci.authenticated(&args.auth)?;
-    let transport = ReqwestTransport::inventory(request_budget.get()).map_err(OciError::from)?;
+    let transport =
+        ReqwestTransport::inventory(request_budget.get()).context(oci_error::Transport2)?;
     let oci = OciClient::with_reqwest_transport(
         &registry,
         &repo,
@@ -526,10 +529,11 @@ pub async fn run(
         false,
         transport,
         ctx.transport(),
-    )?;
+    )
+    .attach()?;
     check_private_package(&oci).await?;
     let started = timestamp::precise_z(UtcDateTime::now());
-    let api = oci.github()?;
+    let api = oci.github().attach()?;
     let mut scan = Scan::default();
     let key = ctx.public_key()?.to_owned();
     let initial = match Production::load(&oci, &key, None).await {
@@ -546,7 +550,8 @@ pub async fn run(
     let current_manifests = scan.required.clone();
     let page = async |number| -> Result<Vec<ContentDigest>, BuilderError> {
         api.version_page(number)
-            .await?
+            .await
+            .attach()?
             .ok_or_else(|| InventoryError::PackageMissing.into())
     };
     let mut first = None;
@@ -600,6 +605,7 @@ pub async fn run(
             .manifests()
             .get_with_digest(&INDEX_TAG)
             .await
+            .attach()
             .map(|response| response.map(|raw| raw.into_digest()))
             .map_err(BuilderError::from);
         scan.check_snapshot(&digest, latest, TAG);

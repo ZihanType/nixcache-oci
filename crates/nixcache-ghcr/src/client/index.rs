@@ -1,6 +1,9 @@
 use crate::error::DescriptorError;
+use crate::error::descriptor_error;
+use crate::error::oci_error;
 use error2::prelude::*;
 use futures_util::{StreamExt, TryStreamExt, stream};
+use nixcache_core::error::core_error;
 use nixcache_core::widen;
 use std::collections::BTreeMap;
 use time::UtcDateTime;
@@ -39,11 +42,13 @@ pub struct PreparedIndex {
 
 impl PreparedIndex {
     pub fn parse(body: String) -> Result<Self, OciError> {
-        Self::checked(ManifestUpload::parse(body)?)
+        Self::checked(ManifestUpload::parse(body).attach()?).attach()
     }
 
     fn checked(upload: ManifestUpload) -> Result<Self, OciError> {
-        let created = index_layers(upload.image())?.created;
+        let created = index_layers(upload.image())
+            .context(oci_error::InvalidDescriptor2)?
+            .created;
         Ok(Self { upload, created })
     }
 
@@ -71,7 +76,7 @@ pub(super) struct IndexLayers<'a> {
 
 pub(super) fn index_layers(image: &OciImageManifest) -> Result<IndexLayers<'_>, DescriptorError> {
     let [root, ledger, shards @ ..] = image.layers() else {
-        return Err(DescriptorError::IndexLayers);
+        return descriptor_error::IndexLayers2.fail();
     };
     if image
         .annotations()
@@ -89,13 +94,13 @@ pub(super) fn index_layers(image: &OciImageManifest) -> Result<IndexLayers<'_>, 
             s.media_type != Media::Cache(CacheLayerMediaType::ShardDataV10Zstd) || s.size == 0
         })
     {
-        return Err(DescriptorError::IndexLayers);
+        return descriptor_error::IndexLayers2.fail();
     }
     let created = image
         .annotations()
         .and_then(|a| a.get(CREATED))
         .and_then(|s| timestamp::parse(s))
-        .ok_or(DescriptorError::IndexCreated)?;
+        .context(descriptor_error::IndexCreated2)?;
     Ok(IndexLayers {
         root,
         ledger,
@@ -132,11 +137,19 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         reference: impl Into<ManifestReference<'r>>,
     ) -> Result<Option<(OciImageManifest, ContentDigest)>, OciError> {
         let reference = reference.into();
-        let Some(raw) = self.client.manifests().get_with_digest(reference).await? else {
+        let Some(raw) = self
+            .client
+            .manifests()
+            .get_with_digest(reference)
+            .await
+            .attach()?
+        else {
             return Ok(None);
         };
-        let manifest = from_str::<OciImageManifest>(raw.body()).attach()?;
-        manifest.validate_for(self.client.limits(), reference.as_str())?;
+        let manifest = from_str::<OciImageManifest>(raw.body()).context(oci_error::Json2)?;
+        manifest
+            .validate_for(self.client.limits(), reference.as_str())
+            .attach()?;
         Ok(Some((manifest, raw.into_digest())))
     }
 
@@ -146,11 +159,13 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         reference: impl Into<ManifestReference<'r>>,
     ) -> Result<Option<(CacheIndexRoot, ContentDigest)>, OciError> {
         let reference = reference.into();
-        let Some((manifest, digest)) = self.get_image_manifest(reference).await? else {
+        let Some((manifest, digest)) = self.get_image_manifest(reference).await.attach()? else {
             return Ok(None);
         };
         Ok(Some((
-            self.decode_root_manifest(&manifest, reference).await?,
+            self.decode_root_manifest(&manifest, reference)
+                .await
+                .attach()?,
             digest,
         )))
     }
@@ -160,18 +175,26 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         manifest: &OciImageManifest,
         reference: impl Into<ManifestReference<'r>>,
     ) -> Result<CacheIndexRoot, OciError> {
-        manifest.validate_for(self.client.limits(), reference.into().as_str())?;
+        manifest
+            .validate_for(self.client.limits(), reference.into().as_str())
+            .attach()?;
         let IndexLayers {
             root: layer,
             shards,
             ..
-        } = index_layers(manifest)?;
-        let blob_bytes = self.client.blobs().get_metadata_descriptor(layer).await?;
+        } = index_layers(manifest).context(oci_error::InvalidDescriptor2)?;
+        let blob_bytes = self
+            .client
+            .blobs()
+            .get_metadata_descriptor(layer)
+            .await
+            .attach()?;
         let decoded = IndexCodec::decode_zstd(
             &blob_bytes,
             layer.media_type.as_str(),
             self.client.limits().max_index_uncompressed_bytes(),
-        )?;
+        )
+        .attach()?;
         let root_data: CacheIndexRoot = decoded.value;
         root_data
             .validate_for(
@@ -179,20 +202,23 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
                 self.client.endpoint().authority(),
                 self.client.limits(),
             )
-            .attach()?;
+            .context(oci_error::Core2)?;
         for shard in &root_data.shards {
             if let Some(blob) = &shard.blob_digest
                 && shard.compressed_size > self.client.limits().max_buffered_blob_bytes()
             {
-                return Err(OciError::SizeLimitExceeded {
+                return oci_error::SizeLimitExceeded2 {
                     target: blob.to_string(),
                     limit: self.client.limits().max_buffered_blob_bytes(),
                     actual: shard.compressed_size,
-                });
+                }
+                .fail();
             }
         }
         if shards != shard_layers(&root_data) {
-            return Err(DescriptorError::IndexLayers.into());
+            return Err(descriptor_error::IndexLayers2
+                .build()
+                .context(oci_error::InvalidDescriptor2));
         }
         Ok(root_data)
     }
@@ -217,11 +243,16 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
             self.client.authority(),
             self.client.limits(),
         )
-        .attach()?;
-        let ledger = ledger.for_client(self.client)?;
+        .context(oci_error::Core2)?;
+        let ledger = ledger.for_client(self.client).attach()?;
         let shards = shard_layers(root);
-        self.client.blobs().ensure_empty_config().await?;
-        let (digest, size, _) = self.client.blobs().push_zstd_metadata(root).await?;
+        self.client.blobs().ensure_empty_config().await.attach()?;
+        let (digest, size, _) = self
+            .client
+            .blobs()
+            .push_zstd_metadata(root)
+            .await
+            .attach()?;
         let mut layers = vec![
             OciDescriptor {
                 media_type: Media::Cache(CacheLayerMediaType::RootIndexV10Zstd),
@@ -238,7 +269,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
             BTreeMap::from([(MANAGED_KIND.into(), ManagedKind::Index.as_str().into())]),
         );
         self.client.annotate_run(&mut image, now);
-        self.freeze(image)
+        self.freeze(image).attach()
     }
 
     /// 纯续期保留原始根和分片描述符，避免编码或压缩实现的变更导致重写。
@@ -248,7 +279,8 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         ledger: &UploadedLedger,
         now: UtcDateTime,
     ) -> Result<PreparedIndex, OciError> {
-        let IndexLayers { root, shards, .. } = index_layers(original)?;
+        let IndexLayers { root, shards, .. } =
+            index_layers(original).context(oci_error::InvalidDescriptor2)?;
         let mut layers = vec![root.clone(), ledger.for_client(self.client)?];
         layers.extend_from_slice(shards);
         let mut image = OciImageManifest::managed(
@@ -256,16 +288,19 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
             original
                 .annotations()
                 .cloned()
-                .ok_or(DescriptorError::IndexLayers)?,
+                .context(descriptor_error::IndexLayers2)
+                .context(oci_error::InvalidDescriptor2)?,
         );
         image.annotate(CREATED, timestamp::precise_offset(now));
-        self.freeze(image)
+        self.freeze(image).attach()
     }
 
     fn freeze(&self, image: OciImageManifest) -> Result<PreparedIndex, OciError> {
-        image.validate_for(self.client.limits(), INDEX_TAG.as_str())?;
-        let prepared = PreparedIndex::checked(ManifestUpload::encode(image)?)?;
-        self.check_limits(&prepared)?;
+        image
+            .validate_for(self.client.limits(), INDEX_TAG.as_str())
+            .attach()?;
+        let prepared = PreparedIndex::checked(ManifestUpload::encode(image).attach()?).attach()?;
+        self.check_limits(&prepared).attach()?;
         Ok(prepared)
     }
 
@@ -273,20 +308,22 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         let limit = self.client.limits().max_manifest_bytes();
         let actual = widen(prepared.body().len());
         if actual > limit {
-            return Err(OciError::SizeLimitExceeded {
+            return oci_error::SizeLimitExceeded2 {
                 target: INDEX_TAG.to_string(),
                 limit,
                 actual,
-            });
+            }
+            .fail();
         }
         prepared
             .manifest()
             .validate_for(self.client.limits(), INDEX_TAG.as_str())
+            .attach()
     }
 
     /// 即使本地缓存命中，也不能凭旧副本提交当前已缺失的层。
     async fn ready(&self, prepared: &PreparedIndex) -> Result<(), OciError> {
-        self.check_limits(prepared)?;
+        self.check_limits(prepared).attach()?;
         let image = prepared.manifest();
         let concurrency = self.client.limits().max_parallel_reads();
         stream::iter(image.layers())
@@ -297,22 +334,34 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
                     .client
                     .blobs()
                     .head_size(digest)
-                    .await?
-                    .ok_or_else(|| OciError::BlobNotFound {
-                        digest: digest.clone(),
+                    .await
+                    .attach()?
+                    .ok_or_else(|| {
+                        oci_error::BlobNotFound2 {
+                            digest: digest.clone(),
+                        }
+                        .build()
                     })?;
-                verify_size(digest.as_str(), layer.size, actual)
+                verify_size(digest.as_str(), layer.size, actual).attach()
             })
-            .await?;
-        let root = self.decode_root_manifest(image, &INDEX_TAG).await?;
+            .await
+            .attach()?;
+        let root = self
+            .decode_root_manifest(image, &INDEX_TAG)
+            .await
+            .attach()?;
         let ledger = self
             .client
             .retention()
             .read_ledger(image)
-            .await?
-            .ok_or(DescriptorError::Ledger)?;
+            .await
+            .attach()?
+            .context(descriptor_error::Ledger2)
+            .context(oci_error::InvalidDescriptor2)?;
         if ledger.repo != root.repo || ledger.registry != root.registry {
-            return Err(DescriptorError::ForeignLedger.into());
+            return Err(descriptor_error::ForeignLedger2
+                .build()
+                .context(oci_error::InvalidDescriptor2));
         }
         Ok(())
     }
@@ -324,24 +373,30 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
     /// }
     /// ~~~
     pub async fn commit_prepared(&self, prepared: &PreparedIndex) -> Result<(), OciError> {
-        self.ready(prepared).await?;
+        self.ready(prepared).await.attach()?;
         let manifests = self.client.manifests();
-        manifests.put(&INDEX_TAG, &prepared.upload).await?;
+        manifests.put(&INDEX_TAG, &prepared.upload).await.attach()?;
         manifests
             .confirm_commit(&INDEX_TAG, prepared.digest())
             .await
+            .attach()
     }
 
     /// 首次提交只允许创建标签，后续提交允许替换。两者使用相同的回读校验。
     pub async fn create(&self, prepared: &PreparedIndex) -> Result<bool, OciError> {
-        self.ready(prepared).await?;
+        self.ready(prepared).await.attach()?;
         let manifests = self.client.manifests();
-        if !manifests.create(&INDEX_TAG, &prepared.upload).await? {
+        if !manifests
+            .create(&INDEX_TAG, &prepared.upload)
+            .await
+            .attach()?
+        {
             return Ok(false);
         }
         manifests
             .confirm_commit(&INDEX_TAG, prepared.digest())
-            .await?;
+            .await
+            .attach()?;
         Ok(true)
     }
 
@@ -349,9 +404,9 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         &self,
         descriptor: &ShardDescriptor,
     ) -> Result<ShardDataPayload, OciError> {
-        descriptor.validate_structure().attach()?;
+        descriptor.validate_structure().context(oci_error::Core2)?;
         let Some(blob) = &descriptor.blob_digest else {
-            return Ok(ShardDataPayload::new(descriptor.shard_id).attach()?);
+            return ShardDataPayload::new(descriptor.shard_id).context(oci_error::Core2);
         };
         let blob_descriptor = OciDescriptor {
             media_type: Media::Cache(CacheLayerMediaType::ShardDataV10Zstd),
@@ -364,33 +419,37 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
             .client
             .blobs()
             .get_metadata_descriptor(&blob_descriptor)
-            .await?;
+            .await
+            .attach()?;
         let decoded = IndexCodec::decode_zstd(
             &blob_bytes,
             CacheLayerMediaType::SHARD_DATA_V10_ZSTD,
             self.client.limits().max_index_uncompressed_bytes(),
-        )?;
+        )
+        .attach()?;
         if decoded.uncompressed_size != descriptor.uncompressed_size {
-            return Err(OciError::SizeMismatch {
+            return oci_error::SizeMismatch2 {
                 target: blob.to_string(),
                 expected: descriptor.uncompressed_size,
                 actual: decoded.uncompressed_size,
-            });
+            }
+            .fail();
         }
         let payload: ShardDataPayload = decoded.value;
         payload
             .validate_for(descriptor.shard_id, self.client.limits())
-            .attach()?;
+            .context(oci_error::Core2)?;
         if payload.len() != descriptor.entry_count {
-            return Err(OciError::SizeMismatch {
+            return oci_error::SizeMismatch2 {
                 target: blob.to_string(),
                 expected: widen(descriptor.entry_count),
                 actual: widen(payload.len()),
-            });
+            }
+            .fail();
         }
         payload
             .validate_merkle_hash(&descriptor.merkle_hash)
-            .attach()?;
+            .context(oci_error::Core2)?;
         Ok(payload)
     }
 
@@ -400,10 +459,17 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
     ) -> Result<(ShardBlobDigest, u64, u64), OciError> {
         payload
             .validate_for(payload.shard_id, self.client.limits())
+            .context(oci_error::Core2)?;
+        let (blob, compressed, raw) = self
+            .client
+            .blobs()
+            .push_zstd_metadata(payload)
+            .await
             .attach()?;
-        let (blob, compressed, raw) = self.client.blobs().push_zstd_metadata(payload).await?;
         Ok((
-            ShardBlobDigest::parse(blob.as_str()).attach()?,
+            ShardBlobDigest::parse(blob.as_str())
+                .context(core_error::Type2)
+                .context(oci_error::Core2)?,
             compressed,
             raw,
         ))

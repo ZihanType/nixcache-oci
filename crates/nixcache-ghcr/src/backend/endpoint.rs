@@ -1,13 +1,13 @@
-use thiserror::Error;
-
 use super::GHCR_HOST;
+use error2::prelude::*;
 
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error2)]
+#[error2(module, vis(pub))]
 pub enum RegistryEndpointError {
-    #[error("Only https://ghcr.io is supported")]
-    InvalidRegistry,
-    #[error("Upload location must use the GHCR origin")]
-    InvalidLocation,
+    #[error2(display("Only https://ghcr.io is supported"))]
+    InvalidRegistry { backtrace: Backtrace },
+    #[error2(display("Upload location must use the GHCR origin"))]
+    InvalidLocation { backtrace: Backtrace },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,7 +39,7 @@ impl RegistryEndpoint {
                 authority,
             });
         }
-        Err(RegistryEndpointError::InvalidRegistry)
+        registry_endpoint_error::InvalidRegistry2.fail()
     }
 
     pub fn authority(&self) -> &str {
@@ -62,7 +62,7 @@ impl RegistryEndpoint {
         } else if location.starts_with('/') && !location.starts_with("//") {
             Ok(self.api_url(location))
         } else {
-            Err(RegistryEndpointError::InvalidLocation)
+            registry_endpoint_error::InvalidLocation2.fail()
         }
     }
 }

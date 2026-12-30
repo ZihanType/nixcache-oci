@@ -1,6 +1,7 @@
 use crate::error::NixCommand;
 use error2::prelude::*;
 use nixcache_core::widen;
+use nixcache_ghcr::error::transport_error;
 use std::{
     num::{NonZeroU64, NonZeroUsize},
     path::PathBuf,
@@ -41,19 +42,23 @@ use crate::{
 
 fn transient(error: &OciError) -> bool {
     match error {
-        OciError::Transport(
-            TransportError::Timeout { .. }
-            | TransportError::ConnectionFailed { .. }
-            | TransportError::Io(_),
-        ) => true,
-        OciError::BlobCheckFailed(status)
-        | OciError::BlobDownloadFailed(status)
-        | OciError::BlobUploadFailed(status)
-        | OciError::ManifestFetchFailed(status)
-        | OciError::ManifestPushFailed(status)
-        | OciError::Transport(TransportError::HttpStatus { status, .. }) => {
-            status.is_server_error() || status.as_u16() == 429
-        }
+        OciError::Transport {
+            source:
+                TransportError::Timeout { .. }
+                | TransportError::ConnectionFailed { .. }
+                | TransportError::Io { .. },
+            ..
+        } => true,
+        OciError::BlobCheckFailed { status, .. }
+        | OciError::BlobDownloadFailed { status, .. }
+        | OciError::BlobUploadFailed { status, .. }
+        | OciError::ManifestFetchFailed { status, .. }
+        | OciError::ManifestPushFailed { status, .. }
+        | OciError::Transport {
+            source:
+                TransportError::HttpStatus { status, .. } | TransportError::RequestStatus { status, .. },
+            ..
+        } => status.is_server_error() || status.as_u16() == 429,
         _ => false,
     }
 }
@@ -259,7 +264,7 @@ impl ExportedStorePath {
         index_entry: IndexEntry,
         key: &PublicKey,
     ) -> Result<Self, BuilderError> {
-        let store_hash = client.paths().verify(&index_entry, key)?;
+        let store_hash = client.paths().verify(&index_entry, key).attach()?;
         let manifest_digest = index_entry
             .manifest
             .as_ref()
@@ -530,13 +535,15 @@ impl ParallelExporter {
         });
 
         let reader_stream = ReaderStream::new(reader);
-        let oci_stream = Box::pin(reader_stream.map_err(TransportError::Io));
+        let oci_stream =
+            Box::pin(reader_stream.map_err(|source| source.context(transport_error::Io2)));
 
         attempts.stage = Step::Upload;
         let (nar_digest, nar_size) = oci_client
             .blobs()
             .push_tracked_stream(oci_stream, attempts.transfer.clone())
-            .await?;
+            .await
+            .attach()?;
 
         attempts.stage = Step::Export;
         match compress_handle.await {
@@ -600,7 +607,8 @@ impl ParallelExporter {
             .publish(&mut index_entry, signer.public_key(), |message| {
                 signer.sign(message)
             })
-            .await?;
+            .await
+            .attach()?;
         ExportedStorePath::verify(oci_client, index_entry, signer.public_key())
     }
 }

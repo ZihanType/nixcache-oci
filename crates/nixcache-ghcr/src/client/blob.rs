@@ -1,5 +1,7 @@
-use crate::error::DescriptorError;
+use crate::error::descriptor_error;
+use crate::error::oci_error;
 use bytes::Bytes;
+use error2::prelude::*;
 use http::{HeaderMap, StatusCode};
 
 use super::{OciClient, ReadOperation as Read, endpoint};
@@ -32,16 +34,25 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         let (status, headers) = self
             .client
             .request_head_with_auth_retry(&url, Read::HeadBlob)
-            .await?;
+            .await
+            .attach()?;
         match status {
             StatusCode::OK => {
-                verify_digest(&url, None, digest_header(&url, &headers)?, digest)?;
-                parse_content_length(&headers)?
+                verify_digest(&url, None, digest_header(&url, &headers).attach()?, digest)
+                    .attach()?;
+                parse_content_length(&headers)
+                    .context(oci_error::Transport2)?
                     .map(Some)
-                    .ok_or_else(|| DescriptorError::MissingLength(digest.clone()).into())
+                    .ok_or_else(|| {
+                        descriptor_error::MissingLength2 {
+                            digest: digest.clone(),
+                        }
+                        .build()
+                        .context(oci_error::InvalidDescriptor2)
+                    })
             }
             StatusCode::NOT_FOUND => Ok(None),
-            _ => Err(OciError::BlobCheckFailed(status)),
+            _ => oci_error::BlobCheckFailed2 { status }.fail(),
         }
     }
 
@@ -50,30 +61,34 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         let (status, headers) = self
             .client
             .request_head_with_auth_retry(&url, Read::HeadBlob)
-            .await?;
+            .await
+            .attach()?;
 
         if status == StatusCode::OK {
-            verify_digest(&url, None, digest_header(&url, &headers)?, digest)?;
+            verify_digest(&url, None, digest_header(&url, &headers).attach()?, digest).attach()?;
             Ok(true)
         } else if status == StatusCode::NOT_FOUND {
             Ok(false)
         } else {
-            Err(OciError::BlobCheckFailed(status))
+            oci_error::BlobCheckFailed2 { status }.fail()
         }
     }
 
     pub async fn get(&self, digest: &ContentDigest) -> Result<Bytes, OciError> {
-        self.get_verified(digest, None, false).await
+        self.get_verified(digest, None, false).await.attach()
     }
 
     /// 按完整 OCI descriptor 读取 blob；descriptor 的 size 是完整性上下文的一部分。
     pub async fn get_descriptor(&self, descriptor: &OciDescriptor) -> Result<Bytes, OciError> {
-        descriptor.validate_for(
-            "blob descriptor",
-            self.client.limits().max_buffered_blob_bytes(),
-        )?;
+        descriptor
+            .validate_for(
+                "blob descriptor",
+                self.client.limits().max_buffered_blob_bytes(),
+            )
+            .attach()?;
         self.get_verified(&descriptor.digest, Some(descriptor.size), false)
             .await
+            .attach()
     }
 
     /// 只有根索引、分片和账本可复用缓存；NAR 读取保持原有校验和网络行为。
@@ -82,18 +97,21 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         descriptor: &OciDescriptor,
     ) -> Result<Bytes, OciError> {
         if !matches!(descriptor.media_type, Media::Cache(_) | Media::Ledger) {
-            return self.get_descriptor(descriptor).await;
+            return self.get_descriptor(descriptor).await.attach();
         }
-        descriptor.validate_for(
-            "metadata descriptor",
-            self.client.limits().max_buffered_blob_bytes(),
-        )?;
+        descriptor
+            .validate_for(
+                "metadata descriptor",
+                self.client.limits().max_buffered_blob_bytes(),
+            )
+            .attach()?;
         self.get_verified(&descriptor.digest, Some(descriptor.size), true)
             .await
+            .attach()
     }
 
     pub async fn get_with_descriptor(&self, descriptor: &OciDescriptor) -> Result<Bytes, OciError> {
-        self.get_descriptor(descriptor).await
+        self.get_descriptor(descriptor).await.attach()
     }
 
     async fn get_verified(
@@ -124,19 +142,21 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
                 Read::GetBlob,
                 self.client.limits().max_buffered_blob_bytes(),
             )
-            .await?;
+            .await
+            .attach()?;
 
         if status.is_success() {
             let content_length =
-                parse_content_length(&response_headers).map_err(OciError::Transport)?;
+                parse_content_length(&response_headers).context(oci_error::Transport2)?;
             let actual = verify_buffered_body(
                 &url,
                 Some(digest),
-                digest_header(&url, &response_headers)?,
+                digest_header(&url, &response_headers).attach()?,
                 expected_size,
                 content_length,
                 &bytes,
-            )?;
+            )
+            .attach()?;
             if metadata {
                 self.client
                     .cache_metadata(&url, &actual, bytes.clone())
@@ -144,11 +164,12 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
             }
             Ok(bytes)
         } else if status == StatusCode::NOT_FOUND {
-            Err(OciError::BlobNotFound {
+            oci_error::BlobNotFound2 {
                 digest: digest.clone(),
-            })
+            }
+            .fail()
         } else {
-            Err(OciError::BlobDownloadFailed(status))
+            oci_error::BlobDownloadFailed2 { status }.fail()
         }
     }
 
@@ -156,7 +177,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         &self,
         digest: &ContentDigest,
     ) -> Result<OciBlobStream<VerifiedBlobStream<T::BodyStream>>, OciError> {
-        self.stream_range(digest, &HeaderMap::new()).await
+        self.stream_range(digest, &HeaderMap::new()).await.attach()
     }
 
     pub fn url(&self, digest: &ContentDigest) -> String {
@@ -177,24 +198,26 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
                 self.client.limits().max_streamed_blob_bytes(),
                 range_headers(request),
             )
-            .await?;
+            .await
+            .attach()?;
 
         if matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
             let limit = self.client.limits().max_streamed_blob_bytes();
             let verified = if status == StatusCode::PARTIAL_CONTENT {
-                let range = validate_partial(request, &headers)?;
-                VerifiedBlobStream::partial(stream, url, range, limit)?
+                let range = validate_partial(request, &headers).attach()?;
+                VerifiedBlobStream::partial(stream, url, range, limit).attach()?
             } else {
-                VerifiedBlobStream::new(stream, url, digest, &headers, limit)?
+                VerifiedBlobStream::new(stream, url, digest, &headers, limit).attach()?
             };
             let length = verified.content_length();
             Ok(OciBlobStream::new(status, headers, verified, length))
         } else if status == StatusCode::NOT_FOUND {
-            Err(OciError::BlobNotFound {
+            oci_error::BlobNotFound2 {
                 digest: digest.clone(),
-            })
+            }
+            .fail()
         } else {
-            Err(OciError::BlobDownloadFailed(status))
+            oci_error::BlobDownloadFailed2 { status }.fail()
         }
     }
 }

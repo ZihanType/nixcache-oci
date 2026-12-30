@@ -1,6 +1,7 @@
 //! 只给本次验收的 Nix 子进程提供授权路径。这个回环服务没有生产索引、刷新或透传入口。
 use error2::prelude::*;
 use nixcache_core::widen;
+use nixcache_ghcr::error::oci_error;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt, io,
@@ -197,7 +198,13 @@ async fn private_body(
         .await
         .map_err(|e| cache.failed(&digest, &e))?;
     if response.status != StatusCode::OK {
-        return Err(cache.failed(&digest, &OciError::BlobDownloadFailed(response.status)));
+        return Err(cache.failed(
+            &digest,
+            &oci_error::BlobDownloadFailed2 {
+                status: response.status,
+            }
+            .build(),
+        ));
     }
     Ok(response.stream.inspect(move |part| match part {
         Ok(chunk) => {

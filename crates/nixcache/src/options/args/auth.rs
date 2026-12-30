@@ -1,3 +1,4 @@
+use error2::prelude::*;
 use std::{
     fs,
     io::{self, IsTerminal},
@@ -110,8 +111,10 @@ impl AuthTokenArgs {
     pub fn resolve_credentials(&self) -> Result<RegistryCredentials, CliError> {
         let secret = self.resolve_token()?;
         match self.registry_username.as_deref() {
-            Some(username) => RegistryCredentials::with_username(username, secret.as_str()),
-            None => RegistryCredentials::new(secret.as_str()),
+            Some(username) => {
+                RegistryCredentials::with_username(username, secret.as_str()).attach()
+            }
+            None => RegistryCredentials::new(secret.as_str()).attach(),
         }
         .map_err(CliError::RegistryCredentials)
     }

@@ -1,4 +1,7 @@
+use crate::error::oci_error;
+use crate::error::upload_location_error;
 use bytes::{Bytes, BytesMut};
+use error2::prelude::*;
 use futures_util::StreamExt;
 use http::{HeaderValue, StatusCode, header::LOCATION};
 use nixcache_core::widen;
@@ -13,7 +16,7 @@ use super::{
 use crate::{
     BlobTransfer, ReqwestTransport, ZstdCodec,
     codec::{DEFAULT_ZSTD_COMPRESSION_LEVEL, encode_metadata},
-    error::{OciError, UploadLocationError},
+    error::OciError,
     integrity::ContentDigest,
     manifest::EMPTY_CONFIG_DIGEST,
     transport::{HashingStream, OciTransport},
@@ -28,7 +31,7 @@ impl BlobClient<'_, ReqwestTransport> {
     ) -> Result<(ContentDigest, u64), OciError> {
         let mut client = self.client.clone();
         client.transport.transfer = Some(transfer);
-        client.blobs().push_stream(stream).await
+        client.blobs().push_stream(stream).await.attach()
     }
 }
 
@@ -38,13 +41,16 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
             .client
             .request_delete_with_auth_retry(session_url, Write::AbortUpload)
             .await
+            .attach()
         {
             Ok(status) if status.is_success() || status == StatusCode::NOT_FOUND => {}
             Ok(status) => warn!(
                 "Best-effort upload session abort returned unexpected status {}",
                 status
             ),
-            Err(_) => warn!("无法中止上传会话"),
+            Err(error) => {
+                warn!(target:"nixcache::diagnostic", "无法中止上传会话\n{}",error.backtrace().error_message())
+            }
         }
     }
 
@@ -57,18 +63,27 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         let (status, response_headers) = self
             .client
             .request_post_with_auth_retry(&upload_init_url, Write::InitializeUpload)
-            .await?;
+            .await
+            .attach()?;
         if !status.is_success() {
-            return Err(OciError::BlobUploadFailed(status));
+            return oci_error::BlobUploadFailed2 { status }.fail();
         }
 
         let mut locations = response_headers.get_all(LOCATION).iter();
-        let location = locations.next().ok_or(UploadLocationError::Missing)?;
+        let location = locations
+            .next()
+            .context(upload_location_error::Missing2)
+            .context(oci_error::UploadLocation2)?;
         if locations.next().is_some() {
-            return Err(UploadLocationError::Duplicate.into());
+            return Err(upload_location_error::Duplicate2
+                .build()
+                .context(oci_error::UploadLocation2));
         }
-        let location = location.to_str().map_err(UploadLocationError::Unreadable)?;
-        let session_url = resolved_location(self.client.endpoint(), location)?;
+        let location = location
+            .to_str()
+            .context(upload_location_error::Unreadable2)
+            .context(oci_error::UploadLocation2)?;
+        let session_url = resolved_location(self.client.endpoint(), location).attach()?;
         let put_url = with_digest(&session_url, digest);
         let mut headers = self.client.get_auth_headers().await;
         headers.insert(
@@ -80,7 +95,8 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
             let put_status = self
                 .client
                 .request_put_bytes_with_auth_retry(&put_url, headers, bytes, Write::UploadBlob)
-                .await?;
+                .await
+                .attach()?;
             if matches!(
                 put_status,
                 StatusCode::CREATED | StatusCode::ACCEPTED | StatusCode::OK
@@ -88,10 +104,11 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
                 info!("已上传内容");
                 Ok(())
             } else {
-                Err(OciError::BlobUploadFailed(put_status))
+                oci_error::BlobUploadFailed2 { status: put_status }.fail()
             }
         }
-        .await;
+        .await
+        .attach();
 
         if result.is_err() {
             self.abort_upload_session(&session_url).await;
@@ -101,7 +118,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
 
     pub async fn push_bytes(&self, bytes: Bytes) -> Result<ContentDigest, OciError> {
         let digest = ContentDigest::from_bytes(&bytes);
-        self.upload_if_missing(digest, bytes).await
+        self.upload_if_missing(digest, bytes).await.attach()
     }
 
     async fn upload_if_missing(
@@ -109,22 +126,23 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         digest: ContentDigest,
         bytes: Bytes,
     ) -> Result<ContentDigest, OciError> {
-        if self.head(&digest).await? {
+        if self.head(&digest).await.attach()? {
             info!("内容已存在，跳过上传");
         } else {
-            self.execute_two_step_put(&digest, bytes).await?;
+            self.execute_two_step_put(&digest, bytes).await.attach()?;
         }
         Ok(digest)
     }
 
     pub async fn ensure_empty_config(&self) -> Result<(), OciError> {
-        let digest = self.push_bytes(Bytes::from_static(b"{}")).await?;
+        let digest = self.push_bytes(Bytes::from_static(b"{}")).await.attach()?;
         if digest.as_str() != EMPTY_CONFIG_DIGEST {
-            return Err(OciError::DigestMismatch {
+            return oci_error::DigestMismatch2 {
                 target: "empty config".to_string(),
-                expected: ContentDigest::parse(EMPTY_CONFIG_DIGEST)?,
+                expected: ContentDigest::parse(EMPTY_CONFIG_DIGEST).attach()?,
                 actual: digest,
-            });
+            }
+            .fail();
         }
         Ok(())
     }
@@ -137,10 +155,15 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         let (mut stream, state) = HashingStream::new(stream);
         let mut buffer = BytesMut::new();
         while let Some(item) = stream.next().await {
-            buffer.extend_from_slice(&item?);
+            buffer.extend_from_slice(&item.context(oci_error::Transport2)?);
         }
-        let digest = state.digest().ok_or(OciError::UploadDigestUnavailable)?;
-        let digest = self.upload_if_missing(digest, buffer.freeze()).await?;
+        let digest = state
+            .digest()
+            .context(oci_error::UploadDigestUnavailable2)?;
+        let digest = self
+            .upload_if_missing(digest, buffer.freeze())
+            .await
+            .attach()?;
         Ok((digest, state.bytes_streamed()))
     }
 
@@ -148,7 +171,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         &self,
         data: &S,
     ) -> Result<(ContentDigest, u64, u64), OciError> {
-        self.push_zstd_inner(data, false).await
+        self.push_zstd_inner(data, false).await.attach()
     }
 
     /// 元数据发布成功后同时预热本地副本，供下一个进程按内容摘要复用。
@@ -156,7 +179,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         &self,
         data: &S,
     ) -> Result<(ContentDigest, u64, u64), OciError> {
-        self.push_zstd_inner(data, true).await
+        self.push_zstd_inner(data, true).await.attach()
     }
 
     async fn push_zstd_inner<S: Serialize>(
@@ -164,26 +187,29 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         data: &S,
         metadata: bool,
     ) -> Result<(ContentDigest, u64, u64), OciError> {
-        let encoded = encode_metadata(data)?;
+        let encoded = encode_metadata(data).attach()?;
         let uncompressed_size = widen(encoded.len());
         let limits = self.client.limits();
         if metadata && uncompressed_size > limits.max_index_uncompressed_bytes() {
-            return Err(OciError::SizeLimitExceeded {
-                target: "uncompressed index metadata".into(),
+            return oci_error::SizeLimitExceeded2 {
+                target: "uncompressed index metadata",
                 limit: limits.max_index_uncompressed_bytes(),
                 actual: uncompressed_size,
-            });
+            }
+            .fail();
         }
-        let compressed_bytes = ZstdCodec::compress(&encoded, DEFAULT_ZSTD_COMPRESSION_LEVEL)?;
+        let compressed_bytes = ZstdCodec::compress(&encoded, DEFAULT_ZSTD_COMPRESSION_LEVEL)
+            .context(oci_error::Compression2)?;
         let compressed_size = widen(compressed_bytes.len());
         if metadata && compressed_size > limits.max_buffered_blob_bytes() {
-            return Err(OciError::SizeLimitExceeded {
-                target: "compressed index metadata".into(),
+            return oci_error::SizeLimitExceeded2 {
+                target: "compressed index metadata",
                 limit: limits.max_buffered_blob_bytes(),
                 actual: compressed_size,
-            });
+            }
+            .fail();
         }
-        let pushed_digest = self.push_bytes(compressed_bytes.clone()).await?;
+        let pushed_digest = self.push_bytes(compressed_bytes.clone()).await.attach()?;
         if metadata {
             let url = blob_url(self.client.endpoint(), self.client.repo(), &pushed_digest);
             self.client

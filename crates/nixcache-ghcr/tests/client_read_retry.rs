@@ -93,3 +93,29 @@ async fn absence_and_permission_errors_are_not_transient_failures() {
         assert!(transport.sleep_durations.is_empty());
     }
 }
+
+#[tokio::test]
+async fn two_recovered_requests_retain_both_failures() {
+    use std::sync::mpsc::channel;
+    let transport = MockRouterTransport::default();
+    for status in [503, 522, 200] {
+        transport.get_responses.push(response(status));
+    }
+    let (send, received) = channel();
+    let client = client(transport).observe_read_retries(move |retry| send.send(retry).unwrap());
+    assert!(
+        client
+            .manifests()
+            .get_with_digest(&"manifest".parse::<OciTag>().unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let observations = received.try_iter().collect::<Vec<_>>();
+    assert_eq!(observations.len(), 2);
+    for (retry, (attempt, status)) in observations.iter().zip([(1, "503"), (2, "522")]) {
+        assert_eq!(retry.attempt, attempt);
+        assert!(retry.trace.contains(status));
+        assert!(retry.trace.contains("client/request.rs:"));
+    }
+}

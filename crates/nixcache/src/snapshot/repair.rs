@@ -54,7 +54,8 @@ async fn connect(session: &Run<'_>, auth: AuthTokenArgs, write: bool) -> Result<
         credentials,
         write,
         session.inputs.transport(),
-    )?;
+    )
+    .attach()?;
     check_scheduling(&oci).await?;
     Ok(oci)
 }
@@ -383,7 +384,7 @@ async fn release(
         }
         summary.restored = summary
             .restored
-            .checked_add(usize::from(oci.paths().restore(entry, key).await?))
+            .checked_add(usize::from(oci.paths().restore(entry, key).await.attach()?))
             .ok_or(WorkflowError::StatisticsOverflow)?;
         current.ledger.isolated.remove(&hash);
         current.ledger.repaired.insert(hash);

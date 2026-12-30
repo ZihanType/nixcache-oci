@@ -553,7 +553,9 @@ impl Cause {
     fn core(mut self, error: &CoreError) -> Self {
         use CoreError::*;
         let kind = match error {
-            InvalidIndex { source: details } => {
+            InvalidIndex {
+                source: details, ..
+            } => {
                 self.detail = Some(details.to_string());
                 Code::CoreInvalidIndex
             }
@@ -577,44 +579,55 @@ impl Cause {
     pub(crate) fn oci(mut self, error: &OciError) -> Self {
         use OciError::*;
         let kind = match error {
-            BlobCheckFailed(s) => return self.http(Code::OciBlobCheckFailed, s.as_u16()),
-            BlobDownloadFailed(s) => return self.http(Code::OciBlobDownloadFailed, s.as_u16()),
-            BlobUploadFailed(s) => return self.http(Code::OciBlobUploadFailed, s.as_u16()),
-            ManifestFetchFailed(s) => {
+            BlobCheckFailed { status: s, .. } => {
+                return self.http(Code::OciBlobCheckFailed, s.as_u16());
+            }
+            BlobDownloadFailed { status: s, .. } => {
+                return self.http(Code::OciBlobDownloadFailed, s.as_u16());
+            }
+            BlobUploadFailed { status: s, .. } => {
+                return self.http(Code::OciBlobUploadFailed, s.as_u16());
+            }
+            ManifestFetchFailed { status: s, .. } => {
                 return self.http(Code::OciManifestFetchFailed, s.as_u16());
             }
-            ManifestPushFailed(s) => return self.http(Code::OciManifestPushFailed, s.as_u16()),
+            ManifestPushFailed { status: s, .. } => {
+                return self.http(Code::OciManifestPushFailed, s.as_u16());
+            }
             AuthenticationFailed { status, .. } => {
                 return self.http(Code::OciAuthenticationFailed, status.as_u16());
             }
-            Token(e) => {
+            Token { source: e, .. } => {
                 self = self.inner(Code::OciToken);
                 match e {
                     TokenError::ExchangeFailed { status, .. } => {
                         return self.http(Code::TokenExchangeFailed, status.as_u16());
                     }
-                    TokenError::FlightFailed => Code::TokenFlightFailed,
+                    TokenError::FlightFailed { .. } => Code::TokenFlightFailed,
                     TokenError::InvalidResponse { .. } => Code::TokenInvalidResponse,
-                    TokenError::TokenMissingInBody => Code::TokenTokenMissingInBody,
+                    TokenError::TokenMissingInBody { .. } => Code::TokenTokenMissingInBody,
                 }
             }
-            Transport(e) => {
+            Transport { source: e, .. } => {
                 self = self.inner(Code::OciTransport).with_io_kind(e.io_kind());
                 match e {
-                    TransportError::HttpStatus { status, .. } => {
+                    TransportError::HttpStatus { status, .. }
+                    | TransportError::RequestStatus { status, .. } => {
                         return self.http(Code::TransportHttpStatus, status.as_u16());
                     }
-                    TransportError::Io(_) => Code::TransportIo,
+                    TransportError::Io { .. } => Code::TransportIo,
                     TransportError::ConnectionFailed { .. } => Code::TransportConnectionFailed,
                     TransportError::Timeout { .. } => Code::TransportTimeout,
                     TransportError::InvalidUri { .. } => Code::TransportInvalidUri,
-                    TransportError::ContentLength(source) => {
+                    TransportError::ContentLength { source, .. } => {
                         self.detail = Some(source.to_string());
                         Code::TransportContentLength
                     }
                     TransportError::LengthOverflow { .. } => Code::TransportLengthOverflow,
                     TransportError::ResponseTooLarge { .. } => Code::TransportResponseTooLarge,
-                    TransportError::RequestBudgetExhausted => Code::TransportRequestBudgetExhausted,
+                    TransportError::RequestBudgetExhausted { .. } => {
+                        Code::TransportRequestBudgetExhausted
+                    }
                 }
             }
             AuthChallengeInvalid { .. } => Code::OciAuthChallengeInvalid,
@@ -650,29 +663,33 @@ impl Cause {
                 self.actual = Some(actual.to_string());
                 Code::OciSizeMismatch
             }
-            InvalidDescriptor(details) => {
+            InvalidDescriptor {
+                source: details, ..
+            } => {
                 self.detail = Some(details.to_string());
                 Code::OciInvalidDescriptor
             }
-            UploadDigestUnavailable => Code::OciUploadDigestUnavailable,
-            UploadLocation(_) => Code::OciUploadLocation,
-            InvalidUtf8Manifest(_) => Code::OciInvalidUtf8Manifest,
-            Core(e) => return self.inner(Code::OciCore).core(e),
-            Json(_) => Code::OciJson,
-            Io(e) => return self.inner(Code::OciIo).io(e),
-            InvalidEndpoint(_) => Code::OciInvalidEndpoint,
-            PackageRequest(failure) => {
+            UploadDigestUnavailable { .. } => Code::OciUploadDigestUnavailable,
+            UploadLocation { .. } => Code::OciUploadLocation,
+            InvalidUtf8Manifest { .. } => Code::OciInvalidUtf8Manifest,
+            Core { source: e, .. } => return self.inner(Code::OciCore).core(e),
+            Json { .. } => Code::OciJson,
+            Io { source: e, .. } => return self.inner(Code::OciIo).io(e),
+            InvalidEndpoint { .. } => Code::OciInvalidEndpoint,
+            PackageRequest {
+                source: failure, ..
+            } => {
                 self.detail = Some(failure.operation().to_string());
                 return self.http(Code::OciPackageRequest, failure.status().as_u16());
             }
-            PackageUnverified(_) => Code::OciPackageUnverified,
-            UnsupportedMediaType(_) => Code::OciUnsupportedMediaType,
-            Compression(_) => Code::OciCompression,
+            PackageUnverified { .. } => Code::OciPackageUnverified,
+            UnsupportedMediaType { .. } => Code::OciUnsupportedMediaType,
+            Compression { .. } => Code::OciCompression,
             DeletionVerificationFailed { .. } => Code::OciDeletionVerificationFailed,
             PaginationFailed { .. } => Code::OciPaginationFailed,
             IndexNotVisible { .. } => Code::OciIndexNotVisible,
-            InvalidRegistry => Code::OciInvalidRegistry,
-            InvalidRepository => Code::OciInvalidRepository,
+            InvalidRegistry { .. } => Code::OciInvalidRegistry,
+            InvalidRepository { .. } => Code::OciInvalidRepository,
         };
         self.inner(kind)
     }
@@ -793,6 +810,7 @@ mod tests {
                     attempt: 1,
                     delay: Duration::from_millis(250),
                     reason: ReadFailure::ConnectionFailed(kind),
+                    trace: "connection".into(),
                 },
             )
         };

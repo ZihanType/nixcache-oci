@@ -1,4 +1,8 @@
+use crate::error::challenge_error;
+use crate::error::oci_error;
+use crate::error::token_response_error;
 use crate::error::{ChallengeError, TokenResponseError};
+use error2::prelude::*;
 use std::{fmt, str::Chars};
 
 use http::{
@@ -14,12 +18,13 @@ pub(crate) fn bearer_header(token: &str) -> Result<HeaderValue, InvalidHeaderVal
     Ok(header)
 }
 
-#[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Error2, Clone, PartialEq, Eq)]
+#[error2(module, vis(pub))]
 pub enum CredentialsError {
-    #[error("GitHub 令牌为空或包含非法字符")]
-    Token,
-    #[error("GHCR 用户名为空或包含非法字符")]
-    Username,
+    #[error2(display("GitHub 令牌为空或包含非法字符"))]
+    Token { backtrace: Backtrace },
+    #[error2(display("GHCR 用户名为空或包含非法字符"))]
+    Username { backtrace: Backtrace },
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -39,7 +44,7 @@ impl RegistryCredentials {
     }
 
     pub fn new(secret: &str) -> Result<Self, CredentialsError> {
-        Self::authenticated(None, secret)
+        Self::authenticated(None, secret).attach()
     }
 
     pub fn with_username(username: &str, secret: &str) -> Result<Self, CredentialsError> {
@@ -48,9 +53,9 @@ impl RegistryCredentials {
             || username.contains(char::is_whitespace)
             || username.contains(char::is_control)
         {
-            return Err(CredentialsError::Username);
+            return credentials_error::Username2.fail();
         }
-        Self::authenticated(Some(username.to_owned()), secret)
+        Self::authenticated(Some(username.to_owned()), secret).attach()
     }
 
     fn authenticated(username: Option<String>, secret: &str) -> Result<Self, CredentialsError> {
@@ -59,7 +64,7 @@ impl RegistryCredentials {
             || secret.starts_with("nco1_")
             || !secret.bytes().all(|b| b.is_ascii_graphic())
         {
-            return Err(CredentialsError::Token);
+            return credentials_error::Token2.fail();
         }
         Ok(Self(Some(Authenticated {
             username,
@@ -97,14 +102,14 @@ pub struct BearerToken(HeaderValue);
 impl BearerToken {
     pub(crate) fn parse(token: &str) -> Result<Self, TokenResponseError> {
         if token.is_empty() {
-            return Err(TokenResponseError::Empty);
+            return token_response_error::Empty2.fail();
         }
         if !token.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(TokenResponseError::Characters);
+            return token_response_error::Characters2.fail();
         }
         bearer_header(token)
             .map(Self)
-            .map_err(TokenResponseError::Header)
+            .context(token_response_error::Header2)
     }
 
     pub fn authorization(&self) -> &HeaderValue {
@@ -147,10 +152,10 @@ impl BearerChallenge {
     ) -> Result<Self, OciError> {
         let realm: Uri = realm
             .into()
-            .parse()
-            .map_err(|source| invalid_challenge(ChallengeError::InvalidRealm(source)))?;
+            .parse::<Uri>()
+            .map_err(|source| invalid_challenge(source.context(challenge_error::InvalidRealm2)))?;
         if !matches!(realm.scheme_str(), Some("http" | "https")) || realm.authority().is_none() {
-            return Err(invalid_challenge(ChallengeError::Realm));
+            return Err(invalid_challenge(challenge_error::Realm2.build()));
         }
         Ok(Self {
             realm,
@@ -215,18 +220,18 @@ fn hex_digit(value: u8) -> char {
 pub fn parse_www_authenticate(headers: &HeaderMap) -> Result<Option<BearerChallenge>, OciError> {
     let mut bearer = None;
     for value in headers.get_all(WWW_AUTHENTICATE) {
-        let value = value
-            .to_str()
-            .map_err(|source| OciError::AuthChallengeInvalid {
-                details: ChallengeError::Header(source),
-            })?;
-        if let Some(candidate) = parse_www_authenticate_value(value)? {
+        let value = value.to_str().map_err(|source| {
+            source
+                .context(challenge_error::Header2)
+                .context(oci_error::AuthChallengeInvalid2)
+        })?;
+        if let Some(candidate) = parse_www_authenticate_value(value).attach()? {
             if let Some(existing) = &bearer
                 && existing != &candidate
             {
-                return Err(OciError::AuthChallengeInvalid {
-                    details: ChallengeError::ConflictingChallenges,
-                });
+                return Err(challenge_error::ConflictingChallenges2
+                    .build()
+                    .context(oci_error::AuthChallengeInvalid2));
             }
             bearer = Some(candidate);
         }
@@ -240,8 +245,8 @@ pub fn parse_www_authenticate_value(value: &str) -> Result<Option<BearerChalleng
     let mut bearer = None;
     while parser.skip_separators() {
         let scheme = parser
-            .token()?
-            .ok_or_else(|| invalid_challenge(ChallengeError::MissingScheme))?;
+            .token()
+            .ok_or_else(|| invalid_challenge(challenge_error::MissingScheme2.build()))?;
         parser.skip_spaces();
         let params = if parser.peek() == Some(',') || parser.peek().is_none() {
             Vec::new()
@@ -249,20 +254,22 @@ pub fn parse_www_authenticate_value(value: &str) -> Result<Option<BearerChalleng
             parser.consume_until_comma();
             Vec::new()
         } else {
-            parser.auth_params()?
+            parser.auth_params().attach()?
         };
 
         if scheme.eq_ignore_ascii_case("bearer") {
             let challenge = BearerChallenge::new(
-                find_param(&params, "realm")?
-                    .ok_or_else(|| invalid_challenge(ChallengeError::NoRealm))?,
-                find_param(&params, "service")?,
-                find_param(&params, "scope")?,
-            )?;
+                find_param(&params, "realm")
+                    .attach()?
+                    .ok_or_else(|| invalid_challenge(challenge_error::NoRealm2.build()))?,
+                find_param(&params, "service").attach()?,
+                find_param(&params, "scope").attach()?,
+            )
+            .attach()?;
             if let Some(existing) = &bearer
                 && existing != &challenge
             {
-                return Err(invalid_challenge(ChallengeError::Conflict));
+                return Err(invalid_challenge(challenge_error::Conflict2.build()));
             }
             bearer = Some(challenge);
         }
@@ -278,7 +285,7 @@ fn find_param(params: &[(String, String)], name: &str) -> Result<Option<String>,
 }
 
 fn invalid_challenge(details: ChallengeError) -> OciError {
-    OciError::AuthChallengeInvalid { details }
+    details.context(oci_error::AuthChallengeInvalid2)
 }
 
 struct ChallengeParser<'a> {
@@ -318,7 +325,7 @@ impl<'a> ChallengeParser<'a> {
         self.peek().is_some()
     }
 
-    fn token(&mut self) -> Result<Option<String>, OciError> {
+    fn token(&mut self) -> Option<String> {
         let mut token = String::new();
         while let Some(value) = self.peek()
             && is_token_char(value)
@@ -326,16 +333,12 @@ impl<'a> ChallengeParser<'a> {
             token.push(value);
             self.bump();
         }
-        if token.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(token))
-        }
+        (!token.is_empty()).then_some(token)
     }
 
     fn next_is_token68(&self) -> bool {
         let mut clone = self.clone_for_peek();
-        let Some(_) = clone.token().ok().flatten() else {
+        let Some(_) = clone.token() else {
             return false;
         };
         clone.skip_spaces();
@@ -372,20 +375,20 @@ impl<'a> ChallengeParser<'a> {
         loop {
             self.skip_spaces();
             let key = self
-                .token()?
-                .ok_or_else(|| invalid_challenge(ChallengeError::InvalidName))?;
+                .token()
+                .ok_or_else(|| invalid_challenge(challenge_error::InvalidName2.build()))?;
             self.skip_spaces();
             if self.bump() != Some('=') {
-                return Err(invalid_challenge(ChallengeError::MissingEquals));
+                return Err(invalid_challenge(challenge_error::MissingEquals2.build()));
             }
             self.skip_spaces();
-            let value = self.value()?;
+            let value = self.value().attach()?;
             if let Some((_, old)) = params
                 .iter()
                 .find(|(old_key, _)| old_key.eq_ignore_ascii_case(&key))
             {
                 if old != &value {
-                    return Err(invalid_challenge(ChallengeError::Duplicate));
+                    return Err(invalid_challenge(challenge_error::Duplicate2.build()));
                 }
             } else {
                 params.push((key, value));
@@ -398,8 +401,8 @@ impl<'a> ChallengeParser<'a> {
             let mut clone = self.clone_for_peek();
             clone.bump();
             clone.skip_spaces();
-            let Some(_) = clone.token()? else {
-                return Err(invalid_challenge(ChallengeError::TrailingComma));
+            let Some(_) = clone.token() else {
+                return Err(invalid_challenge(challenge_error::TrailingComma2.build()));
             };
             clone.skip_spaces();
             if clone.peek() != Some('=') {
@@ -427,11 +430,11 @@ impl<'a> ChallengeParser<'a> {
                     value.push(current);
                 }
             }
-            return Err(invalid_challenge(ChallengeError::Unterminated));
+            return Err(invalid_challenge(challenge_error::Unterminated2.build()));
         }
         let value = self
-            .token()?
-            .ok_or_else(|| invalid_challenge(ChallengeError::Empty))?;
+            .token()
+            .ok_or_else(|| invalid_challenge(challenge_error::Empty2.build()))?;
         Ok(value)
     }
 }
@@ -476,7 +479,7 @@ mod tests {
         for invalid in ["space token", "tab\t", " token", "令牌"] {
             assert!(matches!(
                 BearerToken::parse(invalid),
-                Err(TokenResponseError::Characters)
+                Err(TokenResponseError::Characters { .. })
             ));
         }
         let mut headers = HeaderMap::new();
@@ -487,13 +490,15 @@ mod tests {
         assert!(matches!(
             parse_www_authenticate(&headers),
             Err(OciError::AuthChallengeInvalid {
-                details: ChallengeError::Header(_)
+                source: ChallengeError::Header { .. },
+                ..
             })
         ));
         assert!(matches!(
             BearerChallenge::new("http://bad realm", None, None),
             Err(OciError::AuthChallengeInvalid {
-                details: ChallengeError::InvalidRealm(_)
+                source: ChallengeError::InvalidRealm { .. },
+                ..
             })
         ));
     }
@@ -551,20 +556,20 @@ mod tests {
     fn anonymous_is_always_explicit() {
         use super::CredentialsError;
         for secret in ["", " ", "a\0b", "bad\ntoken", "nco1_local"] {
-            assert_eq!(
+            assert!(matches!(
                 RegistryCredentials::with_username("u", secret),
-                Err(CredentialsError::Token)
-            );
-            assert_eq!(
+                Err(CredentialsError::Token { .. })
+            ));
+            assert!(matches!(
                 RegistryCredentials::new(secret),
-                Err(CredentialsError::Token)
-            );
+                Err(CredentialsError::Token { .. })
+            ));
         }
         for username in ["", "u:x", "a b", "a\0b"] {
-            assert_eq!(
+            assert!(matches!(
                 RegistryCredentials::with_username(username, "fixture"),
-                Err(CredentialsError::Username)
-            );
+                Err(CredentialsError::Username { .. })
+            ));
         }
         assert!(!RegistryCredentials::anonymous().has_secret());
     }

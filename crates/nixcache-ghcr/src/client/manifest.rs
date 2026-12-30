@@ -1,4 +1,6 @@
-use crate::error::{DescriptorError, PaginationError};
+use crate::error::descriptor_error;
+use crate::error::oci_error;
+use crate::error::pagination_error;
 use error2::prelude::*;
 use nixcache_core::json::json_error;
 use nixcache_core::widen;
@@ -88,7 +90,10 @@ pub(super) struct ManifestUpload {
 
 impl ManifestUpload {
     pub(super) fn encode(image: OciImageManifest) -> Result<Self, OciError> {
-        let body = image.to_json_string().context(json_error::Encode2)?;
+        let body = image
+            .to_json_string()
+            .context(json_error::Encode2)
+            .context(oci_error::Json2)?;
         Ok(Self {
             image,
             raw: RawManifest::new(body),
@@ -96,7 +101,10 @@ impl ManifestUpload {
     }
 
     pub(super) fn canonical(image: OciImageManifest) -> Result<Self, OciError> {
-        let body = image.canonical_json().context(json_error::Encode2)?;
+        let body = image
+            .canonical_json()
+            .context(json_error::Encode2)
+            .context(oci_error::Json2)?;
         Ok(Self {
             image,
             raw: RawManifest::new(body),
@@ -104,7 +112,7 @@ impl ManifestUpload {
     }
 
     pub(super) fn parse(body: String) -> Result<Self, OciError> {
-        let image = from_str(&body).attach()?;
+        let image = from_str(&body).context(oci_error::Json2)?;
         Ok(Self {
             image,
             raw: RawManifest::new(body),
@@ -168,7 +176,9 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         &self,
         reference: impl Into<ManifestReference<'r>>,
     ) -> Result<Option<RawManifest>, OciError> {
-        self.get_with_expected_size(reference.into(), None).await
+        self.get_with_expected_size(reference.into(), None)
+            .await
+            .attach()
     }
 
     /// 按 OCI 索引的子清单摘要和长度读取。
@@ -179,6 +189,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
     ) -> Result<Option<RawManifest>, OciError> {
         self.get_with_expected_size(digest.into(), Some(expected_size))
             .await
+            .attach()
     }
 
     async fn get_with_expected_size(
@@ -189,11 +200,12 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         if let Some(expected_size) = expected_size
             && expected_size > self.client.limits().max_manifest_bytes()
         {
-            return Err(OciError::SizeLimitExceeded {
+            return oci_error::SizeLimitExceeded2 {
                 target: tag.to_string(),
                 limit: self.client.limits().max_manifest_bytes(),
                 actual: expected_size,
-            });
+            }
+            .fail();
         }
         let _permit = self.client.acquire_buffered_read().await;
         let url = manifest_url(self.client.endpoint(), self.client.repo(), tag);
@@ -211,7 +223,9 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                 .await
         {
             return Ok(Some(RawManifest {
-                body: from_utf8(&bytes)?.to_string(),
+                body: from_utf8(&bytes)
+                    .context(oci_error::InvalidUtf8Manifest2)?
+                    .to_string(),
                 digest: digest.clone(),
             }));
         }
@@ -222,20 +236,22 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                 Read::GetManifest,
                 self.client.limits().max_manifest_bytes(),
             )
-            .await?;
+            .await
+            .attach()?;
 
         if status == StatusCode::OK {
             let content_length =
-                parse_content_length(&response_headers).map_err(OciError::Transport)?;
+                parse_content_length(&response_headers).context(oci_error::Transport2)?;
             let digest = verify_buffered_body(
                 &url,
                 request_digest,
-                digest_header(&url, &response_headers)?,
+                digest_header(&url, &response_headers).attach()?,
                 expected_size,
                 content_length,
                 &bytes,
-            )?;
-            let body = from_utf8(&bytes)?;
+            )
+            .attach()?;
+            let body = from_utf8(&bytes).context(oci_error::InvalidUtf8Manifest2)?;
             let cache_key =
                 manifest_url(self.client.endpoint(), self.client.repo(), (&digest).into());
             self.client
@@ -248,12 +264,12 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         } else if status == StatusCode::NOT_FOUND {
             Ok(None)
         } else {
-            Err(OciError::ManifestFetchFailed(status))
+            oci_error::ManifestFetchFailed2 { status }.fail()
         }
     }
 
     fn initial_marker() -> Result<ManifestUpload, OciError> {
-        Self::marker(ManagedKind::Initialized)
+        Self::marker(ManagedKind::Initialized).attach()
     }
 
     fn marker(kind: ManagedKind) -> Result<ManifestUpload, OciError> {
@@ -264,7 +280,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             ContentDigest::from_bytes(b"{}"),
             EMPTY_CONFIG_SIZE,
         );
-        ManifestUpload::encode(manifest)
+        ManifestUpload::encode(manifest).attach()
     }
 
     /// 独立于索引的固定空标记。仅重建任务在写入互斥区内切换，失败或取消后暂停仍然有效。
@@ -274,36 +290,43 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         } else {
             ManagedKind::Complete
         };
-        let body = Self::marker(kind)?;
-        self.put(&SCHEDULING, &body).await?;
-        self.confirm_commit(&SCHEDULING, body.raw().digest()).await
+        let body = Self::marker(kind).attach()?;
+        self.put(&SCHEDULING, &body).await.attach()?;
+        self.confirm_commit(&SCHEDULING, body.raw().digest())
+            .await
+            .attach()
     }
 
     /// 从未执行过重建的包没有调度标记。未知内容与读取错误均不能放行。
     pub async fn scheduling_enabled(&self) -> Result<bool, OciError> {
-        let complete = Self::marker(ManagedKind::Complete)?;
+        let complete = Self::marker(ManagedKind::Complete).attach()?;
         Ok(self
             .get_with_digest(&SCHEDULING)
-            .await?
+            .await
+            .attach()?
             .is_none_or(|raw| raw == complete.raw))
     }
 
     pub fn initial_marker_digest(&self) -> Result<ContentDigest, OciError> {
-        Ok(Self::initial_marker()?.raw.digest)
+        Ok(Self::initial_marker().attach()?.raw.digest)
     }
 
     pub async fn has_initial_marker(&self) -> Result<bool, OciError> {
-        let Some(body) = self.get_with_digest(&INITIAL_MARKER).await? else {
+        let Some(body) = self.get_with_digest(&INITIAL_MARKER).await.attach()? else {
             return Ok(false);
         };
-        if body != Self::initial_marker()?.raw {
-            return Err(DescriptorError::Marker.into());
+        if body != Self::initial_marker().attach()?.raw {
+            return Err(descriptor_error::Marker2
+                .build()
+                .context(oci_error::InvalidDescriptor2));
         }
         Ok(true)
     }
 
     pub async fn write_initial_marker(&self) -> Result<(), OciError> {
-        self.put(&INITIAL_MARKER, &Self::initial_marker()?).await?;
+        self.put(&INITIAL_MARKER, &Self::initial_marker().attach()?)
+            .await
+            .attach()?;
         Ok(())
     }
 
@@ -316,17 +339,20 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             false,
             self.client.transport().clone(),
             self.client.limits().clone(),
-        )?;
+        )
+        .attach()?;
         let url = manifest_url(client.endpoint(), client.repo(), tag.into());
         let limit = client.limits().max_manifest_bytes();
         let transport = client.transport();
         let (status, headers, _) = transport
             .get(&url, client.get_auth_headers().await, limit)
-            .await?;
+            .await
+            .context(oci_error::Transport2)
+            .map_err(OciError::classify_limit)?;
         if status != StatusCode::UNAUTHORIZED {
             return Ok(status == StatusCode::FORBIDDEN);
         }
-        let Some(challenge) = parse_www_authenticate(&headers)? else {
+        let Some(challenge) = parse_www_authenticate(&headers).attach()? else {
             return Ok(false);
         };
         if challenge.realm().to_string() != client.endpoint().api_url("/token")
@@ -335,11 +361,15 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         {
             return Ok(false);
         }
-        let token = match client.get_token(&challenge).await {
-            Err(OciError::Token(TokenError::ExchangeFailed {
-                status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN,
+        let token = match client.get_token(&challenge).await.attach() {
+            Err(OciError::Token {
+                source:
+                    TokenError::ExchangeFailed {
+                        status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN,
+                        ..
+                    },
                 ..
-            })) => return Ok(true),
+            }) => return Ok(true),
             Err(error) => return Err(error),
             Ok(token) => token,
         };
@@ -348,7 +378,11 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             // 畸形或失效的令牌会导致再次收到首次质询，不能把它视为拒绝。
             return Ok(false);
         }
-        let (status, _, _) = transport.get(&url, headers, limit).await?;
+        let (status, _, _) = transport
+            .get(&url, headers, limit)
+            .await
+            .context(oci_error::Transport2)
+            .map_err(OciError::classify_limit)?;
         Ok(matches!(
             status,
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
@@ -361,11 +395,12 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         let (status, _) = self
             .client
             .request_head_with_auth_retry(&url, Read::HeadManifest)
-            .await?;
+            .await
+            .attach()?;
         match status {
             StatusCode::OK => Ok(true),
             StatusCode::NOT_FOUND => Ok(false),
-            _ => Err(OciError::ManifestFetchFailed(status)),
+            _ => oci_error::ManifestFetchFailed2 { status }.fail(),
         }
     }
 
@@ -374,13 +409,19 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         let (status, headers) = self
             .client
             .request_head_with_auth_retry(&url, Read::HeadManifest)
-            .await?;
+            .await
+            .attach()?;
         match status {
-            StatusCode::OK => head_digest(&url, &headers)?
+            StatusCode::OK => head_digest(&url, &headers)
+                .attach()?
                 .map(Some)
-                .ok_or_else(|| DescriptorError::MissingDigest(tag.clone()).into()),
+                .ok_or_else(|| {
+                    descriptor_error::MissingDigest2 { tag: tag.clone() }
+                        .build()
+                        .context(oci_error::InvalidDescriptor2)
+                }),
             StatusCode::NOT_FOUND => Ok(None),
-            _ => Err(OciError::ManifestFetchFailed(status)),
+            _ => oci_error::ManifestFetchFailed2 { status }.fail(),
         }
     }
 
@@ -393,13 +434,16 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         const MAX_TAGS: usize = 2_000_000;
         loop {
             if pages_fetched >= MAX_TAG_PAGES {
-                return Err(OciError::PaginationFailed {
+                return Err(pagination_error::Pages2 {
+                    value: MAX_TAG_PAGES,
+                }
+                .build()
+                .context(oci_error::PaginationFailed2 {
                     repository: self.client.repo().clone(),
                     cursor: last_tag.clone(),
                     pages_fetched,
                     collected_tags: all_tags.len(),
-                    details: PaginationError::Pages(MAX_TAG_PAGES),
-                });
+                }));
             }
             let base_url = tags_url(self.client.endpoint(), self.client.repo());
             let url = match last_tag.as_ref() {
@@ -415,30 +459,36 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                     self.client.limits().max_manifest_bytes(),
                 )
                 .await
-                .map_err(|error| OciError::PaginationFailed {
-                    repository: self.client.repo().clone(),
-                    cursor: last_tag.clone(),
-                    pages_fetched,
-                    collected_tags: all_tags.len(),
-                    details: PaginationError::Request(Box::new(error)),
+                .map_err(|error| {
+                    error.context(pagination_error::Request2).context(
+                        oci_error::PaginationFailed2 {
+                            repository: self.client.repo().clone(),
+                            cursor: last_tag.clone(),
+                            pages_fetched,
+                            collected_tags: all_tags.len(),
+                        },
+                    )
                 })?;
             if !status.is_success() {
-                return Err(OciError::PaginationFailed {
-                    repository: self.client.repo().clone(),
-                    cursor: last_tag.clone(),
-                    pages_fetched,
-                    collected_tags: all_tags.len(),
-                    details: PaginationError::Status(status),
-                });
+                return Err(pagination_error::Status2 { status }.build().context(
+                    oci_error::PaginationFailed2 {
+                        repository: self.client.repo().clone(),
+                        cursor: last_tag.clone(),
+                        pages_fetched,
+                        collected_tags: all_tags.len(),
+                    },
+                ));
             }
-            let response: OciTagsListResponse =
-                from_slice(&body).map_err(|error| OciError::PaginationFailed {
-                    repository: self.client.repo().clone(),
-                    cursor: last_tag.clone(),
-                    pages_fetched,
-                    collected_tags: all_tags.len(),
-                    details: PaginationError::Json(error),
-                })?;
+            let response: OciTagsListResponse = from_slice(&body).map_err(|error| {
+                error
+                    .context(pagination_error::Json2)
+                    .context(oci_error::PaginationFailed2 {
+                        repository: self.client.repo().clone(),
+                        cursor: last_tag.clone(),
+                        pages_fetched,
+                        collected_tags: all_tags.len(),
+                    })
+            })?;
             pages_fetched = pages_fetched.saturating_add(1);
             if response.tags.is_empty() {
                 // 标签数恰好是整页时，下一页为空才表示枚举结束。
@@ -447,38 +497,41 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             let count = response.tags.len();
             let new_last = response.tags.last().cloned();
             if all_tags.len().saturating_add(count) > MAX_TAGS {
-                return Err(OciError::PaginationFailed {
-                    repository: self.client.repo().clone(),
-                    cursor: last_tag.clone(),
-                    pages_fetched,
-                    collected_tags: all_tags.len(),
-                    details: PaginationError::Tags(MAX_TAGS),
-                });
+                return Err(pagination_error::Tags2 { value: MAX_TAGS }.build().context(
+                    oci_error::PaginationFailed2 {
+                        repository: self.client.repo().clone(),
+                        cursor: last_tag.clone(),
+                        pages_fetched,
+                        collected_tags: all_tags.len(),
+                    },
+                ));
             }
             let previous_count = all_tags.len();
             all_tags.extend(response.tags);
             all_tags.sort();
             all_tags.dedup();
             if last_tag.is_some() && all_tags.len() == previous_count {
-                return Err(OciError::PaginationFailed {
-                    repository: self.client.repo().clone(),
-                    cursor: last_tag.clone(),
-                    pages_fetched,
-                    collected_tags: all_tags.len(),
-                    details: PaginationError::Repeated,
-                });
+                return Err(pagination_error::Repeated2.build().context(
+                    oci_error::PaginationFailed2 {
+                        repository: self.client.repo().clone(),
+                        cursor: last_tag.clone(),
+                        pages_fetched,
+                        collected_tags: all_tags.len(),
+                    },
+                ));
             }
             if count < PAGE_SIZE {
                 break;
             }
             if new_last == last_tag || new_last.is_none() {
-                return Err(OciError::PaginationFailed {
-                    repository: self.client.repo().clone(),
-                    cursor: last_tag.clone(),
-                    pages_fetched,
-                    collected_tags: all_tags.len(),
-                    details: PaginationError::Cursor,
-                });
+                return Err(pagination_error::Cursor2.build().context(
+                    oci_error::PaginationFailed2 {
+                        repository: self.client.repo().clone(),
+                        cursor: last_tag.clone(),
+                        pages_fetched,
+                        collected_tags: all_tags.len(),
+                    },
+                ));
             }
             last_tag = new_last;
         }
@@ -493,11 +546,13 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         reference: impl Into<ManifestReference<'r>>,
     ) -> Result<Option<FetchedOciArtifact>, OciError> {
         let reference = reference.into();
-        let Some(raw) = self.get_with_digest(reference).await? else {
+        let Some(raw) = self.get_with_digest(reference).await.attach()? else {
             return Ok(None);
         };
-        let manifest = from_str::<OciArtifactManifest>(raw.body()).attach()?;
-        manifest.validate_for(self.client.limits(), reference.as_str())?;
+        let manifest = from_str::<OciArtifactManifest>(raw.body()).context(oci_error::Json2)?;
+        manifest
+            .validate_for(self.client.limits(), reference.as_str())
+            .attach()?;
         Ok(Some(FetchedOciArtifact { manifest, raw }))
     }
 
@@ -518,17 +573,19 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             }
             actual = self
                 .get_with_digest(tag)
-                .await?
+                .await
+                .attach()?
                 .map(RawManifest::into_digest);
             if actual.as_ref() == Some(expected) {
                 return Ok(());
             }
         }
-        Err(OciError::IndexNotVisible {
+        oci_error::IndexNotVisible2 {
             tag: tag.clone(),
             expected: expected.clone(),
             actual,
-        })
+        }
+        .fail()
     }
 
     pub(super) async fn put(
@@ -536,7 +593,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         tag: &OciTag,
         manifest: &ManifestUpload,
     ) -> Result<(), OciError> {
-        match self.push(tag, manifest, false).await? {
+        match self.push(tag, manifest, false).await.attach()? {
             true => Ok(()),
             false => unreachable!("无条件写入不能返回创建冲突"),
         }
@@ -548,7 +605,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         tag: &OciTag,
         manifest: &ManifestUpload,
     ) -> Result<bool, OciError> {
-        self.push(tag, manifest, true).await
+        self.push(tag, manifest, true).await.attach()
     }
 
     async fn push(
@@ -559,19 +616,21 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
     ) -> Result<bool, OciError> {
         upload
             .image
-            .validate_for(self.client.limits(), tag.as_str())?;
+            .validate_for(self.client.limits(), tag.as_str())
+            .attach()?;
         let manifest = upload.raw.body();
         let limit = self.client.limits().max_manifest_bytes();
         let actual = widen(manifest.len());
         if actual > limit {
-            return Err(OciError::SizeLimitExceeded {
+            return oci_error::SizeLimitExceeded2 {
                 target: tag.to_string(),
                 limit,
                 actual,
-            });
+            }
+            .fail();
         }
         if !create_only {
-            self.client.blobs().ensure_empty_config().await?;
+            self.client.blobs().ensure_empty_config().await.attach()?;
         }
         let url = manifest_url(self.client.endpoint(), self.client.repo(), tag.into());
         let mut headers = self.client.get_auth_headers().await;
@@ -590,7 +649,8 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                 Bytes::copy_from_slice(manifest.as_bytes()),
                 Write::PushManifest,
             )
-            .await?;
+            .await
+            .attach()?;
         if matches!(
             status,
             StatusCode::OK | StatusCode::CREATED | StatusCode::ACCEPTED
@@ -606,7 +666,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         {
             Ok(false)
         } else {
-            Err(OciError::ManifestPushFailed(status))
+            oci_error::ManifestPushFailed2 { status }.fail()
         }
     }
 

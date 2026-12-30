@@ -1,9 +1,11 @@
 #[cfg(feature = "test-ghcr")]
 use crate::fixtures;
+use error2::prelude::*;
+use nixcache_ghcr::error::oci_error;
 
 use clap::Args;
 use nixcache_core::Repository;
-use nixcache_ghcr::{OciError, RegistryCredentials, canonical_repository};
+use nixcache_ghcr::{RegistryCredentials, canonical_repository};
 
 #[cfg(not(feature = "test-ghcr"))]
 use nixcache_ghcr::GHCR_HOST;
@@ -18,7 +20,7 @@ pub struct OciTargetArgs {
 
 impl OciTargetArgs {
     pub(crate) fn from_target(target: Option<&Repository>) -> Result<Self, CliError> {
-        let raw = target.ok_or(OciError::InvalidRepository)?;
+        let raw = target.context(oci_error::InvalidRepository2)?;
         Ok(Self { repo: raw.clone() })
     }
 

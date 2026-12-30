@@ -1,4 +1,5 @@
 //! 系统凭据只交给当前用户的代理。Nix 使用独立的短期本地口令。
+use error2::prelude::*;
 use nixcache_core::Repository;
 use std::{
     env, fs,
@@ -222,7 +223,8 @@ pub async fn authenticate(args: AuthArgs, ctx: &Inputs) -> Result<(), ProxyError
         secrets.credentials(),
         false,
         ctx.transport(),
-    )?;
+    )
+    .attach()?;
     LiveIndex::open(oci, key, None).await?;
     if login {
         credentials::save(GHCR, &repo, secrets.pat.as_bytes()).map_err(ProxyError::Credentials)?;

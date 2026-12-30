@@ -1,6 +1,8 @@
 use bytes::Bytes;
+use error2::prelude::*;
 use http::{HeaderMap, StatusCode};
-use nixcache_ghcr::{BearerChallenge, MockResponse, MockRouterTransport, OciClient, OciError};
+use nixcache_ghcr::error::oci_error;
+use nixcache_ghcr::{BearerChallenge, MockResponse, MockRouterTransport, OciClient};
 use nixcache_ghcr::{ContentDigest, RegistryCredentials, canonical_repository};
 
 #[test]
@@ -62,20 +64,33 @@ async fn token_exchange_failure_is_visible() {
 
 #[test]
 fn oci_error_display_includes_status_and_target() {
-    assert!(format!("{}", OciError::BlobUploadFailed(StatusCode::BAD_REQUEST)).contains("400"));
     assert!(
         format!(
             "{}",
-            OciError::BlobDownloadFailed(StatusCode::INTERNAL_SERVER_ERROR)
+            oci_error::BlobUploadFailed2 {
+                status: StatusCode::BAD_REQUEST
+            }
+            .build()
+        )
+        .contains("400")
+    );
+    assert!(
+        format!(
+            "{}",
+            oci_error::BlobDownloadFailed2 {
+                status: StatusCode::INTERNAL_SERVER_ERROR
+            }
+            .build()
         )
         .contains("500")
     );
     assert_eq!(
         format!(
             "{}",
-            OciError::BlobNotFound {
+            oci_error::BlobNotFound2 {
                 digest: ContentDigest::from_bytes(b"test")
             }
+            .build()
         ),
         format!(
             "Target blob '{}' not found on registry",

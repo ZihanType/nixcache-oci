@@ -130,7 +130,7 @@ impl Staged {
 impl TryFrom<PreparedWire> for Prepared {
     type Error = BuilderError;
     fn try_from(wire: PreparedWire) -> Result<Self, Self::Error> {
-        let staged = Staged::try_new(wire.previous, PreparedIndex::parse(wire.body)?)?;
+        let staged = Staged::try_new(wire.previous, PreparedIndex::parse(wire.body).attach()?)?;
         if staged.digest() != &wire.digest || staged.frozen_at != wire.frozen_at {
             return Err(ProductionError::PlanManifest.into());
         }
@@ -248,7 +248,8 @@ impl Production {
         let indexes = oci.indexes();
         let (manifest, digest) = indexes
             .get_image_manifest(reference)
-            .await?
+            .await
+            .attach()?
             .ok_or(BuilderError::Production(ProductionError::MissingSnapshot))?;
         let (root, entries, ledger) = read_contents(oci, &manifest, reference, Some(key)).await?;
         let mut ledger = ledger.into_draft();
@@ -498,13 +499,14 @@ impl ProductionDraft {
         let ledger = oci
             .retention()
             .write_ledger(&ledger.finish().attach()?)
-            .await?;
+            .await
+            .attach()?;
         let index = if dirty.is_empty() {
             // 纯续期保留根和分片原始描述符。
-            oci.indexes().renew(&manifest, &ledger, now)?
+            oci.indexes().renew(&manifest, &ledger, now).attach()?
         } else {
             write_shards(oci, &mut root, entries, dirty, key, now).await?;
-            oci.indexes().prepare(&root, &ledger, now).await?
+            oci.indexes().prepare(&root, &ledger, now).await.attach()?
         };
         Staged::try_new(digest, index)
     }
@@ -535,7 +537,7 @@ pub(crate) async fn write_shards<T: OciTransport + Clone>(
         .map(|(id, entries)| async move {
             let payload = ShardDataPayload::with_entries(id, entries).attach()?;
             let (digest, compressed, uncompressed) =
-                oci.indexes().push_shard_data(&payload).await?;
+                oci.indexes().push_shard_data(&payload).await.attach()?;
             Ok::<_, BuilderError>(
                 ShardDescriptor::new(
                     payload.shard_id,
@@ -564,11 +566,11 @@ impl Staged {
         oci: &OciClient<T>,
     ) -> Result<(), BuilderError> {
         check_scheduling(oci).await?;
-        let current = oci.manifests().get_with_digest(&INDEX_TAG).await?;
+        let current = oci.manifests().get_with_digest(&INDEX_TAG).await.attach()?;
         if current.is_none_or(|actual| actual.digest() != &self.previous) {
             return Err(BuilderError::Production(ProductionError::ConcurrentCommit));
         }
-        oci.indexes().commit_prepared(&self.index).await?;
+        oci.indexes().commit_prepared(&self.index).await.attach()?;
         Ok(())
     }
 }
@@ -583,7 +585,8 @@ pub(crate) async fn read_contents<T: OciTransport + Clone>(
     let root = oci
         .indexes()
         .decode_root_manifest(manifest, reference)
-        .await?;
+        .await
+        .attach()?;
     if key.is_none() && (root.public_key.is_some() || root.total_entries().attach()? != 0) {
         return Err(BuilderError::Production(ProductionError::MissingKey));
     }
@@ -596,7 +599,8 @@ pub(crate) async fn read_contents<T: OciTransport + Clone>(
     let ledger = oci
         .retention()
         .read_ledger(manifest)
-        .await?
+        .await
+        .attach()?
         .ok_or(BuilderError::Production(ProductionError::MissingLedger))?;
     for proof in ledger.missing_content.values() {
         let key = key.ok_or(BuilderError::Production(ProductionError::MissingArchiveKey))?;
@@ -611,9 +615,9 @@ pub(crate) async fn read_contents<T: OciTransport + Clone>(
         .cloned()
         .collect::<Vec<_>>();
     let mut shards = stream::iter(nonempty)
-        .map(|shard| async move { oci.indexes().get_shard_data(&shard).await })
+        .map(|shard| async move { oci.indexes().get_shard_data(&shard).await.attach() })
         .buffer_unordered(CONCURRENCY);
-    while let Some(payload) = shards.try_next().await? {
+    while let Some(payload) = shards.try_next().await.attach()? {
         for (hash, entry) in payload.into_entries() {
             let key = key.ok_or(BuilderError::Production(ProductionError::MissingShardKey))?;
             verify_entry(oci, &hash, &entry, key)?;
@@ -638,7 +642,8 @@ async fn present<T: OciTransport + Clone>(
     Ok(oci
         .paths()
         .present(hash, &entry.nar_digest, &proof.digest, key)
-        .await?)
+        .await
+        .attach()?)
 }
 
 fn verify_entry<T: OciTransport + Clone>(
@@ -647,7 +652,7 @@ fn verify_entry<T: OciTransport + Clone>(
     entry: &IndexEntry,
     key: &PublicKey,
 ) -> Result<(), BuilderError> {
-    if oci.paths().verify(entry, key)? != *hash {
+    if oci.paths().verify(entry, key).attach()? != *hash {
         return Err(BuilderError::Production(ProductionError::EntryIdentity));
     }
     Ok(())

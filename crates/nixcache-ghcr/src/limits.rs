@@ -1,3 +1,4 @@
+use error2::prelude::*;
 use nixcache_core::widen;
 use std::{
     fmt,
@@ -6,7 +7,6 @@ use std::{
 use tokio::sync::Semaphore;
 
 use nixcache_core::{IndexValidationLimits, NUM_SHARDS};
-use thiserror::Error;
 
 /// OCI 远端读取的资源上限。
 ///
@@ -53,39 +53,45 @@ impl fmt::Display for ReadLimit {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error2)]
+#[error2(module, vis(pub))]
 pub enum ReadLimitsError {
-    #[error("OCI read limit '{field}' must be greater than zero")]
-    Zero { field: ReadLimit },
-    #[error("OCI read limit '{field}' ({value}) cannot be represented on this platform")]
+    #[error2(display("OCI read limit '{field}' must be greater than zero"))]
+    Zero {
+        field: ReadLimit,
+        backtrace: Backtrace,
+    },
+    #[error2(display("OCI read limit '{field}' ({value}) cannot be represented on this platform"))]
     NotRepresentable {
         field: ReadLimit,
         value: u64,
-        #[source]
         source: TryFromIntError,
+        backtrace: Backtrace,
     },
-    #[error("并发读取数 {requested} 超过信号量容量 {maximum}")]
-    ParallelCapacity { requested: usize, maximum: usize },
+    #[error2(display("并发读取数 {requested} 超过信号量容量 {maximum}"))]
+    ParallelCapacity {
+        requested: usize,
+        maximum: usize,
+        backtrace: Backtrace,
+    },
 }
 
 fn memory_limit(field: ReadLimit, value: u64) -> Result<NonZeroUsize, ReadLimitsError> {
-    let size = usize::try_from(value).map_err(|source| ReadLimitsError::NotRepresentable {
-        field,
-        value,
-        source,
-    })?;
-    let size = NonZeroUsize::new(size).ok_or(ReadLimitsError::Zero { field })?;
+    let size =
+        usize::try_from(value).context(read_limits_error::NotRepresentable2 { field, value })?;
+    let size = NonZeroUsize::new(size).context(read_limits_error::Zero2 { field })?;
     if field == ReadLimit::ParallelReads && size.get() > Semaphore::MAX_PERMITS {
-        return Err(ReadLimitsError::ParallelCapacity {
+        return read_limits_error::ParallelCapacity2 {
             requested: size.get(),
             maximum: Semaphore::MAX_PERMITS,
-        });
+        }
+        .fail();
     }
     Ok(size)
 }
 
 fn streamed_limit(value: u64) -> Result<NonZeroU64, ReadLimitsError> {
-    NonZeroU64::new(value).ok_or(ReadLimitsError::Zero {
+    NonZeroU64::new(value).context(read_limits_error::Zero2 {
         field: ReadLimit::StreamedBlobBytes,
     })
 }
@@ -122,23 +128,29 @@ impl OciReadLimits {
         max_parallel_reads: u64,
     ) -> Result<Self, ReadLimitsError> {
         Ok(Self {
-            max_manifest_bytes: memory_limit(ReadLimit::ManifestBytes, max_manifest_bytes)?,
+            max_manifest_bytes: memory_limit(ReadLimit::ManifestBytes, max_manifest_bytes)
+                .attach()?,
             max_buffered_blob_bytes: memory_limit(
                 ReadLimit::BufferedBlobBytes,
                 max_buffered_blob_bytes,
-            )?,
-            max_streamed_blob_bytes: streamed_limit(max_streamed_blob_bytes)?,
+            )
+            .attach()?,
+            max_streamed_blob_bytes: streamed_limit(max_streamed_blob_bytes).attach()?,
             max_index_uncompressed_bytes: memory_limit(
                 ReadLimit::IndexUncompressedBytes,
                 max_index_uncompressed_bytes,
-            )?,
+            )
+            .attach()?,
             max_image_index_descriptors: memory_limit(
                 ReadLimit::ImageIndexDescriptors,
                 max_image_index_descriptors,
-            )?,
-            max_manifest_layers: memory_limit(ReadLimit::ManifestLayers, max_manifest_layers)?,
-            max_shard_entries: memory_limit(ReadLimit::ShardEntries, max_shard_entries)?,
-            max_parallel_reads: memory_limit(ReadLimit::ParallelReads, max_parallel_reads)?,
+            )
+            .attach()?,
+            max_manifest_layers: memory_limit(ReadLimit::ManifestLayers, max_manifest_layers)
+                .attach()?,
+            max_shard_entries: memory_limit(ReadLimit::ShardEntries, max_shard_entries).attach()?,
+            max_parallel_reads: memory_limit(ReadLimit::ParallelReads, max_parallel_reads)
+                .attach()?,
         })
     }
 
@@ -147,7 +159,7 @@ impl OciReadLimits {
     }
 
     pub fn with_max_manifest_bytes(mut self, value: u64) -> Result<Self, ReadLimitsError> {
-        self.max_manifest_bytes = memory_limit(ReadLimit::ManifestBytes, value)?;
+        self.max_manifest_bytes = memory_limit(ReadLimit::ManifestBytes, value).attach()?;
         Ok(self)
     }
 
@@ -156,7 +168,8 @@ impl OciReadLimits {
     }
 
     pub fn with_max_buffered_blob_bytes(mut self, value: u64) -> Result<Self, ReadLimitsError> {
-        self.max_buffered_blob_bytes = memory_limit(ReadLimit::BufferedBlobBytes, value)?;
+        self.max_buffered_blob_bytes =
+            memory_limit(ReadLimit::BufferedBlobBytes, value).attach()?;
         Ok(self)
     }
 
@@ -165,7 +178,7 @@ impl OciReadLimits {
     }
 
     pub fn with_max_streamed_blob_bytes(mut self, value: u64) -> Result<Self, ReadLimitsError> {
-        self.max_streamed_blob_bytes = streamed_limit(value)?;
+        self.max_streamed_blob_bytes = streamed_limit(value).attach()?;
         Ok(self)
     }
 
@@ -177,7 +190,8 @@ impl OciReadLimits {
         mut self,
         value: u64,
     ) -> Result<Self, ReadLimitsError> {
-        self.max_index_uncompressed_bytes = memory_limit(ReadLimit::IndexUncompressedBytes, value)?;
+        self.max_index_uncompressed_bytes =
+            memory_limit(ReadLimit::IndexUncompressedBytes, value).attach()?;
         Ok(self)
     }
 
@@ -186,7 +200,8 @@ impl OciReadLimits {
     }
 
     pub fn with_max_image_index_descriptors(mut self, value: u64) -> Result<Self, ReadLimitsError> {
-        self.max_image_index_descriptors = memory_limit(ReadLimit::ImageIndexDescriptors, value)?;
+        self.max_image_index_descriptors =
+            memory_limit(ReadLimit::ImageIndexDescriptors, value).attach()?;
         Ok(self)
     }
 
@@ -195,7 +210,7 @@ impl OciReadLimits {
     }
 
     pub fn with_max_manifest_layers(mut self, value: u64) -> Result<Self, ReadLimitsError> {
-        self.max_manifest_layers = memory_limit(ReadLimit::ManifestLayers, value)?;
+        self.max_manifest_layers = memory_limit(ReadLimit::ManifestLayers, value).attach()?;
         Ok(self)
     }
 
@@ -204,7 +219,7 @@ impl OciReadLimits {
     }
 
     pub fn with_max_shard_entries(mut self, value: u64) -> Result<Self, ReadLimitsError> {
-        self.max_shard_entries = memory_limit(ReadLimit::ShardEntries, value)?;
+        self.max_shard_entries = memory_limit(ReadLimit::ShardEntries, value).attach()?;
         Ok(self)
     }
 
@@ -213,7 +228,7 @@ impl OciReadLimits {
     }
 
     pub fn with_max_parallel_reads(mut self, value: u64) -> Result<Self, ReadLimitsError> {
-        self.max_parallel_reads = memory_limit(ReadLimit::ParallelReads, value)?;
+        self.max_parallel_reads = memory_limit(ReadLimit::ParallelReads, value).attach()?;
         Ok(self)
     }
 }
@@ -254,12 +269,9 @@ mod tests {
             .unwrap();
         assert_eq!(limits.max_parallel_reads(), capacity);
         let excess = limits.with_max_parallel_reads(widen(capacity).checked_add(1).unwrap());
-        assert_eq!(
-            excess.unwrap_err(),
-            ReadLimitsError::ParallelCapacity {
-                requested: capacity.checked_add(1).unwrap(),
-                maximum: capacity
-            }
+        assert!(
+            matches!(excess, Err(ReadLimitsError::ParallelCapacity { requested, maximum, .. })
+            if requested == capacity.checked_add(1).unwrap() && maximum == capacity)
         );
     }
 
@@ -268,11 +280,12 @@ mod tests {
         let error = OciReadLimits::default()
             .with_max_parallel_reads(0)
             .expect_err("zero concurrency must not be accepted");
-        assert_eq!(
+        assert!(matches!(
             error,
             ReadLimitsError::Zero {
-                field: ReadLimit::ParallelReads
+                field: ReadLimit::ParallelReads,
+                ..
             }
-        );
+        ));
     }
 }

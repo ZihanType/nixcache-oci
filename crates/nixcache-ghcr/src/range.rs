@@ -1,12 +1,13 @@
+use crate::error::oci_error;
 // 只转发单段范围和相关的条件请求头。认证头由注册表客户端重新生成。
-use crate::error::DescriptorError;
+use crate::error::descriptor_error;
 use crate::{OciError, parse_content_length};
+use error2::prelude::*;
 use http::{
     HeaderMap,
     header::{CONTENT_RANGE, HeaderName, IF_RANGE, RANGE, ToStrError},
 };
 use std::num::ParseIntError;
-use thiserror::Error;
 
 pub fn range_headers(request: &HeaderMap) -> HeaderMap {
     let mut headers = HeaderMap::new();
@@ -18,43 +19,57 @@ pub fn range_headers(request: &HeaderMap) -> HeaderMap {
     headers
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error2)]
+#[error2(module, vis(pub))]
 pub enum RangeHeaderError {
-    #[error("缺少头字段")]
-    Missing,
-    #[error("重复头字段")]
-    Duplicate,
-    #[error("头字段不是可读文本")]
-    Unreadable(#[source] ToStrError),
-    #[error("仅支持单段无符号字节范围")]
-    Syntax,
-    #[error("偏移量无效")]
-    Offset(#[source] ParseIntError),
+    #[error2(display("缺少头字段"))]
+    Missing { backtrace: Backtrace },
+    #[error2(display("重复头字段"))]
+    Duplicate { backtrace: Backtrace },
+    #[error2(display("头字段不是可读文本"))]
+    Unreadable {
+        source: ToStrError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("仅支持单段无符号字节范围"))]
+    Syntax { backtrace: Backtrace },
+    #[error2(display("偏移量无效"))]
+    Offset {
+        source: ParseIntError,
+        backtrace: Backtrace,
+    },
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error2)]
+#[error2(module, vis(pub))]
 pub enum RangeError {
-    #[error("Range 无效：{0}")]
-    Request(#[source] RangeHeaderError),
-    #[error("Content-Range 无效：{0}")]
-    Response(#[source] RangeHeaderError),
-    #[error("Content-Range 超出范围，收到 {start}-{end}/{total}")]
-    Bounds { start: u64, end: u64, total: u64 },
-    #[error("Content-Range 长度为 {expected}，收到 Content-Length {actual:?}")]
-    Length { expected: u64, actual: Option<u64> },
-    #[error("Range 要求 {expected_start}-{expected_end}，收到 Content-Range {start}-{end}")]
+    #[error2(display("Range 无效：{source}"))]
+    Request { source: RangeHeaderError },
+    #[error2(display("Content-Range 无效：{source}"))]
+    Response { source: RangeHeaderError },
+    #[error2(display("Content-Range 超出范围，收到 {start}-{end}/{total}"))]
+    Bounds {
+        start: u64,
+        end: u64,
+        total: u64,
+        backtrace: Backtrace,
+    },
+    #[error2(display("Content-Range 长度为 {expected}，收到 Content-Length {actual:?}"))]
+    Length {
+        expected: u64,
+        actual: Option<u64>,
+        backtrace: Backtrace,
+    },
+    #[error2(display(
+        "Range 要求 {expected_start}-{expected_end}，收到 Content-Range {start}-{end}"
+    ))]
     Window {
         expected_start: u64,
         expected_end: u64,
         start: u64,
         end: u64,
+        backtrace: Backtrace,
     },
-}
-
-impl From<RangeError> for OciError {
-    fn from(source: RangeError) -> Self {
-        DescriptorError::Range(source).into()
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -75,44 +90,50 @@ impl PartialRange {
 
 fn header(headers: &HeaderMap, name: HeaderName) -> Result<&str, RangeHeaderError> {
     let mut values = headers.get_all(name).iter();
-    let first = values.next().ok_or(RangeHeaderError::Missing)?;
+    let first = values.next().context(range_header_error::Missing2)?;
     if values.next().is_some() {
-        return Err(RangeHeaderError::Duplicate);
+        return range_header_error::Duplicate2.fail();
     }
-    first.to_str().map_err(RangeHeaderError::Unreadable)
+    first.to_str().context(range_header_error::Unreadable2)
 }
 
 fn offset(raw: &str) -> Result<u64, RangeHeaderError> {
     if raw.starts_with('+') {
-        return Err(RangeHeaderError::Syntax);
+        return range_header_error::Syntax2.fail();
     }
-    raw.parse().map_err(RangeHeaderError::Offset)
+    raw.parse().context(range_header_error::Offset2)
 }
 
 fn response_span(headers: &HeaderMap) -> Result<(u64, u64, u64), RangeHeaderError> {
-    let (span, total) = header(headers, CONTENT_RANGE)?
+    let (span, total) = header(headers, CONTENT_RANGE)
+        .attach()?
         .strip_prefix("bytes ")
         .and_then(|s| s.split_once('/'))
-        .ok_or(RangeHeaderError::Syntax)?;
-    let (start, end) = span.split_once('-').ok_or(RangeHeaderError::Syntax)?;
-    Ok((offset(start)?, offset(end)?, offset(total)?))
+        .context(range_header_error::Syntax2)?;
+    let (start, end) = span.split_once('-').context(range_header_error::Syntax2)?;
+    Ok((
+        offset(start).attach()?,
+        offset(end).attach()?,
+        offset(total).attach()?,
+    ))
 }
 
 fn requested_span(headers: &HeaderMap, total: u64) -> Result<(u64, u64), RangeHeaderError> {
-    let (left, right) = header(headers, RANGE)?
+    let (left, right) = header(headers, RANGE)
+        .attach()?
         .strip_prefix("bytes=")
         .and_then(|s| s.split_once('-'))
-        .ok_or(RangeHeaderError::Syntax)?;
-    let last = total.checked_sub(1).ok_or(RangeHeaderError::Syntax)?;
+        .context(range_header_error::Syntax2)?;
+    let last = total.checked_sub(1).context(range_header_error::Syntax2)?;
     if left.is_empty() {
-        return Ok((total.saturating_sub(offset(right)?), last));
+        return Ok((total.saturating_sub(offset(right).attach()?), last));
     }
     let end = if right.is_empty() {
         last
     } else {
-        offset(right)?.min(last)
+        offset(right).attach()?.min(last)
     };
-    Ok((offset(left)?, end))
+    Ok((offset(left).attach()?, end))
 }
 
 /// 只接受与请求窗口和声明长度完全一致的 206。
@@ -120,33 +141,47 @@ pub fn validate_partial(
     request: &HeaderMap,
     response: &HeaderMap,
 ) -> Result<PartialRange, OciError> {
-    let (start, end, total) = response_span(response).map_err(RangeError::Response)?;
+    let (start, end, total) = response_span(response)
+        .context(range_error::Response2)
+        .context(descriptor_error::Range2)
+        .context(oci_error::InvalidDescriptor2)?;
     if start > end || end >= total {
-        return Err(RangeError::Bounds { start, end, total }.into());
+        return Err(range_error::Bounds2 { start, end, total }
+            .build()
+            .context(descriptor_error::Range2)
+            .context(oci_error::InvalidDescriptor2));
     }
     // end < total，因此 total 非零且 length 不会溢出。
     let length = end
         .checked_sub(start)
         .and_then(|span| span.checked_add(1))
-        .ok_or(RangeError::Bounds { start, end, total })?;
-    let actual = parse_content_length(response)?;
+        .context(range_error::Bounds2 { start, end, total })
+        .context(descriptor_error::Range2)
+        .context(oci_error::InvalidDescriptor2)?;
+    let actual = parse_content_length(response).context(oci_error::Transport2)?;
     if actual != Some(length) {
-        return Err(RangeError::Length {
+        return Err(range_error::Length2 {
             expected: length,
             actual,
         }
-        .into());
+        .build()
+        .context(descriptor_error::Range2)
+        .context(oci_error::InvalidDescriptor2));
     }
-    let (expected_start, expected_end) =
-        requested_span(request, total).map_err(RangeError::Request)?;
+    let (expected_start, expected_end) = requested_span(request, total)
+        .context(range_error::Request2)
+        .context(descriptor_error::Range2)
+        .context(oci_error::InvalidDescriptor2)?;
     if (start, end) != (expected_start, expected_end) {
-        return Err(RangeError::Window {
+        return Err(range_error::Window2 {
             expected_start,
             expected_end,
             start,
             end,
         }
-        .into());
+        .build()
+        .context(descriptor_error::Range2)
+        .context(oci_error::InvalidDescriptor2));
     }
     Ok(PartialRange { total, length })
 }
@@ -154,6 +189,7 @@ pub fn validate_partial(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::DescriptorError;
     #[test]
     fn range_failure_identifies_the_unreadable_header_and_duplicate() {
         use http::HeaderValue;
@@ -163,27 +199,46 @@ mod tests {
         resp.insert(CONTENT_RANGE, HeaderValue::from_bytes(&[0xff]).unwrap());
         assert!(matches!(
             validate_partial(&req, &resp),
-            Err(OciError::InvalidDescriptor(DescriptorError::Range(
-                RangeError::Response(RangeHeaderError::Unreadable(_))
-            )))
+            Err(OciError::InvalidDescriptor {
+                source: DescriptorError::Range {
+                    source: RangeError::Response {
+                        source: RangeHeaderError::Unreadable { .. },
+                        ..
+                    },
+                    ..
+                },
+                ..
+            })
         ));
         resp.insert(CONTENT_RANGE, "bytes 0-2/3".parse().unwrap());
         assert!(matches!(
             validate_partial(&req, &resp),
-            Err(OciError::InvalidDescriptor(DescriptorError::Range(
-                RangeError::Length {
-                    expected: 3,
-                    actual: None
-                }
-            )))
+            Err(OciError::InvalidDescriptor {
+                source: DescriptorError::Range {
+                    source: RangeError::Length {
+                        expected: 3,
+                        actual: None,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            })
         ));
         resp.insert("Content-Length", "3".parse().unwrap());
         req.append(RANGE, "bytes=0-2".parse().unwrap());
         assert!(matches!(
             validate_partial(&req, &resp),
-            Err(OciError::InvalidDescriptor(DescriptorError::Range(
-                RangeError::Request(RangeHeaderError::Duplicate)
-            )))
+            Err(OciError::InvalidDescriptor {
+                source: DescriptorError::Range {
+                    source: RangeError::Request {
+                        source: RangeHeaderError::Duplicate { .. },
+                        ..
+                    },
+                    ..
+                },
+                ..
+            })
         ));
     }
 

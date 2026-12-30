@@ -1,7 +1,9 @@
 use bytes::Bytes;
+use error2::prelude::*;
 use futures_util::StreamExt;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use nixcache_core::widen;
+use nixcache_ghcr::error::transport_error;
 use nixcache_ghcr::{
     ContentDigest, HashingStream, MockResponse, MockRouterTransport, OciClient, OciError,
     OciReadLimits, StreamHashStatus, TransportError,
@@ -11,6 +13,7 @@ use nixcache_ghcr::{
     error::{DescriptorError, DigestHeaderError},
     range::RangeError,
 };
+use std::io::Error as IoError;
 use std::io::ErrorKind;
 
 #[tokio::test]
@@ -93,7 +96,7 @@ async fn incomplete_stream_never_exposes_digest_and_drop_marks_it_aborted() {
 async fn stream_hash_state_never_exposes_digest_after_input_error_or_later_eof() {
     let input = futures_util::stream::iter(vec![
         Ok::<Bytes, TransportError>(Bytes::from_static(b"partial")),
-        Err(TransportError::Io(ErrorKind::ConnectionReset.into())),
+        Err(IoError::from(ErrorKind::ConnectionReset).context(transport_error::Io2)),
     ]);
     let (mut stream, state) = HashingStream::new(input);
     assert_eq!(
@@ -243,7 +246,7 @@ async fn incomplete_stream_is_never_sent_and_failed_put_aborts_its_session() {
     .unwrap();
     let stream = Box::pin(futures_util::stream::iter([
         Ok(Bytes::from_static(b"partial")),
-        Err(TransportError::Io(ErrorKind::Interrupted.into())),
+        Err(IoError::from(ErrorKind::Interrupted).context(transport_error::Io2)),
     ]));
     assert!(client.blobs().push_stream(stream).await.is_err());
     assert!(transport.request_urls.is_empty());
@@ -323,12 +326,17 @@ async fn partial_body_is_bounded_by_the_archive_and_checked_at_eof() {
     response("bytes 0-2/6", "2", b"ab");
     assert!(matches!(
         blobs.stream_range(&digest, &request).await,
-        Err(OciError::InvalidDescriptor(DescriptorError::Range(
-            RangeError::Length {
-                expected: 3,
-                actual: Some(2)
-            }
-        )))
+        Err(OciError::InvalidDescriptor {
+            source: DescriptorError::Range {
+                source: RangeError::Length {
+                    expected: 3,
+                    actual: Some(2),
+                    ..
+                },
+                ..
+            },
+            ..
+        })
     ));
     response("bytes 0-2/7", "3", b"abc");
     assert!(matches!(
@@ -375,13 +383,13 @@ async fn unreadable_header_invalid_digest_and_wrong_digest_are_distinct_at_strea
             assert!(matches!(
                 err,
                 OciError::InvalidDigestHeader {
-                    source: DigestHeaderError::Unreadable(_),
+                    source: DigestHeaderError::Unreadable { .. },
                     ..
                 }
             ));
         } else if header == "<invalid UTF-8>" {
             assert!(
-                matches!(err, OciError::InvalidDigestHeader{source:DigestHeaderError::Syntax(source),..} if source.raw()=="<invalid UTF-8>")
+                matches!(err, OciError::InvalidDigestHeader{source:DigestHeaderError::Syntax { source, .. },..} if source.raw()=="<invalid UTF-8>")
             );
         } else {
             assert!(
@@ -422,19 +430,28 @@ async fn rejected_upload_locations_do_not_send_a_put() {
     upload(headers.clone());
     assert!(matches!(
         blobs.push_bytes(content.clone()).await,
-        Err(OciError::UploadLocation(UploadLocationError::Missing))
+        Err(OciError::UploadLocation {
+            source: UploadLocationError::Missing { .. },
+            ..
+        })
     ));
     headers.insert("Location", HeaderValue::from_bytes(&[0xff]).unwrap());
     upload(headers.clone());
     assert!(matches!(
         blobs.push_bytes(content.clone()).await,
-        Err(OciError::UploadLocation(UploadLocationError::Unreadable(_)))
+        Err(OciError::UploadLocation {
+            source: UploadLocationError::Unreadable { .. },
+            ..
+        })
     ));
     headers.append("Location", HeaderValue::from_static("/upload/123"));
     upload(headers);
     assert!(matches!(
         blobs.push_bytes(content).await,
-        Err(OciError::UploadLocation(UploadLocationError::Duplicate))
+        Err(OciError::UploadLocation {
+            source: UploadLocationError::Duplicate { .. },
+            ..
+        })
     ));
     assert!(transport.put_requests.is_empty());
 }

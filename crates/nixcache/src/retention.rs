@@ -96,11 +96,12 @@ impl Display for VerificationFailures {
 
 pub async fn run_retained_gc(args: &GcArgs, ctx: &Inputs) -> Result<(), BuilderError> {
     let (repo, registry, credentials) = args.oci.authenticated(&args.auth)?;
-    let oci = create_tokio_reqwest_client(&registry, &repo, credentials, true, ctx.transport())?;
+    let oci = create_tokio_reqwest_client(&registry, &repo, credentials, true, ctx.transport())
+        .attach()?;
     let (policy, dry_run) = match &args.operation {
         GcOperation::CheckPermissions => {
             check_scheduling(&oci).await?;
-            oci.retention().check_delete_permission().await?;
+            oci.retention().check_delete_permission().await.attach()?;
             return Ok(());
         }
         GcOperation::DryRun(policy) => (policy, true),
@@ -156,7 +157,7 @@ async fn retained_gc(
     let versions = progress
         .wait(
             "枚举缓存包版本",
-            inventory(&oci, &oci.github()?, production.digest()),
+            inventory(&oci, &oci.github().attach()?, production.digest()),
         )
         .await?;
     let ledger = &mut production.ledger;
@@ -312,7 +313,7 @@ async fn inventory(
 ) -> Result<Versions, BuilderError> {
     let mut versions = BTreeMap::new();
     let mut current = false;
-    for version in api.verified_versions().await? {
+    for version in api.verified_versions().await.attach()? {
         if version.tags().iter().any(|tag| tag == &TAG) {
             current = ContentDigest::from(version.digest()) == *digest;
         }
@@ -322,7 +323,8 @@ async fn inventory(
         || oci
             .manifests()
             .get_with_digest(&TAG)
-            .await?
+            .await
+            .attach()?
             .is_none_or(|raw| raw.digest() != digest)
     {
         return Err(RetentionError::VersionMismatch(digest.clone()).into());
@@ -373,10 +375,12 @@ async fn candidates(
         {
             continue;
         }
-        let entry = match oci.paths().read(tag, key).await {
+        let entry = match oci.paths().read(tag, key).await.attach() {
             Ok(Some(entry)) => entry,
             Ok(None) => return Err(RetentionError::MissingTag(tag.clone()).into()),
-            Err(OciError::InvalidDescriptor(_) | OciError::Core(_) | OciError::Json(_)) => {
+            Err(
+                OciError::InvalidDescriptor { .. } | OciError::Core { .. } | OciError::Json { .. },
+            ) => {
                 continue;
             }
             Err(error) => return Err(error.into()),
@@ -484,7 +488,7 @@ impl Plan {
             let deletion = async {
                 let mut removed = Vec::new();
                 check_scheduling(oci).await?;
-                let api = oci.github()?;
+                let api = oci.github().attach()?;
                 let versions = inventory(oci, &api, production.digest()).await?;
                 let mut requests = 0usize;
                 for (digest, id, candidate) in self.paths[..n]
@@ -511,7 +515,8 @@ impl Plan {
                                 || oci
                                     .paths()
                                     .read(tag, key)
-                                    .await?
+                                    .await
+                                    .attach()?
                                     .and_then(|e| e.manifest.clone())
                                     .is_none_or(|m| m.digest != *digest)
                             {
@@ -527,14 +532,18 @@ impl Plan {
                         if oci
                             .manifests()
                             .get_with_digest(&TAG)
-                            .await?
+                            .await
+                            .attach()?
                             .is_none_or(|raw| raw.digest() != production.digest())
                         {
                             return Err(BuilderError::Retention(
                                 RetentionError::ChangedBeforeDelete(production.digest().clone()),
                             ));
                         }
-                        absent = !api.delete_verified_version(&versions[digest]).await?;
+                        absent = !api
+                            .delete_verified_version(&versions[digest])
+                            .await
+                            .attach()?;
                         requests = requests.checked_add(1).ok_or(RetentionError::Count)?;
                     }
                     let status = if absent {
@@ -582,6 +591,7 @@ impl Plan {
                         .manifests()
                         .exists_remote(&ContentDigest::from(digest))
                         .await
+                        .attach()
                     {
                         Ok(false) if !present => {}
                         Ok(_) => failures.push((digest.clone(), None)),

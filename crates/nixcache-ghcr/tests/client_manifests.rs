@@ -134,7 +134,10 @@ async fn raw_response_is_not_an_uploadable_image_or_index() {
     assert!(transport.put_requests.is_empty());
     assert!(matches!(
         client.manifests().write_initial_marker().await,
-        Err(OciError::ManifestPushFailed(StatusCode::FORBIDDEN))
+        Err(OciError::ManifestPushFailed {
+            status: StatusCode::FORBIDDEN,
+            ..
+        })
     ));
 }
 
@@ -158,25 +161,31 @@ fn image_index_checks_children_platforms_and_external_fields_at_construction() {
     );
     assert!(from_str::<OciImageIndex>(&raw.replacen('{', r#"{"x":1,"x":2,"#, 1)).is_err());
     assert!(
-        matches!(build_image_index(vec![child.clone(),child.clone()], "duplicate"), Err(OciError::InvalidDescriptor(DescriptorError::DuplicatePlatform(d))) if d == child.digest)
+        matches!(build_image_index(vec![child.clone(),child.clone()], "duplicate"), Err(OciError::InvalidDescriptor { source: DescriptorError::DuplicatePlatform { digest: d, .. }, .. }) if d == child.digest)
     );
     let mut conflict = child.clone();
     conflict.annotations =
         Some([("org.nixos.nixcache.system".into(), "aarch64-linux".into())].into());
     assert!(matches!(
         build_image_index(vec![conflict], "conflict"),
-        Err(OciError::InvalidDescriptor(DescriptorError::Conflict(_)))
+        Err(OciError::InvalidDescriptor {
+            source: DescriptorError::Conflict { .. },
+            ..
+        })
     ));
     let mut missing = child.clone();
     missing.platform = None;
     assert!(matches!(
         build_image_index(vec![missing], "missing"),
-        Err(OciError::InvalidDescriptor(DescriptorError::NoPlatform(_)))
+        Err(OciError::InvalidDescriptor {
+            source: DescriptorError::NoPlatform { .. },
+            ..
+        })
     ));
     let mut config = child.clone();
     config.media_type = Media::Config;
     assert!(
-        matches!(build_image_index(vec![config], "config"), Err(OciError::InvalidDescriptor(DescriptorError::ChildType(d))) if d==child.digest)
+        matches!(build_image_index(vec![config], "config"), Err(OciError::InvalidDescriptor { source: DescriptorError::ChildType { digest: d, .. }, .. }) if d==child.digest)
     );
 }
 
@@ -324,7 +333,7 @@ async fn get_manifest_with_digest_rejects_invalid_utf8() {
             .get_with_digest(&"invalid-utf8".parse::<OciTag>().unwrap())
             .await
             .unwrap_err(),
-        OciError::InvalidUtf8Manifest(_)
+        OciError::InvalidUtf8Manifest { .. }
     ));
 }
 
@@ -492,10 +501,10 @@ async fn rejected_path_tags_keep_the_failing_field_without_a_registry_read() {
         .parse()
         .unwrap();
     assert!(
-        matches!(path.read(&bad_hash,&key).await, Err(OciError::InvalidDescriptor(DescriptorError::TagHash{tag,..})) if tag==bad_hash)
+        matches!(path.read(&bad_hash,&key).await, Err(OciError::InvalidDescriptor { source: DescriptorError::TagHash{tag,..}, .. }) if tag==bad_hash)
     );
     assert!(
-        matches!(path.read(&bad_archive,&key).await, Err(OciError::InvalidDescriptor(DescriptorError::TagArchive{tag,..})) if tag==bad_archive)
+        matches!(path.read(&bad_archive,&key).await, Err(OciError::InvalidDescriptor { source: DescriptorError::TagArchive{tag,..}, .. }) if tag==bad_archive)
     );
     assert!(transport.request_urls.is_empty());
 }

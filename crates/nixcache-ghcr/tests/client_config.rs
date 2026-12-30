@@ -193,6 +193,6 @@ fn invalid_source_fails_before_opening_any_files() {
             config,
         )
     });
-    assert!(matches!(result, Err(OciError::InvalidRepository)));
+    assert!(matches!(result, Err(OciError::InvalidRepository { .. })));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }

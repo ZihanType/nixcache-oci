@@ -142,28 +142,31 @@ impl Failure {
     fn describe(&mut self, error: &OciError) {
         use OciError::*;
         match error {
-            Transport(e) => match e {
-                TransportError::RequestBudgetExhausted => {
+            Transport { source: e, .. } => match e {
+                TransportError::RequestBudgetExhausted { .. } => {
                     self.reason = Reason::Budget;
                     self.operation = Operation::Budget;
                     self.stage = Stage::Transport;
                 }
-                TransportError::HttpStatus { status, .. } => self.response(status.as_u16(), 3),
+                TransportError::HttpStatus { status, .. }
+                | TransportError::RequestStatus { status, .. } => self.response(status.as_u16(), 3),
                 TransportError::InvalidUri { .. } => self.stage = Stage::Redirect,
-                TransportError::Io(_)
+                TransportError::Io { .. }
                 | TransportError::ConnectionFailed { .. }
                 | TransportError::Timeout { .. }
                 | TransportError::LengthOverflow { .. }
-                | TransportError::ContentLength(_)
+                | TransportError::ContentLength { .. }
                 | TransportError::ResponseTooLarge { .. } => self.stage = Stage::Transport,
             },
-            BlobCheckFailed(s)
-            | BlobDownloadFailed(s)
-            | ManifestFetchFailed(s)
-            | BlobUploadFailed(s)
-            | ManifestPushFailed(s)
+            BlobCheckFailed { status: s, .. }
+            | BlobDownloadFailed { status: s, .. }
+            | ManifestFetchFailed { status: s, .. }
+            | BlobUploadFailed { status: s, .. }
+            | ManifestPushFailed { status: s, .. }
             | AuthenticationFailed { status: s, .. } => self.response(s.as_u16(), 1),
-            PackageRequest(failure) => self.response(failure.status().as_u16(), 1),
+            PackageRequest {
+                source: failure, ..
+            } => self.response(failure.status().as_u16(), 1),
             BlobNotFound { .. } => self.response(404, 1),
             InvalidDigestHeader { .. } => self.stage = Stage::Digest,
             DigestMismatch {
@@ -190,25 +193,25 @@ impl Failure {
                 self.expected = Some(expected.to_string());
                 self.actual = Some(actual.to_string());
             }
-            InvalidEndpoint(_)
-            | InvalidDescriptor(_)
+            InvalidEndpoint { .. }
+            | InvalidDescriptor { .. }
             | AuthChallengeInvalid { .. }
             | AuthenticationNotReplayable { .. }
             | DeletionVerificationFailed { .. }
             | PaginationFailed { .. }
-            | InvalidRegistry
-            | InvalidRepository
-            | PackageUnverified(_)
+            | InvalidRegistry { .. }
+            | InvalidRepository { .. }
+            | PackageUnverified { .. }
             | IndexNotVisible { .. }
-            | UploadDigestUnavailable
-            | UploadLocation(_)
-            | UnsupportedMediaType(_)
-            | InvalidUtf8Manifest(_)
-            | Token(_)
-            | Compression(_)
-            | Core(_)
-            | Json(_)
-            | Io(_) => self.stage = Stage::Validation,
+            | UploadDigestUnavailable { .. }
+            | UploadLocation { .. }
+            | UnsupportedMediaType { .. }
+            | InvalidUtf8Manifest { .. }
+            | Token { .. }
+            | Compression { .. }
+            | Core { .. }
+            | Json { .. }
+            | Io { .. } => self.stage = Stage::Validation,
         }
     }
 }

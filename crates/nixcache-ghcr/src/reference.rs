@@ -1,14 +1,21 @@
 //! OCI Registry 的标签和内容摘要共用请求路径，但只有摘要允许命中不可变缓存。
+use error2::prelude::*;
 use std::{borrow::Cow, fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 use crate::ContentDigest;
 
-#[derive(Debug, Error)]
-#[error("OCI 标签必须是 1 到 128 个 ASCII 字母、数字、下划线、点或短横线，且不能以点或短横线开头")]
-pub struct InvalidTag;
+#[derive(Debug, Error2)]
+#[error2(
+    display(
+        "OCI 标签必须是 1 到 128 个 ASCII 字母、数字、下划线、点或短横线，且不能以点或短横线开头"
+    ),
+    vis(pub(crate))
+)]
+pub struct InvalidTag {
+    backtrace: Backtrace,
+}
 
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String")]
@@ -46,7 +53,7 @@ impl TryFrom<String> for OciTag {
     type Error = InvalidTag;
     fn try_from(raw: String) -> Result<Self, Self::Error> {
         if !Self::valid(&raw) {
-            return Err(InvalidTag);
+            return InvalidTag2.fail();
         }
         Ok(Self(Cow::Owned(raw)))
     }

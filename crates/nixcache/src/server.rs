@@ -1,3 +1,4 @@
+use error2::prelude::*;
 use nixcache_core::PublicKey;
 use nixcache_core::Repository;
 use std::{
@@ -220,7 +221,8 @@ pub async fn list_index(
     } else {
         personal::stored(repo, non_interactive)?.credentials()
     };
-    let oci = create_tokio_reqwest_client(registry, repo, credentials, false, ctx.transport())?;
+    let oci = create_tokio_reqwest_client(registry, repo, credentials, false, ctx.transport())
+        .attach()?;
     read_index(&oci, key).await
 }
 
@@ -291,7 +293,8 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
             false,
             ReqwestTransport::new(client),
             ctx.transport(),
-        )?
+        )
+        .attach()?
     } else {
         create_tokio_reqwest_client(
             &registry,
@@ -299,7 +302,8 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
             credentials.clone(),
             uploading,
             ctx.transport(),
-        )?
+        )
+        .attach()?
     };
 
     #[cfg(unix)]

@@ -288,6 +288,8 @@ impl Downloads {
 #[cfg(test)]
 mod tests {
     use async_compression::tokio::write::ZstdEncoder;
+    use error2::prelude::*;
+    use nixcache_ghcr::error::oci_error;
     use ring::digest::digest;
     use tokio::io::AsyncWriteExt;
 
@@ -309,11 +311,12 @@ mod tests {
         // 解压已成功，流尾仍可能返回注册表的校验错误，且要计入已读字节。
         let body = stream::iter([
             Ok(Bytes::copy_from_slice(&bytes)),
-            Err(OciError::SizeMismatch {
-                target: "archive".into(),
+            oci_error::SizeMismatch2 {
+                target: "archive",
                 expected: expected.compressed.checked_add(1).unwrap(),
                 actual: expected.compressed,
-            }),
+            }
+            .fail(),
         ]);
         let mut received = 0;
         assert!(

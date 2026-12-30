@@ -1,4 +1,6 @@
 use crate::error::DeletionError;
+use crate::error::deletion_error;
+use crate::error::oci_error;
 use error2::prelude::*;
 use nixcache_core::json::json_error;
 use std::{collections::BTreeMap, fmt, str::FromStr};
@@ -27,8 +29,9 @@ impl FromStr for DeletionConfirmation {
     type Err = DeletionError;
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         ContentDigest::parse(raw)
+            .attach()
             .map(Self)
-            .map_err(|_| DeletionError::Confirmation)
+            .map_err(|_| deletion_error::Confirmation2.build())
     }
 }
 
@@ -94,7 +97,7 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
     }
 
     pub async fn preview_package(&self) -> Result<PackageDeletionPreview, OciError> {
-        self.preview(&self.client.github()?).await
+        self.preview(&self.client.github().attach()?).await.attach()
     }
 
     async fn preview(
@@ -102,14 +105,21 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
         api: &GitHubPackagesClient<T>,
     ) -> Result<PackageDeletionPreview, OciError> {
         // 整包删除包括无标签版本。预览仅依赖 Packages API，旧格式和损坏的索引也能盘点。
-        let unavailable = || OciError::DeletionVerificationFailed {
-            target: self.client.repo().to_owned(),
-            details: DeletionError::Scope,
+        let unavailable = || {
+            deletion_error::Scope2
+                .build()
+                .context(oci_error::DeletionVerificationFailed2 {
+                    target: self.client.repo().to_owned(),
+                })
         };
-        let package = api.package().await?.ok_or_else(unavailable)?;
+        let package = api.package().await.attach()?.ok_or_else(unavailable)?;
         let mut versions_by_id = BTreeMap::new();
         for page in 1.. {
-            let versions = api.tagged_page(page).await?.ok_or_else(unavailable)?;
+            let versions = api
+                .tagged_page(page)
+                .await
+                .attach()?
+                .ok_or_else(unavailable)?;
             // GitHub Packages API 按每页 100 个版本请求，不足一页即为末页。
             let last = versions.len() < PAGE_SIZE;
             for (id, tags) in versions {
@@ -122,7 +132,7 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
             }
         }
         if versions_by_id.len() != package.version_count
-            || api.package().await?.as_ref() != Some(&package)
+            || api.package().await.attach()?.as_ref() != Some(&package)
         {
             return Err(unavailable());
         }
@@ -134,7 +144,9 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
         let confirmation = if versions_by_id.is_empty() || marker_only {
             None
         } else {
-            let scope = to_vec(&(&package, &versions_by_id)).context(json_error::Encode2)?;
+            let scope = to_vec(&(&package, &versions_by_id))
+                .context(json_error::Encode2)
+                .context(oci_error::Json2)?;
             Some(DeletionConfirmation(ContentDigest::from_bytes(&scope)))
         };
         Ok(PackageDeletionPreview {
@@ -158,7 +170,12 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
     }
 
     pub async fn delete_tag(&self, tag: &OciTag) -> Result<(), OciError> {
-        self.client.github()?.delete_by_tag(tag).await
+        self.client
+            .github()
+            .attach()?
+            .delete_by_tag(tag)
+            .await
+            .attach()
     }
 
     /// 返回是否提交了整包删除。空包不生成确认值，也不发送 DELETE。
@@ -166,18 +183,19 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
         &self,
         confirmation: &DeletionConfirmation,
     ) -> Result<bool, OciError> {
-        let api = self.client.github()?;
-        let preview = self.preview(&api).await?;
+        let api = self.client.github().attach()?;
+        let preview = self.preview(&api).await.attach()?;
         let Some(expected) = preview.confirmation else {
             return Ok(false);
         };
         if &expected != confirmation {
-            return Err(OciError::DeletionVerificationFailed {
-                target: self.client.repo().clone(),
-                details: DeletionError::Confirmation,
-            });
+            return Err(deletion_error::Confirmation2.build().context(
+                oci_error::DeletionVerificationFailed2 {
+                    target: self.client.repo().clone(),
+                },
+            ));
         }
-        api.delete_entire_package().await?;
+        api.delete_entire_package().await.attach()?;
         Ok(true)
     }
 }

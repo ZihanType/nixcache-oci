@@ -91,7 +91,7 @@ async fn preview_includes_untagged_history_without_reading_the_index() {
     assert!(matches!(
         result,
         Err(OciError::DeletionVerificationFailed {
-            details: DeletionError::Confirmation,
+            source: DeletionError::Confirmation { .. },
             ..
         })
     ));

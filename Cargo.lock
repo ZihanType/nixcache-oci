@@ -1701,7 +1701,6 @@ dependencies = [
  "sha2",
  "static_assertions",
  "tempfile",
- "thiserror 2.0.27",
  "time",
  "tokio",
  "tracing",
