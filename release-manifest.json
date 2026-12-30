@@ -1,18 +1,18 @@
 {
-  "version": "ffb4b4d83aa96eab2f562ffd847fb9fec591e01d",
-  "release": "17.0.0",
+  "version": "dae0cb29238ee5b6118951684351695b953c995c",
+  "release": "17.1.0",
   "nixcache": {
     "x86_64-linux": {
-      "url": "https://github.com/ZihanType/nixcache-oci/releases/download/bin-ffb4b4d83aa96eab2f562ffd847fb9fec591e01d/nixcache-x86_64-linux",
-      "hash": "sha256-vUHattxfsjiRhXss9W2tCxsP0sGa92kuFouzyceS6v4="
+      "url": "https://github.com/ZihanType/nixcache-oci/releases/download/bin-dae0cb29238ee5b6118951684351695b953c995c/nixcache-x86_64-linux",
+      "hash": "sha256-OTr72dLjGQiha3rqxpAVnkeX+bAhvbDWHyhHS8+qRZ0="
     },
     "aarch64-linux": {
-      "url": "https://github.com/ZihanType/nixcache-oci/releases/download/bin-ffb4b4d83aa96eab2f562ffd847fb9fec591e01d/nixcache-aarch64-linux",
-      "hash": "sha256-1lu31/CKtc6LFRHc9qeyYQRxt55/xfyk0uVczPSEU/o="
+      "url": "https://github.com/ZihanType/nixcache-oci/releases/download/bin-dae0cb29238ee5b6118951684351695b953c995c/nixcache-aarch64-linux",
+      "hash": "sha256-3u2VlZgB2W4f+PCAYvIPyepjCEjXshALQIw8Crq5DEA="
     },
     "aarch64-darwin": {
-      "url": "https://github.com/ZihanType/nixcache-oci/releases/download/bin-ffb4b4d83aa96eab2f562ffd847fb9fec591e01d/nixcache-aarch64-darwin",
-      "hash": "sha256-2+35S9lLuzpx/hh6vYnbU+pBqXFxXBjO+/xUzA/x0hE="
+      "url": "https://github.com/ZihanType/nixcache-oci/releases/download/bin-dae0cb29238ee5b6118951684351695b953c995c/nixcache-aarch64-darwin",
+      "hash": "sha256-breBJ4bSReHlNB8tE59K7b8IPeUe6Eu/5CQmBIktEqs="
     }
   }
 }
