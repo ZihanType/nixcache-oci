@@ -146,7 +146,11 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
                 .values()
                 .filter(|tags| tags.is_empty())
                 .count(),
-            tags: versions_by_id.values().map(Vec::len).sum(),
+            tags: versions_by_id
+                .values()
+                .map(Vec::len)
+                .try_fold(0usize, usize::checked_add)
+                .ok_or_else(unavailable)?,
             versions_by_id,
             confirmation,
         })

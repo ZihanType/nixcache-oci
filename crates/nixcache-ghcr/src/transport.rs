@@ -1,3 +1,4 @@
+use nixcache_core::widen;
 use std::{
     fmt,
     pin::Pin,
@@ -102,14 +103,19 @@ pub async fn collect_limited<S>(
 where
     S: Stream<Item = Result<Bytes, TransportError>>,
 {
-    let capacity = usize::try_from(max_bytes).unwrap_or(usize::MAX);
-    let mut body = Vec::with_capacity(capacity.min(1024 * 1024));
+    // 仅按实际收到的块扩容，不将流的 u64 上限当成本机分配长度。
+    let mut body = Vec::new();
     let mut stream = std::pin::pin!(stream);
     while let Some(chunk) = stream.as_mut().next().await {
         let chunk = chunk?;
-        let current = body.len() as u64;
-        let chunk_len = chunk.len() as u64;
-        let total = current.saturating_add(chunk_len);
+        let current = widen(body.len());
+        let chunk_len = widen(chunk.len());
+        let total = current
+            .checked_add(chunk_len)
+            .ok_or(TransportError::LengthOverflow {
+                current,
+                chunk: chunk_len,
+            })?;
         if total > max_bytes {
             return Err(TransportError::ResponseTooLarge {
                 url: url.to_string(),
@@ -298,8 +304,15 @@ where
                 Poll::Ready(Some(Err(OciError::Transport(error))))
             }
             Some(Ok(bytes)) => {
-                let chunk_len = bytes.len() as u64;
-                let total = this.bytes_seen.saturating_add(chunk_len);
+                let chunk_len = widen(bytes.len());
+                let Some(total) = this.bytes_seen.checked_add(chunk_len) else {
+                    this.finished = true;
+                    return Poll::Ready(Some(Err(TransportError::LengthOverflow {
+                        current: this.bytes_seen,
+                        chunk: chunk_len,
+                    }
+                    .into())));
+                };
                 if total > this.max_bytes {
                     this.finished = true;
                     return Poll::Ready(Some(Err(OciError::SizeLimitExceeded {
@@ -368,11 +381,11 @@ impl<S> Drop for HashingStream<S> {
     }
 }
 
-impl<S, E> Stream for HashingStream<S>
+impl<S> Stream for HashingStream<S>
 where
-    S: Stream<Item = Result<Bytes, E>> + Unpin,
+    S: Stream<Item = Result<Bytes, TransportError>> + Unpin,
 {
-    type Item = Result<Bytes, E>;
+    type Item = Result<Bytes, TransportError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.as_mut().get_mut();
@@ -382,11 +395,24 @@ where
         match ready!(Pin::new(&mut this.inner).poll_next(cx)) {
             Some(Ok(bytes)) => {
                 // hasher 由当前 stream 独占；共享句柄只观察进度和终态。
+                let chunk = widen(bytes.len());
+                let current = this.state.bytes_streamed();
+                let Some(total) = current.checked_add(chunk) else {
+                    this.state
+                        .inner
+                        .terminal
+                        .set(StreamHashTerminal::Failed)
+                        .expect("流是终态的唯一写入者");
+                    return Poll::Ready(Some(Err(TransportError::LengthOverflow {
+                        current,
+                        chunk,
+                    })));
+                };
                 this.hasher.update(&bytes);
                 this.state
                     .inner
                     .bytes_streamed
-                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    .store(total, Ordering::Relaxed);
                 Poll::Ready(Some(Ok(bytes)))
             }
             Some(Err(e)) => {
@@ -556,10 +582,50 @@ mod tests {
     use http::{HeaderMap, HeaderValue};
 
     use super::{
-        ContentLengthError, VerifiedBlobStream, check_content_length, collect_limited,
-        parse_content_length,
+        ContentLengthError, HashingStream, StreamHashStatus, VerifiedBlobStream,
+        check_content_length, collect_limited, parse_content_length,
     };
     use crate::{ContentDigest, OciError, TransportError};
+    use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn maximum_length_cannot_hide_an_extra_chunk() {
+        let input = || stream::iter([Ok::<_, TransportError>(Bytes::from_static(b"x"))]);
+        let mut download = VerifiedBlobStream::new(
+            input(),
+            "blob",
+            &ContentDigest::from_bytes(b"x"),
+            &HeaderMap::new(),
+            u64::MAX,
+        )
+        .unwrap();
+        download.bytes_seen = u64::MAX;
+        assert!(matches!(
+            download.next().await,
+            Some(Err(OciError::Transport(TransportError::LengthOverflow {
+                current: u64::MAX,
+                chunk: 1
+            })))
+        ));
+        assert!(download.next().await.is_none());
+
+        let (mut upload, state) = HashingStream::new(input());
+        state
+            .inner
+            .bytes_streamed
+            .store(u64::MAX, Ordering::Relaxed);
+        assert!(matches!(
+            upload.next().await,
+            Some(Err(TransportError::LengthOverflow {
+                current: u64::MAX,
+                chunk: 1
+            }))
+        ));
+        assert_eq!(state.status(), StreamHashStatus::Failed);
+        assert_eq!(state.bytes_streamed(), u64::MAX);
+        assert!(upload.next().await.is_none());
+        assert!(state.digest().is_none());
+    }
 
     #[tokio::test]
     async fn collect_limited_rejects_chunked_body_before_append() {

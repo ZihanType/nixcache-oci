@@ -1,4 +1,5 @@
 use crate::error::{DescriptorError, PaginationError};
+use nixcache_core::widen;
 use std::{str::from_utf8, time::Duration};
 
 use bytes::Bytes;
@@ -436,7 +437,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                     collected_tags: all_tags.len(),
                     details: PaginationError::Json(error),
                 })?;
-            pages_fetched += 1;
+            pages_fetched = pages_fetched.saturating_add(1);
             if response.tags.is_empty() {
                 // 标签数恰好是整页时，下一页为空才表示枚举结束。
                 break;
@@ -559,7 +560,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             .validate_for(self.client.limits(), tag.as_str())?;
         let manifest = upload.raw.body();
         let limit = self.client.limits().max_manifest_bytes();
-        let actual = manifest.len() as u64;
+        let actual = widen(manifest.len());
         if actual > limit {
             return Err(OciError::SizeLimitExceeded {
                 target: tag.to_string(),

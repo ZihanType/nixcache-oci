@@ -1,5 +1,6 @@
 //! 受控清单只描述一条私有路径。根据同一份 narinfo 重建清单，可离线核对索引中的身份。
 use crate::error::DescriptorError;
+use nixcache_core::widen;
 use std::{collections::BTreeSet, slice::from_ref};
 
 use nixcache_core::json::from_str;
@@ -258,7 +259,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         raw: &RawManifest,
         key: &PublicKey,
     ) -> Result<(StoreHash, IndexEntry), OciError> {
-        let actual = raw.body().len() as u64;
+        let actual = widen(raw.body().len());
         let limit = self.client.limits().max_manifest_bytes();
         if actual > limit {
             return Err(OciError::SizeLimitExceeded {

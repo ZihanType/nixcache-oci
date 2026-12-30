@@ -1,3 +1,4 @@
+use nixcache_core::widen;
 use std::io::{Read, Write};
 
 use bytes::Bytes;
@@ -20,7 +21,7 @@ impl ZstdCodec {
     }
 
     pub fn compress(data: &[u8], level: i32) -> Result<Bytes, CompressionError> {
-        let mut encoder = Encoder::new(Vec::with_capacity(data.len() / 4), level)
+        let mut encoder = Encoder::new(Vec::with_capacity(data.len().div_euclid(4)), level)
             .map_err(CompressionError::Encode)?;
         // 将压缩窗口限制在 8 MiB，约束解码时的内存占用。
         encoder.window_log(23).map_err(CompressionError::Encode)?;
@@ -55,10 +56,10 @@ impl ZstdCodec {
             .take(max_output_bytes.saturating_add(1))
             .read_to_end(&mut uncompressed)
             .map_err(CompressionError::Decode)?;
-        if uncompressed.len() as u64 > max_output_bytes {
+        if widen(uncompressed.len()) > max_output_bytes {
             return Err(CompressionError::OutputLimitExceeded {
                 limit: max_output_bytes,
-                actual: uncompressed.len() as u64,
+                actual: widen(uncompressed.len()),
             });
         }
         Ok(uncompressed)

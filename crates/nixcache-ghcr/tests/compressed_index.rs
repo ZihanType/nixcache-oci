@@ -1,4 +1,5 @@
 use nixcache_core::json::from_str;
+use nixcache_core::widen;
 use nixcache_core::{
     CacheIndexRoot, IndexEntry, IndexEntryFields, NarDigest, NarInfoFields, NarInfoMeta,
     OriginMetadata, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch, UploadLedger,
@@ -125,7 +126,7 @@ async fn test_get_shard_data_roundtrip() {
         .await
         .unwrap();
     assert_eq!(pushed_digest.as_str(), shard_digest);
-    assert_eq!(comp_size, shard_bytes.len() as u64);
+    assert_eq!(comp_size, widen(shard_bytes.len()));
 
     let retrieved_shard = client
         .indexes()

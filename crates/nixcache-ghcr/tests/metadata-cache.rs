@@ -1,4 +1,5 @@
 // 从 OCI 读取接口验证跨进程副本、完整性回源及实时入口，避免只测试缓存文件本身。
+use nixcache_core::widen;
 use nixcache_ghcr::{OciTag, RegistryCredentials};
 use std::{
     fs,
@@ -41,7 +42,7 @@ fn descriptor(bytes: &[u8]) -> OciDescriptor {
     OciDescriptor {
         media_type: Media::Nar,
         digest: ContentDigest::from_bytes(bytes),
-        size: bytes.len() as u64,
+        size: widen(bytes.len()),
         platform: None,
         annotations: None,
     }
@@ -159,7 +160,7 @@ async fn corrupt_or_wrong_sized_cache_refetches_and_repairs_the_file() {
     for replacement in [
         b"bad".to_vec(),
         vec![b'x'; bytes.len()],
-        vec![b'x'; bytes.len() + 1],
+        vec![b'x'; bytes.len().checked_add(1).unwrap()],
     ] {
         fs::write(&file, replacement).unwrap();
         let next = client(&server, directory.path(), "test/cache");
@@ -260,7 +261,7 @@ async fn mutable_entry_is_fresh_and_digest_reads_can_reuse_cached_manifests() {
     assert!(
         current
             .manifests()
-            .get_with_digest_and_size(&first_digest, first.len() as u64 + 1)
+            .get_with_digest_and_size(&first_digest, widen(first.len()).checked_add(1).unwrap())
             .await
             .is_err(),
         "本地命中也不能绕过描述符大小校验"
@@ -399,7 +400,11 @@ async fn transient_failures_are_counted_and_archive_bodies_are_not_cached() {
     Mock::given(method("GET"))
         .and(path_regex(".*/blobs/.*"))
         .respond_with(move |_: &Request| {
-            if observed.fetch_add(1, Ordering::SeqCst) < 2 {
+            if observed
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1))
+                .expect("测试请求计数")
+                < 2
+            {
                 ResponseTemplate::new(503)
             } else {
                 ResponseTemplate::new(200).set_body_bytes(body.to_vec())
@@ -454,7 +459,7 @@ async fn nar_head_retries_a_disconnect_before_checking_the_archive_size() {
     let digest = ContentDigest::from_bytes(bytes);
     assert_eq!(
         oci.blobs().head_size(&digest).await.unwrap(),
-        Some(bytes.len() as u64)
+        Some(widen(bytes.len()))
     );
     let stats = oci.transport().metadata_cache_stats().unwrap();
     assert_eq!(stats.head_requests, 2);

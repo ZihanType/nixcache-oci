@@ -27,6 +27,8 @@ use crate::{
 
 #[derive(Error, Debug)]
 pub enum TransportError {
+    #[error("传输长度越界，已计 {current} 字节，本次 {chunk} 字节")]
+    LengthOverflow { current: u64, chunk: u64 },
     #[error("HTTP request budget exhausted")]
     RequestBudgetExhausted,
 
@@ -501,7 +503,8 @@ impl From<TransportError> for OciError {
                 limit,
                 actual,
             },
-            other @ (TransportError::RequestBudgetExhausted
+            other @ (TransportError::LengthOverflow { .. }
+            | TransportError::RequestBudgetExhausted
             | TransportError::Io(_)
             | TransportError::HttpStatus { .. }
             | TransportError::ConnectionFailed { .. }

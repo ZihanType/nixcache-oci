@@ -21,10 +21,25 @@ fn nar_descriptors_use_stream_limits_while_metadata_and_configs_remain_bounded()
     // 描述符不分配内容；恰好等于各自上限可用，超出上限仍拒绝。
     for (media_type, layer_size, config_size, expected_limit) in [
         (nar_media_type, streamed, 2, None),
-        (nar_media_type, streamed + 1, 2, Some(streamed)),
-        (nar_media_type, 1, buffered + 1, Some(buffered)),
+        (
+            nar_media_type,
+            streamed.checked_add(1).unwrap(),
+            2,
+            Some(streamed),
+        ),
+        (
+            nar_media_type,
+            1,
+            buffered.checked_add(1).unwrap(),
+            Some(buffered),
+        ),
         ("application/octet-stream", buffered, 2, None),
-        ("application/octet-stream", buffered + 1, 2, Some(buffered)),
+        (
+            "application/octet-stream",
+            buffered.checked_add(1).unwrap(),
+            2,
+            Some(buffered),
+        ),
     ] {
         let manifest: OciImageManifest = from_str(&format!(
             r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json",

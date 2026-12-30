@@ -1,4 +1,5 @@
 use crate::error::{DescriptorError, DigestHeaderError, InvalidDigest};
+use nixcache_core::widen;
 use nixcache_core::{NarDigest, ShardBlobDigest};
 use std::fmt;
 
@@ -182,10 +183,10 @@ pub fn verify_buffered_body(
     body: &[u8],
 ) -> Result<ContentDigest, OciError> {
     if let Some(expected_size) = expected_size {
-        verify_size(target, expected_size, body.len() as u64)?;
+        verify_size(target, expected_size, widen(body.len()))?;
     }
     if let Some(content_length) = content_length {
-        verify_size(target, content_length, body.len() as u64)?;
+        verify_size(target, content_length, widen(body.len()))?;
     }
 
     let actual = ContentDigest::from_bytes(body);
@@ -208,6 +209,7 @@ pub fn verify_size(target: &str, expected: u64, actual: u64) -> Result<(), OciEr
 mod tests {
     use bytes::Bytes;
     use http::{HeaderMap, HeaderValue};
+    use nixcache_core::widen;
 
     use super::{ContentDigest, verify_buffered_body};
     use crate::error::OciError;
@@ -226,8 +228,8 @@ mod tests {
             "manifest",
             Some(&digest),
             headers.get("Docker-Content-Digest"),
-            Some(body.len() as u64),
-            Some(body.len() as u64),
+            Some(widen(body.len())),
+            Some(widen(body.len())),
             &body,
         )
         .expect("matching digest and sizes should pass");

@@ -20,7 +20,7 @@ use crate::{
     transport::OciTransport,
 };
 
-const MAX_GITHUB_API_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_GITHUB_API_RESPONSE_BYTES: u64 = 4 << 20;
 
 pub const GHCR_HOST: &str = "ghcr.io";
 pub(crate) const PACKAGE_SUFFIX: &str = "nix-cache";

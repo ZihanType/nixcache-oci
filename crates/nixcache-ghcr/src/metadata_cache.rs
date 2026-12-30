@@ -1,4 +1,6 @@
 // 仅保存按内容摘要校验过的元数据原始表示；目录可复制为 artifact，丢失或损坏均回源。
+use nixcache_core::widen;
+use std::num::TryFromIntError;
 use std::{
     io::{self, ErrorKind},
     path::{Path, PathBuf},
@@ -16,7 +18,7 @@ use tokio::{
 };
 
 // 单个缓存对象最多 64 MiB，与索引元数据有界读取一致；不会缓存 NAR 数据流。
-const CACHE_OBJECT_LIMIT: u64 = 64 * 1024 * 1024;
+const CACHE_OBJECT_LIMIT: u64 = 64 << 20;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum RequestKind {
@@ -28,6 +30,12 @@ pub(super) enum RequestKind {
 
 #[derive(Debug, Error)]
 enum CacheError {
+    #[error("缓存长度在当前平台无法表示")]
+    Length(#[from] TryFromIntError),
+    #[error("缓存临时文件序号溢出")]
+    Sequence,
+    #[error("缓存读取上限溢出")]
+    Limit,
     #[error("元数据缓存对象不是普通文件")]
     NotFile,
     #[error("元数据缓存对象过大，上限 {limit} 字节，实际 {actual} 字节")]
@@ -66,6 +74,13 @@ fn check_size(actual: u64, size: Option<u64>, limit: u64) -> Result<(), CacheErr
         return Err(CacheError::Size { expected, actual });
     }
     Ok(())
+}
+
+// 请求与等待计数只供进度展示，到达上限后保持单调。
+fn progress(counter: &AtomicU64, delta: u64) {
+    counter.update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        n.saturating_add(delta)
+    });
 }
 
 #[derive(Debug, Default)]
@@ -127,9 +142,11 @@ impl MetadataDiskCache {
             return Err(CacheError::NotFile);
         }
         check_size(metadata.len(), size, limit)?;
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        file.take(limit + 1).read_to_end(&mut bytes).await?;
-        check_size(bytes.len() as u64, size, limit)?;
+        let mut bytes = Vec::with_capacity(usize::try_from(metadata.len())?);
+        file.take(limit.checked_add(1).ok_or(CacheError::Limit)?)
+            .read_to_end(&mut bytes)
+            .await?;
+        check_size(widen(bytes.len()), size, limit)?;
         let actual = ContentDigest::from_bytes(&bytes);
         if actual != *digest {
             return Err(CacheError::ReadDigest {
@@ -149,13 +166,13 @@ impl MetadataDiskCache {
     ) -> Option<Bytes> {
         match self.read_checked(key, digest, size, limit).await {
             Ok(Some(bytes)) => {
-                self.counts.hits.fetch_add(1, Ordering::Relaxed);
+                progress(&self.counts.hits, 1);
                 Some(bytes)
             }
             outcome => {
-                self.counts.misses.fetch_add(1, Ordering::Relaxed);
+                progress(&self.counts.misses, 1);
                 if outcome.is_err() {
-                    self.counts.invalid.fetch_add(1, Ordering::Relaxed);
+                    progress(&self.counts.invalid, 1);
                 }
                 None
             }
@@ -187,7 +204,9 @@ impl MetadataDiskCache {
             let temporary = path.with_extension(format!(
                 "tmp-{}-{}",
                 process::id(),
-                self.next_temp.fetch_add(1, Ordering::Relaxed)
+                self.next_temp
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                    .map_err(|_| CacheError::Sequence)?
             ));
             match options.open(&temporary).await {
                 Ok(file) => break (temporary, file),
@@ -212,13 +231,13 @@ impl MetadataDiskCache {
     }
 
     pub(super) async fn write(&self, key: &str, digest: &ContentDigest, bytes: Bytes) {
-        if bytes.len() as u64 > CACHE_OBJECT_LIMIT {
+        if widen(bytes.len()) > CACHE_OBJECT_LIMIT {
             return;
         }
         if self.write_checked(key, digest, &bytes).await.is_ok() {
-            self.counts.stored.fetch_add(1, Ordering::Relaxed);
+            progress(&self.counts.stored, 1);
         } else {
-            self.counts.write_errors.fetch_add(1, Ordering::Relaxed);
+            progress(&self.counts.write_errors, 1);
         }
     }
 
@@ -229,22 +248,23 @@ impl MetadataDiskCache {
             RequestKind::Write => &self.counts.write_requests,
             RequestKind::Delete => &self.counts.delete_requests,
         };
-        count.fetch_add(1, Ordering::Relaxed);
+        progress(count, 1);
     }
 
-    pub(super) fn wait(&self, delay: Duration) {
-        self.counts.requested_wait_millis.fetch_add(
-            delay.as_millis().try_into().unwrap_or(u64::MAX),
-            Ordering::Relaxed,
+    pub(super) fn wait(&self, delay: Duration) -> Result<(), TryFromIntError> {
+        progress(
+            &self.counts.requested_wait_millis,
+            u64::try_from(delay.as_millis())?,
         );
+        Ok(())
     }
 
-    pub(super) fn retry(&self, delay: Duration) {
-        self.counts.retries.fetch_add(1, Ordering::Relaxed);
-        self.counts.retry_wait_millis.fetch_add(
-            delay.as_millis().try_into().unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
+    pub(super) fn retry(&self, delay: Duration) -> Result<(), TryFromIntError> {
+        progress(&self.counts.retries, 1);
+        let ms = u64::try_from(delay.as_millis())?;
+        progress(&self.counts.requested_wait_millis, ms);
+        progress(&self.counts.retry_wait_millis, ms);
+        Ok(())
     }
 
     pub(super) fn stats(&self) -> MetadataCacheStats {
@@ -269,6 +289,21 @@ impl MetadataDiskCache {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn progress_saturates_but_unrepresentable_wait_is_not_counted() {
+        let dir = tempdir().unwrap();
+        let cache = MetadataDiskCache::new(dir.path());
+        cache.retry(Duration::from_millis(1)).unwrap();
+        assert!(cache.wait(Duration::MAX).is_err());
+        assert!(cache.retry(Duration::MAX).is_err());
+        let stats = cache.stats();
+        assert_eq!(stats.requested_wait_millis, 1);
+        assert_eq!(stats.retry_wait_millis, 1);
+        assert_eq!(stats.retries, 2);
+        cache.wait(Duration::from_millis(u64::MAX)).unwrap();
+        assert_eq!(cache.stats().requested_wait_millis, u64::MAX);
+    }
 
     #[tokio::test]
     async fn cache_validation_preserves_the_failed_check() {

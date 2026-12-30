@@ -47,6 +47,7 @@ fn transient_read_failure<B>(
             | TransportError::RequestBudgetExhausted
             | TransportError::HttpStatus { .. }
             | TransportError::InvalidUri { .. }
+            | TransportError::LengthOverflow { .. }
             | TransportError::ContentLength(_)
             | TransportError::ResponseTooLarge { .. },
         ) => None,
@@ -155,7 +156,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
             Some(_) => self.transport.retries_get_internally(),
             None => self.transport.retries_head_internally(),
         };
-        let mut delays = READ_RETRY_DELAYS.into_iter().enumerate();
+        let mut delays = (1..).zip(READ_RETRY_DELAYS);
         loop {
             let result = match max_bytes {
                 Some(limit) => self.transport.get(url, headers.clone(), limit).await,
@@ -170,7 +171,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
                 && let Some((attempt, delay)) = delays.next()
             {
                 drop(result);
-                self.retry_read(operation, attempt + 1, delay, reason).await;
+                self.retry_read(operation, attempt, delay, reason).await;
             } else {
                 return Ok(result?);
             }
@@ -322,14 +323,14 @@ impl<T: OciTransport + Clone> OciClient<T> {
         headers: HeaderMap,
         max_bytes: u64,
     ) -> Result<(StatusCode, HeaderMap, T::BodyStream), OciError> {
-        let mut delays = READ_RETRY_DELAYS.into_iter().enumerate();
+        let mut delays = (1..).zip(READ_RETRY_DELAYS);
         loop {
             let result = self.transport.stream(url, headers.clone(), max_bytes).await;
             if let Some(reason) = transient_read_failure(&result)
                 && let Some((attempt, delay)) = delays.next()
             {
                 drop(result);
-                self.retry_read(operation, attempt + 1, delay, reason).await;
+                self.retry_read(operation, attempt, delay, reason).await;
             } else {
                 return Ok(result?);
             }

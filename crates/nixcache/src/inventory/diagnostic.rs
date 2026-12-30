@@ -153,6 +153,7 @@ impl Failure {
                 TransportError::Io(_)
                 | TransportError::ConnectionFailed { .. }
                 | TransportError::Timeout { .. }
+                | TransportError::LengthOverflow { .. }
                 | TransportError::ContentLength(_)
                 | TransportError::ResponseTooLarge { .. } => self.stage = Stage::Transport,
             },

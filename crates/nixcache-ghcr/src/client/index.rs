@@ -1,5 +1,6 @@
 use crate::error::DescriptorError;
 use futures_util::{StreamExt, TryStreamExt, stream};
+use nixcache_core::widen;
 use std::collections::BTreeMap;
 use time::UtcDateTime;
 
@@ -266,7 +267,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
 
     fn check_limits(&self, prepared: &PreparedIndex) -> Result<(), OciError> {
         let limit = self.client.limits().max_manifest_bytes();
-        let actual = prepared.body().len() as u64;
+        let actual = widen(prepared.body().len());
         if actual > limit {
             return Err(OciError::SizeLimitExceeded {
                 target: INDEX_TAG.to_string(),
@@ -377,8 +378,8 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         if payload.len() != descriptor.entry_count {
             return Err(OciError::SizeMismatch {
                 target: blob.to_string(),
-                expected: descriptor.entry_count as u64,
-                actual: payload.len() as u64,
+                expected: widen(descriptor.entry_count),
+                actual: widen(payload.len()),
             });
         }
         payload.validate_merkle_hash(&descriptor.merkle_hash)?;

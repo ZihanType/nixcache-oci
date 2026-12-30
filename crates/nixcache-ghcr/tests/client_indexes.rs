@@ -1,4 +1,5 @@
 use nixcache_core::UploadLedger;
+use nixcache_core::widen;
 use nixcache_core::{IndexEntryFields, NarInfoFields, json::from_str};
 use nixcache_ghcr::{
     CacheIndexRoot, IndexEntry, MockRouterTransport, NUM_SHARDS, NarDigest, NarInfoMeta, OciClient,
@@ -53,7 +54,13 @@ async fn sharded_root_and_shard_data_round_trip() {
         )
         .unwrap()
     };
-    let too_large = shard(client.limits().max_streamed_blob_bytes() + 1);
+    let too_large = shard(
+        client
+            .limits()
+            .max_streamed_blob_bytes()
+            .checked_add(1)
+            .unwrap(),
+    );
     let shard = shard(100);
     let (shard_digest, compressed_size, uncompressed_size) =
         client.indexes().push_shard_data(&shard).await.unwrap();
@@ -117,14 +124,16 @@ async fn all_shards_plus_root_and_ledger_fit_the_production_manifest() {
             .parse()
             .unwrap(),
     );
-    for id in 0..NUM_SHARDS as u16 {
+    for id in 0..u16::try_from(NUM_SHARDS).expect("v10 分片数固定") {
         let descriptor = ShardDescriptor::new(
             id.try_into().unwrap(),
             format!("sha256:{id:064x}").parse().unwrap(),
             10,
             20,
             1,
-            format!("sha256:{:064x}", id + 1).parse().unwrap(),
+            format!("sha256:{:064x}", id.checked_add(1).unwrap())
+                .parse()
+                .unwrap(),
         )
         .unwrap();
         root.replace_shard(descriptor).unwrap();
@@ -134,7 +143,10 @@ async fn all_shards_plus_root_and_ledger_fit_the_production_manifest() {
     let ledger = UploadLedger::new("test/repo".into(), "ghcr.io".into(), now).unwrap();
     let uploaded = client.retention().write_ledger(&ledger).await.unwrap();
     let prepared = indexes.prepare(&root, &uploaded, now).await.unwrap();
-    assert_eq!(prepared.manifest().layers().len(), NUM_SHARDS + 2);
+    assert_eq!(
+        prepared.manifest().layers().len(),
+        NUM_SHARDS.checked_add(2).unwrap()
+    );
     let restored = indexes
         .decode_root_manifest(prepared.manifest(), &INDEX_TAG)
         .await
@@ -149,7 +161,7 @@ async fn all_shards_plus_root_and_ledger_fit_the_production_manifest() {
     let limits = client
         .limits()
         .clone()
-        .with_max_manifest_layers((NUM_SHARDS + 1) as u64)
+        .with_max_manifest_layers(widen(NUM_SHARDS).checked_add(1).unwrap())
         .unwrap();
     assert!(
         prepared

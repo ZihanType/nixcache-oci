@@ -91,6 +91,7 @@ pub(super) fn classify(error: &OciError) -> Status {
         | DigestMismatch { .. }
         | HeaderDigestMismatch { .. }
         | InvalidDigestHeader { .. }
+        | Transport(TransportError::LengthOverflow { .. })
         | Transport(TransportError::ContentLength(_))
         | SizeMismatch { .. }
         | SizeLimitExceeded { .. }

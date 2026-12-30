@@ -47,7 +47,7 @@ pub(super) fn encode_query_value(value: &str) -> String {
         .bytes()
         .flat_map(|byte| {
             if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-                vec![byte as char]
+                vec![char::from(byte)]
             } else {
                 vec!['%', hex_digit(byte >> 4), hex_digit(byte & 0x0f)]
             }
@@ -56,11 +56,7 @@ pub(super) fn encode_query_value(value: &str) -> String {
 }
 
 fn hex_digit(value: u8) -> char {
-    match value {
-        0..=9 => (b'0' + value) as char,
-        10..=15 => (b'A' + value - 10) as char,
-        _ => unreachable!(),
-    }
+    char::from(b"0123456789ABCDEF"[usize::from(value)])
 }
 
 pub(super) fn resolved_location(

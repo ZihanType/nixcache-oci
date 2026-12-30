@@ -241,6 +241,8 @@ pub(crate) enum Code {
     TransportIo,
     #[serde(rename = "TransportError::RequestBudgetExhausted")]
     TransportRequestBudgetExhausted,
+    #[serde(rename = "TransportError::LengthOverflow")]
+    TransportLengthOverflow,
     #[serde(rename = "TransportError::ResponseTooLarge")]
     TransportResponseTooLarge,
     #[serde(rename = "TransportError::Timeout")]
@@ -604,6 +606,7 @@ impl Cause {
                         self.detail = Some(source.to_string());
                         Code::TransportContentLength
                     }
+                    TransportError::LengthOverflow { .. } => Code::TransportLengthOverflow,
                     TransportError::ResponseTooLarge { .. } => Code::TransportResponseTooLarge,
                     TransportError::RequestBudgetExhausted => Code::TransportRequestBudgetExhausted,
                 }

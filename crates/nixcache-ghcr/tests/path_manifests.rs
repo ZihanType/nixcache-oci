@@ -1,3 +1,4 @@
+use nixcache_core::widen;
 use nixcache_ghcr::{MockResponse, OciTag, RawManifest, RegistryCredentials};
 use std::collections::BTreeSet;
 
@@ -45,7 +46,7 @@ async fn sample(
     let key = format!("fixture:{}", STANDARD.encode(pair.public_key().as_ref()));
     let raw = b"fixture";
     let compressed = ZstdCodec::compress(raw, 3).unwrap();
-    let size = compressed.len() as u64;
+    let size = widen(compressed.len());
     let digest = oci.blobs().push_bytes(compressed).await.unwrap();
     let mut entry = IndexEntry::try_from(IndexEntryFields {
         name: "sample".into(),
@@ -65,7 +66,7 @@ async fn sample(
         })
         .unwrap(),
         nar_digest: NarDigest::parse(digest.as_str()).unwrap(),
-        nar_size: (raw.len() as u64).try_into().unwrap(),
+        nar_size: (widen(raw.len())).try_into().unwrap(),
         added: "2026-12-01T00:00:00Z".parse().unwrap(),
         system: Some(SystemArch::X86_64Linux),
         origin: None,
@@ -131,7 +132,7 @@ async fn recovers_long_signed_narinfo_without_any_index_or_ledger() {
     let router = MockRouterTransport::default();
     let oci = client("test/cache", router.clone());
     // 覆盖独立 GHCR 包实测的最大档。每个引用占 44 字节，连同分隔空格。
-    let (pair, key, mut entry) = sample(&oci, 1_048_576 / 44).await;
+    let (pair, key, mut entry) = sample(&oci, 1_048_576usize.div_euclid(44)).await;
     let text = entry.to_narinfo_string();
     assert!(text.len() >= 1_048_576);
     oci.paths()
@@ -297,7 +298,7 @@ async fn refuses_tampering_and_cross_package_replay_without_overwriting_a_tag() 
         replace_info(&info.replace("dependency", "other")),
         replace_info(&info.replace("-sample", "-forged")),
         raw.replace(binding.as_str(), &entry.narinfo_meta.signatures[0]),
-        wrong_size(raw, size + 1),
+        wrong_size(raw, size.checked_add(1).unwrap()),
         raw.replace(entry.nar_digest.as_str(), EMPTY_CONFIG_DIGEST),
         raw.replace("application/vnd.nixcache.nar.v1", "foreign"),
         raw.replace(layer, &format!("{layer},{layer}")),

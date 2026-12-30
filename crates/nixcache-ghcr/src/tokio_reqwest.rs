@@ -1,4 +1,5 @@
 use nixcache_core::Repository;
+use nixcache_core::widen;
 use std::{
     error::Error,
     path::Path,
@@ -70,19 +71,11 @@ pub struct ReqwestTransport {
 }
 
 fn reserve(budget: &AtomicUsize) -> bool {
-    let mut remaining = budget.load(Ordering::Relaxed);
-    while remaining > 0 {
-        match budget.compare_exchange_weak(
-            remaining,
-            remaining - 1,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return true,
-            Err(value) => remaining = value,
-        }
-    }
-    false
+    budget
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+            remaining.checked_sub(1)
+        })
+        .is_ok()
 }
 
 impl Default for ReqwestTransport {
@@ -143,14 +136,14 @@ impl ReqwestTransport {
         headers: HeaderMap,
         limit: Option<u64>,
     ) -> Result<(StatusCode, HeaderMap, Bytes), TransportError> {
-        let mut attempt = 0;
+        let mut attempt = 0u64;
         loop {
             if let Some(budget) = &self.budget
                 && !reserve(budget)
             {
                 return Err(TransportError::RequestBudgetExhausted);
             }
-            attempt += 1;
+            attempt = attempt.saturating_add(1);
             let result = self.read_once(url, headers.clone(), limit).await;
             if self.budget.is_none() {
                 return result;
@@ -260,13 +253,19 @@ impl ReqwestTransport {
         let Some(transfer) = self.transfer.clone() else {
             return Body::wrap_stream(stream);
         };
-        Body::wrap_stream(stream.inspect(move |chunk| {
-            if let Ok(chunk) = chunk {
-                remaining -= chunk.len();
-                if remaining == 0 {
-                    transfer.0.store(true, Ordering::Relaxed);
-                }
+        Body::wrap_stream(stream.map(move |chunk| {
+            let chunk = chunk?;
+            remaining =
+                remaining
+                    .checked_sub(chunk.len())
+                    .ok_or(TransportError::LengthOverflow {
+                        current: widen(remaining),
+                        chunk: widen(chunk.len()),
+                    })?;
+            if remaining == 0 {
+                transfer.0.store(true, Ordering::Relaxed);
             }
+            Ok::<_, TransportError>(chunk)
         }))
     }
 
@@ -302,9 +301,10 @@ impl OciTransport for ReqwestTransport {
     }
 
     async fn retry_after(&self, delay: Duration) {
-        if let Some(cache) = &self.metadata_cache {
-            cache.retry(delay);
-            cache.wait(delay);
+        if let Some(cache) = &self.metadata_cache
+            && let Err(error) = cache.retry(delay)
+        {
+            tracing::warn!(%error, "退避毫秒数越界，本次等待计量缺失");
         }
         self.operations.pause(delay, true).await;
     }
@@ -385,7 +385,7 @@ impl OciTransport for ReqwestTransport {
         body: Bytes,
     ) -> Result<StatusCode, TransportError> {
         self.observe_request(RequestKind::Write);
-        headers.insert(CONTENT_LENGTH, HeaderValue::from(body.len() as u64));
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(widen(body.len())));
         let resp = self
             .operations
             .registry(
@@ -406,7 +406,7 @@ impl OciTransport for ReqwestTransport {
         body: Bytes,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
         self.observe_request(RequestKind::Write);
-        headers.insert(CONTENT_LENGTH, HeaderValue::from(body.len() as u64));
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(widen(body.len())));
         let resp = self
             .operations
             .registry(
@@ -445,8 +445,10 @@ impl OciTransport for ReqwestTransport {
     }
 
     async fn sleep(&self, duration: Duration) {
-        if let Some(cache) = &self.metadata_cache {
-            cache.wait(duration);
+        if let Some(cache) = &self.metadata_cache
+            && let Err(error) = cache.wait(duration)
+        {
+            tracing::warn!(%error, "等待毫秒数越界，本次等待计量缺失");
         }
         self.operations.pause(duration, false).await;
     }
@@ -472,6 +474,7 @@ pub fn create_tokio_reqwest_client(
 
 #[cfg(test)]
 mod tests {
+    use nixcache_core::widen;
     use std::fs;
 
     use crate::upload_journal::UploadEvent;
@@ -646,7 +649,11 @@ mod tests {
             StatusCode::CREATED
         );
         let requests = server.received_requests().await.unwrap();
-        let on_wire: usize = requests.iter().map(|request| request.body.len()).sum();
+        let on_wire: usize = requests
+            .iter()
+            .map(|request| request.body.len())
+            .try_fold(0usize, usize::checked_add)
+            .unwrap();
         let text = fs::read_to_string(&path).unwrap();
         let events: Vec<UploadEvent> = text.lines().map(|line| from_str(line).unwrap()).collect();
         let measured: u64 = events
@@ -655,9 +662,11 @@ mod tests {
                 UploadEvent::End { body_bytes, .. } => Some(body_bytes),
                 UploadEvent::Journal { .. } | UploadEvent::Begin { .. } => None,
             })
-            .sum();
+            .copied()
+            .try_fold(0u64, u64::checked_add)
+            .unwrap();
         assert_eq!(on_wire, 200_000);
-        assert_eq!(measured, on_wire as u64);
+        assert_eq!(measured, widen(on_wire));
         assert_eq!(
             events
                 .iter()

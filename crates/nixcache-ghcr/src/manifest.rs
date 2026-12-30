@@ -1,4 +1,5 @@
 use crate::{OciTag, error::DescriptorError};
+use nixcache_core::widen;
 use std::collections::{BTreeMap, HashSet};
 
 use nixcache_core::{SystemArch, TypeError, timestamp};
@@ -296,11 +297,11 @@ impl OciImageIndex {
     }
 
     pub fn validate_for(&self, limits: &OciReadLimits, target: &str) -> Result<(), OciError> {
-        if self.manifests.len() as u64 > limits.max_image_index_descriptors() {
+        if widen(self.manifests.len()) > limits.max_image_index_descriptors() {
             return Err(OciError::SizeLimitExceeded {
                 target: target.to_string(),
                 limit: limits.max_image_index_descriptors(),
-                actual: self.manifests.len() as u64,
+                actual: widen(self.manifests.len()),
             });
         }
         for descriptor in &self.manifests {
@@ -399,11 +400,11 @@ impl OciImageManifest {
         } else {
             limits.max_manifest_layers().min(1)
         };
-        if self.layers.len() as u64 > max_layers {
+        if widen(self.layers.len()) > max_layers {
             return Err(OciError::SizeLimitExceeded {
                 target: target.to_string(),
                 limit: max_layers,
-                actual: self.layers.len() as u64,
+                actual: widen(self.layers.len()),
             });
         }
         self.config

@@ -111,6 +111,7 @@ impl ProxyIndexError {
             OciError::DigestMismatch { .. }
             | OciError::HeaderDigestMismatch { .. }
             | OciError::InvalidDigestHeader { .. }
+            | OciError::Transport(TransportError::LengthOverflow { .. })
             | OciError::Transport(TransportError::ContentLength(_))
             | OciError::InvalidDescriptor(_)
             | OciError::SizeMismatch { .. }

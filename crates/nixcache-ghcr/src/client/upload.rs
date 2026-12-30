@@ -1,6 +1,7 @@
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use http::{HeaderValue, StatusCode, header::LOCATION};
+use nixcache_core::widen;
 use serde::Serialize;
 use tracing::{info, warn};
 
@@ -164,7 +165,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
         metadata: bool,
     ) -> Result<(ContentDigest, u64, u64), OciError> {
         let encoded = encode_metadata(data)?;
-        let uncompressed_size = encoded.len() as u64;
+        let uncompressed_size = widen(encoded.len());
         let limits = self.client.limits();
         if metadata && uncompressed_size > limits.max_index_uncompressed_bytes() {
             return Err(OciError::SizeLimitExceeded {
@@ -174,7 +175,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
             });
         }
         let compressed_bytes = ZstdCodec::compress(&encoded, DEFAULT_ZSTD_COMPRESSION_LEVEL)?;
-        let compressed_size = compressed_bytes.len() as u64;
+        let compressed_size = widen(compressed_bytes.len());
         if metadata && compressed_size > limits.max_buffered_blob_bytes() {
             return Err(OciError::SizeLimitExceeded {
                 target: "compressed index metadata".into(),

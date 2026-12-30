@@ -1,3 +1,4 @@
+use nixcache_core::widen;
 use std::{
     fmt,
     num::{NonZeroU64, NonZeroUsize, TryFromIntError},
@@ -93,12 +94,12 @@ impl Default for OciReadLimits {
     fn default() -> Self {
         // v10 根、账本各占一层，另有全部非空分片。
         Self::try_new(
-            4 * 1024 * 1024,
-            64 * 1024 * 1024,
-            16 * 1024 * 1024 * 1024,
-            64 * 1024 * 1024,
+            4 << 20,
+            64 << 20,
+            16 << 30,
+            64 << 20,
             1024,
-            NUM_SHARDS as u64 + 2,
+            widen(NUM_SHARDS).checked_add(2).expect("v10 分片数固定"),
             500_000,
             16,
         )
@@ -142,7 +143,7 @@ impl OciReadLimits {
     }
 
     pub fn max_manifest_bytes(&self) -> u64 {
-        self.max_manifest_bytes.get() as u64
+        widen(self.max_manifest_bytes.get())
     }
 
     pub fn with_max_manifest_bytes(mut self, value: u64) -> Result<Self, ReadLimitsError> {
@@ -151,7 +152,7 @@ impl OciReadLimits {
     }
 
     pub fn max_buffered_blob_bytes(&self) -> u64 {
-        self.max_buffered_blob_bytes.get() as u64
+        widen(self.max_buffered_blob_bytes.get())
     }
 
     pub fn with_max_buffered_blob_bytes(mut self, value: u64) -> Result<Self, ReadLimitsError> {
@@ -169,7 +170,7 @@ impl OciReadLimits {
     }
 
     pub fn max_index_uncompressed_bytes(&self) -> u64 {
-        self.max_index_uncompressed_bytes.get() as u64
+        widen(self.max_index_uncompressed_bytes.get())
     }
 
     pub fn with_max_index_uncompressed_bytes(
@@ -181,7 +182,7 @@ impl OciReadLimits {
     }
 
     pub fn max_image_index_descriptors(&self) -> u64 {
-        self.max_image_index_descriptors.get() as u64
+        widen(self.max_image_index_descriptors.get())
     }
 
     pub fn with_max_image_index_descriptors(mut self, value: u64) -> Result<Self, ReadLimitsError> {
@@ -190,7 +191,7 @@ impl OciReadLimits {
     }
 
     pub fn max_manifest_layers(&self) -> u64 {
-        self.max_manifest_layers.get() as u64
+        widen(self.max_manifest_layers.get())
     }
 
     pub fn with_max_manifest_layers(mut self, value: u64) -> Result<Self, ReadLimitsError> {
@@ -199,7 +200,7 @@ impl OciReadLimits {
     }
 
     pub fn max_shard_entries(&self) -> u64 {
-        self.max_shard_entries.get() as u64
+        widen(self.max_shard_entries.get())
     }
 
     pub fn with_max_shard_entries(mut self, value: u64) -> Result<Self, ReadLimitsError> {
@@ -234,13 +235,14 @@ impl IndexValidationLimits for OciReadLimits {
 #[cfg(test)]
 mod tests {
     use super::{OciReadLimits, ReadLimit, ReadLimitsError, Semaphore};
+    use nixcache_core::widen;
 
     #[test]
     fn defaults_are_bounded_and_stream_limit_is_large() {
         let limits = OciReadLimits::default();
-        assert_eq!(limits.max_manifest_bytes(), 4 * 1024 * 1024);
-        assert_eq!(limits.max_buffered_blob_bytes(), 64 * 1024 * 1024);
-        assert_eq!(limits.max_streamed_blob_bytes(), 16 * 1024 * 1024 * 1024);
+        assert_eq!(limits.max_manifest_bytes(), (4 << 20));
+        assert_eq!(limits.max_buffered_blob_bytes(), (64 << 20));
+        assert_eq!(limits.max_streamed_blob_bytes(), (16 << 30));
         assert_eq!(limits.max_parallel_reads(), 16);
     }
 
@@ -248,14 +250,14 @@ mod tests {
     fn refuses_unrepresentable_semaphore_before_client_construction() {
         let capacity = Semaphore::MAX_PERMITS;
         let limits = OciReadLimits::default()
-            .with_max_parallel_reads(capacity as u64)
+            .with_max_parallel_reads(widen(capacity))
             .unwrap();
         assert_eq!(limits.max_parallel_reads(), capacity);
-        let excess = limits.with_max_parallel_reads(capacity as u64 + 1);
+        let excess = limits.with_max_parallel_reads(widen(capacity).checked_add(1).unwrap());
         assert_eq!(
             excess.unwrap_err(),
             ReadLimitsError::ParallelCapacity {
-                requested: capacity + 1,
+                requested: capacity.checked_add(1).unwrap(),
                 maximum: capacity
             }
         );

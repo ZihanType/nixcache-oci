@@ -103,13 +103,14 @@ fn requested_span(headers: &HeaderMap, total: u64) -> Result<(u64, u64), RangeHe
         .strip_prefix("bytes=")
         .and_then(|s| s.split_once('-'))
         .ok_or(RangeHeaderError::Syntax)?;
+    let last = total.checked_sub(1).ok_or(RangeHeaderError::Syntax)?;
     if left.is_empty() {
-        return Ok((total.saturating_sub(offset(right)?), total - 1));
+        return Ok((total.saturating_sub(offset(right)?), last));
     }
     let end = if right.is_empty() {
-        total - 1
+        last
     } else {
-        offset(right)?.min(total - 1)
+        offset(right)?.min(last)
     };
     Ok((offset(left)?, end))
 }
@@ -124,7 +125,10 @@ pub fn validate_partial(
         return Err(RangeError::Bounds { start, end, total }.into());
     }
     // end < total，因此 total 非零且 length 不会溢出。
-    let length = end - start + 1;
+    let length = end
+        .checked_sub(start)
+        .and_then(|span| span.checked_add(1))
+        .ok_or(RangeError::Bounds { start, end, total })?;
     let actual = parse_content_length(response)?;
     if actual != Some(length) {
         return Err(RangeError::Length {

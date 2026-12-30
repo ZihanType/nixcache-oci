@@ -1,5 +1,6 @@
 use crate::error::DescriptorError;
 use bytes::Bytes;
+use nixcache_core::widen;
 use rmp_serde::{from_read, to_vec_named};
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -55,7 +56,7 @@ impl IndexCodec {
 
         // 2. 统一底层跨平台解压并反序列化
         let uncompressed = ZstdCodec::decompress_limited(raw_bytes, max_uncompressed_bytes)?;
-        let uncompressed_size = uncompressed.len() as u64;
+        let uncompressed_size = widen(uncompressed.len());
         let parsed: T = decode_metadata(&uncompressed)?;
         Ok(DecodedIndex {
             value: parsed,

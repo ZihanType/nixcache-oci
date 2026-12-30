@@ -1,5 +1,6 @@
 // 缓存内容只是可丢弃的副本；身份由实时入口给出的摘要及描述符决定。
 use bytes::Bytes;
+use nixcache_core::widen;
 
 use super::OciClient;
 use crate::{ContentDigest, transport::OciTransport};
@@ -16,8 +17,8 @@ impl<T: OciTransport + Clone> OciClient<T> {
             .transport()
             .cached_metadata(key, digest, size, limit)
             .await?;
-        if bytes.len() as u64 > limit
-            || size.is_some_and(|size| bytes.len() as u64 != size)
+        if widen(bytes.len()) > limit
+            || size.is_some_and(|size| widen(bytes.len()) != size)
             || ContentDigest::from_bytes(&bytes) != *digest
         {
             return None;

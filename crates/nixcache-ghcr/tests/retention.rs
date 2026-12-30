@@ -146,10 +146,10 @@ async fn index_commit_waits_for_the_new_ledger_without_rewriting_the_tag() {
     transport.manifest_responses.push(stale.clone());
     indexes.commit_prepared(&current).await.unwrap();
     assert_eq!(transport.sleep_durations.len(), 1);
-    let mut commits = 0;
+    let mut commits = 0usize;
     while let Some((method, url)) = transport.request_urls.pop() {
         if method == "PUT" && url.ends_with("/manifests/cache-index") {
-            commits += 1;
+            commits = commits.checked_add(1).unwrap();
         }
     }
     assert_eq!(commits, 2);
@@ -196,7 +196,7 @@ async fn permission_probe_only_deletes_its_exclusive_empty_version() {
     let text = from_utf8(&body).unwrap();
     for offset in text.match_indices(r#""size":2"#).map(|(offset, _)| offset) {
         let mut forged = text.to_owned();
-        forged.replace_range(offset..offset + 8, r#""size":3"#);
+        forged.replace_range(offset..offset.checked_add(8).unwrap(), r#""size":3"#);
         transport.manifest_responses.push(MockResponse {
             status: StatusCode::OK,
             body: Bytes::from(forged),

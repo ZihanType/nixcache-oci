@@ -22,12 +22,12 @@ impl OciTag {
         if bytes.is_empty() || bytes.len() > 128 || matches!(bytes[0], b'.' | b'-') {
             return false;
         }
-        let mut i = 0;
-        while i < bytes.len() {
-            if !bytes[i].is_ascii_alphanumeric() && !matches!(bytes[i], b'.' | b'-' | b'_') {
+        let mut remaining = bytes;
+        while let Some((&byte, rest)) = remaining.split_first() {
+            if !byte.is_ascii_alphanumeric() && !matches!(byte, b'.' | b'-' | b'_') {
                 return false;
             }
-            i += 1;
+            remaining = rest;
         }
         true
     }

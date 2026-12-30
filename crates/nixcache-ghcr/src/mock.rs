@@ -124,6 +124,9 @@ impl MockRouterTransport {
     }
 
     fn record_request(&self, method: &str, url: &str) {
+        self.call_count
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
+            .expect("模拟请求次数");
         self.request_urls
             .push((method.to_string(), url.to_string()));
     }
@@ -141,7 +144,6 @@ impl OciTransport for MockRouterTransport {
         url: &str,
         _headers: HeaderMap,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
-        self.call_count.fetch_add(1, Ordering::SeqCst);
         self.record_request("HEAD", url);
         let path = url.split_once('?').map(|(p, _)| p).unwrap_or(url);
         let mut found = None;
@@ -157,25 +159,23 @@ impl OciTransport for MockRouterTransport {
             return Ok(res);
         }
 
-        if let Some(idx) = path.rfind("/blobs/") {
-            let digest = &path[idx + 7..];
-            if let Some(entry) = self.stored_blobs.get_sync(digest) {
-                let mut headers = HeaderMap::new();
-                headers.insert("Content-Length", HeaderValue::from(entry.get().len()));
-                return Ok((StatusCode::OK, headers));
-            }
+        if let Some((_, digest)) = path.rsplit_once("/blobs/")
+            && let Some(entry) = self.stored_blobs.get_sync(digest)
+        {
+            let mut headers = HeaderMap::new();
+            headers.insert("Content-Length", HeaderValue::from(entry.get().len()));
+            return Ok((StatusCode::OK, headers));
         }
 
-        if let Some(idx) = path.rfind("/manifests/") {
-            let tag = &path[idx + 11..];
-            if let Some(entry) = self.stored_manifests.get_sync(tag) {
-                let (_bytes, digest) = entry.get();
-                let mut headers = HeaderMap::new();
-                if let Ok(val) = HeaderValue::from_str(digest) {
-                    headers.insert("Docker-Content-Digest", val);
-                }
-                return Ok((StatusCode::OK, headers));
+        if let Some((_, tag)) = path.rsplit_once("/manifests/")
+            && let Some(entry) = self.stored_manifests.get_sync(tag)
+        {
+            let (_bytes, digest) = entry.get();
+            let mut headers = HeaderMap::new();
+            if let Ok(val) = HeaderValue::from_str(digest) {
+                headers.insert("Docker-Content-Digest", val);
             }
+            return Ok((StatusCode::OK, headers));
         }
 
         Ok((StatusCode::NOT_FOUND, HeaderMap::new()))
@@ -187,7 +187,6 @@ impl OciTransport for MockRouterTransport {
         _headers: HeaderMap,
         max_bytes: u64,
     ) -> Result<(StatusCode, HeaderMap, Bytes), TransportError> {
-        self.call_count.fetch_add(1, Ordering::SeqCst);
         self.record_request("GET", url);
         if url.contains("/manifests/")
             && let Some(response) = self.manifest_responses.pop()
@@ -272,36 +271,34 @@ impl OciTransport for MockRouterTransport {
             return Ok((status, headers, body));
         }
 
-        if let Some(idx) = path.rfind("/blobs/") {
-            let digest = &path[idx + 7..];
-            if let Some(entry) = self.stored_blobs.get_sync(digest) {
-                let stored_body = entry.get().clone();
-                let body = collect_limited(
-                    url,
-                    max_bytes,
-                    futures_util::stream::once(async move { Ok(stored_body) }),
-                )
-                .await?;
-                return Ok((StatusCode::OK, HeaderMap::new(), body));
-            }
+        if let Some((_, digest)) = path.rsplit_once("/blobs/")
+            && let Some(entry) = self.stored_blobs.get_sync(digest)
+        {
+            let stored_body = entry.get().clone();
+            let body = collect_limited(
+                url,
+                max_bytes,
+                futures_util::stream::once(async move { Ok(stored_body) }),
+            )
+            .await?;
+            return Ok((StatusCode::OK, HeaderMap::new(), body));
         }
 
-        if let Some(idx) = path.rfind("/manifests/") {
-            let tag = &path[idx + 11..];
-            if let Some(entry) = self.stored_manifests.get_sync(tag) {
-                let (bytes, digest) = entry.get();
-                let mut headers = HeaderMap::new();
-                if let Ok(val) = HeaderValue::from_str(digest) {
-                    headers.insert("Docker-Content-Digest", val);
-                }
-                let body = collect_limited(
-                    url,
-                    max_bytes,
-                    futures_util::stream::once(async move { Ok(bytes.clone()) }),
-                )
-                .await?;
-                return Ok((StatusCode::OK, headers, body));
+        if let Some((_, tag)) = path.rsplit_once("/manifests/")
+            && let Some(entry) = self.stored_manifests.get_sync(tag)
+        {
+            let (bytes, digest) = entry.get();
+            let mut headers = HeaderMap::new();
+            if let Ok(val) = HeaderValue::from_str(digest) {
+                headers.insert("Docker-Content-Digest", val);
             }
+            let body = collect_limited(
+                url,
+                max_bytes,
+                futures_util::stream::once(async move { Ok(bytes.clone()) }),
+            )
+            .await?;
+            return Ok((StatusCode::OK, headers, body));
         }
 
         if path.ends_with("/tags/list") {
@@ -353,7 +350,6 @@ impl OciTransport for MockRouterTransport {
         url: &str,
         _headers: HeaderMap,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
-        self.call_count.fetch_add(1, Ordering::SeqCst);
         self.record_request("POST", url);
         let path = url.split_once('?').map(|(p, _)| p).unwrap_or(url);
         let mut found = None;
@@ -394,7 +390,6 @@ impl OciTransport for MockRouterTransport {
         headers: HeaderMap,
         body: Bytes,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
-        self.call_count.fetch_add(1, Ordering::SeqCst);
         self.record_request("PUT", url);
         self.put_requests.push(MockPutRequest {
             url: url.to_string(),
@@ -408,17 +403,14 @@ impl OciTransport for MockRouterTransport {
 
         let path = url.split_once('?').map(|(p, _)| p).unwrap_or(url);
 
-        if let Some(idx) = path.rfind("/blobs/") {
-            let digest = &path[idx + 7..];
-            if digest.starts_with("sha256:") {
-                self.stored_blobs
-                    .upsert_sync(digest.to_string(), body.clone());
-            }
+        if let Some((_, digest)) = path.rsplit_once("/blobs/")
+            && digest.starts_with("sha256:")
+        {
+            self.stored_blobs
+                .upsert_sync(digest.to_string(), body.clone());
         }
 
-        if let Some(idx) = path.rfind("/manifests/") {
-            let tag = &path[idx + 11..];
-
+        if let Some((_, tag)) = path.rsplit_once("/manifests/") {
             let digest = ContentDigest::from_bytes(&body).to_string();
             self.stored_manifests
                 .upsert_sync(tag.to_string(), (body.clone(), digest.clone()));
@@ -449,7 +441,6 @@ impl OciTransport for MockRouterTransport {
         url: &str,
         _headers: HeaderMap,
     ) -> Result<(StatusCode, HeaderMap), TransportError> {
-        self.call_count.fetch_add(1, Ordering::SeqCst);
         self.record_request("DELETE", url);
         self.delete_requests.push(url.to_string());
         let path = url.split_once('?').map(|(p, _)| p).unwrap_or(url);

@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http::{HeaderMap, HeaderValue, StatusCode};
+use nixcache_core::widen;
 use nixcache_ghcr::{
     ContentDigest, HashingStream, MockResponse, MockRouterTransport, OciClient, OciError,
     OciReadLimits, StreamHashStatus, TransportError,
@@ -29,7 +30,7 @@ async fn ghcr_upload_uses_two_step_put_and_reuses_existing_blob() {
         Ok::<Bytes, TransportError>(data.clone()),
     ]));
     let (digest, size) = client.blobs().push_stream(stream).await.unwrap();
-    assert_eq!(size, data.len() as u64);
+    assert_eq!(size, widen(data.len()));
     assert_eq!(digest, ContentDigest::from_bytes(&data));
     let transport = client.transport();
     for method in ["HEAD", "POST", "PUT"] {
