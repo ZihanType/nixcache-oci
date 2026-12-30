@@ -124,7 +124,7 @@ nixcache proxy --personal --repo owner/repo --public-key "$trusted_key" --github
 
 同一用户的初始化与导入在本机互斥，写入只允许新增，回读一致后才能补发。其他客户端不受本机锁约束。远端先检查同名 Secret 再写入，检查和写入是两次请求。避免从多台设备同时配置同一仓库。
 
-首次配置时运行 `nixcache artifact init-key --repo owner/ci --github-token-file "$token_file" --backup /path/to/private/artifact-key.age`。按提示输入备份密码。工具生成密钥，保存到当前用户的 macOS 钥匙串或 Linux Secret Service，并设置指定仓库的 `NIXCACHE_ARTIFACT_KEY`。妥善保管密码。只有加密备份可以提交到私有配置仓库，避免把明文密钥交给 Git、Nix 或命令行参数。使用 `import-key --publish-to owner/ci` 补写仓库密钥时也须显式提供令牌。
+首次配置时运行 `nixcache artifact init-key --repo owner/ci --github-token-file "$token_file" --backup /path/to/private/artifact-key.age`。等待提示后输入附件密钥的备份密码，看到第二次提示后再单独确认。创建、确认和打开备份时都会去掉首尾空白（含全角空格），保留中间空格和大小写。全为空白的密码会被拒绝。原密码若包含有意保留的首尾空白，无法按此规则打开备份。macOS 标准输入被重定向时使用系统隐藏对话框。工具生成密钥，保存到当前用户的 macOS 钥匙串或 Linux Secret Service，并设置指定仓库的 `NIXCACHE_ARTIFACT_KEY`。妥善保管密码。只有加密备份可以提交到私有配置仓库，避免把明文密钥交给 Git、Nix 或命令行参数。使用 `import-key --publish-to owner/ci` 补写仓库密钥时也须显式提供令牌。
 
 其他机器运行 `nixcache artifact import-key /path/to/private/artifact-key.age`，输入密码后即可用 `nixcache artifact decrypt --artifact-key-stored receipt.enc --output receipt.json`。无本地凭据库时，将 `--artifact-key-stored` 替换成 `--backup /path/to/private/artifact-key.age`，每次交互输入密码。Linux 的初始化和导入通过 Secret Service 接口区分未找到和读取失败。日常读取仍需安装 `secret-tool`。
 
@@ -261,7 +261,7 @@ nixcache snapshot repair $repair --claim-retry --input snapshot.enc --diagnostic
 
 `--baseline-ttl` 指定基线索引刷新间隔，默认 300 秒。代理状态中的 `baseline_ttl` 以秒计，`baseline_entries` 统计基线条目，`index_entries` 统计当前索引中的去重条目。
 
-每台设备使用独立的 GitHub 经典 PAT，仅授予 `read:packages`，账号需能读目标包。核实仓库和公钥后，在隐藏提示里输入一次 PAT。登录、状态查询、启动个人代理与刷新时都核对包的归属、私有可见性、初始化标记、拒绝匿名拉取和生产索引。核实通过后才保存 PAT 或开放代理。刷新失败也会停用固定摘要的视图，私有命中和官方回源均需等整套核验重新通过。PAT 保存在 macOS 钥匙串或 Linux Secret Service。Linux 需安装 `secret-tool`。同一份凭据用于读取 GHCR 的生产索引和归档。
+每台设备使用独立的 GitHub 经典 PAT，仅授予 `read:packages`，账号需能读目标包。核实仓库和公钥后，等到终端出现隐藏输入提示后再粘贴 PAT。工具先确认回显已关闭，去掉输入两端的空白（含全角空格）再校验令牌。终端无法安全输入或按 Ctrl+C 取消时停止，包装器也不会继续询问是否回源。登录、状态查询、启动个人代理与刷新时都核对包的归属、私有可见性、初始化标记、拒绝匿名拉取和生产索引。核实通过后才保存 PAT 或开放代理。刷新失败也会停用固定摘要的视图，私有命中和官方回源均需等整套核验重新通过。PAT 保存在 macOS 钥匙串或 Linux Secret Service。Linux 需安装 `secret-tool`。同一份凭据用于读取 GHCR 的生产索引和归档。
 
 ```fish
 set -l target --repo owner/repo --public-key "$trusted_key"

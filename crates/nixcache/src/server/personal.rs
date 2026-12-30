@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 
+use crate::terminal::read_secret;
 use axum::{
     Router,
     extract::Request,
@@ -35,7 +36,6 @@ use nixcache_ghcr::{
     OciClient, RegistryCredentials, ReqwestTransport, create_tokio_reqwest_client,
 };
 use ring::rand::{SecureRandom, SystemRandom};
-use rpassword::prompt_password;
 use tempfile::NamedTempFile;
 use tokio::time::sleep;
 use zeroize::Zeroizing;
@@ -171,6 +171,11 @@ pub(super) async fn check_package(
     })
 }
 
+pub(super) fn prompt_token() -> Result<Secrets, ProxyError> {
+    let value = read_secret("请输入本机 GHCR 只读 PAT：").context(proxy_error::Prompt2)?;
+    Secrets::parse(Zeroizing::new(value.trim().to_owned())).attach()
+}
+
 pub(super) fn from_pipe() -> Result<Secrets, ProxyError> {
     if io::stdin().is_terminal() {
         return proxy_error::Terminal2.fail();
@@ -243,10 +248,7 @@ pub async fn authenticate(args: AuthArgs, ctx: &Inputs) -> Result<(), ProxyError
     let login = matches!(args.command, Auth::Login(_));
     let key = ctx.public_key().context(proxy_error::Cli2)?.to_owned();
     let secrets = if login {
-        Secrets::parse(Zeroizing::new(
-            prompt_password("请输入本机 GHCR 只读 PAT：").context(proxy_error::ReadSecret2)?,
-        ))
-        .attach()?
+        prompt_token().attach()?
     } else {
         proxy_secrets(&repo, non_interactive).attach()?
     };

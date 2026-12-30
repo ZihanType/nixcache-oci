@@ -11,7 +11,8 @@ num-bigint = { workspace = true, features = ["std"] }
 num-rational = { workspace = true, features = ["num-bigint"] }
 num-traits = { workspace = true }
 age = { workspace = true }
-rpassword = { workspace = true }
+nix = { workspace = true, features = ["signal", "poll"] }
+rustix = { workspace = true, features = ["std", "termios"] }
 zeroize = { workspace = true, features = ["alloc"] }
 nixcache-ghcr = { workspace = true }
 arc-swap = { workspace = true }

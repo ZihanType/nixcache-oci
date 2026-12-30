@@ -8,10 +8,11 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     result,
+    str::Utf8Error,
     string::FromUtf8Error,
 };
 
-use crate::{credentials::CredentialError, options::CliError};
+use crate::{credentials::CredentialError, options::CliError, terminal::TerminalError};
 use age::{DecryptError, EncryptError};
 use base64::DecodeError;
 use clap::{Subcommand, ValueEnum};
@@ -120,11 +121,13 @@ pub enum ArtifactError {
     KeyLength { backtrace: Backtrace },
     #[error2(display("请明确指定唯一的附件密钥来源"))]
     KeySource { backtrace: Backtrace },
-    #[error2(display("已取消、两次密码不一致或系统对话框不可用"))]
+    #[error2(display("无法从终端读取备份密码（{source}）"))]
+    Prompt { source: TerminalError },
+    #[error2(display("已取消或系统对话框不可用"))]
     Dialog { backtrace: Backtrace },
     #[error2(display("无法读取备份密码（{source}）"))]
     PasswordEncoding {
-        source: FromUtf8Error,
+        source: Utf8Error,
         backtrace: Backtrace,
     },
     #[error2(display("备份密码不能为空"))]

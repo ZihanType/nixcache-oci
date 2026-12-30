@@ -20,7 +20,7 @@ def free_port():
 
 
 def login(cli, reader, pat, success):
-    # rpassword 读取控制终端，使用独立伪终端，不接触运行测试的真实终端。
+    # 登录读取控制终端，使用独立伪终端，不接触运行测试的真实终端。
     pid, fd = pty.fork()
     if pid == 0:
         os.execve(cli.binary, cli(reader, "auth", "login"), reader)
@@ -29,7 +29,7 @@ def login(cli, reader, pat, success):
         while "：".encode() not in output:
             assert select.select([fd], [], [], 10)[0]
             data = os.read(fd, 1024)
-            assert data and pat.encode() not in output, output
+            assert data and pat.strip().encode() not in output, output
             output += data
         assert "GHCR 只读 PAT".encode() in output
         os.write(fd, (pat + "\n").encode())
@@ -41,7 +41,7 @@ def login(cli, reader, pat, success):
             if not data:
                 break
             output += data
-        assert pat.encode() not in output
+        assert pat.strip().encode() not in output
     finally:
         os.close(fd)
         _, status = os.waitpid(pid, 0)
@@ -221,7 +221,7 @@ exit 1
                     assert result.returncode and "GHCR" in result.stderr
                     assert not ready.exists() and not list(directory.glob("local-*.netrc"))
             packages.failure = None
-            login(cli, ordinary, token, True)
+            login(cli, ordinary, f"　 {token} 　", True)
             assert (root / "saved").exists()
             subprocess.run(cli(ordinary, "auth", "status"), env=ordinary, timeout=10, check=True)
             listing = subprocess.check_output(cli(ordinary, "list", "--all", "--format", "paths",

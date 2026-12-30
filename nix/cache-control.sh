@@ -171,18 +171,24 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 # 每条命令有独立的读取状态，标识不含凭据，代理仍要求本机认证。
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/nixcache.XXXXXXXXXXXX")
 run_id=${tmp##*.}
 
-# 代理可能在就绪文件创建前发现签名错误。EX_DATAERR 不能进入允许降级的菜单。
+# EX_DATAERR 禁止降级。EX_IOERR 表示终端输入失败，和信号中止一样禁止继续读取菜单。
 wait_for_exit() {
   local code=0
   wait "$pid" || code=$?
   pid=
-  [[ $code != 65 ]] || fail '缓存内容校验失败，拒绝回源或编译'
-  return 1
+  case $code in
+    65) fail '缓存内容校验失败，拒绝回源或编译' ;;
+    74) exit "$code" ;;
+  esac
+  if ((code > 128)); then exit "$code"; fi
+  return "$code"
 }
 start_proxy() {
   local -a args
@@ -196,12 +202,13 @@ start_proxy() {
   args+=(--ready-file "$tmp/ready")
   case $credentials in
     login)
-      if "$tmp/nixcache" auth login --repo "$repo" --public-key "$key"; then
+      # wait 允许包装器单独收到中止信号时唤醒并清理正在读控制终端的子进程。
+      "$tmp/nixcache" auth login --repo "$repo" --public-key "$key" </dev/null &
+      pid=$!
+      if wait_for_exit; then
         # 已保存的凭据可直接重试，避免再次撤销其他客户端会话。
         credentials=stored
       else
-        # EX_DATAERR 表示索引校验失败，不能通过故障菜单回源。
-        [[ $? != 65 ]] || fail '缓存内容校验失败，拒绝回源或编译'
         return 1
       fi ;;
     temporary)

@@ -74,3 +74,12 @@ macro_rules! private_diagnostic {
         $crate::output::warn!(target: $crate::output::PRIVATE, "{}", format_args!($($arg)+))
     };
 }
+
+/// 隐藏输入只能在确认关闭回显的控制终端上提示，不能经由订阅器重定向或过滤。
+#[macro_export]
+macro_rules! secret_prompt {
+    ($tty:expr, $prompt:expr) => {{
+        use std::io::Write;
+        $tty.write_all($prompt.as_bytes())
+    }};
+}

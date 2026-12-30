@@ -1620,6 +1620,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "nixcache"
 version = "17.1.0"
 dependencies = [
@@ -1635,6 +1647,7 @@ dependencies = [
  "futures-util",
  "http-body-util",
  "mimalloc",
+ "nix",
  "nixcache-core",
  "nixcache-ghcr",
  "num-bigint",
@@ -1643,7 +1656,7 @@ dependencies = [
  "num_cpus",
  "reqwest",
  "ring",
- "rpassword",
+ "rustix",
  "scc",
  "secret-service",
  "security-framework",
@@ -2237,27 +2250,6 @@ checksum = "72f81bee8c8ef9b577d1681a70ebbc962c232461e397b22c208c43c04b67a155"
 dependencies = [
  "rmp",
  "serde",
-]
-
-[[package]]
-name = "rpassword"
-version = "8.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31faf93cc417e2ac862450bc241c6ec2453ad2e35cf3a6721e5fd5617ef6de8f"
-dependencies = [
- "libc",
- "rtoolbox",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "rtoolbox"
-version = "0.0.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fb768b4677f3225ac2d5817e9402bcac0e377ddb2c709013ff1e9728aa46c03"
-dependencies = [
- "libc",
- "windows-sys 0.101.0",
 ]
 
 [[package]]

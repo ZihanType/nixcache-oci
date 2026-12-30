@@ -35,6 +35,7 @@ case ${1:-} in
   --ghcr-snapshot|'') ;;
   *) echo "未知的回环测试组" >&2; exit 2 ;;
 esac
+python3 test/terminal_input.py "$binary"
 bash test/test-ghcr-config.sh "$binary"
 python3 test/cache-e2e.py "$binary" --package-only
 python3 test/cache-e2e.py "$binary" --ghcr-snapshot

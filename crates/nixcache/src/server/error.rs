@@ -1,3 +1,4 @@
+use crate::terminal::TerminalError;
 use error2::prelude::*;
 use nixcache_core::diagnostic;
 use std::num::TryFromIntError;
@@ -507,6 +508,8 @@ pub enum ProxyError {
     Token { backtrace: Backtrace },
     #[error2(display("临时令牌必须通过管道输入"))]
     Terminal { backtrace: Backtrace },
+    #[error2(display("无法从终端读取令牌（{source}）"))]
+    Prompt { source: TerminalError },
     #[error2(display("读取凭据失败"))]
     ReadSecret {
         source: io::Error,
@@ -631,6 +634,7 @@ impl ProxyError {
             | Self::Token { .. }
             | Self::Terminal { .. }
             | Self::ReadSecret { .. }
+            | Self::Prompt { .. }
             | Self::Revoke { .. }
             | Self::DeleteSecret { .. }
             | Self::ReadBack { .. }

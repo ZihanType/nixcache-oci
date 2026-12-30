@@ -119,11 +119,14 @@ async fn run_cli() {
         if in_actions() {
             public_warning!("{}", error.public_message());
         }
-        let code = if matches!(&error, AppError::Proxy { source: e, .. } if e.is_integrity_error())
-        {
-            65
-        } else {
-            1
+        // 临时代理按退出状态区别完整性故障和终端故障，均不得转入回源菜单。
+        let code = match &error {
+            AppError::Proxy {
+                source: ProxyError::Prompt { .. },
+                ..
+            } => 74, // EX_IOERR
+            AppError::Proxy { source, .. } if source.is_integrity_error() => 65, // EX_DATAERR
+            _ => 1,
         };
         process::exit(code);
     }

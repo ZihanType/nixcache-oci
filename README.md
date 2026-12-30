@@ -75,6 +75,8 @@ nixcache report overview --repo owner/ci --github-token-file "$token_file" --art
 
 运行 `bash test/test-e2e.sh --publication` 核对统一发布及两级验收。测试用临时签名密钥、隔离 Store 中的合成固定输出、两个平台身份和回环服务，核验完整回执、部分发布、跨尝试复用、绑定冲突、提交响应丢失及重试零写入。重跑平台没有有效新回执时保留原快照。验收覆盖增量只检查变化和探针、共享正文只下载一次、完整验收发现旧清单缺失，以及切换生产入口和满 24 小时后的只读重试行为。
 
+用 `python3 test/terminal_input.py /path/to/test-ghcr/nixcache` 单独核对提示时回显已关闭、取消后终端状态恢复、备份密码确认和导入。必须使用启用 `test-ghcr` 的隔离工具。
+
 运行 `bash test/test-e2e.sh --personal` 单独核对个人代理。测试使用模拟系统凭据、独立伪终端、回环 GHCR 和动态端口，向空 Store 复制并验签。覆盖无交互拒绝、附件解密、指定快照、分段重试和跨进程续传。运行 `python3 nix/tests/cache-control.py` 测试 Nix 包装器。两个入口均不访问真实钥匙串。Apple Silicon 发行件随[缓存构建](docs/releases.md#在缓存构建中验证-apple-silicon-工具)验证。
 
 运行 `bash test/test-e2e.sh --ghcr-snapshot` 单独核对 GHCR 快照。该测试用本机原生 Nix 离线构建三个小型派生，在隔离 Store 中签名并上传到回环注册表。独立代理按摘要将归档复制到空 Store 验签，同时检查仅续期、分片变更、未提交内容不可见和损坏时拒绝读取。两个路径共享正文时会分别核对清单和代理返回的 narinfo，重压缩后还要从旧快照取回原版。存储盘点按正文去重，检查归档缺失时的部分报告。

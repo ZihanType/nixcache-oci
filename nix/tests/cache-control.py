@@ -738,6 +738,16 @@ exec sleep 20
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(log.count(ASSET), 1)
 
+    def test_login_cancellation_and_terminal_failure_stop_the_wrapper(self):
+        _, args = self.temporary_fixture()
+        args[-1] = "login"
+        for status in (74, 129, 130, 143):
+            p, log = self.invoke(*args, "--", "nix", "build", "path:.", answer="b",
+                                 env={"LOGIN_STATUS": str(status)})
+            self.assertEqual(p.returncode, status, p.stderr)
+            self.assertNotIn("重试", p.stderr)
+            self.assertNotIn("nix build", log)
+
     def test_login_integrity_error_refuses_official_source(self):
         _, args = self.temporary_fixture()
         args[-1] = "login"

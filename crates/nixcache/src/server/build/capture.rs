@@ -343,6 +343,7 @@ impl Failure {
             | ProxyError::Token { .. }
             | ProxyError::Terminal { .. }
             | ProxyError::ReadSecret { .. }
+            | ProxyError::Prompt { .. }
             | ProxyError::Revoke { .. }
             | ProxyError::DeleteSecret { .. }
             | ProxyError::ReadBack { .. }

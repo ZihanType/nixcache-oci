@@ -24,6 +24,7 @@ pub mod round;
 pub mod server;
 pub mod snapshot;
 pub mod summary;
+mod terminal;
 pub mod validation;
 mod verification;
 pub mod workflow;

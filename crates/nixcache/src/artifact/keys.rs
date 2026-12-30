@@ -4,7 +4,10 @@ use error2::prelude::*;
 use nixcache_core::public_notice;
 
 #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
-use std::io::{IsTerminal, stdin};
+use std::{
+    io::{IsTerminal, stdin},
+    str::from_utf8,
+};
 
 use std::{
     fs,
@@ -13,6 +16,7 @@ use std::{
     process::{Command, Stdio},
 };
 
+use crate::terminal::read_secret;
 use age::{
     decrypt, encrypt,
     scrypt::{Identity, Recipient},
@@ -20,7 +24,6 @@ use age::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use nixcache_core::Repository;
-use rpassword::prompt_password;
 use zeroize::Zeroizing;
 
 use super::{ArtifactError, KEY_NAME, Key, Result, random, write_new};
@@ -59,47 +62,59 @@ pub(super) fn selected(ctx: &Inputs, backup: Option<&Path>, silent_only: bool) -
     }
 }
 
-fn password(confirm: bool) -> Result<SecretString> {
+enum PasswordPrompt {
+    Enter,
+    Confirm,
+}
+
+impl PasswordPrompt {
+    fn text(&self) -> &'static str {
+        match self {
+            Self::Enter => "请输入加密备份密码：",
+            Self::Confirm => "请再次输入备份密码：",
+        }
+    }
+
     #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
-    if !stdin().is_terminal() {
-        // macOS 无控制终端时用系统隐藏对话框，结果只进入此进程的匿名管道。
+    fn dialog(&self) -> Result<Zeroizing<String>> {
+        // 标准输入用于管道时沿用系统隐藏对话框。每次只提交一份答案给共用解析入口。
         let script = r#"on run argv
-            set answer to text returned of (display dialog "请设置或输入 artifact-key.age 的备份密码。请妥善保管，其他机器导入时需要它。" default answer "" with hidden answer with title "NixCache 加密备份" buttons {"取消", "继续"} default button "继续" cancel button "取消")
-            if answer is "" then error number -128
-            if item 1 of argv is "confirm" then
-                set repeated to text returned of (display dialog "请再次输入相同的备份密码。" default answer "" with hidden answer with title "NixCache 确认密码" buttons {"取消", "确认"} default button "确认" cancel button "取消")
-                considering case
-                    if repeated is not answer then error number -128
-                end considering
-            end if
+            set answer to text returned of (display dialog (item 1 of argv) default answer "" with hidden answer with title "NixCache 加密备份" buttons {"取消", "继续"} default button "继续" cancel button "取消")
             return answer
         end run"#;
         let output = Command::new("/usr/bin/osascript")
-            .args(["-e", script, if confirm { "confirm" } else { "open" }])
+            .args(["-e", script, self.text()])
             .output()
             .context(artifact_error::Io2)?;
+        let raw = Zeroizing::new(output.stdout);
         if !output.status.success() {
             return artifact_error::Dialog2.fail();
         }
-        let mut value =
-            String::from_utf8(output.stdout).context(artifact_error::PasswordEncoding2)?;
-        if value.ends_with('\n') {
-            value.pop();
+        let value = from_utf8(&raw).context(artifact_error::PasswordEncoding2)?;
+        Ok(Zeroizing::new(value.to_owned()))
+    }
+
+    fn read(&self) -> Result<Zeroizing<String>> {
+        #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
+        if !stdin().is_terminal() {
+            return self.dialog().attach();
         }
+        read_secret(self.text()).context(artifact_error::Prompt2)
+    }
+
+    fn password(&self) -> Result<Zeroizing<String>> {
+        let raw = self.read().attach()?;
+        let value = raw.trim();
         if value.is_empty() {
             return artifact_error::EmptyPassword2.fail();
         }
-        return Ok(SecretString::from(value));
+        Ok(Zeroizing::new(value.to_owned()))
     }
-    let value =
-        Zeroizing::new(prompt_password("请输入加密备份密码：").context(artifact_error::Io2)?);
-    if value.is_empty() {
-        return artifact_error::EmptyPassword2.fail();
-    }
-    if confirm
-        && value
-            != Zeroizing::new(prompt_password("请再次输入备份密码：").context(artifact_error::Io2)?)
-    {
+}
+
+fn password(confirm: bool) -> Result<SecretString> {
+    let value = PasswordPrompt::Enter.password().attach()?;
+    if confirm && value != PasswordPrompt::Confirm.password().attach()? {
         return artifact_error::PasswordMismatch2.fail();
     }
     Ok(SecretString::from(value.as_str()))
