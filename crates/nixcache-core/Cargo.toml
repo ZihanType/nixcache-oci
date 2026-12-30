@@ -13,5 +13,9 @@ thiserror = { workspace = true, features = ["std"] }
 sha2 = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
 
+[dev-dependencies]
+syn = { workspace = true, features = ["full", "parsing", "visit"] }
+proc-macro2 = { workspace = true, features = ["span-locations"] }
+
 [lints]
 workspace = true

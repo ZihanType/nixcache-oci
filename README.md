@@ -88,6 +88,7 @@ python3 test/test-workspace-deps.py
 python3 test/test-rust-types.py
 python3 test/test-domain-boundaries.py
 cargo fmt --all -- --check
+cargo test --locked -p nixcache-core --test numeric_syntax
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo nextest run --locked -p nixcache-ghcr
 cargo nextest run --locked --workspace

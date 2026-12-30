@@ -22,6 +22,9 @@ def violations():
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
     if workspace.get("lints", {}).get("rust", {}).get("unused_must_use") != "deny":
         yield "工作区编译必须拒绝未使用的解析结果"
+    for lint in ("as_conversions", "arithmetic_side_effects"):
+        if workspace.get("lints", {}).get("clippy", {}).get(lint) != "deny":
+            yield f"工作区必须禁用 clippy::{lint}"
     for member in workspace["members"]:
         manifest = tomllib.loads((ROOT / member / "Cargo.toml").read_text())
         if not manifest.get("lints", {}).get("workspace"):

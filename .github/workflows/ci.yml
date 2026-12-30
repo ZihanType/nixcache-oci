@@ -45,6 +45,8 @@ jobs:
       - name: Rust Code Format Check
         run: cargo fmt --check
 
+      - name: 检查 Rust 转换与四则运算语法
+        run: cargo test --locked -p nixcache-core --test numeric_syntax
       - name: Clippy Linter Check
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: 核对原始数据不能进入已核实的业务接口
