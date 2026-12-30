@@ -1,11 +1,12 @@
 //! 按每次成功发布时间回放观测。只在本机计算，不能更新生产账本。
+use nixcache_core::widen;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use nixcache_core::StoreHash;
 use serde::Serialize;
 use time::{Duration, UtcDateTime};
 
-use super::{Issue, Item, Observation, Role, Source, local_day};
+use super::{Issue, Item, Observation, ReportError, Role, Source, local_day};
 
 // ADR 0021 固定四组模拟策略，独立探针在各方案中均保留三天。
 const PROBE_DAYS: i64 = 3;
@@ -22,7 +23,11 @@ pub(super) struct Simulation {
     average_bytes: u128,
 }
 
-fn replay(rows: &[(UtcDateTime, Observation)], runtime: i64, build: i64) -> Simulation {
+fn replay(
+    rows: &[(UtcDateTime, Observation)],
+    runtime: i64,
+    build: i64,
+) -> Result<Simulation, ReportError> {
     let mut deadlines = HashMap::new();
     let mut entries = HashMap::<&StoreHash, &Item>::new();
     let mut hits = 0u64;
@@ -38,9 +43,9 @@ fn replay(rows: &[(UtcDateTime, Observation)], runtime: i64, build: i64) -> Simu
                 && p.archive.is_some()
                 && !matches!(p.source, Source::Local | Source::Missing)
         }) {
-            requests += 1;
+            requests = requests.checked_add(1).ok_or(ReportError::CountOverflow)?;
             if deadlines.get(&p.id).is_some_and(|expiry| expiry >= now) {
-                hits += 1;
+                hits = hits.checked_add(1).ok_or(ReportError::CountOverflow)?;
             }
         }
         let mut pending = Vec::new();
@@ -51,7 +56,11 @@ fn replay(rows: &[(UtcDateTime, Observation)], runtime: i64, build: i64) -> Simu
                 Role::Probe => PROBE_DAYS,
             };
             entries.insert(&p.id, p);
-            pending.push((&p.id, *now + Duration::days(days)));
+            pending.push((
+                &p.id,
+                now.checked_add(Duration::days(days))
+                    .ok_or(ReportError::DateOverflow)?,
+            ));
         }
         // 引用闭包继承最长有效期。仅在期限前进时遍历下一层，处理共享依赖和环。
         while let Some((id, expiry)) = pending.pop() {
@@ -76,11 +85,12 @@ fn replay(rows: &[(UtcDateTime, Observation)], runtime: i64, build: i64) -> Simu
                     None
                 }
             })
-            .sum();
+            .try_fold(0u128, u128::checked_add)
+            .ok_or(ReportError::Simulation)?;
         peak = peak.max(end);
-        sum += end;
+        sum = sum.checked_add(end).ok_or(ReportError::Simulation)?;
     }
-    Simulation {
+    Ok(Simulation {
         runtime,
         build,
         probe: PROBE_DAYS,
@@ -88,34 +98,42 @@ fn replay(rows: &[(UtcDateTime, Observation)], runtime: i64, build: i64) -> Simu
         requests,
         peak_bytes: peak,
         end_bytes: end,
-        average_bytes: sum / rows.len() as u128,
-    }
+        average_bytes: sum
+            .checked_div(u128::from(widen(rows.len())))
+            .ok_or(ReportError::Simulation)?,
+    })
 }
 
 pub(super) fn compare(
     rows: &[(UtcDateTime, Observation)],
     issues: &mut Vec<Issue>,
-) -> Vec<Simulation> {
+) -> Result<Vec<Simulation>, ReportError> {
     if rows
         .iter()
         .filter(|(_, o)| !o.platforms.is_empty() && o.missing.is_empty())
         .map(|(t, _)| local_day(*t))
-        .collect::<BTreeSet<_>>()
+        .collect::<Result<BTreeSet<_>, _>>()?
         .len()
         < 14
     {
         issues.push(Issue::Insufficient);
-        return Vec::new();
+        return Ok(Vec::new());
     }
     [(3, 3), (3, 1), (7, 3), (7, 1)]
+        .into_iter()
         .map(|(runtime, build)| replay(rows, runtime, build))
-        .into()
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::{Record, tests::row};
     use super::*;
+
+    #[test]
+    fn empty_simulation_cannot_report_a_zero_average() {
+        assert!(matches!(replay(&[], 3, 1), Err(ReportError::Simulation)));
+    }
 
     #[test]
     fn replay_keeps_shared_dependencies_without_double_counting() {
@@ -136,16 +154,24 @@ mod tests {
         let root = path(2, "runtime", 1);
         let rows = vec![
             (now, observation(&format!("{root},{dep}"))),
-            (now + Duration::days(2), observation(&dep)),
+            (
+                now.checked_add(Duration::days(2)).unwrap(),
+                observation(&dep),
+            ),
         ];
-        assert!(compare(&rows, &mut Vec::new()).is_empty());
-        let result = replay(&rows, 3, 1);
+        assert!(compare(&rows, &mut Vec::new()).unwrap().is_empty());
+        let result = replay(&rows, 3, 1).unwrap();
         assert_eq!(result.hits, 1);
         assert_eq!(result.peak_bytes, 5);
         let days = (0..14)
-            .map(|i| (now + Duration::days(i), observation(&dep)))
+            .map(|i| {
+                (
+                    now.checked_add(Duration::days(i)).unwrap(),
+                    observation(&dep),
+                )
+            })
             .collect::<Vec<_>>();
-        let results = compare(&days, &mut Vec::new());
+        let results = compare(&days, &mut Vec::new()).unwrap();
         assert_eq!(results.len(), 4);
         assert_eq!(results[1].hits, 13);
     }

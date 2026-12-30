@@ -1,4 +1,5 @@
 //! GC 的机器事件、人类日志和 Summary 共用同一份记录；数量与实际删除请求分开核算。
+use crate::display::{Unit, capacity};
 use std::{
     collections::HashMap,
     env,
@@ -76,24 +77,24 @@ impl GcReport {
     }
 }
 
-pub(crate) fn format_size(bytes: u64) -> String {
+pub(crate) fn format_size(bytes: u128) -> String {
     if bytes == 0 {
         return "0 KB".into();
     }
-    let units = ["KB", "MB", "GB", "TB", "PB"];
-    let mut value = bytes as f64 / 1024.0;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < units.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
+    if bytes < 1024 {
+        return capacity(bytes, Unit::SubKiB, "KB");
     }
-    let mut precision = if value < 1.0 { 3 } else { 2 };
-    if (value * 100.0).round() >= 102400.0 && unit < units.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-        precision = 2;
+    for (unit, label) in [
+        (Unit::KiB, "KB"),
+        (Unit::MiB, "MB"),
+        (Unit::GiB, "GB"),
+        (Unit::TiB, "TB"),
+    ] {
+        if unit.fits(bytes) {
+            return capacity(bytes, unit, label);
+        }
     }
-    format!("{value:.precision$} {}", units[unit])
+    capacity(bytes, Unit::PiB, "PB")
 }
 
 fn safe(value: &str) -> String {
@@ -148,7 +149,7 @@ pub(crate) enum Event {
         dry_run: bool,
         expired_paths: Vec<ExpiredPath>,
         candidate_nar_versions: usize,
-        eligible_compressed_bytes: u64,
+        eligible_compressed_bytes: u128,
         candidate_snapshots: usize,
         max_deletions: usize,
     },
@@ -157,7 +158,7 @@ pub(crate) enum Event {
         deleted_nar_versions: usize,
         already_absent_nar_versions: usize,
         pending_nar_versions: usize,
-        deleted_stored_bytes: u64,
+        deleted_stored_bytes: u128,
         deleted_snapshots: usize,
         pending_snapshots: usize,
     },
@@ -200,12 +201,23 @@ impl Event {
 }
 
 fn size(value: Option<u64>) -> String {
-    value.map(format_size).unwrap_or_else(|| "未知".into())
+    value
+        .map(u128::from)
+        .map(format_size)
+        .unwrap_or_else(|| "未知".into())
 }
 
 fn unique_size<'a>(items: impl Iterator<Item = (&'a NarDigest, Option<u64>)>) -> String {
     let sizes: HashMap<_, _> = items.collect();
-    let known = sizes.values().flatten().copied().sum();
+    let Some(known) = sizes
+        .values()
+        .flatten()
+        .copied()
+        .map(u128::from)
+        .try_fold(0u128, u128::checked_add)
+    else {
+        return "归档大小合计溢出".into();
+    };
     if sizes.values().any(Option::is_none) {
         format!("至少 {}（部分未知）", format_size(known))
     } else {
@@ -281,7 +293,7 @@ fn human_lines(event: &Event) -> Vec<String> {
             };
             lines.push(format!(
                 "[GC] {nar_digest} | {status} | 记录的归档大小 {}",
-                format_size(*stored_bytes)
+                format_size(u128::from(*stored_bytes))
             ));
             for path in store_paths {
                 lines.push(format!("  关联路径：{}", safe(path)));
@@ -407,13 +419,21 @@ mod tests {
     }
 
     #[test]
+    fn unique_bytes_can_exceed_one_archive_length() {
+        let a = digest(1);
+        let b = digest(2);
+        let sizes = [(&a, Some(u64::MAX)), (&b, Some(1)), (&b, Some(1))];
+        assert_eq!(unique_size(sizes.into_iter()), "16384.00 PB");
+    }
+
+    #[test]
     fn size_units_promote_after_rounding_and_never_use_raw_counts() {
         for (size, expected) in [
             (0, "0 KB"),
             (1, "0.001 KB"),
             (1024, "1.00 KB"),
-            (1024 * 1024 - 1, "1.00 MB"),
-            (1024 * 1024 * 1024, "1.00 GB"),
+            (1_048_576u128.checked_sub(1).unwrap(), "1.00 MB"),
+            ((1 << 30), "1.00 GB"),
         ] {
             assert_eq!(format_size(size), expected);
         }
@@ -481,7 +501,7 @@ mod tests {
         let result = |id, status, stored_bytes| Event::NarResult {
             status,
             nar_digest: digest(id),
-            manifest_digest: digest(id + 2),
+            manifest_digest: digest(id.checked_add(2).unwrap()),
             stored_bytes,
             store_paths: vec![format!("/nix/store/{id}")],
         };

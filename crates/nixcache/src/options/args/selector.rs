@@ -75,7 +75,7 @@ pub fn parse_size_str(s: &str) -> Option<u64> {
     digits
         .parse::<u64>()
         .ok()?
-        .checked_mul(1024_u64.pow(exponent))
+        .checked_mul(1024_u64.checked_pow(exponent)?)
 }
 fn size(s: &str) -> Result<u64, InvalidSize> {
     parse_size_str(s).ok_or(InvalidSize)
@@ -317,7 +317,10 @@ mod tests {
             assert_eq!(parse_time_at(value, now), Some(now));
         }
         for value in ["1d", "24H", "1440m", "86400s"] {
-            assert_eq!(parse_time_at(value, now), Some(now - SignedDuration::DAY));
+            assert_eq!(
+                parse_time_at(value, now),
+                now.checked_sub(SignedDuration::DAY)
+            );
         }
     }
 
@@ -373,7 +376,7 @@ mod tests {
         );
         assert_eq!(
             args.resolve_size_filter().unwrap(),
-            SizeFilter::range(500 * 1024 * 1024, 2 * 1024 * 1024 * 1024)
+            SizeFilter::range(500 << 20, 2 << 30)
         );
         assert!(
             args.resolve_origin_jobs()
@@ -390,7 +393,7 @@ mod tests {
             assert_eq!(predicates.store_hashes.len(), 2);
             assert_eq!(
                 predicates.size_filter,
-                SizeFilter::range(500 * 1024 * 1024, 2 * 1024 * 1024 * 1024)
+                SizeFilter::range(500 << 20, 2 << 30)
             );
         } else {
             panic!("Expected SelectionScope::Filtered");

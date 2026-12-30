@@ -7,6 +7,9 @@ edition = "2024"
 test-ghcr = ["nixcache-ghcr/test-ghcr"]
 
 [dependencies]
+num-bigint = { workspace = true }
+num-rational = { workspace = true, features = ["num-bigint"] }
+num-traits = { workspace = true }
 age = { workspace = true }
 rpassword = { workspace = true }
 zeroize = { workspace = true, features = ["alloc"] }

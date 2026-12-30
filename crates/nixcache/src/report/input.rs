@@ -428,7 +428,7 @@ pub(super) fn collect(
         match result {
             Ok(row) => rows.push(row),
             Err(source) => issues.push(Issue::Attachment {
-                index: index + 1,
+                index: index.saturating_add(1),
                 label: file.label(),
                 source,
             }),

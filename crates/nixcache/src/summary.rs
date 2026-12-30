@@ -103,7 +103,7 @@ pub async fn write_list_step_summary_to(
             };
             md.push_str(&format!(
                 "| {} | {} | `{}` | `{}` | `{}` | {} |\n",
-                i + 1,
+                i.saturating_add(1),
                 pkg_display,
                 item.system,
                 item.nar_size_human,

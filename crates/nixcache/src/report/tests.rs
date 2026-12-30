@@ -6,7 +6,10 @@ use super::{
 };
 
 fn at(day: i64) -> UtcDateTime {
-    timestamp::parse("2026-11-30T16:01:00Z").unwrap() + Duration::days(day)
+    timestamp::parse("2026-11-30T16:01:00Z")
+        .unwrap()
+        .checked_add(Duration::days(day))
+        .unwrap()
 }
 
 pub(super) fn row(day: i64, purpose: &str, paths: &str) -> Result<Row, ReportError> {
@@ -253,10 +256,37 @@ fn deduplicates_only_within_a_platform_before_reuse_and_replay() {
             .iter()
             .filter(|g| g.purpose == Group::All && g.platform == Group::All)
             .map(|g| g.paths.counts.needed)
-            .sum::<u128>();
+            .try_fold(0u128, u128::checked_add)
+            .unwrap();
         assert_eq!(reuse, u128::from(expected));
         assert_eq!(simulation.requests, expected);
     }
+}
+
+#[test]
+fn ratios_preserve_missing_values_and_round_once_at_each_output() {
+    let missing = ratio(0, 0).unwrap();
+    assert_eq!(to_string(&missing).unwrap(), "null");
+    assert_eq!(percent(missing), "缺失");
+    let third = ratio(1, 3).unwrap();
+    assert_eq!(percent(third), "33.3%");
+    let json = to_string(&third).unwrap();
+    assert_eq!(from_str::<f64>(&json).unwrap(), 33.333333333333336);
+    assert_eq!(percent(ratio(1, 16).unwrap()), "6.2%");
+    assert_eq!(percent(ratio(0, 1).unwrap()), "0.0%");
+    assert_eq!(percent(ratio(u128::MAX, u128::MAX).unwrap()), "100.0%");
+    assert!(matches!(
+        ratio(u128::MAX, 1),
+        Err(ReportError::PercentDigits(_))
+    ));
+}
+
+#[test]
+fn report_date_overflow_returns_an_error() {
+    assert!(matches!(
+        local_day(UtcDateTime::MAX),
+        Err(ReportError::DateOverflow)
+    ));
 }
 
 #[test]

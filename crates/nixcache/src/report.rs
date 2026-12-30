@@ -2,11 +2,12 @@
 mod input;
 mod simulate;
 
+use crate::display::format_percent;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::{self, Display, Formatter},
     fs, io,
-    num::NonZeroU64,
+    num::{NonZeroU64, NonZeroU128},
     path::PathBuf,
     process::ExitStatus,
 };
@@ -14,16 +15,29 @@ use std::{
 use clap::{Args, ValueEnum};
 use nixcache_core::Repository;
 use nixcache_core::{NarDigest, RunAttempt, RunId, StoreHash, json::JsonError};
+use num_bigint::{BigInt, TryFromBigIntError};
+use num_rational::BigRational;
+use num_traits::{CheckedMul, ToPrimitive};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{to_string, to_string_pretty};
 use thiserror::Error;
-use time::{Duration, UtcDateTime, error::ComponentRange};
+use time::{Duration, Time, UtcDateTime};
 
 use crate::{BuilderError, artifact::ArtifactError, inputs::Inputs, options::AuthTokenArgs};
 use simulate::Simulation;
 
 #[derive(Debug, Error)]
 pub enum ReportError {
+    #[error("历史报告计数溢出")]
+    CountOverflow,
+    #[error("报告日期超出可表示范围")]
+    DateOverflow,
+    #[error("复用百分比无法表示")]
+    Ratio,
+    #[error("百分比的显示值超出范围")]
+    PercentDigits(#[from] TryFromBigIntError<BigInt>),
+    #[error("保留模拟样本为空或累计量溢出")]
+    Simulation,
     #[error("需要 SHA-256 十六进制摘要")]
     InvalidHash,
     #[error("无效采集时间")]
@@ -50,8 +64,6 @@ pub enum ReportError {
     FutureAttempt(RunAttempt, RunAttempt),
     #[error("观测未列出参与平台")]
     NoPlatforms,
-    #[error("无法确定报告起始日期")]
-    Date(#[from] ComponentRange),
     #[error("{day} 的上传字节总量超过 u128 范围")]
     UploadOverflow { day: String },
 }
@@ -278,54 +290,84 @@ struct Counts {
     missing: u128,
 }
 impl Counts {
-    fn add(&mut self, item: &Item, n: u128) {
-        self.needed += n;
+    fn add(&mut self, item: &Item, n: u128) -> Result<(), ReportError> {
+        let add = |total: &mut u128| {
+            *total = total.checked_add(n).ok_or(ReportError::CountOverflow)?;
+            Ok::<_, ReportError>(())
+        };
+        add(&mut self.needed)?;
         if item.covered {
-            self.covered += n;
+            add(&mut self.covered)?;
         }
         match item.source {
-            Source::Local | Source::Probe => return,
-            Source::Missing => {
-                self.missing += n;
-                return;
-            }
+            Source::Local | Source::Probe => return Ok(()),
+            Source::Missing => return add(&mut self.missing),
             Source::Private | Source::CrossRunner | Source::Rerun => {
-                self.private += n;
-                self.cached += n;
-                self.cross_runner += n * u128::from(item.source == Source::CrossRunner);
-                self.rerun += n * u128::from(item.source == Source::Rerun);
+                add(&mut self.private)?;
+                add(&mut self.cached)?;
+                if item.source == Source::CrossRunner {
+                    add(&mut self.cross_runner)?;
+                }
+                if item.source == Source::Rerun {
+                    add(&mut self.rerun)?;
+                }
             }
-            Source::Built => self.built += n,
-            Source::Other => self.cached += n,
-            Source::Unknown => self.unknown += n,
+            Source::Built => add(&mut self.built)?,
+            Source::Other => add(&mut self.cached)?,
+            Source::Unknown => add(&mut self.unknown)?,
         }
-        self.added += n;
+        add(&mut self.added)
     }
 }
 
-fn ratio(n: u128, d: u128) -> Option<f64> {
-    if d == 0 {
-        None
-    } else {
-        Some(100.0 * n as f64 / d as f64)
-    }
+#[derive(Clone, Copy, Serialize)]
+#[serde(transparent)]
+struct Rate {
+    value: f64,
+    #[serde(skip)]
+    tenths: u128,
 }
+
+fn ratio(n: u128, d: u128) -> Result<Option<Rate>, ReportError> {
+    let Some(d) = NonZeroU128::new(d) else {
+        return Ok(None);
+    };
+    // 分子和分母都可能占满 128 位。先精确放大，文本按中点取偶舍入。
+    let fraction = BigRational::new(BigInt::from(n), BigInt::from(d.get()));
+    let percent = fraction
+        .checked_mul(&BigRational::from_integer(100.into()))
+        .ok_or(ReportError::Ratio)?;
+    let scaled = percent
+        .checked_mul(&BigRational::from_integer(10.into()))
+        .ok_or(ReportError::Ratio)?;
+    let whole = u128::try_from(scaled.to_integer())?;
+    let half = BigRational::new(1.into(), 2.into());
+    let tenths = if scaled.fract() == half && whole.is_multiple_of(2) {
+        whole
+    } else {
+        u128::try_from(scaled.round().to_integer())?
+    };
+    let value = percent.to_f64().ok_or(ReportError::Ratio)?;
+    Ok(Some(Rate { value, tenths }))
+}
+
 #[derive(Serialize)]
 struct Rates {
-    coverage: Option<f64>,
-    private: Option<f64>,
-    all: Option<f64>,
+    coverage: Option<Rate>,
+    private: Option<Rate>,
+    all: Option<Rate>,
     counts: Counts,
 }
 
-impl From<Counts> for Rates {
-    fn from(c: Counts) -> Self {
-        Self {
-            coverage: ratio(c.covered, c.needed),
-            private: ratio(c.private, c.added),
-            all: ratio(c.cached, c.added),
+impl TryFrom<Counts> for Rates {
+    type Error = ReportError;
+    fn try_from(c: Counts) -> Result<Self, Self::Error> {
+        Ok(Self {
+            coverage: ratio(c.covered, c.needed)?,
+            private: ratio(c.private, c.added)?,
+            all: ratio(c.cached, c.added)?,
             counts: c,
-        }
+        })
     }
 }
 
@@ -368,9 +410,13 @@ struct Samples {
     timing: Vec<Sample>,
 }
 
-fn number<T: Ord + Clone>(map: &mut BTreeMap<T, usize>, key: &Option<T>) -> Option<usize> {
-    let next = map.len() + 1;
-    Some(*map.entry(key.clone()?).or_insert(next))
+fn number<T: Ord + Clone>(
+    map: &mut BTreeMap<T, usize>,
+    key: &Option<T>,
+) -> Result<Option<usize>, ReportError> {
+    let Some(key) = key else { return Ok(None) };
+    let next = map.len().checked_add(1).ok_or(ReportError::CountOverflow)?;
+    Ok(Some(*map.entry(key.clone()).or_insert(next)))
 }
 
 fn group(
@@ -381,7 +427,7 @@ fn group(
     samples: &mut Samples,
     run: usize,
     attempt: RunAttempt,
-) {
+) -> Result<(), ReportError> {
     if !obs.missing.is_empty() {
         issues.push(Issue::Platform(day.into()));
     }
@@ -394,10 +440,16 @@ fn group(
         if let Some(t) = &platform.timing {
             let mut values = t.latency_ms.clone();
             values.sort_unstable();
-            let percentile = |p: usize| {
-                values
-                    .get((values.len() * p).div_ceil(100).saturating_sub(1))
-                    .copied()
+            let percentile = |p: usize| -> Result<_, ReportError> {
+                let rank = values
+                    .len()
+                    .checked_mul(p)
+                    .ok_or(ReportError::CountOverflow)?
+                    .div_ceil(100);
+                Ok(rank
+                    .checked_sub(1)
+                    .and_then(|index| values.get(index))
+                    .copied())
             };
             samples.timing.push(Sample {
                 day: day.into(),
@@ -405,14 +457,14 @@ fn group(
                 purpose: obs.purpose,
                 run,
                 attempt: platform.attempt,
-                input_group: number(&mut samples.inputs, &platform.input),
-                cache_group: number(&mut samples.states, &platform.baseline),
+                input_group: number(&mut samples.inputs, &platform.input)?,
+                cache_group: number(&mut samples.states, &platform.baseline)?,
                 build_ms: t.build_ms,
                 finish_ms: t.finish_ms,
                 upload_bytes: t.upload_bytes,
                 overlap_ms: t.overlap_ms,
-                latency_p50_ms: percentile(50),
-                latency_p99_ms: percentile(99),
+                latency_p50_ms: percentile(50)?,
+                latency_p99_ms: percentile(99)?,
                 known: values.len(),
                 unknown: t.unknown,
             });
@@ -432,8 +484,8 @@ fn group(
                 for label in [Group::One(system), Group::All] {
                     let (paths, bytes) =
                         groups.entry((day.to_owned(), label, purpose)).or_default();
-                    paths.add(p, 1);
-                    bytes.add(p, u128::from(p.bytes.get()));
+                    paths.add(p, 1)?;
+                    bytes.add(p, u128::from(p.bytes.get()))?;
                 }
             }
         }
@@ -444,12 +496,17 @@ fn group(
             });
         }
     }
+    Ok(())
 }
 
 // 观测按北京时间自然日汇总。
 const BEIJING: Duration = Duration::hours(8);
-fn local_day(at: UtcDateTime) -> String {
-    (at + BEIJING).date().to_string()
+fn local_day(at: UtcDateTime) -> Result<String, ReportError> {
+    Ok(at
+        .checked_add(BEIJING)
+        .ok_or(ReportError::DateOverflow)?
+        .date()
+        .to_string())
 }
 
 enum Record {
@@ -508,8 +565,11 @@ fn summarize(
         if at < since || at > now {
             continue;
         }
-        let day = local_day(at);
-        let next = runs.len() + 1;
+        let day = local_day(at)?;
+        let next = runs
+            .len()
+            .checked_add(1)
+            .ok_or(ReportError::CountOverflow)?;
         let run = *runs.entry(run).or_insert(next);
         match record {
             Record::Uploads { bytes, complete } => {
@@ -551,28 +611,30 @@ fn summarize(
                     &mut samples,
                     run,
                     attempt,
-                );
+                )?;
                 observations.push((at, obs));
             }
         }
     }
     let retention = match kind {
-        Kind::Overview | Kind::Retention => simulate::compare(&observations, &mut issues),
+        Kind::Overview | Kind::Retention => simulate::compare(&observations, &mut issues)?,
         Kind::Reuse | Kind::Uploads => Vec::new(),
     };
     let reuse = groups
         .into_iter()
-        .map(|((day, platform, purpose), (paths, bytes))| Reuse {
-            day,
-            platform,
-            purpose,
-            paths: paths.into(),
-            bytes: bytes.into(),
+        .map(|((day, platform, purpose), (paths, bytes))| {
+            Ok(Reuse {
+                day,
+                platform,
+                purpose,
+                paths: paths.try_into()?,
+                bytes: bytes.try_into()?,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, ReportError>>()?;
     Ok(Report {
-        start: local_day(since),
-        end: local_day(now),
+        start: local_day(since)?,
+        end: local_day(now)?,
         reuse,
         retention,
         uploads: uploads.into_values().collect(),
@@ -582,8 +644,8 @@ fn summarize(
     })
 }
 
-fn percent(value: Option<f64>) -> String {
-    value.map_or_else(|| "缺失".to_owned(), |n| format!("{n:.1}%"))
+fn percent(value: Option<Rate>) -> String {
+    value.map_or_else(|| "缺失".to_owned(), |n| format_percent(n.tenths))
 }
 
 fn print_rows<T: Serialize>(rows: &[T], label: &str) -> Result<(), BuilderError> {
@@ -595,12 +657,13 @@ fn print_rows<T: Serialize>(rows: &[T], label: &str) -> Result<(), BuilderError>
 
 pub async fn run(args: ReportArgs, ctx: &Inputs) -> Result<(), BuilderError> {
     let now = UtcDateTime::now();
-    let day = Duration::DAY.whole_seconds();
-    let since = UtcDateTime::from_unix_timestamp(
-        ((now + BEIJING).unix_timestamp().div_euclid(day) + 1 - i64::from(args.days)) * day
-            - BEIJING.whole_seconds(),
-    )
-    .map_err(ReportError::Date)?;
+    let days_back = args.days.checked_sub(1).ok_or(ReportError::DateOverflow)?;
+    let since = now
+        .checked_add(BEIJING)
+        .map(|at| at.replace_time(Time::MIDNIGHT))
+        .and_then(|at| at.checked_sub(Duration::days(i64::from(days_back))))
+        .and_then(|at| at.checked_sub(BEIJING))
+        .ok_or(ReportError::DateOverflow)?;
     let mut issues = Vec::new();
     let rows = input::actions(&args, since, &mut issues, ctx).await?;
     let mut report = summarize(rows, args.kind, since, now, issues)?;

@@ -3,6 +3,7 @@ pub mod cli;
 mod credentials;
 pub mod inputs;
 
+mod display;
 pub mod error;
 #[cfg(feature = "test-ghcr")]
 pub mod fixtures;

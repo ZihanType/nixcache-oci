@@ -1,4 +1,7 @@
 //! 发布进度直接写到 stdout，不受 tracing 过滤影响；其他命令默认关闭，保留机器输出。
+use crate::display::{elapsed, format_percent, seconds, tenths};
+use nixcache_core::widen;
+use std::num::NonZeroU128;
 use std::{
     fs::OpenOptions,
     future::Future,
@@ -140,11 +143,11 @@ impl Progress {
                 }
             }
             line.push_str(&format!(
-                " | 缓存命中 {}，未命中 {}（无效 {}），写入 {}，写入失败 {} | 调用 GET {} / HEAD {} / 写入 {} / DELETE {} | 重试 {} 次，退避 {:.3} 秒，其他显式等待 {:.3} 秒",
+                " | 缓存命中 {}，未命中 {}（无效 {}），写入 {}，写入失败 {} | 调用 GET {} / HEAD {} / 写入 {} / DELETE {} | 重试 {} 次，退避 {} 秒，其他显式等待 {} 秒",
                 delta.hits, delta.misses, delta.invalid, delta.stored, delta.write_errors,
                 delta.get_requests, delta.head_requests, delta.write_requests, delta.delete_requests,
-                delta.retries, delta.retry_wait_millis as f64 / 1000.0,
-                delta.requested_wait_millis.saturating_sub(delta.retry_wait_millis) as f64 / 1000.0
+                delta.retries, seconds(delta.retry_wait_millis),
+                seconds(delta.requested_wait_millis.saturating_sub(delta.retry_wait_millis))
             ));
         }
         self.message(&line);
@@ -220,7 +223,7 @@ impl Progress {
                 item = items.next() => match item {
                     Some(Ok(value)) => {
                         results.push(value);
-                        stage.completed += 1;
+                        stage.completed = stage.completed.saturating_add(1);
                         if stage.completed.is_multiple_of(REPORT_BATCH) && stage.completed < total {
                             self.report(&stage, Status::Running);
                         }
@@ -260,19 +263,18 @@ impl<'a> Stage<'a> {
     }
 
     fn line(&self, status: Status) -> String {
-        let ratio = if self.total == 0 {
-            "无待处理项".to_string()
-        } else {
-            format!("{:.1}%", self.completed as f64 * 100.0 / self.total as f64)
+        let ratio = match NonZeroU128::new(u128::from(widen(self.total))) {
+            None => "无待处理项".to_string(),
+            Some(total) => format_percent(tenths(widen(self.completed), total)),
         };
         format!(
-            "{}：{}/{}（{}），{}，已用时 {:.3} 秒",
+            "{}：{}/{}（{}），{}，已用时 {} 秒",
             self.label,
             self.completed,
             self.total,
             ratio,
             status.label(),
-            self.started.elapsed().as_secs_f64()
+            elapsed(self.started.elapsed())
         )
     }
 }
@@ -436,13 +438,14 @@ mod tests {
         let result = progress
             .wait("读取索引", async {
                 let mut counters = counters.lock().unwrap();
-                counters.hits += 3;
-                counters.misses += 1;
-                counters.invalid += 1;
-                counters.get_requests += 2;
-                counters.retries += 1;
-                counters.retry_wait_millis += 250;
-                counters.requested_wait_millis += 1250;
+                counters.hits = counters.hits.checked_add(3).unwrap();
+                counters.misses = counters.misses.checked_add(1).unwrap();
+                counters.invalid = counters.invalid.checked_add(1).unwrap();
+                counters.get_requests = counters.get_requests.checked_add(2).unwrap();
+                counters.retries = counters.retries.checked_add(1).unwrap();
+                counters.retry_wait_millis = counters.retry_wait_millis.checked_add(250).unwrap();
+                counters.requested_wait_millis =
+                    counters.requested_wait_millis.checked_add(1250).unwrap();
                 Err::<(), _>(TestFailure::Request)
             })
             .await;

@@ -1,6 +1,7 @@
 // 独立核对 已验签的生产快照与 Packages 可读版本，始终通过 HEAD 核实归档，不下载 NAR。
 mod diagnostic;
 
+use nixcache_core::widen;
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     fmt::Debug,
@@ -73,6 +74,10 @@ pub async fn probe(
 
 #[derive(Debug, Error)]
 pub enum InventoryError {
+    #[error("存储盘点的累计数量超出范围")]
+    Overflow,
+    #[error("剩余请求数超过盘点预算")]
+    Budget,
     #[error("未找到符合条件的 {system} 探针，字节上限 {max_bytes}")]
     ProbeMissing { system: SystemArch, max_bytes: u64 },
     #[error("缺少路径清单，路径 {0}")]
@@ -424,7 +429,7 @@ impl Scan {
                     }
                     break;
                 };
-                self.processed += 1;
+                self.processed = self.processed.saturating_add(1);
                 if self.processed.is_multiple_of(1000) {
                     println!("已处理 {} 个对象", self.processed);
                 }
@@ -433,7 +438,7 @@ impl Scan {
         }
     }
 
-    fn report(&self) -> Inventory<'_> {
+    fn report(&self) -> Result<Inventory<'_>, InventoryError> {
         let mut categories = [
             Category::empty('A', "当前生产索引引用的 NAR"),
             Category::empty('B', "其他可读取 NAR（历史、待删除或尚未发布）"),
@@ -454,11 +459,22 @@ impl Scan {
                 } => 2,
                 _ => 3,
             };
-            categories[index].bytes += u128::from(bytes);
-            categories[index].objects += 1;
+            let category = &mut categories[index];
+            category.bytes = category
+                .bytes
+                .checked_add(u128::from(bytes))
+                .ok_or(InventoryError::Overflow)?;
+            category.objects = category
+                .objects
+                .checked_add(1)
+                .ok_or(InventoryError::Overflow)?;
         }
-        Inventory {
-            total_bytes: categories.iter().map(|c| c.bytes).sum(),
+        Ok(Inventory {
+            total_bytes: categories
+                .iter()
+                .map(|c| c.bytes)
+                .try_fold(0u128, u128::checked_add)
+                .ok_or(InventoryError::Overflow)?,
             categories,
             complete: self.issues.is_empty(),
             issues: &self.issues,
@@ -466,7 +482,7 @@ impl Scan {
             versions: self.versions,
             requests: None,
             request_budget: None,
-        }
+        })
     }
 }
 
@@ -477,7 +493,7 @@ async fn read(oci: &Client, (kind, id): Task) -> Read {
                 oci.manifests()
                     .get_with_digest(&id)
                     .await?
-                    .map(|raw| Ok((raw.body().len() as u64, from_slice(raw.body().as_bytes())?)))
+                    .map(|raw| Ok((widen(raw.body().len()), from_slice(raw.body().as_bytes())?)))
                     .transpose()
             }
             .await;
@@ -545,7 +561,10 @@ pub async fn run(
         if number == 1 {
             first = Some(items.clone())
         }
-        scan.versions += items.len();
+        scan.versions = scan
+            .versions
+            .checked_add(items.len())
+            .ok_or(InventoryError::Overflow)?;
         for id in &items {
             scan.enqueue(Kind::Manifest, id, true);
         }
@@ -582,10 +601,15 @@ pub async fn run(
     if let Some(items) = first {
         scan.check_snapshot(&items, page(1).await.map(Some), "1");
     }
-    let mut inventory = scan.report();
+    let mut inventory = scan.report()?;
     if let Some(remaining) = oci.transport().remaining_requests() {
         inventory.request_budget = Some(request_budget);
-        inventory.requests = Some(request_budget.get() - remaining);
+        inventory.requests = Some(
+            request_budget
+                .get()
+                .checked_sub(remaining)
+                .ok_or(InventoryError::Budget)?,
+        );
     }
     let report = Report {
         repository: &repo,
@@ -675,7 +699,7 @@ mod tests {
                 result,
                 "nixcache-initialized",
             );
-            let report = scan.report();
+            let report = scan.report().unwrap();
             assert_eq!(report.complete, limit == 10);
             assert_eq!(report.categories[1].objects, limit.min(9));
             if limit < 10 {
@@ -689,7 +713,7 @@ mod tests {
         let mut scan = Scan::default();
         scan.check_snapshot(&"initial", Ok(Some("changed")), "nixcache-initialized");
         scan.check_snapshot(&"initial", Err(InventoryError::PackageMissing.into()), "1");
-        let report = scan.report();
+        let report = scan.report().unwrap();
         assert!(!report.complete);
         assert_eq!(report.failures[0].reason, Reason::Changed);
         assert_eq!(report.failures[1].reason, Reason::Recheck);
@@ -705,13 +729,13 @@ mod tests {
         scan.remember(&old, 100, false, true, false);
         scan.accept(Read::Head(old, Ok(None)), false);
         scan.remember(&id, 20, false, true, false);
-        let report = scan.report();
+        let report = scan.report().unwrap();
         assert_eq!(report.total_bytes, 20);
         assert_eq!(report.categories[0].objects, 1);
         assert!(report.complete);
         scan.remember(&id, 21, false, true, false);
-        assert!(!scan.report().complete);
-        assert_eq!(scan.report().total_bytes, 20);
+        assert!(!scan.report().unwrap().complete);
+        assert_eq!(scan.report().unwrap().total_bytes, 20);
     }
 
     #[test]
@@ -744,7 +768,7 @@ mod tests {
             scan.remember(digest, expected, true, true, false);
             scan.remember(digest, actual, true, true, true);
         }
-        let report = scan.report();
+        let report = scan.report().unwrap();
         assert_eq!(report.issues.len(), 1);
         assert_eq!(report.failures.len(), 2);
         #[derive(Deserialize)]

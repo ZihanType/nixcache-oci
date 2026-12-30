@@ -1,4 +1,5 @@
 //! 最近上传策略。先提交逻辑移除，删除受控版本，再记录检查点。
+use crate::display::elapsed;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt::{self, Display, Formatter},
@@ -31,6 +32,10 @@ use crate::{
 
 #[derive(Debug, Error)]
 pub enum RetentionError {
+    #[error("回收归档字节合计溢出")]
+    BytesOverflow,
+    #[error("回收版本计数与计划不符")]
+    Count,
     #[error("到期条目缺失，路径哈希 {0}")]
     MissingExpired(StoreHash),
     #[error("条目缺少受控清单，路径哈希 {0}")]
@@ -112,9 +117,9 @@ pub async fn run_retained_gc(args: &GcArgs, ctx: &Inputs) -> Result<(), BuilderE
     let result = retained_gc(policy, dry_run, oci, &mut report, ctx).await;
     if policy.report_format == GcReportFormat::Human {
         Progress::gc_stdout().message(&format!(
-            "回收{}：总用时 {:.3} 秒",
+            "回收{}：总用时 {} 秒",
             if result.is_ok() { "结束" } else { "失败" },
-            started.elapsed().as_secs_f64()
+            elapsed(started.elapsed())
         ));
     }
     report.finish(result.is_ok());
@@ -218,7 +223,10 @@ async fn retained_gc(
         })
         .collect::<HashMap<_, _>>()
         .values()
-        .sum::<u64>();
+        .copied()
+        .map(u128::from)
+        .try_fold(0u128, u128::checked_add)
+        .ok_or(RetentionError::BytesOverflow)?;
     output.emit(Event::Plan {
         retention_days: days,
         snapshot_retention_days: snapshot_days,
@@ -456,21 +464,25 @@ impl Plan {
     ) -> Result<(), BuilderError> {
         // 历史快照预留一成名额，两类候选均可使用对方的余量。
         let limit = limit.get();
-        let n = self
-            .paths
+        let n = self.paths.len().min(
+            limit
+                .checked_sub(self.history.len().min(limit.div_euclid(10)))
+                .ok_or(RetentionError::Count)?,
+        );
+        let h = self
+            .history
             .len()
-            .min(limit - self.history.len().min(limit / 10));
-        let h = self.history.len().min(limit - n);
+            .min(limit.checked_sub(n).ok_or(RetentionError::Count)?);
         let mut sizes = HashMap::new();
-        let mut deleted = 0;
-        let mut snapshots = 0;
-        if n + h != 0 {
+        let mut deleted = 0usize;
+        let mut snapshots = 0usize;
+        if n != 0 || h != 0 {
             let deletion = async {
                 let mut removed = Vec::new();
                 check_scheduling(oci).await?;
                 let api = oci.github()?;
                 let versions = inventory(oci, &api, production.digest()).await?;
-                let mut requests = 0;
+                let mut requests = 0usize;
                 for (digest, id, candidate) in self.paths[..n]
                     .iter()
                     .map(|c| (&c.digest, c.version.as_ref().map(|(id, _)| *id), Some(c)))
@@ -519,7 +531,7 @@ impl Plan {
                             ));
                         }
                         absent = !api.delete_verified_version(&versions[digest]).await?;
-                        requests += 1;
+                        requests = requests.checked_add(1).ok_or(RetentionError::Count)?;
                     }
                     let status = if absent {
                         Status::AlreadyAbsent
@@ -528,7 +540,7 @@ impl Plan {
                     };
                     if let Some(candidate) = candidate {
                         if !absent {
-                            deleted += 1;
+                            deleted = deleted.checked_add(1).ok_or(RetentionError::Count)?;
                             sizes.insert(
                                 &candidate.archive.nar_digest,
                                 candidate.archive.compressed_size.get(),
@@ -542,7 +554,9 @@ impl Plan {
                             store_paths: vec![production.ledger.retired_paths[digest].to_string()],
                         });
                     } else {
-                        snapshots += usize::from(!absent);
+                        snapshots = snapshots
+                            .checked_add(usize::from(!absent))
+                            .ok_or(RetentionError::Count)?;
                         output.emit(Event::SnapshotResult {
                             status,
                             manifest_digest: digest.clone(),
@@ -597,11 +611,24 @@ impl Plan {
         }
         output.emit(Event::Finished {
             deleted_nar_versions: deleted,
-            already_absent_nar_versions: n - deleted,
-            pending_nar_versions: self.paths.len() - n,
-            deleted_stored_bytes: sizes.values().sum(),
+            already_absent_nar_versions: n.checked_sub(deleted).ok_or(RetentionError::Count)?,
+            pending_nar_versions: self
+                .paths
+                .len()
+                .checked_sub(n)
+                .ok_or(RetentionError::Count)?,
+            deleted_stored_bytes: sizes
+                .values()
+                .copied()
+                .map(u128::from)
+                .try_fold(0u128, u128::checked_add)
+                .ok_or(RetentionError::BytesOverflow)?,
             deleted_snapshots: snapshots,
-            pending_snapshots: self.history.len() - h,
+            pending_snapshots: self
+                .history
+                .len()
+                .checked_sub(h)
+                .ok_or(RetentionError::Count)?,
         });
         Ok(())
     }

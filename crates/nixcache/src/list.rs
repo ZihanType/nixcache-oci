@@ -1,5 +1,7 @@
+use crate::display::{Unit, capacity};
 use nixcache_core::Repository;
 use nixcache_core::Timestamp;
+use nixcache_core::{CoreError, IndexError};
 use std::{collections::HashMap, env};
 
 use nixcache_core::{CacheQueryResult, SortBy, SortOrder, evaluate_cache_query};
@@ -17,21 +19,12 @@ use crate::{
 };
 
 pub fn format_bytes(bytes: u128) -> String {
-    const KB: u128 = 1024;
-    const MB: u128 = 1024 * KB;
-    const GB: u128 = 1024 * MB;
-    const TB: u128 = 1024 * GB;
-
-    if bytes >= TB {
-        format!("{:.2} TiB", bytes as f64 / TB as f64)
-    } else if bytes >= GB {
-        format!("{:.2} GiB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.2} MiB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.2} KiB", bytes as f64 / KB as f64)
-    } else {
-        format!("{} B", bytes)
+    match bytes {
+        n if n >= 1 << 40 => capacity(n, Unit::TiB, "TiB"),
+        n if n >= 1 << 30 => capacity(n, Unit::GiB, "GiB"),
+        n if n >= 1 << 20 => capacity(n, Unit::MiB, "MiB"),
+        n if n >= 1 << 10 => capacity(n, Unit::KiB, "KiB"),
+        _ => format!("{bytes} B"),
     }
 }
 
@@ -114,7 +107,7 @@ pub fn format_table(
 
             out.push_str(&format!(
                 "{:<4} {:<34} {:<16} {:<10} {:<20} {}\n",
-                idx + 1,
+                idx.saturating_add(1),
                 name_display,
                 item.system,
                 item.nar_size_human,
@@ -240,7 +233,13 @@ pub async fn run_list(
     let query_res: CacheQueryResult = evaluate_cache_query(&all_entries, &selector)?;
 
     let total_entries = all_entries.len();
-    let total_bytes = query_res.matched_bytes() + query_res.unmatched_bytes();
+    let overflow = || CoreError::InvalidIndex {
+        details: IndexError::QueryBytesOverflow,
+    };
+    let total_bytes = query_res
+        .matched_bytes()
+        .checked_add(query_res.unmatched_bytes())
+        .ok_or_else(overflow)?;
     let matched_entries = query_res.matched_entries().len();
     let matched_bytes = query_res.matched_bytes();
 
@@ -254,8 +253,11 @@ pub async fn run_list(
         let stat = arch_breakdown
             .entry(sys_name)
             .or_insert(ArchStat { count: 0, bytes: 0 });
-        stat.count += 1;
-        stat.bytes += u128::from(entry.nar_size.get());
+        stat.count = stat.count.checked_add(1).ok_or_else(overflow)?;
+        stat.bytes = stat
+            .bytes
+            .checked_add(u128::from(entry.nar_size.get()))
+            .ok_or_else(overflow)?;
     }
 
     // 构造条目 DTO 列表
@@ -376,8 +378,8 @@ mod tests {
     fn test_format_bytes() {
         assert_eq!(format_bytes(500), "500 B");
         assert_eq!(format_bytes(1024), "1.00 KiB");
-        assert_eq!(format_bytes(1024 * 1024 * 50), "50.00 MiB");
-        assert_eq!(format_bytes(1024 * 1024 * 1024 * 2), "2.00 GiB");
+        assert_eq!(format_bytes(50 << 20), "50.00 MiB");
+        assert_eq!(format_bytes(2 << 30), "2.00 GiB");
     }
 
     #[test]
