@@ -1,5 +1,6 @@
 """用临时用户和本地伪服务验证任意命令的参数、权限和故障选择，不运行真实 sudo。"""
 
+import fcntl
 import json
 import os
 import pty
@@ -147,12 +148,13 @@ esac
         master, slave = pty.openpty()
         try:
             if isinstance(answer, list):
-                # macOS 的终端在隐藏输入时会清空预先写入的输入，等对应提示再逐行回答。
-                attrs = termios.tcgetattr(slave)
-                attrs[3] &= ~termios.ECHO
-                termios.tcsetattr(slave, termios.TCSANOW, attrs)
+                # 包装器的标准输入是终端，后台代理的标准输入是 /dev/null。
+                # 给它们单独的控制终端，从已开启回显的状态开始验证。
+                self.assertTrue(termios.tcgetattr(slave)[3] & termios.ECHO)
                 with subprocess.Popen(["bash", *args], env={**self.env, **(env or {})},
-                                      stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                                      stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      start_new_session=True,
+                                      preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0)) as child:
                     output = b""
                     try:
                         for prompt, line in answer:
@@ -163,6 +165,8 @@ esac
                                 self.assertTrue(data)
                                 chunk += data
                             output += chunk
+                            if "PAT" in prompt:
+                                self.assertFalse(termios.tcgetattr(slave)[3] & termios.ECHO)
                             os.write(master, (line + "\n").encode())
                         stdout, stderr = child.communicate(timeout=12)
                     finally:
@@ -535,11 +539,16 @@ echo "fixture $*" >>"$LOG"
 if [[ -n ${CORRUPT_START:-} ]]; then exit 65; fi
 if [[ $1 == auth ]]; then exit "${LOGIN_STATUS:-0}"; fi
 if [[ -n ${BUSY:-} ]]; then sleep 0.15; exit 1; fi
-if [[ $* == *--github-token-stdin* ]]; then
-  read -r pat
-  [[ $pat == pat-* ]] && ! read -r extra || exit 1
-  [[ $* != *--github-token-stored* ]]
+if [[ $* == *--github-token-tty* ]]; then
+  [[ $* != *--github-token-stored* && $* != *--github-token-stdin* && ! -t 0 ]]
+  if [[ -n ${PROMPT_STATUS:-} ]]; then exit "$PROMPT_STATUS"; fi
+  [[ ${@: -2:1} == --token-read-file ]]
+  read_file=${!#}
+  [[ ! -e "$read_file" ]]
+  IFS= read -rsp '请输入本机 GHCR 只读 PAT ' pat </dev/tty
+  [[ $pat == pat-* ]] || exit 1
   echo entered >>"$LOG"
+  touch "$read_file"
 else
   [[ $* == *--github-token-stored* ]]
 fi
@@ -617,6 +626,16 @@ exec sleep 20
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("--partial-ttl-hours 18", log)
 
+    def test_temporary_input_fault_stops_before_the_menu(self):
+        _, args = self.temporary_fixture()
+        args[-1] = "temporary"
+        for status in (74, 129, 130, 143):
+            p, log = self.invoke(*args, "--", "nix", "build", "path:.", answer="b",
+                                 env={"PROMPT_STATUS": str(status)})
+            self.assertEqual(p.returncode, status, p.stderr)
+            self.assertNotIn("重试", p.stderr)
+            self.assertNotIn("nix build", log)
+
     def test_temporary_retry_reads_a_new_credential(self):
         _, args = self.temporary_fixture()
         args[-1] = "temporary"
@@ -635,6 +654,8 @@ exec sleep 20
         )
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(log.count("entered"), 2)
+        self.assertEqual(log.count("--github-token-tty"), 2)
+        self.assertNotIn("--github-token-stdin", log)
         self.assertNotIn("correct", log + p.stderr)
 
     def test_non_interactive_snapshot_is_pinned_before_running_command(self):

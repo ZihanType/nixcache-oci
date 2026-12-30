@@ -164,7 +164,7 @@ cleanup() {
   close_run
   stop_proxy
   if [[ -n "$tmp" ]]; then
-    for file in "$tmp/nixcache" "$tmp/nixcache-before-build" "$tmp/ready"; do
+    for file in "$tmp/nixcache" "$tmp/nixcache-before-build" "$tmp/ready" "$tmp/token-read"; do
       if [[ -f $file ]]; then rm -- "$file"; fi
     done
     rmdir "$tmp"
@@ -198,7 +198,7 @@ start_proxy() {
   if [[ $segments == disk ]]; then
     args+=(--partial-dir "$directory" --disk-limit-mib "$limit" --partial-ttl-hours "$ttl")
   fi
-  rm -f -- "$tmp/ready"
+  rm -f -- "$tmp/ready" "$tmp/token-read" || fail "无法清理上次启动标记"
   args+=(--ready-file "$tmp/ready")
   case $credentials in
     login)
@@ -213,12 +213,13 @@ start_proxy() {
       fi ;;
     temporary)
       [[ -t 0 ]] || fail '临时只读令牌须从交互终端隐藏输入'
-      unset ghcr_pat
-      IFS= read -rsp '请输入本机 GHCR 只读 PAT ' ghcr_pat || exit 1
-      printf '\n' >&2
-      "$tmp/nixcache" "${args[@]}" --github-token-stdin < <(printf '%s\n' "$ghcr_pat") &
+      "$tmp/nixcache" "${args[@]}" --github-token-tty --token-read-file "$tmp/token-read" </dev/null &
       pid=$!
-      unset ghcr_pat ;;
+      # 用户输入没有超时限制。代理恢复终端前，不能让故障菜单也来读取它。
+      while [[ ! -f $tmp/token-read ]]; do
+        kill -0 "$pid" 2>/dev/null || { wait_for_exit; return 1; }
+        sleep 0.1
+      done ;;
   esac
   if [[ -z $pid ]]; then "$tmp/nixcache" "${args[@]}" --github-token-stored & pid=$!; fi
   # 与 CI 刷新超时一致，给完整索引验签留出两分钟。不能接管意外占用端口的服务。

@@ -80,7 +80,9 @@ bash nix/exec-temporary.sh --config "$cache_config" --segments memory --credenti
 
 - `stored` 读取系统凭据库中已有的 PAT，保留现有代理会话。
 - `login` 隐藏输入 PAT，验证后写入系统凭据库，并撤销旧代理会话，可能中断其他下载。
-- `temporary` 隐藏输入 PAT，只通过匿名管道临时传入。常驻代理仍需单独配置凭据。
+- `temporary` 由代理通过 `--github-token-tty` 从控制终端隐藏读取本次使用的 PAT，不保存。常驻代理仍需单独配置凭据。
+
+登录和临时令牌都在确认关闭回显后提示输入，去掉令牌首尾空白。输入期间按 Ctrl+C 取消或终端故障会退出整个命令，不进入故障菜单。包装器用 `--token-read-file` 指定空的输入完成标记，收到后才开始计算两分钟启动超时。只有远端核验通过、代理创建本地会话后才会写入 `--ready-file`。
 
 源码入口调用 `bash nix/native-nix.sh` 获取原生 Nix 路径。它先查询包装器的 `nix --nixcache-native-path`，普通安装使用 `nix-store` 同目录的 Nix 或 PATH 中的 Nix。部署脚本需要提权时，执行一次查询，将同一绝对路径传给 `--native-nix` 和 `--` 后面的命令，确保预取与部署使用同一个程序。
 

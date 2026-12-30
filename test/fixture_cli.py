@@ -41,7 +41,7 @@ class FixtureCli:
                 and not (command == "auth" and args[0] == "logout") and "check-permissions" not in args:
             option("--public-key", "PUBLIC_KEY")
         if command not in ("artifact", "auth", "capture", "metrics") and args[:1] != ("restore",) \
-                and "--github-token-stored" not in args and "--github-token-stdin" not in args:
+                and "--github-token-stored" not in args and "--github-token-stdin" not in args and "--github-token-tty" not in args:
             argv.extend(["--github-token-file", self.token_file])
 
         build = command == "proxy" and "--build-targets" in args

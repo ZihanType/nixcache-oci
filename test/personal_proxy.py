@@ -1,6 +1,6 @@
 """回环 GHCR 和模拟凭据库。测试工具只允许访问显式指定的模拟程序。"""
 from base64 import b64encode
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from http.client import HTTPConnection, IncompleteRead, RemoteDisconnected
 import json
 import os
@@ -11,6 +11,9 @@ import socket
 import subprocess
 from tempfile import TemporaryDirectory
 import time
+import termios
+
+from terminal_input import PROMPT, terminal
 
 
 def free_port():
@@ -231,6 +234,34 @@ exit 1
             with proxy(cli, ordinary, root, "--segments", "memory") as (_, _, netrc):
                 subprocess.run(cli(ordinary, "auth", "logout"), env=ordinary, timeout=10, check=True)
                 assert not (root / "saved").exists() and not netrc.exists()
+
+            # 原生代理从控制终端读取临时 PAT，输入结束和核实远端后分别发出通知。
+            port = free_port()
+            entered = root / "token-read"
+            temporary_ready = root / "temporary-ready"
+            calls.write_text("")
+            args = cli(ordinary, "proxy", "--personal", "--segments", "memory", "--port", str(port),
+                       "--github-token-tty", "--token-read-file", entered, "--ready-file", temporary_ready)
+            with terminal(args, ordinary) as tty:
+                tty.prompt(PROMPT)
+                assert not entered.exists() and not temporary_ready.exists()
+                with socket.socket() as vacant:
+                    vacant.bind(("127.0.0.1", port))
+                tty.send(f"　 {token} 　\n".encode())
+                deadline = time.monotonic() + 15
+                while not temporary_ready.exists():
+                    assert tty.process.poll() is None and time.monotonic() < deadline
+                    time.sleep(0.02)
+                assert entered.read_bytes() == b""
+                assert termios.tcgetattr(tty.slave) == tty.original
+                assert (directory / f"local-{port}.netrc").is_file()
+                assert not calls.read_text() and not (root / "saved").exists()
+                # 就绪文件稍早于服务循环建立，用本地请求等待代理能实际处理连接。
+                with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+                    client.request("GET", "/nix-cache-info")
+                    assert client.getresponse().status == 401
+                tty.process.terminate()
+                assert token.encode() not in tty.finish(0)
 
             # 系统凭据和终端仅供选择一种，坏令牌不能回退到已存凭据、旧会话或上游。
             for value, requests in (("invalid-pat", 1), ("nco1_" + "x" * 43, 0), ("", 0)):

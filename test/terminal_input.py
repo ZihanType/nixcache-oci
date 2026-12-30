@@ -94,6 +94,35 @@ def check_login(cli, env):
             tty.finish(-(sig or signal.SIGINT))
 
 
+def check_proxy(cli, env):
+    directory = Path(env["HOME"])
+    entered = directory / "entered"
+    ready = directory / "ready"
+    plain = [*cli, "proxy", *TARGET]
+    personal = [*plain, "--personal", "--segments", "memory", "--ready-file", ready]
+    interactive = [*personal, "--github-token-tty", "--token-read-file", entered]
+    for args in [
+        [*plain, "--github-token-tty"], [*personal, "--token-read-file", entered],
+        *([*interactive, *extra] for extra in (["--github-token-file", "unused"],
+          ["--github-token-stdin"], ["--github-token-stored"], ["--non-interactive"],
+          ["--registry-username", "ignored"])),
+    ]:
+        with terminal(args, env) as tty:
+            tty.finish(2)
+    with terminal([*personal, "--github-token-tty", "--token-read-file", ready], env) as tty:
+        tty.finish(1)
+    no_terminal = subprocess.run(interactive, env=env, capture_output=True,
+                                 start_new_session=True, stdin=subprocess.DEVNULL, timeout=10)
+    assert no_terminal.returncode == 74
+    for value, status in ((b"  \n", 1), (b"unique-secret bad\n", 1), (b"unique-secret\tbad\n", 1),
+                          (b"unique-secret\x03", -signal.SIGINT)):
+        with terminal(interactive, env) as tty:
+            tty.prompt(PROMPT)
+            tty.send(value)
+            tty.finish(status)
+        assert not entered.exists() and not ready.exists()
+
+
 def check_backup(cli, env):
     root = Path(env["HOME"])
     backup, vault = root / "key.age", root / "vault"
@@ -170,6 +199,7 @@ def main(binary):
         env = {"HOME": directory, "PATH": os.environ["PATH"]}
         cli = [binary, "--test-ghcr-port", "1"]
         check_login(cli, env)
+        check_proxy(cli, env)
         check_backup(cli, env)
 
 

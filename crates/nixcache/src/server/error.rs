@@ -485,7 +485,9 @@ pub enum ProxyError {
     DuplicateStdin { backtrace: Backtrace },
     #[error2(display("创建本地认证文件失败：{source}"))]
     SessionFile { source: SessionError },
-    #[error2(display("无法创建临时代理就绪文件：{source}"))]
+    #[error2(display("输入完成标记和代理就绪文件必须使用不同路径"))]
+    NotificationConflict { backtrace: Backtrace },
+    #[error2(display("无法创建临时代理启动标记：{source}"))]
     ReadyFile {
         source: io::Error,
         backtrace: Backtrace,
@@ -506,7 +508,7 @@ pub enum ProxyError {
     Credentials { source: CredentialError },
     #[error2(display("GHCR 只读令牌格式无效"))]
     Token { backtrace: Backtrace },
-    #[error2(display("临时令牌必须通过管道输入"))]
+    #[error2(display("--github-token-stdin 必须使用管道输入"))]
     Terminal { backtrace: Backtrace },
     #[error2(display("无法从终端读取令牌（{source}）"))]
     Prompt { source: TerminalError },
@@ -624,6 +626,7 @@ impl ProxyError {
             | Self::DuplicateStdin { .. }
             | Self::SessionFile { .. }
             | Self::ReadyFile { .. }
+            | Self::NotificationConflict { .. }
             | Self::Revoked { .. }
             | Self::Home { .. }
             | Self::Directory { .. }

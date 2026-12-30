@@ -103,6 +103,17 @@ pub struct Args {
     #[arg(long, requires = "personal")]
     non_interactive: bool,
 
+    /// 从控制终端隐藏读取一次性 GHCR 只读令牌，不写入凭据库
+    #[arg(long, requires = "personal", conflicts_with_all = [
+        "github_token_file", "github_token_stdin", "github_token_stored",
+        "registry_username", "non_interactive"
+    ])]
+    github_token_tty: bool,
+
+    /// 输入已完成的空标记，供包装器开始计时。此时尚未核实远端权限
+    #[arg(long, requires_all = ["github_token_tty", "ready_file"])]
+    token_read_file: Option<PathBuf>,
+
     /// 启动脚本为本次调用指定的就绪文件，在绑定并取得凭据后独占创建
     #[arg(long, requires = "personal")]
     ready_file: Option<PathBuf>,
@@ -250,13 +261,28 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
     if args.personal && (addr.ip() != DEFAULT_SERVER_LISTEN || port == 0) {
         return proxy_error::PersonalAddress2.fail();
     }
+    let key = ctx.public_key().context(proxy_error::Cli2)?.to_owned();
+    let entered = if args.github_token_tty {
+        if args.token_read_file.is_some() && args.token_read_file == args.ready_file {
+            return proxy_error::NotificationConflict2.fail();
+        }
+        // 输入时不占用端口。只有终端已恢复才能允许包装器开始计算启动超时。
+        let secrets = personal::prompt_token().attach()?;
+        if let Some(path) = &args.token_read_file {
+            File::create_new(path).context(proxy_error::ReadyFile2)?;
+        }
+        Some(secrets.credentials())
+    } else {
+        None
+    };
     let listener = TcpListener::bind(addr).await.context(proxy_error::Bind2)?;
     let index_dir = args
         .personal
         .then(|| personal::directory(&repo).attach())
         .transpose()?;
-    let key = ctx.public_key().context(proxy_error::Cli2)?.to_owned();
-    let credentials = if args.personal && args.auth.stored() {
+    let credentials = if let Some(entered) = entered {
+        entered
+    } else if args.personal && args.auth.stored() {
         personal::proxy_secrets(&repo, args.non_interactive)
             .attach()?
             .credentials()

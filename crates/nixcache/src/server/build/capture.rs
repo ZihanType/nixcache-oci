@@ -333,6 +333,7 @@ impl Failure {
             | ProxyError::DuplicateStdin { .. }
             | ProxyError::SessionFile { .. }
             | ProxyError::ReadyFile { .. }
+            | ProxyError::NotificationConflict { .. }
             | ProxyError::Revoked { .. }
             | ProxyError::Home { .. }
             | ProxyError::Directory { .. }

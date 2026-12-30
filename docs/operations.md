@@ -7,7 +7,7 @@
 ## 配置目标和签名
 
 - `--repo owner/repo` 指定缓存目标仓库。工具统一追加 `/nix-cache`，例如仓库名 `owner/nix-cache` 对应 `ghcr.io/owner/nix-cache/nix-cache`。查询历史报告或管理附件密钥时，`--repo` 指定承载工作流的运行仓库。
-- 原生工具通过 `--github-token-file` 或 `--github-token-stdin` 读取令牌，二选一。令牌文件仅限当前用户读取。个人代理、列表及元数据查询还可选择 `--github-token-stored`。按需传入 `--registry-username`。读取需要包读取权限，上传需要写权限，删除还需要包管理权限。
+- 原生工具通过 `--github-token-file` 或 `--github-token-stdin` 读取令牌，二选一。令牌文件仅限当前用户读取。个人代理、列表及元数据查询还可选择 `--github-token-stored`。个人代理可单独选择 `--github-token-tty`，从控制终端读取一次性令牌。此方式不能与其他来源、`--registry-username` 或 `--non-interactive` 同用。读取需要包读取权限，上传需要写权限，删除还需要包管理权限。
 - 用 `--public-key` 显式提供独立核对的 Nix 公钥。构建代理还需通过 `--signing-key-file` 或 `--signing-key-stdin` 取得匹配的私钥。一次调用只能有一种凭据占用标准输入。代理 Action 使用 `public-key` 和 `signing-key`。
 - 只支持私有缓存。访问前核实私有性、初始化标记和匿名拉取限制。所有需要令牌的 Action 都要传 `github-token`。下面的命令用 `$token_file`、`$artifact_file` 表示受限凭据文件路径，用 `$trusted_key` 表示可信公钥。
 
@@ -276,7 +276,7 @@ nixcache proxy --personal $target --github-token-stored --segments disk --partia
 
 注销会尝试删除系统凭据、撤销本地会话、清理下载残片。失败时逐项报告，重新运行 `nixcache auth logout --repo owner/repo` 可重试全部操作。
 
-个人代理仅监听 127.0.0.1。让 Nix 的用户配置使用 `http://127.0.0.1:37515` 和 `netrc-file = /用户主目录/.cache/nixcache-proxy/owner/repo/local-37515.netrc`。仓库名小写。通过读取权限和快照检查后，代理才生成 0600 文件，里面只有本地随机口令。指定其他端口时，Nix 的地址和文件名都要改用同一端口。请保留签名检查，不要把私有代理配置给所有用户。切换凭据后服务管理器需重启代理。临时代理也可以向 `--personal --github-token-stdin` 传匿名管道，只输入一行 GHCR PAT，仅供本次进程使用。使用同一用户的 netrc 向 `/_refresh` 发 POST 强制访问生产索引，GET `/_status` 读取快照摘要、归档字节计数和连接状态。
+个人代理仅监听 127.0.0.1。让 Nix 的用户配置使用 `http://127.0.0.1:37515` 和 `netrc-file = /用户主目录/.cache/nixcache-proxy/owner/repo/local-37515.netrc`。仓库名小写。通过读取权限和快照检查后，代理才生成 0600 文件，里面只有本地随机口令。指定其他端口时，Nix 的地址和文件名都要改用同一端口。请保留签名检查，不要把私有代理配置给所有用户。切换凭据后服务管理器需重启代理。临时代理交互使用 `proxy --personal --github-token-tty`，脚本使用 `--github-token-stdin` 传入匿名管道。两者都只读取一行 GHCR PAT，去掉首尾空白后仅供本次进程使用。使用同一用户的 netrc 向 `/_refresh` 发 POST 强制访问生产索引，GET `/_status` 读取快照摘要、归档字节计数和连接状态。
 
 远程维护时给 `auth status`、`proxy --personal`、`metadata`、`list` 和 `artifact decrypt` 分别加 `--non-interactive`。该选项在有终端时也生效。macOS 先禁止本进程的钥匙串交互并复查状态，再按服务名与账号查找一次，最后恢复原交互状态。不会解锁钥匙串或更改访问控制。Linux 的 `secret-tool` 无法保证不请求桌面授权，静默模式直接停止。显式传入 `--github-token-stdin` 的代理无需访问系统凭据库。
 
