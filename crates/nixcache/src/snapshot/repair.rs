@@ -1,6 +1,7 @@
 //! 验收诊断只决定复核范围。用原快照和当前生产索引双重核对写入依据。
 use crate::workflow::workflow_error;
 use error2::prelude::*;
+use nixcache_core::cli_result;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -216,7 +217,7 @@ pub(super) async fn confirm(
     let ticket = Retry::try_new(run, identity.round(), attempt, identity.frozen_at())
         .context(workflow_error::Core2)?;
     if claim_retry && current.ledger.retries.get(token) != Some(&ticket) {
-        println!("{}", to_string(&summary).context(workflow_error::Encode2)?);
+        cli_result!("{}", to_string(&summary).context(workflow_error::Encode2)?);
         return Ok(());
     }
     let old = current.ledger.isolated.clone();
@@ -373,7 +374,7 @@ fn isolate(ledger: &mut UploadLedgerDraft, hash: &StoreHash, cause: Isolation) {
 impl Summary {
     fn finish(self, outcome: Result<()>) -> Result<()> {
         if outcome.is_ok() {
-            println!("{}", to_string(&self).context(workflow_error::Encode2)?);
+            cli_result!("{}", to_string(&self).context(workflow_error::Encode2)?);
         }
         if self.uncertain.is_empty() {
             return outcome;
@@ -482,7 +483,7 @@ pub(super) async fn retries(session: &Run<'_>, auth: AuthTokenArgs) -> Result<()
         .filter(|ticket| !ticket.claimed() && ticket.active(now))
         .map(Retry::snapshot)
         .collect::<Vec<_>>();
-    println!("{}", to_string(&plans).context(workflow_error::Encode2)?);
+    cli_result!("{}", to_string(&plans).context(workflow_error::Encode2)?);
     Ok(())
 }
 

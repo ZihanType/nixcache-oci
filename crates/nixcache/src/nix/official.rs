@@ -3,6 +3,7 @@ use crate::error::builder_error;
 use crate::validation::export_error;
 use error2::prelude::*;
 use nixcache_core::PublicKey;
+use nixcache_core::diagnostic;
 use nixcache_core::signature::fingerprint;
 use nixcache_core::widen;
 use std::time::Duration;
@@ -124,7 +125,10 @@ async fn fetch(client: &Client, base: &str, hash: &StoreHash) -> Option<NarInfo>
             ..
         }) => None,
         Err(error) => {
-            tracing::warn!(target:"nixcache::diagnostic", "未取得官方证明，继续按本地证据处理\n{}",error.backtrace().error_message());
+            diagnostic!(
+                "未取得官方证明，继续按本地证据处理\n{}",
+                error.backtrace().error_message()
+            );
             None
         }
     }

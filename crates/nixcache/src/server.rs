@@ -5,6 +5,7 @@ use crate::{init::check_private_package, production::Production};
 use error2::prelude::*;
 use nixcache_core::PublicKey;
 use nixcache_core::Repository;
+use nixcache_core::diagnostic;
 use std::{
     collections::HashMap,
     fs::File,
@@ -18,7 +19,7 @@ use nixcache_core::{IndexEntry, StoreHash, SystemArch};
 use nixcache_ghcr::{ContentDigest, OciClient, ReqwestTransport, create_tokio_reqwest_client};
 use reqwest::{Client, redirect::Policy};
 use tokio::{net::TcpListener, signal::ctrl_c};
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::{
     BuilderError,
@@ -270,8 +271,14 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
             .checked_mul(1 << 20)
             .expect("u32 MiB 换算为字节最多 52 位");
         let ttl = Duration::from_hours(u64::from(directory.ttl_hours.get()));
-        Store::new(index_dir.as_deref()?, directory.parent, limit, ttl).attach()
-            .inspect_err(|error| warn!(target: "nixcache::diagnostic", "分段目录不可用，仅在进程内重试\n{}", error.backtrace().error_message()))
+        Store::new(index_dir.as_deref()?, directory.parent, limit, ttl)
+            .attach()
+            .inspect_err(|error| {
+                diagnostic!(
+                    "分段目录不可用，仅在进程内重试\n{}",
+                    error.backtrace().error_message()
+                )
+            })
             .ok()
     });
     let upstream_caches = args.cache.resolve_upstream_list();

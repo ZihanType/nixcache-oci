@@ -1,6 +1,7 @@
 //! 按 HTTP 客户端实际消费的请求体计量；复用已有 blob 不产生记录，重试分别计量。
 use error2::prelude::*;
 use nixcache_core::widen;
+use nixcache_core::{private_diagnostic, public_warning};
 use std::num::TryFromIntError;
 use std::{
     fmt,
@@ -196,7 +197,7 @@ impl UploadJournal {
             .sequence
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         else {
-            eprintln!("警告：上传计量序号耗尽，本次请求未计量");
+            public_warning!("警告：上传计量序号耗尽，本次请求未计量");
             return inner;
         };
         let id = UploadRequestId::try_from(format!("{}-{}", self.0.prefix, sequence))
@@ -208,8 +209,11 @@ impl UploadJournal {
             })
             .attach()
         {
-            tracing::warn!(target: "nixcache::private", "无法记录上传开始时间\n{}", error.backtrace().error_message());
-            eprintln!("警告：无法记录上传开始时间");
+            private_diagnostic!(
+                "无法记录上传开始时间\n{}",
+                error.backtrace().error_message()
+            );
+            public_warning!("警告：无法记录上传开始时间");
             return inner;
         }
         CountingStream {
@@ -275,8 +279,8 @@ impl CountingStream {
             timeline: mem::take(&mut self.timeline),
         };
         if let Err(error) = self.journal.write(event).attach() {
-            tracing::warn!(target: "nixcache::private", "上传计量日志不完整\n{}", error.backtrace().error_message());
-            eprintln!("警告：上传计量日志不完整");
+            private_diagnostic!("上传计量日志不完整\n{}", error.backtrace().error_message());
+            public_warning!("警告：上传计量日志不完整");
         }
     }
 }
@@ -292,8 +296,8 @@ impl Stream for CountingStream {
                 {
                     // 缺失 End 会让报告明确标记不完整，上传流本身继续交付。
                     self.finished = true;
-                    tracing::warn!(target: "nixcache::private", "上传计量失败\n{}", error.backtrace().error_message());
-                    eprintln!("警告：上传计量失败");
+                    private_diagnostic!("上传计量失败\n{}", error.backtrace().error_message());
+                    public_warning!("警告：上传计量失败");
                 }
                 Poll::Ready(Some(Ok(bytes)))
             }

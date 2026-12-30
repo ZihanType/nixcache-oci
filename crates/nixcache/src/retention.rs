@@ -163,7 +163,7 @@ pub async fn run_retained_gc(args: &GcArgs, ctx: &Inputs) -> Result<(), BuilderE
         .await
         .attach();
     if policy.report_format == GcReportFormat::Human {
-        Progress::gc_stdout().message(&format!(
+        Progress::gc().message(&format!(
             "回收{}：总用时 {} 秒",
             if result.is_ok() { "结束" } else { "失败" },
             elapsed(started.elapsed())
@@ -189,7 +189,7 @@ async fn retained_gc(
     let key = ctx.public_key().context(builder_error::Cli2)?.to_owned();
     check_scheduling(&oci).await.attach()?;
     let progress = if policy.report_format == GcReportFormat::Human {
-        Progress::gc_stdout()
+        Progress::gc()
             .with_file(ctx.progress_file.clone())
             .with_transport(oci.transport().clone())
     } else {

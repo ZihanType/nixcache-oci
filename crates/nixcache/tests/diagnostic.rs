@@ -74,4 +74,28 @@ fn private_trace_survives_sealing_without_reaching_public_output() {
     let open = invoke(true, &["open", "diagnostic", "sealed", "plain"]);
     assert!(open.status.success(), "{open:?}");
     assert_eq!(fs::read_to_string(file("plain")).unwrap(), trace);
+
+    // 解密到管道时保留原始字节，不能经文本日志追加换行或转义非 UTF-8 内容。
+    let raw = b"\x00\xff\nplain";
+    fs::write(file("binary"), raw).unwrap();
+    assert!(
+        invoke(true, &["seal", "diagnostic", "binary", "binary.enc"])
+            .status
+            .success()
+    );
+    let decrypted = Command::new(env!("CARGO_BIN_EXE_nixcache"))
+        .current_dir(directory.path())
+        .env("GITHUB_ACTIONS", "false")
+        .args([
+            "artifact",
+            "decrypt",
+            "binary.enc",
+            "--artifact-key-file",
+            "key",
+        ])
+        .output()
+        .unwrap();
+    assert!(decrypted.status.success(), "{decrypted:?}");
+    assert_eq!(decrypted.stdout, raw);
+    assert!(decrypted.stderr.is_empty());
 }

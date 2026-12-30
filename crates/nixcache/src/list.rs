@@ -3,6 +3,7 @@ use crate::error::builder_error;
 use error2::prelude::*;
 use nixcache_core::Repository;
 use nixcache_core::Timestamp;
+use nixcache_core::cli_result;
 use nixcache_core::error::core_error;
 use nixcache_core::error::index_error;
 use nixcache_core::json::json_error;
@@ -345,30 +346,30 @@ pub async fn run_list(
     match format {
         OutputFormat::Table => {
             let table_str = format_table(&report, &displayed_items, details);
-            println!("{}", table_str);
+            cli_result!("{}", table_str);
         }
         OutputFormat::Json => {
             let json_str = serde_json::to_string_pretty(&report)
                 .context(json_error::Encode2)
                 .context(builder_error::Json2)?;
-            println!("{}", json_str);
+            cli_result!("{}", json_str);
         }
         OutputFormat::Ndjson => {
             for item in &displayed_items {
                 let json_line = serde_json::to_string(item)
                     .context(json_error::Encode2)
                     .context(builder_error::Json2)?;
-                println!("{}", json_line);
+                cli_result!("{}", json_line);
             }
         }
         OutputFormat::Paths => {
             for item in &displayed_items {
-                println!("{}", item.store_path);
+                cli_result!("{}", item.store_path);
             }
         }
         OutputFormat::Summary => {
             let summary_str = format_summary(&report);
-            println!("{}", summary_str);
+            cli_result!("{}", summary_str);
         }
     }
 

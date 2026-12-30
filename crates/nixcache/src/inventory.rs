@@ -1,4 +1,5 @@
 use nixcache_core::json::json_error;
+use nixcache_core::{public_notice, public_warning};
 // 独立核对 已验签的生产快照与 Packages 可读版本，始终通过 HEAD 核实归档，不下载 NAR。
 use crate::error::builder_error;
 use error2::prelude::*;
@@ -272,7 +273,7 @@ impl Scan {
 
     fn record(&mut self, failure: Failure) {
         if self.issues.insert(failure.reason) {
-            eprintln!("[GHCR 统计失败] {}", failure.reason);
+            public_warning!("[GHCR 统计失败] {}", failure.reason);
         }
         self.failures.push(failure);
     }
@@ -460,7 +461,7 @@ impl Scan {
                 };
                 self.processed = self.processed.saturating_add(1);
                 if self.processed.is_multiple_of(1000) {
-                    println!("已处理 {} 个对象", self.processed);
+                    public_notice!("已处理 {} 个对象", self.processed);
                 }
                 self.accept(result, current);
             }

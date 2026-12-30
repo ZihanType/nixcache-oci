@@ -3,6 +3,7 @@
 use crate::error::authentication_error;
 use crate::error::oci_error;
 use error2::prelude::*;
+use nixcache_core::diagnostic;
 use std::{io::ErrorKind, sync::Arc, time::Duration};
 
 use bytes::Bytes;
@@ -78,7 +79,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
         reason: ReadFailure,
         trace: Box<str>,
     ) {
-        tracing::warn!(target: "nixcache::diagnostic", "{operation} 第 {attempt} 次失败，等待 {delay:?} 后重试\n{trace}");
+        diagnostic!("{operation} 第 {attempt} 次失败，等待 {delay:?} 后重试\n{trace}");
         if let Some(observe) = &self.read_retry {
             observe(ReadRetry {
                 operation,

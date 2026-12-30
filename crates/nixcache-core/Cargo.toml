@@ -12,6 +12,7 @@ strum = { workspace = true, features = ["std", "derive"] }
 error2 = { workspace = true, features = ["derive"] }
 sha2 = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
+tracing = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 syn = { workspace = true, features = ["full", "parsing", "visit"] }

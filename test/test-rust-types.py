@@ -34,6 +34,11 @@ def violations():
     for path in sorted((ROOT / "crates").rglob("*.rs")):
         text = path.read_text()
         rules = RULES.copy()
+        if "src" in path.relative_to(ROOT).parts:
+            if path != ROOT / "crates/nixcache/src/diagnostic.rs":
+                rules["命令文本和提示必须走输出宏"] = r"\be?print(?:ln)?!\s*[(\[{]"
+            if path != ROOT / "crates/nixcache-core/src/output.rs":
+                rules["输出目标统一由专用宏定义"] = r'\btarget:\s*"nixcache::|"nixcache::(?:result|public|terminal|diagnostic|private)"'
         if path != JSON:
             rules["JSON 输入必须先校验重复键"] = DECODER
         for reason, pattern in rules.items():

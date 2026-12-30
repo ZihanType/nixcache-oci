@@ -2,6 +2,7 @@
 use crate::error::builder_error;
 use error2::prelude::*;
 use nixcache_core::json::json_error;
+use nixcache_core::{cli_result, public_warning};
 mod input;
 mod simulate;
 
@@ -678,7 +679,7 @@ fn percent(value: Option<Rate>) -> String {
 
 fn print_rows<T: Serialize>(rows: &[T], label: &str) -> Result<(), BuilderError> {
     for row in rows {
-        println!(
+        cli_result!(
             "{label}  {}",
             to_string(row)
                 .context(json_error::Encode2)
@@ -747,18 +748,18 @@ pub async fn run(args: ReportArgs, ctx: &Inputs) -> Result<(), BuilderError> {
         .context(builder_error::Io2)?;
     }
     if args.json {
-        println!(
+        cli_result!(
             "{}",
             to_string_pretty(&report)
                 .context(json_error::Encode2)
                 .context(builder_error::Json2)?
         );
     } else {
-        println!("缓存统计  {} 至 {}（北京时间）", report.start, report.end);
+        cli_result!("缓存统计  {} 至 {}（北京时间）", report.start, report.end);
         for item in &report.reuse {
             let c = &item.paths;
             let b = &item.bytes;
-            println!(
+            cli_result!(
                 "{} {} {}  覆盖 {} / {}  私有复用 {} / {}  全部复用 {} / {}（路径数 / NAR 大小）  同轮跨机 {}  重跑 {}",
                 item.day,
                 to_string(&item.platform)
@@ -782,7 +783,7 @@ pub async fn run(args: ReportArgs, ctx: &Inputs) -> Result<(), BuilderError> {
         print_rows(&report.timing, "平台样本（null 表示未知）").attach()?;
         print_rows(&report.retention, "保留模拟").attach()?;
         for issue in &report.issues {
-            eprintln!("警告  {issue}");
+            public_warning!("警告  {issue}");
         }
     }
     Ok(())

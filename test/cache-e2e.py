@@ -493,6 +493,14 @@ with TemporaryDirectory() as credentials, ThreadingHTTPServer(("127.0.0.1", 0), 
     assert plan["snapshotRetentionDays"] == 7 and plan["candidateNarVersions"] == 0
     # 运行身份必须与当前作业一致，旧业务变量不参与交叉校验。
     worker = dict(env, GITHUB_ACTIONS="true", GITHUB_REPOSITORY="fixture/ci")
+    # 结果通道不受日志级别影响。JSON 前后不得出现日志标记，也不能触发诊断附件。
+    trace = Path(credentials, "result-trace")
+    for level in ("off", "trace"):
+        result = subprocess.run(cli(worker, "metadata", "--diagnostic-output", trace),
+                                env=dict(worker, RUST_LOG=level), capture_output=True,
+                                check=True, timeout=command_timeout)
+        assert result.stdout == b'{\n  "entries": 0\n}\n', result.stdout
+        assert not result.stderr and not trace.exists()
     error = check("init", "--run-id", "124", worker=worker, success=False)
     assert error.strip() == "显式运行信息与当前作业不符", error
     error = check("init", "--repo", "private-input", worker=worker, success=False)

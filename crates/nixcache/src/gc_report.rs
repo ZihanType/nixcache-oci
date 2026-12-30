@@ -1,10 +1,11 @@
 //! GC 的机器事件、人类日志和 Summary 共用同一份记录；数量与实际删除请求分开核算。
 use crate::display::{Unit, capacity};
+use nixcache_core::{cli_result, public_warning};
 use std::{
     collections::HashMap,
     env,
     fs::{File, OpenOptions},
-    io::{self, Write, stdout},
+    io::{self, Write},
     path::Path,
 };
 
@@ -47,26 +48,23 @@ impl GcReport {
         }
         if self.human {
             for line in human_lines(&event) {
-                let _ = writeln!(stdout().lock(), "{line}");
+                cli_result!("{line}");
             }
         } else if let Ok(line) = line {
-            let _ = writeln!(stdout().lock(), "{line}");
+            cli_result!("{line}");
         }
         self.events.push(event);
     }
 
     pub(crate) fn finish(&self, success: bool) {
         if self.audit_failed {
-            eprintln!("GC 审计文件写入不完整，请以已确认的日志和结果为准。");
+            public_warning!("GC 审计文件写入不完整，请以已确认的日志和结果为准。");
         }
         if !self.human {
             return;
         }
         if !success {
-            let _ = writeln!(
-                stdout().lock(),
-                "[GC] 本轮未完成，已发出的成功删除请求见上文；最终待处理数量尚未确认。"
-            );
+            cli_result!("[GC] 本轮未完成，已发出的成功删除请求见上文；最终待处理数量尚未确认。");
         }
         if let Some(path) = env::var_os("GITHUB_STEP_SUMMARY") {
             let summary = render_summary(&self.events, success && !self.audit_failed);

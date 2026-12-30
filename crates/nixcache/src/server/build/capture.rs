@@ -10,6 +10,7 @@ use crate::server::{
 use error2::prelude::*;
 use nixcache_core::error::core_error;
 use nixcache_core::{Repository, Timestamp};
+use nixcache_core::{cli_result, diagnostic};
 use std::{
     collections::{HashMap, HashSet},
     fs::{read, read_to_string},
@@ -125,7 +126,7 @@ pub async fn capture(
         }
         2 => {
             save(&dir.join("empty"), b"empty\n").attach()?;
-            println!("本平台没有可发布的构建产物");
+            cli_result!("本平台没有可发布的构建产物");
             Ok(())
         }
         status => Err(build_error::Status2 { value: status }
@@ -182,7 +183,10 @@ async fn closure(
             match NixCli.local_path_infos(batch).await.attach() {
                 Ok(rows) if rows.iter().map(|row| &row.path).eq(batch) => items.extend(rows),
                 Err(error) if batch.len() > 1 => {
-                    tracing::warn!(target:"nixcache::diagnostic", "路径信息查询失败，拆分批次重试\n{}",error.backtrace().error_message());
+                    diagnostic!(
+                        "路径信息查询失败，拆分批次重试\n{}",
+                        error.backtrace().error_message()
+                    );
                     // path-info 对同批引用环无法拓扑排序。只拆失败批，保留其他批的结果。
                     let (left, right) = batch.split_at(batch.len().div_euclid(2));
                     batches.extend([right, left]);

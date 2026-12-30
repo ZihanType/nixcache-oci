@@ -4,6 +4,7 @@ use crate::error::compression_error;
 use crate::error::nix_exec_error;
 use crate::validation::export_error;
 use error2::prelude::*;
+use nixcache_core::diagnostic;
 use nixcache_core::error::core_error;
 use nixcache_core::widen;
 use nixcache_ghcr::error::transport_error;
@@ -169,7 +170,7 @@ impl ExportAttempts {
             if self.used == limit || !transient {
                 return result;
             }
-            tracing::warn!(target: "nixcache::diagnostic", "重试导出 attempt={}\n{}",self.used, render(error));
+            diagnostic!("重试导出 attempt={}\n{}", self.used, render(error));
         }
         Err(export_error::Exhausted2
             .build()

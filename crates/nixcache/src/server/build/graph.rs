@@ -3,6 +3,7 @@
 use crate::server::error::build_error;
 use crate::server::error::proxy_error;
 use error2::prelude::*;
+use nixcache_core::diagnostic;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt::{self, Formatter},
@@ -155,9 +156,14 @@ async fn realised<'a>(
     )
     .await
     .attach()
-    .inspect_err(|error|tracing::warn!(target:"nixcache::diagnostic", "依赖图查询失败，改为核实候选路径\n{}",error.backtrace().error_message()))
-    {
-        return str::from_utf8(&result.stdout).context(proxy_error::Encoding2)?
+    .inspect_err(|error| {
+        diagnostic!(
+            "依赖图查询失败，改为核实候选路径\n{}",
+            error.backtrace().error_message()
+        )
+    }) {
+        return str::from_utf8(&result.stdout)
+            .context(proxy_error::Encoding2)?
             .lines()
             .map(StorePath::parse)
             .collect::<Result<_, _>>()

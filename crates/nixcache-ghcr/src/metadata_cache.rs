@@ -1,5 +1,6 @@
 // 仅保存按内容摘要校验过的元数据原始表示；目录可复制为 artifact，丢失或损坏均回源。
 use error2::prelude::*;
+use nixcache_core::diagnostic;
 use nixcache_core::widen;
 use std::num::TryFromIntError;
 use std::{
@@ -196,8 +197,10 @@ impl MetadataDiskCache {
             Err(error) => {
                 progress(&self.counts.misses, 1);
                 progress(&self.counts.invalid, 1);
-                tracing::warn!(target: "nixcache::diagnostic", "元数据缓存读取失败，重新请求远端\n{}",
-                    error.backtrace().error_message());
+                diagnostic!(
+                    "元数据缓存读取失败，重新请求远端\n{}",
+                    error.backtrace().error_message()
+                );
                 None
             }
         }
@@ -263,8 +266,10 @@ impl MetadataDiskCache {
             Ok(()) => progress(&self.counts.stored, 1),
             Err(error) => {
                 progress(&self.counts.write_errors, 1);
-                tracing::warn!(target: "nixcache::diagnostic", "元数据缓存写入失败，继续使用远端结果\n{}",
-                    error.backtrace().error_message());
+                diagnostic!(
+                    "元数据缓存写入失败，继续使用远端结果\n{}",
+                    error.backtrace().error_message()
+                );
             }
         }
     }

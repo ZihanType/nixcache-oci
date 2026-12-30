@@ -4,6 +4,7 @@ use crate::round::rejection::receipt_failure;
 use crate::workflow::workflow_error;
 use error2::prelude::*;
 use nixcache_core::PublicKey;
+use nixcache_core::public_warning;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
@@ -622,7 +623,7 @@ async fn prepare<'a>(
                         reason: error.into(),
                     },
                 );
-                eprintln!("{system} 回执缺失或核验失败，已排除此平台");
+                public_warning!("{system} 回执缺失或核验失败，已排除此平台");
                 continue;
             }
         };
@@ -662,7 +663,7 @@ async fn prepare<'a>(
                     .any(|item| hidden.contains(item.path.hash()))
             {
                 round.rejected.insert(*system, Rejection::Isolated {});
-                eprintln!("{system} 原回执包含仍隔离的路径，已排除此平台");
+                public_warning!("{system} 原回执包含仍隔离的路径，已排除此平台");
                 continue;
             }
         }

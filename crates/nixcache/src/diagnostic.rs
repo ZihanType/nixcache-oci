@@ -1,4 +1,4 @@
-//! 只向本地终端和调用方指定的私有文件报告诊断。普通 tracing 事件可能包含 URL 和请求头。
+//! 命令结果与诊断按用途分流。普通 tracing 事件可能包含 URL 和请求头，默认不输出。
 use std::{
     error::Error,
     fmt,
@@ -10,7 +10,10 @@ use std::{
 };
 
 use error2::Error2;
-use nixcache_core::CoreError;
+use nixcache_core::{
+    CoreError,
+    output::{DIAGNOSTIC, PRIVATE, PUBLIC, RESULT, TERMINAL},
+};
 use tracing::{
     Event, Subscriber,
     field::{Field, Visit},
@@ -112,8 +115,7 @@ struct Output {
 
 struct Message<'a> {
     output: &'a Output,
-    terminal: bool,
-    private: bool,
+    target: &'a str,
 }
 
 impl Visit for Message<'_> {
@@ -121,14 +123,23 @@ impl Visit for Message<'_> {
         if field.name() != "message" {
             return;
         }
-        if self.terminal && self.output.local {
-            eprintln!("{value:?}");
+        // 格式参数按原文输出，不附加时间、级别、颜色或 target。
+        if self.target == RESULT {
+            println!("{value:?}");
+            return;
         }
-        if self.private {
+        if self.target == PUBLIC
+            || self.output.local && matches!(self.target, TERMINAL | DIAGNOSTIC)
+        {
+            // 进度和诊断输出失败不得遮盖原命令的结果。
+            let _ = writeln!(io::stderr().lock(), "{value:?}");
+        }
+        if matches!(self.target, DIAGNOSTIC | PRIVATE) {
             let mut file = self.output.file.lock().unwrap_or_else(|e| e.into_inner());
             if file.append(value).is_err() {
                 *file = Destination::Disabled;
-                eprintln!("::warning::无法保存附带诊断");
+                // 订阅器内部不能再记录事件，以免递归或重入文件锁。
+                let _ = writeln!(io::stderr().lock(), "::warning::无法保存附带诊断");
             }
         }
     }
@@ -136,17 +147,13 @@ impl Visit for Message<'_> {
 
 impl<S: Subscriber> Layer<S> for Output {
     fn on_event(&self, event: &Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        let (terminal, private) = match event.metadata().target() {
-            "nixcache::diagnostic" => (true, true),
-            "nixcache::terminal" => (true, false),
-            "nixcache::private" => (false, true),
-            _ => return,
-        };
-        event.record(&mut Message {
-            output: self,
-            terminal,
-            private,
-        });
+        let target = event.metadata().target();
+        if matches!(target, RESULT | PUBLIC | TERMINAL | DIAGNOSTIC | PRIVATE) {
+            event.record(&mut Message {
+                output: self,
+                target,
+            });
+        }
     }
 }
 
@@ -181,6 +188,7 @@ mod tests {
     fn private_output_is_lazy_exclusive_and_filtered() {
         use crate::error::CommandStderr;
         use base64::{Engine, engine::general_purpose::STANDARD};
+        use nixcache_core::{diagnostic, local_notice, private_diagnostic};
         use std::fs::{self, Permissions};
         use std::os::unix::fs::PermissionsExt;
         use tracing::{subscriber::with_default, warn};
@@ -194,9 +202,10 @@ mod tests {
         let raw = b"private external output\n\xff";
         with_default(subscriber, || {
             warn!("外部输出 secret");
+            local_notice!("仅限本机");
             assert!(!path.exists());
-            warn!(target:"nixcache::diagnostic", "第一次失败");
-            warn!(target:"nixcache::private", "第二次失败");
+            diagnostic!("第一次失败");
+            private_diagnostic!("第二次失败");
             let stderr = CommandStderr::from(raw.to_vec());
             assert!(!format!("{stderr:?}").contains("private"));
         });

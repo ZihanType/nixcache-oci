@@ -4,9 +4,10 @@ use bytes::{Bytes, BytesMut};
 use error2::prelude::*;
 use futures_util::StreamExt;
 use http::{HeaderValue, StatusCode, header::LOCATION};
+use nixcache_core::diagnostic;
 use nixcache_core::widen;
 use serde::Serialize;
-use tracing::{info, warn};
+use tracing::info;
 
 use super::{
     WriteOperation as Write,
@@ -44,12 +45,9 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
             .attach()
         {
             Ok(status) if status.is_success() || status == StatusCode::NOT_FOUND => {}
-            Ok(status) => warn!(
-                "Best-effort upload session abort returned unexpected status {}",
-                status
-            ),
+            Ok(status) => diagnostic!("无法中止上传会话，HTTP {}", status),
             Err(error) => {
-                warn!(target:"nixcache::diagnostic", "无法中止上传会话\n{}",error.backtrace().error_message())
+                diagnostic!("无法中止上传会话\n{}", error.backtrace().error_message())
             }
         }
     }

@@ -1,4 +1,5 @@
 //! 仅在受信工作流显式启用时，按发出的 HTTP 请求记录远端成本。日志留在 Runner 私有目录。
+use nixcache_core::public_warning;
 use std::{
     fs::{File, OpenOptions},
     io::Write,
@@ -57,7 +58,7 @@ impl Operations {
         match options.open(path) {
             Ok(file) => Self(Some(Arc::new(Mutex::new(file)))),
             Err(_) => {
-                eprintln!("警告：无法创建远端计量日志");
+                public_warning!("警告：无法创建远端计量日志");
                 Self::default()
             }
         }
@@ -134,7 +135,7 @@ fn write(file: &Mutex<File>, event: impl Serialize) {
             .lock()
             .is_ok_and(|mut file| file.write_all(&bytes).is_ok())
         {
-            eprintln!("警告：远端计量不完整");
+            public_warning!("警告：远端计量不完整");
         }
     }
 }

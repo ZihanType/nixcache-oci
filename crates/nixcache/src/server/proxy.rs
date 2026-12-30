@@ -4,6 +4,7 @@ use crate::{
     server::error::{ProxyError, proxy_index_error},
 };
 use error2::prelude::*;
+use nixcache_core::diagnostic;
 use nixcache_core::widen;
 use std::{
     num::NonZeroU64,
@@ -36,7 +37,6 @@ use nixcache_ghcr::{
 use reqwest::{Client, Response as UpstreamResponse};
 use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
-use tracing::warn;
 
 use super::{
     download::{ArchiveHash, Disposition, Downloads, Source, THRESHOLD},
@@ -121,7 +121,7 @@ fn read_failure(health: Option<&Extension<ReadHealth>>, error: &ProxyIndexError)
     if matches!(error, ProxyIndexError::Isolated { .. }) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    warn!(target:"nixcache::diagnostic", "读取缓存失败\n{}",render(error));
+    diagnostic!("读取缓存失败\n{}", render(error));
     if let Some(Extension(health)) = health {
         health.failed(error);
     }
@@ -230,7 +230,7 @@ async fn upstream(
                 ),
                 Err(error) => render(&error.without_url().context(proxy_error::Upstream2)),
             };
-            warn!(target:"nixcache::diagnostic", "重试上游请求 attempt={attempt}\n{trace}");
+            diagnostic!("重试上游请求 attempt={attempt}\n{trace}");
             sleep(Duration::from_millis(delay)).await;
         } else {
             return result
@@ -263,7 +263,7 @@ async fn serve_narinfo(
             match health.verify(&store_hash, &body, is_private).attach() {
                 Ok(verified) => verified,
                 Err(error) => {
-                    warn!(target:"nixcache::diagnostic","缓存元数据或签名校验失败\n{}",render(&error));
+                    diagnostic!("缓存元数据或签名校验失败\n{}", render(&error));
                     return StatusCode::BAD_GATEWAY.into_response();
                 }
             }
@@ -297,7 +297,7 @@ async fn serve_narinfo(
             Ok(resp) if resp.status() == StatusCode::NOT_FOUND => continue,
             Ok(_) => return StatusCode::BAD_GATEWAY.into_response(),
             Err(error) => {
-                warn!(target:"nixcache::diagnostic", "上游请求失败\n{}", render(&error));
+                diagnostic!("上游请求失败\n{}", render(&error));
                 return StatusCode::BAD_GATEWAY.into_response();
             }
         }
@@ -331,7 +331,7 @@ fn monitored_body<E: Error2 + Send + Sync + 'static>(
 ) -> Body {
     let health = health.cloned();
     Body::from_stream(stream.inspect_err(move |error| {
-        warn!(target:"nixcache::diagnostic", "读取归档流失败\n{}", render(error));
+        diagnostic!("读取归档流失败\n{}", render(error));
         if let Some(Extension(health)) = &health {
             health.failed(&classify(error));
         }
@@ -368,7 +368,7 @@ async fn segmented(
         Err(error) => {
             let failure = error.disposition();
             if !matches!(failure, Disposition::NotFound) {
-                warn!(target:"nixcache::diagnostic", "分段下载失败\n{}",render(&error));
+                diagnostic!("分段下载失败\n{}", render(&error));
             }
             return download_failure(health, failure);
         }
@@ -532,7 +532,7 @@ async fn serve_nar(
                     health.failed(&ProxyIndexError::from_read(&error));
                 }
                 // 底层错误可能带有临时签名地址，日志和状态都不暴露对象身份。
-                warn!(target:"nixcache::diagnostic", "无法读取 GHCR 归档\n{}", render(&error));
+                diagnostic!("无法读取 GHCR 归档\n{}", render(&error));
                 state
                     .index
                     .set_remote_status(false, Some("无法读取 GHCR 归档".into()));
@@ -611,7 +611,7 @@ async fn serve_nar(
             }
             Ok(_) => return StatusCode::BAD_GATEWAY.into_response(),
             Err(error) => {
-                warn!(target:"nixcache::diagnostic", "上游请求失败\n{}", render(&error));
+                diagnostic!("上游请求失败\n{}", render(&error));
                 return StatusCode::BAD_GATEWAY.into_response();
             }
         }

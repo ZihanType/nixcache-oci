@@ -6,6 +6,7 @@ use crate::server::error::proxy_index_error;
 use crate::server::error::session_error;
 use error2::prelude::*;
 use nixcache_core::Repository;
+use nixcache_core::local_notice;
 use std::{
     env, fs,
     io::{self, IsTerminal, Write},
@@ -106,7 +107,7 @@ pub fn clean(args: CacheArgs) -> Result<(), ProxyError> {
     let (repo, _) = target.resolve().context(proxy_error::Cli2)?;
     let (removed, busy) =
         partial::clear(&directory(&repo).attach()?).context(proxy_error::Clear2)?;
-    eprintln!("已清理 {removed} 个未完成归档，跳过 {busy} 个正在下载的归档");
+    local_notice!("已清理 {removed} 个未完成归档，跳过 {busy} 个正在下载的归档");
     Ok(())
 }
 
@@ -235,7 +236,7 @@ pub async fn authenticate(args: AuthArgs, ctx: &Inputs) -> Result<(), ProxyError
         let revoked = invalidate(&index).context(proxy_error::Revoke2);
         let cleared = clear_after_logout(&index).await.attach();
         logout_result([deleted, revoked, cleared]).attach()?;
-        eprintln!("已注销本机读取凭据并清理残片，未撤销远端 GitHub PAT");
+        local_notice!("已注销本机读取凭据并清理残片，未撤销远端 GitHub PAT");
         return Ok(());
     }
     let index_dir = directory(&repo).attach()?;
@@ -268,7 +269,7 @@ pub async fn authenticate(args: AuthArgs, ctx: &Inputs) -> Result<(), ProxyError
         }
         invalidate(&index_dir).context(proxy_error::Revoke2)?;
     }
-    eprintln!("{repo} 的元数据和 GHCR 归档均可读");
+    local_notice!("{repo} 的元数据和 GHCR 归档均可读");
     Ok(())
 }
 

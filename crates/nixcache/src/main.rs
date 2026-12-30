@@ -1,4 +1,5 @@
 use error2::prelude::*;
+use nixcache_core::{cli_result, diagnostic, public_warning};
 use std::{env, process};
 
 use clap::Parser;
@@ -95,7 +96,6 @@ impl AppError {
 }
 use nixcache::diagnostic;
 use serde_json::to_string_pretty;
-use tracing::warn;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -114,9 +114,9 @@ fn main() {
 #[tokio::main]
 async fn run_cli() {
     if let Err(error) = run().await.attach() {
-        warn!(target: "nixcache::diagnostic", "{}", diagnostic::render(&error));
+        diagnostic!("{}", diagnostic::render(&error));
         if in_actions() {
-            eprintln!("{}", error.public_message());
+            public_warning!("{}", error.public_message());
         }
         let code = if matches!(&error, AppError::Proxy { source: e, .. } if e.is_integrity_error())
         {
@@ -132,7 +132,8 @@ async fn run() -> Result<(), AppError> {
     let cli = Cli::try_parse().unwrap_or_else(|error| {
         // clap 的详细诊断可能包含原始参数、路径和派生出的建议值。
         if in_actions() && error.use_stderr() {
-            eprintln!("命令行参数无效");
+            diagnostic::install(None, false);
+            public_warning!("命令行参数无效");
             process::exit(error.exit_code());
         }
         error.exit()
@@ -159,7 +160,7 @@ async fn run() -> Result<(), AppError> {
             let index = server::list_index(&repo, &registry, non_interactive, &auth, ctx)
                 .await
                 .context(app_error::Build2)?;
-            println!(
+            cli_result!(
                 "{}",
                 to_string_pretty(&Metadata {
                     entries: index.len()
@@ -212,7 +213,7 @@ async fn run() -> Result<(), AppError> {
                 let at = init::rebuilt_at(&oci)
                     .await
                     .context(app_error::RebuiltAt2)?;
-                println!("{}", to_string_pretty(&at).context(app_error::Json2)?);
+                cli_result!("{}", to_string_pretty(&at).context(app_error::Json2)?);
             }
         }
         Commands::RebuildIndex { oci, auth } => rebuild::run(oci, auth, ctx)
@@ -311,9 +312,9 @@ async fn run() -> Result<(), AppError> {
                         .context(app_error::Oci2)?;
                     if env::var_os("GITHUB_ACTIONS").is_some() {
                         // 标签可能包含私有归档的摘要。工作流只能展示统计。
-                        println!("{preview}");
+                        cli_result!("{preview}");
                     } else {
-                        println!("{}", to_string_pretty(&preview).context(app_error::Json2)?);
+                        cli_result!("{}", to_string_pretty(&preview).context(app_error::Json2)?);
                     }
                     write_package_deletion_summary(Some(&preview)).await;
                 }
@@ -326,7 +327,7 @@ async fn run() -> Result<(), AppError> {
                     {
                         write_package_deletion_summary(None).await;
                     } else {
-                        println!("缓存包为空，已跳过删除。");
+                        cli_result!("缓存包为空，已跳过删除。");
                     }
                 }
             }

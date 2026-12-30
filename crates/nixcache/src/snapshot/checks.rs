@@ -2,6 +2,7 @@
 use crate::workflow::workflow_error;
 use error2::prelude::*;
 use nixcache_core::PublicKey;
+use nixcache_core::cli_result;
 use std::{
     collections::{BTreeMap, HashSet},
     convert::Infallible,
@@ -552,7 +553,7 @@ impl Inspection {
             transient: count(Transient),
             conflict: count(Conflict),
         });
-        println!("{}", to_string(stats).expect("统计只含标量和平台编号"));
+        cli_result!("{}", to_string(stats).expect("统计只含标量和平台编号"));
         Err(evidence)
     }
 }

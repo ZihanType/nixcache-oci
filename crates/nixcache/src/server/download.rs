@@ -4,6 +4,7 @@ use crate::server::error::proxy_index_error;
 use crate::server::error::{part_error, partial_error};
 use error2::prelude::*;
 use nixcache_core::widen;
+use nixcache_core::{diagnostic, local_notice, private_diagnostic};
 use std::{
     collections::BTreeMap,
     fmt,
@@ -27,7 +28,7 @@ use tokio::{
     task::spawn_blocking,
     time::{sleep, timeout},
 };
-use tracing::{error, info, warn};
+use tracing::info;
 
 use super::{
     error::{DownloadError, PartError, ProxyIndexError},
@@ -289,11 +290,11 @@ impl Attempts {
     fn record(&self, action: &str, offset: u64, attempt: u32, error: &(impl Error2 + 'static)) {
         use crate::diagnostic::render;
         let message = format!("{action}\n{}", render(error));
-        warn!(target: "nixcache::private", "offset={offset} attempt={attempt} {message}");
+        private_diagnostic!("offset={offset} attempt={attempt} {message}");
         let mut groups = self.0.lock().unwrap_or_else(|error| error.into_inner());
         let entries = groups.entry(message.clone()).or_default();
         if entries.is_empty() {
-            warn!(target: "nixcache::terminal", "offset={offset} attempt={attempt} {message}");
+            local_notice!("offset={offset} attempt={attempt} {message}");
         }
         entries.push((offset, attempt));
     }
@@ -304,7 +305,10 @@ impl Drop for Attempts {
         for (message, entries) in self.0.get_mut().unwrap_or_else(|error| error.into_inner()) {
             if entries.len() > 1 {
                 let reason = message.lines().next().unwrap_or_default();
-                warn!(target: "nixcache::terminal", "{reason} 共 {} 次（偏移量，尝试次序）{entries:?}", entries.len());
+                local_notice!(
+                    "{reason} 共 {} 次（偏移量，尝试次序）{entries:?}",
+                    entries.len()
+                );
             }
         }
     }
@@ -328,7 +332,10 @@ where
         };
         if attempt == RETRIES || !matches!(error.disposition(), Disposition::Retry(_)) {
             if !matches!(error.disposition(), Disposition::NotFound) {
-                warn!(target:"nixcache::diagnostic", "分段请求最终失败 offset={offset} attempt={}",attempt.saturating_add(1));
+                diagnostic!(
+                    "分段请求最终失败 offset={offset} attempt={}",
+                    attempt.saturating_add(1)
+                );
             }
             return Err(error);
         }
@@ -546,10 +553,10 @@ fn verified_stream(
             if let Some(archive) = &archive
                 && let Err(error) = archive.discard().context(partial_error::Io2)
             {
-                warn!(target: "nixcache::diagnostic", "归档残片清理失败\n{}",error.backtrace().error_message())
+                diagnostic!("归档残片清理失败\n{}", error.backtrace().error_message())
             }
             if actual != expected {
-                error!("分段归档摘要不符，停止交付");
+                diagnostic!("分段归档摘要不符，停止交付");
                 return download_error::DigestMismatch2 {
                     expected: expected.clone(),
                     actual,

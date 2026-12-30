@@ -54,6 +54,7 @@ mod backend {
     use super::super::{Result, vault};
     use super::credential_error;
     use error2::prelude::*;
+    use nixcache_core::diagnostic;
 
     pub(super) struct Guard;
 
@@ -85,8 +86,10 @@ mod backend {
     impl Drop for Guard {
         fn drop(&mut self) {
             if let Err(error) = control("enable").attach() {
-                tracing::warn!(target: "nixcache::diagnostic", "模拟钥匙串恢复交互失败\n{}",
-                    error.backtrace().error_message());
+                diagnostic!(
+                    "模拟钥匙串恢复交互失败\n{}",
+                    error.backtrace().error_message()
+                );
             }
         }
     }

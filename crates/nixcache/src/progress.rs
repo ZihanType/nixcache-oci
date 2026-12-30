@@ -1,13 +1,12 @@
-//! 发布进度直接写到 stdout，不受 tracing 过滤影响；其他命令默认关闭，保留机器输出。
+//! 启用进度时，公开消息通过订阅器进入标准错误，命令结果独占标准输出。
 use crate::display::{elapsed, format_percent, seconds, tenths};
-use nixcache_core::widen;
+use nixcache_core::{public_notice, widen};
 use std::num::NonZeroU128;
 use std::{
     fs::OpenOptions,
     future::Future,
-    io::{Write, stdout},
+    io::Write,
     path::PathBuf,
-    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -64,32 +63,38 @@ struct ProgressEvent<'a> {
     wait_ms: u64,
 }
 
+type Reporter = Box<dyn Fn(&str) + Send + Sync>;
+
 #[derive(Default)]
 pub(crate) struct Progress {
     prefix: &'static str,
     file: Option<PathBuf>,
-    output: Option<Mutex<Box<dyn Write + Send>>>,
+    output: Option<Reporter>,
     sample: Option<Box<dyn Fn() -> Option<MetadataCacheStats> + Send + Sync>>,
 }
 
 impl Progress {
-    pub(crate) fn stdout() -> Self {
-        Self::with_writer(stdout())
-    }
-
-    pub(crate) fn gc_stdout() -> Self {
+    pub(crate) fn gc() -> Self {
         Self {
             prefix: "回收进度",
-            ..Self::stdout()
+            output: Some(Box::new(|line| public_notice!("{line}"))),
+            ..Self::default()
         }
     }
 
+    #[cfg(test)]
     fn with_writer(output: impl Write + Send + 'static) -> Self {
+        use std::sync::Mutex;
+        let writer = Mutex::new(output);
         Self {
             prefix: "发布进度",
-            output: Some(Mutex::new(Box::new(output))),
-            sample: None,
-            file: None,
+            output: Some(Box::new(move |line| {
+                if let Ok(mut output) = writer.lock() {
+                    let _ = writeln!(output, "{line}");
+                    let _ = output.flush();
+                }
+            })),
+            ..Self::default()
         }
     }
 
@@ -154,11 +159,8 @@ impl Progress {
     }
 
     pub(crate) fn message(&self, message: &str) {
-        let Some(output) = &self.output else { return };
-        if let Ok(mut output) = output.lock() {
-            // 日志写入失败不能中断生产索引提交，也不应覆盖原始发布错误。
-            let _ = writeln!(output, "[{}] {message}", self.prefix);
-            let _ = output.flush();
+        if let Some(output) = &self.output {
+            output(&format!("[{}] {message}", self.prefix));
         }
     }
 

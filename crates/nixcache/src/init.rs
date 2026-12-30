@@ -2,6 +2,7 @@
 use crate::error::builder_error;
 use crate::validation::initialization_error;
 use error2::prelude::*;
+use nixcache_core::cli_result;
 use std::time::Duration;
 
 use nixcache_core::{CacheIndexRoot, Repository, UploadLedger};
@@ -182,7 +183,7 @@ pub async fn initialize_cache(
                 .build()
                 .context(builder_error::Initialization2));
         }
-        println!("已核实私有缓存包 {repo}/nix-cache，沿用现有索引和账本。");
+        cli_result!("已核实私有缓存包 {repo}/nix-cache，沿用现有索引和账本。");
         return Ok(());
     }
 
@@ -241,6 +242,6 @@ pub async fn initialize_cache(
             .build()
             .context(builder_error::Initialization2));
     }
-    println!("已初始化私有缓存包 {repo}/nix-cache。");
+    cli_result!("已初始化私有缓存包 {repo}/nix-cache。");
     Ok(())
 }

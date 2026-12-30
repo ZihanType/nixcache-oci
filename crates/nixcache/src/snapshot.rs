@@ -2,6 +2,7 @@
 use crate::workflow::workflow_error;
 use error2::prelude::*;
 use nixcache_core::PublicKey;
+use nixcache_core::cli_result;
 use nixcache_core::signature::fingerprint;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -555,7 +556,7 @@ async fn execute(operation: Operation, session: &Run<'_>) -> Result<()> {
             let start = Instant::now();
             let snapshot = restore(session, &input, round).await.attach()?;
             let stats = snapshot.verify(session, auth, start).await.attach()?;
-            println!("{}", to_string(&stats).context(workflow_error::Encode2)?);
+            cli_result!("{}", to_string(&stats).context(workflow_error::Encode2)?);
         }
         Operation::Repair {
             input,
@@ -581,7 +582,7 @@ async fn execute(operation: Operation, session: &Run<'_>) -> Result<()> {
         Operation::RepairRecovered { auth } => repair::recovered(session, auth).await.attach()?,
         Operation::Restore { input, round } => {
             let snapshot = restore(session, &input, round).await.attach()?;
-            println!(
+            cli_result!(
                 "{}",
                 to_string(&snapshot.stats).context(workflow_error::Encode2)?
             );

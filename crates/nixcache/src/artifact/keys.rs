@@ -1,6 +1,7 @@
 //! 只有 age 密文进入私有配置仓库。备份口令始终由用户在本机输入。
 use crate::artifact::artifact_error;
 use error2::prelude::*;
+use nixcache_core::public_notice;
 
 #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
 use std::io::{IsTerminal, stdin};
@@ -238,7 +239,7 @@ fn make_backup(backup: &Path) -> Result<Key> {
     if from_backup(&fs::read(backup).context(artifact_error::Io2)?, password).attach()? != key {
         return artifact_error::BackupMismatch2.fail();
     }
-    eprintln!("加密备份已回读验证。");
+    public_notice!("加密备份已回读验证。");
     Ok(key)
 }
 
@@ -249,9 +250,9 @@ pub(super) async fn initialize(repo: &Repository, backup: &Path, token: &str) ->
     let key = install(&store, Install::Initialize(backup))
         .await
         .attach()?;
-    eprintln!("本机凭据已回读验证。");
+    public_notice!("本机凭据已回读验证。");
     publish(repo, &key, token).attach()?;
-    eprintln!("已写入目标仓库的附件 Secret。");
+    public_notice!("已写入目标仓库的附件 Secret。");
     Ok(())
 }
 

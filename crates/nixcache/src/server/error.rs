@@ -1,4 +1,5 @@
 use error2::prelude::*;
+use nixcache_core::diagnostic;
 use std::num::TryFromIntError;
 use std::{
     fmt, fs::TryLockError, io, net::AddrParseError, process::ExitStatus, str::Utf8Error,
@@ -85,7 +86,7 @@ impl ProxyIndexError {
         use crate::diagnostic::render;
         use BuilderError::*;
         // 公开代理状态只携带分类，完整来源留在本地或受保护的诊断中。
-        tracing::warn!(target:"nixcache::diagnostic", "核实缓存索引失败\n{}",render(error));
+        diagnostic!("核实缓存索引失败\n{}", render(error));
         match error {
             Oci { source: error, .. } => Self::from_read(error),
             Production { .. } | Receipt { .. } | Core { .. } | Compression { .. } | Json { .. } => {

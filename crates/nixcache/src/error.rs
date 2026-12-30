@@ -1,6 +1,7 @@
 use error2::prelude::*;
 use nixcache_core::Repository;
 use nixcache_core::json::JsonError;
+use nixcache_core::private_diagnostic;
 use std::{fmt, io, process::ExitStatus};
 
 use crate::retention::RetentionError;
@@ -59,7 +60,7 @@ impl From<Vec<u8>> for CommandStderr {
         use base64::{Engine, engine::general_purpose::STANDARD};
         // 外部原文可能包含无效 UTF-8 和私有路径。逐字节留给加密附件，不放入 Display。
         if !bytes.is_empty() {
-            tracing::warn!(target: "nixcache::private", "stderr.base64={}", STANDARD.encode(&bytes));
+            private_diagnostic!("stderr.base64={}", STANDARD.encode(&bytes));
         }
         Self(bytes)
     }

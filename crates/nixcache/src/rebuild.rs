@@ -3,6 +3,7 @@ use crate::error::builder_error;
 use crate::validation::rebuild_error;
 use error2::prelude::*;
 use nixcache_core::PublicKey;
+use nixcache_core::cli_result;
 use nixcache_core::error::core_error;
 use nixcache_core::json::json_error;
 use std::{
@@ -466,7 +467,7 @@ async fn rebuild(oci: &Registry, ctx: &Inputs) -> Result<(), BuilderError> {
     report.paths = recovered.entries.len();
     report.isolated = hidden.len();
     report.probe_verified = true;
-    println!(
+    cli_result!(
         "{}",
         to_string(&report)
             .context(json_error::Encode2)

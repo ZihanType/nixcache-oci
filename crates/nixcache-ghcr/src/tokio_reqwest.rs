@@ -2,6 +2,7 @@ use crate::error::transport_error;
 use error2::prelude::*;
 use nixcache_core::Repository;
 use nixcache_core::widen;
+use nixcache_core::{diagnostic, private_diagnostic, public_warning};
 use std::{
     error::Error,
     path::Path,
@@ -168,7 +169,7 @@ impl ReqwestTransport {
             };
             // 临时错误最多重读两次，Retry-After 以秒计并限制为十秒。
             let trace = retry_trace(&result);
-            tracing::warn!(target: "nixcache::diagnostic", "盘点请求第 {attempt} 次失败，等待 {wait} 秒后重试\n{trace}");
+            diagnostic!("盘点请求第 {attempt} 次失败，等待 {wait} 秒后重试\n{trace}");
             self.retry_after(Duration::from_secs(wait)).await;
         }
     }
@@ -221,8 +222,11 @@ impl ReqwestTransport {
                 |path| match UploadJournal::open(path, config.private_metrics).attach() {
                     Ok(journal) => Some(journal),
                     Err(error) => {
-                        tracing::warn!(target:"nixcache::private", "无法创建上传计量日志\n{}", error.backtrace().error_message());
-                        eprintln!("警告：无法创建上传计量日志");
+                        private_diagnostic!(
+                            "无法创建上传计量日志\n{}",
+                            error.backtrace().error_message()
+                        );
+                        public_warning!("警告：无法创建上传计量日志");
                         None
                     }
                 },
@@ -305,7 +309,7 @@ impl OciTransport for ReqwestTransport {
         if let Some(cache) = &self.metadata_cache
             && let Err(error) = cache.retry(delay)
         {
-            tracing::warn!(%error, "退避毫秒数越界，本次等待计量缺失");
+            diagnostic!("退避毫秒数越界，本次等待计量缺失\n{error}");
         }
         self.operations.pause(delay, true).await;
     }
@@ -454,7 +458,7 @@ impl OciTransport for ReqwestTransport {
         if let Some(cache) = &self.metadata_cache
             && let Err(error) = cache.wait(duration)
         {
-            tracing::warn!(%error, "等待毫秒数越界，本次等待计量缺失");
+            diagnostic!("等待毫秒数越界，本次等待计量缺失\n{error}");
         }
         self.operations.pause(duration, false).await;
     }

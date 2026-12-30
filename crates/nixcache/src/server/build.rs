@@ -3,6 +3,7 @@ use crate::server::error::build_error;
 use crate::server::error::proxy_error;
 use error2::prelude::*;
 use nixcache_core::PublicKey;
+use nixcache_core::diagnostic;
 use nixcache_core::{Repository, StorePath};
 use std::{
     collections::HashSet,
@@ -282,8 +283,11 @@ fn save_observation(path: &Path, value: &impl Serialize) {
         .context(artifact_error::Encode2)
         .and_then(|bytes| write_new(path, &bytes).attach())
     {
-        tracing::warn!(target: "nixcache::diagnostic", "构建观测写入失败 {}\n{}",
-            path.display(), error.backtrace().error_message());
+        diagnostic!(
+            "构建观测写入失败 {}\n{}",
+            path.display(),
+            error.backtrace().error_message()
+        );
     }
 }
 

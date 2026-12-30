@@ -74,6 +74,7 @@ pub mod lookup;
 mod maps;
 pub mod metadata;
 pub mod narinfo;
+pub mod output;
 pub mod retention;
 pub mod sharding;
 pub mod signature;
