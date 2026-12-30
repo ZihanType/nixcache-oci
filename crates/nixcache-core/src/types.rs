@@ -1,3 +1,4 @@
+use crate::widen;
 use std::{
     borrow::Borrow,
     collections::{HashMap, HashSet},
@@ -594,7 +595,8 @@ impl NarInfoMeta {
             lines.push(format!("CA: {}", ca));
         }
 
-        lines.join("\n") + "\n"
+        lines.push(String::new());
+        lines.join("\n")
     }
 }
 
@@ -1033,8 +1035,8 @@ impl CacheIndexRoot {
         self.shards.get(usize::from(shard_id))
     }
 
-    pub fn total_entries(&self) -> usize {
-        self.shards.iter().map(|s| s.entry_count).sum()
+    pub fn total_entries(&self) -> Result<usize, CoreError> {
+        Self::check_count(&self.shards)
     }
 
     /// 替换描述符时同步更新根摘要，失败时保留原索引。
@@ -1058,14 +1060,13 @@ impl CacheIndexRoot {
         self.0.public_key = Some(key);
     }
 
-    fn check_count(shards: &[ShardDescriptor]) -> Result<(), CoreError> {
+    fn check_count(shards: &[ShardDescriptor]) -> Result<usize, CoreError> {
         shards
             .iter()
             .try_fold(0usize, |total, shard| total.checked_add(shard.entry_count))
             .ok_or(CoreError::InvalidIndex {
                 details: IndexError::EntryOverflow,
-            })?;
-        Ok(())
+            })
     }
 
     /// 直接判断 StoreHash 所在的分片是否为空 (O(1) 确定性硬件级零误杀硬过滤)
@@ -1137,11 +1138,11 @@ impl CacheIndexRoot {
                         actual: shard.uncompressed_size,
                     });
                 }
-                if shard.entry_count as u64 > limits.max_shard_entries() {
+                if widen(shard.entry_count) > limits.max_shard_entries() {
                     errors.push(CoreError::LimitExceeded {
                         target: LimitTarget::ShardEntries(shard.shard_id),
                         limit: limits.max_shard_entries(),
-                        actual: shard.entry_count as u64,
+                        actual: widen(shard.entry_count),
                     });
                 }
             }
@@ -1275,11 +1276,11 @@ impl ShardDataPayload {
             });
         }
         let mut errors = Vec::new();
-        if self.entries.len() as u64 > limits.max_shard_entries() {
+        if widen(self.entries.len()) > limits.max_shard_entries() {
             errors.push(CoreError::LimitExceeded {
                 target: LimitTarget::ShardEntries(shard_id),
                 limit: limits.max_shard_entries(),
-                actual: self.entries.len() as u64,
+                actual: widen(self.entries.len()),
             });
         }
         for entry in self.entries.values() {

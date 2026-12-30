@@ -268,7 +268,11 @@ impl Retry {
     }
     pub fn active(&self, now: UtcDateTime) -> bool {
         let start = self.origin.frozen_at.utc();
-        now >= start && now - start < SignedDuration::DAY
+        now >= start
+            && now
+                .unix_timestamp_nanos()
+                .abs_diff(start.unix_timestamp_nanos())
+                < SignedDuration::DAY.whole_nanoseconds().unsigned_abs()
     }
 }
 #[must_use]
@@ -400,7 +404,9 @@ pub fn retention_cutoff(now: UtcDateTime, days: u64) -> Result<UtcDateTime, Core
         return Err(invalid(LedgerError::ZeroDays));
     }
     let days = i32::try_from(days).map_err(|_| invalid(LedgerError::DaysOverflow(days)))?;
-    now.checked_sub(SignedDuration::DAY * days)
+    SignedDuration::DAY
+        .checked_mul(days)
+        .and_then(|window| now.checked_sub(window))
         .ok_or_else(|| invalid(LedgerError::CutoffOverflow))
 }
 
@@ -682,7 +688,7 @@ mod tests {
             IndexEntry::try_from(IndexEntryFields {
                 manifest: Some(
                     PathManifest::try_new(
-                        NarDigest::new_sha256(&format!("{:064x}", id + 10)).unwrap(),
+                        NarDigest::new_sha256(&format!("{:064x}", id.checked_add(10).unwrap())).unwrap(),
                         "fixture:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==".into(),
                     )
                     .unwrap(),
@@ -810,14 +816,14 @@ mod tests {
         );
         assert_eq!(ledger.updated, original);
         assert_eq!(ledger.uploads[&hash(1)], original);
-        let later = boundary + SignedDuration::NANOSECOND;
+        let later = boundary.checked_add(SignedDuration::NANOSECOND).unwrap();
         assert_eq!(
             ledger
                 .expired_hashes(entries.iter().map(|(hash, entry)| (hash, entry)), 7, later)
                 .unwrap(),
             HashSet::from([hash(1)])
         );
-        for days in [0, u64::MAX, i32::MAX as u64] {
+        for days in [0, u64::MAX, u64::try_from(i32::MAX).expect("正数上限")] {
             assert!(
                 ledger
                     .expired_hashes(
@@ -856,7 +862,7 @@ mod tests {
         next.refresh_closure(
             [(&first.0, &first.1), (&second.0, &second.1)],
             &HashSet::from([hash(2)]),
-            time(1) + SignedDuration::MINUTE * 10,
+            time(1).checked_add(SignedDuration::minutes(10)).unwrap(),
         )
         .unwrap();
         let committed = next.finish().unwrap();
@@ -1005,7 +1011,7 @@ mod tests {
         let start = FrozenAt::try_from(time(1).unix_timestamp()).unwrap();
         assert!(Retry::try_new(run, BuildRound::try_from(2).unwrap(), attempt, start).is_err());
         let ticket = Retry::try_new(run, BuildRound::try_from(1).unwrap(), attempt, start).unwrap();
-        assert!(!ticket.active(time(1) - SignedDuration::SECOND));
+        assert!(!ticket.active(time(1).checked_sub(SignedDuration::SECOND).unwrap()));
         assert!(ticket.active(time(1)));
         assert!(!ticket.active(time(2)));
         let projection = to_string(&ticket.snapshot()).unwrap();
@@ -1113,7 +1119,7 @@ mod tests {
         let mut checked = draft.clone().finish().unwrap();
         assert!(
             checked
-                .set_updated(time(1) - SignedDuration::SECOND)
+                .set_updated(time(1).checked_sub(SignedDuration::SECOND).unwrap())
                 .is_err()
         );
         assert_eq!(checked.updated, draft.updated);

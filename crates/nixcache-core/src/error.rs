@@ -255,6 +255,8 @@ pub enum EntryError {
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum IndexError {
+    #[error("查询的 NAR 字节总量溢出")]
+    QueryBytesOverflow,
     #[error("索引公钥为空或包含控制字符")]
     PublicKey,
     #[error("索引版本应为 {expected}，实为 {actual}")]

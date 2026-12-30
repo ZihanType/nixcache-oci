@@ -570,12 +570,12 @@ pub(crate) async fn read_contents<T: OciTransport + Clone>(
         .indexes()
         .decode_root_manifest(manifest, reference)
         .await?;
-    if key.is_none() && (root.public_key.is_some() || root.total_entries() != 0) {
+    if key.is_none() && (root.public_key.is_some() || root.total_entries()? != 0) {
         return Err(BuilderError::Production(ProductionError::MissingKey));
     }
     if let Some(key) = key
         && (root.public_key.as_ref() != Some(key)
-            && !(root.public_key.is_none() && root.total_entries() == 0))
+            && !(root.public_key.is_none() && root.total_entries()? == 0))
     {
         return Err(BuilderError::Production(ProductionError::WrongKey));
     }
@@ -690,7 +690,7 @@ pub(crate) fn check_ledger_and_references(
             .iter()
             .any(|hash| entries.contains_key(hash) || ledger.official.contains_key(hash))
         || ledger.uploads.len() != entries.len()
-        || ledger.manifests.len() != entries.len() + ledger.retired_paths.len()
+        || Some(ledger.manifests.len()) != entries.len().checked_add(ledger.retired_paths.len())
     {
         return Err(BuilderError::Production(ProductionError::LedgerScope));
     }

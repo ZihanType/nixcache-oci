@@ -117,7 +117,7 @@ impl StoreBasename {
         &self.hash
     }
     pub fn name(&self) -> &str {
-        &self.text[self.hash.len() + 1..]
+        self.text.split_once('-').expect("已解析的路径基名").1
     }
     pub fn to_path(&self) -> StorePath {
         StorePath {
@@ -480,9 +480,9 @@ impl NarDigest {
 fn digest_bytes(value: &str) -> [u8; 32] {
     let mut bytes = [0; 32];
     let hex = &value["sha256:".len()..];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte =
-            u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).expect("规范化的 SHA-256 字节");
+    for (byte, pair) in bytes.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
+        let text = str::from_utf8(pair).expect("已规范化为 ASCII");
+        *byte = u8::from_str_radix(text, 16).expect("规范化的 SHA-256 字节");
     }
     bytes
 }

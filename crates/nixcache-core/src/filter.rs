@@ -11,7 +11,7 @@ use strum::EnumString;
 use time::UtcDateTime;
 
 use crate::{
-    error::{CoreError, ShardError},
+    error::{CoreError, IndexError, ShardError},
     timestamp,
     types::{IndexEntry, StoreHash, SystemArch},
 };
@@ -542,36 +542,30 @@ impl CacheQueryResult {
 }
 
 fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p_bytes = pattern.as_bytes();
-    let t_bytes = text.as_bytes();
-    let (p_len, t_len) = (p_bytes.len(), t_bytes.len());
-    let mut p_idx = 0;
-    let mut t_idx = 0;
-    let mut star_idx = None;
-    let mut match_idx = 0;
-
-    while t_idx < t_len {
-        if p_idx < p_len && (p_bytes[p_idx] == b'?' || p_bytes[p_idx] == t_bytes[t_idx]) {
-            p_idx += 1;
-            t_idx += 1;
-        } else if p_idx < p_len && p_bytes[p_idx] == b'*' {
-            star_idx = Some(p_idx);
-            match_idx = t_idx;
-            p_idx += 1;
-        } else if let Some(star) = star_idx {
-            p_idx = star + 1;
-            match_idx += 1;
-            t_idx = match_idx;
-        } else {
-            return false;
+    let mut pattern = pattern.as_bytes();
+    let mut text = text.as_bytes();
+    let mut retry = None;
+    while let Some((&byte, rest)) = text.split_first() {
+        match pattern.split_first() {
+            Some((&b'*', suffix)) => {
+                pattern = suffix;
+                retry = Some((suffix, text));
+            }
+            Some((&symbol, suffix)) if symbol == b'?' || symbol == byte => {
+                pattern = suffix;
+                text = rest;
+            }
+            _ => {
+                let Some((suffix, [_, remaining @ ..])) = retry else {
+                    return false;
+                };
+                pattern = suffix;
+                text = remaining;
+                retry = Some((suffix, remaining));
+            }
         }
     }
-
-    while p_idx < p_len && p_bytes[p_idx] == b'*' {
-        p_idx += 1;
-    }
-
-    p_idx == p_len
+    pattern.iter().all(|&symbol| symbol == b'*')
 }
 
 pub fn matches_pattern(pattern: &Pattern, text: &str) -> bool {
@@ -720,14 +714,19 @@ pub fn evaluate_cache_query(
     let mut unmatched_bytes = 0u128;
 
     for (hash, entry) in entries {
-        if total_matched.contains(hash) {
+        let sum = if total_matched.contains(hash) {
             matched_entries.insert(hash.clone(), entry.clone());
             final_matched_hashes.push(hash.clone());
-            matched_bytes += u128::from(entry.nar_size.get());
+            &mut matched_bytes
         } else {
             unmatched_entries.insert(hash.clone(), entry.clone());
-            unmatched_bytes += u128::from(entry.nar_size.get());
-        }
+            &mut unmatched_bytes
+        };
+        *sum =
+            sum.checked_add(u128::from(entry.nar_size.get()))
+                .ok_or(CoreError::InvalidIndex {
+                    details: IndexError::QueryBytesOverflow,
+                })?;
     }
 
     final_matched_hashes.sort();
@@ -769,9 +768,15 @@ mod tests {
         )
         .unwrap();
         assert!(query.matched_entries().is_empty());
-        assert_eq!(query.unmatched_bytes(), u128::from(u64::MAX) + 1);
+        assert_eq!(
+            query.unmatched_bytes(),
+            u128::from(u64::MAX).checked_add(1).expect("u128 可容纳")
+        );
         let query = evaluate_cache_query(&entries, &CacheSelector::all(HashSet::new())).unwrap();
-        assert_eq!(query.matched_bytes(), u128::from(u64::MAX) + 1);
+        assert_eq!(
+            query.matched_bytes(),
+            u128::from(u64::MAX).checked_add(1).expect("u128 可容纳")
+        );
         assert_eq!(query.reason_map().len(), 2);
     }
     #[test]
@@ -782,8 +787,8 @@ mod tests {
         let mut filter = FilterPredicates::default();
         for (start, end, expected) in [(-1, 0, false), (0, 1, false), (-1, 1, true)] {
             filter.time_filter = TimeFilter::between(
-                now + SignedDuration::seconds(start),
-                now + SignedDuration::seconds(end),
+                now.checked_add(SignedDuration::seconds(start)).unwrap(),
+                now.checked_add(SignedDuration::seconds(end)).unwrap(),
             );
             assert_eq!(filter.evaluate_entry(&hash, &entry).is_some(), expected);
         }

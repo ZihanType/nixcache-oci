@@ -35,7 +35,7 @@ pub(crate) fn parse_nix32(hash: &str) -> Result<String, TypeError> {
             for (index, byte) in text.bytes().enumerate() {
                 if (index == 0 && byte > b'1') || !NIX_BASE32_ALPHABET.contains(&byte) {
                     return Err(TypeError::NixHashInvalidChar {
-                        char: byte as char,
+                        char: char::from(byte),
                         index,
                     });
                 }
@@ -51,29 +51,32 @@ pub(crate) fn parse_nix32(hash: &str) -> Result<String, TypeError> {
         for (index, byte) in text.bytes().enumerate() {
             if !byte.is_ascii_digit() && !(b'a'..=b'f').contains(&byte) {
                 return Err(TypeError::NixHashInvalidChar {
-                    char: byte as char,
+                    char: char::from(byte),
                     index,
                 });
             }
         }
-        (0..64)
-            .step_by(2)
-            .map(|i| {
-                u8::from_str_radix(&text[i..i + 2], 16)
-                    .map_err(|_| TypeError::NixHashInvalidEncoding)
+        text.as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| {
+                let digits = str::from_utf8(pair).map_err(|_| TypeError::NixHashInvalidEncoding)?;
+                u8::from_str_radix(digits, 16).map_err(|_| TypeError::NixHashInvalidEncoding)
             })
             .collect::<Result<Vec<_>, _>>()?
     };
     if bytes.len() != 32 {
         return Err(TypeError::NixHashInvalidEncoding);
     }
-    Ok((0..52)
+    Ok((0..256usize)
+        .step_by(5)
         .rev()
-        .map(|n| {
-            let bit = n * 5;
-            let word =
-                u16::from_le_bytes([bytes[bit / 8], bytes.get(bit / 8 + 1).copied().unwrap_or(0)]);
-            NIX_BASE32_ALPHABET[usize::from((word >> (bit % 8)) & 31)] as char
+        .map(|bit| {
+            // 每组起点按字节和字节内的低三位定位，最后一字节后补零。
+            let tail = &bytes[bit >> 3..];
+            let word = u16::from_le_bytes([tail[0], tail.get(1).copied().unwrap_or(0)]);
+            char::from(NIX_BASE32_ALPHABET[usize::from((word >> (bit & 7)) & 31)])
         })
         .collect())
 }

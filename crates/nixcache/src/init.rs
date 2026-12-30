@@ -123,7 +123,7 @@ pub async fn initialize_cache(
         let key = ctx.public_key.as_ref();
         let (root, entries, ledger) =
             read_contents(&oci, &manifest, (&INDEX_TAG).into(), key).await?;
-        if root.total_entries() != entries.len() || ledger.uploads.len() != entries.len() {
+        if root.total_entries()? != entries.len() || ledger.uploads.len() != entries.len() {
             return Err(BuilderError::Initialization(
                 InitializationError::MissingProduction,
             ));

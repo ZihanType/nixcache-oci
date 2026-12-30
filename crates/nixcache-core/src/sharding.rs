@@ -1,3 +1,4 @@
+use crate::widen;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt, fmt::Write};
 
@@ -25,27 +26,23 @@ type DigestBytes = [u8; 32];
 /// 将 ASCII 字节转换为 Nix Base32 对应的值 (0..31)
 #[inline(always)]
 pub fn nix_base32_val(byte: u8) -> Result<u8, TypeError> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'd' => Ok(byte - b'a' + 10),
-        b'f'..=b'n' => Ok(byte - b'f' + 14),
-        b'p'..=b's' => Ok(byte - b'p' + 23),
-        b'v'..=b'z' => Ok(byte - b'v' + 27),
-        _ => Err(TypeError::StoreHashInvalidChar {
-            char: byte as char,
+    (0u8..)
+        .zip(NIX_BASE32_ALPHABET)
+        .find_map(|(index, &symbol)| (symbol == byte).then_some(index))
+        .ok_or(TypeError::StoreHashInvalidChar {
+            char: char::from(byte),
             index: 0,
-        }),
-    }
+        })
 }
 
 /// 将 Nix Base32 值 (0..31) 转换为 ASCII 字符
 #[inline(always)]
 pub fn nix_base32_char(val: u8) -> Result<u8, TypeError> {
-    if (val as usize) < NIX_BASE32_ALPHABET.len() {
-        Ok(NIX_BASE32_ALPHABET[val as usize])
+    if usize::from(val) < NIX_BASE32_ALPHABET.len() {
+        Ok(NIX_BASE32_ALPHABET[usize::from(val)])
     } else {
         Err(TypeError::StoreHashInvalidChar {
-            char: val as char,
+            char: char::from(val),
             index: 0,
         })
     }
@@ -62,7 +59,7 @@ impl ShardId {
         self.0
     }
     pub fn all() -> impl Iterator<Item = Self> {
-        (0..NUM_SHARDS as u16).map(Self)
+        (0..u16::try_from(NUM_SHARDS).expect("v10 固定 32 个分片")).map(Self)
     }
 }
 
@@ -163,7 +160,7 @@ fn compute_shard_root_bytes(
     Ok(hash_with_encoder(SHARD_ROOT_DOMAIN, |encoder| {
         encoder.u16(shard_id.get());
         encoder.bytes(&shard_id_to_prefix_bytes(shard_id));
-        encoder.u64(entries.len() as u64);
+        encoder.u64(widen(entries.len()));
         encoder.digest(subtree_root);
     }))
 }
@@ -217,7 +214,7 @@ pub fn compute_merkle_root(shards: &[ShardDescriptor]) -> Result<String, CoreErr
         .collect::<Result<Vec<_>, _>>()?;
     let descriptor_tree_root = layered_root(&leaves, ROOT_NODE_DOMAIN);
     let root = hash_with_encoder(ROOT_ROOT_DOMAIN, |encoder| {
-        encoder.u64(NUM_SHARDS as u64);
+        encoder.u64(widen(NUM_SHARDS));
         encoder.digest(descriptor_tree_root);
     });
     Ok(format_digest(root))
@@ -235,7 +232,7 @@ fn descriptor_leaf_hash(descriptor: &ShardDescriptor) -> Result<DigestBytes, Cor
         encoder.option_digest(blob_digest);
         encoder.u64(descriptor.compressed_size);
         encoder.u64(descriptor.uncompressed_size);
-        encoder.u64(descriptor.entry_count as u64);
+        encoder.u64(widen(descriptor.entry_count));
         encoder.digest(merkle_hash);
     }))
 }
@@ -323,8 +320,11 @@ fn layered_root(leaves: &[DigestBytes], node_domain: &str) -> DigestBytes {
     }
 
     let mut level = leaves.to_vec();
-    let mut level_number = 1_u64;
-    while level.len() > 1 {
+    // 每层至少折半，层数最多为 usize 的位数。
+    for level_number in 1..=u64::from(usize::BITS) {
+        if level.len() == 1 {
+            break;
+        }
         let mut next = Vec::with_capacity(level.len().div_ceil(2));
         for pair in level.chunks(2) {
             let (arity, left, right) = match pair {
@@ -342,7 +342,6 @@ fn layered_root(leaves: &[DigestBytes], node_domain: &str) -> DigestBytes {
             }));
         }
         level = next;
-        level_number += 1;
     }
     level[0]
 }
@@ -400,7 +399,7 @@ impl CanonicalEncoder {
     }
 
     fn bytes(&mut self, value: &[u8]) {
-        self.u64(value.len() as u64);
+        self.u64(widen(value.len()));
         self.raw(value);
     }
 
@@ -443,7 +442,7 @@ impl CanonicalEncoder {
     }
 
     fn string_vec(&mut self, values: &[impl AsRef<str>]) {
-        self.u64(values.len() as u64);
+        self.u64(widen(values.len()));
         for value in values {
             self.string(value.as_ref());
         }
@@ -641,7 +640,7 @@ mod tests {
         let hash = test_hash();
         let entries = HashMap::from([(hash.clone(), test_entry(&hash))]);
         assert!(compute_shard_merkle_hash(0.try_into().unwrap(), &entries).is_err());
-        assert!(ShardId::try_from(NUM_SHARDS as u16).is_err());
+        assert!(ShardId::try_from(u16::try_from(NUM_SHARDS).expect("v10 固定 32 个分片")).is_err());
         assert!(ShardId::try_from(u16::MAX).is_err());
         assert!(from_str::<ShardId>("32").is_err());
         assert!(super::calculate_shard_id_from_str(" s").is_err());
@@ -656,7 +655,7 @@ mod tests {
         reversed.reverse();
         assert_eq!(expected, compute_merkle_root(&reversed).unwrap());
 
-        assert!(compute_merkle_root(&reversed[..NUM_SHARDS - 1]).is_err());
+        assert!(compute_merkle_root(&reversed[..NUM_SHARDS.checked_sub(1).unwrap()]).is_err());
         let mut duplicate = reversed;
         duplicate[0] = duplicate[1].clone();
         assert!(compute_merkle_root(&duplicate).is_err());

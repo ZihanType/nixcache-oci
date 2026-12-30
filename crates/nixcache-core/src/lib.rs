@@ -116,6 +116,14 @@ pub use types::{
     validate_store_path,
 };
 
+/// 本机长度写入 64 位协议字段。编译时排除指针比目标字段宽的平台，
+/// 因此所有 usize 均可无损转换。反向和其他窄化转换仍须在调用处传错。
+#[inline]
+pub fn widen(length: usize) -> u64 {
+    const { assert!(usize::BITS <= u64::BITS) }
+    u64::try_from(length).expect("编译期已证明 usize 不宽于 u64")
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};

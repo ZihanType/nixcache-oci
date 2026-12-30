@@ -46,10 +46,8 @@ pub fn extract_nar_basename(url_or_path: &str) -> &str {
         path.rsplit('/').next().unwrap_or(path)
     } else if let Some(rest) = trimmed.strip_prefix("nar/") {
         rest.split_whitespace().next().unwrap_or(rest)
-    } else if let Some(pos) = trimmed.rfind('/') {
-        &trimmed[pos + 1..]
     } else {
-        trimmed
+        trimmed.rsplit('/').next().unwrap_or(trimmed)
     }
 }
 
