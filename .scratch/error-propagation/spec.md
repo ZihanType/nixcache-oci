@@ -1,4 +1,6 @@
 Status: ready-for-agent
+Resolution: resolved
+Resolved on: 2026-12-30
 
 # 统一错误传播与诊断
 
@@ -24,3 +26,9 @@ Status: ready-for-agent
 - 本地和加密诊断逐项保留来源、传播位置及已知上下文。公开 CI 只展示明确允许的内容。正常未命中、重试成功、改用备用方式后成功和最终失败分别验证。用合成数据和模拟凭据测试私有信息的可见范围。
 - 按[工具与 Action 分工](../../docs/adr/0004-own-cache-operations-and-actions.md)和[配套迁移](../../docs/adr/0040-explicit-inputs.md#配套迁移)分别验证和提交三个仓库的改动，遵循各仓库的推送规则。核实公共工作流、临时代理和常驻代理使用同一工具发行版。
 - 项目自有诊断格式随读写方一起更新。发布计划、验收诊断和修复材料由同版工具产生和处理。生产索引、上传时间账本和归档格式保持不变，本次迁移无需重建缓存。
+
+## Comments
+
+九项工单均通过验收。错误合并与保留依据见[核心类型](issues/02-core.md)、[传输协议](issues/03-ghcr.md)和[命令入口](issues/04-application.md)。[命令输出宏](../../crates/nixcache-core/src/output.rs)集中定义追踪目标，命令结果、公开提示与私有诊断分别核对。跨类型转换必须在调用点选择上下文。
+
+[稳定发行](issues/07-release.md)、[双平台完整验收](issues/08-public-ci.md)和[本地代理配置验证](issues/09-nix-configs.md)使用同一工具版本 `v17.0.0`。生产缓存沿用原有索引、账本和归档。私有配置已在本地验证并提交，未推送或切换本机服务。
