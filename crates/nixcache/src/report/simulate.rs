@@ -1,4 +1,7 @@
 //! 按每次成功发布时间回放观测。只在本机计算，不能更新生产账本。
+use crate::report::issue;
+use crate::report::report_error;
+use error2::prelude::*;
 use nixcache_core::widen;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -43,9 +46,11 @@ fn replay(
                 && p.archive.is_some()
                 && !matches!(p.source, Source::Local | Source::Missing)
         }) {
-            requests = requests.checked_add(1).ok_or(ReportError::CountOverflow)?;
+            requests = requests
+                .checked_add(1)
+                .context(report_error::CountOverflow2)?;
             if deadlines.get(&p.id).is_some_and(|expiry| expiry >= now) {
-                hits = hits.checked_add(1).ok_or(ReportError::CountOverflow)?;
+                hits = hits.checked_add(1).context(report_error::CountOverflow2)?;
             }
         }
         let mut pending = Vec::new();
@@ -59,7 +64,7 @@ fn replay(
             pending.push((
                 &p.id,
                 now.checked_add(Duration::days(days))
-                    .ok_or(ReportError::DateOverflow)?,
+                    .context(report_error::DateOverflow2)?,
             ));
         }
         // 引用闭包继承最长有效期。仅在期限前进时遍历下一层，处理共享依赖和环。
@@ -86,9 +91,9 @@ fn replay(
                 }
             })
             .try_fold(0u128, u128::checked_add)
-            .ok_or(ReportError::Simulation)?;
+            .context(report_error::Simulation2)?;
         peak = peak.max(end);
-        sum = sum.checked_add(end).ok_or(ReportError::Simulation)?;
+        sum = sum.checked_add(end).context(report_error::Simulation2)?;
     }
     Ok(Simulation {
         runtime,
@@ -100,7 +105,7 @@ fn replay(
         end_bytes: end,
         average_bytes: sum
             .checked_div(u128::from(widen(rows.len())))
-            .ok_or(ReportError::Simulation)?,
+            .context(report_error::Simulation2)?,
     })
 }
 
@@ -111,17 +116,18 @@ pub(super) fn compare(
     if rows
         .iter()
         .filter(|(_, o)| !o.platforms.is_empty() && o.missing.is_empty())
-        .map(|(t, _)| local_day(*t))
-        .collect::<Result<BTreeSet<_>, _>>()?
+        .map(|(t, _)| local_day(*t).attach())
+        .collect::<Result<BTreeSet<_>, _>>()
+        .attach()?
         .len()
         < 14
     {
-        issues.push(Issue::Insufficient);
+        issues.push(issue::Insufficient2.build());
         return Ok(Vec::new());
     }
     [(3, 3), (3, 1), (7, 3), (7, 1)]
         .into_iter()
-        .map(|(runtime, build)| replay(rows, runtime, build))
+        .map(|(runtime, build)| replay(rows, runtime, build).attach())
         .collect()
 }
 
@@ -132,7 +138,10 @@ mod tests {
 
     #[test]
     fn empty_simulation_cannot_report_a_zero_average() {
-        assert!(matches!(replay(&[], 3, 1), Err(ReportError::Simulation)));
+        assert!(matches!(
+            replay(&[], 3, 1),
+            Err(ReportError::Simulation { .. })
+        ));
     }
 
     #[test]

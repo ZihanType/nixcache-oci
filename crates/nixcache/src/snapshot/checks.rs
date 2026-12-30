@@ -1,10 +1,10 @@
 //! 同一正文的 HEAD 和受控清单的 GET 互不替代。只有明确的缺失能作为后续复核依据。
+use crate::workflow::workflow_error;
 use error2::prelude::*;
 use nixcache_core::PublicKey;
 use std::{
     collections::{BTreeMap, HashSet},
     convert::Infallible,
-    error::Error as StdError,
     num::NonZeroU64,
 };
 
@@ -19,7 +19,6 @@ use nixcache_ghcr::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::to_string;
-use thiserror::Error;
 
 use self::Status::*;
 use crate::{
@@ -44,11 +43,11 @@ impl TryFrom<&IndexEntry> for ManagedArchive {
             compressed_size: entry
                 .narinfo_meta
                 .file_size
-                .ok_or(WorkflowError::MissingSize)?,
+                .context(workflow_error::MissingSize2)?,
             manifest_digest: entry
                 .manifest
                 .as_ref()
-                .ok_or(WorkflowError::MissingPathManifest)?
+                .context(workflow_error::MissingPathManifest2)?
                 .digest
                 .clone(),
             nar_digest: entry.nar_digest.clone(),
@@ -173,7 +172,7 @@ pub(super) struct Cause {
 }
 
 impl Cause {
-    fn error(status: Status, error: &dyn StdError) -> Self {
+    fn error(status: Status, error: &(impl Error2 + 'static)) -> Self {
         Self {
             status,
             chain: Causes::capture(error),
@@ -214,6 +213,32 @@ struct Observation {
     downloads: Vec<DownloadFailure>,
 }
 
+// 不比较说明文字和源码位置。同一正文的实测值、请求阶段、失败顺序与业务结论必须一致。
+impl Observation {
+    fn agrees_on_body(&self, other: &Self) -> bool {
+        let head = match (&self.head, &other.head) {
+            (Head::Failed(left), Head::Failed(right)) => left.status == right.status,
+            (Head::Measured { observed_size: a }, Head::Measured { observed_size: b }) => a == b,
+            (Head::Missing, Head::Missing) => true,
+            (Head::Measured { .. } | Head::Missing | Head::Failed(_), _) => false,
+        };
+        head && self.expected.compressed_size == other.expected.compressed_size
+            && self.downloads.len() == other.downloads.len()
+            && self
+                .downloads
+                .iter()
+                .zip(&other.downloads)
+                .all(|(a, b)| match (a, b) {
+                    (DownloadFailure::Stream(a), DownloadFailure::Stream(b))
+                    | (DownloadFailure::Proxy(a), DownloadFailure::Proxy(b)) => {
+                        a.status == b.status
+                    }
+                    (DownloadFailure::Proxy(_), DownloadFailure::Stream(_))
+                    | (DownloadFailure::Stream(_), DownloadFailure::Proxy(_)) => false,
+                })
+    }
+}
+
 impl Observation {
     fn blob_status(&self) -> Option<Status> {
         let head = self.expected.head_status(&self.head);
@@ -239,7 +264,7 @@ impl TryFrom<Observation> for Fault {
     type Error = WorkflowError;
     fn try_from(observation: Observation) -> Result<Self, Self::Error> {
         if !observation.failed() {
-            return Err(WorkflowError::DiagnosticScope);
+            return workflow_error::DiagnosticScope2.fail();
         }
         Ok(Self(observation))
     }
@@ -304,12 +329,17 @@ impl Identity {
 
 /// 仅写入加密附件。修复需要独立核对目标和快照，并重新检查 GHCR 当前实物。
 #[must_use]
-#[derive(Debug, Clone, Error, Deserialize, Serialize)]
-#[error("原快照归档核对失败 {faults:?}")]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(try_from = "EvidenceWire")]
 pub struct Evidence {
     identity: Identity,
     faults: BTreeMap<StoreHash, Fault>,
+}
+impl std::fmt::Display for Evidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { faults, .. } = self;
+        write!(f, "原快照归档核对失败 {faults:?}")
+    }
 }
 
 #[derive(Deserialize)]
@@ -323,17 +353,16 @@ impl TryFrom<EvidenceWire> for Evidence {
     type Error = WorkflowError;
     fn try_from(wire: EvidenceWire) -> Result<Self, Self::Error> {
         if wire.faults.is_empty() {
-            return Err(WorkflowError::DiagnosticScope);
+            return workflow_error::DiagnosticScope2.fail();
         }
         let mut shared = BTreeMap::new();
         for fault in wire.faults.values() {
             let obs = &fault.0;
-            let body = (obs.expected.compressed_size, &obs.head, &obs.downloads);
             if shared
-                .insert(&obs.expected.nar_digest, body)
-                .is_some_and(|prior| prior != body)
+                .insert(&obs.expected.nar_digest, obs)
+                .is_some_and(|prior| !obs.agrees_on_body(prior))
             {
-                return Err(WorkflowError::DiagnosticScope);
+                return workflow_error::DiagnosticScope2.fail();
             }
         }
         Ok(Self {
@@ -532,52 +561,59 @@ pub(super) fn download_status(error: &BuilderError) -> Status {
     use BuilderError::*;
     // 只有明确的归档内容证据可进入独立复核。普通 I/O 或业务失败不能触发隔离。
     match error {
-        Oci(error) => classify(error),
-        Archive(
-            ArchiveError::ContentConflict
-            | ArchiveError::Overflow
-            | ArchiveError::SizeConflict
-            | ArchiveError::Decode(_),
-        ) => Conflict,
-        Archive(
-            ArchiveError::MissingSize
-            | ArchiveError::SharedMetadata
-            | ArchiveError::ClosureTooLarge
-            | ArchiveError::MissingProbe
-            | ArchiveError::SharedTooLarge
-            | ArchiveError::Truncated
-            | ArchiveError::DownloadOverflow,
-        )
-        | Io(_)
-        | Receipt(_)
-        | Production(_)
-        | Retention(_)
-        | Initialization(_)
-        | Rebuild(_)
-        | Verification(_)
-        | Export(_)
-        | Artifact(_)
-        | Inventory(_)
-        | Report(_)
-        | Metrics(_)
-        | Flake(_)
-        | Server(_)
-        | Nix(_)
-        | NarInfo(_)
-        | Compression(_)
-        | Signing(_)
-        | Core(_)
-        | Cli(_)
+        Oci { source: error, .. } => classify(error),
+        Archive {
+            source:
+                ArchiveError::ContentConflict { .. }
+                | ArchiveError::Overflow { .. }
+                | ArchiveError::SizeConflict { .. }
+                | ArchiveError::Decode { .. },
+            ..
+        } => Conflict,
+        Archive {
+            source:
+                ArchiveError::MissingSize { .. }
+                | ArchiveError::SharedMetadata { .. }
+                | ArchiveError::ClosureTooLarge { .. }
+                | ArchiveError::MissingProbe { .. }
+                | ArchiveError::SharedTooLarge { .. }
+                | ArchiveError::Truncated { .. }
+                | ArchiveError::DownloadOverflow { .. },
+            ..
+        }
+        | Io { .. }
+        | Receipt { .. }
+        | Production { .. }
+        | Retention { .. }
+        | Initialization { .. }
+        | Rebuild { .. }
+        | Verification { .. }
+        | Export { .. }
+        | Artifact { .. }
+        | Inventory { .. }
+        | Report { .. }
+        | Metrics { .. }
+        | Flake { .. }
+        | Credentials { .. }
+        | Nix { .. }
+        | Compression { .. }
+        | Signing { .. }
+        | Core { .. }
+        | Cli { .. }
         | InitPackagePublic { .. }
         | InitPackageInternal { .. }
         | InitVisibilityUnavailable { .. }
-        | Join(_)
-        | Json(_) => Transient,
+        | Join { .. }
+        | Json { .. } => Transient,
     }
 }
 
+impl std::error::Error for Evidence {}
+
 #[cfg(test)]
 mod tests {
+    use crate::error::builder_error;
+    use crate::validation::archive_error;
     use nixcache_ghcr::error::oci_error;
     use std::io::{Error as IoError, ErrorKind};
 
@@ -620,7 +656,12 @@ mod tests {
         observation.manifest = Manifest::Missing;
         let manifest = observation.manifest.clone();
         let head = observation.head.clone();
-        check.download_error(&digest, &ArchiveError::SizeConflict.into());
+        check.download_error(
+            &digest,
+            &archive_error::SizeConflict2
+                .build()
+                .context(builder_error::Archive2),
+        );
         let denied = oci_error::BlobDownloadFailed2 {
             status: StatusCode::FORBIDDEN,
         }
@@ -674,21 +715,47 @@ mod tests {
     }
 
     #[test]
+    fn body_evidence_excludes_trace_text_but_preserves_phase_and_measurement() {
+        let mut left = inspection().observations.into_values().next().unwrap();
+        let first = archive_error::Truncated2.build();
+        let second = archive_error::Truncated2.build();
+        let a = Cause::error(Conflict, &first);
+        let b = Cause::error(Conflict, &second);
+        assert_ne!(a.chain, b.chain);
+        left.head = Head::Failed(a.clone());
+        left.downloads.push(DownloadFailure::Stream(a));
+        let mut right = left.clone();
+        right.head = Head::Failed(b.clone());
+        right.downloads = vec![DownloadFailure::Stream(b.clone())];
+        assert!(left.agrees_on_body(&right));
+        right.downloads = vec![DownloadFailure::Proxy(b)];
+        assert!(!left.agrees_on_body(&right));
+        right.downloads.clone_from(&left.downloads);
+        left.head = Head::Measured { observed_size: 2 };
+        right.head = Head::Measured { observed_size: 3 };
+        assert!(!left.agrees_on_body(&right));
+    }
+
+    #[test]
     fn ordinary_failures_cannot_authorize_repair() {
         for error in [
-            IoError::from(ErrorKind::Other).into(),
-            ArchiveError::DownloadOverflow.into(),
-            ArchiveError::Truncated.into(),
+            IoError::from(ErrorKind::Other).context(builder_error::Io2),
+            archive_error::DownloadOverflow2
+                .build()
+                .context(builder_error::Archive2),
+            archive_error::Truncated2
+                .build()
+                .context(builder_error::Archive2),
             oci_error::BlobDownloadFailed2 {
                 status: StatusCode::GATEWAY_TIMEOUT,
             }
             .build()
-            .into(),
+            .context(builder_error::Oci2),
             oci_error::BlobDownloadFailed2 {
                 status: StatusCode::UNAUTHORIZED,
             }
             .build()
-            .into(),
+            .context(builder_error::Oci2),
         ] {
             let mut check = inspection();
             let digest = check
@@ -703,7 +770,11 @@ mod tests {
             assert!(!check.evidence().unwrap().repairable());
         }
         assert_eq!(
-            download_status(&ArchiveError::ContentConflict.into()),
+            download_status(
+                &archive_error::ContentConflict2
+                    .build()
+                    .context(builder_error::Archive2)
+            ),
             Conflict
         );
     }

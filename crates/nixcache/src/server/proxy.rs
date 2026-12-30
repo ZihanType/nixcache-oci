@@ -1,7 +1,11 @@
+use crate::server::error::proxy_error;
+use crate::{
+    diagnostic::render,
+    server::error::{ProxyError, proxy_index_error},
+};
 use error2::prelude::*;
 use nixcache_core::widen;
 use std::{
-    error::Error,
     num::NonZeroU64,
     sync::{
         Arc,
@@ -23,15 +27,16 @@ use axum::{
 };
 use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt};
-use nixcache_core::{Repository, StoreHash};
+use nixcache_core::{Repository, StoreHash, lookup::NarRequest};
 use nixcache_ghcr::{
     ContentDigest, OciClient, OciError, ReqwestTransport,
+    error::transport_error,
     range::{range_headers, validate_partial},
 };
 use reqwest::{Client, Response as UpstreamResponse};
 use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
-use tracing::error;
+use tracing::warn;
 
 use super::{
     download::{ArchiveHash, Disposition, Downloads, Source, THRESHOLD},
@@ -113,9 +118,10 @@ async fn serve_cache_info() -> impl IntoResponse {
 }
 
 fn read_failure(health: Option<&Extension<ReadHealth>>, error: &ProxyIndexError) -> Response {
-    if matches!(error, ProxyIndexError::Isolated) {
+    if matches!(error, ProxyIndexError::Isolated { .. }) {
         return StatusCode::NOT_FOUND.into_response();
     }
+    warn!(target:"nixcache::diagnostic", "读取缓存失败\n{}",render(error));
     if let Some(Extension(health)) = health {
         health.failed(error);
     }
@@ -176,7 +182,7 @@ async fn handle_refresh(
     State(state): State<AppState>,
     health: Option<Extension<ReadHealth>>,
 ) -> impl IntoResponse {
-    match state.index.force_refresh().await {
+    match state.index.force_refresh().await.attach() {
         Ok(count) => {
             if let Some(Extension(health)) = health {
                 health.refreshed();
@@ -193,7 +199,7 @@ async fn handle_refresh(
             }
             let res = RefreshResponse::Failed {
                 refreshed: false,
-                integrity_error: matches!(e, ProxyIndexError::Integrity),
+                integrity_error: matches!(e, ProxyIndexError::Integrity { .. }),
                 error: e.to_string(),
             };
             (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(res))
@@ -206,19 +212,30 @@ async fn upstream(
     client: &Client,
     url: &str,
     headers: HeaderMap,
-) -> Result<UpstreamResponse, reqwest::Error> {
-    let mut delays = [250, 500].into_iter();
+) -> Result<UpstreamResponse, ProxyError> {
+    let mut delays = (1..).zip([250, 500]);
     loop {
         let result = client.get(url).headers(headers.clone()).send().await;
         let retry = match &result {
             Ok(resp) => matches!(resp.status().as_u16(), 502..=504 | 522 | 524),
             Err(error) => error.is_connect() || error.is_timeout() || error.is_request(),
         };
-        if retry && let Some(delay) = delays.next() {
-            drop(result);
+        if retry && let Some((attempt, delay)) = delays.next() {
+            let trace = match result {
+                Ok(response) => render(
+                    &transport_error::HttpStatus2 {
+                        status: response.status(),
+                    }
+                    .build(),
+                ),
+                Err(error) => render(&error.without_url().context(proxy_error::Upstream2)),
+            };
+            warn!(target:"nixcache::diagnostic", "重试上游请求 attempt={attempt}\n{trace}");
             sleep(Duration::from_millis(delay)).await;
         } else {
-            return result.map_err(reqwest::Error::without_url);
+            return result
+                .map_err(reqwest::Error::without_url)
+                .context(proxy_error::Upstream2);
         }
     }
 }
@@ -231,23 +248,25 @@ async fn serve_narinfo(
 ) -> Response {
     let Some(store_hash) = hash_ext
         .strip_suffix(".narinfo")
-        .and_then(|raw| StoreHash::parse(raw).attach().ok())
+        .and_then(|raw| StoreHash::parse(raw).ok())
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
     // 全局索引读取失败时不能把私有路径哈希转发给上游。
-    let result = match state.index.lookup(&store_hash).await {
+    let result = match state.index.lookup(&store_hash).await.attach() {
         Ok(result) => result,
         Err(e) => return read_failure(health.as_ref(), &e),
     };
     let respond = |body: String, is_private| {
         let body = if let Some(Extension(health)) = &health {
-            let Some(verified) = health.verify(&store_hash, &body, is_private) else {
-                error!("缓存元数据或签名校验失败");
-                return StatusCode::BAD_GATEWAY.into_response();
-            };
-            verified
+            match health.verify(&store_hash, &body, is_private).attach() {
+                Ok(verified) => verified,
+                Err(error) => {
+                    warn!(target:"nixcache::diagnostic","缓存元数据或签名校验失败\n{}",render(&error));
+                    return StatusCode::BAD_GATEWAY.into_response();
+                }
+            }
         } else {
             body
         };
@@ -265,7 +284,10 @@ async fn serve_narinfo(
     }
     for cache_url in state.index.upstream_caches() {
         let upstream_url = format!("{}/{}.narinfo", cache_url, store_hash);
-        match upstream(&state.http_client, &upstream_url, HeaderMap::new()).await {
+        match upstream(&state.http_client, &upstream_url, HeaderMap::new())
+            .await
+            .attach()
+        {
             Ok(resp) if resp.status() == StatusCode::OK => {
                 let Ok(body) = resp.text().await else {
                     return StatusCode::BAD_GATEWAY.into_response();
@@ -273,7 +295,11 @@ async fn serve_narinfo(
                 return respond(body, false);
             }
             Ok(resp) if resp.status() == StatusCode::NOT_FOUND => continue,
-            Ok(_) | Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+            Ok(_) => return StatusCode::BAD_GATEWAY.into_response(),
+            Err(error) => {
+                warn!(target:"nixcache::diagnostic", "上游请求失败\n{}", render(&error));
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
         }
     }
 
@@ -298,13 +324,14 @@ struct ArchivePath {
 }
 
 // 两类归档流都在交给 Axum 前用原始错误更新健康状态。响应头送出后不能再更改状态码。
-fn monitored_body<E: Error + Send + Sync + 'static>(
+fn monitored_body<E: Error2 + Send + Sync + 'static>(
     health: Option<&Extension<ReadHealth>>,
     stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
     classify: fn(&E) -> ProxyIndexError,
 ) -> Body {
     let health = health.cloned();
     Body::from_stream(stream.inspect_err(move |error| {
+        warn!(target:"nixcache::diagnostic", "读取归档流失败\n{}", render(error));
         if let Some(Extension(health)) = &health {
             health.failed(&classify(error));
         }
@@ -315,9 +342,9 @@ fn monitored_body<E: Error + Send + Sync + 'static>(
 fn download_failure(health: Option<&Extension<ReadHealth>>, failure: Disposition) -> Response {
     match failure {
         Disposition::NotFound => StatusCode::NOT_FOUND.into_response(),
-        Disposition::Integrity => read_failure(health, &ProxyIndexError::Integrity),
+        Disposition::Integrity => read_failure(health, &proxy_index_error::Integrity2.build()),
         Disposition::Retry(reason) => read_failure(health, &reason),
-        Disposition::Unavailable => read_failure(health, &ProxyIndexError::Unavailable),
+        Disposition::Unavailable => read_failure(health, &proxy_index_error::Unavailable2.build()),
     }
 }
 
@@ -334,10 +361,17 @@ async fn segmented(
         .stream(source, expected, total, move |bytes| {
             traffic.observe(bytes);
         })
-        .await;
+        .await
+        .attach();
     let body = match result {
         Ok(stream) => monitored_body(health, stream, DownloadError::stream_failure),
-        Err(error) => return download_failure(health, error.disposition()),
+        Err(error) => {
+            let failure = error.disposition();
+            if !matches!(failure, Disposition::NotFound) {
+                warn!(target:"nixcache::diagnostic", "分段下载失败\n{}",render(&error));
+            }
+            return download_failure(health, failure);
+        }
     };
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
@@ -373,7 +407,8 @@ async fn serve_nar(
     };
 
     // 私有命中直接转发 GHCR 数据流。
-    let result = match state.index.find_nar(&nar_name).await {
+    let archive = NarRequest::new(&nar_name);
+    let result = match state.index.find_nar(&archive).await.attach() {
         Ok(result) => result,
         Err(e) => return read_failure(health.as_ref(), &e),
     };
@@ -477,7 +512,7 @@ async fn serve_nar(
                 return observe((resp.status, headers, body).into_response());
             }
             Err(missing @ OciError::BlobNotFound { .. }) => {
-                return match state.index.confirm_missing(&nar_name).await {
+                return match state.index.confirm_missing(&nar_name).await.attach() {
                     Ok(()) => StatusCode::NOT_FOUND.into_response(),
                     Err(error) => {
                         failed(&missing);
@@ -497,7 +532,7 @@ async fn serve_nar(
                     health.failed(&ProxyIndexError::from_read(&error));
                 }
                 // 底层错误可能带有临时签名地址，日志和状态都不暴露对象身份。
-                error!("无法读取 GHCR 归档");
+                warn!(target:"nixcache::diagnostic", "无法读取 GHCR 归档\n{}", render(&error));
                 state
                     .index
                     .set_remote_status(false, Some("无法读取 GHCR 归档".into()));
@@ -513,11 +548,7 @@ async fn serve_nar(
     }
 
     // 私有归档文件名含 Store 哈希。即使条目已移除，也不能把旧下载链接转发给上游。
-    if private.is_some()
-        || nar_name
-            .strip_suffix(".nar.zst")
-            .is_some_and(|hash| StoreHash::parse(hash).is_ok())
-    {
+    if private.is_some() || archive.is_private_archive() {
         return StatusCode::NOT_FOUND.into_response();
     }
     for cache_url in state.index.upstream_caches() {
@@ -539,11 +570,14 @@ async fn serve_nar(
             )
             .await;
         }
-        match upstream(&state.http_client, &upstream_url, range_headers(&request)).await {
+        match upstream(&state.http_client, &upstream_url, range_headers(&request))
+            .await
+            .attach()
+        {
             Ok(resp) if matches!(resp.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) => {
                 let status = resp.status();
                 let content_len = if status == StatusCode::PARTIAL_CONTENT {
-                    let Ok(range) = validate_partial(&request, resp.headers()).attach() else {
+                    let Ok(range) = validate_partial(&request, resp.headers()) else {
                         return StatusCode::BAD_GATEWAY.into_response();
                     };
                     Some(range.length())
@@ -575,7 +609,11 @@ async fn serve_nar(
                 copy_validators(resp.headers(), &mut headers);
                 return (resp.status(), headers).into_response();
             }
-            Ok(_) | Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+            Ok(_) => return StatusCode::BAD_GATEWAY.into_response(),
+            Err(error) => {
+                warn!(target:"nixcache::diagnostic", "上游请求失败\n{}", render(&error));
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
         }
     }
 
@@ -602,8 +640,8 @@ mod tests {
     #[test]
     fn exhausted_segment_retries_keep_the_health_reason_before_headers() {
         for (reason, expected) in [
-            (ProxyIndexError::Unavailable, (false, false)),
-            (ProxyIndexError::Integrity, (false, true)),
+            (proxy_index_error::Unavailable2.build(), (false, false)),
+            (proxy_index_error::Integrity2.build(), (false, true)),
         ] {
             let health = Extension(ReadHealth::default());
             let response = download_failure(Some(&health), Disposition::Retry(reason));

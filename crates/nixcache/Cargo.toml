@@ -1,6 +1,6 @@
 [package]
 name = "nixcache"
-version = "16.0.0"
+version = "17.0.0"
 edition = "2024"
 
 [features]
@@ -31,7 +31,6 @@ serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 strum = { workspace = true, features = ["std", "derive"] }
 error2 = { workspace = true, features = ["derive"] }
-thiserror = { workspace = true, features = ["std"] }
 tempfile = { workspace = true, features = ["getrandom"] }
 time = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }

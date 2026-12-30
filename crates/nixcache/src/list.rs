@@ -1,9 +1,11 @@
 use crate::display::{Unit, capacity};
+use crate::error::builder_error;
 use error2::prelude::*;
 use nixcache_core::Repository;
 use nixcache_core::Timestamp;
 use nixcache_core::error::core_error;
 use nixcache_core::error::index_error;
+use nixcache_core::json::json_error;
 use std::{collections::HashMap, env};
 
 use nixcache_core::{CacheQueryResult, SortBy, SortOrder, evaluate_cache_query};
@@ -205,7 +207,10 @@ pub async fn run_list(
     registry: &str,
     ctx: &Inputs,
 ) -> Result<(), BuilderError> {
-    let mut predicates = args.selector.resolve_predicates(&[])?;
+    let mut predicates = args
+        .selector
+        .resolve_predicates(&[])
+        .context(builder_error::Cli2)?;
     let ci = env::var_os("GITHUB_ACTIONS").is_some();
     let format = if ci {
         OutputFormat::Summary
@@ -221,7 +226,9 @@ pub async fn run_list(
     if let Some(ref flake_path) = args.selector.resolve_flake_path() {
         let attrs = args.selector.resolve_attributes();
         info!("Evaluating flake outputs for listing from: {}", flake_path);
-        let flake_hashes = resolve_flake_output_hashes(flake_path, &attrs).await?;
+        let flake_hashes = resolve_flake_output_hashes(flake_path, &attrs)
+            .await
+            .attach()?;
         info!(
             "Resolved {} store hashes from flake outputs",
             flake_hashes.len()
@@ -230,9 +237,12 @@ pub async fn run_list(
     }
 
     let selector = args.selector.selector(predicates);
-    let all_entries = list_index(repo, registry, args.non_interactive, &args.auth, ctx).await?;
+    let all_entries = list_index(repo, registry, args.non_interactive, &args.auth, ctx)
+        .await
+        .attach()?;
 
-    let query_res: CacheQueryResult = evaluate_cache_query(&all_entries, &selector).attach()?;
+    let query_res: CacheQueryResult =
+        evaluate_cache_query(&all_entries, &selector).context(builder_error::Core2)?;
 
     let total_entries = all_entries.len();
     let overflow = || {
@@ -243,7 +253,8 @@ pub async fn run_list(
     let total_bytes = query_res
         .matched_bytes()
         .checked_add(query_res.unmatched_bytes())
-        .ok_or_else(overflow)?;
+        .ok_or_else(overflow)
+        .context(builder_error::Core2)?;
     let matched_entries = query_res.matched_entries().len();
     let matched_bytes = query_res.matched_bytes();
 
@@ -257,11 +268,16 @@ pub async fn run_list(
         let stat = arch_breakdown
             .entry(sys_name)
             .or_insert(ArchStat { count: 0, bytes: 0 });
-        stat.count = stat.count.checked_add(1).ok_or_else(overflow)?;
+        stat.count = stat
+            .count
+            .checked_add(1)
+            .ok_or_else(overflow)
+            .context(builder_error::Core2)?;
         stat.bytes = stat
             .bytes
             .checked_add(u128::from(entry.nar_size.get()))
-            .ok_or_else(overflow)?;
+            .ok_or_else(overflow)
+            .context(builder_error::Core2)?;
     }
 
     // 构造条目 DTO 列表
@@ -332,12 +348,16 @@ pub async fn run_list(
             println!("{}", table_str);
         }
         OutputFormat::Json => {
-            let json_str = serde_json::to_string_pretty(&report)?;
+            let json_str = serde_json::to_string_pretty(&report)
+                .context(json_error::Encode2)
+                .context(builder_error::Json2)?;
             println!("{}", json_str);
         }
         OutputFormat::Ndjson => {
             for item in &displayed_items {
-                let json_line = serde_json::to_string(item)?;
+                let json_line = serde_json::to_string(item)
+                    .context(json_error::Encode2)
+                    .context(builder_error::Json2)?;
                 println!("{}", json_line);
             }
         }

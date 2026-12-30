@@ -1,34 +1,33 @@
 //! 盘点失败逐项写入加密附件，公开摘要只保留固定原因。
 use nixcache_ghcr::{OciError, TransportError};
 use serde::{Serialize, Serializer};
-use thiserror::Error;
 
 use crate::BuilderError;
 use std::fmt::{self, Display, Formatter};
 
-#[derive(Clone, Copy, Debug, Error, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, strum::Display, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Reason {
-    #[error("扫描期间索引或包版本变化")]
+    #[strum(to_string = "扫描期间索引或包版本变化")]
     Changed,
-    #[error("无法复核生产索引或包版本首页")]
+    #[strum(to_string = "无法复核生产索引或包版本首页")]
     Recheck,
-    #[error("已达到统计读取预算")]
+    #[strum(to_string = "已达到统计读取预算")]
     Budget,
-    #[error("同一摘要的大小声明不一致")]
+    #[strum(to_string = "同一摘要的大小声明不一致")]
     Conflict,
-    #[error("对象保存大小无法核实")]
+    #[strum(to_string = "对象保存大小无法核实")]
     Unverified,
-    #[error("对象不存在")]
+    #[strum(to_string = "对象不存在")]
     Absent,
-    #[error("元数据读取或校验失败")]
+    #[strum(to_string = "元数据读取或校验失败")]
     Invalid,
-    #[error("生产快照不可读")]
+    #[strum(to_string = "生产快照不可读")]
     Snapshot,
-    #[error("包版本未完整枚举")]
+    #[strum(to_string = "包版本未完整枚举")]
     Enumeration,
-    #[error("达到包版本统计上限")]
+    #[strum(to_string = "达到包版本统计上限")]
     Limit,
-    #[error("清单不可读")]
+    #[strum(to_string = "清单不可读")]
     Unreadable,
 }
 
@@ -120,7 +119,7 @@ impl Failure {
             actual: None,
             source: None,
         };
-        if let Some(BuilderError::Oci(e)) = &source {
+        if let Some(BuilderError::Oci { source: e, .. }) = &source {
             failure.describe(e);
         }
         failure.source = source.map(Box::new);
@@ -215,3 +214,5 @@ impl Failure {
         }
     }
 }
+
+impl std::error::Error for Reason {}

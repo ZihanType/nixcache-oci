@@ -1,7 +1,16 @@
 //! 大归档按范围重试并顺序交付。每个待交付分段都占一个全局名额。
+use crate::server::error::download_error;
+use crate::server::error::proxy_index_error;
+use crate::server::error::{part_error, partial_error};
 use error2::prelude::*;
 use nixcache_core::widen;
-use std::{fmt, num::NonZeroU64, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    num::NonZeroU64,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::http::{HeaderMap, StatusCode, header::RANGE};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -13,7 +22,6 @@ use nixcache_ghcr::{
 };
 use reqwest::Client;
 use ring::digest::{Context, SHA256};
-use thiserror::Error;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     task::spawn_blocking,
@@ -55,16 +63,21 @@ impl fmt::Display for ArchiveHash {
 }
 
 /// 只在注册表已返回 BlobNotFound 时构造，保留来源供诊断。
-#[derive(Debug, Error)]
-#[error("注册表缺少归档")]
-pub(super) struct MissingBlob(#[source] OciError);
 
-#[derive(Debug, Error)]
-#[error("预期 {expected} 字节，收到 {actual} 字节")]
+#[derive(Debug)]
 pub(super) struct LengthMismatch {
     expected: u64,
     actual: u64,
 }
+impl std::fmt::Display for LengthMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            expected, actual, ..
+        } = self;
+        write!(f, "预期 {expected} 字节，收到 {actual} 字节")
+    }
+}
+
 impl LengthMismatch {
     fn between(expected: u64, actual: u64) -> Option<Self> {
         (expected != actual).then_some(Self { expected, actual })
@@ -101,7 +114,7 @@ enum Payload {
 type Piece = (Payload, OwnedSemaphorePermit);
 
 /// 尚未发送响应头时，重试和 HTTP 响应使用同一套分类。重试耗尽后返回 502。
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) enum Disposition {
     Retry(ProxyIndexError),
     NotFound,
@@ -112,28 +125,34 @@ pub(super) enum Disposition {
 impl PartError {
     fn disposition(&self) -> Disposition {
         match self {
-            Self::Overflow | Self::Capacity(_) => Disposition::Integrity,
-            Self::Removed(_) => Disposition::NotFound,
+            Self::Overflow { .. } | Self::Capacity { .. } => Disposition::Integrity,
+            Self::Removed { .. } => Disposition::NotFound,
             Self::ConfirmMissing { reason, .. } => match reason {
-                ProxyIndexError::Integrity => Disposition::Integrity,
-                ProxyIndexError::Isolated
-                | ProxyIndexError::Unavailable
-                | ProxyIndexError::Archive => Disposition::Unavailable,
+                ProxyIndexError::Integrity { .. } => Disposition::Integrity,
+                ProxyIndexError::Isolated { .. }
+                | ProxyIndexError::Unavailable { .. }
+                | ProxyIndexError::Archive { .. } => Disposition::Unavailable,
             },
-            Self::PrivateRequest(error) => match ProxyIndexError::from_read(error) {
-                ProxyIndexError::Integrity => Disposition::Integrity,
-                ProxyIndexError::Isolated
-                | ProxyIndexError::Unavailable
-                | ProxyIndexError::Archive => Disposition::Retry(ProxyIndexError::Unavailable),
+            Self::PrivateRequest { source: error, .. } => match ProxyIndexError::from_read(error) {
+                ProxyIndexError::Integrity { .. } => Disposition::Integrity,
+                ProxyIndexError::Isolated { .. }
+                | ProxyIndexError::Unavailable { .. }
+                | ProxyIndexError::Archive { .. } => {
+                    Disposition::Retry(proxy_index_error::Unavailable2.build())
+                }
             },
             // 正文出错仍允许重读，若交付中最终失败，健康状态取决于实际的 OCI 错误。
-            Self::PrivateBody(error) => Disposition::Retry(ProxyIndexError::from_read(error)),
-            Self::OfficialRequest(_)
-            | Self::OfficialBody(_)
-            | Self::Status(_)
-            | Self::PartialHeaders(_)
-            | Self::TotalChanged(_)
-            | Self::PartLength(_) => Disposition::Retry(ProxyIndexError::Unavailable),
+            Self::PrivateBody { source: error, .. } => {
+                Disposition::Retry(ProxyIndexError::from_read(error))
+            }
+            Self::OfficialRequest { .. }
+            | Self::OfficialBody { .. }
+            | Self::Status { .. }
+            | Self::PartialHeaders { .. }
+            | Self::TotalChanged { .. }
+            | Self::PartLength { .. } => {
+                Disposition::Retry(proxy_index_error::Unavailable2.build())
+            }
         }
     }
 }
@@ -141,20 +160,23 @@ impl PartError {
 impl DownloadError {
     pub(super) fn stream_failure(&self) -> ProxyIndexError {
         match self.disposition() {
-            Disposition::Integrity => ProxyIndexError::Integrity,
+            Disposition::Integrity => proxy_index_error::Integrity2.build(),
             Disposition::Retry(reason) => reason,
-            Disposition::NotFound | Disposition::Unavailable => ProxyIndexError::Unavailable,
+            Disposition::NotFound | Disposition::Unavailable => {
+                proxy_index_error::Unavailable2.build()
+            }
         }
     }
 
     pub(super) fn disposition(&self) -> Disposition {
         match self {
-            Self::Timeout { .. } => Disposition::Retry(ProxyIndexError::Unavailable),
+            Self::Timeout { .. } => Disposition::Retry(proxy_index_error::Unavailable2.build()),
             Self::Part { source, .. } => source.disposition(),
-            Self::Slot(_) | Self::Probe(_) | Self::DigestEncoding | Self::UnexpectedFull { .. } => {
-                Disposition::Unavailable
-            }
-            Self::Overflow { .. } | Self::ArchiveLength(_) | Self::DigestMismatch { .. } => {
+            Self::Slot { .. }
+            | Self::Probe { .. }
+            | Self::DigestEncoding { .. }
+            | Self::UnexpectedFull { .. } => Disposition::Unavailable,
+            Self::Overflow { .. } | Self::ArchiveLength { .. } | Self::DigestMismatch { .. } => {
                 Disposition::Integrity
             }
         }
@@ -181,22 +203,25 @@ impl Source {
                     Ok(response) => response,
                     // 后续分段也要刷新。若已交付响应头，只能中断当前流，下次请求按新索引处理。
                     Err(missing @ OciError::BlobNotFound { .. }) => {
-                        let missing = MissingBlob(missing);
-                        return Err(match index.confirm_missing(name).await {
-                            Ok(()) => PartError::Removed(missing),
-                            Err(reason) => PartError::ConfirmMissing { missing, reason },
+                        let missing = missing;
+                        return Err(match index.confirm_missing(name).await.attach() {
+                            Ok(()) => missing.context(part_error::Removed2),
+                            Err(reason) => missing.context(part_error::ConfirmMissing2 { reason }),
                         });
                     }
-                    Err(error) => return Err(PartError::PrivateRequest(error)),
+                    Err(error) => return Err(error.context(part_error::PrivateRequest2)),
                 };
                 collect(
                     response.status,
                     &request,
                     &response.headers,
-                    response.stream.map_err(PartError::PrivateBody),
+                    response
+                        .stream
+                        .map_err(|source| source.context(part_error::PrivateBody2)),
                     total,
                 )
                 .await
+                .attach()
             }
             Self::Official(client, url) => {
                 let response = client
@@ -204,7 +229,7 @@ impl Source {
                     .headers(request.clone())
                     .send()
                     .await
-                    .map_err(|error| PartError::OfficialRequest(error.without_url()))?;
+                    .map_err(|error| error.without_url().context(part_error::OfficialRequest2))?;
                 let headers = response.headers().clone();
                 collect(
                     response.status(),
@@ -212,10 +237,11 @@ impl Source {
                     &headers,
                     response
                         .bytes_stream()
-                        .map_err(|error| PartError::OfficialBody(error.without_url())),
+                        .map_err(|error| error.without_url().context(part_error::OfficialBody2)),
                     total,
                 )
                 .await
+                .attach()
             }
         }
     }
@@ -231,31 +257,64 @@ async fn collect(
     match status {
         StatusCode::OK => return Ok(Payload::Full(stream.boxed())),
         StatusCode::PARTIAL_CONTENT => {}
-        other => return Err(PartError::Status(other)),
+        other => return part_error::Status2 { status: other }.fail(),
     }
-    let range = validate_partial(request, headers).map_err(PartError::PartialHeaders)?;
+    let range = validate_partial(request, headers).context(part_error::PartialHeaders2)?;
     let actual = range.total();
     let len = range.length();
     if let Some(mismatch) = LengthMismatch::between(total, actual) {
-        return Err(PartError::TotalChanged(mismatch));
+        return Err(mismatch.context(part_error::TotalChanged2));
     }
-    let mut data = Vec::with_capacity(usize::try_from(len)?);
-    while let Some(chunk) = stream.try_next().await? {
+    let mut data = Vec::with_capacity(usize::try_from(len).context(part_error::Capacity2)?);
+    while let Some(chunk) = stream.try_next().await.attach()? {
         let actual = widen(data.len())
             .checked_add(widen(chunk.len()))
-            .ok_or(PartError::Overflow)?;
+            .context(part_error::Overflow2)?;
         if let Some(mismatch) = LengthMismatch::between(len, actual).filter(|m| !m.is_short()) {
-            return Err(PartError::PartLength(mismatch));
+            return Err(mismatch.context(part_error::PartLength2));
         }
         data.extend_from_slice(&chunk);
     }
     if let Some(mismatch) = LengthMismatch::between(len, widen(data.len())) {
-        return Err(PartError::PartLength(mismatch));
+        return Err(mismatch.context(part_error::PartLength2));
     }
     Ok(Payload::Range(data.into()))
 }
 
-async fn fetch<F>(offset: u64, mut request: impl FnMut() -> F) -> Result<Payload, DownloadError>
+// 同一归档可以并行请求多个分段。每次故障都写入私有诊断，终端只展开一次相同的传播链。
+#[derive(Default)]
+struct Attempts(Mutex<BTreeMap<String, Vec<(u64, u32)>>>);
+
+impl Attempts {
+    fn record(&self, action: &str, offset: u64, attempt: u32, error: &(impl Error2 + 'static)) {
+        use crate::diagnostic::render;
+        let message = format!("{action}\n{}", render(error));
+        warn!(target: "nixcache::private", "offset={offset} attempt={attempt} {message}");
+        let mut groups = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let entries = groups.entry(message.clone()).or_default();
+        if entries.is_empty() {
+            warn!(target: "nixcache::terminal", "offset={offset} attempt={attempt} {message}");
+        }
+        entries.push((offset, attempt));
+    }
+}
+
+impl Drop for Attempts {
+    fn drop(&mut self) {
+        for (message, entries) in self.0.get_mut().unwrap_or_else(|error| error.into_inner()) {
+            if entries.len() > 1 {
+                let reason = message.lines().next().unwrap_or_default();
+                warn!(target: "nixcache::terminal", "{reason} 共 {} 次（偏移量，尝试次序）{entries:?}", entries.len());
+            }
+        }
+    }
+}
+
+async fn fetch<F>(
+    attempts: &Attempts,
+    offset: u64,
+    mut request: impl FnMut() -> F,
+) -> Result<Payload, DownloadError>
 where
     F: Future<Output = Result<Payload, PartError>>,
 {
@@ -264,14 +323,17 @@ where
     loop {
         let error = match timeout(TIMEOUT, request()).await {
             Ok(Ok(payload)) => return Ok(payload),
-            Ok(Err(source)) => DownloadError::Part { offset, source },
-            Err(source) => DownloadError::Timeout { offset, source },
+            Ok(Err(source)) => source.context(download_error::Part2 { offset }),
+            Err(source) => source.context(download_error::Timeout2 { offset }),
         };
         if attempt == RETRIES || !matches!(error.disposition(), Disposition::Retry(_)) {
+            if !matches!(error.disposition(), Disposition::NotFound) {
+                warn!(target:"nixcache::diagnostic", "分段请求最终失败 offset={offset} attempt={}",attempt.saturating_add(1));
+            }
             return Err(error);
         }
         attempt = attempt.saturating_add(1);
-        warn!("重试归档分段 offset={offset} attempt={attempt}");
+        attempts.record("重试归档分段", offset, attempt, &error);
         sleep(delay).await;
         delay = delay.saturating_mul(2);
     }
@@ -279,6 +341,7 @@ where
 
 #[derive(Clone)]
 struct Transfer {
+    attempts: Arc<Attempts>,
     source: Source,
     total: u64,
     slots: Arc<Semaphore>,
@@ -287,29 +350,57 @@ struct Transfer {
 
 impl Transfer {
     async fn piece(&self, start: u64) -> Result<Piece, DownloadError> {
-        let permit = self.slots.clone().acquire_owned().await?;
-        let overflow = DownloadError::Overflow { offset: start };
+        let permit = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .context(download_error::Slot2)?;
+        let overflow = download_error::Overflow2 { offset: start }.build();
         let len = PART.min(self.total.checked_sub(start).ok_or(overflow)?);
         let end = start
             .checked_add(len)
             .and_then(|next| next.checked_sub(1))
             .filter(|end| *end >= start)
-            .ok_or(DownloadError::Overflow { offset: start })?;
-        if let Some(archive) = self.archive.clone()
-            && let Ok(Some(bytes)) = spawn_blocking(move || archive.read(start, len)).await
-        {
-            return Ok((Payload::Range(bytes.into()), permit));
+            .context(download_error::Overflow2 { offset: start })?;
+        if let Some(archive) = self.archive.clone() {
+            match spawn_blocking(move || archive.read(start, len).attach())
+                .await
+                .context(download_error::Probe2)
+            {
+                Ok(Ok(Some(bytes))) => return Ok((Payload::Range(bytes.into()), permit)),
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => self
+                    .attempts
+                    .record("读取残片失败，重新下载", start, 1, &error),
+                Err(error) => {
+                    self.attempts
+                        .record("读取残片的任务失败，重新下载", start, 1, &error)
+                }
+            }
         }
-        let payload = fetch(start, || self.source.request(start, end, self.total)).await?;
+        let payload = fetch(&self.attempts, start, || {
+            self.source.request(start, end, self.total)
+        })
+        .await
+        .attach()?;
         if let Payload::Range(data) = &payload
             && let Some(archive) = self.archive.clone()
         {
             let copy = data.clone();
-            if !matches!(
-                spawn_blocking(move || archive.save(start, &copy)).await,
-                Ok(Ok(()))
-            ) {
-                warn!("写入残片失败，该段仅在进程内交付");
+            match spawn_blocking(move || archive.save(start, &copy).attach())
+                .await
+                .context(download_error::Probe2)
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    self.attempts
+                        .record("写入残片失败，该段仅在内存中交付", start, 1, &error)
+                }
+                Err(error) => {
+                    self.attempts
+                        .record("写入残片的任务失败，该段仅在内存中交付", start, 1, &error)
+                }
             }
         }
         Ok((payload, permit))
@@ -332,12 +423,23 @@ impl Downloads {
         progress: impl Fn(u64) + Send + 'static,
     ) -> Result<DownloadStream, DownloadError> {
         let total = size.get();
+        let attempts = Arc::new(Attempts::default());
         let archive = if let Some(store) = self.store.clone() {
             let key = expected.clone();
-            match spawn_blocking(move || store.reserve(&key, size)).await {
+            match spawn_blocking(move || store.reserve(&key, size).attach()).await {
                 Ok(Ok(Some(archive))) => Some(Arc::new(archive)),
-                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
-                    warn!("无法预留残片空间或归档忙，本次仅用进程内存");
+                Ok(Ok(None)) => None,
+                Ok(Err(error)) => {
+                    attempts.record("无法预留残片空间，本次仅用内存", 0, 1, &error);
+                    None
+                }
+                Err(error) => {
+                    attempts.record(
+                        "预留残片空间的任务失败，本次仅用内存",
+                        0,
+                        1,
+                        &error.context(download_error::Probe2),
+                    );
                     None
                 }
             }
@@ -345,6 +447,7 @@ impl Downloads {
             None
         };
         let transfer = Transfer {
+            attempts,
             source,
             total,
             slots: self.slots.clone(),
@@ -358,19 +461,20 @@ impl Downloads {
             spawn_blocking(move || {
                 starts.find(|&start| !archive.contains(start, PART.min(total.abs_diff(start))))
             })
-            .await?
+            .await
+            .context(download_error::Probe2)?
         } else {
             Some(0)
         };
         let mut first = None;
         if let Some(offset) = probe {
-            let (payload, permit) = transfer.piece(offset).await?;
+            let (payload, permit) = transfer.piece(offset).await.attach()?;
             match payload {
                 Payload::Full(full) => {
                     // 源忽略 Range 时复用这份完整响应。整个下载期间继续占用全局名额。
                     let stream = full.map(move |chunk| {
                         let _keep = &permit;
-                        chunk.map_err(|source| DownloadError::Part { offset, source })
+                        chunk.context(download_error::Part2 { offset })
                     });
                     return Ok(verified_stream(stream, expected, total, archive, progress));
                 }
@@ -388,10 +492,10 @@ impl Downloads {
                     if let Some(piece) = first {
                         return Ok(piece);
                     }
-                    let (payload, permit) = transfer.piece(offset).await?;
+                    let (payload, permit) = transfer.piece(offset).await.attach()?;
                     match payload {
                         Payload::Range(data) => Ok((data, permit)),
-                        Payload::Full(_) => Err(DownloadError::UnexpectedFull { offset }),
+                        Payload::Full(_) => download_error::UnexpectedFull2 { offset }.fail(),
                     }
                 }
             })
@@ -420,36 +524,37 @@ fn verified_stream(
     // 上游忽略 Range 时可能以较小的 Content-Length 正常结束。流尾也要校验。
     let end = stream::once(async { Ok(None) });
     let verified = parts.map_ok(Some).chain(end).map(move |result| {
-        let Some(data) = result? else {
+        let Some(data) = result.attach()? else {
             return match LengthMismatch::between(total, delivered) {
                 None => Ok(Bytes::new()),
-                Some(mismatch) => Err(DownloadError::ArchiveLength(mismatch)),
+                Some(mismatch) => Err(mismatch.context(download_error::ArchiveLength2)),
             };
         };
         let chunk = widen(data.len());
         let length = delivered
             .checked_add(chunk)
-            .ok_or(DownloadError::Overflow { offset: delivered })?;
+            .context(download_error::Overflow2 { offset: delivered })?;
         if let Some(mismatch) = LengthMismatch::between(total, length).filter(|m| !m.is_short()) {
-            return Err(DownloadError::ArchiveLength(mismatch));
+            return Err(mismatch.context(download_error::ArchiveLength2));
         }
         sha.update(&data);
         delivered = length;
         if delivered == total {
             let actual =
                 ArchiveHash::parse(&format!("sha256-{}", STANDARD.encode(sha.clone().finish())))
-                    .ok_or(DownloadError::DigestEncoding)?;
+                    .context(download_error::DigestEncoding2)?;
             if let Some(archive) = &archive
-                && archive.discard().is_err()
+                && let Err(error) = archive.discard().context(partial_error::Io2)
             {
-                warn!("归档残片清理失败")
+                warn!(target: "nixcache::diagnostic", "归档残片清理失败\n{}",error.backtrace().error_message())
             }
             if actual != expected {
                 error!("分段归档摘要不符，停止交付");
-                return Err(DownloadError::DigestMismatch {
+                return download_error::DigestMismatch2 {
                     expected: expected.clone(),
                     actual,
-                });
+                }
+                .fail();
             }
             info!("分段下载摘要已验证 size={total}");
         }
@@ -458,6 +563,8 @@ fn verified_stream(
     });
     verified.boxed()
 }
+
+impl std::error::Error for LengthMismatch {}
 
 #[cfg(test)]
 mod tests {
@@ -800,23 +907,109 @@ mod tests {
             .unwrap();
         assert!(matches!(
             body.try_collect::<Vec<_>>().await,
-            Err(DownloadError::ArchiveLength(LengthMismatch {
-                expected: 3,
-                actual: 2
-            }))
+            Err(DownloadError::ArchiveLength {
+                source: LengthMismatch {
+                    expected: 3,
+                    actual: 2
+                },
+                ..
+            })
         ));
+    }
+
+    #[tokio::test]
+    async fn cold_miss_is_quiet_and_unusable_segment_falls_back_to_memory() {
+        use std::fs;
+
+        let index = tempdir().unwrap();
+        let parent = tempdir().unwrap();
+        let store = Store::new(index.path(), parent.path(), 16, Duration::ZERO).unwrap();
+        let hash = key(b"body");
+        let size = NonZeroU64::new(4).unwrap();
+        let archive = store.reserve(&hash, size).unwrap().unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("content-range", "bytes 0-3/4")
+                    .set_body_bytes(b"body"),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        let transfer = Transfer {
+            attempts: Arc::new(Attempts::default()),
+            source: Source::Official(Client::new(), server.uri()),
+            total: size.get(),
+            slots: Arc::new(Semaphore::new(1)),
+            archive: Some(Arc::new(archive)),
+        };
+        let piece = || async {
+            let (Payload::Range(bytes), _permit) = transfer.piece(0).await.unwrap() else {
+                panic!("应按范围交付");
+            };
+            assert_eq!(&bytes[..], b"body");
+        };
+        piece().await;
+        assert!(transfer.attempts.0.lock().unwrap().is_empty());
+
+        // 用同名目录阻止读写，测试不依赖用户权限或磁盘容量。
+        let root = fs::read_dir(parent.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let part = root.join(format!("{hash}-{size}/0"));
+        fs::remove_file(&part).unwrap();
+        fs::create_dir(&part).unwrap();
+        piece().await;
+        let groups = transfer.attempts.0.lock().unwrap();
+        assert_eq!(groups.len(), 2);
+        for action in ["读取残片失败，重新下载", "写入残片失败，该段仅在内存中交付"]
+        {
+            assert!(groups.iter().any(|(trace, entries)| trace.contains(action)
+                && trace.contains("partial.rs:")
+                && entries == &[(0, 1)]));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successful_retry_preserves_every_offset() {
+        let attempts = Attempts::default();
+        for offset in [0, PART] {
+            let mut first = true;
+            let result = fetch(&attempts, offset, || {
+                let fail = std::mem::take(&mut first);
+                async move {
+                    if fail {
+                        part_error::Status2 {
+                            status: StatusCode::GATEWAY_TIMEOUT,
+                        }
+                        .fail()
+                    } else {
+                        Ok(Payload::Range(Bytes::from_static(b"test")))
+                    }
+                }
+            })
+            .await;
+            assert!(result.is_ok());
+        }
+        let groups = attempts.0.lock().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups.values().next().unwrap(), &[(0, 1), (PART, 1)]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn retry_exhaustion_preserves_the_elapsed_error_and_offset() {
         let mut requests = 0u32;
-        let result = fetch(PART, || {
+        let result = fetch(&Attempts::default(), PART, || {
             requests = requests.checked_add(1).unwrap();
             pending()
         })
         .await;
         assert_eq!(requests, RETRIES.checked_add(1).unwrap());
-        let Err(DownloadError::Timeout { offset, source }) = result else {
+        let Err(DownloadError::Timeout { offset, source, .. }) = result else {
             panic!("分段重试耗尽后应返回超时来源");
         };
         assert_eq!(offset, PART);
@@ -844,12 +1037,16 @@ mod tests {
         let Err(error) = result else {
             panic!("已撤下的归档不应交付正文")
         };
-        assert_eq!(error.disposition(), Disposition::NotFound);
+        assert!(matches!(error.disposition(), Disposition::NotFound));
         assert!(matches!(
             error,
             DownloadError::Part {
                 offset: 0,
-                source: PartError::Removed(MissingBlob(OciError::BlobNotFound { .. }))
+                source: PartError::Removed {
+                    source: OciError::BlobNotFound { .. },
+                    ..
+                },
+                ..
             }
         ));
 
@@ -870,16 +1067,18 @@ mod tests {
         let Err(error) = result else {
             panic!("没有确认索引状态却返回了正文")
         };
-        assert_eq!(error.disposition(), Disposition::Integrity);
+        assert!(matches!(error.disposition(), Disposition::Integrity));
         assert!(matches!(
             error,
             DownloadError::Part {
                 offset: 0,
                 source: PartError::ConfirmMissing {
-                    missing: MissingBlob(OciError::BlobNotFound { .. }),
-                    reason: ProxyIndexError::Integrity
-                }
-            }
+                    source,
+                    reason: ProxyIndexError::Integrity { .. },
+                    ..
+                },
+                ..
+            } if matches!(*source, OciError::BlobNotFound { .. })
         ));
     }
 
@@ -898,12 +1097,16 @@ mod tests {
         let Err(error) = result else {
             panic!("缺少 Content-Range 却开始交付")
         };
-        assert_eq!(error.disposition(), Disposition::Integrity);
+        assert!(matches!(error.disposition(), Disposition::Integrity));
         assert!(matches!(
             error,
             DownloadError::Part {
                 offset: 0,
-                source: PartError::PrivateRequest(OciError::InvalidDescriptor { .. })
+                source: PartError::PrivateRequest {
+                    source: OciError::InvalidDescriptor { .. },
+                    ..
+                },
+                ..
             }
         ));
     }
@@ -922,16 +1125,23 @@ mod tests {
             .await
             .unwrap();
         let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
-        assert_eq!(
+        assert!(matches!(
             error.disposition(),
-            Disposition::Retry(ProxyIndexError::Integrity)
-        );
-        assert_eq!(error.stream_failure(), ProxyIndexError::Integrity);
+            Disposition::Retry(ProxyIndexError::Integrity { .. })
+        ));
+        assert!(matches!(
+            error.stream_failure(),
+            ProxyIndexError::Integrity { .. }
+        ));
         assert!(matches!(
             error,
             DownloadError::Part {
                 offset: 0,
-                source: PartError::PrivateBody(OciError::DigestMismatch { .. })
+                source: PartError::PrivateBody {
+                    source: OciError::DigestMismatch { .. },
+                    ..
+                },
+                ..
             }
         ));
     }
@@ -953,28 +1163,40 @@ mod tests {
     async fn distinguishes_changed_total_bad_headers_and_wrong_body_length() {
         assert!(matches!(
             invalid_part("bytes 0-2/4", b"abc").await,
-            PartError::TotalChanged(LengthMismatch {
-                expected: 3,
-                actual: 4
-            })
+            PartError::TotalChanged {
+                source: LengthMismatch {
+                    expected: 3,
+                    actual: 4
+                },
+                ..
+            }
         ));
         assert!(matches!(
             invalid_part("bytes 1-3/4", b"abc").await,
-            PartError::PartialHeaders(OciError::InvalidDescriptor { .. })
+            PartError::PartialHeaders {
+                source: OciError::InvalidDescriptor { .. },
+                ..
+            }
         ));
         assert!(matches!(
             invalid_part("bytes 0-2/3", b"ab").await,
-            PartError::PartLength(LengthMismatch {
-                expected: 3,
-                actual: 2
-            })
+            PartError::PartLength {
+                source: LengthMismatch {
+                    expected: 3,
+                    actual: 2
+                },
+                ..
+            }
         ));
         assert!(matches!(
             invalid_part("bytes 0-2/3", b"abcd").await,
-            PartError::PartLength(LengthMismatch {
-                expected: 3,
-                actual: 4
-            })
+            PartError::PartLength {
+                source: LengthMismatch {
+                    expected: 3,
+                    actual: 4
+                },
+                ..
+            }
         ));
     }
 }

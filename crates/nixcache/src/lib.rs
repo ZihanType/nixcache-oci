@@ -3,6 +3,7 @@ pub mod cli;
 mod credentials;
 pub mod inputs;
 
+pub mod diagnostic;
 mod display;
 pub mod error;
 #[cfg(feature = "test-ghcr")]
@@ -26,7 +27,7 @@ pub mod validation;
 mod verification;
 pub mod workflow;
 
-pub use error::{BuilderError, CompressionError, NarInfoParseError, NixExecError, SigningError};
+pub use error::{BuilderError, CompressionError, NixExecError};
 
 pub mod inventory;
 pub mod metrics;

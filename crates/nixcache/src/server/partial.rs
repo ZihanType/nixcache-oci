@@ -1,9 +1,11 @@
 //! 同一用户的临时代理和常驻代理共用配额锁。按归档大小预留，避免并发写入超额。
+use crate::server::error::partial_error;
+use error2::prelude::*;
 use nixcache_core::widen;
 use std::{
     ffi::OsString,
     fs::{self, File},
-    io::{self, Write},
+    io::{self, ErrorKind, Write},
     num::NonZeroU64,
     os::unix::{
         ffi::OsStringExt,
@@ -22,18 +24,20 @@ pub(super) fn private(path: &Path, uid: u32) -> Result<(), PartialError> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(path)?;
-    let meta = path.symlink_metadata()?;
+        .create(path)
+        .context(partial_error::Io2)?;
+    let meta = path.symlink_metadata().context(partial_error::Io2)?;
     if !meta.is_dir() {
-        return Err(PartialError::NotDirectory);
+        return partial_error::NotDirectory2.fail();
     }
     if meta.uid() != uid {
-        return Err(PartialError::Owner {
+        return partial_error::Owner2 {
             expected: uid,
             actual: meta.uid(),
-        });
+        }
+        .fail();
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).context(partial_error::Io2)?;
     Ok(())
 }
 
@@ -74,20 +78,21 @@ impl Store {
         ttl: Duration,
     ) -> Result<Self, PartialError> {
         let root = parent.join(namespace(index));
-        let uid = index.metadata()?.uid();
-        private(&root, uid)?;
+        let uid = index.metadata().context(partial_error::Io2)?.uid();
+        private(&root, uid).attach()?;
         // 记录实际位置，换目录或注销时仍能找到此前的残片。
-        let root = root.canonicalize()?;
-        let metadata = root.metadata()?;
+        let root = root.canonicalize().context(partial_error::Io2)?;
+        let metadata = root.metadata().context(partial_error::Io2)?;
         let roots = index.join("partial-roots");
-        private(&roots, uid)?;
-        let guard = lock(&index.join(".quota"))?;
-        guard.lock()?;
+        private(&roots, uid).attach()?;
+        let guard = lock(&index.join(".quota")).context(partial_error::Io2)?;
+        guard.lock().context(partial_error::Io2)?;
         let key = ContentDigest::from_bytes(root.as_os_str().as_encoded_bytes());
         fs::write(
             roots.join(key.as_str()),
             root.as_os_str().as_encoded_bytes(),
-        )?;
+        )
+        .context(partial_error::Io2)?;
         Ok(Self {
             index: index.to_owned(),
             root,
@@ -106,10 +111,10 @@ impl Store {
         if size > self.limit {
             return Ok(None);
         }
-        let guard = lock(&self.index.join(".quota"))?;
-        guard.lock()?;
+        let guard = lock(&self.index.join(".quota")).context(partial_error::Io2)?;
+        guard.lock().context(partial_error::Io2)?;
         // 内存盘可能在两次下载之间卸载。根目录不再是启动时的同一个目录时禁用落盘。
-        let metadata = self.root.symlink_metadata()?;
+        let metadata = self.root.symlink_metadata().context(partial_error::Io2)?;
         if (metadata.dev(), metadata.ino()) != self.identity {
             return Ok(None);
         }
@@ -117,36 +122,40 @@ impl Store {
         let mut total = u128::from(size);
         let mut active_bytes = 0_u128;
         let mut candidates = Vec::new();
-        for root in locations(&self.index)? {
-            for entry in fs::read_dir(&root)? {
-                let entry = entry?;
-                if !entry.file_type()?.is_dir() {
+        for root in locations(&self.index).attach()? {
+            for entry in fs::read_dir(&root).context(partial_error::Io2)? {
+                let entry = entry.context(partial_error::Io2)?;
+                if !entry.file_type().context(partial_error::Io2)?.is_dir() {
                     continue;
                 }
                 let path = entry.path();
                 let Some(len) = archive_size(&path) else {
                     continue;
                 };
-                let modified = entry.metadata()?.modified()?;
-                let active = lock(&path.join(".active"))?;
+                let modified = entry
+                    .metadata()
+                    .context(partial_error::Io2)?
+                    .modified()
+                    .context(partial_error::Io2)?;
+                let active = lock(&path.join(".active")).context(partial_error::Io2)?;
                 if active.try_lock().is_err() {
                     if path == dir {
                         return Ok(None);
                     }
                     active_bytes = active_bytes
                         .checked_add(u128::from(len))
-                        .ok_or(PartialError::Overflow)?;
+                        .context(partial_error::Overflow2)?;
                     total = total
                         .checked_add(u128::from(len))
-                        .ok_or(PartialError::Overflow)?;
+                        .context(partial_error::Overflow2)?;
                 } else if modified.elapsed().unwrap_or_default() >= self.ttl
-                    || !has_segments(&path)?
+                    || !has_segments(&path).context(partial_error::Io2)?
                 {
-                    fs::remove_dir_all(path)?;
+                    fs::remove_dir_all(path).context(partial_error::Io2)?;
                 } else if path != dir {
                     total = total
                         .checked_add(u128::from(len))
-                        .ok_or(PartialError::Overflow)?;
+                        .context(partial_error::Overflow2)?;
                     candidates.push((modified, path, len));
                 }
             }
@@ -159,27 +168,30 @@ impl Store {
             if total <= u128::from(self.limit) {
                 break;
             }
-            fs::remove_dir_all(path)?;
+            fs::remove_dir_all(path).context(partial_error::Io2)?;
             total = total
                 .checked_sub(u128::from(len))
-                .ok_or(PartialError::Overflow)?;
+                .context(partial_error::Overflow2)?;
         }
         if total > u128::from(self.limit) {
             return Ok(None);
         }
-        if !dir.try_exists()? {
-            fs::create_dir(&dir)?;
+        if !dir.try_exists().context(partial_error::Io2)? {
+            fs::create_dir(&dir).context(partial_error::Io2)?;
         }
-        let active = lock(&dir.join(".active"))?;
-        active.try_lock()?;
+        let active = lock(&dir.join(".active")).context(partial_error::Io2)?;
+        active.try_lock().context(partial_error::Lock2)?;
         // 进程非正常退出可能留下未提交的临时分段。再次预留时先回收它们。
-        for item in fs::read_dir(&dir)? {
-            let item = item?;
+        for item in fs::read_dir(&dir).context(partial_error::Io2)? {
+            let item = item.context(partial_error::Io2)?;
             if item.file_name().to_string_lossy().starts_with(".tmp") {
-                fs::remove_file(item.path())?;
+                fs::remove_file(item.path()).context(partial_error::Io2)?;
             }
         }
-        File::open(&dir)?.set_modified(SystemTime::now())?;
+        File::open(&dir)
+            .context(partial_error::Io2)?
+            .set_modified(SystemTime::now())
+            .context(partial_error::Io2)?;
         Ok(Some(Archive {
             index: self.index.clone(),
             dir,
@@ -208,11 +220,15 @@ fn archive_size(path: &Path) -> Option<u64> {
 fn locations(index: &Path) -> Result<Vec<PathBuf>, PartialError> {
     let roots = index.join("partial-roots");
     let mut result = Vec::new();
-    if roots.try_exists()? {
-        for entry in fs::read_dir(roots)? {
-            let root = PathBuf::from(OsString::from_vec(fs::read(entry?.path())?));
-            if root.try_exists()? && root.file_name() == Some(namespace(index).as_ref()) {
-                private(&root, index.metadata()?.uid())?;
+    if roots.try_exists().context(partial_error::Io2)? {
+        for entry in fs::read_dir(roots).context(partial_error::Io2)? {
+            let root = PathBuf::from(OsString::from_vec(
+                fs::read(entry.context(partial_error::Io2)?.path()).context(partial_error::Io2)?,
+            ));
+            if root.try_exists().context(partial_error::Io2)?
+                && root.file_name() == Some(namespace(index).as_ref())
+            {
+                private(&root, index.metadata().context(partial_error::Io2)?.uid()).attach()?;
                 result.push(root);
             }
         }
@@ -223,21 +239,23 @@ fn locations(index: &Path) -> Result<Vec<PathBuf>, PartialError> {
 pub(super) fn clear(index: &Path) -> Result<(usize, usize), PartialError> {
     let mut removed = 0usize;
     let mut busy = 0usize;
-    let guard = lock(&index.join(".quota"))?;
-    guard.lock()?;
-    for root in locations(index)? {
-        for item in fs::read_dir(root)? {
-            let item = item?;
+    let guard = lock(&index.join(".quota")).context(partial_error::Io2)?;
+    guard.lock().context(partial_error::Io2)?;
+    for root in locations(index).attach()? {
+        for item in fs::read_dir(root).context(partial_error::Io2)? {
+            let item = item.context(partial_error::Io2)?;
             let path = item.path();
-            if !item.file_type()?.is_dir() || archive_size(&path).is_none() {
+            if !item.file_type().context(partial_error::Io2)?.is_dir()
+                || archive_size(&path).is_none()
+            {
                 continue;
             }
-            let active = lock(&path.join(".active"))?;
+            let active = lock(&path.join(".active")).context(partial_error::Io2)?;
             if active.try_lock().is_ok() {
-                fs::remove_dir_all(path)?;
-                removed = removed.checked_add(1).ok_or(PartialError::Overflow)?;
+                fs::remove_dir_all(path).context(partial_error::Io2)?;
+                removed = removed.checked_add(1).context(partial_error::Overflow2)?;
             } else {
-                busy = busy.checked_add(1).ok_or(PartialError::Overflow)?;
+                busy = busy.checked_add(1).context(partial_error::Overflow2)?;
             }
         }
     }
@@ -252,23 +270,31 @@ impl Archive {
             .is_ok_and(|m| m.len() == len)
     }
 
-    pub(super) fn read(&self, start: u64, len: u64) -> Option<Vec<u8>> {
+    pub(super) fn read(&self, start: u64, len: u64) -> Result<Option<Vec<u8>>, PartialError> {
         let path = self.dir.join(start.to_string());
-        if path.metadata().ok()?.len() != len {
-            return None;
+        let metadata = match path.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.context(partial_error::Io2)),
+        };
+        if !metadata.is_file() {
+            return partial_error::NotFile2.fail();
         }
-        let bytes = fs::read(path).ok()?;
-        (widen(bytes.len()) == len).then_some(bytes)
+        if metadata.len() != len {
+            return Ok(None);
+        }
+        let bytes = fs::read(path).context(partial_error::Io2)?;
+        Ok((widen(bytes.len()) == len).then_some(bytes))
     }
 
-    pub(super) fn save(&self, start: u64, bytes: &[u8]) -> io::Result<()> {
+    pub(super) fn save(&self, start: u64, bytes: &[u8]) -> Result<(), PartialError> {
         let path = self.dir.join(start.to_string());
-        if path.try_exists()? {
-            fs::remove_file(&path)?
+        if path.try_exists().context(partial_error::Io2)? {
+            fs::remove_file(&path).context(partial_error::Io2)?
         }
-        let mut tmp = NamedTempFile::new_in(&self.dir)?;
-        tmp.write_all(bytes)?;
-        tmp.persist(path)?;
+        let mut tmp = NamedTempFile::new_in(&self.dir).context(partial_error::Io2)?;
+        tmp.write_all(bytes).context(partial_error::Io2)?;
+        tmp.persist(path).context(partial_error::Persist2)?;
         Ok(())
     }
 
@@ -310,13 +336,13 @@ mod tests {
         let uid = root.path().metadata().unwrap().uid();
         let wrong = uid ^ 1;
         assert!(
-            matches!(private(root.path(), wrong), Err(PartialError::Owner { expected, actual }) if expected == wrong && actual == uid)
+            matches!(private(root.path(), wrong), Err(PartialError::Owner { expected, actual, .. }) if expected == wrong && actual == uid)
         );
         let link = root.path().join("link");
         symlink(root.path(), &link).unwrap();
         assert!(matches!(
             private(&link, uid),
-            Err(PartialError::NotDirectory)
+            Err(PartialError::NotDirectory { .. })
         ));
     }
 
@@ -331,6 +357,20 @@ mod tests {
             .reserve(&a, NonZeroU64::new(6).unwrap())
             .unwrap()
             .unwrap();
+        assert!(first.read(0, 3).unwrap().is_none());
+        let blocked = first.dir.join("0");
+        fs::create_dir(&blocked).unwrap();
+        let read = first.read(0, 3).unwrap_err();
+        let write = first.save(0, b"abc").unwrap_err();
+        for failure in [read, write] {
+            assert!(
+                failure
+                    .backtrace()
+                    .error_message()
+                    .contains("src/server/partial.rs:")
+            );
+        }
+        fs::remove_dir(&blocked).unwrap();
         first.save(0, b"abc").unwrap();
         assert!(
             store
@@ -357,8 +397,8 @@ mod tests {
             .reserve(&a, NonZeroU64::new(6).unwrap())
             .unwrap()
             .unwrap();
-        assert_eq!(second.read(0, 3).unwrap(), b"abc");
-        assert!(second.read(0, 4).is_none());
+        assert_eq!(second.read(0, 3).unwrap().unwrap(), b"abc");
+        assert!(second.read(0, 4).unwrap().is_none());
         drop(second);
         assert!(
             store
@@ -425,7 +465,7 @@ mod tests {
             .reserve(&key, NonZeroU64::new(6).unwrap())
             .unwrap()
             .unwrap();
-        assert!(next.read(0, 3).is_none());
+        assert!(next.read(0, 3).unwrap().is_none());
         next.discard().unwrap();
         assert_eq!(clear(index.path()).unwrap(), (0, 0));
     }

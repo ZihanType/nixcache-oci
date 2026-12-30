@@ -1,12 +1,12 @@
 //! 读取令牌与附件密钥使用不同的服务名。秘密只经过系统 API 或匿名管道。
 //! 回环测试工具只允许使用显式注入的模拟程序，禁止在 PATH 中搜索系统凭据库。
+use error2::prelude::*;
 pub(crate) mod attachment;
 
 use std::{fs::TryLockError, io, result};
 
 #[cfg(all(not(target_os = "macos"), not(feature = "test-ghcr")))]
 use secret_service::Error as ServiceError;
-use thiserror::Error;
 
 #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
 use security_framework::base::Error as SecurityError;
@@ -28,6 +28,7 @@ use security_framework::passwords::{
     delete_generic_password, get_generic_password, set_generic_password,
 };
 
+use nixcache_ghcr::CredentialsError;
 use zeroize::Zeroizing;
 
 #[cfg(any(target_os = "macos", feature = "test-ghcr"))]
@@ -37,91 +38,121 @@ mod keychain;
 #[cfg(any(target_os = "macos", feature = "test-ghcr"))]
 static ACCESS: Mutex<()> = Mutex::new(());
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error2)]
+#[error2(module, vis(pub))]
 pub enum CredentialError {
-    #[error("无法取得当前用户的主目录")]
-    Home,
-    #[error("无法独占本机附件密钥写入，{0}")]
-    Busy(#[source] TryLockError),
-    #[error("凭据库已有同名或多条匹配记录")]
-    Duplicate,
+    #[error2(display("保存的 GHCR 凭据编码无效"))]
+    Encoding {
+        source: std::str::Utf8Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("保存的 GHCR 凭据格式无效"))]
+    InvalidToken { source: CredentialsError },
+    #[error2(display("无法取得当前用户的主目录"))]
+    Home { backtrace: Backtrace },
+    #[error2(display("无法独占本机附件密钥写入，{source}"))]
+    Busy {
+        source: TryLockError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("凭据库已有同名或多条匹配记录"))]
+    Duplicate { backtrace: Backtrace },
     #[cfg(all(not(target_os = "macos"), not(feature = "test-ghcr")))]
-    #[error("Secret Service 操作失败")]
-    Service(#[from] ServiceError),
-    #[error(transparent)]
-    Io(#[from] io::Error),
+    #[error2(display("Secret Service 操作失败"))]
+    Service {
+        source: ServiceError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("{source}"))]
+    Io {
+        source: io::Error,
+        backtrace: Backtrace,
+    },
     #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
-    #[error(transparent)]
-    Security(#[from] SecurityError),
-    #[error("凭据服务或账号为空")]
-    EmptyIdentity,
+    #[error2(display("{source}"))]
+    Security {
+        source: SecurityError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("凭据服务或账号为空"))]
+    EmptyIdentity { backtrace: Backtrace },
     #[cfg(any(target_os = "macos", feature = "test-ghcr"))]
-    #[error("无法独占凭据库")]
-    AccessLock,
+    #[error2(display("无法独占凭据库"))]
+    AccessLock { backtrace: Backtrace },
     #[cfg(all(not(target_os = "macos"), not(feature = "test-ghcr")))]
-    #[error("无法保证系统凭据库无交互读取")]
-    InteractionUnsupported,
+    #[error2(display("无法保证系统凭据库无交互读取"))]
+    InteractionUnsupported { backtrace: Backtrace },
     #[cfg(feature = "test-ghcr")]
-    #[error("未指定模拟凭据库")]
-    MissingVault,
+    #[error2(display("未指定模拟凭据库"))]
+    MissingVault { backtrace: Backtrace },
     #[cfg(any(not(target_os = "macos"), feature = "test-ghcr"))]
-    #[error("无法打开凭据输入管道")]
-    MissingPipe,
+    #[error2(display("无法打开凭据输入管道"))]
+    MissingPipe { backtrace: Backtrace },
     #[cfg(any(not(target_os = "macos"), feature = "test-ghcr"))]
-    #[error("凭据写入失败")]
-    Save,
+    #[error2(display("凭据写入失败"))]
+    Save { backtrace: Backtrace },
     #[cfg(any(not(target_os = "macos"), feature = "test-ghcr"))]
-    #[error("无法访问系统凭据库或凭据尚未保存")]
-    Lookup,
+    #[error2(display("无法访问系统凭据库或凭据尚未保存"))]
+    Lookup { backtrace: Backtrace },
     #[cfg(any(not(target_os = "macos"), feature = "test-ghcr"))]
-    #[error("凭据删除失败")]
-    Delete,
+    #[error2(display("凭据删除失败"))]
+    Delete { backtrace: Backtrace },
     #[cfg(any(target_os = "macos", feature = "test-ghcr"))]
-    #[error("无法确认已禁止钥匙串交互")]
-    InteractionEnabled,
+    #[error2(display("无法确认已禁止钥匙串交互"))]
+    InteractionEnabled { backtrace: Backtrace },
     #[cfg(any(target_os = "macos", feature = "test-ghcr"))]
-    #[error("未恢复钥匙串交互状态")]
-    Restore,
+    #[error2(display("未恢复钥匙串交互状态"))]
+    Restore { backtrace: Backtrace },
     #[cfg(feature = "test-ghcr")]
-    #[error("模拟凭据库操作失败")]
-    Simulator,
+    #[error2(display("模拟凭据库操作失败"))]
+    Simulator { backtrace: Backtrace },
     #[cfg(feature = "test-ghcr")]
-    #[error("未知凭据库交互状态")]
-    UnknownState,
+    #[error2(display("未知凭据库交互状态"))]
+    UnknownState { backtrace: Backtrace },
 }
 
 type Result<T> = result::Result<T, CredentialError>;
 
 pub(crate) fn load_silently(service: &str, account: &str) -> Result<Zeroizing<Vec<u8>>> {
     if service.is_empty() || account.is_empty() {
-        return Err(CredentialError::EmptyIdentity);
+        return credential_error::EmptyIdentity2.fail();
     }
     #[cfg(any(target_os = "macos", feature = "test-ghcr"))]
     {
-        let _access = ACCESS.lock().map_err(|_| CredentialError::AccessLock)?;
-        keychain::lookup(service, account)
+        let _access = ACCESS
+            .lock()
+            .map_err(|_| credential_error::AccessLock2.build())?;
+        keychain::lookup(service, account).attach()
     }
     // secret-tool 关闭标准输入仍可能请求桌面解锁，不能在无交互验证中启动。
     #[cfg(all(not(target_os = "macos"), not(feature = "test-ghcr")))]
-    Err(CredentialError::InteractionUnsupported)
+    credential_error::InteractionUnsupported2.fail()
 }
 
 #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
 pub(crate) fn save(service: &str, account: &str, value: &[u8]) -> Result<()> {
-    let _access = ACCESS.lock().map_err(|_| CredentialError::AccessLock)?;
-    Ok(set_generic_password(service, account, value)?)
+    let _access = ACCESS
+        .lock()
+        .map_err(|_| credential_error::AccessLock2.build())?;
+    set_generic_password(service, account, value).context(credential_error::Security2)
 }
 
 #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
 pub(crate) fn load(service: &str, account: &str) -> Result<Zeroizing<Vec<u8>>> {
-    let _access = ACCESS.lock().map_err(|_| CredentialError::AccessLock)?;
-    Ok(Zeroizing::new(get_generic_password(service, account)?))
+    let _access = ACCESS
+        .lock()
+        .map_err(|_| credential_error::AccessLock2.build())?;
+    Ok(Zeroizing::new(
+        get_generic_password(service, account).context(credential_error::Security2)?,
+    ))
 }
 
 #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
 pub(crate) fn delete(service: &str, account: &str) -> Result<()> {
-    let _access = ACCESS.lock().map_err(|_| CredentialError::AccessLock)?;
-    Ok(delete_generic_password(service, account)?)
+    let _access = ACCESS
+        .lock()
+        .map_err(|_| credential_error::AccessLock2.build())?;
+    delete_generic_password(service, account).context(credential_error::Security2)
 }
 
 #[cfg(feature = "test-ghcr")]
@@ -130,7 +161,7 @@ fn vault() -> Result<Command> {
         .test_vault
         .clone()
         .filter(|path| path.is_absolute())
-        .ok_or(CredentialError::MissingVault)?;
+        .context(credential_error::MissingVault2)?;
     Ok(Command::new(path))
 }
 
@@ -141,7 +172,8 @@ fn vault() -> Result<Command> {
 
 #[cfg(any(not(target_os = "macos"), feature = "test-ghcr"))]
 pub(crate) fn save(service: &str, account: &str, value: &[u8]) -> Result<()> {
-    let mut child = vault()?
+    let mut child = vault()
+        .attach()?
         .args([
             "store",
             "--label=NixCache",
@@ -152,39 +184,44 @@ pub(crate) fn save(service: &str, account: &str, value: &[u8]) -> Result<()> {
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .spawn()?;
+        .spawn()
+        .context(credential_error::Io2)?;
     let result = child
         .stdin
         .take()
-        .ok_or(CredentialError::MissingPipe)?
+        .context(credential_error::MissingPipe2)?
         .write_all(value);
-    let status = child.wait()?;
-    result?;
+    let status = child.wait().context(credential_error::Io2)?;
+    result.context(credential_error::Io2)?;
     if !status.success() {
-        return Err(CredentialError::Save);
+        return credential_error::Save2.fail();
     }
     Ok(())
 }
 
 #[cfg(any(not(target_os = "macos"), feature = "test-ghcr"))]
 pub(crate) fn load(service: &str, account: &str) -> Result<Zeroizing<Vec<u8>>> {
-    let output = vault()?
+    let output = vault()
+        .attach()?
         .args(["lookup", "service", service, "account", account])
-        .output()?;
+        .output()
+        .context(credential_error::Io2)?;
     if !output.status.success() {
-        return Err(CredentialError::Lookup);
+        return credential_error::Lookup2.fail();
     }
     Ok(Zeroizing::new(output.stdout))
 }
 
 #[cfg(any(not(target_os = "macos"), feature = "test-ghcr"))]
 pub(crate) fn delete(service: &str, account: &str) -> Result<()> {
-    if !vault()?
+    if !vault()
+        .attach()?
         .args(["clear", "service", service, "account", account])
-        .status()?
+        .status()
+        .context(credential_error::Io2)?
         .success()
     {
-        return Err(CredentialError::Delete);
+        return credential_error::Delete2.fail();
     }
     Ok(())
 }

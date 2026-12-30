@@ -1,6 +1,9 @@
 //! 将后台核实的裁定和实际上传分开保留在本轮内存中。磁盘明细不能授权路径。
 use crate::nix::diagnostic::Decision;
 use crate::server::ServerCause;
+use crate::server::error::build_error;
+use crate::server::error::proxy_error;
+use error2::prelude::*;
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
@@ -17,7 +20,7 @@ use tokio::{
 };
 
 use super::{
-    AuthorizedOutput, BuildError, ProxyError,
+    AuthorizedOutput, ProxyError,
     graph::Role,
     now,
     upload::{
@@ -102,16 +105,16 @@ impl Record {
 }
 
 fn append(file: &mut File, data: &impl Serialize) -> Result<(), ProxyError> {
-    let mut line = to_vec(data)?;
+    let mut line = to_vec(data).context(proxy_error::Encode2)?;
     line.push(b'\n');
-    file.write_all(&line).map_err(ProxyError::Io)
+    file.write_all(&line).context(proxy_error::Io2)
 }
 
 async fn record(mut entries: Receiver<Record>, mut file: File) -> Result<Summary, ProxyError> {
     let mut summary = Summary::default();
     while let Some(entry) = entries.recv().await {
         let log = entry.log();
-        append(&mut file, &log)?;
+        append(&mut file, &log).attach()?;
         let outcome = log.outcome;
         // 保留没有成功裁定的尝试，用于区分补漏与首次登记已有路径。
         summary
@@ -122,7 +125,8 @@ async fn record(mut entries: Receiver<Record>, mut file: File) -> Result<Summary
                 summary.deferred = summary
                     .deferred
                     .checked_add(1)
-                    .ok_or(BuildError::CountOverflow)?
+                    .context(build_error::CountOverflow2)
+                    .context(proxy_error::Build2)?
             }
             Outcome::Rejected => {
                 summary.rejected_paths.insert(entry.path);
@@ -132,13 +136,15 @@ async fn record(mut entries: Receiver<Record>, mut file: File) -> Result<Summary
                 summary.prepared = summary
                     .prepared
                     .checked_add(1)
-                    .ok_or(BuildError::CountOverflow)?
+                    .context(build_error::CountOverflow2)
+                    .context(proxy_error::Build2)?
             }
             Outcome::Official => {
                 summary.official = summary
                     .official
                     .checked_add(1)
-                    .ok_or(BuildError::CountOverflow)?
+                    .context(build_error::CountOverflow2)
+                    .context(proxy_error::Build2)?
             }
         }
     }
@@ -158,7 +164,7 @@ pub(super) async fn consume(
     let overflow = done.clone();
     let route = async move {
         while let Some(event) = events.recv().await {
-            append(&mut report, &event)?;
+            append(&mut report, &event).attach()?;
             // 复用登记与官方证明一般无需传输正文，不能让大 NAR 的排队拖延本机已有的证明。
             let (name, queue) = if event.official || event.covered {
                 (ServerCause::Proof, &proof)
@@ -171,7 +177,11 @@ pub(super) async fn consume(
             // 任何一类排满都只把该路径留给收尾。仍记录来源，不能阻塞其他有空位的队列。
             match queue.try_send(event) {
                 Ok(()) => {}
-                Err(TrySendError::Closed(_)) => return Err(BuildError::RecordClosed.into()),
+                Err(TrySendError::Closed(_)) => {
+                    return Err(build_error::RecordClosed2
+                        .build()
+                        .context(proxy_error::Build2));
+                }
                 Err(TrySendError::Full(event)) => {
                     // 排队失败并未消耗导出次数。收尾仍按原预算核实该路径。
                     uploader.failures.record(
@@ -181,11 +191,12 @@ pub(super) async fn consume(
                         Cause::queue_full(name),
                         &event.item.path,
                     );
-                    let deferred = outcome(event, now()?, Err(Failure::Retry))?;
+                    let deferred = outcome(event, now().attach()?, Err(Failure::Retry)).attach()?;
                     overflow
                         .send(deferred)
                         .await
-                        .map_err(|_| BuildError::RecordClosed)?;
+                        .map_err(|_| build_error::RecordClosed2.build())
+                        .context(proxy_error::Build2)?;
                 }
             }
         }
@@ -212,15 +223,16 @@ async fn upload(
         .map(|event| prepare(event, uploader))
         .buffer_unordered(concurrency);
     while let Some(result) = uploads.next().await {
-        done.send(result?)
+        done.send(result.attach()?)
             .await
-            .map_err(|_| BuildError::RecordClosed)?;
+            .map_err(|_| build_error::RecordClosed2.build())
+            .context(proxy_error::Build2)?;
     }
     Ok(())
 }
 
 async fn prepare(event: AuthorizedOutput, uploader: &Uploader) -> Result<Record, ProxyError> {
-    let started_at_ms = now()?;
+    let started_at_ms = now().attach()?;
     let role = if event.in_graph {
         Role::Selected
     } else {
@@ -229,7 +241,7 @@ async fn prepare(event: AuthorizedOutput, uploader: &Uploader) -> Result<Record,
     let result = uploader
         .prepare(&event.item, role, ExportPhase::Background)
         .await;
-    outcome(event, started_at_ms, result)
+    outcome(event, started_at_ms, result).attach()
 }
 
 fn outcome(
@@ -243,7 +255,7 @@ fn outcome(
         observed_at_ms: event.observed_at_ms,
         covered: event.covered,
         started_at_ms,
-        finished_at_ms: now()?,
+        finished_at_ms: now().attach()?,
         result,
     })
 }

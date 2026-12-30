@@ -1,5 +1,6 @@
 //! 样本使用一次性的测试密钥签名。回执原文有缩进和末尾换行，不能靠重编码核对摘要。
 //! 同一路径的两种压缩表示各有独立的路径清单绑定，生产清单只模拟层描述符。
+use crate::round::rejection::{read_error, receipt_failure};
 use nixcache_ghcr::error::oci_error;
 use std::sync::Arc;
 
@@ -232,7 +233,10 @@ fn ledger_must_contain_the_chosen_hash_even_when_counts_match() {
     );
     assert!(matches!(
         check_ledger_and_references(&ledger, &entries),
-        Err(BuilderError::Production(ProductionError::MissingArchive))
+        Err(BuilderError::Production {
+            source: ProductionError::MissingArchive { .. },
+            ..
+        })
     ));
     ledger.uploads.clear();
     ledger.uploads.insert(hash, ledger.updated.clone());
@@ -249,7 +253,10 @@ fn repeated_receipt_origin_is_rejected_before_selection() {
         };
         assert!(matches!(
             selection(&ctx, 2.try_into().unwrap()),
-            Err(WorkflowError::Decode(JsonError::DuplicateKey { .. }))
+            Err(WorkflowError::Decode {
+                source: JsonError::DuplicateKey { .. },
+                ..
+            })
         ));
     }
 }
@@ -265,26 +272,27 @@ fn rejection_preserves_each_failed_request_and_rejects_impossible_reasons() {
         .unwrap();
     let digest = entry.nar_digest.clone();
     let causes = [
-        ReadError::Manifest {
-            hash: hash.clone(),
-            source: oci_error::ManifestFetchFailed2 {
-                status: StatusCode::FORBIDDEN,
-            }
-            .build()
-            .into(),
-        },
-        ReadError::Body {
+        oci_error::ManifestFetchFailed2 {
+            status: StatusCode::FORBIDDEN,
+        }
+        .build()
+        .context(read_error::Manifest2 { hash: hash.clone() }),
+        oci_error::BlobDownloadFailed2 {
+            status: StatusCode::GATEWAY_TIMEOUT,
+        }
+        .build()
+        .context(read_error::Body2 {
             digest: digest.clone(),
-            source: oci_error::BlobDownloadFailed2 {
-                status: StatusCode::GATEWAY_TIMEOUT,
-            }
-            .build()
-            .into(),
-        },
-        ReadError::BodySize(BodyMismatch::observe(digest, 10.try_into().unwrap(), 12).unwrap()),
+        }),
+        BodyMismatch::observe(digest, 10.try_into().unwrap(), 12)
+            .unwrap()
+            .context(read_error::BodySize2),
     ];
     let rejected = Rejection::Receipt {
-        reason: ReadErrors::collect(causes.into_iter()).unwrap().into(),
+        reason: ReadErrors::collect(causes.into_iter())
+            .unwrap()
+            .context(receipt_failure::ReadChecks2)
+            .into(),
     };
     let encoded = to_string(&rejected).unwrap();
     let restored: Rejection = from_str(&encoded).unwrap();

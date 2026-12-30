@@ -1,5 +1,7 @@
 //! 启动时冻结覆盖率基线。新快照的索引、账本和签名全都核实后才一次替换当前视图。
 use crate::nix::diagnostic::{Decision, Stage};
+use crate::server::error::proxy_index_error;
+use error2::prelude::*;
 use nixcache_core::PublicKey;
 use std::{
     collections::{HashMap, HashSet},
@@ -51,14 +53,14 @@ impl LiveIndex {
         hash: &StoreHash,
     ) -> Result<Option<Arc<IndexEntry>>, ProxyIndexError> {
         let state = self.current.load();
-        state.status?;
+        state.status.clone().attach()?;
         Ok(state.entries.get(hash).cloned())
     }
 
     // 构建代理同一次读取核对私有项或官方证明，禁止跨快照拼接。
     pub(super) fn evidence(&self, hash: &StoreHash) -> Result<Option<Evidence>, ProxyIndexError> {
         let state = self.current.load();
-        state.status?;
+        state.status.clone().attach()?;
         if let Some(entry) = state.entries.get(hash) {
             return Ok(Some(Evidence::Private(entry.clone())));
         }
@@ -107,9 +109,10 @@ impl LiveIndex {
         key: PublicKey,
         pinned: Option<ContentDigest>,
     ) -> Result<Self, ProxyIndexError> {
-        check_package(&client).await?;
+        check_package(&client).await.attach()?;
         let snapshot = Production::load(&client, &key, pinned.as_ref())
             .await
+            .attach()
             .map_err(|error| ProxyIndexError::from_project(&error))?;
         let digest = snapshot.digest().to_owned();
         let (entries, proofs, isolated) = snapshot.into_views();
@@ -174,7 +177,7 @@ impl LiveIndex {
     }
 
     pub(super) async fn refresh(&self) -> Result<usize, ProxyIndexError> {
-        self.refresh_for(ExportPhase::Background).await
+        self.refresh_for(ExportPhase::Background).await.attach()
     }
 
     pub(super) async fn refresh_for(&self, phase: ExportPhase) -> Result<usize, ProxyIndexError> {
@@ -186,11 +189,11 @@ impl LiveIndex {
         let prior = self.current.load_full();
         // 同批并发请求共享一次刷新。更新失败后旧内容只能保留为基线，不能继续提供或回源。
         if prior.completed >= started {
-            return prior.status.map(|_| prior.entries.len());
+            return prior.status.clone().attach().map(|_| prior.entries.len());
         }
         // 代理手动、定时和缺失确认都要复核包。核验和快照共用一次原子切换。
         let result = async {
-            check_package(client).await?;
+            check_package(client).await.attach()?;
             // 在合并并发刷新、对外简化错误之前记录实际请求及原始错误链。
             let failures = self.build_health.as_ref().and_then(|h| h.failures.as_ref());
             let observed = failures.map(|f| f.observe(client, Stage::IndexRefresh, phase, 0, ""));
@@ -200,6 +203,7 @@ impl LiveIndex {
                 self.pinned.as_ref(),
             )
             .await
+            .attach()
             .map_err(|error| {
                 let outer = ProxyIndexError::from_project(&error);
                 if let Some(failures) = failures {
@@ -210,7 +214,8 @@ impl LiveIndex {
                 outer
             })
         }
-        .await;
+        .await
+        .attach();
         let (entries, official, isolated, digest, status) = match result {
             Ok(snapshot) => {
                 let digest = snapshot.digest().to_owned();
@@ -238,7 +243,7 @@ impl LiveIndex {
             entries,
             digest,
             completed: Instant::now(),
-            status,
+            status: status.clone(),
         }));
         status.map(|_| len)
     }
@@ -254,7 +259,7 @@ impl LiveIndex {
                 return Ok(());
             }
         }
-        self.refresh().await.map(|_| ())
+        self.refresh().await.attach().map(|_| ())
     }
 
     pub(super) async fn lookup(
@@ -262,11 +267,11 @@ impl LiveIndex {
         hash: &StoreHash,
         ttl: Duration,
     ) -> Result<Option<IndexEntry>, ProxyIndexError> {
-        self.ensure_current(ttl).await?;
+        self.ensure_current(ttl).await.attach()?;
         let state = self.current.load();
-        state.status?;
+        state.status.clone().attach()?;
         if state.isolated.contains(hash) {
-            return Err(ProxyIndexError::Isolated);
+            return proxy_index_error::Isolated2.fail();
         }
         Ok(state.entries.get(hash).map(|e| e.as_ref().clone()))
     }

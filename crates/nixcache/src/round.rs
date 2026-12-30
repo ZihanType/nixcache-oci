@@ -1,4 +1,7 @@
 //! 先验证各平台的独立回执，再对全部有效路径作一次不可拆分的合并。
+use crate::round::rejection::read_error;
+use crate::round::rejection::receipt_failure;
+use crate::workflow::workflow_error;
 use error2::prelude::*;
 use nixcache_core::PublicKey;
 use std::{
@@ -11,7 +14,7 @@ mod rejection;
 
 use crate::workflow::WorkflowError;
 use clap::Subcommand;
-use rejection::{BodyMismatch, ReadError, ReadErrors};
+use rejection::{BodyMismatch, ReadErrors};
 pub use rejection::{ReceiptFailure, Rejection};
 
 use futures_util::{StreamExt, stream};
@@ -97,14 +100,14 @@ struct ReceiptWire {
 
 impl FrozenReceipt {
     pub(crate) fn from_artifact(view: ReceiptView<'_>) -> result::Result<Self, ArtifactError> {
-        let (body, submission) = view.into_parts()?;
+        let (body, submission) = view.into_parts().attach()?;
         Ok(Self::freeze(body, submission))
     }
 
     fn parse(attempt: RunAttempt, body: String) -> result::Result<Self, ReceiptFailure> {
-        let submission: Submission = from_str(&body).attach()?;
+        let submission: Submission = from_str(&body).context(receipt_failure::Decode2)?;
         if submission.receipt.origin.run_attempt != attempt {
-            return Err(ReceiptFailure::Identity);
+            return receipt_failure::Identity2.fail();
         }
         Ok(Self::freeze(body, submission))
     }
@@ -122,9 +125,9 @@ impl FrozenReceipt {
 impl TryFrom<ReceiptWire> for FrozenReceipt {
     type Error = WorkflowError;
     fn try_from(wire: ReceiptWire) -> Result<Self> {
-        let receipt = Self::parse(wire.attempt, wire.body)?;
+        let receipt = Self::parse(wire.attempt, wire.body).context(workflow_error::Receipt2)?;
         if receipt.digest != wire.digest {
-            return Err(WorkflowError::ReceiptDigest);
+            return workflow_error::ReceiptDigest2.fail();
         }
         Ok(receipt)
     }
@@ -215,18 +218,16 @@ impl<'a> Plan<'a> {
 
     // 提交响应丢失时只读回查，不重放 PUT。回查失败仍保留首次提交错误。
     async fn publish(&self, oci: &Registry) -> Result<Record<'_>> {
-        match commit_plan(self, oci).await {
+        match commit_plan(self, oci).await.attach() {
             Ok(()) => Ok(Record {
                 plan: self,
                 purpose: Purpose::Snapshot,
             }),
-            Err(commit) => self
-                .recover(oci)
-                .await
-                .map_err(|error| WorkflowError::CommitAndRead {
+            Err(commit) => self.recover(oci).await.map_err(|error| {
+                error.context(workflow_error::CommitAndRead2 {
                     commit: Box::new(commit),
-                    source: Box::new(error),
-                }),
+                })
+            }),
         }
     }
 
@@ -236,15 +237,17 @@ impl<'a> Plan<'a> {
             .manifests()
             .get_with_digest(prepared.digest())
             .await
-            .attach()?
+            .context(workflow_error::Oci2)?
         else {
-            return Err(WorkflowError::UnconfirmedCommit);
+            return workflow_error::UnconfirmedCommit2.fail();
         };
         if actual.digest() != prepared.digest() || actual.body() != prepared.body() {
-            return Err(WorkflowError::CommitContent);
+            return workflow_error::CommitContent2.fail();
         }
-        let published = Production::load(oci, self.key(), Some(prepared.digest())).await?;
-        self.snapshot.check_published(&published)?;
+        let published = Production::load(oci, self.key(), Some(prepared.digest()))
+            .await
+            .context(workflow_error::Builder2)?;
+        self.snapshot.check_published(&published).attach()?;
         Ok(Record {
             plan: self,
             purpose: Purpose::Snapshot,
@@ -252,16 +255,25 @@ impl<'a> Plan<'a> {
     }
 
     fn open(session: &'a Run<'a>, path: &Path, round: BuildRound, commit: bool) -> Result<Self> {
-        let bytes = open_round(session, path, Purpose::Plan, round)?;
-        let draft: PlanDraft = from_slice(&bytes).attach()?;
-        let (expected, selected) = selection(session.inputs, round)?;
-        if (commit && draft.publisher != session.attempt()?)
+        let bytes =
+            open_round(session, path, Purpose::Plan, round).context(workflow_error::Artifact2)?;
+        let draft: PlanDraft = from_slice(&bytes).context(workflow_error::Decode2)?;
+        let (expected, selected) = selection(session.inputs, round).attach()?;
+        if (commit && draft.publisher != session.attempt().context(workflow_error::Artifact2)?)
             || expected != draft.expected
             || selected != draft.selection
         {
-            return Err(WorkflowError::PlanIdentity);
+            return workflow_error::PlanIdentity2.fail();
         }
-        let snapshot = draft.check(session, round, session.id()?, session.attempt()?, &bytes)?;
+        let snapshot = draft
+            .check(
+                session,
+                round,
+                session.id().context(workflow_error::Artifact2)?,
+                session.attempt().context(workflow_error::Artifact2)?,
+                &bytes,
+            )
+            .attach()?;
         Ok(Self {
             session,
             snapshot,
@@ -279,15 +291,23 @@ pub(crate) fn restore_snapshot(
     run: RunId,
     attempt: RunAttempt,
 ) -> Result<Snapshot> {
-    let draft: PlanDraft = from_slice(bytes).attach()?;
-    draft.check(session, round, run, attempt, bytes)
+    let draft: PlanDraft = from_slice(bytes).context(workflow_error::Decode2)?;
+    draft.check(session, round, run, attempt, bytes).attach()
 }
 
 impl PlanDraft {
     fn freeze<'a>(self, session: &'a Run<'a>) -> Result<Plan<'a>> {
-        let bytes = Zeroizing::new(to_vec(&self)?);
+        let bytes = Zeroizing::new(to_vec(&self).context(workflow_error::Encode2)?);
         let round = self.round.attempt;
-        let snapshot = self.check(session, round, session.id()?, session.attempt()?, &bytes)?;
+        let snapshot = self
+            .check(
+                session,
+                round,
+                session.id().context(workflow_error::Artifact2)?,
+                session.attempt().context(workflow_error::Artifact2)?,
+                &bytes,
+            )
+            .attach()?;
         Ok(Plan {
             session,
             snapshot,
@@ -304,7 +324,11 @@ impl PlanDraft {
         attempt: RunAttempt,
         bytes: &[u8],
     ) -> Result<Snapshot> {
-        let key = session.inputs.public_key()?.to_owned();
+        let key = session
+            .inputs
+            .public_key()
+            .context(workflow_error::Cli2)?
+            .to_owned();
         let origin = &self.round;
         if origin.attempt != round
             || origin.run != run
@@ -315,14 +339,16 @@ impl PlanDraft {
                 v.trim().is_empty() || v.trim() != v || v.contains(char::is_control)
             })
         {
-            return Err(WorkflowError::SnapshotOrigin);
+            return workflow_error::SnapshotOrigin2.fail();
         }
-        origin.check_sources(
-            &self.expected,
-            &self.selection,
-            &key,
-            self.prepared.created(),
-        )?;
+        origin
+            .check_sources(
+                &self.expected,
+                &self.selection,
+                &key,
+                self.prepared.created(),
+            )
+            .attach()?;
         let round = self.round;
         Snapshot::try_new(SnapshotInput {
             key,
@@ -337,6 +363,7 @@ impl PlanDraft {
             submissions: round.receipts.into_values().map(|f| f.submission).collect(),
             snapshot_digest: SnapshotId::from_bytes(bytes),
         })
+        .attach()
     }
 }
 
@@ -347,26 +374,26 @@ fn selection(
     let systems = ctx
         .expect_systems
         .as_deref()
-        .ok_or(WorkflowError::MissingPlatforms)?;
+        .context(workflow_error::MissingPlatforms2)?;
     let mut expected = BTreeSet::new();
     for system in systems.split(',') {
-        let arch = SystemArch::parse_strict(system).attach()?;
+        let arch = SystemArch::parse_strict(system).context(workflow_error::Value2)?;
         if arch.as_str() != system || !expected.insert(arch) {
-            return Err(WorkflowError::DuplicatePlatform);
+            return workflow_error::DuplicatePlatform2.fail();
         }
     }
     let attempts: BTreeMap<SystemArch, RunAttempt> = from_str(
         ctx.receipt_attempts
             .as_deref()
-            .ok_or(WorkflowError::MissingSources)?,
+            .context(workflow_error::MissingSources2)?,
     )
-    .attach()?;
+    .context(workflow_error::Decode2)?;
     if attempts.is_empty()
         || attempts
             .iter()
             .any(|(name, n)| !expected.contains(name) || BuildRound::from(*n) > round)
     {
-        return Err(WorkflowError::SourceSelection);
+        return workflow_error::SourceSelection2.fail();
     }
     Ok((expected, attempts))
 }
@@ -401,10 +428,11 @@ impl RoundDraft {
                     }
             })
         {
-            return Err(WorkflowError::SourceSelection);
+            return workflow_error::SourceSelection2.fail();
         }
         for (system, frozen) in &self.receipts {
-            self.check_receipt(system, frozen, key, frozen_at)?;
+            self.check_receipt(system, frozen, key, frozen_at)
+                .context(workflow_error::Receipt2)?;
         }
         Ok(())
     }
@@ -425,7 +453,7 @@ impl RoundDraft {
             || BuildRound::from(frozen.attempt) > self.attempt
             || receipt.public_key.as_ref() != Some(key)
         {
-            return Err(ReceiptFailure::Identity);
+            return receipt_failure::Identity2.fail();
         }
         // 复用期限为签发起 48 小时。重试按首次冻结时刻判断资格，不推迟验收窗口。
         let issued = receipt.timestamp.utc();
@@ -434,7 +462,7 @@ impl RoundDraft {
                 .checked_add(Duration::days(2))
                 .is_some_and(|end| at >= end)
         {
-            return Err(ReceiptFailure::Expired);
+            return receipt_failure::Expired2.fail();
         }
         Ok(())
     }
@@ -450,35 +478,41 @@ impl RoundDraft {
     ) -> result::Result<FrozenReceipt, ReceiptFailure> {
         let key = production.key();
         let path = dir.join(format!("receipt-{system}.enc"));
-        let frozen = open_receipt(session, &path, *system, attempt, &self.input)?;
-        self.check_receipt(system, &frozen, key, UtcDateTime::now())?;
+        let frozen = open_receipt(session, &path, *system, attempt, &self.input)
+            .context(receipt_failure::Artifact2)?;
+        self.check_receipt(system, &frozen, key, UtcDateTime::now())
+            .attach()?;
         let private = &frozen.submission.capture.private;
         for (hash, candidate) in private {
-            if oci.paths().verify(&candidate.entry, key).map_err(|error| {
-                ReceiptFailure::Verify {
-                    hash: hash.clone(),
-                    source: error.into(),
-                }
-            })? != *hash
+            if oci
+                .paths()
+                .verify(&candidate.entry, key)
+                .map_err(|error| error.context(receipt_failure::Verify2 { hash: hash.clone() }))?
+                != *hash
                 || (!candidate.staged && !production.entries.contains_key(hash))
             {
-                return Err(ReceiptFailure::Manifest(hash.clone()));
+                return receipt_failure::Manifest2 { hash: hash.clone() }.fail();
             }
         }
-        if attempt != session.attempt()? {
+        if attempt != session.attempt().context(receipt_failure::Artifact2)? {
             // 跨尝试重新核对每条路径的原始清单，按压缩摘要去重查询正文。
             let mut blobs = HashMap::new();
             for candidate in private.values() {
                 let entry = &candidate.entry;
-                let size = entry
-                    .narinfo_meta
-                    .file_size
-                    .ok_or_else(|| ReceiptFailure::MissingSize(entry.nar_digest.clone()))?;
+                let size = entry.narinfo_meta.file_size.ok_or_else(|| {
+                    receipt_failure::MissingSize2 {
+                        digest: entry.nar_digest.clone(),
+                    }
+                    .build()
+                })?;
                 if blobs
                     .insert(&entry.nar_digest, size)
                     .is_some_and(|prior| prior != size)
                 {
-                    return Err(ReceiptFailure::SharedSize(entry.nar_digest.clone()));
+                    return receipt_failure::SharedSize2 {
+                        digest: entry.nar_digest.clone(),
+                    }
+                    .fail();
                 }
             }
             let manifests = stream::iter(private)
@@ -495,11 +529,12 @@ impl RoundDraft {
                         .attach()
                     {
                         Ok(true) => None,
-                        Ok(false) => Some(ReadError::MissingManifest(hash.clone())),
-                        Err(error) => Some(ReadError::Manifest {
-                            hash: hash.clone(),
-                            source: error.into(),
-                        }),
+                        Ok(false) => {
+                            Some(read_error::MissingManifest2 { hash: hash.clone() }.build())
+                        }
+                        Err(error) => {
+                            Some(error.context(read_error::Manifest2 { hash: hash.clone() }))
+                        }
                     }
                 })
                 .buffer_unordered(VERIFY_CONCURRENCY)
@@ -513,13 +548,17 @@ impl RoundDraft {
                         .await
                         .attach()
                     {
-                        Ok(None) => Some(ReadError::MissingBody(digest.clone())),
+                        Ok(None) => Some(
+                            read_error::MissingBody2 {
+                                digest: digest.clone(),
+                            }
+                            .build(),
+                        ),
                         Ok(Some(actual)) => BodyMismatch::observe(digest.clone(), expected, actual)
-                            .map(ReadError::BodySize),
-                        Err(error) => Some(ReadError::Body {
+                            .map(|source| source.context(read_error::BodySize2)),
+                        Err(error) => Some(error.context(read_error::Body2 {
                             digest: digest.clone(),
-                            source: error.into(),
-                        }),
+                        })),
                     }
                 })
                 .buffer_unordered(VERIFY_CONCURRENCY)
@@ -527,7 +566,7 @@ impl RoundDraft {
                 .await;
             let failures = manifests.into_iter().chain(bodies).flatten();
             if let Some(errors) = ReadErrors::collect(failures) {
-                return Err(errors.into());
+                return Err(errors.context(receipt_failure::ReadChecks2));
             }
         }
         Ok(frozen)
@@ -542,20 +581,26 @@ async fn prepare<'a>(
     reason: Reason,
     key: &PublicKey,
 ) -> Result<Plan<'a>> {
-    let (expected, selection) = selection(session.inputs, attempt)?;
-    let source_ref = session.inputs.source_ref()?;
+    let (expected, selection) = selection(session.inputs, attempt).attach()?;
+    let source_ref = session.inputs.source_ref().context(workflow_error::Cli2)?;
     let mut round = RoundDraft {
-        run: session.id()?,
+        run: session.id().context(workflow_error::Artifact2)?,
         repo: oci.repo().clone(),
         attempt,
-        input: session.inputs.input()?.ok_or(WorkflowError::MissingInput)?,
+        input: session
+            .inputs
+            .input()
+            .context(workflow_error::Cli2)?
+            .context(workflow_error::MissingInput2)?,
         receipts: BTreeMap::new(),
         rejected: BTreeMap::new(),
     };
     if round.input.trim().is_empty() {
-        return Err(WorkflowError::EmptyInput);
+        return workflow_error::EmptyInput2.fail();
     }
-    let production = Production::load(oci, key, None).await?;
+    let production = Production::load(oci, key, None)
+        .await
+        .context(workflow_error::Builder2)?;
     let mut probes = HashSet::new();
     let mut incoming = HashMap::new();
     let mut uploads = BTreeMap::new();
@@ -567,12 +612,16 @@ async fn prepare<'a>(
         let frozen = match round
             .receive(session, dir, system, source, oci, &production)
             .await
+            .attach()
         {
             Ok(value) => value,
             Err(error) => {
-                round
-                    .rejected
-                    .insert(*system, Rejection::Receipt { reason: error });
+                round.rejected.insert(
+                    *system,
+                    Rejection::Receipt {
+                        reason: error.into(),
+                    },
+                );
                 eprintln!("{system} 回执缺失或核验失败，已排除此平台");
                 continue;
             }
@@ -580,8 +629,8 @@ async fn prepare<'a>(
         // 先检查所有有效回执的内容。隔离不能掩盖同一路径的冲突。
         for item in &frozen.submission.capture.paths {
             let hash = item.path.hash().clone();
-            let message = content(item)?;
-            check_content(&mut incoming, &hash, &message)?;
+            let message = content(item);
+            check_content(&mut incoming, &hash, &message).context(workflow_error::Builder2)?;
             if production
                 .entries
                 .get(&hash)
@@ -592,7 +641,7 @@ async fn prepare<'a>(
                     .get(&hash)
                     .is_some_and(|proof| proof.fingerprint() != message)
             {
-                return Err(WorkflowError::PublicationConflict);
+                return workflow_error::PublicationConflict2.fail();
             }
         }
         received.push((system, frozen));
@@ -604,7 +653,7 @@ async fn prepare<'a>(
         let capture = &frozen.submission.capture;
         if BuildRound::from(frozen.attempt) != attempt {
             if remaining.is_none() {
-                remaining = Some(remaining_isolation(&production, &uploads)?);
+                remaining = Some(remaining_isolation(&production, &uploads).attach()?);
             }
             if let Some(hidden) = &remaining
                 && capture
@@ -617,8 +666,13 @@ async fn prepare<'a>(
                 continue;
             }
         }
-        if !probes.insert(capture.probe.clone().ok_or(WorkflowError::MissingProbe)?) {
-            return Err(WorkflowError::DuplicateProbe);
+        if !probes.insert(
+            capture
+                .probe
+                .clone()
+                .context(workflow_error::MissingProbe2)?,
+        ) {
+            return workflow_error::DuplicateProbe2.fail();
         }
         for path in &capture.runtime {
             runtime.insert(path.hash().clone());
@@ -631,26 +685,27 @@ async fn prepare<'a>(
             if !capture.private.contains_key(&hash) {
                 proofs.insert(
                     hash.clone(),
-                    official::local(item, &incoming[&hash]).ok_or(WorkflowError::OfficialProof)?,
+                    official::local(item, &incoming[&hash])
+                        .context(workflow_error::OfficialProof2)?,
                 );
             }
         }
         for (hash, candidate) in &capture.private {
             observed.insert(hash.clone());
             if candidate.staged {
-                uploads
-                    .entry(hash.clone())
-                    .or_insert(ExportedStorePath::verify(
-                        oci,
-                        candidate.entry.clone(),
-                        key,
-                    )?);
+                uploads.entry(hash.clone()).or_insert(
+                    ExportedStorePath::verify(oci, candidate.entry.clone(), key)
+                        .context(workflow_error::Builder2)?,
+                );
             }
         }
         round.receipts.insert(*system, frozen);
     }
     if !round.has_current_receipt() {
-        return Err(WorkflowError::NoReceipts(round.rejected));
+        return workflow_error::NoReceipts2 {
+            value: round.rejected,
+        }
+        .fail();
     }
     let reason = if production.entries.is_empty() && !reason.full() {
         Reason::Bootstrap
@@ -659,7 +714,7 @@ async fn prepare<'a>(
     };
     let official = if reason.full() {
         runtime.retain(|hash| !observed.contains(hash));
-        official_archives(&runtime).await?
+        official_archives(&runtime).await.attach()?
     } else {
         BTreeMap::new()
     };
@@ -670,7 +725,8 @@ async fn prepare<'a>(
             &observed,
             proofs.into_values().collect(),
         )
-        .await?;
+        .await
+        .context(workflow_error::Builder2)?;
     PlanDraft {
         prepared,
         round,
@@ -678,10 +734,11 @@ async fn prepare<'a>(
         official,
         expected,
         selection,
-        publisher: session.attempt()?,
+        publisher: session.attempt().context(workflow_error::Artifact2)?,
         source_ref,
     }
     .freeze(session)
+    .attach()
 }
 
 // 仅预测旧回执能否参与。实际解除隔离仍须由 Production 复核清单、正文和完整引用图。
@@ -708,7 +765,7 @@ fn remaining_isolation(
     ledger.isolated.retain(|hash, reason| {
         *reason != Isolation::Archive || !restored.contains(&production.entries[hash].nar_digest)
     });
-    Ok(isolated(&production.entries, &ledger)?)
+    isolated(&production.entries, &ledger).context(workflow_error::Builder2)
 }
 
 async fn execute(operation: Publication, ctx: &Inputs) -> Result<()> {
@@ -717,42 +774,49 @@ async fn execute(operation: Publication, ctx: &Inputs) -> Result<()> {
         | Publication::Commit { round, target, .. }
         | Publication::Recover { round, target, .. } => (*round, target),
     };
-    let current = ctx.run_attempt.ok_or(WorkflowError::NoAttempt)?;
+    let current = ctx.run_attempt.context(workflow_error::NoAttempt2)?;
     if !in_actions() || round > current.into() {
-        return Err(WorkflowError::Environment);
+        return workflow_error::Environment2.fail();
     }
-    let (repo, registry, credentials) = target.oci.authenticated(&target.auth)?;
-    let session = &Run::new(ctx, Some(repo.clone()), None)?;
-    session.key()?;
-    let key = ctx.public_key()?.to_owned();
+    let (repo, registry, credentials) = target
+        .oci
+        .authenticated(&target.auth)
+        .context(workflow_error::Cli2)?;
+    let session = &Run::new(ctx, Some(repo.clone()), None).context(workflow_error::Artifact2)?;
+    session.key().context(workflow_error::Artifact2)?;
+    let key = ctx.public_key().context(workflow_error::Cli2)?.to_owned();
     let recover = matches!(operation, Publication::Recover { .. });
     let oci = create_tokio_reqwest_client(&registry, &repo, credentials, !recover, ctx.transport())
-        .attach()?;
-    check_scheduling(&oci).await?;
+        .context(workflow_error::Oci2)?;
+    check_scheduling(&oci)
+        .await
+        .context(workflow_error::Builder2)?;
     match &operation {
         Publication::Prepare {
             receipts_dir,
             reason,
             ..
         } => {
-            let plan = prepare(&oci, session, receipts_dir, round, *reason, &key).await?;
-            seal_round(&target.output, plan.record())?;
+            let plan = prepare(&oci, session, receipts_dir, round, *reason, &key)
+                .await
+                .attach()?;
+            seal_round(&target.output, plan.record()).context(workflow_error::Artifact2)?;
         }
         Publication::Commit { input, .. } | Publication::Recover { input, .. } => {
-            let plan = Plan::open(session, input, round, !recover)?;
+            let plan = Plan::open(session, input, round, !recover).attach()?;
             let record = if recover {
-                plan.recover(&oci).await?
+                plan.recover(&oci).await.attach()?
             } else {
-                plan.publish(&oci).await?
+                plan.publish(&oci).await.attach()?
             };
-            seal_round(&target.output, record)?;
+            seal_round(&target.output, record).context(workflow_error::Artifact2)?;
         }
     }
     Ok(())
 }
 
 pub async fn run(operation: Publication, ctx: &Inputs) -> Result<()> {
-    execute(operation, ctx).await
+    execute(operation, ctx).await.attach()
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+use crate::options::error::cli_error;
 use error2::prelude::*;
 use std::{
     fs,
@@ -87,15 +88,15 @@ impl AuthTokenArgs {
     pub fn resolve_token(&self) -> Result<Zeroizing<String>, CliError> {
         let raw = match &self.source {
             Some(TokenSource::File(path)) => {
-                Zeroizing::new(fs::read_to_string(path).map_err(CliError::TokenFile)?)
+                Zeroizing::new(fs::read_to_string(path).context(cli_error::TokenFile2)?)
             }
             Some(TokenSource::Pipe) if !io::stdin().is_terminal() => {
                 let mut line = Zeroizing::new(String::new());
-                io::stdin().read_line(&mut line)?;
+                io::stdin().read_line(&mut line).context(cli_error::Io2)?;
                 line
             }
             Some(TokenSource::Pipe | TokenSource::Stored) | None => {
-                return Err(CliError::MissingToken);
+                return cli_error::MissingToken2.fail();
             }
         };
         let token = raw.trim();
@@ -103,20 +104,20 @@ impl AuthTokenArgs {
             || !token.bytes().all(|b| b.is_ascii_graphic())
             || token.starts_with("nco1_")
         {
-            return Err(CliError::TokenSyntax);
+            return cli_error::TokenSyntax2.fail();
         }
         Ok(Zeroizing::new(token.to_owned()))
     }
 
     pub fn resolve_credentials(&self) -> Result<RegistryCredentials, CliError> {
-        let secret = self.resolve_token()?;
+        let secret = self.resolve_token().attach()?;
         match self.registry_username.as_deref() {
             Some(username) => {
                 RegistryCredentials::with_username(username, secret.as_str()).attach()
             }
             None => RegistryCredentials::new(secret.as_str()).attach(),
         }
-        .map_err(CliError::RegistryCredentials)
+        .context(cli_error::RegistryCredentials2)
     }
 }
 

@@ -12,11 +12,13 @@ from streaming import proxy, signing_keys
 
 def check_partial_round(frozen, linux, mac, raw, missing):
     # 源平台和故障对象必须一一对应，缺失清单不能被正文缺失或别的错误代替。
-    assert frozen["rejected"] == {
-        mac: {"kind": "receipt", "reason": {
-            "readChecks": {"first": {"missingManifest": missing}, "rest": []}
-        }}
-    }
+    reason = frozen["rejected"][mac]["reason"]
+    assert frozen["rejected"] == {mac: {"kind": "receipt", "reason": reason}}
+    first = reason["category"]["readChecks"]["first"]
+    assert reason["category"] == {"readChecks": {"first": first, "rest": []}}
+    assert first["evidence"] == {"missingManifest": missing}
+    for outcome in (reason, first):
+        assert any(".rs:" in message for message in outcome["causes"])
     assert frozen["receipts"] == {
         linux: {"attempt": 2, "body": raw.decode(), "digest": "sha256:" + hashlib.sha256(raw).hexdigest()}
     }

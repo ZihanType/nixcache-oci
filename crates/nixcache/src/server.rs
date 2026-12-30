@@ -1,3 +1,7 @@
+use crate::error::builder_error;
+use crate::server::error::proxy_error;
+use crate::server::error::proxy_index_error;
+use crate::{init::check_private_package, production::Production};
 use error2::prelude::*;
 use nixcache_core::PublicKey;
 use nixcache_core::Repository;
@@ -148,7 +152,7 @@ impl Args {
         ) {
             (Some(Segments::Disk), Some(parent), Some(limit_mib), Some(ttl_hours)) => {
                 if !parent.is_absolute() {
-                    return Err(ProxyError::RelativePartialDir);
+                    return proxy_error::RelativePartialDir2.fail();
                 }
                 Ok(Some(Directory {
                     parent,
@@ -156,9 +160,9 @@ impl Args {
                     ttl_hours,
                 }))
             }
-            (Some(Segments::Disk), ..) => Err(ProxyError::MissingDiskSettings),
+            (Some(Segments::Disk), ..) => proxy_error::MissingDiskSettings2.fail(),
             (_, None, None, None) => Ok(None),
-            _ => Err(ProxyError::UnexpectedDiskSettings),
+            _ => proxy_error::UnexpectedDiskSettings2.fail(),
         }
     }
 }
@@ -198,11 +202,10 @@ pub(crate) async fn read_index(
     oci: &OciClient<ReqwestTransport>,
     key: PublicKey,
 ) -> Result<HashMap<StoreHash, IndexEntry>, BuilderError> {
-    let live = LiveIndex::open(oci.clone(), key, None)
-        .await
-        .map_err(ProxyError::Index)?;
-    Ok(live
-        .baseline
+    check_private_package(oci).await.attach()?;
+    let snapshot = Production::load(oci, &key, None).await.attach()?;
+    let (entries, _, _) = snapshot.into_views();
+    Ok(entries
         .iter()
         .map(|(hash, entry)| (hash.clone(), entry.as_ref().clone()))
         .collect())
@@ -215,55 +218,60 @@ pub async fn list_index(
     auth: &AuthTokenArgs,
     ctx: &Inputs,
 ) -> Result<HashMap<StoreHash, IndexEntry>, BuilderError> {
-    let key = ctx.public_key()?.to_owned();
+    let key = ctx.public_key().context(builder_error::Cli2)?.to_owned();
     let credentials = if !auth.stored() {
-        auth.resolve_credentials()?
+        auth.resolve_credentials().context(builder_error::Cli2)?
     } else {
-        personal::stored(repo, non_interactive)?.credentials()
+        personal::stored(repo, non_interactive)
+            .context(builder_error::Credentials2)?
+            .credentials()
     };
     let oci = create_tokio_reqwest_client(registry, repo, credentials, false, ctx.transport())
-        .attach()?;
-    read_index(&oci, key).await
+        .context(builder_error::Oci2)?;
+    read_index(&oci, key).await.attach()
 }
 
 pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
-    let directory = args.directory()?;
+    let directory = args.directory().attach()?;
     #[cfg(unix)]
     if args.signing_key_stdin && args.auth.pipe() {
-        return Err(ProxyError::DuplicateStdin);
+        return proxy_error::DuplicateStdin2.fail();
     }
     let pinned = args
         .snapshot_digest
         .as_deref()
         .map(ContentDigest::parse)
         .transpose()
-        .map_err(|_| ProxyIndexError::Integrity)?;
-    let (repo, registry) = args.oci.resolve()?;
+        .map_err(|_| proxy_index_error::Integrity2.build())
+        .context(proxy_error::Index2)?;
+    let (repo, registry) = args.oci.resolve().context(proxy_error::Cli2)?;
     let addr = args.bind.socket_addr();
     let port = addr.port();
     if args.personal && (addr.ip() != DEFAULT_SERVER_LISTEN || port == 0) {
-        return Err(ProxyError::PersonalAddress);
+        return proxy_error::PersonalAddress2.fail();
     }
-    let listener = TcpListener::bind(addr).await.map_err(ProxyError::Bind)?;
+    let listener = TcpListener::bind(addr).await.context(proxy_error::Bind2)?;
     let index_dir = args
         .personal
-        .then(|| personal::directory(&repo))
+        .then(|| personal::directory(&repo).attach())
         .transpose()?;
-    let key = ctx.public_key()?.to_owned();
+    let key = ctx.public_key().context(proxy_error::Cli2)?.to_owned();
     let credentials = if args.personal && args.auth.stored() {
-        personal::stored(&repo, args.non_interactive)?.credentials()
+        personal::proxy_secrets(&repo, args.non_interactive)
+            .attach()?
+            .credentials()
     } else if args.personal && args.auth.pipe() {
-        personal::from_pipe()?.credentials()
+        personal::from_pipe().attach()?.credentials()
     } else {
-        args.auth.resolve_credentials()?
+        args.auth.resolve_credentials().context(proxy_error::Cli2)?
     };
     let store = directory.and_then(|directory| {
         let limit = u64::from(directory.limit_mib.get())
             .checked_mul(1 << 20)
             .expect("u32 MiB 换算为字节最多 52 位");
         let ttl = Duration::from_hours(u64::from(directory.ttl_hours.get()));
-        Store::new(index_dir.as_deref()?, directory.parent, limit, ttl)
-            .map_err(|_| warn!("分段目录不可用，仅在进程内重试"))
+        Store::new(index_dir.as_deref()?, directory.parent, limit, ttl).attach()
+            .inspect_err(|error| warn!(target: "nixcache::diagnostic", "分段目录不可用，仅在进程内重试\n{}", error.backtrace().error_message()))
             .ok()
     });
     let upstream_caches = args.cache.resolve_upstream_list();
@@ -285,7 +293,9 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
             .http1_only()
             .https_only(!cfg!(feature = "test-ghcr"))
             .timeout(Duration::from_secs(120))
-            .build()?;
+            .build()
+            .map_err(reqwest::Error::without_url)
+            .context(proxy_error::Upstream2)?;
         OciClient::with_reqwest_transport(
             &registry,
             &repo,
@@ -294,7 +304,7 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
             ReqwestTransport::new(client),
             ctx.transport(),
         )
-        .attach()?
+        .context(proxy_error::Oci2)?
     } else {
         create_tokio_reqwest_client(
             &registry,
@@ -303,7 +313,7 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
             uploading,
             ctx.transport(),
         )
-        .attach()?
+        .context(proxy_error::Oci2)?
     };
 
     #[cfg(unix)]
@@ -320,11 +330,14 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
             args.system,
             args.build_targets_sha256_file.as_deref(),
         )
-        .await?;
+        .await
+        .attach()?;
         prepared = Some(plan);
         index
     } else {
-        LiveIndex::open(oci.clone(), key, pinned).await?
+        LiveIndex::open(oci.clone(), key, pinned)
+            .await
+            .context(proxy_error::Index2)?
     };
 
     #[cfg(not(unix))]
@@ -340,7 +353,10 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
         index: cache_index,
         oci_client: oci,
         // 回退只能访问配置的上游，阻止它把查询继续转发到其他域名。
-        http_client: official.build()?,
+        http_client: official
+            .build()
+            .map_err(reqwest::Error::without_url)
+            .context(proxy_error::Upstream2)?,
     };
 
     #[cfg(unix)]
@@ -354,7 +370,8 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
                 args.signing_key_file,
                 ctx,
             )
-            .await?,
+            .await
+            .attach()?,
         ),
         _ => None,
     };
@@ -370,14 +387,14 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
     // 读取权限和完整快照核实之前，不能建立或覆盖本地会话。
     let session = index_dir
         .as_deref()
-        .map(|dir| Session::open(dir, port))
+        .map(|dir| Session::open(dir, port).attach())
         .transpose()
-        .map_err(ProxyError::SessionFile)?;
+        .context(proxy_error::SessionFile2)?;
     if let Some(session) = &session {
-        let key = ctx.public_key()?.to_owned();
+        let key = ctx.public_key().context(proxy_error::Cli2)?.to_owned();
         app = session.protect(ReadHealth::monitor(app, key));
         if let Some(path) = args.ready_file {
-            File::create_new(path).map_err(ProxyError::ReadyFile)?;
+            File::create_new(path).context(proxy_error::ReadyFile2)?;
         }
     }
     info!("Listening on http://{}", addr);
@@ -385,18 +402,18 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
         axum::serve(listener, app)
             .with_graceful_shutdown(shutdown_signal())
             .await
-            .map_err(ProxyError::Server)
+            .context(proxy_error::Server2)
     };
     if let Some(session) = session {
         tokio::select! {
             result=serve=>result,
-            _=session.revoked()=>Err(ProxyError::Revoked),
+            _=session.revoked()=>proxy_error::Revoked2.fail(),
         }
     } else {
-        let result = serve.await;
+        let result = serve.await.attach();
         #[cfg(unix)]
         if let Some(builds) = builds {
-            builds.finish().await?;
+            builds.finish().await.attach()?;
         }
         result
     }

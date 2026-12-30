@@ -1,5 +1,7 @@
 //! 已核实的运行引用决定交付顺序。先合并引用环，再按实际完成事件唤醒引用方。
 use super::BuildError;
+use crate::server::error::build_error;
+use error2::prelude::*;
 use nixcache_core::StorePath;
 use std::{
     collections::{BinaryHeap, HashMap, HashSet},
@@ -103,7 +105,7 @@ impl<'a> Order<'a> {
                     groups[user].dependencies = groups[user]
                         .dependencies
                         .checked_add(1)
-                        .ok_or(BuildError::Dependencies)?;
+                        .context(build_error::Dependencies2)?;
                     groups[dependency].parents.push(user);
                 }
             }
@@ -119,9 +121,10 @@ impl<'a> Order<'a> {
                     let next = groups[parent]
                         .depth
                         .checked_add(1)
-                        .ok_or(BuildError::Dependencies)?;
+                        .context(build_error::Dependencies2)?;
                     Ok::<_, BuildError>(depth.max(next))
-                })?;
+                })
+                .attach()?;
         }
         let mut ready = Vec::new();
         for group in &mut groups {
@@ -169,14 +172,14 @@ impl<'a> Order<'a> {
         group.remaining = group
             .remaining
             .checked_sub(1)
-            .ok_or(BuildError::Dependencies)?;
+            .context(build_error::Dependencies2)?;
         if group.remaining == 0 {
             for parent in mem::take(&mut group.parents) {
                 let user = &mut self.groups[parent];
                 user.dependencies = user
                     .dependencies
                     .checked_sub(1)
-                    .ok_or(BuildError::Dependencies)?;
+                    .context(build_error::Dependencies2)?;
                 if user.dependencies == 0 {
                     self.ready.append(&mut user.members);
                 }
@@ -256,7 +259,7 @@ mod tests {
         order.complete(second).unwrap();
         assert!(matches!(
             order.complete(second),
-            Err(super::BuildError::Dependencies)
+            Err(super::BuildError::Dependencies { .. })
         ));
         assert_eq!(order.next(), Some(3));
         assert_eq!(order.next(), None);

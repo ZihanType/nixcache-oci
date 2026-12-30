@@ -6,7 +6,7 @@ use std::{
 };
 
 use clap::{Args, Error, ValueEnum, error::ErrorKind};
-use thiserror::Error as ThisError;
+use error2::prelude::*;
 
 use crate::options::{AuthTokenArgs, OciTargetArgs, args::parsed_args};
 
@@ -24,18 +24,21 @@ enum Mode {
     CheckPermissions,
 }
 
-#[derive(Debug, ThisError)]
+#[derive(Debug, Error2)]
 pub(crate) enum NumberError {
-    #[error("请指定正整数")]
-    Invalid(#[from] ParseIntError),
-    #[error("保留天数超出可计算范围")]
-    Overflow,
+    #[error2(display("请指定正整数"))]
+    Invalid {
+        source: ParseIntError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("保留天数超出可计算范围"))]
+    Overflow { backtrace: Backtrace },
 }
 
 // retention_cutoff 使用有符号的整天数。具体时刻能否回推到目标日期由回收开始时核对。
 fn days(value: &str) -> Result<NonZeroU32, NumberError> {
-    let days = value.parse::<NonZeroU32>()?;
-    i32::try_from(days.get()).map_err(|_| NumberError::Overflow)?;
+    let days = value.parse::<NonZeroU32>().context(Invalid2)?;
+    i32::try_from(days.get()).map_err(|_| Overflow2.build())?;
     Ok(days)
 }
 
@@ -49,13 +52,13 @@ pub(crate) struct DeletionLimit(NonZeroUsize);
 impl FromStr for RetentionDays {
     type Err = NumberError;
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        days(text).map(Self)
+        days(text).attach().map(Self)
     }
 }
 impl FromStr for SnapshotDays {
     type Err = NumberError;
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        days(text).map(Self)
+        days(text).attach().map(Self)
     }
 }
 impl FromStr for DeletionLimit {

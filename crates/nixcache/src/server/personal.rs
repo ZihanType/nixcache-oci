@@ -1,4 +1,9 @@
 //! 系统凭据只交给当前用户的代理。Nix 使用独立的短期本地口令。
+use super::error::partial_error;
+use crate::credentials::credential_error;
+use crate::server::error::proxy_error;
+use crate::server::error::proxy_index_error;
+use crate::server::error::session_error;
 use error2::prelude::*;
 use nixcache_core::Repository;
 use std::{
@@ -80,34 +85,59 @@ pub(super) fn directory(repo: &Repository) -> Result<PathBuf, ProxyError> {
     let home = env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .ok_or(ProxyError::Home)?;
+        .context(proxy_error::Home2)?;
     let index = home.join(".cache/nixcache-proxy").join(repo.as_str());
     partial::private(
         &index,
         home.metadata()
-            .map_err(|error| ProxyError::Directory(error.into()))?
+            .map_err(|error| {
+                error
+                    .context(partial_error::Io2)
+                    .context(proxy_error::Directory2)
+            })?
             .uid(),
     )
-    .map_err(ProxyError::Directory)?;
+    .context(proxy_error::Directory2)?;
     Ok(index)
 }
 
 pub fn clean(args: CacheArgs) -> Result<(), ProxyError> {
     let Cache::Clean(target) = args.command;
-    let (repo, _) = target.resolve()?;
-    let (removed, busy) = partial::clear(&directory(&repo)?).map_err(ProxyError::Clear)?;
+    let (repo, _) = target.resolve().context(proxy_error::Cli2)?;
+    let (removed, busy) =
+        partial::clear(&directory(&repo).attach()?).context(proxy_error::Clear2)?;
     eprintln!("已清理 {removed} 个未完成归档，跳过 {busy} 个正在下载的归档");
     Ok(())
 }
 
-pub(super) fn stored(repo: &Repository, non_interactive: bool) -> Result<Secrets, ProxyError> {
+use crate::credentials::CredentialError;
+
+pub(super) fn stored(repo: &Repository, non_interactive: bool) -> Result<Secrets, CredentialError> {
     let bytes = if non_interactive {
-        credentials::load_silently(GHCR, repo).map_err(ProxyError::NonInteractive)?
+        credentials::load_silently(GHCR, repo).attach()?
     } else {
-        credentials::load(GHCR, repo).map_err(ProxyError::Credentials)?
+        credentials::load(GHCR, repo).attach()?
     };
-    let value = str::from_utf8(&bytes)?.trim();
-    Secrets::parse(Zeroizing::new(value.to_owned()))
+    let value = str::from_utf8(&bytes)
+        .context(credential_error::Encoding2)?
+        .trim();
+    let credentials = RegistryCredentials::new(value).context(credential_error::InvalidToken2)?;
+    Ok(Secrets {
+        pat: Zeroizing::new(value.to_owned()),
+        credentials,
+    })
+}
+
+pub(super) fn proxy_secrets(
+    repo: &Repository,
+    non_interactive: bool,
+) -> Result<Secrets, ProxyError> {
+    let result = stored(repo, non_interactive);
+    if non_interactive {
+        result.context(proxy_error::NonInteractive2)
+    } else {
+        result.context(proxy_error::Credentials2)
+    }
 }
 
 pub(super) struct Secrets {
@@ -117,7 +147,8 @@ pub(super) struct Secrets {
 
 impl Secrets {
     fn parse(pat: Zeroizing<String>) -> Result<Self, ProxyError> {
-        let credentials = RegistryCredentials::new(&pat).map_err(|_| ProxyError::Token)?;
+        let credentials =
+            RegistryCredentials::new(&pat).map_err(|_| proxy_error::Token2.build())?;
         Ok(Self { pat, credentials })
     }
 
@@ -129,25 +160,25 @@ impl Secrets {
 pub(super) async fn check_package(
     oci: &OciClient<ReqwestTransport>,
 ) -> Result<(), ProxyIndexError> {
-    check_private_package(oci)
-        .await
-        .map_err(|error| match ProxyIndexError::from_project(&error) {
-            ProxyIndexError::Integrity => ProxyIndexError::Integrity,
-            ProxyIndexError::Isolated | ProxyIndexError::Archive | ProxyIndexError::Unavailable => {
-                ProxyIndexError::Archive
-            }
-        })
+    check_private_package(oci).await.attach().map_err(|error| {
+        match ProxyIndexError::from_project(&error) {
+            ProxyIndexError::Integrity { .. } => proxy_index_error::Integrity2.build(),
+            ProxyIndexError::Isolated { .. }
+            | ProxyIndexError::Archive { .. }
+            | ProxyIndexError::Unavailable { .. } => proxy_index_error::Archive2.build(),
+        }
+    })
 }
 
 pub(super) fn from_pipe() -> Result<Secrets, ProxyError> {
     if io::stdin().is_terminal() {
-        return Err(ProxyError::Terminal);
+        return proxy_error::Terminal2.fail();
     }
     let mut line = Zeroizing::new(String::new());
     io::stdin()
         .read_line(&mut line)
-        .map_err(ProxyError::ReadSecret)?;
-    Secrets::parse(Zeroizing::new(line.trim().to_owned()))
+        .context(proxy_error::ReadSecret2)?;
+    Secrets::parse(Zeroizing::new(line.trim().to_owned())).attach()
 }
 
 fn invalidate(index: &Path) -> io::Result<()> {
@@ -167,22 +198,22 @@ fn logout_result(
     results: impl IntoIterator<Item = Result<(), ProxyError>>,
 ) -> Result<(), ProxyError> {
     Failures::check(results.into_iter().filter_map(Result::err).collect())
-        .map_err(|error| ProxyError::Logout(Box::new(error)))
+        .map_err(|error| error.context(proxy_error::Logout2))
 }
 
 async fn clear_after_logout(index: &Path) -> Result<(), ProxyError> {
     // 先使会话失效，最多等待两秒，让代理释放正在下载的归档锁。
     for _ in 0..10 {
-        if partial::clear(index).map_err(ProxyError::Clear)?.1 == 0 {
+        if partial::clear(index).context(proxy_error::Clear2)?.1 == 0 {
             return Ok(());
         }
         sleep(Duration::from_millis(200)).await;
     }
-    let (_, busy) = partial::clear(index).map_err(ProxyError::Clear)?;
+    let (_, busy) = partial::clear(index).context(proxy_error::Clear2)?;
     if busy == 0 {
         Ok(())
     } else {
-        Err(ProxyError::Busy(busy))
+        proxy_error::Busy2 { value: busy }.fail()
     }
 }
 
@@ -194,28 +225,29 @@ pub async fn authenticate(args: AuthArgs, ctx: &Inputs) -> Result<(), ProxyError
             non_interactive,
         } => (target, *non_interactive),
     };
-    let (repo, registry) = target.resolve()?;
+    let (repo, registry) = target.resolve().context(proxy_error::Cli2)?;
     if matches!(args.command, Auth::Logout(_)) {
-        let deleted = credentials::delete(GHCR, &repo).map_err(ProxyError::DeleteSecret);
-        let index = match directory(&repo) {
+        let deleted = credentials::delete(GHCR, &repo).context(proxy_error::DeleteSecret2);
+        let index = match directory(&repo).attach() {
             Ok(index) => index,
-            Err(error) => return logout_result([deleted, Err(error)]),
+            Err(error) => return logout_result([deleted, Err(error)]).attach(),
         };
-        let revoked = invalidate(&index).map_err(ProxyError::Revoke);
-        let cleared = clear_after_logout(&index).await;
-        logout_result([deleted, revoked, cleared])?;
+        let revoked = invalidate(&index).context(proxy_error::Revoke2);
+        let cleared = clear_after_logout(&index).await.attach();
+        logout_result([deleted, revoked, cleared]).attach()?;
         eprintln!("已注销本机读取凭据并清理残片，未撤销远端 GitHub PAT");
         return Ok(());
     }
-    let index_dir = directory(&repo)?;
+    let index_dir = directory(&repo).attach()?;
     let login = matches!(args.command, Auth::Login(_));
-    let key = ctx.public_key()?.to_owned();
+    let key = ctx.public_key().context(proxy_error::Cli2)?.to_owned();
     let secrets = if login {
         Secrets::parse(Zeroizing::new(
-            prompt_password("请输入本机 GHCR 只读 PAT：").map_err(ProxyError::ReadSecret)?,
-        ))?
+            prompt_password("请输入本机 GHCR 只读 PAT：").context(proxy_error::ReadSecret2)?,
+        ))
+        .attach()?
     } else {
-        stored(&repo, non_interactive)?
+        proxy_secrets(&repo, non_interactive).attach()?
     };
     let oci = create_tokio_reqwest_client(
         &registry,
@@ -224,14 +256,17 @@ pub async fn authenticate(args: AuthArgs, ctx: &Inputs) -> Result<(), ProxyError
         false,
         ctx.transport(),
     )
-    .attach()?;
-    LiveIndex::open(oci, key, None).await?;
+    .context(proxy_error::Oci2)?;
+    LiveIndex::open(oci, key, None)
+        .await
+        .context(proxy_error::Index2)?;
     if login {
-        credentials::save(GHCR, &repo, secrets.pat.as_bytes()).map_err(ProxyError::Credentials)?;
-        if stored(&repo, false)?.pat != secrets.pat {
-            return Err(ProxyError::ReadBack);
+        credentials::save(GHCR, &repo, secrets.pat.as_bytes())
+            .context(proxy_error::Credentials2)?;
+        if proxy_secrets(&repo, false).attach()?.pat != secrets.pat {
+            return proxy_error::ReadBack2.fail();
         }
-        invalidate(&index_dir).map_err(ProxyError::Revoke)?;
+        invalidate(&index_dir).context(proxy_error::Revoke2)?;
     }
     eprintln!("{repo} 的元数据和 GHCR 归档均可读");
     Ok(())
@@ -247,12 +282,20 @@ impl Session {
     pub(super) fn open(index: &Path, port: u16) -> Result<Self, SessionError> {
         // 每次监听成功后生成独立的 256 位口令，防止旧端口的口令被复用。
         let mut secret = [0; 32];
-        SystemRandom::new().fill(&mut secret)?;
+        SystemRandom::new()
+            .fill(&mut secret)
+            .context(session_error::Random2)?;
         let password = URL_SAFE_NO_PAD.encode(secret);
         let path = index.join(format!("local-{port}.netrc"));
-        let mut tmp = NamedTempFile::new_in(index)?;
-        writeln!(tmp, "machine 127.0.0.1 login nixcache password {password}")?;
-        let ino = tmp.persist(&path)?.metadata()?.ino();
+        let mut tmp = NamedTempFile::new_in(index).context(session_error::Io2)?;
+        writeln!(tmp, "machine 127.0.0.1 login nixcache password {password}")
+            .context(session_error::Io2)?;
+        let ino = tmp
+            .persist(&path)
+            .context(session_error::Persist2)?
+            .metadata()
+            .context(session_error::Io2)?
+            .ino();
         let header = format!("Basic {}", STANDARD.encode(format!("nixcache:{password}")));
         Ok(Self { path, header, ino })
     }
@@ -316,13 +359,13 @@ mod tests {
     #[test]
     fn logout_reports_every_failure() {
         let message = logout_result([
-            Err(ProxyError::DeleteSecret(credentials::CredentialError::Io(
-                io::ErrorKind::PermissionDenied.into(),
-            ))),
-            Err(ProxyError::Revoke(io::ErrorKind::PermissionDenied.into())),
-            Err(ProxyError::Clear(
-                io::Error::from(io::ErrorKind::PermissionDenied).into(),
-            )),
+            Err(io::Error::from(io::ErrorKind::PermissionDenied)
+                .context(credential_error::Io2)
+                .context(proxy_error::DeleteSecret2)),
+            Err(io::Error::from(io::ErrorKind::PermissionDenied).context(proxy_error::Revoke2)),
+            Err(io::Error::from(io::ErrorKind::PermissionDenied)
+                .context(partial_error::Io2)
+                .context(proxy_error::Clear2)),
         ])
         .unwrap_err()
         .to_string();

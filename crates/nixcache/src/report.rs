@@ -1,4 +1,7 @@
 //! 本地历史查询。只有聚合后的数值能进入终端、JSON 和离线页面。
+use crate::error::builder_error;
+use error2::prelude::*;
+use nixcache_core::json::json_error;
 mod input;
 mod simulate;
 
@@ -20,52 +23,68 @@ use num_rational::BigRational;
 use num_traits::{CheckedMul, ToPrimitive};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{to_string, to_string_pretty};
-use thiserror::Error;
 use time::{Duration, Time, UtcDateTime};
 
 use crate::{BuilderError, artifact::ArtifactError, inputs::Inputs, options::AuthTokenArgs};
 use simulate::Simulation;
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error2)]
+#[error2(module, vis(pub))]
 pub enum ReportError {
-    #[error("历史报告计数溢出")]
-    CountOverflow,
-    #[error("报告日期超出可表示范围")]
-    DateOverflow,
-    #[error("复用百分比无法表示")]
-    Ratio,
-    #[error("百分比的显示值超出范围")]
-    PercentDigits(#[from] TryFromBigIntError<BigInt>),
-    #[error("保留模拟样本为空或累计量溢出")]
-    Simulation,
-    #[error("需要 SHA-256 十六进制摘要")]
-    InvalidHash,
-    #[error("无效采集时间")]
-    InvalidTime,
-    #[error("探针来源与用途不符")]
-    ProbeSource,
-    #[error("缺少归档摘要或保存大小")]
-    ArchiveFields,
-    #[error("无法读取报告密钥或认证附件")]
-    Artifact(#[from] ArtifactError),
-    #[error("读取报告失败")]
-    Io(#[from] io::Error),
-    #[error("GitHub CLI 退出状态 {0}")]
-    Github(ExitStatus),
-    #[error("报告文件是符号链接")]
-    Symlink,
-    #[error("报告格式无效，{0}")]
-    Json(#[from] JsonError),
-    #[error("观测平台重复")]
-    DuplicateSystem,
-    #[error("同一平台的同一路径有相互冲突的观测")]
-    ConflictingPath(StoreHash),
-    #[error("观测尝试编号 {0} 晚于附件尝试编号 {1}")]
-    FutureAttempt(RunAttempt, RunAttempt),
-    #[error("观测未列出参与平台")]
-    NoPlatforms,
-    #[error("{day} 的上传字节总量超过 u128 范围")]
-    UploadOverflow { day: String },
+    #[error2(display("历史报告计数溢出"))]
+    CountOverflow { backtrace: Backtrace },
+    #[error2(display("报告日期超出可表示范围"))]
+    DateOverflow { backtrace: Backtrace },
+    #[error2(display("复用百分比无法表示"))]
+    Ratio { backtrace: Backtrace },
+    #[error2(display("百分比的显示值超出范围"))]
+    PercentDigits {
+        source: TryFromBigIntError<BigInt>,
+        backtrace: Backtrace,
+    },
+    #[error2(display("保留模拟样本为空或累计量溢出"))]
+    Simulation { backtrace: Backtrace },
+    #[error2(display("需要 SHA-256 十六进制摘要"))]
+    InvalidHash { backtrace: Backtrace },
+    #[error2(display("无效采集时间"))]
+    InvalidTime { backtrace: Backtrace },
+    #[error2(display("探针来源与用途不符"))]
+    ProbeSource { backtrace: Backtrace },
+    #[error2(display("缺少归档摘要或保存大小"))]
+    ArchiveFields { backtrace: Backtrace },
+    #[error2(display("无法读取报告密钥或认证附件"))]
+    Artifact { source: ArtifactError },
+    #[error2(display("读取报告失败"))]
+    Io {
+        source: io::Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("GitHub CLI 退出状态 {value}"))]
+    Github {
+        value: ExitStatus,
+        backtrace: Backtrace,
+    },
+    #[error2(display("报告文件是符号链接"))]
+    Symlink { backtrace: Backtrace },
+    #[error2(display("报告格式无效，{source}"))]
+    Json { source: JsonError },
+    #[error2(display("观测平台重复"))]
+    DuplicateSystem { backtrace: Backtrace },
+    #[error2(display("同一平台的同一路径有相互冲突的观测"))]
+    ConflictingPath {
+        hash: StoreHash,
+        backtrace: Backtrace,
+    },
+    #[error2(display("观测尝试编号 {expected} 晚于附件尝试编号 {actual}"))]
+    FutureAttempt {
+        expected: RunAttempt,
+        actual: RunAttempt,
+        backtrace: Backtrace,
+    },
+    #[error2(display("观测未列出参与平台"))]
+    NoPlatforms { backtrace: Backtrace },
+    #[error2(display("{day} 的上传字节总量超过 u128 范围"))]
+    UploadOverflow { day: String, backtrace: Backtrace },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -142,40 +161,48 @@ impl Display for System {
     }
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error2)]
+#[error2(module, vis(pub))]
 enum Issue {
-    #[error("第 {page} 页附件清单缺失，{source}")]
-    Listing {
-        page: usize,
-        #[source]
-        source: ReportError,
+    #[error2(display("第 {page} 页附件清单缺失，{source}"))]
+    Listing { page: usize, source: ReportError },
+    #[error2(display("{value}缺失，附件无运行编号"))]
+    MissingRun {
+        value: &'static str,
+        backtrace: Backtrace,
     },
-    #[error("{0}缺失，附件无运行编号")]
-    MissingRun(&'static str),
-    #[error("第 {index} 份{label}缺失，{source}")]
+    #[error2(display("第 {index} 份{label}缺失，{source}"))]
     Attachment {
         index: usize,
         label: &'static str,
-        #[source]
         source: ReportError,
     },
-    #[error("{0} 缺少部分平台数据")]
-    Platform(String),
-    #[error("{day} {system} 缺少构建耗时")]
-    Timing { day: String, system: System },
-    #[error("{day} {system} 缺少构建前基线")]
-    Baseline { day: String, system: System },
-    #[error("{0} 上传量仅为下限")]
-    Uploads(String),
-    #[error("{0} 存储盘点不完整")]
-    Inventory(String),
-    #[error("完整观测不足 14 个自然日，暂不评估保留策略")]
-    Insufficient,
-    #[error("{label} 覆盖 {days} / {expected} 天，未观测日期不计为零")]
+    #[error2(display("{value} 缺少部分平台数据"))]
+    Platform { value: String, backtrace: Backtrace },
+    #[error2(display("{day} {system} 缺少构建耗时"))]
+    Timing {
+        day: String,
+        system: System,
+        backtrace: Backtrace,
+    },
+    #[error2(display("{day} {system} 缺少构建前基线"))]
+    Baseline {
+        day: String,
+        system: System,
+        backtrace: Backtrace,
+    },
+    #[error2(display("{value} 上传量仅为下限"))]
+    Uploads { value: String, backtrace: Backtrace },
+    #[error2(display("{value} 存储盘点不完整"))]
+    Inventory { value: String, backtrace: Backtrace },
+    #[error2(display("完整观测不足 14 个自然日，暂不评估保留策略"))]
+    Insufficient { backtrace: Backtrace },
+    #[error2(display("{label} 覆盖 {days} / {expected} 天，未观测日期不计为零"))]
     Coverage {
         label: &'static str,
         days: usize,
         expected: u16,
+        backtrace: Backtrace,
     },
 }
 
@@ -214,7 +241,7 @@ fn check_hash(hash: String) -> Result<String, ReportError> {
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
     {
-        return Err(ReportError::InvalidHash);
+        return report_error::InvalidHash2.fail();
     }
     Ok(hash)
 }
@@ -222,13 +249,13 @@ fn check_hash(hash: String) -> Result<String, ReportError> {
 impl TryFrom<String> for InputHash {
     type Error = ReportError;
     fn try_from(hash: String) -> Result<Self, Self::Error> {
-        check_hash(hash).map(Self)
+        check_hash(hash).attach().map(Self)
     }
 }
 impl TryFrom<String> for BaselineHash {
     type Error = ReportError;
     fn try_from(hash: String) -> Result<Self, Self::Error> {
-        check_hash(hash).map(Self)
+        check_hash(hash).attach().map(Self)
     }
 }
 
@@ -292,31 +319,31 @@ struct Counts {
 impl Counts {
     fn add(&mut self, item: &Item, n: u128) -> Result<(), ReportError> {
         let add = |total: &mut u128| {
-            *total = total.checked_add(n).ok_or(ReportError::CountOverflow)?;
+            *total = total.checked_add(n).context(report_error::CountOverflow2)?;
             Ok::<_, ReportError>(())
         };
-        add(&mut self.needed)?;
+        add(&mut self.needed).attach()?;
         if item.covered {
-            add(&mut self.covered)?;
+            add(&mut self.covered).attach()?;
         }
         match item.source {
             Source::Local | Source::Probe => return Ok(()),
-            Source::Missing => return add(&mut self.missing),
+            Source::Missing => return add(&mut self.missing).attach(),
             Source::Private | Source::CrossRunner | Source::Rerun => {
-                add(&mut self.private)?;
-                add(&mut self.cached)?;
+                add(&mut self.private).attach()?;
+                add(&mut self.cached).attach()?;
                 if item.source == Source::CrossRunner {
-                    add(&mut self.cross_runner)?;
+                    add(&mut self.cross_runner).attach()?;
                 }
                 if item.source == Source::Rerun {
-                    add(&mut self.rerun)?;
+                    add(&mut self.rerun).attach()?;
                 }
             }
-            Source::Built => add(&mut self.built)?,
-            Source::Other => add(&mut self.cached)?,
-            Source::Unknown => add(&mut self.unknown)?,
+            Source::Built => add(&mut self.built).attach()?,
+            Source::Other => add(&mut self.cached).attach()?,
+            Source::Unknown => add(&mut self.unknown).attach()?,
         }
-        add(&mut self.added)
+        add(&mut self.added).attach()
     }
 }
 
@@ -336,18 +363,18 @@ fn ratio(n: u128, d: u128) -> Result<Option<Rate>, ReportError> {
     let fraction = BigRational::new(BigInt::from(n), BigInt::from(d.get()));
     let percent = fraction
         .checked_mul(&BigRational::from_integer(100.into()))
-        .ok_or(ReportError::Ratio)?;
+        .context(report_error::Ratio2)?;
     let scaled = percent
         .checked_mul(&BigRational::from_integer(10.into()))
-        .ok_or(ReportError::Ratio)?;
-    let whole = u128::try_from(scaled.to_integer())?;
+        .context(report_error::Ratio2)?;
+    let whole = u128::try_from(scaled.to_integer()).context(report_error::PercentDigits2)?;
     let half = BigRational::new(1.into(), 2.into());
     let tenths = if scaled.fract() == half && whole.is_multiple_of(2) {
         whole
     } else {
-        u128::try_from(scaled.round().to_integer())?
+        u128::try_from(scaled.round().to_integer()).context(report_error::PercentDigits2)?
     };
-    let value = percent.to_f64().ok_or(ReportError::Ratio)?;
+    let value = percent.to_f64().context(report_error::Ratio2)?;
     Ok(Some(Rate { value, tenths }))
 }
 
@@ -363,9 +390,9 @@ impl TryFrom<Counts> for Rates {
     type Error = ReportError;
     fn try_from(c: Counts) -> Result<Self, Self::Error> {
         Ok(Self {
-            coverage: ratio(c.covered, c.needed)?,
-            private: ratio(c.private, c.added)?,
-            all: ratio(c.cached, c.added)?,
+            coverage: ratio(c.covered, c.needed).attach()?,
+            private: ratio(c.private, c.added).attach()?,
+            all: ratio(c.cached, c.added).attach()?,
             counts: c,
         })
     }
@@ -415,7 +442,10 @@ fn number<T: Ord + Clone>(
     key: &Option<T>,
 ) -> Result<Option<usize>, ReportError> {
     let Some(key) = key else { return Ok(None) };
-    let next = map.len().checked_add(1).ok_or(ReportError::CountOverflow)?;
+    let next = map
+        .len()
+        .checked_add(1)
+        .context(report_error::CountOverflow2)?;
     Ok(Some(*map.entry(key.clone()).or_insert(next)))
 }
 
@@ -429,7 +459,7 @@ fn group(
     attempt: RunAttempt,
 ) -> Result<(), ReportError> {
     if !obs.missing.is_empty() {
-        issues.push(Issue::Platform(day.into()));
+        issues.push(issue::Platform2 { value: day }.build());
     }
     for platform in &obs.platforms {
         let system = platform.system;
@@ -444,7 +474,7 @@ fn group(
                 let rank = values
                     .len()
                     .checked_mul(p)
-                    .ok_or(ReportError::CountOverflow)?
+                    .context(report_error::CountOverflow2)?
                     .div_ceil(100);
                 Ok(rank
                     .checked_sub(1)
@@ -457,22 +487,19 @@ fn group(
                 purpose: obs.purpose,
                 run,
                 attempt: platform.attempt,
-                input_group: number(&mut samples.inputs, &platform.input)?,
-                cache_group: number(&mut samples.states, &platform.baseline)?,
+                input_group: number(&mut samples.inputs, &platform.input).attach()?,
+                cache_group: number(&mut samples.states, &platform.baseline).attach()?,
                 build_ms: t.build_ms,
                 finish_ms: t.finish_ms,
                 upload_bytes: t.upload_bytes,
                 overlap_ms: t.overlap_ms,
-                latency_p50_ms: percentile(50)?,
-                latency_p99_ms: percentile(99)?,
+                latency_p50_ms: percentile(50).attach()?,
+                latency_p99_ms: percentile(99).attach()?,
                 known: values.len(),
                 unknown: t.unknown,
             });
         } else {
-            issues.push(Issue::Timing {
-                day: day.into(),
-                system,
-            });
+            issues.push(issue::Timing2 { day, system }.build());
         }
         let mut missing = false;
         for p in platform.paths.iter() {
@@ -484,16 +511,13 @@ fn group(
                 for label in [Group::One(system), Group::All] {
                     let (paths, bytes) =
                         groups.entry((day.to_owned(), label, purpose)).or_default();
-                    paths.add(p, 1)?;
-                    bytes.add(p, u128::from(p.bytes.get()))?;
+                    paths.add(p, 1).attach()?;
+                    bytes.add(p, u128::from(p.bytes.get())).attach()?;
                 }
             }
         }
         if missing {
-            issues.push(Issue::Baseline {
-                day: day.into(),
-                system,
-            });
+            issues.push(issue::Baseline2 { day, system }.build());
         }
     }
     Ok(())
@@ -504,7 +528,7 @@ const BEIJING: Duration = Duration::hours(8);
 fn local_day(at: UtcDateTime) -> Result<String, ReportError> {
     Ok(at
         .checked_add(BEIJING)
-        .ok_or(ReportError::DateOverflow)?
+        .context(report_error::DateOverflow2)?
         .date()
         .to_string())
 }
@@ -565,33 +589,33 @@ fn summarize(
         if at < since || at > now {
             continue;
         }
-        let day = local_day(at)?;
+        let day = local_day(at).attach()?;
         let next = runs
             .len()
             .checked_add(1)
-            .ok_or(ReportError::CountOverflow)?;
+            .context(report_error::CountOverflow2)?;
         let run = *runs.entry(run).or_insert(next);
         match record {
             Record::Uploads { bytes, complete } => {
                 if !complete {
-                    issues.push(Issue::Uploads(day.clone()));
+                    issues.push(issue::Uploads2 { value: day.clone() }.build());
                 }
                 let item = uploads.entry(day.clone()).or_insert(Daily {
                     day,
                     bytes: 0,
                     complete: true,
                 });
-                item.bytes =
-                    item.bytes
-                        .checked_add(bytes)
-                        .ok_or_else(|| ReportError::UploadOverflow {
-                            day: item.day.clone(),
-                        })?;
+                item.bytes = item.bytes.checked_add(bytes).ok_or_else(|| {
+                    report_error::UploadOverflow2 {
+                        day: item.day.clone(),
+                    }
+                    .build()
+                })?;
                 item.complete &= complete;
             }
             Record::Inventory { bytes, complete } => {
                 if !complete {
-                    issues.push(Issue::Inventory(day.clone()));
+                    issues.push(issue::Inventory2 { value: day.clone() }.build());
                 }
                 inventory.insert(
                     day.clone(),
@@ -611,13 +635,16 @@ fn summarize(
                     &mut samples,
                     run,
                     attempt,
-                )?;
+                )
+                .attach()?;
                 observations.push((at, obs));
             }
         }
     }
     let retention = match kind {
-        Kind::Overview | Kind::Retention => simulate::compare(&observations, &mut issues)?,
+        Kind::Overview | Kind::Retention => {
+            simulate::compare(&observations, &mut issues).attach()?
+        }
         Kind::Reuse | Kind::Uploads => Vec::new(),
     };
     let reuse = groups
@@ -627,14 +654,15 @@ fn summarize(
                 day,
                 platform,
                 purpose,
-                paths: paths.try_into()?,
-                bytes: bytes.try_into()?,
+                paths: paths.try_into().attach()?,
+                bytes: bytes.try_into().attach()?,
             })
         })
-        .collect::<Result<Vec<_>, ReportError>>()?;
+        .collect::<Result<Vec<_>, ReportError>>()
+        .attach()?;
     Ok(Report {
-        start: local_day(since)?,
-        end: local_day(now)?,
+        start: local_day(since).attach()?,
+        end: local_day(now).attach()?,
         reuse,
         retention,
         uploads: uploads.into_values().collect(),
@@ -650,30 +678,46 @@ fn percent(value: Option<Rate>) -> String {
 
 fn print_rows<T: Serialize>(rows: &[T], label: &str) -> Result<(), BuilderError> {
     for row in rows {
-        println!("{label}  {}", to_string(row)?);
+        println!(
+            "{label}  {}",
+            to_string(row)
+                .context(json_error::Encode2)
+                .context(builder_error::Json2)?
+        );
     }
     Ok(())
 }
 
 pub async fn run(args: ReportArgs, ctx: &Inputs) -> Result<(), BuilderError> {
     let now = UtcDateTime::now();
-    let days_back = args.days.checked_sub(1).ok_or(ReportError::DateOverflow)?;
+    let days_back = args
+        .days
+        .checked_sub(1)
+        .context(report_error::DateOverflow2)
+        .context(builder_error::Report2)?;
     let since = now
         .checked_add(BEIJING)
         .map(|at| at.replace_time(Time::MIDNIGHT))
         .and_then(|at| at.checked_sub(Duration::days(i64::from(days_back))))
         .and_then(|at| at.checked_sub(BEIJING))
-        .ok_or(ReportError::DateOverflow)?;
+        .context(report_error::DateOverflow2)
+        .context(builder_error::Report2)?;
     let mut issues = Vec::new();
-    let rows = input::actions(&args, since, &mut issues, ctx).await?;
-    let mut report = summarize(rows, args.kind, since, now, issues)?;
+    let rows = input::actions(&args, since, &mut issues, ctx)
+        .await
+        .attach()?;
+    let mut report =
+        summarize(rows, args.kind, since, now, issues).context(builder_error::Report2)?;
     let mut check = |label: &'static str, days: usize| {
         if days < usize::from(args.days) {
-            report.issues.push(Issue::Coverage {
-                label,
-                days,
-                expected: args.days,
-            });
+            report.issues.push(
+                issue::Coverage2 {
+                    label,
+                    days,
+                    expected: args.days,
+                }
+                .build(),
+            );
         }
     };
     if matches!(args.kind, Kind::Overview | Kind::Uploads) {
@@ -692,14 +736,23 @@ pub async fn run(args: ReportArgs, ctx: &Inputs) -> Result<(), BuilderError> {
         );
     }
     if let Some(path) = args.html {
-        let safe = to_string(&report)?.replace('<', "\\u003c");
+        let safe = to_string(&report)
+            .context(json_error::Encode2)
+            .context(builder_error::Json2)?
+            .replace('<', "\\u003c");
         fs::write(
             path,
             include_str!("report/dashboard.html").replace("__DATA__", &safe),
-        )?;
+        )
+        .context(builder_error::Io2)?;
     }
     if args.json {
-        println!("{}", to_string_pretty(&report)?);
+        println!(
+            "{}",
+            to_string_pretty(&report)
+                .context(json_error::Encode2)
+                .context(builder_error::Json2)?
+        );
     } else {
         println!("缓存统计  {} 至 {}（北京时间）", report.start, report.end);
         for item in &report.reuse {
@@ -708,8 +761,12 @@ pub async fn run(args: ReportArgs, ctx: &Inputs) -> Result<(), BuilderError> {
             println!(
                 "{} {} {}  覆盖 {} / {}  私有复用 {} / {}  全部复用 {} / {}（路径数 / NAR 大小）  同轮跨机 {}  重跑 {}",
                 item.day,
-                to_string(&item.platform)?,
-                to_string(&item.purpose)?,
+                to_string(&item.platform)
+                    .context(json_error::Encode2)
+                    .context(builder_error::Json2)?,
+                to_string(&item.purpose)
+                    .context(json_error::Encode2)
+                    .context(builder_error::Json2)?,
                 percent(c.coverage),
                 percent(b.coverage),
                 percent(c.private),
@@ -720,10 +777,10 @@ pub async fn run(args: ReportArgs, ctx: &Inputs) -> Result<(), BuilderError> {
                 c.counts.rerun
             );
         }
-        print_rows(&report.uploads, "上传")?;
-        print_rows(&report.inventory, "存储")?;
-        print_rows(&report.timing, "平台样本（null 表示未知）")?;
-        print_rows(&report.retention, "保留模拟")?;
+        print_rows(&report.uploads, "上传").attach()?;
+        print_rows(&report.inventory, "存储").attach()?;
+        print_rows(&report.timing, "平台样本（null 表示未知）").attach()?;
+        print_rows(&report.retention, "保留模拟").attach()?;
         for issue in &report.issues {
             eprintln!("警告  {issue}");
         }

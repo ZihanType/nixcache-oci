@@ -651,9 +651,9 @@ def check_observations(error, *paths, expected=None, actual=None):
         assert "expected" not in error and "actual" not in error
     else:
         assert (error["expected"], error["actual"]) == (expected, actual)
-    assert error["observations"] == [
-        dict(path=path, expected=expected, actual=actual) for path in error["paths"]
-    ]
+    for row, path in zip(error["observations"], error["paths"], strict=True):
+        assert ".rs:" in row["trace"]
+        assert row == dict(path=path, expected=expected, actual=actual, trace=row["trace"])
 
 
 def check_corrupt_archive(error, path, archive):

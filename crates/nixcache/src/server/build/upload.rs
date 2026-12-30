@@ -1,6 +1,9 @@
 //! 只准备不可变候选。生产入口和账本由汇总各平台回执的独立作业提交。
 use crate::nix::diagnostic::{Decision, Stage};
+use crate::nix::official::lookup_error;
 use crate::server::ServerCause;
+use crate::server::error::build_error;
+use crate::server::error::proxy_error;
 use error2::prelude::*;
 use nixcache_core::Repository;
 use std::{
@@ -16,9 +19,7 @@ use nixcache_ghcr::{OciClient, ReqwestTransport};
 use reqwest::{Client, StatusCode};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
-use super::{
-    super::live::Evidence, AppState, BuildError, Inputs, LiveIndex, ProxyError, graph::Role,
-};
+use super::{super::live::Evidence, AppState, Inputs, LiveIndex, ProxyError, graph::Role};
 use crate::{
     init::check_scheduling,
     nix::{
@@ -108,24 +109,31 @@ impl Uploader {
     ) -> Result<Self, ProxyError> {
         let signing_key = signing
             .resolve_signing_key_file()
-            .ok_or(BuildError::SigningKey)?;
-        let key = ctx.public_key()?;
+            .context(build_error::SigningKey2)
+            .context(proxy_error::Build2)?;
+        let key = ctx.public_key().context(proxy_error::Cli2)?;
         let index = state.index.live.clone();
         let oci = state.oci_client.clone();
         if key != &index.key || &id.repo != oci.repo() {
-            return Err(BuildError::ForeignTarget.into());
+            return Err(build_error::ForeignTarget2
+                .build()
+                .context(proxy_error::Build2));
         }
         let (Some(name), Some(os), Some(arch)) = (
             ctx.runner_name.as_deref(),
             ctx.runner_os.as_deref(),
             ctx.runner_arch.as_deref(),
         ) else {
-            return Err(BuildError::MissingRunner.into());
+            return Err(build_error::MissingRunner2
+                .build()
+                .context(proxy_error::Build2));
         };
         if [name, os, arch].iter().any(|part| {
             part.trim().is_empty() || part.trim() != *part || part.contains(char::is_control)
         }) {
-            return Err(BuildError::MissingRunner.into());
+            return Err(build_error::MissingRunner2
+                .build()
+                .context(proxy_error::Build2));
         }
         let origin = OriginMetadata {
             run_id: id.run_id,
@@ -133,13 +141,21 @@ impl Uploader {
             runner_id: BuildIdentity::input_hash(format!("{os}\0{arch}\0{name}").as_bytes())
                 .as_str()
                 .try_into()
-                .attach()?,
-            job_id: ctx.job.clone().ok_or(BuildError::MissingIdentity)?,
+                .context(proxy_error::Input2)?,
+            job_id: ctx
+                .job
+                .clone()
+                .context(build_error::MissingIdentity2)
+                .context(proxy_error::Build2)?,
         };
-        check_scheduling(&oci).await?;
-        let signer = PathSigner::load(&signing_key).await?;
+        check_scheduling(&oci)
+            .await
+            .context(proxy_error::Project2)?;
+        let signer = PathSigner::load(&signing_key)
+            .await
+            .context(proxy_error::Project2)?;
         if signer.public_key() != &index.key {
-            return Err(BuildError::WrongKey.into());
+            return Err(build_error::WrongKey2.build().context(proxy_error::Build2));
         }
         Ok(Self {
             repo: id.repo.clone(),
@@ -175,7 +191,7 @@ impl Uploader {
             Reject
         };
         let reject = |reason| refuse(Cause::evidence(reason));
-        let expected = content(item).map_err(|error| refuse(Cause::evidence_error(&error)))?;
+        let expected = content(item);
         let hash = item.store_hash().clone();
         let evidence = self.index.evidence(&hash).map_err(|error| {
             let decision = if matches!(phase, ExportPhase::Background) {
@@ -228,7 +244,7 @@ impl Uploader {
         } else if let Some(proof) = official::local(item, &expected) {
             Some(proof)
         } else if role == Role::Sibling && official::claims_official(item) {
-            return Err(refuse(Cause::official(LookupError::Signature)));
+            return Err(refuse(Cause::official(lookup_error::Signature2.build())));
         } else if matches!(phase, ExportPhase::Final) {
             if item.is_ignored() {
                 return Err(reject(ServerCause::IgnoredDerivation));
@@ -237,13 +253,16 @@ impl Uploader {
                 .official
                 .as_ref()
                 .ok_or_else(|| reject(ServerCause::OfficialClient))?;
-            match official::required(client, &hash).await {
+            match official::required(client, &hash).await.attach() {
                 Ok(proof) => {
                     queried = true;
                     Some(proof)
                 }
                 // 同派生且有真实引用的其他输出仅在官方明确缺失时可转入私有上传。
-                Err(LookupError::Http(StatusCode::NOT_FOUND)) if role == Role::Sibling => None,
+                Err(LookupError::Http {
+                    status: StatusCode::NOT_FOUND,
+                    ..
+                }) if role == Role::Sibling => None,
                 Err(error) => return Err(refuse(Cause::official(error))),
             }
         } else {

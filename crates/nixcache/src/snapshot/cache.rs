@@ -1,4 +1,5 @@
 //! 只给本次验收的 Nix 子进程提供授权路径。这个回环服务没有生产索引、刷新或透传入口。
+use crate::workflow::workflow_error;
 use error2::prelude::*;
 use nixcache_core::widen;
 use nixcache_ghcr::error::oci_error;
@@ -30,7 +31,6 @@ use nixcache_ghcr::{ContentDigest, OciClient, OciError, ReqwestTransport};
 use reqwest::{Client, redirect::Policy};
 use ring::digest::{Context, SHA256};
 use tempfile::{TempDir, tempdir};
-use thiserror::Error;
 use tokio::{fs::File, io::AsyncWriteExt, net::TcpListener, sync::OnceCell};
 use tokio_util::io::ReaderStream;
 
@@ -39,28 +39,34 @@ use crate::{nix::official, round::VERIFY_CONCURRENCY, verification::verify};
 
 fn http() -> SnapshotResult<Client> {
     // 只连接官方来源，停滞 30 秒按临时读取失败处理。
-    Ok(Client::builder()
+    Client::builder()
         .redirect(Policy::none())
         .read_timeout(Duration::from_secs(30))
-        .build()?)
+        .build()
+        .map_err(reqwest::Error::without_url)
+        .context(workflow_error::Official2)
 }
 
 pub(crate) async fn official_archives(
     required: &BTreeSet<StoreHash>,
 ) -> SnapshotResult<BTreeMap<StoreHash, String>> {
-    let client = &http()?;
-    let base = &official::origin().ok_or(WorkflowError::OfficialOrigin)?;
+    let client = &http().attach()?;
+    let base = &official::origin().context(workflow_error::OfficialOrigin2)?;
     // 同收尾的八路并发，只查完整验收中有官方签名且不在私有索引的路径。
-    fetch_archives(client, base, required).await
+    fetch_archives(client, base, required).await.attach()
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub struct LookupFailures(BTreeMap<StoreHash, official::LookupError>);
 
 impl fmt::Display for LookupFailures {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (hash, error) in &self.0 {
-            writeln!(f, "核对官方归档 {hash} 失败，{error}")?;
+            writeln!(
+                f,
+                "核对官方归档 {hash} 失败，{}",
+                error.backtrace().error_message()
+            )?;
         }
         Ok(())
     }
@@ -72,7 +78,7 @@ async fn fetch_archives(
     required: &BTreeSet<StoreHash>,
 ) -> SnapshotResult<BTreeMap<StoreHash, String>> {
     let mut reads = stream::iter(required)
-        .map(|hash| async move { (hash, official::lookup(client, base, hash).await) })
+        .map(|hash| async move { (hash, official::lookup(client, base, hash).await.attach()) })
         .buffer_unordered(VERIFY_CONCURRENCY);
     let mut result = BTreeMap::new();
     let mut failures = BTreeMap::new();
@@ -87,40 +93,46 @@ async fn fetch_archives(
         }
     }
     if !failures.is_empty() {
-        return Err(LookupFailures(failures).into());
+        return Err(LookupFailures(failures).context(workflow_error::OfficialArchive2));
     }
     Ok(result)
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error2)]
+#[error2(module, vis(pub))]
 enum RecoveryError {
-    #[error("验收代理转发的字节总数溢出")]
-    ProxyBytes,
-    #[error("官方归档 {path} 下载失败，{source}")]
+    #[error2(display("验收代理转发的字节总数溢出"))]
+    ProxyBytes { backtrace: Backtrace },
+    #[error2(display("官方归档 {path} 下载失败，{source}"))]
     Official {
         path: String,
         source: Arc<OfficialBodyError>,
+        backtrace: Backtrace,
     },
-    #[error("共享归档 {digest} 本地读写失败，{source}")]
+    #[error2(display("共享归档 {digest} 本地读写失败，{source}"))]
     File {
         digest: NarDigest,
         source: Arc<io::Error>,
+        backtrace: Backtrace,
     },
 }
 
 /// 验收代理不能把错误细节交给 HTTP 调用方。连同引发的恢复失败一起交付加密诊断。
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub struct RecoveryFailures {
     failures: Vec<RecoveryError>,
-    #[source]
     source: Box<WorkflowError>,
 }
 
 impl fmt::Display for RecoveryFailures {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "从空缓存恢复失败，{}", self.source)?;
+        writeln!(
+            f,
+            "从空缓存恢复失败，{}",
+            self.source.backtrace().error_message()
+        )?;
         for cause in &self.failures {
-            writeln!(f, "{cause}")?;
+            writeln!(f, "{}", cause.backtrace().error_message())?;
         }
         Ok(())
     }
@@ -158,10 +170,9 @@ impl Cache {
         self.recovery
             .lock()
             .expect("验收诊断锁")
-            .push(RecoveryError::File {
+            .push(source.clone().context(recovery_error::File2 {
                 digest: digest.clone(),
-                source: source.clone(),
-            });
+            }));
         source
     }
 
@@ -170,10 +181,7 @@ impl Cache {
         self.recovery
             .lock()
             .expect("验收诊断锁")
-            .push(RecoveryError::Official {
-                path,
-                source: source.clone(),
-            });
+            .push(source.clone().context(recovery_error::Official2 { path }));
         source
     }
 
@@ -265,61 +273,93 @@ async fn archive(
     ))
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error2)]
+#[error2(module, vis(pub))]
 enum OfficialBodyError {
-    #[error("官方归档实际长度超出范围")]
-    Overflow,
-    #[error("官方归档来源不可用")]
-    Origin,
-    #[error("请求官方归档失败")]
-    Request(#[source] reqwest::Error),
-    #[error("官方归档缺少大小")]
-    MissingSize,
-    #[error("官方归档缺少文件摘要")]
-    MissingDigest,
-    #[error("官方归档文件摘要无效")]
-    InvalidDigest,
-    #[error("官方归档响应状态异常，收到 {0}")]
-    Status(StatusCode),
-    #[error("官方归档声明的大小不符，预期 {expected} 字节，实际 {actual} 字节")]
-    ContentLength { expected: u64, actual: u64 },
-    #[error("读取官方归档正文失败")]
-    Read(#[source] reqwest::Error),
-    #[error("官方归档过长，预期 {expected} 字节，已收到 {actual} 字节")]
-    Long { expected: u64, actual: u64 },
-    #[error("官方归档过短，预期 {expected} 字节，收到 {actual} 字节")]
-    Short { expected: u64, actual: u64 },
-    #[error("编码官方归档摘要失败")]
-    DigestEncoding,
-    #[error("官方归档摘要不符，预期 {expected}，实际 {actual}")]
-    DigestMismatch { expected: String, actual: String },
+    #[error2(display("官方归档实际长度超出范围"))]
+    Overflow { backtrace: Backtrace },
+    #[error2(display("官方归档来源不可用"))]
+    Origin { backtrace: Backtrace },
+    #[error2(display("请求官方归档失败"))]
+    Request {
+        source: reqwest::Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("官方归档缺少大小"))]
+    MissingSize { backtrace: Backtrace },
+    #[error2(display("官方归档缺少文件摘要"))]
+    MissingDigest { backtrace: Backtrace },
+    #[error2(display("官方归档响应状态异常，收到 {status}"))]
+    Status {
+        status: StatusCode,
+        backtrace: Backtrace,
+    },
+    #[error2(display("官方归档声明的大小不符，预期 {expected} 字节，实际 {actual} 字节"))]
+    ContentLength {
+        expected: u64,
+        actual: u64,
+        backtrace: Backtrace,
+    },
+    #[error2(display("读取官方归档正文失败"))]
+    Read {
+        source: reqwest::Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("官方归档过长，预期 {expected} 字节，已收到 {actual} 字节"))]
+    Long {
+        expected: u64,
+        actual: u64,
+        backtrace: Backtrace,
+    },
+    #[error2(display("官方归档过短，预期 {expected} 字节，收到 {actual} 字节"))]
+    Short {
+        expected: u64,
+        actual: u64,
+        backtrace: Backtrace,
+    },
+    #[error2(display("编码官方归档摘要失败"))]
+    DigestEncoding { backtrace: Backtrace },
+    #[error2(display("官方归档摘要不符，预期 {expected}，实际 {actual}"))]
+    DigestMismatch {
+        expected: String,
+        actual: String,
+        backtrace: Backtrace,
+    },
 }
 
 // 只按冻结的文件名获取正文。压缩表示由冻结的 FileHash 校验，原始内容另由 Nix 验签。
 async fn official_body(cache: Arc<Cache>, info: &NarInfo) -> Result<Body, OfficialBodyError> {
-    let base = official::origin().ok_or(OfficialBodyError::Origin)?;
-    let size = info.file_size.ok_or(OfficialBodyError::MissingSize)?.get();
-    let hash = info
+    let base = official::origin().context(official_body_error::Origin2)?;
+    let size = info
+        .file_size
+        .context(official_body_error::MissingSize2)?
+        .get();
+    let expected = info
         .file_hash
-        .as_deref()
-        .ok_or(OfficialBodyError::MissingDigest)?;
-    let expected = nix32(hash).ok_or(OfficialBodyError::InvalidDigest)?;
+        .as_ref()
+        .context(official_body_error::MissingDigest2)?
+        .nix32()
+        .to_owned();
     let response = cache
         .http
         .get(format!("{base}/{}", info.url()))
         .send()
         .await
-        .map_err(|error| OfficialBodyError::Request(error.without_url()))?;
+        .map_err(|error| error.without_url().context(official_body_error::Request2))?;
     if response.status() != StatusCode::OK {
-        return Err(OfficialBodyError::Status(response.status()));
+        return official_body_error::Status2 {
+            status: response.status(),
+        }
+        .fail();
     }
     if let Some(actual) = response.content_length()
         && actual != size
     {
-        return Err(OfficialBodyError::ContentLength {
+        return official_body_error::ContentLength2 {
             expected: size,
             actual,
-        });
+        }
+        .fail();
     }
     let recovery = cache.clone();
     let path = info.store_path.to_string();
@@ -344,30 +384,34 @@ fn official_stream(
             if let Some(bytes) = stream
                 .try_next()
                 .await
-                .map_err(|error| OfficialBodyError::Read(error.without_url()))?
+                .map_err(|error| error.without_url().context(official_body_error::Read2))?
             {
                 let n = widen(bytes.len());
-                let next = received.checked_add(n).ok_or(OfficialBodyError::Overflow)?;
+                let next = received
+                    .checked_add(n)
+                    .context(official_body_error::Overflow2)?;
                 if next > size {
-                    return Err(OfficialBodyError::Long {
+                    return official_body_error::Long2 {
                         expected: size,
                         actual: next,
-                    });
+                    }
+                    .fail();
                 }
                 sha.update(&bytes);
                 progress(n);
                 Ok(Some((bytes, (stream, next, sha, expected, progress))))
             } else {
                 if received != size {
-                    return Err(OfficialBodyError::Short {
+                    return official_body_error::Short2 {
                         expected: size,
                         actual: received,
-                    });
+                    }
+                    .fail();
                 }
                 let actual = nix32(&format!("sha256-{}", STANDARD.encode(sha.finish())))
-                    .ok_or(OfficialBodyError::DigestEncoding)?;
+                    .context(official_body_error::DigestEncoding2)?;
                 if actual != expected {
-                    return Err(OfficialBodyError::DigestMismatch { expected, actual });
+                    return official_body_error::DigestMismatch2 { expected, actual }.fail();
                 }
                 Ok(None)
             }
@@ -388,15 +432,15 @@ fn create(
         failures: Mutex::default(),
         recovery: Mutex::default(),
         shared: HashMap::new(),
-        dir: tempdir()?,
-        http: http()?,
+        dir: tempdir().context(workflow_error::Io2)?,
+        http: http().attach()?,
         official: HashMap::new(),
     };
     for (hash, info) in official {
         let mut fields = (*info.meta).clone();
         // 官方与私有下载地址互斥，避免同名归档误转发。
         fields.nar_basename = format!("official-{hash}.nar");
-        let local = NarInfoMeta::try_from(fields).attach()?;
+        let local = NarInfoMeta::try_from(fields).context(workflow_error::Core2)?;
         cache
             .info
             .insert(format!("{hash}.narinfo"), local.render(info.nar_size));
@@ -406,8 +450,13 @@ fn create(
 }
 
 async fn listen(cache: Cache) -> SnapshotResult<(TcpListener, String, Router, Arc<Cache>)> {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let from = format!("http://{}", listener.local_addr()?);
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .context(workflow_error::Io2)?;
+    let from = format!(
+        "http://{}",
+        listener.local_addr().context(workflow_error::Io2)?
+    );
     let cache = Arc::new(cache);
     let router = Router::new()
         .route(
@@ -430,7 +479,7 @@ pub(super) async fn recover(
     mut failed: impl FnMut(&NarDigest, DownloadFailure),
 ) -> SnapshotResult<()> {
     let submissions = &acceptance.submissions;
-    let mut cache = create(official, oci)?;
+    let mut cache = create(official, oci).attach()?;
     let mut seen = HashSet::new();
     for submission in submissions {
         let capture = &submission.capture;
@@ -442,7 +491,7 @@ pub(super) async fn recover(
             let hash = path.hash().clone();
             let Some(entry) = acceptance.prepared.selected().get(&hash) else {
                 if !cache.info.contains_key(&format!("{hash}.narinfo")) {
-                    return Err(WorkflowError::MissingArchive);
+                    return workflow_error::MissingArchive2.fail();
                 }
                 continue;
             };
@@ -457,22 +506,26 @@ pub(super) async fn recover(
                 .insert(entry.nar_basename().to_owned(), entry.nar_digest.clone());
         }
     }
-    let (listener, from, router, cache) = listen(cache).await?;
+    let (listener, from, router, cache) = listen(cache).await.attach()?;
     let copy = async {
         let mut probe_ms = 0u128;
         let mut runtime_ms = 0u128;
         for submission in submissions {
             let start = Instant::now();
-            verify(submission, &from, key, true).await?;
+            verify(submission, &from, key, true)
+                .await
+                .context(workflow_error::Builder2)?;
             probe_ms = probe_ms
                 .checked_add(start.elapsed().as_millis())
-                .ok_or(WorkflowError::StatisticsOverflow)?;
+                .context(workflow_error::StatisticsOverflow2)?;
             if full && !submission.capture.roots.is_empty() {
                 let start = Instant::now();
-                verify(submission, &from, key, false).await?;
+                verify(submission, &from, key, false)
+                    .await
+                    .context(workflow_error::Builder2)?;
                 runtime_ms = runtime_ms
                     .checked_add(start.elapsed().as_millis())
-                    .ok_or(WorkflowError::StatisticsOverflow)?;
+                    .context(workflow_error::StatisticsOverflow2)?;
             }
         }
         stats.timing.probe_ms = probe_ms;
@@ -480,7 +533,7 @@ pub(super) async fn recover(
         Ok(())
     };
     let result = tokio::select! {
-        _ = serve(listener, router) => Err(WorkflowError::Interrupted),
+        _ = serve(listener, router) => workflow_error::Interrupted2.fail(),
         result = copy => result,
     };
     let result = if cache.overflow.load(Ordering::Relaxed) {
@@ -489,9 +542,11 @@ pub(super) async fn recover(
                 .recovery
                 .lock()
                 .expect("验收诊断锁")
-                .push(RecoveryError::ProxyBytes);
+                .push(recovery_error::ProxyBytes2.build());
         }
-        result.and(Err(WorkflowError::StatisticsOverflow))
+        result
+            .and(workflow_error::StatisticsOverflow2.fail())
+            .attach()
     } else {
         stats.timing.proxy_bytes = cache.bytes.load(Ordering::Relaxed);
         result
@@ -513,9 +568,17 @@ pub(super) async fn recover(
             failures,
             source: Box::new(source),
         }
-        .into());
+        .context(workflow_error::Recovery2));
     }
     Ok(())
+}
+
+impl std::error::Error for LookupFailures {}
+
+impl std::error::Error for RecoveryFailures {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
 }
 
 #[cfg(test)]
@@ -537,12 +600,21 @@ mod tests {
             StoreHash::parse(&"2".repeat(32)).unwrap(),
         ]);
         let result = fetch_archives(&http().unwrap(), &server.uri(), &hashes).await;
-        let Err(WorkflowError::OfficialArchive(failures)) = result else {
+        let Err(WorkflowError::OfficialArchive {
+            source: failures, ..
+        }) = result
+        else {
             panic!("应保留官方查询失败");
         };
         assert!(failures.0.keys().eq(hashes.iter()));
         for (hash, error) in &failures.0 {
-            assert!(matches!(error, LookupError::Http(StatusCode::FORBIDDEN)));
+            assert!(matches!(
+                error,
+                LookupError::Http {
+                    status: StatusCode::FORBIDDEN,
+                    ..
+                }
+            ));
             assert!(failures.to_string().contains(hash.as_str()));
         }
     }
@@ -558,14 +630,16 @@ mod tests {
             check(4).await,
             Err(OfficialBodyError::Short {
                 expected: 4,
-                actual: 3
+                actual: 3,
+                ..
             })
         ));
         assert!(matches!(
             check(2).await,
             Err(OfficialBodyError::Long {
                 expected: 2,
-                actual: 3
+                actual: 3,
+                ..
             })
         ));
         assert!(matches!(

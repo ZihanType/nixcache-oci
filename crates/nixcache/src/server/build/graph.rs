@@ -1,5 +1,7 @@
 //! 从明确登记的派生沿输入边追溯到构建工具、源码和中间产物。
 //! 同派生的其他静态输出仅保留为收尾候选，不参与后台授权或决定捕获起点。
+use crate::server::error::build_error;
+use crate::server::error::proxy_error;
 use error2::prelude::*;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -18,7 +20,7 @@ use serde::{
 };
 use tokio::{fs::read, process::Command};
 
-use super::{BuildError, Failures, ProxyError, checked};
+use super::{Failures, ProxyError, checked};
 use crate::{nix::STORE_PATH_BATCH_SIZE, receipt::PartialBuild};
 
 // 登记方把 nix build --dry-run --json 的数组直接嵌入计划。预演和实际构建
@@ -152,12 +154,14 @@ async fn realised<'a>(
             .args(targets.iter().map(|target| &target.drv_path)),
     )
     .await
+    .attach()
+    .inspect_err(|error|tracing::warn!(target:"nixcache::diagnostic", "依赖图查询失败，改为核实候选路径\n{}",error.backtrace().error_message()))
     {
-        return Ok(str::from_utf8(&result.stdout)?
+        return str::from_utf8(&result.stdout).context(proxy_error::Encoding2)?
             .lines()
             .map(StorePath::parse)
             .collect::<Result<_, _>>()
-            .attach()?);
+            .context(proxy_error::Input2);
     }
     let mut known: HashSet<_> = candidates.into_iter().collect();
     let paths = known.iter().copied().collect::<Vec<_>>();
@@ -167,10 +171,16 @@ async fn realised<'a>(
                 .args(["--check-validity", "--print-invalid"])
                 .args(batch),
         )
-        .await?;
-        for path in str::from_utf8(&result.stdout)?.lines() {
-            if !known.remove(&StorePath::parse(path).attach()?) {
-                return Err(BuildError::UnknownPath.into());
+        .await
+        .attach()?;
+        for path in str::from_utf8(&result.stdout)
+            .context(proxy_error::Encoding2)?
+            .lines()
+        {
+            if !known.remove(&StorePath::parse(path).context(proxy_error::Input2)?) {
+                return Err(build_error::UnknownPath2
+                    .build()
+                    .context(proxy_error::Build2));
             }
         }
     }
@@ -178,7 +188,9 @@ async fn realised<'a>(
 }
 
 fn full_path(path: &str) -> Result<StorePath, ProxyError> {
-    Ok(StoreBasename::parse(path).attach()?.to_path())
+    Ok(StoreBasename::parse(path)
+        .context(proxy_error::Input2)?
+        .to_path())
 }
 
 #[derive(Deserialize)]
@@ -232,14 +244,20 @@ fn preview_batches<'a>(
                 .checked_add(drv.len())
                 .and_then(|n| n.checked_add(name.len()))
                 .and_then(|n| n.checked_add(2))
-                .ok_or(BuildError::PreviewLimit)?;
+                .context(build_error::PreviewLimit2)
+                .context(proxy_error::Build2)?;
             if bytes > PREVIEW_BYTES {
                 break;
             }
-            count = count.checked_add(1).ok_or(BuildError::PreviewLimit)?;
+            count = count
+                .checked_add(1)
+                .context(build_error::PreviewLimit2)
+                .context(proxy_error::Build2)?;
         }
         if count == 0 {
-            return Err(BuildError::PreviewLimit.into());
+            return Err(build_error::PreviewLimit2
+                .build()
+                .context(proxy_error::Build2));
         }
         let (batch, rest) = remaining.split_at(count);
         batches.push(batch);
@@ -256,8 +274,9 @@ async fn preview(
             .args(["build", "--offline", "--dry-run", "--json", "--no-link"])
             .args(batch.iter().map(|(drv, name)| format!("{drv}^{name}"))),
     )
-    .await?;
-    let items: Vec<Preview> = from_slice(&result.stdout).attach()?;
+    .await
+    .attach()?;
+    let items: Vec<Preview> = from_slice(&result.stdout).context(proxy_error::Json2)?;
     let mut resolved = HashMap::new();
     let mut pending: HashSet<_> = batch
         .iter()
@@ -267,14 +286,18 @@ async fn preview(
         let (name, path) = item.outputs;
         let key = (item.drv_path, name);
         if !pending.remove(&key) {
-            return Err(BuildError::UnexpectedPreview.into());
+            return Err(build_error::UnexpectedPreview2
+                .build()
+                .context(proxy_error::Build2));
         }
         if let Some(path) = path {
             resolved.insert(key, path);
         }
     }
     if !pending.is_empty() {
-        return Err(BuildError::MissingPreview.into());
+        return Err(build_error::MissingPreview2
+            .build()
+            .context(proxy_error::Build2));
     }
     Ok(resolved)
 }
@@ -285,7 +308,7 @@ async fn resolve(
 ) -> Result<HashMap<(StorePath, String), StorePath>, ProxyError> {
     let mut resolved = HashMap::new();
     // 两个独立进程并行，同组全部退出且逐批验完后才准许发起下一组。
-    for pair in preview_batches(selectors)?.chunks(2) {
+    for pair in preview_batches(selectors).attach()?.chunks(2) {
         let mut errors = Vec::new();
         for result in join_all(pair.iter().map(|batch| preview(batch))).await {
             match result {
@@ -293,7 +316,7 @@ async fn resolve(
                 Err(error) => errors.push(error),
             }
         }
-        Failures::check(errors)?;
+        Failures::check(errors).attach()?;
     }
     Ok(resolved)
 }
@@ -306,14 +329,17 @@ impl Graph {
         input: &str,
         checksum: Option<&Path>,
     ) -> Result<Self, ProxyError> {
-        let bytes = read(targets).await?;
+        let bytes = read(targets).await.context(proxy_error::Io2)?;
         // 公共 CI 将平台求值产出的清单摘要独立交付。校验后直接解析同一份字节。
         if let Some(file) = checksum
-            && read(file).await? != BuildIdentity::input_hash(&bytes).as_bytes()
+            && read(file).await.context(proxy_error::Io2)?
+                != BuildIdentity::input_hash(&bytes).as_bytes()
         {
-            return Err(BuildError::PlanDigest.into());
+            return Err(build_error::PlanDigest2
+                .build()
+                .context(proxy_error::Build2));
         }
-        let plan: Plan = from_slice(&bytes).attach()?;
+        let plan: Plan = from_slice(&bytes).context(proxy_error::Json2)?;
         if identity.repo != plan.repo
             || BuildIdentity::input_hash(plan.input_id.as_bytes()) != identity.input_hash
             || system != plan.system
@@ -321,7 +347,9 @@ impl Graph {
             || identity.run_id != plan.run_id
             || identity.run_attempt != plan.run_attempt
         {
-            return Err(BuildError::PlanIdentity.into());
+            return Err(build_error::PlanIdentity2
+                .build()
+                .context(proxy_error::Build2));
         }
         let mut targets = plan.targets;
         if targets.is_empty()
@@ -329,26 +357,34 @@ impl Graph {
                 .iter()
                 .any(|t| !t.drv_path.ends_with(".drv") || t.outputs.is_empty())
         {
-            return Err(BuildError::PlanTargets.into());
+            return Err(build_error::PlanTargets2
+                .build()
+                .context(proxy_error::Build2));
         }
         let result = checked(
             Command::new("nix")
                 .args(["derivation", "show", "--offline", "--recursive"])
                 .args(targets.iter().map(|target| &target.drv_path)),
         )
-        .await?;
+        .await
+        .attach()?;
         let Derivations {
             version,
             derivations,
-        } = from_slice(&result.stdout).attach()?;
+        } = from_slice(&result.stdout).context(proxy_error::Json2)?;
         drop(result);
         let mut selectors = HashSet::new();
         for target in &mut targets {
             let drv = derivations
                 .get(target.drv_path.basename().as_str())
-                .ok_or(BuildError::MissingDerivation)?;
+                .context(build_error::MissingDerivation2)
+                .context(proxy_error::Build2)?;
             for (name, path) in &mut target.outputs {
-                let output = drv.outputs.get(name).ok_or(BuildError::MissingOutput)?;
+                let output = drv
+                    .outputs
+                    .get(name)
+                    .context(build_error::MissingOutput2)
+                    .context(proxy_error::Build2)?;
                 if path.is_none() {
                     *path = output.path.as_deref().map(full_path).transpose()?;
                 } else if output.path.is_none() {
@@ -357,18 +393,21 @@ impl Graph {
                 }
             }
         }
-        let verified = resolve(&selectors.into_iter().collect::<Vec<_>>()).await?;
+        let verified = resolve(&selectors.into_iter().collect::<Vec<_>>())
+            .await
+            .attach()?;
         // 只查询登记图中已有的路径。旧输出允许本机复用，但不能靠重放通知变成本轮新构建。
         let mut graph: HashMap<StorePath, Selected> = HashMap::new();
         let mut pending = targets.clone();
         while let Some(target) = pending.pop() {
             let drv = derivations
                 .get(target.drv_path.basename().as_str())
-                .ok_or(BuildError::MissingDerivation)?;
+                .context(build_error::MissingDerivation2)
+                .context(proxy_error::Build2)?;
             if !graph.contains_key(&target.drv_path) {
                 for (name, input) in &drv.inputs.drvs {
                     pending.push(Target {
-                        drv_path: full_path(name)?,
+                        drv_path: full_path(name).attach()?,
                         outputs: input.outputs.iter().map(|o| (o.clone(), None)).collect(),
                     });
                 }
@@ -385,7 +424,7 @@ impl Graph {
                 }
                 for src in &drv.inputs.srcs {
                     if !src.ends_with(".drv") {
-                        selected.sources.insert(full_path(src)?);
+                        selected.sources.insert(full_path(src).attach()?);
                     }
                 }
             }
@@ -393,7 +432,8 @@ impl Graph {
                 let path = drv
                     .outputs
                     .get(&name)
-                    .ok_or(BuildError::MissingOutput)?
+                    .context(build_error::MissingOutput2)
+                    .context(proxy_error::Build2)?
                     .path
                     .as_deref()
                     .map(full_path)
@@ -404,7 +444,9 @@ impl Graph {
                             .cloned()
                     });
                 if declared.is_some() && declared != path {
-                    return Err(BuildError::OutputConflict.into());
+                    return Err(build_error::OutputConflict2
+                        .build()
+                        .context(proxy_error::Build2));
                 }
                 // 登记时仍未知的输出推迟至收尾核实。
                 let selected = graph.entry(target.drv_path.clone()).or_default();
@@ -420,7 +462,7 @@ impl Graph {
             .values()
             .flat_map(|selection| selection.outputs.iter().chain(&selection.sources).cloned())
             .collect();
-        let existing = realised(&targets, &authorized).await?;
+        let existing = realised(&targets, &authorized).await.attach()?;
         Ok(Self {
             authorized,
             graph,
@@ -435,9 +477,9 @@ impl Graph {
             selectors.extend(selected.dynamic.iter().map(|name| (drv, name.as_str())));
         }
         // 只有收尾时才把精确预演的路径加入回退候选。未实现的固定输出也有预演路径。
-        let dynamic = resolve(&selectors).await?;
+        let dynamic = resolve(&selectors).await.attach()?;
         let candidates = self.authorized.iter().chain(dynamic.values());
-        let known = realised(&self.targets, candidates).await?;
+        let known = realised(&self.targets, candidates).await.attach()?;
         let mut selection = Selection::default();
         for (drv, selected) in &self.graph {
             selection.paths.extend(selected.sources.iter().cloned());
@@ -480,7 +522,7 @@ impl Graph {
                 expected.insert((target.drv_path.clone(), name.clone()), Some(path.clone()));
             }
         }
-        let partial = match from_slice(report).attach()? {
+        let partial = match from_slice(report).context(proxy_error::Json2)? {
             Report::Failed { derivations }
                 if derivations.len() == targets.len()
                     && derivations
@@ -498,24 +540,36 @@ impl Graph {
                 let mut actual = HashMap::new();
                 for target in results {
                     if target.outputs.is_empty() {
-                        return Err(BuildError::EmptyOutputs.into());
+                        return Err(build_error::EmptyOutputs2
+                            .build()
+                            .context(proxy_error::Build2));
                     }
                     for (name, path) in target.outputs {
                         let key = (target.drv_path.clone(), name);
                         if expected.get(&key) != Some(&path) {
-                            return Err(BuildError::ReportMismatch.into());
+                            return Err(build_error::ReportMismatch2
+                                .build()
+                                .context(proxy_error::Build2));
                         }
                         if actual.insert(key, path).is_some() {
-                            return Err(BuildError::ReportMismatch.into());
+                            return Err(build_error::ReportMismatch2
+                                .build()
+                                .context(proxy_error::Build2));
                         }
                     }
                 }
                 if unresolved || actual != expected || !outputs.iter().all(|p| known.contains(p)) {
-                    return Err(BuildError::Unresolved.into());
+                    return Err(build_error::Unresolved2
+                        .build()
+                        .context(proxy_error::Build2));
                 }
                 None
             }
-            Report::Failed { .. } => return Err(BuildError::PartialMismatch.into()),
+            Report::Failed { .. } => {
+                return Err(build_error::PartialMismatch2
+                    .build()
+                    .context(proxy_error::Build2));
+            }
         };
         Ok(Scope {
             roots: outputs.into_iter().filter(|p| known.contains(p)).collect(),

@@ -1,3 +1,4 @@
+use error2::prelude::*;
 use std::num::TryFromIntError;
 use std::{
     fmt, fs::TryLockError, io, net::AddrParseError, process::ExitStatus, str::Utf8Error,
@@ -12,10 +13,9 @@ use serde::Serialize;
 use serde_json::Error as EncodeError;
 use strum::EnumDiscriminants;
 use tempfile::PersistError;
-use thiserror::Error;
 use tokio::{sync::AcquireError, task::JoinError, time::error::Elapsed};
 
-use super::download::{ArchiveHash, LengthMismatch, MissingBlob};
+use super::download::{ArchiveHash, LengthMismatch};
 use crate::{BuilderError, credentials::CredentialError, options::CliError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -64,49 +64,67 @@ pub(crate) enum ServerCause {
     UnexpectedCandidate,
 }
 
-#[derive(Clone, Copy, Error, Debug, PartialEq, Eq)]
+#[derive(Clone, Error2, Debug)]
+#[error2(module, vis(pub))]
 pub enum ProxyIndexError {
-    #[error("路径已隔离")]
-    Isolated,
-    #[error("缓存索引校验失败，拒绝继续")]
-    Integrity,
+    #[error2(display("路径已隔离"))]
+    Isolated { backtrace: Backtrace },
+    #[error2(display("缓存索引校验失败，拒绝继续"))]
+    Integrity { backtrace: Backtrace },
 
-    #[error("GHCR 只读权限不可用，请核对初始化标记、网络和 read:packages 授权")]
-    Archive,
+    #[error2(display("GHCR 只读权限不可用，请核对初始化标记、网络和 read:packages 授权"))]
+    Archive { backtrace: Backtrace },
 
-    #[error("缓存服务不可用")]
-    Unavailable,
+    #[error2(display("缓存服务不可用"))]
+    Unavailable { backtrace: Backtrace },
 }
 
 impl ProxyIndexError {
+    #[track_caller]
     pub(super) fn from_project(error: &BuilderError) -> Self {
+        use crate::diagnostic::render;
         use BuilderError::*;
+        // 公开代理状态只携带分类，完整来源留在本地或受保护的诊断中。
+        tracing::warn!(target:"nixcache::diagnostic", "核实缓存索引失败\n{}",render(error));
         match error {
-            Oci(error) => Self::from_read(error),
-            Server(error) if error.is_integrity_error() => Self::Integrity,
-            Production(_) | Receipt(_) | Core(_) | NarInfo(_) | Compression(_) | Json(_) => {
-                Self::Integrity
+            Oci { source: error, .. } => Self::from_read(error),
+            Production { .. } | Receipt { .. } | Core { .. } | Compression { .. } | Json { .. } => {
+                proxy_index_error::Integrity2.build()
             }
-            Initialization(_)
+            Initialization { .. }
             | InitPackagePublic { .. }
             | InitPackageInternal { .. }
-            | InitVisibilityUnavailable { .. } => Self::Archive,
-            Server(_) | Archive(_) | Artifact(_) | Cli(_) | Export(_) | Flake(_) | Inventory(_)
-            | Io(_) | Join(_) | Metrics(_) | Nix(_) | Rebuild(_) | Report(_) | Retention(_)
-            | Signing(_) | Verification(_) => Self::Unavailable,
+            | InitVisibilityUnavailable { .. } => proxy_index_error::Archive2.build(),
+            Credentials { .. }
+            | Archive { .. }
+            | Artifact { .. }
+            | Cli { .. }
+            | Export { .. }
+            | Flake { .. }
+            | Inventory { .. }
+            | Io { .. }
+            | Join { .. }
+            | Metrics { .. }
+            | Nix { .. }
+            | Rebuild { .. }
+            | Report { .. }
+            | Retention { .. }
+            | Signing { .. }
+            | Verification { .. } => proxy_index_error::Unavailable2.build(),
         }
     }
 
-    pub(super) fn variant(self) -> ServerCause {
+    pub(super) fn variant(&self) -> ServerCause {
         match self {
-            Self::Isolated => ServerCause::IndexIsolated,
-            Self::Integrity => ServerCause::IndexIntegrity,
-            Self::Archive => ServerCause::IndexArchive,
-            Self::Unavailable => ServerCause::IndexUnavailable,
+            Self::Isolated { .. } => ServerCause::IndexIsolated,
+            Self::Integrity { .. } => ServerCause::IndexIntegrity,
+            Self::Archive { .. } => ServerCause::IndexArchive,
+            Self::Unavailable { .. } => ServerCause::IndexUnavailable,
         }
     }
 
     // 只把错误类别交给个人客户端，不回显含签名地址的底层错误。
+    #[track_caller]
     pub(super) fn from_read(error: &OciError) -> Self {
         match error {
             OciError::DigestMismatch { .. }
@@ -127,7 +145,7 @@ impl ProxyIndexError {
             | OciError::Compression { .. }
             | OciError::UnsupportedMediaType { .. }
             | OciError::Core { .. }
-            | OciError::Json { .. } => Self::Integrity,
+            | OciError::Json { .. } => proxy_index_error::Integrity2.build(),
             OciError::InvalidEndpoint { .. }
             | OciError::AuthChallengeInvalid { .. }
             | OciError::AuthenticationFailed { .. }
@@ -149,172 +167,202 @@ impl ProxyIndexError {
             | OciError::UploadLocation { .. }
             | OciError::Token { .. }
             | OciError::Transport { .. }
-            | OciError::Io { .. } => Self::Unavailable,
+            | OciError::Io { .. } => proxy_index_error::Unavailable2.build(),
         }
     }
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error2)]
+#[error2(module, vis(pub))]
 pub(super) enum PartError {
-    #[error("归档分段长度超出可表示范围")]
-    Overflow,
-    #[error("归档分段长度无法在本机分配")]
-    Capacity(#[from] TryFromIntError),
-    #[error("归档已撤下")]
-    Removed(#[source] MissingBlob),
-    #[error("无法确认归档状态，{reason}")]
+    #[error2(display("归档分段长度超出可表示范围"))]
+    Overflow { backtrace: Backtrace },
+    #[error2(display("归档分段长度无法在本机分配"))]
+    Capacity {
+        source: TryFromIntError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("归档已撤下"))]
+    Removed { source: OciError },
+    #[error2(display("无法确认归档状态，{reason}"))]
     ConfirmMissing {
-        #[source]
-        missing: MissingBlob,
+        source: Box<OciError>,
         reason: ProxyIndexError,
     },
-    #[error("请求私有归档失败")]
-    PrivateRequest(#[source] OciError),
-    #[error("读取私有归档正文失败")]
-    PrivateBody(#[source] OciError),
-    #[error("请求官方归档失败")]
-    OfficialRequest(#[source] reqwest::Error),
-    #[error("读取官方归档正文失败")]
-    OfficialBody(#[source] reqwest::Error),
-    #[error("归档响应状态异常，收到 {0}")]
-    Status(StatusCode),
-    #[error("分段响应头无效")]
-    PartialHeaders(#[source] OciError),
-    #[error("分段响应中的归档大小已变，{0}")]
-    TotalChanged(#[source] LengthMismatch),
-    #[error("分段正文过{kind}，{0}",kind=if .0.is_short(){"短"}else{"长"})]
-    PartLength(#[source] LengthMismatch),
+    #[error2(display("请求私有归档失败"))]
+    PrivateRequest { source: OciError },
+    #[error2(display("读取私有归档正文失败"))]
+    PrivateBody { source: OciError },
+    #[error2(display("请求官方归档失败"))]
+    OfficialRequest {
+        source: reqwest::Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("读取官方归档正文失败"))]
+    OfficialBody {
+        source: reqwest::Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("归档响应状态异常，收到 {status}"))]
+    Status {
+        status: StatusCode,
+        backtrace: Backtrace,
+    },
+    #[error2(display("分段响应头无效"))]
+    PartialHeaders { source: OciError },
+    #[error2(display("分段响应中的归档大小已变，{source}"))]
+    TotalChanged {
+        source: LengthMismatch,
+        backtrace: Backtrace,
+    },
+    #[error2(display("分段正文过{kind}，{source}",kind=if source.is_short(){"短"}else{"长"}))]
+    PartLength {
+        source: LengthMismatch,
+        backtrace: Backtrace,
+    },
 }
 
 /// 代理内部保留来源。HTTP 响应只传递状态，不能回显上游地址或错误详情。
-#[derive(Debug, Error)]
+#[derive(Debug, Error2)]
+#[error2(module, vis(pub))]
 pub(super) enum DownloadError {
-    #[error("归档长度或分段偏移越界，当前偏移 {offset}")]
-    Overflow { offset: u64 },
-    #[error("归档分段请求超时，偏移量 {offset}")]
+    #[error2(display("归档长度或分段偏移越界，当前偏移 {offset}"))]
+    Overflow { offset: u64, backtrace: Backtrace },
+    #[error2(display("归档分段请求超时"))]
     Timeout {
         offset: u64,
-        #[source]
         source: Elapsed,
+        backtrace: Backtrace,
     },
-    #[error("分段下载名额已关闭")]
-    Slot(#[from] AcquireError),
-    #[error("探测归档残片的任务失败")]
-    Probe(#[from] JoinError),
-    #[error("读取归档分段失败，偏移量 {offset}，{source}")]
-    Part {
-        offset: u64,
-        #[source]
-        source: PartError,
+    #[error2(display("分段下载名额已关闭"))]
+    Slot {
+        source: AcquireError,
+        backtrace: Backtrace,
     },
-    #[error("开始分段交付后收到整包响应，偏移量 {offset}")]
-    UnexpectedFull { offset: u64 },
-    #[error("归档过{kind}，{0}",kind=if .0.is_short(){"短"}else{"长"})]
-    ArchiveLength(#[source] LengthMismatch),
-    #[error("编码归档摘要失败")]
-    DigestEncoding,
-    #[error("归档摘要不符，预期 {expected}，实际 {actual}")]
+    #[error2(display("探测归档残片的任务失败"))]
+    Probe {
+        source: JoinError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("读取归档分段失败，{source}"))]
+    Part { offset: u64, source: PartError },
+    #[error2(display("开始分段交付后收到整包响应，偏移量 {offset}"))]
+    UnexpectedFull { offset: u64, backtrace: Backtrace },
+    #[error2(display("归档过{kind}，{source}",kind=if source.is_short(){"短"}else{"长"}))]
+    ArchiveLength {
+        source: LengthMismatch,
+        backtrace: Backtrace,
+    },
+    #[error2(display("编码归档摘要失败"))]
+    DigestEncoding { backtrace: Backtrace },
+    #[error2(display("归档摘要不符，预期 {expected}，实际 {actual}"))]
     DigestMismatch {
         expected: ArchiveHash,
         actual: ArchiveHash,
+        backtrace: Backtrace,
     },
 }
 
-#[derive(Debug, Error, EnumDiscriminants)]
+#[derive(Debug, Error2, EnumDiscriminants)]
+#[error2(module, vis(pub))]
 #[strum_discriminants(name(BuildKind), derive(Serialize))]
 pub enum BuildError {
-    #[error("构建计数或时间溢出")]
-    CountOverflow,
-    #[error("构建依赖计数与已完成路径不符")]
-    Dependencies,
-    #[error("缺少完整的构建轮次或作业身份")]
-    MissingIdentity,
-    #[error("缺少 Runner 名称、操作系统或架构")]
-    MissingRunner,
-    #[error("未指定构建平台")]
-    MissingPlatform,
-    #[error("未指定构建输入")]
-    MissingInput,
-    #[error("构建会话必须在 GitHub Actions 中启动")]
-    OutsideActions,
-    #[error("交付钩子前生产索引再次发生变化")]
-    ChangedIndex,
-    #[error("未找到生产索引")]
-    MissingIndex,
-    #[error("未提供签名密钥或密钥大小无效")]
-    SigningKey,
-    #[error("构建会话的仓库或可信公钥不匹配")]
-    ForeignTarget,
-    #[error("签名密钥与可信公钥不符")]
-    WrongKey,
-    #[error("构建通知通道已关闭")]
-    NotificationClosed,
-    #[error("路径授权通道已关闭")]
-    AuthorizationClosed,
-    #[error("上传记录通道已关闭")]
-    RecordClosed,
-    #[error("构建通知尚未排空")]
-    NotDrained,
-    #[error("输出回执已存在")]
-    OutputExists,
-    #[error("回执与登记的构建目标或轮次不一致")]
-    CaptureIdentity,
-    #[error("无法生成验收探针的随机值")]
-    Entropy,
-    #[error("本机 Store 查询返回了未请求的路径或缺少预期路径")]
-    UnexpectedPaths,
-    #[error("候选缺少有效的 Store 路径")]
-    InvalidPath,
-    #[error("复用候选超出授权范围")]
-    UnexpectedCandidate,
-    #[error("部分捕获路径未取得完整证据")]
-    Incomplete,
-    #[error("复用候选与实际内容冲突")]
-    Conflict,
-    #[error("未找到路径的上传裁定")]
-    MissingOutcome,
-    #[error("同一路径存在多个上传裁定")]
-    DuplicateOutcome,
-    #[error("后台存在被拒绝的路径")]
-    Rejected,
-    #[error("代理读取状态异常")]
-    Unhealthy,
-    #[error("验收探针与现有路径重复")]
-    ProbeCollision,
-    #[error("运行闭包缺少依赖")]
-    RuntimeClosure,
-    #[error("登记清单摘要不符")]
-    PlanDigest,
-    #[error("登记清单与本轮构建身份不符")]
-    PlanIdentity,
-    #[error("登记清单缺少合法的派生及输出")]
-    PlanTargets,
-    #[error("派生不在已登记的构建图中")]
-    MissingDerivation,
-    #[error("构建图中缺少已选输出")]
-    MissingOutput,
-    #[error("派生输出与登记路径不符")]
-    OutputConflict,
-    #[error("Nix 返回未请求的无效路径")]
-    UnknownPath,
-    #[error("单个派生输出选择器超出命令行长度预算")]
-    PreviewLimit,
-    #[error("预演包含未请求或重复的派生输出")]
-    UnexpectedPreview,
-    #[error("预演未返回全部请求的输出")]
-    MissingPreview,
-    #[error("构建报告缺少输出")]
-    EmptyOutputs,
-    #[error("构建结果与预期输出不符")]
-    ReportMismatch,
-    #[error("构建结果未覆盖全部已实现的选定输出")]
-    Unresolved,
-    #[error("失败报告与登记目标不符")]
-    PartialMismatch,
-    #[error("Nix 命令 {command} 执行失败，退出状态为 {status}")]
-    Command { command: String, status: ExitStatus },
-    #[error("构建会话返回状态 {0}")]
-    Status(u8),
+    #[error2(display("构建计数或时间溢出"))]
+    CountOverflow { backtrace: Backtrace },
+    #[error2(display("构建依赖计数与已完成路径不符"))]
+    Dependencies { backtrace: Backtrace },
+    #[error2(display("缺少完整的构建轮次或作业身份"))]
+    MissingIdentity { backtrace: Backtrace },
+    #[error2(display("缺少 Runner 名称、操作系统或架构"))]
+    MissingRunner { backtrace: Backtrace },
+    #[error2(display("未指定构建平台"))]
+    MissingPlatform { backtrace: Backtrace },
+    #[error2(display("未指定构建输入"))]
+    MissingInput { backtrace: Backtrace },
+    #[error2(display("构建会话必须在 GitHub Actions 中启动"))]
+    OutsideActions { backtrace: Backtrace },
+    #[error2(display("交付钩子前生产索引再次发生变化"))]
+    ChangedIndex { backtrace: Backtrace },
+    #[error2(display("未找到生产索引"))]
+    MissingIndex { backtrace: Backtrace },
+    #[error2(display("未提供签名密钥或密钥大小无效"))]
+    SigningKey { backtrace: Backtrace },
+    #[error2(display("构建会话的仓库或可信公钥不匹配"))]
+    ForeignTarget { backtrace: Backtrace },
+    #[error2(display("签名密钥与可信公钥不符"))]
+    WrongKey { backtrace: Backtrace },
+    #[error2(display("构建通知通道已关闭"))]
+    NotificationClosed { backtrace: Backtrace },
+    #[error2(display("路径授权通道已关闭"))]
+    AuthorizationClosed { backtrace: Backtrace },
+    #[error2(display("上传记录通道已关闭"))]
+    RecordClosed { backtrace: Backtrace },
+    #[error2(display("构建通知尚未排空"))]
+    NotDrained { backtrace: Backtrace },
+    #[error2(display("输出回执已存在"))]
+    OutputExists { backtrace: Backtrace },
+    #[error2(display("回执与登记的构建目标或轮次不一致"))]
+    CaptureIdentity { backtrace: Backtrace },
+    #[error2(display("无法生成验收探针的随机值"))]
+    Entropy { backtrace: Backtrace },
+    #[error2(display("本机 Store 查询返回了未请求的路径或缺少预期路径"))]
+    UnexpectedPaths { backtrace: Backtrace },
+    #[error2(display("候选缺少有效的 Store 路径"))]
+    InvalidPath { backtrace: Backtrace },
+    #[error2(display("复用候选超出授权范围"))]
+    UnexpectedCandidate { backtrace: Backtrace },
+    #[error2(display("部分捕获路径未取得完整证据"))]
+    Incomplete { backtrace: Backtrace },
+    #[error2(display("复用候选与实际内容冲突"))]
+    Conflict { backtrace: Backtrace },
+    #[error2(display("未找到路径的上传裁定"))]
+    MissingOutcome { backtrace: Backtrace },
+    #[error2(display("同一路径存在多个上传裁定"))]
+    DuplicateOutcome { backtrace: Backtrace },
+    #[error2(display("后台存在被拒绝的路径"))]
+    Rejected { backtrace: Backtrace },
+    #[error2(display("代理读取状态异常"))]
+    Unhealthy { backtrace: Backtrace },
+    #[error2(display("验收探针与现有路径重复"))]
+    ProbeCollision { backtrace: Backtrace },
+    #[error2(display("运行闭包缺少依赖"))]
+    RuntimeClosure { backtrace: Backtrace },
+    #[error2(display("登记清单摘要不符"))]
+    PlanDigest { backtrace: Backtrace },
+    #[error2(display("登记清单与本轮构建身份不符"))]
+    PlanIdentity { backtrace: Backtrace },
+    #[error2(display("登记清单缺少合法的派生及输出"))]
+    PlanTargets { backtrace: Backtrace },
+    #[error2(display("派生不在已登记的构建图中"))]
+    MissingDerivation { backtrace: Backtrace },
+    #[error2(display("构建图中缺少已选输出"))]
+    MissingOutput { backtrace: Backtrace },
+    #[error2(display("派生输出与登记路径不符"))]
+    OutputConflict { backtrace: Backtrace },
+    #[error2(display("Nix 返回未请求的无效路径"))]
+    UnknownPath { backtrace: Backtrace },
+    #[error2(display("单个派生输出选择器超出命令行长度预算"))]
+    PreviewLimit { backtrace: Backtrace },
+    #[error2(display("预演包含未请求或重复的派生输出"))]
+    UnexpectedPreview { backtrace: Backtrace },
+    #[error2(display("预演未返回全部请求的输出"))]
+    MissingPreview { backtrace: Backtrace },
+    #[error2(display("构建报告缺少输出"))]
+    EmptyOutputs { backtrace: Backtrace },
+    #[error2(display("构建结果与预期输出不符"))]
+    ReportMismatch { backtrace: Backtrace },
+    #[error2(display("构建结果未覆盖全部已实现的选定输出"))]
+    Unresolved { backtrace: Backtrace },
+    #[error2(display("失败报告与登记目标不符"))]
+    PartialMismatch { backtrace: Backtrace },
+    #[error2(display("Nix 命令 {command} 执行失败，退出状态为 {status}"))]
+    Command {
+        command: String,
+        status: ExitStatus,
+        backtrace: Backtrace,
+    },
+    #[error2(display("构建会话返回状态 {value}"))]
+    Status { value: u8, backtrace: Backtrace },
 }
 
 /// 完整保留同批已观察到的错误。仅在展示时逐一渲染。
@@ -334,191 +382,273 @@ impl fmt::Display for Failures {
 }
 
 impl Failures {
-    pub(super) fn iter(&self) -> impl Iterator<Item = &ProxyError> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &ProxyError> {
         self.0.iter()
     }
 
     pub(super) fn pair(first: ProxyError, second: ProxyError) -> ProxyError {
-        ProxyError::Multiple(Self(vec![first, second]))
+        proxy_error::Multiple2 {
+            value: Self(vec![first, second]),
+        }
+        .build()
     }
     pub(super) fn check(mut errors: Vec<ProxyError>) -> Result<(), ProxyError> {
         match errors.len() {
             0 => Ok(()),
             1 => Err(errors.remove(0)),
-            _ => Err(ProxyError::Multiple(Self(errors))),
+            _ => proxy_error::Multiple2 {
+                value: Self(errors),
+            }
+            .fail(),
         }
     }
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error2)]
+#[error2(module, vis(pub))]
 pub enum SessionError {
-    #[error("无法生成本地口令")]
-    Random(#[from] Unspecified),
-    #[error("无法保存本地认证文件，{0}")]
-    Persist(#[from] PersistError),
-    #[error(transparent)]
-    Io(#[from] io::Error),
+    #[error2(display("无法生成本地口令"))]
+    Random {
+        source: Unspecified,
+        backtrace: Backtrace,
+    },
+    #[error2(display("无法保存本地认证文件，{source}"))]
+    Persist {
+        source: PersistError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("{source}"))]
+    Io {
+        source: io::Error,
+        backtrace: Backtrace,
+    },
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error2)]
+#[error2(module, vis(pub))]
 pub enum PartialError {
-    #[error("残片目录计数或容量越界")]
-    Overflow,
-    #[error("分段目录必须是实际目录")]
-    NotDirectory,
-    #[error("分段目录必须由当前用户持有，预期 UID {expected}，实际 UID {actual}")]
-    Owner { expected: u32, actual: u32 },
-    #[error("无法锁定归档残片，{0}")]
-    Lock(#[from] TryLockError),
-    #[error(transparent)]
-    Io(#[from] io::Error),
+    #[error2(display("归档残片不是普通文件"))]
+    NotFile { backtrace: Backtrace },
+    #[error2(display("无法提交归档残片"))]
+    Persist {
+        source: PersistError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("残片目录计数或容量越界"))]
+    Overflow { backtrace: Backtrace },
+    #[error2(display("分段目录必须是实际目录"))]
+    NotDirectory { backtrace: Backtrace },
+    #[error2(display("分段目录必须由当前用户持有，预期 UID {expected}，实际 UID {actual}"))]
+    Owner {
+        expected: u32,
+        actual: u32,
+        backtrace: Backtrace,
+    },
+    #[error2(display("无法锁定归档残片，{source}"))]
+    Lock {
+        source: TryLockError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("{source}"))]
+    Io {
+        source: io::Error,
+        backtrace: Backtrace,
+    },
 }
 
-#[derive(Error, Debug, EnumDiscriminants)]
+#[derive(Error2, Debug, EnumDiscriminants)]
+#[error2(module, vis(pub))]
 #[strum_discriminants(name(ProxyKind), derive(Serialize))]
 pub enum ProxyError {
-    #[error("无法登记本轮构建目标或处理本地构建通知，{0}")]
-    Build(#[from] BuildError),
-    #[error("注销未完成，请重试 auth logout。{0}")]
-    Logout(#[source] Box<ProxyError>),
-    #[error("{0}")]
-    Multiple(Failures),
-    #[error("--partial-dir 必须是绝对路径")]
-    RelativePartialDir,
-    #[error("--segments disk 需要 --partial-dir、--disk-limit-mib 和 --partial-ttl-hours")]
-    MissingDiskSettings,
-    #[error("目录参数仅适用于 --segments disk")]
-    UnexpectedDiskSettings,
-    #[error("个人代理仅允许监听 127.0.0.1 的指定端口")]
-    PersonalAddress,
-    #[error("标准输入只能用于一种凭据")]
-    DuplicateStdin,
-    #[error("创建本地认证文件失败：{0}")]
-    SessionFile(#[source] SessionError),
-    #[error("无法创建临时代理就绪文件：{0}")]
-    ReadyFile(#[source] io::Error),
-    #[error("本地代理会话已撤销")]
-    Revoked,
-    #[error("未找到绝对路径的个人主目录")]
-    Home,
-    #[error("个人代理目录不可用：{0}")]
-    Directory(#[source] PartialError),
-    #[error("残片清理失败：{0}")]
-    Clear(#[source] PartialError),
-    #[error("仍有 {0} 个归档残片正在使用")]
-    Busy(usize),
-    #[error("无法无交互读取 GHCR 凭据，已停止")]
-    NonInteractive(#[source] CredentialError),
-    #[error("读取凭据不可用，请解锁系统凭据库或运行 nixcache auth login")]
-    Credentials(#[source] CredentialError),
-    #[error("GHCR 只读令牌格式无效")]
-    Token,
-    #[error("临时令牌必须通过管道输入")]
-    Terminal,
-    #[error("读取凭据失败")]
-    ReadSecret(#[source] io::Error),
-    #[error("本地代理会话撤销失败：{0}")]
-    Revoke(#[source] io::Error),
-    #[error("系统凭据未能删除，请检查凭据库")]
-    DeleteSecret(#[source] CredentialError),
-    #[error("无法核实保存的 GHCR 读取凭据")]
-    ReadBack,
-    #[error("构建会话文件或套接字操作失败：{0}")]
-    Io(#[from] io::Error),
-    #[error("构建会话超时")]
-    Timeout(#[from] Elapsed),
-    #[error("系统时间早于 Unix 纪元")]
-    Clock(#[from] SystemTimeError),
-    #[error("构建任务未正常结束：{0}")]
-    Join(#[from] JoinError),
-    #[error("响应不是 UTF-8 文本：{0}")]
-    Encoding(#[from] Utf8Error),
-    #[error(transparent)]
-    Json(#[from] JsonError),
-    #[error("构建会话 JSON 编码失败")]
-    Encode(#[from] EncodeError),
-    #[error(transparent)]
-    Core(#[from] CoreError),
-    #[error(transparent)]
-    Input(#[from] TypeError),
-    #[error(transparent)]
-    Project(Box<BuilderError>),
+    #[error2(display("无法登记本轮构建目标或处理本地构建通知，{source}"))]
+    Build { source: BuildError },
+    #[error2(display("注销未完成，请重试 auth logout。{source}"))]
+    Logout { source: Box<ProxyError> },
+    #[error2(display("{value}"))]
+    Multiple {
+        value: Failures,
+        backtrace: Backtrace,
+    },
+    #[error2(display("--partial-dir 必须是绝对路径"))]
+    RelativePartialDir { backtrace: Backtrace },
+    #[error2(display(
+        "--segments disk 需要 --partial-dir、--disk-limit-mib 和 --partial-ttl-hours"
+    ))]
+    MissingDiskSettings { backtrace: Backtrace },
+    #[error2(display("目录参数仅适用于 --segments disk"))]
+    UnexpectedDiskSettings { backtrace: Backtrace },
+    #[error2(display("个人代理仅允许监听 127.0.0.1 的指定端口"))]
+    PersonalAddress { backtrace: Backtrace },
+    #[error2(display("标准输入只能用于一种凭据"))]
+    DuplicateStdin { backtrace: Backtrace },
+    #[error2(display("创建本地认证文件失败：{source}"))]
+    SessionFile { source: SessionError },
+    #[error2(display("无法创建临时代理就绪文件：{source}"))]
+    ReadyFile {
+        source: io::Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("本地代理会话已撤销"))]
+    Revoked { backtrace: Backtrace },
+    #[error2(display("未找到绝对路径的个人主目录"))]
+    Home { backtrace: Backtrace },
+    #[error2(display("个人代理目录不可用：{source}"))]
+    Directory { source: PartialError },
+    #[error2(display("残片清理失败：{source}"))]
+    Clear { source: PartialError },
+    #[error2(display("仍有 {value} 个归档残片正在使用"))]
+    Busy { value: usize, backtrace: Backtrace },
+    #[error2(display("无法无交互读取 GHCR 凭据，已停止"))]
+    NonInteractive { source: CredentialError },
+    #[error2(display("读取凭据不可用，请解锁系统凭据库或运行 nixcache auth login"))]
+    Credentials { source: CredentialError },
+    #[error2(display("GHCR 只读令牌格式无效"))]
+    Token { backtrace: Backtrace },
+    #[error2(display("临时令牌必须通过管道输入"))]
+    Terminal { backtrace: Backtrace },
+    #[error2(display("读取凭据失败"))]
+    ReadSecret {
+        source: io::Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("本地代理会话撤销失败：{source}"))]
+    Revoke {
+        source: io::Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("系统凭据未能删除，请检查凭据库"))]
+    DeleteSecret { source: CredentialError },
+    #[error2(display("无法核实保存的 GHCR 读取凭据"))]
+    ReadBack { backtrace: Backtrace },
+    #[error2(display("构建会话文件或套接字操作失败：{source}"))]
+    Io {
+        source: io::Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("构建会话超时"))]
+    Timeout {
+        source: Elapsed,
+        backtrace: Backtrace,
+    },
+    #[error2(display("系统时间早于 Unix 纪元"))]
+    Clock {
+        source: SystemTimeError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("构建任务未正常结束：{source}"))]
+    Join {
+        source: JoinError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("响应不是 UTF-8 文本：{source}"))]
+    Encoding {
+        source: Utf8Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("{source}"))]
+    Json { source: JsonError },
+    #[error2(display("构建会话 JSON 编码失败"))]
+    Encode {
+        source: EncodeError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("{source}"))]
+    Core { source: CoreError },
+    #[error2(display("{source}"))]
+    Input { source: TypeError },
+    #[error2(display("{source}"))]
+    Project { source: Box<BuilderError> },
 
-    #[error(transparent)]
-    Index(#[from] ProxyIndexError),
+    #[error2(display("{source}"))]
+    Index { source: ProxyIndexError },
 
-    #[error(transparent)]
-    Cli(#[from] CliError),
+    #[error2(display("{source}"))]
+    Cli { source: CliError },
 
-    #[error(transparent)]
-    Oci(#[from] OciError),
+    #[error2(display("{source}"))]
+    Oci { source: OciError },
 
-    #[error("Failed to initialize upstream cache client: {0}")]
-    Upstream(#[from] reqwest::Error),
+    #[error2(display("Failed to initialize upstream cache client: {source}"))]
+    Upstream {
+        source: reqwest::Error,
+        backtrace: Backtrace,
+    },
 
-    #[error("TCP socket bind error: {0}")]
-    Bind(#[source] io::Error),
+    #[error2(display("TCP socket bind error: {source}"))]
+    Bind {
+        source: io::Error,
+        backtrace: Backtrace,
+    },
 
-    #[error("Socket address resolution error: {0}")]
-    AddrParse(#[from] AddrParseError),
+    #[error2(display("Socket address resolution error: {source}"))]
+    AddrParse {
+        source: AddrParseError,
+        backtrace: Backtrace,
+    },
 
-    #[error("Axum HTTP server execution error: {0}")]
-    Server(#[source] io::Error),
-}
-
-impl From<BuilderError> for ProxyError {
-    fn from(error: BuilderError) -> Self {
-        Self::Project(Box::new(error))
-    }
+    #[error2(display("Axum HTTP server execution error: {source}"))]
+    Server {
+        source: io::Error,
+        backtrace: Backtrace,
+    },
 }
 
 impl ProxyError {
     /// 数据校验失败使用 EX_DATAERR，供临时登录区别于可重试的凭据或网络故障。
     pub fn is_integrity_error(&self) -> bool {
         match self {
-            Self::Index(ProxyIndexError::Integrity) => true,
-            Self::Multiple(failures) => failures.0.iter().any(Self::is_integrity_error),
-            Self::Index(
-                ProxyIndexError::Isolated | ProxyIndexError::Archive | ProxyIndexError::Unavailable,
-            )
-            | Self::Build(_)
-            | Self::Logout(_)
-            | Self::RelativePartialDir
-            | Self::MissingDiskSettings
-            | Self::UnexpectedDiskSettings
-            | Self::PersonalAddress
-            | Self::DuplicateStdin
-            | Self::SessionFile(_)
-            | Self::ReadyFile(_)
-            | Self::Revoked
-            | Self::Home
-            | Self::Directory(_)
-            | Self::Clear(_)
-            | Self::Busy(_)
-            | Self::NonInteractive(_)
-            | Self::Credentials(_)
-            | Self::Token
-            | Self::Terminal
-            | Self::ReadSecret(_)
-            | Self::Revoke(_)
-            | Self::DeleteSecret(_)
-            | Self::ReadBack
-            | Self::Io(_)
-            | Self::Timeout(_)
-            | Self::Clock(_)
-            | Self::Join(_)
-            | Self::Encoding(_)
-            | Self::Json(_)
-            | Self::Encode(_)
-            | Self::Core(_)
-            | Self::Input(_)
-            | Self::Project(_)
-            | Self::Cli(_)
-            | Self::Oci(_)
-            | Self::Upstream(_)
-            | Self::Bind(_)
-            | Self::AddrParse(_)
-            | Self::Server(_) => false,
+            Self::Index {
+                source: ProxyIndexError::Integrity { .. },
+                ..
+            } => true,
+            Self::Multiple {
+                value: failures, ..
+            } => failures.0.iter().any(Self::is_integrity_error),
+            Self::Index {
+                source:
+                    ProxyIndexError::Isolated { .. }
+                    | ProxyIndexError::Archive { .. }
+                    | ProxyIndexError::Unavailable { .. },
+                ..
+            }
+            | Self::Build { .. }
+            | Self::Logout { .. }
+            | Self::RelativePartialDir { .. }
+            | Self::MissingDiskSettings { .. }
+            | Self::UnexpectedDiskSettings { .. }
+            | Self::PersonalAddress { .. }
+            | Self::DuplicateStdin { .. }
+            | Self::SessionFile { .. }
+            | Self::ReadyFile { .. }
+            | Self::Revoked { .. }
+            | Self::Home { .. }
+            | Self::Directory { .. }
+            | Self::Clear { .. }
+            | Self::Busy { .. }
+            | Self::NonInteractive { .. }
+            | Self::Credentials { .. }
+            | Self::Token { .. }
+            | Self::Terminal { .. }
+            | Self::ReadSecret { .. }
+            | Self::Revoke { .. }
+            | Self::DeleteSecret { .. }
+            | Self::ReadBack { .. }
+            | Self::Io { .. }
+            | Self::Timeout { .. }
+            | Self::Clock { .. }
+            | Self::Join { .. }
+            | Self::Encoding { .. }
+            | Self::Json { .. }
+            | Self::Encode { .. }
+            | Self::Core { .. }
+            | Self::Input { .. }
+            | Self::Project { .. }
+            | Self::Cli { .. }
+            | Self::Oci { .. }
+            | Self::Upstream { .. }
+            | Self::Bind { .. }
+            | Self::AddrParse { .. }
+            | Self::Server { .. } => false,
         }
     }
 }

@@ -1,6 +1,9 @@
 use super::filter::NixPathInfoFields;
 use crate::error::NixCommand;
+use crate::error::builder_error;
+use crate::error::nix_exec_error;
 use error2::prelude::*;
+use nixcache_core::error::core_error;
 use nixcache_core::json::from_str;
 use nixcache_core::{StoreHash, StorePath, SystemArch};
 use serde::Deserialize;
@@ -27,18 +30,22 @@ impl NixCli {
                 "builtins.currentSystem",
             ])
             .output()
-            .await?;
+            .await
+            .context(builder_error::Io2)?;
 
         if !output.status.success() {
-            return Err(NixExecError::ExitFailure {
+            return Err(nix_exec_error::ExitFailure2 {
                 command: NixCommand::CurrentSystem,
                 status: output.status,
-                stderr: output.stderr.into(),
+                stderr: output.stderr,
             }
-            .into());
+            .build()
+            .context(builder_error::Nix2));
         }
 
-        Ok(SystemArch::parse_strict(String::from_utf8_lossy(&output.stdout).trim()).attach()?)
+        SystemArch::parse_strict(String::from_utf8_lossy(&output.stdout).trim())
+            .context(core_error::Type2)
+            .context(builder_error::Core2)
     }
 
     /// 只查询指定路径，供捕获构建依赖和重新读取签名时使用。
@@ -46,7 +53,9 @@ impl NixCli {
         &self,
         paths: &[StorePath],
     ) -> Result<Vec<NixPathInfoItem>, BuilderError> {
-        Self::path_infos(paths, &["path-info", "--json"]).await
+        Self::path_infos(paths, &["path-info", "--json"])
+            .await
+            .attach()
     }
 
     /// 构建期间的运行引用仅允许查询本机 Store，不能为待核实的路径请求代换。
@@ -54,7 +63,9 @@ impl NixCli {
         &self,
         paths: &[StorePath],
     ) -> Result<Vec<NixPathInfoItem>, BuilderError> {
-        Self::path_infos(paths, &["path-info", "--json", "--offline"]).await
+        Self::path_infos(paths, &["path-info", "--json", "--offline"])
+            .await
+            .attach()
     }
 
     /// 一次查询根产物及其运行时闭包。
@@ -62,7 +73,9 @@ impl NixCli {
         &self,
         paths: &[StorePath],
     ) -> Result<Vec<NixPathInfoItem>, BuilderError> {
-        Self::path_infos(paths, &["path-info", "--recursive", "--json"]).await
+        Self::path_infos(paths, &["path-info", "--recursive", "--json"])
+            .await
+            .attach()
     }
 
     async fn path_infos(
@@ -71,23 +84,33 @@ impl NixCli {
     ) -> Result<Vec<NixPathInfoItem>, BuilderError> {
         let mut all_items = Vec::with_capacity(paths.len());
         for chunk in paths.chunks(STORE_PATH_BATCH_SIZE) {
-            let output = Command::new("nix").args(args).args(chunk).output().await?;
+            let output = Command::new("nix")
+                .args(args)
+                .args(chunk)
+                .output()
+                .await
+                .context(builder_error::Io2)?;
             if !output.status.success() {
-                return Err(NixExecError::ExitFailure {
+                return Err(nix_exec_error::ExitFailure2 {
                     command: NixCommand::PathInfo,
                     status: output.status,
-                    stderr: output.stderr.into(),
+                    stderr: output.stderr,
                 }
-                .into());
+                .build()
+                .context(builder_error::Nix2));
             }
             let json = String::from_utf8_lossy(&output.stdout);
-            all_items.extend(parse_path_info_items_typed(&json)?);
+            all_items.extend(parse_path_info_items_typed(&json).attach()?);
         }
 
         all_items.sort_by(|a, b| a.path.cmp(&b.path));
         for pair in all_items.windows(2) {
             if pair[0].path == pair[1].path && pair[0] != pair[1] {
-                return Err(NixExecError::ConflictingMetadata(pair[0].path.clone()).into());
+                return Err(nix_exec_error::ConflictingMetadata2 {
+                    path: pair[0].path.clone(),
+                }
+                .build()
+                .context(builder_error::Nix2));
             }
         }
         all_items.dedup_by(|a, b| a.path == b.path);
@@ -130,10 +153,9 @@ impl PathInfo {
                 .into_iter()
                 .enumerate()
                 .map(|(index, mut item)| {
-                    let path = item
-                        .path
-                        .take()
-                        .ok_or(NixExecError::MissingPath(index.saturating_add(1)))?;
+                    let path = item.path.take().context(nix_exec_error::MissingPath2 {
+                        value: index.saturating_add(1),
+                    })?;
                     Ok((path, Some(item)))
                 })
                 .collect(),
@@ -143,10 +165,11 @@ impl PathInfo {
                     if let Some(path) = item.as_ref().and_then(|item| item.path.as_ref())
                         && *path != key
                     {
-                        return Err(NixExecError::ConflictingPath {
+                        return nix_exec_error::ConflictingPath2 {
                             key: Box::new(key),
                             path: Box::new(path.clone()),
-                        });
+                        }
+                        .fail();
                     }
                     Ok((key, item))
                 })
@@ -157,8 +180,9 @@ impl PathInfo {
 
 pub(super) fn path_hashes(json: &str) -> Result<Vec<StoreHash>, BuilderError> {
     Ok(from_str::<PathInfo>(json)
-        .attach()?
-        .entries()?
+        .context(builder_error::Json2)?
+        .entries()
+        .context(builder_error::Nix2)?
         .into_iter()
         .map(|(path, _)| path.hash().clone())
         .collect())
@@ -166,21 +190,27 @@ pub(super) fn path_hashes(json: &str) -> Result<Vec<StoreHash>, BuilderError> {
 
 pub fn parse_path_info_items_typed(json_str: &str) -> Result<Vec<NixPathInfoItem>, BuilderError> {
     from_str::<PathInfo>(json_str)
-        .attach()?
-        .entries()?
+        .context(builder_error::Json2)?
+        .entries()
+        .context(builder_error::Nix2)?
         .into_iter()
         .map(|(path, item)| {
-            let item = item.ok_or_else(|| NixExecError::MissingMetadata(path.clone()))?;
+            let item = item
+                .ok_or_else(|| nix_exec_error::MissingMetadata2 { path: path.clone() }.build())
+                .context(builder_error::Nix2)?;
             let nar_size = item
                 .nar_size
                 .and_then(NonZeroU64::new)
-                .ok_or_else(|| NixExecError::MissingSize(path.clone()))?;
+                .ok_or_else(|| nix_exec_error::MissingSize2 { path: path.clone() }.build())
+                .context(builder_error::Nix2)?;
             let nar_hash = item
                 .nar_hash
-                .ok_or_else(|| NixExecError::InvalidHash(path.clone()))?
+                .ok_or_else(|| nix_exec_error::InvalidHash2 { path: path.clone() }.build())
+                .context(builder_error::Nix2)?
                 .try_into()
-                .attach()?;
-            Ok(NixPathInfoItem::try_from(NixPathInfoFields {
+                .context(core_error::Type2)
+                .context(builder_error::Core2)?;
+            NixPathInfoItem::try_from(NixPathInfoFields {
                 path,
                 nar_size,
                 nar_hash,
@@ -189,17 +219,35 @@ pub fn parse_path_info_items_typed(json_str: &str) -> Result<Vec<NixPathInfoItem
                     .into_iter()
                     .map(StorePath::try_from)
                     .collect::<Result<_, _>>()
-                    .attach()?,
-                deriver: item.deriver.map(StorePath::try_from).transpose()?,
+                    .context(core_error::Type2)
+                    .context(builder_error::Core2)?,
+                deriver: item
+                    .deriver
+                    .map(StorePath::try_from)
+                    .transpose()
+                    .context(core_error::Type2)
+                    .context(builder_error::Core2)?,
                 signatures: item
                     .signatures
                     .into_iter()
                     .map(TryInto::try_into)
                     .collect::<Result<_, _>>()
-                    .attach()?,
-                ca: item.ca.map(TryInto::try_into).transpose()?,
-                registration_time: item.registration_time.map(TryInto::try_into).transpose()?,
-            })?)
+                    .context(core_error::Type2)
+                    .context(builder_error::Core2)?,
+                ca: item
+                    .ca
+                    .map(TryInto::try_into)
+                    .transpose()
+                    .context(core_error::Type2)
+                    .context(builder_error::Core2)?,
+                registration_time: item
+                    .registration_time
+                    .map(TryInto::try_into)
+                    .transpose()
+                    .context(core_error::Type2)
+                    .context(builder_error::Core2)?,
+            })
+            .context(builder_error::Nix2)
         })
         .collect()
 }

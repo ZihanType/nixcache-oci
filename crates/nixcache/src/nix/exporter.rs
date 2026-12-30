@@ -1,5 +1,10 @@
 use crate::error::NixCommand;
+use crate::error::builder_error;
+use crate::error::compression_error;
+use crate::error::nix_exec_error;
+use crate::validation::export_error;
 use error2::prelude::*;
+use nixcache_core::error::core_error;
 use nixcache_core::widen;
 use nixcache_ghcr::error::transport_error;
 use std::{
@@ -28,14 +33,15 @@ use tokio_util::io::ReaderStream;
 use tracing::info;
 
 use crate::{
-    error::{BuilderError, CompressionError, NixExecError},
+    diagnostic::render,
+    error::{BuilderError, CompressionError},
     nix::{
         diagnostic::{Cause, Decision, Failures, Stage, Step},
         driver::parse_path_info_items_typed,
         filter::NixPathInfoItem,
         signing::PathSigner,
     },
-    receipt::{content, verify_private},
+    receipt::{content, has_private_signature},
     snapshot::archives::verify_uploaded,
     validation::ExportError,
 };
@@ -64,7 +70,7 @@ fn transient(error: &OciError) -> bool {
 }
 
 pub(crate) fn retryable(error: &BuilderError) -> bool {
-    matches!(error, BuilderError::Oci(oci) if transient(oci))
+    matches!(error, BuilderError::Oci { source: oci, .. } if transient(oci))
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, serde::Serialize)]
@@ -120,7 +126,11 @@ impl ExportAttempts {
                     .retry_after(Duration::from_secs(delay))
                     .await;
             }
-            self.used = self.used.checked_add(1).ok_or(ExportError::Exhausted)?;
+            self.used = self
+                .used
+                .checked_add(1)
+                .context(export_error::Exhausted2)
+                .context(builder_error::Export2)?;
             let observed = self.failures.as_ref().map(|failures| {
                 failures.observe(client, Stage::RegistryRead, phase, self.used, &item.path)
             });
@@ -132,7 +142,8 @@ impl ExportAttempts {
                 self,
                 signer,
             )
-            .await;
+            .await
+            .attach();
             let Err(error) = &result else {
                 return result;
             };
@@ -158,8 +169,11 @@ impl ExportAttempts {
             if self.used == limit || !transient {
                 return result;
             }
+            tracing::warn!(target: "nixcache::diagnostic", "重试导出 attempt={}\n{}",self.used, render(error));
         }
-        Err(BuilderError::Export(ExportError::Exhausted))
+        Err(export_error::Exhausted2
+            .build()
+            .context(builder_error::Export2))
     }
 }
 
@@ -178,14 +192,20 @@ where
     let mut buf = vec![0u8; 64 << 10];
     let mut total_bytes = 0u64;
     loop {
-        let n = reader.read(&mut buf).await?;
+        let n = reader
+            .read(&mut buf)
+            .await
+            .context(compression_error::Zstd2)?;
         if n == 0 {
             break;
         }
         total_bytes = total_bytes
             .checked_add(widen(n))
-            .ok_or(CompressionError::LengthOverflow)?;
-        writer.write_all(&buf[..n]).await?;
+            .context(compression_error::LengthOverflow2)?;
+        writer
+            .write_all(&buf[..n])
+            .await
+            .context(compression_error::Zstd2)?;
     }
     Ok(total_bytes)
 }
@@ -223,7 +243,7 @@ impl ParallelExportConfig {
             .as_ref()
             .is_some_and(|path| path.as_os_str().is_empty())
         {
-            return Err(ExportError::MissingKey);
+            return export_error::MissingKey2.fail();
         }
         Ok(Self {
             concurrency: NonZeroUsize::new(Self::default_concurrency())
@@ -236,7 +256,13 @@ impl ParallelExportConfig {
     }
 
     pub fn default_adaptive() -> Result<Self, BuilderError> {
-        Ok(Self::try_new(SystemArch::detect_current().attach()?, None)?)
+        Self::try_new(
+            SystemArch::detect_current()
+                .context(core_error::Type2)
+                .context(builder_error::Core2)?,
+            None,
+        )
+        .context(builder_error::Export2)
     }
 }
 
@@ -264,17 +290,22 @@ impl ExportedStorePath {
         index_entry: IndexEntry,
         key: &PublicKey,
     ) -> Result<Self, BuilderError> {
-        let store_hash = client.paths().verify(&index_entry, key).attach()?;
+        let store_hash = client
+            .paths()
+            .verify(&index_entry, key)
+            .context(builder_error::Oci2)?;
         let manifest_digest = index_entry
             .manifest
             .as_ref()
-            .ok_or(ExportError::MissingDigest)?
+            .context(export_error::MissingDigest2)
+            .context(builder_error::Export2)?
             .digest
             .clone();
         let file_size = index_entry
             .narinfo_meta
             .file_size
-            .ok_or(ExportError::MissingSize)?;
+            .context(export_error::MissingSize2)
+            .context(builder_error::Export2)?;
         Ok(Self {
             store_hash,
             index_entry,
@@ -346,10 +377,14 @@ impl ParallelExporter {
             return Ok(ParallelExportReport::default());
         }
 
-        let items = Self::batch_fetch_path_infos_typed(paths, super::STORE_PATH_BATCH_SIZE).await?;
+        let items = Self::batch_fetch_path_infos_typed(paths, super::STORE_PATH_BATCH_SIZE)
+            .await
+            .attach()?;
 
         // 只在内存签署已核实的内容，不修改 Store 签名。
-        Self::export_and_upload_paths_with_preinfo(&items, oci_client, config).await
+        Self::export_and_upload_paths_with_preinfo(&items, oci_client, config)
+            .await
+            .attach()
     }
 
     /// 消费过滤后的强类型 NixPathInfoItem，端到端无盘流式并行导出并上传
@@ -370,11 +405,12 @@ impl ParallelExporter {
             config.strict
         );
 
-        let key_file = config
-            .signing_key_file
-            .as_deref()
-            .ok_or(BuilderError::Export(ExportError::MissingKey))?;
-        let signer = PathSigner::load(key_file).await?;
+        let key_file = config.signing_key_file.as_deref().ok_or(
+            export_error::MissingKey2
+                .build()
+                .context(builder_error::Export2),
+        )?;
+        let signer = PathSigner::load(key_file).await.attach()?;
 
         let concurrency = config.concurrency.get();
         let items_stream = stream::iter(items.iter().cloned().map(|item| {
@@ -394,7 +430,8 @@ impl ParallelExporter {
                         origin,
                         signer,
                     )
-                    .await;
+                    .await
+                    .attach();
                 (item.path.clone(), res, attempts.sent())
             }
         }));
@@ -413,7 +450,8 @@ impl ParallelExporter {
                         report.total_bytes_uploaded = report
                             .total_bytes_uploaded
                             .checked_add(u128::from(exported.file_size()))
-                            .ok_or(ExportError::UploadedBytesOverflow)?;
+                            .context(export_error::UploadedBytesOverflow2)
+                            .context(builder_error::Export2)?;
                     }
                     report.successful.push(exported);
                 }
@@ -446,7 +484,8 @@ impl ParallelExporter {
             return Ok(Vec::new());
         }
         let bsize = NonZeroUsize::new(batch_size)
-            .ok_or(ExportError::BatchSize)?
+            .context(export_error::BatchSize2)
+            .context(builder_error::Export2)?
             .get();
         info!(
             "Batch querying typed path-info for {} paths (batch size: {})",
@@ -462,19 +501,20 @@ impl ParallelExporter {
                 cmd.arg(p);
             }
 
-            let output = cmd.output().await?;
+            let output = cmd.output().await.context(builder_error::Io2)?;
             if !output.status.success() {
-                let err_msg = output.stderr.into();
-                return Err(NixExecError::ExitFailure {
+                let err_msg = output.stderr;
+                return Err(nix_exec_error::ExitFailure2 {
                     command: NixCommand::PathInfo,
                     status: output.status,
                     stderr: err_msg,
                 }
-                .into());
+                .build()
+                .context(builder_error::Nix2));
             }
 
             let json_str = String::from_utf8_lossy(&output.stdout);
-            let items = parse_path_info_items_typed(&json_str)?;
+            let items = parse_path_info_items_typed(&json_str).attach()?;
             all_items.extend(items);
         }
 
@@ -491,7 +531,7 @@ impl ParallelExporter {
         signer: &PathSigner,
     ) -> Result<ExportedStorePath, BuilderError> {
         attempts.stage = Step::Export;
-        let expected = content(item)?;
+        let expected = content(item);
         let store_path = &item.path;
         let store_hash = store_path.hash();
 
@@ -501,12 +541,14 @@ impl ParallelExporter {
             .stderr(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
-            .map_err(NixExecError::Process)?;
+            .context(nix_exec_error::Process2)
+            .context(builder_error::Nix2)?;
 
         let dump_stdout = dump_proc
             .stdout
             .take()
-            .ok_or(NixExecError::MissingDumpStdout)?;
+            .context(nix_exec_error::MissingDumpStdout2)
+            .context(builder_error::Nix2)?;
 
         let (reader, writer) = tokio::io::duplex(DUPLEX_BUFFER_SIZE);
 
@@ -525,11 +567,11 @@ impl ParallelExporter {
             };
             let mut encoder = ZstdEncoder::with_quality(writer, level);
             let mut reader = dump_stdout;
-            let res = copy_nar_stream(&mut reader, &mut encoder).await;
+            let res = copy_nar_stream(&mut reader, &mut encoder).await.attach();
             let shutdown_res = encoder.shutdown().await;
             res?;
             if let Err(e) = shutdown_res {
-                return Err(CompressionError::Zstd(e));
+                return Err(e.context(compression_error::Zstd2));
             }
             Ok(())
         });
@@ -543,35 +585,50 @@ impl ParallelExporter {
             .blobs()
             .push_tracked_stream(oci_stream, attempts.transfer.clone())
             .await
-            .attach()?;
+            .context(builder_error::Oci2)?;
 
         attempts.stage = Step::Export;
         match compress_handle.await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(e.into()),
-            Err(e) => return Err(BuilderError::Join(e)),
+            Ok(Err(e)) => return Err(e.context(builder_error::Compression2)),
+            Err(e) => return Err(e.context(builder_error::Join2)),
         }
 
-        let dump_status = dump_proc.wait().await.map_err(NixExecError::Process)?;
+        let dump_status = dump_proc
+            .wait()
+            .await
+            .context(nix_exec_error::Process2)
+            .context(builder_error::Nix2)?;
 
         if !dump_status.success() {
-            return Err(NixExecError::ExitFailure {
+            return Err(nix_exec_error::ExitFailure2 {
                 command: NixCommand::DumpPath,
                 status: dump_status,
-                stderr: Vec::new().into(),
+                stderr: Vec::<u8>::new(),
             }
-            .into());
+            .build()
+            .context(builder_error::Nix2));
         }
 
-        let nar_digest_obj = NarDigest::parse(nar_digest.as_str()).attach()?;
-        let file_size = nar_size
-            .try_into()
-            .map_err(|_| BuilderError::Export(ExportError::EmptyArchive))?;
+        let nar_digest_obj = NarDigest::parse(nar_digest.as_str())
+            .context(core_error::Type2)
+            .context(builder_error::Core2)?;
+        let file_size = nar_size.try_into().map_err(|_| {
+            export_error::EmptyArchive2
+                .build()
+                .context(builder_error::Export2)
+        })?;
         let narinfo_meta = NarInfoMeta::try_from(NarInfoFields {
             store_path: store_path.clone(),
             nar_basename: format!("{store_hash}.nar.zst"),
             compression: Some(Compression::Zstd),
-            file_hash: Some(nar_digest_obj.as_str().parse().attach()?),
+            file_hash: Some(
+                nar_digest_obj
+                    .as_str()
+                    .parse()
+                    .context(core_error::Type2)
+                    .context(builder_error::Core2)?,
+            ),
             file_size: Some(file_size),
             nar_hash: item.nar_hash.clone(),
             references: item.normalized_references(),
@@ -579,7 +636,7 @@ impl ParallelExporter {
             signatures: item.signatures.clone(),
             ca: item.ca.clone(),
         })
-        .attach()?;
+        .context(builder_error::Core2)?;
         let name = store_path.name().to_string();
         let mut index_entry = IndexEntry::try_from(IndexEntryFields {
             manifest: None,
@@ -589,18 +646,22 @@ impl ParallelExporter {
             nar_digest: nar_digest_obj,
             // Nix 签名覆盖未压缩大小；不可用更大的压缩文件大小替代它。
             nar_size: item.nar_size,
-            added: Timestamp::seconds(UtcDateTime::now()).attach()?,
+            added: Timestamp::seconds(UtcDateTime::now())
+                .context(core_error::Type2)
+                .context(builder_error::Core2)?,
             origin,
         })
-        .attach()?;
+        .context(builder_error::Core2)?;
         // 新建路径清单后即可用于无索引恢复，须先回读核对压缩摘要、解压内容和两种大小。
         attempts.stage = Step::Verify;
-        verify_uploaded(oci_client, &index_entry).await?;
+        verify_uploaded(oci_client, &index_entry).await.attach()?;
         attempts.stage = Step::Manifest;
         // 标准 Nix 签名和清单绑定使用同一已核实的密钥。仅对回读通过的正文签名，
         // 不能把测试或构建用签名写回本机 Store，也不能让它成为后续构建的复用依据。
-        if verify_private(item, signer.public_key()).is_err() {
-            index_entry.add_signature(signer.sign(&expected)).attach()?;
+        if !has_private_signature(signer.public_key(), &expected, &item.signatures) {
+            index_entry
+                .add_signature(signer.sign(&expected))
+                .context(builder_error::Core2)?;
         }
         oci_client
             .paths()
@@ -608,8 +669,8 @@ impl ParallelExporter {
                 signer.sign(message)
             })
             .await
-            .attach()?;
-        ExportedStorePath::verify(oci_client, index_entry, signer.public_key())
+            .context(builder_error::Oci2)?;
+        ExportedStorePath::verify(oci_client, index_entry, signer.public_key()).attach()
     }
 }
 
@@ -871,7 +932,7 @@ mod tests {
             .await
             .unwrap();
         for item in &mut items {
-            item.set_signatures(vec![signer.sign(&content(item).unwrap())]);
+            item.set_signatures(vec![signer.sign(&content(item))]);
         }
 
         let server = MockServer::start().await;

@@ -1,4 +1,8 @@
 use crate::error::NixCommand;
+use crate::error::builder_error;
+use crate::error::nix_exec_error;
+use crate::validation::verification_error;
+use error2::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io::{Seek, SeekFrom},
@@ -11,14 +15,14 @@ use tempfile::{TempDir, tempdir, tempfile};
 use tokio::process::Command;
 
 use crate::{
-    BuilderError, NixExecError,
+    BuilderError,
     nix::{driver::parse_path_info_items_typed, filter::NixPathInfoItem},
     receipt::{Submission, content},
     validation::VerificationError,
 };
 
 async fn run(cmd: &mut Command) -> Result<String, BuilderError> {
-    run_to(cmd, Stdio::piped()).await
+    run_to(cmd, Stdio::piped()).await.attach()
 }
 
 async fn run_to(cmd: &mut Command, stdout: Stdio) -> Result<String, BuilderError> {
@@ -33,20 +37,23 @@ async fn run_to(cmd: &mut Command, stdout: Stdio) -> Result<String, BuilderError
     let out = cmd
         .stdout(stdout)
         .stderr(Stdio::piped())
-        .spawn()?
+        .spawn()
+        .context(builder_error::Io2)?
         .wait_with_output()
-        .await?;
+        .await
+        .context(builder_error::Io2)?;
     if !out.status.success() {
-        return Err(NixExecError::ExitFailure {
+        return Err(nix_exec_error::ExitFailure2 {
             command: if cmd.as_std().get_program() == "nix-store" {
                 NixCommand::Restore
             } else {
                 NixCommand::Verify
             },
             status: out.status,
-            stderr: out.stderr.into(),
+            stderr: out.stderr,
         }
-        .into());
+        .build()
+        .context(builder_error::Nix2));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into())
 }
@@ -72,10 +79,10 @@ pub(crate) fn individual_paths(
             for parent in parents {
                 let degree = degrees
                     .get_mut(parent)
-                    .ok_or(VerificationError::MissingDependency)?;
+                    .context(verification_error::MissingDependency2)?;
                 *degree = degree
                     .checked_sub(1)
-                    .ok_or(VerificationError::DependencyCount)?;
+                    .context(verification_error::DependencyCount2)?;
                 if *degree == 0 {
                     leaves.push(parent);
                 }
@@ -100,9 +107,11 @@ fn cyclic(
         live.insert(hash.clone());
         for reference in &expected
             .get(path)
-            .ok_or(BuilderError::Verification(
-                VerificationError::MissingDependency,
-            ))?
+            .ok_or(
+                verification_error::MissingDependency2
+                    .build()
+                    .context(builder_error::Verification2),
+            )?
             .references
         {
             let dep = reference.hash().clone();
@@ -110,7 +119,7 @@ fn cyclic(
             reverse.entry(dep).or_default().push(hash.clone());
         }
     }
-    Ok(individual_paths(&live, &refs, &reverse)?)
+    individual_paths(&live, &refs, &reverse).context(builder_error::Verification2)
 }
 
 // 环形路径不能加入空的 Nix 二进制缓存。逐项恢复到空目录，再比对恢复后的 NAR 散列。
@@ -132,34 +141,46 @@ async fn restore_one(
         key,
         path,
     ]))
-    .await?;
-    let json =
-        run(Command::new("nix").args(["path-info", "--store", from, "--json", path])).await?;
-    let mut items = parse_path_info_items_typed(&json)?;
+    .await
+    .attach()?;
+    let json = run(Command::new("nix").args(["path-info", "--store", from, "--json", path]))
+        .await
+        .attach()?;
+    let mut items = parse_path_info_items_typed(&json).attach()?;
     if items.len() != 1 || &items[0].path != path {
-        return Err(BuilderError::Verification(VerificationError::Path));
+        return Err(verification_error::Path2
+            .build()
+            .context(builder_error::Verification2));
     }
     let item = items.remove(0);
-    let dir = tempdir()?;
+    let dir = tempdir().context(builder_error::Io2)?;
     let target = dir.path().join("output");
-    let mut nar = tempfile()?;
+    let mut nar = tempfile().context(builder_error::Io2)?;
     run_to(
         Command::new("nix").args(["store", "dump-path", "--store", from, path]),
-        nar.try_clone()?.into(),
+        nar.try_clone().context(builder_error::Io2)?.into(),
     )
-    .await?;
-    if nar.seek(SeekFrom::End(0))? != item.nar_size.get() {
-        return Err(BuilderError::Verification(VerificationError::RestoredSize));
+    .await
+    .attach()?;
+    if nar.seek(SeekFrom::End(0)).context(builder_error::Io2)? != item.nar_size.get() {
+        return Err(verification_error::RestoredSize2
+            .build()
+            .context(builder_error::Verification2));
     }
-    nar.rewind()?;
+    nar.rewind().context(builder_error::Io2)?;
     run(Command::new("nix-store")
         .arg("--restore")
         .arg(&target)
         .stdin(nar))
-    .await?;
-    let hash = run(Command::new("nix").args(["hash", "path"]).arg(target)).await?;
+    .await
+    .attach()?;
+    let hash = run(Command::new("nix").args(["hash", "path"]).arg(target))
+        .await
+        .attach()?;
     if item.nar_hash != hash.trim() {
-        return Err(BuilderError::Verification(VerificationError::Content));
+        return Err(verification_error::Content2
+            .build()
+            .context(builder_error::Verification2));
     }
     Ok(item)
 }
@@ -188,7 +209,8 @@ async fn copy_batch(
             key,
         ])
         .args(paths))
-    .await?;
+    .await
+    .attach()?;
     let mut verify = Command::new("nix");
     verify.args([
         "store",
@@ -203,7 +225,7 @@ async fn copy_batch(
     if recursive {
         verify.arg("--recursive");
     }
-    run(verify.args(paths)).await?;
+    run(verify.args(paths)).await.attach()?;
     Ok(())
 }
 
@@ -223,19 +245,22 @@ pub(crate) async fn verify(
 ) -> Result<(), BuilderError> {
     let capture = &submission.capture;
     let (roots, paths) = if probe_only {
-        let probe = capture
-            .probe
-            .as_ref()
-            .ok_or(BuilderError::Verification(VerificationError::MissingProbe))?;
+        let probe = capture.probe.as_ref().ok_or(
+            verification_error::MissingProbe2
+                .build()
+                .context(builder_error::Verification2),
+        )?;
         (slice::from_ref(probe), slice::from_ref(probe))
     } else {
         (capture.roots.as_slice(), capture.runtime.as_slice())
     };
     if roots.is_empty() {
-        return Err(BuilderError::Verification(VerificationError::MissingRoots));
+        return Err(verification_error::MissingRoots2
+            .build()
+            .context(builder_error::Verification2));
     }
     // 每个平台的探针和运行时闭包各用独立的空文件缓存，不受本机 Store 和其他平台影响。
-    let dest = tempdir()?;
+    let dest = tempdir().context(builder_error::Io2)?;
     let to = &destination(&dest);
     let key = format!("{key} {}", OFFICIAL_KEY.as_str());
     let expected = capture
@@ -243,31 +268,33 @@ pub(crate) async fn verify(
         .iter()
         .map(|item| (&item.path, item))
         .collect::<HashMap<_, _>>();
-    let individual = cyclic(paths, &expected)?;
+    let individual = cyclic(paths, &expected).attach()?;
     let mut actual = Vec::new();
     if individual.is_empty() {
-        copy_batch(roots, from, to, &key, true).await?;
+        copy_batch(roots, from, to, &key, true).await.attach()?;
         let json = run(Command::new("nix")
             .args(["path-info", "--store", to, "--recursive", "--json"])
             .args(roots))
-        .await?;
-        actual = parse_path_info_items_typed(&json)?;
+        .await
+        .attach()?;
+        actual = parse_path_info_items_typed(&json).attach()?;
     } else {
         let mut ordinary = Vec::new();
         for path in paths {
             if individual.contains(path.hash()) {
-                actual.push(restore_one(from, &key, path).await?);
+                actual.push(restore_one(from, &key, path).await.attach()?);
             } else {
                 ordinary.push(path.clone());
             }
         }
         for batch in ordinary.chunks(VERIFY_BATCH) {
-            copy_batch(batch, from, to, &key, false).await?;
+            copy_batch(batch, from, to, &key, false).await.attach()?;
             let json = run(Command::new("nix")
                 .args(["path-info", "--store", to, "--json"])
                 .args(batch))
-            .await?;
-            actual.extend(parse_path_info_items_typed(&json)?);
+            .await
+            .attach()?;
+            actual.extend(parse_path_info_items_typed(&json).attach()?);
         }
     }
     let found = actual
@@ -275,14 +302,20 @@ pub(crate) async fn verify(
         .map(|item| (&item.path, item))
         .collect::<HashMap<_, _>>();
     if found.len() != paths.len() {
-        return Err(BuilderError::Verification(VerificationError::ClosureSize));
+        return Err(verification_error::ClosureSize2
+            .build()
+            .context(builder_error::Verification2));
     }
     for name in paths {
         let (Some(a), Some(b)) = (expected.get(name), found.get(name)) else {
-            return Err(BuilderError::Verification(VerificationError::MissingPath));
+            return Err(verification_error::MissingPath2
+                .build()
+                .context(builder_error::Verification2));
         };
-        if content(a)? != content(b)? {
-            return Err(BuilderError::Verification(VerificationError::NarMismatch));
+        if content(a) != content(b) {
+            return Err(verification_error::NarMismatch2
+                .build()
+                .context(builder_error::Verification2));
         }
     }
     Ok(())

@@ -1621,7 +1621,7 @@ dependencies = [
 
 [[package]]
 name = "nixcache"
-version = "16.0.0"
+version = "17.0.0"
 dependencies = [
  "age",
  "arc-swap",
@@ -1652,7 +1652,6 @@ dependencies = [
  "serde_json",
  "strum",
  "tempfile",
- "thiserror 2.0.27",
  "time",
  "tokio",
  "tokio-util",

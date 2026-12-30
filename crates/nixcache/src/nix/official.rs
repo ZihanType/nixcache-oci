@@ -1,6 +1,9 @@
 //! 捕获时只向官方缓存发送候选路径的哈希。保留可离线复验的签名，不下载 NAR。
+use crate::error::builder_error;
+use crate::validation::export_error;
 use error2::prelude::*;
 use nixcache_core::PublicKey;
+use nixcache_core::signature::fingerprint;
 use nixcache_core::widen;
 use std::time::Duration;
 
@@ -10,13 +13,11 @@ use nixcache_core::{
     signature::OFFICIAL_KEY,
 };
 use reqwest::{Client, ClientBuilder, StatusCode, redirect::Policy, retry};
-use thiserror::Error;
 
 use super::filter::NixPathInfoItem;
 use crate::{
     BuilderError,
-    receipt::{content, fingerprint, official_signature},
-    validation::ExportError,
+    receipt::{content, official_signature},
 };
 
 // narinfo 是短文本，限制为 1 MiB，兼顾大型引用列表和异常响应的内存上限。
@@ -34,34 +35,34 @@ fn only_third_party(item: &NixPathInfoItem, own_key: Option<&PublicKey>) -> bool
 }
 
 // 只保留可用于诊断的分类。原始网络错误、响应头和正文不得传给日志或回执。
-#[derive(Debug, Error)]
+#[derive(Debug, Error2)]
+#[error2(module, vis(pub))]
 pub(crate) enum LookupError {
-    #[error("官方来源不可用")]
-    Origin,
-    #[error("官方请求返回 {0}")]
-    Http(StatusCode),
-    #[error("官方请求超时")]
-    Timeout,
-    #[error("官方请求传输失败")]
-    Transport,
-    #[error("官方 narinfo 超出大小上限")]
-    TooLarge,
-    #[error("官方 narinfo 格式无效")]
-    Metadata,
-    #[error("官方路径哈希不符")]
-    Hash,
-    #[error("官方路径签名无效")]
-    Signature,
-}
-
-impl From<reqwest::Error> for LookupError {
-    fn from(error: reqwest::Error) -> Self {
-        if error.is_timeout() {
-            Self::Timeout
-        } else {
-            Self::Transport
-        }
-    }
+    #[error2(display("官方来源不可用"))]
+    Origin { backtrace: Backtrace },
+    #[error2(display("官方请求返回 {status}"))]
+    Http {
+        status: StatusCode,
+        backtrace: Backtrace,
+    },
+    #[error2(display("官方请求超时"))]
+    Timeout {
+        source: reqwest::Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("官方请求传输失败"))]
+    Transport {
+        source: reqwest::Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("官方 narinfo 超出大小上限"))]
+    TooLarge { backtrace: Backtrace },
+    #[error2(display("官方 narinfo 格式无效"))]
+    Metadata { backtrace: Backtrace },
+    #[error2(display("官方路径哈希不符"))]
+    Hash { backtrace: Backtrace },
+    #[error2(display("官方路径签名无效"))]
+    Signature { backtrace: Backtrace },
 }
 
 pub(crate) async fn lookup(
@@ -69,35 +70,64 @@ pub(crate) async fn lookup(
     base: &str,
     hash: &StoreHash,
 ) -> Result<NarInfo, LookupError> {
-    let mut response = client.get(format!("{base}/{hash}.narinfo")).send().await?;
+    let mut response = client
+        .get(format!("{base}/{hash}.narinfo"))
+        .send()
+        .await
+        .map_err(|error| {
+            if error.is_timeout() {
+                error.without_url().context(lookup_error::Timeout2)
+            } else {
+                error.without_url().context(lookup_error::Transport2)
+            }
+        })?;
     if response.status() != StatusCode::OK {
-        return Err(LookupError::Http(response.status()));
+        return lookup_error::Http2 {
+            status: response.status(),
+        }
+        .fail();
     }
     if response
         .content_length()
         .is_some_and(|n| n > widen(MAX_NARINFO_BYTES))
     {
-        return Err(LookupError::TooLarge);
+        return lookup_error::TooLarge2.fail();
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        if error.is_timeout() {
+            error.without_url().context(lookup_error::Timeout2)
+        } else {
+            error.without_url().context(lookup_error::Transport2)
+        }
+    })? {
         if body
             .len()
             .checked_add(chunk.len())
             .is_none_or(|size| size > MAX_NARINFO_BYTES)
         {
-            return Err(LookupError::TooLarge);
+            return lookup_error::TooLarge2.fail();
         }
         body.extend_from_slice(&chunk);
     }
     str::from_utf8(&body)
         .ok()
-        .and_then(|text| NarInfo::parse(text).attach().ok())
-        .ok_or(LookupError::Metadata)
+        .and_then(|text| NarInfo::parse(text).ok())
+        .context(lookup_error::Metadata2)
 }
 
 async fn fetch(client: &Client, base: &str, hash: &StoreHash) -> Option<NarInfo> {
-    lookup(client, base, hash).await.ok()
+    match lookup(client, base, hash).await {
+        Ok(info) => Some(info),
+        Err(LookupError::Http {
+            status: StatusCode::NOT_FOUND,
+            ..
+        }) => None,
+        Err(error) => {
+            tracing::warn!(target:"nixcache::diagnostic", "未取得官方证明，继续按本地证据处理\n{}",error.backtrace().error_message());
+            None
+        }
+    }
 }
 
 fn builder() -> ClientBuilder {
@@ -114,9 +144,11 @@ pub(crate) fn dependency_client() -> Option<Client> {
 }
 
 pub(crate) fn client() -> Result<Client, BuilderError> {
-    builder()
-        .build()
-        .map_err(|_| BuilderError::Export(ExportError::OfficialClient))
+    builder().build().map_err(|_| {
+        export_error::OfficialClient2
+            .build()
+            .context(builder_error::Export2)
+    })
 }
 
 /// 重建可隔离缺证项，但权限、限流和断流必须让重建失败。
@@ -125,12 +157,27 @@ pub(crate) async fn recover(
     hash: &StoreHash,
 ) -> Result<Option<OfficialEvidence>, BuilderError> {
     use LookupError::*;
-    match required(client, hash).await {
+    match required(client, hash).await.attach() {
         Ok(proof) => Ok(Some(proof)),
-        Err(Http(StatusCode::NOT_FOUND) | TooLarge | Metadata | Hash | Signature) => Ok(None),
-        Err(Origin) => Err(BuilderError::Export(ExportError::MissingSource)),
-        Err(Http(_)) => Err(BuilderError::Export(ExportError::OfficialStatus)),
-        Err(Timeout | Transport) => Err(BuilderError::Export(ExportError::OfficialTransport)),
+        Err(
+            Http {
+                status: StatusCode::NOT_FOUND,
+                ..
+            }
+            | TooLarge { .. }
+            | Metadata { .. }
+            | Hash { .. }
+            | Signature { .. },
+        ) => Ok(None),
+        Err(Origin { .. }) => Err(export_error::MissingSource2
+            .build()
+            .context(builder_error::Export2)),
+        Err(Http { .. }) => Err(export_error::OfficialStatus2
+            .build()
+            .context(builder_error::Export2)),
+        Err(Timeout { .. } | Transport { .. }) => Err(export_error::OfficialTransport2
+            .build()
+            .context(builder_error::Export2)),
     }
 }
 
@@ -139,32 +186,31 @@ pub(crate) async fn required(
     client: &Client,
     hash: &StoreHash,
 ) -> Result<OfficialEvidence, LookupError> {
-    let base = origin().ok_or(LookupError::Origin)?;
-    let info = lookup(client, &base, hash).await?;
-    verified(&info, hash)
+    let base = origin().context(lookup_error::Origin2)?;
+    let info = lookup(client, &base, hash).await.attach()?;
+    verified(&info, hash).attach()
 }
 
 fn verified(info: &NarInfo, hash: &StoreHash) -> Result<OfficialEvidence, LookupError> {
     if info.store_hash() != hash {
-        return Err(LookupError::Hash);
+        return lookup_error::Hash2.fail();
     }
     let message = fingerprint(
         &info.store_path,
         &info.nar_hash,
         info.nar_size,
         &info.references,
-    )
-    .map_err(|_| LookupError::Metadata)?;
+    );
     OfficialEvidence::try_from(OfficialEvidenceFields {
         store_path: info.store_path.clone(),
         nar_hash: info.nar_hash.clone(),
         nar_size: info.nar_size,
         references: info.references.clone(),
         signature: official_signature(&message, &info.signatures)
-            .ok_or(LookupError::Signature)?
+            .context(lookup_error::Signature2)?
             .to_owned(),
     })
-    .map_err(|_| LookupError::Metadata)
+    .map_err(|_| lookup_error::Metadata2.build())
 }
 
 /// 官方来源固定。回环测试构建绝不访问生产缓存。
@@ -195,7 +241,6 @@ fn proof(item: &NixPathInfoItem, signature: &NixSignature) -> Option<OfficialEvi
         references: item.normalized_references(),
         signature: signature.to_owned(),
     })
-    .attach()
     .ok()
 }
 
@@ -211,7 +256,7 @@ pub(crate) fn claims_official(item: &NixPathInfoItem) -> bool {
 }
 
 async fn query(item: &NixPathInfoItem, key: &PublicKey, base: &str) -> Option<OfficialEvidence> {
-    let expected = content(item).ok()?;
+    let expected = content(item);
     if let Some(evidence) = local(item, &expected) {
         return Some(evidence);
     }
@@ -275,7 +320,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(proof.verify().unwrap().1, content(&item).unwrap());
+        assert_eq!(proof.verify().unwrap().1, content(&item));
         let mut other = item.clone().into_fields();
         other.nar_size = other.nar_size.checked_add(1).unwrap();
         let other = NixPathInfoItem::try_from(other).unwrap();
@@ -288,7 +333,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_ne!(conflict.verify().unwrap().1, content(&other).unwrap());
+        assert_ne!(conflict.verify().unwrap().1, content(&other));
         let mut known = item;
         known.set_signatures(vec![proof.signature.clone()]);
         assert!(

@@ -1,4 +1,6 @@
+use nixcache_core::json::json_error;
 // 独立核对 已验签的生产快照与 Packages 可读版本，始终通过 HEAD 核实归档，不下载 NAR。
+use crate::error::builder_error;
 use error2::prelude::*;
 mod diagnostic;
 
@@ -19,19 +21,12 @@ use nixcache_ghcr::{
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::to_vec_pretty;
-use thiserror::Error;
 use time::UtcDateTime;
 use tokio::fs;
 
 use crate::{
-    BuilderError,
-    cli::ReadArgs,
-    error::Failures,
-    init::check_private_package,
-    inputs::Inputs,
-    options::DEFAULT_BASELINE_TAG as TAG,
-    production::Production,
-    receipt::{check_entry, fingerprint},
+    BuilderError, cli::ReadArgs, error::Failures, init::check_private_package, inputs::Inputs,
+    options::DEFAULT_BASELINE_TAG as TAG, production::Production, receipt::check_entry,
     server::read_index,
 };
 
@@ -47,11 +42,14 @@ pub async fn probe(
     max_bytes: u64,
     ctx: &Inputs,
 ) -> Result<(), BuilderError> {
-    let (repo, registry, credentials) = args.oci.authenticated(&args.auth)?;
+    let (repo, registry, credentials) = args
+        .oci
+        .authenticated(&args.auth)
+        .context(builder_error::Cli2)?;
     let oci = create_tokio_reqwest_client(&registry, &repo, credentials, false, ctx.transport())
-        .attach()?;
-    let key = ctx.public_key()?.to_owned();
-    let entries = read_index(&oci, key.clone()).await?;
+        .context(builder_error::Oci2)?;
+    let key = ctx.public_key().context(builder_error::Cli2)?.to_owned();
+    let entries = read_index(&oci, key.clone()).await.attach()?;
     let entry = entries
         .values()
         .filter(|e| {
@@ -66,32 +64,47 @@ pub async fn probe(
                 && m.file_size.is_some_and(|n| n.get() <= max_bytes)
         })
         .max_by_key(|e| &e.added)
-        .ok_or(InventoryError::ProbeMissing { system, max_bytes })?;
-    let m = &entry.narinfo_meta;
-    let content = fingerprint(&m.store_path, &m.nar_hash, entry.nar_size, &m.references)?;
-    check_entry(entry, &content, &key, system)?;
-    fs::write(args.output, to_vec_pretty(entry)?).await?;
+        .context(inventory_error::ProbeMissing2 { system, max_bytes })
+        .context(builder_error::Inventory2)?;
+    let content = entry.fingerprint();
+    check_entry(entry, &content, &key, system).attach()?;
+    fs::write(
+        args.output,
+        to_vec_pretty(entry)
+            .context(json_error::Encode2)
+            .context(builder_error::Json2)?,
+    )
+    .await
+    .context(builder_error::Io2)?;
     Ok(())
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error2)]
+#[error2(module, vis(pub))]
 pub enum InventoryError {
-    #[error("存储盘点的累计数量超出范围")]
-    Overflow,
-    #[error("剩余请求数超过盘点预算")]
-    Budget,
-    #[error("未找到符合条件的 {system} 探针，字节上限 {max_bytes}")]
-    ProbeMissing { system: SystemArch, max_bytes: u64 },
-    #[error("缺少路径清单，路径 {0}")]
-    ManifestMissing(String),
-    #[error("缺少压缩大小，路径 {0}")]
-    SizeMissing(String),
-    #[error("缓存包不存在")]
-    PackageMissing,
-    #[error("无效的 OCI 清单")]
-    InvalidManifest,
-    #[error("存储盘点不完整，已保存部分报告{0}")]
-    Incomplete(Failures<Failure>),
+    #[error2(display("存储盘点的累计数量超出范围"))]
+    Overflow { backtrace: Backtrace },
+    #[error2(display("剩余请求数超过盘点预算"))]
+    Budget { backtrace: Backtrace },
+    #[error2(display("未找到符合条件的 {system} 探针，字节上限 {max_bytes}"))]
+    ProbeMissing {
+        system: SystemArch,
+        max_bytes: u64,
+        backtrace: Backtrace,
+    },
+    #[error2(display("缺少路径清单，路径 {value}"))]
+    ManifestMissing { value: String, backtrace: Backtrace },
+    #[error2(display("缺少压缩大小，路径 {value}"))]
+    SizeMissing { value: String, backtrace: Backtrace },
+    #[error2(display("缓存包不存在"))]
+    PackageMissing { backtrace: Backtrace },
+    #[error2(display("无效的 OCI 清单"))]
+    InvalidManifest { backtrace: Backtrace },
+    #[error2(display("存储盘点不完整，已保存部分报告{value}"))]
+    Incomplete {
+        value: Failures<Failure>,
+        backtrace: Backtrace,
+    },
 }
 
 #[derive(Deserialize)]
@@ -131,7 +144,7 @@ impl TryFrom<ManifestFields> for Manifest {
             (Some(_), Some(_), _)
             | (Some(_), None, Some(_))
             | (None, None, _)
-            | (None, Some(_), None) => Err(InventoryError::InvalidManifest),
+            | (None, Some(_), None) => inventory_error::InvalidManifest2.fail(),
         }
     }
 }
@@ -341,12 +354,26 @@ impl Scan {
         self.enqueue(Kind::Manifest, snapshot.digest(), true);
         for entry in snapshot.entries.values() {
             // 快照加载已复算签名、唯一归档层和清单摘要。读取实物时按该摘要核对全部字节。
-            let manifest = entry.manifest.as_ref().ok_or_else(|| {
-                InventoryError::ManifestMissing(entry.narinfo_meta.store_path.to_string())
-            })?;
-            let size = entry.narinfo_meta.file_size.ok_or_else(|| {
-                InventoryError::SizeMissing(entry.narinfo_meta.store_path.to_string())
-            })?;
+            let manifest = entry
+                .manifest
+                .as_ref()
+                .ok_or_else(|| {
+                    inventory_error::ManifestMissing2 {
+                        value: entry.narinfo_meta.store_path.to_string(),
+                    }
+                    .build()
+                })
+                .context(builder_error::Inventory2)?;
+            let size = entry
+                .narinfo_meta
+                .file_size
+                .ok_or_else(|| {
+                    inventory_error::SizeMissing2 {
+                        value: entry.narinfo_meta.store_path.to_string(),
+                    }
+                    .build()
+                })
+                .context(builder_error::Inventory2)?;
             self.archive(
                 &ContentDigest::from(&entry.nar_digest),
                 size.get(),
@@ -465,18 +492,18 @@ impl Scan {
             category.bytes = category
                 .bytes
                 .checked_add(u128::from(bytes))
-                .ok_or(InventoryError::Overflow)?;
+                .context(inventory_error::Overflow2)?;
             category.objects = category
                 .objects
                 .checked_add(1)
-                .ok_or(InventoryError::Overflow)?;
+                .context(inventory_error::Overflow2)?;
         }
         Ok(Inventory {
             total_bytes: categories
                 .iter()
                 .map(|c| c.bytes)
                 .try_fold(0u128, u128::checked_add)
-                .ok_or(InventoryError::Overflow)?,
+                .context(inventory_error::Overflow2)?,
             categories,
             complete: self.issues.is_empty(),
             issues: &self.issues,
@@ -495,20 +522,25 @@ async fn read(oci: &Client, (kind, id): Task) -> Read {
                 oci.manifests()
                     .get_with_digest(&id)
                     .await
-                    .attach()?
+                    .context(builder_error::Oci2)?
                     .map(|raw| {
                         Ok((
                             widen(raw.body().len()),
-                            from_slice(raw.body().as_bytes()).attach()?,
+                            from_slice(raw.body().as_bytes()).context(builder_error::Json2)?,
                         ))
                     })
                     .transpose()
             }
-            .await;
+            .await
+            .attach();
             Read::Manifest(id, result)
         }
         Kind::Head => {
-            let result = oci.blobs().head_size(&id).await.map_err(BuilderError::from);
+            let result = oci
+                .blobs()
+                .head_size(&id)
+                .await
+                .context(builder_error::Oci2);
             Read::Head(id, result)
         }
     }
@@ -519,9 +551,13 @@ pub async fn run(
     request_budget: NonZeroUsize,
     ctx: &Inputs,
 ) -> Result<(), BuilderError> {
-    let (repo, registry, credentials) = args.oci.authenticated(&args.auth)?;
-    let transport =
-        ReqwestTransport::inventory(request_budget.get()).context(oci_error::Transport2)?;
+    let (repo, registry, credentials) = args
+        .oci
+        .authenticated(&args.auth)
+        .context(builder_error::Cli2)?;
+    let transport = ReqwestTransport::inventory(request_budget.get())
+        .context(oci_error::Transport2)
+        .context(builder_error::Oci2)?;
     let oci = OciClient::with_reqwest_transport(
         &registry,
         &repo,
@@ -530,15 +566,15 @@ pub async fn run(
         transport,
         ctx.transport(),
     )
-    .attach()?;
-    check_private_package(&oci).await?;
+    .context(builder_error::Oci2)?;
+    check_private_package(&oci).await.attach()?;
     let started = timestamp::precise_z(UtcDateTime::now());
-    let api = oci.github().attach()?;
+    let api = oci.github().context(builder_error::Oci2)?;
     let mut scan = Scan::default();
-    let key = ctx.public_key()?.to_owned();
-    let initial = match Production::load(&oci, &key, None).await {
+    let key = ctx.public_key().context(builder_error::Cli2)?.to_owned();
+    let initial = match Production::load(&oci, &key, None).await.attach() {
         Ok(snapshot) => {
-            scan.production(&snapshot)?;
+            scan.production(&snapshot).attach()?;
             scan.drain(&oci, true).await;
             Some(snapshot.digest().to_owned())
         }
@@ -551,12 +587,16 @@ pub async fn run(
     let page = async |number| -> Result<Vec<ContentDigest>, BuilderError> {
         api.version_page(number)
             .await
-            .attach()?
-            .ok_or_else(|| InventoryError::PackageMissing.into())
+            .context(builder_error::Oci2)?
+            .ok_or_else(|| {
+                inventory_error::PackageMissing2
+                    .build()
+                    .context(builder_error::Inventory2)
+            })
     };
     let mut first = None;
     for number in 1..=PAGE_LIMIT {
-        let items = match page(number).await {
+        let items = match page(number).await.attach() {
             Ok(items) => items,
             Err(error) => {
                 scan.log_failure(
@@ -575,7 +615,8 @@ pub async fn run(
         scan.versions = scan
             .versions
             .checked_add(items.len())
-            .ok_or(InventoryError::Overflow)?;
+            .context(inventory_error::Overflow2)
+            .context(builder_error::Inventory2)?;
         for id in &items {
             scan.enqueue(Kind::Manifest, id, true);
         }
@@ -607,20 +648,21 @@ pub async fn run(
             .await
             .attach()
             .map(|response| response.map(|raw| raw.into_digest()))
-            .map_err(BuilderError::from);
+            .context(builder_error::Oci2);
         scan.check_snapshot(&digest, latest, TAG);
     }
     if let Some(items) = first {
-        scan.check_snapshot(&items, page(1).await.map(Some), "1");
+        scan.check_snapshot(&items, page(1).await.attach().map(Some), "1");
     }
-    let mut inventory = scan.report()?;
+    let mut inventory = scan.report().context(builder_error::Inventory2)?;
     if let Some(remaining) = oci.transport().remaining_requests() {
         inventory.request_budget = Some(request_budget);
         inventory.requests = Some(
             request_budget
                 .get()
                 .checked_sub(remaining)
-                .ok_or(InventoryError::Budget)?,
+                .context(inventory_error::Budget2)
+                .context(builder_error::Inventory2)?,
         );
     }
     let report = Report {
@@ -629,9 +671,18 @@ pub async fn run(
         measured_at: timestamp::precise_z(UtcDateTime::now()),
         inventory,
     };
-    fs::write(args.output, to_vec_pretty(&report)?).await?;
+    fs::write(
+        args.output,
+        to_vec_pretty(&report)
+            .context(json_error::Encode2)
+            .context(builder_error::Json2)?,
+    )
+    .await
+    .context(builder_error::Io2)?;
     if let Some(failures) = Failures::from_vec(scan.failures) {
-        return Err(InventoryError::Incomplete(failures).into());
+        return Err(inventory_error::Incomplete2 { value: failures }
+            .build()
+            .context(builder_error::Inventory2));
     }
     Ok(())
 }
@@ -705,7 +756,7 @@ mod tests {
                 .get_with_digest(&INITIAL_MARKER)
                 .await
                 .map(|v| v.map(|raw| raw.into_body()))
-                .map_err(BuilderError::from);
+                .context(builder_error::Oci2);
             scan.check_snapshot(
                 &r#"{"layers":[]}"#.to_owned(),
                 result,
@@ -724,7 +775,13 @@ mod tests {
     fn snapshot_change_is_distinct_from_a_failed_read() {
         let mut scan = Scan::default();
         scan.check_snapshot(&"initial", Ok(Some("changed")), "nixcache-initialized");
-        scan.check_snapshot(&"initial", Err(InventoryError::PackageMissing.into()), "1");
+        scan.check_snapshot(
+            &"initial",
+            Err(inventory_error::PackageMissing2
+                .build()
+                .context(builder_error::Inventory2)),
+            "1",
+        );
         let report = scan.report().unwrap();
         assert!(!report.complete);
         assert_eq!(report.failures[0].reason, Reason::Changed);

@@ -22,16 +22,16 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::TryStreamExt;
-use nixcache_core::{NarInfo, StoreHash, signature::OFFICIAL_KEY};
+use nixcache_core::{
+    NarInfo, StoreHash,
+    signature::{OFFICIAL_KEY, fingerprint, verify_signature},
+};
 use scc::HashMap;
 
-use super::error::ProxyIndexError;
-use crate::{
-    nix::{
-        diagnostic::{Cause, Failures},
-        exporter::ExportPhase,
-    },
-    receipt::{fingerprint, verify_signature},
+use super::error::{ProxyIndexError, proxy_index_error};
+use crate::nix::{
+    diagnostic::{Cause, Failures},
+    exporter::ExportPhase,
 };
 
 // 只允许显式刷新成功后恢复。校验错误优先于普通断连，不能转为回源提示。
@@ -101,7 +101,7 @@ impl ReadHealth {
     }
 
     pub(super) fn failed(&self, error: &ProxyIndexError) {
-        let fault = if matches!(error, ProxyIndexError::Integrity) {
+        let fault = if matches!(error, ProxyIndexError::Integrity { .. }) {
             CORRUPT
         } else {
             UNAVAILABLE
@@ -123,41 +123,57 @@ impl ReadHealth {
     }
 
     // Nix 可能把无效签名当作没有替代品。提前将它记为不可降级的故障。
-    pub(super) fn verify(&self, hash: &StoreHash, body: &str, private: bool) -> Option<String> {
-        let verified = NarInfo::parse(body).attach().ok().and_then(|info| {
-            let key = if private {
-                self.private_key.as_deref()?
-            } else {
-                &OFFICIAL_KEY
-            };
-            if info.store_path.hash() != hash {
-                return None;
-            }
-            let message = fingerprint(
-                &info.store_path,
-                &info.nar_hash,
-                info.nar_size,
-                &info.references,
-            )
-            .ok()?;
-            verify_signature(key, &message, &info.signatures).ok()?;
-            if !private {
-                // 官方 URL 可使用未压缩的 NarHash。把压缩摘要和大小放入本地 URL，
-                // 即使 Nix 缓存了 narinfo、代理已重启，后续下载仍能使用同一份元数据。
-                let digest = info.file_hash.as_ref()?.nix32();
-                let size = info.file_size?;
-                // 仅在输出边界改写 URL，原始 narinfo 始终保留通过校验的基本文件名。
-                let url = format!("URL: {}", info.url());
-                let pinned = format!("URL: nar/{size}/{digest}/{}", info.nar_basename);
-                return Some(info.to_narinfo_string().replacen(&url, &pinned, 1));
-            }
-            Some(info.to_narinfo_string())
-        });
-        if verified.is_none() {
+    pub(super) fn verify(
+        &self,
+        hash: &StoreHash,
+        body: &str,
+        private: bool,
+    ) -> Result<String, ProxyIndexError> {
+        let verified = self.verify_narinfo(hash, body, private).attach();
+        if verified.is_err() {
             self.failed_read(ServerCause::NarinfoVerification);
             self.fault.store(CORRUPT, Ordering::Relaxed);
         }
         verified
+    }
+
+    fn verify_narinfo(
+        &self,
+        hash: &StoreHash,
+        body: &str,
+        private: bool,
+    ) -> Result<String, ProxyIndexError> {
+        let info = NarInfo::parse(body).map_err(|_| proxy_index_error::Integrity2.build())?;
+        let key = if private {
+            self.private_key
+                .as_deref()
+                .context(proxy_index_error::Integrity2)?
+        } else {
+            &OFFICIAL_KEY
+        };
+        if info.store_path.hash() != hash {
+            return proxy_index_error::Integrity2.fail();
+        }
+        let message = fingerprint(
+            &info.store_path,
+            &info.nar_hash,
+            info.nar_size,
+            &info.references,
+        );
+        verify_signature(key, &message, &info.signatures).context(proxy_index_error::Integrity2)?;
+        if private {
+            return Ok(info.to_narinfo_string());
+        }
+        // 把压缩摘要和大小放入本地 URL，代理重启后仍可使用 Nix 缓存的 narinfo。
+        let digest = info
+            .file_hash
+            .as_ref()
+            .context(proxy_index_error::Integrity2)?
+            .nix32();
+        let size = info.file_size.context(proxy_index_error::Integrity2)?;
+        let url = format!("URL: {}", info.url());
+        let pinned = format!("URL: nar/{size}/{digest}/{}", info.nar_basename);
+        Ok(info.to_narinfo_string().replacen(&url, &pinned, 1))
     }
 
     fn observe(&self, response: Response) -> Response {
@@ -313,10 +329,10 @@ mod tests {
                     &body.replace("NarSize: 107519848", "NarSize: 100"),
                     false
                 )
-                .is_none()
+                .is_err()
         );
         assert_eq!(health.status(), (false, true));
-        assert!(health.verify(hash, body, true).is_none());
+        assert!(health.verify(hash, body, true).is_err());
     }
 
     #[tokio::test]

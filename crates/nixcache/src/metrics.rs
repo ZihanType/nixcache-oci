@@ -1,6 +1,8 @@
 //! 上传以每次 HTTP 请求实际发送的正文计量，失败尝试和重试分别统计。
+use crate::error::builder_error;
 use error2::prelude::*;
 use nixcache_core::Repository;
+use nixcache_core::json::json_error;
 use nixcache_core::{
     RunAttempt, SystemArch,
     json::{JsonError, from_slice},
@@ -15,7 +17,6 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
 };
-use thiserror::Error;
 use time::UtcDateTime;
 use zeroize::Zeroizing;
 
@@ -29,66 +30,84 @@ use crate::{
 // 单个计量产物最大 16 MiB，损坏的日志不能无限分配内存。
 const JOURNAL_LIMIT: u64 = 16 << 20;
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error2)]
+#[error2(module, vis(pub))]
 pub enum MetricsError {
-    #[error("无法打开计量附件密钥")]
-    Key(#[source] ArtifactError),
-    #[error("上传计量不完整，已保存部分报告{0}")]
-    Incomplete(Failures<Failure>),
-}
-
-#[derive(Debug, Error)]
-enum Problem {
-    #[error("上传计量合计溢出")]
-    Overflow,
-    #[error("独立正文大小超过私有上传量")]
-    Inconsistent,
-    #[error("无法核对预期计量来源")]
-    Expected(#[source] JsonError),
-    #[error("无法读取计量文件或目录")]
-    Read(#[from] io::Error),
-    #[error("计量来源无效")]
-    Unknown,
-    #[error("计量文件类型无效或超过上限")]
-    File,
-    #[error("计量附件重复")]
-    Duplicate,
-    #[error("缺少计量文件")]
-    Missing,
-    #[error("计量附件认证失败")]
-    Authentication(#[source] ArtifactError),
-    #[error("第 {line} 行计量记录无效")]
-    Record {
-        line: usize,
-        #[source]
-        source: JsonError,
+    #[error2(display("无法打开计量附件密钥"))]
+    Key { source: ArtifactError },
+    #[error2(display("上传计量不完整，已保存部分报告{value}"))]
+    Incomplete {
+        value: Failures<Failure>,
+        backtrace: Backtrace,
     },
-    #[error("第 {0} 行计量版本无效")]
-    Version(usize),
-    #[error("第 {0} 行时间顺序无效")]
-    TimeOrder(usize),
-    #[error("第 {0} 行分块与实际字节数不符")]
-    TimelineSize(usize),
-    #[error("第 {0} 行缺少请求体身份")]
-    Identity(usize),
-    #[error("第 {0} 行请求编号重复或顺序无效")]
-    Order(usize),
-    #[error("第 {0} 行开始的请求中断")]
-    Interrupted(usize),
-    #[error("缺少计量初始化记录")]
-    Uninitialized,
-    #[error("没有可核对的计量来源")]
-    Empty,
 }
 
-#[derive(Debug, Error)]
-#[error("{label} {problem}")]
+#[derive(Debug, Error2)]
+#[error2(module, vis(pub))]
+enum Problem {
+    #[error2(display("上传计量合计溢出"))]
+    Overflow { backtrace: Backtrace },
+    #[error2(display("独立正文大小超过私有上传量"))]
+    Inconsistent { backtrace: Backtrace },
+    #[error2(display("无法核对预期计量来源"))]
+    Expected { source: JsonError },
+    #[error2(display("无法读取计量文件或目录"))]
+    Read {
+        source: io::Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("计量来源无效"))]
+    Unknown { backtrace: Backtrace },
+    #[error2(display("计量文件类型无效或超过上限"))]
+    File { backtrace: Backtrace },
+    #[error2(display("计量附件重复"))]
+    Duplicate { backtrace: Backtrace },
+    #[error2(display("缺少计量文件"))]
+    Missing { backtrace: Backtrace },
+    #[error2(display("计量附件认证失败"))]
+    Authentication { source: ArtifactError },
+    #[error2(display("第 {line} 行计量记录无效"))]
+    Record { line: usize, source: JsonError },
+    #[error2(display("第 {value} 行计量版本无效"))]
+    Version { value: usize, backtrace: Backtrace },
+    #[error2(display("第 {value} 行时间顺序无效"))]
+    TimeOrder { value: usize, backtrace: Backtrace },
+    #[error2(display("第 {value} 行分块与实际字节数不符"))]
+    TimelineSize { value: usize, backtrace: Backtrace },
+    #[error2(display("第 {value} 行缺少请求体身份"))]
+    Identity { value: usize, backtrace: Backtrace },
+    #[error2(display("第 {value} 行请求编号重复或顺序无效"))]
+    Order { value: usize, backtrace: Backtrace },
+    #[error2(display("第 {value} 行开始的请求中断"))]
+    Interrupted { value: usize, backtrace: Backtrace },
+    #[error2(display("缺少计量初始化记录"))]
+    Uninitialized { backtrace: Backtrace },
+    #[error2(display("没有可核对的计量来源"))]
+    Empty { backtrace: Backtrace },
+}
+
+#[derive(Debug)]
 pub struct Failure {
     label: String,
-    #[source]
     problem: Problem,
     // 文件名只在本地排查，公开摘要只显示固定标签和问题分类。
     pub path: PathBuf,
+}
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { label, problem, .. } = self;
+        write!(f, "{label} {problem}")
+    }
+}
+
+impl Failure {
+    pub(crate) fn trace(&self) -> String {
+        format!(
+            "{}\n{}",
+            self.path.display(),
+            self.problem.backtrace().error_message()
+        )
+    }
 }
 
 impl Serialize for Failure {
@@ -114,10 +133,12 @@ struct Source {
 impl FromStr for Source {
     type Err = Problem;
     fn from_str(raw: &str) -> Result<Self, Problem> {
-        let (prefix, n) = raw.rsplit_once("-attempt-").ok_or(Problem::Unknown)?;
-        let attempt = n.parse::<RunAttempt>().map_err(|_| Problem::Unknown)?;
+        let (prefix, n) = raw.rsplit_once("-attempt-").context(problem::Unknown2)?;
+        let attempt = n
+            .parse::<RunAttempt>()
+            .map_err(|_| problem::Unknown2.build())?;
         if n != attempt.to_string() {
-            return Err(Problem::Unknown);
+            return problem::Unknown2.fail();
         }
         let stage = match prefix {
             "nixcache-upload-prepare" => Stage::Prepare,
@@ -126,8 +147,8 @@ impl FromStr for Source {
             _ => {
                 let system = prefix
                     .strip_prefix("nixcache-upload-build-")
-                    .ok_or(Problem::Unknown)?;
-                Stage::Build(system.parse().map_err(|_| Problem::Unknown)?)
+                    .context(problem::Unknown2)?;
+                Stage::Build(system.parse().map_err(|_| problem::Unknown2.build())?)
             }
         };
         Ok(Self { stage, attempt })
@@ -153,24 +174,24 @@ impl Source {
         let (job, n) = raw
             .strip_suffix(" 次运行）")
             .and_then(|s| s.rsplit_once("（第 "))
-            .ok_or(Problem::Unknown)?;
+            .context(problem::Unknown2)?;
         let stage = match job {
             "缓存初始化" => Stage::Prepare,
             "索引与账本" => Stage::Publish,
             "GC 元数据上传" => Stage::Gc,
             _ => Stage::Build(
                 job.strip_suffix(" 上传")
-                    .ok_or(Problem::Unknown)?
+                    .context(problem::Unknown2)?
                     .parse()
-                    .map_err(|_| Problem::Unknown)?,
+                    .map_err(|_| problem::Unknown2.build())?,
             ),
         };
         let source = Self {
             stage,
-            attempt: n.parse().map_err(|_| Problem::Unknown)?,
+            attempt: n.parse().map_err(|_| problem::Unknown2.build())?,
         };
         if source.label() != raw {
-            return Err(Problem::Unknown);
+            return problem::Unknown2.fail();
         }
         Ok(source)
     }
@@ -229,7 +250,7 @@ fn journal(
         let event = match from_slice::<Event>(raw).attach() {
             Ok(event) => event,
             Err(source) => {
-                issues.push(Problem::Record { line, source });
+                issues.push(source.context(problem::Record2 { line }));
                 continue;
             }
         };
@@ -237,17 +258,17 @@ fn journal(
             Event::Journal { version: 1 } => initialized = true,
             Event::Journal { .. } => {
                 initialized = false;
-                issues.push(Problem::Version(line));
+                issues.push(problem::Version2 { value: line }.build());
             }
-            _ if !initialized => issues.push(Problem::Order(line)),
+            _ if !initialized => issues.push(problem::Order2 { value: line }.build()),
             Event::Begin { id, object } => {
                 if objects.is_some() && object.is_none() {
-                    issues.push(Problem::Identity(line));
+                    issues.push(problem::Identity2 { value: line }.build());
                 }
                 if let Entry::Vacant(slot) = requests.entry(id) {
                     slot.insert(Request::Started { line, object });
                 } else {
-                    issues.push(Problem::Order(line));
+                    issues.push(problem::Order2 { value: line }.build());
                 }
             }
             Event::End {
@@ -257,7 +278,7 @@ fn journal(
             } => {
                 // 与 capture/sample.mjs 使用相同的分块约束。损坏请求不能贡献上传字节。
                 if !timeline.is_sorted_by_key(|&(at, _)| at) {
-                    issues.push(Problem::TimeOrder(line));
+                    issues.push(problem::TimeOrder2 { value: line }.build());
                     continue;
                 }
                 if timeline
@@ -266,11 +287,11 @@ fn journal(
                     .try_fold(0u64, u64::checked_add)
                     != Some(body_bytes)
                 {
-                    issues.push(Problem::TimelineSize(line));
+                    issues.push(problem::TimelineSize2 { value: line }.build());
                     continue;
                 }
                 let Some(request @ Request::Started { .. }) = requests.get_mut(&id) else {
-                    issues.push(Problem::Order(line));
+                    issues.push(problem::Order2 { value: line }.build());
                     continue;
                 };
                 // 失败请求和重试都从正文起点发送，同一身份只保留最长前缀。
@@ -287,17 +308,17 @@ fn journal(
                 if let Some(next) = total.checked_add(u128::from(body_bytes)) {
                     total = next;
                 } else {
-                    issues.push(Problem::Overflow);
+                    issues.push(problem::Overflow2.build());
                 }
             }
         }
     }
     if !initialized {
-        issues.push(Problem::Uninitialized)
+        issues.push(problem::Uninitialized2.build())
     }
     for request in requests.into_values() {
         if let Request::Started { line, .. } = request {
-            issues.push(Problem::Interrupted(line));
+            issues.push(problem::Interrupted2 { value: line }.build());
         }
     }
     (total, issues)
@@ -345,16 +366,16 @@ fn expected_sources(
         })
     };
     match fs::read(path) {
-        Err(e) => fail(path, e.into()),
+        Err(e) => fail(path, e.context(problem::Read2)),
         Ok(bytes) => match from_slice::<BTreeMap<String, String>>(&bytes).attach() {
-            Err(e) => fail(path, Problem::Expected(e)),
+            Err(e) => fail(path, e.context(problem::Expected2)),
             Ok(entries) => {
                 for (key, label) in entries {
                     match key.parse::<Source>() {
                         Ok(source) if source.label() == label => {
                             names.insert(source);
                         }
-                        _ => fail(path, Problem::Unknown),
+                        _ => fail(path, problem::Unknown2.build()),
                     }
                 }
             }
@@ -363,12 +384,12 @@ fn expected_sources(
     let path = path.with_extension("json.unassigned");
     match fs::read(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => fail(&path, e.into()),
+        Err(e) => fail(&path, e.context(problem::Read2)),
         Ok(data) => match from_slice::<Vec<String>>(&data).attach() {
-            Err(e) => fail(&path, Problem::Expected(e)),
+            Err(e) => fail(&path, e.context(problem::Expected2)),
             Ok(labels) => {
                 for label in labels {
-                    match Source::from_label(&label) {
+                    match Source::from_label(&label).attach() {
                         Ok(source) => unassigned.push(source.label()),
                         Err(problem) => fail(&path, problem),
                     }
@@ -384,15 +405,17 @@ fn read_journal(
     session: &Run<'_>,
     objects: &mut HashMap<ContentDigest, u64>,
 ) -> Result<(u128, Vec<Problem>), Problem> {
-    if !file.file_type()?.is_file() || file.metadata()?.len() > JOURNAL_LIMIT {
-        return Err(Problem::File);
+    if !file.file_type().context(problem::Read2)?.is_file()
+        || file.metadata().context(problem::Read2)?.len() > JOURNAL_LIMIT
+    {
+        return problem::File2.fail();
     }
-    let mut data = Zeroizing::new(fs::read(file.path())?);
+    let mut data = Zeroizing::new(fs::read(file.path()).context(problem::Read2)?);
     if !source.private() {
         return Ok(journal(&data, None));
     }
     let raw =
-        open_metrics(session, &source.to_string(), &mut data).map_err(Problem::Authentication)?;
+        open_metrics(session, &source.to_string(), &mut data).context(problem::Authentication2)?;
     Ok(journal(raw, Some(objects)))
 }
 
@@ -418,16 +441,16 @@ fn measure(
     let mut bytes = 0u128;
     let extension = if source.private() { "enc" } else { "jsonl" };
     if root.is_symlink() {
-        fail(&root, Problem::File)
+        fail(&root, problem::File2.build())
     } else {
         match fs::read_dir(&root) {
-            Err(e) => fail(&root, e.into()),
+            Err(e) => fail(&root, e.context(problem::Read2)),
             Ok(entries) => {
                 for entry in entries {
                     let file = match entry {
                         Ok(file) => file,
                         Err(e) => {
-                            fail(&root, e.into());
+                            fail(&root, e.context(problem::Read2));
                             continue;
                         }
                     };
@@ -437,12 +460,12 @@ fn measure(
                     }
                     // 只区分缺失、唯一和重复。
                     files = files.saturating_add(1);
-                    match read_journal(&file, source, session, objects) {
+                    match read_journal(&file, source, session, objects).attach() {
                         Ok((count, problems)) => {
                             if let Some(next) = bytes.checked_add(count) {
                                 bytes = next;
                             } else {
-                                fail(&path, Problem::Overflow);
+                                fail(&path, problem::Overflow2.build());
                             }
                             for problem in problems {
                                 fail(&path, problem)
@@ -455,11 +478,11 @@ fn measure(
         }
     }
     if source.private() && files > 1 {
-        fail(&root, Problem::Duplicate);
+        fail(&root, problem::Duplicate2.build());
         bytes = 0;
     }
     if files == 0 {
-        fail(&root, Problem::Missing);
+        fail(&root, problem::Missing2.build());
     }
     MeasuredSource {
         key,
@@ -476,7 +499,9 @@ pub fn run(
     ctx: &Inputs,
     repo: Option<Repository>,
 ) -> Result<(), BuilderError> {
-    let session = Run::new(ctx, repo, None).map_err(MetricsError::Key)?;
+    let session = Run::new(ctx, repo, None)
+        .context(metrics_error::Key2)
+        .context(builder_error::Metrics2)?;
     let mut issues = Vec::new();
     let mut names = BTreeSet::new();
     let mut unassigned = Vec::new();
@@ -491,20 +516,25 @@ pub fn run(
         })
     };
     match fs::read_dir(directory) {
-        Err(e) => fail(e.into()),
+        Err(e) => fail(e.context(problem::Read2)),
         Ok(entries) => {
             for entry in entries {
                 let item = match entry {
                     Ok(item) => item,
                     Err(e) => {
-                        fail(e.into());
+                        fail(e.context(problem::Read2));
                         continue;
                     }
                 };
                 match item.file_type() {
-                    Err(e) => fail(e.into()),
+                    Err(e) => fail(e.context(problem::Read2)),
                     Ok(kind) if kind.is_dir() => {
-                        match item.file_name().to_string_lossy().parse::<Source>() {
+                        match item
+                            .file_name()
+                            .to_string_lossy()
+                            .parse::<Source>()
+                            .attach()
+                        {
                             Ok(source) => {
                                 names.insert(source);
                             }
@@ -517,7 +547,7 @@ pub fn run(
         }
     }
     if names.is_empty() && unassigned.is_empty() {
-        fail(Problem::Empty);
+        fail(problem::Empty2.build());
     }
     let mut sources = Vec::new();
     let mut objects = HashMap::new();
@@ -533,7 +563,7 @@ pub fn run(
                 issues.push(Failure {
                     label: source.label(),
                     path: directory.join(&measured.key),
-                    problem: Problem::Overflow,
+                    problem: problem::Overflow2.build(),
                 });
             }
         };
@@ -558,7 +588,7 @@ pub fn run(
                 issues.push(Failure {
                     label: "私有上传量".into(),
                     path: directory.into(),
-                    problem: Problem::Inconsistent,
+                    problem: problem::Inconsistent2.build(),
                 });
                 None
             }
@@ -581,11 +611,25 @@ pub fn run(
         measured_at: timestamp::precise_z(UtcDateTime::now()),
         uploads,
     };
-    fs::write(output, to_vec_pretty(&report)?)?;
+    fs::write(
+        output,
+        to_vec_pretty(&report)
+            .context(json_error::Encode2)
+            .context(builder_error::Json2)?,
+    )
+    .context(builder_error::Io2)?;
     if let Some(issues) = Failures::from_vec(issues) {
-        return Err(MetricsError::Incomplete(issues).into());
+        return Err(metrics_error::Incomplete2 { value: issues }
+            .build()
+            .context(builder_error::Metrics2));
     }
     Ok(())
+}
+
+impl std::error::Error for Failure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.problem)
+    }
 }
 
 #[cfg(test)]
@@ -621,10 +665,10 @@ mod tests {
             issues.as_slice(),
             [
                 Problem::Record { line: 1, .. },
-                Problem::Version(2),
-                Problem::Order(3),
-                Problem::TimeOrder(6),
-                Problem::TimelineSize(7)
+                Problem::Version { value: 2, .. },
+                Problem::Order { value: 3, .. },
+                Problem::TimeOrder { value: 6, .. },
+                Problem::TimelineSize { value: 7, .. }
             ]
         ));
     }
@@ -664,7 +708,7 @@ mod tests {
             [
                 Problem::Record { line: 4, .. },
                 Problem::Record { line: 6, .. },
-                Problem::Interrupted(2)
+                Problem::Interrupted { value: 2, .. }
             ]
         ));
     }

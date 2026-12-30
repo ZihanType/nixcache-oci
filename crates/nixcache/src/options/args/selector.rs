@@ -1,3 +1,5 @@
+use crate::options::error::cli_error;
+use error2::prelude::*;
 use std::collections::HashSet;
 
 use clap::Args;
@@ -78,11 +80,13 @@ pub fn parse_size_str(s: &str) -> Option<u64> {
         .checked_mul(1024_u64.checked_pow(exponent)?)
 }
 fn size(s: &str) -> Result<u64, InvalidSize> {
-    parse_size_str(s).ok_or(InvalidSize)
+    parse_size_str(s).context(InvalidSize2)
 }
-#[derive(thiserror::Error, Debug)]
-#[error("需要不溢出的字节数，可选单位 B、K、M、G、T")]
-struct InvalidSize;
+#[derive(Error2, Debug)]
+#[error2(display("需要不溢出的字节数，可选单位 B、K、M、G、T"))]
+struct InvalidSize {
+    backtrace: Backtrace,
+}
 
 pub fn parse_duration_or_datetime(s: &str) -> Option<UtcDateTime> {
     parse_time_at(s, UtcDateTime::now())
@@ -116,7 +120,7 @@ fn resolve_time(
 ) -> Result<Option<UtcDateTime>, CliError> {
     let value = value.map(str::to_owned);
     value
-        .map(|value| parse_time_at(&value, now).ok_or(CliError::InvalidTime { flag, value }))
+        .map(|value| parse_time_at(&value, now).context(cli_error::InvalidTime2 { flag, value }))
         .transpose()
 }
 
@@ -139,9 +143,8 @@ impl CacheSelectorArgs {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(|value| {
-                StoreHash::parse(value).map_err(|source| CliError::InvalidStoreHash {
+                StoreHash::parse(value).context(cli_error::InvalidStoreHash2 {
                     value: value.to_string(),
-                    source,
                 })
             })
             .collect()
@@ -182,10 +185,10 @@ impl CacheSelectorArgs {
     pub fn resolve_time_filter(&self) -> Result<Option<TimeFilter>, CliError> {
         // 两个相对时长以同一时刻为准，零时长也能形成精确边界。
         let now = UtcDateTime::now();
-        let older = resolve_time(self.older_than.as_deref(), "--older-than", now)?;
-        let newer = resolve_time(self.newer_than.as_deref(), "--newer-than", now)?;
+        let older = resolve_time(self.older_than.as_deref(), "--older-than", now).attach()?;
+        let newer = resolve_time(self.newer_than.as_deref(), "--newer-than", now).attach()?;
         Ok(match (older, newer) {
-            (Some(o), Some(n)) => Some(TimeFilter::between(n, o).ok_or(CliError::TimeRange)?),
+            (Some(o), Some(n)) => Some(TimeFilter::between(n, o).context(cli_error::TimeRange2)?),
             (Some(o), None) => Some(TimeFilter::Before(o)),
             (None, Some(n)) => Some(TimeFilter::After(n)),
             (None, None) => None,
@@ -194,7 +197,9 @@ impl CacheSelectorArgs {
 
     pub fn resolve_size_filter(&self) -> Result<Option<SizeFilter>, CliError> {
         Ok(match (self.min_size, self.max_size) {
-            (Some(min), Some(max)) => Some(SizeFilter::range(min, max).ok_or(CliError::SizeRange)?),
+            (Some(min), Some(max)) => {
+                Some(SizeFilter::range(min, max).context(cli_error::SizeRange2)?)
+            }
             (Some(min), None) => Some(SizeFilter::MinBytes(min)),
             (None, Some(max)) => Some(SizeFilter::MaxBytes(max)),
             (None, None) => None,
@@ -215,15 +220,16 @@ impl CacheSelectorArgs {
         &self,
         extra_hashes: &[StoreHash],
     ) -> Result<FilterPredicates, CliError> {
-        let mut store_hashes: HashSet<StoreHash> = self.resolve_hashes()?.into_iter().collect();
+        let mut store_hashes: HashSet<StoreHash> =
+            self.resolve_hashes().attach()?.into_iter().collect();
         if self.hashes.is_some() && store_hashes.is_empty() {
-            return Err(CliError::EmptySelection);
+            return cli_error::EmptySelection2.fail();
         }
         let has_flake = self.flake_path.is_some() || self.attributes.is_some();
         if has_flake
             && (self.resolve_flake_path().is_none() || self.resolve_attributes().is_empty())
         {
-            return Err(CliError::FlakeSelection);
+            return cli_error::FlakeSelection2.fail();
         }
         store_hashes.extend(extra_hashes.iter().cloned());
 
@@ -231,22 +237,22 @@ impl CacheSelectorArgs {
             store_hashes,
             patterns: self.resolve_patterns(),
             systems: self.resolve_systems().into_iter().collect(),
-            time_filter: self.resolve_time_filter()?,
-            size_filter: self.resolve_size_filter()?,
+            time_filter: self.resolve_time_filter().attach()?,
+            size_filter: self.resolve_size_filter().attach()?,
             origin_jobs: self.resolve_origin_jobs(),
             origin_runs: self.resolve_origin_runs(),
         };
         if self.all && (has_flake || predicates.has_item_filters()) {
-            return Err(CliError::AllConflict);
+            return cli_error::AllConflict2.fail();
         }
         Ok(predicates)
     }
 
     /// 转换为专用于 list 只读查询的选择器（默认策略：SelectAll）
     pub fn to_list_selector(&self, extra_hashes: &[StoreHash]) -> Result<CacheSelector, CliError> {
-        let predicates = self.resolve_predicates(extra_hashes)?;
+        let predicates = self.resolve_predicates(extra_hashes).attach()?;
         if self.flake_path.is_some() && extra_hashes.is_empty() {
-            return Err(CliError::FlakeSelection);
+            return cli_error::FlakeSelection2.fail();
         }
         Ok(self.selector(predicates))
     }
@@ -288,7 +294,7 @@ mod tests {
         args.older_than = Some("31d".into());
         assert!(matches!(
             args.to_list_selector(&[]),
-            Err(CliError::TimeRange)
+            Err(CliError::TimeRange { .. })
         ));
         args.older_than = Some("30d".into());
         assert!(args.to_list_selector(&[]).is_err());
@@ -299,14 +305,14 @@ mod tests {
         };
         assert!(matches!(
             args.to_list_selector(&[]),
-            Err(CliError::SizeRange)
+            Err(CliError::SizeRange { .. })
         ));
         args.max_size = Some(2);
         assert!(args.to_list_selector(&[]).is_ok());
         args.all = true;
         assert!(matches!(
             args.to_list_selector(&[]),
-            Err(CliError::AllConflict)
+            Err(CliError::AllConflict { .. })
         ));
     }
 

@@ -281,14 +281,15 @@ impl<'a> Stage<'a> {
 
 #[cfg(test)]
 mod tests {
-    #[derive(Debug, PartialEq, Eq, thiserror::Error)]
+    #[derive(Debug, PartialEq, Eq, strum::Display)]
     enum TestFailure {
-        #[error("原始错误")]
+        #[strum(to_string = "原始错误")]
         Operation,
-        #[error("原始请求错误")]
+        #[strum(to_string = "原始请求错误")]
         Request,
     }
 
+    impl std::error::Error for TestFailure {}
     use std::{
         io::{self, Write},
         sync::{

@@ -1,4 +1,5 @@
 //! 构建回执读取完整路径元数据。Nix CLI 的列表、映射和缺失值只由驱动层解析。
+use crate::error::nix_exec_error;
 use error2::prelude::*;
 use nixcache_core::error::type_error;
 use std::{num::NonZeroU64, ops::Deref};
@@ -67,7 +68,7 @@ impl TryFrom<NixPathInfoFields> for NixPathInfoItem {
                 value: path.to_string(),
             }
             .build()
-            .into());
+            .context(nix_exec_error::Path2));
         }
         Ok(Self(fields))
     }

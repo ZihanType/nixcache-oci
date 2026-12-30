@@ -1,5 +1,7 @@
 #[cfg(feature = "test-ghcr")]
 use crate::fixtures;
+
+use crate::options::error::cli_error;
 use error2::prelude::*;
 use nixcache_ghcr::error::oci_error;
 
@@ -20,7 +22,9 @@ pub struct OciTargetArgs {
 
 impl OciTargetArgs {
     pub(crate) fn from_target(target: Option<&Repository>) -> Result<Self, CliError> {
-        let raw = target.context(oci_error::InvalidRepository2)?;
+        let raw = target
+            .context(oci_error::InvalidRepository2)
+            .context(cli_error::Oci2)?;
         Ok(Self { repo: raw.clone() })
     }
 
@@ -28,12 +32,12 @@ impl OciTargetArgs {
         &self,
         auth: &AuthTokenArgs,
     ) -> Result<(Repository, String, RegistryCredentials), CliError> {
-        let (repo, registry) = self.resolve()?;
-        Ok((repo, registry, auth.resolve_credentials()?))
+        let (repo, registry) = self.resolve().attach()?;
+        Ok((repo, registry, auth.resolve_credentials().attach()?))
     }
 
     pub fn resolve(&self) -> Result<(Repository, String), CliError> {
-        Ok((self.repo.clone(), registry_host()?))
+        Ok((self.repo.clone(), registry_host().attach()?))
     }
 }
 
@@ -47,7 +51,7 @@ fn registry_host() -> Result<String, CliError> {
     // 未指定有效端口时也拒绝运行，测试工具永远不会回退到生产缓存。
     let port = fixtures::get()
         .test_ghcr_port
-        .ok_or(CliError::MissingTestPort)?;
+        .context(cli_error::MissingTestPort2)?;
     Ok(format!("127.0.0.1:{port}"))
 }
 

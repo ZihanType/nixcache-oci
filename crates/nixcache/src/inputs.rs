@@ -1,4 +1,6 @@
 //! 工作流适配器提供的运行信息、信任根和本次命令的观测选项。
+use crate::options::error::cli_error;
+use error2::prelude::*;
 use std::{env, fs, path::PathBuf};
 
 use clap::{Args, Error, error::ErrorKind};
@@ -47,6 +49,9 @@ pub struct Inputs {
     pub private_metrics: bool,
     #[arg(long, global = true)]
     pub progress_file: Option<PathBuf>,
+    /// 只在发生故障时新建私有诊断文件，由调用方加密交付
+    #[arg(long, global = true)]
+    pub diagnostic_output: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) artifact_key: ArtifactSource,
 }
@@ -95,7 +100,7 @@ impl Inputs {
     }
 
     pub fn public_key(&self) -> Result<&PublicKey, CliError> {
-        self.public_key.as_ref().ok_or(CliError::MissingKey)
+        self.public_key.as_ref().context(cli_error::MissingKey2)
     }
 
     pub fn validate(&self) -> Result<(), CliError> {
@@ -105,7 +110,10 @@ impl Inputs {
                 && env::var("GITHUB_REPOSITORY")
                     .is_ok_and(|actual| !repo.eq_ignore_ascii_case(&actual))
             {
-                return Err(CliError::RunMismatch("GITHUB_REPOSITORY"));
+                return cli_error::RunMismatch2 {
+                    value: "GITHUB_REPOSITORY",
+                }
+                .fail();
             }
             for (name, supplied) in [
                 ("GITHUB_RUN_ID", self.run_id.map(|n| n.to_string())),
@@ -121,7 +129,7 @@ impl Inputs {
                 if let Some(expected) = supplied
                     && env::var(name).is_ok_and(|actual| actual != expected)
                 {
-                    return Err(CliError::RunMismatch(name));
+                    return cli_error::RunMismatch2 { value: name }.fail();
                 }
             }
         }
@@ -129,23 +137,23 @@ impl Inputs {
     }
 
     pub(crate) fn input(&self) -> Result<Option<String>, CliError> {
-        read_field(&self.input_id_file)
+        read_field(&self.input_id_file).attach()
     }
     pub(crate) fn source_ref(&self) -> Result<Option<String>, CliError> {
-        read_field(&self.source_ref_file)
+        read_field(&self.source_ref_file).attach()
     }
 }
 
 fn read_field(path: &Option<PathBuf>) -> Result<Option<String>, CliError> {
     path.as_ref()
         .map(|path| {
-            let text = fs::read_to_string(path)?;
+            let text = fs::read_to_string(path).context(cli_error::Io2)?;
             let field = text.trim();
             if field.is_empty() {
-                return Err(CliError::EmptyRunField);
+                return cli_error::EmptyRunField2.fail();
             }
             if field.contains(['\n', '\r']) {
-                return Err(CliError::MultilineRunField);
+                return cli_error::MultilineRunField2.fail();
             }
             Ok(field.to_owned())
         })
@@ -167,11 +175,11 @@ mod tests {
         let file = dir.path().join("input");
         let read = || read_field(&Some(file.clone()));
         assert!(read_field(&None).unwrap().is_none());
-        assert!(matches!(read(), Err(CliError::Io(_))));
+        assert!(matches!(read(), Err(CliError::Io { .. })));
         fs::write(&file, "  \n").unwrap();
-        assert!(matches!(read(), Err(CliError::EmptyRunField)));
+        assert!(matches!(read(), Err(CliError::EmptyRunField { .. })));
         fs::write(&file, "one\ntwo").unwrap();
-        assert!(matches!(read(), Err(CliError::MultilineRunField)));
+        assert!(matches!(read(), Err(CliError::MultilineRunField { .. })));
         fs::write(&file, "one\n").unwrap();
         assert_eq!(read().unwrap().as_deref(), Some("one"));
     }

@@ -1,4 +1,7 @@
 //! 只下载统计附件。上传报告跨尝试累计，盘点和观测独立记录每轮结果。
+use crate::error::builder_error;
+use crate::report::issue;
+use crate::report::report_error;
 use error2::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
@@ -52,12 +55,12 @@ impl TryFrom<PathRecord> for Item {
     type Error = ReportError;
     fn try_from(path: PathRecord) -> Result<Self, Self::Error> {
         if (path.role == Role::Probe) != (path.source == Source::Probe) {
-            return Err(ReportError::ProbeSource);
+            return report_error::ProbeSource2.fail();
         }
         let archive = match (path.archive, path.stored) {
             (Some(digest), Some(size)) => Some((digest, size)),
             (None, None) => None,
-            _ => return Err(ReportError::ArchiveFields),
+            _ => return report_error::ArchiveFields2.fail(),
         };
         Ok(Self {
             id: path.id,
@@ -128,7 +131,7 @@ fn classify(name: &str, kind: Kind) -> Option<(File, RunAttempt)> {
         ("ghcr-storage-report", Kind::Uploads | Kind::Overview) => File::Inventory,
         _ => return None,
     };
-    let attempt = number.parse::<RunAttempt>().attach().ok()?;
+    let attempt = number.parse::<RunAttempt>().ok()?;
     (number == attempt.to_string()).then_some((file, attempt))
 }
 
@@ -141,7 +144,7 @@ impl TryFrom<String> for Measured {
     fn try_from(raw: String) -> Result<Self, Self::Error> {
         timestamp::parse(&raw)
             .map(Self)
-            .ok_or(ReportError::InvalidTime)
+            .context(report_error::InvalidTime2)
     }
 }
 
@@ -209,13 +212,13 @@ impl TryFrom<Vec<PathRecord>> for Paths {
     fn try_from(records: Vec<PathRecord>) -> Result<Self, Self::Error> {
         let mut paths = BTreeMap::new();
         for record in records {
-            let item = Item::try_from(record)?;
+            let item = Item::try_from(record).attach()?;
             match paths.entry(item.id.clone()) {
                 Entry::Vacant(slot) => {
                     slot.insert(item);
                 }
                 Entry::Occupied(slot) if slot.get() != &item => {
-                    return Err(ReportError::ConflictingPath(item.id));
+                    return report_error::ConflictingPath2 { hash: item.id }.fail();
                 }
                 Entry::Occupied(_) => {}
             }
@@ -229,20 +232,24 @@ impl SampleReport {
         let mut systems = BTreeSet::new();
         for &system in &self.missing {
             if !systems.insert(system) {
-                return Err(ReportError::DuplicateSystem);
+                return report_error::DuplicateSystem2.fail();
             }
         }
         let mut platforms = Vec::new();
         for record in self.platforms {
             if record.attempt > attempt {
-                return Err(ReportError::FutureAttempt(record.attempt, attempt));
+                return report_error::FutureAttempt2 {
+                    expected: record.attempt,
+                    actual: attempt,
+                }
+                .fail();
             }
             if !systems.insert(record.system) {
-                return Err(ReportError::DuplicateSystem);
+                return report_error::DuplicateSystem2.fail();
             }
             platforms.push(Platform {
                 system: record.system,
-                paths: record.paths.try_into()?,
+                paths: record.paths.try_into().attach()?,
                 attempt: record.attempt,
                 input: record.input,
                 baseline: record.baseline,
@@ -250,7 +257,7 @@ impl SampleReport {
             });
         }
         if systems.is_empty() {
-            return Err(ReportError::NoPlatforms);
+            return report_error::NoPlatforms2.fail();
         }
         Ok(Row {
             at: self.measured_at.0,
@@ -276,7 +283,7 @@ pub(super) fn parse(
             let UploadReport {
                 measured_at,
                 uploads: Uploads { bytes, complete },
-            } = from_slice(bytes).attach()?;
+            } = from_slice(bytes).context(report_error::Json2)?;
             (measured_at, Record::Uploads { bytes, complete })
         }
         File::Inventory => {
@@ -287,7 +294,7 @@ pub(super) fn parse(
                         total_bytes,
                         complete,
                     },
-            } = from_slice(bytes).attach()?;
+            } = from_slice(bytes).context(report_error::Json2)?;
             (
                 measured_at,
                 Record::Inventory {
@@ -298,8 +305,9 @@ pub(super) fn parse(
         }
         File::Observation => {
             return from_slice::<SampleReport>(bytes)
-                .attach()?
-                .into_row(run, attempt);
+                .context(report_error::Json2)?
+                .into_row(run, attempt)
+                .attach();
         }
     };
     Ok(Row {
@@ -316,32 +324,36 @@ pub(super) async fn actions(
     issues: &mut Vec<Issue>,
     ctx: &Inputs,
 ) -> Result<Vec<Row>, BuilderError> {
-    let token = args.auth.resolve_token()?;
+    let token = args.auth.resolve_token().context(builder_error::Cli2)?;
     let token = token.as_str();
     let repo = &args.repo;
     let mut selected = BTreeMap::new();
-    for page in 1.. {
+    for page in 1_usize.. {
         let output = Command::from(github(token))
             .args([
                 "api",
                 &format!("repos/{repo}/actions/artifacts?per_page=100&page={page}"),
             ])
             .output()
-            .await?;
+            .await
+            .context(builder_error::Io2)?;
         if !output.status.success() {
-            issues.push(Issue::Listing {
-                page,
-                source: ReportError::Github(output.status),
-            });
+            issues.push(
+                report_error::Github2 {
+                    value: output.status,
+                }
+                .build()
+                .context(issue::Listing2 { page }),
+            );
             break;
         }
         let items = match from_slice::<Page>(&output.stdout).attach() {
             Ok(page) => page.artifacts,
             Err(e) => {
-                issues.push(Issue::Listing {
-                    page,
-                    source: e.into(),
-                });
+                issues.push(
+                    e.context(report_error::Json2)
+                        .context(issue::Listing2 { page }),
+                );
                 break;
             }
         };
@@ -355,7 +367,12 @@ pub(super) async fn actions(
                 continue;
             };
             let Some(run) = item.workflow_run else {
-                issues.push(Issue::MissingRun(file.label()));
+                issues.push(
+                    issue::MissingRun2 {
+                        value: file.label(),
+                    }
+                    .build(),
+                );
                 continue;
             };
             if item.expired {
@@ -374,7 +391,11 @@ pub(super) async fn actions(
         }
     }
     let key = if selected.keys().any(|(_, file, _)| file.purpose().is_some()) {
-        Some(ReportKey::local(ctx, args.backup.as_deref()).map_err(ReportError::from)?)
+        Some(
+            ReportKey::local(ctx, args.backup.as_deref())
+                .context(report_error::Artifact2)
+                .context(builder_error::Report2)?,
+        )
     } else {
         None
     };
@@ -382,7 +403,7 @@ pub(super) async fn actions(
     let jobs = stream::iter(selected)
         .map(|((run, file, _), (attempt, name))| async move {
             let result: Result<Row, ReportError> = async {
-                let dir = tempdir()?;
+                let dir = tempdir().context(report_error::Io2)?;
                 let output = Command::from(github(token))
                     .args([
                         "run",
@@ -396,25 +417,31 @@ pub(super) async fn actions(
                     ])
                     .arg(dir.path())
                     .output()
-                    .await?;
+                    .await
+                    .context(report_error::Io2)?;
                 if !output.status.success() {
-                    return Err(ReportError::Github(output.status));
+                    return report_error::Github2 {
+                        value: output.status,
+                    }
+                    .fail();
                 }
                 let path = dir.path().join(file.name());
                 if path.is_symlink() {
-                    return Err(ReportError::Symlink);
+                    return report_error::Symlink2.fail();
                 }
-                let bytes = fs::read(path)?;
+                let bytes = fs::read(path).context(report_error::Io2)?;
                 if let Some(purpose) = file.purpose() {
                     let raw = key
                         .expect("已加载报告密钥")
-                        .read(bytes, purpose, repo, run, attempt)?;
-                    parse(&raw, file, run, attempt)
+                        .read(bytes, purpose, repo, run, attempt)
+                        .context(report_error::Artifact2)?;
+                    parse(&raw, file, run, attempt).attach()
                 } else {
-                    parse(&bytes, file, run, attempt)
+                    parse(&bytes, file, run, attempt).attach()
                 }
             }
-            .await;
+            .await
+            .attach();
             (file, result)
         })
         .buffered(4)
@@ -432,11 +459,10 @@ pub(super) fn collect(
     for (index, (file, result)) in jobs.into_iter().enumerate() {
         match result {
             Ok(row) => rows.push(row),
-            Err(source) => issues.push(Issue::Attachment {
+            Err(source) => issues.push(source.context(issue::Attachment2 {
                 index: index.saturating_add(1),
                 label: file.label(),
-                source,
-            }),
+            })),
         }
     }
     rows
@@ -449,13 +475,13 @@ mod tests {
     fn invalid_measurement_and_incomplete_archive_keep_their_error_categories() {
         assert!(matches!(
             Measured::try_from("bad date".to_owned()),
-            Err(ReportError::InvalidTime)
+            Err(ReportError::InvalidTime { .. })
         ));
         let bytes=br#"{"id":"00000000000000000000000000000000","role":"build","bytes":10,"source":"unknown","covered":false,"stored":1,"refs":[]}"#;
         let record = from_slice::<PathRecord>(bytes).unwrap();
         assert!(matches!(
             Item::try_from(record),
-            Err(ReportError::ArchiveFields)
+            Err(ReportError::ArchiveFields { .. })
         ));
     }
 

@@ -1,6 +1,5 @@
 //! 失败诊断只投影固定的操作、错误变体和安全字段。错误的 Display、Debug 及远端正文
 //! 都可能包含上传地址或凭据。受保护的诊断逐项保留已核验的路径和实测值。
-use error2::prelude::*;
 use std::{
     io,
     mem::take,
@@ -18,7 +17,7 @@ use serde::{Serialize, Serializer};
 use super::{exporter::ExportPhase, official::LookupError};
 use crate::{BuilderError, CompressionError, NixExecError};
 
-use crate::server::ServerCause;
+use crate::{diagnostic, server::ServerCause};
 #[derive(Serialize, PartialEq, Eq, Copy, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Stage {
@@ -88,8 +87,6 @@ pub(crate) enum Code {
     BuilderJson,
     #[serde(rename = "BuilderError::Metrics")]
     BuilderMetrics,
-    #[serde(rename = "BuilderError::NarInfo")]
-    BuilderNarInfo,
     #[serde(rename = "BuilderError::Nix")]
     BuilderNix,
     #[serde(rename = "BuilderError::Oci")]
@@ -104,8 +101,8 @@ pub(crate) enum Code {
     BuilderReport,
     #[serde(rename = "BuilderError::Retention")]
     BuilderRetention,
-    #[serde(rename = "BuilderError::Server")]
-    BuilderServer,
+    #[serde(rename = "BuilderError::Credentials")]
+    BuilderCredentials,
     #[serde(rename = "BuilderError::Signing")]
     BuilderSigning,
     #[serde(rename = "BuilderError::Verification")]
@@ -300,6 +297,8 @@ impl Serialize for IoKind {
 #[derive(Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Cause {
+    #[serde(skip)]
+    trace: Option<String>,
     stage: Stage,
     chain: Vec<Code>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -325,10 +324,6 @@ pub(crate) struct Cause {
 impl Cause {
     pub(crate) fn evidence(variant: impl Into<Code>) -> Self {
         Self::new(Stage::Evidence, variant)
-    }
-
-    pub(crate) fn evidence_error(error: &BuilderError) -> Self {
-        Self::project(Stage::Evidence, error)
     }
 
     pub(crate) fn reuse(variant: impl Into<Code>) -> Self {
@@ -361,6 +356,7 @@ impl Cause {
                 Self::new(stage, Code::TransportConnectionFailed).with_io_kind(kind)
             }
         };
+        cause.trace = Some(retry.trace.into_string());
         cause.operation = Some(Operation::Request(retry.operation));
         cause.read_attempt = Some(retry.attempt);
         cause.retry_ms = Some(retry.delay.as_millis());
@@ -384,16 +380,17 @@ impl Cause {
 
     pub(crate) fn official(error: LookupError) -> Self {
         use LookupError::*;
-        let cause = Self::evidence(Code::Unproven);
+        let mut cause = Self::evidence(Code::Unproven);
+        cause.trace = Some(diagnostic::render(&error));
         let variant = match error {
-            Http(status) => return cause.http(Code::HttpStatus, status.as_u16()),
-            Origin => Code::OfficialOrigin,
-            Timeout => Code::OfficialTimeout,
-            Transport => Code::OfficialTransport,
-            TooLarge => Code::OfficialTooLarge,
-            Metadata => Code::OfficialMetadata,
-            Hash => Code::OfficialHashMismatch,
-            Signature => Code::OfficialInvalidSignature,
+            Http { status, .. } => return cause.http(Code::HttpStatus, status.as_u16()),
+            Origin { .. } => Code::OfficialOrigin,
+            Timeout { .. } => Code::OfficialTimeout,
+            Transport { .. } => Code::OfficialTransport,
+            TooLarge { .. } => Code::OfficialTooLarge,
+            Metadata { .. } => Code::OfficialMetadata,
+            Hash { .. } => Code::OfficialHashMismatch,
+            Signature { .. } => Code::OfficialInvalidSignature,
         };
         cause.inner(variant)
     }
@@ -428,7 +425,10 @@ impl Cause {
     // 只接受确实描述本轮所查路径的固定 Nix 报错，其他 stderr 行可能带有凭据。
     pub(crate) fn path_info(path: &str, error: &BuilderError) -> Self {
         let mut cause = Self::project(Stage::PathInfo, error);
-        if let BuilderError::Nix(NixExecError::ExitFailure { stderr, .. }) = error
+        if let BuilderError::Nix {
+            source: NixExecError::ExitFailure { stderr, .. },
+            ..
+        } = error
             && let Some(path) = sample(path)
         {
             cause.detail = [
@@ -461,7 +461,7 @@ impl Cause {
         let mut cause = Self::project(stage, error);
         // zstd 在完成摘要校验前就可能拒绝损坏的帧，只返回 io::ErrorKind::Other。
         // 与 libzstd 的 ZSTD_getErrorName 固定短语精确匹配。传输故障由 Oci 分支处理。
-        if let (Step::Verify, BuilderError::Io(error)) = (step, error) {
+        if let (Step::Verify, BuilderError::Io { source: error, .. }) = (step, error) {
             let text = error.to_string();
             cause.detail = [
                 "Unknown frame descriptor",
@@ -481,69 +481,80 @@ impl Cause {
 
     pub(crate) fn project(stage: Stage, error: &BuilderError) -> Self {
         use BuilderError::*;
-        let cause = |variant| Self::new(stage, variant);
+        let cause = |variant| Self {
+            trace: Some(diagnostic::render(error)),
+            ..Self::new(stage, variant)
+        };
         match error {
-            Oci(e) => cause(Code::BuilderOci).oci(e),
-            Io(e) => cause(Code::BuilderIo).io(e),
-            Core(e) => cause(Code::BuilderCore).core(e),
-            Nix(e) => {
+            Oci { source: e, .. } => cause(Code::BuilderOci).oci(e),
+            Io { source: e, .. } => cause(Code::BuilderIo).io(e),
+            Core { source: e, .. } => cause(Code::BuilderCore).core(e),
+            Nix { source: e, .. } => {
                 let mut source = cause(Code::BuilderNix);
                 match e {
-                    NixExecError::Process(e) => source.inner(Code::NixExecProcess).io(e),
+                    NixExecError::Process { source: e, .. } => {
+                        source.inner(Code::NixExecProcess).io(e)
+                    }
                     NixExecError::ExitFailure { status, .. } => {
                         source.exit_code = status.code();
                         source.inner(Code::NixExecExitFailure)
                     }
-                    NixExecError::Path(_) => source.inner(Code::NixExecPath),
-                    NixExecError::InvalidHash(_) => source.inner(Code::NixExecInvalidHash),
-                    NixExecError::MissingPath(_) => source.inner(Code::NixExecMissingPath),
-                    NixExecError::MissingSize(_) => source.inner(Code::NixExecMissingSize),
-                    NixExecError::MissingMetadata(_) => source.inner(Code::NixExecMissingMetadata),
+                    NixExecError::Path { .. } => source.inner(Code::NixExecPath),
+                    NixExecError::InvalidHash { .. } => source.inner(Code::NixExecInvalidHash),
+                    NixExecError::MissingPath { .. } => source.inner(Code::NixExecMissingPath),
+                    NixExecError::MissingSize { .. } => source.inner(Code::NixExecMissingSize),
+                    NixExecError::MissingMetadata { .. } => {
+                        source.inner(Code::NixExecMissingMetadata)
+                    }
                     NixExecError::ConflictingPath { .. } => {
                         source.inner(Code::NixExecConflictingPath)
                     }
-                    NixExecError::ConflictingMetadata(_) => {
+                    NixExecError::ConflictingMetadata { .. } => {
                         source.inner(Code::NixExecConflictingMetadata)
                     }
-                    NixExecError::MissingDumpStdout => source.inner(Code::NixExecMissingDumpStdout),
+                    NixExecError::MissingDumpStdout { .. } => {
+                        source.inner(Code::NixExecMissingDumpStdout)
+                    }
                 }
             }
-            Compression(e) => {
+            Compression { source: e, .. } => {
                 let source = cause(Code::BuilderCompression);
                 match e {
-                    CompressionError::Zstd(error) => source.inner(Code::CompressionZstd).io(error),
-                    CompressionError::LengthOverflow => {
+                    CompressionError::Zstd { source: error, .. } => {
+                        source.inner(Code::CompressionZstd).io(error)
+                    }
+                    CompressionError::LengthOverflow { .. } => {
                         source.inner(Code::CompressionLengthOverflow)
                     }
                 }
             }
-            NarInfo(_) => cause(Code::BuilderNarInfo),
-            Json(_) => cause(Code::BuilderJson),
-            Join(_) => cause(Code::BuilderJoin),
-            Signing(_) => cause(Code::BuilderSigning),
-            Production(e) => {
+
+            Json { .. } => cause(Code::BuilderJson),
+            Join { .. } => cause(Code::BuilderJoin),
+            Signing { .. } => cause(Code::BuilderSigning),
+            Production { source: e, .. } => {
                 let mut c = cause(Code::BuilderProduction);
                 c.detail = Some(e.to_string());
                 c
             }
-            Archive(e) => {
+            Archive { source: e, .. } => {
                 let mut c = cause(Code::BuilderArchive);
                 c.detail = Some(e.to_string());
                 c
             }
-            Receipt(_) => cause(Code::BuilderReceipt),
-            Retention(_) => cause(Code::BuilderRetention),
-            Initialization(_) => cause(Code::BuilderInitialization),
-            Rebuild(_) => cause(Code::BuilderRebuild),
-            Verification(_) => cause(Code::BuilderVerification),
-            Export(_) => cause(Code::BuilderExport),
-            Artifact(_) => cause(Code::BuilderArtifact),
-            Inventory(_) => cause(Code::BuilderInventory),
-            Report(_) => cause(Code::BuilderReport),
-            Metrics(_) => cause(Code::BuilderMetrics),
-            Flake(_) => cause(Code::BuilderFlake),
-            Server(_) => cause(Code::BuilderServer),
-            Cli(_) => cause(Code::BuilderCli),
+            Receipt { .. } => cause(Code::BuilderReceipt),
+            Retention { .. } => cause(Code::BuilderRetention),
+            Initialization { .. } => cause(Code::BuilderInitialization),
+            Rebuild { .. } => cause(Code::BuilderRebuild),
+            Verification { .. } => cause(Code::BuilderVerification),
+            Export { .. } => cause(Code::BuilderExport),
+            Artifact { .. } => cause(Code::BuilderArtifact),
+            Inventory { .. } => cause(Code::BuilderInventory),
+            Report { .. } => cause(Code::BuilderReport),
+            Metrics { .. } => cause(Code::BuilderMetrics),
+            Flake { .. } => cause(Code::BuilderFlake),
+            Credentials { .. } => cause(Code::BuilderCredentials),
+            Cli { .. } => cause(Code::BuilderCli),
             InitPackagePublic { .. } => cause(Code::BuilderInitPackagePublic),
             InitPackageInternal { .. } => cause(Code::BuilderInitPackageInternal),
             InitVisibilityUnavailable { .. } => cause(Code::BuilderInitVisibilityUnavailable),
@@ -578,6 +589,7 @@ impl Cause {
 
     pub(crate) fn oci(mut self, error: &OciError) -> Self {
         use OciError::*;
+        self.trace.get_or_insert_with(|| diagnostic::render(error));
         let kind = match error {
             BlobCheckFailed { status: s, .. } => {
                 return self.http(Code::OciBlobCheckFailed, s.as_u16());
@@ -697,14 +709,12 @@ impl Cause {
 
 // Nix Store 名称不超过 211 字节。只允许名称字符，不能借此写入 URL 或任意输出。
 fn sample(path: &str) -> Option<String> {
-    StorePath::parse(path)
-        .attach()
-        .ok()
-        .map(|path| path.to_string())
+    StorePath::parse(path).ok().map(|path| path.to_string())
 }
 
 #[derive(Serialize)]
 struct Observation {
+    trace: String,
     path: Option<String>,
     expected: Option<String>,
     actual: Option<String>,
@@ -751,17 +761,22 @@ impl Failures {
         })
     }
 
+    #[track_caller]
     pub(crate) fn record(
         &self,
         phase: ExportPhase,
         attempt: usize,
         decision: Decision,
-        cause: Cause,
+        mut cause: Cause,
         path: &str,
     ) {
         let mut rows = self.0.lock().unwrap_or_else(|error| error.into_inner());
         let sample = sample(path);
+        // 队列已满等直接观察到的状态没有底层错误对象，保留作出判断的位置。
+        use std::panic::Location;
+        let site = Location::caller();
         let observation = Observation {
+            trace: cause.trace.take().unwrap_or_else(|| site.to_string()),
             path: sample.clone(),
             expected: cause.expected.clone(),
             actual: cause.actual.clone(),
@@ -797,6 +812,8 @@ impl Failures {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::builder_error;
+    use error2::prelude::*;
 
     #[test]
     fn connection_retry_carries_only_observed_io_kinds() {
@@ -833,8 +850,15 @@ mod tests {
         let failures = Failures::default();
         for i in 1..=2 {
             let path = format!("/nix/store/{}-candidate-{i}", "0".repeat(32));
-            let cause =
-                Cause::evidence(ServerCause::PrivateConflict).sizes(i, i.checked_add(1).unwrap());
+            use crate::validation::archive_error;
+            let error = if i == 1 {
+                archive_error::SizeConflict2.build()
+            } else {
+                let conflict = archive_error::SizeConflict2;
+                conflict.build()
+            };
+            let cause = Cause::project(Stage::Evidence, &error.context(builder_error::Archive2))
+                .sizes(i, i.checked_add(1).unwrap());
             failures.record(ExportPhase::Final, 1, Decision::Reject, cause, &path);
         }
         let rows = failures.drain();
@@ -842,6 +866,10 @@ mod tests {
         let group = &rows[0];
         assert_eq!(group.count, 2);
         assert_eq!(group.observations.len(), 2);
+        let first = &group.observations[0].trace;
+        let second = &group.observations[1].trace;
+        assert_ne!(first, second);
+        assert!(first.contains("src/nix/diagnostic.rs:"));
         for (index, item) in group.observations.iter().enumerate() {
             assert_eq!(item.path.as_ref(), group.paths.get(index));
             assert_eq!(

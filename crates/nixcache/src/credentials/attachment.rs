@@ -1,4 +1,6 @@
 //! 仅用于新建或导入附件密钥。普通读取凭据允许主动更新，不能共用写入接口。
+use crate::credentials::credential_error;
+use error2::prelude::*;
 #[cfg(all(not(target_os = "macos"), not(feature = "test-ghcr")))]
 mod linux;
 
@@ -33,14 +35,15 @@ pub(crate) struct LockedVault {
 }
 
 fn lock(parent: &Path) -> Result<File, CredentialError> {
-    fs::create_dir_all(parent)?;
+    fs::create_dir_all(parent).context(credential_error::Io2)?;
     let file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(parent.join("nixcache-artifact-key.lock"))?;
-    file.try_lock().map_err(CredentialError::Busy)?;
+        .open(parent.join("nixcache-artifact-key.lock"))
+        .context(credential_error::Io2)?;
+    file.try_lock().context(credential_error::Busy2)?;
     Ok(file)
 }
 
@@ -49,14 +52,14 @@ impl LockedVault {
         #[cfg(not(feature = "test-ghcr"))]
         let dir = std::env::home_dir()
             .filter(|p| p.is_absolute())
-            .ok_or(CredentialError::Home)?
+            .context(credential_error::Home2)?
             .join(".cache");
         #[cfg(feature = "test-ghcr")]
-        let dir = simulator::directory()?;
-        let guard = lock(&dir)?;
+        let dir = simulator::directory().attach()?;
+        let guard = lock(&dir).attach()?;
         Ok(Self {
             _lock: guard,
-            vault: Vault::connect().await?,
+            vault: Vault::connect().await.attach()?,
         })
     }
     pub(crate) async fn lookup(
@@ -64,7 +67,7 @@ impl LockedVault {
         service: &str,
         account: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialError> {
-        self.vault.lookup(service, account).await
+        self.vault.lookup(service, account).await.attach()
     }
     pub(crate) async fn insert(
         &self,
@@ -72,7 +75,7 @@ impl LockedVault {
         account: &str,
         value: &[u8],
     ) -> Result<(), CredentialError> {
-        self.vault.insert(service, account, value).await
+        self.vault.insert(service, account, value).await.attach()
     }
 }
 
@@ -88,7 +91,10 @@ mod tests {
         let first = lock(temp.path()).unwrap();
         assert!(matches!(
             lock(temp.path()),
-            Err(CredentialError::Busy(TryLockError::WouldBlock))
+            Err(CredentialError::Busy {
+                source: TryLockError::WouldBlock,
+                ..
+            })
         ));
         drop(first);
         assert!(lock(temp.path()).is_ok());

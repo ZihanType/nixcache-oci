@@ -1,6 +1,8 @@
 //! 冻结后的验收来源是经过附件认证、原生产清单摘要和逐路径签名核对的原始回执。
+use crate::workflow::workflow_error;
 use error2::prelude::*;
 use nixcache_core::PublicKey;
+use nixcache_core::signature::fingerprint;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
@@ -40,7 +42,7 @@ use crate::{
     inputs::Inputs,
     options::{AuthTokenArgs, OciTargetArgs},
     production::{Prepared, Production},
-    receipt::{Submission, check_content, check_entry, content, fingerprint, official_signature},
+    receipt::{Submission, check_content, check_entry, content, official_signature},
     round::restore_snapshot,
 };
 
@@ -194,13 +196,19 @@ struct RecoveryDetail {
 
 impl Diagnostic {
     fn from_error(error: &WorkflowError) -> Self {
-        if let WorkflowError::Archives(evidence) = error {
+        if let WorkflowError::Archives {
+            source: evidence, ..
+        } = error
+        {
             return Self::Archives {
-                evidence: evidence.clone(),
+                evidence: evidence.as_ref().clone(),
                 recovery: None,
             };
         }
-        if let WorkflowError::ArchiveRecovery { evidence, source } = error {
+        if let WorkflowError::ArchiveRecovery {
+            evidence, source, ..
+        } = error
+        {
             return Self::Archives {
                 evidence: evidence.clone(),
                 recovery: Some(RecoveryDetail {
@@ -279,7 +287,9 @@ impl Snapshot {
         // 仅回环测试可快进验收时钟，不能倒退或更改实际冻结时刻。
         #[cfg(feature = "test-ghcr")]
         let now = match fixtures::get().test_verify_at {
-            Some(at) => now.max(UtcDateTime::from_unix_timestamp(at)?),
+            Some(at) => {
+                now.max(UtcDateTime::from_unix_timestamp(at).context(workflow_error::Time2)?)
+            }
             None => now,
         };
         // 独立验收只在第一次冻结后的 24 小时内有效，补写记录不会更改这个时间。
@@ -288,7 +298,7 @@ impl Snapshot {
                 .checked_add(Duration::hours(24))
                 .is_some_and(|end| now >= end)
         {
-            return Err(WorkflowError::Window);
+            return workflow_error::Window2.fail();
         }
         let entries = prepared.selected();
         let mut archives = BTreeMap::new();
@@ -305,30 +315,33 @@ impl Snapshot {
                 capture
                     .probe
                     .clone()
-                    .ok_or(WorkflowError::VerificationProbe)?,
+                    .context(workflow_error::VerificationProbe2)?,
             ) {
-                return Err(WorkflowError::DuplicateProbe);
+                return workflow_error::DuplicateProbe2.fail();
             }
             // 加密原件保留各平台实际上传结果，验收只使用统一提交选中的路径和归档。
             for item in &capture.paths {
                 let hash = item.path.hash().clone();
-                let message = content(item)?;
-                check_content(&mut incoming, &hash, &message)?;
+                let message = content(item);
+                check_content(&mut incoming, &hash, &message).context(workflow_error::Builder2)?;
                 if let Some(entry) = entries.get(&hash) {
-                    check_entry(entry, &message, &key, submission.receipt.system)?;
-                    let archive = ManagedArchive::try_from(entry)?;
+                    check_entry(entry, &message, &key, submission.receipt.system)
+                        .context(workflow_error::Builder2)?;
+                    let archive = ManagedArchive::try_from(entry).attach()?;
                     archives.insert(hash.clone(), archive);
                 } else if capture.private.contains_key(&hash) {
-                    return Err(WorkflowError::MissingPrivate);
+                    return workflow_error::MissingPrivate2.fail();
                 }
             }
         }
         if entries.keys().any(|hash| !incoming.contains_key(hash)) {
-            return Err(WorkflowError::Scope);
+            return workflow_error::Scope2.fail();
         }
         let mut selection = Selection::default();
         for submission in &submissions {
-            selection.include(submission, entries)?;
+            selection
+                .include(submission, entries)
+                .context(workflow_error::Builder2)?;
         }
         let full = reason.full();
         let changed = prepared.changed();
@@ -336,7 +349,9 @@ impl Snapshot {
         if !full {
             archives.retain(|hash, _| changed.contains(hash) || selection.is_probe(hash));
         }
-        let downloads = selection.select(entries, changed, full)?;
+        let downloads = selection
+            .select(entries, changed, full)
+            .context(workflow_error::Builder2)?;
         let mut official = HashMap::new();
         let mut required = BTreeSet::new();
         if full {
@@ -350,22 +365,22 @@ impl Snapshot {
             }
         }
         if required.iter().ne(official_bodies.keys()) {
-            return Err(WorkflowError::OfficialScope);
+            return workflow_error::OfficialScope2.fail();
         }
         for (hash, body) in &official_bodies {
-            let info = NarInfo::parse(body).attach()?;
+            let info = NarInfo::parse(body).context(workflow_error::NarInfo2)?;
             let message = fingerprint(
                 &info.store_path,
                 &info.nar_hash,
                 info.nar_size,
                 &info.references,
-            )?;
+            );
             if incoming.get(hash) != Some(&message)
                 || official_signature(&message, &info.signatures).is_none()
                 || info.file_size.is_none()
                 || info.file_hash.is_none()
             {
-                return Err(WorkflowError::OfficialSignature);
+                return workflow_error::OfficialSignature2.fail();
             }
             official.insert(hash.clone(), info);
         }
@@ -381,7 +396,7 @@ impl Snapshot {
         let peak_bytes = selection
             .peak_bytes
             .checked_add(downloads.shared_bytes)
-            .ok_or(WorkflowError::SpaceOverflow)?;
+            .context(workflow_error::SpaceOverflow2)?;
         let level = if full {
             Level::Full
         } else {
@@ -397,7 +412,9 @@ impl Snapshot {
             partial_platforms: partial,
             failed,
             peak_bytes,
-            archives: downloads.count().ok_or(WorkflowError::StatisticsOverflow)?,
+            archives: downloads
+                .count()
+                .context(workflow_error::StatisticsOverflow2)?,
             private_paths: entries.len(),
             changed: changed.len(),
             private_count: selection.archive_count(),
@@ -423,7 +440,9 @@ impl Snapshot {
 
     pub(crate) fn check_published(&self, published: &Production) -> Result<()> {
         let prepared = self.prepared();
-        prepared.check_published(published)?;
+        prepared
+            .check_published(published)
+            .context(workflow_error::Builder2)?;
         for submission in self.submissions() {
             for item in &submission.capture.paths {
                 let hash = item.path.hash().clone();
@@ -431,7 +450,7 @@ impl Snapshot {
                     || published.entries.get(&hash).map(AsRef::as_ref)
                         != prepared.selected().get(&hash)
                 {
-                    return Err(WorkflowError::PublishedEntry);
+                    return workflow_error::PublishedEntry2.fail();
                 }
             }
         }
@@ -444,8 +463,10 @@ impl Snapshot {
         auth: AuthTokenArgs,
         start: Instant,
     ) -> Result<Stats> {
-        let target = OciTargetArgs::from_target(session.target.as_ref())?;
-        let (repo, registry, credentials) = target.authenticated(&auth)?;
+        let target =
+            OciTargetArgs::from_target(session.target.as_ref()).context(workflow_error::Cli2)?;
+        let (repo, registry, credentials) =
+            target.authenticated(&auth).context(workflow_error::Cli2)?;
         let oci = create_tokio_reqwest_client(
             &registry,
             &repo,
@@ -453,11 +474,15 @@ impl Snapshot {
             false,
             session.inputs.transport(),
         )
-        .attach()?;
-        check_private_package(&oci).await?;
+        .context(workflow_error::Oci2)?;
+        check_private_package(&oci)
+            .await
+            .context(workflow_error::Builder2)?;
         // 即使生产标签已切换，也只读取首次冻结的生产清单，核实全部分片、账本及捕获路径。
-        let published = Production::load(&oci, &self.key, Some(self.prepared().digest())).await?;
-        self.check_published(&published)?;
+        let published = Production::load(&oci, &self.key, Some(self.prepared().digest()))
+            .await
+            .context(workflow_error::Builder2)?;
+        self.check_published(&published).attach()?;
         self.stats.timing.snapshot_ms = start.elapsed().as_millis();
         let head = Instant::now();
         let mut inspection = Inspection::inspect(
@@ -471,17 +496,22 @@ impl Snapshot {
         self.stats.timing.heads_ms = head.elapsed().as_millis();
         self.stats.timing.stream_bytes = 0;
         self.stats.timing.proxy_bytes = 0;
-        inspection.ensure_clean(&mut self.stats)?;
+        inspection
+            .ensure_clean(&mut self.stats)
+            .context(workflow_error::Archives2)?;
         let download = Instant::now();
         let bytes = self
             .downloads
             .verify(&oci, |digest, error| {
                 inspection.download_error(digest, error);
             })
-            .await?;
+            .await
+            .context(workflow_error::Builder2)?;
         self.stats.timing.stream_bytes = bytes;
         self.stats.timing.stream_ms = download.elapsed().as_millis();
-        inspection.ensure_clean(&mut self.stats)?;
+        inspection
+            .ensure_clean(&mut self.stats)
+            .context(workflow_error::Archives2)?;
         let result = cache::recover(
             &self.key,
             &self.acceptance,
@@ -491,22 +521,30 @@ impl Snapshot {
             &mut self.stats,
             |digest, failure| inspection.blob_error(digest, failure),
         )
-        .await;
+        .await
+        .attach();
         match (inspection.ensure_clean(&mut self.stats), result) {
             (Ok(()), Ok(())) => Ok(self.stats),
             (Ok(()), Err(error)) => Err(error),
-            (Err(evidence), Ok(())) => Err(evidence.into()),
-            (Err(evidence), Err(source)) => Err(WorkflowError::ArchiveRecovery {
-                evidence,
-                source: Box::new(source),
-            }),
+            (Err(evidence), Ok(())) => Err(evidence.context(workflow_error::Archives2)),
+            (Err(evidence), Err(source)) => {
+                Err(source.context(workflow_error::ArchiveRecovery2 { evidence }))
+            }
         }
     }
 }
 
 async fn restore(session: &Run<'_>, input: &Path, round: BuildRound) -> Result<Snapshot> {
-    let raw = open_round(session, input, Purpose::Snapshot, round)?;
-    restore_snapshot(session, &raw, round, session.id()?, session.attempt()?)
+    let raw =
+        open_round(session, input, Purpose::Snapshot, round).context(workflow_error::Artifact2)?;
+    restore_snapshot(
+        session,
+        &raw,
+        round,
+        session.id().context(workflow_error::Artifact2)?,
+        session.attempt().context(workflow_error::Artifact2)?,
+    )
+    .attach()
 }
 
 async fn execute(operation: Operation, session: &Run<'_>) -> Result<()> {
@@ -515,9 +553,9 @@ async fn execute(operation: Operation, session: &Run<'_>) -> Result<()> {
             input, round, auth, ..
         } => {
             let start = Instant::now();
-            let snapshot = restore(session, &input, round).await?;
-            let stats = snapshot.verify(session, auth, start).await?;
-            println!("{}", to_string(&stats)?);
+            let snapshot = restore(session, &input, round).await.attach()?;
+            let stats = snapshot.verify(session, auth, start).await.attach()?;
+            println!("{}", to_string(&stats).context(workflow_error::Encode2)?);
         }
         Operation::Repair {
             input,
@@ -536,39 +574,42 @@ async fn execute(operation: Operation, session: &Run<'_>) -> Result<()> {
                 claim_retry,
                 auth,
             )
-            .await?;
+            .await
+            .attach()?;
         }
-        Operation::Retries { auth } => repair::retries(session, auth).await?,
-        Operation::RepairRecovered { auth } => repair::recovered(session, auth).await?,
+        Operation::Retries { auth } => repair::retries(session, auth).await.attach()?,
+        Operation::RepairRecovered { auth } => repair::recovered(session, auth).await.attach()?,
         Operation::Restore { input, round } => {
-            let snapshot = restore(session, &input, round).await?;
-            println!("{}", to_string(&snapshot.stats)?);
+            let snapshot = restore(session, &input, round).await.attach()?;
+            println!(
+                "{}",
+                to_string(&snapshot.stats).context(workflow_error::Encode2)?
+            );
         }
     }
     Ok(())
 }
 
 pub async fn run(operation: Operation, ctx: &Inputs, repo: Repository) -> Result<()> {
-    let session = &Run::new(ctx, Some(repo), None)?;
+    let session = &Run::new(ctx, Some(repo), None).context(workflow_error::Artifact2)?;
     if !matches!(
         operation,
         Operation::Retries { .. } | Operation::RepairRecovered { .. }
     ) {
-        session.key()?;
+        session.key().context(workflow_error::Artifact2)?;
     }
-    ctx.public_key()?;
+    ctx.public_key().context(workflow_error::Cli2)?;
     let diagnostics = match &operation {
         Operation::Verify { diagnostics, .. } => diagnostics.clone(),
         _ => None,
     };
-    if let Err(error) = execute(operation, session).await {
+    if let Err(error) = execute(operation, session).await.attach() {
         if let Some(path) = diagnostics {
-            let body = to_vec(&Diagnostic::from_error(&error))?;
-            if let Err(source) = seal_diagnostic(session, &path, &body) {
-                return Err(WorkflowError::DiagnosticWrite {
+            let body = to_vec(&Diagnostic::from_error(&error)).context(workflow_error::Encode2)?;
+            if let Err(source) = seal_diagnostic(session, &path, &body).attach() {
+                return Err(source.context(workflow_error::DiagnosticWrite2 {
                     failure: Box::new(error),
-                    source,
-                });
+                }));
             }
         }
         return Err(error);
@@ -581,7 +622,7 @@ mod tests {
     use super::*;
     #[test]
     fn ordinary_failure_is_never_archive_evidence() {
-        let bytes = to_vec(&Diagnostic::from_error(&WorkflowError::Window)).unwrap();
+        let bytes = to_vec(&Diagnostic::from_error(&workflow_error::Window2.build())).unwrap();
         assert!(matches!(
             from_slice::<Diagnostic>(&bytes),
             Ok(Diagnostic::Failure {

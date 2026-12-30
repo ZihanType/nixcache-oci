@@ -1,15 +1,16 @@
 // 只从调用方配置读取信任根。回执中的公钥、索引中的公钥都不能自行授信。
+use crate::error::builder_error;
+use crate::validation::receipt_error;
 use error2::prelude::*;
 use nixcache_core::PublicKey;
 use std::{
     collections::{HashMap, HashSet},
-    num::NonZeroU64,
     ops::Deref,
 };
 
 use nixcache_core::{
-    BuildReceipt, IndexEntry, NarDigest, NixHash, NixSignature, PathOutcome, RunAttempt,
-    StoreBasename, StoreHash, StorePath, SystemArch,
+    BuildReceipt, IndexEntry, NarDigest, NixSignature, PathOutcome, RunAttempt, StoreHash,
+    StorePath, SystemArch,
     metadata::verified_content,
     signature::{self, OFFICIAL_KEY},
 };
@@ -18,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use crate::{
     BuilderError,
     nix::{ClosureEngine, filter::NixPathInfoItem},
-    validation::ReceiptError,
 };
 
 #[must_use]
@@ -86,42 +86,20 @@ pub(crate) struct PartialBuild {
     pub outputs: Vec<StorePath>,
 }
 
-pub(crate) fn nix32(hash: &str) -> Result<String, BuilderError> {
-    signature::nix32(hash).ok_or(BuilderError::Receipt(ReceiptError::CapturedDigest))
+pub(crate) fn content(item: &NixPathInfoItem) -> String {
+    signature::fingerprint(&item.path, &item.nar_hash, item.nar_size, &item.references)
 }
 
-pub(crate) fn fingerprint(
-    path: &StorePath,
-    hash: &NixHash,
-    size: NonZeroU64,
-    refs: &[impl AsRef<StoreBasename>],
-) -> Result<String, BuilderError> {
-    Ok(signature::fingerprint(path, hash, size, refs))
-}
-
-pub(crate) fn content(item: &NixPathInfoItem) -> Result<String, BuilderError> {
-    fingerprint(&item.path, &item.nar_hash, item.nar_size, &item.references)
-}
-
-pub(crate) fn verify_signature<'a>(
-    key: &PublicKey,
-    message: &str,
-    sigs: &'a [NixSignature],
-) -> Result<&'a NixSignature, BuilderError> {
-    signature::verify_signature(key, message, sigs)
-        .ok_or(BuilderError::Receipt(ReceiptError::Signature))
+// 补签和复用统计只关心已有签名是否可信。回执必须验签时由接收方报告缺失。
+pub(crate) fn has_private_signature(key: &PublicKey, message: &str, sigs: &[NixSignature]) -> bool {
+    signature::verify_signature(key, message, sigs).is_some()
 }
 
 pub(crate) fn official_signature<'a>(
     message: &str,
     sigs: &'a [NixSignature],
 ) -> Option<&'a NixSignature> {
-    verify_signature(&OFFICIAL_KEY, message, sigs).ok()
-}
-
-pub(crate) fn verify_private(item: &NixPathInfoItem, key: &PublicKey) -> Result<(), BuilderError> {
-    verify_signature(key, &content(item)?, &item.signatures)?;
-    Ok(())
+    signature::verify_signature(&OFFICIAL_KEY, message, sigs)
 }
 
 pub(crate) fn check_entry(
@@ -131,13 +109,16 @@ pub(crate) fn check_entry(
     system: SystemArch,
 ) -> Result<(), BuilderError> {
     let m = &entry.narinfo_meta;
-    if fingerprint(&m.store_path, &m.nar_hash, entry.nar_size, &m.references)? != expected {
-        return Err(BuilderError::Receipt(ReceiptError::Conflict {
+    let actual = entry.fingerprint();
+    if actual != expected {
+        return Err(receipt_error::Conflict2 {
             system,
             path: m.store_path.to_string(),
             expected: expected.to_owned(),
-            actual: fingerprint(&m.store_path, &m.nar_hash, entry.nar_size, &m.references)?,
-        }));
+            actual,
+        }
+        .build()
+        .context(builder_error::Receipt2));
     }
     let hash = m.store_path.hash();
     if m.nar_basename != format!("{hash}.nar.zst")
@@ -145,9 +126,15 @@ pub(crate) fn check_entry(
         || m.file_size.is_none()
         || m.file_hash.as_deref() != Some(entry.nar_digest.as_str())
     {
-        return Err(BuilderError::Receipt(ReceiptError::Compression));
+        return Err(receipt_error::Compression2
+            .build()
+            .context(builder_error::Receipt2));
     }
-    verify_signature(key, expected, &m.signatures)?;
+    if !has_private_signature(key, expected, &m.signatures) {
+        return Err(receipt_error::Signature2
+            .build()
+            .context(builder_error::Receipt2));
+    }
     Ok(())
 }
 
@@ -167,15 +154,18 @@ impl TryFrom<SubmissionWire> for Submission {
         if submission.capture.attempt != Some(submission.receipt.origin.run_attempt)
             || submission.capture.probe.is_none()
         {
-            return Err(ReceiptError::Identity.into());
+            return Err(receipt_error::Identity2
+                .build()
+                .context(builder_error::Receipt2));
         }
         // 结构校验只证明各字段彼此一致，使用方仍须对照独立配置的信任根。
         let key = submission
             .receipt
             .public_key
             .as_ref()
-            .ok_or(ReceiptError::Identity)?;
-        submission.validate(key)?;
+            .context(receipt_error::Identity2)
+            .context(builder_error::Receipt2)?;
+        submission.validate(key).attach()?;
         Ok(submission)
     }
 }
@@ -186,52 +176,64 @@ impl Submission {
         key: &PublicKey,
     ) -> Result<Self, BuilderError> {
         if receipt.public_key.as_ref() != Some(key) {
-            return Err(ReceiptError::Identity.into());
+            return Err(receipt_error::Identity2
+                .build()
+                .context(builder_error::Receipt2));
         }
-        SubmissionWire { receipt, capture }.try_into()
+        SubmissionWire { receipt, capture }.try_into().attach()
     }
     pub fn validate(&self, key: &PublicKey) -> Result<(), BuilderError> {
         let r = &self.receipt;
         let c = &self.capture;
-        r.validate_structure().attach()?;
+        r.validate_structure().context(builder_error::Core2)?;
         // 来源轮次和输入由统一发布结合已选平台逐项核对。
         if r.outcomes.len() != c.paths.len() {
-            return Err(BuilderError::Receipt(ReceiptError::OutcomeCount));
+            return Err(receipt_error::OutcomeCount2
+                .build()
+                .context(builder_error::Receipt2));
         }
         if r.public_key.as_ref() != Some(key)
             || c.input
                 .as_ref()
                 .is_none_or(|v| v.trim().is_empty() || v.trim() != v || v.contains(['\n', '\r']))
         {
-            return Err(BuilderError::Receipt(ReceiptError::Identity));
+            return Err(receipt_error::Identity2
+                .build()
+                .context(builder_error::Receipt2));
         }
         let mut candidates = HashSet::new();
         let mut private_count = 0usize;
         let all = c.paths.iter().map(|p| &p.path).collect::<HashSet<_>>();
         for item in &c.paths {
             let hash = item.path.hash().clone();
-            let message = content(item)?;
+            let message = content(item);
             if item
                 .references
                 .iter()
                 .any(|path| !all.contains(path) || Some(path) == c.probe.as_ref())
             {
-                return Err(BuilderError::Receipt(ReceiptError::Dependency));
+                return Err(receipt_error::Dependency2
+                    .build()
+                    .context(builder_error::Receipt2));
             }
             if !matches!(r.outcomes.get(&hash), Some(PathOutcome::Official)) {
                 private_count = private_count
                     .checked_add(1)
-                    .ok_or(ReceiptError::CountOverflow)?;
-                let stored = c
-                    .private
-                    .get(&hash)
-                    .ok_or(BuilderError::Receipt(ReceiptError::MissingArchive))?;
+                    .context(receipt_error::CountOverflow2)
+                    .context(builder_error::Receipt2)?;
+                let stored = c.private.get(&hash).ok_or(
+                    receipt_error::MissingArchive2
+                        .build()
+                        .context(builder_error::Receipt2),
+                )?;
                 // 新建路径清单可以复用已有正文，仍须绑定本平台和出具回执的尝试。
                 if stored.staged
                     && (stored.entry.system != Some(r.system)
                         || stored.entry.origin.as_ref() != Some(&r.origin))
                 {
-                    return Err(ReceiptError::Source.into());
+                    return Err(receipt_error::Source2
+                        .build()
+                        .context(builder_error::Receipt2));
                 }
                 if verified_content(&stored.entry, key) != Some((hash.clone(), message.clone()))
                     || stored
@@ -240,13 +242,18 @@ impl Submission {
                         .as_ref()
                         .is_none_or(|proof| proof.digest != stored.manifest_digest)
                 {
-                    return Err(BuilderError::Receipt(ReceiptError::ArchiveIdentity));
+                    return Err(receipt_error::ArchiveIdentity2
+                        .build()
+                        .context(builder_error::Receipt2));
                 }
             }
             match r.outcomes.get(&hash) {
                 Some(PathOutcome::Official) => {
-                    official_signature(&message, &item.signatures)
-                        .ok_or(BuilderError::Receipt(ReceiptError::MissingProof))?;
+                    official_signature(&message, &item.signatures).ok_or(
+                        receipt_error::MissingProof2
+                            .build()
+                            .context(builder_error::Receipt2),
+                    )?;
                 }
                 Some(PathOutcome::Uploaded(entry)) => {
                     if entry.system != Some(r.system)
@@ -254,32 +261,44 @@ impl Submission {
                             .get(&hash)
                             .is_none_or(|candidate| !candidate.staged || candidate.entry != **entry)
                     {
-                        return Err(BuilderError::Receipt(ReceiptError::Source));
+                        return Err(receipt_error::Source2
+                            .build()
+                            .context(builder_error::Receipt2));
                     }
-                    check_entry(entry, &message, key, r.system)?;
+                    check_entry(entry, &message, key, r.system).attach()?;
                 }
                 Some(PathOutcome::Reused) => (),
-                None => return Err(BuilderError::Receipt(ReceiptError::MissingOutcome)),
+                None => {
+                    return Err(receipt_error::MissingOutcome2
+                        .build()
+                        .context(builder_error::Receipt2));
+                }
             }
             if !candidates.insert(hash) {
-                return Err(BuilderError::Receipt(ReceiptError::Duplicate));
+                return Err(receipt_error::Duplicate2
+                    .build()
+                    .context(builder_error::Receipt2));
             }
         }
         if c.private.len() != private_count
             || c.restores.keys().any(|hash| !c.private.contains_key(hash))
         {
-            return Err(BuilderError::Receipt(ReceiptError::ExtraPrivate));
+            return Err(receipt_error::ExtraPrivate2
+                .build()
+                .context(builder_error::Receipt2));
         }
-        c.validate_probe()?;
+        c.validate_probe().attach()?;
         if let Some(probe) = &c.probe
             && !c
                 .private
                 .get(probe.hash())
                 .is_some_and(|candidate| candidate.staged)
         {
-            return Err(BuilderError::Receipt(ReceiptError::ProbeCandidate));
+            return Err(receipt_error::ProbeCandidate2
+                .build()
+                .context(builder_error::Receipt2));
         }
-        c.validate_closure(&r.active_gc_roots)
+        c.validate_closure(&r.active_gc_roots).attach()
     }
 }
 
@@ -293,7 +312,9 @@ impl Capture {
                     .iter()
                     .any(|item| &item.path == probe && item.references.is_empty()))
         {
-            return Err(BuilderError::Receipt(ReceiptError::ProbeReferences));
+            return Err(receipt_error::ProbeReferences2
+                .build()
+                .context(builder_error::Receipt2));
         }
         Ok(())
     }
@@ -316,29 +337,39 @@ impl Capture {
                     .filter(|p| paths.contains_key(*p))
                     .ne(&self.roots)
             {
-                return Err(BuilderError::Receipt(ReceiptError::Partial));
+                return Err(receipt_error::Partial2
+                    .build()
+                    .context(builder_error::Receipt2));
             }
         } else if self.roots.is_empty() {
-            return Err(BuilderError::Receipt(ReceiptError::Scope));
+            return Err(receipt_error::Scope2
+                .build()
+                .context(builder_error::Receipt2));
         }
         let mut reachable = HashSet::new();
         let mut pending = self.roots.iter().collect::<Vec<_>>();
         // 运行时闭包从输出重新遍历。构建工具和独立探针不属于下载验收范围。
         while let Some(path) = pending.pop() {
             if reachable.insert(path) {
-                let item = paths
-                    .get(path)
-                    .ok_or(BuilderError::Receipt(ReceiptError::MissingDependency))?;
+                let item = paths.get(path).ok_or(
+                    receipt_error::MissingDependency2
+                        .build()
+                        .context(builder_error::Receipt2),
+                )?;
                 pending.extend(item.references.iter());
             }
         }
         let runtime = self.runtime.iter().collect::<HashSet<_>>();
         if runtime != reachable || runtime.len() != self.runtime.len() {
-            return Err(BuilderError::Receipt(ReceiptError::IncompleteClosure));
+            return Err(receipt_error::IncompleteClosure2
+                .build()
+                .context(builder_error::Receipt2));
         }
         let expected = ClosureEngine::extract_gc_roots(self.paths.iter().map(|item| &item.path));
         if gc_roots != expected {
-            return Err(BuilderError::Receipt(ReceiptError::MissingRoots));
+            return Err(receipt_error::MissingRoots2
+                .build()
+                .context(builder_error::Receipt2));
         }
         Ok(())
     }
@@ -354,7 +385,9 @@ pub(crate) fn check_content(
         .or_insert_with(|| message.to_owned())
         != message
     {
-        return Err(BuilderError::Receipt(ReceiptError::ConflictAcrossReceipts));
+        return Err(receipt_error::ConflictAcrossReceipts2
+            .build()
+            .context(builder_error::Receipt2));
     }
     Ok(())
 }
@@ -364,6 +397,7 @@ mod tests {
     use crate::nix::filter::NixPathInfoFields;
     use base64::{Engine, engine::general_purpose::STANDARD};
     use nixcache_core::NarInfo;
+    use nixcache_core::error::core_error;
     use nixcache_core::json::from_str;
     use ring::signature::{Ed25519KeyPair, KeyPair};
     use serde_json::to_string;
@@ -382,6 +416,7 @@ mod tests {
     }
 
     use super::*;
+    use nixcache_core::{NixHash, StoreBasename};
     fn fingerprint(
         path: &str,
         hash: &str,
@@ -391,13 +426,21 @@ mod tests {
         let refs = refs
             .iter()
             .map(|s| StoreBasename::parse(s))
-            .collect::<Result<Vec<_>, _>>()?;
-        super::fingerprint(
-            &path.parse()?,
-            &hash.parse()?,
+            .collect::<Result<Vec<_>, _>>()
+            .context(core_error::Type2)
+            .context(builder_error::Core2)?;
+        Ok(signature::fingerprint(
+            &path
+                .parse()
+                .context(core_error::Type2)
+                .context(builder_error::Core2)?,
+            &hash
+                .parse()
+                .context(core_error::Type2)
+                .context(builder_error::Core2)?,
             size.try_into().unwrap(),
             &refs,
-        )
+        ))
     }
     fn roots_from(paths: &[StorePath]) -> Vec<StoreHash> {
         ClosureEngine::extract_gc_roots(paths)
@@ -450,9 +493,8 @@ mod tests {
             registration_time: None,
         })
         .unwrap();
-        let verified = |item: &NixPathInfoItem| {
-            official_signature(&content(item).unwrap(), &item.signatures).is_some()
-        };
+        let verified =
+            |item: &NixPathInfoItem| official_signature(&content(item), &item.signatures).is_some();
         assert!(verified(&item));
         let mut changed = item.clone().into_fields();
         changed.nar_size = changed.nar_size.checked_add(1).unwrap();
@@ -586,22 +628,24 @@ mod tests {
             STANDARD.encode(signer.sign(message.as_bytes()).as_ref())
         );
         let sigs = [sig.parse().unwrap()];
-        verify_signature(&key, &message, &sigs).unwrap();
-        assert!(
-            verify_signature(
-                &key,
-                &fingerprint(path, &hash, 38457, &refs).unwrap(),
-                &sigs
-            )
-            .is_err()
-        );
-        assert!(
-            verify_signature(&key, &fingerprint(path, &hash, 38448, &[]).unwrap(), &sigs).is_err()
-        );
-        assert!(nix32("sha256-AAAA").is_err());
+        assert!(has_private_signature(&key, &message, &sigs));
+        assert!(!has_private_signature(&key, &message, &[]));
+        assert!(!has_private_signature(
+            &key,
+            &fingerprint(path, &hash, 38457, &refs).unwrap(),
+            &sigs
+        ));
+        assert!(!has_private_signature(
+            &key,
+            &fingerprint(path, &hash, 38448, &[]).unwrap(),
+            &sigs
+        ));
+        assert!("sha256-AAAA".parse::<NixHash>().is_err());
         assert_eq!(
-            nix32(&hash).unwrap(),
-            nix32(&format!("sha256:{}", "0".repeat(64))).unwrap()
+            hash.parse::<NixHash>().unwrap().nix32(),
+            NixHash::try_from(format!("sha256:{}", "0".repeat(64)))
+                .unwrap()
+                .nix32()
         );
     }
 }

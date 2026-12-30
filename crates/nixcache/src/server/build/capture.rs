@@ -1,14 +1,18 @@
 //! 收尾只接受原登记图的构建结果。报告、磁盘明细和钩子都不能单独授予签名权限。
+use crate::error::builder_error;
 use crate::nix::diagnostic::{Decision, Stage};
+use crate::server::error::build_error;
+use crate::server::error::proxy_error;
 use crate::server::{
     ServerCause,
     error::{BuildKind, ProxyKind},
 };
 use error2::prelude::*;
+use nixcache_core::error::core_error;
 use nixcache_core::{Repository, Timestamp};
 use std::{
     collections::{HashMap, HashSet},
-    fs::{read, read_to_string, write},
+    fs::{read, read_to_string},
     io::Write,
     mem::take,
     path::{Path, PathBuf},
@@ -36,6 +40,7 @@ use super::{
     checked,
     graph::{Role, Selection},
     order::{Order, Ready},
+    save_observation,
     stream::Summary,
     upload::{
         ArchiveSize::{self, Large, Small},
@@ -51,13 +56,15 @@ use crate::{
         exporter::ExportPhase,
         filter::NixPathInfoItem,
     },
-    receipt::{Capture, CaptureMode, Submission, content, official_signature, verify_private},
+    receipt::{
+        Capture, CaptureMode, Submission, content, has_private_signature, official_signature,
+    },
 };
 
 fn save(path: &Path, bytes: &[u8]) -> Result<(), ProxyError> {
     private_file(path)
         .and_then(|mut f| f.write_all(bytes))
-        .map_err(ProxyError::Io)
+        .context(proxy_error::Io2)
 }
 
 // 状态 1 表示已生成完整回执，2 表示失败图没有已实现的产物，其余情况一律失败。
@@ -69,21 +76,38 @@ pub async fn capture(
     repo: &Repository,
     ctx: &Inputs,
 ) -> Result<(), ProxyError> {
-    let (Some(input), Some(run), Some(attempt)) = (ctx.input()?, ctx.run_id, ctx.run_attempt)
-    else {
-        return Err(BuildError::MissingIdentity.into());
+    let (Some(input), Some(run), Some(attempt)) = (
+        ctx.input().context(proxy_error::Cli2)?,
+        ctx.run_id,
+        ctx.run_attempt,
+    ) else {
+        return Err(build_error::MissingIdentity2
+            .build()
+            .context(proxy_error::Build2));
     };
     if output.exists() {
-        return Err(BuildError::OutputExists.into());
+        return Err(build_error::OutputExists2
+            .build()
+            .context(proxy_error::Build2));
     }
-    let hook = PathBuf::from(read_to_string(dir.join("hook"))?);
-    save(&dir.join("report.json"), &read(report)?)?;
-    let mut socket = UnixStream::connect(hook.with_file_name(CAPTURE)).await?;
+    let hook = PathBuf::from(read_to_string(dir.join("hook")).context(proxy_error::Io2)?);
+    save(
+        &dir.join("report.json"),
+        &read(report).context(proxy_error::Io2)?,
+    )
+    .attach()?;
+    let mut socket = UnixStream::connect(hook.with_file_name(CAPTURE))
+        .await
+        .context(proxy_error::Io2)?;
     // 包含排空和全部漏传归档，沿用整轮汇总作业的 90 分钟上限。
-    match timeout(Duration::from_mins(90), socket.read_u8()).await?? {
+    match timeout(Duration::from_mins(90), socket.read_u8())
+        .await
+        .context(proxy_error::Timeout2)?
+        .context(proxy_error::Io2)?
+    {
         1 => {
-            let bytes = read(dir.join("receipt.json"))?;
-            let submission: Submission = from_slice(&bytes).attach()?;
+            let bytes = read(dir.join("receipt.json")).context(proxy_error::Io2)?;
+            let submission: Submission = from_slice(&bytes).context(proxy_error::Json2)?;
             let receipt = &submission.receipt;
             let origin = &receipt.origin;
             if receipt.system != system
@@ -93,16 +117,20 @@ pub async fn capture(
                 || submission.capture.input.as_ref() != Some(&input)
                 || submission.capture.attempt != Some(attempt)
             {
-                return Err(BuildError::CaptureIdentity.into());
+                return Err(build_error::CaptureIdentity2
+                    .build()
+                    .context(proxy_error::Build2));
             }
-            save(output, &bytes)
+            save(output, &bytes).attach()
         }
         2 => {
-            save(&dir.join("empty"), b"empty\n")?;
+            save(&dir.join("empty"), b"empty\n").attach()?;
             println!("本平台没有可发布的构建产物");
             Ok(())
         }
-        status => Err(BuildError::Status(status).into()),
+        status => Err(build_error::Status2 { value: status }
+            .build()
+            .context(proxy_error::Build2)),
     }
 }
 
@@ -116,17 +144,23 @@ async fn probe(
     let mut bytes = [0; 32];
     SystemRandom::new()
         .fill(&mut bytes)
-        .map_err(|_| BuildError::Entropy)?;
+        .map_err(|_| build_error::Entropy2.build())
+        .context(proxy_error::Build2)?;
     let nonce: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    let dir = tempdir()?;
+    let dir = tempdir().context(proxy_error::Io2)?;
     let file = dir.path().join("nixcache-probe");
     save(
         &file,
         format!("{system} {run}.{attempt}\n{nonce}\n").as_bytes(),
-    )?;
-    let result = checked(Command::new("nix-store").arg("--add").arg(file)).await?;
-    let path = str::from_utf8(&result.stdout)?.trim();
-    Ok(StorePath::parse(path).attach()?)
+    )
+    .attach()?;
+    let result = checked(Command::new("nix-store").arg("--add").arg(file))
+        .await
+        .attach()?;
+    let path = str::from_utf8(&result.stdout)
+        .context(proxy_error::Encoding2)?
+        .trim();
+    StorePath::parse(path).context(proxy_error::Input2)
 }
 
 // 每个已选输出只展开一次。仅从本机 Store 读取已登记的路径，沿其 Nix 引用边继续。
@@ -145,9 +179,10 @@ async fn closure(
         let mut items = Vec::with_capacity(pending.len());
         let mut errors = Vec::new();
         while let Some(batch) = batches.pop() {
-            match NixCli.local_path_infos(batch).await {
+            match NixCli.local_path_infos(batch).await.attach() {
                 Ok(rows) if rows.iter().map(|row| &row.path).eq(batch) => items.extend(rows),
-                Err(_) if batch.len() > 1 => {
+                Err(error) if batch.len() > 1 => {
+                    tracing::warn!(target:"nixcache::diagnostic", "路径信息查询失败，拆分批次重试\n{}",error.backtrace().error_message());
                     // path-info 对同批引用环无法拓扑排序。只拆失败批，保留其他批的结果。
                     let (left, right) = batch.split_at(batch.len().div_euclid(2));
                     batches.extend([right, left]);
@@ -161,7 +196,7 @@ async fn closure(
                         Cause::path_info(&batch[0], &error),
                         &batch[0],
                     );
-                    errors.push(ProxyError::from(error));
+                    errors.push(error.context(proxy_error::Project2));
                 }
                 Ok(_) => {
                     for path in batch {
@@ -173,27 +208,20 @@ async fn closure(
                             path,
                         );
                     }
-                    errors.push(BuildError::UnexpectedPaths.into());
+                    errors.push(
+                        build_error::UnexpectedPaths2
+                            .build()
+                            .context(proxy_error::Build2),
+                    );
                 }
             }
         }
         pending.clear();
         for item in items {
-            if let Err(error) = content(&item) {
-                failures.record(
-                    ExportPhase::Final,
-                    0,
-                    Decision::Failed,
-                    Cause::project(Stage::PathInfo, &error),
-                    &item.path,
-                );
-                errors.push(ProxyError::from(error));
-                continue;
-            }
             pending.extend(item.references.iter().cloned());
             paths.insert(item.path.clone(), item);
         }
-        ProxyFailures::check(errors)?;
+        ProxyFailures::check(errors).attach()?;
         pending.retain(|path| !paths.contains_key(path));
     }
     let mut items = paths.into_values().collect::<Vec<_>>();
@@ -265,18 +293,21 @@ enum CaptureCause {
 impl Failure {
     fn record(&mut self, error: &ProxyError) {
         self.causes.push(match error {
-            ProxyError::Multiple(errors) => {
+            ProxyError::Multiple { value: errors, .. } => {
                 for item in errors.iter() {
                     self.record(item);
                 }
                 return;
             }
-            ProxyError::Build(BuildError::Command { status, .. }) => CaptureCause::Command {
+            ProxyError::Build {
+                source: BuildError::Command { status, .. },
+                ..
+            } => CaptureCause::Command {
                 exit_code: status.code(),
             },
-            ProxyError::Build(error) => CaptureCause::Build(error.into()),
-            ProxyError::Index(error) => CaptureCause::Index(error.variant()),
-            ProxyError::Project(error) => {
+            ProxyError::Build { source: error, .. } => CaptureCause::Build(error.into()),
+            ProxyError::Index { source: error, .. } => CaptureCause::Index(error.variant()),
+            ProxyError::Project { source: error, .. } => {
                 let stage = match self.followup.unwrap_or(self.stage) {
                     CaptureStage::Scope | CaptureStage::Closure => Stage::PathInfo,
                     CaptureStage::Reuse => Stage::Reuse,
@@ -290,42 +321,42 @@ impl Failure {
                 };
                 CaptureCause::Project(Cause::project(stage, error))
             }
-            ProxyError::Logout(_)
-            | ProxyError::RelativePartialDir
-            | ProxyError::MissingDiskSettings
-            | ProxyError::UnexpectedDiskSettings
-            | ProxyError::PersonalAddress
-            | ProxyError::DuplicateStdin
-            | ProxyError::SessionFile(_)
-            | ProxyError::ReadyFile(_)
-            | ProxyError::Revoked
-            | ProxyError::Home
-            | ProxyError::Directory(_)
-            | ProxyError::Clear(_)
-            | ProxyError::Busy(_)
-            | ProxyError::NonInteractive(_)
-            | ProxyError::Credentials(_)
-            | ProxyError::Token
-            | ProxyError::Terminal
-            | ProxyError::ReadSecret(_)
-            | ProxyError::Revoke(_)
-            | ProxyError::DeleteSecret(_)
-            | ProxyError::ReadBack
-            | ProxyError::Io(_)
-            | ProxyError::Timeout(_)
-            | ProxyError::Clock(_)
-            | ProxyError::Join(_)
-            | ProxyError::Encoding(_)
-            | ProxyError::Json(_)
-            | ProxyError::Encode(_)
-            | ProxyError::Core(_)
-            | ProxyError::Input(_)
-            | ProxyError::Cli(_)
-            | ProxyError::Oci(_)
-            | ProxyError::Upstream(_)
-            | ProxyError::Bind(_)
-            | ProxyError::AddrParse(_)
-            | ProxyError::Server(_) => CaptureCause::Proxy(error.into()),
+            ProxyError::Logout { .. }
+            | ProxyError::RelativePartialDir { .. }
+            | ProxyError::MissingDiskSettings { .. }
+            | ProxyError::UnexpectedDiskSettings { .. }
+            | ProxyError::PersonalAddress { .. }
+            | ProxyError::DuplicateStdin { .. }
+            | ProxyError::SessionFile { .. }
+            | ProxyError::ReadyFile { .. }
+            | ProxyError::Revoked { .. }
+            | ProxyError::Home { .. }
+            | ProxyError::Directory { .. }
+            | ProxyError::Clear { .. }
+            | ProxyError::Busy { .. }
+            | ProxyError::NonInteractive { .. }
+            | ProxyError::Credentials { .. }
+            | ProxyError::Token { .. }
+            | ProxyError::Terminal { .. }
+            | ProxyError::ReadSecret { .. }
+            | ProxyError::Revoke { .. }
+            | ProxyError::DeleteSecret { .. }
+            | ProxyError::ReadBack { .. }
+            | ProxyError::Io { .. }
+            | ProxyError::Timeout { .. }
+            | ProxyError::Clock { .. }
+            | ProxyError::Join { .. }
+            | ProxyError::Encoding { .. }
+            | ProxyError::Json { .. }
+            | ProxyError::Encode { .. }
+            | ProxyError::Core { .. }
+            | ProxyError::Input { .. }
+            | ProxyError::Cli { .. }
+            | ProxyError::Oci { .. }
+            | ProxyError::Upstream { .. }
+            | ProxyError::Bind { .. }
+            | ProxyError::AddrParse { .. }
+            | ProxyError::Server { .. } => CaptureCause::Proxy(error.into()),
         });
     }
 
@@ -335,7 +366,7 @@ impl Failure {
         failures: &Failures,
     ) -> Result<Vec<NixPathInfoItem>, ProxyError> {
         let start = Instant::now();
-        let paths = closure(inputs, failures).await;
+        let paths = closure(inputs, failures).await.attach();
         self.closure_ms = start.elapsed().as_millis();
         let paths = paths?;
         // 完整闭包可用后才知道受阻范围。查询失败必须保留未知，不能误报为零。
@@ -391,20 +422,27 @@ async fn reuse<'a>(
     report: &mut Reconciliation,
     failures: &Failures,
 ) -> Result<HashMap<StorePath, Prepared>, ProxyError> {
-    index.refresh_for(ExportPhase::Final).await?;
+    index
+        .refresh_for(ExportPhase::Final)
+        .await
+        .context(proxy_error::Index2)?;
     let mut states = HashMap::new();
     for item in paths {
         let hash = item.store_hash().clone();
-        let expected = content(item)?;
-        let evidence = index.evidence(&hash).inspect_err(|&error| {
-            failures.record(
-                ExportPhase::Final,
-                0,
-                Decision::Failed,
-                Cause::reuse(error.variant()),
-                &item.path,
-            );
-        })?;
+        let expected = content(item);
+        let evidence = index
+            .evidence(&hash)
+            .attach()
+            .inspect_err(|error| {
+                failures.record(
+                    ExportPhase::Final,
+                    0,
+                    Decision::Failed,
+                    Cause::reuse(error.variant()),
+                    &item.path,
+                );
+            })
+            .context(proxy_error::Index2)?;
         let previous = summary.attempts.remove(&item.path);
         let mut conflict = |reason, size| {
             let cause = Cause::reuse(reason).sizes(size, item.nar_size.get());
@@ -472,7 +510,9 @@ async fn reuse<'a>(
         unexpected = true;
     }
     if unexpected {
-        return Err(BuildError::UnexpectedCandidate.into());
+        return Err(build_error::UnexpectedCandidate2
+            .build()
+            .context(proxy_error::Build2));
     }
     Ok(states)
 }
@@ -496,7 +536,7 @@ async fn reconcile_all(
     // 受阻的已选输出仍能证明它实际引用了哪些同派生输出。归属和调度共用完整闭包，
     // 拒绝只限制可复用和可调度的路径，不能裁掉独立依赖的引用证据。
     let paths = &capture.paths;
-    let mut order = Order::new(paths)?;
+    let mut order = Order::new(paths).context(proxy_error::Build2)?;
     let roles = paths
         .iter()
         .enumerate()
@@ -509,7 +549,9 @@ async fn reconcile_all(
         failure.blocked = Some(blocked.len());
     }
     let eligible = paths.iter().filter(|item| !blocked.contains(&item.path));
-    let mut states = reuse(eligible, summary, index, &mut report, &uploader.failures).await?;
+    let mut states = reuse(eligible, summary, index, &mut report, &uploader.failures)
+        .await
+        .attach()?;
     // 收尾才发现的同路径冲突也要排除全部引用方。失败平台无需上传临时探针。
     let conflict = !summary.rejected_paths.is_empty();
     if conflict {
@@ -525,11 +567,13 @@ async fn reconcile_all(
             failure.selected = failure
                 .selected
                 .checked_add(1)
-                .ok_or(BuildError::CountOverflow)?;
+                .context(build_error::CountOverflow2)
+                .context(proxy_error::Build2)?;
             failure.outside = failure
                 .outside
                 .checked_add(usize::from(role == Role::Outside))
-                .ok_or(BuildError::CountOverflow)?;
+                .context(build_error::CountOverflow2)
+                .context(proxy_error::Build2)?;
         }
     }
     // 与后台相同，独立保留大归档传输槽。异常依赖不解锁其引用方，独立分支可继续。
@@ -549,7 +593,7 @@ async fn reconcile_all(
                 continue;
             }
             if states.contains_key(&paths[id].path) {
-                order.complete(id)?;
+                order.complete(id).context(proxy_error::Build2)?;
             } else {
                 match ArchiveSize::of(&paths[id]) {
                     Large => large.push(&order, id),
@@ -575,17 +619,19 @@ async fn reconcile_all(
             failure.failed = failure
                 .failed
                 .checked_add(1)
-                .ok_or(BuildError::CountOverflow)?;
+                .context(build_error::CountOverflow2)
+                .context(proxy_error::Build2)?;
             failed.insert(item.path.clone());
             if roles[id] == Role::Outside {
                 failure.unproven = failure
                     .unproven
                     .checked_add(1)
-                    .ok_or(BuildError::CountOverflow)?;
+                    .context(build_error::CountOverflow2)
+                    .context(proxy_error::Build2)?;
             }
             continue;
         };
-        order.complete(id)?;
+        order.complete(id).context(proxy_error::Build2)?;
         match &state {
             Prepared::Private { candidate, .. } if candidate.staged => {
                 let hash = item.store_hash().clone();
@@ -610,16 +656,16 @@ async fn reconcile_all(
     if states.len() != failure.selected {
         // states 含预先复用的后台结果。失败的依赖也会阻断这些已上传的引用方。
         failure.missing = affected(paths, failed).difference(&blocked).count();
-        return Err(BuildError::Incomplete.into());
+        return Err(build_error::Incomplete2
+            .build()
+            .context(proxy_error::Build2));
     }
     if conflict {
         failure.stage = CaptureStage::Reuse;
-        return Err(BuildError::Conflict.into());
+        return Err(build_error::Conflict2.build().context(proxy_error::Build2));
     }
     // 观测失败不影响回执。仅在受保护的会话目录记录去重范围。
-    if let Ok(bytes) = to_vec(&report) {
-        let _ = save(&dir.join("reconciliation.json"), &bytes);
-    }
+    save_observation(&dir.join("reconciliation.json"), &report);
     Ok(states)
 }
 
@@ -635,7 +681,8 @@ fn collect_outcomes(
         let hash = item.store_hash().clone();
         let state = states
             .remove(&item.path)
-            .ok_or(BuildError::MissingOutcome)?;
+            .context(build_error::MissingOutcome2)
+            .context(proxy_error::Build2)?;
         let outcome = match state {
             Prepared::Official { proof, .. } => {
                 item.set_signatures(vec![proof.signature.clone()]);
@@ -645,14 +692,14 @@ fn collect_outcomes(
                 candidate: stored,
                 sent,
             } => {
-                let expected = content(item)?;
+                let expected = content(item);
                 let covered = index.covered(&hash, &expected);
                 baseline.insert(
                     hash.clone(),
                     Delivery {
                         archive: stored.entry.nar_digest.clone(),
                         stored: stored.entry.narinfo_meta.file_size.map(|size| size.get()),
-                        verified: verify_private(item, &index.key).is_ok(),
+                        verified: has_private_signature(&index.key, &expected, &item.signatures),
                         covered,
                         served: index.delivered(&hash, &stored.entry),
                     },
@@ -667,12 +714,12 @@ fn collect_outcomes(
             }
         };
         if outcomes.insert(hash, outcome).is_some() {
-            return Err(BuildError::DuplicateOutcome.into());
+            return Err(build_error::DuplicateOutcome2
+                .build()
+                .context(proxy_error::Build2));
         }
     }
-    if let Ok(bytes) = to_vec(&baseline) {
-        let _ = write(dir.join("reused.json"), bytes);
-    }
+    save_observation(&dir.join("reused.json"), &baseline);
     Ok(outcomes)
 }
 
@@ -689,15 +736,24 @@ pub(super) async fn finish(
         rejected: summary.rejected,
         ..Default::default()
     };
-    let error = match complete(dir, graph, index, uploader, summary, &mut failure).await {
-        Ok(status) => return Ok(status),
+    let error = match complete(dir, graph, index, uploader, summary, &mut failure)
+        .await
+        .attach()
+    {
+        Ok(status) => {
+            let observations = uploader.failures.drain();
+            if !observations.is_empty() {
+                save_observation(&dir.join("capture-recovery.json"), &observations);
+            }
+            return Ok(status);
+        }
         Err(error) => error,
     };
     failure.errors = uploader.failures.drain();
     failure.record(&error);
     to_vec(&failure)
-        .map_err(ProxyError::Encode)
-        .and_then(|bytes| save(&dir.join("capture-failure.json"), &bytes))
+        .context(proxy_error::Encode2)
+        .and_then(|bytes| save(&dir.join("capture-failure.json"), &bytes).attach())
         .map_err(|saving| ProxyFailures::pair(error, saving))?;
     // 代理已保存每项失败，交由 capture 命令向调用方报告本次请求失败。
     Ok(0)
@@ -712,7 +768,10 @@ async fn complete(
     failure: &mut Failure,
 ) -> Result<u8, ProxyError> {
     let start = Instant::now();
-    let scope = graph.scope(&read(dir.join("report.json"))?).await?;
+    let scope = graph
+        .scope(&read(dir.join("report.json")).context(proxy_error::Io2)?)
+        .await
+        .attach()?;
     failure.scope_ms = start.elapsed().as_millis();
     failure.stage = CaptureStage::Rejected;
     // 收尾候选不参与扩展起点。先查选定输入与已实现输出，取得实际引用后才核实同派生关系。
@@ -721,7 +780,7 @@ async fn complete(
     if !summary.rejected_paths.is_empty() {
         // 永久拒绝向引用方传播。其余路径仍可补漏，无需探针，也不能签发完整回执。
         failure.followup = Some(CaptureStage::Closure);
-        let paths = failure.closure(inputs, &uploader.failures).await?;
+        let paths = failure.closure(inputs, &uploader.failures).await.attach()?;
         let followup = reconcile_all(
             &Capture {
                 paths,
@@ -734,7 +793,8 @@ async fn complete(
             dir,
             failure,
         )
-        .await;
+        .await
+        .attach();
         let stop = if followup.is_ok() {
             CaptureStage::Complete
         } else {
@@ -742,7 +802,7 @@ async fn complete(
         };
         failure.followup = Some(stop);
         failure.stage = CaptureStage::Rejected;
-        let rejected = BuildError::Rejected.into();
+        let rejected = build_error::Rejected2.build().context(proxy_error::Build2);
         return Err(match followup {
             Ok(_) => rejected,
             Err(other) => ProxyFailures::pair(rejected, other),
@@ -751,13 +811,16 @@ async fn complete(
     if inputs.is_empty() && scope.partial.is_some() {
         // 空捕获也必须确认生产视图可读，不能掩盖本轮发生的授权或完整性错误。
         failure.stage = CaptureStage::Reuse;
-        index.refresh_for(ExportPhase::Final).await?;
+        index
+            .refresh_for(ExportPhase::Final)
+            .await
+            .context(proxy_error::Index2)?;
         if !index
             .build_health
             .as_ref()
             .is_some_and(|health| health.status().0)
         {
-            return Err(BuildError::Unhealthy.into());
+            return Err(build_error::Unhealthy2.build().context(proxy_error::Build2));
         }
         return Ok(2);
     }
@@ -765,13 +828,15 @@ async fn complete(
     let run = uploader.origin.run_id;
     let attempt = uploader.origin.run_attempt;
     let system = uploader.system;
-    let probe = probe(system, run, attempt).await?;
+    let probe = probe(system, run, attempt).await.attach()?;
     if !selection.paths.insert(probe.clone()) {
-        return Err(BuildError::ProbeCollision.into());
+        return Err(build_error::ProbeCollision2
+            .build()
+            .context(proxy_error::Build2));
     }
     inputs.push(probe.clone());
     failure.stage = CaptureStage::Closure;
-    let paths = failure.closure(inputs, &uploader.failures).await?;
+    let paths = failure.closure(inputs, &uploader.failures).await.attach()?;
     failure.stage = CaptureStage::Runtime;
     let items: HashMap<_, _> = paths.iter().map(|p| (&p.path, p)).collect();
     let mut runtime = HashSet::new();
@@ -781,7 +846,8 @@ async fn complete(
             pending.extend(
                 items
                     .get(path)
-                    .ok_or(BuildError::RuntimeClosure)?
+                    .context(build_error::RuntimeClosure2)
+                    .context(proxy_error::Build2)?
                     .references
                     .iter(),
             );
@@ -809,7 +875,7 @@ async fn complete(
             Cause::project(stage, &error),
             "",
         );
-        ProxyError::from(error)
+        error.context(proxy_error::Project2)
     };
     capture
         .validate_probe()
@@ -823,24 +889,34 @@ async fn complete(
         dir,
         failure,
     )
-    .await?;
+    .await
+    .attach()?;
     failure.stage = CaptureStage::Outcomes;
-    let outcomes = collect_outcomes(&mut capture, states, index, dir)?;
+    let outcomes = collect_outcomes(&mut capture, states, index, dir).attach()?;
     failure.stage = CaptureStage::Receipt;
     let receipt = BuildReceipt::new(
         system,
         uploader.repo.clone(),
-        Timestamp::seconds(UtcDateTime::now()).map_err(|e| invalid(Stage::Receipt, e.into()))?,
+        Timestamp::seconds(UtcDateTime::now()).map_err(|e| {
+            invalid(
+                Stage::Receipt,
+                e.context(core_error::Type2).context(builder_error::Core2),
+            )
+        })?,
         Some(index.key.clone()),
         outcomes,
         active,
         uploader.origin.clone(),
     )
-    .map_err(|e| invalid(Stage::Receipt, e.into()))?;
+    .map_err(|e| invalid(Stage::Receipt, e.context(builder_error::Core2)))?;
     failure.stage = CaptureStage::Validate;
     let submission = Submission::try_new(receipt, capture, &index.key)
         .map_err(|e| invalid(Stage::Validate, e))?;
     failure.stage = CaptureStage::Save;
-    save(&dir.join("receipt.json"), &to_vec(&submission)?)?;
+    save(
+        &dir.join("receipt.json"),
+        &to_vec(&submission).context(proxy_error::Encode2)?,
+    )
+    .attach()?;
     Ok(1)
 }

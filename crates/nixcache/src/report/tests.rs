@@ -130,7 +130,10 @@ fn unknown_is_valid_but_undefined_source_cannot_complete_fourteen_days() {
         if invalid {
             assert!(matches!(
                 report.issues.as_slice(),
-                [Issue::Attachment { index: 2, .. }, Issue::Insufficient]
+                [
+                    Issue::Attachment { index: 2, .. },
+                    Issue::Insufficient { .. }
+                ]
             ));
             assert_eq!(report.timing.len(), 13);
             assert!(report.retention.is_empty());
@@ -176,7 +179,7 @@ fn uploads_sum_and_last_inventory_wins_without_mistaking_missing_for_zero() {
     assert_eq!(data.uploads[0].bytes, 15);
     assert!(!data.uploads[0].complete);
     assert_eq!(data.inventory[0].bytes, 20);
-    assert!(matches!(data.issues.as_slice(), [Issue::Uploads(_)]));
+    assert!(matches!(data.issues.as_slice(), [Issue::Uploads { .. }]));
 }
 
 #[test]
@@ -184,11 +187,11 @@ fn comparable_hashes_must_be_canonical() {
     for value in [String::new(), "A".repeat(64), "0".repeat(63)] {
         assert!(matches!(
             InputHash::try_from(value.clone()),
-            Err(ReportError::InvalidHash)
+            Err(ReportError::InvalidHash { .. })
         ));
         assert!(matches!(
             BaselineHash::try_from(value),
-            Err(ReportError::InvalidHash)
+            Err(ReportError::InvalidHash { .. })
         ));
     }
 }
@@ -216,10 +219,10 @@ fn conflicting_paths_disqualify_the_attachment_in_either_order() {
             [
                 Issue::Attachment {
                     index: 2,
-                    source: ReportError::ConflictingPath(_),
+                    source: ReportError::ConflictingPath { .. },
                     ..
                 },
-                Issue::Insufficient
+                Issue::Insufficient { .. }
             ]
         ));
         assert!(!to_string(&report).unwrap().contains(&format!("{:032}", 1)));
@@ -277,7 +280,7 @@ fn ratios_preserve_missing_values_and_round_once_at_each_output() {
     assert_eq!(percent(ratio(u128::MAX, u128::MAX).unwrap()), "100.0%");
     assert!(matches!(
         ratio(u128::MAX, 1),
-        Err(ReportError::PercentDigits(_))
+        Err(ReportError::PercentDigits { .. })
     ));
 }
 
@@ -285,7 +288,7 @@ fn ratios_preserve_missing_values_and_round_once_at_each_output() {
 fn report_date_overflow_returns_an_error() {
     assert!(matches!(
         local_day(UtcDateTime::MAX),
-        Err(ReportError::DateOverflow)
+        Err(ReportError::DateOverflow { .. })
     ));
 }
 
@@ -301,6 +304,6 @@ fn upload_totals_cannot_wrap_around() {
         },
     });
     assert!(
-        matches!(summarize(rows.into(), Kind::Uploads, at(0), at(1), Vec::new()), Err(ReportError::UploadOverflow { day }) if day == "2026-12-01")
+        matches!(summarize(rows.into(), Kind::Uploads, at(0), at(1), Vec::new()), Err(ReportError::UploadOverflow { day, .. }) if day == "2026-12-01")
     );
 }

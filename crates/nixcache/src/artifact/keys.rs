@@ -1,4 +1,7 @@
 //! 只有 age 密文进入私有配置仓库。备份口令始终由用户在本机输入。
+use crate::artifact::artifact_error;
+use error2::prelude::*;
+
 #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
 use std::io::{IsTerminal, stdin};
 
@@ -32,11 +35,11 @@ fn decode(encoded: &[u8]) -> Result<Key> {
     let bytes = Zeroizing::new(
         STANDARD
             .decode(encoded.trim_ascii())
-            .map_err(ArtifactError::Encoding)?,
+            .context(artifact_error::Encoding2)?,
     );
     let mut key = Key::default();
     if bytes.len() != key.len() {
-        return Err(ArtifactError::KeyLength);
+        return artifact_error::KeyLength2.fail();
     }
     key.copy_from_slice(&bytes);
     Ok(key)
@@ -44,11 +47,14 @@ fn decode(encoded: &[u8]) -> Result<Key> {
 
 pub(super) fn selected(ctx: &Inputs, backup: Option<&Path>, silent_only: bool) -> Result<Key> {
     match (&ctx.artifact_key, backup) {
-        (ArtifactSource::File(file), None) => decode(&Zeroizing::new(fs::read(file)?)),
-        (ArtifactSource::Stored, None) if silent_only => silent(),
-        (ArtifactSource::Stored, None) => load(),
-        (ArtifactSource::Unspecified, Some(path)) if !silent_only => local(Some(path)),
-        _ => Err(ArtifactError::KeySource),
+        (ArtifactSource::File(file), None) => decode(&Zeroizing::new(
+            fs::read(file).context(artifact_error::Io2)?,
+        ))
+        .attach(),
+        (ArtifactSource::Stored, None) if silent_only => silent().attach(),
+        (ArtifactSource::Stored, None) => load().attach(),
+        (ArtifactSource::Unspecified, Some(path)) if !silent_only => local(Some(path)).attach(),
+        _ => artifact_error::KeySource2.fail(),
     }
 }
 
@@ -69,26 +75,31 @@ fn password(confirm: bool) -> Result<SecretString> {
         end run"#;
         let output = Command::new("/usr/bin/osascript")
             .args(["-e", script, if confirm { "confirm" } else { "open" }])
-            .output()?;
+            .output()
+            .context(artifact_error::Io2)?;
         if !output.status.success() {
-            return Err(ArtifactError::Dialog);
+            return artifact_error::Dialog2.fail();
         }
         let mut value =
-            String::from_utf8(output.stdout).map_err(ArtifactError::PasswordEncoding)?;
+            String::from_utf8(output.stdout).context(artifact_error::PasswordEncoding2)?;
         if value.ends_with('\n') {
             value.pop();
         }
         if value.is_empty() {
-            return Err(ArtifactError::EmptyPassword);
+            return artifact_error::EmptyPassword2.fail();
         }
         return Ok(SecretString::from(value));
     }
-    let value = Zeroizing::new(prompt_password("请输入加密备份密码：")?);
+    let value =
+        Zeroizing::new(prompt_password("请输入加密备份密码：").context(artifact_error::Io2)?);
     if value.is_empty() {
-        return Err(ArtifactError::EmptyPassword);
+        return artifact_error::EmptyPassword2.fail();
     }
-    if confirm && value != Zeroizing::new(prompt_password("请再次输入备份密码：")?) {
-        return Err(ArtifactError::PasswordMismatch);
+    if confirm
+        && value
+            != Zeroizing::new(prompt_password("请再次输入备份密码：").context(artifact_error::Io2)?)
+    {
+        return artifact_error::PasswordMismatch2.fail();
     }
     Ok(SecretString::from(value.as_str()))
 }
@@ -98,16 +109,17 @@ fn pipe(mut command: Command, key: &Key) -> Result<()> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .spawn()?;
+        .spawn()
+        .context(artifact_error::Io2)?;
     let result = child
         .stdin
         .take()
-        .ok_or(ArtifactError::KeyPipe)?
+        .context(artifact_error::KeyPipe2)?
         .write_all(encoded.as_bytes());
-    let status = child.wait()?;
-    result?;
+    let status = child.wait().context(artifact_error::Io2)?;
+    result.context(artifact_error::Io2)?;
     if !status.success() {
-        return Err(ArtifactError::WriteKey);
+        return artifact_error::WriteKey2.fail();
     }
     Ok(())
 }
@@ -121,14 +133,16 @@ impl KeyStore for LockedVault {
     async fn read(&self) -> Result<Option<Key>> {
         self.lookup(SERVICE, KEY_NAME)
             .await
-            .map_err(ArtifactError::Load)?
-            .map(|raw| decode(&raw))
+            .context(artifact_error::Load2)?
+            .map(|raw| decode(&raw).attach())
             .transpose()
     }
 
     async fn insert_only(&self, key: &Key) -> Result<()> {
         let encoded = Zeroizing::new(STANDARD.encode(key.as_ref()));
-        self.insert(SERVICE, KEY_NAME, encoded.as_bytes()).await?;
+        self.insert(SERVICE, KEY_NAME, encoded.as_bytes())
+            .await
+            .context(artifact_error::Vault2)?;
         Ok(())
     }
 }
@@ -141,35 +155,39 @@ enum Install<'a> {
 
 async fn install(store: &impl KeyStore, operation: Install<'_>) -> Result<Key> {
     let initializing = matches!(operation, Install::Initialize(_));
-    let existing = store.read().await?;
+    let existing = store.read().await.attach()?;
     let key = match (operation, existing) {
-        (Install::Initialize(_), Some(_)) => return Err(ArtifactError::BackupExists),
-        (Install::Initialize(backup), None) => make_backup(backup)?,
+        (Install::Initialize(_), Some(_)) => return artifact_error::BackupExists2.fail(),
+        (Install::Initialize(backup), None) => make_backup(backup).attach()?,
         (Install::Import(key), Some(current)) if current == key => return Ok(current),
-        (Install::Import(_), Some(_)) => return Err(ArtifactError::VaultConflict),
+        (Install::Import(_), Some(_)) => return artifact_error::VaultConflict2.fail(),
         (Install::Import(key), None) => key,
     };
-    let duplicate = match store.insert_only(&key).await {
+    let duplicate = match store.insert_only(&key).await.attach() {
         Ok(()) => false,
-        Err(ArtifactError::Vault(CredentialError::Duplicate)) => true,
+        Err(ArtifactError::Vault {
+            source: CredentialError::Duplicate { .. },
+            ..
+        }) => true,
         Err(error) => return Err(error),
     };
-    match store.read().await? {
-        _ if initializing && duplicate => Err(ArtifactError::BackupExists),
+    match store.read().await.attach()? {
+        _ if initializing && duplicate => artifact_error::BackupExists2.fail(),
         Some(current) if current == key => Ok(current),
-        _ if duplicate => Err(ArtifactError::VaultConflict),
-        _ => Err(ArtifactError::VaultMismatch),
+        _ if duplicate => artifact_error::VaultConflict2.fail(),
+        _ => artifact_error::VaultMismatch2.fail(),
     }
 }
 
 fn load() -> Result<Key> {
-    let value = credentials::load(SERVICE, KEY_NAME).map_err(ArtifactError::Load)?;
-    decode(&value)
+    let value = credentials::load(SERVICE, KEY_NAME).context(artifact_error::Load2)?;
+    decode(&value).attach()
 }
 
 pub(super) fn silent() -> Result<Key> {
-    let value = credentials::load_silently(SERVICE, KEY_NAME).map_err(ArtifactError::SilentLoad)?;
-    decode(&value)
+    let value =
+        credentials::load_silently(SERVICE, KEY_NAME).context(artifact_error::SilentLoad2)?;
+    decode(&value).attach()
 }
 
 fn publish(repo: &Repository, key: &Key, token: &str) -> Result<()> {
@@ -184,71 +202,85 @@ fn publish(repo: &Repository, key: &Key, token: &str) -> Result<()> {
             "--jq",
             ".[].name",
         ])
-        .output()?;
+        .output()
+        .context(artifact_error::Io2)?;
     if !list.status.success() {
-        return Err(ArtifactError::SecretList);
+        return artifact_error::SecretList2.fail();
     }
-    if String::from_utf8(list.stdout)?
+    if String::from_utf8(list.stdout)
+        .context(artifact_error::Utf82)?
         .lines()
         .any(|name| name == KEY_NAME)
     {
-        return Err(ArtifactError::SecretExists);
+        return artifact_error::SecretExists2.fail();
     }
     let mut gh = github(token);
     gh.args(["secret", "set", KEY_NAME, "--repo", repo.as_str()]);
-    pipe(gh, key)
+    pipe(gh, key).attach()
 }
 
 fn from_backup(data: &[u8], password: SecretString) -> Result<Key> {
     let decoded =
-        Zeroizing::new(decrypt(&Identity::new(password), data).map_err(ArtifactError::Backup)?);
-    decode(&decoded)
+        Zeroizing::new(decrypt(&Identity::new(password), data).context(artifact_error::Backup2)?);
+    decode(&decoded).attach()
 }
 
 fn make_backup(backup: &Path) -> Result<Key> {
-    if backup.try_exists()? {
-        return Err(ArtifactError::BackupExists);
+    if backup.try_exists().context(artifact_error::Io2)? {
+        return artifact_error::BackupExists2.fail();
     }
-    let password = password(true)?;
-    let key = Key::new(random()?);
+    let password = password(true).attach()?;
+    let key = Key::new(random().attach()?);
     let encoded = Zeroizing::new(STANDARD.encode(key.as_ref()));
-    let encrypted = encrypt(&Recipient::new(password.clone()), encoded.as_bytes())?;
-    write_new(backup, &encrypted)?;
-    if from_backup(&fs::read(backup)?, password)? != key {
-        return Err(ArtifactError::BackupMismatch);
+    let encrypted = encrypt(&Recipient::new(password.clone()), encoded.as_bytes())
+        .context(artifact_error::Encrypt2)?;
+    write_new(backup, &encrypted).attach()?;
+    if from_backup(&fs::read(backup).context(artifact_error::Io2)?, password).attach()? != key {
+        return artifact_error::BackupMismatch2.fail();
     }
     eprintln!("加密备份已回读验证。");
     Ok(key)
 }
 
 pub(super) async fn initialize(repo: &Repository, backup: &Path, token: &str) -> Result<()> {
-    let store = LockedVault::acquire().await?;
-    let key = install(&store, Install::Initialize(backup)).await?;
+    let store = LockedVault::acquire()
+        .await
+        .context(artifact_error::Vault2)?;
+    let key = install(&store, Install::Initialize(backup))
+        .await
+        .attach()?;
     eprintln!("本机凭据已回读验证。");
-    publish(repo, &key, token)?;
+    publish(repo, &key, token).attach()?;
     eprintln!("已写入目标仓库的附件 Secret。");
     Ok(())
 }
 
 pub(super) fn local(backup: Option<&Path>) -> Result<Key> {
     match backup {
-        Some(path) => from_backup(&fs::read(path)?, password(false)?),
-        None => load(),
+        Some(path) => from_backup(
+            &fs::read(path).context(artifact_error::Io2)?,
+            password(false).attach()?,
+        )
+        .attach(),
+        None => load().attach(),
     }
 }
 
 pub(super) async fn import(backup: &Path, publish_to: Option<(&Repository, &str)>) -> Result<()> {
-    let key = local(Some(backup))?;
-    let store = LockedVault::acquire().await?;
-    let key = install(&store, Install::Import(key)).await?;
+    let key = local(Some(backup)).attach()?;
+    let store = LockedVault::acquire()
+        .await
+        .context(artifact_error::Vault2)?;
+    let key = install(&store, Install::Import(key)).await.attach()?;
     if let Some((repo, token)) = publish_to {
-        publish(repo, &key, token)?;
+        publish(repo, &key, token).attach()?;
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::credentials::credential_error;
     use std::{
         cell::{Cell, RefCell},
         collections::VecDeque,
@@ -279,7 +311,9 @@ mod tests {
         async fn insert_only(&self, _: &Key) -> Result<()> {
             self.calls.borrow_mut().push("insert");
             if self.duplicate.get() {
-                return Err(CredentialError::Duplicate.into());
+                return Err(credential_error::Duplicate2
+                    .build()
+                    .context(artifact_error::Vault2));
             }
             Ok(())
         }
@@ -294,12 +328,12 @@ mod tests {
             Install::Initialize(Path::new("unused")),
             Install::Import(fixture()),
         ] {
-            let store = Fake::new([Err(ArtifactError::Load(
-                io::Error::from(io::ErrorKind::PermissionDenied).into(),
-            ))]);
+            let store = Fake::new([Err(io::Error::from(io::ErrorKind::PermissionDenied)
+                .context(credential_error::Io2)
+                .context(artifact_error::Load2))]);
             assert!(matches!(
                 install(&store, action).await,
-                Err(ArtifactError::Load(_))
+                Err(ArtifactError::Load { .. })
             ));
             assert_eq!(store.calls.into_inner(), ["read"]);
         }
@@ -307,7 +341,7 @@ mod tests {
         let store = Fake::new([invalid]);
         assert!(matches!(
             install(&store, Install::Import(fixture())).await,
-            Err(ArtifactError::Encoding(_))
+            Err(ArtifactError::Encoding { .. })
         ));
         assert_eq!(store.calls.into_inner(), ["read"]);
     }
@@ -317,7 +351,7 @@ mod tests {
         let store = Fake::new([Ok(Some(fixture()))]);
         assert!(matches!(
             install(&store, Install::Initialize(Path::new("unused"))).await,
-            Err(ArtifactError::BackupExists)
+            Err(ArtifactError::BackupExists { .. })
         ));
         assert_eq!(store.calls.into_inner(), ["read"]);
         for same in [true, false] {
@@ -326,7 +360,7 @@ mod tests {
             if same {
                 assert!(result.is_ok());
             } else {
-                assert!(matches!(result, Err(ArtifactError::VaultConflict)));
+                assert!(matches!(result, Err(ArtifactError::VaultConflict { .. })));
             }
             assert_eq!(store.calls.into_inner(), ["read"]);
         }
@@ -343,8 +377,12 @@ mod tests {
                 assert_eq!(store.calls.into_inner(), ["read", "insert", "read"]);
                 match (same, duplicate) {
                     (true, _) => assert!(result.is_ok()),
-                    (false, true) => assert!(matches!(result, Err(ArtifactError::VaultConflict))),
-                    (false, false) => assert!(matches!(result, Err(ArtifactError::VaultMismatch))),
+                    (false, true) => {
+                        assert!(matches!(result, Err(ArtifactError::VaultConflict { .. })))
+                    }
+                    (false, false) => {
+                        assert!(matches!(result, Err(ArtifactError::VaultMismatch { .. })))
+                    }
                 }
             }
         }

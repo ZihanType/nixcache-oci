@@ -1,6 +1,10 @@
 //! 从包内留存的不可变版本重建。旧生产清单只用于检测并发变化，不读取其中任何层。
+use crate::error::builder_error;
+use crate::validation::rebuild_error;
 use error2::prelude::*;
 use nixcache_core::PublicKey;
+use nixcache_core::error::core_error;
+use nixcache_core::json::json_error;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
@@ -32,7 +36,6 @@ use crate::{
     },
     round::VERIFY_CONCURRENCY,
     snapshot::archives::verify_uploaded,
-    validation::RebuildError,
 };
 
 type Registry = OciClient<ReqwestTransport>;
@@ -42,20 +45,28 @@ pub async fn run(
     auth: AuthTokenArgs,
     ctx: &Inputs,
 ) -> Result<(), BuilderError> {
-    let (repo, registry, credentials) = target.authenticated(&auth)?;
+    let (repo, registry, credentials) = target.authenticated(&auth).context(builder_error::Cli2)?;
     let oci = create_tokio_reqwest_client(&registry, &repo, credentials, true, ctx.transport())
-        .attach()?;
+        .context(builder_error::Oci2)?;
     // 注册表错误可能包含私有路径、URL 和清单摘要，CI 只显示阶段和计数。
-    rebuild(&oci, ctx)
-        .await
-        .map_err(|error| BuilderError::Rebuild(RebuildError::Failed(Box::new(error))))
+    rebuild(&oci, ctx).await.map_err(|error| {
+        error
+            .context(rebuild_error::Failed2)
+            .context(builder_error::Rebuild2)
+    })
 }
 
 type Versions = BTreeMap<NarDigest, (VersionId, BTreeSet<OciTag>)>;
 
 async fn inventory(oci: &Registry) -> Result<Versions, BuilderError> {
     let mut versions = Versions::new();
-    for row in oci.github().attach()?.verified_versions().await.attach()? {
+    for row in oci
+        .github()
+        .context(builder_error::Oci2)?
+        .verified_versions()
+        .await
+        .context(builder_error::Oci2)?
+    {
         versions.insert(
             row.digest().clone(),
             (row.id(), row.tags().iter().cloned().collect()),
@@ -67,9 +78,15 @@ async fn inventory(oci: &Registry) -> Result<Versions, BuilderError> {
             .iter()
             .find(|(_, (_, tags))| tags.contains(&name))
             .map(|(digest, _)| ContentDigest::from(digest));
-        let actual = oci.manifests().get_with_digest(&name).await.attach()?;
+        let actual = oci
+            .manifests()
+            .get_with_digest(&name)
+            .await
+            .context(builder_error::Oci2)?;
         if listed != actual.map(|raw| raw.into_digest()) || (name != TAG && listed.is_none()) {
-            return Err(BuilderError::Rebuild(RebuildError::TagMismatch));
+            return Err(rebuild_error::TagMismatch2
+                .build()
+                .context(builder_error::Rebuild2));
         }
     }
     Ok(versions)
@@ -102,15 +119,19 @@ async fn select(
                 .manifests()
                 .get_with_digest(&ContentDigest::from(digest))
                 .await
-                .attach()?
-                .ok_or(BuilderError::Rebuild(RebuildError::Unreadable))?;
+                .context(builder_error::Oci2)?
+                .ok_or(
+                    rebuild_error::Unreadable2
+                        .build()
+                        .context(builder_error::Rebuild2),
+                )?;
             Ok::<_, BuilderError>(oci.paths().candidate(&raw, labels, key))
         })
         .buffer_unordered(VERIFY_CONCURRENCY);
     let mut grouped = BTreeMap::<StoreHash, Vec<IndexEntry>>::new();
     let mut digests = HashSet::new();
     let mut rejected = BTreeSet::new();
-    while let Some(item) = items.try_next().await? {
+    while let Some(item) = items.try_next().await.attach()? {
         match item {
             PathCandidate::Verified(path) => {
                 let (hash, entry) = path.into_parts();
@@ -121,7 +142,8 @@ async fn select(
                 report.invalid_manifests = report
                     .invalid_manifests
                     .checked_add(1)
-                    .ok_or(RebuildError::CountOverflow)?;
+                    .context(rebuild_error::CountOverflow2)
+                    .context(builder_error::Rebuild2)?;
                 rejected.extend(hashes);
             }
             PathCandidate::Other => {}
@@ -133,12 +155,13 @@ async fn select(
                 .blobs()
                 .head_size(&ContentDigest::from(&digest))
                 .await
-                .attach()?;
+                .context(builder_error::Oci2)?;
             Ok::<_, BuilderError>((digest, size))
         })
         .buffer_unordered(VERIFY_CONCURRENCY)
         .try_collect::<BTreeMap<_, _>>()
-        .await?;
+        .await
+        .attach()?;
     report.archives = sizes.len();
     let mut entries = Entries::new();
     let mut ledger = UploadLedger::for_repository(
@@ -146,7 +169,7 @@ async fn select(
         oci.authority().into(),
         publication_time(),
     )
-    .attach()?
+    .context(builder_error::Core2)?
     .into_draft();
     let damaged = |entry: &IndexEntry| {
         sizes[&entry.nar_digest] != entry.narinfo_meta.file_size.map(|size| size.get())
@@ -178,12 +201,14 @@ async fn select(
     report.conflicts = report
         .conflicts
         .checked_add(ambiguous.len())
-        .ok_or(RebuildError::CountOverflow)?;
+        .context(rebuild_error::CountOverflow2)
+        .context(builder_error::Rebuild2)?;
     for (hash, mut candidates) in grouped {
         report.invalid_archives = report
             .invalid_archives
             .checked_add(candidates.iter().filter(|item| damaged(item)).count())
-            .ok_or(RebuildError::CountOverflow)?;
+            .context(rebuild_error::CountOverflow2)
+            .context(builder_error::Rebuild2)?;
         candidates.retain(|entry| !superseded(entry) && !ambiguous.contains(&entry.nar_digest));
         if candidates.is_empty() {
             rejected.insert(hash);
@@ -224,7 +249,8 @@ async fn select(
             report.conflicts = report
                 .conflicts
                 .checked_add(1)
-                .ok_or(RebuildError::CountOverflow)?;
+                .context(rebuild_error::CountOverflow2)
+                .context(builder_error::Rebuild2)?;
         }
         entries.insert(hash, Arc::new(candidates.swap_remove(0)));
     }
@@ -238,7 +264,7 @@ async fn dependencies(
     entries: &Entries,
     ledger: &mut UploadLedgerDraft,
 ) -> Result<(), BuilderError> {
-    let client = official::client()?;
+    let client = official::client().attach()?;
     let mut fetched = BTreeMap::new();
     let mut pending = entries
         .values()
@@ -267,12 +293,12 @@ async fn dependencies(
             .map(|hash| {
                 let client = &client;
                 async move {
-                    let proof = official::recover(client, &hash).await?;
+                    let proof = official::recover(client, &hash).await.attach()?;
                     Ok::<_, BuilderError>((hash, proof))
                 }
             })
             .buffer_unordered(VERIFY_CONCURRENCY);
-        while let Some((hash, proof)) = responses.try_next().await? {
+        while let Some((hash, proof)) = responses.try_next().await.attach()? {
             fetched.insert(hash, proof);
         }
         for (hash, path) in edges {
@@ -296,7 +322,9 @@ fn renew(
     hidden: &HashSet<StoreHash>,
     now: UtcDateTime,
 ) -> Result<(), BuilderError> {
-    let batch = Timestamp::precise(now).attach()?;
+    let batch = Timestamp::precise(now)
+        .context(core_error::Type2)
+        .context(builder_error::Core2)?;
     ledger.updated = batch.clone();
     ledger.rebuilt_at = Some(batch.clone());
     for (hash, entry) in entries {
@@ -305,7 +333,11 @@ fn renew(
             entry
                 .manifest
                 .as_ref()
-                .ok_or(BuilderError::Rebuild(RebuildError::MissingManifest))?
+                .ok_or(
+                    rebuild_error::MissingManifest2
+                        .build()
+                        .context(builder_error::Rebuild2),
+                )?
                 .digest
                 .clone(),
             ManagedArchive::try_new(
@@ -313,19 +345,25 @@ fn renew(
                 entry
                     .narinfo_meta
                     .file_size
-                    .ok_or(BuilderError::Rebuild(RebuildError::MissingSize))?
+                    .ok_or(
+                        rebuild_error::MissingSize2
+                            .build()
+                            .context(builder_error::Rebuild2),
+                    )?
                     .get(),
             )
-            .attach()?,
+            .context(builder_error::Core2)?,
         );
     }
     ledger.track_publication(batch);
-    check_ledger_and_references(ledger, entries)?;
+    check_ledger_and_references(ledger, entries).attach()?;
     if !entries
         .iter()
         .any(|(hash, e)| !hidden.contains(hash) && is_probe(e))
     {
-        return Err(BuilderError::Rebuild(RebuildError::MissingProbe));
+        return Err(rebuild_error::MissingProbe2
+            .build()
+            .context(builder_error::Rebuild2));
     }
     Ok(())
 }
@@ -337,41 +375,57 @@ async fn verify_probe(oci: &Registry, recovered: &Production) -> Result<(), Buil
         .filter(|(hash, e)| !recovered.is_isolated(hash) && is_probe(e))
         .map(|(_, e)| e)
         .min_by_key(|e| &e.narinfo_meta.store_path)
-        .ok_or(BuilderError::Rebuild(RebuildError::ReadProbe))?;
-    verify_uploaded(oci, probe).await?;
+        .ok_or(
+            rebuild_error::ReadProbe2
+                .build()
+                .context(builder_error::Rebuild2),
+        )?;
+    verify_uploaded(oci, probe).await.attach()?;
     Ok(())
 }
 
 async fn rebuild(oci: &Registry, ctx: &Inputs) -> Result<(), BuilderError> {
-    check_private_package(oci).await?;
-    oci.manifests().set_paused(true).await.attach()?;
+    check_private_package(oci).await.attach()?;
+    oci.manifests()
+        .set_paused(true)
+        .await
+        .context(builder_error::Oci2)?;
     // 开始恢复后，即使缺少独立信任根也必须保持暂停。
-    let key = ctx.public_key()?.to_owned();
-    let versions = inventory(oci).await?;
+    let key = ctx.public_key().context(builder_error::Cli2)?.to_owned();
+    let versions = inventory(oci).await.attach()?;
     let mut report = Report {
         versions: versions.len(),
         ..Report::default()
     };
-    let (entries, mut ledger) = select(oci, &key, &versions, &mut report).await?;
-    dependencies(&entries, &mut ledger).await?;
-    let hidden = isolated(&entries, &ledger)?;
+    let (entries, mut ledger) = select(oci, &key, &versions, &mut report).await.attach()?;
+    dependencies(&entries, &mut ledger).await.attach()?;
+    let hidden = isolated(&entries, &ledger).attach()?;
     let now = publication_time();
-    renew(&entries, &mut ledger, &hidden, now)?;
-    let mut root = CacheIndexRoot::for_repository(oci.repo().clone(), oci.authority()).attach()?;
+    renew(&entries, &mut ledger, &hidden, now).attach()?;
+    let mut root = CacheIndexRoot::for_repository(oci.repo().clone(), oci.authority())
+        .context(builder_error::Core2)?;
     let dirty = entries
         .keys()
         .map(StoreHash::shard_id)
         .collect::<HashSet<_>>();
-    write_shards(oci, &mut root, entries, dirty, key.clone(), now).await?;
-    let layer = oci
-        .retention()
-        .write_ledger(&ledger.finish().attach()?)
+    write_shards(oci, &mut root, entries, dirty, key.clone(), now)
         .await
         .attach()?;
-    let body = oci.indexes().prepare(&root, &layer, now).await.attach()?;
-    check_private_package(oci).await?;
-    if versions != inventory(oci).await? {
-        return Err(BuilderError::Rebuild(RebuildError::InventoryChanged));
+    let layer = oci
+        .retention()
+        .write_ledger(&ledger.finish().context(builder_error::Core2)?)
+        .await
+        .context(builder_error::Oci2)?;
+    let body = oci
+        .indexes()
+        .prepare(&root, &layer, now)
+        .await
+        .context(builder_error::Oci2)?;
+    check_private_package(oci).await.attach()?;
+    if versions != inventory(oci).await.attach()? {
+        return Err(rebuild_error::InventoryChanged2
+            .build()
+            .context(builder_error::Rebuild2));
     }
     // 响应丢失时只通过原始清单摘要判定提交结果，不能重放 PUT。
     let indexes = oci.indexes();
@@ -381,29 +435,43 @@ async fn rebuild(oci: &Registry, ctx: &Inputs) -> Result<(), BuilderError> {
         indexes.create(&body).await.attach()
     };
     if matches!(submitted, Ok(false)) {
-        return Err(BuilderError::Rebuild(RebuildError::Concurrent));
+        return Err(rebuild_error::Concurrent2
+            .build()
+            .context(builder_error::Rebuild2));
     }
-    let recovered = Production::load(oci, &key, None).await?;
+    let recovered = Production::load(oci, &key, None).await.attach()?;
     if recovered.digest() != body.digest() {
-        return Err(BuilderError::Rebuild(RebuildError::PublishedChanged));
+        return Err(rebuild_error::PublishedChanged2
+            .build()
+            .context(builder_error::Rebuild2));
     }
-    verify_probe(oci, &recovered).await?;
+    verify_probe(oci, &recovered).await.attach()?;
     if oci
         .manifests()
         .get_with_digest(&TAG)
         .await
-        .attach()?
+        .context(builder_error::Oci2)?
         .is_none_or(|raw| raw.digest() != recovered.digest())
     {
-        return Err(BuilderError::Rebuild(RebuildError::ProbeChanged));
+        return Err(rebuild_error::ProbeChanged2
+            .build()
+            .context(builder_error::Rebuild2));
     }
-    oci.manifests().set_paused(false).await.attach()?;
+    oci.manifests()
+        .set_paused(false)
+        .await
+        .context(builder_error::Oci2)?;
     report.official = recovered.ledger.official.len();
     report.unresolved = recovered.ledger.unresolved.len();
     report.paths = recovered.entries.len();
     report.isolated = hidden.len();
     report.probe_verified = true;
-    println!("{}", to_string(&report)?);
+    println!(
+        "{}",
+        to_string(&report)
+            .context(json_error::Encode2)
+            .context(builder_error::Json2)?
+    );
     Ok(())
 }
 

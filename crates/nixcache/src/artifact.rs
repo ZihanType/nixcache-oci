@@ -25,7 +25,6 @@ use ring::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::to_vec;
-use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -35,106 +34,128 @@ use crate::{
     round::{FrozenReceipt, Record},
 };
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error2)]
+#[error2(module, vis(pub))]
 pub enum ArtifactError {
-    #[error(transparent)]
-    Io(#[from] io::Error),
-    #[error(transparent)]
-    Vault(#[from] CredentialError),
-    #[error(transparent)]
-    Cli(#[from] CliError),
-    #[error(transparent)]
-    Encrypt(#[from] EncryptError),
-    #[error(transparent)]
-    Utf8(#[from] FromUtf8Error),
-    #[error(transparent)]
-    Decode(#[from] JsonError),
-    #[error(transparent)]
-    Encode(#[from] serde_json::Error),
-    #[error("缺少附件密钥来源")]
-    MissingKey,
-    #[error("缺少 --run-id")]
-    MissingRun,
-    #[error("缺少 --run-attempt")]
-    MissingAttempt,
-    #[error("缺少 --run-repository")]
-    MissingRepository,
-    #[error("回执缺少平台、输入标识或目标仓库")]
-    MissingReceiptFields,
-    #[error("无法读取构建回执（{0}）")]
-    ReceiptData(#[source] JsonError),
-    #[error("构建回执与加密上下文不匹配")]
-    ReceiptContext,
-    #[error("系统随机源不可用")]
-    Random,
-    #[error("无效的附件密钥")]
-    InvalidKey,
-    #[error("附件加密失败")]
-    Seal,
-    #[error("附件来源或用途不匹配")]
-    Origin,
-    #[error("回执来源尝试、输入或平台不匹配")]
-    ReceiptOrigin,
-    #[error("计量来源与任务不符")]
-    MetricsOrigin,
-    #[error("修复来源无效")]
-    RepairSource,
-    #[error("修复附件来源或用途不匹配")]
-    RepairOrigin,
-    #[error("轮次或仓库不符")]
-    Round,
-    #[error("快照附件来源不符")]
-    SnapshotOrigin,
-    #[error("报告来源或用途不匹配")]
-    ReportOrigin,
-    #[error("附件已截断")]
-    Truncated,
-    #[error("未知附件版本")]
-    Version,
-    #[error("无效附件")]
-    Nonce,
-    #[error("附件认证失败")]
-    Authentication,
-    #[error("缺少附件上下文")]
-    MissingContext,
-    #[error("计划和发布记录只能由统一发布任务生成")]
-    RestrictedPurpose,
-    #[error("附件密钥编码错误（{0}）")]
-    Encoding(#[source] DecodeError),
-    #[error("附件密钥长度错误")]
-    KeyLength,
-    #[error("请明确指定唯一的附件密钥来源")]
-    KeySource,
-    #[error("已取消、两次密码不一致或系统对话框不可用")]
-    Dialog,
-    #[error("无法读取备份密码（{0}）")]
-    PasswordEncoding(#[source] FromUtf8Error),
-    #[error("备份密码不能为空")]
-    EmptyPassword,
-    #[error("两次密码不一致")]
-    PasswordMismatch,
-    #[error("无法打开密钥输入管道")]
-    KeyPipe,
-    #[error("凭据写入失败，已保留加密备份")]
-    WriteKey,
-    #[error("无法访问本机密钥，请用 --backup 指定加密备份（{0}）")]
-    Load(#[source] CredentialError),
-    #[error("无法无交互读取本机附件密钥，已停止（{0}）")]
-    SilentLoad(#[source] CredentialError),
-    #[error("无法确认目标仓库的 Secret 状态")]
-    SecretList,
-    #[error("目标仓库已存在附件密钥，拒绝覆盖")]
-    SecretExists,
-    #[error("备份密码错误或备份损坏（{0}）")]
-    Backup(#[source] DecryptError),
-    #[error("备份或本机密钥已存在，拒绝重新生成")]
-    BackupExists,
-    #[error("加密备份回读失败")]
-    BackupMismatch,
-    #[error("本机凭据回读失败")]
-    VaultMismatch,
-    #[error("本机已有另一把附件密钥，拒绝覆盖")]
-    VaultConflict,
+    #[error2(display("{source}"))]
+    Io {
+        source: io::Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("{source}"))]
+    Vault { source: CredentialError },
+    #[error2(display("{source}"))]
+    Cli { source: CliError },
+    #[error2(display("{source}"))]
+    Encrypt {
+        source: Box<EncryptError>,
+        backtrace: Backtrace,
+    },
+    #[error2(display("{source}"))]
+    Utf8 {
+        source: FromUtf8Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("{source}"))]
+    Decode { source: JsonError },
+    #[error2(display("{source}"))]
+    Encode {
+        source: serde_json::Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("缺少附件密钥来源"))]
+    MissingKey { backtrace: Backtrace },
+    #[error2(display("缺少 --run-id"))]
+    MissingRun { backtrace: Backtrace },
+    #[error2(display("缺少 --run-attempt"))]
+    MissingAttempt { backtrace: Backtrace },
+    #[error2(display("缺少 --run-repository"))]
+    MissingRepository { backtrace: Backtrace },
+    #[error2(display("回执缺少平台、输入标识或目标仓库"))]
+    MissingReceiptFields { backtrace: Backtrace },
+    #[error2(display("无法读取构建回执（{source}）"))]
+    ReceiptData { source: JsonError },
+    #[error2(display("构建回执与加密上下文不匹配"))]
+    ReceiptContext { backtrace: Backtrace },
+    #[error2(display("系统随机源不可用"))]
+    Random { backtrace: Backtrace },
+    #[error2(display("无效的附件密钥"))]
+    InvalidKey { backtrace: Backtrace },
+    #[error2(display("附件加密失败"))]
+    Seal { backtrace: Backtrace },
+    #[error2(display("附件来源或用途不匹配"))]
+    Origin { backtrace: Backtrace },
+    #[error2(display("回执来源尝试、输入或平台不匹配"))]
+    ReceiptOrigin { backtrace: Backtrace },
+    #[error2(display("计量来源与任务不符"))]
+    MetricsOrigin { backtrace: Backtrace },
+    #[error2(display("修复来源无效"))]
+    RepairSource { backtrace: Backtrace },
+    #[error2(display("修复附件来源或用途不匹配"))]
+    RepairOrigin { backtrace: Backtrace },
+    #[error2(display("轮次或仓库不符"))]
+    Round { backtrace: Backtrace },
+    #[error2(display("快照附件来源不符"))]
+    SnapshotOrigin { backtrace: Backtrace },
+    #[error2(display("报告来源或用途不匹配"))]
+    ReportOrigin { backtrace: Backtrace },
+    #[error2(display("附件已截断"))]
+    Truncated { backtrace: Backtrace },
+    #[error2(display("未知附件版本"))]
+    Version { backtrace: Backtrace },
+    #[error2(display("无效附件"))]
+    Nonce { backtrace: Backtrace },
+    #[error2(display("附件认证失败"))]
+    Authentication { backtrace: Backtrace },
+    #[error2(display("缺少附件上下文"))]
+    MissingContext { backtrace: Backtrace },
+    #[error2(display("计划和发布记录只能由统一发布任务生成"))]
+    RestrictedPurpose { backtrace: Backtrace },
+    #[error2(display("附件密钥编码错误（{source}）"))]
+    Encoding {
+        source: DecodeError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("附件密钥长度错误"))]
+    KeyLength { backtrace: Backtrace },
+    #[error2(display("请明确指定唯一的附件密钥来源"))]
+    KeySource { backtrace: Backtrace },
+    #[error2(display("已取消、两次密码不一致或系统对话框不可用"))]
+    Dialog { backtrace: Backtrace },
+    #[error2(display("无法读取备份密码（{source}）"))]
+    PasswordEncoding {
+        source: FromUtf8Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("备份密码不能为空"))]
+    EmptyPassword { backtrace: Backtrace },
+    #[error2(display("两次密码不一致"))]
+    PasswordMismatch { backtrace: Backtrace },
+    #[error2(display("无法打开密钥输入管道"))]
+    KeyPipe { backtrace: Backtrace },
+    #[error2(display("凭据写入失败，已保留加密备份"))]
+    WriteKey { backtrace: Backtrace },
+    #[error2(display("无法访问本机密钥，请用 --backup 指定加密备份（{source}）"))]
+    Load { source: CredentialError },
+    #[error2(display("无法无交互读取本机附件密钥，已停止（{source}）"))]
+    SilentLoad { source: CredentialError },
+    #[error2(display("无法确认目标仓库的 Secret 状态"))]
+    SecretList { backtrace: Backtrace },
+    #[error2(display("目标仓库已存在附件密钥，拒绝覆盖"))]
+    SecretExists { backtrace: Backtrace },
+    #[error2(display("备份密码错误或备份损坏（{source}）"))]
+    Backup {
+        source: DecryptError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("备份或本机密钥已存在，拒绝重新生成"))]
+    BackupExists { backtrace: Backtrace },
+    #[error2(display("加密备份回读失败"))]
+    BackupMismatch { backtrace: Backtrace },
+    #[error2(display("本机凭据回读失败"))]
+    VaultMismatch { backtrace: Backtrace },
+    #[error2(display("本机已有另一把附件密钥，拒绝覆盖"))]
+    VaultConflict { backtrace: Backtrace },
 }
 
 type Result<T> = result::Result<T, ArtifactError>;
@@ -238,7 +259,7 @@ impl<'a> Run<'a> {
         system: Option<SystemArch>,
     ) -> Result<Self> {
         let key = if !matches!(inputs.artifact_key, ArtifactSource::Unspecified) {
-            Some(keys::selected(inputs, None, false)?)
+            Some(keys::selected(inputs, None, false).attach()?)
         } else {
             None
         };
@@ -250,37 +271,39 @@ impl<'a> Run<'a> {
         })
     }
     pub fn key(&self) -> Result<&Key> {
-        self.key.as_ref().ok_or(ArtifactError::MissingKey)
+        self.key.as_ref().context(artifact_error::MissingKey2)
     }
     pub fn id(&self) -> Result<RunId> {
-        self.inputs.run_id.ok_or(ArtifactError::MissingRun)
+        self.inputs.run_id.context(artifact_error::MissingRun2)
     }
     pub fn attempt(&self) -> Result<RunAttempt> {
-        self.inputs.run_attempt.ok_or(ArtifactError::MissingAttempt)
+        self.inputs
+            .run_attempt
+            .context(artifact_error::MissingAttempt2)
     }
     fn repository(&self) -> Result<&Repository> {
         self.inputs
             .run_repository
             .as_ref()
-            .ok_or(ArtifactError::MissingRepository)
+            .context(artifact_error::MissingRepository2)
     }
 }
 
 impl Context {
     fn current(session: &Run<'_>, purpose: Purpose) -> Result<Self> {
-        let run = session.id()?;
-        let attempt = session.attempt()?;
-        let repository = session.repository()?.to_owned();
+        let run = session.id().attach()?;
+        let attempt = session.attempt().attach()?;
+        let repository = session.repository().attach()?.to_owned();
         let system = session.system;
         let input = if matches!(purpose, Purpose::Plan | Purpose::Snapshot) {
             None
         } else {
-            session.inputs.input()?
+            session.inputs.input().context(artifact_error::Cli2)?
         };
         let target = session.target.clone();
         if purpose == Purpose::Receipt && (system.is_none() || input.is_none() || target.is_none())
         {
-            return Err(ArtifactError::MissingReceiptFields);
+            return artifact_error::MissingReceiptFields2.fail();
         }
         Ok(Self {
             purpose,
@@ -307,7 +330,7 @@ impl Context {
     // 通用加解密只导出已核对的原始字节。发布还会消费同一次解析得到的回执。
     fn checked_bytes<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8]> {
         match self.purpose {
-            Purpose::Receipt => Ok(self.receipt(bytes)?.bytes),
+            Purpose::Receipt => Ok(self.receipt(bytes).attach()?.bytes),
             Purpose::Plan
             | Purpose::Snapshot
             | Purpose::PreparationFailure
@@ -323,9 +346,9 @@ impl Context {
 
     fn receipt<'a>(&self, bytes: &'a [u8]) -> Result<ReceiptView<'a>> {
         if self.purpose != Purpose::Receipt {
-            return Err(ArtifactError::ReceiptOrigin);
+            return artifact_error::ReceiptOrigin2.fail();
         }
-        let submission: Submission = from_slice(bytes).map_err(ArtifactError::ReceiptData)?;
+        let submission: Submission = from_slice(bytes).context(artifact_error::ReceiptData2)?;
         let receipt = &submission.receipt;
         if Some(self.attempt) != submission.capture.attempt
             || self.input != submission.capture.input
@@ -334,7 +357,7 @@ impl Context {
             || receipt.origin.run_attempt != self.attempt
             || self.target.as_ref() != Some(&receipt.repo)
         {
-            return Err(ArtifactError::ReceiptContext);
+            return artifact_error::ReceiptContext2.fail();
         }
         Ok(ReceiptView { bytes, submission })
     }
@@ -348,7 +371,10 @@ pub(crate) struct ReceiptView<'a> {
 
 impl ReceiptView<'_> {
     pub(crate) fn into_parts(self) -> Result<(String, Submission)> {
-        Ok((String::from_utf8(self.bytes.to_vec())?, self.submission))
+        Ok((
+            String::from_utf8(self.bytes.to_vec()).context(artifact_error::Utf82)?,
+            self.submission,
+        ))
     }
 }
 
@@ -356,39 +382,41 @@ fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
     SystemRandom::new()
         .fill(&mut bytes)
-        .map_err(|_| ArtifactError::Random)?;
+        .map_err(|_| artifact_error::Random2.build())?;
     Ok(bytes)
 }
 
 fn cipher(key: &Key) -> Result<LessSafeKey> {
     Ok(LessSafeKey::new(
-        UnboundKey::new(&AES_256_GCM, key.as_ref()).map_err(|_| ArtifactError::InvalidKey)?,
+        UnboundKey::new(&AES_256_GCM, key.as_ref())
+            .map_err(|_| artifact_error::InvalidKey2.build())?,
     ))
 }
 
 fn seal(key: &Key, context: &Context, body: &[u8]) -> Result<Vec<u8>> {
-    let body = context.checked_bytes(body)?;
+    let body = context.checked_bytes(body).attach()?;
     // 上下文包含私有提交标识，和正文一起加密。头部仅含格式与随机 nonce。
-    let mut payload = to_vec(context)?;
+    let mut payload = to_vec(context).context(artifact_error::Encode2)?;
     payload.push(b'\n');
     payload.extend_from_slice(body);
-    let nonce = random::<12>()?;
-    cipher(key)?
+    let nonce = random::<12>().attach()?;
+    cipher(key)
+        .attach()?
         .seal_in_place_append_tag(
             Nonce::assume_unique_for_key(nonce),
             Aad::from(MAGIC),
             &mut payload,
         )
-        .map_err(|_| ArtifactError::Seal)?;
+        .map_err(|_| artifact_error::Seal2.build())?;
     Ok([MAGIC, &nonce, &payload].concat())
 }
 
 fn open<'a>(key: &Key, expected: Option<&Context>, bytes: &'a mut [u8]) -> Result<&'a [u8]> {
-    let (context, body) = open_context(key, bytes)?;
+    let (context, body) = open_context(key, bytes).attach()?;
     if expected.is_some_and(|e| !e.accepts(&context)) {
-        return Err(ArtifactError::Origin);
+        return artifact_error::Origin2.fail();
     }
-    context.checked_bytes(body)
+    context.checked_bytes(body).attach()
 }
 
 /// 整轮收尾只接受对应平台的原始认证密文，缺件不能由同名明文或其他尝试替代。
@@ -399,19 +427,19 @@ pub(crate) fn open_receipt(
     attempt: RunAttempt,
     input: &str,
 ) -> Result<FrozenReceipt> {
-    let mut bytes = Zeroizing::new(fs::read(path)?);
-    let (context, body) = open_context(session.key()?, &mut bytes)?;
-    if &context.repository != session.repository()?
-        || context.run != session.id()?
+    let mut bytes = Zeroizing::new(fs::read(path).context(artifact_error::Io2)?);
+    let (context, body) = open_context(session.key().attach()?, &mut bytes).attach()?;
+    if &context.repository != session.repository().attach()?
+        || context.run != session.id().attach()?
         || context.attempt != attempt
-        || attempt > session.attempt()?
+        || attempt > session.attempt().attach()?
         || context.system != Some(system)
         || context.input.as_deref() != Some(input)
         || context.target != session.target
     {
-        return Err(ArtifactError::ReceiptOrigin);
+        return artifact_error::ReceiptOrigin2.fail();
     }
-    FrozenReceipt::from_artifact(context.receipt(body)?)
+    FrozenReceipt::from_artifact(context.receipt(body).attach()?).attach()
 }
 
 // 计量可以覆盖同一次运行的多次尝试。附件名、平台、尝试和目标均须与密文相符。
@@ -420,8 +448,8 @@ pub(crate) fn open_metrics<'a>(
     name: &str,
     bytes: &'a mut [u8],
 ) -> Result<&'a [u8]> {
-    let (context, body) = open_context(session.key()?, bytes)?;
-    let mut expected = Context::current(session, Purpose::Metrics)?;
+    let (context, body) = open_context(session.key().attach()?, bytes).attach()?;
+    let mut expected = Context::current(session, Purpose::Metrics).attach()?;
     expected.system = context.system;
     let stage = context
         .system
@@ -431,14 +459,14 @@ pub(crate) fn open_metrics<'a>(
         || !expected.accepts(&context)
         || name != format!("nixcache-upload-{stage}-attempt-{}", context.attempt)
     {
-        return Err(ArtifactError::MetricsOrigin);
+        return artifact_error::MetricsOrigin2.fail();
     }
     Ok(body)
 }
 
 // 独立验收不再有原构建的环境变量。输入和参与平台已经在加密正文中固定。
 fn snapshot_context(session: &Run<'_>) -> Result<Context> {
-    let mut context = Context::current(session, Purpose::Snapshot)?;
+    let mut context = Context::current(session, Purpose::Snapshot).attach()?;
     context.system = None;
     context.input = None;
     Ok(context)
@@ -448,11 +476,13 @@ pub(crate) fn seal_diagnostic(session: &Run<'_>, path: &Path, body: &[u8]) -> Re
     write_new(
         path,
         &seal(
-            session.key()?,
-            &Context::current(session, Purpose::Diagnostic)?,
+            session.key().attach()?,
+            &Context::current(session, Purpose::Diagnostic).attach()?,
             body,
-        )?,
+        )
+        .attach()?,
     )
+    .attach()
 }
 
 pub(crate) enum RepairSource {
@@ -471,17 +501,17 @@ pub(crate) fn open_repair(
         RepairSource::Diagnostic(attempt) => (Purpose::Diagnostic, attempt),
         RepairSource::Snapshot(round) => (Purpose::Snapshot, round.originating_attempt()),
     };
-    let mut expected = snapshot_context(session)?;
+    let mut expected = snapshot_context(session).attach()?;
     if run == expected.run || expected.target.is_none() {
-        return Err(ArtifactError::RepairSource);
+        return artifact_error::RepairSource2.fail();
     }
     expected.run = run;
     expected.attempt = attempt;
     expected.purpose = purpose;
-    let mut bytes = Zeroizing::new(fs::read(path)?);
-    let (context, body) = open_context(session.key()?, &mut bytes)?;
+    let mut bytes = Zeroizing::new(fs::read(path).context(artifact_error::Io2)?);
+    let (context, body) = open_context(session.key().attach()?, &mut bytes).attach()?;
     if context != expected {
-        return Err(ArtifactError::RepairOrigin);
+        return artifact_error::RepairOrigin2.fail();
     }
     Ok(Zeroizing::new(body.to_vec()))
 }
@@ -489,13 +519,17 @@ pub(crate) fn open_repair(
 pub(crate) fn seal_round(path: &Path, record: Record<'_>) -> Result<()> {
     let session = record.session();
     let round = record.round().originating_attempt();
-    let mut context = snapshot_context(session)?;
+    let mut context = snapshot_context(session).attach()?;
     if context.target.is_none() || round > context.attempt {
-        return Err(ArtifactError::Round);
+        return artifact_error::Round2.fail();
     }
     context.purpose = record.purpose();
     context.attempt = round;
-    write_new(path, &seal(session.key()?, &context, record.bytes())?)
+    write_new(
+        path,
+        &seal(session.key().attach()?, &context, record.bytes()).attach()?,
+    )
+    .attach()
 }
 
 pub(crate) fn open_round(
@@ -504,15 +538,15 @@ pub(crate) fn open_round(
     purpose: Purpose,
     round: BuildRound,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let mut bytes = Zeroizing::new(fs::read(path)?);
-    let (context, body) = open_context(session.key()?, &mut bytes)?;
-    let mut expected = snapshot_context(session)?;
+    let mut bytes = Zeroizing::new(fs::read(path).context(artifact_error::Io2)?);
+    let (context, body) = open_context(session.key().attach()?, &mut bytes).attach()?;
+    let mut expected = snapshot_context(session).attach()?;
     expected.purpose = purpose;
     if expected.target.is_none()
         || !expected.accepts(&context)
         || BuildRound::from(context.attempt) != round
     {
-        return Err(ArtifactError::SnapshotOrigin);
+        return artifact_error::SnapshotOrigin2.fail();
     }
     Ok(Zeroizing::new(body.to_vec()))
 }
@@ -520,7 +554,7 @@ pub(crate) fn open_round(
 pub(crate) struct ReportKey(Key);
 impl ReportKey {
     pub(crate) fn local(ctx: &Inputs, backup: Option<&Path>) -> Result<Self> {
-        Ok(Self(keys::selected(ctx, backup, false)?))
+        Ok(Self(keys::selected(ctx, backup, false).attach()?))
     }
 
     pub(crate) fn read(
@@ -531,13 +565,13 @@ impl ReportKey {
         run: RunId,
         attempt: RunAttempt,
     ) -> Result<Zeroizing<Vec<u8>>> {
-        let (context, body) = open_context(&self.0, &mut bytes)?;
+        let (context, body) = open_context(&self.0, &mut bytes).attach()?;
         if context.purpose != purpose
             || context.run != run
             || context.attempt != attempt
             || &context.repository != repo
         {
-            return Err(ArtifactError::ReportOrigin);
+            return artifact_error::ReportOrigin2.fail();
         }
         Ok(Zeroizing::new(body.to_vec()))
     }
@@ -549,22 +583,25 @@ fn open_context<'a>(key: &Key, bytes: &'a mut [u8]) -> Result<(Context, &'a [u8]
             MAGIC
                 .len()
                 .checked_add(12)
-                .ok_or(ArtifactError::Truncated)?,
+                .context(artifact_error::Truncated2)?,
         )
-        .ok_or(ArtifactError::Truncated)?;
-    let nonce = header.strip_prefix(MAGIC).ok_or(ArtifactError::Version)?;
-    let raw = cipher(key)?
+        .context(artifact_error::Truncated2)?;
+    let nonce = header
+        .strip_prefix(MAGIC)
+        .context(artifact_error::Version2)?;
+    let raw = cipher(key)
+        .attach()?
         .open_in_place(
-            Nonce::try_assume_unique_for_key(nonce).map_err(|_| ArtifactError::Nonce)?,
+            Nonce::try_assume_unique_for_key(nonce).map_err(|_| artifact_error::Nonce2.build())?,
             Aad::from(MAGIC),
             payload,
         )
-        .map_err(|_| ArtifactError::Authentication)?;
+        .map_err(|_| artifact_error::Authentication2.build())?;
     let split = raw
         .iter()
         .position(|&b| b == b'\n')
-        .ok_or(ArtifactError::MissingContext)?;
-    let context: Context = from_slice(&raw[..split]).attach()?;
+        .context(artifact_error::MissingContext2)?;
+    let context: Context = from_slice(&raw[..split]).context(artifact_error::Decode2)?;
     let body = &raw[split..][1..];
     Ok((context, body))
 }
@@ -578,17 +615,28 @@ pub(crate) fn private_file(path: &Path) -> io::Result<File> {
 }
 
 pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = private_file(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
+    let file = private_file(path).context(artifact_error::Io2)?;
+    write_and_sync(file, bytes, File::sync_all).attach()
+}
+
+fn write_and_sync<W: Write>(
+    mut file: W,
+    bytes: &[u8],
+    sync: impl FnOnce(&W) -> io::Result<()>,
+) -> Result<()> {
+    file.write_all(bytes).context(artifact_error::Io2)?;
+    sync(&file).context(artifact_error::Io2)
 }
 
 pub async fn run(command: Artifact, ctx: &Inputs) -> Result<()> {
     match command {
-        Artifact::InitKey { auth, repo, backup } => {
-            keys::initialize(&repo, &backup, &auth.resolve_token()?).await
-        }
+        Artifact::InitKey { auth, repo, backup } => keys::initialize(
+            &repo,
+            &backup,
+            &auth.resolve_token().context(artifact_error::Cli2)?,
+        )
+        .await
+        .attach(),
         Artifact::ImportKey {
             auth,
             backup,
@@ -596,8 +644,9 @@ pub async fn run(command: Artifact, ctx: &Inputs) -> Result<()> {
         } => {
             let token = publish_to
                 .as_ref()
-                .map(|_| auth.resolve_token())
-                .transpose()?;
+                .map(|_| auth.resolve_token().attach())
+                .transpose()
+                .context(artifact_error::Cli2)?;
             keys::import(
                 &backup,
                 publish_to
@@ -605,8 +654,9 @@ pub async fn run(command: Artifact, ctx: &Inputs) -> Result<()> {
                     .zip(token.as_deref().map(String::as_str)),
             )
             .await
+            .attach()
         }
-        Artifact::CheckKey => keys::selected(ctx, None, false).map(drop),
+        Artifact::CheckKey => keys::selected(ctx, None, false).attach().map(drop),
         Artifact::Seal {
             purpose,
             repo,
@@ -614,15 +664,21 @@ pub async fn run(command: Artifact, ctx: &Inputs) -> Result<()> {
             input,
             output,
         } => {
-            let session = &Run::new(ctx, repo, system)?;
+            let session = &Run::new(ctx, repo, system).attach()?;
             if matches!(purpose, Purpose::Plan | Purpose::Snapshot) {
-                return Err(ArtifactError::RestrictedPurpose);
+                return artifact_error::RestrictedPurpose2.fail();
             }
-            let bytes = Zeroizing::new(fs::read(input)?);
+            let bytes = Zeroizing::new(fs::read(input).context(artifact_error::Io2)?);
             write_new(
                 &output,
-                &seal(session.key()?, &Context::current(session, purpose)?, &bytes)?,
+                &seal(
+                    session.key().attach()?,
+                    &Context::current(session, purpose).attach()?,
+                    &bytes,
+                )
+                .attach()?,
             )
+            .attach()
         }
         Artifact::Open {
             purpose,
@@ -631,16 +687,18 @@ pub async fn run(command: Artifact, ctx: &Inputs) -> Result<()> {
             input,
             output,
         } => {
-            let session = &Run::new(ctx, repo, system)?;
-            let mut bytes = Zeroizing::new(fs::read(input)?);
+            let session = &Run::new(ctx, repo, system).attach()?;
+            let mut bytes = Zeroizing::new(fs::read(input).context(artifact_error::Io2)?);
             write_new(
                 &output,
                 open(
-                    session.key()?,
-                    Some(&Context::current(session, purpose)?),
+                    session.key().attach()?,
+                    Some(&Context::current(session, purpose).attach()?),
                     &mut bytes,
-                )?,
+                )
+                .attach()?,
             )
+            .attach()
         }
         Artifact::Decrypt {
             input,
@@ -648,13 +706,16 @@ pub async fn run(command: Artifact, ctx: &Inputs) -> Result<()> {
             non_interactive,
             output,
         } => {
-            let mut bytes = Zeroizing::new(fs::read(input)?);
-            let key = keys::selected(ctx, backup.as_deref(), non_interactive)?;
-            let body = open(&key, None, &mut bytes)?;
+            let mut bytes = Zeroizing::new(fs::read(input).context(artifact_error::Io2)?);
+            let key = keys::selected(ctx, backup.as_deref(), non_interactive).attach()?;
+            let body = open(&key, None, &mut bytes).attach()?;
             if let Some(path) = output {
-                write_new(&path, body)
+                write_new(&path, body).attach()
             } else {
-                Ok(stdout().lock().write_all(body)?)
+                Ok(stdout()
+                    .lock()
+                    .write_all(body)
+                    .context(artifact_error::Io2)?)
             }
         }
     }
@@ -663,6 +724,26 @@ pub async fn run(command: Artifact, ctx: &Inputs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_write_and_sync_failures_keep_distinct_sites() {
+        use std::io::ErrorKind;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let create = write_new(dir.path(), b"x").unwrap_err();
+        let write =
+            write_and_sync(&mut [][..], b"x", |_| panic!("写失败不应继续同步")).unwrap_err();
+        let sync = write_and_sync(Vec::new(), b"x", |_| Err(ErrorKind::Other.into())).unwrap_err();
+        let sites = [create, write, sync].map(|error| {
+            assert!(matches!(error, ArtifactError::Io { .. }));
+            let trace = error.backtrace().error_message();
+            assert!(trace.contains("src/artifact.rs:"));
+            trace
+        });
+        assert_ne!(sites[0], sites[1]);
+        assert_ne!(sites[1], sites[2]);
+    }
 
     fn context() -> Context {
         Context {
@@ -696,11 +777,11 @@ mod tests {
         };
         assert!(matches!(
             changed.receipt(bytes),
-            Err(ArtifactError::ReceiptContext)
+            Err(ArtifactError::ReceiptContext { .. })
         ));
         assert!(matches!(
             context().receipt(bytes),
-            Err(ArtifactError::ReceiptOrigin)
+            Err(ArtifactError::ReceiptOrigin { .. })
         ));
     }
 

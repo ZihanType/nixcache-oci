@@ -1,5 +1,7 @@
 //! 附件密钥沿用通用密码的服务名和账号。新增冲突交给调用方重新读取，禁止覆盖。
+use crate::credentials::credential_error;
 use core_foundation::data::CFData;
+use error2::prelude::*;
 use security_framework::{
     base::Error as SecError,
     item::{ItemAddOptions as AddOptions, ItemAddValue, ItemClass},
@@ -23,8 +25,10 @@ impl Vault {
         service: &str,
         account: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialError> {
-        let _access = ACCESS.lock().map_err(|_| CredentialError::AccessLock)?;
-        lookup_result(get_generic_password(service, account))
+        let _access = ACCESS
+            .lock()
+            .map_err(|_| credential_error::AccessLock2.build())?;
+        lookup_result(get_generic_password(service, account)).attach()
     }
 
     pub(super) async fn insert(
@@ -33,7 +37,9 @@ impl Vault {
         account: &str,
         value: &[u8],
     ) -> Result<(), CredentialError> {
-        let _access = ACCESS.lock().map_err(|_| CredentialError::AccessLock)?;
+        let _access = ACCESS
+            .lock()
+            .map_err(|_| credential_error::AccessLock2.build())?;
         // add 只调用 SecItemAdd。通用密码的 set 接口会在遇到重复条目时更新已有值。
         AddOptions::new(ItemAddValue::Data {
             class: ItemClass::generic_password(),
@@ -52,15 +58,15 @@ fn lookup_result(
     match result {
         Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
         Err(error) if error.code() == errSecItemNotFound => Ok(None),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error.context(credential_error::Security2)),
     }
 }
 
 fn insert_error(error: SecError) -> CredentialError {
     if error.code() == errSecDuplicateItem {
-        CredentialError::Duplicate
+        credential_error::Duplicate2.build()
     } else {
-        error.into()
+        error.context(credential_error::Security2)
     }
 }
 
@@ -77,7 +83,7 @@ mod tests {
         assert!(lookup_result(Err(missing)).unwrap().is_none());
         for code in [errSecAuthFailed, errSecIO, errSecDuplicateItem] {
             assert!(
-                matches!(lookup_result(Err(SecError::from_code(code))), Err(CredentialError::Security(error)) if error.code() == code)
+                matches!(lookup_result(Err(SecError::from_code(code))), Err(CredentialError::Security { source: error, .. }) if error.code() == code)
             );
         }
     }
@@ -86,11 +92,11 @@ mod tests {
     fn only_duplicate_insert_requests_a_reread() {
         assert!(matches!(
             insert_error(SecError::from_code(errSecDuplicateItem)),
-            CredentialError::Duplicate
+            CredentialError::Duplicate { .. }
         ));
         for code in [errSecAuthFailed, errSecIO, errSecItemNotFound] {
             assert!(
-                matches!(insert_error(SecError::from_code(code)), CredentialError::Security(error) if error.code() == code)
+                matches!(insert_error(SecError::from_code(code)), CredentialError::Security { source: error, .. } if error.code() == code)
             );
         }
     }

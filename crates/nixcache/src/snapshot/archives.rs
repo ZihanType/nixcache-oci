@@ -1,4 +1,8 @@
 //! 增量验收只读原快照最终选定的归档，无需复制其引用的旧依赖。
+use crate::error::builder_error;
+use crate::validation::archive_error;
+use error2::prelude::*;
+use nixcache_core::error::core_error;
 use nixcache_core::widen;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -9,17 +13,13 @@ use async_compression::tokio::bufread::ZstdDecoder;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
-use nixcache_core::{IndexEntry, NarDigest, StoreHash};
+use nixcache_core::{IndexEntry, NarDigest, NixHash, StoreHash};
 use nixcache_ghcr::{ContentDigest, OciClient, OciError, OciTransport};
 use ring::digest::{Context, SHA256};
 use tokio::io::{AsyncBufRead, AsyncReadExt};
 use tokio_util::io::StreamReader;
 
-use crate::{
-    BuilderError,
-    receipt::{Submission, nix32},
-    validation::ArchiveError,
-};
+use crate::{BuilderError, receipt::Submission};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Archive {
@@ -34,10 +34,14 @@ impl Archive {
             compressed: entry
                 .narinfo_meta
                 .file_size
-                .ok_or(BuilderError::Archive(ArchiveError::MissingSize))?
+                .ok_or(
+                    archive_error::MissingSize2
+                        .build()
+                        .context(builder_error::Archive2),
+                )?
                 .get(),
             raw: entry.nar_size.get(),
-            hash: nix32(&entry.narinfo_meta.nar_hash)?,
+            hash: entry.narinfo_meta.nar_hash.nix32().to_owned(),
         })
     }
 
@@ -50,18 +54,32 @@ impl Archive {
         // 固定缓冲区，内存不随归档大小增长。
         let mut buf = vec![0; 64 << 10];
         loop {
-            let n = decoder.read(&mut buf).await.map_err(ArchiveError::Decode)?;
+            let n = decoder
+                .read(&mut buf)
+                .await
+                .context(archive_error::Decode2)
+                .context(builder_error::Archive2)?;
             if n == 0 {
                 break;
             }
-            remaining = remaining
-                .checked_sub(widen(n))
-                .ok_or(BuilderError::Archive(ArchiveError::Overflow))?;
+            remaining = remaining.checked_sub(widen(n)).ok_or(
+                archive_error::Overflow2
+                    .build()
+                    .context(builder_error::Archive2),
+            )?;
             digest.update(&buf[..n]);
         }
         let actual = STANDARD.encode(digest.finish());
-        if remaining != 0 || nix32(&format!("sha256-{actual}"))? != self.hash {
-            return Err(BuilderError::Archive(ArchiveError::ContentConflict));
+        if remaining != 0
+            || NixHash::try_from(format!("sha256-{actual}"))
+                .context(core_error::Type2)
+                .context(builder_error::Core2)?
+                .nix32()
+                != self.hash
+        {
+            return Err(archive_error::ContentConflict2
+                .build()
+                .context(builder_error::Archive2));
         }
         Ok(())
     }
@@ -81,13 +99,15 @@ impl Selection {
     // 核实签名后，上传结果与生产最终选定的版本可能压缩方式不同。
     // 一旦摘要相同，压缩大小、原始摘要和大小必须全部一致。
     fn include_archive(&mut self, entry: &IndexEntry) -> Result<(), BuilderError> {
-        let archive = Archive::from_entry(entry)?;
+        let archive = Archive::from_entry(entry).attach()?;
         if self
             .archives
             .get(&entry.nar_digest)
             .is_some_and(|prior| prior != &archive)
         {
-            return Err(BuilderError::Archive(ArchiveError::SharedMetadata));
+            return Err(archive_error::SharedMetadata2
+                .build()
+                .context(builder_error::Archive2));
         }
         self.archives.insert(entry.nar_digest.clone(), archive);
         Ok(())
@@ -114,17 +134,22 @@ impl Selection {
         for item in &s.capture.paths {
             let hash = item.path.hash().clone();
             if let Some(entry) = entries.get(&hash) {
-                self.include_archive(entry)?;
+                self.include_archive(entry).attach()?;
             }
             if runtime.contains(&item.path) {
                 if let Some(entry) = entries.get(&hash) {
                     let count = self.copies.entry(entry.nar_digest.clone()).or_default();
-                    *count = count.checked_add(1).ok_or(ArchiveError::Overflow)?;
+                    *count = count
+                        .checked_add(1)
+                        .context(archive_error::Overflow2)
+                        .context(builder_error::Archive2)?;
                 }
                 self.runtime.insert(hash);
-                bytes = bytes
-                    .checked_add(item.nar_size.get())
-                    .ok_or(BuilderError::Archive(ArchiveError::ClosureTooLarge))?;
+                bytes = bytes.checked_add(item.nar_size.get()).ok_or(
+                    archive_error::ClosureTooLarge2
+                        .build()
+                        .context(builder_error::Archive2),
+                )?;
             }
         }
         // 各平台顺序验收并立即释放文件缓存。
@@ -141,9 +166,11 @@ impl Selection {
         let mut selected = Downloads::default();
         let archives = &self.archives;
         for hash in &self.probes {
-            let entry = entries
-                .get(hash)
-                .ok_or(BuilderError::Archive(ArchiveError::MissingProbe))?;
+            let entry = entries.get(hash).ok_or(
+                archive_error::MissingProbe2
+                    .build()
+                    .context(builder_error::Archive2),
+            )?;
             selected.private.insert(entry.nar_digest.clone());
         }
         let probes = selected.private.clone();
@@ -169,7 +196,8 @@ impl Selection {
                 selected.official = selected
                     .official
                     .checked_add(1)
-                    .ok_or(ArchiveError::Overflow)?;
+                    .context(archive_error::Overflow2)
+                    .context(builder_error::Archive2)?;
             }
         }
         if full {
@@ -179,7 +207,11 @@ impl Selection {
                     selected.shared_bytes = selected
                         .shared_bytes
                         .checked_add(archives[digest].compressed)
-                        .ok_or(BuilderError::Archive(ArchiveError::SharedTooLarge))?;
+                        .ok_or(
+                            archive_error::SharedTooLarge2
+                                .build()
+                                .context(builder_error::Archive2),
+                        )?;
                 }
             }
         }
@@ -202,9 +234,11 @@ pub(crate) async fn verify_uploaded<T: OciTransport + Clone>(
     entry: &IndexEntry,
 ) -> Result<u64, BuilderError> {
     let mut bytes = 0;
-    Archive::from_entry(entry)?
+    Archive::from_entry(entry)
+        .attach()?
         .download(oci, &entry.nar_digest, &mut bytes)
-        .await?;
+        .await
+        .attach()?;
     Ok(bytes)
 }
 
@@ -215,11 +249,17 @@ impl Archive {
         digest: &NarDigest,
         bytes: &mut u64,
     ) -> Result<(), BuilderError> {
-        let response = oci.blobs().stream(&ContentDigest::from(digest)).await?;
+        let response = oci
+            .blobs()
+            .stream(&ContentDigest::from(digest))
+            .await
+            .context(builder_error::Oci2)?;
         if response.status.as_u16() != 200 {
-            return Err(BuilderError::Archive(ArchiveError::Truncated));
+            return Err(archive_error::Truncated2
+                .build()
+                .context(builder_error::Archive2));
         }
-        self.verify_stream(response.stream, bytes).await
+        self.verify_stream(response.stream, bytes).await.attach()
     }
 
     async fn verify_stream(
@@ -230,10 +270,11 @@ impl Archive {
         // AsyncRead 只能用 I/O 错误中断解压。单独保留上游错误，避免把断流误判为归档损坏。
         let mut upstream = None;
         let body = stream.map(|chunk| {
-            let chunk = chunk.map_err(BuilderError::Oci).and_then(|chunk| {
+            let chunk = chunk.context(builder_error::Oci2).and_then(|chunk| {
                 *bytes = bytes
                     .checked_add(widen(chunk.len()))
-                    .ok_or(ArchiveError::DownloadOverflow)?;
+                    .context(archive_error::DownloadOverflow2)
+                    .context(builder_error::Archive2)?;
                 Ok(chunk)
             });
             chunk.map_err(|error| {
@@ -241,13 +282,15 @@ impl Archive {
                 ErrorKind::UnexpectedEof
             })
         });
-        let verified = self.verify(StreamReader::new(body)).await;
+        let verified = self.verify(StreamReader::new(body)).await.attach();
         if let Some(error) = upstream {
             return Err(error);
         }
         verified?;
         if *bytes != self.compressed {
-            return Err(BuilderError::Archive(ArchiveError::SizeConflict));
+            return Err(archive_error::SizeConflict2
+                .build()
+                .context(builder_error::Archive2));
         }
         Ok(())
     }
@@ -268,15 +311,17 @@ impl Downloads {
         let mut downloads = stream::iter(self.stream)
             .map(|(digest, archive)| async move {
                 let mut bytes = 0;
-                let result = archive.download(oci, &digest, &mut bytes).await;
+                let result = archive.download(oci, &digest, &mut bytes).await.attach();
                 (digest, bytes, result)
             })
             .buffer_unordered(PARALLEL);
         let mut total = 0u64;
         while let Some((digest, bytes, result)) = downloads.next().await {
-            total = total
-                .checked_add(bytes)
-                .ok_or(BuilderError::Archive(ArchiveError::DownloadOverflow))?;
+            total = total.checked_add(bytes).ok_or(
+                archive_error::DownloadOverflow2
+                    .build()
+                    .context(builder_error::Archive2),
+            )?;
             if let Err(error) = result {
                 failed(&digest, &error);
             }
@@ -288,7 +333,6 @@ impl Downloads {
 #[cfg(test)]
 mod tests {
     use async_compression::tokio::write::ZstdEncoder;
-    use error2::prelude::*;
     use nixcache_ghcr::error::oci_error;
     use ring::digest::digest;
     use tokio::io::AsyncWriteExt;
@@ -305,7 +349,10 @@ mod tests {
         let mut expected = Archive {
             compressed: widen(bytes.len()),
             raw: 3,
-            hash: nix32(&format!("sha256-{raw}")).unwrap(),
+            hash: NixHash::try_from(format!("sha256-{raw}"))
+                .unwrap()
+                .nix32()
+                .to_owned(),
         };
         expected.verify(bytes.as_slice()).await.unwrap();
         // 解压已成功，流尾仍可能返回注册表的校验错误，且要计入已读字节。
@@ -320,7 +367,7 @@ mod tests {
         ]);
         let mut received = 0;
         assert!(
-            matches!(expected.verify_stream(body, &mut received).await, Err(BuilderError::Oci(OciError::SizeMismatch { actual, .. })) if actual == expected.compressed)
+            matches!(expected.verify_stream(body, &mut received).await, Err(BuilderError::Oci { source: OciError::SizeMismatch { actual, .. }, .. }) if actual == expected.compressed)
         );
         assert_eq!(received, expected.compressed);
         expected.raw = 4;
