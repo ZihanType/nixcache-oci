@@ -256,7 +256,9 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
         args.auth.resolve_credentials()?
     };
     let store = directory.and_then(|directory| {
-        let limit = u64::from(directory.limit_mib.get()) * 1024 * 1024;
+        let limit = u64::from(directory.limit_mib.get())
+            .checked_mul(1 << 20)
+            .expect("u32 MiB 换算为字节最多 52 位");
         let ttl = Duration::from_hours(u64::from(directory.ttl_hours.get()));
         Store::new(index_dir.as_deref()?, directory.parent, limit, ttl)
             .map_err(|_| warn!("分段目录不可用，仅在进程内重试"))

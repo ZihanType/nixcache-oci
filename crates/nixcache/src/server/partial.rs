@@ -1,4 +1,5 @@
 //! 同一用户的临时代理和常驻代理共用配额锁。按归档大小预留，避免并发写入超额。
+use nixcache_core::widen;
 use std::{
     ffi::OsString,
     fs::{self, File},
@@ -113,8 +114,8 @@ impl Store {
             return Ok(None);
         }
         let dir = self.root.join(format!("{hash}-{size}"));
-        let mut total = size;
-        let mut active_bytes = 0_u64;
+        let mut total = u128::from(size);
+        let mut active_bytes = 0_u128;
         let mut candidates = Vec::new();
         for root in locations(&self.index)? {
             for entry in fs::read_dir(&root)? {
@@ -132,30 +133,38 @@ impl Store {
                     if path == dir {
                         return Ok(None);
                     }
-                    active_bytes = active_bytes.saturating_add(len);
-                    total = total.saturating_add(len);
+                    active_bytes = active_bytes
+                        .checked_add(u128::from(len))
+                        .ok_or(PartialError::Overflow)?;
+                    total = total
+                        .checked_add(u128::from(len))
+                        .ok_or(PartialError::Overflow)?;
                 } else if modified.elapsed().unwrap_or_default() >= self.ttl
                     || !has_segments(&path)?
                 {
                     fs::remove_dir_all(path)?;
                 } else if path != dir {
-                    total = total.saturating_add(len);
+                    total = total
+                        .checked_add(u128::from(len))
+                        .ok_or(PartialError::Overflow)?;
                     candidates.push((modified, path, len));
                 }
             }
         }
-        if active_bytes > self.limit - size {
+        if active_bytes > u128::from(self.limit.abs_diff(size)) {
             return Ok(None);
         }
         candidates.sort_by_key(|(modified, _, _)| *modified);
         for (_, path, len) in candidates {
-            if total <= self.limit {
+            if total <= u128::from(self.limit) {
                 break;
             }
             fs::remove_dir_all(path)?;
-            total -= len;
+            total = total
+                .checked_sub(u128::from(len))
+                .ok_or(PartialError::Overflow)?;
         }
-        if total > self.limit {
+        if total > u128::from(self.limit) {
             return Ok(None);
         }
         if !dir.try_exists()? {
@@ -212,8 +221,8 @@ fn locations(index: &Path) -> Result<Vec<PathBuf>, PartialError> {
 }
 
 pub(super) fn clear(index: &Path) -> Result<(usize, usize), PartialError> {
-    let mut removed = 0;
-    let mut busy = 0;
+    let mut removed = 0usize;
+    let mut busy = 0usize;
     let guard = lock(&index.join(".quota"))?;
     guard.lock()?;
     for root in locations(index)? {
@@ -226,9 +235,9 @@ pub(super) fn clear(index: &Path) -> Result<(usize, usize), PartialError> {
             let active = lock(&path.join(".active"))?;
             if active.try_lock().is_ok() {
                 fs::remove_dir_all(path)?;
-                removed += 1;
+                removed = removed.checked_add(1).ok_or(PartialError::Overflow)?;
             } else {
-                busy += 1;
+                busy = busy.checked_add(1).ok_or(PartialError::Overflow)?;
             }
         }
     }
@@ -249,7 +258,7 @@ impl Archive {
             return None;
         }
         let bytes = fs::read(path).ok()?;
-        (bytes.len() as u64 == len).then_some(bytes)
+        (widen(bytes.len()) == len).then_some(bytes)
     }
 
     pub(super) fn save(&self, start: u64, bytes: &[u8]) -> io::Result<()> {
@@ -299,7 +308,7 @@ mod tests {
 
         let root = tempdir().unwrap();
         let uid = root.path().metadata().unwrap().uid();
-        let wrong = uid.wrapping_add(1);
+        let wrong = uid ^ 1;
         assert!(matches!(private(root.path(), wrong),
             Err(PartialError::Owner { expected, actual }) if expected == wrong && actual == uid));
         let link = root.path().join("link");

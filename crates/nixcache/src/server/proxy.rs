@@ -1,3 +1,4 @@
+use nixcache_core::widen;
 use std::{
     error::Error,
     num::NonZeroU64,
@@ -55,6 +56,15 @@ pub struct AppState {
 // 只累计本次代理会话实际转发的归档正文，包括范围响应，不计元数据请求。
 #[derive(Clone, Default)]
 struct NarTraffic(Arc<AtomicU64>);
+
+impl NarTraffic {
+    // 常驻代理仅用此计数展示流量。达到上限后保持单调，不能回绕为零。
+    fn observe(&self, bytes: u64) {
+        self.0.update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            n.saturating_add(bytes)
+        });
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct StatusResponse {
@@ -321,7 +331,7 @@ async fn segmented(
 ) -> Response {
     let result = downloads
         .stream(source, expected, total, move |bytes| {
-            traffic.0.fetch_add(bytes, Ordering::Relaxed);
+            traffic.observe(bytes);
         })
         .await;
     let body = match result {
@@ -383,10 +393,10 @@ async fn serve_nar(
                 return response;
             }
             let (parts, body) = response.into_parts();
-            let mut bytes = 0;
+            let mut remaining = size;
             let stream = body.into_data_stream().inspect_ok(move |chunk| {
-                bytes += chunk.len() as u64;
-                if Some(bytes) == size {
+                remaining = remaining.and_then(|n| n.checked_sub(widen(chunk.len())));
+                if remaining == Some(0) {
                     live.record_delivery(&entry);
                 }
             });
@@ -459,7 +469,7 @@ async fn serve_nar(
 
                 copy_validators(&resp.headers, &mut headers);
                 let stream = resp.stream.inspect_err(failed).inspect_ok(move |b| {
-                    traffic.0.fetch_add(b.len() as u64, Ordering::Relaxed);
+                    traffic.observe(widen(b.len()));
                 });
                 let body = monitored_body(health.as_ref(), stream, ProxyIndexError::from_read);
                 return observe((resp.status, headers, body).into_response());
@@ -549,7 +559,7 @@ async fn serve_nar(
                     .bytes_stream()
                     .map_err(reqwest::Error::without_url)
                     .inspect_ok(move |b| {
-                        traffic.0.fetch_add(b.len() as u64, Ordering::Relaxed);
+                        traffic.observe(widen(b.len()));
                     });
                 let body = Body::from_stream(stream);
                 return (status, headers, body).into_response();
@@ -1076,7 +1086,7 @@ mod tests {
                 .respond_with(
                     ResponseTemplate::new(status).insert_header("content-range", "bytes */5"),
                 )
-                .expect(attempts as u64)
+                .expect(u64::try_from(attempts).expect("测试请求次数为正"))
                 .mount(&server)
                 .await;
             let response = app

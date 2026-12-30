@@ -1,3 +1,4 @@
+use std::num::TryFromIntError;
 use std::{
     fmt, fs::TryLockError, io, net::AddrParseError, process::ExitStatus, str::Utf8Error,
     time::SystemTimeError,
@@ -149,6 +150,10 @@ impl ProxyIndexError {
 
 #[derive(Debug, Error)]
 pub(super) enum PartError {
+    #[error("归档分段长度超出可表示范围")]
+    Overflow,
+    #[error("归档分段长度无法在本机分配")]
+    Capacity(#[from] TryFromIntError),
     #[error("归档已撤下")]
     Removed(#[source] MissingBlob),
     #[error("无法确认归档状态，{reason}")]
@@ -178,6 +183,8 @@ pub(super) enum PartError {
 /// 代理内部保留来源。HTTP 响应只传递状态，不能回显上游地址或错误详情。
 #[derive(Debug, Error)]
 pub(super) enum DownloadError {
+    #[error("归档长度或分段偏移越界，当前偏移 {offset}")]
+    Overflow { offset: u64 },
     #[error("归档分段请求超时，偏移量 {offset}")]
     Timeout {
         offset: u64,
@@ -345,6 +352,8 @@ pub enum SessionError {
 
 #[derive(Debug, Error)]
 pub enum PartialError {
+    #[error("残片目录计数或容量越界")]
+    Overflow,
     #[error("分段目录必须是实际目录")]
     NotDirectory,
     #[error("分段目录必须由当前用户持有，预期 UID {expected}，实际 UID {actual}")]

@@ -1,5 +1,6 @@
 //! 捕获时只向官方缓存发送候选路径的哈希。保留可离线复验的签名，不下载 NAR。
 use nixcache_core::PublicKey;
+use nixcache_core::widen;
 use std::time::Duration;
 
 use nixcache_core::{
@@ -18,7 +19,7 @@ use crate::{
 };
 
 // narinfo 是短文本，限制为 1 MiB，兼顾大型引用列表和异常响应的内存上限。
-const MAX_NARINFO_BYTES: usize = 1024 * 1024;
+const MAX_NARINFO_BYTES: usize = 1 << 20;
 
 fn only_third_party(item: &NixPathInfoItem, own_key: Option<&PublicKey>) -> bool {
     let own = own_key.map(PublicKey::name);
@@ -73,13 +74,17 @@ pub(crate) async fn lookup(
     }
     if response
         .content_length()
-        .is_some_and(|n| n > MAX_NARINFO_BYTES as u64)
+        .is_some_and(|n| n > widen(MAX_NARINFO_BYTES))
     {
         return Err(LookupError::TooLarge);
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
-        if chunk.len() > MAX_NARINFO_BYTES - body.len() {
+        if body
+            .len()
+            .checked_add(chunk.len())
+            .is_none_or(|size| size > MAX_NARINFO_BYTES)
+        {
             return Err(LookupError::TooLarge);
         }
         body.extend_from_slice(&chunk);

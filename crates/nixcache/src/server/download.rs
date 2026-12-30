@@ -1,4 +1,5 @@
 //! 大归档按范围重试并顺序交付。每个待交付分段都占一个全局名额。
+use nixcache_core::widen;
 use std::{fmt, num::NonZeroU64, sync::Arc, time::Duration};
 
 use axum::http::{HeaderMap, StatusCode, header::RANGE};
@@ -26,8 +27,8 @@ use super::{
 };
 
 // 个人设备的下载窗口。压缩后至少 8 MiB，单文件最多 8 个 2 MiB 分段，进程合计 16 个。
-pub(super) const THRESHOLD: u64 = 8 * 1024 * 1024;
-const PART: u64 = 2 * 1024 * 1024;
+pub(super) const THRESHOLD: u64 = 8 << 20;
+const PART: u64 = 2 << 20;
 const WINDOW: usize = 8;
 const GLOBAL: usize = 16;
 // 故障最多再试五次，沿用注册表读取的超时，先等 250 ms 再逐次翻倍。
@@ -110,6 +111,7 @@ pub(super) enum Disposition {
 impl PartError {
     fn disposition(&self) -> Disposition {
         match self {
+            Self::Overflow | Self::Capacity(_) => Disposition::Integrity,
             Self::Removed(_) => Disposition::NotFound,
             Self::ConfirmMissing { reason, .. } => match reason {
                 ProxyIndexError::Integrity => Disposition::Integrity,
@@ -151,7 +153,9 @@ impl DownloadError {
             Self::Slot(_) | Self::Probe(_) | Self::DigestEncoding | Self::UnexpectedFull { .. } => {
                 Disposition::Unavailable
             }
-            Self::ArchiveLength(_) | Self::DigestMismatch { .. } => Disposition::Integrity,
+            Self::Overflow { .. } | Self::ArchiveLength(_) | Self::DigestMismatch { .. } => {
+                Disposition::Integrity
+            }
         }
     }
 }
@@ -189,7 +193,6 @@ impl Source {
                     &response.headers,
                     response.stream.map_err(PartError::PrivateBody),
                     total,
-                    end - start + 1,
                 )
                 .await
             }
@@ -209,7 +212,6 @@ impl Source {
                         .bytes_stream()
                         .map_err(|error| PartError::OfficialBody(error.without_url())),
                     total,
-                    end - start + 1,
                 )
                 .await
             }
@@ -223,28 +225,29 @@ async fn collect(
     headers: &HeaderMap,
     mut stream: impl Stream<Item = Result<Bytes, PartError>> + Unpin + Send + 'static,
     total: u64,
-    len: u64,
 ) -> Result<Payload, PartError> {
     match status {
         StatusCode::OK => return Ok(Payload::Full(stream.boxed())),
         StatusCode::PARTIAL_CONTENT => {}
         other => return Err(PartError::Status(other)),
     }
-    let actual = validate_partial(request, headers)
-        .map_err(PartError::PartialHeaders)?
-        .total();
+    let range = validate_partial(request, headers).map_err(PartError::PartialHeaders)?;
+    let actual = range.total();
+    let len = range.length();
     if let Some(mismatch) = LengthMismatch::between(total, actual) {
         return Err(PartError::TotalChanged(mismatch));
     }
-    let mut data = Vec::with_capacity(len as usize);
+    let mut data = Vec::with_capacity(usize::try_from(len)?);
     while let Some(chunk) = stream.try_next().await? {
-        let actual = data.len() as u64 + chunk.len() as u64;
+        let actual = widen(data.len())
+            .checked_add(widen(chunk.len()))
+            .ok_or(PartError::Overflow)?;
         if let Some(mismatch) = LengthMismatch::between(len, actual).filter(|m| !m.is_short()) {
             return Err(PartError::PartLength(mismatch));
         }
         data.extend_from_slice(&chunk);
     }
-    if let Some(mismatch) = LengthMismatch::between(len, data.len() as u64) {
+    if let Some(mismatch) = LengthMismatch::between(len, widen(data.len())) {
         return Err(PartError::PartLength(mismatch));
     }
     Ok(Payload::Range(data.into()))
@@ -254,7 +257,8 @@ async fn fetch<F>(offset: u64, mut request: impl FnMut() -> F) -> Result<Payload
 where
     F: Future<Output = Result<Payload, PartError>>,
 {
-    let mut attempt = 0;
+    let mut attempt = 0u32;
+    let mut delay = Duration::from_millis(250);
     loop {
         let error = match timeout(TIMEOUT, request()).await {
             Ok(Ok(payload)) => return Ok(payload),
@@ -264,9 +268,10 @@ where
         if attempt == RETRIES || !matches!(error.disposition(), Disposition::Retry(_)) {
             return Err(error);
         }
-        attempt += 1;
+        attempt = attempt.saturating_add(1);
         warn!("重试归档分段 offset={offset} attempt={attempt}");
-        sleep(Duration::from_millis(250 << (attempt - 1))).await;
+        sleep(delay).await;
+        delay = delay.saturating_mul(2);
     }
 }
 
@@ -281,16 +286,19 @@ struct Transfer {
 impl Transfer {
     async fn piece(&self, start: u64) -> Result<Piece, DownloadError> {
         let permit = self.slots.clone().acquire_owned().await?;
-        let len = PART.min(self.total - start);
+        let overflow = DownloadError::Overflow { offset: start };
+        let len = PART.min(self.total.checked_sub(start).ok_or(overflow)?);
+        let end = start
+            .checked_add(len)
+            .and_then(|next| next.checked_sub(1))
+            .filter(|end| *end >= start)
+            .ok_or(DownloadError::Overflow { offset: start })?;
         if let Some(archive) = self.archive.clone()
             && let Ok(Some(bytes)) = spawn_blocking(move || archive.read(start, len)).await
         {
             return Ok((Payload::Range(bytes.into()), permit));
         }
-        let payload = fetch(start, || {
-            self.source.request(start, start + len - 1, self.total)
-        })
-        .await?;
+        let payload = fetch(start, || self.source.request(start, end, self.total)).await?;
         if let Payload::Range(data) = &payload
             && let Some(archive) = self.archive.clone()
         {
@@ -342,50 +350,46 @@ impl Downloads {
         };
         // 首段可能已保存。交付前用首个缺段探测 Range，避免重启后卡在旧的首段上。
         let count = total.div_ceil(PART);
+        let offsets = (0..total).step_by(usize::try_from(PART).expect("固定分段为 2 MiB"));
         let probe = if let Some(archive) = archive.clone() {
+            let mut starts = offsets.clone();
             spawn_blocking(move || {
-                (0..count).find(|i| {
-                    let start = i * PART;
-                    !archive.contains(start, PART.min(total - start))
-                })
+                starts.find(|&start| !archive.contains(start, PART.min(total.abs_diff(start))))
             })
             .await?
         } else {
             Some(0)
         };
         let mut first = None;
-        if let Some(index) = probe {
-            let (payload, permit) = transfer.piece(index * PART).await?;
+        if let Some(offset) = probe {
+            let (payload, permit) = transfer.piece(offset).await?;
             match payload {
                 Payload::Full(full) => {
                     // 源忽略 Range 时复用这份完整响应。整个下载期间继续占用全局名额。
                     let stream = full.map(move |chunk| {
                         let _keep = &permit;
-                        chunk.map_err(|source| DownloadError::Part {
-                            offset: index * PART,
-                            source,
-                        })
+                        chunk.map_err(|source| DownloadError::Part { offset, source })
                     });
                     return Ok(verified_stream(stream, expected, total, archive, progress));
                 }
-                Payload::Range(data) if index == 0 => first = Some((data, permit)),
+                Payload::Range(data) if offset == 0 => first = Some((data, permit)),
                 // 非首段已写入残片目录，释放名额供先前的分段使用。
                 Payload::Range(_) => {}
             }
         }
         info!("开始分段下载 size={total} parts={count}");
-        let parts = stream::iter(0..count)
-            .map(move |i| {
+        let parts = stream::iter(offsets)
+            .map(move |offset| {
                 let first = first.take();
                 let transfer = transfer.clone();
                 async move {
                     if let Some(piece) = first {
                         return Ok(piece);
                     }
-                    let (payload, permit) = transfer.piece(i * PART).await?;
+                    let (payload, permit) = transfer.piece(offset).await?;
                     match payload {
                         Payload::Range(data) => Ok((data, permit)),
-                        Payload::Full(_) => Err(DownloadError::UnexpectedFull { offset: i * PART }),
+                        Payload::Full(_) => Err(DownloadError::UnexpectedFull { offset }),
                     }
                 }
             })
@@ -410,7 +414,7 @@ fn verified_stream(
     progress: impl Fn(u64) + Send + 'static,
 ) -> DownloadStream {
     let mut sha = Context::new(&SHA256);
-    let mut delivered = 0;
+    let mut delivered = 0u64;
     // 上游忽略 Range 时可能以较小的 Content-Length 正常结束。流尾也要校验。
     let end = stream::once(async { Ok(None) });
     let verified = parts.map_ok(Some).chain(end).map(move |result| {
@@ -420,12 +424,15 @@ fn verified_stream(
                 Some(mismatch) => Err(DownloadError::ArchiveLength(mismatch)),
             };
         };
-        let length = delivered.saturating_add(data.len() as u64);
+        let chunk = widen(data.len());
+        let length = delivered
+            .checked_add(chunk)
+            .ok_or(DownloadError::Overflow { offset: delivered })?;
         if let Some(mismatch) = LengthMismatch::between(total, length).filter(|m| !m.is_short()) {
             return Err(DownloadError::ArchiveLength(mismatch));
         }
         sha.update(&data);
-        delivered += data.len() as u64;
+        delivered = length;
         if delivered == total {
             let actual =
                 ArchiveHash::parse(&format!("sha256-{}", STANDARD.encode(sha.clone().finish())))
@@ -444,7 +451,7 @@ fn verified_stream(
             }
             info!("分段下载摘要已验证 size={total}");
         }
-        progress(data.len() as u64);
+        progress(chunk);
         Ok(data)
     });
     verified.boxed()
@@ -507,23 +514,29 @@ mod tests {
     #[tokio::test]
     async fn ordered_verified_stream_retries_only_failed_part_and_resumes() {
         let server = MockServer::start().await;
-        let data: Vec<_> = (0..THRESHOLD + 19).map(|i| (i / PART) as u8).collect();
+        let data: Vec<_> = (0..THRESHOLD.checked_add(19).unwrap())
+            .map(|i| u8::try_from(i.div_euclid(PART)).expect("测试仅有五段"))
+            .collect();
         let expected = key(&data);
         let root = tempdir().unwrap();
         let store = Store::new(
             root.path(),
             root.path(),
-            2 * THRESHOLD,
+            THRESHOLD.checked_mul(2).unwrap(),
             Duration::from_secs(60),
         )
         .unwrap();
-        let total = data.len() as u64;
+        let total = widen(data.len());
         let bytes = data.clone();
         store
             .reserve(&expected, NonZeroU64::new(total).unwrap())
             .unwrap()
             .unwrap()
-            .save(PART, &data[PART as usize..(2 * PART) as usize])
+            .save(
+                PART,
+                &data[usize::try_from(PART).expect("测试分段")
+                    ..usize::try_from(PART.checked_mul(2).unwrap()).expect("测试两段")],
+            )
             .unwrap();
         let attempts = AtomicUsize::new(0);
         Mock::given(method("GET"))
@@ -533,12 +546,20 @@ mod tests {
                 let start = start.parse::<u64>().unwrap();
                 let end = end.parse::<u64>().unwrap();
                 assert_ne!(start, PART);
-                if start == 2 * PART && attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                if start == PART.checked_mul(2).unwrap()
+                    && attempts
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1))
+                        .unwrap()
+                        == 0
+                {
                     return ResponseTemplate::new(503);
                 }
                 ResponseTemplate::new(206)
                     .insert_header("content-range", format!("bytes {start}-{end}/{total}"))
-                    .set_body_bytes(&bytes[start as usize..=end as usize])
+                    .set_body_bytes(
+                        &bytes[usize::try_from(start).expect("测试分段起点")
+                            ..=usize::try_from(end).expect("测试分段终点")],
+                    )
             })
             .expect(5)
             .mount(&server)
@@ -560,10 +581,16 @@ mod tests {
     #[tokio::test]
     async fn private_ranges_use_registry_client_and_verify_digest() {
         let server = MockServer::start().await;
-        let data = vec![42; PART as usize + 1];
+        let data = vec![
+            42;
+            usize::try_from(PART)
+                .expect("测试分段")
+                .checked_add(1)
+                .unwrap()
+        ];
         let digest = ContentDigest::from_bytes(&data);
         let source = private(&server, digest);
-        let total = data.len() as u64;
+        let total = widen(data.len());
         Mock::given(method("GET"))
             .respond_with(move |req: &Request| {
                 assert!(
@@ -572,13 +599,19 @@ mod tests {
                         .starts_with("/v2/another/cache/nix-cache/blobs/")
                 );
                 let (start, end) = if req.headers["range"] == "bytes=0-2097151" {
-                    (0, PART - 1)
+                    (0, PART.checked_sub(1).unwrap())
                 } else {
                     (PART, PART)
                 };
                 ResponseTemplate::new(206)
                     .insert_header("content-range", format!("bytes {start}-{end}/{total}"))
-                    .set_body_bytes(vec![42; (end - start + 1) as usize])
+                    .set_body_bytes(vec![
+                        42;
+                        usize::try_from(
+                            end.checked_sub(start).unwrap().checked_add(1).unwrap()
+                        )
+                        .expect("测试分段")
+                    ])
             })
             .expect(2)
             .mount(&server)
@@ -599,8 +632,14 @@ mod tests {
         let root = tempdir().unwrap();
         let store =
             Store::new(root.path(), root.path(), THRESHOLD, Duration::from_secs(60)).unwrap();
-        let data = vec![42; PART as usize + 1];
-        let total = data.len() as u64;
+        let data = vec![
+            42;
+            usize::try_from(PART)
+                .expect("测试分段")
+                .checked_add(1)
+                .unwrap()
+        ];
+        let total = widen(data.len());
         // 上次中断留下的首段有效。旧版本的尾段与新版本只有摘要不同，长度相同。
         let old = vec![7; data.len()];
         store
@@ -613,7 +652,7 @@ mod tests {
             .reserve(&key(&data), NonZeroU64::new(total).unwrap())
             .unwrap()
             .unwrap()
-            .save(0, &data[..PART as usize])
+            .save(0, &data[..usize::try_from(PART).expect("测试分段")])
             .unwrap();
         Mock::given(method("GET"))
             .and(header("range", format!("bytes={PART}-{PART}")))
@@ -641,16 +680,25 @@ mod tests {
     #[tokio::test]
     async fn saved_prefix_can_resume_when_the_upstream_stops_honoring_ranges() {
         let server = MockServer::start().await;
-        let data = vec![42; PART as usize + 1];
+        let data = vec![
+            42;
+            usize::try_from(PART)
+                .expect("测试分段")
+                .checked_add(1)
+                .unwrap()
+        ];
         let expected = key(&data);
         let root = tempdir().unwrap();
         let store =
             Store::new(root.path(), root.path(), THRESHOLD, Duration::from_secs(60)).unwrap();
         store
-            .reserve(&expected, NonZeroU64::new(PART + 1).unwrap())
+            .reserve(
+                &expected,
+                NonZeroU64::new(PART.checked_add(1).unwrap()).unwrap(),
+            )
             .unwrap()
             .unwrap()
-            .save(0, &data[..PART as usize])
+            .save(0, &data[..usize::try_from(PART).expect("测试分段")])
             .unwrap();
         Mock::given(method("GET"))
             .and(header("range", format!("bytes={PART}-{PART}")))
@@ -661,10 +709,18 @@ mod tests {
         let downloads = Downloads::new(Some(store));
         let source = Source::Official(Client::new(), server.uri());
         let body = downloads
-            .stream(source, expected, NonZeroU64::new(PART + 1).unwrap(), |_| {})
+            .stream(
+                source,
+                expected,
+                NonZeroU64::new(PART.checked_add(1).unwrap()).unwrap(),
+                |_| {},
+            )
             .await
             .unwrap();
-        assert_eq!(downloads.slots.available_permits(), GLOBAL - 1);
+        assert_eq!(
+            downloads.slots.available_permits(),
+            GLOBAL.checked_sub(1).unwrap()
+        );
         assert_eq!(
             &Body::from_stream(body).collect().await.unwrap().to_bytes()[..],
             &data
@@ -751,13 +807,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn retry_exhaustion_preserves_the_elapsed_error_and_offset() {
-        let mut requests = 0;
+        let mut requests = 0u32;
         let result = fetch(PART, || {
-            requests += 1;
+            requests = requests.checked_add(1).unwrap();
             pending()
         })
         .await;
-        assert_eq!(requests, RETRIES + 1);
+        assert_eq!(requests, RETRIES.checked_add(1).unwrap());
         let Err(DownloadError::Timeout { offset, source }) = result else {
             panic!("分段重试耗尽后应返回超时来源");
         };
@@ -885,7 +941,7 @@ mod tests {
         headers.insert(CONTENT_RANGE, range.parse().unwrap());
         headers.insert("content-length", "3".parse().unwrap());
         let stream = stream::iter([Ok(Bytes::from_static(data))]);
-        match collect(StatusCode::PARTIAL_CONTENT, &req, &headers, stream, 3, 3).await {
+        match collect(StatusCode::PARTIAL_CONTENT, &req, &headers, stream, 3).await {
             Err(error) => error,
             Ok(_) => panic!("接受了无效分段"),
         }
