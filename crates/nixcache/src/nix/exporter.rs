@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     num::{NonZeroU64, NonZeroUsize},
     path::PathBuf,
     process::Stdio,
@@ -32,6 +33,7 @@ use time::UtcDateTime;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, sink},
     process::Command,
+    sync::Mutex,
 };
 
 use crate::{
@@ -85,22 +87,44 @@ pub(crate) enum ExportPhase {
     Final,
 }
 
-fn compression_level() -> i32 {
-    // 生产使用 Zstd 默认级别。回环测试允许为同一 NAR 生成另一种压缩结果。
-    #[cfg(feature = "test-ghcr")]
-    {
-        use crate::fixtures;
-        if fixtures::get().test_fast_zstd {
-            return 1;
+// 同一代理会话共享已完整回读的归档身份，锁内不保留压缩正文。
+#[derive(Clone, Default)]
+pub(crate) struct ArchiveCache(Arc<Mutex<HashMap<CompressionKey, SharedArchive>>>);
+type SharedArchive = Arc<Mutex<Option<ManagedArchive>>>;
+
+#[derive(Eq, Hash, PartialEq)]
+struct CompressionKey {
+    hash: NixHash,
+    size: NonZeroU64,
+    level: i32,
+}
+
+impl CompressionKey {
+    fn new(item: &NixPathInfoItem) -> Self {
+        // 生产使用 Zstd 默认级别。回环测试允许为同一 NAR 生成另一种压缩结果。
+        let level = 3;
+        #[cfg(feature = "test-ghcr")]
+        let level = {
+            use crate::fixtures;
+            if fixtures::get().test_fast_zstd {
+                1
+            } else {
+                level
+            }
+        };
+        Self {
+            hash: item.nar_hash.canonical(),
+            size: item.nar_size,
+            level,
         }
     }
-    3
 }
 
 // 每条路径最多尝试三次。首次立即执行，两次重试分别等待两秒和四秒。
 // 后台留最后一次给收尾，发送记录也跨阶段保留，避免把响应丢失误报成免传。
 #[derive(Default)]
 pub(crate) struct ExportAttempts {
+    archives: ArchiveCache,
     used: usize,
     transfer: BlobTransfer,
     // 只属于原路径。PUT 响应丢失或回读中断后，先确认远端正文，不能直接共享。
@@ -111,8 +135,9 @@ pub(crate) struct ExportAttempts {
 }
 
 impl ExportAttempts {
-    pub(crate) fn observed(failures: Arc<Failures>) -> Self {
+    pub(crate) fn observed(failures: Arc<Failures>, archives: ArchiveCache) -> Self {
         Self {
+            archives,
             failures: Some(failures),
             ..Self::default()
         }
@@ -458,13 +483,18 @@ impl ParallelExporter {
         let signer = PathSigner::load(key_file).await.attach()?;
 
         let concurrency = config.concurrency.get();
+        let archives = ArchiveCache::default();
         let items_stream = stream::iter(items.iter().cloned().map(|item| {
+            let archives = archives.clone();
             let signer = &signer;
             let system = config.system;
             let origin = config.origin.clone();
 
             async move {
-                let mut attempts = ExportAttempts::default();
+                let mut attempts = ExportAttempts {
+                    archives,
+                    ..Default::default()
+                };
                 let res = attempts
                     .export(
                         ExportPhase::Final,
@@ -609,6 +639,11 @@ impl ParallelExporter {
     }
 
     async fn compress(item: &NixPathInfoItem, level: i32) -> Result<LocalArchive, BuilderError> {
+        #[cfg(feature = "test-ghcr")]
+        {
+            use crate::fixtures;
+            fixtures::record_compression(item.nar_hash.nix32(), item.nar_size.get());
+        }
         // 原上传层已有一份完整压缩缓冲。直接交付该缓冲，避免再次收集或复制。
         let mut encoder = ZstdEncoder::with_quality(Vec::new(), Level::Precise(level));
         Self::dump(item, &mut encoder).await.attach()?;
@@ -676,20 +711,33 @@ impl ParallelExporter {
         attempts: &mut ExportAttempts,
         signer: &PathSigner,
     ) -> Result<ExportedStorePath, BuilderError> {
+        let key = CompressionKey::new(item);
+        let level = key.level;
+        let slot = attempts
+            .archives
+            .0
+            .lock()
+            .await
+            .entry(key)
+            .or_default()
+            .clone();
+        let mut shared = slot.lock().await;
         attempts.stage = Step::Export;
         let mut reused = None;
-        if let Some(archive) = attempts.pending.clone() {
+        if let Some(archive) = shared.as_ref().or(attempts.pending.as_ref()).cloned() {
             Self::dump(item, &mut sink()).await.attach()?;
             let entry = Self::entry(item, system, origin.clone(), &archive).attach()?;
             attempts.stage = Step::Verify;
             match oci_client.verify_local(LocalPath(entry)).await.attach() {
                 Ok(body) => {
+                    *shared = Some(archive);
                     reused = Some(body);
                 }
                 Err(BuilderError::Oci {
                     source: OciError::BlobNotFound { .. },
                     ..
                 }) => {
+                    *shared = None;
                     attempts.pending = None;
                 }
                 Err(error) => return Err(error),
@@ -699,7 +747,7 @@ impl ParallelExporter {
             entry
         } else {
             attempts.stage = Step::Export;
-            let bytes = Self::compress(item, compression_level()).await.attach()?;
+            let bytes = Self::compress(item, level).await.attach()?;
             let digest = NarDigest::parse(bytes.0.digest().as_str())
                 .context(core_error::Type2)
                 .context(builder_error::Core2)?;
@@ -718,9 +766,13 @@ impl ParallelExporter {
             }
             let entry = Self::entry(item, system, origin, &archive).attach()?;
             attempts.stage = Step::Verify;
-            oci_client.verify_local(LocalPath(entry)).await.attach()?
+            let body = oci_client.verify_local(LocalPath(entry)).await.attach()?;
+            *shared = Some(archive);
+            body
         };
+        // 受控清单按路径独立发布，首条路径清单失败不影响已核实的共享正文。
         attempts.pending = None;
+        drop(shared);
         attempts.stage = Step::Manifest;
         let index_entry = body
             .publish_path(signer)

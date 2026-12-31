@@ -373,7 +373,7 @@ with TemporaryDirectory() as credentials, ThreadingHTTPServer(("127.0.0.1", 0), 
         command_timeout = 180
         from streaming import check_pressure
         check("init")
-        check_pressure(cli, env, check, Packages, tags, writes)
+        check_pressure(cli, env, check, Packages, tags, blobs, manifests, registry_reads, writes)
         server.shutdown()
         sys.exit(0)
     if mode == "--stream-faults":

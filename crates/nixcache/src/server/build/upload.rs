@@ -19,7 +19,7 @@ use crate::{
     nix::{
         ParallelExportConfig,
         diagnostic::{Cause, Decision, Failures, Stage},
-        exporter::{ExportAttempts, ExportPhase, retryable},
+        exporter::{ArchiveCache, ExportAttempts, ExportPhase, retryable},
         filter::NixPathInfoItem,
         official::{self, LookupError, lookup_error},
         signing::PathSigner,
@@ -84,6 +84,7 @@ pub(super) struct Uploader {
     small: Semaphore,
     large: Semaphore,
     transfers: Mutex<HashMap<StorePath, ExportAttempts>>,
+    archives: ArchiveCache,
     index: Arc<LiveIndex>,
     oci: Access<Upload>,
     official: Option<Client>,
@@ -165,6 +166,7 @@ impl Uploader {
                 .as_ref()
                 .and_then(|health| health.failures.clone())
                 .unwrap_or_default(),
+            archives: ArchiveCache::default(),
             index,
             oci,
             official: official::dependency_client(),
@@ -286,7 +288,9 @@ impl Uploader {
             .lock()
             .map_err(|_| refuse(Cause::new(Stage::Export, ServerCause::PoisonError)))?
             .remove(&item.path)
-            .unwrap_or_else(|| ExportAttempts::observed(self.failures.clone()));
+            .unwrap_or_else(|| {
+                ExportAttempts::observed(self.failures.clone(), self.archives.clone())
+            });
         let exported = match attempts
             .export(
                 phase,

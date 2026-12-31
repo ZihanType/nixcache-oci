@@ -15,6 +15,22 @@ pub struct Fixtures {
     pub test_verify_at: Option<i64>,
     #[arg(long, global = true)]
     pub test_fast_zstd: bool,
+    #[arg(long, global = true)]
+    pub test_compressions: Option<PathBuf>,
+}
+
+/// 压测仅按原始内容统计压缩启动次数，避免误用已去重的上传次数。
+pub(crate) fn record_compression(hash: &str, size: u64) {
+    use std::{fs::OpenOptions, io::Write};
+    if let Some(path) = &get().test_compressions {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .expect("打开压测记录");
+        file.write_all(format!("{hash} {size}\n").as_bytes())
+            .expect("写入压测记录");
+    }
 }
 
 static FIXTURES: OnceLock<Fixtures> = OnceLock::new();

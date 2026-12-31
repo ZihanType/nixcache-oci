@@ -215,6 +215,14 @@ impl TryFrom<String> for NixHash {
 }
 
 impl NixHash {
+    /// 同一份 SHA-256 的 SRI、十六进制和 Nix32 表示在压缩键中必须相等。
+    pub fn canonical(&self) -> Self {
+        Self {
+            text: format!("sha256:{}", self.nix32),
+            nix32: self.nix32.clone(),
+        }
+    }
+
     pub fn nix32(&self) -> &str {
         &self.nix32
     }

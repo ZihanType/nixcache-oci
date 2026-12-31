@@ -359,6 +359,11 @@ fn normalized_digest_bytes_and_signed_text_remain_distinct() {
     let sri = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
     let hash = NixHash::parse(sri).unwrap();
     assert_eq!(hash.nix32(), "0".repeat(52));
+    let hex = NixHash::parse(&format!("sha256:{}", "0".repeat(64))).unwrap();
+    let base32 = NixHash::parse(&format!("sha256:{}", "0".repeat(52))).unwrap();
+    assert_eq!(hash.canonical(), base32);
+    assert_eq!(hex.canonical(), base32);
+    assert_eq!(base32.canonical(), base32);
     assert_eq!(hash.as_str(), sri);
     assert!(NixHash::parse(&format!("sha256:+0{}", "0".repeat(62))).is_err());
     assert!(ShardId::try_from(32).is_err());

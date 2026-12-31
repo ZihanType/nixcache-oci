@@ -5,6 +5,7 @@ from http.client import HTTPConnection
 from itertools import count
 import json
 import os
+import resource
 from pathlib import Path
 from shutil import which
 import socket
@@ -589,7 +590,9 @@ def check_faults(cli, env, packages, writes):
                 runAttempt=env["GITHUB_RUN_ATTEMPT"], inputId=identity.read_text(), targets=plan)))
             session = root / failure
             packages.failure = None
-            with proxy(cli, env, "--build-targets", manifest, "--build-session", session) as (_, query):
+            counter = root / f"compressions-{failure}"
+            with proxy(cli, env, "--build-targets", manifest, "--build-session", session,
+                       "--test-compressions", counter) as (_, query):
                 hook = (session / "hook").read_text().strip()
                 started, resume = Event(), Event()
                 packages.pause_upload = (started, resume)
@@ -623,6 +626,7 @@ def check_faults(cli, env, packages, writes):
                 assert record["outcome"] == outcome, record["outcome"]
                 if failure in ("lost-put", "disconnect-read"):
                     assert record["uploaded"], "响应丢失后仍须保留本轮发送记录"
+                    assert len(counter.read_text().splitlines()) == 1, "已回读核实的正文不应重压"
                 assert query(Path(path).name[:32] + ".narinfo") == 404
                 if outcome == "deferred":
                     assert json.loads((session / "drained.json").read_text())["deferred"] == 1
@@ -701,7 +705,7 @@ def encrypted_capture_failure(cli, env, session, report, receipt, *, forbidden=(
     return capture
 
 
-def check_pressure(cli, env, check, packages, tags, writes):
+def check_pressure(cli, env, check, packages, tags, blobs, manifests, reads, writes):
     """模拟构建端的输出交付，在隔离 Store 和回环 GHCR 之间观察通知、上传和补漏。"""
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
@@ -941,7 +945,13 @@ exec "$REAL_NIX" "$@"
         }}) 129""")
         small = target("small")
         session = root / "busy"
-        with proxy(cli, env, "--build-targets", register(bulky, small), "--build-session", session, timeout=180):
+        compressions = root / "compressions"
+        targets = register(bulky, small)
+        reads_before = len(reads)
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+        start = time.monotonic()
+        with proxy(cli, env, "--build-targets", targets, "--build-session", session,
+                   "--test-compressions", compressions, timeout=180):
             started, resume = Event(), Event()
             packages.pause_upload = (started, resume)
             try:
@@ -958,7 +968,76 @@ exec "$REAL_NIX" "$@"
             report, receipt = root / "report", root / "receipt-busy"
             report.write_text(json.dumps([bulky, small]))
             check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt)
-            assert len(json.loads(receipt.read_text())["outcomes"]) == 132  # 两个根、129 个输入和探针
+            result = json.loads(receipt.read_text())
+            assert len(result["outcomes"]) == 132  # 两个根、129 个输入和探针
+        elapsed = time.monotonic() - start
+        after = resource.getrusage(resource.RUSAGE_CHILDREN)
+        cpu = after.ru_utime + after.ru_stime - usage.ru_utime - usage.ru_stime
+        # 只统计这组 8 MiB 文件的 NAR，排除小任务和探针。
+        large_rows = [row for row in compressions.read_text().splitlines()
+                      if int(row.split()[1]) >= len(large)]
+        assert len(set(large_rows)) == 1
+        print(f"压测 129 个同内容输入，压缩 {len(large_rows)} 次，子进程 CPU {cpu:.3f}s，总耗时 {elapsed:.3f}s", flush=True)
+        assert len(large_rows) == 1, "共享 NAR 重复压缩"
+
+        # 129 个输入和大输出各有独立的签名、绑定和清单，且签发前都核实过正文。
+        entries = result["capture"]["private"]
+        archive = entries[Path(bulky["outputs"]["out"]).name[:32]]["entry"]["nar_digest"]
+        shared = [h for h, value in entries.items() if value["entry"]["nar_digest"] == archive]
+        assert len(shared) == 130
+        requests = reads[reads_before:]
+        assert requests.count(("GET", "blobs/" + archive)) >= len(shared)
+        signatures, bindings = set(), set()
+        for store_hash in shared:
+            tag = f"nixcache-path-{store_hash}-{archive.removeprefix('sha256:')}"
+            assert ("GET", "manifests/" + tag) in requests
+            manifest = json.loads(manifests[tags[tag]])
+            layer, = manifest["layers"]
+            assert layer["digest"] == archive and len(blobs[archive]) == layer["size"]
+            notes = manifest["annotations"]
+            info = notes["org.nixos.nixcache.narinfo"]
+            assert info.startswith(f"StorePath: /nix/store/{store_hash}-")
+            signature, = [line for line in info.splitlines() if line.startswith("Sig: stream-1:")]
+            signatures.add(signature)
+            bindings.add(notes["org.nixos.nixcache.binding"])
+        assert len(signatures) == len(bindings) == len(shared)
+
+        # 首条在后台处理，第二条故意漏报，只能通过收尾补漏。两条路径共享原始 NAR。
+        for fault in ("lost-path-write", "missing-shared", "corrupt-shared"):
+            first, second = target("first-" + fault), target("second-" + fault)
+            session, receipt = root / ("shared-" + fault), root / ("result-" + fault)
+            report.write_text(json.dumps([first, second]))
+            counter = root / ("counter-" + fault)
+            payload = fault.encode() * 4096
+            before = len(packages.archive_puts)
+            with proxy(cli, env, "--build-targets", register(first, second), "--build-session", session,
+                       "--test-compressions", counter):
+                lost = fault == "lost-path-write"
+                packages.failure = fault if lost else None
+                notify(session, first, payload)
+                outcome = "rejected" if lost else "prepared"
+                wait_for(lambda: outcome in (session / "stream.jsonl").read_text(), "首条未完成正文核实")
+                packages.failure = None
+                digest, = packages.archive_puts[before:]
+                original = blobs[digest]
+                missing = fault == "missing-shared"
+                corrupt = fault == "corrupt-shared"
+                if missing:
+                    del blobs[digest]
+                if corrupt:
+                    blobs[digest] = bytes([original[0] ^ 1]) + original[1:]
+                notify(session, second, payload, send=False)
+                check("capture", "--build-session", session, "--build-json", report,
+                      "--output-receipt", receipt, success=missing)
+                assert receipt.exists() == missing and tags["cache-index"] == initial
+                for plan, accepted in ((first, not lost), (second, not corrupt)):
+                    h = Path(plan["outputs"]["out"]).name[:32]
+                    assert (f"nixcache-path-{h}-{digest.removeprefix('sha256:')}" in tags) == accepted
+                rows = counter.read_text().splitlines()
+                assert rows.count(rows[0]) == (2 if missing else 1)
+                assert packages.archive_puts[before:].count(digest) == (2 if missing else 1)
+                assert (blobs[digest] != original) == corrupt
+                blobs[digest] = original
 
         # 本机先输出部分内容再失败，或退出成功却给出错误内容，均不能发起上传。
         for status in (1, 0):
