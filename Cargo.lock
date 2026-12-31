@@ -1045,7 +1045,7 @@ dependencies = [
 
 [[package]]
 name = "nixcache"
-version = "19.0.0"
+version = "19.0.1"
 dependencies = [
  "arc-swap",
  "async-compression",
