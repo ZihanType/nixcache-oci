@@ -37,10 +37,14 @@ wait_for_proxy() {
   local process_id="$1" url="$2"
   # 生产快照验签与本地派生图登记可能较慢，给冷启动最多五分钟。
   for _ in {1..300}; do
-    if ! kill -0 "$process_id" 2>/dev/null; then break; fi
+    if ! kill -0 "$process_id" 2>/dev/null; then
+      echo '缓存代理在就绪前退出。' >&2
+      return 1
+    fi
     if curl --silent --fail --max-time 1 "$url/nix-cache-info" | tr -d '\r' | grep -qx 'StoreDir: /nix/store'; then return; fi
     sleep 1
   done
+  echo '等待缓存代理就绪超时。' >&2
   return 1
 }
 
@@ -112,7 +116,6 @@ ready_proxy() {
     return 1
   fi
   stop_proxy
-  echo '缓存代理未能就绪，请查看 Runner 上的私有代理日志。' >&2
   return 1
 }
 

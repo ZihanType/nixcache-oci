@@ -1082,6 +1082,41 @@ exec "$REAL_NIX" "$@"
                     assert all(e["chain"][-1] == "TransportError::ConnectionFailed" for e in detail["errors"])
 
 
+def check_proxy_diagnostic(cli, action, system, identity, secret, manifest):
+    """跨步骤交付错误的目标清单摘要。代理应在捕获前退出，错误链仍可离线解密。"""
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        target, digest, output = root / "targets", root / "digest", root / "outputs"
+        preload = dict(action, RUNNER_TEMP=tmp, SYSTEM=system, INPUT_ID_FILE=str(identity),
+                       SIGNING_KEY=Path(secret).read_text().strip(), BUILD_TARGETS=str(target),
+                       BUILD_TARGETS_SHA256_FILE=str(digest))
+        script = "actions/proxy/session.sh"
+        subprocess.run(["bash", script, "preload"], env=preload, check=True, timeout=20)
+        try:
+            digest.write_text("0" * 64)
+            target.write_bytes(manifest.read_bytes())
+            ready = dict(preload, SIGNING_KEY="", CACHE_TOKEN="", OPERATION="ready")
+            result = subprocess.run(["bash", script, "ready"], env=ready, capture_output=True,
+                                    timeout=CAPTURE_DIAGNOSTIC_TIMEOUT)
+            assert result.returncode == 1 and "就绪前退出" in result.stderr.decode()
+            seal = dict(ready, ARTIFACT_KEY=cli.artifact_key, GITHUB_OUTPUT=str(output))
+            delivered = subprocess.run(["bash", "actions/proxy/diagnostic.sh"], env=seal,
+                                       check=True, capture_output=True, timeout=OPEN_DIAGNOSTIC_TIMEOUT)
+            sealed = Path(output.read_text().strip().removeprefix("diagnostic="))
+            public = result.stdout + result.stderr + delivered.stdout + delivered.stderr + sealed.read_bytes()
+            for value in ("graph.rs:", cli.artifact_key, preload["SIGNING_KEY"], identity.read_text()):
+                assert value.encode() not in public
+            opened = root / "opened"
+            subprocess.run(cli(ready, "artifact", "decrypt", sealed, "--artifact-key-file", cli.key_file,
+                               "--output", opened), env=ready, check=True, timeout=OPEN_DIAGNOSTIC_TIMEOUT)
+            raw = opened.read_text()
+            assert "src/server/build/graph.rs:" in raw and "src/command.rs:" in raw
+            assert cli.artifact_key not in raw and preload["SIGNING_KEY"] not in raw
+            assert not (root / "nixcache-proxy.private").exists()
+        finally:
+            subprocess.run(["bash", script, "stop"], env=preload, check=True, timeout=20)
+
+
 def check_proofs(cli, env, check, packages, tags, reads):
     """同一官方路径在另一个 Store 没有本地签名，且仅能从运行引用到达。"""
     from finish_round import official_fixture
@@ -1162,6 +1197,7 @@ def check_proofs(cli, env, check, packages, tags, reads):
         assert reads.count(("GET", "manifests/cache-index")) == 2
         layers = [resource for op, resource in reads if op == "GET" and resource.startswith("blobs/")]
         assert layers and len(layers) == len(set(layers)), "代理刷新不应重复下载相同元数据层"
+        check_proxy_diagnostic(cli, action, system, identity, secret, manifest)
 
         session = root / "empty-denied"
         with proxy(cli, dict(env, SIGNING_KEY_FILE=secret),

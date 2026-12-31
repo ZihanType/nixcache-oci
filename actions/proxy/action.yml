@@ -5,7 +5,10 @@ inputs:
     description: start，或构建时依次 preload 和 ready。结束用 drain 或 stop
     required: true
   repo:
-    description: 目标缓存仓库 owner/repo，start 和 preload 必填
+    description: 目标缓存仓库 owner/repo，start、preload 或提供附件密钥时必填
+    default: ''
+  artifact-key:
+    description: 仅在 start、preload 或 ready 失败后加密代理诊断，需同时指定 repo 和 system
     default: ''
   build-targets:
     description: 私有构建目标清单路径，preload 和 ready 必填，start 启用后台上传时必填
@@ -29,7 +32,7 @@ inputs:
     description: 记录本阶段的耗时和请求计量
     default: 'false'
   system:
-    description: 本次登记的构建平台，启用后台上传时必填
+    description: 本次登记的构建平台，启用后台上传或提供附件密钥时必填
     default: ''
   build-targets-sha256-file:
     description: 独立保存的目标清单摘要文件，预加载时必填
@@ -49,7 +52,7 @@ runs:
   steps:
     # Runner 补齐所有声明的输入。下标等于声明数，存在该项就说明多传了输入。
     - name: 拒绝未声明的输入
-      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[12]) != 'null' }}
+      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[13]) != 'null' }}
       shell: bash
       run: |
         echo "::error::Action 收到了未声明的输入，请检查 with 中的参数名。"
@@ -59,7 +62,7 @@ runs:
       shell: bash
       env:
         CACHE_REPO: ${{ inputs.repo }}
-        INPUTS_PRESENT: ${{ inputs.operation != '' && ((inputs.operation != 'start' && inputs.operation != 'preload') || (inputs.repo != '' && inputs.github-token != '' && inputs.public-key != '')) }}
+        INPUTS_PRESENT: ${{ inputs.operation != '' && ((inputs.operation != 'start' && inputs.operation != 'preload') || (inputs.repo != '' && inputs.github-token != '' && inputs.public-key != '')) && (inputs.artifact-key == '' || (inputs.repo != '' && inputs.system != '' && (inputs.operation == 'start' || inputs.operation == 'preload' || inputs.operation == 'ready'))) }}
         OBSERVE: ${{ inputs.observe }}
       run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh" "$OBSERVE"
     - if: inputs.operation == 'start' || inputs.operation == 'preload'
@@ -93,3 +96,28 @@ runs:
             printf 'build-session=%s/nixcache-build\n' "$RUNNER_TEMP" >> "$GITHUB_OUTPUT"
           fi
         fi
+    - name: 加密代理启动诊断
+      id: seal
+      if: failure() && steps.config.outcome == 'success' && steps.session.outcome == 'failure' && inputs.artifact-key != ''
+      continue-on-error: true
+      shell: bash
+      env:
+        OPERATION: ${{ inputs.operation }}
+        SYSTEM: ${{ inputs.system }}
+        CACHE_REPO: ${{ inputs.repo }}
+        ARTIFACT_KEY: ${{ inputs.artifact-key }}
+      run: bash "$GITHUB_ACTION_PATH/diagnostic.sh"
+    - name: 保存加密代理诊断
+      id: diagnostic
+      if: always() && steps.config.outcome == 'success' && steps.seal.outcome == 'success' && steps.seal.outputs.diagnostic != ''
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-proxy-diagnostic-${{ inputs.system }}-${{ inputs.operation }}-attempt-${{ github.run_attempt }}
+        path: ${{ steps.seal.outputs.diagnostic }}
+        retention-days: 7
+        if-no-files-found: error
+    - name: 提示代理诊断交付失败
+      if: always() && steps.config.outcome == 'success' && (steps.seal.outcome == 'failure' || steps.diagnostic.outcome == 'failure')
+      shell: bash
+      run: echo '::warning::代理启动诊断交付失败。'

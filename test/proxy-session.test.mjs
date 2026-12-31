@@ -46,6 +46,24 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
   return { directory, env, invoke, close() { invoke('stop'); rmSync(directory, { recursive: true, force: true }); } };
 }
 
+test('启动失败只向加密步骤传递附件密钥，只上传本次密文', () => {
+  const yaml = readFileSync(new URL('../actions/proxy/action.yml', import.meta.url), 'utf8');
+  const steps = yaml.split('\n    - ');
+  const session = steps.find(step => step.startsWith('id: session'));
+  assert.doesNotMatch(session, /ARTIFACT_KEY|artifact-key/);
+  const seal = steps.find(step => step.includes('diagnostic.sh'));
+  assert.ok(seal);
+  assert.match(seal, /failure\(\).*steps\.session\.outcome == 'failure'/);
+  assert.match(seal, /ARTIFACT_KEY: .*inputs.artifact-key/);
+  const upload = steps.find(step => step.includes('actions/upload-artifact@'));
+  assert.match(upload, /steps\.seal\.outputs\.diagnostic != ''/);
+  assert.match(upload, /path: .*steps\.seal\.outputs\.diagnostic/);
+  assert.match(upload, /name: nixcache-proxy-diagnostic-.*inputs\.system.*github\.run_attempt/);
+  assert.match(upload, /retention-days: 7/);
+  assert.doesNotMatch(upload, /\.private|\.log|runner\.temp/);
+  for (const step of [seal, upload]) assert.match(step, /continue-on-error: true/);
+});
+
 test('代理会话在命令成功或失败后都停止，保留命令退出码', () => {
   const context = fixture();
   try {

@@ -181,6 +181,8 @@ nixcache artifact decrypt --input-dir ./artifacts --output-dir ./private/decrypt
 
 先用 `actions/proxy` 的 `operation: preload` 启动代理并传入签名材料，代理从 GHCR 加载生产索引并等待登记。与此同时独立求值，先写摘要，再原子交付目标清单。调用 `operation: ready` 等待派生图和索引验签全部通过。代理再次读取 `cache-index`，变化时重载并确认最新摘要，才固定本平台的覆盖率基线。代理只在 `$RUNNER_TEMP/nixcache-metadata` 中复用已核实的不可变层，每次刷新仍从 GHCR 读取可变入口。正式构建直接使用登记的派生和输出选择器。只有代理接收包令牌和签名私钥。
 
+为 `preload` 和 `ready` 分别传入 `repo`、`system` 和 `artifact-key`，单步启动时则传给 `start`。代理在构建前退出或等待就绪超时时，查看 `nixcache-proxy-diagnostic-<平台>-<操作>-attempt-<尝试号>`，按[加密附件](#加密附件)中的命令解密 `proxy-diagnostic.enc`。附件保留七天，包含失败阶段和能够取得的代理错误链、进程输出。进程被强制终止时可能没有错误文本。只有失败后的加密步骤接收附件密钥，诊断交付失败不改变原操作的失败结果。正常就绪后的诊断随捕获阶段交付。
+
 代理空闲时分批核对本机已实现的登记路径，优先处理新通知。大小归档使用独立传输槽。队列已满时将溢出路径留到收尾补漏，不阻塞其他队列。每条路径的上传首次立即执行，临时故障时分别等待 2 秒和 4 秒再试，后台与收尾合计最多三次。后台保留最后一次给收尾，权限或校验错误直接拒绝。相同正文可复用，每条新路径仍须有自己的清单和两份签名。导出器在内存中签名，保留本机 Store 的原始签名。
 
 代理 Action 的 `start` 或 `ready` 步骤通过 `build-session` 输出私有会话目录。将该输出传给构建脚本和捕获 Action 的同名输入。读取其中 `hook` 文件的内容作为本次构建的 `--option post-build-hook` 参数。按 [Nix 钩子规则](https://nix.dev/manual/nix/stable/command-ref/conf-file.html#conf-post-build-hook)，调用用户必须受信任，daemon 可用 root 身份运行该入口。只在隔离的 Runner 上启用，保护临时目录和程序文件，禁止让不受信任的代码改写。钩子只发送非阻塞的本机数据报。不要给构建命令传递签名私钥。

@@ -80,6 +80,46 @@ esac
   return {dir,read,put,env};
 }
 
+test('代理在 ready 前退出，未进入构建也要密封原始日志和错误链', t => {
+  const {dir,env,put,read}=runner(t,'proxy');
+  Object.assign(env,{OPERATION:'ready', SYSTEM:'aarch64-darwin', PORT:'37515',
+    BUILD_TARGETS:join(dir,'targets'), OBSERVE:'false'});
+  // 模拟上一步启动的进程已退出。这里使用超出系统 PID 范围的正整数。
+  put('nixcache-proxy.pid','99999999\n');
+  put('nixcache-proxy.private','private-trace: src/server/build.rs:214');
+  put('nixcache-proxy.log','private-stderr');
+  const ready=spawnSync('bash',['actions/proxy/session.sh','ready'],{env,encoding:'utf8'});
+  assert.equal(ready.status,1);
+  assert.match(ready.stderr,/就绪前退出/);
+  assert.doesNotMatch(ready.stdout+ready.stderr,/private-trace|private-stderr|fixture-key/);
+  const sealed=spawnSync('bash',['actions/proxy/diagnostic.sh'],{env,encoding:'utf8'});
+  assert.equal(sealed.status,0,sealed.stderr);
+  assert.doesNotMatch(sealed.stdout+sealed.stderr,/private-trace|private-stderr|fixture-key/);
+  // 此处的 CLI 替身只复制密封输入，真实加解密由回环测试验证。
+  const path=read('output').match(/^diagnostic=(.+\.enc)$/m)[1];
+  const content=readFileSync(path,'utf8');
+  assert.match(content,/private-trace: src\/server\/build.rs:214/);
+  assert.match(content,/private-stderr/);
+  assert.doesNotMatch(content,/fixture-key|fixture-token/);
+  for (const file of ['nixcache-proxy.private','nixcache-proxy.log']) {
+    assert.equal(existsSync(join(dir,file)),false);
+  }
+});
+
+test('代理启动诊断加密中断，不交付半份密文、旧文件或原文', t => {
+  const {env,put,read}=runner(t,'proxy');
+  Object.assign(env,{OPERATION:'preload',SYSTEM:'aarch64-darwin'});
+  put('nixcache-proxy.log','private-error');
+  put('proxy-diagnostic.enc','stale');
+  put('nixcache', '#!/usr/bin/env bash\necho partial > "$5"\necho private-failure >&2\nexit 1\n');
+  const result=spawnSync('bash',['actions/proxy/diagnostic.sh'],{env,encoding:'utf8'});
+  assert.equal(result.status,0);
+  assert.match(result.stdout+result.stderr,/::warning::/);
+  assert.doesNotMatch(result.stdout+result.stderr,/private-|fixture-key/);
+  assert.equal(read('output'),'');
+  assert.equal(read('proxy-diagnostic.enc'),'stale');
+});
+
 test('收尾按各自原尝试取附件，丢失平台不阻止有效回执传给验收', t => {
   const {read,put,env} = runner(t,'finish');
   const startedAtMs = Date.now()-750;
