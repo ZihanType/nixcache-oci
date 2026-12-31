@@ -1,12 +1,14 @@
+use std::str::from_utf8;
+
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
-use nixcache_core::{CacheIndexRoot, UploadLedger};
-use nixcache_core::{json::from_slice, timestamp};
-use nixcache_ghcr::{ContentDigest, OciImageManifest, error::DescriptorError};
-use nixcache_ghcr::{INDEX_TAG, PreparedIndex, RegistryCredentials};
-use nixcache_ghcr::{MockResponse, MockRouterTransport, OciClient, OciError, OciReadLimits};
-use std::str::from_utf8;
+use nixcache_core::{CacheIndexRoot, UploadLedger, json::from_slice, timestamp};
 use time::UtcDateTime;
+
+use crate::{
+    ContentDigest, INDEX_TAG, MockResponse, MockRouterTransport, OciClient, OciError,
+    OciImageManifest, OciReadLimits, PreparedIndex, RegistryCredentials, error::DescriptorError,
+};
 
 fn versions(transport: &MockRouterTransport, rows: &'static str) {
     transport.add_route(
@@ -292,7 +294,7 @@ async fn frozen_index_requires_current_layers_and_preserves_original_bytes() {
 
 #[test]
 fn ledger_v3_messagepack_preserves_the_original_timestamp_and_rejects_extra_fields() {
-    use nixcache_ghcr::codec::{decode_metadata, encode_metadata};
+    use crate::codec::{decode_metadata, encode_metadata};
 
     // v3 带字段名的 MessagePack 固定样本，带时区偏移和末尾零的原时间参与批次关联。
     const LEDGER: &[u8] = b"\x86\xa7version\x03\xa4repo\xaatest/cache\xa8registry\xa7ghcr.io\xa7updated\xd9\x202026-09-11T08:00:00.123400+08:00\xa7uploads\x80\xa9manifests\x80";

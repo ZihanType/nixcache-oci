@@ -1,18 +1,16 @@
 //! Authenticated request primitives shared by all domain clients.
 
-use crate::error::authentication_error;
-use crate::error::oci_error;
-use error2::prelude::*;
-use nixcache_core::diagnostic;
 use std::{io::ErrorKind, sync::Arc, time::Duration};
 
 use bytes::Bytes;
+use error2::prelude::*;
 use http::{HeaderMap, HeaderValue, StatusCode};
+use nixcache_core::diagnostic;
 
 use super::{OciClient, ReadOperation, RequestOperation, WriteOperation};
 use crate::{
     auth::{BearerChallenge, BearerToken, parse_www_authenticate},
-    error::{AuthenticationError, OciError, TransportError},
+    error::{AuthenticationError, OciError, TransportError, authentication_error, oci_error},
     transport::{OciTransport, retry_trace},
 };
 
@@ -92,14 +90,17 @@ impl<T: OciTransport + Clone> OciClient<T> {
         self.transport.retry_after(delay).await;
     }
 
-    pub async fn get_token(&self, challenge: &BearerChallenge) -> Result<BearerToken, OciError> {
+    pub(crate) async fn get_token(
+        &self,
+        challenge: &BearerChallenge,
+    ) -> Result<BearerToken, OciError> {
         self.token_manager
             .get_token(&self.transport, challenge)
             .await
             .attach()
     }
 
-    pub async fn get_auth_headers(&self) -> HeaderMap {
+    pub(crate) async fn get_auth_headers(&self) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(
             "Accept",
@@ -129,7 +130,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
         headers
     }
 
-    pub async fn request_challenge_for_response(
+    pub(crate) async fn request_challenge_for_response(
         &self,
         operation: impl Into<RequestOperation>,
         status: StatusCode,

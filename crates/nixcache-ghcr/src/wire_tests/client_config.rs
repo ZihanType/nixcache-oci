@@ -1,19 +1,18 @@
 //! 同一进程的多个客户端各自选择运行来源、上传计量和远端操作日志。
-use nixcache_ghcr::RegistryCredentials;
 use std::{fs, path::Path, time::Duration};
 
 use bytes::Bytes;
 use http::HeaderMap;
-use nixcache_core::json::from_str;
-use nixcache_core::{CacheIndexRoot, UploadLedger};
-use nixcache_ghcr::{
-    ContentDigest, GhcrConfig, OciClient, OciError, OciTransport, ReqwestTransport,
-    canonical_repository, create_tokio_reqwest_client,
-};
+use nixcache_core::{CacheIndexRoot, UploadLedger, json::from_str};
 use serde::{Deserialize, de::DeserializeOwned};
 use tempfile::tempdir;
 use time::UtcDateTime;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+use crate::{
+    ContentDigest, GhcrConfig, OciClient, OciError, OciTransport, RegistryCredentials,
+    ReqwestTransport, canonical_repository, create_tokio_reqwest_client,
+};
 
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "lowercase")]

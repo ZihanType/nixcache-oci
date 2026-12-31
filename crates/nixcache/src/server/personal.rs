@@ -32,9 +32,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use clap::{Args, Subcommand};
-use nixcache_ghcr::{
-    OciClient, RegistryCredentials, ReqwestTransport, create_tokio_reqwest_client,
-};
+use nixcache_ghcr::{OciClient, RegistryCredentials, ReqwestTransport, reader};
 use ring::rand::{SecureRandom, SystemRandom};
 use tempfile::NamedTempFile;
 use tokio::time::sleep;
@@ -252,14 +250,8 @@ pub async fn authenticate(args: AuthArgs, ctx: &Inputs) -> Result<(), ProxyError
     } else {
         proxy_secrets(&repo, non_interactive).attach()?
     };
-    let oci = create_tokio_reqwest_client(
-        &registry,
-        &repo,
-        secrets.credentials(),
-        false,
-        ctx.transport(),
-    )
-    .context(proxy_error::Oci2)?;
+    let oci = reader(&registry, &repo, secrets.credentials(), ctx.transport())
+        .context(proxy_error::Oci2)?;
     LiveIndex::open(oci, key, None)
         .await
         .context(proxy_error::Index2)?;

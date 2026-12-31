@@ -1,5 +1,8 @@
 mod compression;
 mod compression_error;
+pub mod roles;
+#[cfg(test)]
+mod wire_tests;
 pub use compression::ZstdCodec;
 pub use compression_error::CompressionError;
 
@@ -9,10 +12,10 @@ pub use reference::{InvalidTag, ManifestReference, OciTag};
 mod operations;
 mod tokio_reqwest;
 mod upload_journal;
-pub use upload_journal::{InvalidRequestId, UploadRequestId};
-
 pub use mock::MockTokenGate;
-pub use tokio_reqwest::{BlobTransfer, ReqwestTransport, create_tokio_reqwest_client};
+pub(crate) use tokio_reqwest::create_tokio_reqwest_client;
+pub use tokio_reqwest::{BlobTransfer, ReqwestTransport, reader};
+pub use upload_journal::{InvalidRequestId, UploadRequestId};
 
 pub mod auth;
 pub mod backend;

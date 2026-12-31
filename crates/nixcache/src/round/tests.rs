@@ -139,11 +139,10 @@ fn selecting_existing_compression_does_not_rewrite_uploaded_outcome() {
     let source = draft(UtcDateTime::now());
     let original = source.round.receipts[&SYSTEM].body.clone();
     let plan = source.freeze(&session).unwrap();
-    let oci = OciClient::with_transport(
+    let oci = OciClient::read_with_transport(
         "ghcr.io",
         &REPO.parse().unwrap(),
         RegistryCredentials::anonymous(),
-        false,
         MockRouterTransport::new(),
         Default::default(),
     )

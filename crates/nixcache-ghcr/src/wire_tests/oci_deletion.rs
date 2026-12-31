@@ -1,10 +1,12 @@
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
-use nixcache_ghcr::Visibility;
-use nixcache_ghcr::{MockResponse, MockRouterTransport, OciClient};
-use nixcache_ghcr::{OciError, RegistryCredentials, error::DeletionError};
 use serde::Serialize;
 use serde_json::to_string;
+
+use crate::{
+    MockResponse, MockRouterTransport, OciClient, OciError, RegistryCredentials, Visibility,
+    error::DeletionError,
+};
 
 #[derive(Serialize)]
 struct Row {

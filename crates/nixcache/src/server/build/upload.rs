@@ -1,37 +1,36 @@
 //! 只准备不可变候选。生产入口和账本由汇总各平台回执的独立作业提交。
-use crate::nix::diagnostic::{Decision, Stage};
-use crate::nix::official::lookup_error;
-use crate::server::ServerCause;
-use crate::server::error::build_error;
-use crate::server::error::proxy_error;
-use error2::prelude::*;
-use nixcache_core::Repository;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
 
+use error2::prelude::*;
 use nixcache_core::{
-    OriginMetadata, StorePath, SystemArch,
+    OriginMetadata, Repository, StorePath, SystemArch,
     metadata::{BuildIdentity, OfficialEvidence},
 };
-use nixcache_ghcr::{OciClient, ReqwestTransport};
+use nixcache_ghcr::roles::Upload;
 use reqwest::{Client, StatusCode};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::Semaphore;
 
 use super::{super::live::Evidence, AppState, Inputs, LiveIndex, ProxyError, graph::Role};
 use crate::{
     init::check_scheduling,
     nix::{
         ParallelExportConfig,
-        diagnostic::{Cause, Failures},
+        diagnostic::{Cause, Decision, Failures, Stage},
         exporter::{ExportAttempts, ExportPhase, retryable},
         filter::NixPathInfoItem,
-        official::{self, LookupError},
+        official::{self, LookupError, lookup_error},
         signing::PathSigner,
     },
     options::SigningKeyArgs,
     receipt::{PrivateCandidate, content},
+    registry::Access,
+    server::{
+        ServerCause,
+        error::{build_error, proxy_error},
+    },
 };
 
 // 与分段传输相同的 8 MiB 分界。按原始大小限制并发压缩和传输占用。
@@ -85,10 +84,8 @@ pub(super) struct Uploader {
     small: Semaphore,
     large: Semaphore,
     transfers: Mutex<HashMap<StorePath, ExportAttempts>>,
-    // 同一份原始 NAR 的不同路径串行核对正文，后到者由 GHCR 按压缩摘要复用。
-    archives: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     index: Arc<LiveIndex>,
-    oci: OciClient<ReqwestTransport>,
+    oci: Access<Upload>,
     official: Option<Client>,
     signer: PathSigner,
     pub(super) system: SystemArch,
@@ -102,6 +99,7 @@ impl Uploader {
     pub(super) async fn new(
         id: BuildIdentity,
         state: &AppState,
+        oci: Access<Upload>,
         signing: &SigningKeyArgs,
         ctx: &Inputs,
         system: SystemArch,
@@ -113,7 +111,6 @@ impl Uploader {
             .context(proxy_error::Build2)?;
         let key = ctx.public_key().context(proxy_error::Cli2)?;
         let index = state.index.live.clone();
-        let oci = state.oci_client.clone();
         if key != &index.key || &id.repo != oci.repo() {
             return Err(build_error::ForeignTarget2
                 .build()
@@ -168,7 +165,6 @@ impl Uploader {
                 .as_ref()
                 .and_then(|health| health.failures.clone())
                 .unwrap_or_default(),
-            archives: Mutex::default(),
             index,
             oci,
             official: official::dependency_client(),
@@ -285,14 +281,6 @@ impl Uploader {
             .acquire()
             .await
             .map_err(|_| refuse(Cause::new(Stage::Export, ServerCause::AcquireError)))?;
-        let archive = self
-            .archives
-            .lock()
-            .map_err(|_| refuse(Cause::new(Stage::Export, ServerCause::PoisonError)))?
-            .entry(item.nar_hash.nix32().to_owned())
-            .or_default()
-            .clone();
-        let _guard = archive.lock().await;
         let mut attempts = self
             .transfers
             .lock()

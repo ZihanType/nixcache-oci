@@ -94,7 +94,11 @@ runs:
         esac
         if [[ "$METRICS" == true ]]; then
           mkdir -p "$RUNNER_TEMP/nixcache-uploads"
-          args+=(--upload-journal "$RUNNER_TEMP/nixcache-uploads/gc.jsonl")
+          if [[ "$MODE" == dry-run ]]; then
+            : > "$RUNNER_TEMP/nixcache-uploads/gc.jsonl"
+          else
+            args+=(--upload-journal "$RUNNER_TEMP/nixcache-uploads/gc.jsonl")
+          fi
         fi
         mkdir -p "$RUNNER_TEMP/nixcache-metadata"
         args+=(--metadata-cache-dir "$RUNNER_TEMP/nixcache-metadata")

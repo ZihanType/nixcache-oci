@@ -9,16 +9,42 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 # 每个反例单独一行。要求主诊断指向这一行并给出预期错误码，其他构建失败不能算通过。
 CASES = [
+    ("E0624", "async fn forged_commit(c: &Client, index: &PreparedIndex) { c.indexes().commit_prepared(index).await.unwrap(); }"),
+    ("E0624", "async fn raw_delete(c: &Client, id: VersionId) { c.github().unwrap().delete_package_version(id).await.unwrap(); }"),
+    ("E0624", "async fn bypass_pause(c: &Client) { c.manifests().set_paused(false).await.unwrap(); }"),
+    ("E0624", "fn raw_transport(c:&Client) { c.transport(); }"),
+    ("E0624", "async fn auth_headers(c: &Client) { c.get_auth_headers().await; }"),
     ("E0308", "fn seal_bytes(p: &Path, raw: &[u8]) { artifact::seal_round(p, raw).unwrap(); }"),
-    ("E0308", "async fn commit_draft(p: &Prepared, oci: &Client) { production::commit_plan(p, oci).await.unwrap(); }"),
+    ("E0308", "async fn commit_draft(p: &Prepared, oci: &Access<Publish>) { production::commit_plan(p, oci).await.unwrap(); }"),
+    ("E0308", "async fn commit_recovery(p: &Plan<'_>, oci: &Access<Publish>) { production::commit_plan(p, oci).await.unwrap(); }"),
+    ("E0308", "async fn wrong_role(p: CheckedIndex<'_, Repair>, oci: &Access<Gc>) { oci.commit(p).await.unwrap(); }"),
+    ("E0382", "async fn commit_twice(p: Pending<'_, Gc>) { p.commit().await.unwrap(); p.commit().await.unwrap(); }"),
+    ("E0596", "fn renew_gc(p: &mut Changes<Gc>) { p.ledger.uploads.clear(); }"),
+    ("E0596", "fn renew_repair(p: &mut Changes<Repair>) { p.ledger.uploads.clear(); }"),
+    ("E0599", "fn upload_gc(c: &Access<Upload>, v: VersionId) { c.reclaim(v); }"),
+    ("E0599", "fn upload_index(c: &Access<Upload>, p: CheckedIndex<'_, Publish>) { c.commit(p); }"),
+    ("E0599", "fn gc_package(c: Access<Gc>, yes: DeletionConfirmation) { c.delete_package(yes); }"),
+    ("E0599", "fn init_replace(c: &Access<Init>, p: CheckedIndex<'_, Init>) { c.commit(p); }"),
+    ("E0599", "fn probe_package(c: Access<CheckPermissions>, yes: DeletionConfirmation) { c.delete_package(yes); }"),
+    ("E0308", "fn unchecked_gc(c: &mut Changes<Gc>, d: &NarDigest) { c.checkpoint(d); }"),
+    ("E0308", "fn id_only(c: &Access<Gc>, v: VersionId) { c.reclaim(v); }"),
+    ("E0599", "fn unsigned(c: &Access<Repair>, e: IndexEntry, k: &PublicKey) { c.restore_path(e, k); }"),
+    ("E0308", "fn unverified(c: &Access<Upload>, e: IndexEntry) { c.verify_local(e); }"),
+    ("E0599", "fn cross_role(body: VerifiedBody<'_, Repair>, k: &PathSigner) { body.publish_path(k); }"),
+    ("E0382", "fn cross_path(body: VerifiedBody<'_, Upload>, k: &PathSigner) { body.publish_path(k); body.publish_path(k); }"),
+    ("E0308", "fn untested(c: &Access<Rebuild>) { c.resume(()); }"),
+    ("E0423", "fn forge_ticket() -> Ticket<Gc> { Ticket(PhantomData) }"),
     ("E0596", "fn mutate_receipt(r: &mut Submission) { r.capture.private.clear(); }"),
     ("E0277", "fn decode_plan(raw: &str) -> Plan<'_> { from_str(raw).unwrap() }"),
     ("unused_must_use", "fn ignore_pattern(raw: &str) -> Result<(), EmptyPattern> { raw.parse::<Pattern>()?; Ok(()) }"),
 ]
 IMPORTS = """
-use std::path::Path;
+use std::{path::Path, marker::PhantomData};
+use crate::{command::Ticket, registry::{Access,VerifiedBody}, production::{CheckedIndex,Changes,Pending}, nix::signing::PathSigner};
+use nixcache_ghcr::{DeletionConfirmation,roles::{Gc,Repair,Publish,Upload,Init,Rebuild,CheckPermissions}};
+use nixcache_core::{IndexEntry, PublicKey,NarDigest};
 use nixcache_core::{Pattern, EmptyPattern, json::from_str};
-use nixcache_ghcr::{OciClient, ReqwestTransport};
+use nixcache_ghcr::{OciClient, ReqwestTransport, PreparedIndex, VersionId};
 use crate::{artifact, production::{self, Prepared}, receipt::Submission, round::Plan};
 type Client = OciClient<ReqwestTransport>;
 """

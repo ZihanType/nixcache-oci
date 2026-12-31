@@ -583,7 +583,7 @@ mod tests {
 
     use axum::{body::Body, http::header::CONTENT_RANGE};
     use http_body_util::BodyExt;
-    use nixcache_ghcr::{ContentDigest, create_tokio_reqwest_client};
+    use nixcache_ghcr::{ContentDigest, reader};
     use ring::digest::digest;
     use tempfile::tempdir;
     use wiremock::{
@@ -596,11 +596,10 @@ mod tests {
     use nixcache_ghcr::RegistryCredentials;
 
     fn private(server: &MockServer, digest: ContentDigest) -> Source {
-        let client = create_tokio_reqwest_client(
+        let client = reader(
             &server.address().to_string(),
             &"another/cache".parse().unwrap(),
             RegistryCredentials::anonymous(),
-            false,
             Default::default(),
         )
         .unwrap();

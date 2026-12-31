@@ -1,26 +1,23 @@
 //! 从包内留存的不可变版本重建。旧生产清单只用于检测并发变化，不读取其中任何层。
-use crate::error::builder_error;
-use crate::validation::rebuild_error;
-use error2::prelude::*;
-use nixcache_core::PublicKey;
-use nixcache_core::cli_result;
-use nixcache_core::error::core_error;
-use nixcache_core::json::json_error;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
 };
 
+use error2::prelude::*;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{
-    CacheIndexRoot, IndexEntry, NarDigest, StoreHash, Timestamp, UploadLedger, UploadLedgerDraft,
+    CacheIndexRoot, IndexEntry, NarDigest, PublicKey, StoreHash, Timestamp, UploadLedger,
+    UploadLedgerDraft, cli_result,
+    error::core_error,
+    json::json_error,
     retention::{Isolation, ManagedArchive},
 };
 use nixcache_ghcr::{
-    ContentDigest, INDEX_TAG as TAG, OciClient, OciTag, ReqwestTransport, VersionId,
+    ContentDigest, INDEX_TAG as TAG, OciClient, OciTag, PreparedIndex, ReqwestTransport, VersionId,
     client::{PATH_PREFIX, PathCandidate, SCHEDULING},
-    create_tokio_reqwest_client,
     manifest::INITIAL_MARKER,
+    roles::Rebuild,
 };
 use serde::Serialize;
 use serde_json::to_string;
@@ -28,27 +25,37 @@ use time::UtcDateTime;
 
 use crate::{
     BuilderError,
+    error::builder_error,
     init::check_private_package,
     inputs::Inputs,
     nix::official,
-    options::{AuthTokenArgs, OciTargetArgs},
     production::{
         Entries, Production, check_ledger_and_references, isolated, publication_time, write_shards,
     },
+    registry::Access,
     round::VERIFY_CONCURRENCY,
     snapshot::archives::verify_uploaded,
+    validation::rebuild_error,
 };
 
 type Registry = OciClient<ReqwestTransport>;
 
-pub async fn run(
-    target: OciTargetArgs,
-    auth: AuthTokenArgs,
-    ctx: &Inputs,
-) -> Result<(), BuilderError> {
-    let (repo, registry, credentials) = target.authenticated(&auth).context(builder_error::Cli2)?;
-    let oci = create_tokio_reqwest_client(&registry, &repo, credentials, true, ctx.transport())
-        .context(builder_error::Oci2)?;
+#[must_use]
+pub(crate) struct RebuiltIndex<'a> {
+    index: &'a PreparedIndex,
+    existing: bool,
+}
+
+impl<'a> RebuiltIndex<'a> {
+    pub(crate) fn parts(self) -> (&'a PreparedIndex, bool) {
+        (self.index, self.existing)
+    }
+}
+
+#[must_use]
+pub(crate) struct ProbePassed(());
+
+pub(crate) async fn run(oci: Access<Rebuild>, ctx: &Inputs) -> Result<(), BuilderError> {
     // 注册表错误可能包含私有路径、URL 和清单摘要，CI 只显示阶段和计数。
     rebuild(&oci, ctx).await.map_err(|error| {
         error
@@ -385,12 +392,28 @@ async fn verify_probe(oci: &Registry, recovered: &Production) -> Result<(), Buil
     Ok(())
 }
 
-async fn rebuild(oci: &Registry, ctx: &Inputs) -> Result<(), BuilderError> {
-    check_private_package(oci).await.attach()?;
-    oci.manifests()
-        .set_paused(true)
+async fn verify_current(
+    oci: &Registry,
+    recovered: &Production,
+) -> Result<ProbePassed, BuilderError> {
+    verify_probe(oci, recovered).await.attach()?;
+    if oci
+        .manifests()
+        .get_with_digest(&TAG)
         .await
-        .context(builder_error::Oci2)?;
+        .context(builder_error::Oci2)?
+        .is_none_or(|raw| raw.digest() != recovered.digest())
+    {
+        return Err(rebuild_error::ProbeChanged2
+            .build()
+            .context(builder_error::Rebuild2));
+    }
+    Ok(ProbePassed(()))
+}
+
+async fn rebuild(oci: &Access<Rebuild>, ctx: &Inputs) -> Result<(), BuilderError> {
+    check_private_package(oci).await.attach()?;
+    oci.pause().await.context(builder_error::Oci2)?;
     // 开始恢复后，即使缺少独立信任根也必须保持暂停。
     let key = ctx.public_key().context(builder_error::Cli2)?.to_owned();
     let versions = inventory(oci).await.attach()?;
@@ -413,13 +436,11 @@ async fn rebuild(oci: &Registry, ctx: &Inputs) -> Result<(), BuilderError> {
         .await
         .attach()?;
     let layer = oci
-        .retention()
-        .write_ledger(&ledger.finish().context(builder_error::Core2)?)
+        .ledger(&ledger.finish().context(builder_error::Core2)?)
         .await
         .context(builder_error::Oci2)?;
     let body = oci
-        .indexes()
-        .prepare(&root, &layer, now)
+        .root(&root, &layer, now)
         .await
         .context(builder_error::Oci2)?;
     check_private_package(oci).await.attach()?;
@@ -429,12 +450,13 @@ async fn rebuild(oci: &Registry, ctx: &Inputs) -> Result<(), BuilderError> {
             .context(builder_error::Rebuild2));
     }
     // 响应丢失时只通过原始清单摘要判定提交结果，不能重放 PUT。
-    let indexes = oci.indexes();
-    let submitted = if versions.values().any(|(_, tags)| tags.contains(&TAG)) {
-        indexes.commit_prepared(&body).await.attach().map(|_| true)
-    } else {
-        indexes.create(&body).await.attach()
-    };
+    let submitted = oci
+        .rebuild(RebuiltIndex {
+            index: &body,
+            existing: versions.values().any(|(_, tags)| tags.contains(&TAG)),
+        })
+        .await
+        .attach();
     if matches!(submitted, Ok(false)) {
         return Err(rebuild_error::Concurrent2
             .build()
@@ -446,22 +468,9 @@ async fn rebuild(oci: &Registry, ctx: &Inputs) -> Result<(), BuilderError> {
             .build()
             .context(builder_error::Rebuild2));
     }
-    verify_probe(oci, &recovered).await.attach()?;
-    if oci
-        .manifests()
-        .get_with_digest(&TAG)
-        .await
-        .context(builder_error::Oci2)?
-        .is_none_or(|raw| raw.digest() != recovered.digest())
-    {
-        return Err(rebuild_error::ProbeChanged2
-            .build()
-            .context(builder_error::Rebuild2));
-    }
-    oci.manifests()
-        .set_paused(false)
-        .await
-        .context(builder_error::Oci2)?;
+    let verified = verify_current(oci, &recovered).await.attach()?;
+    oci.resume(verified).await.context(builder_error::Oci2)?;
+
     report.official = recovered.ledger.official.len();
     report.unresolved = recovered.ledger.unresolved.len();
     report.paths = recovered.entries.len();

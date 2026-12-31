@@ -48,6 +48,7 @@ class Packages(BaseHTTPRequestHandler):
     official = {}
     lookups = []
     pause_upload = None
+    deny_index_after_probe = None
     pause_manifest = None
     archive_puts = []
     archive_status = {}
@@ -254,6 +255,11 @@ class Packages(BaseHTTPRequestHandler):
             type(self).failure = None
             return self.reply(403)
         key = tags.get(ref, ref)
+        if op == "GET" and kind == "blobs" and key == self.deny_index_after_probe:
+            type(self).deny_index_after_probe = None
+            type(self).failure = "deny-final-index"
+        if ref == "cache-index" and self.failure == "deny-final-index":
+            return self.reply(403)
         if status := self.archive_status.get((op, key)):
             return self.reply(status)
         if kind == "blobs" and self.failure == "missing" and key in blobs and blobs[key] != b"{}":
@@ -367,7 +373,7 @@ with TemporaryDirectory() as credentials, ThreadingHTTPServer(("127.0.0.1", 0), 
         command_timeout = 180
         from streaming import check_pressure
         check("init")
-        check_pressure(cli, env, check, Packages, tags)
+        check_pressure(cli, env, check, Packages, tags, writes)
         server.shutdown()
         sys.exit(0)
     if mode == "--stream-faults":

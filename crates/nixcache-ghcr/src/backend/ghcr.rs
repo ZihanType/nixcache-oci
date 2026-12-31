@@ -1,7 +1,3 @@
-use crate::error::oci_error;
-use error2::prelude::*;
-use nixcache_core::Repository;
-use nixcache_core::error::core_error;
 use std::{
     collections::HashSet,
     fmt,
@@ -10,14 +6,18 @@ use std::{
     sync::OnceLock,
 };
 
+use error2::prelude::*;
 use http::{HeaderMap, HeaderValue, StatusCode, header::InvalidHeaderValue};
-use nixcache_core::{NarDigest, json::from_slice, runtime_debug, timestamp};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use nixcache_core::{
+    NarDigest, Repository, error::core_error, json::from_slice, runtime_debug, timestamp,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use time::UtcDateTime;
 
 use crate::{
-    ContentDigest, OciTag, RegistryCredentials, auth::bearer_header, error::OciError,
+    ContentDigest, OciTag, RegistryCredentials,
+    auth::bearer_header,
+    error::{OciError, oci_error},
     transport::OciTransport,
 };
 
@@ -104,9 +104,11 @@ impl PackageRequestError {
     pub fn target(&self) -> &str {
         &self.target
     }
+
     pub fn operation(&self) -> Operation {
         self.operation
     }
+
     pub fn status(&self) -> StatusCode {
         self.status
     }
@@ -280,12 +282,15 @@ impl GitHubPackageVersion {
     pub fn id(&self) -> VersionId {
         self.id
     }
+
     pub fn digest(&self) -> &NarDigest {
         &self.digest
     }
+
     pub fn created_at(&self) -> Option<UtcDateTime> {
         self.created_at
     }
+
     pub fn tags(&self) -> &[OciTag] {
         &self.tags
     }
@@ -336,7 +341,7 @@ impl<T: OciTransport + Clone> Clone for GitHubPackagesClient<T> {
 
 impl<T: OciTransport> GitHubPackagesClient<T> {
     /// 构造 GitHubPackagesClient 实例
-    pub fn new(
+    pub(crate) fn new(
         transport: T,
         credentials: &RegistryCredentials,
         repo: &Repository,
@@ -365,6 +370,15 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
     }
 
     /// 未授权的私有包也可能返回 404。调用方不能由此推断可以覆盖生产索引。
+    pub(crate) async fn private_package(&self) -> Result<Package, OciError> {
+        self.package()
+            .await
+            .attach()?
+            .filter(|p| p.visibility == Visibility::Private)
+            .context(package_error::Private2)
+            .context(oci_error::PackageUnverified2)
+    }
+
     pub async fn visibility(&self) -> Result<Option<Visibility>, OciError> {
         Ok(self
             .package()
@@ -532,13 +546,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
 
     /// 维护任务不能用首页 404、缺页或分页重复证明某个版本已不存在。
     pub async fn verified_versions(&self) -> Result<Vec<GitHubPackageVersion>, OciError> {
-        let package = self
-            .package()
-            .await
-            .attach()?
-            .filter(|p| p.visibility == Visibility::Private)
-            .context(package_error::Private2)
-            .context(oci_error::PackageUnverified2)?;
+        let package = self.private_package().await.attach()?;
         let versions = self.all_versions().await.attach()?;
         if versions.len() != package.version_count {
             return Err(package_error::Count2 {
@@ -657,7 +665,10 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
         Ok(result)
     }
 
-    pub async fn delete_package_version(&self, version_id: VersionId) -> Result<(), OciError> {
+    pub(crate) async fn delete_package_version(
+        &self,
+        version_id: VersionId,
+    ) -> Result<(), OciError> {
         self.delete_package_version_status(version_id)
             .await
             .attach()
@@ -665,7 +676,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
     }
 
     /// 删除前按 ID 再核对摘要、创建时间及全部标签，只接受已核实的包归属。
-    pub async fn delete_verified_version(
+    pub(crate) async fn delete_verified_version(
         &self,
         expected: &GitHubPackageVersion,
     ) -> Result<bool, OciError> {
@@ -733,7 +744,8 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
     }
 
     /// 根据 Tag 精确删除包版本 (若 Tag 不存在返回 Ok(()))
-    pub async fn delete_by_tag(&self, tag: &OciTag) -> Result<(), OciError> {
+    #[cfg(test)]
+    pub(crate) async fn delete_by_tag(&self, tag: &OciTag) -> Result<(), OciError> {
         match self.find_version_id_by_tag(tag).await.attach()? {
             Some(version_id) => self.delete_package_version(version_id).await.attach(),
             None => {

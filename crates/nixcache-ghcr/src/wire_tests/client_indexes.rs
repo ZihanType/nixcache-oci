@@ -1,13 +1,13 @@
-use nixcache_core::UploadLedger;
-use nixcache_core::widen;
-use nixcache_core::{IndexEntryFields, NarInfoFields, json::from_str};
-use nixcache_ghcr::{
-    CacheIndexRoot, IndexEntry, MockRouterTransport, NUM_SHARDS, NarDigest, NarInfoMeta, OciClient,
-    OciDescriptor, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch,
-};
-use nixcache_ghcr::{INDEX_TAG, OciError, RegistryCredentials, manifest::INITIAL_MARKER};
 use std::collections::HashMap;
+
+use nixcache_core::{IndexEntryFields, NarInfoFields, UploadLedger, json::from_str, widen};
 use time::UtcDateTime;
+
+use crate::{
+    CacheIndexRoot, INDEX_TAG, IndexEntry, MockRouterTransport, NUM_SHARDS, NarDigest, NarInfoMeta,
+    OciClient, OciDescriptor, OciError, RegistryCredentials, ShardDataPayload, ShardDescriptor,
+    StoreHash, SystemArch, manifest::INITIAL_MARKER,
+};
 
 #[tokio::test]
 async fn sharded_root_and_shard_data_round_trip() {

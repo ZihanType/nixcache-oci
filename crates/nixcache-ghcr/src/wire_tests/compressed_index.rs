@@ -1,19 +1,22 @@
-use nixcache_core::json::from_str;
-use nixcache_core::widen;
+use std::collections::HashMap;
+
 use nixcache_core::{
     CacheIndexRoot, IndexEntry, IndexEntryFields, NarDigest, NarInfoFields, NarInfoMeta,
     OriginMetadata, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch, UploadLedger,
+    json::from_str, widen,
 };
-use nixcache_ghcr::{INDEX_TAG, OciDescriptor, OciImageManifest, RegistryCredentials};
-use nixcache_ghcr::{IndexCodec, MockRouterTransport, OciClient, create_tokio_reqwest_client};
 use serde::Serialize;
 use serde_json::to_string;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use time::UtcDateTime;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
+};
+
+use crate::{
+    INDEX_TAG, IndexCodec, MockRouterTransport, OciClient, OciDescriptor, OciImageManifest,
+    RegistryCredentials, create_tokio_reqwest_client,
 };
 
 fn compute_sha256(bytes: &[u8]) -> String {

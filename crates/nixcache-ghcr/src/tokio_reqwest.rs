@@ -465,7 +465,23 @@ impl OciTransport for ReqwestTransport {
 }
 
 /// 创建用于 GHCR 的 Tokio Reqwest 客户端。
-pub fn create_tokio_reqwest_client(
+pub fn reader(
+    registry: &str,
+    repo: &Repository,
+    credentials: RegistryCredentials,
+    config: GhcrConfig,
+) -> Result<OciClient<ReqwestTransport>, OciError> {
+    OciClient::read_with_reqwest(
+        registry,
+        repo,
+        credentials,
+        ReqwestTransport::default(),
+        config,
+    )
+    .attach()
+}
+
+pub(crate) fn create_tokio_reqwest_client(
     registry: &str,
     repo: &Repository,
     credentials: RegistryCredentials,
@@ -474,7 +490,7 @@ pub fn create_tokio_reqwest_client(
 ) -> Result<OciClient<ReqwestTransport>, OciError> {
     OciClient::with_reqwest_transport(
         registry,
-        &repo.parse().unwrap(),
+        repo,
         credentials,
         write_access,
         ReqwestTransport::default(),

@@ -15,9 +15,7 @@ use reqwest::StatusCode;
 use serde::{Serialize, Serializer};
 
 use super::{exporter::ExportPhase, official::LookupError};
-use crate::{BuilderError, CompressionError, NixExecError};
-
-use crate::{diagnostic, server::ServerCause};
+use crate::{BuilderError, CompressionError, NixExecError, diagnostic, server::ServerCause};
 #[derive(Serialize, PartialEq, Eq, Copy, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Stage {
@@ -748,9 +746,19 @@ impl Failures {
         attempt: usize,
         path: &str,
     ) -> OciClient<ReqwestTransport> {
+        client.observe_read_retries(self.observer(stage, phase, attempt, path))
+    }
+
+    pub(crate) fn observer(
+        self: &Arc<Self>,
+        stage: Stage,
+        phase: ExportPhase,
+        attempt: usize,
+        path: &str,
+    ) -> impl Fn(ReadRetry) + Send + Sync + Clone + 'static + use<> {
         let failures = self.clone();
         let path = path.to_owned();
-        client.observe_read_retries(move |retry| {
+        move |retry| {
             failures.record(
                 phase,
                 attempt,
@@ -758,7 +766,7 @@ impl Failures {
                 Cause::retry(stage, retry),
                 &path,
             );
-        })
+        }
     }
 
     #[track_caller]
@@ -811,9 +819,10 @@ impl Failures {
 
 #[cfg(test)]
 mod tests {
+    use error2::prelude::*;
+
     use super::*;
     use crate::error::builder_error;
-    use error2::prelude::*;
 
     #[test]
     fn connection_retry_carries_only_observed_io_kinds() {

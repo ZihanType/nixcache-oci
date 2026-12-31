@@ -622,7 +622,7 @@ def check_faults(cli, env, packages, writes):
                 record, = [json.loads(row) for row in (session / "stream.jsonl").read_text().splitlines()]
                 assert record["outcome"] == outcome, record["outcome"]
                 if failure in ("lost-put", "disconnect-read"):
-                    assert record["uploaded"], "响应丢失后的 HEAD 命中仍须保留本轮发送记录"
+                    assert record["uploaded"], "响应丢失后仍须保留本轮发送记录"
                 assert query(Path(path).name[:32] + ".narinfo") == 404
                 if outcome == "deferred":
                     assert json.loads((session / "drained.json").read_text())["deferred"] == 1
@@ -697,11 +697,11 @@ def encrypted_capture_failure(cli, env, session, report, receipt, *, forbidden=(
     # 诊断还可能包含代理重试和本次命令的多行传播链。
     capture, = [json.loads(line)["captureFailure"] for line in raw.splitlines()
                 if line.startswith('{"captureFailure":')]
-    assert "src/main.rs:" in raw
+    assert "src/command.rs:" in raw
     return capture
 
 
-def check_pressure(cli, env, check, packages, tags):
+def check_pressure(cli, env, check, packages, tags, writes):
     """模拟构建端的输出交付，在隔离 Store 和回环 GHCR 之间观察通知、上传和补漏。"""
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
@@ -959,6 +959,22 @@ exec "$REAL_NIX" "$@"
             report.write_text(json.dumps([bulky, small]))
             check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt)
             assert len(json.loads(receipt.read_text())["outcomes"]) == 132  # 两个根、129 个输入和探针
+
+        # 本机先输出部分内容再失败，或退出成功却给出错误内容，均不能发起上传。
+        for status in (1, 0):
+            plan = target(f"bad-export-{status}")
+            session = root / f"bad-export-{status}"
+            fake.write_text(f"""#!/bin/sh
+if [ "$1 $2" = "store dump-path" ]; then printf partial; exit {status}; fi
+exec "$REAL_NIX" "$@"
+""")
+            fake.chmod(0o700)
+            with proxy(cli, worker, "--build-targets", register(plan), "--build-session", session):
+                before = len(writes)
+                notify(session, plan, b"complete-export")
+                wait_for(lambda: "rejected" in (session / "stream.jsonl").read_text(), "错误导出未被拒绝")
+                assert writes[before:] == [], "未核实的导出创建了上传会话"
+            fake.unlink()
 
         for recover in (True, False):
             plan = target(f"retry-{recover}")

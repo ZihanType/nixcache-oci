@@ -122,7 +122,7 @@ fn private_trace_survives_sealing_without_reaching_public_output() {
     assert_eq!(warning.trim(), "附件或凭据操作失败");
     let trace = fs::read_to_string(file("trace")).unwrap();
     assert!(trace.contains("src/artifact.rs:"));
-    assert_eq!(trace.matches("src/main.rs:").count(), 2);
+    assert_eq!(trace.matches("src/command.rs:").count(), 2);
     assert!(!trace.contains(&key));
 
     let local = invoke(false, &missing[..4]);
@@ -142,7 +142,9 @@ fn private_trace_survives_sealing_without_reaching_public_output() {
     );
     assert!(seal.status.success(), "{seal:?}");
     assert!(!file("clean").exists());
-    assert!(!String::from_utf8_lossy(&fs::read(file("sealed")).unwrap()).contains("src/main.rs:"));
+    assert!(
+        !String::from_utf8_lossy(&fs::read(file("sealed")).unwrap()).contains("src/command.rs:")
+    );
     let open = invoke(true, &["open", "diagnostic", "sealed", "plain"]);
     assert!(open.status.success(), "{open:?}");
     assert_eq!(fs::read_to_string(file("plain")).unwrap(), trace);

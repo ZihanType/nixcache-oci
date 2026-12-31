@@ -629,7 +629,7 @@ mod tests {
     use http_body_util::BodyExt;
     use nixcache_core::{IndexEntry, NarDigest, NarInfoMeta, StoreHash, SystemArch};
     use nixcache_core::{IndexEntryFields, NarInfoFields, json::from_slice};
-    use nixcache_ghcr::create_tokio_reqwest_client;
+    use nixcache_ghcr::reader;
     use tower::ServiceExt;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -676,11 +676,10 @@ mod tests {
         let router = create_router(AppState {
             repo: "test/repo".parse().unwrap(),
             index,
-            oci_client: create_tokio_reqwest_client(
+            oci_client: reader(
                 "ghcr.io",
                 &"test/repo".parse().unwrap(),
                 RegistryCredentials::anonymous(),
-                true,
                 Default::default(),
             )
             .unwrap(),
@@ -778,11 +777,10 @@ mod tests {
         let state = AppState {
             repo: "test/repo".parse().unwrap(),
             index,
-            oci_client: create_tokio_reqwest_client(
+            oci_client: reader(
                 "ghcr.io",
                 &"test/repo".parse().unwrap(),
                 RegistryCredentials::anonymous(),
-                true,
                 Default::default(),
             )
             .unwrap(),
@@ -819,11 +817,10 @@ mod tests {
         let state = AppState {
             repo: "test/repo".parse().unwrap(),
             index: index.clone(),
-            oci_client: create_tokio_reqwest_client(
+            oci_client: reader(
                 "ghcr.io",
                 &"test/repo".parse().unwrap(),
                 RegistryCredentials::anonymous(),
-                true,
                 Default::default(),
             )
             .unwrap(),
@@ -885,11 +882,10 @@ mod tests {
         let state = AppState {
             repo: "test/repo".parse().unwrap(),
             index,
-            oci_client: create_tokio_reqwest_client(
+            oci_client: reader(
                 "ghcr.io",
                 &"test/repo".parse().unwrap(),
                 RegistryCredentials::anonymous(),
-                true,
                 Default::default(),
             )
             .unwrap(),
@@ -975,11 +971,10 @@ mod tests {
         let state = AppState {
             repo: "test/repo".parse().unwrap(),
             index,
-            oci_client: create_tokio_reqwest_client(
+            oci_client: reader(
                 "ghcr.io",
                 &"test/repo".parse().unwrap(),
                 RegistryCredentials::anonymous(),
-                true,
                 Default::default(),
             )
             .unwrap(),
@@ -1067,11 +1062,10 @@ mod tests {
         let app = create_router(AppState {
             repo: "test/repo".parse().unwrap(),
             index,
-            oci_client: create_tokio_reqwest_client(
+            oci_client: reader(
                 "ghcr.io",
                 &"test/repo".parse().unwrap(),
                 RegistryCredentials::anonymous(),
-                false,
                 Default::default(),
             )
             .unwrap(),
@@ -1214,11 +1208,10 @@ mod tests {
         let state = AppState {
             repo: "test/repo".parse().unwrap(),
             index,
-            oci_client: create_tokio_reqwest_client(
+            oci_client: reader(
                 &oci_host,
                 &"test/repo".parse().unwrap(),
                 RegistryCredentials::anonymous(),
-                false,
                 Default::default(),
             )
             .unwrap(),

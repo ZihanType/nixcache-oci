@@ -1,7 +1,9 @@
 pub mod artifact;
 pub mod cli;
+pub mod command;
 mod credentials;
 pub mod inputs;
+mod registry;
 
 pub mod diagnostic;
 mod display;

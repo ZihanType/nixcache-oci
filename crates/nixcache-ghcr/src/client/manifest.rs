@@ -1,14 +1,12 @@
-use crate::error::descriptor_error;
-use crate::error::oci_error;
-use crate::error::pagination_error;
-use error2::prelude::*;
-use nixcache_core::json::json_error;
-use nixcache_core::{runtime_debug, widen};
 use std::{str::from_utf8, time::Duration};
 
 use bytes::Bytes;
+use error2::prelude::*;
 use http::{HeaderValue, StatusCode};
-use nixcache_core::json::{from_slice, from_str};
+use nixcache_core::{
+    json::{from_slice, from_str, json_error},
+    runtime_debug, widen,
+};
 use serde::{Deserialize, Deserializer};
 
 use super::{
@@ -20,7 +18,7 @@ use crate::{
     DescriptorMediaType as Media, ManifestReference, OciImageManifest, OciTag,
     auth::{RegistryCredentials, parse_www_authenticate},
     backend::GHCR_HOST,
-    error::{OciError, TokenError},
+    error::{OciError, TokenError, descriptor_error, oci_error, pagination_error},
     integrity::{ContentDigest, digest_header, head_digest, verify_buffered_body},
     manifest::{
         EMPTY_CONFIG_SIZE, INITIAL_MARKER, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciArtifactManifest,
@@ -43,15 +41,19 @@ impl RawManifest {
         let digest = ContentDigest::from_bytes(body.as_bytes());
         Self { body, digest }
     }
+
     pub fn body(&self) -> &str {
         &self.body
     }
+
     pub fn digest(&self) -> &ContentDigest {
         &self.digest
     }
+
     pub fn into_body(self) -> String {
         self.body
     }
+
     pub fn into_digest(self) -> ContentDigest {
         self.digest
     }
@@ -68,12 +70,15 @@ impl FetchedOciArtifact {
     pub fn manifest(&self) -> &OciArtifactManifest {
         &self.manifest
     }
+
     pub fn digest(&self) -> &ContentDigest {
         self.raw.digest()
     }
+
     pub fn raw(&self) -> &RawManifest {
         &self.raw
     }
+
     pub(super) fn into_parts(self) -> (OciArtifactManifest, ContentDigest) {
         (self.manifest, self.raw.digest)
     }
@@ -121,6 +126,7 @@ impl ManifestUpload {
     pub(super) fn image(&self) -> &OciImageManifest {
         &self.image
     }
+
     pub(super) fn raw(&self) -> &RawManifest {
         &self.raw
     }
@@ -143,6 +149,7 @@ impl TagList {
     pub fn tags(&self) -> &[OciTag] {
         &self.tags
     }
+
     pub fn pages_fetched(&self) -> usize {
         self.pages_fetched
     }
@@ -283,7 +290,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
     }
 
     /// 独立于索引的固定空标记。仅重建任务在写入互斥区内切换，失败或取消后暂停仍然有效。
-    pub async fn set_paused(&self, paused: bool) -> Result<(), OciError> {
+    pub(crate) async fn set_paused(&self, paused: bool) -> Result<(), OciError> {
         let kind = if paused {
             ManagedKind::Paused
         } else {
@@ -322,7 +329,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         Ok(true)
     }
 
-    pub async fn write_initial_marker(&self) -> Result<(), OciError> {
+    pub(crate) async fn write_initial_marker(&self) -> Result<(), OciError> {
         self.put(&INITIAL_MARKER, &Self::initial_marker().attach()?)
             .await
             .attach()?;

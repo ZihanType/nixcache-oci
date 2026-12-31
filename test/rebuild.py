@@ -134,6 +134,13 @@ def check_rebuild(cli, env, check, packages, blobs, writes, tags, manifests, ids
         check("snapshot-fixture", "--signing-key-file", secret, "--path", pending, success=False)
         assert not writes
         blobs[probe_archive] = original
+        # 探针通过后最后一次入口核对失败，不能提前解除暂停。
+        packages.deny_index_after_probe = probe_archive
+        rebuild(ok=False)
+        assert packages.deny_index_after_probe is None
+        packages.failure = None
+        assert sum(url.endswith("/manifests/nixcache-scheduling") for _, url in writes) == 1
+        check("check-scheduling", success=False)
         rebuild()
         check("check-scheduling")
         preview_gc()

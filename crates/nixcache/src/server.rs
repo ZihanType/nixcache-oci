@@ -1,11 +1,3 @@
-use crate::error::builder_error;
-use crate::server::error::proxy_error;
-use crate::server::error::proxy_index_error;
-use crate::{init::check_private_package, production::Production};
-use error2::prelude::*;
-use nixcache_core::PublicKey;
-use nixcache_core::Repository;
-use nixcache_core::{diagnostic, runtime_info};
 use std::{
     collections::HashMap,
     fs::File,
@@ -15,17 +7,26 @@ use std::{
 };
 
 use axum::Extension;
-use nixcache_core::{IndexEntry, StoreHash, SystemArch};
-use nixcache_ghcr::{ContentDigest, OciClient, ReqwestTransport, create_tokio_reqwest_client};
+use error2::prelude::*;
+use nixcache_core::{
+    IndexEntry, PublicKey, Repository, StoreHash, SystemArch, diagnostic, runtime_info,
+};
+use nixcache_ghcr::{ContentDigest, OciClient, ReqwestTransport, reader, roles::Upload};
 use reqwest::{Client, redirect::Policy};
 use tokio::{net::TcpListener, signal::ctrl_c};
 
 use crate::{
     BuilderError,
+    command::Ticket,
+    error::builder_error,
+    init::check_private_package,
     inputs::Inputs,
     options::{
         CachePolicyArgs, DEFAULT_SERVER_LISTEN, OciTargetArgs, ReadTokenArgs, ServerBindArgs,
     },
+    production::Production,
+    registry::Access,
+    server::error::{proxy_error, proxy_index_error},
 };
 
 #[cfg(unix)]
@@ -71,7 +72,7 @@ pub struct Args {
     /// CI 的本轮构建目标清单，启动时按本机派生图核对选定输出。
     #[cfg(unix)]
     #[arg(long, requires = "build_session", conflicts_with_all = ["personal", "snapshot_digest"])]
-    build_targets: Option<PathBuf>,
+    pub(crate) build_targets: Option<PathBuf>,
 
     /// CI 的新建私有目录，保存钩子入口与已核准路径明细。
     #[cfg(unix)]
@@ -238,12 +239,15 @@ pub async fn list_index(
             .context(builder_error::Credentials2)?
             .credentials(),
     };
-    let oci = create_tokio_reqwest_client(registry, repo, credentials, false, ctx.transport())
-        .context(builder_error::Oci2)?;
+    let oci = reader(registry, repo, credentials, ctx.transport()).context(builder_error::Oci2)?;
     read_index(&oci, key).await.attach()
 }
 
-pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
+pub(crate) async fn run(
+    args: Args,
+    ctx: &Inputs,
+    grant: Option<Ticket<Upload>>,
+) -> Result<(), ProxyError> {
     let directory = args.directory().attach()?;
     #[cfg(unix)]
     if args.signing_key_stdin
@@ -324,8 +328,22 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
     #[cfg(not(unix))]
     let uploading = false;
 
+    let writer = grant
+        .map(|ticket| {
+            Access::open(
+                ticket,
+                &registry,
+                &repo,
+                credentials.clone(),
+                ctx.transport(),
+            )
+        })
+        .transpose()
+        .context(proxy_error::Oci2)?;
     let mut official = Client::builder().redirect(Policy::none());
-    let oci = if args.segments.is_some() {
+    let oci = if let Some(write) = &writer {
+        (**write).clone()
+    } else if args.segments.is_some() {
         // 分段使用独立的 HTTP/1.1 连接，避免 HTTP/2 单连接中断牵连所有分段。
         official = official.http1_only();
         let client = Client::builder()
@@ -335,24 +353,16 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
             .build()
             .map_err(reqwest::Error::without_url)
             .context(proxy_error::Upstream2)?;
-        OciClient::with_reqwest_transport(
+        OciClient::read_with_reqwest(
             &registry,
             &repo,
             credentials.clone(),
-            false,
             ReqwestTransport::new(client),
             ctx.transport(),
         )
         .context(proxy_error::Oci2)?
     } else {
-        create_tokio_reqwest_client(
-            &registry,
-            &repo,
-            credentials.clone(),
-            uploading,
-            ctx.transport(),
-        )
-        .context(proxy_error::Oci2)?
+        reader(&registry, &repo, credentials.clone(), ctx.transport()).context(proxy_error::Oci2)?
     };
 
     #[cfg(unix)]
@@ -399,10 +409,11 @@ pub async fn run(args: Args, ctx: &Inputs) -> Result<(), ProxyError> {
     };
 
     #[cfg(unix)]
-    let builds = match (prepared, args.build_session) {
-        (Some(plan), Some(dir)) => Some(
+    let builds = match (prepared, args.build_session, writer) {
+        (Some(plan), Some(dir), Some(write)) => Some(
             build::start(
                 plan,
+                write,
                 &dir,
                 &state,
                 args.signing_key_stdin,

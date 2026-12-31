@@ -187,6 +187,8 @@ nixcache artifact decrypt --input-dir ./artifacts --output-dir ./private/decrypt
 
 代理对照 Store 中的实际派生、路径和 NAR 元数据，按路径去重。会话内的 `authorized.jsonl` 保存已核准的路径和首次观察时间，仅用于本机核对，禁止公开上传或作为以后构建的授权。收尾重新遍历登记目标和真实闭包，按完整指纹复核内存候选，补齐原有输出、下载路径及丢失的通知。已核实的候选只进入平台回执，直到汇总提交才对读者可见。HTTP 读取入口不接收构建通知，个人代理不能开启本模式。
 
+每条新路径都要核实本机导出、回读远端完整正文、单独签名并回读清单。正文明确缺失时可补传，摘要或大小不符时停止。
+
 ### 选择验收级别
 
 首次冻结时由工作流选择下表中的 `reason`，默认策略由调用方决定。只读重试沿用原级别，不重新查询历史。
@@ -341,9 +343,9 @@ nixcache gc $target --github-token-file "$token_file" --mode dry-run --max-delet
 
 `list` 使用所选凭据从 GHCR 读取签名索引。GitHub Actions 只输出汇总。超过产物保留期后，仍被有效产物直接或间接引用的私有依赖继续受保护，包括相互引用的产物。保护不改写时间。官方与私有记录占用同一路径哈希时，续期与回收都拒绝覆盖依赖关系。下载与验收重试均不续期。
 
-在独立的手动或定时工作流调用 [GC Action](../actions/gc/action.yml)。与构建、恢复和修复共用工作流级互斥组，覆盖上传、发布和回收全程。作业需要 `packages: write` 和包的 Admin 权限。向 Action 提供 `repo`、`github-token`、`artifact-key` 和 `mode`。执行和预览还需要 `public-key`、`max-deletions`、`retention-days` 和 `snapshot-retention-days`。
+在独立的手动或定时工作流调用 [GC Action](../actions/gc/action.yml)。与构建、恢复和修复共用工作流级互斥组，覆盖上传、发布和回收全程。预览只需读取包和版本列表。执行回收和权限探测需要 `packages: write` 和包的 Admin 权限。向 Action 提供 `repo`、`github-token`、`artifact-key` 和 `mode`。执行和预览还需要 `public-key`、`max-deletions`、`retention-days` 和 `snapshot-retention-days`。
 
-`gc --mode dry-run` 只预览。`gc --mode apply`先核实当前索引、账本、版本归属和完整分页，再通过同一生产入口提交过期路径退出和待回收记录。有效依赖、仍在共享的正文、额外标签、格式无法识别和归属不明的版本均受保护。未登记的路径清单须验签并且超过产物保留期。历史元数据须有账本中被替换的摘要记录，已无标签、超过快照保留期且完整核验通过。历史快照不会延长正文的保留期。
+`gc --mode dry-run` 只预览，启用计量的 Action 交付空上传日志。`gc --mode apply` 先核实当前索引、账本、版本归属和完整分页，再通过同一生产入口提交过期路径退出和待回收记录。有效依赖、仍在共享的正文、额外标签、格式无法识别和归属不明的版本均受保护。未登记的路径清单须验签并且超过产物保留期。历史元数据须有账本中被替换的摘要记录，已无标签、超过快照保留期且完整核验通过。历史快照不会延长正文的保留期。
 
 只按版本 ID 删除，不删除包或 Blob。每次最多处理 `--max-deletions` 指定的版本数。历史快照预留一成名额，两类可互用余量。完整版本列表已无原 ID 和摘要，且按摘要实时 HEAD 返回 404 时才提交删除检查点。此项复核绕过本地元数据缓存。中断后按现状重试，已不存在的版本不重复计入本次删除量。公开日志只展示汇总，完整路径、摘要与诊断仅保存在加密附件。
 

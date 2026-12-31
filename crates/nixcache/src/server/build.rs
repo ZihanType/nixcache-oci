@@ -1,10 +1,4 @@
 //! Nix 同步钩子只尝试发送本地数据报。接收方单独核实本轮授权与 Store 记录。
-use crate::server::error::build_error;
-use crate::server::error::proxy_error;
-use error2::prelude::*;
-use nixcache_core::PublicKey;
-use nixcache_core::diagnostic;
-use nixcache_core::{Repository, StorePath};
 use std::{
     collections::HashSet,
     env,
@@ -21,12 +15,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use error2::prelude::*;
 use futures_util::{Stream, StreamExt, stream::iter};
 use nixcache_core::{
-    SystemArch,
+    PublicKey, Repository, StorePath, SystemArch, diagnostic,
     metadata::{BuildIdentity, BuildIdentityFields},
 };
-use nixcache_ghcr::{INDEX_TAG, OciClient, ReqwestTransport};
+use nixcache_ghcr::{INDEX_TAG, OciClient, ReqwestTransport, roles::Upload};
 use serde::Serialize;
 use serde_json::to_vec;
 use tempfile::{NamedTempFile, tempdir};
@@ -55,6 +50,8 @@ use crate::{
     nix::{NixCli, STORE_PATH_BATCH_SIZE, filter::NixPathInfoItem},
     options::SigningKeyArgs,
     receipt::{content, official_signature},
+    registry::Access,
+    server::error::{build_error, proxy_error},
 };
 
 mod capture;
@@ -293,6 +290,7 @@ fn save_observation(path: &Path, value: &impl Serialize) {
 
 pub(super) async fn start(
     plan: Prepared,
+    writer: Access<Upload>,
     dir: &Path,
     state: &AppState,
     signing_key_stdin: bool,
@@ -327,7 +325,7 @@ pub(super) async fn start(
             .map(|key| key.path().into())
             .or(signing_key_file),
     };
-    let uploader = Uploader::new(identity, state, &signing, ctx, system, input)
+    let uploader = Uploader::new(identity, state, writer, &signing, ctx, system, input)
         .await
         .attach()?;
     drop(secret);
@@ -642,16 +640,16 @@ mod tests {
     use std::{collections::HashSet, task::Poll};
 
     use futures_util::{poll, stream::iter};
+    use nixcache_core::StorePath;
     use tokio::{pin, sync::mpsc::channel};
 
     use super::{AuthorizedOutput, NixPathInfoItem, Notification, next_notice, save_observation};
-
     use crate::nix::filter::NixPathInfoFields;
-    use nixcache_core::StorePath;
 
     #[test]
     fn observation_failure_preserves_first_report_and_allows_later_reports() {
         use std::fs::read;
+
         use tempfile::tempdir;
 
         let dir = tempdir().unwrap();

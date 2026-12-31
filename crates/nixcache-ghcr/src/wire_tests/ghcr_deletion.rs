@@ -1,9 +1,9 @@
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
-use nixcache_ghcr::RegistryCredentials;
-use nixcache_ghcr::backend::ghcr::Operation;
-use nixcache_ghcr::{
-    GitHubPackagesClient, MockResponse, MockRouterTransport, OciClient, OciError, VersionId,
+
+use crate::{
+    GitHubPackagesClient, MockResponse, MockRouterTransport, OciClient, OciError,
+    RegistryCredentials, VersionId, backend::ghcr::Operation,
 };
 
 #[tokio::test]
@@ -277,7 +277,7 @@ fn version_identity_requires_a_positive_number_on_every_input_path() {
 
 #[tokio::test]
 async fn partial_versions_never_authorize_retention() {
-    use nixcache_ghcr::ContentDigest;
+    use crate::ContentDigest;
     const SCOPE: &str = "/orgs/team/packages/container/project%2Fnix-cache";
     let digest = ContentDigest::from_bytes(b"manifest");
     for raw in [

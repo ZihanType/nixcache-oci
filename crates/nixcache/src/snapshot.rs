@@ -1,9 +1,4 @@
 //! 冻结后的验收来源是经过附件认证、原生产清单摘要和逐路径签名核对的原始回执。
-use crate::workflow::workflow_error;
-use error2::prelude::*;
-use nixcache_core::PublicKey;
-use nixcache_core::cli_result;
-use nixcache_core::signature::fingerprint;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
@@ -11,24 +6,25 @@ use std::{
     time::Instant,
 };
 
+use error2::prelude::*;
+use nixcache_core::{PublicKey, cli_result, signature::fingerprint};
+
 #[cfg(feature = "test-ghcr")]
 use crate::fixtures;
+use crate::workflow::workflow_error;
 
 pub(crate) mod archives;
 pub(crate) mod cache;
 mod checks;
 mod repair;
 
-use crate::workflow::WorkflowError;
 use clap::{Subcommand, ValueEnum};
-
 #[cfg(test)]
 use nixcache_core::json::from_slice;
-
 use nixcache_core::{
     BuildRound, FrozenAt, NarInfo, Repository, RunAttempt, RunId, SnapshotId, StoreHash, SystemArch,
 };
-use nixcache_ghcr::create_tokio_reqwest_client;
+use nixcache_ghcr::roles::{ReadOnly, Repair};
 use serde::{Deserialize, Serialize};
 use serde_json::{to_string, to_vec};
 use time::{Duration, UtcDateTime};
@@ -41,10 +37,12 @@ use crate::{
     artifact::{Purpose, Run, open_round, seal_diagnostic},
     init::check_private_package,
     inputs::Inputs,
-    options::{AuthTokenArgs, OciTargetArgs},
+    options::AuthTokenArgs,
     production::{Prepared, Production},
     receipt::{Submission, check_content, check_entry, content, official_signature},
+    registry::Access,
     round::restore_snapshot,
+    workflow::WorkflowError,
 };
 
 type Result<T> = result::Result<T, WorkflowError>;
@@ -171,9 +169,10 @@ struct Timing {
     manifest_checks: usize,
 }
 
-use crate::workflow::{Causes, Failure};
 pub use checks::Evidence;
 pub use repair::RepairFailures;
+
+use crate::workflow::{Causes, Failure};
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
@@ -261,9 +260,11 @@ impl Snapshot {
     pub(crate) fn submissions(&self) -> &[Submission] {
         &self.acceptance.submissions
     }
+
     pub(crate) fn prepared(&self) -> &Prepared {
         &self.acceptance.prepared
     }
+
     pub(crate) fn key(&self) -> &PublicKey {
         &self.key
     }
@@ -458,24 +459,7 @@ impl Snapshot {
         Ok(())
     }
 
-    async fn verify(
-        mut self,
-        session: &Run<'_>,
-        auth: AuthTokenArgs,
-        start: Instant,
-    ) -> Result<Stats> {
-        let target =
-            OciTargetArgs::from_target(session.target.as_ref()).context(workflow_error::Cli2)?;
-        let (repo, registry, credentials) =
-            target.authenticated(&auth).context(workflow_error::Cli2)?;
-        let oci = create_tokio_reqwest_client(
-            &registry,
-            &repo,
-            credentials,
-            false,
-            session.inputs.transport(),
-        )
-        .context(workflow_error::Oci2)?;
+    async fn verify(mut self, oci: ReadOnly, start: Instant) -> Result<Stats> {
         check_private_package(&oci)
             .await
             .context(workflow_error::Builder2)?;
@@ -548,23 +532,46 @@ async fn restore(session: &Run<'_>, input: &Path, round: BuildRound) -> Result<S
     .attach()
 }
 
-async fn execute(operation: Operation, session: &Run<'_>) -> Result<()> {
+pub(crate) enum Job {
+    Verify {
+        oci: ReadOnly,
+        input: PathBuf,
+        round: BuildRound,
+        diagnostics: Option<PathBuf>,
+    },
+    Repair {
+        oci: Access<Repair>,
+        input: PathBuf,
+        diagnostics: PathBuf,
+        source_run: RunId,
+        source_attempt: RunAttempt,
+        claim_retry: bool,
+    },
+    Retries(ReadOnly),
+    RepairRecovered(Access<Repair>),
+    Restore {
+        input: PathBuf,
+        round: BuildRound,
+    },
+}
+
+async fn execute(operation: Job, session: &Run<'_>) -> Result<()> {
     match operation {
-        Operation::Verify {
-            input, round, auth, ..
+        Job::Verify {
+            input, round, oci, ..
         } => {
             let start = Instant::now();
             let snapshot = restore(session, &input, round).await.attach()?;
-            let stats = snapshot.verify(session, auth, start).await.attach()?;
+            let stats = snapshot.verify(oci, start).await.attach()?;
             cli_result!("{}", to_string(&stats).context(workflow_error::Encode2)?);
         }
-        Operation::Repair {
+        Job::Repair {
             input,
             diagnostics,
             source_run,
             source_attempt,
             claim_retry,
-            auth,
+            oci,
         } => {
             repair::confirm(
                 session,
@@ -573,14 +580,14 @@ async fn execute(operation: Operation, session: &Run<'_>) -> Result<()> {
                 source_run,
                 source_attempt,
                 claim_retry,
-                auth,
+                oci,
             )
             .await
             .attach()?;
         }
-        Operation::Retries { auth } => repair::retries(session, auth).await.attach()?,
-        Operation::RepairRecovered { auth } => repair::recovered(session, auth).await.attach()?,
-        Operation::Restore { input, round } => {
+        Job::Retries(oci) => repair::retries(session, oci).await.attach()?,
+        Job::RepairRecovered(oci) => repair::recovered(session, oci).await.attach()?,
+        Job::Restore { input, round } => {
             let snapshot = restore(session, &input, round).await.attach()?;
             cli_result!(
                 "{}",
@@ -591,17 +598,14 @@ async fn execute(operation: Operation, session: &Run<'_>) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(operation: Operation, ctx: &Inputs, repo: Repository) -> Result<()> {
+pub(crate) async fn run(operation: Job, ctx: &Inputs, repo: Repository) -> Result<()> {
     let session = &Run::new(ctx, Some(repo), None).context(workflow_error::Artifact2)?;
-    if !matches!(
-        operation,
-        Operation::Retries { .. } | Operation::RepairRecovered { .. }
-    ) {
+    if !matches!(operation, Job::Retries(_) | Job::RepairRecovered(_)) {
         session.key().context(workflow_error::Artifact2)?;
     }
     ctx.public_key().context(workflow_error::Cli2)?;
     let diagnostics = match &operation {
-        Operation::Verify { diagnostics, .. } => diagnostics.clone(),
+        Job::Verify { diagnostics, .. } => diagnostics.clone(),
         _ => None,
     };
     if let Err(error) = execute(operation, session).await.attach() {

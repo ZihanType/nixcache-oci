@@ -1,7 +1,4 @@
 //! 验收诊断只决定复核范围。用原快照和当前生产索引双重核对写入依据。
-use crate::workflow::workflow_error;
-use error2::prelude::*;
-use nixcache_core::cli_result;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -10,27 +7,28 @@ use std::{
     sync::Arc,
 };
 
-use nixcache_core::json::from_slice;
+use error2::prelude::*;
 use nixcache_core::{
-    IndexEntry, PublicKey, RunAttempt, RunId, StoreHash, UploadLedgerDraft,
+    IndexEntry, PublicKey, RunAttempt, RunId, StoreHash, cli_result,
+    json::from_slice,
     retention::{Isolation, Retry},
 };
-use nixcache_ghcr::{OciClient, ReqwestTransport};
+use nixcache_ghcr::{OciClient, ReqwestTransport, roles::Repair};
 use serde::{Serialize, Serializer};
 use serde_json::to_string;
 
 use super::{
-    AuthTokenArgs, Diagnostic, ManagedArchive, OciTargetArgs, Result, Run, WorkflowError,
-    archives::verify_uploaded,
+    Diagnostic, ManagedArchive, Result, Run, WorkflowError,
     checks::{Head, Manifest, Status::*, download_status},
-    create_tokio_reqwest_client,
 };
 use crate::{
     BuilderError,
     artifact::{RepairSource, open_repair},
     init::check_scheduling,
-    production::{Production, ProductionDraft, Staged, publication_time},
+    production::{Changes, Pending, Production, publication_time},
+    registry::{Access, VerifiedBody},
     round::restore_snapshot,
+    workflow::workflow_error,
 };
 
 #[derive(Default, Serialize)]
@@ -46,28 +44,9 @@ struct Summary {
 
 type Registry = OciClient<ReqwestTransport>;
 
-async fn connect(session: &Run<'_>, auth: AuthTokenArgs, write: bool) -> Result<Registry> {
-    let target =
-        OciTargetArgs::from_target(session.target.as_ref()).context(workflow_error::Cli2)?;
-    let (repo, registry, credentials) =
-        target.authenticated(&auth).context(workflow_error::Cli2)?;
-    let oci = create_tokio_reqwest_client(
-        &registry,
-        &repo,
-        credentials,
-        write,
-        session.inputs.transport(),
-    )
-    .context(workflow_error::Oci2)?;
-    check_scheduling(&oci)
-        .await
-        .context(workflow_error::Builder2)?;
-    Ok(oci)
-}
-
-async fn stage(oci: &Registry, production: ProductionDraft) -> Result<Staged> {
+async fn stage(oci: &Access<Repair>, production: Changes<Repair>) -> Result<Pending<'_, Repair>> {
     production
-        .stage(oci, HashSet::new(), publication_time())
+        .stage_repair(oci)
         .await
         .context(workflow_error::Builder2)
 }
@@ -97,8 +76,8 @@ enum ReviewError {
 
 #[must_use]
 #[derive(Debug, Clone)]
-enum Reviewed {
-    Present,
+enum Reviewed<B = ()> {
+    Present(B),
     Missing,
     Conflict,
     Uncertain(Arc<ReviewError>),
@@ -131,7 +110,7 @@ impl fmt::Display for RepairFailures {
             )?;
             match &failure.body {
                 Reviewed::Uncertain(error) => writeln!(f, "{}", error.backtrace().error_message())?,
-                Reviewed::Present => writeln!(f, "存在")?,
+                Reviewed::Present(()) => writeln!(f, "存在")?,
                 Reviewed::Missing => writeln!(f, "缺失")?,
                 Reviewed::Conflict => writeln!(f, "冲突")?,
             }
@@ -140,15 +119,19 @@ impl fmt::Display for RepairFailures {
     }
 }
 
-async fn inspect(oci: &Registry, entry: &IndexEntry, expected: &ManagedArchive) -> Reviewed {
+async fn inspect<'a>(
+    oci: &'a Access<Repair>,
+    entry: &IndexEntry,
+    expected: &ManagedArchive,
+) -> Reviewed<VerifiedBody<'a, Repair>> {
     let head = expected.observe_blob(oci).await;
     let status = expected.head_status(&head);
     if matches!(status, Some(Authentication | Timeout | Transient)) {
         return Reviewed::Uncertain(Arc::new(review_error::Head2 { value: head }.build()));
     }
-    let body = verify_uploaded(oci, entry).await.attach();
+    let body = oci.verify_existing(entry).await.attach();
     match (status, body) {
-        (None, Ok(_)) => Reviewed::Present,
+        (None, Ok(body)) => Reviewed::Present(body),
         (None | Some(Conflict), Err(error)) if download_status(&error) == Conflict => {
             Reviewed::Conflict
         }
@@ -157,7 +140,11 @@ async fn inspect(oci: &Registry, entry: &IndexEntry, expected: &ManagedArchive) 
             Reviewed::Uncertain(Arc::new(source.context(review_error::Read2 { head })))
         }
         (Some(_), Ok(actual)) => Reviewed::Uncertain(Arc::new(
-            review_error::UnexpectedBody2 { head, actual }.build(),
+            review_error::UnexpectedBody2 {
+                head,
+                actual: actual.bytes(),
+            }
+            .build(),
         )),
     }
 }
@@ -169,7 +156,7 @@ pub(super) async fn confirm(
     run: RunId,
     attempt: RunAttempt,
     claim_retry: bool,
-    auth: AuthTokenArgs,
+    oci: Access<Repair>,
 ) -> Result<()> {
     let Diagnostic::Archives { evidence, .. } = from_slice(
         &open_repair(session, diagnostics, run, RepairSource::Diagnostic(attempt))
@@ -202,7 +189,9 @@ pub(super) async fn confirm(
     {
         return workflow_error::DiagnosticScope2.fail();
     }
-    let oci = connect(session, auth, true).await.attach()?;
+    check_scheduling(&oci)
+        .await
+        .context(workflow_error::Builder2)?;
     let key = &snapshot.key;
     let frozen = Production::load(&oci, key, Some(snapshot.prepared().digest()))
         .await
@@ -211,7 +200,7 @@ pub(super) async fn confirm(
     let mut current = Production::load(&oci, key, None)
         .await
         .context(workflow_error::Builder2)?
-        .into_draft();
+        .into_repair();
     let mut summary = Summary::default();
     let token = identity.digest();
     let ticket = Retry::try_new(run, identity.round(), attempt, identity.frozen_at())
@@ -258,7 +247,12 @@ pub(super) async fn confirm(
         let body = if let Some(review) = bodies.get(&entry.nar_digest) {
             Reviewed::clone(review)
         } else {
-            let review = inspect(&oci, entry, expected).await;
+            let review = match inspect(&oci, entry, expected).await {
+                Reviewed::Present(_) => Reviewed::Present(()),
+                Reviewed::Missing => Reviewed::Missing,
+                Reviewed::Conflict => Reviewed::Conflict,
+                Reviewed::Uncertain(e) => Reviewed::Uncertain(e),
+            };
             bodies.insert(entry.nar_digest.clone(), review.clone());
             review
         };
@@ -278,7 +272,7 @@ pub(super) async fn confirm(
         }
         if claim_retry {
             if current.is_isolated(hash)
-                || !matches!(body, Reviewed::Present)
+                || !matches!(body, Reviewed::Present(()))
                 || manifest.status().is_some()
             {
                 summary.skipped = summary
@@ -289,22 +283,24 @@ pub(super) async fn confirm(
             continue;
         }
         if matches!(body, Reviewed::Missing | Reviewed::Conflict) && fault.check_body() {
-            for (other, _) in current
+            let shared = current
                 .entries
                 .iter()
                 .filter(|(_, e)| e.nar_digest == entry.nar_digest)
-            {
-                isolate(&mut current.ledger, other, Isolation::Archive);
+                .map(|(hash, _)| hash.clone())
+                .collect::<Vec<_>>();
+            for other in shared {
+                current.isolate(&other, Isolation::Archive);
             }
-        } else if matches!(body, Reviewed::Present)
+        } else if matches!(body, Reviewed::Present(()))
             && matches!(manifest.status(), Some(Missing | Conflict))
             && fault.check_manifest()
         {
-            isolate(&mut current.ledger, hash, Isolation::Manifest);
+            current.isolate(hash, Isolation::Manifest);
             if manifest.status() == Some(Missing) {
                 affected.insert(hash.clone());
             }
-        } else if matches!(body, Reviewed::Present) && manifest.status().is_none() {
+        } else if matches!(body, Reviewed::Present(())) && manifest.status().is_none() {
             affected.insert(hash.clone());
         } else {
             summary.uncertain.push(RecheckFailure {
@@ -318,11 +314,11 @@ pub(super) async fn confirm(
     if claim_retry {
         if summary.skipped == 0 && summary.uncertain.is_empty() && ticket.active(publication_time())
         {
-            current.ledger.retries.insert(token.clone(), ticket.claim());
+            current.claim(token.clone(), ticket);
             stage(&oci, current)
                 .await
                 .attach()?
-                .commit(&oci)
+                .commit()
                 .await
                 .context(workflow_error::Builder2)?;
             summary.retry = true;
@@ -333,22 +329,16 @@ pub(super) async fn confirm(
     let outcome = async {
         if old != current.ledger.isolated {
             // 不重复登记已经领取过的轮次。重跑产生的新失败不授予第二次自动调度。
-            current
-                .ledger
-                .retries
-                .entry(token.clone())
-                .or_insert(ticket);
+            current.register(token.clone(), ticket);
             summary.isolated = current.ledger.isolated.len().saturating_sub(old.len());
             let staged = stage(&oci, current).await.attach()?;
-            staged
-                .commit(&oci)
-                .await
-                .context(workflow_error::Builder2)?;
+            let expected = staged.digest().clone();
+            staged.commit().await.context(workflow_error::Builder2)?;
             current = Production::load(&oci, key, None)
                 .await
                 .context(workflow_error::Builder2)?
-                .into_draft();
-            if current.digest() != staged.digest() {
+                .into_repair();
+            if current.digest() != &expected {
                 return workflow_error::ProductionChanged2.fail();
             }
         }
@@ -359,16 +349,6 @@ pub(super) async fn confirm(
     .await
     .attach();
     summary.finish(outcome).attach()
-}
-
-fn isolate(ledger: &mut UploadLedgerDraft, hash: &StoreHash, cause: Isolation) {
-    // 上一次修复可能尚未参与发布。再次隔离后要等下一次修复，不能沿用旧的待验标记。
-    ledger.repaired.remove(hash);
-    // 正文故障覆盖清单故障。已有的内容冲突或依赖缺失仍须分别处理。
-    let active = ledger.isolated.entry(hash.clone()).or_insert(cause);
-    if *active == Isolation::Manifest && cause == Isolation::Archive {
-        *active = cause;
-    }
 }
 
 impl Summary {
@@ -388,9 +368,9 @@ impl Summary {
 }
 
 async fn release(
-    oci: &Registry,
+    oci: &Access<Repair>,
     key: &PublicKey,
-    mut current: ProductionDraft,
+    mut current: Changes<Repair>,
     affected: HashSet<StoreHash>,
     summary: &mut Summary,
 ) -> Result<()> {
@@ -403,52 +383,49 @@ async fn release(
         }
         let entry = &current.entries[&hash];
         let expected = ManagedArchive::try_from(entry.as_ref()).attach()?;
-        match inspect(oci, entry, &expected).await {
-            Reviewed::Present => {}
+        let proof = match inspect(oci, entry, &expected).await {
+            Reviewed::Present(proof) => proof,
             Reviewed::Missing | Reviewed::Conflict => continue,
-            body @ Reviewed::Uncertain(_) => {
+            Reviewed::Uncertain(error) => {
                 summary.uncertain.push(RecheckFailure {
                     hash,
                     expected,
                     manifest: None,
-                    body,
+                    body: Reviewed::Uncertain(error),
                 });
                 continue;
             }
-        }
+        };
         summary.restored = summary
             .restored
             .checked_add(usize::from(
-                oci.paths()
-                    .restore(entry, key)
+                proof
+                    .restore_path(key)
                     .await
                     .context(workflow_error::Oci2)?,
             ))
             .context(workflow_error::StatisticsOverflow2)?;
-        current.ledger.isolated.remove(&hash);
-        current.ledger.repaired.insert(hash);
+        current.release(hash);
         summary.released = summary
             .released
             .checked_add(1)
             .context(workflow_error::StatisticsOverflow2)?;
     }
     if summary.released > 0 {
-        current
-            .verify_releases(oci)
-            .await
-            .context(workflow_error::Builder2)?;
         stage(oci, current)
             .await
             .attach()?
-            .commit(oci)
+            .commit()
             .await
             .context(workflow_error::Builder2)?;
     }
     Ok(())
 }
 
-pub(super) async fn recovered(session: &Run<'_>, auth: AuthTokenArgs) -> Result<()> {
-    let oci = connect(session, auth, true).await.attach()?;
+pub(super) async fn recovered(session: &Run<'_>, oci: Access<Repair>) -> Result<()> {
+    check_scheduling(&oci)
+        .await
+        .context(workflow_error::Builder2)?;
     let key = session
         .inputs
         .public_key()
@@ -459,14 +436,17 @@ pub(super) async fn recovered(session: &Run<'_>, auth: AuthTokenArgs) -> Result<
         .context(workflow_error::Builder2)?;
     let mut summary = Summary::default();
     let affected = current.ledger.isolated.keys().cloned().collect();
-    let outcome = release(&oci, &key, current.into_draft(), affected, &mut summary)
+    let outcome = release(&oci, &key, current.into_repair(), affected, &mut summary)
         .await
         .attach();
     summary.finish(outcome).attach()
 }
 
-pub(super) async fn retries(session: &Run<'_>, auth: AuthTokenArgs) -> Result<()> {
-    let oci = connect(session, auth, false).await.attach()?;
+pub(super) async fn retries(session: &Run<'_>, oci: Registry) -> Result<()> {
+    check_scheduling(&oci)
+        .await
+        .context(workflow_error::Builder2)?;
+
     let key = session
         .inputs
         .public_key()
@@ -503,6 +483,7 @@ mod tests {
     use time::UtcDateTime;
 
     use super::*;
+    use crate::production::isolate;
 
     #[test]
     fn isolating_a_repaired_path_again_preserves_unrelated_repairs() {

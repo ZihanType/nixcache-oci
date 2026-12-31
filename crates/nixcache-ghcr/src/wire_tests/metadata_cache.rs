@@ -1,6 +1,4 @@
 // 从 OCI 读取接口验证跨进程副本、完整性回源及实时入口，避免只测试缓存文件本身。
-use nixcache_core::widen;
-use nixcache_ghcr::{OciTag, RegistryCredentials};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -11,10 +9,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use nixcache_ghcr::{
-    CacheLayerMediaType, ContentDigest, DescriptorMediaType as Media, OciClient, OciDescriptor,
-    OciError, OciReadLimits, OciTransport, ReqwestTransport, TransportError, build_image_index,
-};
+use nixcache_core::widen;
 use serde_json::to_vec;
 use tempfile::tempdir;
 use tokio::{
@@ -24,6 +19,12 @@ use tokio::{
 use wiremock::{
     Mock, MockServer, Request, ResponseTemplate,
     matchers::{method, path_regex},
+};
+
+use crate::{
+    CacheLayerMediaType, ContentDigest, DescriptorMediaType as Media, OciClient, OciDescriptor,
+    OciError, OciReadLimits, OciTag, OciTransport, RegistryCredentials, ReqwestTransport,
+    TransportError, build_image_index,
 };
 
 fn client(server: &MockServer, directory: &Path, repo: &str) -> OciClient<ReqwestTransport> {

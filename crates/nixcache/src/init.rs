@@ -1,19 +1,22 @@
 //! 唯一建包入口。只在核实私有空包之后提交第一份全局生产索引和账本。
-use crate::error::builder_error;
-use crate::validation::initialization_error;
-use error2::prelude::*;
-use nixcache_core::cli_result;
 use std::time::Duration;
 
-use nixcache_core::{CacheIndexRoot, Repository, UploadLedger};
+use error2::prelude::*;
+use nixcache_core::{CacheIndexRoot, Repository, UploadLedger, cli_result};
 use nixcache_ghcr::{
-    INDEX_TAG, OciClient, OciTransport, RegistryCredentials, Visibility,
-    create_tokio_reqwest_client, manifest::INITIAL_MARKER as MARKER,
+    INDEX_TAG, OciClient, OciTransport, PreparedIndex, Visibility,
+    manifest::INITIAL_MARKER as MARKER, roles::Init,
 };
 use time::UtcDateTime;
 use tokio::time::sleep;
 
-use crate::{error::BuilderError, inputs::Inputs, production::read_contents};
+use crate::{
+    error::{BuilderError, builder_error},
+    inputs::Inputs,
+    production::read_contents,
+    registry::Access,
+    validation::initialization_error,
+};
 
 // GHCR 新建的包可能稍后才在 Packages API 可见。立即查询一次，再指数退避。
 const VISIBILITY_DELAYS_SECS: [u64; 4] = [0, 1, 2, 4];
@@ -114,14 +117,17 @@ async fn check_anonymous<T: OciTransport + Clone>(oci: &OciClient<T>) -> Result<
     Ok(())
 }
 
-pub async fn initialize_cache(
-    registry: &str,
-    repo: &Repository,
-    credentials: RegistryCredentials,
-    ctx: &Inputs,
-) -> Result<(), BuilderError> {
-    let oci = create_tokio_reqwest_client(registry, repo, credentials, true, ctx.transport())
-        .context(builder_error::Oci2)?;
+#[must_use]
+pub(crate) struct EmptyIndex(PreparedIndex);
+
+impl EmptyIndex {
+    pub(crate) fn index(&self) -> &PreparedIndex {
+        &self.0
+    }
+}
+
+pub(crate) async fn initialize_cache(oci: Access<Init>, ctx: &Inputs) -> Result<(), BuilderError> {
+    let repo = oci.repo();
     let api = oci.github().context(builder_error::Oci2)?;
     let manifests = oci.manifests();
     let mut visibility = api.visibility().await.context(builder_error::Oci2)?;
@@ -143,10 +149,7 @@ pub async fn initialize_cache(
                     .context(builder_error::Initialization2));
             }
         }
-        manifests
-            .write_initial_marker()
-            .await
-            .context(builder_error::Oci2)?;
+        oci.marker().await.context(builder_error::Oci2)?;
         for delay in VISIBILITY_DELAYS_SECS {
             sleep(Duration::from_secs(delay)).await;
             visibility = api.visibility().await.context(builder_error::Oci2)?;
@@ -220,8 +223,7 @@ pub async fn initialize_cache(
             .context(builder_error::Initialization2));
     }
     let ledger = oci
-        .retention()
-        .write_ledger(
+        .ledger(
             &UploadLedger::for_repository(
                 oci.repo().clone(),
                 oci.authority().into(),
@@ -233,11 +235,15 @@ pub async fn initialize_cache(
         .context(builder_error::Oci2)?;
     let root = CacheIndexRoot::for_repository(oci.repo().clone(), oci.authority())
         .context(builder_error::Core2)?;
-    let body = indexes
-        .prepare(&root, &ledger, UtcDateTime::now())
+    let body = oci
+        .root(&root, &ledger, UtcDateTime::now())
         .await
         .context(builder_error::Oci2)?;
-    if !indexes.create(&body).await.context(builder_error::Oci2)? {
+    if !oci
+        .initialize(EmptyIndex(body))
+        .await
+        .context(builder_error::Oci2)?
+    {
         return Err(initialization_error::Concurrent2
             .build()
             .context(builder_error::Initialization2));

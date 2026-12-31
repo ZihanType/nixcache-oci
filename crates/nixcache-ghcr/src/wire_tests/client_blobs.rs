@@ -1,20 +1,17 @@
+use std::io::{Error as IoError, ErrorKind};
+
 use bytes::Bytes;
 use error2::prelude::*;
 use futures_util::StreamExt;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use nixcache_core::widen;
-use nixcache_ghcr::error::transport_error;
-use nixcache_ghcr::{
+
+use crate::{
     ContentDigest, HashingStream, MockResponse, MockRouterTransport, OciClient, OciError,
-    OciReadLimits, StreamHashStatus, TransportError,
-};
-use nixcache_ghcr::{
-    RegistryCredentials,
-    error::{DescriptorError, DigestHeaderError},
+    OciReadLimits, RegistryCredentials, StreamHashStatus, TransportError,
+    error::{DescriptorError, DigestHeaderError, transport_error},
     range::RangeError,
 };
-use std::io::Error as IoError;
-use std::io::ErrorKind;
 
 #[tokio::test]
 async fn ghcr_upload_uses_two_step_put_and_reuses_existing_blob() {
@@ -402,7 +399,7 @@ async fn unreadable_header_invalid_digest_and_wrong_digest_are_distinct_at_strea
 
 #[tokio::test]
 async fn rejected_upload_locations_do_not_send_a_put() {
-    use nixcache_ghcr::error::UploadLocationError;
+    use crate::error::UploadLocationError;
     let transport = MockRouterTransport::default();
     let oci = OciClient::with_transport(
         "ghcr.io",

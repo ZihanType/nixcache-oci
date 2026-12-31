@@ -1,21 +1,18 @@
-use crate::error::DeletionError;
-use crate::error::deletion_error;
-use crate::error::oci_error;
-use error2::prelude::*;
-use nixcache_core::json::json_error;
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
+use error2::prelude::*;
+use nixcache_core::json::json_error;
 use serde::Serialize;
 use serde_json::to_vec;
 
 use super::OciClient;
-use crate::{ContentDigest, OciTag};
 use crate::{
+    ContentDigest, OciTag,
     backend::{
         GHCR_HOST, GitHubPackagesClient,
         ghcr::{PACKAGE_SUFFIX, PAGE_SIZE, PackageId, PackageOwner, VersionId, Visibility},
     },
-    error::OciError,
+    error::{DeletionError, OciError, deletion_error, oci_error},
     manifest::INITIAL_MARKER,
     transport::OciTransport,
 };
@@ -27,6 +24,7 @@ pub struct DeletionConfirmation(ContentDigest);
 
 impl FromStr for DeletionConfirmation {
     type Err = DeletionError;
+
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         ContentDigest::parse(raw)
             .attach()
@@ -60,18 +58,23 @@ impl PackageDeletionPreview {
     pub fn target(&self) -> &str {
         &self.target
     }
+
     pub fn visibility(&self) -> Visibility {
         self.visibility
     }
+
     pub fn versions(&self) -> usize {
         self.versions
     }
+
     pub fn untagged_versions(&self) -> usize {
         self.untagged_versions
     }
+
     pub fn tags(&self) -> usize {
         self.tags
     }
+
     pub fn confirmation(&self) -> Option<&DeletionConfirmation> {
         self.confirmation.as_ref()
     }
@@ -169,7 +172,8 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
         })
     }
 
-    pub async fn delete_tag(&self, tag: &OciTag) -> Result<(), OciError> {
+    #[cfg(test)]
+    pub(crate) async fn delete_tag(&self, tag: &OciTag) -> Result<(), OciError> {
         self.client
             .github()
             .attach()?
@@ -179,7 +183,7 @@ impl<'a, T: OciTransport + Clone> DeletionClient<'a, T> {
     }
 
     /// 返回是否提交了整包删除。空包不生成确认值，也不发送 DELETE。
-    pub async fn delete_entire_package(
+    pub(crate) async fn delete_entire_package(
         &self,
         confirmation: &DeletionConfirmation,
     ) -> Result<bool, OciError> {

@@ -1,15 +1,11 @@
 //! 受控清单只描述一条私有路径。根据同一份 narinfo 重建清单，可离线核对索引中的身份。
-use crate::error::descriptor_error;
-use crate::error::oci_error;
-use error2::prelude::*;
-use nixcache_core::error::core_error;
-use nixcache_core::widen;
 use std::{collections::BTreeSet, slice::from_ref};
 
-use nixcache_core::json::from_str;
+use error2::prelude::*;
 use nixcache_core::{
     IndexEntry, IndexEntryFields, NarDigest, NarInfo, NixSignature, PathManifest, PublicKey,
-    StoreHash, StorePath, Timestamp, metadata::verified_content, signature::verify_signature,
+    StoreHash, StorePath, Timestamp, error::core_error, json::from_str, metadata::verified_content,
+    signature::verify_signature, widen,
 };
 use serde::Deserialize;
 use time::UtcDateTime;
@@ -22,6 +18,7 @@ use super::{
 use crate::{
     ContentDigest, DescriptorMediaType as Media, OciError, OciImageManifest, OciTag, OciTransport,
     backend::ghcr::PACKAGE_SUFFIX,
+    error::{descriptor_error, oci_error},
 };
 
 pub const PATH_PREFIX: &str = "nixcache-path-";
@@ -350,7 +347,11 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
     }
 
     /// 仅复用已验签的原始绑定重建同一清单；调用方须先下载并核验正文。
-    pub async fn restore(&self, entry: &IndexEntry, key: &PublicKey) -> Result<bool, OciError> {
+    pub(crate) async fn restore(
+        &self,
+        entry: &IndexEntry,
+        key: &PublicKey,
+    ) -> Result<bool, OciError> {
         let hash = self.verify(entry, key).attach()?;
         let proof = entry
             .manifest
@@ -376,7 +377,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
     }
 
     /// 只允许受信上传者在核实正文后签署路径清单。标签冲突时回读，禁止覆盖。
-    pub async fn publish(
+    pub(crate) async fn publish(
         &self,
         entry: &mut IndexEntry,
         key: &PublicKey,

@@ -11,7 +11,7 @@ use std::{
 };
 
 use futures_util::{Stream, StreamExt, TryStreamExt};
-use nixcache_ghcr::{MetadataCacheStats, OciTransport};
+use nixcache_ghcr::{MetadataCacheStats, OciClient, ReqwestTransport};
 use serde::Serialize;
 use serde_json::to_string;
 use tokio::time::{MissedTickBehavior, interval};
@@ -98,8 +98,8 @@ impl Progress {
         }
     }
 
-    pub(crate) fn with_transport<T: OciTransport + Send + Sync>(mut self, transport: T) -> Self {
-        self.sample = Some(Box::new(move || transport.metadata_cache_stats()));
+    pub(crate) fn with_reader(mut self, reader: OciClient<ReqwestTransport>) -> Self {
+        self.sample = Some(Box::new(move || reader.metadata_cache_stats()));
         self
     }
 

@@ -1,15 +1,12 @@
-use crate::error::DescriptorError;
-use crate::error::descriptor_error;
-use crate::error::oci_error;
+use std::collections::BTreeMap;
+
 use error2::prelude::*;
 use futures_util::{StreamExt, TryStreamExt, stream};
-use nixcache_core::error::core_error;
-use nixcache_core::widen;
-use std::collections::BTreeMap;
+use nixcache_core::{
+    CacheIndexRoot, ShardBlobDigest, ShardDataPayload, ShardDescriptor, error::core_error,
+    json::from_str, timestamp, widen,
+};
 use time::UtcDateTime;
-
-use nixcache_core::{CacheIndexRoot, ShardBlobDigest, ShardDataPayload, ShardDescriptor};
-use nixcache_core::{json::from_str, timestamp};
 
 use super::{
     OciClient, UploadedLedger,
@@ -19,7 +16,7 @@ use super::{
 use crate::{
     DescriptorMediaType as Media, ManifestReference, NUM_SHARDS, OciTag,
     codec::IndexCodec,
-    error::OciError,
+    error::{DescriptorError, OciError, descriptor_error, oci_error},
     integrity::ContentDigest,
     manifest::{
         CacheLayerMediaType, EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, OciDescriptor,
@@ -55,12 +52,15 @@ impl PreparedIndex {
     pub fn manifest(&self) -> &OciImageManifest {
         self.upload.image()
     }
+
     pub fn body(&self) -> &str {
         self.upload.raw().body()
     }
+
     pub fn digest(&self) -> &ContentDigest {
         self.upload.raw().digest()
     }
+
     pub fn created(&self) -> UtcDateTime {
         self.created
     }
@@ -232,7 +232,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
     ///     index.prepare(root, layer, UtcDateTime::now()).await.unwrap();
     /// }
     /// ~~~
-    pub async fn prepare(
+    pub(crate) async fn prepare(
         &self,
         root: &CacheIndexRoot,
         ledger: &UploadedLedger,
@@ -273,7 +273,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
     }
 
     /// 纯续期保留原始根和分片描述符，避免编码或压缩实现的变更导致重写。
-    pub fn renew(
+    pub(crate) fn renew(
         &self,
         original: &OciImageManifest,
         ledger: &UploadedLedger,
@@ -372,7 +372,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
     ///     index.commit_prepared("{}").await.unwrap();
     /// }
     /// ~~~
-    pub async fn commit_prepared(&self, prepared: &PreparedIndex) -> Result<(), OciError> {
+    pub(crate) async fn commit_prepared(&self, prepared: &PreparedIndex) -> Result<(), OciError> {
         self.ready(prepared).await.attach()?;
         let manifests = self.client.manifests();
         manifests.put(&INDEX_TAG, &prepared.upload).await.attach()?;
@@ -383,7 +383,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
     }
 
     /// 首次提交只允许创建标签，后续提交允许替换。两者使用相同的回读校验。
-    pub async fn create(&self, prepared: &PreparedIndex) -> Result<bool, OciError> {
+    pub(crate) async fn create(&self, prepared: &PreparedIndex) -> Result<bool, OciError> {
         self.ready(prepared).await.attach()?;
         let manifests = self.client.manifests();
         if !manifests
@@ -453,7 +453,7 @@ impl<'a, T: OciTransport + Clone> IndexClient<'a, T> {
         Ok(payload)
     }
 
-    pub async fn push_shard_data(
+    pub(crate) async fn push_shard_data(
         &self,
         payload: &ShardDataPayload,
     ) -> Result<(ShardBlobDigest, u64, u64), OciError> {

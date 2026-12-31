@@ -1,49 +1,53 @@
-use crate::error::NixCommand;
-use crate::error::builder_error;
-use crate::error::compression_error;
-use crate::error::nix_exec_error;
-use crate::validation::export_error;
-use error2::prelude::*;
-use nixcache_core::error::core_error;
-use nixcache_core::widen;
-use nixcache_core::{diagnostic, runtime_debug, runtime_info};
-use nixcache_ghcr::error::transport_error;
 use std::{
     num::{NonZeroU64, NonZeroUsize},
     path::PathBuf,
     process::Stdio,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use async_compression::{Level, tokio::write::ZstdEncoder};
-use futures_util::{StreamExt, TryStreamExt, stream};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use bytes::Bytes;
+use error2::prelude::*;
+
+#[cfg(any(test, feature = "test-ghcr"))]
+use {
+    futures_util::{StreamExt, stream},
+    nixcache_core::runtime_debug,
+    std::time::Instant,
+};
+
 use nixcache_core::{
-    Compression, IndexEntry, IndexEntryFields, NarDigest, NarInfoFields, NarInfoMeta,
-    OriginMetadata, PublicKey, StoreHash, SystemArch, Timestamp,
+    Compression, IndexEntry, IndexEntryFields, NarDigest, NarInfoFields, NarInfoMeta, NixHash,
+    OriginMetadata, PublicKey, StoreHash, SystemArch, Timestamp, diagnostic, error::core_error,
+    retention::ManagedArchive, runtime_info, widen,
 };
 use nixcache_ghcr::{
-    BlobTransfer, OciClient, OciError, OciTransport, ReqwestTransport, TransportError,
+    BlobTransfer, OciClient, OciError, OciTransport, TransportError, client::ArchiveUpload,
+    roles::Upload,
 };
+use ring::digest::{Context, Digest, SHA256};
 use time::UtcDateTime;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, sink},
     process::Command,
 };
-use tokio_util::io::ReaderStream;
 
 use crate::{
     diagnostic::render,
-    error::{BuilderError, CompressionError},
+    error::{
+        BuilderError, CompressionError, NixCommand, builder_error, compression_error,
+        nix_exec_error,
+    },
     nix::{
         diagnostic::{Cause, Decision, Failures, Stage, Step},
         driver::parse_path_info_items_typed,
         filter::NixPathInfoItem,
         signing::PathSigner,
     },
-    receipt::{content, has_private_signature},
-    snapshot::archives::verify_uploaded,
-    validation::ExportError,
+    registry::Access,
+    validation::{ExportError, archive_error, export_error},
 };
 
 fn transient(error: &OciError) -> bool {
@@ -81,12 +85,26 @@ pub(crate) enum ExportPhase {
     Final,
 }
 
+fn compression_level() -> i32 {
+    // 生产使用 Zstd 默认级别。回环测试允许为同一 NAR 生成另一种压缩结果。
+    #[cfg(feature = "test-ghcr")]
+    {
+        use crate::fixtures;
+        if fixtures::get().test_fast_zstd {
+            return 1;
+        }
+    }
+    3
+}
+
 // 每条路径最多尝试三次。首次立即执行，两次重试分别等待两秒和四秒。
 // 后台留最后一次给收尾，发送记录也跨阶段保留，避免把响应丢失误报成免传。
 #[derive(Default)]
 pub(crate) struct ExportAttempts {
     used: usize,
     transfer: BlobTransfer,
+    // 只属于原路径。PUT 响应丢失或回读中断后，先确认远端正文，不能直接共享。
+    pending: Option<ManagedArchive>,
     // 只暴露最近一次尝试的固定阶段，原始错误可能携带上传地址和私有路径。
     stage: Step,
     failures: Option<Arc<Failures>>,
@@ -108,7 +126,7 @@ impl ExportAttempts {
         &mut self,
         phase: ExportPhase,
         item: &NixPathInfoItem,
-        client: &OciClient<ReqwestTransport>,
+        client: &Access<Upload>,
         system: SystemArch,
         origin: Option<OriginMetadata>,
         signer: &PathSigner,
@@ -121,10 +139,7 @@ impl ExportAttempts {
         while self.used < limit {
             let delay = DELAYS[self.used];
             if delay > 0 {
-                client
-                    .transport()
-                    .retry_after(Duration::from_secs(delay))
-                    .await;
+                client.retry_after(Duration::from_secs(delay)).await;
             }
             self.used = self
                 .used
@@ -132,7 +147,12 @@ impl ExportAttempts {
                 .context(export_error::Exhausted2)
                 .context(builder_error::Export2)?;
             let observed = self.failures.as_ref().map(|failures| {
-                failures.observe(client, Stage::RegistryRead, phase, self.used, &item.path)
+                client.observed(failures.observer(
+                    Stage::RegistryRead,
+                    phase,
+                    self.used,
+                    &item.path,
+                ))
             });
             let result = ParallelExporter::export_single_item_stream(
                 item,
@@ -177,19 +197,20 @@ impl ExportAttempts {
     }
 }
 
-/// 导出管道环形缓冲区大小 (256KB)
-pub const DUPLEX_BUFFER_SIZE: usize = 256 << 10;
-
 /// 原生流式单向复制数据并写入压缩编码器。
 ///
 /// 避免使用通用 `tokio::io::copy` 在 Reader 产生 `Poll::Pending` 时频繁触发 flush。
 /// 本函数采用 64KB 缓冲区进行流式传输，仅在流完全结束（EOF）后由调用方执行最终的 `shutdown`。
-pub async fn copy_nar_stream<R, W>(reader: &mut R, writer: &mut W) -> Result<u64, CompressionError>
+async fn copy_nar_stream<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(u64, Digest), CompressionError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let mut buf = vec![0u8; 64 << 10];
+    let mut digest = Context::new(&SHA256);
     let mut total_bytes = 0u64;
     loop {
         let n = reader
@@ -199,6 +220,7 @@ where
         if n == 0 {
             break;
         }
+        digest.update(&buf[..n]);
         total_bytes = total_bytes
             .checked_add(widen(n))
             .context(compression_error::LengthOverflow2)?;
@@ -207,7 +229,7 @@ where
             .await
             .context(compression_error::Zstd2)?;
     }
-    Ok(total_bytes)
+    Ok((total_bytes, digest.finish()))
 }
 
 /// 并行导出与上传配置
@@ -216,6 +238,7 @@ pub struct ParallelExportConfig {
     /// 最大并发导出任务数
     pub concurrency: NonZeroUsize,
     /// 签名私钥文件路径
+    #[cfg(any(test, feature = "test-ghcr"))]
     signing_key_file: Option<PathBuf>,
     /// 是否在遇到单个产物导出失败时立即中止退出
     pub strict: bool,
@@ -248,6 +271,7 @@ impl ParallelExportConfig {
         Ok(Self {
             concurrency: NonZeroUsize::new(Self::default_concurrency())
                 .expect("各 CPU 分档均大于零"),
+            #[cfg(any(test, feature = "test-ghcr"))]
             signing_key_file,
             strict: false,
             system,
@@ -349,15 +373,19 @@ impl ParallelExportReport {
     pub fn successful(&self) -> &[ExportedStorePath] {
         &self.successful
     }
+
     pub fn into_successful(self) -> Vec<ExportedStorePath> {
         self.successful
     }
+
     pub fn failed(&self) -> &[(String, BuilderError)] {
         &self.failed
     }
+
     pub fn total_bytes_uploaded(&self) -> u128 {
         self.total_bytes_uploaded
     }
+
     pub fn elapsed(&self) -> Duration {
         self.elapsed
     }
@@ -366,11 +394,28 @@ impl ParallelExportReport {
 /// 高性能无盘流式并行 Export 协调器
 pub struct ParallelExporter;
 
+#[must_use]
+pub(crate) struct LocalArchive(ArchiveUpload);
+impl LocalArchive {
+    pub(crate) fn into_upload(self) -> ArchiveUpload {
+        self.0
+    }
+}
+
+#[must_use]
+pub(crate) struct LocalPath(IndexEntry);
+impl LocalPath {
+    pub(crate) fn entry(self) -> IndexEntry {
+        self.0
+    }
+}
+
 impl ParallelExporter {
     /// 批量预处理、端到端无盘流式并行导出并上传
-    pub async fn export_and_upload_paths(
+    #[cfg(test)]
+    pub(crate) async fn export_and_upload_paths(
         paths: &[String],
-        oci_client: &OciClient<ReqwestTransport>,
+        oci_client: &Access<Upload>,
         config: &ParallelExportConfig,
     ) -> Result<ParallelExportReport, BuilderError> {
         if paths.is_empty() {
@@ -388,9 +433,10 @@ impl ParallelExporter {
     }
 
     /// 消费过滤后的强类型 NixPathInfoItem，端到端无盘流式并行导出并上传
-    pub async fn export_and_upload_paths_with_preinfo(
+    #[cfg(any(test, feature = "test-ghcr"))]
+    pub(crate) async fn export_and_upload_paths_with_preinfo(
         items: &[NixPathInfoItem],
-        oci_client: &OciClient<ReqwestTransport>,
+        oci_client: &Access<Upload>,
         config: &ParallelExportConfig,
     ) -> Result<ParallelExportReport, BuilderError> {
         if items.is_empty() {
@@ -413,7 +459,6 @@ impl ParallelExporter {
 
         let concurrency = config.concurrency.get();
         let items_stream = stream::iter(items.iter().cloned().map(|item| {
-            let oci_client = oci_client.clone();
             let signer = &signer;
             let system = config.system;
             let origin = config.origin.clone();
@@ -424,7 +469,7 @@ impl ParallelExporter {
                     .export(
                         ExportPhase::Final,
                         &item,
-                        &oci_client,
+                        oci_client,
                         system,
                         origin,
                         signer,
@@ -517,103 +562,76 @@ impl ParallelExporter {
         Ok(all_items)
     }
 
-    /// 执行强类型单个产物端到端无盘流式导出并推送到 OCI Registry
-    async fn export_single_item_stream(
+    // 先读取 Store 的真实导出，所有新路径都校验原始字节。进程退出失败时不得创建上传会话。
+    async fn dump(
         item: &NixPathInfoItem,
-        oci_client: &OciClient<ReqwestTransport>,
-        system: SystemArch,
-        origin: Option<OriginMetadata>,
-        attempts: &mut ExportAttempts,
-        signer: &PathSigner,
-    ) -> Result<ExportedStorePath, BuilderError> {
-        attempts.stage = Step::Export;
-        let expected = content(item);
-        let store_path = &item.path;
-        let store_hash = store_path.hash();
-
-        // 通过当前 Store 读取已登记路径。直接 dump 宿主文件系统会绕过 NIX_REMOTE。
-        let mut dump_proc = Command::new("nix")
-            .args(["store", "dump-path", store_path])
+        writer: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<(), BuilderError> {
+        let mut child = Command::new("nix")
+            .args(["store", "dump-path", &item.path])
             .stderr(Stdio::null())
             .stdout(Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
             .context(nix_exec_error::Process2)
             .context(builder_error::Nix2)?;
-
-        let dump_stdout = dump_proc
+        let mut reader = child
             .stdout
             .take()
             .context(nix_exec_error::MissingDumpStdout2)
             .context(builder_error::Nix2)?;
-
-        let (reader, writer) = tokio::io::duplex(DUPLEX_BUFFER_SIZE);
-
-        let compress_handle = tokio::spawn(async move {
-            // 正常使用 Zstd 的默认压缩级别 3。回环测试用级别 1 模拟同大小或不同大小的替代压缩版本。
-            let level = Level::Precise(3);
-            #[cfg(feature = "test-ghcr")]
-            let level = {
-                use crate::fixtures;
-
-                if fixtures::get().test_fast_zstd {
-                    Level::Precise(1)
-                } else {
-                    level
-                }
-            };
-            let mut encoder = ZstdEncoder::with_quality(writer, level);
-            let mut reader = dump_stdout;
-            let res = copy_nar_stream(&mut reader, &mut encoder).await.attach();
-            let shutdown_res = encoder.shutdown().await;
-            res?;
-            if let Err(e) = shutdown_res {
-                return Err(e.context(compression_error::Zstd2));
-            }
-            Ok(())
-        });
-
-        let reader_stream = ReaderStream::new(reader);
-        let oci_stream =
-            Box::pin(reader_stream.map_err(|source| source.context(transport_error::Io2)));
-
-        attempts.stage = Step::Upload;
-        let (nar_digest, nar_size) = oci_client
-            .blobs()
-            .push_tracked_stream(oci_stream, attempts.transfer.clone())
+        let (size, digest) = copy_nar_stream(&mut reader, writer)
             .await
-            .context(builder_error::Oci2)?;
-
-        attempts.stage = Step::Export;
-        match compress_handle.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(e.context(builder_error::Compression2)),
-            Err(e) => return Err(e.context(builder_error::Join2)),
-        }
-
-        let dump_status = dump_proc
+            .context(builder_error::Compression2)?;
+        let status = child
             .wait()
             .await
             .context(nix_exec_error::Process2)
             .context(builder_error::Nix2)?;
-
-        if !dump_status.success() {
+        if !status.success() {
             return Err(nix_exec_error::ExitFailure2 {
                 command: NixCommand::DumpPath,
-                status: dump_status,
-                stderr: Vec::<u8>::new(),
+                status,
+                stderr: Vec::new(),
             }
             .build()
             .context(builder_error::Nix2));
         }
-
-        let nar_digest_obj = NarDigest::parse(nar_digest.as_str())
+        let hash = NixHash::try_from(format!("sha256-{}", STANDARD.encode(digest)))
             .context(core_error::Type2)
             .context(builder_error::Core2)?;
-        let file_size = nar_size.try_into().map_err(|_| {
-            export_error::EmptyArchive2
+        if size != item.nar_size.get() || hash.nix32() != item.nar_hash.nix32() {
+            return Err(archive_error::ContentConflict2
                 .build()
-                .context(builder_error::Export2)
-        })?;
+                .context(builder_error::Archive2));
+        }
+        Ok(())
+    }
+
+    async fn compress(item: &NixPathInfoItem, level: i32) -> Result<LocalArchive, BuilderError> {
+        // 原上传层已有一份完整压缩缓冲。直接交付该缓冲，避免再次收集或复制。
+        let mut encoder = ZstdEncoder::with_quality(Vec::new(), Level::Precise(level));
+        Self::dump(item, &mut encoder).await.attach()?;
+        encoder
+            .shutdown()
+            .await
+            .context(compression_error::Zstd2)
+            .context(builder_error::Compression2)?;
+        Ok(LocalArchive(ArchiveUpload::new(Bytes::from(
+            encoder.into_inner(),
+        ))))
+    }
+
+    fn entry(
+        item: &NixPathInfoItem,
+        system: SystemArch,
+        origin: Option<OriginMetadata>,
+        archive: &ManagedArchive,
+    ) -> Result<IndexEntry, BuilderError> {
+        let store_path = &item.path;
+        let store_hash = store_path.hash();
+        let nar_digest_obj = archive.nar_digest.clone();
+        let file_size = archive.compressed_size;
         let narinfo_meta = NarInfoMeta::try_from(NarInfoFields {
             store_path: store_path.clone(),
             nar_basename: format!("{store_hash}.nar.zst"),
@@ -634,7 +652,7 @@ impl ParallelExporter {
         })
         .context(builder_error::Core2)?;
         let name = store_path.name().to_string();
-        let mut index_entry = IndexEntry::try_from(IndexEntryFields {
+        IndexEntry::try_from(IndexEntryFields {
             manifest: None,
             name,
             system: Some(system),
@@ -647,23 +665,65 @@ impl ParallelExporter {
                 .context(builder_error::Core2)?,
             origin,
         })
-        .context(builder_error::Core2)?;
-        // 新建路径清单后即可用于无索引恢复，须先回读核对压缩摘要、解压内容和两种大小。
-        attempts.stage = Step::Verify;
-        verify_uploaded(oci_client, &index_entry).await.attach()?;
-        attempts.stage = Step::Manifest;
-        // 标准 Nix 签名和清单绑定使用同一已核实的密钥。仅对回读通过的正文签名，
-        // 不能把测试或构建用签名写回本机 Store，也不能让它成为后续构建的复用依据。
-        if !has_private_signature(signer.public_key(), &expected, &item.signatures) {
-            index_entry
-                .add_signature(signer.sign(&expected))
-                .context(builder_error::Core2)?;
+        .context(builder_error::Core2)
+    }
+
+    async fn export_single_item_stream(
+        item: &NixPathInfoItem,
+        oci_client: &Access<Upload>,
+        system: SystemArch,
+        origin: Option<OriginMetadata>,
+        attempts: &mut ExportAttempts,
+        signer: &PathSigner,
+    ) -> Result<ExportedStorePath, BuilderError> {
+        attempts.stage = Step::Export;
+        let mut reused = None;
+        if let Some(archive) = attempts.pending.clone() {
+            Self::dump(item, &mut sink()).await.attach()?;
+            let entry = Self::entry(item, system, origin.clone(), &archive).attach()?;
+            attempts.stage = Step::Verify;
+            match oci_client.verify_local(LocalPath(entry)).await.attach() {
+                Ok(body) => {
+                    reused = Some(body);
+                }
+                Err(BuilderError::Oci {
+                    source: OciError::BlobNotFound { .. },
+                    ..
+                }) => {
+                    attempts.pending = None;
+                }
+                Err(error) => return Err(error),
+            }
         }
-        oci_client
-            .paths()
-            .publish(&mut index_entry, signer.public_key(), |message| {
-                signer.sign(message)
-            })
+        let body = if let Some(entry) = reused {
+            entry
+        } else {
+            attempts.stage = Step::Export;
+            let bytes = Self::compress(item, compression_level()).await.attach()?;
+            let digest = NarDigest::parse(bytes.0.digest().as_str())
+                .context(core_error::Type2)
+                .context(builder_error::Core2)?;
+            let archive =
+                ManagedArchive::try_new(digest, bytes.0.size()).context(builder_error::Core2)?;
+            attempts.pending = Some(archive.clone());
+            attempts.stage = Step::Upload;
+            let uploaded = oci_client
+                .upload(bytes, attempts.transfer.clone())
+                .await
+                .context(builder_error::Oci2)?;
+            if uploaded.as_str() != archive.nar_digest.as_str() {
+                return Err(archive_error::ContentConflict2
+                    .build()
+                    .context(builder_error::Archive2));
+            }
+            let entry = Self::entry(item, system, origin, &archive).attach()?;
+            attempts.stage = Step::Verify;
+            oci_client.verify_local(LocalPath(entry)).await.attach()?
+        };
+        attempts.pending = None;
+        attempts.stage = Step::Manifest;
+        let index_entry = body
+            .publish_path(signer)
             .await
             .context(builder_error::Oci2)?;
         ExportedStorePath::verify(oci_client, index_entry, signer.public_key()).attach()
@@ -672,7 +732,6 @@ impl ParallelExporter {
 
 #[cfg(test)]
 mod tests {
-    use nixcache_core::widen;
     use std::{
         collections::HashMap,
         io::{self},
@@ -683,8 +742,8 @@ mod tests {
     };
 
     use async_compression::tokio::{bufread::ZstdDecoder, write::ZstdEncoder};
-    use nixcache_core::{OriginMetadata, SystemArch};
-    use nixcache_ghcr::create_tokio_reqwest_client;
+    use nixcache_core::{OriginMetadata, SystemArch, widen};
+    use nixcache_ghcr::RegistryCredentials;
     use tempfile::tempdir;
     use tokio::{
         io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf},
@@ -696,8 +755,7 @@ mod tests {
         ParallelExportConfig, ParallelExporter, PathSigner, copy_nar_stream,
         parse_path_info_items_typed,
     };
-    use crate::receipt::content;
-    use nixcache_ghcr::RegistryCredentials;
+    use crate::{command::test_upload, receipt::content, registry::Access};
 
     #[test]
     fn test_parse_path_info_json_array_and_object() {
@@ -820,7 +878,7 @@ mod tests {
         let mut encoder =
             ZstdEncoder::with_quality(compressed_buf, async_compression::Level::Precise(3));
 
-        let copied_bytes = copy_nar_stream(&mut pending_reader, &mut encoder)
+        let (copied_bytes, _) = copy_nar_stream(&mut pending_reader, &mut encoder)
             .await
             .expect("copy_nar_stream should succeed without error");
         assert_eq!(copied_bytes, widen(original_data.len()));
@@ -845,11 +903,11 @@ mod tests {
     #[tokio::test]
     async fn test_parallel_exporter_empty_paths() {
         let server = wiremock::MockServer::start().await;
-        let oci = create_tokio_reqwest_client(
+        let oci = Access::open(
+            test_upload(),
             &server.address().to_string(),
             &"test/repo".parse().unwrap(),
             RegistryCredentials::anonymous(),
-            true,
             Default::default(),
         )
         .unwrap();
@@ -944,11 +1002,11 @@ mod tests {
             .respond_with(ResponseTemplate::new(patch_status))
             .mount(&server)
             .await;
-        let oci = create_tokio_reqwest_client(
+        let oci = Access::open(
+            test_upload(),
             &server.address().to_string(),
             &"test/repo".parse().unwrap(),
             RegistryCredentials::anonymous(),
-            true,
             Default::default(),
         )
         .unwrap();

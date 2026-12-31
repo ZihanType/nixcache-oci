@@ -18,7 +18,7 @@ use nixcache_core::json::from_slice;
 use nixcache_core::{SystemArch, timestamp};
 use nixcache_ghcr::{
     ContentDigest, DescriptorMediaType as Media, INDEX_TAG, OciClient, OciDescriptor as Descriptor,
-    ReqwestTransport, create_tokio_reqwest_client, error::oci_error,
+    ReqwestTransport, error::oci_error, reader,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::to_vec_pretty;
@@ -47,8 +47,8 @@ pub async fn probe(
         .oci
         .authenticated(&args.auth)
         .context(builder_error::Cli2)?;
-    let oci = create_tokio_reqwest_client(&registry, &repo, credentials, false, ctx.transport())
-        .context(builder_error::Oci2)?;
+    let oci =
+        reader(&registry, &repo, credentials, ctx.transport()).context(builder_error::Oci2)?;
     let key = ctx.public_key().context(builder_error::Cli2)?.to_owned();
     let entries = read_index(&oci, key.clone()).await.attach()?;
     let entry = entries
@@ -444,7 +444,7 @@ impl Scan {
             }
             let mut running = FuturesUnordered::new();
             loop {
-                let remaining = oci.transport().remaining_requests().unwrap_or(CONCURRENCY);
+                let remaining = oci.remaining_requests().unwrap_or(CONCURRENCY);
                 while running.len() < CONCURRENCY.min(remaining) {
                     let Some(task) = self.pending.pop_front() else {
                         break;
@@ -559,15 +559,9 @@ pub async fn run(
     let transport = ReqwestTransport::inventory(request_budget.get())
         .context(oci_error::Transport2)
         .context(builder_error::Oci2)?;
-    let oci = OciClient::with_reqwest_transport(
-        &registry,
-        &repo,
-        credentials,
-        false,
-        transport,
-        ctx.transport(),
-    )
-    .context(builder_error::Oci2)?;
+    let oci =
+        OciClient::read_with_reqwest(&registry, &repo, credentials, transport, ctx.transport())
+            .context(builder_error::Oci2)?;
     check_private_package(&oci).await.attach()?;
     let started = timestamp::precise_z(UtcDateTime::now());
     let api = oci.github().context(builder_error::Oci2)?;
@@ -656,7 +650,7 @@ pub async fn run(
         scan.check_snapshot(&items, page(1).await.attach().map(Some), "1");
     }
     let mut inventory = scan.report().context(builder_error::Inventory2)?;
-    if let Some(remaining) = oci.transport().remaining_requests() {
+    if let Some(remaining) = oci.remaining_requests() {
         inventory.request_budget = Some(request_budget);
         inventory.requests = Some(
             request_budget
@@ -728,11 +722,10 @@ mod tests {
                 unreachable!()
             };
             let transport = ReqwestTransport::inventory(request_budget.get()).unwrap();
-            let client = Client::with_transport(
+            let client = Client::read_with_transport(
                 &server.address().to_string(),
                 &"test/cache".parse().unwrap(),
                 RegistryCredentials::anonymous(),
-                false,
                 transport,
                 Default::default(),
             )

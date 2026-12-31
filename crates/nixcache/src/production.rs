@@ -1,19 +1,25 @@
 //! 全局生产快照。所有读取和后续写入都以同一份已提交的 OCI 清单为准。
-use crate::error::builder_error;
-use crate::validation::production_error;
-use error2::prelude::*;
-use nixcache_core::error::core_error;
+mod maintenance;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    marker::PhantomData,
     ops::Deref,
     slice::from_ref,
     sync::Arc,
 };
 
+use error2::prelude::*;
 use futures_util::{StreamExt, TryStreamExt, stream};
+
+#[cfg(test)]
+pub(crate) use maintenance::isolate;
+
+pub(crate) use maintenance::{Changes, Pending};
 use nixcache_core::{
     CacheIndexRoot, FrozenAt, IndexEntry, NarDigest, PublicKey, ShardDataPayload, ShardDescriptor,
     ShardId, StoreHash, StorePath, Timestamp, UploadLedger, UploadLedgerDraft,
+    error::core_error,
     metadata::OfficialEvidence,
     partition_entries_by_shard,
     retention::{Isolation, ManagedArchive},
@@ -22,16 +28,20 @@ use nixcache_core::{
 use nixcache_ghcr::{
     ContentDigest, INDEX_TAG, ManifestReference, OciClient, OciImageManifest, OciTransport,
     PreparedIndex,
+    roles::{Metadata, Publish, Replace},
 };
 use serde::{Deserialize, Serialize, Serializer};
 use time::UtcDateTime;
 
 use crate::{
     BuilderError,
+    error::builder_error,
     init::check_scheduling,
     nix::exporter::ExportedStorePath,
-    round::{Plan, unique_set},
+    registry::Access,
+    round::{CommitPlan, unique_set},
     snapshot::archives::verify_uploaded,
+    validation::production_error,
 };
 
 // 索引层并发占用默认 OCI 缓冲读取额度的一半，其余名额供并行读取使用。
@@ -46,6 +56,7 @@ pub(crate) struct Production(ProductionDraft);
 
 impl Deref for Production {
     type Target = ProductionDraft;
+
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -64,7 +75,15 @@ pub(crate) struct ProductionDraft {
 
 /// 未对外提供反序列化入口。维护操作只能提交由当前生产草稿生成的清单。
 #[must_use]
-pub(crate) struct Staged {
+pub(crate) struct CheckedIndex<'a, R>(&'a PreparedIndex, PhantomData<R>);
+impl<'a, R> CheckedIndex<'a, R> {
+    pub(crate) fn index(self) -> &'a PreparedIndex {
+        self.0
+    }
+}
+
+#[must_use]
+struct Staged {
     previous: ContentDigest,
     index: PreparedIndex,
     frozen_at: FrozenAt,
@@ -137,6 +156,7 @@ impl Staged {
 
 impl TryFrom<PreparedWire> for Prepared {
     type Error = BuilderError;
+
     fn try_from(wire: PreparedWire) -> Result<Self, Self::Error> {
         let staged = Staged::try_new(
             wire.previous,
@@ -179,18 +199,23 @@ impl Prepared {
     pub(crate) fn frozen_at(&self) -> FrozenAt {
         self.staged.frozen_at
     }
+
     pub(crate) fn created(&self) -> UtcDateTime {
         self.staged.index.created()
     }
+
     pub(crate) fn digest(&self) -> &ContentDigest {
         self.staged.digest()
     }
+
     pub(crate) fn body(&self) -> &str {
         self.staged.index.body()
     }
+
     pub(crate) fn selected(&self) -> &BTreeMap<StoreHash, IndexEntry> {
         &self.selected
     }
+
     pub(crate) fn changed(&self) -> &BTreeSet<StoreHash> {
         &self.changed
     }
@@ -220,6 +245,7 @@ impl Prepared {
         }
         Ok(())
     }
+
     pub(crate) fn check_published(&self, published: &Production) -> Result<(), BuilderError> {
         if published.digest() != self.digest() {
             return Err(production_error::PlanManifest2
@@ -232,10 +258,11 @@ impl Prepared {
 }
 
 /// 只有已核对原始回执、范围和调用身份的计划才可提交；重读冻结清单中的不可变层。
-pub(crate) async fn commit_plan<T: OciTransport + Clone>(
-    plan: &Plan<'_>,
-    oci: &OciClient<T>,
+pub(crate) async fn commit_plan(
+    permit: CommitPlan<'_>,
+    oci: &Access<Publish>,
 ) -> Result<(), BuilderError> {
+    let plan = permit.plan();
     let prepared = plan.prepared();
     let (_, entries, ledger) = read_contents(
         oci,
@@ -314,10 +341,6 @@ impl Production {
         }))
     }
 
-    pub(crate) fn into_draft(self) -> ProductionDraft {
-        self.0
-    }
-
     pub(crate) fn into_views(self) -> (Arc<Entries>, Proofs, HashSet<StoreHash>) {
         let mut draft = self.0;
         if !draft.isolated.is_empty() {
@@ -328,15 +351,15 @@ impl Production {
     }
 
     /// 接受已核准范围内的上传和续期集合。现有压缩归档仍有效时优先复用。
-    pub(crate) async fn prepare<T: OciTransport + Clone>(
+    pub(crate) async fn prepare(
         self,
-        oci: &OciClient<T>,
+        oci: &Access<Publish>,
         uploads: Vec<ExportedStorePath>,
         observed: &HashSet<StoreHash>,
         official: Vec<OfficialEvidence>,
     ) -> Result<Prepared, BuilderError> {
         check_scheduling(oci).await.attach()?;
-        let mut draft = self.into_draft();
+        let mut draft = self.0;
         let entries = Arc::make_mut(&mut draft.entries);
         let key = &draft.key;
         let ledger = &mut draft.ledger;
@@ -507,7 +530,7 @@ impl ProductionDraft {
     }
 
     /// 解除隔离前逐路径重验两种签名、完整清单及引用。共享正文和原始 NAR 只下载一次。
-    pub(crate) async fn verify_releases<T: OciTransport + Clone>(
+    async fn verify_releases<T: OciTransport + Clone>(
         &self,
         oci: &OciClient<T>,
     ) -> Result<(), BuilderError> {
@@ -533,9 +556,9 @@ impl ProductionDraft {
     }
 
     /// 发布、回收和隔离都通过生产标签一次提交。维护操作不得刷新条目保留期限。
-    pub(crate) async fn stage<T: OciTransport + Clone>(
+    async fn stage<R: Replace>(
         self,
-        oci: &OciClient<T>,
+        oci: &Access<R>,
         dirty: HashSet<ShardId>,
         now: UtcDateTime,
     ) -> Result<Staged, BuilderError> {
@@ -562,21 +585,18 @@ impl ProductionDraft {
             .context(core_error::Type2)
             .context(builder_error::Core2)?;
         let ledger = oci
-            .retention()
-            .write_ledger(&ledger.finish().context(builder_error::Core2)?)
+            .ledger(&ledger.finish().context(builder_error::Core2)?)
             .await
             .context(builder_error::Oci2)?;
         let index = if dirty.is_empty() {
             // 纯续期保留根和分片原始描述符。
-            oci.indexes()
-                .renew(&manifest, &ledger, now)
+            oci.reuse_shards(&manifest, &ledger, now)
                 .context(builder_error::Oci2)?
         } else {
             write_shards(oci, &mut root, entries, dirty, key, now)
                 .await
                 .attach()?;
-            oci.indexes()
-                .prepare(&root, &ledger, now)
+            oci.root(&root, &ledger, now)
                 .await
                 .context(builder_error::Oci2)?
         };
@@ -585,8 +605,8 @@ impl ProductionDraft {
 }
 
 /// 普通发布替换变化分片，重建从新根写入所有分片。两者只在层完整就绪后才提交。
-pub(crate) async fn write_shards<T: OciTransport + Clone>(
-    oci: &OciClient<T>,
+pub(crate) async fn write_shards<R: Metadata>(
+    oci: &Access<R>,
     root: &mut CacheIndexRoot,
     entries: Entries,
     dirty: HashSet<ShardId>,
@@ -614,11 +634,8 @@ pub(crate) async fn write_shards<T: OciTransport + Clone>(
         .map(|(id, entries)| async move {
             let payload =
                 ShardDataPayload::with_entries(id, entries).context(builder_error::Core2)?;
-            let (digest, compressed, uncompressed) = oci
-                .indexes()
-                .push_shard_data(&payload)
-                .await
-                .context(builder_error::Oci2)?;
+            let (digest, compressed, uncompressed) =
+                oci.shard(&payload).await.context(builder_error::Oci2)?;
             ShardDescriptor::new(
                 payload.shard_id,
                 digest,
@@ -644,10 +661,7 @@ pub(crate) async fn write_shards<T: OciTransport + Clone>(
 
 impl Staged {
     /// 写任务在工作流中互斥。提交前再次确认当前生产入口，防止使用过期的计划覆盖新发布。
-    pub(crate) async fn commit<T: OciTransport + Clone>(
-        &self,
-        oci: &OciClient<T>,
-    ) -> Result<(), BuilderError> {
+    async fn commit<R: Replace>(&self, oci: &Access<R>) -> Result<(), BuilderError> {
         check_scheduling(oci).await.attach()?;
         let current = oci
             .manifests()
@@ -659,8 +673,7 @@ impl Staged {
                 .build()
                 .context(builder_error::Production2));
         }
-        oci.indexes()
-            .commit_prepared(&self.index)
+        oci.commit(CheckedIndex(&self.index, PhantomData))
             .await
             .context(builder_error::Oci2)?;
         Ok(())
@@ -939,12 +952,13 @@ fn official_closure(
 use {
     crate::{fixtures, options::SigningKeyArgs},
     nixcache_core::SystemArch,
-    nixcache_ghcr::ReqwestTransport,
+    nixcache_ghcr::roles::Upload,
 };
 
 #[cfg(feature = "test-ghcr")]
-pub async fn fixture(
-    oci: &OciClient<ReqwestTransport>,
+pub(crate) async fn fixture(
+    oci: &Access<Publish>,
+    uploader: &Access<Upload>,
     signing: &SigningKeyArgs,
     public_key: &PublicKey,
     system: Option<SystemArch>,
@@ -1006,7 +1020,7 @@ pub async fn fixture(
     )
     .context(builder_error::Export2)?;
     config.strict = true;
-    let report = ParallelExporter::export_and_upload_paths_with_preinfo(&added, oci, &config)
+    let report = ParallelExporter::export_and_upload_paths_with_preinfo(&added, uploader, &config)
         .await
         .attach()?;
     let plan = snapshot

@@ -1,30 +1,30 @@
 //! 先验证各平台的独立回执，再对全部有效路径作一次不可拆分的合并。
-use crate::round::rejection::read_error;
-use crate::round::rejection::receipt_failure;
-use crate::workflow::workflow_error;
-use error2::prelude::*;
-use nixcache_core::PublicKey;
-use nixcache_core::public_warning;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     result,
 };
 
+use error2::prelude::*;
+use nixcache_core::{PublicKey, public_warning};
+
+use crate::{
+    round::rejection::{read_error, receipt_failure},
+    workflow::workflow_error,
+};
+
 mod rejection;
 
-use crate::workflow::WorkflowError;
 use clap::Subcommand;
-use rejection::{BodyMismatch, ReadErrors};
-pub use rejection::{ReceiptFailure, Rejection};
-
 use futures_util::{StreamExt, stream};
-use nixcache_core::json::{from_slice, from_str};
 use nixcache_core::{
     BuildRound, Repository, RunAttempt, RunId, SnapshotId, StoreHash, SystemArch,
+    json::{from_slice, from_str},
     retention::Isolation,
 };
-use nixcache_ghcr::{ContentDigest, OciClient, ReqwestTransport, create_tokio_reqwest_client};
+use nixcache_ghcr::{ContentDigest, OciClient, ReqwestTransport, roles::Publish};
+use rejection::{BodyMismatch, ReadErrors};
+pub use rejection::{ReceiptFailure, Rejection};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as DeError};
 use serde_json::to_vec;
 use time::{Duration, UtcDateTime};
@@ -38,7 +38,9 @@ use crate::{
     nix::{exporter::ExportedStorePath, official},
     production::{Prepared, Production, commit_plan, isolated},
     receipt::{Submission, check_content, content},
+    registry::Access,
     snapshot::{Reason, Snapshot, SnapshotInput, cache::official_archives},
+    workflow::WorkflowError,
 };
 
 type Result<T> = result::Result<T, WorkflowError>;
@@ -125,6 +127,7 @@ impl FrozenReceipt {
 
 impl TryFrom<ReceiptWire> for FrozenReceipt {
     type Error = WorkflowError;
+
     fn try_from(wire: ReceiptWire) -> Result<Self> {
         let receipt = Self::parse(wire.attempt, wire.body).context(workflow_error::Receipt2)?;
         if receipt.digest != wire.digest {
@@ -191,14 +194,42 @@ impl Record<'_> {
     pub(crate) fn session(&self) -> &Run<'_> {
         self.plan.session
     }
+
     pub(crate) fn round(&self) -> BuildRound {
         self.plan.round
     }
+
     pub(crate) fn purpose(&self) -> Purpose {
         self.purpose
     }
+
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.plan.bytes
+    }
+}
+
+#[must_use]
+pub(crate) struct CommitPlan<'a>(&'a Plan<'a>);
+
+impl<'a> CommitPlan<'a> {
+    // 提交响应丢失时只读回查，不重放 PUT。回查失败仍保留首次提交错误。
+    async fn publish(self, oci: &Access<Publish>) -> Result<Record<'a>> {
+        let plan = self.0;
+        match commit_plan(self, oci).await.attach() {
+            Ok(()) => Ok(Record {
+                plan,
+                purpose: Purpose::Snapshot,
+            }),
+            Err(commit) => plan.recover(oci).await.map_err(|error| {
+                error.context(workflow_error::CommitAndRead2 {
+                    commit: Box::new(commit),
+                })
+            }),
+        }
+    }
+
+    pub(crate) fn plan(self) -> &'a Plan<'a> {
+        self.0
     }
 }
 
@@ -206,6 +237,7 @@ impl<'a> Plan<'a> {
     pub(crate) fn prepared(&self) -> &Prepared {
         self.snapshot.prepared()
     }
+
     pub(crate) fn key(&self) -> &PublicKey {
         self.snapshot.key()
     }
@@ -214,21 +246,6 @@ impl<'a> Plan<'a> {
         Record {
             plan: self,
             purpose: Purpose::Plan,
-        }
-    }
-
-    // 提交响应丢失时只读回查，不重放 PUT。回查失败仍保留首次提交错误。
-    async fn publish(&self, oci: &Registry) -> Result<Record<'_>> {
-        match commit_plan(self, oci).await.attach() {
-            Ok(()) => Ok(Record {
-                plan: self,
-                purpose: Purpose::Snapshot,
-            }),
-            Err(commit) => self.recover(oci).await.map_err(|error| {
-                error.context(workflow_error::CommitAndRead2 {
-                    commit: Box::new(commit),
-                })
-            }),
         }
     }
 
@@ -255,15 +272,13 @@ impl<'a> Plan<'a> {
         })
     }
 
-    fn open(session: &'a Run<'a>, path: &Path, round: BuildRound, commit: bool) -> Result<Self> {
+    fn open(session: &'a Run<'a>, path: &Path, round: BuildRound) -> Result<(Self, RunAttempt)> {
         let bytes =
             open_round(session, path, Purpose::Plan, round).context(workflow_error::Artifact2)?;
         let draft: PlanDraft = from_slice(&bytes).context(workflow_error::Decode2)?;
         let (expected, selected) = selection(session.inputs, round).attach()?;
-        if (commit && draft.publisher != session.attempt().context(workflow_error::Artifact2)?)
-            || expected != draft.expected
-            || selected != draft.selection
-        {
+        let publisher = draft.publisher;
+        if expected != draft.expected || selected != draft.selection {
             return workflow_error::PlanIdentity2.fail();
         }
         let snapshot = draft
@@ -275,12 +290,15 @@ impl<'a> Plan<'a> {
                 &bytes,
             )
             .attach()?;
-        Ok(Self {
-            session,
-            snapshot,
-            bytes,
-            round,
-        })
+        Ok((
+            Self {
+                session,
+                snapshot,
+                bytes,
+                round,
+            },
+            publisher,
+        ))
     }
 }
 
@@ -575,7 +593,7 @@ impl RoundDraft {
 }
 
 async fn prepare<'a>(
-    oci: &Registry,
+    oci: &Access<Publish>,
     session: &'a Run<'a>,
     dir: &Path,
     attempt: BuildRound,
@@ -769,55 +787,64 @@ fn remaining_isolation(
     isolated(&production.entries, &ledger).context(workflow_error::Builder2)
 }
 
-async fn execute(operation: Publication, ctx: &Inputs) -> Result<()> {
-    let (round, target) = match &operation {
-        Publication::Prepare { round, target, .. }
-        | Publication::Commit { round, target, .. }
-        | Publication::Recover { round, target, .. } => (*round, target),
-    };
+pub(crate) enum Job {
+    Prepare {
+        oci: Access<Publish>,
+        receipts_dir: PathBuf,
+        reason: Reason,
+    },
+    Commit {
+        oci: Access<Publish>,
+        input: PathBuf,
+    },
+    Recover {
+        oci: Registry,
+        input: PathBuf,
+    },
+}
+
+pub(crate) async fn run(job: Job, ctx: &Inputs, round: BuildRound, output: &Path) -> Result<()> {
     let current = ctx.run_attempt.context(workflow_error::NoAttempt2)?;
     if !in_actions() || round > current.into() {
         return workflow_error::Environment2.fail();
     }
-    let (repo, registry, credentials) = target
-        .oci
-        .authenticated(&target.auth)
-        .context(workflow_error::Cli2)?;
-    let session = &Run::new(ctx, Some(repo.clone()), None).context(workflow_error::Artifact2)?;
+    let reader: &Registry = match &job {
+        Job::Prepare { oci, .. } | Job::Commit { oci, .. } => oci,
+        Job::Recover { oci, .. } => oci,
+    };
+    let session =
+        &Run::new(ctx, Some(reader.repo().clone()), None).context(workflow_error::Artifact2)?;
     session.key().context(workflow_error::Artifact2)?;
-    let key = ctx.public_key().context(workflow_error::Cli2)?.to_owned();
-    let recover = matches!(operation, Publication::Recover { .. });
-    let oci = create_tokio_reqwest_client(&registry, &repo, credentials, !recover, ctx.transport())
-        .context(workflow_error::Oci2)?;
-    check_scheduling(&oci)
+    let key = ctx.public_key().context(workflow_error::Cli2)?;
+    check_scheduling(reader)
         .await
         .context(workflow_error::Builder2)?;
-    match &operation {
-        Publication::Prepare {
+    match job {
+        Job::Recover { oci, input } => {
+            let (plan, _) = Plan::open(session, &input, round).attach()?;
+            let record = plan.recover(&oci).await.attach()?;
+            seal_round(output, record).context(workflow_error::Artifact2)?;
+        }
+        Job::Prepare {
+            oci,
             receipts_dir,
             reason,
-            ..
         } => {
-            let plan = prepare(&oci, session, receipts_dir, round, *reason, &key)
+            let plan = prepare(&oci, session, &receipts_dir, round, reason, key)
                 .await
                 .attach()?;
-            seal_round(&target.output, plan.record()).context(workflow_error::Artifact2)?;
+            seal_round(output, plan.record()).context(workflow_error::Artifact2)?;
         }
-        Publication::Commit { input, .. } | Publication::Recover { input, .. } => {
-            let plan = Plan::open(session, input, round, !recover).attach()?;
-            let record = if recover {
-                plan.recover(&oci).await.attach()?
-            } else {
-                plan.publish(&oci).await.attach()?
-            };
-            seal_round(&target.output, record).context(workflow_error::Artifact2)?;
+        Job::Commit { oci, input } => {
+            let (plan, publisher) = Plan::open(session, &input, round).attach()?;
+            if publisher != current {
+                return workflow_error::PlanIdentity2.fail();
+            }
+            let record = CommitPlan(&plan).publish(&oci).await.attach()?;
+            seal_round(output, record).context(workflow_error::Artifact2)?;
         }
     }
     Ok(())
-}
-
-pub async fn run(operation: Publication, ctx: &Inputs) -> Result<()> {
-    execute(operation, ctx).await.attach()
 }
 
 #[cfg(test)]

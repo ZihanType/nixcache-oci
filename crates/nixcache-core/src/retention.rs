@@ -749,6 +749,10 @@ mod tests {
         StoreHash::parse(&format!("{id:032}")).unwrap()
     }
     fn entry(id: u8, refs: &[u8]) -> (StoreHash, IndexEntry) {
+        entry_with_body(id, refs, id)
+    }
+
+    fn entry_with_body(id: u8, refs: &[u8], body: u8) -> (StoreHash, IndexEntry) {
         (
             hash(id),
             IndexEntry::try_from(IndexEntryFields {
@@ -767,11 +771,11 @@ mod tests {
                     ..NarInfoFields::new(
                         format!("/nix/store/{}-pkg-{id}",hash(id)).parse().unwrap(),
                         format!("pkg-{id}.nar"),
-                        format!("sha256:{id:064x}").parse().unwrap()
+                        format!("sha256:{body:064x}").parse().unwrap()
                     )
                 })
                 .unwrap(),
-                nar_digest: NarDigest::new_sha256(&format!("{id:064x}")).unwrap(),
+                nar_digest: NarDigest::new_sha256(&format!("{body:064x}")).unwrap(),
                 nar_size: 100.try_into().unwrap(),
                 added: "2020-01-01T00:00:00Z".parse().unwrap(),
                 origin: None,
@@ -836,6 +840,88 @@ mod tests {
                 .refresh_closure(graph(), &HashSet::from([hash(1)]), time(9))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn exhaustive_private_and_official_reachability() {
+        // 两条私有路径和一条官方路径。每行的三个位表示指向三条路径的边。
+        let ids = [1u8, 2, 3];
+        let subsets = (0u8..8)
+            .map(|mask| {
+                ids.into_iter()
+                    .zip([1, 2, 4])
+                    .filter_map(|(id, bit)| (mask & bit != 0).then_some(id))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        for a in &subsets {
+            for b in &subsets {
+                for c in &subsets {
+                    let edges = [(1, a), (2, b), (3, c)];
+                    let edge = |from: u8, to: u8| {
+                        edges
+                            .iter()
+                            .any(|(id, refs)| *id == from && refs.contains(&to))
+                    };
+                    let (_, official) = entry(3, c);
+                    let proof=OfficialEvidence::try_from(OfficialEvidenceFields {
+                        store_path: official.narinfo_meta.store_path.clone(),
+                        nar_hash: official.narinfo_meta.nar_hash.clone(),
+                        nar_size: official.nar_size,
+                        references: official.narinfo_meta.references.clone(),
+                        signature: "cache.nixos.org-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==".parse().unwrap(),
+                    }).unwrap();
+                    for body in [1, 2] {
+                        let entries = [entry(1, a), entry_with_body(2, b, body)];
+                        let graph = || entries.iter().map(|(hash, entry)| (hash, entry));
+                        let mut initial = ledger(&entries);
+                        initial.official.insert(hash(3), proof.clone());
+                        for roots in subsets.iter().take(4) {
+                            // 三个节点的最短简单路径至多两条边，独立于生产代码的工作队列。
+                            let reachable = |to| {
+                                roots.iter().any(|&from| {
+                                    from == to
+                                        || edge(from, to)
+                                        || ids
+                                            .into_iter()
+                                            .any(|mid| edge(from, mid) && edge(mid, to))
+                                })
+                            };
+                            let mut gc = initial.clone();
+                            let observed = roots.iter().copied().map(hash).collect::<HashSet<_>>();
+                            gc.updated = Timestamp::precise(time(9)).unwrap();
+                            for root in &observed {
+                                gc.uploads.insert(root.clone(), gc.updated.clone());
+                            }
+                            let before = gc.uploads.clone();
+                            let expired = gc.expired_hashes(graph(), 3, time(9)).unwrap();
+                            assert_eq!(gc.uploads, before);
+                            let mut publication = initial.clone();
+                            publication
+                                .refresh_closure(graph(), &observed, time(9))
+                                .unwrap();
+                            assert!(!publication.uploads.contains_key(&hash(3)));
+                            for (id, (key, entry)) in [1, 2].into_iter().zip(&entries) {
+                                assert_eq!(
+                                    expired.contains(key),
+                                    !reachable(id),
+                                    "{edges:?} {roots:?}"
+                                );
+                                let day = if reachable(id) { 9 } else { 1 };
+                                assert_eq!(publication.uploads[key].utc(), time(day));
+                                let protected = graph().any(|(k, other)| {
+                                    !expired.contains(k) && other.nar_digest == entry.nar_digest
+                                });
+                                assert_eq!(
+                                    protected,
+                                    reachable(id) || body == 1 && !roots.is_empty()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

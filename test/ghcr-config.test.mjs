@@ -72,7 +72,8 @@ printf '%s\\n' "$*" >> "$RUNNER_TEMP/calls"
     writeFileSync(file,'');
     const result=spawnSync('bash',['-e','-c',command],{env:{...env,...options},encoding:'utf8'});
     assert.doesNotMatch(result.stdout+result.stderr,/fixture-secret/);
-    return {...result,calls:readFileSync(file,'utf8')};
+    const journal=join(dir,'nixcache-uploads/gc.jsonl');
+    return {...result,calls:readFileSync(file,'utf8'),journal};
   };
 }
 
@@ -96,6 +97,10 @@ test('GC 仅对明确的预览和执行使用指定上限和两种保留天数',
   const run=runner(t,'gc','执行指定的回收操作');
   const limits={PATH_DAYS:'1',SNAPSHOT_DAYS:'7',MAX_DELETIONS:'100'};
   for(const MODE of ['dry-run','apply']) {
+    const measured=run({MODE,...limits,METRICS:'true'});
+    assert.equal(measured.status,0,measured.stderr);
+    assert.equal(measured.calls.includes('--upload-journal'),MODE==='apply');
+    if (MODE==='dry-run') assert.equal(readFileSync(measured.journal,'utf8'),'');
     const result=run({MODE,...limits});
     assert.equal(result.status,0,result.stderr);
     assert.match(result.calls,/^gc --repo owner\/cache --run-repository owner\/ci /);

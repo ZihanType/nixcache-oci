@@ -1,9 +1,9 @@
-use nixcache_ghcr::{OciTag, RegistryCredentials};
 use std::{sync::atomic::Ordering, time::Duration};
 
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
-use nixcache_ghcr::{MockResponse, MockRouterTransport, OciClient};
+
+use crate::{MockResponse, MockRouterTransport, OciClient, OciTag, RegistryCredentials};
 
 fn response(status: u16) -> MockResponse {
     MockResponse {

@@ -1,18 +1,14 @@
-use crate::error::descriptor_error;
-use crate::error::oci_error;
-use error2::prelude::*;
-use nixcache_core::Repository;
 use std::collections::BTreeMap;
 
-use nixcache_core::{UploadLedger, timestamp::precise_offset};
-
+use error2::prelude::*;
+use nixcache_core::{Repository, UploadLedger, timestamp::precise_offset};
 use time::UtcDateTime;
 
 use super::{OciClient, index::index_layers, manifest::ManifestUpload};
 use crate::{
     ContentDigest, DescriptorMediaType as Media, OciTag, ZstdCodec,
     codec::decode_metadata,
-    error::OciError,
+    error::{OciError, descriptor_error, oci_error},
     manifest::{
         EMPTY_CONFIG_DIGEST, EMPTY_CONFIG_SIZE, OciArtifactManifest, OciDescriptor,
         OciImageManifest,
@@ -142,7 +138,10 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         Ok(Some(ledger))
     }
 
-    pub async fn write_ledger(&self, ledger: &UploadLedger) -> Result<UploadedLedger, OciError> {
+    pub(crate) async fn write_ledger(
+        &self,
+        ledger: &UploadLedger,
+    ) -> Result<UploadedLedger, OciError> {
         ledger.validate().context(oci_error::Core2)?;
         if &ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
             return Err(descriptor_error::ForeignLedger2
@@ -169,7 +168,7 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
     }
 
     /// 只创建并删除固定的权限探测产物，不引用任何缓存 NAR。
-    pub async fn check_delete_permission(&self) -> Result<(), OciError> {
+    pub(crate) async fn check_delete_permission(&self) -> Result<(), OciError> {
         let digest = if let Some(digest) = self.probe().await.attach()? {
             digest
         } else {

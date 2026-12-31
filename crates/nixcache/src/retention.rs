@@ -1,35 +1,34 @@
 //! 最近上传策略。先提交逻辑移除，删除受控版本，再记录检查点。
-use crate::display::elapsed;
-use crate::error::builder_error;
-use error2::prelude::*;
-use nixcache_core::error::core_error;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt::{self, Display, Formatter},
     slice::from_ref,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
+use error2::prelude::*;
 use nixcache_core::{
-    NarDigest, PublicKey, StoreHash, Timestamp, UploadLedgerDraft,
+    NarDigest, PublicKey, StoreHash,
     retention::{ManagedArchive, retention_cutoff},
 };
 use nixcache_ghcr::{
     ContentDigest, GitHubPackageVersion, GitHubPackagesClient, INDEX_TAG as TAG, OciClient,
-    OciError, OciTag, OciTransport, ReqwestTransport, VersionId, client::PATH_PREFIX,
-    create_tokio_reqwest_client,
+    OciError, OciTag, ReqwestTransport, VersionId,
+    client::PATH_PREFIX,
+    roles::{CheckPermissions, Gc},
 };
 use time::UtcDateTime;
 
 use crate::{
-    cli::{DeletionLimit, GcArgs, GcOperation, GcPolicy, GcReportFormat},
-    error::BuilderError,
-    gc_report::{Event, ExpiredPath, GcReport, Status},
+    cli::{DeletionLimit, GcPolicy, GcReportFormat},
+    display::elapsed,
+    error::{BuilderError, builder_error},
+    gc_report::{Event, GcReport, Status},
     init::check_scheduling,
     inputs::Inputs,
-    production::{Production, ProductionDraft, publication_time},
+    production::{Changes, Production, publication_time},
     progress::Progress,
+    registry::Access,
 };
 
 #[derive(Debug, Error2)]
@@ -130,25 +129,41 @@ impl Display for VerificationFailures {
     }
 }
 
-pub async fn run_retained_gc(args: &GcArgs, ctx: &Inputs) -> Result<(), BuilderError> {
-    let (repo, registry, credentials) = args
-        .oci
-        .authenticated(&args.auth)
-        .context(builder_error::Cli2)?;
-    let oci = create_tokio_reqwest_client(&registry, &repo, credentials, true, ctx.transport())
-        .context(builder_error::Oci2)?;
-    let (policy, dry_run) = match &args.operation {
-        GcOperation::CheckPermissions => {
-            check_scheduling(&oci).await.attach()?;
-            oci.retention()
-                .check_delete_permission()
-                .await
-                .context(builder_error::Oci2)?;
-            return Ok(());
+pub(crate) enum Mode<'a> {
+    Preview(&'a GcPolicy, Registry),
+    Apply(&'a GcPolicy, Access<Gc>),
+    Probe(Access<CheckPermissions>),
+}
+
+/// 只有完整盘点和实时读取都证明本批已消失时，才可清除待回收记录。
+#[must_use]
+pub(crate) struct ConfirmedAbsent<'a>(Vec<(&'a NarDigest, Option<VersionId>)>);
+
+impl<'a> ConfirmedAbsent<'a> {
+    pub(crate) fn digests(self) -> impl Iterator<Item = &'a NarDigest> {
+        self.0.into_iter().map(|(digest, _)| digest)
+    }
+}
+
+#[must_use]
+pub(crate) struct Reclaimable<'a>(&'a GitHubPackageVersion);
+
+impl<'a> Reclaimable<'a> {
+    pub(crate) fn version(self) -> &'a GitHubPackageVersion {
+        self.0
+    }
+}
+
+pub(crate) async fn run_retained_gc(ctx: &Inputs, mode: Mode<'_>) -> Result<(), BuilderError> {
+    let (policy, oci, writer) = match mode {
+        Mode::Probe(probe) => {
+            check_scheduling(&probe).await.attach()?;
+            return probe.probe().await.context(builder_error::Oci2);
         }
-        GcOperation::DryRun(policy) => (policy, true),
-        GcOperation::Apply(policy) => (policy, false),
+        Mode::Preview(policy, reader) => (policy, reader, None),
+        Mode::Apply(policy, writer) => (policy, (*writer).clone(), Some(writer)),
     };
+    let dry_run = writer.is_none();
     let started = Instant::now();
     let mut report = GcReport::new(policy.report_format, policy.report_file.as_deref())
         .context(builder_error::Io2)?;
@@ -159,7 +174,7 @@ pub async fn run_retained_gc(args: &GcArgs, ctx: &Inputs) -> Result<(), BuilderE
             dry_run,
         });
     }
-    let result = retained_gc(policy, dry_run, oci, &mut report, ctx)
+    let result = retained_gc(policy, writer, oci, &mut report, ctx)
         .await
         .attach();
     if policy.report_format == GcReportFormat::Human {
@@ -175,11 +190,12 @@ pub async fn run_retained_gc(args: &GcArgs, ctx: &Inputs) -> Result<(), BuilderE
 
 async fn retained_gc(
     policy: &GcPolicy,
-    dry_run: bool,
+    writer: Option<Access<Gc>>,
     oci: Registry,
     output: &mut GcReport,
     ctx: &Inputs,
 ) -> Result<(), BuilderError> {
+    let dry_run = writer.is_none();
     let days = policy.retention_days.get();
     let snapshot_days = policy.snapshot_retention_days.get();
     // 预览与执行均在访问注册表前核对两个期限，整轮使用同一时刻。
@@ -191,7 +207,7 @@ async fn retained_gc(
     let progress = if policy.report_format == GcReportFormat::Human {
         Progress::gc()
             .with_file(ctx.progress_file.clone())
-            .with_transport(oci.transport().clone())
+            .with_reader(oci.clone())
     } else {
         Progress::default()
     };
@@ -199,7 +215,7 @@ async fn retained_gc(
         .wait("读取索引和账本", Production::load(&oci, &key, None))
         .await
         .attach()?
-        .into_draft();
+        .into_gc();
     let versions = progress
         .wait(
             "枚举缓存包版本",
@@ -211,50 +227,7 @@ async fn retained_gc(
         )
         .await
         .attach()?;
-    let ledger = &mut production.ledger;
-    let corrected = confirm_publications(ledger, &versions).attach()?;
-    let entries = Arc::make_mut(&mut production.entries);
-    let expired = ledger
-        .expired_hashes(
-            entries.iter().map(|(hash, entry)| (hash, entry.as_ref())),
-            days,
-            now,
-        )
-        .context(builder_error::Core2)?;
-    let mut dirty = HashSet::new();
-    let mut removed = Vec::new();
-    for hash in &expired {
-        let entry = entries
-            .remove(hash)
-            .ok_or_else(|| retention_error::MissingExpired2 { hash: hash.clone() }.build())
-            .context(builder_error::Retention2)?;
-        let proof = entry
-            .manifest
-            .as_ref()
-            .ok_or_else(|| retention_error::MissingManifest2 { hash: hash.clone() }.build())
-            .context(builder_error::Retention2)?;
-        ledger.uploads.remove(hash);
-        ledger.isolated.remove(hash);
-        ledger.repaired.remove(hash);
-        ledger
-            .retired_paths
-            .insert(proof.digest.clone(), entry.narinfo_meta.store_path.clone());
-        dirty.insert(hash.shard_id());
-        removed.push(entry);
-    }
-    let live = entries
-        .values()
-        .map(|entry| &entry.nar_digest)
-        .collect::<HashSet<_>>();
-    let expired_paths = removed
-        .iter()
-        .map(|entry| ExpiredPath {
-            store_path: entry.narinfo_meta.store_path.to_string(),
-            nar_digest: entry.nar_digest.clone(),
-            stored_bytes: entry.narinfo_meta.file_size.map(|n| n.get()),
-            shared: live.contains(&entry.nar_digest),
-        })
-        .collect::<Vec<_>>();
+    let (corrected, expired_paths) = production.expire(&versions, days, now).attach()?;
     let expired_entries = expired_paths.len();
     let plan = progress
         .wait(
@@ -296,25 +269,26 @@ async fn retained_gc(
         dry_run,
         max_deletions: policy.max_deletions.get(),
     });
-    if dry_run {
+    let Some(oci) = writer else {
         return Ok(());
-    }
+    };
     // 即使路径尚有引用，删除历史版本前也要先保存对应批次的校正结果，以便中断后重试。
-    if !dirty.is_empty() || plan.orphans || (corrected && !plan.history.is_empty()) {
+    if expired_entries != 0 || plan.orphans || (corrected && !plan.history.is_empty()) {
         production = progress
             .wait("提交过期路径退出", async {
-                let staged = production.stage(&oci, dirty, now).await.attach()?;
-                staged.commit(&oci).await.attach()?;
+                let staged = production.stage_gc(&oci, now).await.attach()?;
+                let expected = staged.digest().clone();
+                staged.commit().await.attach()?;
                 let current = Production::load(&oci, &key, None).await.attach()?;
-                if current.digest() != staged.digest() {
+                if current.digest() != &expected {
                     return Err(retention_error::ChangedProduction2 {
-                        expected: staged.digest().clone(),
+                        expected,
                         actual: current.digest().to_owned(),
                     }
                     .build()
                     .context(builder_error::Retention2));
                 }
-                Ok(current.into_draft())
+                Ok(current.into_gc())
             })
             .await
             .attach()?;
@@ -333,45 +307,7 @@ async fn retained_gc(
 }
 
 type Registry = OciClient<ReqwestTransport>;
-type Versions = BTreeMap<NarDigest, GitHubPackageVersion>;
-
-fn confirm_publications(
-    ledger: &mut UploadLedgerDraft,
-    versions: &Versions,
-) -> Result<bool, BuilderError> {
-    if ledger.pending_commits.is_empty() {
-        return Ok(false);
-    }
-    let mut confirmed = HashMap::new();
-    for (at, source) in &ledger.pending_commits {
-        let created = source
-            .as_ref()
-            .and_then(|digest| versions.get(digest))
-            .and_then(GitHubPackageVersion::created_at)
-            .ok_or_else(|| {
-                retention_error::UnknownPublication2 {
-                    value: at.to_string(),
-                }
-                .build()
-            })
-            .context(builder_error::Retention2)?;
-        // 服务端时间可能只有秒精度，不允许把原有的亚秒级起点向前移。
-        let start = Timestamp::precise(created.max(at.utc()))
-            .context(core_error::Type2)
-            .context(builder_error::Core2)?;
-        if start.utc() > ledger.updated.utc() {
-            ledger.updated = start.clone();
-        }
-        confirmed.insert(at, start);
-    }
-    for at in ledger.uploads.values_mut().chain(&mut ledger.rebuilt_at) {
-        if let Some(start) = confirmed.get(at) {
-            at.clone_from(start);
-        }
-    }
-    ledger.pending_commits.clear();
-    Ok(true)
-}
+pub(crate) type Versions = BTreeMap<NarDigest, GitHubPackageVersion>;
 
 async fn inventory(
     oci: &Registry,
@@ -420,19 +356,19 @@ struct Plan {
 async fn candidates(
     oci: &Registry,
     key: &PublicKey,
-    production: &mut ProductionDraft,
+    production: &mut Changes<Gc>,
     versions: &Versions,
     cutoff: UtcDateTime,
     snapshot_cutoff: UtcDateTime,
 ) -> Result<Plan, BuilderError> {
     let mut plan = Plan::default();
-    let ledger = &mut production.ledger;
     let mut live = production
         .entries
         .values()
         .map(|e| e.nar_digest.clone())
         .collect::<HashSet<_>>();
-    let renewed = ledger
+    let renewed = production
+        .ledger
         .rebuilt_at
         .as_ref()
         .is_some_and(|at| at.utc() >= cutoff);
@@ -442,7 +378,8 @@ async fn candidates(
         let [tag] = version.tags() else { continue };
         // 已发布路径由生产快照保护。即使同一路径重新压缩，也只允许核对清单自身的独立标签。
         if !tag.as_str().starts_with(PATH_PREFIX)
-            || ledger.manifests.contains_key(digest) && !ledger.retired_paths.contains_key(digest)
+            || production.ledger.manifests.contains_key(digest)
+                && !production.ledger.retired_paths.contains_key(digest)
         {
             continue;
         }
@@ -488,8 +425,8 @@ async fn candidates(
         )
         .context(builder_error::Core2)?;
         let path = entry.narinfo_meta.store_path.clone();
-        if let Some(retired) = ledger.retired_paths.get(digest) {
-            if retired != &path || ledger.manifests.get(digest) != Some(&archive) {
+        if let Some(retired) = production.ledger.retired_paths.get(digest) {
+            if retired != &path || production.ledger.manifests.get(digest) != Some(&archive) {
                 return Err(retention_error::PendingMismatch2 {
                     digest: digest.clone(),
                 }
@@ -500,8 +437,7 @@ async fn candidates(
             live.insert(archive.nar_digest.clone());
             continue;
         } else {
-            ledger.retired_paths.insert(digest.clone(), path);
-            ledger.manifests.insert(digest.clone(), archive.clone());
+            production.orphan(digest.clone(), path, archive.clone());
             plan.orphans = true;
         }
         owned.push(Candidate {
@@ -514,16 +450,16 @@ async fn candidates(
         .into_iter()
         .filter(|c| !live.contains(&c.archive.nar_digest))
         .collect();
-    for digest in ledger.retired_paths.keys() {
+    for digest in production.ledger.retired_paths.keys() {
         if !versions.contains_key(digest) {
             plan.paths.push(Candidate {
                 digest: digest.clone(),
                 version: None,
-                archive: ledger.manifests[digest].clone(),
+                archive: production.ledger.manifests[digest].clone(),
             });
         }
     }
-    for digest in &ledger.history {
+    for digest in &production.ledger.history {
         if let Some(version) = versions.get(digest) {
             if !version.tags().is_empty()
                 || version
@@ -551,9 +487,9 @@ async fn candidates(
 impl Plan {
     async fn reclaim(
         &self,
-        oci: &Registry,
+        oci: &Access<Gc>,
         key: &PublicKey,
-        mut production: ProductionDraft,
+        mut production: Changes<Gc>,
         limit: DeletionLimit,
         output: &mut GcReport,
         progress: &Progress,
@@ -601,7 +537,7 @@ impl Plan {
                     if id.is_some() {
                         // GitHub 删除请求串行间隔一秒，等待与网络调用使用同一传输计量。
                         if requests != 0 {
-                            oci.transport().sleep(Duration::from_secs(1)).await;
+                            oci.sleep(Duration::from_secs(1)).await;
                         }
                         if let Some((_, tag)) = candidate.and_then(|c| c.version.as_ref()) {
                             if versions[digest].tags() != from_ref(tag)
@@ -639,8 +575,8 @@ impl Plan {
                             .build()
                             .context(builder_error::Retention2));
                         }
-                        absent = !api
-                            .delete_verified_version(&versions[digest])
+                        absent = !oci
+                            .reclaim(Reclaimable(&versions[digest]))
                             .await
                             .context(builder_error::Oci2)?;
                         requests = requests
@@ -711,23 +647,17 @@ impl Plan {
                     .build()
                     .context(builder_error::Retention2));
                 }
-                for (digest, _) in removed {
-                    let ledger = &mut production.ledger;
-                    if ledger.retired_paths.remove(digest).is_some() {
-                        ledger.manifests.remove(digest);
-                    }
-                    ledger.history.remove(digest);
-                }
-                Ok(())
+                Ok(ConfirmedAbsent(removed))
             };
-            progress.wait("删除版本并复核", deletion).await.attach()?;
+            let confirmed = progress.wait("删除版本并复核", deletion).await.attach()?;
+            production.checkpoint(confirmed);
             progress
                 .wait("提交回收检查点", async {
                     production
-                        .stage(oci, HashSet::new(), publication_time())
+                        .stage_gc(oci, publication_time())
                         .await
                         .attach()?
-                        .commit(oci)
+                        .commit()
                         .await
                         .attach()
                 })

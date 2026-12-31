@@ -1,5 +1,6 @@
-use crate::error::oci_error;
 use error2::prelude::*;
+
+use crate::error::oci_error;
 mod blob;
 mod deletion;
 mod endpoint;
@@ -12,21 +13,22 @@ mod request;
 mod retention;
 mod upload;
 
-use nixcache_core::Repository;
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 pub use blob::BlobClient;
 pub use deletion::{DeletionClient, DeletionConfirmation, PackageDeletionPreview};
 pub use index::{INDEX_TAG, IndexClient, PreparedIndex};
 pub use manifest::{FetchedOciArtifact, ManifestClient, RawManifest, SCHEDULING, TagList};
+use nixcache_core::Repository;
 pub use operation::{ReadOperation, RequestOperation, WriteOperation};
 pub use path::{PATH_PREFIX, PathCandidate, PathClient, VerifiedPath};
 pub use request::{ReadFailure, ReadRetry};
 pub use retention::{RetentionClient, UploadedLedger};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+pub use upload::ArchiveUpload;
 
 use crate::{
-    ReqwestTransport,
+    MetadataCacheStats, ReqwestTransport,
     auth::RegistryCredentials,
     backend::{GHCR_HOST, GitHubPackagesClient, RegistryEndpoint},
     error::OciError,
@@ -65,7 +67,21 @@ pub struct OciClient<T: OciTransport> {
 
 impl OciClient<ReqwestTransport> {
     /// 盘点和个人代理可自定义传输策略，同时沿用统一的来源核对和计量配置。
-    pub fn with_reqwest_transport(
+    pub fn read_with_reqwest(
+        registry: &str,
+        repo: &Repository,
+        credentials: RegistryCredentials,
+        transport: ReqwestTransport,
+        config: GhcrConfig,
+    ) -> Result<Self, OciError> {
+        Self::with_reqwest_transport(registry, repo, credentials, false, transport, config).attach()
+    }
+
+    pub fn remaining_requests(&self) -> Option<usize> {
+        self.transport.remaining_requests()
+    }
+
+    pub(crate) fn with_reqwest_transport(
         registry: &str,
         repo: &Repository,
         credentials: RegistryCredentials,
@@ -89,7 +105,17 @@ impl OciClient<ReqwestTransport> {
 }
 
 impl<T: OciTransport + Clone> OciClient<T> {
-    pub fn with_transport(
+    pub fn read_with_transport(
+        registry: &str,
+        repo: &Repository,
+        credentials: RegistryCredentials,
+        transport: T,
+        limits: OciReadLimits,
+    ) -> Result<Self, OciError> {
+        Self::with_transport(registry, repo, credentials, false, transport, limits).attach()
+    }
+
+    pub(crate) fn with_transport(
         registry: &str,
         repo: &Repository,
         credentials: RegistryCredentials,
@@ -138,6 +164,18 @@ impl<T: OciTransport + Clone> OciClient<T> {
         .attach()
     }
 
+    // 读写流程共用传输连接和限额，令牌交换及缓存完全分开。
+    pub(crate) fn read_only(&self) -> Self {
+        let mut view = self.clone();
+        view.token_manager = TokenManager::new(
+            &self.endpoint,
+            self.repo(),
+            self.token_manager.credentials().clone(),
+            false,
+        );
+        view
+    }
+
     pub fn endpoint(&self) -> &RegistryEndpoint {
         &self.endpoint
     }
@@ -150,7 +188,17 @@ impl<T: OciTransport + Clone> OciClient<T> {
         self.token_manager.repo()
     }
 
-    pub fn transport(&self) -> &T {
+    pub fn metadata_cache_stats(&self) -> Option<MetadataCacheStats> {
+        self.transport.metadata_cache_stats()
+    }
+    pub async fn retry_after(&self, delay: Duration) {
+        self.transport.retry_after(delay).await;
+    }
+    pub async fn sleep(&self, delay: Duration) {
+        self.transport.sleep(delay).await;
+    }
+
+    pub(crate) fn transport(&self) -> &T {
         &self.transport
     }
 

@@ -1,20 +1,19 @@
-use nixcache_core::widen;
-use nixcache_ghcr::{MockResponse, OciTag, RawManifest, RegistryCredentials};
 use std::collections::BTreeSet;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use nixcache_core::{
     Compression, IndexEntryFields, NarInfoFields, PathManifest, PublicKey, SystemArch,
-    json::from_str,
+    json::from_str, widen,
 };
-use nixcache_ghcr::{
-    ContentDigest, IndexEntry, MockRouterTransport, NarDigest, NarInfoMeta, OciClient, ZstdCodec,
-    client::PathCandidate,
-};
-use nixcache_ghcr::{EMPTY_CONFIG_DIGEST, OciImageManifest};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::to_string;
+
+use crate::{
+    ContentDigest, EMPTY_CONFIG_DIGEST, IndexEntry, MockResponse, MockRouterTransport, NarDigest,
+    NarInfoMeta, OciClient, OciImageManifest, OciTag, RawManifest, RegistryCredentials, ZstdCodec,
+    client::PathCandidate,
+};
 
 fn client(repo: &str, transport: MockRouterTransport) -> OciClient<MockRouterTransport> {
     OciClient::with_transport(
@@ -34,7 +33,7 @@ fn sign(pair: &Ed25519KeyPair, message: &str) -> String {
 
 const HASH: &str = "s66mzxpvicwk07gjbjfw9izjfa797vsw";
 // v14.0.3 (e99f08a) 的 sample(&oci, 2) 在模拟仓库 test/cache 发布的原文，不能重新排版。
-const PATH_V1: &str = include_str!("fixtures/path-v1.oci");
+const PATH_V1: &str = include_str!("../../tests/fixtures/path-v1.oci");
 const PATH_DIGEST: &str = "sha256:7efb8f9117bf5c6468f4b796515e26a67e654e1023228c4d5387844fdcc8d842";
 
 async fn sample(

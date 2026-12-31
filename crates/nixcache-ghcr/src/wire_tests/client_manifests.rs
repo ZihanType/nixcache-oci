@@ -1,16 +1,15 @@
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use nixcache_core::json::from_str;
-use nixcache_ghcr::{
-    ContentDigest, DescriptorMediaType as Media, OciDescriptor, OciImageIndex, OciPlatform, OciTag,
-    PreparedIndex, RegistryCredentials, SystemArch, build_image_index,
-};
-use nixcache_ghcr::{
-    EMPTY_CONFIG_DIGEST, MockResponse, MockRouterTransport, OciClient, OciError, OciImageManifest,
-    OciReadLimits,
-};
 use serde::Serialize;
 use serde_json::to_vec;
+
+use crate::{
+    ContentDigest, DescriptorMediaType as Media, EMPTY_CONFIG_DIGEST, MockResponse,
+    MockRouterTransport, OciClient, OciDescriptor, OciError, OciImageIndex, OciImageManifest,
+    OciPlatform, OciReadLimits, OciTag, PreparedIndex, RegistryCredentials, SystemArch,
+    build_image_index,
+};
 
 #[test]
 fn nar_descriptors_use_stream_limits_while_metadata_and_configs_remain_bounded() {
@@ -143,7 +142,7 @@ async fn raw_response_is_not_an_uploadable_image_or_index() {
 
 #[test]
 fn image_index_checks_children_platforms_and_external_fields_at_construction() {
-    use nixcache_ghcr::error::DescriptorError;
+    use crate::error::DescriptorError;
     let child = OciDescriptor {
         media_type: Media::Image,
         digest: ContentDigest::from_bytes(b"child"),
@@ -481,7 +480,7 @@ async fn list_tags_rejects_an_invalid_cursor_before_requesting_the_next_page() {
 
 #[tokio::test]
 async fn rejected_path_tags_keep_the_failing_field_without_a_registry_read() {
-    use nixcache_ghcr::error::DescriptorError;
+    use crate::error::DescriptorError;
     let transport = MockRouterTransport::default();
     let client = OciClient::with_transport(
         "ghcr.io",

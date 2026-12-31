@@ -6,6 +6,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import time
 
+from publication_tools import reader_proxy
 from streaming import signing_keys
 
 DAY = 86400
@@ -42,7 +43,10 @@ def check_retention(cli, env, check, packages, writes, tags, manifests, created)
                 progress = root / "progress"
                 progress.write_text("")
                 args.extend(["--progress-file", progress, "--report-format", "human"])
+            before = len(writes)
             test = subprocess.run(args, env=env, capture_output=True, text=True, timeout=40)
+            if mode == "dry-run":
+                assert not writes[before:], "GC 预览不允许写请求"
             assert (test.returncode == 0) != failure, (test.stderr, test.stdout)
             if measure:
                 public = subprocess.check_output(["node", "actions/progress.mjs", progress], text=True)
@@ -58,6 +62,14 @@ def check_retention(cli, env, check, packages, writes, tags, manifests, created)
                     assert deletion >= 2 and stages["删除版本并复核"]["waitMs"] == 1000 * (deletion - 1)
                     assert stages["提交回收检查点"]["writes"] > 0
             return [json.loads(line) for line in audit.read_text().splitlines()]
+
+        def verify(path, name):
+            destination = f"local?root={root}/{name}"
+            with reader_proxy(cli, env) as url:
+                for args in (["copy", "--from", url, "--to", destination],
+                             ["store", "verify", "--store", destination, "--sigs-needed", "1"]):
+                    subprocess.run(["nix", *args, "--option", "trusted-public-keys", key, path],
+                                   env=env, check=True, timeout=30)
 
         def listed():
             return set(check("list", "--all", "--format", "paths", stdout=True).splitlines())
@@ -91,6 +103,7 @@ def check_retention(cli, env, check, packages, writes, tags, manifests, created)
         assert not writes and listed() == {old, new}, (writes, listed(), old, new)
         assert gc(end + 1)[-1]["deletedNarVersions"] == 0
         assert listed() == {new} and shared.issubset(tags)
+        verify(new, "shared-reader")
 
         assert baseline not in manifests and past in manifests
         # 未知版本、额外标签与在途上传一概不得回收。
@@ -193,3 +206,7 @@ def check_retention(cli, env, check, packages, writes, tags, manifests, created)
         writes.clear()
         gc(end + 301, failure=True)
         assert not writes and listed() == {delayed, later}
+        # 回收检查点完成后，同一条路径可重新发布并由独立空 Store 验签。
+        created[original] = datetime.fromtimestamp(t0 + 300, timezone.utc).isoformat()
+        publish(end + 302, old)
+        verify(old, "republished-reader")
