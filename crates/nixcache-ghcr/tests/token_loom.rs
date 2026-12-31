@@ -5,7 +5,6 @@
 
 #![cfg(nixcache_loom)]
 
-use nixcache_ghcr::RegistryCredentials;
 use std::{
     future::Future,
     sync::Arc,
@@ -16,7 +15,8 @@ use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use loom::{model::Builder, sync::atomic::Ordering, thread};
 use nixcache_ghcr::{
-    BearerChallenge, MockResponse, MockRouterTransport, RegistryEndpoint, TokenManager,
+    BearerChallenge, MockResponse, MockRouterTransport, RegistryCredentials, RegistryEndpoint,
+    TokenManager,
     token::sync::{LoomTestAcquire, LoomTestRegistry},
 };
 
@@ -107,7 +107,7 @@ fn loom_verify_different_challenges_do_not_share_flight_or_cache() {
             &endpoint,
             &"test/repo".parse().unwrap(),
             RegistryCredentials::new("secret").unwrap(),
-            false,
+            true,
         ));
         let first = {
             let manager = Arc::clone(&manager);

@@ -1,4 +1,3 @@
-use error2::prelude::*;
 use std::{
     io::{Error as IoError, ErrorKind},
     iter,
@@ -6,13 +5,13 @@ use std::{
     str::Utf8Error,
 };
 
+use error2::prelude::*;
 use http::{
     StatusCode,
     header::{InvalidHeaderValue, ToStrError},
     uri::InvalidUri,
 };
-use nixcache_core::json::JsonError;
-use nixcache_core::{CoreError, Repository, TypeError};
+use nixcache_core::{CoreError, Repository, TypeError, json::JsonError};
 use rmp_serde::{decode::Error as DecodeError, encode::Error as EncodeError};
 
 use crate::{
@@ -347,6 +346,8 @@ pub enum ChallengeError {
     Empty { backtrace: Backtrace },
     #[error2(display("token realm must use the GHCR origin"))]
     ForeignRealm { backtrace: Backtrace },
+    #[error2(display("注册表请求的令牌权限超出当前目标或角色"))]
+    Scope { backtrace: Backtrace },
     #[error2(display("invalid Basic authentication header"))]
     Basic {
         source: InvalidHeaderValue,

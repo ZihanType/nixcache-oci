@@ -1,16 +1,12 @@
-use crate::error::challenge_error;
-use crate::error::oci_error;
-use crate::error::token_error;
-use crate::error::token_response_error;
 use error2::prelude::*;
+
+use crate::error::{challenge_error, oci_error, token_error, token_response_error};
 #[cfg(nixcache_loom)]
 pub mod sync;
 
 #[cfg(not(nixcache_loom))]
 mod sync;
 
-use crate::error::TokenResponseError;
-use nixcache_core::Repository;
 use std::{
     num::NonZeroU64,
     sync::Arc,
@@ -19,8 +15,8 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http::{HeaderMap, HeaderValue};
-use nixcache_core::json::from_slice;
-use nixcache_core::timestamp;
+use nixcache_core::{Repository, json::from_slice, timestamp};
+use reqwest::Url;
 use serde::{Deserialize, Deserializer};
 use sync::{ChallengeKey, FlightOutcome, FlightRegistry, Leader, Waiter};
 use time::UtcDateTime;
@@ -28,7 +24,7 @@ use time::UtcDateTime;
 use crate::{
     auth::{BearerChallenge, BearerToken, RegistryCredentials},
     backend::{RegistryEndpoint, ghcr::PACKAGE_SUFFIX},
-    error::OciError,
+    error::{OciError, TokenResponseError},
     transport::OciTransport,
 };
 
@@ -165,10 +161,34 @@ impl TokenManager {
     }
 
     fn validate_challenge(&self, challenge: &BearerChallenge) -> Result<(), OciError> {
-        if !self.endpoint.same_origin(&challenge.realm().to_string()) {
+        let realm = challenge.realm().to_string();
+        if !self.endpoint.same_origin(&realm) {
             return Err(challenge_error::ForeignRealm2
                 .build()
                 .context(oci_error::AuthChallengeInvalid2));
+        }
+        // 只允许由本次质询确定权限，不能通过 realm 的查询参数再次指定 scope。
+        if Url::parse(&realm).map_or(true, |url| {
+            url.query_pairs().any(|(name, _)| {
+                name.eq_ignore_ascii_case("scope") || name.eq_ignore_ascii_case("service")
+            })
+        }) {
+            return Err(challenge_error::Scope2
+                .build()
+                .context(oci_error::AuthChallengeInvalid2));
+        }
+        if let Some(scope) = challenge.scope() {
+            let target = format!("repository:{}/{PACKAGE_SUFFIX}:", self.repo);
+            let permitted = match scope.strip_prefix(&target) {
+                Some("pull") => true,
+                Some("push" | "pull,push" | "push,pull") => self.write_access,
+                _ => false,
+            };
+            if !permitted {
+                return Err(challenge_error::Scope2
+                    .build()
+                    .context(oci_error::AuthChallengeInvalid2));
+            }
         }
         Ok(())
     }
@@ -383,7 +403,7 @@ mod tests {
         BearerChallenge::new(
             "https://ghcr.io/token",
             Some("ghcr.io".to_string()),
-            Some("repository:test/repo/nix-cache:pull,push".to_string()),
+            Some("repository:test/repo/nix-cache:pull".to_string()),
         )
         .unwrap()
     }
@@ -830,26 +850,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_challenge_cannot_request_write_or_another_package() {
+        let transport = make_test_transport();
+        let manager = TokenManager::new(
+            &test_endpoint(),
+            &"test/repo".parse().unwrap(),
+            RegistryCredentials::new("token").unwrap(),
+            false,
+        );
+        for scope in [
+            "repository:test/repo/nix-cache:pull,push",
+            "repository:test/other/nix-cache:pull",
+            "repository:test/repo/nix-cache:pull repository:test/other:push",
+        ] {
+            let challenge =
+                BearerChallenge::new("https://ghcr.io/token", None, Some(scope.to_owned()))
+                    .unwrap();
+            assert!(manager.get_token(&transport, &challenge).await.is_err());
+            assert!(manager.refresh_token(&transport, &challenge).await.is_err());
+        }
+        let injected = BearerChallenge::new(
+            "https://ghcr.io/token?%73cope=repository:test/repo/nix-cache:push",
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(manager.get_token(&transport, &injected).await.is_err());
+        assert!(transport.request_urls.is_empty());
+    }
+
+    #[tokio::test]
     async fn test_token_manager_scope_and_write_access() {
         let transport = make_test_transport();
         let ghcr_endpoint = RegistryEndpoint::parse("ghcr.io").unwrap();
         let write_mgr = TokenManager::new(
             &ghcr_endpoint,
-            &"org/repo".parse().unwrap(),
+            &"test/repo".parse().unwrap(),
             RegistryCredentials::new("token").unwrap(),
             true,
         );
         let read_mgr = TokenManager::new(
             &ghcr_endpoint,
-            &"org/repo".parse().unwrap(),
+            &"test/repo".parse().unwrap(),
             RegistryCredentials::new("token").unwrap(),
             false,
         );
 
-        let t_write = write_mgr
-            .get_token(&transport, &test_challenge())
-            .await
-            .unwrap();
+        let write = BearerChallenge::new(
+            "https://ghcr.io/token",
+            None,
+            Some(write_mgr.default_scope()),
+        )
+        .unwrap();
+        let t_write = write_mgr.get_token(&transport, &write).await.unwrap();
         let t_read = read_mgr
             .get_token(&transport, &test_challenge())
             .await
