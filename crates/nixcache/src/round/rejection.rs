@@ -95,13 +95,19 @@ impl TryFrom<Measurement> for BodyMismatch {
 }
 
 impl BodyMismatch {
+    /// `None` 表示长度一致，不存在可报告的正文冲突。
     pub(super) fn observe(digest: NarDigest, expected: NonZeroU64, actual: u64) -> Option<Self> {
-        Self::try_from(Measurement {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "唯一的错误 MatchingSize 表示长度相同，此时没有拒收依据"
+        )]
+        let mismatch = Self::try_from(Measurement {
             digest,
             expected,
             actual,
         })
-        .ok()
+        .ok();
+        mismatch
     }
 }
 
@@ -112,6 +118,7 @@ pub struct ReadErrors {
 }
 
 impl ReadErrors {
+    /// `None` 表示本轮没有读取失败，只有非空的失败列表才需要保留。
     pub(super) fn collect(mut failures: impl Iterator<Item = ReadError>) -> Option<Self> {
         Some(Self {
             first: failures.next()?,

@@ -18,6 +18,10 @@ use tokio::time::sleep;
 
 /// `None` 表示系统时间早于纪元，观测记录省略时间戳但仍记录独立计时的耗时。
 fn timestamp() -> Option<u128> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "仅供请求统计使用，时钟早于纪元时省略时间戳，耗时由单调时钟提供"
+    )]
     let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
     Some(elapsed.as_millis())
 }
@@ -98,6 +102,10 @@ impl Operations {
         let started = timestamp();
         let clock = Instant::now();
         let result = client.execute(request).await;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "只为统计提取 HTTP 状态码，原始请求结果完整返回给调用方"
+        )]
         let status = result.as_ref().ok().map(|r| r.status().as_u16());
         let event = RequestEvent {
             at: started,

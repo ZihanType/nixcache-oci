@@ -23,6 +23,7 @@ use crate::{
 pub struct Failures<T>(Vec<T>);
 
 impl<T> Failures<T> {
+    /// `None` 表示没有失败项，空集合不需要生成失败报告。
     pub(crate) fn from_vec(items: Vec<T>) -> Option<Self> {
         (!items.is_empty()).then_some(Self(items))
     }

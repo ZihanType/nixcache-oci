@@ -221,6 +221,10 @@ fn has_segments(dir: &Path) -> io::Result<bool> {
 fn archive_size(path: &Path) -> Option<u64> {
     let (hash, size) = path.file_name()?.to_str()?.split_once('-')?;
     let key = ArchiveHash::from_directory(hash)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "只识别可计入配额的标准归档目录，其他目录不得删除"
+    )]
     let bytes = size.parse::<NonZeroU64>().ok()?;
     (format!("{key}-{bytes}") == path.file_name()?.to_str()?).then_some(bytes.get())
 }

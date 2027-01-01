@@ -105,6 +105,7 @@ impl File {
         }
     }
 
+    /// `None` 表示上传量报告是明文，读取时无需指定解密用途。
     fn purpose(self) -> Option<Purpose> {
         match self {
             Self::Observation => Some(Purpose::Observation),
@@ -122,6 +123,7 @@ impl File {
     }
 }
 
+/// `None` 表示文件名不属于请求的报告类型与尝试编号，无需读取其内容。
 fn classify(name: &str, kind: Kind) -> Option<(File, RunAttempt)> {
     let (prefix, number) = name.rsplit_once("-attempt-")?;
     let file = match (prefix, kind) {
@@ -132,6 +134,10 @@ fn classify(name: &str, kind: Kind) -> Option<(File, RunAttempt)> {
         ("ghcr-storage-report", Kind::Uploads | Kind::Overview) => File::Inventory,
         _ => return None,
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "这里只匹配按尝试编号命名的附件，不符合命名规则的文件不参与报告"
+    )]
     let attempt = number.parse::<RunAttempt>().ok()?;
     (number == attempt.to_string()).then_some((file, attempt))
 }

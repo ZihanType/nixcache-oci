@@ -627,6 +627,7 @@ pub fn run(
 }
 
 impl std::error::Error for Failure {
+    /// `None` 表示没有下层来源，这是标准 Error 接口的约定，本类型始终保留原问题。
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.problem)
     }

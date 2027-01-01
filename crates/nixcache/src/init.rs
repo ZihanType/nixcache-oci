@@ -62,6 +62,10 @@ pub async fn check_private_package<T: OciTransport + Clone>(
 pub async fn check_scheduling<T: OciTransport + Clone>(
     oci: &OciClient<T>,
 ) -> Result<(), BuilderError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "try_join! 在出错时直接返回，宏仅在所有分支成功时用 ok 提取值"
+    )]
     let (_, enabled) = tokio::try_join!(check_private_package(oci), async {
         oci.manifests()
             .scheduling_enabled()

@@ -56,6 +56,7 @@ pub struct TimeRange {
     end: UtcDateTime,
 }
 impl TimeFilter {
+    /// `None` 表示起点不早于终点，不能构造有效时间区间，由参数入口报告。
     pub fn between(start: UtcDateTime, end: UtcDateTime) -> Option<Self> {
         (start < end).then_some(Self::Between(TimeRange { start, end }))
     }
@@ -66,6 +67,7 @@ pub struct SizeRange {
     max: u64,
 }
 impl SizeFilter {
+    /// `None` 表示下限大于上限，不能构造有效大小区间，由参数入口报告。
     pub fn range(min: u64, max: u64) -> Option<Self> {
         (min <= max).then_some(Self::Range(SizeRange { min, max }))
     }
@@ -192,6 +194,7 @@ impl FilterPredicates {
 
     /// 评估单个条目是否命中本谓词条件集合
     /// 返回命中时的匹配原因列表（若未命中返回 None）
+    /// `None` 表示条目不满足筛选条件，不产生匹配说明。
     pub fn evaluate_entry(&self, hash: &StoreHash, entry: &IndexEntry) -> Option<MatchReasons> {
         // 1. 系统架构前置过滤
         if !self.systems.is_empty() {
@@ -402,6 +405,7 @@ impl CacheSelector {
     }
 
     /// 提取该选择器所约束的系统架构集合（若有）
+    /// `None` 表示选择器没有指定系统集合，调用方无需按架构缩小范围。
     pub fn target_systems(&self) -> Option<&HashSet<SystemArch>> {
         match &self.scope {
             SelectionScope::All { systems } => {

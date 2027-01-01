@@ -205,6 +205,7 @@ enum Size {
 }
 
 impl Size {
+    /// `None` 表示未取得可用的大小，盘点仍保留该项的未知状态。
     fn bytes(self) -> Option<u64> {
         match self {
             Self::Unknown => None,

@@ -264,6 +264,10 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         struct Envelope {
             annotations: Option<Hints>,
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "清单已被拒绝，仅尝试提取隔离提示，无法读取注解时仍检查路径标签"
+        )]
         let notes = from_str::<Envelope>(raw.body())
             .ok()
             .and_then(|m| m.annotations);

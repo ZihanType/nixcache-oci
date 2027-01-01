@@ -8,9 +8,12 @@ members = [
 
 [workspace.lints.rust]
 unused_must_use = "deny"
+unfulfilled_lint_expectations = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nixcache_loom)'] }
 
 [workspace.lints.clippy]
+disallowed_methods = "warn"
+allow_attributes_without_reason = "deny"
 as_conversions = "deny"
 arithmetic_side_effects = "deny"
 

@@ -1,14 +1,18 @@
 // 缓存时间按 UTC 比较。既有字符串参与分片哈希，读取时只解析，不覆盖原文。
 use time::{OffsetDateTime, UtcDateTime, format_description::well_known::Rfc3339};
 
+/// `None` 表示不能识别为可表示的 UTC 时间，筛选器还会尝试解析相对时长。
 pub fn parse(value: &str) -> Option<UtcDateTime> {
     // time 的 RFC 3339 解析器允许任意单字节分隔符，缓存时间戳只接受 T、t 或空格。
     if !matches!(value.as_bytes().get(10), Some(b'T' | b't' | b' ')) {
         return None;
     }
-    OffsetDateTime::parse(value, &Rfc3339)
-        .ok()?
-        .checked_to_utc()
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "时间筛选还支持相对时长，此处只识别能转成 UTC 的绝对时间"
+    )]
+    let parsed = OffsetDateTime::parse(value, &Rfc3339).ok()?;
+    parsed.checked_to_utc()
 }
 
 /// 索引、构建回执和 GC 截止时间使用整秒 UTC，不对小数四舍五入。

@@ -117,6 +117,10 @@ async fn record(mut entries: Receiver<Record>, mut file: File) -> Result<Summary
         append(&mut file, &log).attach()?;
         let outcome = log.outcome;
         // 保留没有成功裁定的尝试，用于区分补漏与首次登记已有路径。
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "失败已记入日志并由下方的 outcome 区分拒绝和延后，补漏表只复用成功裁定"
+        )]
         let prepared = entry.result.ok();
         summary.attempts.insert(entry.path.clone(), prepared);
         match outcome {
@@ -202,6 +206,10 @@ pub(super) async fn consume(
         Ok(())
     };
     // 每台机器单独给大归档保留一路，不能让它占满全部导出槽位。本地证明也只保留一批在途结果。
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "try_join! 在出错时直接返回，宏仅在所有分支成功时用 ok 提取值"
+    )]
     let (_, _, _, _, summary) = try_join!(
         route,
         upload(proofs, uploader, STORE_PATH_BATCH_SIZE, done.clone()),

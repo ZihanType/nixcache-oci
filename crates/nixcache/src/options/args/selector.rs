@@ -63,6 +63,7 @@ pub struct CacheSelectorArgs {
     pub cascade: Option<CascadeMode>,
 }
 
+/// `None` 表示不能按指定单位表示这个字节数，参数入口将其作为无效大小报告。
 pub fn parse_size_str(s: &str) -> Option<u64> {
     let text = s.trim();
     let (digits, unit) = text.split_at(text.bytes().take_while(u8::is_ascii_digit).count());
@@ -74,10 +75,12 @@ pub fn parse_size_str(s: &str) -> Option<u64> {
         "T" => 4,
         _ => return None,
     };
-    digits
-        .parse::<u64>()
-        .ok()?
-        .checked_mul(1024_u64.checked_pow(exponent)?)
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "数字缺失与超出容量范围均由参数解析器报告为无效字节数"
+    )]
+    let amount = digits.parse::<u64>().ok()?;
+    amount.checked_mul(1024_u64.checked_pow(exponent)?)
 }
 fn size(s: &str) -> Result<u64, InvalidSize> {
     parse_size_str(s).context(InvalidSize2)
@@ -88,28 +91,36 @@ struct InvalidSize {
     backtrace: Backtrace,
 }
 
+/// `None` 表示没有识别出有效时间，参数入口负责指出对应选项。
 pub fn parse_duration_or_datetime(s: &str) -> Option<UtcDateTime> {
     parse_time_at(s, UtcDateTime::now())
 }
 
+/// `None` 表示绝对时间和相对时长都不适用，调用方统一指明无效的时间参数。
 fn parse_time_at(s: &str, now: UtcDateTime) -> Option<UtcDateTime> {
     let value = s.trim();
     if let Some(at) = timestamp::parse(value) {
         return Some(at);
     }
 
-    let (unit, digits) = value.as_bytes().split_last()?;
+    let unit = value.chars().next_back()?;
+    let digits = value.strip_suffix(unit)?.trim();
     let unit = match unit.to_ascii_lowercase() {
-        b'd' => SignedDuration::DAY,
-        b'h' => SignedDuration::HOUR,
-        b'm' => SignedDuration::MINUTE,
-        b's' => SignedDuration::SECOND,
+        'd' => SignedDuration::DAY,
+        'h' => SignedDuration::HOUR,
+        'm' => SignedDuration::MINUTE,
+        's' => SignedDuration::SECOND,
         _ => return None,
     };
-    let count = str::from_utf8(digits).ok()?.trim().parse::<u64>().ok()?;
-    let seconds = i64::try_from(count)
-        .ok()?
-        .checked_mul(unit.whole_seconds())?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "数值超出范围与格式错误都由上层连同时间参数名和输入一起报告"
+    )]
+    let count = digits.parse::<i64>().ok()?;
+    if count < 0 || digits.starts_with('-') {
+        return None;
+    }
+    let seconds = count.checked_mul(unit.whole_seconds())?;
     now.checked_sub(SignedDuration::seconds(seconds))
 }
 
@@ -158,6 +169,7 @@ impl CacheSelectorArgs {
         self.system.clone()
     }
 
+    /// `None` 表示未提供可用的 Flake 路径，调用方按操作决定是否必需。
     pub fn resolve_flake_path(&self) -> Option<String> {
         self.flake_path
             .as_deref()

@@ -385,6 +385,10 @@ pub(super) async fn start(
     let index = state.index.live.clone();
     let work = spawn(async move {
         let _endpoint = endpoint;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "try_join! 在出错时直接返回，宏仅在所有分支成功时用 ok 提取值"
+        )]
         let ((reply, started_at_ms, reconcile), _, mut summary) = try_join!(
             receive(socket, control, finalize, finished, notify),
             authorize(&graph, &index, notices, verified),

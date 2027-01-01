@@ -622,6 +622,10 @@ impl ParallelExporter {
             .context(nix_exec_error::MissingDumpStdout2)
             .context(builder_error::Nix2)?;
         // 同时排空两条管道。复制失败时丢弃等待任务，由 kill_on_drop 回收进程。
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Tokio 宏内部只提取已核实的成功值，两条管道的失败由 try_join 传播"
+        )]
         let ((size, digest), output) = tokio::try_join!(
             async {
                 copy_nar_stream(&mut reader, writer)

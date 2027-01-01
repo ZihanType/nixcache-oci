@@ -18,8 +18,14 @@ pub static OFFICIAL_KEY: LazyLock<PublicKey> = LazyLock::new(|| {
 });
 
 // Nix 的指纹始终使用小端位序的 nix32。SHA-256 为 256 位，最高一组只占一位。
+/// `None` 表示无法得到规范的摘要字符串，要求区分格式错误的入口使用 parse_nix32。
 pub fn nix32(hash: &str) -> Option<String> {
-    parse_nix32(hash).ok()
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "这里只尝试识别可用的摘要，输入校验使用返回具体错误的 parse_nix32"
+    )]
+    let normalized = parse_nix32(hash).ok();
+    normalized
 }
 
 pub(crate) fn parse_nix32(hash: &str) -> Result<String, TypeError> {
@@ -106,6 +112,7 @@ pub fn fingerprint(
     format!("1;{path};sha256:{};{size};{}", hash.nix32(), refs.join(","))
 }
 
+/// `None` 表示没有任何签名与给定公钥及消息匹配，是否要求签名由调用方决定。
 pub fn verify_signature<'a>(
     key: &PublicKey,
     message: &str,

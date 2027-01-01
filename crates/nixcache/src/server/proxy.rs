@@ -252,6 +252,10 @@ async fn serve_narinfo(
     private: Option<Extension<PrivateOnly>>,
     health: Option<Extension<ReadHealth>>,
 ) -> Response {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "本路由对不合法的存储哈希统一返回 404，尚未发起任何查询"
+    )]
     let Some(store_hash) = hash_ext
         .strip_suffix(".narinfo")
         .and_then(|raw| StoreHash::parse(raw).ok())

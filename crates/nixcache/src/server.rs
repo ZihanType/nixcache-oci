@@ -316,6 +316,10 @@ pub(crate) async fn run(
             .checked_mul(1 << 20)
             .expect("u32 MiB 换算为字节最多 52 位");
         let ttl = Duration::from_hours(u64::from(directory.ttl_hours.get()));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "落盘失败已通过 inspect_err 记录完整诊断，随后仅启用进程内重试"
+        )]
         let store = Store::new(index_dir.as_deref()?, directory.parent, limit, ttl)
             .attach()
             .inspect_err(|error| {
@@ -498,6 +502,10 @@ mod tests {
 
     /// `None` 表示测试中的参数组合未被解析器接受，断言只关心是否接受。
     fn personal(flags: &str) -> Option<Args> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "测试只断言整组参数是否被解析器接受"
+        )]
         let cli = Cli::try_parse_from(
             [
                 "nixcache",

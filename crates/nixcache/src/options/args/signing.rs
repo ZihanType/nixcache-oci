@@ -11,6 +11,7 @@ pub struct SigningKeyArgs {
 
 impl SigningKeyArgs {
     /// 解析签名密钥文件路径
+    /// `None` 表示未指定签名密钥文件，读取操作不需要这个输入。
     pub fn resolve_signing_key_file(&self) -> Option<PathBuf> {
         self.signing_key_file.clone()
     }

@@ -394,7 +394,7 @@ impl CanonicalEncoder {
         self.raw(&value.to_be_bytes());
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn u32(&mut self, value: u32) {
         self.raw(&value.to_be_bytes());
     }
@@ -403,7 +403,7 @@ impl CanonicalEncoder {
         self.raw(&value.to_be_bytes());
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn bool(&mut self, value: bool) {
         self.u8(u8::from(value));
     }

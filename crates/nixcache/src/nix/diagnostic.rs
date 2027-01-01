@@ -746,6 +746,10 @@ impl Cause {
 // Nix Store 名称不超过 211 字节。只允许名称字符，不能借此写入 URL 或任意输出。
 /// `None` 表示无法提取安全的路径样本，原始故障仍单独保留。
 fn sample(path: &str) -> Option<String> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "诊断只保留有效的 Store 路径样本，其他文本可能含有秘密，原错误另行记录"
+    )]
     let sample = StorePath::parse(path).ok()?;
     Some(sample.to_string())
 }

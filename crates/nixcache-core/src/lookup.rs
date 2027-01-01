@@ -11,10 +11,11 @@ pub struct NarRequest<'a> {
 impl<'a> NarRequest<'a> {
     pub fn new(value: &'a str) -> Self {
         let name = extract_nar_basename(value);
-        let hash = name.get(..32).and_then(|s| StoreHash::parse(s).ok());
+        let hash = hash_prefix(name);
         Self { name, hash }
     }
 
+    /// `None` 表示归档名没有可用于索引查询的 Store 哈希，可能是普通上游文件名。
     pub fn hash(&self) -> Option<&StoreHash> {
         self.hash.as_ref()
     }
@@ -29,18 +30,30 @@ impl<'a> NarRequest<'a> {
             .is_some_and(|hash| self.name.strip_suffix(".nar.zst") == Some(hash.as_str()))
     }
 
+    /// `None` 表示文件名与条目不匹配，本条目不能提供该归档。
     pub fn resolve(&self, entry: IndexEntry) -> Option<NarDigest> {
         self.matches(&entry).then(|| entry.nar_digest.clone())
     }
 }
 
 /// 从 store 路径字符串中提取 32 字符 Nix 散列值 (强类型)
+/// `None` 表示路径末段没有可识别的 Store 哈希，此处只尝试提取候选。
 pub fn extract_store_hash(store_path: &str) -> Option<StoreHash> {
-    let name = Path::new(store_path).file_name().and_then(|n| n.to_str())?;
-    StoreHash::parse(name.get(..32)?).ok()
+    hash_prefix(Path::new(store_path).file_name()?.to_str()?)
+}
+
+/// `None` 表示文件名前缀无法用于私有路径查询，仍可按完整上游文件名处理。
+fn hash_prefix(name: &str) -> Option<StoreHash> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "文件名可能是普通上游归档，前缀不符合 Store 哈希时没有可查的私有路径"
+    )]
+    let hash = StoreHash::parse(name.get(..32)?).ok();
+    hash
 }
 
 /// 从 store 路径字符串中提取 32 字符 Nix 散列值切片
+/// `None` 表示路径没有完整的哈希前缀，不能返回字符串切片。
 pub fn extract_store_hash_str(store_path: &str) -> Option<&str> {
     let name = Path::new(store_path).file_name().and_then(|n| n.to_str())?;
     name.get(..32)
