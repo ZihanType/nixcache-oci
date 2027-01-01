@@ -202,8 +202,16 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
             .attach()?
             .context(descriptor_error::ProbeUnverified2)
             .context(oci_error::InvalidDescriptor2)?;
-        api.delete_package_version(id).await.attach()?;
-        if api.contains_version(id).await.attach()? {
+        api.delete_probe(id).await.attach()?;
+        let manifests = self.client.manifests();
+        let tag = CHECK_TAG;
+        let (listed, visible) = tokio::join!(
+            api.probe_remains(id, &digest, &tag),
+            manifests.exists_remote(&digest),
+        );
+        let listed = listed.attach()?;
+        let visible = visible.attach()?;
+        if listed || visible {
             return Err(descriptor_error::ProbeRemains2
                 .build()
                 .context(oci_error::InvalidDescriptor2));

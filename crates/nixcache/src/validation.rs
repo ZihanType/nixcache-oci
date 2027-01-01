@@ -153,8 +153,6 @@ pub enum InitializationError {
     Nonempty { backtrace: Backtrace },
     #[error2(display("无法核实新写入的缓存包初始化标记"))]
     MarkerWrite { backtrace: Backtrace },
-    #[error2(display("无法核实空缓存包"))]
-    EmptyUnverified { backtrace: Backtrace },
     #[error2(display("缓存包中已有其他版本，不能重置生产索引"))]
     OtherVersions { backtrace: Backtrace },
     #[error2(display("无法核实初始化标记版本"))]

@@ -1,10 +1,10 @@
 //! 唯一建包入口。只在核实私有空包之后提交第一份全局生产索引和账本。
-use std::time::Duration;
+use std::{slice::from_ref, time::Duration};
 
 use error2::prelude::*;
 use nixcache_core::{CacheIndexRoot, Repository, UploadLedger, cli_result};
 use nixcache_ghcr::{
-    INDEX_TAG, OciClient, OciTransport, PreparedIndex, Visibility,
+    ContentDigest, INDEX_TAG, OciClient, OciTransport, PreparedIndex, Visibility,
     manifest::INITIAL_MARKER as MARKER, roles::Init,
 };
 use time::UtcDateTime;
@@ -138,11 +138,11 @@ pub(crate) async fn initialize_cache(oci: Access<Init>, ctx: &Inputs) -> Result<
     {
         if visibility.is_some() {
             check_visibility(repo, visibility).attach()?;
-            if api
-                .version_page(1)
+            if !api
+                .verified_versions()
                 .await
                 .context(builder_error::Oci2)?
-                .is_none_or(|rows| !rows.is_empty())
+                .is_empty()
             {
                 return Err(initialization_error::Nonempty2
                     .build()
@@ -197,19 +197,13 @@ pub(crate) async fn initialize_cache(oci: Access<Init>, ctx: &Inputs) -> Result<
     let mut verified = false;
     for delay in VISIBILITY_DELAYS_SECS {
         sleep(Duration::from_secs(delay)).await;
-        let rows = api
-            .version_page(1)
-            .await
-            .context(builder_error::Oci2)?
-            .ok_or(
-                initialization_error::EmptyUnverified2
-                    .build()
-                    .context(builder_error::Initialization2),
-            )?;
+        let rows = api.verified_versions().await.context(builder_error::Oci2)?;
         if rows.is_empty() {
             continue;
         }
-        if rows.len() != 1 || rows[0] != marker {
+        if !matches!(rows.as_slice(), [only] if ContentDigest::from(only.digest()) == marker
+            && only.tags() == from_ref(&MARKER))
+        {
             return Err(initialization_error::OtherVersions2
                 .build()
                 .context(builder_error::Initialization2));

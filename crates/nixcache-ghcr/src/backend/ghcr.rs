@@ -287,6 +287,7 @@ impl GitHubPackageVersion {
         &self.digest
     }
 
+    /// `None` 表示版本记录未提供创建时间，缺少时间时不能据此判定可删除。
     pub fn created_at(&self) -> Option<UtcDateTime> {
         self.created_at
     }
@@ -610,7 +611,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
         tag: &OciTag,
     ) -> Result<Option<VersionId>, OciError> {
         Ok(self
-            .all_versions()
+            .verified_versions()
             .await
             .attach()?
             .into_iter()
@@ -621,13 +622,17 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
             .map(|item| item.id))
     }
 
-    pub(crate) async fn contains_version(&self, id: VersionId) -> Result<bool, OciError> {
-        Ok(self
-            .all_versions()
-            .await
-            .attach()?
-            .iter()
-            .any(|item| item.id == id))
+    pub(crate) async fn probe_remains(
+        &self,
+        id: VersionId,
+        digest: &ContentDigest,
+        tag: &OciTag,
+    ) -> Result<bool, OciError> {
+        Ok(self.verified_versions().await.attach()?.iter().any(|item| {
+            item.id == id
+                || ContentDigest::from(item.digest()) == *digest
+                || item.tags().contains(tag)
+        }))
     }
 
     pub async fn find_version_id_by_tag(
@@ -665,6 +670,16 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
         Ok(result)
     }
 
+    // 常规清理允许其他任务已删除。权限探测必须收到本次 DELETE 的成功响应。
+    pub(crate) async fn delete_probe(&self, id: VersionId) -> Result<(), OciError> {
+        let status = self.delete_package_version_status(id).await.attach()?;
+        if status == StatusCode::NOT_FOUND {
+            return Err(self.handle_status_error(Operation::DeleteVersion(id), status));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) async fn delete_package_version(
         &self,
         version_id: VersionId,

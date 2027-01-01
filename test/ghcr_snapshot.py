@@ -229,6 +229,7 @@ def check_snapshot(cli, env, check, packages, blobs, tags, manifests, writes, re
             missing = blobs.pop(changed[1]["digest"])
             http_error(refresh, 500)
             http_error(f"{base}/{hash}.narinfo", 502)
+            del packages.official[f"/{hash}.narinfo"]
             blobs[changed[1]["digest"]] = missing
             with urlopen(refresh, timeout=5) as response:
                 assert json.load(response)["entries"] == 2
@@ -247,7 +248,9 @@ def check_snapshot(cli, env, check, packages, blobs, tags, manifests, writes, re
         listed = check("list", "--all", "--format", "paths", *cache, stdout=True)
         assert set(listed.splitlines()) == {path, parent}, listed
         assert ("GET", "manifests/cache-index") in reads
-        assert not any(part.startswith("blobs/") for _, part in reads)
+        # 热缓存仍须向远端证明下层对象存在，只省去正文传输。
+        metadata_reads = [method for method, part in reads if part.startswith("blobs/")]
+        assert metadata_reads and set(metadata_reads) == {"HEAD"}, reads
         # 不同 Store 路径引用同一份正文，须在索引与清单中分别验签。
         writes.clear()
         other_hash = Path(sibling).name[:32]

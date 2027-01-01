@@ -3,6 +3,7 @@ use crate::error::oci_error;
 use bytes::Bytes;
 use error2::prelude::*;
 use http::{HeaderMap, StatusCode};
+use nixcache_core::widen;
 
 use super::{OciClient, ReadOperation as Read, endpoint};
 use crate::{
@@ -133,6 +134,22 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
                 )
                 .await
         {
+            let actual =
+                self.head_size(digest)
+                    .await
+                    .attach()?
+                    .context(oci_error::BlobNotFound2 {
+                        digest: digest.clone(),
+                    })?;
+            let expected = widen(bytes.len());
+            if actual != expected {
+                return oci_error::SizeMismatch2 {
+                    target: digest.to_string(),
+                    expected,
+                    actual,
+                }
+                .fail();
+            }
             return Ok(bytes);
         }
         let (status, response_headers, bytes) = self

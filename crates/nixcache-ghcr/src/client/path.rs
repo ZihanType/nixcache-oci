@@ -138,10 +138,20 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         key: &PublicKey,
     ) -> Result<bool, OciError> {
         if let Some(stored) = self.read(&tag(hash, archive), key).await.attach()? {
-            return Ok(stored
+            let proof = stored
                 .manifest
                 .as_ref()
-                .is_some_and(|proof| proof.digest == *expected));
+                .context(descriptor_error::NoProof2)
+                .context(oci_error::InvalidDescriptor2)?;
+            if proof.digest != *expected {
+                return Err(descriptor_error::ProofDigest2 {
+                    expected: ContentDigest::from(expected),
+                    actual: ContentDigest::from(&proof.digest),
+                }
+                .build()
+                .context(oci_error::InvalidDescriptor2));
+            }
+            return Ok(true);
         }
         // 重建可选中已失去标签的版本。只在标签明确不存在时按冻结摘要复验原件。
         let Some(raw) = self
@@ -154,7 +164,15 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
             return Ok(false);
         };
         let (actual, entry) = self.decode(&raw, key).attach()?;
-        Ok(actual == *hash && entry.nar_digest == *archive)
+        if actual != *hash || entry.nar_digest != *archive {
+            return Err(descriptor_error::TagMismatch2 {
+                expected: tag(hash, archive),
+                actual: tag(&actual, &entry.nar_digest),
+            }
+            .build()
+            .context(oci_error::InvalidDescriptor2));
+        }
+        Ok(true)
     }
 
     /// 重建时只依赖注册表和独立的信任根。不能凭清单推断原发布时刻、来源平台或保留期。

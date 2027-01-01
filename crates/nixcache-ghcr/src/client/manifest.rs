@@ -26,6 +26,12 @@ use crate::{
     transport::{OciTransport, parse_content_length},
 };
 
+// 发布、复验和修复必须读到远端原文。一般元数据读取才允许在远端核实后复用本地副本。
+enum Source {
+    Registry,
+    Metadata,
+}
+
 pub const SCHEDULING: OciTag = OciTag::literal("nixcache-scheduling");
 
 /// 原始正文只能用于读取和字节核对。保留原文，避免重新编码改变清单摘要。
@@ -182,7 +188,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         &self,
         reference: impl Into<ManifestReference<'r>>,
     ) -> Result<Option<RawManifest>, OciError> {
-        self.get_with_expected_size(reference.into(), None)
+        self.get_with_expected_size(reference.into(), None, Source::Registry)
             .await
             .attach()
     }
@@ -193,7 +199,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         digest: &ContentDigest,
         expected_size: u64,
     ) -> Result<Option<RawManifest>, OciError> {
-        self.get_with_expected_size(digest.into(), Some(expected_size))
+        self.get_with_expected_size(digest.into(), Some(expected_size), Source::Metadata)
             .await
             .attach()
     }
@@ -202,6 +208,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         &self,
         tag: ManifestReference<'_>,
         expected_size: Option<u64>,
+        source: Source,
     ) -> Result<Option<RawManifest>, OciError> {
         if let Some(expected_size) = expected_size
             && expected_size > self.client.limits().max_manifest_bytes()
@@ -217,7 +224,8 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         let url = manifest_url(self.client.endpoint(), self.client.repo(), tag);
         let request_digest = tag.digest();
         // 可变 tag 必须实时读取；仅已知摘要的清单可以从缓存返回。
-        if let Some(digest) = request_digest
+        if matches!(source, Source::Metadata)
+            && let Some(digest) = request_digest
             && let Some(bytes) = self
                 .client
                 .cached_metadata(
@@ -228,12 +236,34 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                 )
                 .await
         {
-            return Ok(Some(RawManifest {
-                body: from_utf8(&bytes)
-                    .context(oci_error::InvalidUtf8Manifest2)?
-                    .to_string(),
-                digest: digest.clone(),
-            }));
+            let (status, headers) = self
+                .client
+                .request_head_with_auth_retry(&url, Read::HeadManifest)
+                .await
+                .attach()?;
+            match status {
+                StatusCode::NOT_FOUND => return Ok(None),
+                StatusCode::OK => {}
+                _ => return oci_error::ManifestFetchFailed2 { status }.fail(),
+            }
+            // 远端不提供长度时重新 GET。只证明存在不足以批准本地副本。
+            if let Some(length) = parse_content_length(&headers).context(oci_error::Transport2)? {
+                let digest = verify_buffered_body(
+                    &url,
+                    Some(digest),
+                    digest_header(&url, &headers).attach()?,
+                    expected_size,
+                    Some(length),
+                    &bytes,
+                )
+                .attach()?;
+                return Ok(Some(RawManifest {
+                    body: from_utf8(&bytes)
+                        .context(oci_error::InvalidUtf8Manifest2)?
+                        .to_string(),
+                    digest,
+                }));
+            }
         }
         let (status, response_headers, bytes) = self
             .client
@@ -552,7 +582,11 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
         reference: impl Into<ManifestReference<'r>>,
     ) -> Result<Option<FetchedOciArtifact>, OciError> {
         let reference = reference.into();
-        let Some(raw) = self.get_with_digest(reference).await.attach()? else {
+        let Some(raw) = self
+            .get_with_expected_size(reference, None, Source::Metadata)
+            .await
+            .attach()?
+        else {
             return Ok(None);
         };
         let manifest = from_str::<OciArtifactManifest>(raw.body()).context(oci_error::Json2)?;

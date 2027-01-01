@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # 每个反例单独一行。要求主诊断指向这一行并给出预期错误码，其他构建失败不能算通过。
 CASES = [
     ("E0624", "async fn forged_commit(c: &Client, index: &PreparedIndex) { c.indexes().commit_prepared(index).await.unwrap(); }"),
-    ("E0624", "async fn raw_delete(c: &Client, id: VersionId) { c.github().unwrap().delete_package_version(id).await.unwrap(); }"),
+    ("E0624", "async fn raw_delete(c: &Client, id: VersionId) { c.github().unwrap().delete_package_version_status(id).await.unwrap(); }"),
     ("E0624", "async fn bypass_pause(c: &Client) { c.manifests().set_paused(false).await.unwrap(); }"),
     ("E0624", "fn raw_transport(c:&Client) { c.transport(); }"),
     ("E0624", "async fn auth_headers(c: &Client) { c.get_auth_headers().await; }"),

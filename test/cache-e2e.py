@@ -131,12 +131,20 @@ class Packages(BaseHTTPRequestHandler):
                     if path == f"{api}/versions/{number}":
                         if self.failure == "deny-nar-delete" and b"path-v1" in manifests[key]:
                             return self.reply(403)
-                        del ids[key], manifests[key]
+                        if self.failure == "probe-delete-missing":
+                            return self.reply(404)
+                        del ids[key]
+                        if self.failure != "probe-manifest-remains":
+                            del manifests[key]
                         for tag, value in list(tags.items()):
                             if value == key:
                                 del tags[tag]
                         if self.failure == "lost-delete":
                             type(self).failure = "missing-page"
+                        if self.failure == "probe-disappeared":
+                            return self.reply(404)
+                        if self.failure == "probe-short-page":
+                            type(self).failure = "short-page"
                         return self.reply(204)
                 return self.reply(404)
             if self.failure == "missing-page":
@@ -158,6 +166,8 @@ class Packages(BaseHTTPRequestHandler):
                             row["metadata"]["container"]["tags"].append("unexpected")
                         return self.reply(200, row)
                 return self.reply(404)
+            if self.failure == "short-page":
+                rows = [row for row in rows if row["name"] == tags[marker]]
             offset = (int(parse_qs(url.query).get("page", ["1"])[0]) - 1) * 100
             return self.reply(200, rows[offset:offset + 100])
         if not path.startswith(registry):
@@ -546,6 +556,26 @@ with TemporaryDirectory() as credentials, ThreadingHTTPServer(("127.0.0.1", 0), 
     check(*delete, "--dry-run", success=False)
     del package["version_count"]
     assert not writes
+    # 丢失生产标签且列表被截短时，不能以一个标记证明包为空。
+    del tags["cache-index"]
+    Packages.failure = "short-page"
+    check("init", success=False)
+    assert not writes
+    tags["cache-index"] = baseline
+    # 探测必须证实本次删除、完整列表及登记处的原始摘要都符合预期。
+    for failure in ("probe-delete-missing", "probe-disappeared", "probe-short-page",
+                    "probe-manifest-remains", None):
+        Packages.failure = failure
+        registry_reads.clear()
+        check("gc", "--mode", "check-permissions", success=failure is None)
+        assert sum(op == "DELETE" for op, _ in writes) == 1
+        if failure is None:
+            assert any(op == "HEAD" and ref.startswith("manifests/sha256:") for op, ref in registry_reads)
+        for key in set(manifests) - {baseline, tags[marker]}:
+            del manifests[key]
+            ids.pop(key, None)
+        tags.pop("nixcache-retention-permission-check", None)
+        writes.clear()
     # 同标签的其他内容不能冒充空标记，也不能由 init 覆写。
     saved = tags[marker]
     forged = json.loads(manifests[saved])

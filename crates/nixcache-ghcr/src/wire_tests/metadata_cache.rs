@@ -92,6 +92,13 @@ async fn immutable_metadata_survives_new_clients_and_artifact_directory_copy() {
     let original = tempdir().unwrap();
     let transferred = tempdir().unwrap();
     let bytes = b"only verified index metadata";
+    Mock::given(method("HEAD"))
+        .and(path_regex(".*/blobs/.*"))
+        .respond_with(
+            ResponseTemplate::new(200).insert_header("Content-Length", bytes.len().to_string()),
+        )
+        .mount(&server)
+        .await;
     serve_blob(&server, bytes).await;
     let mut object = descriptor(bytes);
     object.media_type = Media::Cache(CacheLayerMediaType::ShardDataV10Zstd);
@@ -114,7 +121,8 @@ async fn immutable_metadata_survives_new_clients_and_artifact_directory_copy() {
     let stats = next.transport().metadata_cache_stats().unwrap();
     assert_eq!(stats.hits, 1);
     assert_eq!(stats.get_requests, 0);
-    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(stats.head_requests, 1);
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
     // 目录只包含原始元数据，不保存请求头、令牌或副本来源地址。
     for path in files(transferred.path()) {
         assert_eq!(fs::read(path).unwrap(), bytes);
@@ -141,7 +149,13 @@ async fn immutable_metadata_survives_new_clients_and_artifact_directory_copy() {
         .await
         .unwrap();
     assert_eq!(another_registry.received_requests().await.unwrap().len(), 1);
-    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    server.reset().await;
+    // 本机能校验通过的副本不能证明当前远端仍提供该层。
+    assert!(matches!(
+        next.blobs().get_metadata_descriptor(&object).await,
+        Err(OciError::BlobNotFound { .. })
+    ));
 }
 
 #[tokio::test]
@@ -227,6 +241,13 @@ async fn mutable_entry_is_fresh_and_digest_reads_can_reuse_cached_manifests() {
         .respond_with(ResponseTemplate::new(200).set_body_bytes(first.clone()))
         .mount(&server)
         .await;
+    Mock::given(method("HEAD"))
+        .and(path_regex(".*/manifests/sha256:.*"))
+        .respond_with(
+            ResponseTemplate::new(200).insert_header("Content-Length", first.len().to_string()),
+        )
+        .mount(&server)
+        .await;
     let old_client = client(&server, directory.path(), "test/cache");
     let old_index = old_client
         .manifests()
@@ -258,7 +279,7 @@ async fn mutable_entry_is_fresh_and_digest_reads_can_reuse_cached_manifests() {
         &first_digest
     );
     assert_eq!(current.transport().metadata_cache_stats().unwrap().hits, 1);
-    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
     assert!(
         current
             .manifests()
@@ -267,7 +288,37 @@ async fn mutable_entry_is_fresh_and_digest_reads_can_reuse_cached_manifests() {
             .is_err(),
         "本地命中也不能绕过描述符大小校验"
     );
-    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    server.reset().await;
+    Mock::given(method("HEAD"))
+        .and(path_regex(".*/manifests/sha256:.*"))
+        .respond_with(ResponseTemplate::new(200).insert_header("Content-Length", "1"))
+        .mount(&server)
+        .await;
+    assert!(
+        current
+            .manifests()
+            .fetch_artifact(&first_digest)
+            .await
+            .is_err()
+    );
+    server.reset().await;
+    assert!(
+        current
+            .manifests()
+            .get_with_digest(&first_digest)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        current
+            .manifests()
+            .fetch_artifact(&first_digest)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -287,7 +338,26 @@ async fn successful_metadata_writes_warm_the_next_process_but_failed_writes_do_n
     let oci = client(&server, directory.path(), "test/cache");
     let digest = oci.manifests().initial_marker_digest().unwrap();
     oci.manifests().write_initial_marker().await.unwrap();
+    let size = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .find(|request| {
+            request
+                .url
+                .path()
+                .ends_with("/manifests/nixcache-initialized")
+        })
+        .unwrap()
+        .body
+        .len();
     let next = client(&server, directory.path(), "test/cache");
+    Mock::given(method("HEAD"))
+        .and(path_regex(".*/manifests/sha256:.*"))
+        .respond_with(ResponseTemplate::new(200).insert_header("Content-Length", size.to_string()))
+        .mount(&server)
+        .await;
     let uploaded = next
         .manifests()
         .fetch_artifact(&digest)

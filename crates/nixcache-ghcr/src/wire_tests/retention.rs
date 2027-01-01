@@ -220,10 +220,19 @@ async fn permission_probe_only_deletes_its_exclusive_empty_version() {
     );
     let probe_row =
         format!(r#"{{"id":9,"name":"{digest}","metadata":{{"container":{{"tags":["{TAG}"]}}}}}}"#);
+    let package = |count: usize| {
+        Bytes::from(format!(
+            r#"{{"id":1,"name":"cache/nix-cache","package_type":"container","visibility":"private","owner":{{"login":"test","id":2,"type":"Organization"}},"version_count":{count}}}"#
+        ))
+    };
     for response in [
         body,
+        package(2),
         Bytes::from(format!("[{cache_row},{probe_row}]")),
+        package(2),
+        package(1),
         Bytes::from(format!("[{cache_row}]")),
+        package(1),
     ] {
         transport.get_responses.push(MockResponse {
             status: StatusCode::OK,
@@ -231,6 +240,15 @@ async fn permission_probe_only_deletes_its_exclusive_empty_version() {
             ..Default::default()
         });
     }
+    // 模拟 Packages 删除完成后，注册表按原摘要查询也已不可见。
+    transport.add_route(
+        "HEAD",
+        &format!("/manifests/{digest}"),
+        MockResponse {
+            status: StatusCode::NOT_FOUND,
+            ..Default::default()
+        },
+    );
     oci.retention().check_delete_permission().await.unwrap();
     assert_eq!(transport.delete_requests.len(), 1);
     assert!(
