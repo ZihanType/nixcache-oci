@@ -1,15 +1,11 @@
-use crate::{error::CommandStderr, terminal::TerminalError};
-use error2::prelude::*;
-use nixcache_core::diagnostic;
-use std::num::TryFromIntError;
 use std::{
-    fmt, fs::TryLockError, io, net::AddrParseError, process::ExitStatus, str::Utf8Error,
-    time::SystemTimeError,
+    fmt, fs::TryLockError, io, net::AddrParseError, num::TryFromIntError, process::ExitStatus,
+    str::Utf8Error, time::SystemTimeError,
 };
 
-use super::health::Reason;
 use axum::http::StatusCode;
-use nixcache_core::{CoreError, NarInfoParseError, TypeError, json::JsonError};
+use error2::prelude::*;
+use nixcache_core::{CoreError, NarInfoParseError, TypeError, diagnostic, json::JsonError};
 use nixcache_ghcr::{OciError, TokenError, TransportError};
 use ring::error::Unspecified;
 use serde::Serialize;
@@ -18,8 +14,14 @@ use strum::EnumDiscriminants;
 use tempfile::PersistError;
 use tokio::{sync::AcquireError, task::JoinError, time::error::Elapsed};
 
-use super::download::{ArchiveHash, LengthMismatch};
-use crate::{BuilderError, credentials::CredentialError, options::CliError};
+use super::{
+    download::{ArchiveHash, LengthMismatch},
+    health::Reason,
+};
+use crate::{
+    BuilderError, credentials::CredentialError, error::CommandStderr, options::CliError,
+    terminal::TerminalError,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) enum ServerCause {
@@ -96,8 +98,9 @@ impl ProxyIndexError {
 
     #[track_caller]
     pub(super) fn from_project(error: &BuilderError) -> Self {
-        use crate::diagnostic::render;
         use BuilderError::*;
+
+        use crate::diagnostic::render;
         // 公开代理状态只携带分类，完整来源留在本地或受保护的诊断中。
         diagnostic!("核实缓存索引失败\n{}", render(error));
         match error {
@@ -454,6 +457,7 @@ impl Failures {
         }
         .build()
     }
+
     pub(super) fn check(mut errors: Vec<ProxyError>) -> Result<(), ProxyError> {
         match errors.len() {
             0 => Ok(()),
@@ -672,25 +676,36 @@ pub enum ProxyError {
 }
 
 impl ProxyError {
-    /// 数据校验失败使用 EX_DATAERR，供临时登录区别于可重试的凭据或网络故障。
-    /// `None` 表示不是正常退出的 Nix 构建失败，调用方按故障类型处理。
-    pub(crate) fn build_exit(&self) -> Option<i32> {
+    /// `None` 表示没有受托构建的退出状态，按工具自身失败处理。
+    pub(crate) fn build_exit(&self) -> Option<ExitStatus> {
         if let Self::Build {
             source: BuildError::NixBuild { status, .. },
             ..
         } = self
         {
-            status.code()
+            Some(*status)
         } else {
             None
         }
     }
-    pub fn is_integrity_error(&self) -> bool {
+
+    // 只有已经分类的连接、认证和服务启动故障允许操作者选择重试或降级。
+    pub(super) fn can_retry(&self) -> bool {
         match self {
-            Self::Index { source, .. } => source.is_integrity(),
+            Self::Index { source, .. } => !source.is_integrity(),
             Self::Multiple {
                 value: failures, ..
-            } => failures.0.iter().any(Self::is_integrity_error),
+            } => failures.0.iter().all(Self::can_retry),
+            Self::SessionFile { .. }
+            | Self::Credentials { .. }
+            | Self::Token { .. }
+            | Self::VerifySaved { .. }
+            | Self::ReadBack { .. }
+            | Self::Revoke { .. }
+            | Self::Revoked { .. }
+            | Self::Upstream { .. }
+            | Self::Bind { .. }
+            | Self::Server { .. } => true,
             Self::Build { .. }
             | Self::Logout { .. }
             | Self::RelativePartialDir { .. }
@@ -698,24 +713,17 @@ impl ProxyError {
             | Self::UnexpectedDiskSettings { .. }
             | Self::PersonalAddress { .. }
             | Self::DuplicateStdin { .. }
-            | Self::SessionFile { .. }
             | Self::ReadyFile { .. }
             | Self::NotificationConflict { .. }
-            | Self::Revoked { .. }
             | Self::Home { .. }
             | Self::Directory { .. }
             | Self::Clear { .. }
             | Self::Busy { .. }
             | Self::NonInteractive { .. }
-            | Self::Credentials { .. }
-            | Self::Token { .. }
             | Self::Terminal { .. }
             | Self::ReadSecret { .. }
             | Self::Prompt { .. }
-            | Self::Revoke { .. }
             | Self::DeleteSecret { .. }
-            | Self::VerifySaved { .. }
-            | Self::ReadBack { .. }
             | Self::Io { .. }
             | Self::Timeout { .. }
             | Self::Clock { .. }
@@ -730,10 +738,7 @@ impl ProxyError {
             | Self::Project { .. }
             | Self::Cli { .. }
             | Self::Oci { .. }
-            | Self::Upstream { .. }
-            | Self::Bind { .. }
-            | Self::AddrParse { .. }
-            | Self::Server { .. } => false,
+            | Self::AddrParse { .. } => false,
         }
     }
 }

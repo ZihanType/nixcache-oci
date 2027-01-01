@@ -11,7 +11,9 @@ use error2::prelude::*;
 use nixcache_core::{
     IndexEntry, PublicKey, Repository, StoreHash, SystemArch, diagnostic, runtime_info,
 };
-use nixcache_ghcr::{ContentDigest, OciClient, ReqwestTransport, reader, roles::Upload};
+use nixcache_ghcr::{
+    ContentDigest, OciClient, RegistryCredentials, ReqwestTransport, reader, roles::Upload,
+};
 use reqwest::{Client, redirect::Policy};
 use tokio::{net::TcpListener, signal::ctrl_c};
 
@@ -26,7 +28,7 @@ use crate::{
     },
     production::Production,
     registry::Access,
-    server::error::{proxy_error, proxy_index_error},
+    server::error::proxy_error,
 };
 
 #[cfg(unix)]
@@ -34,6 +36,8 @@ mod build;
 #[cfg(unix)]
 pub use build::{Build, capture, drain, notify_nix_build};
 
+mod control;
+pub use control::{BeforeBuild, ControlError, Exec, ExecTemporary, GuardNix};
 mod download;
 mod error;
 mod health;
@@ -91,8 +95,8 @@ pub struct Args {
     signing_key_stdin: bool,
 
     /// 固定生产清单摘要。刷新只重新核实原快照，不跟随最新标签。
-    #[arg(long)]
-    snapshot_digest: Option<String>,
+    #[arg(long,value_parser=ContentDigest::parse)]
+    snapshot_digest: Option<ContentDigest>,
 
     /// 仅监听本机，使用个人 GHCR 只读凭据，生成独立的本地 netrc
     #[arg(long, required_if_eq("github_token_stored", "true"))]
@@ -257,6 +261,20 @@ pub(crate) async fn run(
     ctx: &Inputs,
     grant: Option<Ticket<Upload>>,
 ) -> Result<(), ProxyError> {
+    let service = prepare(args, ctx, grant, None, shutdown_signal())
+        .await
+        .attach()?;
+    service.await.attach()
+}
+
+// 先绑定端口、核实生产索引并持有独占会话，临时代理无须轮询就绪文件或解释子进程退出码。
+async fn prepare<F: Future<Output = ()> + Send + 'static>(
+    args: Args,
+    ctx: &Inputs,
+    grant: Option<Ticket<Upload>>,
+    token: Option<RegistryCredentials>,
+    shutdown: F,
+) -> Result<impl Future<Output = Result<(), ProxyError>> + Send + use<F>, ProxyError> {
     let directory = args.directory().attach()?;
     #[cfg(unix)]
     if args.signing_key_stdin
@@ -264,13 +282,7 @@ pub(crate) async fn run(
     {
         return proxy_error::DuplicateStdin2.fail();
     }
-    let pinned = args
-        .snapshot_digest
-        .as_deref()
-        .map(ContentDigest::parse)
-        .transpose()
-        .map_err(|_| proxy_index_error::Integrity2.build())
-        .context(proxy_error::Index2)?;
+    let pinned = args.snapshot_digest.clone();
     let (repo, registry) = args.oci.resolve().context(proxy_error::Cli2)?;
     let addr = args.bind.socket_addr();
     let port = addr.port();
@@ -289,7 +301,7 @@ pub(crate) async fn run(
         }
         Some(secrets.credentials())
     } else {
-        None
+        token
     };
     let listener = TcpListener::bind(addr).await.context(proxy_error::Bind2)?;
     let index_dir = args
@@ -472,25 +484,27 @@ pub(crate) async fn run(
     if let Ok(listening) = listener.local_addr() {
         runtime_info!("缓存代理监听端口 {}", listening.port());
     }
-    let serve = async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
-            .await
-            .context(proxy_error::Server2)
-    };
-    if let Some(session) = session {
-        tokio::select! {
-            result=serve=>result,
-            revoked=session.revoked()=> { revoked.attach()?; proxy_error::Revoked2.fail() },
+    Ok(async move {
+        let serve = async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown)
+                .await
+                .context(proxy_error::Server2)
+        };
+        if let Some(session) = session {
+            tokio::select! {
+                result=serve=>result,
+                revoked=session.revoked()=> { revoked.attach()?; proxy_error::Revoked2.fail() },
+            }
+        } else {
+            let result = serve.await.attach();
+            #[cfg(unix)]
+            if let Some(builds) = builds {
+                builds.finish().await.attach()?;
+            }
+            result
         }
-    } else {
-        let result = serve.await.attach();
-        #[cfg(unix)]
-        if let Some(builds) = builds {
-            builds.finish().await.attach()?;
-        }
-        result
-    }
+    })
 }
 
 #[cfg(test)]

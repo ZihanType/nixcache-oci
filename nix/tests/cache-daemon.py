@@ -11,7 +11,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-CONTROL = Path(__file__).resolve().parents[1] / "cache-control.sh"
+NIX = Path(__file__).resolve().parents[1]
+CONTROL = Path("target/debug/nixcache").resolve()
 KEY = "fixture:" + base64.b64encode(bytes(32)).decode()
 requests = []
 
@@ -63,7 +64,7 @@ def main():
         root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         public = serve("public", stack)
         port = serve("local", stack)
-        nix = subprocess.check_output(["bash", CONTROL.parent / "native-nix.sh"], text=True).strip()
+        nix = subprocess.check_output(["bash", NIX / "native-nix.sh"], text=True).strip()
         daemon = os.environ.get("NIX_DAEMON_BIN", nix)
         socket = root / "socket"
         env = {
@@ -80,12 +81,7 @@ def main():
             f"trusted-users = root {pwd.getpwuid(os.getuid()).pw_name} {os.getuid()}\nallowed-users = *\n"
             f"build-users-group =\nsubstituters = http://127.0.0.1:{public}\n"
         )
-        profile = root / "profile"
         client = root / "nix"
-        profile.write_text(
-            f"another/fixture\n{KEY}\nhttps://example.invalid\n{port}\n{public}\n"
-            f"{client}\n/unused\n{CONTROL.parent}/before-build.sh\n{Path('target/debug/nixcache').resolve()}\n"
-        )
         netrc = root / f".cache/nixcache-proxy/another/fixture/local-{port}.netrc"
         netrc.parent.mkdir(parents=True)
         netrc.write_text("machine 127.0.0.1 login client password example\n")
@@ -111,11 +107,9 @@ def main():
             # 使用空的独立 store。即使钩子失效，测试派生也没有可执行的构建器。
             result = subprocess.run(
                 [
-                    "bash",
-                    CONTROL,
-                    "--profile-file",
-                    profile,
-                    "--nix",
+                    CONTROL, "guard-nix", "--repo", "another/fixture", "--public-key", KEY,
+                    "--upstream", "https://example.invalid", "--service-port", str(port),
+                    "--native-nix", client, "--",
                     "build",
                     "--store",
                     "unix://" + str(socket),

@@ -55,6 +55,12 @@ pub enum Commands {
         #[command(flatten)]
         auth: AuthTokenArgs,
     },
+    /// 通过常驻代理执行 -- 后的命令
+    Exec(server::Exec),
+    /// 启动独立的临时代理，核实生产索引后执行 -- 后的命令
+    ExecTemporary(server::ExecTemporary),
+    /// Home Manager 的原生 Nix 入口，只有构建类操作才使用代理
+    GuardNix(server::GuardNix),
     /// 管理个人机器的 GHCR 只读凭据
     Auth(server::AuthArgs),
     /// 清理本机下载残片
@@ -109,6 +115,8 @@ pub enum Commands {
     /// 执行已经登记的 Nix 构建，按进程结果保存可验证报告与密封日志
     #[cfg(unix)]
     Build(server::Build),
+    /// Nix 构建前钩子只检查当前调用的读取状态
+    BeforeBuild(server::BeforeBuild),
     /// 从标准输入读取本次调用的代理状态或刷新响应
     ProxyStatus(server::Check),
     /// 结束本机构建通知并等待已接收的归档和元数据处理完毕，保留读取服务

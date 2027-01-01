@@ -4,6 +4,7 @@ import gzip
 import hashlib
 import json
 import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -15,6 +16,8 @@ drv = "/nix/store/" + "0" * 32 + "-private.drv"
 path = drv.removesuffix(".drv")
 secret = b"private-log-sentinel"
 for status, blocked, conflict, seal_blocked in (
+        (-signal.SIGINT, False, False, False), (-signal.SIGTERM, False, False, False),
+        (143, False, False, False), (65, False, False, False), (74, False, False, False),
         (42, True, False, False), (42, False, False, False),
         (42, False, True, False), (42, False, False, True),
         (0, False, True, False), (0, True, False, False), (0, False, False, False)):
@@ -47,7 +50,7 @@ cat >&2 <<'EOF'
 {log}private-log-sentinel
 EOF
 printf '\\377' >&2
-exit {status}
+{"kill -" + str(-status) + " $$" if status < 0 else "exit " + str(status)}
 """)
         (root/"nix").chmod(0o700)
         context = ["--repo", "other/cache", "--system", system, "--run-repository", "other/ci",
@@ -72,10 +75,12 @@ exit {status}
             (root/"plain").unlink()
             return data
         if status:
-            assert ("failure-ready=true" in (root/"outputs").read_text()) == (not conflict and not seal_blocked and not blocked)
+            assert ("failure-ready=true" in (root/"outputs").read_text()) == (status > 0 and not conflict and not seal_blocked and not blocked)
+            if status < 0:
+                assert not (root/"failed-build.json").exists()
             if not seal_blocked:
                 raw=opened("build-diagnostic.enc")
-                assert secret in raw and b"\xff" in raw and b"42" in raw
+                assert secret in raw and b"\xff" in raw and str(abs(status)).encode() in raw and b"execute.rs:" in raw
         else:
             assert "nix-succeeded=true" in (root/"outputs").read_text()
             logs=root/"nixcache-build-log"
@@ -87,4 +92,4 @@ exit {status}
                 assert opened("build-diagnostic.enc")
             if conflict:
                 assert (root/"build.json").read_text()=="previous" and opened("build-diagnostic.enc")
-print("构建退出、事件流、部分回执资格和后处理故障的 7 种组合通过。")
+print("构建退出、事件流、部分回执资格和后处理故障的 12 种组合通过。")

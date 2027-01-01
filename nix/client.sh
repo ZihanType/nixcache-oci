@@ -9,7 +9,7 @@ case ${1:-} in
     "$tool" --help
     echo '个人模式为 auth login/status、list 和 metadata 提供本仓配置。'
     echo '指定 --repo 时请一并提供 --public-key，查询还需显式指定 GitHub 令牌来源。'
-    exec "$control" --help ;;
+    exec "$control" exec-temporary --help ;;
   auth)
     case ${2:-} in
       login|status) ;;

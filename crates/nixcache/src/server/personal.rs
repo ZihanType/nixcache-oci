@@ -1,11 +1,4 @@
 //! 系统凭据只交给当前用户的代理。Nix 使用独立的短期本地口令。
-use super::error::partial_error;
-use crate::credentials::credential_error;
-use crate::server::error::proxy_error;
-use crate::server::error::session_error;
-use error2::prelude::*;
-use nixcache_core::Repository;
-use nixcache_core::{diagnostic, local_notice};
 use std::{
     env, fs,
     io::{self, IsTerminal, Write},
@@ -15,7 +8,6 @@ use std::{
     time::Duration,
 };
 
-use crate::terminal::read_secret;
 use axum::{
     Router,
     extract::Request,
@@ -31,6 +23,8 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use clap::{Args, Subcommand};
+use error2::prelude::*;
+use nixcache_core::{Repository, diagnostic, local_notice};
 use nixcache_ghcr::{OciClient, RegistryCredentials, ReqwestTransport, reader};
 use ring::rand::{SecureRandom, SystemRandom};
 use tempfile::NamedTempFile;
@@ -39,16 +33,32 @@ use zeroize::Zeroizing;
 
 use super::{
     LiveIndex, ProxyError, ProxyIndexError,
-    error::{Failures, SessionError},
+    error::{Failures, SessionError, partial_error},
     partial,
 };
-use crate::{credentials, init::check_private_package, inputs::Inputs, options::OciTargetArgs};
+use crate::{
+    credentials,
+    credentials::credential_error,
+    init::check_private_package,
+    inputs::Inputs,
+    options::OciTargetArgs,
+    server::error::{proxy_error, session_error},
+    terminal::read_secret,
+};
 
 const GHCR: &str = "org.nixos.nixcache.ghcr";
 #[derive(Args, Debug)]
 pub struct AuthArgs {
     #[command(subcommand)]
     command: Auth,
+}
+
+impl AuthArgs {
+    pub(super) fn login(target: OciTargetArgs) -> Self {
+        Self {
+            command: Auth::Login(target),
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]

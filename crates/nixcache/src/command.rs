@@ -16,7 +16,7 @@ use crate::{
     BuilderError,
     artifact::{self, ArtifactError},
     cli::{Cli, Commands, Deletion},
-    diagnostic, github,
+    delegated, diagnostic, github,
     init::{self, check_scheduling, initialize_cache},
     inputs::{Inputs, in_actions},
     inventory::{self, probe},
@@ -48,6 +48,8 @@ enum AppError {
     #[error2(display("{source}"))]
     Proxy { source: ProxyError },
     #[error2(display("{source}"))]
+    Control { source: server::ControlError },
+    #[error2(display("{source}"))]
     Cli { source: CliError },
     #[error2(display("{source}"))]
     Artifact { source: ArtifactError },
@@ -76,7 +78,7 @@ impl AppError {
         match self {
             Self::Publication { .. } => "无法核实发布计划、回执或生产快照，已停止发布",
             Self::Snapshot { .. } => "无法核实原验收快照、归档或复验有效期，请重新构建",
-            Self::Proxy { .. } => "GHCR 代理或凭据操作失败",
+            Self::Proxy { .. } | Self::Control { .. } => "GHCR 代理或凭据操作失败",
             Self::Build {
                 source: BuilderError::Flake { .. },
                 ..
@@ -153,17 +155,21 @@ async fn run_cli() {
         if in_actions() {
             public_warning!("{}", error.public_message());
         }
-        // 临时代理按退出状态区别完整性故障和终端故障，均不得转入回源菜单。
-        let code = match &error {
-            AppError::Proxy {
-                source: ProxyError::Prompt { .. },
+        match &error {
+            AppError::Proxy { source, .. } => {
+                if let Some(status) = source.build_exit() {
+                    delegated::terminate(status);
+                }
+            }
+            AppError::Control {
+                source: server::ControlError::Command { status, .. },
                 ..
-            } => 74, // EX_IOERR
-            AppError::Proxy { source, .. } if source.is_integrity_error() => 65, // EX_DATAERR
-            AppError::Proxy { source, .. } => source.build_exit().unwrap_or(1),
-            _ => 1,
-        };
-        process::exit(code);
+            } => {
+                delegated::terminate(*status);
+            }
+            _ => {}
+        }
+        process::exit(1);
     }
 }
 
@@ -204,12 +210,17 @@ fn parse_cli() -> Result<Cli, ParseError> {
 async fn run() -> Result<(), AppError> {
     let cli = parse_cli().unwrap_or_else(|error| {
         // clap 的详细诊断可能包含原始参数、路径和派生出的建议值。
-        if in_actions() && error.use_stderr() {
+        if !error.use_stderr() {
+            error.exit()
+        }
+        if in_actions() {
             logging::install(None, None, false, LogLevel::Off);
             public_warning!("命令行参数无效");
-            process::exit(error.exit_code());
+        } else if error.print().is_err() {
+            logging::install(None, None, true, LogLevel::Off);
+            public_warning!("命令行参数无效，无法显示详细帮助");
         }
-        error.exit()
+        process::exit(1)
     });
     #[cfg(feature = "test-ghcr")]
     fixtures::install(cli.fixtures);
@@ -250,6 +261,9 @@ async fn run() -> Result<(), AppError> {
 async fn execute(command: Commands, ctx: &Inputs) -> Result<(), AppError> {
     ctx.validate().context(app_error::Cli2)?;
     match command {
+        Commands::Exec(args) => args.run(ctx).await.context(app_error::Control2)?,
+        Commands::ExecTemporary(args) => args.run(ctx).await.context(app_error::Control2)?,
+        Commands::GuardNix(args) => args.run(ctx).await.context(app_error::Control2)?,
         Commands::Auth(args) => server::authenticate(args, ctx)
             .await
             .context(app_error::Proxy2)?,
@@ -295,6 +309,7 @@ async fn execute(command: Commands, ctx: &Inputs) -> Result<(), AppError> {
         } => metrics::run(&directory, expected.as_deref(), &output, ctx, repo)
             .context(app_error::Build2)?,
 
+        Commands::BeforeBuild(args) => args.run().await.context(app_error::Control2)?,
         Commands::ProxyStatus(args) => args.run().context(app_error::Proxy2)?,
         Commands::Proxy(args) => {
             #[cfg(unix)]

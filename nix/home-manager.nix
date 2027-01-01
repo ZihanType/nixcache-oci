@@ -56,29 +56,27 @@ let
       )
     }
   '';
-  # 日常命令无需读取工作区。公开参数随代次固定，令牌和本地口令不进 store。
-  profile = pkgs.writeText "nixcache-profile" (
-    lib.concatStringsSep "\n" [
-      repo
-      policy.publicKey
-      upstream
-      port
-      (toString policy.temporaryPort)
-      (lib.getExe policy.nixPackage)
-      "${../release-manifest.json}"
-      "${./before-build.sh}"
-      (lib.getExe tool)
-    ]
-  );
+  # 常驻、临时和日常 Nix 操作直接使用同一代次的原生程序。
   control = pkgs.writeShellScript "nix-cache-control" ''
-    # 子命令直接使用原生 Nix，防止再次进入同一包装器并重置本次故障选择。
-    export PATH=${
-      lib.makeBinPath [
-        policy.nixPackage
-        pkgs.curl
-      ]
-    }:$PATH
-    exec ${pkgs.bash}/bin/bash ${./cache-control.sh} --profile-file ${profile} "$@"
+    operation=$1
+    shift
+    if [[ $operation == exec-temporary ]]; then
+      set -- --temporary-port ${toString policy.temporaryPort} "$@"
+    fi
+    exec ${lib.getExe tool} "$operation" ${lib.escapeShellArgs [
+      "--repo"
+      repo
+      "--public-key"
+      policy.publicKey
+      "--upstream"
+      upstream
+      "--service-port"
+      port
+      "--native-nix"
+      (lib.getExe policy.nixPackage)
+      "--failure-directory"
+      "${config.xdg.stateHome}/nixcache-proxy/${lib.toLower repo}/diagnostics"
+    ]} "$@"
   '';
   client = pkgs.writeShellScriptBin "nixcache" ''
     exec ${pkgs.bash}/bin/bash ${./client.sh} ${
@@ -97,7 +95,7 @@ let
         --nixcache-tool-path) printf '%s\n' ${lib.getExe tool}; exit ;;
       esac
     fi
-    exec ${control} --nix "$@"
+    exec ${control} guard-nix -- "$@"
   '';
 in
 {

@@ -22,6 +22,7 @@ use tokio::{
 use super::{build_identity, graph::Plan, now, save_observation};
 use crate::{
     artifact::{Run, deliver, private_file, write_new},
+    delegated::Supervisor,
     diagnostic::render,
     error::builder_error,
     inputs::Inputs,
@@ -288,6 +289,7 @@ impl Build {
             failures: Vec::new(),
             owned: None,
         };
+        let supervisor = Supervisor::new().context(proxy_error::Io2)?;
         let mut child = Command::new("nix")
             .args([
                 "build",
@@ -325,7 +327,12 @@ impl Build {
         let mut bytes = Vec::new();
         use tokio::io::AsyncReadExt;
         let ((status, end), received, ()) = tokio::join!(
-            async { (child.wait().await.context(proxy_error::Io2), now().attach()) },
+            async {
+                (
+                    supervisor.wait(&mut child).await.context(proxy_error::Io2),
+                    now().attach(),
+                )
+            },
             stdout.read_to_end(&mut bytes),
             recording.collect(stderr, &raw),
         );
@@ -425,15 +432,19 @@ impl Build {
         for trace in recording.failures {
             detail.extend_from_slice(trace.as_bytes());
         }
+        // 信号中止只有诊断，没有可用于部分发布的失败回执或交付标记。
+        if status.code().is_none() {
+            return Err(build_error::NixBuild2 { status }
+                .build()
+                .context(proxy_error::Build2));
+        }
         let failed = plan.failed_report().attach().and_then(|body| {
             write_new(&dir.join("failed-build.json"), &body)
                 .context(builder_error::Artifact2)
                 .context(proxy_error::Project2)
         });
         match failed {
-            Ok(()) if status.code().is_some() && recording.raw_complete && stdout_complete => {
-                *report = Some(FailureReport)
-            }
+            Ok(()) if recording.raw_complete && stdout_complete => *report = Some(FailureReport),
             Ok(()) => {}
             Err(error) => detail.extend_from_slice(render(&error).as_bytes()),
         }

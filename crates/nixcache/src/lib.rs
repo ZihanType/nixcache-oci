@@ -2,6 +2,7 @@ pub mod artifact;
 pub mod cli;
 pub mod command;
 mod credentials;
+mod delegated;
 pub mod inputs;
 mod registry;
 

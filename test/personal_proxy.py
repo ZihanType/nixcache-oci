@@ -76,6 +76,132 @@ def proxy(cli, reader, root, *extra, token=None):
             assert not netrc.exists()
 
 
+
+def check_execution(cli, reader, root, snapshot, directory, calls):
+    # 真实临时代理、模拟凭据库和回环 GHCR，预取与切换使用隔离的原生 Nix 替身。
+    native = root / "nix"
+    native.write_text("""#!/bin/sh
+case "$1 $2" in
+  "store info") echo '{"trusted":true}' ;;
+  "store add") echo /nix/store/test-before-build ;;
+  *) exit 64 ;;
+esac
+""")
+    native.chmod(0o700)
+    port = free_port()
+    netrc = directory / f"local-{port}.netrc"
+    marker = root / "executed"
+    command = root / "switch"
+    command.write_text("""#!/bin/sh
+set -eu
+case "$NIX_CONFIG" in
+  *"substituters = http://127.0.0.1:$PORT/_runs/"*"/private"*) ;;
+  *) exit 80 ;;
+esac
+test -s "$HOME/.cache/nixcache-proxy/$CACHE_REPO/local-$PORT.netrc"
+echo "$NIX_CONFIG" >> "$HOME/executed"
+case "$EXIT" in
+  INT|TERM) stty -echo </dev/tty; kill -"$EXIT" "$$" ;;
+  stdin) cat > "$HOME/received" ;;
+  *) exit "$EXIT" ;;
+esac
+""")
+    command.chmod(0o700)
+    worker = {**reader, "PORT": str(port)}
+    def args(service, *extra):
+        return [cli.binary, "--test-ghcr-port", cli.port, "--test-vault", reader["TEST_VAULT"],
+                "exec-temporary", "--native-nix", native, "--repo", reader["CACHE_REPO"],
+                "--upstream", "https://example.invalid", "--public-key", reader["PUBLIC_KEY"],
+                "--service-port", str(service), "--temporary-port", str(port),
+                "--private-only", "--segments", "memory", *extra, "--", command]
+
+    strict = ["--credentials", "stored", "--non-interactive", "--snapshot-digest", snapshot]
+    # 首次部署时没有常驻服务，固定快照通过后即可执行。第二次部署时保留旧会话。
+    service = free_port()
+    run = lambda argv, status="0": subprocess.run(argv, env={**worker, "EXIT": status},
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=20, text=True)
+    result = run(args(service, *strict))
+    assert result.returncode == 0 and marker.exists() and not netrc.exists(), result.stderr
+    marker.unlink()
+    for flags in (strict[:-1] + ["sha256:" + "f" * 64], ["--non-interactive", "--credentials", "login"],
+                  ["--non-interactive", "--credentials", "temporary"], ["--non-interactive"]):
+        result = run(args(service, *flags))
+        assert result.returncode == 1 and not marker.exists() and not netrc.exists(), result.stderr
+        assert "请输入" not in result.stderr and "输入 r 重试" not in result.stderr
+    with socket.socket() as occupied:
+        occupied.bind(("127.0.0.1", port))
+        occupied.listen()
+        netrc.write_text("old")
+        result = run(args(service, *strict))
+        assert result.returncode == 1 and "bind" in result.stderr and netrc.read_text() == "old"
+        assert not marker.exists()
+        netrc.unlink()
+    # 临时凭据不能带到常驻代理。命令已成功时，不因接管失败而重放。
+    with terminal(args(service, "--credentials", "temporary", "--wait-for-service"),
+                  {**worker, "EXIT": "0"}) as tty:
+        tty.prompt(PROMPT)
+        tty.send(b"fixture-pat\n")
+        assert "常驻代理尚未就绪".encode() in tty.finish(1)
+    assert marker.read_text().count("substituters = http://") == 1 and not netrc.exists()
+    marker.unlink()
+    calls.write_text("")
+    for mode in ("temporary", "login"):
+        argv = args(service, "--credentials", mode)
+        with terminal(argv, {**worker, "EXIT": "0"}) as tty:
+            tty.prompt(PROMPT)
+            tty.send(b"unique-secret\x04")
+            error = tty.finish(1)
+            assert "终端".encode() in error and "输入 r 重试".encode() not in error
+        assert not marker.exists() and not netrc.exists()
+    assert not calls.read_text()
+    # 第一次输入令牌后故意触发绑定冲突。重新绑定需要重新输入一次性令牌，
+    # 已保存的登录凭据则只从本机读取，不能再次登录或撤销其他会话。
+    for mode in ("temporary", "login"):
+        calls.write_text("")
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", port))
+            occupied.listen()
+            with terminal(args(service, "--credentials", mode),
+                          {**worker, "EXIT": "0", "FAULT": "login"}, echo=False) as tty:
+                tty.prompt(PROMPT)
+                tty.send(b"fixture-pat\n")
+                tty.newline()
+                deadline = time.monotonic() + 10
+                while "输入 r 重试".encode() not in os.pread(tty.stderr.fileno(), 65536, 0):
+                    assert tty.process.poll() is None and time.monotonic() < deadline
+                    time.sleep(0.02)
+                occupied.close()
+                tty.send(b"r\n")
+                if mode == "temporary":
+                    tty.prompt(PROMPT)
+                    tty.send(b"fixture-pat\n")
+                assert b"fixture-pat" not in tty.finish(0)
+        assert marker.exists() and not netrc.exists()
+        marker.unlink()
+        if mode == "login":
+            assert sum(call.startswith("store ") for call in calls.read_text().splitlines()) == 1
+            (root / "saved").unlink()
+        else:
+            assert not calls.read_text()
+    with proxy(cli, reader, root, "--segments", "memory", "--non-interactive") as (_, _, existing):
+        regular = int(existing.stem.split("-")[-1])
+        original = existing.stat().st_ino
+        argv = args(regular, *strict, "--wait-for-service")
+        for status in (65, 74, 143, 0, 0):
+            result = run(argv, str(status))
+            assert result.returncode == status, result.stderr
+            assert ("常驻代理已验证" in result.stderr) == (status == 0)
+            assert existing.stat().st_ino == original and not netrc.exists()
+        for name, number in (("TERM", signal.SIGTERM), ("INT", signal.SIGINT)):
+            with terminal(argv, {**worker, "EXIT": name}) as tty:
+                assert b"control.rs:" in tty.finish(-number)
+            assert not netrc.exists() and existing.stat().st_ino == original
+        import re
+        runs = re.findall(r"/_runs/([a-zA-Z0-9]+)/private", marker.read_text())
+        assert len(set(runs)) == len(runs) == 7
+    native.unlink()
+    marker.unlink()
+
 def check_personal_proxy(cli, env, check, writes, packages, reads, tags, blobs, *, auth_only=False):
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
@@ -280,6 +406,7 @@ exit 1
                 assert not calls.read_text() and not ready.exists() and not list(directory.glob("local-*.netrc"))
                 assert sum(path == "/token" for _, path, _ in packages.personal_calls) == requests
                 assert not writes
+        check_execution(cli, reader, root, tags["cache-index"], directory, calls)
         if auth_only:
             check_login("")
             with proxy(cli, reader, root, "--segments", "memory", "--log-level", "info", token=token) as (read, _, _):

@@ -133,7 +133,7 @@ def check_login(cli, env):
         with terminal(login, env) as tty:
             tty.prompt(PROMPT)
             tty.send(value)
-            tty.finish(74)
+            assert "终端".encode() in tty.finish(1)
     for value in ["　 ", "unique-secret bad", "unique-secret\tbad"]:
         with terminal(login, env, echo=False) as tty:
             tty.prompt(PROMPT)
@@ -164,12 +164,12 @@ def check_proxy(cli, env):
           ["--registry-username", "ignored"])),
     ]:
         with terminal(args, env) as tty:
-            tty.finish(2)
+            tty.finish(1)
     with terminal([*personal, "--github-token-tty", "--token-read-file", ready], env) as tty:
         tty.finish(1)
     no_terminal = subprocess.run(interactive, env=env, capture_output=True,
                                  start_new_session=True, stdin=subprocess.DEVNULL, timeout=10)
-    assert no_terminal.returncode == 74
+    assert no_terminal.returncode == 1 and "控制终端".encode() in no_terminal.stderr
     for value, status in ((b"  \n", 1), (b"unique-secret bad\n", 1), (b"unique-secret\tbad\n", 1),
                           (b"unique-secret\x03", -signal.SIGINT)):
         with terminal(interactive, env) as tty:
@@ -208,10 +208,10 @@ def check_decrypt(cli, env):
     for args in (report, decrypt):
         for extra in (["--backup", "unused"], ["--allow-dialog"], ["--artifact-key-stored"],
                       ["--non-interactive"]):
-            run(*args, *extra, code=2)
-        run(*source, *args, *source, code=2)
+            run(*args, *extra, code=1)
+        run(*source, *args, *source, code=1)
     for action in ("init-key", "import-key"):
-        run("artifact", action, code=2)
+        run("artifact", action, code=1)
     # 即使环境中有正确密钥，也不能补齐、替换或重试显式指定的文件。
     wrong = root / "wrong"
     wrong.write_bytes(base64.b64encode(os.urandom(32)))
@@ -240,7 +240,7 @@ def check_decrypt(cli, env):
     directory = ["artifact", "decrypt", "--input-dir", incoming, "--output-dir", outgoing]
     for extra in (["--input-dir", incoming], ["--output-dir", outgoing], directory[2:] + [sealed],
                   directory[2:] + ["--output", plain], directory[2:] + ["--input-dir", incoming]):
-        run("artifact", "decrypt", *extra, *source, code=2)
+        run("artifact", "decrypt", *extra, *source, code=1)
     (incoming / "ignored.txt").write_text("not encrypted")
     (incoming / "link.enc").symlink_to(sealed)
     (incoming / "cycle").symlink_to(incoming)

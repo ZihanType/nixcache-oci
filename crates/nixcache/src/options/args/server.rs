@@ -1,5 +1,9 @@
+use std::{
+    net::{AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroU16,
+};
+
 use clap::Args;
-use std::net::{AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub const DEFAULT_SERVER_LISTEN: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 pub const DEFAULT_SERVER_PORT: u16 = 37515;
@@ -22,6 +26,13 @@ pub struct ServerBindArgs {
 }
 
 impl ServerBindArgs {
+    pub(crate) fn loopback(port: NonZeroU16) -> Self {
+        Self {
+            listen: Some(DEFAULT_SERVER_LISTEN),
+            port: Some(port.get()),
+        }
+    }
+
     pub fn socket_addr(&self) -> SocketAddr {
         SocketAddr::new(
             self.listen.unwrap_or(DEFAULT_SERVER_LISTEN),
@@ -32,9 +43,10 @@ impl ServerBindArgs {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+
     use super::*;
     use crate::cli::Cli;
-    use clap::Parser;
 
     #[test]
     fn only_omitted_addresses_receive_the_default() {

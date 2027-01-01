@@ -49,7 +49,7 @@ nixcache metadata
 
 ## 在缓存环境中执行命令
 
-Home Manager 安装的 `nixcache` 还提供 `exec` 和 `exec-temporary`。可用 `lib.getExe config.services.nixcache.client` 在 Nix 模块中取得该入口的绝对路径。
+原生工具提供 `exec` 和 `exec-temporary`。Home Manager 把仓库、公钥、上游、端口和原生 Nix 路径传给这两个 Rust 命令。可用 `lib.getExe config.services.nixcache.client` 在 Nix 模块中取得该入口的绝对路径。
 
 ```fish
 nixcache exec -- nix build "path:.#default"
@@ -57,7 +57,9 @@ nixcache exec --private-only -- bash ./build.sh
 nixcache exec-temporary --segments memory --credentials stored -- nix build "path:.#default"
 ```
 
-`exec` 使用常驻代理，`exec-temporary` 启动临时代理并在命令结束后关闭它。两者只处理 `--` 前的缓存参数。后面的命令按原始参数执行，子进程通过 `NIX_CONFIG` 使用选定的缓存。失败时保留退出码。缓存连接中断时先停下，只有明确选择重试或回源才会重新执行整个命令，请确认重复执行是安全的。
+`exec` 使用常驻代理，`exec-temporary` 启动临时代理并在命令结束后关闭它。两者只处理 `--` 前的缓存参数。后面的命令按原始参数执行，子进程通过 `NIX_CONFIG` 使用选定的缓存。直接使用原生工具时传入 `--repo`、`--public-key`、`--upstream`、`--service-port` 和 `--native-nix`，临时代理还需 `--temporary-port`。
+
+工具自身失败返回 1。受托命令失败时保留其退出码或原终止信号，代理故障和收尾错误另行报告。只有命令已经失败、缓存发生可恢复的故障且操作者明确选择继续时，才会重新执行命令。交互命令成功后遇到一般读取中断只告警，不重放。完整性故障、严格模式无法核实读取及要求接管的常驻服务未就绪会标明命令已成功、检查失败。具体原因和传播位置写入本机标准错误，可用 `--diagnostic-output` 指定尚不存在的私有诊断文件。
 
 - `--private-only` 限制代理只查私有源，故障时只允许重试或退出。
 - `--non-interactive` 禁止授权提示和故障菜单。临时代理必须指定 `--credentials stored`，无法保证静默读取时停止。常驻模式只检查已有服务。配合 `--sudo` 时使用 `sudo -n`。自行启动的命令需另行禁用交互。
@@ -82,9 +84,9 @@ bash nix/exec-temporary.sh --config "$cache_config" --segments memory --credenti
 
 - `stored` 读取系统凭据库中已有的 PAT，保留现有代理会话。
 - `login` 隐藏输入 PAT，验证后写入系统凭据库，并撤销旧代理会话，可能中断其他下载。
-- `temporary` 由代理通过 `--github-token-tty` 从控制终端隐藏读取本次使用的 PAT，不保存。常驻代理仍需单独配置凭据。
+- `temporary` 由代理从控制终端隐藏读取本次使用的 PAT，不保存。常驻代理仍需单独配置凭据。
 
-登录和临时令牌都在确认关闭回显后提示输入，去掉令牌首尾空白。输入期间按 Ctrl+C 取消或终端故障会退出整个命令，不进入故障菜单。包装器用 `--token-read-file` 指定空的输入完成标记，收到后才开始计算两分钟启动超时。只有远端核验通过、代理创建本地会话后才会写入 `--ready-file`。
+登录和临时令牌都在确认关闭回显后提示输入，去掉令牌首尾空白。输入期间按 Ctrl+C 取消或终端故障会退出整个命令，不进入故障菜单。临时代理与命令控制器在同一进程内。输入结束后才开始计算两分钟启动超时。只有独占端口、核实读取权限和生产索引并取得本次会话后，工具才会启动受托命令。
 
 源码入口调用 `bash nix/native-nix.sh` 获取原生 Nix 路径。它先查询包装器的 `nix --nixcache-native-path`，普通安装使用 `nix-store` 同目录的 Nix 或 PATH 中的 Nix。部署脚本需要提权时，执行一次查询，将同一绝对路径传给 `--native-nix` 和 `--` 后面的命令，确保预取与部署使用同一个程序。
 
@@ -93,6 +95,6 @@ set -l native_nix (bash nix/native-nix.sh)
 and bash nix/exec-temporary.sh --config "$cache_config" --native-nix "$native_nix" --segments memory --credentials stored --sudo -- "$native_nix" build "path:.#default"
 ```
 
-源码入口按本机平台和发行清单的 SHA-256 定位 Nix store 中的固定输出。若已回收该文件，继续检查已安装的包装器通过 `nix --nixcache-tool-path` 提供的原生程序和 PATH 上的单文件程序。没有匹配版本时才下载。显式指定 `--binary` 时只检查指定文件。所有来源都要在执行前校验临时副本。
+源码入口按本机平台和发行清单的 SHA-256 定位 Nix store 中的固定输出。若已回收该文件，继续检查已安装的包装器通过 `nix --nixcache-tool-path` 提供的原生程序和 PATH 上的单文件程序。没有匹配版本时才下载。显式指定 `--binary` 时只检查指定文件。所有来源都要在执行前校验临时副本。引导程序把同一份发行件作为可执行文件加入 Nix store，复查摘要并清理临时文件后直接执行原生入口。
 
-临时代理绑定端口并核对凭据和索引后，才写入认证文件和本次调用专用的就绪文件。端口冲突时不会使用旧会话。`login` 成功后，同一次调用内的重试直接读取已保存的凭据。`temporary` 每次重试都重新提示。
+端口冲突时不会使用旧会话。`login` 成功后，同一次调用内的重试直接读取已保存的凭据。`temporary` 每次重试都重新提示。

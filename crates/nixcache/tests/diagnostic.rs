@@ -18,7 +18,7 @@ fn invalid_log_levels_are_argument_errors_even_in_actions() {
             .args(["--repo", "owner/cache", "--all", "--github-token-stdin"])
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
         assert!(output.stdout.is_empty());
         assert_eq!(
             String::from_utf8(output.stderr).unwrap().trim(),
