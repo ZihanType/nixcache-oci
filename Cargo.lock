@@ -402,8 +402,7 @@ dependencies = [
 [[package]]
 name = "error2"
 version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddbbb7ce604f3517d39aea459e6af66904028a0583af37fa3157892df04229a6"
+source = "git+https://github.com/ZihanType/error2?rev=dac18354af46a9be51cd2b63980a27d836b64ae2#dac18354af46a9be51cd2b63980a27d836b64ae2"
 dependencies = [
  "append-only-vec",
  "error2-derive",
@@ -413,8 +412,7 @@ dependencies = [
 [[package]]
 name = "error2-derive"
 version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8670949b76b46ea95453d9838a0f0ae9a700f194ee32c8b7d25cd68a472d2241"
+source = "git+https://github.com/ZihanType/error2?rev=dac18354af46a9be51cd2b63980a27d836b64ae2#dac18354af46a9be51cd2b63980a27d836b64ae2"
 dependencies = [
  "heck",
  "proc-macro2",

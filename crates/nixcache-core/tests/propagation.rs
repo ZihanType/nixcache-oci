@@ -4,7 +4,9 @@ use std::{
     future::Future,
     num::ParseIntError,
     pin::pin,
+    sync::Barrier,
     task::{Context, Poll, Waker},
+    thread,
 };
 
 use error2::{Location, prelude::*};
@@ -113,8 +115,43 @@ fn crosses_crate_boundary() {
     let trace = locations(&error);
     assert_eq!(trace.len(), 2);
     assert_eq!(trace[0], sites[0].to_string());
-    assert!(trace[1].contains("nixcache-core/src/filter.rs:"));
+    assert!(
+        trace[1].contains("nixcache-core/src/filter.rs:"),
+        "{trace:?}"
+    );
     assert!(error.source().unwrap().is::<EmptyPattern>());
+}
+
+#[test]
+fn concurrent_locations_retain_their_source_file() {
+    // 首次记录不同文件时并发分配编号。先让所有线程结束，再检查文件名以免断言阻塞屏障。
+    const WORKERS: usize = 16;
+    let start = Barrier::new(WORKERS);
+    thread::scope(|scope| {
+        let workers = (0..WORKERS)
+            .map(|worker| {
+                let gate = &start;
+                scope.spawn(move || {
+                    let names = (0..128)
+                        .map(|line| {
+                            let file: &'static str = format!("parallel/{worker}/{line}.rs").leak();
+                            file
+                        })
+                        .collect::<Vec<_>>();
+                    gate.wait();
+                    names
+                        .into_iter()
+                        .map(|name| (name, Location::new(name, 1, 1)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        for worker in workers {
+            for (name, location) in worker.join().unwrap() {
+                assert_eq!(location.file(), name);
+            }
+        }
+    });
 }
 
 #[test]

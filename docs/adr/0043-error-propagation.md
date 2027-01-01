@@ -1,5 +1,7 @@
 # 按业务含义区分错误，用 error2 记录传播位置
 
+错误链中每个源文件的编号必须等于实际写入文件表的下标。并发首次登记不同文件时，预读表长可能把两个文件映射到同一个编号。依赖更新必须通过并发文件位置和跨 crate 的传播测试，详见[上游修复](https://github.com/ZihanType/error2/commit/dac18354af46a9be51cd2b63980a27d836b64ae2)。
+
 三个 crate 统一使用 `error2` 记录错误的创建、转换和传播位置，移除对 `thiserror` 的直接依赖。以调用方需要区分的业务失败决定枚举范围，保留 [ADR 0041](0041-typed-values-and-errors.md#错误与诊断) 对类型化来源和穷尽匹配的要求。实施进度和配套发行见[迁移规格](../../.scratch/error-propagation/spec.md)。
 
 ## 枚举和变体
