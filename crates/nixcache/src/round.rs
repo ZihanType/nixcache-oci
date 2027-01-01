@@ -1,12 +1,13 @@
 //! 先验证各平台的独立回执，再对全部有效路径作一次不可拆分的合并。
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    num::NonZeroU32,
     path::{Path, PathBuf},
     result,
 };
 
 use error2::prelude::*;
-use nixcache_core::{PublicKey, diagnostic, public_warning};
+use nixcache_core::{ExpiresAt, PublicKey, diagnostic, public_warning};
 
 use crate::{
     round::rejection::{read_error, receipt_failure},
@@ -27,7 +28,7 @@ use rejection::{BodyMismatch, ReadErrors};
 pub use rejection::{ReceiptFailure, Rejection};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as DeError};
 use serde_json::to_vec;
-use time::{Duration, UtcDateTime};
+use time::UtcDateTime;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -39,7 +40,7 @@ use crate::{
     production::{Prepared, Production, commit_plan, isolated},
     receipt::{Submission, check_content, content},
     registry::Access,
-    snapshot::{Reason, Snapshot, SnapshotInput, cache::official_archives},
+    snapshot::{Level, Snapshot, SnapshotInput, cache::official_archives},
     workflow::WorkflowError,
 };
 
@@ -57,7 +58,9 @@ pub enum Publication {
         #[arg(long)]
         round: BuildRound,
         #[arg(long)]
-        reason: Reason,
+        level: Level,
+        #[arg(long)]
+        snapshot_ttl_hours: NonZeroU32,
         #[command(flatten)]
         target: ReadArgs,
     },
@@ -170,7 +173,8 @@ struct PlanDraft {
     expected: BTreeSet<SystemArch>,
     selection: BTreeMap<SystemArch, RunAttempt>,
     source_ref: Option<String>,
-    reason: Reason,
+    level: Level,
+    expires_at: ExpiresAt,
     official: BTreeMap<StoreHash, String>,
     publisher: RunAttempt,
 }
@@ -378,7 +382,8 @@ impl PlanDraft {
         Snapshot::try_new(SnapshotInput {
             key,
             prepared: self.prepared,
-            reason: self.reason,
+            level: self.level,
+            expires_at: self.expires_at,
             official: self.official,
             run,
             repo: round.repo,
@@ -392,7 +397,7 @@ impl PlanDraft {
     }
 }
 
-fn selection(
+pub(crate) fn selection(
     ctx: &Inputs,
     round: BuildRound,
 ) -> Result<(BTreeSet<SystemArch>, BTreeMap<SystemArch, RunAttempt>)> {
@@ -480,13 +485,7 @@ impl RoundDraft {
         {
             return receipt_failure::Identity2.fail();
         }
-        // 复用期限为签发起 48 小时。重试按首次冻结时刻判断资格，不推迟验收窗口。
-        let issued = receipt.timestamp.utc();
-        if at < issued
-            || issued
-                .checked_add(Duration::days(2))
-                .is_some_and(|end| at >= end)
-        {
+        if at < receipt.timestamp.utc() || at >= submission.expires_at.utc() {
             return receipt_failure::Expired2.fail();
         }
         Ok(())
@@ -603,7 +602,8 @@ async fn prepare<'a>(
     session: &'a Run<'a>,
     dir: &Path,
     attempt: BuildRound,
-    reason: Reason,
+    level: Level,
+    snapshot_ttl_hours: NonZeroU32,
     key: &PublicKey,
 ) -> Result<Plan<'a>> {
     let (expected, selection) = selection(session.inputs, attempt).attach()?;
@@ -735,12 +735,7 @@ async fn prepare<'a>(
         }
         .fail();
     }
-    let reason = if production.entries.is_empty() && !reason.full() {
-        Reason::Bootstrap
-    } else {
-        reason
-    };
-    let official = if reason.full() {
+    let official = if level == Level::Full {
         runtime.retain(|hash| !observed.contains(hash));
         official_archives(&runtime).await.attach()?
     } else {
@@ -755,10 +750,18 @@ async fn prepare<'a>(
         )
         .await
         .context(workflow_error::Builder2)?;
+    let deadline = ExpiresAt::after(prepared.frozen_at().utc(), snapshot_ttl_hours)
+        .context(workflow_error::Core2)?;
+    let expires_at = round
+        .receipts
+        .values()
+        .map(|f| f.submission.expires_at)
+        .fold(deadline, ExpiresAt::min);
     PlanDraft {
         prepared,
         round,
-        reason,
+        level,
+        expires_at,
         official,
         expected,
         selection,
@@ -800,7 +803,8 @@ pub(crate) enum Job {
     Prepare {
         oci: Access<Publish>,
         receipts_dir: PathBuf,
-        reason: Reason,
+        level: Level,
+        snapshot_ttl_hours: NonZeroU32,
     },
     Commit {
         oci: Access<Publish>,
@@ -837,11 +841,20 @@ pub(crate) async fn run(job: Job, ctx: &Inputs, round: BuildRound, output: &Path
         Job::Prepare {
             oci,
             receipts_dir,
-            reason,
+            level,
+            snapshot_ttl_hours,
         } => {
-            let plan = prepare(&oci, session, &receipts_dir, round, reason, key)
-                .await
-                .attach()?;
+            let plan = prepare(
+                &oci,
+                session,
+                &receipts_dir,
+                round,
+                level,
+                snapshot_ttl_hours,
+                key,
+            )
+            .await
+            .attach()?;
             seal_round(output, plan.record()).context(workflow_error::Artifact2)?;
         }
         Job::Commit { oci, input } => {

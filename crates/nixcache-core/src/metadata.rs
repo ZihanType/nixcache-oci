@@ -7,8 +7,8 @@ use std::{fmt::Display, num::NonZeroU64, ops::Deref, slice, str::FromStr};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 
 use crate::{
-    BuildRound, Compression, CoreError, FrozenAt, IndexEntry, InputHash, NixHash, NixSignature,
-    PublicKey, Repository, RunAttempt, RunId, StoreBasename, StoreHash, StorePath,
+    BuildRound, Compression, CoreError, ExpiresAt, FrozenAt, IndexEntry, InputHash, NixHash,
+    NixSignature, PublicKey, Repository, RunAttempt, RunId, StoreBasename, StoreHash, StorePath,
     retention::RetryOrigin,
     signature::{OFFICIAL_KEY, fingerprint, verify_signature},
     types::valid_text,
@@ -85,14 +85,36 @@ struct RetryMessage {
     #[serde(serialize_with = "encode", deserialize_with = "decode")]
     round: BuildRound,
     frozen_at: FrozenAt,
+    expires_at: ExpiresAt,
+}
+
+impl SnapshotRetry {
+    pub fn run(&self) -> RunId {
+        self.0.run()
+    }
+    pub fn round(&self) -> BuildRound {
+        self.0.round()
+    }
+    pub fn attempt(&self) -> RunAttempt {
+        self.0.attempt()
+    }
+    pub fn active(&self, now: time::UtcDateTime) -> bool {
+        self.0.frozen_at().utc() <= now && now < self.0.expires_at().utc()
+    }
 }
 
 impl TryFrom<RetryMessage> for SnapshotRetry {
     type Error = CoreError;
     fn try_from(input: RetryMessage) -> Result<Self, CoreError> {
-        RetryOrigin::try_new(input.run, input.round, input.attempt, input.frozen_at)
-            .attach()
-            .map(Self)
+        RetryOrigin::try_new(
+            input.run,
+            input.round,
+            input.attempt,
+            input.frozen_at,
+            input.expires_at,
+        )
+        .attach()
+        .map(Self)
     }
 }
 impl From<SnapshotRetry> for RetryMessage {
@@ -103,6 +125,7 @@ impl From<SnapshotRetry> for RetryMessage {
             round: origin.round(),
             attempt: origin.attempt(),
             frozen_at: origin.frozen_at(),
+            expires_at: origin.expires_at(),
         }
     }
 }
@@ -114,6 +137,7 @@ impl BuildIdentity {
 }
 
 /// 指纹只覆盖完整路径、未压缩 NAR 和引用集合。相同内容不要求相同的压缩方式。
+/// `None` 表示绑定或签名未通过核实，调用方不得将条目作为已验证内容使用。
 pub fn verified_content(entry: &IndexEntry, key: &PublicKey) -> Option<(StoreHash, String)> {
     let meta = &entry.narinfo_meta;
     let hash = meta.store_path.hash();
@@ -165,6 +189,7 @@ pub struct OfficialEvidenceFields {
 }
 
 impl OfficialEvidence {
+    /// `None` 表示未能取得有效的官方签名证明，调用方据此拒绝免传。
     pub fn verify(&self) -> Option<(StoreHash, String)> {
         let proof = fingerprint(
             &self.store_path,

@@ -77,7 +77,7 @@ def check_isolation(cli, env, check, packages, blobs, writes, tags, manifests,
     identity = {
         "repo": env["CACHE_REPO"], "run": 123, "round": 1,
         "snapshot_digest": sha256(snapshot).hexdigest(),
-        "frozen_at": prepared["frozen_at"], "level": "full",
+        "frozen_at": prepared["frozen_at"], "expires_at":json.loads(snapshot)["expires_at"], "level": "full",
     }
 
     def diagnostic(name):
@@ -206,7 +206,7 @@ def check_isolation(cli, env, check, packages, blobs, writes, tags, manifests,
     env.update(RECEIPT_ATTEMPTS=json.dumps({linux: 1}), EXPECT_SYSTEMS=linux)
     plan, current = root / "repaired-plan", root / "repaired-record"
     check("publication", "prepare", "--receipts-dir", root, "--output", plan,
-          "--reason", "regular", "--round", "1")
+          "--level", "incremental", "--round", "1")
     check("publication", "commit", "--input", plan, "--output", current, "--round", "1")
     assert restore(current, 1)["changed"] == 2
     verified = json.loads(check("snapshot", "verify", "--input", current, "--round", "1", stdout=True))
@@ -218,7 +218,7 @@ def check_isolation(cli, env, check, packages, blobs, writes, tags, manifests,
     env["GITHUB_RUN_ID"] = "456"
     del env["RECEIPT_ATTEMPTS"], env["EXPECT_SYSTEMS"]
     pending = json.loads(check("snapshot", "retries", stdout=True))
-    assert pending == [{"run": "123", "round": "1", "attempt": "1", "frozenAt": identity["frozen_at"]}]
+    assert pending == [{"run": "123", "round": "1", "attempt": "1", "frozenAt": identity["frozen_at"], "expiresAt":identity["expires_at"]}]
     assert repair(lost, "--claim-retry")["retry"]
     writes.clear()
     assert not repair(lost, "--claim-retry")["retry"]
@@ -302,7 +302,7 @@ def check_isolation(cli, env, check, packages, blobs, writes, tags, manifests,
                EXPECT_SYSTEMS=linux + "," + mac)
     plan, result = root / "healthy-plan", root / "healthy-record"
     check("publication", "prepare", "--receipts-dir", root, "--output", plan,
-          "--reason", "regular", "--round", "2")
+          "--level", "incremental", "--round", "2")
     check("publication", "commit", "--input", plan, "--output", result, "--round", "2")
     frozen = json.loads(decrypt(result))["round"]
     assert frozen["rejected"] == {linux: {"kind": "isolated"}}
@@ -320,7 +320,7 @@ def check_isolation(cli, env, check, packages, blobs, writes, tags, manifests,
     env["RECEIPT_ATTEMPTS"] = json.dumps({linux: 1, mac: 3})
     plan, result = root / "both-plan", root / "both-record"
     check("publication", "prepare", "--receipts-dir", root, "--output", plan,
-          "--reason", "regular", "--round", "3")
+          "--level", "incremental", "--round", "3")
     check("publication", "commit", "--input", plan, "--output", result, "--round", "3")
     assert restore(result, 3)["complete"]
     visible([path, parent, top], [])

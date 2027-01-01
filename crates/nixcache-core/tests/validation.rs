@@ -285,10 +285,12 @@ fn identity_text_preserves_large_ids_and_retry_timestamps_are_checked() {
     assert!(from_str::<BuildIdentity>(&raw.replace(OCI_HEX, "")).is_err());
     assert!(from_str::<BuildIdentity>(&raw.replace(r#""2""#, r#""0""#)).is_err());
 
-    let raw = r#"{"run":"42","attempt":"3","round":"2","frozenAt":1735689600}"#;
+    let raw =
+        r#"{"run":"42","attempt":"3","round":"2","frozenAt":1735689600,"expiresAt":1735693200}"#;
     let retry = from_str::<SnapshotRetry>(raw).unwrap();
     assert_eq!(to_string(&retry).unwrap(), raw);
     assert!(FrozenAt::try_from(i64::MAX).is_err());
+    assert!(from_str::<SnapshotRetry>(&raw.replace("1735693200", "1735689600")).is_err());
     assert!(from_str::<SnapshotRetry>(&raw.replace("1735689600", &i64::MAX.to_string())).is_err());
 }
 

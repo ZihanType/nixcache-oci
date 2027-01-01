@@ -118,6 +118,8 @@ nixcache proxy --personal --repo owner/repo --public-key "$trusted_key" --github
 
 标准输出保留命令结果。进度和告警写入标准错误，不会混入 JSON 或路径清单。本地失败会在标准错误中逐项列出原因和传播位置。指定全局参数 `--diagnostic-output <新文件>` 可以单独保存私有诊断。工具首次记录故障时以仅允许本人读写的权限创建文件，不覆盖已有文件。该文件可能包含私有路径和外部输出，应在加密后清理。公开工作流禁止上传明文。
 
+需要由命令直接交付加密诊断时，传入 `--sealed-diagnostic-output <新文件>`、`--diagnostic-key-file <密钥来源>` 和对应的 `--diagnostic-repo <缓存目标>`，并显式传入运行仓库、运行编号和尝试编号。该方式与 `--diagnostic-output` 互斥。命令在独立临时目录收集故障，只在成功密封后交付密文。密封失败时保留原退出状态并告警。
+
 正常未命中和无故障的成功操作不产生附带诊断。发生重试或因残片读写失败改用内存交付时，具备附件密钥的步骤即使最终成功也会交付七天的加密诊断，关闭构建观测仍然有效。加密或上传该诊断失败只产生固定告警，原任务保留自己的退出结果。验收使用的 `--diagnostics` 独立保存结构化证据。只有验收失败并明确发现缺失或冲突时，才将证据和原快照另行保留两天供复核。
 
 附件密钥是 32 字节随机数据的标准 Base64 编码。选用已有工作流时，使用与运行仓库的 `NIXCACHE_ARTIFACT_KEY` 相同的密钥。首次配置新仓库时，在受保护的目录生成独立密钥文件，确认仓库没有同名 Secret 后，再通过标准输入交给 GitHub。不要为已有附件重新生成密钥。保管好原文件，新密钥无法解密旧附件。
@@ -159,7 +161,7 @@ nixcache artifact decrypt --input-dir ./artifacts --output-dir ./private/decrypt
 ## 发布与验收
 
 1. 各平台[登记目标](#登记-ci-构建通知)后启用构建期间后台上传。构建返回后[捕获结果](#捕获构建结果)，再在 `if: always()` 步骤里用 `actions/proxy` 的 `operation: stop` 清理代理。
-2. 由一个与回收及恢复互斥的任务调用 `actions/finish`。传入实际构建轮次 `round`、全部预期平台 `systems`、输入来源尝试 `input-attempt`、发布任务名 `publish-job`、验收原因 `reason` 和 `receipt-attempts`，例如 `{"x86_64-linux":2,"aarch64-darwin":1}`。重跑平台即使没有生成新回执也会改变构建轮次。只有本次构建工作流核实过的回执尝试才能参加发布。
+2. 由一个与回收及恢复互斥的任务调用 `actions/finish`。传入实际构建轮次 `round`、全部预期平台 `systems`、输入来源尝试 `input-attempt`、发布任务名 `publish-job`、验收级别 `level`、快照复验期限 `snapshot-ttl-hours` 和 `receipt-attempts`，例如 `{"x86_64-linux":2,"aarch64-darwin":1}`。重跑平台即使没有生成新回执也会改变构建轮次。只有本次构建工作流核实过的回执尝试才能参加发布。
 3. 发布任务需要 `packages: write` 和 `actions: read`，配置 `repo`、`artifact-key` 与独立的 `public-key`。发布端核验包私有性、拒绝匿名读取、回执来源、输入、签名及闭包。无需签名私钥。集合为空时停止。同一路径的原始内容或引用冲突时整轮停止。仅压缩版本不同时优先沿用当前有效版本。
 4. 在独立的只读验收任务安装 Nix 和匹配版本的工具，将发布步骤的 `round`、`attempts` 分别传给 `actions/verify` 的 `round` 和 `receipt-attempts`。
 
@@ -177,7 +179,7 @@ nixcache artifact decrypt --input-dir ./artifacts --output-dir ./private/decrypt
 | `runId`、`runAttempt` | 本次作业的 `GITHUB_RUN_ID` 和 `GITHUB_RUN_ATTEMPT` |
 | `inputId` | 从已验证的加密输入恢复的提交及锁文件标识 |
 
-仅在 Runner 私有目录保存清单。启动 `actions/proxy` 时同时传入 `system`、`build-targets` 和 `input-id-file`。原生代理除目标、运行信息和签名参数外，还需 `--system`、`--build-targets`、`--build-session` 和 `--input-id-file`。公共 CI 通过 代理 Action 的 `build-targets-sha256-file` 传入独立保存的清单摘要文件路径，内容为清单原始字节的 SHA-256 小写十六进制字符串，不带换行。设置后摘要缺失或不匹配都会拒绝启动。代理使用 `nix derivation show --recursive` 的版本 4 派生图追溯输入边，只接受本轮选定的输出和可证实的依赖。登记失败时不启动构建。
+仅在 Runner 私有目录保存清单。启动 `actions/proxy` 时同时传入 `system`、`build-targets`、`receipt-ttl-hours` 和 `input-id-file`。原生代理除目标、运行信息和签名参数外，还需 `--system`、`--build-targets`、`--build-session`、`--receipt-ttl-hours` 和 `--input-id-file`。工作流通过代理 Action 的 `build-targets-sha256-file` 传入独立保存的清单摘要文件路径，内容为清单原始字节的 SHA-256 小写十六进制字符串，不带换行。设置后摘要缺失或不匹配都会拒绝启动。代理使用 `nix derivation show --recursive` 的版本 4 派生图追溯输入边，只接受本轮选定的输出和可证实的依赖。登记失败时不启动构建。
 
 先用 `actions/proxy` 的 `operation: preload` 启动代理并传入签名材料，代理从 GHCR 加载生产索引并等待登记。与此同时独立求值，先写摘要，再原子交付目标清单。调用 `operation: ready` 等待派生图和索引验签全部通过。代理再次读取 `cache-index`，变化时重载并确认最新摘要，才固定本平台的覆盖率基线。代理只在 `$RUNNER_TEMP/nixcache-metadata` 中复用已核实的不可变层，每次刷新仍从 GHCR 读取可变入口。正式构建直接使用登记的派生和输出选择器。只有代理接收包令牌和签名私钥。
 
@@ -191,17 +193,17 @@ nixcache artifact decrypt --input-dir ./artifacts --output-dir ./private/decrypt
 
 同一代理会话内，后台上传和收尾补漏共享[已核实的压缩结果](adr/0034-reuse-verified-results-during-capture.md)。相同原始 NAR、大小和压缩设置正常只压缩一次。每条新路径仍要核实本机导出、回读远端完整正文、单独签名并回读清单。正文明确缺失时可补传，摘要或大小不符时停止。重启代理后重新取证。
 
+### 交付故障诊断
+
+`nixcache build` 按已登记清单执行 Nix，独立记录 Nix 退出、事件流完整性和报告写入结果。`--result-file` 只追加允许公开的状态。Nix 构建失败时，`failure-ready=true` 表示失败目标和加密诊断均已生成。工作流还须确认必需诊断已上传，才允许捕获该平台的部分产物。该平台无法交付时，其他合格平台仍可发布，整轮保留失败结论。
+
+`download-inputs` 按 `--input-attempt` 核对原运行输入密文，交付输入标识及可选的加密锁文件。`publication-inputs` 在下载前核对完整附件列表和历史发布尝试。缺少一份回执只影响对应平台。已列出的回执下载失败时停止，不能改判为该平台没有回执。`snapshot download` 和 `snapshot restore` 分别保留下载与解密错误。`artifact gather` 独立密封附带诊断，捕获后代理仍可继续写入。停止代理时传入仓库、平台和附件密钥以补交尚未确认上传成功的故障。捕获阶段加密后只记录候选位置，附件上传成功后才确认交付。附带诊断失败只告警。
+
 ### 选择验收级别
 
-首次冻结时由工作流选择下表中的 `reason`，默认策略由调用方决定。只读重试沿用原级别，不重新查询历史。
+首次冻结时由工作流传入 `level`，选择 `full` 或 `incremental`。工作流自行识别新包和日常回收后的空索引。只读重试沿用原级别，不重新查询历史。回执签发和快照冻结分别按 `receipt-ttl-hours` 和 `snapshot-ttl-hours` 计算到期时刻，两者均为正整数。快照的复验期限还受各份所用回执的到期时刻限制。
 
-| 原因 | 验收 |
-| --- | --- |
-| `regular` 常规构建、`covered` 当日定时验收已覆盖 | 增量 |
-| `manual` 手动要求、`bootstrap` 新包、`rollout` 切换未完成 | 完整 |
-| `daily` 当日首次、`catchup` 补验、`history` 历史不可用 | 完整 |
-
-两级验收按冻结清单的摘要加载原生产快照，逐条核对捕获集合的身份、签名、引用和来源尝试。原快照缺失、验签失败或捕获路径在原快照中直接或间接隔离时立即停止。重试只在首次冻结后的 24 小时内有效，期间即使已发布更新也沿用原摘要。
+两级验收按冻结清单的摘要加载原生产快照，逐条核对捕获集合的身份、签名、引用和来源尝试。原快照缺失、验签失败或捕获路径在原快照中直接或间接隔离时立即停止。重试只在原快照的有效期内有效，期间即使已发布更新也沿用原摘要。
 
 增量验收仅检查各平台探针和本轮变化的实物。新增路径即使复用已有压缩正文也要检查，直接修复、重压缩、清单变化同样计入。纯续期和仅因依赖恢复而解除隔离的路径免查实物。完整验收检查本轮全部私有路径。两级均对所选范围逐路径回读受控清单并验签，按压缩摘要去重核实正文存在性及大小。多条路径可以共用正文，但不能用一份清单代替另一份。
 
@@ -221,11 +223,11 @@ nixcache artifact decrypt --input-dir ./artifacts --output-dir ./private/decrypt
 
 发布任务先通过 `nixcache publication prepare` 生成加密计划，绑定生产基线、原始生产清单与摘要、全部有效回执及其来源和摘要、选定的路径与归档、清单、变化集合、首次冻结时间和验收级别。完整验收还固定运行时闭包所需的官方归档。计划上传成功后，`publication commit` 复查基线并一次切换 `cache-index`，回读成功后才交付另行认证的加密发布记录 `snapshot.enc`。
 
-仅重跑发布时优先使用同轮的发布记录。只有计划时，`publication recover` 按原摘要只读回查原清单字节及实际条目。两件均缺失时，从构建轮次起逐次核实发布作业未进入提交，历史不全或状态不明均须停止。重跑构建将开启新轮次，原回执限同运行同输入、未重新执行的平台，签发满 48 小时失效。沿用前逐路径复查受控清单，按压缩摘要复查正文大小。
+仅重跑发布时优先使用同轮的发布记录。只有计划时，`publication recover` 按原摘要只读回查原清单字节及实际条目。两件均缺失时，从构建轮次起逐次核实发布作业未进入提交，历史不全或状态不明均须停止。重跑构建将开启新轮次，原回执限同运行同输入、未重新执行的平台，达到签发时记录的期限即失效。沿用前逐路径复查受控清单，按压缩摘要复查正文大小。
 
 新计划须含至少一份本轮核验通过的回执。重跑平台均未交付有效新回执时，保留原快照和失败结论，禁止单独用旧回执再次续期。旧回执中的路径若仍受隔离影响，排除该平台并保留失败结论，其他有效平台可提交。若本轮有受信补传，则按补传后的引用图复核可读性。同一路径的原始内容或引用冲突始终阻止整轮提交。
 
-独立复验使用原构建轮次下载 `nixcache-snapshot-attempt-<轮次>`。首次冻结后满 24 小时、附件不可恢复或原归档丢失时重新构建。补写记录不重置时间，不改变保留期限。
+独立复验使用原构建轮次下载 `nixcache-snapshot-attempt-<轮次>`。达到快照到期时刻、附件不可恢复或原归档丢失时重新构建。补写记录不重置时间，不改变保留期限。
 
 ### 独立复核缺失或损坏的归档
 
@@ -258,13 +260,13 @@ nixcache snapshot repair $repair --input snapshot.enc --diagnostics verify-diagn
 
 ### 修复后自动复验
 
-原失败作业完成后或后续构建结束时，修复作业使用 `nixcache snapshot retries` 查询未领取的候选，逐项核对原失败运行、尝试、验收作业、故障附件和原构建轮次的快照密文。在同一互斥写作业内执行以下命令。
+原失败作业完成后或后续构建结束时，修复作业使用 `nixcache snapshot retries` 查询未领取的候选，逐项核对原失败运行、尝试、验收作业、故障附件和原构建轮次的快照密文。在共用同一互斥组的写作业中执行以下命令。
 
 ```fish
 nixcache snapshot repair $repair --claim-retry --input snapshot.enc --diagnostics verify-diagnostic.enc --source-run "$SOURCE_RUN" --source-attempt "$SOURCE_ATTEMPT"
 ```
 
-全部原故障已复核通过且原快照尚未领取时，工具将一次领取记入生产账本并返回 `retry` 为真。无候选或重复领取均不写入。释放互斥组后，独立调度作业仅以 `contents: read` 和 `actions: write` 重跑原验收。调度中断、结果不明或再次失败均不自动重发。验收只读原快照，沿用级别、回执来源和首次冻结时刻。满 24 小时、材料丢失或归档身份变化时须重新构建。
+全部原故障已复核通过且原快照尚未领取时，工具将一次领取记入生产账本并返回 `retry` 为真。无候选或重复领取均不写入。批量领取时，调用方先将候选与所选作业编号配对，每项包含 `snapshot` 和 `job`。`snapshot claim-retries --candidates 文件 --result-file 输出文件` 核实原件和期限，只交付成功领取的计划。调度作业调用 `rerun-jobs --plans-file 文件`。查询失败明确报告请求未发出，派发失去响应报告结果未知，两者都返回非零。释放互斥组后，独立调度作业仅以 `contents: read` 和 `actions: write` 重跑原验收。调度中断、结果不明或再次失败均不自动重发。验收只读原快照，沿用级别、回执来源和首次冻结时刻。达到最早到期时刻、材料丢失或归档身份变化时须重新构建。
 
 ### 生产索引读取
 

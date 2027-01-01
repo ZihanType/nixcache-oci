@@ -56,6 +56,8 @@ class FixtureCli:
         elif command in ("init", "gc"):
             option("--run-repository", "GITHUB_REPOSITORY")
         if build:
+            if "--receipt-ttl-hours" not in args:
+                argv.extend(["--receipt-ttl-hours", worker.get("RECEIPT_TTL_HOURS","48")])
             option("--job", "GITHUB_JOB")
             option("--runner-name", "RUNNER_NAME")
             option("--runner-os", "RUNNER_OS")
@@ -67,6 +69,8 @@ class FixtureCli:
         if build or command == "capture" or (command == "artifact" and args[1] != "metrics") \
                 or (command == "publication" and args[0] == "prepare"):
             option("--input-id-file", "INPUT_ID_FILE")
+        if command == "publication" and args[0] == "prepare" and "--snapshot-ttl-hours" not in args:
+            argv.extend(["--snapshot-ttl-hours",worker.get("SNAPSHOT_TTL_HOURS","24")])
         if command == "publication":
             option("--expect-systems", "EXPECT_SYSTEMS")
             option("--receipt-attempts", "RECEIPT_ATTEMPTS")

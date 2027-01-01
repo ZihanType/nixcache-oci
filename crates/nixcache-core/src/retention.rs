@@ -4,7 +4,7 @@ use crate::error::ledger_error;
 use error2::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    num::NonZeroU64,
+    num::{NonZeroU32, NonZeroU64},
     ops::Deref,
 };
 
@@ -165,6 +165,37 @@ impl FrozenAt {
     }
 }
 
+/// 由首次签发时刻和调用方指定的小时数确定的排他上界。
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "i64", into = "i64")]
+pub struct ExpiresAt(UtcDateTime);
+
+impl ExpiresAt {
+    pub fn after(start: UtcDateTime, hours: NonZeroU32) -> Result<Self, CoreError> {
+        start
+            .checked_add(SignedDuration::hours(i64::from(hours.get())))
+            .map(Self)
+            .ok_or_else(|| invalid(ledger_error::InvalidExpiry2.build()))
+    }
+    pub fn utc(self) -> UtcDateTime {
+        self.0
+    }
+}
+impl TryFrom<i64> for ExpiresAt {
+    type Error = CoreError;
+    fn try_from(value: i64) -> Result<Self, CoreError> {
+        UtcDateTime::from_unix_timestamp(value)
+            .map(Self)
+            .map_err(|_| invalid(ledger_error::InvalidExpiry2.build()))
+    }
+}
+impl From<ExpiresAt> for i64 {
+    fn from(end: ExpiresAt) -> Self {
+        end.utc().unix_timestamp()
+    }
+}
+
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RetryOrigin {
@@ -172,6 +203,7 @@ pub(crate) struct RetryOrigin {
     round: BuildRound,
     attempt: RunAttempt,
     frozen_at: FrozenAt,
+    expires_at: ExpiresAt,
 }
 impl RetryOrigin {
     pub(crate) fn try_new(
@@ -179,7 +211,11 @@ impl RetryOrigin {
         round: BuildRound,
         attempt: RunAttempt,
         frozen_at: FrozenAt,
+        expires_at: ExpiresAt,
     ) -> Result<Self, CoreError> {
+        if expires_at.utc() <= frozen_at.utc() {
+            return Err(invalid(ledger_error::InvalidExpiry2.build()));
+        }
         if round.get() > attempt.get() {
             return Err(invalid(
                 ledger_error::RetryOrder2 { round, attempt }.build(),
@@ -190,6 +226,7 @@ impl RetryOrigin {
             round,
             attempt,
             frozen_at,
+            expires_at,
         })
     }
     pub(crate) fn run(self) -> RunId {
@@ -200,6 +237,9 @@ impl RetryOrigin {
     }
     pub(crate) fn attempt(self) -> RunAttempt {
         self.attempt
+    }
+    pub(crate) fn expires_at(self) -> ExpiresAt {
+        self.expires_at
     }
     pub(crate) fn frozen_at(self) -> FrozenAt {
         self.frozen_at
@@ -222,6 +262,7 @@ struct RetryWire {
     round: BuildRound,
     attempt: RunAttempt,
     frozen_at: FrozenAt,
+    expires_at: ExpiresAt,
     claimed: bool,
 }
 
@@ -229,8 +270,14 @@ impl TryFrom<RetryWire> for Retry {
     type Error = CoreError;
     fn try_from(wire: RetryWire) -> Result<Self, CoreError> {
         Ok(Self {
-            origin: RetryOrigin::try_new(wire.run, wire.round, wire.attempt, wire.frozen_at)
-                .attach()?,
+            origin: RetryOrigin::try_new(
+                wire.run,
+                wire.round,
+                wire.attempt,
+                wire.frozen_at,
+                wire.expires_at,
+            )
+            .attach()?,
             claimed: wire.claimed,
         })
     }
@@ -243,12 +290,14 @@ impl From<Retry> for RetryWire {
             round,
             attempt,
             frozen_at,
+            expires_at,
         } = ticket.origin;
         Self {
             run,
             round,
             attempt,
             frozen_at,
+            expires_at,
             claimed: ticket.claimed,
         }
     }
@@ -260,9 +309,10 @@ impl Retry {
         round: BuildRound,
         attempt: RunAttempt,
         frozen_at: FrozenAt,
+        expires_at: ExpiresAt,
     ) -> Result<Self, CoreError> {
         Ok(Self {
-            origin: RetryOrigin::try_new(run, round, attempt, frozen_at).attach()?,
+            origin: RetryOrigin::try_new(run, round, attempt, frozen_at, expires_at).attach()?,
             claimed: false,
         })
     }
@@ -277,12 +327,7 @@ impl Retry {
         SnapshotRetry(self.origin)
     }
     pub fn active(&self, now: UtcDateTime) -> bool {
-        let start = self.origin.frozen_at.utc();
-        now >= start
-            && now
-                .unix_timestamp_nanos()
-                .abs_diff(start.unix_timestamp_nanos())
-                < SignedDuration::DAY.whole_nanoseconds().unsigned_abs()
+        self.snapshot().active(now)
     }
 }
 #[must_use]
@@ -1161,8 +1206,25 @@ mod tests {
         let run = RunId::try_from(42).unwrap();
         let attempt = RunAttempt::try_from(1).unwrap();
         let start = FrozenAt::try_from(time(1).unix_timestamp()).unwrap();
-        assert!(Retry::try_new(run, BuildRound::try_from(2).unwrap(), attempt, start).is_err());
-        let ticket = Retry::try_new(run, BuildRound::try_from(1).unwrap(), attempt, start).unwrap();
+        let expiry = ExpiresAt::try_from(time(2).unix_timestamp()).unwrap();
+        assert!(
+            Retry::try_new(
+                run,
+                BuildRound::try_from(2).unwrap(),
+                attempt,
+                start,
+                expiry
+            )
+            .is_err()
+        );
+        let ticket = Retry::try_new(
+            run,
+            BuildRound::try_from(1).unwrap(),
+            attempt,
+            start,
+            expiry,
+        )
+        .unwrap();
         assert!(!ticket.active(time(1).checked_sub(SignedDuration::SECOND).unwrap()));
         assert!(ticket.active(time(1)));
         assert!(!ticket.active(time(2)));

@@ -35,7 +35,7 @@ struct Target {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Plan {
+struct RawPlan {
     repo: Repository,
     system: SystemArch,
     #[serde(deserialize_with = "run_id")]
@@ -327,8 +327,13 @@ async fn resolve(
     Ok(resolved)
 }
 
-impl Graph {
-    pub(super) async fn load(
+#[must_use]
+pub(super) struct Plan {
+    targets: Vec<Target>,
+}
+
+impl Plan {
+    pub(super) async fn read(
         targets: &Path,
         identity: &BuildIdentity,
         system: SystemArch,
@@ -345,7 +350,7 @@ impl Graph {
                 .build()
                 .context(proxy_error::Build2));
         }
-        let plan: Plan = from_slice(&bytes).context(proxy_error::Json2)?;
+        let plan: RawPlan = from_slice(&bytes).context(proxy_error::Json2)?;
         if identity.repo != plan.repo
             || BuildIdentity::input_hash(plan.input_id.as_bytes()) != identity.input_hash
             || system != plan.system
@@ -357,16 +362,69 @@ impl Graph {
                 .build()
                 .context(proxy_error::Build2));
         }
-        let mut targets = plan.targets;
+        let targets = &plan.targets;
         if targets.is_empty()
-            || targets
-                .iter()
-                .any(|t| !t.drv_path.ends_with(".drv") || t.outputs.is_empty())
+            || targets.iter().any(|t| {
+                !t.drv_path.ends_with(".drv")
+                    || t.outputs.is_empty()
+                    || t.outputs.keys().any(|name| {
+                        name.is_empty()
+                            || !name
+                                .bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || b"+._-".contains(&c))
+                    })
+            })
         {
             return Err(build_error::PlanTargets2
                 .build()
                 .context(proxy_error::Build2));
         }
+        Ok(Self {
+            targets: plan.targets,
+        })
+    }
+
+    pub(super) fn selectors(&self) -> Vec<String> {
+        self.targets
+            .iter()
+            .map(|target| {
+                let mut names = target
+                    .outputs
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                names.sort_unstable();
+                format!("{}^{}", target.drv_path, names.join(","))
+            })
+            .collect()
+    }
+
+    pub(super) fn failed_report(&self) -> Result<Vec<u8>, ProxyError> {
+        #[derive(serde::Serialize)]
+        struct Failed<'a> {
+            #[serde(rename = "failedBuild")]
+            derivations: BTreeSet<&'a StorePath>,
+        }
+        use serde_json::to_vec;
+        to_vec(&Failed {
+            derivations: self.targets.iter().map(|t| &t.drv_path).collect(),
+        })
+        .context(proxy_error::Encode2)
+    }
+}
+
+impl Graph {
+    pub(super) async fn load(
+        targets: &Path,
+        identity: &BuildIdentity,
+        system: SystemArch,
+        input: &str,
+        checksum: Option<&Path>,
+    ) -> Result<Self, ProxyError> {
+        let mut targets = Plan::read(targets, identity, system, input, checksum)
+            .await
+            .attach()?
+            .targets;
         let result = checked(
             Command::new("nix")
                 .args(["derivation", "show", "--offline", "--recursive"])
@@ -599,6 +657,7 @@ impl Graph {
             .collect()
     }
 
+    /// `None` 表示通知不对应新建的登记输出，不允许由此扩展捕获范围。
     pub(super) fn sources_for(
         &self,
         drv: &StorePath,
@@ -649,7 +708,7 @@ mod tests {
 
     #[test]
     fn plans_reject_extra_fields_and_external_reports_still_check_full_paths() {
-        use super::{Plan, Report, Target};
+        use super::{RawPlan, Report, Target};
         use nixcache_core::json::from_str;
         let target = r#"{"drvPath":"/nix/store/00000000000000000000000000000000-example.drv","outputs":{"out":"/nix/store/11111111111111111111111111111111-example"}}"#;
         let parsed = from_str::<Target>(target).unwrap();
@@ -659,10 +718,10 @@ mod tests {
         let plan = format!(
             r#"{{"repo":"owner/cache","system":"x86_64-linux","runId":"1","runAttempt":"1","inputId":"sample","targets":[{extension}]}}"#
         );
-        let parsed_plan: Plan = from_str(&plan).unwrap();
+        let parsed_plan: RawPlan = from_str(&plan).unwrap();
         assert_eq!(parsed_plan.targets[0].drv_path, parsed.drv_path);
         assert_eq!(parsed_plan.targets[0].outputs, parsed.outputs);
-        assert!(from_str::<Plan>(&plan.replacen('{', r#"{"startTime":7,"#, 1)).is_err());
+        assert!(from_str::<RawPlan>(&plan.replacen('{', r#"{"startTime":7,"#, 1)).is_err());
         assert!(from_str::<Report>(&format!("[{extension}]")).is_ok());
         let invalid = target.replace("11111111-example", "11111111-example;bad");
         assert!(from_str::<Target>(&invalid).is_err());

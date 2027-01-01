@@ -10,6 +10,7 @@ pub(crate) use gc::{DeletionLimit, GcOperation, GcPolicy, GcReportFormat};
 
 use crate::{
     artifact::Artifact,
+    github::{Collect, DownloadInputs},
     inputs::Inputs,
     options::{
         AuthTokenArgs, ListArgs, OciTargetArgs, ReadTokenArgs, args::parsed_args, tool_version,
@@ -43,6 +44,17 @@ use nixcache_core::StorePath;
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// 核实发布历史和原始附件，交付下一步操作及所需材料
+    PublicationInputs(Collect),
+    /// 下载并认证原构建输入，成功后才交付输入标识
+    DownloadInputs(DownloadInputs),
+    /// 只使用调度权限复核并派发已领取的作业，不读取附件或访问缓存
+    RerunJobs {
+        #[arg(long)]
+        plans_file: PathBuf,
+        #[command(flatten)]
+        auth: AuthTokenArgs,
+    },
     /// 管理个人机器的 GHCR 只读凭据
     Auth(server::AuthArgs),
     /// 清理本机下载残片
@@ -94,6 +106,9 @@ pub enum Commands {
     },
     /// 启动本地读取代理，可通过 CI 专用构建会话启用后台上传
     Proxy(server::Args),
+    /// 执行已经登记的 Nix 构建，按进程结果保存可验证报告与密封日志
+    #[cfg(unix)]
+    Build(server::Build),
     /// 从标准输入读取本次调用的代理状态或刷新响应
     ProxyStatus(server::Check),
     /// 结束本机构建通知并等待已接收的归档和元数据处理完毕，保留读取服务

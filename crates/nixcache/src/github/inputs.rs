@@ -1,0 +1,406 @@
+//! 发布前只有原快照、原计划、已证实未提交三种可继续的状态。
+//! 先核对完整列表，再下载指定附件，绝不把下载失败归入缺件。
+use clap::Args;
+use error2::prelude::*;
+use nixcache_core::{BuildRound, Repository, RunAttempt, SystemArch, json::from_slice};
+use serde::{Deserialize, Serialize};
+use serde_json::to_vec;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    fs::{self, OpenOptions},
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+};
+use tempfile::{TempDir, tempdir};
+
+use super::{Result, Run, github, github_error, request, workflow_error};
+use crate::{
+    artifact::{Purpose, open_attempt, write_new},
+    inputs::Inputs,
+    options::AuthTokenArgs,
+    round::selection,
+};
+
+#[derive(Args, Debug)]
+pub struct Collect {
+    #[arg(long)]
+    repo: Repository,
+    #[arg(long)]
+    round: BuildRound,
+    #[arg(long)]
+    input_attempt: RunAttempt,
+    #[arg(long)]
+    publish_job: String,
+    #[arg(long)]
+    output_directory: PathBuf,
+    #[arg(long)]
+    result_file: PathBuf,
+    #[command(flatten)]
+    auth: AuthTokenArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct DownloadInputs {
+    #[arg(long)]
+    repo: Repository,
+    #[arg(long)]
+    input_attempt: RunAttempt,
+    #[arg(long)]
+    output_directory: PathBuf,
+    #[command(flatten)]
+    auth: AuthTokenArgs,
+}
+
+impl DownloadInputs {
+    pub(crate) fn run(self, ctx: &Inputs) -> Result<()> {
+        let session = Run::new(ctx, Some(self.repo), None).context(workflow_error::Artifact2)?;
+        if self.input_attempt > session.attempt().context(workflow_error::Artifact2)? {
+            return workflow_error::SourceSelection2.fail();
+        }
+        let token = self.auth.resolve_token().context(workflow_error::Cli2)?;
+        History {
+            session: &session,
+            token: &token,
+        }
+        .inputs(self.input_attempt, &self.output_directory, true)
+        .attach()
+    }
+}
+
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Scope {
+    round: BuildRound,
+    input: RunAttempt,
+    attempt: RunAttempt,
+    job: String,
+    systems: BTreeSet<SystemArch>,
+    receipts: BTreeMap<SystemArch, RunAttempt>,
+}
+
+#[derive(Deserialize)]
+struct ArtifactPage {
+    total_count: usize,
+    artifacts: Vec<Named>,
+}
+#[derive(Deserialize)]
+struct Named {
+    name: String,
+}
+#[derive(Deserialize)]
+struct Jobs {
+    total_count: usize,
+    jobs: Vec<Previous>,
+}
+#[derive(Deserialize)]
+struct Previous {
+    run_attempt: RunAttempt,
+    name: String,
+    runner_id: Option<u64>,
+    status: State,
+    conclusion: Option<Conclusion>,
+    steps: Option<Vec<Step>>,
+}
+#[derive(Deserialize)]
+struct Step {}
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum State {
+    Completed,
+    #[serde(other)]
+    Other,
+}
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Conclusion {
+    Skipped,
+    Failure,
+    #[serde(other)]
+    Other,
+}
+
+enum Next {
+    Published,
+    Recover,
+    Commit,
+}
+impl Next {
+    fn output(&self) -> &'static str {
+        match self {
+            Self::Published => "published",
+            Self::Recover => "recover",
+            Self::Commit => "commit",
+        }
+    }
+}
+
+struct History<'a> {
+    session: &'a Run<'a>,
+    token: &'a str,
+}
+
+fn page_count<T>(pages: &[T], counts: impl Fn(&T) -> (usize, usize)) -> Result<usize> {
+    let total = pages
+        .iter()
+        .map(|page| counts(page).1)
+        .try_fold(0usize, usize::checked_add)
+        .context(workflow_error::StatisticsOverflow2)?;
+    if pages.is_empty() || pages.iter().any(|page| counts(page).0 != total) {
+        return github_error::IncompleteHistory2
+            .fail()
+            .context(workflow_error::Github2);
+    }
+    Ok(total)
+}
+
+impl History<'_> {
+    fn pages(&self, query: &str) -> Result<Vec<u8>> {
+        let repo = self
+            .session
+            .repository()
+            .context(workflow_error::Artifact2)?;
+        let run = self.session.id().context(workflow_error::Artifact2)?;
+        let url = format!("repos/{repo}/actions/runs/{run}/{query}");
+        request(github(self.token).args(["api", "--paginate", "--slurp", &url])).attach()
+    }
+
+    fn list(&self) -> Result<HashSet<String>> {
+        let pages: Vec<ArtifactPage> = from_slice(&self.pages("artifacts?per_page=100").attach()?)
+            .context(workflow_error::Decode2)?;
+        let total = page_count(&pages, |page| (page.total_count, page.artifacts.len())).attach()?;
+        let files: HashSet<_> = pages
+            .into_iter()
+            .flat_map(|page| page.artifacts)
+            .map(|item| item.name)
+            .collect();
+        if files.len() != total {
+            return github_error::IncompleteHistory2
+                .fail()
+                .context(workflow_error::Github2);
+        }
+        Ok(files)
+    }
+
+    fn download(&self, name: &str) -> Result<TempDir> {
+        let repo = self
+            .session
+            .repository()
+            .context(workflow_error::Artifact2)?;
+        let run = self.session.id().context(workflow_error::Artifact2)?;
+        let dir = tempdir().context(workflow_error::Io2)?;
+        request(
+            github(self.token)
+                .args([
+                    "run",
+                    "download",
+                    &run.to_string(),
+                    "--repo",
+                    repo.as_str(),
+                    "--name",
+                    name,
+                ])
+                .current_dir(dir.path()),
+        )
+        .attach()?;
+        Ok(dir)
+    }
+
+    fn copy(&self, name: &str, file: &str, output: &Path) -> Result<()> {
+        let dir = self.download(name).attach()?;
+        let path = dir.path().join(file);
+        if !fs::symlink_metadata(&path)
+            .context(workflow_error::Io2)?
+            .is_file()
+        {
+            return github_error::IncompleteHistory2
+                .fail()
+                .context(workflow_error::Github2);
+        }
+        write_new(
+            &output.join(file),
+            &fs::read(path).context(workflow_error::Io2)?,
+        )
+        .context(workflow_error::Artifact2)
+    }
+
+    fn check_previous(&self, scope: &Scope, files: &HashSet<String>) -> Result<()> {
+        if scope.round.originating_attempt() == scope.attempt {
+            return Ok(());
+        }
+        let pages: Vec<Jobs> = from_slice(&self.pages("jobs?filter=all&per_page=100").attach()?)
+            .context(workflow_error::Decode2)?;
+        page_count(&pages, |page| (page.total_count, page.jobs.len())).attach()?;
+        let mut jobs: Vec<_> = pages
+            .into_iter()
+            .flat_map(|page| page.jobs)
+            .filter(|job| {
+                job.name == scope.job
+                    && job.run_attempt >= scope.round.originating_attempt()
+                    && job.run_attempt < scope.attempt
+            })
+            .collect();
+        jobs.sort_by_key(|job| job.run_attempt);
+        if jobs
+            .iter()
+            .map(|job| job.run_attempt.get())
+            .ne(scope.round.get()..scope.attempt.get())
+        {
+            return github_error::IncompleteHistory2
+                .fail()
+                .context(workflow_error::Github2);
+        }
+        for job in jobs {
+            if job.conclusion == Some(Conclusion::Skipped)
+                || (job.runner_id == Some(0) && job.steps.is_some_and(|s| s.is_empty()))
+            {
+                continue;
+            }
+            let prior = job.run_attempt;
+            let name = format!("nixcache-preparation-failure-attempt-{prior}");
+            if job.status != State::Completed
+                || job.conclusion != Some(Conclusion::Failure)
+                || !files.contains(&name)
+            {
+                return github_error::UncertainPublication2
+                    .fail()
+                    .context(workflow_error::Github2);
+            }
+            let dir = self.download(&name).attach()?;
+            let path = dir.path().join(format!("preparation-{prior}.enc"));
+            let data = open_attempt(self.session, &path, Purpose::PreparationFailure, prior)
+                .context(workflow_error::Artifact2)?;
+            let mut proof: Scope = from_slice(&data).context(workflow_error::Decode2)?;
+            if proof.attempt != prior {
+                return github_error::UncertainPublication2
+                    .fail()
+                    .context(workflow_error::Github2);
+            }
+            proof.attempt = scope.attempt;
+            if &proof != scope {
+                return github_error::UncertainPublication2
+                    .fail()
+                    .context(workflow_error::Github2);
+            }
+        }
+        Ok(())
+    }
+
+    fn inputs(&self, attempt: RunAttempt, out: &Path, include_lock: bool) -> Result<()> {
+        let dir = self
+            .download(&format!("nixcache-inputs-attempt-{attempt}"))
+            .attach()?;
+        let source = dir.path().join("input.enc");
+        if !fs::symlink_metadata(&source)
+            .context(workflow_error::Io2)?
+            .is_file()
+        {
+            return github_error::IncompleteHistory2
+                .fail()
+                .context(workflow_error::Github2);
+        }
+        let input = open_attempt(self.session, &source, Purpose::Inputs, attempt)
+            .context(workflow_error::Artifact2)?;
+        if include_lock {
+            let lock = dir.path().join("flake.lock.enc");
+            match fs::symlink_metadata(&lock) {
+                Ok(meta) if meta.is_file() => write_new(
+                    &out.join("flake.lock.enc"),
+                    &fs::read(&lock).context(workflow_error::Io2)?,
+                )
+                .context(workflow_error::Artifact2)?,
+                Ok(_) => {
+                    return github_error::IncompleteHistory2
+                        .fail()
+                        .context(workflow_error::Github2);
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.context(workflow_error::Io2)),
+            }
+        }
+        write_new(&out.join("input-id"), &input).context(workflow_error::Artifact2)
+    }
+
+    fn collect(&self, scope: Scope, out: &Path) -> Result<Next> {
+        let files = self.list().attach()?;
+        let round = scope.round;
+        let record = format!("nixcache-snapshot-attempt-{round}");
+        if files.contains(&record) {
+            self.copy(&record, "snapshot.enc", out).attach()?;
+            return Ok(Next::Published);
+        }
+        let plan = format!("nixcache-plan-attempt-{round}");
+        if files.contains(&plan) {
+            self.copy(&plan, "plan.enc", out).attach()?;
+            return Ok(Next::Recover);
+        }
+        self.check_previous(&scope, &files).attach()?;
+        let proof = to_vec(&scope).context(workflow_error::Encode2)?;
+        write_new(
+            &out.join(format!("preparation-{}.json", scope.attempt)),
+            &proof,
+        )
+        .context(workflow_error::Artifact2)?;
+        self.inputs(scope.input, out, false).attach()?;
+        let receipts = out.join("receipts");
+        fs::create_dir(&receipts).context(workflow_error::Io2)?;
+        for (system, attempt) in scope.receipts {
+            let name = format!("nixcache-receipt-{system}-attempt-{attempt}");
+            if files.contains(&name) {
+                self.copy(&name, &format!("receipt-{system}.enc"), &receipts)
+                    .attach()?;
+            }
+        }
+        Ok(Next::Commit)
+    }
+}
+
+impl Collect {
+    pub(crate) fn run(self, ctx: &Inputs) -> Result<()> {
+        let session = Run::new(ctx, Some(self.repo), None).context(workflow_error::Artifact2)?;
+        let token = self.auth.resolve_token().context(workflow_error::Cli2)?;
+        let attempt = session.attempt().context(workflow_error::Artifact2)?;
+        let (systems, receipts) = selection(ctx, self.round).attach()?;
+        if self.round.originating_attempt() > attempt
+            || self.input_attempt > self.round.originating_attempt()
+            || self.publish_job.trim().is_empty()
+        {
+            return workflow_error::SourceSelection2.fail();
+        }
+        let scope = Scope {
+            attempt,
+            round: self.round,
+            input: self.input_attempt,
+            systems,
+            receipts,
+            job: self.publish_job,
+        };
+        let history = History {
+            session: &session,
+            token: &token,
+        };
+        let next = history.collect(scope, &self.output_directory).attach()?;
+        let mut output = OpenOptions::new()
+            .append(true)
+            .open(self.result_file)
+            .context(workflow_error::Io2)?;
+        writeln!(output, "operation={}", next.output()).context(workflow_error::Io2)
+    }
+}
+
+pub(crate) fn snapshot(
+    session: &Run<'_>,
+    round: BuildRound,
+    token: &str,
+    out: &Path,
+) -> Result<()> {
+    if round.originating_attempt() > session.attempt().context(workflow_error::Artifact2)? {
+        return workflow_error::SourceSelection2.fail();
+    }
+    History { session, token }
+        .copy(
+            &format!("nixcache-snapshot-attempt-{round}"),
+            "snapshot.enc",
+            out,
+        )
+        .attach()
+}

@@ -760,6 +760,18 @@ def check_pressure(cli, env, check, packages, tags, blobs, manifests, reads, wri
                 runAttempt=env["GITHUB_RUN_ATTEMPT"], inputId=identity.read_text(), targets=plans)))
             return manifest
 
+        # 代理仍能退出成功时，客户端也能在私有材料中取得原解析错误和行列。
+        broken = target("truncated-report")
+        session, report, receipt = root / "truncated", root / "report", root / "receipt-truncated"
+        report.write_text("{")
+        with proxy(cli, env, "--build-targets", register(broken), "--build-session", session):
+            check("capture", "--build-session", session, "--build-json", report,
+                  "--output-receipt", receipt, success=False)
+            failure = json.loads((session / "capture-failure.json").read_text())
+            assert failure["jsonPositions"] == [{"line": 1, "column": 1}], failure
+            assert "EOF" in failure["traces"][0] and "capture.rs:" in failure["traces"][0]
+            assert not receipt.exists()
+
         # 被拒绝的依赖阻断引用方。即使引用方已经上传，漏掉通知的独立根也应补齐。
         leaf = target("leaf")
         parent = target("parent", f'''builtins.derivation {{
@@ -1044,15 +1056,20 @@ exec "$REAL_NIX" "$@"
             plan = target(f"bad-export-{status}")
             session = root / f"bad-export-{status}"
             fake.write_text(f"""#!/bin/sh
-if [ "$1 $2" = "store dump-path" ]; then printf partial; exit {status}; fi
+if [ "$1 $2" = "store dump-path" ]; then printf partial; printf '\\377private-dump' >&2; exit {status}; fi
 exec "$REAL_NIX" "$@"
 """)
             fake.chmod(0o700)
-            with proxy(cli, worker, "--build-targets", register(plan), "--build-session", session):
+            trace = root / f"dump-{status}.log"
+            with proxy(cli, worker, "--build-targets", register(plan), "--build-session", session,
+                       "--diagnostic-output", trace):
                 before = len(writes)
                 notify(session, plan, b"complete-export")
                 wait_for(lambda: "rejected" in (session / "stream.jsonl").read_text(), "错误导出未被拒绝")
                 assert writes[before:] == [], "未核实的导出创建了上传会话"
+            if status:
+                import base64
+                assert base64.b64encode(b"\xffprivate-dump") in trace.read_bytes()
             fake.unlink()
 
         for recover in (True, False):
@@ -1088,7 +1105,7 @@ def check_proxy_diagnostic(cli, action, system, identity, secret, manifest):
         root = Path(tmp)
         target, digest, output = root / "targets", root / "digest", root / "outputs"
         preload = dict(action, RUNNER_TEMP=tmp, SYSTEM=system, INPUT_ID_FILE=str(identity),
-                       SIGNING_KEY=Path(secret).read_text().strip(), BUILD_TARGETS=str(target),
+                       SIGNING_KEY=Path(secret).read_text().strip(), RECEIPT_TTL_HOURS="48", BUILD_TARGETS=str(target),
                        BUILD_TARGETS_SHA256_FILE=str(digest))
         script = "actions/proxy/session.sh"
         subprocess.run(["bash", script, "preload"], env=preload, check=True, timeout=20)

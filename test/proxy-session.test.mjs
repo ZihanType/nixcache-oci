@@ -53,7 +53,7 @@ test('启动失败只向加密步骤传递附件密钥，只上传本次密文',
   assert.doesNotMatch(session, /ARTIFACT_KEY|artifact-key/);
   const seal = steps.find(step => step.includes('diagnostic.sh'));
   assert.ok(seal);
-  assert.match(seal, /failure\(\).*steps\.session\.outcome == 'failure'/);
+  assert.match(seal, /always\(\).*steps\.session\.outcome == 'failure' \|\| inputs\.operation == 'stop'/);
   assert.match(seal, /ARTIFACT_KEY: .*inputs.artifact-key/);
   const upload = steps.find(step => step.includes('actions/upload-artifact@'));
   assert.match(upload, /steps\.seal\.outputs\.diagnostic != ''/);

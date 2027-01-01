@@ -11,6 +11,7 @@ pub mod error;
 #[cfg(feature = "test-ghcr")]
 pub mod fixtures;
 mod gc_report;
+pub mod github;
 pub mod init;
 pub mod list;
 pub mod logging;

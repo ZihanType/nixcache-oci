@@ -4,15 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
-import { checkSpace, level, render } from '../actions/verify/summary.mjs';
-
-test('只有普通和当天已验收的发布可以走增量', () => {
-  for (const reason of ['manual','rollout','bootstrap','history','catchup','daily']) {
-    assert.equal(level(reason),'full');
-  }
-  for (const reason of ['regular','covered']) assert.equal(level(reason),'incremental');
-  for (const reason of [null,'skip','constructor']) assert.throws(()=>level(reason));
-});
+import { checkSpace, render } from '../actions/verify/summary.mjs';
 
 test('增量不清盘，完整仅在估算不足时清理并复查', () => {
   let count = 0;
@@ -26,8 +18,8 @@ test('增量不清盘，完整仅在估算不足时清理并复查', () => {
   assert.equal(count,2);
 });
 
-test('摘要只输出筛选后的级别、汇总值和固定原因', () => {
-  const stats = { level:'incremental',reason:'covered',archives:2,privateCount:6,snapshotMs:1,
+test('摘要只输出筛选后的级别和汇总值', () => {
+  const stats = { level:'incremental',archives:2,privateCount:6,snapshotMs:1,
     privatePaths:8,blobChecks:6,manifestChecks:6,
     platforms:2,partialPlatforms:0,dependencyOnly:[],
     headsMs:3,streamMs:8,streamBytes:1024,probeMs:6,runtimeMs:0,proxyBytes:1024,
@@ -44,7 +36,7 @@ test('摘要只输出筛选后的级别、汇总值和固定原因', () => {
   assert.throws(()=>render({...partial,partialPlatforms:1},1234),/范围不一致/);
   assert.throws(()=>render({...stats,archives:'secret'},1));
   assert.throws(()=>render({...stats,manifestChecks:'secret'},1));
-  assert.throws(()=>render({...stats,level:'full'},1));
+  assert.throws(()=>render({...stats,level:'typo'},1));
 });
 
 test('验收只读取原快照的附件和级别，缺件或平台来源变更绝不切换至最新内容', t => {
@@ -66,10 +58,11 @@ set -eu
 if [[ "$1 $2" == 'artifact seal' ]]; then cp "$4" "$5"; exit 0; fi
 [[ "$1" == snapshot && "$*" == *"--round 2"* ]]
 case "$2" in
-  restore) echo '{"round":2,"attempts":{"x86_64-linux":1},"level":"full","reason":"daily","peakBytes":1,"archives":1,"platforms":1,"partialPlatforms":1,"dependencyOnly":["x86_64-linux"]}';;
+  download) [[ -z "\${MISSING:-}" ]] || exit 2; echo ciphertext > "$RUNNER_TEMP/snapshot.enc";;
+  restore) echo '{"round":2,"attempts":{"x86_64-linux":1},"level":"full","peakBytes":1,"archives":1,"platforms":1,"partialPlatforms":1,"dependencyOnly":["x86_64-linux"]}';;
   verify)
     if [[ -n "\${RECOVERED:-}" ]]; then
-      while [[ "$1" != --diagnostic-output ]]; do shift; done
+      while [[ "$1" != --sealed-diagnostic-output ]]; do shift; done
       echo 'private-retry' > "$2"
     fi
     if [[ -n "\${FAULT:-}" ]]; then

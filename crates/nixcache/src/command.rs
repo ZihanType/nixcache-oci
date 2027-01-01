@@ -10,12 +10,13 @@ use nixcache_ghcr::{
     },
 };
 use serde::Serialize;
+use tempfile::tempdir;
 
 use crate::{
     BuilderError,
     artifact::{self, ArtifactError},
     cli::{Cli, Commands, Deletion},
-    diagnostic,
+    diagnostic, github,
     init::{self, check_scheduling, initialize_cache},
     inputs::{Inputs, in_actions},
     inventory::{self, probe},
@@ -59,7 +60,7 @@ enum AppError {
     },
     #[error2(display("无法核实发布计划、回执或生产快照，已停止发布"))]
     Publication { source: WorkflowError },
-    #[error2(display("无法核实原验收快照、归档或 24 小时窗口，材料不可恢复时请重新构建"))]
+    #[error2(display("无法核实原验收快照、归档或复验有效期，材料不可恢复时请重新构建"))]
     Snapshot { source: WorkflowError },
     #[error2(display("缺少 --repo"))]
     MissingRepo { backtrace: Backtrace },
@@ -74,7 +75,7 @@ impl AppError {
     fn public_message(&self) -> &'static str {
         match self {
             Self::Publication { .. } => "无法核实发布计划、回执或生产快照，已停止发布",
-            Self::Snapshot { .. } => "无法核实原验收快照、归档或 24 小时窗口，请重新构建",
+            Self::Snapshot { .. } => "无法核实原验收快照、归档或复验有效期，请重新构建",
             Self::Proxy { .. } => "GHCR 代理或凭据操作失败",
             Self::Build {
                 source: BuilderError::Flake { .. },
@@ -149,7 +150,6 @@ pub fn main() {
 #[tokio::main]
 async fn run_cli() {
     if let Err(error) = run().await.attach() {
-        diagnostic!("{}", diagnostic::render(&error));
         if in_actions() {
             public_warning!("{}", error.public_message());
         }
@@ -160,6 +160,7 @@ async fn run_cli() {
                 ..
             } => 74, // EX_IOERR
             AppError::Proxy { source, .. } if source.is_integrity_error() => 65, // EX_DATAERR
+            AppError::Proxy { source, .. } => source.build_exit().unwrap_or(1),
             _ => 1,
         };
         process::exit(code);
@@ -170,7 +171,15 @@ fn parse_cli() -> Result<Cli, ParseError> {
     let args: Vec<_> = env::args_os().collect();
     // Clap 会把不同子命令层级的同名全局参数合并，只保留最内层的值。
     // 在合并前拒绝重复指定，避免后面的级别意外开启日志。分隔符后的文件名不参与判断。
-    for name in ["--log-level", "--artifact-key-file"] {
+    for name in [
+        "--log-level",
+        "--artifact-key-file",
+        "--warning-output",
+        "--diagnostic-output",
+        "--sealed-diagnostic-output",
+        "--diagnostic-key-file",
+        "--diagnostic-repo",
+    ] {
         let mut flags = args
             .iter()
             .skip(1)
@@ -196,7 +205,7 @@ async fn run() -> Result<(), AppError> {
     let cli = parse_cli().unwrap_or_else(|error| {
         // clap 的详细诊断可能包含原始参数、路径和派生出的建议值。
         if in_actions() && error.use_stderr() {
-            logging::install(None, false, LogLevel::Off);
+            logging::install(None, None, false, LogLevel::Off);
             public_warning!("命令行参数无效");
             process::exit(error.exit_code());
         }
@@ -205,9 +214,42 @@ async fn run() -> Result<(), AppError> {
     #[cfg(feature = "test-ghcr")]
     fixtures::install(cli.fixtures);
     let ctx = &cli.inputs;
-    logging::install(ctx.diagnostic_output.clone(), !in_actions(), ctx.log_level);
+    let scratch = ctx
+        .sealed_diagnostic_output
+        .as_ref()
+        .map(|_| tempdir())
+        .transpose();
+    let trace = scratch
+        .as_ref()
+        .map_or(None, |dir| dir.as_ref().map(|dir| dir.path().join("trace")));
+    logging::install(
+        trace.clone().or_else(|| ctx.diagnostic_output.clone()),
+        ctx.warning_output.clone(),
+        !in_actions(),
+        ctx.log_level,
+    );
+    if let Err(error) = &scratch {
+        public_warning!(
+            "::warning::无法创建附带诊断目录，系统错误类别为 {:?}",
+            error.kind()
+        );
+    }
+    let result = execute(cli.command, ctx).await.attach();
+    if let Err(error) = &result {
+        diagnostic!("{}", diagnostic::render(error));
+    }
+    if let (Some(path), Some(output)) = (trace, ctx.sealed_diagnostic_output.as_ref())
+        && let Err(error) = artifact::deliver_trace(ctx, &path, output).attach()
+    {
+        public_warning!("::warning::无法加密附带诊断。");
+        diagnostic!("附带诊断交付失败，{}", diagnostic::render(&error));
+    }
+    result
+}
+
+async fn execute(command: Commands, ctx: &Inputs) -> Result<(), AppError> {
     ctx.validate().context(app_error::Cli2)?;
-    match cli.command {
+    match command {
         Commands::Auth(args) => server::authenticate(args, ctx)
             .await
             .context(app_error::Proxy2)?,
@@ -336,6 +378,8 @@ async fn run() -> Result<(), AppError> {
             .context(app_error::Build2)?;
         }
         #[cfg(unix)]
+        Commands::Build(args) => args.run(ctx).await.context(app_error::Proxy2)?,
+        #[cfg(unix)]
         Commands::Capture {
             system,
             repo,
@@ -361,14 +405,16 @@ async fn run() -> Result<(), AppError> {
                     target,
                     receipts_dir,
                     round,
-                    reason,
+                    level,
+                    snapshot_ttl_hours,
                 } => {
                     let oci = writer::<Publish>(&target.oci, &target.auth, ctx).attach()?;
                     (
                         Job::Prepare {
                             oci,
                             receipts_dir,
-                            reason,
+                            level,
+                            snapshot_ttl_hours,
                         },
                         round,
                         target.output,
@@ -394,6 +440,12 @@ async fn run() -> Result<(), AppError> {
             round::run(job, ctx, round, &output)
                 .await
                 .context(app_error::Publication2)?;
+        }
+        Commands::DownloadInputs(args) => args.run(ctx).context(app_error::Publication2)?,
+        Commands::PublicationInputs(args) => args.run(ctx).context(app_error::Publication2)?,
+        Commands::RerunJobs { plans_file, auth } => {
+            let token = auth.resolve_token().context(app_error::Cli2)?;
+            github::dispatch(ctx, &plans_file, &token).context(app_error::Snapshot2)?;
         }
         Commands::Snapshot { repo, operation } => {
             use crate::snapshot::{Job, Operation};
@@ -421,6 +473,29 @@ async fn run() -> Result<(), AppError> {
                 Operation::RepairRecovered { auth } => {
                     Job::RepairRecovered(writer::<Repair>(&target, &auth, ctx).attach()?)
                 }
+                Operation::ClaimRetries {
+                    auth,
+                    candidates,
+                    result_file,
+                } => {
+                    let token = auth.resolve_token().context(app_error::Cli2)?;
+                    let credentials = auth.credentials(&token).context(app_error::Cli2)?;
+                    let (repo, registry) = target.resolve().context(app_error::Cli2)?;
+                    let oci = Access::open(
+                        ticket::<Repair>(),
+                        &registry,
+                        &repo,
+                        credentials,
+                        ctx.transport(),
+                    )
+                    .context(app_error::Oci2)?;
+                    Job::ClaimRetries {
+                        oci,
+                        token,
+                        candidates,
+                        result_file,
+                    }
+                }
                 Operation::Retries { auth } => {
                     Job::Retries(read_only(&target, &auth, ctx).attach()?)
                 }
@@ -438,6 +513,15 @@ async fn run() -> Result<(), AppError> {
                         diagnostics,
                     }
                 }
+                Operation::Download {
+                    auth,
+                    round,
+                    output_directory,
+                } => Job::Download {
+                    round,
+                    output_directory,
+                    token: auth.resolve_token().context(app_error::Cli2)?,
+                },
                 Operation::Restore { input, round } => Job::Restore { input, round },
             };
             snapshot::run(job, ctx, repo)

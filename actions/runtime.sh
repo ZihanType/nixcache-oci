@@ -30,30 +30,10 @@ github() {
   GH_HOST=github.com GH_PROMPT_DISABLED=1 GH_TOKEN="${CACHE_TOKEN:?缺少 github-token}" gh "$@"
 }
 
-# 附带诊断始终先写临时密文。加密程序中途退出时不交付半成品或明文。
-seal_diagnostic() {
-  local input=$1 output=$2 sealed
-  [[ -f "$input" && ! -L "$input" && -s "$input" ]] || return 0
-  sealed="$input.enc"
-  if ! protected_command artifact seal diagnostic "$input" "$sealed" "${context[@]}" >/dev/null 2>&1 ||
-     ! mv "$sealed" "$output" 2>/dev/null; then
-    rm -f "$sealed"
-    echo '::warning::无法加密附带诊断。' >&2
-  fi
-  return 0
-}
-
-# 保留原命令的标准输出和退出码，尤其是快照验证的 JSON 及其独立的修复依据。
-diagnosed() (
-  local stage=$1 directory status=0
+# 只传递参数和独立的密钥来源。原始退出与密文交付均由同一 Rust 命令负责。
+diagnosed() {
+  local stage=$1
   shift
-  if ! directory=$(mktemp -d "$RUNNER_TEMP/nixcache-diagnostic.XXXXXX" 2>/dev/null); then
-    echo '::warning::无法创建附带诊断目录。' >&2
-    "$@"
-    exit $?
-  fi
-  trap 'rm -rf "$directory"' EXIT
-  "$@" --diagnostic-output "$directory/trace" || status=$?
-  seal_diagnostic "$directory/trace" "$RUNNER_TEMP/$stage-diagnostic.enc"
-  exit "$status"
-)
+  "$@" --sealed-diagnostic-output "$RUNNER_TEMP/$stage-diagnostic.enc" \
+    --diagnostic-repo "${CACHE_REPO:?}" --diagnostic-key-file /dev/fd/9 9<<<"${ARTIFACT_KEY:?}"
+}

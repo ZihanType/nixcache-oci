@@ -35,6 +35,7 @@ impl Ready {
         self.0.push((group.depth, id));
     }
 
+    /// `None` 表示队列里暂无就绪的派生，调度器仍需等候在途任务。
     pub(super) fn pop(&mut self) -> Option<usize> {
         self.0.pop().map(|(_, id)| id)
     }
@@ -163,6 +164,7 @@ impl<'a> Order<'a> {
         false
     }
 
+    /// `None` 表示暂无可启动的任务，完成状态由调度器另外判断。
     pub(super) fn next(&mut self) -> Option<usize> {
         self.ready.pop()
     }

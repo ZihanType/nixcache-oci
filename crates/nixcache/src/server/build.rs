@@ -5,6 +5,7 @@ use std::{
     fs::{DirBuilder, File, read_to_string, rename, write},
     io::{ErrorKind, Read, copy, stdin},
     iter::once,
+    num::NonZeroU32,
     os::unix::{
         fs::{DirBuilderExt, symlink},
         net::UnixDatagram as Sender,
@@ -147,25 +148,14 @@ impl Session {
     }
 }
 
-pub(super) struct Prepared {
-    identity: BuildIdentity,
-    input: String,
-    system: SystemArch,
-    graph: Graph,
-    traversal_ms: u128,
-    index_ms: u128,
-}
+mod execute;
+pub use execute::Build;
 
-// 派生登记和远端索引加载相互独立。两者都通过后才允许代理交付钩子。
-pub(super) async fn prepare(
-    targets: &Path,
-    repo: &Repository,
-    oci: OciClient<ReqwestTransport>,
-    key: PublicKey,
+fn build_identity(
     ctx: &Inputs,
+    repo: &Repository,
     system: Option<SystemArch>,
-    checksum: Option<&Path>,
-) -> Result<(LiveIndex, Prepared), ProxyError> {
+) -> Result<(BuildIdentity, SystemArch, String), ProxyError> {
     let input = ctx
         .input()
         .context(proxy_error::Cli2)?
@@ -193,6 +183,29 @@ pub(super) async fn prepare(
         source_ref: ctx.source_ref().context(proxy_error::Cli2)?,
     })
     .context(proxy_error::Core2)?;
+    Ok((identity, system, input))
+}
+
+pub(super) struct Prepared {
+    identity: BuildIdentity,
+    input: String,
+    system: SystemArch,
+    graph: Graph,
+    traversal_ms: u128,
+    index_ms: u128,
+}
+
+// 派生登记和远端索引加载相互独立。两者都通过后才允许代理交付钩子。
+pub(super) async fn prepare(
+    targets: &Path,
+    repo: &Repository,
+    oci: OciClient<ReqwestTransport>,
+    key: PublicKey,
+    ctx: &Inputs,
+    system: Option<SystemArch>,
+    checksum: Option<&Path>,
+) -> Result<(LiveIndex, Prepared), ProxyError> {
+    let (identity, system, input) = build_identity(ctx, repo, system).attach()?;
     let (graph, index) = join!(
         async {
             // preload 与平台求值并行，公共工作流最后原子交付目标文件。等待上限与代理启动一致。
@@ -290,15 +303,25 @@ fn save_observation(path: &Path, value: &impl Serialize) {
     }
 }
 
+pub(super) struct Issuance {
+    pub signing_key_stdin: bool,
+    pub signing_key_file: Option<PathBuf>,
+    pub reuse_hours: NonZeroU32,
+}
+
 pub(super) async fn start(
     plan: Prepared,
     writer: Access<Upload>,
     dir: &Path,
     state: &AppState,
-    signing_key_stdin: bool,
-    signing_key_file: Option<PathBuf>,
+    issuance: Issuance,
     ctx: &Inputs,
 ) -> Result<Session, ProxyError> {
+    let Issuance {
+        signing_key_stdin,
+        signing_key_file,
+        reuse_hours,
+    } = issuance;
     let Prepared {
         identity,
         input,
@@ -376,7 +399,7 @@ pub(super) async fn start(
         .context(proxy_error::Io2)?;
         rename(dir.join(".drained"), dir.join("drained.json")).context(proxy_error::Io2)?;
         let result = if reconcile {
-            capture::finish(&dir, &graph, &index, &uploader, summary)
+            capture::finish(&dir, &graph, &index, &uploader, summary, reuse_hours)
                 .await
                 .attach()
         } else {

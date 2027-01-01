@@ -3,6 +3,7 @@
 use crate::round::rejection::{read_error, receipt_failure};
 use nixcache_ghcr::error::oci_error;
 use std::sync::Arc;
+use time::Duration;
 
 use nixcache_core::{
     IndexEntry, PathOutcome, UploadLedger,
@@ -23,7 +24,7 @@ const SYSTEM: SystemArch = SystemArch::X86_64Linux;
 const OTHER: SystemArch = SystemArch::Aarch64Darwin;
 const REPO: &str = "owner/cache";
 const STAMP: &str = "2026-01-01T00:00:00Z";
-const DIGEST: &str = "sha256:ebb9f8294e1ef9ce7c516cdec781074daf54477736a2deae01ff42ff732f58c8";
+const DIGEST: &str = "sha256:51942328ae1e6064448471eb2da730dfd0ad4bf371f8b4d2e535318d5fa23e0f";
 
 fn attempt(n: u64) -> RunAttempt {
     n.try_into().unwrap()
@@ -76,7 +77,8 @@ fn draft(at: UtcDateTime) -> PlanDraft {
         expected: BTreeSet::from([SYSTEM]),
         selection: BTreeMap::from([(SYSTEM, attempt(1))]),
         publisher: attempt(1),
-        reason: Reason::Regular,
+        level: Level::Incremental,
+        expires_at: ExpiresAt::after(at, NonZeroU32::new(24).unwrap()).unwrap(),
         source_ref: None,
         official: BTreeMap::new(),
     }

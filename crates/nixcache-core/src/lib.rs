@@ -103,7 +103,7 @@ pub use metadata::{
     BuildIdentity, BuildIdentityFields, OfficialEvidence, OfficialEvidenceFields, SnapshotRetry,
 };
 pub use narinfo::NarInfo;
-pub use retention::{FrozenAt, UploadLedger, UploadLedgerDraft};
+pub use retention::{ExpiresAt, FrozenAt, UploadLedger, UploadLedgerDraft};
 pub use sharding::{
     NIX_BASE32_ALPHABET, ShardId, calculate_shard_id, calculate_shard_id_from_str,
     compute_merkle_root, compute_shard_merkle_hash, diff_shard_descriptors, nix_base32_char,

@@ -321,6 +321,13 @@ pub(super) enum DownloadError {
 #[error2(module, vis(pub))]
 #[strum_discriminants(name(BuildKind), derive(Serialize))]
 pub enum BuildError {
+    #[error2(display("构建进程退出，{status}"))]
+    NixBuild {
+        status: ExitStatus,
+        backtrace: Backtrace,
+    },
+    #[error2(display("没有可用的构建事件流"))]
+    EventStream { backtrace: Backtrace },
     #[error2(display("构建计数或时间溢出"))]
     CountOverflow { backtrace: Backtrace },
     #[error2(display("构建依赖计数与已完成路径不符"))]
@@ -665,6 +672,19 @@ pub enum ProxyError {
 }
 
 impl ProxyError {
+    /// 数据校验失败使用 EX_DATAERR，供临时登录区别于可重试的凭据或网络故障。
+    /// `None` 表示不是正常退出的 Nix 构建失败，调用方按故障类型处理。
+    pub(crate) fn build_exit(&self) -> Option<i32> {
+        if let Self::Build {
+            source: BuildError::NixBuild { status, .. },
+            ..
+        } = self
+        {
+            status.code()
+        } else {
+            None
+        }
+    }
     pub fn is_integrity_error(&self) -> bool {
         match self {
             Self::Index { source, .. } => source.is_integrity(),

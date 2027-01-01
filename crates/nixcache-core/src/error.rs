@@ -422,6 +422,8 @@ pub enum ReceiptError {
 #[derive(Error2, Debug, Clone, PartialEq, Eq)]
 #[error2(module, vis(pub))]
 pub enum LedgerError {
+    #[error2(display("材料的有效期无效或超出 UTC 时间范围"))]
+    InvalidExpiry { backtrace: Backtrace },
     #[error2(display("冻结轮次 {round} 晚于验收尝试 {attempt}"))]
     RetryOrder {
         round: BuildRound,

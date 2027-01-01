@@ -2,6 +2,7 @@
 use error2::prelude::*;
 mod batch;
 mod destination;
+mod gather;
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -139,6 +140,8 @@ const MAGIC: &[u8] = b"nixcache-artifact-v1\0";
 
 #[derive(Subcommand, Debug)]
 pub enum Artifact {
+    /// 独立密封可读的故障记录，成功后才标记已交付的代理诊断
+    Gather(gather::Sources),
     /// 解密单个附件或整个目录。单文件未指定输出时写到标准输出
     Decrypt {
         #[command(flatten)]
@@ -261,7 +264,7 @@ impl<'a> Run<'a> {
             .context(artifact_error::MissingAttempt2)
     }
 
-    fn repository(&self) -> Result<&Repository> {
+    pub(crate) fn repository(&self) -> Result<&Repository> {
         self.inputs
             .run_repository
             .as_ref()
@@ -400,6 +403,25 @@ fn open<'a>(key: &Key, expected: Option<&Context>, bytes: &'a mut [u8]) -> Resul
 }
 
 /// 整轮收尾只接受对应平台的原始认证密文，缺件不能由同名明文或其他尝试替代。
+pub(crate) fn open_attempt(
+    session: &Run<'_>,
+    path: &Path,
+    purpose: Purpose,
+    attempt: RunAttempt,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let mut bytes = Zeroizing::new(fs::read(path).context(artifact_error::Io2)?);
+    let mut expected = Context::current(session, purpose).attach()?;
+    if attempt > expected.attempt {
+        return artifact_error::Round2.fail();
+    }
+    expected.attempt = attempt;
+    let (origin, raw) = open_context(session.key().attach()?, &mut bytes).attach()?;
+    if origin != expected {
+        return artifact_error::Round2.fail();
+    }
+    Ok(Zeroizing::new(origin.checked_bytes(raw).attach()?.to_vec()))
+}
+
 pub(crate) fn open_receipt(
     session: &Run<'_>,
     path: &Path,
@@ -463,6 +485,35 @@ pub(crate) fn seal_diagnostic(session: &Run<'_>, path: &Path, body: &[u8]) -> Re
         .attach()?,
     )
     .attach()
+}
+
+/// 只让完整落盘的密文出现在交付路径，不能覆盖另一阶段已交付的诊断。
+pub(crate) fn deliver(session: &Run<'_>, output: &Path, body: &[u8]) -> Result<()> {
+    use tempfile::tempdir_in;
+    let dir = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let tmp = tempdir_in(dir).context(artifact_error::Io2)?;
+    let sealed = tmp.path().join("encrypted");
+    seal_diagnostic(session, &sealed, body).attach()?;
+    fs::hard_link(sealed, output).context(artifact_error::Io2)
+}
+
+pub(crate) fn deliver_trace(ctx: &Inputs, input: &Path, output: &Path) -> Result<()> {
+    let body = match fs::read(input) {
+        Ok(bytes) if bytes.is_empty() => return Ok(()),
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.context(artifact_error::Io2)),
+    };
+    let session = Run {
+        inputs: ctx,
+        target: ctx.diagnostic_repo.clone(),
+        system: None,
+        key: Some(required_key(ctx.diagnostic_key_file.as_deref()).attach()?),
+    };
+    deliver(&session, output, &body).attach()
 }
 
 pub(crate) enum RepairSource {
@@ -611,6 +662,7 @@ fn write_and_sync<W: Write>(
 pub fn run(command: Artifact, ctx: &Inputs) -> Result<()> {
     let key_file = ctx.artifact_key_file.as_deref();
     match command {
+        Artifact::Gather(sources) => sources.seal(ctx).attach(),
         Artifact::CheckKey => required_key(key_file).attach().map(drop),
         Artifact::Seal {
             purpose,

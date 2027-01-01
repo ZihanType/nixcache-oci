@@ -1,6 +1,7 @@
 //! 同一正文的 HEAD 和受控清单的 GET 互不替代。只有明确的缺失能作为后续复核依据。
 use crate::workflow::workflow_error;
 use error2::prelude::*;
+use nixcache_core::ExpiresAt;
 use nixcache_core::PublicKey;
 use nixcache_core::cli_result;
 use std::{
@@ -301,6 +302,7 @@ pub(super) struct Identity {
     round: BuildRound,
     snapshot_digest: SnapshotId,
     frozen_at: FrozenAt,
+    expires_at: ExpiresAt,
     level: Level,
 }
 
@@ -311,6 +313,7 @@ impl Identity {
         round: BuildRound,
         snapshot_digest: SnapshotId,
         frozen_at: FrozenAt,
+        expires_at: ExpiresAt,
         level: Level,
     ) -> Self {
         Self {
@@ -319,6 +322,7 @@ impl Identity {
             round,
             snapshot_digest,
             frozen_at,
+            expires_at,
             level,
         }
     }
@@ -331,6 +335,9 @@ impl Identity {
     }
     pub(super) fn digest(&self) -> &SnapshotId {
         &self.snapshot_digest
+    }
+    pub(super) fn expires_at(&self) -> ExpiresAt {
+        self.expires_at
     }
     pub(super) fn frozen_at(&self) -> FrozenAt {
         self.frozen_at
@@ -657,6 +664,7 @@ mod tests {
                 1.try_into().unwrap(),
                 "f".repeat(64).parse().unwrap(),
                 1.try_into().unwrap(),
+                17.try_into().unwrap(),
                 Level::Full,
             ),
             observations: BTreeMap::from([(hash, observation)]),

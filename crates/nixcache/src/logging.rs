@@ -44,12 +44,13 @@ impl From<LogLevel> for LevelFilter {
     }
 }
 
-pub fn install(path: Option<PathBuf>, local: bool, level: LogLevel) {
-    subscriber(path, local, level, stderr, stderr().is_terminal()).init();
+pub fn install(path: Option<PathBuf>, warning: Option<PathBuf>, local: bool, level: LogLevel) {
+    subscriber(path, warning, local, level, stderr, stderr().is_terminal()).init();
 }
 
 fn subscriber(
     path: Option<PathBuf>,
+    warning: Option<PathBuf>,
     local: bool,
     level: LogLevel,
     writer: impl for<'a> MakeWriter<'a> + 'static,
@@ -71,7 +72,7 @@ fn subscriber(
             }))
     });
     registry()
-        .with(diagnostic::layer(path, local))
+        .with(diagnostic::layer(path, warning, local))
         .with(runtime)
 }
 
@@ -91,7 +92,7 @@ mod tests {
         for (level, lines) in [(LogLevel::Info, 1), (LogLevel::Debug, 2)] {
             let file = fs::File::create(&log).unwrap();
             let trace = path.with_extension(lines.to_string());
-            let subscriber = subscriber(Some(trace.clone()), true, level, file, false);
+            let subscriber = subscriber(Some(trace.clone()), None, true, level, file, false);
             with_default(subscriber, || {
                 let _span = info_span!("request", url = "private-url").entered();
                 warn!("private-header");

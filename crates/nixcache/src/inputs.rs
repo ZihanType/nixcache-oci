@@ -55,6 +55,21 @@ pub struct Inputs {
     /// 只在发生故障时新建私有诊断文件，由调用方加密交付
     #[arg(long, global = true)]
     pub diagnostic_output: Option<PathBuf>,
+    /// 独立交付加密诊断，不改变命令的结果
+    #[arg(
+        long,
+        global = true,
+        requires = "diagnostic_key_file",
+        conflicts_with = "diagnostic_output"
+    )]
+    pub sealed_diagnostic_output: Option<PathBuf>,
+    #[arg(long, global = true, requires = "sealed_diagnostic_output")]
+    pub diagnostic_key_file: Option<PathBuf>,
+    #[arg(long, global = true, requires = "sealed_diagnostic_output")]
+    pub diagnostic_repo: Option<Repository>,
+    /// 将公开告警另行转交给已打开的输出描述符，私有日志不得经过此通道
+    #[arg(long, global = true)]
+    pub warning_output: Option<PathBuf>,
     /// 保存 Base64 编码的 32 字节附件密钥的文件或已打开的文件描述符路径
     #[arg(long, global = true)]
     pub(crate) artifact_key_file: Option<PathBuf>,

@@ -1050,12 +1050,14 @@ impl CacheIndexRoot {
     }
 
     /// 根据 StoreHash 快速定位其所属分片的描述符
+    /// `None` 表示没有与该路径哈希对应的分片，本次查找未命中。
     pub fn find_shard(&self, hash: &StoreHash) -> Option<&ShardDescriptor> {
         let shard_id = calculate_shard_id(hash);
         self.shards.get(usize::from(shard_id))
     }
 
     /// 根据分片 ID (0..31) 获取描述符
+    /// `None` 表示给定编号不存在对应分片，本次查找未命中。
     pub fn find_shard_by_id(&self, shard_id: ShardId) -> Option<&ShardDescriptor> {
         self.shards.get(usize::from(shard_id))
     }

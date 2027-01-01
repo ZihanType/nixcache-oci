@@ -122,21 +122,6 @@ runs:
         path: ${{ runner.temp }}/${{ inputs.kind == 'inventory' && 'ghcr-storage-report.enc' || 'upload-report.json' }}
         retention-days: 30
         if-no-files-found: error
-    - name: 保存报告阶段的加密诊断
-      if: always() && steps.config.outcome == 'success'
-      id: diagnostic
-      continue-on-error: true
-      uses: actions/upload-artifact@v7
-      with:
-        name: ${{ inputs.kind }}-diagnostic-attempt-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/${{ inputs.kind }}-diagnostic.enc
-        retention-days: 7
-        if-no-files-found: ignore
-    - name: 提示诊断交付失败
-      if: always() && steps.config.outcome == 'success' && steps.diagnostic.outcome == 'failure'
-      shell: bash
-      run: echo '::warning::附带诊断上传失败。'
-
     - name: 按原快照汇总参与平台的实际复用率
       id: reuse
       if: always() && steps.config.outcome == 'success' && inputs.kind == 'metrics' && inputs.round != '' && inputs.receipt-attempts != ''
@@ -160,3 +145,21 @@ runs:
         path: ${{ runner.temp }}/observation.enc
         retention-days: 30
         if-no-files-found: warn
+
+    - name: 保存报告阶段的加密诊断
+      if: always() && steps.config.outcome == 'success'
+      id: diagnostic
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.kind }}-diagnostic-attempt-${{ github.run_attempt }}
+        path: |
+          ${{ runner.temp }}/${{ inputs.kind }}-diagnostic.enc
+          ${{ runner.temp }}/download-diagnostic.enc
+          ${{ runner.temp }}/restore-diagnostic.enc
+        retention-days: 7
+        if-no-files-found: ignore
+    - name: 提示诊断交付失败
+      if: always() && steps.config.outcome == 'success' && steps.diagnostic.outcome == 'failure'
+      shell: bash
+      run: echo '::warning::附带诊断上传失败。'

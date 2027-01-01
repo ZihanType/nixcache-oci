@@ -3,16 +3,8 @@ import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const reasons = {
-  manual:'手动要求完整验收', bootstrap:'新缓存包首次发布', rollout:'尚无本次切换后的完整验收成功记录',
-  history:'无法确认验收历史，执行完整验收', daily:'今日尚未通过定时完整验收',
-  catchup:'昨日缺少定时完整验收成功记录，补验本轮快照',
-  regular:'常规构建', covered:'今日定时完整验收已通过'
-};
-
-export function level(reason) {
-  if (!Object.hasOwn(reasons, reason)) throw Error('无法确认原验收级别');
-  return ['regular','covered'].includes(reason) ? 'incremental' : 'full';
+function checkLevel(level) {
+  if (!['full','incremental'].includes(level)) throw Error('无效验收级别');
 }
 
 function number(n) {
@@ -39,7 +31,7 @@ function bytes(n) {
 
 export function render(s, totalMs) {
   const time = ms => (number(ms)/1000).toFixed(2)+' 秒';
-  if (level(s.reason) !== s.level) throw Error('验收级别不一致');
+  checkLevel(s.level);
   const only = number(s.dependencyOnly.length);
   const platforms = number(s.platforms);
   if (!platforms || only > number(s.partialPlatforms) || s.partialPlatforms > platforms) throw Error('验收范围不一致');
@@ -57,7 +49,6 @@ export function render(s, totalMs) {
   return [
     '### 原始快照验收','', '| 项目 | 结果 |','|---|---:|',
     '| 验收级别 | '+(s.level === 'full' ? '完整' : '增量')+' |',
-    '| 选择原因 | '+reasons[s.reason]+' |',
     '| 验收范围 | '+platforms+' 个平台，其中 '+s.partialPlatforms+' 个构建未完成，'+only+' 个仅有构建依赖 |',
     '| 原始快照检查 | '+time(s.snapshotMs)+' |',
     '| 去重后的私有路径与归档 | '+number(s.privatePaths)+' 条路径，'+number(s.privateCount)+' 份归档 |',
@@ -72,7 +63,7 @@ export function render(s, totalMs) {
 function main(cmd, tmp) {
   const read = file => JSON.parse(readFileSync(join(tmp,file),'utf8'));
   const stats = read('verification/stats.json');
-  if (stats.level !== level(stats.reason)) throw Error('验收级别不一致');
+  checkLevel(stats.level);
   if (cmd === 'space') {
     const start = Date.now();
     stats.cleaned = checkSpace(stats.level, stats.peakBytes, () => {

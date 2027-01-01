@@ -32,7 +32,7 @@ use crate::{
 #[cfg(unix)]
 mod build;
 #[cfg(unix)]
-pub use build::{capture, drain, notify_nix_build};
+pub use build::{Build, capture, drain, notify_nix_build};
 
 mod download;
 mod error;
@@ -74,8 +74,11 @@ pub struct Args {
 
     /// CI 的本轮构建目标清单，启动时按本机派生图核对选定输出。
     #[cfg(unix)]
-    #[arg(long, requires = "build_session", conflicts_with_all = ["personal", "snapshot_digest"])]
+    #[arg(long, requires_all = ["build_session","receipt_ttl_hours"], conflicts_with_all = ["personal", "snapshot_digest"])]
     pub(crate) build_targets: Option<PathBuf>,
+    /// 自签发起允许复用构建回执的小时数
+    #[arg(long, requires = "build_targets")]
+    receipt_ttl_hours: Option<NonZeroU32>,
 
     /// CI 的新建私有目录，保存钩子入口与已核准路径明细。
     #[cfg(unix)]
@@ -416,15 +419,18 @@ pub(crate) async fn run(
     };
 
     #[cfg(unix)]
-    let builds = match (prepared, args.build_session, writer) {
-        (Some(plan), Some(dir), Some(write)) => Some(
+    let builds = match (prepared, args.build_session, writer, args.receipt_ttl_hours) {
+        (Some(plan), Some(dir), Some(write), Some(reuse_hours)) => Some(
             build::start(
                 plan,
                 write,
                 &dir,
                 &state,
-                args.signing_key_stdin,
-                args.signing_key_file,
+                build::Issuance {
+                    signing_key_stdin: args.signing_key_stdin,
+                    signing_key_file: args.signing_key_file,
+                    reuse_hours,
+                },
                 ctx,
             )
             .await

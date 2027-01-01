@@ -20,6 +20,7 @@ impl fmt::Display for External {
 }
 
 impl Error for External {
+    /// `None` 表示按标准 Error 接口没有下层来源，此测试包装始终提供模拟来源。
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(&self.0)
     }

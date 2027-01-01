@@ -249,7 +249,7 @@ exec "$REAL_NIX" "$@"
         digest.unlink()
         reads.clear()
         action_env = dict(env, RUNNER_TEMP=tmp, OBSERVE="true", PORT=str(number),
-                          CACHE_TOKEN=cli.token, UPSTREAM="", BUILD_TARGETS=str(manifest), PATH=f"{root}:{env['PATH']}")
+                          CACHE_TOKEN=cli.token, RECEIPT_TTL_HOURS="48", UPSTREAM="", BUILD_TARGETS=str(manifest), PATH=f"{root}:{env['PATH']}")
         action_env["SIGNING_KEY"] = Path(action_env.pop("SIGNING_KEY_FILE")).read_text().strip()
 
         def operate(step):

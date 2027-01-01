@@ -2,7 +2,8 @@
 use crate::error::builder_error;
 use crate::validation::receipt_error;
 use error2::prelude::*;
-use nixcache_core::PublicKey;
+use nixcache_core::{ExpiresAt, PublicKey};
+use std::num::NonZeroU32;
 use std::{
     collections::{HashMap, HashSet},
     ops::Deref,
@@ -31,6 +32,7 @@ pub(crate) struct Submission(SubmissionFields);
 struct SubmissionWire {
     #[serde(flatten)]
     receipt: BuildReceipt,
+    reuse_hours: NonZeroU32,
     capture: Capture,
 }
 
@@ -38,6 +40,9 @@ struct SubmissionWire {
 pub(crate) struct SubmissionFields {
     #[serde(flatten)]
     pub receipt: BuildReceipt,
+    reuse_hours: NonZeroU32,
+    #[serde(skip)]
+    pub expires_at: ExpiresAt,
     pub capture: Capture,
 }
 
@@ -95,6 +100,7 @@ pub(crate) fn has_private_signature(key: &PublicKey, message: &str, sigs: &[NixS
     signature::verify_signature(key, message, sigs).is_some()
 }
 
+/// `None` 表示没有匹配指纹的有效官方签名，是否必须取得证明由操作决定。
 pub(crate) fn official_signature<'a>(
     message: &str,
     sigs: &'a [NixSignature],
@@ -148,6 +154,9 @@ impl TryFrom<SubmissionWire> for Submission {
     type Error = BuilderError;
     fn try_from(fields: SubmissionWire) -> Result<Self, Self::Error> {
         let submission = Self(SubmissionFields {
+            expires_at: ExpiresAt::after(fields.receipt.timestamp.utc(), fields.reuse_hours)
+                .context(builder_error::Core2)?,
+            reuse_hours: fields.reuse_hours,
             receipt: fields.receipt,
             capture: fields.capture,
         });
@@ -173,6 +182,7 @@ impl Submission {
     pub(crate) fn try_new(
         receipt: BuildReceipt,
         capture: Capture,
+        reuse_hours: NonZeroU32,
         key: &PublicKey,
     ) -> Result<Self, BuilderError> {
         if receipt.public_key.as_ref() != Some(key) {
@@ -180,7 +190,13 @@ impl Submission {
                 .build()
                 .context(builder_error::Receipt2));
         }
-        SubmissionWire { receipt, capture }.try_into().attach()
+        SubmissionWire {
+            receipt,
+            capture,
+            reuse_hours,
+        }
+        .try_into()
+        .attach()
     }
     pub fn validate(&self, key: &PublicKey) -> Result<(), BuilderError> {
         let r = &self.receipt;

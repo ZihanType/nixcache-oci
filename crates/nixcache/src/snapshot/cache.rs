@@ -576,6 +576,7 @@ pub(super) async fn recover(
 impl std::error::Error for LookupFailures {}
 
 impl std::error::Error for RecoveryFailures {
+    /// `None` 表示没有下层来源，这是标准 Error 接口的约定，此处始终返回实际来源。
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.source.as_ref())
     }

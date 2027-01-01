@@ -16,15 +16,17 @@ use std::{
     fs::{read, read_to_string},
     io::Write,
     mem::take,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
+use crate::diagnostic::messages;
 use futures_util::{
     StreamExt,
     stream::{self, FuturesUnordered},
 };
-use nixcache_core::json::from_slice;
+use nixcache_core::json::{JsonError, from_slice};
 use nixcache_core::{
     BuildReceipt, NarDigest, PathOutcome, RunAttempt, RunId, StoreHash, StorePath, SystemArch,
 };
@@ -261,6 +263,12 @@ enum CaptureStage {
     Complete,
 }
 
+#[derive(Serialize)]
+struct JsonPosition {
+    line: usize,
+    column: usize,
+}
+
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Failure {
@@ -279,6 +287,8 @@ struct Failure {
     rejected: usize,
     errors: Vec<Group>,
     causes: Vec<CaptureCause>,
+    traces: Vec<String>,
+    json_positions: Vec<JsonPosition>,
     blocked: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     followup: Option<CaptureStage>,
@@ -296,6 +306,18 @@ enum CaptureCause {
 
 impl Failure {
     fn record(&mut self, error: &ProxyError) {
+        if let ProxyError::Json { source, .. } = error {
+            let source = match source {
+                JsonError::Encode { source, .. }
+                | JsonError::DuplicateKey { source, .. }
+                | JsonError::Syntax { source, .. }
+                | JsonError::Schema { source, .. } => source,
+            };
+            self.json_positions.push(JsonPosition {
+                line: source.line(),
+                column: source.column(),
+            });
+        }
         self.causes.push(match error {
             ProxyError::Multiple { value: errors, .. } => {
                 for item in errors.iter() {
@@ -738,6 +760,7 @@ pub(super) async fn finish(
     index: &LiveIndex,
     uploader: &Uploader,
     summary: Summary,
+    reuse_hours: NonZeroU32,
 ) -> Result<u8, ProxyError> {
     let mut failure = Failure {
         stage: CaptureStage::Scope,
@@ -745,9 +768,17 @@ pub(super) async fn finish(
         rejected: summary.rejected,
         ..Default::default()
     };
-    let error = match complete(dir, graph, index, uploader, summary, &mut failure)
-        .await
-        .attach()
+    let error = match complete(
+        dir,
+        graph,
+        index,
+        uploader,
+        summary,
+        &mut failure,
+        reuse_hours,
+    )
+    .await
+    .attach()
     {
         Ok(status) => {
             let observations = uploader.failures.drain();
@@ -759,6 +790,7 @@ pub(super) async fn finish(
         Err(error) => error,
     };
     failure.errors = uploader.failures.drain();
+    failure.traces = messages(&error);
     failure.record(&error);
     to_vec(&failure)
         .context(proxy_error::Encode2)
@@ -775,6 +807,7 @@ async fn complete(
     uploader: &Uploader,
     mut summary: Summary,
     failure: &mut Failure,
+    reuse_hours: NonZeroU32,
 ) -> Result<u8, ProxyError> {
     let start = Instant::now();
     let scope = graph
@@ -919,7 +952,7 @@ async fn complete(
     )
     .map_err(|e| invalid(Stage::Receipt, e.context(builder_error::Core2)))?;
     failure.stage = CaptureStage::Validate;
-    let submission = Submission::try_new(receipt, capture, &index.key)
+    let submission = Submission::try_new(receipt, capture, reuse_hours, &index.key)
         .map_err(|e| invalid(Stage::Validate, e))?;
     failure.stage = CaptureStage::Save;
     save(

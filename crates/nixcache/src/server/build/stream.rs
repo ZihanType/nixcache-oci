@@ -117,9 +117,8 @@ async fn record(mut entries: Receiver<Record>, mut file: File) -> Result<Summary
         append(&mut file, &log).attach()?;
         let outcome = log.outcome;
         // 保留没有成功裁定的尝试，用于区分补漏与首次登记已有路径。
-        summary
-            .attempts
-            .insert(entry.path.clone(), entry.result.ok());
+        let prepared = entry.result.ok();
+        summary.attempts.insert(entry.path.clone(), prepared);
         match outcome {
             Outcome::Deferred => {
                 summary.deferred = summary

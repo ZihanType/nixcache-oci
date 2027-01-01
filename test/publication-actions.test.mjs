@@ -20,7 +20,7 @@ function runner(t, action) {
     EXPECT_SYSTEMS:'x86_64-linux', OBSERVE:'true', PREWARM:'false',
     CACHE_REPO:'owner/cache', CACHE_TOKEN:'fixture-token', ARTIFACT_KEY:'fixture-key', PUBLIC_KEY:'fixture-public',
     NIXCACHE_REPO:'other/cache', NIXCACHE_EXPECT_SYSTEMS:'other-system', NIXCACHE_OBSERVE:'false',
-    PUBLISH_JOB:'统一发布', ROUND:'2', INPUT_ATTEMPT:'1', REASON:'daily',
+    PUBLISH_JOB:'统一发布', ROUND:'2', INPUT_ATTEMPT:'1', LEVEL:'full', SNAPSHOT_TTL_HOURS:'6',
     GITHUB_STEP_SUMMARY:join(dir,'summary'), METRICS:'true',RECEIPT_ATTEMPTS:'{"x86_64-linux":2}'
   };
   put('output','');
@@ -39,6 +39,24 @@ case "$1 \${2-}" in
     if [[ $3 == sample ]]; then [[ "$*" != *--input-id-file* ]]; fi
     if [[ $3 == receipt ]]; then [[ "$*" == *--input-id-file* && "$*" == *"--system x86_64-linux"* ]]; fi
     cp "$4" "$5";;
+  "artifact gather")
+    shift 2
+    tmp="$RUNNER_TEMP/test.gather"
+    : > "$tmp"
+    while (( $# )); do
+      case "$1" in
+        --output) out=$2;;
+        --stage) stage=$2;;
+        --trace|--failed-log) if [[ -s "$2" ]]; then cat "$2" >> "$tmp"; fi;;
+        --build-session) if [[ -f "$2/capture-failure.json" ]]; then jq -c '{captureFailure:.}' "$2/capture-failure.json" >> "$tmp"; fi;;
+        --proxy-directory) for f in "$2/nixcache-proxy.private" "$2/nixcache-proxy.log"; do
+          if [[ -s "$f" ]]; then cat "$f" >> "$tmp"; rm "$f"; fi
+        done;;
+        --failed) shift; continue;;
+      esac
+      shift 2
+    done
+    if [[ -s "$tmp" ]]; then mv "$tmp" "$out"; fi;;
   "artifact check-key") ;;
   "capture --build-session")
     [[ "$*" == *"--output-receipt $OUTPUT_RECEIPT"* && "$*" == *"--progress-file"* ]]
@@ -48,8 +66,17 @@ case "$1 \${2-}" in
     else
       cp "$RUNNER_TEMP/raw" "$OUTPUT_RECEIPT"
     fi;;
+  "publication-inputs --round")
+    [[ "$*" == *"--input-attempt 1"* && "$*" == *"--publish-job 统一发布"* ]]
+    [[ "$(cat /dev/fd/7)" == fixture-key && "$(cat /dev/fd/8)" == fixture-token ]]
+    case "\${OPERATION:-commit}" in
+      published) echo private > snapshot.enc;;
+      recover) echo private > plan.enc;;
+      commit) echo input > input-id; mkdir receipts; echo '{}' > receipts/receipt-x86_64-linux.enc;;
+    esac
+    echo "operation=\${OPERATION:-commit}" >> "$GITHUB_OUTPUT";;
   "publication prepare")
-    [[ "$*" == *"--round 2"* && "$*" == *"--reason daily"* ]]
+    [[ "$*" == *"--round 2"* && "$*" == *"--level full --snapshot-ttl-hours 6"* ]]
     [[ "$*" == *"--input-id-file "* && "$*" == *"--public-key fixture-public"* ]]
     [[ "$*" == *"--expect-systems $EXPECT_SYSTEMS"* && "$*" == *"--receipt-attempts $RECEIPT_ATTEMPTS"* ]]
     [[ "$*" == *"--github-token-file /dev/fd/8"* && "$(cat /dev/fd/8)" == fixture-token ]]
@@ -111,7 +138,7 @@ test('代理启动诊断加密中断，不交付半份密文、旧文件或原�
   Object.assign(env,{OPERATION:'preload',SYSTEM:'aarch64-darwin'});
   put('nixcache-proxy.log','private-error');
   put('proxy-diagnostic.enc','stale');
-  put('nixcache', '#!/usr/bin/env bash\necho partial > "$5"\necho private-failure >&2\nexit 1\n');
+  put('nixcache', '#!/usr/bin/env bash\necho partial > "$RUNNER_TEMP/partial"\necho private-failure >&2\nexit 1\n');
   const result=spawnSync('bash',['actions/proxy/diagnostic.sh'],{env,encoding:'utf8'});
   assert.equal(result.status,0);
   assert.match(result.stdout+result.stderr,/::warning::/);
@@ -130,6 +157,8 @@ test('收尾按各自原尝试取附件，丢失平台不阻止有效回执传�
   const ready=spawnSync('bash',['actions/finish/prepare.sh'],{env,encoding:'utf8'});
   assert.equal(ready.status,0,ready.stderr);
   assert.match(read('output'),/^operation=commit$/m);
+  const plan=spawnSync('bash',['actions/finish/new-plan.sh'],{env,encoding:'utf8'});
+  assert.equal(plan.status,0,plan.stderr);
   assert.equal(read('plan.enc').trim(),'private');
   env.OPERATION='commit';
   const result=spawnSync('bash',['actions/finish/finish.sh'],{env,encoding:'utf8'});
@@ -222,18 +251,6 @@ test('只读重试优先使用原始发布记录，记录缺失只能从原计�
   for (const op of ['published','recover']) {
     const {env,put,read} = runner(t,'finish');
     Object.assign(env,{GITHUB_RUN_ATTEMPT:'3',OPERATION:op});
-    const names = ['nixcache-plan-attempt-2'];
-    if (op==='published') names.push('nixcache-snapshot-attempt-2');
-    const artifact = op==='published' ? 'snapshot' : 'plan';
-    put('gh',`#!/usr/bin/env bash
-set -eu
-[[ "$GH_TOKEN" == fixture-token && -z "\${ARTIFACT_KEY-}" ]]
-case "$*" in
-  *api*artifacts*) echo '${JSON.stringify([{total_count:names.length,artifacts:names.map(name=>({name}))}])}';;
-  *--name*nixcache-${artifact}-attempt-2*) echo private > ${artifact}.enc;;
-  *) exit 2;;
-esac
-`);
     const run = script => spawnSync('bash',['actions/finish/'+script+'.sh'],{env,encoding:'utf8'});
     const ready = run('prepare');
     assert.equal(ready.status,0,ready.stderr);
@@ -242,39 +259,6 @@ esac
     assert.equal(retry.status,0,retry.stderr);
     for (const line of ['level=full','systems=x86_64-linux','round=2','attempts={"x86_64-linux":2}',
       'failed=true','complete=false','frozen-at=1796054400']) assert.ok(read('output').split('\n').includes(line));
-  }
-});
-
-test('没有记录或计划时逐次核实发布未进入提交，缺一份、错用或不完整历史都须停止', t => {
-  for (const variant of ['ok','missing','foreign','gap','unknown','truncated']) {
-    const {env,put,read,dir} = runner(t,'finish');
-    Object.assign(env,{GITHUB_RUN_ATTEMPT:'4'});
-    const jobs = [2,3].map(run_attempt=>({run_attempt, name:env.PUBLISH_JOB,runner_id:1,
-      status:'completed',conclusion:'failure'}));
-    if (variant==='gap') jobs.shift();
-    if (variant==='unknown') jobs[0].conclusion='success';
-    const files = [2,3].map(n=>({name:'nixcache-preparation-failure-attempt-'+n}));
-    if (variant==='missing') files.shift();
-    const total_count = files.length + Number(variant==='truncated');
-    put('gh',`#!/usr/bin/env bash
-set -euo pipefail
-[[ "$GH_TOKEN" == fixture-token && -z "\${ARTIFACT_KEY-}" ]]
-case "$*" in
-  *api*artifacts*) echo '${JSON.stringify([{total_count,artifacts:files}])}';;
-  *api*jobs*) echo '${JSON.stringify([{jobs}])}';;
-  *--name*nixcache-preparation-failure-attempt-*)
-    n=2
-    if [[ "$*" == *attempt-3* ]]; then n=3; fi
-    jq -ncS --argjson n "$n" '{attempt:${variant==='foreign'?2:'$n'},input:1,round:2,systems:"x86_64-linux",job:"统一发布",receipts:{"x86_64-linux":2}}' > preparation-$n.enc;;
-  *--name*nixcache-inputs-attempt-1*) echo input > input.enc;;
-  *--name*nixcache-receipt-x86_64-linux-attempt-2*) echo '{}' > x86_64-linux/receipt-x86_64-linux.enc;;
-  *) exit 2;;
-esac
-`);
-    const result=spawnSync('bash',['actions/finish/prepare.sh'],{env,encoding:'utf8'});
-    assert.equal(result.status===0,variant==='ok',variant+result.stderr);
-    assert.equal(existsSync(join(dir,'preparation-4.json')),variant==='ok');
-    assert.equal(read('output'),variant==='ok'?'operation=commit\n':'');
   }
 });
 
@@ -295,6 +279,7 @@ esac
   put('nixcache',`#!/usr/bin/env bash
 set -eu
 case "$1 $2" in
+  "snapshot download") cp "$RUNNER_TEMP/snapshot-source" snapshot.enc;;
   "snapshot restore") echo '{"attempts":{"x86_64-linux":1,"aarch64-darwin":2},"round":2}';;
   "artifact open"|"artifact seal") cp "$4" "$5";;
   *) exit 2;;
@@ -334,7 +319,7 @@ exit 99
 `);
       if (sealFailure) put('nixcache', `#!/usr/bin/env bash
 if [[ "$2" == check-key ]]; then exit 0; fi
-echo 'synthetic-partial' > "$5"
+echo 'synthetic-partial' > "$RUNNER_TEMP/partial"
 echo 'synthetic-key' >&2
 exit 1
 `);

@@ -186,7 +186,7 @@ def check_publication(cli, env, check, packages, writes, tags, manifests, reads,
         env.update(RECEIPT_ATTEMPTS=json.dumps({linux: 1, mac: 1}), EXPECT_SYSTEMS=systems)
         writes.clear()
         check("publication", "prepare", "--receipts-dir", root, "--output", root / "conflict",
-              "--reason", "regular", "--round", "1", success=False)
+              "--level", "full", "--round", "1", success=False)
         assert not writes and not (root / "conflict").exists() and tags["cache-index"] == before
         env["NIX_REMOTE"] = writer
         second = capture(mac)
@@ -201,7 +201,7 @@ def check_publication(cli, env, check, packages, writes, tags, manifests, reads,
         env["UPLOAD_JOURNAL"] = str(journal)
         packages.received_sizes.clear()
         check("publication", "prepare", "--receipts-dir", root, "--output", plan,
-              "--reason", "regular", "--round", "1")
+              "--level", "full", "--round", "1")
         assert b"private-input" not in plan.read_bytes() and tags["cache-index"] == before
         check("publication", "commit", "--input", plan, "--output", record, "--round", "1")
         seal_metrics("publish")
@@ -236,7 +236,7 @@ def check_publication(cli, env, check, packages, writes, tags, manifests, reads,
                                     "--round", str(attempt), *clock, stdout=True))
 
         frozen = restore(record, 1)
-        assert frozen["level"] == "full" and frozen["reason"] == "bootstrap"
+        assert frozen["level"] == "full" and frozen["expiresAt"] == frozen["frozenAt"] + 24 * 3600
         assert frozen["complete"] and frozen["changed"] == frozen["privatePaths"] == 3
         assert frozen["attempts"] == {mac: 1, linux: 1}
         assert frozen["frozenAt"] > 0
@@ -270,7 +270,7 @@ def check_publication(cli, env, check, packages, writes, tags, manifests, reads,
             env["RECEIPT_ATTEMPTS"] = json.dumps(attempts)
             destination = root / name
             check("publication", "prepare", "--receipts-dir", root, "--output", destination,
-                  "--reason", "regular", "--round", str(attempt), success=success)
+                  "--level", "incremental", "--snapshot-ttl-hours", "3", "--round", str(attempt), success=success)
             assert destination.exists() == success
             return destination
 
@@ -460,8 +460,9 @@ def check_publication(cli, env, check, packages, writes, tags, manifests, reads,
         assert mixed["level"] == "incremental" and mixed["manifestChecks"] == 3
         assert reads.count(("GET", "blobs/" + stored_bytes)) == 1 and mixed["streamBytes"] > 0
         env["RECEIPT_ATTEMPTS"] = json.dumps({linux: 4, mac: 4})
-        # 测试工具的时钟只前移验收，不改提交时间，拒绝满 24 小时的原快照。
-        expires = result["frozenAt"] + 24 * 3600
+        # 测试工具的时钟只前移验收，不改提交时间，拒绝到达调用方给定期限的原快照。
+        expires = result["frozenAt"] + 3 * 3600
+        assert result["expiresAt"] == expires
         assert restore(record4, 4, "--test-verify-at", str(expires - 1))["frozenAt"] == result["frozenAt"]
         assert verify(record4, 4, False, "--test-verify-at", str(expires)) is None and not reads
         # 同一路径与压缩正文，仅附加签名不同。让无标签清单排在前面，重建后完整验收仍应通过。
@@ -489,7 +490,7 @@ def check_publication(cli, env, check, packages, writes, tags, manifests, reads,
             capture(system, alias=alias)
         env["RECEIPT_ATTEMPTS"] = json.dumps({linux:6, mac:6})
         check("publication", "prepare", "--receipts-dir", root, "--output", root / "plan6",
-              "--reason", "rollout", "--round", "6")
+              "--level", "full", "--round", "6")
         check("publication", "commit", "--input", root / "plan6", "--output", root / "record6", "--round", "6")
         assert verify(root / "record6", 6)["level"] == "full"
         print("双平台统一发布、跨尝试回执、冲突拒绝、官方证明、丢响应及部分提交恢复通过。")

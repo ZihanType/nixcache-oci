@@ -123,11 +123,35 @@ impl Destination {
 }
 
 struct Output {
+    warning: Option<PathBuf>,
     local: bool,
     file: Mutex<Destination>,
 }
 
+impl Output {
+    fn warning(&self, value: &dyn fmt::Debug) {
+        // 只转交公开告警，不能从混合了第三方原文的 stderr 反推可公开的内容。
+        if let Some(path) = &self.warning {
+            if OpenOptions::new()
+                .append(true)
+                .open(path)
+                .and_then(|mut out| writeln!(out, "{value:?}"))
+                .is_ok()
+            {
+                return;
+            }
+            if writeln!(io::stderr().lock(), "::warning::无法转交公开告警").is_err() {
+                return;
+            }
+        }
+        if writeln!(io::stderr().lock(), "{value:?}").is_err() {
+            // 订阅器没有其他公开通道，不可递归发出告警。
+        }
+    }
+}
+
 struct Message<'a> {
+    warning: bool,
     output: &'a Output,
     target: &'a str,
 }
@@ -142,6 +166,10 @@ impl Visit for Message<'_> {
             println!("{value:?}");
             return;
         }
+        if self.target == PUBLIC && self.warning {
+            self.output.warning(value);
+            return;
+        }
         if self.target == PUBLIC
             || self.output.local && matches!(self.target, TERMINAL | DIAGNOSTIC)
         {
@@ -153,7 +181,8 @@ impl Visit for Message<'_> {
             if file.append(value).is_err() {
                 *file = Destination::Disabled;
                 // 订阅器内部不能再记录事件，以免递归或重入文件锁。
-                let _ = writeln!(io::stderr().lock(), "::warning::无法保存附带诊断");
+                self.output
+                    .warning(&format_args!("::warning::无法保存附带诊断"));
             }
         }
     }
@@ -164,6 +193,7 @@ impl<S: Subscriber> Layer<S> for Output {
         let target = event.metadata().target();
         if matches!(target, RESULT | PUBLIC | TERMINAL | DIAGNOSTIC | PRIVATE) {
             event.record(&mut Message {
+                warning: *event.metadata().level() == tracing::Level::WARN,
                 output: self,
                 target,
             });
@@ -171,8 +201,13 @@ impl<S: Subscriber> Layer<S> for Output {
     }
 }
 
-pub(crate) fn layer(path: Option<PathBuf>, local: bool) -> impl Layer<Registry> {
+pub(crate) fn layer(
+    path: Option<PathBuf>,
+    warning: Option<PathBuf>,
+    local: bool,
+) -> impl Layer<Registry> {
     Output {
+        warning,
         local,
         file: Mutex::new(path.map_or(Destination::Disabled, Destination::Pending)),
     }
@@ -208,7 +243,7 @@ mod tests {
         use tracing::{subscriber::with_default, warn};
         let dir = tempdir().unwrap();
         let path = dir.path().join("events");
-        let subscriber = registry().with(layer(Some(path.clone()), false));
+        let subscriber = registry().with(layer(Some(path.clone()), None, false));
         let raw = b"private external output\n\xff";
         with_default(subscriber, || {
             warn!("外部输出 secret");

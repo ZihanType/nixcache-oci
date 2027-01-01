@@ -10,6 +10,9 @@ inputs:
   artifact-key:
     description: 仅在 start、preload 或 ready 失败后加密代理诊断，需同时指定 repo 和 system
     default: ''
+  receipt-ttl-hours:
+    description: 启用构建上传时必须指定回执的最长复用小时数
+    default: ''
   build-targets:
     description: 私有构建目标清单路径，preload 和 ready 必填，start 启用后台上传时必填
     default: ''
@@ -52,7 +55,7 @@ runs:
   steps:
     # Runner 补齐所有声明的输入。下标等于声明数，存在该项就说明多传了输入。
     - name: 拒绝未声明的输入
-      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[13]) != 'null' }}
+      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[14]) != 'null' }}
       shell: bash
       run: |
         echo "::error::Action 收到了未声明的输入，请检查 with 中的参数名。"
@@ -62,7 +65,7 @@ runs:
       shell: bash
       env:
         CACHE_REPO: ${{ inputs.repo }}
-        INPUTS_PRESENT: ${{ inputs.operation != '' && ((inputs.operation != 'start' && inputs.operation != 'preload') || (inputs.repo != '' && inputs.github-token != '' && inputs.public-key != '')) && (inputs.artifact-key == '' || (inputs.repo != '' && inputs.system != '' && (inputs.operation == 'start' || inputs.operation == 'preload' || inputs.operation == 'ready'))) }}
+        INPUTS_PRESENT: ${{ inputs.operation != '' && (inputs.build-targets == '' || inputs.operation == 'ready' || inputs.receipt-ttl-hours != '') && ((inputs.operation != 'start' && inputs.operation != 'preload') || (inputs.repo != '' && inputs.github-token != '' && inputs.public-key != '')) && (inputs.artifact-key == '' || (inputs.repo != '' && inputs.system != '' && (inputs.operation == 'start' || inputs.operation == 'preload' || inputs.operation == 'ready' || inputs.operation == 'stop'))) }}
         OBSERVE: ${{ inputs.observe }}
       run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh" "$OBSERVE"
     - if: inputs.operation == 'start' || inputs.operation == 'preload'
@@ -77,6 +80,7 @@ runs:
         CACHE_REPO: ${{ inputs.repo }}
         UPSTREAM: ${{ inputs.upstream }}
         SYSTEM: ${{ inputs.system }}
+        RECEIPT_TTL_HOURS: ${{ inputs.receipt-ttl-hours }}
         BUILD_TARGETS: ${{ inputs.build-targets }}
         BUILD_TARGETS_SHA256_FILE: ${{ inputs.build-targets-sha256-file }}
         SIGNING_KEY: ${{ inputs.signing-key }}
@@ -96,13 +100,14 @@ runs:
             printf 'build-session=%s/nixcache-build\n' "$RUNNER_TEMP" >> "$GITHUB_OUTPUT"
           fi
         fi
-    - name: 加密代理启动诊断
+    - name: 加密尚未交付的代理诊断
       id: seal
-      if: failure() && steps.config.outcome == 'success' && steps.session.outcome == 'failure' && inputs.artifact-key != ''
+      if: always() && steps.config.outcome == 'success' && (steps.session.outcome == 'failure' || inputs.operation == 'stop') && inputs.artifact-key != ''
       continue-on-error: true
       shell: bash
       env:
         OPERATION: ${{ inputs.operation }}
+        SESSION_OUTCOME: ${{ steps.session.outcome }}
         SYSTEM: ${{ inputs.system }}
         CACHE_REPO: ${{ inputs.repo }}
         ARTIFACT_KEY: ${{ inputs.artifact-key }}
@@ -120,4 +125,4 @@ runs:
     - name: 提示代理诊断交付失败
       if: always() && steps.config.outcome == 'success' && (steps.seal.outcome == 'failure' || steps.diagnostic.outcome == 'failure')
       shell: bash
-      run: echo '::warning::代理启动诊断交付失败。'
+      run: echo '::warning::代理诊断交付失败。'

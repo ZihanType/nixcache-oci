@@ -9,7 +9,7 @@ use std::{
 
 use error2::prelude::*;
 use nixcache_core::{
-    IndexEntry, PublicKey, RunAttempt, RunId, StoreHash, cli_result,
+    IndexEntry, PublicKey, RunAttempt, RunId, SnapshotRetry, StoreHash, cli_result,
     json::from_slice,
     retention::{Isolation, Retry},
 };
@@ -149,15 +149,21 @@ async fn inspect<'a>(
     }
 }
 
-pub(super) async fn confirm(
+pub(crate) enum Mode<'a> {
+    Repair,
+    Claim(Option<&'a SnapshotRetry>),
+}
+
+pub(crate) async fn confirm(
     session: &Run<'_>,
     input: &Path,
     diagnostics: &Path,
     run: RunId,
     attempt: RunAttempt,
-    claim_retry: bool,
-    oci: Access<Repair>,
-) -> Result<()> {
+    mode: Mode<'_>,
+    oci: &Access<Repair>,
+) -> Result<bool> {
+    let claim_retry = matches!(mode, Mode::Claim(_));
     let Diagnostic::Archives { evidence, .. } = from_slice(
         &open_repair(session, diagnostics, run, RepairSource::Diagnostic(attempt))
             .context(workflow_error::Artifact2)?,
@@ -189,25 +195,36 @@ pub(super) async fn confirm(
     {
         return workflow_error::DiagnosticScope2.fail();
     }
-    check_scheduling(&oci)
+    check_scheduling(oci)
         .await
         .context(workflow_error::Builder2)?;
     let key = &snapshot.key;
-    let frozen = Production::load(&oci, key, Some(snapshot.prepared().digest()))
+    let frozen = Production::load(oci, key, Some(snapshot.prepared().digest()))
         .await
         .context(workflow_error::Builder2)?;
     snapshot.check_published(&frozen).attach()?;
-    let mut current = Production::load(&oci, key, None)
+    let mut current = Production::load(oci, key, None)
         .await
         .context(workflow_error::Builder2)?
         .into_repair();
     let mut summary = Summary::default();
     let token = identity.digest();
-    let ticket = Retry::try_new(run, identity.round(), attempt, identity.frozen_at())
-        .context(workflow_error::Core2)?;
+    let ticket = Retry::try_new(
+        run,
+        identity.round(),
+        attempt,
+        identity.frozen_at(),
+        identity.expires_at(),
+    )
+    .context(workflow_error::Core2)?;
+    if let Mode::Claim(Some(expected)) = mode
+        && &ticket.snapshot() != expected
+    {
+        return workflow_error::SnapshotIdentity2.fail();
+    }
     if claim_retry && current.ledger.retries.get(token) != Some(&ticket) {
         cli_result!("{}", to_string(&summary).context(workflow_error::Encode2)?);
-        return Ok(());
+        return Ok(false);
     }
     let old = current.ledger.isolated.clone();
     let mut affected = HashSet::new();
@@ -242,12 +259,12 @@ pub(super) async fn confirm(
             continue;
         }
         let expected = fault.expected();
-        let manifest = expected.observe_manifest(&oci, hash, key).await;
+        let manifest = expected.observe_manifest(oci, hash, key).await;
         // 每个摘要单独复核。状态不明的正文及共享路径保留原状，不影响其他已核实的故障。
         let body = if let Some(review) = bodies.get(&entry.nar_digest) {
             Reviewed::clone(review)
         } else {
-            let review = match inspect(&oci, entry, expected).await {
+            let review = match inspect(oci, entry, expected).await {
                 Reviewed::Present(_) => Reviewed::Present(()),
                 Reviewed::Missing => Reviewed::Missing,
                 Reviewed::Conflict => Reviewed::Conflict,
@@ -315,7 +332,7 @@ pub(super) async fn confirm(
         if summary.skipped == 0 && summary.uncertain.is_empty() && ticket.active(publication_time())
         {
             current.claim(token.clone(), ticket);
-            stage(&oci, current)
+            stage(oci, current)
                 .await
                 .attach()?
                 .commit()
@@ -323,7 +340,9 @@ pub(super) async fn confirm(
                 .context(workflow_error::Builder2)?;
             summary.retry = true;
         }
-        return summary.finish(Ok(())).attach();
+        let claimed = summary.retry;
+        summary.finish(Ok(())).attach()?;
+        return Ok(claimed);
     }
     // 其他路径已发现的复核故障不能因随后一次提交失败而丢失。
     let outcome = async {
@@ -331,10 +350,10 @@ pub(super) async fn confirm(
             // 不重复登记已经领取过的轮次。重跑产生的新失败不授予第二次自动调度。
             current.register(token.clone(), ticket);
             summary.isolated = current.ledger.isolated.len().saturating_sub(old.len());
-            let staged = stage(&oci, current).await.attach()?;
+            let staged = stage(oci, current).await.attach()?;
             let expected = staged.digest().clone();
             staged.commit().await.context(workflow_error::Builder2)?;
-            current = Production::load(&oci, key, None)
+            current = Production::load(oci, key, None)
                 .await
                 .context(workflow_error::Builder2)?
                 .into_repair();
@@ -342,13 +361,14 @@ pub(super) async fn confirm(
                 return workflow_error::ProductionChanged2.fail();
             }
         }
-        release(&oci, key, current, affected, &mut summary)
+        release(oci, key, current, affected, &mut summary)
             .await
             .attach()
     }
     .await
     .attach();
-    summary.finish(outcome).attach()
+    summary.finish(outcome).attach()?;
+    Ok(false)
 }
 
 impl Summary {
@@ -468,6 +488,7 @@ pub(super) async fn retries(session: &Run<'_>, oci: Registry) -> Result<()> {
 }
 
 impl std::error::Error for RepairFailures {
+    /// `None` 表示当前修复问题没有附带底层错误，仍保留修复问题本身。
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.source
             .as_deref()

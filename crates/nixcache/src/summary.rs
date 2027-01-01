@@ -1,4 +1,5 @@
-use std::env;
+use nixcache_core::{diagnostic, public_warning};
+use std::{env, path::PathBuf};
 
 use nixcache_ghcr::PackageDeletionPreview;
 use tokio::fs;
@@ -6,15 +7,16 @@ use tokio::fs;
 use crate::list::{CacheListSummaryReport, ListItemDto, format_bytes};
 
 async fn append_summary(content: String, target_file_opt: Option<&str>) {
-    let path = match target_file_opt {
-        Some(p) => Some(p.to_string()),
-        None => env::var("GITHUB_STEP_SUMMARY")
-            .ok()
-            .filter(|s| !s.trim().is_empty()),
-    };
-
-    if let Some(file_path) = path {
-        let _ = fs::write(&file_path, content).await;
+    let path = target_file_opt.map(PathBuf::from).or_else(|| {
+        env::var_os("GITHUB_STEP_SUMMARY")
+            .filter(|s| !s.as_encoded_bytes().trim_ascii().is_empty())
+            .map(PathBuf::from)
+    });
+    if let Some(path) = path
+        && let Err(error) = fs::write(path, content).await
+    {
+        public_warning!("无法写入步骤摘要");
+        diagnostic!("步骤摘要写入失败，{error}");
     }
 }
 

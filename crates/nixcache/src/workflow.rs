@@ -71,6 +71,7 @@ impl fmt::Display for Causes {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Failure {
+    Github,
     StatisticsOverflow,
     NarInfo,
     Archives,
@@ -134,6 +135,7 @@ pub enum Failure {
 impl From<&WorkflowError> for Failure {
     fn from(error: &WorkflowError) -> Self {
         match error {
+            WorkflowError::Github { .. } => Self::Github,
             WorkflowError::StatisticsOverflow { .. } => Self::StatisticsOverflow,
             WorkflowError::NarInfo { .. } => Self::NarInfo,
             WorkflowError::Archives { .. } => Self::Archives,
@@ -199,6 +201,8 @@ impl From<&WorkflowError> for Failure {
 #[derive(Debug, Error2)]
 #[error2(module, vis(pub))]
 pub enum WorkflowError {
+    #[error2(display("{source}"))]
+    Github { source: crate::github::GithubError },
     #[error2(display("验收或修复统计溢出"))]
     StatisticsOverflow { backtrace: Backtrace },
     #[error2(display("{source}"))]

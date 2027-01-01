@@ -16,18 +16,21 @@ use crate::workflow::workflow_error;
 pub(crate) mod archives;
 pub(crate) mod cache;
 mod checks;
-mod repair;
+pub(crate) mod repair;
+use crate::github;
+use zeroize::Zeroizing;
 
 use clap::{Subcommand, ValueEnum};
 #[cfg(test)]
 use nixcache_core::json::from_slice;
 use nixcache_core::{
-    BuildRound, FrozenAt, NarInfo, Repository, RunAttempt, RunId, SnapshotId, StoreHash, SystemArch,
+    BuildRound, ExpiresAt, FrozenAt, NarInfo, Repository, RunAttempt, RunId, SnapshotId, StoreHash,
+    SystemArch,
 };
 use nixcache_ghcr::roles::{ReadOnly, Repair};
 use serde::{Deserialize, Serialize};
 use serde_json::{to_string, to_vec};
-use time::{Duration, UtcDateTime};
+use time::UtcDateTime;
 
 use self::{
     archives::{Downloads, Selection},
@@ -77,6 +80,15 @@ pub enum Operation {
         #[command(flatten)]
         auth: AuthTokenArgs,
     },
+    /// 核对原始加密材料，逐项领取，并只交付领取成功的调度参数
+    ClaimRetries {
+        #[arg(long)]
+        candidates: PathBuf,
+        #[arg(long)]
+        result_file: PathBuf,
+        #[command(flatten)]
+        auth: AuthTokenArgs,
+    },
     /// 以修复身份列出仍在窗口内、已解除隔离的原运行
     Retries {
         #[command(flatten)]
@@ -84,6 +96,15 @@ pub enum Operation {
     },
     /// 手动复核灾备后的清单故障，不接受旧快照或任务
     RepairRecovered {
+        #[command(flatten)]
+        auth: AuthTokenArgs,
+    },
+    /// 下载当前运行中指定轮次的原始快照
+    Download {
+        #[arg(long)]
+        round: BuildRound,
+        #[arg(long)]
+        output_directory: PathBuf,
         #[command(flatten)]
         auth: AuthTokenArgs,
     },
@@ -96,28 +117,9 @@ pub enum Operation {
     },
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, ValueEnum)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Deserialize, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
-pub enum Reason {
-    Manual,
-    Bootstrap,
-    Rollout,
-    Daily,
-    Catchup,
-    History,
-    Regular,
-    Covered,
-}
-
-impl Reason {
-    pub(crate) fn full(self) -> bool {
-        !matches!(self, Self::Regular | Self::Covered)
-    }
-}
-
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Level {
+pub enum Level {
     Full,
     Incremental,
 }
@@ -125,7 +127,7 @@ enum Level {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Stats {
-    reason: Reason,
+    expires_at: ExpiresAt,
     level: Level,
     round: BuildRound,
     frozen_at: FrozenAt,
@@ -233,7 +235,8 @@ struct Acceptance {
 pub(crate) struct SnapshotInput {
     pub key: PublicKey,
     pub prepared: Prepared,
-    pub reason: Reason,
+    pub level: Level,
+    pub expires_at: ExpiresAt,
     pub official: BTreeMap<StoreHash, String>,
     pub repo: Repository,
     pub run: RunId,
@@ -273,7 +276,8 @@ impl Snapshot {
         let SnapshotInput {
             key,
             prepared,
-            reason,
+            level,
+            expires_at,
             official: official_bodies,
             repo,
             run,
@@ -294,11 +298,9 @@ impl Snapshot {
             }
             None => now,
         };
-        // 独立验收只在第一次冻结后的 24 小时内有效，补写记录不会更改这个时间。
         if now < start
-            || start
-                .checked_add(Duration::hours(24))
-                .is_some_and(|end| now >= end)
+            || now >= expires_at.utc()
+            || submissions.iter().any(|s| expires_at > s.expires_at)
         {
             return workflow_error::Window2.fail();
         }
@@ -345,7 +347,7 @@ impl Snapshot {
                 .include(submission, entries)
                 .context(workflow_error::Builder2)?;
         }
-        let full = reason.full();
+        let full = level == Level::Full;
         let changed = prepared.changed();
         // 原快照仍逐路径核实选定版本；增量只为变化和各平台探针读取远端实物。
         if !full {
@@ -399,13 +401,8 @@ impl Snapshot {
             .peak_bytes
             .checked_add(downloads.shared_bytes)
             .context(workflow_error::SpaceOverflow2)?;
-        let level = if full {
-            Level::Full
-        } else {
-            Level::Incremental
-        };
         let stats = Stats {
-            reason,
+            expires_at,
             level,
             round: attempt,
             frozen_at,
@@ -428,7 +425,15 @@ impl Snapshot {
             full,
             downloads,
             archives,
-            identity: Identity::new(repo, run, attempt, snapshot_digest, frozen_at, level),
+            identity: Identity::new(
+                repo,
+                run,
+                attempt,
+                snapshot_digest,
+                frozen_at,
+                expires_at,
+                level,
+            ),
             acceptance: Acceptance {
                 submissions,
                 prepared,
@@ -545,6 +550,17 @@ pub(crate) enum Job {
         source_attempt: RunAttempt,
         claim_retry: bool,
     },
+    ClaimRetries {
+        oci: Access<Repair>,
+        token: Zeroizing<String>,
+        candidates: PathBuf,
+        result_file: PathBuf,
+    },
+    Download {
+        round: BuildRound,
+        token: Zeroizing<String>,
+        output_directory: PathBuf,
+    },
     Retries(ReadOnly),
     RepairRecovered(Access<Repair>),
     Restore {
@@ -577,12 +593,29 @@ async fn execute(operation: Job, session: &Run<'_>) -> Result<()> {
                 &diagnostics,
                 source_run,
                 source_attempt,
-                claim_retry,
-                oci,
+                if claim_retry {
+                    repair::Mode::Claim(None)
+                } else {
+                    repair::Mode::Repair
+                },
+                &oci,
             )
             .await
             .attach()?;
         }
+        Job::ClaimRetries {
+            oci,
+            token,
+            candidates,
+            result_file,
+        } => github::claim(session, &oci, &token, &candidates, &result_file)
+            .await
+            .attach()?,
+        Job::Download {
+            round,
+            token,
+            output_directory,
+        } => github::snapshot(session, round, &token, &output_directory).attach()?,
         Job::Retries(oci) => repair::retries(session, oci).await.attach()?,
         Job::RepairRecovered(oci) => repair::recovered(session, oci).await.attach()?,
         Job::Restore { input, round } => {
@@ -598,7 +631,10 @@ async fn execute(operation: Job, session: &Run<'_>) -> Result<()> {
 
 pub(crate) async fn run(operation: Job, ctx: &Inputs, repo: Repository) -> Result<()> {
     let session = &Run::new(ctx, Some(repo), None).context(workflow_error::Artifact2)?;
-    if !matches!(operation, Job::Retries(_) | Job::RepairRecovered(_)) {
+    if !matches!(
+        operation,
+        Job::Download { .. } | Job::Retries(_) | Job::RepairRecovered(_)
+    ) {
         session.key().context(workflow_error::Artifact2)?;
     }
     ctx.public_key().context(workflow_error::Cli2)?;

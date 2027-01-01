@@ -107,6 +107,7 @@ impl Progress {
         self.file = file;
         self
     }
+    /// `None` 表示当前没有统计样本，进度显示仍可继续。
     fn stats(&self) -> Option<MetadataCacheStats> {
         self.sample.as_ref().and_then(|sample| sample())
     }
