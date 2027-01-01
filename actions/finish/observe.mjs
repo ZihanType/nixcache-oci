@@ -26,7 +26,7 @@ try {
     } catch { missing.push(system); }
   }
   if (missing.length) console.log('::warning::本次发布有平台缺少匹配的观测记录。');
-  if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY,renderReuse({platforms,missing}));
+  if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY,renderReuse({platforms,missing,systems:process.env.EXPECT_SYSTEMS.split(',')}));
   writeFileSync(join(dir,'observation.json'),JSON.stringify({measuredAt:new Date(frozen_at * 1000).toISOString(),
     purpose:prewarm === 'true' ? 'prewarm' : 'regular',platforms,missing}),{mode:0o600});
 } catch { process.exitCode = 1; }

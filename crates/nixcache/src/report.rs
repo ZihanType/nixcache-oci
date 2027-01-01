@@ -8,7 +8,6 @@ mod simulate;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt::{self, Display, Formatter},
     fs, io,
     num::{NonZeroU64, NonZeroU128},
     path::PathBuf,
@@ -129,13 +128,7 @@ enum Purpose {
     Prewarm,
 }
 
-#[derive(Deserialize, Serialize, Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-enum System {
-    #[serde(rename(deserialize = "x86_64-linux", serialize = "Linux"))]
-    Linux,
-    #[serde(rename(deserialize = "aarch64-darwin", serialize = "macOS"))]
-    Mac,
-}
+use nixcache_core::SystemArch as System;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum Group<T> {
@@ -149,15 +142,6 @@ impl<T: Serialize> Serialize for Group<T> {
             Self::One(value) => value.serialize(s),
             Self::All => s.serialize_str("all"),
         }
-    }
-}
-
-impl Display for System {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Linux => "Linux",
-            Self::Mac => "macOS",
-        })
     }
 }
 

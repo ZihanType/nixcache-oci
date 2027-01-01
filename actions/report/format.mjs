@@ -51,12 +51,12 @@ export function renderUploadReport({uploads}) {
 }
 
 // 平台内按去重后的捕获路径计数。覆盖率包括本地路径，实际复用率只看本机新增路径。
-export function renderReuse({platforms,missing}) {
+export function renderReuse({platforms,missing,systems}) {
   const rows = ['## 原发布快照的缓存复用', '',
     '| 平台 | 构建前私有覆盖 | 私有实际复用 | 全部缓存实际复用 | 来源未知 |',
     '|---|---:|---:|---:|---:|'];
   for (const {system,paths} of platforms) {
-    assert.ok(/^(?:aarch64-darwin|x86_64-linux)$/.test(system));
+    assert.ok(systems.includes(system) && /^[a-z0-9_]+-[a-z0-9_]+$/.test(system));
     const items = paths.filter(p=>p.role!=='probe');
     assert.ok(items.every(p=>Number.isSafeInteger(p.bytes) && p.bytes>=0));
     const added = items.filter(p=>p.source!=='local');

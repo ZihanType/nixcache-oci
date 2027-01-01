@@ -7,13 +7,19 @@
 </style>
 <header><h1>Nix 缓存观测</h1><small>北京时间 · 本地离线报告</small></header>
 <nav><label>开始日期<input type="date" id="from"></label><label>结束日期<input type="date" id="to"></label>
-<label>构建平台<select id="platform"><option value="all">全部平台</option><option>Linux</option><option>macOS</option></select></label>
+<label>构建平台<select id="platform"><option value="all">全部平台</option></select></label>
 <label>构建用途<select id="purpose"><option value="all">全部构建</option><option value="regular">正式构建</option><option value="prewarm">系统预热</option></select></label>
 <label>复用口径<select id="unit"><option value="paths">路径数</option><option value="bytes">未压缩 NAR 大小</option></select></label></nav>
 <div id="alerts"></div><main></main>
 <script type="application/json" id="data">__DATA__</script>
 <script>
 const data=JSON.parse(document.querySelector('#data').textContent), $=id=>document.getElementById(id);
+for (const platform of [...new Set([...(data.reuse??[]),...(data.timing??[])].map(row=>row.platform))].sort()) {
+  if (!platform || platform==='all') continue;
+  const choice=document.createElement('option');
+  choice.value=choice.textContent=platform;
+  $('platform').append(choice);
+}
 const main=document.querySelector('main'), day=86400000;
 const bytes=n=>{let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(1)+' '+['B','KiB','MiB','GiB','TiB'][i]};
 const rate=n=>n.toFixed(2)+'%', count=n=>n.toLocaleString('zh-CN');

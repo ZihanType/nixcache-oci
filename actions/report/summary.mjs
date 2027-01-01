@@ -41,7 +41,7 @@ export function expectedUploadSources(jobs, { prepareJob, publishJob, gcJob, bui
       key = `nixcache-upload-publish-attempt-${attempt}`;
       label = `索引与账本（第 ${attempt} 次运行）`;
     } else if (buildPrefix && job.name.startsWith(buildPrefix + ' ')) {
-      const system = job.name.slice(buildPrefix.length).trim();
+      const system = job.name.slice(buildPrefix.length).split(' · ',1)[0].trim();
       assert.ok(platform.test(system), '未知构建平台');
       key = `nixcache-upload-build-${system}-attempt-${attempt}`;
       label = `${system} 上传（第 ${attempt} 次运行）`;

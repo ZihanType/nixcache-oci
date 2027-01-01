@@ -65,7 +65,7 @@ test('首次建包失败和成功重试都应计入，跳过的任务不产生�
   ]);
 });
 test('未分配 Runner 单列，运行过或缺少证据仍要求上传计量', () => {
-  const job = {name:'Build x86_64-linux', conclusion:'cancelled', steps:[], runner_id:0, runner_name:'', run_attempt:1};
+  const job = {name:'Build x86_64-linux · 任意展示名', conclusion:'cancelled', steps:[], runner_id:0, runner_name:'', run_attempt:1};
   const skipped = [];
   const sources = expectedUploadSources([job, {...job,run_attempt:2,runner_id:1},
     {...job,run_attempt:3,steps:[{}]}, {...job,run_attempt:4,steps:undefined},
@@ -104,11 +104,13 @@ test('复用报告按平台排除探针与本地已有路径，未知来源保�
     id:'private-value-'+i, source, covered:i<=1, role:source==='probe'?'probe':'runtime', bytes:(i+1)*100
   }));
   const row = {system:'x86_64-linux',paths};
-  const summary = renderReuse({platforms:[row,{system:'aarch64-darwin',paths:paths.slice(4)}],missing:[]});
+  const systems = ['x86_64-linux','aarch64-darwin','riscv64-linux'];
+  assert.match(renderReuse({systems,platforms:[{...row,system:'riscv64-linux'}],missing:[]}),/riscv64-linux/);
+  const summary = renderReuse({systems,platforms:[row,{system:'aarch64-darwin',paths:paths.slice(4)}],missing:[]});
   assert.match(summary,/x86_64-linux.*50.00%.*30.00%.*33.33%.*12.50%.*66.67%.*50.00%.*1/);
   assert.match(summary,/aarch64-darwin.*未知/);
   assert.doesNotMatch(summary,/private-value/);
-  assert.throws(()=>renderReuse({platforms:[{...row,system:'private-name'}],missing:[]}));
+  assert.throws(()=>renderReuse({systems,platforms:[{...row,system:'private-name'}],missing:[]}));
 });
 
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
