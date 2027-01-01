@@ -8,7 +8,7 @@ use error2::prelude::*;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use nixcache_core::{
     CacheIndexRoot, IndexEntry, NarDigest, PublicKey, StoreHash, Timestamp, UploadLedger,
-    UploadLedgerDraft, cli_result,
+    UploadLedgerDraft, cli_result, diagnostic,
     error::core_error,
     json::json_error,
     retention::{Isolation, ManagedArchive},
@@ -462,12 +462,32 @@ async fn rebuild(oci: &Access<Rebuild>, ctx: &Inputs) -> Result<(), BuilderError
             .build()
             .context(builder_error::Rebuild2));
     }
-    let recovered = Production::load(oci, &key, None).await.attach()?;
-    if recovered.digest() != body.digest() {
-        return Err(rebuild_error::PublishedChanged2
-            .build()
-            .context(builder_error::Rebuild2));
+    if let Err(error) = &submitted {
+        diagnostic!(
+            "重建提交未获确认，按摘要只读回查\n{}",
+            error.backtrace().error_message()
+        );
     }
+    let recovered = Production::load(oci, &key, None)
+        .await
+        .attach()
+        .and_then(|current| {
+            if current.digest() == body.digest() {
+                Ok(current)
+            } else {
+                Err(rebuild_error::PublishedChanged2
+                    .build()
+                    .context(builder_error::Rebuild2))
+            }
+        })
+        .map_err(|read| match submitted {
+            Err(commit) => Box::new(read)
+                .context(rebuild_error::CommitAndRead2 {
+                    commit: Box::new(commit),
+                })
+                .context(builder_error::Rebuild2),
+            Ok(_) => read,
+        })?;
     let verified = verify_current(oci, &recovered).await.attach()?;
     oci.resume(verified).await.context(builder_error::Oci2)?;
 

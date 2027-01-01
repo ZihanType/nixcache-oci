@@ -2,7 +2,7 @@
 use crate::nix::diagnostic::{Decision, Stage};
 use crate::server::error::proxy_index_error;
 use error2::prelude::*;
-use nixcache_core::PublicKey;
+use nixcache_core::{PublicKey, diagnostic};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex as BlockingMutex},
@@ -92,16 +92,26 @@ impl LiveIndex {
     }
 
     pub(super) fn record_delivery(&self, entry: &IndexEntry) {
-        if let Some(mut items) = self.downloads.as_ref().and_then(|items| items.lock().ok()) {
-            items.insert(entry.store_hash().clone(), entry.clone());
+        if let Some(items) = &self.downloads {
+            match items.lock() {
+                Ok(mut items) => {
+                    items.insert(entry.store_hash().clone(), entry.clone());
+                }
+                Err(error) => diagnostic!("交付记录锁已中毒，无法记录本次下载，{error}"),
+            }
         }
     }
 
     pub(super) fn delivered(&self, hash: &StoreHash, entry: &IndexEntry) -> bool {
         self.downloads
             .as_ref()
-            .and_then(|items| items.lock().ok())
-            .is_some_and(|items| items.get(hash) == Some(entry))
+            .is_some_and(|items| match items.lock() {
+                Ok(items) => items.get(hash) == Some(entry),
+                Err(error) => {
+                    diagnostic!("交付记录锁已中毒，本次下载不能作为交付证据，{error}");
+                    false
+                }
+            })
     }
 
     pub(super) async fn open(

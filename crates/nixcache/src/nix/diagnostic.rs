@@ -39,6 +39,7 @@ pub(crate) enum Stage {
 #[derive(Serialize, PartialEq, Eq, Copy, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Decision {
+    Fallback,
     Failed,
     Defer,
     Reject,
@@ -346,7 +347,7 @@ impl Cause {
                 stage,
                 ..Self::default()
             }
-            .http(Code::HttpStatus, status.as_u16()),
+            .http(Code::HttpStatus, status),
             ReadFailure::Timeout(kind) => {
                 Self::new(stage, Code::TransportTimeout).with_io_kind(kind)
             }
@@ -376,17 +377,18 @@ impl Cause {
         }
     }
 
-    pub(crate) fn official(error: LookupError) -> Self {
+    pub(crate) fn official(error: &LookupError) -> Self {
         use LookupError::*;
         let mut cause = Self::evidence(Code::Unproven);
-        cause.trace = Some(diagnostic::render(&error));
+        cause.trace = Some(diagnostic::render(error));
         let variant = match error {
-            Http { status, .. } => return cause.http(Code::HttpStatus, status.as_u16()),
+            Http { status, .. } => return cause.http(Code::HttpStatus, *status),
+            ClientInit { .. } => ServerCause::OfficialClient.into(),
             Origin { .. } => Code::OfficialOrigin,
             Timeout { .. } => Code::OfficialTimeout,
             Transport { .. } => Code::OfficialTransport,
             TooLarge { .. } => Code::OfficialTooLarge,
-            Metadata { .. } => Code::OfficialMetadata,
+            Encoding { .. } | Parse { .. } | InvalidProof { .. } => Code::OfficialMetadata,
             Hash { .. } => Code::OfficialHashMismatch,
             Signature { .. } => Code::OfficialInvalidSignature,
         };
@@ -403,12 +405,9 @@ impl Cause {
         self
     }
 
-    fn http(mut self, variant: Code, status: u16) -> Self {
-        self.http_status = Some(status);
-        self.detail = StatusCode::from_u16(status)
-            .ok()
-            .and_then(|s| s.canonical_reason())
-            .map(str::to_owned);
+    fn http(mut self, variant: Code, status: StatusCode) -> Self {
+        self.http_status = Some(status.as_u16());
+        self.detail = status.canonical_reason().map(str::to_owned);
         self.inner(variant)
     }
 
@@ -536,9 +535,37 @@ impl Cause {
                 c
             }
             Archive { source: e, .. } => {
+                use crate::validation::ArchiveError;
                 let mut c = cause(Code::BuilderArchive);
-                c.detail = Some(e.to_string());
-                c
+                // 组名只包含类别，数值和摘要属于各路径的独立观测。
+                let (detail, expected, actual) = match e {
+                    ArchiveError::SizeConflict {
+                        expected, actual, ..
+                    } => ("归档压缩大小不匹配", expected, actual),
+                    ArchiveError::Oversized {
+                        expected, actual, ..
+                    } => ("归档解压后超长", expected, actual),
+                    ArchiveError::NarMismatch {
+                        expected_size,
+                        actual_size,
+                        ..
+                    } => ("归档原始内容与签名元数据不符", expected_size, actual_size),
+                    ArchiveError::MissingSize { .. }
+                    | ArchiveError::Overflow { .. }
+                    | ArchiveError::Decode { .. }
+                    | ArchiveError::ContentConflict { .. }
+                    | ArchiveError::SharedMetadata { .. }
+                    | ArchiveError::ClosureTooLarge { .. }
+                    | ArchiveError::MissingProbe { .. }
+                    | ArchiveError::SharedTooLarge { .. }
+                    | ArchiveError::Truncated { .. }
+                    | ArchiveError::DownloadOverflow { .. } => {
+                        c.detail = Some(e.to_string());
+                        return c;
+                    }
+                };
+                c.detail = Some(detail.to_owned());
+                c.sizes(*expected, *actual)
             }
             Receipt { .. } => cause(Code::BuilderReceipt),
             Retention { .. } => cause(Code::BuilderRetention),
@@ -590,28 +617,39 @@ impl Cause {
         self.trace.get_or_insert_with(|| diagnostic::render(error));
         let kind = match error {
             BlobCheckFailed { status: s, .. } => {
-                return self.http(Code::OciBlobCheckFailed, s.as_u16());
+                return self.http(Code::OciBlobCheckFailed, *s);
             }
             BlobDownloadFailed { status: s, .. } => {
-                return self.http(Code::OciBlobDownloadFailed, s.as_u16());
+                return self.http(Code::OciBlobDownloadFailed, *s);
             }
             BlobUploadFailed { status: s, .. } => {
-                return self.http(Code::OciBlobUploadFailed, s.as_u16());
+                return self.http(Code::OciBlobUploadFailed, *s);
             }
             ManifestFetchFailed { status: s, .. } => {
-                return self.http(Code::OciManifestFetchFailed, s.as_u16());
+                return self.http(Code::OciManifestFetchFailed, *s);
             }
             ManifestPushFailed { status: s, .. } => {
-                return self.http(Code::OciManifestPushFailed, s.as_u16());
+                return self.http(Code::OciManifestPushFailed, *s);
             }
             AuthenticationFailed { status, .. } => {
-                return self.http(Code::OciAuthenticationFailed, status.as_u16());
+                return self.http(Code::OciAuthenticationFailed, *status);
             }
             Token { source: e, .. } => {
                 self = self.inner(Code::OciToken);
                 match e {
                     TokenError::ExchangeFailed { status, .. } => {
-                        return self.http(Code::TokenExchangeFailed, status.as_u16());
+                        return self.http(Code::TokenExchangeFailed, *status);
+                    }
+                    TokenError::FlightTimeout { kind, .. } => {
+                        return self.with_io_kind(*kind).inner(Code::TransportTimeout);
+                    }
+                    TokenError::FlightConnection { kind, .. } => {
+                        return self
+                            .with_io_kind(*kind)
+                            .inner(Code::TransportConnectionFailed);
+                    }
+                    TokenError::FlightIo { kind, .. } => {
+                        return self.with_io_kind(Some(*kind)).inner(Code::TransportIo);
                     }
                     TokenError::FlightFailed { .. } => Code::TokenFlightFailed,
                     TokenError::InvalidResponse { .. } => Code::TokenInvalidResponse,
@@ -623,7 +661,7 @@ impl Cause {
                 match e {
                     TransportError::HttpStatus { status, .. }
                     | TransportError::RequestStatus { status, .. } => {
-                        return self.http(Code::TransportHttpStatus, status.as_u16());
+                        return self.http(Code::TransportHttpStatus, *status);
                     }
                     TransportError::Io { .. } => Code::TransportIo,
                     TransportError::ConnectionFailed { .. } => Code::TransportConnectionFailed,
@@ -690,7 +728,7 @@ impl Cause {
                 source: failure, ..
             } => {
                 self.detail = Some(failure.operation().to_string());
-                return self.http(Code::OciPackageRequest, failure.status().as_u16());
+                return self.http(Code::OciPackageRequest, failure.status());
             }
             PackageUnverified { .. } => Code::OciPackageUnverified,
             UnsupportedMediaType { .. } => Code::OciUnsupportedMediaType,
@@ -706,8 +744,10 @@ impl Cause {
 }
 
 // Nix Store 名称不超过 211 字节。只允许名称字符，不能借此写入 URL 或任意输出。
+/// `None` 表示无法提取安全的路径样本，原始故障仍单独保留。
 fn sample(path: &str) -> Option<String> {
-    StorePath::parse(path).ok().map(|path| path.to_string())
+    let sample = StorePath::parse(path).ok()?;
+    Some(sample.to_string())
 }
 
 #[derive(Serialize)]
@@ -857,17 +897,23 @@ mod tests {
     #[test]
     fn grouping_retains_every_path_and_size_pair() {
         let failures = Failures::default();
-        for i in 1..=2 {
+        for i in 1u64..=2 {
             let path = format!("/nix/store/{}-candidate-{i}", "0".repeat(32));
             use crate::validation::archive_error;
             let error = if i == 1 {
-                archive_error::SizeConflict2.build()
+                archive_error::SizeConflict2 {
+                    expected: i,
+                    actual: i.checked_add(1).unwrap(),
+                }
+                .build()
             } else {
-                let conflict = archive_error::SizeConflict2;
+                let conflict = archive_error::SizeConflict2 {
+                    expected: i,
+                    actual: i.checked_add(1).unwrap(),
+                };
                 conflict.build()
             };
-            let cause = Cause::project(Stage::Evidence, &error.context(builder_error::Archive2))
-                .sizes(i, i.checked_add(1).unwrap());
+            let cause = Cause::project(Stage::Evidence, &error.context(builder_error::Archive2));
             failures.record(ExportPhase::Final, 1, Decision::Reject, cause, &path);
         }
         let rows = failures.drain();

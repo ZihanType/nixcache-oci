@@ -20,6 +20,7 @@ use crate::{
     transport::{OciTransport, check_content_length, collect_limited},
 };
 
+/// `None` 表示模拟请求没有可提取的摘要参数，由测试路由裁定响应。
 fn extract_digest_param(url: &str) -> Option<String> {
     url.split('?').nth(1).and_then(|query| {
         for param in query.split('&') {
@@ -94,7 +95,7 @@ pub struct MockRouterTransport {
     pub manifest_responses: Arc<SegQueue<MockResponse>>,
     pub stored_blobs: Arc<SccHashMap<String, Bytes>>,
     pub stored_manifests: Arc<SccHashMap<String, (Bytes, String)>>,
-    token_responses: Arc<SegQueue<MockResponse>>,
+    token_responses: Arc<SegQueue<Result<MockResponse, TransportError>>>,
     token_gate: Arc<std::sync::Mutex<Option<MockTokenGate>>>,
     panic_on_token: Arc<AtomicBool>,
 }
@@ -110,7 +111,10 @@ impl MockRouterTransport {
     }
 
     pub fn add_token_response(&self, response: MockResponse) {
-        self.token_responses.push(response);
+        self.token_responses.push(Ok(response));
+    }
+    pub fn add_token_error(&self, error: TransportError) {
+        self.token_responses.push(Err(error));
     }
 
     pub fn set_token_gate(&self, gate: MockTokenGate) {
@@ -217,6 +221,7 @@ impl OciTransport for MockRouterTransport {
                 gate.wait_until_released().await;
             }
             if let Some(response) = self.token_responses.pop() {
+                let response = response.attach()?;
                 let MockResponse {
                     status,
                     headers,

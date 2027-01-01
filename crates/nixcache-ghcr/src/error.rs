@@ -88,6 +88,7 @@ pub enum TransportError {
 
 impl TransportError {
     /// reqwest 只通过标准错误链暴露底层 I/O 原因。诊断只取错误码类别，不提取 URL 或原文。
+    /// `None` 表示传播链中没有系统 I/O 错误，具体传输失败仍在原错误中。
     pub fn io_kind(&self) -> Option<ErrorKind> {
         use std::error::Error;
         iter::successors(self.source(), |&source| source.source())
@@ -103,6 +104,22 @@ pub enum TokenError {
 
     #[error2(display("Bearer token fetch flight failed before a token was cached"))]
     FlightFailed { backtrace: Backtrace },
+
+    #[error2(display("并发令牌交换超时，I/O 类别 {kind:?}"))]
+    FlightTimeout {
+        kind: Option<ErrorKind>,
+        backtrace: Backtrace,
+    },
+    #[error2(display("并发令牌交换连接失败，I/O 类别 {kind:?}"))]
+    FlightConnection {
+        kind: Option<ErrorKind>,
+        backtrace: Backtrace,
+    },
+    #[error2(display("并发令牌交换 I/O 失败，类别 {kind:?}"))]
+    FlightIo {
+        kind: ErrorKind,
+        backtrace: Backtrace,
+    },
 
     #[error2(display("Bearer token exchange failed with HTTP {status}"))]
     ExchangeFailed {

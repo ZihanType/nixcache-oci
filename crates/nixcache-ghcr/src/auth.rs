@@ -72,6 +72,7 @@ impl RegistryCredentials {
         })))
     }
 
+    /// `None` 表示没有显式用户名，由认证协议决定是否需要默认用户名。
     pub fn username(&self) -> Option<&str> {
         self.0.as_ref()?.username.as_deref()
     }
@@ -80,6 +81,7 @@ impl RegistryCredentials {
         self.0.is_some()
     }
 
+    /// `None` 表示未配置凭据，匿名请求无需认证头。
     pub(crate) fn secret(&self) -> Option<&str> {
         Some(&self.0.as_ref()?.secret)
     }
@@ -137,10 +139,12 @@ impl BearerChallenge {
         &self.realm
     }
 
+    /// `None` 表示认证挑战未声明服务，使用目标注册表的默认服务。
     pub fn service(&self) -> Option<&str> {
         self.service.as_deref()
     }
 
+    /// `None` 表示认证挑战未指定范围，由请求的仓库和操作提供。
     pub fn scope(&self) -> Option<&str> {
         self.scope.as_deref()
     }
@@ -300,10 +304,12 @@ impl<'a> ChallengeParser<'a> {
         Self { chars, lookahead }
     }
 
+    /// `None` 表示已到达输入末尾，预读不会消费字符。
     fn peek(&self) -> Option<char> {
         self.lookahead
     }
 
+    /// `None` 表示输入已结束，语法上下文决定是否还要求字符。
     fn bump(&mut self) -> Option<char> {
         let current = self.lookahead;
         self.lookahead = self.chars.next();
@@ -325,6 +331,7 @@ impl<'a> ChallengeParser<'a> {
         self.peek().is_some()
     }
 
+    /// `None` 表示当前位置没有词元，由外层规则判断是否允许省略。
     fn token(&mut self) -> Option<String> {
         let mut token = String::new();
         while let Some(value) = self.peek()

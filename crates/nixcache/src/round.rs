@@ -6,7 +6,7 @@ use std::{
 };
 
 use error2::prelude::*;
-use nixcache_core::{PublicKey, public_warning};
+use nixcache_core::{PublicKey, diagnostic, public_warning};
 
 use crate::{
     round::rejection::{read_error, receipt_failure},
@@ -220,11 +220,17 @@ impl<'a> CommitPlan<'a> {
                 plan,
                 purpose: Purpose::Snapshot,
             }),
-            Err(commit) => plan.recover(oci).await.map_err(|error| {
-                error.context(workflow_error::CommitAndRead2 {
-                    commit: Box::new(commit),
+            Err(commit) => {
+                diagnostic!(
+                    "提交未获确认，按冻结摘要只读回查，不重放写入\n{}",
+                    commit.backtrace().error_message()
+                );
+                plan.recover(oci).await.map_err(|error| {
+                    error.context(workflow_error::CommitAndRead2 {
+                        commit: Box::new(commit),
+                    })
                 })
-            }),
+            }
         }
     }
 
@@ -635,6 +641,7 @@ async fn prepare<'a>(
         {
             Ok(value) => value,
             Err(error) => {
+                diagnostic!("{system} 回执拒收\n{}", error.backtrace().error_message());
                 round.rejected.insert(
                     *system,
                     Rejection::Receipt {
@@ -680,6 +687,7 @@ async fn prepare<'a>(
                     .iter()
                     .any(|item| hidden.contains(item.path.hash()))
             {
+                diagnostic!("{system} 回执包含仍隔离的路径");
                 round.rejected.insert(*system, Rejection::Isolated {});
                 public_warning!("{system} 原回执包含仍隔离的路径，已排除此平台");
                 continue;
@@ -705,6 +713,7 @@ async fn prepare<'a>(
                 proofs.insert(
                     hash.clone(),
                     official::local(item, &incoming[&hash])
+                        .context(workflow_error::Core2)?
                         .context(workflow_error::OfficialProof2)?,
                 );
             }

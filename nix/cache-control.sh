@@ -237,21 +237,40 @@ start_proxy() {
 local_request() {
   curl --disable --noproxy '*' --fail-with-body -sS --connect-timeout 2 --max-time 30 --netrc-file "$netrc" "$base$1" "${@:2}"
 }
-read_status() {
-  state=$(local_request /_status) || return 1
-  [[ $state != *'"integrity_error":true'* ]] || fail '缓存内容校验失败，拒绝回源或编译'
-  if [[ -n $snapshot_digest ]]; then
-    [[ $state == *"\"snapshot_digest\":\"$snapshot_digest\""* ]] || fail '代理未使用指定的生产清单，已停止'
+inspect_status() {
+  local code=0
+  if [[ $mode != exec-temporary ]]; then
+    set -- "$@" --failure-directory "${XDG_STATE_HOME:-$HOME/.local/state}/nixcache-proxy/$repo/diagnostics"
   fi
-  [[ $state == *'"remote_connected":true'* ]]
+  "$checker" proxy-status "$@" || code=$?
+  if ((code == 65)); then fail '缓存内容校验失败，拒绝回源或编译'; fi
+  return "$code"
+}
+read_status() {
+  local state
+  if ! state=$(local_request /_status); then
+    if [[ "${1:-}" == --interactive-success ]]; then
+      printf '警告，命令已成功，旧代理已退出或不可达，无法核实本次读取。不会重放。\n' >&2
+      return 0
+    fi
+    return 1
+  fi
+  if [[ -n $snapshot_digest ]]; then
+    inspect_status --snapshot-digest "$snapshot_digest" <<<"$state"
+  else
+    inspect_status "$@" <<<"$state"
+  fi
 }
 check_proxy() {
   [[ -r $netrc ]] || return 1
   local remote_key refresh
   # 即使代理在刷新失败后退出，也不能遗失已经收到的完整性错误。
   if ! refresh=$(local_request /_refresh -X POST); then
-    [[ $refresh != *'"integrity_error":true'* ]] || fail '缓存内容校验失败，拒绝回源或编译'
-    read_status || true
+    if [[ -n $refresh ]]; then
+      inspect_status --refresh-failure <<<"$refresh" || return 1
+    else
+      read_status || return 1
+    fi
     return 1
   fi
   if ! remote_key=$(local_request /public-key); then
@@ -335,6 +354,8 @@ fi
 # 源码入口下 -- 后的命令也应解析到原生 Nix，避免重新经过常驻代理。
 export PATH="${nix_bin%/*}:$PATH"
 
+checker=$installed
+if [[ $mode == exec-temporary ]]; then checker="$tmp/nixcache"; fi
 origin="http://127.0.0.1:$port"
 base="$origin/_runs/$run_id"
 netrc="$index/local-$port.netrc"
@@ -345,7 +366,7 @@ if [[ $private_only == yes ]]; then substituter="$base/private"; fi
 prepare_hook() {
   {
     printf '#!%s\nset -eu\n' "$BASH"
-    printf 'set -- %q %q %q\n' "$(command -v curl)" "$netrc" "$base/_status"
+    printf 'set -- %q %q %q %q\n' "$(command -v curl)" "$netrc" "$base/_status" "$checker"
     cat "$hook_source"
   } > "$tmp/nixcache-before-build"
   chmod 700 "$tmp/nixcache-before-build"
@@ -481,8 +502,12 @@ while true; do
   if [[ $decision == copy ]]; then prepare_copy; fi
   if run_command "$@"; then
     # 切换可重启常驻服务。成功命令不因旧服务关闭而重放，但已知校验错误必须停止。
-    if [[ $decision == proxy ]] && ! read_status; then
-      [[ $non_interactive == no && -z $snapshot_digest ]] || fail '命令已结束，无法核实本次代理状态'
+    if [[ $decision == proxy ]]; then
+      if [[ $non_interactive == no && -z $snapshot_digest ]]; then
+        read_status --interactive-success || fail '命令已结束，代理返回的状态无效'
+      else
+        read_status || fail '命令已结束，无法核实本次代理状态'
+      fi
     fi
     break
   else
@@ -490,6 +515,7 @@ while true; do
   fi
   if [[ $decision != proxy ]]; then exit "$status"; fi
   if read_status && check_proxy; then exit "$status"; fi
+  if [[ $non_interactive == yes || -n $snapshot_digest ]]; then exit "$status"; fi
   printf '命令已返回错误。选择继续会重新执行本次命令。\n' >&2
   choose
   require_proxy

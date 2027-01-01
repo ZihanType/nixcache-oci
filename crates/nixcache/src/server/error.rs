@@ -1,4 +1,4 @@
-use crate::terminal::TerminalError;
+use crate::{error::CommandStderr, terminal::TerminalError};
 use error2::prelude::*;
 use nixcache_core::diagnostic;
 use std::num::TryFromIntError;
@@ -7,9 +7,10 @@ use std::{
     time::SystemTimeError,
 };
 
+use super::health::Reason;
 use axum::http::StatusCode;
-use nixcache_core::{CoreError, TypeError, json::JsonError};
-use nixcache_ghcr::{OciError, TransportError};
+use nixcache_core::{CoreError, NarInfoParseError, TypeError, json::JsonError};
+use nixcache_ghcr::{OciError, TokenError, TransportError};
 use ring::error::Unspecified;
 use serde::Serialize;
 use serde_json::Error as EncodeError;
@@ -69,6 +70,13 @@ pub(crate) enum ServerCause {
 #[derive(Clone, Error2, Debug)]
 #[error2(module, vis(pub))]
 pub enum ProxyIndexError {
+    #[error2(display("{reason}"))]
+    Remote {
+        reason: Reason,
+        backtrace: Backtrace,
+    },
+    #[error2(display("narinfo 校验失败，{source}"))]
+    Narinfo { source: NarInfoParseError },
     #[error2(display("路径已隔离"))]
     Isolated { backtrace: Backtrace },
     #[error2(display("缓存索引校验失败，拒绝继续"))]
@@ -82,6 +90,10 @@ pub enum ProxyIndexError {
 }
 
 impl ProxyIndexError {
+    pub(super) fn is_integrity(&self) -> bool {
+        self.reason().integrity()
+    }
+
     #[track_caller]
     pub(super) fn from_project(error: &BuilderError) -> Self {
         use crate::diagnostic::render;
@@ -119,9 +131,9 @@ impl ProxyIndexError {
     pub(super) fn variant(&self) -> ServerCause {
         match self {
             Self::Isolated { .. } => ServerCause::IndexIsolated,
-            Self::Integrity { .. } => ServerCause::IndexIntegrity,
+            Self::Integrity { .. } | Self::Narinfo { .. } => ServerCause::IndexIntegrity,
             Self::Archive { .. } => ServerCause::IndexArchive,
-            Self::Unavailable { .. } => ServerCause::IndexUnavailable,
+            Self::Remote { .. } | Self::Unavailable { .. } => ServerCause::IndexUnavailable,
         }
     }
 
@@ -148,22 +160,62 @@ impl ProxyIndexError {
             | OciError::UnsupportedMediaType { .. }
             | OciError::Core { .. }
             | OciError::Json { .. } => proxy_index_error::Integrity2.build(),
+            OciError::Token {
+                source: TokenError::FlightTimeout { .. },
+                ..
+            }
+            | OciError::Transport {
+                source: TransportError::Timeout { .. },
+                ..
+            } => proxy_index_error::Remote2 {
+                reason: Reason::Timeout,
+            }
+            .build(),
+            OciError::Token {
+                source: TokenError::FlightConnection { .. },
+                ..
+            }
+            | OciError::Transport {
+                source: TransportError::ConnectionFailed { .. },
+                ..
+            } => proxy_index_error::Remote2 {
+                reason: Reason::Connection,
+            }
+            .build(),
+            OciError::Transport {
+                source:
+                    TransportError::HttpStatus { status, .. }
+                    | TransportError::RequestStatus { status, .. },
+                ..
+            }
+            | OciError::Token {
+                source: TokenError::ExchangeFailed { status, .. },
+                ..
+            }
+            | OciError::ManifestFetchFailed { status, .. }
+            | OciError::AuthenticationFailed { status, .. }
+            | OciError::BlobCheckFailed { status, .. }
+            | OciError::BlobDownloadFailed { status, .. }
+            | OciError::ManifestPushFailed { status, .. }
+            | OciError::BlobUploadFailed { status, .. } => proxy_index_error::Remote2 {
+                reason: Reason::Registry { status: *status },
+            }
+            .build(),
+            OciError::PackageRequest { source, .. } => proxy_index_error::Remote2 {
+                reason: Reason::Registry {
+                    status: source.status(),
+                },
+            }
+            .build(),
             OciError::InvalidEndpoint { .. }
             | OciError::AuthChallengeInvalid { .. }
-            | OciError::AuthenticationFailed { .. }
             | OciError::AuthenticationNotReplayable { .. }
             | OciError::DeletionVerificationFailed { .. }
             | OciError::PaginationFailed { .. }
             | OciError::InvalidRegistry { .. }
             | OciError::InvalidRepository { .. }
-            | OciError::PackageRequest { .. }
             | OciError::PackageUnverified { .. }
             | OciError::BlobNotFound { .. }
-            | OciError::BlobCheckFailed { .. }
-            | OciError::BlobUploadFailed { .. }
-            | OciError::BlobDownloadFailed { .. }
-            | OciError::ManifestPushFailed { .. }
-            | OciError::ManifestFetchFailed { .. }
             | OciError::IndexNotVisible { .. }
             | OciError::UploadDigestUnavailable { .. }
             | OciError::UploadLocation { .. }
@@ -361,6 +413,7 @@ pub enum BuildError {
     Command {
         command: String,
         status: ExitStatus,
+        stderr: CommandStderr,
         backtrace: Backtrace,
     },
     #[error2(display("构建会话返回状态 {value}"))]
@@ -409,6 +462,8 @@ impl Failures {
 #[derive(Debug, Error2)]
 #[error2(module, vis(pub))]
 pub enum SessionError {
+    #[error2(display("本地代理会话文件已被替换"))]
+    Replaced { backtrace: Backtrace },
     #[error2(display("无法生成本地口令"))]
     Random {
         source: Unspecified,
@@ -462,6 +517,14 @@ pub enum PartialError {
 #[error2(module, vis(pub))]
 #[strum_discriminants(name(ProxyKind), derive(Serialize))]
 pub enum ProxyError {
+    #[error2(display("代理状态内容无效，第 {line} 行，第 {column} 列"))]
+    InvalidStatus {
+        line: usize,
+        column: usize,
+        backtrace: Backtrace,
+    },
+    #[error2(display("代理状态响应过长"))]
+    StatusTooLarge { backtrace: Backtrace },
     #[error2(display("无法登记本轮构建目标或处理本地构建通知，{source}"))]
     Build { source: BuildError },
     #[error2(display("注销未完成，请重试 auth logout。{source}"))]
@@ -602,24 +665,13 @@ pub enum ProxyError {
 }
 
 impl ProxyError {
-    /// 数据校验失败使用 EX_DATAERR，供临时登录区别于可重试的凭据或网络故障。
     pub fn is_integrity_error(&self) -> bool {
         match self {
-            Self::Index {
-                source: ProxyIndexError::Integrity { .. },
-                ..
-            } => true,
+            Self::Index { source, .. } => source.is_integrity(),
             Self::Multiple {
                 value: failures, ..
             } => failures.0.iter().any(Self::is_integrity_error),
-            Self::Index {
-                source:
-                    ProxyIndexError::Isolated { .. }
-                    | ProxyIndexError::Archive { .. }
-                    | ProxyIndexError::Unavailable { .. },
-                ..
-            }
-            | Self::Build { .. }
+            Self::Build { .. }
             | Self::Logout { .. }
             | Self::RelativePartialDir { .. }
             | Self::MissingDiskSettings { .. }
@@ -649,6 +701,8 @@ impl ProxyError {
             | Self::Clock { .. }
             | Self::Join { .. }
             | Self::Encoding { .. }
+            | Self::InvalidStatus { .. }
+            | Self::StatusTooLarge { .. }
             | Self::Json { .. }
             | Self::Encode { .. }
             | Self::Core { .. }

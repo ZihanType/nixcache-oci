@@ -25,7 +25,9 @@ def login(cli, reader, pat, success):
     with terminal(cli(reader, "auth", "login"), reader) as tty:
         tty.prompt(PROMPT)
         tty.send((pat + "\n").encode())
-        assert pat.strip().encode() not in tty.finish(0 if success else 1)
+        output = tty.finish(0 if success else 1)
+        assert pat.strip().encode() not in output and b"vault-sentinel" not in output
+        return output
 
 
 @contextmanager
@@ -87,6 +89,10 @@ echo "$*" >>calls
 for file in .cache/nixcache-proxy/*/*/local-*.netrc; do
   if [ -e "$file" ]; then touch premature; fi
 done
+case "$FAULT:$1" in
+  store-fail:store|clear-fail:clear|lookup-fail:lookup|both:lookup)
+    echo vault-sentinel; echo vault-sentinel >&2; exit 27 ;;
+esac
 case "$1" in
   store) [ "$(cat)" = fixture-pat ]; touch saved; exit ;;
   clear) rm saved; exit ;;
@@ -95,7 +101,7 @@ case "$1" in
     [ "$FAULT" != disable ]
     if [ "$FAULT" != ignored ]; then echo no >state; fi
     exit ;;
-  enable) [ "$FAULT" != restore ]; echo yes >state; exit ;;
+  enable) [ "$FAULT" != restore ] && [ "$FAULT" != both ] || exit 1; echo yes >state; exit ;;
   lookup)
     if [ "$FAULT" = login ]; then
       [ -f saved ]
@@ -151,6 +157,16 @@ exit 1
                 assert "enable" not in calls.read_text()
             assert "fixture-" not in result.stdout + result.stderr
 
+        for operation, failure in (("status", "lookup-fail"), ("status", "both"), ("logout", "clear-fail")):
+            state.write_text("yes")
+            result = subprocess.run(cli(reader, "auth", operation), env={**reader, "FAULT": failure},
+                                    stdin=subprocess.DEVNULL, timeout=10, capture_output=True, text=True)
+            assert result.returncode == 1 and "27" in result.stderr, result.stderr
+            assert "vault-sentinel" not in result.stderr + result.stdout
+            if failure == "both":
+                assert "未恢复" in result.stderr, result.stderr
+        state.write_text("yes")
+
         # 命令行元数据检查与列表查询同样要能明确禁止凭据交互。
         for command in (["metadata"], ["list", "--all"]):
             calls.write_text("")
@@ -195,9 +211,17 @@ exit 1
                                                  "--port", str(free_port()), "--ready-file", ready, "--segments", "memory"]):
                     result = subprocess.run(cli(reader, *args, "--non-interactive"), env=reader,
                                             timeout=10, capture_output=True, text=True)
-                    assert result.returncode and "GHCR" in result.stderr
+                    reason = {"wrong-package": "缓存包名称与目标不符", "anonymous": "拒绝匿名拉取",
+                              "public": "public（公开）"}[packages.failure]
+                    assert result.returncode and reason in result.stderr, (args[0], result.returncode, result.stderr)
                     assert not ready.exists() and not list(directory.glob("local-*.netrc"))
             packages.failure = None
+            assert b"27" in login(cli, {**reader, "FAULT": "store-fail"}, token, False)
+            prior = directory / "local-55555.netrc"
+            prior.write_text("expired")
+            assert b"27" in login(cli, {**reader, "FAULT": "lookup-fail"}, token, False)
+            assert not prior.exists() and (root / "saved").exists()
+            (root / "premature").unlink(missing_ok=True)
             calls.write_text("")
             login(cli, ordinary, f"　 {token} 　", True)
             assert (root / "saved").exists()
@@ -297,6 +321,7 @@ exit 1
             assert read("/private/" + nar, 206, Range="bytes=1-7") == blobs[digest][1:8]
             # 固定摘要仍需核验初始化标记。刷新失败时既不能读取私有命中，也不能回源。
             marker = tags.pop("nixcache-initialized")
+            read("/_runs/A/_refresh", 500, method="POST")
             read("/_refresh", 500, method="POST")
             packages.personal_calls.clear()
             read("/private/" + archive, 502)
@@ -305,6 +330,11 @@ exit 1
             read(missing, 502)
             assert not any(path == missing for _, path, _ in packages.personal_calls)
             tags["nixcache-initialized"] = marker
+            read("/_runs/B/_refresh", method="POST")
+            failed = json.loads(read("/_runs/A/_status"))
+            healthy = json.loads(read("/_runs/B/_status"))
+            assert failed["remote_error"] and not failed["remote_connected"]
+            assert not healthy.get("remote_error") and healthy["remote_connected"]
             read("/_refresh", method="POST")
             assert read("/private/" + archive).decode() == meta
             store = f"local?root={root}/reader"

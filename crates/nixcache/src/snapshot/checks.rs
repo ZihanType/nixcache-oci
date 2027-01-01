@@ -95,6 +95,14 @@ pub(super) fn classify(error: &OciError) -> Status {
                 TransportError::HttpStatus { status, .. } | TransportError::RequestStatus { status, .. },
             ..
         } => http_status(status.as_u16()),
+        Token {
+            source: TokenError::FlightTimeout { .. },
+            ..
+        } => Timeout,
+        Token {
+            source: TokenError::FlightConnection { .. } | TokenError::FlightIo { .. },
+            ..
+        } => Transient,
         AuthenticationFailed { .. } | AuthChallengeInvalid { .. } | Token { .. } => Authentication,
         Transport {
             source: TransportError::Timeout { .. },
@@ -241,6 +249,7 @@ impl Observation {
 }
 
 impl Observation {
+    /// `None` 表示该正文未观察到异常，无需为其计入故障统计。
     fn blob_status(&self) -> Option<Status> {
         let head = self.expected.head_status(&self.head);
         // 公开统计按摘要只计一次。明确的缺失或冲突可进入独立复核，密文仍保留全部原因。
@@ -390,6 +399,7 @@ impl Evidence {
 type Registry = OciClient<ReqwestTransport>;
 
 impl ManagedArchive {
+    /// `None` 表示远端长度与预期一致，没有需要分类的正文异常。
     pub(super) fn head_status(&self, head: &Head) -> Option<Status> {
         match head {
             Head::Measured { observed_size } => {
@@ -433,6 +443,7 @@ impl ManagedArchive {
 }
 
 impl Manifest {
+    /// `None` 表示已读到匹配的原始清单，没有清单故障。
     pub(super) fn status(&self) -> Option<Status> {
         match self {
             Self::Present => None,
@@ -511,6 +522,7 @@ impl Inspection {
         }
     }
 
+    /// `None` 表示全部观测均通过，没有可提交给修复操作的故障证据。
     fn evidence(&self) -> Option<Evidence> {
         let faults: BTreeMap<_, _> = self
             .observations
@@ -566,6 +578,8 @@ pub(super) fn download_status(error: &BuilderError) -> Status {
         Archive {
             source:
                 ArchiveError::ContentConflict { .. }
+                | ArchiveError::NarMismatch { .. }
+                | ArchiveError::Oversized { .. }
                 | ArchiveError::Overflow { .. }
                 | ArchiveError::SizeConflict { .. }
                 | ArchiveError::Decode { .. },
@@ -659,9 +673,12 @@ mod tests {
         let head = observation.head.clone();
         check.download_error(
             &digest,
-            &archive_error::SizeConflict2
-                .build()
-                .context(builder_error::Archive2),
+            &archive_error::SizeConflict2 {
+                expected: 2u64,
+                actual: 1u64,
+            }
+            .build()
+            .context(builder_error::Archive2),
         );
         let denied = oci_error::BlobDownloadFailed2 {
             status: StatusCode::FORBIDDEN,

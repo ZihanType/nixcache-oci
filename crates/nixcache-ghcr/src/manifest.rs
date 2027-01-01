@@ -39,6 +39,7 @@ impl CacheLayerMediaType {
         "application/vnd.nix.cache.shard.v10+msgpack+zstd";
 
     /// 从媒体类型字符串严格解析
+    /// `None` 表示不是已知的缓存层媒体类型，调用方还需识别其他媒体类型。
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             Self::ROOT_INDEX_V10_ZSTD => Some(Self::RootIndexV10Zstd),
@@ -386,6 +387,7 @@ impl OciImageManifest {
     pub fn layers(&self) -> &[OciDescriptor] {
         &self.layers
     }
+    /// `None` 表示清单没有附加注解，是否需要它由具体清单协议规定。
     pub fn annotations(&self) -> Option<&BTreeMap<String, String>> {
         self.annotations.as_ref()
     }
@@ -493,6 +495,7 @@ impl OciImageManifest {
     }
 
     /// 提取第一层 Layer 的 Digest
+    /// `None` 表示清单没有第一层，要求正文的读取方会拒绝该清单。
     pub fn first_layer_digest(&self) -> Option<&ContentDigest> {
         self.layers.first().map(|l| &l.digest)
     }
@@ -540,6 +543,7 @@ impl OciArtifactManifest {
     }
 
     /// 提取为 Image Index 引用
+    /// `None` 表示当前对象是单个清单，不能取得索引视图。
     pub fn as_index(&self) -> Option<&OciImageIndex> {
         match self {
             Self::Index(idx) => Some(idx),
@@ -548,6 +552,7 @@ impl OciArtifactManifest {
     }
 
     /// 提取为 Image Manifest 引用
+    /// `None` 表示当前对象是索引，不能取得单个清单视图。
     pub fn as_manifest(&self) -> Option<&OciImageManifest> {
         match self {
             Self::Index(_) => None,

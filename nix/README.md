@@ -1,6 +1,6 @@
 # 在 Nix 项目中接入本地缓存
 
-将 Flake 输入固定到与工作流相同的完整稳定发行标签。安装程序会核对清单、版本和下载摘要。真实发行清单生成前可在工具源码根目录用 `python3 nix/tests/cache-control.py` 和 `bash test/test-e2e.sh --personal` 验证包装器与代理。两者都使用模拟凭据。
+将 Flake 输入固定到与工作流相同的完整稳定发行标签。安装程序会核对清单、版本和下载摘要。真实发行清单生成前可在工具源码根目录先用 `cargo build --locked -p nixcache` 构建，再用 `python3 nix/tests/cache-control.py` 和 `bash test/test-e2e.sh --personal` 验证包装器与代理。两者都使用模拟凭据。
 
 部署时将同版发行标签的 `github:ZihanType/nixcache-oci/<发行标签>` 加入项目的 Flake 输入，命名为 `nixcache-oci`。此输入不引入第二套 nixpkgs。可以用 `pkgs.callPackage inputs.nixcache-oci.lib.package { }` 安装单文件工具，也可以使用 `overlays.default`。包使用同版发行清单，按目标平台选择二进制并校验 SHA-256。
 
@@ -44,6 +44,8 @@ nixcache metadata
 | `ttlHours` | 闲置残片的保留小时数 |
 
 配额与保留小时数都必须是 1 到 4294967295 的整数。设置 `allowUpstream = false;` 关闭缺包回源。手动执行 `nixcache cache clean --repo owner/repository` 可删除该仓库的闲置下载残片。
+
+常驻代理将故障记录保存在 `$XDG_STATE_HOME/nixcache-proxy/<所有者>/<仓库>/diagnostics/`，默认状态目录为 `~/.local/state`。按仓库保留最近七天、最多 10 MiB 的安全字段，详见[故障记录约定](../docs/adr/0046-retain-local-proxy-failures.md)。
 
 ## 在缓存环境中执行命令
 

@@ -2,10 +2,10 @@
 use crate::error::builder_error;
 use crate::validation::export_error;
 use error2::prelude::*;
-use nixcache_core::PublicKey;
-use nixcache_core::diagnostic;
 use nixcache_core::signature::fingerprint;
 use nixcache_core::widen;
+use nixcache_core::{CoreError, NarInfoParseError, PublicKey};
+use std::str::Utf8Error;
 use std::time::Duration;
 
 use nixcache_core::{
@@ -38,7 +38,14 @@ fn only_third_party(item: &NixPathInfoItem, own_key: Option<&PublicKey>) -> bool
 // 只保留可用于诊断的分类。原始网络错误、响应头和正文不得传给日志或回执。
 #[derive(Debug, Error2)]
 #[error2(module, vis(pub))]
-pub(crate) enum LookupError {
+pub enum LookupError {
+    #[error2(display("无法初始化官方缓存请求，{source}"))]
+    ClientInit {
+        source: reqwest::Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("官方证明无效，{source}"))]
+    InvalidProof { source: CoreError },
     #[error2(display("官方来源不可用"))]
     Origin { backtrace: Backtrace },
     #[error2(display("官方请求返回 {status}"))]
@@ -58,8 +65,13 @@ pub(crate) enum LookupError {
     },
     #[error2(display("官方 narinfo 超出大小上限"))]
     TooLarge { backtrace: Backtrace },
-    #[error2(display("官方 narinfo 格式无效"))]
-    Metadata { backtrace: Backtrace },
+    #[error2(display("官方 narinfo 不是 UTF-8，{source}"))]
+    Encoding {
+        source: Utf8Error,
+        backtrace: Backtrace,
+    },
+    #[error2(display("官方 narinfo 解析失败，{source}"))]
+    Parse { source: NarInfoParseError },
     #[error2(display("官方路径哈希不符"))]
     Hash { backtrace: Backtrace },
     #[error2(display("官方路径签名无效"))]
@@ -111,27 +123,8 @@ pub(crate) async fn lookup(
         }
         body.extend_from_slice(&chunk);
     }
-    str::from_utf8(&body)
-        .ok()
-        .and_then(|text| NarInfo::parse(text).ok())
-        .context(lookup_error::Metadata2)
-}
-
-async fn fetch(client: &Client, base: &str, hash: &StoreHash) -> Option<NarInfo> {
-    match lookup(client, base, hash).await {
-        Ok(info) => Some(info),
-        Err(LookupError::Http {
-            status: StatusCode::NOT_FOUND,
-            ..
-        }) => None,
-        Err(error) => {
-            diagnostic!(
-                "未取得官方证明，继续按本地证据处理\n{}",
-                error.backtrace().error_message()
-            );
-            None
-        }
-    }
+    let text = str::from_utf8(&body).context(lookup_error::Encoding2)?;
+    NarInfo::parse(text).context(lookup_error::Parse2)
 }
 
 fn builder() -> ClientBuilder {
@@ -143,16 +136,21 @@ fn builder() -> ClientBuilder {
 }
 
 // 收尾补查只允许直连固定官方来源，不继承代理位置或代理凭据。
-pub(crate) fn dependency_client() -> Option<Client> {
-    builder().no_proxy().build().ok()
+pub(crate) fn dependency_client() -> Result<Client, LookupError> {
+    build_client(builder().no_proxy()).attach()
+}
+
+fn build_client(builder: ClientBuilder) -> Result<Client, LookupError> {
+    builder
+        .build()
+        .map_err(reqwest::Error::without_url)
+        .context(lookup_error::ClientInit2)
 }
 
 pub(crate) fn client() -> Result<Client, BuilderError> {
-    builder().build().map_err(|_| {
-        export_error::OfficialClient2
-            .build()
-            .context(builder_error::Export2)
-    })
+    build_client(builder())
+        .context(export_error::Official2)
+        .context(builder_error::Export2)
 }
 
 /// 重建可隔离缺证项，但权限、限流和断流必须让重建失败。
@@ -160,8 +158,14 @@ pub(crate) async fn recover(
     client: &Client,
     hash: &StoreHash,
 ) -> Result<Option<OfficialEvidence>, BuilderError> {
+    recover_result(required(client, hash).await.attach()).attach()
+}
+
+fn recover_result(
+    result: Result<OfficialEvidence, LookupError>,
+) -> Result<Option<OfficialEvidence>, BuilderError> {
     use LookupError::*;
-    match required(client, hash).await.attach() {
+    match result {
         Ok(proof) => Ok(Some(proof)),
         Err(
             Http {
@@ -169,18 +173,20 @@ pub(crate) async fn recover(
                 ..
             }
             | TooLarge { .. }
-            | Metadata { .. }
+            | Encoding { .. }
+            | Parse { .. }
+            | InvalidProof { .. }
             | Hash { .. }
             | Signature { .. },
         ) => Ok(None),
-        Err(Origin { .. }) => Err(export_error::MissingSource2
-            .build()
-            .context(builder_error::Export2)),
-        Err(Http { .. }) => Err(export_error::OfficialStatus2
-            .build()
-            .context(builder_error::Export2)),
-        Err(Timeout { .. } | Transport { .. }) => Err(export_error::OfficialTransport2
-            .build()
+        Err(
+            error @ (ClientInit { .. }
+            | Origin { .. }
+            | Http { .. }
+            | Timeout { .. }
+            | Transport { .. }),
+        ) => Err(error
+            .context(export_error::Official2)
             .context(builder_error::Export2)),
     }
 }
@@ -214,10 +220,11 @@ fn verified(info: &NarInfo, hash: &StoreHash) -> Result<OfficialEvidence, Lookup
             .context(lookup_error::Signature2)?
             .to_owned(),
     })
-    .map_err(|_| lookup_error::Metadata2.build())
+    .context(lookup_error::InvalidProof2)
 }
 
 /// 官方来源固定。回环测试构建绝不访问生产缓存。
+/// `None` 表示回环测试未提供端口，不能退回生产来源，必需查询由调用方报错。
 pub(crate) fn origin() -> Option<String> {
     #[cfg(feature = "test-ghcr")]
     {
@@ -233,11 +240,14 @@ pub(crate) fn origin() -> Option<String> {
 }
 
 /// 图内仅第三方签名的路径才查询官方缓存。已验签的不同内容也要交给捕获端核对。
-pub(crate) async fn evidence(item: &NixPathInfoItem, key: &PublicKey) -> Option<OfficialEvidence> {
-    query(item, key, &origin()?).await
+pub(crate) async fn evidence(
+    item: &NixPathInfoItem,
+    key: &PublicKey,
+) -> Result<Option<OfficialEvidence>, LookupError> {
+    query(item, key, origin().as_deref()).await.attach()
 }
 
-fn proof(item: &NixPathInfoItem, signature: &NixSignature) -> Option<OfficialEvidence> {
+fn proof(item: &NixPathInfoItem, signature: &NixSignature) -> Result<OfficialEvidence, CoreError> {
     OfficialEvidence::try_from(OfficialEvidenceFields {
         store_path: item.path.clone(),
         nar_hash: item.nar_hash.clone(),
@@ -245,12 +255,17 @@ fn proof(item: &NixPathInfoItem, signature: &NixSignature) -> Option<OfficialEvi
         references: item.normalized_references(),
         signature: signature.to_owned(),
     })
-    .ok()
+    .attach()
 }
 
 /// 本地证明只取自 Store 已有的签名，不发送任何外部请求。
-pub(crate) fn local(item: &NixPathInfoItem, expected: &str) -> Option<OfficialEvidence> {
-    proof(item, official_signature(expected, &item.signatures)?)
+pub(crate) fn local(
+    item: &NixPathInfoItem,
+    expected: &str,
+) -> Result<Option<OfficialEvidence>, CoreError> {
+    official_signature(expected, &item.signatures)
+        .map(|signature| proof(item, signature).attach())
+        .transpose()
 }
 
 /// 同名签名无法用于免传时，区分本机没有官方签名和已有签名验签失败。
@@ -259,22 +274,36 @@ pub(crate) fn claims_official(item: &NixPathInfoItem) -> bool {
     item.signatures.iter().any(|s| s.name() == name)
 }
 
-async fn query(item: &NixPathInfoItem, key: &PublicKey, base: &str) -> Option<OfficialEvidence> {
+async fn query(
+    item: &NixPathInfoItem,
+    key: &PublicKey,
+    base: Option<&str>,
+) -> Result<Option<OfficialEvidence>, LookupError> {
     let expected = content(item);
-    if let Some(evidence) = local(item, &expected) {
-        return Some(evidence);
+    if let Some(evidence) = local(item, &expected).context(lookup_error::InvalidProof2)? {
+        return Ok(Some(evidence));
     }
     if !only_third_party(item, Some(key)) || item.is_ignored() {
-        return None;
+        return Ok(None);
     }
-    let client = client().ok()?;
+    let base = base.context(lookup_error::Origin2)?;
+    let client = build_client(builder()).attach()?;
     let hash = item.store_hash();
-    let info = fetch(&client, base, hash).await?;
-    let evidence = verified(&info, hash).ok()?;
-    if evidence.verify()?.1 == expected {
-        return proof(item, &evidence.signature);
+    let info = match lookup(&client, base, hash).await.attach() {
+        Ok(info) => info,
+        Err(LookupError::Http {
+            status: StatusCode::NOT_FOUND,
+            ..
+        }) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let evidence = verified(&info, hash).attach()?;
+    if evidence.verify().context(lookup_error::Signature2)?.1 == expected {
+        return proof(item, &evidence.signature)
+            .map(Some)
+            .context(lookup_error::InvalidProof2);
     }
-    Some(evidence)
+    Ok(Some(evidence))
 }
 
 #[cfg(test)]
@@ -320,9 +349,10 @@ mod tests {
             &"owner:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
                 .parse()
                 .unwrap(),
-            &server.uri(),
+            Some(&server.uri()),
         )
         .await
+        .unwrap()
         .unwrap();
         assert_eq!(proof.verify().unwrap().1, content(&item));
         let mut other = item.clone().into_fields();
@@ -333,9 +363,10 @@ mod tests {
             &"owner:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
                 .parse()
                 .unwrap(),
-            &server.uri(),
+            Some(&server.uri()),
         )
         .await
+        .unwrap()
         .unwrap();
         assert_ne!(conflict.verify().unwrap().1, content(&other));
         let mut known = item;
@@ -346,9 +377,10 @@ mod tests {
                 &"owner:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
                     .parse()
                     .unwrap(),
-                &server.uri()
+                Some(&server.uri())
             )
             .await
+            .unwrap()
             .is_some()
         );
         known.set_signatures(vec![]);
@@ -358,9 +390,10 @@ mod tests {
                 &"owner:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
                     .parse()
                     .unwrap(),
-                &server.uri()
+                Some(&server.uri())
             )
             .await
+            .unwrap()
             .is_none()
         );
         let requests = server.received_requests().await.unwrap();
@@ -373,7 +406,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unavailable_untrusted_and_oversize_responses_fall_back_without_redirects() {
+    async fn only_a_confirmed_miss_skips_the_official_query_without_an_error() {
         let server = MockServer::start().await;
         let url = server.uri();
         let responses = [
@@ -386,23 +419,21 @@ mod tests {
                 .set_body_string(format!("{BUN}{}", " ".repeat(MAX_NARINFO_BYTES))),
         ];
         let count = responses.len();
-        for response in responses {
+        let key = "owner:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            .parse()
+            .unwrap();
+        for (i, response) in responses.into_iter().enumerate() {
             Mock::given(method("GET"))
                 .respond_with(response)
                 .up_to_n_times(1)
                 .mount(&server)
                 .await;
-            assert!(
-                query(
-                    &candidate(),
-                    &"owner:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-                        .parse()
-                        .unwrap(),
-                    &url
-                )
-                .await
-                .is_none()
-            );
+            let result = query(&candidate(), &key, Some(&url)).await;
+            if i == 0 {
+                assert!(matches!(result, Ok(None)));
+            } else {
+                assert!(result.is_err(), "失败不能当成未命中，样本 {i}");
+            }
         }
         assert_eq!(server.received_requests().await.unwrap().len(), count);
     }

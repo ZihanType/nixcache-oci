@@ -84,7 +84,7 @@ def main():
         client = root / "nix"
         profile.write_text(
             f"another/fixture\n{KEY}\nhttps://example.invalid\n{port}\n{public}\n"
-            f"{client}\n/unused\n{CONTROL.parent}/before-build.sh\n/unused\n"
+            f"{client}\n/unused\n{CONTROL.parent}/before-build.sh\n{Path('target/debug/nixcache').resolve()}\n"
         )
         netrc = root / f".cache/nixcache-proxy/another/fixture/local-{port}.netrc"
         netrc.parent.mkdir(parents=True)
@@ -145,7 +145,7 @@ def main():
                     result.stderr,
                     requests,
                 )
-                assert "缓存内容校验失败" in result.stderr
+                assert "缓存索引校验失败" in result.stderr
                 print("优先本地构建也受钩子限制")
             assert all(label == "local" and auth for label, _, auth in requests), (
                 requests

@@ -178,6 +178,7 @@ impl MetadataDiskCache {
         Ok(Some(Bytes::from(bytes)))
     }
 
+    /// `None` 表示本地没有可复用的元数据，读取异常已单独记录，调用方改查远端。
     pub(super) async fn read(
         &self,
         key: &str,

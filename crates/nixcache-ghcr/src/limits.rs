@@ -116,7 +116,10 @@ impl Default for OciReadLimits {
 impl OciReadLimits {
     /// 从所有限制值构造配置。数值使用 `u64`，内存分配相关限制即使在 32 位
     /// target 上也会在这里明确拒绝无法安全转换为 `usize` 的配置。
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "构造时逐项核实全部独立读取上限，调用方必须提供每一项"
+    )]
     pub fn try_new(
         max_manifest_bytes: u64,
         max_buffered_blob_bytes: u64,

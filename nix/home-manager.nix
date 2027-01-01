@@ -27,7 +27,7 @@ let
   run = pkgs.writeShellScript "nixcache-serve" ''
     set -eu
     ${lib.optionalString linux "export PATH=${lib.makeBinPath [ pkgs.libsecret ]}:$PATH"}
-    set -- ${lib.getExe tool} proxy --personal --github-token-stored --public-key ${lib.escapeShellArg policy.publicKey} --repo ${lib.escapeShellArg repo} --port ${port} --upstream ${
+    set -- ${lib.getExe tool} proxy --personal --failure-directory ${lib.escapeShellArg "${config.xdg.stateHome}/nixcache-proxy/${lib.toLower repo}/diagnostics"} --github-token-stored --public-key ${lib.escapeShellArg policy.publicKey} --repo ${lib.escapeShellArg repo} --port ${port} --upstream ${
       lib.escapeShellArg (if policy.allowUpstream then upstream else "")
     }
     ${lib.optionalString (disk && policy.requireTmpfs) ''

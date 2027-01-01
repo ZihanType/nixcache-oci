@@ -58,7 +58,7 @@ test('发行依赖回环快照、个人代理与构建验证，测试任务不�
   assert.match(release, /^  publish:\n(?: .*\n)*?    needs: \[quality,/m);
   const [job] = ci.split(/\n  (?=[a-z-]+:\n)/).filter(section => section.includes('bash test/test-e2e.sh'));
   const entry = readFileSync('test/test-e2e.sh', 'utf8');
-  assert.match(entry, /check_terminal\(\) \{\s+python3 test\/terminal_input\.py "\$binary"\s+python3 test\/cache-e2e\.py "\$binary" --personal\s+python3 nix\/tests\/cache-control\.py\s+\}/);
+  assert.match(entry, /check_terminal\(\) \{\s+python3 test\/terminal_input\.py "\$binary"\s+python3 test\/cache-e2e\.py "\$binary" --personal\s+python3 nix\/tests\/cache-control\.py "\$binary"\s+\}/);
   assert.match(entry, /--terminal\)\s+check_terminal\s+exit 0/);
   assert.match(entry, /esac[\s\S]+else\s+check_terminal\s+fi[\s\S]+--ghcr-snapshot[\s\S]+\ncheck_build/);
   assert.match(entry, /check_build\npython3 .*--publication\npython3 .*--retention\npython3 .*--isolation/);

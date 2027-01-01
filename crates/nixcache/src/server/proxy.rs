@@ -40,7 +40,7 @@ use tokio::time::sleep;
 use super::{
     download::{ArchiveHash, Disposition, Downloads, Source, THRESHOLD},
     error::{DownloadError, ProxyIndexError},
-    health::ReadHealth,
+    health::{Failure, Phase, ReadHealth, Reason},
 };
 use crate::{
     nix::{
@@ -77,6 +77,7 @@ struct StatusResponse {
     remote_connected: bool,
     integrity_error: bool,
     remote_error: Option<String>,
+    failure: Option<Failure>,
     registry: String,
     repo: Repository,
     baseline_entries: usize,
@@ -141,10 +142,10 @@ async fn serve_status(
     health: Option<Extension<ReadHealth>>,
 ) -> impl IntoResponse {
     let (remote_connected, remote_error) = state.index.remote_status();
-    let (remote_connected, integrity_error) = health
-        .map_or((remote_connected, false), |Extension(h)| {
-            (h.connected(remote_connected), h.status().1)
-        });
+    let (remote_connected, integrity_error, remote_error, failure) = match health {
+        Some(Extension(h)) => h.state(remote_connected, remote_error),
+        None => (remote_connected, false, remote_error, None),
+    };
     let (baseline_entries, index_entries) = state.index.counts();
 
     let status = StatusResponse {
@@ -152,6 +153,7 @@ async fn serve_status(
         remote_connected,
         integrity_error,
         remote_error,
+        failure,
         registry: state.oci_client.authority().to_string(),
         repo: state.repo.clone(),
         baseline_entries,
@@ -174,6 +176,7 @@ enum RefreshResponse {
         refreshed: bool,
         integrity_error: bool,
         error: String,
+        failure: Failure,
     },
 }
 
@@ -194,12 +197,16 @@ async fn handle_refresh(
         }
         Err(e) => {
             if let Some(Extension(health)) = health {
-                health.failed(&e);
+                health.failed_at(Phase::Refresh, &e);
             }
             let res = RefreshResponse::Failed {
                 refreshed: false,
-                integrity_error: matches!(e, ProxyIndexError::Integrity { .. }),
+                integrity_error: e.is_integrity(),
                 error: e.to_string(),
+                failure: Failure {
+                    phase: Phase::Refresh,
+                    reason: e.reason(),
+                },
             };
             (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(res))
         }
@@ -288,13 +295,38 @@ async fn serve_narinfo(
             .attach()
         {
             Ok(resp) if resp.status() == StatusCode::OK => {
-                let Ok(body) = resp.text().await else {
-                    return StatusCode::BAD_GATEWAY.into_response();
+                let body = match resp
+                    .text()
+                    .await
+                    .map_err(reqwest::Error::without_url)
+                    .context(proxy_error::Upstream2)
+                {
+                    Ok(body) => body,
+                    Err(error) => {
+                        diagnostic!("读取上游 narinfo 正文失败\n{}", render(&error));
+                        return read_failure(
+                            health.as_ref(),
+                            &proxy_index_error::Remote2 {
+                                reason: Reason::Body,
+                            }
+                            .build(),
+                        );
+                    }
                 };
                 return respond(body, false);
             }
             Ok(resp) if resp.status() == StatusCode::NOT_FOUND => continue,
-            Ok(_) => return StatusCode::BAD_GATEWAY.into_response(),
+            Ok(resp) => {
+                return read_failure(
+                    health.as_ref(),
+                    &proxy_index_error::Remote2 {
+                        reason: Reason::Upstream {
+                            status: resp.status(),
+                        },
+                    }
+                    .build(),
+                );
+            }
             Err(error) => {
                 diagnostic!("上游请求失败\n{}", render(&error));
                 return StatusCode::BAD_GATEWAY.into_response();
@@ -538,6 +570,14 @@ async fn serve_nar(
                     .set_remote_status(false, Some("无法读取 GHCR 归档".into()));
             }
             Ok(resp) => {
+                if let Some(Extension(health)) = &health {
+                    health.remember(
+                        Phase::Read,
+                        Reason::Registry {
+                            status: resp.status,
+                        },
+                    );
+                }
                 state.index.set_remote_status(
                     false,
                     Some(format!("无法读取 GHCR 归档，HTTP {}", resp.status)),
@@ -578,8 +618,18 @@ async fn serve_nar(
                 runtime_debug!("开始从上游下载归档");
                 let status = resp.status();
                 let content_len = if status == StatusCode::PARTIAL_CONTENT {
-                    let Ok(range) = validate_partial(&request, resp.headers()) else {
-                        return StatusCode::BAD_GATEWAY.into_response();
+                    let range = match validate_partial(&request, resp.headers()).attach() {
+                        Ok(range) => range,
+                        Err(error) => {
+                            diagnostic!("上游响应范围无效\n{}", render(&error));
+                            return read_failure(
+                                health.as_ref(),
+                                &proxy_index_error::Remote2 {
+                                    reason: Reason::Range,
+                                }
+                                .build(),
+                            );
+                        }
                     };
                     Some(range.length())
                 } else {
@@ -597,11 +647,16 @@ async fn serve_nar(
                 copy_validators(resp.headers(), &mut headers);
                 let stream = resp
                     .bytes_stream()
-                    .map_err(reqwest::Error::without_url)
+                    .map_err(|e| e.without_url().context(proxy_error::Upstream2))
                     .inspect_ok(move |b| {
                         traffic.observe(widen(b.len()));
                     });
-                let body = Body::from_stream(stream);
+                let body = monitored_body(health.as_ref(), stream, |_| {
+                    proxy_index_error::Remote2 {
+                        reason: Reason::Body,
+                    }
+                    .build()
+                });
                 return (status, headers, body).into_response();
             }
             Ok(resp) if resp.status() == StatusCode::NOT_FOUND => continue,
@@ -610,7 +665,17 @@ async fn serve_nar(
                 copy_validators(resp.headers(), &mut headers);
                 return (resp.status(), headers).into_response();
             }
-            Ok(_) => return StatusCode::BAD_GATEWAY.into_response(),
+            Ok(resp) => {
+                return read_failure(
+                    health.as_ref(),
+                    &proxy_index_error::Remote2 {
+                        reason: Reason::Upstream {
+                            status: resp.status(),
+                        },
+                    }
+                    .build(),
+                );
+            }
             Err(error) => {
                 diagnostic!("上游请求失败\n{}", render(&error));
                 return StatusCode::BAD_GATEWAY.into_response();
@@ -691,6 +756,7 @@ mod tests {
             "test:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
                 .parse()
                 .unwrap(),
+            None,
         )
     }
 
@@ -989,6 +1055,7 @@ mod tests {
             "test:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
                 .parse()
                 .unwrap(),
+            None,
         );
         let rejected = get_response(&guarded, &format!("/private/{local_hash}.narinfo")).await;
         assert_eq!(rejected.status(), StatusCode::BAD_GATEWAY);

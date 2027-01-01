@@ -24,9 +24,27 @@ use time::UtcDateTime;
 use crate::{
     auth::{BearerChallenge, BearerToken, RegistryCredentials},
     backend::{RegistryEndpoint, ghcr::PACKAGE_SUFFIX},
-    error::{OciError, TokenResponseError},
+    error::{OciError, TokenError, TokenResponseError, TransportError},
     transport::OciTransport,
 };
+
+// 只传递可公开的失败类别和实际状态。原始来源保留在发起请求者的错误链中。
+fn transport_outcome(error: &TransportError) -> FlightOutcome {
+    use TransportError::*;
+    match error {
+        Timeout { .. } => FlightOutcome::Timeout(error.io_kind()),
+        ConnectionFailed { .. } => FlightOutcome::Connection(error.io_kind()),
+        Io { source, .. } => FlightOutcome::Io(source.kind()),
+        HttpStatus { status, .. } | RequestStatus { status, .. } => {
+            FlightOutcome::ExchangeFailed(*status)
+        }
+        LengthOverflow { .. }
+        | RequestBudgetExhausted { .. }
+        | InvalidUri { .. }
+        | ContentLength { .. }
+        | ResponseTooLarge { .. } => FlightOutcome::Failed,
+    }
+}
 
 const MAX_TOKEN_RESPONSE_BYTES: u64 = 1 << 20;
 
@@ -124,6 +142,7 @@ impl TokenManager {
         self.endpoint.authority()
     }
 
+    /// `None` 表示没有可直接使用的最近令牌，认证流程仍可按挑战取得新令牌。
     pub(crate) async fn cached_token(&self) -> Option<BearerToken> {
         self.flights.load_last(self.clock.now())
     }
@@ -252,13 +271,45 @@ impl TokenManager {
                             leader.finish(FlightOutcome::Cancelled);
                         }
                         Err(error) => {
-                            leader.finish(FlightOutcome::Failed);
+                            // 一次交换的所有等待者使用同一传输裁定，不共享令牌、响应正文或认证头。
+                            let outcome = match &error {
+                                OciError::Token {
+                                    source: TokenError::ExchangeFailed { status, .. },
+                                    ..
+                                } => FlightOutcome::ExchangeFailed(*status),
+                                OciError::Transport { source, .. } => transport_outcome(source),
+                                _ => FlightOutcome::Failed,
+                            };
+                            leader.finish(outcome);
                             return Err(error);
                         }
                     }
                 }
                 Waiter(waiter) => match waiter.wait().await {
                     FlightOutcome::Succeeded | FlightOutcome::Cancelled => continue,
+                    FlightOutcome::ExchangeFailed(status) => {
+                        return Err(token_error::ExchangeFailed2 {
+                            realm: challenge.realm().to_string(),
+                            status,
+                        }
+                        .build()
+                        .context(oci_error::Token2));
+                    }
+                    FlightOutcome::Timeout(kind) => {
+                        return Err(token_error::FlightTimeout2 { kind }
+                            .build()
+                            .context(oci_error::Token2));
+                    }
+                    FlightOutcome::Connection(kind) => {
+                        return Err(token_error::FlightConnection2 { kind }
+                            .build()
+                            .context(oci_error::Token2));
+                    }
+                    FlightOutcome::Io(kind) => {
+                        return Err(token_error::FlightIo2 { kind }
+                            .build()
+                            .context(oci_error::Token2));
+                    }
                     FlightOutcome::Failed => {
                         return Err(token_error::FlightFailed2
                             .build()
@@ -361,13 +412,16 @@ mod tests {
     use bytes::Bytes;
     use http::{HeaderMap, StatusCode};
 
-    use super::TokenManager;
+    use super::{OciError, TokenError, TokenManager, TransportError};
+    use crate::error::transport_error;
     use crate::{
         RegistryCredentials,
         auth::BearerChallenge,
         backend::RegistryEndpoint,
         mock::{MockResponse, MockRouterTransport, MockTokenGate},
     };
+    use error2::prelude::*;
+    use std::io::{Error as IoError, ErrorKind};
 
     #[derive(Clone)]
     struct FakeClock {
@@ -537,12 +591,29 @@ mod tests {
 
     #[tokio::test]
     async fn test_token_manager_error_wakes_waiter_and_allows_retry() {
+        for status in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::FORBIDDEN,
+        ] {
+            shared_failure(Some(status)).await;
+        }
+        shared_failure(None).await;
+    }
+
+    async fn shared_failure(status: Option<StatusCode>) {
         let transport = Arc::new(MockRouterTransport::default());
-        transport.add_token_response(MockResponse {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            headers: HeaderMap::new(),
-            body: Bytes::new(),
-        });
+        if let Some(status) = status {
+            transport.add_token_response(MockResponse {
+                status,
+                headers: HeaderMap::new(),
+                body: Bytes::new(),
+            });
+        } else {
+            transport.add_token_error(
+                IoError::from(ErrorKind::ConnectionReset).context(transport_error::Io2),
+            );
+        }
         transport.add_token_response(MockResponse {
             status: StatusCode::OK,
             headers: HeaderMap::new(),
@@ -571,12 +642,32 @@ mod tests {
         tokio::task::yield_now().await;
         gate.release();
 
-        assert!(leader.await.expect("leader task must not panic").is_err());
+        let primary = leader.await.expect("leader task must not panic");
         let waiter_result = tokio::time::timeout(Duration::from_secs(2), waiter)
             .await
             .expect("waiter must be woken by failed flight")
             .expect("waiter task must not panic");
-        assert!(waiter_result.is_err());
+        if let Some(status) = status {
+            for result in [primary, waiter_result] {
+                assert!(matches!(result, Err(OciError::Token {
+                source: TokenError::ExchangeFailed { status: actual, .. }, ..
+            }) if status == actual));
+            }
+        } else {
+            assert!(
+                matches!(primary,Err(OciError::Transport{source: TransportError::Io{source,..},..}) if source.kind()==ErrorKind::ConnectionReset)
+            );
+            assert!(matches!(
+                waiter_result,
+                Err(OciError::Token {
+                    source: TokenError::FlightIo {
+                        kind: ErrorKind::ConnectionReset,
+                        ..
+                    },
+                    ..
+                })
+            ));
+        }
 
         let recovered = token_mgr
             .get_token(&*transport, &test_challenge())

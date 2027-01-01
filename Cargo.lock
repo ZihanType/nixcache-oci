@@ -1069,6 +1069,7 @@ dependencies = [
  "rustix",
  "scc",
  "security-framework",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "strum",

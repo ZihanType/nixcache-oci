@@ -49,9 +49,11 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 #[must_use]
 pub(super) struct ArchiveHash(String);
 impl ArchiveHash {
+    /// `None` 表示文本无法识别为受支持的摘要，调用方按请求类型处理。
     pub(super) fn parse(text: &str) -> Option<Self> {
         nix32(text).map(Self)
     }
+    /// `None` 表示不符合规范的摘要目录名，扫描时不应将其计入缓存。
     pub(super) fn from_directory(text: &str) -> Option<Self> {
         Self::parse(&format!("sha256:{text}")).filter(|hash| hash.0 == text)
     }
@@ -79,6 +81,7 @@ impl std::fmt::Display for LengthMismatch {
 }
 
 impl LengthMismatch {
+    /// `None` 表示实测长度符合预期，无需构造长度冲突。
     fn between(expected: u64, actual: u64) -> Option<Self> {
         (expected != actual).then_some(Self { expected, actual })
     }
@@ -128,14 +131,20 @@ impl PartError {
             Self::Overflow { .. } | Self::Capacity { .. } => Disposition::Integrity,
             Self::Removed { .. } => Disposition::NotFound,
             Self::ConfirmMissing { reason, .. } => match reason {
-                ProxyIndexError::Integrity { .. } => Disposition::Integrity,
+                ProxyIndexError::Integrity { .. } | ProxyIndexError::Narinfo { .. } => {
+                    Disposition::Integrity
+                }
                 ProxyIndexError::Isolated { .. }
+                | ProxyIndexError::Remote { .. }
                 | ProxyIndexError::Unavailable { .. }
                 | ProxyIndexError::Archive { .. } => Disposition::Unavailable,
             },
             Self::PrivateRequest { source: error, .. } => match ProxyIndexError::from_read(error) {
-                ProxyIndexError::Integrity { .. } => Disposition::Integrity,
+                ProxyIndexError::Integrity { .. } | ProxyIndexError::Narinfo { .. } => {
+                    Disposition::Integrity
+                }
                 ProxyIndexError::Isolated { .. }
+                | ProxyIndexError::Remote { .. }
                 | ProxyIndexError::Unavailable { .. }
                 | ProxyIndexError::Archive { .. } => {
                     Disposition::Retry(proxy_index_error::Unavailable2.build())
@@ -145,11 +154,12 @@ impl PartError {
             Self::PrivateBody { source: error, .. } => {
                 Disposition::Retry(ProxyIndexError::from_read(error))
             }
+            // 传输提前结束允许单段重读。范围、总长和超出请求的字节已经与冻结值冲突。
+            Self::PartialHeaders { .. } | Self::TotalChanged { .. } => Disposition::Integrity,
+            Self::PartLength { source, .. } if !source.is_short() => Disposition::Integrity,
             Self::OfficialRequest { .. }
             | Self::OfficialBody { .. }
             | Self::Status { .. }
-            | Self::PartialHeaders { .. }
-            | Self::TotalChanged { .. }
             | Self::PartLength { .. } => {
                 Disposition::Retry(proxy_index_error::Unavailable2.build())
             }
@@ -1167,6 +1177,20 @@ mod tests {
 
     #[tokio::test]
     async fn distinguishes_changed_total_bad_headers_and_wrong_body_length() {
+        for (range, bytes) in [
+            ("bytes 0-2/4", b"abc".as_slice()),
+            ("bytes 1-3/4", b"abc"),
+            ("bytes 0-2/3", b"abcd"),
+        ] {
+            assert!(matches!(
+                invalid_part(range, bytes).await.disposition(),
+                Disposition::Integrity
+            ));
+        }
+        assert!(matches!(
+            invalid_part("bytes 0-2/3", b"ab").await.disposition(),
+            Disposition::Retry(_)
+        ));
         assert!(matches!(
             invalid_part("bytes 0-2/4", b"abc").await,
             PartError::TotalChanged {

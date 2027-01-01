@@ -253,6 +253,7 @@ async fn run() -> Result<(), AppError> {
         } => metrics::run(&directory, expected.as_deref(), &output, ctx, repo)
             .context(app_error::Build2)?,
 
+        Commands::ProxyStatus(args) => args.run().context(app_error::Proxy2)?,
         Commands::Proxy(args) => {
             #[cfg(unix)]
             let upload = args.build_targets.as_ref().map(|_| ticket::<Upload>());

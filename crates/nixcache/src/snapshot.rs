@@ -210,7 +210,7 @@ impl Diagnostic {
         } = error
         {
             return Self::Archives {
-                evidence: evidence.clone(),
+                evidence: evidence.as_ref().clone(),
                 recovery: Some(RecoveryDetail {
                     category: source.as_ref().into(),
                     causes: Causes::capture(source),
@@ -414,9 +414,7 @@ impl Snapshot {
             partial_platforms: partial,
             failed,
             peak_bytes,
-            archives: downloads
-                .count()
-                .context(workflow_error::StatisticsOverflow2)?,
+            archives: downloads.count().attach()?,
             private_paths: entries.len(),
             changed: changed.len(),
             private_count: selection.archive_count(),

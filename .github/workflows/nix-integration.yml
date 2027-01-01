@@ -15,6 +15,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@v32
+      - uses: dtolnay/rust-toolchain@stable
       - name: 检查无外部输入的 Flake 和临时代理命令
         run: |
           nix flake check --no-build "path:."
@@ -28,6 +29,7 @@ jobs:
           bash "$script" --help > "$RUNNER_TEMP/temporary-help"
           grep -q exec-temporary "$RUNNER_TEMP/temporary-help"
           shellcheck nix/*.sh
+          cargo build --locked -p nixcache
           python3 nix/tests/cache-control.py
       - name: 在独立 daemon 验证本机代理访问和构建限制
         run: python3 nix/tests/cache-daemon.py

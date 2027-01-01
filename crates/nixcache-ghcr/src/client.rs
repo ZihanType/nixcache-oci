@@ -77,6 +77,7 @@ impl OciClient<ReqwestTransport> {
         Self::with_reqwest_transport(registry, repo, credentials, false, transport, config).attach()
     }
 
+    /// `None` 表示传输未启用请求预算，不需要扣减剩余次数。
     pub fn remaining_requests(&self) -> Option<usize> {
         self.transport.remaining_requests()
     }
@@ -140,10 +141,8 @@ impl<T: OciTransport + Clone> OciClient<T> {
     /// 本地测试的 OCI 请求不能连到真实的 GitHub Packages。
     pub fn github(&self) -> Result<GitHubPackagesClient<T>, OciError> {
         #[cfg(feature = "test-ghcr")]
-        if let Some(port) = self
-            .authority()
-            .strip_prefix("127.0.0.1:")
-            .and_then(|s| s.parse::<u16>().ok())
+        if let Some(text) = self.authority().strip_prefix("127.0.0.1:")
+            && let Ok(port) = text.parse::<u16>()
         {
             return Ok(GitHubPackagesClient::new(
                 self.transport.clone(),
@@ -188,6 +187,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
         self.token_manager.repo()
     }
 
+    /// `None` 表示传输未提供缓存统计，不应把未启用记作零命中。
     pub fn metadata_cache_stats(&self) -> Option<MetadataCacheStats> {
         self.transport.metadata_cache_stats()
     }

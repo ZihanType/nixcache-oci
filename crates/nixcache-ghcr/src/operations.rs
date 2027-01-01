@@ -16,6 +16,12 @@ use serde_json::to_vec;
 use sha2::{Digest, Sha256};
 use tokio::time::sleep;
 
+/// `None` 表示系统时间早于纪元，观测记录省略时间戳但仍记录独立计时的耗时。
+fn timestamp() -> Option<u128> {
+    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    Some(elapsed.as_millis())
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
 enum RequestKind {
@@ -89,10 +95,7 @@ impl Operations {
             (RequestKind::Write, None)
         };
         let key = resource.map(|s| URL_SAFE_NO_PAD.encode(Sha256::digest(s.as_bytes())));
-        let started = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .map(|t| t.as_millis());
+        let started = timestamp();
         let clock = Instant::now();
         let result = client.execute(request).await;
         let status = result.as_ref().ok().map(|r| r.status().as_u16());
@@ -109,10 +112,7 @@ impl Operations {
 
     // 只有真正等待后才计入退避，区分重试和等待已提交标签可见等其他显式等待。
     pub(super) async fn pause(&self, delay: Duration, retry: bool) {
-        let at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .map(|t| t.as_millis());
+        let at = timestamp();
         let clock = Instant::now();
         sleep(delay).await;
         if let Some(file) = &self.0 {

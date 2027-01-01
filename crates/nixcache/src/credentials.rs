@@ -5,7 +5,13 @@ use error2::prelude::*;
 use std::{io, result};
 
 #[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
-use security_framework::base::Error as SecurityError;
+use {
+    security_framework::{
+        base::Error as SecurityError,
+        passwords::{delete_generic_password, get_generic_password, set_generic_password},
+    },
+    security_framework_sys::base::errSecItemNotFound,
+};
 
 #[cfg(any(target_os = "macos", feature = "test-ghcr"))]
 use std::sync::Mutex;
@@ -16,12 +22,7 @@ use crate::fixtures;
 #[cfg(any(not(target_os = "macos"), feature = "test-ghcr"))]
 use std::{
     io::Write,
-    process::{Command, Stdio},
-};
-
-#[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
-use security_framework::passwords::{
-    delete_generic_password, get_generic_password, set_generic_password,
+    process::{Command, ExitStatus, Stdio},
 };
 
 use nixcache_ghcr::CredentialsError;
@@ -37,6 +38,11 @@ static ACCESS: Mutex<()> = Mutex::new(());
 #[derive(Debug, Error2)]
 #[error2(module, vis(pub))]
 pub enum CredentialError {
+    #[error2(display("凭据操作同时出现两个错误，{first}，{source}"))]
+    Both {
+        first: Box<CredentialError>,
+        source: Box<CredentialError>,
+    },
     #[error2(display("保存的 GHCR 凭据编码无效"))]
     Encoding {
         source: std::str::Utf8Error,
@@ -70,14 +76,23 @@ pub enum CredentialError {
     #[error2(display("无法打开凭据输入管道"))]
     MissingPipe { backtrace: Backtrace },
     #[cfg(any(not(target_os = "macos"), feature = "test-ghcr"))]
-    #[error2(display("凭据写入失败"))]
-    Save { backtrace: Backtrace },
+    #[error2(display("凭据写入失败，{status}"))]
+    Save {
+        status: ExitStatus,
+        backtrace: Backtrace,
+    },
     #[cfg(any(not(target_os = "macos"), feature = "test-ghcr"))]
-    #[error2(display("无法访问系统凭据库或凭据尚未保存"))]
-    Lookup { backtrace: Backtrace },
+    #[error2(display("无法访问系统凭据库或凭据尚未保存，{status}"))]
+    Lookup {
+        status: ExitStatus,
+        backtrace: Backtrace,
+    },
     #[cfg(any(not(target_os = "macos"), feature = "test-ghcr"))]
-    #[error2(display("凭据删除失败"))]
-    Delete { backtrace: Backtrace },
+    #[error2(display("凭据删除失败，{status}"))]
+    Delete {
+        status: ExitStatus,
+        backtrace: Backtrace,
+    },
     #[cfg(any(target_os = "macos", feature = "test-ghcr"))]
     #[error2(display("无法确认已禁止钥匙串交互"))]
     InteractionEnabled { backtrace: Backtrace },
@@ -142,7 +157,16 @@ pub(crate) fn delete(service: &str, account: &str) -> Result<()> {
     let _access = ACCESS
         .lock()
         .map_err(|_| credential_error::AccessLock2.build())?;
-    delete_generic_password(service, account).context(credential_error::Security2)
+    deletion(delete_generic_password(service, account)).attach()
+}
+
+#[cfg(all(target_os = "macos", not(feature = "test-ghcr")))]
+fn deletion(result: result::Result<(), SecurityError>) -> Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.code() == errSecItemNotFound => Ok(()),
+        Err(error) => Err(error.context(credential_error::Security2)),
+    }
 }
 
 #[cfg(feature = "test-ghcr")]
@@ -174,19 +198,26 @@ pub(crate) fn save(service: &str, account: &str, value: &[u8]) -> Result<()> {
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .context(credential_error::Io2)?;
     let result = child
         .stdin
         .take()
         .context(credential_error::MissingPipe2)?
-        .write_all(value);
-    let status = child.wait().context(credential_error::Io2)?;
-    result.context(credential_error::Io2)?;
-    if !status.success() {
-        return credential_error::Save2.fail();
-    }
-    Ok(())
+        .write_all(value)
+        .context(credential_error::Io2);
+    let finished = child
+        .wait()
+        .context(credential_error::Io2)
+        .and_then(|status| {
+            if status.success() {
+                Ok(())
+            } else {
+                credential_error::Save2 { status }.fail()
+            }
+        });
+    combine(result, finished).attach()
 }
 
 #[cfg(any(not(target_os = "macos"), feature = "test-ghcr"))]
@@ -194,25 +225,49 @@ pub(crate) fn load(service: &str, account: &str) -> Result<Zeroizing<Vec<u8>>> {
     let output = vault()
         .attach()?
         .args(["lookup", "service", service, "account", account])
+        .stderr(Stdio::null())
         .output()
         .context(credential_error::Io2)?;
     let bytes = Zeroizing::new(output.stdout);
     if !output.status.success() {
-        return credential_error::Lookup2.fail();
+        return credential_error::Lookup2 {
+            status: output.status,
+        }
+        .fail();
     }
     Ok(bytes)
 }
 
 #[cfg(any(not(target_os = "macos"), feature = "test-ghcr"))]
 pub(crate) fn delete(service: &str, account: &str) -> Result<()> {
-    if !vault()
+    let status = vault()
         .attach()?
         .args(["clear", "service", service, "account", account])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
-        .context(credential_error::Io2)?
-        .success()
-    {
-        return credential_error::Delete2.fail();
+        .context(credential_error::Io2)?;
+    if !status.success() {
+        return credential_error::Delete2 { status }.fail();
     }
     Ok(())
+}
+
+fn combine<T>(value: Result<T>, cleanup: Result<()>) -> Result<T> {
+    match (value, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error.attach()),
+        (Err(first), Err(second)) => Err(second.context(credential_error::Both2 {
+            first: Box::new(first),
+        })),
+    }
+}
+
+#[cfg(all(test, target_os = "macos", not(feature = "test-ghcr")))]
+#[test]
+fn only_confirmed_absence_completes_a_repeated_deletion() {
+    use security_framework_sys::base::errSecAuthFailed;
+    assert!(deletion(Err(SecurityError::from_code(errSecItemNotFound))).is_ok());
+    assert!(deletion(Err(SecurityError::from_code(errSecAuthFailed))).is_err());
 }

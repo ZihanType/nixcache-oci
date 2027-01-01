@@ -87,6 +87,7 @@ impl<'a> ManifestReference<'a> {
         }
     }
 
+    /// `None` 表示引用采用可变标签，必须从远端响应确定摘要。
     pub(crate) fn digest(self) -> Option<&'a ContentDigest> {
         match self {
             Self::Tag(_) => None,

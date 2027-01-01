@@ -2,11 +2,10 @@
 use super::error::partial_error;
 use crate::credentials::credential_error;
 use crate::server::error::proxy_error;
-use crate::server::error::proxy_index_error;
 use crate::server::error::session_error;
 use error2::prelude::*;
 use nixcache_core::Repository;
-use nixcache_core::local_notice;
+use nixcache_core::{diagnostic, local_notice};
 use std::{
     env, fs,
     io::{self, IsTerminal, Write},
@@ -159,14 +158,10 @@ impl Secrets {
 pub(super) async fn check_package(
     oci: &OciClient<ReqwestTransport>,
 ) -> Result<(), ProxyIndexError> {
-    check_private_package(oci).await.attach().map_err(|error| {
-        match ProxyIndexError::from_project(&error) {
-            ProxyIndexError::Integrity { .. } => proxy_index_error::Integrity2.build(),
-            ProxyIndexError::Isolated { .. }
-            | ProxyIndexError::Archive { .. }
-            | ProxyIndexError::Unavailable { .. } => proxy_index_error::Archive2.build(),
-        }
-    })
+    check_private_package(oci)
+        .await
+        .attach()
+        .map_err(|error| ProxyIndexError::from_project(&error))
 }
 
 pub(super) fn prompt_token() -> Result<Secrets, ProxyError> {
@@ -185,16 +180,27 @@ pub(super) fn from_pipe() -> Result<Secrets, ProxyError> {
     Secrets::parse(Zeroizing::new(line.trim().to_owned())).attach()
 }
 
-fn invalidate(index: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(index)? {
-        let entry = entry?;
+fn invalidate(index: &Path) -> Result<(), ProxyError> {
+    let mut failures = Vec::new();
+    for entry in fs::read_dir(index).context(proxy_error::Revoke2)? {
+        let entry = match entry.context(proxy_error::Revoke2) {
+            Ok(entry) => entry,
+            Err(error) => {
+                failures.push(error);
+                continue;
+            }
+        };
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("local-") && name.ends_with(".netrc") {
-            fs::remove_file(entry.path())?;
+        if name.starts_with("local-")
+            && name.ends_with(".netrc")
+            && let Err(error) = fs::remove_file(entry.path())
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            failures.push(error.context(proxy_error::Revoke2));
         }
     }
-    Ok(())
+    Failures::check(failures).attach()
 }
 
 // 注销的三个步骤都要执行。残片锁或目录错误不能掩盖凭据仍然有效的风险。
@@ -236,7 +242,7 @@ pub async fn authenticate(args: AuthArgs, ctx: &Inputs) -> Result<(), ProxyError
             Ok(index) => index,
             Err(error) => return logout_result([deleted, Err(error)]).attach(),
         };
-        let revoked = invalidate(&index).context(proxy_error::Revoke2);
+        let revoked = invalidate(&index).attach();
         let cleared = clear_after_logout(&index).await.attach();
         logout_result([deleted, revoked, cleared]).attach()?;
         local_notice!("已注销本机读取凭据并清理残片，未撤销远端 GitHub PAT");
@@ -258,13 +264,22 @@ pub async fn authenticate(args: AuthArgs, ctx: &Inputs) -> Result<(), ProxyError
     if login {
         credentials::save(GHCR, &repo, secrets.pat.as_bytes())
             .context(proxy_error::Credentials2)?;
-        let saved = credentials::load(GHCR, &repo).context(proxy_error::VerifySaved2)?;
-        if saved.trim_ascii() != secrets.pat.as_bytes() {
-            return proxy_error::ReadBack2.fail();
-        }
-        invalidate(&index_dir).context(proxy_error::Revoke2)?;
+        // 写入成功即失效旧会话。回读检查无论成败都不能跳过撤销。
+        let revoked = invalidate(&index_dir).attach();
+        let verified = match credentials::load(GHCR, &repo).context(proxy_error::VerifySaved2) {
+            Ok(saved) if saved.trim_ascii() == secrets.pat.as_bytes() => Ok(()),
+            Ok(_) => proxy_error::ReadBack2.fail(),
+            Err(error) => Err(error),
+        };
+        Failures::check(
+            [revoked, verified]
+                .into_iter()
+                .filter_map(Result::err)
+                .collect(),
+        )
+        .attach()?;
     }
-    local_notice!("{repo} 的元数据和 GHCR 归档均可读");
+    local_notice!("已核实 {repo} 的私有包和生产索引");
     Ok(())
 }
 
@@ -305,7 +320,14 @@ impl Session {
                 .headers()
                 .get(AUTHORIZATION)
                 .is_some_and(|v| v.as_bytes() == header.as_bytes())
-                && path.metadata().is_ok_and(|meta| meta.ino() == ino);
+                && match path.symlink_metadata() {
+                    Ok(meta) => meta.is_file() && meta.ino() == ino,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                    Err(error) => {
+                        diagnostic!("无法核实本地代理会话文件，{error}");
+                        false
+                    }
+                };
             async move {
                 if valid {
                     next.run(request).await
@@ -320,26 +342,42 @@ impl Session {
         }))
     }
 
-    pub(super) async fn revoked(&self) {
-        while self
-            .path
-            .metadata()
-            .is_ok_and(|meta| meta.ino() == self.ino)
-        {
-            // 注销后及时中止尚在传输的响应。
-            sleep(Duration::from_millis(200)).await;
+    pub(super) async fn revoked(&self) -> Result<(), ProxyError> {
+        loop {
+            match self.path.symlink_metadata() {
+                Ok(meta) if meta.is_file() && meta.ino() == self.ino => {
+                    sleep(Duration::from_millis(200)).await
+                }
+                Ok(_) => {
+                    return Err(session_error::Replaced2
+                        .build()
+                        .context(proxy_error::SessionFile2));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => {
+                    return Err(error
+                        .context(session_error::Io2)
+                        .context(proxy_error::SessionFile2));
+                }
+            }
         }
+    }
+
+    fn cleanup(&self) -> io::Result<()> {
+        let meta = self.path.symlink_metadata()?;
+        if meta.is_file() && meta.ino() == self.ino {
+            fs::remove_file(&self.path)?;
+        }
+        Ok(())
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if self
-            .path
-            .metadata()
-            .is_ok_and(|meta| meta.ino() == self.ino)
+        if let Err(error) = self.cleanup()
+            && error.kind() != io::ErrorKind::NotFound
         {
-            let _ = fs::remove_file(&self.path);
+            diagnostic!("无法清理本地代理会话文件，{error}");
         }
     }
 }
@@ -351,6 +389,36 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[test]
+    fn one_invalid_session_cannot_prevent_revoking_others() {
+        let dir = tempdir().unwrap();
+        for i in 0..2 {
+            fs::create_dir(dir.path().join(format!("local-bad{i}.netrc"))).unwrap();
+        }
+        for i in 0..6 {
+            fs::write(dir.path().join(format!("local-{i}.netrc")), b"").unwrap();
+        }
+        let error = invalidate(dir.path()).unwrap_err();
+        assert!(matches!(error, ProxyError::Multiple { value, .. } if value.iter().count() == 2));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn replaced_session_is_not_removed_by_the_old_process() {
+        let dir = tempdir().unwrap();
+        let prior = Session::open(dir.path(), 37515).unwrap();
+        let new = Session::open(dir.path(), 37515).unwrap();
+        assert!(matches!(
+            prior.revoked().await,
+            Err(ProxyError::SessionFile {
+                source: SessionError::Replaced { .. },
+                ..
+            })
+        ));
+        drop(prior);
+        assert!(new.path.exists());
+    }
 
     #[test]
     fn logout_reports_every_failure() {
@@ -390,6 +458,6 @@ mod tests {
         assert_eq!(query(&session.header).await.unwrap().status(), 200);
         invalidate(dir.path()).unwrap();
         assert_eq!(query(&session.header).await.unwrap().status(), 401);
-        session.revoked().await;
+        session.revoked().await.unwrap();
     }
 }

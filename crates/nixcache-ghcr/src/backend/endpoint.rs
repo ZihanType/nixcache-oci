@@ -26,11 +26,11 @@ impl RegistryEndpoint {
             });
         }
         #[cfg(feature = "test-ghcr")]
-        if let Some(port) = input
+        if let Some(text) = input
             .strip_prefix("http://")
             .unwrap_or(input)
             .strip_prefix("127.0.0.1:")
-            .and_then(|s| s.parse::<u16>().ok())
+            && let Ok(port) = text.parse::<u16>()
             && port != 0
         {
             let authority = format!("127.0.0.1:{port}");

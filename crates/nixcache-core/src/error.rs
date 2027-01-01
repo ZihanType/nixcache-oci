@@ -34,19 +34,19 @@ pub enum TypeError {
         source: ParseIntError,
         backtrace: Backtrace,
     },
-    #[error2(display("派生路径未以 .drv 结尾：{value}"))]
+    #[error2(display("派生路径未以 .drv 结尾"))]
     InvalidDeriver { value: String, backtrace: Backtrace },
     #[error2(display("内容寻址标记无效"))]
     InvalidCa { backtrace: Backtrace },
     #[error2(display("无效的分片编号：{value}"))]
     InvalidShardId { value: u16, backtrace: Backtrace },
-    #[error2(display("不支持压缩方式 {value}"))]
+    #[error2(display("不支持的压缩方式"))]
     InvalidCompression { value: String, backtrace: Backtrace },
 
     #[error2(display("StoreHash length mismatch: expected 32 base32 chars, found {actual}"))]
     StoreHashInvalidLength { actual: usize, backtrace: Backtrace },
 
-    #[error2(display("Invalid Nix base32 character '{char}' at index {index}"))]
+    #[error2(display("Nix base32 第 {index} 位字符无效"))]
     StoreHashInvalidChar {
         char: char,
         index: usize,
@@ -72,7 +72,7 @@ pub enum TypeError {
         backtrace: Backtrace,
     },
 
-    #[error2(display("Unsupported Nix hash algorithm '{algorithm}'; only sha256 is accepted"))]
+    #[error2(display("Nix 散列仅支持 sha256"))]
     NixHashInvalidAlgorithm {
         algorithm: String,
         backtrace: Backtrace,
@@ -85,17 +85,17 @@ pub enum TypeError {
         backtrace: Backtrace,
     },
 
-    #[error2(display("Invalid Nix hash character '{char}' at index {index}"))]
+    #[error2(display("Nix 散列第 {index} 位字符无效"))]
     NixHashInvalidChar {
         char: char,
         index: usize,
         backtrace: Backtrace,
     },
 
-    #[error2(display("Invalid StorePath format: '{raw}'"))]
+    #[error2(display("StorePath 格式无效"))]
     InvalidStorePathFormat { raw: String, backtrace: Backtrace },
 
-    #[error2(display("Invalid NAR basename: '{raw}'"))]
+    #[error2(display("NAR 文件名无效"))]
     InvalidNarBasename { raw: String, backtrace: Backtrace },
 
     #[error2(display("Unsupported system architecture identifier: '{raw}'"))]
@@ -151,24 +151,25 @@ pub enum SizeField {
 
 #[derive(Error2, Debug, Clone, PartialEq, Eq)]
 #[error2(module, vis(pub))]
+/// 上游可能返回未受信的路径和地址。所有变体及其来源只展现安全字段，保留原始传播位置。
 pub enum NarInfoParseError {
-    #[error2(display("Missing mandatory narinfo field: '{field}'"))]
+    #[error2(display("缺少必填字段 {field}"))]
     MissingRequiredField {
         field: NarInfoField,
         backtrace: Backtrace,
     },
 
-    #[error2(display("Failed to parse integer field '{field}': {source}"))]
+    #[error2(display("字段 {field} 的数值无效，{source}"))]
     InvalidNumber {
         field: SizeField,
         source: ParseIntError,
         backtrace: Backtrace,
     },
 
-    #[error2(display("Invalid URL or NAR basename: '{value}'"))]
+    #[error2(display("归档地址或文件名无效"))]
     InvalidUrl { value: String, backtrace: Backtrace },
 
-    #[error2(display("Deriver 无效：{value}"))]
+    #[error2(display("Deriver 无效"))]
     InvalidDeriver { value: String, backtrace: Backtrace },
 
     #[error2(display("narinfo 元数据无效：{source}"))]
@@ -200,7 +201,7 @@ pub enum NarInfoParseError {
         backtrace: Backtrace,
     },
 
-    #[error2(display("Malformed narinfo line: '{value}'"))]
+    #[error2(display("行格式无效"))]
     MalformedLine { value: String, backtrace: Backtrace },
 
     #[error2(display("NarInfo content is empty or contains no valid key-value pairs"))]

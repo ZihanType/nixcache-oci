@@ -6,6 +6,7 @@ use super::OciClient;
 use crate::{ContentDigest, transport::OciTransport};
 
 impl<T: OciTransport + Clone> OciClient<T> {
+    /// `None` 表示没有通过摘要和大小校验的本地副本，调用方必须读取远端。
     pub(super) async fn cached_metadata(
         &self,
         key: &str,

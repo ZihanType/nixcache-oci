@@ -1,7 +1,7 @@
 //! 只准备不可变候选。生产入口和账本由汇总各平台回执的独立作业提交。
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use error2::prelude::*;
@@ -87,7 +87,7 @@ pub(super) struct Uploader {
     archives: ArchiveCache,
     index: Arc<LiveIndex>,
     oci: Access<Upload>,
-    official: Option<Client>,
+    official: OnceLock<Result<Client, LookupError>>,
     signer: PathSigner,
     pub(super) system: SystemArch,
     pub(super) repo: Repository,
@@ -169,7 +169,7 @@ impl Uploader {
             archives: ArchiveCache::default(),
             index,
             oci,
-            official: official::dependency_client(),
+            official: OnceLock::new(),
             signer,
             system,
             origin,
@@ -238,19 +238,36 @@ impl Uploader {
         } else if let Some(Evidence::Official(proof)) = evidence {
             Some(proof)
         } else if role == Role::Selected {
-            official::evidence(item, &self.index.key).await
-        } else if let Some(proof) = official::local(item, &expected) {
+            match official::evidence(item, &self.index.key).await.attach() {
+                Ok(evidence) => evidence,
+                Err(error) => {
+                    // 登记目标可由本机直接签署并上传，失败的免传查询仍交付给本次构建。
+                    self.failures.record(
+                        phase,
+                        0,
+                        Decision::Fallback,
+                        Cause::official(&error),
+                        &item.path,
+                    );
+                    None
+                }
+            }
+        } else if let Some(proof) = official::local(item, &expected)
+            .context(lookup_error::InvalidProof2)
+            .map_err(|error| refuse(Cause::official(&error)))?
+        {
             Some(proof)
         } else if role == Role::Sibling && official::claims_official(item) {
-            return Err(refuse(Cause::official(lookup_error::Signature2.build())));
+            return Err(refuse(Cause::official(&lookup_error::Signature2.build())));
         } else if matches!(phase, ExportPhase::Final) {
             if item.is_ignored() {
                 return Err(reject(ServerCause::IgnoredDerivation));
             }
             let client = self
                 .official
+                .get_or_init(official::dependency_client)
                 .as_ref()
-                .ok_or_else(|| reject(ServerCause::OfficialClient))?;
+                .map_err(|error| refuse(Cause::official(error)))?;
             match official::required(client, &hash).await.attach() {
                 Ok(proof) => {
                     queried = true;
@@ -261,7 +278,7 @@ impl Uploader {
                     status: StatusCode::NOT_FOUND,
                     ..
                 }) if role == Role::Sibling => None,
-                Err(error) => return Err(refuse(Cause::official(error))),
+                Err(error) => return Err(refuse(Cause::official(&error))),
             }
         } else {
             return Err(reject(ServerCause::Unproven));

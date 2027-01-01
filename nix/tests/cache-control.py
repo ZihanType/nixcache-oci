@@ -7,6 +7,7 @@ import pty
 import select
 import shutil
 import signal
+import sys
 import subprocess
 import tempfile
 import termios
@@ -27,6 +28,11 @@ prefix, _, patch = RELEASE.rpartition(".")
 OTHER_RELEASE = f"{prefix}.{int(patch) + 1}"
 REVISION = "c" * 40
 ASSET = f"https://github.com/ZihanType/nixcache-oci/releases/download/bin-{REVISION}/nixcache-x86_64-linux"
+
+
+STATUS_TOOL = str(Path(sys.argv.pop(1)).resolve()) if len(sys.argv) > 1 else str(
+    Path(json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version=1"]))["target_directory"]) / "debug/nixcache"
+)
 
 
 class CacheControl(unittest.TestCase):
@@ -56,6 +62,7 @@ class CacheControl(unittest.TestCase):
             "NIX_USER_CONF_FILES": "/dev/null",
             "NIX_PATH": f"nixcache-manifest={self.profile}",
             "LOG": str(self.root / "log"),
+            "STATUS_TOOL": STATUS_TOOL,
             "REAL": subprocess.check_output(["bash", NATIVE], text=True).strip(),
             # 继承的业务变量和路径均不能替代本次显式输入。
             "NIXCACHE_REPO": "unrelated/target",
@@ -69,6 +76,7 @@ class CacheControl(unittest.TestCase):
         self.netrc.parent.mkdir(parents=True)
         self.netrc.write_text("local")
         (self.bin / "nix-store").symlink_to(shutil.which("nix-store"))
+        self.program("fixture", 'exec "$STATUS_TOOL" "$@"')
         self.program("sudo", 'echo elevated >>"$LOG"; exec "$@"')
         self.program(
             "curl",
@@ -79,13 +87,13 @@ case $* in
   *public-key*) echo "${KEY:-public-key}" ;;
   *_status*)
     if [[ -n ${SNAPSHOT:-} ]]; then
-      printf '{"remote_connected":true,"snapshot_digest":"%s"}' "$SNAPSHOT"
+      printf '{"integrity_error":false,"remote_connected":true,"snapshot_digest":"%s"}' "$SNAPSHOT"
     elif [[ -e "$LOG.corrupt" ]]; then
       echo '{"remote_connected":false,"integrity_error":true}'
     elif [[ -e "$LOG.lost" || -e "$LOG.metadata" ]]; then
-      echo '{"remote_connected":false}'
+      echo '{"integrity_error":false,"remote_connected":false,"failure":{"phase":"Read","reason":{"Registry":{"status":403}}}}'
     else
-      echo '{"remote_connected":true}'
+      echo '{"integrity_error":false,"remote_connected":true}'
     fi ;;
   *_refresh*)
     if [[ -n ${REJECT_FIRST:-} && ! -e "$LOG.rejected" ]]; then
@@ -547,6 +555,7 @@ exit 17
         program = self.program(
             "fixture",
             """
+if [[ $1 == proxy-status ]]; then exec "$STATUS_TOOL" "$@"; fi
 if [[ $1 == --version ]]; then echo "nixcache @release@"; exit; fi
 [[ $NIXCACHE_PUBLIC_KEY == unrelated-key ]]
 [[ $* == *'--repo other/repo --public-key public-key'* ]]
@@ -707,6 +716,15 @@ exec sleep 20
             self.assertNotIn("请输入", p.stderr)
             self.assertNotIn("输入 r 重试", p.stderr)
             self.assertEqual(log.count("fixture proxy"), int("stored" in flags))
+
+    def test_interactive_success_warns_without_replay(self):
+        program = self.program("ended", 'touch "$LOG.lost"; echo executed >> "$LOG"')
+        p, log = self.execute("--", program)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("HTTP 403", p.stderr)
+        self.assertIn("不会重放", p.stderr)
+        self.assertEqual(log.count("executed"), 1)
+        self.assertEqual(log.count("/_refresh"), 1)
 
     def test_non_interactive_does_not_accept_success_after_proxy_failure(self):
         program = self.program("ended", 'touch "$LOG.lost"')

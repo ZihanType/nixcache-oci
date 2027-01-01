@@ -1,17 +1,18 @@
 //! 个人代理按调用、构建代理按整轮保留读取故障，防止并行请求的成功掩盖失败。
+use super::journal::Journal;
 use crate::nix::diagnostic::{Decision, Stage};
 use crate::server::ServerCause;
+use arc_swap::ArcSwapOption;
 use error2::prelude::*;
 use nixcache_core::PublicKey;
+use serde::{Deserialize, Serialize};
 use std::{
     error::Error,
     io::{self, ErrorKind},
     iter,
-    sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
-    },
+    sync::Arc,
 };
+use std::{fmt, panic::Location};
 
 use axum::{
     Extension, Router,
@@ -35,15 +36,86 @@ use crate::nix::{
 };
 
 // 只允许显式刷新成功后恢复。校验错误优先于普通断连，不能转为回源提示。
-const HEALTHY: u8 = 0;
-const UNAVAILABLE: u8 = 1;
-const CORRUPT: u8 = 2;
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, strum::Display)]
+pub enum Reason {
+    #[strum(to_string = "GHCR 返回 HTTP {status}")]
+    Registry {
+        #[serde(with = "status_code")]
+        status: StatusCode,
+    },
+    #[strum(to_string = "上游返回 HTTP {status}")]
+    Upstream {
+        #[serde(with = "status_code")]
+        status: StatusCode,
+    },
+    #[strum(to_string = "读取响应正文失败")]
+    Body,
+    #[strum(to_string = "上游未返回请求的字节范围")]
+    Range,
+    #[strum(to_string = "远端连接失败")]
+    Connection,
+    #[strum(to_string = "远端请求超时")]
+    Timeout,
+    #[strum(to_string = "缓存完整性校验失败")]
+    Integrity,
+    #[strum(to_string = "narinfo 校验失败")]
+    Narinfo,
+    #[strum(to_string = "缓存路径已隔离")]
+    Isolated,
+    #[strum(to_string = "无法核实 GHCR 读取权限")]
+    Archive,
+    #[strum(to_string = "缓存服务不可用")]
+    Unavailable,
+}
+
+mod status_code {
+    use super::StatusCode;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    pub(super) fn serialize<S: Serializer>(
+        status: &StatusCode,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u16(status.as_u16())
+    }
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        decoder: D,
+    ) -> Result<StatusCode, D::Error> {
+        StatusCode::from_u16(u16::deserialize(decoder)?).map_err(D::Error::custom)
+    }
+}
+
+impl Reason {
+    pub(super) fn integrity(self) -> bool {
+        matches!(self, Self::Integrity | Self::Narinfo | Self::Range)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, strum::Display)]
+pub(super) enum Phase {
+    #[strum(to_string = "刷新索引")]
+    Refresh,
+    #[strum(to_string = "读取缓存")]
+    Read,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(super) struct Failure {
+    pub(super) phase: Phase,
+    pub(super) reason: Reason,
+}
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}失败，{}", self.phase, self.reason)
+    }
+}
 
 #[derive(Clone, Default)]
 pub(super) struct ReadHealth {
     // 构建代理的并发读取、后台导出与收尾共用一份私有诊断，个人代理不收集。
     pub(super) failures: Option<Arc<Failures>>,
-    fault: Arc<AtomicU8>,
+    fault: Arc<ArcSwapOption<Failure>>,
+    journal: Option<Arc<Journal>>,
+    run: Option<Arc<str>>,
     private_key: Option<Arc<PublicKey>>,
     scoped: bool,
 }
@@ -51,6 +123,19 @@ pub(super) struct ReadHealth {
 // 每条命令独占一个地址前缀。只共享数据缓存与下载名额，不共享故障。
 #[derive(Clone, Default)]
 struct Runs(Arc<HashMap<String, ReadHealth>>);
+
+impl ProxyIndexError {
+    pub(super) fn reason(&self) -> Reason {
+        match self {
+            Self::Remote { reason, .. } => *reason,
+            Self::Integrity { .. } => Reason::Integrity,
+            Self::Narinfo { .. } => Reason::Narinfo,
+            Self::Archive { .. } => Reason::Archive,
+            Self::Isolated { .. } => Reason::Isolated,
+            Self::Unavailable { .. } => Reason::Unavailable,
+        }
+    }
+}
 
 impl ReadHealth {
     // 本轮代理的所有读取共用一份状态，不允许通过手动刷新或其他地址前缀重置。
@@ -73,40 +158,71 @@ impl ReadHealth {
             .layer(Extension(self.clone()))
     }
 
-    pub(super) fn monitor(router: Router, key: PublicKey) -> Router {
+    pub(super) fn monitor(router: Router, key: PublicKey, journal: Option<Arc<Journal>>) -> Router {
         Router::new()
             .fallback_service(router)
             .layer(middleware::from_fn(observe))
             .layer(Extension(Runs::default()))
             .layer(Extension(Self {
                 private_key: Some(Arc::new(key)),
+                journal,
                 ..Self::default()
             }))
     }
 
     pub(super) fn status(&self) -> (bool, bool) {
-        let value = self.fault.load(Ordering::Relaxed);
-        (value == HEALTHY, value == CORRUPT)
+        let fault = self.fault.load();
+        (
+            fault.is_none(),
+            fault.as_ref().is_some_and(|f| f.reason.integrity()),
+        )
     }
 
+    pub(super) fn state(
+        &self,
+        remote: bool,
+        global: Option<String>,
+    ) -> (bool, bool, Option<String>, Option<Failure>) {
+        let failure = self.fault.load().as_deref().copied();
+        match failure {
+            Some(f) => (false, f.reason.integrity(), Some(f.to_string()), Some(f)),
+            None if self.scoped => (true, false, None, None),
+            None => (remote, false, global, None),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn connected(&self, remote: bool) -> bool {
-        // 一次调用有独立的强制刷新和读取记录。全局连接状态可能由其他命令更新。
         (self.scoped || remote) && self.status().0
     }
 
     pub(super) fn refreshed(&self) {
         if !self.scoped {
-            self.fault.store(HEALTHY, Ordering::Relaxed);
+            self.fault.store(None);
         }
     }
 
+    #[track_caller]
     pub(super) fn failed(&self, error: &ProxyIndexError) {
-        let fault = if matches!(error, ProxyIndexError::Integrity { .. }) {
-            CORRUPT
-        } else {
-            UNAVAILABLE
-        };
-        self.fault.fetch_max(fault, Ordering::Relaxed);
+        self.failed_at(Phase::Read, error);
+    }
+
+    #[track_caller]
+    pub(super) fn failed_at(&self, phase: Phase, error: &ProxyIndexError) {
+        let reason = error.reason();
+        self.remember(phase, reason);
+    }
+
+    #[track_caller]
+    pub(super) fn remember(&self, phase: Phase, reason: Reason) {
+        let failure = Failure { phase, reason };
+        self.fault.rcu(|current| match current {
+            Some(first) if first.reason.integrity() || !reason.integrity() => current.clone(),
+            _ => Some(Arc::new(failure)),
+        });
+        if let Some(journal) = &self.journal {
+            journal.record(self.run.as_deref(), failure, Location::caller());
+        }
     }
 
     // 没有可投影的 OCI 来源时，仍要解释空捕获为何被整轮读取健康检查拒绝。
@@ -130,9 +246,9 @@ impl ReadHealth {
         private: bool,
     ) -> Result<String, ProxyIndexError> {
         let verified = self.verify_narinfo(hash, body, private).attach();
-        if verified.is_err() {
+        if let Err(error) = &verified {
             self.failed_read(ServerCause::NarinfoVerification);
-            self.fault.store(CORRUPT, Ordering::Relaxed);
+            self.failed(error);
         }
         verified
     }
@@ -143,7 +259,7 @@ impl ReadHealth {
         body: &str,
         private: bool,
     ) -> Result<String, ProxyIndexError> {
-        let info = NarInfo::parse(body).map_err(|_| proxy_index_error::Integrity2.build())?;
+        let info = NarInfo::parse(body).context(proxy_index_error::Narinfo2)?;
         let key = if private {
             self.private_key
                 .as_deref()
@@ -177,11 +293,9 @@ impl ReadHealth {
     }
 
     fn observe(&self, response: Response) -> Response {
-        if response.status().is_server_error() {
-            if self.status().0 {
-                self.failed_read(ServerCause::ServerError);
-            }
-            self.fault.fetch_max(UNAVAILABLE, Ordering::Relaxed);
+        if response.status().is_server_error() && self.status().0 {
+            self.failed_read(ServerCause::ServerError);
+            self.remember(Phase::Read, Reason::Unavailable);
         }
         if !response.status().is_success() {
             return response;
@@ -196,10 +310,16 @@ impl ReadHealth {
                     .downcast_ref::<io::Error>()
                     .is_some_and(|e| e.kind() == ErrorKind::InvalidData)
             });
-            health.fault.fetch_max(
-                if corrupt { CORRUPT } else { UNAVAILABLE },
-                Ordering::Relaxed,
-            );
+            if health.status().0 || corrupt && !health.status().1 {
+                health.remember(
+                    Phase::Read,
+                    if corrupt {
+                        Reason::Integrity
+                    } else {
+                        Reason::Body
+                    },
+                );
+            }
         });
         Response::from_parts(parts, Body::from_stream(stream))
     }
@@ -215,7 +335,7 @@ async fn observe(
         let Some((id, endpoint)) = rest.split_once('/') else {
             return StatusCode::BAD_REQUEST.into_response();
         };
-        if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        if id.is_empty() || id.len() > 64 || !id.bytes().all(|c| c.is_ascii_alphanumeric()) {
             return StatusCode::BAD_REQUEST.into_response();
         }
         if endpoint == "_close" && request.method() == Method::DELETE {
@@ -226,6 +346,8 @@ async fn observe(
         if endpoint == "_refresh" && request.method() == Method::POST {
             let run = ReadHealth {
                 private_key: health.private_key.clone(),
+                journal: health.journal.clone(),
+                run: Some(Arc::from(id)),
                 scoped: true,
                 ..ReadHealth::default()
             };
@@ -285,6 +407,7 @@ mod tests {
             "test:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
                 .parse()
                 .unwrap(),
+            None,
         );
         let call = |method: Method, url: &str| {
             app.clone().oneshot(
@@ -306,6 +429,23 @@ mod tests {
             (Method::GET, "/_runs/A/_status", 410),
         ] {
             assert_eq!(call(method, url).await.unwrap().status(), expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn metadata_failure_distinguishes_causes_without_recording_external_text() {
+        let hash = StoreHash::parse("rp0k8bjpf5j3pqq5k0pw5kymqmp4fyql").unwrap();
+        for (body, detail) in [
+            ("NarSize: 1", "缺少必填字段"),
+            ("NarSize: bad", "数值无效"),
+            ("sentinel-secret", "行格式无效"),
+        ] {
+            let health = ReadHealth::default();
+            let error = health.verify(&hash, body, false).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains(detail), "{message}");
+            assert!(!message.contains("sentinel-secret"));
+            assert_eq!(health.status(), (false, true));
         }
     }
 

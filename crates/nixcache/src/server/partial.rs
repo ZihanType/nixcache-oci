@@ -4,7 +4,7 @@ use error2::prelude::*;
 use nixcache_core::widen;
 use std::{
     ffi::OsString,
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::{self, ErrorKind, Write},
     num::NonZeroU64,
     os::unix::{
@@ -63,6 +63,14 @@ fn lock(path: &Path) -> io::Result<File> {
         .create(true)
         .truncate(false)
         .open(path)
+}
+
+fn acquired(result: Result<(), TryLockError>) -> Result<bool, PartialError> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(error @ TryLockError::Error(_)) => Err(error.context(partial_error::Lock2)),
+    }
 }
 
 fn namespace(index: &Path) -> String {
@@ -138,7 +146,7 @@ impl Store {
                     .modified()
                     .context(partial_error::Io2)?;
                 let active = lock(&path.join(".active")).context(partial_error::Io2)?;
-                if active.try_lock().is_err() {
+                if !acquired(active.try_lock()).attach()? {
                     if path == dir {
                         return Ok(None);
                     }
@@ -209,6 +217,7 @@ fn has_segments(dir: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+/// `None` 表示目录名未声明可识别的归档与大小，清理时必须跳过。
 fn archive_size(path: &Path) -> Option<u64> {
     let (hash, size) = path.file_name()?.to_str()?.split_once('-')?;
     let key = ArchiveHash::from_directory(hash)?;
@@ -251,7 +260,7 @@ pub(super) fn clear(index: &Path) -> Result<(usize, usize), PartialError> {
                 continue;
             }
             let active = lock(&path.join(".active")).context(partial_error::Io2)?;
-            if active.try_lock().is_ok() {
+            if acquired(active.try_lock()).attach()? {
                 fs::remove_dir_all(path).context(partial_error::Io2)?;
                 removed = removed.checked_add(1).context(partial_error::Overflow2)?;
             } else {
@@ -310,6 +319,15 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn lock_io_failure_cannot_count_as_busy() {
+        assert!(!acquired(Err(TryLockError::WouldBlock)).unwrap());
+        let result = acquired(Err(TryLockError::Error(ErrorKind::PermissionDenied.into())));
+        assert!(
+            matches!(result,Err(PartialError::Lock {source: TryLockError::Error(error),..}) if error.kind() == ErrorKind::PermissionDenied)
+        );
+    }
 
     fn hash(digit: &str) -> ArchiveHash {
         ArchiveHash::parse(&format!("sha256:{}", digit.repeat(64))).unwrap()

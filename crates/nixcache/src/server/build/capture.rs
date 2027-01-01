@@ -354,6 +354,8 @@ impl Failure {
             | ProxyError::Clock { .. }
             | ProxyError::Join { .. }
             | ProxyError::Encoding { .. }
+            | ProxyError::InvalidStatus { .. }
+            | ProxyError::StatusTooLarge { .. }
             | ProxyError::Json { .. }
             | ProxyError::Encode { .. }
             | ProxyError::Core { .. }

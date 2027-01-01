@@ -1,6 +1,7 @@
-use crate::BuilderError;
+use crate::{BuilderError, nix::official::LookupError};
 use error2::prelude::*;
-use nixcache_core::SystemArch;
+use nixcache_core::{NixHash, SystemArch};
+use nixcache_ghcr::OciError;
 
 #[derive(Debug, Error2)]
 #[error2(module, vis(pub))]
@@ -164,6 +165,11 @@ pub enum InitializationError {
 #[derive(Debug, Error2)]
 #[error2(module, vis(pub))]
 pub enum RebuildError {
+    #[error2(display("重建提交与回查均失败，{source}"))]
+    CommitAndRead {
+        commit: Box<OciError>,
+        source: Box<BuilderError>,
+    },
     #[error2(display("重建的归档或清单计数溢出"))]
     CountOverflow { backtrace: Backtrace },
     #[error2(display("重建未通过，请核实包版本、归档及探针"))]
@@ -193,6 +199,22 @@ pub enum RebuildError {
 #[derive(Debug, Error2)]
 #[error2(module, vis(pub))]
 pub enum ArchiveError {
+    #[error2(display(
+        "归档原始内容与签名元数据不符，预期 {expected_size} 字节 {expected_hash}，实测 {actual_size} 字节 {actual_hash}"
+    ))]
+    NarMismatch {
+        expected_size: u64,
+        expected_hash: Box<NixHash>,
+        actual_size: u64,
+        actual_hash: Box<NixHash>,
+        backtrace: Backtrace,
+    },
+    #[error2(display("归档解压后超长，预期 {expected} 字节，至少已读取 {actual} 字节"))]
+    Oversized {
+        expected: u64,
+        actual: u64,
+        backtrace: Backtrace,
+    },
     #[error2(display("解压归档失败，{source}"))]
     Decode {
         source: std::io::Error,
@@ -214,8 +236,12 @@ pub enum ArchiveError {
     SharedTooLarge { backtrace: Backtrace },
     #[error2(display("归档响应不完整"))]
     Truncated { backtrace: Backtrace },
-    #[error2(display("归档压缩大小不匹配"))]
-    SizeConflict { backtrace: Backtrace },
+    #[error2(display("归档压缩大小不匹配，预期 {expected} 字节，实测 {actual} 字节"))]
+    SizeConflict {
+        expected: u64,
+        actual: u64,
+        backtrace: Backtrace,
+    },
     #[error2(display("下载计量溢出"))]
     DownloadOverflow { backtrace: Backtrace },
 }
@@ -268,14 +294,8 @@ pub enum ExportError {
     PrivateKeyLength { backtrace: Backtrace },
     #[error2(display("Nix 签名密钥不匹配"))]
     KeyMismatch { backtrace: Backtrace },
-    #[error2(display("无法初始化官方缓存请求"))]
-    OfficialClient { backtrace: Backtrace },
-    #[error2(display("缺少官方缓存来源"))]
-    MissingSource { backtrace: Backtrace },
-    #[error2(display("无法核实官方缓存状态"))]
-    OfficialStatus { backtrace: Backtrace },
-    #[error2(display("官方缓存请求未完成"))]
-    OfficialTransport { backtrace: Backtrace },
+    #[error2(display("无法核实官方缓存，{source}"))]
+    Official { source: LookupError },
     #[error2(display("list --flake-path requires explicit --attributes"))]
     MissingAttributes { backtrace: Backtrace },
 }

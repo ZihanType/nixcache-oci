@@ -75,6 +75,7 @@ impl PackageDeletionPreview {
         self.tags
     }
 
+    /// `None` 表示预览没有产生可用于删除的确认值，不能批准后续删除。
     pub fn confirmation(&self) -> Option<&DeletionConfirmation> {
         self.confirmation.as_ref()
     }

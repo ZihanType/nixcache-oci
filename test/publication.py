@@ -305,7 +305,10 @@ def check_publication(cli, env, check, packages, writes, tags, manifests, reads,
         writes.clear()
         packages.failure = "lost-publication"
         record2 = root / "record2"
-        check("publication", "commit", "--input", partial, "--output", record2, "--round", "2")
+        trace = root / "recovered-diagnostic"
+        check("publication", "commit", "--input", partial, "--output", record2, "--round", "2",
+              "--diagnostic-output", trace)
+        assert "回查" in trace.read_text() and ".rs:" in trace.read_text()
         assert not packages.failure
         assert sum(op == "PUT" and url.endswith("/manifests/cache-index") for op,url in writes) == 1
         result = restore(record2, 2)
@@ -337,7 +340,15 @@ def check_publication(cli, env, check, packages, writes, tags, manifests, reads,
         recovered_again = root / "again.enc"
         check("publication", "recover", "--input", plan, "--output", recovered_again, "--round", "1")
         assert restore(recovered_again, 1) == frozen
+        # 已缓存的原始清单不能证明该摘要仍在注册表内。
+        cached = ("--metadata-cache-dir", root / "metadata-cache")
+        assert verify(record, 1, True, *cached)
+        assert verify(record, 1, True, *cached)
+        assert ("GET", "manifests/" + historic) in reads
         old = manifests.pop(historic)
+        assert verify(record, 1, False, *cached) is None
+        check("publication", "recover", "--input", plan, "--output", pending, "--round", "1", *cached, success=False)
+        assert not writes and not pending.exists()
         assert verify(record, 1, False) is None
         check("publication", "recover", "--input", plan, "--output", pending, "--round", "1", success=False)
         manifests[historic] = old

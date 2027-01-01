@@ -210,7 +210,7 @@ pub enum WorkflowError {
     },
     #[error2(display("归档核对失败 {evidence}，恢复失败 {source}"))]
     ArchiveRecovery {
-        evidence: Evidence,
+        evidence: Box<Evidence>,
         source: Box<WorkflowError>,
     },
     #[error2(display("{source}"))]

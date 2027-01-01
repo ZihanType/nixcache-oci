@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use crate::diagnostic::render;
 use error2::prelude::*;
 use futures_util::{Stream, StreamExt, stream::iter};
 use nixcache_core::{
@@ -69,6 +70,7 @@ async fn checked(cmd: &mut Command) -> Result<Output, ProxyError> {
         Err(build_error::Command2 {
             command: cmd.as_std().get_program().to_string_lossy().into_owned(),
             status: result.status,
+            stderr: result.stderr,
         }
         .build()
         .context(proxy_error::Build2))
@@ -462,9 +464,8 @@ async fn receive(
         };
         let n = received.context(proxy_error::Io2)?;
         if n < data.len()
-            && let Some((drv, output)) = str::from_utf8(&data[..n])
-                .ok()
-                .and_then(|v| v.split_once(' '))
+            && let Ok(message) = str::from_utf8(&data[..n])
+            && let Some((drv, output)) = message.split_once(' ')
             && let Ok(drv) = StorePath::parse(drv)
             && drv.ends_with(".drv")
             && let Ok(output) = StorePath::parse(output)
@@ -485,8 +486,12 @@ async fn receive(
 
 // 每批本机查询仅产生候选。实际送入队列时仍须与构建通知去重。
 async fn preload(batch: &[StorePath], index: &LiveIndex) -> Vec<AuthorizedOutput> {
-    let Ok(items) = NixCli.local_path_infos(batch).await else {
-        return Vec::new();
+    let items = match NixCli.local_path_infos(batch).await.attach() {
+        Ok(value) => value,
+        Err(error) => {
+            diagnostic!("预加载失败，保留收尾补漏\n{}", render(&error));
+            return Vec::new();
+        }
     };
     let mut candidates = Vec::new();
     for item in items {
@@ -499,8 +504,12 @@ async fn preload(batch: &[StorePath], index: &LiveIndex) -> Vec<AuthorizedOutput
         if !covered && (!official || item.references.iter().any(|path| path != &item.path)) {
             continue;
         }
-        let Ok(observed_at_ms) = now() else {
-            continue;
+        let observed_at_ms = match now().attach() {
+            Ok(value) => value,
+            Err(error) => {
+                diagnostic!("预加载时间失败，保留收尾补漏\n{}", render(&error));
+                continue;
+            }
         };
         candidates.push(AuthorizedOutput {
             built: false,
@@ -574,8 +583,12 @@ async fn authorize(
         let paths: Vec<_> = once(output.clone())
             .chain(sources.iter().filter(|src| !seen.contains(*src)).cloned())
             .collect();
-        let Ok(items) = NixCli.get_path_infos_typed(&paths).await else {
-            continue;
+        let items = match NixCli.get_path_infos_typed(&paths).await.attach() {
+            Ok(value) => value,
+            Err(error) => {
+                diagnostic!("后台授权失败，保留收尾补漏\n{}", render(&error));
+                continue;
+            }
         };
         if !items
             .iter()
@@ -625,8 +638,12 @@ async fn authorize(
                 break;
             }
             let paths = next.iter().cloned().collect::<Vec<_>>();
-            let Ok(items) = NixCli.local_path_infos(&paths).await else {
-                break;
+            let items = match NixCli.local_path_infos(&paths).await.attach() {
+                Ok(value) => value,
+                Err(error) => {
+                    diagnostic!("后台依赖扩展失败，保留收尾补漏\n{}", render(&error));
+                    break;
+                }
             };
             requested = next;
             batch = items;

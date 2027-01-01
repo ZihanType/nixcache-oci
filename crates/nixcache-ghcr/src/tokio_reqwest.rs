@@ -103,6 +103,7 @@ impl ReqwestTransport {
     }
 
     /// 统计任务可按剩余额度缩小下一批请求，实际扣减仍由传输层原子执行。
+    /// `None` 表示未配置请求上限，当前传输无需报告剩余额度。
     pub fn remaining_requests(&self) -> Option<usize> {
         self.budget
             .as_ref()
@@ -155,10 +156,15 @@ impl ReqwestTransport {
                     if attempt == 3 {
                         return Err(transport_error::HttpStatus2 { status: *status }.build());
                     }
-                    h.get("retry-after")
-                        .and_then(|s| s.to_str().ok()?.parse::<u64>().ok())
-                        .unwrap_or(attempt)
-                        .clamp(1, 10)
+                    if let Some(header) = h.get("retry-after")
+                        && let Ok(value) = header.to_str()
+                        && let Ok(seconds) = value.parse::<u64>()
+                    {
+                        seconds.clamp(1, 10)
+                    } else {
+                        // 不支持的日期格式和非法提示均回退到本次退避，原重试原因仍由下方记录。
+                        attempt
+                    }
                 }
                 Err(
                     TransportError::ConnectionFailed { .. }
@@ -282,6 +288,7 @@ impl ReqwestTransport {
 impl OciTransport for ReqwestTransport {
     type BodyStream = BoxStream<'static, Result<Bytes, TransportError>>;
 
+    /// `None` 表示没有启用缓存或没有可用的副本，仍可向注册表请求原文。
     async fn cached_metadata(
         &self,
         key: &str,
@@ -301,6 +308,7 @@ impl OciTransport for ReqwestTransport {
         }
     }
 
+    /// `None` 表示未开启元数据缓存，无需报告命中与写入计数。
     fn metadata_cache_stats(&self) -> Option<MetadataCacheStats> {
         self.metadata_cache.as_ref().map(|cache| cache.stats())
     }

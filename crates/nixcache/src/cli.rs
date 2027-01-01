@@ -94,6 +94,8 @@ pub enum Commands {
     },
     /// 启动本地读取代理，可通过 CI 专用构建会话启用后台上传
     Proxy(server::Args),
+    /// 从标准输入读取本次调用的代理状态或刷新响应
+    ProxyStatus(server::Check),
     /// 结束本机构建通知并等待已接收的归档和元数据处理完毕，保留读取服务
     #[cfg(unix)]
     BuildDrain {

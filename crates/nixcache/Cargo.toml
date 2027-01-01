@@ -40,6 +40,7 @@ tracing-subscriber = { workspace = true, features = ["ansi", "fmt", "time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = { workspace = true }
+security-framework-sys = { workspace = true }
 
 [dev-dependencies]
 nixcache-ghcr = { workspace = true, features = ["test-ghcr"] }

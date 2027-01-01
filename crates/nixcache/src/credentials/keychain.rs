@@ -4,21 +4,24 @@ use backend::{allowed, disable, find};
 use error2::prelude::*;
 use zeroize::Zeroizing;
 
-use super::Result;
+use super::{Result, combine};
 
 pub(super) fn lookup(service: &str, account: &str) -> Result<Zeroizing<Vec<u8>>> {
     let original = allowed().attach()?;
     // 守卫销毁会无条件恢复为允许，原本禁用时不能创建它。
     let guard = original.then(disable).transpose().attach()?;
-    if allowed().attach()? {
-        return credential_error::InteractionEnabled2.fail();
-    }
-    let value = find(service, account).attach();
+    let value = match allowed().attach() {
+        Ok(false) => find(service, account).attach(),
+        Ok(true) => credential_error::InteractionEnabled2.fail(),
+        Err(error) => Err(error),
+    };
     drop(guard);
-    if allowed().attach()? != original {
-        return credential_error::Restore2.fail();
-    }
-    value
+    let restored = match allowed().attach() {
+        Ok(actual) if actual == original => Ok(()),
+        Ok(_) => credential_error::Restore2.fail(),
+        Err(error) => Err(error),
+    };
+    combine(value, restored).attach()
 }
 
 #[cfg(not(feature = "test-ghcr"))]

@@ -82,6 +82,7 @@ impl<S> OciBlobStream<S> {
         }
     }
 
+    /// `None` 表示响应没有声明正文长度，格式错误由响应头解析器单独报告。
     pub fn content_length(&self) -> Option<u64> {
         self.content_length
     }
@@ -216,6 +217,7 @@ impl StreamHashState {
     }
 
     #[inline]
+    /// `None` 表示尚未产出完整且核实的摘要，终态和传输故障须另查状态。
     pub fn digest(&self) -> Option<ContentDigest> {
         match self.inner.terminal.get() {
             Some(StreamHashTerminal::Complete(digest)) => Some(digest.clone()),
@@ -266,6 +268,7 @@ pub struct VerifiedBlobStream<S> {
 }
 
 impl<S> VerifiedBlobStream<S> {
+    /// `None` 表示响应不带长度，流式读取仍独立统计并核实实际长度。
     pub(crate) fn content_length(&self) -> Option<u64> {
         self.content_length
     }
@@ -525,11 +528,15 @@ impl MetadataCacheStats {
     }
 }
 
-#[allow(async_fn_in_trait)]
+#[expect(
+    async_fn_in_trait,
+    reason = "传输实现可在本地执行器上运行，不要求返回的 Future 实现 Send"
+)]
 pub trait OciTransport: 'static {
     type BodyStream: Stream<Item = Result<Bytes, TransportError>> + Unpin + 'static;
 
     /// 可选的本地不可变元数据读写；调用者仍须校验摘要和描述符，平台默认不缓存。
+    /// `None` 表示当前传输没有可复用的副本，调用方须向远端读取。
     async fn cached_metadata(
         &self,
         _key: &str,
@@ -542,6 +549,7 @@ pub trait OciTransport: 'static {
 
     async fn cache_metadata(&self, _key: &str, _digest: &ContentDigest, _bytes: Bytes) {}
 
+    /// `None` 表示当前传输未提供元数据缓存统计，调用方应省略该项。
     fn metadata_cache_stats(&self) -> Option<MetadataCacheStats> {
         None
     }

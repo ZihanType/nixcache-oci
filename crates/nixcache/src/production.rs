@@ -968,6 +968,7 @@ pub(crate) async fn fixture(
     use crate::{
         nix::{NixCli, ParallelExportConfig, ParallelExporter, official, signing::PathSigner},
         receipt::content,
+        validation::export_error,
     };
 
     let signing_key_file = signing.resolve_signing_key_file();
@@ -1003,7 +1004,11 @@ pub(crate) async fn fixture(
                     .build()
                     .context(builder_error::Production2));
             }
-        } else if let Some(proof) = official::evidence(&item, &key).await {
+        } else if let Some(proof) = official::evidence(&item, &key)
+            .await
+            .context(export_error::Official2)
+            .context(builder_error::Export2)?
+        {
             official.push(proof);
             continue;
         } else {

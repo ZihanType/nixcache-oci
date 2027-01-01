@@ -33,6 +33,7 @@ pub struct ReadRetry {
     pub trace: Box<str>,
 }
 
+/// `None` 表示没有需要退避的临时故障，调用方继续处理原始请求结果。
 fn transient_read_failure<B>(
     result: &Result<(StatusCode, HeaderMap, B), TransportError>,
 ) -> Option<ReadFailure> {

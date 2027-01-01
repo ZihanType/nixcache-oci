@@ -25,8 +25,8 @@ use nixcache_core::{
     retention::ManagedArchive, runtime_info, widen,
 };
 use nixcache_ghcr::{
-    BlobTransfer, OciClient, OciError, OciTransport, TransportError, client::ArchiveUpload,
-    roles::Upload,
+    BlobTransfer, OciClient, OciError, OciTransport, TokenError, TransportError,
+    client::ArchiveUpload, roles::Upload,
 };
 use ring::digest::{Context, Digest, SHA256};
 use time::UtcDateTime;
@@ -60,8 +60,19 @@ fn transient(error: &OciError) -> bool {
                 | TransportError::ConnectionFailed { .. }
                 | TransportError::Io { .. },
             ..
+        }
+        | OciError::Token {
+            source:
+                TokenError::FlightTimeout { .. }
+                | TokenError::FlightConnection { .. }
+                | TokenError::FlightIo { .. },
+            ..
         } => true,
-        OciError::BlobCheckFailed { status, .. }
+        OciError::Token {
+            source: TokenError::ExchangeFailed { status, .. },
+            ..
+        }
+        | OciError::BlobCheckFailed { status, .. }
         | OciError::BlobDownloadFailed { status, .. }
         | OciError::BlobUploadFailed { status, .. }
         | OciError::ManifestFetchFailed { status, .. }
@@ -599,7 +610,7 @@ impl ParallelExporter {
     ) -> Result<(), BuilderError> {
         let mut child = Command::new("nix")
             .args(["store", "dump-path", &item.path])
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -610,19 +621,26 @@ impl ParallelExporter {
             .take()
             .context(nix_exec_error::MissingDumpStdout2)
             .context(builder_error::Nix2)?;
-        let (size, digest) = copy_nar_stream(&mut reader, writer)
-            .await
-            .context(builder_error::Compression2)?;
-        let status = child
-            .wait()
-            .await
-            .context(nix_exec_error::Process2)
-            .context(builder_error::Nix2)?;
-        if !status.success() {
+        // 同时排空两条管道。复制失败时丢弃等待任务，由 kill_on_drop 回收进程。
+        let ((size, digest), output) = tokio::try_join!(
+            async {
+                copy_nar_stream(&mut reader, writer)
+                    .await
+                    .context(builder_error::Compression2)
+            },
+            async {
+                child
+                    .wait_with_output()
+                    .await
+                    .context(nix_exec_error::Process2)
+                    .context(builder_error::Nix2)
+            }
+        )?;
+        if !output.status.success() {
             return Err(nix_exec_error::ExitFailure2 {
                 command: NixCommand::DumpPath,
-                status,
-                stderr: Vec::new(),
+                status: output.status,
+                stderr: output.stderr,
             }
             .build()
             .context(builder_error::Nix2));
@@ -631,9 +649,14 @@ impl ParallelExporter {
             .context(core_error::Type2)
             .context(builder_error::Core2)?;
         if size != item.nar_size.get() || hash.nix32() != item.nar_hash.nix32() {
-            return Err(archive_error::ContentConflict2
-                .build()
-                .context(builder_error::Archive2));
+            return Err(archive_error::NarMismatch2 {
+                expected_size: item.nar_size.get(),
+                expected_hash: Box::new(item.nar_hash.clone()),
+                actual_size: size,
+                actual_hash: Box::new(hash),
+            }
+            .build()
+            .context(builder_error::Archive2));
         }
         Ok(())
     }

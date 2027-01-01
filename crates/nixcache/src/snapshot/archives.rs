@@ -19,13 +19,17 @@ use ring::digest::{Context, SHA256};
 use tokio::io::{AsyncBufRead, AsyncReadExt};
 use tokio_util::io::StreamReader;
 
-use crate::{BuilderError, receipt::Submission};
+use crate::{
+    BuilderError,
+    receipt::Submission,
+    workflow::{WorkflowError, workflow_error},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Archive {
     compressed: u64,
     raw: u64,
-    hash: String,
+    hash: NixHash,
 }
 
 impl Archive {
@@ -41,7 +45,7 @@ impl Archive {
                 )?
                 .get(),
             raw: entry.nar_size.get(),
-            hash: entry.narinfo_meta.nar_hash.nix32().to_owned(),
+            hash: entry.narinfo_meta.nar_hash.clone(),
         })
     }
 
@@ -63,23 +67,28 @@ impl Archive {
                 break;
             }
             remaining = remaining.checked_sub(widen(n)).ok_or(
-                archive_error::Overflow2
-                    .build()
-                    .context(builder_error::Archive2),
+                archive_error::Oversized2 {
+                    expected: self.raw,
+                    actual: self.raw.abs_diff(remaining).saturating_add(widen(n)),
+                }
+                .build()
+                .context(builder_error::Archive2),
             )?;
             digest.update(&buf[..n]);
         }
         let actual = STANDARD.encode(digest.finish());
-        if remaining != 0
-            || NixHash::try_from(format!("sha256-{actual}"))
-                .context(core_error::Type2)
-                .context(builder_error::Core2)?
-                .nix32()
-                != self.hash
-        {
-            return Err(archive_error::ContentConflict2
-                .build()
-                .context(builder_error::Archive2));
+        let hash = NixHash::try_from(format!("sha256-{actual}"))
+            .context(core_error::Type2)
+            .context(builder_error::Core2)?;
+        if remaining != 0 || hash.nix32() != self.hash.nix32() {
+            return Err(archive_error::NarMismatch2 {
+                expected_size: self.raw,
+                expected_hash: Box::new(self.hash.clone()),
+                actual_size: self.raw.abs_diff(remaining),
+                actual_hash: Box::new(hash),
+            }
+            .build()
+            .context(builder_error::Archive2));
         }
         Ok(())
     }
@@ -290,17 +299,23 @@ impl Archive {
         }
         verified?;
         if *bytes != self.compressed {
-            return Err(archive_error::SizeConflict2
-                .build()
-                .context(builder_error::Archive2));
+            return Err(archive_error::SizeConflict2 {
+                expected: self.compressed,
+                actual: *bytes,
+            }
+            .build()
+            .context(builder_error::Archive2));
         }
         Ok(())
     }
 }
 
 impl Downloads {
-    pub fn count(&self) -> Option<usize> {
-        self.private.len().checked_add(self.official)
+    pub(super) fn count(&self) -> Result<usize, WorkflowError> {
+        self.private
+            .len()
+            .checked_add(self.official)
+            .context(workflow_error::StatisticsOverflow2)
     }
 
     pub(super) async fn verify<T: OciTransport + Clone>(
@@ -351,10 +366,7 @@ mod tests {
         let mut expected = Archive {
             compressed: widen(bytes.len()),
             raw: 3,
-            hash: NixHash::try_from(format!("sha256-{raw}"))
-                .unwrap()
-                .nix32()
-                .to_owned(),
+            hash: NixHash::try_from(format!("sha256-{raw}")).unwrap(),
         };
         expected.verify(bytes.as_slice()).await.unwrap();
         // 解压已成功，流尾仍可能返回注册表的校验错误，且要计入已读字节。
@@ -373,7 +385,18 @@ mod tests {
         );
         assert_eq!(received, expected.compressed);
         expected.raw = 4;
-        assert!(expected.verify(bytes.as_slice()).await.is_err());
+        use crate::validation::ArchiveError;
+        assert!(matches!(
+            expected.verify(bytes.as_slice()).await,
+            Err(BuilderError::Archive {
+                source: ArchiveError::NarMismatch {
+                    expected_size: 4,
+                    actual_size: 3,
+                    ..
+                },
+                ..
+            })
+        ));
         expected.raw = 3;
         let mut extra = bytes.clone();
         extra.extend(&bytes);
@@ -381,7 +404,11 @@ mod tests {
         bytes.push(0);
         assert!(expected.verify(bytes.as_slice()).await.is_err());
         bytes.pop();
-        expected.hash = "wrong".into();
-        assert!(expected.verify(bytes.as_slice()).await.is_err());
+        let wrong = STANDARD.encode(digest(&SHA256, b"xyz"));
+        expected.hash = NixHash::try_from(format!("sha256-{wrong}")).unwrap();
+        let failure = expected.verify(bytes.as_slice()).await.unwrap_err();
+        assert!(
+            matches!(failure, BuilderError::Archive { source: ArchiveError::NarMismatch { expected_hash, actual_hash, expected_size:3, actual_size:3, .. }, .. } if *expected_hash == expected.hash && actual_hash != expected_hash)
+        );
     }
 }

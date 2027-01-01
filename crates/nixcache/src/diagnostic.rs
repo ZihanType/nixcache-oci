@@ -21,8 +21,8 @@ use tracing::{
 use tracing_subscriber::{Layer, Registry, layer::Context};
 
 use crate::{
-    artifact::ArtifactError, inventory::InventoryError, metrics::MetricsError, server::ProxyError,
-    workflow::WorkflowError,
+    artifact::ArtifactError, credentials::CredentialError, inventory::InventoryError,
+    metrics::MetricsError, server::ProxyError, validation::RebuildError, workflow::WorkflowError,
 };
 
 /// 每个独立失败保留自己的 error2 传播链。标准库的 source() 还可能包含外部库的深层来源。
@@ -43,6 +43,14 @@ pub fn messages(error: &(impl Error2 + 'static)) -> Vec<String> {
                 }
                 _ => {}
             }
+        }
+        if let Some(RebuildError::CommitAndRead { commit, .. }) =
+            cause.downcast_ref::<RebuildError>()
+        {
+            messages.extend(self::messages(commit.as_ref()));
+        }
+        if let Some(CredentialError::Both { first, .. }) = cause.downcast_ref::<CredentialError>() {
+            messages.extend(self::messages(first.as_ref()));
         }
         if let Some(CoreError::Validation { source, .. }) = cause.downcast_ref::<CoreError>() {
             for item in source.errors() {

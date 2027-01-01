@@ -37,7 +37,10 @@ pub use build::{capture, drain, notify_nix_build};
 mod download;
 mod error;
 mod health;
+mod status;
+pub use status::Check;
 mod index;
+mod journal;
 mod live;
 mod partial;
 mod personal;
@@ -91,6 +94,9 @@ pub struct Args {
     /// 仅监听本机，使用个人 GHCR 只读凭据，生成独立的本地 netrc
     #[arg(long, required_if_eq("github_token_stored", "true"))]
     personal: bool,
+    /// 仅保留本机安全故障摘要，不记录外部原文和凭据
+    #[arg(long, requires = "personal")]
+    failure_directory: Option<PathBuf>,
 
     /// 构建代理登记的平台
     #[arg(long, requires = "build_targets")]
@@ -307,7 +313,7 @@ pub(crate) async fn run(
             .checked_mul(1 << 20)
             .expect("u32 MiB 换算为字节最多 52 位");
         let ttl = Duration::from_hours(u64::from(directory.ttl_hours.get()));
-        Store::new(index_dir.as_deref()?, directory.parent, limit, ttl)
+        let store = Store::new(index_dir.as_deref()?, directory.parent, limit, ttl)
             .attach()
             .inspect_err(|error| {
                 diagnostic!(
@@ -315,7 +321,8 @@ pub(crate) async fn run(
                     error.backtrace().error_message()
                 )
             })
-            .ok()
+            .ok();
+        store
     });
     let upstream_caches = args.cache.resolve_upstream_list();
     let baseline_ttl = args.cache.resolve_baseline_ttl();
@@ -442,7 +449,11 @@ pub(crate) async fn run(
         .context(proxy_error::SessionFile2)?;
     if let Some(session) = &session {
         let key = ctx.public_key().context(proxy_error::Cli2)?.to_owned();
-        app = session.protect(ReadHealth::monitor(app, key));
+        app = session.protect(ReadHealth::monitor(
+            app,
+            key,
+            args.failure_directory.map(journal::Journal::start),
+        ));
         if let Some(path) = args.ready_file {
             File::create_new(path).context(proxy_error::ReadyFile2)?;
         }
@@ -460,7 +471,7 @@ pub(crate) async fn run(
     if let Some(session) = session {
         tokio::select! {
             result=serve=>result,
-            _=session.revoked()=>proxy_error::Revoked2.fail(),
+            revoked=session.revoked()=> { revoked.attach()?; proxy_error::Revoked2.fail() },
         }
     } else {
         let result = serve.await.attach();
@@ -479,6 +490,7 @@ mod tests {
     use super::Args;
     use crate::cli::{Cli, Commands};
 
+    /// `None` 表示测试中的参数组合未被解析器接受，断言只关心是否接受。
     fn personal(flags: &str) -> Option<Args> {
         let cli = Cli::try_parse_from(
             [

@@ -4,8 +4,8 @@
 //! 且未过期的 cache 读取，通知本身不保存也不携带 token。
 
 use crate::BearerToken;
-use http::Uri;
-use std::{collections::HashMap, time::Instant};
+use http::{StatusCode, Uri};
+use std::{collections::HashMap, io::ErrorKind, time::Instant};
 
 #[cfg(not(nixcache_loom))]
 use std::sync::{Arc as SharedArc, Mutex as StateMutex, MutexGuard};
@@ -27,6 +27,10 @@ pub(super) struct ChallengeKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FlightOutcome {
     Succeeded,
+    ExchangeFailed(StatusCode),
+    Timeout(Option<ErrorKind>),
+    Connection(Option<ErrorKind>),
+    Io(ErrorKind),
     Failed,
     Cancelled,
 }
@@ -107,6 +111,7 @@ impl Flight {
         self.channel.0.lock().unwrap()
     }
 
+    /// `None` 表示本次令牌请求还没有完成，等待者需要继续等待。
     fn outcome(&self) -> Option<FlightOutcome> {
         self.state().outcome
     }
@@ -196,6 +201,7 @@ impl FlightRegistry {
         self.inner.lock().unwrap()
     }
 
+    /// `None` 表示当前代际没有仍有效的令牌，调用方可以发起或等待交换。
     pub(super) fn load(&self, key: &ChallengeKey, now: Instant) -> Option<BearerToken> {
         let mut state = self.state();
         let generation = state.generations.get(key);
@@ -210,6 +216,7 @@ impl FlightRegistry {
         None
     }
 
+    /// `None` 表示最近使用的范围内没有可用令牌，不能直接复用认证结果。
     pub(super) fn load_last(&self, now: Instant) -> Option<BearerToken> {
         let mut state = self.state();
         let key = state.last_key.clone()?;
@@ -386,6 +393,7 @@ impl LoomTestRegistry {
         *tick = tick.checked_add(ticks).expect("测试时钟");
     }
 
+    /// `None` 表示并发模型当前代际没有可用令牌，测试继续模拟获取流程。
     pub fn load(&self) -> Option<BearerToken> {
         self.registry.load(&self.key, self.now())
     }

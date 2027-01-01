@@ -23,7 +23,7 @@ fi
 check_terminal() {
   python3 test/terminal_input.py "$binary"
   python3 test/cache-e2e.py "$binary" --personal
-  python3 nix/tests/cache-control.py
+  python3 nix/tests/cache-control.py "$binary"
 }
 check_build() {
   for suite in build-notifications streaming stream-faults stream-pressure capture-query capture-order stream-proofs capture-siblings; do
