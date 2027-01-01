@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
 };
-use time::UtcDateTime;
+use time::{Duration, UtcDateTime};
 
 #[derive(Debug, Args)]
 pub(super) struct Jobs {
@@ -258,6 +258,70 @@ impl Jobs {
     }
 }
 impl Record {
+    /// 由完整作业列表按记录中的采样时刻重算，拒绝空尝试、越界采样和改写的用时。
+    pub(super) fn matches_sample(
+        &self,
+        source: &Identity,
+        run: &Execution,
+        jobs: &[Task],
+        keys: &Jobs,
+        systems: &[SystemArch],
+    ) -> Result<bool> {
+        if self.completed
+            || self.source != *source
+            || self.delivery != *source
+            || !self.covered(systems)
+        {
+            return Ok(false);
+        }
+        let Some(ms) = self.sampled_at_ms else {
+            return Ok(false);
+        };
+        let ms = i64::try_from(ms)
+            .map_err(|_| github_error::Timing2.build())
+            .context(workflow_error::Github2)?;
+        let at = UtcDateTime::UNIX_EPOCH
+            .checked_add(Duration::milliseconds(ms))
+            .context(github_error::Timing2)
+            .context(workflow_error::Github2)?;
+        let mut report = jobs.iter().filter(|j| {
+            j.run_attempt == source.attempt && j.matches(&keys.report_job) && j.executed()
+        });
+        let Some(job) = report.next() else {
+            return Ok(false);
+        };
+        let (Some(begin), Some(end)) = (job.started_at, job.completed_at) else {
+            return Ok(false);
+        };
+        if report.next().is_some() || at < begin.0 || at > end.0 {
+            return Ok(false);
+        }
+        let expected = keys
+            .record(source.clone(), source.clone(), run, jobs, Some(at))
+            .attach()?;
+        Ok(*self == expected)
+    }
+    pub(super) fn complete(&self, systems: &[SystemArch]) -> bool {
+        self.completed
+            && self.covered(systems)
+            && self.attempts.last().is_some_and(|a| a.verify_ms.is_some())
+    }
+    fn covered(&self, systems: &[SystemArch]) -> bool {
+        self.first_queue_ms.is_some()
+            && self.attempts.last().is_some_and(|a| {
+                a.attempt == self.source.attempt
+                    && a.publish_ms.is_some()
+                    && a.report_ms.is_some()
+                    && a.platforms.len() == systems.len()
+                    && systems.iter().all(|k| {
+                        a.platforms.get(k).is_some_and(|p| {
+                            p.elapsed_ms.is_some()
+                                && p.queue_ms.is_some()
+                                && p.result == Outcome::Success
+                        })
+                    })
+            })
+    }
     fn summary(&self) -> String {
         let show = |value: Option<u64>| {
             value.map_or_else(|| "未知".to_owned(), |v| format!("{} 秒", seconds(v)))

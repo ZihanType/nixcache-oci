@@ -19,6 +19,7 @@ use nixcache_core::{
 };
 use nixcache_ghcr::{ContentDigest, UploadRequestId as RequestId};
 pub use remote::UploadReport;
+pub(crate) use remote::audit_sources;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{to_vec, to_vec_pretty};
 use time::UtcDateTime;
@@ -254,6 +255,23 @@ enum Request {
         object: Option<ContentDigest>,
     },
     Finished,
+}
+
+/// 升级验收独立复算已认证的请求正文，不能以公开合计代替计量来源。
+pub(crate) fn audit_journal(raw: &[u8]) -> Result<u128, MetricsError> {
+    let (bytes, issues) = journal(raw, Some(&mut HashMap::new()));
+    let failures = issues
+        .into_iter()
+        .map(|problem| Failure {
+            label: "升级验收".into(),
+            problem,
+            path: PathBuf::new(),
+        })
+        .collect();
+    match Failures::from_vec(failures) {
+        Some(value) => metrics_error::Incomplete2 { value }.fail(),
+        None => Ok(bytes),
+    }
 }
 
 fn journal(data: &[u8], objects: Option<&mut HashMap<ContentDigest, u64>>) -> (u128, Vec<Problem>) {

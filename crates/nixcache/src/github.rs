@@ -8,6 +8,7 @@ mod publication;
 mod retry;
 mod source;
 mod timing;
+mod upgrade;
 pub use inputs::{Collect, DownloadInputs};
 pub(crate) use inputs::{download_sample, snapshot};
 

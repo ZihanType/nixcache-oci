@@ -30,13 +30,13 @@ use super::{
 use crate::{
     artifact::{Purpose, Run, deliver_as, open_attempt, open_for},
     diagnostic::render as detail,
-    github,
+    github::{self, github_error},
     inputs::Inputs,
     options::AuthTokenArgs,
     receipt::Submission,
     report::{Counts, Rates, Record, percent},
     round::observation_basis,
-    snapshot::SnapshotInput,
+    snapshot::{Level, SnapshotInput},
     stage::append,
     workflow::{WorkflowError, workflow_error},
 };
@@ -107,10 +107,21 @@ struct Expected {
 pub(crate) struct Basis {
     platforms: BTreeMap<System, Expected>,
     publisher: RunAttempt,
+    complete: bool,
+    level: Level,
 }
 
 impl Basis {
-    pub(crate) fn from_frozen(submissions: &[Submission], publisher: RunAttempt) -> Result<Self> {
+    pub(crate) fn published(&self, full: bool) -> bool {
+        self.complete && (!full || self.level == Level::Full)
+    }
+
+    pub(crate) fn from_frozen(
+        submissions: &[Submission],
+        publisher: RunAttempt,
+        complete: bool,
+        level: Level,
+    ) -> Result<Self> {
         let mut expected = BTreeMap::new();
         for sub in submissions {
             let capture = &sub.capture;
@@ -160,6 +171,8 @@ impl Basis {
         Ok(Self {
             platforms: expected,
             publisher,
+            complete,
+            level,
         })
     }
 }
@@ -380,6 +393,117 @@ fn read<T: serde::de::DeserializeOwned>(
     let attempt = session.attempt().context(workflow_error::Artifact2)?;
     let raw = open_attempt(session, path, purpose, attempt).context(workflow_error::Artifact2)?;
     from_slice(&raw).context(workflow_error::Decode2)
+}
+
+#[must_use]
+pub(crate) struct AuditScope {
+    scope: Scope,
+    delivery: RunAttempt,
+}
+
+impl AuditScope {
+    pub(crate) fn original_round(session: &Run<'_>, path: &Path) -> Result<BuildRound> {
+        let report: SampleReport = read(session, Purpose::Observation, path).attach()?;
+        report
+            .scope
+            .check(
+                session.id().context(workflow_error::Artifact2)?,
+                session.attempt().context(workflow_error::Artifact2)?,
+            )
+            .context(workflow_error::Report2)?;
+        Ok(report.scope.round)
+    }
+    pub(crate) fn read(session: &Run<'_>, file: &Path, delivery: RunAttempt) -> Result<Self> {
+        let bytes = open_attempt(session, file, Purpose::Publication, delivery)
+            .context(workflow_error::Artifact2)?;
+        let scope: Scope = from_slice(&bytes).context(workflow_error::Decode2)?;
+        scope
+            .check(session.id().context(workflow_error::Artifact2)?, delivery)
+            .context(workflow_error::Report2)?;
+        if Some(&scope.target) != session.target.as_ref() {
+            return workflow_error::SnapshotOrigin2.fail();
+        }
+        Ok(Self { scope, delivery })
+    }
+    pub(crate) fn round(&self) -> BuildRound {
+        self.scope.round
+    }
+    pub(crate) fn platforms(&self) -> impl Iterator<Item = (System, RunAttempt)> + '_ {
+        self.scope
+            .sources
+            .iter()
+            .map(|(system, source)| (*system, source.attempt))
+    }
+    pub(crate) fn verify(
+        self,
+        session: &Run<'_>,
+        dir: &Path,
+        expected: &[System],
+    ) -> Result<Basis> {
+        let (scope, basis) =
+            observation_basis(session, &dir.join("snapshot.enc"), self.scope.round).attach()?;
+        if self.scope != scope
+            || basis.publisher > self.delivery
+            || expected.len() != scope.sources.len()
+            || expected
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .iter()
+                .ne(scope.sources.keys())
+        {
+            return workflow_error::SourceSelection2.fail();
+        }
+        Ok(basis)
+    }
+}
+
+pub(crate) fn audit_observation(
+    session: &Run<'_>,
+    proof: AuditScope,
+    dir: &Path,
+    expected: &[System],
+) -> Result<()> {
+    let report: SampleReport =
+        read(session, Purpose::Observation, &dir.join("observation.enc")).attach()?;
+    if report.scope != proof.scope {
+        return workflow_error::SnapshotOrigin2.fail();
+    }
+    let basis = proof.verify(session, dir, expected).attach()?;
+    if !basis.published(false) {
+        return workflow_error::SourceSelection2.fail();
+    }
+    let data = collect(
+        session,
+        dir,
+        report.scope.clone(),
+        basis,
+        report.purpose,
+        None,
+    )
+    .attach()?;
+    if report != data || !data.missing.is_empty() {
+        return report_error::Sample2
+            .fail()
+            .context(workflow_error::Report2);
+    }
+    if data.platforms.iter().any(|p| {
+        p.baseline.is_none()
+            || p.input.is_none()
+            || p.timing
+                .as_ref()
+                .is_none_or(|t| t.build_ms.is_none() || t.finish_ms.is_none())
+            || p.performance
+                .as_ref()
+                .is_none_or(|perf| perf.status != Some(0))
+    }) {
+        return github_error::Missing2 {
+            name: "平台样本的构建基线、状态或计时".to_owned(),
+        }
+        .fail()
+        .context(workflow_error::Github2);
+    }
+    Ok(())
 }
 
 pub(crate) fn render(args: Render, ctx: &Inputs) -> Result<()> {

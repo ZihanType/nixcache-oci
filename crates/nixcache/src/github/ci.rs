@@ -20,7 +20,7 @@ use super::{
     GithubError, Result, Run, facts, github, github_error,
     history::{Execution, Reader, Workflow},
     inputs::page_count,
-    publication, request, retry, source, timing, workflow_error,
+    publication, request, retry, source, timing, upgrade, workflow_error,
 };
 use crate::{artifact::write_new, inputs::Inputs};
 
@@ -44,6 +44,8 @@ pub enum Ci {
     Timing(timing::Timing),
     /// 交付与原运行、原尝试绑定的后续复核记录
     Review(timing::Review),
+    /// 本机只读核实原运行、附件、后续复核和计时
+    Upgrade(upgrade::Upgrade),
     /// 固定输入、密封与还原预热锁文件、登记并核实构建目标
     #[command(subcommand)]
     Source(source::Source),
@@ -60,6 +62,7 @@ impl Ci {
             Self::Capacity(args) => args.run(ctx).attach(),
             Self::Timing(args) => args.run(ctx).attach(),
             Self::Review(args) => args.run(ctx).attach(),
+            Self::Upgrade(args) => args.run(ctx).attach(),
             Self::Source(args) => args.run(ctx).attach(),
         }
     }
@@ -165,6 +168,12 @@ impl FromStr for Branch {
 #[serde(try_from = "String")]
 #[must_use]
 pub(crate) struct EventName(String);
+
+impl EventName {
+    pub(super) fn is_workflow_run(&self) -> bool {
+        self.0 == "workflow_run"
+    }
+}
 
 impl TryFrom<String> for EventName {
     type Error = GithubError;
@@ -274,6 +283,50 @@ pub(super) struct Annotation {
 }
 
 impl Reader<'_> {
+    pub(super) fn followup(&self, name: &str) -> Result<Execution> {
+        let bytes = self
+            .pages(&format!("actions/artifacts?name={name}&per_page=100"))
+            .attach()?;
+        let pages: Vec<Page> = from_slice(&bytes).context(workflow_error::Decode2)?;
+        page_count(&pages, |p| (p.total_count, p.artifacts.len())).attach()?;
+        let mut items = pages.into_iter().flat_map(|p| p.artifacts);
+        let item = items
+            .next()
+            .context(github_error::Missing2 {
+                name: name.to_owned(),
+            })
+            .context(workflow_error::Github2)?;
+        if items.next().is_some() || item.name != name {
+            return github_error::Duplicate2
+                .fail()
+                .context(workflow_error::Github2);
+        }
+        if !item.available() {
+            return github_error::Missing2 {
+                name: name.to_owned(),
+            }
+            .fail()
+            .context(workflow_error::Github2);
+        }
+        let id = item
+            .workflow_run
+            .context(github_error::Origin2)
+            .context(workflow_error::Github2)?
+            .id;
+        let run = self.run(id).attach()?;
+        if !self
+            .files(&run)
+            .attach()?
+            .iter()
+            .any(|f| f.name == name && f.available() && f.id == item.id)
+        {
+            return github_error::Origin2
+                .fail()
+                .context(workflow_error::Github2);
+        }
+        Ok(run)
+    }
+
     pub(super) fn annotations(&self, id: NonZeroU64) -> Result<Vec<Annotation>> {
         let bytes = self
             .pages(&format!("check-runs/{id}/annotations?per_page=100"))
@@ -372,6 +425,7 @@ mod tests {
             assert!(name.parse::<Branch>().is_err(), "{name}");
         }
         let event = "workflow_run".parse::<EventName>().unwrap();
+        assert!(event.is_workflow_run());
         assert_eq!(
             event,
             from_slice::<EventName>(br#""workflow_run""#).unwrap()

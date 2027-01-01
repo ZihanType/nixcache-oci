@@ -484,6 +484,50 @@ pub(crate) fn confirm_partial(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DiagnosticScope {
+    Control,
+    Platform(SystemArch),
+    BuildFailure(SystemArch),
+}
+
+/// 控制命令的附带诊断只绑定运行。构建、代理等有明确平台的诊断不能由它代替。
+pub(crate) fn audit_diagnostic(
+    session: &Run<'_>,
+    bytes: &mut [u8],
+    attempt: RunAttempt,
+    scope: DiagnosticScope,
+) -> Result<()> {
+    let (origin, body) = open_context(session.key().attach()?, bytes).attach()?;
+    let bound = match scope {
+        DiagnosticScope::Control => {
+            origin.purpose == Purpose::Diagnostic && origin.system.is_none()
+        }
+        DiagnosticScope::Platform(system) => {
+            origin.system == Some(system)
+                && (origin.purpose == Purpose::Diagnostic
+                    || origin.purpose == Purpose::BuildFailure
+                        && origin.input.as_ref().is_some_and(|i| !i.is_empty()))
+        }
+        DiagnosticScope::BuildFailure(system) => {
+            origin.system == Some(system)
+                && origin.purpose == Purpose::BuildFailure
+                && origin.input.as_ref().is_some_and(|i| !i.is_empty())
+        }
+    };
+    if !bound
+        || origin.repository != *session.repository().attach()?
+        || origin.run != session.id().attach()?
+        || origin.attempt != attempt
+        || attempt > session.attempt().attach()?
+        || origin.target != session.target
+        || body.trim_ascii().is_empty()
+    {
+        return artifact_error::Origin2.fail();
+    }
+    Ok(())
+}
+
 pub(crate) fn open_receipt(
     session: &Run<'_>,
     path: &Path,

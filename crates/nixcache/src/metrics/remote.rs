@@ -10,11 +10,13 @@ use error2::prelude::*;
 use nixcache_core::{JobId, Repository, RunAttempt};
 use tempfile::tempdir;
 
-use super::{Failure, Problem, Source, Sources, Stage, finish, metrics_error, problem};
+use super::{
+    Failure, MetricsError, Problem, Source, Sources, Stage, finish, metrics_error, problem,
+};
 use crate::{
     BuilderError,
     artifact::Run,
-    error::builder_error,
+    error::{Failures, builder_error},
     github::{
         history::{Outcome, Reader, Task},
         inputs::History,
@@ -122,6 +124,33 @@ impl JobMap {
             }
         }
         Ok((assigned, unassigned))
+    }
+}
+
+// 复算原报告时，排除在原尝试之后才执行的任务。作业读取边界已按尝试排序。
+pub(crate) fn audit_sources(
+    jobs: &[Task],
+    prefix: &JobId,
+    publish: &JobId,
+    attempt: RunAttempt,
+) -> Result<BTreeSet<String>, MetricsError> {
+    let map = JobMap {
+        build_prefix: Some(prefix.clone()),
+        publish_job: Some(publish.clone()),
+        ..JobMap::default()
+    };
+    let count = jobs.partition_point(|job| job.run_attempt <= attempt);
+    match map.expected(&jobs[..count], attempt).attach() {
+        Ok((assigned, _)) => Ok(assigned.iter().map(ToString::to_string).collect()),
+        Err(problem) => {
+            let value = Failures::from_vec(vec![Failure {
+                label: "上传作业".into(),
+                path: PathBuf::new(),
+                problem,
+            }])
+            .context(metrics_error::Mapping2)?;
+            metrics_error::Incomplete2 { value }.fail()
+        }
     }
 }
 

@@ -24,7 +24,7 @@ use crate::{
 };
 use clap::{Args, Subcommand, ValueEnum};
 use input::observe::{self, Backfill, Observe, Proof, Render};
-pub(crate) use input::observe::{Basis, Scope};
+pub(crate) use input::observe::{AuditScope, Basis, Scope, audit_observation};
 use nixcache_core::{NarDigest, Repository, RunAttempt, RunId, StoreHash, json::JsonError};
 use num_bigint::{BigInt, TryFromBigIntError};
 use num_rational::BigRational;

@@ -307,7 +307,13 @@ impl Snapshot {
 // 历史分支只投影统计所需的数据，不交付可用于提交、修复或复验的对象。
 pub(crate) fn history(input: SnapshotInput, publisher: RunAttempt) -> Result<Basis> {
     let frozen = Snapshot::<Historical>::at_freeze(input).attach()?;
-    Basis::from_frozen(&frozen.acceptance.submissions, publisher).attach()
+    Basis::from_frozen(
+        &frozen.acceptance.submissions,
+        publisher,
+        frozen.stats.complete,
+        frozen.stats.level,
+    )
+    .attach()
 }
 
 impl<State> Snapshot<State> {
