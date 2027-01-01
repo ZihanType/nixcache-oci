@@ -10,6 +10,8 @@ measure_stage() {
 }
 
 stage_event() {
-  node "$GITHUB_ACTION_PATH/../report/stage.mjs" "$measured_stage" "$@" ||
+  diagnosed "$measured_stage-$1" nixcache stage --directory "$RUNNER_TEMP" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+    --run-repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" \
+    --summary "$GITHUB_STEP_SUMMARY" "$measured_stage" "$@" ||
     echo '::warning::未取得阶段计量。'
 }

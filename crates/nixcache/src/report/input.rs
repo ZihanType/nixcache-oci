@@ -8,7 +8,16 @@ use std::{
 use error2::prelude::*;
 use futures_util::{StreamExt, stream};
 use nixcache_core::{NarDigest, RunAttempt, RunId, StoreHash, json::from_slice, timestamp};
-use serde::{Deserialize, Deserializer, de::IgnoredAny};
+use serde::{Deserialize, Deserializer, Serialize};
+pub(crate) mod observe;
+use super::{
+    Performance, Scope,
+    coverage::{Coverage, Window, reconcile},
+};
+use crate::{diagnostic::render, github::history::candidates};
+use nixcache_core::Repository;
+use nixcache_core::diagnostic;
+use std::{os::unix::fs::PermissionsExt, path::Path};
 use tempfile::tempdir;
 use time::UtcDateTime;
 use tokio::process::Command;
@@ -34,7 +43,7 @@ where
     T::deserialize(decoder).map(Some)
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PathRecord {
     id: StoreHash,
@@ -42,9 +51,17 @@ struct PathRecord {
     bytes: NonZeroU64,
     source: Source,
     covered: bool,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     archive: Option<NarDigest>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     stored: Option<NonZeroU64>,
     refs: Vec<StoreHash>,
 }
@@ -92,6 +109,7 @@ struct Page {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum File {
     Observation,
+    Publication,
     Upload,
     Inventory,
 }
@@ -99,6 +117,7 @@ pub(super) enum File {
 impl File {
     fn name(self) -> &'static str {
         match self {
+            Self::Publication => "publication.enc",
             Self::Observation => "observation.enc",
             Self::Upload => "upload-report.json",
             Self::Inventory => "ghcr-storage-report.enc",
@@ -108,6 +127,7 @@ impl File {
     /// `None` 表示上传量报告是明文，读取时无需指定解密用途。
     fn purpose(self) -> Option<Purpose> {
         match self {
+            Self::Publication => Some(Purpose::Publication),
             Self::Observation => Some(Purpose::Observation),
             Self::Upload => None,
             Self::Inventory => Some(Purpose::Inventory),
@@ -116,6 +136,7 @@ impl File {
 
     fn label(self) -> &'static str {
         match self {
+            Self::Publication => "发布凭证",
             Self::Observation => "观测记录",
             Self::Upload => "上传量",
             Self::Inventory => "存储盘点",
@@ -127,6 +148,9 @@ impl File {
 fn classify(name: &str, kind: Kind) -> Option<(File, RunAttempt)> {
     let (prefix, number) = name.rsplit_once("-attempt-")?;
     let file = match (prefix, kind) {
+        ("nixcache-publication", Kind::Reuse | Kind::Retention | Kind::Overview) => {
+            File::Publication
+        }
         ("nixcache-observation", Kind::Reuse | Kind::Retention | Kind::Overview) => {
             File::Observation
         }
@@ -180,36 +204,61 @@ struct Inventory {
     total_bytes: u128,
     complete: bool,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SampleReport {
-    measured_at: Measured,
+    scope: Scope,
     purpose: SamplePurpose,
     platforms: Vec<PlatformRecord>,
     missing: Vec<System>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PlatformRecord {
     system: System,
     paths: Vec<PathRecord>,
     attempt: RunAttempt,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     input: Option<InputHash>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     baseline: Option<BaselineHash>,
     timing: Option<Timing>,
-    // performance 属于 Action 生成的独立性能报告，历史统计只消费上面的计时与路径。
-    #[serde(rename = "performance")]
-    _performance: Option<IgnoredAny>,
+    performance: Option<Performance>,
 }
 
 /// 去重仅限单个平台的本次观测。两个统计不能分别挑选冲突记录。
 #[must_use]
+#[derive(PartialEq, Eq)]
 pub(super) struct Paths(Vec<Item>);
 
 impl Paths {
+    fn into_records(self) -> Vec<PathRecord> {
+        self.0
+            .into_iter()
+            .map(|p| {
+                let (archive, stored) = p.archive.unzip();
+                PathRecord {
+                    id: p.id,
+                    role: p.role,
+                    bytes: p.bytes,
+                    source: p.source,
+                    covered: p.covered,
+                    archive,
+                    stored,
+                    refs: p.refs,
+                }
+            })
+            .collect()
+    }
     pub(super) fn iter(&self) -> std::slice::Iter<'_, Item> {
         self.0.iter()
     }
@@ -238,6 +287,8 @@ impl TryFrom<Vec<PathRecord>> for Paths {
 
 impl SampleReport {
     fn into_row(self, run: RunId, attempt: RunAttempt) -> Result<Row, ReportError> {
+        self.scope.check(run, attempt).attach()?;
+        let attempt = self.scope.round.originating_attempt();
         let mut systems = BTreeSet::new();
         for &system in &self.missing {
             if !systems.insert(system) {
@@ -256,7 +307,17 @@ impl SampleReport {
             if !systems.insert(record.system) {
                 return report_error::DuplicateSystem2.fail();
             }
+            if self.scope.sources.get(&record.system).map(|s| s.attempt) != Some(record.attempt)
+                || record
+                    .performance
+                    .as_ref()
+                    .is_some_and(|p| p.attempt != record.attempt)
+                || record.paths.is_empty()
+            {
+                return report_error::Sample2.fail();
+            }
             platforms.push(Platform {
+                performance: record.performance,
                 system: record.system,
                 paths: record.paths.try_into().attach()?,
                 attempt: record.attempt,
@@ -268,11 +329,15 @@ impl SampleReport {
         if systems.is_empty() {
             return report_error::NoPlatforms2.fail();
         }
+        if systems.iter().ne(self.scope.sources.keys()) {
+            return report_error::Scope2.fail();
+        }
         Ok(Row {
-            at: self.measured_at.0,
+            at: self.scope.frozen_at.utc(),
             run,
             attempt,
             record: Record::Observation(Observation {
+                scope: self.scope,
                 purpose: self.purpose,
                 platforms,
                 missing: self.missing,
@@ -312,6 +377,16 @@ pub(super) fn parse(
                 },
             )
         }
+        File::Publication => {
+            let scope: Scope = from_slice(bytes).context(report_error::Json2)?;
+            scope.check(run, attempt).attach()?;
+            return Ok(Row {
+                at: scope.frozen_at.utc(),
+                run,
+                attempt,
+                record: Record::Publication(scope),
+            });
+        }
         File::Observation => {
             return from_slice::<SampleReport>(bytes)
                 .context(report_error::Json2)?
@@ -327,11 +402,83 @@ pub(super) fn parse(
     })
 }
 
+fn decoded(
+    bytes: Vec<u8>,
+    key: &ReportKey,
+    file: File,
+    args: &ReportArgs,
+    run: RunId,
+    attempt: RunAttempt,
+) -> Result<Row, ReportError> {
+    let purpose = file.purpose().context(report_error::Scope2)?;
+    let raw = key
+        .read(bytes, purpose, &args.repo, &args.target, run, attempt)
+        .context(report_error::Artifact2)?;
+    let row = parse(&raw, file, run, attempt).attach()?;
+    let target = match &row.record {
+        Record::Publication(scope) => &scope.target,
+        Record::Observation(obs) => &obs.scope.target,
+        Record::Uploads { .. } | Record::Inventory { .. } => return Ok(row),
+    };
+    if target != &args.target {
+        return report_error::Scope2.fail();
+    }
+    Ok(row)
+}
+
+fn archive_file(path: &Path) -> Result<(), ReportError> {
+    let meta = fs::symlink_metadata(path).context(report_error::Io2)?;
+    if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o600 {
+        return report_error::Archive2.fail();
+    }
+    Ok(())
+}
+
+fn list_archive(
+    dir: &Path,
+    repo: &Repository,
+) -> Result<Vec<(RunId, RunAttempt, std::path::PathBuf)>, ReportError> {
+    let mut folder = dir.to_path_buf();
+    for part in std::iter::once("").chain(repo.split('/')) {
+        folder.push(part);
+        if !folder.try_exists().context(report_error::Io2)? {
+            return Ok(Vec::new());
+        }
+        let meta = fs::symlink_metadata(&folder).context(report_error::Io2)?;
+        if !meta.is_dir() || meta.permissions().mode() & 0o777 != 0o700 {
+            return report_error::Archive2.fail();
+        }
+    }
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(folder).context(report_error::Io2)? {
+        let entry = entry.context(report_error::Io2)?;
+        let file = entry.file_name();
+        let name = file.to_str().context(report_error::Archive2)?;
+        let (run, attempt) = name.split_once('-').context(report_error::Archive2)?;
+        let (Ok(run), Ok(attempt)) = (run.parse::<RunId>(), attempt.parse::<RunAttempt>()) else {
+            return report_error::Archive2.fail();
+        };
+        let meta = fs::symlink_metadata(entry.path()).context(report_error::Io2)?;
+        if name != format!("{run}-{attempt}")
+            || !meta.is_dir()
+            || meta.permissions().mode() & 0o777 != 0o700
+        {
+            return report_error::Archive2.fail();
+        }
+        paths.push((run, attempt, entry.path()));
+    }
+    paths.sort();
+    Ok(paths)
+}
+
 pub(super) async fn actions(
     args: &ReportArgs,
-    since: UtcDateTime,
+    kind: Kind,
+    history: Option<&super::Sources>,
+    window: Window,
     issues: &mut Vec<Issue>,
-) -> Result<Vec<Row>, BuilderError> {
+) -> Result<(Vec<Row>, Coverage), BuilderError> {
+    let since = window.since;
     let token = args.auth.resolve_token().context(builder_error::Cli2)?;
     let token = token.as_str();
     let repo = &args.repo;
@@ -371,7 +518,7 @@ pub(super) async fn actions(
                 done = true;
                 continue;
             }
-            let Some((file, attempt)) = classify(&item.name, args.kind) else {
+            let Some((file, attempt)) = classify(&item.name, kind) else {
                 continue;
             };
             let Some(run) = item.workflow_run else {
@@ -398,7 +545,11 @@ pub(super) async fn actions(
             break;
         }
     }
-    let key = if selected.keys().any(|(_, file, _)| file.purpose().is_some()) {
+    let local = match history.and_then(|sources| sources.observations_directory.as_deref()) {
+        Some(dir) => list_archive(dir, repo).context(builder_error::Report2)?,
+        _ => Vec::new(),
+    };
+    let key = if !local.is_empty() || selected.keys().any(|(_, file, _)| file.purpose().is_some()) {
         Some(
             ReportKey::local(args.artifact_key_file.as_deref())
                 .context(report_error::Artifact2)
@@ -408,7 +559,7 @@ pub(super) async fn actions(
         None
     };
     let key = key.as_ref();
-    let jobs = stream::iter(selected)
+    let mut jobs = stream::iter(selected)
         .map(|((run, file, _), (attempt, name))| async move {
             let result: Result<Row, ReportError> = async {
                 let dir = tempdir().context(report_error::Io2)?;
@@ -438,12 +589,16 @@ pub(super) async fn actions(
                     return report_error::Symlink2.fail();
                 }
                 let bytes = fs::read(path).context(report_error::Io2)?;
-                if let Some(purpose) = file.purpose() {
-                    let raw = key
-                        .expect("已加载报告密钥")
-                        .read(bytes, purpose, repo, run, attempt)
-                        .context(report_error::Artifact2)?;
-                    parse(&raw, file, run, attempt).attach()
+                if file.purpose().is_some() {
+                    decoded(
+                        bytes,
+                        key.context(report_error::Scope2)?,
+                        file,
+                        args,
+                        run,
+                        attempt,
+                    )
+                    .attach()
                 } else {
                     parse(&bytes, file, run, attempt).attach()
                 }
@@ -455,7 +610,57 @@ pub(super) async fn actions(
         .buffered(4)
         .collect::<Vec<_>>()
         .await;
-    Ok(collect(jobs, issues))
+    for (run, attempt, path) in local {
+        for file in [File::Publication, File::Observation] {
+            let read = || -> Result<Row, ReportError> {
+                let path = path.join(file.name());
+                archive_file(&path).attach()?;
+                decoded(
+                    fs::read(path).context(report_error::Io2)?,
+                    key.context(report_error::Scope2)?,
+                    file,
+                    args,
+                    run,
+                    attempt,
+                )
+                .attach()
+            };
+            jobs.push((file, read()));
+        }
+    }
+    let rows = collect(jobs, issues);
+    let Some(history) = history else {
+        return Ok((
+            rows,
+            Coverage {
+                offset_minutes: window.offset.whole_minutes(),
+                min_complete_days: None,
+                days: BTreeMap::new(),
+            },
+        ));
+    };
+    let found = if issues
+        .iter()
+        .any(|i| matches!(i, Issue::Listing { .. } | Issue::MissingRun { .. }))
+    {
+        None
+    } else {
+        match candidates(
+            repo,
+            token,
+            &history.publication_workflow,
+            since,
+            window.now,
+        ) {
+            Ok(items) => Some(items),
+            Err(error) => {
+                diagnostic!("未能核实全部发布作业，{}", render(&error));
+                issues.push(Box::new(error).context(issue::History2));
+                None
+            }
+        }
+    };
+    reconcile(rows, found, window, issues).context(builder_error::Report2)
 }
 
 // 每份附件独立验证。错误只向导出报告交付序号，保留其他可用观测。
@@ -467,10 +672,18 @@ pub(super) fn collect(
     for (index, (file, result)) in jobs.into_iter().enumerate() {
         match result {
             Ok(row) => rows.push(row),
-            Err(source) => issues.push(source.context(issue::Attachment2 {
-                index: index.saturating_add(1),
-                label: file.label(),
-            })),
+            Err(source) => {
+                diagnostic!(
+                    "第 {} 份{}无效，{}",
+                    index.saturating_add(1),
+                    file.label(),
+                    render(&source)
+                );
+                issues.push(source.context(issue::Attachment2 {
+                    index: index.saturating_add(1),
+                    label: file.label(),
+                }));
+            }
         }
     }
     rows

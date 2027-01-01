@@ -1,15 +1,16 @@
 //! 工作流适配器提供的运行信息、信任根和本次命令的观测选项。
-use crate::options::error::cli_error;
-use error2::prelude::*;
 use std::{env, fs, path::PathBuf};
 
 use clap::Args;
+use error2::prelude::*;
+pub use nixcache_core::PublicKey;
 use nixcache_core::{JobId, Repository, RunAttempt, RunId};
 use nixcache_ghcr::GhcrConfig;
 
-use crate::{logging::LogLevel, options::CliError};
-
-pub use nixcache_core::PublicKey;
+use crate::{
+    logging::LogLevel,
+    options::{CliError, error::cli_error},
+};
 
 #[derive(Args, Debug, Default)]
 pub struct Inputs {
@@ -67,7 +68,10 @@ pub struct Inputs {
     pub diagnostic_key_file: Option<PathBuf>,
     #[arg(long, global = true, requires = "sealed_diagnostic_output")]
     pub diagnostic_repo: Option<Repository>,
-    /// 将公开告警另行转交给已打开的输出描述符，私有日志不得经过此通道
+    /// 失败时将标准输出与标准错误的原文合并至加密诊断
+    #[arg(long, global = true, requires_all = ["sealed_diagnostic_output", "diagnostic_repo"])]
+    pub diagnostic_log: Option<PathBuf>,
+    /// 将公开告警和进度另行转交给已打开的输出描述符，私有日志不得经过此通道
     #[arg(long, global = true)]
     pub warning_output: Option<PathBuf>,
     /// 保存 Base64 编码的 32 字节附件密钥的文件或已打开的文件描述符路径
@@ -127,6 +131,7 @@ impl Inputs {
     pub(crate) fn input(&self) -> Result<Option<String>, CliError> {
         read_field(&self.input_id_file).attach()
     }
+
     pub(crate) fn source_ref(&self) -> Result<Option<String>, CliError> {
         read_field(&self.source_ref_file).attach()
     }
@@ -154,8 +159,9 @@ pub fn in_actions() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use tempfile::tempdir;
+
+    use super::*;
 
     #[test]
     fn run_field_distinguishes_missing_unreadable_empty_and_multiline() {

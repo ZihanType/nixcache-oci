@@ -175,3 +175,88 @@ fn private_trace_survives_sealing_without_reaching_public_output() {
     assert_eq!(decrypted.stdout, raw);
     assert!(decrypted.stderr.is_empty());
 }
+
+#[test]
+fn capture_seals_failed_log_proxy_and_observed_evidence_without_changing_status() {
+    let dir = tempdir().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    let key = STANDARD.encode([29u8; 32]);
+    fs::write(file("key"), &key).unwrap();
+    fs::write(file("log"), "private external output").unwrap();
+    fs::write(
+        file("capture-failure.json"),
+        r#"{"stage":"reconcile","unproven":3}"#,
+    )
+    .unwrap();
+    fs::write(file("nixcache-proxy.private"), "private retry").unwrap();
+    fs::write(file("id"), "private-identity").unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_nixcache"))
+            .current_dir(dir.path())
+            .env("GITHUB_ACTIONS", "true")
+            .env("GITHUB_REPOSITORY", "owner/ci")
+            .env("GITHUB_RUN_ID", "101")
+            .env("GITHUB_RUN_ATTEMPT", "2")
+            .args(args)
+            .args([
+                "--system",
+                "x86_64-linux",
+                "--repo",
+                "owner/cache",
+                "--run-repository",
+                "owner/ci",
+                "--run-id",
+                "101",
+                "--run-attempt",
+                "2",
+                "--input-id-file",
+                "id",
+                "--artifact-key-file",
+                "key",
+            ])
+            .output()
+            .unwrap()
+    };
+    for duplicate in [false, true] {
+        let result = invoke(&[
+            "capture",
+            "--build-session",
+            ".",
+            "--build-json",
+            "absent",
+            "--output-receipt",
+            "receipt",
+            "--diagnostic-key-file",
+            "key",
+            "--diagnostic-repo",
+            "owner/cache",
+            "--sealed-diagnostic-output",
+            "./capture.enc",
+            "--diagnostic-log",
+            "log",
+        ]);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        let message = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            !message.contains("private")
+                && !message.contains("reconcile")
+                && !message.contains(&key)
+        );
+        assert_eq!(message.contains("无法加密附带诊断"), duplicate, "{message}");
+    }
+    assert!(file("nixcache-proxy.private").exists());
+    assert!(file("nixcache-proxy.pending").exists());
+    let open = invoke(&["artifact", "open", "diagnostic", "capture.enc", "plain"]);
+    assert!(open.status.success(), "{open:?}");
+    let plain = fs::read_to_string(file("plain")).unwrap();
+    for item in [
+        "private external output",
+        "private retry",
+        "src/command.rs:",
+        r#""captureFailure":{"stage":"reconcile","unproven":3}"#,
+    ] {
+        assert!(plain.contains(item));
+    }
+    assert!(!plain.contains(&key));
+}

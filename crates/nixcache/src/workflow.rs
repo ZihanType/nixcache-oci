@@ -1,5 +1,4 @@
 //! 发布与复验共享同一份经过认证的计划和校验错误。
-use crate::diagnostic;
 use crate::round::{ReceiptFailure, Rejection};
 use crate::{
     BuilderError,
@@ -10,6 +9,7 @@ use crate::{
         cache::{LookupFailures, RecoveryFailures},
     },
 };
+use crate::{diagnostic, report::ReportError};
 use error2::prelude::*;
 use nixcache_core::SystemArch;
 use nixcache_core::{CoreError, NarInfoParseError, TypeError, json::JsonError};
@@ -71,6 +71,7 @@ impl fmt::Display for Causes {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Failure {
+    Report,
     Github,
     StatisticsOverflow,
     NarInfo,
@@ -119,6 +120,7 @@ pub enum Failure {
     OfficialSignature,
     SnapshotIdentity,
     SpaceOverflow,
+    InsufficientSpace,
     PublishedEntry,
     MissingPathManifest,
     DiagnosticOrigin,
@@ -132,9 +134,10 @@ pub enum Failure {
     MissingArchive,
     Interrupted,
 }
-impl From<&WorkflowError> for Failure {
-    fn from(error: &WorkflowError) -> Self {
+impl Failure {
+    pub(crate) fn classify(error: &WorkflowError) -> Self {
         match error {
+            WorkflowError::Report { .. } => Self::Report,
             WorkflowError::Github { .. } => Self::Github,
             WorkflowError::StatisticsOverflow { .. } => Self::StatisticsOverflow,
             WorkflowError::NarInfo { .. } => Self::NarInfo,
@@ -183,6 +186,7 @@ impl From<&WorkflowError> for Failure {
             WorkflowError::OfficialSignature { .. } => Self::OfficialSignature,
             WorkflowError::SnapshotIdentity { .. } => Self::SnapshotIdentity,
             WorkflowError::SpaceOverflow { .. } => Self::SpaceOverflow,
+            WorkflowError::InsufficientSpace { .. } => Self::InsufficientSpace,
             WorkflowError::PublishedEntry { .. } => Self::PublishedEntry,
             WorkflowError::MissingPathManifest { .. } => Self::MissingPathManifest,
             WorkflowError::DiagnosticOrigin { .. } => Self::DiagnosticOrigin,
@@ -201,6 +205,8 @@ impl From<&WorkflowError> for Failure {
 #[derive(Debug, Error2)]
 #[error2(module, vis(pub))]
 pub enum WorkflowError {
+    #[error2(display("观测材料核实失败"))]
+    Report { source: ReportError },
     #[error2(display("{source}"))]
     Github { source: crate::github::GithubError },
     #[error2(display("验收或修复统计溢出"))]
@@ -327,6 +333,12 @@ pub enum WorkflowError {
     SnapshotIdentity { backtrace: Backtrace },
     #[error2(display("验收空间估计溢出"))]
     SpaceOverflow { backtrace: Backtrace },
+    #[error2(display("完整验收磁盘空间不足，需 {needed} 字节，可用 {available} 字节"))]
+    InsufficientSpace {
+        needed: u64,
+        available: u64,
+        backtrace: Backtrace,
+    },
     #[error2(display("原生产快照路径已隔离或选定归档不符"))]
     PublishedEntry { backtrace: Backtrace },
     #[error2(display("缺少路径清单"))]

@@ -1,6 +1,7 @@
 //! 冻结后的验收来源是经过附件认证、原生产清单摘要和逐路径签名核对的原始回执。
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    marker::PhantomData,
     path::{Path, PathBuf},
     result,
     time::Instant,
@@ -16,8 +17,10 @@ use crate::workflow::workflow_error;
 pub(crate) mod archives;
 pub(crate) mod cache;
 mod checks;
+mod delivery;
 pub(crate) mod repair;
-use crate::github;
+use crate::{github, report::Basis};
+
 use zeroize::Zeroizing;
 
 use clap::{Subcommand, ValueEnum};
@@ -61,6 +64,12 @@ pub enum Operation {
         /// 私有错误详情只可进入新建的加密诊断附件
         #[arg(long)]
         diagnostics: Option<PathBuf>,
+        /// CI 摘要只输出准许公开的数值和故障类别
+        #[arg(long)]
+        summary: Option<PathBuf>,
+        /// 仅有明确缺失或内容冲突时交付原密文供独立复核
+        #[arg(long, requires = "diagnostics")]
+        repair_directory: Option<PathBuf>,
         #[command(flatten)]
         auth: AuthTokenArgs,
     },
@@ -114,6 +123,8 @@ pub enum Operation {
         input: PathBuf,
         #[arg(long)]
         round: BuildRound,
+        #[command(flatten)]
+        output: RestoreOutput,
     },
 }
 
@@ -214,13 +225,13 @@ impl Diagnostic {
             return Self::Archives {
                 evidence: evidence.as_ref().clone(),
                 recovery: Some(RecoveryDetail {
-                    category: source.as_ref().into(),
+                    category: Failure::classify(source),
                     causes: Causes::capture(source),
                 }),
             };
         }
         Self::Failure {
-            category: error.into(),
+            category: Failure::classify(error),
             causes: Causes::capture(error),
         }
     }
@@ -247,8 +258,12 @@ pub(crate) struct SnapshotInput {
     pub snapshot_digest: SnapshotId,
 }
 
+pub(crate) struct Current;
+struct Historical;
+
 #[must_use]
-pub(crate) struct Snapshot {
+pub(crate) struct Snapshot<State = Current> {
+    state: PhantomData<State>,
     key: PublicKey,
     full: bool,
     downloads: Downloads,
@@ -273,6 +288,30 @@ impl Snapshot {
     }
 
     pub(crate) fn try_new(input: SnapshotInput) -> Result<Self> {
+        let now = UtcDateTime::now();
+        // 仅回环测试可快进验收时钟，不能倒退或更改实际冻结时刻。
+        #[cfg(feature = "test-ghcr")]
+        let now = match fixtures::get().test_verify_at {
+            Some(at) => {
+                now.max(UtcDateTime::from_unix_timestamp(at).context(workflow_error::Time2)?)
+            }
+            None => now,
+        };
+        if now >= input.expires_at.utc() {
+            return workflow_error::Window2.fail();
+        }
+        Self::at_freeze(input).attach()
+    }
+}
+
+// 历史分支只投影统计所需的数据，不交付可用于提交、修复或复验的对象。
+pub(crate) fn history(input: SnapshotInput, publisher: RunAttempt) -> Result<Basis> {
+    let frozen = Snapshot::<Historical>::at_freeze(input).attach()?;
+    Basis::from_frozen(&frozen.acceptance.submissions, publisher).attach()
+}
+
+impl<State> Snapshot<State> {
+    fn at_freeze(input: SnapshotInput) -> Result<Self> {
         let SnapshotInput {
             key,
             prepared,
@@ -289,17 +328,8 @@ impl Snapshot {
         } = input;
         let frozen_at = prepared.frozen_at();
         let start = frozen_at.utc();
-        let now = UtcDateTime::now();
-        // 仅回环测试可快进验收时钟，不能倒退或更改实际冻结时刻。
-        #[cfg(feature = "test-ghcr")]
-        let now = match fixtures::get().test_verify_at {
-            Some(at) => {
-                now.max(UtcDateTime::from_unix_timestamp(at).context(workflow_error::Time2)?)
-            }
-            None => now,
-        };
-        if now < start
-            || now >= expires_at.utc()
+        if UtcDateTime::now() < start
+            || start >= expires_at.utc()
             || submissions.iter().any(|s| expires_at > s.expires_at)
         {
             return workflow_error::Window2.fail();
@@ -420,7 +450,8 @@ impl Snapshot {
             timing: Timing::default(),
             faults: None,
         };
-        Ok(Snapshot {
+        Ok(Self {
+            state: PhantomData,
             key,
             full,
             downloads,
@@ -442,7 +473,9 @@ impl Snapshot {
             stats,
         })
     }
+}
 
+impl Snapshot {
     pub(crate) fn check_published(&self, published: &Production) -> Result<()> {
         let prepared = self.prepared();
         prepared
@@ -462,7 +495,7 @@ impl Snapshot {
         Ok(())
     }
 
-    async fn verify(mut self, oci: ReadOnly, start: Instant) -> Result<Stats> {
+    async fn verify(&mut self, oci: ReadOnly, start: Instant) -> Result<()> {
         check_private_package(&oci)
             .await
             .context(workflow_error::Builder2)?;
@@ -474,7 +507,7 @@ impl Snapshot {
         self.stats.timing.snapshot_ms = start.elapsed().as_millis();
         let head = Instant::now();
         let mut inspection = Inspection::inspect(
-            self.identity,
+            self.identity.clone(),
             &oci,
             &self.key,
             &self.archives,
@@ -488,8 +521,7 @@ impl Snapshot {
             .ensure_clean(&mut self.stats)
             .context(workflow_error::Archives2)?;
         let download = Instant::now();
-        let bytes = self
-            .downloads
+        let bytes = std::mem::take(&mut self.downloads)
             .verify(&oci, |digest, error| {
                 inspection.download_error(digest, error);
             })
@@ -504,7 +536,7 @@ impl Snapshot {
             &self.key,
             &self.acceptance,
             self.full,
-            self.official,
+            std::mem::take(&mut self.official),
             oci,
             &mut self.stats,
             |digest, failure| inspection.blob_error(digest, failure),
@@ -512,7 +544,7 @@ impl Snapshot {
         .await
         .attach();
         match (inspection.ensure_clean(&mut self.stats), result) {
-            (Ok(()), Ok(())) => Ok(self.stats),
+            (Ok(()), Ok(())) => Ok(()),
             (Ok(()), Err(error)) => Err(error),
             (Err(evidence), Ok(())) => Err(evidence.context(workflow_error::Archives2)),
             (Err(evidence), Err(source)) => {
@@ -535,12 +567,77 @@ async fn restore(session: &Run<'_>, input: &Path, round: BuildRound) -> Result<S
     .attach()
 }
 
+#[derive(clap::Args, Debug)]
+pub struct RestoreOutput {
+    #[arg(long, requires = "receipt_attempts")]
+    github_output: Option<PathBuf>,
+    #[arg(long)]
+    summary: Option<PathBuf>,
+}
+impl RestoreOutput {
+    fn write(self, stats: &Stats, inputs: &Inputs) -> Result<()> {
+        use nixcache_core::json::from_str;
+        use std::{fs::OpenOptions, io::Write};
+        if let Some(raw) = &inputs.receipt_attempts {
+            let sources: BTreeMap<SystemArch, RunAttempt> =
+                from_str(raw).context(workflow_error::Decode2)?;
+            if stats.attempts.is_empty()
+                || stats
+                    .attempts
+                    .iter()
+                    .any(|(system, attempt)| sources.get(system) != Some(attempt))
+            {
+                return workflow_error::SourceSelection2.fail();
+            }
+        }
+        if let Some(path) = self.github_output {
+            let mut out = OpenOptions::new()
+                .append(true)
+                .open(path)
+                .context(workflow_error::Io2)?;
+            let level = match stats.level {
+                Level::Full => "full",
+                Level::Incremental => "incremental",
+            };
+            let systems = stats
+                .attempts
+                .keys()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let attempts = to_string(&stats.attempts).context(workflow_error::Encode2)?;
+            writeln!(out,"round={}\nlevel={level}\nsystems={systems}\nattempts={attempts}\nfailed={}\ncomplete={}\nfrozen-at={}",stats.round,stats.failed,stats.complete,stats.frozen_at.utc().unix_timestamp()).context(workflow_error::Io2)?;
+        }
+        if let Some(path) = self.summary {
+            let mut out = OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(path)
+                .context(workflow_error::Io2)?;
+            let text = if stats.complete {
+                "已覆盖全部预期平台。"
+            } else {
+                "只验收已提交范围，整轮保持失败。"
+            };
+            writeln!(
+                out,
+                "### 统一发布\n\n已提交平台数为 {}。{text}",
+                stats.platforms
+            )
+            .context(workflow_error::Io2)?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) enum Job {
     Verify {
         oci: ReadOnly,
         input: PathBuf,
         round: BuildRound,
         diagnostics: Option<PathBuf>,
+        summary: Option<PathBuf>,
+        repair_directory: Option<PathBuf>,
     },
     Repair {
         oci: Access<Repair>,
@@ -566,18 +663,35 @@ pub(crate) enum Job {
     Restore {
         input: PathBuf,
         round: BuildRound,
+        output: RestoreOutput,
     },
 }
 
 async fn execute(operation: Job, session: &Run<'_>) -> Result<()> {
     match operation {
         Job::Verify {
-            input, round, oci, ..
+            input,
+            round,
+            oci,
+            summary,
+            ..
         } => {
             let start = Instant::now();
-            let snapshot = restore(session, &input, round).await.attach()?;
-            let stats = snapshot.verify(oci, start).await.attach()?;
-            cli_result!("{}", to_string(&stats).context(workflow_error::Encode2)?);
+            let mut snapshot = restore(session, &input, round).await.attach()?;
+            let cleanup =
+                delivery::prepare(&snapshot.stats, session.inputs, &input, summary.is_some())
+                    .attach()?;
+            let result = snapshot.verify(oci, start).await.attach();
+            if let Some(path) = summary
+                && (result.is_ok() || snapshot.stats.faults.is_some())
+            {
+                delivery::report(&path, &snapshot.stats, cleanup, start.elapsed());
+            }
+            result?;
+            cli_result!(
+                "{}",
+                to_string(&snapshot.stats).context(workflow_error::Encode2)?
+            );
         }
         Job::Repair {
             input,
@@ -618,8 +732,13 @@ async fn execute(operation: Job, session: &Run<'_>) -> Result<()> {
         } => github::snapshot(session, round, &token, &output_directory).attach()?,
         Job::Retries(oci) => repair::retries(session, oci).await.attach()?,
         Job::RepairRecovered(oci) => repair::recovered(session, oci).await.attach()?,
-        Job::Restore { input, round } => {
+        Job::Restore {
+            input,
+            round,
+            output,
+        } => {
             let snapshot = restore(session, &input, round).await.attach()?;
+            output.write(&snapshot.stats, session.inputs).attach()?;
             cli_result!(
                 "{}",
                 to_string(&snapshot.stats).context(workflow_error::Encode2)?
@@ -639,13 +758,29 @@ pub(crate) async fn run(operation: Job, ctx: &Inputs, repo: Repository) -> Resul
     }
     ctx.public_key().context(workflow_error::Cli2)?;
     let diagnostics = match &operation {
-        Job::Verify { diagnostics, .. } => diagnostics.clone(),
+        Job::Verify {
+            diagnostics,
+            repair_directory,
+            input,
+            ..
+        } => diagnostics
+            .clone()
+            .map(|path| (path, repair_directory.clone(), input.clone())),
         _ => None,
     };
     if let Err(error) = execute(operation, session).await.attach() {
-        if let Some(path) = diagnostics {
-            let body = to_vec(&Diagnostic::from_error(&error)).context(workflow_error::Encode2)?;
+        if let Some((path, repair, input)) = diagnostics {
+            let diagnostic = Diagnostic::from_error(&error);
+            let body = to_vec(&diagnostic).context(workflow_error::Encode2)?;
             if let Err(source) = seal_diagnostic(session, &path, &body).attach() {
+                return Err(source.context(workflow_error::DiagnosticWrite2 {
+                    failure: Box::new(error),
+                }));
+            }
+            if let Some(dir) = repair
+                && matches!(&diagnostic,Diagnostic::Archives{evidence,..} if evidence.repairable())
+                && let Err(source) = delivery::handoff(&dir, &input, &path).attach()
+            {
                 return Err(source.context(workflow_error::DiagnosticWrite2 {
                     failure: Box::new(error),
                 }));

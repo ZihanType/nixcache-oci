@@ -252,6 +252,7 @@ impl Temporary {
             github_token_tty: false,
             token_read_file: None,
             ready_file: None,
+            ci_directory: None,
             failure_directory: None,
             build_targets: None,
             build_session: None,

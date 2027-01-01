@@ -203,7 +203,9 @@ def check_decrypt(cli, env):
     run("artifact", "seal", "diagnostic", original, sealed, "--artifact-key-file", key,
         "--run-repository", "fixture/cache", "--run-id", "123", "--run-attempt", "1")
     decrypt = ["artifact", "decrypt", sealed]
-    report = ["report", "overview", "--repo", "fixture/cache", "--github-token-file", root / "token"]
+    report = ["report", "reuse", "--repo", "fixture/cache", "--target", "fixture/cache",
+              "--days", "30", "--utc-offset-minutes", "480",
+              "--publication-workflow", "x.yml=publish", "--github-token-file", root / "token"]
     source = ["--artifact-key-file", key]
     for args in (report, decrypt):
         for extra in (["--backup", "unused"], ["--allow-dialog"], ["--artifact-key-stored"],

@@ -13,6 +13,9 @@ inputs:
   level:
     description: 首次冻结的验收级别 full 或 incremental
     required: true
+  publication-retention-days:
+    description: 发布凭证保留天数
+    required: true
   snapshot-ttl-hours:
     description: 首次冻结后允许复验的最大小时数
     required: true
@@ -67,7 +70,7 @@ runs:
   steps:
     # Runner 补齐所有声明的输入。下标等于声明数，存在该项就说明多传了输入。
     - name: 拒绝未声明的输入
-      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[12]) != 'null' }}
+      if: ${{ toJSON(fromJSON(toJSON(inputs.*))[13]) != 'null' }}
       shell: bash
       run: |
         echo "::error::Action 收到了未声明的输入，请检查 with 中的参数名。"
@@ -77,7 +80,7 @@ runs:
       shell: bash
       env:
         CACHE_REPO: ${{ inputs.repo }}
-        INPUTS_PRESENT: ${{ inputs.repo != '' && inputs.public-key != '' && inputs.github-token != '' && inputs.artifact-key != '' && inputs.round != '' && inputs.input-attempt != '' && inputs.publish-job != '' && inputs.systems != '' && inputs.receipt-attempts != '' && inputs.level != '' && inputs.snapshot-ttl-hours != '' }}
+        INPUTS_PRESENT: ${{ inputs.repo != '' && inputs.public-key != '' && inputs.github-token != '' && inputs.artifact-key != '' && inputs.round != '' && inputs.input-attempt != '' && inputs.publish-job != '' && inputs.systems != '' && inputs.receipt-attempts != '' && inputs.level != '' && inputs.snapshot-ttl-hours != '' && inputs.publication-retention-days != '' }}
         OBSERVE: ${{ inputs.observe }}
       run: bash "$GITHUB_ACTION_PATH/../check-ghcr.sh" "$OBSERVE"
     - shell: bash
@@ -171,6 +174,34 @@ runs:
         path: ${{ runner.temp }}/snapshot.enc
         retention-days: 2
         if-no-files-found: error
+    - name: 从发布快照生成独立统计凭证
+      id: proof
+      if: always() && steps.config.outcome == 'success' && steps.finish.outcome == 'success'
+      continue-on-error: true
+      shell: bash
+      env:
+        CACHE_REPO: ${{ inputs.repo }}
+        ARTIFACT_KEY: ${{ inputs.artifact-key }}
+        PUBLIC_KEY: ${{ inputs.public-key }}
+        ROUND: ${{ inputs.round }}
+      run: |
+        source "$GITHUB_ACTION_PATH/../runtime.sh"
+        run_context
+        diagnosed proof protected_command report publication "${context[@]}" --public-key "$PUBLIC_KEY" --round "$ROUND" \
+          --input "$RUNNER_TEMP/snapshot.enc" --output "$RUNNER_TEMP/publication.enc"
+    - name: 交付独立统计凭证
+      id: save-proof
+      if: always() && steps.config.outcome == 'success' && steps.proof.outcome == 'success'
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: nixcache-publication-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/publication.enc
+        retention-days: ${{ inputs.publication-retention-days }}
+        if-no-files-found: error
+    - if: always() && steps.config.outcome == 'success' && (steps.proof.outcome == 'failure' || steps.save-proof.outcome == 'failure')
+      shell: bash
+      run: echo '::warning::独立发布凭证交付失败，历史报告无法确认当日完整性。'
     - name: 加密发布计量
       if: always() && steps.config.outcome == 'success' && inputs.observe == 'true'
       continue-on-error: true
@@ -203,7 +234,14 @@ runs:
           ${{ runner.temp }}/inputs-diagnostic.enc
           ${{ runner.temp }}/prepare-diagnostic.enc
           ${{ runner.temp }}/publish-diagnostic.enc
+          ${{ runner.temp }}/proof-diagnostic.enc
           ${{ runner.temp }}/restore-diagnostic.enc
+          ${{ runner.temp }}/renewal-start-diagnostic.enc
+          ${{ runner.temp }}/renewal-end-diagnostic.enc
+          ${{ runner.temp }}/freeze-start-diagnostic.enc
+          ${{ runner.temp }}/freeze-end-diagnostic.enc
+          ${{ runner.temp }}/restore-start-diagnostic.enc
+          ${{ runner.temp }}/restore-end-diagnostic.enc
         retention-days: 7
         if-no-files-found: ignore
     - name: 提示诊断交付失败

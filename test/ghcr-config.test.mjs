@@ -59,10 +59,15 @@ if [[ "$1" == artifact ]]; then
   [[ "$*" == *'--artifact-key-file /dev/fd/7'* && "$(cat /dev/fd/7)" == fixture-secret-key ]]
   exit 0
 fi
+if [[ $1 == gc ]]; then
+  [[ "$*" == *'--artifact-key-file /dev/fd/7'* && "$(cat /dev/fd/7)" == fixture-secret-key ]]
+  [[ "$*" == *'--diagnostic-key-file /dev/fd/9'* && "$(cat /dev/fd/9)" == fixture-secret-key ]]
+fi
 [[ "$*" == *'--github-token-file /dev/fd/8'* && "$(cat /dev/fd/8)" == fixture-secret-token ]]
 printf '%s\\n' "$*" >> "$RUNNER_TEMP/calls"
 `,{mode:0o700});
   const env={PATH:dir+':'+process.env.PATH, GITHUB_ACTION_PATH:resolve('actions',action),
+    GITHUB_OUTPUT:join(dir,'output'),GITHUB_STEP_SUMMARY:join(dir,'summary'),
     RUNNER_TEMP:dir,GITHUB_REPOSITORY:'owner/ci',GITHUB_RUN_ID:'5',GITHUB_RUN_ATTEMPT:'3',
     CACHE_REPO:'owner/cache', CACHE_TOKEN:'fixture-secret-token', ARTIFACT_KEY:'fixture-secret-key',
     PUBLIC_KEY:'pub', METRICS:'false', NIXCACHE_REPO:'other/cache', NIXCACHE_DRY_RUN:'true',
@@ -72,8 +77,7 @@ printf '%s\\n' "$*" >> "$RUNNER_TEMP/calls"
     writeFileSync(file,'');
     const result=spawnSync('bash',['-e','-c',command],{env:{...env,...options},encoding:'utf8'});
     assert.doesNotMatch(result.stdout+result.stderr,/fixture-secret/);
-    const journal=join(dir,'nixcache-uploads/gc.jsonl');
-    return {...result,calls:readFileSync(file,'utf8'),journal};
+    return {...result,calls:readFileSync(file,'utf8')};
   };
 }
 
@@ -99,34 +103,25 @@ test('GC 仅对明确的预览和执行使用指定上限和两种保留天数',
   for(const MODE of ['dry-run','apply']) {
     const measured=run({MODE,...limits,METRICS:'true'});
     assert.equal(measured.status,0,measured.stderr);
-    assert.equal(measured.calls.includes('--upload-journal'),MODE==='apply');
-    if (MODE==='dry-run') assert.equal(readFileSync(measured.journal,'utf8'),'');
+    assert.match(measured.calls,/--upload-journal .*nixcache-uploads\/gc.jsonl/);
     const result=run({MODE,...limits});
     assert.equal(result.status,0,result.stderr);
     assert.match(result.calls,/^gc --repo owner\/cache --run-repository owner\/ci /);
     assert.ok(result.calls.includes('--mode '+MODE+' --public-key pub --max-deletions 100 --retention-days 1 --snapshot-retention-days 7 '));
-    for(const name of Object.keys(limits)) {
-      for(const value of ['','0','-1','typo']) {
-        const invalid=run({MODE,...limits,[name]:value});
-        assert.notEqual(invalid.status,0);
-        assert.equal(invalid.calls,'');
-      }
-    }
+    assert.match(result.calls,/--sealed-report .*gc-report.enc --github-output .*output --summary .*summary/);
   }
-  for(const missing of ['CACHE_TOKEN','ARTIFACT_KEY','CACHE_REPO','PUBLIC_KEY']) {
+  for(const missing of ['CACHE_TOKEN','ARTIFACT_KEY','CACHE_REPO']) {
     const invalid=run({MODE:'apply',...limits,[missing]:''});
     assert.notEqual(invalid.status,0,missing);
     assert.equal(invalid.calls,'');
   }
-  for(const MODE of ['check-permissions','','typo']) {
-    const invalid=run({MODE,...limits});
-    assert.notEqual(invalid.status,0);
-    assert.equal(invalid.calls,'');
-  }
+  // 输入原样交给 Rust，缺项、冲突和非正整数由同一个参数解析器拒绝。
+  assert.match(run({MODE:'apply',...limits,MAX_DELETIONS:'bad'}).calls,/--max-deletions bad /);
+  assert.match(run({MODE:'check-permissions',...limits}).calls,/--retention-days 1 /);
   const probe=run({MODE:'check-permissions',PATH_DAYS:'',SNAPSHOT_DAYS:'',MAX_DELETIONS:'',PUBLIC_KEY:''});
   assert.equal(probe.status,0,probe.stderr);
   assert.match(probe.calls,/--mode check-permissions /);
-  assert.doesNotMatch(probe.calls,/--public-key|--max-deletions|retention-days/);
+  assert.doesNotMatch(probe.calls,/--public-key|--max-deletions|retention-days|--sealed-report/);
 });
 
 test('手动查询与存储盘点只使用 GHCR 只读身份', () => {
@@ -137,8 +132,8 @@ test('手动查询与存储盘点只使用 GHCR 只读身份', () => {
   assert.match(yaml,/CACHE_TOKEN: .*github.token/);
   assert.doesNotMatch(yaml,/id-token/);
   const report=readFileSync('actions/report/action.yml','utf8');
-  assert.match(report,/registry_command inventory/);
-  assert.match(report,/--repo "\$CACHE_REPO" --public-key "\$PUBLIC_KEY"/);
+  assert.match(report,/publication_command inventory/);
+  assert.match(report,/args=\("\$\{context\[@\]\}" --public-key "\$PUBLIC_KEY"/);
 });
 
 test('手动查询将筛选表达式按单个参数原样传递', () => {

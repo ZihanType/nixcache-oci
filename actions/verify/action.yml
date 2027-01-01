@@ -59,7 +59,8 @@ runs:
         name: nixcache-verify-diagnostic-attempt-${{ github.run_attempt }}
         path: |
           ${{ runner.temp }}/download-diagnostic.enc
-          ${{ runner.temp }}/restore-diagnostic.enc
+          ${{ runner.temp }}/verify-start-diagnostic.enc
+          ${{ runner.temp }}/verify-end-diagnostic.enc
           ${{ runner.temp }}/verify-diagnostic.enc
           ${{ runner.temp }}/verification-diagnostic.enc
         retention-days: 7

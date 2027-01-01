@@ -1,16 +1,4 @@
 //! 收尾只接受原登记图的构建结果。报告、磁盘明细和钩子都不能单独授予签名权限。
-use crate::error::builder_error;
-use crate::nix::diagnostic::{Decision, Stage};
-use crate::server::error::build_error;
-use crate::server::error::proxy_error;
-use crate::server::{
-    ServerCause,
-    error::{BuildKind, ProxyKind},
-};
-use error2::prelude::*;
-use nixcache_core::error::core_error;
-use nixcache_core::{Repository, Timestamp};
-use nixcache_core::{cli_result, diagnostic};
 use std::{
     collections::{HashMap, HashSet},
     fs::{read, read_to_string},
@@ -21,14 +9,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::diagnostic::messages;
+use error2::prelude::*;
 use futures_util::{
     StreamExt,
     stream::{self, FuturesUnordered},
 };
-use nixcache_core::json::{JsonError, from_slice};
 use nixcache_core::{
-    BuildReceipt, NarDigest, PathOutcome, RunAttempt, RunId, StoreHash, StorePath, SystemArch,
+    BuildReceipt, NarDigest, PathOutcome, Repository, RunAttempt, RunId, StoreHash, StorePath,
+    SystemArch, Timestamp, cli_result, diagnostic,
+    error::core_error,
+    json::{JsonError, from_slice},
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
@@ -52,15 +42,22 @@ use super::{
 };
 use crate::{
     artifact::private_file,
+    diagnostic::messages,
+    error::builder_error,
     inputs::Inputs,
     nix::{
         ClosureEngine, NixCli, STORE_PATH_BATCH_SIZE,
-        diagnostic::{Cause, Failures, Group},
+        diagnostic::{Cause, Decision, Failures, Group, Stage},
         exporter::ExportPhase,
         filter::NixPathInfoItem,
     },
     receipt::{
         Capture, CaptureMode, Submission, content, has_private_signature, official_signature,
+    },
+    sample::CaptureOutput,
+    server::{
+        ServerCause,
+        error::{BuildKind, ProxyKind, build_error, proxy_error},
     },
 };
 
@@ -74,7 +71,7 @@ fn save(path: &Path, bytes: &[u8]) -> Result<(), ProxyError> {
 pub async fn capture(
     dir: &Path,
     report: &Path,
-    output: &Path,
+    output: &CaptureOutput,
     system: SystemArch,
     repo: &Repository,
     ctx: &Inputs,
@@ -88,7 +85,7 @@ pub async fn capture(
             .build()
             .context(proxy_error::Build2));
     };
-    if output.exists() {
+    if output.occupied(system) {
         return Err(build_error::OutputExists2
             .build()
             .context(proxy_error::Build2));
@@ -124,10 +121,13 @@ pub async fn capture(
                     .build()
                     .context(proxy_error::Build2));
             }
-            save(output, &bytes).attach()
+            output
+                .save(dir, ctx, &submission, &bytes)
+                .context(proxy_error::Project2)
         }
         2 => {
             save(&dir.join("empty"), b"empty\n").attach()?;
+            output.empty().context(proxy_error::Project2)?;
             cli_result!("本平台没有可发布的构建产物");
             Ok(())
         }

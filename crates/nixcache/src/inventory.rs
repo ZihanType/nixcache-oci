@@ -1,21 +1,20 @@
-use nixcache_core::json::json_error;
-use nixcache_core::{public_notice, public_warning};
+use error2::prelude::*;
+use nixcache_core::{json::json_error, public_notice, public_warning};
+
 // 独立核对 已验签的生产快照与 Packages 可读版本，始终通过 HEAD 核实归档，不下载 NAR。
 use crate::error::builder_error;
-use error2::prelude::*;
 mod diagnostic;
 
-use nixcache_core::widen;
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     fmt::Debug,
     num::NonZeroUsize,
+    path::Path,
 };
 
 use diagnostic::{Failure, Operation, Reason};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use nixcache_core::json::from_slice;
-use nixcache_core::{SystemArch, timestamp};
+use nixcache_core::{SystemArch, json::from_slice, timestamp, widen};
 use nixcache_ghcr::{
     ContentDigest, DescriptorMediaType as Media, INDEX_TAG, OciClient, OciDescriptor as Descriptor,
     ReqwestTransport, error::oci_error, reader,
@@ -26,9 +25,18 @@ use time::UtcDateTime;
 use tokio::fs;
 
 use crate::{
-    BuilderError, cli::ReadArgs, error::Failures, init::check_private_package, inputs::Inputs,
-    options::DEFAULT_BASELINE_TAG as TAG, production::Production, receipt::check_entry,
+    BuilderError,
+    artifact::{Purpose, Run, deliver_as},
+    cli::ReadArgs,
+    error::Failures,
+    gc_report::format_size,
+    init::check_private_package,
+    inputs::Inputs,
+    options::DEFAULT_BASELINE_TAG as TAG,
+    production::Production,
+    receipt::check_entry,
     server::read_index,
+    stage::append,
 };
 
 // 每页 100 项，沿用历史枚举和同时在途的请求上限。
@@ -135,6 +143,7 @@ where
 
 impl TryFrom<ManifestFields> for Manifest {
     type Error = InventoryError;
+
     fn try_from(fields: ManifestFields) -> Result<Self, Self::Error> {
         match (fields.manifests, fields.layers, fields.config) {
             (Some(manifests), None, None) => Ok(Self::Index(manifests)),
@@ -194,6 +203,39 @@ struct Report<'a> {
     started_at: String,
     measured_at: String,
     inventory: Inventory<'a>,
+}
+
+impl Report<'_> {
+    // 只使用内部分类名、固定原因和规则化时刻。对象身份和错误详情只进密文。
+    fn summary(&self) -> String {
+        let inventory = &self.inventory;
+        let mut text = format!(
+            "## GHCR 存储占用\n\n|GHCR 可核算占用<sup>1, 2</sup>{}|\n|---:|\n|**{}**|\n\n采集时间：{} 至 {}。\n\n",
+            if inventory.complete {
+                ""
+            } else {
+                "（不完整）"
+            },
+            format_size(inventory.total_bytes),
+            self.started_at,
+            self.measured_at
+        );
+        if !inventory.complete {
+            let issues = inventory
+                .issues
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("、");
+            text.push_str(&format!("> ⚠️ **统计不完整** {issues}。\n\n"));
+        }
+        text.push_str("|存储内容²|实际占用|\n|---|---:|\n");
+        for part in &inventory.categories {
+            text.push_str(&format!("|{}|{}|\n", part.label, format_size(part.bytes)));
+        }
+        text.push_str("\n<sub>¹ 存在不可观测占用。无可读取记录引用的孤立 blob、删除后的后台保留及中断上传临时数据无法完整核算，未计入上述占用，也不视为零。<br>² 所有对象按内容摘要在整个包内去重，按 GHCR 实际保存格式计量。KB、MB、GB 按 1024 进位。</sub>\n");
+        text
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -552,6 +594,7 @@ pub async fn run(
     args: ReadArgs,
     request_budget: NonZeroUsize,
     ctx: &Inputs,
+    sealed_summary: Option<&Path>,
 ) -> Result<(), BuilderError> {
     let (repo, registry, credentials) = args
         .oci
@@ -667,14 +710,19 @@ pub async fn run(
         measured_at: timestamp::precise_z(UtcDateTime::now()),
         inventory,
     };
-    fs::write(
-        args.output,
-        to_vec_pretty(&report)
-            .context(json_error::Encode2)
-            .context(builder_error::Json2)?,
-    )
-    .await
-    .context(builder_error::Io2)?;
+    let bytes = to_vec_pretty(&report)
+        .context(json_error::Encode2)
+        .context(builder_error::Json2)?;
+    if let Some(summary) = sealed_summary {
+        let run = Run::new(ctx, Some(repo.clone()), None).context(builder_error::Artifact2)?;
+        deliver_as(&run, Purpose::Inventory, &args.output, &bytes)
+            .context(builder_error::Artifact2)?;
+        append(summary, &report.summary()).attach()?;
+    } else {
+        fs::write(args.output, bytes)
+            .await
+            .context(builder_error::Io2)?;
+    }
     if let Some(failures) = Failures::from_vec(scan.failures) {
         return Err(inventory_error::Incomplete2 { value: failures }
             .build()
@@ -687,12 +735,37 @@ pub async fn run(
 mod tests {
     use clap::Parser;
     use nixcache_core::json::from_str;
+    use nixcache_ghcr::{RegistryCredentials, manifest::INITIAL_MARKER};
     use serde_json::to_string;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
     use super::*;
     use crate::cli::{Cli, Commands};
-    use nixcache_ghcr::{RegistryCredentials, manifest::INITIAL_MARKER};
+
+    #[test]
+    fn public_inventory_summary_contains_only_observed_totals_and_fixed_reasons() {
+        let mut scan = Scan::default();
+        for incomplete in [false, true] {
+            if incomplete {
+                scan.issues.insert(Reason::Invalid);
+            }
+            let report = Report {
+                repository: "private-repository",
+                started_at: "2026-12-02T23:59:00Z".into(),
+                measured_at: "2026-12-03T00:00:00Z".into(),
+                inventory: scan.report().unwrap(),
+            };
+            let text = report.summary();
+            assert!(text.contains("GHCR 可核算占用<sup>1, 2</sup>"));
+            assert!(text.contains("**0 KB**") && text.contains("当前生产索引引用的 NAR|0 KB"));
+            assert!(text.contains("2026-12-02T23:59:00Z 至 2026-12-03T00:00:00Z"));
+            assert!(!text.contains(report.repository));
+            assert_eq!(text.contains("统计不完整"), incomplete);
+            assert_eq!(text.contains("元数据读取或校验失败"), incomplete);
+            assert_eq!(text.matches("<br>").count(), 1);
+            assert!(text.ends_with("</sub>\n"));
+        }
+    }
 
     #[tokio::test]
     async fn history_heads_and_final_check_share_the_configured_budget() {

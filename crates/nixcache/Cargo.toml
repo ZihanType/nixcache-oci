@@ -29,6 +29,7 @@ ring = { workspace = true, features = ["std"] }
 scc = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
+serde-saphyr = { workspace = true, features = ["deserialize"] }
 strum = { workspace = true, features = ["std", "derive"] }
 error2 = { workspace = true, features = ["derive"] }
 tempfile = { workspace = true, features = ["getrandom"] }

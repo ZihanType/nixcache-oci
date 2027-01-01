@@ -60,6 +60,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '26'
+      - name: 构建代理会话测试使用的原生控制器
+        run: cargo build --locked -p nixcache
       - run: node --test test/*.test.mjs
       - name: Run ActionLint
         uses: raven-actions/actionlint@v2

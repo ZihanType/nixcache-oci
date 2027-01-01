@@ -1,15 +1,17 @@
 //! 附带诊断不会决定原命令的退出码。代理仍在运行时只能记录已密封的位置，不能移除它的日志。
 use std::{
-    fs,
-    io::{self, ErrorKind},
+    fs::{self, OpenOptions},
+    io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
 };
 
-use super::{Inputs, Result, Run, deliver, write_new};
 use clap::{Args, ValueEnum};
 use error2::prelude::*;
 use nixcache_core::{Repository, SystemArch, public_warning};
 use zeroize::Zeroizing;
+
+use super::{Inputs, Result, Run, artifact_error, deliver, required_key, write_new};
+use crate::cli::Commands;
 
 #[derive(Debug, Copy, Clone, ValueEnum, PartialEq, Eq)]
 enum Stage {
@@ -20,6 +22,14 @@ enum Stage {
     Stop,
     Gc,
     Inventory,
+}
+
+#[derive(Debug, Copy, Clone, ValueEnum, PartialEq, Eq)]
+enum SessionOutcome {
+    Success,
+    Failure,
+    Cancelled,
+    Skipped,
 }
 
 #[derive(Args, Debug)]
@@ -42,6 +52,10 @@ pub struct Sources {
     proxy_directory: Option<PathBuf>,
     #[arg(long)]
     failed: bool,
+    #[arg(long, requires_all=["proxy_directory","github_output"], conflicts_with="failed")]
+    session_outcome: Option<SessionOutcome>,
+    #[arg(long, requires = "session_outcome")]
+    github_output: Option<PathBuf>,
 }
 
 fn source(path: &Path) -> io::Result<Vec<u8>> {
@@ -73,8 +87,64 @@ fn append(raw: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 impl Sources {
-    pub(super) fn seal(self, ctx: &Inputs) -> Result<()> {
-        let session = Run::new(ctx, Some(self.repo), self.system).attach()?;
+    /// `None` 表示命令不需要合并外部原文，仍按普通路径交付诊断。
+    pub(crate) fn for_command(command: &Commands, ctx: &Inputs) -> Option<Self> {
+        let log = ctx.diagnostic_log.clone()?;
+        let output = ctx.sealed_diagnostic_output.clone()?;
+        let (stage, system, build_session) = match command {
+            #[cfg(unix)]
+            Commands::Capture {
+                system,
+                build_session,
+                ..
+            } => (Stage::Capture, Some(*system), Some(build_session.clone())),
+            Commands::Gc(_) => (Stage::Gc, None, None),
+            Commands::Inventory { .. } => (Stage::Inventory, None, None),
+            _ => return None,
+        };
+        let proxy_directory = build_session
+            .as_ref()
+            .and_then(|_| output.parent())
+            .map(Path::to_path_buf);
+        Some(Self {
+            repo: ctx.diagnostic_repo.clone()?,
+            system,
+            stage,
+            output,
+            trace: None,
+            failed_log: Some(log),
+            build_session,
+            proxy_directory,
+            failed: false,
+            session_outcome: None,
+            github_output: None,
+        })
+    }
+
+    pub(crate) fn finish(mut self, ctx: &Inputs, trace: PathBuf, failed: bool) -> Result<()> {
+        self.trace = Some(trace);
+        self.failed = failed;
+        if !failed {
+            self.failed_log = None;
+        }
+        let session = Run {
+            inputs: ctx,
+            target: Some(self.repo.clone()),
+            system: self.system,
+            key: Some(required_key(ctx.diagnostic_key_file.as_deref()).attach()?),
+        };
+        self.seal_with(&session).attach()
+    }
+
+    pub(super) fn seal(mut self, ctx: &Inputs) -> Result<()> {
+        if let Some(outcome) = self.session_outcome {
+            self.failed = self.stage != Stage::Stop || outcome == SessionOutcome::Failure;
+        }
+        let session = Run::new(ctx, Some(self.repo.clone()), self.system).attach()?;
+        self.seal_with(&session).attach()
+    }
+
+    fn seal_with(self, session: &Run<'_>) -> Result<()> {
         let mut raw = Zeroizing::new(Vec::new());
         for path in [self.failed_log, self.trace].into_iter().flatten() {
             append(&mut raw, &read(&path));
@@ -134,15 +204,17 @@ impl Sources {
                 }
             }
             if self.stage != Stage::Capture {
-                let log = dir.join("nixcache-proxy.log");
-                match source(&log) {
-                    Ok(bytes) => {
-                        append(&mut raw, &bytes);
-                        consumed.push(log);
-                    }
-                    Err(error) => {
-                        public_warning!("::warning::读取代理日志失败，保留原文件。");
-                        append(&mut raw, format!("读取代理日志失败，{error}").as_bytes());
+                for name in ["nixcache-proxy.log", "nixcache-proxy-control.private"] {
+                    let log = dir.join(name);
+                    match source(&log) {
+                        Ok(bytes) => {
+                            append(&mut raw, &bytes);
+                            consumed.push(log);
+                        }
+                        Err(error) => {
+                            public_warning!("::warning::读取代理日志失败，保留原文件。");
+                            append(&mut raw, format!("读取代理日志失败，{error}").as_bytes());
+                        }
                     }
                 }
             }
@@ -154,7 +226,20 @@ impl Sources {
             );
         }
         if !raw.is_empty() {
-            deliver(&session, &self.output, &raw).attach()?;
+            deliver(session, &self.output, &raw).attach()?;
+            if let Some(file) = self.github_output {
+                let path = self
+                    .output
+                    .to_str()
+                    .filter(|value| !value.contains(['\r', '\n']))
+                    .context(artifact_error::InvalidPath2)?;
+                let mut output = OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(file)
+                    .context(artifact_error::Io2)?;
+                writeln!(output, "diagnostic={path}").context(artifact_error::Io2)?;
+            }
             if let Some((marker, bytes)) = checkpoint {
                 write_new(&marker, format!("{bytes:x}").as_bytes()).attach()?;
             }

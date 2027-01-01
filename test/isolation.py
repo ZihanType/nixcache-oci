@@ -234,15 +234,16 @@ def check_isolation(cli, env, check, packages, blobs, writes, tags, manifests,
     action.mkdir()
     cli.install(runner)
     (runner / "report").symlink_to(Path("actions/report").resolve())
-    (action / "summary.mjs").symlink_to(Path("actions/verify/summary.mjs").resolve())
-    (runner / "restore-snapshot.sh").write_text('protected_command snapshot restore --input snapshot.enc --round "$ROUND" "$@"\n')
-    (runner / "snapshot.enc").write_bytes(current.read_bytes())
+    (runner / "gh").write_text('#!/usr/bin/env bash\nset -eu\n[[ "$*" == *"--name nixcache-snapshot-attempt-1"* ]]\ncp "$RUNNER_TEMP/source.enc" snapshot.enc\n')
+    (runner / "gh").chmod(0o700)
+    (runner / "source.enc").write_bytes(current.read_bytes())
     worker = dict(env, PATH=f'{runner}:{env["PATH"]}', GITHUB_ACTION_PATH=str(action),
                   RUNNER_TEMP=str(runner), GITHUB_STEP_SUMMARY=str(runner / "summary"),
                   CACHE_TOKEN=cli.token, ARTIFACT_KEY=cli.artifact_key, OBSERVE="false",
                   ROUND="1", RECEIPT_ATTEMPTS=json.dumps({linux: 1}))
     def verify_failure():
-        (runner / "verify-diagnostic.enc").unlink(missing_ok=True)
+        for name in ["verify-diagnostic.enc","verification-diagnostic.enc","snapshot.enc"]:
+            (runner / name).unlink(missing_ok=True)
         result = subprocess.run(["bash", "actions/verify/download.sh"], env=worker, timeout=60,
                                 capture_output=True)
         assert result.returncode == 1
@@ -255,6 +256,9 @@ def check_isolation(cli, env, check, packages, blobs, writes, tags, manifests,
     packages.archive_status.clear()
     faults = verify_failure()
     assert faults["missing"] == 0 and faults["conflict"] == 1
+    summary = (runner / "summary").read_text()
+    assert "验收失败" in summary and "内容冲突 1" in summary and "鉴权失败 1" in summary
+    assert path not in summary and digest not in summary
     delivered = runner / "repair/snapshot.enc"
     diagnostic_file = runner / "repair/verify-diagnostic.enc"
     assert delivered.read_bytes() == current.read_bytes()

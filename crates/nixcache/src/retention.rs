@@ -8,7 +8,7 @@ use std::{
 
 use error2::prelude::*;
 use nixcache_core::{
-    NarDigest, PublicKey, StoreHash,
+    NarDigest, PublicKey, StoreHash, diagnostic, public_warning,
     retention::{ManagedArchive, retention_cutoff},
 };
 use nixcache_ghcr::{
@@ -20,12 +20,15 @@ use nixcache_ghcr::{
 use time::UtcDateTime;
 
 use crate::{
+    artifact::Run,
     cli::{DeletionLimit, GcPolicy, GcReportFormat},
+    diagnostic::render,
     display::elapsed,
     error::{BuilderError, builder_error},
     gc_report::{Event, GcReport, Status},
     init::check_scheduling,
     inputs::Inputs,
+    metrics::preview_journal,
     production::{Changes, Production, publication_time},
     progress::Progress,
     registry::Access,
@@ -164,9 +167,28 @@ pub(crate) async fn run_retained_gc(ctx: &Inputs, mode: Mode<'_>) -> Result<(), 
         Mode::Apply(policy, writer) => (policy, (*writer).clone(), Some(writer)),
     };
     let dry_run = writer.is_none();
+    let delivery = if let Some(destination) = &policy.delivery {
+        let session =
+            Run::new(ctx, Some(oci.repo().clone()), None).context(builder_error::Artifact2)?;
+        session.key().context(builder_error::Artifact2)?;
+        Some((session, destination))
+    } else {
+        None
+    };
     let started = Instant::now();
-    let mut report = GcReport::new(policy.report_format, policy.report_file.as_deref())
-        .context(builder_error::Io2)?;
+    if dry_run
+        && let Some(path) = &ctx.upload_journal
+        && let Err(error) = preview_journal(path).attach()
+    {
+        public_warning!("::warning::未能保存回收预览上传计量。");
+        diagnostic!("回收预览计量失败，{}", render(&error));
+    }
+    let mut report = if delivery.is_some() {
+        GcReport::encrypted()
+    } else {
+        GcReport::new(policy.report_format, policy.report_file.as_deref())
+            .context(builder_error::Io2)?
+    };
     if policy.report_format == GcReportFormat::Human {
         report.emit(Event::Started {
             retention_days: policy.retention_days.get(),
@@ -185,6 +207,15 @@ pub(crate) async fn run_retained_gc(ctx: &Inputs, mode: Mode<'_>) -> Result<(), 
         ));
     }
     report.finish(result.is_ok());
+    if let Some((session, destination)) = delivery
+        && let Err(error) = report.deliver(&session, destination).attach()
+    {
+        if result.is_ok() {
+            return Err(error);
+        }
+        public_warning!("::warning::未能交付回收报告。");
+        diagnostic!("回收报告交付失败，{}", render(&error));
+    }
     result
 }
 

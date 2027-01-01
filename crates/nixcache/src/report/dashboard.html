@@ -5,7 +5,7 @@
 <style>
 *{box-sizing:border-box}body{margin:auto;max-width:1160px;padding:36px 5%;font:15px/1.6 system-ui;color:#183248;background:#f5f8fa}header,nav,.grid{display:flex;flex-wrap:wrap;align-items:center;gap:14px}header{justify-content:space-between}h1,h2,p{margin:4px 0}h2{font-size:18px;margin-top:25px}nav{padding:12px 0}select,input{display:block;padding:8px 10px;background:white;border:1px solid #bdcbd6;border-radius:6px;color:inherit;font:inherit}label,small,p{font-size:13px;color:#435d70}article,.panel{background:white;border:1px solid #dbe4eb;border-radius:12px;padding:18px}.grid{align-items:stretch;margin:12px 0}article{flex:1 1 270px;min-width:0}strong{display:block;font-size:25px;font-weight:650}svg{width:100%;height:98px}svg text{font-size:10px;fill:#587389}#alerts{color:#86500d;margin:14px 0}table{border-collapse:collapse;width:100%;white-space:nowrap}td,th{text-align:right;padding:9px;border-bottom:1px solid #ddd}td:first-child,th:first-child{text-align:left}.panel{overflow:auto}section:empty{display:none}details{margin:10px 0}summary{cursor:pointer}
 </style>
-<header><h1>Nix 缓存观测</h1><small>北京时间 · 本地离线报告</small></header>
+<header><h1>Nix 缓存观测</h1><small><span id="offset"></span> · 本地离线报告</small></header>
 <nav><label>开始日期<input type="date" id="from"></label><label>结束日期<input type="date" id="to"></label>
 <label>构建平台<select id="platform"><option value="all">全部平台</option></select></label>
 <label>构建用途<select id="purpose"><option value="all">全部构建</option><option value="regular">正式构建</option><option value="prewarm">系统预热</option></select></label>
@@ -24,7 +24,19 @@ const main=document.querySelector('main'), day=86400000;
 const bytes=n=>{let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(1)+' '+['B','KiB','MiB','GiB','TiB'][i]};
 const rate=n=>n.toFixed(2)+'%', count=n=>n.toLocaleString('zh-CN');
 for(const id of ['from','to']){const el=$(id);el.min=data.start;el.max=data.end;el.value=id==='from'?data.start:data.end}
+$('offset').textContent='UTC 偏移 '+data.coverage.offsetMinutes+' 分钟';
 $('alerts').textContent=data.issues.join(' · ');
+const details=document.createElement('details'), title=document.createElement('summary');
+const coverage=Object.entries(data.coverage.days);
+title.textContent='完整观测 '+coverage.filter(([,state])=>state==='完整').length+' 天';
+if(data.coverage.minCompleteDays) title.textContent+='，模拟至少需要 '+data.coverage.minCompleteDays+' 天';
+details.append(title);
+for(const [date,status] of coverage) {
+  const line=document.createElement('div');
+  line.textContent=date+' · '+status;
+  details.append(line);
+}
+if(coverage.length) $('alerts').after(details);
 function add(parent,tag,text,cls){const el=document.createElement(tag);if(text!=null)el.textContent=text;if(cls)el.className=cls;parent.append(el);return el}
 function graph(parent,rows,title,get,format,color){
   const card=add(parent,'article');add(card,'small',title);
@@ -88,7 +100,7 @@ function render(){
   }
   if(!main.childElementCount && !data.retention.length)add(main,'p','当前查询范围内没有可用的观测记录。');
   if(data.retention.length){
-    add(main,'h2','保留策略模拟 · 原始查询全时段');
+    add(main,'h2','保留策略模拟 · 仅完整且已结束的观测日');
     const panel=add(main,'div',null,'panel'),table=add(panel,'table'),head=add(table,'tr');
     for(const cell of ['运行时 / 构建 / 探针（天）','可复用路径占比','平均归档','峰值归档','期末归档'])add(head,'th',cell);
     for(const s of data.retention){

@@ -64,7 +64,8 @@ SSH 下给 `proxy --personal`、`auth status`、`metadata` 和 `list` 加 `--non
 ## 历史查询
 
 ```fish
-nixcache report overview --repo owner/ci --github-token-file "$token_file" --artifact-key-file "$artifact_file" --days 14 --html cache.html
+nixcache report overview --repo owner/ci --github-token-file "$token_file" --artifact-key-file "$artifact_file" \
+    --target owner/cache --publication-workflow 'build.yml=发布' --utc-offset-minutes 480 --min-complete-days 14 --days 30 --html cache.html
 ```
 
 工具把指定的令牌交给 GitHub CLI，读取运行仓库的工作流附件。按运行、尝试和平台对照[构建复用与收尾耗时](docs/operations.md#构建观测)。单独查询 `uploads`、`reuse` 和 `retention` 只需 GitHub 侧的访问权限和相应的附件密钥。加 `--json` 可输出汇总数据。配置、数据范围和失败处理见[历史报告](docs/operations.md#历史报告)。
@@ -102,6 +103,7 @@ cargo nextest run --locked -p nixcache-ghcr
 cargo nextest run --locked --workspace
 cargo test --locked --workspace --doc
 env RUSTFLAGS="--cfg nixcache_loom" cargo nextest run --locked -p nixcache-ghcr --features loom --test token_loom
+cargo build --locked -p nixcache
 node --test test/*.test.mjs
 bash test/test-e2e.sh
 ```

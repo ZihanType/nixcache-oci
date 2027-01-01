@@ -1,15 +1,14 @@
 //! 按每次成功发布时间回放观测。只在本机计算，不能更新生产账本。
-use crate::report::issue;
 use crate::report::report_error;
 use error2::prelude::*;
 use nixcache_core::widen;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use nixcache_core::StoreHash;
 use serde::Serialize;
 use time::{Duration, UtcDateTime};
 
-use super::{Issue, Item, Observation, ReportError, Role, Source, local_day};
+use super::{Item, Observation, ReportError, Role, Source};
 
 // ADR 0021 固定四组模拟策略，独立探针在各方案中均保留三天。
 const PROBE_DAYS: i64 = 3;
@@ -41,11 +40,17 @@ fn replay(
     for (now, observation) in rows {
         let paths = observation.platforms.iter().flat_map(|p| p.paths.iter());
         // 各平台同时读取旧快照，先核对可复用路径，再更新本轮全部用途。
-        for p in paths.clone().filter(|p| {
-            p.role != Role::Probe
-                && p.archive.is_some()
-                && !matches!(p.source, Source::Local | Source::Missing)
-        }) {
+        for p in observation
+            .platforms
+            .iter()
+            .filter(|platform| platform.attempt == observation.scope.round.originating_attempt())
+            .flat_map(|p| p.paths.iter())
+            .filter(|p| {
+                p.role != Role::Probe
+                    && p.archive.is_some()
+                    && !matches!(p.source, Source::Local | Source::Missing)
+            })
+        {
             requests = requests
                 .checked_add(1)
                 .context(report_error::CountOverflow2)?;
@@ -109,22 +114,7 @@ fn replay(
     })
 }
 
-pub(super) fn compare(
-    rows: &[(UtcDateTime, Observation)],
-    issues: &mut Vec<Issue>,
-) -> Result<Vec<Simulation>, ReportError> {
-    if rows
-        .iter()
-        .filter(|(_, o)| !o.platforms.is_empty() && o.missing.is_empty())
-        .map(|(t, _)| local_day(*t).attach())
-        .collect::<Result<BTreeSet<_>, _>>()
-        .attach()?
-        .len()
-        < 14
-    {
-        issues.push(issue::Insufficient2.build());
-        return Ok(Vec::new());
-    }
+pub(super) fn compare(rows: &[(UtcDateTime, Observation)]) -> Result<Vec<Simulation>, ReportError> {
     [(3, 3), (3, 1), (7, 3), (7, 1)]
         .into_iter()
         .map(|(runtime, build)| replay(rows, runtime, build).attach())
@@ -168,7 +158,6 @@ mod tests {
                 observation(&dep),
             ),
         ];
-        assert!(compare(&rows, &mut Vec::new()).unwrap().is_empty());
         let result = replay(&rows, 3, 1).unwrap();
         assert_eq!(result.hits, 1);
         assert_eq!(result.peak_bytes, 5);
@@ -180,7 +169,7 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let results = compare(&days, &mut Vec::new()).unwrap();
+        let results = compare(&days).unwrap();
         assert_eq!(results.len(), 4);
         assert_eq!(results[1].hits, 13);
     }

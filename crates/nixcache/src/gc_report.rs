@@ -1,6 +1,4 @@
 //! GC 的机器事件、人类日志和 Summary 共用同一份记录；数量与实际删除请求分开核算。
-use crate::display::{Unit, capacity};
-use nixcache_core::{cli_result, public_warning};
 use std::{
     collections::HashMap,
     env,
@@ -9,14 +7,22 @@ use std::{
     path::Path,
 };
 
-use nixcache_core::NarDigest;
+use error2::prelude::*;
+use nixcache_core::{NarDigest, cli_result, json::json_error, public_warning};
 use serde::Serialize;
 use serde_json::to_string;
 
-use crate::cli::GcReportFormat;
+use crate::{
+    artifact::{Purpose, Run, deliver_as},
+    cli::{GcDelivery, GcReportFormat},
+    display::{Unit, capacity},
+    error::{BuilderError, builder_error},
+    stage::append,
+};
 
 pub(crate) struct GcReport {
     human: bool,
+    sealed: bool,
     file: Option<File>,
     events: Vec<Event>,
     audit_failed: bool,
@@ -27,13 +33,28 @@ impl GcReport {
         let file = path.map(File::create).transpose()?;
         Ok(Self {
             human: format == GcReportFormat::Human,
+            sealed: false,
             file,
             events: Vec::new(),
             audit_failed: false,
         })
     }
 
+    pub(crate) fn encrypted() -> Self {
+        Self {
+            human: false,
+            sealed: true,
+            file: None,
+            events: Vec::new(),
+            audit_failed: false,
+        }
+    }
+
     pub(crate) fn emit(&mut self, event: Event) {
+        if self.sealed {
+            self.events.push(event);
+            return;
+        }
         let line = event.line();
         if line.is_err() {
             self.audit_failed = true;
@@ -54,6 +75,57 @@ impl GcReport {
             cli_result!("{line}");
         }
         self.events.push(event);
+    }
+
+    pub(crate) fn deliver(
+        &self,
+        session: &Run<'_>,
+        destination: &GcDelivery,
+    ) -> Result<(), BuilderError> {
+        let mut body = String::new();
+        for event in &self.events {
+            body.push_str(
+                &event
+                    .line()
+                    .context(json_error::Encode2)
+                    .context(builder_error::Json2)?,
+            );
+            body.push('\n');
+        }
+        deliver_as(session, Purpose::Gc, &destination.report, body.as_bytes())
+            .context(builder_error::Artifact2)?;
+        append(
+            &destination.output,
+            &format!("report-file={}\n", destination.report.display()),
+        )
+        .attach()?;
+        append(&destination.summary, &self.public_summary()).attach()
+    }
+
+    fn public_summary(&self) -> String {
+        match self.events.last() {
+            Some(Event::Plan {
+                dry_run: true,
+                expired_paths,
+                candidate_nar_versions,
+                candidate_snapshots,
+                ..
+            }) => format!(
+                "试运行，计划移除 {} 条路径，候选清单 {candidate_nar_versions} 个，历史快照 {candidate_snapshots} 个\n",
+                expired_paths.len()
+            ),
+            Some(Event::Finished {
+                deleted_snapshots,
+                deleted_nar_versions,
+                already_absent_nar_versions,
+                pending_nar_versions,
+                deleted_stored_bytes,
+                ..
+            }) => format!(
+                "删除历史快照 {deleted_snapshots}，路径清单 {deleted_nar_versions}，此前已不存在 {already_absent_nar_versions}，待回收 {pending_nar_versions}，涉及去重归档字节 {deleted_stored_bytes}\n"
+            ),
+            _ => "回收尚未完成，最终删除数量和待处理数量未确认。\n".into(),
+        }
     }
 
     pub(crate) fn finish(&self, success: bool) {
@@ -395,9 +467,10 @@ fn render_summary(events: &[Event], success: bool) -> String {
 mod tests {
     use std::slice::from_ref;
 
-    use super::*;
     use nixcache_core::json::from_str;
     use serde::Deserialize;
+
+    use super::*;
 
     fn digest(n: u64) -> NarDigest {
         NarDigest::new_sha256(&format!("{n:064x}")).unwrap()
@@ -414,6 +487,39 @@ mod tests {
             dry_run: false,
             candidate_snapshots: 0,
         }
+    }
+
+    #[test]
+    fn public_summary_keeps_exact_bytes_and_never_contains_private_paths() {
+        let mut report = GcReport::new(GcReportFormat::Human, None).unwrap();
+        report.events.push(plan(
+            vec![ExpiredPath {
+                store_path: "/nix/store/private".into(),
+                nar_digest: digest(1),
+                stored_bytes: Some(42),
+                shared: false,
+            }],
+            1,
+        ));
+        assert!(report.public_summary().contains("未确认"));
+        if let Some(Event::Plan { dry_run, .. }) = report.events.last_mut() {
+            *dry_run = true;
+        }
+        let text = report.public_summary();
+        assert!(
+            text.contains("计划移除 1 条路径")
+                && !text.contains("private")
+                && !text.contains("sha256")
+        );
+        report.events.push(Event::Finished {
+            deleted_nar_versions: 1,
+            already_absent_nar_versions: 2,
+            pending_nar_versions: 3,
+            deleted_stored_bytes: u128::MAX,
+            deleted_snapshots: 4,
+            pending_snapshots: 0,
+        });
+        assert!(report.public_summary().contains(&u128::MAX.to_string()));
     }
 
     #[test]

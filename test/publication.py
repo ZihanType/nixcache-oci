@@ -150,10 +150,11 @@ def check_publication(cli, env, check, packages, writes, tags, manifests, reads,
         first = capture(linux)
         del env["OPERATIONS"]
         # 首次上传失败恰好触发一次两秒退避，不把准备和重试算作两个失败响应。
-        perf = json.loads(subprocess.check_output(["node", "--input-type=module", "-e",
-            "import {operations} from './actions/report/performance.mjs';" +
-            "console.log(JSON.stringify(operations(process.argv[1], () => 'build').total))",
-            root / "operations.private"], env=env, text=True))
+        (root / "operations.private").rename(root / "renewal.private")
+        stage = [cli.binary, "stage", "--directory", root, "--run-attempt", env["GITHUB_RUN_ATTEMPT"], "renewal"]
+        subprocess.run(stage + ["start"], env=env, check=True)
+        subprocess.run(stage + ["end", "0"], env=env, check=True)
+        perf = json.loads((root / "renewal-timing.json").read_text())["total"]
         assert perf["retries"] == 1 and perf["waitMs"] >= 2000
         assert not packages.failure
         total = sum(packages.received_sizes)
@@ -240,6 +241,8 @@ def check_publication(cli, env, check, packages, writes, tags, manifests, reads,
         assert frozen["complete"] and frozen["changed"] == frozen["privatePaths"] == 3
         assert frozen["attempts"] == {mac: 1, linux: 1}
         assert frozen["frozenAt"] > 0
+        from observation import check_observation
+        check_observation(cli, env, root, raw_receipts, frozen)
         def verify(artifact, attempt, success=True, *clock):
             reads.clear()
             writes.clear()

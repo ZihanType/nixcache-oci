@@ -36,6 +36,8 @@ mod build;
 #[cfg(unix)]
 pub use build::{Build, capture, drain, notify_nix_build};
 
+mod ci;
+pub use ci::{CiError, ProxySession};
 mod control;
 pub use control::{BeforeBuild, ControlError, Exec, ExecTemporary, GuardNix};
 mod download;
@@ -75,6 +77,10 @@ pub struct Args {
 
     #[command(flatten)]
     cache: CachePolicyArgs,
+
+    /// 当前作业的专用目录。绑定完成后向本次控制器登记就绪，按会话请求关闭。
+    #[arg(long, conflicts_with = "personal")]
+    ci_directory: Option<PathBuf>,
 
     /// CI 的本轮构建目标清单，启动时按本机派生图核对选定输出。
     #[cfg(unix)]
@@ -261,6 +267,9 @@ pub(crate) async fn run(
     ctx: &Inputs,
     grant: Option<Ticket<Upload>>,
 ) -> Result<(), ProxyError> {
+    if let Some(directory) = args.ci_directory.clone() {
+        return ci::host(directory, args, ctx, grant).await.attach();
+    }
     let service = prepare(args, ctx, grant, None, shutdown_signal())
         .await
         .attach()?;

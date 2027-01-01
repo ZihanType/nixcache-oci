@@ -70,6 +70,8 @@ steps:
 
 原生入口为 `nixcache capture --repo owner/repo --system "$system" --run-id "$run_id" --run-attempt "$attempt" --input-id-file "$input_file" --build-session "$session" --build-json build.json --output-receipt receipt.json`。代理排空通知并补齐遗漏，独立生成验收探针。只有失败构建没有已实现路径、本轮未发生读取故障且收尾能复核生产索引时才允许空捕获。归档读取被拒绝或内容校验失败后，后续查询成功也不能将结果改为空捕获。不要提前清理派生或已实现的输出。每轮用新文件保存回执，仅可上传认证加密后的附件。
 
+捕获 Action 使用 `--delivery-directory`、`--github-output`、`--summary` 和独立的附件密钥文件。工具先交付回执密文，再写入捕获状态。传入 `--observe` 时，工具根据同一会话的构建前基线、复制事件和上传记录生成 `sample-<平台>.enc`，用回执原始字节的摘要绑定样本。样本写入失败保留已交付回执，发布后按缺失样本处理。
+
 收尾核实登记范围时，派生图内未列出路径的选定输出由本机 Nix 离线分批预演。每批最多 512 个选择器。参数按字节计，含分隔符和结尾空字符，合计不超过 64 KiB。至多同时运行两批，当前两批全部核对通过才继续。每个派生及输出名分别匹配，遗漏、重复、多余或无效的结果都会阻止签发回执。仅接受本轮已实现的路径，不从构建报告扩充授权。
 
 若 `nix-store --query --requisites --include-outputs` 因引用环等原因失败，代理用 `nix-store --check-validity --print-invalid` 分批核实登记图中的路径。收尾时一并检查按派生和输出名精确预演得到的路径。有效性检查本身不会授予未选定输出签名或上传权限。
@@ -171,6 +173,10 @@ nixcache artifact decrypt --input-dir ./artifacts --output-dir ./private/decrypt
 
 ### 登记 CI 构建通知
 
+用 `nixcache ci source plan --attribute packages --target-depth 1 --output counts.json` 按系统平台发现目标数量。登记时向 `nixcache ci source register` 传入相同的 `--attribute` 和 `--target-depth`，另传仓库、平台、输出目录及已核实的本轮输入。`--target-depth` 是平台下到目标的属性名个数。单层包集合取 1，按类别分组的包集合取 2。属性名内的点保留在当前层。工具只枚举属性名，登记时才求值所选平台的派生。省略 `--timing` 时不读时钟，计时或写入计时文件失败只告警。
+
+`nixcache ci source prewarm` 在当前工作目录更新一次临时锁文件，并按可达输入路径比较更新前后的锁定来源。只公开新增、更新及移除数，忽略节点编号和重复的 follows 引用。输入更新失败会停止操作。比较失败单独告警，详情可通过 `--sealed-diagnostic-output` 交付，后续仍须核实锁和输入标识。
+
 在受信任的 Linux 或 macOS 构建作业中，用 `nix build --dry-run --offline --json --no-link` 预演本平台配置。把返回数组放入 JSON 清单的 `targets` 字段，保留每项的 `drvPath`、输出名和路径。其余字段均为字符串。
 
 | 字段 | 依据 |
@@ -178,6 +184,8 @@ nixcache artifact decrypt --input-dir ./artifacts --output-dir ./private/decrypt
 | `repo`、`system` | 缓存仓库 `owner/repo` 和本平台的 `--system` |
 | `runId`、`runAttempt` | 本次作业的 `GITHUB_RUN_ID` 和 `GITHUB_RUN_ATTEMPT` |
 | `inputId` | 从已验证的加密输入恢复的提交及锁文件标识 |
+
+`actions/proxy` 通过 `nixcache proxy-session` 核实本轮端口、目标清单、就绪标记和构建钩子。后台代理绑定回环端口并核实快照后才登记就绪。只读会话还需刷新全局索引。停止时核对已排空记录，尚未排空的构建先等待通知处理完成，再请求本轮代理关闭。排空或退出异常会写入私有诊断，命令模式保留受托命令的原始非零状态和信号。
 
 仅在 Runner 私有目录保存清单。启动 `actions/proxy` 时同时传入 `system`、`build-targets`、`receipt-ttl-hours` 和 `input-id-file`。原生代理除目标、运行信息和签名参数外，还需 `--system`、`--build-targets`、`--build-session`、`--receipt-ttl-hours` 和 `--input-id-file`。工作流通过代理 Action 的 `build-targets-sha256-file` 传入独立保存的清单摘要文件路径，内容为清单原始字节的 SHA-256 小写十六进制字符串，不带换行。设置后摘要缺失或不匹配都会拒绝启动。代理使用 `nix derivation show --recursive` 的版本 4 派生图追溯输入边，只接受本轮选定的输出和可证实的依赖。登记失败时不启动构建。
 
@@ -313,17 +321,38 @@ macOS 上，状态查询、个人代理、列表和元数据默认静默读取�
 
 ## 历史报告
 
+以下示例以 UTC+8 划分自然日，查询期包含今天。运行仓库、缓存目标、工作流和作业映射分别指定。多个工作流可重复传入 `--publication-workflow`。作业名称以 Actions 实际记录为准。
+
 ```fish
-set -l report --repo owner/ci --github-token-file "$token_file" --artifact-key-file "$artifact_file"
-nixcache report overview $report --days 30 --html cache.html
+set -l report --repo owner/ci --target owner/cache --github-token-file "$token_file" --artifact-key-file "$artifact_file" \
+    --utc-offset-minutes 480
+set -l history --publication-workflow 'build.yml=发布' --observations-directory "$XDG_STATE_HOME/nixcache/observations"
+nixcache report overview $report $history --min-complete-days 14 --days 30 --html cache.html
 nixcache report uploads $report --days 7 --json
-nixcache report reuse $report --days 14
-nixcache report retention $report --days 30
+nixcache report reuse $report $history --days 14
+nixcache report retention $report $history --min-complete-days 14 --days 30
 ```
 
-工具将显式指定的令牌交给 `gh` 读取工作流附件。复用与保留分析只读取 `nixcache-observation-attempt-<正整数>`，缺少尝试编号的附件不参与统计。仅在选中加密内容后读取一次 `--artifact-key-file` 指定的文件。查询公开汇总无需提供附件密钥。`nixcache report overview --repo owner/ci --github-token-stdin --artifact-key-file "$artifact_file"` 从管道取得 GitHub 令牌。
+工具将显式指定的令牌交给 `gh`，也可用 `--github-token-stdin` 从管道读取。仅在有密文要读时才打开附件密钥。报告没有本机补档时可省略 `--observations-directory`。命令行、JSON 和离线页面只展示汇总值及核实结果。
 
-CI 在构建前记录本机已有路径，采集 Nix 复制事件，为代理、捕获、发布和验收 Action 设置 `observe: true` 并把 `reuse-evidence.json` 交给捕获步骤。按北京时间、平台和用途分别统计路径数及未压缩 NAR 大小。独立探针与验收下载不参与复用率，本地已有路径不进实际复用分母，显式标为 `unknown` 的新增路径单列并计入实际复用分母。同一轮、同一平台的同一路径只统计一次。重复记录内容冲突或来源未定义时，整份观测标记为缺失，其他有效观测继续汇总。不同平台的请求分别计算。报告仅包含汇总，缺失数据不会填零。模拟从空缓存回放，至少需要 14 个有完整记录的自然日，四种策略都不改变生产 GC。详见 [ADR-0021](adr/0021-query-observations-locally.md)。
+CI 在构建前记录本机已有路径，采集 Nix 复制事件，为代理、捕获、发布和验收 Action 设置 `observe: true`。按平台和用途分别统计路径数及未压缩 NAR 大小。独立探针与验收下载不参与复用率，本地已有路径不进实际复用分母。新增路径中来源为 `unknown` 的仍计入分母。未取得基线时缺失值不填零。沿用先前回执的平台只参与续期，不重复计算构建、请求和计时。
+
+`finish` 在发布后生成独立的加密凭证，调用方通过 `publication-retention-days` 指定保留天数，应覆盖所需的报告区间。`report` 以原快照为准取得并核对平台样本，先上传加密观测，再单独生成公开摘要。报告重跑遵从原冻结时间及各平台回执来源。相同内容去重，互缺平台合并，冲突轮次整体排除。
+
+工具按工作流清点所有可能生效的发布，包括重跑和部分发布。与独立凭证、观测核实后逐日说明未结束、没有发布、范围未知或路径缺失。示例至少需要 14 个已结束的完整日，允许不连续。普通统计保留有缺口的可信数据，保留模拟只回放完整日，使用原始时刻计算过期和续期。缺口期间不采集占用。四种模拟都不更改生产 GC。
+
+### 从原运行补档
+
+将原始 `snapshot.enc` 和各回执原尝试的 `sample-<system>.enc` 放在同一个目录。只在本机使用如下命令。使用原运行编号、实际发布尝试号（$publisher）、构建轮次（$round）、用途和可信公钥。重跑报告不改变前两项尝试身份。固定构建传入 `regular`，预热传入 `prewarm`。回执和发布计划都不能代替已生效的快照。
+
+```fish
+nixcache report backfill --repo owner/cache --run-repository owner/ci --run-id "$run_id" \
+    --run-attempt "$publisher" --round "$round" --purpose regular --public-key "$public_key" \
+    --input-directory "$originals" --artifact-key-file "$artifact_file" \
+    --archive-directory "$XDG_STATE_HOME/nixcache/observations"
+```
+
+补档逐层建立权限为 `0700` 的目录，按运行仓库、运行编号和实际发布尝试分开，统计按原轮次合并。只保存 `0600` 的 `publication.enc` 和 `observation.enc`，长期保留，不上传。核实冻结时的数据不延长复验期限，不能产生写入资格。同轮已有相同内容时重复执行不会增加一次观测。详见[历史统计](adr/0021-query-observations-locally.md)和[观测范围](adr/0048-derive-observations-from-frozen-receipts.md)。
 
 ## 查询与回收
 
@@ -351,11 +380,11 @@ nixcache gc $target --github-token-file "$token_file" --mode dry-run --max-delet
 
 在独立的手动或定时工作流调用 [GC Action](../actions/gc/action.yml)。与构建、恢复和修复共用工作流级互斥组，覆盖上传、发布和回收全程。预览只需读取包和版本列表。执行回收和权限探测需要 `packages: write` 和包的 Admin 权限。向 Action 提供 `repo`、`github-token`、`artifact-key` 和 `mode`。执行和预览还需要 `public-key`、`max-deletions`、`retention-days` 和 `snapshot-retention-days`。
 
-`gc --mode dry-run` 只预览，启用计量的 Action 交付空上传日志。`gc --mode apply` 先核实当前索引、账本、版本归属和完整分页，再通过同一生产入口提交过期路径退出和待回收记录。有效依赖、仍在共享的正文、额外标签、格式无法识别和归属不明的版本均受保护。未登记的路径清单须验签并且超过产物保留期。历史元数据须有账本中被替换的摘要记录，已无标签、超过快照保留期且完整核验通过。历史快照不会延长正文的保留期。
+`gc --mode dry-run` 只预览，启用计量的 Action 交付只含初始化记录的上传日志。`gc --mode apply` 先核实当前索引、账本、版本归属和完整分页，再通过同一生产入口提交过期路径退出和待回收记录。有效依赖、仍在共享的正文、额外标签、格式无法识别和归属不明的版本均受保护。未登记的路径清单须验签并且超过产物保留期。历史元数据须有账本中被替换的摘要记录，已无标签、超过快照保留期且完整核验通过。历史快照不会延长正文的保留期。
 
 只按版本 ID 删除，不删除包或 Blob。每次最多处理 `--max-deletions` 指定的版本数。历史快照预留一成名额，两类可互用余量。完整版本列表已无原 ID 和摘要，且按摘要实时 HEAD 返回 404 时才提交删除检查点。此项复核绕过本地元数据缓存。中断后按现状重试，已不存在的版本不重复计入本次删除量。公开日志只展示汇总，完整路径、摘要与诊断仅保存在加密附件。
 
-GC Action 分别记录索引与账本读取、版本枚举、候选核实、过期路径退出、删除与复核、检查点提交的用时及传输计量。删除请求串行执行，间隔一秒计入显式等待。中断时保留失败阶段的计量。
+GC Action 通过 `--sealed-report` 交付加密 JSONL 事件，公开摘要只包含计划和已确认的计数。工具分别记录索引与账本读取、版本枚举、候选核实、过期路径退出、删除与复核、检查点提交的用时及传输计量。删除请求串行执行，间隔一秒计入显式等待。中断时保留失败阶段的计量。
 
 `nixcache gc --repo owner/repo --github-token-file "$token_file" --mode check-permissions` 只创建并删除空探测版本。
 
@@ -370,7 +399,7 @@ GC Action 分别记录索引与账本读取、版本枚举、候选核实、过�
 
 ## 上传计量
 
-给 `init` 和 `gc` 设置 `metrics: 'true'` 可逐次保存计量。CI 构建代理从启动时即在 `$RUNNER_TEMP/nixcache-uploads/stream.jsonl` 记录 GHCR 请求体。停止代理后用 `nixcache artifact seal metrics` 加密，在 `if: always()` 步骤仅上传 `metrics.enc`，附件名为 `nixcache-upload-build-<平台>-attempt-<尝试编号>`，保留 7 天。会话目录中的同名文件含私有路径，禁止上传。在独立的 `if: always()` 任务中调用 `report`，传入工作流使用的任务名。构建任务名默认形如 `Build x86_64-linux`，前缀可通过 `build-prefix` 配置。
+给 `init` 和 `gc` 设置 `metrics: 'true'` 可逐次保存计量。CI 构建代理从启动时即在 `$RUNNER_TEMP/nixcache-uploads/stream.jsonl` 记录 GHCR 请求体。停止代理后用 `nixcache artifact seal metrics` 加密，在 `if: always()` 步骤仅上传 `metrics.enc`，附件名为 `nixcache-upload-build-<平台>-attempt-<尝试编号>`，保留 7 天。会话目录中的同名文件含私有路径，禁止上传。在独立的 `if: always()` 任务中调用 `report`，传入工作流使用的任务名。例如构建任务名为 `Build x86_64-linux` 时，传入 `build-prefix: Build`。
 
 ```yaml
 permissions:
@@ -394,13 +423,13 @@ steps:
 
 独立初始化工作流的 `report` 使用 `kind: metrics` 和 `prepare-job: 初始化缓存`，名称与初始化任务名一致。`actions/init` 在启用计量后会自动保存各次尝试的日志，包括失败重试。回收报告使用 `gc-job`。步骤可以自由改名。
 
-计量根据任务名和实际起止时间识别 GitHub 复用的成功任务，重试上传按实际发送量分别累计。CLI `metrics --directory logs --expected sources.json --output uploads.json` 读取构建或发布来源子目录中的 `metrics.enc`，其他来源读取 `*.jsonl`。读取加密计量时还需传入目标仓库、运行信息和 `--artifact-key-file`。首次和重试都按 HTTP 客户端实际消费的字节统计。同一请求体跨平台或重试时，最长已发送前缀只计一次，其余为重复字节。统一发布的发送量包含索引根、变化分片、账本及生产清单，列为索引开销。两项均已计入总量。可选的 `sources.json` 是来源目录名到展示名称的映射。缺文件、附件与原作业不符、请求编号重复或日志截断时，报告给出可证实的下限并返回失败。此时只展示可核对的发送量，重复字节和索引开销标为未知。
+`upload-report` 按显式传入的任务名和平台前缀查询各次尝试。工具核对 Runner、执行起止时间和结论后，合并 GitHub 复制的同一次执行。取消或失败且已证实没有分配 Runner 的任务单列。重试上传按实际发送量分别累计。CLI `metrics --directory logs --expected sources.json --output uploads.json` 读取构建或发布来源子目录中的 `metrics.enc`，其他来源读取 `*.jsonl`。读取加密计量时还需传入目标仓库、运行信息和 `--artifact-key-file`。首次和重试都按 HTTP 客户端实际消费的字节统计。同一请求体跨平台或重试时，最长已发送前缀只计一次，其余为重复字节。统一发布的发送量包含索引根、变化分片、账本及生产清单，列为索引开销。两项均已计入总量。可选的 `sources.json` 是来源目录名到展示名称的映射。缺文件、附件与原作业不符、请求编号重复或日志截断时，报告给出可证实的下限并返回失败。此时只展示可核对的发送量，重复字节和索引开销标为未知。
 
 机器报告与公开摘要使用相同的完整性判断。计量不完整时，`uploads.indexBytes`、`uploads.duplicateBytes` 和 `uploads.distinctBodies` 均为 `null`。
 
 ## 存储盘点
 
-`nixcache inventory --repo owner/repo --public-key "$trusted_key" --github-token-file "$token_file" --output storage.json` 使用独立配置的签名公钥核实 GHCR 生产快照，按摘要核对路径清单及可枚举版本。工作流授予 `packages: read`，向 `report` Action 提供 `kind: inventory`、`public-key`、`repo` 和 `artifact-key`。盘点包含生产索引中的隔离路径，以便核实故障影响。
+`nixcache inventory --repo owner/repo --public-key "$trusted_key" --github-token-file "$token_file" --output storage.json` 使用独立配置的签名公钥核实 GHCR 生产快照，按摘要核对路径清单及可枚举版本。工作流授予 `packages: read`，向 `report` Action 提供 `kind: inventory`、`public-key`、`repo` 和 `artifact-key`。盘点包含生产索引中的隔离路径，以便核实故障影响。Action 通过 `--sealed-summary` 指定公开摘要文件，此时 `--output` 只交付加密报告。摘要显示已核实的分类合计和固定的缺失原因，逐项失败记录留在加密报告内。
 
 归档只发 HEAD，按压缩后摘要去重。单列生产 NAR、其他可读 NAR、生产快照和受控清单及配置、其他可枚举内容。无引用孤立对象、服务端后台保留和上传中间数据不在可观测范围。明细作为 `ghcr-storage-report-attempt-*` 加密保留 30 天。
 

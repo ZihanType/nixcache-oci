@@ -16,15 +16,15 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crate::diagnostic::render;
 use error2::prelude::*;
 use futures_util::{Stream, StreamExt, stream::iter};
 use nixcache_core::{
     PublicKey, Repository, StorePath, SystemArch, diagnostic,
+    json::from_slice,
     metadata::{BuildIdentity, BuildIdentityFields},
 };
 use nixcache_ghcr::{INDEX_TAG, OciClient, ReqwestTransport, roles::Upload};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::to_vec;
 use tempfile::{NamedTempFile, tempdir};
 use tokio::{
@@ -48,6 +48,7 @@ use super::{
 };
 use crate::{
     artifact::{artifact_error, write_new},
+    diagnostic::render,
     inputs::{Inputs, in_actions},
     nix::{NixCli, STORE_PATH_BATCH_SIZE, filter::NixPathInfoItem},
     options::SigningKeyArgs,
@@ -95,6 +96,22 @@ fn now() -> Result<u128, ProxyError> {
 
 /// 私有会话套接字只接受排空请求，不提供路径输入或签名接口。十分钟后拒绝无限期等待。
 pub async fn drain(dir: &Path) -> Result<(), ProxyError> {
+    // 捕获已经关闭通知通道时，只复核排空结果。损坏的记录不得当作尚未排空。
+    #[derive(Deserialize)]
+    struct Drained {
+        rejected: usize,
+    }
+    match std::fs::read(dir.join("drained.json")) {
+        Ok(data) => {
+            let result: Drained = from_slice(&data).context(proxy_error::Json2)?;
+            if result.rejected != 0 {
+                return Err(build_error::Rejected2.build().context(proxy_error::Build2));
+            }
+            return Ok(());
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.context(proxy_error::Io2)),
+    }
     let hook = PathBuf::from(read_to_string(dir.join("hook")).context(proxy_error::Io2)?);
     let mut socket = UnixStream::connect(hook.with_file_name(DRAIN))
         .await

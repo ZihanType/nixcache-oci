@@ -1,10 +1,6 @@
 //! 从已核实的登记结果执行一次构建。原始退出、事件是否完整、报告能否交付独立判断。
 mod events;
 
-use clap::Args;
-use error2::prelude::*;
-use nixcache_core::{Repository, SystemArch, diagnostic, public_warning, widen};
-use serde_json::to_vec;
 use std::{
     collections::VecDeque,
     fs::{self, OpenOptions},
@@ -13,6 +9,12 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
 };
+
+use clap::Args;
+use error2::prelude::*;
+use events::Events;
+use nixcache_core::{Repository, SystemArch, diagnostic, public_warning, widen};
+use serde_json::to_vec;
 use tempfile::{TempPath, tempdir_in};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -21,7 +23,7 @@ use tokio::{
 
 use super::{build_identity, graph::Plan, now, save_observation};
 use crate::{
-    artifact::{Run, deliver, private_file, write_new},
+    artifact::{Purpose, Run, deliver, deliver_as, private_file, write_new},
     delegated::Supervisor,
     diagnostic::render,
     error::builder_error,
@@ -31,7 +33,6 @@ use crate::{
         error::{Failures, build_error, proxy_error},
     },
 };
-use events::Events;
 
 #[derive(Args, Debug)]
 pub struct Build {
@@ -241,12 +242,19 @@ impl Build {
             detail.extend_from_slice(render(error).as_bytes());
         }
         if !detail.is_empty() {
-            if let Err(sealing) = seal(
+            let purpose = if report.is_some() {
+                Purpose::BuildFailure
+            } else {
+                Purpose::Diagnostic
+            };
+            if let Err(sealing) = deliver_as(
                 &run,
+                purpose,
                 &self.output_directory.join("build-diagnostic.enc"),
                 &detail,
             )
-            .attach()
+            .context(builder_error::Artifact2)
+            .context(proxy_error::Project2)
             {
                 diagnostic!("密封失败，{}", render(&sealing));
                 public_warning!("无法保存加密构建诊断，本平台的失败构建不可发布。");

@@ -7,6 +7,7 @@ import test from 'node:test';
 class Element {
   children = [];
   textContent = '';
+  after(child) { this.next = child; }
   append(child) { this.children.push(child); }
   replaceChildren() { this.children = []; }
   get childElementCount() { return this.children.length; }
@@ -19,15 +20,17 @@ function render(data) {
   const html = readFileSync('crates/nixcache/src/report/dashboard.html', 'utf8');
   assert.ok(!/<(?:link|script) [^>]*(?:href|src)=/.test(html));
   const script = html.split('<script>')[1].split('</script>')[0];
-  const elements = Object.fromEntries(['main','nav','alerts','from','to','purpose','platform','unit','#data']
+  const elements = Object.fromEntries(['main','nav','alerts','offset','from','to','purpose','platform','unit','#data']
     .map(key => [key, new Element()]));
   const get = key => elements[key];
   const create = () => new Element();
   get('purpose').value = 'all';
   get('platform').value = 'all';
   get('unit').value = 'paths';
-  get('#data').textContent = JSON.stringify(data);
+  get('#data').textContent = JSON.stringify({coverage:{offsetMinutes:480,minCompleteDays:14,days:{'2026-12-31':'发布范围未知'}},...data});
   runInNewContext(script, {document:{querySelector:get, getElementById:get, createElement:create, createElementNS:create}});
+  assert.match(get('alerts').next.text,/2026-12-31 · 发布范围未知/);
+  assert.match(get('offset').text,/480/);
   return get;
 }
 

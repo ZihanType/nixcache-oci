@@ -12,13 +12,54 @@ fn at(day: i64) -> UtcDateTime {
         .unwrap()
 }
 
+fn scope(day: i64, run: u64, mac: bool) -> String {
+    let date = at(day).unix_timestamp();
+    let hash = "d".repeat(64);
+    let origin = format!(r#"{{"attempt":1,"digest":"sha256:{hash}"}}"#);
+    let mut sources = format!(r#""x86_64-linux":{origin}"#);
+    if mac {
+        sources.push_str(&format!(r#","aarch64-darwin":{origin}"#));
+    }
+    format!(
+        r#"{{"run":{run},"target":"team/cache","round":1,"snapshot":"{hash}","frozenAt":{date},"sources":{{{sources}}}}}"#
+    )
+}
+
+// 分组和数值测试显式提供已清点的日期。真实清点及合并另作测试。
+fn summarize(
+    rows: Vec<Row>,
+    kind: Kind,
+    since: UtcDateTime,
+    now: UtcDateTime,
+    issues: Vec<Issue>,
+) -> Result<Report, ReportError> {
+    let offset = Duration::hours(8);
+    let days = rows
+        .iter()
+        .map(|r| (local_day(r.at, offset).unwrap(), coverage::Status::Complete))
+        .collect();
+    summarize_covered(
+        Coverage {
+            days,
+            offset_minutes: 480,
+            min_complete_days: NonZeroU16::new(14),
+        },
+        rows,
+        kind,
+        since,
+        now,
+        issues,
+    )
+    .attach()
+}
+
 pub(super) fn row(day: i64, purpose: &str, paths: &str) -> Result<Row, ReportError> {
-    let date = timestamp::precise_z(at(day));
+    let scope = scope(day, 23456789, false);
     let input = "a".repeat(64);
     let baseline = "b".repeat(64);
     let raw = format!(
         r#"{{
-        "measuredAt":"{date}","purpose":"{purpose}","missing":[],
+        "scope":{scope},"purpose":"{purpose}","missing":[],
         "platforms":[{{"system":"x86_64-linux","attempt":1,"input":"{input}","baseline":"{baseline}",
         "timing":{{"buildMs":1000,"finishMs":300,"uploadBytes":80,"overlapMs":50,"latencyMs":[200],"unknown":1}},
         "paths":[{paths}]}}]
@@ -185,14 +226,8 @@ fn uploads_sum_and_last_inventory_wins_without_mistaking_missing_for_zero() {
 #[test]
 fn comparable_hashes_must_be_canonical() {
     for value in [String::new(), "A".repeat(64), "0".repeat(63)] {
-        assert!(matches!(
-            InputHash::try_from(value.clone()),
-            Err(ReportError::InvalidHash { .. })
-        ));
-        assert!(matches!(
-            BaselineHash::try_from(value),
-            Err(ReportError::InvalidHash { .. })
-        ));
+        assert!(InputHash::try_from(value.clone()).is_err());
+        assert!(from_str::<BaselineHash>(&to_string(&value).unwrap()).is_err());
     }
 }
 
@@ -239,17 +274,13 @@ fn deduplicates_only_within_a_platform_before_reuse_and_replay() {
         "\"refs\"",
         &format!(r#""archive":"sha256:{}","stored":8,"refs""#, "a".repeat(64)),
     );
-    let platform = |name: &str| {
-        format!(
-            r#"{{"system":"{name}","attempt":1,"paths":[{a},{a}],"performance":{{"scenario":"hit"}}}}"#
-        )
-    };
+    let platform = |name: &str| format!(r#"{{"system":"{name}","attempt":1,"paths":[{a},{a}]}}"#);
     let linux = platform("x86_64-linux");
     let mac = platform("aarch64-darwin");
     for (records, expected) in [(linux.clone(), 14_u64), (format!("{linux},{mac}"), 28)] {
         let rows=(0..14).map(|day|{
-            let date=timestamp::precise_z(at(day));
-            let raw=format!(r#"{{"measuredAt":"{date}","purpose":"regular","missing":[],"platforms":[{records}]}}"#);
+            let scope=scope(day,9,records.contains("darwin"));
+            let raw=format!(r#"{{"scope":{scope},"purpose":"regular","missing":[],"platforms":[{records}]}}"#);
             parse(raw.as_bytes(),File::Observation,RunId::try_from(9).unwrap(),RunAttempt::try_from(1).unwrap()).unwrap()
         }).collect();
         let report = summarize(rows, Kind::Overview, at(0), at(14), vec![]).unwrap();
@@ -287,7 +318,7 @@ fn ratios_preserve_missing_values_and_round_once_at_each_output() {
 #[test]
 fn report_date_overflow_returns_an_error() {
     assert!(matches!(
-        local_day(UtcDateTime::MAX),
+        local_day(UtcDateTime::MAX, Duration::hours(8)),
         Err(ReportError::DateOverflow { .. })
     ));
 }
@@ -305,5 +336,212 @@ fn upload_totals_cannot_wrap_around() {
     });
     assert!(
         matches!(summarize(rows.into(), Kind::Uploads, at(0), at(1), Vec::new()), Err(ReportError::UploadOverflow { day, .. }) if day == "2026-12-01")
+    );
+}
+
+use super::coverage::{Status, reconcile};
+use crate::github::history::Candidate;
+
+fn window(days: i64) -> Window {
+    Window {
+        since: at(0).checked_sub(Duration::minutes(1)).unwrap(),
+        now: at(days),
+        offset: Duration::hours(8),
+        minimum: NonZeroU16::new(14),
+    }
+}
+fn synthetic(
+    day: i64,
+    run: u64,
+    platforms: &[&str],
+    missing: &[&str],
+    source: &str,
+) -> (Row, Row, Candidate) {
+    let scope = scope(day, run, platforms.len() > 1 || !missing.is_empty());
+    let missing = to_string(missing).unwrap();
+    let paths = item(1, source, "build", 10, true).replace(
+        "\"refs\"",
+        &format!(r#""archive":"sha256:{}","stored":8,"refs""#, "1".repeat(64)),
+    );
+    let platforms = platforms
+        .iter()
+        .map(|s| format!(r#"{{"attempt":1,"system":"{s}","paths":[{paths}]}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let bytes = format!(
+        r#"{{"scope":{scope},"purpose":"regular","missing":{missing},"platforms":[{platforms}]}}"#
+    );
+    let run = RunId::try_from(run).unwrap();
+    let attempt = RunAttempt::try_from(1).unwrap();
+    let proof = parse(scope.as_bytes(), File::Publication, run, attempt).unwrap();
+    let sample = parse(bytes.as_bytes(), File::Observation, run, attempt).unwrap();
+    (
+        proof,
+        sample,
+        Candidate {
+            run,
+            attempt,
+            earliest: at(day),
+            latest: at(day),
+            possible: true,
+        },
+    )
+}
+
+#[test]
+fn platforms_merge_only_when_authenticated_content_agrees() {
+    let linux = ["x86_64-linux"];
+    let mac = ["aarch64-darwin"];
+    for reverse in [true, false] {
+        for conflict in [true, false] {
+            let (proof, a, job) = synthetic(0, 1, &linux, &mac, "built");
+            let (_, b, _) = synthetic(0, 1, &mac, &linux, "private");
+            let (_, c, _) = synthetic(
+                0,
+                1,
+                &linux,
+                &mac,
+                if conflict { "unknown" } else { "built" },
+            );
+            let mut input = vec![proof, a, b, c];
+            if reverse {
+                input.reverse();
+            }
+            let mut issues = Vec::new();
+            let (rows, coverage) =
+                reconcile(input, Some(vec![job]), window(1), &mut issues).unwrap();
+            if conflict {
+                assert!(rows.is_empty());
+                assert!(matches!(issues.as_slice(), [Issue::Round { .. }]));
+                assert_eq!(coverage.days["2026-12-01"], Status::Conflict);
+            } else {
+                assert_eq!(rows.len(), 1);
+                let Record::Observation(obs) = &rows[0].record else {
+                    panic!()
+                };
+                assert!(obs.missing.is_empty());
+                assert_eq!(obs.platforms.len(), 2);
+                assert!(coverage.includes("2026-12-01"));
+            }
+        }
+    }
+}
+
+#[test]
+fn counts_days_by_publications_even_when_both_attachments_are_absent() {
+    let mut rows = Vec::new();
+    let mut jobs = Vec::new();
+    for day in 0..=30 {
+        if day == 5 {
+            continue;
+        }
+        for sequence in 1..=if day == 8 { 12 } else { 1 } {
+            let run = u64::try_from(day)
+                .unwrap()
+                .checked_mul(100)
+                .unwrap()
+                .checked_add(sequence)
+                .unwrap();
+            let (proof, sample, job) = synthetic(day, run, &["x86_64-linux"], &[], "private");
+            jobs.push(job);
+            if matches!(day, 1 | 2) {
+                continue;
+            }
+            rows.push(proof);
+            if matches!(day, 3 | 4) {
+                continue;
+            }
+            rows.push(sample);
+        }
+    }
+    let mut issues = Vec::new();
+    let (rows, coverage) = reconcile(rows, Some(jobs), window(30), &mut issues).unwrap();
+    assert_eq!(coverage.days["2026-12-02"], Status::Unknown);
+    assert_eq!(coverage.days["2026-12-04"], Status::Missing);
+    assert_eq!(coverage.days["2026-12-06"], Status::Empty);
+    assert_eq!(coverage.days["2026-12-31"], Status::Today);
+    assert_eq!(
+        coverage
+            .days
+            .values()
+            .filter(|&&s| s == Status::Complete)
+            .count(),
+        25
+    );
+    let data = summarize_covered(coverage, rows, Kind::Overview, at(0), at(30), issues).unwrap();
+    #[derive(Deserialize)]
+    struct Stats {
+        requests: u64,
+        hits: u64,
+    }
+    let first: Stats = from_str(&to_string(&data.retention[0]).unwrap()).unwrap();
+    assert_eq!(first.requests, 36);
+    assert_eq!(first.hits, 34);
+    assert!(data.reuse.iter().any(|r| r.day == "2026-12-31"));
+}
+
+#[test]
+fn one_incomplete_round_disqualifies_a_whole_day_and_a_failed_listing_proves_nothing() {
+    let (a, b, first) = synthetic(0, 1, &["x86_64-linux"], &[], "built");
+    let (c, _, second) = synthetic(0, 2, &["x86_64-linux"], &[], "built");
+    let (rows, coverage) = reconcile(
+        vec![a, b, c],
+        Some(vec![first, second]),
+        window(1),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(coverage.days["2026-12-01"], Status::Missing);
+    let (_, unknown) = reconcile(rows, None, window(1), &mut Vec::new()).unwrap();
+    assert_eq!(unknown.days["2026-12-01"], Status::Unknown);
+    assert_eq!(local_day(at(0), Duration::ZERO).unwrap(), "2026-11-30");
+}
+
+#[test]
+fn report_retry_keeps_original_round_and_renews_reused_platform_only() {
+    let (proof, sample, _) = synthetic(0, 1, &["x86_64-linux", "aarch64-darwin"], &[], "private");
+    let Record::Observation(obs) = sample.record else {
+        panic!()
+    };
+    let mut scope = to_string(&obs.scope)
+        .unwrap()
+        .replace(r#""round":1"#, r#""round":2"#);
+    scope = scope.replace(
+        r#""aarch64-darwin":{"attempt":1"#,
+        r#""aarch64-darwin":{"attempt":2"#,
+    );
+    let path = item(1, "private", "build", 10, true);
+    let text = format!(
+        r#"{{"purpose":"regular","scope":{scope},"missing":[],"platforms":[{{"system":"x86_64-linux","attempt":1,"paths":[{path}]}},{{"system":"aarch64-darwin","attempt":2,"paths":[{path}]}}]}}"#
+    );
+    let second = RunAttempt::try_from(2).unwrap();
+    let third = RunAttempt::try_from(3).unwrap();
+    let job = Candidate {
+        run: proof.run,
+        attempt: second,
+        earliest: at(0),
+        latest: at(0),
+        possible: true,
+    };
+    let inputs = vec![
+        parse(text.as_bytes(), File::Observation, proof.run, third).unwrap(),
+        parse(text.as_bytes(), File::Observation, proof.run, second).unwrap(),
+        parse(scope.as_bytes(), File::Publication, proof.run, second).unwrap(),
+    ];
+    let (rows, coverage) = reconcile(inputs, Some(vec![job]), window(1), &mut Vec::new()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].attempt, second);
+    let report = summarize_covered(coverage, rows, Kind::Reuse, at(0), at(1), Vec::new()).unwrap();
+    assert_eq!(
+        report
+            .reuse
+            .iter()
+            .find(|r| r.purpose == Group::All && r.platform == Group::All)
+            .unwrap()
+            .paths
+            .counts
+            .needed,
+        1
     );
 }

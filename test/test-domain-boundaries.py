@@ -9,6 +9,9 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 # 每个反例单独一行。要求主诊断指向这一行并给出预期错误码，其他构建失败不能算通过。
 CASES = [
+    ("E0308", "fn cannot_accept(history: Basis) -> Snapshot { history }"),
+    ("E0308", "async fn cannot_commit(history: &Basis, oci: &Access<Publish>) { production::commit_plan(history, oci).await.unwrap(); }"),
+    ("E0308", "fn cannot_seal(path:&Path, history: Basis) { artifact::seal_round(path,history).unwrap(); }"),
     ("E0624", "async fn forged_commit(c: &Client, index: &PreparedIndex) { c.indexes().commit_prepared(index).await.unwrap(); }"),
     ("E0624", "async fn raw_delete(c: &Client, id: VersionId) { c.github().unwrap().delete_package_version_status(id).await.unwrap(); }"),
     ("E0624", "async fn bypass_pause(c: &Client) { c.manifests().set_paused(false).await.unwrap(); }"),
@@ -45,6 +48,7 @@ use nixcache_ghcr::{DeletionConfirmation,roles::{Gc,Repair,Publish,Upload,Init,R
 use nixcache_core::{IndexEntry, PublicKey,NarDigest};
 use nixcache_core::{Pattern, EmptyPattern, json::from_str};
 use nixcache_ghcr::{OciClient, ReqwestTransport, PreparedIndex, VersionId};
+use crate::{report::Basis, snapshot::Snapshot};
 use crate::{artifact, production::{self, Prepared}, receipt::Submission, round::Plan};
 type Client = OciClient<ReqwestTransport>;
 """

@@ -70,53 +70,21 @@ runs:
       run: |
         source "$GITHUB_ACTION_PATH/../private-run.sh"
         run_context
-        args=(--repo "$CACHE_REPO" --run-repository "$GITHUB_REPOSITORY" --mode "$MODE")
-        report=''
-        case "$MODE" in
-          check-permissions)
-            if [[ -n "$PATH_DAYS$SNAPSHOT_DAYS$MAX_DELETIONS" ]]; then
-              echo '::error::权限探测不接受回收范围。'
-              exit 1
-            fi ;;
-          apply|dry-run)
-            for value in "$PATH_DAYS" "$SNAPSHOT_DAYS" "$MAX_DELETIONS"; do
-              if [[ ! "$value" =~ ^[1-9][0-9]*$ ]]; then
-                echo '::error::两个保留天数和删除上限均须指定正整数。'
-                exit 1
-              fi
-            done
-            args+=(--public-key "${PUBLIC_KEY:?缺少 public-key}" --max-deletions "$MAX_DELETIONS"
-              --retention-days "$PATH_DAYS" --snapshot-retention-days "$SNAPSHOT_DAYS")
-            report=$(mktemp "$RUNNER_TEMP/nixcache-gc-report.XXXXXX")
-            trap 'rm -f "$report"' EXIT
-            args+=(--report-format human --report-file "$report") ;;
-          *) echo '::error::请指定 dry-run、apply 或 check-permissions。'; exit 1 ;;
-        esac
+        args=("${context[@]}" --mode "$MODE")
+        if [[ -n "$PUBLIC_KEY" ]]; then args+=(--public-key "$PUBLIC_KEY"); fi
+        if [[ -n "$MAX_DELETIONS" ]]; then args+=(--max-deletions "$MAX_DELETIONS"); fi
+        if [[ -n "$PATH_DAYS" ]]; then args+=(--retention-days "$PATH_DAYS"); fi
+        if [[ -n "$SNAPSHOT_DAYS" ]]; then args+=(--snapshot-retention-days "$SNAPSHOT_DAYS"); fi
+        if [[ "$MODE" != check-permissions ]]; then
+          args+=(--sealed-report "$RUNNER_TEMP/gc-report.enc" --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY")
+        fi
         if [[ "$METRICS" == true ]]; then
           mkdir -p "$RUNNER_TEMP/nixcache-uploads"
-          if [[ "$MODE" == dry-run ]]; then
-            : > "$RUNNER_TEMP/nixcache-uploads/gc.jsonl"
-          else
-            args+=(--upload-journal "$RUNNER_TEMP/nixcache-uploads/gc.jsonl")
-          fi
+          args+=(--upload-journal "$RUNNER_TEMP/nixcache-uploads/gc.jsonl")
         fi
         mkdir -p "$RUNNER_TEMP/nixcache-metadata"
         args+=(--metadata-cache-dir "$RUNNER_TEMP/nixcache-metadata")
-        status=0
-        private_run gc registry_command gc "${args[@]}" || status=$?
-        if [[ -s "$report" ]]; then
-          protected_command artifact seal gc "$report" "$report.enc" "${context[@]}"
-          printf 'report-file=%s.enc\n' "$report" >> "$GITHUB_OUTPUT"
-          jq -sr '
-            (.[-1] |
-            if .dryRun and .policy == "last-uploaded" then
-              "试运行，计划移除 \(.expiredEntries) 条路径，候选清单 \(.candidateNarVersions) 个，历史快照 \(.candidateSnapshots) 个"
-            else
-              "删除历史快照 \(.deletedSnapshots // "未确认")，路径清单 \(.deletedNarVersions // "未确认")，此前已不存在 \(.alreadyAbsentNarVersions // "未确认")，待回收 \(.pendingNarVersions // "未确认")，涉及去重归档字节 \(.deletedStoredBytes // "未确认")"
-            end)
-          ' "$report" >> "$GITHUB_STEP_SUMMARY"
-        fi
-        exit "$status"
+        private_run gc publication_command gc "${args[@]}"
 
     - name: 保存加密诊断
       if: always() && steps.config.outcome == 'success'

@@ -43,12 +43,16 @@ struct Metadata {
 #[derive(Debug, Error2)]
 #[error2(module, vis(pub))]
 enum AppError {
+    #[error2(display("工作流操作失败，{source}"))]
+    Ci { source: WorkflowError },
     #[error2(display("{source}"))]
     Build { source: BuilderError },
     #[error2(display("{source}"))]
     Proxy { source: ProxyError },
     #[error2(display("{source}"))]
     Control { source: server::ControlError },
+    #[error2(display("{source}"))]
+    Session { source: server::CiError },
     #[error2(display("{source}"))]
     Cli { source: CliError },
     #[error2(display("{source}"))]
@@ -62,6 +66,8 @@ enum AppError {
     },
     #[error2(display("无法核实发布计划、回执或生产快照，已停止发布"))]
     Publication { source: WorkflowError },
+    #[error2(display("报告未完成"))]
+    Report { source: WorkflowError },
     #[error2(display("无法核实原验收快照、归档或复验有效期，材料不可恢复时请重新构建"))]
     Snapshot { source: WorkflowError },
     #[error2(display("缺少 --repo"))]
@@ -76,8 +82,11 @@ impl AppError {
     // 工作流只允许公开固定分类。第三方错误链和用户输入不能拼进日志。
     fn public_message(&self) -> &'static str {
         match self {
+            Self::Ci { .. } => "工作流操作未完成，请核对输入和交付材料",
+            Self::Report { .. } => "报告未完成，请检查运行身份和统计材料",
             Self::Publication { .. } => "无法核实发布计划、回执或生产快照，已停止发布",
             Self::Snapshot { .. } => "无法核实原验收快照、归档或复验有效期，请重新构建",
+            Self::Session { source, .. } => source.public_message(),
             Self::Proxy { .. } | Self::Control { .. } => "GHCR 代理或凭据操作失败",
             Self::Build {
                 source: BuilderError::Flake { .. },
@@ -161,7 +170,11 @@ async fn run_cli() {
                     delegated::terminate(status);
                 }
             }
-            AppError::Control {
+            AppError::Session {
+                source: server::CiError::Command { status, .. },
+                ..
+            }
+            | AppError::Control {
                 source: server::ControlError::Command { status, .. },
                 ..
             } => {
@@ -185,6 +198,7 @@ fn parse_cli() -> Result<Cli, ParseError> {
         "--sealed-diagnostic-output",
         "--diagnostic-key-file",
         "--diagnostic-repo",
+        "--diagnostic-log",
     ] {
         let mut flags = args
             .iter()
@@ -245,15 +259,20 @@ async fn run() -> Result<(), AppError> {
             error.kind()
         );
     }
+    let sources = artifact::Sources::for_command(&cli.command, ctx);
     let result = execute(cli.command, ctx).await.attach();
     if let Err(error) = &result {
         diagnostic!("{}", diagnostic::render(error));
     }
-    if let (Some(path), Some(output)) = (trace, ctx.sealed_diagnostic_output.as_ref())
-        && let Err(error) = artifact::deliver_trace(ctx, &path, output).attach()
-    {
-        public_warning!("::warning::无法加密附带诊断。");
-        diagnostic!("附带诊断交付失败，{}", diagnostic::render(&error));
+    if let (Some(path), Some(output)) = (trace, ctx.sealed_diagnostic_output.as_ref()) {
+        let delivery = match sources {
+            Some(sources) => sources.finish(ctx, path, result.is_err()).attach(),
+            None => artifact::deliver_trace(ctx, &path, output).attach(),
+        };
+        if let Err(error) = delivery {
+            public_warning!("::warning::无法加密附带诊断。");
+            diagnostic!("附带诊断交付失败，{}", diagnostic::render(&error));
+        }
     }
     result
 }
@@ -261,6 +280,7 @@ async fn run() -> Result<(), AppError> {
 async fn execute(command: Commands, ctx: &Inputs) -> Result<(), AppError> {
     ctx.validate().context(app_error::Cli2)?;
     match command {
+        Commands::Ci(args) => args.run(ctx).context(app_error::Ci2)?,
         Commands::Exec(args) => args.run(ctx).await.context(app_error::Control2)?,
         Commands::ExecTemporary(args) => args.run(ctx).await.context(app_error::Control2)?,
         Commands::GuardNix(args) => args.run(ctx).await.context(app_error::Control2)?,
@@ -289,7 +309,8 @@ async fn execute(command: Commands, ctx: &Inputs) -> Result<(), AppError> {
         Commands::Inventory {
             read,
             request_budget,
-        } => inventory::run(read, request_budget, ctx)
+            sealed_summary,
+        } => inventory::run(read, request_budget, ctx, sealed_summary.as_deref())
             .await
             .context(app_error::Build2)?,
         Commands::Probe {
@@ -300,7 +321,14 @@ async fn execute(command: Commands, ctx: &Inputs) -> Result<(), AppError> {
         } => probe(read, system, &suffix, max_bytes, ctx)
             .await
             .context(app_error::Build2)?,
-        Commands::Report(args) => report::run(args).await.context(app_error::Build2)?,
+        Commands::Report(args) => report::dispatch(args, ctx)
+            .await
+            .context(app_error::Report2)?,
+        Commands::Stage(args) => args.run(ctx).context(app_error::Build2)?,
+        Commands::UploadReport(args) => {
+            let token = args.auth.resolve_token().context(app_error::Cli2)?;
+            args.run(ctx, &token).context(app_error::Build2)?;
+        }
         Commands::Metrics {
             repo,
             directory,
@@ -311,6 +339,7 @@ async fn execute(command: Commands, ctx: &Inputs) -> Result<(), AppError> {
 
         Commands::BeforeBuild(args) => args.run().await.context(app_error::Control2)?,
         Commands::ProxyStatus(args) => args.run().context(app_error::Proxy2)?,
+        Commands::ProxySession(args) => args.run(ctx).await.context(app_error::Session2)?,
         Commands::Proxy(args) => {
             #[cfg(unix)]
             let upload = args.build_targets.as_ref().map(|_| ticket::<Upload>());
@@ -400,12 +429,12 @@ async fn execute(command: Commands, ctx: &Inputs) -> Result<(), AppError> {
             repo,
             build_session,
             build_json,
-            output_receipt,
+            destination,
         } => {
             server::capture(
                 &build_session,
                 &build_json,
-                &output_receipt,
+                &destination,
                 system,
                 &repo,
                 ctx,
@@ -519,6 +548,8 @@ async fn execute(command: Commands, ctx: &Inputs) -> Result<(), AppError> {
                     input,
                     round,
                     diagnostics,
+                    summary,
+                    repair_directory,
                 } => {
                     let oci = read_only(&target, &auth, ctx).attach()?;
                     Job::Verify {
@@ -526,6 +557,8 @@ async fn execute(command: Commands, ctx: &Inputs) -> Result<(), AppError> {
                         input,
                         round,
                         diagnostics,
+                        summary,
+                        repair_directory,
                     }
                 }
                 Operation::Download {
@@ -537,7 +570,15 @@ async fn execute(command: Commands, ctx: &Inputs) -> Result<(), AppError> {
                     output_directory,
                     token: auth.resolve_token().context(app_error::Cli2)?,
                 },
-                Operation::Restore { input, round } => Job::Restore { input, round },
+                Operation::Restore {
+                    input,
+                    round,
+                    output,
+                } => Job::Restore {
+                    input,
+                    round,
+                    output,
+                },
             };
             snapshot::run(job, ctx, repo)
                 .await

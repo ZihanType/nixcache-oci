@@ -58,48 +58,19 @@ runs:
         BUILD_JSON: ${{ inputs.build-json }}
         SYSTEM: ${{ inputs.system }}
         CACHE_REPO: ${{ inputs.repo }}
-        OUTPUT_RECEIPT: ${{ runner.temp }}/receipt-${{ inputs.system }}.json
         ARTIFACT_KEY: ${{ inputs.artifact-key }}
       run: |
         source "$GITHUB_ACTION_PATH/../private-run.sh"
         run_context
-        [[ "$SYSTEM" =~ ^[a-z0-9_]+-[a-z0-9_]+$ ]]
-        test -s "$INPUT_ID_FILE"
-        test -n "$BUILD_SESSION"
-        test ! -e "$OUTPUT_RECEIPT"
-        trap 'rm -f "$OUTPUT_RECEIPT" "$BUILD_SESSION/receipt.json"' EXIT
-        private_run capture nixcache capture --build-session "$BUILD_SESSION" --build-json "$BUILD_JSON" \
-          --output-receipt "$OUTPUT_RECEIPT" --system "$SYSTEM" --input-id-file "$INPUT_ID_FILE" "${context[@]}"
-        if [[ ! -s "$OUTPUT_RECEIPT" ]]; then
-          test ! -e "$OUTPUT_RECEIPT"
-          grep -qx empty "$BUILD_SESSION/empty"
-          echo 'result=empty' >> "$GITHUB_OUTPUT"
-          exit 0
-        fi
-        if [[ "$OBSERVE" == true ]]; then
-          node "$GITHUB_ACTION_PATH/../report/stage.mjs" receipt start ||
-            echo '::warning::回执加密传输缺少起点。'
-        fi
-        protected_command artifact seal receipt "$OUTPUT_RECEIPT" "$RUNNER_TEMP/receipt-$SYSTEM.enc" \
-          --system "$SYSTEM" --input-id-file "$INPUT_ID_FILE" "${context[@]}"
-        jq -er 'if .capture.partial then "result=partial" else "result=complete" end' "$OUTPUT_RECEIPT" >> "$GITHUB_OUTPUT"
-        if jq -e '.capture.roots | length == 0' "$OUTPUT_RECEIPT" >/dev/null; then
-          echo '本平台已捕获可用依赖，没有成功根产物可恢复。' >> "$GITHUB_STEP_SUMMARY"
-        fi
-        if jq -e '.capture as $c | any(($c.restores // {} | to_entries)[];
-          $c.private[.key].entry.nar_digest != .value)' "$OUTPUT_RECEIPT" >/dev/null; then
-          echo '补传采用新归档身份，旧快照不能据此复验。需重新构建并按新轮次冻结的快照验收。' >> "$GITHUB_STEP_SUMMARY"
-        fi
-        # 明文回执退出时清理，观测数据必须先独立加密。
-        if [[ "$OBSERVE" == true ]]; then
-          if ! node "$GITHUB_ACTION_PATH/sample.mjs" "$SYSTEM" "$BUILD_SESSION" ||
-             ! protected_command artifact seal sample "$RUNNER_TEMP/sample.json" "$RUNNER_TEMP/sample-$SYSTEM.enc" --system "$SYSTEM" "${context[@]}"; then
-            echo '::warning::平台复用统计缺失'
-          fi
-        fi
+        trap 'rm -f "${BUILD_SESSION:?}/receipt.json"' EXIT
+        args=(--build-session "$BUILD_SESSION" --build-json "$BUILD_JSON"
+          --delivery-directory "$RUNNER_TEMP" --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
+          --system "$SYSTEM" --input-id-file "$INPUT_ID_FILE" "${context[@]}")
+        if [[ "$OBSERVE" == true ]]; then args+=(--observe); fi
+        private_run capture protected_command capture "${args[@]}"
     - name: Upload Build Receipt Artifact
       id: transfer
-      if: steps.capture.outputs.result != 'empty'
+      if: steps.capture.outputs.result == 'complete' || steps.capture.outputs.result == 'partial'
       uses: actions/upload-artifact@v7
       with:
         name: nixcache-receipt-${{ inputs.system }}-attempt-${{ github.run_attempt }}
@@ -115,7 +86,14 @@ runs:
       shell: bash
       env:
         RESULT: ${{ steps.transfer.outcome }}
-      run: node "$GITHUB_ACTION_PATH/../report/stage.mjs" receipt end "$RESULT"
+        SYSTEM: ${{ inputs.system }}
+        CACHE_REPO: ${{ inputs.repo }}
+        ARTIFACT_KEY: ${{ inputs.artifact-key }}
+      run: |
+        source "$GITHUB_ACTION_PATH/../runtime.sh"
+        diagnosed receipt-stage nixcache stage --directory "$RUNNER_TEMP" --summary "$GITHUB_STEP_SUMMARY" \
+          --run-repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" \
+          --run-attempt "$GITHUB_RUN_ATTEMPT" receipt end "$RESULT" --sample "$RUNNER_TEMP/sample-$SYSTEM.enc"
 
     - name: 保存加密诊断
       if: always() && steps.config.outcome == 'success'
@@ -124,7 +102,9 @@ runs:
       uses: actions/upload-artifact@v7
       with:
         name: nixcache-capture-diagnostic-${{ inputs.system }}-attempt-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/capture-diagnostic.enc
+        path: |
+          ${{ runner.temp }}/capture-diagnostic.enc
+          ${{ runner.temp }}/receipt-stage-diagnostic.enc
         retention-days: 7
         if-no-files-found: ignore
     - name: 确认捕获诊断已交付

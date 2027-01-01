@@ -408,6 +408,30 @@ exec "$REAL_STORE" "$@"
             assert not any(tag.startswith("nixcache-path-" + Path(expected).name[:32] + "-") for tag in tags)
 
 
+def observed_capture(cli, env, check, session, report, receipt, directory):
+    """使用工作流真实回执出口，核对密文解密后与原始回执的字节关联。"""
+    system = env["SYSTEM"]
+    output, summary = directory / "capture-result", directory / "summary"
+    if not (directory / "reuse-evidence.json").exists():
+        (directory / "reuse-evidence.json").write_text("{}")
+    log = check("capture", "--build-session", session, "--build-json", report,
+                "--delivery-directory", directory, "--github-output", output, "--summary", summary,
+                "--artifact-key-file", cli.key_file, "--observe")
+    assert not receipt.exists() and not (directory / "sample.json").exists()
+    check("artifact", "decrypt", directory / f"receipt-{system}.enc", "--artifact-key-file", cli.key_file,
+          "--output", receipt)
+    raw = receipt.read_bytes()
+    assert raw == (session / "receipt.json").read_bytes()
+    expected = "partial" if json.loads(raw)["capture"].get("partial") else "complete"
+    assert output.read_text() == f"result={expected}\n"
+    decrypted = directory / "sample-for-test"
+    check("artifact", "decrypt", directory / f"sample-{system}.enc",
+          "--artifact-key-file", cli.key_file, "--output", decrypted)
+    sample = json.loads(decrypted.read_bytes())
+    assert sample["receipt"] == "sha256:" + sha256(raw).hexdigest()
+    return sample, log + summary.read_text()
+
+
 def check_order(cli, env, check, registry_reads):
     """不发任何通知，在空库与已有同一批产物时分别核对共享依赖。"""
     with TemporaryDirectory() as tmp:
@@ -466,7 +490,7 @@ def check_order(cli, env, check, registry_reads):
             registry_reads.clear()
             starting = now()
             with proxy(cli, env, "--build-targets", manifest, "--build-session", session) as (_, query):
-                (run/"proxy-timing.json").write_text(json.dumps(dict(startedAtMs=starting,finishedAtMs=now())))
+                (run/"proxy-timing.json").write_text(json.dumps(dict(attempt=int(attempt),startedAtMs=starting,finishedAtMs=now())))
                 preparation = json.loads((session/"preparation.json").read_text())
                 before = preparation["before"]
                 assert len(before) == len(set(before))
@@ -483,7 +507,7 @@ def check_order(cli, env, check, registry_reads):
                 report.write_text(actual)
                 # 公共工作流仅提供 Nix 事件。工具 Action 使用本次代理会话的构建前基线。
                 (run/"reuse-evidence.json").write_text(json.dumps(dict(copies={},startedAtMs=start,finishedAtMs=end,status=0)))
-                check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt)
+                sample, log = observed_capture(cli, env, check, session, report, receipt, run)
                 data = json.loads(receipt.read_text())
                 assert len(data["capture"]["runtime"]) == 25
                 assert len(data["outcomes"]) == 26
@@ -518,8 +542,7 @@ def check_order(cli, env, check, registry_reads):
                 for path in data["capture"]["roots"]:
                     assert query(Path(path).name[:32] + ".narinfo") == (404 if data["capture"]["private"][Path(path).name[:32]]["staged"] else 200)
 
-            subprocess.run(["node","actions/capture/sample.mjs", system, session], env=env,check=True)
-            sample = json.loads((run/"sample.json").read_text())
+            assert "private-" not in log
             metrics = sample["performance"]
             assert metrics["scenario"] == label
             assert metrics["attempt"] == int(attempt)
@@ -531,8 +554,9 @@ def check_order(cli, env, check, registry_reads):
             assert metrics["registrationMs"] >= 0 and metrics["proxyMs"] >= 0 and metrics["drainMs"] >= 0
             # 只对成功收尾单列范围及闭包核实耗时，主计时仍含排空、探针和补漏。
             assert metrics["scopeMs"] >= 0 and metrics["closureMs"] >= 0 and metrics["reconcileMs"] >= 0
-            subprocess.run(["node", "actions/report/stage.mjs", "receipt", "start"], env=env, check=True)
-            subprocess.run(["node", "actions/report/stage.mjs", "receipt", "end", "success"], env=env, check=True)
+            subprocess.run([cli.binary, "stage", "--directory", run, "--run-attempt", attempt,
+                            "--summary", run/"summary", "receipt", "end", "success",
+                            "--sample", run/f"sample-{system}.enc"], env=env, check=True)
             delivery = json.loads((run / "receipt-timing.json").read_text())
             assert delivery["deliveryMs"] == delivery["finishedAtMs"] - end
             assert delivery["deliveryMs"] >= sample["timing"]["finishMs"]
@@ -1116,7 +1140,7 @@ def check_proxy_diagnostic(cli, action, system, identity, secret, manifest):
             result = subprocess.run(["bash", script, "ready"], env=ready, capture_output=True,
                                     timeout=CAPTURE_DIAGNOSTIC_TIMEOUT)
             assert result.returncode == 1 and "就绪前退出" in result.stderr.decode()
-            seal = dict(ready, ARTIFACT_KEY=cli.artifact_key, GITHUB_OUTPUT=str(output))
+            seal = dict(ready, SESSION_OUTCOME="failure", ARTIFACT_KEY=cli.artifact_key, GITHUB_OUTPUT=str(output))
             delivered = subprocess.run(["bash", "actions/proxy/diagnostic.sh"], env=seal,
                                        check=True, capture_output=True, timeout=OPEN_DIAGNOSTIC_TIMEOUT)
             sealed = Path(output.read_text().strip().removeprefix("diagnostic="))
@@ -1326,20 +1350,12 @@ print(json.dumps(items))
 
         def accepted(worker, session, receipt, *, lookup):
             with proxy(cli, worker, "--build-targets", manifest, "--build-session", session):
-                check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt)
+                sample, log = observed_capture(cli, env, check, session, report, receipt, session)
             assert packages.lookups == ([info] if lookup else [])
             data = json.loads(receipt.read_text())
             assert data["outcomes"][key_hash]["kind"] == "official"
-            (root / f"receipt-{system}.json").write_bytes(receipt.read_bytes())
-            (root / "reuse-evidence.json").write_text("{}")
-            summary = root / "summary"
-            observe = dict(env, RUNNER_TEMP=str(root),
-                           GITHUB_STEP_SUMMARY=str(summary))
-            observed = subprocess.run(["node", "actions/capture/sample.mjs", system, session], env=observe,
-                                      check=True, capture_output=True, text=True)
-            sample = json.loads((root / "sample.json").read_text())
             assert sample["officialLookups"] == ([key_hash] if lookup else [])
-            assert key_hash not in observed.stdout + observed.stderr + summary.read_text()
+            assert key_hash not in log
             assert key_hash not in data["capture"]["private"]
             assert data["capture"]["runtime"] == [] and data["capture"]["partial"]
             assert not json.loads(nix("path-info", "--json", official))[official].get("signatures")

@@ -3,18 +3,28 @@ use error2::prelude::*;
 use nixcache_core::{cli_result, json::json_error, public_warning};
 
 use crate::error::builder_error;
+mod coverage;
+use crate::github::history::Mapping;
+use coverage::{Coverage, Window};
 mod input;
 mod simulate;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
-    num::{NonZeroU64, NonZeroU128},
+    num::{NonZeroU16, NonZeroU64, NonZeroU128},
     path::PathBuf,
     process::ExitStatus,
 };
 
-use clap::{Args, ValueEnum};
+use crate::{
+    inputs::Inputs,
+    sample::Performance,
+    workflow::{WorkflowError, workflow_error},
+};
+use clap::{Args, Subcommand, ValueEnum};
+use input::observe::{self, Backfill, Observe, Proof, Render};
+pub(crate) use input::observe::{Basis, Scope};
 use nixcache_core::{NarDigest, Repository, RunAttempt, RunId, StoreHash, json::JsonError};
 use num_bigint::{BigInt, TryFromBigIntError};
 use num_rational::BigRational;
@@ -31,6 +41,14 @@ use crate::{
 #[derive(Debug, Error2)]
 #[error2(module, vis(pub))]
 pub enum ReportError {
+    #[error2(display("平台样本与原回执的身份、路径或内容不符"))]
+    Sample { backtrace: Backtrace },
+    #[error2(display("发布范围与已认证材料不符"))]
+    Scope { backtrace: Backtrace },
+    #[error2(display("同一轮的发布或观测内容冲突"))]
+    Conflict { backtrace: Backtrace },
+    #[error2(display("补档位置必须是当前用户专用的普通目录，不能包含符号链接"))]
+    Archive { backtrace: Backtrace },
     #[error2(display("历史报告计数溢出"))]
     CountOverflow { backtrace: Backtrace },
     #[error2(display("报告日期超出可表示范围"))]
@@ -99,12 +117,83 @@ enum Kind {
     Overview,
 }
 
+#[derive(Subcommand, Debug)]
+pub enum ReportCommand {
+    /// 查询本机历史统计
+    Overview(SimulationArgs),
+    Uploads(ReportArgs),
+    Reuse(HistoryArgs),
+    Retention(SimulationArgs),
+    /// 从原始快照生成加密发布凭证
+    Publication(Proof),
+    /// 按冻结的回执来源下载样本并交付加密观测
+    Observe(Observe),
+    /// 独立生成公开复用摘要
+    Render(Render),
+    /// 只读核实旧运行并补算至本地加密目录
+    Backfill(Backfill),
+}
+
+pub(crate) async fn dispatch(cmd: ReportCommand, ctx: &Inputs) -> Result<(), WorkflowError> {
+    let (kind, args, history, minimum) = match cmd {
+        ReportCommand::Overview(a) => (
+            Kind::Overview,
+            a.history.common,
+            Some(a.history.sources),
+            Some(a.min_complete_days),
+        ),
+        ReportCommand::Uploads(a) => (Kind::Uploads, a, None, None),
+        ReportCommand::Reuse(a) => (Kind::Reuse, a.common, Some(a.sources), None),
+        ReportCommand::Retention(a) => (
+            Kind::Retention,
+            a.history.common,
+            Some(a.history.sources),
+            Some(a.min_complete_days),
+        ),
+        ReportCommand::Publication(a) => return observe::proof(a, ctx).attach(),
+        ReportCommand::Observe(a) => return observe::observe(a, ctx).attach(),
+        ReportCommand::Render(a) => return observe::render(a, ctx).attach(),
+        ReportCommand::Backfill(a) => return observe::backfill(a, ctx).attach(),
+    };
+    run(args, kind, history, minimum)
+        .await
+        .context(workflow_error::Builder2)
+}
+
+#[derive(Args, Debug)]
+pub struct SimulationArgs {
+    #[command(flatten)]
+    history: HistoryArgs,
+    /// 进入保留模拟所需的最少完整日数
+    #[arg(long)]
+    min_complete_days: NonZeroU16,
+}
+#[derive(Args, Debug)]
+pub struct HistoryArgs {
+    #[command(flatten)]
+    common: ReportArgs,
+    #[command(flatten)]
+    sources: Sources,
+}
+#[derive(Args, Debug)]
+struct Sources {
+    /// 发布工作流文件名=作业名称，可以指定多个工作流
+    #[arg(long, required = true)]
+    publication_workflow: Vec<Mapping>,
+    /// 附加的只读本机密文目录
+    #[arg(long)]
+    observations_directory: Option<PathBuf>,
+}
 #[derive(Args, Debug)]
 pub struct ReportArgs {
-    #[arg(value_enum)]
-    kind: Kind,
-    /// 从北京时间当日向前计算的自然日数
-    #[arg(long,default_value_t=14,value_parser=clap::value_parser!(u16).range(1..=93))]
+    /// 按给定时区统计今天及此前的指定天数
+    #[arg(long,allow_hyphen_values=true,value_parser=clap::value_parser!(i16).range(-1439..=1439))]
+    utc_offset_minutes: i16,
+    /// 已认证附件的目标缓存仓库
+    #[arg(long)]
+    target: Repository,
+    /// 查询的自然日数，含当日
+    #[arg(long,value_parser=clap::value_parser!(u16).range(1..=93))]
     days: u16,
     /// 保存缓存工作流的 GitHub 仓库
     #[arg(long)]
@@ -121,7 +210,7 @@ pub struct ReportArgs {
     html: Option<PathBuf>,
 }
 
-#[derive(Deserialize, Serialize, Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(ValueEnum, Deserialize, Serialize, Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 #[serde(rename_all = "lowercase")]
 enum Purpose {
     Regular,
@@ -179,8 +268,15 @@ enum Issue {
     Uploads { value: String, backtrace: Backtrace },
     #[error2(display("{value} 存储盘点不完整"))]
     Inventory { value: String, backtrace: Backtrace },
-    #[error2(display("完整观测不足 14 个自然日，暂不评估保留策略"))]
-    Insufficient { backtrace: Backtrace },
+    #[error2(display("完整观测不足 {minimum} 个已结束的自然日，暂不评估保留策略"))]
+    Insufficient {
+        minimum: NonZeroU16,
+        backtrace: Backtrace,
+    },
+    #[error2(display("{day} 的同一轮发布或观测内容冲突，已排除"))]
+    Round { day: String, source: ReportError },
+    #[error2(display("未能核实全部发布作业，发布范围未知"))]
+    History { source: Box<WorkflowError> },
     #[error2(display("{label} 覆盖 {days} / {expected} 天，未观测日期不计为零"))]
     Coverage {
         label: &'static str,
@@ -198,66 +294,40 @@ impl Serialize for Issue {
 
 #[must_use]
 struct Observation {
+    scope: Scope,
     purpose: Purpose,
     platforms: Vec<Platform>,
     missing: Vec<System>,
 }
 
+#[derive(PartialEq, Eq)]
 struct Platform {
     system: System,
     paths: input::Paths,
+    performance: Option<Performance>,
     attempt: RunAttempt,
     input: Option<InputHash>,
     baseline: Option<BaselineHash>,
     timing: Option<Timing>,
 }
 
-#[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord, Clone)]
-#[serde(try_from = "String")]
-struct InputHash(String);
-#[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord, Clone)]
-#[serde(try_from = "String")]
-struct BaselineHash(String);
+use nixcache_core::InputHash;
+#[derive(Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Clone)]
+struct BaselineHash(InputHash);
 
-fn check_hash(hash: String) -> Result<String, ReportError> {
-    if hash.len() != 64
-        || !hash
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    {
-        return report_error::InvalidHash2.fail();
-    }
-    Ok(hash)
-}
-
-impl TryFrom<String> for InputHash {
-    type Error = ReportError;
-
-    fn try_from(hash: String) -> Result<Self, Self::Error> {
-        check_hash(hash).attach().map(Self)
-    }
-}
-impl TryFrom<String> for BaselineHash {
-    type Error = ReportError;
-
-    fn try_from(hash: String) -> Result<Self, Self::Error> {
-        check_hash(hash).attach().map(Self)
-    }
-}
-
-#[derive(Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Timing {
-    build_ms: Option<u64>,
-    finish_ms: Option<u64>,
-    upload_bytes: Option<u64>,
-    overlap_ms: Option<u64>,
-    latency_ms: Vec<u64>,
-    unknown: u64,
+pub(crate) struct Timing {
+    pub(crate) build_ms: Option<u64>,
+    pub(crate) finish_ms: Option<u64>,
+    pub(crate) upload_bytes: Option<u64>,
+    pub(crate) overlap_ms: Option<u64>,
+    pub(crate) latency_ms: Vec<u64>,
+    pub(crate) unknown: u64,
 }
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-enum Source {
+pub(crate) enum Source {
     Local,
     Missing,
     Private,
@@ -269,9 +339,9 @@ enum Source {
     Unknown,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum Role {
+pub(crate) enum Role {
     Runtime,
     Build,
     Probe,
@@ -510,11 +580,9 @@ fn group(
     Ok(())
 }
 
-// 观测按北京时间自然日汇总。
-const BEIJING: Duration = Duration::hours(8);
-fn local_day(at: UtcDateTime) -> Result<String, ReportError> {
+fn local_day(at: UtcDateTime, offset: Duration) -> Result<String, ReportError> {
     Ok(at
-        .checked_add(BEIJING)
+        .checked_add(offset)
         .context(report_error::DateOverflow2)?
         .date()
         .to_string())
@@ -524,6 +592,7 @@ enum Record {
     Uploads { bytes: u128, complete: bool },
     Inventory { bytes: u128, complete: bool },
     Observation(Observation),
+    Publication(Scope),
 }
 
 struct Row {
@@ -542,6 +611,7 @@ struct Daily {
 
 #[derive(Serialize)]
 struct Report {
+    coverage: Coverage,
     start: String,
     end: String,
     reuse: Vec<Reuse>,
@@ -552,13 +622,15 @@ struct Report {
     issues: Vec<Issue>,
 }
 
-fn summarize(
+fn summarize_covered(
+    coverage: Coverage,
     mut rows: Vec<Row>,
     kind: Kind,
     since: UtcDateTime,
     now: UtcDateTime,
     mut issues: Vec<Issue>,
 ) -> Result<Report, ReportError> {
+    let offset = Duration::minutes(coverage.offset_minutes);
     let mut observations = Vec::new();
     let mut uploads = BTreeMap::new();
     let mut inventory = BTreeMap::new();
@@ -576,7 +648,7 @@ fn summarize(
         if at < since || at > now {
             continue;
         }
-        let day = local_day(at).attach()?;
+        let day = local_day(at, offset).attach()?;
         let next = runs
             .len()
             .checked_add(1)
@@ -613,6 +685,7 @@ fn summarize(
                     },
                 );
             }
+            Record::Publication(_) => return report_error::Scope2.fail(),
             Record::Observation(obs) => {
                 group(
                     &mut groups,
@@ -624,13 +697,21 @@ fn summarize(
                     attempt,
                 )
                 .attach()?;
-                observations.push((at, obs));
+                if coverage.includes(&day) {
+                    observations.push((at, obs));
+                }
             }
         }
     }
     let retention = match kind {
         Kind::Overview | Kind::Retention => {
-            simulate::compare(&observations, &mut issues).attach()?
+            let minimum = coverage.min_complete_days.context(report_error::Scope2)?;
+            if coverage.ready(minimum) {
+                simulate::compare(&observations).attach()?
+            } else {
+                issues.push(issue::Insufficient2 { minimum }.build());
+                Vec::new()
+            }
         }
         Kind::Reuse | Kind::Uploads => Vec::new(),
     };
@@ -648,8 +729,9 @@ fn summarize(
         .collect::<Result<Vec<_>, ReportError>>()
         .attach()?;
     Ok(Report {
-        start: local_day(since).attach()?,
-        end: local_day(now).attach()?,
+        coverage,
+        start: local_day(since, offset).attach()?,
+        end: local_day(now, offset).attach()?,
         reuse,
         retention,
         uploads: uploads.into_values().collect(),
@@ -675,7 +757,13 @@ fn print_rows<T: Serialize>(rows: &[T], label: &str) -> Result<(), BuilderError>
     Ok(())
 }
 
-pub async fn run(args: ReportArgs) -> Result<(), BuilderError> {
+async fn run(
+    args: ReportArgs,
+    kind: Kind,
+    history: Option<Sources>,
+    minimum: Option<NonZeroU16>,
+) -> Result<(), BuilderError> {
+    let offset = Duration::minutes(i64::from(args.utc_offset_minutes));
     let now = UtcDateTime::now();
     let days_back = args
         .days
@@ -683,16 +771,24 @@ pub async fn run(args: ReportArgs) -> Result<(), BuilderError> {
         .context(report_error::DateOverflow2)
         .context(builder_error::Report2)?;
     let since = now
-        .checked_add(BEIJING)
+        .checked_add(offset)
         .map(|at| at.replace_time(Time::MIDNIGHT))
         .and_then(|at| at.checked_sub(Duration::days(i64::from(days_back))))
-        .and_then(|at| at.checked_sub(BEIJING))
+        .and_then(|at| at.checked_sub(offset))
         .context(report_error::DateOverflow2)
         .context(builder_error::Report2)?;
     let mut issues = Vec::new();
-    let rows = input::actions(&args, since, &mut issues).await.attach()?;
-    let mut report =
-        summarize(rows, args.kind, since, now, issues).context(builder_error::Report2)?;
+    let window = Window {
+        since,
+        now,
+        offset,
+        minimum,
+    };
+    let (rows, coverage) = input::actions(&args, kind, history.as_ref(), window, &mut issues)
+        .await
+        .attach()?;
+    let mut report = summarize_covered(coverage, rows, kind, since, now, issues)
+        .context(builder_error::Report2)?;
     let mut check = |label: &'static str, days: usize| {
         if days < usize::from(args.days) {
             report.issues.push(
@@ -705,11 +801,11 @@ pub async fn run(args: ReportArgs) -> Result<(), BuilderError> {
             );
         }
     };
-    if matches!(args.kind, Kind::Overview | Kind::Uploads) {
+    if matches!(kind, Kind::Overview | Kind::Uploads) {
         check("上传量", report.uploads.len());
         check("存储盘点", report.inventory.len());
     }
-    if matches!(args.kind, Kind::Overview | Kind::Reuse | Kind::Retention) {
+    if matches!(kind, Kind::Overview | Kind::Reuse | Kind::Retention) {
         check(
             "复用统计",
             report
@@ -739,7 +835,22 @@ pub async fn run(args: ReportArgs) -> Result<(), BuilderError> {
                 .context(builder_error::Json2)?
         );
     } else {
-        cli_result!("缓存统计  {} 至 {}（北京时间）", report.start, report.end);
+        cli_result!(
+            "缓存统计  {} 至 {}（UTC 偏移 {} 分钟）",
+            report.start,
+            report.end,
+            args.utc_offset_minutes
+        );
+        if kind != Kind::Uploads {
+            for (day, status) in &report.coverage.days {
+                cli_result!(
+                    "{day}  {}",
+                    to_string(status)
+                        .context(json_error::Encode2)
+                        .context(builder_error::Json2)?
+                );
+            }
+        }
         for item in &report.reuse {
             let c = &item.paths;
             let b = &item.bytes;

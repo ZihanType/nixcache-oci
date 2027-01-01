@@ -1,7 +1,15 @@
-//! 只接收调用方选出的作业编号。领取依赖原件和签名账本，派发只使用 Actions 权限。
-mod inputs;
-pub(crate) use inputs::snapshot;
+//! 调用方选择策略和调度，工具核对来源、交付证据。领取依赖原件和签名账本，派发只使用 Actions 权限。
+mod ci;
+mod facts;
+pub use ci::Ci;
+pub(crate) mod history;
+pub(crate) mod inputs;
+mod publication;
+mod retry;
+mod source;
+mod timing;
 pub use inputs::{Collect, DownloadInputs};
+pub(crate) use inputs::{download_sample, snapshot};
 
 use std::{
     collections::HashSet,
@@ -21,6 +29,7 @@ use nixcache_core::{
 use nixcache_ghcr::roles::Repair;
 use serde::{Deserialize, Serialize};
 use serde_json::to_string;
+use serde_saphyr::DeserializeError;
 use tempfile::tempdir;
 
 use crate::{
@@ -40,6 +49,30 @@ type Result<T> = result::Result<T, WorkflowError>;
 #[derive(Debug, Error2)]
 #[error2(module, vis(pub))]
 pub enum GithubError {
+    #[error2(display("构建准备命令 {program} 失败，退出状态 {status}"))]
+    Source {
+        program: &'static str,
+        status: ExitStatus,
+        stderr: CommandStderr,
+        backtrace: Backtrace,
+    },
+    #[error2(display("输入、锁文件或目标与本轮登记不符"))]
+    Inputs { backtrace: Backtrace },
+    #[error2(display("缺少作业或阶段计时"))]
+    Timing { backtrace: Backtrace },
+    #[error2(display("缺少所需的工作流附件 {name}"))]
+    Missing { name: String, backtrace: Backtrace },
+    #[error2(display("工作流文件名、作业映射或时间无效"))]
+    Mapping { backtrace: Backtrace },
+    #[error2(display("原提交中的工作流定义无效"))]
+    WorkflowDefinition {
+        source: Box<DeserializeError>,
+        backtrace: Backtrace,
+    },
+    #[error2(display("当前运行或附件身份不匹配"))]
+    Origin { backtrace: Backtrace },
+    #[error2(display("工作流核查未通过或证据不全"))]
+    Evidence { backtrace: Backtrace },
     #[error2(display("附件或作业列表不完整，禁止重复提交"))]
     IncompleteHistory { backtrace: Backtrace },
     #[error2(display("无法确认先前发布停在提交之前，禁止重复提交"))]
@@ -95,7 +128,7 @@ fn plans(path: &Path) -> Result<Vec<Plan>> {
     Ok(items)
 }
 
-fn request(command: &mut Command) -> Result<Vec<u8>> {
+pub(crate) fn request(command: &mut Command) -> Result<Vec<u8>> {
     let output = command.output().context(workflow_error::Io2)?;
     if !output.status.success() {
         return github_error::Exit2 {

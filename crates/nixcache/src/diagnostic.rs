@@ -130,7 +130,7 @@ struct Output {
 
 impl Output {
     fn warning(&self, value: &dyn fmt::Debug) {
-        // 只转交公开告警，不能从混合了第三方原文的 stderr 反推可公开的内容。
+        // 只转交公开告警和进度，不能从混合了第三方原文的 stderr 反推可公开的内容。
         if let Some(path) = &self.warning {
             if OpenOptions::new()
                 .append(true)
@@ -151,7 +151,6 @@ impl Output {
 }
 
 struct Message<'a> {
-    warning: bool,
     output: &'a Output,
     target: &'a str,
 }
@@ -166,13 +165,11 @@ impl Visit for Message<'_> {
             println!("{value:?}");
             return;
         }
-        if self.target == PUBLIC && self.warning {
+        if self.target == PUBLIC {
             self.output.warning(value);
             return;
         }
-        if self.target == PUBLIC
-            || self.output.local && matches!(self.target, TERMINAL | DIAGNOSTIC)
-        {
+        if self.output.local && matches!(self.target, TERMINAL | DIAGNOSTIC) {
             // 进度和诊断输出失败不得遮盖原命令的结果。
             let _ = writeln!(io::stderr().lock(), "{value:?}");
         }
@@ -193,7 +190,6 @@ impl<S: Subscriber> Layer<S> for Output {
         let target = event.metadata().target();
         if matches!(target, RESULT | PUBLIC | TERMINAL | DIAGNOSTIC | PRIVATE) {
             event.record(&mut Message {
-                warning: *event.metadata().level() == tracing::Level::WARN,
                 output: self,
                 target,
             });
@@ -215,12 +211,14 @@ pub(crate) fn layer(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{error::builder_error, workflow::workflow_error};
-    use error2::prelude::*;
     use std::io::ErrorKind;
+
+    use error2::prelude::*;
     use tempfile::tempdir;
     use tracing_subscriber::{layer::SubscriberExt, registry};
+
+    use super::*;
+    use crate::{error::builder_error, workflow::workflow_error};
 
     #[test]
     fn commit_and_read_have_independent_sites() {
@@ -235,12 +233,16 @@ mod tests {
 
     #[test]
     fn private_output_is_lazy_exclusive_and_filtered() {
-        use crate::error::CommandStderr;
+        use std::{
+            fs::{self, Permissions},
+            os::unix::fs::PermissionsExt,
+        };
+
         use base64::{Engine, engine::general_purpose::STANDARD};
         use nixcache_core::{diagnostic, local_notice, private_diagnostic};
-        use std::fs::{self, Permissions};
-        use std::os::unix::fs::PermissionsExt;
         use tracing::{subscriber::with_default, warn};
+
+        use crate::error::CommandStderr;
         let dir = tempdir().unwrap();
         let path = dir.path().join("events");
         let subscriber = registry().with(layer(Some(path.clone()), None, false));

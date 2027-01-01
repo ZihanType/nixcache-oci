@@ -1,19 +1,20 @@
 //! 发布前只有原快照、原计划、已证实未提交三种可继续的状态。
 //! 先核对完整列表，再下载指定附件，绝不把下载失败归入缺件。
-use clap::Args;
-use error2::prelude::*;
-use nixcache_core::{BuildRound, Repository, RunAttempt, SystemArch, json::from_slice};
-use serde::{Deserialize, Serialize};
-use serde_json::to_vec;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, OpenOptions},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
-use tempfile::{TempDir, tempdir};
 
-use super::{Result, Run, github, github_error, request, workflow_error};
+use clap::Args;
+use error2::prelude::*;
+use nixcache_core::{BuildRound, Repository, RunAttempt, SystemArch, json::from_slice};
+use serde::{Deserialize, Serialize};
+use serde_json::to_vec;
+use tempfile::TempDir;
+
+use super::{Result, Run, github_error, history::Reader, workflow_error};
 use crate::{
     artifact::{Purpose, open_attempt, write_new},
     inputs::Inputs,
@@ -134,12 +135,12 @@ impl Next {
     }
 }
 
-struct History<'a> {
-    session: &'a Run<'a>,
-    token: &'a str,
+pub(crate) struct History<'a> {
+    pub(crate) session: &'a Run<'a>,
+    pub(crate) token: &'a str,
 }
 
-fn page_count<T>(pages: &[T], counts: impl Fn(&T) -> (usize, usize)) -> Result<usize> {
+pub(crate) fn page_count<T>(pages: &[T], counts: impl Fn(&T) -> (usize, usize)) -> Result<usize> {
     let total = pages
         .iter()
         .map(|page| counts(page).1)
@@ -154,17 +155,25 @@ fn page_count<T>(pages: &[T], counts: impl Fn(&T) -> (usize, usize)) -> Result<u
 }
 
 impl History<'_> {
-    fn pages(&self, query: &str) -> Result<Vec<u8>> {
-        let repo = self
-            .session
-            .repository()
-            .context(workflow_error::Artifact2)?;
-        let run = self.session.id().context(workflow_error::Artifact2)?;
-        let url = format!("repos/{repo}/actions/runs/{run}/{query}");
-        request(github(self.token).args(["api", "--paginate", "--slurp", &url])).attach()
+    fn reader(&self) -> Result<Reader<'_>> {
+        Ok(Reader {
+            repo: self
+                .session
+                .repository()
+                .context(workflow_error::Artifact2)?,
+            token: self.token,
+        })
     }
 
-    fn list(&self) -> Result<HashSet<String>> {
+    pub(crate) fn pages(&self, query: &str) -> Result<Vec<u8>> {
+        let run = self.session.id().context(workflow_error::Artifact2)?;
+        self.reader()
+            .attach()?
+            .pages(&format!("actions/runs/{run}/{query}"))
+            .attach()
+    }
+
+    pub(crate) fn list(&self) -> Result<HashSet<String>> {
         let pages: Vec<ArtifactPage> = from_slice(&self.pages("artifacts?per_page=100").attach()?)
             .context(workflow_error::Decode2)?;
         let total = page_count(&pages, |page| (page.total_count, page.artifacts.len())).attach()?;
@@ -181,28 +190,9 @@ impl History<'_> {
         Ok(files)
     }
 
-    fn download(&self, name: &str) -> Result<TempDir> {
-        let repo = self
-            .session
-            .repository()
-            .context(workflow_error::Artifact2)?;
+    pub(crate) fn download(&self, name: &str) -> Result<TempDir> {
         let run = self.session.id().context(workflow_error::Artifact2)?;
-        let dir = tempdir().context(workflow_error::Io2)?;
-        request(
-            github(self.token)
-                .args([
-                    "run",
-                    "download",
-                    &run.to_string(),
-                    "--repo",
-                    repo.as_str(),
-                    "--name",
-                    name,
-                ])
-                .current_dir(dir.path()),
-        )
-        .attach()?;
-        Ok(dir)
+        self.reader().attach()?.download(run, name).attach()
     }
 
     fn copy(&self, name: &str, file: &str, output: &Path) -> Result<()> {
@@ -400,6 +390,22 @@ pub(crate) fn snapshot(
         .copy(
             &format!("nixcache-snapshot-attempt-{round}"),
             "snapshot.enc",
+            out,
+        )
+        .attach()
+}
+
+pub(crate) fn download_sample(
+    session: &Run<'_>,
+    token: &str,
+    system: SystemArch,
+    attempt: RunAttempt,
+    out: &Path,
+) -> Result<()> {
+    History { session, token }
+        .copy(
+            &format!("nixcache-receipt-{system}-attempt-{attempt}"),
+            &format!("sample-{system}.enc"),
             out,
         )
         .attach()

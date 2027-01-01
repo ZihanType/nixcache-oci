@@ -7,7 +7,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from finish_round import invalid_official_signature, official_fixture
-from streaming import check_observations, encrypted_capture_failure, proxy, signing_keys, wait_for
+from streaming import check_observations, encrypted_capture_failure, observed_capture, proxy, signing_keys, wait_for
 
 
 # 沿用 streaming 中隔离 Store 的单条 Nix 命令上限（秒），防止子进程挂起。
@@ -70,7 +70,7 @@ def check_siblings(cli, env, check, packages, tags, blobs):
             realise(dev, "unused")
             realise(out, lib, lib)
             assert json.loads(nix("path-info", "--json", out))[out]["references"] == [lib]
-            check("capture", "--build-session", session, "--build-json", report, "--output-receipt", receipt)
+            sample, log = observed_capture(cli, env, check, session, report, receipt, root)
         data = json.loads(receipt.read_text())
         assert data["capture"]["roots"] == [out]
         assert data["outcomes"][store_hash(lib)]["kind"] == "uploaded"
@@ -79,16 +79,8 @@ def check_siblings(cli, env, check, packages, tags, blobs):
         assert not json.loads(nix("path-info", "--json", dev))[dev].get("signatures")
         assert tags["cache-index"] == initial
 
-        (root / f"receipt-{system}.json").write_bytes(receipt.read_bytes())
-        (root / "reuse-evidence.json").write_text("{}")
-        summary = root / "summary"
-        observe = dict(env, RUNNER_TEMP=str(root),
-                       GITHUB_STEP_SUMMARY=str(summary))
-        observed = subprocess.run(["node", "actions/capture/sample.mjs", system, session], env=observe, check=True,
-                                  capture_output=True, text=True)
-        sample = json.loads((root / "sample.json").read_text())
         assert sample["siblingCandidates"] == [store_hash(lib)]
-        assert store_hash(lib) not in observed.stdout + observed.stderr + summary.read_text()
+        assert store_hash(lib) not in log
 
         def capture(name, *, success=False, worker=env):
             case, result = root / f"session-{name}", root / f"receipt-{name}"

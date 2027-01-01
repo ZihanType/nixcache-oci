@@ -51,18 +51,21 @@ pub(crate) struct DeletionLimit(NonZeroUsize);
 
 impl FromStr for RetentionDays {
     type Err = NumberError;
+
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         days(text).attach().map(Self)
     }
 }
 impl FromStr for SnapshotDays {
     type Err = NumberError;
+
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         days(text).attach().map(Self)
     }
 }
 impl FromStr for DeletionLimit {
     type Err = ParseIntError;
+
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         text.parse().map(Self)
     }
@@ -85,7 +88,15 @@ impl DeletionLimit {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct GcDelivery {
+    pub(crate) report: PathBuf,
+    pub(crate) output: PathBuf,
+    pub(crate) summary: PathBuf,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct GcPolicy {
+    pub(crate) delivery: Option<GcDelivery>,
     pub(crate) retention_days: RetentionDays,
     pub(crate) snapshot_retention_days: SnapshotDays,
     pub(crate) max_deletions: DeletionLimit,
@@ -118,6 +129,13 @@ struct Raw {
     /// 完整 GC 事件的 JSONL 审计文件
     #[arg(long)]
     report_file: Option<PathBuf>,
+    /// 工作流交付的加密 JSONL 报告
+    #[arg(long, conflicts_with_all = ["report_format","report_file"], requires_all = ["github_output","summary","artifact_key_file","run_repository","run_id","run_attempt"])]
+    sealed_report: Option<PathBuf>,
+    #[arg(long, requires = "sealed_report")]
+    github_output: Option<PathBuf>,
+    #[arg(long, requires = "sealed_report")]
+    summary: Option<PathBuf>,
     /// 单次删除路径清单与历史快照的总数上限
     #[arg(long,required_if_eq_any=[("mode","apply"),("mode","dry-run")])]
     max_deletions: Option<DeletionLimit>,
@@ -135,6 +153,7 @@ struct Raw {
 
 impl TryFrom<Raw> for GcArgs {
     type Error = Error;
+
     fn try_from(raw: Raw) -> Result<Self, Error> {
         let operation = match raw.mode {
             Mode::CheckPermissions => {
@@ -142,6 +161,7 @@ impl TryFrom<Raw> for GcArgs {
                     || raw.retention_days.is_some()
                     || raw.snapshot_retention_days.is_some()
                     || raw.report_file.is_some()
+                    || raw.sealed_report.is_some()
                     || raw.report_format.is_some()
                 {
                     return Err(Error::raw(
@@ -158,6 +178,22 @@ impl TryFrom<Raw> for GcArgs {
                         format!("缺少 {parameter}"),
                     )
                 };
+                let delivery = match raw.sealed_report.zip(raw.github_output).zip(raw.summary) {
+                    Some(((report, output), summary)) => {
+                        if report
+                            .to_str()
+                            .is_none_or(|path| path.contains(['\r', '\n']))
+                        {
+                            return Err(Error::raw(ErrorKind::InvalidValue, "回收报告文件名无效"));
+                        }
+                        Some(GcDelivery {
+                            report,
+                            output,
+                            summary,
+                        })
+                    }
+                    None => None,
+                };
                 let policy = GcPolicy {
                     retention_days: raw
                         .retention_days
@@ -168,7 +204,12 @@ impl TryFrom<Raw> for GcArgs {
                     max_deletions: raw
                         .max_deletions
                         .ok_or_else(|| missing("--max-deletions"))?,
-                    report_format: raw.report_format.unwrap_or_default(),
+                    report_format: if delivery.is_some() {
+                        GcReportFormat::Human
+                    } else {
+                        raw.report_format.unwrap_or_default()
+                    },
+                    delivery,
                     report_file: raw.report_file,
                 };
                 if matches!(raw.mode, Mode::Apply) {
@@ -190,9 +231,10 @@ parsed_args!(GcArgs, Raw);
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+
     use super::GcOperation;
     use crate::cli::{Cli, Commands};
-    use clap::Parser;
 
     #[test]
     fn permission_probe_cannot_carry_a_policy_or_a_report() {
@@ -212,6 +254,46 @@ mod tests {
             ("--report-file", "out.jsonl"),
         ] {
             assert!(Cli::try_parse_from(base.into_iter().chain([name, value])).is_err());
+        }
+    }
+
+    #[test]
+    fn encrypted_delivery_is_atomic_and_incompatible_with_local_reports() {
+        let args = [
+            "nixcache",
+            "gc",
+            "--repo",
+            "owner/repo",
+            "--mode",
+            "dry-run",
+            "--max-deletions",
+            "1",
+            "--retention-days",
+            "7",
+            "--snapshot-retention-days",
+            "3",
+            "--run-repository",
+            "owner/test",
+            "--run-id",
+            "11",
+            "--run-attempt",
+            "2",
+            "--artifact-key-file",
+            "key",
+            "--sealed-report",
+            "gc.enc",
+            "--summary",
+            "summary",
+            "--github-output",
+            "output",
+        ];
+        assert!(Cli::try_parse_from(args).is_ok());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--report-file", "local"])).is_err());
+        assert!(Cli::try_parse_from(&args[..args.len().saturating_sub(2)]).is_err());
+        for invalid in ["0", "typo", "-1", ""] {
+            let mut test = args;
+            test[7] = invalid;
+            assert!(Cli::try_parse_from(test).is_err());
         }
     }
 

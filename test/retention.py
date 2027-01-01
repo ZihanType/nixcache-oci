@@ -42,14 +42,17 @@ def check_retention(cli, env, check, packages, writes, tags, manifests, created)
             if measure:
                 progress = root / "progress"
                 progress.write_text("")
-                args.extend(["--progress-file", progress, "--report-format", "human"])
+                visible = root / "public"
+                visible.write_text("")
+                args.extend(["--progress-file", progress, "--report-format", "human", "--warning-output", visible])
             before = len(writes)
             test = subprocess.run(args, env=env, capture_output=True, text=True, timeout=40)
             if mode == "dry-run":
                 assert not writes[before:], "GC 预览不允许写请求"
             assert (test.returncode == 0) != failure, (test.stderr, test.stdout)
             if measure:
-                public = subprocess.check_output(["node", "actions/progress.mjs", progress], text=True)
+                public = visible.read_text()
+                assert "回收进度" in public and "删除版本并复核" in public
                 assert "sha256:" not in public and "/nix/store/" not in public
                 stages = {row["stage"]: row for row in map(json.loads, progress.read_text().splitlines())}
                 assert stages["核实回收候选"]["status"] == "完成"

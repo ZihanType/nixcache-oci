@@ -1,30 +1,39 @@
 //! 上传以每次 HTTP 请求实际发送的正文计量，失败尝试和重试分别统计。
-use crate::error::builder_error;
-use error2::prelude::*;
-use nixcache_core::Repository;
-use nixcache_core::json::json_error;
-use nixcache_core::{
-    RunAttempt, SystemArch,
-    json::{JsonError, from_slice},
-    timestamp,
-};
-use nixcache_ghcr::{ContentDigest, UploadRequestId as RequestId};
-use serde::{Deserialize, Serialize, Serializer};
-use serde_json::to_vec_pretty;
+mod remote;
+mod summary;
+mod transfer;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
     fmt, fs, io,
+    num::TryFromIntError,
     path::{Path, PathBuf},
     str::FromStr,
+    time::SystemTimeError,
 };
+
+use error2::prelude::*;
+use nixcache_core::{
+    Repository, RunAttempt, StoreHash, SystemArch, diagnostic,
+    json::{JsonError, from_slice, json_error},
+    public_warning, timestamp,
+};
+use nixcache_ghcr::{ContentDigest, UploadRequestId as RequestId};
+pub use remote::UploadReport;
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::{to_vec, to_vec_pretty};
 use time::UtcDateTime;
+use transfer::Window;
+pub(crate) use transfer::during_build;
 use zeroize::Zeroizing;
 
 use crate::{
     BuilderError,
-    artifact::{ArtifactError, Run, open_metrics},
-    error::Failures,
+    artifact::{ArtifactError, Run, open_metrics, write_new},
+    diagnostic::render,
+    error::{Failures, builder_error},
     inputs::Inputs,
+    stage::append,
+    workflow::WorkflowError,
 };
 
 // 单个计量产物最大 16 MiB，损坏的日志不能无限分配内存。
@@ -33,6 +42,29 @@ const JOURNAL_LIMIT: u64 = 16 << 20;
 #[derive(Debug, Error2)]
 #[error2(module, vis(pub))]
 pub enum MetricsError {
+    #[error2(display("计时超过毫秒范围"))]
+    ClockRange {
+        source: TryFromIntError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("无法确定事件时刻"))]
+    Clock {
+        source: SystemTimeError,
+        backtrace: Backtrace,
+    },
+    #[error2(display("计量数值溢出"))]
+    Overflow { backtrace: Backtrace },
+    #[error2(display("阶段起止尝试或时间不符"))]
+    Timing { backtrace: Backtrace },
+    #[error2(display("阶段缺少请求日志"))]
+    Operations { backtrace: Backtrace },
+    #[error2(display("归档计量与回执不符，路径散列为 {hash}"))]
+    Archive {
+        hash: StoreHash,
+        backtrace: Backtrace,
+    },
+    #[error2(display("计量来源映射冲突"))]
+    Mapping { backtrace: Backtrace },
     #[error2(display("无法打开计量附件密钥"))]
     Key { source: ArtifactError },
     #[error2(display("上传计量不完整，已保存部分报告{value}"))]
@@ -45,6 +77,12 @@ pub enum MetricsError {
 #[derive(Debug, Error2)]
 #[error2(module, vis(pub))]
 enum Problem {
+    #[error2(display("无法核对本轮作业或附件"))]
+    Github { source: Box<WorkflowError> },
+    #[error2(display("计量附件下载失败"))]
+    Download { source: Box<WorkflowError> },
+    #[error2(display("上传作业或附件归属不符"))]
+    Origin { backtrace: Backtrace },
     #[error2(display("上传计量合计溢出"))]
     Overflow { backtrace: Backtrace },
     #[error2(display("独立正文大小超过私有上传量"))]
@@ -132,6 +170,7 @@ struct Source {
 
 impl FromStr for Source {
     type Err = Problem;
+
     fn from_str(raw: &str) -> Result<Self, Problem> {
         let (prefix, n) = raw.rsplit_once("-attempt-").context(problem::Unknown2)?;
         let attempt = n
@@ -169,32 +208,6 @@ impl Source {
     fn private(self) -> bool {
         matches!(self.stage, Stage::Build(_) | Stage::Publish)
     }
-
-    fn from_label(raw: &str) -> Result<Self, Problem> {
-        let (job, n) = raw
-            .strip_suffix(" 次运行）")
-            .and_then(|s| s.rsplit_once("（第 "))
-            .context(problem::Unknown2)?;
-        let stage = match job {
-            "缓存初始化" => Stage::Prepare,
-            "索引与账本" => Stage::Publish,
-            "GC 元数据上传" => Stage::Gc,
-            _ => Stage::Build(
-                job.strip_suffix(" 上传")
-                    .context(problem::Unknown2)?
-                    .parse()
-                    .map_err(|_| problem::Unknown2.build())?,
-            ),
-        };
-        let source = Self {
-            stage,
-            attempt: n.parse().map_err(|_| problem::Unknown2.build())?,
-        };
-        if source.label() != raw {
-            return problem::Unknown2.fail();
-        }
-        Ok(source)
-    }
 }
 
 impl fmt::Display for Source {
@@ -209,7 +222,7 @@ impl fmt::Display for Source {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "event", rename_all = "lowercase", deny_unknown_fields)]
 enum Event {
     Journal {
@@ -226,6 +239,15 @@ enum Event {
     },
 }
 
+/// 预览客户端没有写权限，不会打开请求日志。用同一版本头证明它确实执行过。
+pub(crate) fn preview_journal(path: &Path) -> Result<(), BuilderError> {
+    let mut body = to_vec(&Event::Journal { version: 1 })
+        .context(json_error::Encode2)
+        .context(builder_error::Json2)?;
+    body.push(b'\n');
+    write_new(path, &body).context(builder_error::Artifact2)
+}
+
 enum Request {
     Started {
         line: usize,
@@ -234,9 +256,14 @@ enum Request {
     Finished,
 }
 
-fn journal(
+fn journal(data: &[u8], objects: Option<&mut HashMap<ContentDigest, u64>>) -> (u128, Vec<Problem>) {
+    scan(data, objects, None)
+}
+
+fn scan(
     data: &[u8],
     mut objects: Option<&mut HashMap<ContentDigest, u64>>,
+    mut window: Option<&mut Window>,
 ) -> (u128, Vec<Problem>) {
     let mut issues = Vec::new();
     let mut requests = HashMap::new();
@@ -276,7 +303,7 @@ fn journal(
                 body_bytes,
                 timeline,
             } => {
-                // 与 capture/sample.mjs 使用相同的分块约束。损坏请求不能贡献上传字节。
+                // 平台样本和整轮计量使用相同的分块约束。损坏请求不能贡献上传字节。
                 if !timeline.is_sorted_by_key(|&(at, _)| at) {
                     issues.push(problem::TimeOrder2 { value: line }.build());
                     continue;
@@ -305,6 +332,12 @@ fn journal(
                     *longest = (*longest).max(body_bytes);
                 }
                 *request = Request::Finished;
+                if let Some(window) = window.as_mut()
+                    && body_bytes != 0
+                    && let Err(problem) = window.record(&timeline).attach()
+                {
+                    issues.push(problem);
+                }
                 if let Some(next) = total.checked_add(u128::from(body_bytes)) {
                     total = next;
                 } else {
@@ -352,12 +385,7 @@ struct Report<'a> {
     uploads: Uploads<'a>,
 }
 
-fn expected_sources(
-    path: &Path,
-    names: &mut BTreeSet<Source>,
-    unassigned: &mut Vec<String>,
-    issues: &mut Vec<Failure>,
-) {
+fn expected_sources(path: &Path, names: &mut BTreeSet<Source>, issues: &mut Vec<Failure>) {
     let mut fail = |path: &Path, problem| {
         issues.push(Failure {
             label: "计量来源".into(),
@@ -376,22 +404,6 @@ fn expected_sources(
                             names.insert(source);
                         }
                         _ => fail(path, problem::Unknown2.build()),
-                    }
-                }
-            }
-        },
-    }
-    let path = path.with_extension("json.unassigned");
-    match fs::read(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => fail(&path, e.context(problem::Read2)),
-        Ok(data) => match from_slice::<Vec<String>>(&data).attach() {
-            Err(e) => fail(&path, e.context(problem::Expected2)),
-            Ok(labels) => {
-                for label in labels {
-                    match Source::from_label(&label).attach() {
-                        Ok(source) => unassigned.push(source.label()),
-                        Err(problem) => fail(&path, problem),
                     }
                 }
             }
@@ -492,6 +504,13 @@ fn measure(
     }
 }
 
+#[derive(Default)]
+struct Sources {
+    names: BTreeSet<Source>,
+    unassigned: Vec<String>,
+    issues: Vec<Failure>,
+}
+
 pub fn run(
     directory: &Path,
     expected: Option<&Path>,
@@ -504,9 +523,8 @@ pub fn run(
         .context(builder_error::Metrics2)?;
     let mut issues = Vec::new();
     let mut names = BTreeSet::new();
-    let mut unassigned = Vec::new();
     if let Some(path) = expected {
-        expected_sources(path, &mut names, &mut unassigned, &mut issues);
+        expected_sources(path, &mut names, &mut issues);
     }
     let mut fail = |problem| {
         issues.push(Failure {
@@ -546,16 +564,47 @@ pub fn run(
             }
         }
     }
+    finish(
+        directory,
+        output,
+        &session,
+        Sources {
+            names,
+            issues,
+            ..Sources::default()
+        },
+        None,
+    )
+    .attach()
+}
+
+fn finish(
+    directory: &Path,
+    output: &Path,
+    session: &Run<'_>,
+    sources: Sources,
+    summary: Option<&Path>,
+) -> Result<(), BuilderError> {
+    let Sources {
+        names,
+        unassigned,
+        mut issues,
+    } = sources;
     if names.is_empty() && unassigned.is_empty() {
-        fail(problem::Empty2.build());
+        issues.push(Failure {
+            label: "计量来源".into(),
+            path: directory.to_owned(),
+            problem: problem::Empty2.build(),
+        });
     }
+    let has_private = names.iter().any(|s| s.private());
     let mut sources = Vec::new();
     let mut objects = HashMap::new();
     let mut total = 0u128;
     let mut index_bytes = 0u128;
     let mut private_bytes = 0u128;
     for source in names {
-        let measured = measure(directory, source, &session, &mut objects, &mut issues);
+        let measured = measure(directory, source, session, &mut objects, &mut issues);
         let mut accumulate = |value: &mut u128| {
             if let Some(next) = value.checked_add(measured.bytes) {
                 *value = next;
@@ -618,7 +667,17 @@ pub fn run(
             .context(builder_error::Json2)?,
     )
     .context(builder_error::Io2)?;
+    if let Some(path) = summary
+        && let Err(error) = append(path, &report.uploads.summary(has_private)).attach()
+    {
+        public_warning!("::warning::已保存上传量报告，写入摘要失败。");
+        diagnostic!("上传量摘要失败，{}", render(&error));
+        if complete {
+            return Err(error);
+        }
+    }
     if let Some(issues) = Failures::from_vec(issues) {
+        public_warning!("::warning::上传计量不完整，请查看运行摘要。");
         return Err(metrics_error::Incomplete2 { value: issues }
             .build()
             .context(builder_error::Metrics2));
@@ -635,8 +694,22 @@ impl std::error::Error for Failure {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use nixcache_ghcr::InvalidRequestId;
+
+    use super::*;
+
+    #[test]
+    fn preview_is_a_zero_upload_with_an_initialized_journal() {
+        use tempfile::tempdir;
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("gc.jsonl");
+        preview_journal(&file).unwrap();
+        let (bytes, issues) = journal(&fs::read(&file).unwrap(), None);
+        assert_eq!(bytes, 0);
+        assert!(issues.is_empty());
+        assert!(preview_journal(&file).is_err());
+        assert!(!journal(b"", None).1.is_empty());
+    }
 
     #[test]
     fn rejects_invalid_request_ids_at_construction_and_during_decoding() {
@@ -719,7 +792,7 @@ mod tests {
         let key = "nixcache-upload-build-aarch64-darwin-attempt-2";
         let parsed = key.parse::<Source>().unwrap();
         assert_eq!(parsed.to_string(), key);
-        assert_eq!(Source::from_label(&parsed.label()).unwrap(), parsed);
+        assert_eq!(parsed.label(), "aarch64-darwin 上传（第 2 次运行）");
         for invalid in [
             "nixcache-upload-build-other-attempt-1",
             "nixcache-upload-gc-attempt-0",

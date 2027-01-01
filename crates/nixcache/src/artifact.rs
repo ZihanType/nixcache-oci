@@ -3,6 +3,8 @@ use error2::prelude::*;
 mod batch;
 mod destination;
 mod gather;
+pub(crate) use gather::Sources;
+pub(crate) mod lock;
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -180,10 +182,12 @@ pub enum Purpose {
     Sample,
     Metrics,
     Observation,
+    Publication,
     Inputs,
     Gc,
     Inventory,
     Diagnostic,
+    BuildFailure,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -319,10 +323,12 @@ impl Context {
             | Purpose::PreparationFailure
             | Purpose::Sample
             | Purpose::Metrics
+            | Purpose::Publication
             | Purpose::Observation
             | Purpose::Inputs
             | Purpose::Gc
             | Purpose::Inventory
+            | Purpose::BuildFailure
             | Purpose::Diagnostic => Ok(bytes),
         }
     }
@@ -410,16 +416,72 @@ pub(crate) fn open_attempt(
     attempt: RunAttempt,
 ) -> Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(fs::read(path).context(artifact_error::Io2)?);
+    open_for(session, &mut bytes, purpose, attempt, session.system).attach()
+}
+
+pub(crate) fn open_for(
+    session: &Run<'_>,
+    bytes: &mut [u8],
+    purpose: Purpose,
+    attempt: RunAttempt,
+    system: Option<SystemArch>,
+) -> Result<Zeroizing<Vec<u8>>> {
     let mut expected = Context::current(session, purpose).attach()?;
+    expected.system = system;
     if attempt > expected.attempt {
         return artifact_error::Round2.fail();
     }
     expected.attempt = attempt;
-    let (origin, raw) = open_context(session.key().attach()?, &mut bytes).attach()?;
+    let (origin, raw) = open_context(session.key().attach()?, bytes).attach()?;
     if origin != expected {
         return artifact_error::Round2.fail();
     }
     Ok(Zeroizing::new(origin.checked_bytes(raw).attach()?.to_vec()))
+}
+
+/// 部分回执只允许配合同一构建已完整密封的失败记录。通用诊断和计时不能代替它。
+pub(crate) fn confirm_partial(
+    session: &Run<'_>,
+    system: SystemArch,
+    attempt: RunAttempt,
+    receipt: &Path,
+    diagnostic: &Path,
+) -> Result<()> {
+    let mut bytes = Zeroizing::new(fs::read(diagnostic).context(artifact_error::Io2)?);
+    let (context, body) = open_context(session.key().attach()?, &mut bytes).attach()?;
+    if context.purpose != Purpose::BuildFailure
+        || body.trim_ascii().is_empty()
+        || &context.repository != session.repository().attach()?
+        || context.target != session.target
+        || context.run != session.id().attach()?
+        || context.attempt != attempt
+        || context.system != Some(system)
+    {
+        return artifact_error::Origin2.fail();
+    }
+    let input = context
+        .input
+        .as_deref()
+        .context(artifact_error::MissingReceiptFields2)?;
+    let mut raw = Zeroizing::new(fs::read(receipt).context(artifact_error::Io2)?);
+    let (origin, data) = open_context(session.key().attach()?, &mut raw).attach()?;
+    if origin.system != Some(system)
+        || origin.run != context.run
+        || origin.attempt != attempt
+        || origin.repository != context.repository
+        || origin.input.as_deref() != Some(input)
+        || origin.target != context.target
+        || origin
+            .receipt(data)
+            .attach()?
+            .submission
+            .capture
+            .partial
+            .is_none()
+    {
+        return artifact_error::ReceiptOrigin2.fail();
+    }
+    Ok(())
 }
 
 pub(crate) fn open_receipt(
@@ -489,6 +551,15 @@ pub(crate) fn seal_diagnostic(session: &Run<'_>, path: &Path, body: &[u8]) -> Re
 
 /// 只让完整落盘的密文出现在交付路径，不能覆盖另一阶段已交付的诊断。
 pub(crate) fn deliver(session: &Run<'_>, output: &Path, body: &[u8]) -> Result<()> {
+    deliver_as(session, Purpose::Diagnostic, output, body).attach()
+}
+
+pub(crate) fn deliver_as(
+    session: &Run<'_>,
+    purpose: Purpose,
+    output: &Path,
+    body: &[u8],
+) -> Result<()> {
     use tempfile::tempdir_in;
     let dir = output
         .parent()
@@ -496,7 +567,16 @@ pub(crate) fn deliver(session: &Run<'_>, output: &Path, body: &[u8]) -> Result<(
         .unwrap_or(Path::new("."));
     let tmp = tempdir_in(dir).context(artifact_error::Io2)?;
     let sealed = tmp.path().join("encrypted");
-    seal_diagnostic(session, &sealed, body).attach()?;
+    let mut origin = Context::current(session, purpose).attach()?;
+    // 样本以回执原文字节的摘要关联构建输入，汇总端只持有冻结的回执。
+    if purpose == Purpose::Sample {
+        origin.input = None;
+    }
+    write_new(
+        &sealed,
+        &seal(session.key().attach()?, &origin, body).attach()?,
+    )
+    .attach()?;
     fs::hard_link(sealed, output).context(artifact_error::Io2)
 }
 
@@ -593,6 +673,7 @@ impl ReportKey {
         mut bytes: Vec<u8>,
         purpose: Purpose,
         repo: &Repository,
+        target: &Repository,
         run: RunId,
         attempt: RunAttempt,
     ) -> Result<Zeroizing<Vec<u8>>> {
@@ -601,6 +682,9 @@ impl ReportKey {
             || context.run != run
             || context.attempt != attempt
             || &context.repository != repo
+            || context.target.as_ref() != Some(target)
+            || context.system.is_some()
+            || context.input.is_some()
         {
             return artifact_error::ReportOrigin2.fail();
         }
@@ -672,7 +756,14 @@ pub fn run(command: Artifact, ctx: &Inputs) -> Result<()> {
             output,
         } => {
             let session = &Run::new(ctx, repo, system).attach()?;
-            if matches!(purpose, Purpose::Plan | Purpose::Snapshot) {
+            if matches!(
+                purpose,
+                Purpose::Plan
+                    | Purpose::Snapshot
+                    | Purpose::Publication
+                    | Purpose::Observation
+                    | Purpose::BuildFailure
+            ) {
                 return artifact_error::RestrictedPurpose2.fail();
             }
             let bytes = Zeroizing::new(fs::read(input).context(artifact_error::Io2)?);

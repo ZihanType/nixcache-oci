@@ -69,7 +69,8 @@ printf '\\377' >&2
             assert not (root/"events.pending").exists()
         assert json.loads((root/"reuse-evidence.json").read_text())["copies"] == {path:"proxy"}
         def opened(file):
-            subprocess.run([tool,"artifact","open","diagnostic",root/file,root/"plain",*context],
+            purpose = "build-failure" if "failure-ready=true" in (root/"outputs").read_text() else "diagnostic"
+            subprocess.run([tool,"artifact","open",purpose,root/file,root/"plain",*context],
                            cwd=root,env=worker,check=True,timeout=10)
             data=(root/"plain").read_bytes()
             (root/"plain").unlink()

@@ -1,24 +1,27 @@
-use nixcache_core::{Repository, SystemArch};
-use nixcache_ghcr::DeletionConfirmation;
 use std::{num::NonZeroUsize, path::PathBuf};
 
 use clap::{Args, Error, Parser, Subcommand, error::ErrorKind};
+use nixcache_core::{Repository, SystemArch};
+use nixcache_ghcr::DeletionConfirmation;
 
 mod gc;
 pub use gc::GcArgs;
-pub(crate) use gc::{DeletionLimit, GcOperation, GcPolicy, GcReportFormat};
+pub(crate) use gc::{DeletionLimit, GcDelivery, GcOperation, GcPolicy, GcReportFormat};
 
 use crate::{
     artifact::Artifact,
-    github::{Collect, DownloadInputs},
+    github::{Ci, Collect, DownloadInputs},
     inputs::Inputs,
+    metrics::UploadReport,
     options::{
         AuthTokenArgs, ListArgs, OciTargetArgs, ReadTokenArgs, args::parsed_args, tool_version,
     },
-    report::ReportArgs,
+    report::ReportCommand,
     round::Publication,
+    sample::CaptureOutput,
     server,
     snapshot::Operation,
+    stage::StageArgs,
 };
 
 #[derive(Parser, Debug)]
@@ -38,12 +41,16 @@ pub struct Cli {
 }
 
 #[cfg(feature = "test-ghcr")]
-use crate::{fixtures::Fixtures, options::SigningKeyArgs};
-#[cfg(feature = "test-ghcr")]
 use nixcache_core::StorePath;
+
+#[cfg(feature = "test-ghcr")]
+use crate::{fixtures::Fixtures, options::SigningKeyArgs};
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// 从显式参数核实工作流材料、交付结果和只读升级验收
+    #[command(subcommand)]
+    Ci(Ci),
     /// 核实发布历史和原始附件，交付下一步操作及所需材料
     PublicationInputs(Collect),
     /// 下载并认证原构建输入，成功后才交付输入标识
@@ -85,6 +92,9 @@ pub enum Commands {
         /// 单次统计的 HTTP 请求上限，包含认证、分页、重试与重定向
         #[arg(long, default_value = "30000")]
         request_budget: NonZeroUsize,
+        /// 工作流公开摘要文件，此时 --output 只交付加密报告
+        #[arg(long, requires_all = ["artifact_key_file","run_repository","run_id","run_attempt"])]
+        sealed_summary: Option<PathBuf>,
     },
     /// 在全局生产索引中选择一个无引用的小型探针
     Probe {
@@ -98,7 +108,12 @@ pub enum Commands {
         max_bytes: u64,
     },
     /// 在本机查询历史统计并生成离线报告
-    Report(ReportArgs),
+    #[command(subcommand)]
+    Report(ReportCommand),
+    /// 记录本次尝试的阶段计时和实际 GHCR 请求
+    Stage(StageArgs),
+    /// 核对工作流作业和各次尝试的上传计量附件，生成公开汇总
+    UploadReport(UploadReport),
     /// 汇总请求正文计量，保留重试和不完整请求
     Metrics {
         #[arg(long)]
@@ -112,6 +127,8 @@ pub enum Commands {
     },
     /// 启动本地读取代理，可通过 CI 专用构建会话启用后台上传
     Proxy(server::Args),
+    /// 管理当前作业的回环代理和构建通知
+    ProxySession(server::ProxySession),
     /// 执行已经登记的 Nix 构建，按进程结果保存可验证报告与密封日志
     #[cfg(unix)]
     Build(server::Build),
@@ -176,8 +193,8 @@ pub enum Commands {
         build_session: PathBuf,
         #[arg(long)]
         build_json: PathBuf,
-        #[arg(long)]
-        output_receipt: PathBuf,
+        #[command(flatten)]
+        destination: CaptureOutput,
     },
     /// 准备加密计划，按原字节提交一次，或只读恢复已提交的发布记录
     #[command(subcommand)]
@@ -223,6 +240,7 @@ struct DeletionFields {
 parsed_args!(Deletion, DeletionFields);
 impl TryFrom<DeletionFields> for Deletion {
     type Error = Error;
+
     fn try_from(raw: DeletionFields) -> Result<Self, Error> {
         match (raw.dry_run, raw.confirm) {
             (true, None) => Ok(Self::Preview),

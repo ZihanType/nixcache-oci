@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -6,7 +5,6 @@ import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from 'no
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
-const frozen = (body,attempt) => ({body,attempt,digest:'sha256:'+createHash('sha256').update(body).digest('hex')});
 
 function runner(t, action) {
   const dir = mkdtempSync(join(tmpdir(), 'publication-'));
@@ -27,7 +25,17 @@ function runner(t, action) {
   put('nixcache',`#!/usr/bin/env bash
 set -eu
 [[ "$*" != *"fixture-key"* && "$*" != *"fixture-token"* && -z "\${CACHE_TOKEN-}\${ARTIFACT_KEY-}" ]]
-if [[ "$1" == artifact || "$1" == snapshot || "$1" == publication ]]; then
+if [[ "$1" == proxy-session ]]; then
+  [[ "$*" == *"--directory $RUNNER_TEMP"* && "$*" == *"ready --build-targets $BUILD_TARGETS"* ]]
+  echo '缓存代理在就绪前退出' >&2
+  exit 1
+fi
+if [[ "$1" == stage ]]; then
+  [[ "$*" == *"--run-repository owner/test"* && "$*" == *"--run-id 101"* && "$*" == *"--run-attempt $GITHUB_RUN_ATTEMPT"* ]]
+  printf '%s\\n' "$*" >> "$RUNNER_TEMP/stages"
+  exit 0
+fi
+if [[ "$1" == capture || "$1" == artifact || "$1" == snapshot || "$1" == publication ]]; then
   [[ "$*" == *"--artifact-key-file /dev/fd/7"* && "$(cat /dev/fd/7)" == fixture-key ]]
 fi
 if [[ "$1 \${2-}" != "artifact check-key" ]]; then
@@ -47,6 +55,8 @@ case "$1 \${2-}" in
       case "$1" in
         --output) out=$2;;
         --stage) stage=$2;;
+        --session-outcome) [[ "$2" == failure ]];;
+        --github-output) output=$2;;
         --trace|--failed-log) if [[ -s "$2" ]]; then cat "$2" >> "$tmp"; fi;;
         --build-session) if [[ -f "$2/capture-failure.json" ]]; then jq -c '{captureFailure:.}' "$2/capture-failure.json" >> "$tmp"; fi;;
         --proxy-directory) for f in "$2/nixcache-proxy.private" "$2/nixcache-proxy.log"; do
@@ -56,16 +66,24 @@ case "$1 \${2-}" in
       esac
       shift 2
     done
-    if [[ -s "$tmp" ]]; then mv "$tmp" "$out"; fi;;
+    if [[ -s "$tmp" ]]; then
+      mv "$tmp" "$out"
+      echo "diagnostic=$out" >> "$output"
+    fi;;
   "artifact check-key") ;;
   "capture --build-session")
-    [[ "$*" == *"--output-receipt $OUTPUT_RECEIPT"* && "$*" == *"--progress-file"* ]]
-    if [[ -f "$RUNNER_TEMP/omit-fixture" ]]; then exit 0; fi
-    if [[ -f "$RUNNER_TEMP/empty-fixture" ]]; then
-      echo empty > "$BUILD_SESSION/empty"
-    else
-      cp "$RUNNER_TEMP/raw" "$OUTPUT_RECEIPT"
-    fi;;
+    [[ "$*" == *"--delivery-directory $RUNNER_TEMP"* && "$*" == *"--diagnostic-log"* ]]
+    [[ "$*" == *"--github-output $GITHUB_OUTPUT"* && "$*" == *"--summary $RUNNER_TEMP/summary"* ]]
+    [[ "$*" == *"--system x86_64-linux"* && "$*" == *"--input-id-file $INPUT_ID_FILE"* ]]
+    [[ "$*" != *"--output-receipt"* && "$(cat /dev/fd/9)" == fixture-key ]]
+    [[ "$*" == *"--sealed-diagnostic-output $RUNNER_TEMP/capture-diagnostic.enc"* ]]
+    echo 'hidden external output' >&2
+    if [[ "$OUTCOME" == failure ]]; then exit 1; fi
+    if [[ "$OUTCOME" != empty ]]; then
+      echo encrypted > "$RUNNER_TEMP/receipt-$SYSTEM.enc"
+      if [[ "$*" == *"--observe"* ]]; then echo encrypted > "$RUNNER_TEMP/sample-$SYSTEM.enc"; fi
+    fi
+    echo "result=$OUTCOME" >> "$GITHUB_OUTPUT";;
   "publication-inputs --round")
     [[ "$*" == *"--input-attempt 1"* && "$*" == *"--publish-job 统一发布"* ]]
     [[ "$(cat /dev/fd/7)" == fixture-key && "$(cat /dev/fd/8)" == fixture-token ]]
@@ -89,7 +107,12 @@ case "$1 \${2-}" in
     cp plan.enc snapshot.enc;;
   "snapshot restore")
     [[ "$*" == *"--round 2"* && "$(cat snapshot.enc)" == private ]]
-    echo '{"level":"full","attempts":{"x86_64-linux":2},"round":2,"failed":true,"complete":false,"frozenAt":1796054400}';;
+    [[ "$*" == *"--github-output $GITHUB_OUTPUT"* && "$*" == *"--summary $GITHUB_STEP_SUMMARY"* ]]
+    printf '%s\\n' 'systems=x86_64-linux' 'attempts={"x86_64-linux":2}' 'failed=true' >> "$GITHUB_OUTPUT"
+    echo '统一发布' >> "$GITHUB_STEP_SUMMARY"
+    [[ "$*" == *"--receipt-attempts $RECEIPT_ATTEMPTS"* && "$*" == *"--github-output $GITHUB_OUTPUT"* && "$*" == *"--summary $GITHUB_STEP_SUMMARY"* ]]
+    printf '%s\\n' level=full 'attempts={"x86_64-linux":2}' systems=x86_64-linux round=2 failed=true complete=false frozen-at=1796054400 >> "$GITHUB_OUTPUT"
+    echo '已提交平台数为 1。' >> "$GITHUB_STEP_SUMMARY";;
   *) exit 2;;
 esac
 `);
@@ -109,10 +132,8 @@ esac
 
 test('代理在 ready 前退出，未进入构建也要密封原始日志和错误链', t => {
   const {dir,env,put,read}=runner(t,'proxy');
-  Object.assign(env,{OPERATION:'ready', SYSTEM:'aarch64-darwin', PORT:'37515',
+  Object.assign(env,{OPERATION:'ready', SESSION_OUTCOME:'failure', SYSTEM:'aarch64-darwin', PORT:'37515',
     BUILD_TARGETS:join(dir,'targets'), OBSERVE:'false'});
-  // 模拟上一步启动的进程已退出。这里使用超出系统 PID 范围的正整数。
-  put('nixcache-proxy.pid','99999999\n');
   put('nixcache-proxy.private','private-trace: src/server/build.rs:214');
   put('nixcache-proxy.log','private-stderr');
   const ready=spawnSync('bash',['actions/proxy/session.sh','ready'],{env,encoding:'utf8'});
@@ -135,13 +156,13 @@ test('代理在 ready 前退出，未进入构建也要密封原始日志和错�
 
 test('代理启动诊断加密中断，不交付半份密文、旧文件或原文', t => {
   const {env,put,read}=runner(t,'proxy');
-  Object.assign(env,{OPERATION:'preload',SYSTEM:'aarch64-darwin'});
+  Object.assign(env,{OPERATION:'preload',SESSION_OUTCOME:'failure',SYSTEM:'aarch64-darwin'});
   put('nixcache-proxy.log','private-error');
   put('proxy-diagnostic.enc','stale');
   put('nixcache', '#!/usr/bin/env bash\necho partial > "$RUNNER_TEMP/partial"\necho private-failure >&2\nexit 1\n');
   const result=spawnSync('bash',['actions/proxy/diagnostic.sh'],{env,encoding:'utf8'});
-  assert.equal(result.status,0);
-  assert.match(result.stdout+result.stderr,/::warning::/);
+  assert.equal(result.status,1);
+  assert.match(readFileSync('actions/proxy/action.yml','utf8'), /steps\.seal\.outcome == 'failure'[^]*::warning::代理诊断交付失败/);
   assert.doesNotMatch(result.stdout+result.stderr,/private-|fixture-key/);
   assert.equal(read('output'),'');
   assert.equal(read('proxy-diagnostic.enc'),'stale');
@@ -149,8 +170,6 @@ test('代理启动诊断加密中断，不交付半份密文、旧文件或原�
 
 test('收尾按各自原尝试取附件，丢失平台不阻止有效回执传给验收', t => {
   const {read,put,env} = runner(t,'finish');
-  const startedAtMs = Date.now()-750;
-  put('publication-start.json',JSON.stringify({attempt:2,startedAtMs}));
   env.ROUND = '2';
   env.RECEIPT_ATTEMPTS = '{"x86_64-linux":2,"aarch64-darwin":1}';
   env.EXPECT_SYSTEMS = 'x86_64-linux,aarch64-darwin';
@@ -163,8 +182,7 @@ test('收尾按各自原尝试取附件，丢失平台不阻止有效回执传�
   env.OPERATION='commit';
   const result=spawnSync('bash',['actions/finish/finish.sh'],{env,encoding:'utf8'});
   assert.equal(result.status,0,result.stderr);
-  const phase=JSON.parse(read('freeze-timing.json'));
-  assert.equal(phase.roundMs,phase.finishedAtMs-startedAtMs);
+  assert.match(read('stages'),/renewal start.*\n.*renewal end 0.*\n.*freeze start.*\n.*freeze end 0/);
   assert.match(read('output'),/^systems=x86_64-linux$/m);
   assert.match(read('output'),/^attempts=\{"x86_64-linux":2\}$/m);
   assert.match(read('output'),/^failed=true$/m);
@@ -174,78 +192,25 @@ test('收尾按各自原尝试取附件，丢失平台不阻止有效回执传�
   assert.doesNotMatch(action,/overwrite:/);
 });
 
-for (const outcome of ['complete','partial','empty']) {
-  test('签名回执交付前区分有产物、无产物和统计缺失 '+outcome, t => {
-    const {dir,read,put,env} = runner(t,'capture');
-    const observe = outcome === 'complete';
-    const partial = outcome === 'partial' ? {derivations:['fixture'],outputs:['missing']} : undefined;
-    const capture = {attempt:2,paths:[],runtime:[],partial,restores:{private:'private-original'},
-      private:{private:{entry:{nar_digest:partial?'private-replacement':'private-original'}}}};
-    const raw=JSON.stringify({system:'x86_64-linux',capture,outcomes:{}});
-    if (outcome === 'empty') put('empty-fixture','');
-    put('raw',raw);
+for (const outcome of ['complete','partial','empty','failure']) {
+  test('转交密文及捕获状态，退出时清理会话明文 '+outcome, t => {
+    const {dir,read,put,env}=runner(t,'capture');
     put('input-id','test');
-    put('reused.json','{}');
-    put('stream.jsonl','');
-    put('receipt.json',raw);
-    if (observe) put('reuse-evidence.json','{"before":[]}');
+    put('receipt.json','private-original');
     Object.assign(env,{SYSTEM:'x86_64-linux',BUILD_SESSION:dir,INPUT_ID_FILE:join(dir,'input-id'),
-      METADATA_CACHE_DIR:join(dir,'metadata'),OUTPUT_RECEIPT:join(dir,'receipt-x86_64-linux.json'),
-      BUILD_JSON:join(dir,'build.json')});
+      BUILD_JSON:join(dir,'build.json'), OUTCOME:outcome, OBSERVE:String(outcome==='complete')});
     const script=readFileSync('actions/capture/action.yml','utf8').split('    - name: 捕获并上传签名产物')[1]
       .split('      run: |\n')[1].split('\n    - name:')[0].replace(/^        /gm,'');
     put('capture.sh',script);
     const result=spawnSync('bash',[join(dir,'capture.sh')],{env,encoding:'utf8'});
-    assert.equal(result.status,0,result.stderr);
-    assert.equal(existsSync(env.OUTPUT_RECEIPT),false);
-    assert.equal(read('output'),'result='+outcome+'\n');
-    if (outcome === 'empty') {
-      assert.equal(existsSync(join(dir,'receipt-x86_64-linux.enc')),false);
-      return;
-    }
-    assert.equal(read('receipt-x86_64-linux.enc'),raw);
-    assert.equal(read('summary').includes('新归档身份'),outcome === 'partial');
-    assert.doesNotMatch(read('summary'),/private/);
-    assert.equal(existsSync(join(dir,'sample-x86_64-linux.enc')),observe);
-    if (!observe) return assert.match(result.stdout,/::warning::/);
-    put('snapshot.enc',JSON.stringify({round:{receipts:{'x86_64-linux':frozen(raw,2)}},prepared:{frozen_at:1796054400}}));
-    env.GITHUB_ACTION_PATH=resolve('actions/finish');
-    env.PREWARM='true';
-    const record=spawnSync('bash',['-c','source actions/runtime.sh; run_context; source actions/finish/observe.sh "${context[@]}"'],{env,encoding:'utf8'});
-    assert.equal(record.status,0,record.stderr);
-    const observation = JSON.parse(read('observation.enc'));
-    const {performance,...observed} = observation.platforms[0];
-    assert.equal(performance.attempt,2);
-    assert.deepEqual({...observation,platforms:[observed]},{
-      measuredAt:'2026-11-30T16:00:00.000Z',purpose:'prewarm',
-      platforms:[{system:'x86_64-linux',attempt:2,paths:[],timing:{buildMs:null,finishMs:null,uploadBytes:null,
-        overlapMs:null,latencyMs:[],unknown:0}}],missing:[]});
+    assert.equal(result.status,outcome==='failure'?1:0,result.stderr);
+    assert.equal(existsSync(join(dir,'receipt.json')),false);
+    assert.equal(read('output'),outcome==='failure'?'':'result='+outcome+'\n');
+    assert.equal(existsSync(join(dir,'receipt-x86_64-linux.enc')),['complete','partial'].includes(outcome));
+    assert.equal(existsSync(join(dir,'sample-x86_64-linux.enc')),outcome==='complete');
+    assert.doesNotMatch(result.stdout+result.stderr,/private-original|fixture-key|hidden external output/);
   });
 }
-
-test('成功退出但没有明确的空捕获标识时，不能把丢失回执解释为没有产物', t => {
-  const {dir,put,env}=runner(t,'capture');
-  put('input-id','test');
-  put('omit-fixture','');
-  Object.assign(env,{SYSTEM:'x86_64-linux',BUILD_SESSION:dir,INPUT_ID_FILE:join(dir,'input-id'),
-    OUTPUT_RECEIPT:join(dir,'receipt-x86_64-linux.json'),BUILD_JSON:join(dir,'build.json')});
-  const script=readFileSync('actions/capture/action.yml','utf8').split('    - name: 捕获并上传签名产物')[1]
-    .split('      run: |\n')[1].split('\n    - name:')[0].replace(/^        /gm,'');
-  put('capture.sh',script);
-  const result=spawnSync('bash',[join(dir,'capture.sh')],{env,encoding:'utf8'});
-  assert.notEqual(result.status,0,result.stderr);
-});
-test('收尾错误的代理阶段和缺口计数只交给加密诊断', t => {
-  const {dir,read,put,env}=runner(t,'capture');
-  Object.assign(env,{BUILD_SESSION:dir,SYSTEM:'x86_64-linux',INPUT_ID_FILE:join(dir,'input-id')});
-  put('input-id','private-input');
-  const detail={stage:'reconcile',missing:17,unproven:3};
-  put('capture-failure.json',JSON.stringify(detail));
-  const result=spawnSync('bash',['actions/private-run.sh','capture','false'],{env,encoding:'utf8'});
-  assert.equal(result.status,1);
-  assert.doesNotMatch(result.stdout+result.stderr+read('output'),/reconcile|unproven/);
-  assert.deepEqual(JSON.parse(read('capture-diagnostic.enc').trim()).captureFailure,detail);
-});
 
 test('只读重试优先使用原始发布记录，记录缺失只能从原计划查证，禁止下载旧回执重发', t => {
   for (const op of ['published','recover']) {
@@ -262,93 +227,10 @@ test('只读重试优先使用原始发布记录，记录缺失只能从原计�
   }
 });
 
-test('复用报告仅汇总已冻结平台的原尝试，避免把旧样本或私有标识放入公开输出', t => {
-  const {dir,read,env,put}=runner(t,'report');
-  env.RECEIPT_ATTEMPTS = '{"x86_64-linux":1,"aarch64-darwin":2}';
-  const other=JSON.stringify({system:'aarch64-darwin',capture:{attempt:2}});
-  const receipt=JSON.stringify({system:'x86_64-linux',capture:{attempt:1,input:'private-input'}});
-  put('snapshot-source',JSON.stringify({round:{receipts:{'aarch64-darwin':frozen(other,2),'x86_64-linux':frozen(receipt,1)}},prepared:{frozen_at:1796054400}}));
-  put('gh',`#!/usr/bin/env bash
-set -eu
-case "$*" in
-  *--name*nixcache-snapshot-attempt-2*) cp "$RUNNER_TEMP/snapshot-source" "$RUNNER_TEMP/snapshot.enc";;
-  *--name*nixcache-receipt-x86_64-linux-attempt-1*) cp "$RUNNER_TEMP/fixture" "$RUNNER_TEMP/sample-x86_64-linux.enc";;
-  *) exit 2;;
-esac
-`);
-  put('nixcache',`#!/usr/bin/env bash
-set -eu
-case "$1 $2" in
-  "snapshot download") cp "$RUNNER_TEMP/snapshot-source" snapshot.enc;;
-  "snapshot restore") echo '{"attempts":{"x86_64-linux":1,"aarch64-darwin":2},"round":2}';;
-  "artifact open"|"artifact seal") cp "$4" "$5";;
-  *) exit 2;;
-esac
-`);
-  put('fixture',JSON.stringify({system:'x86_64-linux',receipt:'sha256:'+createHash('sha256').update(receipt).digest('hex'),
-    paths:[{id:'private-value',role:'build',bytes:10,source:'private',covered:true}]}));
-  const run = options=>spawnSync('bash',['actions/report/reuse.sh'],{env:{...env,...options},encoding:'utf8'});
-  assert.notEqual(run({RECEIPT_ATTEMPTS:'{"x86_64-linux":2}'}).status,0);
-  const result=run();
-  assert.equal(result.status,0,result.stderr);
-  assert.match(read('summary'),/x86_64-linux.*100.00%/);
-  assert.doesNotMatch(read('summary')+result.stdout+result.stderr,/private-value|private-input|sha256/);
-  assert.equal(JSON.parse(read('observation.enc')).platforms[0].attempt,1);
-  const mismatched = frozen(receipt,2);
-  put('snapshot-source',JSON.stringify({round:{receipts:{'aarch64-darwin':frozen(other,2),'x86_64-linux':mismatched}},prepared:{frozen_at:1796054400}}));
-  assert.equal(run().status,0);
-  assert.deepEqual(JSON.parse(read('observation.enc')).missing,['aarch64-darwin','x86_64-linux']);
-});
-
-for (const status of [0, 23]) {
-  for (const sealFailure of [false, true]) {
-    test(`故障后退出 ${status}，附带诊断加密${sealFailure ? '失败' : '成功'}不改变退出码`, t => {
-      const {dir, put, read, env} = runner(t,'gc');
-      env.OBSERVE = 'false';
-      put('operation', `#!/usr/bin/env bash
-set -eu
-echo 'synthetic-raw-output'
-while (( $# )); do
-  if [[ "$1" == --diagnostic-output ]]; then
-    printf '%s\\n' 'first: src/one.rs:1' 'second: src/two.rs:2' > "$2"
-    exit ${status}
-  fi
-  shift
-done
-exit 99
-`);
-      if (sealFailure) put('nixcache', `#!/usr/bin/env bash
-if [[ "$2" == check-key ]]; then exit 0; fi
-echo 'synthetic-partial' > "$RUNNER_TEMP/partial"
-echo 'synthetic-key' >&2
-exit 1
-`);
-      const result = spawnSync('bash',['actions/private-run.sh','gc','operation'],{env,encoding:'utf8'});
-      assert.equal(result.status,status,result.stderr);
-      const log = result.stdout + result.stderr;
-      assert.doesNotMatch(log,/synthetic|one\.rs|two\.rs|fixture-key|fixture-token/);
-      if (sealFailure) {
-        assert.match(log,/::warning::无法加密附带诊断/);
-        assert.equal(existsSync(join(dir,'gc-diagnostic.enc')),false);
-      } else {
-        const content = read('gc-diagnostic.enc');
-        assert.equal(content.includes('synthetic-raw-output'),status !== 0);
-        assert.match(content,/first: src\/one\.rs:1\nsecond: src\/two\.rs:2/);
-      }
-    });
-  }
-}
-
-test('正常成功不交付诊断，代理单独发生故障时捕获也保存诊断', t => {
-  const {dir,put,read,env} = runner(t,'capture');
-  Object.assign(env,{OBSERVE:'false',BUILD_SESSION:dir,SYSTEM:'x86_64-linux',INPUT_ID_FILE:join(dir,'id')});
-  const run = () => spawnSync('bash',['actions/private-run.sh','capture','true'],{env,encoding:'utf8'});
-  assert.equal(run().status,0);
-  assert.equal(existsSync(join(dir,'capture-diagnostic.enc')),false);
-  put('nixcache-proxy.private','retry: src/proxy.rs:12');
-  const result = run();
-  assert.equal(result.status,0,result.stderr);
-  assert.doesNotMatch(result.stdout+result.stderr,/proxy\.rs/);
-  assert.equal(read('capture-diagnostic.enc'),'retry: src/proxy.rs:12');
-  assert.equal(existsSync(join(dir,'nixcache-proxy.private')),false);
+test('观测先交付、后展示，显示失败独立告警，发布凭证独立上传', () => {
+  const report = readFileSync('actions/report/action.yml','utf8');
+  const finish = readFileSync('actions/finish/action.yml','utf8');
+  assert.match(report,/report observe[\s\S]+nixcache-observation-attempt-[\s\S]+steps\.save-observation\.outcome == 'success'[\s\S]+report render[\s\S]+复用摘要展示失败/);
+  assert.doesNotMatch(report,/EXPECT_SYSTEMS|observe\.mjs|reuse\.sh/);
+  assert.match(finish,/steps\.finish\.outcome == 'success'[\s\S]+report publication[\s\S]+nixcache-publication-attempt-[\s\S]+inputs\.publication-retention-days/);
 });

@@ -40,7 +40,8 @@ use crate::{
     production::{Prepared, Production, commit_plan, isolated},
     receipt::{Submission, check_content, content},
     registry::Access,
-    snapshot::{Level, Snapshot, SnapshotInput, cache::official_archives},
+    report::{Basis, Scope},
+    snapshot::{Level, Snapshot, SnapshotInput, cache::official_archives, history},
     workflow::WorkflowError,
 };
 
@@ -353,6 +354,21 @@ impl PlanDraft {
         attempt: RunAttempt,
         bytes: &[u8],
     ) -> Result<Snapshot> {
+        Snapshot::try_new(
+            self.into_input(session, round, run, attempt, bytes)
+                .attach()?,
+        )
+        .attach()
+    }
+
+    fn into_input(
+        self,
+        session: &Run<'_>,
+        round: BuildRound,
+        run: RunId,
+        attempt: RunAttempt,
+        bytes: &[u8],
+    ) -> Result<SnapshotInput> {
         let key = session
             .inputs
             .public_key()
@@ -379,7 +395,7 @@ impl PlanDraft {
             )
             .attach()?;
         let round = self.round;
-        Snapshot::try_new(SnapshotInput {
+        Ok(SnapshotInput {
             key,
             prepared: self.prepared,
             level: self.level,
@@ -393,8 +409,36 @@ impl PlanDraft {
             submissions: round.receipts.into_values().map(|f| f.submission).collect(),
             snapshot_digest: SnapshotId::from_bytes(bytes),
         })
-        .attach()
     }
+}
+
+pub(crate) fn observation_basis(
+    session: &Run<'_>,
+    path: &Path,
+    round: BuildRound,
+) -> Result<(Scope, Basis)> {
+    let bytes =
+        open_round(session, path, Purpose::Snapshot, round).context(workflow_error::Artifact2)?;
+    let draft: PlanDraft = from_slice(&bytes).context(workflow_error::Decode2)?;
+    let publisher = draft.publisher;
+    let sources = draft
+        .round
+        .receipts
+        .iter()
+        .map(|(system, f)| (*system, (f.attempt, f.digest.clone())))
+        .collect();
+    let input = draft
+        .into_input(
+            session,
+            round,
+            session.id().context(workflow_error::Artifact2)?,
+            session.attempt().context(workflow_error::Artifact2)?,
+            &bytes,
+        )
+        .attach()?;
+    let scope = Scope::from_frozen(&input, sources);
+    let basis = history(input, publisher).attach()?;
+    Ok((scope, basis))
 }
 
 pub(crate) fn selection(

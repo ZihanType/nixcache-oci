@@ -1,20 +1,21 @@
 //! 启用进度时，公开消息通过订阅器进入标准错误，命令结果独占标准输出。
-use crate::display::{elapsed, format_percent, seconds, tenths};
-use nixcache_core::{public_notice, widen};
-use std::num::NonZeroU128;
 use std::{
     fs::OpenOptions,
     future::Future,
     io::Write,
+    num::NonZeroU128,
     path::PathBuf,
     time::{Duration, Instant},
 };
 
 use futures_util::{Stream, StreamExt, TryStreamExt};
+use nixcache_core::{public_notice, widen};
 use nixcache_ghcr::{MetadataCacheStats, OciClient, ReqwestTransport};
 use serde::Serialize;
 use serde_json::to_string;
 use tokio::time::{MissedTickBehavior, interval};
+
+use crate::display::{elapsed, format_percent, seconds, tenths};
 
 // 每百项报告一次，并每 15 秒报告当前数量，兼顾日志体积和慢请求时的可见性。
 const REPORT_BATCH: usize = 100;
@@ -39,7 +40,7 @@ impl Status {
     }
 }
 
-// 字段与 actions/progress.mjs 的公开进度白名单一致。
+// 只由内部固定阶段名和计数生成进度，不解析外部命令输出。
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ProgressEvent<'a> {
@@ -107,6 +108,7 @@ impl Progress {
         self.file = file;
         self
     }
+
     /// `None` 表示当前没有统计样本，进度显示仍可继续。
     fn stats(&self) -> Option<MetadataCacheStats> {
         self.sample.as_ref().and_then(|sample| sample())
@@ -167,7 +169,7 @@ impl Progress {
 
     pub(crate) async fn wait<T, E>(
         &self,
-        label: &str,
+        label: &'static str,
         operation: impl Future<Output = Result<T, E>>,
     ) -> Result<T, E> {
         if self.output.is_none() {
@@ -197,7 +199,7 @@ impl Progress {
 
     pub(crate) async fn collect<T, E>(
         &self,
-        label: &str,
+        label: &'static str,
         total: usize,
         items: impl Stream<Item = Result<T, E>>,
     ) -> Result<Vec<T>, E> {
@@ -206,7 +208,7 @@ impl Progress {
 
     async fn collect_every<T, E>(
         &self,
-        label: &str,
+        label: &'static str,
         total: usize,
         items: impl Stream<Item = Result<T, E>>,
         period: Duration,

@@ -5,15 +5,21 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, execFileSync } from 'node:child_process';
 import { port, url } from './proxy-port.mjs';
 
+const tool = process.env.NIXCACHE_TEST_CLI ?? join(JSON.parse(execFileSync('cargo',
+  ['metadata', '--locked', '--no-deps', '--format-version=1'])).target_directory, 'debug', 'nixcache');
 const script = fileURLToPath(new URL('../actions/proxy/session.sh', import.meta.url));
 function fixture({ metadata = false } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'nixcache-proxy-test-'));
   const bin = join(directory, 'bin');
   mkdirSync(bin);
-  writeFileSync(join(bin, 'nixcache'), `#!/usr/bin/env node
+  writeFileSync(join(bin, 'nixcache'), `#!/usr/bin/env bash
+if [[ "$1" == proxy-session ]]; then exec "$NIXCACHE_TEST_CLI" "$@"; fi
+exec node "$RUNNER_TEMP/worker.cjs" "$@"
+`, {mode:0o755});
+  writeFileSync(join(directory, 'worker.cjs'), `
 const http = require('node:http');
 const args = process.argv.slice(2);
 if (args.shift() !== 'proxy') process.exit(2);
@@ -29,16 +35,25 @@ const server = http.createServer((request, response) => {
     if (process.env.FAIL_REFRESH) response.writeHead(502);
     return response.end();
   }
+  if (request.url === '/nix-cache-info' && process.env.BAD_HEALTH) return response.end('StoreDir: /other');
   if (!${metadata} || request.url === '/nix-cache-info') return response.end('StoreDir: /nix/store\\n');
   if (!request.url.endsWith('.narinfo')) { response.writeHead(500); return response.end('测试禁止读取 NAR'); }
   const basename = request.url.startsWith('/' + 'a'.repeat(32)) ? root : dependencies.find(p => request.url === '/' + p.slice(0, 32) + '.narinfo');
   if (!basename) { response.writeHead(404); return response.end(); }
   setTimeout(() => response.end('StorePath: /nix/store/' + basename + '\\nURL: nar/fixture.nar\\nCompression: none\\nNarHash: sha256:' + '0'.repeat(52) + '\\nNarSize: 1\\nReferences: ' + (basename === root ? dependencies.join(' ') : '') + '\\n'), 200);
 });
-server.listen(Number(args[args.indexOf('--port')+1]), '127.0.0.1');
+const port = Number(args[args.indexOf('--port')+1]);
+const fs = require('node:fs');
+const prefix = args[args.indexOf('--ci-directory')+1] + '/nixcache-proxy.' + process.pid + '.' + port;
+server.listen(port, '127.0.0.1', () => fs.writeFileSync(prefix + '.ready',''));
+const interval = setInterval(() => {
+  if (!fs.existsSync(prefix+'.stop')) return;
+  clearInterval(interval);
+  server.close(() => { fs.writeFileSync(prefix+'.stopped',''); process.exit(0); });
+}, 25);
 process.on('SIGTERM', () => server.close(() => process.exit(0)));
 `, { mode: 0o755 });
-  const env = { ...process.env, RUNNER_TEMP: directory, PORT:port, OBSERVE:'false',
+  const env = { ...process.env, NIXCACHE_TEST_CLI:tool, RUNNER_TEMP: directory, PORT:port, OBSERVE:'false',
     CACHE_REPO:'fixture/repo', CACHE_TOKEN:'fixture-token', PUBLIC_KEY:'fixture-public', UPSTREAM:'',
     SYSTEM:'', BUILD_TARGETS:'', INPUT_ID_FILE:'', BUILD_TARGETS_SHA256_FILE:'', SIGNING_KEY:'',
     GITHUB_TOKEN:'other-token', NIXCACHE_PORT:'invalid', NIXCACHE_REPO:'other/pkg', NIXCACHE_PUBLIC_KEY:'other-public', PATH: bin + ':' + process.env.PATH };
@@ -67,11 +82,43 @@ test('启动失败只向加密步骤传递附件密钥，只上传本次密文',
 test('代理会话在命令成功或失败后都停止，保留命令退出码', () => {
   const context = fixture();
   try {
-    for (const status of [0, 7]) {
+    for (const status of [0, 7, 65, 74, 143]) {
       const result = context.invoke('run', 'bash', '-c', `test -z "$CACHE_TOKEN$GITHUB_TOKEN" || exit 98; exit ${status}`);
       assert.equal(result.status, status, result.stderr);
       assert.equal(existsSync(join(context.directory, 'nixcache-proxy.pid')), false);
     }
+  } finally { context.close(); }
+});
+
+test('受托命令被信号中止时，关闭代理后按同一信号结束', () => {
+  const context = fixture();
+  try {
+    const result = context.invoke('run', 'bash', '-c', 'kill -TERM $$');
+    assert.equal(result.signal, 'SIGTERM', result.stderr);
+    assert.equal(existsSync(join(context.directory, 'nixcache-proxy.pid')), false);
+  } finally { context.close(); }
+});
+
+test('捕获已关闭通知通道，停机前仍复核排空记录并拒绝损坏或重复字段', () => {
+  const context = fixture();
+  try {
+    const dir = join(context.directory, 'nixcache-build');
+    mkdirSync(dir);
+    for (const [body, code] of [['{"rejected":0}',0],['{"rejected":1}',1],['{"rejected":0,"rejected":1}',1],['{}',1],['',1]]) {
+      writeFileSync(join(dir, 'drained.json'), body);
+      assert.equal(context.invoke('drain').status, code);
+    }
+  } finally { context.close(); }
+});
+
+test('代理报告其他 Store 时拒绝执行并清理会话', () => {
+  const context = fixture();
+  try {
+    context.env.BAD_HEALTH = '1';
+    const result = context.invoke('run', 'echo', 'must-not-start');
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(result.stdout, '');
+    assert.equal(existsSync(join(context.directory, 'nixcache-proxy.pid')), false);
   } finally { context.close(); }
 });
 
