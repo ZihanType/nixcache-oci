@@ -271,7 +271,12 @@ struct VersionRow {
 /// 经私有包归属、版本数量及标签唯一性校验的版本。只能由完整枚举产生。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
-pub struct GitHubPackageVersion {
+pub struct GitHubPackageVersion(VersionFacts);
+
+/// 单行只能说明该版本的当前内容，不能证明整包归属、数量或唯一性。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+struct VersionFacts {
     id: VersionId,
     digest: NarDigest,
     created_at: Option<UtcDateTime>,
@@ -280,31 +285,31 @@ pub struct GitHubPackageVersion {
 
 impl GitHubPackageVersion {
     pub fn id(&self) -> VersionId {
-        self.id
+        self.0.id
     }
 
     pub fn digest(&self) -> &NarDigest {
-        &self.digest
+        &self.0.digest
     }
 
     /// `None` 表示版本记录未提供创建时间，缺少时间时不能据此判定可删除。
     pub fn created_at(&self) -> Option<UtcDateTime> {
-        self.created_at
+        self.0.created_at
     }
 
     pub fn tags(&self) -> &[OciTag] {
-        &self.tags
+        &self.0.tags
     }
 }
 
 impl VersionRow {
-    fn checked(self) -> Result<GitHubPackageVersion, OciError> {
+    fn into_facts(self) -> Result<VersionFacts, OciError> {
         let created_at = self
             .created_at
             .map(|raw| timestamp::parse(&raw).context(package_error::CreatedAt2 { id: self.id }))
             .transpose()
             .context(oci_error::PackageUnverified2)?;
-        Ok(GitHubPackageVersion {
+        Ok(VersionFacts {
             id: self.id,
             digest: NarDigest::parse(self.name.as_str())
                 .context(core_error::Type2)
@@ -562,10 +567,10 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
                 .build()
                 .context(oci_error::PackageUnverified2));
         }
-        Ok(versions)
+        Ok(versions.into_iter().map(GitHubPackageVersion).collect())
     }
 
-    async fn all_versions(&self) -> Result<Vec<GitHubPackageVersion>, OciError> {
+    async fn all_versions(&self) -> Result<Vec<VersionFacts>, OciError> {
         let mut all = Vec::new();
         let mut seen = HashSet::new();
         let mut tags = HashSet::new();
@@ -579,7 +584,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
                 .context(oci_error::PackageUnverified2)?;
             let done = rows.len() < PAGE_SIZE;
             for row in rows {
-                let row = row.checked().attach()?;
+                let row = row.into_facts().attach()?;
                 if !seen.insert(row.id) {
                     return Err(package_error::DuplicateId2 { id: row.id }
                         .build()
@@ -616,10 +621,9 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
             .attach()?
             .into_iter()
             .find(|item| {
-                ContentDigest::from(&item.digest) == *digest
-                    && item.tags.as_slice() == from_ref(tag)
+                ContentDigest::from(item.digest()) == *digest && item.tags() == from_ref(tag)
             })
-            .map(|item| item.id))
+            .map(|item| item.id()))
     }
 
     pub(crate) async fn probe_remains(
@@ -629,7 +633,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
         tag: &OciTag,
     ) -> Result<bool, OciError> {
         Ok(self.verified_versions().await.attach()?.iter().any(|item| {
-            item.id == id
+            item.id() == id
                 || ContentDigest::from(item.digest()) == *digest
                 || item.tags().contains(tag)
         }))
@@ -700,7 +704,7 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
             .get()
             .context(package_error::Route2)
             .context(oci_error::PackageUnverified2)?;
-        let target = self.format_url(kind, &format!("/versions/{}", expected.id));
+        let target = self.format_url(kind, &format!("/versions/{}", expected.id()));
         let (status, _, raw) = self
             .transport
             .get(&target, self.get_headers(), MAX_GITHUB_API_RESPONSE_BYTES)
@@ -708,20 +712,20 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
             .context(oci_error::Transport2)
             .map_err(OciError::classify_limit)?;
         if !status.is_success() {
-            return Err(self.handle_status_error(Operation::CheckVersion(expected.id), status));
+            return Err(self.handle_status_error(Operation::CheckVersion(expected.id()), status));
         }
         if from_slice::<VersionRow>(&raw)
             .context(oci_error::Json2)?
-            .checked()
+            .into_facts()
             .attach()?
-            != *expected
+            != expected.0
         {
-            return Err(package_error::VersionChanged2 { id: expected.id }
+            return Err(package_error::VersionChanged2 { id: expected.id() }
                 .build()
                 .context(oci_error::PackageUnverified2));
         }
         Ok(self
-            .delete_package_version_status(expected.id)
+            .delete_package_version_status(expected.id())
             .await
             .attach()?
             != StatusCode::NOT_FOUND)

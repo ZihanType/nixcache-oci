@@ -93,8 +93,8 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
                 .build()
                 .context(oci_error::InvalidDescriptor2));
         };
-        validate_kind(&image, ManagedKind::PermissionCheck).attach()?;
-        if image.layers()[0].digest.as_str() != EMPTY_CONFIG_DIGEST {
+        let layer = probe_layer(&image).attach()?;
+        if layer.digest.as_str() != EMPTY_CONFIG_DIGEST {
             return Err(descriptor_error::ProbeData2
                 .build()
                 .context(oci_error::InvalidDescriptor2));
@@ -220,24 +220,28 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
     }
 }
 
-fn validate_kind(manifest: &OciImageManifest, kind: ManagedKind) -> Result<(), OciError> {
-    if manifest.layers().len() != 1
-        || manifest.config().media_type != Media::Config
+fn probe_layer(manifest: &OciImageManifest) -> Result<&OciDescriptor, OciError> {
+    let [layer] = manifest.layers() else {
+        return Err(descriptor_error::ForeignProbe2
+            .build()
+            .context(oci_error::InvalidDescriptor2));
+    };
+    if manifest.config().media_type != Media::Config
         || manifest.config().size != EMPTY_CONFIG_SIZE
-        || manifest.layers()[0].media_type != Media::Config
-        || manifest.layers()[0].size != EMPTY_CONFIG_SIZE
+        || layer.media_type != Media::Config
+        || layer.size != EMPTY_CONFIG_SIZE
         || manifest.config().digest.as_str() != EMPTY_CONFIG_DIGEST
         || manifest
             .annotations()
             .and_then(|values| values.get(MANAGED_KIND))
             .map(String::as_str)
-            != Some(kind.as_str())
+            != Some(ManagedKind::PermissionCheck.as_str())
     {
         return Err(descriptor_error::ForeignProbe2
             .build()
             .context(oci_error::InvalidDescriptor2));
     }
-    Ok(())
+    Ok(layer)
 }
 
 impl<T: OciTransport> OciClient<T> {

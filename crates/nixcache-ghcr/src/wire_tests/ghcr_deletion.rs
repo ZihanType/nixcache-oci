@@ -3,7 +3,8 @@ use http::{HeaderMap, StatusCode};
 
 use crate::{
     GitHubPackagesClient, MockResponse, MockRouterTransport, OciClient, OciError,
-    RegistryCredentials, VersionId, backend::ghcr::Operation,
+    RegistryCredentials, VersionId,
+    backend::ghcr::{Operation, PackageError},
 };
 
 #[tokio::test]
@@ -280,17 +281,29 @@ async fn partial_versions_never_authorize_retention() {
     use crate::ContentDigest;
     const SCOPE: &str = "/orgs/team/packages/container/project%2Fnix-cache";
     let digest = ContentDigest::from_bytes(b"manifest");
-    for raw in [
-        format!(r#"[{{"id":9,"name":"{digest}"}}]"#),
-        format!(
-            r#"[{{"id":9,"id":9,"name":"{digest}","metadata":{{"container":{{"tags":[]}}}}}}]"#
+    for (raw, repeated_tag) in [
+        (format!(r#"[{{"id":9,"name":"{digest}"}}]"#), false),
+        (
+            format!(
+                r#"[{{"id":9,"id":9,"name":"{digest}","metadata":{{"container":{{"tags":[]}}}}}}]"#
+            ),
+            false,
         ),
-        format!(r#"[{{"id":0,"name":"{digest}","metadata":{{"container":{{"tags":[]}}}}}}]"#),
-        format!(
-            r#"[{{"id":9,"name":"{digest}","metadata":{{"container":{{"tags":["a","a"]}}}}}}]"#
+        (
+            format!(r#"[{{"id":0,"name":"{digest}","metadata":{{"container":{{"tags":[]}}}}}}]"#),
+            false,
         ),
-        format!(
-            r#"[{{"id":9,"name":"{digest}","created_at":"invalid","metadata":{{"container":{{"tags":[]}}}}}}]"#
+        (
+            format!(
+                r#"[{{"id":9,"name":"{digest}","metadata":{{"container":{{"tags":["a","a"]}}}}}}]"#
+            ),
+            true,
+        ),
+        (
+            format!(
+                r#"[{{"id":9,"name":"{digest}","created_at":"invalid","metadata":{{"container":{{"tags":[]}}}}}}]"#
+            ),
+            false,
         ),
     ] {
         let transport = MockRouterTransport::default();
@@ -311,7 +324,16 @@ async fn partial_versions_never_authorize_retention() {
             &"team/project".parse().unwrap(),
         )
         .unwrap();
-        assert!(client.verified_versions().await.is_err());
+        let error = client.verified_versions().await.unwrap_err();
+        if repeated_tag {
+            assert!(matches!(
+                error,
+                OciError::PackageUnverified {
+                    source: PackageError::Tags { .. },
+                    ..
+                }
+            ));
+        }
         assert!(transport.delete_requests.is_empty());
     }
 }
