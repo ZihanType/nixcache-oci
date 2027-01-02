@@ -87,6 +87,8 @@ impl Changes<Gc> {
         let corrected = confirm_publications(ledger, versions).attach()?;
         let entries = Arc::make_mut(&mut production.entries);
         let expired = ledger
+            .checked()
+            .context(builder_error::Core2)?
             .expired_hashes(
                 entries.iter().map(|(hash, entry)| (hash, entry.as_ref())),
                 days,

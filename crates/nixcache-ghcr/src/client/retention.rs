@@ -129,7 +129,6 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         )
         .context(oci_error::Compression2)?;
         let ledger: UploadLedger = decode_metadata(&raw).attach()?;
-        ledger.validate().context(oci_error::Core2)?;
         if &ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
             return Err(descriptor_error::ForeignLedger2
                 .build()
@@ -142,7 +141,6 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         &self,
         ledger: &UploadLedger,
     ) -> Result<UploadedLedger, OciError> {
-        ledger.validate().context(oci_error::Core2)?;
         if &ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
             return Err(descriptor_error::ForeignLedger2
                 .build()

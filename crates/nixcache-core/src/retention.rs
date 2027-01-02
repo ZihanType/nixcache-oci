@@ -501,7 +501,7 @@ impl UploadLedgerDraft {
         })
     }
 
-    pub fn validate(&self) -> Result<(), CoreError> {
+    fn validate(&self) -> Result<(), CoreError> {
         let mut errors = Vec::new();
         if self.version != UPLOAD_LEDGER_VERSION || !valid_text(&self.registry) {
             errors.push(invalid(ledger_error::Header2.build()));
@@ -712,20 +712,31 @@ impl UploadLedgerDraft {
         Ok(())
     }
 
+    /// 待提交批次校正以后才可据此回收。借用期间不能再改动草稿。
+    pub fn checked(&self) -> Result<CheckedLedger<'_>, CoreError> {
+        self.validate().attach()?;
+        Ok(CheckedLedger(self))
+    }
+}
+
+#[must_use]
+pub struct CheckedLedger<'a>(&'a UploadLedgerDraft);
+
+impl CheckedLedger<'_> {
     pub fn expired_hashes<'a>(
         &self,
         entries: impl IntoIterator<Item = (&'a StoreHash, &'a IndexEntry)>,
         days: u64,
         now: UtcDateTime,
     ) -> Result<HashSet<StoreHash>, CoreError> {
-        self.validate().attach()?;
+        let ledger = self.0;
         let cutoff = retention_cutoff(now, days).attach()?;
         let mut expired = HashSet::new();
         let mut graph = HashMap::new();
         let mut pending = Vec::new();
         let mut manifests = HashSet::new();
         for (hash, entry) in entries {
-            let timestamp = self.uploads.get(hash).ok_or_else(|| {
+            let timestamp = ledger.uploads.get(hash).ok_or_else(|| {
                 invalid(ledger_error::MissingTimestamp2 { hash: hash.clone() }.build())
             })?;
             if entry.narinfo_meta.store_path.hash() != hash || graph.contains_key(hash) {
@@ -736,7 +747,8 @@ impl UploadLedgerDraft {
             let proof = entry.manifest.as_ref().ok_or_else(|| {
                 invalid(ledger_error::MissingArchive2 { hash: hash.clone() }.build())
             })?;
-            if self.retired_paths.contains_key(&proof.digest) || !manifests.insert(&proof.digest) {
+            if ledger.retired_paths.contains_key(&proof.digest) || !manifests.insert(&proof.digest)
+            {
                 return Err(invalid(
                     ledger_error::ManifestConflict2 {
                         digest: proof.digest.clone(),
@@ -744,7 +756,7 @@ impl UploadLedgerDraft {
                     .build(),
                 ));
             }
-            if self.manifests.get(&proof.digest).is_none_or(|archive| {
+            if ledger.manifests.get(&proof.digest).is_none_or(|archive| {
                 archive.nar_digest != entry.nar_digest
                     || Some(archive.compressed_size) != entry.narinfo_meta.file_size
             }) {
@@ -759,13 +771,17 @@ impl UploadLedgerDraft {
             }
             graph.insert(hash.clone(), entry.narinfo_meta.reference_hashes());
         }
-        if let Some(hash) = self.uploads.keys().find(|hash| !graph.contains_key(*hash)) {
+        if let Some(hash) = ledger
+            .uploads
+            .keys()
+            .find(|hash| !graph.contains_key(*hash))
+        {
             return Err(invalid(
                 ledger_error::EntryMismatch2 { hash: hash.clone() }.build(),
             ));
         }
         // 从全部有效路径出发，包括途经官方证明又回到私有路径的边。仅旧环没有有效入口。
-        self.add_official_edges(&mut graph).attach()?;
+        ledger.add_official_edges(&mut graph).attach()?;
         while let Some(hash) = pending.pop() {
             expired.remove(&hash);
             if let Some(children) = graph.remove(&hash) {
@@ -855,9 +871,9 @@ mod tests {
             SignedFingerprint::try_new(entry.fingerprint(), "fixture:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==".into())
                 .unwrap(),
         );
-        assert!(ledger.validate().is_err());
+        assert!(ledger.checked().is_err());
         ledger.unverified.insert(hash.clone());
-        assert!(ledger.validate().is_ok());
+        assert!(ledger.checked().is_ok());
         assert!(SignedFingerprint::try_new(entry.fingerprint(), String::new()).is_err());
         assert!(SignedFingerprint::try_new("1;invalid".into(), "cache:sig".into()).is_err());
     }
@@ -879,7 +895,12 @@ mod tests {
             .unwrap(),
         );
         let graph = || entries.iter().map(|(hash, entry)| (hash, entry));
-        assert!(ledger.expired_hashes(graph(), 3, time(9)).is_err());
+        assert!(
+            ledger
+                .checked()
+                .and_then(|view| view.expired_hashes(graph(), 3, time(9)))
+                .is_err()
+        );
         assert!(
             ledger
                 .refresh_closure(graph(), &HashSet::from([hash(1)]), time(9))
@@ -939,7 +960,11 @@ mod tests {
                                 gc.uploads.insert(root.clone(), gc.updated.clone());
                             }
                             let before = gc.uploads.clone();
-                            let expired = gc.expired_hashes(graph(), 3, time(9)).unwrap();
+                            let expired = gc
+                                .checked()
+                                .unwrap()
+                                .expired_hashes(graph(), 3, time(9))
+                                .unwrap();
                             assert_eq!(gc.uploads, before);
                             let mut publication = initial.clone();
                             publication
@@ -983,6 +1008,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             ledger
+                .checked()
+                .unwrap()
                 .expired_hashes(
                     entries.iter().map(|(hash, entry)| (hash, entry)),
                     7,
@@ -1003,6 +1030,8 @@ mod tests {
         let boundary = timestamp::parse("2026-12-08T00:00:00.123400Z").unwrap();
         assert!(
             ledger
+                .checked()
+                .unwrap()
                 .expired_hashes(
                     entries.iter().map(|(hash, entry)| (hash, entry)),
                     7,
@@ -1016,6 +1045,8 @@ mod tests {
         let later = boundary.checked_add(SignedDuration::NANOSECOND).unwrap();
         assert_eq!(
             ledger
+                .checked()
+                .unwrap()
                 .expired_hashes(entries.iter().map(|(hash, entry)| (hash, entry)), 7, later)
                 .unwrap(),
             HashSet::from([hash(1)])
@@ -1023,6 +1054,8 @@ mod tests {
         for days in [0, u64::MAX, u64::try_from(i32::MAX).expect("正数上限")] {
             assert!(
                 ledger
+                    .checked()
+                    .unwrap()
                     .expired_hashes(
                         entries.iter().map(|(hash, entry)| (hash, entry)),
                         days,
@@ -1076,6 +1109,8 @@ mod tests {
         let mut ledger = ledger(&entries);
         assert!(
             ledger
+                .checked()
+                .unwrap()
                 .expired_hashes(
                     entries.iter().map(|(hash, entry)| (hash, entry)),
                     7,
@@ -1086,6 +1121,8 @@ mod tests {
         );
         assert_eq!(
             ledger
+                .checked()
+                .unwrap()
                 .expired_hashes(
                     entries.iter().map(|(hash, entry)| (hash, entry)),
                     7,
@@ -1115,6 +1152,8 @@ mod tests {
         );
         assert!(
             ledger
+                .checked()
+                .unwrap()
                 .expired_hashes(
                     entries.iter().map(|(hash, entry)| (hash, entry)),
                     0,
@@ -1133,6 +1172,8 @@ mod tests {
             .insert(hash(1), Timestamp::precise(time(9)).unwrap());
         assert!(
             ledger
+                .checked()
+                .unwrap()
                 .expired_hashes(
                     entries.iter().map(|(hash, entry)| (hash, entry)),
                     7,
@@ -1142,15 +1183,7 @@ mod tests {
                 .is_empty()
         );
         ledger.uploads.remove(&hash(2));
-        assert!(
-            ledger
-                .expired_hashes(
-                    entries.iter().map(|(hash, entry)| (hash, entry)),
-                    7,
-                    time(9)
-                )
-                .is_err()
-        );
+        assert!(ledger.checked().is_err());
         assert!(
             ledger
                 .refresh_closure(
@@ -1198,7 +1231,7 @@ mod tests {
             entries[0].1.narinfo_meta.store_path.clone(),
         );
         pending.manifests.clear();
-        assert!(pending.validate().is_err());
+        assert!(pending.checked().is_err());
     }
 
     #[test]
@@ -1350,7 +1383,12 @@ mod tests {
         );
         assert!(
             draft
-                .expired_hashes(entries.iter().map(|(h, e)| (h, e)), 7, time(9))
+                .checked()
+                .and_then(|view| view.expired_hashes(
+                    entries.iter().map(|(h, e)| (h, e)),
+                    7,
+                    time(9)
+                ))
                 .is_err()
         );
     }

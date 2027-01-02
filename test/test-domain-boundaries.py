@@ -37,6 +37,7 @@ CASES = [
     ("E0382", "fn cross_path(body: VerifiedBody<'_, Upload>, k: &PathSigner) { body.publish_path(k); body.publish_path(k); }"),
     ("E0308", "fn untested(c: &Access<Rebuild>) { c.resume(()); }"),
     ("E0308", "fn raw_repository<L: IndexValidationLimits>(root: &CacheIndexRoot, l: &L) { root.validate_for(\"Team/Cache\", \"ghcr.io\", l).unwrap(); }"),
+    ("E0599", "fn expire_draft(draft: &UploadLedgerDraft) { draft.expired_hashes(); }"),
     ("E0423", "fn forge_ticket() -> Ticket<Gc> { Ticket(PhantomData) }"),
     ("E0596", "fn mutate_receipt(r: &mut Submission) { r.capture.private.clear(); }"),
     ("E0277", "fn decode_plan(raw: &str) -> Plan<'_> { from_str(raw).unwrap() }"),
@@ -50,7 +51,7 @@ use nixcache_core::{IndexEntry, PublicKey,NarDigest};
 use nixcache_core::{Pattern, EmptyPattern, json::from_str};
 use nixcache_ghcr::{OciClient, ReqwestTransport, PreparedIndex, VersionId};
 use crate::{report::Basis, snapshot::Snapshot};
-use nixcache_core::{CacheIndexRoot, IndexValidationLimits};
+use nixcache_core::{UploadLedgerDraft, CacheIndexRoot, IndexValidationLimits};
 use crate::{artifact, production::{self, Prepared}, receipt::Submission, round::Plan};
 type Client = OciClient<ReqwestTransport>;
 """
