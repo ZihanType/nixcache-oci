@@ -225,11 +225,28 @@ async fn permission_probe_only_deletes_its_exclusive_empty_version() {
             r#"{{"id":1,"name":"cache/nix-cache","package_type":"container","visibility":"private","owner":{{"login":"test","id":2,"type":"Organization"}},"version_count":{count}}}"#
         ))
     };
+    // 列出后新增的标签会使删除资格失效。
+    for response in [
+        body.clone(),
+        package(2),
+        Bytes::from(format!("[{cache_row},{probe_row}]")),
+        package(2),
+        Bytes::from(probe_row.replace(&format!(r#""{TAG}""#), &format!(r#""{TAG}","another""#))),
+    ] {
+        transport.get_responses.push(MockResponse {
+            status: StatusCode::OK,
+            body: response,
+            ..Default::default()
+        });
+    }
+    assert!(oci.retention().check_delete_permission().await.is_err());
+    assert!(transport.delete_requests.is_empty());
     for response in [
         body,
         package(2),
         Bytes::from(format!("[{cache_row},{probe_row}]")),
         package(2),
+        Bytes::from(probe_row),
         package(1),
         Bytes::from(format!("[{cache_row}]")),
         package(1),

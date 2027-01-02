@@ -345,6 +345,53 @@ impl<T: OciTransport + Clone> Clone for GitHubPackagesClient<T> {
     }
 }
 
+#[must_use]
+pub(crate) struct ProbeVersion<'a, T: OciTransport> {
+    client: &'a GitHubPackagesClient<T>,
+    version: GitHubPackageVersion,
+    digest: ContentDigest,
+    tag: OciTag,
+}
+#[must_use]
+pub(crate) struct DeletedProbe<'a, T: OciTransport>(ProbeVersion<'a, T>);
+
+impl<'a, T: OciTransport> ProbeVersion<'a, T> {
+    pub(crate) async fn delete(self) -> Result<DeletedProbe<'a, T>, OciError> {
+        let id = self.version.id();
+        if !self
+            .client
+            .delete_verified_version(&self.version)
+            .await
+            .attach()?
+        {
+            return Err(self
+                .client
+                .handle_status_error(Operation::DeleteVersion(id), StatusCode::NOT_FOUND));
+        }
+        Ok(DeletedProbe(self))
+    }
+}
+impl<T: OciTransport> DeletedProbe<'_, T> {
+    pub(crate) fn digest(&self) -> &ContentDigest {
+        &self.0.digest
+    }
+
+    pub(crate) async fn remains(&self) -> Result<bool, OciError> {
+        let probe = &self.0;
+        Ok(probe
+            .client
+            .verified_versions()
+            .await
+            .attach()?
+            .iter()
+            .any(|item| {
+                item.id() == probe.version.id()
+                    || ContentDigest::from(item.digest()) == probe.digest
+                    || item.tags().contains(&probe.tag)
+            }))
+    }
+}
+
 impl<T: OciTransport> GitHubPackagesClient<T> {
     /// 构造 GitHubPackagesClient 实例
     pub(crate) fn new(
@@ -610,33 +657,25 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
     }
 
     /// 探测产物的标签和摘要必须唯一匹配；删除后仍须完整枚举，不能把 404 当作已清理。
-    pub(crate) async fn probe_id(
+    pub(crate) async fn probe_version(
         &self,
-        digest: &ContentDigest,
-        tag: &OciTag,
-    ) -> Result<Option<VersionId>, OciError> {
+        digest: ContentDigest,
+        tag: OciTag,
+    ) -> Result<Option<ProbeVersion<'_, T>>, OciError> {
         Ok(self
             .verified_versions()
             .await
             .attach()?
             .into_iter()
             .find(|item| {
-                ContentDigest::from(item.digest()) == *digest && item.tags() == from_ref(tag)
+                ContentDigest::from(item.digest()) == digest && item.tags() == from_ref(&tag)
             })
-            .map(|item| item.id()))
-    }
-
-    pub(crate) async fn probe_remains(
-        &self,
-        id: VersionId,
-        digest: &ContentDigest,
-        tag: &OciTag,
-    ) -> Result<bool, OciError> {
-        Ok(self.verified_versions().await.attach()?.iter().any(|item| {
-            item.id() == id
-                || ContentDigest::from(item.digest()) == *digest
-                || item.tags().contains(tag)
-        }))
+            .map(|version| ProbeVersion {
+                client: self,
+                version,
+                digest,
+                tag,
+            }))
     }
 
     pub async fn find_version_id_by_tag(
@@ -675,14 +714,6 @@ impl<T: OciTransport> GitHubPackagesClient<T> {
     }
 
     // 常规清理允许其他任务已删除。权限探测必须收到本次 DELETE 的成功响应。
-    pub(crate) async fn delete_probe(&self, id: VersionId) -> Result<(), OciError> {
-        let status = self.delete_package_version_status(id).await.attach()?;
-        if status == StatusCode::NOT_FOUND {
-            return Err(self.handle_status_error(Operation::DeleteVersion(id), status));
-        }
-        Ok(())
-    }
-
     #[cfg(test)]
     pub(crate) async fn delete_package_version(
         &self,

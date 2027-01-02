@@ -380,6 +380,8 @@ nixcache gc $target --github-token-file "$token_file" --mode dry-run --max-delet
 
 `list` 使用所选凭据从 GHCR 读取签名索引。GitHub Actions 只输出汇总。超过产物保留期后，仍被有效产物直接或间接引用的私有依赖继续受保护，包括相互引用的产物。保护不改写时间。官方与私有记录占用同一路径哈希时，续期与回收都拒绝覆盖依赖关系。下载与验收重试均不续期。
 
+权限探测只删除专用的空版本。完整枚举后按编号重新读取，核对同一摘要、创建时间和全部标签。任何变化或读取失败都会停止删除。删除返回 404 仍视为失败，成功后分别复查包版本列表和注册表。
+
 在独立的手动或定时工作流调用 [GC Action](../actions/gc/action.yml)。与构建、恢复和修复共用工作流级互斥组，覆盖上传、发布和回收全程。预览只需读取包和版本列表。执行回收和权限探测需要 `packages: write` 和包的 Admin 权限。向 Action 提供 `repo`、`github-token`、`artifact-key` 和 `mode`。执行和预览还需要 `public-key`、`max-deletions`、`retention-days` 和 `snapshot-retention-days`。
 
 `gc --mode dry-run` 只预览，启用计量的 Action 交付只含初始化记录的上传日志。`gc --mode apply` 先核实当前索引、账本、版本归属和完整分页，再通过同一生产入口提交过期路径退出和待回收记录。有效依赖、仍在共享的正文、额外标签、格式无法识别和归属不明的版本均受保护。未登记的路径清单须验签并且超过产物保留期。历史元数据须有账本中被替换的摘要记录，已无标签、超过快照保留期且完整核验通过。历史快照不会延长正文的保留期。

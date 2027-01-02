@@ -194,19 +194,16 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
             upload.raw().digest().clone()
         };
         let api = self.client.github().attach()?;
-        let id = api
-            .probe_id(&digest, &CHECK_TAG)
+        let probe = api
+            .probe_version(digest, CHECK_TAG)
             .await
             .attach()?
             .context(descriptor_error::ProbeUnverified2)
             .context(oci_error::InvalidDescriptor2)?;
-        api.delete_probe(id).await.attach()?;
+        let deleted = probe.delete().await.attach()?;
         let manifests = self.client.manifests();
-        let tag = CHECK_TAG;
-        let (listed, visible) = tokio::join!(
-            api.probe_remains(id, &digest, &tag),
-            manifests.exists_remote(&digest),
-        );
+        let (listed, visible) =
+            tokio::join!(deleted.remains(), manifests.exists_remote(deleted.digest()),);
         let listed = listed.attach()?;
         let visible = visible.attach()?;
         if listed || visible {
