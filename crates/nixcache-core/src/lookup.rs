@@ -145,7 +145,7 @@ mod tests {
         let mut input = fields(request.hash().unwrap(), "pkg");
         let mut meta = (*input.narinfo_meta).clone();
         meta.nar_basename = name.parse().unwrap();
-        input.narinfo_meta = NarInfoMeta::try_from(meta).unwrap();
+        input.narinfo_meta = NarInfoMeta::from(meta);
         let entry = IndexEntry::try_from(input).unwrap();
         assert!(request.resolve(entry.clone()).is_some());
         assert!(

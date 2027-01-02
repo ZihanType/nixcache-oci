@@ -42,7 +42,7 @@ fn sample_sharded_arch_index_data(system: SystemArch) -> (CacheIndexRoot, ShardD
         manifest: None,
         name: format!("pkg-{}", system.as_str()),
         system: Some(system),
-        narinfo_meta: NarInfoMeta::try_from(NarInfoFields::new(
+        narinfo_meta: NarInfoMeta::from(NarInfoFields::new(
             format!("/nix/store/{hash}-pkg-{}", system.as_str())
                 .parse()
                 .unwrap(),
@@ -50,8 +50,7 @@ fn sample_sharded_arch_index_data(system: SystemArch) -> (CacheIndexRoot, ShardD
             "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
                 .parse()
                 .unwrap(),
-        ))
-        .unwrap(),
+        )),
         nar_digest: NarDigest::new_sha256(
             "0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0",
         )

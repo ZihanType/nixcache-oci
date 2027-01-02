@@ -156,7 +156,7 @@ impl Basis {
             let input = capture
                 .input
                 .as_ref()
-                .map(|s| InputHash::from_bytes(s.as_bytes()));
+                .map(|s| InputHash::from_bytes(s.as_str().as_bytes()));
             let mut paths = BTreeMap::new();
             for item in &capture.paths {
                 let role = if capture.probe.as_ref() == Some(&item.path) {
@@ -433,6 +433,7 @@ impl AuditScope {
         let report = read_report(session, path).attach()?;
         Ok(report.scope.round)
     }
+
     pub(crate) fn read(session: &Run<'_>, file: &Path, delivery: RunAttempt) -> Result<Self> {
         let bytes = open_attempt(session, file, Purpose::Publication, delivery)
             .context(workflow_error::Artifact2)?;
@@ -445,15 +446,18 @@ impl AuditScope {
         }
         Ok(Self { scope, delivery })
     }
+
     pub(crate) fn round(&self) -> BuildRound {
         self.scope.round
     }
+
     pub(crate) fn platforms(&self) -> impl Iterator<Item = (System, RunAttempt)> + '_ {
         self.scope
             .sources
             .iter()
             .map(|(system, source)| (*system, source.attempt))
     }
+
     pub(crate) fn verify(
         self,
         session: &Run<'_>,

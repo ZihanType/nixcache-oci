@@ -1,14 +1,14 @@
 //! 已核实的运行引用决定交付顺序。先合并引用环，再按实际完成事件唤醒引用方。
-use super::BuildError;
-use crate::server::error::build_error;
-use error2::prelude::*;
-use nixcache_core::StorePath;
 use std::{
     collections::{BinaryHeap, HashMap, HashSet},
     mem,
 };
 
-use crate::nix::filter::NixPathInfoItem;
+use error2::prelude::*;
+use nixcache_core::StorePath;
+
+use super::BuildError;
+use crate::{nix::filter::NixPathInfoItem, server::error::build_error};
 
 #[derive(Default)]
 struct Group {
@@ -193,17 +193,17 @@ impl<'a> Order<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NixPathInfoItem, Order, Ready};
-
-    use crate::nix::filter::NixPathInfoFields;
     use nixcache_core::StorePath;
+
+    use super::{NixPathInfoItem, Order, Ready};
+    use crate::nix::filter::NixPathInfoFields;
     fn store_path(name: &str) -> StorePath {
         format!("/nix/store/00000000000000000000000000000000-{name}")
             .parse()
             .unwrap()
     }
     fn item(path: &str, references: &[&str]) -> NixPathInfoItem {
-        NixPathInfoItem::try_from(NixPathInfoFields {
+        NixPathInfoItem::from(NixPathInfoFields {
             path: store_path(path),
             nar_hash: format!("sha256:{}", "0".repeat(52)).parse().unwrap(),
             nar_size: 1.try_into().unwrap(),
@@ -213,7 +213,6 @@ mod tests {
             registration_time: None,
             signatures: Vec::new(),
         })
-        .unwrap()
     }
 
     #[test]

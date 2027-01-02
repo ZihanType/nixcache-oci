@@ -11,14 +11,6 @@ use async_compression::{Level, tokio::write::ZstdEncoder};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use error2::prelude::*;
-
-#[cfg(any(test, feature = "test-ghcr"))]
-use {
-    futures_util::{StreamExt, stream},
-    nixcache_core::runtime_debug,
-    std::time::Instant,
-};
-
 use nixcache_core::{
     Compression, IndexEntry, IndexEntryFields, NarDigest, NarInfoFields, NarInfoMeta, NixHash,
     OriginMetadata, PublicKey, StoreHash, SystemArch, Timestamp, diagnostic, error::core_error,
@@ -34,6 +26,12 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, sink},
     process::Command,
     sync::Mutex,
+};
+#[cfg(any(test, feature = "test-ghcr"))]
+use {
+    futures_util::{StreamExt, stream},
+    nixcache_core::runtime_debug,
+    std::time::Instant,
 };
 
 use crate::{
@@ -685,7 +683,7 @@ impl ParallelExporter {
         let store_hash = store_path.hash();
         let nar_digest_obj = archive.nar_digest.clone();
         let file_size = archive.compressed_size;
-        let narinfo_meta = NarInfoMeta::try_from(NarInfoFields {
+        let narinfo_meta = NarInfoMeta::from(NarInfoFields {
             store_path: store_path.clone(),
             nar_basename: format!("{store_hash}.nar.zst")
                 .parse()
@@ -702,11 +700,10 @@ impl ParallelExporter {
             file_size: Some(file_size),
             nar_hash: item.nar_hash.clone(),
             references: item.normalized_references(),
-            deriver: item.deriver.as_ref().map(|path| path.basename().clone()),
+            deriver: item.deriver.as_ref().map(|path| path.basename()),
             signatures: item.signatures.clone(),
             ca: item.ca.clone(),
-        })
-        .context(builder_error::Core2)?;
+        });
         let name = store_path.name().to_string();
         IndexEntry::try_from(IndexEntryFields {
             manifest: None,

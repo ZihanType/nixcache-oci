@@ -6,7 +6,7 @@ use std::{
 
 use error2::prelude::*;
 use nixcache_core::{
-    OriginMetadata, Repository, StorePath, SystemArch,
+    InputId, OriginMetadata, Repository, StorePath, SystemArch,
     metadata::{BuildIdentity, OfficialEvidence},
 };
 use nixcache_ghcr::roles::Upload;
@@ -91,7 +91,7 @@ pub(super) struct Uploader {
     signer: PathSigner,
     pub(super) system: SystemArch,
     pub(super) repo: Repository,
-    pub(super) input: String,
+    pub(super) input: InputId,
     pub(super) origin: OriginMetadata,
     pub(super) failures: Arc<Failures>,
 }
@@ -104,7 +104,7 @@ impl Uploader {
         signing: &SigningKeyArgs,
         ctx: &Inputs,
         system: SystemArch,
-        input: String,
+        input: InputId,
     ) -> Result<Self, ProxyError> {
         let signing_key = signing
             .resolve_signing_key_file()

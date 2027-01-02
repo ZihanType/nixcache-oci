@@ -1,17 +1,16 @@
 //! 构建回执、验收重试和私有或官方签名的核实依据。
-use crate::error::core_error;
-use crate::error::entry_error;
-use error2::prelude::*;
 use std::{fmt::Display, num::NonZeroU64, ops::Deref, slice, str::FromStr};
 
+use error2::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 
 use crate::{
     BuildRound, Compression, CoreError, ExpiresAt, FrozenAt, IndexEntry, InputHash, NixHash,
-    NixSignature, PublicKey, Repository, RunAttempt, RunId, StoreBasename, StoreHash, StorePath,
+    NixSignature, PublicKey, Repository, RunAttempt, RunId, SourceRef, StoreBasename, StoreHash,
+    StorePath,
+    error::{core_error, entry_error},
     retention::RetryOrigin,
     signature::{OFFICIAL_KEY, fingerprint, verify_signature},
-    types::valid_text,
 };
 
 // 工作流计划与重试消息用十进制文本传递编号，避免 JavaScript 丢失精度。
@@ -30,42 +29,15 @@ where
 
 #[must_use]
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(try_from = "BuildIdentityFields")]
-pub struct BuildIdentity(BuildIdentityFields);
-
-impl Deref for BuildIdentity {
-    type Target = BuildIdentityFields;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl TryFrom<BuildIdentityFields> for BuildIdentity {
-    type Error = CoreError;
-    fn try_from(fields: BuildIdentityFields) -> Result<Self, Self::Error> {
-        if fields
-            .source_ref
-            .as_deref()
-            .is_some_and(|value| !valid_text(value))
-        {
-            return Err(entry_error::SourceRef2
-                .build()
-                .context(core_error::InvalidEntry2));
-        }
-        Ok(Self(fields))
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct BuildIdentityFields {
+pub struct BuildIdentity {
     pub repo: Repository,
     #[serde(serialize_with = "encode", deserialize_with = "decode")]
     pub run_id: RunId,
     #[serde(serialize_with = "encode", deserialize_with = "decode")]
     pub run_attempt: RunAttempt,
     pub input_hash: InputHash,
-    pub source_ref: Option<String>,
+    pub source_ref: Option<SourceRef>,
 }
 
 /// 原运行、提供故障依据的验收尝试和首次冻结的构建轮次可各不相同。
@@ -92,12 +64,15 @@ impl SnapshotRetry {
     pub fn run(&self) -> RunId {
         self.0.run()
     }
+
     pub fn round(&self) -> BuildRound {
         self.0.round()
     }
+
     pub fn attempt(&self) -> RunAttempt {
         self.0.attempt()
     }
+
     pub fn active(&self, now: time::UtcDateTime) -> bool {
         self.0.frozen_at().utc() <= now && now < self.0.expires_at().utc()
     }
@@ -105,6 +80,7 @@ impl SnapshotRetry {
 
 impl TryFrom<RetryMessage> for SnapshotRetry {
     type Error = CoreError;
+
     fn try_from(input: RetryMessage) -> Result<Self, CoreError> {
         RetryOrigin::try_new(
             input.run,
@@ -208,6 +184,7 @@ pub struct OfficialEvidence(Box<OfficialEvidenceFields>);
 
 impl Deref for OfficialEvidence {
     type Target = OfficialEvidenceFields;
+
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -215,6 +192,7 @@ impl Deref for OfficialEvidence {
 
 impl TryFrom<OfficialEvidenceFields> for OfficialEvidence {
     type Error = CoreError;
+
     fn try_from(fields: OfficialEvidenceFields) -> Result<Self, Self::Error> {
         if fields.signature.name() != OFFICIAL_KEY.name() {
             return Err(entry_error::OfficialSigner2

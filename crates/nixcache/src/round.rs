@@ -7,7 +7,7 @@ use std::{
 };
 
 use error2::prelude::*;
-use nixcache_core::{ExpiresAt, PublicKey, diagnostic, public_warning};
+use nixcache_core::{ExpiresAt, InputId, PublicKey, SourceRef, diagnostic, public_warning};
 
 use crate::{
     round::rejection::{read_error, receipt_failure},
@@ -17,10 +17,9 @@ use crate::{
 mod document;
 mod rejection;
 
+use clap::Subcommand;
 pub(crate) use document::SnapshotInput;
 use document::{PlanDocument, PlanUse};
-
-use clap::Subcommand;
 use futures_util::{StreamExt, stream};
 use nixcache_core::{
     BuildRound, Repository, RunAttempt, RunId, StoreHash, SystemArch, json::from_str,
@@ -149,7 +148,7 @@ struct RoundDraft {
     repo: Repository,
     run: RunId,
     attempt: BuildRound,
-    input: String,
+    input: InputId,
     receipts: BTreeMap<SystemArch, FrozenReceipt>,
     rejected: BTreeMap<SystemArch, Rejection>,
 }
@@ -175,7 +174,7 @@ struct PlanDraft {
     #[serde(deserialize_with = "unique_set")]
     expected: BTreeSet<SystemArch>,
     selection: BTreeMap<SystemArch, RunAttempt>,
-    source_ref: Option<String>,
+    source_ref: Option<SourceRef>,
     level: Level,
     expires_at: ExpiresAt,
     official: BTreeMap<StoreHash, String>,
@@ -588,9 +587,6 @@ async fn prepare<'a>(
         receipts: BTreeMap::new(),
         rejected: BTreeMap::new(),
     };
-    if round.input.trim().is_empty() {
-        return workflow_error::EmptyInput2.fail();
-    }
     let production = Production::load(oci, key, None)
         .await
         .context(workflow_error::Builder2)?;

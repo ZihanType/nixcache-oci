@@ -14,8 +14,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{ArgAction, Args, Subcommand};
 use error2::prelude::*;
 use nixcache_core::{
-    InputHash, Repository, RunAttempt, StorePath, SystemArch, diagnostic, json::from_slice,
-    public_warning,
+    DerivationPath, InputHash, InputId, Repository, RunAttempt, StorePath, SystemArch, diagnostic,
+    json::from_slice, public_warning,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::to_vec;
@@ -151,7 +151,10 @@ impl Input {
             .input()
             .context(workflow_error::Cli2)?
             .context(workflow_error::MissingInput2)?;
-        let (revision, digest) = raw.split_once('-').context(workflow_error::MissingInput2)?;
+        let (revision, digest) = raw
+            .as_str()
+            .split_once('-')
+            .context(workflow_error::MissingInput2)?;
         Ok(Self {
             revision: Revision::parse(revision).attach()?,
             lock: digest
@@ -160,8 +163,10 @@ impl Input {
         })
     }
 
-    fn text(&self) -> String {
+    fn identity(&self) -> Result<InputId> {
         format!("{}-{}", self.revision.0, self.lock)
+            .parse()
+            .context(workflow_error::Value2)
     }
 
     fn check(&self, lock: &[u8]) -> Result<()> {
@@ -326,8 +331,9 @@ impl Lock {
         if let Some(attempt) = attempt {
             let input = Input::load(ctx).attach()?;
             if let Some(file) = self.lock_key_file {
-                let raw = lock::restore(&session, &file, &input.text(), attempt, &path)
-                    .context(workflow_error::Artifact2)?;
+                let raw =
+                    lock::restore(&session, &file, &input.identity().attach()?, attempt, &path)
+                        .context(workflow_error::Artifact2)?;
                 input.check(&raw).attach()?;
                 let dir = tempdir_in(".").context(workflow_error::Io2)?;
                 let target = dir.path().join("flake.lock");
@@ -349,11 +355,14 @@ impl Lock {
             };
             input.check(&raw).attach()?;
             if let Some(file) = self.lock_key_file {
-                lock::save(&session, &file, &input.text(), &raw, &path)
+                lock::save(&session, &file, &input.identity().attach()?, &raw, &path)
                     .context(workflow_error::Artifact2)?;
             }
-            write_new(&self.directory.join("input-id"), input.text().as_bytes())
-                .context(workflow_error::Artifact2)?;
+            write_new(
+                &self.directory.join("input-id"),
+                input.identity().attach()?.as_str().as_bytes(),
+            )
+            .context(workflow_error::Artifact2)?;
         }
         Ok(())
     }
@@ -460,7 +469,7 @@ impl Discovery {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Target {
-    drv_path: StorePath,
+    drv_path: DerivationPath,
     outputs: BTreeMap<String, Option<StorePath>>,
 }
 #[derive(Serialize)]
@@ -470,7 +479,7 @@ struct Registration {
     system: SystemArch,
     run_id: String,
     run_attempt: String,
-    input_id: String,
+    input_id: InputId,
     targets: Vec<Target>,
 }
 #[derive(Default, Serialize)]
@@ -531,11 +540,9 @@ impl Register {
         t.evaluated_at_ms = self.timestamp();
         let targets: Vec<Target> = from_slice(&raw).context(workflow_error::Decode2)?;
         if targets.is_empty()
-            || targets.iter().any(|t| {
-                !t.drv_path.ends_with(".drv")
-                    || t.outputs.is_empty()
-                    || t.outputs.keys().any(String::is_empty)
-            })
+            || targets
+                .iter()
+                .any(|t| t.outputs.is_empty() || t.outputs.keys().any(String::is_empty))
         {
             return github_error::Inputs2
                 .fail()
@@ -547,7 +554,7 @@ impl Register {
             system: self.system,
             run_id: id.run.to_string(),
             run_attempt: id.attempt.to_string(),
-            input_id: input.text(),
+            input_id: input.identity().attach()?,
             targets,
         })
         .context(workflow_error::Encode2)?;

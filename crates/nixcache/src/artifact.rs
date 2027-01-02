@@ -19,7 +19,7 @@ use base64::{DecodeError, Engine, engine::general_purpose::STANDARD};
 use clap::{Subcommand, ValueEnum};
 pub use destination::Destination;
 use nixcache_core::{
-    BuildRound, Repository, RunAttempt, RunId, SystemArch,
+    BuildRound, InputId, Repository, RunAttempt, RunId, SystemArch,
     json::{JsonError, from_slice},
 };
 use ring::{
@@ -198,7 +198,7 @@ struct Context {
     run: RunId,
     attempt: RunAttempt,
     system: Option<SystemArch>,
-    input: Option<String>,
+    input: Option<InputId>,
     target: Option<Repository>,
 }
 
@@ -477,7 +477,7 @@ pub(crate) fn confirm_partial(
     }
     let input = context
         .input
-        .as_deref()
+        .as_ref()
         .context(artifact_error::MissingReceiptFields2)?;
     let mut raw = Zeroizing::new(fs::read(receipt).context(artifact_error::Io2)?);
     let (origin, data) = open_context(session.key().attach()?, &mut raw).attach()?;
@@ -485,7 +485,7 @@ pub(crate) fn confirm_partial(
         || origin.run != context.run
         || origin.attempt != attempt
         || origin.repository != context.repository
-        || origin.input.as_deref() != Some(input)
+        || origin.input.as_ref() != Some(input)
         || origin.target != context.target
         || origin
             .receipt(data)
@@ -522,13 +522,12 @@ pub(crate) fn audit_diagnostic(
         DiagnosticScope::Platform(system) => {
             origin.system == Some(system)
                 && (origin.purpose == Purpose::Diagnostic
-                    || origin.purpose == Purpose::BuildFailure
-                        && origin.input.as_ref().is_some_and(|i| !i.is_empty()))
+                    || origin.purpose == Purpose::BuildFailure && origin.input.is_some())
         }
         DiagnosticScope::BuildFailure(system) => {
             origin.system == Some(system)
                 && origin.purpose == Purpose::BuildFailure
-                && origin.input.as_ref().is_some_and(|i| !i.is_empty())
+                && origin.input.is_some()
         }
     };
     if !bound
@@ -549,7 +548,7 @@ pub(crate) fn open_receipt(
     path: &Path,
     system: SystemArch,
     attempt: RunAttempt,
-    input: &str,
+    input: &InputId,
 ) -> Result<FrozenReceipt> {
     let mut bytes = Zeroizing::new(fs::read(path).context(artifact_error::Io2)?);
     let (context, body) = open_context(session.key().attach()?, &mut bytes).attach()?;
@@ -558,7 +557,7 @@ pub(crate) fn open_receipt(
         || context.attempt != attempt
         || attempt > session.attempt().attach()?
         || context.system != Some(system)
-        || context.input.as_deref() != Some(input)
+        || context.input.as_ref() != Some(input)
         || context.target != session.target
     {
         return artifact_error::ReceiptOrigin2.fail();
@@ -917,7 +916,7 @@ mod tests {
         for size in [0, 31, 33] {
             let input = STANDARD.encode(vec![0; size]);
             assert!(matches!(
-                decode_key(input.as_bytes()),
+                decode_key(input.as_str().as_bytes()),
                 Err(ArtifactError::KeyLength { .. })
             ));
         }
@@ -938,7 +937,7 @@ mod tests {
             run: 4.try_into().unwrap(),
             attempt: 2.try_into().unwrap(),
             system: Some(SystemArch::X86_64Linux),
-            input: Some("private-revision".into()),
+            input: Some("private-revision".parse().unwrap()),
             target: Some("owner/cache".parse().unwrap()),
         }
     }
@@ -950,7 +949,7 @@ mod tests {
             purpose: Purpose::Receipt,
             run: 7.try_into().unwrap(),
             attempt: 1.try_into().unwrap(),
-            input: Some("sample".into()),
+            input: Some("sample".parse().unwrap()),
             ..context()
         };
         let view = origin.receipt(bytes).unwrap();
@@ -958,7 +957,7 @@ mod tests {
         assert_eq!(view.submission.capture.input, origin.input);
         assert_eq!(view.submission.receipt.origin.run_id, origin.run);
         let changed = Context {
-            input: Some("other".into()),
+            input: Some("other".parse().unwrap()),
             ..origin
         };
         assert!(matches!(

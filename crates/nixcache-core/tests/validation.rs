@@ -1,6 +1,6 @@
-use error2::Error2;
 use std::collections::HashMap;
 
+use error2::Error2;
 use nixcache_core::{
     BuildReceipt, Compression, CoreError, IndexEntry, IndexEntryFields, JobId, NarDigest, NarInfo,
     NarInfoField, NarInfoFields, NarInfoMeta, NarInfoParseError, OriginMetadata, RunAttempt, RunId,
@@ -16,7 +16,7 @@ fn store_hash() -> StoreHash {
 }
 
 fn meta(hash: &StoreHash, name: &str) -> NarInfoMeta {
-    NarInfoMeta::try_from(NarInfoFields {
+    NarInfoMeta::from(NarInfoFields {
         store_path: format!("/nix/store/{hash}-{name}").parse().unwrap(),
         nar_basename: format!("{name}.nar.xz").parse().unwrap(),
         compression: Some(Compression::Xz),
@@ -28,7 +28,6 @@ fn meta(hash: &StoreHash, name: &str) -> NarInfoMeta {
         signatures: Vec::new(),
         ca: None,
     })
-    .unwrap()
 }
 
 fn entry(hash: &StoreHash, name: &str) -> IndexEntry {
@@ -233,9 +232,11 @@ impl IndexValidationLimits for Limits {
     fn max_shard_entries(&self) -> u64 {
         1
     }
+
     fn max_uncompressed_bytes(&self) -> u64 {
         128
     }
+
     fn max_nar_size(&self) -> u64 {
         10
     }
@@ -344,7 +345,7 @@ fn store_references_have_one_canonical_basename_and_cannot_inject_fingerprint_fi
         .references
         .push(format!("{hash}-dep").parse().unwrap());
     fields.deriver = Some(format!("{hash}-hello.drv").parse().unwrap());
-    let meta = NarInfoMeta::try_from(fields).unwrap();
+    let meta = NarInfoMeta::from(fields);
     let raw = to_string(&meta).unwrap();
     let full = raw
         .replace(&format!("{hash}-dep"), &format!("/nix/store/{hash}-dep"))
@@ -434,4 +435,23 @@ fn snapshot_id_matches_the_frozen_bytes_and_keeps_its_own_type() {
         SnapshotId::from_bytes(b"abc"),
         SnapshotId::from_bytes(b"abc\n")
     );
+}
+
+#[test]
+fn typed_derivations_and_input_identities() {
+    use nixcache_core::{DerivationName, DerivationPath, InputId, SourceRef};
+    let base = format!("{}-pkg", store_hash());
+    assert!(base.parse::<DerivationName>().is_err());
+    assert!(
+        format!("/nix/store/{base}")
+            .parse::<DerivationPath>()
+            .is_err()
+    );
+    let path: DerivationPath = format!("/nix/store/{base}.drv").parse().unwrap();
+    assert_eq!(path.basename().as_str(), format!("{base}.drv"));
+    for value in ["", "x\ty", "x\ry", " id", "id ", "a\u{0085}b"] {
+        let encoded = to_string(value).unwrap();
+        assert!(from_str::<InputId>(&encoded).is_err());
+        assert!(from_str::<SourceRef>(&encoded).is_err());
+    }
 }

@@ -1,9 +1,6 @@
 //! 样本使用一次性的测试密钥签名。回执原文有缩进和末尾换行，不能靠重编码核对摘要。
 //! 同一路径的两种压缩表示各有独立的路径清单绑定，生产清单只模拟层描述符。
-use crate::round::rejection::{read_error, receipt_failure};
-use nixcache_ghcr::error::oci_error;
 use std::sync::Arc;
-use time::Duration;
 
 use nixcache_core::{
     IndexEntry, PathOutcome, SnapshotId, UploadLedger,
@@ -11,11 +8,17 @@ use nixcache_core::{
     retention::ManagedArchive,
     timestamp::{self, seconds_z},
 };
-use nixcache_ghcr::{MockRouterTransport, RegistryCredentials};
+use nixcache_ghcr::{MockRouterTransport, RegistryCredentials, error::oci_error};
 use serde_json::{to_string, to_vec};
+use time::Duration;
 
 use super::*;
-use crate::{BuilderError, production::check_ledger_and_references, validation::ProductionError};
+use crate::{
+    BuilderError,
+    production::check_ledger_and_references,
+    round::rejection::{read_error, receipt_failure},
+    validation::ProductionError,
+};
 
 const RAW: &str = include_str!("receipt.json");
 const INDEX: &str = include_str!("manifest.json");
@@ -70,7 +73,7 @@ fn draft(at: UtcDateTime) -> PlanDraft {
             repo: REPO.parse().unwrap(),
             run: 7.try_into().unwrap(),
             attempt: attempt(1).into(),
-            input: "sample".into(),
+            input: "sample".parse().unwrap(),
             receipts: BTreeMap::from([(SYSTEM, FrozenReceipt::parse(attempt(1), body).unwrap())]),
             rejected: BTreeMap::new(),
         },
@@ -86,9 +89,11 @@ fn draft(at: UtcDateTime) -> PlanDraft {
 
 #[test]
 fn local_capture_writes_the_consumed_receipt_verbatim() {
-    use crate::sample::CaptureOutput;
     use std::fs;
+
     use tempfile::tempdir;
+
+    use crate::sample::CaptureOutput;
 
     let dir = tempdir().unwrap();
     let path = dir.path().join("receipt.json");
@@ -253,7 +258,7 @@ fn sources_require_disjoint_exact_partition_and_fresh_current_receipt() {
     assert!(check(round, at).is_err());
     assert!(round.receipts.remove(&SYSTEM).is_some());
     check(round, at).unwrap();
-    round.input.push_str("-other");
+    round.input = "sample-other".parse().unwrap();
     assert!(check(round, at).is_err());
 }
 

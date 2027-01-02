@@ -1,9 +1,11 @@
 //! 预热锁文件用独立密钥和已认证输入标识，跨尝试还原不能换用当前尝试。
-use super::{Context, Key, Purpose, Result, Run, artifact_error, open_context, seal, write_new};
-use error2::prelude::*;
-use nixcache_core::RunAttempt;
 use std::{fs, path::Path};
+
+use error2::prelude::*;
+use nixcache_core::{InputId, RunAttempt};
 use zeroize::Zeroizing;
+
+use super::{Context, Key, Purpose, Result, Run, artifact_error, open_context, seal, write_new};
 
 fn key(path: &Path) -> Result<Key> {
     let bytes = Zeroizing::new(fs::read(path).context(artifact_error::Io2)?);
@@ -26,7 +28,7 @@ fn key(path: &Path) -> Result<Key> {
 pub(crate) fn save(
     run: &Run<'_>,
     file: &Path,
-    identity: &str,
+    identity: &InputId,
     raw: &[u8],
     path: &Path,
 ) -> Result<()> {
@@ -38,7 +40,7 @@ pub(crate) fn save(
 pub(crate) fn restore(
     run: &Run<'_>,
     file: &Path,
-    identity: &str,
+    identity: &InputId,
     attempt: RunAttempt,
     path: &Path,
 ) -> Result<Zeroizing<Vec<u8>>> {

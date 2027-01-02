@@ -1,10 +1,10 @@
 //! 运行编号、尝试编号与执行者身份在回执、查询、重试之间不可互换。
 use std::{fmt, num::NonZeroU64, str::FromStr};
 
+use error2::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{TypeError, error::type_error};
-use error2::prelude::*;
 
 macro_rules! number {
     ($name:ident, $zero:ident, $invalid:ident) => {
@@ -114,6 +114,8 @@ macro_rules! identifier {
     };
 }
 
+identifier!(InputId, InvalidInputId2);
+identifier!(SourceRef, InvalidSourceRef2);
 identifier!(JobId, InvalidJobId2);
 identifier!(RunnerId, InvalidRunnerId2);
 

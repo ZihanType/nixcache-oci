@@ -88,9 +88,6 @@ impl PlanDocument {
             || BuildRound::from(draft.publisher) < round
             || draft.publisher > attempt
             || session.target.as_ref() != Some(&origin.repo)
-            || draft.source_ref.as_deref().is_some_and(|v| {
-                v.trim().is_empty() || v.trim() != v || v.contains(char::is_control)
-            })
         {
             return workflow_error::SnapshotOrigin2.fail();
         }

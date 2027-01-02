@@ -1,17 +1,13 @@
-use super::filter::NixPathInfoFields;
-use crate::error::NixCommand;
-use crate::error::builder_error;
-use crate::error::nix_exec_error;
-use error2::prelude::*;
-use nixcache_core::error::core_error;
-use nixcache_core::json::from_str;
-use nixcache_core::{StoreHash, StorePath, SystemArch};
-use serde::Deserialize;
 use std::{collections::BTreeMap, num::NonZeroU64};
+
+use error2::prelude::*;
+use nixcache_core::{StoreHash, StorePath, SystemArch, error::core_error, json::from_str};
+use serde::Deserialize;
 use tokio::process::Command;
 
+use super::filter::NixPathInfoFields;
 use crate::{
-    error::{BuilderError, NixExecError},
+    error::{BuilderError, NixCommand, NixExecError, builder_error, nix_exec_error},
     nix::{STORE_PATH_BATCH_SIZE, filter::NixPathInfoItem},
 };
 
@@ -210,7 +206,7 @@ pub fn parse_path_info_items_typed(json_str: &str) -> Result<Vec<NixPathInfoItem
                 .try_into()
                 .context(core_error::Type2)
                 .context(builder_error::Core2)?;
-            NixPathInfoItem::try_from(NixPathInfoFields {
+            Ok(NixPathInfoItem::from(NixPathInfoFields {
                 path,
                 nar_size,
                 nar_hash,
@@ -223,7 +219,7 @@ pub fn parse_path_info_items_typed(json_str: &str) -> Result<Vec<NixPathInfoItem
                     .context(builder_error::Core2)?,
                 deriver: item
                     .deriver
-                    .map(StorePath::try_from)
+                    .map(|path| path.parse())
                     .transpose()
                     .context(core_error::Type2)
                     .context(builder_error::Core2)?,
@@ -246,8 +242,7 @@ pub fn parse_path_info_items_typed(json_str: &str) -> Result<Vec<NixPathInfoItem
                     .transpose()
                     .context(core_error::Type2)
                     .context(builder_error::Core2)?,
-            })
-            .context(builder_error::Nix2)
+            }))
         })
         .collect()
 }
@@ -317,9 +312,10 @@ mod tests {
 
     #[test]
     fn full_cli_metadata_and_receipts_validate_optional_fields() {
-        use super::NixPathInfoItem;
         use nixcache_core::json::from_str;
         use serde_json::to_string;
+
+        use super::NixPathInfoItem;
 
         let raw = r#"{"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-example":{"narHash":"sha256:0111111111111111111111111111111111111111111111111111","narSize":1,"registrationTime":123,"extra":true}}"#;
         let mut item = parse_path_info_items_typed(raw).unwrap().pop().unwrap();

@@ -81,11 +81,6 @@ pub mod signature;
 pub mod timestamp;
 pub mod types;
 mod values;
-pub use values::{
-    Compression, ContentAddress, InputHash, NixHash, NixSignature, PublicKey, Repository,
-    ShardBlobDigest, ShardMerkleHash, SnapshotId, StoreBasename, StorePath, Timestamp,
-};
-
 pub use error::{
     CoreError, EntryError, IndexError, LedgerError, LimitTarget, NarInfoField, NarInfoParseError,
     ReceiptError, ShardError, TypeError, ValidationErrors,
@@ -95,13 +90,13 @@ pub use filter::{
     MatchReason, MatchReasons, Pattern, QueryReason, SelectionScope, SizeFilter, SizeRange, SortBy,
     SortOrder, TimeFilter, TimeRange, evaluate_cache_query, matches_pattern,
 };
-pub use identity::{BuildRound, JobId, OriginMetadata, RunAttempt, RunId, RunnerId};
+pub use identity::{
+    BuildRound, InputId, JobId, OriginMetadata, RunAttempt, RunId, RunnerId, SourceRef,
+};
 pub use lookup::{
     build_nar_lookup_map, extract_nar_basename, extract_store_hash, extract_store_hash_str,
 };
-pub use metadata::{
-    BuildIdentity, BuildIdentityFields, OfficialEvidence, OfficialEvidenceFields, SnapshotRetry,
-};
+pub use metadata::{BuildIdentity, OfficialEvidence, OfficialEvidenceFields, SnapshotRetry};
 pub use narinfo::NarInfo;
 pub use retention::{ExpiresAt, FrozenAt, UploadLedger, UploadLedgerDraft};
 pub use sharding::{
@@ -116,6 +111,11 @@ pub use types::{
     SCHEMA_VERSION_V10, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch,
     validate_store_path,
 };
+pub use values::{
+    Compression, ContentAddress, DerivationName, DerivationPath, InputHash, NixHash, NixSignature,
+    PublicKey, Repository, ShardBlobDigest, ShardMerkleHash, SnapshotId, StoreBasename, StorePath,
+    Timestamp,
+};
 
 /// 本机长度写入 64 位协议字段。编译时排除指针比目标字段宽的平台，
 /// 因此所有 usize 均可无损转换。反向和其他窄化转换仍须在调用处传错。
@@ -127,10 +127,9 @@ pub fn widen(length: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use crate::error::{core_error, nar_info_parse_error, type_error};
-    use error2::prelude::*;
     use std::collections::{HashMap, HashSet};
 
+    use error2::prelude::*;
     use sha2::{Digest, Sha256};
 
     use super::{
@@ -141,6 +140,7 @@ mod tests {
         fixtures::{fields, origin},
         matches_pattern, timestamp,
     };
+    use crate::error::{core_error, nar_info_parse_error, type_error};
 
     fn test_digest(label: &str) -> NarDigest {
         let digest = Sha256::digest(label.as_bytes());

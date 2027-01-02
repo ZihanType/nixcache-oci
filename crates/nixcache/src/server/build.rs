@@ -19,9 +19,8 @@ use std::{
 use error2::prelude::*;
 use futures_util::{Stream, StreamExt, stream::iter};
 use nixcache_core::{
-    PublicKey, Repository, StorePath, SystemArch, diagnostic,
-    json::from_slice,
-    metadata::{BuildIdentity, BuildIdentityFields},
+    DerivationPath, InputId, PublicKey, Repository, StorePath, SystemArch, diagnostic,
+    json::from_slice, metadata::BuildIdentity,
 };
 use nixcache_ghcr::{INDEX_TAG, OciClient, ReqwestTransport, roles::Upload};
 use serde::{Deserialize, Serialize};
@@ -172,7 +171,7 @@ fn build_identity(
     ctx: &Inputs,
     repo: &Repository,
     system: Option<SystemArch>,
-) -> Result<(BuildIdentity, SystemArch, String), ProxyError> {
+) -> Result<(BuildIdentity, SystemArch, InputId), ProxyError> {
     let input = ctx
         .input()
         .context(proxy_error::Cli2)?
@@ -186,9 +185,9 @@ fn build_identity(
             .build()
             .context(proxy_error::Build2));
     }
-    let identity = BuildIdentity::try_from(BuildIdentityFields {
+    let identity = BuildIdentity {
         repo: repo.clone(),
-        input_hash: BuildIdentity::input_hash(input.as_bytes()),
+        input_hash: BuildIdentity::input_hash(input.as_str().as_bytes()),
         run_id: ctx
             .run_id
             .context(build_error::MissingIdentity2)
@@ -198,14 +197,13 @@ fn build_identity(
             .context(build_error::MissingIdentity2)
             .context(proxy_error::Build2)?,
         source_ref: ctx.source_ref().context(proxy_error::Cli2)?,
-    })
-    .context(proxy_error::Core2)?;
+    };
     Ok((identity, system, input))
 }
 
 pub(super) struct Prepared {
     identity: BuildIdentity,
-    input: String,
+    input: InputId,
     system: SystemArch,
     graph: Graph,
     traversal_ms: u128,
@@ -447,7 +445,7 @@ pub(super) async fn start(
 }
 
 struct Notification {
-    drv: StorePath,
+    drv: DerivationPath,
     output: StorePath,
     observed_at_ms: u128,
 }
@@ -510,8 +508,7 @@ async fn receive(
         if n < data.len()
             && let Ok(message) = str::from_utf8(&data[..n])
             && let Some((drv, output)) = message.split_once(' ')
-            && let Ok(drv) = StorePath::parse(drv)
-            && drv.ends_with(".drv")
+            && let Ok(drv) = drv.parse::<DerivationPath>()
             && let Ok(output) = StorePath::parse(output)
         {
             let notification = Notification {
@@ -736,7 +733,7 @@ mod tests {
             covered: true,
             official: false,
             in_graph: true,
-            item: NixPathInfoItem::try_from(NixPathInfoFields {
+            item: NixPathInfoItem::from(NixPathInfoFields {
                 path: store_path(path),
                 nar_hash: format!("sha256:{}", "0".repeat(52)).parse().unwrap(),
                 nar_size: 1.try_into().unwrap(),
@@ -745,8 +742,7 @@ mod tests {
                 registration_time: None,
                 signatures: Vec::new(),
                 references: Vec::new(),
-            })
-            .unwrap(),
+            }),
         }
     }
 
@@ -764,7 +760,7 @@ mod tests {
             notify
                 .send(Notification {
                     output: store_path("new"),
-                    drv: store_path("example.drv"),
+                    drv: store_path("example.drv").try_into().unwrap(),
                     observed_at_ms: 1,
                 })
                 .await

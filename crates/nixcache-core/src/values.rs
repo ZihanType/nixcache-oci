@@ -1,6 +1,4 @@
 //! 外部文本只在这里转成业务值。序列化保留原本参与 Nix 签名、时间关联或分片摘要的字节。
-use crate::error::type_error;
-use error2::prelude::*;
 use std::{
     borrow::Borrow,
     ffi::OsStr,
@@ -12,11 +10,14 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use error2::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use sha2::{Digest, Sha256};
 use time::UtcDateTime;
 
-use crate::{NarDigest, StoreHash, TypeError, signature::parse_nix32, timestamp};
+use crate::{
+    NarDigest, StoreHash, TypeError, error::type_error, signature::parse_nix32, timestamp,
+};
 
 macro_rules! text_value {
     ($name:ident) => {
@@ -24,24 +25,28 @@ macro_rules! text_value {
             pub fn as_str(&self) -> &str {
                 &self.text
             }
+
             pub fn parse(value: &str) -> Result<Self, TypeError> {
                 Self::try_from(value.to_owned()).attach()
             }
         }
         impl TryFrom<&str> for $name {
             type Error = TypeError;
+
             fn try_from(value: &str) -> Result<Self, TypeError> {
                 Self::parse(value).attach()
             }
         }
         impl FromStr for $name {
             type Err = TypeError;
+
             fn from_str(value: &str) -> Result<Self, TypeError> {
                 Self::parse(value).attach()
             }
         }
         impl Deref for $name {
             type Target = str;
+
             fn deref(&self) -> &str {
                 self.as_str()
             }
@@ -92,6 +97,7 @@ text_value!(StoreBasename);
 
 impl TryFrom<String> for StoreBasename {
     type Error = TypeError;
+
     fn try_from(text: String) -> Result<Self, TypeError> {
         let Some((hash, name)) = text.split_once('-') else {
             return type_error::InvalidStorePathFormat2 { raw: text }.fail();
@@ -115,12 +121,15 @@ impl StoreBasename {
     pub fn from_reference(text: &str) -> Result<Self, TypeError> {
         Self::parse(text.strip_prefix(STORE).unwrap_or(text)).attach()
     }
+
     pub fn hash(&self) -> &StoreHash {
         &self.hash
     }
+
     pub fn name(&self) -> &str {
         self.text.split_once('-').expect("已解析的路径基名").1
     }
+
     pub fn to_path(&self) -> StorePath {
         StorePath {
             text: format!("{STORE}{self}"),
@@ -140,6 +149,7 @@ text_value!(StorePath);
 
 impl TryFrom<String> for StorePath {
     type Error = TypeError;
+
     fn try_from(text: String) -> Result<Self, TypeError> {
         let Some(value) = text.strip_prefix(STORE) else {
             return type_error::InvalidStorePathFormat2 { raw: text }.fail();
@@ -153,11 +163,94 @@ impl StorePath {
     pub fn hash(&self) -> &StoreHash {
         self.basename.hash()
     }
+
     pub fn basename(&self) -> &StoreBasename {
         &self.basename
     }
+
     pub fn name(&self) -> &str {
         self.basename.name()
+    }
+}
+
+// 仅在需要派生的角色收紧文件名，普通 Store 路径仍允许非派生产物。
+#[must_use]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct DerivationName {
+    text: String,
+}
+text_value!(DerivationName);
+impl TryFrom<String> for DerivationName {
+    type Error = TypeError;
+
+    fn try_from(value: String) -> Result<Self, TypeError> {
+        Self::try_from(StoreBasename::try_from(value).attach()?).attach()
+    }
+}
+impl TryFrom<StoreBasename> for DerivationName {
+    type Error = TypeError;
+
+    fn try_from(name: StoreBasename) -> Result<Self, TypeError> {
+        if !name.ends_with(".drv") {
+            return type_error::InvalidDeriver2 { value: name.text }.fail();
+        }
+        Ok(Self { text: name.text })
+    }
+}
+impl DerivationName {
+    pub fn from_reference(value: &str) -> Result<Self, TypeError> {
+        Self::try_from(StoreBasename::from_reference(value).attach()?).attach()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(try_from = "StorePath")]
+#[must_use]
+pub struct DerivationPath(StorePath);
+
+impl TryFrom<StorePath> for DerivationPath {
+    type Error = TypeError;
+
+    fn try_from(path: StorePath) -> Result<Self, TypeError> {
+        if !path.ends_with(".drv") {
+            return type_error::InvalidDeriver2 { value: path.text }.fail();
+        }
+        Ok(Self(path))
+    }
+}
+impl FromStr for DerivationPath {
+    type Err = TypeError;
+
+    fn from_str(value: &str) -> Result<Self, TypeError> {
+        Self::try_from(StorePath::parse(value).attach()?).attach()
+    }
+}
+impl DerivationPath {
+    pub fn basename(&self) -> DerivationName {
+        DerivationName {
+            text: self.0.basename.text.clone(),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        self.0.name()
+    }
+}
+impl Deref for DerivationPath {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+impl AsRef<OsStr> for DerivationPath {
+    fn as_ref(&self) -> &OsStr {
+        self.0.as_ref()
+    }
+}
+impl fmt::Display for DerivationPath {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.0.fmt(f)
     }
 }
 
@@ -208,6 +301,7 @@ text_value!(NixHash);
 
 impl TryFrom<String> for NixHash {
     type Error = TypeError;
+
     fn try_from(text: String) -> Result<Self, TypeError> {
         let nix32 = parse_nix32(&text).attach()?;
         Ok(Self { text, nix32 })
@@ -241,12 +335,14 @@ macro_rules! signed_text {
             pub fn name(&self) -> &str {
                 self.text.split_once(':').expect("已解析的 Nix 密钥名").0
             }
+
             pub fn decoded(&self) -> &[u8; $length] {
                 &self.decoded
             }
         }
         impl TryFrom<String> for $name {
             type Error = TypeError;
+
             fn try_from(text: String) -> Result<Self, TypeError> {
                 let (name, payload) = text.split_once(':').context(type_error::$error)?;
                 if name.is_empty()
@@ -290,6 +386,7 @@ text_value!(Repository);
 
 impl TryFrom<String> for Repository {
     type Error = TypeError;
+
     fn try_from(text: String) -> Result<Self, TypeError> {
         if let Some((owner, name)) = text.split_once('/')
             && !owner.is_empty()
@@ -321,6 +418,7 @@ text_value!(Timestamp);
 
 impl TryFrom<String> for Timestamp {
     type Error = TypeError;
+
     fn try_from(text: String) -> Result<Self, TypeError> {
         match timestamp::parse(&text) {
             Some(utc) => Ok(Self { utc, text }),
@@ -333,9 +431,11 @@ impl Timestamp {
     pub fn utc(&self) -> UtcDateTime {
         self.utc
     }
+
     pub fn precise(at: UtcDateTime) -> Result<Self, TypeError> {
         Self::try_from(timestamp::precise_offset(at)).attach()
     }
+
     pub fn seconds(at: UtcDateTime) -> Result<Self, TypeError> {
         Self::try_from(timestamp::seconds_z(at)).attach()
     }
@@ -360,6 +460,7 @@ macro_rules! hex_id {
         }
         impl TryFrom<String> for $name {
             type Error = TypeError;
+
             fn try_from(text: String) -> Result<Self, TypeError> {
                 // 快照和构建输入分别以 SHA-256 的 64 位小写十六进制文本标识。
                 if text.len() != 64
@@ -387,6 +488,7 @@ text_value!(ContentAddress);
 
 impl TryFrom<String> for ContentAddress {
     type Error = TypeError;
+
     fn try_from(text: String) -> Result<Self, TypeError> {
         // CA 为外部 Nix 协议的单个标记。保持原文，不推断它未声明的归档属性。
         if text.is_empty() || text.contains(char::is_control) || text.contains(char::is_whitespace)
@@ -432,6 +534,7 @@ impl Compression {
 
 impl Deref for Compression {
     type Target = str;
+
     fn deref(&self) -> &str {
         match self {
             Self::Xz => "xz",
@@ -461,6 +564,7 @@ macro_rules! digest_value {
         text_value!($name);
         impl TryFrom<String> for $name {
             type Error = TypeError;
+
             fn try_from(text: String) -> Result<Self, TypeError> {
                 let digest = NarDigest::parse(&text)?;
                 // v10 分片描述符只接受小写摘要，避免校验过的字节与落盘不符。

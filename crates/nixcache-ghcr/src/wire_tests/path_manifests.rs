@@ -49,7 +49,7 @@ async fn sample(
     let digest = oci.blobs().push_bytes(compressed).await.unwrap();
     let mut entry = IndexEntry::try_from(IndexEntryFields {
         name: "sample".into(),
-        narinfo_meta: NarInfoMeta::try_from(NarInfoFields {
+        narinfo_meta: NarInfoMeta::from(NarInfoFields {
             store_path: format!("/nix/store/{HASH}-sample").parse().unwrap(),
             nar_basename: format!("{HASH}.nar.zst").parse().unwrap(),
             compression: Some(Compression::Zstd),
@@ -62,8 +62,7 @@ async fn sample(
             ca: None,
             deriver: None,
             signatures: vec![],
-        })
-        .unwrap(),
+        }),
         nar_digest: NarDigest::parse(digest.as_str()).unwrap(),
         nar_size: (widen(raw.len())).try_into().unwrap(),
         added: "2026-12-01T00:00:00Z".parse().unwrap(),

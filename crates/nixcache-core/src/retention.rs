@@ -1,20 +1,18 @@
 // 上传时间与内容分片分开记录；仅成功发布刷新，GC 不依赖永久保留根。
-use crate::error::core_error;
-use crate::error::ledger_error;
-use error2::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     num::{NonZeroU32, NonZeroU64},
     ops::Deref,
 };
 
+use error2::prelude::*;
 use serde::{Deserialize, Serialize};
 use time::{SignedDuration, UtcDateTime};
 
 use crate::{
     BuildRound, CoreError, IndexEntry, LedgerError, NarDigest, NixHash, NixSignature, Repository,
     RunAttempt, RunId, SnapshotId, SnapshotRetry, StoreHash, StorePath, Timestamp,
-    error::checked,
+    error::{checked, core_error, ledger_error},
     maps::{unique_set, unique_tree},
     metadata::OfficialEvidence,
     signature::fingerprint,
@@ -38,6 +36,7 @@ pub struct ArchiveFields {
 
 impl Deref for ManagedArchive {
     type Target = ArchiveFields;
+
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -45,6 +44,7 @@ impl Deref for ManagedArchive {
 
 impl TryFrom<ArchiveFields> for ManagedArchive {
     type Error = CoreError;
+
     fn try_from(fields: ArchiveFields) -> Result<Self, Self::Error> {
         Ok(Self(fields))
     }
@@ -84,6 +84,7 @@ struct FingerprintWire {
 
 impl TryFrom<FingerprintWire> for SignedFingerprint {
     type Error = CoreError;
+
     fn try_from(input: FingerprintWire) -> Result<Self, CoreError> {
         let bad = || invalid(ledger_error::Fingerprint2.build());
         let mut parts = input.fingerprint.split(';');
@@ -116,12 +117,15 @@ impl SignedFingerprint {
         .try_into()
         .attach()
     }
+
     pub fn path(&self) -> &StorePath {
         &self.path
     }
+
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
+
     pub fn signature(&self) -> &NixSignature {
         &self.signature
     }
@@ -145,6 +149,7 @@ pub struct FrozenAt(UtcDateTime);
 
 impl TryFrom<i64> for FrozenAt {
     type Error = CoreError;
+
     fn try_from(value: i64) -> Result<Self, CoreError> {
         UtcDateTime::from_unix_timestamp(value)
             .map(Self)
@@ -160,6 +165,7 @@ impl FrozenAt {
     pub fn get(self) -> i64 {
         self.0.unix_timestamp()
     }
+
     pub fn utc(self) -> UtcDateTime {
         self.0
     }
@@ -178,12 +184,14 @@ impl ExpiresAt {
             .map(Self)
             .ok_or_else(|| invalid(ledger_error::InvalidExpiry2.build()))
     }
+
     pub fn utc(self) -> UtcDateTime {
         self.0
     }
 }
 impl TryFrom<i64> for ExpiresAt {
     type Error = CoreError;
+
     fn try_from(value: i64) -> Result<Self, CoreError> {
         UtcDateTime::from_unix_timestamp(value)
             .map(Self)
@@ -229,18 +237,23 @@ impl RetryOrigin {
             expires_at,
         })
     }
+
     pub(crate) fn run(self) -> RunId {
         self.run
     }
+
     pub(crate) fn round(self) -> BuildRound {
         self.round
     }
+
     pub(crate) fn attempt(self) -> RunAttempt {
         self.attempt
     }
+
     pub(crate) fn expires_at(self) -> ExpiresAt {
         self.expires_at
     }
+
     pub(crate) fn frozen_at(self) -> FrozenAt {
         self.frozen_at
     }
@@ -268,6 +281,7 @@ struct RetryWire {
 
 impl TryFrom<RetryWire> for Retry {
     type Error = CoreError;
+
     fn try_from(wire: RetryWire) -> Result<Self, CoreError> {
         Ok(Self {
             origin: RetryOrigin::try_new(
@@ -316,16 +330,20 @@ impl Retry {
             claimed: false,
         })
     }
+
     pub fn claimed(&self) -> bool {
         self.claimed
     }
+
     pub fn claim(mut self) -> Self {
         self.claimed = true;
         self
     }
+
     pub fn snapshot(&self) -> SnapshotRetry {
         SnapshotRetry(self.origin)
     }
+
     pub fn active(&self, now: UtcDateTime) -> bool {
         self.snapshot().active(now)
     }
@@ -337,6 +355,7 @@ pub struct UploadLedger(UploadLedgerDraft);
 
 impl Deref for UploadLedger {
     type Target = UploadLedgerDraft;
+
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -344,6 +363,7 @@ impl Deref for UploadLedger {
 
 impl TryFrom<UploadLedgerDraft> for UploadLedger {
     type Error = CoreError;
+
     fn try_from(draft: UploadLedgerDraft) -> Result<Self, Self::Error> {
         draft.validate().attach()?;
         Ok(Self(draft))
@@ -826,7 +846,7 @@ mod tests {
                 ),
                 name: format!("pkg-{id}"),
                 system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta::try_from(NarInfoFields {
+                narinfo_meta: NarInfoMeta::from(NarInfoFields {
                     file_size:Some(50.try_into().unwrap()),
                     references: refs.iter().map(|value|format!("{}-pkg-{value}",hash(*value)).parse().unwrap()).collect(),
                     ..NarInfoFields::new(
@@ -834,8 +854,7 @@ mod tests {
                         format!("pkg-{id}.nar").parse().unwrap(),
                         format!("sha256:{body:064x}").parse().unwrap()
                     )
-                })
-                .unwrap(),
+                }),
                 nar_digest: NarDigest::new_sha256(&format!("{body:064x}")).unwrap(),
                 nar_size: 100.try_into().unwrap(),
                 added: "2020-01-01T00:00:00Z".parse().unwrap(),

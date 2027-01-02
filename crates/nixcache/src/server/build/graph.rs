@@ -1,19 +1,16 @@
 //! 从明确登记的派生沿输入边追溯到构建工具、源码和中间产物。
 //! 同派生的其他静态输出仅保留为收尾候选，不参与后台授权或决定捕获起点。
-use crate::server::error::build_error;
-use crate::server::error::proxy_error;
-use error2::prelude::*;
-use nixcache_core::diagnostic;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt::{self, Formatter},
     path::Path,
 };
 
+use error2::prelude::*;
 use futures_util::future::join_all;
-use nixcache_core::json::from_slice;
 use nixcache_core::{
-    Repository, RunAttempt, RunId, StoreBasename, StorePath, SystemArch, metadata::BuildIdentity,
+    DerivationPath, InputId, Repository, RunAttempt, RunId, StoreBasename, StorePath, SystemArch,
+    diagnostic, json::from_slice, metadata::BuildIdentity,
 };
 use serde::{
     Deserialize, Deserializer,
@@ -22,14 +19,18 @@ use serde::{
 use tokio::{fs::read, process::Command};
 
 use super::{Failures, ProxyError, checked};
-use crate::{nix::STORE_PATH_BATCH_SIZE, receipt::PartialBuild};
+use crate::{
+    nix::STORE_PATH_BATCH_SIZE,
+    receipt::PartialBuild,
+    server::error::{build_error, proxy_error},
+};
 
 // 登记方把 nix build --dry-run --json 的数组直接嵌入计划。预演和实际构建
 // 都只投影 Nix 返回的派生及输出，时间等扩展字段不参与授权。
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Target {
-    drv_path: StorePath,
+    drv_path: DerivationPath,
     outputs: HashMap<String, Option<StorePath>>,
 }
 
@@ -42,7 +43,7 @@ struct RawPlan {
     run_id: RunId,
     #[serde(deserialize_with = "run_attempt")]
     run_attempt: RunAttempt,
-    input_id: String,
+    input_id: InputId,
     targets: Vec<Target>,
 }
 
@@ -92,7 +93,7 @@ struct Selected {
 }
 
 pub(super) struct Graph {
-    graph: HashMap<StorePath, Selected>,
+    graph: HashMap<DerivationPath, Selected>,
     existing: HashSet<StorePath>,
     authorized: HashSet<StorePath>,
     targets: Vec<Target>,
@@ -104,7 +105,7 @@ enum Report {
     Complete(Vec<Target>),
     Failed {
         #[serde(rename = "failedBuild")]
-        derivations: Vec<StorePath>,
+        derivations: Vec<DerivationPath>,
     },
 }
 
@@ -202,7 +203,7 @@ fn full_path(path: &str) -> Result<StorePath, ProxyError> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Preview {
-    drv_path: StorePath,
+    drv_path: DerivationPath,
     #[serde(deserialize_with = "single_output")]
     outputs: (String, Option<StorePath>),
 }
@@ -232,7 +233,7 @@ fn single_output<'de, D: Deserializer<'de>>(
     deserializer.deserialize_map(Single)
 }
 
-type Selector<'a> = (&'a StorePath, &'a str);
+type Selector<'a> = (&'a DerivationPath, &'a str);
 
 // 每个参数包含 '^' 和结尾的 NUL。另为命令行固定参数和继承的环境留足空间。
 const PREVIEW_BYTES: usize = 64 << 10;
@@ -274,7 +275,7 @@ fn preview_batches<'a>(
 
 async fn preview(
     batch: &[Selector<'_>],
-) -> Result<HashMap<(StorePath, String), StorePath>, ProxyError> {
+) -> Result<HashMap<(DerivationPath, String), StorePath>, ProxyError> {
     let result = checked(
         Command::new("nix")
             .args(["build", "--offline", "--dry-run", "--json", "--no-link"])
@@ -311,7 +312,7 @@ async fn preview(
 // 每个选择器仍单独指定派生及输出名，避免合并为整项派生时扩大授权。
 async fn resolve(
     selectors: &[Selector<'_>],
-) -> Result<HashMap<(StorePath, String), StorePath>, ProxyError> {
+) -> Result<HashMap<(DerivationPath, String), StorePath>, ProxyError> {
     let mut resolved = HashMap::new();
     // 两个独立进程并行，同组全部退出且逐批验完后才准许发起下一组。
     for pair in preview_batches(selectors).attach()?.chunks(2) {
@@ -337,7 +338,7 @@ impl Plan {
         targets: &Path,
         identity: &BuildIdentity,
         system: SystemArch,
-        input: &str,
+        input: &InputId,
         checksum: Option<&Path>,
     ) -> Result<Self, ProxyError> {
         let bytes = read(targets).await.context(proxy_error::Io2)?;
@@ -352,9 +353,9 @@ impl Plan {
         }
         let plan: RawPlan = from_slice(&bytes).context(proxy_error::Json2)?;
         if identity.repo != plan.repo
-            || BuildIdentity::input_hash(plan.input_id.as_bytes()) != identity.input_hash
+            || BuildIdentity::input_hash(plan.input_id.as_str().as_bytes()) != identity.input_hash
             || system != plan.system
-            || input != plan.input_id
+            || input != &plan.input_id
             || identity.run_id != plan.run_id
             || identity.run_attempt != plan.run_attempt
         {
@@ -365,8 +366,7 @@ impl Plan {
         let targets = &plan.targets;
         if targets.is_empty()
             || targets.iter().any(|t| {
-                !t.drv_path.ends_with(".drv")
-                    || t.outputs.is_empty()
+                t.outputs.is_empty()
                     || t.outputs.keys().any(|name| {
                         name.is_empty()
                             || !name
@@ -403,7 +403,7 @@ impl Plan {
         #[derive(serde::Serialize)]
         struct Failed<'a> {
             #[serde(rename = "failedBuild")]
-            derivations: BTreeSet<&'a StorePath>,
+            derivations: BTreeSet<&'a DerivationPath>,
         }
         use serde_json::to_vec;
         to_vec(&Failed {
@@ -418,7 +418,7 @@ impl Graph {
         targets: &Path,
         identity: &BuildIdentity,
         system: SystemArch,
-        input: &str,
+        input: &InputId,
         checksum: Option<&Path>,
     ) -> Result<Self, ProxyError> {
         let mut targets = Plan::read(targets, identity, system, input, checksum)
@@ -461,7 +461,7 @@ impl Graph {
             .await
             .attach()?;
         // 只查询登记图中已有的路径。旧输出允许本机复用，但不能靠重放通知变成本轮新构建。
-        let mut graph: HashMap<StorePath, Selected> = HashMap::new();
+        let mut graph: HashMap<DerivationPath, Selected> = HashMap::new();
         let mut pending = targets.clone();
         while let Some(target) = pending.pop() {
             let drv = derivations
@@ -471,7 +471,8 @@ impl Graph {
             if !graph.contains_key(&target.drv_path) {
                 for (name, input) in &drv.inputs.drvs {
                     pending.push(Target {
-                        drv_path: full_path(name).attach()?,
+                        drv_path: DerivationPath::try_from(full_path(name).attach()?)
+                            .context(proxy_error::Input2)?,
                         outputs: input.outputs.iter().map(|o| (o.clone(), None)).collect(),
                     });
                 }
@@ -660,7 +661,7 @@ impl Graph {
     /// `None` 表示通知不对应新建的登记输出，不允许由此扩展捕获范围。
     pub(super) fn sources_for(
         &self,
-        drv: &StorePath,
+        drv: &DerivationPath,
         output: &StorePath,
     ) -> Option<&HashSet<StorePath>> {
         if self.existing.contains(output) {
@@ -708,8 +709,9 @@ mod tests {
 
     #[test]
     fn plans_reject_extra_fields_and_external_reports_still_check_full_paths() {
-        use super::{RawPlan, Report, Target};
         use nixcache_core::json::from_str;
+
+        use super::{RawPlan, Report, Target};
         let target = r#"{"drvPath":"/nix/store/00000000000000000000000000000000-example.drv","outputs":{"out":"/nix/store/11111111111111111111111111111111-example"}}"#;
         let parsed = from_str::<Target>(target).unwrap();
         assert_eq!(parsed.drv_path.name(), "example.drv");

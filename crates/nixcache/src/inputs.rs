@@ -1,10 +1,10 @@
 //! 工作流适配器提供的运行信息、信任根和本次命令的观测选项。
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, path::PathBuf, str::FromStr};
 
 use clap::Args;
 use error2::prelude::*;
 pub use nixcache_core::PublicKey;
-use nixcache_core::{JobId, Repository, RunAttempt, RunId};
+use nixcache_core::{InputId, JobId, Repository, RunAttempt, RunId, SourceRef, TypeError};
 use nixcache_ghcr::GhcrConfig;
 
 use crate::{
@@ -128,16 +128,16 @@ impl Inputs {
         Ok(())
     }
 
-    pub(crate) fn input(&self) -> Result<Option<String>, CliError> {
+    pub(crate) fn input(&self) -> Result<Option<InputId>, CliError> {
         read_field(&self.input_id_file).attach()
     }
 
-    pub(crate) fn source_ref(&self) -> Result<Option<String>, CliError> {
+    pub(crate) fn source_ref(&self) -> Result<Option<SourceRef>, CliError> {
         read_field(&self.source_ref_file).attach()
     }
 }
 
-fn read_field(path: &Option<PathBuf>) -> Result<Option<String>, CliError> {
+fn read_field<T: FromStr<Err = TypeError>>(path: &Option<PathBuf>) -> Result<Option<T>, CliError> {
     path.as_ref()
         .map(|path| {
             let text = fs::read_to_string(path).context(cli_error::Io2)?;
@@ -148,7 +148,7 @@ fn read_field(path: &Option<PathBuf>) -> Result<Option<String>, CliError> {
             if field.contains(['\n', '\r']) {
                 return cli_error::MultilineRunField2.fail();
             }
-            Ok(field.to_owned())
+            field.parse().context(cli_error::RunField2)
         })
         .transpose()
 }
@@ -167,14 +167,22 @@ mod tests {
     fn run_field_distinguishes_missing_unreadable_empty_and_multiline() {
         let dir = tempdir().unwrap();
         let file = dir.path().join("input");
-        let read = || read_field(&Some(file.clone()));
-        assert!(read_field(&None).unwrap().is_none());
+        let read = || read_field::<InputId>(&Some(file.clone()));
+        assert!(read_field::<InputId>(&None).unwrap().is_none());
         assert!(matches!(read(), Err(CliError::Io { .. })));
         fs::write(&file, "  \n").unwrap();
         assert!(matches!(read(), Err(CliError::EmptyRunField { .. })));
         fs::write(&file, "one\ntwo").unwrap();
         assert!(matches!(read(), Err(CliError::MultilineRunField { .. })));
         fs::write(&file, "one\n").unwrap();
-        assert_eq!(read().unwrap().as_deref(), Some("one"));
+        assert_eq!(read().unwrap().unwrap().as_str(), "one");
+        fs::write(&file, " 版本 1\n").unwrap();
+        assert_eq!(read().unwrap().unwrap().as_str(), "版本 1");
+        fs::write(&file, "版本\t1").unwrap();
+        assert!(matches!(read(), Err(CliError::RunField { .. })));
+        assert!(matches!(
+            read_field::<SourceRef>(&Some(file)),
+            Err(CliError::RunField { .. })
+        ));
     }
 }

@@ -1,11 +1,3 @@
-use crate::error::core_error;
-use crate::error::entry_error;
-use crate::error::index_error;
-use crate::error::receipt_error;
-use crate::error::shard_error;
-use crate::error::type_error;
-use crate::widen;
-use error2::prelude::*;
 use std::{
     borrow::Borrow,
     collections::{HashMap, HashSet},
@@ -15,20 +7,25 @@ use std::{
     str::FromStr,
 };
 
+use error2::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeError};
 use strum::{EnumIter, IntoEnumIterator, VariantArray};
 use time::UtcDateTime;
 
 use crate::{
-    Compression, ContentAddress, EntryError, IndexError, NixHash, NixSignature, OriginMetadata,
-    PublicKey, ReceiptError, Repository, ShardBlobDigest, ShardError, ShardId, ShardMerkleHash,
-    StoreBasename, StorePath, Timestamp,
-    error::{CoreError, LimitTarget, TypeError, checked},
+    Compression, ContentAddress, DerivationName, EntryError, IndexError, NixHash, NixSignature,
+    OriginMetadata, PublicKey, ReceiptError, Repository, ShardBlobDigest, ShardError, ShardId,
+    ShardMerkleHash, StoreBasename, StorePath, Timestamp,
+    error::{
+        CoreError, LimitTarget, TypeError, checked, core_error, entry_error, index_error,
+        receipt_error, shard_error, type_error,
+    },
     maps::unique_hash,
     sharding::{
         calculate_shard_id, compute_merkle_root, compute_shard_merkle_hash, shard_id_to_prefix,
     },
     signature::fingerprint,
+    widen,
 };
 
 // 只提供字段的不可变借用。构造、反序列化和受控修改均须通过相同的约束。
@@ -538,7 +535,7 @@ pub struct NarInfoFields {
     pub file_size: Option<NonZeroU64>,
     pub nar_hash: NixHash,
     pub references: Vec<StoreBasename>,
-    pub deriver: Option<StoreBasename>,
+    pub deriver: Option<DerivationName>,
     pub signatures: Vec<NixSignature>,
     pub ca: Option<ContentAddress>,
 }
@@ -562,37 +559,15 @@ impl NarInfoFields {
             ca: None,
         }
     }
-
-    fn validate(&self) -> Result<(), CoreError> {
-        let mut errors = Vec::new();
-        if let Some(deriver) = &self.deriver
-            && !deriver.ends_with(".drv")
-        {
-            errors.push(
-                entry_error::Deriver2 {
-                    value: deriver.clone(),
-                }
-                .build()
-                .context(core_error::InvalidEntry2),
-            );
-        }
-        checked(errors).attach()
-    }
 }
 
-impl TryFrom<NarInfoFields> for NarInfoMeta {
-    type Error = CoreError;
-    fn try_from(fields: NarInfoFields) -> Result<Self, CoreError> {
-        fields.validate().attach()?;
-        Ok(Self(fields))
+impl From<NarInfoFields> for NarInfoMeta {
+    fn from(fields: NarInfoFields) -> Self {
+        Self(fields)
     }
 }
 
 impl NarInfoMeta {
-    pub fn validate_structure(&self) -> Result<(), CoreError> {
-        self.0.validate().attach()
-    }
-
     pub fn store_hash(&self) -> &StoreHash {
         self.store_path.hash()
     }
@@ -671,7 +646,7 @@ impl<'de> Deserialize<'de> for NarInfoMeta {
         D: Deserializer<'de>,
     {
         let wire = NarInfoMetaWire::deserialize(deserializer)?;
-        Self::try_from(NarInfoFields {
+        Ok(Self(NarInfoFields {
             store_path: wire.store_path,
             nar_basename: wire.nar_basename,
             compression: wire
@@ -693,13 +668,12 @@ impl<'de> Deserialize<'de> for NarInfoMeta {
             deriver: wire
                 .deriver
                 .as_deref()
-                .map(StoreBasename::from_reference)
+                .map(DerivationName::from_reference)
                 .transpose()
                 .map_err(DeError::custom)?,
             signatures: wire.signatures,
             ca: wire.ca,
-        })
-        .map_err(DeError::custom)
+        }))
     }
 }
 
@@ -769,6 +743,7 @@ pub struct IndexEntryFields {
 
 impl TryFrom<IndexEntryFields> for IndexEntry {
     type Error = CoreError;
+
     fn try_from(fields: IndexEntryFields) -> Result<Self, Self::Error> {
         let entry = Self(fields);
         entry.validate_structure().attach()?;

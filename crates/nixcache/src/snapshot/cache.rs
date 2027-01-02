@@ -1,6 +1,4 @@
 //! 只给本次验收的 Nix 子进程提供授权路径。这个回环服务没有生产索引、刷新或透传入口。
-use crate::workflow::workflow_error;
-use error2::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt, io,
@@ -12,7 +10,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Stats, WorkflowError};
 use axum::{
     Router,
     body::Body,
@@ -23,6 +20,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use error2::prelude::*;
 use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use nixcache_core::{
     NarDigest, NarInfo, NarInfoMeta, PublicKey, StoreHash, error::core_error, signature::nix32,
@@ -35,8 +33,10 @@ use tempfile::{TempDir, tempdir};
 use tokio::{fs::File, io::AsyncWriteExt, net::TcpListener, sync::OnceCell};
 use tokio_util::io::ReaderStream;
 
-use super::{Result as SnapshotResult, checks::DownloadFailure};
-use crate::{nix::official, round::VERIFY_CONCURRENCY, verification::verify};
+use super::{Result as SnapshotResult, Stats, WorkflowError, checks::DownloadFailure};
+use crate::{
+    nix::official, round::VERIFY_CONCURRENCY, verification::verify, workflow::workflow_error,
+};
 
 fn http() -> SnapshotResult<Client> {
     // 只连接官方来源，停滞 30 秒按临时读取失败处理。
@@ -444,7 +444,7 @@ fn create(
             .parse()
             .context(core_error::Type2)
             .context(workflow_error::Core2)?;
-        let local = NarInfoMeta::try_from(fields).context(workflow_error::Core2)?;
+        let local = NarInfoMeta::from(fields);
         cache
             .info
             .insert(format!("{hash}.narinfo"), local.render(info.nar_size));

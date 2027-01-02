@@ -1,6 +1,6 @@
-use error2::prelude::*;
 use std::{io, net::AddrParseError};
 
+use error2::prelude::*;
 use nixcache_core::TypeError;
 use nixcache_ghcr::{CredentialsError, OciError};
 
@@ -26,6 +26,8 @@ pub enum CliError {
     MissingKey { backtrace: Backtrace },
     #[error2(display("--public-key 需要带名称的 Nix Ed25519 公钥"))]
     InvalidKey { backtrace: Backtrace },
+    #[error2(display("无效的构建信息 {source}"))]
+    RunField { source: TypeError },
     #[error2(display("运行信息文件不能为空"))]
     EmptyRunField { backtrace: Backtrace },
     #[error2(display("运行信息文件只能包含单行输入"))]

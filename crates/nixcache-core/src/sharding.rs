@@ -1,17 +1,14 @@
-use crate::error::core_error;
-use crate::error::shard_error;
-use crate::error::type_error;
-use crate::widen;
-use error2::prelude::*;
-use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt, fmt::Write};
 
+use error2::prelude::*;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
     ShardMerkleHash,
-    error::{CoreError, TypeError},
+    error::{CoreError, TypeError, core_error, shard_error, type_error},
     types::{IndexEntry, NUM_SHARDS, ShardDescriptor, StoreHash},
+    widen,
 };
 
 /// Nix RFC 4648 变体 Base32 编码字符集 (长度 32)
@@ -63,6 +60,7 @@ impl ShardId {
     pub fn get(self) -> u16 {
         self.0
     }
+
     pub fn all() -> impl Iterator<Item = Self> {
         (0..u16::try_from(NUM_SHARDS).expect("v10 固定 32 个分片")).map(Self)
     }
@@ -70,6 +68,7 @@ impl ShardId {
 
 impl TryFrom<u16> for ShardId {
     type Error = TypeError;
+
     fn try_from(value: u16) -> Result<Self, TypeError> {
         if usize::from(value) < NUM_SHARDS {
             Ok(Self(value))
@@ -461,8 +460,9 @@ impl CanonicalEncoder {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::to_string;
     use std::collections::HashMap;
+
+    use serde_json::to_string;
 
     use super::{
         CanonicalEncoder, ENTRY_LEAF_DOMAIN, NUM_SHARDS, descriptor_leaf_hash, format_digest,
@@ -570,7 +570,7 @@ mod tests {
             changed(&|input| {
                 let mut meta = (*input.narinfo_meta).clone();
                 edit(&mut meta);
-                input.narinfo_meta = NarInfoMeta::try_from(meta).unwrap();
+                input.narinfo_meta = NarInfoMeta::from(meta);
             });
         };
         assert_ne!(base_hash, root_for(fields(&hash, "other")));

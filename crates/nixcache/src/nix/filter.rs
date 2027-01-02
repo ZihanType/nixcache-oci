@@ -1,16 +1,13 @@
 //! 构建回执读取完整路径元数据。Nix CLI 的列表、映射和缺失值只由驱动层解析。
-use crate::error::nix_exec_error;
-use error2::prelude::*;
-use nixcache_core::error::type_error;
 use std::{num::NonZeroU64, ops::Deref};
 
+use error2::prelude::*;
 use nixcache_core::{
-    ContentAddress, NixHash, NixSignature, StoreBasename, StoreHash, StorePath, TypeError,
+    ContentAddress, DerivationPath, NixHash, NixSignature, StoreBasename, StoreHash, StorePath,
+    TypeError, error::type_error,
 };
 use serde::{Deserialize, Serialize};
 use time::UtcDateTime;
-
-use crate::NixExecError;
 
 /// Nix CLI 和回执都以非负 Unix 秒传递注册时间。
 #[must_use]
@@ -20,6 +17,7 @@ pub struct RegistrationTime(UtcDateTime);
 
 impl TryFrom<u64> for RegistrationTime {
     type Error = TypeError;
+
     fn try_from(at: u64) -> Result<Self, Self::Error> {
         let invalid = || {
             type_error::InvalidTimestamp2 {
@@ -47,7 +45,7 @@ pub struct NixPathInfoFields {
     pub nar_hash: NixHash,
     pub nar_size: NonZeroU64,
     pub references: Vec<StorePath>,
-    pub deriver: Option<StorePath>,
+    pub deriver: Option<DerivationPath>,
     pub signatures: Vec<NixSignature>,
     pub ca: Option<ContentAddress>,
     pub registration_time: Option<RegistrationTime>,
@@ -55,27 +53,17 @@ pub struct NixPathInfoFields {
 
 #[must_use]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(try_from = "NixPathInfoFields")]
+#[serde(transparent)]
 pub struct NixPathInfoItem(NixPathInfoFields);
 
-impl TryFrom<NixPathInfoFields> for NixPathInfoItem {
-    type Error = NixExecError;
-    fn try_from(fields: NixPathInfoFields) -> Result<Self, Self::Error> {
-        if let Some(path) = &fields.deriver
-            && !path.ends_with(".drv")
-        {
-            return Err(type_error::InvalidDeriver2 {
-                value: path.to_string(),
-            }
-            .build()
-            .context(nix_exec_error::Path2));
-        }
-        Ok(Self(fields))
+impl From<NixPathInfoFields> for NixPathInfoItem {
+    fn from(fields: NixPathInfoFields) -> Self {
+        Self(fields)
     }
 }
-
 impl Deref for NixPathInfoItem {
     type Target = NixPathInfoFields;
+
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -85,6 +73,7 @@ impl NixPathInfoItem {
     pub(crate) fn set_signatures(&mut self, signatures: Vec<NixSignature>) {
         self.0.signatures = signatures;
     }
+
     #[cfg(test)]
     pub(crate) fn into_fields(self) -> NixPathInfoFields {
         self.0
@@ -94,9 +83,11 @@ impl NixPathInfoItem {
     pub(crate) fn is_ignored(&self) -> bool {
         self.path.ends_with(".drv")
     }
+
     pub fn store_hash(&self) -> &StoreHash {
         self.path.hash()
     }
+
     pub fn normalized_references(&self) -> Vec<StoreBasename> {
         self.references
             .iter()

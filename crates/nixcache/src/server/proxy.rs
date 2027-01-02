@@ -1,10 +1,3 @@
-use crate::server::error::proxy_error;
-use crate::{
-    diagnostic::render,
-    server::error::{ProxyError, proxy_index_error},
-};
-use error2::prelude::*;
-use nixcache_core::{diagnostic, runtime_debug, widen};
 use std::{
     num::NonZeroU64,
     sync::{
@@ -26,8 +19,9 @@ use axum::{
     routing::{get, post},
 };
 use bytes::Bytes;
+use error2::prelude::*;
 use futures_util::{Stream, TryStreamExt};
-use nixcache_core::{Repository, StoreHash, lookup::NarRequest};
+use nixcache_core::{Repository, StoreHash, diagnostic, lookup::NarRequest, runtime_debug, widen};
 use nixcache_ghcr::{
     ContentDigest, OciClient, OciError, ReqwestTransport,
     error::transport_error,
@@ -43,11 +37,15 @@ use super::{
     health::{Failure, Phase, ReadHealth, Reason, passthrough},
 };
 use crate::{
+    diagnostic::render,
     nix::{
         diagnostic::{Cause, Decision, Stage},
         exporter::ExportPhase,
     },
-    server::index::CacheIndex,
+    server::{
+        error::{ProxyError, proxy_error, proxy_index_error},
+        index::CacheIndex,
+    },
 };
 
 #[derive(Clone)]
@@ -688,8 +686,10 @@ mod tests {
 
     use axum::http::Request;
     use http_body_util::BodyExt;
-    use nixcache_core::{IndexEntry, NarDigest, NarInfoMeta, StoreHash, SystemArch};
-    use nixcache_core::{IndexEntryFields, NarInfoFields, json::from_slice};
+    use nixcache_core::{
+        IndexEntry, IndexEntryFields, NarDigest, NarInfoFields, NarInfoMeta, StoreHash, SystemArch,
+        json::from_slice,
+    };
     use nixcache_ghcr::reader;
     use tower::ServiceExt;
     use wiremock::{
@@ -718,8 +718,9 @@ mod tests {
         assert_eq!(health.status(), (true, false));
     }
 
-    use crate::server::{index::CacheIndex, live::LiveIndex};
     use nixcache_ghcr::RegistryCredentials;
+
+    use crate::server::{index::CacheIndex, live::LiveIndex};
 
     fn fixture(upstream: Vec<String>, entries: HashMap<StoreHash, IndexEntry>) -> CacheIndex {
         CacheIndex::new(
@@ -1000,14 +1001,13 @@ mod tests {
                 manifest: None,
                 name: "pkg1".to_string(),
                 system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta::try_from(NarInfoFields::new(
+                narinfo_meta: NarInfoMeta::from(NarInfoFields::new(
                     format!("/nix/store/{}-pkg1", hash1).parse().unwrap(),
                     "pkg1.nar.xz".parse().unwrap(),
                     "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
                         .parse()
                         .unwrap(),
-                ))
-                .unwrap(),
+                )),
                 nar_digest: NarDigest::new_sha256(
                     "0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0",
                 )
@@ -1067,7 +1067,7 @@ mod tests {
             manifest: None,
             name: "local-pkg".to_string(),
             system: Some(SystemArch::X86_64Linux),
-            narinfo_meta: NarInfoMeta::try_from(NarInfoFields::new(
+            narinfo_meta: NarInfoMeta::from(NarInfoFields::new(
                 format!("/nix/store/{}-local-pkg", local_hash)
                     .parse()
                     .unwrap(),
@@ -1075,8 +1075,7 @@ mod tests {
                 "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
                     .parse()
                     .unwrap(),
-            ))
-            .unwrap(),
+            )),
             nar_digest: NarDigest::new_sha256(
                 "0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0",
             )
@@ -1304,14 +1303,13 @@ mod tests {
                 manifest: None,
                 name: "local-pkg".to_string(),
                 system: Some(SystemArch::X86_64Linux),
-                narinfo_meta: NarInfoMeta::try_from(NarInfoFields::new(
+                narinfo_meta: NarInfoMeta::from(NarInfoFields::new(
                     format!("/nix/store/{}-local-pkg", local_hash)
                         .parse()
                         .unwrap(),
                     format!("{}-local.nar.xz", local_hash).parse().unwrap(),
                     format!("sha256:{}", digest_str).parse().unwrap(),
-                ))
-                .unwrap(),
+                )),
                 nar_digest: NarDigest::new_sha256(digest_str).unwrap(),
                 nar_size: 5.try_into().unwrap(),
                 added: "2026-08-28T00:00:00Z".parse().unwrap(),

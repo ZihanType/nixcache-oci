@@ -1,10 +1,10 @@
-use crate::error::nar_info_parse_error;
-use error2::prelude::*;
 use std::{collections::HashSet, num::NonZeroU64, ops::Deref};
 
+use error2::prelude::*;
+
 use crate::{
-    Compression, NixHash, StoreBasename, StorePath,
-    error::{NarInfoField, NarInfoParseError, SizeField},
+    Compression, DerivationName, NixHash, StoreBasename, StorePath,
+    error::{NarInfoField, NarInfoParseError, SizeField, nar_info_parse_error},
     lookup::extract_nar_basename,
     types::{NarBasename, NarInfoFields, NarInfoMeta, StoreHash},
 };
@@ -139,15 +139,10 @@ impl NarInfo {
                     }
                 }
                 NarInfoField::Deriver => {
-                    let normalized = StoreBasename::from_reference(value)
-                        .context(nar_info_parse_error::Value2)?;
-                    if !normalized.ends_with(".drv") {
-                        return nar_info_parse_error::InvalidDeriver2 {
-                            value: value.to_owned(),
-                        }
-                        .fail();
-                    }
-                    deriver = Some(normalized);
+                    deriver = Some(
+                        DerivationName::from_reference(value)
+                            .context(nar_info_parse_error::Value2)?,
+                    );
                 }
                 NarInfoField::Sig => {
                     signatures.push(value.parse().context(nar_info_parse_error::Value2)?);
@@ -171,7 +166,7 @@ impl NarInfo {
             field: NarInfoField::NarSize,
         })?;
 
-        let meta = NarInfoMeta::try_from(NarInfoFields {
+        let meta = NarInfoMeta::from(NarInfoFields {
             store_path,
             nar_basename,
             compression,
@@ -182,8 +177,7 @@ impl NarInfo {
             deriver,
             signatures,
             ca,
-        })
-        .map_err(|error| error.context(nar_info_parse_error::InvalidMetadata2))?;
+        });
 
         Ok(Self(ParsedNarInfo { meta, nar_size }))
     }

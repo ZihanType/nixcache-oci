@@ -1,17 +1,14 @@
 // 只从调用方配置读取信任根。回执中的公钥、索引中的公钥都不能自行授信。
-use crate::error::builder_error;
-use crate::validation::receipt_error;
-use error2::prelude::*;
-use nixcache_core::{ExpiresAt, PublicKey};
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU32,
     ops::Deref,
 };
 
+use error2::prelude::*;
 use nixcache_core::{
-    BuildReceipt, IndexEntry, NarDigest, NixSignature, PathOutcome, RunAttempt, StoreHash,
-    StorePath, SystemArch,
+    BuildReceipt, DerivationPath, ExpiresAt, IndexEntry, InputId, NarDigest, NixSignature,
+    PathOutcome, PublicKey, RunAttempt, StoreHash, StorePath, SystemArch,
     metadata::{PrivateArchive, SignedEntry, verified_content},
     signature::{self, OFFICIAL_KEY},
 };
@@ -19,7 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     BuilderError,
+    error::builder_error,
     nix::{ClosureEngine, filter::NixPathInfoItem},
+    validation::receipt_error,
 };
 
 #[must_use]
@@ -70,7 +69,7 @@ pub(crate) struct Capture {
     /// 构建失败时保留原目标及其预期输出。空运行时闭包只能用于已核实的部分发布。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partial: Option<PartialBuild>,
-    pub input: Option<String>,
+    pub input: Option<InputId>,
     pub attempt: Option<RunAttempt>,
     pub probe: Option<StorePath>,
     pub paths: Vec<NixPathInfoItem>,
@@ -87,7 +86,7 @@ pub(crate) struct Capture {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PartialBuild {
-    pub derivations: Vec<StorePath>,
+    pub derivations: Vec<DerivationPath>,
     pub outputs: Vec<StorePath>,
 }
 
@@ -135,12 +134,14 @@ pub(crate) fn check_entry<'a>(
 
 impl Deref for Submission {
     type Target = SubmissionFields;
+
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 impl TryFrom<SubmissionWire> for Submission {
     type Error = BuilderError;
+
     fn try_from(fields: SubmissionWire) -> Result<Self, Self::Error> {
         let submission = Self(SubmissionFields {
             expires_at: ExpiresAt::after(fields.receipt.timestamp.utc(), fields.reuse_hours)
@@ -187,6 +188,7 @@ impl Submission {
         .try_into()
         .attach()
     }
+
     pub fn validate(&self, key: &PublicKey) -> Result<(), BuilderError> {
         let r = &self.receipt;
         let c = &self.capture;
@@ -197,11 +199,7 @@ impl Submission {
                 .build()
                 .context(builder_error::Receipt2));
         }
-        if r.public_key.as_ref() != Some(key)
-            || c.input
-                .as_ref()
-                .is_none_or(|v| v.trim().is_empty() || v.trim() != v || v.contains(['\n', '\r']))
-        {
+        if r.public_key.as_ref() != Some(key) || c.input.is_none() {
             return Err(receipt_error::Identity2
                 .build()
                 .context(builder_error::Receipt2));
@@ -358,7 +356,6 @@ impl Capture {
             if self.probe.is_none()
                 || paths.len() < 2
                 || partial.derivations.is_empty()
-                || partial.derivations.iter().any(|p| !p.ends_with(".drv"))
                 || partial.outputs.is_empty()
                 || partial
                     .outputs
@@ -423,15 +420,14 @@ pub(crate) fn check_content(
 
 #[cfg(test)]
 mod tests {
-    use crate::nix::filter::NixPathInfoFields;
     use base64::{Engine, engine::general_purpose::STANDARD};
-    use nixcache_core::NarInfo;
-    use nixcache_core::error::core_error;
-    use nixcache_core::json::from_str;
+    use nixcache_core::{NarInfo, error::core_error, json::from_str};
     use ring::signature::{Ed25519KeyPair, KeyPair};
     use serde_json::to_string;
+
+    use crate::nix::filter::NixPathInfoFields;
     fn item(path: &StorePath, references: Vec<StorePath>) -> NixPathInfoItem {
-        NixPathInfoItem::try_from(NixPathInfoFields {
+        NixPathInfoItem::from(NixPathInfoFields {
             path: path.clone(),
             nar_size: 1.try_into().unwrap(),
             nar_hash: format!("sha256:{}", "0".repeat(52)).parse().unwrap(),
@@ -441,11 +437,11 @@ mod tests {
             registration_time: None,
             signatures: Vec::new(),
         })
-        .unwrap()
     }
 
-    use super::*;
     use nixcache_core::{NixHash, StoreBasename};
+
+    use super::*;
     fn fingerprint(
         path: &str,
         hash: &str,
@@ -511,7 +507,7 @@ mod tests {
     #[test]
     fn recheck_official_evidence_offline() {
         let info = NarInfo::parse(include_str!("nix/bun.narinfo")).unwrap();
-        let mut item = NixPathInfoItem::try_from(NixPathInfoFields {
+        let mut item = NixPathInfoItem::from(NixPathInfoFields {
             path: info.store_path.clone(),
             nar_hash: info.nar_hash.clone(),
             nar_size: info.nar_size,
@@ -520,14 +516,13 @@ mod tests {
             ca: None,
             deriver: None,
             registration_time: None,
-        })
-        .unwrap();
+        });
         let verified =
             |item: &NixPathInfoItem| official_signature(&content(item), &item.signatures).is_some();
         assert!(verified(&item));
         let mut changed = item.clone().into_fields();
         changed.nar_size = changed.nar_size.checked_add(1).unwrap();
-        assert!(!verified(&NixPathInfoItem::try_from(changed).unwrap()));
+        assert!(!verified(&NixPathInfoItem::from(changed)));
         item.set_signatures(vec!["cache.nixos.org-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==".parse().unwrap()]);
         assert!(!verified(&item));
     }

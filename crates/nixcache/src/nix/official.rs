@@ -1,24 +1,21 @@
 //! 捕获时只向官方缓存发送候选路径的哈希。保留可离线复验的签名，不下载 NAR。
-use crate::error::builder_error;
-use crate::validation::export_error;
-use error2::prelude::*;
-use nixcache_core::signature::fingerprint;
-use nixcache_core::widen;
-use nixcache_core::{CoreError, NarInfoParseError, PublicKey};
-use std::str::Utf8Error;
-use std::time::Duration;
+use std::{str::Utf8Error, time::Duration};
 
+use error2::prelude::*;
 use nixcache_core::{
-    NarInfo, NixSignature, StoreHash,
+    CoreError, NarInfo, NarInfoParseError, NixSignature, PublicKey, StoreHash,
     metadata::{OfficialEvidence, OfficialEvidenceFields},
-    signature::OFFICIAL_KEY,
+    signature::{OFFICIAL_KEY, fingerprint},
+    widen,
 };
 use reqwest::{Client, ClientBuilder, StatusCode, redirect::Policy, retry};
 
 use super::filter::NixPathInfoItem;
 use crate::{
     BuilderError,
+    error::builder_error,
     receipt::{content, official_signature},
+    validation::export_error,
 };
 
 // narinfo 是短文本，限制为 1 MiB，兼顾大型引用列表和异常响应的内存上限。
@@ -308,18 +305,18 @@ async fn query(
 
 #[cfg(test)]
 mod tests {
-    use crate::nix::filter::NixPathInfoFields;
     use base64::{Engine, engine::general_purpose::STANDARD};
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
     use super::*;
+    use crate::nix::filter::NixPathInfoFields;
 
     // 实际的官方 narinfo，测试不访问外网。第三方签名只用于选择查询候选。
     const BUN: &str = include_str!("bun.narinfo");
 
     fn candidate() -> NixPathInfoItem {
         let info = NarInfo::parse(BUN).unwrap();
-        NixPathInfoItem::try_from(NixPathInfoFields {
+        NixPathInfoItem::from(NixPathInfoFields {
             path: info.store_path.clone(),
             nar_hash: info.nar_hash.clone(),
             nar_size: info.nar_size,
@@ -333,7 +330,6 @@ mod tests {
             deriver: None,
             registration_time: None,
         })
-        .unwrap()
     }
 
     #[tokio::test]
@@ -357,7 +353,7 @@ mod tests {
         assert_eq!(proof.verify().unwrap().1, content(&item));
         let mut other = item.clone().into_fields();
         other.nar_size = other.nar_size.checked_add(1).unwrap();
-        let other = NixPathInfoItem::try_from(other).unwrap();
+        let other = NixPathInfoItem::from(other);
         let conflict = query(
             &other,
             &"owner:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="

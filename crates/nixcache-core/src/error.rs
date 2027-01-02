@@ -1,6 +1,6 @@
-use error2::prelude::*;
 use std::{fmt, num::ParseIntError};
 
+use error2::prelude::*;
 use strum::{Display, EnumString};
 
 use crate::{
@@ -118,6 +118,11 @@ pub enum TypeError {
         source: ParseIntError,
         backtrace: Backtrace,
     },
+
+    #[error2(display("构建输入标识为空、含首尾空白或控制字符"))]
+    InvalidInputId { backtrace: Backtrace },
+    #[error2(display("来源引用为空、含首尾空白或控制字符"))]
+    InvalidSourceRef { backtrace: Backtrace },
 
     #[error2(display("作业标识为空、含首尾空白或控制字符"))]
     InvalidJobId { backtrace: Backtrace },
