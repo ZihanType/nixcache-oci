@@ -37,6 +37,7 @@ CASES = [
     ("E0382", "fn cross_path(body: VerifiedBody<'_, Upload>, k: &PathSigner) { body.publish_path(k); body.publish_path(k); }"),
     ("E0599", "fn untested(c: &Access<Rebuild>) { c.resume(); }"),
     ("E0599", "fn switch_client(c: &Access<Rebuild>, proof: &ProbePassed<'_>) { c.resume(proof); }"),
+    ("E0616", "fn change_run(input: &mut SnapshotInput, id: RunId) { input.fields.run = id; }"),
     ("E0061", "fn mix_receipts(out: &CaptureOutput, dir: &Path, ctx: &Inputs, sub: &Submission, raw: &[u8]) { out.save(dir,ctx,sub,raw).unwrap(); }"),
     ("E0308", "fn raw_repository<L: IndexValidationLimits>(root: &CacheIndexRoot, l: &L) { root.validate_for(\"Team/Cache\", \"ghcr.io\", l).unwrap(); }"),
     ("E0599", "fn expire_draft(draft: &UploadLedgerDraft) { draft.expired_hashes(); }"),
@@ -52,8 +53,8 @@ use nixcache_ghcr::{DeletionConfirmation,roles::{Gc,Repair,Publish,Upload,Init,R
 use nixcache_core::{IndexEntry, PublicKey,NarDigest};
 use nixcache_core::{Pattern, EmptyPattern, json::from_str};
 use nixcache_ghcr::{OciClient, ReqwestTransport, PreparedIndex, VersionId};
-use crate::{report::Basis, snapshot::Snapshot, rebuild::ProbePassed, inputs::Inputs, sample::CaptureOutput};
-use nixcache_core::{UploadLedgerDraft, CacheIndexRoot, IndexValidationLimits};
+use crate::{report::Basis, snapshot::Snapshot, rebuild::ProbePassed, round::SnapshotInput, inputs::Inputs, sample::CaptureOutput};
+use nixcache_core::{RunId, UploadLedgerDraft, CacheIndexRoot, IndexValidationLimits};
 use crate::{artifact, production::{self, Prepared}, receipt::Submission, round::Plan};
 type Client = OciClient<ReqwestTransport>;
 """

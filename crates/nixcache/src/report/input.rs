@@ -15,9 +15,10 @@ use super::{
     coverage::{Coverage, Window, reconcile},
 };
 use crate::{diagnostic::render, github::history::candidates};
-use nixcache_core::Repository;
-use nixcache_core::diagnostic;
 use std::{os::unix::fs::PermissionsExt, path::Path};
+
+use nixcache_core::{Repository, diagnostic};
+use observe::ScopeFields;
 use tempfile::tempdir;
 use time::UtcDateTime;
 use tokio::process::Command;
@@ -206,8 +207,8 @@ struct Inventory {
 }
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SampleReport {
-    scope: Scope,
+struct SampleReport<S = Scope> {
+    scope: S,
     purpose: SamplePurpose,
     platforms: Vec<PlatformRecord>,
     missing: Vec<System>,
@@ -285,9 +286,20 @@ impl TryFrom<Vec<PathRecord>> for Paths {
     }
 }
 
+impl SampleReport<ScopeFields> {
+    fn bind(self, run: RunId, delivery: RunAttempt) -> Result<SampleReport, ReportError> {
+        Ok(SampleReport {
+            scope: self.scope.bind(run, delivery).attach()?,
+            purpose: self.purpose,
+            platforms: self.platforms,
+            missing: self.missing,
+        })
+    }
+}
+
 impl SampleReport {
-    fn into_row(self, run: RunId, attempt: RunAttempt) -> Result<Row, ReportError> {
-        self.scope.check(run, attempt).attach()?;
+    fn into_row(self) -> Result<Row, ReportError> {
+        let run = self.scope.run;
         let attempt = self.scope.round.originating_attempt();
         let mut systems = BTreeSet::new();
         for &system in &self.missing {
@@ -378,8 +390,10 @@ pub(super) fn parse(
             )
         }
         File::Publication => {
-            let scope: Scope = from_slice(bytes).context(report_error::Json2)?;
-            scope.check(run, attempt).attach()?;
+            let scope = from_slice::<ScopeFields>(bytes)
+                .context(report_error::Json2)?
+                .bind(run, attempt)
+                .attach()?;
             return Ok(Row {
                 at: scope.frozen_at.utc(),
                 run,
@@ -388,9 +402,11 @@ pub(super) fn parse(
             });
         }
         File::Observation => {
-            return from_slice::<SampleReport>(bytes)
+            return from_slice::<SampleReport<ScopeFields>>(bytes)
                 .context(report_error::Json2)?
-                .into_row(run, attempt)
+                .bind(run, attempt)
+                .attach()?
+                .into_row()
                 .attach();
         }
     };

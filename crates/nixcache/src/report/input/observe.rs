@@ -4,6 +4,7 @@ use std::{
     fs::{self, DirBuilder},
     io::ErrorKind,
     num::NonZeroU64,
+    ops::Deref,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     result,
@@ -35,8 +36,8 @@ use crate::{
     options::AuthTokenArgs,
     receipt::Submission,
     report::{Counts, Rates, Record, percent},
-    round::observation_basis,
-    snapshot::{Level, SnapshotInput},
+    round::{SnapshotInput, observation_basis},
+    snapshot::Level,
     stage::append,
     workflow::{WorkflowError, workflow_error},
 };
@@ -51,44 +52,70 @@ pub(crate) struct Origin {
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(crate) struct Scope {
+pub(crate) struct ScopeFields {
     pub(in crate::report) target: Repository,
-    run: RunId,
+    pub(super) run: RunId,
     pub(in crate::report) round: BuildRound,
     snapshot: SnapshotId,
     pub(in crate::report) frozen_at: FrozenAt,
     pub(super) sources: BTreeMap<System, Origin>,
 }
 
-impl Scope {
-    pub(crate) fn from_frozen(
-        input: &SnapshotInput,
-        sources: BTreeMap<System, (RunAttempt, ContentDigest)>,
-    ) -> Self {
-        Self {
-            target: input.repo.clone(),
-            run: input.run,
-            round: input.attempt,
-            snapshot: input.snapshot_digest.clone(),
-            frozen_at: input.prepared.frozen_at(),
-            sources: sources
-                .into_iter()
-                .map(|(system, (attempt, digest))| (system, Origin { attempt, digest }))
-                .collect(),
-        }
-    }
+/// 仅接收原构建轮次实际参与发布的回执，报告重跑不改变来源。
+#[must_use]
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub(crate) struct Scope(ScopeFields);
 
-    pub(super) fn check(&self, run: RunId, attempt: RunAttempt) -> result::Result<(), ReportError> {
+impl Deref for Scope {
+    type Target = ScopeFields;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Scope {
+    pub(crate) fn from_frozen(input: &SnapshotInput) -> Self {
+        let fields = input.fields();
+        Self(ScopeFields {
+            target: fields.repo.clone(),
+            run: fields.run,
+            round: fields.attempt,
+            snapshot: fields.snapshot_digest.clone(),
+            frozen_at: fields.prepared.frozen_at(),
+            sources: input
+                .sources()
+                .iter()
+                .map(|(&system, (attempt, digest))| {
+                    (
+                        system,
+                        Origin {
+                            attempt: *attempt,
+                            digest: digest.clone(),
+                        },
+                    )
+                })
+                .collect(),
+        })
+    }
+}
+
+impl ScopeFields {
+    pub(super) fn bind(
+        self,
+        run: RunId,
+        delivery: RunAttempt,
+    ) -> result::Result<Scope, ReportError> {
         let original = self.round.originating_attempt();
         if self.run != run
-            || original > attempt
-            || self.sources.is_empty()
+            || original > delivery
             || self.frozen_at.utc() > UtcDateTime::now()
-            || self.sources.values().any(|s| s.attempt > original)
+            || self.sources.values().map(|s| s.attempt).max() != Some(original)
         {
             return report_error::Scope2.fail();
         }
-        Ok(())
+        Ok(Scope(self))
     }
 }
 
@@ -385,14 +412,14 @@ pub(crate) fn observe(args: Observe, ctx: &Inputs) -> Result<()> {
     save(&session, Purpose::Observation, &args.output, &data).attach()
 }
 
-fn read<T: serde::de::DeserializeOwned>(
-    session: &Run<'_>,
-    purpose: Purpose,
-    path: &Path,
-) -> Result<T> {
+fn read_report(session: &Run<'_>, path: &Path) -> Result<SampleReport> {
     let attempt = session.attempt().context(workflow_error::Artifact2)?;
-    let raw = open_attempt(session, path, purpose, attempt).context(workflow_error::Artifact2)?;
-    from_slice(&raw).context(workflow_error::Decode2)
+    let raw = open_attempt(session, path, Purpose::Observation, attempt)
+        .context(workflow_error::Artifact2)?;
+    from_slice::<SampleReport<ScopeFields>>(&raw)
+        .context(workflow_error::Decode2)?
+        .bind(session.id().context(workflow_error::Artifact2)?, attempt)
+        .context(workflow_error::Report2)
 }
 
 #[must_use]
@@ -403,22 +430,15 @@ pub(crate) struct AuditScope {
 
 impl AuditScope {
     pub(crate) fn original_round(session: &Run<'_>, path: &Path) -> Result<BuildRound> {
-        let report: SampleReport = read(session, Purpose::Observation, path).attach()?;
-        report
-            .scope
-            .check(
-                session.id().context(workflow_error::Artifact2)?,
-                session.attempt().context(workflow_error::Artifact2)?,
-            )
-            .context(workflow_error::Report2)?;
+        let report = read_report(session, path).attach()?;
         Ok(report.scope.round)
     }
     pub(crate) fn read(session: &Run<'_>, file: &Path, delivery: RunAttempt) -> Result<Self> {
         let bytes = open_attempt(session, file, Purpose::Publication, delivery)
             .context(workflow_error::Artifact2)?;
-        let scope: Scope = from_slice(&bytes).context(workflow_error::Decode2)?;
-        scope
-            .check(session.id().context(workflow_error::Artifact2)?, delivery)
+        let scope = from_slice::<ScopeFields>(&bytes)
+            .context(workflow_error::Decode2)?
+            .bind(session.id().context(workflow_error::Artifact2)?, delivery)
             .context(workflow_error::Report2)?;
         if Some(&scope.target) != session.target.as_ref() {
             return workflow_error::SnapshotOrigin2.fail();
@@ -464,8 +484,7 @@ pub(crate) fn audit_observation(
     dir: &Path,
     expected: &[System],
 ) -> Result<()> {
-    let report: SampleReport =
-        read(session, Purpose::Observation, &dir.join("observation.enc")).attach()?;
+    let report: SampleReport = read_report(session, &dir.join("observation.enc")).attach()?;
     if report.scope != proof.scope {
         return workflow_error::SnapshotOrigin2.fail();
     }
@@ -508,16 +527,11 @@ pub(crate) fn audit_observation(
 
 pub(crate) fn render(args: Render, ctx: &Inputs) -> Result<()> {
     let session = Run::new(ctx, Some(args.repo), None).context(workflow_error::Artifact2)?;
-    let report: SampleReport = read(&session, Purpose::Observation, &args.input).attach()?;
-    let run = session.id().context(workflow_error::Artifact2)?;
-    let attempt = session.attempt().context(workflow_error::Artifact2)?;
+    let report: SampleReport = read_report(&session, &args.input).attach()?;
     if Some(&report.scope.target) != session.target.as_ref() {
         return workflow_error::SourceSelection2.fail();
     }
-    let Record::Observation(report) = report
-        .into_row(run, attempt)
-        .context(workflow_error::Report2)?
-        .record
+    let Record::Observation(report) = report.into_row().context(workflow_error::Report2)?.record
     else {
         return workflow_error::SourceSelection2.fail();
     };
@@ -621,19 +635,9 @@ pub(crate) fn backfill(args: Backfill, ctx: &Inputs) -> Result<()> {
         for name in ["observation.enc", "publication.enc"] {
             super::archive_file(&path.join(name)).context(workflow_error::Report2)?;
         }
-        let old: SampleReport = read(
-            &session,
-            Purpose::Observation,
-            &path.join("observation.enc"),
-        )
-        .attach()?;
-        let proof: Scope = read(
-            &session,
-            Purpose::Publication,
-            &path.join("publication.enc"),
-        )
-        .attach()?;
-        if old != report || proof != report.scope {
+        let old = read_report(&session, &path.join("observation.enc")).attach()?;
+        let proof = AuditScope::read(&session, &path.join("publication.enc"), attempt).attach()?;
+        if old != report || proof.scope != report.scope {
             return report_error::Conflict2
                 .fail()
                 .context(workflow_error::Report2);

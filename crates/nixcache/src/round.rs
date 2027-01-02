@@ -14,20 +14,22 @@ use crate::{
     workflow::workflow_error,
 };
 
+mod document;
 mod rejection;
+
+pub(crate) use document::SnapshotInput;
+use document::{PlanDocument, PlanUse};
 
 use clap::Subcommand;
 use futures_util::{StreamExt, stream};
 use nixcache_core::{
-    BuildRound, Repository, RunAttempt, RunId, SnapshotId, StoreHash, SystemArch,
-    json::{from_slice, from_str},
+    BuildRound, Repository, RunAttempt, RunId, StoreHash, SystemArch, json::from_str,
     retention::Isolation,
 };
 use nixcache_ghcr::{ContentDigest, OciClient, ReqwestTransport, roles::Publish};
 use rejection::{BodyMismatch, ReadErrors};
 pub use rejection::{ReceiptFailure, Rejection};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as DeError};
-use serde_json::to_vec;
 use time::UtcDateTime;
 use zeroize::Zeroizing;
 
@@ -41,7 +43,7 @@ use crate::{
     receipt::{Submission, check_content, content},
     registry::Access,
     report::{Basis, Scope},
-    snapshot::{Level, Snapshot, SnapshotInput, cache::official_archives, history},
+    snapshot::{Level, Snapshot, cache::official_archives, history},
     workflow::WorkflowError,
 };
 
@@ -286,21 +288,18 @@ impl<'a> Plan<'a> {
     fn open(session: &'a Run<'a>, path: &Path, round: BuildRound) -> Result<(Self, RunAttempt)> {
         let bytes =
             open_round(session, path, Purpose::Plan, round).context(workflow_error::Artifact2)?;
-        let draft: PlanDraft = from_slice(&bytes).context(workflow_error::Decode2)?;
-        let (expected, selected) = selection(session.inputs, round).attach()?;
-        let publisher = draft.publisher;
-        if expected != draft.expected || selected != draft.selection {
-            return workflow_error::PlanIdentity2.fail();
-        }
-        let snapshot = draft
-            .check(
+        let input = PlanDocument::decode(&bytes)
+            .attach()?
+            .bind(
                 session,
                 round,
                 session.id().context(workflow_error::Artifact2)?,
                 session.attempt().context(workflow_error::Artifact2)?,
-                &bytes,
+                PlanUse::Recovery,
             )
             .attach()?;
+        let publisher = input.publisher();
+        let snapshot = Snapshot::try_new(input).attach()?;
         Ok((
             Self {
                 session,
@@ -321,93 +320,32 @@ pub(crate) fn restore_snapshot(
     run: RunId,
     attempt: RunAttempt,
 ) -> Result<Snapshot> {
-    let draft: PlanDraft = from_slice(bytes).context(workflow_error::Decode2)?;
-    draft.check(session, round, run, attempt, bytes).attach()
+    let input = PlanDocument::decode(bytes)
+        .attach()?
+        .bind(session, round, run, attempt, PlanUse::Snapshot)
+        .attach()?;
+    Snapshot::try_new(input).attach()
 }
 
 impl PlanDraft {
     fn freeze<'a>(self, session: &'a Run<'a>) -> Result<Plan<'a>> {
-        let bytes = Zeroizing::new(to_vec(&self).context(workflow_error::Encode2)?);
         let round = self.round.attempt;
-        let snapshot = self
-            .check(
+        let (document, bytes) = PlanDocument::encode(self).attach()?;
+        let input = document
+            .bind(
                 session,
                 round,
                 session.id().context(workflow_error::Artifact2)?,
                 session.attempt().context(workflow_error::Artifact2)?,
-                &bytes,
+                PlanUse::Snapshot,
             )
             .attach()?;
+        let snapshot = Snapshot::try_new(input).attach()?;
         Ok(Plan {
             session,
             snapshot,
             bytes,
             round,
-        })
-    }
-
-    fn check(
-        self,
-        session: &Run<'_>,
-        round: BuildRound,
-        run: RunId,
-        attempt: RunAttempt,
-        bytes: &[u8],
-    ) -> Result<Snapshot> {
-        Snapshot::try_new(
-            self.into_input(session, round, run, attempt, bytes)
-                .attach()?,
-        )
-        .attach()
-    }
-
-    fn into_input(
-        self,
-        session: &Run<'_>,
-        round: BuildRound,
-        run: RunId,
-        attempt: RunAttempt,
-        bytes: &[u8],
-    ) -> Result<SnapshotInput> {
-        let key = session
-            .inputs
-            .public_key()
-            .context(workflow_error::Cli2)?
-            .to_owned();
-        let origin = &self.round;
-        if origin.attempt != round
-            || origin.run != run
-            || BuildRound::from(self.publisher) < round
-            || self.publisher > attempt
-            || session.target.as_ref() != Some(&origin.repo)
-            || self.source_ref.as_deref().is_some_and(|v| {
-                v.trim().is_empty() || v.trim() != v || v.contains(char::is_control)
-            })
-        {
-            return workflow_error::SnapshotOrigin2.fail();
-        }
-        origin
-            .check_sources(
-                &self.expected,
-                &self.selection,
-                &key,
-                self.prepared.created(),
-            )
-            .attach()?;
-        let round = self.round;
-        Ok(SnapshotInput {
-            key,
-            prepared: self.prepared,
-            level: self.level,
-            expires_at: self.expires_at,
-            official: self.official,
-            run,
-            repo: round.repo,
-            attempt: round.attempt,
-            expected: self.expected.len(),
-            failed: !round.rejected.is_empty(),
-            submissions: round.receipts.into_values().map(|f| f.submission).collect(),
-            snapshot_digest: SnapshotId::from_bytes(bytes),
         })
     }
 }
@@ -419,25 +357,18 @@ pub(crate) fn observation_basis(
 ) -> Result<(Scope, Basis)> {
     let bytes =
         open_round(session, path, Purpose::Snapshot, round).context(workflow_error::Artifact2)?;
-    let draft: PlanDraft = from_slice(&bytes).context(workflow_error::Decode2)?;
-    let publisher = draft.publisher;
-    let sources = draft
-        .round
-        .receipts
-        .iter()
-        .map(|(system, f)| (*system, (f.attempt, f.digest.clone())))
-        .collect();
-    let input = draft
-        .into_input(
+    let input = PlanDocument::decode(&bytes)
+        .attach()?
+        .bind(
             session,
             round,
             session.id().context(workflow_error::Artifact2)?,
             session.attempt().context(workflow_error::Artifact2)?,
-            &bytes,
+            PlanUse::Snapshot,
         )
         .attach()?;
-    let scope = Scope::from_frozen(&input, sources);
-    let basis = history(input, publisher).attach()?;
+    let scope = Scope::from_frozen(&input);
+    let basis = history(input).attach()?;
     Ok((scope, basis))
 }
 

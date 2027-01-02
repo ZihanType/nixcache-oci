@@ -542,12 +542,32 @@ fn report_retry_keeps_original_round_and_renews_reused_platform_only() {
         latest: at(0),
         possible: true,
     };
-    let inputs = vec![
-        parse(text.as_bytes(), File::Observation, proof.run, third).unwrap(),
-        parse(text.as_bytes(), File::Observation, proof.run, second).unwrap(),
-        parse(scope.as_bytes(), File::Publication, proof.run, second).unwrap(),
-    ];
-    let (rows, coverage) = reconcile(inputs, Some(vec![job]), window(1), &mut Vec::new()).unwrap();
+    let invalid = scope.replace(r#""attempt":2"#, r#""attempt":1"#);
+    let mut issues = Vec::new();
+    let inputs = collect(
+        vec![
+            (
+                File::Publication,
+                parse(invalid.as_bytes(), File::Publication, proof.run, second),
+            ),
+            (
+                File::Observation,
+                parse(text.as_bytes(), File::Observation, proof.run, third),
+            ),
+            (
+                File::Observation,
+                parse(text.as_bytes(), File::Observation, proof.run, second),
+            ),
+            (
+                File::Publication,
+                parse(scope.as_bytes(), File::Publication, proof.run, third),
+            ),
+        ],
+        &mut issues,
+    );
+    let (rows, coverage) = reconcile(inputs, Some(vec![job]), window(1), &mut issues).unwrap();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(coverage.days["2026-12-01"], Status::Complete);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].attempt, second);
     let report = summarize_covered(coverage, rows, Kind::Reuse, at(0), at(1), Vec::new()).unwrap();
@@ -562,4 +582,25 @@ fn report_retry_keeps_original_round_and_renews_reused_platform_only() {
             .needed,
         1
     );
+}
+
+#[test]
+fn delivery_retry_requires_an_accepted_receipt_from_the_build_round() {
+    let run = RunId::try_from(1).unwrap();
+    let delivery = RunAttempt::try_from(3).unwrap();
+    let old = scope(0, 1, false).replace(r#""round":1"#, r#""round":2"#);
+    let sample = format!(
+        r#"{{"purpose":"regular","scope":{old},"missing":["x86_64-linux"],"platforms":[]}}"#
+    );
+    assert!(matches!(
+        parse(old.as_bytes(), File::Publication, run, delivery),
+        Err(ReportError::Scope { .. })
+    ));
+    assert!(matches!(
+        parse(sample.as_bytes(), File::Observation, run, delivery),
+        Err(ReportError::Scope { .. })
+    ));
+    // 平台缺少样本并不意味着没有接收它的本轮回执。
+    let current = sample.replace(r#""attempt":1"#, r#""attempt":2"#);
+    assert!(parse(current.as_bytes(), File::Observation, run, delivery).is_ok());
 }

@@ -6,13 +6,13 @@ use std::sync::Arc;
 use time::Duration;
 
 use nixcache_core::{
-    IndexEntry, PathOutcome, UploadLedger,
-    json::JsonError,
+    IndexEntry, PathOutcome, SnapshotId, UploadLedger,
+    json::{JsonError, from_slice},
     retention::ManagedArchive,
     timestamp::{self, seconds_z},
 };
 use nixcache_ghcr::{MockRouterTransport, RegistryCredentials};
-use serde_json::to_string;
+use serde_json::{to_string, to_vec};
 
 use super::*;
 use crate::{BuilderError, production::check_ledger_and_references, validation::ProductionError};
@@ -147,6 +147,31 @@ fn prepared_binds_bytes_previous_time_and_change_scope() {
         change(&mut raw);
         assert!(from_slice::<Prepared>(&to_vec(&raw).unwrap()).is_err());
     }
+}
+
+#[test]
+fn snapshot_identity_covers_the_exact_plan_document() {
+    let ctx = inputs();
+    let session = Run::new(&ctx, Some(REPO.parse().unwrap()), None).unwrap();
+    let plan = draft(UtcDateTime::now()).freeze(&session).unwrap();
+    let mut bytes = plan.record().bytes().to_vec();
+    let compact = SnapshotId::from_bytes(&bytes);
+    bytes.push(b'\n');
+    let input = PlanDocument::decode(&bytes)
+        .unwrap()
+        .bind(
+            &session,
+            attempt(1).into(),
+            session.id().unwrap(),
+            attempt(2),
+            PlanUse::Snapshot,
+        )
+        .unwrap();
+    assert_eq!(
+        input.fields().snapshot_digest,
+        SnapshotId::from_bytes(&bytes)
+    );
+    assert_ne!(input.fields().snapshot_digest, compact);
 }
 
 #[test]

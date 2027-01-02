@@ -47,7 +47,7 @@ use crate::{
     production::{Prepared, Production},
     receipt::{Submission, check_content, check_entry, content, official_signature},
     registry::Access,
-    round::restore_snapshot,
+    round::{SnapshotInput, restore_snapshot},
     workflow::WorkflowError,
 };
 
@@ -243,7 +243,7 @@ struct Acceptance {
     prepared: Prepared,
 }
 
-pub(crate) struct SnapshotInput {
+pub(crate) struct SnapshotFields {
     pub key: PublicKey,
     pub prepared: Prepared,
     pub level: Level,
@@ -297,7 +297,7 @@ impl Snapshot {
             }
             None => now,
         };
-        if now >= input.expires_at.utc() {
+        if now >= input.fields().expires_at.utc() {
             return workflow_error::Window2.fail();
         }
         Self::at_freeze(input).attach()
@@ -305,7 +305,8 @@ impl Snapshot {
 }
 
 // 历史分支只投影统计所需的数据，不交付可用于提交、修复或复验的对象。
-pub(crate) fn history(input: SnapshotInput, publisher: RunAttempt) -> Result<Basis> {
+pub(crate) fn history(input: SnapshotInput) -> Result<Basis> {
+    let publisher = input.publisher();
     let frozen = Snapshot::<Historical>::at_freeze(input).attach()?;
     Basis::from_frozen(
         &frozen.acceptance.submissions,
@@ -318,7 +319,7 @@ pub(crate) fn history(input: SnapshotInput, publisher: RunAttempt) -> Result<Bas
 
 impl<State> Snapshot<State> {
     fn at_freeze(input: SnapshotInput) -> Result<Self> {
-        let SnapshotInput {
+        let SnapshotFields {
             key,
             prepared,
             level,
@@ -331,7 +332,7 @@ impl<State> Snapshot<State> {
             failed,
             submissions,
             snapshot_digest,
-        } = input;
+        } = input.into_fields();
         let frozen_at = prepared.frozen_at();
         let start = frozen_at.utc();
         if UtcDateTime::now() < start
