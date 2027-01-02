@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use nixcache_core::{
-    Compression, IndexEntryFields, NarInfoFields, PathManifest, PublicKey, SystemArch,
-    json::from_str, widen,
+    Compression, IndexEntryFields, NarInfoFields, OriginMetadata, PathManifest, PublicKey,
+    SystemArch, json::from_str, widen,
 };
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::to_string;
@@ -67,7 +67,12 @@ async fn sample(
         nar_size: (widen(raw.len())).try_into().unwrap(),
         added: "2026-12-01T00:00:00Z".parse().unwrap(),
         system: Some(SystemArch::X86_64Linux),
-        origin: None,
+        origin: Some(OriginMetadata {
+            run_id: 1.try_into().unwrap(),
+            run_attempt: 1.try_into().unwrap(),
+            runner_id: "test".parse().unwrap(),
+            job_id: "build".parse().unwrap(),
+        }),
         manifest: None,
     })
     .unwrap();
@@ -98,7 +103,7 @@ async fn recovers_and_reuses_signed_path_v1_without_resigning_or_publishing() {
         recovered.manifest.as_ref().unwrap().digest.as_str(),
         PATH_DIGEST
     );
-    assert!(recovered.system.is_none() && recovered.origin.is_none());
+    assert!(recovered.system().is_none() && recovered.origin().is_none());
     assert_eq!(oci.paths().verify(&recovered, key).unwrap().hash(), &hash);
     let foreign = client("test/other", router.clone());
     assert!(foreign.paths().verify(&recovered, key).is_err());
@@ -218,7 +223,7 @@ async fn refuses_tampering_and_cross_package_replay_without_overwriting_a_tag() 
 
     let unbound = IndexEntry::try_from(IndexEntryFields {
         manifest: None,
-        ..(*entry).clone()
+        ..IndexEntryFields::from(&entry)
     })
     .unwrap();
     assert!(oci.paths().verify(&unbound, &key).is_err());
@@ -231,7 +236,7 @@ async fn refuses_tampering_and_cross_package_replay_without_overwriting_a_tag() 
             )
             .unwrap(),
         ),
-        ..(*entry).clone()
+        ..IndexEntryFields::from(&entry)
     })
     .unwrap();
     assert!(oci.paths().verify(&changed, &key).is_err());

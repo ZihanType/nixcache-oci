@@ -91,7 +91,7 @@ impl PlanDocument {
         {
             return workflow_error::SnapshotOrigin2.fail();
         }
-        origin
+        let sources = origin
             .check_sources(
                 &draft.expected,
                 &draft.selection,
@@ -100,11 +100,7 @@ impl PlanDocument {
             )
             .attach()?;
         let round = draft.round;
-        let sources = round
-            .receipts
-            .iter()
-            .map(|(system, f)| (*system, (f.attempt, f.digest.clone())))
-            .collect();
+        let sources = sources.0;
         Ok(SnapshotInput {
             publisher: draft.publisher,
             sources,

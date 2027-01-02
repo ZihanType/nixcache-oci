@@ -5,12 +5,12 @@ use error2::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 
 use crate::{
-    BuildRound, Compression, CoreError, ExpiresAt, FrozenAt, IndexEntry, InputHash, NixHash,
-    NixSignature, PublicKey, Repository, RunAttempt, RunId, SourceRef, StoreBasename, StoreHash,
-    StorePath,
+    BuildRound, Compression, ContentFingerprint, CoreError, ExpiresAt, FrozenAt, IndexEntry,
+    InputHash, NixHash, NixSignature, PublicKey, Repository, RunAttempt, RunId, SourceRef,
+    StoreBasename, StoreHash, StorePath,
     error::{core_error, entry_error},
     retention::RetryOrigin,
-    signature::{OFFICIAL_KEY, fingerprint, verify_signature},
+    signature::{OFFICIAL_KEY, verify_signature},
 };
 
 // 工作流计划与重试消息用十进制文本传递编号，避免 JavaScript 丢失精度。
@@ -138,6 +138,14 @@ impl<'a> PrivateArchive<'a> {
         })
     }
 
+    pub fn entry(&self) -> &'a IndexEntry {
+        self.entry
+    }
+
+    pub fn size(&self) -> NonZeroU64 {
+        self.size
+    }
+
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
@@ -213,16 +221,38 @@ pub struct OfficialEvidenceFields {
     pub signature: NixSignature,
 }
 
+#[must_use]
+pub struct VerifiedOfficial<'a> {
+    evidence: &'a OfficialEvidence,
+    content: ContentFingerprint,
+}
+impl<'a> VerifiedOfficial<'a> {
+    pub fn content(&self) -> &ContentFingerprint {
+        &self.content
+    }
+
+    pub fn path(&self) -> &'a StorePath {
+        &self.evidence.store_path
+    }
+
+    pub fn references(&self) -> &'a [StoreBasename] {
+        &self.evidence.references
+    }
+}
+
 impl OfficialEvidence {
     /// `None` 表示未能取得有效的官方签名证明，调用方据此拒绝免传。
-    pub fn verify(&self) -> Option<(StoreHash, String)> {
-        let proof = fingerprint(
+    pub fn verify(&self) -> Option<VerifiedOfficial<'_>> {
+        let proof = ContentFingerprint::new(
             &self.store_path,
             &self.nar_hash,
             self.nar_size,
             &self.references,
         );
         verify_signature(&OFFICIAL_KEY, &proof, slice::from_ref(&self.signature))?;
-        Some((self.store_path.hash().clone(), proof))
+        Some(VerifiedOfficial {
+            evidence: self,
+            content: proof,
+        })
     }
 }

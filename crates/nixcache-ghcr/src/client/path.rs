@@ -42,9 +42,19 @@ const BINDING: &str = "org.nixos.nixcache.binding";
 pub struct VerifiedPath {
     hash: StoreHash,
     entry: Box<IndexEntry>,
+    size: NonZeroU64,
+    digest: NarDigest,
 }
 
 impl VerifiedPath {
+    pub fn size(&self) -> NonZeroU64 {
+        self.size
+    }
+
+    pub fn digest(&self) -> &NarDigest {
+        &self.digest
+    }
+
     pub fn into_parts(self) -> (StoreHash, IndexEntry) {
         (self.hash, *self.entry)
     }
@@ -201,7 +211,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         else {
             return Ok(false);
         };
-        let (actual, entry) = self.decode(&raw, key).attach()?;
+        let (actual, entry) = self.decode(&raw, key).attach()?.into_parts();
         if actual != *hash || entry.nar_digest != *archive {
             return Err(descriptor_error::TagMismatch2 {
                 expected: tag(hash, archive),
@@ -259,7 +269,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         else {
             return Ok(None);
         };
-        let (actual, entry) = self.decode(&raw, key).attach()?;
+        let (actual, entry) = self.decode(&raw, key).attach()?.into_parts();
         if actual != hash || entry.nar_digest != digest {
             return Err(descriptor_error::TagMismatch2 {
                 expected: canonical,
@@ -281,13 +291,10 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         let tags = labels
             .iter()
             .filter(|name| name.as_str().starts_with(PATH_PREFIX));
-        if let Ok((hash, entry)) = self.decode(raw, key) {
-            let expected = tag(&hash, &entry.nar_digest);
+        if let Ok(verified) = self.decode(raw, key) {
+            let expected = tag(&verified.hash, &verified.entry.nar_digest);
             if tags.clone().all(|name| *name == expected) {
-                return PathCandidate::Verified(VerifiedPath {
-                    hash,
-                    entry: Box::new(entry),
-                });
+                return PathCandidate::Verified(verified);
             }
         }
         // 损坏清单只能提取候选路径以阻断错误回源，绝不能据此恢复内容。
@@ -337,11 +344,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
     }
 
     /// 完整枚举可能包含无标签版本。只从经传输校验的原文读取，仍按本包身份验证规范字节。
-    fn decode(
-        &self,
-        raw: &RawManifest,
-        key: &PublicKey,
-    ) -> Result<(StoreHash, IndexEntry), OciError> {
+    fn decode(&self, raw: &RawManifest, key: &PublicKey) -> Result<VerifiedPath, OciError> {
         let actual = widen(raw.body().len());
         let limit = self.client.limits().max_manifest_bytes();
         if actual > limit {
@@ -403,7 +406,13 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         })
         .context(oci_error::Core2)?;
         // 用唯一的规范清单对照原始字节摘要，连同管理标记、空配置、唯一层和末尾换行一起核对。
-        Ok((self.verify(&entry, key).attach()?.hash().clone(), entry))
+        let verified = self.verify(&entry, key).attach()?;
+        Ok(VerifiedPath {
+            hash: verified.hash().clone(),
+            size: verified.size(),
+            digest: verified.digest().clone(),
+            entry: Box::new(entry),
+        })
     }
 
     /// 仅复用已验签的原始绑定重建同一清单；调用方须先下载并核验正文。
@@ -442,7 +451,6 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         key: &PublicKey,
         sign: impl FnOnce(&str) -> NixSignature,
     ) -> Result<(), OciError> {
-        entry.validate_structure().context(oci_error::Core2)?;
         let signed = verified_content(entry, key)
             .context(descriptor_error::Signature2)
             .context(oci_error::InvalidDescriptor2)?;

@@ -596,10 +596,13 @@ impl Graph {
                         .into_iter()
                         .eq(targets.iter()) =>
             {
-                Some(PartialBuild {
-                    derivations: targets.into_iter().collect(),
-                    outputs: outputs.iter().cloned().collect(),
-                })
+                Some(
+                    PartialBuild::new(
+                        targets.into_iter().collect(),
+                        outputs.iter().cloned().collect(),
+                    )
+                    .context(proxy_error::Project2)?,
+                )
             }
             Report::Complete(results) => {
                 let mut actual = HashMap::new();

@@ -271,13 +271,16 @@ impl<'a> Plan<'a> {
         else {
             return workflow_error::UnconfirmedCommit2.fail();
         };
-        if actual.digest() != prepared.digest() || actual.body() != prepared.body() {
+        if actual.body() != prepared.body() {
             return workflow_error::CommitContent2.fail();
         }
         let published = Production::load(oci, self.key(), Some(prepared.digest()))
             .await
             .context(workflow_error::Builder2)?;
-        self.snapshot.check_published(&published).attach()?;
+        let matched = self.snapshot.published(&published).attach()?;
+        if matched.digest() != actual.digest() {
+            return workflow_error::CommitContent2.fail();
+        }
         Ok(Record {
             plan: self,
             purpose: Purpose::Snapshot,
@@ -402,6 +405,11 @@ pub(crate) fn selection(
     Ok((expected, attempts))
 }
 
+#[must_use]
+struct ReceiptSources(BTreeMap<SystemArch, (RunAttempt, ContentDigest)>);
+#[must_use]
+struct BoundReceipt<'a>(&'a FrozenReceipt);
+
 impl RoundDraft {
     fn has_current_receipt(&self) -> bool {
         self.receipts
@@ -415,7 +423,7 @@ impl RoundDraft {
         selected: &BTreeMap<SystemArch, RunAttempt>,
         key: &PublicKey,
         frozen_at: UtcDateTime,
-    ) -> Result<()> {
+    ) -> Result<ReceiptSources> {
         // 每个选定来源恰好对应一份有效回执或一项拒绝，未交付回执的平台只计入预期数。
         if !self.has_current_receipt()
             || self.receipts.len().checked_add(self.rejected.len()) != Some(selected.len())
@@ -434,35 +442,41 @@ impl RoundDraft {
         {
             return workflow_error::SourceSelection2.fail();
         }
+        let mut sources = BTreeMap::new();
         for (system, frozen) in &self.receipts {
-            self.check_receipt(system, frozen, key, frozen_at)
+            let BoundReceipt(receipt) = self
+                .bind_receipt(system, frozen, key, frozen_at)
                 .context(workflow_error::Receipt2)?;
+            sources.insert(
+                receipt.submission.receipt.system,
+                (receipt.attempt, receipt.digest.clone()),
+            );
         }
-        Ok(())
+        Ok(ReceiptSources(sources))
     }
 
-    fn check_receipt(
+    fn bind_receipt<'a>(
         &self,
         system: &SystemArch,
-        frozen: &FrozenReceipt,
+        frozen: &'a FrozenReceipt,
         key: &PublicKey,
         at: UtcDateTime,
-    ) -> result::Result<(), ReceiptFailure> {
+    ) -> result::Result<BoundReceipt<'a>, ReceiptFailure> {
         let submission = &frozen.submission;
         let receipt = &submission.receipt;
         if receipt.repo != self.repo
             || receipt.system != *system
-            || submission.capture.input.as_ref() != Some(&self.input)
+            || submission.capture.input != self.input
             || receipt.origin.run_id != self.run
             || BuildRound::from(frozen.attempt) > self.attempt
-            || receipt.public_key.as_ref() != Some(key)
+            || &submission.key != key
         {
             return receipt_failure::Identity2.fail();
         }
         if at < receipt.timestamp.utc() || at >= submission.expires_at.utc() {
             return receipt_failure::Expired2.fail();
         }
-        Ok(())
+        Ok(BoundReceipt(frozen))
     }
 
     async fn receive(
@@ -478,9 +492,10 @@ impl RoundDraft {
         let path = dir.join(format!("receipt-{system}.enc"));
         let frozen = open_receipt(session, &path, *system, attempt, &self.input)
             .context(receipt_failure::Artifact2)?;
-        self.check_receipt(system, &frozen, key, UtcDateTime::now())
+        let BoundReceipt(bound) = self
+            .bind_receipt(system, &frozen, key, UtcDateTime::now())
             .attach()?;
-        let private = &frozen.submission.capture.private;
+        let private = &bound.submission.capture.private;
         let reuse = attempt != session.attempt().context(receipt_failure::Artifact2)?;
         let mut manifests = Vec::new();
         let mut blobs = HashMap::new();
@@ -620,16 +635,16 @@ async fn prepare<'a>(
         for item in &frozen.submission.capture.paths {
             let hash = item.path.hash().clone();
             let message = content(item);
-            check_content(&mut incoming, &hash, &message).context(workflow_error::Builder2)?;
+            check_content(&mut incoming, &message).context(workflow_error::Builder2)?;
             if production
                 .entries
                 .get(&hash)
-                .is_some_and(|entry| entry.fingerprint() != message)
+                .is_some_and(|entry| entry.fingerprint() != message.message())
                 || production
                     .ledger
                     .missing_content
                     .get(&hash)
-                    .is_some_and(|proof| proof.fingerprint() != message)
+                    .is_some_and(|proof| proof.fingerprint() != message.message())
             {
                 return workflow_error::PublicationConflict2.fail();
             }
@@ -657,12 +672,7 @@ async fn prepare<'a>(
                 continue;
             }
         }
-        if !probes.insert(
-            capture
-                .probe
-                .clone()
-                .context(workflow_error::MissingProbe2)?,
-        ) {
+        if !probes.insert(capture.probe.clone()) {
             return workflow_error::DuplicateProbe2.fail();
         }
         for path in &capture.runtime {

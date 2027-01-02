@@ -29,6 +29,6 @@ pub(crate) fn fields(hash: &StoreHash, name: &str) -> IndexEntryFields {
         nar_digest: digest,
         nar_size: 100.try_into().unwrap(),
         added: "2026-08-29T00:00:00Z".parse().unwrap(),
-        origin: None,
+        origin: Some(origin(1, "build")),
     }
 }

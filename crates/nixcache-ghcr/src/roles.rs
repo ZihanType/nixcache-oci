@@ -11,8 +11,8 @@ use time::UtcDateTime;
 
 use crate::{
     BlobTransfer, ContentDigest, DeletionConfirmation, GhcrConfig, GitHubPackageVersion,
-    OciClient as Reader, OciError, OciImageManifest, PreparedIndex, RegistryCredentials,
-    ReqwestTransport, UploadedLedger,
+    OciClient as Reader, OciError, PreparedIndex, RegistryCredentials, ReqwestTransport,
+    UploadedLedger,
     client::{ArchiveUpload, ReadRetry},
     create_tokio_reqwest_client,
 };
@@ -178,7 +178,7 @@ impl<R: Replace, K> OciClient<R, K> {
     pub fn reuse_shards(
         &self,
         _: K,
-        manifest: &OciImageManifest,
+        manifest: &PreparedIndex,
         ledger: &UploadedLedger,
         now: UtcDateTime,
     ) -> Result<PreparedIndex, OciError> {

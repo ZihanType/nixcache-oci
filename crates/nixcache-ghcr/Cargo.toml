@@ -7,7 +7,7 @@ edition = "2024"
 default = []
 loom = ["dep:loom"]
 # 仅供隔离测试使用，允许本机回环端口。
-test-ghcr = []
+test-ghcr = ["nixcache-core/test-ghcr"]
 
 [dependencies]
 # Workspace crates

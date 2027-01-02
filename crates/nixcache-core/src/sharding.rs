@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     ShardMerkleHash,
     error::{CoreError, TypeError, core_error, shard_error, type_error},
-    types::{IndexEntry, NUM_SHARDS, ShardDescriptor, StoreHash},
+    types::{IndexEntry, NUM_SHARDS, ShardDataPayload, ShardDescriptor, StoreHash},
     widen,
 };
 
@@ -138,43 +138,30 @@ pub fn partition_hashes_by_shard(hashes: &[StoreHash]) -> HashMap<ShardId, Vec<S
 ///
 /// 条目按 StoreHash 的 canonical 字典序排序。每个条目先生成叶子，之后
 /// 使用带层级和基数标记的二叉树归并；最终再将 shard 身份包进 shard root。
-pub fn compute_shard_merkle_hash(
-    shard_id: ShardId,
-    entries: &HashMap<StoreHash, IndexEntry>,
-) -> Result<ShardMerkleHash, CoreError> {
-    let root = compute_shard_root_bytes(shard_id, entries).attach()?;
-    format_digest(root).parse().context(core_error::Type2)
-}
-
-fn compute_shard_root_bytes(
-    shard_id: ShardId,
-    entries: &HashMap<StoreHash, IndexEntry>,
-) -> Result<DigestBytes, CoreError> {
-    let mut sorted_hashes: Vec<&StoreHash> = entries.keys().collect();
-    sorted_hashes.sort();
-
-    let mut leaves = Vec::with_capacity(sorted_hashes.len());
-    for hash in sorted_hashes {
-        let entry = entries.get(hash).expect("entry key collected from map");
-        validate_entry_identity(hash, entry, shard_id).attach()?;
-        leaves.push(entry_leaf_hash(hash, entry).attach()?);
-    }
-
+pub fn compute_shard_merkle_hash(payload: &ShardDataPayload) -> Result<ShardMerkleHash, CoreError> {
+    let shard_id = payload.shard_id;
+    let mut entries: Vec<_> = payload.entries.values().collect();
+    entries.sort_unstable_by_key(|entry| entry.store_hash());
+    let leaves = entries
+        .iter()
+        .map(|e| entry_leaf_hash(e))
+        .collect::<Vec<_>>();
     let subtree_root = layered_root(&leaves, SHARD_NODE_DOMAIN);
-    Ok(hash_with_encoder(SHARD_ROOT_DOMAIN, |encoder| {
+    let root = hash_with_encoder(SHARD_ROOT_DOMAIN, |encoder| {
         encoder.u16(shard_id.get());
         encoder.bytes(&shard_id_to_prefix_bytes(shard_id));
         encoder.u64(widen(entries.len()));
         encoder.digest(subtree_root);
-    }))
+    });
+    format_digest(root).parse().context(core_error::Type2)
 }
 
-fn entry_leaf_hash(hash: &StoreHash, entry: &IndexEntry) -> Result<DigestBytes, CoreError> {
+fn entry_leaf_hash(entry: &IndexEntry) -> DigestBytes {
     let nar_digest = entry.nar_digest.bytes_sha256();
-    Ok(hash_with_encoder(ENTRY_LEAF_DOMAIN, |encoder| {
-        encoder.bytes(hash.as_bytes());
-        encoder.string(&entry.name);
-        encoder.option_string(entry.system.map(|system| system.as_str()));
+    hash_with_encoder(ENTRY_LEAF_DOMAIN, |encoder| {
+        encoder.bytes(entry.store_hash().as_bytes());
+        encoder.string(entry.name());
+        encoder.option_string(entry.system().map(|system| system.as_str()));
 
         encoder.string(&entry.narinfo_meta.store_path);
         encoder.string(&entry.narinfo_meta.nar_basename);
@@ -194,7 +181,7 @@ fn entry_leaf_hash(hash: &StoreHash, entry: &IndexEntry) -> Result<DigestBytes, 
         }
         encoder.u64(entry.nar_size.get());
         encoder.string(&entry.added);
-        match &entry.origin {
+        match entry.origin() {
             Some(origin) => {
                 encoder.u8(1);
                 encoder.option_u64(Some(origin.run_id.get()));
@@ -204,7 +191,7 @@ fn entry_leaf_hash(hash: &StoreHash, entry: &IndexEntry) -> Result<DigestBytes, 
             }
             None => encoder.u8(0),
         }
-    }))
+    })
 }
 
 /// 计算 32 个分片的 v10 全局 Merkle Root Hash。
@@ -226,18 +213,16 @@ pub fn compute_merkle_root(shards: &[ShardDescriptor]) -> Result<String, CoreErr
 }
 
 fn descriptor_leaf_hash(descriptor: &ShardDescriptor) -> Result<DigestBytes, CoreError> {
-    let blob_digest = descriptor
-        .blob_digest
-        .as_ref()
-        .map(|digest| digest.bytes_sha256());
+    let blob = descriptor.blob.as_ref();
+    let blob_digest = blob.map(|b| b.digest.bytes_sha256());
     let merkle_hash = descriptor.merkle_hash.bytes_sha256();
     Ok(hash_with_encoder(DESCRIPTOR_LEAF_DOMAIN, |encoder| {
         encoder.u16(descriptor.shard_id.get());
-        encoder.bytes(descriptor.prefix.as_bytes());
+        encoder.bytes(&shard_id_to_prefix_bytes(descriptor.shard_id));
         encoder.option_digest(blob_digest);
-        encoder.u64(descriptor.compressed_size);
-        encoder.u64(descriptor.uncompressed_size);
-        encoder.u64(widen(descriptor.entry_count));
+        encoder.u64(blob.map_or(0, |b| b.compressed_size.get()));
+        encoder.u64(blob.map_or(0, |b| b.uncompressed_size.get()));
+        encoder.u64(widen(descriptor.entry_count()));
         encoder.digest(merkle_hash);
     }))
 }
@@ -262,7 +247,6 @@ fn index_shard_descriptors(shards: &[ShardDescriptor]) -> Result<Vec<&ShardDescr
             .build()
             .context(core_error::InvalidShardSet2));
         }
-        descriptor.validate_structure().attach()?;
         *slot = Some(descriptor);
     }
 
@@ -291,30 +275,6 @@ pub fn diff_shard_descriptors(
         .zip(new)
         .filter_map(|(old, new)| (old != new).then_some(new.shard_id))
         .collect())
-}
-
-fn validate_entry_identity(
-    hash: &StoreHash,
-    entry: &IndexEntry,
-    shard_id: ShardId,
-) -> Result<(), CoreError> {
-    if hash.shard_id() != shard_id {
-        return Err(shard_error::WrongShard2 {
-            hash: hash.clone(),
-            id: shard_id,
-        }
-        .build()
-        .context(core_error::InvalidShard2));
-    }
-    if entry.store_hash() != hash {
-        return Err(shard_error::Path2 {
-            hash: hash.clone(),
-            path: Box::new(entry.narinfo_meta.store_path.clone()),
-        }
-        .build()
-        .context(core_error::InvalidShard2));
-    }
-    Ok(())
 }
 
 fn layered_root(leaves: &[DigestBytes], node_domain: &str) -> DigestBytes {
@@ -471,8 +431,7 @@ mod tests {
     use crate::{
         CacheIndexRoot, Compression, IndexEntry, IndexEntryFields, NarDigest, NarInfoFields,
         NarInfoMeta, RunAttempt, ShardBlobDigest, ShardDataPayload, ShardDescriptor, ShardId,
-        StoreHash, SystemArch, compute_merkle_root, compute_shard_merkle_hash,
-        diff_shard_descriptors,
+        StoreHash, SystemArch, compute_merkle_root, diff_shard_descriptors,
         fixtures::{fields, origin},
         json::from_str,
     };
@@ -554,12 +513,17 @@ mod tests {
         let shard_id = hash.shard_id();
         let base = test_entry(&hash);
         let base_hash =
-            compute_shard_merkle_hash(shard_id, &HashMap::from([(hash.clone(), base.clone())]))
+            ShardDataPayload::with_entries(shard_id, HashMap::from([(hash.clone(), base.clone())]))
+                .unwrap()
+                .compute_merkle_hash()
                 .expect("base entry must hash");
 
         let root_for = |input: IndexEntryFields| {
             let entry = IndexEntry::try_from(input).unwrap();
-            compute_shard_merkle_hash(shard_id, &HashMap::from([(hash.clone(), entry)])).unwrap()
+            ShardDataPayload::with_entries(shard_id, HashMap::from([(hash.clone(), entry)]))
+                .unwrap()
+                .compute_merkle_hash()
+                .unwrap()
         };
         let changed = |edit: &dyn Fn(&mut IndexEntryFields)| {
             let mut input = fields(&hash, "pkg");
@@ -626,8 +590,14 @@ mod tests {
         reversed.insert(other_hash.clone(), test_entry(&other_hash));
         reversed.insert(hash.clone(), test_entry(&hash));
         assert_eq!(
-            compute_shard_merkle_hash(shard_id, &two_entries).unwrap(),
-            compute_shard_merkle_hash(shard_id, &reversed).unwrap()
+            ShardDataPayload::with_entries(shard_id, two_entries)
+                .unwrap()
+                .compute_merkle_hash()
+                .unwrap(),
+            ShardDataPayload::with_entries(shard_id, reversed)
+                .unwrap()
+                .compute_merkle_hash()
+                .unwrap()
         );
     }
 
@@ -649,7 +619,7 @@ mod tests {
 
         let hash = test_hash();
         let entries = HashMap::from([(hash.clone(), test_entry(&hash))]);
-        assert!(compute_shard_merkle_hash(0.try_into().unwrap(), &entries).is_err());
+        assert!(ShardDataPayload::with_entries(0.try_into().unwrap(), entries).is_err());
         assert!(ShardId::try_from(u16::try_from(NUM_SHARDS).expect("v10 固定 32 个分片")).is_err());
         assert!(ShardId::try_from(u16::MAX).is_err());
         assert!(from_str::<ShardId>("32").is_err());
@@ -659,7 +629,7 @@ mod tests {
 
     #[test]
     fn root_is_order_independent_but_requires_a_complete_set() {
-        let root = CacheIndexRoot::new("owner/repo", "registry").unwrap();
+        let root = CacheIndexRoot::new("owner/repo", "ghcr.io").unwrap();
         let expected = compute_merkle_root(&root.shards).unwrap();
         let mut reversed = root.shards.clone();
         reversed.reverse();
@@ -705,8 +675,41 @@ mod tests {
     }
 
     #[test]
+    fn replacement_is_atomic_when_the_total_overflows() {
+        let mut root = CacheIndexRoot::new("owner/repo", "ghcr.io").unwrap();
+        root.set_publication(
+            root.generated.clone(),
+            "cache:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                .parse()
+                .unwrap(),
+        );
+        let first = descriptor(0);
+        let large = ShardDescriptor::new(
+            first.shard_id,
+            first.blob.as_ref().unwrap().digest.clone(),
+            1,
+            1,
+            usize::MAX,
+            first.merkle_hash.clone(),
+        )
+        .unwrap();
+        root.replace_shard(large).unwrap();
+        let before = root.clone();
+        assert!(root.replace_shard(descriptor(1)).is_err());
+        assert_eq!(before, root);
+        assert_eq!(root.total_entries(), usize::MAX);
+        let mut unordered = root.shards.clone();
+        unordered.reverse();
+        let raw = to_string(&root).unwrap().replace(
+            &to_string(&root.shards).unwrap(),
+            &to_string(&unordered).unwrap(),
+        );
+        assert!(from_str::<CacheIndexRoot>(&raw).is_err());
+    }
+
+    #[test]
     fn diff_compares_full_descriptors_by_id() {
-        let mut root = CacheIndexRoot::new("owner/repo", "registry").unwrap();
+        let mut root = CacheIndexRoot::new("owner/repo", "ghcr.io").unwrap();
         assert!(root.replace_shard(descriptor(7)).is_err());
         root.set_publication(
             root.generated.clone(),

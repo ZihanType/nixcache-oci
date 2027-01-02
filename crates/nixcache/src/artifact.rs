@@ -340,8 +340,8 @@ impl Context {
         let view = ReceiptView::parse(bytes).context(artifact_error::ReceiptData2)?;
         let submission = view.submission();
         let receipt = &submission.receipt;
-        if Some(self.attempt) != submission.capture.attempt
-            || self.input != submission.capture.input
+        if self.attempt != submission.capture.attempt
+            || self.input.as_ref() != Some(&submission.capture.input)
             || self.system != Some(receipt.system)
             || receipt.origin.run_id != self.run
             || receipt.origin.run_attempt != self.attempt
@@ -916,7 +916,7 @@ mod tests {
         for size in [0, 31, 33] {
             let input = STANDARD.encode(vec![0; size]);
             assert!(matches!(
-                decode_key(input.as_str().as_bytes()),
+                decode_key(input.as_bytes()),
                 Err(ArtifactError::KeyLength { .. })
             ));
         }
@@ -954,7 +954,7 @@ mod tests {
         };
         let view = origin.receipt(bytes).unwrap();
         assert_eq!(view.bytes, bytes);
-        assert_eq!(view.submission.capture.input, origin.input);
+        assert_eq!(Some(&view.submission.capture.input), origin.input.as_ref());
         assert_eq!(view.submission.receipt.origin.run_id, origin.run);
         let changed = Context {
             input: Some("other".parse().unwrap()),

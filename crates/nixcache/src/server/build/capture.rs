@@ -114,8 +114,8 @@ pub async fn capture(
                 || &receipt.repo != repo
                 || origin.run_id != run
                 || origin.run_attempt != attempt
-                || submission.capture.input.as_ref() != Some(&input)
-                || submission.capture.attempt != Some(attempt)
+                || submission.capture.input != input
+                || submission.capture.attempt != attempt
             {
                 return Err(build_error::CaptureIdentity2
                     .build()
@@ -483,7 +483,7 @@ async fn reuse<'a>(
             Some(Evidence::Official(proof))
                 if proof
                     .verify()
-                    .is_some_and(|(h, msg)| h == hash && msg == expected) =>
+                    .is_some_and(|verified| verified.content() == &expected) =>
             {
                 None
             }
@@ -510,7 +510,7 @@ async fn reuse<'a>(
                     matches!(evidence, Some(Evidence::Official(_)) | None)
                         && proof
                             .verify()
-                            .is_some_and(|(h, msg)| h == hash && msg == expected)
+                            .is_some_and(|verified| verified.content() == &expected)
                 }
             };
             if valid {
@@ -737,7 +737,7 @@ fn collect_outcomes(
                     hash.clone(),
                     Delivery {
                         archive: stored.entry.nar_digest.clone(),
-                        stored: stored.entry.narinfo_meta.file_size.map(|size| size.get()),
+                        stored: Some(stored.size()),
                         verified: has_private_signature(&index.key, &expected, &item.signatures),
                         covered,
                         served: index.delivered(&hash, &stored.entry),
@@ -906,13 +906,14 @@ async fn complete(
     let mut capture = Capture {
         build_json_mode: CaptureMode::BuildClosure,
         partial: scope.partial,
-        input: Some(uploader.input.clone()),
-        attempt: Some(attempt),
+        input: uploader.input.clone(),
+        attempt,
         roots: scope.roots,
         paths,
         runtime,
-        probe: Some(probe),
-        ..Default::default()
+        probe,
+        private: HashMap::new(),
+        restores: HashMap::new(),
     };
     let invalid = |stage, error| {
         uploader.failures.record(

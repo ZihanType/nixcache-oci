@@ -15,7 +15,7 @@ use time::Duration;
 use super::*;
 use crate::{
     BuilderError,
-    production::check_ledger_and_references,
+    production::LinkedIndex,
     round::rejection::{read_error, receipt_failure},
     validation::ProductionError,
 };
@@ -38,7 +38,7 @@ fn inputs() -> Inputs {
     Inputs {
         run_id: Some(submission.receipt.origin.run_id),
         run_attempt: Some(attempt(2)),
-        public_key: submission.receipt.public_key.clone(),
+        public_key: Some(submission.key.clone()),
         ..Default::default()
     }
 }
@@ -220,7 +220,7 @@ fn selecting_existing_compression_does_not_rewrite_uploaded_outcome() {
     assert_ne!(uploaded.nar_digest, chosen.nar_digest);
     assert_eq!(uploaded.fingerprint(), chosen.fingerprint());
     assert!(submission.capture.private[&hash].staged);
-    submission.validate(plan.key()).unwrap();
+    assert_eq!(&submission.key, plan.key());
     let read: Submission = from_slice(&to_vec(submission).unwrap()).unwrap();
     assert_eq!(read.receipt, submission.receipt);
     let decoded: PlanDraft = from_slice(plan.record().bytes()).unwrap();
@@ -246,7 +246,13 @@ fn sources_require_disjoint_exact_partition_and_fresh_current_receipt() {
     round
         .receipts
         .insert(OTHER, FrozenReceipt::parse(attempt(2), second).unwrap());
-    check(round, at.checked_add(Duration::hours(47)).unwrap()).unwrap();
+    assert_eq!(
+        check(round, at.checked_add(Duration::hours(47)).unwrap())
+            .unwrap()
+            .0
+            .len(),
+        2
+    );
     assert!(check(round, at.checked_add(Duration::days(2)).unwrap()).is_err());
     assert!(check(round, at.checked_sub(Duration::seconds(1)).unwrap()).is_err());
     assert!(
@@ -257,7 +263,7 @@ fn sources_require_disjoint_exact_partition_and_fresh_current_receipt() {
     round.rejected.insert(SYSTEM, Rejection::Isolated {});
     assert!(check(round, at).is_err());
     assert!(round.receipts.remove(&SYSTEM).is_some());
-    check(round, at).unwrap();
+    assert_eq!(check(round, at).unwrap().0[&OTHER].0, attempt(2));
     round.input = "sample-other".parse().unwrap();
     assert!(check(round, at).is_err());
 }
@@ -278,13 +284,22 @@ fn ledger_must_contain_the_chosen_hash_even_when_counts_match() {
         )
         .unwrap(),
     );
+    let oci = OciClient::read_with_transport(
+        "ghcr.io",
+        &REPO.parse().unwrap(),
+        RegistryCredentials::anonymous(),
+        MockRouterTransport::new(),
+        Default::default(),
+    )
+    .unwrap();
+    let entry = ExportedStorePath::verify(&oci, entry, inputs().public_key().unwrap()).unwrap();
     let entries = HashMap::from([(hash.clone(), Arc::new(entry))]);
     ledger.uploads.insert(
         StoreHash::parse(&"2".repeat(32)).unwrap(),
         ledger.updated.clone(),
     );
     assert!(matches!(
-        check_ledger_and_references(&ledger, &entries),
+        LinkedIndex::seal(entries.clone(), ledger.clone()),
         Err(BuilderError::Production {
             source: ProductionError::MissingArchive { .. },
             ..
@@ -292,7 +307,7 @@ fn ledger_must_contain_the_chosen_hash_even_when_counts_match() {
     ));
     ledger.uploads.clear();
     ledger.uploads.insert(hash, ledger.updated.clone());
-    check_ledger_and_references(&ledger, &entries).unwrap();
+    assert!(LinkedIndex::seal(entries, ledger).is_ok());
 }
 
 #[test]

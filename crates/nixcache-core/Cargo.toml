@@ -3,6 +3,9 @@ name = "nixcache-core"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+test-ghcr = []
+
 [dependencies]
 base64 = { workspace = true, features = ["alloc"] }
 error2 = { workspace = true, features = ["derive"] }

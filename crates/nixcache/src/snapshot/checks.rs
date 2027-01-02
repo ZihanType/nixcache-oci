@@ -1,12 +1,11 @@
 //! 同一正文的 HEAD 和受控清单的 GET 互不替代。只有明确的缺失能作为后续复核依据。
-use error2::prelude::*;
 use std::{
     collections::{BTreeMap, HashSet},
     convert::Infallible,
     num::NonZeroU64,
 };
 
-use super::{Faults, Level, Stats, WorkflowError};
+use error2::prelude::*;
 use futures_util::{StreamExt, stream};
 use nixcache_core::{
     BuildRound, ExpiresAt, FrozenAt, NarDigest, PublicKey, Repository, RunId, SnapshotId,
@@ -20,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::to_string;
 
 use self::Status::*;
+use super::{Faults, Level, Stats, WorkflowError};
 use crate::{
     BuilderError,
     progress::Progress,
@@ -281,6 +281,7 @@ pub(super) struct Fault(Observation);
 
 impl TryFrom<Observation> for Fault {
     type Error = WorkflowError;
+
     fn try_from(observation: Observation) -> Result<Self, Self::Error> {
         if !observation.failed() {
             return workflow_error::DiagnosticScope2.fail();
@@ -293,9 +294,11 @@ impl Fault {
     pub(super) fn expected(&self) -> &ManagedArchive {
         &self.0.expected
     }
+
     pub(super) fn check_body(&self) -> bool {
         matches!(self.0.blob_status(), Some(Missing | Conflict))
     }
+
     pub(super) fn check_manifest(&self) -> bool {
         matches!(self.0.manifest.status(), Some(Missing | Conflict))
     }
@@ -338,15 +341,19 @@ impl Identity {
     pub(super) fn run(&self) -> RunId {
         self.run
     }
+
     pub(super) fn round(&self) -> BuildRound {
         self.round
     }
+
     pub(super) fn digest(&self) -> &SnapshotId {
         &self.snapshot_digest
     }
+
     pub(super) fn expires_at(&self) -> ExpiresAt {
         self.expires_at
     }
+
     pub(super) fn frozen_at(&self) -> FrozenAt {
         self.frozen_at
     }
@@ -376,6 +383,7 @@ struct EvidenceWire {
 
 impl TryFrom<EvidenceWire> for Evidence {
     type Error = WorkflowError;
+
     fn try_from(wire: EvidenceWire) -> Result<Self, Self::Error> {
         if wire.faults.is_empty() {
             return workflow_error::DiagnosticScope2.fail();
@@ -401,9 +409,11 @@ impl Evidence {
     pub(super) fn identity(&self) -> &Identity {
         &self.identity
     }
+
     pub(super) fn faults(&self) -> &BTreeMap<StoreHash, Fault> {
         &self.faults
     }
+
     pub(super) fn repairable(&self) -> bool {
         self.faults
             .values()
@@ -658,13 +668,8 @@ mod tests {
     impl ManagedArchive {
         pub(in crate::snapshot) fn fixture(entry: &IndexEntry) -> Self {
             let sub: Submission = from_str(include_str!("../round/receipt.json")).unwrap();
-            let signed = check_entry(
-                entry,
-                &entry.fingerprint(),
-                sub.receipt.public_key.as_ref().unwrap(),
-                SystemArch::X86_64Linux,
-            )
-            .unwrap();
+            let signed =
+                check_entry(entry, &entry.content(), &sub.key, SystemArch::X86_64Linux).unwrap();
             Self::try_from(signed).unwrap()
         }
     }

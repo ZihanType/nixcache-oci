@@ -4,11 +4,11 @@ use std::ops::Deref;
 use error2::prelude::*;
 use nixcache_core::{
     CacheIndexRoot, IndexEntry, PublicKey, Repository, ShardBlobDigest, ShardDataPayload,
-    UploadLedger,
+    UploadLedger, metadata::PrivateArchive,
 };
 use nixcache_ghcr::{
     BlobTransfer, ContentDigest, DeletionConfirmation, GhcrConfig, OciClient as Reader, OciError,
-    OciImageManifest, PreparedIndex, RegistryCredentials, ReqwestTransport, UploadedLedger,
+    PreparedIndex, RegistryCredentials, ReqwestTransport, UploadedLedger,
     client::ReadRetry,
     roles::{
         CheckPermissions, DeletePackage, Gc, Init, Metadata, OciClient, Rebuild, Repair, Replace,
@@ -20,6 +20,7 @@ use time::UtcDateTime;
 use crate::{
     BuilderError,
     command::Ticket,
+    error::builder_error,
     init::EmptyIndex,
     nix::{
         exporter::{LocalArchive, LocalPath},
@@ -29,7 +30,8 @@ use crate::{
     rebuild::{ProbePassed, RebuiltIndex},
     receipt::has_private_signature,
     retention::Reclaimable,
-    snapshot::archives::verify_uploaded,
+    snapshot::archives::verify_body,
+    validation::receipt_error,
 };
 
 struct Permit;
@@ -103,7 +105,10 @@ pub(crate) struct VerifiedBody<'a, R: Role> {
 
 impl<'a, R: Role> VerifiedBody<'a, R> {
     async fn read(writer: &'a Access<R>, entry: IndexEntry) -> Result<Self, BuilderError> {
-        let bytes = verify_uploaded(writer, &entry).await.attach()?;
+        let path = PrivateArchive::from_entry(&entry)
+            .context(receipt_error::Compression2)
+            .context(builder_error::Receipt2)?;
+        let bytes = verify_body(writer, path).await.attach()?;
         Ok(Self {
             writer,
             entry,
@@ -136,6 +141,7 @@ impl VerifiedBody<'_, Repair> {
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
     }
+
     pub(crate) async fn restore_path(self, key: &PublicKey) -> Result<bool, OciError> {
         self.writer
             .0
@@ -170,7 +176,7 @@ impl<R: Metadata> Access<R> {
 impl<R: Replace> Access<R> {
     pub(crate) fn reuse_shards(
         &self,
-        manifest: &OciImageManifest,
+        manifest: &PreparedIndex,
         ledger: &UploadedLedger,
         now: UtcDateTime,
     ) -> Result<PreparedIndex, OciError> {

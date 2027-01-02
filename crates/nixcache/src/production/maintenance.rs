@@ -90,7 +90,7 @@ impl Changes<Gc> {
             .checked()
             .context(builder_error::Core2)?
             .expired_hashes(
-                entries.iter().map(|(hash, entry)| (hash, entry.as_ref())),
+                entries.iter().map(|(hash, entry)| (hash, entry.entry())),
                 days,
                 now,
             )
@@ -102,17 +102,13 @@ impl Changes<Gc> {
                 .remove(hash)
                 .ok_or_else(|| retention_error::MissingExpired2 { hash: hash.clone() }.build())
                 .context(builder_error::Retention2)?;
-            let proof = entry
-                .manifest
-                .as_ref()
-                .ok_or_else(|| retention_error::MissingManifest2 { hash: hash.clone() }.build())
-                .context(builder_error::Retention2)?;
             ledger.uploads.remove(hash);
             ledger.isolated.remove(hash);
             ledger.repaired.remove(hash);
-            ledger
-                .retired_paths
-                .insert(proof.digest.clone(), entry.narinfo_meta.store_path.clone());
+            ledger.retired_paths.insert(
+                entry.manifest_digest().clone(),
+                entry.narinfo_meta.store_path.clone(),
+            );
             self.dirty.insert(hash.shard_id());
             removed.push(entry);
         }
@@ -125,7 +121,7 @@ impl Changes<Gc> {
             .map(|entry| ExpiredPath {
                 store_path: entry.narinfo_meta.store_path.to_string(),
                 nar_digest: entry.nar_digest.clone(),
-                stored_bytes: entry.narinfo_meta.file_size.map(|n| n.get()),
+                stored_bytes: Some(entry.file_size()),
                 shared: live.contains(&entry.nar_digest),
             })
             .collect::<Vec<_>>();

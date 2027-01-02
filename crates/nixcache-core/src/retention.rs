@@ -10,13 +10,13 @@ use serde::{Deserialize, Serialize};
 use time::{SignedDuration, UtcDateTime};
 
 use crate::{
-    BuildRound, CoreError, IndexEntry, LedgerError, NarDigest, NixHash, NixSignature, Repository,
-    RunAttempt, RunId, SnapshotId, SnapshotRetry, StoreHash, StorePath, Timestamp,
+    BuildRound, CoreError, IndexEntry, LedgerError, NarDigest, NixHash, NixSignature, RegistryHost,
+    Repository, RunAttempt, RunId, SnapshotId, SnapshotRetry, StoreHash, StorePath, Timestamp,
     error::{checked, core_error, ledger_error},
     maps::{unique_set, unique_tree},
     metadata::OfficialEvidence,
     signature::fingerprint,
-    types::{omitted_only, valid_text},
+    types::{Version, omitted_only},
 };
 
 pub const UPLOAD_LEDGER_VERSION: u32 = 3;
@@ -372,12 +372,17 @@ impl TryFrom<UploadLedgerDraft> for UploadLedger {
 
 impl UploadLedger {
     pub fn new(repo: String, registry: String, now: UtcDateTime) -> Result<Self, CoreError> {
-        Self::for_repository(repo.parse().context(core_error::Type2)?, registry, now).attach()
+        Self::for_repository(
+            repo.parse().context(core_error::Type2)?,
+            RegistryHost::try_from(registry).context(core_error::Type2)?,
+            now,
+        )
+        .attach()
     }
 
     pub fn for_repository(
         repo: Repository,
-        registry: String,
+        registry: RegistryHost,
         now: UtcDateTime,
     ) -> Result<Self, CoreError> {
         UploadLedgerDraft::empty(repo, registry, now)
@@ -413,9 +418,9 @@ impl UploadLedger {
 #[non_exhaustive]
 #[must_use]
 pub struct UploadLedgerDraft {
-    pub version: u32,
+    version: Version<UPLOAD_LEDGER_VERSION>,
     pub repo: Repository,
-    pub registry: String,
+    pub registry: RegistryHost,
     pub updated: Timestamp,
     // 重建时剩余压缩版本和冲突副本也享有完整保留期，不以原始创建时间提前回收。
     #[serde(
@@ -499,9 +504,13 @@ impl UploadLedgerDraft {
         self.try_into().attach()
     }
 
-    fn empty(repo: Repository, registry: String, now: UtcDateTime) -> Result<Self, CoreError> {
+    fn empty(
+        repo: Repository,
+        registry: RegistryHost,
+        now: UtcDateTime,
+    ) -> Result<Self, CoreError> {
         Ok(Self {
-            version: UPLOAD_LEDGER_VERSION,
+            version: Version,
             repo,
             registry,
             updated: Timestamp::precise(now).context(core_error::Type2)?,
@@ -523,9 +532,6 @@ impl UploadLedgerDraft {
 
     fn validate(&self) -> Result<(), CoreError> {
         let mut errors = Vec::new();
-        if self.version != UPLOAD_LEDGER_VERSION || !valid_text(&self.registry) {
-            errors.push(invalid(ledger_error::Header2.build()));
-        }
         if self.uploads.len().checked_add(self.retired_paths.len()) != Some(self.manifests.len()) {
             errors.push(invalid(
                 ledger_error::ManifestScope2 {
@@ -823,7 +829,7 @@ mod tests {
     use super::*;
     use crate::{
         IndexEntryFields, NarInfoFields, NarInfoMeta, OfficialEvidenceFields, PathManifest,
-        SystemArch, json::from_str, timestamp,
+        SystemArch, fixtures::origin, json::from_str, timestamp,
     };
 
     fn hash(id: u8) -> StoreHash {
@@ -858,7 +864,7 @@ mod tests {
                 nar_digest: NarDigest::new_sha256(&format!("{body:064x}")).unwrap(),
                 nar_size: 100.try_into().unwrap(),
                 added: "2020-01-01T00:00:00Z".parse().unwrap(),
-                origin: None,
+                origin: Some(origin(1,"build")),
             })
             .unwrap(),
         )

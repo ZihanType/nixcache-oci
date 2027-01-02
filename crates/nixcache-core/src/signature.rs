@@ -1,13 +1,14 @@
 //! Nix 指纹与 Ed25519 校验，可信公钥由调用方独立配置。
-use crate::error::type_error;
+use std::{num::NonZeroU64, sync::LazyLock};
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use error2::prelude::*;
 use ring::signature::{ED25519, UnparsedPublicKey};
 
 use crate::{
-    NIX_BASE32_ALPHABET, NixHash, NixSignature, PublicKey, StoreBasename, StorePath, TypeError,
+    NIX_BASE32_ALPHABET, NixHash, NixSignature, PublicKey, StoreBasename, StoreHash, StorePath,
+    TypeError, error::type_error,
 };
-use std::{num::NonZeroU64, sync::LazyLock};
 
 // Nix 手册 trusted-public-keys 的默认公钥。信任根不能由外部缓存或回执提供。
 // https://nix.dev/manual/nix/stable/command-ref/conf-file.html#conf-trusted-public-keys
@@ -94,6 +95,42 @@ pub(crate) fn parse_nix32(hash: &str) -> Result<String, TypeError> {
             char::from(NIX_BASE32_ALPHABET[usize::from((word >> (bit & 7)) & 31)])
         })
         .collect())
+}
+
+/// 跨平台合并只能使用生成 Nix 指纹时同一条路径的键。
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[must_use]
+pub struct ContentFingerprint {
+    hash: StoreHash,
+    message: String,
+}
+impl ContentFingerprint {
+    pub fn new(
+        path: &StorePath,
+        hash: &NixHash,
+        size: NonZeroU64,
+        refs: &[impl AsRef<StoreBasename>],
+    ) -> Self {
+        Self {
+            hash: path.hash().clone(),
+            message: fingerprint(path, hash, size, refs),
+        }
+    }
+
+    pub fn hash(&self) -> &StoreHash {
+        &self.hash
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+impl std::ops::Deref for ContentFingerprint {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.message()
+    }
 }
 
 /// 指纹的字段和分隔符由 Nix 规定。调用方可以提供完整引用或已解析的基名。

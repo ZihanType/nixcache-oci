@@ -4,8 +4,8 @@ use error2::prelude::*;
 use strum::{Display, EnumString};
 
 use crate::{
-    BuildRound, NarDigest, OriginMetadata, RunAttempt, ShardId, ShardMerkleHash, StoreBasename,
-    StoreHash, StorePath, Timestamp,
+    BuildRound, NarDigest, OriginMetadata, RunAttempt, ShardId, ShardMerkleHash, StoreHash,
+    StorePath, Timestamp,
 };
 
 #[derive(Error2, Debug, Clone, PartialEq, Eq)]
@@ -119,6 +119,8 @@ pub enum TypeError {
         backtrace: Backtrace,
     },
 
+    #[error2(display("注册表主机无效"))]
+    InvalidRegistry { backtrace: Backtrace },
     #[error2(display("构建输入标识为空、含首尾空白或控制字符"))]
     InvalidInputId { backtrace: Backtrace },
     #[error2(display("来源引用为空、含首尾空白或控制字符"))]
@@ -174,11 +176,6 @@ pub enum NarInfoParseError {
     #[error2(display("归档地址或文件名无效"))]
     InvalidUrl { value: String, backtrace: Backtrace },
 
-    #[error2(display("Deriver 无效"))]
-    InvalidDeriver { value: String, backtrace: Backtrace },
-
-    #[error2(display("narinfo 元数据无效：{source}"))]
-    InvalidMetadata { source: Box<CoreError> },
     #[error2(display("{source}"))]
     Value { source: TypeError },
 
@@ -278,22 +275,15 @@ pub enum CoreError {
 pub enum EntryError {
     #[error2(display("受控清单签名无效：{source}"))]
     Binding { source: TypeError },
-    #[error2(display("构建来源引用为空、包含控制字符或首尾空白"))]
-    SourceRef { backtrace: Backtrace },
     #[error2(display("官方证明的签名者名称与固定公钥不一致"))]
     OfficialSigner { backtrace: Backtrace },
-    #[error2(display("Deriver 不以 .drv 结尾：{value}"))]
-    Deriver {
-        value: StoreBasename,
-        backtrace: Backtrace,
-    },
     #[error2(display("条目名称 {name} 与路径 {path} 不匹配"))]
     Name {
         name: String,
         path: Box<StorePath>,
         backtrace: Backtrace,
     },
-    #[error2(display("无来源平台时必须由受控清单重建且不能指定构建来源"))]
+    #[error2(display("平台与构建来源必须完整，仅有受控清单时可一同缺失"))]
     MissingSystem { backtrace: Backtrace },
     #[error2(display("受控清单与当前条目不一致"))]
     ManifestMismatch { backtrace: Backtrace },
@@ -308,28 +298,12 @@ pub enum IndexError {
     QueryBytesOverflow { backtrace: Backtrace },
     #[error2(display("索引公钥为空或包含控制字符"))]
     PublicKey { backtrace: Backtrace },
-    #[error2(display("索引版本应为 {expected}，实为 {actual}"))]
-    Version {
-        expected: u32,
-        actual: u32,
-        backtrace: Backtrace,
-    },
-    #[error2(display("索引仓库或注册表格式无效"))]
-    Target { backtrace: Backtrace },
     #[error2(display("分片 {id} 前缀无效"))]
     Prefix { id: ShardId, backtrace: Backtrace },
     #[error2(display("空分片 {id} 含非空元数据"))]
     Empty { id: ShardId, backtrace: Backtrace },
     #[error2(display("分片 {id} 大小为零"))]
     Size { id: ShardId, backtrace: Backtrace },
-    #[error2(display("非空分片 {id} 缺少正文摘要"))]
-    MissingBlob { id: ShardId, backtrace: Backtrace },
-    #[error2(display("分片数应为 {expected}，实为 {actual}"))]
-    Count {
-        expected: usize,
-        actual: usize,
-        backtrace: Backtrace,
-    },
     #[error2(display("分片 {id} 位于错误位置 {index}"))]
     Order {
         id: ShardId,
@@ -351,12 +325,6 @@ pub enum IndexError {
 #[derive(Error2, Debug, Clone, PartialEq, Eq)]
 #[error2(module, vis(pub))]
 pub enum ShardError {
-    #[error2(display("分片版本应为 {expected}，实为 {actual}"))]
-    Version {
-        expected: u32,
-        actual: u32,
-        backtrace: Backtrace,
-    },
     #[error2(display("分片 {id} 前缀无效"))]
     Prefix { id: ShardId, backtrace: Backtrace },
     #[error2(display("条目 {hash} 不属于分片 {id}"))]
@@ -398,12 +366,6 @@ pub enum ShardError {
 #[derive(Error2, Debug, Clone, PartialEq, Eq)]
 #[error2(module, vis(pub))]
 pub enum ReceiptError {
-    #[error2(display("回执版本应为 {expected}，实为 {actual}"))]
-    Version {
-        expected: u32,
-        actual: u32,
-        backtrace: Backtrace,
-    },
     #[error2(display("上传条目 {hash} 与回执平台不一致"))]
     System {
         hash: StoreHash,
@@ -493,8 +455,6 @@ pub enum LedgerError {
     DaysOverflow { value: u64, backtrace: Backtrace },
     #[error2(display("保留期截止时间溢出"))]
     CutoffOverflow { backtrace: Backtrace },
-    #[error2(display("上传账本头部无效"))]
-    Header { backtrace: Backtrace },
     #[error2(display("原始 Nix 指纹格式错误"))]
     Fingerprint { backtrace: Backtrace },
     #[error2(display("缺失正文的指纹与隔离范围不符：{hash}"))]

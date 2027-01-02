@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
 use error2::prelude::*;
-use nixcache_core::{Repository, UploadLedger, timestamp::precise_offset};
+use nixcache_core::{RegistryHost, Repository, UploadLedger, timestamp::precise_offset};
 use time::UtcDateTime;
 
-use super::{OciClient, index::index_layers, manifest::ManifestUpload};
+use super::{OciClient, PreparedIndex, manifest::ManifestUpload};
 use crate::{
     ContentDigest, DescriptorMediaType as Media, OciTag, ZstdCodec,
     codec::decode_metadata,
@@ -47,7 +47,7 @@ const CHECK_TAG: OciTag = OciTag::literal("nixcache-retention-permission-check")
 pub struct UploadedLedger {
     layer: OciDescriptor,
     repo: Repository,
-    authority: String,
+    authority: RegistryHost,
 }
 
 impl UploadedLedger {
@@ -59,7 +59,7 @@ impl UploadedLedger {
         &self,
         client: &OciClient<T>,
     ) -> Result<OciDescriptor, OciError> {
-        if &self.repo != client.repo() || self.authority != client.authority() {
+        if &self.repo != client.repo() || &self.authority != client.authority() {
             return Err(descriptor_error::ForeignLedger2
                 .build()
                 .context(oci_error::InvalidDescriptor2));
@@ -102,21 +102,8 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         Ok(Some(digest))
     }
 
-    pub async fn read_ledger(
-        &self,
-        index: &OciImageManifest,
-    ) -> Result<Option<UploadLedger>, OciError> {
-        let Some(layer) = index.layers().get(1) else {
-            return Ok(None);
-        };
-        if layer.media_type != Media::Ledger {
-            return Err(descriptor_error::LedgerType2
-                .build()
-                .context(oci_error::InvalidDescriptor2));
-        }
-        let layer = index_layers(index)
-            .context(oci_error::InvalidDescriptor2)?
-            .ledger;
+    pub async fn read_ledger(&self, index: &PreparedIndex) -> Result<UploadLedger, OciError> {
+        let layer = index.ledger();
         let bytes = self
             .client
             .blobs()
@@ -129,19 +116,19 @@ impl<'a, T: OciTransport + Clone> RetentionClient<'a, T> {
         )
         .context(oci_error::Compression2)?;
         let ledger: UploadLedger = decode_metadata(&raw).attach()?;
-        if &ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
+        if &ledger.repo != self.client.repo() || &ledger.registry != self.client.authority() {
             return Err(descriptor_error::ForeignLedger2
                 .build()
                 .context(oci_error::InvalidDescriptor2));
         }
-        Ok(Some(ledger))
+        Ok(ledger)
     }
 
     pub(crate) async fn write_ledger(
         &self,
         ledger: &UploadLedger,
     ) -> Result<UploadedLedger, OciError> {
-        if &ledger.repo != self.client.repo() || ledger.registry != self.client.authority() {
+        if &ledger.repo != self.client.repo() || &ledger.registry != self.client.authority() {
             return Err(descriptor_error::ForeignLedger2
                 .build()
                 .context(oci_error::InvalidDescriptor2));

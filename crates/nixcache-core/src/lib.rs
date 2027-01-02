@@ -1,3 +1,13 @@
+//! 构建输入、来源引用、普通存储路径和派生路径不能直接互换。
+//! ```compile_fail
+//! use nixcache_core::{InputId, SourceRef};
+//! fn wrong(id: InputId) -> SourceRef { id }
+//! ```
+//! ```compile_fail
+//! use nixcache_core::{DerivationPath, StorePath};
+//! fn wrong(path: StorePath) -> DerivationPath { path }
+//! ```
+//!
 //! 构建轮次不能与运行编号混用。
 //! ```compile_fail
 //! use nixcache_core::{RunAttempt, RunId};
@@ -105,16 +115,17 @@ pub use sharding::{
     nix_base32_val, partition_entries_by_shard, partition_hashes_by_shard, shard_id_to_prefix,
     shard_id_to_prefix_bytes,
 };
+pub use signature::ContentFingerprint;
 pub use types::{
     BuildReceipt, CacheIndexRoot, IndexEntry, IndexEntryFields, IndexValidationLimits, NUM_SHARDS,
     NarBasename, NarDigest, NarInfoFields, NarInfoMeta, PathManifest, PathOutcome, RECEIPT_VERSION,
     SCHEMA_VERSION_V10, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch,
-    validate_store_path,
+    parse_store_hash_from_path,
 };
 pub use values::{
     Compression, ContentAddress, DerivationName, DerivationPath, InputHash, NixHash, NixSignature,
-    PublicKey, Repository, ShardBlobDigest, ShardMerkleHash, SnapshotId, StoreBasename, StorePath,
-    Timestamp,
+    PublicKey, RegistryHost, Repository, ShardBlobDigest, ShardMerkleHash, SnapshotId,
+    StoreBasename, StorePath, Timestamp,
 };
 
 /// 本机长度写入 64 位协议字段。编译时排除指针比目标字段宽的平台，
@@ -342,7 +353,11 @@ CA: fixed:sha256:000000000000000000000000000000000000000000000000000000000000000
             origin(12345, "job1"),
         )
         .expect("test receipt should be constructible");
-        assert_eq!(receipt.version, RECEIPT_VERSION);
+        assert!(
+            serde_json::to_string(&receipt)
+                .unwrap()
+                .starts_with(&format!("{{\"version\":{RECEIPT_VERSION},"))
+        );
     }
 
     #[test]

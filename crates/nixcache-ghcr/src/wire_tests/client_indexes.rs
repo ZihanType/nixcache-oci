@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use nixcache_core::{IndexEntryFields, NarInfoFields, UploadLedger, json::from_str, widen};
+use nixcache_core::{
+    IndexEntryFields, NarInfoFields, OriginMetadata, UploadLedger, json::from_str, widen,
+};
 use time::UtcDateTime;
 
 use crate::{
@@ -46,7 +48,12 @@ async fn sharded_root_and_shard_data_round_trip() {
                     .unwrap(),
                     nar_size: nar_size.try_into().unwrap(),
                     added: "2026-08-29T00:00:00Z".parse().unwrap(),
-                    origin: None,
+                    origin: Some(OriginMetadata {
+                        run_id: 1.try_into().unwrap(),
+                        run_attempt: 1.try_into().unwrap(),
+                        runner_id: "test".parse().unwrap(),
+                        job_id: "build".parse().unwrap(),
+                    }),
                 })
                 .unwrap(),
             )]),
@@ -147,7 +154,7 @@ async fn all_shards_plus_root_and_ledger_fit_the_production_manifest() {
         NUM_SHARDS.checked_add(2).unwrap()
     );
     let restored = indexes
-        .decode_root_manifest(prepared.manifest(), &INDEX_TAG)
+        .decode_root_manifest(&prepared, &INDEX_TAG)
         .await
         .unwrap();
     assert_eq!(restored.shards, root.shards);

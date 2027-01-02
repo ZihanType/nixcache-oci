@@ -1,9 +1,4 @@
 //! 增量验收只读原快照最终选定的归档，无需复制其引用的旧依赖。
-use crate::error::builder_error;
-use crate::validation::archive_error;
-use error2::prelude::*;
-use nixcache_core::error::core_error;
-use nixcache_core::{runtime_debug, widen};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io::ErrorKind,
@@ -12,8 +7,14 @@ use std::{
 use async_compression::tokio::bufread::ZstdDecoder;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use error2::prelude::*;
 use futures_util::{Stream, StreamExt, stream};
-use nixcache_core::{IndexEntry, NarDigest, NixHash, StoreHash};
+use nixcache_core::{
+    IndexEntry, NarDigest, NixHash, StoreHash,
+    error::core_error,
+    metadata::{PrivateArchive, SignedEntry},
+    runtime_debug, widen,
+};
 use nixcache_ghcr::{ContentDigest, OciClient, OciError, OciTransport};
 use ring::digest::{Context, SHA256};
 use tokio::io::{AsyncBufRead, AsyncReadExt};
@@ -21,7 +22,10 @@ use tokio_util::io::StreamReader;
 
 use crate::{
     BuilderError,
+    error::builder_error,
+    nix::exporter::ExportedStorePath,
     receipt::Submission,
+    validation::archive_error,
     workflow::{WorkflowError, workflow_error},
 };
 
@@ -33,20 +37,12 @@ struct Archive {
 }
 
 impl Archive {
-    fn from_entry(entry: &IndexEntry) -> Result<Self, BuilderError> {
-        Ok(Self {
-            compressed: entry
-                .narinfo_meta
-                .file_size
-                .ok_or(
-                    archive_error::MissingSize2
-                        .build()
-                        .context(builder_error::Archive2),
-                )?
-                .get(),
-            raw: entry.nar_size.get(),
-            hash: entry.narinfo_meta.nar_hash.clone(),
-        })
+    fn signed(proof: &SignedEntry<'_>) -> Self {
+        Self {
+            compressed: proof.size().get(),
+            raw: proof.entry().nar_size.get(),
+            hash: proof.entry().narinfo_meta.nar_hash.clone(),
+        }
     }
 
     async fn verify(&self, reader: impl AsyncBufRead + Unpin) -> Result<(), BuilderError> {
@@ -107,8 +103,9 @@ pub(super) struct Selection {
 impl Selection {
     // 核实签名后，上传结果与生产最终选定的版本可能压缩方式不同。
     // 一旦摘要相同，压缩大小、原始摘要和大小必须全部一致。
-    fn include_archive(&mut self, entry: &IndexEntry) -> Result<(), BuilderError> {
-        let archive = Archive::from_entry(entry).attach()?;
+    pub(super) fn include_archive(&mut self, signed: &SignedEntry<'_>) -> Result<(), BuilderError> {
+        let archive = Archive::signed(signed);
+        let entry = signed.entry();
         if self
             .archives
             .get(&entry.nar_digest)
@@ -135,16 +132,11 @@ impl Selection {
         s: &Submission,
         entries: &BTreeMap<StoreHash, IndexEntry>,
     ) -> Result<(), BuilderError> {
-        if let Some(probe) = &s.capture.probe {
-            self.probes.insert(probe.hash().clone());
-        }
+        self.probes.insert(s.capture.probe.hash().clone());
         let runtime = s.capture.runtime.iter().collect::<BTreeSet<_>>();
         let mut bytes = 0u64;
         for item in &s.capture.paths {
             let hash = item.path.hash().clone();
-            if let Some(entry) = entries.get(&hash) {
-                self.include_archive(entry).attach()?;
-            }
             if runtime.contains(&item.path) {
                 if let Some(entry) = entries.get(&hash) {
                     let count = self.copies.entry(entry.nar_digest.clone()).or_default();
@@ -240,11 +232,34 @@ pub(super) struct Downloads {
 /// 首次发布时复用验收的流式校验，不依赖 GHCR 对 HEAD 或 PUT 的承诺。
 pub(crate) async fn verify_uploaded<T: OciTransport + Clone>(
     oci: &OciClient<T>,
-    entry: &IndexEntry,
+    path: &ExportedStorePath,
 ) -> Result<u64, BuilderError> {
+    let archive = Archive {
+        compressed: path.file_size(),
+        raw: path.nar_size.get(),
+        hash: path.narinfo_meta.nar_hash.clone(),
+    };
     let mut bytes = 0;
-    Archive::from_entry(entry)
-        .attach()?
+    archive
+        .download(oci, &path.nar_digest, &mut bytes)
+        .await
+        .attach()?;
+    Ok(bytes)
+}
+
+/// 生成清单之前，先按原路径的压缩约束核实刚刚上传的正文。
+pub(crate) async fn verify_body<T: OciTransport + Clone>(
+    oci: &OciClient<T>,
+    path: PrivateArchive<'_>,
+) -> Result<u64, BuilderError> {
+    let entry = path.entry();
+    let archive = Archive {
+        compressed: path.size().get(),
+        raw: entry.nar_size.get(),
+        hash: entry.narinfo_meta.nar_hash.clone(),
+    };
+    let mut bytes = 0;
+    archive
         .download(oci, &entry.nar_digest, &mut bytes)
         .await
         .attach()?;

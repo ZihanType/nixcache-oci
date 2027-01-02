@@ -1,8 +1,4 @@
 //! 启动时冻结覆盖率基线。新快照的索引、账本和签名全都核实后才一次替换当前视图。
-use crate::nix::diagnostic::{Decision, Stage};
-use crate::server::error::proxy_index_error;
-use error2::prelude::*;
-use nixcache_core::{PublicKey, diagnostic};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex as BlockingMutex},
@@ -10,14 +6,19 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use nixcache_core::{IndexEntry, StoreHash, metadata::OfficialEvidence};
+use error2::prelude::*;
+use nixcache_core::{IndexEntry, PublicKey, StoreHash, diagnostic, metadata::OfficialEvidence};
 use nixcache_ghcr::{ContentDigest, OciClient, ReqwestTransport};
 use tokio::sync::Mutex;
 
 use super::{error::ProxyIndexError, health::ReadHealth, personal::check_package};
 use crate::{
-    nix::{diagnostic::Cause, exporter::ExportPhase},
-    production::{Entries, Production, Proofs},
+    nix::{
+        diagnostic::{Cause, Decision, Stage},
+        exporter::ExportPhase,
+    },
+    production::{LiveEntries as Entries, Production, Proofs},
+    server::error::proxy_index_error,
 };
 
 struct Current {

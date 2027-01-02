@@ -2,9 +2,10 @@ use std::collections::HashMap;
 
 use error2::Error2;
 use nixcache_core::{
-    BuildReceipt, Compression, CoreError, IndexEntry, IndexEntryFields, JobId, NarDigest, NarInfo,
-    NarInfoField, NarInfoFields, NarInfoMeta, NarInfoParseError, OriginMetadata, RunAttempt, RunId,
-    RunnerId, ShardDataPayload, StoreBasename, StoreHash, SystemArch, UploadLedger, json::from_str,
+    BuildReceipt, CacheIndexRoot, Compression, CoreError, IndexEntry, IndexEntryFields, JobId,
+    NarDigest, NarInfo, NarInfoField, NarInfoFields, NarInfoMeta, NarInfoParseError,
+    OriginMetadata, RunAttempt, RunId, RunnerId, ShardDataPayload, StoreBasename, StoreHash,
+    SystemArch, UploadLedger, json::from_str,
 };
 use serde_json::to_string;
 
@@ -39,7 +40,12 @@ fn entry(hash: &StoreHash, name: &str) -> IndexEntry {
         nar_digest: NarDigest::new_sha256(OCI_HEX).unwrap(),
         nar_size: 20.try_into().unwrap(),
         added: "2026-09-11T00:00:00Z".parse().unwrap(),
-        origin: None,
+        origin: Some(OriginMetadata {
+            run_id: 1.try_into().unwrap(),
+            run_attempt: 1.try_into().unwrap(),
+            runner_id: "test".parse().unwrap(),
+            job_id: "build".parse().unwrap(),
+        }),
     })
     .unwrap()
 }
@@ -125,17 +131,20 @@ fn nested_metadata_deserialization_is_strict() {
     let value = to_string(&meta(&hash, "hello")).unwrap();
     assert!(from_str::<NarInfoMeta>(&value.replace(NIX_HASH, "sha256:short")).is_err());
     let value = to_string(&entry(&hash, "hello")).unwrap();
+    let source = to_string(entry(&hash, "hello").origin().unwrap()).unwrap();
+    let missing = value.replace(&source, "null");
     for invalid in [
+        missing.clone(),
         value.replace(r#""nar_size":20"#, r#""nar_size":0"#),
-        value.replace(r#","origin":null"#, ""),
-        value.replace(r#""origin":null"#, r#""origin":{}"#),
+        missing.replace(r#","origin":null"#, ""),
+        missing.replace(r#""origin":null"#, r#""origin":{}"#),
         value.replace("x86_64-linux", "unknown"),
         value.replace("x86_64-linux", "unlisted"),
         value.replace(r#""name":"hello""#, r#""name":"other""#),
     ] {
         assert!(from_str::<IndexEntry>(&invalid).is_err(), "{invalid}");
     }
-    let rebuilt = value.replace(r#""system":"x86_64-linux""#, r#""system":null"#);
+    let rebuilt = missing.replace(r#""system":"x86_64-linux""#, r#""system":null"#);
     assert!(from_str::<IndexEntry>(&rebuilt).is_err());
     let rebuilt = rebuilt.replacen(
         '{',
@@ -143,8 +152,8 @@ fn nested_metadata_deserialization_is_strict() {
         1,
     );
     let restored = from_str::<IndexEntry>(&rebuilt).unwrap();
-    assert_eq!(restored.origin, None);
-    assert_eq!(restored.system, None);
+    assert_eq!(restored.origin(), None);
+    assert_eq!(restored.system(), None);
 }
 
 #[test]
@@ -219,9 +228,16 @@ fn ledger_validation_applies_to_raw_input() {
     assert_eq!(to_string(&ledger).unwrap(), LEDGER);
     assert!(from_str::<UploadLedger>(&LEDGER.replace("2026-09-11T00:00:00Z", "bad")).is_err());
     assert!(from_str::<UploadLedger>(&LEDGER.replace("owner/cache", " ")).is_err());
-    let mut draft = ledger.into_draft();
-    draft.registry.clear();
-    assert!(draft.finish().is_err());
+    for host in [
+        "",
+        "GHCR.IO",
+        "https://ghcr.io",
+        "invalid",
+        "127.0.0.1:0001",
+    ] {
+        assert!(from_str::<UploadLedger>(&LEDGER.replace("ghcr.io", host)).is_err());
+        assert!(CacheIndexRoot::new("owner/cache", host).is_err());
+    }
 }
 
 use nixcache_core::{IndexValidationLimits, LimitTarget};
@@ -244,16 +260,18 @@ impl IndexValidationLimits for Limits {
 
 #[test]
 fn root_target_uses_the_canonical_repository() {
-    use nixcache_core::CacheIndexRoot;
-
     let root = CacheIndexRoot::new("Team/Cache", "ghcr.io").unwrap();
     for name in ["Team/Cache", "team/cache"] {
-        root.validate_for(&name.parse().unwrap(), "ghcr.io", &Limits)
+        root.validate_for(&name.parse().unwrap(), &"ghcr.io".parse().unwrap(), &Limits)
             .unwrap();
     }
     assert!(
-        root.validate_for(&"team/other".parse().unwrap(), "ghcr.io", &Limits)
-            .is_err()
+        root.validate_for(
+            &"team/other".parse().unwrap(),
+            &"ghcr.io".parse().unwrap(),
+            &Limits
+        )
+        .is_err()
     );
 }
 

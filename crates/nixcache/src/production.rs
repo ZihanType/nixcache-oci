@@ -11,10 +11,8 @@ use std::{
 
 use error2::prelude::*;
 use futures_util::{StreamExt, TryStreamExt, stream};
-
 #[cfg(test)]
 pub(crate) use maintenance::isolate;
-
 pub(crate) use maintenance::{Changes, Pending};
 use nixcache_core::{
     CacheIndexRoot, FrozenAt, IndexEntry, NarDigest, PublicKey, ShardDataPayload, ShardDescriptor,
@@ -26,8 +24,7 @@ use nixcache_core::{
     signature::verify_signature,
 };
 use nixcache_ghcr::{
-    ContentDigest, INDEX_TAG, ManifestReference, OciClient, OciImageManifest, OciTransport,
-    PreparedIndex,
+    ContentDigest, INDEX_TAG, ManifestReference, OciClient, OciTransport, PreparedIndex,
     roles::{Metadata, Publish, Replace},
 };
 use serde::{Deserialize, Serialize, Serializer};
@@ -48,8 +45,70 @@ use crate::{
 const CONCURRENCY: usize = 8;
 
 pub(crate) type Proofs = BTreeMap<StoreHash, OfficialEvidence>;
-pub(crate) type Entries = HashMap<StoreHash, Arc<IndexEntry>>;
+pub(crate) type Entries = HashMap<StoreHash, Arc<ExportedStorePath>>;
+pub(crate) type LiveEntries = HashMap<StoreHash, Arc<IndexEntry>>;
 
+/// 同一次读取的根和相互绑定的账本、路径。只能通过读入或封存建立关联。
+#[must_use]
+pub(crate) struct Contents {
+    root: CacheIndexRoot,
+    linked: LinkedIndex,
+}
+impl Contents {
+    pub(crate) fn len(&self) -> usize {
+        self.linked.entries.len()
+    }
+
+    pub(crate) fn total(&self) -> usize {
+        self.root.total_entries()
+    }
+}
+#[must_use]
+pub(crate) struct LinkedIndex {
+    entries: Entries,
+    ledger: UploadLedger,
+}
+impl LinkedIndex {
+    pub(crate) fn into_parts(self) -> (Entries, UploadLedger) {
+        (self.entries, self.ledger)
+    }
+}
+
+#[must_use]
+struct LinkedView<'a> {
+    entries: &'a Entries,
+    ledger: &'a UploadLedgerDraft,
+}
+
+#[must_use]
+struct MatchedPlan<'p, 'a> {
+    staged: &'p Staged,
+    selected: BTreeMap<StoreHash, &'a ExportedStorePath>,
+}
+
+/// 仅允许从计划已选中且生产内容相同的集合读取修复依据。
+#[must_use]
+pub(crate) struct PublishedSelection<'a> {
+    production: &'a Production,
+    selected: BTreeMap<StoreHash, &'a ExportedStorePath>,
+}
+impl<'a> PublishedSelection<'a> {
+    pub(crate) fn selected(&self, hash: &StoreHash) -> Result<&'a ExportedStorePath, BuilderError> {
+        self.selected
+            .get(hash)
+            .copied()
+            .context(production_error::PlanSelection2)
+            .context(builder_error::Production2)
+    }
+
+    pub(crate) fn digest(&self) -> &ContentDigest {
+        self.production.digest()
+    }
+
+    pub(crate) fn key(&self) -> &PublicKey {
+        self.production.key()
+    }
+}
 /// 载入的快照只读。维护操作必须先取得草稿，所有关联在生成待提交清单前再次核实。
 #[must_use]
 pub(crate) struct Production(ProductionDraft);
@@ -65,7 +124,7 @@ impl Deref for Production {
 #[must_use]
 pub(crate) struct ProductionDraft {
     digest: ContentDigest,
-    manifest: OciImageManifest,
+    manifest: PreparedIndex,
     key: PublicKey,
     root: CacheIndexRoot,
     pub(crate) entries: Arc<Entries>,
@@ -220,11 +279,11 @@ impl Prepared {
         &self.changed
     }
 
-    fn check_contents(
+    fn match_contents<'a>(
         &self,
-        entries: &Entries,
-        ledger: &UploadLedgerDraft,
-    ) -> Result<(), BuilderError> {
+        view: LinkedView<'a>,
+    ) -> Result<MatchedPlan<'_, 'a>, BuilderError> {
+        let LinkedView { entries, ledger } = view;
         let previous = NarDigest::parse(self.staged.previous.as_str())
             .context(core_error::Type2)
             .context(builder_error::Core2)?;
@@ -236,24 +295,45 @@ impl Prepared {
                 .context(builder_error::Production2));
         }
         let hidden = isolated(entries, ledger).attach()?;
-        if self.selected.iter().any(|(hash, entry)| {
-            hidden.contains(hash) || entries.get(hash).map(AsRef::as_ref) != Some(entry)
-        }) {
-            return Err(production_error::PlanSelection2
-                .build()
-                .context(builder_error::Production2));
-        }
-        Ok(())
+        let selected = self
+            .selected
+            .iter()
+            .map(|(hash, entry)| {
+                let stored = entries
+                    .get(hash)
+                    .filter(|path| !hidden.contains(hash) && path.entry() == entry)
+                    .context(production_error::PlanSelection2)
+                    .context(builder_error::Production2)?;
+                Ok((hash.clone(), stored.as_ref()))
+            })
+            .collect::<Result<_, BuilderError>>()
+            .attach()?;
+        Ok(MatchedPlan {
+            staged: &self.staged,
+            selected,
+        })
     }
 
-    pub(crate) fn check_published(&self, published: &Production) -> Result<(), BuilderError> {
+    pub(crate) fn published<'a>(
+        &self,
+        published: &'a Production,
+    ) -> Result<PublishedSelection<'a>, BuilderError> {
         if published.digest() != self.digest() {
             return Err(production_error::PlanManifest2
                 .build()
                 .context(builder_error::Production2));
         }
-        self.check_contents(&published.entries, &published.ledger)
-            .attach()
+        let selected = self
+            .match_contents(LinkedView {
+                entries: &published.entries,
+                ledger: &published.ledger,
+            })
+            .attach()?
+            .selected;
+        Ok(PublishedSelection {
+            production: published,
+            selected,
+        })
     }
 }
 
@@ -264,16 +344,21 @@ pub(crate) async fn commit_plan(
 ) -> Result<(), BuilderError> {
     let plan = permit.plan();
     let prepared = plan.prepared();
-    let (_, entries, ledger) = read_contents(
+    let contents = read_contents(
         oci,
-        prepared.staged.index.manifest(),
+        &prepared.staged.index,
         ManifestReference::Digest(prepared.digest()),
         Some(plan.key()),
     )
     .await
     .attach()?;
-    prepared.check_contents(&entries, &ledger).attach()?;
-    prepared.staged.commit(oci).await.attach()
+    let matched = prepared
+        .match_contents(LinkedView {
+            entries: &contents.linked.entries,
+            ledger: &contents.linked.ledger,
+        })
+        .attach()?;
+    matched.staged.commit(oci).await.attach()
 }
 
 pub(crate) fn publication_time() -> UtcDateTime {
@@ -299,7 +384,7 @@ impl Production {
         let tag = INDEX_TAG;
         let reference = digest.map_or(ManifestReference::Tag(&tag), ManifestReference::Digest);
         let indexes = oci.indexes();
-        let (manifest, digest) = indexes
+        let manifest = indexes
             .get_image_manifest(reference)
             .await
             .context(builder_error::Oci2)?
@@ -308,7 +393,11 @@ impl Production {
                     .build()
                     .context(builder_error::Production2),
             )?;
-        let (root, entries, ledger) = read_contents(oci, &manifest, reference, Some(key))
+        let digest = manifest.digest().clone();
+        let Contents {
+            root,
+            linked: LinkedIndex { entries, ledger },
+        } = read_contents(oci, &manifest, reference, Some(key))
             .await
             .attach()?;
         let mut ledger = ledger.into_draft();
@@ -341,13 +430,22 @@ impl Production {
         }))
     }
 
-    pub(crate) fn into_views(self) -> (Arc<Entries>, Proofs, HashSet<StoreHash>) {
+    pub(crate) fn into_views(self) -> (Arc<LiveEntries>, Proofs, HashSet<StoreHash>) {
         let mut draft = self.0;
         if !draft.isolated.is_empty() {
             Arc::make_mut(&mut draft.entries).retain(|hash, _| !draft.isolated.contains(hash));
         }
         // 构建仍需区分官方依赖与故障私有项。代理按隔离集合拒绝两者的读取和回源。
-        (draft.entries, draft.ledger.official, draft.isolated)
+        (
+            Arc::new(
+                Arc::unwrap_or_clone(draft.entries)
+                    .into_iter()
+                    .map(|(hash, entry)| (hash, Arc::new(Arc::unwrap_or_clone(entry).into_entry())))
+                    .collect(),
+            ),
+            draft.ledger.official,
+            draft.isolated,
+        )
     }
 
     /// 接受已核准范围内的上传和续期集合。现有压缩归档仍有效时优先复用。
@@ -372,7 +470,7 @@ impl Production {
             let verified = verify_entry(oci, &hash, uploaded.into_entry(), key).attach()?;
             let manifest_digest = verified.manifest_digest().clone();
             let file_size = verified.file_size();
-            let mut entry = verified.into_entry();
+            let mut entry = verified;
             if !observed.contains(&hash) {
                 return Err(production_error::UploadMismatch2
                     .build()
@@ -405,14 +503,10 @@ impl Production {
                 if existing.manifest == entry.manifest {
                     continue;
                 }
-                let old = existing.manifest.as_ref().ok_or(
-                    production_error::MissingManifest2
-                        .build()
-                        .context(builder_error::Production2),
-                )?;
+                let old = existing.manifest_digest();
                 ledger
                     .retired_paths
-                    .insert(old.digest.clone(), existing.narinfo_meta.store_path.clone());
+                    .insert(old.clone(), existing.narinfo_meta.store_path.clone());
             }
             let artifact = ManagedArchive::try_new(entry.nar_digest.clone(), file_size)
                 .context(builder_error::Core2)?;
@@ -438,7 +532,7 @@ impl Production {
                 if ledger.isolated.get(hash) == Some(&Isolation::Archive)
                     && restored.contains(&entry.nar_digest)
                 {
-                    if present(oci, key, hash, entry).await.attach()? {
+                    if present(oci, key, entry).await.attach()? {
                         ledger.isolated.remove(hash);
                         ledger.repaired.insert(hash.clone());
                     } else {
@@ -448,30 +542,34 @@ impl Production {
             }
         }
         for proof in official {
-            let (hash, message) = proof.verify().ok_or(
+            let verified = proof.verify().ok_or(
                 production_error::OfficialSignature2
                     .build()
                     .context(builder_error::Production2),
             )?;
+            let hash = verified.content().hash().clone();
             if ledger.unverified.contains(&hash) {
                 return Err(production_error::UnverifiedPrivate2
                     .build()
                     .context(builder_error::Production2));
             }
-            if let Some(old) = ledger.official.insert(hash, proof)
-                && old.verify().is_none_or(|(_, prior)| prior != message)
+            if let Some(old) = ledger.official.get(&hash)
+                && old
+                    .verify()
+                    .is_none_or(|prior| prior.content() != verified.content())
             {
                 return Err(production_error::OfficialConflict2
                     .build()
                     .context(builder_error::Production2));
             }
+            ledger.official.insert(hash, proof);
         }
         // 两平台可能分别上传、免传同一路径。沿用经核实的私有项前先核对两个指纹。
         for hash in entries.keys() {
             if let Some(proof) = ledger.official.remove(hash)
                 && proof
                     .verify()
-                    .is_none_or(|(_, message)| entries[hash].fingerprint() != message)
+                    .is_none_or(|verified| entries[hash].content() != *verified.content())
             {
                 return Err(production_error::PrivateConflict2
                     .build()
@@ -481,8 +579,6 @@ impl Production {
         ledger
             .unresolved
             .retain(|path| !resolved(path, entries, &ledger.official));
-        let required = official_closure(entries, ledger).attach()?;
-        ledger.official.retain(|hash, _| required.contains(hash));
         let hidden = isolated(entries, ledger).attach()?;
         if observed.iter().any(|hash| hidden.contains(hash)) {
             return Err(production_error::Quarantined2
@@ -497,7 +593,7 @@ impl Production {
         let now = publication_time();
         ledger
             .refresh_closure(
-                entries.iter().map(|(hash, entry)| (hash, entry.as_ref())),
+                entries.iter().map(|(hash, entry)| (hash, entry.entry())),
                 observed,
                 now,
             )
@@ -510,7 +606,7 @@ impl Production {
                         .build()
                         .context(builder_error::Production2),
                 )?;
-                Ok::<_, BuilderError>((hash.clone(), entry.as_ref().clone()))
+                Ok::<_, BuilderError>((hash.clone(), entry.entry().clone()))
             })
             .collect::<Result<_, _>>()
             .attach()?;
@@ -543,7 +639,7 @@ impl ProductionDraft {
             let Some(entry) = self.entries.get(hash) else {
                 continue;
             };
-            if !present(oci, &self.key, hash, entry).await.attach()? {
+            if !present(oci, &self.key, entry).await.attach()? {
                 return Err(production_error::UnverifiedManifest2
                     .build()
                     .context(builder_error::Production2));
@@ -572,9 +668,6 @@ impl ProductionDraft {
             ..
         } = self;
         let entries = Arc::unwrap_or_clone(entries);
-        let required = official_closure(&entries, &ledger).attach()?;
-        ledger.official.retain(|hash, _| required.contains(hash));
-        check_ledger_and_references(&ledger, &entries).attach()?;
         ledger.history.insert(
             NarDigest::parse(digest.as_str())
                 .context(core_error::Type2)
@@ -584,10 +677,8 @@ impl ProductionDraft {
         ledger.updated = Timestamp::precise(now)
             .context(core_error::Type2)
             .context(builder_error::Core2)?;
-        let ledger = oci
-            .ledger(&ledger.finish().context(builder_error::Core2)?)
-            .await
-            .context(builder_error::Oci2)?;
+        let LinkedIndex { entries, ledger } = LinkedIndex::seal(entries, ledger).attach()?;
+        let ledger = oci.ledger(&ledger).await.context(builder_error::Oci2)?;
         let index = if dirty.is_empty() {
             // 纯续期保留根和分片原始描述符。
             oci.reuse_shards(&manifest, &ledger, now)
@@ -627,7 +718,7 @@ pub(crate) async fn write_shards<R: Metadata>(
     let changed = entries
         .into_iter()
         .filter(|(hash, _)| dirty.contains(&hash.shard_id()))
-        .map(|(hash, entry)| (hash, Arc::unwrap_or_clone(entry)))
+        .map(|(hash, entry)| (hash, Arc::unwrap_or_clone(entry).into_entry()))
         .collect();
     let changes = partition_entries_by_shard(changed);
     let updates = stream::iter(changes)
@@ -683,26 +774,23 @@ impl Staged {
 // 仅初始化重跑可在未配置信任根时核对层结构。生产读取必须指定独立的可信公钥。
 pub(crate) async fn read_contents<T: OciTransport + Clone>(
     oci: &OciClient<T>,
-    manifest: &OciImageManifest,
+    manifest: &PreparedIndex,
     reference: ManifestReference<'_>,
     key: Option<&PublicKey>,
-) -> Result<(CacheIndexRoot, Entries, UploadLedger), BuilderError> {
+) -> Result<Contents, BuilderError> {
     let root = oci
         .indexes()
         .decode_root_manifest(manifest, reference)
         .await
         .context(builder_error::Oci2)?;
-    if key.is_none()
-        && (root.public_key.is_some() || root.total_entries().context(builder_error::Core2)? != 0)
-    {
+    if key.is_none() && (root.public_key.is_some() || root.total_entries() != 0) {
         return Err(production_error::MissingKey2
             .build()
             .context(builder_error::Production2));
     }
     if let Some(key) = key
         && (root.public_key.as_ref() != Some(key)
-            && !(root.public_key.is_none()
-                && root.total_entries().context(builder_error::Core2)? == 0))
+            && !(root.public_key.is_none() && root.total_entries() == 0))
     {
         return Err(production_error::WrongKey2
             .build()
@@ -712,12 +800,7 @@ pub(crate) async fn read_contents<T: OciTransport + Clone>(
         .retention()
         .read_ledger(manifest)
         .await
-        .context(builder_error::Oci2)?
-        .ok_or(
-            production_error::MissingLedger2
-                .build()
-                .context(builder_error::Production2),
-        )?;
+        .context(builder_error::Oci2)?;
     for proof in ledger.missing_content.values() {
         let key = key.ok_or(
             production_error::MissingKey2
@@ -748,30 +831,26 @@ pub(crate) async fn read_contents<T: OciTransport + Clone>(
                     .context(builder_error::Production2),
             )?;
             let verified = verify_entry(oci, &hash, entry, key).attach()?;
-            entries.insert(
-                verified.store_hash().clone(),
-                Arc::new(verified.into_entry()),
-            );
+            entries.insert(verified.store_hash().clone(), Arc::new(verified));
         }
     }
     drop(shards);
-    check_ledger_and_references(&ledger, &entries).attach()?;
-    Ok((root, entries, ledger))
+    let linked = LinkedIndex::read(entries, ledger).attach()?;
+    Ok(Contents { root, linked })
 }
 
 async fn present<T: OciTransport + Clone>(
     oci: &OciClient<T>,
     key: &PublicKey,
-    hash: &StoreHash,
-    entry: &IndexEntry,
+    entry: &ExportedStorePath,
 ) -> Result<bool, BuilderError> {
-    let proof = entry.manifest.as_ref().ok_or(
-        production_error::ManifestIdentity2
-            .build()
-            .context(builder_error::Production2),
-    )?;
     oci.paths()
-        .present(hash, &entry.nar_digest, &proof.digest, key)
+        .present(
+            entry.store_hash(),
+            &entry.nar_digest,
+            entry.manifest_digest(),
+            key,
+        )
         .await
         .context(builder_error::Oci2)
 }
@@ -828,64 +907,72 @@ pub(crate) fn isolated(
     Ok(disabled)
 }
 
-pub(crate) fn check_ledger_and_references(
-    ledger: &UploadLedgerDraft,
-    entries: &Entries,
-) -> Result<(), BuilderError> {
-    if ledger
-        .isolated
-        .keys()
-        .chain(&ledger.repaired)
-        .any(|hash| !entries.contains_key(hash))
-        || ledger
-            .unverified
-            .iter()
-            .any(|hash| entries.contains_key(hash) || ledger.official.contains_key(hash))
-        || ledger.uploads.len() != entries.len()
-        || Some(ledger.manifests.len()) != entries.len().checked_add(ledger.retired_paths.len())
-    {
-        return Err(production_error::LedgerScope2
-            .build()
-            .context(builder_error::Production2));
-    }
-    let mut manifests = HashSet::new();
-    let mut archives = HashMap::new();
-    for (hash, entry) in entries {
-        let proof = entry.manifest.as_ref().ok_or(
-            production_error::MissingPathManifest2
-                .build()
-                .context(builder_error::Production2),
-        )?;
-        let meta = &entry.narinfo_meta;
-        let identity = (meta.file_size, entry.nar_size, meta.nar_hash.nix32());
-        if archives
-            .insert(&entry.nar_digest, identity)
-            .is_some_and(|prior| prior != identity)
-        {
-            return Err(production_error::SharedContentConflict2
+impl LinkedIndex {
+    fn read(entries: Entries, ledger: UploadLedger) -> Result<Self, BuilderError> {
+        if official_closure(&entries, &ledger).attach()?.len() != ledger.official.len() {
+            return Err(production_error::UnreachableEvidence2
                 .build()
                 .context(builder_error::Production2));
         }
-        if !manifests.insert(&proof.digest)
-            || meta.store_path.hash() != hash
-            || !ledger.uploads.contains_key(hash)
-            || ledger.retired_paths.contains_key(&proof.digest)
-            || ledger.manifests.get(&proof.digest).is_none_or(|artifact| {
-                artifact.nar_digest != entry.nar_digest
-                    || Some(artifact.compressed_size) != meta.file_size
-            })
+        Self::bind(entries, ledger).attach()
+    }
+
+    pub(crate) fn seal(
+        entries: Entries,
+        mut ledger: UploadLedgerDraft,
+    ) -> Result<Self, BuilderError> {
+        let reachable = official_closure(&entries, &ledger).attach()?;
+        ledger.official.retain(|hash, _| reachable.contains(hash));
+        Self::bind(entries, ledger.finish().context(builder_error::Core2)?).attach()
+    }
+
+    fn bind(entries: Entries, ledger: UploadLedger) -> Result<Self, BuilderError> {
+        if ledger
+            .isolated
+            .keys()
+            .chain(&ledger.repaired)
+            .any(|hash| !entries.contains_key(hash))
+            || ledger
+                .unverified
+                .iter()
+                .any(|hash| entries.contains_key(hash) || ledger.official.contains_key(hash))
+            || ledger.uploads.len() != entries.len()
+            || Some(ledger.manifests.len()) != entries.len().checked_add(ledger.retired_paths.len())
         {
-            return Err(production_error::MissingArchive2
+            return Err(production_error::LedgerScope2
                 .build()
                 .context(builder_error::Production2));
         }
+        let mut manifests = HashSet::new();
+        let mut archives = HashMap::new();
+        for (hash, entry) in &entries {
+            let digest = entry.manifest_digest();
+            let meta = &entry.narinfo_meta;
+            let identity = (entry.file_size(), entry.nar_size, meta.nar_hash.nix32());
+            if archives
+                .insert(&entry.nar_digest, identity)
+                .is_some_and(|prior| prior != identity)
+            {
+                return Err(production_error::SharedContentConflict2
+                    .build()
+                    .context(builder_error::Production2));
+            }
+            if !manifests.insert(digest)
+                || meta.store_path.hash() != hash
+                || !ledger.uploads.contains_key(hash)
+                || ledger.retired_paths.contains_key(digest)
+                || ledger.manifests.get(digest).is_none_or(|artifact| {
+                    artifact.nar_digest != entry.nar_digest
+                        || artifact.compressed_size != entry.compressed_size()
+                })
+            {
+                return Err(production_error::MissingArchive2
+                    .build()
+                    .context(builder_error::Production2));
+            }
+        }
+        Ok(Self { entries, ledger })
     }
-    if official_closure(entries, ledger).attach()?.len() != ledger.official.len() {
-        return Err(production_error::UnreachableEvidence2
-            .build()
-            .context(builder_error::Production2));
-    }
-    Ok(())
 }
 
 fn resolved(path: &StorePath, entries: &Entries, proofs: &Proofs) -> bool {
@@ -906,7 +993,7 @@ fn official_closure(
     let mut visited = HashSet::new();
     let mut pending = entries
         .values()
-        .map(|entry| &entry.narinfo_meta.references)
+        .map(|entry| entry.narinfo_meta.references.as_slice())
         .collect::<Vec<_>>();
     while let Some(references) = pending.pop() {
         for reference in references {
@@ -929,18 +1016,18 @@ fn official_closure(
                     .build()
                     .context(builder_error::Production2),
             )?;
-            if proof.store_path != path {
+            let verified = proof.verify().ok_or_else(|| {
+                production_error::DependencySignature2
+                    .build()
+                    .context(builder_error::Production2)
+            })?;
+            if verified.path() != &path || verified.content().hash() != &hash {
                 return Err(production_error::OfficialPath2
                     .build()
                     .context(builder_error::Production2));
             }
             if visited.insert(hash.clone()) {
-                if proof.verify().is_none_or(|(key, _)| key != hash) {
-                    return Err(production_error::DependencySignature2
-                        .build()
-                        .context(builder_error::Production2));
-                }
-                pending.push(&proof.references);
+                pending.push(verified.references());
             }
         }
     }
@@ -998,7 +1085,7 @@ pub(crate) async fn fixture(
             )?;
         let hash = item.path.hash().clone();
         if let Some(entry) = snapshot.entries.get(&hash) {
-            if entry.fingerprint() != content(&item) {
+            if entry.content() != content(&item) {
                 return Err(production_error::FixtureConflict2
                     .build()
                     .context(builder_error::Production2));

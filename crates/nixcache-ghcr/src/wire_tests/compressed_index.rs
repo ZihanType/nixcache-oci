@@ -2,8 +2,7 @@ use std::collections::HashMap;
 
 use nixcache_core::{
     CacheIndexRoot, IndexEntry, IndexEntryFields, NarDigest, NarInfoFields, NarInfoMeta,
-    OriginMetadata, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch, UploadLedger,
-    json::from_str, widen,
+    OriginMetadata, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch, UploadLedger, widen,
 };
 use serde::Serialize;
 use serde_json::to_string;
@@ -15,7 +14,7 @@ use wiremock::{
 };
 
 use crate::{
-    INDEX_TAG, IndexCodec, MockRouterTransport, OciClient, OciDescriptor, OciImageManifest,
+    INDEX_TAG, IndexCodec, MockRouterTransport, OciClient, OciDescriptor, PreparedIndex,
     RegistryCredentials, create_tokio_reqwest_client,
 };
 
@@ -183,20 +182,20 @@ async fn global_manifest_commits_all_shards_and_rejects_mismatched_layers() {
     client.commit_prepared(&prepared).await.unwrap();
     let (loaded, _) = client.get_sharded_root(&INDEX_TAG).await.unwrap().unwrap();
     assert_eq!(loaded, root);
-    let (manifest, _) = client
+    let index = client
         .get_image_manifest(&INDEX_TAG)
         .await
         .unwrap()
         .unwrap();
+    let manifest = index.manifest();
     assert_eq!(manifest.layers().len(), 3);
-    let altered = |layers: &[OciDescriptor]| -> OciImageManifest {
+    let altered = |layers: &[OciDescriptor]| -> String {
         let original = to_string(manifest.layers()).unwrap();
         let changed = to_string(layers).unwrap();
-        let body = manifest
+        manifest
             .to_json_string()
             .unwrap()
-            .replace(&original, &changed);
-        from_str(&body).unwrap()
+            .replace(&original, &changed)
     };
     // 当前索引只接受已声明的字段。直接给编码器传入额外字段模拟不受信输入。
     #[derive(Serialize)]
@@ -214,7 +213,7 @@ async fn global_manifest_commits_all_shards_and_rejects_mismatched_layers() {
         let mut layers = manifest.layers().to_vec();
         layers[0].digest = digest;
         layers[0].size = size;
-        let candidate = altered(&layers);
+        let candidate = PreparedIndex::parse(altered(&layers)).unwrap();
         assert!(
             client
                 .decode_root_manifest(&candidate, &INDEX_TAG)
@@ -222,7 +221,7 @@ async fn global_manifest_commits_all_shards_and_rejects_mismatched_layers() {
                 .is_err()
         );
     }
-    let missing = altered(&manifest.layers()[..2]);
+    let missing = PreparedIndex::parse(altered(&manifest.layers()[..2])).unwrap();
     assert!(
         client
             .decode_root_manifest(&missing, &INDEX_TAG)
@@ -231,11 +230,5 @@ async fn global_manifest_commits_all_shards_and_rejects_mismatched_layers() {
     );
     let mut layers = manifest.layers().to_vec();
     layers[0].media_type = "application/json".to_owned().try_into().unwrap();
-    let unknown = altered(&layers);
-    assert!(
-        client
-            .decode_root_manifest(&unknown, &INDEX_TAG)
-            .await
-            .is_err()
-    );
+    assert!(PreparedIndex::parse(altered(&layers)).is_err());
 }

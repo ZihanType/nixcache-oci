@@ -1,4 +1,5 @@
 use error2::prelude::*;
+use nixcache_core::RegistryHost;
 
 use crate::error::oci_error;
 mod blob;
@@ -152,7 +153,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
             .attach()?
             .loopback(port));
         }
-        if self.authority() != GHCR_HOST {
+        if self.authority().as_str() != GHCR_HOST {
             return oci_error::InvalidRegistry2.fail();
         }
         GitHubPackagesClient::new(
@@ -179,7 +180,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
         &self.endpoint
     }
 
-    pub fn authority(&self) -> &str {
+    pub fn authority(&self) -> &RegistryHost {
         self.endpoint.authority()
     }
 
@@ -191,9 +192,11 @@ impl<T: OciTransport + Clone> OciClient<T> {
     pub fn metadata_cache_stats(&self) -> Option<MetadataCacheStats> {
         self.transport.metadata_cache_stats()
     }
+
     pub async fn retry_after(&self, delay: Duration) {
         self.transport.retry_after(delay).await;
     }
+
     pub async fn sleep(&self, delay: Duration) {
         self.transport.sleep(delay).await;
     }

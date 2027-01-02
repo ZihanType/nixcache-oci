@@ -153,13 +153,10 @@ impl Basis {
         for sub in submissions {
             let capture = &sub.capture;
             let runtime = capture.runtime.iter().collect::<BTreeSet<_>>();
-            let input = capture
-                .input
-                .as_ref()
-                .map(|s| InputHash::from_bytes(s.as_str().as_bytes()));
+            let input = Some(InputHash::from_bytes(capture.input.as_str().as_bytes()));
             let mut paths = BTreeMap::new();
             for item in &capture.paths {
-                let role = if capture.probe.as_ref() == Some(&item.path) {
+                let role = if capture.probe == item.path {
                     Role::Probe
                 } else if runtime.contains(&item.path) {
                     Role::Runtime

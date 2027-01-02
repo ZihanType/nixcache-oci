@@ -1,4 +1,6 @@
 //! 外部文本只在这里转成业务值。序列化保留原本参与 Nix 签名、时间关联或分片摘要的字节。
+#[cfg(feature = "test-ghcr")]
+use std::num::NonZeroU16;
 use std::{
     borrow::Borrow,
     ffi::OsStr,
@@ -82,6 +84,31 @@ macro_rules! text_value {
             }
         }
     };
+}
+
+/// 持久化身份只含规范主机和端口，测试服务只在专用功能中启用。
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[must_use]
+pub struct RegistryHost {
+    text: String,
+}
+text_value!(RegistryHost);
+impl TryFrom<String> for RegistryHost {
+    type Error = TypeError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        if text == "ghcr.io" {
+            return Ok(Self { text });
+        }
+        #[cfg(feature = "test-ghcr")]
+        if let Some(port) = text.strip_prefix("127.0.0.1:")
+            && let Ok(number) = port.parse::<NonZeroU16>()
+            && port == number.to_string()
+        {
+            return Ok(Self { text });
+        }
+        type_error::InvalidRegistry2.fail()
+    }
 }
 
 const STORE: &str = "/nix/store/";

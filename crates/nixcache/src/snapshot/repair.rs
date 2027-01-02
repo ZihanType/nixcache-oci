@@ -202,7 +202,7 @@ pub(crate) async fn confirm(
     let frozen = Production::load(oci, key, Some(snapshot.prepared().digest()))
         .await
         .context(workflow_error::Builder2)?;
-    snapshot.check_published(&frozen).attach()?;
+    let matched = snapshot.published(&frozen).attach()?;
     let mut current = Production::load(oci, key, None)
         .await
         .context(workflow_error::Builder2)?
@@ -230,19 +230,11 @@ pub(crate) async fn confirm(
     let mut affected = HashSet::new();
     let mut bodies = HashMap::new();
     for (hash, fault) in evidence.faults() {
-        let original = frozen
-            .entries
-            .get(hash)
-            .context(workflow_error::MissingPath2)?;
-        if frozen.is_isolated(hash)
-            || snapshot.prepared().selected().get(hash) != Some(original.as_ref())
-        {
-            return workflow_error::FaultIdentity2.fail();
-        }
+        let original = matched.selected(hash).context(workflow_error::Builder2)?;
         let Some(entry) = current
             .entries
             .get(hash)
-            .filter(|entry| entry.manifest == original.manifest)
+            .filter(|entry| entry.manifest_digest() == original.manifest_digest())
         else {
             summary.skipped = summary
                 .skipped

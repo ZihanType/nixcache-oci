@@ -1,8 +1,3 @@
-use crate::error::NixCommand;
-use crate::error::builder_error;
-use crate::error::nix_exec_error;
-use crate::validation::verification_error;
-use error2::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io::{Seek, SeekFrom},
@@ -10,15 +5,17 @@ use std::{
     slice,
 };
 
+use error2::prelude::*;
 use nixcache_core::{PublicKey, StoreHash, StorePath, signature::OFFICIAL_KEY};
 use tempfile::{TempDir, tempdir, tempfile};
 use tokio::process::Command;
 
 use crate::{
     BuilderError,
+    error::{NixCommand, builder_error, nix_exec_error},
     nix::{driver::parse_path_info_items_typed, filter::NixPathInfoItem},
     receipt::{Submission, content},
-    validation::VerificationError,
+    validation::{VerificationError, verification_error},
 };
 
 async fn run(cmd: &mut Command) -> Result<String, BuilderError> {
@@ -245,11 +242,7 @@ pub(crate) async fn verify(
 ) -> Result<(), BuilderError> {
     let capture = &submission.capture;
     let (roots, paths) = if probe_only {
-        let probe = capture.probe.as_ref().ok_or(
-            verification_error::MissingProbe2
-                .build()
-                .context(builder_error::Verification2),
-        )?;
+        let probe = &capture.probe;
         (slice::from_ref(probe), slice::from_ref(probe))
     } else {
         (capture.roots.as_slice(), capture.runtime.as_slice())

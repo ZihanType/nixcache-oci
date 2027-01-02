@@ -28,10 +28,8 @@ use crate::{
     error::builder_error,
     init::check_private_package,
     inputs::Inputs,
-    nix::official,
-    production::{
-        Entries, Production, check_ledger_and_references, isolated, publication_time, write_shards,
-    },
+    nix::{exporter::ExportedStorePath, official},
+    production::{Entries, LinkedIndex, Production, isolated, publication_time, write_shards},
     registry::Access,
     round::VERIFY_CONCURRENCY,
     snapshot::archives::verify_uploaded,
@@ -142,13 +140,14 @@ async fn select(
             Ok::<_, BuilderError>(oci.paths().candidate(&raw, labels, key))
         })
         .buffer_unordered(VERIFY_CONCURRENCY);
-    let mut grouped = BTreeMap::<StoreHash, Vec<IndexEntry>>::new();
+    let mut grouped = BTreeMap::<StoreHash, Vec<ExportedStorePath>>::new();
     let mut digests = HashSet::new();
     let mut rejected = BTreeSet::new();
     while let Some(item) = items.try_next().await.attach()? {
         match item {
             PathCandidate::Verified(path) => {
-                let (hash, entry) = path.into_parts();
+                let entry = ExportedStorePath::from(path);
+                let hash = entry.store_hash().clone();
                 digests.insert(entry.nar_digest.clone());
                 grouped.entry(hash).or_default().push(entry);
             }
@@ -180,14 +179,12 @@ async fn select(
     let mut entries = Entries::new();
     let mut ledger = UploadLedger::for_repository(
         oci.repo().clone(),
-        oci.authority().into(),
+        oci.authority().clone(),
         publication_time(),
     )
     .context(builder_error::Core2)?
     .into_draft();
-    let damaged = |entry: &IndexEntry| {
-        sizes[&entry.nar_digest] != entry.narinfo_meta.file_size.map(|size| size.get())
-    };
+    let damaged = |entry: &ExportedStorePath| sizes[&entry.nar_digest] != Some(entry.file_size());
     // 先排除与可用副本声明相矛盾的坏版本。没有可用副本且声明一致时，
     // 仍保留可信清单以待归档修复。同一摘要不能为两份不同原始 NAR 作证。
     let usable = grouped
@@ -196,12 +193,13 @@ async fn select(
         .filter(|entry| !damaged(entry))
         .map(|e| e.nar_digest.clone())
         .collect::<HashSet<_>>();
-    let superseded = |entry: &IndexEntry| damaged(entry) && usable.contains(&entry.nar_digest);
+    let superseded =
+        |entry: &ExportedStorePath| damaged(entry) && usable.contains(&entry.nar_digest);
     let mut identities = BTreeMap::new();
     let mut ambiguous = BTreeSet::new();
     for entry in grouped.values().flatten().filter(|e| !superseded(e)) {
         let raw = (
-            entry.narinfo_meta.file_size,
+            entry.file_size(),
             entry.nar_size,
             entry.narinfo_meta.nar_hash.nix32(),
         );
@@ -230,26 +228,19 @@ async fn select(
         }
         // candidate 已核实所有路径标签。压缩版相同时优先选规范标签指向的原件，
         // 避免仅有附加签名差异的无标签清单在下次验收时被判为缺失。
-        let untagged = |entry: &IndexEntry| {
-            entry.manifest.as_ref().is_none_or(|m| {
-                !versions[&m.digest]
-                    .1
-                    .iter()
-                    .any(|t| t.as_str().starts_with(PATH_PREFIX))
-            })
+        let untagged = |entry: &ExportedStorePath| {
+            !versions[entry.manifest_digest()]
+                .1
+                .iter()
+                .any(|t| t.as_str().starts_with(PATH_PREFIX))
         };
         candidates.sort_unstable_by(|a, b| {
-            let rank = |entry: &IndexEntry| (damaged(entry), entry.narinfo_meta.file_size);
+            let rank = |entry: &ExportedStorePath| (damaged(entry), entry.file_size());
             rank(a)
                 .cmp(&rank(b))
                 .then(a.nar_digest.cmp(&b.nar_digest))
                 .then_with(|| untagged(a).cmp(&untagged(b)))
-                .then_with(|| {
-                    a.manifest
-                        .as_ref()
-                        .map(|m| &m.digest)
-                        .cmp(&b.manifest.as_ref().map(|m| &m.digest))
-                })
+                .then_with(|| a.manifest_digest().cmp(b.manifest_digest()))
         });
         let entry = &candidates[0];
         if damaged(entry) {
@@ -344,33 +335,12 @@ fn renew(
     for (hash, entry) in entries {
         ledger.uploads.insert(hash.clone(), batch.clone());
         ledger.manifests.insert(
-            entry
-                .manifest
-                .as_ref()
-                .ok_or(
-                    rebuild_error::MissingManifest2
-                        .build()
-                        .context(builder_error::Rebuild2),
-                )?
-                .digest
-                .clone(),
-            ManagedArchive::try_new(
-                entry.nar_digest.clone(),
-                entry
-                    .narinfo_meta
-                    .file_size
-                    .ok_or(
-                        rebuild_error::MissingSize2
-                            .build()
-                            .context(builder_error::Rebuild2),
-                    )?
-                    .get(),
-            )
-            .context(builder_error::Core2)?,
+            entry.manifest_digest().clone(),
+            ManagedArchive::try_new(entry.nar_digest.clone(), entry.file_size())
+                .context(builder_error::Core2)?,
         );
     }
     ledger.track_publication(batch);
-    check_ledger_and_references(ledger, entries).attach()?;
     if !entries
         .iter()
         .any(|(hash, e)| !hidden.contains(hash) && is_probe(e))
@@ -432,6 +402,7 @@ async fn rebuild(oci: &Access<Rebuild>, ctx: &Inputs) -> Result<(), BuilderError
     let hidden = isolated(&entries, &ledger).attach()?;
     let now = publication_time();
     renew(&entries, &mut ledger, &hidden, now).attach()?;
+    let (entries, ledger) = LinkedIndex::seal(entries, ledger).attach()?.into_parts();
     let mut root = CacheIndexRoot::for_repository(oci.repo().clone(), oci.authority())
         .context(builder_error::Core2)?;
     let dirty = entries
@@ -441,10 +412,7 @@ async fn rebuild(oci: &Access<Rebuild>, ctx: &Inputs) -> Result<(), BuilderError
     write_shards(oci, &mut root, entries, dirty, key.clone(), now)
         .await
         .attach()?;
-    let layer = oci
-        .ledger(&ledger.finish().context(builder_error::Core2)?)
-        .await
-        .context(builder_error::Oci2)?;
+    let layer = oci.ledger(&ledger).await.context(builder_error::Oci2)?;
     let body = oci
         .root(&root, &layer, now)
         .await
@@ -514,7 +482,7 @@ async fn rebuild(oci: &Access<Rebuild>, ctx: &Inputs) -> Result<(), BuilderError
 fn is_probe(entry: &IndexEntry) -> bool {
     // 独立探针只有平台和轮次两段文本。两个 4 KiB 页足以容纳 NAR 包装与压缩开销。
     const LIMIT: u64 = 8192;
-    entry.name == "nixcache-probe"
+    entry.name() == "nixcache-probe"
         && entry.narinfo_meta.references.is_empty()
         && entry.nar_size.get() <= LIMIT
         && entry

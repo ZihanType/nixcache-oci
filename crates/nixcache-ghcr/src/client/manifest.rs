@@ -122,11 +122,12 @@ impl ManifestUpload {
     }
 
     pub(super) fn parse(body: String) -> Result<Self, OciError> {
-        let image = from_str(&body).context(oci_error::Json2)?;
-        Ok(Self {
-            image,
-            raw: RawManifest::new(body),
-        })
+        Self::from_raw(RawManifest::new(body)).attach()
+    }
+
+    pub(super) fn from_raw(raw: RawManifest) -> Result<Self, OciError> {
+        let image = from_str(raw.body()).context(oci_error::Json2)?;
+        Ok(Self { image, raw })
     }
 
     pub(super) fn image(&self) -> &OciImageManifest {

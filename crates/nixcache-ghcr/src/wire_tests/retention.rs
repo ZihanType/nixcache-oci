@@ -82,13 +82,13 @@ async fn committed_layer_ignores_a_newer_uncommitted_ledger_blob() {
         .await
         .unwrap();
     indexes.commit_prepared(&prepared).await.unwrap();
-    let (index, _) = oci
+    let index = oci
         .indexes()
         .get_image_manifest(&INDEX_TAG)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(&index.layers()[1], digest.descriptor());
+    assert_eq!(&index.manifest().layers()[1], digest.descriptor());
     assert!(
         oci.manifests()
             .head(&"nixcache-upload-ledger".parse().unwrap())
@@ -102,10 +102,7 @@ async fn committed_layer_ignores_a_newer_uncommitted_ledger_blob() {
         .unwrap();
     let second = oci.retention().write_ledger(&uncommitted).await.unwrap();
     assert_ne!(second.descriptor(), digest.descriptor());
-    assert_eq!(
-        oci.retention().read_ledger(&index).await.unwrap().unwrap(),
-        first
-    );
+    assert_eq!(oci.retention().read_ledger(&index).await.unwrap(), first);
 }
 
 #[tokio::test]

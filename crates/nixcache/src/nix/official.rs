@@ -295,7 +295,12 @@ async fn query(
         Err(error) => return Err(error),
     };
     let evidence = verified(&info, hash).attach()?;
-    if evidence.verify().context(lookup_error::Signature2)?.1 == expected {
+    if evidence
+        .verify()
+        .context(lookup_error::Signature2)?
+        .content()
+        == &expected
+    {
         return proof(item, &evidence.signature)
             .map(Some)
             .context(lookup_error::InvalidProof2);
@@ -350,7 +355,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(proof.verify().unwrap().1, content(&item));
+        assert_eq!(proof.verify().unwrap().content(), &content(&item));
         let mut other = item.clone().into_fields();
         other.nar_size = other.nar_size.checked_add(1).unwrap();
         let other = NixPathInfoItem::from(other);
@@ -364,7 +369,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_ne!(conflict.verify().unwrap().1, content(&other));
+        assert_ne!(conflict.verify().unwrap().content(), &content(&other));
         let mut known = item;
         known.set_signatures(vec![proof.signature.clone()]);
         assert!(

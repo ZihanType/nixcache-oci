@@ -1,20 +1,19 @@
-use crate::display::{Unit, capacity};
-use crate::error::builder_error;
-use error2::prelude::*;
-use nixcache_core::Repository;
-use nixcache_core::Timestamp;
-use nixcache_core::error::core_error;
-use nixcache_core::error::index_error;
-use nixcache_core::json::json_error;
-use nixcache_core::{cli_result, runtime_info};
 use std::{collections::HashMap, env};
 
-use nixcache_core::{CacheQueryResult, SortBy, SortOrder, evaluate_cache_query};
+use error2::prelude::*;
+use nixcache_core::{
+    CacheQueryResult, Repository, SortBy, SortOrder, Timestamp, cli_result,
+    error::{core_error, index_error},
+    evaluate_cache_query,
+    json::json_error,
+    runtime_info,
+};
 use serde::Serialize;
 use tokio::{fs::OpenOptions, io::AsyncWriteExt};
 
 use crate::{
-    error::BuilderError,
+    display::{Unit, capacity},
+    error::{BuilderError, builder_error},
     inputs::Inputs,
     nix::resolve_flake_output_hashes,
     options::{ListArgs, OutputFormat},
@@ -259,7 +258,7 @@ pub async fn run_list(
     let mut arch_breakdown: HashMap<String, ArchStat> = HashMap::new();
     for entry in all_entries.values() {
         let sys_name = entry
-            .system
+            .system()
             .map(|s| s.to_string())
             .unwrap_or_else(|| "unknown".to_string());
         let stat = arch_breakdown
@@ -285,9 +284,9 @@ pub async fn run_list(
             let reason = query_res.reason_map()[hash].to_string();
             ListItemDto {
                 hash: hash.to_string(),
-                name: entry.name.clone(),
+                name: entry.name().to_owned(),
                 system: entry
-                    .system
+                    .system()
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| "unknown".to_string()),
                 store_path: entry.narinfo_meta.store_path.to_string(),

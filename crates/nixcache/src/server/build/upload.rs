@@ -214,16 +214,10 @@ impl Uploader {
                 ));
             }
             return Ok(Prepared::Private {
-                candidate: Box::new(PrivateCandidate {
-                    manifest_digest: entry
-                        .manifest
-                        .as_ref()
-                        .ok_or_else(|| reject(ServerCause::PrivateManifest))?
-                        .digest
-                        .clone(),
-                    entry: entry.as_ref().clone(),
-                    staged: false,
-                }),
+                candidate: Box::new(
+                    PrivateCandidate::reused(entry.as_ref().clone())
+                        .map_err(|_| reject(ServerCause::PrivateManifest))?,
+                ),
                 sent: false,
             });
         }
@@ -284,7 +278,10 @@ impl Uploader {
             return Err(reject(ServerCause::Unproven));
         };
         if let Some(proof) = proof {
-            if proof.verify() != Some((hash, expected)) {
+            if proof
+                .verify()
+                .is_none_or(|verified| verified.content() != &expected)
+            {
                 return Err(refuse(
                     Cause::evidence(ServerCause::OfficialConflict)
                         .sizes(proof.nar_size.get(), item.nar_size.get()),
@@ -314,7 +311,7 @@ impl Uploader {
                 item,
                 &self.oci,
                 self.system,
-                Some(self.origin.clone()),
+                self.origin.clone(),
                 &self.signer,
             )
             .await
@@ -337,11 +334,7 @@ impl Uploader {
             )));
         }
         Ok(Prepared::Private {
-            candidate: Box::new(PrivateCandidate {
-                manifest_digest: exported.manifest_digest().clone(),
-                entry: exported.into_entry(),
-                staged: true,
-            }),
+            candidate: Box::new(PrivateCandidate::staged(exported)),
             sent: attempts.sent(),
         })
     }

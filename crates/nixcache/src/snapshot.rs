@@ -8,7 +8,7 @@ use std::{
 };
 
 use error2::prelude::*;
-use nixcache_core::{PublicKey, cli_result, signature::fingerprint};
+use nixcache_core::{ContentFingerprint, PublicKey, cli_result};
 
 #[cfg(feature = "test-ghcr")]
 use crate::fixtures;
@@ -19,10 +19,6 @@ pub(crate) mod cache;
 mod checks;
 mod delivery;
 pub(crate) mod repair;
-use crate::{github, report::Basis};
-
-use zeroize::Zeroizing;
-
 use clap::{Subcommand, ValueEnum};
 #[cfg(test)]
 use nixcache_core::json::from_slice;
@@ -34,6 +30,7 @@ use nixcache_ghcr::roles::{ReadOnly, Repair};
 use serde::{Deserialize, Serialize};
 use serde_json::{to_string, to_vec};
 use time::UtcDateTime;
+use zeroize::Zeroizing;
 
 use self::{
     archives::{Downloads, Selection},
@@ -41,12 +38,14 @@ use self::{
 };
 use crate::{
     artifact::{Purpose, Run, open_round, seal_diagnostic},
+    github,
     init::check_private_package,
     inputs::Inputs,
     options::AuthTokenArgs,
-    production::{Prepared, Production},
+    production::{Prepared, Production, PublishedSelection},
     receipt::{Submission, check_content, check_entry, content, official_signature},
     registry::Access,
+    report::Basis,
     round::{SnapshotInput, restore_snapshot},
     workflow::WorkflowError,
 };
@@ -342,6 +341,7 @@ impl<State> Snapshot<State> {
             return workflow_error::Window2.fail();
         }
         let entries = prepared.selected();
+        let mut selection = Selection::default();
         let mut archives = BTreeMap::new();
         let mut incoming = HashMap::new();
         let mut probes = HashSet::new();
@@ -352,21 +352,19 @@ impl<State> Snapshot<State> {
                 submission.receipt.origin.run_attempt,
             );
             let capture = &submission.capture;
-            if !probes.insert(
-                capture
-                    .probe
-                    .clone()
-                    .context(workflow_error::VerificationProbe2)?,
-            ) {
+            if !probes.insert(capture.probe.clone()) {
                 return workflow_error::DuplicateProbe2.fail();
             }
             // 加密原件保留各平台实际上传结果，验收只使用统一提交选中的路径和归档。
             for item in &capture.paths {
                 let hash = item.path.hash().clone();
                 let message = content(item);
-                check_content(&mut incoming, &hash, &message).context(workflow_error::Builder2)?;
+                check_content(&mut incoming, &message).context(workflow_error::Builder2)?;
                 if let Some(entry) = entries.get(&hash) {
                     let signed = check_entry(entry, &message, &key, submission.receipt.system)
+                        .context(workflow_error::Builder2)?;
+                    selection
+                        .include_archive(&signed)
                         .context(workflow_error::Builder2)?;
                     let archive = ManagedArchive::try_from(signed).attach()?;
                     archives.insert(hash.clone(), archive);
@@ -378,7 +376,6 @@ impl<State> Snapshot<State> {
         if entries.keys().any(|hash| !incoming.contains_key(hash)) {
             return workflow_error::Scope2.fail();
         }
-        let mut selection = Selection::default();
         for submission in &submissions {
             selection
                 .include(submission, entries)
@@ -410,7 +407,7 @@ impl<State> Snapshot<State> {
         }
         for (hash, body) in &official_bodies {
             let info = NarInfo::parse(body).context(workflow_error::NarInfo2)?;
-            let message = fingerprint(
+            let message = ContentFingerprint::new(
                 &info.store_path,
                 &info.nar_hash,
                 info.nar_size,
@@ -483,23 +480,26 @@ impl<State> Snapshot<State> {
 }
 
 impl Snapshot {
-    pub(crate) fn check_published(&self, published: &Production) -> Result<()> {
+    pub(crate) fn published<'a>(
+        &self,
+        published: &'a Production,
+    ) -> Result<PublishedSelection<'a>> {
         let prepared = self.prepared();
-        prepared
-            .check_published(published)
+        let matched = prepared
+            .published(published)
             .context(workflow_error::Builder2)?;
         for submission in self.submissions() {
             for item in &submission.capture.paths {
                 let hash = item.path.hash().clone();
                 if published.is_isolated(&hash)
-                    || published.entries.get(&hash).map(AsRef::as_ref)
+                    || published.entries.get(&hash).map(|entry| entry.entry())
                         != prepared.selected().get(&hash)
                 {
                     return workflow_error::PublishedEntry2.fail();
                 }
             }
         }
-        Ok(())
+        Ok(matched)
     }
 
     async fn verify(&mut self, oci: ReadOnly, start: Instant) -> Result<()> {
@@ -510,13 +510,13 @@ impl Snapshot {
         let published = Production::load(&oci, &self.key, Some(self.prepared().digest()))
             .await
             .context(workflow_error::Builder2)?;
-        self.check_published(&published).attach()?;
+        let matched = self.published(&published).attach()?;
         self.stats.timing.snapshot_ms = start.elapsed().as_millis();
         let head = Instant::now();
         let mut inspection = Inspection::inspect(
             self.identity.clone(),
             &oci,
-            &self.key,
+            matched.key(),
             &self.archives,
             &mut self.stats,
         )
@@ -583,8 +583,9 @@ pub struct RestoreOutput {
 }
 impl RestoreOutput {
     fn write(self, stats: &Stats, inputs: &Inputs) -> Result<()> {
-        use nixcache_core::json::from_str;
         use std::{fs::OpenOptions, io::Write};
+
+        use nixcache_core::json::from_str;
         if let Some(raw) = &inputs.receipt_attempts {
             let sources: BTreeMap<SystemArch, RunAttempt> =
                 from_str(raw).context(workflow_error::Decode2)?;

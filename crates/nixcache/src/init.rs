@@ -84,7 +84,7 @@ pub async fn check_scheduling<T: OciTransport + Clone>(
 pub async fn rebuilt_at<T: OciTransport + Clone>(
     oci: &OciClient<T>,
 ) -> Result<Option<String>, BuilderError> {
-    let (manifest, _) = oci
+    let manifest = oci
         .indexes()
         .get_image_manifest(&INDEX_TAG)
         .await
@@ -98,12 +98,7 @@ pub async fn rebuilt_at<T: OciTransport + Clone>(
         .retention()
         .read_ledger(&manifest)
         .await
-        .context(builder_error::Oci2)?
-        .ok_or(
-            initialization_error::MissingLedger2
-                .build()
-                .context(builder_error::Initialization2),
-        )?;
+        .context(builder_error::Oci2)?;
     Ok(ledger.into_draft().rebuilt_at.map(|at| at.to_string()))
 }
 
@@ -174,18 +169,16 @@ pub(crate) async fn initialize_cache(oci: Access<Init>, ctx: &Inputs) -> Result<
     check_visibility(repo, visibility).attach()?;
     check_anonymous(&oci).await.attach()?;
     let indexes = oci.indexes();
-    if let Some((manifest, _)) = indexes
+    if let Some(manifest) = indexes
         .get_image_manifest(&INDEX_TAG)
         .await
         .context(builder_error::Oci2)?
     {
         let key = ctx.public_key.as_ref();
-        let (root, entries, ledger) = read_contents(&oci, &manifest, (&INDEX_TAG).into(), key)
+        let contents = read_contents(&oci, &manifest, (&INDEX_TAG).into(), key)
             .await
             .attach()?;
-        if root.total_entries().context(builder_error::Core2)? != entries.len()
-            || ledger.uploads.len() != entries.len()
-        {
+        if contents.total() != contents.len() {
             return Err(initialization_error::MissingProduction2
                 .build()
                 .context(builder_error::Initialization2));
@@ -224,7 +217,7 @@ pub(crate) async fn initialize_cache(oci: Access<Init>, ctx: &Inputs) -> Result<
         .ledger(
             &UploadLedger::for_repository(
                 oci.repo().clone(),
-                oci.authority().into(),
+                oci.authority().clone(),
                 UtcDateTime::now(),
             )
             .context(builder_error::Core2)?,

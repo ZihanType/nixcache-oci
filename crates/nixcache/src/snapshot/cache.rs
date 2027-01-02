@@ -487,11 +487,7 @@ pub(super) async fn recover(
     let mut seen = HashSet::new();
     for submission in submissions {
         let capture = &submission.capture;
-        for path in capture
-            .probe
-            .iter()
-            .chain(capture.runtime.iter().filter(|_| full))
-        {
+        for path in std::iter::once(&capture.probe).chain(capture.runtime.iter().filter(|_| full)) {
             let hash = path.hash().clone();
             let Some(entry) = acceptance.prepared.selected().get(&hash) else {
                 if !cache.info.contains_key(&format!("{hash}.narinfo")) {

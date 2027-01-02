@@ -1,7 +1,3 @@
-use crate::error::core_error;
-use crate::error::index_error;
-use crate::error::shard_error;
-use error2::prelude::*;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
@@ -9,12 +5,13 @@ use std::{
     str::FromStr,
 };
 
-use crate::{JobId, RunId};
+use error2::prelude::*;
 use strum::EnumString;
 use time::UtcDateTime;
 
 use crate::{
-    error::CoreError,
+    JobId, RunId,
+    error::{CoreError, core_error, index_error, shard_error},
     timestamp,
     types::{IndexEntry, StoreHash, SystemArch},
 };
@@ -136,6 +133,7 @@ pub struct EmptyPattern {
 
 impl FromStr for Pattern {
     type Err = EmptyPattern;
+
     fn from_str(pattern: &str) -> Result<Self, Self::Err> {
         if pattern.trim().is_empty() {
             return EmptyPattern2.fail();
@@ -198,7 +196,7 @@ impl FilterPredicates {
     pub fn evaluate_entry(&self, hash: &StoreHash, entry: &IndexEntry) -> Option<MatchReasons> {
         // 1. 系统架构前置过滤
         if !self.systems.is_empty() {
-            if let Some(sys) = &entry.system {
+            if let Some(sys) = &entry.system() {
                 if !self.systems.contains(sys) {
                     return None;
                 }
@@ -224,7 +222,7 @@ impl FilterPredicates {
 
         // 3. 名称 / 路径模式匹配 (Glob / Substring)
         for pat in &self.patterns {
-            if matches_pattern(pat, &entry.name)
+            if matches_pattern(pat, entry.name())
                 || matches_pattern(pat, &entry.narinfo_meta.store_path)
                 || matches_pattern(pat, &entry.narinfo_meta.nar_basename)
             {
@@ -263,7 +261,7 @@ impl FilterPredicates {
         }
 
         // 6. CI Job / Run ID 精确匹配
-        if let Some(origin) = &entry.origin {
+        if let Some(origin) = entry.origin() {
             if self.origin_jobs.contains(&origin.job_id) {
                 reasons.push(MatchReason::Job);
             }
@@ -343,6 +341,7 @@ impl FilterPredicates {
 pub struct Conditions(Box<FilterPredicates>);
 impl Deref for Conditions {
     type Target = FilterPredicates;
+
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -530,21 +529,27 @@ impl CacheQueryResult {
     pub fn matched_entries(&self) -> &HashMap<StoreHash, IndexEntry> {
         &self.matched_entries
     }
+
     pub fn unmatched_entries(&self) -> &HashMap<StoreHash, IndexEntry> {
         &self.unmatched_entries
     }
+
     pub fn initial_matched_hashes(&self) -> &[StoreHash] {
         &self.initial_matched_hashes
     }
+
     pub fn final_matched_hashes(&self) -> &[StoreHash] {
         &self.final_matched_hashes
     }
+
     pub fn reason_map(&self) -> &HashMap<StoreHash, QueryReason> {
         &self.reason_map
     }
+
     pub fn matched_bytes(&self) -> u128 {
         self.matched_bytes
     }
+
     pub fn unmatched_bytes(&self) -> u128 {
         self.unmatched_bytes
     }
@@ -628,7 +633,7 @@ pub fn evaluate_cache_query(
         match &selector.scope {
             SelectionScope::All { systems } => {
                 if !systems.is_empty() {
-                    if let Some(sys) = &entry.system {
+                    if let Some(sys) = &entry.system() {
                         if !systems.contains(sys) {
                             continue;
                         }
@@ -753,9 +758,10 @@ pub fn evaluate_cache_query(
 
 #[cfg(test)]
 mod tests {
+    use time::SignedDuration;
+
     use super::*;
     use crate::fixtures::fields;
-    use time::SignedDuration;
 
     #[test]
     fn empty_filters_are_never_a_wildcard_and_totals_fit_two_maximal_entries() {

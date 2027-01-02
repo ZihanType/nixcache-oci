@@ -687,8 +687,8 @@ mod tests {
     use axum::http::Request;
     use http_body_util::BodyExt;
     use nixcache_core::{
-        IndexEntry, IndexEntryFields, NarDigest, NarInfoFields, NarInfoMeta, StoreHash, SystemArch,
-        json::from_slice,
+        IndexEntry, IndexEntryFields, NarDigest, NarInfoFields, NarInfoMeta, OriginMetadata,
+        StoreHash, SystemArch, json::from_slice,
     };
     use nixcache_ghcr::reader;
     use tower::ServiceExt;
@@ -1014,7 +1014,12 @@ mod tests {
                 .unwrap(),
                 nar_size: 100.try_into().unwrap(),
                 added: "2026-08-28T00:00:00Z".parse().unwrap(),
-                origin: None,
+                origin: Some(OriginMetadata {
+                    run_id: 1.try_into().unwrap(),
+                    run_attempt: 1.try_into().unwrap(),
+                    runner_id: "test".parse().unwrap(),
+                    job_id: "build".parse().unwrap(),
+                }),
             })
             .unwrap(),
         );
@@ -1082,7 +1087,12 @@ mod tests {
             .unwrap(),
             nar_size: 1024.try_into().unwrap(),
             added: "2026-08-28T00:00:00Z".parse().unwrap(),
-            origin: None,
+            origin: Some(OriginMetadata {
+                run_id: 1.try_into().unwrap(),
+                run_attempt: 1.try_into().unwrap(),
+                runner_id: "test".parse().unwrap(),
+                job_id: "build".parse().unwrap(),
+            }),
         })
         .unwrap();
         let local_rendered = entry.to_narinfo_string();
@@ -1313,7 +1323,12 @@ mod tests {
                 nar_digest: NarDigest::new_sha256(digest_str).unwrap(),
                 nar_size: 5.try_into().unwrap(),
                 added: "2026-08-28T00:00:00Z".parse().unwrap(),
-                origin: None,
+                origin: Some(OriginMetadata {
+                    run_id: 1.try_into().unwrap(),
+                    run_attempt: 1.try_into().unwrap(),
+                    runner_id: "test".parse().unwrap(),
+                    job_id: "build".parse().unwrap(),
+                }),
             })
             .unwrap(),
         );

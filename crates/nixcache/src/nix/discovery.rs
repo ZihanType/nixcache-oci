@@ -1,18 +1,20 @@
 //! 只在 path-info 无法取得属性时尝试求值，任何未解析的属性都不能扩大筛选范围。
-use crate::error::builder_error;
-use crate::validation::export_error;
-use error2::prelude::*;
 use std::{
     fmt, io,
     process::ExitStatus,
     str::{self, Utf8Error},
 };
 
-use nixcache_core::{StoreHash, TypeError, validate_store_path};
+use error2::prelude::*;
+use nixcache_core::{StoreHash, TypeError, parse_store_hash_from_path};
 use tokio::{fs::canonicalize, process::Command};
 
 use super::driver::path_hashes;
-use crate::{BuilderError, error::CommandStderr};
+use crate::{
+    BuilderError,
+    error::{CommandStderr, builder_error},
+    validation::export_error,
+};
 
 #[derive(Debug, Error2)]
 #[error2(module, vis(pub))]
@@ -115,7 +117,7 @@ async fn eval(target: &str) -> Result<StoreHash, ResolutionError> {
     ])
     .await
     .attach()?;
-    validate_store_path(
+    parse_store_hash_from_path(
         str::from_utf8(&body)
             .context(resolution_error::Utf82)?
             .trim(),

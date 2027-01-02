@@ -1,15 +1,15 @@
 // 只从调用方配置读取信任根。回执中的公钥、索引中的公钥都不能自行授信。
 use std::{
     collections::{HashMap, HashSet},
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroU64},
     ops::Deref,
 };
 
 use error2::prelude::*;
 use nixcache_core::{
-    BuildReceipt, DerivationPath, ExpiresAt, IndexEntry, InputId, NarDigest, NixSignature,
-    PathOutcome, PublicKey, RunAttempt, StoreHash, StorePath, SystemArch,
-    metadata::{PrivateArchive, SignedEntry, verified_content},
+    BuildReceipt, ContentFingerprint, DerivationPath, ExpiresAt, IndexEntry, InputId, NarDigest,
+    NixSignature, PathOutcome, PublicKey, RunAttempt, StoreHash, StorePath, SystemArch,
+    metadata::{PrivateArchive, SignedEntry},
     signature::{self, OFFICIAL_KEY},
 };
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     BuilderError,
     error::builder_error,
-    nix::{ClosureEngine, filter::NixPathInfoItem},
+    nix::{ClosureEngine, exporter::ExportedStorePath, filter::NixPathInfoItem},
     validation::receipt_error,
 };
 
@@ -42,16 +42,89 @@ pub(crate) struct SubmissionFields {
     reuse_hours: NonZeroU32,
     #[serde(skip)]
     pub expires_at: ExpiresAt,
+    #[serde(skip)]
+    pub key: PublicKey,
     pub capture: Capture,
 }
 
 /// 新清单即使共用已有正文也属于待发布产物。实际发送字节另由上传日志计量。
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(try_from = "CandidateWire")]
+#[must_use]
+pub(crate) struct PrivateCandidate(CandidateData);
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PrivateCandidate {
+struct CandidateWire {
+    entry: IndexEntry,
+    manifest_digest: NarDigest,
+    staged: bool,
+}
+#[derive(Debug, Serialize)]
+pub(crate) struct CandidateData {
     pub entry: IndexEntry,
-    pub manifest_digest: NarDigest,
+    manifest_digest: NarDigest,
     pub staged: bool,
+    #[serde(skip)]
+    size: NonZeroU64,
+}
+impl Deref for PrivateCandidate {
+    type Target = CandidateData;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl TryFrom<CandidateWire> for PrivateCandidate {
+    type Error = BuilderError;
+
+    fn try_from(wire: CandidateWire) -> Result<Self, BuilderError> {
+        let candidate = Self::from_entry(wire.entry, wire.staged).attach()?;
+        if candidate.manifest_digest != wire.manifest_digest {
+            return Err(receipt_error::ArchiveIdentity2
+                .build()
+                .context(builder_error::Receipt2));
+        }
+        Ok(candidate)
+    }
+}
+impl PrivateCandidate {
+    fn from_entry(entry: IndexEntry, staged: bool) -> Result<Self, BuilderError> {
+        let private = PrivateArchive::from_entry(&entry)
+            .context(receipt_error::Compression2)
+            .context(builder_error::Receipt2)?;
+        let size = private.size();
+        let manifest_digest = private
+            .entry()
+            .manifest
+            .as_ref()
+            .context(receipt_error::ArchiveIdentity2)
+            .context(builder_error::Receipt2)?
+            .digest
+            .clone();
+        Ok(Self(CandidateData {
+            entry,
+            manifest_digest,
+            staged,
+            size,
+        }))
+    }
+
+    pub(crate) fn reused(entry: IndexEntry) -> Result<Self, BuilderError> {
+        Self::from_entry(entry, false).attach()
+    }
+
+    pub(crate) fn staged(path: ExportedStorePath) -> Self {
+        Self(CandidateData {
+            manifest_digest: path.manifest_digest().clone(),
+            staged: true,
+            size: path.compressed_size(),
+            entry: path.into_entry(),
+        })
+    }
+
+    pub(crate) fn size(&self) -> u64 {
+        self.0.size.get()
+    }
 }
 
 /// 回执必须显式声明捕获整个构建闭包，无法识别的范围在解码时拒绝。
@@ -62,16 +135,16 @@ pub(crate) enum CaptureMode {
     BuildClosure,
 }
 
-#[derive(Debug, Serialize, Deserialize, Default)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Capture {
     pub build_json_mode: CaptureMode,
     /// 构建失败时保留原目标及其预期输出。空运行时闭包只能用于已核实的部分发布。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partial: Option<PartialBuild>,
-    pub input: Option<InputId>,
-    pub attempt: Option<RunAttempt>,
-    pub probe: Option<StorePath>,
+    pub input: InputId,
+    pub attempt: RunAttempt,
+    pub probe: StorePath,
     pub paths: Vec<NixPathInfoItem>,
     /// 包括复用路径的私有归档、签名和受控清单身份。
     #[serde(default)]
@@ -84,14 +157,43 @@ pub(crate) struct Capture {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(try_from = "FailedTargets")]
+#[must_use]
+pub(crate) struct PartialBuild(FailedTargets);
+
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PartialBuild {
-    pub derivations: Vec<DerivationPath>,
-    pub outputs: Vec<StorePath>,
+struct FailedTargets {
+    derivations: Vec<DerivationPath>,
+    outputs: Vec<StorePath>,
+}
+impl TryFrom<FailedTargets> for PartialBuild {
+    type Error = BuilderError;
+
+    fn try_from(fields: FailedTargets) -> Result<Self, BuilderError> {
+        if fields.derivations.is_empty() || fields.outputs.is_empty() {
+            return Err(receipt_error::Partial2
+                .build()
+                .context(builder_error::Receipt2));
+        }
+        Ok(Self(fields))
+    }
+}
+impl PartialBuild {
+    pub(crate) fn new(
+        derivations: Vec<DerivationPath>,
+        outputs: Vec<StorePath>,
+    ) -> Result<Self, BuilderError> {
+        Self::try_from(FailedTargets {
+            derivations,
+            outputs,
+        })
+        .attach()
+    }
 }
 
-pub(crate) fn content(item: &NixPathInfoItem) -> String {
-    signature::fingerprint(&item.path, &item.nar_hash, item.nar_size, &item.references)
+pub(crate) fn content(item: &NixPathInfoItem) -> ContentFingerprint {
+    ContentFingerprint::new(&item.path, &item.nar_hash, item.nar_size, &item.references)
 }
 
 // 补签和复用统计只关心已有签名是否可信。回执必须验签时由接收方报告缺失。
@@ -109,18 +211,18 @@ pub(crate) fn official_signature<'a>(
 
 pub(crate) fn check_entry<'a>(
     entry: &'a IndexEntry,
-    expected: &str,
+    expected: &ContentFingerprint,
     key: &PublicKey,
     system: SystemArch,
 ) -> Result<SignedEntry<'a>, BuilderError> {
     let archive = PrivateArchive::from_entry(entry)
         .context(receipt_error::Compression2)
         .context(builder_error::Receipt2)?;
-    if archive.fingerprint() != expected {
+    if archive.fingerprint() != expected.message() {
         return Err(receipt_error::Conflict2 {
             system,
             path: entry.narinfo_meta.store_path.to_string(),
-            expected: expected.to_owned(),
+            expected: expected.message().to_owned(),
             actual: archive.fingerprint().to_owned(),
         }
         .build()
@@ -147,25 +249,22 @@ impl TryFrom<SubmissionWire> for Submission {
             expires_at: ExpiresAt::after(fields.receipt.timestamp.utc(), fields.reuse_hours)
                 .context(builder_error::Core2)?,
             reuse_hours: fields.reuse_hours,
+            key: fields
+                .receipt
+                .public_key
+                .clone()
+                .context(receipt_error::Identity2)
+                .context(builder_error::Receipt2)?,
             receipt: fields.receipt,
             capture: fields.capture,
         });
-        if submission.capture.attempt != Some(submission.receipt.origin.run_attempt)
-            || submission.capture.probe.is_none()
-        {
+        if submission.capture.attempt != submission.receipt.origin.run_attempt {
             return Err(receipt_error::Identity2
                 .build()
                 .context(builder_error::Receipt2));
         }
         // 结构校验只证明各字段彼此一致，使用方仍须对照独立配置的信任根。
-        let key = submission
-            .receipt
-            .public_key
-            .as_ref()
-            .context(receipt_error::Identity2)
-            .context(builder_error::Receipt2)?;
-        submission.validate(key).attach()?;
-        Ok(submission)
+        submission.into_checked().attach()
     }
 }
 impl Submission {
@@ -189,17 +288,17 @@ impl Submission {
         .attach()
     }
 
-    pub fn validate(&self, key: &PublicKey) -> Result<(), BuilderError> {
+    fn into_checked(self) -> Result<Self, BuilderError> {
+        let key = &self.key;
         let r = &self.receipt;
         let c = &self.capture;
-        r.validate_structure().context(builder_error::Core2)?;
         // 来源轮次和输入由统一发布结合已选平台逐项核对。
         if r.outcomes.len() != c.paths.len() {
             return Err(receipt_error::OutcomeCount2
                 .build()
                 .context(builder_error::Receipt2));
         }
-        if r.public_key.as_ref() != Some(key) || c.input.is_none() {
+        if r.public_key.as_ref() != Some(key) {
             return Err(receipt_error::Identity2
                 .build()
                 .context(builder_error::Receipt2));
@@ -213,7 +312,7 @@ impl Submission {
             if item
                 .references
                 .iter()
-                .any(|path| !all.contains(path) || Some(path) == c.probe.as_ref())
+                .any(|path| !all.contains(path) || path == &c.probe)
             {
                 return Err(receipt_error::Dependency2
                     .build()
@@ -231,21 +330,15 @@ impl Submission {
                 )?;
                 // 新建路径清单可以复用已有正文，仍须绑定本平台和出具回执的尝试。
                 if stored.staged
-                    && (stored.entry.system != Some(r.system)
-                        || stored.entry.origin.as_ref() != Some(&r.origin))
+                    && (stored.entry.system() != Some(r.system)
+                        || stored.entry.origin() != Some(&r.origin))
                 {
                     return Err(receipt_error::Source2
                         .build()
                         .context(builder_error::Receipt2));
                 }
-                if verified_content(&stored.entry, key)
-                    .is_none_or(|signed| signed.hash() != &hash || signed.fingerprint() != message)
-                    || stored
-                        .entry
-                        .manifest
-                        .as_ref()
-                        .is_none_or(|proof| proof.digest != stored.manifest_digest)
-                {
+                let signed = check_entry(&stored.entry, &message, key, r.system).attach()?;
+                if signed.hash() != message.hash() || signed.size().get() != stored.size() {
                     return Err(receipt_error::ArchiveIdentity2
                         .build()
                         .context(builder_error::Receipt2));
@@ -260,10 +353,9 @@ impl Submission {
                     )?;
                 }
                 Some(PathOutcome::Uploaded(entry)) => {
-                    let checked = check_entry(entry, &message, key, r.system).attach()?;
-                    if checked.entry().system != Some(r.system)
+                    if entry.system() != Some(r.system)
                         || c.private.get(&hash).is_none_or(|candidate| {
-                            !candidate.staged || &candidate.entry != checked.entry()
+                            !candidate.staged || &candidate.entry != entry.as_ref()
                         })
                     {
                         return Err(receipt_error::Source2
@@ -301,7 +393,8 @@ impl Submission {
                 .build()
                 .context(builder_error::Receipt2));
         }
-        c.validate_closure(&r.active_gc_roots).attach()
+        c.validate_closure(&r.active_gc_roots).attach()?;
+        Ok(self)
     }
 }
 
@@ -324,11 +417,7 @@ impl<'a> ProbedCapture<'a> {
 
 impl Capture {
     pub(crate) fn with_probe(&self) -> Result<ProbedCapture<'_>, BuilderError> {
-        let probe = self
-            .probe
-            .as_ref()
-            .context(receipt_error::Identity2)
-            .context(builder_error::Receipt2)?;
+        let probe = &self.probe;
         if self.roots.contains(probe)
             || self.runtime.contains(probe)
             || !self
@@ -353,11 +442,9 @@ impl Capture {
             .map(|i| (&i.path, i))
             .collect::<HashMap<_, _>>();
         if let Some(partial) = &self.partial {
-            if self.probe.is_none()
-                || paths.len() < 2
-                || partial.derivations.is_empty()
-                || partial.outputs.is_empty()
+            if paths.len() < 2
                 || partial
+                    .0
                     .outputs
                     .iter()
                     .filter(|p| paths.contains_key(*p))
@@ -402,13 +489,12 @@ impl Capture {
 }
 
 pub(crate) fn check_content(
-    incoming: &mut HashMap<StoreHash, String>,
-    hash: &StoreHash,
-    message: &str,
+    incoming: &mut HashMap<StoreHash, ContentFingerprint>,
+    message: &ContentFingerprint,
 ) -> Result<(), BuilderError> {
     if incoming
-        .entry(hash.clone())
-        .or_insert_with(|| message.to_owned())
+        .entry(message.hash().clone())
+        .or_insert_with(|| message.clone())
         != message
     {
         return Err(receipt_error::ConflictAcrossReceipts2
@@ -447,14 +533,14 @@ mod tests {
         hash: &str,
         size: u64,
         refs: &[String],
-    ) -> Result<String, BuilderError> {
+    ) -> Result<ContentFingerprint, BuilderError> {
         let refs = refs
             .iter()
             .map(|s| StoreBasename::parse(s))
             .collect::<Result<Vec<_>, _>>()
             .context(core_error::Type2)
             .context(builder_error::Core2)?;
-        Ok(signature::fingerprint(
+        Ok(ContentFingerprint::new(
             &path
                 .parse()
                 .context(core_error::Type2)
@@ -481,26 +567,16 @@ mod tests {
             "22222222222222222222222222222222-b".to_string(),
         ];
         let mut seen = HashMap::new();
-        check_content(
-            &mut seen,
-            &hash,
-            &fingerprint(&path, &digest, 9, &refs).unwrap(),
-        )
-        .unwrap();
+        check_content(&mut seen, &fingerprint(&path, &digest, 9, &refs).unwrap()).unwrap();
         refs.reverse();
-        check_content(
-            &mut seen,
-            &hash,
-            &fingerprint(&path, &digest, 9, &refs).unwrap(),
-        )
-        .unwrap();
+        check_content(&mut seen, &fingerprint(&path, &digest, 9, &refs).unwrap()).unwrap();
         for changed in [
             fingerprint(&format!("{path}-other"), &digest, 9, &refs),
             fingerprint(&path, &format!("sha256:{}", "1".repeat(52)), 9, &refs),
             fingerprint(&path, &digest, 10, &refs),
             fingerprint(&path, &digest, 9, &[]),
         ] {
-            assert!(check_content(&mut seen, &hash, &changed.unwrap()).is_err());
+            assert!(check_content(&mut seen, &changed.unwrap()).is_err());
         }
     }
 
@@ -527,9 +603,37 @@ mod tests {
         assert!(!verified(&item));
     }
 
+    fn sample_capture() -> Capture {
+        let submission: Submission = from_str(include_str!("round/receipt.json")).unwrap();
+        Capture {
+            partial: None,
+            paths: Vec::new(),
+            roots: Vec::new(),
+            runtime: Vec::new(),
+            private: HashMap::new(),
+            restores: HashMap::new(),
+            ..submission.0.capture
+        }
+    }
+    #[test]
+    fn missing_submission_fields_and_empty_partial_targets_are_refused() {
+        let raw = include_str!("round/receipt.json");
+        for key in ["input", "probe", "attempt", "public_key"] {
+            let invalid = raw.replacen(&format!("\"{key}\":"), "\"other\":", 1);
+            assert_ne!(invalid, raw);
+            assert!(from_str::<Submission>(&invalid).is_err());
+        }
+        for invalid in [
+            r#"{"derivations":[],"outputs":["/nix/store/00000000000000000000000000000000-out"]}"#,
+            r#"{"derivations":["/nix/store/00000000000000000000000000000000-a.drv"],"outputs":[]}"#,
+        ] {
+            assert!(from_str::<PartialBuild>(invalid).is_err());
+        }
+    }
+
     #[test]
     fn receipts_require_an_explicit_build_closure() {
-        let json = to_string(&Capture::default()).unwrap();
+        let json = to_string(&sample_capture()).unwrap();
         let mode = r#""build_json_mode":"build-closure","#;
         assert!(json.contains(mode));
         assert!(from_str::<Capture>(&json).is_ok());
@@ -563,16 +667,14 @@ mod tests {
                 .collect(),
             roots: vec![root.clone()],
             runtime: vec![root.clone(), dep.clone()],
-            probe: Some(probe.clone()),
-            ..Default::default()
+            probe: probe.clone(),
+            ..sample_capture()
         };
         c.paths[0] = item(&root, vec![dep.clone()]);
         assert_eq!(c.with_probe().unwrap().probe(), &probe);
-        c.probe = None;
+        c.probe = dep.clone();
         assert!(c.with_probe().is_err());
-        c.probe = Some(dep.clone());
-        assert!(c.with_probe().is_err());
-        c.probe = Some(probe.clone());
+        c.probe = probe.clone();
         c.paths[2] = item(&probe, vec![dep.clone()]);
         assert!(c.with_probe().is_err());
         c.paths[2] = item(&probe, vec![]);
@@ -602,25 +704,26 @@ mod tests {
                 .into_iter()
                 .map(|path| item(path, vec![]))
                 .collect(),
-            probe: Some(probe.clone()),
-            ..Default::default()
+            probe: probe.clone(),
+            ..sample_capture()
         };
         let all = roots_from(&[dep.clone(), probe.clone()]);
         assert!(c.validate_closure(&all).is_err());
-        c.partial = Some(PartialBuild {
-            derivations: vec![format!("{missing}.drv").parse().unwrap()],
-            outputs: vec![missing],
-        });
+        c.partial = Some(
+            PartialBuild::new(
+                vec![format!("{missing}.drv").parse().unwrap()],
+                vec![missing],
+            )
+            .unwrap(),
+        );
         c.validate_closure(&all).unwrap();
         c.runtime.push(dep.clone());
         assert!(c.validate_closure(&all).is_err());
         c.roots.push(dep.clone());
         assert!(c.validate_closure(&all).is_err());
-        c.partial.as_mut().unwrap().outputs.push(dep.clone());
+        c.partial.as_mut().unwrap().0.outputs.push(dep.clone());
         c.validate_closure(&all).unwrap();
-        c.probe = None;
-        assert!(c.validate_closure(&all).is_err());
-        c.probe = Some(probe.clone());
+        c.probe = probe.clone();
         assert_eq!(c.paths.remove(0).path, dep);
         c.roots.clear();
         c.runtime.clear();
@@ -641,7 +744,7 @@ mod tests {
         ];
         let message = fingerprint(path, &hash, 38448, &refs).unwrap();
         assert_eq!(
-            message,
+            message.message(),
             format!(
                 "1;{path};sha256:{};38448;/nix/store/{},/nix/store/{}",
                 "0".repeat(52),

@@ -184,7 +184,7 @@ impl EvidenceSet {
         for item in &capture.paths {
             let path = &item.path;
             let id = path.hash();
-            let role = if capture.probe.as_ref() == Some(path) {
+            let role = if &capture.probe == path {
                 Role::Probe
             } else if runtime.contains(path) {
                 Role::Runtime
@@ -204,7 +204,7 @@ impl EvidenceSet {
                         .context(builder_error::Metrics2);
                 }
             }
-            let publisher = candidate.and_then(|c| c.entry.origin.as_ref());
+            let publisher = candidate.and_then(|c| c.entry.origin());
             let uploaded = matches!(receipt.outcomes.get(id), Some(PathOutcome::Uploaded(_)));
             // 本机新清单即使复用已有正文也有通知延迟。已复用的旧条目不参与。
             if role != Role::Probe

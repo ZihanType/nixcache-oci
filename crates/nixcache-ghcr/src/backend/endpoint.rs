@@ -1,5 +1,7 @@
-use super::GHCR_HOST;
 use error2::prelude::*;
+use nixcache_core::RegistryHost;
+
+use super::GHCR_HOST;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error2)]
 #[error2(module, vis(pub))]
@@ -13,36 +15,33 @@ pub enum RegistryEndpointError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub struct RegistryEndpoint {
-    authority: String,
+    authority: RegistryHost,
     origin: String,
 }
 
 impl RegistryEndpoint {
     pub fn parse(input: &str) -> Result<Self, RegistryEndpointError> {
-        if input == GHCR_HOST {
-            return Ok(Self {
-                authority: GHCR_HOST.into(),
-                origin: format!("https://{GHCR_HOST}"),
-            });
-        }
         #[cfg(feature = "test-ghcr")]
-        if let Some(text) = input
-            .strip_prefix("http://")
-            .unwrap_or(input)
-            .strip_prefix("127.0.0.1:")
-            && let Ok(port) = text.parse::<u16>()
-            && port != 0
-        {
-            let authority = format!("127.0.0.1:{port}");
-            return Ok(Self {
-                origin: format!("http://{authority}"),
-                authority,
-            });
-        }
-        registry_endpoint_error::InvalidRegistry2.fail()
+        let input = input
+            .strip_prefix("http://127.0.0.1:")
+            .map_or(input, |_| &input["http://".len()..]);
+        let authority = RegistryHost::parse(input)
+            .map_err(|_| registry_endpoint_error::InvalidRegistry2.build())?;
+        let scheme = if authority == GHCR_HOST {
+            "https"
+        } else {
+            #[cfg(not(feature = "test-ghcr"))]
+            return registry_endpoint_error::InvalidRegistry2.fail();
+            #[cfg(feature = "test-ghcr")]
+            "http"
+        };
+        Ok(Self {
+            origin: format!("{scheme}://{authority}"),
+            authority,
+        })
     }
 
-    pub fn authority(&self) -> &str {
+    pub fn authority(&self) -> &RegistryHost {
         &self.authority
     }
 

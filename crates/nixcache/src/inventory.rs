@@ -62,7 +62,7 @@ pub async fn probe(
     let entry = entries
         .values()
         .filter(|e| {
-            if e.system != Some(system) {
+            if e.system() != Some(system) {
                 return false;
             }
             let m = &e.narinfo_meta;
@@ -75,7 +75,7 @@ pub async fn probe(
         .max_by_key(|e| &e.added)
         .context(inventory_error::ProbeMissing2 { system, max_bytes })
         .context(builder_error::Inventory2)?;
-    let content = entry.fingerprint();
+    let content = entry.content();
     let signed = check_entry(entry, &content, &key, system).attach()?;
     fs::write(
         args.output,

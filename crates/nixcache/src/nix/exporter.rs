@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
     num::{NonZeroU64, NonZeroUsize},
-    path::PathBuf,
     process::Stdio,
     sync::Arc,
     time::Duration,
@@ -18,7 +17,8 @@ use nixcache_core::{
 };
 use nixcache_ghcr::{
     BlobTransfer, OciClient, OciError, OciTransport, TokenError, TransportError,
-    client::ArchiveUpload, roles::Upload,
+    client::{ArchiveUpload, VerifiedPath},
+    roles::Upload,
 };
 use ring::digest::{Context, Digest, SHA256};
 use time::UtcDateTime;
@@ -29,9 +29,10 @@ use tokio::{
 };
 #[cfg(any(test, feature = "test-ghcr"))]
 use {
+    crate::validation::ExportError,
     futures_util::{StreamExt, stream},
     nixcache_core::runtime_debug,
-    std::time::Instant,
+    std::{path::PathBuf, time::Instant},
 };
 
 use crate::{
@@ -47,7 +48,7 @@ use crate::{
         signing::PathSigner,
     },
     registry::Access,
-    validation::{ExportError, archive_error, export_error},
+    validation::{archive_error, export_error},
 };
 
 fn transient(error: &OciError) -> bool {
@@ -162,7 +163,7 @@ impl ExportAttempts {
         item: &NixPathInfoItem,
         client: &Access<Upload>,
         system: SystemArch,
-        origin: Option<OriginMetadata>,
+        origin: OriginMetadata,
         signer: &PathSigner,
     ) -> Result<ExportedStorePath, BuilderError> {
         const DELAYS: [u64; 3] = [0, 2, 4];
@@ -279,7 +280,7 @@ pub struct ParallelExportConfig {
     /// 目标平台系统架构
     pub system: SystemArch,
     /// 构建来源元数据
-    pub origin: Option<OriginMetadata>,
+    pub origin: OriginMetadata,
 }
 
 impl ParallelExportConfig {
@@ -292,6 +293,7 @@ impl ParallelExportConfig {
         }
     }
 
+    #[cfg(any(test, feature = "test-ghcr"))]
     pub fn try_new(
         system: SystemArch,
         signing_key_file: Option<PathBuf>,
@@ -309,10 +311,17 @@ impl ParallelExportConfig {
             signing_key_file,
             strict: false,
             system,
-            origin: None,
+            // 仅隔离测试上传使用合成作业，生产捕获必须从实际执行环境提供来源。
+            origin: OriginMetadata {
+                run_id: 1.try_into().expect("测试运行编号为正"),
+                run_attempt: 1.try_into().expect("首次尝试"),
+                job_id: "fixture".parse().expect("测试作业名"),
+                runner_id: "fixture".parse().expect("测试执行者"),
+            },
         })
     }
 
+    #[cfg(test)]
     pub fn default_adaptive() -> Result<Self, BuilderError> {
         Self::try_new(
             SystemArch::detect_current()
@@ -342,7 +351,35 @@ pub struct ExportedStorePath {
     file_size: NonZeroU64,
 }
 
+impl std::ops::Deref for ExportedStorePath {
+    type Target = IndexEntry;
+
+    fn deref(&self) -> &Self::Target {
+        self.entry()
+    }
+}
+impl From<VerifiedPath> for ExportedStorePath {
+    fn from(path: VerifiedPath) -> Self {
+        let file_size = path.size();
+        let manifest_digest = path.digest().clone();
+        let (store_hash, index_entry) = path.into_parts();
+        Self {
+            store_hash,
+            index_entry,
+            manifest_digest,
+            file_size,
+        }
+    }
+}
 impl ExportedStorePath {
+    pub(crate) fn preserve_added(&mut self, existing: &Self) {
+        self.index_entry.preserve_added(existing.entry());
+    }
+
+    pub(crate) fn compressed_size(&self) -> NonZeroU64 {
+        self.file_size
+    }
+
     pub(crate) fn verify<T: OciTransport + Clone>(
         client: &OciClient<T>,
         index_entry: IndexEntry,
@@ -676,7 +713,7 @@ impl ParallelExporter {
     fn entry(
         item: &NixPathInfoItem,
         system: SystemArch,
-        origin: Option<OriginMetadata>,
+        origin: OriginMetadata,
         archive: &ManagedArchive,
     ) -> Result<IndexEntry, BuilderError> {
         let store_path = &item.path;
@@ -716,7 +753,7 @@ impl ParallelExporter {
             added: Timestamp::seconds(UtcDateTime::now())
                 .context(core_error::Type2)
                 .context(builder_error::Core2)?,
-            origin,
+            origin: Some(origin),
         })
         .context(builder_error::Core2)
     }
@@ -725,7 +762,7 @@ impl ParallelExporter {
         item: &NixPathInfoItem,
         oci_client: &Access<Upload>,
         system: SystemArch,
-        origin: Option<OriginMetadata>,
+        origin: OriginMetadata,
         attempts: &mut ExportAttempts,
         signer: &PathSigner,
     ) -> Result<ExportedStorePath, BuilderError> {
@@ -1085,12 +1122,12 @@ mod tests {
             signing_key_file: Some(key.clone()),
             strict: true,
             system: SystemArch::X86_64Linux,
-            origin: Some(OriginMetadata {
+            origin: OriginMetadata {
                 run_id: 42.try_into().unwrap(),
                 run_attempt: 1.try_into().unwrap(),
                 job_id: "test".parse().unwrap(),
                 runner_id: "runner".parse().unwrap(),
-            }),
+            },
         };
         let report = ParallelExporter::export_and_upload_paths_with_preinfo(&items, &oci, &config)
             .await
