@@ -158,11 +158,6 @@ pub enum ReceiptFailure {
         hash: StoreHash,
         backtrace: Backtrace,
     },
-    #[error2(display("缺少压缩大小 {digest}"))]
-    MissingSize {
-        digest: NarDigest,
-        backtrace: Backtrace,
-    },
     #[error2(display("共享归档大小冲突 {digest}"))]
     SharedSize {
         digest: NarDigest,
@@ -199,7 +194,6 @@ enum Category {
     Expired,
     Verify(StoreHash),
     Manifest(StoreHash),
-    MissingSize(NarDigest),
     SharedSize(NarDigest),
     ReadChecks {
         first: ReadReport,
@@ -248,7 +242,6 @@ impl From<ReceiptFailure> for RejectionReason {
             ReceiptFailure::Expired { .. } => Category::Expired,
             ReceiptFailure::Verify { hash, .. } => Category::Verify(hash),
             ReceiptFailure::Manifest { hash, .. } => Category::Manifest(hash),
-            ReceiptFailure::MissingSize { digest, .. } => Category::MissingSize(digest),
             ReceiptFailure::SharedSize { digest, .. } => Category::SharedSize(digest),
             ReceiptFailure::ReadChecks { source, .. } => Category::ReadChecks {
                 first: source.first.into(),

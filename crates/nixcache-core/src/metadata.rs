@@ -136,21 +136,68 @@ impl BuildIdentity {
     }
 }
 
-/// 指纹只覆盖完整路径、未压缩 NAR 和引用集合。相同内容不要求相同的压缩方式。
-/// `None` 表示绑定或签名未通过核实，调用方不得将条目作为已验证内容使用。
-pub fn verified_content(entry: &IndexEntry, key: &PublicKey) -> Option<(StoreHash, String)> {
-    let meta = &entry.narinfo_meta;
-    let hash = meta.store_path.hash();
-    if !meta.nar_basename.is_private_for(hash)
-        || meta.compression != Some(Compression::Zstd)
-        || meta.file_hash.as_deref() != Some(entry.nar_digest.as_str())
-        || meta.file_size.is_none()
-    {
-        return None;
+/// 已绑定私有归档名、摘要和压缩大小，签名仍需用调用方的密钥核实。
+#[must_use]
+pub struct PrivateArchive<'a> {
+    entry: &'a IndexEntry,
+    size: NonZeroU64,
+    fingerprint: String,
+}
+
+impl<'a> PrivateArchive<'a> {
+    /// `None` 表示条目不满足私有归档的压缩约束。
+    pub fn from_entry(entry: &'a IndexEntry) -> Option<Self> {
+        let meta = &entry.narinfo_meta;
+        let hash = meta.store_path.hash();
+        if !meta.nar_basename.is_private_for(hash)
+            || meta.compression != Some(Compression::Zstd)
+            || meta.file_hash.as_deref() != Some(entry.nar_digest.as_str())
+        {
+            return None;
+        }
+        Some(Self {
+            entry,
+            size: meta.file_size?,
+            fingerprint: entry.fingerprint(),
+        })
     }
-    let message = entry.fingerprint();
-    verify_signature(key, &message, &meta.signatures)?;
-    Some((hash.clone(), message))
+
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    /// `None` 表示没有匹配当前信任根的 Nix 签名。
+    pub fn verify(self, key: &PublicKey) -> Option<SignedEntry<'a>> {
+        verify_signature(key, &self.fingerprint, &self.entry.narinfo_meta.signatures)?;
+        Some(SignedEntry(self))
+    }
+}
+
+/// 签名只覆盖路径、未压缩 NAR 和引用。清单绑定与远端可见性必须另行核实。
+#[must_use]
+pub struct SignedEntry<'a>(PrivateArchive<'a>);
+
+impl<'a> SignedEntry<'a> {
+    pub fn entry(&self) -> &'a IndexEntry {
+        self.0.entry
+    }
+
+    pub fn hash(&self) -> &'a StoreHash {
+        self.entry().narinfo_meta.store_path.hash()
+    }
+
+    pub fn size(&self) -> NonZeroU64 {
+        self.0.size
+    }
+
+    pub fn fingerprint(&self) -> &str {
+        self.0.fingerprint()
+    }
+}
+
+/// `None` 表示压缩绑定或签名未通过核实，调用方不得将条目作为已验证内容使用。
+pub fn verified_content<'a>(entry: &'a IndexEntry, key: &PublicKey) -> Option<SignedEntry<'a>> {
+    PrivateArchive::from_entry(entry)?.verify(key)
 }
 
 /// 官方签名覆盖的完整材料。结构检查先核对固定签名者，实际操作仍需独立验签。

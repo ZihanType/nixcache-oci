@@ -96,7 +96,6 @@ pub enum Failure {
     MissingSources,
     SourceSelection,
     Receipt,
-    MissingSize,
     MissingInput,
     EmptyInput,
     PublicationConflict,
@@ -162,7 +161,6 @@ impl Failure {
             WorkflowError::MissingSources { .. } => Self::MissingSources,
             WorkflowError::SourceSelection { .. } => Self::SourceSelection,
             WorkflowError::Receipt { .. } => Self::Receipt,
-            WorkflowError::MissingSize { .. } => Self::MissingSize,
             WorkflowError::MissingInput { .. } => Self::MissingInput,
             WorkflowError::EmptyInput { .. } => Self::EmptyInput,
             WorkflowError::PublicationConflict { .. } => Self::PublicationConflict,
@@ -279,8 +277,6 @@ pub enum WorkflowError {
     SourceSelection { backtrace: Backtrace },
     #[error2(display("{source}"))]
     Receipt { source: ReceiptFailure },
-    #[error2(display("缺少压缩大小"))]
-    MissingSize { backtrace: Backtrace },
     #[error2(display("缺少输入文件"))]
     MissingInput { backtrace: Backtrace },
     #[error2(display("构建输入为空"))]

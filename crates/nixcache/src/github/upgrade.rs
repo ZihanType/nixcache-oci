@@ -280,7 +280,6 @@ fn status(error: &WorkflowError) -> Status {
         WorkflowError::Io { .. }
         | WorkflowError::MissingPlatforms { .. }
         | WorkflowError::MissingSources { .. }
-        | WorkflowError::MissingSize { .. }
         | WorkflowError::MissingInput { .. }
         | WorkflowError::MissingProbe { .. }
         | WorkflowError::NoReceipts { .. }

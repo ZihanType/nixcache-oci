@@ -100,7 +100,7 @@ async fn recovers_and_reuses_signed_path_v1_without_resigning_or_publishing() {
         PATH_DIGEST
     );
     assert!(recovered.system.is_none() && recovered.origin.is_none());
-    assert_eq!(oci.paths().verify(&recovered, key).unwrap(), hash);
+    assert_eq!(oci.paths().verify(&recovered, key).unwrap().hash(), &hash);
     let foreign = client("test/other", router.clone());
     assert!(foreign.paths().verify(&recovered, key).is_err());
 

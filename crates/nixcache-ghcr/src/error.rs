@@ -259,8 +259,6 @@ pub enum DescriptorError {
     ProbeRemains { backtrace: Backtrace },
     #[error2(display("not an exclusively managed retention artifact"))]
     ForeignProbe { backtrace: Backtrace },
-    #[error2(display("缺少压缩大小"))]
-    NoFileSize { backtrace: Backtrace },
     #[error2(display("路径、归档或 Nix 签名不符"))]
     Signature { backtrace: Backtrace },
     #[error2(display("缺少路径清单身份"))]

@@ -3,16 +3,16 @@ use crate::error::builder_error;
 use crate::validation::receipt_error;
 use error2::prelude::*;
 use nixcache_core::{ExpiresAt, PublicKey};
-use std::num::NonZeroU32;
 use std::{
     collections::{HashMap, HashSet},
+    num::NonZeroU32,
     ops::Deref,
 };
 
 use nixcache_core::{
     BuildReceipt, IndexEntry, NarDigest, NixSignature, PathOutcome, RunAttempt, StoreHash,
     StorePath, SystemArch,
-    metadata::verified_content,
+    metadata::{PrivateArchive, SignedEntry, verified_content},
     signature::{self, OFFICIAL_KEY},
 };
 use serde::{Deserialize, Serialize};
@@ -108,40 +108,29 @@ pub(crate) fn official_signature<'a>(
     signature::verify_signature(&OFFICIAL_KEY, message, sigs)
 }
 
-pub(crate) fn check_entry(
-    entry: &IndexEntry,
+pub(crate) fn check_entry<'a>(
+    entry: &'a IndexEntry,
     expected: &str,
     key: &PublicKey,
     system: SystemArch,
-) -> Result<(), BuilderError> {
-    let m = &entry.narinfo_meta;
-    let actual = entry.fingerprint();
-    if actual != expected {
+) -> Result<SignedEntry<'a>, BuilderError> {
+    let archive = PrivateArchive::from_entry(entry)
+        .context(receipt_error::Compression2)
+        .context(builder_error::Receipt2)?;
+    if archive.fingerprint() != expected {
         return Err(receipt_error::Conflict2 {
             system,
-            path: m.store_path.to_string(),
+            path: entry.narinfo_meta.store_path.to_string(),
             expected: expected.to_owned(),
-            actual,
+            actual: archive.fingerprint().to_owned(),
         }
         .build()
         .context(builder_error::Receipt2));
     }
-    let hash = m.store_path.hash();
-    if !m.nar_basename.is_private_for(hash)
-        || m.compression.as_deref() != Some("zstd")
-        || m.file_size.is_none()
-        || m.file_hash.as_deref() != Some(entry.nar_digest.as_str())
-    {
-        return Err(receipt_error::Compression2
-            .build()
-            .context(builder_error::Receipt2));
-    }
-    if !has_private_signature(key, expected, &m.signatures) {
-        return Err(receipt_error::Signature2
-            .build()
-            .context(builder_error::Receipt2));
-    }
-    Ok(())
+    archive
+        .verify(key)
+        .context(receipt_error::Signature2)
+        .context(builder_error::Receipt2)
 }
 
 impl Deref for Submission {
@@ -251,7 +240,8 @@ impl Submission {
                         .build()
                         .context(builder_error::Receipt2));
                 }
-                if verified_content(&stored.entry, key) != Some((hash.clone(), message.clone()))
+                if verified_content(&stored.entry, key)
+                    .is_none_or(|signed| signed.hash() != &hash || signed.fingerprint() != message)
                     || stored
                         .entry
                         .manifest
@@ -272,16 +262,16 @@ impl Submission {
                     )?;
                 }
                 Some(PathOutcome::Uploaded(entry)) => {
-                    if entry.system != Some(r.system)
-                        || c.private
-                            .get(&hash)
-                            .is_none_or(|candidate| !candidate.staged || candidate.entry != **entry)
+                    let checked = check_entry(entry, &message, key, r.system).attach()?;
+                    if checked.entry().system != Some(r.system)
+                        || c.private.get(&hash).is_none_or(|candidate| {
+                            !candidate.staged || &candidate.entry != checked.entry()
+                        })
                     {
                         return Err(receipt_error::Source2
                             .build()
                             .context(builder_error::Receipt2));
                     }
-                    check_entry(entry, &message, key, r.system).attach()?;
                 }
                 Some(PathOutcome::Reused) => (),
                 None => {

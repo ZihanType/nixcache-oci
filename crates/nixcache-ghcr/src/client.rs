@@ -21,7 +21,7 @@ pub use index::{INDEX_TAG, IndexClient, PreparedIndex};
 pub use manifest::{FetchedOciArtifact, ManifestClient, RawManifest, SCHEDULING, TagList};
 use nixcache_core::Repository;
 pub use operation::{ReadOperation, RequestOperation, WriteOperation};
-pub use path::{PATH_PREFIX, PathCandidate, PathClient, VerifiedPath};
+pub use path::{PATH_PREFIX, PathCandidate, PathClient, VerifiedManifest, VerifiedPath};
 pub use request::{ReadFailure, ReadRetry};
 pub use retention::{RetentionClient, UploadedLedger};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};

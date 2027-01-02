@@ -350,22 +350,13 @@ impl ExportedStorePath {
         index_entry: IndexEntry,
         key: &PublicKey,
     ) -> Result<Self, BuilderError> {
-        let store_hash = client
+        let verified = client
             .paths()
             .verify(&index_entry, key)
             .context(builder_error::Oci2)?;
-        let manifest_digest = index_entry
-            .manifest
-            .as_ref()
-            .context(export_error::MissingDigest2)
-            .context(builder_error::Export2)?
-            .digest
-            .clone();
-        let file_size = index_entry
-            .narinfo_meta
-            .file_size
-            .context(export_error::MissingSize2)
-            .context(builder_error::Export2)?;
+        let store_hash = verified.hash().clone();
+        let manifest_digest = verified.digest().clone();
+        let file_size = verified.size();
         Ok(Self {
             store_hash,
             index_entry,

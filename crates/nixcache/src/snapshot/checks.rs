@@ -1,9 +1,5 @@
 //! 同一正文的 HEAD 和受控清单的 GET 互不替代。只有明确的缺失能作为后续复核依据。
-use crate::workflow::workflow_error;
 use error2::prelude::*;
-use nixcache_core::ExpiresAt;
-use nixcache_core::PublicKey;
-use nixcache_core::cli_result;
 use std::{
     collections::{BTreeMap, HashSet},
     convert::Infallible,
@@ -13,19 +9,23 @@ use std::{
 use super::{Faults, Level, Stats, WorkflowError};
 use futures_util::{StreamExt, stream};
 use nixcache_core::{
-    BuildRound, FrozenAt, IndexEntry, NarDigest, Repository, RunId, SnapshotId, StoreHash,
+    BuildRound, ExpiresAt, FrozenAt, NarDigest, PublicKey, Repository, RunId, SnapshotId,
+    StoreHash, cli_result, metadata::SignedEntry,
 };
 use nixcache_ghcr::{
     CompressionError as ZstdError, ContentDigest, OciClient, OciError, ReqwestTransport,
-    TokenError, TransportError,
+    TokenError, TransportError, client::VerifiedManifest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::to_string;
 
 use self::Status::*;
 use crate::{
-    BuilderError, progress::Progress, round::VERIFY_CONCURRENCY, validation::ArchiveError,
-    workflow::Causes,
+    BuilderError,
+    progress::Progress,
+    round::VERIFY_CONCURRENCY,
+    validation::ArchiveError,
+    workflow::{Causes, workflow_error},
 };
 
 #[must_use]
@@ -37,15 +37,23 @@ pub(super) struct ManagedArchive {
     nar_digest: NarDigest,
 }
 
-impl TryFrom<&IndexEntry> for ManagedArchive {
+impl From<VerifiedManifest<'_>> for ManagedArchive {
+    fn from(verified: VerifiedManifest<'_>) -> Self {
+        Self {
+            compressed_size: verified.size(),
+            manifest_digest: verified.digest().clone(),
+            nar_digest: verified.entry().nar_digest.clone(),
+        }
+    }
+}
+
+impl TryFrom<SignedEntry<'_>> for ManagedArchive {
     type Error = WorkflowError;
 
-    fn try_from(entry: &IndexEntry) -> Result<Self, Self::Error> {
+    fn try_from(checked: SignedEntry<'_>) -> Result<Self, Self::Error> {
+        let entry = checked.entry();
         Ok(Self {
-            compressed_size: entry
-                .narinfo_meta
-                .file_size
-                .context(workflow_error::MissingSize2)?,
+            compressed_size: checked.size(),
             manifest_digest: entry
                 .manifest
                 .as_ref()
@@ -634,21 +642,38 @@ impl std::error::Error for Evidence {}
 
 #[cfg(test)]
 mod tests {
-    use crate::error::builder_error;
-    use crate::validation::archive_error;
-    use nixcache_ghcr::error::oci_error;
     use std::io::{Error as IoError, ErrorKind};
 
-    use nixcache_core::json::from_str;
+    use nixcache_core::{IndexEntry, SystemArch, json::from_str};
+    use nixcache_ghcr::error::oci_error;
     use reqwest::StatusCode;
 
     use super::*;
+    use crate::{
+        error::builder_error,
+        receipt::{Submission, check_entry},
+        validation::archive_error,
+    };
+
+    impl ManagedArchive {
+        pub(in crate::snapshot) fn fixture(entry: &IndexEntry) -> Self {
+            let sub: Submission = from_str(include_str!("../round/receipt.json")).unwrap();
+            let signed = check_entry(
+                entry,
+                &entry.fingerprint(),
+                sub.receipt.public_key.as_ref().unwrap(),
+                SystemArch::X86_64Linux,
+            )
+            .unwrap();
+            Self::try_from(signed).unwrap()
+        }
+    }
 
     fn inspection() -> Inspection {
         let entries: BTreeMap<StoreHash, IndexEntry> =
             from_str(include_str!("../round/selected.json")).unwrap();
         let (hash, entry) = entries.into_iter().next().unwrap();
-        let expected = ManagedArchive::try_from(&entry).unwrap();
+        let expected = ManagedArchive::fixture(&entry);
         let observation = Observation {
             head: Head::Measured {
                 observed_size: expected.compressed_size.get(),

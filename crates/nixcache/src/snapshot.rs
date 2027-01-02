@@ -365,9 +365,9 @@ impl<State> Snapshot<State> {
                 let message = content(item);
                 check_content(&mut incoming, &hash, &message).context(workflow_error::Builder2)?;
                 if let Some(entry) = entries.get(&hash) {
-                    check_entry(entry, &message, &key, submission.receipt.system)
+                    let signed = check_entry(entry, &message, &key, submission.receipt.system)
                         .context(workflow_error::Builder2)?;
-                    let archive = ManagedArchive::try_from(entry).attach()?;
+                    let archive = ManagedArchive::try_from(signed).attach()?;
                     archives.insert(hash.clone(), archive);
                 } else if capture.private.contains_key(&hash) {
                     return workflow_error::MissingPrivate2.fail();

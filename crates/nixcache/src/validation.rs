@@ -282,10 +282,6 @@ pub enum ExportError {
     Exhausted { backtrace: Backtrace },
     #[error2(display("路径清单需要签名密钥"))]
     MissingKey { backtrace: Backtrace },
-    #[error2(display("缺少清单摘要"))]
-    MissingDigest { backtrace: Backtrace },
-    #[error2(display("缺少有效的压缩大小"))]
-    MissingSize { backtrace: Backtrace },
     #[error2(display("路径查询批量必须大于零"))]
     BatchSize { backtrace: Backtrace },
     #[error2(display("Nix 私钥格式错误"))]

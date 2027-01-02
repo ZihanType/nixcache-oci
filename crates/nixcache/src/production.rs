@@ -368,11 +368,11 @@ impl Production {
         let mut restored = HashSet::new();
         for uploaded in uploads {
             let hash = uploaded.store_hash().clone();
-            let manifest_digest = uploaded.manifest_digest().clone();
-            let file_size = uploaded.file_size();
-            let mut entry = uploaded.into_entry();
             // 导出或回执取证后仍需按本次发布的目标包和信任根确认。
-            verify_entry(oci, &hash, &entry, key).attach()?;
+            let verified = verify_entry(oci, &hash, uploaded.into_entry(), key).attach()?;
+            let manifest_digest = verified.manifest_digest().clone();
+            let file_size = verified.file_size();
+            let mut entry = verified.into_entry();
             if !observed.contains(&hash) {
                 return Err(production_error::UploadMismatch2
                     .build()
@@ -747,8 +747,11 @@ pub(crate) async fn read_contents<T: OciTransport + Clone>(
                     .build()
                     .context(builder_error::Production2),
             )?;
-            verify_entry(oci, &hash, &entry, key).attach()?;
-            entries.insert(hash, Arc::new(entry));
+            let verified = verify_entry(oci, &hash, entry, key).attach()?;
+            entries.insert(
+                verified.store_hash().clone(),
+                Arc::new(verified.into_entry()),
+            );
         }
     }
     drop(shards);
@@ -776,20 +779,16 @@ async fn present<T: OciTransport + Clone>(
 fn verify_entry<T: OciTransport + Clone>(
     oci: &OciClient<T>,
     hash: &StoreHash,
-    entry: &IndexEntry,
+    entry: IndexEntry,
     key: &PublicKey,
-) -> Result<(), BuilderError> {
-    if oci
-        .paths()
-        .verify(entry, key)
-        .context(builder_error::Oci2)?
-        != *hash
-    {
+) -> Result<ExportedStorePath, BuilderError> {
+    let verified = ExportedStorePath::verify(oci, entry, key).attach()?;
+    if verified.store_hash() != hash {
         return Err(production_error::EntryIdentity2
             .build()
             .context(builder_error::Production2));
     }
-    Ok(())
+    Ok(verified)
 }
 
 /// 反向遍历私有及官方引用，使用访问集合处理循环和多个独立故障。

@@ -236,7 +236,6 @@ pub(crate) async fn confirm(
             .context(workflow_error::MissingPath2)?;
         if frozen.is_isolated(hash)
             || snapshot.prepared().selected().get(hash) != Some(original.as_ref())
-            || &ManagedArchive::try_from(original.as_ref()).attach()? != fault.expected()
         {
             return workflow_error::FaultIdentity2.fail();
         }
@@ -402,7 +401,11 @@ async fn release(
             continue;
         }
         let entry = &current.entries[&hash];
-        let expected = ManagedArchive::try_from(entry.as_ref()).attach()?;
+        let verified = oci
+            .paths()
+            .verify(entry, key)
+            .context(workflow_error::Oci2)?;
+        let expected = ManagedArchive::from(verified);
         let proof = match inspect(oci, entry, &expected).await {
             Reviewed::Present(proof) => proof,
             Reviewed::Missing | Reviewed::Conflict => continue,
@@ -567,7 +570,7 @@ mod tests {
             let head = Head::Measured { observed_size: 1 };
             summary.uncertain.push(RecheckFailure {
                 hash: hash.clone(),
-                expected: ManagedArchive::try_from(entry).unwrap(),
+                expected: ManagedArchive::fixture(entry),
                 manifest: Some(Manifest::Present),
                 body: Reviewed::Uncertain(Arc::new(
                     review_error::UnexpectedBody2 {

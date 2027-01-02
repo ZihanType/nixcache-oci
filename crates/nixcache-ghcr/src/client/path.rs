@@ -1,11 +1,15 @@
 //! 受控清单只描述一条私有路径。根据同一份 narinfo 重建清单，可离线核对索引中的身份。
-use std::{collections::BTreeSet, slice::from_ref};
+use std::{collections::BTreeSet, num::NonZeroU64, slice::from_ref};
 
 use error2::prelude::*;
 use nixcache_core::{
     IndexEntry, IndexEntryFields, NarDigest, NarInfo, NixSignature, PathManifest, PublicKey,
-    StoreHash, StorePath, Timestamp, error::core_error, json::from_str, metadata::verified_content,
-    signature::verify_signature, widen,
+    StoreHash, StorePath, Timestamp,
+    error::core_error,
+    json::from_str,
+    metadata::{SignedEntry, verified_content},
+    signature::verify_signature,
+    widen,
 };
 use serde::Deserialize;
 use time::UtcDateTime;
@@ -53,6 +57,32 @@ pub enum PathCandidate {
     Other,
 }
 
+/// 离线核实的路径与本包清单。标签归属和远端存在性仍须分别核实。
+#[must_use]
+pub struct VerifiedManifest<'a> {
+    signed: SignedEntry<'a>,
+    proof: &'a PathManifest,
+    body: ManifestUpload,
+}
+
+impl<'a> VerifiedManifest<'a> {
+    pub fn hash(&self) -> &StoreHash {
+        self.signed.hash()
+    }
+
+    pub fn entry(&self) -> &'a IndexEntry {
+        self.signed.entry()
+    }
+
+    pub fn digest(&self) -> &'a NarDigest {
+        &self.proof.digest
+    }
+
+    pub fn size(&self) -> NonZeroU64 {
+        self.signed.size()
+    }
+}
+
 pub struct PathClient<'a, T: OciTransport> {
     client: &'a OciClient<T>,
 }
@@ -81,17 +111,17 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         )
     }
 
-    fn body(&self, entry: &IndexEntry, binding: &NixSignature) -> Result<ManifestUpload, OciError> {
-        let size = entry
-            .narinfo_meta
-            .file_size
-            .context(descriptor_error::NoFileSize2)
-            .context(oci_error::InvalidDescriptor2)?;
+    fn body(
+        &self,
+        signed: &SignedEntry<'_>,
+        binding: &NixSignature,
+    ) -> Result<ManifestUpload, OciError> {
+        let entry = signed.entry();
         let mut manifest = artifact_manifest(
             ManagedKind::Path,
             Media::Nar,
             ContentDigest::from(&entry.nar_digest),
-            size.get(),
+            signed.size().get(),
         );
         // 平台、构建轮次、创建时间和上传者不能改变同一路径版本的清单。
         manifest.annotate(NARINFO, entry.to_narinfo_string());
@@ -103,8 +133,12 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
     }
 
     /// 不访问网络。只接受可信 Nix 签名和同一密钥对本包完整 narinfo 的独立签名。
-    pub fn verify(&self, entry: &IndexEntry, key: &PublicKey) -> Result<StoreHash, OciError> {
-        let (hash, _) = verified_content(entry, key)
+    pub fn verify<'e>(
+        &self,
+        entry: &'e IndexEntry,
+        key: &PublicKey,
+    ) -> Result<VerifiedManifest<'e>, OciError> {
+        let signed = verified_content(entry, key)
             .context(descriptor_error::Signature2)
             .context(oci_error::InvalidDescriptor2)?;
         let proof = entry
@@ -116,7 +150,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         let binding = verify_signature(key, &message, from_ref(&proof.binding))
             .context(descriptor_error::Binding2)
             .context(oci_error::InvalidDescriptor2)?;
-        let body = self.body(entry, binding).attach()?;
+        let body = self.body(&signed, binding).attach()?;
         let expected = ContentDigest::from(&proof.digest);
         if body.raw().digest() != &expected {
             return Err(descriptor_error::ProofDigest2 {
@@ -126,7 +160,11 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
             .build()
             .context(oci_error::InvalidDescriptor2));
         }
-        Ok(hash)
+        Ok(VerifiedManifest {
+            signed,
+            proof,
+            body,
+        })
     }
 
     /// 按原路径和压缩版本重读标签，禁止用同一正文的另一份路径清单替代。
@@ -365,7 +403,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         })
         .context(oci_error::Core2)?;
         // 用唯一的规范清单对照原始字节摘要，连同管理标记、空配置、唯一层和末尾换行一起核对。
-        Ok((self.verify(&entry, key).attach()?, entry))
+        Ok((self.verify(&entry, key).attach()?.hash().clone(), entry))
     }
 
     /// 仅复用已验签的原始绑定重建同一清单；调用方须先下载并核验正文。
@@ -374,20 +412,19 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         entry: &IndexEntry,
         key: &PublicKey,
     ) -> Result<bool, OciError> {
-        let hash = self.verify(entry, key).attach()?;
-        let proof = entry
-            .manifest
-            .as_ref()
-            .context(descriptor_error::NoBinding2)
-            .context(oci_error::InvalidDescriptor2)?;
-        let tag = tag(&hash, &entry.nar_digest);
+        let VerifiedManifest {
+            signed,
+            proof,
+            body,
+        } = self.verify(entry, key).attach()?;
+        let digest = &signed.entry().nar_digest;
+        let tag = tag(signed.hash(), digest);
         let mut created = false;
         if self.read(&tag, key).await.attach()?.is_none() {
-            let body = self.body(entry, &proof.binding).attach()?;
             created = self.client.manifests().create(&tag, &body).await.attach()?;
         }
         if !self
-            .present(&hash, &entry.nar_digest, &proof.digest, key)
+            .present(signed.hash(), digest, &proof.digest, key)
             .await
             .attach()?
         {
@@ -406,10 +443,10 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
         sign: impl FnOnce(&str) -> NixSignature,
     ) -> Result<(), OciError> {
         entry.validate_structure().context(oci_error::Core2)?;
-        let (hash, _) = verified_content(entry, key)
+        let signed = verified_content(entry, key)
             .context(descriptor_error::Signature2)
             .context(oci_error::InvalidDescriptor2)?;
-        let tag = tag(&hash, &entry.nar_digest);
+        let tag = tag(signed.hash(), &signed.entry().nar_digest);
         let stored = match self.read(&tag, key).await.attach()? {
             Some(existing) => existing,
             None => {
@@ -418,7 +455,7 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
                 let verified = verify_signature(key, &message, from_ref(&binding))
                     .context(descriptor_error::BadBinding2)
                     .context(oci_error::InvalidDescriptor2)?;
-                let body = self.body(entry, verified).attach()?;
+                let body = self.body(&signed, verified).attach()?;
                 let created = self.client.manifests().create(&tag, &body).await.attach()?;
                 let actual = self
                     .read(&tag, key)
@@ -447,8 +484,8 @@ impl<'a, T: OciTransport + Clone> PathClient<'a, T> {
             }
         };
         // 同一路径可在不同机器上带有额外签名或不同的构建来源。复用前仍须核对全部内容身份。
-        if entry.fingerprint() != stored.fingerprint()
-            || entry.narinfo_meta.file_size != stored.narinfo_meta.file_size
+        if signed.fingerprint() != stored.fingerprint()
+            || Some(signed.size()) != stored.narinfo_meta.file_size
         {
             return Err(descriptor_error::Existing2 { tag }
                 .build()

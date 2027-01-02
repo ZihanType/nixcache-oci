@@ -179,8 +179,14 @@ fn selecting_existing_compression_does_not_rewrite_uploaded_outcome() {
     let PathOutcome::Uploaded(uploaded) = &submission.receipt.outcomes[&hash] else {
         panic!("上传记录丢失");
     };
-    assert_eq!(oci.paths().verify(uploaded, plan.key()).unwrap(), hash);
-    assert_eq!(oci.paths().verify(chosen, plan.key()).unwrap(), hash);
+    assert_eq!(
+        oci.paths().verify(uploaded, plan.key()).unwrap().hash(),
+        &hash
+    );
+    assert_eq!(
+        oci.paths().verify(chosen, plan.key()).unwrap().hash(),
+        &hash
+    );
     assert_ne!(uploaded.nar_digest, chosen.nar_digest);
     assert_eq!(uploaded.fingerprint(), chosen.fingerprint());
     assert!(submission.capture.private[&hash].staged);

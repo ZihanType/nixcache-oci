@@ -551,28 +551,23 @@ impl RoundDraft {
         self.check_receipt(system, &frozen, key, UtcDateTime::now())
             .attach()?;
         let private = &frozen.submission.capture.private;
+        let reuse = attempt != session.attempt().context(receipt_failure::Artifact2)?;
+        let mut manifests = Vec::new();
+        let mut blobs = HashMap::new();
         for (hash, candidate) in private {
-            if oci
+            let checked = oci
                 .paths()
                 .verify(&candidate.entry, key)
-                .map_err(|error| error.context(receipt_failure::Verify2 { hash: hash.clone() }))?
-                != *hash
-                || (!candidate.staged && !production.entries.contains_key(hash))
+                .map_err(|error| error.context(receipt_failure::Verify2 { hash: hash.clone() }))?;
+            if checked.hash() != hash
+                || (!candidate.staged && !production.entries.contains_key(checked.hash()))
             {
                 return receipt_failure::Manifest2 { hash: hash.clone() }.fail();
             }
-        }
-        if attempt != session.attempt().context(receipt_failure::Artifact2)? {
-            // 跨尝试重新核对每条路径的原始清单，按压缩摘要去重查询正文。
-            let mut blobs = HashMap::new();
-            for candidate in private.values() {
-                let entry = &candidate.entry;
-                let size = entry.narinfo_meta.file_size.ok_or_else(|| {
-                    receipt_failure::MissingSize2 {
-                        digest: entry.nar_digest.clone(),
-                    }
-                    .build()
-                })?;
+            if reuse {
+                let size = checked.size();
+                let entry = checked.entry();
+                manifests.push((checked.hash().clone(), &entry.nar_digest, checked.digest()));
                 if blobs
                     .insert(&entry.nar_digest, size)
                     .is_some_and(|prior| prior != size)
@@ -583,16 +578,14 @@ impl RoundDraft {
                     .fail();
                 }
             }
-            let manifests = stream::iter(private)
-                .map(|(hash, candidate)| async move {
+        }
+        if reuse {
+            // 只保存远端复核要用的身份，不为每条路径保留整份清单正文。
+            let manifests = stream::iter(manifests)
+                .map(|(hash, digest, manifest)| async move {
                     match oci
                         .paths()
-                        .present(
-                            hash,
-                            &candidate.entry.nar_digest,
-                            &candidate.manifest_digest,
-                            key,
-                        )
+                        .present(&hash, digest, manifest, key)
                         .await
                         .attach()
                     {

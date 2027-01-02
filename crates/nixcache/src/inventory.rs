@@ -76,10 +76,10 @@ pub async fn probe(
         .context(inventory_error::ProbeMissing2 { system, max_bytes })
         .context(builder_error::Inventory2)?;
     let content = entry.fingerprint();
-    check_entry(entry, &content, &key, system).attach()?;
+    let signed = check_entry(entry, &content, &key, system).attach()?;
     fs::write(
         args.output,
-        to_vec_pretty(entry)
+        to_vec_pretty(signed.entry())
             .context(json_error::Encode2)
             .context(builder_error::Json2)?,
     )
