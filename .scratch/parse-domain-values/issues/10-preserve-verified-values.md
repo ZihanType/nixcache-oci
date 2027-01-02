@@ -1,4 +1,6 @@
-Status: in-progress
+Status: ready-for-agent
+Resolution: resolved
+Resolved on: 2027-01-03
 
 # 从字段到使用方保留解析结果
 
@@ -36,3 +38,11 @@ Status: in-progress
 ## Comments
 
 [ADR 0041](../../../docs/adr/0041-typed-values-and-errors.md) 和 [ADR 0045](../../../docs/adr/0045-require-evidence-for-cache-writes.md) 共同约束解析结果及一次性授权。核对发布作业时遵循[未提交凭据规则](../../../docs/adr/0025-retry-before-publication.md)，不把历史统计中的作业名称归类规则用作重试依据。
+
+对 `8d2813a` 按原口径复扫 Git 跟踪的 Rust、JavaScript（mjs）、Python 和 Shell 函数，命中 79 个非测试定义和 112 个测试定义。逐项追踪原有 29 个函数的调用方，覆盖上述 20 组。保留的检查包括纯判断、构造时的关联约束、按次核对的外部条件、携带已解析结果的返回值和终态诊断。例如 `NarInfoFields.deriver` 直接持有 `DerivationName`，构造 `NarInfoMeta` 时无需再判断后缀。
+
+工作区 400 项测试、独立 GHCR 包 143 项测试、文档测试和接口拒绝用例通过。[临时分支 CI](https://github.com/ZihanType/nixcache-oci/actions/runs/53333563801) 和 [Nix 接入](https://github.com/ZihanType/nixcache-oci/actions/runs/53333568324) 通过，拆分后的源码树一致。[三平台发行](https://github.com/ZihanType/nixcache-oci/actions/runs/53335104443) 通过，重新下载的三份产物摘要与 `89c95ea` 的清单一致。
+
+[公共构建第 1 次尝试](https://github.com/ZihanType/public-nix-ci/actions/runs/53336946572/attempts/1) 的双平台构建、统一发布、完整验收、[后续复核](https://github.com/ZihanType/public-nix-ci/actions/runs/53339186325)和[终态计时](https://github.com/ZihanType/public-nix-ci/actions/runs/53339186451)通过。生产索引与账本可直接读取，未重建元数据。公共仓库 46 项测试覆盖第 8 次尝试的恢复计划和实际请求目标，监听器同时覆盖有无派发标记。
+
+`ci upgrade` 的 11 项中有 10 项通过，`annotations` 因 [macOS 作业](https://github.com/ZihanType/public-nix-ci/actions/runs/53336946572/job/165180499134)的一条容量提示返回 `failed`。已确认该作业获得 Runner，25 个步骤中没有失败项，也没有未获分配的注解。保留原核查结果，按 [ADR 0048](../../../docs/adr/0048-derive-observations-from-frozen-receipts.md) 恢复日常调度。
