@@ -19,7 +19,7 @@ use tempfile::{TempDir, tempdir};
 use super::{
     GithubError, Result, Run, facts, github, github_error,
     history::{Execution, Reader, Workflow},
-    inputs::page_count,
+    inputs::complete_pages,
     publication, request, retry, source, timing, upgrade, workflow_error,
 };
 use crate::{artifact::write_new, inputs::Inputs};
@@ -288,8 +288,8 @@ impl Reader<'_> {
             .pages(&format!("actions/artifacts?name={name}&per_page=100"))
             .attach()?;
         let pages: Vec<Page> = from_slice(&bytes).context(workflow_error::Decode2)?;
-        page_count(&pages, |p| (p.total_count, p.artifacts.len())).attach()?;
-        let mut items = pages.into_iter().flat_map(|p| p.artifacts);
+        let rows = complete_pages(pages, |p| (p.total_count, p.artifacts)).attach()?;
+        let mut items = rows.into_iter();
         let item = items
             .next()
             .context(github_error::Missing2 {
@@ -345,11 +345,11 @@ impl Reader<'_> {
             .pages(&format!("actions/runs/{}/artifacts?per_page=100", run.id))
             .attach()?;
         let pages: Vec<Page> = from_slice(&bytes).context(workflow_error::Decode2)?;
-        page_count(&pages, |p| (p.total_count, p.artifacts.len())).attach()?;
+        let rows = complete_pages(pages, |p| (p.total_count, p.artifacts)).attach()?;
         let mut ids = BTreeSet::new();
         let mut names = BTreeSet::new();
         let mut files = Vec::new();
-        for f in pages.into_iter().flat_map(|p| p.artifacts) {
+        for f in rows {
             if !ids.insert(f.id)
                 || !names.insert(f.name.clone())
                 || f.name.trim().is_empty()

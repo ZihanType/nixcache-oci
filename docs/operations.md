@@ -158,6 +158,8 @@ nixcache artifact decrypt --input-dir ./artifacts --output-dir ./private/decrypt
 - `stage=rejected` 表示后台永久拒绝了 `rejected` 条路径。`followup` 记录后续停在哪一步，`complete` 只说明独立分支补齐。收尾排除后台拒绝的路径、复用时才发现的同路径冲突及所有引用方，共计 `blocked` 条。闭包尚未查全时该值为 `null`。即使独立分支补齐，该平台仍不能提交回执。`stop` 会沿用同一拒绝结果。
 - `selected` 和 `outside` 统计参加补漏的路径数和其中图外的路径数。已核实归属的同派生输出不计入图外。补漏中直接失败的路径计入 `failed`，其中图外路径计入 `unproven`。隔离而未补查、补查后发现内容冲突的图外路径也在此列。不能据此推断补查次数或 HTTP 404 数量。逐项原因见 `errors[].chain` 和同组的 `paths`。未补齐的路径及受影响的引用方计入 `missing`。补漏前便停止时，这些计数为零也不能证明整个捕获集合已核实。
 
+调度恢复由调用方在 `ci capacity` 的计划和执行步骤同时指定 `--retry-unassigned-macos`。前两次失败可恢复所有确认没有分配到机器的平台。此后只有启用该选项且两条容量注解和作业状态仍然吻合时，才按未分配的 macOS 作业编号持续重试。构建已经开始、主动取消或存在其他失败时停止。
+
 对涉及私有材料的 Action 传入 `artifact-key: ${{ secrets.NIXCACHE_ARTIFACT_KEY }}`。构建输入、平台回执、发布计划、未提交凭据和发布记录均加密保留两天，GC 明细和失败诊断加密保留七天，公开上传汇总、加密存储盘点和加密观测记录保留 30 天。用 `nixcache artifact seal inputs` 与 `nixcache artifact open inputs` 传递构建输入，标识仅保存在 Runner 本地文件中。构建及统一发布的请求体身份和消费时间只进入加密计量日志。远端操作明细留在 Runner 的私有文件中。原生工具通过 `--artifact-key-file` 读取附件密钥。该文件与 GitHub 令牌文件分开管理。
 
 ## 发布与验收

@@ -9,17 +9,21 @@ use std::{
 
 use clap::Args;
 use error2::prelude::*;
-use nixcache_core::{BuildRound, Repository, RunAttempt, SystemArch, json::from_slice};
+use nixcache_core::{BuildRound, JobId, Repository, RunAttempt, SystemArch, json::from_slice};
 use serde::{Deserialize, Serialize};
 use serde_json::to_vec;
 use tempfile::TempDir;
 
-use super::{Result, Run, github_error, history::Reader, workflow_error};
+use super::{
+    Result, Run, github_error,
+    history::{Outcome, Reader, State},
+    workflow_error,
+};
 use crate::{
     artifact::{Purpose, open_attempt, write_new},
     inputs::Inputs,
     options::AuthTokenArgs,
-    round::selection,
+    round::{selection, unique_set},
 };
 
 #[derive(Args, Debug)]
@@ -31,7 +35,7 @@ pub struct Collect {
     #[arg(long)]
     input_attempt: RunAttempt,
     #[arg(long)]
-    publish_job: String,
+    publish_job: JobId,
     #[arg(long)]
     output_directory: PathBuf,
     #[arg(long)]
@@ -68,13 +72,14 @@ impl DownloadInputs {
     }
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Scope {
     round: BuildRound,
     input: RunAttempt,
     attempt: RunAttempt,
-    job: String,
+    job: JobId,
+    #[serde(deserialize_with = "unique_set")]
     systems: BTreeSet<SystemArch>,
     receipts: BTreeMap<SystemArch, RunAttempt>,
 }
@@ -88,37 +93,8 @@ struct ArtifactPage {
 struct Named {
     name: String,
 }
-#[derive(Deserialize)]
-struct Jobs {
-    total_count: usize,
-    jobs: Vec<Previous>,
-}
-#[derive(Deserialize)]
-struct Previous {
-    run_attempt: RunAttempt,
-    name: String,
-    runner_id: Option<u64>,
-    status: State,
-    conclusion: Option<Conclusion>,
-    steps: Option<Vec<Step>>,
-}
-#[derive(Deserialize)]
-struct Step {}
-#[derive(Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-enum State {
-    Completed,
-    #[serde(other)]
-    Other,
-}
-#[derive(Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-enum Conclusion {
-    Skipped,
-    Failure,
-    #[serde(other)]
-    Other,
-}
+#[must_use]
+struct Uncommitted(Scope);
 
 enum Next {
     Published,
@@ -140,18 +116,28 @@ pub(crate) struct History<'a> {
     pub(crate) token: &'a str,
 }
 
-pub(crate) fn page_count<T>(pages: &[T], counts: impl Fn(&T) -> (usize, usize)) -> Result<usize> {
-    let total = pages
-        .iter()
-        .map(|page| counts(page).1)
-        .try_fold(0usize, usize::checked_add)
-        .context(workflow_error::StatisticsOverflow2)?;
-    if pages.is_empty() || pages.iter().any(|page| counts(page).0 != total) {
+pub(crate) fn complete_pages<P, T>(
+    pages: Vec<P>,
+    parts: impl Fn(P) -> (usize, Vec<T>),
+) -> Result<Vec<T>> {
+    let mut items = Vec::new();
+    let mut expected = None;
+    for page in pages {
+        let (total, rows) = parts(page);
+        if *expected.get_or_insert(total) != total || rows.len() > total.saturating_sub(items.len())
+        {
+            return github_error::IncompleteHistory2
+                .fail()
+                .context(workflow_error::Github2);
+        }
+        items.extend(rows);
+    }
+    if expected != Some(items.len()) {
         return github_error::IncompleteHistory2
             .fail()
             .context(workflow_error::Github2);
     }
-    Ok(total)
+    Ok(items)
 }
 
 impl History<'_> {
@@ -176,12 +162,9 @@ impl History<'_> {
     pub(crate) fn list(&self) -> Result<HashSet<String>> {
         let pages: Vec<ArtifactPage> = from_slice(&self.pages("artifacts?per_page=100").attach()?)
             .context(workflow_error::Decode2)?;
-        let total = page_count(&pages, |page| (page.total_count, page.artifacts.len())).attach()?;
-        let files: HashSet<_> = pages
-            .into_iter()
-            .flat_map(|page| page.artifacts)
-            .map(|item| item.name)
-            .collect();
+        let items = complete_pages(pages, |page| (page.total_count, page.artifacts)).attach()?;
+        let total = items.len();
+        let files: HashSet<_> = items.into_iter().map(|item| item.name).collect();
         if files.len() != total {
             return github_error::IncompleteHistory2
                 .fail()
@@ -213,23 +196,23 @@ impl History<'_> {
         .context(workflow_error::Artifact2)
     }
 
-    fn check_previous(&self, scope: &Scope, files: &HashSet<String>) -> Result<()> {
+    fn uncommitted(&self, scope: Scope, files: &HashSet<String>) -> Result<Uncommitted> {
         if scope.round.originating_attempt() == scope.attempt {
-            return Ok(());
+            return Ok(Uncommitted(scope));
         }
-        let pages: Vec<Jobs> = from_slice(&self.pages("jobs?filter=all&per_page=100").attach()?)
-            .context(workflow_error::Decode2)?;
-        page_count(&pages, |page| (page.total_count, page.jobs.len())).attach()?;
-        let mut jobs: Vec<_> = pages
+        let run = self.session.id().context(workflow_error::Artifact2)?;
+        let jobs: Vec<_> = self
+            .reader()
+            .attach()?
+            .jobs(run)
+            .attach()?
             .into_iter()
-            .flat_map(|page| page.jobs)
             .filter(|job| {
                 job.name == scope.job
                     && job.run_attempt >= scope.round.originating_attempt()
                     && job.run_attempt < scope.attempt
             })
             .collect();
-        jobs.sort_by_key(|job| job.run_attempt);
         if jobs
             .iter()
             .map(|job| job.run_attempt.get())
@@ -240,15 +223,19 @@ impl History<'_> {
                 .context(workflow_error::Github2);
         }
         for job in jobs {
-            if job.conclusion == Some(Conclusion::Skipped)
-                || (job.runner_id == Some(0) && job.steps.is_some_and(|s| s.is_empty()))
+            if job.status == State::Completed
+                && (job.conclusion == Some(Outcome::Skipped)
+                    || (matches!(
+                        job.conclusion,
+                        Some(Outcome::Failure | Outcome::Cancelled | Outcome::TimedOut)
+                    ) && job.unassigned()))
             {
                 continue;
             }
             let prior = job.run_attempt;
             let name = format!("nixcache-preparation-failure-attempt-{prior}");
             if job.status != State::Completed
-                || job.conclusion != Some(Conclusion::Failure)
+                || job.conclusion != Some(Outcome::Failure)
                 || !files.contains(&name)
             {
                 return github_error::UncertainPublication2
@@ -259,20 +246,19 @@ impl History<'_> {
             let path = dir.path().join(format!("preparation-{prior}.enc"));
             let data = open_attempt(self.session, &path, Purpose::PreparationFailure, prior)
                 .context(workflow_error::Artifact2)?;
-            let mut proof: Scope = from_slice(&data).context(workflow_error::Decode2)?;
-            if proof.attempt != prior {
-                return github_error::UncertainPublication2
-                    .fail()
-                    .context(workflow_error::Github2);
-            }
-            proof.attempt = scope.attempt;
-            if &proof != scope {
+            let proof: Scope = from_slice(&data).context(workflow_error::Decode2)?;
+            if proof
+                != (Scope {
+                    attempt: prior,
+                    ..scope.clone()
+                })
+            {
                 return github_error::UncertainPublication2
                     .fail()
                     .context(workflow_error::Github2);
             }
         }
-        Ok(())
+        Ok(Uncommitted(scope))
     }
 
     fn inputs(&self, attempt: RunAttempt, out: &Path, include_lock: bool) -> Result<()> {
@@ -323,7 +309,7 @@ impl History<'_> {
             self.copy(&plan, "plan.enc", out).attach()?;
             return Ok(Next::Recover);
         }
-        self.check_previous(&scope, &files).attach()?;
+        let Uncommitted(scope) = self.uncommitted(scope, &files).attach()?;
         let proof = to_vec(&scope).context(workflow_error::Encode2)?;
         write_new(
             &out.join(format!("preparation-{}.json", scope.attempt)),
@@ -352,7 +338,6 @@ impl Collect {
         let (systems, receipts) = selection(ctx, self.round).attach()?;
         if self.round.originating_attempt() > attempt
             || self.input_attempt > self.round.originating_attempt()
-            || self.publish_job.trim().is_empty()
         {
             return workflow_error::SourceSelection2.fail();
         }
@@ -409,4 +394,31 @@ pub(crate) fn download_sample(
             out,
         )
         .attach()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_page_is_distinct_from_an_empty_page() {
+        let collect = |pages: Vec<(usize, Vec<u8>)>| complete_pages(pages, |page| page);
+        assert!(collect(vec![]).is_err());
+        assert!(collect(vec![(0, vec![])]).unwrap().is_empty());
+        assert_eq!(collect(vec![(2, vec![1]), (2, vec![2])]).unwrap(), [1, 2]);
+        assert!(collect(vec![(1, vec![1]), (2, vec![2])]).is_err());
+        assert!(collect(vec![(3, vec![1, 2])]).is_err());
+    }
+    #[test]
+    fn proof_rejects_repeated_system_and_invalid_job() {
+        let raw = r#"{"round":2,"input":1,"attempt":2,"job":"publish","systems":["x86_64-linux"],"receipts":{"x86_64-linux":2}}"#;
+        assert!(from_slice::<Scope>(raw.as_bytes()).is_ok());
+        for invalid in [
+            raw.replace("publish", " "),
+            raw.replace("publish", "a\\tb"),
+            raw.replace("linux\"]", "linux\",\"x86_64-linux\"]"),
+        ] {
+            assert!(from_slice::<Scope>(invalid.as_bytes()).is_err());
+        }
+    }
 }

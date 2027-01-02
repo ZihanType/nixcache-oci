@@ -15,7 +15,7 @@ use super::{
     GithubError, Result,
     ci::{Branch, EventName},
     github, github_error,
-    inputs::page_count,
+    inputs::complete_pages,
     request, workflow_error,
 };
 
@@ -225,10 +225,10 @@ impl Reader<'_> {
             ))
             .attach()?;
         let pages: Vec<Runs> = from_slice(&raw).context(workflow_error::Decode2)?;
-        page_count(&pages, |p| (p.total_count, p.workflow_runs.len())).attach()?;
+        let rows = complete_pages(pages, |p| (p.total_count, p.workflow_runs)).attach()?;
         let mut seen = BTreeSet::new();
         let mut runs = Vec::new();
-        for run in pages.into_iter().flat_map(|p| p.workflow_runs) {
+        for run in rows {
             if !seen.insert(run.id)
                 || run.repository.full_name != *self.repo
                 || run.path != workflow.path()
@@ -252,10 +252,10 @@ impl Reader<'_> {
 }
 fn tasks(run: RunId, bytes: &[u8]) -> Result<Vec<Task>> {
     let pages: Vec<Jobs> = from_slice(bytes).context(workflow_error::Decode2)?;
-    page_count(&pages, |p| (p.total_count, p.jobs.len())).attach()?;
+    let rows = complete_pages(pages, |p| (p.total_count, p.jobs)).attach()?;
     let mut seen = BTreeSet::new();
     let mut jobs = Vec::new();
-    for task in pages.into_iter().flat_map(|p| p.jobs) {
+    for task in rows {
         if task.run_id != run || !seen.insert(task.id) {
             return github_error::IncompleteHistory2
                 .fail()

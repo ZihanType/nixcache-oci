@@ -98,14 +98,24 @@ esac
         scope = dict(attempt=attempt, receipts={"x86_64-linux":2}, systems=["x86_64-linux"],
                      round=2, input=1, job="custom job")
         seal(f"preparation-{attempt}", "preparation-failure", json.dumps(scope), attempt)
-    for case in ["ok","missing","foreign","gap","unknown","truncated","download","recover","published"]:
+    for case in ["ok","queued","assigned","foreign-run","duplicate","suffix","missing","foreign","gap","unknown","truncated","download","recover","published"]:
         out = root/case
         out.mkdir()
         (out/"result").touch()
-        jobs = [dict(run_attempt=n, name="custom job", status="completed", conclusion="failure", runner_id=1)
+        jobs = [dict(id=n, run_id=12, run_attempt=n, name="custom job", status="completed", conclusion="failure", runner_id=1)
                 for n in [2,3]]
         names = ["nixcache-preparation-failure-attempt-2","nixcache-preparation-failure-attempt-3",
                  "nixcache-inputs-attempt-1"]
+        if case in ("queued","assigned"):
+            jobs[0].update(runner_id=0, steps=[], status="queued" if case=="queued" else "completed",
+                           runner_name="runner" if case=="assigned" else "")
+            names.pop(0)
+        if case=="foreign-run":
+            jobs[0]["run_id"]=13
+        if case=="duplicate":
+            jobs[1]["id"]=jobs[0]["id"]
+        if case=="suffix":
+            jobs[0]["name"]+=" · linux"
         if case=="gap":
             jobs.pop()
         if case=="unknown":

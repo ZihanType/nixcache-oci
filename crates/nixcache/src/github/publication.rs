@@ -7,14 +7,11 @@ use std::{
     time::Duration,
 };
 
-use crate::{
-    artifact::{Run, write_new},
-    sample::CaptureResult,
-};
 use clap::{ArgAction, Args, ValueEnum};
 use error2::prelude::*;
-use nixcache_core::Repository;
-use nixcache_core::{JobId, RunAttempt, SystemArch, diagnostic, public_notice, public_warning};
+use nixcache_core::{
+    JobId, Repository, RunAttempt, SystemArch, diagnostic, public_notice, public_warning,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::to_string;
 
@@ -27,7 +24,13 @@ use super::{
     history::{Outcome, Reader, State, Task},
     request, workflow_error,
 };
-use crate::{diagnostic::render, inputs::Inputs, options::AuthTokenArgs};
+use crate::{
+    artifact::{Run, write_new},
+    diagnostic::render,
+    inputs::Inputs,
+    options::AuthTokenArgs,
+    sample::CaptureResult,
+};
 
 #[derive(Args, Debug)]
 pub struct OutcomeArgs {
@@ -430,6 +433,9 @@ pub struct Capacity {
     planning_job: JobId,
     #[command(flatten)]
     trust: Trust,
+    /// 放开 macOS 未获分配时的次数限制，其他平台仍最多重试两次。
+    #[arg(long)]
+    retry_unassigned_macos: bool,
     #[command(subcommand)]
     mode: Mode,
 }
@@ -498,6 +504,8 @@ impl Capacity {
             }
         }
         let mut targets = Vec::new();
+        // 前两次失败可以恢复所有平台，之后只向已经核实的 macOS 作业发送重跑请求。
+        let limited = id.attempt.get() > 2;
         for j in jobs.iter().filter(|j| j.run_attempt == id.attempt) {
             if matches!(j.conclusion, Some(Outcome::Success | Outcome::Skipped)) {
                 continue;
@@ -528,14 +536,25 @@ impl Capacity {
                 }
                 continue;
             }
-            if !SystemArch::all().any(|system| {
+            let Some(system) = SystemArch::all().find(|system| {
                 j.name.as_str().split(" · ").next()
                     == Some(&format!("{} {system}", self.build_prefix))
-            }) || !capacity(api, j).attach()?
-            {
+            }) else {
+                return Ok(Vec::new());
+            };
+            if j.status != State::Completed || !capacity(api, j).attach()? {
                 return Ok(Vec::new());
             }
-            targets.push(j.id.to_string());
+            if !limited
+                || (self.retry_unassigned_macos
+                    && matches!(system, SystemArch::Aarch64Darwin | SystemArch::X86_64Darwin))
+            {
+                targets.push(j.id.to_string());
+            }
+        }
+        // 超过两次时禁止使用整轮重跑接口，以免连带重跑其他平台。
+        if limited {
+            targets.truncate(1);
         }
         Ok(targets)
     }
