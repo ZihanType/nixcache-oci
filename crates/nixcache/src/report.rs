@@ -13,6 +13,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     num::{NonZeroU16, NonZeroU64, NonZeroU128},
+    ops::{Div, Shl},
     path::PathBuf,
     process::ExitStatus,
 };
@@ -27,8 +28,8 @@ use input::observe::{self, Backfill, Observe, Proof, Render};
 pub(crate) use input::observe::{AuditScope, Basis, Scope, audit_observation};
 use nixcache_core::{NarDigest, Repository, RunAttempt, RunId, StoreHash, json::JsonError};
 use num_bigint::{BigInt, TryFromBigIntError};
-use num_rational::BigRational;
-use num_traits::{CheckedMul, ToPrimitive};
+use num_rational::Ratio;
+use num_traits::{CheckedMul, Euclid, ToPrimitive, Zero};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{to_string, to_string_pretty};
 use simulate::Simulation;
@@ -411,6 +412,20 @@ struct Rate {
     tenths: u128,
 }
 
+type BigRational = Ratio<BigInt>;
+
+// 百分比的分母最多占 128 位。左移 192 位后，非零商至少有 64 位，
+// 足以保留 f64 的 53 位有效数字和舍入位。把余数记入最低位，避免误判中点。
+fn percent_as_f64(percent: &BigRational) -> Result<f64, ReportError> {
+    const SHIFT: u8 = 192;
+    let (mut quotient, remainder) = percent.numer().shl(SHIFT).div_rem_euclid(percent.denom());
+    if !remainder.is_zero() {
+        quotient.set_bit(0, true);
+    }
+    let rounded = quotient.to_f64().context(report_error::Ratio2)?;
+    Ok(rounded.div(2.0_f64.powi(i32::from(SHIFT))))
+}
+
 fn ratio(n: u128, d: u128) -> Result<Option<Rate>, ReportError> {
     let Some(d) = NonZeroU128::new(d) else {
         return Ok(None);
@@ -430,7 +445,7 @@ fn ratio(n: u128, d: u128) -> Result<Option<Rate>, ReportError> {
     } else {
         u128::try_from(scaled.round().to_integer()).context(report_error::PercentDigits2)?
     };
-    let value = percent.to_f64().context(report_error::Ratio2)?;
+    let value = percent_as_f64(&percent).attach()?;
     Ok(Some(Rate { value, tenths }))
 }
 

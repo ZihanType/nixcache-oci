@@ -21,7 +21,7 @@ nixcache-core = { workspace = true }
 nixcache-ghcr = { workspace = true }
 num-bigint = { workspace = true, features = ["std"] }
 num_cpus = { workspace = true }
-num-rational = { workspace = true, features = ["num-bigint"] }
+num-rational = { workspace = true }
 num-traits = { workspace = true }
 reqwest = { workspace = true, features = ["rustls", "stream"] }
 ring = { workspace = true, features = ["std"] }

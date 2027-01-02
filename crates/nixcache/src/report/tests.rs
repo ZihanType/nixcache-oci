@@ -316,6 +316,24 @@ fn ratios_preserve_missing_values_and_round_once_at_each_output() {
 }
 
 #[test]
+fn json_percent_rounds_the_exact_ratio_at_the_f64_midpoint() {
+    // 100 × (2^49 + 1) 在此精度下相邻浮点数间隔为 8，余 4 恰在中点。
+    // 除以 2^127 保持中点。分母减一时，只有大整数除法的余数能区分两者。
+    let n = (1_u128 << 49).checked_add(1).unwrap();
+    let d = 1_u128 << 127;
+    let even = 3.308_722_450_212_116_3e-22_f64;
+    for (denominator, expected) in [
+        (d.checked_add(1).unwrap(), even),
+        (d, even),
+        (d.checked_sub(1).unwrap(), even.next_up()),
+    ] {
+        let rate = ratio(n, denominator).unwrap().unwrap();
+        assert_eq!(rate.value, expected);
+        assert_eq!(percent(Some(rate)), "0.0%");
+    }
+}
+
+#[test]
 fn report_date_overflow_returns_an_error() {
     assert!(matches!(
         local_day(UtcDateTime::MAX, Duration::hours(8)),
