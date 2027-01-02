@@ -10,8 +10,8 @@ use crate::{
     error::OciError,
     integrity::{ContentDigest, digest_header, verify_buffered_body, verify_digest},
     manifest::{DescriptorMediaType as Media, OciDescriptor},
-    range::{range_headers, validate_partial},
-    transport::{OciBlobStream, OciTransport, VerifiedBlobStream, parse_content_length},
+    range::range_headers,
+    transport::{OciBlobStream, OciTransport, VerifiedBlobStream},
 };
 
 /// Blob 读取和上传领域客户端。
@@ -41,16 +41,13 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
             StatusCode::OK => {
                 verify_digest(&url, None, digest_header(&url, &headers).attach()?, digest)
                     .attach()?;
-                parse_content_length(&headers)
-                    .context(oci_error::Transport2)?
-                    .map(Some)
-                    .ok_or_else(|| {
-                        descriptor_error::MissingLength2 {
-                            digest: digest.clone(),
-                        }
-                        .build()
-                        .context(oci_error::InvalidDescriptor2)
-                    })
+                headers.content_length().map(Some).ok_or_else(|| {
+                    descriptor_error::MissingLength2 {
+                        digest: digest.clone(),
+                    }
+                    .build()
+                    .context(oci_error::InvalidDescriptor2)
+                })
             }
             StatusCode::NOT_FOUND => Ok(None),
             _ => oci_error::BlobCheckFailed2 { status }.fail(),
@@ -163,8 +160,7 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
             .attach()?;
 
         if status.is_success() {
-            let content_length =
-                parse_content_length(&response_headers).context(oci_error::Transport2)?;
+            let content_length = response_headers.content_length();
             let actual = verify_buffered_body(
                 &url,
                 Some(digest),
@@ -218,23 +214,15 @@ impl<'a, T: OciTransport + Clone> BlobClient<'a, T> {
             .await
             .attach()?;
 
-        if matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
-            let limit = self.client.limits().max_streamed_blob_bytes();
-            let verified = if status == StatusCode::PARTIAL_CONTENT {
-                let range = validate_partial(request, &headers).attach()?;
-                VerifiedBlobStream::partial(stream, url, range, limit).attach()?
-            } else {
-                VerifiedBlobStream::new(stream, url, digest, &headers, limit).attach()?
-            };
-            let length = verified.content_length();
-            Ok(OciBlobStream::new(status, headers, verified, length))
-        } else if status == StatusCode::NOT_FOUND {
-            oci_error::BlobNotFound2 {
-                digest: digest.clone(),
-            }
-            .fail()
-        } else {
-            oci_error::BlobDownloadFailed2 { status }.fail()
-        }
+        OciBlobStream::open(
+            status,
+            headers,
+            stream,
+            request,
+            url,
+            digest,
+            self.client.limits().max_streamed_blob_bytes(),
+        )
+        .attach()
     }
 }

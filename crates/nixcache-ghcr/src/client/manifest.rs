@@ -23,7 +23,7 @@ use crate::{
     manifest::{
         EMPTY_CONFIG_SIZE, INITIAL_MARKER, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciArtifactManifest,
     },
-    transport::{OciTransport, parse_content_length},
+    transport::OciTransport,
 };
 
 // 发布、复验和修复必须读到远端原文。一般元数据读取才允许在远端核实后复用本地副本。
@@ -247,7 +247,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
                 _ => return oci_error::ManifestFetchFailed2 { status }.fail(),
             }
             // 远端不提供长度时重新 GET。只证明存在不足以批准本地副本。
-            if let Some(length) = parse_content_length(&headers).context(oci_error::Transport2)? {
+            if let Some(length) = headers.content_length() {
                 let digest = verify_buffered_body(
                     &url,
                     Some(digest),
@@ -276,8 +276,7 @@ impl<'a, T: OciTransport + Clone> ManifestClient<'a, T> {
             .attach()?;
 
         if status == StatusCode::OK {
-            let content_length =
-                parse_content_length(&response_headers).context(oci_error::Transport2)?;
+            let content_length = response_headers.content_length();
             let digest = verify_buffered_body(
                 &url,
                 request_digest,

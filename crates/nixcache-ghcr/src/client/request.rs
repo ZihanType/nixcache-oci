@@ -11,7 +11,7 @@ use super::{OciClient, ReadOperation, RequestOperation, WriteOperation};
 use crate::{
     auth::{BearerChallenge, BearerToken, parse_www_authenticate},
     error::{AuthenticationError, OciError, TransportError, authentication_error, oci_error},
-    transport::{OciTransport, retry_trace},
+    transport::{OciTransport, ResponseHeaders, retry_trace},
 };
 
 // 沿用 GHCR 元数据和流式读取的两次退避。连接中断和临时 HTTP 错误共享次数上限。
@@ -35,7 +35,7 @@ pub struct ReadRetry {
 
 /// `None` 表示没有需要退避的临时故障，调用方继续处理原始请求结果。
 fn transient_read_failure<B>(
-    result: &Result<(StatusCode, HeaderMap, B), TransportError>,
+    result: &Result<(StatusCode, ResponseHeaders, B), TransportError>,
 ) -> Option<ReadFailure> {
     match result {
         Ok((status, _, _)) if matches!(status.as_u16(), 502..=504 | 522 | 524) => {
@@ -163,7 +163,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
         operation: ReadOperation,
         headers: HeaderMap,
         max_bytes: Option<u64>,
-    ) -> Result<(StatusCode, HeaderMap, Bytes), OciError> {
+    ) -> Result<(StatusCode, ResponseHeaders, Bytes), OciError> {
         let retries_internally = match max_bytes {
             Some(_) => self.transport.retries_get_internally(),
             None => self.transport.retries_head_internally(),
@@ -204,7 +204,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
         url: &str,
         operation: ReadOperation,
         max_bytes: Option<u64>,
-    ) -> Result<(StatusCode, HeaderMap, Bytes), OciError> {
+    ) -> Result<(StatusCode, ResponseHeaders, Bytes), OciError> {
         let headers = self.get_auth_headers().await;
         let first = self
             .request_metadata_with_transient_retry(url, operation, headers, max_bytes)
@@ -236,7 +236,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
         url: &str,
         operation: ReadOperation,
         max_bytes: u64,
-    ) -> Result<(StatusCode, HeaderMap, Bytes), OciError> {
+    ) -> Result<(StatusCode, ResponseHeaders, Bytes), OciError> {
         self.request_metadata_with_auth_retry(url, operation, Some(max_bytes))
             .await
             .attach()
@@ -246,7 +246,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
         &self,
         url: &str,
         operation: ReadOperation,
-    ) -> Result<(StatusCode, HeaderMap), OciError> {
+    ) -> Result<(StatusCode, ResponseHeaders), OciError> {
         let (status, headers, _) = self
             .request_metadata_with_auth_retry(url, operation, None)
             .await
@@ -366,7 +366,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
         operation: ReadOperation,
         headers: HeaderMap,
         max_bytes: u64,
-    ) -> Result<(StatusCode, HeaderMap, T::BodyStream), OciError> {
+    ) -> Result<(StatusCode, ResponseHeaders, T::BodyStream), OciError> {
         let mut delays = (1..).zip(READ_RETRY_DELAYS);
         loop {
             let result = self
@@ -395,7 +395,7 @@ impl<T: OciTransport + Clone> OciClient<T> {
         operation: ReadOperation,
         max_bytes: u64,
         range: HeaderMap,
-    ) -> Result<(StatusCode, HeaderMap, T::BodyStream), OciError> {
+    ) -> Result<(StatusCode, ResponseHeaders, T::BodyStream), OciError> {
         let mut headers = self.get_auth_headers().await;
         headers.extend(range.clone());
         let first = self

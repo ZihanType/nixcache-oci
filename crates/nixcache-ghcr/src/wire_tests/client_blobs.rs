@@ -183,7 +183,7 @@ async fn buffered_and_streamed_blob_reads_reject_digest_tampering() {
         .stream(&ContentDigest::parse(wrong_digest).unwrap())
         .await
         .unwrap();
-    let mut body_stream = blob_stream.stream;
+    let mut body_stream = blob_stream.into_stream();
     assert!(body_stream.next().await.unwrap().is_ok());
     assert!(matches!(
         body_stream.next().await,
@@ -303,23 +303,28 @@ async fn partial_body_is_bounded_by_the_archive_and_checked_at_eof() {
     };
     let blobs = client.blobs();
     response("bytes 0-2/6", "3", b"abc");
-    let mut part = blobs.stream_range(&digest, &request).await.unwrap();
-    assert_eq!(part.content_length(), Some(3));
-    assert_eq!(part.stream.next().await.unwrap().unwrap(), "abc");
-    assert!(part.stream.next().await.is_none());
+    let response_part = blobs.stream_range(&digest, &request).await.unwrap();
+    assert_eq!(response_part.content_length(), Some(3));
+    let mut part = response_part.into_stream();
+    assert_eq!(part.next().await.unwrap().unwrap(), "abc");
+    assert!(part.next().await.is_none());
 
     response("bytes 0-2/6", "3", b"ab");
-    let mut part = blobs.stream_range(&digest, &request).await.unwrap();
-    assert_eq!(part.stream.next().await.unwrap().unwrap(), "ab");
+    let mut part = blobs
+        .stream_range(&digest, &request)
+        .await
+        .unwrap()
+        .into_stream();
+    assert_eq!(part.next().await.unwrap().unwrap(), "ab");
     assert!(matches!(
-        part.stream.next().await,
+        part.next().await,
         Some(Err(OciError::SizeMismatch {
             expected: 3,
             actual: 2,
             ..
         }))
     ));
-    assert!(part.stream.next().await.is_none());
+    assert!(part.next().await.is_none());
     response("bytes 0-2/6", "2", b"ab");
     assert!(matches!(
         blobs.stream_range(&digest, &request).await,
@@ -373,7 +378,7 @@ async fn unreadable_header_invalid_digest_and_wrong_digest_are_distinct_at_strea
             headers,
             body: body.clone(),
         });
-        let mut stream = oci.blobs().stream(&digest).await.unwrap().stream;
+        let mut stream = oci.blobs().stream(&digest).await.unwrap().into_stream();
         assert_eq!(stream.next().await.unwrap().unwrap(), body);
         let err = stream.next().await.unwrap().unwrap_err();
         if header.to_str().is_err() {

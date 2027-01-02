@@ -5,6 +5,7 @@ use error2::prelude::*;
 use nixcache_core::widen;
 use std::{
     fmt,
+    ops::Deref,
     pin::Pin,
     sync::{
         Arc, OnceLock,
@@ -22,7 +23,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     error::{OciError, TransportError},
     integrity::{ContentDigest, digest_header, verify_digest, verify_size},
-    range::PartialRange,
+    range::{PartialRange, ResponseSpan},
 };
 
 // 签名、查询参数和用户信息不能进入 error2 创建时保存的文本。
@@ -39,7 +40,7 @@ fn diagnostic_target(target: &str) -> String {
 
 #[track_caller]
 pub(crate) fn retry_trace<T>(
-    result: &Result<(StatusCode, HeaderMap, T), TransportError>,
+    result: &Result<(StatusCode, ResponseHeaders, T), TransportError>,
 ) -> Box<str> {
     match result {
         Err(error) => error.backtrace().error_message(),
@@ -50,41 +51,117 @@ pub(crate) fn retry_trace<T>(
     }
 }
 
+/// 声明长度与原始响应头保持同一份只读关联。正文仍须独立计数。
+#[must_use]
+pub struct ResponseHeaders {
+    raw: HeaderMap,
+    length: Option<u64>,
+}
+
+impl fmt::Debug for ResponseHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResponseHeaders")
+            .field("length", &self.length)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ResponseHeaders {
+    pub fn bounded(url: &str, raw: HeaderMap, max_bytes: u64) -> Result<Self, TransportError> {
+        let length = check_content_length(url, &raw, max_bytes).attach()?;
+        Ok(Self { raw, length })
+    }
+
+    /// `None` 表示没有声明长度，读取时仍会核对字节上限。
+    pub fn content_length(&self) -> Option<u64> {
+        self.length
+    }
+}
+
+impl Deref for ResponseHeaders {
+    type Target = HeaderMap;
+
+    fn deref(&self) -> &HeaderMap {
+        &self.raw
+    }
+}
+
 #[must_use]
 pub struct OciBlobStream<S> {
-    pub status: StatusCode,
-    pub headers: HeaderMap,
-    pub stream: S,
-    content_length: Option<u64>,
+    headers: ResponseHeaders,
+    stream: S,
+    span: ResponseSpan,
 }
 
 impl<S> fmt::Debug for OciBlobStream<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OciBlobStream")
-            .field("status", &self.status)
-            .field("headers", &self.headers)
+            .field("span", &self.span)
             .finish_non_exhaustive()
     }
 }
 
 impl<S> OciBlobStream<S> {
-    pub(crate) fn new(
-        status: StatusCode,
-        headers: HeaderMap,
-        stream: S,
-        content_length: Option<u64>,
-    ) -> Self {
-        Self {
-            status,
-            headers,
-            stream,
-            content_length,
-        }
+    pub fn span(&self) -> ResponseSpan {
+        self.span
     }
 
-    /// `None` 表示响应没有声明正文长度，格式错误由响应头解析器单独报告。
+    pub fn status(&self) -> StatusCode {
+        self.span.status()
+    }
+
+    pub fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
+    pub fn into_stream(self) -> S {
+        self.stream
+    }
+
+    /// `None` 表示完整响应没有声明正文长度。
     pub fn content_length(&self) -> Option<u64> {
-        self.content_length
+        match self.span {
+            ResponseSpan::Full => self.headers.content_length(),
+            ResponseSpan::Partial(range) => Some(range.length()),
+        }
+    }
+}
+
+impl<S> OciBlobStream<VerifiedBlobStream<S>> {
+    pub(crate) fn open(
+        status: StatusCode,
+        headers: ResponseHeaders,
+        stream: S,
+        request: &HeaderMap,
+        url: String,
+        digest: &ContentDigest,
+        limit: u64,
+    ) -> Result<Self, OciError> {
+        let (span, stream) = match status {
+            StatusCode::PARTIAL_CONTENT => {
+                let range = PartialRange::from_response(request, &headers).attach()?;
+                (
+                    ResponseSpan::Partial(range),
+                    VerifiedBlobStream::partial(stream, url, range, limit).attach()?,
+                )
+            }
+            StatusCode::OK => (
+                ResponseSpan::Full,
+                VerifiedBlobStream::new(stream, url, digest, &headers, limit).attach()?,
+            ),
+            StatusCode::NOT_FOUND => {
+                return oci_error::BlobNotFound2 {
+                    digest: digest.clone(),
+                }
+                .fail();
+            }
+            _ => return oci_error::BlobDownloadFailed2 { status }.fail(),
+        };
+        Ok(Self {
+            headers,
+            stream,
+            span,
+        })
     }
 }
 
@@ -268,11 +345,6 @@ pub struct VerifiedBlobStream<S> {
 }
 
 impl<S> VerifiedBlobStream<S> {
-    /// `None` 表示响应不带长度，流式读取仍独立统计并核实实际长度。
-    pub(crate) fn content_length(&self) -> Option<u64> {
-        self.content_length
-    }
-
     pub(crate) fn partial(
         inner: S,
         target: String,
@@ -302,11 +374,11 @@ impl<S> VerifiedBlobStream<S> {
         inner: S,
         target: impl Into<String>,
         expected_digest: &ContentDigest,
-        headers: &HeaderMap,
+        headers: &ResponseHeaders,
         max_bytes: u64,
     ) -> Result<Self, OciError> {
         let target = target.into();
-        let content_length = parse_content_length(headers).context(oci_error::Transport2)?;
+        let content_length = headers.content_length();
         if let Some(content_length) = content_length
             && content_length > max_bytes
         {
@@ -574,21 +646,21 @@ pub trait OciTransport: 'static {
         &self,
         url: &str,
         headers: HeaderMap,
-    ) -> Result<(StatusCode, HeaderMap), TransportError>;
+    ) -> Result<(StatusCode, ResponseHeaders), TransportError>;
 
     async fn get(
         &self,
         url: &str,
         headers: HeaderMap,
         max_bytes: u64,
-    ) -> Result<(StatusCode, HeaderMap, Bytes), TransportError>;
+    ) -> Result<(StatusCode, ResponseHeaders, Bytes), TransportError>;
 
     async fn stream(
         &self,
         url: &str,
         headers: HeaderMap,
         max_bytes: u64,
-    ) -> Result<(StatusCode, HeaderMap, Self::BodyStream), TransportError>;
+    ) -> Result<(StatusCode, ResponseHeaders, Self::BodyStream), TransportError>;
 
     async fn post(
         &self,
@@ -641,8 +713,8 @@ mod tests {
     use http::{HeaderMap, HeaderValue};
 
     use super::{
-        HashingStream, StreamHashStatus, VerifiedBlobStream, check_content_length, collect_limited,
-        parse_content_length,
+        HashingStream, ResponseHeaders, StreamHashStatus, VerifiedBlobStream, check_content_length,
+        collect_limited, parse_content_length,
     };
     use crate::{ContentDigest, OciError, TransportError};
     use std::sync::atomic::Ordering;
@@ -654,7 +726,7 @@ mod tests {
             input(),
             "blob",
             &ContentDigest::from_bytes(b"x"),
-            &HeaderMap::new(),
+            &ResponseHeaders::bounded("blob", HeaderMap::new(), u64::MAX).unwrap(),
             u64::MAX,
         )
         .unwrap();
@@ -792,7 +864,7 @@ mod tests {
             stream::iter(vec![Ok::<Bytes, TransportError>(body.clone())]),
             "blob",
             &digest,
-            &headers,
+            &ResponseHeaders::bounded("blob", headers, 1024).unwrap(),
             1024,
         )
         .unwrap();
@@ -807,7 +879,7 @@ mod tests {
             ))]),
             "blob",
             &ContentDigest::parse(wrong_digest).unwrap(),
-            &HeaderMap::new(),
+            &ResponseHeaders::bounded("blob", HeaderMap::new(), 1024).unwrap(),
             1024,
         )
         .unwrap();
@@ -829,7 +901,7 @@ mod tests {
             ))]),
             "blob",
             &digest,
-            &headers,
+            &ResponseHeaders::bounded("blob", headers, 100).unwrap(),
             100,
         )
         .unwrap();
@@ -846,7 +918,7 @@ mod tests {
             ))]),
             "blob",
             &digest,
-            &HeaderMap::new(),
+            &ResponseHeaders::bounded("blob", HeaderMap::new(), 3).unwrap(),
             3,
         )
         .unwrap();

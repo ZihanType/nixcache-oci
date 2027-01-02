@@ -23,10 +23,10 @@ use reqwest::{Body, Client, redirect::Policy};
 
 use crate::{
     ContentDigest, GhcrConfig, MetadataCacheStats, OciClient, OciError, OciTransport,
-    RegistryCredentials, TransportError, check_content_length, collect_limited,
+    RegistryCredentials, TransportError, collect_limited,
     metadata_cache::{MetadataDiskCache, RequestKind},
     operations::Operations,
-    transport::retry_trace,
+    transport::{ResponseHeaders, retry_trace},
     upload_journal::UploadJournal,
 };
 
@@ -138,7 +138,7 @@ impl ReqwestTransport {
         url: &str,
         headers: HeaderMap,
         limit: Option<u64>,
-    ) -> Result<(StatusCode, HeaderMap, Bytes), TransportError> {
+    ) -> Result<(StatusCode, ResponseHeaders, Bytes), TransportError> {
         let mut attempt = 0u64;
         loop {
             if let Some(budget) = &self.budget
@@ -185,7 +185,7 @@ impl ReqwestTransport {
         url: &str,
         headers: HeaderMap,
         limit: Option<u64>,
-    ) -> Result<(StatusCode, HeaderMap, Bytes), TransportError> {
+    ) -> Result<(StatusCode, ResponseHeaders, Bytes), TransportError> {
         let request = if limit.is_some() {
             self.client.get(url)
         } else {
@@ -199,9 +199,13 @@ impl ReqwestTransport {
         let status = resp.status();
         let headers = resp.headers().clone();
         let Some(max_bytes) = limit else {
-            return Ok((status, headers, Bytes::new()));
+            return Ok((
+                status,
+                ResponseHeaders::bounded(url, headers, u64::MAX).attach()?,
+                Bytes::new(),
+            ));
         };
-        check_content_length(url, &headers, max_bytes).attach()?;
+        let headers = ResponseHeaders::bounded(url, headers, max_bytes).attach()?;
         let body = resp
             .bytes_stream()
             .map(|result| result.map_err(|error| map_reqwest_error(error)));
@@ -342,7 +346,7 @@ impl OciTransport for ReqwestTransport {
         &self,
         url: &str,
         headers: HeaderMap,
-    ) -> Result<(StatusCode, HeaderMap), TransportError> {
+    ) -> Result<(StatusCode, ResponseHeaders), TransportError> {
         self.observe_request(RequestKind::Head);
         let (status, headers, _) = self.bounded_read(url, headers, None).await.attach()?;
         Ok((status, headers))
@@ -353,7 +357,7 @@ impl OciTransport for ReqwestTransport {
         url: &str,
         headers: HeaderMap,
         max_bytes: u64,
-    ) -> Result<(StatusCode, HeaderMap, Bytes), TransportError> {
+    ) -> Result<(StatusCode, ResponseHeaders, Bytes), TransportError> {
         self.observe_request(RequestKind::Get);
         self.bounded_read(url, headers, Some(max_bytes))
             .await
@@ -365,7 +369,7 @@ impl OciTransport for ReqwestTransport {
         url: &str,
         headers: HeaderMap,
         max_bytes: u64,
-    ) -> Result<(StatusCode, HeaderMap, Self::BodyStream), TransportError> {
+    ) -> Result<(StatusCode, ResponseHeaders, Self::BodyStream), TransportError> {
         self.observe_request(RequestKind::Get);
         let resp = self
             .operations
@@ -374,7 +378,7 @@ impl OciTransport for ReqwestTransport {
             .map_err(|error| map_reqwest_error(error))?;
         let status = resp.status();
         let headers = resp.headers().clone();
-        check_content_length(url, &headers, max_bytes).attach()?;
+        let headers = ResponseHeaders::bounded(url, headers, max_bytes).attach()?;
         let stream: BoxStream<'static, Result<Bytes, TransportError>> = Box::pin(
             resp.bytes_stream()
                 .map(|res| res.map_err(|error| map_reqwest_error(error))),

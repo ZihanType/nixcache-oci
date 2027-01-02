@@ -17,7 +17,7 @@ use tokio::sync::Notify;
 use crate::{
     ContentDigest,
     error::TransportError,
-    transport::{OciTransport, check_content_length, collect_limited},
+    transport::{OciTransport, ResponseHeaders, collect_limited},
 };
 
 /// `None` 表示模拟请求没有可提取的摘要参数，由测试路由裁定响应。
@@ -151,7 +151,7 @@ impl OciTransport for MockRouterTransport {
         &self,
         url: &str,
         _headers: HeaderMap,
-    ) -> Result<(StatusCode, HeaderMap), TransportError> {
+    ) -> Result<(StatusCode, ResponseHeaders), TransportError> {
         self.record_request("HEAD", url);
         let path = url.split_once('?').map(|(p, _)| p).unwrap_or(url);
         let mut found = None;
@@ -163,8 +163,11 @@ impl OciTransport for MockRouterTransport {
                 true
             }
         });
-        if let Some(res) = found {
-            return Ok(res);
+        if let Some((status, raw)) = found {
+            return Ok((
+                status,
+                ResponseHeaders::bounded(url, raw, u64::MAX).attach()?,
+            ));
         }
 
         if let Some((_, digest)) = path.rsplit_once("/blobs/")
@@ -172,7 +175,10 @@ impl OciTransport for MockRouterTransport {
         {
             let mut headers = HeaderMap::new();
             headers.insert("Content-Length", HeaderValue::from(entry.get().len()));
-            return Ok((StatusCode::OK, headers));
+            return Ok((
+                StatusCode::OK,
+                ResponseHeaders::bounded(url, headers, u64::MAX).attach()?,
+            ));
         }
 
         if let Some((_, tag)) = path.rsplit_once("/manifests/")
@@ -183,10 +189,16 @@ impl OciTransport for MockRouterTransport {
             if let Ok(val) = HeaderValue::from_str(digest) {
                 headers.insert("Docker-Content-Digest", val);
             }
-            return Ok((StatusCode::OK, headers));
+            return Ok((
+                StatusCode::OK,
+                ResponseHeaders::bounded(url, headers, u64::MAX).attach()?,
+            ));
         }
 
-        Ok((StatusCode::NOT_FOUND, HeaderMap::new()))
+        Ok((
+            StatusCode::NOT_FOUND,
+            ResponseHeaders::bounded(url, HeaderMap::new(), u64::MAX).attach()?,
+        ))
     }
 
     async fn get(
@@ -194,15 +206,23 @@ impl OciTransport for MockRouterTransport {
         url: &str,
         _headers: HeaderMap,
         max_bytes: u64,
-    ) -> Result<(StatusCode, HeaderMap, Bytes), TransportError> {
+    ) -> Result<(StatusCode, ResponseHeaders, Bytes), TransportError> {
         self.record_request("GET", url);
         if url.contains("/manifests/")
             && let Some(response) = self.manifest_responses.pop()
         {
-            return Ok((response.status, response.headers, response.body));
+            return Ok((
+                response.status,
+                ResponseHeaders::bounded(url, response.headers, max_bytes).attach()?,
+                response.body,
+            ));
         }
         if let Some(response) = self.get_responses.pop() {
-            return Ok((response.status, response.headers, response.body));
+            return Ok((
+                response.status,
+                ResponseHeaders::bounded(url, response.headers, max_bytes).attach()?,
+                response.body,
+            ));
         }
         let path = url.split_once('?').map(|(p, _)| p).unwrap_or(url);
 
@@ -234,7 +254,7 @@ impl OciTransport for MockRouterTransport {
                 )
                 .await
                 .attach()?;
-                check_content_length(url, &headers, max_bytes).attach()?;
+                let headers = ResponseHeaders::bounded(url, headers, max_bytes).attach()?;
                 return Ok((status, headers, body));
             }
         }
@@ -250,7 +270,7 @@ impl OciTransport for MockRouterTransport {
         });
         if let Some(res) = found {
             let (status, headers, body) = res;
-            check_content_length(url, &headers, max_bytes).attach()?;
+            let headers = ResponseHeaders::bounded(url, headers, max_bytes).attach()?;
             let body = collect_limited(
                 url,
                 max_bytes,
@@ -272,7 +292,7 @@ impl OciTransport for MockRouterTransport {
         });
         if let Some(res) = found {
             let (status, headers, body) = res;
-            check_content_length(url, &headers, max_bytes).attach()?;
+            let headers = ResponseHeaders::bounded(url, headers, max_bytes).attach()?;
             let body = collect_limited(
                 url,
                 max_bytes,
@@ -294,7 +314,11 @@ impl OciTransport for MockRouterTransport {
             )
             .await
             .attach()?;
-            return Ok((StatusCode::OK, HeaderMap::new(), body));
+            return Ok((
+                StatusCode::OK,
+                ResponseHeaders::bounded(url, HeaderMap::new(), max_bytes).attach()?,
+                body,
+            ));
         }
 
         if let Some((_, tag)) = path.rsplit_once("/manifests/")
@@ -312,7 +336,11 @@ impl OciTransport for MockRouterTransport {
             )
             .await
             .attach()?;
-            return Ok((StatusCode::OK, headers, body));
+            return Ok((
+                StatusCode::OK,
+                ResponseHeaders::bounded(url, headers, max_bytes).attach()?,
+                body,
+            ));
         }
 
         if path.ends_with("/tags/list") {
@@ -342,10 +370,18 @@ impl OciTransport for MockRouterTransport {
             )
             .await
             .attach()?;
-            return Ok((StatusCode::OK, HeaderMap::new(), body));
+            return Ok((
+                StatusCode::OK,
+                ResponseHeaders::bounded(url, HeaderMap::new(), max_bytes).attach()?,
+                body,
+            ));
         }
 
-        Ok((StatusCode::NOT_FOUND, HeaderMap::new(), Bytes::new()))
+        Ok((
+            StatusCode::NOT_FOUND,
+            ResponseHeaders::bounded(url, HeaderMap::new(), max_bytes).attach()?,
+            Bytes::new(),
+        ))
     }
 
     async fn stream(
@@ -353,7 +389,7 @@ impl OciTransport for MockRouterTransport {
         url: &str,
         headers: HeaderMap,
         max_bytes: u64,
-    ) -> Result<(StatusCode, HeaderMap, Self::BodyStream), TransportError> {
+    ) -> Result<(StatusCode, ResponseHeaders, Self::BodyStream), TransportError> {
         let (status, headers, bytes) = self.get(url, headers, max_bytes).await.attach()?;
         let stream: Self::BodyStream =
             Box::pin(futures_util::stream::once(async move { Ok(bytes) }));

@@ -20,7 +20,7 @@ use axum::{
     extract::{Path, State},
     http::{
         HeaderMap, HeaderValue, StatusCode,
-        header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_TYPE},
+        header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE},
     },
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -31,7 +31,7 @@ use nixcache_core::{Repository, StoreHash, lookup::NarRequest};
 use nixcache_ghcr::{
     ContentDigest, OciClient, OciError, ReqwestTransport,
     error::transport_error,
-    range::{range_headers, validate_partial},
+    range::{ResponseSpan, range_headers, validate_partial},
 };
 use reqwest::{Client, Response as UpstreamResponse};
 use serde::{Deserialize, Serialize};
@@ -343,7 +343,7 @@ async fn serve_narinfo(
 }
 
 fn copy_validators(source: &HeaderMap, dest: &mut HeaderMap) {
-    for name in ["content-range", "etag", "last-modified"] {
+    for name in ["etag", "last-modified"] {
         if let Some(value) = source.get(name) {
             dest.insert(name, value.clone());
         }
@@ -520,7 +520,8 @@ async fn serve_nar(
             .await
             .attach()
         {
-            Ok(resp) if resp.status.is_success() => {
+            Ok(resp) => {
+                let status = resp.status();
                 runtime_debug!("开始下载私有归档");
                 state.index.set_remote_status(true, None);
                 let content_len = resp.content_length();
@@ -537,12 +538,15 @@ async fn serve_nar(
                     headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
                 }
 
-                copy_validators(&resp.headers, &mut headers);
-                let stream = resp.stream.inspect_err(failed).inspect_ok(move |b| {
+                copy_validators(resp.headers(), &mut headers);
+                if let ResponseSpan::Partial(range) = resp.span() {
+                    headers.insert(CONTENT_RANGE, range.content_range());
+                }
+                let stream = resp.into_stream().inspect_err(failed).inspect_ok(move |b| {
                     traffic.observe(widen(b.len()));
                 });
                 let body = monitored_body(health.as_ref(), stream, ProxyIndexError::from_read);
-                return observe((resp.status, headers, body).into_response());
+                return observe((status, headers, body).into_response());
             }
             Err(missing @ OciError::BlobNotFound { .. }) => {
                 return match state.index.confirm_missing(&archive).await.attach() {
@@ -569,20 +573,6 @@ async fn serve_nar(
                 state
                     .index
                     .set_remote_status(false, Some("无法读取 GHCR 归档".into()));
-            }
-            Ok(resp) => {
-                if let Some(Extension(health)) = &health {
-                    health.remember(
-                        Phase::Read,
-                        Reason::Registry {
-                            status: resp.status,
-                        },
-                    );
-                }
-                state.index.set_remote_status(
-                    false,
-                    Some(format!("无法读取 GHCR 归档，HTTP {}", resp.status)),
-                );
             }
         }
         return StatusCode::BAD_GATEWAY.into_response();
@@ -618,6 +608,7 @@ async fn serve_nar(
             Ok(resp) if matches!(resp.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) => {
                 runtime_debug!("开始从上游下载归档");
                 let status = resp.status();
+                let mut headers = HeaderMap::new();
                 let content_len = if status == StatusCode::PARTIAL_CONTENT {
                     let range = match validate_partial(&request, resp.headers()).attach() {
                         Ok(range) => range,
@@ -632,11 +623,11 @@ async fn serve_nar(
                             );
                         }
                     };
+                    headers.insert(CONTENT_RANGE, range.content_range());
                     Some(range.length())
                 } else {
                     resp.content_length()
                 };
-                let mut headers = HeaderMap::new();
                 headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
                 if let Ok(val) = HeaderValue::from_str(content_type_str) {
                     headers.insert(CONTENT_TYPE, val);
@@ -664,6 +655,10 @@ async fn serve_nar(
             Ok(resp) if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE => {
                 let mut headers = HeaderMap::new();
                 copy_validators(resp.headers(), &mut headers);
+                // 416 仅说明请求窗口不可用，保留上游的实际总长提示。
+                if let Some(value) = resp.headers().get(CONTENT_RANGE) {
+                    headers.insert(CONTENT_RANGE, value.clone());
+                }
                 return (resp.status(), headers).into_response();
             }
             Ok(resp) => {
@@ -825,6 +820,48 @@ mod tests {
         assert!(passthrough(reserved.to_owned(), false).is_err());
         assert_eq!(passthrough(reserved.to_owned(), true).unwrap(), reserved);
         assert!(passthrough("URL: nar/a.nar\nURL: nar/b.nar\n".to_owned(), false).is_err());
+    }
+
+    #[tokio::test]
+    async fn range_header_matches_the_body_delivered_to_the_client() {
+        for (status, raw, body, expected) in [
+            (200, "bytes 0-2/6", "abcdef", None),
+            (206, "bytes 000-002/006", "abc", Some("bytes 0-2/6")),
+            (416, "bytes */6", "", Some("bytes */6")),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/nar/test.nar.xz"))
+                .and(header("range", "bytes=0-2"))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .insert_header("content-range", raw)
+                        .insert_header("etag", "\"cache\"")
+                        .set_body_string(body),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let request = Request::builder()
+                .uri("/nar/test.nar.xz")
+                .header("range", "bytes=0-2")
+                .body(Body::empty())
+                .unwrap();
+            let response = plain_router(server.uri()).oneshot(request).await.unwrap();
+            assert_eq!(response.status().as_u16(), status);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .map(|v| v.to_str().unwrap()),
+                expected
+            );
+            assert_eq!(response.headers()["etag"], "\"cache\"");
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                body
+            );
+        }
     }
 
     #[tokio::test]

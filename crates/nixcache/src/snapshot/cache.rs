@@ -206,16 +206,16 @@ async fn private_body(
         .stream(&ContentDigest::from(&digest))
         .await
         .map_err(|e| cache.failed(&digest, &e))?;
-    if response.status != StatusCode::OK {
+    if response.status() != StatusCode::OK {
         return Err(cache.failed(
             &digest,
             &oci_error::BlobDownloadFailed2 {
-                status: response.status,
+                status: response.status(),
             }
             .build(),
         ));
     }
-    Ok(response.stream.inspect(move |part| match part {
+    Ok(response.into_stream().inspect(move |part| match part {
         Ok(chunk) => {
             cache.record_bytes(widen(chunk.len()));
         }

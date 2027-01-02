@@ -20,7 +20,8 @@ use nixcache_core::{
     signature::nix32, widen,
 };
 use nixcache_ghcr::{
-    ContentDigest, OciClient, OciError, ReqwestTransport, range::validate_partial,
+    ContentDigest, OciClient, OciError, ReqwestTransport,
+    range::{ResponseSpan, validate_partial},
 };
 use reqwest::Client;
 use ring::digest::{Context, SHA256};
@@ -223,11 +224,9 @@ impl Source {
                     Err(error) => return Err(error.context(part_error::PrivateRequest2)),
                 };
                 collect(
-                    response.status,
-                    &request,
-                    &response.headers,
+                    response.span(),
                     response
-                        .stream
+                        .into_stream()
                         .map_err(|source| source.context(part_error::PrivateBody2)),
                     total,
                 )
@@ -241,11 +240,10 @@ impl Source {
                     .send()
                     .await
                     .map_err(|error| error.without_url().context(part_error::OfficialRequest2))?;
-                let headers = response.headers().clone();
+                let span =
+                    official_span(response.status(), &request, response.headers()).attach()?;
                 collect(
-                    response.status(),
-                    &request,
-                    &headers,
+                    span,
                     response
                         .bytes_stream()
                         .map_err(|error| error.without_url().context(part_error::OfficialBody2)),
@@ -258,19 +256,28 @@ impl Source {
     }
 }
 
-async fn collect(
+fn official_span(
     status: StatusCode,
     request: &HeaderMap,
     headers: &HeaderMap,
+) -> Result<ResponseSpan, PartError> {
+    match status {
+        StatusCode::OK => Ok(ResponseSpan::Full),
+        StatusCode::PARTIAL_CONTENT => validate_partial(request, headers)
+            .map(ResponseSpan::Partial)
+            .context(part_error::PartialHeaders2),
+        other => part_error::Status2 { status: other }.fail(),
+    }
+}
+
+async fn collect(
+    span: ResponseSpan,
     mut stream: impl Stream<Item = Result<Bytes, PartError>> + Unpin + Send + 'static,
     total: u64,
 ) -> Result<Payload, PartError> {
-    match status {
-        StatusCode::OK => return Ok(Payload::Full(stream.boxed())),
-        StatusCode::PARTIAL_CONTENT => {}
-        other => return part_error::Status2 { status: other }.fail(),
-    }
-    let range = validate_partial(request, headers).context(part_error::PartialHeaders2)?;
+    let ResponseSpan::Partial(range) = span else {
+        return Ok(Payload::Full(stream.boxed()));
+    };
     let actual = range.total();
     let len = range.length();
     if let Some(mismatch) = LengthMismatch::between(total, actual) {
@@ -1170,7 +1177,11 @@ mod tests {
         headers.insert(CONTENT_RANGE, range.parse().unwrap());
         headers.insert("content-length", "3".parse().unwrap());
         let stream = stream::iter([Ok(Bytes::from_static(data))]);
-        match collect(StatusCode::PARTIAL_CONTENT, &req, &headers, stream, 3).await {
+        let span = match official_span(StatusCode::PARTIAL_CONTENT, &req, &headers) {
+            Ok(span) => span,
+            Err(e) => return e,
+        };
+        match collect(span, stream, 3).await {
             Err(error) => error,
             Ok(_) => panic!("接受了无效分段"),
         }

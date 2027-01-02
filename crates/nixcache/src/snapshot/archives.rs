@@ -263,12 +263,14 @@ impl Archive {
             .stream(&ContentDigest::from(digest))
             .await
             .context(builder_error::Oci2)?;
-        if response.status.as_u16() != 200 {
+        if response.status().as_u16() != 200 {
             return Err(archive_error::Truncated2
                 .build()
                 .context(builder_error::Archive2));
         }
-        self.verify_stream(response.stream, bytes).await.attach()?;
+        self.verify_stream(response.into_stream(), bytes)
+            .await
+            .attach()?;
         runtime_debug!("归档下载和校验完成，压缩大小 {} 字节", self.compressed);
         Ok(())
     }

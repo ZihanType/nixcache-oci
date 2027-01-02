@@ -1,13 +1,13 @@
-use crate::error::oci_error;
-// 只转发单段范围和相关的条件请求头。认证头由注册表客户端重新生成。
-use crate::error::descriptor_error;
-use crate::{OciError, parse_content_length};
 use error2::prelude::*;
 use http::{
-    HeaderMap,
+    HeaderMap, HeaderValue, StatusCode,
     header::{CONTENT_RANGE, HeaderName, IF_RANGE, RANGE, ToStrError},
 };
 use std::num::ParseIntError;
+
+// 只转发单段范围和相关的条件请求头。认证头由注册表客户端重新生成。
+use crate::error::descriptor_error;
+use crate::{OciError, error::oci_error, transport::ResponseHeaders};
 
 pub fn range_headers(request: &HeaderMap) -> HeaderMap {
     let mut headers = HeaderMap::new();
@@ -74,12 +74,36 @@ pub enum RangeError {
 
 #[derive(Debug, Clone, Copy)]
 #[must_use]
+pub enum ResponseSpan {
+    Full,
+    Partial(PartialRange),
+}
+
+impl ResponseSpan {
+    pub fn status(self) -> StatusCode {
+        match self {
+            Self::Full => StatusCode::OK,
+            Self::Partial(_) => StatusCode::PARTIAL_CONTENT,
+        }
+    }
+}
+
+#[must_use]
+#[derive(Debug, Clone, Copy)]
 pub struct PartialRange {
+    start: u64,
+    end: u64,
     total: u64,
     length: u64,
 }
 
 impl PartialRange {
+    pub fn content_range(self) -> HeaderValue {
+        format!("bytes {}-{}/{}", self.start, self.end, self.total)
+            .parse()
+            .expect("十进制范围只含合法的 HTTP 头字符")
+    }
+
     pub fn total(&self) -> u64 {
         self.total
     }
@@ -141,49 +165,65 @@ pub fn validate_partial(
     request: &HeaderMap,
     response: &HeaderMap,
 ) -> Result<PartialRange, OciError> {
-    let (start, end, total) = response_span(response)
-        .context(range_error::Response2)
-        .context(descriptor_error::Range2)
-        .context(oci_error::InvalidDescriptor2)?;
-    if start > end || end >= total {
-        return Err(range_error::Bounds2 { start, end, total }
+    let parsed = ResponseHeaders::bounded("Content-Range", response.clone(), u64::MAX)
+        .context(oci_error::Transport2)?;
+    PartialRange::from_response(request, &parsed).attach()
+}
+
+impl PartialRange {
+    pub(crate) fn from_response(
+        request: &HeaderMap,
+        response: &ResponseHeaders,
+    ) -> Result<Self, OciError> {
+        let (start, end, total) = response_span(response)
+            .context(range_error::Response2)
+            .context(descriptor_error::Range2)
+            .context(oci_error::InvalidDescriptor2)?;
+        if start > end || end >= total {
+            return Err(range_error::Bounds2 { start, end, total }
+                .build()
+                .context(descriptor_error::Range2)
+                .context(oci_error::InvalidDescriptor2));
+        }
+        // end < total，因此 total 非零且 length 不会溢出。
+        let length = end
+            .checked_sub(start)
+            .and_then(|span| span.checked_add(1))
+            .context(range_error::Bounds2 { start, end, total })
+            .context(descriptor_error::Range2)
+            .context(oci_error::InvalidDescriptor2)?;
+        let actual = response.content_length();
+        if actual != Some(length) {
+            return Err(range_error::Length2 {
+                expected: length,
+                actual,
+            }
             .build()
             .context(descriptor_error::Range2)
             .context(oci_error::InvalidDescriptor2));
-    }
-    // end < total，因此 total 非零且 length 不会溢出。
-    let length = end
-        .checked_sub(start)
-        .and_then(|span| span.checked_add(1))
-        .context(range_error::Bounds2 { start, end, total })
-        .context(descriptor_error::Range2)
-        .context(oci_error::InvalidDescriptor2)?;
-    let actual = parse_content_length(response).context(oci_error::Transport2)?;
-    if actual != Some(length) {
-        return Err(range_error::Length2 {
-            expected: length,
-            actual,
         }
-        .build()
-        .context(descriptor_error::Range2)
-        .context(oci_error::InvalidDescriptor2));
-    }
-    let (expected_start, expected_end) = requested_span(request, total)
-        .context(range_error::Request2)
-        .context(descriptor_error::Range2)
-        .context(oci_error::InvalidDescriptor2)?;
-    if (start, end) != (expected_start, expected_end) {
-        return Err(range_error::Window2 {
-            expected_start,
-            expected_end,
+        let (expected_start, expected_end) = requested_span(request, total)
+            .context(range_error::Request2)
+            .context(descriptor_error::Range2)
+            .context(oci_error::InvalidDescriptor2)?;
+        if (start, end) != (expected_start, expected_end) {
+            return Err(range_error::Window2 {
+                expected_start,
+                expected_end,
+                start,
+                end,
+            }
+            .build()
+            .context(descriptor_error::Range2)
+            .context(oci_error::InvalidDescriptor2));
+        }
+        Ok(Self {
             start,
             end,
-        }
-        .build()
-        .context(descriptor_error::Range2)
-        .context(oci_error::InvalidDescriptor2));
+            total,
+            length,
+        })
     }
-    Ok(PartialRange { total, length })
 }
 
 #[cfg(test)]
