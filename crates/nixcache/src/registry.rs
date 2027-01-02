@@ -211,9 +211,11 @@ impl Access<Rebuild> {
             self.0.create_index(Permit, index).await.attach()
         }
     }
+}
 
-    pub(crate) async fn resume(&self, _proof: ProbePassed) -> Result<(), OciError> {
-        self.0.resume(Permit).await.attach()
+impl ProbePassed<'_> {
+    pub(crate) async fn resume(self) -> Result<(), OciError> {
+        self.writer().0.resume(Permit).await.attach()
     }
 }
 

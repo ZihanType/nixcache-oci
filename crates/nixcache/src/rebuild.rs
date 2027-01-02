@@ -53,7 +53,13 @@ impl<'a> RebuiltIndex<'a> {
 }
 
 #[must_use]
-pub(crate) struct ProbePassed(());
+pub(crate) struct ProbePassed<'a>(&'a Access<Rebuild>);
+
+impl<'a> ProbePassed<'a> {
+    pub(crate) fn writer(self) -> &'a Access<Rebuild> {
+        self.0
+    }
+}
 
 pub(crate) async fn run(oci: Access<Rebuild>, ctx: &Inputs) -> Result<(), BuilderError> {
     // 注册表错误可能包含私有路径、URL 和清单摘要，CI 只显示阶段和计数。
@@ -392,10 +398,10 @@ async fn verify_probe(oci: &Registry, recovered: &Production) -> Result<(), Buil
     Ok(())
 }
 
-async fn verify_current(
-    oci: &Registry,
+async fn verify_current<'a>(
+    oci: &'a Access<Rebuild>,
     recovered: &Production,
-) -> Result<ProbePassed, BuilderError> {
+) -> Result<ProbePassed<'a>, BuilderError> {
     verify_probe(oci, recovered).await.attach()?;
     if oci
         .manifests()
@@ -408,7 +414,7 @@ async fn verify_current(
             .build()
             .context(builder_error::Rebuild2));
     }
-    Ok(ProbePassed(()))
+    Ok(ProbePassed(oci))
 }
 
 async fn rebuild(oci: &Access<Rebuild>, ctx: &Inputs) -> Result<(), BuilderError> {
@@ -489,7 +495,7 @@ async fn rebuild(oci: &Access<Rebuild>, ctx: &Inputs) -> Result<(), BuilderError
             Ok(_) => read,
         })?;
     let verified = verify_current(oci, &recovered).await.attach()?;
-    oci.resume(verified).await.context(builder_error::Oci2)?;
+    verified.resume().await.context(builder_error::Oci2)?;
 
     report.official = recovered.ledger.official.len();
     report.unresolved = recovered.ledger.unresolved.len();

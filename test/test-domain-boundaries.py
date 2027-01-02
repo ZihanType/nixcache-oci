@@ -35,7 +35,8 @@ CASES = [
     ("E0308", "fn unverified(c: &Access<Upload>, e: IndexEntry) { c.verify_local(e); }"),
     ("E0599", "fn cross_role(body: VerifiedBody<'_, Repair>, k: &PathSigner) { body.publish_path(k); }"),
     ("E0382", "fn cross_path(body: VerifiedBody<'_, Upload>, k: &PathSigner) { body.publish_path(k); body.publish_path(k); }"),
-    ("E0308", "fn untested(c: &Access<Rebuild>) { c.resume(()); }"),
+    ("E0599", "fn untested(c: &Access<Rebuild>) { c.resume(); }"),
+    ("E0599", "fn switch_client(c: &Access<Rebuild>, proof: &ProbePassed<'_>) { c.resume(proof); }"),
     ("E0308", "fn raw_repository<L: IndexValidationLimits>(root: &CacheIndexRoot, l: &L) { root.validate_for(\"Team/Cache\", \"ghcr.io\", l).unwrap(); }"),
     ("E0599", "fn expire_draft(draft: &UploadLedgerDraft) { draft.expired_hashes(); }"),
     ("E0423", "fn forge_ticket() -> Ticket<Gc> { Ticket(PhantomData) }"),
@@ -50,7 +51,7 @@ use nixcache_ghcr::{DeletionConfirmation,roles::{Gc,Repair,Publish,Upload,Init,R
 use nixcache_core::{IndexEntry, PublicKey,NarDigest};
 use nixcache_core::{Pattern, EmptyPattern, json::from_str};
 use nixcache_ghcr::{OciClient, ReqwestTransport, PreparedIndex, VersionId};
-use crate::{report::Basis, snapshot::Snapshot};
+use crate::{report::Basis, snapshot::Snapshot, rebuild::ProbePassed};
 use nixcache_core::{UploadLedgerDraft, CacheIndexRoot, IndexValidationLimits};
 use crate::{artifact, production::{self, Prepared}, receipt::Submission, round::Plan};
 type Client = OciClient<ReqwestTransport>;
