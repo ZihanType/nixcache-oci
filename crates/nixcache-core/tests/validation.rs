@@ -225,24 +225,39 @@ fn ledger_validation_applies_to_raw_input() {
     assert!(draft.finish().is_err());
 }
 
+use nixcache_core::{IndexValidationLimits, LimitTarget};
+
+struct Limits;
+
+impl IndexValidationLimits for Limits {
+    fn max_shard_entries(&self) -> u64 {
+        1
+    }
+    fn max_uncompressed_bytes(&self) -> u64 {
+        128
+    }
+    fn max_nar_size(&self) -> u64 {
+        10
+    }
+}
+
+#[test]
+fn root_target_uses_the_canonical_repository() {
+    use nixcache_core::CacheIndexRoot;
+
+    let root = CacheIndexRoot::new("Team/Cache", "ghcr.io").unwrap();
+    for name in ["Team/Cache", "team/cache"] {
+        root.validate_for(&name.parse().unwrap(), "ghcr.io", &Limits)
+            .unwrap();
+    }
+    assert!(
+        root.validate_for(&"team/other".parse().unwrap(), "ghcr.io", &Limits)
+            .is_err()
+    );
+}
+
 #[test]
 fn independent_validation_errors_keep_all_paths_and_limits() {
-    use nixcache_core::{IndexValidationLimits, LimitTarget};
-
-    struct Limits;
-
-    impl IndexValidationLimits for Limits {
-        fn max_shard_entries(&self) -> u64 {
-            1
-        }
-        fn max_uncompressed_bytes(&self) -> u64 {
-            128
-        }
-        fn max_nar_size(&self) -> u64 {
-            10
-        }
-    }
-
     let first = store_hash();
     let second = StoreHash::parse("s66mzxpvicwk07gjbjfw9izjfa797vsa").unwrap();
     let id = first.shard_id();

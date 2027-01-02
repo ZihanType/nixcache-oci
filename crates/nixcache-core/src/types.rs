@@ -1159,12 +1159,12 @@ impl CacheIndexRoot {
 
     pub fn validate_for<L: IndexValidationLimits>(
         &self,
-        repo: &str,
+        repo: &Repository,
         registry: &str,
         limits: &L,
     ) -> Result<(), CoreError> {
         self.validate_structure().attach()?;
-        if self.repo != repo || self.registry != registry {
+        if &self.repo != repo || self.registry != registry {
             return Err(index_error::TargetMismatch2
                 .build()
                 .context(core_error::InvalidIndex2));
