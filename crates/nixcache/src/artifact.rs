@@ -337,7 +337,8 @@ impl Context {
         if self.purpose != Purpose::Receipt {
             return artifact_error::ReceiptOrigin2.fail();
         }
-        let submission: Submission = from_slice(bytes).context(artifact_error::ReceiptData2)?;
+        let view = ReceiptView::parse(bytes).context(artifact_error::ReceiptData2)?;
+        let submission = view.submission();
         let receipt = &submission.receipt;
         if Some(self.attempt) != submission.capture.attempt
             || self.input != submission.capture.input
@@ -348,7 +349,7 @@ impl Context {
         {
             return artifact_error::ReceiptContext2.fail();
         }
-        Ok(ReceiptView { bytes, submission })
+        Ok(view)
     }
 }
 
@@ -358,7 +359,22 @@ pub(crate) struct ReceiptView<'a> {
     submission: Submission,
 }
 
-impl ReceiptView<'_> {
+impl<'a> ReceiptView<'a> {
+    pub(crate) fn parse(bytes: &'a [u8]) -> result::Result<Self, JsonError> {
+        Ok(Self {
+            bytes,
+            submission: from_slice(bytes).attach()?,
+        })
+    }
+
+    pub(crate) fn submission(&self) -> &Submission {
+        &self.submission
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.bytes
+    }
+
     pub(crate) fn into_parts(self) -> Result<(String, Submission)> {
         Ok((
             String::from_utf8(self.bytes.to_vec()).context(artifact_error::Utf82)?,

@@ -8,12 +8,11 @@ use nixcache_core::{SystemArch, diagnostic, public_warning};
 use super::deliver;
 use crate::{
     BuilderError,
-    artifact::{Purpose, Run, deliver_as, write_new},
+    artifact::{Purpose, ReceiptView, Run, deliver_as, write_new},
     diagnostic::render,
     error::builder_error,
     inputs::Inputs,
     options::args::parsed_args,
-    receipt::Submission,
     stage::{append, receipt_start},
 };
 
@@ -116,9 +115,10 @@ impl CaptureOutput {
         &self,
         session: &Path,
         ctx: &Inputs,
-        submission: &Submission,
-        raw: &[u8],
+        view: &ReceiptView<'_>,
     ) -> Result<(), BuilderError> {
+        let submission = view.submission();
+        let raw = view.bytes();
         let (directory, result, summary, observe) = match self {
             Self::Local(path) => return write_new(path, raw).context(builder_error::Artifact2),
             Self::Workflow {
@@ -169,9 +169,7 @@ impl CaptureOutput {
             public_warning!("::warning::未能写入捕获摘要。");
             diagnostic!("捕获摘要失败，{}", render(&error));
         }
-        if observe
-            && let Err(error) = deliver(&run, directory, session, submission, raw, summary).attach()
-        {
+        if observe && let Err(error) = deliver(&run, directory, session, view, summary).attach() {
             public_warning!("::warning::平台观测或摘要交付失败，保留捕获结果。");
             diagnostic!("平台观测或摘要交付失败，{}", render(&error));
         }

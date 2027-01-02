@@ -85,6 +85,21 @@ fn draft(at: UtcDateTime) -> PlanDraft {
 }
 
 #[test]
+fn local_capture_writes_the_consumed_receipt_verbatim() {
+    use crate::sample::CaptureOutput;
+    use std::fs;
+    use tempfile::tempdir;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("receipt.json");
+    let view = ReceiptView::parse(RAW.as_bytes()).unwrap();
+    CaptureOutput::Local(path.clone())
+        .save(dir.path(), &inputs(), &view)
+        .unwrap();
+    assert_eq!(fs::read(path).unwrap(), RAW.as_bytes());
+}
+
+#[test]
 fn frozen_receipt_preserves_original_bytes_and_source() {
     let receipt = FrozenReceipt::parse(attempt(1), RAW.into()).unwrap();
     assert_eq!(receipt.digest.as_str(), DIGEST);

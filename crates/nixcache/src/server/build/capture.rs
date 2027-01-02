@@ -16,9 +16,7 @@ use futures_util::{
 };
 use nixcache_core::{
     BuildReceipt, NarDigest, PathOutcome, Repository, RunAttempt, RunId, StoreHash, StorePath,
-    SystemArch, Timestamp, cli_result, diagnostic,
-    error::core_error,
-    json::{JsonError, from_slice},
+    SystemArch, Timestamp, cli_result, diagnostic, error::core_error, json::JsonError,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
@@ -41,7 +39,7 @@ use super::{
     },
 };
 use crate::{
-    artifact::private_file,
+    artifact::{ReceiptView, private_file},
     diagnostic::messages,
     error::builder_error,
     inputs::Inputs,
@@ -52,7 +50,8 @@ use crate::{
         filter::NixPathInfoItem,
     },
     receipt::{
-        Capture, CaptureMode, Submission, content, has_private_signature, official_signature,
+        Capture, CaptureMode, ProbedCapture, Submission, content, has_private_signature,
+        official_signature,
     },
     sample::CaptureOutput,
     server::{
@@ -107,7 +106,8 @@ pub async fn capture(
     {
         1 => {
             let bytes = read(dir.join("receipt.json")).context(proxy_error::Io2)?;
-            let submission: Submission = from_slice(&bytes).context(proxy_error::Json2)?;
+            let view = ReceiptView::parse(&bytes).context(proxy_error::Json2)?;
+            let submission = view.submission();
             let receipt = &submission.receipt;
             let origin = &receipt.origin;
             if receipt.system != system
@@ -121,9 +121,7 @@ pub async fn capture(
                     .build()
                     .context(proxy_error::Build2));
             }
-            output
-                .save(dir, ctx, &submission, &bytes)
-                .context(proxy_error::Project2)
+            output.save(dir, ctx, &view).context(proxy_error::Project2)
         }
         2 => {
             save(&dir.join("empty"), b"empty\n").attach()?;
@@ -548,8 +546,13 @@ async fn reuse<'a>(
     Ok(states)
 }
 
+enum Reconcile<'a> {
+    ForReceipt(ProbedCapture<'a>),
+    Rejected(&'a [NixPathInfoItem]),
+}
+
 async fn reconcile_all(
-    capture: &Capture,
+    capture: Reconcile<'_>,
     selection: &Selection,
     uploader: &Uploader,
     summary: &mut Summary,
@@ -566,7 +569,10 @@ async fn reconcile_all(
     let start = Instant::now();
     // 受阻的已选输出仍能证明它实际引用了哪些同派生输出。归属和调度共用完整闭包，
     // 拒绝只限制可复用和可调度的路径，不能裁掉独立依赖的引用证据。
-    let paths = &capture.paths;
+    let paths = match &capture {
+        Reconcile::ForReceipt(scope) => scope.paths(),
+        Reconcile::Rejected(paths) => *paths,
+    };
     let mut order = Order::new(paths).context(proxy_error::Build2)?;
     let roles = paths
         .iter()
@@ -588,7 +594,9 @@ async fn reconcile_all(
     if conflict {
         blocked.extend(affected(paths, take(&mut summary.rejected_paths)));
         failure.blocked = Some(blocked.len());
-        blocked.extend(capture.probe.iter().cloned());
+        if let Reconcile::ForReceipt(scope) = capture {
+            blocked.insert(scope.probe().clone());
+        }
         states.retain(|path, _| !blocked.contains(path));
     }
     failure.stage = CaptureStage::Reconcile;
@@ -824,10 +832,7 @@ async fn complete(
         failure.followup = Some(CaptureStage::Closure);
         let paths = failure.closure(inputs, &uploader.failures).await.attach()?;
         let followup = reconcile_all(
-            &Capture {
-                paths,
-                ..Default::default()
-            },
+            Reconcile::Rejected(&paths),
             &selection,
             uploader,
             &mut summary,
@@ -919,11 +924,11 @@ async fn complete(
         );
         error.context(proxy_error::Project2)
     };
-    capture
-        .validate_probe()
+    let checked = capture
+        .with_probe()
         .map_err(|e| invalid(Stage::ValidateProbe, e))?;
     let states = reconcile_all(
-        &capture,
+        Reconcile::ForReceipt(checked),
         &selection,
         uploader,
         &mut summary,

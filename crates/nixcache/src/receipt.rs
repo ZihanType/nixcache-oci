@@ -303,12 +303,11 @@ impl Submission {
                 .build()
                 .context(builder_error::Receipt2));
         }
-        c.validate_probe().attach()?;
-        if let Some(probe) = &c.probe
-            && !c
-                .private
-                .get(probe.hash())
-                .is_some_and(|candidate| candidate.staged)
+        let checked = c.with_probe().attach()?;
+        if !c
+            .private
+            .get(checked.probe().hash())
+            .is_some_and(|candidate| candidate.staged)
         {
             return Err(receipt_error::ProbeCandidate2
                 .build()
@@ -318,21 +317,45 @@ impl Submission {
     }
 }
 
+/// 只有预备签发回执的捕获需要独立探针。被拒绝平台可继续处理其他路径。
+#[must_use]
+pub(crate) struct ProbedCapture<'a> {
+    paths: &'a [NixPathInfoItem],
+    probe: &'a StorePath,
+}
+
+impl<'a> ProbedCapture<'a> {
+    pub(crate) fn paths(&self) -> &'a [NixPathInfoItem] {
+        self.paths
+    }
+
+    pub(crate) fn probe(&self) -> &'a StorePath {
+        self.probe
+    }
+}
+
 impl Capture {
-    pub(crate) fn validate_probe(&self) -> Result<(), BuilderError> {
-        if let Some(probe) = &self.probe
-            && (self.roots.contains(probe)
-                || self.runtime.contains(probe)
-                || !self
-                    .paths
-                    .iter()
-                    .any(|item| &item.path == probe && item.references.is_empty()))
+    pub(crate) fn with_probe(&self) -> Result<ProbedCapture<'_>, BuilderError> {
+        let probe = self
+            .probe
+            .as_ref()
+            .context(receipt_error::Identity2)
+            .context(builder_error::Receipt2)?;
+        if self.roots.contains(probe)
+            || self.runtime.contains(probe)
+            || !self
+                .paths
+                .iter()
+                .any(|item| &item.path == probe && item.references.is_empty())
         {
             return Err(receipt_error::ProbeReferences2
                 .build()
                 .context(builder_error::Receipt2));
         }
-        Ok(())
+        Ok(ProbedCapture {
+            paths: &self.paths,
+            probe,
+        })
     }
 
     fn validate_closure(&self, gc_roots: &[StoreHash]) -> Result<(), BuilderError> {
@@ -559,12 +582,14 @@ mod tests {
             ..Default::default()
         };
         c.paths[0] = item(&root, vec![dep.clone()]);
-        c.validate_probe().unwrap();
+        assert_eq!(c.with_probe().unwrap().probe(), &probe);
+        c.probe = None;
+        assert!(c.with_probe().is_err());
         c.probe = Some(dep.clone());
-        assert!(c.validate_probe().is_err());
+        assert!(c.with_probe().is_err());
         c.probe = Some(probe.clone());
         c.paths[2] = item(&probe, vec![dep.clone()]);
-        assert!(c.validate_probe().is_err());
+        assert!(c.with_probe().is_err());
         c.paths[2] = item(&probe, vec![]);
         let roots = roots_from(&[root.clone(), dep.clone(), probe.clone()]);
         c.validate_closure(&roots).unwrap();

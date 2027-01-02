@@ -90,7 +90,7 @@ use self::inputs::{
 };
 use crate::{
     BuilderError,
-    artifact::{Purpose, Run, deliver_as},
+    artifact::{Purpose, ReceiptView, Run, deliver_as},
     error::builder_error,
     metrics::{during_build, metrics_error},
     receipt::Submission,
@@ -322,10 +322,10 @@ fn deliver(
     run: &Run<'_>,
     dir: &Path,
     session: &Path,
-    submission: &Submission,
-    raw: &[u8],
+    view: &ReceiptView<'_>,
     summary: &Path,
 ) -> Result<(), BuilderError> {
+    let submission = view.submission();
     let attempt = submission.receipt.origin.run_attempt;
     let initial: Option<Preparation> = observed(
         "构建前基线",
@@ -415,7 +415,7 @@ fn deliver(
     };
     let sample = Sample {
         system: submission.receipt.system,
-        receipt: ContentDigest::from_bytes(raw),
+        receipt: ContentDigest::from_bytes(view.bytes()),
         timing,
         performance,
         official_lookups: rec.map(|r| {
