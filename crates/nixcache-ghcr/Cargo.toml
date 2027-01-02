@@ -20,6 +20,7 @@ futures-util = { workspace = true, features = ["alloc"] }
 http = { workspace = true, features = ["std"] }
 reqwest = { workspace = true, features = ["rustls", "stream"] }
 tokio = { workspace = true, features = ["fs", "io-util", "sync", "time"] }
+url = { workspace = true, features = ["std"] }
 
 # Serialization
 serde = { workspace = true, features = ["derive", "std"] }

@@ -16,10 +16,10 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http::{HeaderMap, HeaderValue};
 use nixcache_core::{Repository, json::from_slice, timestamp};
-use reqwest::Url;
 use serde::{Deserialize, Deserializer};
-use sync::{ChallengeKey, FlightOutcome, FlightRegistry, Leader, Waiter};
+use sync::{FlightOutcome, FlightRegistry, Leader, Waiter};
 use time::UtcDateTime;
+use url::Url;
 
 use crate::{
     auth::{BearerChallenge, BearerToken, RegistryCredentials},
@@ -77,6 +77,47 @@ impl Clock for SystemClock {
     }
 }
 
+// 保留双权限的请求顺序，使每种质询的请求与缓存身份一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Action {
+    Pull,
+    Push,
+    PullPush,
+    PushPull,
+}
+
+impl Action {
+    fn scope(self, repo: &Repository) -> String {
+        let verb = match self {
+            Self::Pull => "pull",
+            Self::Push => "push",
+            Self::PullPush => "pull,push",
+            Self::PushPull => "push,pull",
+        };
+        format!("repository:{repo}/{PACKAGE_SUFFIX}:{verb}")
+    }
+}
+
+/// 已绑定注册表、目标仓库和客户端权限的质询，同时用作并发请求和缓存的键。
+#[must_use]
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ChallengeKey {
+    realm: Url,
+    service: String,
+    repo: Repository,
+    action: Action,
+}
+
+impl ChallengeKey {
+    fn token_url(&self) -> Url {
+        let mut url = self.realm.clone();
+        url.query_pairs_mut()
+            .append_pair("service", &self.service)
+            .append_pair("scope", &self.action.scope(&self.repo));
+        url
+    }
+}
+
 /// OCI 注册表鉴权令牌管理器。
 #[derive(Clone)]
 pub struct TokenManager {
@@ -129,13 +170,16 @@ impl TokenManager {
         &self.credentials
     }
 
-    pub(crate) fn default_scope(&self) -> String {
-        let action = if self.write_access {
-            "pull,push"
+    fn default_action(&self) -> Action {
+        if self.write_access {
+            Action::PullPush
         } else {
-            "pull"
-        };
-        format!("repository:{}/{PACKAGE_SUFFIX}:{action}", self.repo)
+            Action::Pull
+        }
+    }
+
+    pub(crate) fn default_scope(&self) -> String {
+        self.default_action().scope(&self.repo)
     }
 
     pub(crate) fn default_service(&self) -> &str {
@@ -153,11 +197,8 @@ impl TokenManager {
         transport: &T,
         challenge: &BearerChallenge,
     ) -> Result<BearerToken, OciError> {
-        self.validate_challenge(challenge).attach()?;
-        let key = self.challenge_key(challenge);
-        self.get_token_for_key(transport, challenge, key)
-            .await
-            .attach()
+        let key = self.bind(challenge).attach()?;
+        self.get_token_for_key(transport, key).await.attach()
     }
 
     /// 使当前 challenge 的 token 失效，并只获取新一代请求的 token。
@@ -166,66 +207,61 @@ impl TokenManager {
         transport: &T,
         challenge: &BearerChallenge,
     ) -> Result<BearerToken, OciError> {
-        self.validate_challenge(challenge).attach()?;
-        let key = self.challenge_key(challenge);
-        self.invalidate_challenge(challenge);
-        self.get_token_for_key(transport, challenge, key)
-            .await
-            .attach()
+        let key = self.bind(challenge).attach()?;
+        self.flights.invalidate(key.clone());
+        self.get_token_for_key(transport, key).await.attach()
     }
 
-    pub(crate) fn invalidate_challenge(&self, challenge: &BearerChallenge) {
-        let key = self.challenge_key(challenge);
-        self.flights.invalidate(key);
-    }
-
-    fn validate_challenge(&self, challenge: &BearerChallenge) -> Result<(), OciError> {
+    fn bind(&self, challenge: &BearerChallenge) -> Result<ChallengeKey, OciError> {
         let realm = challenge.realm().to_string();
         if !self.endpoint.same_origin(&realm) {
             return Err(challenge_error::ForeignRealm2
                 .build()
                 .context(oci_error::AuthChallengeInvalid2));
         }
-        // 只允许由本次质询确定权限，不能通过 realm 的查询参数再次指定 scope。
-        if Url::parse(&realm).map_or(true, |url| {
-            url.query_pairs().any(|(name, _)| {
-                name.eq_ignore_ascii_case("scope") || name.eq_ignore_ascii_case("service")
-            })
+        let realm = Url::parse(&realm)
+            .context(challenge_error::RealmUrl2)
+            .context(oci_error::AuthChallengeInvalid2)?;
+        // 已有查询不得另行指定服务或权限，检查时先解码参数名。
+        if realm.query_pairs().any(|(name, _)| {
+            name.eq_ignore_ascii_case("scope") || name.eq_ignore_ascii_case("service")
         }) {
             return Err(challenge_error::Scope2
                 .build()
                 .context(oci_error::AuthChallengeInvalid2));
         }
-        if let Some(scope) = challenge.scope() {
-            let target = format!("repository:{}/{PACKAGE_SUFFIX}:", self.repo);
-            let permitted = match scope.strip_prefix(&target) {
-                Some("pull") => true,
-                Some("push" | "pull,push" | "push,pull") => self.write_access,
-                _ => false,
-            };
-            if !permitted {
-                return Err(challenge_error::Scope2
-                    .build()
-                    .context(oci_error::AuthChallengeInvalid2));
+        let action = match challenge.scope() {
+            None => self.default_action(),
+            Some(scope) => {
+                let target = format!("repository:{}/{PACKAGE_SUFFIX}:", self.repo);
+                match scope.strip_prefix(&target) {
+                    Some("pull") => Action::Pull,
+                    Some("push") if self.write_access => Action::Push,
+                    Some("pull,push") if self.write_access => Action::PullPush,
+                    Some("push,pull") if self.write_access => Action::PushPull,
+                    _ => {
+                        return Err(challenge_error::Scope2
+                            .build()
+                            .context(oci_error::AuthChallengeInvalid2));
+                    }
+                }
             }
-        }
-        Ok(())
-    }
-
-    fn challenge_key(&self, challenge: &BearerChallenge) -> ChallengeKey {
-        let default_scope = self.default_scope();
-        let (realm, service, scope) = challenge.cache_key(self.default_service(), &default_scope);
-        ChallengeKey {
+        };
+        let service = challenge
+            .service()
+            .unwrap_or_else(|| self.default_service())
+            .to_owned();
+        Ok(ChallengeKey {
             realm,
             service,
-            scope,
-        }
+            repo: self.repo.clone(),
+            action,
+        })
     }
 
     async fn get_token_for_key<T: OciTransport>(
         &self,
         transport: &T,
-        challenge: &BearerChallenge,
         key: ChallengeKey,
     ) -> Result<BearerToken, OciError> {
         loop {
@@ -242,18 +278,14 @@ impl TokenManager {
                         return Ok(token);
                     }
 
-                    match self
-                        .fetch_token_network(transport, challenge)
-                        .await
-                        .attach()
-                    {
+                    match self.fetch_token_network(transport, &key).await.attach() {
                         Ok((token, ttl)) => {
                             let Some(expires_at) = self.clock.now().checked_add(ttl) else {
                                 leader.finish(FlightOutcome::Failed);
                                 return Err(token_response_error::Lifetime2
                                     .build()
                                     .context(token_error::InvalidResponse2 {
-                                        realm: challenge.realm().to_string(),
+                                        realm: key.realm.to_string(),
                                     })
                                     .context(oci_error::Token2));
                             };
@@ -289,7 +321,7 @@ impl TokenManager {
                     FlightOutcome::Succeeded | FlightOutcome::Cancelled => continue,
                     FlightOutcome::ExchangeFailed(status) => {
                         return Err(token_error::ExchangeFailed2 {
-                            realm: challenge.realm().to_string(),
+                            realm: key.realm.to_string(),
                             status,
                         }
                         .build()
@@ -334,9 +366,9 @@ impl TokenManager {
     async fn fetch_token_network<T: OciTransport>(
         &self,
         transport: &T,
-        challenge: &BearerChallenge,
+        key: &ChallengeKey,
     ) -> Result<(BearerToken, Duration), OciError> {
-        let token_url = challenge.token_url(self.default_service(), &self.default_scope());
+        let token_url = key.token_url();
         let mut headers = HeaderMap::new();
         if let Some(secret) = self.credentials.secret() {
             let username = self.credentials.username().unwrap_or("token");
@@ -352,12 +384,12 @@ impl TokenManager {
         }
 
         let (status, _response_headers, bytes) = transport
-            .get(&token_url, headers, MAX_TOKEN_RESPONSE_BYTES)
+            .get(token_url.as_str(), headers, MAX_TOKEN_RESPONSE_BYTES)
             .await
             .context(oci_error::Transport2)?;
         if !status.is_success() {
             return Err(token_error::ExchangeFailed2 {
-                realm: challenge.realm().to_string(),
+                realm: key.realm.to_string(),
                 status,
             }
             .build()
@@ -367,7 +399,7 @@ impl TokenManager {
         let invalid = |details: TokenResponseError| {
             details
                 .context(token_error::InvalidResponse2 {
-                    realm: challenge.realm().to_string(),
+                    realm: key.realm.to_string(),
                 })
                 .context(oci_error::Token2)
         };
@@ -842,7 +874,7 @@ mod tests {
                 )),
             });
             let (_, ttl) = manager
-                .fetch_token_network(&transport, &test_challenge())
+                .fetch_token_network(&transport, &manager.bind(&test_challenge()).unwrap())
                 .await
                 .unwrap();
             // 已过期的令牌最少保留 1 秒，其余最多保留 300 秒减去 30 秒提前失效窗口。
@@ -1001,6 +1033,37 @@ mod tests {
 
         assert_eq!(t_write.authorization(), "Bearer singleflight-jwt-token");
         assert_eq!(t_read.authorization(), "Bearer singleflight-jwt-token");
+    }
+
+    #[test]
+    fn request_and_cache_use_the_same_grant() {
+        let manager = TokenManager::new(
+            &RegistryEndpoint::parse("ghcr.io").unwrap(),
+            &"test/repo".parse().unwrap(),
+            RegistryCredentials::anonymous(),
+            true,
+        );
+        let challenge =
+            |scope| BearerChallenge::new("https://ghcr.io/token?x=1", None, scope).unwrap();
+        let key = manager.bind(&challenge(None)).unwrap();
+        assert!(
+            key == manager
+                .bind(&challenge(Some(manager.default_scope())))
+                .unwrap()
+        );
+        assert_eq!(
+            key.token_url().as_str(),
+            "https://ghcr.io/token?x=1&service=ghcr.io&scope=repository%3Atest%2Frepo%2Fnix-cache%3Apull%2Cpush"
+        );
+        let reversed = manager
+            .bind(&challenge(Some(
+                "repository:test/repo/nix-cache:push,pull".into(),
+            )))
+            .unwrap();
+        assert!(key != reversed);
+        assert!(reversed.token_url().as_str().ends_with("push%2Cpull"));
+        let bad = BearerChallenge::new("https://ghcr.io/token?%53CoPe=x", None, None).unwrap();
+        assert!(manager.bind(&bad).is_err());
     }
 
     #[test]

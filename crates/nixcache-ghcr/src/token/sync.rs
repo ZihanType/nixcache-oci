@@ -3,8 +3,9 @@
 //! 该模块只传播 flight 的完成状态。token 永远只从带有当前 generation
 //! 且未过期的 cache 读取，通知本身不保存也不携带 token。
 
+use super::ChallengeKey;
 use crate::BearerToken;
-use http::{StatusCode, Uri};
+use http::StatusCode;
 use std::{collections::HashMap, io::ErrorKind, time::Instant};
 
 #[cfg(not(nixcache_loom))]
@@ -16,13 +17,6 @@ use tokio::sync::Notify;
 use loom::sync::{Arc as SharedArc, Condvar, Mutex as StateMutex, MutexGuard};
 #[cfg(nixcache_loom)]
 use std::time::Duration;
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct ChallengeKey {
-    pub(super) realm: Uri,
-    pub(super) service: String,
-    pub(super) scope: String,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FlightOutcome {
@@ -370,7 +364,8 @@ impl LoomTestRegistry {
             key: ChallengeKey {
                 realm: "https://auth.example.test/token".parse().unwrap(),
                 service: "registry.example.test".to_string(),
-                scope: "repository:test/repo:pull".to_string(),
+                repo: "test/repo".parse().unwrap(),
+                action: super::Action::Pull,
             },
             base: Instant::now(),
             tick: SharedArc::new(StateMutex::new(0)),
@@ -449,18 +444,19 @@ mod tests {
 
     use super::{Acquire, BearerToken, CachedToken, ChallengeKey, FlightOutcome, FlightRegistry};
 
-    fn key(scope: &str) -> ChallengeKey {
+    fn key() -> ChallengeKey {
         ChallengeKey {
             realm: "https://auth.example.test/token".parse().unwrap(),
             service: "registry.example.test".to_string(),
-            scope: scope.to_string(),
+            repo: "test/repo".parse().unwrap(),
+            action: super::super::Action::Pull,
         }
     }
 
     #[test]
     fn stale_generation_cannot_overwrite_current_cache() {
         let registry = FlightRegistry::new();
-        let key = key("pull");
+        let key = key();
         let now = Instant::now();
         let leader = match registry.acquire(key.clone()) {
             Acquire::Leader(leader) => leader,
@@ -479,7 +475,7 @@ mod tests {
     #[test]
     fn expired_cache_is_a_miss() {
         let registry = FlightRegistry::new();
-        let key = key("pull");
+        let key = key();
         let now = Instant::now();
         let Acquire::Leader(leader) = registry.acquire(key.clone()) else {
             panic!("首次读取")
@@ -498,7 +494,7 @@ mod tests {
     #[test]
     fn guard_drop_does_not_remove_new_flight() {
         let registry = FlightRegistry::new();
-        let key = key("pull");
+        let key = key();
         let old = match registry.acquire(key.clone()) {
             Acquire::Leader(leader) => leader,
             Acquire::Waiter(_) => panic!("first caller must be leader"),

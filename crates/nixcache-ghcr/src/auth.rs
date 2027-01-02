@@ -167,30 +167,6 @@ impl BearerChallenge {
             scope,
         })
     }
-
-    pub fn cache_key(&self, default_service: &str, default_scope: &str) -> (Uri, String, String) {
-        (
-            self.realm.clone(),
-            self.service
-                .as_deref()
-                .unwrap_or(default_service)
-                .to_string(),
-            self.scope.as_deref().unwrap_or(default_scope).to_string(),
-        )
-    }
-
-    pub(crate) fn token_url(&self, default_service: &str, default_scope: &str) -> String {
-        let service = self.service.as_deref().unwrap_or(default_service);
-        let scope = self.scope.as_deref().unwrap_or(default_scope);
-        let mut url = self.realm.to_string();
-        let separator = if url.contains('?') { '&' } else { '?' };
-        url.push(separator);
-        url.push_str("service=");
-        url.push_str(&encode_query_component(service));
-        url.push_str("&scope=");
-        url.push_str(&encode_query_component(scope));
-        url
-    }
 }
 
 impl fmt::Debug for BearerChallenge {
@@ -200,24 +176,6 @@ impl fmt::Debug for BearerChallenge {
             .field("authority", &self.realm.host())
             .finish_non_exhaustive()
     }
-}
-
-fn encode_query_component(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            encoded.push('%');
-            encoded.push(hex_digit(byte >> 4));
-            encoded.push(hex_digit(byte & 0x0f));
-        }
-    }
-    encoded
-}
-
-fn hex_digit(value: u8) -> char {
-    char::from(b"0123456789ABCDEF"[usize::from(value)])
 }
 
 /// 从一个或多个 `WWW-Authenticate` header 中选择 Bearer challenge。
@@ -522,10 +480,7 @@ mod tests {
             challenge.scope.as_deref(),
             Some("repository:org/cache:pull,push")
         );
-        assert_eq!(
-            challenge.token_url("fallback", "fallback-scope"),
-            "https://auth.example/token?x=1&service=registry.example&scope=repository%3Aorg%2Fcache%3Apull%2Cpush"
-        );
+        assert_eq!(challenge.service(), Some("registry.example"));
     }
 
     #[test]

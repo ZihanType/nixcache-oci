@@ -1181,6 +1181,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "url",
  "wiremock",
  "zstd",
 ]

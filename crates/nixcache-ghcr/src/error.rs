@@ -331,6 +331,11 @@ pub enum DescriptorError {
 pub enum ChallengeError {
     #[error2(display("Bearer realm must be an absolute HTTP(S) URL"))]
     Realm { backtrace: Backtrace },
+    #[error2(display("Bearer realm 不能用于 HTTP 请求"))]
+    RealmUrl {
+        source: url::ParseError,
+        backtrace: Backtrace,
+    },
     #[error2(display("Bearer realm URI 无效"))]
     InvalidRealm {
         source: InvalidUri,
