@@ -50,7 +50,7 @@ zeroize = { version = "1.9.2", default-features = false }
 
 base64 = { version = "0.23.1", default-features = false }
 clap = { version = "4.6.10", default-features = false }
-error2 = { git = "https://github.com/ZihanType/error2", rev = "dac18354af46a9be51cd2b63980a27d836b64ae2", default-features = false }
+error2 = { version = "0.14.2", default-features = false }
 mimalloc = { version = "3.7.3", default-features = false }
 # Utilities & Error handling
 num-bigint = { version = "0.4.8", default-features = false }
