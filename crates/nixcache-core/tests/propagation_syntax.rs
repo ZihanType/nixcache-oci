@@ -211,7 +211,7 @@ fn check(file: &File, types: &HashSet<String>) -> Vec<usize> {
     for item in &file.items {
         // 即使 From 记录了调用位置，也会允许跨类型的裸问号绕开显式上下文。
         if let Item::Impl(implementation) = item
-            && let Some((_, path, _)) = &implementation.trait_
+            && let Some((path, _)) = &implementation.trait_
             && path
                 .segments
                 .last()
