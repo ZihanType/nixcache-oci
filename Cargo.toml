@@ -6,17 +6,6 @@ members = [
   "crates/nixcache-ghcr",
 ]
 
-[workspace.lints.rust]
-unused_must_use = "deny"
-unfulfilled_lint_expectations = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nixcache_loom)'] }
-
-[workspace.lints.clippy]
-disallowed_methods = "warn"
-allow_attributes_without_reason = "deny"
-as_conversions = "deny"
-arithmetic_side_effects = "deny"
-
 [workspace.dependencies]
 nixcache-core = { path = "crates/nixcache-core", default-features = false }
 nixcache-ghcr = { path = "crates/nixcache-ghcr", default-features = false }
@@ -59,26 +48,37 @@ security-framework = { version = "3.7.0", default-features = false }
 security-framework-sys = { version = "2.17.0", default-features = false }
 zeroize = { version = "1.9.2", default-features = false }
 
-# Utilities & Error handling
-num-bigint = { version = "0.4.8", default-features = false }
-num-rational = { version = "0.4.2", default-features = false }
-num-traits = { version = "0.2.19", default-features = false }
 base64 = { version = "0.23.1", default-features = false }
 clap = { version = "4.6.10", default-features = false }
+error2 = { git = "https://github.com/ZihanType/error2", rev = "dac18354af46a9be51cd2b63980a27d836b64ae2", default-features = false }
 mimalloc = { version = "3.7.3", default-features = false }
+# Utilities & Error handling
+num-bigint = { version = "0.4.8", default-features = false }
 num_cpus = { version = "1.17.0", default-features = false }
+num-rational = { version = "0.4.2", default-features = false }
+num-traits = { version = "0.2.19", default-features = false }
 ring = { version = "0.17.14", default-features = false }
 sha2 = { version = "0.11.3", default-features = false }
 strum = { version = "0.28.0", default-features = false }
 tempfile = { version = "3.27.0", default-features = false }
-error2 = { git = "https://github.com/ZihanType/error2", rev = "dac18354af46a9be51cd2b63980a27d836b64ae2", default-features = false }
 time = { version = "0.3.55", default-features = false }
 
+proc-macro2 = { version = "1.0.113", default-features = false }
 static_assertions = { version = "1.1.0", default-features = false }
 # Testing
 syn = { version = "2.0.119", default-features = false }
-proc-macro2 = { version = "1.0.113", default-features = false }
 wiremock = { version = "0.6.5", default-features = false }
+
+[workspace.lints.clippy]
+allow_attributes_without_reason = "deny"
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+disallowed_methods = "warn"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(nixcache_loom)"] }
+unfulfilled_lint_expectations = "deny"
+unused_must_use = "deny"
 
 [profile.release]
 strip = "symbols"

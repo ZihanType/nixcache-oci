@@ -5,9 +5,9 @@ edition = "2024"
 
 [features]
 default = []
+loom = ["dep:loom"]
 # 仅供隔离测试使用，允许本机回环端口。
 test-ghcr = []
-loom = ["dep:loom"]
 
 [dependencies]
 # Workspace crates
@@ -19,10 +19,10 @@ bytes = { workspace = true, features = ["std"] }
 futures-util = { workspace = true, features = ["alloc"] }
 http = { workspace = true, features = ["std"] }
 reqwest = { workspace = true, features = ["rustls", "stream"] }
-tokio = { workspace = true, features = ["fs", "io-util", "time", "sync"] }
+tokio = { workspace = true, features = ["fs", "io-util", "sync", "time"] }
 
 # Serialization
-serde = { workspace = true, features = ["std", "derive"] }
+serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 
 # Concurrency & Synchronization
@@ -32,20 +32,20 @@ scc = { workspace = true }
 
 # Utilities & Error handling
 base64 = { workspace = true, features = ["alloc"] }
-time = { workspace = true, features = ["std"] }
-sha2 = { workspace = true }
 error2 = { workspace = true, features = ["derive"] }
+sha2 = { workspace = true }
+time = { workspace = true, features = ["std"] }
 zstd = { workspace = true }
 
 [dev-dependencies]
-ring = { workspace = true, features = ["alloc"] }
+loom = { workspace = true }
 # 仅在开发目标中允许回环注册表，单独测试本成员时也不依赖其他成员启用该功能。
 nixcache-ghcr = { workspace = true, features = ["test-ghcr"] }
-tempfile = { workspace = true, features = ["getrandom"] }
-wiremock = { workspace = true }
-loom = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+ring = { workspace = true, features = ["alloc"] }
 static_assertions = { workspace = true }
+tempfile = { workspace = true, features = ["getrandom"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+wiremock = { workspace = true }
 
 [lints]
 workspace = true

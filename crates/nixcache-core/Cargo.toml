@@ -5,18 +5,18 @@ edition = "2024"
 
 [dependencies]
 base64 = { workspace = true, features = ["alloc"] }
-ring = { workspace = true, features = ["alloc"] }
-serde = { workspace = true, features = ["std", "derive"] }
-time = { workspace = true, features = ["std", "parsing"] }
-strum = { workspace = true, features = ["std", "derive"] }
 error2 = { workspace = true, features = ["derive"] }
-sha2 = { workspace = true }
+ring = { workspace = true, features = ["alloc"] }
+serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
+sha2 = { workspace = true }
+strum = { workspace = true, features = ["derive", "std"] }
+time = { workspace = true, features = ["parsing", "std"] }
 tracing = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
-syn = { workspace = true, features = ["full", "parsing", "visit"] }
 proc-macro2 = { workspace = true, features = ["span-locations"] }
+syn = { workspace = true, features = ["full", "parsing", "visit"] }
 
 [lints]
 workspace = true
