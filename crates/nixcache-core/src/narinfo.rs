@@ -6,7 +6,7 @@ use crate::{
     Compression, NixHash, StoreBasename, StorePath,
     error::{NarInfoField, NarInfoParseError, SizeField},
     lookup::extract_nar_basename,
-    types::{NarInfoFields, NarInfoMeta, StoreHash, validate_nar_basename},
+    types::{NarBasename, NarInfoFields, NarInfoMeta, StoreHash},
 };
 
 /// narinfo 解析后必须同时具备合法元数据和非零大小。
@@ -214,7 +214,7 @@ impl NarInfo {
     }
 }
 
-fn parse_nar_url(value: &str) -> Result<String, NarInfoParseError> {
+fn parse_nar_url(value: &str) -> Result<NarBasename, NarInfoParseError> {
     if value.is_empty() {
         return nar_info_parse_error::EmptyField2 {
             field: NarInfoField::Url,
@@ -241,6 +241,5 @@ fn parse_nar_url(value: &str) -> Result<String, NarInfoParseError> {
         .fail();
     }
     let basename = extract_nar_basename(value);
-    validate_nar_basename(basename).context(nar_info_parse_error::Value2)?;
-    Ok(basename.to_string())
+    basename.parse().context(nar_info_parse_error::Value2)
 }

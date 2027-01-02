@@ -127,7 +127,7 @@ pub(crate) fn check_entry(
         .context(builder_error::Receipt2));
     }
     let hash = m.store_path.hash();
-    if m.nar_basename != format!("{hash}.nar.zst")
+    if !m.nar_basename.is_private_for(hash)
         || m.compression.as_deref() != Some("zstd")
         || m.file_size.is_none()
         || m.file_hash.as_deref() != Some(entry.nar_digest.as_str())

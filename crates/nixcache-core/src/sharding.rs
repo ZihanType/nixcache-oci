@@ -575,7 +575,7 @@ mod tests {
         };
         assert_ne!(base_hash, root_for(fields(&hash, "other")));
         changed(&|entry| entry.system = Some(SystemArch::Aarch64Linux));
-        changed_meta(&|meta| meta.nar_basename = "other.nar.xz".into());
+        changed_meta(&|meta| meta.nar_basename = "other.nar.xz".parse().unwrap());
         changed_meta(&|meta| meta.compression = Some(Compression::Xz));
         changed_meta(&|meta| meta.file_hash = Some(format!("sha256:{:064x}", 1).parse().unwrap()));
         changed_meta(&|meta| meta.file_size = Some(1.try_into().unwrap()));

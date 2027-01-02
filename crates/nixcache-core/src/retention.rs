@@ -831,7 +831,7 @@ mod tests {
                     references: refs.iter().map(|value|format!("{}-pkg-{value}",hash(*value)).parse().unwrap()).collect(),
                     ..NarInfoFields::new(
                         format!("/nix/store/{}-pkg-{id}",hash(id)).parse().unwrap(),
-                        format!("pkg-{id}.nar"),
+                        format!("pkg-{id}.nar").parse().unwrap(),
                         format!("sha256:{body:064x}").parse().unwrap()
                     )
                 })

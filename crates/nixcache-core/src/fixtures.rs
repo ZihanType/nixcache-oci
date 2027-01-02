@@ -23,7 +23,7 @@ pub(crate) fn fields(hash: &StoreHash, name: &str) -> IndexEntryFields {
         system: Some(SystemArch::X86_64Linux),
         narinfo_meta: NarInfoMeta::try_from(NarInfoFields::new(
             format!("/nix/store/{hash}-{name}").parse().unwrap(),
-            format!("{name}.nar.xz"),
+            format!("{name}.nar.xz").parse().unwrap(),
             digest.as_str().parse().unwrap(),
         ))
         .unwrap(),

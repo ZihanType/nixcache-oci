@@ -3,8 +3,6 @@ use crate::server::error::download_error;
 use crate::server::error::proxy_index_error;
 use crate::server::error::{part_error, partial_error};
 use error2::prelude::*;
-use nixcache_core::widen;
-use nixcache_core::{diagnostic, local_notice, private_diagnostic, runtime_debug};
 use std::{
     collections::BTreeMap,
     fmt,
@@ -17,7 +15,10 @@ use axum::http::{HeaderMap, StatusCode, header::RANGE};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryStreamExt, stream};
-use nixcache_core::{NarDigest, signature::nix32};
+use nixcache_core::{
+    NarDigest, diagnostic, local_notice, lookup::NarRequest, private_diagnostic, runtime_debug,
+    signature::nix32, widen,
+};
 use nixcache_ghcr::{
     ContentDigest, OciClient, OciError, ReqwestTransport, range::validate_partial,
 };
@@ -102,7 +103,7 @@ pub(super) enum Source {
         client: Arc<OciClient<ReqwestTransport>>,
         digest: NarDigest,
         index: CacheIndex,
-        name: String,
+        name: NarRequest,
     },
     Official(Client, String),
 }
@@ -624,7 +625,7 @@ mod tests {
                 vec![],
                 Duration::ZERO,
             ),
-            name: "00000000000000000000000000000000.nar.zst".into(),
+            name: NarRequest::parse("00000000000000000000000000000000.nar.zst").unwrap(),
         }
     }
 
@@ -1071,7 +1072,7 @@ mod tests {
         let Source::Private { name, .. } = &mut unconfirmed else {
             unreachable!()
         };
-        *name = "archive.nar.zst".into();
+        *name = NarRequest::parse("archive.nar.zst").unwrap();
         let result = downloads
             .stream(
                 unconfirmed,

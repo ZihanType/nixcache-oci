@@ -51,7 +51,7 @@ async fn sample(
         name: "sample".into(),
         narinfo_meta: NarInfoMeta::try_from(NarInfoFields {
             store_path: format!("/nix/store/{HASH}-sample").parse().unwrap(),
-            nar_basename: format!("{HASH}.nar.zst"),
+            nar_basename: format!("{HASH}.nar.zst").parse().unwrap(),
             compression: Some(Compression::Zstd),
             file_hash: Some(digest.as_str().parse().unwrap()),
             file_size: Some(size.try_into().unwrap()),

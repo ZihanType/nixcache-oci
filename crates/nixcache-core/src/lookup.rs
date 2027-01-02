@@ -1,18 +1,48 @@
 use std::{collections::HashMap, path::Path};
 
-use crate::types::{IndexEntry, NarDigest, StoreHash};
+use error2::prelude::*;
+
+use crate::{
+    NarBasename,
+    error::{TypeError, type_error},
+    types::{IndexEntry, NarDigest, StoreHash},
+};
 
 /// 可定位到路径时必须核对完整文件名。
-pub struct NarRequest<'a> {
-    name: &'a str,
+#[must_use]
+#[derive(Clone, Debug)]
+pub struct NarRequest {
+    name: NarBasename,
     hash: Option<StoreHash>,
 }
 
-impl<'a> NarRequest<'a> {
-    pub fn new(value: &'a str) -> Self {
-        let name = extract_nar_basename(value);
-        let hash = hash_prefix(name);
-        Self { name, hash }
+impl TryFrom<NarBasename> for NarRequest {
+    type Error = TypeError;
+
+    fn try_from(name: NarBasename) -> Result<Self, TypeError> {
+        // 路由名会直接写入上游 URL，禁止解释成额外的路径、查询或片段。
+        if !name.contains(".nar")
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
+        {
+            return type_error::InvalidNarBasename2 {
+                raw: name.to_string(),
+            }
+            .fail();
+        }
+        let hash = hash_prefix(&name);
+        Ok(Self { name, hash })
+    }
+}
+
+impl NarRequest {
+    pub fn parse(name: &str) -> Result<Self, TypeError> {
+        Self::try_from(name.parse::<NarBasename>().attach()?).attach()
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// `None` 表示归档名没有可用于索引查询的 Store 哈希，可能是普通上游文件名。
@@ -21,13 +51,13 @@ impl<'a> NarRequest<'a> {
     }
 
     pub fn matches(&self, entry: &IndexEntry) -> bool {
-        entry.nar_basename() == self.name
+        entry.nar_basename() == self.name()
     }
 
     /// 私有文件名只允许完整的 Store 哈希和固定扩展名。旧链接即使未命中也不能转发。
     pub fn is_private_archive(&self) -> bool {
         self.hash()
-            .is_some_and(|hash| self.name.strip_suffix(".nar.zst") == Some(hash.as_str()))
+            .is_some_and(|hash| self.name.is_private_for(hash))
     }
 
     /// `None` 表示文件名与条目不匹配，本条目不能提供该归档。
@@ -94,20 +124,33 @@ mod tests {
     #[test]
     fn nar_lookup_requires_exact_name() {
         let name = "00000000000000000000000000000001.nar.zst";
-        let request = NarRequest::new(name);
+        let request = NarRequest::parse(name).unwrap();
         assert!(request.hash().is_some());
         assert!(request.is_private_archive());
-        assert!(!NarRequest::new("abc.nar.zst").is_private_archive());
-        assert!(!NarRequest::new(&name.replace(".nar.", "x.nar.")).is_private_archive());
-        assert!(!NarRequest::new(&name.replace("zst", "xz")).is_private_archive());
+        assert!(
+            !NarRequest::parse("abc.nar.zst")
+                .unwrap()
+                .is_private_archive()
+        );
+        assert!(
+            !NarRequest::parse(&name.replace(".nar.", "x.nar."))
+                .unwrap()
+                .is_private_archive()
+        );
+        assert!(
+            !NarRequest::parse(&name.replace("zst", "xz"))
+                .unwrap()
+                .is_private_archive()
+        );
         let mut input = fields(request.hash().unwrap(), "pkg");
         let mut meta = (*input.narinfo_meta).clone();
-        meta.nar_basename = name.to_owned();
+        meta.nar_basename = name.parse().unwrap();
         input.narinfo_meta = NarInfoMeta::try_from(meta).unwrap();
         let entry = IndexEntry::try_from(input).unwrap();
         assert!(request.resolve(entry.clone()).is_some());
         assert!(
-            NarRequest::new(&name.replace("zst", "xz"))
+            NarRequest::parse(&name.replace("zst", "xz"))
+                .unwrap()
                 .resolve(entry.clone())
                 .is_none()
         );

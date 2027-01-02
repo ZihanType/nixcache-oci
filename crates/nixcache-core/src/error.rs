@@ -271,8 +271,6 @@ pub enum CoreError {
 #[derive(Error2, Debug, Clone, PartialEq, Eq)]
 #[error2(module, vis(pub))]
 pub enum EntryError {
-    #[error2(display("归档 URL 无效：{source}"))]
-    Url { source: TypeError },
     #[error2(display("受控清单签名无效：{source}"))]
     Binding { source: TypeError },
     #[error2(display("构建来源引用为空、包含控制字符或首尾空白"))]

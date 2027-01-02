@@ -4,7 +4,6 @@ use crate::nix::diagnostic::{Decision, Stage};
 use crate::server::ServerCause;
 use arc_swap::ArcSwapOption;
 use error2::prelude::*;
-use nixcache_core::PublicKey;
 use serde::{Deserialize, Serialize};
 use std::{
     error::Error,
@@ -24,7 +23,9 @@ use axum::{
 };
 use futures_util::TryStreamExt;
 use nixcache_core::{
-    NarInfo, StoreHash,
+    NarInfo, PublicKey, StoreHash,
+    error::nar_info_parse_error,
+    lookup::NarRequest,
     signature::{OFFICIAL_KEY, fingerprint, verify_signature},
 };
 use scc::HashMap;
@@ -135,6 +136,33 @@ impl ProxyIndexError {
             Self::Unavailable { .. } => Reason::Unavailable,
         }
     }
+}
+
+/// 上游不能借用私有文件名。私有链接未命中时也不会回源。
+fn deliverable(request: &NarRequest, private: bool) -> bool {
+    private || !request.is_private_archive()
+}
+
+/// 普通只读模式只解析唯一的本地链接，其他字段和签名保留原文。
+pub(super) fn passthrough(body: String, private: bool) -> Result<String, ProxyIndexError> {
+    let mut urls = body.lines().filter_map(|line| {
+        let (field, value) = line.split_once(':')?;
+        (field.trim() == "URL").then_some(value.trim())
+    });
+    let raw = urls
+        .next()
+        .and_then(|value| value.strip_prefix("nar/"))
+        .context(proxy_index_error::Integrity2)?;
+    if urls.next().is_some() {
+        return proxy_index_error::Integrity2.fail();
+    }
+    let request = NarRequest::parse(raw)
+        .context(nar_info_parse_error::Value2)
+        .context(proxy_index_error::Narinfo2)?;
+    if !deliverable(&request, private) {
+        return proxy_index_error::Integrity2.fail();
+    }
+    Ok(body)
 }
 
 impl ReadHealth {
@@ -277,6 +305,12 @@ impl ReadHealth {
             &info.references,
         );
         verify_signature(key, &message, &info.signatures).context(proxy_index_error::Integrity2)?;
+        let request = NarRequest::try_from(info.nar_basename.clone())
+            .context(nar_info_parse_error::Value2)
+            .context(proxy_index_error::Narinfo2)?;
+        if !deliverable(&request, private) {
+            return proxy_index_error::Integrity2.fail();
+        }
         if private {
             return Ok(info.to_narinfo_string());
         }
@@ -288,7 +322,7 @@ impl ReadHealth {
             .nix32();
         let size = info.file_size.context(proxy_index_error::Integrity2)?;
         let url = format!("URL: {}", info.url());
-        let pinned = format!("URL: nar/{size}/{digest}/{}", info.nar_basename);
+        let pinned = format!("URL: nar/{size}/{digest}/{}", request.name());
         Ok(info.to_narinfo_string().replacen(&url, &pinned, 1))
     }
 

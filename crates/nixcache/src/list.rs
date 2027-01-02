@@ -291,7 +291,7 @@ pub async fn run_list(
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| "unknown".to_string()),
                 store_path: entry.narinfo_meta.store_path.to_string(),
-                nar_basename: entry.narinfo_meta.nar_basename.clone(),
+                nar_basename: entry.narinfo_meta.nar_basename.to_string(),
                 nar_size: entry.nar_size.get(),
                 nar_size_human: format_bytes(u128::from(entry.nar_size.get())),
                 added: entry.added.clone(),

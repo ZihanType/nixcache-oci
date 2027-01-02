@@ -474,21 +474,56 @@ pub fn validate_store_path(value: &str) -> Result<StoreHash, TypeError> {
     Ok(StorePath::parse(value).attach()?.hash().clone())
 }
 
-pub(crate) fn validate_nar_basename(value: &str) -> Result<(), TypeError> {
-    if value.is_empty()
-        || value == "."
-        || value == ".."
-        || value.contains("..")
-        || value.contains('/')
-        || value.contains('\\')
-        || value.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return type_error::InvalidNarBasename2 {
-            raw: value.to_string(),
-        }
-        .fail();
+/// Nix 归档的单个文件名。代理可以转发的子集由下载路由确定。
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct NarBasename(String);
+
+impl NarBasename {
+    pub fn is_private_for(&self, hash: &StoreHash) -> bool {
+        self.strip_suffix(".nar.zst") == Some(hash.as_str())
     }
-    Ok(())
+}
+
+impl TryFrom<String> for NarBasename {
+    type Error = TypeError;
+
+    fn try_from(value: String) -> Result<Self, TypeError> {
+        if value.is_empty()
+            || value == "."
+            || value == ".."
+            || value.contains("..")
+            || value.contains('/')
+            || value.contains('\\')
+            || value.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return type_error::InvalidNarBasename2 { raw: value }.fail();
+        }
+        Ok(Self(value))
+    }
+}
+
+impl FromStr for NarBasename {
+    type Err = TypeError;
+
+    fn from_str(value: &str) -> Result<Self, TypeError> {
+        Self::try_from(value.to_owned()).attach()
+    }
+}
+
+impl Deref for NarBasename {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for NarBasename {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 readonly!(NarInfoMeta, NarInfoFields);
@@ -497,7 +532,7 @@ readonly!(NarInfoMeta, NarInfoFields);
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct NarInfoFields {
     pub store_path: StorePath,
-    pub nar_basename: String,
+    pub nar_basename: NarBasename,
     pub compression: Option<Compression>,
     pub file_hash: Option<NixHash>,
     pub file_size: Option<NonZeroU64>,
@@ -513,7 +548,7 @@ pub(crate) fn valid_text(value: &str) -> bool {
 }
 
 impl NarInfoFields {
-    pub fn new(store_path: StorePath, nar_basename: String, nar_hash: NixHash) -> Self {
+    pub fn new(store_path: StorePath, nar_basename: NarBasename, nar_hash: NixHash) -> Self {
         Self {
             store_path,
             nar_basename,
@@ -530,13 +565,6 @@ impl NarInfoFields {
 
     fn validate(&self) -> Result<(), CoreError> {
         let mut errors = Vec::new();
-        if let Err(source) = validate_nar_basename(&self.nar_basename).attach() {
-            errors.push(
-                source
-                    .context(entry_error::Url2)
-                    .context(core_error::InvalidEntry2),
-            );
-        }
         if let Some(deriver) = &self.deriver
             && !deriver.ends_with(".drv")
         {
@@ -621,7 +649,7 @@ impl NarInfoMeta {
 #[serde(deny_unknown_fields)]
 struct NarInfoMetaWire {
     store_path: StorePath,
-    nar_basename: String,
+    nar_basename: NarBasename,
     #[serde(deserialize_with = "explicit_option")]
     compression: Option<String>,
     #[serde(deserialize_with = "explicit_option")]

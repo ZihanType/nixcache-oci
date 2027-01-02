@@ -40,7 +40,7 @@ use tokio::time::sleep;
 use super::{
     download::{ArchiveHash, Disposition, Downloads, Source, THRESHOLD},
     error::{DownloadError, ProxyIndexError},
-    health::{Failure, Phase, ReadHealth, Reason},
+    health::{Failure, Phase, ReadHealth, Reason, passthrough},
 };
 use crate::{
     nix::{
@@ -269,16 +269,17 @@ async fn serve_narinfo(
         Err(e) => return read_failure(health.as_ref(), &e),
     };
     let respond = |body: String, is_private| {
-        let body = if let Some(Extension(health)) = &health {
-            match health.verify(&store_hash, &body, is_private).attach() {
-                Ok(verified) => verified,
-                Err(error) => {
-                    diagnostic!("缓存元数据或签名校验失败\n{}", render(&error));
-                    return StatusCode::BAD_GATEWAY.into_response();
-                }
-            }
+        let result = if let Some(Extension(health)) = &health {
+            health.verify(&store_hash, &body, is_private).attach()
         } else {
-            body
+            passthrough(body, is_private).attach()
+        };
+        let body = match result {
+            Ok(verified) => verified,
+            Err(error) => {
+                diagnostic!("缓存元数据或签名校验失败\n{}", render(&error));
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
         };
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/x-nix-narinfo"));
@@ -428,13 +429,10 @@ async fn serve_nar(
     private: Option<Extension<PrivateOnly>>,
     request: HeaderMap,
 ) -> Response {
-    if !nar_name.contains(".nar")
-        || !nar_name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
-    {
+    let Ok(archive) = NarRequest::parse(&nar_name) else {
         return StatusCode::NOT_FOUND.into_response();
-    }
+    };
+    let nar_name = archive.name();
     let content_type_str = if nar_name.ends_with(".xz") {
         "application/x-xz"
     } else {
@@ -442,7 +440,6 @@ async fn serve_nar(
     };
 
     // 私有命中直接转发 GHCR 数据流。
-    let archive = NarRequest::new(&nar_name);
     let result = match state.index.find_nar(&archive).await.attach() {
         Ok(result) => result,
         Err(e) => return read_failure(health.as_ref(), &e),
@@ -485,7 +482,7 @@ async fn serve_nar(
                 client: Arc::new(state.oci_client.clone()),
                 digest,
                 index: state.index.clone(),
-                name: nar_name,
+                name: archive,
             };
             return observe(
                 segmented(
@@ -548,7 +545,7 @@ async fn serve_nar(
                 return observe((resp.status, headers, body).into_response());
             }
             Err(missing @ OciError::BlobNotFound { .. }) => {
-                return match state.index.confirm_missing(&nar_name).await.attach() {
+                return match state.index.confirm_missing(&archive).await.attach() {
                     Ok(()) => StatusCode::NOT_FOUND.into_response(),
                     Err(error) => {
                         failed(&missing);
@@ -740,9 +737,9 @@ mod tests {
         )
     }
 
-    async fn personal_router(upstream: String) -> Router {
+    fn plain_router(upstream: String) -> Router {
         let index = fixture(vec![upstream], HashMap::new());
-        let router = create_router(AppState {
+        create_router(AppState {
             repo: "test/repo".parse().unwrap(),
             index,
             oci_client: reader(
@@ -754,9 +751,12 @@ mod tests {
             .unwrap(),
             http_client: Client::builder().http1_only().build().unwrap(),
         })
-        .layer(Extension(Downloads::new(None)));
+        .layer(Extension(Downloads::new(None)))
+    }
+
+    fn personal_router(upstream: String) -> Router {
         ReadHealth::monitor(
-            router,
+            plain_router(upstream),
             "test:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
                 .parse()
                 .unwrap(),
@@ -794,6 +794,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unusable_upstream_links_fail_before_delivery() {
+        let server = MockServer::start().await;
+        let body = include_str!("../nix/bun.narinfo").replace(".nar.zst", ".nar@origin.zst");
+        let uri = "/rp0k8bjpf5j3pqq5k0pw5kymqmp4fyql.narinfo";
+        Mock::given(method("GET"))
+            .and(path(uri))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body.clone()))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let router = personal_router(server.uri());
+        assert_eq!(
+            get_response(&router, uri).await.status(),
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            get_response(&router, "/nar/bun.nar@origin.zst")
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get_response(&plain_router(server.uri()), uri)
+                .await
+                .status(),
+            StatusCode::BAD_GATEWAY
+        );
+        let reserved = "URL: nar/00000000000000000000000000000000.nar.zst\n";
+        assert!(passthrough(reserved.to_owned(), false).is_err());
+        assert_eq!(passthrough(reserved.to_owned(), true).unwrap(), reserved);
+        assert!(passthrough("URL: nar/a.nar\nURL: nar/b.nar\n".to_owned(), false).is_err());
+    }
+
+    #[tokio::test]
     async fn truncated_upstream_reaches_the_guard() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -801,7 +835,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let router = personal_router(server.uri()).await;
+        let router = personal_router(server.uri());
         let data = get_response(
             &router,
             "/nar/40938644/19q9ivlwbpdbhbbchmssmqdwaip806p9rhnm68hh0b25hb4jr7mk/test.nar.xz",
@@ -822,7 +856,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let url = bun_url(&personal_router(server.uri()).await).await;
+        let url = bun_url(&personal_router(server.uri())).await;
         let name = url.rsplit('/').next().unwrap();
         Mock::given(method("GET"))
             .and(path(format!("/nar/{name}")))
@@ -835,7 +869,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let response = get_response(&personal_router(server.uri()).await, &url).await;
+        let response = get_response(&personal_router(server.uri()), &url).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[CONTENT_LENGTH], "40938644");
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
@@ -931,7 +965,7 @@ mod tests {
                 system: Some(SystemArch::X86_64Linux),
                 narinfo_meta: NarInfoMeta::try_from(NarInfoFields::new(
                     format!("/nix/store/{}-pkg1", hash1).parse().unwrap(),
-                    "pkg1.nar.xz".to_string(),
+                    "pkg1.nar.xz".parse().unwrap(),
                     "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
                         .parse()
                         .unwrap(),
@@ -1000,7 +1034,7 @@ mod tests {
                 format!("/nix/store/{}-local-pkg", local_hash)
                     .parse()
                     .unwrap(),
-                "local.nar.xz".to_string(),
+                "local.nar.xz".parse().unwrap(),
                 "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
                     .parse()
                     .unwrap(),
@@ -1237,7 +1271,7 @@ mod tests {
                     format!("/nix/store/{}-local-pkg", local_hash)
                         .parse()
                         .unwrap(),
-                    format!("{}-local.nar.xz", local_hash),
+                    format!("{}-local.nar.xz", local_hash).parse().unwrap(),
                     format!("sha256:{}", digest_str).parse().unwrap(),
                 ))
                 .unwrap(),

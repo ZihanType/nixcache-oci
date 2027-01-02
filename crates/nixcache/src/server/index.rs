@@ -55,7 +55,7 @@ impl CacheIndex {
 
     pub(super) async fn find_nar(
         &self,
-        request: &NarRequest<'_>,
+        request: &NarRequest,
     ) -> Result<Option<IndexEntry>, ProxyIndexError> {
         let Some(hash) = request.hash() else {
             // 官方归档名可能不含 Store 哈希，刷新失败时同样禁止回源。
@@ -70,9 +70,11 @@ impl CacheIndex {
     }
 
     // GHCR 的缺失不能单独证明隔离。跳过命中有效期，以最新已验签视图裁定。
-    pub(super) async fn confirm_missing(&self, name: &str) -> Result<(), ProxyIndexError> {
+    pub(super) async fn confirm_missing(
+        &self,
+        request: &NarRequest,
+    ) -> Result<(), ProxyIndexError> {
         self.force_refresh().await.attach()?;
-        let request = NarRequest::new(name);
         let hash = request.hash().context(proxy_index_error::Integrity2)?;
         if self.live.current(hash).attach()?.is_some() {
             return proxy_index_error::Unavailable2.fail();

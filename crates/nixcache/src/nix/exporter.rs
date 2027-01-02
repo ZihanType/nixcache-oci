@@ -696,7 +696,10 @@ impl ParallelExporter {
         let file_size = archive.compressed_size;
         let narinfo_meta = NarInfoMeta::try_from(NarInfoFields {
             store_path: store_path.clone(),
-            nar_basename: format!("{store_hash}.nar.zst"),
+            nar_basename: format!("{store_hash}.nar.zst")
+                .parse()
+                .context(core_error::Type2)
+                .context(builder_error::Core2)?,
             compression: Some(Compression::Zstd),
             file_hash: Some(
                 nar_digest_obj

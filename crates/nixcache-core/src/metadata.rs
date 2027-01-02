@@ -141,7 +141,7 @@ impl BuildIdentity {
 pub fn verified_content(entry: &IndexEntry, key: &PublicKey) -> Option<(StoreHash, String)> {
     let meta = &entry.narinfo_meta;
     let hash = meta.store_path.hash();
-    if meta.nar_basename != format!("{hash}.nar.zst")
+    if !meta.nar_basename.is_private_for(hash)
         || meta.compression != Some(Compression::Zstd)
         || meta.file_hash.as_deref() != Some(entry.nar_digest.as_str())
         || meta.file_size.is_none()

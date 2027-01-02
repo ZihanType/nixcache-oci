@@ -46,7 +46,7 @@ fn sample_sharded_arch_index_data(system: SystemArch) -> (CacheIndexRoot, ShardD
             format!("/nix/store/{hash}-pkg-{}", system.as_str())
                 .parse()
                 .unwrap(),
-            format!("pkg-{}.nar.xz", system.as_str()),
+            format!("pkg-{}.nar.xz", system.as_str()).parse().unwrap(),
             "sha256:0d1b50428e2194f481ad1cf387f3b8908861cf12674e1d743a6d9627fb2e2ff0"
                 .parse()
                 .unwrap(),

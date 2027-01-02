@@ -18,7 +18,7 @@ fn store_hash() -> StoreHash {
 fn meta(hash: &StoreHash, name: &str) -> NarInfoMeta {
     NarInfoMeta::try_from(NarInfoFields {
         store_path: format!("/nix/store/{hash}-{name}").parse().unwrap(),
-        nar_basename: format!("{name}.nar.xz"),
+        nar_basename: format!("{name}.nar.xz").parse().unwrap(),
         compression: Some(Compression::Xz),
         file_hash: Some(NIX_HASH.parse().unwrap()),
         file_size: Some(10.try_into().unwrap()),
@@ -335,7 +335,11 @@ fn store_references_have_one_canonical_basename_and_cannot_inject_fingerprint_fi
     assert_eq!(path.basename().to_path(), path);
     assert_eq!(path.hash(), &hash);
     assert_eq!(path.name(), name);
-    let mut fields = NarInfoFields::new(path, "archive.nar".into(), NIX_HASH.parse().unwrap());
+    let mut fields = NarInfoFields::new(
+        path,
+        "archive.nar".parse().unwrap(),
+        NIX_HASH.parse().unwrap(),
+    );
     fields
         .references
         .push(format!("{hash}-dep").parse().unwrap());

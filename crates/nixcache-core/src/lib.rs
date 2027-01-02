@@ -112,7 +112,7 @@ pub use sharding::{
 };
 pub use types::{
     BuildReceipt, CacheIndexRoot, IndexEntry, IndexEntryFields, IndexValidationLimits, NUM_SHARDS,
-    NarDigest, NarInfoFields, NarInfoMeta, PathManifest, PathOutcome, RECEIPT_VERSION,
+    NarBasename, NarDigest, NarInfoFields, NarInfoMeta, PathManifest, PathOutcome, RECEIPT_VERSION,
     SCHEMA_VERSION_V10, ShardDataPayload, ShardDescriptor, StoreHash, SystemArch,
     validate_store_path,
 };

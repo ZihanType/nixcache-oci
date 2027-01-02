@@ -1,8 +1,6 @@
 //! 只给本次验收的 Nix 子进程提供授权路径。这个回环服务没有生产索引、刷新或透传入口。
 use crate::workflow::workflow_error;
 use error2::prelude::*;
-use nixcache_core::widen;
-use nixcache_ghcr::error::oci_error;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt, io,
@@ -26,8 +24,11 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, TryStreamExt, stream};
-use nixcache_core::{NarDigest, NarInfo, NarInfoMeta, PublicKey, StoreHash, signature::nix32};
-use nixcache_ghcr::{ContentDigest, OciClient, OciError, ReqwestTransport};
+use nixcache_core::{
+    NarDigest, NarInfo, NarInfoMeta, PublicKey, StoreHash, error::core_error, signature::nix32,
+    widen,
+};
+use nixcache_ghcr::{ContentDigest, OciClient, OciError, ReqwestTransport, error::oci_error};
 use reqwest::{Client, redirect::Policy};
 use ring::digest::{Context, SHA256};
 use tempfile::{TempDir, tempdir};
@@ -439,12 +440,15 @@ fn create(
     for (hash, info) in official {
         let mut fields = (*info.meta).clone();
         // 官方与私有下载地址互斥，避免同名归档误转发。
-        fields.nar_basename = format!("official-{hash}.nar");
+        fields.nar_basename = format!("official-{hash}.nar")
+            .parse()
+            .context(core_error::Type2)
+            .context(workflow_error::Core2)?;
         let local = NarInfoMeta::try_from(fields).context(workflow_error::Core2)?;
         cache
             .info
             .insert(format!("{hash}.narinfo"), local.render(info.nar_size));
-        cache.official.insert(local.nar_basename.clone(), info);
+        cache.official.insert(local.nar_basename.to_string(), info);
     }
     Ok(cache)
 }
